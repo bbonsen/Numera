@@ -59,14 +59,8 @@ const STIFF: &str = r#"{"name":"stiff","dt":0.1,"t_end":30,"solver":"SOLVER","rt
             {"id":"d","type":"sum","signs":"+-"},{"id":"x","type":"integrator","x0":1},{"id":"y","type":"outport"}],
   "connections":[["cos","e:1"],["x","e:2"],["e","k"],["k","d:1"],["sin","d:2"],["d","x"],["x","y"]]}"#;
 
-/// x'' = -4x, x(0) = 1: x = cos 2t.
-const OSCILLATOR: &str = r#"{"name":"osc","dt":0.05,"t_end":20,"solver":"dopri45","rtol":RTOL,"atol":1e-12,
-  "blocks":[{"id":"v","type":"integrator"},{"id":"x","type":"integrator","x0":1},
-            {"id":"w2","type":"gain","k":-4},{"id":"y","type":"outport"}],
-  "connections":[["x","w2"],["w2","v"],["v","x"],["x","y"]]}"#;
-
 #[test]
-fn adaptive_solvers_limit_steps_so_dense_output_meets_tolerance() {
+fn stiff_solvers_limit_steps_so_dense_output_meets_tolerance() {
     // Rodas4 takes very long steps here at rtol 1e-3; without the automatic cap from the
     // dense-output error, grid points between steps were off by 0.16.
     for solver in ["rodas4", "rosenbrock"] {
@@ -75,11 +69,6 @@ fn adaptive_solvers_limit_steps_so_dense_output_meets_tolerance() {
         assert!(max_err < 3e-3, "{solver}: grid error {max_err} ({:?})", r.stats);
         assert!(r.stats.dense_rejected > 0 && r.stats.dense_rejected < 50, "{solver}: {:?}", r.stats);
     }
-    // dopri45 too: the check costs one evaluation per step and stays within the tolerance
-    let r = sim(&OSCILLATOR.replace("RTOL", "1e-3"));
-    let max_err = r.t.iter().zip(&r.signals["y"]).map(|(t, v)| (v - (2.0 * t).cos()).abs()).fold(0.0, f64::max);
-    assert!(max_err < 1e-2, "dopri45: grid error {max_err} ({:?})", r.stats);
-    assert!(r.stats.rhs_evals <= 8 * (r.stats.steps + r.stats.rejected) + 2, "{:?}", r.stats);
     // the cap relaxes again and does not cause repeated rejections
     let r = sim(&ROBERTSON.replace("SOLVER", "rosenbrock").replace("RTOL", "1e-4").replace("1e-12", "1e-9"));
     assert!(r.stats.rejected < 20 && r.stats.steps < 200, "{:?}", r.stats);

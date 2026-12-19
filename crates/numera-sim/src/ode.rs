@@ -94,25 +94,6 @@ impl Dense {
     }
 }
 
-impl Dense {
-    /// Time derivative of the Dormand–Prince interpolant at fraction `s` of the step
-    /// (None for the other methods).
-    pub fn dopri_slope(&self, s: f64, out: &mut [f64]) -> bool {
-        let Dense::Dopri { k, .. } = self else { return false };
-        let (s2, s3) = (s * s, s * s * s);
-        let b1 = 1.0 - 183.0 / 32.0 * s + 37.0 / 4.0 * s2 - 145.0 / 32.0 * s3;
-        let b3 = 3000.0 / 371.0 * s - 1000.0 / 53.0 * s2 + 4000.0 / 371.0 * s3;
-        let b4 = -125.0 / 16.0 * s + 125.0 / 4.0 * s2 - 375.0 / 16.0 * s3;
-        let b5 = 9477.0 / 1696.0 * s - 2187.0 / 106.0 * s2 + 25515.0 / 1696.0 * s3;
-        let b6 = -22.0 / 7.0 * s + 11.0 * s2 - 55.0 / 7.0 * s3;
-        let b7 = 3.0 * s - 12.0 * s2 + 10.0 * s3;
-        for i in 0..out.len() {
-            out[i] = b1 * k[0][i] + b3 * k[2][i] + b4 * k[3][i] + b5 * k[4][i] + b6 * k[5][i] + b7 * k[6][i];
-        }
-        true
-    }
-}
-
 /// Result of one step attempt.
 pub struct Step {
     pub x1: Vec<f64>,
@@ -154,32 +135,16 @@ pub fn dopri_step(f: &mut dyn Rhs, t: f64, x: &[f64], f0: &[f64], h: f64, rtol: 
     Step { f1: k[6].clone(), dense: Dense::Dopri { x0: x.to_vec(), h, k }, x1, err }
 }
 
-/// Estimated error of the dense output inside a step, as a weighted norm like [`Step::err`].
-/// Used to keep steps short enough that values between steps (output grid points and event
-/// locations) are as accurate as the steps themselves.
-///
-/// * Rosenbrock methods (interpolants of order 2 and 3): the difference at the midpoint
-///   between the method's interpolant and the cubic Hermite interpolant through (x0, f0) and
-///   (x1, f1), which is of higher or equal order. Free.
-/// * Dormand–Prince (4th-order interpolant, as accurate as the Hermite one, so that
-///   comparison would mostly measure the Hermite error): the defect of the interpolant,
-///   h·(p'(s) − f(t + sh, p(s))), at s = 0.6. One extra evaluation of f.
-#[allow(clippy::too_many_arguments)]
-pub fn dense_error(f: &mut dyn Rhs, t: f64, step: &Step, x0: &[f64], f0: &[f64], h: f64, rtol: f64, atol: f64) -> f64 {
+/// Estimated error of the dense output at the middle of a step, as a weighted norm like
+/// [`Step::err`]: the difference between the method's interpolant and the cubic Hermite
+/// interpolant through (x0, f0) and (x1, f1), which has its own, independent O(h⁴) error.
+/// Used to keep steps short enough that values between steps (output grid points and
+/// event locations) are as accurate as the steps themselves.
+pub fn dense_error(step: &Step, x0: &[f64], f0: &[f64], h: f64, rtol: f64, atol: f64) -> f64 {
     let n = x0.len();
-    let mut p = vec![0.0; n];
-    let diff: Vec<f64> = if matches!(step.dense, Dense::Dopri { .. }) {
-        const S: f64 = 0.6;
-        let mut slope = vec![0.0; n];
-        let mut fs = vec![0.0; n];
-        step.dense.eval(S, &mut p);
-        step.dense.dopri_slope(S, &mut slope);
-        f.f(t + S * h, &p, &mut fs);
-        (0..n).map(|i| h * (slope[i] - fs[i])).collect()
-    } else {
-        step.dense.eval(0.5, &mut p);
-        (0..n).map(|i| p[i] - (0.5 * (x0[i] + step.x1[i]) + h / 8.0 * (f0[i] - step.f1[i]))).collect()
-    };
+    let mut mid = vec![0.0; n];
+    step.dense.eval(0.5, &mut mid);
+    let diff: Vec<f64> = (0..n).map(|i| mid[i] - (0.5 * (x0[i] + step.x1[i]) + h / 8.0 * (f0[i] - step.f1[i]))).collect();
     err_norm(&diff, x0, &step.x1, rtol, atol)
 }
 
@@ -376,24 +341,6 @@ mod tests {
 
     /// x' = -x + sin(5t) has a closed form; with fixed steps the global error of Rodas4 must
     /// fall like h^4 and the dense output must be 3rd-order accurate.
-    #[test]
-    fn dopri_slope_is_derivative_of_dense_output() {
-        let mut f = |t: f64, x: &[f64], dx: &mut [f64]| dx[0] = -x[0] + (3.0 * t).sin();
-        let x = [1.0];
-        let mut f0 = [0.0];
-        f.f(0.0, &x, &mut f0);
-        let h = 0.3;
-        let st = dopri_step(&mut f, 0.0, &x, &f0, h, 1e-6, 1e-9);
-        for s in [0.0, 0.3, 0.6, 1.0] {
-            let (mut a, mut b, mut d) = ([0.0], [0.0], [0.0]);
-            let e = 1e-5;
-            st.dense.eval(s + e, &mut a);
-            st.dense.eval(s - e, &mut b);
-            assert!(st.dense.dopri_slope(s, &mut d));
-            assert!(((a[0] - b[0]) / (2.0 * e * h) - d[0]).abs() < 1e-7, "s = {s}");
-        }
-    }
-
     #[test]
     fn rodas4_is_fourth_order() {
         let exact = |t: f64| {

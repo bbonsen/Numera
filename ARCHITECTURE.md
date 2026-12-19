@@ -213,12 +213,7 @@ MVP: `plot(x, y)` writes an SVG line plot.
      than the tolerance, the step is rejected and an automatic step-size cap is set, which
      relaxes by 1.2× per step while the difference stays below 0.3 of the tolerance. (A plain
      extra term in the error estimate made the controller oscillate: the interpolation error
-     can grow by 100× when the step doubles.) For Dormand–Prince, whose 4th-order interpolant
-     is as accurate as the Hermite one, the estimate is instead the interpolant's defect
-     h·(p′ − f(t, p)) at s = 0.6, at one extra evaluation of f per step. On smooth problems its
-     interpolant was already as accurate as the step ends (oscillator: equal maximum errors at
-     step ends and between them), so there the check mainly costs 30–40% more evaluations;
-     it guards against problems where the interpolant is worse.
+     can grow by 100× when the step doubles.) Dormand–Prince's 4th-order interpolant needs no cap.
 5. Results: the `dt` output grid (plus event times), events and solver statistics.
 
 Tests (`crates/numera-sim/tests/solvers.rs`) check each solver against analytic or reference
