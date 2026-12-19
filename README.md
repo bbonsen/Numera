@@ -15,8 +15,9 @@ and an MCP server for AI agents.**
 | Linear algebra | Backed by [faer](https://github.com/sarah-quinones/faer-rs): `A\b` (LU; least squares via QR for tall systems), `det`, `inv`, `norm` (1, 2, Inf, `"fro"`), `rank`, `cond`, `pinv`, `eig` incl. `[V, D] = eig(A)`, `svd` incl. `[U, S, V]`, `chol`, `qr`, `lu`, `expm`, `roots`, `poly`. There is no complex type yet: `eig(A, "parts")` and `roots(p, "parts")` return complex results as `[real, imaginary]` columns |
 | Friendly errors | Line numbers and hints: *"did you mean element-wise `.*`?"*, *"did you mean `sin`?"* |
 | ODEs | `ode45` (adaptive Dormand–Prince) |
-| Plots | `plot`, `scatter`, `bar`, `stairs` → SVG |
+| Plots | `plot`, `scatter`, `bar`, `stairs`, `semilogx`, `semilogy`, `loglog` → SVG; log axes and stacked panels |
 | Typeset math | LaTeX math between `$…$` in plot titles, axis labels and legends; `show('\frac{a}{b}')` displays a formula, `show('A', A)` a matrix; `latex(x)` and `latex(p, 's')` give LaTeX for numbers, matrices and polynomials. Typeset by Numera itself, so no LaTeX install is needed |
+| Control | LTI values: `tf`, `zpk`, `ss` (continuous or discrete, `s = tf("s")` for writing models as formulas), conversions, `series`, `parallel`, `feedback`, `minreal`, `*` `+` `-` `/` `^` on systems; `pole`, `zero`, `dcgain`, `isstable`, `c2d`/`d2c` (ZOH, Tustin); `step`, `impulse`, `lsim`, `stepinfo`; `bode`, `nyquist`, `margin`, `rlocus`; `lqr`, `dlqr`, `care`, `dare`, `lyap`, `place` (multi-input too), `acker`, `ctrb`, `obsv`. See `examples/control.nmd` |
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
 | Simulation | Block diagrams in JSON: step, sine, ramp, constant, inport, gain, sum, product, saturation, integrator, transfer function, state space, PID, scope, outport; Euler/RK4; clear algebraic-loop errors |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs), verified against the simulator |
@@ -84,7 +85,23 @@ error: Inner matrix dimensions must agree: 1×3 * 1×3 (line 1)
 ```bash
 cd examples
 numera notebook run paper.nmd            # writes paper.out.md + paper_files/*.svg
+numera notebook run control.nmd          # control toolbox tour: step, root locus, margins, LQR
 ```
+
+### Control systems
+
+```
+>> s = tf("s");
+>> G = 4 / (s^2 + 2*s + 4)
+G(s) = 4 / (s^2 + 2 s + 4)
+
+>> [Gm, Pm] = margin(2 / (s * (0.5*s + 1)));
+>> step(feedback(G, 1)), bode(G)          % plot when no outputs are requested
+>> [y, t] = step(G);                      % ...or return the data
+```
+
+Complex numbers are not a value type yet: `pole`, `zero` and `zpkdata` return a real column
+when every value is real and `[re im]` columns otherwise; `zpk` and `place` accept the same forms.
 
 ### Simulation and firmware
 

@@ -21,6 +21,8 @@ pub enum Value {
     Bool(Matrix),
     Str(String),
     Func(Rc<Function>),
+    /// LTI system (transfer function, zero-pole-gain or state space).
+    Sys(Rc<crate::control::Lti>),
 }
 
 impl Value {
@@ -36,6 +38,7 @@ impl Value {
             Value::Bool(_) => "logical",
             Value::Str(_) => "string",
             Value::Func(_) => "function_handle",
+            Value::Sys(s) => s.type_name(),
         }
     }
     /// Numeric view. Strings convert to their character codes, as in MATLAB.
@@ -44,6 +47,7 @@ impl Value {
             Value::Num(m) | Value::Bool(m) => Ok(m.clone()),
             Value::Str(s) => Ok(Matrix::row_vec(s.chars().map(|c| c as u32 as f64).collect())),
             Value::Func(_) => Err(Error::msg("Cannot use a function handle as a number").hint("call it with arguments, e.g. f(1)")),
+            Value::Sys(_) => Err(sys_as_number()),
         }
     }
     pub fn as_matrix(&self) -> Result<&Matrix> {
@@ -51,6 +55,7 @@ impl Value {
             Value::Num(m) | Value::Bool(m) => Ok(m),
             Value::Str(_) => Err(Error::msg("Expected a number or matrix, got a string")),
             Value::Func(_) => Err(Error::msg("Expected a number or matrix, got a function handle")),
+            Value::Sys(_) => Err(sys_as_number()),
         }
     }
     pub fn as_scalar(&self) -> Result<f64> {
@@ -69,7 +74,7 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => !m.is_empty() && m.data.iter().all(|&x| x != 0.0),
             Value::Str(s) => !s.is_empty(),
-            Value::Func(_) => true,
+            Value::Func(_) | Value::Sys(_) => true,
         }
     }
     pub fn size(&self) -> (usize, usize) {
@@ -77,6 +82,7 @@ impl Value {
             Value::Num(m) | Value::Bool(m) => (m.rows, m.cols),
             Value::Str(s) => (1, s.chars().count()),
             Value::Func(_) => (1, 1),
+            Value::Sys(s) => s.io(),
         }
     }
 
@@ -85,11 +91,17 @@ impl Value {
         match self {
             Value::Str(s) => format!("{name} = {s}\n"),
             Value::Func(f) => format!("{name} = {}\n", f.describe()),
+            Value::Sys(s) => s.display(name),
             Value::Num(m) | Value::Bool(m) if m.is_empty() => format!("{name} = [](0×0)\n"),
             Value::Num(m) | Value::Bool(m) if m.is_scalar() => format!("{name} = {}\n", fmt_num(m.data[0])),
             Value::Num(m) | Value::Bool(m) => format!("{name} =\n\n{}\n", format_matrix(m)),
         }
     }
+}
+
+fn sys_as_number() -> Error {
+    Error::msg("Cannot use a system (tf, zpk or ss) as a number")
+        .hint("get numbers out with tfdata, ssdata, dcgain or pole; combine systems with * + - / and feedback")
 }
 
 pub fn fmt_num(x: f64) -> String {

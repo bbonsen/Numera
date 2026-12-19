@@ -150,7 +150,8 @@ impl Interpreter {
         match &s.kind {
             StmtKind::Expr(e) => {
                 // A bare call like `disp(x)` may return nothing.
-                let vals = self.eval_multi(e, 1)?;
+                // nargout = 0 lets functions like `step(G)` plot instead of returning.
+                let vals = self.eval_multi(e, 0)?;
                 if let Some(v) = vals.into_iter().next() {
                     let is_var = matches!(e, Expr::Ident(n) if self.get_var(n).is_some());
                     let name = if is_var { if let Expr::Ident(n) = e { n.clone() } else { unreachable!() } } else { "ans".into() };
@@ -211,6 +212,7 @@ impl Interpreter {
                         .collect(),
                     Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
                     Value::Func(_) => return Err(Error::msg("Cannot iterate over a function handle")),
+                    Value::Sys(_) => return Err(Error::msg("Cannot iterate over a system")),
                 };
                 for it in items {
                     self.set_var(var, it);
@@ -290,6 +292,7 @@ impl Interpreter {
                 let v = self.eval_expr(a)?;
                 match op {
                     UnOp::Plus => v,
+                    UnOp::Neg if matches!(v, Value::Sys(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
                     UnOp::Neg => Value::Num(v.to_matrix()?.map(|x| -x)),
                     UnOp::Not => Value::Bool(v.to_matrix()?.map(|x| (x == 0.0) as u8 as f64)),
                 }
@@ -516,6 +519,7 @@ impl Interpreter {
             Value::Bool(m) => (m.clone(), false, true),
             Value::Num(m) => (m.clone(), false, false),
             Value::Func(_) => unreachable!(),
+            Value::Sys(_) => return Err(Error::msg("Systems cannot be indexed").hint("get the matrices with ssdata(sys) or the coefficients with tfdata(sys)")),
         };
         let idx = self.resolve_index(args, (m.rows, m.cols))?;
         let out = match idx.as_slice() {
@@ -745,6 +749,9 @@ pub fn vcat(ms: &[Matrix]) -> Result<Matrix> {
 }
 
 pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
+    if let Some(r) = crate::control::binary(op, a, b) {
+        return r;
+    }
     if let (BinOp::Add, Value::Str(x), Value::Str(y)) = (op, a, b) {
         return Ok(Value::Str(format!("{x}{y}")));
     }

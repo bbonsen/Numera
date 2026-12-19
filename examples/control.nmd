@@ -1,0 +1,87 @@
+# Controlling a DC motor's position
+
+*A tour of Numera's control toolbox: models, responses, loop shaping and state feedback.*
+
+## The plant
+
+From voltage to shaft angle, a DC motor with a mechanical time constant of 0.5 s is
+
+$$
+P(s) = \frac{2}{s\,(0.5\,s + 1)} .
+$$
+
+Writing `s = tf("s")` lets us type the model as it appears on paper.
+
+```numera
+s = tf("s");
+P = 2 / (s * (0.5*s + 1))
+pole(P)
+```
+
+## A proportional controller
+
+With gain $k$ in a unity-feedback loop, the closed loop is $T = kP / (1 + kP)$. A larger
+gain is faster but rings more.
+
+```numera
+T1 = feedback(1 * P, 1)
+T4 = feedback(4 * P, 1);
+step(T1, T4)
+stepinfo(T4)
+```
+
+The root locus shows where the closed-loop poles go as the gain grows: the two branches meet
+at $s = -1$ and then leave the real axis, so higher gains give lighter damping.
+
+```numera
+rlocus(P)
+```
+
+## Stability margins
+
+The loop $L = kP$ never reaches $-180°$, so the gain margin is infinite; the phase margin is
+what shrinks as $k$ grows.
+
+```numera
+[Gm, Pm, Wcg, Wcp] = margin(4 * P);
+fprintf("k = 4: phase margin %.1f deg at %.2f rad/s\n", Pm, Wcp);
+margin(4 * P)
+```
+
+A lead compensator adds phase near crossover:
+
+```numera
+C = 4 * (s + 1) / (0.2*s + 1);
+margin(C * P)
+step(feedback(C * P, 1), T4)
+```
+
+## State feedback with LQR
+
+In state-space form the states are angle and speed. LQR weighs angle error against voltage.
+
+```numera
+sys = ss(P);
+[A, B, Cm, D] = ssdata(sys);
+[K, S, e] = lqr(A, B, diag([10 1]), 0.1)
+cl = ss(A - B*K, B, Cm, 0);
+step(cl / dcgain(cl))
+```
+
+`place` puts the closed-loop poles exactly where we ask; here a damping ratio of 0.7:
+
+```numera
+Kp = place(A, B, [-3 3; -3 -3])
+pole(ss(A - B*Kp, B, Cm, 0))
+```
+
+## Going digital
+
+A controller running at 20 Hz sees the zero-order-hold equivalent of the plant.
+
+```numera
+Pd = c2d(P, 0.05)
+Cd = c2d(C, 0.05, "tustin");
+step(feedback(C * P, 1), feedback(Cd * Pd, 1))
+bode(P, Pd)
+```
