@@ -127,7 +127,7 @@ A model file looks like this (`pos` is only used by the editor):
 |---|---|
 | `solver` | `rk4` (default), `euler`, `dopri45` (alias `ode45`); for stiff systems `rosenbrock` (alias `ode23s`, order 2, loose tolerances) or `rodas4` (alias `rodas`, order 4, tight tolerances) |
 | `dt` | Fixed step (and firmware sample time); for adaptive solvers the output interval. Also the default sample time `ts` of discrete blocks |
-| `rtol`, `atol`, `max_step` | Error control of the adaptive solvers (defaults 1e-6, 1e-8, `t_end/10`) |
+| `rtol`, `atol`, `max_step` | Error control of the adaptive solvers (defaults 1e-6, 1e-8, `t_end/10`). The stiff solvers also shorten their steps automatically when values between steps (output points, event times) would be less accurate than the tolerance |
 
 Subsystems are blocks of `"type": "subsystem"` with their own `blocks` and `connections`; their
 `inport`/`outport` blocks are the subsystem's ports, in order. Connect to `"ctrl:2"` (input 2)

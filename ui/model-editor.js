@@ -873,7 +873,7 @@
       if (!st.result) { el("div", { class: "empty" }, body, "Press ▶ Simulate to plot the scopes and outports."); return; }
       const r = st.result;
       const s = r.stats;
-      meta.textContent = `${st.model.solver || "rk4"} · ${s.steps} steps${s.rejected ? ` (${s.rejected} rejected)` : ""} · ${s.rhs_evals} evaluations${s.jacobians ? ` · ${s.jacobians} Jacobians` : ""}${r.events.length ? ` · ${r.events.length} events` : ""} · ${r.t.length} points`;
+      meta.textContent = `${st.model.solver || "rk4"} · ${s.steps} steps${s.rejected ? ` (${s.rejected} rejected${s.dense_rejected ? `, ${s.dense_rejected} for output accuracy` : ""})` : ""} · ${s.rhs_evals} evaluations${s.jacobians ? ` · ${s.jacobians} Jacobians` : ""}${r.events.length ? ` · ${r.events.length} events` : ""} · ${r.t.length} points`;
       const grid = el("div", { class: "me-plots" }, body);
       for (const f of r.figures) {
         const fig = el("figure", { style: "margin:0" }, grid);

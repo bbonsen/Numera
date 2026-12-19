@@ -78,6 +78,10 @@ pub struct SimStats {
     pub rejected: usize,
     pub rhs_evals: usize,
     pub jacobians: usize,
+    /// Stiff solvers: steps rejected only because the dense output (values between steps)
+    /// would have been less accurate than the tolerance; each one lowers an automatic
+    /// step-size cap.
+    pub dense_rejected: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -767,6 +771,8 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
     let mut first = true;
     // f(t, x) from the last stage of the previous step, when nothing changed since
     let mut fsal: Option<Vec<f64>> = None;
+    // automatic step-size cap from the dense-output accuracy (stiff solvers)
+    let mut h_dense = f64::INFINITY;
 
     loop {
         // ---- major time point: sample hits and mode updates at t ----
@@ -811,7 +817,7 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
             .fold(t_end, f64::min);
         let mut jac = None;
         let (t1, step, hh) = loop {
-            let mut hh = h.min(hmax);
+            let mut hh = h.min(hmax).min(h_dense);
             let land = 1.1 * hh >= stop - t;
             if land {
                 hh = stop - t;
@@ -836,11 +842,29 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
             } else {
                 Some(ode::dopri_step(&mut sim, t, &x, &f0, hh, rtol, atol))
             };
+            // The Rosenbrock interpolants are of lower order than the steps (2 and 3), so long
+            // steps would make the output grid and event times between them inaccurate. Their
+            // estimated error therefore sets an automatic step-size cap `h_dense`: lowered
+            // when it rejects a step, relaxed slowly while the interpolation is comfortably
+            // accurate. (Dormand–Prince's interpolant has the method's own 4th order.)
+            let de = match &step {
+                Some(s) if stiff && s.err <= 1.0 => ode::dense_error(s, &x, &f0, hh, rtol, atol),
+                _ => 0.0,
+            };
             match step {
-                Some(s) if s.err <= 1.0 && s.x1.iter().all(|v| v.is_finite()) => {
+                Some(s) if s.err <= 1.0 && de <= 1.0 && s.x1.iter().all(|v| v.is_finite()) => {
                     let grow = if s.err == 0.0 { 5.0 } else { (0.9 * s.err.powf(-1.0 / order)).clamp(0.2, 5.0) };
                     h = hh * grow;
+                    if de < 0.3 && hh >= 0.5 * h_dense {
+                        h_dense *= 1.2;
+                    }
                     break (if land { stop } else { t + hh }, s, hh);
+                }
+                Some(s) if s.err <= 1.0 && de > 1.0 && s.x1.iter().all(|v| v.is_finite()) => {
+                    sim.out.stats.rejected += 1;
+                    sim.out.stats.dense_rejected += 1;
+                    h_dense = hh * (0.9 * de.powf(-1.0 / order)).clamp(0.1, 0.5);
+                    h = h.min(h_dense);
                 }
                 s => {
                     sim.out.stats.rejected += 1;

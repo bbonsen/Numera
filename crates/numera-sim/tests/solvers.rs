@@ -60,6 +60,21 @@ const STIFF: &str = r#"{"name":"stiff","dt":0.1,"t_end":30,"solver":"SOLVER","rt
   "connections":[["cos","e:1"],["x","e:2"],["e","k"],["k","d:1"],["sin","d:2"],["d","x"],["x","y"]]}"#;
 
 #[test]
+fn stiff_solvers_limit_steps_so_dense_output_meets_tolerance() {
+    // Rodas4 takes very long steps here at rtol 1e-3; without the automatic cap from the
+    // dense-output error, grid points between steps were off by 0.16.
+    for solver in ["rodas4", "rosenbrock"] {
+        let r = sim(&STIFF.replace("SOLVER", solver));
+        let max_err = r.t.iter().zip(&r.signals["y"]).map(|(t, v)| (v - t.cos()).abs()).fold(0.0, f64::max);
+        assert!(max_err < 3e-3, "{solver}: grid error {max_err} ({:?})", r.stats);
+        assert!(r.stats.dense_rejected > 0 && r.stats.dense_rejected < 50, "{solver}: {:?}", r.stats);
+    }
+    // the cap relaxes again and does not cause repeated rejections
+    let r = sim(&ROBERTSON.replace("SOLVER", "rosenbrock").replace("RTOL", "1e-4").replace("1e-12", "1e-9"));
+    assert!(r.stats.rejected < 20 && r.stats.steps < 200, "{:?}", r.stats);
+}
+
+#[test]
 fn rosenbrock_solves_stiff_problem_with_few_steps() {
     let ros = sim(&STIFF.replace("SOLVER", "rosenbrock"));
     for (t, v) in ros.t.iter().zip(&ros.signals["y"]) {

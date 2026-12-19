@@ -135,6 +135,19 @@ pub fn dopri_step(f: &mut dyn Rhs, t: f64, x: &[f64], f0: &[f64], h: f64, rtol: 
     Step { f1: k[6].clone(), dense: Dense::Dopri { x0: x.to_vec(), h, k }, x1, err }
 }
 
+/// Estimated error of the dense output at the middle of a step, as a weighted norm like
+/// [`Step::err`]: the difference between the method's interpolant and the cubic Hermite
+/// interpolant through (x0, f0) and (x1, f1), which has its own, independent O(h⁴) error.
+/// Used to keep steps short enough that values between steps (output grid points and
+/// event locations) are as accurate as the steps themselves.
+pub fn dense_error(step: &Step, x0: &[f64], f0: &[f64], h: f64, rtol: f64, atol: f64) -> f64 {
+    let n = x0.len();
+    let mut mid = vec![0.0; n];
+    step.dense.eval(0.5, &mut mid);
+    let diff: Vec<f64> = (0..n).map(|i| mid[i] - (0.5 * (x0[i] + step.x1[i]) + h / 8.0 * (f0[i] - step.f1[i]))).collect();
+    err_norm(&diff, x0, &step.x1, rtol, atol)
+}
+
 /// Finite-difference Jacobian ∂f/∂x and time derivative ∂f/∂t at (t, x), with f0 = f(t, x).
 /// Forward differences cost n + 1 evaluations; `central` differences cost 2n + 2 but are
 /// accurate to ~1e-10 instead of ~1e-8, which Rodas4 needs to keep its order at tight

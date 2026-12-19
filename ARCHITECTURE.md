@@ -206,6 +206,14 @@ MVP: `plot(x, y)` writes an SVG line plot.
      computes its output (with feedthrough for ZOH and biproper discrete TFs), holds it until the
      next hit, then updates its state. Adaptive solvers land exactly on every hit; fixed-step
      solvers need `ts` to be a whole multiple of `dt`.
+   - **Dense-output accuracy** — the Rosenbrock interpolants are of lower order (2 for
+     `rosenbrock`, 3 for `rodas4`) than the steps, so long steps would make output points and
+     located events between steps inaccurate. After each step the interpolant is compared at
+     the midpoint with the cubic Hermite interpolant through both ends; if they differ by more
+     than the tolerance, the step is rejected and an automatic step-size cap is set, which
+     relaxes by 1.2× per step while the difference stays below 0.3 of the tolerance. (A plain
+     extra term in the error estimate made the controller oscillate: the interpolation error
+     can grow by 100× when the step doubles.) Dormand–Prince's 4th-order interpolant needs no cap.
 5. Results: the `dt` output grid (plus event times), events and solver statistics.
 
 Tests (`crates/numera-sim/tests/solvers.rs`) check each solver against analytic or reference

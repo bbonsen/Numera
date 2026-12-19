@@ -222,7 +222,7 @@ fn model_command(cmd: &str, args: &Json) -> Result<Json, String> {
                 "t": r.t,
                 "signals": r.signals,
                 "events": r.events,
-                "stats": { "steps": r.stats.steps, "rejected": r.stats.rejected, "rhs_evals": r.stats.rhs_evals, "jacobians": r.stats.jacobians },
+                "stats": { "steps": r.stats.steps, "rejected": r.stats.rejected, "rhs_evals": r.stats.rhs_evals, "jacobians": r.stats.jacobians, "dense_rejected": r.stats.dense_rejected },
                 "figures": figures,
             }))
         }
