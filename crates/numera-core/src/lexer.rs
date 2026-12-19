@@ -122,6 +122,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
         if c == '"' || (c == '\'' && !is_transpose) {
             let q = c;
             i += 1;
+            let math = if q == '"' { math_spans(&chars, i) } else { Vec::new() };
             let mut s = String::new();
             loop {
                 match chars.get(i) {
@@ -135,7 +136,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                             break;
                         }
                     }
-                    Some('\\') if q == '"' => {
+                    Some('\\') if q == '"' && !(math.iter().any(|&(a, b)| a <= i && i < b) && chars.get(i + 1) != Some(&'"')) => {
                         let e = chars.get(i + 1).copied().unwrap_or('\\');
                         s.push(match e {
                             'n' => '\n',
@@ -182,6 +183,27 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
     toks.push(Token { tok: Tok::Newline, line });
     toks.push(Token { tok: Tok::Eof, line });
     Ok(toks)
+}
+
+/// Ranges of `$…$` math in a double-quoted string starting at `start`, as (open, close)
+/// char indices. Inside them backslashes are kept as written, so LaTeX such as `"$\theta$"`
+/// is not read as the escape `\t`. A `$` without a partner, or written `\$`, is not math.
+fn math_spans(chars: &[char], start: usize) -> Vec<(usize, usize)> {
+    let mut dollars = Vec::new();
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '"' if chars.get(i + 1) == Some(&'"') => i += 2,
+            '"' | '\n' => break,
+            '$' => {
+                dollars.push(i);
+                i += if chars.get(i + 1) == Some(&'$') { 2 } else { 1 };
+            }
+            _ => i += 1,
+        }
+    }
+    dollars.as_chunks::<2>().0.iter().map(|&[a, b]| (a, b)).collect()
 }
 
 #[cfg(test)]

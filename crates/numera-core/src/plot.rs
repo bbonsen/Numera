@@ -3,6 +3,7 @@
 //! The [`Figure`] struct is the seed of the plot specification described in
 //! ARCHITECTURE.md §6; the GUI will render the same struct interactively.
 
+use crate::tex::{svg_label, Anchor};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,13 +29,11 @@ pub struct Figure {
     pub ylabel: Option<String>,
     pub grid: bool,
     pub series: Vec<Series>,
+    /// A typeset formula instead of a plot (made by `show()`): LaTeX math, or text with `$…$`.
+    pub math: Option<String>,
 }
 
 const PALETTE: &[&str] = &["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#ea580c", "#0891b2", "#4b5563"];
-
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
 
 /// "Nice" tick positions covering [lo, hi].
 fn ticks(lo: f64, hi: f64, target: usize) -> Vec<f64> {
@@ -60,6 +59,9 @@ fn fmt_tick(v: f64) -> String {
 
 impl Figure {
     pub fn to_svg(&self) -> String {
+        if let Some(m) = &self.math {
+            return crate::tex::display_svg(m);
+        }
         let (w, h) = (640.0, 400.0);
         let (ml, mr, mt, mb) = (64.0, 20.0, if self.title.is_some() { 40.0 } else { 20.0 }, 52.0);
         let pw = w - ml - mr;
@@ -155,16 +157,16 @@ impl Figure {
             let y = mt + 14.0 + k as f64 * 16.0;
             let x = ml + pw - 120.0;
             let _ = write!(s, r#"<line x1="{x}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{}" stroke-width="2.5"/>"#, y - 4.0, x + 16.0, y - 4.0, PALETTE[i % PALETTE.len()]);
-            let _ = write!(s, r##"<text x="{:.1}" y="{y:.1}" fill="#111827">{}</text>"##, x + 22.0, esc(l));
+            s.push_str(&svg_label(l, &format!("translate({:.1} {y:.1})", x + 22.0), 12.0, Anchor::Start, "#111827", ""));
         }
         if let Some(t) = &self.title {
-            let _ = write!(s, r##"<text x="{:.1}" y="24" text-anchor="middle" font-size="15" font-weight="600" fill="#111827">{}</text>"##, ml + pw / 2.0, esc(t));
+            s.push_str(&svg_label(t, &format!("translate({:.1} 24)", ml + pw / 2.0), 15.0, Anchor::Middle, "#111827", r#" font-weight="600""#));
         }
         if let Some(t) = &self.xlabel {
-            let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" text-anchor="middle" fill="#111827">{}</text>"##, ml + pw / 2.0, h - 12.0, esc(t));
+            s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, h - 12.0), 12.0, Anchor::Middle, "#111827", ""));
         }
         if let Some(t) = &self.ylabel {
-            let _ = write!(s, r##"<text transform="translate(16 {:.1}) rotate(-90)" text-anchor="middle" fill="#111827">{}</text>"##, mt + ph / 2.0, esc(t));
+            s.push_str(&svg_label(t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, "#111827", ""));
         }
         s.push_str("</svg>\n");
         s

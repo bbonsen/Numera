@@ -17,6 +17,7 @@ pub mod matrix;
 pub mod notebook;
 pub mod parser;
 pub mod plot;
+pub mod tex;
 pub mod value;
 
 pub use error::{Error, Result};

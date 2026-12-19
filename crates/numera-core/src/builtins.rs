@@ -134,8 +134,8 @@ pub fn register_all(it: &mut Interpreter) {
         if m.is_vector() {
             let n = m.numel();
             let mut d = Matrix::zeros(n, n);
-            for i in 0..n {
-                d.set(i, i, m.data[i]);
+            for (i, &v) in m.data.iter().enumerate() {
+                d.set(i, i, v);
             }
             num(d)
         } else {
@@ -549,6 +549,40 @@ pub fn register_all(it: &mut Interpreter) {
     );
 
     // ---- output & strings ----
+    it.register(
+        "latex",
+        "latex(x) — LaTeX source for a number or matrix; latex(p, \"s\") — the polynomial p (highest power first) in s.\n  Use it in labels and formulas: show(sprintf('A = %s', latex(A)))",
+        |_, a, _| {
+            let v = arg(&a, 0)?;
+            if let Value::Str(s) = v {
+                return one(Value::Str(s.clone()));
+            }
+            let m = v.to_matrix()?;
+            if let Some(var) = a.get(1) {
+                return one(Value::Str(crate::tex::latex_poly(&m.data, var.as_str()?)));
+            }
+            one(Value::Str(crate::tex::latex_matrix(&m)))
+        },
+    );
+    it.register(
+        "show",
+        "show(f) — display a typeset formula, written in LaTeX math: show('\\frac{d}{dt} x = A x + B u').\n  show('text with $math$') mixes text and math; show(A) shows a matrix; show('A', A) shows A = [...].\n  Tip: use single quotes, or keep LaTeX inside $…$ in double quotes, so backslashes stay as written.",
+        |it, a, _| {
+            let as_tex = |v: &Value| -> Result<String> {
+                match v {
+                    Value::Str(s) => Ok(s.clone()),
+                    other => Ok(crate::tex::latex_matrix(&other.to_matrix()?)),
+                }
+            };
+            let src = match a.len() {
+                0 => return Err(Error::msg("show needs a formula or a value").hint("for example show('e^{i\\pi} + 1 = 0')")),
+                1 => as_tex(&a[0])?,
+                _ => format!("{} = {}", a[0].as_str()?, as_tex(&a[1])?),
+            };
+            it.figures.push(crate::plot::Figure { math: Some(src), ..Default::default() });
+            Ok(vec![])
+        },
+    );
     it.register("disp", "disp(x) — print a value without its name", |it, a, _| {
         let s = match arg(&a, 0)? {
             Value::Str(s) => format!("{s}\n"),
@@ -752,7 +786,7 @@ fn make_figure(a: &[Value], kind: PlotKind) -> Result<Figure> {
             "ylabel" => fig.ylabel = Some(val),
             "grid" => fig.grid = val != "off",
             "legend" => {
-                for (s, l) in fig.series.iter_mut().zip(val.split(',')) {
+                for (s, l) in fig.series.iter_mut().zip(crate::tex::split_outside_math(&val, ',')) {
                     s.label = Some(l.trim().to_string());
                 }
             }
@@ -774,6 +808,18 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
         }
     }
     let chars: Vec<char> = fmt.chars().collect();
+    // Inside $…$ (LaTeX math) backslashes are kept as written, so '$\theta$' stays LaTeX.
+    let mut dollars = Vec::new();
+    let mut j = 0;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' => j += 1,
+            '$' => dollars.push(j),
+            _ => {}
+        }
+        j += 1;
+    }
+    let in_math = |i: usize| dollars.as_chunks::<2>().0.iter().any(|[a, b]| *a < i && i < *b);
     let mut out = String::new();
     let mut k = 0;
     loop {
@@ -781,13 +827,17 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
         let mut used_any = false;
         while i < chars.len() {
             let c = chars[i];
-            if c == '\\' && i + 1 < chars.len() {
-                out.push(match chars[i + 1] {
-                    'n' => '\n',
-                    't' => '\t',
-                    '\\' => '\\',
-                    o => o,
-                });
+            if c == '\\' && i + 1 < chars.len() && !in_math(i) {
+                match chars[i + 1] {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    '\\' | '"' | '\'' | '$' | '%' => out.push(chars[i + 1]),
+                    // anything else (such as LaTeX's \frac) is kept as written
+                    o => {
+                        out.push('\\');
+                        out.push(o);
+                    }
+                }
                 i += 2;
                 continue;
             }
@@ -965,8 +1015,8 @@ fn ode45(it: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<Vec<Val
     }
     let mut y = Matrix::zeros(ts.len(), n);
     for (r, row) in xs.iter().enumerate() {
-        for c in 0..n {
-            y.set(r, c, row[c]);
+        for (c, &v) in row.iter().take(n).enumerate() {
+            y.set(r, c, v);
         }
     }
     Ok(vec![Value::Num(Matrix::col_vec(ts)), Value::Num(y)])

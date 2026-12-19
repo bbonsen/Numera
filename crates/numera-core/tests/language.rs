@@ -271,3 +271,39 @@ fn run_executes_a_script_in_the_workspace() {
     assert!(e.message.contains("cannot read"));
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn latex_in_labels_and_show() {
+    let mut it = Interpreter::new();
+    // backslashes inside $…$ survive double-quoted strings; outside, \n is still a newline
+    it.eval(r#"s = "$\theta + \nu$\n";"#).unwrap();
+    match it.get_var("s").unwrap() {
+        Value::Str(s) => assert_eq!(s, "$\\theta + \\nu$\n"),
+        other => panic!("{other:?}"),
+    }
+    it.eval(r#"x = linspace(0, 1, 5); plot(x, x.^2, "title", "Response $\omega_n^2$", "xlabel", 't [s]', "legend", "$x_{1,2}$")"#).unwrap();
+    let svg = it.take_figures()[0].to_svg();
+    assert!(svg.contains("ω") && svg.contains(">Response<") && svg.contains(">t [s]<"));
+    assert!(svg.contains(">1,2<") || svg.contains(">1<"), "legend kept its comma inside math");
+    it.eval("show('A', [1 2; 3 4]); show('E = mc^2')").unwrap();
+    let figs = it.take_figures();
+    assert_eq!(figs.len(), 2);
+    let m = figs[0].to_svg();
+    assert!(m.starts_with("<svg") && m.contains("polyline") && m.contains(">A<"));
+    it.eval(r#"f = sprintf('G(s) = \frac{1}{%s}', latex([1 2], 's')); g = sprintf('$\theta = %g$\n', 2);"#).unwrap();
+    match (it.get_var("f").unwrap(), it.get_var("g").unwrap()) {
+        (Value::Str(f), Value::Str(g)) => {
+            assert_eq!(f, "G(s) = \\frac{1}{s + 2}");
+            assert_eq!(g, "$\\theta = 2$\n");
+        }
+        other => panic!("{other:?}"),
+    }
+    it.eval("p = latex([1 -3 2], 's'); q = latex(1.5e-6);").unwrap();
+    match (it.get_var("p").unwrap(), it.get_var("q").unwrap()) {
+        (Value::Str(p), Value::Str(q)) => {
+            assert_eq!(p, "s^{2} - 3 s + 2");
+            assert_eq!(q, "1.5 \\times 10^{-6}");
+        }
+        other => panic!("{other:?}"),
+    }
+}

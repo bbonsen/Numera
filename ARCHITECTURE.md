@@ -124,22 +124,35 @@ plot(t, exp(-0.2*t).*cos(1.4*t))
 MVP: `numera notebook run paper.nmd` executes cells and writes `paper.out.md` with results
 and SVG plots embedded.
 
-### 4.1 Typeset formatting in the language (planned)
+### 4.1 Typeset formatting in the language (first part done)
 
-Math written in code should look like the math in the text around it. The plan is
-LaTeX-style markup in strings and typeset output of results:
+Math written in code should look like the math in the text around it, through
+LaTeX-style markup in strings and typeset output of results.
 
-- **Math in strings:** text between `$…$` in plot titles, axis labels, legends and
-  annotations is typeset, for example `title("Step response of $G(s) = \frac{1}{s^2 + 2\zeta s + 1}$")`.
-  The SVG renderer lays it out itself (Typst math or a small TeX-math subset), so figures need
-  no browser or LaTeX install and look the same in the app, in HTML and in PDF.
-- **Typeset results:** `disp(x, "tex")` or `latex(x)` returns the LaTeX for a matrix, a
-  polynomial, a transfer function or (later) a symbolic expression. `show(x)` displays it
-  typeset in the notebook and console instead of as plain text.
+**Done** (`numera-core/src/tex.rs`): a small TeX-math typesetter that draws straight to SVG.
+It parses a LaTeX math subset (Greek, operators and relations, `^`/`_`, `\frac`, `\sqrt[n]`,
+`\left…\right`, `\text`, `\mathrm`/`\mathbf`/`\mathbb`/`\mathcal`, accents, `\sum`/`\int`/`\lim`
+with limits, `matrix`/`pmatrix`/`bmatrix`/`vmatrix`/`cases`/`aligned`) and lays it out with TeX's
+atom classes and spacing, using estimated glyph widths; bars, radicals, delimiters and
+accents are drawn as shapes. Unknown commands are shown as written, never an error.
+
+- `$…$` in plot titles, axis labels and legends is typeset (legends split on commas outside math).
+- `show(f)`, `show(A)` and `show('A', A)` emit a typeset formula as an output figure (an SVG in
+  `currentColor`, so it suits light and dark themes and is saved with the notebook like a plot).
+- `latex(x)` / `latex(p, 's')` give LaTeX for numbers (`1.5 \times 10^{-6}`), matrices and polynomials.
+- Backslashes stay as written inside `$…$` in double-quoted strings and `sprintf` formats, so
+  `"$\theta$"` is not read as the escape `\t`. Single-quoted strings never use escapes.
+
+**Still planned:**
+
+- **Annotations:** `text(x, y, '…')` and arrow labels inside plots, with the same math support.
+- **Typeset results** for more values: transfer functions and state-space models (with the
+  control toolbox), symbolic expressions (phase 4), and an option to display every result typeset.
+- Better metrics: measure glyphs with a bundled math font so spacing is exact everywhere.
 - **Formatted text:** `sprintf`/`fprintf` gain a `%tex` (and `%ltx` for matrices)
   conversion, so a sentence with typeset numbers and units can be printed from code.
-- **Output cells** can contain typeset blocks next to plain text and figures. They are stored
-  in `.nmd` as `$$…$$` Markdown math, so the file stays readable.
+- **Output cells:** store `show()` output in `.nmd` as `$$…$$` Markdown math next to (or instead
+  of) the SVG, so the file stays readable and PDF/ODT export can typeset it natively.
 
 ### 4.2 Document export: PDF and ODF (planned)
 
@@ -306,7 +319,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, function help, HTML export, browser mode. ✅ File browser. Next: CodeMirror editor, interrupting long runs, PDF/ODT export (phase 4b), installers in CI for all three OSes. |
 | **3 — Plots & data** | `numera-plot` with 25+ plot types; `numera-data` with Polars tables and file readers. |
 | **4 — Symbolic** | `numera-sym` phase 1; LaTeX output in notebooks; PDF export via Typst. |
-| **4b — Typesetting & export** | LaTeX-style math in plot text and printed output, `latex()`/`show()` for typeset results (§4.1); notebook export to PDF via Typst and to ODF `.odt` with MathML (§4.2). |
+| **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()`. Next: LaTeX-style math in plot text and printed output, `latex()`/`show()` for typeset results (§4.1); notebook export to PDF via Typst and to ODF `.odt` with MathML (§4.2). |
 | **5 — Control toolbox** | `tf`, `ss`, `zpk`, `c2d`, `bode`, `nyquist`, `rlocus`, `step`, `lqr`, `place`, `margin`. |
 | **6 — Simulator** | Graphical editor, subsystems, adaptive & stiff solvers, zero crossings, discrete multirate. |
 | **7 — Firmware** | Target packages (STM32, RP2040, ESP32), fixed-point, SIL back-to-back tests, HIL hooks. |

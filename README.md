@@ -16,11 +16,12 @@ and an MCP server for AI agents.**
 | Friendly errors | Line numbers and hints: *"did you mean element-wise `.*`?"*, *"did you mean `sin`?"* |
 | ODEs | `ode45` (adaptive Dormand–Prince) |
 | Plots | `plot`, `scatter`, `bar`, `stairs` → SVG |
+| Typeset math | LaTeX math between `$…$` in plot titles, axis labels and legends; `show('\frac{a}{b}')` displays a formula, `show('A', A)` a matrix; `latex(x)` and `latex(p, 's')` give LaTeX for numbers, matrices and polynomials. Typeset by Numera itself, so no LaTeX install is needed |
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
 | Simulation | Block diagrams in JSON: step, sine, ramp, constant, inport, gain, sum, product, saturation, integrator, transfer function, state space, PID, scope, outport; Euler/RK4; clear algebraic-loop errors |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs), verified against the simulator |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
-| Desktop app | Tauri app with notebook, console, variables and function help; same UI in the browser via `numera web` |
+| Desktop app | Tauri app with notebook, console, variables, file browser and function help; same UI in the browser via `numera web` |
 
 ## Build
 
