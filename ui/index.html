@@ -28,6 +28,7 @@
   <aside class="sidebar">
     <div class="tabs" role="tablist">
       <button role="tab" class="tab active" data-tab="vars" aria-selected="true">Variables</button>
+      <button role="tab" class="tab" data-tab="files" aria-selected="false">Files</button>
       <button role="tab" class="tab" data-tab="funcs" aria-selected="false">Functions</button>
     </div>
     <section class="panel" id="panel-vars">
@@ -36,6 +37,15 @@
         <tbody id="varsBody"></tbody>
       </table>
       <p class="empty" id="varsEmpty">No variables yet. Run some code to see them here.</p>
+    </section>
+    <section class="panel hidden" id="panel-files">
+      <div class="files-bar">
+        <button id="filesUp" title="Parent folder (Backspace)" aria-label="Parent folder">↑</button>
+        <input id="filesPath" spellcheck="false" autocomplete="off" title="Current folder — relative paths in your code start here. Type a path and press Enter." aria-label="Current folder">
+        <button id="filesRefresh" title="Refresh" aria-label="Refresh">⟳</button>
+      </div>
+      <ul class="files" id="filesList" role="listbox" tabindex="0" aria-label="Files in the current folder"></ul>
+      <p class="files-hint">Double-click: open a notebook, run a <code>.nm</code> script, simulate a model, or enter a folder.</p>
     </section>
     <section class="panel hidden" id="panel-funcs">
       <input id="funcSearch" type="search" placeholder="Search functions…" autocomplete="off" spellcheck="false">

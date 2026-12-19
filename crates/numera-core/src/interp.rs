@@ -101,6 +101,13 @@ impl Interpreter {
         (std::mem::take(&mut self.output), res.err())
     }
 
+    /// Execute source in the current workspace, keeping output buffered — for builtins
+    /// such as `run("script.nm")` that execute code from inside a running program.
+    pub fn exec_source(&mut self, src: &str) -> Result<()> {
+        let stmts = parse(src)?;
+        self.exec_block(&stmts).map(|_| ())
+    }
+
     pub fn print(&mut self, s: &str) {
         self.output.push_str(s);
     }

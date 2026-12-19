@@ -78,6 +78,46 @@ fn enter_folder_of(path: &str) {
     }
 }
 
+/// List a folder and make it the current folder (relative paths in code resolve from it).
+/// `path` may be relative to the current folder; omitted = the current folder.
+fn list_dir(path: Option<&str>, show_hidden: bool) -> Result<Json, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let target = match path {
+        Some(p) if !p.is_empty() => {
+            let p = std::path::Path::new(p);
+            if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) }
+        }
+        _ => cwd,
+    };
+    let dir = std::fs::canonicalize(&target).map_err(|e| format!("cannot open folder {}: {e}", target.display()))?;
+    let read = std::fs::read_dir(&dir).map_err(|e| format!("cannot read folder {}: {e}", dir.display()))?;
+    let mut entries: Vec<(bool, String, u64)> = Vec::new();
+    for e in read.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        // follow symlinks so a linked folder is shown as a folder
+        let meta = std::fs::metadata(e.path()).or_else(|_| e.metadata());
+        let Ok(meta) = meta else { continue };
+        entries.push((meta.is_dir(), name, meta.len()));
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    let truncated = entries.len() > 2000;
+    entries.truncate(2000);
+    std::env::set_current_dir(&dir).map_err(|e| format!("cannot enter folder {}: {e}", dir.display()))?;
+    Ok(json!({
+        "path": dir.to_string_lossy(),
+        "parent": dir.parent().map(|p| p.to_string_lossy().into_owned()),
+        "truncated": truncated,
+        "entries": entries.iter().map(|(is_dir, name, size)| json!({
+            "name": name,
+            "kind": if *is_dir { "dir" } else { "file" },
+            "size": if *is_dir { Json::Null } else { json!(size) },
+        })).collect::<Vec<_>>(),
+    }))
+}
+
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -207,6 +247,7 @@ impl Kernel {
                 ))
             }
             "render_markdown" => Ok(json!({ "html": render_markdown(str_arg(args, "text")?) })),
+            "list_dir" => list_dir(args.get("path").and_then(Json::as_str), args.get("show_hidden").and_then(Json::as_bool).unwrap_or(false)),
             "open_notebook" => {
                 let path = str_arg(args, "path")?;
                 let text = std::fs::read_to_string(path).map_err(|e| format!("cannot open {path}: {e}"))?;
@@ -238,6 +279,9 @@ impl Kernel {
 mod tests {
     use super::*;
 
+    /// Tests that change the process's current folder must not run at the same time.
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn eval_returns_output_figures_and_variables() {
         let mut k = Kernel::new();
@@ -261,7 +305,28 @@ mod tests {
     }
 
     #[test]
+    fn list_dir_sorts_folders_first_and_enters_folder() {
+        let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("numera_ls_{}", std::process::id()));
+        std::fs::create_dir_all(base.join("zeta_dir")).unwrap();
+        std::fs::write(base.join("Alpha.nm"), "x = 1").unwrap();
+        std::fs::write(base.join(".hidden"), "").unwrap();
+        let mut k = Kernel::new();
+        let r = k.handle("list_dir", &json!({ "path": base.to_str().unwrap() })).unwrap();
+        let names: Vec<&str> = r["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["zeta_dir", "Alpha.nm"]);
+        assert_eq!(r["entries"][0]["kind"], "dir");
+        // relative navigation from the new current folder
+        let r = k.handle("list_dir", &json!({ "path": "zeta_dir" })).unwrap();
+        assert!(r["path"].as_str().unwrap().ends_with("zeta_dir"));
+        let r = k.handle("list_dir", &json!({ "path": ".." })).unwrap();
+        assert!(r["path"].as_str().unwrap().ends_with(&format!("numera_ls_{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn notebook_save_and_open() {
+        let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut k = Kernel::new();
         let p = std::env::temp_dir().join(format!("numera_kernel_{}.nmd", std::process::id()));
         let p = p.to_str().unwrap();

@@ -63,6 +63,7 @@ function run(code) {
     try {
       const r = await call("eval", { code });
       renderVariables(r.variables);
+      if (filesVisible()) listFiles();
       return r;
     } finally {
       setBusy(-1);
@@ -362,6 +363,7 @@ async function openNotebook() {
   try {
     const r = await call("open_notebook", { path });
     loadCells(r.cells, r.path);
+    if (filesVisible()) listFiles();
   } catch (e) {
     toast(String(e), true);
   }
@@ -379,6 +381,7 @@ async function saveNotebook(saveAs = false) {
     nb.path = path;
     markDirty(false);
     toast(`Saved ${fileName()}`);
+    if (filesVisible()) listFiles();
   } catch (e) {
     toast(String(e), true);
   }
@@ -447,14 +450,136 @@ function renderFunctions() {
   }
 }
 
-document.querySelectorAll(".tab").forEach((t) =>
-  t.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((x) => { x.classList.toggle("active", x === t); x.setAttribute("aria-selected", x === t); });
-    $("#panel-vars").classList.toggle("hidden", t.dataset.tab !== "vars");
-    $("#panel-funcs").classList.toggle("hidden", t.dataset.tab !== "funcs");
-    if (t.dataset.tab === "funcs") $("#funcSearch").focus();
-  }),
-);
+// ---------------------------------------------------------------- file browser
+// The Files tab shows the kernel's current folder. Browsing a folder makes it the
+// current folder, so relative paths in code (load, run, simulate) resolve from it.
+const files = { path: "", entries: [], selected: null };
+const FILE_ICONS = [
+  [/\.nmodel\.json$/i, "◇", "model"],
+  [/\.(nmd|md)$/i, "▤", "notebook"],
+  [/\.nm$/i, "ƒ", "script"],
+  [/\.(csv|tsv|txt|dat|json)$/i, "▦", "data"],
+  [/\.(svg|png|jpe?g|gif)$/i, "▨", "image"],
+];
+const fileKind = (name) => FILE_ICONS.find(([re]) => re.test(name)) || [null, "·", "file"];
+const quoteStr = (s) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+const filesVisible = () => !$("#panel-files").classList.contains("hidden");
+
+function fmtSize(n) {
+  if (n == null) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} kB`;
+  return `${(n / 1048576).toFixed(1)} MB`;
+}
+
+async function listFiles(path) {
+  try {
+    const r = await call("list_dir", path ? { path } : {});
+    const changed = r.path !== files.path;
+    Object.assign(files, { path: r.path, parent: r.parent, entries: r.entries });
+    if (changed) files.selected = null;
+    try { localStorage.setItem("numera.folder", r.path); } catch {}
+    renderFiles(r.truncated);
+  } catch (e) {
+    toast(String(e), true);
+    $("#filesPath").value = files.path;
+  }
+}
+
+function renderFiles(truncated = false) {
+  const pathBox = $("#filesPath");
+  pathBox.value = files.path;
+  pathBox.scrollLeft = pathBox.scrollWidth; // keep the folder's own name in view
+  $("#filesUp").disabled = !files.parent;
+  const list = $("#filesList");
+  list.innerHTML = "";
+  for (const f of files.entries) {
+    const li = document.createElement("li");
+    const [, icon, kind] = f.kind === "dir" ? [null, "▸", "folder"] : fileKind(f.name);
+    li.className = `file ${kind}`;
+    li.setAttribute("role", "option");
+    li.dataset.name = f.name;
+    li.innerHTML = `<span class="ficon">${icon}</span><span class="fname"></span><span class="fsize">${fmtSize(f.size)}</span>`;
+    $(".fname", li).textContent = f.name;
+    li.title = f.kind === "dir" ? `${f.name}/ — double-click to open` : `${f.name} — ${fileAction(f).label}`;
+    if (f.name === files.selected) li.classList.add("active");
+    li.addEventListener("click", () => selectFile(f.name));
+    li.addEventListener("dblclick", () => openEntry(f));
+    list.appendChild(li);
+  }
+  if (!files.entries.length) list.innerHTML = '<li class="empty">This folder is empty.</li>';
+  if (truncated) list.insertAdjacentHTML("beforeend", '<li class="empty">Showing the first 2000 items.</li>');
+}
+
+function selectFile(name) {
+  files.selected = name;
+  document.querySelectorAll("#filesList li.file").forEach((li) => li.classList.toggle("active", li.dataset.name === name));
+  document.querySelector("#filesList li.active")?.scrollIntoView({ block: "nearest" });
+}
+
+function joinPath(dir, name) {
+  const sep = dir.includes("\\") && !dir.includes("/") ? "\\" : "/";
+  return dir.endsWith(sep) ? dir + name : dir + sep + name;
+}
+
+function fileAction(f) {
+  const kind = fileKind(f.name)[2];
+  if (kind === "notebook") return { label: "double-click to open the notebook", run: () => openNotebookAt(joinPath(files.path, f.name)) };
+  if (kind === "script") return { label: "double-click to run it in the console", run: () => consoleRun(`run(${quoteStr(f.name)})`) };
+  if (kind === "model")
+    return {
+      label: "double-click to simulate and plot",
+      run: () => consoleRun(`[t, y] = simulate(${quoteStr(f.name)}); plot(t, y, "title", ${quoteStr(f.name.replace(/\.nmodel\.json$/i, ""))})`),
+    };
+  return { label: "no viewer for this file type yet", run: () => toast(`Numera has no viewer for ${f.name} yet`) };
+}
+
+function openEntry(f) {
+  if (f.kind === "dir") listFiles(joinPath(files.path, f.name));
+  else fileAction(f).run();
+}
+
+async function openNotebookAt(path) {
+  if (nb.dirty && !confirm("Discard unsaved changes?")) return;
+  try {
+    const r = await call("open_notebook", { path });
+    loadCells(r.cells, r.path);
+    if (filesVisible()) listFiles();
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
+$("#filesUp").addEventListener("click", () => files.parent && listFiles(files.parent));
+$("#filesRefresh").addEventListener("click", () => listFiles(files.path));
+$("#filesPath").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); listFiles(e.target.value.trim()); $("#filesList").focus(); }
+  else if (e.key === "Escape") { e.target.value = files.path; e.target.blur(); }
+});
+$("#filesList").addEventListener("keydown", (e) => {
+  const names = files.entries.map((f) => f.name);
+  const i = names.indexOf(files.selected);
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    const j = i < 0 ? 0 : Math.max(0, Math.min(names.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)));
+    if (names.length) selectFile(names[j]);
+  } else if (e.key === "Enter" && i >= 0) {
+    e.preventDefault();
+    openEntry(files.entries[i]);
+  } else if (e.key === "Backspace" && files.parent) {
+    e.preventDefault();
+    listFiles(files.parent);
+  }
+});
+
+function showTab(name) {
+  document.querySelectorAll(".tab").forEach((x) => { x.classList.toggle("active", x.dataset.tab === name); x.setAttribute("aria-selected", x.dataset.tab === name); });
+  for (const p of ["vars", "files", "funcs"]) $(`#panel-${p}`).classList.toggle("hidden", p !== name);
+  try { localStorage.setItem("numera.tab", name); } catch {}
+  if (name === "funcs") $("#funcSearch").focus();
+  if (name === "files") listFiles(files.path || undefined);
+}
+document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
 $("#funcSearch").addEventListener("input", renderFunctions);
 
 // ---------------------------------------------------------------- console
@@ -553,6 +678,13 @@ window.addEventListener("beforeunload", (e) => { if (nb.dirty && !TAURI) e.preve
   markDirty(false);
   try {
     await loadFunctions();
+    // Start in the folder used last time; fall back to the kernel's own folder.
+    let last = null;
+    try { last = localStorage.getItem("numera.folder"); } catch {}
+    if (last) await call("list_dir", { path: last }).then((r) => (files.path = r.path), () => {});
+    let tab = "vars";
+    try { tab = localStorage.getItem("numera.tab") || "vars"; } catch {}
+    if (tab !== "vars") showTab(tab);
     logConsole("info", "Numera ready. Type commands here, or write a notebook above. Try: help()");
   } catch (e) {
     logConsole("err", `Cannot reach the Numera kernel: ${e}`);

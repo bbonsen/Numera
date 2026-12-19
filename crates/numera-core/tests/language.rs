@@ -259,3 +259,15 @@ fn linear_algebra_factorizations_and_polynomials() {
     assert!(num(&it, "k").is_empty());
 }
 
+#[test]
+fn run_executes_a_script_in_the_workspace() {
+    let path = std::env::temp_dir().join(format!("numera_run_{}.nm", std::process::id()));
+    std::fs::write(&path, "y = x * 2;\nfprintf(\"y is %d\\n\", y);\n").unwrap();
+    let mut it = Interpreter::new();
+    let out = it.eval(&format!("x = 21;\nrun(\"{}\")\nz = y + 1;", path.display())).unwrap();
+    assert_eq!(out, "y is 42\n");
+    close(&num(&it, "z"), &[43.0]);
+    let e = it.eval("run(\"/definitely/not/here.nm\")").unwrap_err();
+    assert!(e.message.contains("cannot read"));
+    let _ = std::fs::remove_file(path);
+}

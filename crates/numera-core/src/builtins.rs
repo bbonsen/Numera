@@ -636,6 +636,26 @@ pub fn register_all(it: &mut Interpreter) {
         let r = if it.get_var(n).is_some() { 1.0 } else if it.builtin_help(n).is_some() { 2.0 } else { 0.0 };
         one(Value::scalar(r))
     });
+    it.register("run", "run(\"script.nm\") — run a script file in the current workspace", |it, a, _| {
+        let path = arg(&a, 0)?.as_str()?.to_string();
+        let src = std::fs::read_to_string(&path).map_err(|e| Error::msg(format!("cannot read `{path}`: {e}")))?;
+        it.exec_source(&src).map_err(|e| Error { message: format!("in {path}: {}", e.message), ..e })?;
+        Ok(vec![])
+    });
+    it.register("pwd", "pwd — the current folder (relative file paths start here)", |it, _, nargout| {
+        let d = std::env::current_dir().map_err(|e| Error::msg(e.to_string()))?.to_string_lossy().into_owned();
+        if nargout == 0 {
+            it.print(&format!("{d}\n"));
+            return Ok(vec![]);
+        }
+        one(Value::Str(d))
+    });
+    it.register("cd", "cd(\"folder\") — change the current folder; cd — show it", |it, a, nargout| {
+        let Some(v) = a.first() else { return it.call_named("pwd", vec![], nargout) };
+        let p = v.as_str()?;
+        std::env::set_current_dir(p).map_err(|e| Error::msg(format!("cannot change to `{p}`: {e}")))?;
+        Ok(vec![])
+    });
     it.register("tic", "tic — start a stopwatch", |_, _, _| {
         TIC.with(|t| t.set(Some(std::time::Instant::now())));
         Ok(vec![])

@@ -42,6 +42,14 @@ async fn kernel(cmd: String, args: Json, state: tauri::State<'_, KernelHandle>) 
 }
 
 fn main() {
+    // Apps launched from Finder or the Start menu start in `/` (or a system folder);
+    // the Files tab and relative paths are more useful from the home folder.
+    let in_root = std::env::current_dir().map(|d| d.parent().is_none()).unwrap_or(true);
+    if in_root {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let _ = std::env::set_current_dir(home);
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(KernelHandle(Mutex::new(spawn_kernel())))
