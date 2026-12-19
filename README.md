@@ -17,7 +17,7 @@ and an MCP server for AI agents.**
 | ODEs | `ode45` (adaptive Dormand–Prince) |
 | Plots | `plot`, `scatter`, `bar`, `stairs` → SVG |
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
-| Simulation | Block diagrams in JSON with nested subsystems: sources, gain, sum, product, abs, sign, saturation, switch, relay, integrator (with reset), transfer function, state space, PID, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`) and Rosenbrock 2(3) (stiff). Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors |
+| Simulation | Block diagrams in JSON with nested subsystems: sources, gain, sum, product, abs, sign, saturation, switch, relay, integrator (with reset), transfer function, state space, PID, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors |
 | Block editor | Graphical editor for `.nmodel.json` in the app: palette, drag-and-drop, wiring, parameters, subsystems, undo, pan/zoom, Simulate (plots) and Generate C |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
@@ -125,7 +125,7 @@ A model file looks like this (`pos` is only used by the editor):
 
 | Setting | Meaning |
 |---|---|
-| `solver` | `rk4` (default), `euler`, `dopri45` (alias `ode45`), `rosenbrock` (alias `ode23s`, for stiff systems) |
+| `solver` | `rk4` (default), `euler`, `dopri45` (alias `ode45`); for stiff systems `rosenbrock` (alias `ode23s`, order 2, loose tolerances) or `rodas4` (alias `rodas`, order 4, tight tolerances) |
 | `dt` | Fixed step (and firmware sample time); for adaptive solvers the output interval. Also the default sample time `ts` of discrete blocks |
 | `rtol`, `atol`, `max_step` | Error control of the adaptive solvers (defaults 1e-6, 1e-8, `t_end/10`) |
 

@@ -4,7 +4,7 @@
 //!
 //! * **Continuous states** (integrators, transfer functions, state space, PID) are advanced by
 //!   the solver. The fixed-step solvers (Euler, RK4) match the generated C code exactly; the
-//!   adaptive ones (Dormand–Prince 4(5), Rosenbrock 2(3) for stiff systems) control the local
+//!   adaptive ones (Dormand–Prince 4(5); Rosenbrock 2(3) and Rodas4 for stiff systems) control the local
 //!   error to `rtol`/`atol`.
 //! * **Discrete blocks** (unit delay, discrete integrator, zero-order hold, discrete transfer
 //!   function) each have a sample time. At a sample hit the block computes its output from its
@@ -648,7 +648,7 @@ pub fn simulate(model: &Model) -> Result<SimResult, String> {
     let c = Compiled::new(model)?;
     match c.model.solver {
         Solver::Euler | Solver::Rk4 => run_fixed(&c),
-        Solver::Dopri45 | Solver::Rosenbrock => run_adaptive(&c),
+        Solver::Dopri45 | Solver::Rosenbrock | Solver::Rodas4 => run_adaptive(&c),
     }
 }
 
@@ -722,8 +722,15 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
     if !(rtol > 0.0 && atol > 0.0) {
         return Err("rtol and atol must be > 0".into());
     }
-    let stiff = m.solver == Solver::Rosenbrock && c.n_states > 0;
-    let order = if stiff { 3.0 } else { 5.0 };
+    // implicit methods need states; a model without any integrates trivially with dopri
+    let method = if c.n_states == 0 { Solver::Dopri45 } else { m.solver };
+    let stiff = method != Solver::Dopri45;
+    // exponent of the step-size controller: (order of the error estimate) + 1
+    let order = match method {
+        Solver::Rosenbrock => 3.0,
+        Solver::Rodas4 => 4.0,
+        _ => 5.0,
+    };
     let t_end = m.t_end;
     let dt = m.dt;
     let hmax = match m.max_step {
@@ -812,16 +819,20 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
             if hh <= 16.0 * f64::EPSILON * t.abs().max(1.0) {
                 return Err(format!(
                     "step size became too small at t = {t}{}",
-                    if stiff { "" } else { " — the system may be stiff: try solver \"rosenbrock\"" }
+                    if stiff { "" } else { " — the system may be stiff: try solver \"rodas4\" or \"rosenbrock\"" }
                 ));
             }
             let step = if stiff {
                 if jac.is_none() {
-                    jac = Some(ode::jacobian(&mut sim, t, &x, &f0));
+                    jac = Some(ode::jacobian(&mut sim, t, &x, &f0, method == Solver::Rodas4));
                     sim.out.stats.jacobians += 1;
                 }
                 let (j, ft) = jac.as_ref().unwrap();
-                ode::rosenbrock_step(&mut sim, t, &x, &f0, j, ft, hh, rtol, atol)
+                if method == Solver::Rodas4 {
+                    ode::rodas4_step(&mut sim, t, &x, &f0, j, ft, hh, rtol, atol)
+                } else {
+                    ode::rosenbrock_step(&mut sim, t, &x, &f0, j, ft, hh, rtol, atol)
+                }
             } else {
                 Some(ode::dopri_step(&mut sim, t, &x, &f0, hh, rtol, atol))
             };

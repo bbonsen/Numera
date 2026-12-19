@@ -21,7 +21,9 @@ fn default_solver() -> Solver {
 /// * `euler`, `rk4` — fixed step `dt`; these are the methods the C code generator supports.
 /// * `dopri45` (alias `ode45`) — adaptive Dormand–Prince 4(5) with error control.
 /// * `rosenbrock` (alias `ode23s`) — adaptive, linearly implicit Rosenbrock 2(3) method
-///   (Shampine–Reichelt) for stiff systems.
+///   (Shampine–Reichelt) for stiff systems at loose tolerances.
+/// * `rodas4` (alias `rodas`) — adaptive 4th-order Rosenbrock method (Hairer–Wanner) for stiff
+///   systems at tight tolerances.
 ///
 /// The adaptive methods locate zero crossings of discontinuous blocks and land exactly on
 /// discrete sample hits.
@@ -34,6 +36,8 @@ pub enum Solver {
     Dopri45,
     #[serde(alias = "ode23s")]
     Rosenbrock,
+    #[serde(alias = "rodas")]
+    Rodas4,
 }
 
 impl Solver {

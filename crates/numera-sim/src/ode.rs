@@ -55,6 +55,8 @@ pub enum Dense {
     Dopri { x0: Vec<f64>, h: f64, k: Vec<Vec<f64>> },
     /// Shampine–Reichelt ode23s interpolant.
     Ros { x0: Vec<f64>, h: f64, k1: Vec<f64>, k2: Vec<f64> },
+    /// Rodas4 3rd-order interpolant: x0 (1-s) + s (x1 + (1-s)(q1 + s q2)).
+    Rodas { x0: Vec<f64>, x1: Vec<f64>, q1: Vec<f64>, q2: Vec<f64> },
 }
 
 const D_ROS: f64 = 0.292_893_218_813_452_5; // 1 / (2 + sqrt 2)
@@ -74,6 +76,11 @@ impl Dense {
                 let b7 = 1.5 * s2 - 4.0 * s3 + 2.5 * s4;
                 for i in 0..out.len() {
                     out[i] = x0[i] + h * (b1 * k[0][i] + b3 * k[2][i] + b4 * k[3][i] + b5 * k[4][i] + b6 * k[5][i] + b7 * k[6][i]);
+                }
+            }
+            Dense::Rodas { x0, x1, q1, q2 } => {
+                for i in 0..out.len() {
+                    out[i] = (1.0 - s) * x0[i] + s * (x1[i] + (1.0 - s) * (q1[i] + s * q2[i]));
                 }
             }
             Dense::Ros { x0, h, k1, k2 } => {
@@ -128,26 +135,43 @@ pub fn dopri_step(f: &mut dyn Rhs, t: f64, x: &[f64], f0: &[f64], h: f64, rtol: 
     Step { f1: k[6].clone(), dense: Dense::Dopri { x0: x.to_vec(), h, k }, x1, err }
 }
 
-/// Forward-difference Jacobian ∂f/∂x and ∂f/∂t at (t, x), with f0 = f(t, x).
-pub fn jacobian(f: &mut dyn Rhs, t: f64, x: &[f64], f0: &[f64]) -> (Mat<f64>, Vec<f64>) {
+/// Finite-difference Jacobian ∂f/∂x and time derivative ∂f/∂t at (t, x), with f0 = f(t, x).
+/// Forward differences cost n + 1 evaluations; `central` differences cost 2n + 2 but are
+/// accurate to ~1e-10 instead of ~1e-8, which Rodas4 needs to keep its order at tight
+/// tolerances (it is not a W-method).
+pub fn jacobian(f: &mut dyn Rhs, t: f64, x: &[f64], f0: &[f64], central: bool) -> (Mat<f64>, Vec<f64>) {
     let n = x.len();
-    let sq = f64::EPSILON.sqrt();
+    let rel = if central { f64::EPSILON.cbrt() } else { f64::EPSILON.sqrt() };
     let mut j = Mat::<f64>::zeros(n, n);
     let mut xp = x.to_vec();
-    let mut fp = vec![0.0; n];
+    let (mut fp, mut fm) = (vec![0.0; n], vec![0.0; n]);
     for c in 0..n {
-        let d = sq * x[c].abs().max(1e-3);
+        let d = rel * x[c].abs().max(1e-3);
         xp[c] = x[c] + d;
-        let d = xp[c] - x[c];
+        let dp = xp[c] - x[c];
         f.f(t, &xp, &mut fp);
-        for r in 0..n {
-            j[(r, c)] = (fp[r] - f0[r]) / d;
+        if central {
+            xp[c] = x[c] - d;
+            let dm = x[c] - xp[c];
+            f.f(t, &xp, &mut fm);
+            for r in 0..n {
+                j[(r, c)] = (fp[r] - fm[r]) / (dp + dm);
+            }
+        } else {
+            for r in 0..n {
+                j[(r, c)] = (fp[r] - f0[r]) / dp;
+            }
         }
         xp[c] = x[c];
     }
-    let dt = sq * t.abs().max(1.0);
+    let dt = rel * t.abs().max(1.0);
     f.f(t + dt, x, &mut fp);
-    let ft = (0..n).map(|r| (fp[r] - f0[r]) / dt).collect();
+    let ft = if central {
+        f.f(t - dt, x, &mut fm);
+        (0..n).map(|r| (fp[r] - fm[r]) / (2.0 * dt)).collect()
+    } else {
+        (0..n).map(|r| (fp[r] - f0[r]) / dt).collect()
+    };
     (j, ft)
 }
 
@@ -194,6 +218,93 @@ pub fn rosenbrock_step(
     Some(Step { x1, f1: f2, err, dense: Dense::Ros { x0: x.to_vec(), h, k1, k2 } })
 }
 
+/// One step of Rodas4 (Hairer & Wanner, *Solving ODEs II*, §VI.4): a 6-stage, 4th-order,
+/// stiffly accurate, L-stable Rosenbrock method with a 3rd-order embedded error estimate and
+/// a 3rd-order dense output. `jac` and `ft` are ∂f/∂x and ∂f/∂t at (t, x).
+/// Returns `None` if the linear system is singular.
+#[allow(clippy::too_many_arguments)]
+pub fn rodas4_step(
+    f: &mut dyn Rhs,
+    t: f64,
+    x: &[f64],
+    f0: &[f64],
+    jac: &Mat<f64>,
+    ft: &[f64],
+    h: f64,
+    rtol: f64,
+    atol: f64,
+) -> Option<Step> {
+    // Coefficients in the transformed form (stage increments k_i already include h).
+    const GAMMA: f64 = 0.25;
+    const C: [f64; 3] = [0.386, 0.21, 0.63];
+    const D: [f64; 4] = [0.25, -0.1043, 0.1035, -0.0362];
+    const A: [&[f64]; 4] = [
+        &[1.544],
+        &[0.946_678_528_081_582_6, 0.255_701_169_898_328_4],
+        &[3.314_825_187_068_521, 2.896_124_015_972_201, 0.998_641_913_997_781_7],
+        &[1.221_224_509_226_641, 6.019_134_481_288_629, 12.537_083_329_320_87, -0.687_886_036_105_895],
+    ];
+    const CC: [&[f64]; 5] = [
+        &[-5.6688],
+        &[-2.430_093_356_833_875, -0.206_359_915_709_191_5],
+        &[-0.107_352_905_815_137_5, -9.594_562_251_023_355, -20.470_286_148_096_16],
+        &[7.496_443_313_967_647, -10.246_804_314_643_52, -33.999_903_528_199_05, 11.708_908_932_061_6],
+        &[8.083_246_795_921_522, -7.981_132_988_064_893, -31.521_594_328_743_71, 16.319_305_431_231_36, -6.058_818_238_834_054],
+    ];
+    const H1: [f64; 5] = [10.126_235_083_445_86, -7.487_995_877_610_167, -34.800_918_615_557_47, -7.992_771_707_568_823, 1.025_137_723_295_662];
+    const H2: [f64; 5] = [-0.676_280_339_280_125_3, 6.087_714_651_680_015, 16.430_843_208_924_78, 24.767_225_114_183_86, -6.594_389_125_716_872];
+
+    let n = x.len();
+    // (I/(hγ) - J) k_i = f(stage) + d_i h ∂f/∂t + Σ_j (C_ij / h) k_j
+    let w = Mat::<f64>::from_fn(n, n, |r, c| if r == c { 1.0 / (h * GAMMA) } else { 0.0 } - jac[(r, c)]);
+    let lu = w.partial_piv_lu();
+    let solve = |rhs: Vec<f64>| -> Option<Vec<f64>> {
+        let mut b = Mat::<f64>::from_fn(n, 1, |r, _| rhs[r]);
+        lu.solve_in_place(b.as_mut());
+        let v: Vec<f64> = (0..n).map(|r| b[(r, 0)]).collect();
+        v.iter().all(|v| v.is_finite()).then_some(v)
+    };
+    let mut k: Vec<Vec<f64>> = Vec::with_capacity(6);
+    let mut fs = f0.to_vec();
+    let mut xs = vec![0.0; n];
+    for stage in 0..6 {
+        if stage > 0 {
+            // stage point: x + Σ a_ij k_j (stages 5 and 6 use the previous stage point + k)
+            if stage <= 4 {
+                let a = A[stage - 1];
+                for i in 0..n {
+                    xs[i] = x[i] + a.iter().enumerate().map(|(j, a)| a * k[j][i]).sum::<f64>();
+                }
+            } else {
+                for i in 0..n {
+                    xs[i] += k[stage - 1][i];
+                }
+            }
+            let ts = if stage <= 3 { t + C[stage - 1] * h } else { t + h };
+            f.f(ts, &xs, &mut fs);
+        }
+        let d = if stage < 4 { D[stage] } else { 0.0 };
+        let rhs: Vec<f64> = (0..n)
+            .map(|i| {
+                let mut v = fs[i] + d * h * ft[i];
+                if stage > 0 {
+                    v += CC[stage - 1].iter().enumerate().map(|(j, c)| c / h * k[j][i]).sum::<f64>();
+                }
+                v
+            })
+            .collect();
+        k.push(solve(rhs)?);
+    }
+    // xs is the embedded (3rd-order) solution after k5; the 4th-order one adds k6
+    let x1: Vec<f64> = (0..n).map(|i| xs[i] + k[5][i]).collect();
+    let err = err_norm(&k[5], x, &x1, rtol, atol);
+    let mut f1 = vec![0.0; n];
+    f.f(t + h, &x1, &mut f1);
+    let comb = |hc: &[f64; 5]| -> Vec<f64> { (0..n).map(|i| (0..5).map(|j| hc[j] * k[j][i]).sum()).collect() };
+    let dense = Dense::Rodas { x0: x.to_vec(), x1: x1.clone(), q1: comb(&H1), q2: comb(&H2) };
+    Some(Step { x1, f1, err, dense })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,13 +326,49 @@ mod tests {
         assert!((out[0] - 1.0).abs() < 1e-15);
     }
 
+    /// x' = -x + sin(5t) has a closed form; with fixed steps the global error of Rodas4 must
+    /// fall like h^4 and the dense output must be 3rd-order accurate.
+    #[test]
+    fn rodas4_is_fourth_order() {
+        let exact = |t: f64| {
+            // x(0) = 1
+            let p = ((5.0 * t).sin() - 5.0 * (5.0 * t).cos()) / 26.0;
+            p + (1.0 + 5.0 / 26.0) * (-t).exp()
+        };
+        let mut f = |t: f64, x: &[f64], dx: &mut [f64]| dx[0] = -x[0] + (5.0 * t).sin();
+        let run = |n: usize, f: &mut dyn Rhs| -> (f64, f64) {
+            let h = 1.0 / n as f64;
+            let (mut t, mut x) = (0.0, vec![1.0]);
+            let mut dense_err: f64 = 0.0;
+            for _ in 0..n {
+                let mut f0 = [0.0];
+                f.f(t, &x, &mut f0);
+                // exact derivatives, so only the method's own error is measured
+                let j = Mat::<f64>::from_fn(1, 1, |_, _| -1.0);
+                let ft = [5.0 * (5.0 * t).cos()];
+                let s = rodas4_step(f, t, &x, &f0, &j, &ft, h, 1e-6, 1e-8).unwrap();
+                let mut mid = [0.0];
+                s.dense.eval(0.5, &mut mid);
+                dense_err = dense_err.max((mid[0] - exact(t + 0.5 * h)).abs());
+                x = s.x1;
+                t += h;
+            }
+            ((x[0] - exact(1.0)).abs(), dense_err)
+        };
+        let (e1, d1) = run(40, &mut f);
+        let (e2, d2) = run(80, &mut f);
+        let ratio = e1 / e2;
+        assert!(ratio > 12.0 && ratio < 22.0, "order: error ratio {ratio} ({e1} → {e2})");
+        assert!(d2 < d1 / 6.0 && d2 < 1e-5, "dense output {d1} → {d2}");
+    }
+
     #[test]
     fn rosenbrock_dense_output_matches_endpoints() {
         let mut f = |_t: f64, x: &[f64], dx: &mut [f64]| dx[0] = -50.0 * x[0];
         let x = [1.0];
         let mut f0 = [0.0];
         f(0.0, &x, &mut f0);
-        let (j, ft) = jacobian(&mut f, 0.0, &x, &f0);
+        let (j, ft) = jacobian(&mut f, 0.0, &x, &f0, false);
         let s = rosenbrock_step(&mut f, 0.0, &x, &f0, &j, &ft, 0.01, 1e-6, 1e-8).unwrap();
         let mut out = [0.0];
         s.dense.eval(1.0, &mut out);

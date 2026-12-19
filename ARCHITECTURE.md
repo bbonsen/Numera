@@ -189,8 +189,14 @@ MVP: `plot(x, y)` writes an SVG line plot.
    - **Dormand–Prince 4(5)** (`dopri45`) — adaptive, weighted RMS error control with
      `rtol`/`atol`, FSAL, 4th-order dense output.
    - **Rosenbrock 2(3)** (`rosenbrock`) — the L-stable W-method of Shampine & Reichelt (MATLAB's
-     `ode23s`) for stiff systems; finite-difference Jacobian, linear solves with faer's LU.
-     A higher-order Rosenbrock (Rodas) would need fewer steps at tight tolerances.
+     `ode23s`) for stiff systems at loose tolerances; forward-difference Jacobian, linear solves
+     with faer's LU.
+   - **Rodas4** (`rodas4`) — Hairer & Wanner's 6-stage, 4th-order, stiffly accurate L-stable
+     Rosenbrock method with a 3rd-order embedded estimate and dense output, for stiff systems at
+     tight tolerances (Robertson at rtol 1e-8: ~15× fewer steps than `rosenbrock`). It needs an
+     accurate Jacobian, so it uses central differences. Like all Rosenbrock methods it loses order
+     on Prothero–Robinson-type problems (stiff decay towards a time-dependent forcing): it is
+     still accurate there, just with more steps than its order suggests.
    - **Zero crossings** — saturation, switch, relay (with hysteresis), sign, abs, step and
      integrator reset keep their mode frozen during an adaptive step. When a zero-crossing
      function changes sign, the crossing is located by bisection on the dense output, the step
@@ -204,7 +210,8 @@ MVP: `plot(x, y)` writes an SVG line plot.
 
 Tests (`crates/numera-sim/tests/solvers.rs`) check each solver against analytic or reference
 solutions: harmonic oscillator, tolerance scaling, a stiff linear problem with exact solution
-`cos t`, the Robertson chemical kinetics problem, a bouncing ball (impact times), saturation /
+`cos t`, the Robertson chemical kinetics problem (Rodas4 to 1e-8 relative against the reference),
+Rodas4's 4th-order convergence and dense output (`ode.rs`), a bouncing ball (impact times), saturation /
 relay / switch event times, multirate discrete blocks and subsystem flattening.
 
 Not yet: Pulse, FromData, Function, DeadZone, RateLimiter, Lookup tables, state machines, user
@@ -306,7 +313,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **3 — Plots & data** | `numera-plot` with 25+ plot types; `numera-data` with Polars tables and file readers. |
 | **4 — Symbolic** | `numera-sym` phase 1; LaTeX output in notebooks; PDF export via Typst. |
 | **5 — Control toolbox** | `tf`, `ss`, `zpk`, `c2d`, `bode`, `nyquist`, `rlocus`, `step`, `lqr`, `place`, `margin`. |
-| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock) solvers, zero-crossing events, multirate discrete blocks, codegen for all of them. Next: more blocks (lookup tables, dead zone, rate limiter, pulse), vector signals, live scopes. |
+| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, codegen for all of them. Next: more blocks (lookup tables, dead zone, rate limiter, pulse), vector signals, live scopes. |
 | **7 — Firmware** | Target packages (STM32, RP2040, ESP32), fixed-point, SIL back-to-back tests, HIL hooks. |
 
 ---
