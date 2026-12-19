@@ -1,0 +1,39 @@
+//! # numera-sym
+//!
+//! Numera's computer algebra system, in pure Rust with no dependencies.
+//!
+//! * [`Expr`]: a hash-consed expression DAG (numbers as exact rationals, symbols, constants,
+//!   `+`, `*`, `^`, elementary functions) kept in a canonical, automatically simplified form.
+//! * Algebra: [`expand`], [`simplify`], [`cancel`], [`factor`], [`collect`], [`subs`].
+//! * Calculus: [`diff`], [`integrate`], [`taylor`].
+//! * Solving: [`solve`] (linear, polynomial up to degree 4 in radicals, numeric roots beyond)
+//!   and [`solve_linear_system`].
+//! * Matrices: [`SymMatrix`] with `jacobian`, `det`, `inv`.
+//!
+//! ```
+//! use numera_sym::{Expr, diff, factor};
+//! let x = Expr::sym("x");
+//! let f = x.powi(3) - &x * Expr::int(4);
+//! assert_eq!(diff(&f, &x).to_string(), "3*x^2 - 4");
+//! assert_eq!(factor(&f).to_string(), "x*(x - 2)*(x + 2)");
+//! ```
+
+pub mod algebra;
+pub mod calculus;
+pub mod eval;
+pub mod expr;
+pub mod matrix;
+pub mod mpoly;
+pub mod num;
+pub mod poly;
+pub mod print;
+pub mod solve;
+
+pub use algebra::{cancel, coeffs, collect, expand, numden, simplify, subs, subs_many};
+pub use calculus::{diff, integrate, taylor};
+pub use eval::{eval_complex, Complex};
+pub use expr::{Const, Expr, Func, Node};
+pub use matrix::SymMatrix;
+pub use num::Num;
+pub use poly::factor;
+pub use solve::{solve, solve_linear_system};

@@ -1,0 +1,8 @@
+[package]
+name = "numera-sym"
+description = "Numera computer algebra: hash-consed expression DAG, simplification, calculus, polynomial algebra and solving"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
