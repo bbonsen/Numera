@@ -255,8 +255,11 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   (Q15/Q31) per signal, deterministic order, readable names, traceability comments back
   to block names.
 - **Target support packages** map I/O blocks (ADC, PWM, GPIO, CAN, UART) to vendor HALs:
-  start with STM32 (CubeHAL/LL), RP2040/RP2350, ESP32 (ESP-IDF), and a generic
-  "bare `step()` function" target. Each package emits `main.c` with a timer-driven
+  start with STM32 (CubeHAL/LL), RP2040/RP2350, ESP32 (ESP-IDF), a generic
+  "bare `step()` function" target, and **desktop targets for Windows, Linux and macOS**
+  (CMake project building a native executable or shared library, a high-resolution timer
+  loop, I/O through CSV files, UDP or a serial port, and `SCHED_FIFO`/`timeBeginPeriod`
+  for soft real time). Each package emits `main.c` with a timer-driven
   `model_step()` and a CMake/PlatformIO project.
 - Verification: **software-in-the-loop** — compile the generated C on the host, run it
   against the simulator, and compare outputs automatically (back-to-back testing).
@@ -323,7 +326,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()`. Next: LaTeX-style math in plot text and printed output, `latex()`/`show()` for typeset results (§4.1); notebook export to PDF via Typst and to ODF `.odt` with MathML (§4.2). |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal`, `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. Log axes and stacked panels in the SVG renderer. Next: MIMO transfer-function matrices and transmission zeros, `sigma`/`nichols`/`pzmap`, Kalman filter (`kalman`, `lqe`), `pid`/`pidtune`, time delays, Kalman/Schur-based `minreal` for state space, interactive plots in the app. |
 | **6 — Simulator** | Graphical editor, subsystems, adaptive & stiff solvers, zero crossings, discrete multirate. |
-| **7 — Firmware** | Target packages (STM32, RP2040, ESP32), fixed-point, SIL back-to-back tests, HIL hooks. |
+| **7 — Firmware** | Target packages (STM32, RP2040, ESP32), desktop target packages (Windows, Linux, macOS: a native executable or shared library with a real-time loop, for rapid prototyping, test benches and soft-real-time control), fixed-point, SIL back-to-back tests, HIL hooks. |
 
 ---
 
