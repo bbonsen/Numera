@@ -124,6 +124,38 @@ plot(t, exp(-0.2*t).*cos(1.4*t))
 MVP: `numera notebook run paper.nmd` executes cells and writes `paper.out.md` with results
 and SVG plots embedded.
 
+### 4.1 Typeset formatting in the language (planned)
+
+Math written in code should look like the math in the text around it. The plan is
+LaTeX-style markup in strings and typeset output of results:
+
+- **Math in strings:** text between `$…$` in plot titles, axis labels, legends and
+  annotations is typeset, for example `title("Step response of $G(s) = \frac{1}{s^2 + 2\zeta s + 1}$")`.
+  The SVG renderer lays it out itself (Typst math or a small TeX-math subset), so figures need
+  no browser or LaTeX install and look the same in the app, in HTML and in PDF.
+- **Typeset results:** `disp(x, "tex")` or `latex(x)` returns the LaTeX for a matrix, a
+  polynomial, a transfer function or (later) a symbolic expression. `show(x)` displays it
+  typeset in the notebook and console instead of as plain text.
+- **Formatted text:** `sprintf`/`fprintf` gain a `%tex` (and `%ltx` for matrices)
+  conversion, so a sentence with typeset numbers and units can be printed from code.
+- **Output cells** can contain typeset blocks next to plain text and figures. They are stored
+  in `.nmd` as `$$…$$` Markdown math, so the file stays readable.
+
+### 4.2 Document export: PDF and ODF (planned)
+
+- **PDF:** a notebook becomes a paper through [Typst](https://typst.app) as a Rust library:
+  Markdown, KaTeX-compatible math, SVG figures and outputs map to Typst markup and compile
+  in-process. Templates (article, report, IEEE/Elsevier-like two-column) and bibliographies
+  (BibTeX/CSL) come from Typst's own support. CLI: `numera notebook export paper.nmd --pdf`.
+- **ODF (`.odt`):** OpenDocument Text for LibreOffice and Word users who edit after export.
+  It is written directly (it is a zip of XML): headings, paragraphs, tables, figures as
+  embedded SVG with PNG fallback, and math as MathML (`<math>` objects LibreOffice can edit),
+  converted from the same LaTeX source.
+- **Both** come from one intermediate document model (blocks, inline runs, math, figures,
+  outputs) that the HTML export also uses, so every export renders the same content.
+- The desktop app's **Export** menu offers HTML, PDF and ODT; the MCP server exposes a
+  `export_notebook` tool for agents.
+
 ---
 
 ## 5. Symbolic math (`numera-sym`)
@@ -271,9 +303,10 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 |---|---|
 | **0 — Foundations (this commit)** | Workspace, language MVP, REPL, script runner, Markdown notebook runner, SVG plots, MCP server, block simulator (RK4), C codegen MVP. |
 | **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). Next: complex numbers, structs/cells, anonymous functions, `switch`/`try`, function files on a path, `help` system, error messages with carets, test suite against Octave outputs. |
-| **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, function help, HTML export, browser mode. Next: CodeMirror editor, interrupting long runs, file browser, PDF export, installers in CI for all three OSes. |
+| **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, function help, HTML export, browser mode. ✅ File browser. Next: CodeMirror editor, interrupting long runs, PDF/ODT export (phase 4b), installers in CI for all three OSes. |
 | **3 — Plots & data** | `numera-plot` with 25+ plot types; `numera-data` with Polars tables and file readers. |
 | **4 — Symbolic** | `numera-sym` phase 1; LaTeX output in notebooks; PDF export via Typst. |
+| **4b — Typesetting & export** | LaTeX-style math in plot text and printed output, `latex()`/`show()` for typeset results (§4.1); notebook export to PDF via Typst and to ODF `.odt` with MathML (§4.2). |
 | **5 — Control toolbox** | `tf`, `ss`, `zpk`, `c2d`, `bode`, `nyquist`, `rlocus`, `step`, `lqr`, `place`, `margin`. |
 | **6 — Simulator** | Graphical editor, subsystems, adaptive & stiff solvers, zero crossings, discrete multirate. |
 | **7 — Firmware** | Target packages (STM32, RP2040, ESP32), fixed-point, SIL back-to-back tests, HIL hooks. |
