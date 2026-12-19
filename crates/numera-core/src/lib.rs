@@ -20,6 +20,7 @@ pub mod notebook;
 pub mod parser;
 pub mod plot;
 mod plot_cmds;
+pub mod symbolic;
 pub mod tex;
 pub mod value;
 

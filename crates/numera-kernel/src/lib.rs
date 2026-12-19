@@ -40,6 +40,11 @@ pub fn preview(v: &Value) -> String {
         Value::Func(f) => f.describe(),
         Value::Sys(s) => s.display("").lines().next().unwrap_or_default().to_string(),
         Value::Table(t) => format!("{}×{} table: {}", t.nrows(), t.ncols(), t.names.join(", ")),
+        Value::Sym(m) if m.is_scalar() => {
+            let s = m.data[0].to_string();
+            if s.chars().count() > 60 { format!("{}…", s.chars().take(60).collect::<String>()) } else { s }
+        }
+        Value::Sym(m) => format!("{}×{} sym", m.rows, m.cols),
         Value::Num(m) | Value::Bool(m) => {
             if m.is_empty() {
                 "[]".into()

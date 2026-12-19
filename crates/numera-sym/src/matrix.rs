@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(prod, SymMatrix::identity(2));
         let m4 = SymMatrix::from_rows((0..4).map(|i| (0..4).map(|j| if i == j { s.clone() } else { Expr::int((i + j) as i128 % 2) }).collect()).collect());
         let d = m4.det().unwrap();
-        let d3 = det_rows(&m4.to_rows()[..].to_vec());
+        let d3 = det_rows(&m4.to_rows());
         assert_eq!(cancel(&(d - d3)), Expr::zero());
     }
 }

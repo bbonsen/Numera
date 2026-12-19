@@ -64,6 +64,7 @@ impl Interpreter {
             plot_state: Default::default(),
         };
         crate::builtins::register_all(&mut it);
+        crate::symbolic::register(&mut it);
         it
     }
 
@@ -127,6 +128,9 @@ impl Interpreter {
     }
     pub fn set_var(&mut self, name: &str, v: Value) {
         self.frames.last_mut().unwrap().insert(name.to_string(), v);
+    }
+    pub(crate) fn remove_var(&mut self, name: &str) {
+        self.frames.last_mut().unwrap().remove(name);
     }
     pub fn clear_vars(&mut self) {
         self.frames.last_mut().unwrap().clear();
@@ -227,6 +231,9 @@ impl Interpreter {
                     Value::Table(_) => {
                         return Err(Error::msg("Cannot iterate over a table").hint("loop over row numbers: for k = 1:height(T)"))
                     }
+                    Value::Sym(m) => (0..m.cols)
+                        .map(|c| crate::symbolic::sym_val(numera_sym::SymMatrix::new(m.rows, 1, (0..m.rows).map(|r| m.get(r, c).clone()).collect())))
+                        .collect(),
                 };
                 for it in items {
                     self.set_var(var, it);
@@ -307,12 +314,14 @@ impl Interpreter {
                 match op {
                     UnOp::Plus => v,
                     UnOp::Neg if matches!(v, Value::Sys(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
+                    UnOp::Neg if matches!(v, Value::Sym(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
                     UnOp::Neg => Value::Num(v.to_matrix()?.map(|x| -x)),
                     UnOp::Not => Value::Bool(v.to_matrix()?.map(|x| (x == 0.0) as u8 as f64)),
                 }
             }
             Expr::Transpose(a) => match self.eval_expr(a)? {
                 Value::Bool(m) => Value::Bool(m.transpose()),
+                Value::Sym(m) => crate::symbolic::transpose(&m),
                 v => Value::Num(v.to_matrix()?.transpose()),
             },
             Expr::Call(callee, args) => {
@@ -364,8 +373,12 @@ impl Interpreter {
 
     fn build_matrix(&mut self, rows: &[Vec<Expr>]) -> Result<Value> {
         let mut row_vals: Vec<Value> = Vec::new();
-        for row in rows {
-            let vals: Vec<Value> = row.iter().map(|e| self.eval_expr(e)).collect::<Result<_>>()?;
+        let evaluated: Vec<Vec<Value>> =
+            rows.iter().map(|row| row.iter().map(|e| self.eval_expr(e)).collect::<Result<Vec<_>>>()).collect::<Result<_>>()?;
+        if evaluated.iter().flatten().any(|v| matches!(v, Value::Sym(_))) {
+            return crate::symbolic::concat(&evaluated);
+        }
+        for vals in evaluated {
             if !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Str(_))) {
                 row_vals.push(Value::Str(vals.iter().map(|v| v.as_str().unwrap()).collect()));
                 continue;
@@ -392,6 +405,9 @@ impl Interpreter {
     pub fn call_named(&mut self, name: &str, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
         if let Some(f) = self.functions.get(name).cloned() {
             return self.call_user(&f, args, nargout);
+        }
+        if let Some(r) = crate::symbolic::overload(self, name, &args, nargout) {
+            return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
         if let Some(b) = self.builtins.get(name).cloned() {
             return (b.f)(self, args, nargout).map_err(|e| {
@@ -535,11 +551,16 @@ impl Interpreter {
         if let Value::Table(t) = v {
             return self.index_table(t, args);
         }
+        if let Value::Sym(s) = v {
+            let idx = self.index_value(&Value::Num(crate::symbolic::index_matrix(s.rows, s.cols)), args)?;
+            return Ok(crate::symbolic::pick(s, idx.as_matrix()?));
+        }
         let (m, is_str, is_bool) = match v {
             Value::Str(_) => (v.to_matrix()?, true, false),
             Value::Bool(m) => (m.clone(), false, true),
             Value::Num(m) => (m.clone(), false, false),
             Value::Func(_) => unreachable!(),
+            Value::Sym(_) => unreachable!(),
             Value::Sys(_) => return Err(Error::msg("Systems cannot be indexed").hint("get the matrices with ssdata(sys) or the coefficients with tfdata(sys)")),
             Value::Table(_) => unreachable!(),
         };
@@ -658,6 +679,25 @@ impl Interpreter {
 
     fn assign_index(&mut self, name: &str, args: &[Expr], rhs: Value) -> Result<()> {
         let cur = self.get_var(name).cloned();
+        if matches!(cur, Some(Value::Sym(_))) || matches!(rhs, Value::Sym(_)) {
+            // assign on index placeholders with the numeric code, then map them back
+            let old = match &cur {
+                Some(v) => Some(crate::symbolic::to_sym(v)?),
+                None => None,
+            };
+            let new = crate::symbolic::to_sym(&rhs)?;
+            let (r, c) = old.as_ref().map_or((0, 0), |m| (m.rows, m.cols));
+            let tmp = "\u{1}sym_index";
+            self.set_var(tmp, Value::Num(crate::symbolic::index_matrix(r, c)));
+            let placeholders = Matrix::new(new.rows, new.cols, (1..=new.numel()).map(|i| -(i as f64)).collect());
+            let res = self.assign_index(tmp, args, Value::Num(placeholders));
+            let idx = self.get_var(tmp).cloned();
+            self.remove_var(tmp);
+            res?;
+            let idx = idx.unwrap().to_matrix()?;
+            self.set_var(name, crate::symbolic::rebuild(old.as_ref(), &new, &idx));
+            return Ok(());
+        }
         let was_str = matches!(cur, Some(Value::Str(_)));
         let mut m = match &cur {
             Some(v) => v.to_matrix()?,
@@ -823,6 +863,9 @@ pub fn vcat(ms: &[Matrix]) -> Result<Matrix> {
 
 pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
     if let Some(r) = crate::control::binary(op, a, b) {
+        return r;
+    }
+    if let Some(r) = crate::symbolic::binary(op, a, b) {
         return r;
     }
     if let (BinOp::Add, Value::Str(x), Value::Str(y)) = (op, a, b) {

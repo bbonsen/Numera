@@ -7,3 +7,4 @@ license.workspace = true
 
 [dependencies]
 faer = "0.24.4"
+numera-sym.workspace = true

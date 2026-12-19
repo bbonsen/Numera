@@ -2,6 +2,8 @@
 //!
 //! Arithmetic stays exact as long as it fits in `i128`; on overflow, or when a float takes
 //! part, the result becomes a float. Floats are therefore only used where they are needed.
+// Copy-type arithmetic helpers named like the operators on purpose (`a.add(b)`).
+#![allow(clippy::should_implement_trait)]
 
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};

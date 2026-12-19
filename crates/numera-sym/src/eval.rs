@@ -1,4 +1,6 @@
 //! Numeric evaluation of expressions (in complex arithmetic).
+// Copy-type arithmetic helpers named like the operators on purpose (`a.add(b)`).
+#![allow(clippy::should_implement_trait)]
 
 use crate::expr::{Const, Expr, Func, Node};
 

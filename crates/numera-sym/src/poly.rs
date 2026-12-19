@@ -295,7 +295,7 @@ pub fn factor_squarefree(p: &UPoly) -> Vec<UPoly> {
 /// subsets of its numeric roots as candidate factors and checking them exactly.
 fn split_by_root_subsets(q: &UPoly) -> Vec<UPoly> {
     let n = q.deg();
-    if n < 4 || n > 24 {
+    if !(4..=24).contains(&n) {
         return vec![q.clone()];
     }
     let roots = q.roots();
@@ -375,7 +375,7 @@ pub fn factor_upoly(p: &UPoly) -> (Num, Vec<(UPoly, usize)>) {
     for (f, m) in &fs {
         lc = lc.mul(f.lc().powi(*m as i64));
     }
-    fs.sort_by(|a, b| a.0.deg().cmp(&b.0.deg()));
+    fs.sort_by_key(|f| f.0.deg());
     (p.lc().div(lc), fs)
 }
 

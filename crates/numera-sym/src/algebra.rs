@@ -65,7 +65,7 @@ pub fn expand(e: &Expr) -> Expr {
                         }
                         return acc;
                     }
-                    if n < 0 && n >= -64 {
+                    if (-64..0).contains(&n) {
                         return expand(&b.powi(-n as i128)).recip();
                     }
                 }

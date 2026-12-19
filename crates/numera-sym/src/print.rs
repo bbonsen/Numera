@@ -25,13 +25,40 @@ fn degree(e: &Expr) -> f64 {
     }
 }
 
-/// Terms of a sum in display order: highest degree first, numbers last.
+/// Degree of a term in one symbol.
+fn degree_in(e: &Expr, s: &Expr) -> f64 {
+    e.factors()
+        .iter()
+        .map(|f| {
+            let (b, x) = f.base_exp();
+            if b == *s {
+                x.as_num().map_or(1.0, |n| n.to_f64())
+            } else {
+                0.0
+            }
+        })
+        .sum()
+}
+
+/// Terms of a sum in display order: highest total degree first, then by powers of the
+/// symbols in alphabetical order (`x^3 + 3*x^2*y + 3*x*y^2 + y^3`), numbers last.
 pub fn display_terms(e: &Expr) -> Vec<Expr> {
     let mut t = e.terms();
-    t.sort_by(|a, b| degree(b).partial_cmp(&degree(a)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.cmp(b)));
+    let syms = e.symbols();
+    t.sort_by(|a, b| {
+        degree(b).partial_cmp(&degree(a)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| {
+            for s in &syms {
+                let (da, db) = (degree_in(a, s), degree_in(b, s));
+                if da != db {
+                    return db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal);
+                }
+            }
+            a.cmp(b)
+        })
+    });
     // `1 - x` reads better than `-x + 1`
-    if t.first().is_some_and(|f| f.is_negative_term()) {
-        if let Some(i) = t.iter().position(|x| !x.is_negative_term()) {
+    if t.first().is_some_and(|f| f.is_negative_term()) && t.len() == 2 {
+        if let Some(i) = t.iter().position(|x| !x.is_negative_term() && x.is_constant()) {
             let p = t.remove(i);
             t.insert(0, p);
         }
@@ -48,7 +75,19 @@ struct Frac {
 
 fn split_frac(e: &Expr) -> Frac {
     let mut f = Frac { neg: false, num: vec![], den: vec![] };
-    for x in e.factors() {
+    let mut fs = e.factors();
+    fs.sort_by(|a, b| {
+        let (ba, bb) = (a.base_exp().0, b.base_exp().0);
+        let key = |x: &Expr| match x.node() {
+            Node::Num(_) => 0,
+            Node::Const(Const::I) => 4,
+            Node::Const(Const::E) | Node::Fun(..) => 2,
+            Node::Const(_) | Node::Sym(_) => 1,
+            _ => 3,
+        };
+        key(&ba).cmp(&key(&bb)).then_with(|| ba.cmp(&bb))
+    });
+    for x in fs {
         match x.node() {
             Node::Num(n) => {
                 if n.is_negative() {

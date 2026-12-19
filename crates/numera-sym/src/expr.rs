@@ -613,6 +613,13 @@ impl Expr {
 
 /// `c · rest` without re-running the product rules (rest is already canonical).
 fn with_coeff(c: Num, rest: &Expr) -> Expr {
+    let (c2, r2) = rest.split_coeff();
+    if !c2.is_one() {
+        return with_coeff(c.mul(c2), &r2);
+    }
+    if c.is_zero() && c.is_exact() {
+        return Expr::zero();
+    }
     if c.is_one() {
         return rest.clone();
     }
