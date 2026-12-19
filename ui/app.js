@@ -20,10 +20,11 @@ async function call(cmd, args = {}) {
 }
 
 const NB_FILTERS = [{ name: "Numera notebook", extensions: ["nmd", "md"] }];
+const OPEN_FILTERS = [{ name: "Notebook or block diagram", extensions: ["nmd", "md", "json"] }, ...NB_FILTERS, { name: "Block diagram", extensions: ["json"] }];
 
 async function pickOpenPath() {
-  if (TAURI) return TAURI.dialog.open({ multiple: false, directory: false, filters: NB_FILTERS });
-  return prompt("Path of the notebook to open (.nmd):", "examples/paper.nmd");
+  if (TAURI) return TAURI.dialog.open({ multiple: false, directory: false, filters: OPEN_FILTERS });
+  return prompt("Path of the notebook (.nmd) or block diagram (.nmodel.json) to open:", "examples/paper.nmd");
 }
 async function pickSavePath(defaultPath, filters = NB_FILTERS) {
   if (TAURI) return TAURI.dialog.save({ defaultPath, filters });
@@ -357,9 +358,11 @@ function newNotebook() {
 }
 
 async function openNotebook() {
-  if (nb.dirty && !confirm("Discard unsaved changes?")) return;
   const path = await pickOpenPath();
   if (!path) return;
+  // block diagrams open in the model editor (model-editor.js)
+  if (window.NumeraModelEditor?.isModelPath(path)) return window.NumeraModelEditor.open(path);
+  if (nb.dirty && !confirm("Discard unsaved changes?")) return;
   try {
     const r = await call("open_notebook", { path });
     loadCells(r.cells, r.path);
@@ -527,10 +530,12 @@ function fileAction(f) {
   if (kind === "notebook") return { label: "double-click to open the notebook", run: () => openNotebookAt(joinPath(files.path, f.name)) };
   if (kind === "script") return { label: "double-click to run it in the console", run: () => consoleRun(`run(${quoteStr(f.name)})`) };
   if (kind === "model")
-    return {
-      label: "double-click to simulate and plot",
-      run: () => consoleRun(`[t, y] = simulate(${quoteStr(f.name)}); plot(t, y, "title", ${quoteStr(f.name.replace(/\.nmodel\.json$/i, ""))})`),
-    };
+    return window.NumeraModelEditor
+      ? { label: "double-click to open it in the block editor", run: () => window.NumeraModelEditor.open(joinPath(files.path, f.name)) }
+      : {
+          label: "double-click to simulate and plot",
+          run: () => consoleRun(`[t, y] = simulate(${quoteStr(f.name)}); plot(t, y, "title", ${quoteStr(f.name.replace(/\.nmodel\.json$/i, ""))})`),
+        };
   return { label: "no viewer for this file type yet", run: () => toast(`Numera has no viewer for ${f.name} yet`) };
 }
 

@@ -204,6 +204,84 @@ document.addEventListener("DOMContentLoaded", () => {{
     )
 }
 
+// ---------------------------------------------------------------- block diagrams
+
+fn model_arg(args: &Json) -> Result<numera_sim::Model, String> {
+    let m = args.get("model").ok_or("missing `model`")?;
+    serde_json::from_value(m.clone()).map_err(|e| format!("invalid model: {e}"))
+}
+
+/// Commands of the graphical block editor (`.nmodel.json` files).
+fn model_command(cmd: &str, args: &Json) -> Result<Json, String> {
+    match cmd {
+        "open_model" => {
+            let path = str_arg(args, "path")?;
+            let text = std::fs::read_to_string(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+            let model = numera_sim::parse_model(&text)?;
+            let path = absolute(path);
+            enter_folder_of(&path);
+            Ok(json!({ "path": path, "model": model }))
+        }
+        "save_model" => {
+            let path = str_arg(args, "path")?;
+            let model = model_arg(args)?;
+            let text = serde_json::to_string_pretty(&model).map_err(|e| e.to_string())? + "\n";
+            std::fs::write(path, text).map_err(|e| format!("cannot save {path}: {e}"))?;
+            let path = absolute(path);
+            enter_folder_of(&path);
+            Ok(json!({ "path": path }))
+        }
+        "check_model" => {
+            let c = numera_sim::Compiled::new(&model_arg(args)?)?;
+            Ok(json!({
+                "blocks": c.model.blocks.len(),
+                "states": c.n_states,
+                "discrete_states": c.n_dstates,
+                "zero_crossings": c.zcs.len(),
+            }))
+        }
+        "simulate_model" => {
+            let model = model_arg(args)?;
+            let c = numera_sim::Compiled::new(&model)?;
+            let r = numera_sim::simulate(&model)?;
+            // one plot per scope; the outports share one
+            let mut figures = Vec::new();
+            let mut outports = numera_sim::SimResult { signals: Default::default(), ..r.clone() };
+            for b in &c.model.blocks {
+                let Some(sig) = r.signals.get(&b.id) else { continue };
+                if matches!(b.kind, numera_sim::BlockKind::Outport) {
+                    outports.signals.insert(b.id.clone(), sig.clone());
+                } else {
+                    let one = numera_sim::SimResult { signals: [(b.id.clone(), sig.clone())].into(), ..r.clone() };
+                    figures.push(numera_sim::result_figure(&b.id, &one).to_svg());
+                }
+            }
+            if !outports.signals.is_empty() {
+                figures.push(numera_sim::result_figure("outports", &outports).to_svg());
+            }
+            Ok(json!({
+                "t": r.t,
+                "signals": r.signals,
+                "events": r.events,
+                "stats": { "steps": r.stats.steps, "rejected": r.stats.rejected, "rhs_evals": r.stats.rhs_evals, "jacobians": r.stats.jacobians },
+                "figures": figures,
+            }))
+        }
+        "codegen_model" => {
+            let code = numera_sim::generate_c(&model_arg(args)?)?;
+            if let Some(dir) = args.get("dir").and_then(Json::as_str).filter(|d| !d.is_empty()) {
+                std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {dir}: {e}"))?;
+                for (name, body) in &code.files {
+                    let p = std::path::Path::new(dir).join(name);
+                    std::fs::write(&p, body).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+                }
+            }
+            Ok(json!({ "files": code.files.iter().map(|(n, c)| json!({ "name": n, "content": c })).collect::<Vec<_>>() }))
+        }
+        _ => unreachable!(),
+    }
+}
+
 impl Kernel {
     pub fn new() -> Self {
         Kernel { interp: new_interp() }
@@ -271,6 +349,7 @@ impl Kernel {
                 std::fs::write(path, export_html(title, &cells)).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path }))
             }
+            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" => model_command(cmd, args),
             other => Err(format!("unknown command `{other}`")),
         }
     }
@@ -323,6 +402,32 @@ mod tests {
         let r = k.handle("list_dir", &json!({ "path": ".." })).unwrap();
         assert!(r["path"].as_str().unwrap().ends_with(&format!("numera_ls_{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn model_commands_open_simulate_codegen_save() {
+        let mut k = Kernel::new();
+        let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/digital_control.nmodel.json");
+        let r = k.handle("open_model", &json!({ "path": ex })).unwrap();
+        let model = r["model"].clone();
+        assert_eq!(model["blocks"][1]["type"], "subsystem");
+        assert_eq!(model["blocks"][0]["pos"], json!([40.0, 120.0]));
+        let s = k.handle("simulate_model", &json!({ "model": model })).unwrap();
+        assert_eq!(s["figures"].as_array().unwrap().len(), 2); // scope `speed` + outports
+        assert!(s["signals"]["speed"].as_array().unwrap().len() > 1000);
+        let c = k.handle("codegen_model", &json!({ "model": model })).unwrap();
+        assert!(c["files"][1]["content"].as_str().unwrap().contains("digital_control_step"));
+        let info = k.handle("check_model", &json!({ "model": model })).unwrap();
+        assert_eq!(info["discrete_states"], 1);
+        let p = std::env::temp_dir().join(format!("numera_kernel_{}.nmodel.json", std::process::id()));
+        let p = p.to_str().unwrap();
+        k.handle("save_model", &json!({ "path": p, "model": model })).unwrap();
+        let again = k.handle("open_model", &json!({ "path": p })).unwrap();
+        assert_eq!(again["model"], model);
+        let _ = std::fs::remove_file(p);
+        let mut bad = model.clone();
+        bad["connections"] = json!([]);
+        assert!(k.handle("simulate_model", &json!({ "model": bad })).unwrap_err().contains("not connected"));
     }
 
     #[test]

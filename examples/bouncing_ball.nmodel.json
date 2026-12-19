@@ -1,0 +1,25 @@
+{
+  "name": "bouncing_ball",
+  "dt": 0.01,
+  "t_end": 8.0,
+  "solver": "dopri45",
+  "rtol": 1e-8,
+  "atol": 1e-10,
+  "blocks": [
+    { "id": "gravity", "pos": [40, 60], "type": "constant", "value": -9.81 },
+    { "id": "velocity", "pos": [240, 80], "type": "integrator", "x0": 0.0, "reset": "falling" },
+    { "id": "height", "pos": [440, 80], "type": "integrator", "x0": 10.0 },
+    { "id": "restitution", "pos": [240, 240], "type": "gain", "k": -0.8 },
+    { "id": "h", "pos": [640, 80], "type": "scope" },
+    { "id": "v", "pos": [440, 240], "type": "scope" }
+  ],
+  "connections": [
+    ["gravity", "velocity:1"],
+    ["height", "velocity:2"],
+    ["restitution", "velocity:3"],
+    ["velocity", "restitution"],
+    ["velocity", "height"],
+    ["height", "h"],
+    ["velocity", "v"]
+  ]
+}

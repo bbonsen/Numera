@@ -182,7 +182,19 @@ fn run_notebook(path: &Path, out: Option<String>) -> Result<(), String> {
 fn run_sim(path: &str, csv: Option<String>, plot: Option<String>) -> Result<(), String> {
     let model = numera_sim::load_model(path)?;
     let r = numera_sim::simulate(&model)?;
-    println!("Simulated `{}`: {} steps of {} s ({:?})", model.name, r.t.len() - 1, model.dt, model.solver);
+    if model.solver.is_fixed_step() {
+        println!("Simulated `{}`: {} steps of {} s ({:?})", model.name, r.t.len() - 1, model.dt, model.solver);
+    } else {
+        println!(
+            "Simulated `{}` with {:?}: {} steps ({} rejected), {} events, {} output points",
+            model.name,
+            model.solver,
+            r.stats.steps,
+            r.stats.rejected,
+            r.events.len(),
+            r.t.len()
+        );
+    }
     for (k, v) in &r.signals {
         let (mn, mx) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
         println!("  {k:<16} final = {:<12.6} min = {:<12.6} max = {:.6}", v.last().unwrap_or(&f64::NAN), mn, mx);
@@ -192,14 +204,7 @@ fn run_sim(path: &str, csv: Option<String>, plot: Option<String>) -> Result<(), 
         println!("CSV written to {p}");
     }
     if let Some(p) = plot {
-        use numera_core::plot::{Figure, PlotKind, Series};
-        let fig = Figure {
-            title: Some(model.name.clone()),
-            xlabel: Some("time [s]".into()),
-            grid: true,
-            series: r.signals.iter().map(|(k, v)| Series { x: r.t.clone(), y: v.clone(), label: Some(k.clone()), kind: PlotKind::Line }).collect(),
-            ..Default::default()
-        };
+        let fig = numera_sim::result_figure(&model.name, &r);
         std::fs::write(&p, fig.to_svg()).map_err(|e| e.to_string())?;
         println!("Plot written to {p}");
     }

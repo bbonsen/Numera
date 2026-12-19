@@ -42,39 +42,117 @@ fn algebraic_loop_is_reported() {
     assert!(e.contains("algebraic loop"), "{e}");
 }
 
-#[test]
-fn generated_c_matches_simulation() {
+/// Compile the generated C with the host compiler and run it; `None` if there is no compiler.
+fn run_generated_c(model: &Model, tag: &str) -> Option<Vec<Vec<f64>>> {
     let cc = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok());
     let Some(cc) = cc else {
         eprintln!("no C compiler found; skipping SIL test");
-        return;
+        return None;
     };
-    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nmodel.json")).unwrap();
-    let model = parse_model(&text).unwrap();
-    let sim = simulate(&model).unwrap();
-    let code = generate_c(&model).unwrap();
-    let dir = std::env::temp_dir().join(format!("numera_sil_{}", std::process::id()));
+    let code = generate_c(model).unwrap();
+    let dir = std::env::temp_dir().join(format!("numera_sil_{tag}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, body) in &code.files {
         std::fs::write(dir.join(name), body).unwrap();
     }
+    let src = code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").unwrap().0.clone();
     let exe = dir.join("model_test");
     let st = Command::new(cc)
         .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2", "-o"])
         .arg(&exe)
         .arg(dir.join("main.c"))
-        .arg(dir.join("motor_speed.c"))
+        .arg(dir.join(&src))
         .arg("-lm")
         .output()
         .unwrap();
-    assert!(st.status.success(), "C compile failed:\n{}", String::from_utf8_lossy(&st.stderr));
+    assert!(st.status.success(), "C compile failed:\n{}\n{}", String::from_utf8_lossy(&st.stderr), code.files[1].1);
     let out = Command::new(&exe).output().unwrap();
     let csv = String::from_utf8(out.stdout).unwrap();
-    let rows: Vec<Vec<f64>> = csv.lines().skip(1).map(|l| l.split(',').map(|x| x.parse().unwrap()).collect()).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(csv.lines().skip(1).map(|l| l.split(',').map(|x| x.parse().unwrap()).collect()).collect())
+}
+
+/// The C outports (in block order) must match the simulation at every step.
+fn check_sil(model: &Model, tag: &str) {
+    let sim = simulate(model).unwrap();
+    let Some(rows) = run_generated_c(model, tag) else { return };
+    let flat = flatten(model).unwrap();
+    let outs: Vec<&str> = flat.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).map(|b| b.id.as_str()).collect();
+    assert!(!outs.is_empty());
     assert_eq!(rows.len(), sim.t.len() - 1);
     for (k, row) in rows.iter().enumerate() {
-        let v = sim.signals["voltage"][k];
-        assert!((row[1] - v).abs() < 1e-9, "step {k}: C {} vs sim {v}", row[1]);
+        for (c, name) in outs.iter().enumerate() {
+            let v = sim.signals[*name][k];
+            assert!((row[c + 1] - v).abs() < 1e-9, "{tag} step {k} `{name}`: C {} vs sim {v}", row[c + 1]);
+        }
     }
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn generated_c_matches_simulation() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nmodel.json")).unwrap();
+    check_sil(&parse_model(&text).unwrap(), "motor");
+}
+
+#[test]
+fn generated_c_matches_simulation_digital_control_example() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/digital_control.nmodel.json")).unwrap();
+    check_sil(&parse_model(&text).unwrap(), "digital");
+}
+
+/// Multirate discrete blocks, discontinuities, an integrator reset and nested subsystems.
+#[test]
+fn generated_c_matches_simulation_all_block_kinds() {
+    for solver in ["rk4", "euler"] {
+        let m = parse_model(&r#"{"name":"everything","dt":0.002,"t_end":2,"solver":"SOLVER",
+          "blocks":[
+            {"id":"s","type":"sine","frequency":1.3,"amplitude":2},
+            {"id":"st","type":"step","time":0.5,"before":-1,"after":2},
+            {"id":"rp","type":"ramp","slope":0.5,"start":0.1},
+            {"id":"a","type":"abs"},{"id":"sg","type":"sign"},
+            {"id":"sw","type":"switch","threshold":0.3},
+            {"id":"rl","type":"relay","on_point":0.8,"off_point":-0.4,"on_value":3,"off_value":-2},
+            {"id":"sat","type":"saturation","lower":-1,"upper":1.5},
+            {"id":"zoh","type":"zoh","ts":0.02},
+            {"id":"dl","type":"unit_delay","x0":0.25,"ts":0.01},
+            {"id":"di","type":"discrete_integrator","k":2,"x0":-1,"ts":0.05},
+            {"id":"dtf","type":"discrete_tf","num":[0.5,0.2],"den":[1,-0.6,0.08],"ts":0.004},
+            {"id":"pr","type":"product"},
+            {"id":"saw","type":"integrator","reset":"rising"},
+            {"id":"one","type":"constant","value":1},{"id":"zero","type":"constant","value":0},
+            {"id":"trig","type":"sum","signs":"+-"},{"id":"lim","type":"constant","value":0.3},
+            {"id":"sub","type":"subsystem","blocks":[
+                {"id":"in","type":"inport"},
+                {"id":"pid","type":"pid","kp":1,"ki":2,"kd":0.1},
+                {"id":"plant","type":"transfer_fn","num":[1],"den":[0.2,1]},
+                {"id":"inner","type":"subsystem","blocks":[
+                    {"id":"u","type":"inport"},{"id":"g","type":"gain","k":0.5},{"id":"y","type":"outport"}],
+                 "connections":[["u","g"],["g","y"]]},
+                {"id":"e","type":"sum","signs":"+-"},
+                {"id":"out","type":"outport"},{"id":"ctl","type":"outport"}],
+             "connections":[["in","e:1"],["plant","e:2"],["e","pid"],["pid","inner"],["inner","plant"],["plant","out"],["pid","ctl"]]},
+            {"id":"y1","type":"outport"},{"id":"y2","type":"outport"},{"id":"y3","type":"outport"},{"id":"y4","type":"outport"},
+            {"id":"y5","type":"outport"},{"id":"y6","type":"outport"},{"id":"y7","type":"outport"},{"id":"y8","type":"outport"},
+            {"id":"y9","type":"outport"},{"id":"y10","type":"outport"}],
+          "connections":[
+            ["s","a"],["s","sg"],["st","sw:1"],["s","sw:2"],["rp","sw:3"],["s","rl"],["s","sat"],
+            ["sat","zoh"],["zoh","dl"],["s","di"],["rl","dtf"],["a","pr:1"],["dtf","pr:2"],
+            ["one","saw:1"],["trig","saw:2"],["zero","saw:3"],["saw","trig:1"],["lim","trig:2"],
+            ["sw","sub"],
+            ["a","y1"],["sg","y2"],["sw","y3"],["rl","y4"],["zoh","y5"],["dl","y6"],["di","y7"],["pr","y8"],["saw","y9"],["sub:1","y10"]]}"#
+            .replace("SOLVER", solver))
+        .unwrap();
+        check_sil(&m, solver);
+        // the sawtooth resets every 0.3 s
+        let r = simulate(&m).unwrap();
+        assert!(r.signals["y9"].iter().all(|&v| (-1e-9..0.31).contains(&v)), "{solver}");
+    }
+}
+
+#[test]
+fn codegen_refuses_adaptive_solvers() {
+    let mut m = parse_model(FIRST_ORDER).unwrap();
+    m.solver = Solver::Dopri45;
+    let e = generate_c(&m).err().unwrap();
+    assert!(e.contains("fixed-step"), "{e}");
 }

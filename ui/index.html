@@ -6,8 +6,10 @@
   <title>Numera</title>
   <link rel="stylesheet" href="vendor/katex/katex.min.css">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="model-editor.css">
   <script src="vendor/katex/katex.min.js" defer></script>
   <script src="app.js" defer></script>
+  <script src="model-editor.js" defer></script>
 </head>
 <body>
   <header class="toolbar">
@@ -45,7 +47,7 @@
         <button id="filesRefresh" title="Refresh" aria-label="Refresh">⟳</button>
       </div>
       <ul class="files" id="filesList" role="listbox" tabindex="0" aria-label="Files in the current folder"></ul>
-      <p class="files-hint">Double-click: open a notebook, run a <code>.nm</code> script, simulate a model, or enter a folder.</p>
+      <p class="files-hint">Double-click: open a notebook or block diagram, run a <code>.nm</code> script, or enter a folder.</p>
     </section>
     <section class="panel hidden" id="panel-funcs">
       <input id="funcSearch" type="search" placeholder="Search functions…" autocomplete="off" spellcheck="false">
