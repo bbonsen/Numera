@@ -1,0 +1,325 @@
+//! Table builtins: readtable, writetable, table, head, summary, sortrows, groupsummary, joins…
+
+use super::{csv, text_column, Column, Table};
+use crate::error::{Error, Result};
+use crate::interp::Interpreter;
+use crate::matrix::Matrix;
+use crate::value::Value;
+use std::rc::Rc;
+
+fn table_arg(a: &[Value], i: usize, f: &str) -> Result<Rc<Table>> {
+    match a.get(i) {
+        Some(Value::Table(t)) => Ok(t.clone()),
+        Some(v) => Err(Error::msg(format!("expected a table, got a {}", v.type_name())).hint(format!("make one with readtable(\"file.csv\") or table(\"x\", [1 2 3]); then call {f}(T, …)"))),
+        None => Err(Error::msg("missing the table argument").hint(format!("call it as {f}(T, …)"))),
+    }
+}
+
+fn str_arg<'a>(a: &'a [Value], i: usize, what: &str) -> Result<&'a str> {
+    match a.get(i) {
+        Some(Value::Str(s)) => Ok(s),
+        Some(v) => Err(Error::msg(format!("{what} must be a string, got a {}", v.type_name()))),
+        None => Err(Error::msg(format!("missing {what}"))),
+    }
+}
+
+fn table_val(t: Table) -> Result<Vec<Value>> {
+    Ok(vec![Value::Table(Rc::new(t))])
+}
+
+/// `T.name`: a numeric column as a column vector.
+pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
+    match v {
+        Value::Table(t) => match t.column(name)? {
+            Column::Num(c) => Ok(Value::Num(Matrix::col_vec(c.clone()))),
+            Column::Str(_) => Err(text_column(name)),
+        },
+        other => Err(Error::msg(format!("Cannot read `.{name}` from a {}", other.type_name())).hint("only tables have named columns")),
+    }
+}
+
+/// `T.name = values`: add or replace a column (a scalar fills every row). Creates the
+/// table if `var` is not defined yet.
+pub(crate) fn assign_column(it: &mut Interpreter, var: &str, name: &str, v: Value) -> Result<()> {
+    let mut t = match it.get_var(var) {
+        Some(Value::Table(t)) => (**t).clone(),
+        Some(other) => {
+            return Err(Error::msg(format!("Cannot set `.{name}` on a {}", other.type_name())).hint(format!("`{var}` is not a table; make one with table(\"{name}\", values)")))
+        }
+        None => Table::default(),
+    };
+    let col = match &v {
+        Value::Str(s) => Column::Str(split_list(s)),
+        _ => {
+            let m = v.to_matrix()?;
+            if m.is_scalar() && t.ncols() > 0 {
+                Column::Num(vec![m.data[0]; t.nrows()])
+            } else if m.is_vector() || m.is_empty() {
+                Column::Num(m.data.clone())
+            } else {
+                return Err(Error::msg(format!("a column must be a vector, got a {}×{} matrix", m.rows, m.cols)));
+            }
+        }
+    };
+    t.set_column(name, col)?;
+    it.set_var(var, Value::Table(Rc::new(t)));
+    Ok(())
+}
+
+fn split_list(s: &str) -> Vec<String> {
+    s.split(',').map(|x| x.trim().to_string()).collect()
+}
+
+/// Column values for a table constructor: vectors become numeric columns,
+/// a comma-separated string a text column.
+fn to_column(v: &Value) -> Result<Column> {
+    match v {
+        Value::Str(s) => Ok(Column::Str(split_list(s))),
+        _ => {
+            let m = v.to_matrix()?;
+            if !m.is_vector() && !m.is_empty() {
+                return Err(Error::msg(format!("a column must be a vector, got a {}×{} matrix", m.rows, m.cols)).hint("use array2table(M) to turn each matrix column into a table column"));
+            }
+            Ok(Column::Num(m.data.clone()))
+        }
+    }
+}
+
+fn read_file(path: &str) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|e| {
+        Error::msg(format!("cannot read \"{path}\": {e}")).hint(format!(
+            "paths are relative to the working directory ({})",
+            std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()
+        ))
+    })
+}
+
+fn delimiter_opt(a: &[Value], from: usize) -> Result<Option<char>> {
+    let mut i = from;
+    let mut delim = None;
+    while i < a.len() {
+        let key = str_arg(a, i, "an option name")?.to_lowercase();
+        let val = str_arg(a, i + 1, &format!("the value of \"{key}\""))?;
+        match key.as_str() {
+            "delimiter" => {
+                delim = Some(match val {
+                    "\\t" | "tab" => '\t',
+                    "comma" => ',',
+                    "semicolon" => ';',
+                    s if s.chars().count() == 1 => s.chars().next().unwrap(),
+                    s => return Err(Error::msg(format!("the delimiter must be one character, got \"{s}\""))),
+                })
+            }
+            _ => return Err(Error::msg(format!("unknown option \"{key}\"")).hint("the only option is \"delimiter\"")),
+        }
+        i += 2;
+    }
+    Ok(delim)
+}
+
+fn check_format(path: &str) -> Result<()> {
+    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if matches!(ext.as_str(), "parquet" | "arrow" | "feather" | "ipc" | "xlsx" | "xls") {
+        return Err(Error::msg(format!(".{ext} files are not supported yet")).hint("save the data as CSV; Parquet and Arrow support via Polars is planned (ARCHITECTURE.md §7)"));
+    }
+    Ok(())
+}
+
+pub fn register(it: &mut Interpreter) {
+    it.register(
+        "readtable",
+        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), the rest text. Option: \"delimiter\", \";\" (auto-detected by default).",
+        |_, a, _| {
+            let path = str_arg(&a, 0, "the file name")?;
+            check_format(path)?;
+            let text = read_file(path)?;
+            let delim = delimiter_opt(&a, 1)?.or(path.to_lowercase().ends_with(".tsv").then_some('\t'));
+            table_val(csv::parse(&text, delim).map_err(|e| Error { message: format!("{path}: {}", e.message), ..e })?)
+        },
+    );
+    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\")", |_, a, _| {
+        let t = table_arg(&a, 0, "writetable")?;
+        let path = str_arg(&a, 1, "the file name")?;
+        check_format(path)?;
+        let delim = delimiter_opt(&a, 2)?.unwrap_or(if path.to_lowercase().ends_with(".tsv") { '\t' } else { ',' });
+        std::fs::write(path, csv::write(&t, delim)).map_err(|e| Error::msg(format!("cannot write \"{path}\": {e}")))?;
+        Ok(vec![])
+    });
+    it.register(
+        "table",
+        "table(\"name1\", values1, \"name2\", values2, ...) — a table from columns.\n  Values are vectors (numeric columns) or comma-separated strings (text columns), e.g. table(\"city\", \"Oslo,Rome\", \"t\", [3 18]).",
+        |_, a, _| {
+            if a.len() % 2 != 0 {
+                return Err(Error::msg("give columns as name/value pairs").hint("table(\"x\", [1 2 3], \"y\", [4 5 6])"));
+            }
+            let mut names = Vec::new();
+            let mut cols = Vec::new();
+            for p in a.chunks(2) {
+                names.push(str_arg(p, 0, "a column name")?.to_string());
+                cols.push(to_column(&p[1])?);
+            }
+            table_val(Table::new(names, cols)?)
+        },
+    );
+    it.register("array2table", "array2table(M) / array2table(M, \"a, b, c\") — one table column per matrix column", |_, a, _| {
+        let m = arg_matrix(&a, 0)?;
+        let names: Vec<String> = match a.get(1) {
+            Some(Value::Str(s)) => s.split([',', ' ']).filter(|x| !x.is_empty()).map(String::from).collect(),
+            Some(_) => return Err(Error::msg("column names must be a string such as \"a, b, c\"")),
+            None => (1..=m.cols).map(|k| format!("Var{k}")).collect(),
+        };
+        if names.len() != m.cols {
+            return Err(Error::msg(format!("{} names for {} columns", names.len(), m.cols)));
+        }
+        let cols = (0..m.cols).map(|c| Column::Num(m.data[c * m.rows..(c + 1) * m.rows].to_vec())).collect();
+        table_val(Table::new(names, cols)?)
+    });
+    it.register("table2array", "table2array(T) — the numeric columns of a table as a matrix", |_, a, _| {
+        Ok(vec![Value::Num(table_arg(&a, 0, "table2array")?.to_matrix()?)])
+    });
+    for (name, from_end, help) in [
+        ("head", false, "head(T) / head(T, n) — the first n rows (default 5) of a table or matrix"),
+        ("tail", true, "tail(T) / tail(T, n) — the last n rows (default 5) of a table or matrix"),
+    ] {
+        it.register(name, help, move |_, a, _| {
+            let n = match a.get(1) {
+                Some(v) => {
+                    let x = v.as_scalar()?;
+                    if x < 0.0 || x.fract() != 0.0 {
+                        return Err(Error::msg("the row count must be a non-negative whole number"));
+                    }
+                    x as usize
+                }
+                None => 5,
+            };
+            match a.first() {
+                Some(Value::Table(t)) => table_val(if from_end { t.tail(n) } else { t.head(n) }),
+                Some(v) => {
+                    let m = v.to_matrix()?;
+                    let n = n.min(m.rows);
+                    let rows: Vec<usize> = if from_end { (m.rows - n..m.rows).collect() } else { (0..n).collect() };
+                    let mut out = Matrix::zeros(rows.len(), m.cols);
+                    for c in 0..m.cols {
+                        for (i, &r) in rows.iter().enumerate() {
+                            out.set(i, c, m.get(r, c));
+                        }
+                    }
+                    Ok(vec![Value::Num(out)])
+                }
+                None => Err(Error::msg("missing the table argument")),
+            }
+        });
+    }
+    it.register("height", "height(T) — number of rows", |_, a, _| Ok(vec![Value::scalar(a.first().ok_or_else(|| Error::msg("missing argument"))?.size().0 as f64)]));
+    it.register("width", "width(T) — number of columns", |_, a, _| Ok(vec![Value::scalar(a.first().ok_or_else(|| Error::msg("missing argument"))?.size().1 as f64)]));
+    it.register("colnames", "colnames(T) — the column names, as one comma-separated string", |_, a, _| {
+        Ok(vec![Value::Str(table_arg(&a, 0, "colnames")?.names.join(", "))])
+    });
+    it.register("summary", "summary(T) — print the type, range, median, mean and missing count of every column", |it, a, _| {
+        let s = table_arg(&a, 0, "summary")?.summary("");
+        it.print(&s);
+        Ok(vec![])
+    });
+    it.register(
+        "sortrows",
+        "sortrows(T, \"col\") — sort table rows by one or more columns (\"a, b\"); add \"descend\" to reverse.\n  sortrows(A, c) sorts matrix rows by column c (negative c: descending).",
+        |_, a, _| match a.first() {
+            Some(Value::Table(t)) => {
+                let desc = matches!(a.last(), Some(Value::Str(s)) if s.eq_ignore_ascii_case("descend"));
+                let keys: Vec<(usize, bool)> = match a.get(1) {
+                    Some(Value::Str(s)) if !s.eq_ignore_ascii_case("descend") && !s.eq_ignore_ascii_case("ascend") => {
+                        t.col_list(s)?.into_iter().map(|c| (c, desc)).collect()
+                    }
+                    Some(v @ Value::Num(_)) => signed_cols(&v.to_matrix()?, t.ncols(), desc)?,
+                    _ => (0..t.ncols()).map(|c| (c, desc)).collect(),
+                };
+                table_val(t.sort_by(&keys))
+            }
+            Some(v) => {
+                let m = v.to_matrix()?;
+                let desc = matches!(a.last(), Some(Value::Str(s)) if s.eq_ignore_ascii_case("descend"));
+                let keys = match a.get(1) {
+                    Some(c @ Value::Num(_)) => signed_cols(&c.to_matrix()?, m.cols, desc)?,
+                    _ => (0..m.cols).map(|c| (c, desc)).collect(),
+                };
+                let t = Table::new((0..m.cols).map(|k| format!("c{k}")).collect(), (0..m.cols).map(|c| Column::Num(m.data[c * m.rows..(c + 1) * m.rows].to_vec())).collect())?;
+                Ok(vec![Value::Num(t.sort_by(&keys).to_matrix()?)])
+            }
+            None => Err(Error::msg("missing the table or matrix to sort")),
+        },
+    );
+    it.register(
+        "groupsummary",
+        "groupsummary(T, \"groupcol\") — one row per group with its GroupCount.\n  groupsummary(T, \"g\", \"mean\") adds mean_<col> for every other numeric column; groupsummary(T, \"g\", \"mean, max\", \"a, b\") picks methods and columns.\n  Methods: mean, sum, min, max, median, std, var, range, count.",
+        |_, a, _| {
+            let t = table_arg(&a, 0, "groupsummary")?;
+            let by = t.col_list(str_arg(&a, 1, "the grouping column")?)?;
+            let methods: Vec<String> = match a.get(2) {
+                Some(Value::Str(s)) => split_list(s),
+                Some(_) => return Err(Error::msg("the method must be a string such as \"mean\"")),
+                None => vec![],
+            };
+            let data: Vec<usize> = match a.get(3) {
+                Some(Value::Str(s)) => t.col_list(s)?,
+                Some(_) => return Err(Error::msg("the data columns must be a string such as \"a, b\"")),
+                None => (0..t.ncols()).filter(|c| !by.contains(c) && matches!(t.cols[*c], Column::Num(_))).collect(),
+            };
+            table_val(t.group_summary(&by, &methods, &data)?)
+        },
+    );
+    for (name, left, help) in [
+        ("innerjoin", false, "innerjoin(A, B) / innerjoin(A, B, \"key\") — rows of A and B with equal keys (default: the columns they share)"),
+        ("join", true, "join(A, B) / join(A, B, \"key\") — every row of A, with B's columns where the key matches (NaN or empty text where not)"),
+    ] {
+        it.register(name, help, move |_, a, _| {
+            let (ta, tb) = (table_arg(&a, 0, name)?, table_arg(&a, 1, name)?);
+            let keys: Vec<String> = match a.get(2) {
+                Some(Value::Str(s)) => s.split([',', ' ']).filter(|x| !x.is_empty()).map(String::from).collect(),
+                Some(_) => return Err(Error::msg("the key must be a column name")),
+                None => ta.names.iter().filter(|n| tb.names.contains(n)).cloned().collect(),
+            };
+            if keys.is_empty() {
+                return Err(Error::msg("the tables share no column to join on").hint(format!("name the key: {name}(A, B, \"id\")")));
+            }
+            table_val(ta.join(&tb, &keys, left)?)
+        });
+    }
+    it.register(
+        "matches",
+        "matches(T, \"col\", value) — logical mask of the rows where the column equals value (text or number);\n  filter with T(matches(T, \"city\", \"Oslo\"), :)",
+        |_, a, _| {
+            let t = table_arg(&a, 0, "matches")?;
+            let c = t.col_index(str_arg(&a, 1, "the column name")?)?;
+            let mask = match a.get(2) {
+                Some(Value::Str(s)) => t.matches(c, s, None),
+                Some(v) => t.matches(c, "", Some(v.as_scalar()?)),
+                None => return Err(Error::msg("missing the value to match")),
+            };
+            Ok(vec![Value::Bool(Matrix::col_vec(mask.into_iter().map(|b| b as u8 as f64).collect()))])
+        },
+    );
+    it.register("removevars", "removevars(T, \"a, b\") — the table without these columns", |_, a, _| {
+        let t = table_arg(&a, 0, "removevars")?;
+        let cols = t.col_list(str_arg(&a, 1, "the column names")?)?;
+        table_val(t.remove_cols(&cols))
+    });
+}
+
+fn arg_matrix(a: &[Value], i: usize) -> Result<Matrix> {
+    a.get(i).ok_or_else(|| Error::msg(format!("missing argument {}", i + 1)))?.to_matrix()
+}
+
+/// Column numbers (1-based, negative for descending) as (index, descending) keys.
+fn signed_cols(m: &Matrix, ncols: usize, desc: bool) -> Result<Vec<(usize, bool)>> {
+    m.data
+        .iter()
+        .map(|&x| {
+            let k = x.abs();
+            if k < 1.0 || k.fract() != 0.0 || k as usize > ncols {
+                Err(Error::msg(format!("column {} is invalid; there are {ncols} columns", crate::value::fmt_num(x))))
+            } else {
+                Ok((k as usize - 1, desc ^ (x < 0.0)))
+            }
+        })
+        .collect()
+}

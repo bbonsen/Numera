@@ -1,0 +1,217 @@
+//! Plot elements beyond x/y series. Each kind is drawn by its own module.
+
+/// How a gridded scalar field is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    /// Contour lines (`contour`).
+    Contour,
+    /// Filled bands between contour levels (`contourf`).
+    Filled,
+    /// One coloured cell per value (`imagesc`, `heatmap`).
+    Image,
+}
+
+/// A scalar field `z` sampled on a grid: `z[j * x.len() + i]` is the value at `(x[i], y[j])`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    pub z: Vec<f64>,
+    pub kind: FieldKind,
+    /// Contour levels; empty picks about ten "nice" levels.
+    pub levels: Vec<f64>,
+    /// Write each cell's value in it (heatmaps).
+    pub annotate: bool,
+    pub colorbar: bool,
+}
+
+/// A surface `z(x, y)` drawn in a fixed 3-D projection (`surf`, `mesh`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Surface {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    /// `z[j * x.len() + i]` at `(x[i], y[j])`.
+    pub z: Vec<f64>,
+    /// Wire frame only (`mesh`) instead of filled faces.
+    pub mesh: bool,
+    /// View azimuth and elevation in degrees, as in MATLAB's `view(az, el)`.
+    pub az: f64,
+    pub el: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pie {
+    pub values: Vec<f64>,
+    pub labels: Vec<String>,
+}
+
+/// Box-and-whisker summaries of several groups, at x = 1, 2, …
+#[derive(Clone, Debug, PartialEq)]
+pub struct Boxes {
+    pub groups: Vec<Vec<f64>>,
+}
+
+/// Arrows (u, v) at points (x, y).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quiver {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+    /// Arrow length multiplier; 0 scales automatically so arrows do not overlap.
+    pub scale: f64,
+    pub label: Option<String>,
+}
+
+/// Points joined by a line with symmetric vertical error bars.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ErrorBar {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    pub err: Vec<f64>,
+    pub label: Option<String>,
+}
+
+/// Histogram bars: `counts[k]` between `edges[k]` and `edges[k + 1]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hist {
+    pub edges: Vec<f64>,
+    pub counts: Vec<f64>,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Layer {
+    Field(Field),
+    Surface(Surface),
+    Pie(Pie),
+    Boxes(Boxes),
+    Quiver(Quiver),
+    ErrorBar(ErrorBar),
+    Hist(Hist),
+}
+
+fn span(v: &[f64]) -> (f64, f64) {
+    v.iter().filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)))
+}
+
+/// Cell edges around centres `c` (uniform spacing assumed at the ends).
+pub(crate) fn cell_edges(c: &[f64]) -> Vec<f64> {
+    match c.len() {
+        0 => vec![],
+        1 => vec![c[0] - 0.5, c[0] + 0.5],
+        n => {
+            let mut e = Vec::with_capacity(n + 1);
+            e.push(c[0] - (c[1] - c[0]) / 2.0);
+            for k in 0..n - 1 {
+                e.push((c[k] + c[k + 1]) / 2.0);
+            }
+            e.push(c[n - 1] + (c[n - 1] - c[n - 2]) / 2.0);
+            e
+        }
+    }
+}
+
+impl Field {
+    /// Range of the finite values.
+    pub fn zrange(&self) -> (f64, f64) {
+        let (a, b) = span(&self.z);
+        if !a.is_finite() {
+            (0.0, 1.0)
+        } else if b - a < 1e-300 {
+            (a - 0.5, b + 0.5)
+        } else {
+            (a, b)
+        }
+    }
+    /// Contour levels: the given ones, or nice values strictly inside the range.
+    pub fn levels(&self) -> Vec<f64> {
+        if !self.levels.is_empty() {
+            return self.levels.clone();
+        }
+        let (a, b) = self.zrange();
+        super::ticks(a, b, 10).into_iter().filter(|l| *l > a && *l < b).collect()
+    }
+}
+
+impl Layer {
+    /// Data extent (xmin, xmax, ymin, ymax) on cartesian axes, if the layer uses them.
+    pub fn bounds(&self) -> Option<[f64; 4]> {
+        let b = match self {
+            Layer::Field(f) => {
+                let (x, y) = if f.kind == FieldKind::Image { (cell_edges(&f.x), cell_edges(&f.y)) } else { (f.x.clone(), f.y.clone()) };
+                let ((a, b), (c, d)) = (span(&x), span(&y));
+                [a, b, c, d]
+            }
+            Layer::Boxes(b) => {
+                let all: Vec<f64> = b.groups.iter().flatten().copied().collect();
+                let (c, d) = span(&all);
+                [0.5, b.groups.len() as f64 + 0.5, c, d]
+            }
+            Layer::Quiver(q) => {
+                let k = super::marks::quiver_scale(q);
+                let xs: Vec<f64> = q.x.iter().chain(q.x.iter().zip(&q.u).map(|(x, u)| x + k * u).collect::<Vec<_>>().iter()).copied().collect();
+                let ys: Vec<f64> = q.y.iter().chain(q.y.iter().zip(&q.v).map(|(y, v)| y + k * v).collect::<Vec<_>>().iter()).copied().collect();
+                let ((a, b), (c, d)) = (span(&xs), span(&ys));
+                [a, b, c, d]
+            }
+            Layer::ErrorBar(e) => {
+                let lo: Vec<f64> = e.y.iter().zip(&e.err).map(|(y, d)| y - d.abs()).collect();
+                let hi: Vec<f64> = e.y.iter().zip(&e.err).map(|(y, d)| y + d.abs()).collect();
+                let (a, b) = span(&e.x);
+                [a, b, span(&lo).0, span(&hi).1]
+            }
+            Layer::Hist(h) => {
+                let ((a, b), (_, d)) = (span(&h.edges), span(&h.counts));
+                [a, b, 0.0, d]
+            }
+            Layer::Surface(_) | Layer::Pie(_) => return None,
+        };
+        b.iter().all(|v| v.is_finite()).then_some(b)
+    }
+
+    /// No padding around the data (fields fill the plot area).
+    pub fn tight(&self) -> bool {
+        matches!(self, Layer::Field(_))
+    }
+
+    /// The y range includes 0 (bars standing on the axis).
+    pub fn baseline(&self) -> bool {
+        matches!(self, Layer::Hist(_))
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            Layer::Quiver(q) => q.label.as_deref(),
+            Layer::ErrorBar(e) => e.label.as_deref(),
+            Layer::Hist(h) => h.label.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The colorbar this layer wants: value range and, for filled contours, the band edges.
+    pub(crate) fn colorbar(&self) -> Option<super::field::Colorbar> {
+        match self {
+            Layer::Field(f) if f.colorbar => {
+                let (lo, hi) = f.zrange();
+                let bands = if f.kind == FieldKind::Filled { Some(f.levels()) } else { None };
+                Some(super::field::Colorbar { lo, hi, bands })
+            }
+            _ => None,
+        }
+    }
+
+    /// A hash of the data, for unique SVG ids.
+    pub(crate) fn hash(&self) -> u64 {
+        let v: Vec<&[f64]> = match self {
+            Layer::Field(f) => vec![&f.x, &f.y, &f.z],
+            Layer::Surface(s) => vec![&s.x, &s.y, &s.z],
+            Layer::Pie(p) => vec![&p.values],
+            Layer::Boxes(b) => b.groups.iter().map(|g| g.as_slice()).collect(),
+            Layer::Quiver(q) => vec![&q.x, &q.y, &q.u, &q.v],
+            Layer::ErrorBar(e) => vec![&e.x, &e.y, &e.err],
+            Layer::Hist(h) => vec![&h.edges, &h.counts],
+        };
+        super::fnv(v.into_iter().flatten().map(|x| x.to_bits()))
+    }
+}

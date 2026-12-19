@@ -1,0 +1,215 @@
+//! CSV reading and writing (RFC 4180: quoted fields, doubled quotes, CRLF).
+
+use super::{Column, Table};
+use crate::error::{Error, Result};
+
+/// Split CSV text into records of fields.
+fn records(text: &str, delim: char) -> Result<Vec<Vec<String>>> {
+    let mut out = Vec::new();
+    let mut rec = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    let mut line = 1;
+    let mut any = false;
+    while let Some(c) = chars.next() {
+        if quoted {
+            match c {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => quoted = false,
+                '\n' => {
+                    line += 1;
+                    field.push(c);
+                }
+                _ => field.push(c),
+            }
+            continue;
+        }
+        match c {
+            '"' if field.trim().is_empty() => {
+                field.clear();
+                quoted = true;
+                any = true;
+            }
+            '\r' => {}
+            '\n' => {
+                if any || !field.is_empty() || !rec.is_empty() {
+                    rec.push(std::mem::take(&mut field));
+                    out.push(std::mem::take(&mut rec));
+                }
+                any = false;
+                line += 1;
+            }
+            c if c == delim => {
+                rec.push(std::mem::take(&mut field));
+                any = true;
+            }
+            _ => {
+                field.push(c);
+                any = true;
+            }
+        }
+    }
+    if quoted {
+        return Err(Error::msg(format!("unterminated quoted field (line {line})")).hint("every opening \" needs a closing \""));
+    }
+    if any || !field.is_empty() || !rec.is_empty() {
+        rec.push(field);
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+/// The most frequent of `,` `;` tab in the header line (outside quotes).
+pub fn detect_delimiter(text: &str) -> char {
+    let first = text.lines().next().unwrap_or("");
+    let mut counts = [(',', 0), (';', 0), ('\t', 0)];
+    let mut q = false;
+    for c in first.chars() {
+        if c == '"' {
+            q = !q;
+        } else if !q {
+            for e in counts.iter_mut() {
+                if e.0 == c {
+                    e.1 += 1;
+                }
+            }
+        }
+    }
+    counts.iter().max_by_key(|e| e.1).filter(|e| e.1 > 0).map_or(',', |e| e.0)
+}
+
+/// A valid variable name for a header: letters, digits and `_`, not starting with a digit.
+fn clean_name(raw: &str, k: usize) -> String {
+    let mut s: String = raw.trim().chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    while s.contains("__") {
+        s = s.replace("__", "_");
+    }
+    s = s.trim_matches('_').to_string();
+    if s.is_empty() {
+        return format!("Var{}", k + 1);
+    }
+    if s.starts_with(|c: char| c.is_ascii_digit()) {
+        s.insert(0, 'x');
+    }
+    s
+}
+
+pub(crate) fn parse_number(s: &str) -> Option<f64> {
+    let t = s.trim();
+    match t.to_lowercase().as_str() {
+        "" | "na" | "nan" | "null" => Some(f64::NAN),
+        "inf" | "+inf" => Some(f64::INFINITY),
+        "-inf" => Some(f64::NEG_INFINITY),
+        "true" => Some(1.0),
+        "false" => Some(0.0),
+        _ => t.parse().ok(),
+    }
+}
+
+/// Parse CSV text with a header row. Columns whose fields all read as numbers (empty
+/// fields become NaN) are numeric; the rest are text.
+pub fn parse(text: &str, delim: Option<char>) -> Result<Table> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let delim = delim.unwrap_or_else(|| detect_delimiter(text));
+    let recs = records(text, delim)?;
+    let Some((head, rows)) = recs.split_first() else {
+        return Err(Error::msg("the file is empty").hint("a CSV file needs a header row with the column names"));
+    };
+    let mut names: Vec<String> = Vec::new();
+    for (k, h) in head.iter().enumerate() {
+        let mut n = clean_name(h, k);
+        while names.contains(&n) {
+            n = format!("{n}_{}", k + 1);
+        }
+        names.push(n);
+    }
+    for (r, rec) in rows.iter().enumerate() {
+        if rec.len() != names.len() {
+            return Err(Error::msg(format!(
+                "row {} has {} fields but the header has {} columns",
+                r + 2,
+                rec.len(),
+                names.len()
+            ))
+            .hint(format!("check for a stray delimiter or missing quotes; the delimiter used was {:?}", delim)));
+        }
+    }
+    let cols = (0..names.len())
+        .map(|c| {
+            let nums: Option<Vec<f64>> = rows.iter().map(|r| parse_number(&r[c])).collect();
+            match nums {
+                Some(v) => Column::Num(v),
+                None => Column::Str(rows.iter().map(|r| r[c].trim().to_string()).collect()),
+            }
+        })
+        .collect();
+    Table::new(names, cols)
+}
+
+fn quote(s: &str, delim: char) -> String {
+    if s.contains(delim) || s.contains('"') || s.contains('\n') || s.contains('\r') || s.starts_with(' ') || s.ends_with(' ') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Format a number so that it reads back exactly; NaN is an empty field.
+pub(crate) fn fmt_csv_number(v: f64) -> String {
+    if v.is_nan() {
+        String::new()
+    } else if v.is_infinite() {
+        if v > 0.0 { "Inf".into() } else { "-Inf".into() }
+    } else {
+        format!("{v}")
+    }
+}
+
+pub fn write(t: &Table, delim: char) -> String {
+    let mut s = t.names.iter().map(|n| quote(n, delim)).collect::<Vec<_>>().join(&delim.to_string());
+    s.push('\n');
+    for r in 0..t.nrows() {
+        let row: Vec<String> = t
+            .cols
+            .iter()
+            .map(|c| match c {
+                Column::Num(v) => fmt_csv_number(v[r]),
+                Column::Str(v) => quote(&v[r], delim),
+            })
+            .collect();
+        s.push_str(&row.join(&delim.to_string()));
+        s.push('\n');
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn quoted_fields_and_types() {
+        let t = parse("name,score,\"note, with comma\"\r\nAnn,3.5,\"say \"\"hi\"\"\"\nBob,,x\n", None).unwrap();
+        assert_eq!(t.names, ["name", "score", "note_with_comma"]);
+        assert_eq!(t.cols[0], Column::Str(vec!["Ann".into(), "Bob".into()]));
+        match &t.cols[1] {
+            Column::Num(v) => assert!(v[0] == 3.5 && v[1].is_nan()),
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(t.cols[2], Column::Str(vec!["say \"hi\"".into(), "x".into()]));
+        let back = parse(&write(&t, ','), None).unwrap();
+        assert_eq!(back.names, t.names);
+        assert_eq!(back.cols[0], t.cols[0]);
+        assert_eq!(back.cols[2], t.cols[2]);
+    }
+    #[test]
+    fn semicolons_and_bad_rows() {
+        let t = parse("a;b\n1;2\n3;4\n", None).unwrap();
+        assert_eq!(t.cols[1], Column::Num(vec![2.0, 4.0]));
+        let e = parse("a,b\n1,2,3\n", None).unwrap_err();
+        assert!(e.message.contains("row 2 has 3 fields"), "{}", e.message);
+    }
+}

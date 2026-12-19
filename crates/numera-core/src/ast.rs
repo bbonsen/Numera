@@ -51,12 +51,16 @@ pub enum Expr {
     AnonFn(Vec<String>, Rc<Expr>),
     /// `@name`
     FuncHandle(String),
+    /// `value.name` — a table column.
+    Field(Box<Expr>, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LValue {
     Var(String),
     Index(String, Vec<Expr>),
+    /// `T.name = …`
+    Field(String, String),
     /// `~` in `[~, i] = max(x)`
     Ignore,
 }

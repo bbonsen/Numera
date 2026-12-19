@@ -40,6 +40,8 @@ pub struct Interpreter {
     end_ctx: Vec<usize>,
     pub(crate) rng_state: u64,
     depth: usize,
+    /// `hold`, `subplot` and figure-size state of the plot commands.
+    pub(crate) plot_state: crate::plot_cmds::PlotState,
 }
 
 impl Default for Interpreter {
@@ -59,6 +61,7 @@ impl Interpreter {
             end_ctx: Vec::new(),
             rng_state: 0x2545_F491_4F6C_DD1D,
             depth: 0,
+            plot_state: Default::default(),
         };
         crate::builtins::register_all(&mut it);
         it
@@ -113,6 +116,7 @@ impl Interpreter {
     }
 
     pub fn take_figures(&mut self) -> Vec<Figure> {
+        self.reset_current_figure();
         std::mem::take(&mut self.figures)
     }
 
@@ -184,6 +188,13 @@ impl Interpreter {
                             }
                             self.set_var(n, v);
                         }
+                        LValue::Field(n, f) => {
+                            crate::data::builtins::assign_column(self, n, f, v)?;
+                            if s.print {
+                                let d = self.get_var(n).unwrap().display(n);
+                                self.print(&d);
+                            }
+                        }
                         LValue::Index(n, args) => {
                             self.assign_index(n, args, v)?;
                             if s.print {
@@ -213,6 +224,9 @@ impl Interpreter {
                     Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
                     Value::Func(_) => return Err(Error::msg("Cannot iterate over a function handle")),
                     Value::Sys(_) => return Err(Error::msg("Cannot iterate over a system")),
+                    Value::Table(_) => {
+                        return Err(Error::msg("Cannot iterate over a table").hint("loop over row numbers: for k = 1:height(T)"))
+                    }
                 };
                 for it in items {
                     self.set_var(var, it);
@@ -332,6 +346,10 @@ impl Interpreter {
                 Value::Func(Rc::new(Function::Anon { params: params.clone(), body: body.clone(), captured }))
             }
             Expr::FuncHandle(n) => Value::Func(Rc::new(Function::Named(n.clone()))),
+            Expr::Field(base, name) => {
+                let v = self.eval_expr(base)?;
+                crate::data::builtins::get_column(&v, name)?
+            }
         }])
     }
 
@@ -514,12 +532,16 @@ impl Interpreter {
     }
 
     fn index_value(&mut self, v: &Value, args: &[Expr]) -> Result<Value> {
+        if let Value::Table(t) = v {
+            return self.index_table(t, args);
+        }
         let (m, is_str, is_bool) = match v {
             Value::Str(_) => (v.to_matrix()?, true, false),
             Value::Bool(m) => (m.clone(), false, true),
             Value::Num(m) => (m.clone(), false, false),
             Value::Func(_) => unreachable!(),
             Value::Sys(_) => return Err(Error::msg("Systems cannot be indexed").hint("get the matrices with ssdata(sys) or the coefficients with tfdata(sys)")),
+            Value::Table(_) => unreachable!(),
         };
         let idx = self.resolve_index(args, (m.rows, m.cols))?;
         let out = match idx.as_slice() {
@@ -581,6 +603,57 @@ impl Interpreter {
         } else {
             Value::Num(out)
         })
+    }
+
+    /// `T(rows, cols)`: rows by number or logical mask, columns by number, name or `:`.
+    fn index_table(&mut self, t: &crate::data::Table, args: &[Expr]) -> Result<Value> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(Error::msg("Index a table as T(rows, columns)").hint("e.g. T(1:5, :), T(T.age > 30, :) or T(:, \"name\")"));
+        }
+        let rows = match self.resolve_index(&args[..1], (t.nrows(), 1))?.pop() {
+            Some(Idx::List(l, _)) => {
+                if let Some(&r) = l.iter().find(|&&r| r >= t.nrows()) {
+                    return Err(Error::msg(format!("Row {} out of bounds; the table has {} rows", r + 1, t.nrows())));
+                }
+                Some(l)
+            }
+            _ => None,
+        };
+        let cols = match args.get(1) {
+            None | Some(Expr::Colon) => None,
+            Some(e) => {
+                self.end_ctx.push(t.ncols());
+                let v = self.eval_expr(e);
+                self.end_ctx.pop();
+                Some(match v? {
+                    Value::Str(s) => t.col_list(&s)?,
+                    v => {
+                        let m = v.to_matrix()?;
+                        let mut idx = Vec::new();
+                        for (k, &x) in m.data.iter().enumerate() {
+                            if matches!(v, Value::Bool(_)) {
+                                if x != 0.0 {
+                                    idx.push(k);
+                                }
+                            } else if x < 1.0 || x.fract() != 0.0 || x as usize > t.ncols() {
+                                return Err(Error::msg(format!("Column {} is invalid; the table has {} columns", crate::value::fmt_num(x), t.ncols())));
+                            } else {
+                                idx.push(x as usize - 1);
+                            }
+                        }
+                        idx
+                    }
+                })
+            }
+        };
+        let mut out = match rows {
+            Some(r) => t.take_rows(&r),
+            None => t.clone(),
+        };
+        if let Some(c) = cols {
+            out = out.select_cols(&c);
+        }
+        Ok(Value::Table(Rc::new(out)))
     }
 
     fn assign_index(&mut self, name: &str, args: &[Expr], rhs: Value) -> Result<()> {
@@ -825,6 +898,7 @@ fn collect_idents(e: &Expr, f: &mut dyn FnMut(&str)) {
             args.iter().for_each(|x| collect_idents(x, f));
         }
         Expr::AnonFn(_, body) => collect_idents(body, f),
+        Expr::Field(base, _) => collect_idents(base, f),
         _ => {}
     }
 }

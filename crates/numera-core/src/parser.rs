@@ -203,7 +203,10 @@ impl Parser {
                 self.next();
                 StmtKind::Function(Rc::new(self.function()?))
             }
-            _ => self.simple_statement()?,
+            _ => match self.command_syntax() {
+                Some(k) => k,
+                None => self.simple_statement()?,
+            },
         };
         let print = self.terminator();
         Ok(Stmt { kind, line, print })
@@ -241,6 +244,30 @@ impl Parser {
         Ok(FuncDef { name, params, outputs, body })
     }
 
+    /// Command syntax: `hold on`, `axis equal`, `grid off` — a name followed by bare
+    /// words up to the end of the statement is a call with the words as strings.
+    fn command_syntax(&mut self) -> Option<StmtKind> {
+        let word = |t: &Tok| matches!(t, Tok::Ident(s) if !KEYWORDS.contains(&s.as_str()));
+        if !word(self.peek()) || !word(self.peek_at(1)) {
+            return None;
+        }
+        let mut n = 1;
+        while word(self.peek_at(n)) {
+            n += 1;
+        }
+        if !matches!(self.peek_at(n), Tok::Newline | Tok::Eof | Tok::Op(";") | Tok::Op(",")) {
+            return None;
+        }
+        let Tok::Ident(name) = self.next() else { return None };
+        let args = (1..n)
+            .map(|_| match self.next() {
+                Tok::Ident(w) => Expr::Str(w),
+                _ => unreachable!(),
+            })
+            .collect();
+        Some(StmtKind::Expr(Expr::Call(Box::new(Expr::Ident(name)), args)))
+    }
+
     fn simple_statement(&mut self) -> Result<StmtKind> {
         // Multi-assignment: [a, b] = f(...)
         if self.is_op("[") {
@@ -262,6 +289,10 @@ impl Parser {
                 Expr::Call(callee, args) => match *callee {
                     Expr::Ident(n) => LValue::Index(n, args),
                     _ => return Err(self.err("Invalid assignment target")),
+                },
+                Expr::Field(base, f) => match *base {
+                    Expr::Ident(n) => LValue::Field(n, f),
+                    _ => return Err(self.err("Invalid assignment target").hint("assign to one column at a time: T.name = values")),
                 },
                 _ => return Err(self.err("Invalid assignment target").hint("use `==` to compare values")),
             };
@@ -431,6 +462,10 @@ impl Parser {
                 self.index_depth -= 1;
                 self.expect_op(")")?;
                 e = Expr::Call(Box::new(e), args);
+            } else if self.is_op(".") && matches!(self.peek_at(1), Tok::Ident(_)) {
+                self.next();
+                let name = self.ident()?;
+                e = Expr::Field(Box::new(e), name);
             } else if self.is_op("'") || self.is_op(".'") {
                 self.next();
                 e = Expr::Transpose(Box::new(e));
@@ -529,6 +564,25 @@ mod tests {
         assert_eq!(s.len(), 3);
         assert!(!s[0].print);
         assert!(s[1].print);
+    }
+    #[test]
+    fn fields_and_commands() {
+        let s = parse("T.age = T.age + 1\nhold on\naxis equal tight;").unwrap();
+        match &s[0].kind {
+            StmtKind::Assign(lv, Expr::Binary(_, a, _)) => {
+                assert_eq!(lv[0], LValue::Field("T".into(), "age".into()));
+                assert_eq!(**a, Expr::Field(Box::new(Expr::Ident("T".into())), "age".into()));
+            }
+            k => panic!("{k:?}"),
+        }
+        assert_eq!(s[1].kind, StmtKind::Expr(Expr::Call(Box::new(Expr::Ident("hold".into())), vec![Expr::Str("on".into())])));
+        match &s[2].kind {
+            StmtKind::Expr(Expr::Call(_, args)) => assert_eq!(args.len(), 2),
+            k => panic!("{k:?}"),
+        }
+        assert!(!s[2].print);
+        // element-wise operators are not field access
+        assert!(parse("y = x.^2 + x.*x").is_ok());
     }
     #[test]
     fn precedence() {

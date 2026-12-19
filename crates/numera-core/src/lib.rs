@@ -11,6 +11,7 @@
 pub mod ast;
 pub mod builtins;
 pub mod control;
+pub mod data;
 pub mod error;
 pub mod interp;
 pub mod lexer;
@@ -18,6 +19,7 @@ pub mod matrix;
 pub mod notebook;
 pub mod parser;
 pub mod plot;
+mod plot_cmds;
 pub mod tex;
 pub mod value;
 

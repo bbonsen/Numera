@@ -1,0 +1,514 @@
+//! Tables: named columns of numbers or text, read from and written to CSV.
+//!
+//! A [`Table`] is column-oriented, like a data frame. It lives in numera-core rather
+//! than a separate crate because the language needs it directly (`T.col`, `T(mask, :)`,
+//! plotting from columns) and because CSV needs no dependencies. Readers for heavier
+//! formats (Parquet, Arrow via Polars) can live in a `numera-data` crate that builds
+//! these tables; see ARCHITECTURE.md §7.
+
+pub mod builtins;
+pub mod csv;
+
+use crate::error::{Error, Result};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::fmt::Write;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Column {
+    Num(Vec<f64>),
+    Str(Vec<String>),
+}
+
+impl Column {
+    pub fn len(&self) -> usize {
+        match self {
+            Column::Num(v) => v.len(),
+            Column::Str(v) => v.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn take(&self, idx: &[usize]) -> Column {
+        match self {
+            Column::Num(v) => Column::Num(idx.iter().map(|&i| v[i]).collect()),
+            Column::Str(v) => Column::Str(idx.iter().map(|&i| v[i].clone()).collect()),
+        }
+    }
+    fn cell(&self, r: usize) -> String {
+        match self {
+            Column::Num(v) => fmt_short(v[r]),
+            Column::Str(v) => v[r].clone(),
+        }
+    }
+    fn key(&self, r: usize) -> Key {
+        match self {
+            Column::Num(v) => Key::Num(v[r]),
+            Column::Str(v) => Key::Str(v[r].clone()),
+        }
+    }
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Column::Num(_) => "numeric",
+            Column::Str(_) => "text",
+        }
+    }
+}
+
+/// One cell used as a sort, group or join key. NaN sorts last and groups with NaN.
+#[derive(Clone, Debug)]
+enum Key {
+    Num(f64),
+    Str(String),
+}
+
+impl Key {
+    fn bits(&self) -> (u8, u64, &str) {
+        match self {
+            Key::Num(v) if v.is_nan() => (1, 0, ""),
+            Key::Num(v) => (0, (*v + 0.0).to_bits(), ""),
+            Key::Str(s) => (2, 0, s),
+        }
+    }
+}
+impl PartialEq for Key {
+    fn eq(&self, o: &Key) -> bool {
+        self.bits() == o.bits()
+    }
+}
+impl Eq for Key {}
+impl std::hash::Hash for Key {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.bits().hash(h)
+    }
+}
+impl PartialOrd for Key {
+    fn partial_cmp(&self, o: &Key) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Key {
+    fn cmp(&self, o: &Key) -> Ordering {
+        match (self, o) {
+            (Key::Num(a), Key::Num(b)) => match (a.is_nan(), b.is_nan()) {
+                (false, false) => a.total_cmp(b),
+                (a, b) => a.cmp(&b),
+            },
+            (Key::Str(a), Key::Str(b)) => a.cmp(b),
+            (Key::Num(_), Key::Str(_)) => Ordering::Less,
+            (Key::Str(_), Key::Num(_)) => Ordering::Greater,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Table {
+    pub names: Vec<String>,
+    pub cols: Vec<Column>,
+}
+
+impl Table {
+    pub fn new(names: Vec<String>, cols: Vec<Column>) -> Result<Table> {
+        if names.len() != cols.len() {
+            return Err(Error::msg(format!("{} names for {} columns", names.len(), cols.len())));
+        }
+        if let Some(c) = cols.iter().find(|c| c.len() != cols[0].len()) {
+            return Err(Error::msg(format!("columns have different lengths ({} and {})", cols[0].len(), c.len()))
+                .hint("every column of a table needs the same number of rows"));
+        }
+        for (i, n) in names.iter().enumerate() {
+            if names[..i].contains(n) {
+                return Err(Error::msg(format!("column name `{n}` is used twice")));
+            }
+        }
+        Ok(Table { names, cols })
+    }
+    pub fn nrows(&self) -> usize {
+        self.cols.first().map_or(0, Column::len)
+    }
+    pub fn ncols(&self) -> usize {
+        self.cols.len()
+    }
+
+    /// The index of a column, with a friendly error listing the columns.
+    pub fn col_index(&self, name: &str) -> Result<usize> {
+        self.names.iter().position(|n| n == name).ok_or_else(|| {
+            let near = self.names.iter().find(|n| n.eq_ignore_ascii_case(name));
+            let hint = match near {
+                Some(n) => format!("did you mean `{n}`? (names are case-sensitive)"),
+                None => format!("the columns are: {}", self.names.join(", ")),
+            };
+            Error::msg(format!("the table has no column `{name}`")).hint(hint)
+        })
+    }
+    pub fn column(&self, name: &str) -> Result<&Column> {
+        Ok(&self.cols[self.col_index(name)?])
+    }
+    /// A numeric column's values.
+    pub fn numeric(&self, name: &str) -> Result<&[f64]> {
+        match self.column(name)? {
+            Column::Num(v) => Ok(v),
+            Column::Str(_) => Err(text_column(name)),
+        }
+    }
+    /// Column indices from a list such as `"a, b"` (whitespace and commas separate names).
+    pub fn col_list(&self, spec: &str) -> Result<Vec<usize>> {
+        spec.split([',', ' ']).filter(|s| !s.is_empty()).map(|n| self.col_index(n)).collect()
+    }
+
+    pub fn take_rows(&self, idx: &[usize]) -> Table {
+        Table { names: self.names.clone(), cols: self.cols.iter().map(|c| c.take(idx)).collect() }
+    }
+    pub fn select_cols(&self, idx: &[usize]) -> Table {
+        Table { names: idx.iter().map(|&i| self.names[i].clone()).collect(), cols: idx.iter().map(|&i| self.cols[i].clone()).collect() }
+    }
+    pub fn head(&self, n: usize) -> Table {
+        self.take_rows(&(0..n.min(self.nrows())).collect::<Vec<_>>())
+    }
+    pub fn tail(&self, n: usize) -> Table {
+        let r = self.nrows();
+        self.take_rows(&(r - n.min(r)..r).collect::<Vec<_>>())
+    }
+
+    /// Add or replace a column.
+    pub fn set_column(&mut self, name: &str, c: Column) -> Result<()> {
+        if !self.cols.is_empty() && c.len() != self.nrows() {
+            return Err(Error::msg(format!("the new column has {} rows but the table has {}", c.len(), self.nrows())));
+        }
+        match self.names.iter().position(|n| n == name) {
+            Some(i) => self.cols[i] = c,
+            None => {
+                self.names.push(name.to_string());
+                self.cols.push(c);
+            }
+        }
+        Ok(())
+    }
+    pub fn remove_cols(&self, idx: &[usize]) -> Table {
+        let keep: Vec<usize> = (0..self.ncols()).filter(|i| !idx.contains(i)).collect();
+        self.select_cols(&keep)
+    }
+
+    /// Rows sorted by the given (column, descending) keys; stable.
+    pub fn sort_by(&self, keys: &[(usize, bool)]) -> Table {
+        let mut idx: Vec<usize> = (0..self.nrows()).collect();
+        idx.sort_by(|&a, &b| {
+            for &(c, desc) in keys {
+                let o = self.cols[c].key(a).cmp(&self.cols[c].key(b));
+                let o = if desc { o.reverse() } else { o };
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            Ordering::Equal
+        });
+        self.take_rows(&idx)
+    }
+
+    /// Rows where column `c` equals `value` (a number or text).
+    pub fn matches(&self, c: usize, value: &str, num: Option<f64>) -> Vec<bool> {
+        match (&self.cols[c], num) {
+            (Column::Num(v), Some(x)) => v.iter().map(|&y| y == x).collect(),
+            (Column::Num(v), None) => {
+                let x = csv::parse_number(value);
+                v.iter().map(|&y| Some(y) == x).collect()
+            }
+            (Column::Str(v), Some(x)) => v.iter().map(|s| csv::parse_number(s) == Some(x)).collect(),
+            (Column::Str(v), None) => v.iter().map(|s| s == value).collect(),
+        }
+    }
+
+    /// Group rows by the key columns; returns the distinct keys in sorted order with their rows.
+    fn groups(&self, by: &[usize]) -> Vec<(Vec<Key>, Vec<usize>)> {
+        let mut map: HashMap<Vec<Key>, Vec<usize>> = HashMap::new();
+        for r in 0..self.nrows() {
+            map.entry(by.iter().map(|&c| self.cols[c].key(r)).collect()).or_default().push(r);
+        }
+        let mut v: Vec<_> = map.into_iter().collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// One row per group: the group keys, `GroupCount`, and `method_column` for each method
+    /// and data column. Methods: mean, sum, min, max, median, std, var, range, count.
+    pub fn group_summary(&self, by: &[usize], methods: &[String], data: &[usize]) -> Result<Table> {
+        let groups = self.groups(by);
+        let mut names: Vec<String> = by.iter().map(|&c| self.names[c].clone()).collect();
+        let mut cols: Vec<Column> = by
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| match &self.cols[c] {
+                Column::Num(_) => Column::Num(groups.iter().map(|g| if let Key::Num(v) = g.0[k] { v } else { f64::NAN }).collect()),
+                Column::Str(_) => Column::Str(groups.iter().map(|g| if let Key::Str(s) = &g.0[k] { s.clone() } else { String::new() }).collect()),
+            })
+            .collect();
+        names.push("GroupCount".into());
+        cols.push(Column::Num(groups.iter().map(|g| g.1.len() as f64).collect()));
+        for m in methods {
+            let m = m.trim().to_lowercase();
+            if m == "count" || m.is_empty() {
+                continue;
+            }
+            let f: fn(&[f64]) -> f64 = match m.as_str() {
+                "mean" => stats::mean,
+                "sum" => |v| v.iter().sum(),
+                "min" => |v| v.iter().copied().fold(f64::NAN, f64::min),
+                "max" => |v| v.iter().copied().fold(f64::NAN, f64::max),
+                "median" => stats::median,
+                "std" => |v| stats::var(v).sqrt(),
+                "var" => stats::var,
+                "range" => |v| v.iter().copied().fold(f64::NAN, f64::max) - v.iter().copied().fold(f64::NAN, f64::min),
+                _ => {
+                    return Err(Error::msg(format!("unknown method \"{m}\""))
+                        .hint("use mean, sum, min, max, median, std, var, range or count"))
+                }
+            };
+            for &c in data {
+                let Column::Num(v) = &self.cols[c] else { return Err(text_column(&self.names[c])) };
+                names.push(format!("{m}_{}", self.names[c]));
+                cols.push(Column::Num(
+                    groups
+                        .iter()
+                        .map(|g| {
+                            let vals: Vec<f64> = g.1.iter().map(|&r| v[r]).filter(|x| !x.is_nan()).collect();
+                            f(&vals)
+                        })
+                        .collect(),
+                ));
+            }
+        }
+        Table::new(names, cols)
+    }
+
+    /// Join on equal values of the key columns. `left` keeps unmatched rows of `self`
+    /// (with NaN or empty text for the other table's columns); otherwise only matches.
+    pub fn join(&self, other: &Table, keys: &[String], left: bool) -> Result<Table> {
+        let ka: Vec<usize> = keys.iter().map(|k| self.col_index(k)).collect::<Result<_>>()?;
+        let kb: Vec<usize> = keys.iter().map(|k| other.col_index(k)).collect::<Result<_>>()?;
+        let mut index: HashMap<Vec<Key>, Vec<usize>> = HashMap::new();
+        for r in 0..other.nrows() {
+            index.entry(kb.iter().map(|&c| other.cols[c].key(r)).collect()).or_default().push(r);
+        }
+        let (mut ra, mut rb): (Vec<usize>, Vec<Option<usize>>) = (Vec::new(), Vec::new());
+        for r in 0..self.nrows() {
+            let key: Vec<Key> = ka.iter().map(|&c| self.cols[c].key(r)).collect();
+            match index.get(&key) {
+                Some(rows) => {
+                    for &b in rows {
+                        ra.push(r);
+                        rb.push(Some(b));
+                    }
+                }
+                None if left => {
+                    ra.push(r);
+                    rb.push(None);
+                }
+                None => {}
+            }
+        }
+        let mut out = self.take_rows(&ra);
+        for (c, name) in other.names.iter().enumerate() {
+            if kb.contains(&c) {
+                continue;
+            }
+            let col = match &other.cols[c] {
+                Column::Num(v) => Column::Num(rb.iter().map(|b| b.map_or(f64::NAN, |b| v[b])).collect()),
+                Column::Str(v) => Column::Str(rb.iter().map(|b| b.map_or(String::new(), |b| v[b].clone())).collect()),
+            };
+            let mut n = name.clone();
+            if out.names.contains(&n) {
+                n = format!("{name}_right");
+            }
+            out.names.push(n);
+            out.cols.push(col);
+        }
+        Ok(out)
+    }
+
+    /// Numeric columns as a matrix (rows × columns).
+    pub fn to_matrix(&self) -> Result<crate::Matrix> {
+        let mut data = Vec::with_capacity(self.nrows() * self.ncols());
+        for (c, n) in self.cols.iter().zip(&self.names) {
+            match c {
+                Column::Num(v) => data.extend_from_slice(v),
+                Column::Str(_) => return Err(text_column(n)),
+            }
+        }
+        Ok(crate::Matrix::new(self.nrows(), self.ncols(), data))
+    }
+
+    /// The REPL view: a header line and the first rows, aligned.
+    pub fn display(&self, name: &str) -> String {
+        const MAX: usize = 20;
+        let (r, c) = (self.nrows(), self.ncols());
+        let mut s = if name.is_empty() { String::new() } else { format!("{name} = {r}×{c} table\n\n") };
+        if c == 0 {
+            return s;
+        }
+        let shown = if r > MAX { 10 } else { r };
+        let cells: Vec<Vec<String>> = self.cols.iter().map(|col| (0..shown).map(|i| col.cell(i)).collect()).collect();
+        let widths: Vec<usize> = self
+            .names
+            .iter()
+            .zip(&cells)
+            .map(|(n, cs)| cs.iter().map(|x| x.chars().count()).chain([n.chars().count()]).max().unwrap_or(1))
+            .collect();
+        let line = |parts: Vec<String>| format!("    {}\n", parts.join("    ").trim_end());
+        s.push_str(&line(self.names.iter().zip(&widths).map(|(n, w)| format!("{n:^w$}")).collect()));
+        s.push_str(&line(widths.iter().map(|w| "─".repeat(*w)).collect()));
+        for i in 0..shown {
+            s.push_str(&line(
+                self.cols
+                    .iter()
+                    .zip(&cells)
+                    .zip(&widths)
+                    .map(|((col, cs), w)| match col {
+                        Column::Num(_) => format!("{:>w$}", cs[i]),
+                        Column::Str(_) => format!("{:<w$}", cs[i]),
+                    })
+                    .collect(),
+            ));
+        }
+        if shown < r {
+            let _ = writeln!(s, "    … {} more rows", r - shown);
+        }
+        s
+    }
+
+    /// Per-column statistics, as printed by `summary(T)`.
+    pub fn summary(&self, name: &str) -> String {
+        let mut s = format!("{}{}×{} table\n\n", if name.is_empty() { String::new() } else { format!("{name}: ") }, self.nrows(), self.ncols());
+        let w = self.names.iter().map(|n| n.chars().count()).max().unwrap_or(4);
+        for (n, c) in self.names.iter().zip(&self.cols) {
+            match c {
+                Column::Num(v) => {
+                    let ok: Vec<f64> = v.iter().copied().filter(|x| !x.is_nan()).collect();
+                    let missing = v.len() - ok.len();
+                    let min = ok.iter().copied().fold(f64::NAN, f64::min);
+                    let max = ok.iter().copied().fold(f64::NAN, f64::max);
+                    let _ = write!(
+                        s,
+                        "  {n:<w$}  numeric  min {}  median {}  max {}  mean {}",
+                        fmt_short(min),
+                        fmt_short(stats::median(&ok)),
+                        fmt_short(max),
+                        fmt_short(stats::mean(&ok))
+                    );
+                    if missing > 0 {
+                        let _ = write!(s, "  missing {missing}");
+                    }
+                    s.push('\n');
+                }
+                Column::Str(v) => {
+                    let mut counts: HashMap<&str, usize> = HashMap::new();
+                    for x in v {
+                        *counts.entry(x.as_str()).or_default() += 1;
+                    }
+                    let top = counts.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)));
+                    let _ = write!(s, "  {n:<w$}  text     {} unique", counts.len());
+                    if let Some((t, k)) = top {
+                        let _ = write!(s, "  most common \"{t}\" ({k})");
+                    }
+                    s.push('\n');
+                }
+            }
+        }
+        s
+    }
+}
+
+/// Up to six significant digits without trailing zeros: 2021.5, 633303, 0.00123, 1.5e-7.
+pub fn fmt_short(x: f64) -> String {
+    if !x.is_finite() {
+        return crate::value::fmt_num(x);
+    }
+    if x == x.trunc() && x.abs() < 1e15 {
+        return format!("{}", x as i64);
+    }
+    let mag = x.abs().log10().floor();
+    if !(-4.0..15.0).contains(&mag) {
+        let s = format!("{x:.5e}");
+        let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
+        let m = if m.contains('.') { m.trim_end_matches('0').trim_end_matches('.') } else { m };
+        return format!("{m}e{e}");
+    }
+    let decimals = (5.0 - mag).clamp(0.0, 9.0) as usize;
+    let s = format!("{x:.decimals$}");
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+}
+
+pub(crate) fn text_column(name: &str) -> Error {
+    Error::msg(format!("column `{name}` holds text, not numbers"))
+        .hint(format!("filter its rows with T(matches(T, \"{name}\", \"value\"), :), or group by it with groupsummary"))
+}
+
+pub(crate) mod stats {
+    pub fn mean(v: &[f64]) -> f64 {
+        if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 }
+    }
+    pub fn median(v: &[f64]) -> f64 {
+        let mut s: Vec<f64> = v.iter().copied().filter(|x| !x.is_nan()).collect();
+        s.sort_by(f64::total_cmp);
+        crate::plot::quantile(&s, 0.5)
+    }
+    /// Sample variance (n − 1).
+    pub fn var(v: &[f64]) -> f64 {
+        if v.len() < 2 {
+            return if v.len() == 1 { 0.0 } else { f64::NAN };
+        }
+        let m = mean(v);
+        v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (v.len() - 1) as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn people() -> Table {
+        csv::parse("name,city,age,score\nAnn,Paris,31,7.5\nBob,Oslo,25,6\nCyd,Paris,40,9\nDan,Rome,25,\nEve,Oslo,35,8\n", None).unwrap()
+    }
+
+    #[test]
+    fn sort_group_join() {
+        let t = people();
+        assert_eq!((t.nrows(), t.ncols()), (5, 4));
+        let s = t.sort_by(&[(2, false), (0, true)]);
+        assert_eq!(s.cols[0], Column::Str(vec!["Dan".into(), "Bob".into(), "Ann".into(), "Eve".into(), "Cyd".into()]));
+        let g = t.group_summary(&[1], &["mean".into(), "max".into()], &[2, 3]).unwrap();
+        assert_eq!(g.names, ["city", "GroupCount", "mean_age", "mean_score", "max_age", "max_score"]);
+        assert_eq!(g.cols[0], Column::Str(vec!["Oslo".into(), "Paris".into(), "Rome".into()]));
+        assert_eq!(g.cols[1], Column::Num(vec![2.0, 2.0, 1.0]));
+        assert_eq!(g.cols[2], Column::Num(vec![30.0, 35.5, 25.0]));
+        match &g.cols[3] {
+            Column::Num(v) => assert!(v[0] == 7.0 && v[1] == 8.25 && v[2].is_nan()),
+            c => panic!("{c:?}"),
+        }
+        let cities = csv::parse("city,country\nParis,FR\nOslo,NO\n", None).unwrap();
+        let j = t.join(&cities, &["city".into()], false).unwrap();
+        assert_eq!(j.nrows(), 4);
+        assert_eq!(j.cols[4], Column::Str(vec!["FR".into(), "NO".into(), "FR".into(), "NO".into()]));
+        let l = t.join(&cities, &["city".into()], true).unwrap();
+        assert_eq!(l.nrows(), 5);
+        assert_eq!(l.cols[4], Column::Str(vec!["FR".into(), "NO".into(), "FR".into(), "".into(), "NO".into()]));
+        assert_eq!(t.matches(1, "Oslo", None), [false, true, false, false, true]);
+    }
+
+    #[test]
+    fn display_and_summary() {
+        let t = people();
+        let d = t.display("T");
+        assert!(d.starts_with("T = 5×4 table"), "{d}");
+        assert!(d.contains("Ann") && d.contains("NaN"));
+        let s = t.summary("T");
+        assert!(s.contains("age") && s.contains("median 31") && s.contains("missing 1"), "{s}");
+        assert!(s.contains("3 unique"), "{s}");
+        assert_eq!(fmt_short(2021.5), "2021.5");
+        assert_eq!(fmt_short(633302.857), "633303");
+        assert_eq!(fmt_short(0.000123456), "0.000123456");
+        assert_eq!(fmt_short(1.5e-7), "1.5e-7");
+        let e = t.col_index("Age").unwrap_err();
+        assert!(e.hint.unwrap().contains("did you mean `age`"));
+    }
+}

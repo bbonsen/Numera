@@ -3,7 +3,6 @@
 use crate::error::{Error, Result};
 use crate::interp::{hcat, Interpreter};
 use crate::matrix::Matrix;
-use crate::plot::{Figure, PlotKind, Series};
 use crate::value::{fmt_num, format_matrix, Value};
 use std::cell::Cell;
 
@@ -588,6 +587,7 @@ pub fn register_all(it: &mut Interpreter) {
             Value::Str(s) => format!("{s}\n"),
             Value::Func(f) => format!("{}\n", f.describe()),
             Value::Sys(s) => s.display(""),
+            Value::Table(t) => t.display(""),
             v => {
                 let m = v.to_matrix()?;
                 if m.is_scalar() { format!("{}\n", fmt_num(m.data[0])) } else { format_matrix(&m) }
@@ -727,88 +727,11 @@ pub fn register_all(it: &mut Interpreter) {
         Ok(vec![])
     });
 
-    // ---- plotting ----
-    for (name, kind, help) in [
-        ("plot", PlotKind::Line, "plot(x, y, ...) — line plot. Several series: plot(x, [y1; y2]) or plot(x1, y1, x2, y2).\n  Options as name/value pairs: \"title\", \"xlabel\", \"ylabel\", \"legend\" (comma-separated), \"grid\" (\"on\"/\"off\")."),
-        ("scatter", PlotKind::Scatter, "scatter(x, y, ...) — scatter plot; same options as plot"),
-        ("bar", PlotKind::Bar, "bar(y) / bar(x, y, ...) — bar chart; same options as plot"),
-        ("stairs", PlotKind::Stairs, "stairs(x, y, ...) — staircase plot (for discrete-time signals); same options as plot"),
-    ] {
-        it.register(name, help, move |it, a, _| {
-            let fig = make_figure(&a, kind)?;
-            it.figures.push(fig);
-            Ok(vec![])
-        });
-    }
-    for (name, xlog, ylog, help) in [
-        ("semilogx", true, false, "semilogx(x, y, ...) — line plot with a logarithmic x axis; same options as plot"),
-        ("semilogy", false, true, "semilogy(x, y, ...) — line plot with a logarithmic y axis; same options as plot"),
-        ("loglog", true, true, "loglog(x, y, ...) — line plot with logarithmic x and y axes; same options as plot"),
-    ] {
-        it.register(name, help, move |it, a, _| {
-            let fig = Figure { xlog, ylog, ..make_figure(&a, PlotKind::Line)? };
-            it.figures.push(fig);
-            Ok(vec![])
-        });
-    }
+    // ---- plotting and tables ----
+    crate::plot_cmds::register(it);
+    crate::data::builtins::register(it);
 
     crate::control::register(it);
-}
-
-fn make_figure(a: &[Value], kind: PlotKind) -> Result<Figure> {
-    let split = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
-    let (data, opts) = a.split_at(split);
-    let mut fig = Figure { grid: true, ..Default::default() };
-    let mut pairs: Vec<(Matrix, Matrix)> = Vec::new();
-    match data.len() {
-        0 => return Err(Error::msg("no data to plot")),
-        1 => {
-            let y = data[0].to_matrix()?;
-            let x = Matrix::row_vec((1..=y.numel().max(if y.is_vector() { 0 } else { y.rows })).map(|i| i as f64).collect());
-            pairs.push((x, y));
-        }
-        n if n % 2 == 0 => {
-            for c in data.chunks(2) {
-                pairs.push((c[0].to_matrix()?, c[1].to_matrix()?));
-            }
-        }
-        _ => return Err(Error::msg("give x and y data in pairs: plot(x1, y1, x2, y2, ...)")),
-    }
-    for (x, y) in pairs {
-        let n = x.numel();
-        if y.numel() == n {
-            fig.series.push(Series { x: x.data.clone(), y: y.data.clone(), label: None, kind });
-        } else if y.cols == n {
-            for r in 0..y.rows {
-                fig.series.push(Series { x: x.data.clone(), y: (0..n).map(|c| y.get(r, c)).collect(), label: None, kind });
-            }
-        } else if y.rows == n {
-            for c in 0..y.cols {
-                fig.series.push(Series { x: x.data.clone(), y: (0..n).map(|r| y.get(r, c)).collect(), label: None, kind });
-            }
-        } else {
-            return Err(Error::msg(format!("x has {n} elements but y is {}×{}", y.rows, y.cols)).hint("x and y must have matching lengths"));
-        }
-    }
-    let mut i = 0;
-    while i < opts.len() {
-        let key = opts[i].as_str()?.to_lowercase();
-        let val = opts.get(i + 1).ok_or_else(|| Error::msg(format!("option \"{key}\" needs a value")))?.as_str()?.to_string();
-        match key.as_str() {
-            "title" => fig.title = Some(val),
-            "xlabel" => fig.xlabel = Some(val),
-            "ylabel" => fig.ylabel = Some(val),
-            "grid" => fig.grid = val != "off",
-            "legend" => {
-                for (s, l) in fig.series.iter_mut().zip(crate::tex::split_outside_math(&val, ',')) {
-                    s.label = Some(l.trim().to_string());
-                }
-            }
-            _ => return Err(Error::msg(format!("unknown plot option \"{key}\"")).hint("options: title, xlabel, ylabel, legend, grid")),
-        }
-        i += 2;
-    }
-    Ok(fig)
 }
 
 /// printf-style formatting; the format is reused until all arguments are consumed.

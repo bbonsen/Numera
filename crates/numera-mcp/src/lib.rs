@@ -28,6 +28,7 @@ fn value_to_json(v: &Value) -> Json {
         Value::Str(s) => json!(s),
         Value::Func(f) => json!(f.describe()),
         Value::Sys(s) => json!(s.display("").trim_end()),
+        Value::Table(t) => json!(t.display("").trim_end()),
         Value::Num(m) | Value::Bool(m) => {
             let num = |x: f64| if x.is_finite() { json!(x) } else { json!(numera_core::value::fmt_num(x)) };
             if m.is_scalar() {

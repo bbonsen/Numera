@@ -23,6 +23,8 @@ pub enum Value {
     Func(Rc<Function>),
     /// LTI system (transfer function, zero-pole-gain or state space).
     Sys(Rc<crate::control::Lti>),
+    /// Table of named numeric or text columns (`readtable`, `table`).
+    Table(Rc<crate::data::Table>),
 }
 
 impl Value {
@@ -39,6 +41,7 @@ impl Value {
             Value::Str(_) => "string",
             Value::Func(_) => "function_handle",
             Value::Sys(s) => s.type_name(),
+            Value::Table(_) => "table",
         }
     }
     /// Numeric view. Strings convert to their character codes, as in MATLAB.
@@ -48,6 +51,7 @@ impl Value {
             Value::Str(s) => Ok(Matrix::row_vec(s.chars().map(|c| c as u32 as f64).collect())),
             Value::Func(_) => Err(Error::msg("Cannot use a function handle as a number").hint("call it with arguments, e.g. f(1)")),
             Value::Sys(_) => Err(sys_as_number()),
+            Value::Table(_) => Err(table_as_number()),
         }
     }
     pub fn as_matrix(&self) -> Result<&Matrix> {
@@ -56,6 +60,7 @@ impl Value {
             Value::Str(_) => Err(Error::msg("Expected a number or matrix, got a string")),
             Value::Func(_) => Err(Error::msg("Expected a number or matrix, got a function handle")),
             Value::Sys(_) => Err(sys_as_number()),
+            Value::Table(_) => Err(table_as_number()),
         }
     }
     pub fn as_scalar(&self) -> Result<f64> {
@@ -74,7 +79,7 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => !m.is_empty() && m.data.iter().all(|&x| x != 0.0),
             Value::Str(s) => !s.is_empty(),
-            Value::Func(_) | Value::Sys(_) => true,
+            Value::Func(_) | Value::Sys(_) | Value::Table(_) => true,
         }
     }
     pub fn size(&self) -> (usize, usize) {
@@ -83,6 +88,7 @@ impl Value {
             Value::Str(s) => (1, s.chars().count()),
             Value::Func(_) => (1, 1),
             Value::Sys(s) => s.io(),
+            Value::Table(t) => (t.nrows(), t.ncols()),
         }
     }
 
@@ -92,11 +98,17 @@ impl Value {
             Value::Str(s) => format!("{name} = {s}\n"),
             Value::Func(f) => format!("{name} = {}\n", f.describe()),
             Value::Sys(s) => s.display(name),
+            Value::Table(t) => t.display(name),
             Value::Num(m) | Value::Bool(m) if m.is_empty() => format!("{name} = [](0×0)\n"),
             Value::Num(m) | Value::Bool(m) if m.is_scalar() => format!("{name} = {}\n", fmt_num(m.data[0])),
             Value::Num(m) | Value::Bool(m) => format!("{name} =\n\n{}\n", format_matrix(m)),
         }
     }
+}
+
+fn table_as_number() -> Error {
+    Error::msg("Cannot use a table as a number")
+        .hint("take a column with T.name, or all numeric columns with table2array(T)")
 }
 
 fn sys_as_number() -> Error {
