@@ -19,6 +19,7 @@ and an MCP server for AI agents.**
 | Typeset math | LaTeX math between `$…$` in plot titles, axis labels and legends; `show('\frac{a}{b}')` displays a formula, `show('A', A)` a matrix; `latex(x)` and `latex(p, 's')` give LaTeX for numbers, matrices and polynomials. Typeset by Numera itself, so no LaTeX install is needed |
 | Control | LTI values: `tf`, `zpk`, `ss` (continuous or discrete, `s = tf("s")` for writing models as formulas), conversions, `series`, `parallel`, `feedback`, `minreal`, `*` `+` `-` `/` `^` on systems; `pole`, `zero`, `dcgain`, `isstable`, `c2d`/`d2c` (ZOH, Tustin); `step`, `impulse`, `lsim`, `stepinfo`; `bode`, `nyquist`, `margin`, `rlocus`; `lqr`, `dlqr`, `care`, `dare`, `lyap`, `place` (multi-input too), `acker`, `ctrb`, `obsv`. See `examples/control.nmd` |
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
+| Export | Notebooks to **PDF** (typeset with Typst, built in: no TeX needed) and **ODT** for LibreOffice/Word with editable formulas, from `numera notebook export` or the app's **Export…** button |
 | Simulation | Block diagrams in JSON with nested subsystems: sources, gain, sum, product, abs, sign, saturation, switch, relay, integrator (with reset), transfer function, state space, PID, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`) and Rosenbrock 2(3) (stiff). Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors |
 | Block editor | Graphical editor for `.nmodel.json` in the app: palette, drag-and-drop, wiring, parameters, subsystems, undo, pan/zoom, Simulate (plots) and Generate C |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
@@ -87,6 +88,8 @@ error: Inner matrix dimensions must agree: 1×3 * 1×3 (line 1)
 cd examples
 numera notebook run paper.nmd            # writes paper.out.md + paper_files/*.svg
 numera notebook run control.nmd          # control toolbox tour: step, root locus, margins, LQR
+numera notebook export paper.nmd -o paper.pdf   # a typeset PDF with results and figures
+numera notebook export paper.nmd -o paper.odt   # OpenDocument text with editable formulas
 ```
 
 ### Control systems

@@ -390,14 +390,24 @@ async function saveNotebook(saveAs = false) {
   }
 }
 
-async function exportHtml() {
-  let path = await pickSavePath(fileName().replace(/\.(nmd|md)$/i, "") + ".html", [{ name: "Web page", extensions: ["html"] }]);
+const EXPORT_FILTERS = [
+  { name: "PDF document", extensions: ["pdf"] },
+  { name: "OpenDocument text (LibreOffice, Word)", extensions: ["odt"] },
+  { name: "Web page", extensions: ["html"] },
+];
+
+// Export the notebook with its current results; the file extension picks the format.
+async function exportDocument() {
+  const stem = fileName().replace(/\.(nmd|md)$/i, "");
+  let path = await pickSavePath(stem + ".pdf", EXPORT_FILTERS);
   if (!path) return;
-  if (!/\.html?$/i.test(path)) path += ".html";
+  if (!/\.(pdf|odt|html?)$/i.test(path)) path += ".pdf";
   const cells = nb.cells.map((c) => ({ kind: c.kind, source: $(".source", c.el).value, output: c.output, error: c.error, figures: c.figures }));
+  const unrun = nb.cells.filter((c) => c.kind === "code" && c.count == null && $(".source", c.el).value.trim()).length;
   try {
-    await call("export_html", { path, title: fileName().replace(/\.(nmd|md)$/i, ""), cells });
-    toast(`Exported ${path.split(/[\\/]/).pop()}`);
+    toast(`Exporting ${path.split(/[\\/]/).pop()}…`);
+    await call("export_document", { path, title: stem, cells });
+    toast(`Exported ${path.split(/[\\/]/).pop()}` + (unrun ? ` (${unrun} cell${unrun > 1 ? "s were" : " was"} not run, so without results)` : ""));
   } catch (e) {
     toast(String(e), true);
   }
@@ -665,7 +675,7 @@ $("#splitter").addEventListener("mousedown", (e) => {
 $("#btnNew").addEventListener("click", newNotebook);
 $("#btnOpen").addEventListener("click", openNotebook);
 $("#btnSave").addEventListener("click", () => saveNotebook(false));
-$("#btnExport").addEventListener("click", exportHtml);
+$("#btnExport").addEventListener("click", exportDocument);
 $("#btnRunAll").addEventListener("click", runAll);
 $("#btnRestart").addEventListener("click", restart);
 window.addEventListener("keydown", (e) => {

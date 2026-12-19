@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 numera-core.workspace = true
+numera-doc.workspace = true
 numera-sim.workspace = true
 numera-mcp.workspace = true
 numera-kernel.workspace = true

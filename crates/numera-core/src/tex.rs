@@ -647,6 +647,11 @@ fn split_dollars(s: &str) -> Vec<(bool, String)> {
     out
 }
 
+/// Splits text into (is_math, content) runs at `$…$` pairs, as labels and `show()` read them.
+pub fn split_math(s: &str) -> Vec<(bool, String)> {
+    split_dollars(s)
+}
+
 /// True if `s` contains a `$…$` math span.
 pub fn has_math(s: &str) -> bool {
     split_dollars(s).iter().any(|(m, _)| *m)
@@ -1303,6 +1308,274 @@ pub fn display_svg(src: &str) -> String {
     )
 }
 
+// ============================================================ other math formats
+
+/// Size of typeset math in pixels at `size`: (width, ascent, descent). Used to size formula
+/// frames in exported documents.
+pub fn measure(src: &str, size: f64, display: bool) -> (f64, f64, f64) {
+    let b = hlist(&parse_math(src), Env { size, level: 0, display });
+    (b.w, b.a, b.d)
+}
+
+/// Typst math markup (without the `$`) for LaTeX math, from the same parser that draws it,
+/// so a formula means the same in the app and in a PDF.
+pub fn latex_to_typst(src: &str) -> String {
+    typst_list(&parse_math(src))
+}
+
+fn typst_list(nodes: &[Node]) -> String {
+    nodes.iter().map(typst_node).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+fn typst_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn typst_sym(s: &str, style: Style) -> String {
+    let mut esc = String::new();
+    for c in s.chars() {
+        if "\\/_^&$#\",;@[]{}`".contains(c) {
+            esc.push('\\');
+        }
+        esc.push(c);
+    }
+    let n = s.chars().count();
+    let letters = s.chars().all(char::is_alphabetic);
+    match style {
+        Style::Bold => format!("upright(bold({}))", if n == 1 { esc } else { typst_str(s) }),
+        Style::Italic if n > 1 => format!("italic({})", typst_str(s)),
+        Style::Upright | Style::Plain if s.contains(' ') || (n > 1 && letters) => typst_str(s),
+        Style::Upright if n == 1 && s.chars().all(|c| c.is_ascii_alphabetic()) => format!("upright({esc})"),
+        _ if n > 1 && !s.chars().all(|c| c.is_ascii_digit() || c == '.') => typst_str(s),
+        _ => esc,
+    }
+}
+
+fn typst_delim(c: char) -> String {
+    match c {
+        '{' | '}' | '[' | ']' | '|' => format!("\\{c}"),
+        other => other.to_string(),
+    }
+}
+
+fn typst_node(n: &Node) -> String {
+    match n {
+        Node::Sym { s, style, .. } => typst_sym(s, *style),
+        Node::Op { s, big: true, .. } => s.clone(),
+        Node::Op { s, limits, .. } => {
+            if *limits {
+                format!("op({}, limits: #true)", typst_str(s))
+            } else {
+                format!("op({})", typst_str(s))
+            }
+        }
+        Node::Group(v) => typst_list(v),
+        Node::Space(em) => match (em * 1000.0).round() as i64 {
+            0 => String::new(),
+            167 => "thin".into(),
+            222 => "med".into(),
+            278 | 280 => "thick".into(),
+            330 => "space".into(),
+            1000 => "quad".into(),
+            2000 => "wide".into(),
+            _ => format!("#h({em:.3}em)"),
+        },
+        Node::Scripts { base, sup, sub } => {
+            let b = typst_node(base);
+            if matches!(&**base, Node::Group(v) if v.len() > 1) {
+                // a multi-atom base stays together
+                let mut args = vec![b];
+                if let Some(x) = sub {
+                    args.push(format!("b: {}", typst_node(x)));
+                }
+                if let Some(x) = sup {
+                    args.push(format!("t: {}", typst_node(x)));
+                }
+                return format!("attach({})", args.join(", "));
+            }
+            let mut out = if b.is_empty() { "\"\"".to_string() } else { b };
+            if let Some(x) = sub {
+                out.push_str(&format!("_({})", typst_node(x)));
+            }
+            if let Some(x) = sup {
+                out.push_str(&format!("^({})", typst_node(x)));
+            }
+            out
+        }
+        Node::Frac { num, den, bar: true } => format!("frac({}, {})", typst_node(num), typst_node(den)),
+        Node::Frac { num, den, bar: false } => format!("mat(delim: #none, {}; {})", typst_node(num), typst_node(den)),
+        Node::Sqrt { index: None, body } => format!("sqrt({})", typst_node(body)),
+        Node::Sqrt { index: Some(i), body } => format!("root({}, {})", typst_node(i), typst_node(body)),
+        Node::Accent { body, mark } => {
+            let single = matches!(&**body, Node::Sym { s, .. } if s.chars().count() == 1);
+            let f = match mark {
+                Mark::Hat => "hat",
+                Mark::Tilde => "tilde",
+                Mark::Dot => "dot",
+                Mark::Ddot => "dot.double",
+                Mark::Vec => "arrow",
+                Mark::Bar if single => "macron",
+                Mark::Bar => "overline",
+                Mark::Under => "underline",
+            };
+            format!("{f}({})", typst_node(body))
+        }
+        Node::Delim { left: '(', right: ')', body } if matches!(&**body, Node::Frac { bar: false, .. }) => match &**body {
+            Node::Frac { num, den, .. } => format!("binom({}, {})", typst_node(num), typst_node(den)),
+            _ => unreachable!(),
+        },
+        Node::Delim { left, right, body } => {
+            let inner = typst_node(body);
+            match (*left, *right) {
+                (' ', ' ') => inner,
+                (l, ' ') => format!("{} {inner}", typst_delim(l)),
+                (' ', r) => format!("{inner} {}", typst_delim(r)),
+                (l, r) => format!("lr({} {inner} {})", typst_delim(l), typst_delim(r)),
+            }
+        }
+        Node::Array { rows, left, right, kind } => {
+            let cells = |sep: &str| -> Vec<String> { rows.iter().map(|r| r.iter().map(typst_node).collect::<Vec<_>>().join(sep)).collect() };
+            match kind {
+                ArrayKind::Matrix => {
+                    let delim = match left {
+                        '(' => "\"(\"",
+                        '[' => "\"[\"",
+                        '{' => "\"{\"",
+                        '|' => "\"|\"",
+                        '‖' => "\"||\"",
+                        _ => "#none",
+                    };
+                    let _ = right;
+                    format!("mat(delim: {delim}, {})", cells(", ").join("; "))
+                }
+                ArrayKind::Cases => format!("cases({})", cells(" & ").join(", ")),
+                ArrayKind::Aligned => cells(" & ").join(" \\ "),
+            }
+        }
+    }
+}
+
+/// Presentation MathML for LaTeX math, with the LaTeX source kept as an annotation.
+pub fn latex_to_mathml(src: &str, display: bool) -> String {
+    let body = mathml_list(&parse_math(src));
+    format!(
+        r#"<math xmlns="http://www.w3.org/1998/Math/MathML" display="{}"><semantics><mrow>{body}</mrow><annotation encoding="application/x-tex">{}</annotation></semantics></math>"#,
+        if display { "block" } else { "inline" },
+        esc(src)
+    )
+}
+
+fn mathml_list(nodes: &[Node]) -> String {
+    nodes.iter().map(mathml_node).collect()
+}
+
+/// A node as one MathML element (groups are already an `<mrow>`).
+fn mrow(n: &Node) -> String {
+    match n {
+        Node::Group(_) => mathml_node(n),
+        _ => format!("<mrow>{}</mrow>", mathml_node(n)),
+    }
+}
+
+fn mathml_node(n: &Node) -> String {
+    match n {
+        Node::Sym { s, style, class } => {
+            let t = esc(s);
+            let numeric = s.chars().all(|c| c.is_ascii_digit() || c == '.') && !s.is_empty();
+            let variant = match style {
+                Style::Bold => r#" mathvariant="bold""#,
+                Style::Italic if s.chars().count() > 1 => r#" mathvariant="italic""#,
+                Style::Upright | Style::Plain if s.chars().count() == 1 && s.chars().all(char::is_alphabetic) => r#" mathvariant="normal""#,
+                _ => "",
+            };
+            if numeric {
+                format!("<mn>{t}</mn>")
+            } else if s.contains(' ') || (s.chars().count() > 1 && *style != Style::Italic && s.chars().all(|c| !c.is_ascii_punctuation())) && *class == Class::Ord && !s.starts_with('\\') {
+                format!("<mtext>{t}</mtext>")
+            } else if matches!(class, Class::Bin | Class::Rel | Class::Punct) {
+                format!("<mo>{t}</mo>")
+            } else if matches!(class, Class::Open | Class::Close) {
+                format!(r#"<mo stretchy="false">{t}</mo>"#)
+            } else {
+                format!("<mi{variant}>{t}</mi>")
+            }
+        }
+        Node::Op { s, big: true, limits } => {
+            format!(r#"<mo largeop="true" movablelimits="{limits}">{}</mo>"#, esc(s))
+        }
+        Node::Op { s, .. } => format!("<mi>{}</mi><mo>&#x2061;</mo>", esc(s)),
+        Node::Group(v) => format!("<mrow>{}</mrow>", mathml_list(v)),
+        Node::Space(em) => format!(r#"<mspace width="{em:.3}em"/>"#),
+        Node::Scripts { base, sup, sub } => {
+            let under = matches!(**base, Node::Op { limits: true, .. });
+            let b = match &**base {
+                Node::Op { s, big: false, .. } => format!("<mi>{}</mi>", esc(s)),
+                other => mrow(other),
+            };
+            let (t, u) = (sup.as_ref().map(|x| mrow(x)), sub.as_ref().map(|x| mrow(x)));
+            let s = match (u, t, under) {
+                (Some(u), Some(t), true) => format!("<munderover>{b}{u}{t}</munderover>"),
+                (Some(u), None, true) => format!("<munder>{b}{u}</munder>"),
+                (None, Some(t), true) => format!("<mover>{b}{t}</mover>"),
+                (Some(u), Some(t), false) => format!("<msubsup>{b}{u}{t}</msubsup>"),
+                (Some(u), None, false) => format!("<msub>{b}{u}</msub>"),
+                (None, Some(t), false) => format!("<msup>{b}{t}</msup>"),
+                (None, None, _) => b,
+            };
+            if matches!(&**base, Node::Op { big: false, .. }) {
+                format!("{s}<mo>&#x2061;</mo>")
+            } else {
+                s
+            }
+        }
+        Node::Frac { num, den, bar } => {
+            let lt = if *bar { "" } else { r#" linethickness="0""# };
+            format!("<mfrac{lt}>{}{}</mfrac>", mrow(num), mrow(den))
+        }
+        Node::Sqrt { index: None, body } => format!("<msqrt>{}</msqrt>", mathml_node(body)),
+        Node::Sqrt { index: Some(i), body } => format!("<mroot>{}{}</mroot>", mrow(body), mrow(i)),
+        Node::Accent { body, mark } => {
+            let (tag, ch) = match mark {
+                Mark::Hat => ("mover", "^"),
+                Mark::Tilde => ("mover", "~"),
+                Mark::Dot => ("mover", "&#x2D9;"),
+                Mark::Ddot => ("mover", "&#xA8;"),
+                Mark::Vec => ("mover", "&#x2192;"),
+                Mark::Bar => ("mover", "&#xAF;"),
+                Mark::Under => ("munder", "_"),
+            };
+            let attr = if tag == "mover" { "accent" } else { "accentunder" };
+            format!(r#"<{tag} {attr}="true">{}<mo>{ch}</mo></{tag}>"#, mrow(body))
+        }
+        Node::Delim { left, right, body } => {
+            let d = |c: char| if c == ' ' { String::new() } else { format!(r#"<mo fence="true" stretchy="true">{}</mo>"#, esc(&c.to_string())) };
+            format!("<mrow>{}{}{}</mrow>", d(*left), mathml_node(body), d(*right))
+        }
+        Node::Array { rows, left, right, kind } => {
+            let align = match kind {
+                ArrayKind::Matrix => "",
+                ArrayKind::Cases => r#" columnalign="left""#,
+                ArrayKind::Aligned => r#" columnalign="right left" columnspacing="0""#,
+            };
+            let mut t = format!("<mtable{align}>");
+            for r in rows {
+                t.push_str("<mtr>");
+                for (c, cell) in r.iter().enumerate() {
+                    if *kind == ArrayKind::Aligned && !c.is_multiple_of(2) {
+                        t.push_str(&format!("<mtd><mrow><mi></mi>{}</mrow></mtd>", mathml_node(cell)));
+                    } else {
+                        t.push_str(&format!("<mtd>{}</mtd>", mathml_node(cell)));
+                    }
+                }
+                t.push_str("</mtr>");
+            }
+            t.push_str("</mtable>");
+            let d = |c: char| if c == ' ' { String::new() } else { format!(r#"<mo fence="true" stretchy="true">{}</mo>"#, esc(&c.to_string())) };
+            format!("<mrow>{}{t}{}</mrow>", d(*left), d(*right))
+        }
+    }
+}
+
 // ============================================================ LaTeX source from values
 
 fn trim_zeros(s: &str) -> String {
@@ -1467,6 +1740,24 @@ mod tests {
         assert!(m.starts_with("<g") && m.contains("ω") && m.contains("font-style=\"italic\"") && m.contains(">Gain<"));
         let d = display_svg("\\int_0^\\infty e^{-x^2} dx = \\frac{\\sqrt{\\pi}}{2}");
         assert!(d.starts_with("<svg") && d.contains("∫") && d.contains("polyline") && d.contains("currentColor"));
+    }
+
+    #[test]
+    fn typst_and_mathml_conversion() {
+        assert_eq!(latex_to_typst("x^2 + \\alpha_i"), "x^(2) + α_(i)");
+        assert_eq!(latex_to_typst("\\frac{a}{b} \\le \\sqrt[3]{x}"), "frac(a, b) ≤ root(3, x)");
+        assert_eq!(latex_to_typst("\\text{if } x, y"), "\"if \" x \\, y");
+        assert_eq!(latex_to_typst("\\sin\\theta"), "op(\"sin\") θ");
+        assert_eq!(latex_to_typst("\\lim_{x\\to 0}"), "op(\"lim\", limits: #true)_(x → 0)");
+        assert_eq!(latex_to_typst("\\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}"), "mat(delim: \"[\", 1, 2; 3, 4)");
+        assert_eq!(latex_to_typst("\\left( \\frac{1}{2} \\right)"), "lr(( frac(1, 2) ))");
+        assert_eq!(latex_to_typst("\\binom{n}{k} \\hat{x} \\mathbf{v} \\mathrm{d}t"), "binom(n, k) hat(x) upright(bold(v)) upright(d) t");
+        let m = latex_to_mathml("\\frac{1}{x^2}", true);
+        assert!(m.contains("<mfrac><mrow><mn>1</mn></mrow><mrow><msup>") && m.contains("display=\"block\""));
+        assert!(m.contains("<annotation encoding=\"application/x-tex\">\\frac{1}{x^2}</annotation>"));
+        assert!(latex_to_mathml("\\sum_{k=1}^n k", false).contains("<munderover><mrow><mo largeop"));
+        let (w, a, d) = measure("\\frac{a}{b}", 12.0, false);
+        assert!(w > 5.0 && a > 6.0 && d > 2.0);
     }
 
     #[test]

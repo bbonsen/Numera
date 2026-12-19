@@ -1,0 +1,383 @@
+//! OpenDocument Text export (`.odt`), for LibreOffice and Word users who edit after export.
+//!
+//! The package is written directly: `content.xml` with the text, `styles.xml` with named
+//! styles (headings, body, code, output, error, figure), figures under `Pictures/`, and each
+//! formula as an embedded formula object (`Object N/content.xml`, MathML) with an SVG
+//! picture of it as replacement for programs that cannot edit formulas.
+
+use crate::{xml_esc, Block, Document, Figure, Inline};
+use numera_core::tex;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+const NS: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:math="http://www.w3.org/1998/Math/MathML" office:version="1.3""#;
+
+/// Body text size in points; formulas are measured at this size.
+const BODY_PT: f64 = 11.0;
+/// LibreOffice's formula boxes are about this much taller than Numera's layout of them.
+const LO_HEIGHT_RATIO: f64 = 1.3;
+/// Widest a figure may be, in cm (A4 with 2 cm margins leaves 17 cm).
+const MAX_FIG_CM: f64 = 15.5;
+
+/// Write the document as an `.odt` file's bytes.
+pub fn to_odt(doc: &Document) -> Result<Vec<u8>, String> {
+    let mut w = OdtWriter::default();
+    let mut body = String::new();
+    for b in &doc.blocks {
+        w.block(b, &mut body, None);
+    }
+    let content = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content {NS}><office:automatic-styles>{AUTO_STYLES}</office:automatic-styles><office:body><office:text>{body}</office:text></office:body></office:document-content>"#
+    );
+    let meta = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-meta {NS}><office:meta><meta:generator>Numera {}</meta:generator><dc:title>{}</dc:title></office:meta></office:document-meta>"#,
+        env!("CARGO_PKG_VERSION"),
+        xml_esc(&doc.title)
+    );
+
+    let mut manifest = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:version="1.3" manifest:media-type="application/vnd.oasis.opendocument.text"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/><manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/><manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/><manifest:file-entry manifest:full-path="settings.xml" manifest:media-type="text/xml"/>"#,
+    );
+    for (path, mime, _) in &w.parts {
+        let _ = write!(manifest, r#"<manifest:file-entry manifest:full-path="{}" manifest:media-type="{mime}"/>"#, xml_esc(path));
+    }
+    for k in 1..=w.formulas {
+        let _ = write!(
+            manifest,
+            r#"<manifest:file-entry manifest:full-path="Object {k}/" manifest:version="1.3" manifest:media-type="application/vnd.oasis.opendocument.formula"/>"#
+        );
+    }
+    manifest.push_str("</manifest:manifest>");
+
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let err = |e: zip::result::ZipError| format!("ODT export failed: {e}");
+    let io = |e: std::io::Error| format!("ODT export failed: {e}");
+    // The mimetype must come first and uncompressed, so tools can recognise the file.
+    zip.start_file("mimetype", stored).map_err(err)?;
+    zip.write_all(b"application/vnd.oasis.opendocument.text").map_err(io)?;
+    for (name, data) in [
+        ("content.xml", content.into_bytes()),
+        ("styles.xml", styles().into_bytes()),
+        ("meta.xml", meta.into_bytes()),
+        ("settings.xml", SETTINGS.as_bytes().to_vec()),
+        ("META-INF/manifest.xml", manifest.into_bytes()),
+    ] {
+        zip.start_file(name, deflated).map_err(err)?;
+        zip.write_all(&data).map_err(io)?;
+    }
+    for (path, mime, data) in &w.parts {
+        if path.ends_with('/') {
+            continue;
+        }
+        let opts = if mime.starts_with("image/png") || mime.starts_with("image/jpeg") { stored } else { deflated };
+        zip.start_file(path, opts).map_err(err)?;
+        zip.write_all(data).map_err(io)?;
+    }
+    Ok(zip.finish().map_err(err)?.into_inner())
+}
+
+/// Asks LibreOffice to align inline formulas on the text baseline.
+const SETTINGS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-settings xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0" office:version="1.3"><office:settings><config:config-item-set config:name="ooo:configuration-settings"><config:config-item config:name="MathBaselineAlignment" config:type="boolean">true</config:config-item></config:config-item-set></office:settings></office:document-settings>"#;
+
+#[derive(Default)]
+struct OdtWriter {
+    /// Extra package files: (path, media type, bytes).
+    parts: Vec<(String, String, Vec<u8>)>,
+    formulas: usize,
+    figures: usize,
+    tables: usize,
+}
+
+const AUTO_STYLES: &str = r#"<style:style style:name="T_strike" style:family="text"><style:text-properties style:text-line-through-style="solid" style:text-line-through-type="single"/></style:style><style:style style:name="fr_formula" style:family="graphic" style:parent-style-name="Formula"><style:graphic-properties style:vertical-pos="from-top" style:vertical-rel="baseline" fo:padding="0cm" fo:border="none"/></style:style><style:style style:name="fr_figure" style:family="graphic" style:parent-style-name="Graphics"><style:graphic-properties style:vertical-pos="top" style:vertical-rel="baseline" fo:padding="0cm" fo:border="none"/></style:style><text:list-style style:name="L_bullet"><text:list-level-style-bullet text:level="1" text:bullet-char="•"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.635cm" fo:text-indent="-0.635cm" fo:margin-left="0.635cm"/></style:list-level-properties></text:list-level-style-bullet><text:list-level-style-bullet text:level="2" text:bullet-char="◦"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-bullet></text:list-style><text:list-style style:name="L_number"><text:list-level-style-number text:level="1" style:num-suffix="." style:num-format="1"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.635cm" fo:text-indent="-0.635cm" fo:margin-left="0.635cm"/></style:list-level-properties></text:list-level-style-number><text:list-level-style-number text:level="2" style:num-suffix="." style:num-format="a"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-number></text:list-style>"#;
+
+/// Text of a code-like block as paragraphs, keeping spaces and tabs.
+fn preformatted(text: &str, style: &str, out: &mut String) {
+    for line in text.split('\n') {
+        let _ = write!(out, r#"<text:p text:style-name="{style}">"#);
+        let mut spaces = 0usize;
+        let flush = |n: &mut usize, out: &mut String| {
+            match *n {
+                0 => {}
+                1 => out.push(' '),
+                k => {
+                    let _ = write!(out, r#"<text:s text:c="{k}"/>"#);
+                }
+            }
+            *n = 0;
+        };
+        for (i, c) in line.chars().enumerate() {
+            match c {
+                // a space at the start of a paragraph must be written as <text:s/>
+                ' ' if i == 0 => out.push_str("<text:s/>"),
+                ' ' => spaces += 1,
+                '\t' => {
+                    flush(&mut spaces, out);
+                    out.push_str("<text:tab/>");
+                }
+                '\r' => {}
+                c => {
+                    flush(&mut spaces, out);
+                    out.push_str(&xml_esc(&c.to_string()));
+                }
+            }
+        }
+        flush(&mut spaces, out);
+        out.push_str("</text:p>");
+    }
+}
+
+fn cm(px: f64) -> f64 {
+    px * 2.54 / 96.0
+}
+
+impl OdtWriter {
+    fn formula(&mut self, src: &str, display: bool) -> String {
+        if src.trim().is_empty() {
+            return String::new();
+        }
+        self.formulas += 1;
+        let k = self.formulas;
+        let mathml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", tex::latex_to_mathml(src, display));
+        self.parts.push((format!("Object {k}/content.xml"), "text/xml".into(), mathml.into_bytes()));
+        // A picture of the formula, used by programs that cannot edit formulas.
+        let svg = tex::display_svg(src).replace("currentColor", "#000000");
+        self.parts.push((format!("ObjectReplacements/Object {k}"), "image/svg+xml".into(), svg.into_bytes()));
+        // The frame gets no size: LibreOffice lays the formula out with its own fonts and
+        // sizes the frame to fit (a fixed size would make it shrink the formula). The baseline
+        // offset comes from Numera's layout, scaled to LibreOffice's taller formula boxes.
+        let (_, ascent, _) = tex::measure(src, BODY_PT, display);
+        let y_cm = ascent * LO_HEIGHT_RATIO * 2.54 / 72.0;
+        format!(
+            r#"<draw:frame draw:style-name="fr_formula" draw:name="Formula {k}" text:anchor-type="as-char" svg:y="-{y_cm:.3}cm" draw:z-index="0"><draw:object xlink:href="./Object {k}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/><draw:image xlink:href="./ObjectReplacements/Object {k}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/><svg:desc>{}</svg:desc></draw:frame>"#,
+            xml_esc(src)
+        )
+    }
+
+    fn figure(&mut self, f: &Figure) -> String {
+        self.figures += 1;
+        let n = self.figures;
+        let path = format!("Pictures/figure{n}.{}", f.format.extension());
+        self.parts.push((path.clone(), f.format.mime().into(), f.data.clone()));
+        let (wpx, hpx) = f.pixel_size().unwrap_or((640.0, 400.0));
+        let scale = (MAX_FIG_CM / cm(wpx)).min(1.0);
+        let (wcm, hcm) = (cm(wpx) * scale, cm(hpx) * scale);
+        format!(
+            r#"<text:p text:style-name="Numera_20_Figure"><draw:frame draw:style-name="fr_figure" draw:name="Figure {n}" text:anchor-type="as-char" svg:width="{wcm:.3}cm" svg:height="{hcm:.3}cm" draw:z-index="0"><draw:image xlink:href="{path}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad" draw:mime-type="{}"/><svg:title>{}</svg:title></draw:frame></text:p>"#,
+            f.format.mime(),
+            xml_esc(&f.alt)
+        )
+    }
+
+    fn inlines(&mut self, inl: &[Inline]) -> String {
+        let mut o = String::new();
+        for i in inl {
+            match i {
+                Inline::Text(t) => o.push_str(&xml_esc(t)),
+                Inline::Emph(v) => {
+                    let c = self.inlines(v);
+                    let _ = write!(o, r#"<text:span text:style-name="Emphasis">{c}</text:span>"#);
+                }
+                Inline::Strong(v) => {
+                    let c = self.inlines(v);
+                    let _ = write!(o, r#"<text:span text:style-name="Strong_20_Emphasis">{c}</text:span>"#);
+                }
+                Inline::Strike(v) => {
+                    let c = self.inlines(v);
+                    let _ = write!(o, r#"<text:span text:style-name="T_strike">{c}</text:span>"#);
+                }
+                Inline::Code(c) => {
+                    let _ = write!(o, r#"<text:span text:style-name="Source_20_Text">{}</text:span>"#, xml_esc(c));
+                }
+                Inline::Math(m) => o.push_str(&self.formula(m, false)),
+                Inline::Link { url, children } => {
+                    let c = self.inlines(children);
+                    let _ = write!(o, r#"<text:a xlink:type="simple" xlink:href="{}" text:style-name="Internet_20_link">{c}</text:a>"#, xml_esc(url));
+                }
+                Inline::Break => o.push_str("<text:line-break/>"),
+            }
+        }
+        o
+    }
+
+    /// Write a block. `para_style` overrides the paragraph style (inside quotes and tables).
+    fn block(&mut self, b: &Block, out: &mut String, para_style: Option<&str>) {
+        match b {
+            Block::Heading(level, inl) => {
+                let l = (*level).clamp(1, 6);
+                let c = self.inlines(inl);
+                let _ = write!(out, r#"<text:h text:style-name="Heading_20_{l}" text:outline-level="{l}">{c}</text:h>"#);
+            }
+            Block::Para(inl) => {
+                let c = self.inlines(inl);
+                let _ = write!(out, r#"<text:p text:style-name="{}">{c}</text:p>"#, para_style.unwrap_or("Text_20_body"));
+            }
+            Block::Math(src) => {
+                let f = self.formula(src, true);
+                let _ = write!(out, r#"<text:p text:style-name="Numera_20_Formula">{f}</text:p>"#);
+            }
+            Block::Code(c) | Block::Listing(c) => preformatted(c, "Numera_20_Code", out),
+            Block::Output(c) => preformatted(c, "Numera_20_Output", out),
+            Block::Error(c) => preformatted(c, "Numera_20_Error", out),
+            Block::Figure(f) => {
+                let s = self.figure(f);
+                out.push_str(&s);
+            }
+            Block::List { ordered, start, items } => {
+                let style = if *ordered { "L_number" } else { "L_bullet" };
+                let _ = write!(out, r#"<text:list text:style-name="{style}">"#);
+                for (k, item) in items.iter().enumerate() {
+                    if *ordered && k == 0 && *start != 1 {
+                        let _ = write!(out, r#"<text:list-item text:start-value="{start}">"#);
+                    } else {
+                        out.push_str("<text:list-item>");
+                    }
+                    if item.is_empty() {
+                        out.push_str(r#"<text:p text:style-name="List_20_Contents"/>"#);
+                    }
+                    for b in item {
+                        self.block(b, out, Some("List_20_Contents"));
+                    }
+                    out.push_str("</text:list-item>");
+                }
+                out.push_str("</text:list>");
+            }
+            Block::Quote(inner) => {
+                for b in inner {
+                    self.block(b, out, Some("Quotations"));
+                }
+            }
+            Block::Rule => out.push_str(r#"<text:p text:style-name="Horizontal_20_Line"/>"#),
+            Block::Table { head, rows } => {
+                self.tables += 1;
+                let cols = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
+                let _ = write!(out, r#"<table:table table:name="Table{}"><table:table-column table:number-columns-repeated="{cols}"/>"#, self.tables);
+                let row = |w: &mut Self, cells: &[Vec<Inline>], style: &str, out: &mut String| {
+                    out.push_str("<table:table-row>");
+                    for k in 0..cols {
+                        let c = cells.get(k).map(|c| w.inlines(c)).unwrap_or_default();
+                        let _ = write!(
+                            out,
+                            r#"<table:table-cell office:value-type="string"><text:p text:style-name="{style}">{c}</text:p></table:table-cell>"#
+                        );
+                    }
+                    out.push_str("</table:table-row>");
+                };
+                if !head.is_empty() {
+                    out.push_str("<table:table-header-rows>");
+                    row(self, head, "Table_20_Heading", out);
+                    out.push_str("</table:table-header-rows>");
+                }
+                for r in rows {
+                    row(self, r, "Table_20_Contents", out);
+                }
+                out.push_str("</table:table>");
+            }
+        }
+    }
+}
+
+fn styles() -> String {
+    format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-styles {NS}>
+<office:font-face-decls>
+<style:font-face style:name="Liberation Serif" svg:font-family="'Liberation Serif'" style:font-family-generic="roman" style:font-pitch="variable"/>
+<style:font-face style:name="Liberation Sans" svg:font-family="'Liberation Sans'" style:font-family-generic="swiss" style:font-pitch="variable"/>
+<style:font-face style:name="Liberation Mono" svg:font-family="'Liberation Mono'" style:font-family-generic="modern" style:font-pitch="fixed"/>
+</office:font-face-decls>
+<office:styles>
+<style:default-style style:family="paragraph"><style:paragraph-properties fo:hyphenation-ladder-count="no-limit" style:writing-mode="page"/><style:text-properties style:font-name="Liberation Serif" fo:font-size="{BODY_PT}pt" fo:language="en" fo:country="US" fo:hyphenate="false"/></style:default-style>
+<style:default-style style:family="graphic"><style:graphic-properties style:wrap="none" style:flow-with-text="false"/></style:default-style>
+<style:style style:name="Standard" style:family="paragraph" style:class="text"/>
+<style:style style:name="Text_20_body" style:display-name="Text body" style:family="paragraph" style:parent-style-name="Standard" style:class="text"><style:paragraph-properties fo:margin-top="0cm" fo:margin-bottom="0.22cm" fo:line-height="120%" fo:text-align="justify"/></style:style>
+<style:style style:name="Heading" style:family="paragraph" style:parent-style-name="Standard" style:next-style-name="Text_20_body" style:class="text"><style:paragraph-properties fo:margin-top="0.45cm" fo:margin-bottom="0.2cm" fo:keep-with-next="always"/><style:text-properties style:font-name="Liberation Sans" fo:font-weight="bold"/></style:style>
+<style:style style:name="Heading_20_1" style:display-name="Heading 1" style:family="paragraph" style:parent-style-name="Heading" style:default-outline-level="1" style:class="text"><style:text-properties fo:font-size="18pt"/></style:style>
+<style:style style:name="Heading_20_2" style:display-name="Heading 2" style:family="paragraph" style:parent-style-name="Heading" style:default-outline-level="2" style:class="text"><style:text-properties fo:font-size="14pt"/></style:style>
+<style:style style:name="Heading_20_3" style:display-name="Heading 3" style:family="paragraph" style:parent-style-name="Heading" style:default-outline-level="3" style:class="text"><style:text-properties fo:font-size="12pt"/></style:style>
+<style:style style:name="Heading_20_4" style:display-name="Heading 4" style:family="paragraph" style:parent-style-name="Heading" style:default-outline-level="4" style:class="text"><style:text-properties fo:font-size="11pt" fo:font-style="italic"/></style:style>
+<style:style style:name="Heading_20_5" style:display-name="Heading 5" style:family="paragraph" style:parent-style-name="Heading" style:default-outline-level="5" style:class="text"><style:text-properties fo:font-size="11pt"/></style:style>
+<style:style style:name="Heading_20_6" style:display-name="Heading 6" style:family="paragraph" style:parent-style-name="Heading" style:default-outline-level="6" style:class="text"><style:text-properties fo:font-size="10pt"/></style:style>
+<style:style style:name="List_20_Contents" style:display-name="List Contents" style:family="paragraph" style:parent-style-name="Text_20_body" style:class="list"><style:paragraph-properties fo:margin-bottom="0.1cm" fo:text-align="start"/></style:style>
+<style:style style:name="Quotations" style:family="paragraph" style:parent-style-name="Text_20_body" style:class="html"><style:paragraph-properties fo:margin-left="1cm" fo:margin-right="1cm"/><style:text-properties fo:font-style="italic"/></style:style>
+<style:style style:name="Numera_20_Code" style:display-name="Numera Code" style:family="paragraph" style:parent-style-name="Standard" style:class="html"><style:paragraph-properties fo:margin-top="0.1cm" fo:margin-bottom="0.25cm" style:contextual-spacing="true" fo:background-color="#f3f4f6" fo:padding-left="0.2cm" fo:padding-right="0.2cm" style:join-border="true"/><style:text-properties style:font-name="Liberation Mono" fo:font-size="9pt"/></style:style>
+<style:style style:name="Numera_20_Output" style:display-name="Numera Output" style:family="paragraph" style:parent-style-name="Standard" style:class="html"><style:paragraph-properties fo:margin-top="0.1cm" fo:margin-bottom="0.25cm" style:contextual-spacing="true" fo:padding-left="0.25cm" fo:border-left="0.06cm solid #2563eb" style:join-border="true"/><style:text-properties style:font-name="Liberation Mono" fo:font-size="9pt"/></style:style>
+<style:style style:name="Numera_20_Error" style:display-name="Numera Error" style:family="paragraph" style:parent-style-name="Numera_20_Output"><style:paragraph-properties fo:border-left="0.06cm solid #dc2626"/><style:text-properties fo:color="#b91c1c"/></style:style>
+<style:style style:name="Numera_20_Figure" style:display-name="Numera Figure" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center" fo:margin-top="0.2cm" fo:margin-bottom="0.3cm"/></style:style>
+<style:style style:name="Numera_20_Formula" style:display-name="Numera Formula" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center" fo:margin-top="0.15cm" fo:margin-bottom="0.25cm"/></style:style>
+<style:style style:name="Table_20_Contents" style:display-name="Table Contents" style:family="paragraph" style:parent-style-name="Standard" style:class="extra"/>
+<style:style style:name="Table_20_Heading" style:display-name="Table Heading" style:family="paragraph" style:parent-style-name="Table_20_Contents" style:class="extra"><style:text-properties fo:font-weight="bold"/></style:style>
+<style:style style:name="Horizontal_20_Line" style:display-name="Horizontal Line" style:family="paragraph" style:parent-style-name="Standard" style:class="html"><style:paragraph-properties fo:margin-bottom="0.3cm" fo:border-bottom="0.02cm solid #9ca3af" fo:padding="0cm"/><style:text-properties fo:font-size="6pt"/></style:style>
+<style:style style:name="Emphasis" style:family="text"><style:text-properties fo:font-style="italic"/></style:style>
+<style:style style:name="Strong_20_Emphasis" style:display-name="Strong Emphasis" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style>
+<style:style style:name="Source_20_Text" style:display-name="Source Text" style:family="text"><style:text-properties style:font-name="Liberation Mono" fo:font-size="9.5pt"/></style:style>
+<style:style style:name="Internet_20_link" style:display-name="Internet link" style:family="text"><style:text-properties fo:color="#1d4ed8" style:text-underline-style="solid" style:text-underline-width="auto" style:text-underline-color="font-color"/></style:style>
+<style:style style:name="Formula" style:family="graphic"><style:graphic-properties text:anchor-type="as-char" svg:y="0cm" fo:margin-left="0.05cm" fo:margin-right="0.05cm" style:vertical-pos="from-top" style:vertical-rel="baseline"/></style:style>
+<style:style style:name="Graphics" style:family="graphic"><style:graphic-properties text:anchor-type="as-char" svg:x="0cm" svg:y="0cm" style:wrap="none" style:vertical-pos="top" style:vertical-rel="baseline"/></style:style>
+</office:styles>
+<office:automatic-styles>
+<style:page-layout style:name="pm1"><style:page-layout-properties fo:page-width="21.001cm" fo:page-height="29.7cm" style:print-orientation="portrait" fo:margin-top="2cm" fo:margin-bottom="2cm" fo:margin-left="2cm" fo:margin-right="2cm"/></style:page-layout>
+</office:automatic-styles>
+<office:master-styles><style:master-page style:name="Standard" style:page-layout-name="pm1"/></office:master-styles>
+</office:document-styles>"##
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExportCell;
+    use std::io::Read;
+
+    fn unzip(bytes: &[u8]) -> Vec<(String, String)> {
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        (0..z.len())
+            .map(|i| {
+                let mut f = z.by_index(i).unwrap();
+                let mut s = Vec::new();
+                f.read_to_end(&mut s).unwrap();
+                (f.name().unwrap().to_string(), String::from_utf8_lossy(&s).into_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn writes_a_valid_package() {
+        let mut it = numera_core::Interpreter::new();
+        it.eval("plot(1:3, [1 4 9]); show('\\frac{a}{b}')").unwrap();
+        let figures = it.take_figures().iter().map(|f| f.to_svg()).collect();
+        let cells = vec![
+            ExportCell { markdown: true, source: "# Title & more\n\nText with $x^2$ and **bold**.\n\n- a\n- b".into(), ..Default::default() },
+            ExportCell { source: "y = 1;\n  indented".into(), output: "ok".into(), figures, ..Default::default() },
+        ];
+        let odt = to_odt(&Document::from_cells("Title", &cells)).unwrap();
+        let files = unzip(&odt);
+        // mimetype first, stored
+        assert_eq!(files[0], ("mimetype".to_string(), "application/vnd.oasis.opendocument.text".to_string()));
+        let get = |n: &str| files.iter().find(|(p, _)| p == n).map(|(_, c)| c.clone()).unwrap_or_else(|| panic!("missing {n}"));
+        let content = get("content.xml");
+        assert!(content.contains(r#"<text:h text:style-name="Heading_20_1" text:outline-level="1">Title &amp; more</text:h>"#));
+        assert!(content.contains("Strong_20_Emphasis") && content.contains("<text:list "));
+        assert!(content.contains(r#"<text:p text:style-name="Numera_20_Code"><text:s/> indented</text:p>"#));
+        assert!(content.contains("Pictures/figure1.svg"));
+        // one inline formula (x^2) and one display formula (show), as MathML objects
+        assert!(get("Object 1/content.xml").contains("<msup><mrow><mi>x</mi></mrow><mrow><mn>2</mn></mrow></msup>"));
+        assert!(get("Object 2/content.xml").contains("<mfrac>"));
+        let manifest = get("META-INF/manifest.xml");
+        assert!(manifest.contains(r#"manifest:full-path="Object 2/" manifest:version="1.3" manifest:media-type="application/vnd.oasis.opendocument.formula""#));
+        assert!(manifest.contains("Pictures/figure1.svg"));
+        // every XML part is well-formed enough to have balanced root tags
+        for (name, xml) in &files {
+            if name.ends_with(".xml") {
+                assert!(xml.trim_end().ends_with('>'), "{name}");
+            }
+        }
+    }
+}

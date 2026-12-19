@@ -41,6 +41,7 @@ numera/
 │   ├── numera-sim/       block diagrams, ODE solvers, C code generation             [MVP done]
 │   ├── numera-mcp/       MCP server (JSON-RPC over stdio)                            [MVP done]
 │   ├── numera-kernel/    JSON command API for the app and browser mode               [MVP done]
+│   ├── numera-doc/       notebook export: PDF (Typst) and OpenDocument text            [done]
 │   ├── numera-cli/       `numera` binary: repl, run, notebook, sim, codegen, mcp     [MVP done]
 │   ├── numera-sym/       computer algebra system                                     [planned]
 │   ├── numera-data/      tables, CSV/Parquet/HDF5/MAT IO, lazy queries               [planned]
@@ -117,7 +118,7 @@ plot(t, exp(-0.2*t).*cos(1.4*t))
 ````
 
 - **Execution:** cells run top-to-bottom in one kernel; the GUI can re-run a single cell.
-- **Export:** HTML, Markdown, and PDF via [Typst](https://typst.app) (a Rust typesetting
+- **Export:** HTML, Markdown, ODT and PDF via [Typst](https://typst.app) (a Rust typesetting
   engine — no LaTeX install needed). LaTeX export for journals that require it.
 - **Math rendering:** KaTeX in the GUI; Typst math for PDF.
 - **Citations:** BibTeX/CSL through Typst's bibliography support.
@@ -155,20 +156,33 @@ accents are drawn as shapes. Unknown commands are shown as written, never an err
 - **Output cells:** store `show()` output in `.nmd` as `$$…$$` Markdown math next to (or instead
   of) the SVG, so the file stays readable and PDF/ODT export can typeset it natively.
 
-### 4.2 Document export: PDF and ODF (planned)
+### 4.2 Document export: PDF and ODF (first part done)
 
-- **PDF:** a notebook becomes a paper through [Typst](https://typst.app) as a Rust library:
-  Markdown, KaTeX-compatible math, SVG figures and outputs map to Typst markup and compile
-  in-process. Templates (article, report, IEEE/Elsevier-like two-column) and bibliographies
-  (BibTeX/CSL) come from Typst's own support. CLI: `numera notebook export paper.nmd --pdf`.
-- **ODF (`.odt`):** OpenDocument Text for LibreOffice and Word users who edit after export.
-  It is written directly (it is a zip of XML): headings, paragraphs, tables, figures as
-  embedded SVG with PNG fallback, and math as MathML (`<math>` objects LibreOffice can edit),
-  converted from the same LaTeX source.
-- **Both** come from one intermediate document model (blocks, inline runs, math, figures,
-  outputs) that the HTML export also uses, so every export renders the same content.
-- The desktop app's **Export** menu offers HTML, PDF and ODT; the MCP server exposes a
-  `export_notebook` tool for agents.
+`crates/numera-doc` turns a notebook into one document model (headings, paragraphs, inline
+runs, LaTeX math, code, outputs, errors, figures, lists, quotes, tables), read either from
+executed `.nmd` Markdown (`Document::from_markdown`, which recognises the `numera:output`
+markers) or from the app's cells (`Document::from_cells`). `show()` figures carry their LaTeX
+source, so every exporter typesets them as real formulas instead of pictures.
+
+- **PDF** (`numera_doc::pdf`): the model becomes Typst markup (math through
+  `tex::latex_to_typst`, code highlighted, outputs with a side bar, SVG figures as virtual
+  files) and compiles in-process with Typst 0.15 and fonts bundled in the binary (New
+  Computer Modern): no TeX or Typst install, nothing downloaded.
+- **ODF `.odt`** (`numera_doc::odt`): written directly as a zip of XML with named styles
+  (Heading 1–6, Text body, Numera Code/Output/Error/Figure/Formula) so it is easy to restyle.
+  Figures are embedded SVG. Each formula is an embedded formula object holding MathML
+  (`tex::latex_to_mathml`, with the LaTeX kept as an annotation) that LibreOffice can edit,
+  plus an SVG picture of it for other programs. LibreOffice sizes the formula frames itself;
+  inline formulas sit on the text baseline.
+- **Where:** `numera notebook export paper.nmd -o paper.pdf` (or `.odt`, `--no-code` to leave
+  the code out); the kernel's `export_document` command (format from the extension: pdf, odt
+  or html); the app's **Export…** button. Notebooks now run in their own folder from the CLI,
+  as in the app, so relative paths to data and models work.
+
+Still planned: templates (article, report, two-column) and bibliographies (BibTeX/CSL)
+through Typst, a title/author/date block from notebook front matter, figure captions and
+numbering, PNG fallbacks for figures in `.odt`, the HTML export moving onto the same model,
+and an `export_notebook` MCP tool.
 
 ---
 
@@ -351,10 +365,10 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 |---|---|
 | **0 — Foundations** | ✅ Workspace, language MVP, REPL, script runner, Markdown notebook runner, SVG plots, MCP server, block simulator (RK4), C codegen MVP. |
 | **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). ✅ Anonymous functions and `@name` handles, `help`. Next: complex numbers, structs/cells, `switch`/`try`, function files on a path, error messages with carets, test suite against Octave outputs. |
-| **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, function help, HTML export, browser mode. ✅ File browser. Next: CodeMirror editor, interrupting long runs, PDF/ODT export (see phase 4b), installers in CI for all three OSes. |
+| **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, function help, HTML export, browser mode. ✅ File browser. ✅ Export to PDF and ODT. Next: CodeMirror editor, interrupting long runs, installers in CI for all three OSes. |
 | **3 — Plots & data** | `numera-plot` with 25+ plot types; `numera-data` with Polars tables and file readers. |
-| **4 — Symbolic** | `numera-sym` phase 1; LaTeX output in notebooks; PDF export via Typst. |
-| **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()`. Next: LaTeX-style math in plot text and printed output, `latex()`/`show()` for typeset results (§4.1); notebook export to PDF via Typst and to ODF `.odt` with MathML (§4.2). |
+| **4 — Symbolic** | `numera-sym` phase 1; LaTeX output of symbolic results in notebooks. |
+| **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal`, `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. Log axes and stacked panels in the SVG renderer. Next: MIMO transfer-function matrices and transmission zeros, `sigma`/`nichols`/`pzmap`, Kalman filter (`kalman`, `lqe`), `pid`/`pidtune`, time delays, Kalman/Schur-based `minreal` for state space, interactive plots in the app. |
 | **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock) solvers, zero-crossing events, multirate discrete blocks, codegen for all of them. Next: more blocks (lookup tables, dead zone, rate limiter, pulse), vector signals, live scopes. |
 | **7 — Firmware** | Target packages (STM32, RP2040, ESP32), desktop target packages (Windows, Linux, macOS: a native executable or shared library with a real-time loop, for rapid prototyping, test benches and soft-real-time control), fixed-point, SIL back-to-back tests, HIL hooks. |

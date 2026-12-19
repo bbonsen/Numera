@@ -16,6 +16,8 @@ Usage:
   numera -e <code>                    Evaluate code and print the result
   numera notebook run <file.nmd> [-o <out.md>]
                                       Execute a notebook; writes <file>.out.md
+  numera notebook export <file.nmd> -o <out.pdf|out.odt> [--no-code]
+                                      Execute a notebook and export it as a document
   numera sim <model.nmodel.json> [--csv <out.csv>] [--plot <out.svg>]
                                       Simulate a block-diagram model
   numera codegen <model.nmodel.json> [-o <dir>]
@@ -71,7 +73,8 @@ fn main() -> ExitCode {
         },
         Some("notebook") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("run"), Some(f)) => run_notebook(Path::new(f), flag(&args, "-o")),
-            _ => Err("usage: numera notebook run <file.nmd> [-o <out.md>]".into()),
+            (Some("export"), Some(f)) => export_notebook(Path::new(f), flag(&args, "-o"), !args.iter().any(|a| a == "--no-code")),
+            _ => Err("usage: numera notebook run <file.nmd> [-o <out.md>]\n       numera notebook export <file.nmd> -o <out.pdf|out.odt> [--no-code]".into()),
         },
         Some("sim") => match args.get(1) {
             Some(f) => run_sim(f, flag(&args, "--csv"), flag(&args, "--plot")),
@@ -161,14 +164,33 @@ fn repl() -> Result<(), String> {
     Ok(())
 }
 
+/// Absolute form of a path, so it survives a change of the current folder.
+fn absolute(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Run `f` with the current folder set to `dir`, so a notebook's relative paths (data files,
+/// models) resolve next to the notebook, as they do in the app.
+fn in_folder<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    let prev = std::env::current_dir().ok();
+    let moved = !dir.as_os_str().is_empty() && std::env::set_current_dir(dir).is_ok();
+    let r = f();
+    if let (true, Some(p)) = (moved, prev) {
+        let _ = std::env::set_current_dir(p);
+    }
+    r
+}
+
 fn run_notebook(path: &Path, out: Option<String>) -> Result<(), String> {
+    let path = &absolute(path);
     let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("notebook");
-    let out_path = out.map(PathBuf::from).unwrap_or_else(|| path.with_file_name(format!("{stem}.out.md")));
+    let out_path = absolute(&out.map(PathBuf::from).unwrap_or_else(|| path.with_file_name(format!("{stem}.out.md"))));
     let base = out_path.parent().map(Path::to_path_buf).unwrap_or_default();
     let fig_link = format!("{stem}_files");
     let mut it = new_interp();
-    let report = notebook::run(&src, &mut it, &base.join(&fig_link), &fig_link).map_err(|e| e.to_string())?;
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let report = in_folder(dir, || notebook::run(&src, &mut it, &base.join(&fig_link), &fig_link)).map_err(|e| e.to_string())?;
     std::fs::write(&out_path, &report.markdown).map_err(|e| e.to_string())?;
     match report.failed {
         None => {
@@ -177,6 +199,40 @@ fn run_notebook(path: &Path, out: Option<String>) -> Result<(), String> {
         }
         Some(n) => Err(format!("Cell {n} of {} failed; partial result written to {}", report.cells, out_path.display())),
     }
+}
+
+fn export_notebook(path: &Path, out: Option<String>, include_code: bool) -> Result<(), String> {
+    let path = &absolute(path);
+    let out = out.map(PathBuf::from).map(|p| absolute(&p)).ok_or("say where to write the export with -o, e.g. -o paper.pdf (.pdf or .odt)")?;
+    let format = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(format.as_str(), "pdf" | "odt") {
+        return Err(format!(
+            "cannot export as `.{format}`: the output file must end in .pdf or .odt (use `numera notebook run` for Markdown)"
+        ));
+    }
+    let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("notebook").to_string();
+    // Run in the notebook's folder, so relative paths in it work, with figures in a scratch folder.
+    let tmp = std::env::temp_dir().join(format!("numera_export_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let mut it = new_interp();
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let report = in_folder(dir, || notebook::run(&src, &mut it, &tmp.join("figs"), "figs")).map_err(|e| e.to_string())?;
+    if let Some(n) = report.failed {
+        eprintln!("warning: cell {n} of {} failed; its error is in the export", report.cells);
+    }
+    // figures are in the scratch folder; images the notebook links to itself are next to it
+    let here = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut doc = numera_doc::Document::from_markdown_in(&stem, &report.markdown, &[&tmp, &here]);
+    if let Some(t) = doc.first_heading() {
+        doc.title = t;
+    }
+    let doc = doc.with_options(numera_doc::ExportOptions { include_code });
+    let bytes = if format == "pdf" { numera_doc::pdf::to_pdf(&doc)? } else { numera_doc::odt::to_odt(&doc)? };
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!("Exported {} cells → {}", report.cells, out.display());
+    Ok(())
 }
 
 fn run_sim(path: &str, csv: Option<String>, plot: Option<String>) -> Result<(), String> {

@@ -2,7 +2,7 @@
 resolver = "2"
 members = ["crates/*"]
 # The desktop app needs platform WebView libraries; build it explicitly (see README).
-default-members = ["crates/numera-core", "crates/numera-sim", "crates/numera-mcp", "crates/numera-kernel", "crates/numera-cli"]
+default-members = ["crates/numera-core", "crates/numera-sim", "crates/numera-mcp", "crates/numera-kernel", "crates/numera-doc", "crates/numera-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,3 +16,4 @@ numera-core = { path = "crates/numera-core" }
 numera-sim = { path = "crates/numera-sim" }
 numera-mcp = { path = "crates/numera-mcp" }
 numera-kernel = { path = "crates/numera-kernel" }
+numera-doc = { path = "crates/numera-doc" }

@@ -8,6 +8,7 @@ use numera_core::value::{fmt_num, Value};
 use numera_core::Interpreter;
 use pulldown_cmark::{html, Event, Options, Parser};
 use serde_json::{json, Value as Json};
+use std::path::Path;
 
 pub struct Kernel {
     interp: Interpreter,
@@ -149,6 +150,39 @@ fn cells_to_json(cells: &[Cell]) -> Json {
     )
 }
 
+/// A notebook exported as `pdf`, `odt` or `html`, from the app's cells.
+pub fn export_document(title: &str, cells: &[Json], format: &str, include_code: bool) -> Result<Vec<u8>, String> {
+    let text = |c: &Json, k: &str| c.get(k).and_then(Json::as_str).unwrap_or("").to_string();
+    let cells: Vec<numera_doc::ExportCell> = cells
+        .iter()
+        .map(|c| numera_doc::ExportCell {
+            markdown: c.get("kind").and_then(Json::as_str) == Some("markdown"),
+            source: text(c, "source"),
+            output: text(c, "output"),
+            error: c.get("error").and_then(Json::as_str).map(str::to_string),
+            figures: c.get("figures").and_then(Json::as_array).into_iter().flatten().filter_map(|f| f.as_str().map(str::to_string)).collect(),
+        })
+        .collect();
+    let doc = numera_doc::Document::from_cells(title, &cells).with_options(numera_doc::ExportOptions { include_code });
+    match format {
+        "pdf" => numera_doc::pdf::to_pdf(&doc),
+        "odt" => numera_doc::odt::to_odt(&doc),
+        "html" | "htm" => {
+            let mut raw: Vec<Json> = cells
+                .iter()
+                .map(|c| {
+                    json!({ "kind": if c.markdown { "markdown" } else { "code" }, "source": c.source, "output": c.output, "error": c.error, "figures": c.figures })
+                })
+                .collect();
+            if !include_code {
+                raw.iter_mut().filter(|c| c["kind"] == "code").for_each(|c| c["source"] = json!(""));
+            }
+            Ok(export_html(title, &raw).into_bytes())
+        }
+        other => Err(format!("cannot export as `{other}`: choose .pdf, .odt or .html")),
+    }
+}
+
 /// A standalone HTML document of a notebook, including outputs and figures.
 pub fn export_html(title: &str, cells: &[Json]) -> String {
     let mut body = String::new();
@@ -157,7 +191,9 @@ pub fn export_html(title: &str, cells: &[Json]) -> String {
         match c.get("kind").and_then(Json::as_str) {
             Some("markdown") => body.push_str(&format!("<section class=\"md\">{}</section>\n", render_markdown(src))),
             Some("code") => {
-                body.push_str(&format!("<pre class=\"code\"><code>{}</code></pre>\n", esc(src)));
+                if !src.trim().is_empty() {
+                    body.push_str(&format!("<pre class=\"code\"><code>{}</code></pre>\n", esc(src)));
+                }
                 if let Some(o) = c.get("output").and_then(Json::as_str).filter(|o| !o.trim().is_empty()) {
                     body.push_str(&format!("<pre class=\"out\">{}</pre>\n", esc(o.trim_end())));
                 }
@@ -349,6 +385,17 @@ impl Kernel {
                 std::fs::write(path, export_html(title, &cells)).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path }))
             }
+            "export_document" => {
+                let path = str_arg(args, "path")?;
+                let title = args.get("title").and_then(Json::as_str).unwrap_or("Numera notebook");
+                let cells = args.get("cells").and_then(Json::as_array).cloned().unwrap_or_default();
+                let include_code = args.get("include_code").and_then(Json::as_bool).unwrap_or(true);
+                let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                let format = args.get("format").and_then(Json::as_str).map(str::to_ascii_lowercase).unwrap_or(ext);
+                let bytes = export_document(title, &cells, &format, include_code)?;
+                std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
+                Ok(json!({ "path": path, "format": format }))
+            }
             "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" => model_command(cmd, args),
             other => Err(format!("unknown command `{other}`")),
         }
@@ -361,6 +408,25 @@ mod tests {
 
     /// Tests that change the process's current folder must not run at the same time.
     static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn export_document_writes_pdf_odt_and_html() {
+        let cells = json!([
+            { "kind": "markdown", "source": "# Report\n\nWith $x^2$." },
+            { "kind": "code", "source": "y = 2", "output": "y = 2\n", "error": null, "figures": [] }
+        ]);
+        let cells = cells.as_array().unwrap();
+        assert!(export_document("R", cells, "pdf", true).unwrap().starts_with(b"%PDF-"));
+        assert!(export_document("R", cells, "odt", true).unwrap().starts_with(b"PK"));
+        let html = String::from_utf8(export_document("R", cells, "html", false).unwrap()).unwrap();
+        assert!(html.contains("y = 2") && !html.contains("class=\"code\""));
+        assert!(export_document("R", cells, "docx", true).unwrap_err().contains(".pdf, .odt or .html"));
+        let p = std::env::temp_dir().join(format!("numera_export_{}.odt", std::process::id()));
+        let mut k = Kernel::new();
+        let r = k.handle("export_document", &json!({ "path": p.to_str().unwrap(), "cells": cells })).unwrap();
+        assert_eq!(r["format"], "odt");
+        let _ = std::fs::remove_file(p);
+    }
 
     #[test]
     fn eval_returns_output_figures_and_variables() {

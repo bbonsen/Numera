@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 numera-core.workspace = true
+numera-doc.workspace = true
 numera-sim.workspace = true
 serde_json.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
