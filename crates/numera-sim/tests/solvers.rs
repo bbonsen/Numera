@@ -307,3 +307,12 @@ fn bouncing_ball_example_runs() {
     assert_eq!(r.events.len(), 4);
     assert!((r.events[0] - (20.0f64 / 9.81).sqrt()).abs() < 1e-9);
 }
+
+#[test]
+fn fixed_step_solvers_count_every_evaluation() {
+    for (solver, per_step) in [("euler", 1), ("rk4", 4)] {
+        let r = sim(&STIFF.replace("SOLVER", solver).replace(r#""dt":0.1"#, r#""dt":0.0001"#).replace(r#""t_end":30"#, r#""t_end":0.1"#));
+        assert_eq!(r.stats.steps, 1000, "{solver}");
+        assert_eq!(r.stats.rhs_evals, per_step * r.stats.steps, "{solver}: {:?}", r.stats);
+    }
+}

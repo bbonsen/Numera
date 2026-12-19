@@ -689,6 +689,8 @@ fn run_fixed(c: &Compiled) -> Result<SimResult, String> {
         }
         c.discrete_update(&sim.y, &mut sim.rs);
         sim.out.stats.steps += 1;
+        // the first stage reuses the major-step evaluation of the outputs above
+        sim.out.stats.rhs_evals += 1;
         match c.model.solver {
             Solver::Euler => {
                 c.derivatives(&x, &sim.y, &mut k1);
