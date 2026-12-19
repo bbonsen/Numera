@@ -593,11 +593,11 @@
     }
     field(box, "Model name", m.name, (v) => { if (!v.trim()) throw new Error("required"); mutate(() => (m.name = v.trim())); });
     field(box, "Solver", m.solver || "rk4", (v) => mutate(() => (m.solver = v)), {
-      options: [["rk4", "RK4 (fixed step)"], ["euler", "Euler (fixed step)"], ["dopri45", "Dormand–Prince 4(5) (adaptive)"], ["rosenbrock", "Rosenbrock 2(3) (stiff)"]],
+      options: [["rk4", "RK4 (fixed step)"], ["euler", "Euler (fixed step)"], ["dopri45", "Dormand–Prince 4(5) (adaptive)"], ["rosenbrock", "Rosenbrock 2(3) (stiff, loose tol.)"], ["rodas4", "Rodas4 (stiff, tight tol.)"]],
       hint: "Code generation needs a fixed-step solver.",
     });
     field(box, "Stop time t_end [s]", m.t_end, (s) => { const v = parseNum(s); if (v < 0) throw new Error("must be ≥ 0"); mutate(() => (m.t_end = v)); });
-    const adaptive = m.solver === "dopri45" || m.solver === "rosenbrock";
+    const adaptive = ["dopri45", "ode45", "rosenbrock", "ode23s", "rodas4", "rodas"].includes(m.solver);
     field(box, adaptive ? "Output interval dt [s]" : "Step size dt [s]", m.dt ?? 0.001, (s) => { const v = parseNum(s); if (!(v > 0)) throw new Error("must be > 0"); mutate(() => (m.dt = v)); },
       { hint: "Also the default sample time of discrete blocks." });
     if (adaptive) {
@@ -873,7 +873,7 @@
       if (!st.result) { el("div", { class: "empty" }, body, "Press ▶ Simulate to plot the scopes and outports."); return; }
       const r = st.result;
       const s = r.stats;
-      meta.textContent = `${st.model.solver || "rk4"} · ${s.steps} steps${s.rejected ? ` (${s.rejected} rejected)` : ""} · ${s.rhs_evals} evaluations${s.jacobians ? ` · ${s.jacobians} Jacobians` : ""}${r.events.length ? ` · ${r.events.length} events` : ""} · ${r.t.length} points`;
+      meta.textContent = `${st.model.solver || "rk4"} · ${s.steps} steps${s.rejected ? ` (${s.rejected} rejected${s.dense_rejected ? `, ${s.dense_rejected} for output accuracy` : ""})` : ""} · ${s.rhs_evals} evaluations${s.jacobians ? ` · ${s.jacobians} Jacobians` : ""}${r.events.length ? ` · ${r.events.length} events` : ""} · ${r.t.length} points`;
       const grid = el("div", { class: "me-plots" }, body);
       for (const f of r.figures) {
         const fig = el("figure", { style: "margin:0" }, grid);

@@ -249,8 +249,14 @@ MVP: `plot(x, y)` writes an SVG line plot.
    - **Dormand–Prince 4(5)** (`dopri45`) — adaptive, weighted RMS error control with
      `rtol`/`atol`, FSAL, 4th-order dense output.
    - **Rosenbrock 2(3)** (`rosenbrock`) — the L-stable W-method of Shampine & Reichelt (MATLAB's
-     `ode23s`) for stiff systems; finite-difference Jacobian, linear solves with faer's LU.
-     A higher-order Rosenbrock (Rodas) would need fewer steps at tight tolerances.
+     `ode23s`) for stiff systems at loose tolerances; forward-difference Jacobian, linear solves
+     with faer's LU.
+   - **Rodas4** (`rodas4`) — Hairer & Wanner's 6-stage, 4th-order, stiffly accurate L-stable
+     Rosenbrock method with a 3rd-order embedded estimate and dense output, for stiff systems at
+     tight tolerances (Robertson at rtol 1e-8: ~15× fewer steps than `rosenbrock`). It needs an
+     accurate Jacobian, so it uses central differences. Like all Rosenbrock methods it loses order
+     on Prothero–Robinson-type problems (stiff decay towards a time-dependent forcing): it is
+     still accurate there, just with more steps than its order suggests.
    - **Zero crossings** — saturation, switch, relay (with hysteresis), sign, abs, step and
      integrator reset keep their mode frozen during an adaptive step. When a zero-crossing
      function changes sign, the crossing is located by bisection on the dense output, the step
@@ -260,11 +266,20 @@ MVP: `plot(x, y)` writes an SVG line plot.
      computes its output (with feedthrough for ZOH and biproper discrete TFs), holds it until the
      next hit, then updates its state. Adaptive solvers land exactly on every hit; fixed-step
      solvers need `ts` to be a whole multiple of `dt`.
+   - **Dense-output accuracy** — the Rosenbrock interpolants are of lower order (2 for
+     `rosenbrock`, 3 for `rodas4`) than the steps, so long steps would make output points and
+     located events between steps inaccurate. After each step the interpolant is compared at
+     the midpoint with the cubic Hermite interpolant through both ends; if they differ by more
+     than the tolerance, the step is rejected and an automatic step-size cap is set, which
+     relaxes by 1.2× per step while the difference stays below 0.3 of the tolerance. (A plain
+     extra term in the error estimate made the controller oscillate: the interpolation error
+     can grow by 100× when the step doubles.) Dormand–Prince's 4th-order interpolant needs no cap.
 5. Results: the `dt` output grid (plus event times), events and solver statistics.
 
 Tests (`crates/numera-sim/tests/solvers.rs`) check each solver against analytic or reference
 solutions: harmonic oscillator, tolerance scaling, a stiff linear problem with exact solution
-`cos t`, the Robertson chemical kinetics problem, a bouncing ball (impact times), saturation /
+`cos t`, the Robertson chemical kinetics problem (Rodas4 to 1e-8 relative against the reference),
+Rodas4's 4th-order convergence and dense output (`ode.rs`), a bouncing ball (impact times), saturation /
 relay / switch event times, multirate discrete blocks and subsystem flattening.
 
 Not yet: Pulse, FromData, Function, DeadZone, RateLimiter, Lookup tables, state machines, user
@@ -370,7 +385,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **4 — Symbolic** | `numera-sym` phase 1; LaTeX output of symbolic results in notebooks. |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal`, `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. Log axes and stacked panels in the SVG renderer. Next: MIMO transfer-function matrices and transmission zeros, `sigma`/`nichols`/`pzmap`, Kalman filter (`kalman`, `lqe`), `pid`/`pidtune`, time delays, Kalman/Schur-based `minreal` for state space, interactive plots in the app. |
-| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock) solvers, zero-crossing events, multirate discrete blocks, codegen for all of them. Next: more blocks (lookup tables, dead zone, rate limiter, pulse), vector signals, live scopes. |
+| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, codegen for all of them. Next: more blocks (lookup tables, dead zone, rate limiter, pulse), vector signals, live scopes. |
 | **7 — Firmware** | Target packages (STM32, RP2040, ESP32), desktop target packages (Windows, Linux, macOS: a native executable or shared library with a real-time loop, for rapid prototyping, test benches and soft-real-time control), fixed-point, SIL back-to-back tests, HIL hooks. |
 
 ---

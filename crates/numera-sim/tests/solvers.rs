@@ -60,6 +60,21 @@ const STIFF: &str = r#"{"name":"stiff","dt":0.1,"t_end":30,"solver":"SOLVER","rt
   "connections":[["cos","e:1"],["x","e:2"],["e","k"],["k","d:1"],["sin","d:2"],["d","x"],["x","y"]]}"#;
 
 #[test]
+fn stiff_solvers_limit_steps_so_dense_output_meets_tolerance() {
+    // Rodas4 takes very long steps here at rtol 1e-3; without the automatic cap from the
+    // dense-output error, grid points between steps were off by 0.16.
+    for solver in ["rodas4", "rosenbrock"] {
+        let r = sim(&STIFF.replace("SOLVER", solver));
+        let max_err = r.t.iter().zip(&r.signals["y"]).map(|(t, v)| (v - t.cos()).abs()).fold(0.0, f64::max);
+        assert!(max_err < 3e-3, "{solver}: grid error {max_err} ({:?})", r.stats);
+        assert!(r.stats.dense_rejected > 0 && r.stats.dense_rejected < 50, "{solver}: {:?}", r.stats);
+    }
+    // the cap relaxes again and does not cause repeated rejections
+    let r = sim(&ROBERTSON.replace("SOLVER", "rosenbrock").replace("RTOL", "1e-4").replace("1e-12", "1e-9"));
+    assert!(r.stats.rejected < 20 && r.stats.steps < 200, "{:?}", r.stats);
+}
+
+#[test]
 fn rosenbrock_solves_stiff_problem_with_few_steps() {
     let ros = sim(&STIFF.replace("SOLVER", "rosenbrock"));
     for (t, v) in ros.t.iter().zip(&ros.signals["y"]) {
@@ -74,10 +89,9 @@ fn rosenbrock_solves_stiff_problem_with_few_steps() {
     assert!(ros.stats.jacobians > 0);
 }
 
-#[test]
-fn rosenbrock_robertson_chemical_kinetics() {
-    // y1' = -0.04 y1 + 1e4 y2 y3, y2' = 0.04 y1 - 1e4 y2 y3 - 3e7 y2², y3' = 3e7 y2²
-    let r = sim(r#"{"name":"robertson","dt":1,"t_end":40,"solver":"ode23s","rtol":1e-7,"atol":1e-12,
+/// Robertson's chemical kinetics problem (stiff):
+/// y1' = -0.04 y1 + 1e4 y2 y3, y2' = 0.04 y1 - 1e4 y2 y3 - 3e7 y2², y3' = 3e7 y2².
+const ROBERTSON: &str = r#"{"name":"robertson","dt":1,"t_end":40,"solver":"SOLVER","rtol":RTOL,"atol":1e-12,
       "blocks":[{"id":"y1","type":"integrator","x0":1},{"id":"y2","type":"integrator"},{"id":"y3","type":"integrator"},
         {"id":"p23","type":"product"},{"id":"p22","type":"product"},
         {"id":"a","type":"gain","k":0.04},{"id":"b","type":"gain","k":1e4},{"id":"c","type":"gain","k":3e7},
@@ -87,17 +101,39 @@ fn rosenbrock_robertson_chemical_kinetics() {
         ["y1","a"],["p23","b"],["p22","c"],
         ["a","d1:1"],["b","d1:2"],["d1","y1"],
         ["a","d2:1"],["b","d2:2"],["c","d2:3"],["d2","y2"],["c","y3"],
-        ["y1","o1"],["y2","o2"],["y3","o3"]]}"#);
+        ["y1","o1"],["y2","o2"],["y3","o3"]]}"#;
+
+/// Reference solution at t = 40 (Hairer & Wanner).
+const ROBERTSON_40: [f64; 3] = [0.715_827_068_719_368_5, 9.185_534_764_557_138e-6, 0.284_163_745_745_866_8];
+
+#[test]
+fn rodas4_reaches_tight_tolerances_in_few_steps() {
+    let tight = |solver: &str| sim(&ROBERTSON.replace("SOLVER", solver).replace("RTOL", "1e-8").replace("1e-12", "1e-13"));
+    let rodas = tight("rodas4");
+    for (k, name) in ["o1", "o2", "o3"].iter().enumerate() {
+        let rel = (at(&rodas, name, 40.0) - ROBERTSON_40[k]).abs() / ROBERTSON_40[k];
+        assert!(rel < 1e-8, "{name}: relative error {rel}");
+    }
+    // 4th order against 2nd order: an order of magnitude fewer steps at rtol 1e-8
+    let ros = tight("rosenbrock");
+    assert!(rodas.stats.steps * 8 < ros.stats.steps, "rodas4 {:?} vs rosenbrock {:?}", rodas.stats, ros.stats);
+}
+
+#[test]
+fn stiff_solvers_robertson_chemical_kinetics() {
+    for (solver, max_steps) in [("ode23s", 5000), ("rodas", 500)] {
+    let r = sim(&ROBERTSON.replace("SOLVER", solver).replace("RTOL", "1e-7"));
     // reference solution (Hairer & Wanner) at t = 40
     let (y1, y2, y3) = (at(&r, "o1", 40.0), at(&r, "o2", 40.0), at(&r, "o3", 40.0));
-    assert!((y1 - 0.715_827_068_7).abs() < 1e-5 * 0.7158, "y1 = {y1}");
-    assert!((y2 - 9.185_534_765e-6).abs() < 1e-3 * 9.19e-6, "y2 = {y2}");
-    assert!((y3 - 0.284_163_745_7).abs() < 1e-5, "y3 = {y3}");
+    assert!((y1 - ROBERTSON_40[0]).abs() < 1e-5 * ROBERTSON_40[0], "{solver}: y1 = {y1}");
+    assert!((y2 - ROBERTSON_40[1]).abs() < 1e-3 * ROBERTSON_40[1], "{solver}: y2 = {y2}");
+    assert!((y3 - ROBERTSON_40[2]).abs() < 1e-5, "{solver}: y3 = {y3}");
     for k in 0..r.t.len() {
         let s = r.signals["o1"][k] + r.signals["o2"][k] + r.signals["o3"][k];
         assert!((s - 1.0).abs() < 1e-8, "mass not conserved at t = {}: {s}", r.t[k]);
     }
-    assert!(r.stats.steps < 5000, "{:?}", r.stats);
+    assert!(r.stats.steps < max_steps, "{solver}: {:?}", r.stats);
+    }
 }
 
 const BALL: &str = r#"{"name":"ball","dt":0.01,"t_end":9,"solver":"SOLVER","rtol":1e-9,"atol":1e-10,
@@ -116,10 +152,10 @@ fn bouncing_ball_events_match_analytic_impact_times() {
     for k in 1..5 {
         expected.push(expected[k - 1] + 2.0 * e.powi(k as i32) * t1);
     }
-    for solver in ["dopri45", "rosenbrock"] {
+    for solver in ["dopri45", "rosenbrock", "rodas4"] {
         let r = sim(&BALL.replace("SOLVER", solver));
         assert!(r.events.len() >= 5, "{solver}: {:?}", r.events);
-        let tol = if solver == "dopri45" { 1e-7 } else { 1e-4 };
+        let tol = if solver == "rosenbrock" { 1e-4 } else { 1e-7 };
         for (k, te) in expected.iter().enumerate() {
             assert!((r.events[k] - te).abs() < tol, "{solver}: impact {k} at {} expected {te}", r.events[k]);
         }
@@ -194,7 +230,7 @@ const MULTIRATE: &str = r#"{"name":"multirate","dt":0.01,"t_end":1,"solver":"SOL
 
 #[test]
 fn multirate_discrete_blocks() {
-    for solver in ["rk4", "euler", "dopri45", "rosenbrock"] {
+    for solver in ["rk4", "euler", "dopri45", "rosenbrock", "rodas4"] {
         let r = sim(&MULTIRATE.replace("SOLVER", solver));
         // the zero-order hold samples the ramp every 0.1 s
         assert!((at(&r, "yh", 0.35) - 0.3).abs() < 1e-12, "{solver}");

@@ -4,7 +4,7 @@
 //!
 //! * **Continuous states** (integrators, transfer functions, state space, PID) are advanced by
 //!   the solver. The fixed-step solvers (Euler, RK4) match the generated C code exactly; the
-//!   adaptive ones (Dormand–Prince 4(5), Rosenbrock 2(3) for stiff systems) control the local
+//!   adaptive ones (Dormand–Prince 4(5); Rosenbrock 2(3) and Rodas4 for stiff systems) control the local
 //!   error to `rtol`/`atol`.
 //! * **Discrete blocks** (unit delay, discrete integrator, zero-order hold, discrete transfer
 //!   function) each have a sample time. At a sample hit the block computes its output from its
@@ -78,6 +78,10 @@ pub struct SimStats {
     pub rejected: usize,
     pub rhs_evals: usize,
     pub jacobians: usize,
+    /// Stiff solvers: steps rejected only because the dense output (values between steps)
+    /// would have been less accurate than the tolerance; each one lowers an automatic
+    /// step-size cap.
+    pub dense_rejected: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -648,7 +652,7 @@ pub fn simulate(model: &Model) -> Result<SimResult, String> {
     let c = Compiled::new(model)?;
     match c.model.solver {
         Solver::Euler | Solver::Rk4 => run_fixed(&c),
-        Solver::Dopri45 | Solver::Rosenbrock => run_adaptive(&c),
+        Solver::Dopri45 | Solver::Rosenbrock | Solver::Rodas4 => run_adaptive(&c),
     }
 }
 
@@ -722,8 +726,15 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
     if !(rtol > 0.0 && atol > 0.0) {
         return Err("rtol and atol must be > 0".into());
     }
-    let stiff = m.solver == Solver::Rosenbrock && c.n_states > 0;
-    let order = if stiff { 3.0 } else { 5.0 };
+    // implicit methods need states; a model without any integrates trivially with dopri
+    let method = if c.n_states == 0 { Solver::Dopri45 } else { m.solver };
+    let stiff = method != Solver::Dopri45;
+    // exponent of the step-size controller: (order of the error estimate) + 1
+    let order = match method {
+        Solver::Rosenbrock => 3.0,
+        Solver::Rodas4 => 4.0,
+        _ => 5.0,
+    };
     let t_end = m.t_end;
     let dt = m.dt;
     let hmax = match m.max_step {
@@ -760,6 +771,8 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
     let mut first = true;
     // f(t, x) from the last stage of the previous step, when nothing changed since
     let mut fsal: Option<Vec<f64>> = None;
+    // automatic step-size cap from the dense-output accuracy (stiff solvers)
+    let mut h_dense = f64::INFINITY;
 
     loop {
         // ---- major time point: sample hits and mode updates at t ----
@@ -804,7 +817,7 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
             .fold(t_end, f64::min);
         let mut jac = None;
         let (t1, step, hh) = loop {
-            let mut hh = h.min(hmax);
+            let mut hh = h.min(hmax).min(h_dense);
             let land = 1.1 * hh >= stop - t;
             if land {
                 hh = stop - t;
@@ -812,24 +825,46 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
             if hh <= 16.0 * f64::EPSILON * t.abs().max(1.0) {
                 return Err(format!(
                     "step size became too small at t = {t}{}",
-                    if stiff { "" } else { " — the system may be stiff: try solver \"rosenbrock\"" }
+                    if stiff { "" } else { " — the system may be stiff: try solver \"rodas4\" or \"rosenbrock\"" }
                 ));
             }
             let step = if stiff {
                 if jac.is_none() {
-                    jac = Some(ode::jacobian(&mut sim, t, &x, &f0));
+                    jac = Some(ode::jacobian(&mut sim, t, &x, &f0, method == Solver::Rodas4));
                     sim.out.stats.jacobians += 1;
                 }
                 let (j, ft) = jac.as_ref().unwrap();
-                ode::rosenbrock_step(&mut sim, t, &x, &f0, j, ft, hh, rtol, atol)
+                if method == Solver::Rodas4 {
+                    ode::rodas4_step(&mut sim, t, &x, &f0, j, ft, hh, rtol, atol)
+                } else {
+                    ode::rosenbrock_step(&mut sim, t, &x, &f0, j, ft, hh, rtol, atol)
+                }
             } else {
                 Some(ode::dopri_step(&mut sim, t, &x, &f0, hh, rtol, atol))
             };
+            // The Rosenbrock interpolants are of lower order than the steps (2 and 3), so long
+            // steps would make the output grid and event times between them inaccurate. Their
+            // estimated error therefore sets an automatic step-size cap `h_dense`: lowered
+            // when it rejects a step, relaxed slowly while the interpolation is comfortably
+            // accurate. (Dormand–Prince's interpolant has the method's own 4th order.)
+            let de = match &step {
+                Some(s) if stiff && s.err <= 1.0 => ode::dense_error(s, &x, &f0, hh, rtol, atol),
+                _ => 0.0,
+            };
             match step {
-                Some(s) if s.err <= 1.0 && s.x1.iter().all(|v| v.is_finite()) => {
+                Some(s) if s.err <= 1.0 && de <= 1.0 && s.x1.iter().all(|v| v.is_finite()) => {
                     let grow = if s.err == 0.0 { 5.0 } else { (0.9 * s.err.powf(-1.0 / order)).clamp(0.2, 5.0) };
                     h = hh * grow;
+                    if de < 0.3 && hh >= 0.5 * h_dense {
+                        h_dense *= 1.2;
+                    }
                     break (if land { stop } else { t + hh }, s, hh);
+                }
+                Some(s) if s.err <= 1.0 && de > 1.0 && s.x1.iter().all(|v| v.is_finite()) => {
+                    sim.out.stats.rejected += 1;
+                    sim.out.stats.dense_rejected += 1;
+                    h_dense = hh * (0.9 * de.powf(-1.0 / order)).clamp(0.1, 0.5);
+                    h = h.min(h_dense);
                 }
                 s => {
                     sim.out.stats.rejected += 1;
