@@ -269,8 +269,22 @@ impl Figure {
         PALETTE[k % PALETTE.len()].to_string()
     }
 
-    /// Add another figure's content on top of this one (`hold on`).
+    /// True when `other` can be drawn on top of this figure: both plain axes, or both
+    /// stacked panels of the same count (two Bode diagrams).
+    pub fn can_merge(&self, other: &Figure) -> bool {
+        self.math.is_none() && other.math.is_none() && self.grid_layout.is_none() && other.grid_layout.is_none() && self.panels.len() == other.panels.len()
+    }
+
+    /// Add another figure's content on top of this one (`hold on`). Stacked panels are
+    /// merged panel by panel.
     pub fn merge(&mut self, other: Figure) {
+        if !other.panels.is_empty() && self.panels.len() == other.panels.len() {
+            for (a, b) in self.panels.iter_mut().zip(other.panels) {
+                a.merge(b);
+            }
+            self.title = self.title.take().or(other.title);
+            return;
+        }
         if self.series.is_empty() && !self.layers.is_empty() {
             self.layers_first = true;
         }
@@ -307,13 +321,20 @@ impl Figure {
         let head = if self.title.is_some() { 30.0 } else { 0.0 };
         if let Some((m, n)) = self.grid_layout {
             let (m, n) = (m.max(1), n.max(1));
-            let (w, h) = self.size.unwrap_or(((340.0 * n as f64).max(640.0), head + 280.0 * m as f64));
-            let (cw, ch) = (w / n as f64, (h - head) / m as f64);
+            // a row with stacked panels in a cell (a Bode diagram) gets 220 px per panel
+            let weight: Vec<f64> = (0..m)
+                .map(|r| (0..n).filter_map(|c| self.panels.get(r * n + c)).map(|p| if p.panels.len() > 1 { p.panels.len() as f64 * 220.0 / 280.0 } else { 1.0 }).fold(1.0, f64::max))
+                .collect();
+            let total: f64 = weight.iter().sum();
+            let (w, h) = self.size.unwrap_or(((340.0 * n as f64).max(640.0), head + 280.0 * total));
+            let cw = w / n as f64;
+            let row_h: Vec<f64> = weight.iter().map(|k| (h - head) * k / total).collect();
             header(&mut s, w, h);
             for (k, p) in self.panels.iter().enumerate().take(m * n) {
                 let (r, c) = (k / n, k % n);
-                let _ = write!(s, r#"<g transform="translate({:.1} {:.1})">"#, c as f64 * cw, head + r as f64 * ch);
-                p.draw_panel(&mut s, 0.0, cw, ch, k);
+                let y = head + row_h[..r].iter().sum::<f64>();
+                let _ = write!(s, r#"<g transform="translate({:.1} {y:.1})">"#, c as f64 * cw);
+                p.draw_panel(&mut s, 0.0, cw, row_h[r], k);
                 s.push_str("</g>");
             }
             self.draw_title(&mut s, w);
@@ -354,9 +375,14 @@ impl Figure {
             return;
         }
         if !self.panels.is_empty() {
-            let ph = h / self.panels.len() as f64;
+            // stacked panels inside a subplot cell (e.g. a Bode diagram), under their title
+            let head = if self.title.is_some() { 26.0 } else { 0.0 };
+            let ph = (h - head) / self.panels.len() as f64;
             for (i, p) in self.panels.iter().enumerate() {
-                p.draw_panel(s, top + ph * i as f64, w, ph, index * 16 + i);
+                p.draw_panel(s, top + head + ph * i as f64, w, ph, index * 16 + i);
+            }
+            if let Some(t) = &self.title {
+                s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 20.0), 14.0, Anchor::Middle, "#111827", r#" font-weight="600""#));
             }
             return;
         }

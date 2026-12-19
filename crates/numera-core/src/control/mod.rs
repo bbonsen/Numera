@@ -235,7 +235,7 @@ fn time_response(it: &mut Interpreter, a: Vec<Value>, nargout: usize, which: Res
             fig.series.push(Series { x: t.clone(), y: (0..y.rows).map(|r| y.get(r, j)).collect(), label: lbl, kind });
         }
     }
-    it.figures.push(fig);
+    it.push_figure(fig);
     Ok(vec![])
 }
 
@@ -277,7 +277,7 @@ fn lsim(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value
         let lbl = if m > 1 { format!("u{}", j + 1) } else { "input".into() };
         fig.series.push(Series { x: t.clone(), y: (0..n).map(|r| u.get(r, j)).collect(), label: Some(lbl), kind });
     }
-    it.figures.push(fig);
+    it.push_figure(fig);
     Ok(vec![])
 }
 
@@ -323,7 +323,7 @@ fn bode(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value
         mp.series.push(Series { x: w.clone(), y: mag.iter().map(|m| 20.0 * m.log10()).collect(), label: label(&gs, i), kind: PlotKind::Line });
         pp.series.push(Series { x: w, y: ph, label: None, kind: PlotKind::Line });
     }
-    it.figures.push(Figure { title: Some("Bode diagram".into()), panels: vec![mp, pp], ..Default::default() });
+    it.push_figure(Figure { title: Some("Bode diagram".into()), panels: vec![mp, pp], ..Default::default() });
     Ok(vec![])
 }
 
@@ -365,7 +365,7 @@ fn margin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
     let r = |x: f64| f((x * 1000.0).round() / 1000.0);
     let gm = if m.gm.is_finite() { format!("Gm = {} dB (at {} rad/s)", r(20.0 * m.gm.log10()), r(m.wcg)) } else { "Gm = Inf".into() };
     let pm = if m.pm.is_finite() { format!("Pm = {} deg (at {} rad/s)", r(m.pm), r(m.wcp)) } else { "Pm = Inf".into() };
-    it.figures.push(Figure { title: Some(format!("{gm}, {pm}")), panels: vec![mp, pp], ..Default::default() });
+    it.push_figure(Figure { title: Some(format!("{gm}, {pm}")), panels: vec![mp, pp], ..Default::default() });
     Ok(vec![])
 }
 
@@ -395,7 +395,7 @@ fn nyquist(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Va
         fig.series.push(Series { x, y, label: lbl, kind: PlotKind::Line });
     }
     fig.series.push(Series { x: vec![-1.0], y: vec![0.0], label: Some("-1".into()), kind: PlotKind::Cross });
-    it.figures.push(fig);
+    it.push_figure(fig);
     Ok(vec![])
 }
 
@@ -421,7 +421,7 @@ fn rlocus(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
     if !z.is_empty() {
         fig.series.push(Series { x: z.iter().map(|r| r.0).collect(), y: z.iter().map(|r| r.1).collect(), label: Some("zeros".into()), kind: PlotKind::Scatter });
     }
-    it.figures.push(fig);
+    it.push_figure(fig);
     Ok(vec![])
 }
 

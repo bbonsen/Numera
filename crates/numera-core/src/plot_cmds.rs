@@ -44,12 +44,12 @@ impl Interpreter {
             }
             let cell = &mut self.figures.last_mut().expect("container").panels[k - 1];
             fig.size = None;
-            if hold && !cell.is_blank() {
+            if hold && !cell.is_blank() && cell.can_merge(&fig) {
                 cell.merge(fig);
             } else {
                 *cell = fig;
             }
-        } else if hold && live {
+        } else if hold && live && self.figures.last().is_some_and(|f| f.can_merge(&fig)) {
             self.figures.last_mut().expect("live figure").merge(fig);
         } else {
             if fig.size.is_none() {

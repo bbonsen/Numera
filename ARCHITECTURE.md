@@ -215,7 +215,10 @@ quiver), `pie`, `polar`, `surface` (surf/mesh), `style` (line specs and markers)
   `figure(w, h)`, MATLAB line specs (`"r--o"`) and `color`/`linestyle`/`marker`/`linewidth`,
   `view(az, el)`.
 - `hold on` adds plots to the current figure and `subplot(m, n, k)` fills an m × n grid,
-  within one script or notebook cell (figures leave the interpreter after each cell).
+  within one script or notebook cell (figures leave the interpreter after each cell). The
+  control plots (`step`, `impulse`, `lsim`, `bode`, `margin`, `nyquist`, `rlocus`) follow both:
+  held Bode diagrams merge panel by panel, and a Bode diagram in a subplot cell keeps its two
+  stacked panels (the row grows to fit).
 - Fields use viridis with a colorbar. Contours are traced on the two triangles of every grid
   cell (exact for the piecewise-linear surface, no case tables); filled bands are the
   triangles clipped to each band.

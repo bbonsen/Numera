@@ -224,3 +224,37 @@ fn friendly_plot_errors() {
     let e = it.eval("T = table(\"a\", [1 2]); plot(T, \"b\")").unwrap_err();
     assert!(e.message.contains("no column `b`"));
 }
+
+#[test]
+fn control_plots_respect_hold_and_subplot() {
+    // two Bode diagrams on the same axes: panels merge panel by panel
+    let figs = run("s = tf(\"s\"); bode(1/(s+1)); hold on; bode(10/(s+10))");
+    assert_eq!(figs.len(), 1);
+    assert_eq!(figs[0].panels.len(), 2);
+    assert!(figs[0].panels.iter().all(|p| p.series.len() == 2));
+    let svg = figs[0].to_svg();
+    assert_valid_svg(&svg);
+    assert!(svg.contains(r##"stroke="#dc2626""##), "second system in the second colour");
+
+    // step responses held on one plot
+    let figs = run("s = tf(\"s\"); step(1/(s+1)); hold on; step(1/(s^2+s+1)); title(\"two steps\")");
+    assert_eq!(figs.len(), 1);
+    assert_eq!(figs[0].series.len(), 2);
+    assert_eq!(figs[0].title.as_deref(), Some("two steps"));
+
+    // a Bode diagram and a step response side by side
+    let figs = run("G = tf(1, [1 2 1]); subplot(1, 2, 1); bode(G); subplot(1, 2, 2); step(G)");
+    assert_eq!(figs.len(), 1);
+    let f = &figs[0];
+    assert_eq!(f.grid_layout, Some((1, 2)));
+    assert_eq!(f.panels[0].panels.len(), 2, "Bode panels inside cell 1");
+    assert_eq!(f.panels[1].series.len(), 1);
+    let svg = f.to_svg();
+    assert_valid_svg(&svg);
+    assert_eq!(svg.matches("<clipPath").count(), 3);
+    assert!(svg.contains(">Bode diagram<"));
+
+    // incompatible shapes under hold start a new figure instead of mixing
+    let figs = run("G = tf(1, [1 1]); plot(1:3); hold on; bode(G)");
+    assert_eq!(figs.len(), 2);
+}
