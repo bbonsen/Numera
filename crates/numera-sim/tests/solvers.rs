@@ -263,3 +263,11 @@ fn subsystem_flattens_to_the_same_result() {
     bad.connections.push(("ctrl:3".into(), "speed".into()));
     assert!(Compiled::new(&bad).unwrap_err().contains("port 3"));
 }
+
+#[test]
+fn bouncing_ball_example_runs() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bouncing_ball.nmodel.json")).unwrap();
+    let r = simulate(&parse_model(&text).unwrap()).unwrap();
+    assert_eq!(r.events.len(), 4);
+    assert!((r.events[0] - (20.0f64 / 9.81).sqrt()).abs() < 1e-9);
+}

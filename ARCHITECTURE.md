@@ -179,19 +179,47 @@ MVP: `plot(x, y)` writes an SVG line plot.
   and **user blocks written in Numera script**.
 
 ### 8.2 Compilation and solving
-1. Flatten subsystems, resolve ports, check types and sample times.
+1. Flatten subsystems (inner ids become `sub__block`; a subsystem's inports and outports become
+   unit pass-throughs), resolve ports, check sample times.
 2. Sort blocks by direct feedthrough (topological order); report algebraic loops clearly.
-3. Gather continuous states into one vector `x`; build `ẋ = f(t, x, u)`.
-4. Solvers: Euler, RK4 (fixed step, also used for codegen), Dormand–Prince 4(5) adaptive,
-   and stiff solvers (BDF / Rosenbrock — e.g. via the `diffsol` crate). Zero-crossing
-   detection for discontinuities; multi-rate discrete scheduling.
+3. Gather continuous states into one vector `x` (`ẋ = f(t, x)`), discrete states into `xd`,
+   and give every discontinuous block a *mode* and zero-crossing functions.
+4. Solvers (`engine.rs`, steppers in `ode.rs`):
+   - **Euler, RK4** — fixed step `dt`; the reference semantics for code generation.
+   - **Dormand–Prince 4(5)** (`dopri45`) — adaptive, weighted RMS error control with
+     `rtol`/`atol`, FSAL, 4th-order dense output.
+   - **Rosenbrock 2(3)** (`rosenbrock`) — the L-stable W-method of Shampine & Reichelt (MATLAB's
+     `ode23s`) for stiff systems; finite-difference Jacobian, linear solves with faer's LU.
+     A higher-order Rosenbrock (Rodas) would need fewer steps at tight tolerances.
+   - **Zero crossings** — saturation, switch, relay (with hysteresis), sign, abs, step and
+     integrator reset keep their mode frozen during an adaptive step. When a zero-crossing
+     function changes sign, the crossing is located by bisection on the dense output, the step
+     is cut there, modes are updated, resets applied, and both sides of the jump are recorded.
+   - **Multirate discrete blocks** — unit delay, discrete integrator, zero-order hold and
+     discrete transfer function each have a sample time `ts` (default `dt`). At a hit the block
+     computes its output (with feedthrough for ZOH and biproper discrete TFs), holds it until the
+     next hit, then updates its state. Adaptive solvers land exactly on every hit; fixed-step
+     solvers need `ts` to be a whole multiple of `dt`.
+5. Results: the `dt` output grid (plus event times), events and solver statistics.
 
-MVP: Constant, Step, Sine, Gain, Sum, Integrator, StateSpace, TransferFn, PID, Saturation,
-Scope; Euler and RK4.
+Tests (`crates/numera-sim/tests/solvers.rs`) check each solver against analytic or reference
+solutions: harmonic oscillator, tolerance scaling, a stiff linear problem with exact solution
+`cos t`, the Robertson chemical kinetics problem, a bouncing ball (impact times), saturation /
+relay / switch event times, multirate discrete blocks and subsystem flattening.
+
+Not yet: Pulse, FromData, Function, DeadZone, RateLimiter, Lookup tables, state machines, user
+blocks in Numera script, vector signals, sample-time offsets.
 
 ### 8.3 Editor (GUI)
-Canvas with drag-and-drop library, auto-routing wires, live parameter edits, scope windows
-that update while simulating, and "parameter = workspace variable" binding.
+`ui/model-editor.js` / `.css`, opened for `.nmodel.json` files (or **New model**). Palette with
+drag-and-drop, wiring by dragging between ports, a properties panel for block parameters and
+solver settings, subsystems (double-click to open, breadcrumb to go back), undo/redo, pan and
+zoom, auto-layout for models without positions, **Simulate** (one plot per scope, outports
+together) and **Generate C** (view and save the files). Kernel commands: `open_model`,
+`save_model`, `check_model`, `simulate_model`, `codegen_model`.
+
+Next: orthogonal wire routing, live-updating scopes, "parameter = workspace variable" binding,
+copy/paste between subsystems, grouping a selection into a subsystem.
 
 ---
 
@@ -216,9 +244,12 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   against the simulator, and compare outputs automatically (back-to-back testing).
 - Later emitters: Rust `no_std` (embedded-hal), and Python/Julia for portability.
 
-MVP: `numera codegen model.json` emits `<name>.c`/`<name>.h` with `<name>_init()` and a fixed-step
-`<name>_step()` (Euler or RK4, as the model specifies) for the MVP block set, plus a host `main.c`
-test harness. A software-in-the-loop test compiles the C and checks it against the simulator (≤ 1e-9).
+Today: `numera codegen model.json` emits `<name>.c`/`<name>.h` with `<name>_init()` and a fixed-step
+`<name>_step()` (Euler or RK4, as the model specifies), plus a host `main.c` test harness. It
+supports every block kind, flattened subsystems and multirate discrete blocks (step counters
+`K % N`); relays switch and integrator resets fire once per step, as in the fixed-step simulator.
+Adaptive-solver models are refused. Software-in-the-loop tests compile the C and check it against
+the simulator (≤ 1e-9), including a model with every block kind.
 
 ---
 
@@ -275,7 +306,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **3 — Plots & data** | `numera-plot` with 25+ plot types; `numera-data` with Polars tables and file readers. |
 | **4 — Symbolic** | `numera-sym` phase 1; LaTeX output in notebooks; PDF export via Typst. |
 | **5 — Control toolbox** | `tf`, `ss`, `zpk`, `c2d`, `bode`, `nyquist`, `rlocus`, `step`, `lqr`, `place`, `margin`. |
-| **6 — Simulator** | Graphical editor, subsystems, adaptive & stiff solvers, zero crossings, discrete multirate. |
+| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock) solvers, zero-crossing events, multirate discrete blocks, codegen for all of them. Next: more blocks (lookup tables, dead zone, rate limiter, pulse), vector signals, live scopes. |
 | **7 — Firmware** | Target packages (STM32, RP2040, ESP32), fixed-point, SIL back-to-back tests, HIL hooks. |
 
 ---

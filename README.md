@@ -17,8 +17,9 @@ and an MCP server for AI agents.**
 | ODEs | `ode45` (adaptive Dormand–Prince) |
 | Plots | `plot`, `scatter`, `bar`, `stairs` → SVG |
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
-| Simulation | Block diagrams in JSON: step, sine, ramp, constant, inport, gain, sum, product, saturation, integrator, transfer function, state space, PID, scope, outport; Euler/RK4; clear algebraic-loop errors |
-| Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs), verified against the simulator |
+| Simulation | Block diagrams in JSON with nested subsystems: sources, gain, sum, product, abs, sign, saturation, switch, relay, integrator (with reset), transfer function, state space, PID, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`) and Rosenbrock 2(3) (stiff). Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors |
+| Block editor | Graphical editor for `.nmodel.json` in the app: palette, drag-and-drop, wiring, parameters, subsystems, undo, pan/zoom, Simulate (plots) and Generate C |
+| Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
 | Desktop app | Tauri app with notebook, console, variables and function help; same UI in the browser via `numera web` |
 
@@ -100,6 +101,38 @@ On a microcontroller: call `motor_speed_init()` once, then from a timer interrup
 
 From the language: `[t, y, names] = simulate("motor_speed.nmodel.json")`.
 
+More examples: `digital_control.nmodel.json` (a sampled PI controller in a subsystem, with
+code generation) and `bouncing_ball.nmodel.json` (adaptive solver, an integrator reset by a
+zero-crossing event).
+
+In the desktop app (or `numera web`), **Open…** a `.nmodel.json` file or press **New model** to
+edit it graphically: drag blocks from the palette, drag from an output port to an input port
+to wire them, double-click a subsystem to open it, then **▶ Simulate** or **Generate C**.
+
+A model file looks like this (`pos` is only used by the editor):
+
+```json
+{
+  "name": "lag", "dt": 0.01, "t_end": 2, "solver": "dopri45", "rtol": 1e-6,
+  "blocks": [
+    { "id": "u", "type": "step", "time": 0.5 },
+    { "id": "g", "type": "transfer_fn", "num": [1], "den": [0.2, 1] },
+    { "id": "y", "type": "scope", "pos": [400, 80] }
+  ],
+  "connections": [["u", "g"], ["g", "y"]]
+}
+```
+
+| Setting | Meaning |
+|---|---|
+| `solver` | `rk4` (default), `euler`, `dopri45` (alias `ode45`), `rosenbrock` (alias `ode23s`, for stiff systems) |
+| `dt` | Fixed step (and firmware sample time); for adaptive solvers the output interval. Also the default sample time `ts` of discrete blocks |
+| `rtol`, `atol`, `max_step` | Error control of the adaptive solvers (defaults 1e-6, 1e-8, `t_end/10`) |
+
+Subsystems are blocks of `"type": "subsystem"` with their own `blocks` and `connections`; their
+`inport`/`outport` blocks are the subsystem's ports, in order. Connect to `"ctrl:2"` (input 2)
+and from `"ctrl:2"` (output 2).
+
 ### Use from Claude or other agents (MCP)
 
 Add to your MCP client configuration (Claude Desktop, Claude Code, …):
@@ -112,17 +145,17 @@ Add to your MCP client configuration (Claude Desktop, Claude Code, …):
 
 ```
 crates/numera-core   language: lexer, parser, interpreter, matrices, builtins, SVG plots
-crates/numera-sim    block-diagram models, simulator, C code generator
+crates/numera-sim    block-diagram models, solvers (fixed-step, adaptive, stiff, events), C code generator
 crates/numera-mcp    MCP server
 crates/numera-kernel JSON command API shared by the desktop app and browser mode
 crates/numera-cli    the `numera` binary (REPL, scripts, notebooks, sim, codegen, web, mcp)
 crates/numera-app    the desktop app (Tauri)
 ui/                  the app's interface (plain HTML/CSS/JS, no build step)
-examples/            intro.nm, paper.nmd, motor_speed.nmodel.json
+examples/            intro.nm, paper.nmd, motor_speed / digital_control / bouncing_ball .nmodel.json
 ```
 
 ```bash
-cargo test        # 27 tests, including compiling the generated C and comparing it to the simulator
+cargo test        # includes compiling the generated C and comparing it to the simulator
 ```
 
 ## License

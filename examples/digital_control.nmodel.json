@@ -4,19 +4,19 @@
   "t_end": 2.0,
   "solver": "rk4",
   "blocks": [
-    { "id": "setpoint", "pos": [60, 120], "type": "step", "time": 0.1, "after": 100.0 },
+    { "id": "setpoint", "pos": [40, 120], "type": "step", "time": 0.1, "after": 100.0 },
     {
-      "id": "controller", "pos": [260, 140], "type": "subsystem",
+      "id": "controller", "pos": [240, 130], "type": "subsystem",
       "blocks": [
         { "id": "ref", "pos": [40, 60], "type": "inport" },
         { "id": "meas", "pos": [40, 180], "type": "inport" },
-        { "id": "error", "pos": [180, 100], "type": "sum", "signs": "+-" },
-        { "id": "sample", "pos": [300, 100], "type": "zoh", "ts": 0.01 },
-        { "id": "kp", "pos": [440, 40], "type": "gain", "k": 0.08 },
-        { "id": "integral", "pos": [440, 160], "type": "discrete_integrator", "k": 0.6, "ts": 0.01 },
-        { "id": "pi", "pos": [580, 100], "type": "sum", "signs": "++" },
-        { "id": "limiter", "pos": [700, 100], "type": "saturation", "lower": -12.0, "upper": 12.0 },
-        { "id": "u", "pos": [820, 100], "type": "outport" }
+        { "id": "error", "pos": [210, 110], "type": "sum", "signs": "+-" },
+        { "id": "sample", "pos": [380, 110], "type": "zoh", "ts": 0.01 },
+        { "id": "kp", "pos": [550, 50], "type": "gain", "k": 0.08 },
+        { "id": "integral", "pos": [550, 170], "type": "discrete_integrator", "k": 0.6, "ts": 0.01 },
+        { "id": "pi", "pos": [720, 110], "type": "sum", "signs": "++" },
+        { "id": "limiter", "pos": [890, 110], "type": "saturation", "lower": -12.0, "upper": 12.0 },
+        { "id": "u", "pos": [1060, 110], "type": "outport" }
       ],
       "connections": [
         ["ref", "error:1"], ["meas", "error:2"], ["error", "sample"],
@@ -24,9 +24,9 @@
         ["kp", "pi:1"], ["integral", "pi:2"], ["pi", "limiter"], ["limiter", "u"]
       ]
     },
-    { "id": "motor", "pos": [460, 140], "type": "transfer_fn", "num": [25.0], "den": [0.1, 1.0] },
-    { "id": "voltage", "pos": [460, 260], "type": "outport" },
-    { "id": "speed", "pos": [660, 140], "type": "scope" }
+    { "id": "motor", "pos": [440, 130], "type": "transfer_fn", "num": [25.0], "den": [0.1, 1.0] },
+    { "id": "voltage", "pos": [640, 250], "type": "outport" },
+    { "id": "speed", "pos": [640, 130], "type": "scope" }
   ],
   "connections": [
     ["setpoint", "controller:1"],

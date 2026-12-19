@@ -1,0 +1,92 @@
+/* Graphical block-diagram editor for .nmodel.json files (see model-editor.js). */
+
+.me {
+  grid-area: 2 / 1 / 5 / 3; z-index: 5; min-height: 0; min-width: 0;
+  display: grid; grid-template-rows: auto 1fr auto; background: var(--bg);
+}
+.me-bar {
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+  background: var(--panel); border-bottom: 1px solid var(--line); min-width: 0;
+}
+.me-crumbs { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; white-space: nowrap; font-weight: 600; }
+.me-crumbs button { border: none; background: none; padding: 2px 4px; font-weight: 600; }
+.me-crumbs .cur { color: var(--text); cursor: default; }
+.me-crumbs .cur:hover { color: var(--text); }
+.me-crumbs .chev { color: var(--muted); }
+.me-file { color: var(--muted); font-weight: 400; font-size: 12.5px; margin-left: 6px; overflow: hidden; text-overflow: ellipsis; }
+.me-file.dirty::before { content: "● "; color: var(--accent); }
+.me-bar .grow { flex: 1; }
+.me-bar button { white-space: nowrap; }
+
+.me-body { display: grid; grid-template-columns: 140px 1fr 250px; min-height: 0; }
+
+/* palette */
+.me-palette { overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); padding: 6px 8px 16px; }
+.me-palette h4 { margin: 10px 0 4px; font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+.me-palette .item {
+  display: block; width: 100%; text-align: left; margin: 2px 0; padding: 3px 8px; font-size: 12.5px;
+  border-radius: 5px; cursor: grab; user-select: none;
+}
+.me-palette .item:active { cursor: grabbing; }
+
+/* canvas */
+.me-canvas-wrap { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+.me-canvas:focus, .me-canvas:focus-visible { outline: none; }
+.me-canvas { width: 100%; height: 100%; display: block; cursor: default; touch-action: none; user-select: none; }
+.me-canvas.panning { cursor: grabbing; }
+.me-grid-dot { fill: var(--line); }
+.me-zoom { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 4px; }
+.me-zoom button { width: 30px; padding: 2px 0; }
+.me-zoom button.wide { width: auto; padding: 2px 8px; }
+.me-empty-hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); pointer-events: none; font-size: 13px; }
+
+.me-block rect.body { fill: var(--panel); stroke: var(--text); stroke-opacity: .55; stroke-width: 1.2; }
+.me-block.subsystem rect.body { stroke-width: 2.2; }
+.me-block.selected rect.body { stroke: var(--accent); stroke-opacity: 1; stroke-width: 2.2; fill: var(--accent-soft); }
+.me-block .kind { font: 600 11px var(--sans); fill: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
+.me-block .summary { font: 12.5px var(--mono); fill: var(--text); }
+.me-block .bid { font: 11.5px var(--mono); fill: var(--muted); }
+.me-block .plabel { font: 9.5px var(--mono); fill: var(--muted); }
+.me-block { cursor: move; }
+.me-port { fill: var(--panel); stroke: var(--text); stroke-opacity: .7; stroke-width: 1.2; cursor: crosshair; }
+.me-port:hover, .me-port.target { fill: var(--accent); stroke: var(--accent); }
+.me-port.in.connected, .me-port.out.connected { fill: var(--text); fill-opacity: .7; }
+.me-wire { fill: none; stroke: var(--text); stroke-opacity: .6; stroke-width: 1.6; }
+.me-wire.selected { stroke: var(--accent); stroke-opacity: 1; stroke-width: 2.4; }
+.me-wire.temp { stroke: var(--accent); stroke-dasharray: 5 4; stroke-opacity: 1; }
+.me-wire-hit { fill: none; stroke: transparent; stroke-width: 12; cursor: pointer; }
+.me-arrow { fill: var(--text); fill-opacity: .6; }
+
+/* properties */
+.me-props { overflow-y: auto; background: var(--panel); border-left: 1px solid var(--line); padding: 10px 12px 20px; font-size: 13px; }
+.me-props h3 { margin: 0 0 8px; font-size: 14px; }
+.me-props .type { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 4px; }
+.me-props label { display: block; margin: 8px 0 2px; color: var(--muted); font-size: 12px; }
+.me-props input, .me-props select {
+  width: 100%; padding: 5px 7px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--text); font: 12.5px var(--mono);
+}
+.me-props input.bad { border-color: var(--error); background: var(--error-bg); }
+.me-props .hint { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+.me-props .row { display: flex; gap: 6px; margin-top: 14px; flex-wrap: wrap; }
+.me-props .help { white-space: normal; font-family: var(--sans); font-size: 12.5px; line-height: 1.5; margin-top: 14px; }
+.me-props .help kbd { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 3px; padding: 0 3px; }
+.me-props .info { color: var(--muted); font-size: 12px; margin-top: 10px; }
+.me-props .err { color: var(--error); font-size: 12px; margin-top: 10px; white-space: pre-wrap; }
+
+/* results */
+.me-results { display: flex; flex-direction: column; height: 42vh; min-height: 120px; border-top: 1px solid var(--line); background: var(--panel); }
+.me-results-head { display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-bottom: 1px solid var(--line); }
+.me-results-head .tab { flex: none; padding: 4px 10px; }
+.me-results-head .meta { color: var(--muted); font-size: 12px; margin-left: 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.me-results-body { flex: 1; overflow: auto; padding: 10px; min-height: 0; }
+.me-plots { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 10px; }
+.me-plots svg { width: 100%; height: auto; display: block; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.me-code-tabs { display: flex; gap: 4px; margin-bottom: 6px; align-items: center; }
+.me-code-tabs button.active { border-color: var(--accent); color: var(--accent); }
+.me-code { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px solid var(--line); border-radius: 6px; font: 12.5px/1.5 var(--mono); white-space: pre; overflow: auto; }
+.me-error { color: var(--error); background: var(--error-bg); border-left: 3px solid var(--error); padding: 8px 12px; white-space: pre-wrap; font: 13px/1.5 var(--mono); border-radius: 0 6px 6px 0; }
+
+@media (prefers-color-scheme: dark) {
+  .me-plots svg { filter: invert(0.92) hue-rotate(180deg); }
+}
