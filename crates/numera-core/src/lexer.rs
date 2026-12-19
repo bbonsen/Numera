@@ -1,0 +1,205 @@
+//! Tokenizer for the m-style language.
+
+use crate::error::{Error, Result};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tok {
+    Num(f64),
+    Str(String),
+    Ident(String),
+    Op(&'static str),
+    Newline,
+    Eof,
+}
+
+#[derive(Clone, Debug)]
+pub struct Token {
+    pub tok: Tok,
+    pub line: usize,
+}
+
+const OPS: &[&str] = &[
+    "...", ".*", "./", ".\\", ".^", ".'", "==", "~=", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "\\",
+    "^", "'", "<", ">", "&", "|", "!", "~", "=", ":", "(", ")", "[", "]", "{", "}", ",", ";", "@", ".",
+];
+
+fn ends_value(t: Option<&Token>) -> bool {
+    matches!(
+        t.map(|t| &t.tok),
+        Some(Tok::Num(_) | Tok::Str(_) | Tok::Ident(_) | Tok::Op(")" | "]" | "}" | "'" | ".'"))
+    )
+}
+
+pub fn tokenize(src: &str) -> Result<Vec<Token>> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut toks: Vec<Token> = Vec::new();
+    let mut i = 0;
+    let mut line = 1;
+    // Stack of open brackets: '[' / '{' make whitespace and newlines significant.
+    let mut brackets: Vec<char> = Vec::new();
+    let in_matrix = |b: &Vec<char>| matches!(b.last(), Some('[') | Some('{'));
+
+    while i < chars.len() {
+        let c = chars[i];
+        // Whitespace (not newline)
+        if c == ' ' || c == '\t' || c == '\r' {
+            let start = i;
+            while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\r') {
+                i += 1;
+            }
+            if in_matrix(&brackets) && ends_value(toks.last()) && i < chars.len() {
+                let n = chars[i];
+                let next2 = chars.get(i + 1).copied().unwrap_or(' ');
+                let starts_value = n.is_ascii_alphanumeric()
+                    || matches!(n, '_' | '(' | '[' | '{' | '\'' | '"' | '@')
+                    || (n == '.' && next2.is_ascii_digit())
+                    || (matches!(n, '+' | '-') && !matches!(next2, ' ' | '\t' | '='))
+                    || (matches!(n, '!' | '~') && next2 != '=');
+                if starts_value && start < i {
+                    toks.push(Token { tok: Tok::Op(","), line });
+                }
+            }
+            continue;
+        }
+        // Comments
+        if c == '%' || c == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\n' {
+            if in_matrix(&brackets) {
+                toks.push(Token { tok: Tok::Op(";"), line });
+            } else if brackets.is_empty() {
+                toks.push(Token { tok: Tok::Newline, line });
+            }
+            line += 1;
+            i += 1;
+            continue;
+        }
+        // Numbers
+        if c.is_ascii_digit() || (c == '.' && chars.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                // stop before element-wise operators like `1.*x`
+                if chars[i] == '.' && matches!(chars.get(i + 1), Some('*' | '/' | '\\' | '^' | '\'')) {
+                    break;
+                }
+                i += 1;
+            }
+            if i < chars.len() && matches!(chars[i], 'e' | 'E') {
+                let save = i;
+                i += 1;
+                if i < chars.len() && matches!(chars[i], '+' | '-') {
+                    i += 1;
+                }
+                if i < chars.len() && chars[i].is_ascii_digit() {
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                } else {
+                    i = save;
+                }
+            }
+            let s: String = chars[start..i].iter().collect();
+            let v: f64 = s.parse().map_err(|_| Error::msg(format!("Invalid number `{s}`")).at_line(line))?;
+            toks.push(Token { tok: Tok::Num(v), line });
+            continue;
+        }
+        // Identifiers
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            toks.push(Token { tok: Tok::Ident(chars[start..i].iter().collect()), line });
+            continue;
+        }
+        // Strings: "..." always; '...' unless it is a transpose
+        let prev_ws = i > 0 && matches!(chars[i - 1], ' ' | '\t');
+        let is_transpose = c == '\'' && ends_value(toks.last()) && !(prev_ws && in_matrix(&brackets));
+        if c == '"' || (c == '\'' && !is_transpose) {
+            let q = c;
+            i += 1;
+            let mut s = String::new();
+            loop {
+                match chars.get(i) {
+                    None | Some('\n') => return Err(Error::msg("Unterminated string").at_line(line)),
+                    Some(&ch) if ch == q => {
+                        if chars.get(i + 1) == Some(&q) {
+                            s.push(q);
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    Some('\\') if q == '"' => {
+                        let e = chars.get(i + 1).copied().unwrap_or('\\');
+                        s.push(match e {
+                            'n' => '\n',
+                            't' => '\t',
+                            other => other,
+                        });
+                        i += 2;
+                    }
+                    Some(&ch) => {
+                        s.push(ch);
+                        i += 1;
+                    }
+                }
+            }
+            toks.push(Token { tok: Tok::Str(s), line });
+            continue;
+        }
+        // Operators
+        let rest: String = chars[i..chars.len().min(i + 3)].iter().collect();
+        let op = OPS
+            .iter()
+            .find(|op| rest.starts_with(**op))
+            .ok_or_else(|| Error::msg(format!("Unexpected character `{c}`")).at_line(line))?;
+        if *op == "..." {
+            // line continuation
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            i += 1;
+            line += 1;
+            continue;
+        }
+        match *op {
+            "(" | "[" | "{" => brackets.push(c),
+            ")" | "]" | "}" => {
+                brackets.pop();
+            }
+            _ => {}
+        }
+        // A `;` immediately followed by newline inside a matrix: avoid an empty row later
+        toks.push(Token { tok: Tok::Op(op), line });
+        i += op.len();
+    }
+    toks.push(Token { tok: Tok::Newline, line });
+    toks.push(Token { tok: Tok::Eof, line });
+    Ok(toks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn kinds(s: &str) -> Vec<Tok> {
+        tokenize(s).unwrap().into_iter().map(|t| t.tok).collect()
+    }
+    #[test]
+    fn matrix_whitespace() {
+        let k = kinds("[1 -2]");
+        assert_eq!(k[..5], [Tok::Op("["), Tok::Num(1.0), Tok::Op(","), Tok::Op("-"), Tok::Num(2.0)]);
+        let k = kinds("[1 - 2]");
+        assert_eq!(k[..5], [Tok::Op("["), Tok::Num(1.0), Tok::Op("-"), Tok::Num(2.0), Tok::Op("]")]);
+    }
+    #[test]
+    fn transpose_vs_string() {
+        let k = kinds("a' + 'x'");
+        assert_eq!(k[..4], [Tok::Ident("a".into()), Tok::Op("'"), Tok::Op("+"), Tok::Str("x".into())]);
+    }
+}

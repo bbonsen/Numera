@@ -1,0 +1,831 @@
+//! Tree-walking interpreter.
+
+use crate::ast::*;
+use crate::error::{Error, Result};
+use crate::matrix::Matrix;
+use crate::parser::parse;
+use crate::plot::Figure;
+use crate::value::{Function, Value};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+pub type BuiltinFn = Rc<dyn Fn(&mut Interpreter, Vec<Value>, usize) -> Result<Vec<Value>>>;
+
+#[derive(Clone)]
+pub struct Builtin {
+    pub f: BuiltinFn,
+    pub help: &'static str,
+}
+
+enum Flow {
+    Normal,
+    Break,
+    Continue,
+    Return,
+}
+
+/// Resolved index along one dimension.
+enum Idx {
+    All,
+    List(Vec<usize>, (usize, usize)), // 0-based indices and the shape of the index value
+}
+
+pub struct Interpreter {
+    frames: Vec<HashMap<String, Value>>,
+    functions: HashMap<String, Rc<FuncDef>>,
+    builtins: HashMap<String, Builtin>,
+    output: String,
+    /// Figures produced by plot commands since the last `take_figures`.
+    pub figures: Vec<Figure>,
+    end_ctx: Vec<usize>,
+    pub(crate) rng_state: u64,
+    depth: usize,
+}
+
+impl Default for Interpreter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Interpreter {
+    pub fn new() -> Self {
+        let mut it = Interpreter {
+            frames: vec![HashMap::new()],
+            functions: HashMap::new(),
+            builtins: HashMap::new(),
+            output: String::new(),
+            figures: Vec::new(),
+            end_ctx: Vec::new(),
+            rng_state: 0x2545_F491_4F6C_DD1D,
+            depth: 0,
+        };
+        crate::builtins::register_all(&mut it);
+        it
+    }
+
+    /// Register a builtin function (used by other crates, e.g. `numera-sim`).
+    pub fn register(
+        &mut self,
+        name: &str,
+        help: &'static str,
+        f: impl Fn(&mut Interpreter, Vec<Value>, usize) -> Result<Vec<Value>> + 'static,
+    ) {
+        self.builtins.insert(name.to_string(), Builtin { f: Rc::new(f), help });
+    }
+
+    pub fn builtin_help(&self, name: &str) -> Option<&'static str> {
+        self.builtins.get(name).map(|b| b.help)
+    }
+    pub fn builtin_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.builtins.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// Run source code; returns everything it printed, or the error.
+    /// Use [`Interpreter::run`] to also get output printed before an error.
+    pub fn eval(&mut self, src: &str) -> Result<String> {
+        match self.run(src) {
+            (out, None) => Ok(out),
+            (_, Some(e)) => Err(e),
+        }
+    }
+
+    /// Run source code; returns the printed output and the error, if any.
+    pub fn run(&mut self, src: &str) -> (String, Option<Error>) {
+        let res = parse(src).and_then(|stmts| self.exec_block(&stmts));
+        self.frames.truncate(1);
+        self.depth = 0;
+        self.end_ctx.clear();
+        (std::mem::take(&mut self.output), res.err())
+    }
+
+    pub fn print(&mut self, s: &str) {
+        self.output.push_str(s);
+    }
+
+    pub fn take_figures(&mut self) -> Vec<Figure> {
+        std::mem::take(&mut self.figures)
+    }
+
+    // ---------------- variables ----------------
+
+    pub fn get_var(&self, name: &str) -> Option<&Value> {
+        self.frames.last().unwrap().get(name)
+    }
+    pub fn set_var(&mut self, name: &str, v: Value) {
+        self.frames.last_mut().unwrap().insert(name.to_string(), v);
+    }
+    pub fn clear_vars(&mut self) {
+        self.frames.last_mut().unwrap().clear();
+    }
+    /// Workspace variables, sorted by name.
+    pub fn variables(&self) -> Vec<(String, Value)> {
+        let mut v: Vec<_> = self.frames.last().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    // ---------------- statements ----------------
+
+    fn exec_block(&mut self, stmts: &[Stmt]) -> Result<Flow> {
+        for s in stmts {
+            match self.exec(s).map_err(|e| e.at_line(s.line))? {
+                Flow::Normal => {}
+                f => return Ok(f),
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    fn exec(&mut self, s: &Stmt) -> Result<Flow> {
+        match &s.kind {
+            StmtKind::Expr(e) => {
+                // A bare call like `disp(x)` may return nothing.
+                let vals = self.eval_multi(e, 1)?;
+                if let Some(v) = vals.into_iter().next() {
+                    let is_var = matches!(e, Expr::Ident(n) if self.get_var(n).is_some());
+                    let name = if is_var { if let Expr::Ident(n) = e { n.clone() } else { unreachable!() } } else { "ans".into() };
+                    if !is_var {
+                        self.set_var("ans", v.clone());
+                    }
+                    if s.print {
+                        let d = v.display(&name);
+                        self.print(&d);
+                    }
+                }
+            }
+            StmtKind::Assign(lvs, rhs) => {
+                let vals = if lvs.len() == 1 {
+                    vec![self.eval_expr(rhs)?]
+                } else {
+                    let v = self.eval_multi(rhs, lvs.len())?;
+                    if v.len() < lvs.iter().filter(|l| !matches!(l, LValue::Ignore)).count() {
+                        return Err(Error::msg(format!("Expected {} outputs but got {}", lvs.len(), v.len())));
+                    }
+                    v
+                };
+                for (lv, v) in lvs.iter().zip(vals) {
+                    match lv {
+                        LValue::Ignore => {}
+                        LValue::Var(n) => {
+                            if s.print {
+                                let d = v.display(n);
+                                self.print(&d);
+                            }
+                            self.set_var(n, v);
+                        }
+                        LValue::Index(n, args) => {
+                            self.assign_index(n, args, v)?;
+                            if s.print {
+                                let d = self.get_var(n).unwrap().display(n);
+                                self.print(&d);
+                            }
+                        }
+                    }
+                }
+            }
+            StmtKind::If(arms, els) => {
+                for (cond, body) in arms {
+                    if self.eval_expr(cond)?.is_true() {
+                        return self.exec_block(body);
+                    }
+                }
+                if let Some(b) = els {
+                    return self.exec_block(b);
+                }
+            }
+            StmtKind::For(var, range, body) => {
+                let r = self.eval_expr(range)?;
+                let items: Vec<Value> = match &r {
+                    Value::Num(m) | Value::Bool(m) => (0..m.cols)
+                        .map(|c| Value::Num(Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect())))
+                        .collect(),
+                    Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
+                    Value::Func(_) => return Err(Error::msg("Cannot iterate over a function handle")),
+                };
+                for it in items {
+                    self.set_var(var, it);
+                    match self.exec_block(body)? {
+                        Flow::Break => break,
+                        Flow::Return => return Ok(Flow::Return),
+                        _ => {}
+                    }
+                }
+            }
+            StmtKind::While(cond, body) => {
+                while self.eval_expr(cond)?.is_true() {
+                    match self.exec_block(body)? {
+                        Flow::Break => break,
+                        Flow::Return => return Ok(Flow::Return),
+                        _ => {}
+                    }
+                }
+            }
+            StmtKind::Break => return Ok(Flow::Break),
+            StmtKind::Continue => return Ok(Flow::Continue),
+            StmtKind::Return => return Ok(Flow::Return),
+            StmtKind::Function(f) => {
+                self.functions.insert(f.name.clone(), f.clone());
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    // ---------------- expressions ----------------
+
+    pub fn eval_expr(&mut self, e: &Expr) -> Result<Value> {
+        self.eval_multi(e, 1)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::msg("Expression produced no value").hint("this function does not return anything"))
+    }
+
+    fn eval_multi(&mut self, e: &Expr, nargout: usize) -> Result<Vec<Value>> {
+        Ok(vec![match e {
+            Expr::Num(v) => Value::scalar(*v),
+            Expr::Str(s) => Value::Str(s.clone()),
+            Expr::Ident(n) => {
+                if let Some(v) = self.get_var(n) {
+                    v.clone()
+                } else {
+                    return self.call_named(n, vec![], nargout);
+                }
+            }
+            Expr::Colon => return Err(Error::msg("`:` can only be used inside an index")),
+            Expr::End => Value::scalar(
+                *self.end_ctx.last().ok_or_else(|| Error::msg("`end` can only be used inside an index"))? as f64,
+            ),
+            Expr::Matrix(rows) => self.build_matrix(rows)?,
+            Expr::Range(a, step, b) => {
+                let a = self.eval_expr(a)?.as_scalar()?;
+                let s = match step {
+                    Some(s) => self.eval_expr(s)?.as_scalar()?,
+                    None => 1.0,
+                };
+                let b = self.eval_expr(b)?.as_scalar()?;
+                Value::Num(make_range(a, s, b)?)
+            }
+            Expr::Binary(op, a, b) => {
+                match op {
+                    BinOp::AndAnd => {
+                        return Ok(vec![Value::boolean(self.eval_expr(a)?.is_true() && self.eval_expr(b)?.is_true())])
+                    }
+                    BinOp::OrOr => return Ok(vec![Value::boolean(self.eval_expr(a)?.is_true() || self.eval_expr(b)?.is_true())]),
+                    _ => {}
+                }
+                let a = self.eval_expr(a)?;
+                let b = self.eval_expr(b)?;
+                binary(*op, &a, &b)?
+            }
+            Expr::Unary(op, a) => {
+                let v = self.eval_expr(a)?;
+                match op {
+                    UnOp::Plus => v,
+                    UnOp::Neg => Value::Num(v.to_matrix()?.map(|x| -x)),
+                    UnOp::Not => Value::Bool(v.to_matrix()?.map(|x| (x == 0.0) as u8 as f64)),
+                }
+            }
+            Expr::Transpose(a) => match self.eval_expr(a)? {
+                Value::Bool(m) => Value::Bool(m.transpose()),
+                v => Value::Num(v.to_matrix()?.transpose()),
+            },
+            Expr::Call(callee, args) => {
+                if let Expr::Ident(name) = &**callee {
+                    if let Some(v) = self.get_var(name).cloned() {
+                        if let Value::Func(f) = &v {
+                            let a = self.eval_args(args)?;
+                            return self.call_function(f, a, nargout);
+                        }
+                        return Ok(vec![self.index_value(&v, args)?]);
+                    }
+                    let a = self.eval_args(args)?;
+                    return self.call_named(name, a, nargout);
+                }
+                let v = self.eval_expr(callee)?;
+                if let Value::Func(f) = &v {
+                    let a = self.eval_args(args)?;
+                    return self.call_function(f, a, nargout);
+                }
+                self.index_value(&v, args)?
+            }
+            Expr::AnonFn(params, body) => {
+                let mut captured = HashMap::new();
+                collect_idents(body, &mut |n| {
+                    if !params.iter().any(|p| p == n) {
+                        if let Some(v) = self.get_var(n) {
+                            captured.insert(n.to_string(), v.clone());
+                        }
+                    }
+                });
+                Value::Func(Rc::new(Function::Anon { params: params.clone(), body: body.clone(), captured }))
+            }
+            Expr::FuncHandle(n) => Value::Func(Rc::new(Function::Named(n.clone()))),
+        }])
+    }
+
+    fn eval_args(&mut self, args: &[Expr]) -> Result<Vec<Value>> {
+        args.iter()
+            .map(|a| match a {
+                Expr::Colon => Ok(Value::Str(":".into())),
+                _ => self.eval_expr(a),
+            })
+            .collect()
+    }
+
+    fn build_matrix(&mut self, rows: &[Vec<Expr>]) -> Result<Value> {
+        let mut row_vals: Vec<Value> = Vec::new();
+        for row in rows {
+            let vals: Vec<Value> = row.iter().map(|e| self.eval_expr(e)).collect::<Result<_>>()?;
+            if !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Str(_))) {
+                row_vals.push(Value::Str(vals.iter().map(|v| v.as_str().unwrap()).collect()));
+                continue;
+            }
+            let all_bool = vals.iter().all(|v| matches!(v, Value::Bool(_)));
+            let mats: Vec<Matrix> =
+                vals.iter().map(|v| v.to_matrix()).collect::<Result<Vec<_>>>()?.into_iter().filter(|m| !m.is_empty()).collect();
+            let m = hcat(&mats)?;
+            row_vals.push(if all_bool && !vals.is_empty() { Value::Bool(m) } else { Value::Num(m) });
+        }
+        if row_vals.len() == 1 {
+            return Ok(row_vals.pop().unwrap());
+        }
+        if row_vals.iter().any(|v| matches!(v, Value::Str(_))) && row_vals.iter().all(|v| matches!(v, Value::Str(_))) {
+            return Err(Error::msg("Vertical concatenation of strings is not supported yet").hint("use separate variables or a single string with \"\\n\""));
+        }
+        let mats: Vec<Matrix> =
+            row_vals.iter().map(|v| v.to_matrix()).collect::<Result<Vec<_>>>()?.into_iter().filter(|m| !m.is_empty()).collect();
+        Ok(Value::Num(vcat(&mats)?))
+    }
+
+    // ---------------- calls ----------------
+
+    pub fn call_named(&mut self, name: &str, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+        if let Some(f) = self.functions.get(name).cloned() {
+            return self.call_user(&f, args, nargout);
+        }
+        if let Some(b) = self.builtins.get(name).cloned() {
+            return (b.f)(self, args, nargout).map_err(|e| {
+                if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } }
+            });
+        }
+        let mut err = Error::msg(format!("`{name}` is not defined"));
+        if let Some(s) = self.suggest(name) {
+            err = err.hint(format!("did you mean `{s}`?"));
+        }
+        Err(err)
+    }
+
+    /// Call any function value (used by builtins such as `ode45`).
+    pub fn call_function(&mut self, f: &Function, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+        match f {
+            Function::Named(n) => self.call_named(n, args, nargout),
+            Function::Anon { params, body, captured } => {
+                if args.len() > params.len() {
+                    return Err(Error::msg(format!("Too many arguments: expected {}, got {}", params.len(), args.len())));
+                }
+                let mut frame = captured.clone();
+                for (p, a) in params.iter().zip(args) {
+                    frame.insert(p.clone(), a);
+                }
+                self.push_frame(frame)?;
+                let r = self.eval_multi(body, nargout);
+                self.frames.pop();
+                self.depth -= 1;
+                r
+            }
+        }
+    }
+
+    fn push_frame(&mut self, frame: HashMap<String, Value>) -> Result<()> {
+        self.depth += 1;
+        if self.depth > 256 {
+            self.depth -= 1;
+            return Err(Error::msg("Maximum recursion depth (256) exceeded"));
+        }
+        self.frames.push(frame);
+        Ok(())
+    }
+
+    fn call_user(&mut self, f: &FuncDef, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+        if args.len() > f.params.len() {
+            return Err(Error::msg(format!(
+                "{}: too many arguments (expected at most {}, got {})",
+                f.name,
+                f.params.len(),
+                args.len()
+            )));
+        }
+        let mut frame = HashMap::new();
+        frame.insert("nargin".to_string(), Value::scalar(args.len() as f64));
+        frame.insert("nargout".to_string(), Value::scalar(nargout as f64));
+        for (p, a) in f.params.iter().zip(args) {
+            frame.insert(p.clone(), a);
+        }
+        self.push_frame(frame)?;
+        let r = self.exec_block(&f.body);
+        let frame = self.frames.pop().unwrap();
+        self.depth -= 1;
+        r.map_err(|e| Error { message: format!("in {}: {}", f.name, e.message), ..e })?;
+        let mut out = Vec::new();
+        for (i, o) in f.outputs.iter().enumerate() {
+            match frame.get(o) {
+                Some(v) => out.push(v.clone()),
+                None if i < nargout.max(1) && !(i == 0 && nargout == 0) => {
+                    return Err(Error::msg(format!("{}: output `{o}` was never assigned", f.name)))
+                }
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    fn suggest(&self, name: &str) -> Option<String> {
+        let mut best: Option<(usize, String)> = None;
+        let cands = self
+            .builtins
+            .keys()
+            .chain(self.functions.keys())
+            .chain(self.frames.last().unwrap().keys());
+        for c in cands {
+            let d = levenshtein(name, c);
+            // ties: prefer the shorter, then alphabetically first, name (deterministic)
+            if d <= 2 && d < name.len() && best.as_ref().is_none_or(|(bd, bn)| (d, c.len(), c) < (*bd, bn.len(), bn)) {
+                best = Some((d, c.clone()));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    // ---------------- indexing ----------------
+
+    fn resolve_index(&mut self, args: &[Expr], shape: (usize, usize)) -> Result<Vec<Idx>> {
+        let n = args.len();
+        let mut out = Vec::new();
+        for (k, a) in args.iter().enumerate() {
+            let extent = if n == 1 {
+                shape.0 * shape.1
+            } else if k == 0 {
+                shape.0
+            } else if k == 1 {
+                shape.1
+            } else {
+                1
+            };
+            if matches!(a, Expr::Colon) {
+                out.push(Idx::All);
+                continue;
+            }
+            self.end_ctx.push(extent);
+            let v = self.eval_expr(a);
+            self.end_ctx.pop();
+            let v = v?;
+            out.push(match &v {
+                Value::Bool(m) => Idx::List(
+                    m.data.iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(i, _)| i).collect(),
+                    (m.rows, m.cols),
+                ),
+                Value::Num(m) => {
+                    let mut idx = Vec::with_capacity(m.numel());
+                    for &x in &m.data {
+                        if x < 1.0 || x.fract() != 0.0 {
+                            return Err(Error::msg(format!("Index {} is invalid", crate::value::fmt_num(x)))
+                                .hint("indices start at 1 and must be whole numbers"));
+                        }
+                        idx.push(x as usize - 1);
+                    }
+                    Idx::List(idx, (m.rows, m.cols))
+                }
+                _ => return Err(Error::msg("Indices must be numbers or logical masks")),
+            });
+        }
+        Ok(out)
+    }
+
+    fn index_value(&mut self, v: &Value, args: &[Expr]) -> Result<Value> {
+        let (m, is_str, is_bool) = match v {
+            Value::Str(_) => (v.to_matrix()?, true, false),
+            Value::Bool(m) => (m.clone(), false, true),
+            Value::Num(m) => (m.clone(), false, false),
+            Value::Func(_) => unreachable!(),
+        };
+        let idx = self.resolve_index(args, (m.rows, m.cols))?;
+        let out = match idx.as_slice() {
+            [] => m.clone(),
+            [one] => {
+                let n = m.numel();
+                let (list, ishape) = match one {
+                    Idx::All => ((0..n).collect::<Vec<_>>(), (n, 1)),
+                    Idx::List(l, s) => (l.clone(), *s),
+                };
+                for &i in &list {
+                    if i >= n {
+                        return Err(Error::msg(format!("Index {} out of bounds; value has {n} elements", i + 1)));
+                    }
+                }
+                let data: Vec<f64> = list.iter().map(|&i| m.data[i]).collect();
+                let len = data.len();
+                if matches!(one, Idx::All) {
+                    Matrix::col_vec(data)
+                } else if m.rows == 1 && (ishape.0 == 1 || ishape.1 == 1) {
+                    Matrix::row_vec(data)
+                } else if m.cols == 1 && (ishape.0 == 1 || ishape.1 == 1) {
+                    Matrix::col_vec(data)
+                } else if ishape.0 * ishape.1 == len {
+                    Matrix::new(ishape.0, ishape.1, data)
+                } else {
+                    Matrix::col_vec(data)
+                }
+            }
+            [ri, ci] => {
+                let rows: Vec<usize> = match ri {
+                    Idx::All => (0..m.rows).collect(),
+                    Idx::List(l, _) => l.clone(),
+                };
+                let cols: Vec<usize> = match ci {
+                    Idx::All => (0..m.cols).collect(),
+                    Idx::List(l, _) => l.clone(),
+                };
+                if let Some(&r) = rows.iter().find(|&&r| r >= m.rows) {
+                    return Err(Error::msg(format!("Row index {} out of bounds; value has {} rows", r + 1, m.rows)));
+                }
+                if let Some(&c) = cols.iter().find(|&&c| c >= m.cols) {
+                    return Err(Error::msg(format!("Column index {} out of bounds; value has {} columns", c + 1, m.cols)));
+                }
+                let mut out = Matrix::zeros(rows.len(), cols.len());
+                for (j, &c) in cols.iter().enumerate() {
+                    for (i, &r) in rows.iter().enumerate() {
+                        out.set(i, j, m.get(r, c));
+                    }
+                }
+                out
+            }
+            _ => return Err(Error::msg("Only 1-D and 2-D indexing is supported")),
+        };
+        Ok(if is_str {
+            Value::Str(out.data.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect())
+        } else if is_bool {
+            Value::Bool(out)
+        } else {
+            Value::Num(out)
+        })
+    }
+
+    fn assign_index(&mut self, name: &str, args: &[Expr], rhs: Value) -> Result<()> {
+        let cur = self.get_var(name).cloned();
+        let was_str = matches!(cur, Some(Value::Str(_)));
+        let mut m = match &cur {
+            Some(v) => v.to_matrix()?,
+            None => Matrix::empty(),
+        };
+        let r = rhs.to_matrix()?;
+        let idx = self.resolve_index(args, (m.rows, m.cols))?;
+        let deleting = r.is_empty() && matches!(rhs, Value::Num(_));
+        match idx.as_slice() {
+            [one] => {
+                let list: Vec<usize> = match one {
+                    Idx::All => (0..m.numel()).collect(),
+                    Idx::List(l, _) => l.clone(),
+                };
+                if deleting {
+                    if !m.is_vector() && !m.is_empty() {
+                        return Err(Error::msg("Deleting elements with one index requires a vector"));
+                    }
+                    let keep: Vec<f64> =
+                        m.data.iter().enumerate().filter(|(i, _)| !list.contains(i)).map(|(_, &x)| x).collect();
+                    m = if m.cols == 1 && m.rows > 1 { Matrix::col_vec(keep) } else { Matrix::row_vec(keep) };
+                } else {
+                    check_rhs(&r, list.len())?;
+                    let need = list.iter().max().map_or(0, |&x| x + 1);
+                    if need > m.numel() {
+                        if m.is_empty() || m.rows == 1 {
+                            let mut d = m.data.clone();
+                            d.resize(need, 0.0);
+                            m = Matrix::row_vec(d);
+                        } else if m.cols == 1 {
+                            let mut d = m.data.clone();
+                            d.resize(need, 0.0);
+                            m = Matrix::col_vec(d);
+                        } else {
+                            return Err(Error::msg(format!(
+                                "Index {need} out of bounds for a {}×{} matrix",
+                                m.rows, m.cols
+                            ))
+                            .hint("use two indices, A(row, col), to grow a matrix"));
+                        }
+                    }
+                    for (k, &i) in list.iter().enumerate() {
+                        m.data[i] = if r.is_scalar() { r.data[0] } else { r.data[k] };
+                    }
+                }
+            }
+            [ri, ci] => {
+                if deleting {
+                    match (ri, ci) {
+                        (Idx::All, Idx::List(cols, _)) => {
+                            let keep: Vec<usize> = (0..m.cols).filter(|c| !cols.contains(c)).collect();
+                            let mut out = Matrix::zeros(m.rows, keep.len());
+                            for (j, &c) in keep.iter().enumerate() {
+                                for r0 in 0..m.rows {
+                                    out.set(r0, j, m.get(r0, c));
+                                }
+                            }
+                            m = out;
+                        }
+                        (Idx::List(rows, _), Idx::All) => {
+                            m = m.transpose();
+                            let keep: Vec<usize> = (0..m.cols).filter(|c| !rows.contains(c)).collect();
+                            let mut out = Matrix::zeros(m.rows, keep.len());
+                            for (j, &c) in keep.iter().enumerate() {
+                                for r0 in 0..m.rows {
+                                    out.set(r0, j, m.get(r0, c));
+                                }
+                            }
+                            m = out.transpose();
+                        }
+                        _ => return Err(Error::msg("Deletion needs `:` in one of the two indices, e.g. A(2, :) = []")),
+                    }
+                } else {
+                    let rows: Vec<usize> = match ri {
+                        Idx::All => (0..m.rows.max(if m.is_empty() { r.rows } else { 0 })).collect(),
+                        Idx::List(l, _) => l.clone(),
+                    };
+                    let cols: Vec<usize> = match ci {
+                        Idx::All => (0..m.cols.max(if m.is_empty() { r.cols } else { 0 })).collect(),
+                        Idx::List(l, _) => l.clone(),
+                    };
+                    check_rhs(&r, rows.len() * cols.len())?;
+                    let nr = m.rows.max(rows.iter().max().map_or(0, |x| x + 1));
+                    let nc = m.cols.max(cols.iter().max().map_or(0, |x| x + 1));
+                    if nr != m.rows || nc != m.cols {
+                        let mut g = Matrix::zeros(nr, nc);
+                        for c in 0..m.cols {
+                            for r0 in 0..m.rows {
+                                g.set(r0, c, m.get(r0, c));
+                            }
+                        }
+                        m = g;
+                    }
+                    let mut k = 0;
+                    for &c in &cols {
+                        for &r0 in &rows {
+                            m.set(r0, c, if r.is_scalar() { r.data[0] } else { r.data[k] });
+                            k += 1;
+                        }
+                    }
+                }
+            }
+            _ => return Err(Error::msg("Only 1-D and 2-D indexed assignment is supported")),
+        }
+        let v = if was_str && matches!(rhs, Value::Str(_)) {
+            Value::Str(m.data.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect())
+        } else {
+            Value::Num(m)
+        };
+        self.set_var(name, v);
+        Ok(())
+    }
+}
+
+fn check_rhs(r: &Matrix, n: usize) -> Result<()> {
+    if r.is_scalar() || r.numel() == n {
+        Ok(())
+    } else {
+        Err(Error::msg(format!(
+            "Cannot assign {} values to {n} positions",
+            r.numel()
+        )))
+    }
+}
+
+pub fn make_range(a: f64, s: f64, b: f64) -> Result<Matrix> {
+    if s == 0.0 || (s > 0.0 && a > b) || (s < 0.0 && a < b) {
+        return Ok(Matrix::zeros(1, 0));
+    }
+    let n = ((b - a) / s + 1e-10).floor() as usize + 1;
+    if n > 100_000_000 {
+        return Err(Error::msg("Range is too large"));
+    }
+    Ok(Matrix::row_vec((0..n).map(|i| a + s * i as f64).collect()))
+}
+
+pub fn hcat(ms: &[Matrix]) -> Result<Matrix> {
+    if ms.is_empty() {
+        return Ok(Matrix::empty());
+    }
+    let rows = ms[0].rows;
+    if let Some(bad) = ms.iter().find(|m| m.rows != rows) {
+        return Err(Error::msg(format!(
+            "Horizontal concatenation: row counts differ ({} vs {})",
+            rows, bad.rows
+        )));
+    }
+    let mut data = Vec::new();
+    let mut cols = 0;
+    for m in ms {
+        data.extend_from_slice(&m.data);
+        cols += m.cols;
+    }
+    Ok(Matrix::new(rows, cols, data))
+}
+
+pub fn vcat(ms: &[Matrix]) -> Result<Matrix> {
+    let t: Vec<Matrix> = ms.iter().map(|m| m.transpose()).collect();
+    hcat(&t)
+        .map_err(|_| Error::msg("Vertical concatenation: column counts differ").hint("each row of a matrix must have the same number of elements"))
+        .map(|m| m.transpose())
+}
+
+pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
+    if let (BinOp::Add, Value::Str(x), Value::Str(y)) = (op, a, b) {
+        return Ok(Value::Str(format!("{x}{y}")));
+    }
+    let x = a.to_matrix()?;
+    let y = b.to_matrix()?;
+    let bool_op = |f: fn(f64, f64) -> bool, name: &str| -> Result<Value> {
+        Ok(Value::Bool(x.zip(&y, name, |p, q| f(p, q) as u8 as f64)?))
+    };
+    Ok(match op {
+        BinOp::Add => Value::Num(x.zip(&y, "+", |p, q| p + q)?),
+        BinOp::Sub => Value::Num(x.zip(&y, "-", |p, q| p - q)?),
+        BinOp::ElMul => Value::Num(x.zip(&y, ".*", |p, q| p * q)?),
+        BinOp::ElDiv => Value::Num(x.zip(&y, "./", |p, q| p / q)?),
+        BinOp::ElLDiv => Value::Num(x.zip(&y, ".\\", |p, q| q / p)?),
+        BinOp::ElPow => Value::Num(x.zip(&y, ".^", f64::powf)?),
+        BinOp::MatMul => Value::Num(x.matmul(&y)?),
+        BinOp::MatDiv => {
+            if y.is_scalar() {
+                Value::Num(x.map(|p| p / y.data[0]))
+            } else {
+                // A / B = (B' \ A')'
+                Value::Num(y.transpose().solve(&x.transpose())?.transpose())
+            }
+        }
+        BinOp::MatLDiv => {
+            if x.is_scalar() {
+                Value::Num(y.map(|q| q / x.data[0]))
+            } else {
+                Value::Num(x.solve(&y)?)
+            }
+        }
+        BinOp::MatPow => {
+            if x.is_scalar() && y.is_scalar() {
+                Value::scalar(x.data[0].powf(y.data[0]))
+            } else if let Some(p) = y.as_scalar().filter(|p| p.fract() == 0.0) {
+                Value::Num(x.powi(p as i64)?)
+            } else {
+                return Err(Error::msg("`^` needs a square matrix and an integer exponent").hint("use `.^` for element-wise power"));
+            }
+        }
+        BinOp::Eq => bool_op(|p, q| p == q, "==")?,
+        BinOp::Ne => bool_op(|p, q| p != q, "~=")?,
+        BinOp::Lt => bool_op(|p, q| p < q, "<")?,
+        BinOp::Le => bool_op(|p, q| p <= q, "<=")?,
+        BinOp::Gt => bool_op(|p, q| p > q, ">")?,
+        BinOp::Ge => bool_op(|p, q| p >= q, ">=")?,
+        BinOp::And => bool_op(|p, q| p != 0.0 && q != 0.0, "&")?,
+        BinOp::Or => bool_op(|p, q| p != 0.0 || q != 0.0, "|")?,
+        BinOp::AndAnd | BinOp::OrOr => unreachable!(),
+    })
+}
+
+fn collect_idents(e: &Expr, f: &mut dyn FnMut(&str)) {
+    match e {
+        Expr::Ident(n) => f(n),
+        Expr::Matrix(rows) => rows.iter().flatten().for_each(|x| collect_idents(x, f)),
+        Expr::Range(a, s, b) => {
+            collect_idents(a, f);
+            if let Some(s) = s {
+                collect_idents(s, f);
+            }
+            collect_idents(b, f);
+        }
+        Expr::Binary(_, a, b) => {
+            collect_idents(a, f);
+            collect_idents(b, f);
+        }
+        Expr::Unary(_, a) | Expr::Transpose(a) => collect_idents(a, f),
+        Expr::Call(c, args) => {
+            collect_idents(c, f);
+            args.iter().for_each(|x| collect_idents(x, f));
+        }
+        Expr::AnonFn(_, body) => collect_idents(body, f),
+        _ => {}
+    }
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            let cost = (a[i - 1] != b[j - 1]) as usize;
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}

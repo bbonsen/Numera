@@ -1,0 +1,25 @@
+{
+  "name": "motor_speed",
+  "dt": 0.001,
+  "t_end": 3.0,
+  "solver": "rk4",
+  "blocks": [
+    { "id": "setpoint", "type": "step", "time": 0.2, "after": 100.0 },
+    { "id": "speed_meas", "type": "inport", "value": 0.0 },
+    { "id": "error", "type": "sum", "signs": "+-" },
+    { "id": "controller", "type": "pid", "kp": 0.08, "ki": 0.6, "kd": 0.0 },
+    { "id": "limiter", "type": "saturation", "lower": -12.0, "upper": 12.0 },
+    { "id": "motor", "type": "transfer_fn", "num": [25.0], "den": [0.1, 1.0] },
+    { "id": "voltage", "type": "outport" },
+    { "id": "speed", "type": "scope" }
+  ],
+  "connections": [
+    ["setpoint", "error:1"],
+    ["motor", "error:2"],
+    ["error", "controller"],
+    ["controller", "limiter"],
+    ["limiter", "motor"],
+    ["limiter", "voltage"],
+    ["motor", "speed"]
+  ]
+}

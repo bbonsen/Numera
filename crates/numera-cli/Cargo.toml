@@ -1,0 +1,18 @@
+[package]
+name = "numera-cli"
+description = "The `numera` command: REPL, script runner, notebooks, simulation, codegen and MCP server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "numera"
+path = "src/main.rs"
+
+[dependencies]
+numera-core.workspace = true
+numera-sim.workspace = true
+numera-mcp.workspace = true
+numera-kernel.workspace = true
+serde_json.workspace = true
+rustyline = "15"

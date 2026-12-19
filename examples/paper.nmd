@@ -1,0 +1,40 @@
+# Speed control of a DC motor
+
+*A short example of a Numera notebook: text, math and code in one file.*
+
+## Model
+
+The motor is modelled as a first-order system from voltage to speed,
+
+$$
+G(s) = \frac{K}{\tau s + 1}, \qquad K = 25\ \text{rpm/V},\quad \tau = 0.1\ \text{s}.
+$$
+
+```numera
+K = 25; tau = 0.1;
+fprintf("DC gain: %g rpm/V, bandwidth: %.1f rad/s\n", K, 1/tau);
+```
+
+## Open-loop step response
+
+The analytic step response is $y(t) = K\,(1 - e^{-t/\tau})$.
+
+```numera
+t = linspace(0, 0.6, 200);
+y = K * (1 - exp(-t / tau));
+plot(t, y, "title", "Open-loop step (1 V)", "xlabel", "time [s]", "ylabel", "speed [rpm]")
+```
+
+## Closed loop with a PI controller
+
+The block diagram in `motor_speed.nmodel.json` closes the loop with a PI controller and a
+±12 V voltage limit. We simulate it from the notebook:
+
+```numera
+[t, Y, names] = simulate("motor_speed.nmodel.json");
+disp(names)
+plot(t, Y(:, 1), "title", "Closed-loop speed", "xlabel", "time [s]", "ylabel", "speed [rpm]")
+fprintf("final speed: %.2f rpm\n", Y(end, 1));
+```
+
+The same model generates firmware with `numera codegen motor_speed.nmodel.json`.

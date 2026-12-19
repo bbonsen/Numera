@@ -1,0 +1,130 @@
+# Numera
+
+**Open-source math in Rust: a MATLAB/Octave-style matrix language, notebooks for writing
+papers, block-diagram simulation, and C code generation for microcontrollers — with a CLI
+and an MCP server for AI agents.**
+
+> Early stage. This repository has a working foundation; see [ARCHITECTURE.md](ARCHITECTURE.md)
+> for the full design and roadmap (desktop app, symbolic math, big data, more plots, more targets).
+
+## What works today
+
+| Area | Status |
+|---|---|
+| Language | Matrices, ranges, `A\b`, `'`, `.*`, `end`, logical masks, `if/for/while`, functions with multiple outputs, anonymous functions `@(x) ...`, ~100 builtins (`help()` lists them) |
+| Friendly errors | Line numbers and hints: *"did you mean element-wise `.*`?"*, *"did you mean `sin`?"* |
+| ODEs | `ode45` (adaptive Dormand–Prince) |
+| Plots | `plot`, `scatter`, `bar`, `stairs` → SVG |
+| Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
+| Simulation | Block diagrams in JSON: step, sine, ramp, constant, inport, gain, sum, product, saturation, integrator, transfer function, state space, PID, scope, outport; Euler/RK4; clear algebraic-loop errors |
+| Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs), verified against the simulator |
+| Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
+| Desktop app | Tauri app with notebook, console, variables and function help; same UI in the browser via `numera web` |
+
+## Build
+
+Needs Rust (stable) — install from <https://rustup.rs>. Works on Windows, macOS and Linux.
+
+```bash
+cargo build --release
+```
+
+The command-line binary is `target/release/numera`.
+
+### Desktop app
+
+The desktop app is a [Tauri 2](https://tauri.app) shell around the same kernel. It also needs
+Node.js (for the Tauri CLI and the offline copy of KaTeX); on Linux, install Tauri's
+[WebView prerequisites](https://tauri.app/start/prerequisites/) first.
+
+```bash
+npm install
+npm run dev      # run the app in development mode
+npm run build    # build an installer: .dmg/.app (macOS), .msi/.exe (Windows), .deb/.rpm/.AppImage (Linux)
+```
+
+The app has:
+
+- **Notebook** — code cells and text cells (Markdown with LaTeX math, rendered by KaTeX).
+  `Shift+Enter` runs a cell and moves on; double-click text to edit it; hover a cell to move,
+  delete, or switch it between code and text.
+- **Console** — a command line under the notebook that shares the same variables.
+- **Variables** panel and a searchable **Functions** panel with help for every function.
+- **Open / Save** `.nmd` notebooks (the same format the CLI uses), **Export HTML** with all
+  results and plots, **Run all**, **Restart**. Relative paths in a notebook resolve from its folder.
+
+No desktop install? `numera web` serves the same interface to your browser on
+`127.0.0.1` (with a one-time token in the printed URL).
+
+## Quick start
+
+```bash
+numera                                   # interactive console
+numera run examples/intro.nm             # run a script
+numera -e "A = [2 1; 1 3]; eig(A)"       # one-liner
+```
+
+```
+>> A = [4 -2; 1 1];
+>> x = A \ [2; 3]
+x =
+
+   1.3333
+   1.6667
+
+>> [1 2 3] * [4 5 6]
+error: Inner matrix dimensions must agree: 1×3 * 1×3 (line 1)
+  hint: did you mean element-wise `.*`?
+```
+
+### Notebooks
+
+```bash
+cd examples
+numera notebook run paper.nmd            # writes paper.out.md + paper_files/*.svg
+```
+
+### Simulation and firmware
+
+```bash
+cd examples
+numera sim motor_speed.nmodel.json --plot speed.svg --csv speed.csv
+numera codegen motor_speed.nmodel.json -o firmware
+cc -std=c99 -O2 -o firmware/test firmware/main.c firmware/motor_speed.c -lm && ./firmware/test
+```
+
+On a microcontroller: call `motor_speed_init()` once, then from a timer interrupt every
+`MOTOR_SPEED_DT` seconds write `motor_speed_U.speed_meas`, call `motor_speed_step()`, and read
+`motor_speed_Y.voltage`.
+
+From the language: `[t, y, names] = simulate("motor_speed.nmodel.json")`.
+
+### Use from Claude or other agents (MCP)
+
+Add to your MCP client configuration (Claude Desktop, Claude Code, …):
+
+```json
+{ "mcpServers": { "numera": { "command": "/path/to/numera", "args": ["mcp"] } } }
+```
+
+## Workspace
+
+```
+crates/numera-core   language: lexer, parser, interpreter, matrices, builtins, SVG plots
+crates/numera-sim    block-diagram models, simulator, C code generator
+crates/numera-mcp    MCP server
+crates/numera-kernel JSON command API shared by the desktop app and browser mode
+crates/numera-cli    the `numera` binary (REPL, scripts, notebooks, sim, codegen, web, mcp)
+crates/numera-app    the desktop app (Tauri)
+ui/                  the app's interface (plain HTML/CSS/JS, no build step)
+examples/            intro.nm, paper.nmd, motor_speed.nmodel.json
+```
+
+```bash
+cargo test        # 27 tests, including compiling the generated C and comparing it to the simulator
+```
+
+## License
+
+Intended: MIT OR Apache-2.0 (add `LICENSE-MIT` and `LICENSE-APACHE` before publishing).
+Code generated by Numera belongs to you.

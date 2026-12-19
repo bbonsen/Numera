@@ -1,0 +1,280 @@
+# Numera — architecture and roadmap
+
+> Project name: Numera. Scripts use `.nm`, notebooks `.nmd`, models `.nmodel.json`.
+
+Numera is an open-source, cross-platform (Windows, macOS, Linux) environment for numerical and
+symbolic math, written in Rust. It combines:
+
+1. **A matrix language** close to MATLAB/Octave m-script, but friendlier.
+2. **Notebooks** that mix prose, LaTeX math, code, results and plots, and export to papers.
+3. **Symbolic math** (simplify, differentiate, integrate, solve, Laplace/Z transforms).
+4. **A large plotting library** (2-D, 3-D, statistical, control-specific plots).
+5. **Big-data analysis** (columnar tables, lazy queries, out-of-core files).
+6. **A block-diagram simulator** (Simulink/Xcos-like) with ODE solvers.
+7. **Model-based design**: generate complete C (later Rust) firmware for microcontrollers.
+8. **A CLI and an MCP server**, so agents can use everything above.
+
+---
+
+## 1. Guiding principles
+
+| Principle | What it means in practice |
+|---|---|
+| One kernel, many faces | GUI, CLI, notebooks and MCP all talk to the same `numera-core` interpreter. No feature lives only in the GUI. |
+| Plain-text files | Scripts (`.nm`), notebooks (`.nmd`, Markdown) and models (`.nmodel.json`) are diffable and git-friendly. |
+| Friendlier than MATLAB | Clear error messages with the line and a hint; `help foo` everywhere; sensible defaults; no license manager; one installer. |
+| M-script familiarity | 1-based indexing, `[1 2; 3 4]`, `A'`, `.*`, `end`, `;` to suppress output — so existing users and `.m` files carry over. |
+| Pure Rust where possible | Easy cross-compilation, single static binary for the CLI, no Fortran toolchain required. |
+| Deterministic codegen | The C generated from a model is readable, static-memory, MISRA-friendly and reproducible bit-for-bit. |
+
+---
+
+## 2. Workspace layout
+
+```
+numera/
+├── crates/
+│   ├── numera-core/      language: lexer, parser, interpreter, values, builtins   [MVP done]
+│   ├── numera-plot/      plot spec + SVG/PNG/PDF renderers                          [MVP: SVG line plots in core]
+│   ├── (notebook)        .nmd notebook format, execution, export                    [MVP: numera-core::notebook]
+│   ├── numera-sim/       block diagrams, ODE solvers, C code generation             [MVP done]
+│   ├── numera-mcp/       MCP server (JSON-RPC over stdio)                            [MVP done]
+│   ├── numera-kernel/    JSON command API for the app and browser mode               [MVP done]
+│   ├── numera-cli/       `numera` binary: repl, run, notebook, sim, codegen, mcp     [MVP done]
+│   ├── numera-sym/       computer algebra system                                     [planned]
+│   ├── numera-data/      tables, CSV/Parquet/HDF5/MAT IO, lazy queries               [planned]
+│   └── numera-app/       desktop GUI (Tauri 2; UI in /ui)                            [MVP done]
+```
+
+### Dependency direction
+
+```
+numera-app ─┐
+numera-cli ─┼─► numera-mcp ─► numera-core ◄─ numera-sim
+            │                     ▲   ▲
+            └─► numera-notebook ──┘   └── numera-sym, numera-data, numera-plot
+```
+
+`numera-core` never depends on GUI code. Everything else plugs in by registering builtins
+(`interp.register("simulate", ...)`).
+
+---
+
+## 3. The language
+
+### 3.1 Compatibility target
+Run the common subset of Octave/MATLAB scripts unchanged: numeric matrices, strings,
+logical indexing, `if/for/while/switch/try`, functions in files, anonymous functions
+(`@(x) x.^2`), structs and cell arrays. Toolbox-specific functions are re-implemented in
+Numera's standard library rather than emulated.
+
+### 3.2 Friendlier additions (opt-in, never breaking m-compatibility)
+- `x = 3 m/s` — optional **physical units** checked at runtime.
+- `print "x = {x:.3f}"` — string interpolation instead of `fprintf` puzzles.
+- `A |> sum |> sqrt` — pipelines for data work.
+- Error messages show the source line, a caret, and a suggestion
+  (e.g. *"Inner dimensions differ: 3×2 * 3×2. Did you mean `.*`?"*).
+
+### 3.3 Implementation
+- Hand-written lexer and Pratt/precedence-climbing parser → AST (MVP).
+- Tree-walking interpreter first; later compile AST → register bytecode for speed, and
+  vectorised builtins carry the heavy lifting anyway.
+- **Linear algebra:** MVP uses a small built-in dense matrix. Production: swap in
+  [`faer`](https://github.com/sarah-quinones/faer-rs) (pure Rust, BLAS-class speed: LU, QR,
+  SVD, eigen, Cholesky) behind the same `Matrix` API. Sparse matrices via `faer::sparse`.
+- Complex numbers, integer types, and `single` arrive after the core types are stable.
+
+---
+
+## 4. Notebooks and papers
+
+**Format (`.nmd`)**: Markdown with fenced ```` ```numera ```` cells. Outputs are written back into
+the file below each cell inside marked blocks, so the file stays human-readable and
+diffable — unlike Jupyter's JSON.
+
+````markdown
+# Step response of a mass-spring-damper
+
+The transfer function is $G(s) = \frac{1}{ms^2 + cs + k}$.
+
+```numera
+m = 1; c = 0.4; k = 2;
+t = linspace(0, 20, 400);
+plot(t, exp(-0.2*t).*cos(1.4*t))
+```
+````
+
+- **Execution:** cells run top-to-bottom in one kernel; the GUI can re-run a single cell.
+- **Export:** HTML, Markdown, and PDF via [Typst](https://typst.app) (a Rust typesetting
+  engine — no LaTeX install needed). LaTeX export for journals that require it.
+- **Math rendering:** KaTeX in the GUI; Typst math for PDF.
+- **Citations:** BibTeX/CSL through Typst's bibliography support.
+
+MVP: `numera notebook run paper.nmd` executes cells and writes `paper.out.md` with results
+and SVG plots embedded.
+
+---
+
+## 5. Symbolic math (`numera-sym`)
+
+Own CAS in Rust (open-source-compatible; avoid non-OSS engines):
+
+- Expression DAG with hash-consing; canonical forms for sums/products.
+- `syms x y`, `diff`, `int` (rule-based + Risch subset), `limit`, `series`, `simplify`,
+  `expand`, `factor` (polynomials over ℚ), `solve` (polynomial + linear systems),
+  `laplace`/`ilaplace`, `ztrans`, `subs`, `matlabFunction`-style lambdify to numeric.
+- `latex(expr)` so notebook output renders as typeset math.
+- Symbolic matrices for control derivations (e.g. `det(s*eye(n) - A)`).
+
+Phase 1 is polynomials, rational functions and differentiation — enough for control design.
+
+---
+
+## 6. Plotting (`numera-plot`)
+
+One **plot specification** (serialisable, Vega-Lite-like) is produced by builtins such as
+`plot`, `scatter`, `bar`, `hist`, `surf`, `contour`, `bode`, `nyquist`, `rlocus`, `pzmap`,
+`heatmap`, `boxplot`, `violin`, `polar`, `quiver`, `stem`, `stairs`, `errorbar`, `pie`.
+
+- Interactive rendering in the GUI (pan, zoom, data cursor, WebGL for 10⁶+ points with
+  min/max decimation).
+- Static rendering in Rust (SVG, PNG via `tiny-skia`, PDF) for notebooks and the CLI —
+  identical look in both.
+- 3-D: `wgpu` renderer.
+
+MVP: `plot(x, y)` writes an SVG line plot.
+
+---
+
+## 7. Big data (`numera-data`)
+
+- Table type backed by Apache Arrow; queries via [Polars](https://pola.rs) (lazy, multi-threaded,
+  out-of-core streaming).
+- Readers: CSV, Parquet, Arrow IPC, HDF5, MATLAB `.mat` (v5/v7.3), Excel.
+- `T = readtable("data.parquet"); T |> where(T.speed > 3) |> groupby("id") |> mean`.
+- Memory-mapped numeric arrays for files larger than RAM.
+
+---
+
+## 8. Block-diagram simulation (`numera-sim`)
+
+### 8.1 Model
+- A model is a graph of **blocks** with typed **ports** and **connections**, plus subsystems,
+  stored as `.nmodel.json`.
+- Block library: sources (Constant, Step, Ramp, Sine, Pulse, FromData), math (Gain, Sum,
+  Product, Function), continuous (Integrator, TransferFn, StateSpace, PID, Delay),
+  discrete (UnitDelay, ZOH, DiscreteTF, DiscretePID), nonlinear (Saturation, DeadZone,
+  RateLimiter, Relay, Lookup1D/2D), logic and state machines, sinks (Scope, ToWorkspace),
+  and **user blocks written in Numera script**.
+
+### 8.2 Compilation and solving
+1. Flatten subsystems, resolve ports, check types and sample times.
+2. Sort blocks by direct feedthrough (topological order); report algebraic loops clearly.
+3. Gather continuous states into one vector `x`; build `ẋ = f(t, x, u)`.
+4. Solvers: Euler, RK4 (fixed step, also used for codegen), Dormand–Prince 4(5) adaptive,
+   and stiff solvers (BDF / Rosenbrock — e.g. via the `diffsol` crate). Zero-crossing
+   detection for discontinuities; multi-rate discrete scheduling.
+
+MVP: Constant, Step, Sine, Gain, Sum, Integrator, StateSpace, TransferFn, PID, Saturation,
+Scope; Euler and RK4.
+
+### 8.3 Editor (GUI)
+Canvas with drag-and-drop library, auto-routing wires, live parameter edits, scope windows
+that update while simulating, and "parameter = workspace variable" binding.
+
+---
+
+## 9. Code generation / model-based design
+
+Goal: from a model, emit a **complete firmware project** for a microcontroller.
+
+```
+model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step function, static state)
+                                            └──► target layer: main.c, HAL glue, timer ISR, build files
+```
+
+- Continuous blocks are discretised with the chosen fixed-step method (Euler/RK4/Tustin).
+- Generated code: no `malloc`, no recursion, fixed-size arrays, `float` or fixed-point
+  (Q15/Q31) per signal, deterministic order, readable names, traceability comments back
+  to block names.
+- **Target support packages** map I/O blocks (ADC, PWM, GPIO, CAN, UART) to vendor HALs:
+  start with STM32 (CubeHAL/LL), RP2040/RP2350, ESP32 (ESP-IDF), and a generic
+  "bare `step()` function" target. Each package emits `main.c` with a timer-driven
+  `model_step()` and a CMake/PlatformIO project.
+- Verification: **software-in-the-loop** — compile the generated C on the host, run it
+  against the simulator, and compare outputs automatically (back-to-back testing).
+- Later emitters: Rust `no_std` (embedded-hal), and Python/Julia for portability.
+
+MVP: `numera codegen model.json` emits `<name>.c`/`<name>.h` with `<name>_init()` and a fixed-step
+`<name>_step()` (Euler or RK4, as the model specifies) for the MVP block set, plus a host `main.c`
+test harness. A software-in-the-loop test compiles the C and checks it against the simulator (≤ 1e-9).
+
+---
+
+## 10. Interfaces
+
+### 10.1 CLI (`numera`)
+```
+numera                         # interactive REPL
+numera run script.nm           # run a script
+numera -e "inv([2 1; 1 3])"    # evaluate one expression
+numera notebook run paper.nmd  # execute a notebook, write paper.out.md
+numera sim model.json          # simulate, print/CSV the scope signals
+numera codegen model.json -o out/
+numera mcp                     # start the MCP server on stdio
+```
+
+### 10.2 MCP server
+JSON-RPC 2.0 over stdio, protocol `2025-06-18`. Tools:
+
+| Tool | Purpose |
+|---|---|
+| `eval` | Run Numera code in a persistent session; returns printed output. |
+| `get_variable` | Return a variable's value as JSON. |
+| `list_variables` | Workspace listing with sizes. |
+| `simulate` | Simulate a model (JSON) and return signals. |
+| `codegen` | Generate C from a model; return the files. |
+| *(planned)* `run_notebook`, `plot`, `symbolic` | |
+
+Claude Desktop / Claude Code configuration:
+```json
+{ "mcpServers": { "numera": { "command": "numera", "args": ["mcp"] } } }
+```
+
+### 10.3 Desktop app (`numera-app`)
+**Recommendation: [Tauri 2](https://tauri.app)** — Rust backend running the kernel,
+web frontend for the UI. Reasons: notebooks need rich text, KaTeX math, CodeMirror editing
+and HTML export, which the web stack does best; Tauri produces small native installers for
+Windows (MSI), macOS (DMG, notarised) and Linux (AppImage/deb/rpm).
+Alternative considered: `egui` — simpler and pure Rust, but weak for rich text/math notebooks.
+
+Layout ("simpler than MATLAB"): one window with a left sidebar (Files · Variables · Blocks),
+a central tab area (notebook / script / model), and a bottom console. A command palette
+(Ctrl/Cmd-K) replaces deep menus.
+
+---
+
+## 11. Roadmap
+
+| Phase | Deliverable |
+|---|---|
+| **0 — Foundations (this commit)** | Workspace, language MVP, REPL, script runner, Markdown notebook runner, SVG plots, MCP server, block simulator (RK4), C codegen MVP. |
+| **1 — Language** | `faer` backend, complex numbers, structs/cells, anonymous functions, `switch`/`try`, function files on a path, `help` system, error messages with carets, test suite against Octave outputs. |
+| **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, function help, HTML export, browser mode. Next: CodeMirror editor, interrupting long runs, file browser, PDF export, installers in CI for all three OSes. |
+| **3 — Plots & data** | `numera-plot` with 25+ plot types; `numera-data` with Polars tables and file readers. |
+| **4 — Symbolic** | `numera-sym` phase 1; LaTeX output in notebooks; PDF export via Typst. |
+| **5 — Control toolbox** | `tf`, `ss`, `zpk`, `c2d`, `bode`, `nyquist`, `rlocus`, `step`, `lqr`, `place`, `margin`. |
+| **6 — Simulator** | Graphical editor, subsystems, adaptive & stiff solvers, zero crossings, discrete multirate. |
+| **7 — Firmware** | Target packages (STM32, RP2040, ESP32), fixed-point, SIL back-to-back tests, HIL hooks. |
+
+---
+
+## 12. Project hygiene
+
+- **License:** Apache-2.0 OR MIT (Rust norm, friendly to companies shipping generated firmware;
+  state explicitly that generated code belongs to the user).
+- **CI:** GitHub Actions matrix (windows-latest, macos-latest, ubuntu-latest); `cargo test`,
+  `clippy -D warnings`, `fmt --check`; release builds with `cargo-dist` + Tauri bundler.
+- **Testing:** unit tests per crate; golden tests comparing script outputs with checked-in
+  expectations; SIL tests compiling generated C with the host compiler.
+- **Docs:** mdBook site; every builtin has `help` text that is also the doc page.

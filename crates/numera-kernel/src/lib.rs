@@ -1,0 +1,275 @@
+//! # numera-kernel
+//!
+//! One JSON command API over a Numera session. The desktop app (Tauri) and the
+//! browser mode (`numera web`) both call [`Kernel::handle`], so they behave the same.
+
+use numera_core::notebook::{parse_cells, serialize_cells, Cell};
+use numera_core::value::{fmt_num, Value};
+use numera_core::Interpreter;
+use pulldown_cmark::{html, Event, Options, Parser};
+use serde_json::{json, Value as Json};
+
+pub struct Kernel {
+    interp: Interpreter,
+}
+
+impl Default for Kernel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn new_interp() -> Interpreter {
+    let mut it = Interpreter::new();
+    numera_sim::register(&mut it);
+    it
+}
+
+fn str_arg<'a>(args: &'a Json, key: &str) -> Result<&'a str, String> {
+    args.get(key).and_then(Json::as_str).ok_or_else(|| format!("missing `{key}`"))
+}
+
+/// Short human-readable preview of a value for the variables panel.
+pub fn preview(v: &Value) -> String {
+    match v {
+        Value::Str(s) => {
+            let s: String = s.chars().take(40).collect();
+            format!("\"{s}\"")
+        }
+        Value::Func(f) => f.describe(),
+        Value::Num(m) | Value::Bool(m) => {
+            if m.is_empty() {
+                "[]".into()
+            } else if m.is_scalar() {
+                fmt_num(m.data[0])
+            } else if m.numel() <= 6 {
+                let rows: Vec<String> =
+                    (0..m.rows).map(|r| (0..m.cols).map(|c| fmt_num(m.get(r, c))).collect::<Vec<_>>().join(" ")).collect();
+                format!("[{}]", rows.join("; "))
+            } else {
+                let (mn, mx) = m.data.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+                format!("min {} · max {}", fmt_num(mn), fmt_num(mx))
+            }
+        }
+    }
+}
+
+/// Markdown → HTML. Math is emitted as `<span class="math math-inline|math-display">`
+/// for KaTeX to typeset. Raw HTML in the source is shown as text, never executed.
+pub fn render_markdown(md: &str) -> String {
+    let opts = Options::ENABLE_MATH | Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_TASKLISTS;
+    let events = Parser::new_ext(md, opts).map(|e| match e {
+        Event::Html(t) | Event::InlineHtml(t) => Event::Text(t),
+        e => e,
+    });
+    let mut out = String::new();
+    html::push_html(&mut out, events);
+    out
+}
+
+fn absolute(path: &str) -> String {
+    std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string())
+}
+
+/// Like MATLAB's current folder: relative paths in a notebook resolve from its own folder.
+fn enter_folder_of(path: &str) {
+    if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = std::env::set_current_dir(dir);
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn cells_from_json(v: &Json) -> Result<Vec<Cell>, String> {
+    let arr = v.as_array().ok_or("`cells` must be an array")?;
+    arr.iter()
+        .map(|c| {
+            let src = c.get("source").and_then(Json::as_str).unwrap_or("").to_string();
+            match c.get("kind").and_then(Json::as_str) {
+                Some("code") => Ok(Cell::Code(src)),
+                Some("markdown") => Ok(Cell::Markdown(src)),
+                k => Err(format!("unknown cell kind {k:?}")),
+            }
+        })
+        .collect()
+}
+
+fn cells_to_json(cells: &[Cell]) -> Json {
+    Json::Array(
+        cells
+            .iter()
+            .map(|c| match c {
+                Cell::Code(s) => json!({ "kind": "code", "source": s }),
+                Cell::Markdown(s) => json!({ "kind": "markdown", "source": s }),
+            })
+            .collect(),
+    )
+}
+
+/// A standalone HTML document of a notebook, including outputs and figures.
+pub fn export_html(title: &str, cells: &[Json]) -> String {
+    let mut body = String::new();
+    for c in cells {
+        let src = c.get("source").and_then(Json::as_str).unwrap_or("");
+        match c.get("kind").and_then(Json::as_str) {
+            Some("markdown") => body.push_str(&format!("<section class=\"md\">{}</section>\n", render_markdown(src))),
+            Some("code") => {
+                body.push_str(&format!("<pre class=\"code\"><code>{}</code></pre>\n", esc(src)));
+                if let Some(o) = c.get("output").and_then(Json::as_str).filter(|o| !o.trim().is_empty()) {
+                    body.push_str(&format!("<pre class=\"out\">{}</pre>\n", esc(o.trim_end())));
+                }
+                if let Some(e) = c.get("error").and_then(Json::as_str).filter(|e| !e.is_empty()) {
+                    body.push_str(&format!("<pre class=\"out err\">{}</pre>\n", esc(e)));
+                }
+                for f in c.get("figures").and_then(Json::as_array).into_iter().flatten() {
+                    // figures come from Numera's own SVG renderer (text is escaped there)
+                    if let Some(svg) = f.as_str().filter(|s| s.starts_with("<svg")) {
+                        body.push_str(&format!("<figure>{svg}</figure>\n"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>{title}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16/dist/katex.min.js"></script>
+<style>
+body {{ font: 17px/1.6 Georgia, "Times New Roman", serif; max-width: 46rem; margin: 3rem auto; padding: 0 1.25rem; color: #1f2328; }}
+h1, h2, h3 {{ font-family: system-ui, sans-serif; line-height: 1.25; }}
+pre {{ font: 13.5px/1.5 ui-monospace, Menlo, Consolas, monospace; padding: .75rem 1rem; border-radius: 6px; overflow-x: auto; }}
+pre.code {{ background: #f6f8fa; border: 1px solid #e5e7eb; }}
+pre.out {{ background: #fff; border-left: 3px solid #93c5fd; margin-top: -.5rem; }}
+pre.err {{ border-left-color: #f87171; color: #b91c1c; }}
+figure {{ margin: 1rem 0; text-align: center; }} figure svg {{ max-width: 100%; height: auto; }}
+table {{ border-collapse: collapse; }} td, th {{ border: 1px solid #d1d5db; padding: .3rem .6rem; }}
+</style></head><body>
+{body}
+<script>
+document.addEventListener("DOMContentLoaded", () => {{
+  document.querySelectorAll(".math").forEach(el => {{
+    try {{ katex.render(el.textContent, el, {{ displayMode: el.classList.contains("math-display"), throwOnError: false }}); }} catch (e) {{}}
+  }});
+}});
+</script>
+</body></html>
+"#,
+        title = esc(title)
+    )
+}
+
+impl Kernel {
+    pub fn new() -> Self {
+        Kernel { interp: new_interp() }
+    }
+
+    pub fn variables(&self) -> Json {
+        Json::Array(
+            self.interp
+                .variables()
+                .iter()
+                .map(|(n, v)| {
+                    let (r, c) = v.size();
+                    json!({ "name": n, "size": format!("{r}×{c}"), "type": v.type_name(), "preview": preview(v) })
+                })
+                .collect(),
+        )
+    }
+
+    /// Run one command. `cmd` names the operation; `args` is a JSON object.
+    pub fn handle(&mut self, cmd: &str, args: &Json) -> Result<Json, String> {
+        match cmd {
+            "eval" => {
+                let code = str_arg(args, "code")?;
+                let (output, err) = self.interp.run(code);
+                let figures: Vec<String> = self.interp.take_figures().iter().map(|f| f.to_svg()).collect();
+                Ok(json!({
+                    "output": output,
+                    "error": err.map(|e| json!({ "message": e.to_string(), "line": e.line })),
+                    "figures": figures,
+                    "variables": self.variables(),
+                }))
+            }
+            "variables" => Ok(self.variables()),
+            "reset" => {
+                self.interp = new_interp();
+                Ok(json!({ "variables": [] }))
+            }
+            "functions" => {
+                let names = self.interp.builtin_names();
+                Ok(Json::Array(
+                    names.iter().map(|n| json!({ "name": n, "help": self.interp.builtin_help(n).unwrap_or("") })).collect(),
+                ))
+            }
+            "render_markdown" => Ok(json!({ "html": render_markdown(str_arg(args, "text")?) })),
+            "open_notebook" => {
+                let path = str_arg(args, "path")?;
+                let text = std::fs::read_to_string(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+                let path = absolute(path);
+                enter_folder_of(&path);
+                Ok(json!({ "path": path, "cells": cells_to_json(&parse_cells(&text)) }))
+            }
+            "save_notebook" => {
+                let path = str_arg(args, "path")?;
+                let cells = cells_from_json(args.get("cells").unwrap_or(&Json::Null))?;
+                std::fs::write(path, serialize_cells(&cells)).map_err(|e| format!("cannot save {path}: {e}"))?;
+                let path = absolute(path);
+                enter_folder_of(&path);
+                Ok(json!({ "path": path }))
+            }
+            "export_html" => {
+                let path = str_arg(args, "path")?;
+                let title = args.get("title").and_then(Json::as_str).unwrap_or("Numera notebook");
+                let cells = args.get("cells").and_then(Json::as_array).cloned().unwrap_or_default();
+                std::fs::write(path, export_html(title, &cells)).map_err(|e| format!("cannot write {path}: {e}"))?;
+                Ok(json!({ "path": path }))
+            }
+            other => Err(format!("unknown command `{other}`")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_returns_output_figures_and_variables() {
+        let mut k = Kernel::new();
+        let r = k.handle("eval", &json!({ "code": "x = [1 2 3]; y = sum(x)\nplot(x, x)" })).unwrap();
+        assert_eq!(r["output"], "y = 6\n");
+        assert!(r["error"].is_null());
+        assert_eq!(r["figures"].as_array().unwrap().len(), 1);
+        let vars = r["variables"].as_array().unwrap();
+        assert_eq!(vars[0]["name"], "x");
+        assert_eq!(vars[0]["preview"], "[1 2 3]");
+        let r = k.handle("eval", &json!({ "code": "z = x * x" })).unwrap();
+        assert!(r["error"]["message"].as_str().unwrap().contains(".*"));
+    }
+
+    #[test]
+    fn markdown_math_and_no_raw_html() {
+        let h = render_markdown("Euler: $e^{i\\pi}+1=0$\n\n$$\\int_0^1 x\\,dx$$\n\n<script>alert(1)</script>");
+        assert!(h.contains("math math-inline"));
+        assert!(h.contains("math math-display"));
+        assert!(!h.contains("<script>"));
+    }
+
+    #[test]
+    fn notebook_save_and_open() {
+        let mut k = Kernel::new();
+        let p = std::env::temp_dir().join(format!("numera_kernel_{}.nmd", std::process::id()));
+        let p = p.to_str().unwrap();
+        let cells = json!([{ "kind": "markdown", "source": "# Hi" }, { "kind": "code", "source": "a = 1" }]);
+        k.handle("save_notebook", &json!({ "path": p, "cells": cells })).unwrap();
+        let r = k.handle("open_notebook", &json!({ "path": p })).unwrap();
+        assert_eq!(r["cells"], cells);
+        assert!(std::path::Path::new(r["path"].as_str().unwrap()).is_absolute());
+        let _ = std::fs::remove_file(p);
+    }
+}

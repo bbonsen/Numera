@@ -1,0 +1,239 @@
+//! # numera-mcp
+//!
+//! A [Model Context Protocol](https://modelcontextprotocol.io) server over stdio
+//! (newline-delimited JSON-RPC 2.0). One interpreter session lives for the whole
+//! connection, so variables persist between `eval` calls.
+
+use numera_core::{Interpreter, Value};
+use serde_json::{json, Value as Json};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+
+pub struct Server {
+    interp: Interpreter,
+    figure_dir: PathBuf,
+    figure_count: usize,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn value_to_json(v: &Value) -> Json {
+    match v {
+        Value::Str(s) => json!(s),
+        Value::Func(f) => json!(f.describe()),
+        Value::Num(m) | Value::Bool(m) => {
+            let num = |x: f64| if x.is_finite() { json!(x) } else { json!(numera_core::value::fmt_num(x)) };
+            if m.is_scalar() {
+                num(m.data[0])
+            } else {
+                json!({
+                    "rows": m.rows,
+                    "cols": m.cols,
+                    "data": (0..m.rows).map(|r| (0..m.cols).map(|c| num(m.get(r, c))).collect::<Vec<_>>()).collect::<Vec<_>>()
+                })
+            }
+        }
+    }
+}
+
+fn text_result(text: String, is_error: bool) -> Json {
+    json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
+}
+
+impl Server {
+    pub fn new() -> Self {
+        let mut interp = Interpreter::new();
+        numera_sim::register(&mut interp);
+        Server { interp, figure_dir: std::env::temp_dir().join("numera-figures"), figure_count: 0 }
+    }
+
+    pub fn tools() -> Json {
+        json!([
+            {
+                "name": "eval",
+                "description": "Run Numera code (MATLAB/Octave-like matrix language) in a persistent session. Variables persist between calls. End a statement with `;` to hide its output. Plots (plot, scatter, bar, stairs) are saved as SVG files whose paths are returned. Call help() to list functions.",
+                "inputSchema": { "type": "object", "properties": { "code": { "type": "string", "description": "Numera source code" } }, "required": ["code"] }
+            },
+            {
+                "name": "get_variable",
+                "description": "Get a workspace variable as JSON (scalars as numbers, matrices as {rows, cols, data}).",
+                "inputSchema": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] }
+            },
+            {
+                "name": "list_variables",
+                "description": "List workspace variables with their sizes and types.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "simulate",
+                "description": "Simulate a block-diagram model. `model` is the model JSON (object or string) or a path to a .nmodel.json file. Returns recorded signals; `max_points` (default 200) limits the returned samples.",
+                "inputSchema": { "type": "object", "properties": {
+                    "model": { "description": "Model JSON object, JSON string, or file path" },
+                    "max_points": { "type": "integer" }
+                }, "required": ["model"] }
+            },
+            {
+                "name": "codegen",
+                "description": "Generate allocation-free C99 code (model.h, model.c and a host test main.c) from a block-diagram model, for running on a microcontroller.",
+                "inputSchema": { "type": "object", "properties": {
+                    "model": { "description": "Model JSON object, JSON string, or file path" }
+                }, "required": ["model"] }
+            }
+        ])
+    }
+
+    fn model_arg(args: &Json) -> Result<numera_sim::Model, String> {
+        match args.get("model") {
+            Some(Json::String(s)) => numera_sim::load_model(s),
+            Some(obj @ Json::Object(_)) => serde_json::from_value(obj.clone()).map_err(|e| format!("invalid model: {e}")),
+            _ => Err("missing `model`".into()),
+        }
+    }
+
+    fn call_tool(&mut self, name: &str, args: &Json) -> Json {
+        match name {
+            "eval" => {
+                let code = args.get("code").and_then(Json::as_str).unwrap_or("");
+                let (mut out, err) = self.interp.run(code);
+                for fig in self.interp.take_figures() {
+                    self.figure_count += 1;
+                    let _ = std::fs::create_dir_all(&self.figure_dir);
+                    let p = self.figure_dir.join(format!("figure{}.svg", self.figure_count));
+                    match std::fs::write(&p, fig.to_svg()) {
+                        Ok(_) => out.push_str(&format!("[figure saved: {}]\n", p.display())),
+                        Err(e) => out.push_str(&format!("[figure could not be saved: {e}]\n")),
+                    }
+                }
+                match err {
+                    None => text_result(if out.is_empty() { "(no output)".into() } else { out }, false),
+                    Some(e) => text_result(format!("{out}{e}"), true),
+                }
+            }
+            "get_variable" => {
+                let n = args.get("name").and_then(Json::as_str).unwrap_or("");
+                match self.interp.get_var(n) {
+                    Some(v) => text_result(value_to_json(v).to_string(), false),
+                    None => text_result(format!("no variable named `{n}`"), true),
+                }
+            }
+            "list_variables" => {
+                let vars: Vec<Json> = self
+                    .interp
+                    .variables()
+                    .iter()
+                    .map(|(n, v)| {
+                        let (r, c) = v.size();
+                        json!({ "name": n, "size": [r, c], "type": v.type_name() })
+                    })
+                    .collect();
+                text_result(Json::Array(vars).to_string(), false)
+            }
+            "simulate" => {
+                let max = args.get("max_points").and_then(Json::as_u64).unwrap_or(200).max(2) as usize;
+                match Self::model_arg(args).and_then(|m| numera_sim::simulate(&m)) {
+                    Ok(r) => {
+                        let stride = r.t.len().div_ceil(max).max(1);
+                        let pick = |v: &Vec<f64>| v.iter().step_by(stride).copied().collect::<Vec<_>>();
+                        let signals: serde_json::Map<String, Json> = r.signals.iter().map(|(k, v)| (k.clone(), json!(pick(v)))).collect();
+                        let finals: serde_json::Map<String, Json> = r.signals.iter().map(|(k, v)| (k.clone(), json!(v.last()))).collect();
+                        text_result(json!({ "t": pick(&r.t), "signals": signals, "final": finals, "samples_total": r.t.len() }).to_string(), false)
+                    }
+                    Err(e) => text_result(e, true),
+                }
+            }
+            "codegen" => match Self::model_arg(args).and_then(|m| numera_sim::generate_c(&m)) {
+                Ok(code) => {
+                    let mut s = String::new();
+                    for (n, body) in code.files {
+                        s.push_str(&format!("=== {n} ===\n{body}\n"));
+                    }
+                    text_result(s, false)
+                }
+                Err(e) => text_result(e, true),
+            },
+            other => text_result(format!("unknown tool `{other}`"), true),
+        }
+    }
+
+    /// Handle one JSON-RPC message; returns the response, or `None` for notifications.
+    pub fn handle(&mut self, msg: &Json) -> Option<Json> {
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Json::as_str).unwrap_or("");
+        let id = id?; // notifications get no response
+        let result = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "numera", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": "Numera is a MATLAB/Octave-like numerical environment. Use `eval` to compute (matrices, linear algebra, ode45, statistics, plots); variables persist. Use `simulate` and `codegen` for block-diagram models."
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": Self::tools() })),
+            "tools/call" => {
+                let params = msg.get("params").cloned().unwrap_or(Json::Null);
+                let name = params.get("name").and_then(Json::as_str).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                Ok(self.call_tool(name, &args))
+            }
+            _ => Err(json!({ "code": -32601, "message": format!("method not found: {method}") })),
+        };
+        Some(match result {
+            Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+            Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e }),
+        })
+    }
+
+    /// Serve until the input closes.
+    pub fn serve(&mut self, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+        for line in input.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let resp = match serde_json::from_str::<Json>(&line) {
+                Ok(msg) => self.handle(&msg),
+                Err(e) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("parse error: {e}") } })),
+            };
+            if let Some(r) = resp {
+                writeln!(output, "{r}")?;
+                output.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_round_trip() {
+        let input = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":PROTOCOL_VERSION,"capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"eval","arguments":{"code":"A = [2 1; 1 3]; x = A \\ [3; 5]"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_variable","arguments":{"name":"x"}}}),
+        ]
+        .iter()
+        .map(|m| m.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let mut out = Vec::new();
+        Server::new().serve(input.as_bytes(), &mut out).unwrap();
+        let lines: Vec<Json> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 4, "notification must not get a reply");
+        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "numera");
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
+        assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("x ="));
+        let x: Json = serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!((x["data"][0][0].as_f64().unwrap() - 0.8).abs() < 1e-12);
+    }
+}

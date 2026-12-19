@@ -1,0 +1,8 @@
+/target
+*.out.md
+*_files/
+figure*.svg
+/generated
+/node_modules
+/ui/vendor
+crates/numera-app/gen

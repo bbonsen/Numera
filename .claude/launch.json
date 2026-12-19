@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "numera-web",
+      "runtimeExecutable": "target/debug/numera",
+      "runtimeArgs": ["web", "--port", "8737"],
+      "port": 8737
+    }
+  ]
+}

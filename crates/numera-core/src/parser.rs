@@ -1,0 +1,541 @@
+//! Recursive-descent parser producing [`Stmt`]s.
+
+use crate::ast::*;
+use crate::error::{Error, Result};
+use crate::lexer::{tokenize, Tok, Token};
+use std::rc::Rc;
+
+pub fn parse(src: &str) -> Result<Vec<Stmt>> {
+    let toks = tokenize(src)?;
+    let mut p = Parser { toks, pos: 0, index_depth: 0 };
+    let mut out = Vec::new();
+    loop {
+        p.skip_separators();
+        if p.peek() == &Tok::Eof {
+            break;
+        }
+        if let Some(word) = p.peek_ident() {
+            if is_block_end(word) {
+                return Err(p.err(&format!("Unexpected `{word}` without a matching block")));
+            }
+        }
+        out.push(p.statement()?);
+    }
+    Ok(out)
+}
+
+fn is_block_end(w: &str) -> bool {
+    matches!(w, "end" | "else" | "elseif" | "endif" | "endfor" | "endwhile" | "endfunction")
+}
+
+const KEYWORDS: &[&str] = &[
+    "if", "elseif", "else", "end", "for", "while", "function", "break", "continue", "return", "endif", "endfor",
+    "endwhile", "endfunction",
+];
+
+struct Parser {
+    toks: Vec<Token>,
+    pos: usize,
+    index_depth: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> &Tok {
+        &self.toks[self.pos].tok
+    }
+    fn peek_at(&self, n: usize) -> &Tok {
+        &self.toks[(self.pos + n).min(self.toks.len() - 1)].tok
+    }
+    fn peek_ident(&self) -> Option<&str> {
+        match self.peek() {
+            Tok::Ident(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    fn line(&self) -> usize {
+        self.toks[self.pos].line
+    }
+    fn next(&mut self) -> Tok {
+        let t = self.toks[self.pos].tok.clone();
+        if self.pos < self.toks.len() - 1 {
+            self.pos += 1;
+        }
+        t
+    }
+    fn is_op(&self, op: &str) -> bool {
+        matches!(self.peek(), Tok::Op(o) if *o == op)
+    }
+    fn eat_op(&mut self, op: &str) -> bool {
+        if self.is_op(op) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+    fn expect_op(&mut self, op: &str) -> Result<()> {
+        if self.eat_op(op) {
+            Ok(())
+        } else {
+            Err(self.err(&format!("Expected `{op}` but found {}", describe(self.peek()))))
+        }
+    }
+    fn err(&self, m: &str) -> Error {
+        Error::msg(m).at_line(self.line())
+    }
+    fn skip_separators(&mut self) {
+        while matches!(self.peek(), Tok::Newline | Tok::Op(";") | Tok::Op(",")) {
+            self.next();
+        }
+    }
+    fn ident(&mut self) -> Result<String> {
+        match self.next() {
+            Tok::Ident(s) if !KEYWORDS.contains(&s.as_str()) => Ok(s),
+            t => Err(self.err(&format!("Expected a name but found {}", describe(&t)))),
+        }
+    }
+
+    fn block(&mut self, terms: &[&str]) -> Result<Vec<Stmt>> {
+        let mut out = Vec::new();
+        loop {
+            self.skip_separators();
+            if let Some(w) = self.peek_ident() {
+                if terms.contains(&w) {
+                    return Ok(out);
+                }
+            }
+            if self.peek() == &Tok::Eof {
+                return Err(self.err(&format!("Missing `{}` to close the block", terms[0])));
+            }
+            out.push(self.statement()?);
+        }
+    }
+
+    fn end_block(&mut self, alt: &str) -> Result<()> {
+        match self.peek_ident() {
+            Some(w) if w == "end" || w == alt => {
+                self.next();
+                Ok(())
+            }
+            _ => Err(self.err("Expected `end`")),
+        }
+    }
+
+    /// Statement terminator: `;` suppresses output.
+    fn terminator(&mut self) -> bool {
+        match self.peek() {
+            Tok::Op(";") => {
+                self.next();
+                false
+            }
+            Tok::Op(",") | Tok::Newline => {
+                self.next();
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn statement(&mut self) -> Result<Stmt> {
+        let line = self.line();
+        let kind = match self.peek_ident() {
+            Some("if") => {
+                self.next();
+                let mut arms = Vec::new();
+                let cond = self.expr()?;
+                let body = self.block(&["end", "endif", "else", "elseif"])?;
+                arms.push((cond, body));
+                let mut els = None;
+                loop {
+                    match self.peek_ident() {
+                        Some("elseif") => {
+                            self.next();
+                            let c = self.expr()?;
+                            let b = self.block(&["end", "endif", "else", "elseif"])?;
+                            arms.push((c, b));
+                        }
+                        Some("else") => {
+                            self.next();
+                            els = Some(self.block(&["end", "endif"])?);
+                        }
+                        _ => break,
+                    }
+                }
+                self.end_block("endif")?;
+                StmtKind::If(arms, els)
+            }
+            Some("for") => {
+                self.next();
+                let paren = self.is_op("(") && matches!(self.peek_at(2), Tok::Op("="));
+                if paren {
+                    self.next();
+                }
+                let var = self.ident()?;
+                self.expect_op("=")?;
+                let range = self.expr()?;
+                if paren {
+                    self.expect_op(")")?;
+                }
+                let body = self.block(&["end", "endfor"])?;
+                self.end_block("endfor")?;
+                StmtKind::For(var, range, body)
+            }
+            Some("while") => {
+                self.next();
+                let cond = self.expr()?;
+                let body = self.block(&["end", "endwhile"])?;
+                self.end_block("endwhile")?;
+                StmtKind::While(cond, body)
+            }
+            Some("break") => {
+                self.next();
+                StmtKind::Break
+            }
+            Some("continue") => {
+                self.next();
+                StmtKind::Continue
+            }
+            Some("return") => {
+                self.next();
+                StmtKind::Return
+            }
+            Some("function") => {
+                self.next();
+                StmtKind::Function(Rc::new(self.function()?))
+            }
+            _ => self.simple_statement()?,
+        };
+        let print = self.terminator();
+        Ok(Stmt { kind, line, print })
+    }
+
+    fn function(&mut self) -> Result<FuncDef> {
+        // function [a, b] = name(x, y)  |  function a = name(x)  |  function name(x)
+        let mut outputs = Vec::new();
+        let name;
+        if self.eat_op("[") {
+            while !self.eat_op("]") {
+                outputs.push(self.ident()?);
+                self.eat_op(",");
+            }
+            self.expect_op("=")?;
+            name = self.ident()?;
+        } else {
+            let first = self.ident()?;
+            if self.eat_op("=") {
+                outputs.push(first);
+                name = self.ident()?;
+            } else {
+                name = first;
+            }
+        }
+        let mut params = Vec::new();
+        if self.eat_op("(") {
+            while !self.eat_op(")") {
+                params.push(self.ident()?);
+                self.eat_op(",");
+            }
+        }
+        let body = self.block(&["end", "endfunction"])?;
+        self.end_block("endfunction")?;
+        Ok(FuncDef { name, params, outputs, body })
+    }
+
+    fn simple_statement(&mut self) -> Result<StmtKind> {
+        // Multi-assignment: [a, b] = f(...)
+        if self.is_op("[") {
+            let save = self.pos;
+            if let Some(lvs) = self.try_lvalue_list() {
+                if self.is_op("=") {
+                    self.next();
+                    let rhs = self.expr()?;
+                    return Ok(StmtKind::Assign(lvs, rhs));
+                }
+            }
+            self.pos = save;
+        }
+        let e = self.expr()?;
+        if self.is_op("=") {
+            self.next();
+            let lv = match e {
+                Expr::Ident(n) => LValue::Var(n),
+                Expr::Call(callee, args) => match *callee {
+                    Expr::Ident(n) => LValue::Index(n, args),
+                    _ => return Err(self.err("Invalid assignment target")),
+                },
+                _ => return Err(self.err("Invalid assignment target").hint("use `==` to compare values")),
+            };
+            let rhs = self.expr()?;
+            return Ok(StmtKind::Assign(vec![lv], rhs));
+        }
+        Ok(StmtKind::Expr(e))
+    }
+
+    fn try_lvalue_list(&mut self) -> Option<Vec<LValue>> {
+        self.next(); // [
+        let mut out = Vec::new();
+        loop {
+            match self.next() {
+                Tok::Ident(n) => out.push(LValue::Var(n)),
+                Tok::Op("~") => out.push(LValue::Ignore),
+                Tok::Op("]") => return Some(out),
+                _ => return None,
+            }
+            match self.next() {
+                Tok::Op(",") => {}
+                Tok::Op("]") => return Some(out),
+                _ => return None,
+            }
+        }
+    }
+
+    // ---------------- expressions ----------------
+
+    pub fn expr(&mut self) -> Result<Expr> {
+        self.binary_level(0)
+    }
+
+    fn binary_level(&mut self, level: usize) -> Result<Expr> {
+        const LEVELS: &[&[(&str, BinOp)]] = &[
+            &[("||", BinOp::OrOr)],
+            &[("&&", BinOp::AndAnd)],
+            &[("|", BinOp::Or)],
+            &[("&", BinOp::And)],
+            &[
+                ("==", BinOp::Eq),
+                ("~=", BinOp::Ne),
+                ("!=", BinOp::Ne),
+                ("<=", BinOp::Le),
+                (">=", BinOp::Ge),
+                ("<", BinOp::Lt),
+                (">", BinOp::Gt),
+            ],
+        ];
+        if level == LEVELS.len() {
+            return self.range();
+        }
+        let mut lhs = self.binary_level(level + 1)?;
+        'outer: loop {
+            for (op, b) in LEVELS[level] {
+                if self.is_op(op) {
+                    self.next();
+                    let rhs = self.binary_level(level + 1)?;
+                    lhs = Expr::Binary(*b, Box::new(lhs), Box::new(rhs));
+                    continue 'outer;
+                }
+            }
+            return Ok(lhs);
+        }
+    }
+
+    fn range(&mut self) -> Result<Expr> {
+        let a = self.additive()?;
+        if self.is_op(":") && !(self.index_depth > 0 && matches!(self.peek_at(1), Tok::Op(",") | Tok::Op(")"))) {
+            self.next();
+            let b = self.additive()?;
+            if self.eat_op(":") {
+                let c = self.additive()?;
+                return Ok(Expr::Range(Box::new(a), Some(Box::new(b)), Box::new(c)));
+            }
+            return Ok(Expr::Range(Box::new(a), None, Box::new(b)));
+        }
+        Ok(a)
+    }
+
+    fn additive(&mut self) -> Result<Expr> {
+        let mut lhs = self.multiplicative()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Op("+") => BinOp::Add,
+                Tok::Op("-") => BinOp::Sub,
+                _ => return Ok(lhs),
+            };
+            self.next();
+            let rhs = self.multiplicative()?;
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+    }
+
+    fn multiplicative(&mut self) -> Result<Expr> {
+        let mut lhs = self.unary()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Op("*") => BinOp::MatMul,
+                Tok::Op("/") => BinOp::MatDiv,
+                Tok::Op("\\") => BinOp::MatLDiv,
+                Tok::Op(".*") => BinOp::ElMul,
+                Tok::Op("./") => BinOp::ElDiv,
+                Tok::Op(".\\") => BinOp::ElLDiv,
+                _ => return Ok(lhs),
+            };
+            self.next();
+            let rhs = self.unary()?;
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+    }
+
+    fn unary(&mut self) -> Result<Expr> {
+        let op = match self.peek() {
+            Tok::Op("-") => UnOp::Neg,
+            Tok::Op("+") => UnOp::Plus,
+            Tok::Op("!") | Tok::Op("~") => UnOp::Not,
+            _ => return self.power(),
+        };
+        self.next();
+        Ok(Expr::Unary(op, Box::new(self.unary()?)))
+    }
+
+    fn power(&mut self) -> Result<Expr> {
+        let mut base = self.postfix()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Op("^") => BinOp::MatPow,
+                Tok::Op(".^") => BinOp::ElPow,
+                _ => return Ok(base),
+            };
+            self.next();
+            // allow 2^-1
+            let exp = match self.peek() {
+                Tok::Op("-") => {
+                    self.next();
+                    Expr::Unary(UnOp::Neg, Box::new(self.postfix()?))
+                }
+                Tok::Op("+") => {
+                    self.next();
+                    self.postfix()?
+                }
+                _ => self.postfix()?,
+            };
+            base = Expr::Binary(op, Box::new(base), Box::new(exp));
+        }
+    }
+
+    fn postfix(&mut self) -> Result<Expr> {
+        let mut e = self.primary()?;
+        loop {
+            if self.is_op("(") {
+                self.next();
+                self.index_depth += 1;
+                let mut args = Vec::new();
+                while !self.is_op(")") {
+                    if self.is_op(":") && matches!(self.peek_at(1), Tok::Op(",") | Tok::Op(")")) {
+                        self.next();
+                        args.push(Expr::Colon);
+                    } else {
+                        args.push(self.expr()?);
+                    }
+                    if !self.eat_op(",") {
+                        break;
+                    }
+                }
+                self.index_depth -= 1;
+                self.expect_op(")")?;
+                e = Expr::Call(Box::new(e), args);
+            } else if self.is_op("'") || self.is_op(".'") {
+                self.next();
+                e = Expr::Transpose(Box::new(e));
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    fn primary(&mut self) -> Result<Expr> {
+        match self.next() {
+            Tok::Num(v) => Ok(Expr::Num(v)),
+            Tok::Str(s) => Ok(Expr::Str(s)),
+            Tok::Ident(s) if s == "end" && self.index_depth > 0 => Ok(Expr::End),
+            Tok::Ident(s) if KEYWORDS.contains(&s.as_str()) => {
+                Err(self.err(&format!("Unexpected keyword `{s}`")))
+            }
+            Tok::Ident(s) => Ok(Expr::Ident(s)),
+            Tok::Op("(") => {
+                let saved = self.index_depth;
+                self.index_depth = 0;
+                let e = self.expr()?;
+                self.index_depth = saved;
+                self.expect_op(")")?;
+                Ok(e)
+            }
+            Tok::Op("[") => self.matrix("]"),
+            Tok::Op("@") => {
+                if self.eat_op("(") {
+                    let mut params = Vec::new();
+                    while !self.eat_op(")") {
+                        params.push(self.ident()?);
+                        self.eat_op(",");
+                    }
+                    let saved = self.index_depth;
+                    self.index_depth = 0;
+                    let body = self.expr()?;
+                    self.index_depth = saved;
+                    Ok(Expr::AnonFn(params, Rc::new(body)))
+                } else {
+                    Ok(Expr::FuncHandle(self.ident()?))
+                }
+            }
+            t => Err(self.err(&format!("Unexpected {}", describe(&t)))),
+        }
+    }
+
+    fn matrix(&mut self, close: &str) -> Result<Expr> {
+        let saved = self.index_depth;
+        self.index_depth = 0;
+        let mut rows: Vec<Vec<Expr>> = Vec::new();
+        let mut row: Vec<Expr> = Vec::new();
+        loop {
+            if self.eat_op(close) {
+                break;
+            }
+            if self.eat_op(";") {
+                if !row.is_empty() {
+                    rows.push(std::mem::take(&mut row));
+                }
+                continue;
+            }
+            if self.eat_op(",") {
+                continue;
+            }
+            if self.peek() == &Tok::Eof {
+                return Err(self.err(&format!("Missing `{close}`")));
+            }
+            row.push(self.expr()?);
+        }
+        if !row.is_empty() {
+            rows.push(row);
+        }
+        self.index_depth = saved;
+        Ok(Expr::Matrix(rows))
+    }
+}
+
+fn describe(t: &Tok) -> String {
+    match t {
+        Tok::Num(v) => format!("number `{v}`"),
+        Tok::Str(s) => format!("string \"{s}\""),
+        Tok::Ident(s) => format!("`{s}`"),
+        Tok::Op(o) => format!("`{o}`"),
+        Tok::Newline => "end of line".into(),
+        Tok::Eof => "end of input".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_basics() {
+        let s = parse("x = [1 2; 3 4];\ny = x(end, :)'\nif y(1) > 2, disp('ok'), end").unwrap();
+        assert_eq!(s.len(), 3);
+        assert!(!s[0].print);
+        assert!(s[1].print);
+    }
+    #[test]
+    fn precedence() {
+        let s = parse("-2^2").unwrap();
+        match &s[0].kind {
+            StmtKind::Expr(Expr::Unary(UnOp::Neg, _)) => {}
+            k => panic!("{k:?}"),
+        }
+    }
+}

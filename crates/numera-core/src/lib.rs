@@ -1,0 +1,25 @@
+//! # numera-core
+//!
+//! The Numera language: an m-script-like matrix language with friendlier errors.
+//!
+//! ```
+//! let mut it = numera_core::Interpreter::new();
+//! let out = it.eval("A = [2 1; 1 3]; x = A \\ [3; 5]").unwrap();
+//! assert!(out.contains("x ="));
+//! ```
+
+pub mod ast;
+pub mod builtins;
+pub mod error;
+pub mod interp;
+pub mod lexer;
+pub mod matrix;
+pub mod notebook;
+pub mod parser;
+pub mod plot;
+pub mod value;
+
+pub use error::{Error, Result};
+pub use interp::Interpreter;
+pub use matrix::Matrix;
+pub use value::Value;
