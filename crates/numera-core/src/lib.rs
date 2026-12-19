@@ -10,6 +10,7 @@
 
 pub mod ast;
 pub mod builtins;
+pub mod control;
 pub mod error;
 pub mod interp;
 pub mod lexer;

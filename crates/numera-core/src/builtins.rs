@@ -553,6 +553,7 @@ pub fn register_all(it: &mut Interpreter) {
         let s = match arg(&a, 0)? {
             Value::Str(s) => format!("{s}\n"),
             Value::Func(f) => format!("{}\n", f.describe()),
+            Value::Sys(s) => s.display(""),
             v => {
                 let m = v.to_matrix()?;
                 if m.is_scalar() { format!("{}\n", fmt_num(m.data[0])) } else { format_matrix(&m) }
@@ -685,6 +686,19 @@ pub fn register_all(it: &mut Interpreter) {
             Ok(vec![])
         });
     }
+    for (name, xlog, ylog, help) in [
+        ("semilogx", true, false, "semilogx(x, y, ...) — line plot with a logarithmic x axis; same options as plot"),
+        ("semilogy", false, true, "semilogy(x, y, ...) — line plot with a logarithmic y axis; same options as plot"),
+        ("loglog", true, true, "loglog(x, y, ...) — line plot with logarithmic x and y axes; same options as plot"),
+    ] {
+        it.register(name, help, move |it, a, _| {
+            let fig = Figure { xlog, ylog, ..make_figure(&a, PlotKind::Line)? };
+            it.figures.push(fig);
+            Ok(vec![])
+        });
+    }
+
+    crate::control::register(it);
 }
 
 fn make_figure(a: &[Value], kind: PlotKind) -> Result<Figure> {
@@ -999,7 +1013,7 @@ fn poly_from_roots(roots: &[(f64, f64)]) -> Vec<f64> {
 }
 
 /// Matrix exponential by scaling and squaring with a degree-6 Padé approximant.
-fn expm(a: &Matrix) -> Result<Matrix> {
+pub(crate) fn expm(a: &Matrix) -> Result<Matrix> {
     if a.rows != a.cols {
         return Err(Error::msg("expm needs a square matrix"));
     }

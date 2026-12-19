@@ -1,0 +1,446 @@
+//! Time and frequency responses, stability margins and root locus.
+
+use super::la::{self, mm};
+use super::lti::Lti;
+use super::poly::{self, C};
+use crate::error::{Error, Result};
+use crate::matrix::Matrix;
+
+// ------------------------------------------------------------ time response
+
+/// Round up to 1, 2, 2.5 or 5 times a power of ten.
+fn nice_ceil(x: f64) -> f64 {
+    let mag = 10f64.powf(x.log10().floor());
+    [1.0, 2.0, 2.5, 5.0, 10.0].iter().map(|m| m * mag).find(|v| *v >= x * (1.0 - 1e-12)).unwrap_or(10.0 * mag)
+}
+
+/// Poles mapped to continuous time (z = e^{sT} for discrete systems).
+fn s_poles(g: &Lti) -> Result<Vec<C>> {
+    let p = g.poles()?;
+    Ok(p.into_iter()
+        .filter_map(|r| {
+            let c = C::from(r);
+            if g.is_discrete() {
+                if c.abs() < 1e-12 { None } else { let l = c.ln(); Some(C::new(l.re / g.ts, l.im / g.ts)) }
+            } else {
+                Some(c)
+            }
+        })
+        .collect())
+}
+
+/// True if every pole is in the open left half plane (inside the unit circle).
+pub fn is_stable(g: &Lti) -> Result<bool> {
+    let p = g.poles()?;
+    Ok(if g.is_discrete() {
+        p.iter().all(|r| r.0.hypot(r.1) < 1.0 - 1e-12)
+    } else {
+        p.iter().all(|r| r.0 < -1e-12 * r.0.hypot(r.1).max(1e-300))
+    })
+}
+
+/// A final time that shows the interesting part of the response.
+pub fn default_tfinal(g: &Lti) -> Result<f64> {
+    let poles = s_poles(g)?;
+    let mut tf_stable = 0.0f64;
+    let mut tf_unstable = f64::INFINITY;
+    for p in &poles {
+        if p.abs() < 1e-9 {
+            continue; // integrator
+        }
+        if p.re < -1e-9 * p.abs() {
+            tf_stable = tf_stable.max(6.0 / -p.re);
+        } else if p.re > 1e-9 * p.abs() {
+            tf_unstable = tf_unstable.min(5.0 / p.re);
+        } else {
+            tf_stable = tf_stable.max(5.0 * 2.0 * std::f64::consts::PI / p.im.abs());
+        }
+    }
+    let tf = if tf_unstable.is_finite() {
+        tf_unstable
+    } else if tf_stable > 0.0 {
+        tf_stable
+    } else if poles.is_empty() {
+        1.0
+    } else {
+        10.0
+    };
+    let tf = nice_ceil(tf);
+    Ok(if g.is_discrete() { (tf / g.ts).ceil().max(20.0) * g.ts } else { tf })
+}
+
+/// Time vector from an optional user spec: nothing, a final time, or a vector.
+pub fn time_vector(g: &Lti, spec: Option<&Matrix>) -> Result<Vec<f64>> {
+    if let Some(m) = spec.filter(|m| m.numel() > 1) {
+        let t = m.data.clone();
+        let dt = t[1] - t[0];
+        if dt <= 0.0 || t.windows(2).any(|w| ((w[1] - w[0]) - dt).abs() > 1e-6 * dt.abs().max(1e-300) + 1e-12) {
+            return Err(Error::msg("the time vector must be increasing and evenly spaced").hint("e.g. t = 0:0.01:5"));
+        }
+        if g.is_discrete() && (dt - g.ts).abs() > 1e-9 * g.ts {
+            return Err(Error::msg(format!("the time step ({dt}) must equal the sample time ({})", g.ts)).hint("e.g. t = 0:Ts:5"));
+        }
+        return Ok(t);
+    }
+    let tf = match spec {
+        Some(m) => m.as_scalar().filter(|v| *v > 0.0).ok_or_else(|| Error::msg("the final time must be a positive number"))?,
+        None => default_tfinal(g)?,
+    };
+    if g.is_discrete() {
+        let n = ((tf / g.ts).floor() as usize).min(100_000);
+        return Ok((0..=n).map(|k| k as f64 * g.ts).collect());
+    }
+    // resolve the fastest dynamics
+    let fastest = s_poles(g)?.iter().map(|p| p.abs()).fold(0.0f64, f64::max);
+    let n = ((tf * fastest * 20.0).ceil() as usize).clamp(500, 20_000);
+    Ok((0..=n).map(|k| tf * k as f64 / n as f64).collect())
+}
+
+/// Simulate with a piecewise-constant input. `u` is N×m, rows matching `t`.
+/// Returns the N×p output.
+pub fn simulate(g: &Lti, u: &Matrix, t: &[f64], x0: Option<&[f64]>) -> Result<Matrix> {
+    let (a, b, c, d) = g.ss_data()?;
+    let (n, m, p) = (a.rows, b.cols, c.rows);
+    let nt = t.len();
+    if u.rows != nt || u.cols != m {
+        return Err(Error::msg(format!("the input must have {nt} rows (one per time) and {m} columns (one per input), got {}×{}", u.rows, u.cols)));
+    }
+    let (ad, bd) = if g.is_discrete() || nt < 2 {
+        (a, b)
+    } else {
+        let dt = t[1] - t[0];
+        let big = la::blocks(&[&[&a, &b], &[&Matrix::zeros(m, n), &Matrix::zeros(m, m)]]);
+        let e = if n == 0 { big } else { crate::builtins::expm(&la::scale(&big, dt))? };
+        (la::part(&e, 0, n, 0, n), la::part(&e, 0, n, n, n + m))
+    };
+    let mut x = match x0 {
+        Some(v) if v.len() != n => return Err(Error::msg(format!("the initial state must have {n} elements"))),
+        Some(v) => Matrix::col_vec(v.to_vec()),
+        None => Matrix::zeros(n, 1),
+    };
+    let mut y = Matrix::zeros(nt, p);
+    for k in 0..nt {
+        let uk = Matrix::col_vec((0..m).map(|j| u.get(k, j)).collect());
+        let yk = la::add(&mm(&c, &x)?, &mm(&d, &uk)?);
+        for (j, v) in yk.data.iter().enumerate() {
+            y.set(k, j, *v);
+        }
+        x = la::add(&mm(&ad, &x)?, &mm(&bd, &uk)?);
+    }
+    Ok(y)
+}
+
+fn single_input(g: &Lti, what: &str) -> Result<()> {
+    if g.io().1 != 1 {
+        return Err(Error::msg(format!("{what} needs a single-input system; this one has {} inputs", g.io().1))
+            .hint("pick one input, e.g. ss(A, B(:, 1), C, D(:, 1))"));
+    }
+    Ok(())
+}
+
+pub fn step(g: &Lti, t: &[f64]) -> Result<Matrix> {
+    single_input(g, "step")?;
+    simulate(g, &Matrix::filled(t.len(), 1, 1.0), t, None)
+}
+
+/// Impulse response (the direct feedthrough's Dirac part is left out).
+/// For a discrete system this is the response to a unit pulse at k = 0.
+pub fn impulse(g: &Lti, t: &[f64]) -> Result<Matrix> {
+    single_input(g, "impulse")?;
+    if g.is_discrete() {
+        let mut u = Matrix::zeros(t.len(), 1);
+        if !t.is_empty() {
+            u.set(0, 0, 1.0);
+        }
+        return simulate(g, &u, t, None);
+    }
+    let (a, b, c, d) = g.ss_data()?;
+    let zero_d = Lti::ss(a, b.clone(), c, Matrix::zeros(d.rows, d.cols), 0.0)?;
+    simulate(&zero_d, &Matrix::zeros(t.len(), 1), t, Some(&b.data))
+}
+
+/// Step-response characteristics: (overshoot %, rise time 10–90 %, settling time 2 %, peak, peak time, final value).
+pub fn step_info(y: &[f64], t: &[f64], yfinal: f64) -> [f64; 6] {
+    let (mut peak, mut tpeak) = (0.0f64, 0.0);
+    for (v, tt) in y.iter().zip(t) {
+        if v.abs() > peak.abs() {
+            peak = *v;
+            tpeak = *tt;
+        }
+    }
+    let os = if yfinal != 0.0 { ((peak - yfinal) / yfinal * 100.0).max(0.0) } else { f64::NAN };
+    let cross = |frac: f64| y.iter().zip(t).find(|(v, _)| (**v - frac * yfinal) * yfinal.signum() >= 0.0).map(|(_, tt)| *tt);
+    let rise = match (cross(0.1), cross(0.9)) {
+        (Some(a), Some(b)) => b - a,
+        _ => f64::NAN,
+    };
+    let band = 0.02 * yfinal.abs();
+    let settle = match y.iter().rposition(|v| (v - yfinal).abs() > band) {
+        Some(i) if i + 1 < t.len() => t[i + 1],
+        Some(_) => f64::NAN,
+        None => 0.0,
+    };
+    [os, rise, settle, peak, tpeak, yfinal]
+}
+
+// ------------------------------------------------------------ frequency response
+
+/// Characteristic frequencies of the poles and zeros (rad/s).
+fn corner_freqs(g: &Lti) -> Result<Vec<f64>> {
+    let mut v = Vec::new();
+    let mut add = |r: (f64, f64)| {
+        let c = C::from(r);
+        let w = if g.is_discrete() {
+            if c.abs() < 1e-12 { return; }
+            c.ln().abs() / g.ts
+        } else {
+            c.abs()
+        };
+        if w > 1e-12 && w.is_finite() {
+            v.push(w);
+        }
+    };
+    g.poles()?.into_iter().for_each(&mut add);
+    if g.is_siso() {
+        g.zeros()?.into_iter().for_each(&mut add);
+    }
+    Ok(v)
+}
+
+/// Log-spaced frequency grid covering every system's dynamics.
+pub fn freq_grid(gs: &[&Lti], per_decade: usize) -> Result<Vec<f64>> {
+    let mut lo = f64::INFINITY;
+    let mut hi = 0.0f64;
+    let mut nyq = f64::INFINITY;
+    for g in gs {
+        for w in corner_freqs(g)? {
+            lo = lo.min(w);
+            hi = hi.max(w);
+        }
+        if g.is_discrete() {
+            nyq = nyq.min(std::f64::consts::PI / g.ts);
+        }
+    }
+    if !lo.is_finite() {
+        lo = 1.0;
+        hi = 1.0;
+    }
+    let mut e0 = lo.log10().floor() - 1.0;
+    let mut e1 = hi.log10().ceil() + 1.0;
+    if nyq.is_finite() {
+        e1 = e1.min(nyq.log10());
+        e0 = e0.min(e1 - 2.0);
+    }
+    Ok(logspace(e0, e1, ((e1 - e0) * per_decade as f64).ceil().max(200.0) as usize))
+}
+
+pub fn logspace(e0: f64, e1: f64, n: usize) -> Vec<f64> {
+    (0..n).map(|i| 10f64.powf(e0 + (e1 - e0) * i as f64 / (n - 1).max(1) as f64)).collect()
+}
+
+/// Frequency response in factored form: magnitude and continuous phase (degrees).
+pub struct FreqResp {
+    z: Vec<C>,
+    p: Vec<C>,
+    k: f64,
+    ts: f64,
+}
+
+impl FreqResp {
+    pub fn new(g: &Lti) -> Result<FreqResp> {
+        g.require_siso("a frequency response")?;
+        let (z, p, k) = g.zpk_data()?;
+        Ok(FreqResp { z: z.into_iter().map(C::from).collect(), p: p.into_iter().map(C::from).collect(), k, ts: g.ts })
+    }
+    fn point(&self, w: f64) -> C {
+        if self.ts > 0.0 { C::new(0.0, w * self.ts).exp() } else { C::new(0.0, w) }
+    }
+    /// (magnitude, phase in degrees). The phase is the sum of the factor angles,
+    /// so it is continuous in w without unwrapping.
+    pub fn at(&self, w: f64) -> (f64, f64) {
+        let s = self.point(w);
+        let mut mag = self.k.abs();
+        let mut ph = if self.k < 0.0 { 180.0 } else { 0.0 };
+        for z in &self.z {
+            let f = s - *z;
+            mag *= f.abs();
+            ph += f.arg().to_degrees();
+        }
+        for p in &self.p {
+            let f = s - *p;
+            mag /= f.abs();
+            ph -= f.arg().to_degrees();
+        }
+        (mag, ph)
+    }
+    pub fn complex(&self, w: f64) -> C {
+        let (m, ph) = self.at(w);
+        C::new(m * ph.to_radians().cos(), m * ph.to_radians().sin())
+    }
+    /// Magnitudes and phases over a grid; the phase is unwrapped across poles on the axis.
+    pub fn bode(&self, w: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let (mut mag, mut ph): (Vec<f64>, Vec<f64>) = w.iter().map(|&x| self.at(x)).unzip();
+        for i in 1..ph.len() {
+            let d = ph[i] - ph[i - 1];
+            if d.abs() > 180.0 {
+                let shift = (d / 360.0).round() * 360.0;
+                ph[i] -= shift;
+            }
+        }
+        for m in mag.iter_mut() {
+            if m.is_nan() {
+                *m = f64::INFINITY;
+            }
+        }
+        (mag, ph)
+    }
+}
+
+fn bisect(mut lo: f64, mut hi: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let (mut flo, _) = (f(lo), f(hi));
+    for _ in 0..60 {
+        let mid = (lo * hi).sqrt();
+        let fm = f(mid);
+        if (fm < 0.0) == (flo < 0.0) {
+            lo = mid;
+            flo = fm;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo * hi).sqrt()
+}
+
+/// Gain margin (absolute), phase margin (deg), and the two crossover frequencies.
+pub struct Margins {
+    pub gm: f64,
+    pub pm: f64,
+    pub wcg: f64,
+    pub wcp: f64,
+}
+
+pub fn margins(g: &Lti) -> Result<Margins> {
+    let fr = FreqResp::new(g)?;
+    let base = freq_grid(&[g], 50)?;
+    let (e0, mut e1) = (base[0].log10() - 2.0, base[base.len() - 1].log10() + 2.0);
+    if g.is_discrete() {
+        e1 = e1.min((std::f64::consts::PI / g.ts).log10());
+    }
+    let w = logspace(e0, e1, ((e1 - e0) * 200.0) as usize);
+    let (mag, ph) = fr.bode(&w);
+    let lm = |x: f64| fr.at(x).0.ln();
+    // gain crossovers: |G| = 1
+    let mut best_pm: Option<(f64, f64)> = None;
+    for i in 1..w.len() {
+        let (a, b) = (mag[i - 1].ln(), mag[i].ln());
+        if a.is_finite() && b.is_finite() && (a == 0.0 || (a < 0.0) != (b < 0.0)) {
+            let wc = if a == 0.0 { w[i - 1] } else { bisect(w[i - 1], w[i], lm) };
+            let mut pm = fr.at(wc).1 + 180.0;
+            pm -= 360.0 * ((pm + 180.0) / 360.0).floor();
+            if pm > 180.0 {
+                pm -= 360.0;
+            }
+            if best_pm.is_none_or(|(p, _)| pm.abs() < p.abs()) {
+                best_pm = Some((pm, wc));
+            }
+        }
+    }
+    // phase crossovers: phase = -180 (mod 360)
+    let mut best_gm: Option<(f64, f64)> = None;
+    for i in 1..w.len() {
+        let (a, b) = (ph[i - 1], ph[i]);
+        let ka = ((a + 180.0) / 360.0).floor();
+        let kb = ((b + 180.0) / 360.0).floor();
+        if ka != kb && (a - b).abs() < 180.0 {
+            let target = 360.0 * ka.max(kb) - 180.0;
+            let (wl, wh) = (w[i - 1], w[i]);
+            // phase at the refined point, continued from the grid point
+            let off = a - fr.at(wl).1;
+            let wc = bisect(wl, wh, |x| fr.at(x).1 + off - target);
+            let m = fr.at(wc).0;
+            if m > 0.0 && m.is_finite() {
+                let gm = 1.0 / m;
+                if best_gm.is_none_or(|(g0, _)| gm.ln().abs() < f64::ln(g0).abs()) {
+                    best_gm = Some((gm, wc));
+                }
+            }
+        }
+    }
+    let (gm, wcg) = best_gm.unwrap_or((f64::INFINITY, f64::NAN));
+    let (pm, wcp) = best_pm.unwrap_or((f64::INFINITY, f64::NAN));
+    Ok(Margins { gm, pm, wcg, wcp })
+}
+
+// ------------------------------------------------------------ root locus
+
+/// Closed-loop poles of den + k·num for each gain, matched into branches.
+/// Returns (real parts, imaginary parts) as n×len(k) matrices.
+pub fn rlocus(g: &Lti, ks: &[f64]) -> Result<(Matrix, Matrix)> {
+    g.require_siso("rlocus")?;
+    let (num, den) = g.tf_data()?;
+    let n = den.len() - 1;
+    if poly::degree(&num) > n {
+        return Err(Error::msg("rlocus needs a proper system (no more zeros than poles)"));
+    }
+    let mut re = Matrix::zeros(n, ks.len());
+    let mut im = Matrix::zeros(n, ks.len());
+    let mut prev: Vec<C> = Vec::new();
+    for (j, &k) in ks.iter().enumerate() {
+        let cl = poly::add(&den, &poly::scale(&num, k));
+        let mut r: Vec<C> = poly::roots(&cl)?.into_iter().map(C::from).collect();
+        // roots that went to infinity (leading coefficient cancelled) stay far away
+        while r.len() < n {
+            r.push(C::new(f64::NAN, f64::NAN));
+        }
+        if !prev.is_empty() {
+            // greedy nearest-neighbour matching to the previous gain's roots
+            let mut out = vec![C::new(f64::NAN, f64::NAN); n];
+            let mut used = vec![false; n];
+            for (i, p) in prev.iter().enumerate() {
+                let best = (0..n)
+                    .filter(|&q| !used[q])
+                    .min_by(|&a, &b| {
+                        let da = (r[a] - *p).abs();
+                        let db = (r[b] - *p).abs();
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap_or(i);
+                used[best] = true;
+                out[i] = r[best];
+            }
+            r = out;
+        }
+        for (i, c) in r.iter().enumerate() {
+            re.set(i, j, c.re);
+            im.set(i, j, c.im);
+        }
+        prev = r.iter().map(|c| if c.re.is_nan() { C::new(1e300, 0.0) } else { *c }).collect();
+    }
+    Ok((re, im))
+}
+
+/// A default gain grid: 0, then log-spaced up to a gain where the branches
+/// have reached their zeros or run well past the pole/zero pattern.
+pub fn rlocus_gains(g: &Lti) -> Result<Vec<f64>> {
+    let (num, den) = g.tf_data()?;
+    let num = poly::trim(&num);
+    let nl = num.iter().rev().find(|v| **v != 0.0).copied().unwrap_or(1.0);
+    let dl = den.iter().rev().find(|v| **v != 0.0).copied().unwrap_or(1.0);
+    let k0 = (dl / nl).abs().max(1e-12);
+    let radius = g.poles()?.iter().chain(&g.zeros()?).map(|r| r.0.hypot(r.1)).fold(1.0f64, f64::max);
+    let mut kmax = k0;
+    if num.len() < den.len() {
+        for _ in 0..80 {
+            let r = poly::roots(&poly::add(&den, &poly::scale(&num, kmax)))?;
+            if r.iter().any(|r| r.0.hypot(r.1) > 4.0 * radius) {
+                break;
+            }
+            kmax *= 1.5;
+        }
+    } else {
+        kmax = k0 * 1e3;
+    }
+    let mut ks = vec![0.0];
+    ks.extend(logspace((kmax * 1e-4).log10(), kmax.log10(), 400));
+    Ok(ks)
+}

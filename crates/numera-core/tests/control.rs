@@ -1,0 +1,270 @@
+//! Control toolbox checks against textbook results.
+
+use numera_core::{Interpreter, Value};
+
+fn run(src: &str) -> Interpreter {
+    let mut it = Interpreter::new();
+    if let Err(e) = it.eval(src) {
+        panic!("{src}\n{e}");
+    }
+    it
+}
+fn num(it: &Interpreter, n: &str) -> Vec<f64> {
+    it.get_var(n).unwrap_or_else(|| panic!("no variable {n}")).to_matrix().unwrap().data
+}
+fn scalar(it: &Interpreter, n: &str) -> f64 {
+    let v = num(it, n);
+    assert_eq!(v.len(), 1, "{n} = {v:?}");
+    v[0]
+}
+fn close(a: &[f64], b: &[f64], tol: f64) {
+    assert_eq!(a.len(), b.len(), "{a:?} vs {b:?}");
+    for (x, y) in a.iter().zip(b) {
+        assert!((x - y).abs() <= tol * y.abs().max(1.0), "{a:?} vs {b:?}");
+    }
+}
+fn shown(it: &mut Interpreter, src: &str) -> String {
+    it.eval(src).unwrap_or_else(|e| panic!("{src}\n{e}"))
+}
+
+#[test]
+fn model_display_and_conversions() {
+    let mut it = Interpreter::new();
+    assert_eq!(shown(&mut it, "G = tf([1 2], [1 3 2])"), "G(s) = (s + 2) / (s^2 + 3 s + 2)\n");
+    assert_eq!(shown(&mut it, "s = tf(\"s\"); H = 4 / (s^2 + 2*s + 4)"), "H(s) = 4 / (s^2 + 2 s + 4)\n");
+    assert_eq!(shown(&mut it, "Z = zpk(G)"), "Z(s) = (s + 2) / ((s + 1) (s + 2))\n");
+    assert_eq!(shown(&mut it, "P = zpk([], [-1 2; -1 -2; 0 0], -3)"), "P(s) = -3 / (s (s^2 + 2 s + 5))\n");
+    assert_eq!(shown(&mut it, "D = tf(1, [1 -0.5], 0.1)"), "D(z) = 1 / (z - 0.5)\n  Sample time: 0.1 s\n");
+    assert_eq!(shown(&mut it, "M = minreal(G)"), "M(s) = 1 / (s + 1)\n");
+    assert!(shown(&mut it, "S = ss(H)").starts_with("S = state-space model: 2 states, 1 input, 1 output (continuous)"));
+    // round trips
+    let it = run("G = tf([2 3], [1 4 5 6]); [n, d] = tfdata(tf(ss(G))); [n2, d2] = tfdata(tf(zpk(G))); c = class(zpk(G));");
+    close(&num(&it, "n"), &[2.0, 3.0], 1e-9);
+    close(&num(&it, "d"), &[1.0, 4.0, 5.0, 6.0], 1e-9);
+    close(&num(&it, "n2"), &[2.0, 3.0], 1e-9);
+    close(&num(&it, "d2"), &[1.0, 4.0, 5.0, 6.0], 1e-9);
+    assert_eq!(it.get_var("c"), Some(&Value::Str("zpk".into())));
+    // poles and zeros: real column, or [re im] columns when complex
+    let it = run("p = pole(tf(1, [1 3 2])); q = pole(tf(1, [1 2 5])); z = zero(tf([1 -1], [1 2 5]));");
+    close(&num(&it, "p"), &[-1.0, -2.0], 1e-12);
+    close(&num(&it, "q"), &[-1.0, -1.0, 2.0, -2.0], 1e-12);
+    close(&num(&it, "z"), &[1.0], 1e-12);
+}
+
+#[test]
+fn interconnection_and_operators() {
+    let it = run(
+        "s = tf(\"s\"); G = 1 / (s * (s + 1)); \
+         [n1, d1] = tfdata(feedback(G, 1)); \
+         [n2, d2] = tfdata(G / (1 + G)); \
+         [n3, d3] = tfdata(series(tf(1, [1 1]), tf(2, [1 2]))); \
+         [n4, d4] = tfdata(parallel(tf(1, [1 1]), tf(1, [1 2]))); \
+         [n5, d5] = tfdata(feedback(G, 1, +1)); \
+         [n6, d6] = tfdata(-G^2); \
+         [n7, d7] = tfdata(tf(feedback(ss(G), 1)));",
+    );
+    close(&num(&it, "n1"), &[1.0], 1e-12);
+    close(&num(&it, "d1"), &[1.0, 1.0, 1.0], 1e-12);
+    // G/(1+G) without cancellation has the same poles plus the extra factor
+    let d2 = num(&it, "d2");
+    assert_eq!(d2.len(), 5);
+    close(&num(&it, "n3"), &[2.0], 1e-12);
+    close(&num(&it, "d3"), &[1.0, 3.0, 2.0], 1e-12);
+    close(&num(&it, "n4"), &[2.0, 3.0], 1e-12);
+    close(&num(&it, "d4"), &[1.0, 3.0, 2.0], 1e-12);
+    close(&num(&it, "d5"), &[1.0, 1.0, -1.0], 1e-12);
+    close(&num(&it, "n6"), &[-1.0], 1e-12);
+    close(&num(&it, "d6"), &[1.0, 2.0, 1.0, 0.0, 0.0], 1e-12);
+    close(&num(&it, "n7"), &[1.0], 1e-9);
+    close(&num(&it, "d7"), &[1.0, 1.0, 1.0], 1e-9);
+
+    // a MIMO state-space feedback loop: closed-loop A matrix is A - B K C
+    let it = run("A = [0 1; -2 -3]; B = eye(2); C = eye(2); sys = feedback(ss(A, B, C, 0), 2 * eye(2)); [Ac, Bc] = ssdata(sys);");
+    close(&num(&it, "Ac"), &[-2.0, -2.0, 1.0, -5.0], 1e-12);
+
+    let mut it = Interpreter::new();
+    let err = it.eval("tf(1, [1 1]) * tf(1, [1 1], 0.1)").unwrap_err();
+    assert!(err.message.contains("different sample times"), "{err}");
+    let err = it.eval("x = tf(1, [1 1]) + [1 2]").unwrap_err();
+    assert!(err.to_string().contains("system") || err.to_string().contains("size"), "{err}");
+}
+
+#[test]
+fn second_order_step_overshoot() {
+    // ζ = 0.5, ωn = 2: overshoot e^(-πζ/√(1-ζ²)) = 16.30 %, peak time π/(ωn √(1-ζ²))
+    let z: f64 = 0.5;
+    let wn: f64 = 2.0;
+    let it = run(
+        "G = tf(4, [1 2 4]); [y, t] = step(G, 0:0.001:8); pk = max(y); yend = y(end); \
+         [os, tr, ts, peak, tp, yf] = stepinfo(G);",
+    );
+    let os_exact = (-std::f64::consts::PI * z / (1.0 - z * z).sqrt()).exp();
+    let tp_exact = std::f64::consts::PI / (wn * (1.0 - z * z).sqrt());
+    close(&[scalar(&it, "pk")], &[1.0 + os_exact], 1e-6);
+    close(&[scalar(&it, "yend")], &[1.0], 1e-3);
+    close(&[scalar(&it, "os")], &[100.0 * os_exact], 1e-3);
+    assert!((scalar(&it, "tp") - tp_exact).abs() < 0.02);
+    close(&[scalar(&it, "yf")], &[1.0], 1e-12);
+    // 2 % settling time is about 4 / (ζ ωn) = 4 s
+    let ts = scalar(&it, "ts");
+    assert!((3.0..4.5).contains(&ts), "settling time {ts}");
+}
+
+#[test]
+fn impulse_and_lsim() {
+    let it = run("[y, t] = impulse(tf(1, [1 1]), 0:0.01:3); e = max(abs(y - exp(-t)));");
+    assert!(scalar(&it, "e") < 1e-12);
+    // steady-state sine response amplitude equals |G(jw)|
+    let it = run(
+        "G = tf(1, [1 1]); t = 0:0.001:30; u = sin(2 * t); [y, tt] = lsim(G, u, t); \
+         amp = max(abs(y(end-4000:end))); [m, p, w] = bode(G, [2 3 4]);",
+    );
+    close(&[scalar(&it, "amp")], &[1.0 / 5f64.sqrt()], 1e-3);
+    close(&num(&it, "m")[..1], &[1.0 / 5f64.sqrt()], 1e-12);
+    close(&num(&it, "p")[..1], &[-(2f64.atan().to_degrees())], 1e-12);
+    // lsim from an initial state with zero input: x' = -x
+    let it = run("sys = ss(-1, 1, 1, 0); t = 0:0.1:1; [y, tt] = lsim(sys, zeros(size(t)), t, 2); e = max(abs(y' - 2 * exp(-t)));");
+    assert!(scalar(&it, "e") < 1e-12);
+    // discrete step of a first-order lag: y[k] = 1 - 0.5^k
+    let it = run("[y, t] = step(tf([0.5], [1 -0.5], 1), 5);");
+    close(&num(&it, "y"), &[0.0, 0.5, 0.75, 0.875, 0.9375, 0.96875], 1e-12);
+    close(&num(&it, "t"), &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], 1e-12);
+}
+
+#[test]
+fn margins_of_a_known_loop() {
+    // L(s) = 1 / (s (s + 1) (s + 2)): phase crossover at √2, |L(j√2)| = 1/6.
+    let it = run("[Gm, Pm, Wcg, Wcp] = margin(tf(1, [1 3 2 0]));");
+    close(&[scalar(&it, "Gm")], &[6.0], 1e-9);
+    close(&[scalar(&it, "Wcg")], &[2f64.sqrt()], 1e-9);
+    let wcp = scalar(&it, "Wcp");
+    let mag = 1.0 / (wcp * (wcp * wcp + 1.0).sqrt() * (wcp * wcp + 4.0).sqrt());
+    close(&[mag], &[1.0], 1e-9);
+    let pm = 180.0 - 90.0 - wcp.atan().to_degrees() - (wcp / 2.0).atan().to_degrees();
+    close(&[scalar(&it, "Pm")], &[pm], 1e-9);
+    assert!((pm - 53.41).abs() < 0.01);
+    // a loop that never crosses -180°: infinite gain margin
+    let it = run("[Gm, Pm, Wcg, Wcp] = margin(tf(10, [1 1]));");
+    assert!(scalar(&it, "Gm").is_infinite());
+    close(&[scalar(&it, "Pm")], &[180.0 - 99f64.sqrt().atan().to_degrees()], 1e-9);
+    // discrete: c2d keeps the gain margin close for a fast sample rate
+    let it = run("[Gm, Pm] = margin(c2d(tf(1, [1 3 2 0]), 0.01));");
+    assert!((scalar(&it, "Gm") - 6.0).abs() < 0.15);
+}
+
+#[test]
+fn discretization_known_values() {
+    // ZOH of 1/(s+1): (1 - e^-T) / (z - e^-T)
+    let it = run("[n, d] = tfdata(c2d(tf(1, [1 1]), 0.1)); [n2, d2] = tfdata(c2d(tf(1, [1 1]), 0.1, \"tustin\"));");
+    let a = (-0.1f64).exp();
+    close(&num(&it, "n"), &[1.0 - a], 1e-12);
+    close(&num(&it, "d"), &[1.0, -a], 1e-12);
+    // Tustin: T/(2+T) (z + 1) / (z - (2-T)/(2+T))
+    close(&num(&it, "n2"), &[0.1 / 2.1, 0.1 / 2.1], 1e-12);
+    close(&num(&it, "d2"), &[1.0, -1.9 / 2.1], 1e-12);
+    // round trips
+    let it = run(
+        "G = tf([1 3], [1 2 5]); [n, d] = tfdata(d2c(c2d(G, 0.05))); [n2, d2] = tfdata(d2c(c2d(G, 0.05, \"tustin\"), \"tustin\")); \
+         g = dcgain(c2d(G, 0.2));",
+    );
+    close(&num(&it, "n"), &[1.0, 3.0], 1e-7);
+    close(&num(&it, "d"), &[1.0, 2.0, 5.0], 1e-7);
+    close(&num(&it, "n2"), &[1.0, 3.0], 1e-9);
+    close(&num(&it, "d2"), &[1.0, 2.0, 5.0], 1e-9);
+    close(&[scalar(&it, "g")], &[0.6], 1e-9);
+}
+
+#[test]
+fn lqr_solves_the_riccati_equation() {
+    // double integrator, Q = I, R = 1: K = [1 √3]
+    let it = run("[K, S, e] = lqr([0 1; 0 0], [0; 1], eye(2), 1);");
+    close(&num(&it, "K"), &[1.0, 3f64.sqrt()], 1e-10);
+    close(&num(&it, "S"), &[3f64.sqrt(), 1.0, 1.0, 3f64.sqrt()], 1e-10);
+    close(&num(&it, "e"), &[-3f64.sqrt() / 2.0, -3f64.sqrt() / 2.0, 0.5, -0.5], 1e-10);
+    // CARE residual for an unstable, multi-input system
+    let it = run(
+        "A = [1 2 0; -1 0.5 1; 0 3 -2]; B = [1 0; 0 0; 0 1]; Q = diag([1 2 3]); R = [2 0.5; 0.5 1]; \
+         [K, X] = lqr(A, B, Q, R); res = norm(A'*X + X*A - X*B*inv(R)*B'*X + Q); \
+         k2 = norm(K - inv(R)*B'*X); ev = eig(A - B*K, \"parts\"); cl = max(ev(:, 1)); sym = norm(X - X');",
+    );
+    assert!(scalar(&it, "res") < 1e-9, "CARE residual {}", scalar(&it, "res"));
+    assert!(scalar(&it, "k2") < 1e-9);
+    assert!(scalar(&it, "cl") < 0.0);
+    assert!(scalar(&it, "sym") < 1e-12);
+    // DARE residual
+    let it = run(
+        "A = [1.1 0.2; 0 0.9]; B = [0; 1]; Q = eye(2); R = 1; [K, X] = dlqr(A, B, Q, R); \
+         res = norm(A'*X*A - X - A'*X*B*inv(R + B'*X*B)*B'*X*A + Q); r = max(abs(eig(A - B*K)));",
+    );
+    assert!(scalar(&it, "res") < 1e-9);
+    assert!(scalar(&it, "r") < 1.0);
+    // lyap
+    let it = run("A = [-1 2; 0 -3]; Q = [1 0; 0 2]; X = lyap(A, Q); r = norm(A*X + X*A' + Q);");
+    assert!(scalar(&it, "r") < 1e-12);
+    // not stabilizable
+    let mut it = Interpreter::new();
+    assert!(it.eval("lqr([1 0; 0 1], [1; 0], eye(2), 1)").unwrap_err().message.contains("stabilizing"));
+}
+
+#[test]
+fn pole_placement_hits_its_targets() {
+    // SISO (Ackermann), complex targets
+    let it = run(
+        "A = [0 1 0; 0 0 1; -1 -2 -3]; B = [0; 0; 1]; K = place(A, B, [-2 1; -2 -1; -5 0]); p = eig(A - B*K, \"parts\");",
+    );
+    let p = num(&it, "p");
+    let mut got: Vec<(f64, f64)> = (0..3).map(|i| (p[i], p[i + 3])).collect();
+    got.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let want = [(-5.0, 0.0), (-2.0, -1.0), (-2.0, 1.0)];
+    for (g, w) in got.iter().zip(want) {
+        assert!((g.0 - w.0).abs() < 1e-8 && (g.1 - w.1).abs() < 1e-8, "{got:?}");
+    }
+    // ctrl canonical: K = desired coefficients - open-loop coefficients
+    close(&num(&it, "K"), &[25.0 - 1.0, 25.0 - 2.0, 9.0 - 3.0], 1e-9);
+    // multi-input
+    let it = run(
+        "A = [0 1 0 0; 0 0 1 0; 0 0 0 1; 1 -2 3 -1]; B = [0 0; 1 0; 0 0; 0 1]; \
+         K = place(A, B, [-1 -2 -3 -4]); p = sort(eig(A - B*K));",
+    );
+    close(&num(&it, "p"), &[-4.0, -3.0, -2.0, -1.0], 1e-7);
+    // controllability / observability
+    let it = run("A = [0 1; -2 -3]; Wc = ctrb(A, [0; 1]); Wo = obsv(A, [1 0]); r = rank(ctrb(ss(A, [0; 1], [1 0], 0)));");
+    close(&num(&it, "Wc"), &[0.0, 1.0, 1.0, -3.0], 1e-12);
+    close(&num(&it, "Wo"), &[1.0, 0.0, 0.0, 1.0], 1e-12);
+    close(&[scalar(&it, "r")], &[2.0], 0.0);
+    let mut it = Interpreter::new();
+    assert!(it.eval("place([1 0; 0 2], [1; 0], [-1 -2])").unwrap_err().message.contains("not controllable"));
+}
+
+#[test]
+fn root_locus_starts_at_the_open_loop_poles() {
+    let it = run("[re, im, k] = rlocus(tf(1, [1 3 2 0]), [0 6]);");
+    let re = num(&it, "re");
+    let im = num(&it, "im");
+    // k = 0: poles 0, -1, -2 (column-major: the first column holds the k = 0 poles)
+    let mut k0: Vec<f64> = re[..3].to_vec();
+    k0.sort_by(f64::total_cmp);
+    close(&k0, &[-2.0, -1.0, 0.0], 1e-9);
+    // k = 6 is the gain margin: a pair on the imaginary axis at ±j√2
+    let w: Vec<f64> = im[3..].iter().map(|v| v.abs()).collect();
+    assert!(w.iter().filter(|v| (**v - 2f64.sqrt()).abs() < 1e-6).count() == 2, "{re:?} {im:?}");
+}
+
+#[test]
+fn plots_when_no_output_is_requested() {
+    let mut it = Interpreter::new();
+    it.eval("G = tf(1, [1 0.8 1]); step(G); bode(G); margin(G); nyquist(G); rlocus(G); impulse(G, c2d(G, 0.2)); lsim(G, ones(1, 101), 0:0.1:10)")
+        .unwrap();
+    let figs = it.take_figures();
+    assert_eq!(figs.len(), 7);
+    assert_eq!(figs[1].panels.len(), 2);
+    assert!(figs[1].panels.iter().all(|p| p.xlog));
+    assert!(figs[2].title.as_deref().unwrap().starts_with("Gm = Inf, Pm = "));
+    assert_eq!(figs[5].series[1].kind, numera_core::plot::PlotKind::Stairs);
+    for f in &figs {
+        assert!(f.to_svg().starts_with("<svg"));
+    }
+    // with an output: values, no figure
+    it.eval("[y, t] = step(G);").unwrap();
+    assert!(it.take_figures().is_empty());
+}

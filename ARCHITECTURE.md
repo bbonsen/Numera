@@ -35,6 +35,7 @@ symbolic math, written in Rust. It combines:
 numera/
 ├── crates/
 │   ├── numera-core/      language: lexer, parser, interpreter, values, builtins   [MVP done]
+│   │   └── control/      LTI models, responses, margins, LQR, pole placement        [phase 5 done]
 │   ├── numera-plot/      plot spec + SVG/PNG/PDF renderers                          [MVP: SVG line plots in core]
 │   ├── (notebook)        .nmd notebook format, execution, export                    [MVP: numera-core::notebook]
 │   ├── numera-sim/       block diagrams, ODE solvers, C code generation             [MVP done]
@@ -274,7 +275,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, function help, HTML export, browser mode. Next: CodeMirror editor, interrupting long runs, file browser, PDF export, installers in CI for all three OSes. |
 | **3 — Plots & data** | `numera-plot` with 25+ plot types; `numera-data` with Polars tables and file readers. |
 | **4 — Symbolic** | `numera-sym` phase 1; LaTeX output in notebooks; PDF export via Typst. |
-| **5 — Control toolbox** | `tf`, `ss`, `zpk`, `c2d`, `bode`, `nyquist`, `rlocus`, `step`, `lqr`, `place`, `margin`. |
+| **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal`, `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. Log axes and stacked panels in the SVG renderer. Next: MIMO transfer-function matrices and transmission zeros, `sigma`/`nichols`/`pzmap`, Kalman filter (`kalman`, `lqe`), `pid`/`pidtune`, time delays, Kalman/Schur-based `minreal` for state space, interactive plots in the app. |
 | **6 — Simulator** | Graphical editor, subsystems, adaptive & stiff solvers, zero crossings, discrete multirate. |
 | **7 — Firmware** | Target packages (STM32, RP2040, ESP32), fixed-point, SIL back-to-back tests, HIL hooks. |
 
