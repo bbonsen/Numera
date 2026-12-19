@@ -1,17 +1,31 @@
 //! # numera-sim
 //!
-//! Block-diagram models ([`Model`]), a fixed-step simulator ([`simulate`]) and a C99 code
-//! generator ([`generate_c`]) for model-based firmware design.
+//! Block-diagram models ([`Model`]) with subsystems, a simulator ([`simulate`]) with
+//! fixed-step, adaptive and stiff solvers, zero-crossing events and multirate discrete
+//! blocks, and a C99 code generator ([`generate_c`]) for model-based firmware design.
 
 pub mod codegen;
 pub mod engine;
 pub mod model;
+pub mod ode;
 
 pub use codegen::{generate_c, GeneratedCode};
-pub use engine::{simulate, Compiled, SimResult};
-pub use model::{Block, BlockKind, Model, Solver};
+pub use engine::{simulate, Compiled, SimResult, SimStats};
+pub use model::{flatten, Block, BlockKind, Model, Reset, Solver};
 
 use numera_core::{Error, Interpreter, Matrix, Value};
+
+/// A line plot of every recorded signal against time.
+pub fn result_figure(title: &str, r: &SimResult) -> numera_core::plot::Figure {
+    use numera_core::plot::{Figure, PlotKind, Series};
+    Figure {
+        title: Some(title.to_string()),
+        xlabel: Some("time [s]".into()),
+        grid: true,
+        series: r.signals.iter().map(|(k, v)| Series { x: r.t.clone(), y: v.clone(), label: Some(k.clone()), kind: PlotKind::Line }).collect(),
+        ..Default::default()
+    }
+}
 
 /// Parse a model from JSON text.
 pub fn parse_model(json: &str) -> Result<Model, String> {
