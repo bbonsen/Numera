@@ -2,7 +2,7 @@
 //! roots, and factorization into irreducible factors over ℚ; plus [`factor`] for
 //! expressions.
 
-use crate::algebra::{cancel, expand, numden};
+use crate::algebra::{cancel, expand_poly as expand, numden};
 use crate::eval::Complex;
 use crate::expr::{Expr, Node};
 use crate::mpoly::{self, P};

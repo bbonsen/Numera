@@ -1,6 +1,6 @@
 //! Differentiation, Taylor expansion and integration.
 
-use crate::algebra::{cancel, coeffs, expand, numden, subs};
+use crate::algebra::{cancel, coeffs, expand, expand_poly, numden, subs};
 use crate::expr::{Const, Expr, Func, Node};
 use crate::num::Num;
 use crate::poly::{factor_upoly, UPoly};
@@ -308,12 +308,12 @@ fn substitution(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
 fn rational(g: &Expr, x: &Expr) -> Option<Expr> {
     let (n, d) = numden(&cancel(g));
     if d.free_of(x) {
-        let p = UPoly::from_expr(&expand(&n), x)?;
+        let p = UPoly::from_expr(&expand_poly(&n), x)?;
         let p = p.scale(d.as_num()?.recip());
         return Some(poly_integral(&p, x));
     }
-    let pn = UPoly::from_expr(&expand(&n), x)?;
-    let pd = UPoly::from_expr(&expand(&d), x)?;
+    let pn = UPoly::from_expr(&expand_poly(&n), x)?;
+    let pd = UPoly::from_expr(&expand_poly(&d), x)?;
     if !pn.is_exact() || !pd.is_exact() {
         return None;
     }

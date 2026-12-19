@@ -275,7 +275,7 @@ pub fn solve_linear_system(eqs: &[Expr], vars: &[Expr]) -> Result<Vec<Expr>, Str
     let zero_subs: Vec<(Expr, Expr)> = vars.iter().map(|v| (v.clone(), Expr::zero())).collect();
     let mut rows: Vec<Vec<Expr>> = Vec::new();
     for e in &es {
-        let e = expand(e);
+        let e = crate::algebra::expand_poly(e);
         let mut row = Vec::new();
         for v in vars {
             let c = cancel(&crate::calculus::diff(&e, v));

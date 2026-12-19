@@ -43,6 +43,16 @@ fn mul_expanded(a: &Expr, b: &Expr) -> Expr {
 /// Multiply out products and positive integer powers of sums; also `e^(a+b) → e^a·e^b` and
 /// `sin`/`cos` of sums and integer multiples.
 pub fn expand(e: &Expr) -> Expr {
+    expand_with(e, true)
+}
+
+/// Polynomial expansion only: products and powers of sums, no trig or `exp` rewriting.
+pub fn expand_poly(e: &Expr) -> Expr {
+    expand_with(e, false)
+}
+
+fn expand_with(e: &Expr, full: bool) -> Expr {
+    let expand = |x: &Expr| expand_with(x, full);
     match e.node() {
         Node::Num(_) | Node::Sym(_) | Node::Const(_) => e.clone(),
         Node::Add(v) => Expr::add(v.iter().map(expand).collect()),
@@ -70,14 +80,14 @@ pub fn expand(e: &Expr) -> Expr {
                     }
                 }
             }
-            if matches!(b.node(), Node::Const(Const::E)) {
+            if full && matches!(b.node(), Node::Const(Const::E)) {
                 if let Node::Add(ts) = x.node() {
                     return Expr::mul(ts.iter().map(|t| t.exp()).collect());
                 }
             }
             Expr::pow(b, x)
         }
-        Node::Fun(f @ (Func::Sin | Func::Cos), a) => {
+        Node::Fun(f @ (Func::Sin | Func::Cos), a) if full => {
             let a = expand(a);
             match trig_split(&a) {
                 Some((u, w)) => {
@@ -199,9 +209,9 @@ pub fn cancel(e: &Expr) -> Expr {
     }
     let e = map_fun_args(e, &cancel);
     let (n, d) = numden(&e);
-    let (n, d) = (expand(&n), expand(&d));
+    let (n, d) = (expand_poly(&n), expand_poly(&d));
     if let Some(k) = d.as_num() {
-        return expand(&(n / Expr::num(k)));
+        return expand_poly(&(n / Expr::num(k)));
     }
     let Some((vars, pn, pd)) = as_polys(&n, &d) else {
         return Expr::mul_raw(vec![n, d.recip()]);
@@ -215,7 +225,7 @@ pub fn cancel(e: &Expr) -> Expr {
     let coef = cn.div(cd);
     let (ne, de) = (mpoly::to_expr(&pn, &vars), mpoly::to_expr(&pd, &vars));
     if de.is_one() {
-        return expand(&(Expr::num(coef) * ne));
+        return expand_poly(&(Expr::num(coef) * ne));
     }
     Expr::mul_raw(vec![Expr::num(coef), ne, de.recip()])
 }
@@ -267,7 +277,13 @@ pub fn simplify(e: &Expr) -> Expr {
     }
     let e = map_fun_args(e, &simplify);
     let c = cancel(&e);
-    let mut cands = vec![c.clone(), e.clone()];
+    // a sum of fractions is shown combined (1/x + 1/y → (x + y)/(x*y)) unless something is simpler
+    let sum_of_fractions = matches!(e.node(), Node::Add(_))
+        && e.terms().iter().any(|t| t.factors().iter().any(|f| matches!(f.node(), Node::Pow(_, x) if x.is_negative_term())));
+    let mut cands = vec![c.clone()];
+    if !sum_of_fractions {
+        cands.push(e.clone());
+    }
     let has_trig = |x: &Expr| {
         let mut found = false;
         x.map(&mut |n| {
@@ -278,22 +294,30 @@ pub fn simplify(e: &Expr) -> Expr {
         });
         found
     };
+    let mut trig = Vec::new();
     if has_trig(&e) {
         let t = tan_to_sincos(&e);
         for (a, b) in [(Func::Sin, Func::Cos), (Func::Cos, Func::Sin)] {
-            let r = cancel(&expand(&trig_rewrite(&expand(&t), a, b)));
-            cands.push(r);
+            trig.push(cancel(&expand(&trig_rewrite(&expand(&t), a, b))));
         }
     }
     let base: Vec<Expr> = cands.clone();
     for x in &base {
         cands.push(crate::poly::factor(x));
     }
-    cands.push(expand(&e));
+    if !sum_of_fractions {
+        cands.push(expand_poly(&e));
+    }
     let mut best = cands[0].clone();
     for x in cands.into_iter().skip(1) {
         if complexity(&x) < complexity(&best) {
             best = x;
+        }
+    }
+    // trig rewrites (which expand sin(2x) and the like) must win clearly
+    for x in trig.iter().chain(trig.iter().map(crate::poly::factor).collect::<Vec<_>>().iter()) {
+        if complexity(x) + 1 < complexity(&best) {
+            best = x.clone();
         }
     }
     best
@@ -308,7 +332,7 @@ pub fn is_zero(e: &Expr) -> bool {
 
 /// Group terms by their dependence on `x`: `a·x + b·x + c → (a + b)·x + c`.
 pub fn collect(e: &Expr, x: &Expr) -> Expr {
-    let ex = expand(e);
+    let ex = expand_poly(e);
     let mut keys: Vec<Expr> = Vec::new();
     let mut groups: Vec<Vec<Expr>> = Vec::new();
     for t in ex.terms() {
@@ -337,7 +361,7 @@ pub fn collect(e: &Expr, x: &Expr) -> Expr {
 /// Coefficients of a polynomial in `x`, lowest power first; `None` if `e` is not a
 /// polynomial in `x`.
 pub fn coeffs(e: &Expr, x: &Expr) -> Option<Vec<Expr>> {
-    let ex = expand(e);
+    let ex = expand_poly(e);
     let mut out: Vec<Vec<Expr>> = Vec::new();
     for t in ex.terms() {
         let (mut ind, mut k) = (vec![], 0usize);

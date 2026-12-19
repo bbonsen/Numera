@@ -1,0 +1,253 @@
+//! Symbolic math in the language: known derivatives, factorizations, solutions and
+//! integrals, plus display, conversions and the control-toolbox bridge.
+
+use numera_core::{Interpreter, Value};
+
+fn shown(it: &mut Interpreter, src: &str) -> String {
+    it.eval(src).unwrap_or_else(|e| panic!("{src}\n{e}"))
+}
+fn with_syms() -> Interpreter {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms x y s a b");
+    it
+}
+/// The value printed as `ans = …`.
+fn ans(it: &mut Interpreter, src: &str) -> String {
+    let out = shown(it, src);
+    out.strip_prefix("ans = ").unwrap_or_else(|| panic!("{src} printed {out}")).trim_end().to_string()
+}
+
+#[test]
+fn syms_and_arithmetic() {
+    let mut it = with_syms();
+    assert_eq!(shown(&mut it, "f = x^2 + 2*x + 1"), "f = x^2 + 2*x + 1\n");
+    assert_eq!(ans(&mut it, "x + x - 2*x"), "0");
+    assert_eq!(ans(&mut it, "(x*y)^2 / x"), "x*y^2");
+    assert_eq!(ans(&mut it, "class(x)"), "sym");
+    assert_eq!(ans(&mut it, "z = sym(\"z\"); z * 3 / 6"), "z/2");
+    assert_eq!(ans(&mut it, "sym(0.1) + 1/5"), "3/10");
+    assert_eq!(ans(&mut it, "sqrt(sym(8))"), "2*sqrt(2)");
+    assert_eq!(ans(&mut it, "cos(sym(pi)/3)"), "1/2");
+    assert_eq!(ans(&mut it, "exp(log(x))"), "x");
+    assert_eq!(ans(&mut it, "1 - x"), "1 - x");
+    assert_eq!(ans(&mut it, "str2sym(\"x^2 + sin(y)\")"), "x^2 + sin(y)");
+    // an anonymous function applied to a symbol builds an expression
+    assert_eq!(ans(&mut it, "g = @(t) t^2 + 1; g(x + 1)"), "(x + 1)^2 + 1");
+}
+
+#[test]
+fn derivatives() {
+    let mut it = with_syms();
+    let cases = [
+        ("diff(x^3, x)", "3*x^2"),
+        ("diff(sin(x^2), x)", "2*x*cos(x^2)"),
+        ("diff(x*exp(x))", "x*exp(x) + exp(x)"),
+        ("diff(log(x))", "1/x"),
+        ("diff(1/(x + 1))", "-1/(x + 1)^2"),
+        ("diff(atan(x))", "1/(x^2 + 1)"),
+        ("diff(x^5, x, 3)", "60*x^2"),
+        ("diff(x^2*y^3, x, y)", "6*x*y^2"),
+        ("diff(a*x^2 + b*x, x)", "2*a*x + b"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(ans(&mut it, src), want, "{src}");
+    }
+}
+
+#[test]
+fn simplification_edge_cases() {
+    let mut it = with_syms();
+    let cases = [
+        ("simplify(sin(x)^2 + cos(x)^2)", "1"),
+        ("simplify((x^2 - 1)/(x - 1))", "x + 1"),
+        ("simplify(x^2 + 2*x + 1)", "(x + 1)^2"),
+        ("simplify(tan(x)*cos(x))", "sin(x)"),
+        ("simplify(1/x + 1/y)", "(x + y)/(x*y)"),
+        ("simplify((x + 1)*(x - 1) - x^2)", "-1"),
+        ("simplify(exp(x)*exp(-x))", "1"),
+        ("expand((x + y)^3)", "x^3 + 3*x^2*y + 3*x*y^2 + y^3"),
+        ("expand(sin(x + y))", "sin(x)*cos(y) + sin(y)*cos(x)"),
+        ("collect(a*x + b*x + a*x^2, x)", "a*x^2 + x*(a + b)"),
+        ("x^0", "1"),
+        ("0*x", "0"),
+        ("(x^2)^3", "x^6"),
+        ("sqrt(sym(-4))", "2i"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(ans(&mut it, src), want, "{src}");
+    }
+}
+
+#[test]
+fn factorizations() {
+    let mut it = with_syms();
+    let cases = [
+        ("factor(x^2 - 1)", "(x - 1)*(x + 1)"),
+        ("factor(x^3 - 4*x)", "x*(x - 2)*(x + 2)"),
+        ("factor(2*x^2 - 2)", "2*(x - 1)*(x + 1)"),
+        ("factor(x^4 + 4)", "(x^2 - 2*x + 2)*(x^2 + 2*x + 2)"),
+        ("factor(6*x^2 - x - 1)", "(2*x - 1)*(3*x + 1)"),
+        ("factor(x^3 - 3*x^2 + 3*x - 1)", "(x - 1)^3"),
+        ("factor(x^2*y + x*y^2)", "x*y*(x + y)"),
+        ("factor((x^2 - 1)/(x^2 + 2*x + 1))", "(x - 1)/(x + 1)"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(ans(&mut it, src), want, "{src}");
+    }
+}
+
+fn column(it: &mut Interpreter, src: &str) -> Vec<String> {
+    shown(it, &format!("r__ = {src};"));
+    match it.get_var("r__") {
+        Some(Value::Sym(m)) => {
+            let mut v: Vec<String> = m.data.iter().map(|e| e.to_string()).collect();
+            v.sort();
+            v
+        }
+        other => panic!("{src} gave {other:?}"),
+    }
+}
+
+#[test]
+fn solutions() {
+    let mut it = with_syms();
+    assert_eq!(column(&mut it, "solve(2*x - 3 == 0, x)"), ["3/2"]);
+    assert_eq!(column(&mut it, "solve(x^2 == 4)"), ["-2", "2"]);
+    assert_eq!(column(&mut it, "solve(x^2 - 2*x - 1)"), ["1 + sqrt(2)", "1 - sqrt(2)"]);
+    assert_eq!(column(&mut it, "solve(x^2 + 1)"), ["-1i", "1i"]);
+    assert_eq!(column(&mut it, "solve(x^3 - 6*x^2 + 11*x - 6)"), ["1", "2", "3"]);
+    assert_eq!(column(&mut it, "solve(exp(x) == 2)"), ["log(2)"]);
+    assert_eq!(column(&mut it, "solve(a*x + b, x)"), ["-b/a"]);
+    assert_eq!(column(&mut it, "solve([x + y == 3, x - y == 1], [x y])"), ["1", "2"]);
+    // radicals for cubics and quartics: check numerically
+    shown(&mut it, "r = double(solve(x^3 - 3*x + 1)); q = double(solve(x^4 - 10*x^2 + 1));");
+    let r = it.get_var("r").unwrap().to_matrix().unwrap();
+    for v in &r.data {
+        assert!((v.powi(3) - 3.0 * v + 1.0).abs() < 1e-9);
+    }
+    assert_eq!(r.numel(), 3);
+    let q = it.get_var("q").unwrap().to_matrix().unwrap();
+    assert_eq!(q.numel(), 4);
+    for v in &q.data {
+        assert!((v.powi(4) - 10.0 * v * v + 1.0).abs() < 1e-8);
+    }
+    // degree 5 falls back to numeric roots
+    shown(&mut it, "p5 = solve(x^5 - x - 1);");
+    assert_eq!(it.get_var("p5").unwrap().size(), (5, 1));
+    shown(&mut it, "[x0, y0] = solve([2*x + y == 5, x - y == 1], [x y]);");
+    assert_eq!(it.get_var("x0").unwrap().to_matrix().unwrap().data, vec![2.0]);
+}
+
+#[test]
+fn integrals() {
+    let mut it = with_syms();
+    let cases = [
+        ("int(x^2)", "x^3/3"),
+        ("int(1/x)", "log(x)"),
+        ("int(cos(2*x))", "sin(2*x)/2"),
+        ("int(x*exp(x))", "exp(x)*(x - 1)"),
+        ("int(1/(x^2 + 1))", "atan(x)"),
+        ("int(x^2, x, 0, 3)", "9"),
+        ("int(sin(x), 0, sym(pi))", "2"),
+        ("int(exp(-a*x), x)", "-exp(-a*x)/a"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(ans(&mut it, src), want, "{src}");
+    }
+    // antiderivatives verified by differentiating back
+    for f in [
+        "x^2*sin(x)",
+        "x*log(x)",
+        "1/(x^2 - 1)",
+        "(x^3 + 1)/(x^2 + 2*x + 5)",
+        "1/(x^2 + 1)^2",
+        "1/((x - 1)^2*(x + 2))",
+        "x*exp(x^2)",
+        "sin(x)^3*cos(x)",
+        "x/sqrt(x^2 + 4)",
+    ] {
+        let out = ans(&mut it, &format!("isAlways(diff(int({f}), x) == {f})"));
+        assert_eq!(out, "1", "∫ {f}");
+    }
+    let e = it.eval("int(exp(x^3))").unwrap_err();
+    assert!(e.message.contains("closed-form"), "{e}");
+}
+
+#[test]
+fn taylor_subs_coeffs() {
+    let mut it = with_syms();
+    assert_eq!(ans(&mut it, "taylor(exp(x), x, 'Order', 4)"), "x^3/6 + x^2/2 + x + 1");
+    assert_eq!(ans(&mut it, "taylor(sin(x), x)"), "x^5/120 - x^3/6 + x");
+    assert_eq!(ans(&mut it, "taylor(log(x), x, 1, 3)"), "-(x - 1)^2/2 + x - 1");
+    assert_eq!(ans(&mut it, "subs(x^2 + y, x, 3)"), "y + 9");
+    assert_eq!(ans(&mut it, "subs(x*y, [x y], [2 5])"), "10");
+    assert_eq!(ans(&mut it, "numel(subs(x^2, x, [1 2 3]))"), "3");
+    assert_eq!(shown(&mut it, "c = coeffs(3*x^2 - 1, x)"), "c =\n\n  [-1, 3]\n\n");
+    assert_eq!(shown(&mut it, "c = coeffs(3*x^2 - 1, x, 'All')"), "c =\n\n  [3, 0, -1]\n\n");
+    assert_eq!(shown(&mut it, "p = sym2poly(x^2 - 3*x + 2)"), "p =\n\n    1   -3    2\n\n");
+    assert_eq!(ans(&mut it, "poly2sym([1 0 -2], s)"), "s^2 - 2");
+    assert_eq!(ans(&mut it, "y = 4; subs(x + y)"), "x + 4");
+}
+
+#[test]
+fn matrices() {
+    let mut it = with_syms();
+    shown(&mut it, "syms x y");
+    assert_eq!(shown(&mut it, "J = jacobian([x^2*y; sin(x) + y], [x y])"), "J =\n\n  [ 2*x*y, x^2]\n  [cos(x),   1]\n\n");
+    assert_eq!(ans(&mut it, "J(2, 1)"), "cos(x)");
+    assert_eq!(ans(&mut it, "A = [0 1; -2 -3]; det(s*eye(2) - A)"), "s^2 + 3*s + 2");
+    assert_eq!(ans(&mut it, "M = [s -1; 2 s + 3]; isAlways(M*inv(M) == eye(2))"), "1");
+    assert_eq!(shown(&mut it, "H = hessian(x^2*y, [x y])"), "H =\n\n  [2*y, 2*x]\n  [2*x,   0]\n\n");
+    shown(&mut it, "B = sym(\"b\", [2 2]); B(1, 2) = x;");
+    assert_eq!(ans(&mut it, "B(1, 2) + B(2, 2)"), "b2_2 + x");
+    assert_eq!(it.get_var("B").unwrap().size(), (2, 2));
+}
+
+#[test]
+fn numeric_conversion() {
+    let mut it = with_syms();
+    shown(&mut it, "h = matlabFunction(x^2 + 2*x); v = h([1 2 3]); d = double(sym(pi)/2);");
+    assert_eq!(it.get_var("v").unwrap().to_matrix().unwrap().data, vec![3.0, 8.0, 15.0]);
+    assert!((it.get_var("d").unwrap().as_scalar().unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-15);
+    shown(&mut it, "k = matlabFunction(x*y + sin(x), 'Vars', [y x]); w = k(2, 0);");
+    assert_eq!(it.get_var("w").unwrap().as_scalar().unwrap(), 0.0);
+    let e = it.eval("double(x + 1)").unwrap_err();
+    assert!(e.hint.unwrap().contains("subs"));
+    assert_eq!(ans(&mut it, "vpa(sqrt(sym(2)))"), "1.414213562373");
+}
+
+#[test]
+fn latex_and_show() {
+    let mut it = with_syms();
+    assert_eq!(ans(&mut it, "latex(x^2/(x + 1))"), "\\frac{x^{2}}{x + 1}");
+    assert_eq!(ans(&mut it, "latex(sin(x)^2 + sqrt(y))"), "\\sin^{2}\\left(x\\right) + \\sqrt{y}");
+    assert_eq!(ans(&mut it, "syms omega_n zeta; latex(omega_n^2/(s^2 + 2*zeta*omega_n*s + omega_n^2))"),
+        "\\frac{\\omega_{n}^{2}}{s^{2} + 2 \\omega_{n} s \\zeta + \\omega_{n}^{2}}");
+    assert_eq!(ans(&mut it, "latex([x 1; 0 x])"), "\\begin{bmatrix} x & 1 \\\\ 0 & x \\end{bmatrix}");
+    it.take_figures();
+    shown(&mut it, "show('f', x^2/2)");
+    let figs = it.take_figures();
+    assert_eq!(figs.len(), 1);
+    assert_eq!(figs[0].math.as_deref(), Some("f = \\frac{x^{2}}{2}"));
+}
+
+#[test]
+fn control_bridge() {
+    let mut it = with_syms();
+    assert_eq!(shown(&mut it, "G = tf(10/(s^2 + 2*s + 10))"), "G(s) = 10 / (s^2 + 2 s + 10)\n");
+    assert_eq!(ans(&mut it, "sym(tf([1 2], [1 3 2]))"), "1/(s + 1)");
+    assert_eq!(ans(&mut it, "H = tf([1], [1 1]); sym(feedback(H, 1))"), "1/(s + 2)");
+    let e = it.eval("tf(a/(s + 1))").unwrap_err();
+    assert!(e.message.contains("one variable"), "{e}");
+}
+
+#[test]
+fn friendly_errors() {
+    let mut it = with_syms();
+    let e = it.eval("x < 2").unwrap_err();
+    assert!(e.hint.is_some());
+    let e = it.eval("taylor(sin(x)/x, x)").unwrap_err();
+    assert!(e.message.contains("singular"));
+    let e = it.eval("diff(x^2, 2*x)").unwrap_err();
+    assert!(e.hint.unwrap().contains("syms"));
+}

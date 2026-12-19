@@ -29,7 +29,7 @@ pub mod poly;
 pub mod print;
 pub mod solve;
 
-pub use algebra::{cancel, coeffs, collect, expand, numden, simplify, subs, subs_many};
+pub use algebra::{cancel, coeffs, collect, expand, expand_poly, numden, simplify, subs, subs_many};
 pub use calculus::{diff, integrate, taylor};
 pub use eval::{eval_complex, Complex};
 pub use expr::{Const, Expr, Func, Node};

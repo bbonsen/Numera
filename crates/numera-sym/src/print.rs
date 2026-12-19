@@ -44,9 +44,27 @@ fn degree_in(e: &Expr, s: &Expr) -> f64 {
 /// symbols in alphabetical order (`x^3 + 3*x^2*y + 3*x*y^2 + y^3`), numbers last.
 pub fn display_terms(e: &Expr) -> Vec<Expr> {
     let mut t = e.terms();
-    let syms = e.symbols();
+    let mut syms = e.symbols();
+    // the main variable (a one-letter name closest to x, as MATLAB's symvar picks it)
+    // decides the order first: s^2 + 2*zeta*omega*s + omega^2
+    // (only a symbol that occurs squared or higher counts, so a + b stays a + b)
+    let main = syms
+        .iter()
+        .filter(|s| s.as_sym().is_some_and(|n| n.len() == 1 && n.chars().all(|c| c.is_ascii_lowercase())))
+        .filter(|s| t.iter().any(|x| degree_in(x, s) >= 2.0))
+        .min_by_key(|s| {
+            let c = s.as_sym().unwrap().chars().next().unwrap() as i32;
+            ((c - 'x' as i32).abs(), c < 'x' as i32)
+        })
+        .cloned();
+    if let Some(m) = &main {
+        syms.retain(|s| s != m);
+        syms.insert(0, m.clone());
+    }
+    let main_deg = |x: &Expr| main.as_ref().map_or(0.0, |m| degree_in(x, m));
     t.sort_by(|a, b| {
-        degree(b).partial_cmp(&degree(a)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| {
+        let by_main = main_deg(b).partial_cmp(&main_deg(a)).unwrap_or(std::cmp::Ordering::Equal);
+        by_main.then_with(|| degree(b).partial_cmp(&degree(a)).unwrap_or(std::cmp::Ordering::Equal)).then_with(|| {
             for s in &syms {
                 let (da, db) = (degree_in(a, s), degree_in(b, s));
                 if da != db {
