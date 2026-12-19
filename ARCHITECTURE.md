@@ -36,14 +36,15 @@ numera/
 ├── crates/
 │   ├── numera-core/      language: lexer, parser, interpreter, values, builtins   [MVP done]
 │   │   └── control/      LTI models, responses, margins, LQR, pole placement        [phase 5 done]
-│   ├── numera-plot/      plot spec + SVG/PNG/PDF renderers                          [MVP: SVG line plots in core]
+│   ├── (plot)            plot spec + SVG renderer, 20+ plot types                  [phase 3: numera-core::plot]
 │   ├── (notebook)        .nmd notebook format, execution, export                    [MVP: numera-core::notebook]
 │   ├── numera-sim/       block diagrams, ODE solvers, C code generation             [MVP done]
 │   ├── numera-mcp/       MCP server (JSON-RPC over stdio)                            [MVP done]
 │   ├── numera-kernel/    JSON command API for the app and browser mode               [MVP done]
 │   ├── numera-cli/       `numera` binary: repl, run, notebook, sim, codegen, mcp     [MVP done]
 │   ├── numera-sym/       computer algebra system                                     [planned]
-│   ├── numera-data/      tables, CSV/Parquet/HDF5/MAT IO, lazy queries               [planned]
+│   ├── (data)            tables, CSV IO, sort/group/join                            [phase 3: numera-core::data]
+│   ├── numera-data/      Parquet/Arrow/HDF5/MAT readers via Polars, lazy queries     [planned]
 │   └── numera-app/       desktop GUI (Tauri 2; UI in /ui)                            [MVP done]
 ```
 
@@ -199,7 +200,32 @@ One **plot specification** (serialisable, Vega-Lite-like) is produced by builtin
   identical look in both.
 - 3-D: `wgpu` renderer.
 
-MVP: `plot(x, y)` writes an SVG line plot.
+**Status (phase 3).** The specification is `numera_core::plot::Figure`; the SVG renderer is in
+`numera-core/src/plot.rs` (cartesian axes) with one module per family under `plot/`:
+`field` (contour, contourf, imagesc/heatmap, colorbar), `marks` (histogram, errorbar, boxplot,
+quiver), `pie`, `polar`, `surface` (surf/mesh), `style` (line specs and markers) and `colormap`
+(viridis). The builtins and the figure state are in `plot_cmds.rs`.
+
+- Plot types: `plot`, `scatter`, `bar`, `stairs`, `area`, `stem`, `semilogx/y`, `loglog`,
+  `histogram` (+ `histcounts`), `errorbar`, `pie`, `boxplot`, `contour`, `contourf`, `imagesc`,
+  `heatmap`, `surf`, `mesh`, `quiver`, `polarplot`, and `bode`/`nyquist`/`rlocus`/`step` from the
+  control toolbox.
+- Figure options as name/value pairs or commands: `title`, `xlabel`, `ylabel`, `legend` (+
+  `"location"`), `grid`, `xlim`, `ylim`, `axis equal|tight|ij|[x0 x1 y0 y1]`, `"size"` /
+  `figure(w, h)`, MATLAB line specs (`"r--o"`) and `color`/`linestyle`/`marker`/`linewidth`,
+  `view(az, el)`.
+- `hold on` adds plots to the current figure and `subplot(m, n, k)` fills an m × n grid,
+  within one script or notebook cell (figures leave the interpreter after each cell).
+- Fields use viridis with a colorbar. Contours are traced on the two triangles of every grid
+  cell (exact for the piecewise-linear surface, no case tables); filled bands are the
+  triangles clipped to each band.
+- `surf`/`mesh` project orthographically with a fixed, settable view and draw faces back to
+  front (painter's algorithm); there is no lighting or interactive rotation yet.
+- Every plot type has a test that checks for well-formed SVG and the expected elements
+  (`numera-core/tests/plots.rs`).
+
+Not done yet: interactive rendering in the app, PNG/PDF output, WebGL and `wgpu` 3-D, `violin`,
+`pzmap`, colormaps other than viridis, `colorbar` options, date axes, annotations.
 
 ---
 
@@ -210,6 +236,23 @@ MVP: `plot(x, y)` writes an SVG line plot.
 - Readers: CSV, Parquet, Arrow IPC, HDF5, MATLAB `.mat` (v5/v7.3), Excel.
 - `T = readtable("data.parquet"); T |> where(T.speed > 3) |> groupby("id") |> mean`.
 - Memory-mapped numeric arrays for files larger than RAM.
+
+**Status (phase 3).** Tables are `Value::Table` (`numera_core::data::Table`): named columns
+that hold numbers (`f64`, NaN for missing) or text. They live in numera-core, not in a separate
+crate, because the language uses them directly (`T.col`, `T.col = v`, `T(mask, cols)`, plotting
+from columns) and CSV needs no dependencies. Builtins: `readtable`/`writetable` (CSV and TSV,
+quoted fields, delimiter auto-detection), `table`, `array2table`, `table2array`, `head`, `tail`,
+`size`/`height`/`width`, `colnames`, `summary`, `sortrows`, `matches` (text filters),
+`groupsummary` (mean, sum, min, max, median, std, var, range, count), `innerjoin`, `join` (left
+join), `removevars`. Plot builtins accept `plot(T, "x", "y")`, and text columns become labelled
+categories (`bar(T, "city", "pop")`, `boxplot(T, "v", "group")`, `heatmap(T, "a", "b")`).
+
+Polars is not used yet. It is a large dependency (hundreds of crates and several minutes of
+extra build time), it could not be checked here on Linux and Windows, and the language has
+no string arrays yet to hold text columns outside tables. The plan is a `numera-data` crate,
+behind a cargo feature, that reads Parquet and Arrow IPC with Polars (or `arrow`/`parquet`)
+into the same `Table`; `readtable` already gives a clear error for those extensions. Also
+not done: lazy queries, out-of-core data, HDF5/MAT/Excel, dates, categorical types, string arrays.
 
 ---
 
@@ -352,7 +395,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **0 — Foundations** | ✅ Workspace, language MVP, REPL, script runner, Markdown notebook runner, SVG plots, MCP server, block simulator (RK4), C codegen MVP. |
 | **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). ✅ Anonymous functions and `@name` handles, `help`. Next: complex numbers, structs/cells, `switch`/`try`, function files on a path, error messages with carets, test suite against Octave outputs. |
 | **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, function help, HTML export, browser mode. ✅ File browser. Next: CodeMirror editor, interrupting long runs, PDF/ODT export (see phase 4b), installers in CI for all three OSes. |
-| **3 — Plots & data** | `numera-plot` with 25+ plot types; `numera-data` with Polars tables and file readers. |
+| **3 — Plots & data** | ✅ 20+ SVG plot types (histogram, area, errorbar, stem, pie, boxplot, contour/contourf, imagesc/heatmap with viridis colorbar, surf/mesh, quiver, polarplot), `subplot`, `hold on`, limits, `axis equal`, legend location, line specs, figure size (§6). ✅ Tables with CSV IO, column access, masks, `summary`, `sortrows`, `groupsummary`, joins, plotting from columns (§7). Next: Parquet/Arrow via Polars in `numera-data`, string arrays, interactive plots in the app, PNG/PDF output. |
 | **4 — Symbolic** | `numera-sym` phase 1; LaTeX output in notebooks; PDF export via Typst. |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()`. Next: LaTeX-style math in plot text and printed output, `latex()`/`show()` for typeset results (§4.1); notebook export to PDF via Typst and to ODF `.odt` with MathML (§4.2). |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal`, `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. Log axes and stacked panels in the SVG renderer. Next: MIMO transfer-function matrices and transmission zeros, `sigma`/`nichols`/`pzmap`, Kalman filter (`kalman`, `lqe`), `pid`/`pidtune`, time delays, Kalman/Schur-based `minreal` for state space, interactive plots in the app. |

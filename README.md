@@ -11,11 +11,12 @@ and an MCP server for AI agents.**
 
 | Area | Status |
 |---|---|
-| Language | Matrices, ranges, `A\b`, `'`, `.*`, `end`, logical masks, `if/for/while`, functions with multiple outputs, anonymous functions `@(x) ...`, ~100 builtins (`help()` lists them) |
+| Language | Matrices, ranges, `A\b`, `'`, `.*`, `end`, logical masks, `if/for/while`, functions with multiple outputs, anonymous functions `@(x) ...`, command syntax (`hold on`), about 200 builtins (`help()` lists them) |
 | Linear algebra | Backed by [faer](https://github.com/sarah-quinones/faer-rs): `A\b` (LU; least squares via QR for tall systems), `det`, `inv`, `norm` (1, 2, Inf, `"fro"`), `rank`, `cond`, `pinv`, `eig` incl. `[V, D] = eig(A)`, `svd` incl. `[U, S, V]`, `chol`, `qr`, `lu`, `expm`, `roots`, `poly`. There is no complex type yet: `eig(A, "parts")` and `roots(p, "parts")` return complex results as `[real, imaginary]` columns |
 | Friendly errors | Line numbers and hints: *"did you mean element-wise `.*`?"*, *"did you mean `sin`?"* |
 | ODEs | `ode45` (adaptive Dormand–Prince) |
-| Plots | `plot`, `scatter`, `bar`, `stairs`, `semilogx`, `semilogy`, `loglog` → SVG; log axes and stacked panels |
+| Plots | SVG: `plot`, `scatter`, `bar`, `stairs`, `area`, `stem`, `histogram`, `errorbar`, `pie`, `boxplot`, `contour`, `contourf`, `imagesc`, `heatmap`, `surf`, `mesh`, `quiver`, `polarplot`, `semilogx`/`semilogy`/`loglog`. Viridis colorbars, `subplot(m, n, k)`, `hold on`, `xlim`/`ylim`, `axis equal`, legend location, line specs such as `"r--o"`, figure size, `view(az, el)`. See `examples/data.nmd` |
+| Data | Tables: `readtable`/`writetable` (CSV), `T.col`, `T.new = …`, `T(T.age > 30, :)`, `head`, `summary`, `sortrows`, `groupsummary`, `innerjoin`/`join`, `matches`; plot straight from columns with `plot(T, "x", "y")`. No Parquet yet |
 | Typeset math | LaTeX math between `$…$` in plot titles, axis labels and legends; `show('\frac{a}{b}')` displays a formula, `show('A', A)` a matrix; `latex(x)` and `latex(p, 's')` give LaTeX for numbers, matrices and polynomials. Typeset by Numera itself, so no LaTeX install is needed |
 | Control | LTI values: `tf`, `zpk`, `ss` (continuous or discrete, `s = tf("s")` for writing models as formulas), conversions, `series`, `parallel`, `feedback`, `minreal`, `*` `+` `-` `/` `^` on systems; `pole`, `zero`, `dcgain`, `isstable`, `c2d`/`d2c` (ZOH, Tustin); `step`, `impulse`, `lsim`, `stepinfo`; `bode`, `nyquist`, `margin`, `rlocus`; `lqr`, `dlqr`, `care`, `dare`, `lyap`, `place` (multi-input too), `acker`, `ctrb`, `obsv`. See `examples/control.nmd` |
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
