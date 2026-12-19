@@ -1,7 +1,27 @@
-//! Minimal plot model and SVG renderer.
+//! Plot model and SVG renderer.
 //!
 //! The [`Figure`] struct is the seed of the plot specification described in
 //! ARCHITECTURE.md §6; the GUI will render the same struct interactively.
+//!
+//! Cartesian axes (lines, scatter, bars, …) are drawn here. Plot types that need
+//! more than x/y series are [`Layer`]s, drawn by the submodules: `field` (contour,
+//! contourf, imagesc/heatmap and the colorbar), `marks` (histogram, errorbar, boxplot,
+//! quiver), `pie`, `polar` and `surface` (surf/mesh).
+
+mod colormap;
+mod field;
+mod layer;
+mod marks;
+mod pie;
+mod polar;
+mod style;
+mod surface;
+
+pub use colormap::{viridis, viridis_rgb};
+pub use marks::{box_stats, quantile};
+pub use layer::{Boxes, ErrorBar, Field, FieldKind, Hist, Layer, Pie, Quiver, Surface};
+pub use style::{parse_color, parse_linespec, Dash, Marker, Style};
+pub(crate) use style::parse_dash;
 
 use crate::tex::{svg_label, Anchor};
 use std::fmt::Write;
@@ -14,6 +34,10 @@ pub enum PlotKind {
     Stairs,
     /// `×` markers (e.g. poles in a root-locus plot).
     Cross,
+    /// Line with the area down to y = 0 filled.
+    Area,
+    /// Vertical stems from y = 0 with a marker at each point.
+    Stem,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +46,33 @@ pub struct Series {
     pub y: Vec<f64>,
     pub label: Option<String>,
     pub kind: PlotKind,
+}
+
+/// Where the legend goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LegendLoc {
+    #[default]
+    NorthEast,
+    NorthWest,
+    SouthEast,
+    SouthWest,
+    /// To the right of the plot area.
+    Outside,
+    Hidden,
+}
+
+impl LegendLoc {
+    pub fn parse(s: &str) -> Option<LegendLoc> {
+        Some(match s.to_lowercase().replace([' ', '_', '-'], "").as_str() {
+            "northeast" | "ne" | "best" | "topright" => LegendLoc::NorthEast,
+            "northwest" | "nw" | "topleft" => LegendLoc::NorthWest,
+            "southeast" | "se" | "bottomright" => LegendLoc::SouthEast,
+            "southwest" | "sw" | "bottomleft" => LegendLoc::SouthWest,
+            "outside" | "eastoutside" | "northeastoutside" | "right" => LegendLoc::Outside,
+            "none" | "off" | "hide" | "hidden" => LegendLoc::Hidden,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -40,15 +91,40 @@ pub struct Figure {
     /// Stacked sub-plots, drawn top to bottom. When non-empty they replace
     /// `series`, and `title` heads the whole figure.
     pub panels: Vec<Figure>,
+    /// Line style, marker and colour of `series[i]`; missing entries use the defaults.
+    pub styles: Vec<Style>,
+    /// Plot elements other than x/y series (contours, surfaces, pies, …).
+    pub layers: Vec<Layer>,
+    /// Fixed x range in data units (overrides the automatic range).
+    pub xlim: Option<(f64, f64)>,
+    /// Fixed y range in data units.
+    pub ylim: Option<(f64, f64)>,
+    /// Equal scaling: one unit is as long on the x axis as on the y axis.
+    pub axis_equal: bool,
+    pub legend_loc: LegendLoc,
+    /// Width and height in pixels (default 640 × 400).
+    pub size: Option<(f64, f64)>,
+    /// Polar axes: series x is the angle in radians, y the radius.
+    pub polar: bool,
+    /// `subplot(m, n, k)`: `panels` form an m × n grid, row by row.
+    pub grid_layout: Option<(usize, usize)>,
+    /// y grows downwards (images and heatmaps: row 1 at the top).
+    pub yreverse: bool,
+    /// Text tick labels at fixed positions (categories, boxplot groups).
+    pub xticklabels: Vec<(f64, String)>,
+    pub yticklabels: Vec<(f64, String)>,
+    /// The layers were drawn before the series (`histogram`, `hold on`, `plot`): they come
+    /// first in the legend and in the colour order.
+    pub layers_first: bool,
 }
 
-/// Major ticks, minor ticks and the label formatter of one axis.
-type Ticks = (Vec<f64>, Vec<f64>, fn(f64) -> String);
+/// Major ticks, minor ticks and the labels of one axis.
+type Ticks = (Vec<f64>, Vec<f64>, Vec<String>);
 
-const PALETTE: &[&str] = &["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#ea580c", "#0891b2", "#4b5563"];
+pub(crate) const PALETTE: &[&str] = &["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#ea580c", "#0891b2", "#4b5563"];
 
 /// "Nice" tick positions covering [lo, hi].
-fn ticks(lo: f64, hi: f64, target: usize) -> Vec<f64> {
+pub(crate) fn ticks(lo: f64, hi: f64, target: usize) -> Vec<f64> {
     let span = (hi - lo).max(1e-300);
     let raw = span / target as f64;
     let mag = 10f64.powf(raw.log10().floor());
@@ -88,7 +164,7 @@ fn log_ticks(lo: f64, hi: f64) -> (Vec<f64>, Vec<f64>) {
     (major, minor)
 }
 
-fn fmt_tick(v: f64) -> String {
+pub(crate) fn fmt_tick(v: f64) -> String {
     let s = format!("{v:.6}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s == "-0" { "0".into() } else { s.into() }
@@ -109,7 +185,7 @@ fn fmt_log_tick(lv: f64) -> String {
 
 /// FNV-1a hash, used to give each plot area a deterministic, unique clip-path id
 /// (several SVGs can sit in one HTML page).
-fn fnv(data: impl Iterator<Item = u64>) -> u64 {
+pub(crate) fn fnv(data: impl Iterator<Item = u64>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for v in data {
         h ^= v;
@@ -118,61 +194,255 @@ fn fnv(data: impl Iterator<Item = u64>) -> u64 {
     h
 }
 
+/// The data-to-pixel mapping of one set of cartesian axes. Ranges are in axis units
+/// (log10 of the data on a log axis).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Axes {
+    pub x0: f64,
+    pub x1: f64,
+    pub y0: f64,
+    pub y1: f64,
+    pub left: f64,
+    pub top: f64,
+    pub pw: f64,
+    pub ph: f64,
+    pub xlog: bool,
+    pub ylog: bool,
+    pub yrev: bool,
+}
+
+impl Axes {
+    /// Axis units to pixels.
+    pub fn fx(&self, t: f64) -> f64 {
+        self.left + (t - self.x0) / (self.x1 - self.x0) * self.pw
+    }
+    pub fn fy(&self, t: f64) -> f64 {
+        let f = (t - self.y0) / (self.y1 - self.y0);
+        if self.yrev { self.top + f * self.ph } else { self.top + self.ph - f * self.ph }
+    }
+    /// Data values to pixels.
+    pub fn sx(&self, x: f64) -> f64 {
+        self.fx(if self.xlog { x.log10() } else { x })
+    }
+    pub fn sy(&self, y: f64) -> f64 {
+        self.fy(if self.ylog { y.log10() } else { y })
+    }
+    /// Pixel y of the baseline y = 0 (or the bottom of a log axis).
+    pub fn base(&self) -> f64 {
+        if self.ylog { self.fy(self.y0) } else { self.fy(0f64.clamp(self.y0.min(self.y1), self.y0.max(self.y1))) }
+    }
+}
+
+/// One legend row: label, colour and how to draw its symbol.
+pub(crate) struct LegendEntry {
+    pub label: String,
+    pub color: String,
+    pub glyph: Glyph,
+}
+
+pub(crate) enum Glyph {
+    Line(Style),
+    Marker(Marker),
+    Cross,
+    Patch,
+}
+
 impl Figure {
+    /// True when there is nothing to draw (an unused `subplot` cell).
+    pub fn is_blank(&self) -> bool {
+        self.series.is_empty() && self.layers.is_empty() && self.math.is_none() && self.panels.is_empty() && self.title.is_none()
+    }
+
+    /// The style of series `i` (defaults if none was set).
+    pub fn style(&self, i: usize) -> Style {
+        self.styles.get(i).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn series_color(&self, i: usize) -> String {
+        let k = if self.layers_first { self.layers.len() + i } else { i };
+        self.styles.get(i).and_then(|s| s.color.clone()).unwrap_or_else(|| PALETTE[k % PALETTE.len()].to_string())
+    }
+
+    /// Colour of layer `i`: continues the palette after the series (or before them).
+    pub(crate) fn layer_color(&self, i: usize) -> String {
+        let k = if self.layers_first { i } else { self.series.len() + i };
+        PALETTE[k % PALETTE.len()].to_string()
+    }
+
+    /// True when `other` can be drawn on top of this figure: both plain axes, or both
+    /// stacked panels of the same count (two Bode diagrams).
+    pub fn can_merge(&self, other: &Figure) -> bool {
+        self.math.is_none() && other.math.is_none() && self.grid_layout.is_none() && other.grid_layout.is_none() && self.panels.len() == other.panels.len()
+    }
+
+    /// Add another figure's content on top of this one (`hold on`). Stacked panels are
+    /// merged panel by panel.
+    pub fn merge(&mut self, other: Figure) {
+        if !other.panels.is_empty() && self.panels.len() == other.panels.len() {
+            for (a, b) in self.panels.iter_mut().zip(other.panels) {
+                a.merge(b);
+            }
+            self.title = self.title.take().or(other.title);
+            return;
+        }
+        if self.series.is_empty() && !self.layers.is_empty() {
+            self.layers_first = true;
+        }
+        let n = self.series.len();
+        self.styles.resize(n, Style::default());
+        let mut styles = other.styles;
+        styles.resize(other.series.len(), Style::default());
+        self.series.extend(other.series);
+        self.styles.extend(styles);
+        self.layers.extend(other.layers);
+        self.title = self.title.take().or(other.title);
+        self.xlabel = self.xlabel.take().or(other.xlabel);
+        self.ylabel = self.ylabel.take().or(other.ylabel);
+        self.xlog |= other.xlog;
+        self.ylog |= other.ylog;
+        self.polar |= other.polar;
+        self.yreverse |= other.yreverse;
+        self.axis_equal |= other.axis_equal;
+        self.xlim = self.xlim.or(other.xlim);
+        self.ylim = self.ylim.or(other.ylim);
+        if self.xticklabels.is_empty() {
+            self.xticklabels = other.xticklabels;
+        }
+        if self.yticklabels.is_empty() {
+            self.yticklabels = other.yticklabels;
+        }
+    }
+
     pub fn to_svg(&self) -> String {
         if let Some(m) = &self.math {
             return crate::tex::display_svg(m);
         }
-        let w = 640.0;
         let mut s = String::new();
-        if self.panels.is_empty() {
-            let h = 400.0;
+        let head = if self.title.is_some() { 30.0 } else { 0.0 };
+        if let Some((m, n)) = self.grid_layout {
+            let (m, n) = (m.max(1), n.max(1));
+            // a row with stacked panels in a cell (a Bode diagram) gets 220 px per panel
+            let weight: Vec<f64> = (0..m)
+                .map(|r| (0..n).filter_map(|c| self.panels.get(r * n + c)).map(|p| if p.panels.len() > 1 { p.panels.len() as f64 * 220.0 / 280.0 } else { 1.0 }).fold(1.0, f64::max))
+                .collect();
+            let total: f64 = weight.iter().sum();
+            let (w, h) = self.size.unwrap_or(((340.0 * n as f64).max(640.0), head + 280.0 * total));
+            let cw = w / n as f64;
+            let row_h: Vec<f64> = weight.iter().map(|k| (h - head) * k / total).collect();
             header(&mut s, w, h);
-            self.draw_axes(&mut s, 0.0, w, h, 0);
+            for (k, p) in self.panels.iter().enumerate().take(m * n) {
+                let (r, c) = (k / n, k % n);
+                let y = head + row_h[..r].iter().sum::<f64>();
+                let _ = write!(s, r#"<g transform="translate({:.1} {y:.1})">"#, c as f64 * cw);
+                p.draw_panel(&mut s, 0.0, cw, row_h[r], k);
+                s.push_str("</g>");
+            }
+            self.draw_title(&mut s, w);
+        } else if self.panels.is_empty() {
+            let (w, h) = self.size.unwrap_or((640.0, 400.0));
+            header(&mut s, w, h);
+            self.draw_panel(&mut s, 0.0, w, h, 0);
         } else {
-            let head = if self.title.is_some() { 30.0 } else { 0.0 };
-            let ph = 280.0;
+            let (w, ph) = match self.size {
+                Some((w, h)) => (w, (h - head) / self.panels.len() as f64),
+                None => (640.0, 280.0),
+            };
             let h = head + ph * self.panels.len() as f64;
             header(&mut s, w, h);
             for (i, p) in self.panels.iter().enumerate() {
-                p.draw_axes(&mut s, head + ph * i as f64, w, ph, i);
+                p.draw_panel(&mut s, head + ph * i as f64, w, ph, i);
             }
-            if let Some(t) = &self.title {
-                s.push_str(&svg_label(t, &format!("translate({:.1} 22)", w / 2.0), 15.0, Anchor::Middle, "#111827", r#" font-weight="600""#));
-            }
+            self.draw_title(&mut s, w);
         }
         s.push_str("</svg>\n");
         s
     }
 
-    /// Draw this figure's axes, series and labels into the box [0, w] × [top, top + h].
-    fn draw_axes(&self, s: &mut String, top: f64, w: f64, h: f64, index: usize) {
-        let (ml, mr, mt, mb) = (64.0, 20.0, if self.title.is_some() { 40.0 } else { 20.0 }, 52.0);
-        let mt = top + mt;
-        let pw = w - ml - mr;
-        let ph = h - (mt - top) - mb;
+    fn draw_title(&self, s: &mut String, w: f64) {
+        if let Some(t) = &self.title {
+            s.push_str(&svg_label(t, &format!("translate({:.1} 22)", w / 2.0), 15.0, Anchor::Middle, "#111827", r#" font-weight="600""#));
+        }
+    }
+
+    /// Draw one plot (of whatever kind) into the box [0, w] × [top, top + h].
+    fn draw_panel(&self, s: &mut String, top: f64, w: f64, h: f64, index: usize) {
+        if self.is_blank() {
+            return;
+        }
+        if let Some(m) = &self.math {
+            // a formula inside a subplot cell
+            s.push_str(&svg_label(&format!("${m}$"), &format!("translate({:.1} {:.1})", w / 2.0, top + h / 2.0), 18.0, Anchor::Middle, "#111827", ""));
+            return;
+        }
+        if !self.panels.is_empty() {
+            // stacked panels inside a subplot cell (e.g. a Bode diagram), under their title
+            let head = if self.title.is_some() { 26.0 } else { 0.0 };
+            let ph = (h - head) / self.panels.len() as f64;
+            for (i, p) in self.panels.iter().enumerate() {
+                p.draw_panel(s, top + head + ph * i as f64, w, ph, index * 16 + i);
+            }
+            if let Some(t) = &self.title {
+                s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 20.0), 14.0, Anchor::Middle, "#111827", r#" font-weight="600""#));
+            }
+            return;
+        }
+        for l in &self.layers {
+            match l {
+                Layer::Pie(p) => return pie::draw(self, p, s, top, w, h),
+                Layer::Surface(sf) => return surface::draw(self, sf, s, top, w, h, index),
+                _ => {}
+            }
+        }
+        if self.polar {
+            return polar::draw(self, s, top, w, h);
+        }
+        self.draw_axes(s, top, w, h, index);
+    }
+
+    /// Data range in axis units: (x0, x1, y0, y1), before padding.
+    fn data_range(&self) -> (f64, f64, f64, f64) {
         let tx = |v: f64| if self.xlog { v.log10() } else { v };
         let ty = |v: f64| if self.ylog { v.log10() } else { v };
-
-        let xs = self.series.iter().flat_map(|s| s.x.iter()).map(|&v| tx(v)).filter(|v| v.is_finite());
-        let ys = self.series.iter().flat_map(|s| s.y.iter()).map(|&v| ty(v)).filter(|v| v.is_finite());
-        let (mut x0, mut x1) = xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
-        let (mut y0, mut y1) = ys.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+        let mut xs: Vec<f64> = self.series.iter().flat_map(|s| s.x.iter()).map(|&v| tx(v)).collect();
+        let mut ys: Vec<f64> = self.series.iter().flat_map(|s| s.y.iter()).map(|&v| ty(v)).collect();
+        for l in &self.layers {
+            if let Some([a, b, c, d]) = l.bounds() {
+                xs.extend([tx(a), tx(b)]);
+                ys.extend([ty(c), ty(d)]);
+            }
+        }
+        let fold = |v: &[f64]| {
+            v.iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)))
+        };
+        let (mut x0, mut x1) = fold(&xs);
+        let (mut y0, mut y1) = fold(&ys);
         if !x0.is_finite() {
             (x0, x1) = (0.0, 1.0);
         }
         if !y0.is_finite() {
             (y0, y1) = (0.0, 1.0);
         }
-        if self.series.iter().any(|s| s.kind == PlotKind::Bar) {
+        (x0, x1, y0, y1)
+    }
+
+    /// The axes mapping for a plot area, with padding, limits and equal scaling applied.
+    fn make_axes(&self, left: f64, top: f64, pw: f64, ph: f64) -> Axes {
+        let (mut x0, mut x1, mut y0, mut y1) = self.data_range();
+        let has = |k: PlotKind| self.series.iter().any(|s| s.kind == k);
+        let tight = self.layers.iter().any(Layer::tight);
+        if has(PlotKind::Bar) {
             y0 = y0.min(0.0);
             x0 -= 0.5;
             x1 += 0.5;
         }
+        if !self.ylog && (has(PlotKind::Area) || has(PlotKind::Stem) || self.layers.iter().any(Layer::baseline)) {
+            y0 = y0.min(0.0);
+            y1 = y1.max(0.0);
+        }
         if x1 - x0 < 1e-12 {
             x0 -= 1.0;
             x1 += 1.0;
-        } else if !self.xlog && self.series.iter().any(|s| matches!(s.kind, PlotKind::Scatter | PlotKind::Cross)) {
+        } else if !self.xlog && !tight && self.series.iter().any(|s| matches!(s.kind, PlotKind::Scatter | PlotKind::Cross | PlotKind::Stem)) {
             // keep point markers off the frame
             let pad = (x1 - x0) * 0.05;
             x0 -= pad;
@@ -181,115 +451,187 @@ impl Figure {
         if y1 - y0 < 1e-12 {
             y0 -= 1.0;
             y1 += 1.0;
-        } else {
+        } else if !tight {
             let pad = (y1 - y0) * 0.05;
             y0 -= pad;
             y1 += pad;
         }
-        let sx = |x: f64| ml + (x - x0) / (x1 - x0) * pw;
-        let sy = |y: f64| mt + ph - (y - y0) / (y1 - y0) * ph;
+        let tx = |v: f64| if self.xlog { v.log10() } else { v };
+        let ty = |v: f64| if self.ylog { v.log10() } else { v };
+        if let Some((a, b)) = self.xlim {
+            (x0, x1) = (tx(a), tx(b));
+        }
+        if let Some((a, b)) = self.ylim {
+            (y0, y1) = (ty(a), ty(b));
+        }
+        if self.axis_equal && !self.xlog && !self.ylog {
+            let scale = (pw / (x1 - x0)).min(ph / (y1 - y0));
+            let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            let (hx, hy) = (pw / scale / 2.0, ph / scale / 2.0);
+            (x0, x1, y0, y1) = (cx - hx, cx + hx, cy - hy, cy + hy);
+        }
+        Axes { x0, x1, y0, y1, left, top, pw, ph, xlog: self.xlog, ylog: self.ylog, yrev: self.yreverse }
+    }
+
+    pub(crate) fn legend_entries(&self) -> Vec<LegendEntry> {
+        let mut v = self.series_legend_entries();
+        let layers = self.layer_legend_entries();
+        if self.layers_first {
+            v.splice(0..0, layers);
+        } else {
+            v.extend(layers);
+        }
+        v
+    }
+
+    fn layer_legend_entries(&self) -> Vec<LegendEntry> {
+        let mut v = Vec::new();
+        for (i, l) in self.layers.iter().enumerate() {
+            if let Some(lbl) = l.label() {
+                let glyph = if matches!(l, Layer::Hist(_)) { Glyph::Patch } else { Glyph::Line(Style::default()) };
+                v.push(LegendEntry { label: lbl.to_string(), color: self.layer_color(i), glyph });
+            }
+        }
+        v
+    }
+
+    fn series_legend_entries(&self) -> Vec<LegendEntry> {
+        let mut v = Vec::new();
+        for (i, ser) in self.series.iter().enumerate() {
+            let Some(l) = &ser.label else { continue };
+            let st = self.style(i);
+            let glyph = match ser.kind {
+                PlotKind::Cross => Glyph::Cross,
+                PlotKind::Scatter | PlotKind::Stem => Glyph::Marker(st.marker.unwrap_or(Marker::Circle)),
+                PlotKind::Bar | PlotKind::Area => Glyph::Patch,
+                _ => Glyph::Line(st),
+            };
+            v.push(LegendEntry { label: l.clone(), color: self.series_color(i), glyph });
+        }
+        v
+    }
+
+    /// Draw the legend inside (or beside) the plot area [left, left + pw] × [top, top + ph].
+    pub(crate) fn draw_legend(&self, s: &mut String, left: f64, top: f64, pw: f64, ph: f64) {
+        let entries = self.legend_entries();
+        if entries.is_empty() || self.legend_loc == LegendLoc::Hidden {
+            return;
+        }
+        let lw = legend_width(&entries);
+        let lh = entries.len() as f64 * 16.0 + 6.0;
+        let (x, y) = match self.legend_loc {
+            LegendLoc::NorthWest => (left + 8.0, top + 6.0),
+            LegendLoc::SouthEast => (left + pw - lw - 8.0, top + ph - lh - 6.0),
+            LegendLoc::SouthWest => (left + 8.0, top + ph - lh - 6.0),
+            LegendLoc::Outside => (left + pw + 10.0, top),
+            _ => (left + pw - lw - 8.0, top + 6.0),
+        };
+        let _ = write!(s, r##"<rect x="{x:.1}" y="{y:.1}" width="{lw:.1}" height="{lh:.1}" fill="#ffffff" fill-opacity="0.85" stroke="#e5e7eb" rx="3"/>"##);
+        for (k, e) in entries.iter().enumerate() {
+            let ly = y + 15.0 + k as f64 * 16.0;
+            let (gx, cy) = (x + 6.0, ly - 4.0);
+            let col = &e.color;
+            match &e.glyph {
+                Glyph::Cross => {
+                    let _ = write!(
+                        s,
+                        r#"<path d="M{:.1},{:.1}L{:.1},{:.1}M{:.1},{:.1}L{:.1},{:.1}" stroke="{col}" stroke-width="2"/>"#,
+                        gx + 3.5, cy - 4.5, gx + 12.5, cy + 4.5, gx + 3.5, cy + 4.5, gx + 12.5, cy - 4.5
+                    );
+                }
+                Glyph::Marker(m) => style::marker_svg(s, *m, gx + 8.0, cy, 3.5, col),
+                Glyph::Patch => {
+                    let _ = write!(s, r#"<rect x="{gx:.1}" y="{:.1}" width="16" height="9" fill="{col}" fill-opacity="0.8"/>"#, cy - 4.5);
+                }
+                Glyph::Line(st) => {
+                    if st.dash != Some(Dash::None) {
+                        let _ = write!(
+                            s,
+                            r#"<line x1="{gx:.1}" y1="{cy:.1}" x2="{:.1}" y2="{cy:.1}" stroke="{col}" stroke-width="2.5"{}/>"#,
+                            gx + 16.0,
+                            style::dash_attr(st.dash.unwrap_or_default())
+                        );
+                    }
+                    if let Some(m) = st.marker {
+                        style::marker_svg(s, m, gx + 8.0, cy, 3.5, col);
+                    }
+                }
+            }
+            s.push_str(&svg_label(&e.label, &format!("translate({:.1} {ly:.1})", gx + 22.0), 12.0, Anchor::Start, "#111827", ""));
+        }
+    }
+
+    /// Draw this figure's axes, series and labels into the box [0, w] × [top, top + h].
+    fn draw_axes(&self, s: &mut String, top: f64, w: f64, h: f64, index: usize) {
+        let cbar = self.layers.iter().find_map(Layer::colorbar);
+        let entries = self.legend_entries();
+        let outside = self.legend_loc == LegendLoc::Outside && !entries.is_empty();
+        // left margin: room for the widest y tick label and the y-axis label
+        let probe = self.make_axes(64.0, top, 100.0, 100.0);
+        let ylab_chars = self.axis_ticks(false, probe.y0, probe.y1).2.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        let ml = 64f64.max(36.0 + 6.8 * ylab_chars as f64);
+        let mr = 20.0 + if cbar.is_some() { 70.0 } else { 0.0 } + if outside { legend_width(&entries) + 14.0 } else { 0.0 };
+        let (mt, mb) = (top + if self.title.is_some() { 40.0 } else { 20.0 }, 52.0);
+        let pw = (w - ml - mr).max(10.0);
+        let ph = (h - (mt - top) - mb).max(10.0);
+        let ax = self.make_axes(ml, mt, pw, ph);
 
         // grid & ticks
-        let (xt, xminor, xfmt): Ticks =
-            if self.xlog { let (a, b) = log_ticks(x0, x1); (a, b, fmt_log_tick) } else { (ticks(x0, x1, 8), Vec::new(), fmt_tick) };
-        let (yt, yminor, yfmt): Ticks =
-            if self.ylog { let (a, b) = log_ticks(y0, y1); (a, b, fmt_log_tick) } else { (ticks(y0, y1, 6), Vec::new(), fmt_tick) };
+        let (xt, xminor, xlabels) = self.axis_ticks(true, ax.x0, ax.x1);
+        let (yt, yminor, ylabels) = self.axis_ticks(false, ax.y0, ax.y1);
         if self.grid {
             for t in xminor {
-                let x = sx(t);
+                let x = ax.fx(t);
                 let _ = write!(s, r##"<line x1="{x:.1}" y1="{mt}" x2="{x:.1}" y2="{:.1}" stroke="#f3f4f6"/>"##, mt + ph);
             }
             for t in yminor {
-                let y = sy(t);
+                let y = ax.fy(t);
                 let _ = write!(s, r##"<line x1="{ml}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="#f3f4f6"/>"##, ml + pw);
             }
         }
-        for t in xt {
-            let x = sx(t);
+        for (t, l) in xt.iter().zip(&xlabels) {
+            let x = ax.fx(*t);
             if self.grid {
                 let _ = write!(s, r##"<line x1="{x:.1}" y1="{mt}" x2="{x:.1}" y2="{:.1}" stroke="#e5e7eb"/>"##, mt + ph);
             }
-            let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="#374151">{}</text>"##, mt + ph + 16.0, xfmt(t));
+            let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="#374151">{}</text>"##, mt + ph + 16.0, esc(l));
         }
-        for t in yt {
-            let y = sy(t);
+        for (t, l) in yt.iter().zip(&ylabels) {
+            let y = ax.fy(*t);
             if self.grid {
                 let _ = write!(s, r##"<line x1="{ml}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="#e5e7eb"/>"##, ml + pw);
             }
-            let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="#374151">{}</text>"##, ml - 6.0, y + 4.0, yfmt(t));
+            let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="#374151">{}</text>"##, ml - 6.0, y + 4.0, esc(l));
         }
-        let _ = write!(s, r##"<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="none" stroke="#9ca3af"/>"##);
         let id = fnv(
-            self.series.iter().flat_map(|s| s.x.iter().chain(&s.y)).map(|v| v.to_bits()).chain([index as u64, top.to_bits()]),
+            self.series
+                .iter()
+                .flat_map(|s| s.x.iter().chain(&s.y))
+                .map(|v| v.to_bits())
+                .chain(self.layers.iter().map(|l| l.hash()))
+                .chain([index as u64, top.to_bits()]),
         );
         let _ = write!(s, r#"<clipPath id="c{id:x}"><rect x="{ml}" y="{mt}" width="{pw}" height="{ph}"/></clipPath><g clip-path="url(#c{id:x})">"#);
-        for (i, ser) in self.series.iter().enumerate() {
-            let col = PALETTE[i % PALETTE.len()];
-            let pts: Vec<(f64, f64)> = ser
-                .x
-                .iter()
-                .zip(&ser.y)
-                .map(|(&a, &b)| (tx(a), ty(b)))
-                .filter(|(a, b)| a.is_finite() && b.is_finite())
-                .map(|(a, b)| (sx(a), sy(b)))
-                .collect();
-            match ser.kind {
-                PlotKind::Line | PlotKind::Stairs => {
-                    let mut d = String::new();
-                    for (k, (x, y)) in pts.iter().enumerate() {
-                        if k == 0 {
-                            let _ = write!(d, "M{x:.2},{y:.2}");
-                        } else if ser.kind == PlotKind::Stairs {
-                            let _ = write!(d, "H{x:.2}V{y:.2}");
-                        } else {
-                            let _ = write!(d, "L{x:.2},{y:.2}");
-                        }
-                    }
-                    let _ = write!(s, r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="1.8" stroke-linejoin="round"/>"#);
-                }
-                PlotKind::Scatter => {
-                    for (x, y) in pts {
-                        let _ = write!(s, r#"<circle cx="{x:.2}" cy="{y:.2}" r="3" fill="{col}" fill-opacity="0.75"/>"#);
-                    }
-                }
-                PlotKind::Cross => {
-                    for (x, y) in pts {
-                        let _ = write!(
-                            s,
-                            r#"<path d="M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}" stroke="{col}" stroke-width="2"/>"#,
-                            x - 4.5, y - 4.5, x + 4.5, y + 4.5, x - 4.5, y + 4.5, x + 4.5, y - 4.5
-                        );
-                    }
-                }
-                PlotKind::Bar => {
-                    let bw = (pw / (x1 - x0)) * 0.7;
-                    let base = sy(0.0f64.max(y0));
-                    for (x, y) in pts {
-                        let (top, hgt) = if y < base { (y, base - y) } else { (base, y - base) };
-                        let _ = write!(s, r#"<rect x="{:.2}" y="{top:.2}" width="{bw:.2}" height="{hgt:.2}" fill="{col}"/>"#, x - bw / 2.0);
-                    }
-                }
+        // filled fields sit under everything else
+        for l in &self.layers {
+            if let Layer::Field(f) = l {
+                field::draw(f, &ax, s);
             }
         }
-        s.push_str("</g>");
-        // legend
-        let labelled: Vec<(usize, &str)> = self.series.iter().enumerate().filter_map(|(i, s)| s.label.as_deref().map(|l| (i, l))).collect();
-        for (k, (i, l)) in labelled.iter().enumerate() {
-            let y = mt + 14.0 + k as f64 * 16.0;
-            let x = ml + pw - 120.0;
-            let col = PALETTE[i % PALETTE.len()];
-            let (cx, cy) = (x + 8.0, y - 4.0);
-            let _ = match self.series[*i].kind {
-                PlotKind::Cross => write!(
-                    s,
-                    r#"<path d="M{:.1},{:.1}L{:.1},{:.1}M{:.1},{:.1}L{:.1},{:.1}" stroke="{col}" stroke-width="2"/>"#,
-                    cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, cx - 4.5, cy + 4.5, cx + 4.5, cy - 4.5
-                ),
-                PlotKind::Scatter => write!(s, r#"<circle cx="{cx:.1}" cy="{cy:.1}" r="3.5" fill="{col}"/>"#),
-                _ => write!(s, r#"<line x1="{x}" y1="{cy:.1}" x2="{:.1}" y2="{cy:.1}" stroke="{col}" stroke-width="2.5"/>"#, x + 16.0),
-            };
-            s.push_str(&svg_label(l, &format!("translate({:.1} {y:.1})", x + 22.0), 12.0, Anchor::Start, "#111827", ""));
+        for (i, ser) in self.series.iter().enumerate() {
+            self.draw_series(s, &ax, i, ser);
         }
+        for (i, l) in self.layers.iter().enumerate() {
+            marks::draw(l, &ax, s, &self.layer_color(i));
+        }
+        s.push_str("</g>");
+        let _ = write!(s, r##"<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="none" stroke="#9ca3af"/>"##);
+        if let Some(cb) = &cbar {
+            field::colorbar(s, cb, ml + pw + 16.0, mt, ph, id);
+        }
+        // an outside legend goes to the right of the colorbar
+        let lpw = if outside && cbar.is_some() { pw + 70.0 } else { pw };
+        self.draw_legend(s, ml, mt, lpw, ph);
         if let Some(t) = &self.title {
             s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + 24.0), 15.0, Anchor::Middle, "#111827", r#" font-weight="600""#));
         }
@@ -300,9 +642,131 @@ impl Figure {
             s.push_str(&svg_label(t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, "#111827", ""));
         }
     }
+
+    /// Tick positions (axis units), minor ticks and labels for the x (`is_x`) or y axis.
+    fn axis_ticks(&self, is_x: bool, lo: f64, hi: f64) -> Ticks {
+        let (custom, log) = if is_x { (&self.xticklabels, self.xlog) } else { (&self.yticklabels, self.ylog) };
+        let (lo, hi) = (lo.min(hi), lo.max(hi));
+        if !custom.is_empty() {
+            let inside: Vec<&(f64, String)> = custom.iter().filter(|(p, _)| *p >= lo - 1e-9 && *p <= hi + 1e-9).collect();
+            let every = inside.len() / if is_x { 14 } else { 24 } + 1;
+            let pick: Vec<&&(f64, String)> = inside.iter().step_by(every).collect();
+            return (pick.iter().map(|p| p.0).collect(), Vec::new(), pick.iter().map(|p| p.1.clone()).collect());
+        }
+        if log {
+            let (a, b) = log_ticks(lo, hi);
+            let l = a.iter().map(|&v| fmt_log_tick(v)).collect();
+            (a, b, l)
+        } else {
+            let t = ticks(lo, hi, if is_x { 8 } else { 6 });
+            let l = t.iter().map(|&v| fmt_tick(v)).collect();
+            (t, Vec::new(), l)
+        }
+    }
+
+    fn draw_series(&self, s: &mut String, ax: &Axes, i: usize, ser: &Series) {
+        let col = self.series_color(i);
+        let st = self.style(i);
+        let width = st.width.unwrap_or(1.8);
+        let pts: Vec<(f64, f64)> = ser
+            .x
+            .iter()
+            .zip(&ser.y)
+            .map(|(&a, &b)| (ax.sx(a), ax.sy(b)))
+            .filter(|(a, b)| a.is_finite() && b.is_finite())
+            .collect();
+        match ser.kind {
+            PlotKind::Line | PlotKind::Stairs | PlotKind::Area => {
+                let mut d = String::new();
+                for (k, (x, y)) in pts.iter().enumerate() {
+                    if k == 0 {
+                        let _ = write!(d, "M{x:.2},{y:.2}");
+                    } else if ser.kind == PlotKind::Stairs {
+                        let _ = write!(d, "H{x:.2}V{y:.2}");
+                    } else {
+                        let _ = write!(d, "L{x:.2},{y:.2}");
+                    }
+                }
+                if ser.kind == PlotKind::Area && pts.len() > 1 {
+                    let base = ax.base();
+                    let _ = write!(
+                        s,
+                        r#"<path d="{d}L{:.2},{base:.2}L{:.2},{base:.2}Z" fill="{col}" fill-opacity="0.35" stroke="none"/>"#,
+                        pts[pts.len() - 1].0,
+                        pts[0].0
+                    );
+                }
+                let dash = st.dash.unwrap_or_default();
+                if dash != Dash::None && !d.is_empty() {
+                    let _ = write!(
+                        s,
+                        r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="{width}" stroke-linejoin="round"{}/>"#,
+                        style::dash_attr(dash)
+                    );
+                }
+                if let Some(m) = st.marker {
+                    for &(x, y) in &pts {
+                        style::marker_svg(s, m, x, y, 3.5, &col);
+                    }
+                }
+            }
+            PlotKind::Scatter => match st.marker {
+                None | Some(Marker::Circle) => {
+                    for (x, y) in pts {
+                        let _ = write!(s, r#"<circle cx="{x:.2}" cy="{y:.2}" r="3" fill="{col}" fill-opacity="0.75"/>"#);
+                    }
+                }
+                Some(m) => {
+                    for (x, y) in pts {
+                        style::marker_svg(s, m, x, y, 3.5, &col);
+                    }
+                }
+            },
+            PlotKind::Cross => {
+                for (x, y) in pts {
+                    let _ = write!(
+                        s,
+                        r#"<path d="M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}" stroke="{col}" stroke-width="2"/>"#,
+                        x - 4.5, y - 4.5, x + 4.5, y + 4.5, x - 4.5, y + 4.5, x + 4.5, y - 4.5
+                    );
+                }
+            }
+            PlotKind::Stem => {
+                let base = ax.base();
+                let _ = write!(s, r##"<line x1="{:.1}" y1="{base:.2}" x2="{:.1}" y2="{base:.2}" stroke="#6b7280"/>"##, ax.left, ax.left + ax.pw);
+                let m = st.marker.unwrap_or(Marker::Circle);
+                for (x, y) in pts {
+                    let _ = write!(s, r#"<line x1="{x:.2}" y1="{base:.2}" x2="{x:.2}" y2="{y:.2}" stroke="{col}" stroke-width="{:.1}"/>"#, width * 0.8);
+                    if m == Marker::Circle {
+                        let _ = write!(s, r##"<circle cx="{x:.2}" cy="{y:.2}" r="3.5" fill="#ffffff" stroke="{col}" stroke-width="1.6"/>"##);
+                    } else {
+                        style::marker_svg(s, m, x, y, 3.5, &col);
+                    }
+                }
+            }
+            PlotKind::Bar => {
+                let bw = (ax.pw / (ax.x1 - ax.x0)) * 0.7;
+                let base = ax.base();
+                for (x, y) in pts {
+                    let (top, hgt) = if y < base { (y, base - y) } else { (base, y - base) };
+                    let _ = write!(s, r#"<rect x="{:.2}" y="{top:.2}" width="{bw:.2}" height="{hgt:.2}" fill="{col}"/>"#, x - bw / 2.0);
+                }
+            }
+        }
+    }
 }
 
-fn header(s: &mut String, w: f64, h: f64) {
+fn legend_width(entries: &[LegendEntry]) -> f64 {
+    let chars = entries.iter().map(|e| e.label.chars().filter(|c| *c != '$' && *c != '\\').count()).max().unwrap_or(0);
+    34.0 + 6.8 * chars as f64
+}
+
+/// Escape text for SVG.
+pub(crate) fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+pub(crate) fn header(s: &mut String, w: f64, h: f64) {
     let _ = write!(
         s,
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" font-family="system-ui, sans-serif" font-size="12">"#

@@ -1,0 +1,95 @@
+# Data and plots
+
+*A tour of tables and plot types: read a CSV file, filter, group, join, and plot straight from columns.*
+
+The data are in `examples/data/`: populations of a few cities in 2020 and 2023,
+and the countries they are in. Paths are relative to this notebook's folder.
+
+## Reading a table
+
+```numera
+C = readtable("data/cities.csv");
+head(C)
+size(C)
+```
+
+`summary` shows the type and range of every column.
+
+```numera
+summary(C)
+```
+
+## Columns, filters and new columns
+
+`C.population` is a column vector. Comparisons give logical masks, and `C(mask, :)` keeps
+the matching rows. Text columns are filtered with `matches`.
+
+```numera
+recent = C(C.year == 2023, :);
+recent.density = recent.population ./ recent.area_km2;
+sortrows(recent, "density", "descend")
+dutch = C(matches(C, "country", "NL") & C.year == 2023, :);
+mean(dutch.population)
+```
+
+## Grouping and joining
+
+`groupsummary` gives one row per group; `innerjoin` adds the country names.
+
+```numera
+K = readtable("data/countries.csv");
+J = innerjoin(recent, K);
+G = groupsummary(J, "name", "sum, max", "population")
+```
+
+## Plotting from tables
+
+Name the columns to plot; text columns become labelled categories.
+
+```numera
+bar(G, "name", "sum_population", "title", "Population of the listed cities, 2023")
+```
+
+```numera
+scatter(recent, "area_km2", "population", "title", "Bigger cities", "xlabel", "area (km²)")
+```
+
+## Distributions
+
+```numera
+x = randn(1, 1000);
+histogram(x, "normalization", "pdf", "title", "1000 samples of $\mathcal{N}(0, 1)$")
+hold on
+t = linspace(-4, 4, 200);
+plot(t, exp(-t.^2 / 2) / sqrt(2*pi), "k-")
+legend("samples, density")
+hold off
+```
+
+```numera
+boxplot([randn(80, 1), 0.5 + 0.7*randn(80, 1), 1 + 1.5*randn(80, 1)], "labels", "A, B, C", "title", "Three groups")
+```
+
+## Fields and surfaces
+
+```numera
+[X, Y] = meshgrid(-2:0.1:2, -1.5:0.1:1.5);
+Z = X .* exp(-X.^2 - Y.^2);
+contourf(X, Y, Z, "title", "contourf", "axis", "equal")
+```
+
+```numera
+[X, Y] = meshgrid(-3:0.25:3);
+surf(X, Y, sin(sqrt(X.^2 + Y.^2) + eps) ./ (sqrt(X.^2 + Y.^2) + eps), "title", "surf", "view", [-30 35])
+```
+
+## Several plots in one figure
+
+```numera
+x = 0:0.2:6;
+subplot(2, 2, 1); plot(x, sin(x), "r--"); title("line")
+subplot(2, 2, 2); stem(0:10, 0.8.^(0:10)); title("stem")
+subplot(2, 2, 3); pie([45 30 25], "rent, food, other"); title("pie")
+subplot(2, 2, 4); polarplot(x, 1 + 0.5*cos(3*x)); title("polar")
+figure
+```

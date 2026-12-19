@@ -1,0 +1,175 @@
+//! Marks on cartesian axes that need more than x/y: histogram bars, error bars,
+//! box plots and quiver arrows.
+
+use super::layer::{Boxes, Layer, Quiver};
+use super::Axes;
+use std::fmt::Write;
+
+pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str) {
+    match l {
+        Layer::Hist(h) => {
+            let base = ax.base();
+            for (k, &c) in h.counts.iter().enumerate() {
+                let (Some(&a), Some(&b)) = (h.edges.get(k), h.edges.get(k + 1)) else { break };
+                let (xa, xb, y) = (ax.sx(a), ax.sx(b), ax.sy(c));
+                if !(xa.is_finite() && xb.is_finite() && y.is_finite()) {
+                    continue;
+                }
+                let (top, hgt) = if y < base { (y, base - y) } else { (base, y - base) };
+                let _ = write!(
+                    s,
+                    r##"<rect class="bin" x="{:.2}" y="{top:.2}" width="{:.2}" height="{hgt:.2}" fill="{col}" fill-opacity="0.8" stroke="#ffffff" stroke-width="0.8"/>"##,
+                    xa.min(xb),
+                    (xb - xa).abs()
+                );
+            }
+        }
+        Layer::ErrorBar(e) => {
+            let mut d = String::new();
+            for (k, (&x, &y)) in e.x.iter().zip(&e.y).enumerate() {
+                let (px, py) = (ax.sx(x), ax.sy(y));
+                if !(px.is_finite() && py.is_finite()) {
+                    continue;
+                }
+                let _ = write!(d, "{}{px:.2},{py:.2}", if d.is_empty() { 'M' } else { 'L' });
+                let err = e.err.get(k).copied().unwrap_or(0.0).abs();
+                let (ya, yb) = (ax.sy(y - err), ax.sy(y + err));
+                if ya.is_finite() && yb.is_finite() {
+                    let _ = write!(
+                        s,
+                        r#"<path class="errorbar" d="M{px:.2},{ya:.2}V{yb:.2}M{:.2},{ya:.2}H{:.2}M{:.2},{yb:.2}H{:.2}" stroke="{col}" stroke-width="1.3"/>"#,
+                        px - 4.0,
+                        px + 4.0,
+                        px - 4.0,
+                        px + 4.0
+                    );
+                }
+                let _ = write!(s, r#"<circle cx="{px:.2}" cy="{py:.2}" r="2.5" fill="{col}"/>"#);
+            }
+            if !d.is_empty() {
+                let _ = write!(s, r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="1.6"/>"#);
+            }
+        }
+        Layer::Boxes(b) => draw_boxes(b, ax, s),
+        Layer::Quiver(q) => draw_quiver(q, ax, s, col),
+        Layer::Field(_) | Layer::Surface(_) | Layer::Pie(_) => {}
+    }
+}
+
+/// Linear-interpolation quantile of sorted data (`p` in [0, 1]).
+pub fn quantile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    let h = p * (sorted.len() - 1) as f64;
+    let (i, f) = (h.floor() as usize, h.fract());
+    if i + 1 < sorted.len() { sorted[i] + f * (sorted[i + 1] - sorted[i]) } else { sorted[i] }
+}
+
+/// Box statistics of one group: (q1, median, q3, lower whisker, upper whisker, outliers).
+/// Whiskers reach the most extreme points within 1.5 IQR of the box.
+pub fn box_stats(data: &[f64]) -> Option<(f64, f64, f64, f64, f64, Vec<f64>)> {
+    let mut v: Vec<f64> = data.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let (q1, med, q3) = (quantile(&v, 0.25), quantile(&v, 0.5), quantile(&v, 0.75));
+    let iqr = q3 - q1;
+    let (lo_f, hi_f) = (q1 - 1.5 * iqr, q3 + 1.5 * iqr);
+    let lo = v.iter().copied().find(|&x| x >= lo_f).unwrap_or(q1);
+    let hi = v.iter().rev().copied().find(|&x| x <= hi_f).unwrap_or(q3);
+    let out = v.iter().copied().filter(|&x| x < lo_f || x > hi_f).collect();
+    Some((q1, med, q3, lo, hi, out))
+}
+
+fn draw_boxes(b: &Boxes, ax: &Axes, s: &mut String) {
+    let unit = (ax.sx(1.0) - ax.sx(0.0)).abs();
+    let hw = (unit * 0.28).min(40.0);
+    for (g, data) in b.groups.iter().enumerate() {
+        let Some((q1, med, q3, lo, hi, out)) = box_stats(data) else { continue };
+        let col = super::PALETTE[g % super::PALETTE.len()];
+        let x = ax.sx(g as f64 + 1.0);
+        let (y1, ym, y3, yl, yh) = (ax.sy(q1), ax.sy(med), ax.sy(q3), ax.sy(lo), ax.sy(hi));
+        let _ = write!(
+            s,
+            r#"<path d="M{x:.2},{y3:.2}V{yh:.2}M{x:.2},{y1:.2}V{yl:.2}M{:.2},{yh:.2}H{:.2}M{:.2},{yl:.2}H{:.2}" stroke="{col}" stroke-width="1.3"/>"#,
+            x - hw / 2.0,
+            x + hw / 2.0,
+            x - hw / 2.0,
+            x + hw / 2.0
+        );
+        let _ = write!(
+            s,
+            r#"<rect class="box" x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" fill="{col}" fill-opacity="0.25" stroke="{col}" stroke-width="1.5"/>"#,
+            x - hw,
+            y3.min(y1),
+            2.0 * hw,
+            (y1 - y3).abs()
+        );
+        let _ = write!(s, r#"<line class="median" x1="{:.2}" y1="{ym:.2}" x2="{:.2}" y2="{ym:.2}" stroke="{col}" stroke-width="2.5"/>"#, x - hw, x + hw);
+        for o in out {
+            let _ = write!(s, r##"<circle class="outlier" cx="{x:.2}" cy="{:.2}" r="3" fill="none" stroke="{col}" stroke-width="1.3"/>"##, ax.sy(o));
+        }
+    }
+}
+
+/// Data-units multiplier for arrow lengths. Automatic scaling makes the longest arrow
+/// about 90 % of the typical spacing between arrow positions.
+pub(crate) fn quiver_scale(q: &Quiver) -> f64 {
+    if q.scale > 0.0 {
+        return q.scale;
+    }
+    let n = q.x.len().min(q.y.len()).max(1);
+    let span = |v: &[f64]| {
+        let (a, b) = v.iter().filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+        if a.is_finite() { b - a } else { 0.0 }
+    };
+    let (sx, sy) = (span(&q.x), span(&q.y));
+    let side = (n as f64).sqrt().max(1.0);
+    let spacing = match (sx > 0.0, sy > 0.0) {
+        (true, true) => (sx / (side - 1.0).max(1.0)).min(sy / (side - 1.0).max(1.0)),
+        (true, false) => sx / (n as f64 - 1.0).max(1.0),
+        (false, true) => sy / (n as f64 - 1.0).max(1.0),
+        _ => 1.0,
+    };
+    let maxlen = q.u.iter().zip(&q.v).map(|(u, v)| u.hypot(*v)).filter(|l| l.is_finite()).fold(0.0, f64::max);
+    if maxlen > 0.0 { 0.9 * spacing / maxlen } else { 1.0 }
+}
+
+fn draw_quiver(q: &Quiver, ax: &Axes, s: &mut String, col: &str) {
+    let k = quiver_scale(q);
+    let mut d = String::new();
+    for i in 0..q.x.len().min(q.y.len()).min(q.u.len()).min(q.v.len()) {
+        let (x0, y0) = (ax.sx(q.x[i]), ax.sy(q.y[i]));
+        let (x1, y1) = (ax.sx(q.x[i] + k * q.u[i]), ax.sy(q.y[i] + k * q.v[i]));
+        if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len = dx.hypot(dy);
+        if len < 1e-9 {
+            continue;
+        }
+        let head = (len * 0.3).min(7.0);
+        let (ux, uy) = (dx / len, dy / len);
+        let (hx, hy) = (x1 - ux * head, y1 - uy * head);
+        let (px, py) = (-uy * head * 0.45, ux * head * 0.45);
+        let _ = write!(d, "M{x0:.2},{y0:.2}L{x1:.2},{y1:.2}M{:.2},{:.2}L{x1:.2},{y1:.2}L{:.2},{:.2}", hx + px, hy + py, hx - px, hy - py);
+    }
+    if !d.is_empty() {
+        let _ = write!(s, r#"<path class="quiver" d="{d}" fill="none" stroke="{col}" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"#);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn box_statistics() {
+        let (q1, med, q3, lo, hi, out) = box_stats(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 100.0]).unwrap();
+        assert_eq!((q1, med, q3), (3.0, 5.0, 7.0));
+        assert_eq!((lo, hi), (1.0, 8.0));
+        assert_eq!(out, vec![100.0]);
+    }
+}

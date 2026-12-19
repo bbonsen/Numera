@@ -39,6 +39,7 @@ pub fn preview(v: &Value) -> String {
         }
         Value::Func(f) => f.describe(),
         Value::Sys(s) => s.display("").lines().next().unwrap_or_default().to_string(),
+        Value::Table(t) => format!("{}×{} table: {}", t.nrows(), t.ncols(), t.names.join(", ")),
         Value::Num(m) | Value::Bool(m) => {
             if m.is_empty() {
                 "[]".into()

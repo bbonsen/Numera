@@ -1,0 +1,1153 @@
+//! Plot builtins and the figure state they share (`hold`, `subplot`, figure size).
+//!
+//! Every plot command builds a [`Figure`] and hands it to [`Interpreter::push_figure`],
+//! which starts a new figure, adds to the current one (`hold on`), or fills a cell of
+//! a `subplot` grid. Commands such as `title`, `xlim` or `legend` change the current
+//! figure afterwards.
+
+use crate::data::{Column, Table};
+use crate::error::{Error, Result};
+use crate::interp::Interpreter;
+use crate::matrix::Matrix;
+use crate::plot::{
+    parse_color, parse_linespec, Boxes, ErrorBar, Field, FieldKind, Figure, Hist, Layer, LegendLoc, Marker, Pie, PlotKind, Quiver, Series,
+    Style, Surface,
+};
+use crate::value::Value;
+
+#[derive(Debug, Default)]
+pub struct PlotState {
+    pub hold: bool,
+    /// `subplot(m, n, k)`: the grid and the active cell (1-based).
+    pub subplot: Option<(usize, usize, usize)>,
+    /// Size for new figures, from `figure(w, h)`.
+    pub size: Option<(f64, f64)>,
+    /// `figures.len()` right after the last plot command; the last figure is "current"
+    /// (and `hold on` adds to it) only while this still matches.
+    live: usize,
+}
+
+impl Interpreter {
+    fn figure_is_live(&self) -> bool {
+        self.plot_state.live > 0 && self.plot_state.live == self.figures.len()
+    }
+
+    /// Add a figure made by a plot command, honouring `hold` and `subplot`.
+    pub fn push_figure(&mut self, mut fig: Figure) {
+        let live = self.figure_is_live();
+        let hold = self.plot_state.hold;
+        if let Some((m, n, k)) = self.plot_state.subplot {
+            let reuse = live && self.figures.last().is_some_and(|f| f.grid_layout == Some((m, n)));
+            if !reuse {
+                let cont = Figure { grid_layout: Some((m, n)), panels: vec![Figure::default(); m * n], size: self.plot_state.size, ..Default::default() };
+                self.figures.push(cont);
+            }
+            let cell = &mut self.figures.last_mut().expect("container").panels[k - 1];
+            fig.size = None;
+            if hold && !cell.is_blank() && cell.can_merge(&fig) {
+                cell.merge(fig);
+            } else {
+                *cell = fig;
+            }
+        } else if hold && live && self.figures.last().is_some_and(|f| f.can_merge(&fig)) {
+            self.figures.last_mut().expect("live figure").merge(fig);
+        } else {
+            if fig.size.is_none() {
+                fig.size = self.plot_state.size;
+            }
+            self.figures.push(fig);
+        }
+        self.plot_state.live = self.figures.len();
+    }
+
+    /// Forget the current figure (figures were taken away for display).
+    pub(crate) fn reset_current_figure(&mut self) {
+        self.plot_state.live = 0;
+    }
+
+    /// The figure (or subplot cell) that `title`, `xlim`, `legend`… change.
+    fn current_axes(&mut self) -> Result<&mut Figure> {
+        if self.figures.is_empty() {
+            return Err(Error::msg("there is no figure to change yet").hint("make a plot first, e.g. plot(x, y), then call this in the same cell"));
+        }
+        let cell = self.plot_state.subplot.filter(|_| self.figure_is_live());
+        let f = self.figures.last_mut().expect("non-empty");
+        match cell {
+            Some((m, n, k)) if f.grid_layout == Some((m, n)) => Ok(&mut f.panels[k - 1]),
+            _ => Ok(f),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- argument helpers
+
+fn str_of(v: &Value, what: &str) -> Result<String> {
+    match v {
+        Value::Str(s) => Ok(s.clone()),
+        other => Err(Error::msg(format!("{what} must be a string, got a {}", other.type_name()))),
+    }
+}
+
+fn pair(v: &Value, what: &str) -> Result<(f64, f64)> {
+    let m = v.to_matrix()?;
+    if m.numel() != 2 {
+        return Err(Error::msg(format!("{what} needs two numbers, e.g. [0 10]")));
+    }
+    Ok((m.data[0], m.data[1]))
+}
+
+/// Split a comma-separated label list, keeping commas inside `$…$` math.
+fn labels(s: &str) -> Vec<String> {
+    crate::tex::split_outside_math(s, ',').into_iter().map(|l| l.trim().to_string()).collect()
+}
+
+const OPTION_KEYS: &[&str] = &[
+    "title", "xlabel", "ylabel", "legend", "grid", "location", "legendlocation", "xlim", "ylim", "axis", "size", "color", "linestyle", "marker",
+    "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale",
+];
+
+fn is_option_key(s: &str) -> bool {
+    OPTION_KEYS.contains(&s.to_lowercase().as_str())
+}
+
+/// Make sure every series has a style entry, then change them all.
+fn style_all(fig: &mut Figure, f: impl Fn(&mut Style)) {
+    fig.styles.resize(fig.series.len(), Style::default());
+    fig.styles.iter_mut().for_each(f);
+}
+
+/// Options every plot accepts. Returns false for an unknown key.
+fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
+    match key {
+        "title" => fig.title = Some(str_of(val, "the title")?),
+        "xlabel" => fig.xlabel = Some(str_of(val, "the x label")?),
+        "ylabel" => fig.ylabel = Some(str_of(val, "the y label")?),
+        "grid" => fig.grid = str_of(val, "grid")? != "off",
+        "legend" => set_legend(fig, &labels(&str_of(val, "the legend")?)),
+        "location" | "legendlocation" => {
+            let s = str_of(val, "the legend location")?;
+            fig.legend_loc = LegendLoc::parse(&s)
+                .ok_or_else(|| Error::msg(format!("unknown legend location \"{s}\"")).hint("use northeast, northwest, southeast, southwest, outside or none"))?;
+        }
+        "xlim" => fig.xlim = Some(pair(val, "xlim")?),
+        "ylim" => fig.ylim = Some(pair(val, "ylim")?),
+        "axis" => apply_axis(fig, val)?,
+        "size" => {
+            let (w, h) = pair(val, "size")?;
+            if !(w >= 100.0 && h >= 80.0 && w <= 4000.0 && h <= 4000.0) {
+                return Err(Error::msg("the figure size must be between 100×80 and 4000×4000 pixels"));
+            }
+            fig.size = Some((w, h));
+        }
+        "color" => {
+            let s = str_of(val, "the color")?;
+            let c = parse_color(&s).ok_or_else(|| Error::msg(format!("unknown color \"{s}\"")).hint("use a name such as \"red\", a letter such as \"r\", or a hex code such as \"#1f77b4\""))?;
+            style_all(fig, |st| st.color = Some(c.clone()));
+        }
+        "linestyle" => {
+            let s = str_of(val, "the line style")?;
+            let d = crate::plot::parse_dash(&s).ok_or_else(|| Error::msg(format!("unknown line style \"{s}\"")).hint("use \"-\", \"--\", \":\", \"-.\" or \"none\""))?;
+            style_all(fig, |st| st.dash = Some(d));
+        }
+        "marker" => {
+            let s = str_of(val, "the marker")?;
+            let m = if s.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(Marker::parse(&s).ok_or_else(|| Error::msg(format!("unknown marker \"{s}\"")).hint("use o, s, d, +, x, *, ^, v or ."))?)
+            };
+            style_all(fig, |st| st.marker = m);
+        }
+        "linewidth" => {
+            let w = val.as_scalar()?;
+            style_all(fig, |st| st.width = Some(w.clamp(0.1, 20.0)));
+        }
+        "xscale" => fig.xlog = str_of(val, "xscale")?.eq_ignore_ascii_case("log"),
+        "yscale" => fig.ylog = str_of(val, "yscale")?.eq_ignore_ascii_case("log"),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Label the series and labelled layers in legend order.
+fn set_legend(fig: &mut Figure, names: &[String]) {
+    let mut slots: Vec<&mut Option<String>> = fig.series.iter_mut().map(|s| &mut s.label).collect();
+    let layer_slots = fig.layers.iter_mut().filter_map(|l| match l {
+        Layer::Hist(h) => Some(&mut h.label),
+        Layer::ErrorBar(e) => Some(&mut e.label),
+        Layer::Quiver(q) => Some(&mut q.label),
+        _ => None,
+    });
+    if fig.layers_first {
+        let mut v: Vec<&mut Option<String>> = layer_slots.collect();
+        v.extend(slots);
+        slots = v;
+    } else {
+        slots.extend(layer_slots);
+    }
+    for (slot, n) in slots.into_iter().zip(names) {
+        *slot = Some(n.clone());
+    }
+}
+
+fn apply_axis(fig: &mut Figure, val: &Value) -> Result<()> {
+    match val {
+        Value::Str(s) => {
+            for w in s.split_whitespace() {
+                match w.to_lowercase().as_str() {
+                    "equal" | "image" => fig.axis_equal = true,
+                    "normal" => fig.axis_equal = false,
+                    "tight" | "auto" => {
+                        fig.xlim = None;
+                        fig.ylim = None;
+                    }
+                    "ij" => fig.yreverse = true,
+                    "xy" => fig.yreverse = false,
+                    other => return Err(Error::msg(format!("unknown axis mode \"{other}\"")).hint("use equal, normal, tight, ij, xy, or limits [x0 x1 y0 y1]")),
+                }
+            }
+        }
+        v => {
+            let m = v.to_matrix()?;
+            if m.numel() != 4 {
+                return Err(Error::msg("axis limits need four numbers: axis([x0 x1 y0 y1])"));
+            }
+            fig.xlim = Some((m.data[0], m.data[1]));
+            fig.ylim = Some((m.data[2], m.data[3]));
+        }
+    }
+    Ok(())
+}
+
+/// Apply name/value options; `extra` handles plot-specific keys first.
+fn apply_options(fig: &mut Figure, opts: &[Value], mut extra: impl FnMut(&mut Figure, &str, &Value) -> Result<bool>) -> Result<()> {
+    let mut i = 0;
+    while i < opts.len() {
+        let key = match &opts[i] {
+            Value::Str(s) => s.to_lowercase(),
+            v => {
+                return Err(Error::msg(format!("expected an option name (a string) but got a {}", v.type_name()))
+                    .hint("options come after the data as name/value pairs, e.g. \"title\", \"My plot\""))
+            }
+        };
+        let val = opts.get(i + 1).ok_or_else(|| Error::msg(format!("option \"{key}\" needs a value")))?;
+        if !extra(fig, &key, val)? && !apply_option(fig, &key, val)? {
+            return Err(Error::msg(format!("unknown plot option \"{key}\"")).hint(
+                "options: title, xlabel, ylabel, legend, location, grid, xlim, ylim, axis, size, color, linestyle, marker, linewidth, xscale, yscale",
+            ));
+        }
+        i += 2;
+    }
+    Ok(())
+}
+
+fn no_extra(_: &mut Figure, _: &str, _: &Value) -> Result<bool> {
+    Ok(false)
+}
+
+// ---------------------------------------------------------------- tables as plot input
+
+/// Plot arguments with table columns resolved.
+struct Expanded {
+    args: Vec<Value>,
+    /// Names of the columns used, in order.
+    names: Vec<String>,
+    /// Category tick labels when the first column was text.
+    xcats: Vec<(f64, String)>,
+    /// The text columns used, by position in `names`.
+    text: Vec<Option<Vec<String>>>,
+}
+
+/// `plot(T, "x", "y", …)`: replace the table and the column names after it by the columns.
+/// A text column becomes the codes 1, 2, … (in order of appearance) with category labels.
+fn expand_table(a: Vec<Value>) -> Result<Expanded> {
+    let Some(Value::Table(t)) = a.first() else {
+        return Ok(Expanded { args: a, names: vec![], xcats: vec![], text: vec![] });
+    };
+    let t = t.clone();
+    let mut k = 1;
+    let mut names = Vec::new();
+    while let Some(Value::Str(s)) = a.get(k) {
+        if !t.names.contains(s) {
+            break;
+        }
+        names.push(s.clone());
+        k += 1;
+    }
+    if names.is_empty() {
+        let hint = format!("name the columns to plot, e.g. plot(T, \"{}\", \"{}\"); the columns are: {}", t.names.first().map_or("x", |s| s), t.names.get(1).map_or("y", |s| s), t.names.join(", "));
+        return Err(match a.get(1) {
+            Some(Value::Str(s)) => Error::msg(format!("the table has no column `{s}`")).hint(hint),
+            _ => Error::msg("which columns should be plotted?").hint(hint),
+        });
+    }
+    let mut args = Vec::new();
+    let mut xcats = Vec::new();
+    let mut text = Vec::new();
+    for (pos, n) in names.iter().enumerate() {
+        match t.column(n)? {
+            Column::Num(v) => {
+                args.push(Value::Num(Matrix::col_vec(v.clone())));
+                text.push(None);
+            }
+            Column::Str(v) => {
+                let mut cats: Vec<String> = Vec::new();
+                let codes: Vec<f64> = v
+                    .iter()
+                    .map(|s| match cats.iter().position(|c| c == s) {
+                        Some(i) => i as f64 + 1.0,
+                        None => {
+                            cats.push(s.clone());
+                            cats.len() as f64
+                        }
+                    })
+                    .collect();
+                if pos == 0 {
+                    xcats = cats.iter().enumerate().map(|(i, c)| (i as f64 + 1.0, c.clone())).collect();
+                }
+                args.push(Value::Num(Matrix::col_vec(codes)));
+                text.push(Some(v.clone()));
+            }
+        }
+    }
+    args.extend(a[k..].iter().cloned());
+    Ok(Expanded { args, names, xcats, text })
+}
+
+/// Default axis labels from table column names: x and y for two columns, y for one.
+fn label_from_names(fig: &mut Figure, names: &[String], one_is_x: bool) {
+    match names {
+        [a] if one_is_x => fig.xlabel = Some(a.clone()),
+        [a] => fig.ylabel = Some(a.clone()),
+        [a, b, ..] => {
+            fig.xlabel = Some(a.clone());
+            fig.ylabel = Some(b.clone());
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- x/y plots
+
+fn push_series(fig: &mut Figure, x: &Matrix, y: &Matrix, kind: PlotKind) -> Result<()> {
+    let n = x.numel();
+    if y.numel() == n {
+        fig.series.push(Series { x: x.data.clone(), y: y.data.clone(), label: None, kind });
+    } else if y.cols == n {
+        for r in 0..y.rows {
+            fig.series.push(Series { x: x.data.clone(), y: (0..n).map(|c| y.get(r, c)).collect(), label: None, kind });
+        }
+    } else if y.rows == n {
+        for c in 0..y.cols {
+            fig.series.push(Series { x: x.data.clone(), y: (0..n).map(|r| y.get(r, c)).collect(), label: None, kind });
+        }
+    } else {
+        return Err(Error::msg(format!("x has {n} elements but y is {}×{}", y.rows, y.cols)).hint("x and y must have matching lengths"));
+    }
+    Ok(())
+}
+
+/// Turn pending data arguments into series; returns how many series were added.
+fn flush(fig: &mut Figure, pending: &mut Vec<Matrix>, kind: PlotKind) -> Result<usize> {
+    let before = fig.series.len();
+    match pending.len() {
+        0 => {}
+        1 => {
+            let y = &pending[0];
+            let n = if y.is_vector() { y.numel() } else { y.rows };
+            let x = Matrix::row_vec((1..=n).map(|i| i as f64).collect());
+            push_series(fig, &x, y, kind)?;
+        }
+        n if n % 2 == 0 => {
+            for c in pending.chunks(2) {
+                push_series(fig, &c[0], &c[1], kind)?;
+            }
+        }
+        _ => return Err(Error::msg("give x and y data in pairs: plot(x1, y1, x2, y2, ...)")),
+    }
+    pending.clear();
+    Ok(fig.series.len() - before)
+}
+
+/// `plot`-style arguments: data groups, optional line specs such as `"r--"` after each
+/// group, then name/value options.
+fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
+    let ex = expand_table(a)?;
+    let a = ex.args;
+    let mut fig = Figure { grid: true, ..Default::default() };
+    label_from_names(&mut fig, &ex.names, false);
+    fig.xticklabels = ex.xcats;
+    if ex.text.iter().skip(1).any(Option::is_some) {
+        return Err(Error::msg(format!("column `{}` holds text and cannot be plotted as y values", ex.names[1])).hint("count text values with groupsummary(T, \"col\") and plot GroupCount"));
+    }
+    let mut pending: Vec<Matrix> = Vec::new();
+    let mut i = 0;
+    while i < a.len() {
+        match &a[i] {
+            Value::Str(s) if !is_option_key(s) => {
+                let Some(st) = parse_linespec(s) else { break };
+                let added = flush(&mut fig, &mut pending, kind)?;
+                if added == 0 {
+                    return Err(Error::msg(format!("line style \"{s}\" must follow the data it styles")).hint("e.g. plot(x, y, \"r--\")"));
+                }
+                let n = fig.series.len();
+                fig.styles.resize(n, Style::default());
+                for s2 in &mut fig.styles[n - added..] {
+                    *s2 = st.clone();
+                }
+            }
+            Value::Str(_) => break,
+            v => pending.push(v.to_matrix()?),
+        }
+        i += 1;
+    }
+    flush(&mut fig, &mut pending, kind)?;
+    if fig.series.is_empty() {
+        return Err(Error::msg("no data to plot").hint("e.g. plot(x, y) or plot(T, \"x\", \"y\")"));
+    }
+    apply_options(&mut fig, &a[i..], no_extra)?;
+    Ok(fig)
+}
+
+// ---------------------------------------------------------------- statistics plots
+
+/// Bin edges: a count of bins, or automatic (Freedman–Diaconis with nice widths).
+pub fn bin_edges(data: &[f64], bins: Option<usize>) -> Vec<f64> {
+    let mut v: Vec<f64> = data.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return vec![0.0, 1.0];
+    }
+    v.sort_by(f64::total_cmp);
+    let (lo, hi) = (v[0], v[v.len() - 1]);
+    if hi - lo < 1e-12 {
+        return vec![lo - 0.5, lo + 0.5];
+    }
+    if let Some(n) = bins {
+        let n = n.max(1);
+        return (0..=n).map(|k| lo + (hi - lo) * k as f64 / n as f64).collect();
+    }
+    let n = v.len() as f64;
+    let iqr = crate::plot::quantile(&v, 0.75) - crate::plot::quantile(&v, 0.25);
+    let mut w = if iqr > 0.0 { 2.0 * iqr / n.cbrt() } else { (hi - lo) / (n.log2().ceil() + 1.0) };
+    w = w.max((hi - lo) / 100.0);
+    // round the width to 1, 2, 2.5 or 5 × 10^k
+    let mag = 10f64.powf(w.log10().floor());
+    w = [1.0, 2.0, 2.5, 5.0, 10.0].iter().map(|m| m * mag).find(|s| *s >= w * 0.999).unwrap_or(10.0 * mag);
+    let start = (lo / w).floor() * w;
+    let mut e = vec![start];
+    while *e.last().unwrap() <= hi {
+        e.push(start + w * e.len() as f64);
+    }
+    e
+}
+
+/// Counts of `data` in the bins (the last bin includes its right edge).
+pub fn bin_counts(data: &[f64], edges: &[f64]) -> Vec<f64> {
+    let nb = edges.len().saturating_sub(1);
+    let mut c = vec![0.0; nb];
+    for &x in data.iter().filter(|x| x.is_finite()) {
+        if nb == 0 || x < edges[0] || x > edges[nb] {
+            continue;
+        }
+        let k = edges.partition_point(|e| *e <= x).saturating_sub(1).min(nb - 1);
+        c[k] += 1.0;
+    }
+    c
+}
+
+/// Bins from an optional argument: a bin count, or a vector of edges.
+fn bins_from(data: &[f64], v: Option<&Value>) -> Result<Vec<f64>> {
+    match v {
+        None => Ok(bin_edges(data, None)),
+        Some(v) => {
+            let m = v.to_matrix()?;
+            if m.is_scalar() {
+                let n = m.data[0];
+                if n < 1.0 || n.fract() != 0.0 {
+                    return Err(Error::msg("the number of bins must be a positive whole number"));
+                }
+                Ok(bin_edges(data, Some(n as usize)))
+            } else if m.data.windows(2).all(|w| w[1] > w[0]) && m.numel() >= 2 {
+                Ok(m.data.clone())
+            } else {
+                Err(Error::msg("bin edges must be increasing").hint("give a bin count, or edges such as 0:0.5:10"))
+            }
+        }
+    }
+}
+
+fn histogram(a: Vec<Value>) -> Result<Figure> {
+    let ex = expand_table(a)?;
+    let a = ex.args;
+    if ex.text.first().is_some_and(Option::is_some) {
+        return Err(Error::msg(format!("column `{}` holds text", ex.names[0])).hint("count text values with groupsummary(T, \"col\") and bar(G, \"col\", \"GroupCount\")"));
+    }
+    let data = a.first().ok_or_else(|| Error::msg("no data to plot"))?.to_matrix()?.data;
+    let mut k = 1;
+    let mut bins_arg = None;
+    if let Some(v) = a.get(1).filter(|v| !matches!(v, Value::Str(_))) {
+        bins_arg = Some(v.clone());
+        k = 2;
+    }
+    let mut fig = Figure { grid: true, ylabel: Some("count".into()), ..Default::default() };
+    label_from_names(&mut fig, &ex.names, true);
+    let mut norm = "count".to_string();
+    let mut opt_bins = None;
+    apply_options(&mut fig, &a[k..], |_, key, val| {
+        match key {
+            "bins" => opt_bins = Some(val.clone()),
+            "normalization" => norm = str_of(val, "normalization")?.to_lowercase(),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    })?;
+    let edges = bins_from(&data, opt_bins.as_ref().or(bins_arg.as_ref()))?;
+    let mut counts = bin_counts(&data, &edges);
+    let total: f64 = counts.iter().sum();
+    match norm.as_str() {
+        "count" => {}
+        "probability" => {
+            counts.iter_mut().for_each(|c| *c /= total.max(1.0));
+            fig.ylabel = Some("probability".into());
+        }
+        "pdf" => {
+            for (k, c) in counts.iter_mut().enumerate() {
+                *c /= total.max(1.0) * (edges[k + 1] - edges[k]);
+            }
+            fig.ylabel = Some("density".into());
+        }
+        other => return Err(Error::msg(format!("unknown normalization \"{other}\"")).hint("use count, probability or pdf")),
+    }
+    fig.layers.push(Layer::Hist(Hist { edges, counts, label: None }));
+    Ok(fig)
+}
+
+fn errorbar(a: Vec<Value>) -> Result<Figure> {
+    let split = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
+    let data: Vec<Matrix> = a[..split].iter().map(Value::to_matrix).collect::<Result<_>>()?;
+    let (x, y, e) = match data.as_slice() {
+        [y, e] => (Matrix::row_vec((1..=y.numel()).map(|i| i as f64).collect()), y.clone(), e.clone()),
+        [x, y, e] => (x.clone(), y.clone(), e.clone()),
+        _ => return Err(Error::msg("give errorbar(y, err) or errorbar(x, y, err)")),
+    };
+    if x.numel() != y.numel() {
+        return Err(Error::msg(format!("x has {} elements but y has {}", x.numel(), y.numel())));
+    }
+    let err = if e.is_scalar() { vec![e.data[0]; y.numel()] } else if e.numel() == y.numel() { e.data.clone() } else {
+        return Err(Error::msg(format!("err has {} elements but y has {}", e.numel(), y.numel())).hint("give one error per point, or one for all"));
+    };
+    let mut fig = Figure { grid: true, ..Default::default() };
+    fig.layers.push(Layer::ErrorBar(ErrorBar { x: x.data, y: y.data, err, label: None }));
+    apply_options(&mut fig, &a[split..], no_extra)?;
+    Ok(fig)
+}
+
+fn pie(a: Vec<Value>) -> Result<Figure> {
+    let mut lbls: Vec<String> = Vec::new();
+    let mut a = a;
+    if let Some(Value::Table(t)) = a.first() {
+        let t = t.clone();
+        let vname = match a.get(1) {
+            Some(Value::Str(s)) => s.clone(),
+            _ => return Err(Error::msg("name the value column: pie(T, \"values\", \"labels\")")),
+        };
+        let vals = t.numeric(&vname)?.to_vec();
+        let mut rest = 2;
+        if let Some(Value::Str(l)) = a.get(2) {
+            if let Ok(c) = t.column(l) {
+                lbls = match c {
+                    Column::Str(v) => v.clone(),
+                    Column::Num(v) => v.iter().map(|x| crate::value::fmt_num(*x)).collect(),
+                };
+                rest = 3;
+            }
+        }
+        let mut na = vec![Value::Num(Matrix::row_vec(vals))];
+        na.extend(a[rest..].iter().cloned());
+        a = na;
+    }
+    let values = a.first().ok_or_else(|| Error::msg("no data to plot"))?.to_matrix()?.data;
+    if values.iter().any(|v| *v < 0.0) {
+        return Err(Error::msg("pie values cannot be negative"));
+    }
+    let mut fig = Figure::default();
+    let mut k = 1;
+    if let Some(Value::Str(s)) = a.get(1) {
+        if !is_option_key(s) {
+            lbls = labels(s);
+            k = 2;
+        }
+    }
+    apply_options(&mut fig, &a[k..], |_, key, val| {
+        if key == "labels" {
+            lbls = labels(&str_of(val, "the labels")?);
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    fig.layers.push(Layer::Pie(Pie { values, labels: lbls }));
+    Ok(fig)
+}
+
+fn boxplot(a: Vec<Value>) -> Result<Figure> {
+    let ex = expand_table(a)?;
+    let a = ex.args;
+    let split = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
+    let mut fig = Figure { grid: true, ..Default::default() };
+    let mut names: Vec<String> = Vec::new();
+    let groups: Vec<Vec<f64>> = match &a[..split] {
+        [x] => {
+            let m = x.to_matrix()?;
+            if m.is_vector() {
+                vec![m.data.clone()]
+            } else {
+                (0..m.cols).map(|c| m.data[c * m.rows..(c + 1) * m.rows].to_vec()).collect()
+            }
+        }
+        [x, g] => {
+            let (x, g) = (x.to_matrix()?, g.to_matrix()?);
+            if x.numel() != g.numel() {
+                return Err(Error::msg(format!("the data have {} values but the groups {}", x.numel(), g.numel())));
+            }
+            let mut keys: Vec<f64> = g.data.iter().copied().filter(|v| !v.is_nan()).collect();
+            keys.sort_by(f64::total_cmp);
+            keys.dedup();
+            let text = ex.text.get(1).cloned().flatten();
+            names = keys
+                .iter()
+                .map(|k| match &text {
+                    // codes come from expand_table in order of first appearance
+                    Some(t) => {
+                        let mut seen: Vec<&String> = Vec::new();
+                        for s in t {
+                            if !seen.contains(&s) {
+                                seen.push(s);
+                            }
+                        }
+                        seen.get(*k as usize - 1).map_or(String::new(), |s| (*s).clone())
+                    }
+                    None => crate::value::fmt_num(*k),
+                })
+                .collect();
+            keys.iter().map(|k| x.data.iter().zip(&g.data).filter(|(_, gv)| *gv == k).map(|(v, _)| *v).collect()).collect()
+        }
+        _ => return Err(Error::msg("give boxplot(X), boxplot(x, groups) or boxplot(T, \"col\", \"groupcol\")")),
+    };
+    match ex.names.as_slice() {
+        [y] => fig.ylabel = Some(y.clone()),
+        [y, g, ..] => {
+            fig.ylabel = Some(y.clone());
+            fig.xlabel = Some(g.clone());
+        }
+        _ => {}
+    }
+    apply_options(&mut fig, &a[split..], |_, key, val| {
+        if key == "labels" {
+            names = labels(&str_of(val, "the labels")?);
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    if names.is_empty() && groups.len() > 1 {
+        names = (1..=groups.len()).map(|k| k.to_string()).collect();
+    }
+    fig.xticklabels = names.into_iter().enumerate().map(|(i, n)| (i as f64 + 1.0, n)).collect();
+    fig.layers.push(Layer::Boxes(Boxes { groups }));
+    Ok(fig)
+}
+
+// ---------------------------------------------------------------- fields and surfaces
+
+/// `(x, y, z)` from `f(Z)` or `f(X, Y, Z)` (vectors or meshgrid matrices); `z` is row-major.
+fn grid_args(data: &[Matrix]) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let (x, y, z) = match data {
+        [z] => ((1..=z.cols).map(|i| i as f64).collect::<Vec<_>>(), (1..=z.rows).map(|i| i as f64).collect::<Vec<_>>(), z),
+        [x, y, z] => {
+            let xv = if x.is_vector() { x.data.clone() } else if x.rows == z.rows && x.cols == z.cols { (0..x.cols).map(|c| x.get(0, c)).collect() } else { vec![] };
+            let yv = if y.is_vector() { y.data.clone() } else if y.rows == z.rows && y.cols == z.cols { (0..y.rows).map(|r| y.get(r, 0)).collect() } else { vec![] };
+            (xv, yv, z)
+        }
+        _ => return Err(Error::msg("give Z, or X, Y and Z").hint("e.g. [X, Y] = meshgrid(-2:0.1:2); contour(X, Y, X.^2 - Y.^2)")),
+    };
+    if z.rows < 2 || z.cols < 2 {
+        return Err(Error::msg(format!("Z must be a matrix with at least 2 rows and 2 columns, got {}×{}", z.rows, z.cols)));
+    }
+    if x.len() != z.cols || y.len() != z.rows {
+        return Err(Error::msg(format!("Z is {}×{}, so x needs {} values and y {} (got {} and {})", z.rows, z.cols, z.cols, z.rows, x.len(), y.len()))
+            .hint("x runs along the columns of Z and y along the rows, as from meshgrid(x, y)"));
+    }
+    let mut zr = Vec::with_capacity(z.numel());
+    for r in 0..z.rows {
+        for c in 0..z.cols {
+            zr.push(z.get(r, c));
+        }
+    }
+    Ok((x, y, zr))
+}
+
+fn field_figure(a: Vec<Value>, kind: FieldKind) -> Result<Figure> {
+    let split = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
+    let mut data: Vec<Matrix> = a[..split].iter().map(Value::to_matrix).collect::<Result<_>>()?;
+    // contour(Z, n) / contour(X, Y, Z, levels)
+    let mut levels = Vec::new();
+    let mut nlev: Option<usize> = None;
+    if kind != FieldKind::Image && (data.len() == 2 || data.len() == 4) {
+        let l = data.pop().expect("len checked");
+        if l.is_scalar() {
+            nlev = Some(l.data[0].max(1.0) as usize);
+        } else {
+            levels = l.data.clone();
+        }
+    }
+    let (x, y, z) = grid_args(&data)?;
+    let mut f = Field { x, y, z, kind, levels, annotate: false, colorbar: true };
+    if let Some(n) = nlev {
+        let (lo, hi) = f.zrange();
+        f.levels = (1..=n).map(|k| lo + (hi - lo) * k as f64 / (n + 1) as f64).collect();
+    }
+    let mut fig = Figure { yreverse: kind == FieldKind::Image, ..Default::default() };
+    apply_options(&mut fig, &a[split..], |_, key, val| {
+        if key == "levels" {
+            let m = val.to_matrix()?;
+            f.levels = if m.is_scalar() {
+                let (lo, hi) = f.zrange();
+                let n = m.data[0].max(1.0) as usize;
+                (1..=n).map(|k| lo + (hi - lo) * k as f64 / (n + 1) as f64).collect()
+            } else {
+                m.data.clone()
+            };
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    fig.layers.insert(0, Layer::Field(f));
+    Ok(fig)
+}
+
+fn heatmap(a: Vec<Value>) -> Result<Figure> {
+    let mut xl: Vec<String> = Vec::new();
+    let mut yl: Vec<String> = Vec::new();
+    let mut fig = Figure { yreverse: true, ..Default::default() };
+    let (z, rest): (Matrix, usize) = match a.as_slice() {
+        // heatmap(T, "xcol", "ycol"): counts of each combination
+        [Value::Table(t), Value::Str(xc), Value::Str(yc), ..] => {
+            let (xs, ys) = (category_strings(t, xc)?, category_strings(t, yc)?);
+            xl = uniq_sorted(&xs);
+            yl = uniq_sorted(&ys);
+            let mut z = Matrix::zeros(yl.len(), xl.len());
+            for (a, b) in xs.iter().zip(&ys) {
+                let (i, j) = (xl.iter().position(|s| s == a).unwrap_or(0), yl.iter().position(|s| s == b).unwrap_or(0));
+                z.set(j, i, z.get(j, i) + 1.0);
+            }
+            fig.xlabel = Some(xc.clone());
+            fig.ylabel = Some(yc.clone());
+            fig.title = Some("count".into());
+            (z, 3)
+        }
+        [Value::Str(x), Value::Str(y), zv, ..] => {
+            xl = labels(x);
+            yl = labels(y);
+            (zv.to_matrix()?, 3)
+        }
+        [zv, ..] => (zv.to_matrix()?, 1),
+        [] => return Err(Error::msg("no data to plot")),
+    };
+    if xl.is_empty() {
+        xl = (1..=z.cols).map(|k| k.to_string()).collect();
+    }
+    if yl.is_empty() {
+        yl = (1..=z.rows).map(|k| k.to_string()).collect();
+    }
+    if xl.len() != z.cols || yl.len() != z.rows {
+        return Err(Error::msg(format!("the data are {}×{} but there are {} x labels and {} y labels", z.rows, z.cols, xl.len(), yl.len())));
+    }
+    let mut zr = Vec::with_capacity(z.numel());
+    for r in 0..z.rows {
+        for c in 0..z.cols {
+            zr.push(z.get(r, c));
+        }
+    }
+    let annotate = z.numel() <= 400;
+    fig.layers.push(Layer::Field(Field {
+        x: (1..=z.cols).map(|k| k as f64).collect(),
+        y: (1..=z.rows).map(|k| k as f64).collect(),
+        z: zr,
+        kind: FieldKind::Image,
+        levels: vec![],
+        annotate,
+        colorbar: true,
+    }));
+    fig.xticklabels = xl.into_iter().enumerate().map(|(i, s)| (i as f64 + 1.0, s)).collect();
+    fig.yticklabels = yl.into_iter().enumerate().map(|(i, s)| (i as f64 + 1.0, s)).collect();
+    apply_options(&mut fig, &a[rest.min(a.len())..], no_extra)?;
+    Ok(fig)
+}
+
+fn category_strings(t: &Table, col: &str) -> Result<Vec<String>> {
+    Ok(match t.column(col)? {
+        Column::Str(v) => v.clone(),
+        Column::Num(v) => v.iter().map(|x| crate::value::fmt_num(*x)).collect(),
+    })
+}
+
+fn uniq_sorted(v: &[String]) -> Vec<String> {
+    let mut u: Vec<String> = v.to_vec();
+    // numbers in numeric order, text alphabetically
+    u.sort_by(|a, b| match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) => x.total_cmp(&y),
+        _ => a.cmp(b),
+    });
+    u.dedup();
+    u
+}
+
+fn surface(a: Vec<Value>, mesh: bool) -> Result<Figure> {
+    let split = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
+    let data: Vec<Matrix> = a[..split].iter().map(Value::to_matrix).collect::<Result<_>>()?;
+    let (x, y, z) = grid_args(&data)?;
+    let mut sf = Surface { x, y, z, mesh, az: -37.5, el: 30.0 };
+    let mut fig = Figure::default();
+    apply_options(&mut fig, &a[split..], |_, key, val| {
+        if key == "view" {
+            (sf.az, sf.el) = pair(val, "view")?;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    fig.layers.push(Layer::Surface(sf));
+    Ok(fig)
+}
+
+fn quiver(a: Vec<Value>) -> Result<Figure> {
+    let split = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
+    let data: Vec<Matrix> = a[..split].iter().map(Value::to_matrix).collect::<Result<_>>()?;
+    let (x, y, u, v, scale) = match data.as_slice() {
+        [x, y, u, v] => (x, y, u, v, 0.0),
+        [x, y, u, v, s] => (x, y, u, v, s.as_scalar().ok_or_else(|| Error::msg("the scale must be a number"))?),
+        _ => return Err(Error::msg("give quiver(x, y, u, v) or quiver(x, y, u, v, scale)").hint("[X, Y] = meshgrid(-2:0.5:2); quiver(X, Y, -Y, X)")),
+    };
+    let n = u.numel();
+    if v.numel() != n || x.numel() != n || y.numel() != n {
+        return Err(Error::msg(format!("x, y, u and v must have the same number of elements (got {}, {}, {}, {})", x.numel(), y.numel(), n, v.numel())));
+    }
+    let mut fig = Figure { grid: true, axis_equal: true, ..Default::default() };
+    let mut scale = scale;
+    apply_options(&mut fig, &a[split..], |_, key, val| {
+        if key == "scale" {
+            scale = val.as_scalar()?;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    fig.layers.push(Layer::Quiver(Quiver { x: x.data.clone(), y: y.data.clone(), u: u.data.clone(), v: v.data.clone(), scale: scale.max(0.0), label: None }));
+    Ok(fig)
+}
+
+// ---------------------------------------------------------------- registration
+
+fn none() -> Result<Vec<Value>> {
+    Ok(vec![])
+}
+
+fn on_off(a: &[Value], current: bool) -> Result<bool> {
+    match a.first() {
+        None => Ok(!current),
+        Some(Value::Str(s)) => match s.to_lowercase().as_str() {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            other => Err(Error::msg(format!("expected \"on\" or \"off\", got \"{other}\""))),
+        },
+        Some(v) => Ok(v.is_true()),
+    }
+}
+
+pub fn register(it: &mut Interpreter) {
+    for (name, kind, help) in [
+        ("plot", PlotKind::Line, "plot(x, y, ...) — line plot. Several series: plot(x, [y1; y2]) or plot(x1, y1, \"r--\", x2, y2, \"bo\").\n  From a table: plot(T, \"xcol\", \"ycol\"). Line specs: colour r g b c m y k, line - -- : -., marker o s d + x * ^ v .\n  Options as name/value pairs: \"title\", \"xlabel\", \"ylabel\", \"legend\" (comma-separated), \"location\", \"grid\" (\"on\"/\"off\"),\n  \"xlim\", \"ylim\", \"axis\" (\"equal\"), \"size\" ([w h] pixels), \"color\", \"linestyle\", \"marker\", \"linewidth\", \"xscale\"/\"yscale\" (\"log\")."),
+        ("scatter", PlotKind::Scatter, "scatter(x, y, ...) — scatter plot; scatter(T, \"x\", \"y\"); same options as plot"),
+        ("bar", PlotKind::Bar, "bar(y) / bar(x, y, ...) — bar chart; bar(T, \"category\", \"value\") labels the bars; same options as plot"),
+        ("stairs", PlotKind::Stairs, "stairs(x, y, ...) — staircase plot (for discrete-time signals); same options as plot"),
+        ("area", PlotKind::Area, "area(x, y, ...) — line plot with the area down to zero filled; same options as plot"),
+        ("stem", PlotKind::Stem, "stem(x, y, ...) — stems from zero with a marker at each value (discrete signals); same options as plot"),
+    ] {
+        it.register(name, help, move |it, a, _| {
+            let fig = xy_figure(a, kind)?;
+            it.push_figure(fig);
+            none()
+        });
+    }
+    for (name, xlog, ylog, help) in [
+        ("semilogx", true, false, "semilogx(x, y, ...) — line plot with a logarithmic x axis; same options as plot"),
+        ("semilogy", false, true, "semilogy(x, y, ...) — line plot with a logarithmic y axis; same options as plot"),
+        ("loglog", true, true, "loglog(x, y, ...) — line plot with logarithmic x and y axes; same options as plot"),
+    ] {
+        it.register(name, help, move |it, a, _| {
+            let fig = Figure { xlog, ylog, ..xy_figure(a, PlotKind::Line)? };
+            it.push_figure(fig);
+            none()
+        });
+    }
+    it.register("polarplot", "polarplot(theta, rho, ...) — line in polar axes; theta in radians. Same line specs and options as plot", |it, a, _| {
+        let mut fig = xy_figure(a, PlotKind::Line)?;
+        fig.polar = true;
+        fig.grid = false;
+        it.push_figure(fig);
+        none()
+    });
+    it.register(
+        "histogram",
+        "histogram(x) / histogram(x, nbins) / histogram(x, edges) — histogram with automatic bins; histogram(T, \"col\").\n  Options: \"bins\", \"normalization\" (\"count\", \"probability\", \"pdf\"), and the plot options.",
+        |it, a, _| {
+            let fig = histogram(a)?;
+            it.push_figure(fig);
+            none()
+        },
+    );
+    it.register("histcounts", "[counts, edges] = histcounts(x) / histcounts(x, nbins) / histcounts(x, edges) — histogram counts without plotting", |_, a, _| {
+        let data = a.first().ok_or_else(|| Error::msg("missing the data"))?.to_matrix()?.data;
+        let edges = bins_from(&data, a.get(1))?;
+        let counts = bin_counts(&data, &edges);
+        Ok(vec![Value::Num(Matrix::row_vec(counts)), Value::Num(Matrix::row_vec(edges))])
+    });
+    it.register("errorbar", "errorbar(x, y, err) / errorbar(y, err) — points with symmetric error bars; same options as plot", |it, a, _| {
+        let fig = errorbar(a)?;
+        it.push_figure(fig);
+        none()
+    });
+    it.register("pie", "pie(values) / pie(values, \"a, b, c\") — pie chart with percentages; pie(T, \"valuecol\", \"labelcol\")", |it, a, _| {
+        let fig = pie(a)?;
+        it.push_figure(fig);
+        none()
+    });
+    it.register(
+        "boxplot",
+        "boxplot(X) — one box per column (median, quartiles, whiskers to 1.5 IQR, outliers as circles).\n  boxplot(x, g) groups x by the values of g; boxplot(T, \"col\", \"groupcol\"). Option \"labels\", \"a, b, c\".",
+        |it, a, _| {
+            let fig = boxplot(a)?;
+            it.push_figure(fig);
+            none()
+        },
+    );
+    for (name, kind, help) in [
+        ("contour", FieldKind::Contour, "contour(Z) / contour(X, Y, Z) / contour(X, Y, Z, n or levels) — contour lines coloured by level (viridis) with a colorbar"),
+        ("contourf", FieldKind::Filled, "contourf(Z) / contourf(X, Y, Z) / contourf(X, Y, Z, n or levels) — filled contours with a colorbar"),
+        ("imagesc", FieldKind::Image, "imagesc(Z) / imagesc(x, y, Z) — matrix as an image of coloured cells (row 1 at the top) with a colorbar"),
+    ] {
+        it.register(name, help, move |it, a, _| {
+            let fig = field_figure(a, kind)?;
+            it.push_figure(fig);
+            none()
+        });
+    }
+    it.register(
+        "heatmap",
+        "heatmap(Z) / heatmap(\"x1, x2\", \"y1, y2\", Z) — labelled grid of coloured cells with their values.\n  heatmap(T, \"xcol\", \"ycol\") counts the rows of each combination.",
+        |it, a, _| {
+            let fig = heatmap(a)?;
+            it.push_figure(fig);
+            none()
+        },
+    );
+    for (name, mesh, help) in [
+        ("surf", false, "surf(Z) / surf(X, Y, Z) — 3-D surface coloured by height; option \"view\", [az el] (default [-37.5 30])"),
+        ("mesh", true, "mesh(Z) / mesh(X, Y, Z) — 3-D wire-frame surface; option \"view\", [az el]"),
+    ] {
+        it.register(name, help, move |it, a, _| {
+            let fig = surface(a, mesh)?;
+            it.push_figure(fig);
+            none()
+        });
+    }
+    it.register("quiver", "quiver(x, y, u, v) / quiver(x, y, u, v, scale) — arrows (u, v) at (x, y), scaled automatically", |it, a, _| {
+        let fig = quiver(a)?;
+        it.push_figure(fig);
+        none()
+    });
+    it.register("meshgrid", "[X, Y] = meshgrid(x, y) — grid matrices: X repeats x along rows, Y repeats y down columns (y defaults to x)", |_, a, _| {
+        let x = a.first().ok_or_else(|| Error::msg("missing x"))?.to_matrix()?;
+        let y = match a.get(1) {
+            Some(v) => v.to_matrix()?,
+            None => x.clone(),
+        };
+        let (nx, ny) = (x.numel(), y.numel());
+        let mut xm = Matrix::zeros(ny, nx);
+        let mut ym = Matrix::zeros(ny, nx);
+        for (r, &yv) in y.data.iter().enumerate() {
+            for (c, &xv) in x.data.iter().enumerate() {
+                xm.set(r, c, xv);
+                ym.set(r, c, yv);
+            }
+        }
+        Ok(vec![Value::Num(xm), Value::Num(ym)])
+    });
+
+    // ---- figure state ----
+    it.register("hold", "hold on / hold off — add the next plots to the current figure (within one cell or script)", |it, a, _| {
+        it.plot_state.hold = on_off(&a, it.plot_state.hold)?;
+        none()
+    });
+    it.register(
+        "subplot",
+        "subplot(m, n, k) — the next plots go into cell k of an m × n grid (numbered row by row); figure() ends the grid",
+        |it, a, _| {
+            let get = |i: usize| -> Result<usize> {
+                let v = a.get(i).ok_or_else(|| Error::msg("give subplot(m, n, k)"))?.as_scalar()?;
+                if v < 1.0 || v.fract() != 0.0 || v > 64.0 {
+                    return Err(Error::msg("subplot arguments must be whole numbers from 1 to 64"));
+                }
+                Ok(v as usize)
+            };
+            let (m, n, k) = (get(0)?, get(1)?, get(2)?);
+            if k > m * n {
+                return Err(Error::msg(format!("cell {k} does not exist in a {m}×{n} grid")).hint(format!("cells are numbered 1 to {}", m * n)));
+            }
+            if let Some((pm, pn, _)) = it.plot_state.subplot {
+                if (pm, pn) != (m, n) {
+                    it.reset_current_figure();
+                }
+            }
+            it.plot_state.subplot = Some((m, n, k));
+            none()
+        },
+    );
+    it.register("figure", "figure() — start a new figure (ends hold and subplot); figure(w, h) also sets the size in pixels", |it, a, _| {
+        it.plot_state.subplot = None;
+        it.plot_state.hold = false;
+        it.reset_current_figure();
+        match a.as_slice() {
+            [] => {}
+            [w, h] => {
+                let (w, h) = (w.as_scalar()?, h.as_scalar()?);
+                if !(100.0..=4000.0).contains(&w) || !(80.0..=4000.0).contains(&h) {
+                    return Err(Error::msg("the figure size must be between 100×80 and 4000×4000 pixels"));
+                }
+                it.plot_state.size = Some((w, h));
+            }
+            _ => return Err(Error::msg("give figure() or figure(width, height)")),
+        }
+        none()
+    });
+    for (name, help) in [
+        ("title", "title(\"text\") — title of the current plot ($…$ for math)"),
+        ("xlabel", "xlabel(\"text\") — x-axis label of the current plot"),
+        ("ylabel", "ylabel(\"text\") — y-axis label of the current plot"),
+    ] {
+        it.register(name, help, move |it, a, _| {
+            let s = str_of(a.first().ok_or_else(|| Error::msg("missing the text"))?, "the text")?;
+            let f = it.current_axes()?;
+            match name {
+                "title" => f.title = Some(s),
+                "xlabel" => f.xlabel = Some(s),
+                _ => f.ylabel = Some(s),
+            }
+            none()
+        });
+    }
+    it.register(
+        "legend",
+        "legend(\"a\", \"b\") or legend(\"a, b\") — label the series of the current plot; legend(..., \"location\", \"northwest\"); legend off",
+        |it, a, _| {
+            let f = it.current_axes()?;
+            let mut names = Vec::new();
+            let mut i = 0;
+            while i < a.len() {
+                let s = str_of(&a[i], "a legend entry")?;
+                if s.eq_ignore_ascii_case("location") {
+                    let loc = str_of(a.get(i + 1).ok_or_else(|| Error::msg("\"location\" needs a value"))?, "the location")?;
+                    f.legend_loc = LegendLoc::parse(&loc).ok_or_else(|| Error::msg(format!("unknown legend location \"{loc}\"")).hint("use northeast, northwest, southeast, southwest, outside or none"))?;
+                    i += 2;
+                    continue;
+                }
+                if a.len() == 1 && matches!(s.to_lowercase().as_str(), "off" | "hide") {
+                    f.legend_loc = LegendLoc::Hidden;
+                    return none();
+                }
+                if a.len() == 1 && s.eq_ignore_ascii_case("show") {
+                    f.legend_loc = LegendLoc::NorthEast;
+                    return none();
+                }
+                names.extend(labels(&s));
+                i += 1;
+            }
+            if !names.is_empty() {
+                set_legend(f, &names);
+                if f.legend_loc == LegendLoc::Hidden {
+                    f.legend_loc = LegendLoc::NorthEast;
+                }
+            }
+            none()
+        },
+    );
+    it.register("grid", "grid on / grid off — grid lines of the current plot", |it, a, _| {
+        let f = it.current_axes()?;
+        f.grid = on_off(&a, f.grid)?;
+        none()
+    });
+    for (name, help) in [("xlim", "xlim([x0 x1]) — x range of the current plot"), ("ylim", "ylim([y0 y1]) — y range of the current plot")] {
+        it.register(name, help, move |it, a, _| {
+            let v = a.first().ok_or_else(|| Error::msg(format!("give {name}([lo hi])")))?.clone();
+            let lim = match &v {
+                Value::Str(s) if s.eq_ignore_ascii_case("auto") => None,
+                _ => {
+                    let (lo, hi) = pair(&v, name)?;
+                    if hi <= lo {
+                        return Err(Error::msg(format!("{name} needs lo < hi, got [{lo} {hi}]")));
+                    }
+                    Some((lo, hi))
+                }
+            };
+            let f = it.current_axes()?;
+            if name == "xlim" {
+                f.xlim = lim;
+            } else {
+                f.ylim = lim;
+            }
+            none()
+        });
+    }
+    it.register("axis", "axis equal / axis normal / axis tight / axis ij / axis([x0 x1 y0 y1]) — scaling and limits of the current plot", |it, a, _| {
+        let v = match a.as_slice() {
+            [v] => v.clone(),
+            [] => return Err(Error::msg("give a mode such as axis equal, or limits axis([x0 x1 y0 y1])")),
+            many => Value::Str(many.iter().map(|v| str_of(v, "the axis mode")).collect::<Result<Vec<_>>>()?.join(" ")),
+        };
+        apply_axis(it.current_axes()?, &v)
+            .map(|_| vec![])
+    });
+    it.register("view", "view(az, el) — viewing angles in degrees of the current surf/mesh plot (default -37.5, 30); view(2) looks from above", |it, a, _| {
+        let (az, el) = match a.as_slice() {
+            [v] if v.as_scalar().ok() == Some(2.0) => (0.0, 90.0),
+            [v] if v.as_scalar().ok() == Some(3.0) => (-37.5, 30.0),
+            [v] => pair(v, "view")?,
+            [a1, e1] => (a1.as_scalar()?, e1.as_scalar()?),
+            _ => return Err(Error::msg("give view(az, el)")),
+        };
+        let f = it.current_axes()?;
+        let mut found = false;
+        for l in f.layers.iter_mut() {
+            if let Layer::Surface(s) = l {
+                (s.az, s.el) = (az, el);
+                found = true;
+            }
+        }
+        if !found {
+            return Err(Error::msg("the current plot has no surface").hint("view() changes surf and mesh plots"));
+        }
+        none()
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bins() {
+        let e = bin_edges(&[1.0, 2.0, 3.0, 4.0], Some(3));
+        assert_eq!(e, vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(bin_counts(&[1.0, 2.0, 3.0, 4.0], &e), vec![1.0, 1.0, 2.0]);
+        let auto = bin_edges(&(0..100).map(|i| i as f64).collect::<Vec<_>>(), None);
+        assert!(auto[0] <= 0.0 && *auto.last().unwrap() > 99.0);
+        let w = auto[1] - auto[0];
+        assert!([1.0, 2.0, 2.5, 5.0, 10.0, 20.0, 25.0, 50.0].contains(&w), "nice width {w}");
+    }
+}
