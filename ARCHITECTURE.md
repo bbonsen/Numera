@@ -43,7 +43,7 @@ numera/
 │   ├── numera-kernel/    JSON command API for the app and browser mode               [MVP done]
 │   ├── numera-doc/       notebook export: PDF (Typst) and OpenDocument text            [done]
 │   ├── numera-cli/       `numera` binary: repl, run, notebook, sim, codegen, mcp     [MVP done]
-│   ├── numera-sym/       computer algebra system                                     [planned]
+│   ├── numera-sym/       computer algebra system (no dependencies)                   [phase 4.1 done]
 │   ├── (data)            tables, CSV IO, sort/group/join                            [phase 3: numera-core::data]
 │   ├── numera-data/      Parquet/Arrow/HDF5/MAT readers via Polars, lazy queries     [planned]
 │   └── numera-app/       desktop GUI (Tauri 2; UI in /ui)                            [MVP done]
@@ -54,9 +54,16 @@ numera/
 ```
 numera-app ─┐
 numera-cli ─┼─► numera-mcp ─► numera-core ◄─ numera-sim
-            │                     ▲   ▲
-            └─► numera-notebook ──┘   └── numera-sym, numera-data, numera-plot
+            │                  ▲  │  ▲
+            └─► numera-notebook ┘  │  └── numera-data, numera-plot
+                                   ▼
+                               numera-sym
 ```
+
+`numera-sym` is the exception: it is a pure engine with no dependencies, and `numera-core`
+depends on it, because symbolic values are a `Value` variant (`Value::Sym`) whose operators,
+display and indexing live in the interpreter. The glue (builtins, conversions) is
+`numera-core::symbolic`.
 
 `numera-core` never depends on GUI code. Everything else plugs in by registering builtins
 (`interp.register("simulate", ...)`).
@@ -150,7 +157,8 @@ accents are drawn as shapes. Unknown commands are shown as written, never an err
 
 - **Annotations:** `text(x, y, '…')` and arrow labels inside plots, with the same math support.
 - **Typeset results** for more values: transfer functions and state-space models (with the
-  control toolbox), symbolic expressions (phase 4), and an option to display every result typeset.
+  control toolbox), and an option to display every result typeset. (Symbolic expressions are
+  done: `latex(f)` and `show(f)` typeset them.)
 - Better metrics: measure glyphs with a bundled math font so spacing is exact everywhere.
 - **Formatted text:** `sprintf`/`fprintf` gain a `%tex` (and `%ltx` for matrices)
   conversion, so a sentence with typeset numbers and units can be printed from code.
@@ -199,6 +207,47 @@ Own CAS in Rust (open-source-compatible; avoid non-OSS engines):
 - Symbolic matrices for control derivations (e.g. `det(s*eye(n) - A)`).
 
 Phase 1 is polynomials, rational functions and differentiation — enough for control design.
+
+### 5.1 Done (phase 4, part 1)
+
+- **Engine (`crates/numera-sym`, pure Rust, no dependencies).** Hash-consed expression DAG
+  (per-thread intern table of weak references, so equal expressions are one allocation and
+  compare in O(1)); exact rationals (`i128`) with a float fallback only on overflow or float
+  input; constants π, e, i; `+ * ^` and sin, cos, tan, asin, acos, atan, sinh, cosh, tanh,
+  log, abs, sign (`exp u = e^u`, `sqrt u = u^(1/2)`). Canonical ordering and automatic
+  simplification: flattening, numeric folding, like terms, equal bases, `(x^a)^n`, exact
+  roots (`sqrt(8) = 2·sqrt(2)`, `sqrt(-4) = 2i`), trig values at multiples of π/12 and their
+  inverses, `log(e^u)`, odd/even symmetry.
+- **Algebra.** `expand` (incl. sin/cos of sums), rational normal form (`cancel`) through a
+  recursive multivariate polynomial GCD over ℚ (primitive PRS), `simplify` (picks the least
+  complex of the normal form, factored form and Pythagorean rewrites), `collect`, `coeffs`,
+  `subs`. `factor`: univariate over ℚ completely (Yun square-free decomposition, rational
+  roots, then products of numeric root subsets checked by exact division); multivariate:
+  content and repeated factors.
+- **Calculus.** `diff` (all functions, `n`-th and mixed), `taylor`, `int`: polynomials,
+  rational functions by partial fractions (linear and irreducible quadratic factors, any
+  multiplicity), elementary functions of linear arguments, integration by parts for
+  polynomial × exp/sin/cos/sinh/cosh/log, and substitution `∫ g(u)·u′`; definite integrals.
+- **Solving.** One equation: linear and quadratic (symbolic coefficients), polynomials over ℚ
+  factored first, then radicals up to degree 4 (Cardano, trigonometric form for three real
+  roots, biquadratic and Ferrari when the resolvent has a rational root), numeric roots
+  (Aberth) otherwise; equations solved by isolating the unknown (`exp(x) = 2`,
+  `sin(x) = 1/2`). Linear systems by exact Gauss–Jordan.
+- **Matrices.** `jacobian`, `hessian`, `det`, `inv`, `A\b`, `*`, `^`, indexing and indexed
+  assignment, e.g. `det(s*eye(n) - A)`.
+- **Language.** `syms x y` (command syntax), `sym("x")`, `sym("x^2 + 1")`, `sym(0.1) = 1/10`,
+  `sym("a", [2 2])`, `str2sym`; operators and elementary functions build expressions; `==`
+  makes equations (`isAlways`); `double`, `vpa`, `matlabFunction` (vectorised anonymous
+  function, `'Vars'` order), `sym2poly`/`poly2sym`, `numden`, `symvar`; readable console
+  display, `latex(f)` and `show(f)`; `tf(f)` turns a rational expression in one variable into
+  a transfer function and `sym(G)` does the reverse. See `examples/symbolic.nmd`.
+
+**Next (phase 4, part 2):** `limit` and series by power-series arithmetic (so `taylor` works at
+removable singularities), `laplace`/`ilaplace`/`ztrans`, `partfrac`, multivariate
+factorization (Zassenhaus/Hensel lifting instead of the numeric-subset search), assumptions
+(`syms x positive`), `dsolve` for linear ODEs, nonlinear systems (Gröbner bases or resultants),
+Risch for integrals of exp/log towers, and complex numbers as a value type so `double` can
+return complex roots.
 
 ---
 
@@ -428,7 +477,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). ✅ Anonymous functions and `@name` handles, `help`. Next: complex numbers, structs/cells, `switch`/`try`, function files on a path, error messages with carets, test suite against Octave outputs. |
 | **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, function help, HTML export, browser mode. ✅ File browser. ✅ Export to PDF and ODT. Next: CodeMirror editor, interrupting long runs, installers in CI for all three OSes. |
 | **3 — Plots & data** | ✅ 20+ SVG plot types (histogram, area, errorbar, stem, pie, boxplot, contour/contourf, imagesc/heatmap with viridis colorbar, surf/mesh, quiver, polarplot), `subplot`, `hold on`, limits, `axis equal`, legend location, line specs, figure size (§6). ✅ Tables with CSV IO, column access, masks, `summary`, `sortrows`, `groupsummary`, joins, plotting from columns (§7). Next: Parquet/Arrow via Polars in `numera-data`, string arrays, interactive plots in the app, PNG/PDF output. |
-| **4 — Symbolic** | `numera-sym` phase 1; LaTeX output of symbolic results in notebooks. |
+| **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). Next: `limit`, Laplace/Z transforms, `dsolve`, assumptions (§5.1) |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal`, `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. Log axes and stacked panels in the SVG renderer. Next: MIMO transfer-function matrices and transmission zeros, `sigma`/`nichols`/`pzmap`, Kalman filter (`kalman`, `lqe`), `pid`/`pidtune`, time delays, Kalman/Schur-based `minreal` for state space, interactive plots in the app. |
 | **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, codegen for all of them. Next: more blocks (lookup tables, dead zone, rate limiter, pulse), vector signals, live scopes. |

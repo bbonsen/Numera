@@ -1,0 +1,103 @@
+# Symbolic math
+
+*A tour of Numera's computer algebra: expressions, calculus, equations, matrices, and a
+controller designed on paper and checked numerically.*
+
+## Expressions
+
+`syms` makes symbolic variables; arithmetic on them builds expressions, which are kept in a
+simplified, canonical form (like terms are collected, numbers stay exact).
+
+```numera
+syms x y a b
+f = x^3 - 4*x
+g = (x + 1)^2 - x^2;
+simplify(g)
+sym(1)/3 + 1/6
+```
+
+`expand`, `factor`, `simplify` and `collect` rewrite an expression:
+
+```numera
+expand((x + y)^3)
+factor(x^4 + 4)
+simplify(sin(x)^2 + cos(x)^2)
+simplify((x^2 - 1)/(x - 1))
+collect(a*x + b*x + a*x^2, x)
+```
+
+## Calculus
+
+```numera
+diff(f, x)
+diff(x^2*sin(x), x, 2)
+int(x*exp(x), x)
+int(1/(x^2 + 1), x)
+int(x^2, x, 0, 3)
+taylor(exp(x), x, 'Order', 5)
+```
+
+Results typeset with `show`, so they read like a textbook:
+
+```numera
+show('\int x^2 \sin x \, dx', int(x^2*sin(x), x))
+```
+
+## Equations
+
+`solve` returns exact roots where it can (linear, quadratic, up to degree 4 in radicals,
+and equations such as $e^x = 2$), and numeric roots otherwise:
+
+```numera
+solve(x^2 - 2*x - 1 == 0, x)
+solve(x^3 - 6*x^2 + 11*x - 6, x)
+solve(exp(x) == 2, x)
+solve(a*x^2 + b*x - 1, x)
+[x0, y0] = solve([x + y == 3, x - y == 1], [x y])
+```
+
+## Matrices
+
+The Jacobian of a pendulum's dynamics, linearised at the bottom:
+
+```numera
+syms theta omega g L
+F = [omega; -g/L*sin(theta)]
+J = jacobian(F, [theta omega])
+A0 = subs(J, [theta omega], [0 0])
+```
+
+## From paper to a controller
+
+A plant $P(s) = \frac{1}{s(s + 2)}$ under state feedback $u = -k\,x_1$ has the characteristic
+polynomial $\det(sI - A + BK)$. Matching it with $s^2 + 2\zeta\omega_n s + \omega_n^2$ gives
+the damping ratio as a function of $k$; asking for $\zeta = 1/2$ fixes $k$:
+
+```numera
+syms s k
+A = [0 1; 0 -2];  B = [0; 1];
+p = det(s*eye(2) - (A - B*[k 0]))
+c = coeffs(p, s, 'All')
+zeta = c(2) / (2*sqrt(c(3)))
+kk = solve(zeta == 1/2, k)
+T = subs(k/p, k, kk)
+```
+
+The symbolic closed loop becomes a transfer function for the control toolbox, and the step
+response confirms the design:
+
+```numera
+G = tf(T)
+step(G)
+```
+
+## Back to numbers
+
+`matlabFunction` turns an expression into an ordinary (vectorised) function, and `double`
+evaluates a constant expression:
+
+```numera
+h = matlabFunction(diff(f, x));
+h([0 1 2])
+double(int(sin(x), x, 0, sym(pi)/2))
+```

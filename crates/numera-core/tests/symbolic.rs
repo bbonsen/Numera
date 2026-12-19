@@ -251,3 +251,14 @@ fn friendly_errors() {
     let e = it.eval("diff(x^2, 2*x)").unwrap_err();
     assert!(e.hint.unwrap().contains("syms"));
 }
+
+#[test]
+fn example_notebook_runs() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/symbolic.nmd")).unwrap();
+    let dir = std::env::temp_dir().join(format!("numera-symbolic-nb-{}", std::process::id()));
+    let mut it = Interpreter::new();
+    let report = numera_core::notebook::run(&src, &mut it, &dir, "figs").unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(report.failed, None, "{}", report.markdown);
+    assert!(report.markdown.contains("kk = 4"));
+}
