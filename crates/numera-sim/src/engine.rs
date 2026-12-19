@@ -78,7 +78,7 @@ pub struct SimStats {
     pub rejected: usize,
     pub rhs_evals: usize,
     pub jacobians: usize,
-    /// Stiff solvers: steps rejected only because the dense output (values between steps)
+    /// Adaptive solvers: steps rejected only because the dense output (values between steps)
     /// would have been less accurate than the tolerance; each one lowers an automatic
     /// step-size cap.
     pub dense_rejected: usize,
@@ -842,13 +842,14 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
             } else {
                 Some(ode::dopri_step(&mut sim, t, &x, &f0, hh, rtol, atol))
             };
-            // The Rosenbrock interpolants are of lower order than the steps (2 and 3), so long
-            // steps would make the output grid and event times between them inaccurate. Their
-            // estimated error therefore sets an automatic step-size cap `h_dense`: lowered
-            // when it rejects a step, relaxed slowly while the interpolation is comfortably
-            // accurate. (Dormand–Prince's interpolant has the method's own 4th order.)
+            // Values between steps (output grid points, event times) come from the interpolant,
+            // which for the Rosenbrock methods is of lower order than the steps (2 and 3), so
+            // long steps would make them inaccurate. Its estimated error (`ode::dense_error`,
+            // one extra evaluation of f for Dormand–Prince) sets an automatic step-size cap
+            // `h_dense`: lowered when it rejects a step, relaxed slowly while the interpolation
+            // is comfortably accurate.
             let de = match &step {
-                Some(s) if stiff && s.err <= 1.0 => ode::dense_error(s, &x, &f0, hh, rtol, atol),
+                Some(s) if s.err <= 1.0 => ode::dense_error(&mut sim, t, s, &x, &f0, hh, rtol, atol),
                 _ => 0.0,
             };
             match step {
