@@ -1,9 +1,16 @@
 //! Dense, column-major `f64` matrix.
 //!
-//! This is intentionally small. The public API is what the interpreter relies on, so the
-//! storage can later be swapped for `faer` without touching the rest of the crate.
+//! Storage is a plain column-major `Vec<f64>`, which is also faer's layout, so
+//! [`Matrix::view`] hands it to [faer](https://faer.veganb.tw) without copying.
+//! Element-wise work stays here; linear algebra (products, LU, QR, Cholesky, SVD,
+//! eigenvalues) is done by faer.
 
 use crate::error::{Error, Result};
+use faer::linalg::solvers::{Solve, SolveLstsq};
+use faer::{Mat, MatRef, Side};
+
+/// `(V_re, V_im, eigenvalues as (re, im))` from [`Matrix::eigen_general`].
+pub type GeneralEigen = (Matrix, Matrix, Vec<(f64, f64)>);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Matrix {
@@ -125,6 +132,45 @@ impl Matrix {
         Ok(out)
     }
 
+    // ---------------- faer bridge ----------------
+
+    /// Zero-copy faer view of this matrix.
+    pub fn view(&self) -> MatRef<'_, f64> {
+        MatRef::from_column_major_slice(&self.data, self.rows, self.cols)
+    }
+
+    /// Copy a faer matrix into a `Matrix`.
+    pub fn from_faer(m: MatRef<'_, f64>) -> Matrix {
+        let mut data = Vec::with_capacity(m.nrows() * m.ncols());
+        for c in 0..m.ncols() {
+            for r in 0..m.nrows() {
+                data.push(m[(r, c)]);
+            }
+        }
+        Matrix::new(m.nrows(), m.ncols(), data)
+    }
+
+    fn require_square(&self, what: &str) -> Result<()> {
+        if self.rows != self.cols {
+            return Err(Error::msg(format!("{what} needs a square matrix, got {}×{}", self.rows, self.cols)));
+        }
+        Ok(())
+    }
+
+    fn require_finite(&self, what: &str) -> Result<()> {
+        if self.data.iter().any(|x| !x.is_finite()) {
+            return Err(Error::msg(format!("{what}: the matrix contains Inf or NaN")));
+        }
+        Ok(())
+    }
+
+    pub fn is_symmetric(&self) -> bool {
+        self.rows == self.cols
+            && (0..self.rows).all(|i| (0..i).all(|j| (self.get(i, j) - self.get(j, i)).abs() <= 1e-12 * (1.0 + self.get(i, j).abs())))
+    }
+
+    // ---------------- products & solves ----------------
+
     pub fn matmul(&self, b: &Matrix) -> Result<Matrix> {
         if self.is_scalar() || b.is_scalar() {
             return self.zip(b, "*", |x, y| x * y);
@@ -136,105 +182,69 @@ impl Matrix {
             ))
             .hint("did you mean element-wise `.*`?"));
         }
-        let mut out = Matrix::zeros(self.rows, b.cols);
-        for j in 0..b.cols {
-            for k in 0..self.cols {
-                let bkj = b.get(k, j);
-                if bkj == 0.0 {
-                    continue;
-                }
-                for i in 0..self.rows {
-                    out.data[j * self.rows + i] += self.get(i, k) * bkj;
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// LU decomposition with partial pivoting. Returns (LU, perm, sign).
-    fn lu(&self) -> Result<(Matrix, Vec<usize>, f64)> {
-        if self.rows != self.cols {
-            return Err(Error::msg("Matrix must be square"));
-        }
-        let n = self.rows;
-        let mut a = self.clone();
-        let mut perm: Vec<usize> = (0..n).collect();
-        let mut sign = 1.0;
-        for k in 0..n {
-            let (p, maxv) = (k..n)
-                .map(|i| (i, a.get(i, k).abs()))
-                .fold((k, -1.0), |acc, x| if x.1 > acc.1 { x } else { acc });
-            if maxv == 0.0 {
-                continue; // singular column; det will be 0
-            }
-            if p != k {
-                for c in 0..n {
-                    let t = a.get(k, c);
-                    a.set(k, c, a.get(p, c));
-                    a.set(p, c, t);
-                }
-                perm.swap(k, p);
-                sign = -sign;
-            }
-            let pivot = a.get(k, k);
-            for i in k + 1..n {
-                let f = a.get(i, k) / pivot;
-                a.set(i, k, f);
-                for c in k + 1..n {
-                    a.set(i, c, a.get(i, c) - f * a.get(k, c));
-                }
-            }
-        }
-        Ok((a, perm, sign))
+        let prod: Mat<f64> = self.view() * b.view();
+        Ok(Matrix::from_faer(prod.as_ref()))
     }
 
     pub fn det(&self) -> Result<f64> {
-        let (lu, _, sign) = self.lu()?;
-        Ok((0..lu.rows).map(|i| lu.get(i, i)).product::<f64>() * sign)
+        self.require_square("det")?;
+        if self.is_empty() {
+            return Ok(1.0);
+        }
+        Ok(self.view().determinant())
     }
 
-    /// Solve A X = B for square A.
+    /// Solve A X = B: LU with partial pivoting for square A, least squares (QR) otherwise.
     pub fn solve(&self, b: &Matrix) -> Result<Matrix> {
         if self.rows != b.rows {
             return Err(Error::msg(format!(
                 "Dimension mismatch in `\\`: {}×{} \\ {}×{}",
                 self.rows, self.cols, b.rows, b.cols
-            )));
+            ))
+            .hint("A \\ b needs as many rows in b as in A"));
         }
+        self.require_finite("solve")?;
         if self.rows != self.cols {
-            // Least squares via normal equations (adequate for the MVP; QR in faer later).
-            let at = self.transpose();
-            return at.matmul(self)?.solve(&at.matmul(b)?);
+            if self.rows < self.cols {
+                return Err(Error::msg(format!(
+                    "Underdetermined system ({}×{}): more unknowns than equations",
+                    self.rows, self.cols
+                ))
+                .hint("use pinv(A) * b for the minimum-norm solution"));
+            }
+            let qr = self.view().qr();
+            // A rank-deficient A has a (near-)zero on R's diagonal; back substitution would give Inf/NaN.
+            let r = qr.thin_R();
+            let rdiag: Vec<f64> = (0..self.cols).map(|i| r[(i, i)].abs()).collect();
+            let rmax = rdiag.iter().copied().fold(0.0, f64::max);
+            if self.cols > 0 && (rmax == 0.0 || rdiag.iter().any(|&v| v <= self.rows as f64 * f64::EPSILON * rmax)) {
+                return Err(Error::msg(format!("Matrix is rank deficient ({}×{}), so the least-squares solution is not unique", self.rows, self.cols))
+                    .hint("use pinv(A) * b for the minimum-norm least-squares solution"));
+            }
+            let mut x = b.view().to_owned();
+            qr.solve_lstsq_in_place(x.as_mut());
+            return Ok(Matrix::from_faer(x.as_ref().subrows(0, self.cols)));
         }
+        let lu = self.view().partial_piv_lu();
+        let u = lu.U();
         let n = self.rows;
-        let (lu, perm, _) = self.lu()?;
+        let (mut umin, mut umax) = (f64::INFINITY, 0.0f64);
         for i in 0..n {
-            if lu.get(i, i).abs() < 1e-14 * self.data.iter().fold(1.0_f64, |m, x| m.max(x.abs())) {
-                return Err(Error::msg("Matrix is singular to working precision"));
-            }
+            let v = u[(i, i)].abs();
+            umin = umin.min(v);
+            umax = umax.max(v);
         }
-        let mut x = Matrix::zeros(n, b.cols);
-        for col in 0..b.cols {
-            let mut y: Vec<f64> = perm.iter().map(|&p| b.get(p, col)).collect();
-            for i in 0..n {
-                for k in 0..i {
-                    y[i] -= lu.get(i, k) * y[k];
-                }
-            }
-            for i in (0..n).rev() {
-                for k in i + 1..n {
-                    y[i] -= lu.get(i, k) * y[k];
-                }
-                y[i] /= lu.get(i, i);
-            }
-            for i in 0..n {
-                x.set(i, col, y[i]);
-            }
+        if n > 0 && (umax == 0.0 || umin <= n as f64 * f64::EPSILON * umax) {
+            return Err(Error::msg("Matrix is singular to working precision")
+                .hint("check rank(A) or cond(A); for a best-fit answer use pinv(A) * b"));
         }
-        Ok(x)
+        let mut x = b.view().to_owned();
+        lu.solve_in_place(x.as_mut());
+        Ok(Matrix::from_faer(x.as_ref()))
     }
 
     pub fn inv(&self) -> Result<Matrix> {
+        self.require_square("inv")?;
         self.solve(&Matrix::eye(self.rows, self.rows))
     }
 
@@ -255,47 +265,153 @@ impl Matrix {
         Ok(acc)
     }
 
-    /// Eigenvalues of a symmetric matrix (Jacobi). General eig arrives with faer.
+    // ---------------- decompositions ----------------
+
+    /// Eigenvalues of a symmetric matrix, ascending.
     pub fn eig_symmetric(&self) -> Result<Vec<f64>> {
-        if self.rows != self.cols {
-            return Err(Error::msg("eig: matrix must be square"));
-        }
+        self.require_square("eig")?;
+        self.require_finite("eig")?;
+        self.view()
+            .self_adjoint_eigenvalues(Side::Lower)
+            .map_err(|e| Error::msg(format!("eig did not converge ({e:?})")))
+    }
+
+    /// Eigenvectors (columns of V) and eigenvalues of a symmetric matrix, ascending.
+    pub fn eig_symmetric_vectors(&self) -> Result<(Matrix, Vec<f64>)> {
+        self.require_square("eig")?;
+        self.require_finite("eig")?;
+        let e = self
+            .view()
+            .self_adjoint_eigen(Side::Lower)
+            .map_err(|e| Error::msg(format!("eig did not converge ({e:?})")))?;
+        let vals = (0..self.rows).map(|i| e.S()[i]).collect();
+        Ok((Matrix::from_faer(e.U()), vals))
+    }
+
+    /// Eigenvalues of a general square matrix as (real, imaginary) pairs.
+    pub fn eigenvalues(&self) -> Result<Vec<(f64, f64)>> {
+        self.require_square("eig")?;
+        self.require_finite("eig")?;
+        let v = self.view().eigenvalues().map_err(|e| Error::msg(format!("eig did not converge ({e:?})")))?;
+        Ok(v.iter().map(|c| (c.re, c.im)).collect())
+    }
+
+    /// Eigenvectors and eigenvalues of a general square matrix, as (re, im) parts:
+    /// returns (V_re, V_im, values).
+    pub fn eigen_general(&self) -> Result<GeneralEigen> {
+        self.require_square("eig")?;
+        self.require_finite("eig")?;
+        let e = self.view().eigen().map_err(|e| Error::msg(format!("eig did not converge ({e:?})")))?;
+        let u = e.U();
         let n = self.rows;
-        let mut a = self.clone();
-        for _sweep in 0..100 {
-            let off: f64 = (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).filter(|(i, j)| i != j).map(|(i, j)| a.get(i, j).powi(2)).sum();
-            if off < 1e-22 {
-                break;
+        let (mut vr, mut vi) = (Matrix::zeros(n, n), Matrix::zeros(n, n));
+        for c in 0..n {
+            for r in 0..n {
+                vr.set(r, c, u[(r, c)].re);
+                vi.set(r, c, u[(r, c)].im);
             }
-            for p in 0..n {
-                for q in p + 1..n {
-                    let apq = a.get(p, q);
-                    if apq.abs() < 1e-300 {
-                        continue;
-                    }
-                    let theta = (a.get(q, q) - a.get(p, p)) / (2.0 * apq);
-                    let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
-                    let t = if theta == 0.0 { 1.0 } else { t };
-                    let c = 1.0 / (t * t + 1.0).sqrt();
-                    let s = t * c;
-                    for k in 0..n {
-                        let akp = a.get(k, p);
-                        let akq = a.get(k, q);
-                        a.set(k, p, c * akp - s * akq);
-                        a.set(k, q, s * akp + c * akq);
-                    }
-                    for k in 0..n {
-                        let apk = a.get(p, k);
-                        let aqk = a.get(q, k);
-                        a.set(p, k, c * apk - s * aqk);
-                        a.set(q, k, s * apk + c * aqk);
-                    }
+        }
+        let vals = (0..n).map(|i| (e.S()[i].re, e.S()[i].im)).collect();
+        Ok((vr, vi, vals))
+    }
+
+    /// Singular values, largest first.
+    pub fn singular_values(&self) -> Result<Vec<f64>> {
+        self.require_finite("svd")?;
+        if self.is_empty() {
+            return Ok(vec![]);
+        }
+        self.view().singular_values().map_err(|e| Error::msg(format!("svd did not converge ({e:?})")))
+    }
+
+    /// Full SVD: A = U * diag(S) * V'.
+    pub fn svd(&self) -> Result<(Matrix, Vec<f64>, Matrix)> {
+        self.require_finite("svd")?;
+        let s = self.view().svd().map_err(|e| Error::msg(format!("svd did not converge ({e:?})")))?;
+        let k = self.rows.min(self.cols);
+        let vals = (0..k).map(|i| s.S()[i]).collect();
+        Ok((Matrix::from_faer(s.U()), vals, Matrix::from_faer(s.V())))
+    }
+
+    /// Default rank tolerance, as in MATLAB: max(m, n) * eps * largest singular value.
+    pub fn rank_tol(&self, s: &[f64]) -> f64 {
+        self.rows.max(self.cols) as f64 * f64::EPSILON * s.first().copied().unwrap_or(0.0)
+    }
+
+    /// Moore–Penrose pseudoinverse via the SVD.
+    pub fn pinv(&self) -> Result<Matrix> {
+        if self.is_empty() {
+            return Ok(Matrix::zeros(self.cols, self.rows));
+        }
+        let (u, s, v) = self.svd()?;
+        let tol = self.rank_tol(&s);
+        let mut out = Matrix::zeros(self.cols, self.rows);
+        for (k, &sk) in s.iter().enumerate() {
+            if sk <= tol {
+                continue;
+            }
+            for c in 0..self.rows {
+                let uck = u.get(c, k) / sk;
+                for r in 0..self.cols {
+                    out.data[c * self.cols + r] += v.get(r, k) * uck;
                 }
             }
         }
-        let mut ev: Vec<f64> = (0..n).map(|i| a.get(i, i)).collect();
-        ev.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        Ok(ev)
+        Ok(out)
+    }
+
+    /// Upper-triangular R with R' * R = A (A symmetric positive definite).
+    pub fn chol(&self) -> Result<Matrix> {
+        self.require_square("chol")?;
+        self.require_finite("chol")?;
+        if !self.is_symmetric() {
+            return Err(Error::msg("chol needs a symmetric matrix"));
+        }
+        let llt = self
+            .view()
+            .llt(Side::Lower)
+            .map_err(|_| Error::msg("Matrix is not positive definite").hint("check the eigenvalues with eig(A)"))?;
+        let l = llt.L();
+        let n = self.rows;
+        let mut r = Matrix::zeros(n, n);
+        for c in 0..n {
+            for row in 0..=c {
+                r.set(row, c, l[(c, row)]);
+            }
+        }
+        Ok(r)
+    }
+
+    /// Thin QR: A = Q * R with Q m×k orthonormal and R k×n upper triangular, k = min(m, n).
+    pub fn qr(&self) -> Result<(Matrix, Matrix)> {
+        self.require_finite("qr")?;
+        let qr = self.view().qr();
+        let q = qr.compute_thin_Q();
+        let r = qr.thin_R();
+        let k = self.rows.min(self.cols);
+        let mut rm = Matrix::zeros(k, self.cols);
+        for c in 0..self.cols {
+            for row in 0..k.min(c + 1) {
+                rm.set(row, c, r[(row, c)]);
+            }
+        }
+        Ok((Matrix::from_faer(q.as_ref()), rm))
+    }
+
+    /// LU with partial pivoting: P * A = L * U.
+    pub fn lu(&self) -> Result<(Matrix, Matrix, Matrix)> {
+        self.require_square("lu")?;
+        self.require_finite("lu")?;
+        let n = self.rows;
+        let lu = self.view().partial_piv_lu();
+        let l = Matrix::from_faer(lu.L());
+        let u = Matrix::from_faer(lu.U());
+        let perm = lu.P().arrays().0.to_vec();
+        let mut p = Matrix::zeros(n, n);
+        for (i, &j) in perm.iter().enumerate() {
+            p.set(i, j, 1.0);
+        }
+        Ok((l, u, p))
     }
 }
 
@@ -313,6 +429,46 @@ mod tests {
         assert!((a.det().unwrap() + 6.0).abs() < 1e-12);
         let i = a.matmul(&a.inv().unwrap()).unwrap();
         assert!((i.get(0, 0) - 1.0).abs() < 1e-12 && i.get(0, 1).abs() < 1e-12);
+    }
+
+    fn close(a: &Matrix, b: &Matrix, tol: f64) -> bool {
+        a.rows == b.rows && a.cols == b.cols && a.data.iter().zip(&b.data).all(|(x, y)| (x - y).abs() < tol)
+    }
+
+    #[test]
+    fn decompositions_reconstruct() {
+        let a = Matrix::from_rows(&[vec![4.0, 1.0, 2.0], vec![1.0, 5.0, 3.0], vec![2.0, 3.0, 6.0]]);
+        let r = a.chol().unwrap();
+        assert!(close(&r.transpose().matmul(&r).unwrap(), &a, 1e-12));
+        let (q, rr) = a.qr().unwrap();
+        assert!(close(&q.matmul(&rr).unwrap(), &a, 1e-12));
+        let (l, u, p) = a.lu().unwrap();
+        assert!(close(&l.matmul(&u).unwrap(), &p.matmul(&a).unwrap(), 1e-12));
+        let (u, s, v) = a.svd().unwrap();
+        let mut sd = Matrix::zeros(3, 3);
+        for (i, &si) in s.iter().enumerate() {
+            sd.set(i, i, si);
+        }
+        assert!(close(&u.matmul(&sd).unwrap().matmul(&v.transpose()).unwrap(), &a, 1e-12));
+        let pinv = a.pinv().unwrap();
+        assert!(close(&pinv, &a.inv().unwrap(), 1e-10));
+    }
+
+    #[test]
+    fn general_eigenvalues_and_least_squares() {
+        // rotation-like matrix: eigenvalues ±i
+        let a = Matrix::from_rows(&[vec![0.0, -1.0], vec![1.0, 0.0]]);
+        let mut ev = a.eigenvalues().unwrap();
+        ev.sort_by(|x, y| x.1.total_cmp(&y.1));
+        assert!(ev[0].0.abs() < 1e-12 && (ev[0].1 + 1.0).abs() < 1e-12 && (ev[1].1 - 1.0).abs() < 1e-12);
+        // fit y = 1 + 2x exactly through 3 points
+        let x = Matrix::from_rows(&[vec![1.0, 0.0], vec![1.0, 1.0], vec![1.0, 2.0]]);
+        let y = Matrix::col_vec(vec![1.0, 3.0, 5.0]);
+        let c = x.solve(&y).unwrap();
+        assert!(close(&c, &Matrix::col_vec(vec![1.0, 2.0]), 1e-12));
+        // singular matrix is reported
+        let s = Matrix::from_rows(&[vec![1.0, 2.0], vec![2.0, 4.0]]);
+        assert!(s.solve(&Matrix::col_vec(vec![1.0, 2.0])).is_err());
     }
 
     #[test]

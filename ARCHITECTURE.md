@@ -79,10 +79,21 @@ Numera's standard library rather than emulated.
 - Hand-written lexer and Pratt/precedence-climbing parser → AST (MVP).
 - Tree-walking interpreter first; later compile AST → register bytecode for speed, and
   vectorised builtins carry the heavy lifting anyway.
-- **Linear algebra:** MVP uses a small built-in dense matrix. Production: swap in
-  [`faer`](https://github.com/sarah-quinones/faer-rs) (pure Rust, BLAS-class speed: LU, QR,
-  SVD, eigen, Cholesky) behind the same `Matrix` API. Sparse matrices via `faer::sparse`.
-- Complex numbers, integer types, and `single` arrive after the core types are stable.
+- **Linear algebra:** done by [`faer`](https://github.com/sarah-quinones/faer-rs) (pure Rust,
+  BLAS-class speed) behind the `Matrix` API. `Matrix` keeps its column-major `Vec<f64>`, which
+  is faer's layout, so `Matrix::view()` hands it to faer without copying; element-wise work
+  stays in `Matrix`. faer provides products, partial-pivot LU (`A\b`, `det`, `inv`, `lu`),
+  QR (least squares for tall systems, `qr`), Cholesky, SVD (`svd`, `rank`, `cond`, `pinv`,
+  matrix 2-norm) and symmetric and general eigenvalues (`eig`, `roots`, `poly`). `expm` is
+  Padé(6,6) scaling and squaring on top of these. Singular and rank-deficient systems are
+  reported as errors that point to `pinv`, rather than returning Inf/NaN.
+  `cargo run --release -p numera-core --example bench_linalg` times the main operations; on an
+  Apple M5 Max, faer is about 26× faster than the old hand-written loops for a 1000×1000
+  product (5.7 ms) and 14× faster for `A\b` (16 ms). Sparse matrices via `faer::sparse` later.
+- Complex numbers, integer types, and `single` arrive after the core types are stable. Until
+  then, complex eigenvalues and roots come back as `[real, imaginary]` columns with
+  `eig(A, "parts")` and `roots(p, "parts")`; without `"parts"` a complex result is an error
+  that says so.
 
 ---
 
@@ -259,7 +270,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | Phase | Deliverable |
 |---|---|
 | **0 — Foundations (this commit)** | Workspace, language MVP, REPL, script runner, Markdown notebook runner, SVG plots, MCP server, block simulator (RK4), C codegen MVP. |
-| **1 — Language** | `faer` backend, complex numbers, structs/cells, anonymous functions, `switch`/`try`, function files on a path, `help` system, error messages with carets, test suite against Octave outputs. |
+| **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). Next: complex numbers, structs/cells, anonymous functions, `switch`/`try`, function files on a path, `help` system, error messages with carets, test suite against Octave outputs. |
 | **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, function help, HTML export, browser mode. Next: CodeMirror editor, interrupting long runs, file browser, PDF export, installers in CI for all three OSes. |
 | **3 — Plots & data** | `numera-plot` with 25+ plot types; `numera-data` with Polars tables and file readers. |
 | **4 — Symbolic** | `numera-sym` phase 1; LaTeX output in notebooks; PDF export via Typst. |

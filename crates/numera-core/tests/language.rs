@@ -125,3 +125,137 @@ fn logical_values() {
     assert_eq!(it.get_var("c"), Some(&Value::Str("logical".into())));
     close(&num(&it, "n"), &[2.0]);
 }
+
+#[test]
+fn linear_algebra_backend() {
+    let it = run(
+        "A = [2 -1 0; -1 2 -1; 0 -1 2];\n\
+         ev = eig(A);\n\
+         [V, D] = eig(A); recon = norm(V*D*V' - A);\n\
+         s = svd([3 0; 0 4]);\n\
+         r = rank([1 2; 2 4]);\n\
+         c = cond([1 0; 0 1e-3]);\n\
+         n2 = norm([3 0; 0 4]); nf = norm([3 0; 0 4], \"fro\");\n\
+         R = chol(A); cr = norm(R'*R - A);\n\
+         [Q, RR] = qr(A); qrr = norm(Q*RR - A);\n\
+         [L, U, P] = lu(A); lur = norm(P*A - L*U);\n\
+         p = pinv([1 2; 2 4]) * [1; 2];\n\
+         x = [1 0; 1 1; 1 2] \\ [1; 3; 5];\n\
+         E = expm([0 1; -1 0] * pi);\n\
+         rt = roots([1 -3 2]);\n\
+         cp = poly([1 2; 3 4]);\n\
+         osc = eig([0 1; -4 0], \"parts\");\n\
+         g = sort(eig([2 1; 0 3]));",
+    );
+    let r2 = 2f64.sqrt();
+    close(&num(&it, "ev"), &[2.0 - r2, 2.0, 2.0 + r2]);
+    assert!(num(&it, "recon")[0] < 1e-12);
+    close(&num(&it, "s"), &[4.0, 3.0]);
+    close(&num(&it, "r"), &[1.0]);
+    assert!((num(&it, "c")[0] - 1000.0).abs() < 1e-6);
+    close(&num(&it, "n2"), &[4.0]);
+    close(&num(&it, "nf"), &[5.0]);
+    assert!(num(&it, "cr")[0] < 1e-12 && num(&it, "qrr")[0] < 1e-12 && num(&it, "lur")[0] < 1e-12);
+    close(&num(&it, "p"), &[0.2, 0.4]);
+    close(&num(&it, "x"), &[1.0, 2.0]);
+    let e = num(&it, "E"); // rotation by pi = -I
+    assert!((e[0] + 1.0).abs() < 1e-9 && e[1].abs() < 1e-9 && e[2].abs() < 1e-9 && (e[3] + 1.0).abs() < 1e-9);
+    let mut rt = num(&it, "rt");
+    rt.sort_by(f64::total_cmp);
+    close(&rt, &[1.0, 2.0]);
+    close(&num(&it, "cp"), &[1.0, -5.0, -2.0]);
+    let osc = num(&it, "osc"); // ±2i, column-major [re; re; im; im]
+    assert!(osc[0].abs() < 1e-12 && osc[1].abs() < 1e-12 && (osc[2].abs() - 2.0).abs() < 1e-12);
+    close(&num(&it, "g"), &[2.0, 3.0]);
+}
+
+#[test]
+fn complex_eigenvalues_explain_themselves() {
+    let mut it = Interpreter::new();
+    let e = it.eval("eig([0 1; -1 0])").unwrap_err();
+    assert!(e.hint.unwrap().contains("\"parts\""));
+    let e = it.eval("x = [1 2; 2 4] \\ [1; 2]").unwrap_err();
+    assert!(e.message.contains("singular"));
+}
+
+#[test]
+fn linear_algebra_empty_and_scalar() {
+    let it = run(
+        "d0 = det([]); i0 = size(inv([])); e0 = size(eig([])); s0 = size(svd([])); r0 = rank([]); n0 = norm([]);\n\
+         p0 = size(pinv(zeros(0, 3))); c0 = size(chol([]));\n\
+         d1 = det(5); i1 = inv(4); e1 = eig(3); s1 = svd(-2); r1 = chol(4); x1 = expm(1); b1 = 4 \\ 2;\n\
+         [L1, U1, P1] = lu(5); k1 = cond(7);",
+    );
+    close(&num(&it, "d0"), &[1.0]);
+    for v in ["i0", "e0", "s0", "c0"] {
+        assert!(num(&it, v).contains(&0.0), "{v} should be empty");
+    }
+    close(&num(&it, "p0"), &[3.0, 0.0]);
+    close(&num(&it, "r0"), &[0.0]);
+    close(&num(&it, "n0"), &[0.0]);
+    close(&num(&it, "d1"), &[5.0]);
+    close(&num(&it, "i1"), &[0.25]);
+    close(&num(&it, "e1"), &[3.0]);
+    close(&num(&it, "s1"), &[2.0]);
+    close(&num(&it, "r1"), &[2.0]);
+    close(&num(&it, "x1"), &[std::f64::consts::E]);
+    close(&num(&it, "b1"), &[0.5]);
+    close(&num(&it, "L1"), &[1.0]);
+    close(&num(&it, "U1"), &[5.0]);
+    close(&num(&it, "P1"), &[1.0]);
+    close(&num(&it, "k1"), &[1.0]);
+}
+
+#[test]
+fn linear_algebra_errors_are_clear() {
+    let mut it = Interpreter::new();
+    for f in ["det", "inv", "chol", "lu", "eig", "expm"] {
+        let e = it.eval(&format!("{f}([1 2 3; 4 5 6])")).unwrap_err();
+        assert!(e.message.contains("square"), "{f}: {}", e.message);
+    }
+    let e = it.eval("chol([1 2; 2 1])").unwrap_err();
+    assert!(e.message.contains("positive definite"), "{}", e.message);
+    let e = it.eval("chol([1 2; 3 4])").unwrap_err();
+    assert!(e.message.contains("symmetric"), "{}", e.message);
+    // Rank-deficient least squares: no Inf/NaN, a clear error pointing at pinv.
+    for a in ["[1 1; 1 1; 1 1]", "[1 2; 2 4; 3 6]"] {
+        let e = it.eval(&format!("x = {a} \\ [1; 2; 3]")).unwrap_err();
+        assert!(e.message.contains("rank deficient"), "{}", e.message);
+        assert!(e.hint.unwrap().contains("pinv"));
+    }
+    let e = it.eval("x = [1 2 3; 4 5 6] \\ [1; 2]").unwrap_err();
+    assert!(e.hint.unwrap().contains("pinv"));
+    let e = it.eval("roots([1 0 1])").unwrap_err();
+    assert!(e.hint.unwrap().contains("\"parts\""));
+}
+
+#[test]
+fn linear_algebra_factorizations_and_polynomials() {
+    let it = run(
+        "A = [1 2 0; 3 1 4; 0 5 2];\n\
+         [L, U] = lu(A); lur = norm(L*U - A); up = norm([U(2,1) U(3,1) U(3,2)]);\n\
+         [L3, U3, P3] = lu(A); same = norm(P3'*L3 - L);\n\
+         x = pinv([1 1; 1 1; 1 1]) * [1; 2; 3];\n\
+         d = [0.5 -1 2]; E = expm(diag(d)); Ed = diag(E)'; off = norm(E - diag(diag(E)));\n\
+         rz = roots([1 -1 0 0]);\n\
+         rl = roots([0 0 2 -4]);\n\
+         p = [1 -6 11 -6]; back = poly(roots(p));\n\
+         p2 = [1 -2 -5 6]; back2 = poly(roots(p2));\n\
+         k = roots([3]);",
+    );
+    assert!(num(&it, "lur")[0] < 1e-12, "[L, U] = lu(A) must give A = L*U");
+    assert!(num(&it, "same")[0] < 1e-12);
+    // The two-output L is a row permutation of a unit lower-triangular matrix: U stays upper triangular.
+    assert_eq!(num(&it, "up")[0], 0.0);
+    close(&num(&it, "x"), &[1.0, 1.0]);
+    close(&num(&it, "Ed"), &[0.5f64.exp(), (-1.0f64).exp(), 2.0f64.exp()]);
+    assert!(num(&it, "off")[0] < 1e-12);
+    let mut rz = num(&it, "rz");
+    rz.sort_by(f64::total_cmp);
+    close(&rz, &[0.0, 0.0, 1.0]);
+    close(&num(&it, "rl"), &[2.0]);
+    close(&num(&it, "back"), &[1.0, -6.0, 11.0, -6.0]);
+    close(&num(&it, "back2"), &[1.0, -2.0, -5.0, 6.0]);
+    assert!(num(&it, "k").is_empty());
+}
+

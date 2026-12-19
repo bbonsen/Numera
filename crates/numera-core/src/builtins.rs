@@ -366,19 +366,158 @@ pub fn register_all(it: &mut Interpreter) {
         let d = vec![x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
         num(if mat(&a, 0)?.cols == 1 { Matrix::col_vec(d) } else { Matrix::row_vec(d) })
     });
-    it.register("norm", "norm(v) — 2-norm of a vector; norm(A) — Frobenius norm of a matrix (MVP)", |_, a, _| {
+    it.register(
+        "norm",
+        "norm(v) — length of a vector; norm(A) — largest singular value of a matrix.\n  norm(x, p) with p = 1, 2, Inf or \"fro\".",
+        |_, a, _| {
+            let m = mat(&a, 0)?;
+            let p = match a.get(1) {
+                Some(Value::Str(s)) if s.eq_ignore_ascii_case("fro") => -1.0,
+                Some(Value::Str(s)) if s.eq_ignore_ascii_case("inf") => f64::INFINITY,
+                Some(_) => scal(&a, 1)?,
+                None => 2.0,
+            };
+            let abs = |x: &f64| x.abs();
+            let r = if p == -1.0 {
+                m.data.iter().map(|x| x * x).sum::<f64>().sqrt()
+            } else if m.is_vector() || m.is_empty() {
+                if p.is_infinite() {
+                    m.data.iter().map(abs).fold(0.0, f64::max)
+                } else if p == 1.0 {
+                    m.data.iter().map(abs).sum()
+                } else if p == 2.0 {
+                    m.data.iter().map(|x| x * x).sum::<f64>().sqrt()
+                } else if p > 0.0 {
+                    m.data.iter().map(|x| x.abs().powf(p)).sum::<f64>().powf(1.0 / p)
+                } else {
+                    return Err(Error::msg("p must be positive, Inf or \"fro\""));
+                }
+            } else if p == 2.0 {
+                m.singular_values()?.first().copied().unwrap_or(0.0)
+            } else if p == 1.0 {
+                (0..m.cols).map(|c| (0..m.rows).map(|r| m.get(r, c).abs()).sum::<f64>()).fold(0.0, f64::max)
+            } else if p.is_infinite() {
+                (0..m.rows).map(|r| (0..m.cols).map(|c| m.get(r, c).abs()).sum::<f64>()).fold(0.0, f64::max)
+            } else {
+                return Err(Error::msg("matrix norms support p = 1, 2, Inf or \"fro\""));
+            };
+            one(Value::scalar(r))
+        },
+    );
+    it.register(
+        "eig",
+        "eig(A) — eigenvalues; [V, D] = eig(A) — eigenvectors in V, eigenvalues on the diagonal of D.\n  Complex eigenvalues: eig(A, \"parts\") returns [real, imaginary] columns\n  (complex numbers are not a value type yet).",
+        |_, a, nargout| {
+            let m = mat(&a, 0)?;
+            let parts = matches!(a.get(1), Some(Value::Str(s)) if s == "parts");
+            if parts {
+                return num(pairs_matrix(&m.eigenvalues()?));
+            }
+            if m.is_symmetric() {
+                if nargout >= 2 {
+                    let (v, vals) = m.eig_symmetric_vectors()?;
+                    return Ok(vec![Value::Num(v), Value::Num(diag_matrix(&vals))]);
+                }
+                return num(Matrix::col_vec(m.eig_symmetric()?));
+            }
+            let (vr, vi, vals) = m.eigen_general()?;
+            if !all_real(&vals) {
+                return Err(Error::msg("the eigenvalues are complex, and complex numbers are not supported yet")
+                    .hint("eig(A, \"parts\") returns them as [real, imaginary] columns"));
+            }
+            let re: Vec<f64> = vals.iter().map(|v| v.0).collect();
+            if nargout >= 2 {
+                let _ = vi;
+                return Ok(vec![Value::Num(vr), Value::Num(diag_matrix(&re))]);
+            }
+            num(Matrix::col_vec(re))
+        },
+    );
+    it.register("svd", "s = svd(A) — singular values, largest first; [U, S, V] = svd(A) — A = U*S*V'", |_, a, nargout| {
         let m = mat(&a, 0)?;
-        let p = if a.len() > 1 { scal(&a, 1)? } else { 2.0 };
-        let r = if p.is_infinite() { m.data.iter().fold(0.0f64, |acc, x| acc.max(x.abs())) } else if p == 1.0 && m.is_vector() { m.data.iter().map(|x| x.abs()).sum() } else { m.data.iter().map(|x| x * x).sum::<f64>().sqrt() };
+        if nargout >= 2 {
+            let (u, s, v) = m.svd()?;
+            let mut sm = Matrix::zeros(m.rows, m.cols);
+            for (i, x) in s.iter().enumerate() {
+                sm.set(i, i, *x);
+            }
+            return Ok(vec![Value::Num(u), Value::Num(sm), Value::Num(v)]);
+        }
+        num(Matrix::col_vec(m.singular_values()?))
+    });
+    it.register("rank", "rank(A) — number of independent rows/columns (singular values above max(size(A)) * eps * norm(A));\n  rank(A, tol) counts singular values above tol", |_, a, _| {
+        let m = mat(&a, 0)?;
+        let s = m.singular_values()?;
+        let tol = if a.len() > 1 { scal(&a, 1)? } else { m.rank_tol(&s) };
+        one(Value::scalar(s.iter().filter(|&&x| x > tol).count() as f64))
+    });
+    it.register("cond", "cond(A) — 2-norm condition number (largest / smallest singular value)", |_, a, _| {
+        let s = mat(&a, 0)?.singular_values()?;
+        let r = match (s.first(), s.last()) {
+            (Some(&hi), Some(&lo)) if lo > 0.0 => hi / lo,
+            (Some(_), Some(_)) => f64::INFINITY,
+            _ => 0.0,
+        };
         one(Value::scalar(r))
     });
-    it.register("eig", "eig(A) — eigenvalues of a symmetric matrix (general matrices: coming soon)", |_, a, _| {
-        let m = mat(&a, 0)?;
-        let sym = m.rows == m.cols && (0..m.rows).all(|i| (0..m.cols).all(|j| (m.get(i, j) - m.get(j, i)).abs() <= 1e-12 * (1.0 + m.get(i, j).abs())));
-        if !sym {
-            return Err(Error::msg("only symmetric matrices are supported in this version").hint("general eigenvalues arrive with the faer backend (see ARCHITECTURE.md)"));
+    it.register("pinv", "pinv(A) — pseudoinverse; pinv(A) * b is the least-squares, minimum-norm solution", |_, a, _| {
+        num(mat(&a, 0)?.pinv()?)
+    });
+    it.register("chol", "R = chol(A) — Cholesky factor: upper triangular R with R' * R = A (A symmetric positive definite)", |_, a, _| {
+        num(mat(&a, 0)?.chol()?)
+    });
+    it.register("qr", "[Q, R] = qr(A) — thin QR decomposition: A = Q*R, Q has orthonormal columns", |_, a, nargout| {
+        let (q, r) = mat(&a, 0)?.qr()?;
+        if nargout >= 2 { Ok(vec![Value::Num(q), Value::Num(r)]) } else { num(r) }
+    });
+    it.register("lu", "[L, U, P] = lu(A) — LU with partial pivoting: P*A = L*U. With two outputs, L is permuted so A = L*U.", |_, a, nargout| {
+        let (l, u, p) = mat(&a, 0)?.lu()?;
+        match nargout {
+            3.. => Ok(vec![Value::Num(l), Value::Num(u), Value::Num(p)]),
+            _ => Ok(vec![Value::Num(p.transpose().matmul(&l)?), Value::Num(u)]),
         }
-        num(Matrix::col_vec(m.eig_symmetric()?))
+    });
+    it.register("expm", "expm(A) — matrix exponential e^A (e.g. for x(t) = expm(A*t) * x0)", |_, a, _| num(expm(&mat(&a, 0)?)?));
+    it.register(
+        "roots",
+        "roots(p) — roots of the polynomial with coefficients p (highest power first).\n  Complex roots: roots(p, \"parts\") returns [real, imaginary] columns.",
+        |_, a, _| {
+            let p: Vec<f64> = mat(&a, 0)?.data.into_iter().skip_while(|&c| c == 0.0).collect();
+            let parts = matches!(a.get(1), Some(Value::Str(s)) if s == "parts");
+            // trailing zeros are roots at 0
+            let nz = p.iter().rev().take_while(|&&c| c == 0.0).count();
+            let core = &p[..p.len() - nz];
+            let n = core.len().saturating_sub(1);
+            let mut vals: Vec<(f64, f64)> = Vec::new();
+            if n > 0 {
+                let mut comp = Matrix::zeros(n, n);
+                for j in 0..n {
+                    comp.set(0, j, -core[j + 1] / core[0]);
+                }
+                for i in 1..n {
+                    comp.set(i, i - 1, 1.0);
+                }
+                vals = comp.eigenvalues()?;
+            }
+            vals.extend(std::iter::repeat_n((0.0, 0.0), nz));
+            if parts {
+                return num(pairs_matrix(&vals));
+            }
+            if !all_real(&vals) {
+                return Err(Error::msg("the roots are complex, and complex numbers are not supported yet")
+                    .hint("roots(p, \"parts\") returns them as [real, imaginary] columns"));
+            }
+            num(Matrix::col_vec(vals.iter().map(|v| v.0).collect()))
+        },
+    );
+    it.register("poly", "poly(A) — characteristic polynomial of a square matrix; poly(r) — polynomial with roots r", |_, a, _| {
+        let m = mat(&a, 0)?;
+        let vals: Vec<(f64, f64)> = if m.rows == m.cols && m.rows > 1 {
+            m.eigenvalues()?
+        } else {
+            m.data.iter().map(|&x| (x, 0.0)).collect()
+        };
+        num(Matrix::row_vec(poly_from_roots(&vals)))
     });
     it.register("polyval", "polyval(p, x) — evaluate polynomial with coefficients p (highest power first)", |_, a, _| {
         let p = mat(&a, 0)?;
@@ -811,4 +950,78 @@ fn ode45(it: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<Vec<Val
         }
     }
     Ok(vec![Value::Num(Matrix::col_vec(ts)), Value::Num(y)])
+}
+
+fn diag_matrix(v: &[f64]) -> Matrix {
+    let mut d = Matrix::zeros(v.len(), v.len());
+    for (i, x) in v.iter().enumerate() {
+        d.set(i, i, *x);
+    }
+    d
+}
+
+fn pairs_matrix(v: &[(f64, f64)]) -> Matrix {
+    let mut m = Matrix::zeros(v.len(), 2);
+    for (i, (re, im)) in v.iter().enumerate() {
+        m.set(i, 0, *re);
+        m.set(i, 1, *im);
+    }
+    m
+}
+
+/// True if every value's imaginary part is negligible.
+fn all_real(v: &[(f64, f64)]) -> bool {
+    v.iter().all(|(re, im)| im.abs() <= 1e-10 * re.abs().max(1.0))
+}
+
+/// Real polynomial coefficients (highest power first) with the given roots.
+/// Complex roots are paired with their conjugates.
+fn poly_from_roots(roots: &[(f64, f64)]) -> Vec<f64> {
+    let mul = |p: &[f64], q: &[f64]| {
+        let mut out = vec![0.0; p.len() + q.len() - 1];
+        for (i, a) in p.iter().enumerate() {
+            for (j, b) in q.iter().enumerate() {
+                out[i + j] += a * b;
+            }
+        }
+        out
+    };
+    let mut p = vec![1.0];
+    for &(re, im) in roots {
+        if im.abs() <= 1e-10 * re.abs().max(1.0) {
+            p = mul(&p, &[1.0, -re]);
+        } else if im > 0.0 {
+            // (x - λ)(x - conj λ) = x² - 2 re x + |λ|²
+            p = mul(&p, &[1.0, -2.0 * re, re * re + im * im]);
+        }
+    }
+    p
+}
+
+/// Matrix exponential by scaling and squaring with a degree-6 Padé approximant.
+fn expm(a: &Matrix) -> Result<Matrix> {
+    if a.rows != a.cols {
+        return Err(Error::msg("expm needs a square matrix"));
+    }
+    let n = a.rows;
+    let norm1 = (0..n).map(|c| (0..n).map(|r| a.get(r, c).abs()).sum::<f64>()).fold(0.0, f64::max);
+    let s = if norm1 > 0.5 { (norm1 / 0.5).log2().ceil() as i32 } else { 0 };
+    let x = a.map(|v| v / 2f64.powi(s));
+    // Padé(6,6): N = sum c_k X^k, D = sum (-1)^k c_k X^k
+    let c = [1.0, 0.5, 5.0 / 44.0, 1.0 / 66.0, 1.0 / 792.0, 1.0 / 15840.0, 1.0 / 665280.0];
+    let id = Matrix::eye(n, n);
+    let mut xk = id.clone();
+    let mut num = id.map(|v| v * c[0]);
+    let mut den = num.clone();
+    for (k, ck) in c.iter().enumerate().skip(1) {
+        xk = xk.matmul(&x)?;
+        let term = xk.map(|v| v * ck);
+        num = num.zip(&term, "+", |p, q| p + q)?;
+        den = den.zip(&term, "+", |p, q| if k % 2 == 1 { p - q } else { p + q })?;
+    }
+    let mut e = den.solve(&num)?;
+    for _ in 0..s {
+        e = e.matmul(&e)?;
+    }
+    Ok(e)
 }

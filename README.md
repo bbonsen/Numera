@@ -12,6 +12,7 @@ and an MCP server for AI agents.**
 | Area | Status |
 |---|---|
 | Language | Matrices, ranges, `A\b`, `'`, `.*`, `end`, logical masks, `if/for/while`, functions with multiple outputs, anonymous functions `@(x) ...`, ~100 builtins (`help()` lists them) |
+| Linear algebra | Backed by [faer](https://github.com/sarah-quinones/faer-rs): `A\b` (LU; least squares via QR for tall systems), `det`, `inv`, `norm` (1, 2, Inf, `"fro"`), `rank`, `cond`, `pinv`, `eig` incl. `[V, D] = eig(A)`, `svd` incl. `[U, S, V]`, `chol`, `qr`, `lu`, `expm`, `roots`, `poly`. There is no complex type yet: `eig(A, "parts")` and `roots(p, "parts")` return complex results as `[real, imaginary]` columns |
 | Friendly errors | Line numbers and hints: *"did you mean element-wise `.*`?"*, *"did you mean `sin`?"* |
 | ODEs | `ode45` (adaptive Dormand–Prince) |
 | Plots | `plot`, `scatter`, `bar`, `stairs` → SVG |
