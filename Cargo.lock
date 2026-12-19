@@ -3248,6 +3248,7 @@ name = "numera-core"
 version = "0.1.0"
 dependencies = [
  "faer",
+ "numera-sym",
 ]
 
 [[package]]
@@ -3292,6 +3293,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "numera-sym"
+version = "0.1.0"
 
 [[package]]
 name = "objc2"

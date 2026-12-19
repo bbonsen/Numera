@@ -1,0 +1,560 @@
+//! Univariate polynomials over ℚ: arithmetic, GCD, square-free decomposition, numeric
+//! roots, and factorization into irreducible factors over ℚ; plus [`factor`] for
+//! expressions.
+
+use crate::algebra::{cancel, expand_poly as expand, numden};
+use crate::eval::Complex;
+use crate::expr::{Expr, Node};
+use crate::mpoly::{self, P};
+use crate::num::Num;
+
+/// Coefficients lowest power first, without trailing zeros.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UPoly(pub Vec<Num>);
+
+impl UPoly {
+    pub fn new(mut c: Vec<Num>) -> UPoly {
+        while c.last().is_some_and(|x| x.is_zero()) {
+            c.pop();
+        }
+        UPoly(c)
+    }
+    pub fn constant(c: Num) -> UPoly {
+        UPoly::new(vec![c])
+    }
+    /// `a·x + b`.
+    pub fn linear(a: Num, b: Num) -> UPoly {
+        UPoly::new(vec![b, a])
+    }
+    pub fn is_zero(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Degree (0 for the zero polynomial).
+    pub fn deg(&self) -> usize {
+        self.0.len().saturating_sub(1)
+    }
+    pub fn lc(&self) -> Num {
+        self.0.last().copied().unwrap_or(Num::ZERO)
+    }
+    pub fn is_exact(&self) -> bool {
+        self.0.iter().all(|c| c.is_exact())
+    }
+    pub fn add(&self, o: &UPoly) -> UPoly {
+        let n = self.0.len().max(o.0.len());
+        UPoly::new((0..n).map(|i| self.0.get(i).copied().unwrap_or(Num::ZERO).add(o.0.get(i).copied().unwrap_or(Num::ZERO))).collect())
+    }
+    pub fn scale(&self, k: Num) -> UPoly {
+        UPoly::new(self.0.iter().map(|c| c.mul(k)).collect())
+    }
+    pub fn sub(&self, o: &UPoly) -> UPoly {
+        self.add(&o.scale(Num::MINUS_ONE))
+    }
+    pub fn mul(&self, o: &UPoly) -> UPoly {
+        if self.is_zero() || o.is_zero() {
+            return UPoly(vec![]);
+        }
+        let mut c = vec![Num::ZERO; self.0.len() + o.0.len() - 1];
+        for (i, a) in self.0.iter().enumerate() {
+            for (j, b) in o.0.iter().enumerate() {
+                c[i + j] = c[i + j].add(a.mul(*b));
+            }
+        }
+        UPoly::new(c)
+    }
+    /// Quotient and remainder.
+    pub fn divrem(&self, d: &UPoly) -> (UPoly, UPoly) {
+        let mut r = self.0.clone();
+        if d.is_zero() || r.len() < d.0.len() {
+            return (UPoly(vec![]), self.clone());
+        }
+        let mut q = vec![Num::ZERO; r.len() - d.0.len() + 1];
+        let lc = d.lc();
+        for k in (0..q.len()).rev() {
+            let c = r[k + d.0.len() - 1].div(lc);
+            q[k] = c;
+            for (j, dc) in d.0.iter().enumerate() {
+                r[k + j] = r[k + j].sub(c.mul(*dc));
+            }
+            r[k + d.0.len() - 1] = Num::ZERO;
+        }
+        (UPoly::new(q), UPoly::new(r))
+    }
+    pub fn monic(&self) -> UPoly {
+        if self.is_zero() {
+            return self.clone();
+        }
+        self.scale(self.lc().recip())
+    }
+    pub fn gcd(&self, o: &UPoly) -> UPoly {
+        let (mut a, mut b) = (self.clone(), o.clone());
+        while !b.is_zero() {
+            let r = a.divrem(&b).1;
+            a = b;
+            b = r;
+        }
+        a.monic()
+    }
+    pub fn deriv(&self) -> UPoly {
+        UPoly::new(self.0.iter().enumerate().skip(1).map(|(i, c)| c.mul(Num::int(i as i128))).collect())
+    }
+    pub fn eval(&self, x: Num) -> Num {
+        self.0.iter().rev().fold(Num::ZERO, |acc, c| acc.mul(x).add(*c))
+    }
+    pub fn eval_c(&self, z: Complex) -> Complex {
+        self.0.iter().rev().fold(Complex::ZERO, |acc, c| acc.mul(z).add(Complex::real(c.to_f64())))
+    }
+    /// Content and primitive integer polynomial with a positive leading coefficient.
+    pub fn primitive(&self) -> (Num, UPoly) {
+        let mut g = Num::ZERO;
+        for c in &self.0 {
+            g = mpoly::rat_gcd(g, *c);
+        }
+        if g.is_zero() {
+            return (Num::ONE, self.clone());
+        }
+        if self.lc().is_negative() {
+            g = g.neg();
+        }
+        (g, self.scale(g.recip()))
+    }
+    pub fn to_expr(&self, x: &Expr) -> Expr {
+        Expr::add(self.0.iter().enumerate().map(|(i, c)| Expr::num(*c) * x.powi(i as i128)).collect())
+    }
+    /// The polynomial in `x` that `e` is, if its coefficients are numbers.
+    pub fn from_expr(e: &Expr, x: &Expr) -> Option<UPoly> {
+        let c = crate::algebra::coeffs(e, x)?;
+        Some(UPoly::new(c.iter().map(|c| c.as_num()).collect::<Option<Vec<_>>>()?))
+    }
+
+    /// Square-free decomposition (Yun): monic factors with their multiplicities.
+    pub fn squarefree(&self) -> Vec<(UPoly, usize)> {
+        let a = self.monic();
+        if a.deg() == 0 {
+            return vec![];
+        }
+        let b = a.deriv();
+        let c = a.gcd(&b);
+        let mut w = a.divrem(&c).0;
+        let mut y = b.divrem(&c).0;
+        let mut z = y.sub(&w.deriv());
+        let mut out = Vec::new();
+        let mut i = 1;
+        while w.deg() > 0 && i < 1000 {
+            let g = w.gcd(&z);
+            if g.deg() > 0 {
+                out.push((g.clone(), i));
+            }
+            w = w.divrem(&g).0;
+            y = z.divrem(&g).0;
+            z = y.sub(&w.deriv());
+            i += 1;
+        }
+        out
+    }
+
+    /// All complex roots (Aberth–Ehrlich iteration, then Newton polishing).
+    pub fn roots(&self) -> Vec<Complex> {
+        let n = self.deg();
+        if n == 0 {
+            return vec![];
+        }
+        let a: Vec<f64> = self.0.iter().map(|c| c.to_f64()).collect();
+        let lc = a[n];
+        let monic: Vec<f64> = a.iter().map(|c| c / lc).collect();
+        if n == 1 {
+            return vec![Complex::real(-monic[0])];
+        }
+        let radius = 1.0 + monic[..n].iter().fold(0.0f64, |m, c| m.max(c.abs()));
+        let p = |z: Complex| monic.iter().rev().fold(Complex::ZERO, |acc, c| acc.mul(z).add(Complex::real(*c)));
+        let dp = |z: Complex| {
+            monic.iter().enumerate().skip(1).rev().fold(Complex::ZERO, |acc, (i, c)| acc.mul(z).add(Complex::real(*c * i as f64)))
+        };
+        let mut z: Vec<Complex> = (0..n)
+            .map(|k| {
+                let t = 2.0 * std::f64::consts::PI * k as f64 / n as f64 + 0.4;
+                Complex::new(radius.min(1e6) * 0.7 * t.cos(), radius.min(1e6) * 0.7 * t.sin())
+            })
+            .collect();
+        for _ in 0..800 {
+            let mut moved = 0.0f64;
+            for i in 0..n {
+                let pz = p(z[i]);
+                if pz.abs() == 0.0 {
+                    continue;
+                }
+                let ratio = pz.div(dp(z[i]));
+                let mut s = Complex::ZERO;
+                for j in 0..n {
+                    if j != i {
+                        s = s.add(Complex::ONE.div(z[i].sub(z[j])));
+                    }
+                }
+                let w = ratio.div(Complex::ONE.sub(ratio.mul(s)));
+                if w.re.is_finite() && w.im.is_finite() {
+                    z[i] = z[i].sub(w);
+                    moved = moved.max(w.abs() / (1.0 + z[i].abs()));
+                }
+            }
+            if moved < 1e-15 {
+                break;
+            }
+        }
+        for zi in z.iter_mut() {
+            for _ in 0..3 {
+                let d = dp(*zi);
+                if d.abs() == 0.0 {
+                    break;
+                }
+                let step = p(*zi).div(d);
+                if step.re.is_finite() && step.im.is_finite() {
+                    *zi = zi.sub(step);
+                }
+            }
+            if zi.im.abs() < 1e-12 * (1.0 + zi.re.abs()) {
+                zi.im = 0.0;
+            }
+        }
+        z.sort_by(|a, b| (a.im != 0.0).cmp(&(b.im != 0.0)).then(a.re.partial_cmp(&b.re).unwrap_or(std::cmp::Ordering::Equal)).then(b.im.partial_cmp(&a.im).unwrap_or(std::cmp::Ordering::Equal)));
+        z
+    }
+}
+
+fn divisors(n: i128) -> Vec<i128> {
+    let n = n.abs();
+    let mut out = Vec::new();
+    let mut d = 1;
+    while d * d <= n && d < 2_000_000 {
+        if n % d == 0 {
+            out.push(d);
+            if d * d != n {
+                out.push(n / d);
+            }
+        }
+        d += 1;
+    }
+    out.sort();
+    out
+}
+
+/// Irreducible factors over ℚ of a square-free primitive integer polynomial (each returned
+/// primitive with a positive leading coefficient).
+pub fn factor_squarefree(p: &UPoly) -> Vec<UPoly> {
+    let mut out = Vec::new();
+    let mut q = p.primitive().1;
+    if !q.is_exact() || q.deg() == 0 {
+        return if q.deg() == 0 { out } else { vec![q] };
+    }
+    // x as a factor
+    if q.0[0].is_zero() {
+        out.push(UPoly::linear(Num::ONE, Num::ZERO));
+        q = UPoly::new(q.0[1..].to_vec());
+    }
+    // rational roots p/s with s | lc, found numerically and checked exactly
+    let lc_divs = divisors(q.lc().numer());
+    let mut changed = true;
+    while changed && q.deg() >= 1 {
+        changed = false;
+        if q.deg() == 1 {
+            break;
+        }
+        for r in q.roots() {
+            if r.im != 0.0 || !r.re.is_finite() {
+                continue;
+            }
+            for &s in &lc_divs {
+                let num = (r.re * s as f64).round();
+                if num.abs() > 1e15 {
+                    continue;
+                }
+                let cand = Num::rat(num as i128, s);
+                if q.eval(cand).is_zero() {
+                    let lin = UPoly::linear(Num::int(s), Num::int(-(num as i128))).primitive().1;
+                    out.push(lin.clone());
+                    q = q.divrem(&lin).0.primitive().1;
+                    changed = true;
+                    break;
+                }
+            }
+            if changed {
+                break;
+            }
+        }
+    }
+    if q.deg() == 0 {
+        return out;
+    }
+    if q.deg() <= 3 {
+        out.push(q);
+        return out;
+    }
+    out.extend(split_by_root_subsets(&q));
+    out
+}
+
+/// Factor a square-free integer polynomial without rational roots by trying products of
+/// subsets of its numeric roots as candidate factors and checking them exactly.
+fn split_by_root_subsets(q: &UPoly) -> Vec<UPoly> {
+    let n = q.deg();
+    if !(4..=24).contains(&n) {
+        return vec![q.clone()];
+    }
+    let roots = q.roots();
+    let mults = divisors(q.lc().numer());
+    let mut budget = 300_000usize;
+    for k in 2..=n / 2 {
+        let mut idx: Vec<usize> = (0..k).collect();
+        loop {
+            budget = budget.saturating_sub(1);
+            if budget == 0 {
+                return vec![q.clone()];
+            }
+            // product of (x - r_i)
+            let mut g = vec![Complex::ONE];
+            for &i in &idx {
+                let mut ng = vec![Complex::ZERO; g.len() + 1];
+                for (j, c) in g.iter().enumerate() {
+                    ng[j + 1] = ng[j + 1].add(*c);
+                    ng[j] = ng[j].sub(c.mul(roots[i]));
+                }
+                g = ng;
+            }
+            let scale = g.iter().fold(1.0f64, |m, c| m.max(c.abs()));
+            if g.iter().all(|c| c.im.abs() < 1e-6 * scale) {
+                for &m in &mults {
+                    let coeffs: Vec<f64> = g.iter().map(|c| c.re * m as f64).collect();
+                    if coeffs.iter().all(|c| c.abs() < 1e15 && (c - c.round()).abs() < 1e-6 * (1.0 + c.abs())) {
+                        let cand = UPoly::new(coeffs.iter().map(|c| Num::int(c.round() as i128)).collect());
+                        let (quo, rem) = q.divrem(&cand);
+                        if rem.is_zero() && cand.deg() > 0 {
+                            let mut out = split_by_root_subsets(&cand.primitive().1);
+                            out.extend(split_by_root_subsets(&quo.primitive().1));
+                            return out;
+                        }
+                    }
+                }
+            }
+            // next combination
+            let mut i = k;
+            loop {
+                if i == 0 {
+                    break;
+                }
+                i -= 1;
+                if idx[i] < n - k + i {
+                    idx[i] += 1;
+                    for j in i + 1..k {
+                        idx[j] = idx[j - 1] + 1;
+                    }
+                    break;
+                }
+                if i == 0 {
+                    idx.clear();
+                }
+            }
+            if idx.is_empty() {
+                break;
+            }
+        }
+    }
+    vec![q.clone()]
+}
+
+/// Full factorization over ℚ: `(constant, [(irreducible primitive factor, multiplicity)])`.
+pub fn factor_upoly(p: &UPoly) -> (Num, Vec<(UPoly, usize)>) {
+    if p.deg() == 0 || !p.is_exact() {
+        return (p.lc(), if p.deg() == 0 { vec![] } else { vec![(p.clone(), 1)] });
+    }
+    let mut fs = Vec::new();
+    for (g, m) in p.squarefree() {
+        for f in factor_squarefree(&g.primitive().1) {
+            fs.push((f, m));
+        }
+    }
+    // the constant makes the leading coefficients agree
+    let mut lc = Num::ONE;
+    for (f, m) in &fs {
+        lc = lc.mul(f.lc().powi(*m as i64));
+    }
+    fs.sort_by_key(|f| f.0.deg());
+    (p.lc().div(lc), fs)
+}
+
+// ------------------------------------------------------------------ factor for expressions
+
+/// Factor an expression: polynomials over ℚ in one variable into irreducible factors;
+/// in several variables, common factors (content) and repeated factors are pulled out.
+/// Rational functions are factored in numerator and denominator.
+pub fn factor(e: &Expr) -> Expr {
+    if let Node::Eq(a, b) = e.node() {
+        return Expr::equation(factor(a), factor(b));
+    }
+    let c = cancel(e);
+    let (n, d) = numden(&c);
+    let fnum = factor_poly(&n);
+    if d.is_one() {
+        return fnum;
+    }
+    let fden = factor_poly(&d);
+    Expr::mul_raw(vec![fnum, fden.recip()])
+}
+
+fn factor_poly(p: &Expr) -> Expr {
+    let p = expand(p);
+    if p.as_num().is_some() {
+        return p;
+    }
+    let mut vars = Vec::new();
+    if mpoly::kernels(&p, &mut vars).is_none() {
+        return p;
+    }
+    vars.sort();
+    if vars.len() == 1 {
+        if let Some(u) = UPoly::from_expr(&p, &vars[0]) {
+            if u.is_exact() {
+                let (c, fs) = factor_upoly(&u);
+                let mut parts = vec![Expr::num(c)];
+                for (f, m) in fs {
+                    parts.push(f.to_expr(&vars[0]).powi(m as i128));
+                }
+                return Expr::mul_raw(parts);
+            }
+        }
+    }
+    let Some(mp) = mpoly::from_expr(&p, &vars) else { return p };
+    let mut parts = Vec::new();
+    factor_mpoly(&mp, &vars, &mut parts);
+    Expr::mul_raw(parts)
+}
+
+/// Content (recursively) and square-free parts of a multivariate polynomial.
+fn factor_mpoly(p: &P, vars: &[Expr], out: &mut Vec<Expr>) {
+    let P::V(l, _) = p else {
+        out.push(mpoly::to_expr(p, vars));
+        return;
+    };
+    let l = *l;
+    let cont = p.content();
+    let prim = p.div_exact(&cont).unwrap_or_else(|| p.clone());
+    // content with respect to v_l is a polynomial in later variables
+    if matches!(cont, P::C(_)) {
+        let c = p.num_content();
+        out.push(Expr::num(c));
+        squarefree_mpoly(&p.scale(c.recip()), l, vars, out);
+    } else {
+        factor_mpoly(&cont, vars, out);
+        squarefree_mpoly(&prim, l, vars, out);
+    }
+}
+
+fn squarefree_mpoly(p: &P, l: usize, vars: &[Expr], out: &mut Vec<Expr>) {
+    if matches!(p, P::C(_)) {
+        out.push(mpoly::to_expr(p, vars));
+        return;
+    }
+    // a lone variable power v^k
+    let a = p.clone();
+    let b = a.deriv(l);
+    let c = mpoly::gcd(&a, &b);
+    if matches!(c, P::C(_)) {
+        out.push(split_monomial_factors(p, vars));
+        return;
+    }
+    let mut w = a.div_exact(&c).unwrap_or_else(|| a.clone());
+    let mut y = b.div_exact(&c).unwrap_or_else(|| b.clone());
+    let mut z = y.sub(&w.deriv(l));
+    let mut i = 1i128;
+    let mut acc = P::one();
+    while !matches!(w, P::C(_)) && i < 100 {
+        let g = mpoly::gcd(&w, &z);
+        if !matches!(g, P::C(_)) {
+            out.push(split_monomial_factors(&g.primitive(), vars).powi(i));
+            acc = acc.mul(&pow_p(&g.primitive(), i as usize));
+        }
+        w = w.div_exact(&g).unwrap_or(w);
+        y = z.div_exact(&g).unwrap_or(z);
+        z = y.sub(&w.deriv(l));
+        i += 1;
+    }
+    // remaining constant factor so that the product is exact
+    if let Some(rest) = p.div_exact(&acc) {
+        if !rest.is_one() {
+            out.push(mpoly::to_expr(&rest, vars));
+        }
+    }
+}
+
+fn pow_p(p: &P, k: usize) -> P {
+    (0..k).fold(P::one(), |acc, _| acc.mul(p))
+}
+
+/// `x·(x + y)` instead of `x^2 + x·y` when every term shares a variable power.
+fn split_monomial_factors(p: &P, vars: &[Expr]) -> Expr {
+    let e = mpoly::to_expr(p, vars);
+    let terms = e.terms();
+    if terms.len() < 2 {
+        return e;
+    }
+    let mut common: Option<Vec<(Expr, Num)>> = None;
+    for t in &terms {
+        let mut here = Vec::new();
+        for f in t.factors() {
+            if f.as_num().is_some() {
+                continue;
+            }
+            let (b, x) = f.base_exp();
+            if let Some(n) = x.as_num() {
+                here.push((b, n));
+            }
+        }
+        common = Some(match common {
+            None => here,
+            Some(c) => c
+                .into_iter()
+                .filter_map(|(b, n)| here.iter().find(|(b2, _)| *b2 == b).map(|(_, m)| (b, if n.cmp_value(*m).is_le() { n } else { *m })))
+                .collect(),
+        });
+    }
+    let common = common.unwrap_or_default();
+    if common.is_empty() {
+        return e;
+    }
+    let m = Expr::mul(common.iter().map(|(b, n)| Expr::pow(b.clone(), Expr::num(*n))).collect());
+    let rest = expand(&(e / m.clone()));
+    Expr::mul_raw(vec![m, rest])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn x() -> Expr {
+        Expr::sym("x")
+    }
+
+    #[test]
+    fn upoly_basics() {
+        let p = UPoly::new(vec![Num::int(-1), Num::ZERO, Num::ONE]); // x^2 - 1
+        let (q, r) = p.divrem(&UPoly::linear(Num::ONE, Num::ONE));
+        assert_eq!(q, UPoly::linear(Num::ONE, Num::int(-1)));
+        assert!(r.is_zero());
+        let roots = p.roots();
+        assert!((roots[0].re + 1.0).abs() < 1e-12 && (roots[1].re - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn factoring() {
+        let f = |e: Expr| factor(&e).to_string();
+        assert_eq!(f(x().powi(2) - Expr::one()), "(x - 1)*(x + 1)");
+        assert_eq!(f(x().powi(3) - Expr::int(4) * x()), "x*(x - 2)*(x + 2)");
+        assert_eq!(f(Expr::int(2) * x().powi(2) - Expr::int(2)), "2*(x - 1)*(x + 1)");
+        assert_eq!(f(x().powi(2) + Expr::int(2) * x() + Expr::one()), "(x + 1)^2");
+        assert_eq!(f(x().powi(4) + Expr::int(4)), "(x^2 - 2*x + 2)*(x^2 + 2*x + 2)");
+        assert_eq!(f(x().powi(4) - Expr::one()), "(x - 1)*(x + 1)*(x^2 + 1)");
+        assert_eq!(f(Expr::int(6) * x().powi(2) - x() - Expr::one()), "(2*x - 1)*(3*x + 1)");
+        assert_eq!(f(Expr::one() - x().powi(2)), "-(x - 1)*(x + 1)");
+        let y = Expr::sym("y");
+        assert_eq!(f(x().powi(2) * &y + &x() * y.powi(2)), "x*y*(x + y)");
+        assert_eq!(f(expand(&(x() + &y).powi(2))), "(x + y)^2");
+        assert_eq!(f((x().powi(2) - Expr::one()) / (x().powi(2) + Expr::int(2) * x() + Expr::one())), "(x - 1)/(x + 1)");
+    }
+}

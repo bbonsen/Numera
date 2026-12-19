@@ -187,6 +187,16 @@ impl Parser {
                 self.end_block("endwhile")?;
                 StmtKind::While(cond, body)
             }
+            // command syntax: `syms x y` means syms("x", "y")
+            Some("syms") if matches!(self.peek_at(1), Tok::Ident(_)) => {
+                self.next();
+                let mut names = Vec::new();
+                while let Tok::Ident(s) = self.peek().clone() {
+                    self.next();
+                    names.push(Expr::Str(s));
+                }
+                StmtKind::Expr(Expr::Call(Box::new(Expr::Ident("syms".into())), names))
+            }
             Some("break") => {
                 self.next();
                 StmtKind::Break

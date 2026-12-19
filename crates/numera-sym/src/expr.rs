@@ -1,0 +1,947 @@
+//! The expression DAG: hash-consed nodes with automatic simplification.
+//!
+//! Every node is interned in a per-thread table, so two structurally equal expressions are
+//! the same allocation and compare equal in O(1) (`Rc::ptr_eq`). Constructors (`add`, `mul`,
+//! `pow`, `fun`) bring their result into a canonical form: sums and products are flattened
+//! and sorted, numbers are folded, like terms (`2x + 3x → 5x`) and equal bases
+//! (`x·x² → x³`) are collected, and simple identities (`x^0`, `log(e^u)`, `sin(0)`, …) are
+//! applied. Subtraction is `a + (-1)·b` and division is `a · b^-1`.
+
+use crate::num::Num;
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::rc::{Rc, Weak};
+
+/// Named constants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Const {
+    Pi,
+    E,
+    /// The imaginary unit.
+    I,
+}
+
+/// One-argument elementary functions. `exp(u)` is `e^u` and `sqrt(u)` is `u^(1/2)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Func {
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Sinh,
+    Cosh,
+    Tanh,
+    Log,
+    Abs,
+    Sign,
+}
+
+impl Func {
+    pub fn name(self) -> &'static str {
+        match self {
+            Func::Sin => "sin",
+            Func::Cos => "cos",
+            Func::Tan => "tan",
+            Func::Asin => "asin",
+            Func::Acos => "acos",
+            Func::Atan => "atan",
+            Func::Sinh => "sinh",
+            Func::Cosh => "cosh",
+            Func::Tanh => "tanh",
+            Func::Log => "log",
+            Func::Abs => "abs",
+            Func::Sign => "sign",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Func> {
+        Some(match s {
+            "sin" => Func::Sin,
+            "cos" => Func::Cos,
+            "tan" => Func::Tan,
+            "asin" => Func::Asin,
+            "acos" => Func::Acos,
+            "atan" => Func::Atan,
+            "sinh" => Func::Sinh,
+            "cosh" => Func::Cosh,
+            "tanh" => Func::Tanh,
+            "log" => Func::Log,
+            "abs" => Func::Abs,
+            "sign" => Func::Sign,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Node {
+    Num(Num),
+    Sym(Rc<str>),
+    Const(Const),
+    Add(Vec<Expr>),
+    Mul(Vec<Expr>),
+    Pow(Expr, Expr),
+    Fun(Func, Expr),
+    /// An equation `lhs == rhs` (only built by `Expr::equation`, never simplified).
+    Eq(Expr, Expr),
+}
+
+struct Inner {
+    node: Node,
+    hash: u64,
+}
+
+/// A hash-consed symbolic expression. Cloning is cheap (a reference count).
+#[derive(Clone)]
+pub struct Expr(Rc<Inner>);
+
+impl PartialEq for Expr {
+    fn eq(&self, o: &Expr) -> bool {
+        Rc::ptr_eq(&self.0, &o.0)
+    }
+}
+impl Eq for Expr {}
+impl Hash for Expr {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        h.write_u64(self.0.hash)
+    }
+}
+impl fmt::Debug for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self)
+    }
+}
+
+#[derive(Default)]
+struct Table {
+    buckets: HashMap<u64, Vec<Weak<Inner>>>,
+    inserts: usize,
+}
+
+thread_local! {
+    static TABLE: RefCell<Table> = RefCell::new(Table::default());
+}
+
+fn intern(node: Node) -> Expr {
+    let mut h = DefaultHasher::new();
+    node.hash(&mut h);
+    let hash = h.finish();
+    TABLE.with(|t| {
+        let mut t = t.borrow_mut();
+        if let Some(b) = t.buckets.get(&hash) {
+            for w in b {
+                if let Some(rc) = w.upgrade() {
+                    if rc.node == node {
+                        return Expr(rc);
+                    }
+                }
+            }
+        }
+        t.inserts += 1;
+        if t.inserts > 4096 && t.inserts > 2 * t.buckets.len() {
+            t.buckets.retain(|_, b| {
+                b.retain(|w| w.strong_count() > 0);
+                !b.is_empty()
+            });
+            t.inserts = 0;
+        }
+        let rc = Rc::new(Inner { node, hash });
+        t.buckets.entry(hash).or_default().push(Rc::downgrade(&rc));
+        Expr(rc)
+    })
+}
+
+// ------------------------------------------------------------------ ordering
+
+fn rank(e: &Expr) -> u8 {
+    match e.node() {
+        Node::Num(_) => 0,
+        Node::Const(_) => 1,
+        Node::Sym(_) => 2,
+        Node::Pow(..) => 3,
+        Node::Mul(_) => 4,
+        Node::Add(_) => 5,
+        Node::Fun(..) => 6,
+        Node::Eq(..) => 7,
+    }
+}
+
+fn cmp_slices(a: &[Expr], b: &[Expr]) -> Ordering {
+    for (x, y) in a.iter().zip(b) {
+        let c = x.cmp(y);
+        if c != Ordering::Equal {
+            return c;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// The canonical total order on expressions: numbers first, then constants, symbols
+/// (alphabetical), powers, products, sums and functions.
+impl Ord for Expr {
+    fn cmp(&self, o: &Expr) -> Ordering {
+        if self == o {
+            return Ordering::Equal;
+        }
+        let (ra, rb) = (rank(self), rank(o));
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        match (self.node(), o.node()) {
+            (Node::Num(a), Node::Num(b)) => a.cmp_value(*b).then_with(|| a.is_exact().cmp(&b.is_exact())),
+            (Node::Const(a), Node::Const(b)) => a.cmp(b),
+            (Node::Sym(a), Node::Sym(b)) => a.cmp(b),
+            (Node::Pow(a, b), Node::Pow(c, d)) => a.cmp(c).then_with(|| b.cmp(d)),
+            (Node::Mul(a), Node::Mul(b)) | (Node::Add(a), Node::Add(b)) => cmp_slices(a, b),
+            (Node::Fun(f, a), Node::Fun(g, b)) => f.cmp(g).then_with(|| a.cmp(b)),
+            (Node::Eq(a, b), Node::Eq(c, d)) => a.cmp(c).then_with(|| b.cmp(d)),
+            _ => Ordering::Equal,
+        }
+    }
+}
+impl PartialOrd for Expr {
+    fn partial_cmp(&self, o: &Expr) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+// ------------------------------------------------------------------ constructors
+
+impl Expr {
+    pub fn node(&self) -> &Node {
+        &self.0.node
+    }
+
+    pub fn num(n: Num) -> Expr {
+        intern(Node::Num(n))
+    }
+    pub fn int(n: i128) -> Expr {
+        Expr::num(Num::int(n))
+    }
+    pub fn rat(n: i128, d: i128) -> Expr {
+        Expr::num(Num::rat(n, d))
+    }
+    pub fn float(x: f64) -> Expr {
+        Expr::num(Num::float(x))
+    }
+    pub fn zero() -> Expr {
+        Expr::int(0)
+    }
+    pub fn one() -> Expr {
+        Expr::int(1)
+    }
+    pub fn sym(name: &str) -> Expr {
+        intern(Node::Sym(Rc::from(name)))
+    }
+    pub fn constant(c: Const) -> Expr {
+        intern(Node::Const(c))
+    }
+    pub fn pi() -> Expr {
+        Expr::constant(Const::Pi)
+    }
+    pub fn e() -> Expr {
+        Expr::constant(Const::E)
+    }
+    pub fn i() -> Expr {
+        Expr::constant(Const::I)
+    }
+
+    /// A number from a float: exact when it has a short rational form (0.25 → 1/4) or is a
+    /// simple rational multiple of π (`pi/2` → π/2), otherwise a float.
+    pub fn from_f64(x: f64) -> Expr {
+        let n = Num::from_f64(x);
+        if n.is_exact() || !x.is_finite() {
+            return Expr::num(n);
+        }
+        let r = x / std::f64::consts::PI;
+        if let Some((p, q)) = crate::num::approx_rational(r, 24) {
+            if p != 0 && p.abs() <= 1000 && (p as f64 * std::f64::consts::PI / q as f64 - x).abs() <= 4.0 * f64::EPSILON * x.abs() {
+                return Expr::rat(p, q) * Expr::pi();
+            }
+        }
+        Expr::num(n)
+    }
+
+    /// `lhs == rhs`.
+    pub fn equation(lhs: Expr, rhs: Expr) -> Expr {
+        intern(Node::Eq(lhs, rhs))
+    }
+
+    /// A product built without the automatic distribution of a number over a sum, so that
+    /// factored results such as `2*(x + 1)` stay factored.
+    pub fn mul_raw(factors: Vec<Expr>) -> Expr {
+        let m = Expr::mul(factors.clone());
+        let (c, rest) = m.split_coeff();
+        if !c.is_one() && matches!(rest.node(), Node::Add(_)) {
+            return intern(Node::Mul(vec![Expr::num(c), rest]));
+        }
+        m
+    }
+
+    pub fn neg(&self) -> Expr {
+        Expr::mul(vec![Expr::int(-1), self.clone()])
+    }
+    pub fn recip(&self) -> Expr {
+        Expr::pow(self.clone(), Expr::int(-1))
+    }
+    pub fn sqrt(&self) -> Expr {
+        Expr::pow(self.clone(), Expr::rat(1, 2))
+    }
+    pub fn exp(&self) -> Expr {
+        Expr::pow(Expr::e(), self.clone())
+    }
+    pub fn log(&self) -> Expr {
+        Expr::fun(Func::Log, self.clone())
+    }
+    pub fn powi(&self, k: i128) -> Expr {
+        Expr::pow(self.clone(), Expr::int(k))
+    }
+
+    // ----------------------------------------------------------- queries
+
+    pub fn as_num(&self) -> Option<Num> {
+        match self.node() {
+            Node::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+    pub fn as_sym(&self) -> Option<&str> {
+        match self.node() {
+            Node::Sym(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn is_zero(&self) -> bool {
+        self.as_num().is_some_and(|n| n.is_zero())
+    }
+    pub fn is_one(&self) -> bool {
+        self.as_num().is_some_and(|n| n.is_one())
+    }
+    pub fn is_integer(&self) -> bool {
+        self.as_num().is_some_and(|n| n.is_integer())
+    }
+    /// The children of this node.
+    pub fn args(&self) -> Vec<Expr> {
+        match self.node() {
+            Node::Num(_) | Node::Sym(_) | Node::Const(_) => vec![],
+            Node::Add(v) | Node::Mul(v) => v.clone(),
+            Node::Pow(a, b) | Node::Eq(a, b) => vec![a.clone(), b.clone()],
+            Node::Fun(_, a) => vec![a.clone()],
+        }
+    }
+    /// Rebuild this node with new children (re-simplifying).
+    pub fn with_args(&self, a: Vec<Expr>) -> Expr {
+        match self.node() {
+            Node::Num(_) | Node::Sym(_) | Node::Const(_) => self.clone(),
+            Node::Add(_) => Expr::add(a),
+            Node::Mul(_) => Expr::mul(a),
+            Node::Pow(..) => Expr::pow(a[0].clone(), a[1].clone()),
+            Node::Eq(..) => Expr::equation(a[0].clone(), a[1].clone()),
+            Node::Fun(f, _) => Expr::fun(*f, a[0].clone()),
+        }
+    }
+    /// Apply `f` to every child, bottom-up, rebuilding the tree.
+    pub fn map(&self, f: &mut dyn FnMut(&Expr) -> Expr) -> Expr {
+        let a = self.args();
+        let e = if a.is_empty() { self.clone() } else { self.with_args(a.iter().map(|c| c.map(f)).collect()) };
+        f(&e)
+    }
+    /// Whether `x` occurs in this expression.
+    pub fn contains(&self, x: &Expr) -> bool {
+        self == x || self.args().iter().any(|c| c.contains(x))
+    }
+    pub fn free_of(&self, x: &Expr) -> bool {
+        !self.contains(x)
+    }
+    /// The symbols in this expression, sorted by name.
+    pub fn symbols(&self) -> Vec<Expr> {
+        let mut out = Vec::new();
+        fn walk(e: &Expr, out: &mut Vec<Expr>) {
+            if let Node::Sym(_) = e.node() {
+                if !out.contains(e) {
+                    out.push(e.clone());
+                }
+            }
+            for c in e.args() {
+                walk(&c, out);
+            }
+        }
+        walk(self, &mut out);
+        out.sort();
+        out
+    }
+    /// Number of nodes in the tree (a measure of complexity).
+    pub fn size(&self) -> usize {
+        1 + self.args().iter().map(|c| c.size()).sum::<usize>()
+    }
+    /// Whether this is a number or a constant expression without symbols.
+    pub fn is_constant(&self) -> bool {
+        self.symbols().is_empty()
+    }
+    /// Split into a numeric coefficient and the rest: `-3x²y → (-3, x²y)`.
+    pub fn split_coeff(&self) -> (Num, Expr) {
+        match self.node() {
+            Node::Num(n) => (*n, Expr::one()),
+            Node::Mul(v) => match v[0].node() {
+                Node::Num(n) => {
+                    let rest = if v.len() == 2 { v[1].clone() } else { intern(Node::Mul(v[1..].to_vec())) };
+                    (*n, rest)
+                }
+                _ => (Num::ONE, self.clone()),
+            },
+            _ => (Num::ONE, self.clone()),
+        }
+    }
+    /// Whether the expression reads with a leading minus sign.
+    pub fn is_negative_term(&self) -> bool {
+        self.split_coeff().0.is_negative()
+    }
+    /// Base and exponent: `x^n → (x, n)`, otherwise `(self, 1)`.
+    pub fn base_exp(&self) -> (Expr, Expr) {
+        match self.node() {
+            Node::Pow(b, e) => (b.clone(), e.clone()),
+            _ => (self.clone(), Expr::one()),
+        }
+    }
+    /// Factors of a product (or the expression itself).
+    pub fn factors(&self) -> Vec<Expr> {
+        match self.node() {
+            Node::Mul(v) => v.clone(),
+            _ => vec![self.clone()],
+        }
+    }
+    /// Terms of a sum (or the expression itself).
+    pub fn terms(&self) -> Vec<Expr> {
+        match self.node() {
+            Node::Add(v) => v.clone(),
+            _ => vec![self.clone()],
+        }
+    }
+
+    // ----------------------------------------------------------- simplifying constructors
+
+    pub fn add(args: Vec<Expr>) -> Expr {
+        let mut num = Num::ZERO;
+        let mut order: Vec<Expr> = Vec::new();
+        let mut coef: HashMap<Expr, Num> = HashMap::new();
+        let mut stack = args;
+        stack.reverse();
+        while let Some(a) = stack.pop() {
+            match a.node() {
+                Node::Add(v) => stack.extend(v.iter().rev().cloned()),
+                Node::Num(n) => num = num.add(*n),
+                _ => {
+                    let (c, rest) = a.split_coeff();
+                    match coef.get_mut(&rest) {
+                        Some(x) => *x = x.add(c),
+                        None => {
+                            coef.insert(rest.clone(), c);
+                            order.push(rest);
+                        }
+                    }
+                }
+            }
+        }
+        let mut terms: Vec<Expr> = Vec::new();
+        for rest in order {
+            let c = coef[&rest];
+            if c.is_zero() && c.is_exact() {
+                continue;
+            }
+            terms.push(with_coeff(c, &rest));
+        }
+        if !(num.is_zero() && num.is_exact()) || terms.is_empty() {
+            terms.push(Expr::num(num));
+        }
+        if terms.len() == 1 {
+            return terms.pop().unwrap();
+        }
+        terms.sort();
+        intern(Node::Add(terms))
+    }
+
+    pub fn mul(args: Vec<Expr>) -> Expr {
+        Expr::mul_depth(args, 0)
+    }
+
+    fn mul_depth(args: Vec<Expr>, depth: usize) -> Expr {
+        let mut num = Num::ONE;
+        let mut order: Vec<Expr> = Vec::new();
+        let mut exps: HashMap<Expr, Vec<Expr>> = HashMap::new();
+        let mut first: HashMap<Expr, Expr> = HashMap::new();
+        let mut stack = args;
+        stack.reverse();
+        while let Some(a) = stack.pop() {
+            match a.node() {
+                Node::Mul(v) => stack.extend(v.iter().rev().cloned()),
+                Node::Num(n) => num = num.mul(*n),
+                _ => {
+                    let (b, e) = a.base_exp();
+                    match exps.get_mut(&b) {
+                        Some(v) => v.push(e),
+                        None => {
+                            exps.insert(b.clone(), vec![e]);
+                            first.insert(b.clone(), a.clone());
+                            order.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        if num.is_zero() && num.is_exact() {
+            return Expr::zero();
+        }
+        let mut factors: Vec<Expr> = Vec::new();
+        let mut again = false;
+        for b in order {
+            let es = exps.remove(&b).unwrap();
+            let merged = es.len() > 1;
+            let e = if merged { Expr::add(es) } else { es.into_iter().next().unwrap() };
+            // a factor seen once is already canonical: keep it as it came
+            let p = if merged { Expr::pow(b, e) } else { first.remove(&b).unwrap() };
+            match p.node() {
+                Node::Num(n) => num = num.mul(*n),
+                Node::Mul(_) => {
+                    again = true;
+                    factors.push(p)
+                }
+                _ => factors.push(p),
+            }
+        }
+        if again && depth < 8 {
+            factors.push(Expr::num(num));
+            return Expr::mul_depth(factors, depth + 1);
+        }
+        if num.is_zero() && num.is_exact() {
+            return Expr::zero();
+        }
+        // a number times a single sum distributes: 2*(x + 1) → 2x + 2
+        if factors.len() == 1 && !num.is_one() && num.is_exact() {
+            if let Node::Add(ts) = factors[0].node() {
+                return Expr::add(ts.iter().map(|t| with_coeff(num, t)).collect());
+            }
+        }
+        if factors.is_empty() {
+            return Expr::num(num);
+        }
+        factors.sort();
+        if num.is_one() && factors.len() == 1 {
+            return factors.pop().unwrap();
+        }
+        if !num.is_one() {
+            factors.insert(0, Expr::num(num));
+        }
+        intern(Node::Mul(factors))
+    }
+
+    pub fn pow(b: Expr, e: Expr) -> Expr {
+        if let Some(n) = e.as_num() {
+            if n.is_zero() {
+                return Expr::one();
+            }
+            if n.is_one() {
+                return b;
+            }
+        }
+        if b.is_one() {
+            return Expr::one();
+        }
+        match (b.node(), e.node()) {
+            (Node::Num(x), Node::Num(n)) => return num_pow(*x, *n),
+            (Node::Const(Const::I), Node::Num(n)) if n.is_integer() => {
+                return match n.as_integer().unwrap().rem_euclid(4) {
+                    0 => Expr::one(),
+                    1 => Expr::i(),
+                    2 => Expr::int(-1),
+                    _ => Expr::i().neg(),
+                };
+            }
+            (Node::Const(Const::E), Node::Fun(Func::Log, u)) => return u.clone(),
+            (Node::Const(Const::E), Node::Mul(v)) => {
+                // e^(k·log u) → u^k for a number k
+                if v.len() == 2 {
+                    if let (Node::Num(_), Node::Fun(Func::Log, u)) = (v[0].node(), v[1].node()) {
+                        return Expr::pow(u.clone(), v[0].clone());
+                    }
+                }
+            }
+            (Node::Pow(b2, e2), Node::Num(n)) if n.is_integer() => {
+                return Expr::pow(b2.clone(), Expr::mul(vec![e2.clone(), e.clone()]));
+            }
+            (Node::Pow(b2, e2), Node::Num(n)) if e2.as_num().is_some_and(|m| m.is_integer() && m.numer() % 2 == 1) && n.is_exact() => {
+                // (x^3)^(1/3) → x is only valid for odd outer roots of odd powers on the reals;
+                // keep it simple: combine when the result exponent is an integer and odd root.
+                let prod = e2.as_num().unwrap().mul(*n);
+                if n.denom() % 2 == 1 {
+                    return Expr::pow(b2.clone(), Expr::num(prod));
+                }
+            }
+            (Node::Mul(v), Node::Num(n)) if n.is_integer() => {
+                return Expr::mul(v.iter().map(|f| Expr::pow(f.clone(), e.clone())).collect());
+            }
+            (Node::Mul(v), Node::Num(n)) if n.is_exact() => {
+                // pull a positive numeric factor out of a root: (4x)^(1/2) → 2·x^(1/2)
+                if let Node::Num(c) = v[0].node() {
+                    if !c.is_negative() {
+                        let rest = Expr::mul(v[1..].to_vec());
+                        return Expr::mul(vec![num_pow(*c, *n), Expr::pow(rest, e.clone())]);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if b.is_zero() {
+            if let Some(n) = e.as_num() {
+                return if n.is_negative() { Expr::float(f64::INFINITY) } else { Expr::zero() };
+            }
+        }
+        intern(Node::Pow(b, e))
+    }
+
+    pub fn fun(f: Func, a: Expr) -> Expr {
+        if let Some(r) = fun_rules(f, &a) {
+            return r;
+        }
+        intern(Node::Fun(f, a))
+    }
+}
+
+/// `c · rest` without re-running the product rules (rest is already canonical).
+fn with_coeff(c: Num, rest: &Expr) -> Expr {
+    let (c2, r2) = rest.split_coeff();
+    if !c2.is_one() {
+        return with_coeff(c.mul(c2), &r2);
+    }
+    if c.is_zero() && c.is_exact() {
+        return Expr::zero();
+    }
+    if c.is_one() {
+        return rest.clone();
+    }
+    if rest.is_one() {
+        return Expr::num(c);
+    }
+    match rest.node() {
+        Node::Mul(v) => {
+            let mut f = Vec::with_capacity(v.len() + 1);
+            f.push(Expr::num(c));
+            f.extend(v.iter().cloned());
+            intern(Node::Mul(f))
+        }
+        Node::Add(_) => Expr::mul(vec![Expr::num(c), rest.clone()]),
+        _ => intern(Node::Mul(vec![Expr::num(c), rest.clone()])),
+    }
+}
+
+/// `x^n` for numbers: exact for integer powers and perfect roots; roots are partly
+/// extracted (`8^(1/2) → 2·2^(1/2)`); `(-4)^(1/2) → 2i`.
+fn num_pow(x: Num, n: Num) -> Expr {
+    if !x.is_exact() || !n.is_exact() {
+        let (a, b) = (x.to_f64(), n.to_f64());
+        if a < 0.0 && b.fract() != 0.0 {
+            if (b * 2.0).fract() == 0.0 {
+                // (-a)^(k/2) = a^(k/2) · i^k
+                return Expr::mul(vec![Expr::float((-a).powf(b)), Expr::pow(Expr::i(), Expr::int((b * 2.0) as i128))]);
+            }
+            return intern(Node::Pow(Expr::num(x), Expr::num(n)));
+        }
+        return Expr::float(a.powf(b));
+    }
+    if let Some(k) = n.as_integer() {
+        if k.unsigned_abs() > 4096 {
+            return Expr::float(x.to_f64().powf(k as f64));
+        }
+        if x.is_zero() && k < 0 {
+            return Expr::float(f64::INFINITY);
+        }
+        return Expr::num(x.powi(k as i64));
+    }
+    if x.is_zero() {
+        return if n.is_negative() { Expr::float(f64::INFINITY) } else { Expr::zero() };
+    }
+    // n = p/q, q > 1
+    let (p, q) = (n.numer(), n.denom());
+    if q > 64 {
+        return intern(Node::Pow(Expr::num(x), Expr::num(n)));
+    }
+    if x.is_negative() {
+        if q == 2 {
+            // (-a)^(p/2) = a^(p/2) · i^p
+            return Expr::mul(vec![num_pow(x.neg(), n), Expr::pow(Expr::i(), Expr::int(p))]);
+        }
+        if q % 2 == 1 {
+            // real odd root: (-a)^(p/q) = (-1)^p · a^(p/q)
+            let s = if p % 2 == 0 { 1 } else { -1 };
+            return Expr::mul(vec![Expr::int(s), num_pow(x.neg(), n)]);
+        }
+        return intern(Node::Pow(Expr::num(x), Expr::num(n)));
+    }
+    // positive rational: integer part of the exponent, then the root of num and den separately
+    let k = n.floor().unwrap();
+    let r = p - k * q; // 0 < r < q
+    let whole = x.powi(k as i64);
+    let root_of = |m: i128| -> (Num, i128) {
+        // m^(r/q) = a^r · rest^(r/q), rest without q-th powers
+        if let Some(rt) = crate::num::exact_root(m, q as u32) {
+            return (Num::int(rt).powi(r as i64), 1);
+        }
+        let (a, rest) = crate::num::extract_power(m, q as u32);
+        (Num::int(a).powi(r as i64), rest)
+    };
+    let (an, rn) = root_of(x.numer());
+    let (ad, rd) = root_of(x.denom());
+    let coef = whole.mul(an).div(ad);
+    let frac = Expr::num(Num::rat(r, q));
+    let mut fs = vec![Expr::num(coef)];
+    if rn != 1 {
+        fs.push(intern(Node::Pow(Expr::int(rn), frac.clone())));
+    }
+    if rd != 1 {
+        fs.push(intern(Node::Pow(Expr::int(rd), Expr::num(Num::rat(-r, q)))));
+    }
+    if fs.len() == 1 {
+        return fs.pop().unwrap();
+    }
+    Expr::mul(fs)
+}
+
+/// Exact values of trig functions at rational multiples of π (denominators 1, 2, 3, 4, 6).
+fn trig_at(f: Func, k: Num) -> Option<Expr> {
+    if !k.is_exact() {
+        return None;
+    }
+    let (p, q) = (k.numer(), k.denom());
+    if ![1, 2, 3, 4, 6].contains(&q) {
+        return None;
+    }
+    // angle in twelfths of π, reduced to [0, 24)
+    let t = (p * (12 / q)).rem_euclid(24);
+    let s3 = Expr::int(3).sqrt();
+    let s2 = Expr::int(2).sqrt();
+    let sin_tab = |t: i128| -> Expr {
+        let (t, sgn) = if t >= 12 { (t - 12, -1) } else { (t, 1) };
+        let t = if t > 6 { 12 - t } else { t };
+        let v = match t {
+            0 => Expr::zero(),
+            2 => Expr::rat(1, 2),
+            3 => Expr::rat(1, 2) * s2.clone(),
+            4 => Expr::rat(1, 2) * s3.clone(),
+            6 => Expr::one(),
+            _ => unreachable!(),
+        };
+        Expr::int(sgn) * v
+    };
+    match f {
+        Func::Sin => Some(sin_tab(t)),
+        Func::Cos => Some(sin_tab((t + 6) % 24)),
+        Func::Tan => {
+            let c = sin_tab((t + 6) % 24);
+            if c.is_zero() {
+                return None;
+            }
+            Some(sin_tab(t) / c)
+        }
+        _ => None,
+    }
+}
+
+fn fun_rules(f: Func, a: &Expr) -> Option<Expr> {
+    use Func::*;
+    if let Some(n) = a.as_num() {
+        if !n.is_exact() {
+            let x = n.to_f64();
+            let v = match f {
+                Sin => x.sin(),
+                Cos => x.cos(),
+                Tan => x.tan(),
+                Asin if x.abs() <= 1.0 => x.asin(),
+                Acos if x.abs() <= 1.0 => x.acos(),
+                Atan => x.atan(),
+                Sinh => x.sinh(),
+                Cosh => x.cosh(),
+                Tanh => x.tanh(),
+                Log if x > 0.0 => x.ln(),
+                Abs => x.abs(),
+                Sign => x.signum(),
+                _ => return None,
+            };
+            return Some(Expr::float(v));
+        }
+        if n.is_zero() {
+            return match f {
+                Sin | Tan | Asin | Atan | Sinh | Tanh | Abs | Sign => Some(Expr::zero()),
+                Cos | Cosh => Some(Expr::one()),
+                Acos => Some(Expr::rat(1, 2) * Expr::pi()),
+                Log => Some(Expr::float(f64::NEG_INFINITY)),
+            };
+        }
+        match f {
+            Abs => return Some(Expr::num(n.abs())),
+            Sign => return Some(Expr::int(if n.is_negative() { -1 } else { 1 })),
+            Log if n.is_one() => return Some(Expr::zero()),
+            Acos if n.is_one() => return Some(Expr::zero()),
+            Asin if n.is_one() => return Some(Expr::rat(1, 2) * Expr::pi()),
+            Atan if n.is_one() => return Some(Expr::rat(1, 4) * Expr::pi()),
+            _ => {}
+        }
+    }
+    match (f, a.node()) {
+        (Log, Node::Const(Const::E)) => return Some(Expr::one()),
+        (Log, Node::Pow(b, e)) if matches!(b.node(), Node::Const(Const::E)) => return Some(e.clone()),
+        (Sin | Cos | Tan, Node::Const(Const::Pi)) => return trig_at(f, Num::ONE),
+        (Abs, Node::Fun(Abs, _)) => return Some(a.clone()),
+        (Abs, Node::Const(Const::Pi | Const::E)) => return Some(a.clone()),
+        (Sin | Cos | Tan, Node::Mul(v)) if v.len() == 2 && matches!(v[1].node(), Node::Const(Const::Pi)) => {
+            if let Some(k) = v[0].as_num() {
+                if let Some(r) = trig_at(f, k) {
+                    return Some(r);
+                }
+            }
+        }
+        (Tan, Node::Fun(Atan, u)) | (Sin, Node::Fun(Asin, u)) | (Cos, Node::Fun(Acos, u)) => return Some(u.clone()),
+        (Asin | Acos | Atan, _) if a.is_constant() => {
+            // exact inverse values at the angles trig_at knows: asin(1/2) = π/6
+            let (base, lo, hi) = match f {
+                Asin => (Sin, -6, 6),
+                Acos => (Cos, 0, 12),
+                _ => (Tan, -5, 5),
+            };
+            for k in lo..=hi {
+                let t = Num::rat(k, 12);
+                if trig_at(base, t).as_ref() == Some(a) {
+                    return Some(Expr::num(t) * Expr::pi());
+                }
+            }
+        }
+        _ => {}
+    }
+    // odd and even symmetry: sin(-u) = -sin(u), cos(-u) = cos(u)
+    if a.is_negative_term() {
+        let m = a.neg();
+        match f {
+            Sin | Tan | Asin | Atan | Sinh | Tanh | Sign => return Some(Expr::fun(f, m).neg()),
+            Cos | Cosh | Abs => return Some(Expr::fun(f, m)),
+            _ => {}
+        }
+    }
+    None
+}
+
+// ------------------------------------------------------------------ operators
+
+macro_rules! binop {
+    ($tr:ident, $m:ident, $body:expr) => {
+        impl std::ops::$tr for Expr {
+            type Output = Expr;
+            fn $m(self, o: Expr) -> Expr {
+                let f: fn(Expr, Expr) -> Expr = $body;
+                f(self, o)
+            }
+        }
+        impl std::ops::$tr<&Expr> for &Expr {
+            type Output = Expr;
+            fn $m(self, o: &Expr) -> Expr {
+                let f: fn(Expr, Expr) -> Expr = $body;
+                f(self.clone(), o.clone())
+            }
+        }
+        impl std::ops::$tr<&Expr> for Expr {
+            type Output = Expr;
+            fn $m(self, o: &Expr) -> Expr {
+                let f: fn(Expr, Expr) -> Expr = $body;
+                f(self, o.clone())
+            }
+        }
+        impl std::ops::$tr<Expr> for &Expr {
+            type Output = Expr;
+            fn $m(self, o: Expr) -> Expr {
+                let f: fn(Expr, Expr) -> Expr = $body;
+                f(self.clone(), o)
+            }
+        }
+    };
+}
+binop!(Add, add, |a, b| Expr::add(vec![a, b]));
+binop!(Sub, sub, |a, b| Expr::add(vec![a, b.neg()]));
+binop!(Mul, mul, |a, b| Expr::mul(vec![a, b]));
+binop!(Div, div, |a, b| Expr::mul(vec![a, b.recip()]));
+
+impl std::ops::Neg for Expr {
+    type Output = Expr;
+    fn neg(self) -> Expr {
+        Expr::neg(&self)
+    }
+}
+
+impl From<i32> for Expr {
+    fn from(n: i32) -> Expr {
+        Expr::int(n as i128)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn x() -> Expr {
+        Expr::sym("x")
+    }
+    fn y() -> Expr {
+        Expr::sym("y")
+    }
+
+    #[test]
+    fn hash_consing() {
+        let a = x() + y() * Expr::int(2);
+        let b = Expr::int(2) * y() + x();
+        assert_eq!(a, b);
+        assert!(Rc::ptr_eq(&a.0, &b.0));
+    }
+
+    #[test]
+    fn collect_terms_and_powers() {
+        assert_eq!(x() + x(), Expr::int(2) * x());
+        assert_eq!(x() - x(), Expr::zero());
+        assert_eq!(x() * x() * x(), x().powi(3));
+        assert_eq!(x().powi(2) / x(), x());
+        assert_eq!(x() / x(), Expr::one());
+        assert_eq!(Expr::int(2) * Expr::int(3) + Expr::int(1), Expr::int(7));
+        assert_eq!(x().powi(2).powi(3), x().powi(6));
+        assert_eq!((x() * y()).powi(2), x().powi(2) * y().powi(2));
+        assert_eq!(Expr::int(2) * (x() + Expr::one()) - Expr::int(2) * x(), Expr::int(2));
+    }
+
+    #[test]
+    fn numeric_powers() {
+        assert_eq!(Expr::int(8).sqrt(), Expr::int(2) * Expr::int(2).sqrt());
+        assert_eq!(Expr::int(2).sqrt() * Expr::int(2).sqrt(), Expr::int(2));
+        assert_eq!(Expr::rat(4, 9).sqrt(), Expr::rat(2, 3));
+        assert_eq!(Expr::int(-4).sqrt(), Expr::int(2) * Expr::i());
+        assert_eq!(Expr::i() * Expr::i(), Expr::int(-1));
+        assert_eq!(Expr::pow(Expr::int(-8), Expr::rat(1, 3)), Expr::int(-2));
+    }
+
+    #[test]
+    fn functions() {
+        assert_eq!(Expr::fun(Func::Sin, Expr::zero()), Expr::zero());
+        assert_eq!(Expr::fun(Func::Cos, Expr::pi()), Expr::int(-1));
+        assert_eq!(Expr::fun(Func::Sin, Expr::rat(1, 6) * Expr::pi()), Expr::rat(1, 2));
+        assert_eq!(x().log().exp(), x());
+        assert_eq!(x().exp().log(), x());
+        assert_eq!(Expr::fun(Func::Sin, x().neg()), Expr::fun(Func::Sin, x()).neg());
+        assert_eq!(Expr::fun(Func::Cos, x().neg()), Expr::fun(Func::Cos, x()));
+        assert_eq!(x().exp() * x().neg().exp(), Expr::one());
+    }
+
+    #[test]
+    fn from_float() {
+        assert_eq!(Expr::from_f64(0.5), Expr::rat(1, 2));
+        assert_eq!(Expr::from_f64(std::f64::consts::PI / 2.0), Expr::rat(1, 2) * Expr::pi());
+        assert!(Expr::from_f64(1.234567891234).as_num().is_some());
+    }
+}

@@ -1,0 +1,980 @@
+//! Symbolic math in the language: the `sym` value type (a matrix of `numera-sym`
+//! expressions), its arithmetic and display, and the builtins `syms`, `sym`, `diff`, `int`,
+//! `solve`, `simplify`, `factor`, `subs`, `taylor`, `jacobian`, `matlabFunction`, ….
+//!
+//! The engine itself lives in the `numera-sym` crate; this module only converts between
+//! Numera values and expressions.
+
+use crate::ast::{self, BinOp};
+use crate::error::{Error, Result};
+use crate::interp::Interpreter;
+use crate::matrix::Matrix;
+use crate::value::{Function, Value};
+use numera_sym::{self as cas, calculus, eval, Expr, Func, Node, SymMatrix};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+// ------------------------------------------------------------------ value helpers
+
+pub fn sym_val(m: SymMatrix) -> Value {
+    Value::Sym(Rc::new(m))
+}
+fn scalar_val(e: Expr) -> Value {
+    sym_val(SymMatrix::scalar(e))
+}
+fn one(v: Value) -> Result<Vec<Value>> {
+    Ok(vec![v])
+}
+fn arg(a: &[Value], i: usize) -> Result<&Value> {
+    a.get(i).ok_or_else(|| Error::msg(format!("missing argument {}", i + 1)))
+}
+fn opt_flag(a: &[Value], name: &str) -> bool {
+    a.iter().any(|v| matches!(v, Value::Str(s) if s.eq_ignore_ascii_case(name)))
+}
+fn err(e: String) -> Error {
+    Error::msg(e)
+}
+
+/// Convert a value to a symbolic matrix (numbers become exact where they have a short
+/// rational form; strings are parsed as expressions).
+pub fn to_sym(v: &Value) -> Result<SymMatrix> {
+    match v {
+        Value::Sym(m) => Ok((**m).clone()),
+        Value::Num(m) | Value::Bool(m) => Ok(SymMatrix::new(m.rows, m.cols, m.data.iter().map(|&x| Expr::from_f64(x)).collect())),
+        Value::Str(s) => str2sym(s),
+        Value::Func(_) => Err(Error::msg("cannot turn a function handle into a symbolic expression")
+            .hint("call it with symbolic arguments instead: syms x; f(x)")),
+        Value::Sys(_) => Err(Error::msg("use sym(G) to turn a transfer function into an expression")),
+        Value::Table(_) => Err(Error::msg("cannot turn a table into a symbolic expression").hint("take a column first, e.g. T.x")),
+    }
+}
+
+fn sym_arg(a: &[Value], i: usize) -> Result<SymMatrix> {
+    to_sym(arg(a, i)?)
+}
+
+fn expr_arg(a: &[Value], i: usize) -> Result<Expr> {
+    let m = sym_arg(a, i)?;
+    if !m.is_scalar() {
+        return Err(Error::msg(format!("argument {} must be a single expression, not a {}×{} matrix", i + 1, m.rows, m.cols)));
+    }
+    Ok(m.data[0].clone())
+}
+
+fn var_of(v: &Value, i: usize) -> Result<Expr> {
+    let m = to_sym(v)?;
+    match m.data.as_slice() {
+        [e] if e.as_sym().is_some() => Ok(e.clone()),
+        _ => Err(Error::msg(format!("argument {} must be a symbolic variable", i + 1)).hint("make one with syms x or x = sym(\"x\")")),
+    }
+}
+
+fn vars_of(v: &Value, i: usize) -> Result<Vec<Expr>> {
+    let m = to_sym(v)?;
+    if m.data.iter().all(|e| e.as_sym().is_some()) && !m.data.is_empty() {
+        Ok(m.data)
+    } else {
+        Err(Error::msg(format!("argument {} must be a vector of symbolic variables", i + 1)).hint("e.g. [x y]"))
+    }
+}
+
+/// All symbols of a symbolic matrix, sorted by name.
+fn symbols_of(m: &SymMatrix) -> Vec<Expr> {
+    let mut out: Vec<Expr> = Vec::new();
+    for e in &m.data {
+        for s in e.symbols() {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The default variable, as in MATLAB's `symvar(f, 1)`: `x` if present, otherwise the
+/// one-letter name closest to `x`, otherwise the first symbol.
+fn default_var(m: &SymMatrix) -> Result<Expr> {
+    let syms = symbols_of(m);
+    let score = |e: &Expr| -> (u32, bool) {
+        let s = e.as_sym().unwrap_or("");
+        let c = s.chars().next().unwrap_or('~');
+        let one = s.chars().count() == 1 && c.is_ascii_lowercase();
+        if !one {
+            return (100, true);
+        }
+        let d = (c as i32 - 'x' as i32).unsigned_abs();
+        (d, c < 'x')
+    };
+    syms.iter()
+        .min_by_key(|e| score(e))
+        .cloned()
+        .ok_or_else(|| Error::msg("the expression has no symbolic variables").hint("name the variable explicitly"))
+}
+
+fn map_exprs(m: &SymMatrix, f: impl Fn(&Expr) -> Result<Expr>) -> Result<SymMatrix> {
+    Ok(SymMatrix::new(m.rows, m.cols, m.data.iter().map(f).collect::<Result<Vec<_>>>()?))
+}
+
+// ------------------------------------------------------------------ display
+
+pub fn display(m: &SymMatrix, name: &str) -> String {
+    if m.is_scalar() {
+        return format!("{name} = {}\n", m.data[0]);
+    }
+    if m.numel() == 0 {
+        return format!("{name} = [](0×0 sym)\n");
+    }
+    format!("{name} =\n\n{}\n", format_sym_matrix(m))
+}
+
+pub fn format_sym_matrix(m: &SymMatrix) -> String {
+    let cells: Vec<String> = m.data.iter().map(|e| e.to_string()).collect();
+    let mut widths = vec![0; m.cols];
+    for c in 0..m.cols {
+        for r in 0..m.rows {
+            widths[c] = widths[c].max(cells[c * m.rows + r].chars().count());
+        }
+    }
+    let mut out = String::new();
+    for r in 0..m.rows {
+        let row: Vec<String> =
+            (0..m.cols).map(|c| format!("{:>w$}", cells[c * m.rows + r], w = widths[c])).collect();
+        out += &format!("  [{}]\n", row.join(", "));
+    }
+    out
+}
+
+pub fn latex(m: &SymMatrix) -> String {
+    if m.is_scalar() {
+        return m.data[0].latex();
+    }
+    let rows: Vec<String> =
+        (0..m.rows).map(|r| (0..m.cols).map(|c| m.get(r, c).latex()).collect::<Vec<_>>().join(" & ")).collect();
+    format!("\\begin{{bmatrix}} {} \\end{{bmatrix}}", rows.join(" \\\\ "))
+}
+
+/// Numeric values, if every element is a real constant.
+pub fn to_matrix(m: &SymMatrix) -> Result<Matrix> {
+    let mut data = Vec::with_capacity(m.numel());
+    for e in &m.data {
+        match eval::eval_const(e) {
+            Ok(z) if z.im.abs() <= 1e-12 * z.re.abs().max(1.0) => data.push(z.re),
+            Ok(_) => {
+                return Err(Error::msg(format!("{e} is complex, and complex numbers are not a value type yet"))
+                    .hint("take real and imaginary parts symbolically, or keep the result symbolic"))
+            }
+            Err(s) => {
+                return Err(Error::msg(format!("cannot use a symbolic expression as a number: it still contains {s}"))
+                    .hint("substitute values with subs(f, x, 2), or make a function with matlabFunction(f)"))
+            }
+        }
+    }
+    Ok(Matrix::new(m.rows, m.cols, data))
+}
+
+/// Truth value of a symbolic condition: equations hold when both sides simplify to the
+/// same thing; numbers are true when non-zero.
+pub fn is_true(m: &SymMatrix) -> bool {
+    !m.data.is_empty()
+        && m.data.iter().all(|e| match e.node() {
+            Node::Eq(a, b) => cas::algebra::is_zero(&(a - b)),
+            _ => eval::eval_const(e).map(|z| z.re != 0.0 || z.im != 0.0).unwrap_or(false),
+        })
+}
+
+// ------------------------------------------------------------------ operators
+
+/// Arithmetic when one side is symbolic; `None` lets the numeric code handle it.
+pub fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
+    if !matches!(a, Value::Sym(_)) && !matches!(b, Value::Sym(_)) {
+        return None;
+    }
+    Some(binary_sym(op, a, b))
+}
+
+fn binary_sym(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
+    if matches!(a, Value::Sys(_)) || matches!(b, Value::Sys(_)) {
+        return Err(Error::msg("cannot combine a symbolic expression with a system").hint("convert with tf(f) or sym(G) first"));
+    }
+    if matches!(a, Value::Str(_)) || matches!(b, Value::Str(_)) {
+        return Err(Error::msg("cannot combine a symbolic expression with a string").hint("parse the string with str2sym(\"...\")"));
+    }
+    let x = to_sym(a)?;
+    let y = to_sym(b)?;
+    let r = match op {
+        BinOp::Add => x.zip(&y, |p, q| p + q),
+        BinOp::Sub => x.zip(&y, |p, q| p - q),
+        BinOp::ElMul => x.zip(&y, |p, q| p * q),
+        BinOp::ElDiv => x.zip(&y, |p, q| p / q),
+        BinOp::ElLDiv => x.zip(&y, |p, q| q / p),
+        BinOp::ElPow => x.zip(&y, |p, q| Expr::pow(p.clone(), q.clone())),
+        BinOp::MatMul => x.matmul(&y),
+        BinOp::MatDiv if y.is_scalar() => x.zip(&y, |p, q| p / q),
+        BinOp::MatDiv => y.transpose().solve(&x.transpose()).map(|m| m.transpose()),
+        BinOp::MatLDiv if x.is_scalar() => x.zip(&y, |p, q| q / p),
+        BinOp::MatLDiv => x.solve(&y),
+        BinOp::MatPow => mat_pow(&x, &y),
+        BinOp::Eq => x.zip(&y, |p, q| Expr::equation(p.clone(), q.clone())),
+        BinOp::Ne => {
+            return Ok(Value::boolean(!is_true(&x.zip(&y, |p, q| Expr::equation(p.clone(), q.clone())).map_err(err)?)))
+        }
+        _ => {
+            return Err(Error::msg("this operator does not work on symbolic expressions")
+                .hint("symbolic values support + - * / ^ (and their element-wise forms) and == for equations"))
+        }
+    };
+    r.map(sym_val).map_err(err)
+}
+
+fn mat_pow(x: &SymMatrix, y: &SymMatrix) -> std::result::Result<SymMatrix, String> {
+    if x.is_scalar() && y.is_scalar() {
+        return Ok(SymMatrix::scalar(Expr::pow(x.data[0].clone(), y.data[0].clone())));
+    }
+    let k = y.data.first().and_then(|e| e.as_integer_small()).filter(|_| y.is_scalar());
+    let Some(k) = k else { return Err("`^` needs a square matrix and a whole-number exponent; use .^ for element-wise powers".into()) };
+    if x.rows != x.cols {
+        return Err("`^` needs a square matrix".into());
+    }
+    let base = if k < 0 { x.inv()? } else { x.clone() };
+    let mut out = SymMatrix::identity(x.rows);
+    for _ in 0..k.unsigned_abs() {
+        out = out.matmul(&base)?;
+    }
+    Ok(out.map(cas::expand))
+}
+
+pub fn negate(m: &SymMatrix) -> Value {
+    sym_val(m.map(|e| e.neg()))
+}
+
+pub fn transpose(m: &SymMatrix) -> Value {
+    sym_val(m.transpose())
+}
+
+/// `[a, b; c, d]` with at least one symbolic element.
+pub fn concat(rows: &[Vec<Value>]) -> Result<Value> {
+    let mut row_mats = Vec::new();
+    for row in rows {
+        let parts: Vec<SymMatrix> = row.iter().map(to_sym).collect::<Result<Vec<_>>>()?.into_iter().filter(|m| m.numel() > 0).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let r = parts[0].rows;
+        if parts.iter().any(|p| p.rows != r) {
+            return Err(Error::msg("Horizontal concatenation: row counts differ"));
+        }
+        let mut data = Vec::new();
+        let mut cols = 0;
+        for p in &parts {
+            data.extend(p.data.iter().cloned());
+            cols += p.cols;
+        }
+        row_mats.push(SymMatrix::new(r, cols, data));
+    }
+    if row_mats.is_empty() {
+        return Ok(sym_val(SymMatrix::zeros(0, 0)));
+    }
+    let c = row_mats[0].cols;
+    if row_mats.iter().any(|m| m.cols != c) {
+        return Err(Error::msg("Vertical concatenation: column counts differ").hint("each row of a matrix must have the same number of elements"));
+    }
+    let rows: usize = row_mats.iter().map(|m| m.rows).sum();
+    let mut out = SymMatrix::zeros(rows, c);
+    let mut r0 = 0;
+    for m in &row_mats {
+        for r in 0..m.rows {
+            for col in 0..c {
+                out.set(r0 + r, col, m.get(r, col).clone());
+            }
+        }
+        r0 += m.rows;
+    }
+    Ok(sym_val(out))
+}
+
+/// Linear indices `1..n` in the shape of `m`, used to reuse numeric indexing for symbolic
+/// matrices.
+pub fn index_matrix(rows: usize, cols: usize) -> Matrix {
+    Matrix::new(rows, cols, (1..=rows * cols).map(|i| i as f64).collect())
+}
+
+/// Pick elements of `m` by the 1-based linear indices in `idx`.
+pub fn pick(m: &SymMatrix, idx: &Matrix) -> Value {
+    sym_val(SymMatrix::new(idx.rows, idx.cols, idx.data.iter().map(|&i| m.data[i as usize - 1].clone()).collect()))
+}
+
+/// Rebuild a matrix after an indexed assignment done on index placeholders: positive
+/// values are old elements, negative ones elements of `rhs`, zeros padding.
+pub fn rebuild(old: Option<&SymMatrix>, rhs: &SymMatrix, idx: &Matrix) -> Value {
+    let data = idx
+        .data
+        .iter()
+        .map(|&v| {
+            if v > 0.0 {
+                old.map(|m| m.data[v as usize - 1].clone()).unwrap_or_else(Expr::zero)
+            } else if v < 0.0 {
+                rhs.data[(-v) as usize - 1].clone()
+            } else {
+                Expr::zero()
+            }
+        })
+        .collect();
+    sym_val(SymMatrix::new(idx.rows, idx.cols, data))
+}
+
+// ------------------------------------------------------------------ parsing strings
+
+/// Parse a string such as `"x^2 + sin(y)"` into a symbolic expression (or matrix).
+pub fn str2sym(s: &str) -> Result<SymMatrix> {
+    let stmts = crate::parser::parse(s).map_err(|e| Error::msg(format!("cannot parse \"{s}\" as an expression: {}", e.message)))?;
+    match stmts.as_slice() {
+        [st] => match &st.kind {
+            ast::StmtKind::Expr(e) => ast_to_sym(e),
+            _ => Err(Error::msg(format!("\"{s}\" is not an expression")).hint("for equations use ==, e.g. \"x^2 == 2\"")),
+        },
+        _ => Err(Error::msg(format!("\"{s}\" is not a single expression"))),
+    }
+}
+
+fn ast_to_sym(e: &ast::Expr) -> Result<SymMatrix> {
+    let sc = SymMatrix::scalar;
+    Ok(match e {
+        ast::Expr::Num(v) => sc(Expr::from_f64(*v)),
+        ast::Expr::Ident(n) => sc(match n.as_str() {
+            "pi" => Expr::pi(),
+            "Inf" | "inf" => Expr::float(f64::INFINITY),
+            _ => Expr::sym(n),
+        }),
+        ast::Expr::Binary(op, a, b) => {
+            let (a, b) = (Value::Sym(Rc::new(ast_to_sym(a)?)), Value::Sym(Rc::new(ast_to_sym(b)?)));
+            match binary_sym(*op, &a, &b)? {
+                Value::Sym(m) => (*m).clone(),
+                _ => return Err(Error::msg("unsupported operator in a symbolic expression")),
+            }
+        }
+        ast::Expr::Unary(ast::UnOp::Neg, a) => ast_to_sym(a)?.map(|e| e.neg()),
+        ast::Expr::Unary(ast::UnOp::Plus, a) => ast_to_sym(a)?,
+        ast::Expr::Transpose(a) => ast_to_sym(a)?.transpose(),
+        ast::Expr::Call(f, args) => {
+            let ast::Expr::Ident(name) = &**f else { return Err(Error::msg("unsupported call in a symbolic expression")) };
+            if args.len() != 1 {
+                return Err(Error::msg(format!("{name} with {} arguments is not supported in a symbolic expression", args.len())));
+            }
+            let a = ast_to_sym(&args[0])?;
+            map_exprs(&a, |u| apply_fun(name, u).ok_or_else(|| Error::msg(format!("unknown function `{name}` in a symbolic expression"))))?
+        }
+        ast::Expr::Matrix(rows) => {
+            let vals: Vec<Vec<Value>> =
+                rows.iter().map(|r| r.iter().map(|e| ast_to_sym(e).map(sym_val)).collect::<Result<Vec<_>>>()).collect::<Result<_>>()?;
+            match concat(&vals)? {
+                Value::Sym(m) => (*m).clone(),
+                _ => unreachable!(),
+            }
+        }
+        _ => return Err(Error::msg("unsupported syntax in a symbolic expression")),
+    })
+}
+
+/// Elementary function by name applied to an expression.
+fn apply_fun(name: &str, u: &Expr) -> Option<Expr> {
+    Some(match name {
+        "exp" => u.exp(),
+        "sqrt" => u.sqrt(),
+        "log10" => u.log() / Expr::int(10).log(),
+        "log2" => u.log() / Expr::int(2).log(),
+        _ => Expr::fun(Func::from_name(name)?, u.clone()),
+    })
+}
+
+// ------------------------------------------------------------------ to numeric functions
+
+/// Translate an expression to Numera syntax with element-wise operators, so the function
+/// works on arrays.
+fn sym_to_ast(e: &Expr) -> Result<ast::Expr> {
+    use ast::Expr as A;
+    let bin = |op, a, b| A::Binary(op, Box::new(a), Box::new(b));
+    let call = |f: &str, a: A| A::Call(Box::new(A::Ident(f.to_string())), vec![a]);
+    Ok(match e.node() {
+        Node::Num(n) => {
+            let v = n.to_f64();
+            if v < 0.0 {
+                A::Unary(ast::UnOp::Neg, Box::new(A::Num(-v)))
+            } else {
+                A::Num(v)
+            }
+        }
+        Node::Sym(s) => A::Ident(s.to_string()),
+        Node::Const(numera_sym::Const::Pi) => A::Ident("pi".into()),
+        Node::Const(numera_sym::Const::E) => A::Num(std::f64::consts::E),
+        Node::Const(numera_sym::Const::I) => {
+            return Err(Error::msg("the expression contains the imaginary unit i, and complex numbers are not a value type yet"))
+        }
+        Node::Add(v) => {
+            let mut acc = sym_to_ast(&v[0])?;
+            for t in &v[1..] {
+                acc = if t.is_negative_term() { bin(BinOp::Sub, acc, sym_to_ast(&t.neg())?) } else { bin(BinOp::Add, acc, sym_to_ast(t)?) };
+            }
+            acc
+        }
+        Node::Mul(v) => {
+            let mut num = Vec::new();
+            let mut den = Vec::new();
+            for f in v {
+                match f.node() {
+                    Node::Pow(b, x) if x.is_negative_term() && !matches!(b.node(), Node::Const(numera_sym::Const::E)) => {
+                        den.push(Expr::pow(b.clone(), x.neg()))
+                    }
+                    _ => num.push(f.clone()),
+                }
+            }
+            let mut acc = if num.is_empty() { A::Num(1.0) } else { sym_to_ast(&num[0])? };
+            for f in num.iter().skip(1) {
+                acc = bin(BinOp::ElMul, acc, sym_to_ast(f)?);
+            }
+            for f in &den {
+                acc = bin(BinOp::ElDiv, acc, sym_to_ast(f)?);
+            }
+            acc
+        }
+        Node::Pow(b, x) => {
+            if matches!(b.node(), Node::Const(numera_sym::Const::E)) {
+                call("exp", sym_to_ast(x)?)
+            } else if *x == Expr::rat(1, 2) {
+                call("sqrt", sym_to_ast(b)?)
+            } else if x.is_negative_term() {
+                bin(BinOp::ElDiv, A::Num(1.0), sym_to_ast(&Expr::pow(b.clone(), x.neg()))?)
+            } else {
+                bin(BinOp::ElPow, sym_to_ast(b)?, sym_to_ast(x)?)
+            }
+        }
+        Node::Fun(f, a) => call(f.name(), sym_to_ast(a)?),
+        Node::Eq(a, b) => bin(BinOp::Sub, sym_to_ast(a)?, sym_to_ast(b)?),
+    })
+}
+
+fn sym_matrix_to_ast(m: &SymMatrix) -> Result<ast::Expr> {
+    if m.is_scalar() {
+        return sym_to_ast(&m.data[0]);
+    }
+    let rows = (0..m.rows).map(|r| (0..m.cols).map(|c| sym_to_ast(m.get(r, c))).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?;
+    Ok(ast::Expr::Matrix(rows))
+}
+
+// ------------------------------------------------------------------ transfer functions
+
+fn poly_coeffs_desc(e: &Expr, s: &Expr) -> Result<Vec<f64>> {
+    let c = cas::coeffs(e, s).ok_or_else(|| Error::msg(format!("{e} is not a polynomial in {s}")))?;
+    c.iter()
+        .rev()
+        .map(|k| {
+            let z = eval::eval_const(k).map_err(|v| Error::msg(format!("the coefficient {k} still contains {v}")).hint("substitute numbers for the parameters with subs first"))?;
+            Ok(z.re)
+        })
+        .collect()
+}
+
+fn sym_to_tf(it: &mut Interpreter, e: &Expr, rest: &[Value]) -> Result<Vec<Value>> {
+    let syms = e.symbols();
+    let s = match syms.as_slice() {
+        [] => Expr::sym("s"),
+        [v] => v.clone(),
+        _ => {
+            return Err(Error::msg(format!("tf needs an expression in one variable, but this one has {}", syms.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")))
+                .hint("substitute numbers for the parameters with subs first"))
+        }
+    };
+    let (n, d) = cas::algebra::cancel_parts(e);
+    let mut args = vec![Value::Num(Matrix::row_vec(poly_coeffs_desc(&n, &s)?)), Value::Num(Matrix::row_vec(poly_coeffs_desc(&d, &s)?))];
+    args.extend(rest.iter().cloned());
+    it.call_named("tf", args, 1)
+}
+
+fn tf_to_sym(it: &mut Interpreter, g: &Value) -> Result<Expr> {
+    let ts = match g {
+        Value::Sys(s) => s.ts,
+        _ => 0.0,
+    };
+    let r = it.call_named("tfdata", vec![g.clone()], 2)?;
+    let var = Expr::sym(if ts > 0.0 { "z" } else { "s" });
+    let poly = |v: &Value| -> Result<Expr> {
+        let m = v.to_matrix()?;
+        let n = m.data.len();
+        Ok(Expr::add(m.data.iter().enumerate().map(|(i, &c)| Expr::from_f64(c) * var.powi((n - 1 - i) as i128)).collect()))
+    };
+    let (n, d) = (poly(&r[0])?, poly(&r[1])?);
+    Ok(cas::cancel(&(n / d)))
+}
+
+// ------------------------------------------------------------------ overloads
+
+const ELEMENTWISE: &[&str] =
+    &["sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "log", "log10", "log2", "sqrt", "abs", "sign"];
+
+/// Symbolic versions of numeric builtins, used when an argument is symbolic.
+pub fn overload(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Option<Result<Vec<Value>>> {
+    if !a.iter().any(|v| matches!(v, Value::Sym(_))) {
+        return None;
+    }
+    if ELEMENTWISE.contains(&name) {
+        return Some((|| {
+            if a.len() != 1 {
+                return Err(Error::msg(format!("{name} takes one argument")));
+            }
+            let m = sym_arg(a, 0)?;
+            one(sym_val(map_exprs(&m, |u| Ok(apply_fun(name, u).unwrap()))?))
+        })());
+    }
+    let r = match name {
+        "diff" => sym_diff(a),
+        "disp" => (|| {
+            let m = sym_arg(a, 0)?;
+            let s = if m.is_scalar() { format!("{}\n", m.data[0]) } else { format_sym_matrix(&m) };
+            it.print(&s);
+            Ok(vec![])
+        })(),
+        "latex" => (|| one(Value::Str(latex(&sym_arg(a, 0)?))))(),
+        "show" => (|| {
+            let src = match a {
+                [v] => latex(&to_sym(v)?),
+                [n, v] => format!("{} = {}", n.as_str()?, latex(&to_sym(v)?)),
+                _ => return Err(Error::msg("use show(f) or show('name', f)")),
+            };
+            it.figures.push(crate::plot::Figure { math: Some(src), ..Default::default() });
+            Ok(vec![])
+        })(),
+        "det" => (|| one(scalar_val(sym_arg(a, 0)?.det().map_err(err)?)))(),
+        "inv" => (|| one(sym_val(sym_arg(a, 0)?.inv().map_err(err)?)))(),
+        "transpose" => (|| one(transpose(&sym_arg(a, 0)?)))(),
+        "trace" => (|| {
+            let m = sym_arg(a, 0)?;
+            one(scalar_val(Expr::add((0..m.rows.min(m.cols)).map(|i| m.get(i, i).clone()).collect())))
+        })(),
+        "sum" | "prod" => (|| {
+            let m = sym_arg(a, 0)?;
+            let fold = |v: Vec<Expr>| if name == "sum" { Expr::add(v) } else { Expr::mul(v) };
+            if m.rows == 1 || m.cols == 1 {
+                return one(scalar_val(fold(m.data.clone())));
+            }
+            let cols = (0..m.cols).map(|c| fold((0..m.rows).map(|r| m.get(r, c).clone()).collect())).collect();
+            one(sym_val(SymMatrix::new(1, m.cols, cols)))
+        })(),
+        "isequal" => (|| {
+            let (x, y) = (sym_arg(a, 0)?, sym_arg(a, 1)?);
+            let same = (x.rows, x.cols) == (y.rows, y.cols) && x.data.iter().zip(&y.data).all(|(p, q)| cas::algebra::is_zero(&(p - q)));
+            one(Value::boolean(same))
+        })(),
+        "horzcat" => concat(&[a.to_vec()]).map(|v| vec![v]),
+        "vertcat" => concat(&a.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>()).map(|v| vec![v]),
+        "tf" => (|| {
+            let e = expr_arg(a, 0)?;
+            sym_to_tf(it, &e, &a[1..])
+        })(),
+        "num2str" | "char" | "string" => (|| {
+            let m = sym_arg(a, 0)?;
+            one(Value::Str(if m.is_scalar() { m.data[0].to_string() } else { format_sym_matrix(&m).trim_end().to_string() }))
+        })(),
+        _ => return None,
+    };
+    let _ = nargout;
+    Some(r)
+}
+
+fn sym_diff(a: &[Value]) -> Result<Vec<Value>> {
+    let f = sym_arg(a, 0)?;
+    let mut vars: Vec<Expr> = Vec::new();
+    let mut n = 1usize;
+    for (i, v) in a.iter().enumerate().skip(1) {
+        match v {
+            Value::Num(m) if m.is_scalar() => {
+                let k = m.data[0];
+                if k < 0.0 || k.fract() != 0.0 {
+                    return Err(Error::msg("the derivative order must be a non-negative whole number"));
+                }
+                n = k as usize;
+            }
+            _ => vars.push(var_of(v, i)?),
+        }
+    }
+    if vars.is_empty() {
+        vars.push(default_var(&f)?);
+    }
+    let mut out = f;
+    if vars.len() == 1 {
+        for _ in 0..n {
+            out = out.map(|e| cas::diff(e, &vars[0]));
+        }
+    } else {
+        for v in &vars {
+            out = out.map(|e| cas::diff(e, v));
+        }
+    }
+    one(sym_val(out))
+}
+
+// ------------------------------------------------------------------ builtins
+
+fn taylor_args(a: &[Value], f: &SymMatrix) -> Result<(Expr, Expr, usize)> {
+    let mut x = None;
+    let mut at = Expr::zero();
+    let mut order = 6usize;
+    let mut i = 1;
+    let mut positional = 0;
+    while i < a.len() {
+        if let Value::Str(s) = &a[i] {
+            let v = a.get(i + 1).ok_or_else(|| Error::msg(format!("missing value after '{s}'")))?;
+            match s.to_lowercase().as_str() {
+                "order" => order = v.as_scalar()? as usize,
+                "expansionpoint" => at = expr_from(v)?,
+                _ => return Err(Error::msg(format!("unknown option '{s}'")).hint("use 'Order' or 'ExpansionPoint'")),
+            }
+            i += 2;
+            continue;
+        }
+        match positional {
+            0 => x = Some(var_of(&a[i], i)?),
+            1 => at = expr_from(&a[i])?,
+            2 => order = a[i].as_scalar()? as usize,
+            _ => return Err(Error::msg("too many arguments")),
+        }
+        positional += 1;
+        i += 1;
+    }
+    let x = match x {
+        Some(x) => x,
+        None => default_var(f)?,
+    };
+    Ok((x, at, order))
+}
+
+fn expr_from(v: &Value) -> Result<Expr> {
+    let m = to_sym(v)?;
+    if !m.is_scalar() {
+        return Err(Error::msg("expected a single value"));
+    }
+    Ok(m.data[0].clone())
+}
+
+fn int_builtin(a: &[Value]) -> Result<Vec<Value>> {
+    let f = sym_arg(a, 0)?;
+    let (x, bounds) = match a.len() {
+        1 => (default_var(&f)?, None),
+        2 => (var_of(&a[1], 1)?, None),
+        3 => (default_var(&f)?, Some((expr_from(&a[1])?, expr_from(&a[2])?))),
+        _ => (var_of(&a[1], 1)?, Some((expr_from(&a[2])?, expr_from(&a[3])?))),
+    };
+    let out = map_exprs(&f, |e| {
+        let r = match &bounds {
+            None => cas::integrate(e, &x).map(|r| cas::simplify(&r)),
+            Some((lo, hi)) => calculus::integrate_definite(e, &x, lo, hi),
+        };
+        r.ok_or_else(|| {
+            Error::msg(format!("could not find a closed-form integral of {e} with respect to {x}"))
+                .hint("for a number, make a function with matlabFunction(f) and integrate it with trapz")
+        })
+    })?;
+    one(sym_val(out))
+}
+
+fn solve_builtin(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
+    let eqs = sym_arg(a, 0)?;
+    let vars = match a.get(1) {
+        Some(v) => vars_of(v, 1)?,
+        None => {
+            if eqs.numel() == 1 {
+                vec![default_var(&eqs)?]
+            } else {
+                symbols_of(&eqs)
+            }
+        }
+    };
+    if eqs.numel() == 1 && vars.len() == 1 {
+        let s = cas::solve(&eqs.data[0], &vars[0]).map_err(Error::msg)?;
+        let n = s.len();
+        return one(sym_val(SymMatrix::new(n, 1, s)));
+    }
+    let s = cas::solve_linear_system(&eqs.data, &vars).map_err(|e| {
+        Error::msg(e).hint("solve handles one equation in one unknown, or linear systems such as solve([x + y == 3, x - y == 1], [x y])")
+    })?;
+    if nargout > 1 {
+        return Ok(s.into_iter().map(scalar_val).collect());
+    }
+    let n = s.len();
+    one(sym_val(SymMatrix::new(n, 1, s)))
+}
+
+fn subs_builtin(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
+    let f = sym_arg(a, 0)?;
+    if a.len() == 1 {
+        // substitute workspace values
+        let mut pairs = Vec::new();
+        for s in symbols_of(&f) {
+            if let Some(v) = it.get_var(s.as_sym().unwrap()) {
+                let m = to_sym(v)?;
+                if m.is_scalar() && m.data[0] != s {
+                    pairs.push((s, m.data[0].clone()));
+                }
+            }
+        }
+        return one(sym_val(f.map(|e| cas::subs_many(e, &pairs))));
+    }
+    let (old, new) = if a.len() == 2 { (SymMatrix::scalar(default_var(&f)?), sym_arg(a, 1)?) } else { (sym_arg(a, 1)?, sym_arg(a, 2)?) };
+    if old.numel() == 1 && new.numel() > 1 && f.is_scalar() {
+        // evaluate at each value
+        let e = &f.data[0];
+        return one(sym_val(new.map(|v| cas::subs(e, &old.data[0], v))));
+    }
+    if old.numel() != new.numel() {
+        return Err(Error::msg(format!("subs: {} old values but {} new ones", old.numel(), new.numel())));
+    }
+    let pairs: Vec<(Expr, Expr)> = old.data.iter().cloned().zip(new.data.iter().cloned()).collect();
+    one(sym_val(f.map(|e| cas::subs_many(e, &pairs))))
+}
+
+fn coeffs_builtin(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
+    let f = expr_arg(a, 0)?;
+    let all = opt_flag(a, "all");
+    let x = match a.get(1) {
+        Some(Value::Str(_)) | None => default_var(&SymMatrix::scalar(f.clone()))?,
+        Some(v) => var_of(v, 1)?,
+    };
+    let c = cas::coeffs(&f, &x).ok_or_else(|| Error::msg(format!("{f} is not a polynomial in {x}")))?;
+    if all {
+        let v: Vec<Expr> = c.into_iter().rev().collect();
+        let n = v.len();
+        return one(sym_val(SymMatrix::new(1, n, v)));
+    }
+    let (cs, ts): (Vec<Expr>, Vec<Expr>) = c.iter().enumerate().filter(|(_, k)| !k.is_zero()).map(|(i, k)| (k.clone(), x.powi(i as i128))).unzip();
+    let n = cs.len();
+    let mut out = vec![sym_val(SymMatrix::new(1, n, cs))];
+    if nargout > 1 {
+        out.push(sym_val(SymMatrix::new(1, n, ts)));
+    }
+    Ok(out)
+}
+
+fn matlab_function(a: &[Value]) -> Result<Vec<Value>> {
+    let f = sym_arg(a, 0)?;
+    let mut vars = symbols_of(&f);
+    let mut i = 1;
+    while i < a.len() {
+        match &a[i] {
+            Value::Str(s) if s.eq_ignore_ascii_case("vars") => {
+                vars = vars_of(arg(a, i + 1)?, i + 1)?;
+                i += 2;
+            }
+            v => {
+                vars = vars_of(v, i)?;
+                i += 1;
+            }
+        }
+    }
+    let body = sym_matrix_to_ast(&f)?;
+    let params = vars.iter().map(|v| v.as_sym().unwrap().to_string()).collect();
+    one(Value::Func(Rc::new(Function::Anon { params, body: Rc::new(body), captured: HashMap::new() })))
+}
+
+fn sym_builtin(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
+    let v = arg(a, 0)?;
+    match v {
+        Value::Str(s) => {
+            let is_name = s.chars().next().is_some_and(|c| c.is_alphabetic()) && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+            if let Some(Value::Num(dims)) = a.get(1) {
+                // sym("a", [2 2]) → matrix of symbols a1_1 …
+                if !is_name {
+                    return Err(Error::msg("the first argument must be a name for the matrix elements"));
+                }
+                let (r, c) = match dims.data.as_slice() {
+                    [n] => (*n as usize, 1),
+                    [r, c] => (*r as usize, *c as usize),
+                    _ => return Err(Error::msg("give the size as n or [rows cols]")),
+                };
+                let mut m = SymMatrix::zeros(r, c);
+                for i in 0..r {
+                    for j in 0..c {
+                        let name = if c == 1 { format!("{s}{}", i + 1) } else if r == 1 { format!("{s}{}", j + 1) } else { format!("{s}{}_{}", i + 1, j + 1) };
+                        m.set(i, j, Expr::sym(&name));
+                    }
+                }
+                return one(sym_val(m));
+            }
+            if is_name {
+                return one(scalar_val(match s.as_str() {
+                    "pi" => Expr::pi(),
+                    _ => Expr::sym(s),
+                }));
+            }
+            one(sym_val(str2sym(s)?))
+        }
+        Value::Sys(_) => one(scalar_val(tf_to_sym(it, v)?)),
+        _ => one(sym_val(to_sym(v)?)),
+    }
+}
+
+fn simple(name: &'static str, f: fn(&Expr) -> Expr) -> impl Fn(&mut Interpreter, Vec<Value>, usize) -> Result<Vec<Value>> {
+    move |_, a, _| {
+        let m = sym_arg(&a, 0).map_err(|e| Error { message: format!("{name}: {}", e.message), ..e })?;
+        one(sym_val(m.map(f)))
+    }
+}
+
+pub fn register(it: &mut Interpreter) {
+    it.register(
+        "syms",
+        "syms x y z — create symbolic variables (in a script: syms x y). Then arithmetic builds expressions:\n  syms x; f = x^2 + sin(x); diff(f, x)",
+        |it, a, _| {
+            if a.is_empty() {
+                return Err(Error::msg("syms needs variable names").hint("e.g. syms x y"));
+            }
+            for v in &a {
+                let s = v.as_str().map_err(|_| Error::msg("syms takes variable names").hint("write syms x y, or x = sym(\"x\")"))?;
+                if ["real", "positive", "integer", "rational", "complex", "clear"].contains(&s) {
+                    continue; // assumptions are accepted but not used yet
+                }
+                if !(s.chars().next().is_some_and(|c| c.is_alphabetic()) && s.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+                    return Err(Error::msg(format!("`{s}` is not a valid variable name")));
+                }
+                it.set_var(s, scalar_val(Expr::sym(s)));
+            }
+            Ok(vec![])
+        },
+    );
+    it.register(
+        "sym",
+        "sym(\"x\") — a symbolic variable; sym(\"x^2 + 1\") — parse an expression; sym(0.1) — exact number 1/10;\n  sym(\"a\", [2 2]) — matrix of symbols a1_1 …; sym(G) — transfer function G as a rational expression in s",
+        |it, a, _| sym_builtin(it, &a),
+    );
+    it.register("str2sym", "str2sym(\"x^2 + sin(y)\") — parse a string as a symbolic expression", |_, a, _| {
+        one(sym_val(str2sym(arg(&a, 0)?.as_str()?)?))
+    });
+    if it.builtin_help("diff").is_none() {
+        it.register(
+            "diff",
+            "diff(f, x) — derivative of a symbolic expression; diff(f, x, n) — n-th derivative; diff(f, x, y) — mixed partial.\n  diff(v) for a numeric vector — differences v(2:end) - v(1:end-1)",
+            |_, a, _| {
+                if let Some(Value::Num(m)) = a.first() {
+                    let k = match a.get(1) {
+                        Some(v) => v.as_scalar()? as usize,
+                        None => 1,
+                    };
+                    let mut v = m.data.clone();
+                    for _ in 0..k {
+                        v = v.windows(2).map(|w| w[1] - w[0]).collect();
+                    }
+                    return Ok(vec![Value::Num(if m.rows == 1 { Matrix::row_vec(v) } else { Matrix::col_vec(v) })]);
+                }
+                sym_diff(&a)
+            },
+        );
+    }
+    it.register(
+        "int",
+        "int(f) or int(f, x) — antiderivative; int(f, x, a, b) — definite integral.\n  Handles polynomials, rational functions (partial fractions), exp/sin/cos/log of linear arguments,\n  integration by parts for polynomial × exp/sin/cos/log, and substitution.",
+        |_, a, _| int_builtin(&a),
+    );
+    it.register("simplify", "simplify(f) — simplest equivalent form (cancels fractions, factors, uses sin^2 + cos^2 = 1)", simple("simplify", cas::simplify));
+    it.register("expand", "expand(f) — multiply out products and powers of sums; expands sin/cos of sums", simple("expand", cas::expand));
+    it.register(
+        "factor",
+        "factor(f) — factor a polynomial over the rationals: factor(x^3 - 4*x) gives x*(x - 2)*(x + 2).\n  Rational functions are factored in numerator and denominator; with several variables, common and repeated factors are pulled out.",
+        simple("factor", cas::factor),
+    );
+    it.register("cancel", "cancel(f) — one fraction with common factors cancelled", simple("cancel", cas::cancel));
+    it.register("collect", "collect(f, x) — group terms by powers of x: collect(a*x + b*x, x) gives x*(a + b)", |_, a, _| {
+        let f = sym_arg(&a, 0)?;
+        let x = match a.get(1) {
+            Some(v) => var_of(v, 1)?,
+            None => default_var(&f)?,
+        };
+        one(sym_val(f.map(|e| cas::collect(e, &x))))
+    });
+    it.register(
+        "coeffs",
+        "coeffs(p, x) — non-zero coefficients of a polynomial, lowest power first; [c, t] = coeffs(p, x) also gives the terms.\n  coeffs(p, x, 'All') — all coefficients, highest power first",
+        |_, a, n| coeffs_builtin(&a, n),
+    );
+    it.register("numden", "[n, d] = numden(f) — numerator and denominator after cancelling", |_, a, _| {
+        let f = sym_arg(&a, 0)?;
+        let parts: Vec<(Expr, Expr)> = f.data.iter().map(cas::algebra::cancel_parts).collect();
+        let n = SymMatrix::new(f.rows, f.cols, parts.iter().map(|p| p.0.clone()).collect());
+        let d = SymMatrix::new(f.rows, f.cols, parts.iter().map(|p| p.1.clone()).collect());
+        Ok(vec![sym_val(n), sym_val(d)])
+    });
+    it.register(
+        "subs",
+        "subs(f, x, v) — replace x by v (a number, expression or array of values); subs(f, [x y], [1 2]);\n  subs(f) — use the values of workspace variables with the same names",
+        |it, a, _| subs_builtin(it, &a),
+    );
+    it.register(
+        "solve",
+        "solve(eq, x) — solutions of one equation (eq can be lhs == rhs or an expression equal to 0), as a column.\n  Exact for linear and quadratic equations, polynomials over the rationals up to degree 4 (radicals) and\n  equations like exp(x) == 2; numeric roots for higher-degree polynomials.\n  solve([eq1, eq2], [x y]) — linear systems; [x0, y0] = solve(...) returns each unknown separately",
+        |_, a, n| solve_builtin(&a, n),
+    );
+    it.register(
+        "taylor",
+        "taylor(f, x) — Taylor polynomial around 0 up to x^5; taylor(f, x, a) — around a;\n  taylor(f, x, 'ExpansionPoint', a, 'Order', n) — terms up to (x - a)^(n-1)",
+        |_, a, _| {
+            let f = sym_arg(&a, 0)?;
+            let (x, at, order) = taylor_args(&a, &f)?;
+            one(sym_val(map_exprs(&f, |e| cas::taylor(e, &x, &at, order).map_err(err))?))
+        },
+    );
+    it.register("jacobian", "jacobian(F, [x y]) — Jacobian matrix of a vector function F", |_, a, _| {
+        let f = sym_arg(&a, 0)?;
+        let vars = match a.get(1) {
+            Some(v) => vars_of(v, 1)?,
+            None => symbols_of(&f),
+        };
+        one(sym_val(f.jacobian(&vars)))
+    });
+    it.register("hessian", "hessian(f, [x y]) — matrix of second derivatives of a scalar expression", |_, a, _| {
+        let f = sym_arg(&a, 0)?;
+        let vars = match a.get(1) {
+            Some(v) => vars_of(v, 1)?,
+            None => symbols_of(&f),
+        };
+        let g = f.jacobian(&vars).transpose();
+        one(sym_val(g.jacobian(&vars)))
+    });
+    it.register("symvar", "symvar(f) — the symbolic variables in f, sorted by name", |_, a, _| {
+        let v = symbols_of(&sym_arg(&a, 0)?);
+        let n = v.len();
+        one(sym_val(SymMatrix::new(1, n, v)))
+    });
+    it.register(
+        "double",
+        "double(x) — numeric value: evaluates a symbolic expression without variables (sym(pi)/2 → 1.5708)",
+        |_, a, _| {
+            let v = arg(&a, 0)?;
+            Ok(vec![Value::Num(match v {
+                Value::Sym(m) => to_matrix(m)?,
+                other => other.to_matrix()?,
+            })])
+        },
+    );
+    it.register("vpa", "vpa(f) — replace exact numbers and constants by floating-point values", |_, a, _| {
+        one(sym_val(sym_arg(&a, 0)?.map(eval::evalf)))
+    });
+    it.register(
+        "matlabFunction",
+        "matlabFunction(f) — a numeric function handle @(x, y, ...) computing f element-wise (variables in alphabetical order);\n  matlabFunction(f, 'Vars', [t x]) — choose the argument order",
+        |_, a, _| matlab_function(&a),
+    );
+    it.register("sym2poly", "sym2poly(p) — numeric coefficients of a polynomial, highest power first", |_, a, _| {
+        let f = expr_arg(&a, 0)?;
+        let x = default_var(&SymMatrix::scalar(f.clone())).unwrap_or_else(|_| Expr::sym("x"));
+        Ok(vec![Value::Num(Matrix::row_vec(poly_coeffs_desc(&f, &x)?))])
+    });
+    it.register("poly2sym", "poly2sym(c, x) — polynomial with coefficients c (highest power first) in x (default x)", |_, a, _| {
+        let c = sym_arg(&a, 0)?;
+        let x = match a.get(1) {
+            Some(v) => var_of(v, 1)?,
+            None => Expr::sym("x"),
+        };
+        let n = c.numel();
+        one(scalar_val(Expr::add(c.data.iter().enumerate().map(|(i, k)| k * &x.powi((n - 1 - i) as i128)).collect())))
+    });
+    it.register("isAlways", "isAlways(eq) — true if the equation holds identically (after simplification)", |_, a, _| {
+        one(Value::boolean(is_true(&sym_arg(&a, 0)?)))
+    });
+}

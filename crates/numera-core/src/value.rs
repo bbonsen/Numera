@@ -25,6 +25,8 @@ pub enum Value {
     Sys(Rc<crate::control::Lti>),
     /// Table of named numeric or text columns (`readtable`, `table`).
     Table(Rc<crate::data::Table>),
+    /// Symbolic expression, or a matrix of them (`syms x`, `sym("x")`).
+    Sym(Rc<numera_sym::SymMatrix>),
 }
 
 impl Value {
@@ -42,6 +44,7 @@ impl Value {
             Value::Func(_) => "function_handle",
             Value::Sys(s) => s.type_name(),
             Value::Table(_) => "table",
+            Value::Sym(_) => "sym",
         }
     }
     /// Numeric view. Strings convert to their character codes, as in MATLAB.
@@ -52,6 +55,7 @@ impl Value {
             Value::Func(_) => Err(Error::msg("Cannot use a function handle as a number").hint("call it with arguments, e.g. f(1)")),
             Value::Sys(_) => Err(sys_as_number()),
             Value::Table(_) => Err(table_as_number()),
+            Value::Sym(m) => crate::symbolic::to_matrix(m),
         }
     }
     pub fn as_matrix(&self) -> Result<&Matrix> {
@@ -61,6 +65,8 @@ impl Value {
             Value::Func(_) => Err(Error::msg("Expected a number or matrix, got a function handle")),
             Value::Sys(_) => Err(sys_as_number()),
             Value::Table(_) => Err(table_as_number()),
+            Value::Sym(_) => Err(Error::msg("Expected a number or matrix, got a symbolic expression")
+                .hint("convert with double(f), or substitute values with subs(f, x, 2)")),
         }
     }
     pub fn as_scalar(&self) -> Result<f64> {
@@ -80,6 +86,7 @@ impl Value {
             Value::Num(m) | Value::Bool(m) => !m.is_empty() && m.data.iter().all(|&x| x != 0.0),
             Value::Str(s) => !s.is_empty(),
             Value::Func(_) | Value::Sys(_) | Value::Table(_) => true,
+            Value::Sym(m) => crate::symbolic::is_true(m),
         }
     }
     pub fn size(&self) -> (usize, usize) {
@@ -89,6 +96,7 @@ impl Value {
             Value::Func(_) => (1, 1),
             Value::Sys(s) => s.io(),
             Value::Table(t) => (t.nrows(), t.ncols()),
+            Value::Sym(m) => (m.rows, m.cols),
         }
     }
 
@@ -99,6 +107,7 @@ impl Value {
             Value::Func(f) => format!("{name} = {}\n", f.describe()),
             Value::Sys(s) => s.display(name),
             Value::Table(t) => t.display(name),
+            Value::Sym(m) => crate::symbolic::display(m, name),
             Value::Num(m) | Value::Bool(m) if m.is_empty() => format!("{name} = [](0×0)\n"),
             Value::Num(m) | Value::Bool(m) if m.is_scalar() => format!("{name} = {}\n", fmt_num(m.data[0])),
             Value::Num(m) | Value::Bool(m) => format!("{name} =\n\n{}\n", format_matrix(m)),

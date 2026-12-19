@@ -1,0 +1,534 @@
+//! Differentiation, Taylor expansion and integration.
+
+use crate::algebra::{cancel, coeffs, expand, expand_poly, numden, subs};
+use crate::expr::{Const, Expr, Func, Node};
+use crate::num::Num;
+use crate::poly::{factor_upoly, UPoly};
+
+// ------------------------------------------------------------------ derivative
+
+/// `d e / d x`.
+pub fn diff(e: &Expr, x: &Expr) -> Expr {
+    if e == x {
+        return Expr::one();
+    }
+    if e.free_of(x) {
+        return Expr::zero();
+    }
+    match e.node() {
+        Node::Num(_) | Node::Sym(_) | Node::Const(_) => Expr::zero(),
+        Node::Add(v) => Expr::add(v.iter().map(|t| diff(t, x)).collect()),
+        Node::Mul(v) => {
+            let mut terms = Vec::new();
+            for i in 0..v.len() {
+                let d = diff(&v[i], x);
+                if d.is_zero() {
+                    continue;
+                }
+                let mut f: Vec<Expr> = v.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, f)| f.clone()).collect();
+                f.push(d);
+                terms.push(Expr::mul(f));
+            }
+            Expr::add(terms)
+        }
+        Node::Pow(b, p) => {
+            if p.free_of(x) {
+                // p·b^(p-1)·b'
+                Expr::mul(vec![p.clone(), Expr::pow(b.clone(), p - &Expr::one()), diff(b, x)])
+            } else if b.free_of(x) {
+                // b^p·log(b)·p'
+                Expr::mul(vec![e.clone(), b.log(), diff(p, x)])
+            } else {
+                // b^p·(p'·log b + p·b'/b)
+                e * &(diff(p, x) * b.log() + p * &diff(b, x) / b.clone())
+            }
+        }
+        Node::Fun(f, u) => {
+            let du = diff(u, x);
+            let one = Expr::one();
+            let outer = match f {
+                Func::Sin => Expr::fun(Func::Cos, u.clone()),
+                Func::Cos => Expr::fun(Func::Sin, u.clone()).neg(),
+                Func::Tan => Expr::fun(Func::Tan, u.clone()).powi(2) + one,
+                Func::Asin => (one - u.powi(2)).sqrt().recip(),
+                Func::Acos => (one - u.powi(2)).sqrt().recip().neg(),
+                Func::Atan => (u.powi(2) + one).recip(),
+                Func::Sinh => Expr::fun(Func::Cosh, u.clone()),
+                Func::Cosh => Expr::fun(Func::Sinh, u.clone()),
+                Func::Tanh => one - Expr::fun(Func::Tanh, u.clone()).powi(2),
+                Func::Log => u.recip(),
+                Func::Abs => Expr::fun(Func::Sign, u.clone()),
+                Func::Sign => Expr::zero(),
+            };
+            outer * du
+        }
+        Node::Eq(a, b) => Expr::equation(diff(a, x), diff(b, x)),
+    }
+}
+
+/// The `n`-th derivative.
+pub fn diff_n(e: &Expr, x: &Expr, n: usize) -> Expr {
+    (0..n).fold(e.clone(), |acc, _| diff(&acc, x))
+}
+
+// ------------------------------------------------------------------ Taylor
+
+/// Taylor polynomial of `f` around `x = a` with terms up to `(x - a)^(order - 1)`
+/// (MATLAB's convention: the default order 6 gives terms through the fifth power).
+pub fn taylor(f: &Expr, x: &Expr, a: &Expr, order: usize) -> Result<Expr, String> {
+    let mut d = f.clone();
+    let mut terms = Vec::new();
+    let mut fact = Num::ONE;
+    let h = x - a;
+    for k in 0..order {
+        if k > 0 {
+            d = diff(&d, x);
+            fact = fact.mul(Num::int(k as i128));
+        }
+        let c = cancel(&subs(&d, x, a));
+        if has_infinity(&c) {
+            return Err(format!("the expression is singular at {x} = {a}, so it has no Taylor series there"));
+        }
+        terms.push(Expr::num(fact.recip()) * c * h.powi(k as i128));
+    }
+    Ok(Expr::add(terms))
+}
+
+fn has_infinity(e: &Expr) -> bool {
+    match e.node() {
+        Node::Num(n) => !n.to_f64().is_finite(),
+        _ => e.args().iter().any(has_infinity),
+    }
+}
+
+// ------------------------------------------------------------------ integration
+
+/// An antiderivative of `e` with respect to `x`, or `None` when no closed form was found.
+/// Handles polynomials, rational functions with rational coefficients (partial fractions),
+/// elementary functions of linear arguments, products of polynomials with `exp`, `sin`,
+/// `cos` and `log` (by parts), and substitution `∫ g(u(x))·u'(x) dx`.
+pub fn integrate(e: &Expr, x: &Expr) -> Option<Expr> {
+    integrate_depth(e, x, 0)
+}
+
+fn integrate_depth(e: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
+    if depth > 6 {
+        return None;
+    }
+    if e.free_of(x) {
+        return Some(e * x);
+    }
+    if let Node::Add(v) = e.node() {
+        let mut out = Vec::new();
+        for t in v {
+            out.push(integrate_depth(t, x, depth + 1)?);
+        }
+        return Some(Expr::add(out));
+    }
+    // constant factors
+    let (mut c, mut g) = (Vec::new(), Vec::new());
+    for f in e.factors() {
+        if f.free_of(x) {
+            c.push(f)
+        } else {
+            g.push(f)
+        }
+    }
+    let g = Expr::mul(g);
+    let c = Expr::mul(c);
+    let r = table(&g, x)
+        .or_else(|| by_parts(&g, x, depth))
+        .or_else(|| rational(&g, x))
+        .or_else(|| substitution(&g, x, depth))
+        .or_else(|| {
+            let ex = expand(&g);
+            (ex != g && matches!(ex.node(), Node::Add(_))).then(|| integrate_depth(&ex, x, depth + 1)).flatten()
+        })?;
+    Some(c * r)
+}
+
+/// `u = a·x + b` with `a`, `b` free of `x`: returns `a`.
+fn linear_coeff(u: &Expr, x: &Expr) -> Option<Expr> {
+    let c = coeffs(u, x)?;
+    (c.len() == 2).then(|| c[1].clone())
+}
+
+fn table(g: &Expr, x: &Expr) -> Option<Expr> {
+    if g == x {
+        return Some(x.powi(2) / Expr::int(2));
+    }
+    match g.node() {
+        Node::Pow(b, n) if *n == Expr::int(2) && matches!(b.node(), Node::Fun(Func::Sin | Func::Cos, _)) => {
+            // sin² and cos² of a linear argument
+            if let Node::Fun(f @ (Func::Sin | Func::Cos), u) = b.node() {
+                let a = linear_coeff(u, x)?;
+                let s2 = Expr::fun(Func::Sin, Expr::int(2) * u.clone()) / (Expr::int(4) * a);
+                let half = x / &Expr::int(2);
+                return Some(if *f == Func::Sin { half - s2 } else { half + s2 });
+            }
+            None
+        }
+        Node::Pow(b, n) if b.free_of(x) => {
+            // b^u, u linear
+            let a = linear_coeff(n, x)?;
+            if matches!(b.node(), Node::Const(Const::E)) {
+                return Some(g / &a);
+            }
+            Some(g / &(a * b.log()))
+        }
+        Node::Pow(b, n) if n.free_of(x) => {
+            let a = linear_coeff(b, x)?;
+            if *n == Expr::int(-1) {
+                return Some(b.log() / a);
+            }
+            let n1 = n + &Expr::one();
+            Some(Expr::pow(b.clone(), n1.clone()) / (n1 * a))
+        }
+        Node::Fun(f, u) => {
+            let a = linear_coeff(u, x)?;
+            let one = Expr::one();
+            let r = match f {
+                Func::Sin => Expr::fun(Func::Cos, u.clone()).neg(),
+                Func::Cos => Expr::fun(Func::Sin, u.clone()),
+                Func::Tan => Expr::fun(Func::Cos, u.clone()).log().neg(),
+                Func::Sinh => Expr::fun(Func::Cosh, u.clone()),
+                Func::Cosh => Expr::fun(Func::Sinh, u.clone()),
+                Func::Tanh => Expr::fun(Func::Cosh, u.clone()).log(),
+                Func::Log => u * &u.log() - u.clone(),
+                Func::Atan => u * &Expr::fun(Func::Atan, u.clone()) - (u.powi(2) + one).log() / Expr::int(2),
+                Func::Asin => u * &Expr::fun(Func::Asin, u.clone()) + (one - u.powi(2)).sqrt(),
+                Func::Acos => u * &Expr::fun(Func::Acos, u.clone()) - (one - u.powi(2)).sqrt(),
+                Func::Sign => u * &Expr::fun(Func::Sign, u.clone()),
+                Func::Abs => u * &Expr::fun(Func::Abs, u.clone()) / Expr::int(2),
+            };
+            Some(r / a)
+        }
+        Node::Mul(v) if v.len() == 2 => {
+            // sin(u)·cos(u) = sin(u)²/2 / a
+            if let (Node::Fun(Func::Cos, u1), Node::Fun(Func::Sin, u2)) = (v[0].node(), v[1].node()) {
+                if u1 == u2 {
+                    let a = linear_coeff(u1, x)?;
+                    return Some(Expr::fun(Func::Sin, u1.clone()).powi(2) / (Expr::int(2) * a));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// `∫ p(x)·h(u) dx` with `p` a polynomial and `h` one of `exp`, `sin`, `cos`, `sinh`,
+/// `cosh` of a linear `u` (repeated integration by parts), or `h = log(u)`.
+fn by_parts(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
+    let fs = g.factors();
+    if fs.len() < 2 {
+        return None;
+    }
+    for i in 0..fs.len() {
+        let h = &fs[i];
+        let p = Expr::mul(fs.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, f)| f.clone()).collect());
+        let Some(pc) = coeffs(&p, x) else { continue };
+        if pc.len() < 2 {
+            continue;
+        }
+        let deg = pc.len() - 1;
+        let is_kernel = match h.node() {
+            Node::Pow(b, u) => matches!(b.node(), Node::Const(Const::E)) && linear_coeff(u, x).is_some(),
+            Node::Fun(Func::Sin | Func::Cos | Func::Sinh | Func::Cosh, u) => linear_coeff(u, x).is_some(),
+            Node::Fun(Func::Log, _) => true,
+            _ => false,
+        };
+        if !is_kernel {
+            continue;
+        }
+        if let Node::Fun(Func::Log, u) = h.node() {
+            // ∫ p·log u = P·log u − ∫ P·u'/u
+            let big_p = integrate_depth(&p, x, depth + 1)?;
+            let rest = integrate_depth(&cancel(&(big_p.clone() * diff(u, x) / u.clone())), x, depth + 1)?;
+            return Some(big_p * h.clone() - rest);
+        }
+        // tabular integration: Σ (-1)^k p^(k) · H_{k+1}, H_{k+1} the (k+1)-fold antiderivative of h
+        let mut out = Vec::new();
+        let mut dp = p.clone();
+        let mut hk = h.clone();
+        for k in 0..=deg {
+            hk = table(&hk, x).or_else(|| integrate_depth(&hk, x, depth + 1))?;
+            let s = if k % 2 == 0 { Expr::one() } else { Expr::int(-1) };
+            out.push(s * dp.clone() * hk.clone());
+            dp = diff(&dp, x);
+        }
+        return Some(Expr::add(out));
+    }
+    None
+}
+
+/// `∫ g(u(x))·u'(x) dx = G(u)`: try each sub-expression as `u`.
+fn substitution(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
+    let mut cands: Vec<Expr> = Vec::new();
+    fn walk(e: &Expr, out: &mut Vec<Expr>) {
+        match e.node() {
+            Node::Fun(_, a) => {
+                out.push(e.clone());
+                out.push(a.clone());
+            }
+            Node::Pow(b, p) => {
+                out.push(b.clone());
+                out.push(p.clone());
+            }
+            _ => {}
+        }
+        for c in e.args() {
+            walk(&c, out);
+        }
+    }
+    walk(g, &mut cands);
+    let t = Expr::sym("\u{1d461}"); // a private symbol that does not clash with user names
+    let mut seen = Vec::new();
+    for u in cands {
+        if u.free_of(x) || u == *x || seen.contains(&u) || linear_coeff(&u, x).is_some() {
+            continue;
+        }
+        seen.push(u.clone());
+        let du = diff(&u, x);
+        if du.is_zero() {
+            continue;
+        }
+        let q = cancel(&(g / &du));
+        let qt = subs(&q, &u, &t);
+        if qt.free_of(x) {
+            let r = integrate_depth(&qt, &t, depth + 1)?;
+            return Some(subs(&r, &t, &u));
+        }
+        // u = x^k: replace remaining powers of x via x = u^(1/k) is not attempted
+    }
+    None
+}
+
+/// Partial fractions for a rational function with rational coefficients.
+fn rational(g: &Expr, x: &Expr) -> Option<Expr> {
+    let (n, d) = numden(&cancel(g));
+    if d.free_of(x) {
+        let p = UPoly::from_expr(&expand_poly(&n), x)?;
+        let p = p.scale(d.as_num()?.recip());
+        return Some(poly_integral(&p, x));
+    }
+    let pn = UPoly::from_expr(&expand_poly(&n), x)?;
+    let pd = UPoly::from_expr(&expand_poly(&d), x)?;
+    if !pn.is_exact() || !pd.is_exact() {
+        return None;
+    }
+    let (q, r) = pn.divrem(&pd);
+    let mut out = vec![poly_integral(&q, x)];
+    if r.is_zero() {
+        return Some(Expr::add(out));
+    }
+    let (c, fs) = factor_upoly(&pd);
+    if fs.iter().any(|(f, _)| f.deg() > 2) {
+        return None;
+    }
+    // r / (c·Π f^m) = Σ_i Σ_j (A_ij x^? ...)/f_i^j : unknown basis polynomials
+    let monic: Vec<(UPoly, usize)> = fs.iter().map(|(f, m)| (f.monic(), *m)).collect();
+    let mut dm = UPoly::constant(Num::ONE);
+    for (f, m) in &monic {
+        for _ in 0..*m {
+            dm = dm.mul(f);
+        }
+    }
+    // pd = k·dm
+    let k = pd.lc();
+    let r = r.scale(k.recip()); // now integrate r/dm
+    let mut basis: Vec<(usize, usize, usize, UPoly)> = Vec::new(); // (factor, j, power of x, polynomial)
+    for (i, (f, m)) in monic.iter().enumerate() {
+        let mut fj = UPoly::constant(Num::ONE);
+        for j in 1..=*m {
+            fj = fj.mul(f);
+            let b = dm.divrem(&fj).0;
+            for xp in 0..f.deg() {
+                let mut bx = b.clone();
+                for _ in 0..xp {
+                    bx = bx.mul(&UPoly::linear(Num::ONE, Num::ZERO));
+                }
+                basis.push((i, j, xp, bx));
+            }
+        }
+    }
+    let n_unk = basis.len();
+    if n_unk != dm.deg() {
+        return None;
+    }
+    // linear system: Σ c_u basis_u = r, coefficient by coefficient
+    let mut a: Vec<Vec<Num>> = (0..n_unk)
+        .map(|row| {
+            let mut v: Vec<Num> = basis.iter().map(|(_, _, _, b)| b.0.get(row).copied().unwrap_or(Num::ZERO)).collect();
+            v.push(r.0.get(row).copied().unwrap_or(Num::ZERO));
+            v
+        })
+        .collect();
+    let sol = solve_rational_system(&mut a)?;
+    let _ = c;
+    // integrate each partial fraction
+    let mut idx = 0;
+    for (f, m) in monic.iter() {
+        for j in 1..=*m {
+            let fe = f.to_expr(x);
+            if f.deg() == 1 {
+                let a_ = Expr::num(sol[idx]);
+                idx += 1;
+                if a_.is_zero() {
+                    continue;
+                }
+                if j == 1 {
+                    out.push(a_ * fe.log());
+                } else {
+                    let p = 1 - j as i128;
+                    out.push(a_ * fe.powi(p) / Expr::int(p));
+                }
+            } else {
+                let (cc, bb) = (sol[idx], sol[idx + 1]); // constant term, x coefficient
+                idx += 2;
+                out.push(quadratic_term(bb, cc, f, j, x));
+            }
+        }
+    }
+    Some(Expr::add(out))
+}
+
+fn poly_integral(p: &UPoly, x: &Expr) -> Expr {
+    Expr::add(p.0.iter().enumerate().map(|(i, c)| Expr::num(c.div(Num::int(i as i128 + 1))) * x.powi(i as i128 + 1)).collect())
+}
+
+/// `∫ (B x + C) / (x² + p x + q)^j dx` for an irreducible quadratic.
+fn quadratic_term(b: Num, c: Num, f: &UPoly, j: usize, x: &Expr) -> Expr {
+    let (q, p) = (f.0[0], f.0[1]);
+    let fe = f.to_expr(x);
+    let mut out = Vec::new();
+    // B x + C = B/2 (2x + p) + (C - B p/2)
+    let half_b = b.div(Num::int(2));
+    if !b.is_zero() {
+        if j == 1 {
+            out.push(Expr::num(half_b) * fe.log());
+        } else {
+            let e = 1 - j as i128;
+            out.push(Expr::num(half_b) * fe.powi(e) / Expr::int(e));
+        }
+    }
+    let rest = c.sub(half_b.mul(p));
+    if !rest.is_zero() {
+        out.push(Expr::num(rest) * inv_quadratic_power(p, q, j, x));
+    }
+    Expr::add(out)
+}
+
+/// `∫ dx / (x² + p x + q)^j` by the reduction formula.
+fn inv_quadratic_power(p: Num, q: Num, j: usize, x: &Expr) -> Expr {
+    let disc = Expr::num(Num::int(4).mul(q).sub(p.mul(p))); // > 0
+    let fe = x.powi(2) + Expr::num(p) * x.clone() + Expr::num(q);
+    let lin = Expr::int(2) * x.clone() + Expr::num(p);
+    if j == 1 {
+        let s = disc.sqrt();
+        return Expr::int(2) / s.clone() * Expr::fun(Func::Atan, lin / s);
+    }
+    let jm = Expr::int(j as i128 - 1);
+    let first = lin / (jm.clone() * disc.clone() * fe.powi(j as i128 - 1));
+    let k = Expr::int(2 * (2 * j as i128 - 3)) / (jm * disc);
+    first + k * inv_quadratic_power(p, q, j - 1, x)
+}
+
+/// Solve an augmented rational system in place (Gauss–Jordan); `None` if singular.
+pub fn solve_rational_system(a: &mut [Vec<Num>]) -> Option<Vec<Num>> {
+    let n = a.len();
+    for col in 0..n {
+        let piv = (col..n).find(|&r| !a[r][col].is_zero())?;
+        a.swap(col, piv);
+        let pv = a[col][col];
+        for v in a[col].iter_mut() {
+            *v = v.div(pv);
+        }
+        for r in 0..n {
+            if r != col && !a[r][col].is_zero() {
+                let f = a[r][col];
+                let pivot_row = a[col].clone();
+                for (v, p) in a[r].iter_mut().zip(pivot_row) {
+                    *v = v.sub(f.mul(p));
+                }
+            }
+        }
+    }
+    Some(a.iter().map(|row| row[n]).collect())
+}
+
+/// Definite integral `∫_a^b e dx` via an antiderivative.
+pub fn integrate_definite(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Option<Expr> {
+    let f = integrate(e, x)?;
+    let r = cancel(&(subs(&f, x, b) - subs(&f, x, a)));
+    if has_infinity(&r) {
+        return None;
+    }
+    Some(crate::algebra::simplify(&r))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::algebra::{is_zero, simplify};
+
+    fn x() -> Expr {
+        Expr::sym("x")
+    }
+
+    #[test]
+    fn derivatives() {
+        let d = |e: Expr| diff(&e, &x()).to_string();
+        assert_eq!(d(x().powi(3)), "3*x^2");
+        assert_eq!(d(Expr::fun(Func::Sin, x().powi(2))), "2*x*cos(x^2)");
+        assert_eq!(d(x().exp() * x()), "x*exp(x) + exp(x)");
+        assert_eq!(d(x().log()), "1/x");
+        assert_eq!(d(Expr::one() / x()), "-1/x^2");
+        assert_eq!(d(x().sqrt()), "1/(2*sqrt(x))");
+        assert_eq!(d(Expr::fun(Func::Tan, x())), "tan(x)^2 + 1");
+        assert_eq!(d(Expr::fun(Func::Atan, x())), "1/(x^2 + 1)");
+        assert_eq!(d(Expr::pow(x(), x())), "x^x*(log(x) + 1)");
+        assert_eq!(diff_n(&x().powi(4), &x(), 3).to_string(), "24*x");
+    }
+
+    #[test]
+    fn taylor_series() {
+        let t = taylor(&x().exp(), &x(), &Expr::zero(), 4).unwrap();
+        assert_eq!(t.to_string(), "x^3/6 + x^2/2 + x + 1");
+        let t = taylor(&Expr::fun(Func::Sin, x()), &x(), &Expr::zero(), 6).unwrap();
+        assert_eq!(t.to_string(), "x^5/120 - x^3/6 + x");
+        assert!(taylor(&(Expr::fun(Func::Sin, x()) / x()), &x(), &Expr::zero(), 3).is_err());
+    }
+
+    fn check_int(f: Expr) -> Expr {
+        let big_f = integrate(&f, &x()).unwrap_or_else(|| panic!("no antiderivative for {f}"));
+        let back = diff(&big_f, &x());
+        assert!(is_zero(&(back.clone() - f.clone())), "d/dx {big_f} = {} ≠ {f}", simplify(&back));
+        big_f
+    }
+
+    #[test]
+    fn integrals() {
+        assert_eq!(check_int(x().powi(2)).to_string(), "x^3/3");
+        assert_eq!(check_int(Expr::one() / x()).to_string(), "log(x)");
+        assert_eq!(check_int(Expr::fun(Func::Cos, Expr::int(2) * x())).to_string(), "sin(2*x)/2");
+        check_int(x() * x().exp());
+        check_int(x().powi(2) * Expr::fun(Func::Sin, x()));
+        check_int(x().log());
+        check_int(x() * x().log());
+        check_int(Expr::one() / (x().powi(2) + Expr::one()));
+        check_int(Expr::one() / (x().powi(2) - Expr::one()));
+        check_int((x().powi(3) + Expr::one()) / (x().powi(2) + Expr::int(2) * x() + Expr::int(5)));
+        check_int(Expr::one() / (x().powi(2) + Expr::one()).powi(2));
+        check_int(Expr::one() / ((x() - Expr::one()).powi(2) * (x() + Expr::int(2))));
+        check_int(x() * x().powi(2).exp());
+        check_int(Expr::fun(Func::Sin, x()).powi(3) * Expr::fun(Func::Cos, x()));
+        check_int(Expr::fun(Func::Sin, x()).powi(2));
+        check_int(x() / (x().powi(2) + Expr::int(4)).sqrt());
+        check_int(Expr::fun(Func::Tan, x()));
+        let i = integrate_definite(&x().powi(2), &x(), &Expr::zero(), &Expr::int(3)).unwrap();
+        assert_eq!(i, Expr::int(9));
+        let i = integrate_definite(&Expr::fun(Func::Sin, x()), &x(), &Expr::zero(), &Expr::pi()).unwrap();
+        assert_eq!(i, Expr::int(2));
+    }
+}
