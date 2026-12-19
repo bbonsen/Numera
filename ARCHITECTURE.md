@@ -318,9 +318,9 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 
 | Phase | Deliverable |
 |---|---|
-| **0 — Foundations (this commit)** | Workspace, language MVP, REPL, script runner, Markdown notebook runner, SVG plots, MCP server, block simulator (RK4), C codegen MVP. |
-| **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). Next: complex numbers, structs/cells, anonymous functions, `switch`/`try`, function files on a path, `help` system, error messages with carets, test suite against Octave outputs. |
-| **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, function help, HTML export, browser mode. ✅ File browser. Next: CodeMirror editor, interrupting long runs, PDF/ODT export (phase 4b), installers in CI for all three OSes. |
+| **0 — Foundations** | ✅ Workspace, language MVP, REPL, script runner, Markdown notebook runner, SVG plots, MCP server, block simulator (RK4), C codegen MVP. |
+| **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). ✅ Anonymous functions and `@name` handles, `help`. Next: complex numbers, structs/cells, `switch`/`try`, function files on a path, error messages with carets, test suite against Octave outputs. |
+| **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, function help, HTML export, browser mode. ✅ File browser. Next: CodeMirror editor, interrupting long runs, PDF/ODT export (see phase 4b), installers in CI for all three OSes. |
 | **3 — Plots & data** | `numera-plot` with 25+ plot types; `numera-data` with Polars tables and file readers. |
 | **4 — Symbolic** | `numera-sym` phase 1; LaTeX output in notebooks; PDF export via Typst. |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()`. Next: LaTeX-style math in plot text and printed output, `latex()`/`show()` for typeset results (§4.1); notebook export to PDF via Typst and to ODF `.odt` with MathML (§4.2). |
