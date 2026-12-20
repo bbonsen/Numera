@@ -328,7 +328,10 @@ body.figure-window { display: flex; flex-direction: column; height: 100vh; }
   background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 2px;
 }
 .cell:hover .cell-tools, .cell.selected .cell-tools { display: flex; }
-.cell-tools button { border: none; padding: 1px 7px; font-size: 12px; }
+.cell-tools button { border: none; padding: 2px 5px; font-size: 12px; display: inline-flex; align-items: center; color: var(--muted); }
+.cell-tools button:hover { color: var(--accent); background: var(--accent-soft); }
+.cell-tools button[data-act="delete"]:hover { color: var(--error); background: var(--error-bg); }
+.cell-tools .icon { width: 15px; height: 15px; }
 
 .inserter { max-width: 920px; margin: 0 auto; height: 18px; position: relative; display: flex; justify-content: center; gap: 8px; opacity: 0; transition: opacity .12s; }
 .inserter:hover, .inserter.last { opacity: 1; }
@@ -479,3 +482,13 @@ button.icon-btn.primary:hover { background: var(--accent); color: #fff; filter: 
 .chat-send { flex: none; width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: none; border-radius: 8px; background: var(--accent); color: #fff; }
 .chat-send.stop { background: var(--text); }
 .chat-send .icon { width: 16px; height: 16px; }
+
+/* ---------------------------------------------------------------- command palette (Ctrl/⌘ K) */
+.palette { position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,.18); display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; }
+.palette-box { width: min(560px, calc(100vw - 32px)); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 18px 50px rgba(0,0,0,.25); overflow: hidden; }
+.palette input { width: 100%; box-sizing: border-box; border: none; border-bottom: 1px solid var(--line); outline: none; background: none; color: var(--text); font: inherit; font-size: 15px; padding: 13px 16px; }
+.palette ul { list-style: none; margin: 0; padding: 6px; max-height: 50vh; overflow-y: auto; }
+.palette li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 10px; border-radius: 7px; cursor: pointer; font-size: 13.5px; }
+.palette li[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); }
+.palette li.none { color: var(--muted); cursor: default; }
+.palette kbd { font: 11.5px var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; background: var(--bg); }

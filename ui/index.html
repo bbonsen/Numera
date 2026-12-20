@@ -43,6 +43,11 @@
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2"/><path d="M15.5 8.5V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h2.5"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14M5.5 12.5 12 19l6.5-6.5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 12.5a1.5 1.5 0 0 0 1.5 1.5h6a1.5 1.5 0 0 0 1.5-1.5l1-12.5M10 11v6M14 11v6"/></symbol>
+    <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 6.5V5h14v1.5M12 5v14M9 19h6"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="M8.5 7.5 4 12l4.5 4.5M15.5 7.5 20 12l-4.5 4.5M13.5 5l-3 14"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1l2.6 2.6"/><path d="M20.5 3.5v5h-5"/></symbol>
   </svg>
   <header class="toolbar">
@@ -67,6 +72,7 @@
       <button id="btnHelp" class="tool-btn" title="Help and function reference (F1)" aria-label="Help and function reference"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg><span class="lbl">Help</span></button>
       <button id="btnChat" class="tool-btn" title="AI assistant (Ctrl/⌘ Shift L)" aria-label="AI assistant"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><span class="lbl">Assistant</span></button>
     </nav>
+    <button id="btnPalette" class="icon-btn" title="All commands (Ctrl/⌘ K)" aria-label="All commands"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></button>
     <div class="status" id="status"><span class="dot"></span><span id="statusText">Ready</span></div>
   </header>
 
@@ -134,9 +140,9 @@
       </div>
       <div class="cell-tools">
         <button data-act="toggle" title="Switch between code and text"></button>
-        <button data-act="up" title="Move up">↑</button>
-        <button data-act="down" title="Move down">↓</button>
-        <button data-act="delete" title="Delete cell">✕</button>
+        <button data-act="up" title="Move up" aria-label="Move up"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></button>
+        <button data-act="down" title="Move down" aria-label="Move down"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></button>
+        <button data-act="delete" title="Delete cell" aria-label="Delete cell"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg></button>
       </div>
     </div>
   </template>

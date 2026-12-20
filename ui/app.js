@@ -128,7 +128,10 @@ function setKind(cell, kind) {
   cell.kind = kind;
   cell.el.classList.toggle("code", kind === "code");
   cell.el.classList.toggle("markdown", kind === "markdown");
-  $('[data-act="toggle"]', cell.el).textContent = kind === "code" ? "→ Text" : "→ Code";
+  const tg = $('[data-act="toggle"]', cell.el);
+  tg.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${kind === "code" ? "i-text" : "i-code"}"/></svg>`;
+  tg.title = kind === "code" ? "Make this a text cell" : "Make this a code cell";
+  tg.setAttribute("aria-label", tg.title);
   $(".source", cell.el).placeholder = kind === "code" ? "Write Numera code — Shift+Enter to run" : "Write text: # Heading, *italic*, $x^2$, $$\\int f\\,dx$$";
   syncEditor(cell);
   if (kind === "markdown") renderMarkdown(cell);
@@ -373,7 +376,10 @@ async function runAll() {
 
 function onCellKey(e, cell) {
   const ta = e.target;
-  if (e.key === "Enter" && e.shiftKey) {
+  if (e.key === "Enter" && e.shiftKey && mod(e)) {
+    e.preventDefault();
+    runAll();
+  } else if (e.key === "Enter" && e.shiftKey) {
     e.preventDefault();
     runCell(cell);
     const i = cellIndex(cell);
@@ -1071,15 +1077,123 @@ window.addEventListener("keydown", (e) => {
   }
   if (!mod(e)) return;
   const k = e.key.toLowerCase();
+  const S = window.NumeraSettings;
   if (k === "b" && !e.shiftKey && !e.altKey) {
     e.preventDefault();
-    return window.NumeraSettings.set("showSidebar", !window.NumeraSettings.get("showSidebar"));
+    return S.set("showSidebar", !S.get("showSidebar"));
+  }
+  if (k === "j" && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    S.set("showConsole", !S.get("showConsole"));
+    if (S.get("showConsole")) $("#consoleInput").focus();
+    return;
+  }
+  if (k === "k" && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    return openPalette();
+  }
+  if (e.key === "Enter" && e.shiftKey && !e.target.closest?.(".me, .chat, .cell")) {
+    e.preventDefault();
+    return runAll();
   }
   const cmd = k === "s" ? (e.shiftKey ? "save-as" : "save") : k === "o" ? "open" : k === "n" ? (e.shiftKey ? "new-script" : "new") : k === "e" ? "toggle-view" : null;
   if (!cmd) return;
   e.preventDefault();
   fileCommand(cmd);
 });
+// ---------------------------------------------------------------- command palette
+// Every toolbar and menu action, the open tabs and the panels, found by typing (Ctrl/⌘ K).
+function paletteCommands() {
+  const S = window.NumeraSettings;
+  const M = isMac ? "⌘" : "Ctrl+";
+  const toggle = (k) => () => S.set(k, !S.get(k));
+  const list = [
+    ["New notebook", `${M}N`, () => fileCommand("new")],
+    ["New script", `${M}⇧N`, () => fileCommand("new-script")],
+    ["New block diagram", "", () => fileCommand("new-model")],
+    ["Open…", `${M}O`, () => fileCommand("open")],
+    ["Save", `${M}S`, () => fileCommand("save")],
+    ["Save as…", `${M}⇧S`, () => fileCommand("save-as")],
+    ["Export as PDF, ODT or HTML…", "", exportDocument],
+    ["Run all cells", `${M}⇧Enter`, runAll],
+    ["Restart: clear all variables", "", restart],
+    ["Close tab", "", () => closeDoc(nb)],
+    ["View: notebook", "", () => ModelView.choose("notebook")],
+    ["View: notebook and diagram side by side", "", () => ModelView.choose("both")],
+    ["View: block diagram", `${M}E`, () => ModelView.choose("model")],
+    ["Show or hide the sidebar", `${M}B`, toggle("showSidebar")],
+    ["Show or hide the console", `${M}J`, toggle("showConsole")],
+    ["Show or hide the editor", "", toggle("showEditor")],
+    ["Show or hide the AI assistant", `${M}⇧L`, () => window.NumeraChat?.toggle()],
+    ["Clear the console", "", () => ($("#consoleLog").innerHTML = "")],
+    ["Variables", "", () => { S.set("showSidebar", true); showTab("vars"); }],
+    ["Files", "", () => { S.set("showSidebar", true); showTab("files"); }],
+    ["Settings", "", () => { S.set("showSidebar", true); showTab("settings"); }],
+    ["Help and function reference", "F1", () => window.NumeraHelp?.open()],
+  ].map(([label, keys, run]) => ({ label, keys, run }));
+  for (const d of docs) if (d !== nb) list.push({ label: `Go to ${docName(d)}`, keys: "", run: () => switchTo(d), tab: true });
+  return list;
+}
+
+function openPalette() {
+  if ($(".palette")) return $(".palette input").focus();
+  const back = document.activeElement;
+  const dlg = document.createElement("div");
+  dlg.className = "palette";
+  dlg.setAttribute("role", "dialog");
+  dlg.setAttribute("aria-label", "Commands");
+  dlg.innerHTML = `<div class="palette-box"><input type="text" placeholder="Type a command or the name of an open file…" spellcheck="false" autocomplete="off" aria-label="Command"><ul role="listbox"></ul></div>`;
+  document.body.appendChild(dlg);
+  const input = $("input", dlg);
+  const ul = $("ul", dlg);
+  const all = paletteCommands();
+  let shown = [];
+  let at = 0;
+  const close = (restore = true) => {
+    dlg.remove();
+    if (restore) back?.focus?.();
+  };
+  const draw = () => {
+    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    shown = all.filter((c) => words.every((w) => c.label.toLowerCase().includes(w)));
+    if (!words.length) shown.sort((a, b) => (b.tab ? 1 : 0) - (a.tab ? 1 : 0));
+    at = Math.min(at, Math.max(0, shown.length - 1));
+    ul.innerHTML = shown.length
+      ? shown.map((c, i) => `<li role="option" data-i="${i}" aria-selected="${i === at}"><span>${esc(c.label)}</span>${c.keys ? `<kbd>${esc(c.keys)}</kbd>` : ""}</li>`).join("")
+      : `<li class="none">No command matches.</li>`;
+    ul.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  };
+  const run = (c) => {
+    if (!c) return;
+    close(false);
+    c.run();
+  };
+  input.addEventListener("input", () => { at = 0; draw(); });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      at = (at + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % Math.max(1, shown.length);
+      draw();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      run(shown[at]);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      close();
+    }
+  });
+  ul.addEventListener("mousedown", (e) => {
+    const li = e.target.closest("li[data-i]");
+    if (!li) return;
+    e.preventDefault();
+    run(shown[+li.dataset.i]);
+  });
+  dlg.addEventListener("mousedown", (e) => { if (e.target === dlg) close(); });
+  draw();
+  input.focus();
+}
+$("#btnPalette").addEventListener("click", openPalette);
+
 window.addEventListener("beforeunload", (e) => { if (docs.some((d) => d.dirty) && !TAURI) e.preventDefault(); });
 
 // ---------------------------------------------------------------- start
