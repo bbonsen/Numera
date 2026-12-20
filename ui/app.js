@@ -928,6 +928,26 @@ onAppEvent("toggle-pane", (key) => window.NumeraSettings.set(key, !window.Numera
 document.querySelectorAll("[data-show]").forEach((b) => b.addEventListener("click", () => showPane(b.dataset.show)));
 syncViewMenu();
 
+// sidebar: drag its edge to resize; Ctrl/⌘ B hides it
+$("#sideGrip").addEventListener("mousedown", (e) => {
+  e.preventDefault();
+  const grip = e.currentTarget;
+  grip.classList.add("dragging");
+  const move = (ev) => {
+    const w = Math.min(Math.max(ev.clientX, 180), Math.min(560, window.innerWidth - 400));
+    document.documentElement.style.setProperty("--side-w", w + "px");
+  };
+  const up = () => {
+    grip.classList.remove("dragging");
+    window.removeEventListener("mousemove", move);
+    window.removeEventListener("mouseup", up);
+    try { localStorage.setItem("numera.sidebarWidth", getComputedStyle(document.documentElement).getPropertyValue("--side-w").trim()); } catch {}
+    window.dispatchEvent(new Event("resize"));
+  };
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", up);
+});
+
 // console resize
 $("#splitter").addEventListener("mousedown", (e) => {
   e.preventDefault();
@@ -947,6 +967,7 @@ $("#splitter").addEventListener("mousedown", (e) => {
 });
 
 // ---------------------------------------------------------------- toolbar & shortcuts
+$("#btnSidebar").addEventListener("click", () => window.NumeraSettings.set("showSidebar", !window.NumeraSettings.get("showSidebar")));
 $("#btnNew").addEventListener("click", newNotebook);
 $("#btnNewScript").addEventListener("click", newScript);
 $("#btnNewModel").addEventListener("click", () => ModelView.create());
@@ -968,6 +989,9 @@ window.NumeraApp = {
 
 // The File menu and the keyboard shortcuts. A key press can arrive twice, from the page and
 // from the menu's own shortcut, depending on the platform: the second one is ignored.
+let lastPane = "notebook";
+document.addEventListener("pointerdown", (e) => (lastPane = e.target.closest?.(".me") ? "model" : e.target.closest?.("#notebook, .doc-tabs, .console") ? "notebook" : lastPane), true);
+document.addEventListener("focusin", (e) => (lastPane = e.target.closest?.(".me") ? "model" : e.target.closest?.("#notebook, .console") ? "notebook" : lastPane));
 let lastCommand = "";
 let lastCommandAt = 0;
 function fileCommand(cmd) {
@@ -976,7 +1000,9 @@ function fileCommand(cmd) {
   lastCommand = cmd;
   lastCommandAt = performance.now();
   const model = window.NumeraModelEditor;
-  const save = (as) => (model.isOpen() ? model.save(as) : saveNotebook(as));
+  // side by side, Save saves the side that was used last
+  const diagram = () => model.isOpen() && (!ModelView.isSplit() || lastPane === "model");
+  const save = (as) => (diagram() ? model.save(as) : saveNotebook(as));
   if (cmd === "new") newNotebook();
   else if (cmd === "new-script") newScript();
   else if (cmd === "new-model") ModelView.create();
@@ -1004,6 +1030,10 @@ window.addEventListener("keydown", (e) => {
   }
   if (!mod(e)) return;
   const k = e.key.toLowerCase();
+  if (k === "b" && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    return window.NumeraSettings.set("showSidebar", !window.NumeraSettings.get("showSidebar"));
+  }
   const cmd = k === "s" ? (e.shiftKey ? "save-as" : "save") : k === "o" ? "open" : k === "n" ? (e.shiftKey ? "new-script" : "new") : k === "e" ? "toggle-view" : null;
   if (!cmd) return;
   e.preventDefault();

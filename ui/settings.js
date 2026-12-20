@@ -17,6 +17,7 @@
     plotsIn: "window", // window | console (notebook plots stay in the notebook) | inline
     showEditor: true, // the notebook/script editor (also in the desktop app's View menu)
     showConsole: true, // the console (likewise)
+    showSidebar: true, // Variables, Files and Settings (Ctrl/⌘ B)
   };
   const listeners = {};
   let values = { ...DEFAULTS };
@@ -39,11 +40,16 @@
     const d = document.documentElement.dataset;
     d.editor = values.showEditor ? "on" : "off";
     d.console = values.showConsole ? "on" : "off";
+    d.sidebar = values.showSidebar ? "on" : "off";
   }
   media?.addEventListener?.("change", () => values.theme === "system" && applyTheme());
   applyTheme();
   applySizes();
   applyPanes();
+  try {
+    const w = localStorage.getItem("numera.sidebarWidth");
+    if (w) document.documentElement.style.setProperty("--side-w", w);
+  } catch {}
   if (values.rememberConsole) {
     try {
       const h = localStorage.getItem("numera.consoleHeight");
@@ -72,7 +78,7 @@
     save();
     if (k === "theme") applyTheme();
     if (k === "uiSize" || k === "codeSize") applySizes();
-    if (k === "showEditor" || k === "showConsole") applyPanes();
+    if (k === "showEditor" || k === "showConsole" || k === "showSidebar") applyPanes();
     (listeners[k] || []).forEach((fn) => fn(v));
   }
   function on(k, fn) {
@@ -107,6 +113,7 @@
           <legend>Window</legend>
           <label class="check"><input type="checkbox" name="showEditor"${values.showEditor ? " checked" : ""}> Show the editor</label>
           <label class="check"><input type="checkbox" name="showConsole"${values.showConsole ? " checked" : ""}> Show the console</label>
+          <label class="check"><input type="checkbox" name="showSidebar"${values.showSidebar ? " checked" : ""}> Show the sidebar (Ctrl/⌘ B)</label>
           <label class="row stacked">Open block diagrams <select name="modelIn">${option(MODEL_IN, values.modelIn)}</select></label>
         </fieldset>
         <fieldset>
@@ -136,7 +143,7 @@
       const t = e.target;
       if (t.name === "theme" || t.name === "plotsIn" || t.name === "modelIn") set(t.name, t.value);
       else if (t.name === "uiSize" || t.name === "codeSize") set(t.name, Number(t.value));
-      else if (["exportCode", "rememberConsole", "showEditor", "showConsole"].includes(t.name)) set(t.name, t.checked);
+      else if (["exportCode", "rememberConsole", "showEditor", "showConsole", "showSidebar"].includes(t.name)) set(t.name, t.checked);
       else if (t.name === "startMode") {
         folder.disabled = t.value !== "fixed";
         if (t.value === "fixed") {
@@ -172,7 +179,7 @@
     if (!panel) return;
     render(panel);
     // changed from the View menu, or shown because something needed them
-    for (const k of ["showEditor", "showConsole"]) {
+    for (const k of ["showEditor", "showConsole", "showSidebar"]) {
       on(k, (v) => (panel.querySelector(`[name="${k}"]`).checked = v));
     }
   });

@@ -548,6 +548,23 @@
 
   // ------------------------------------------------------------ build UI
   const inOwnWindow = document.body.classList.contains("model-window");
+  // The bar's buttons: a line icon with its name underneath, like the main toolbar.
+  const BAR_ICONS = {
+    undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
+    redo: '<path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>',
+    save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-7H7v7M7 3v4h8"/>',
+    saveas: '<path d="M12 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v3"/><path d="M7 3v4h8M7 21v-7h5"/><path d="M14.5 21v-2.5l5-5 2.5 2.5-5 5z"/>',
+    simulate: '<path d="M7 4.8v14.4a.8.8 0 0 0 1.2.7l11.2-7.2a.8.8 0 0 0 0-1.4L8.2 4.1A.8.8 0 0 0 7 4.8z" fill="currentColor" stroke="none"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/>',
+    codegen: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/><path d="M13.5 10.2a2.4 2.4 0 1 0 0 3.6"/>',
+    tune: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
+    popout: '<path d="M14 4h6v6M20 4l-8 8"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>',
+    dock: '<path d="M10 20H4v-6M4 20l8-8"/><path d="M6 10V6a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-4"/>',
+    close: '<path d="M6 6l12 12M18 6 6 18"/>',
+  };
+  const barIcon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${BAR_ICONS[name]}</svg>`;
+  const barButton = (act, label, title, cls = "") =>
+    `<button data-act="${act}" class="tool-btn ${cls}" title="${title}" aria-label="${title}">${barIcon(act)}<span class="lbl">${label}</span></button>`;
   function build() {
     const root = el("section", { class: "me hidden", "aria-label": "Block diagram editor" }, document.body);
     root.innerHTML = `
@@ -555,20 +572,20 @@
         <nav class="me-crumbs" aria-label="Subsystem path"></nav>
         <span class="me-file"></span>
         <span class="grow"></span>
-        <button data-act="undo" title="Undo (Ctrl/⌘ Z)">↶</button>
-        <button data-act="redo" title="Redo (Ctrl/⌘ Shift Z)">↷</button>
+        ${barButton("undo", "Undo", "Undo (Ctrl/⌘ Z)")}
+        ${barButton("redo", "Redo", "Redo (Ctrl/⌘ Shift Z)")}
         <span class="sep"></span>
-        <button data-act="save" title="Save model (Ctrl/⌘ S)">Save</button>
-        <button data-act="saveas" title="Save model as…">Save as…</button>
+        ${barButton("save", "Save", "Save model (Ctrl/⌘ S)")}
+        ${barButton("saveas", "Save as", "Save model as…")}
         <span class="sep"></span>
-        <button data-act="simulate" class="primary" title="Simulate and plot the scopes and outports">▶ Simulate</button>
-        <button data-act="codegen" title="Generate C code, or the whole program for the model's board">Generate C</button>
-        <button data-act="tune" class="hidden" title="Change parameters and watch signals while the program runs on the board">Live tuning</button>
+        ${barButton("simulate", "Simulate", "Simulate and plot the scopes and outports", "primary")}
+        ${barButton("codegen", "Generate C", "Generate C code, or the whole program for the model's board")}
+        ${barButton("tune", "Live tuning", "Change parameters and watch signals while the program runs on the board", "hidden")}
         <span class="sep"></span>
         ${inOwnWindow
-          ? '<button data-act="dock" title="Move the diagram back into the main window">↙ Main window</button>'
-          : `<button data-act="popout" title="Move the diagram to a window of its own">↗ Separate window</button>
-        <button data-act="close" title="Close this diagram">✕ Close</button>`}
+          ? barButton("dock", "Main window", "Move the diagram back into the main window")
+          : `${barButton("popout", "Window", "Move the diagram to a window of its own")}
+        ${barButton("close", "Close", "Close this diagram")}`}
       </header>
       <div class="me-body">
         <aside class="me-palette" aria-label="Block palette"></aside>
@@ -1664,6 +1681,8 @@
     const k = e.key.toLowerCase();
     // new, open and save: see fileCommand in app.js
     if (typing) return;
+    // beside the notebook: only when the diagram has the focus
+    if (document.body.dataset.split === "on" && !st.root.contains(document.activeElement)) return;
     if (modKey && k === "z") { e.preventDefault(); e.stopImmediatePropagation(); e.shiftKey ? restore(st.redo, st.undo) : restore(st.undo, st.redo); }
     else if (modKey && k === "y") { e.preventDefault(); e.stopImmediatePropagation(); restore(st.redo, st.undo); }
     else if (modKey && k === "d") { e.preventDefault(); e.stopImmediatePropagation(); if (!st.chart) duplicateSelection(); }
@@ -1744,8 +1763,9 @@
   function simulateButton() {
     const btn = st.root?.querySelector('[data-act="simulate"]');
     if (!btn) return;
-    btn.textContent = st.job ? "■ Stop" : "▶ Simulate";
+    btn.innerHTML = `${barIcon(st.job ? "stop" : "simulate")}<span class="lbl">${st.job ? "Stop" : "Simulate"}</span>`;
     btn.title = st.job ? "Stop the simulation" : "Simulate and plot the scopes and outports";
+    btn.setAttribute("aria-label", btn.title);
   }
 
   // Show the progress and the result of a running simulation.

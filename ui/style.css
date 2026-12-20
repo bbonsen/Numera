@@ -16,6 +16,7 @@
   --console-h: 220px; /* as chosen with the splitter */
   --console-shown: max(80px, min(var(--console-h), calc(100vh - 220px))); /* leaves room for the editor */
   --ui-size: 14px;
+  --side-col: var(--side-w, 280px); /* the sidebar, as wide as dragged; 0 when hidden */
   --code-size: 13.5px;
 }
 :root[data-theme="dark"] {
@@ -37,9 +38,10 @@
 html, body { height: 100%; margin: 0; }
 body {
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr);
+  /* sidebar | notebook | divider | diagram (side by side only) */
+  grid-template-columns: var(--side-col) minmax(0, 1fr) 0 0;
   grid-template-rows: auto auto minmax(0, 1fr) 6px var(--console-shown);
-  grid-template-areas: "top top" "side tabs" "side main" "side split" "side console";
+  grid-template-areas: "top top top top" "side tabs vdiv model" "side main vdiv model" "side split vdiv model" "side console vdiv model";
   background: var(--bg);
   color: var(--text);
   font: var(--ui-size)/1.45 var(--sans);
@@ -49,9 +51,39 @@ body {
    because the model editor covers them by line number. */
 [data-console="off"] body { grid-template-rows: auto auto 1fr 0 0; }
 [data-editor="off"][data-console="on"] body { grid-template-rows: auto 0 0 0 1fr; }
-body:not(.model-window) > .me { grid-area: 2 / 1 / 6 / 3; }
+body:not(.model-window) > .me { grid-area: 2 / 1 / 6 / 5; }
+/* the notebook and the diagram side by side */
+body[data-split="on"] { grid-template-columns: var(--side-col) minmax(260px, var(--nb-w, 1fr)) 5px minmax(380px, 1fr); }
+body[data-split="on"] > .me { grid-area: 2 / 4 / 6 / 5; z-index: 1; }
+body[data-split="on"] > .me { container: me / inline-size; }
+body[data-split="on"] .me .me-body { grid-template-columns: 150px minmax(0, 1fr) 220px; }
+/* a narrow diagram: the palette shows only the block icons (their names are in the tooltips) */
+@container me (max-width: 720px) {
+  body[data-split="on"] .me .me-body { grid-template-columns: 48px minmax(0, 1fr) 200px; }
+  body .me .me-palette { padding: 4px 3px 12px; }
+  body .me .me-palette .find { display: none; }
+  body .me .me-palette summary { font-size: 0; justify-content: center; padding: 4px 0; gap: 0; }
+  body .me .me-palette summary::before { font-size: 10px; }
+  body .me .me-palette .item { font-size: 0; justify-content: center; gap: 0; padding: 4px 0; }
+}
+.vsplit { grid-area: vdiv; display: none; cursor: col-resize; background: var(--line); }
+.vsplit:hover { background: var(--accent); }
+body[data-split="on"] .vsplit { display: block; }
 [data-editor="off"] main.notebook, [data-editor="off"] .doc-tabs, [data-console="off"] .console,
 [data-editor="off"] .splitter, [data-console="off"] .splitter { display: none; }
+[data-sidebar="off"] { --side-col: 0px; }
+[data-sidebar="off"] .sidebar { display: none; }
+/* side by side in a narrow window: no room for the sidebar */
+@media (max-width: 1100px) {
+  body[data-split="on"] { --side-col: 0px; }
+  body[data-split="on"] .sidebar { display: none; }
+}
+/* the toolbar's names go in a narrow window; the tooltips stay */
+@media (max-width: 1000px) {
+  button.tool-btn .lbl { display: none; }
+  button.tool-btn { min-width: 34px; height: 36px; }
+  .brand { font-size: 0; gap: 0; }
+}
 .no-panes { display: none; grid-area: main; place-self: center; text-align: center; color: var(--muted); }
 [data-editor="off"][data-console="off"] .no-panes { display: block; }
 button {
@@ -67,8 +99,10 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 /* ---------- toolbar ---------- */
 .toolbar {
   grid-area: top; display: flex; align-items: center; gap: 16px;
-  padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line);
+  padding: 4px 14px; background: var(--panel); border-bottom: 1px solid var(--line);
 }
+#btnSidebar { margin: 0 -8px 0 -6px; }
+[data-sidebar="on"] #btnSidebar { color: var(--text); }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 650; letter-spacing: .2px; }
 .logo {
   width: 22px; height: 22px; border-radius: 6px;
@@ -80,12 +114,14 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
   border-left: 2px solid #fff; border-bottom: 2px solid #fff; opacity: .9;
 }
 .view-switch { display: flex; flex: none; border: 1px solid var(--line); border-radius: 7px; padding: 2px; background: var(--bg); }
-.view-switch button { border: none; background: none; border-radius: 5px; padding: 2px 11px; color: var(--muted); }
+.view-switch button { display: inline-flex; align-items: center; border: none; background: none; border-radius: 5px; padding: 4px 9px; color: var(--muted); }
+.view-switch .icon { width: 19px; height: 19px; }
 .view-switch button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.view-switch button.dirty::before { content: "● "; color: var(--accent); }
-.view-switch button.away::after { content: " ↗"; }
+.view-switch button { position: relative; }
+.view-switch button.dirty::before { content: ""; position: absolute; top: 3px; right: 3px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+.view-switch button.away::after { content: "↗"; position: absolute; right: 0; bottom: 0; font-size: 10px; line-height: 1; }
 .actions button:disabled { opacity: .35; pointer-events: none; }
-.actions { display: flex; gap: 6px; align-items: center; margin-left: auto; }
+.actions { display: flex; gap: 2px; align-items: center; margin-left: auto; }
 .sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
 .status { display: flex; align-items: center; gap: 6px; color: var(--muted); min-width: 92px; }
 @media (max-width: 900px) { .status { min-width: 0; } #statusText { display: none; } .toolbar { gap: 10px; } }
@@ -96,8 +132,10 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 /* ---------- sidebar ---------- */
 .sidebar {
   grid-area: side; background: var(--panel); border-right: 1px solid var(--line);
-  display: flex; flex-direction: column; min-height: 0;
+  display: flex; flex-direction: column; min-height: 0; min-width: 0; position: relative;
 }
+.side-grip { position: absolute; top: 0; right: -3px; bottom: 0; width: 6px; cursor: col-resize; z-index: 2; }
+.side-grip:hover, .side-grip.dragging { background: var(--accent); opacity: .5; }
 .tabs { display: flex; border-bottom: 1px solid var(--line); }
 .tab { flex: 1; border: none; border-radius: 0; background: none; padding: 9px 0; color: var(--muted); border-bottom: 2px solid transparent; }
 .tab .icon { display: inline-block; width: 15px; height: 15px; margin-right: 5px; vertical-align: -2.5px; }
@@ -345,6 +383,17 @@ body.figure-window { display: flex; flex-direction: column; height: 100vh; }
 .script-mode .cell-tools [data-act="toggle"] { display: none; }
 
 /* ---------- icons ---------- */
+/* toolbar buttons: an icon with its name underneath (main window and block editor) */
+button.tool-btn {
+  display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  min-width: 44px; height: 42px; padding: 3px 5px; border: none; border-radius: 7px; background: none; color: var(--muted);
+}
+button.tool-btn .lbl { font-size: 10.5px; line-height: 1.1; white-space: nowrap; }
+button.tool-btn:hover { background: var(--accent-soft); color: var(--accent); }
+button.tool-btn.primary { background: none; color: var(--accent); }
+button.tool-btn.primary .icon { color: var(--accent); }
+button.tool-btn.primary:hover { background: var(--accent-soft); filter: none; }
+button.tool-btn:disabled { opacity: .35; pointer-events: none; }
 .icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; display: block; }
 button.icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0; border-color: transparent; background: transparent; color: var(--muted); }
 button.icon-btn:hover { background: var(--accent-soft); color: var(--accent); border-color: transparent; }

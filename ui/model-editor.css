@@ -20,6 +20,8 @@ body.model-window { display: block; }
 .me-file.dirty::before { content: "● "; color: var(--accent); }
 .me-bar .grow { flex: 1; }
 .me-bar button { white-space: nowrap; }
+.me-bar { padding-top: 3px; padding-bottom: 3px; gap: 4px 2px; }
+.me-bar .sep { width: 1px; height: 26px; background: var(--line); margin: 0 4px; }
 
 .me-body { display: grid; grid-template-columns: 184px 1fr 250px; min-height: 0; }
 
