@@ -290,12 +290,229 @@ pub fn solve_linear_system(eqs: &[Expr], vars: &[Expr]) -> Result<Vec<Expr>, Str
     crate::matrix::gauss_jordan(&mut rows, vars.len())
 }
 
+// ------------------------------------------------------------------ nonlinear systems
+
+/// The resultant of two polynomials in `v` (the determinant of their Sylvester matrix):
+/// zero exactly where they have a common root in `v`.
+pub fn resultant(p: &Expr, q: &Expr, v: &Expr) -> Result<Expr, String> {
+    let pc = coeffs(p, v).ok_or_else(|| format!("{p} is not a polynomial in {v}"))?;
+    let qc = coeffs(q, v).ok_or_else(|| format!("{q} is not a polynomial in {v}"))?;
+    let (m, n) = (pc.len() - 1, qc.len() - 1);
+    if m == 0 {
+        return Ok(p.clone());
+    }
+    if n == 0 {
+        return Ok(q.clone());
+    }
+    let size = m + n;
+    let mut s = crate::matrix::SymMatrix::zeros(size, size);
+    for r in 0..n {
+        for (k, c) in pc.iter().rev().enumerate() {
+            s.set(r, r + k, c.clone());
+        }
+    }
+    for r in 0..m {
+        for (k, c) in qc.iter().rev().enumerate() {
+            s.set(n + r, r + k, c.clone());
+        }
+    }
+    Ok(crate::algebra::expand_poly(&s.det()?))
+}
+
+type Assign = Vec<(Expr, Expr)>;
+
+fn numerator(e: &Expr) -> Expr {
+    crate::algebra::expand_poly(&numden(&cancel(e)).0)
+}
+
+fn degree_in(e: &Expr, v: &Expr) -> Option<usize> {
+    coeffs(e, v).map(|c| c.len() - 1)
+}
+
+/// Solve a system of equations (polynomial or not) for `vars`. Returns every solution
+/// found, each as values in the order of `vars`. Linear systems give one solution;
+/// polynomial systems are reduced by substitution and resultants; equations that can be
+/// solved for one unknown (`exp(x) == y`) are used for substitution.
+pub fn solve_system(eqs: &[Expr], vars: &[Expr]) -> Result<Vec<Vec<Expr>>, String> {
+    let fs: Vec<Expr> = eqs.iter().map(|e| numerator(&lhs_minus_rhs(e))).filter(|f| !f.is_zero()).collect();
+    if let Ok(s) = solve_linear_system(eqs, vars) {
+        return Ok(vec![s]);
+    }
+    let found = system_rec(&fs, vars, 0)?;
+    let mut out: Vec<Vec<Expr>> = Vec::new();
+    for a in found {
+        let vals: Vec<Expr> = vars.iter().map(|v| a.iter().find(|(w, _)| w == v).map(|(_, x)| simplify(x)).unwrap_or_else(|| v.clone())).collect();
+        let pairs: Assign = vars.iter().cloned().zip(vals.iter().cloned()).collect();
+        if !fs.iter().all(|f| satisfied(&crate::algebra::subs_many(f, &pairs))) {
+            continue;
+        }
+        if !vals.iter().zip(vars).all(|(s, v)| crate::assume::admits(v, s)) {
+            continue;
+        }
+        if !out.iter().any(|o| o.iter().zip(&vals).all(|(a, b)| a == b || crate::algebra::is_zero(&(a - b)))) {
+            out.push(vals);
+        }
+    }
+    // a stable order: real numeric solutions by their values
+    out.sort_by(|a, b| {
+        let key = |v: &[Expr]| v.iter().map(|x| eval_const(x).map(|z| (z.re, z.im)).unwrap_or((f64::INFINITY, 0.0))).collect::<Vec<_>>();
+        key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(out)
+}
+
+fn satisfied(e: &Expr) -> bool {
+    let s = simplify(e);
+    if s.is_zero() {
+        return true;
+    }
+    match eval_const(&s) {
+        Ok(z) => z.re.abs() < 1e-9 && z.im.abs() < 1e-9,
+        Err(_) => crate::algebra::is_zero(&s),
+    }
+}
+
+fn system_rec(fs: &[Expr], vars: &[Expr], depth: usize) -> Result<Vec<Assign>, String> {
+    if depth > 12 {
+        return Err("the system is too large to solve symbolically".into());
+    }
+    let fs: Vec<Expr> = fs.iter().map(numerator).filter(|f| !f.is_zero()).collect();
+    let live: Vec<Expr> = vars.iter().filter(|v| fs.iter().any(|f| !f.free_of(v))).cloned().collect();
+    // an equation without unknowns: consistent or not
+    for f in &fs {
+        if live.iter().all(|v| f.free_of(v)) && !satisfied(f) && f.is_constant() {
+            return Ok(vec![]);
+        }
+    }
+    if live.is_empty() {
+        return Ok(vec![vec![]]);
+    }
+    let fs: Vec<Expr> = fs.into_iter().filter(|f| live.iter().any(|v| !f.free_of(v))).collect();
+    let branch = |i: usize, v: &Expr, values: Vec<Expr>| -> Result<Vec<Assign>, String> {
+        let rest_vars: Vec<Expr> = live.iter().filter(|w| *w != v).cloned().collect();
+        let mut out = Vec::new();
+        for val in values {
+            let others: Vec<Expr> = fs.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, f)| subs(f, v, &val)).collect();
+            for mut a in system_rec(&others, &rest_vars, depth + 1)? {
+                let vv = simplify(&crate::algebra::subs_many(&val, &a));
+                a.push((v.clone(), vv));
+                out.push(a);
+            }
+        }
+        Ok(out)
+    };
+    // 1. an equation linear in one unknown with a constant coefficient, then any linear one
+    for want_const in [true, false] {
+        for (i, f) in fs.iter().enumerate() {
+            for v in &live {
+                let Some(c) = coeffs(f, v).filter(|c| c.len() == 2) else { continue };
+                if want_const && !c[1].is_constant() {
+                    continue;
+                }
+                if c[1].is_zero() {
+                    continue;
+                }
+                return branch(i, v, vec![simplify(&(c[0].neg() / c[1].clone()))]);
+            }
+        }
+    }
+    // 2. an equation in one unknown
+    for (i, f) in fs.iter().enumerate() {
+        let inside: Vec<&Expr> = live.iter().filter(|v| !f.free_of(v)).collect();
+        if inside.len() == 1 {
+            let v = inside[0].clone();
+            return branch(i, &v, solve(f, &v)?);
+        }
+    }
+    // 3. polynomial elimination by resultants
+    let poly = fs.iter().all(|f| live.iter().all(|v| coeffs(f, v).is_some()));
+    if poly && fs.len() >= 2 {
+        // eliminate the unknown of lowest total degree in the equation of lowest degree
+        let v = live
+            .iter()
+            .min_by_key(|v| fs.iter().filter_map(|f| degree_in(f, v)).filter(|&d| d > 0).min().unwrap_or(usize::MAX))
+            .unwrap()
+            .clone();
+        let (i0, f0) = fs
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.free_of(&v))
+            .min_by_key(|(_, f)| degree_in(f, &v).unwrap_or(usize::MAX))
+            .map(|(i, f)| (i, f.clone()))
+            .unwrap();
+        let mut reduced = Vec::new();
+        for (j, f) in fs.iter().enumerate() {
+            if j == i0 {
+                continue;
+            }
+            if f.free_of(&v) {
+                reduced.push(f.clone());
+            } else {
+                let r = resultant(&f0, f, &v)?;
+                if r.size() > 4000 {
+                    return Err("the resultants grow too large; try fewer unknowns or solve numerically".into());
+                }
+                reduced.push(crate::poly::factor(&r));
+            }
+        }
+        if reduced.is_empty() {
+            return Err(format!("the system is underdetermined: one equation is left for {} unknowns", live.len()));
+        }
+        let rest_vars: Vec<Expr> = live.iter().filter(|w| **w != v).cloned().collect();
+        let mut out = Vec::new();
+        for a in system_rec(&reduced, &rest_vars, depth + 1)? {
+            let g = numerator(&crate::algebra::subs_many(&f0, &a));
+            if g.free_of(&v) {
+                continue;
+            }
+            for val in solve(&g, &v).unwrap_or_default() {
+                let mut b = a.clone();
+                b.push((v.clone(), val));
+                out.push(b);
+            }
+        }
+        return Ok(out);
+    }
+    // 4. solve some equation for some unknown (exp(x) == y, sin(x) == y/2)
+    for (i, f) in fs.iter().enumerate() {
+        for v in &live {
+            if let Ok(vals) = solve(f, v) {
+                if !vals.is_empty() && vals.iter().all(|x| x.free_of(v)) {
+                    return branch(i, v, vals);
+                }
+            }
+        }
+    }
+    Err("could not solve the system symbolically".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn x() -> Expr {
         Expr::sym("x")
+    }
+
+    #[test]
+    fn nonlinear_systems() {
+        let (x, y) = (x(), Expr::sym("y"));
+        let show = |s: Vec<Vec<Expr>>| s.iter().map(|v| v.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", ")).collect::<Vec<_>>();
+        // circle and line
+        let s = solve_system(&[Expr::equation(x.powi(2) + y.powi(2), Expr::int(25)), Expr::equation(x.clone() - y.clone(), Expr::one())], &[x.clone(), y.clone()]).unwrap();
+        assert_eq!(show(s), ["-3, -4", "4, 3"]);
+        // two conics, by resultants
+        let s = solve_system(&[x.powi(2) + y.powi(2) - Expr::int(4), x.clone() * y.clone() - Expr::one()], &[x.clone(), y.clone()]).unwrap();
+        assert_eq!(s.len(), 4);
+        // x*y = 6, x + y = 5
+        let s = solve_system(&[x.clone() * y.clone() - Expr::int(6), x.clone() + y.clone() - Expr::int(5)], &[x.clone(), y.clone()]).unwrap();
+        assert_eq!(show(s), ["2, 3", "3, 2"]);
+        // non-polynomial: exp(x) = y, y = 2
+        let s = solve_system(&[Expr::equation(x.exp(), y.clone()), Expr::equation(y.clone(), Expr::int(2))], &[x.clone(), y.clone()]).unwrap();
+        assert_eq!(show(s), ["log(2), 2"]);
+        // inconsistent
+        let s = solve_system(&[x.powi(2) + y.powi(2) + Expr::one(), x.clone() - y.clone()], &[x.clone(), y.clone()]).unwrap();
+        assert!(s.iter().all(|v| v.iter().any(|e| e.contains(&Expr::i()))));
     }
 
     fn sols(e: Expr) -> Vec<String> {

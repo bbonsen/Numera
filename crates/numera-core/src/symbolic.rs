@@ -28,6 +28,51 @@ fn one(v: Value) -> Result<Vec<Value>> {
 fn arg(a: &[Value], i: usize) -> Result<&Value> {
     a.get(i).ok_or_else(|| Error::msg(format!("missing argument {}", i + 1)))
 }
+/// `'IgnoreAnalyticConstraints', true` among the arguments.
+fn ignore_flag(a: &[Value]) -> bool {
+    a.iter().enumerate().any(|(i, v)| {
+        matches!(v, Value::Str(s) if s.eq_ignore_ascii_case("IgnoreAnalyticConstraints"))
+            && match a.get(i + 1) {
+                Some(Value::Bool(m)) | Some(Value::Num(m)) => m.data.first().is_some_and(|&x| x != 0.0),
+                _ => true,
+            }
+    })
+}
+
+/// The variables of a vector-calculus call: given, else the function's own, else its symbols.
+fn field_vars(f: &SymMatrix, a: &[Value]) -> Result<Vec<Expr>> {
+    Ok(match a.get(1) {
+        Some(v) => vars_of(v, 1)?,
+        None if !f.args.is_empty() => f.args.clone(),
+        None => symbols_of(f),
+    })
+}
+
+fn simplify_builtin(a: &[Value]) -> Result<Vec<Value>> {
+    let f = sym_arg(a, 0)?;
+    let mut steps = 0usize;
+    let mut i = 1;
+    while i < a.len() {
+        match &a[i] {
+            Value::Str(s) if s.eq_ignore_ascii_case("Steps") => {
+                steps = match a.get(i + 1) {
+                    Some(Value::Num(m)) if m.data.len() == 1 && m.data[0] >= 1.0 => m.data[0].min(1000.0) as usize,
+                    _ => return Err(Error::msg("simplify: 'Steps' needs a positive number").hint("e.g. simplify(f, 'Steps', 20)")),
+                };
+                i += 2;
+            }
+            Value::Str(s) if s.eq_ignore_ascii_case("IgnoreAnalyticConstraints") => i += 2,
+            Value::Str(s) => {
+                return Err(Error::msg(format!("simplify: unknown option '{s}'")).hint("options are 'Steps', n and 'IgnoreAnalyticConstraints', true"))
+            }
+            _ => return Err(Error::msg("simplify takes options as name-value pairs").hint("e.g. simplify(f, 'Steps', 20)")),
+        }
+    }
+    let ignore = ignore_flag(a);
+    let run = |e: &Expr| if steps > 0 { cas::rewrite::simplify_steps(e, steps) } else { cas::simplify(e) };
+    one(sym_val(f.map(|e| if ignore { cas::rewrite::ignore_analytic(e, || run(e)) } else { run(e) })))
+}
+
 fn opt_flag(a: &[Value], name: &str) -> bool {
     a.iter().any(|v| matches!(v, Value::Str(s) if s.eq_ignore_ascii_case(name)))
 }
@@ -483,7 +528,7 @@ fn sym_to_ast(e: &Expr) -> Result<ast::Expr> {
             };
             bin(op, sym_to_ast(a)?, sym_to_ast(b)?)
         }
-        Node::Ufun(..) => return Err(Error::msg(format!("{e} is an unknown function, which has no numeric value"))),
+        Node::Ufun(..) | Node::Pfun(..) => return Err(Error::msg(format!("{e} is an unknown function, which has no numeric value"))),
     })
 }
 
@@ -745,14 +790,27 @@ fn solve_builtin(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
         let n = s.len();
         return one(sym_val(SymMatrix::new(n, 1, s)));
     }
-    let s = cas::solve_linear_system(&eqs.data, &vars).map_err(|e| {
-        Error::msg(e).hint("solve handles one equation in one unknown, or linear systems such as solve([x + y == 3, x - y == 1], [x y])")
+    let sols = cas::solve::solve_system(&eqs.data, &vars).map_err(|e| {
+        Error::msg(format!("solve: {e}")).hint("solve handles one equation, linear systems and polynomial systems: solve([x^2 + y^2 == 25, x - y == 1], [x y])")
     })?;
+    // one column of solutions per unknown
+    let cols: Vec<Value> = (0..vars.len())
+        .map(|k| {
+            let c: Vec<Expr> = sols.iter().map(|s| s[k].clone()).collect();
+            let n = c.len();
+            sym_val(SymMatrix::new(n, 1, c))
+        })
+        .collect();
     if nargout > 1 {
-        return Ok(s.into_iter().map(scalar_val).collect());
+        return Ok(cols);
     }
-    let n = s.len();
-    one(sym_val(SymMatrix::new(n, 1, s)))
+    // one output: a struct with a field per unknown, as MATLAB returns
+    one(unknowns_struct(&vars, cols))
+}
+
+fn unknowns_struct(vars: &[Expr], cols: Vec<Value>) -> Value {
+    let fields = vars.iter().map(|v| v.to_string()).zip(cols).collect();
+    Value::Struct(Rc::new(crate::containers::StructArray::scalar(fields)))
 }
 
 fn subs_builtin(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
@@ -930,7 +988,42 @@ pub fn register(it: &mut Interpreter) {
         "int(f) or int(f, x) — antiderivative; int(f, x, a, b) — definite integral.\n  Handles polynomials, rational functions (partial fractions), exp/sin/cos/log of linear arguments,\n  integration by parts for polynomial × exp/sin/cos/log, and substitution.",
         |_, a, _| int_builtin(&a),
     );
-    it.register("simplify", "simplify(f) — simplest equivalent form (cancels fractions, factors, uses sin^2 + cos^2 = 1)", simple("simplify", cas::simplify));
+    it.register(
+        "simplify",
+        "simplify(f) — simplest equivalent form (cancels fractions, factors, uses sin^2 + cos^2 = 1);\n  simplify(f, 'Steps', n) — search longer, also through exp and sin/cos forms (cosh(x)^2 - sinh(x)^2 → 1);\n  simplify(f, 'IgnoreAnalyticConstraints', true) — treat every symbol as positive (sqrt(x^2) → x, log(a*b) → log(a) + log(b))",
+        |_, a, _| simplify_builtin(&a),
+    );
+    it.register(
+        "rewrite",
+        "rewrite(f, target) — write f with other functions: 'exp' (trig and hyperbolic as exponentials), 'sincos', 'sin', 'cos',\n  'tan' (half-angle tangents), 'sinhcosh', 'log' (inverse trig as logarithms)",
+        |_, a, _| {
+            let f = sym_arg(&a, 0)?;
+            let target = match a.get(1) {
+                Some(Value::Str(s)) => s.to_lowercase(),
+                _ => return Err(Error::msg("rewrite(f, target): give the target as text").hint("e.g. rewrite(sin(x), 'exp')")),
+            };
+            one(map_result(&f, |e| cas::rewrite::rewrite(e, &target))?)
+        },
+    );
+    it.register(
+        "combine",
+        "combine(f) or combine(f, 'log') — log(a) + 2*log(b) → log(a*b^2) for positive arguments; combine(f, 'sincos') — products of sin/cos as sums;\n  combine(f, 'log', 'IgnoreAnalyticConstraints', true) — combine logs whatever the signs",
+        |_, a, _| {
+            let f = sym_arg(&a, 0)?;
+            let how = match a.get(1) {
+                Some(Value::Str(s)) if !s.eq_ignore_ascii_case("IgnoreAnalyticConstraints") => s.to_lowercase(),
+                _ => "log".to_string(),
+            };
+            let ignore = ignore_flag(&a);
+            one(map_result(&f, |e| {
+                if ignore {
+                    cas::rewrite::ignore_analytic(e, || cas::rewrite::combine(e, &how))
+                } else {
+                    cas::rewrite::combine(e, &how)
+                }
+            })?)
+        },
+    );
     it.register("expand", "expand(f) — multiply out products and powers of sums; expands sin/cos of sums", simple("expand", cas::expand));
     it.register(
         "factor",
@@ -984,6 +1077,47 @@ pub fn register(it: &mut Interpreter) {
             None => symbols_of(&f),
         };
         one(sym_val(f.jacobian(&vars)))
+    });
+    it.register("gradient", "gradient(f, [x y z]) — column of partial derivatives of a scalar f (variables default to f's own)", |_, a, _| {
+        let f = sym_arg(&a, 0)?;
+        let vars = field_vars(&f, &a)?;
+        if !f.is_scalar() {
+            return Err(Error::msg("gradient takes a scalar expression").hint("for a vector function use jacobian(F, vars)"));
+        }
+        let n = vars.len();
+        let mut g = SymMatrix::new(n, 1, vars.iter().map(|v| cas::simplify(&calculus::diff(&f.data[0], v))).collect());
+        g.args = f.args.clone();
+        one(sym_val(g))
+    });
+    it.register("divergence", "divergence(V, [x y z]) — sum of dV_i/dx_i of a vector field", |_, a, _| {
+        let f = sym_arg(&a, 0)?;
+        let vars = field_vars(&f, &a)?;
+        if f.numel() != vars.len() {
+            return Err(Error::msg(format!("divergence: the field has {} components but there are {} variables", f.numel(), vars.len())));
+        }
+        let mut d = SymMatrix::scalar(cas::simplify(&Expr::add(f.data.iter().zip(&vars).map(|(c, v)| calculus::diff(c, v)).collect())));
+        d.args = f.args.clone();
+        one(sym_val(d))
+    });
+    it.register("curl", "curl(V, [x y z]) — curl of a three-dimensional vector field", |_, a, _| {
+        let f = sym_arg(&a, 0)?;
+        let vars = field_vars(&f, &a)?;
+        if f.numel() != 3 || vars.len() != 3 {
+            return Err(Error::msg("curl needs a field with three components and three variables").hint("e.g. curl([y; -x; 0], [x y z])"));
+        }
+        let (v, x) = (&f.data, &vars);
+        let d = |i: usize, j: usize| calculus::diff(&v[i], &x[j]);
+        let c = [d(2, 1) - d(1, 2), d(0, 2) - d(2, 0), d(1, 0) - d(0, 1)];
+        let mut m = SymMatrix::new(3, 1, c.iter().map(cas::simplify).collect());
+        m.args = f.args.clone();
+        one(sym_val(m))
+    });
+    it.register("laplacian", "laplacian(f, [x y z]) — sum of second partial derivatives of a scalar f", |_, a, _| {
+        let f = sym_arg(&a, 0)?;
+        let vars = field_vars(&f, &a)?;
+        let mut m = f.map(|e| cas::simplify(&Expr::add(vars.iter().map(|v| calculus::diff(&calculus::diff(e, v), v)).collect())));
+        m.args = f.args.clone();
+        one(sym_val(m))
     });
     it.register("hessian", "hessian(f, [x y]) — matrix of second derivatives of a scalar expression", |_, a, _| {
         let f = sym_arg(&a, 0)?;
@@ -1080,11 +1214,18 @@ fn syms_builtin(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
             if !is_name(f) || vars.iter().any(|v| !is_name(v)) {
                 return Err(Error::msg(format!("`{w}` is not a valid function declaration")).hint("e.g. syms y(t)"));
             }
-            if vars.len() != 1 {
-                return Err(Error::msg("unknown functions of several variables (for PDEs) are not supported").hint(format!(
-                    "for a known function, create the variables and assign it: syms {}; {w} = …",
-                    vars.join(" ")
-                )));
+            if vars.len() > 1 {
+                // f(x, y): an unknown function of several variables
+                let xs: Vec<Expr> = vars.iter().map(|v| Expr::sym(v)).collect();
+                for (v, x) in vars.iter().zip(&xs) {
+                    if it.get_var(v).is_none() {
+                        it.set_var(v, scalar_val(x.clone()));
+                    }
+                }
+                let mut m = SymMatrix::scalar(Expr::pfun(f, xs.clone(), vec![0; xs.len()]));
+                m.args = xs;
+                it.set_var(f, sym_val(m));
+                continue;
             }
             let t = Expr::sym(vars[0]);
             if it.get_var(vars[0]).is_none() {
@@ -1236,8 +1377,9 @@ fn dsolve_builtin(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
     if nargout > 1 {
         return Ok(sols.iter().map(|s| scalar_val(s.values[0].clone())).collect());
     }
-    // one output for a system: a column in alphabetical order of the unknowns
-    one(sym_val(SymMatrix::new(sols.len(), 1, sols.iter().map(|s| s.values[0].clone()).collect())))
+    // one output for a system: a struct with a field per unknown
+    let names: Vec<Expr> = sols.iter().map(|s| Expr::sym(&s.name)).collect();
+    one(unknowns_struct(&names, sols.iter().map(|s| scalar_val(s.values[0].clone())).collect()))
 }
 
 fn assume_builtin(a: &[Value], replace: bool) -> Result<Vec<Value>> {
