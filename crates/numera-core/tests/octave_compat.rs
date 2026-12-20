@@ -226,6 +226,46 @@ const CASES: &[(&str, &str, Want)] = &[
     ("x = angle(-1);", "x", N(&[std::f64::consts::PI])),
     ("x = exp(1i * pi / 2);", "x", C(&[0.0], &[1.0])),
     ("x = [1+1i 2] == [1+1i 2];", "x", B(&[1.0, 1.0])),
+    // ---- containers.Map ----
+    ("m = containers.Map(); m('b') = 2; m('a') = 1; x = m.Count;", "x", N(&[2.0])),
+    ("m = containers.Map({'b', 'a'}, {2, 1}); k = keys(m); x = k{1};", "x", T("a")), // keys are sorted
+    ("m = containers.Map({'a', 'b'}, {1, 2}); x = cell2mat(values(m, {'b', 'a'}));", "x", N(&[2.0, 1.0])),
+    ("m = containers.Map({'a'}, {1}); x = isKey(m, {'a', 'z'});", "x", B(&[1.0, 0.0])),
+    ("m = containers.Map(); n = m; n('k') = 5; x = m('k');", "x", N(&[5.0])), // a handle: copies share the map
+    ("m = containers.Map({'a', 'b'}, {1, 2}); remove(m, 'a'); x = length(m);", "x", N(&[1.0])),
+    ("m = containers.Map([3 1], {'c', 'a'}); x = cell2mat(keys(m));", "x", N(&[1.0, 3.0])),
+    ("m = containers.Map('KeyType', 'double', 'ValueType', 'any'); x = m.KeyType;", "x", T("double")),
+    ("m = containers.Map(); x = class(m);", "x", T("containers.Map")),
+    ("x = isempty(containers.Map());", "x", B(&[1.0])),
+    ("m = containers.Map({'a'}, {1}); x = size(m);", "x", N(&[1.0, 1.0])),
+    ("m = containers.Map('one', 1); x = m('one');", "x", N(&[1.0])),
+    // ---- inputParser ----
+    ("p = inputParser; addRequired(p, 'w'); addOptional(p, 'h', 1); parse(p, 2); x = p.Results.h;", "x", N(&[1.0])),
+    ("p = inputParser; addRequired(p, 'w'); addOptional(p, 'h', 1); parse(p, 2, 5); x = p.Results.h;", "x", N(&[5.0])),
+    ("p = inputParser; addParameter(p, 'Tol', 1e-3); parse(p, 'tol', 0.1); x = p.Results.Tol;", "x", N(&[0.1])),
+    ("p = inputParser; addParameter(p, 'Tolerance', 1); parse(p, 'Tol', 2); x = p.Results.Tolerance;", "x", N(&[2.0])), // partial matching
+    ("p = inputParser; addParameter(p, 'a', 1); addParameter(p, 'b', 2); parse(p, 'b', 3); u = p.UsingDefaults; x = u{1};", "x", T("a")),
+    ("p = inputParser; addParameter(p, 'b', 1); addParameter(p, 'a', 2); parse(p); x = fieldnames(p.Results); x = x{1};", "x", T("a")), // sorted fields
+    ("p = inputParser; addParameter(p, 'n', 1); s.n = 4; parse(p, s); x = p.Results.n;", "x", N(&[4.0])), // StructExpand
+    ("p = inputParser; p.KeepUnmatched = true; parse(p, 'z', 9); x = p.Unmatched.z;", "x", N(&[9.0])),
+    ("p = inputParser; addParameter(p, 'n', 1, @isnumeric); try, parse(p, 'n', 'x'); x = 0; catch, x = 1; end", "x", N(&[1.0])),
+    ("p = inputParser; addParameter(p, 'n', 1); try, parse(p, 'm', 2); x = 0; catch, x = 1; end", "x", N(&[1.0])),
+    ("p = inputParser; x = p.PartialMatching;", "x", B(&[1.0])),
+    // ---- type checks and validators ----
+    ("x = [isnumeric(1), isnumeric(true), isnumeric('a'), isnumeric(1i)];", "x", B(&[1.0, 0.0, 0.0, 1.0])),
+    ("x = [isscalar(5), isscalar([1 2]), isvector([1 2]), isvector(5), isvector(zeros(2))];", "x", B(&[1.0, 0.0, 1.0, 1.0, 0.0])),
+    ("x = [isrow([1 2]), iscolumn([1 2]), isrow('abc')];", "x", B(&[1.0, 0.0, 1.0])),
+    ("x = [isa(1, 'double'), isa(1, 'numeric'), isa(1, 'float'), isa(true, 'numeric'), isa('a', 'char')];", "x", B(&[1.0, 1.0, 1.0, 0.0, 1.0])),
+    ("x = [islogical(true), islogical(1), isfloat(2), isobject(containers.Map), isobject(1)];", "x", B(&[1.0, 0.0, 1.0, 1.0, 0.0])),
+    ("try, mustBePositive([1 -1]); x = 0; catch e, x = e.message; end", "x", T("Value must be positive.")),
+    ("try, mustBeMember('c', {'a', 'b'}); x = 0; catch, x = 1; end", "x", N(&[1.0])),
+    ("mustBeInteger(3); mustBeFinite(1); mustBeNumeric(2); x = 1;", "x", N(&[1.0])),
+    // ---- name-value options of builtins ----
+    ("x = class(cellfun(@(v) v, {1, 2}, 'UniformOutput', false));", "x", T("cell")),
+    ("x = class(arrayfun(@(v) v, [1 2], 'uniformoutput', false));", "x", T("cell")),
+    // ---- complex values in symbolic expressions ----
+    ("syms t; x = double(subs(t^2, t, 1i));", "x", N(&[-1.0])),
+    ("syms t; x = double(subs(t + 2i, t, 1));", "x", C(&[1.0], &[2.0])),
 ];
 
 fn check(code: &str, var: &str, want: &Want) -> Result<(), String> {
