@@ -12,7 +12,7 @@
 
 use crate::algebra::{cancel, expand, is_zero, numden, simplify, subs};
 use crate::calculus::diff;
-use crate::expr::{Expr, Func, Node};
+use crate::expr::{Const, Expr, Func, Node};
 use crate::num::Num;
 
 /// The direction of a limit.
@@ -309,12 +309,29 @@ impl Ctx {
         // exp(p + q·log t) = e^p · t^q
         let mut tpow = Num::ZERO;
         if c0.contains(&self.logt) {
-            let cs = crate::algebra::coeffs(&expand(&c0), &self.logt).ok_or(Fail::Unknown("log".into()))?;
-            if cs.len() > 2 || cs[1].as_num().is_none() {
-                return unknown("an exponential of a logarithm");
+            // terms q·log t become t^q; terms that stay bounded as log t → −∞ (1/log t)
+            // remain in the coefficient
+            let mut keep = Vec::new();
+            for term in expand(&c0).terms() {
+                if term.free_of(&self.logt) {
+                    keep.push(term);
+                    continue;
+                }
+                let q = cancel(&(term.clone() / self.logt.clone()));
+                if let Some(n) = q.as_num() {
+                    tpow = tpow.add(n);
+                    continue;
+                }
+                let bounded = term.factors().iter().all(|f| match f.node() {
+                    Node::Pow(b, k) if *b == self.logt => k.as_num().is_some_and(|k| k.is_negative()),
+                    _ => f.free_of(&self.logt),
+                });
+                if !bounded {
+                    return unknown("an exponential of a logarithm");
+                }
+                keep.push(term);
             }
-            tpow = cs[1].as_num().unwrap();
-            c0 = cs[0].clone();
+            c0 = Expr::add(keep);
         }
         if a.order.is_some_and(|o| !o.is_positive()) {
             return Err(Fail::Prec);
@@ -764,8 +781,7 @@ pub fn limit(f: &Expr, x: &Expr, a: &Expr, dir: Dir) -> Result<Expr, String> {
     let t = Expr::sym("\u{1}t0");
     let av = a.as_num().map(|n| n.to_f64());
     if let Some(v) = av.filter(|v| v.is_infinite()) {
-        let sub = if v > 0.0 { t.recip() } else { t.recip().neg() };
-        return limit_zero_right(&subs(f, x, &sub), &t, 0);
+        return limit_at_infinity(f, x, v > 0.0, 0);
     }
     if !a.free_of(x) {
         return Err("the limit point must not depend on the variable".into());
@@ -790,6 +806,46 @@ pub fn limit(f: &Expr, x: &Expr, a: &Expr, dir: Dir) -> Result<Expr, String> {
             let same = r == l || (!has_inf(&r) && !has_inf(&l) && !has_nan(&r) && is_zero(&(&r - &l)));
             Ok(if same { r } else { nan() })
         }
+    }
+}
+
+/// `x → ±∞`. Nested exponentials (`e^(e^x)`) are beyond one exponential scale, so on
+/// failure the variable is rescaled, `x = ±log(u)` with `u → ∞`, which lowers every tower
+/// by one level (`e^(e^x) = e^u`, `e^(kx) = u^k`, `x = log u`), up to three times.
+fn limit_at_infinity(f: &Expr, x: &Expr, positive: bool, level: usize) -> Result<Expr, String> {
+    let t = Expr::sym("\u{1}t0");
+    let sub = if positive { t.recip() } else { t.recip().neg() };
+    let u = Expr::sym(&format!("\u{1}u{level}"));
+    let lx = if positive { u.log() } else { u.log().neg() };
+    // an exponential inside an exponent: its exponentially small parts matter
+    // (e^(x + e^(-x)) − e^x → 1), so rescale before expanding
+    if level < 3 && nested_exp(f, x, false) {
+        if let Ok(r) = limit_at_infinity(&subs(f, x, &lx), &u, true, level + 1) {
+            return Ok(r);
+        }
+    }
+    match limit_zero_right(&subs(f, x, &sub), &t, 0) {
+        Ok(r) => Ok(r),
+        Err(e) if level < 3 && has_exp_of(f, x) => limit_at_infinity(&subs(f, x, &lx), &u, true, level + 1).map_err(|_| e),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether an exponential of `x` occurs inside an exponent (or inside a hyperbolic function).
+fn nested_exp(e: &Expr, x: &Expr, inside: bool) -> bool {
+    match e.node() {
+        Node::Pow(b, p) if matches!(b.node(), Node::Const(Const::E)) && !p.free_of(x) => inside || nested_exp(p, x, true),
+        Node::Fun(Func::Sinh | Func::Cosh | Func::Tanh, u) if !u.free_of(x) => inside || nested_exp(u, x, true),
+        _ => e.args().iter().any(|c| nested_exp(c, x, inside)),
+    }
+}
+
+/// Whether `x` occurs in an exponent.
+fn has_exp_of(e: &Expr, x: &Expr) -> bool {
+    match e.node() {
+        Node::Pow(b, p) if matches!(b.node(), Node::Const(Const::E)) && !p.free_of(x) => true,
+        Node::Fun(Func::Sinh | Func::Cosh | Func::Tanh, u) if !u.free_of(x) => true,
+        _ => e.args().iter().any(|c| has_exp_of(c, x)),
     }
 }
 
@@ -875,6 +931,14 @@ mod tests {
         let f = (Expr::int(-2) * x()).exp() * (x().exp() * c(r3 * x()) - (Expr::int(2) * x()).exp());
         assert_eq!(lim(f, inf(), Dir::Both), "-1");
         assert_eq!(lim(x().exp() * s(x()), inf(), Dir::Both), "NaN");
+        // nested exponentials, by rescaling x = log(u)
+        let e = |u: Expr| u.exp();
+        assert_eq!(lim(e(x() + e(x().neg())) - e(x()), inf(), Dir::Both), "1");
+        assert_eq!(lim(e(e(x())) / x().powi(100), inf(), Dir::Both), "Inf");
+        assert_eq!(lim(e(e(x()).neg()) * e(x()).powi(5), inf(), Dir::Both), "0");
+        // Gruntz's example
+        let g = e(x()) * (e(x().recip() - e(x().neg())) - e(x().recip()));
+        assert_eq!(lim(g, inf(), Dir::Both), "-1");
     }
 
     #[test]

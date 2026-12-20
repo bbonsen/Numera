@@ -13,6 +13,8 @@
     ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double"],
     ["Creating & shaping arrays", "zeros ones eye rand randn rng linspace meshgrid repmat diag reshape horzcat transpose size length numel isempty find sort"],
     ["Structs & cells", "struct fieldnames isfield rmfield getfield setfield isstruct struct2cell cell iscell iscellstr cellfun arrayfun num2cell cell2mat deal"],
+    ["Maps & argument parsing", "containers.Map keys values isKey remove inputParser addRequired addOptional addParameter addParamValue parse"],
+    ["Type checks & validators", "isnumeric islogical isfloat isinteger isscalar isvector isrow iscolumn ismatrix isobject isa mustBeNumeric mustBeNumericOrLogical mustBePositive mustBeNonnegative mustBeInteger mustBeFinite mustBeNonempty mustBeText mustBeMember"],
     ["Complex numbers", "i j complex real imag conj angle isreal iscomplex"],
     ["Elementary math", "abs sign sqrt exp log log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh hypot floor ceil round fix mod rem deg2rad rad2deg isnan xor isequal"],
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
@@ -22,7 +24,7 @@
     ["Typeset math", "latex show"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift posixtime datenum exceltime isdatetime isduration isnat"],
-    ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden diff int taylor solve jacobian hessian isAlways vpa double matlabFunction sym2poly poly2sym symvar"],
+    ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn"],
     ["Simulation", "simulate"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
@@ -124,6 +126,21 @@ fieldnames(p)
 c = {1, "two", [3 4]};  % cell array: any values
 c{3}(2)
 cellfun(@numel, c)</pre>
+<h3>Maps</h3>
+<pre class="ex">m = containers.Map();   % text keys, any values
+m('pump') = 12;
+m('fan') = 3;
+keys(m)                 % sorted: {'fan', 'pump'}
+isKey(m, 'valve')</pre>
+<h3>Name-value arguments</h3>
+<pre class="ex">function r = area_of(w, varargin)
+  p = inputParser;
+  addRequired(p, 'w', @(x) isnumeric(x) && x > 0);
+  addParameter(p, 'Units', 'm', @ischar);
+  parse(p, w, varargin{:});
+  r = p.Results;
+end
+area_of(2, 'units', 'cm')</pre>
 <h3>Complex numbers</h3>
 <pre class="ex">z = 3 + 4i;
 [abs(z), angle(z)]
@@ -220,7 +237,15 @@ factor(x^4 + 4)</pre>
 <pre class="ex">syms x
 show("\\frac{d}{dx}\\sin^2 x", diff(sin(x)^2, x))</pre>
 <p><code>show</code> typesets a result; <code>latex(f)</code> gives its LaTeX source.
-Rational functions of <code>s</code> convert to transfer functions with <code>tf(f)</code>.</p>`,
+Rational functions of <code>s</code> convert to transfer functions with <code>tf(f)</code>.</p>
+<pre class="ex">syms y(t)
+dsolve(diff(y, t, 2) + y == 0, y(0) == 1)
+S = solve([x^2 + a^2 == 25, x - a == 1], [x a])
+limit(exp(x + exp(-x)) - exp(x), x, Inf)
+gradient(x^2*a, [x a])</pre>
+<p>Systems return a struct (<code>S.x</code>), or one column per unknown with
+<code>[xs, as] = solve(...)</code>. <code>syms f(x, y)</code> declares an unknown function of
+several variables.</p>`,
     },
     {
       id: "control",
@@ -265,12 +290,15 @@ plot(t, Y(:, 1))</pre>
 <code>numera codegen model.nmodel.json -o firmware/</code> (plain C99 for microcontrollers).</p>
 <p><b>Programs for a board.</b> Choose a <b>Board</b> in the model's settings (click the background) and use the blocks of
 the <b>Hardware</b> group: digital and analog inputs, digital and PWM outputs, encoders,
-serial lines of numbers, CAN messages. <b>Generate C</b> then makes a
+serial lines of numbers, CAN messages, and devices on the I²C and SPI buses such as converters and sensors. <b>Generate C</b> then makes a
 complete project that builds with CMake: firmware for an STM32 board, or a Linux program for a Raspberry Pi. Its README says how to
 build and start it. Clashes between
 pins or timers show in the model's settings. Write your own code in <code>src/user.c</code>, which is never overwritten.</p>
 <p>Set <b>simulation input</b> on a hardware input to feed it from a model of your machine: the loop closes in the simulator,
 and that part of the diagram stays out of the firmware. See <code>examples/motor_drive.nmodel.json</code>.</p>
+<p><b>I²C and SPI.</b> <b>I²C read</b> reads bytes from a device's address (after a register) every step; <b>SPI read</b> sends a command
+while its chip select pin is low and reads the answer; the write blocks send their inputs. Signals are written as in a DBC file, with the
+bytes numbered from the first; <b>Setup</b> holds bytes written once at start-up. See <code>examples/converters.nmodel.json</code>.</p>
 <p><b>Live tuning.</b> Set <b>Live tuning</b> to yes in the model's board settings, generate and flash the program, and press
 <b>Live tuning</b> above the diagram. Choose the serial port and connect: from then on each change of a parameter in the diagram
 goes to the board at once, and the plots show what the board computes. <b>Send the diagram's values</b> and <b>Keep the board's values</b>

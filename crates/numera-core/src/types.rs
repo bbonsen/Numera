@@ -1,0 +1,113 @@
+//! Type and shape predicates (`isnumeric`, `isscalar`, `isa`, …) and MATLAB's argument
+//! validators (`mustBePositive`, `mustBeMember`, …), as used in `inputParser` validators.
+
+use crate::error::{Error, Result};
+use crate::interp::Interpreter;
+use crate::value::Value;
+
+fn arg(a: &[Value], i: usize) -> Result<&Value> {
+    a.get(i).ok_or_else(|| Error::msg(format!("missing argument {}", i + 1)))
+}
+
+fn is_numeric(v: &Value) -> bool {
+    matches!(v, Value::Num(_) | Value::Complex(_))
+}
+
+/// The numbers in a numeric or logical value (complex values by magnitude are not used).
+fn numbers(v: &Value) -> Option<Vec<f64>> {
+    match v {
+        Value::Num(m) | Value::Bool(m) => Some(m.data.clone()),
+        _ => None,
+    }
+}
+
+/// Does `v` belong to the class or category `class` (`isa`)?
+pub fn is_a(v: &Value, class: &str) -> bool {
+    match class {
+        "numeric" => is_numeric(v),
+        "float" => is_numeric(v),
+        "integer" => false,
+        _ => v.type_name() == class,
+    }
+}
+
+pub fn register(it: &mut Interpreter) {
+    type Pred = fn(&Value) -> bool;
+    let preds: [(&str, &'static str, Pred); 9] = [
+        ("isnumeric", "isnumeric(x) — true for numbers (double, complex); false for logical, text and containers", is_numeric),
+        ("islogical", "islogical(x) — true for logical values (results of comparisons, true, false)", |v| matches!(v, Value::Bool(_))),
+        ("isfloat", "isfloat(x) — true for floating-point numbers (every number in Numera is a double)", is_numeric),
+        ("isinteger", "isinteger(x) — true for integer types; Numera has none yet, so always false (use x == round(x) for whole numbers)", |_| false),
+        ("isscalar", "isscalar(x) — true if x has exactly one element", |v| v.size() == (1, 1)),
+        ("isvector", "isvector(x) — true for a 1×n or n×1 array", |v| {
+            let (r, c) = v.size();
+            (r == 1 || c == 1) && r * c >= 1
+        }),
+        ("isrow", "isrow(x) — true for a 1×n array", |v| v.size().0 == 1),
+        ("iscolumn", "iscolumn(x) — true for an n×1 array", |v| v.size().1 == 1),
+        ("ismatrix", "ismatrix(x) — true for a two-dimensional array (every array in Numera is)", |_| true),
+    ];
+    for (name, help, f) in preds {
+        it.register(name, help, move |_, a, _| Ok(vec![Value::boolean(f(arg(&a, 0)?))]));
+    }
+    it.register("isobject", "isobject(x) — true for objects such as containers.Map and inputParser", |_, a, _| {
+        Ok(vec![Value::boolean(matches!(arg(&a, 0)?, Value::Handle(_)))])
+    });
+    it.register(
+        "isa",
+        "isa(x, class) — true if x is of the class (\"double\", \"char\", \"cell\", \"containers.Map\", …) or category (\"numeric\", \"float\")",
+        |_, a, _| {
+            let class = arg(&a, 1)?.text().ok_or_else(|| Error::msg("isa needs the class name as text"))?.to_string();
+            Ok(vec![Value::boolean(is_a(arg(&a, 0)?, &class))])
+        },
+    );
+
+    // validators: return nothing, raise an error when the value does not qualify
+    type Check = fn(&Value) -> bool;
+    let checks: [(&str, &'static str, &'static str, Check); 8] = [
+        ("mustBeNumeric", "mustBeNumeric(x) — error unless x is numeric", "Value must be numeric.", is_numeric),
+        ("mustBeNumericOrLogical", "mustBeNumericOrLogical(x) — error unless x is numeric or logical", "Value must be numeric or logical.", |v| {
+            is_numeric(v) || matches!(v, Value::Bool(_))
+        }),
+        ("mustBePositive", "mustBePositive(x) — error unless every element of x is greater than zero", "Value must be positive.", |v| {
+            numbers(v).is_some_and(|d| d.iter().all(|&x| x > 0.0))
+        }),
+        ("mustBeNonnegative", "mustBeNonnegative(x) — error unless every element of x is zero or more", "Value must be nonnegative.", |v| {
+            numbers(v).is_some_and(|d| d.iter().all(|&x| x >= 0.0))
+        }),
+        ("mustBeInteger", "mustBeInteger(x) — error unless every element of x is a whole number", "Value must be integer.", |v| {
+            numbers(v).is_some_and(|d| d.iter().all(|&x| x.is_finite() && x == x.round()))
+        }),
+        ("mustBeFinite", "mustBeFinite(x) — error unless every element of x is finite", "Value must be finite.", |v| {
+            numbers(v).is_some_and(|d| d.iter().all(|x| x.is_finite()))
+        }),
+        ("mustBeNonempty", "mustBeNonempty(x) — error if x is empty", "Value must not be empty.", |v| {
+            let (r, c) = v.size();
+            r * c > 0
+        }),
+        ("mustBeText", "mustBeText(x) — error unless x is text (a string, string array or character row)", "Value must be text.", |v| {
+            matches!(v, Value::Str(_) | Value::Strs(_) | Value::Char(_))
+        }),
+    ];
+    for (name, help, msg, f) in checks {
+        it.register(name, help, move |_, a, _| if f(arg(&a, 0)?) { Ok(vec![]) } else { Err(Error::msg(msg)) });
+    }
+    it.register("mustBeMember", "mustBeMember(x, allowed) — error unless x is one of the allowed values (numbers, or texts in a cell or string array)", |_, a, _| {
+        let x = arg(&a, 0)?;
+        let allowed = arg(&a, 1)?;
+        let ok = match (x.text(), allowed) {
+            (Some(t), Value::Cell(c)) => c.data.iter().any(|v| v.text() == Some(t)),
+            (Some(t), Value::Strs(s)) => s.data.iter().any(|v| v == t),
+            (Some(t), v) => v.text() == Some(t),
+            (None, v) => match (numbers(x), numbers(v)) {
+                (Some(xs), Some(vs)) => xs.iter().all(|p| vs.contains(p)),
+                _ => false,
+            },
+        };
+        if ok {
+            Ok(vec![])
+        } else {
+            Err(Error::msg("Value must be a member of the allowed values."))
+        }
+    });
+}

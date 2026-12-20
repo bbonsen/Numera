@@ -69,6 +69,17 @@ pub fn diff(e: &Expr, x: &Expr) -> Expr {
         Node::Rel(o, a, b) => Expr::relation(*o, diff(a, x), diff(b, x)),
         // chain rule: d/dx y^(k)(u) = y^(k+1)(u)·u'
         Node::Ufun(f, u, k) => Expr::ufun(f, u.clone(), k + 1) * diff(u, x),
+        // chain rule over every argument: Σ ∂f/∂u_i · u_i'
+        Node::Pfun(f, us, ks) => Expr::add(
+            us.iter()
+                .enumerate()
+                .map(|(i, u)| {
+                    let mut k = ks.clone();
+                    k[i] += 1;
+                    Expr::pfun(f, us.clone(), k) * diff(u, x)
+                })
+                .collect(),
+        ),
     }
 }
 

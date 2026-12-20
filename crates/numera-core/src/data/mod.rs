@@ -92,12 +92,14 @@ pub enum Column {
     Str(Vec<String>),
     /// Datetimes or durations, in seconds (NaN is missing).
     Time(crate::time::TimeKind, Vec<f64>),
+    /// Complex numbers: real parts, imaginary parts.
+    Complex(Vec<f64>, Vec<f64>),
 }
 
 impl Column {
     pub fn len(&self) -> usize {
         match self {
-            Column::Num(v) | Column::Time(_, v) => v.len(),
+            Column::Num(v) | Column::Time(_, v) | Column::Complex(v, _) => v.len(),
             Column::Str(v) => v.len(),
         }
     }
@@ -109,6 +111,7 @@ impl Column {
             Column::Num(v) => Column::Num(idx.iter().map(|&i| v[i]).collect()),
             Column::Str(v) => Column::Str(idx.iter().map(|&i| v[i].clone()).collect()),
             Column::Time(k, v) => Column::Time(*k, idx.iter().map(|&i| v[i]).collect()),
+            Column::Complex(re, im) => Column::Complex(idx.iter().map(|&i| re[i]).collect(), idx.iter().map(|&i| im[i]).collect()),
         }
     }
     pub fn cell(&self, r: usize) -> String {
@@ -116,11 +119,14 @@ impl Column {
             Column::Num(v) => fmt_short(v[r]),
             Column::Str(v) => v[r].clone(),
             Column::Time(k, v) => crate::time::texts(&crate::time::TimeArray { kind: *k, secs: crate::Matrix::scalar(v[r]) }).remove(0),
+            Column::Complex(re, im) => complex_cell(re[r], im[r]),
         }
     }
     fn key(&self, r: usize) -> Key {
         match self {
             Column::Num(v) | Column::Time(_, v) => Key::Num(v[r]),
+            // complex values sort by magnitude, then angle (MATLAB's order)
+            Column::Complex(re, im) => Key::Num(re[r].hypot(im[r]) + im[r].atan2(re[r]) * 1e-12),
             Column::Str(v) => Key::Str(v[r].clone()),
         }
     }
@@ -129,8 +135,23 @@ impl Column {
             Column::Num(_) => "numeric",
             Column::Str(_) => "text",
             Column::Time(k, _) => k.name(),
+            Column::Complex(..) => "complex",
         }
     }
+    /// The column as a numeric or complex value (a column vector).
+    pub fn complex_value(re: &[f64], im: &[f64]) -> crate::Value {
+        crate::complex::complex_val(crate::Matrix::col_vec(re.to_vec()), crate::Matrix::col_vec(im.to_vec()))
+    }
+}
+
+/// A complex cell in a table: `3 + 4i`, `-2i`, `1.5 - 0.5i`.
+/// Real entries keep their `+ 0i`, so the column reads as one type (MATLAB shows them so).
+fn complex_cell(re: f64, im: f64) -> String {
+    if re.is_nan() && im == 0.0 {
+        return fmt_short(re);
+    }
+    let sign = if im < 0.0 { '-' } else { '+' };
+    format!("{} {sign} {}i", fmt_short(re + 0.0), fmt_short(im.abs()))
 }
 
 /// One cell used as a sort, group or join key. NaN sorts last and groups with NaN.
@@ -228,6 +249,7 @@ impl Table {
             Column::Num(v) => Ok(v),
             Column::Str(_) => Err(text_column(name)),
             Column::Time(k, _) => Err(Error::msg(format!("column `{name}` holds {}s, not numbers", k.name()))),
+            Column::Complex(..) => Err(Error::msg(format!("column `{name}` holds complex numbers")).hint(format!("use T.{name} for the complex values, or real(T.{name}) and abs(T.{name})"))),
         }
     }
     /// Column indices from a list such as `"a, b"` (whitespace and commas separate names).
@@ -301,6 +323,10 @@ impl Table {
                 };
                 v.iter().map(|&y| Some(y) == x).collect()
             }
+            (Column::Complex(re, im), x) => {
+                let x = x.or_else(|| csv::parse_number(value));
+                re.iter().zip(im).map(|(&a, &b)| b == 0.0 && Some(a) == x).collect()
+            }
         }
     }
 
@@ -327,6 +353,8 @@ impl Table {
                 Column::Num(_) => Column::Num(groups.iter().map(|g| if let Key::Num(v) = g.0[k] { v } else { f64::NAN }).collect()),
                 Column::Str(_) => Column::Str(groups.iter().map(|g| if let Key::Str(s) = &g.0[k] { s.clone() } else { String::new() }).collect()),
                 Column::Time(kind, _) => Column::Time(*kind, groups.iter().map(|g| if let Key::Num(v) = g.0[k] { v } else { f64::NAN }).collect()),
+                // a complex key column: each group's value is the one in its first row
+                col @ Column::Complex(..) => col.take(&groups.iter().map(|g| g.1[0]).collect::<Vec<_>>()),
             })
             .collect();
         names.push("GroupCount".into());
@@ -402,6 +430,10 @@ impl Table {
                 Column::Num(v) => Column::Num(rb.iter().map(|b| b.map_or(f64::NAN, |b| v[b])).collect()),
                 Column::Str(v) => Column::Str(rb.iter().map(|b| b.map_or(String::new(), |b| v[b].clone())).collect()),
                 Column::Time(k, v) => Column::Time(*k, rb.iter().map(|b| b.map_or(f64::NAN, |b| v[b])).collect()),
+                Column::Complex(re, im) => Column::Complex(
+                    rb.iter().map(|b| b.map_or(f64::NAN, |b| re[b])).collect(),
+                    rb.iter().map(|b| b.map_or(0.0, |b| im[b])).collect(),
+                ),
             };
             let mut n = name.clone();
             if out.names.contains(&n) {
@@ -421,6 +453,7 @@ impl Table {
                 Column::Num(v) => data.extend_from_slice(v),
                 Column::Str(_) => return Err(text_column(n)),
                 Column::Time(k, _) => return Err(Error::msg(format!("column `{n}` holds {}s, not numbers", k.name())).hint("convert it first, e.g. T.t = hours(T.t - T.t(1))")),
+                Column::Complex(..) => return Err(Error::msg(format!("column `{n}` holds complex numbers")).hint(format!("take its parts first, e.g. T.{n} = abs(T.{n})"))),
             }
         }
         Ok(crate::Matrix::new(self.nrows(), self.ncols(), data))
@@ -452,7 +485,7 @@ impl Table {
                     .zip(&cells)
                     .zip(&widths)
                     .map(|((col, cs), w)| match col {
-                        Column::Num(_) | Column::Time(..) => format!("{:>w$}", cs[i]),
+                        Column::Num(_) | Column::Time(..) | Column::Complex(..) => format!("{:>w$}", cs[i]),
                         Column::Str(_) => format!("{:<w$}", cs[i]),
                     })
                     .collect(),
@@ -511,6 +544,12 @@ impl Table {
                         let _ = write!(s, "  most common \"{t}\" ({k})");
                     }
                     s.push('\n');
+                }
+                Column::Complex(re, im) => {
+                    let mag: Vec<f64> = re.iter().zip(im).map(|(a, b)| a.hypot(*b)).filter(|x| !x.is_nan()).collect();
+                    let min = mag.iter().copied().fold(f64::NAN, f64::min);
+                    let max = mag.iter().copied().fold(f64::NAN, f64::max);
+                    let _ = writeln!(s, "  {n:<w$}  complex  |min| {}  |max| {}", fmt_short(min), fmt_short(max));
                 }
             }
         }

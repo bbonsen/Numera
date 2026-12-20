@@ -91,6 +91,7 @@ pub fn preview(v: &Value) -> String {
             let s: String = s.chars().take(40).collect();
             format!("\"{s}\"")
         }
+        Value::Handle(h) => numera_core::handles::describe(&h.borrow()),
         Value::Strs(a) => {
             let s = a.data.iter().take(4).map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(" ");
             if a.data.len() > 4 { format!("{s} …") } else { s }
@@ -379,7 +380,7 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             .into_iter()
             .map(|b| {
                 let pins: Vec<Json> = b.pins.into_iter().map(|(n, can, label)| json!({ "name": n, "can": can, "label": label })).collect();
-                json!({ "id": b.id, "name": b.name, "chip": b.chip, "can_pins": b.can_pins, "serial_pins": b.serial_pins, "single": b.single, "pins": pins })
+                json!({ "id": b.id, "name": b.name, "chip": b.chip, "can_pins": b.can_pins, "serial_pins": b.serial_pins, "i2c_pins": b.i2c_pins, "spi_pins": b.spi_pins, "single": b.single, "pins": pins })
             })
             .collect()),
         "check_model" => {

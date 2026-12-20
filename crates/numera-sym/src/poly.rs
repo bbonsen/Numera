@@ -423,7 +423,151 @@ fn factor_poly(p: &Expr) -> Expr {
     let Some(mp) = mpoly::from_expr(&p, &vars) else { return p };
     let mut parts = Vec::new();
     factor_mpoly(&mp, &vars, &mut parts);
-    Expr::mul_raw(parts)
+    // split the square-free parts into irreducible factors
+    let mut out = Vec::new();
+    for part in parts {
+        let (b, k) = part.base_exp();
+        let many = vars.iter().filter(|v| !b.free_of(v)).count() >= 2;
+        if many && matches!(b.node(), Node::Add(_)) && k.as_num().is_some() {
+            for f in kronecker_split(&b, &vars) {
+                out.push(Expr::pow(f, k.clone()));
+            }
+        } else {
+            out.push(part);
+        }
+    }
+    Expr::mul_raw(out)
+}
+
+/// Irreducible factors over ℚ of a square-free multivariate polynomial by Kronecker's
+/// method: map `v₀ → z`, `v₁ → z^(D₀)`, `v₂ → z^(D₀D₁)`, … (`Dᵢ` = 1 + degree in `vᵢ`),
+/// factor the univariate image, and try products of its factors, mapped back, as divisors.
+/// The images of the true factors are such products, and the map is invertible on
+/// polynomials within the degree bounds.
+fn kronecker_split(p: &Expr, vars: &[Expr]) -> Vec<Expr> {
+    let vs: Vec<Expr> = vars.iter().filter(|v| !p.free_of(v)).cloned().collect();
+    let mut radix = Vec::new();
+    for v in &vs {
+        match crate::algebra::coeffs(p, v) {
+            Some(c) => radix.push(c.len() as u64),
+            None => return vec![p.clone()],
+        }
+    }
+    let mut weights = Vec::new();
+    let mut w: u64 = 1;
+    for d in &radix {
+        weights.push(w);
+        w = match w.checked_mul(*d) {
+            Some(x) if x <= 40 => x,
+            _ => return vec![p.clone()], // the image would be too large
+        };
+    }
+    let z = Expr::sym("\u{1}kz");
+    let pairs: Vec<(Expr, Expr)> = vs.iter().zip(&weights).map(|(v, w)| (v.clone(), z.powi(*w as i128))).collect();
+    let Some(img) = UPoly::from_expr(&expand(&crate::algebra::subs_many(p, &pairs)), &z) else { return vec![p.clone()] };
+    if !img.is_exact() {
+        return vec![p.clone()];
+    }
+    let (_, fs) = factor_upoly(&img);
+    let mut pieces: Vec<UPoly> = Vec::new();
+    for (f, m) in fs {
+        for _ in 0..m {
+            pieces.push(f.clone());
+        }
+    }
+    if pieces.len() < 2 || pieces.len() > 16 {
+        return vec![p.clone()];
+    }
+    let invert = |g: &UPoly| -> Option<Expr> {
+        let mut terms = Vec::new();
+        for (e, c) in g.0.iter().enumerate() {
+            if c.is_zero() {
+                continue;
+            }
+            let mut rem = e as u64;
+            let mut mono = vec![Expr::num(*c)];
+            for (v, d) in vs.iter().zip(&radix) {
+                mono.push(v.powi((rem % d) as i128));
+                rem /= d;
+            }
+            if rem != 0 {
+                return None;
+            }
+            terms.push(Expr::mul(mono));
+        }
+        Some(Expr::add(terms))
+    };
+    let mut rest = p.clone();
+    let mut used = vec![false; pieces.len()];
+    let mut out = Vec::new();
+    let mut size = 1;
+    while size * 2 <= used.iter().filter(|u| !**u).count() {
+        let free: Vec<usize> = (0..pieces.len()).filter(|&i| !used[i]).collect();
+        let mut found = None;
+        for combo in combinations(&free, size) {
+            let g = combo.iter().fold(UPoly::constant(Num::ONE), |acc, &i| acc.mul(&pieces[i])).primitive().1;
+            let Some(c) = invert(&g) else { continue };
+            if vs.iter().all(|v| c.free_of(v)) {
+                continue;
+            }
+            let (q, d) = numden(&cancel(&(rest.clone() / c.clone())));
+            if vs.iter().all(|v| d.free_of(v)) {
+                found = Some((combo, c, q / d));
+                break;
+            }
+        }
+        match found {
+            Some((combo, c, q)) => {
+                for i in combo {
+                    used[i] = true;
+                }
+                out.push(c);
+                rest = expand(&q);
+            }
+            None => size += 1,
+        }
+    }
+    if out.is_empty() {
+        return vec![p.clone()];
+    }
+    // the last factor carries the constant; every factor reads with a positive leading term
+    out.push(rest);
+    let mut negative = false;
+    for f in out.iter_mut() {
+        if leading_negative(f) {
+            *f = expand(&f.neg());
+            negative = !negative;
+        }
+    }
+    if negative {
+        out.insert(0, Expr::int(-1));
+    }
+    out
+}
+
+/// Whether the term of highest total degree (the one printed first) has a minus sign.
+fn leading_negative(f: &Expr) -> bool {
+    let deg = |t: &Expr| -> i128 { t.factors().iter().filter(|x| !x.is_constant()).map(|x| x.base_exp().1.as_num().and_then(|n| n.as_integer()).unwrap_or(1)).sum() };
+    let ts = expand(f).terms();
+    let top = ts.iter().map(deg).max().unwrap_or(0);
+    ts.iter().filter(|t| deg(t) == top).max_by(|a, b| b.split_coeff().1.cmp(&a.split_coeff().1)).is_some_and(|t| t.is_negative_term())
+}
+
+fn combinations(items: &[usize], k: usize) -> Vec<Vec<usize>> {
+    if k == 0 {
+        return vec![vec![]];
+    }
+    let mut out = Vec::new();
+    for (i, &x) in items.iter().enumerate() {
+        for mut rest in combinations(&items[i + 1..], k - 1) {
+            rest.insert(0, x);
+            out.push(rest);
+            if out.len() > 20_000 {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 /// Content (recursively) and square-free parts of a multivariate polynomial.
@@ -529,6 +673,17 @@ mod tests {
 
     fn x() -> Expr {
         Expr::sym("x")
+    }
+
+    #[test]
+    fn multivariate_factors() {
+        let (x, y) = (Expr::sym("x"), Expr::sym("y"));
+        let f = |e: Expr| factor(&e).to_string();
+        assert_eq!(f(x.powi(3) - y.powi(3)), "(x - y)*(x^2 + x*y + y^2)");
+        assert_eq!(f(x.powi(4) - y.powi(4)), "(x + y)*(x - y)*(x^2 + y^2)");
+        assert_eq!(f(x.powi(2) * y.clone() + x.clone() * y.powi(2) + x.clone() + y.clone()), "(x*y + 1)*(x + y)");
+        assert_eq!(f(Expr::int(6) * x.powi(2) + Expr::int(5) * x.clone() * y.clone() - Expr::int(6) * y.powi(2)), "(3*x - 2*y)*(2*x + 3*y)");
+        assert_eq!(f(x.powi(2) + y.powi(2)), "x^2 + y^2");
     }
 
     #[test]

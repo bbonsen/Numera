@@ -91,6 +91,10 @@
       encoder: { pin: "", pin_b: "", counts: 2048, pull: "up", invert: false, sim_input: false },
       serial_receive: { signals: [{ name: "x" }], status: false, timeout: 1, sim_input: false },
       serial_transmit: { signals: [{ name: "x" }], period: 0.05 },
+      i2c_read: { address: 0x48, register: 0, signals: [{ name: "x", start: 7, length: 16, order: "big", signed: true }], status: false, timeout: 1, sim_input: false },
+      i2c_write: { address: 0x60, signals: [{ name: "x", start: 3, length: 12, order: "big" }] },
+      spi_read: { cs: "", mode: 0, frequency: 1000000, command: [], signals: [{ name: "x", start: 7, length: 16, order: "big" }], status: false, timeout: 1, sim_input: false },
+      spi_write: { cs: "", mode: 0, frequency: 1000000, command: [0x30, 0], signals: [{ name: "x", start: 3, length: 12, order: "big" }] },
     }],
   ];
   const DEFAULTS = Object.assign({}, ...CATALOG.map(([, g]) => g));
@@ -108,6 +112,7 @@
     digital_in: "Digital in", digital_out: "Digital out", analog_in: "Analog in", pwm_out: "PWM out",
     can_receive: "CAN receive", can_transmit: "CAN transmit",
     encoder: "Encoder", serial_receive: "Serial receive", serial_transmit: "Serial transmit",
+    i2c_read: "I²C read", i2c_write: "I²C write", spi_read: "SPI read", spi_write: "SPI write",
   };
   // One line per block, for the palette's tooltips and search.
   const ABOUT = {
@@ -160,6 +165,10 @@
     encoder: "angle and speed of a motor or wheel, quadrature",
     serial_receive: "lines of numbers from a computer, UART, USB",
     serial_transmit: "sends numbers as lines of text, UART, USB, plotter",
+    i2c_read: "reads a sensor or converter on the I²C bus, ADC, IMU",
+    i2c_write: "writes to a device on the I²C bus, DAC, display",
+    spi_read: "reads a sensor or converter on the SPI bus, ADC",
+    spi_write: "writes to a device on the SPI bus, DAC",
   };
 
   // Block icons on a 24 × 24 grid; class "ax" is for axes and other faint lines.
@@ -218,6 +227,10 @@
     serial_receive: path("M3 5h11M3 9.5h8M3 14h11M3 18.5h6M22 12h-6M19 9l-3 3 3 3"),
     serial_transmit: path("M3 5h11M3 9.5h8M3 14h11M3 18.5h6M16 12h6M19 9l3 3-3 3"),
     state: '<rect x="3" y="6" width="18" height="12" rx="4"/>',
+    i2c_read: label("I²C", 9.5, 8) + path("M3 14h18M3 18.5h18M12 21.5v-2"),
+    i2c_write: label("I²C", 9.5, 8) + path("M3 14h18M3 18.5h18M12 21.5v-2"),
+    spi_read: label("SPI", 9.5, 8) + path("M3 13h18M3 16.5h18M3 20h18"),
+    spi_write: label("SPI", 9.5, 8) + path("M3 13h18M3 16.5h18M3 20h18"),
   };
   const iconSvg = (type) => `<svg class="me-icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[type] || ICONS.subsystem}</svg>`;
   // blocks without a value worth reading show their icon in the diagram instead
@@ -275,6 +288,15 @@
     timeout: "in s, for the timed_out output",
     counts: "counts per turn: 4 × the encoder's lines. Outputs: angle in rad, 0 at start-up, and speed in rad/s",
     period: "in s; empty: every step",
+    address: "the device's 7-bit address, such as 0x48",
+    register: "written before each transfer; empty: none",
+    command: "bytes sent, such as 0x01 0x80 0x00; the signals are packed into them (write) or zeros follow (read)",
+    setup: "written once at start-up: one transfer per line, bytes such as 0x01 0x42 0xE3",
+    cs: "chip select pin, low during each transfer",
+    "spi_read.mode": "clock polarity and phase: 0, 1, 2 or 3, as in the device's data sheet",
+    "spi_write.mode": "clock polarity and phase: 0, 1, 2 or 3, as in the device's data sheet",
+    "spi_read.frequency": "SPI clock in Hz; the board takes the nearest it can make below",
+    "spi_write.frequency": "SPI clock in Hz; the board takes the nearest it can make below",
     signals: "one per line as in a DBC file: name : start|length@order sign (scale,offset) — @1 Intel, @0 Motorola; + unsigned, - signed",
     script_ts: "sample time in s; empty: evaluated continuously (no state)",
     expr: "a number, or an expression of workspace variables such as 2*Kp",
@@ -295,16 +317,16 @@
       case "subsystem": return (b.blocks || []).filter((x) => x.type === "inport").length;
       case "from_workspace": case "from_file": return 0;
       case "digital_in": case "analog_in": case "encoder": return b.sim_input ? 1 : 0;
-      case "can_receive": case "serial_receive": return b.sim_input ? (b.signals || []).length : 0;
-      case "can_transmit": case "serial_transmit": return (b.signals || []).length;
+      case "can_receive": case "serial_receive": case "i2c_read": case "spi_read": return b.sim_input ? (b.signals || []).length : 0;
+      case "can_transmit": case "serial_transmit": case "i2c_write": case "spi_write": return (b.signals || []).length;
       case "script": return (b.inputs || []).length;
       case "chart": return (b.inputs || []).length + (b.events || []).length;
       default: return 1;
     }
   };
   const nOutputs = (b) => {
-    if (["scope", "outport", "digital_out", "pwm_out", "can_transmit", "serial_transmit"].includes(b.type)) return 0;
-    if (b.type === "can_receive" || b.type === "serial_receive") return (b.signals || []).length + (b.status ? 2 : 0);
+    if (["scope", "outport", "digital_out", "pwm_out", "can_transmit", "serial_transmit", "i2c_write", "spi_write"].includes(b.type)) return 0;
+    if (["can_receive", "serial_receive", "i2c_read", "spi_read"].includes(b.type)) return (b.signals || []).length + (b.status ? 2 : 0);
     if (b.type === "encoder") return 2;
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
     if (b.type === "demux") return b.outputs ?? 2;
@@ -401,6 +423,8 @@
       case "encoder": return b.pin && b.pin_b ? `${b.pin} ${b.pin_b}` : "no pins";
       case "serial_receive": case "serial_transmit": return (b.signals || []).map((x) => x.name).join(",");
       case "can_receive": case "can_transmit": return "0x" + Number(b.message).toString(16).toUpperCase();
+      case "i2c_read": case "i2c_write": return "0x" + Number(b.address).toString(16).toUpperCase().padStart(2, "0") + (b.register != null ? ` reg ${b.register}` : "");
+      case "spi_read": case "spi_write": return b.cs ? `CS ${b.cs}` : "no CS";
       default: return "";
     }
   }
@@ -958,7 +982,7 @@
   /** Ids of the blocks on each pin, in the whole model. */
   function pinUsers(blocks, map = new Map()) {
     for (const b of blocks) {
-      for (const p of [b.pin, b.pin_b]) if (p) map.set(p, [...(map.get(p) || []), b]);
+      for (const p of [b.pin, b.pin_b, b.cs]) if (p) map.set(p, [...(map.get(p) || []), b]);
       if (b.blocks) pinUsers(b.blocks, map);
     }
     return map;
@@ -971,7 +995,7 @@
     }
     const users = pinUsers(st.model.blocks);
     const options = [["", "choose a pin"]];
-    for (const p of bd.pins.filter((p) => p.can.includes(PIN_USE[b.type]))) {
+    for (const p of bd.pins.filter((p) => p.can.includes(PIN_USE[b.type] || "digital"))) {
       const other = (users.get(p.name) || []).find((x) => x !== b);
       options.push([p.name, [p.name, p.label, other && `used by ${other.id}`].filter(Boolean).join(" · ")]);
     }
@@ -1018,6 +1042,39 @@
       }, { placeholder: "as needed", hint: "data length, 1 to 8" });
     }
   }
+  /** Bytes as typed: 0x30 0 48, separated by spaces or commas. */
+  function parseBytes(s) {
+    const v = s.split(/[\s,;]+/).filter(Boolean).map(Number);
+    if (v.some((x) => !Number.isInteger(x) || x < 0 || x > 255)) throw new Error("bytes 0 to 255, such as 0x30 0x00");
+    if (v.length > 32) throw new Error("at most 32 bytes");
+    return v;
+  }
+  const bytesText = (v) => (v || []).map((x) => "0x" + x.toString(16).toUpperCase().padStart(2, "0")).join(" ");
+  function busProps(box, b, d) {
+    const hex = (k, label, opt) => field(box, label, b[k] == null ? "" : "0x" + Number(b[k]).toString(16).toUpperCase().padStart(2, "0"), (s) => {
+      const v = s.trim() === "" && opt ? undefined : Number(s.trim());
+      if (v !== undefined && (s.trim() === "" || !Number.isInteger(v) || v < 0 || v > (k === "address" ? 0x77 : 255))) throw new Error(k === "address" ? "0x08 to 0x77" : "0 to 255, such as 0x01");
+      mutate(() => setOrDelete(b, k, v));
+    }, { hint: PARAM_HINT[k], placeholder: opt ? "none" : undefined });
+    if (b.type.startsWith("i2c_")) { hex("address", "Address"); hex("register", "Register", true); }
+    else {
+      if (!boards) loadBoards();
+      pinField(box, b, "cs", "Chip select");
+      field(box, "Command", bytesText(b.command), (s) => { const v = parseBytes(s); mutate(() => setOrDelete(b, "command", v.length ? v : undefined)); }, { hint: PARAM_HINT.command, placeholder: "none" });
+    }
+    field(box, "Signals", signalsText(b.signals), (s) => { const v = parseSignals(s, b.signals); mutate(() => { b.signals = v; prune(d); }); }, { textarea: 3, hint: PARAM_HINT.signals });
+    field(box, "bytes", b.bytes ?? "", (s) => {
+      const v = s.trim() === "" ? undefined : parseNum(s);
+      if (v !== undefined && !(Number.isInteger(v) && v >= 1 && v <= 32)) throw new Error("1 to 32");
+      mutate(() => setOrDelete(b, "bytes", v));
+    }, { placeholder: "as needed", hint: "bytes in a transfer, 1 to 32" });
+    field(box, "Setup", (b.setup || []).map(bytesText).join("\n"), (s) => {
+      const v = s.split("\n").map((l) => l.trim()).filter(Boolean).map(parseBytes);
+      mutate(() => setOrDelete(b, "setup", v.length ? v : undefined));
+    }, { textarea: 2, hint: PARAM_HINT.setup, placeholder: "none" });
+    if (b.type.endsWith("_read")) startValues(box, b, "transfer");
+    else periodField(box, b);
+  }
   function startValues(box, b, what) {
     field(box, "Start values", (b.signals || []).map((x) => x.value ?? 0).join(" "), (s) => {
       const v = parseVec(s);
@@ -1045,7 +1102,7 @@
   function boardProps(box, m) {
     if (!boards) { loadBoards(); return; }
     field(box, "Board", m.target?.board || "", (v) => mutate(() => { if (v) m.target = { ...m.target, board: v }; else delete m.target;
-      if (m.target) { delete m.target.can_pins; delete m.target.serial_pins; }
+      if (m.target) { delete m.target.can_pins; delete m.target.serial_pins; delete m.target.i2c_pins; delete m.target.spi_pins; }
       if (m.target && !boards.find((x) => x.id === v)?.single) delete m.target.precision;
     }), {
       options: [["", "none: C code only"], ...boards.map((x) => [x.id, `${x.name} (${x.chip})`])],
@@ -1067,6 +1124,13 @@
       field(box, "Serial speed", String(t.serial_baud ?? 115200), (v) => set("serial_baud", 115200)(+v), { options: [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600].map((r) => [String(r), `${r} bit/s`]) });
       const label = (p) => { const l = bd.pins.find((x) => x.name === p.split("/")[0])?.label; return l ? `${p} · ${l}` : p; };
       if (bd.serial_pins.length) field(box, "Serial pins (RX/TX)", t.serial_pins || bd.serial_pins[0], set("serial_pins", bd.serial_pins[0]), { options: bd.serial_pins.map((p) => [p, label(p)]) });
+    }
+    if (uses("i2c_", m.blocks)) {
+      field(box, "I²C speed", String(t.i2c_speed ?? 400000), (v) => set("i2c_speed", 400000)(+v), { options: [["100000", "100 kbit/s (standard)"], ["400000", "400 kbit/s (fast)"]] });
+      if (bd.i2c_pins?.length) field(box, "I²C pins (SCL/SDA)", t.i2c_pins || bd.i2c_pins[0], set("i2c_pins", bd.i2c_pins[0]), { options: bd.i2c_pins.map((p) => [p, p]) });
+    }
+    if (uses("spi_", m.blocks) && bd.spi_pins?.length) {
+      field(box, "SPI pins (SCK/MISO/MOSI)", t.spi_pins || bd.spi_pins[0], set("spi_pins", bd.spi_pins[0]), { options: bd.spi_pins.map((p) => [p, p]) });
     }
     if (!uses("can_", m.blocks)) return;
     field(box, "CAN bit rate", String(t.can_bitrate ?? 500000), (v) => set("can_bitrate", 500000)(+v), { options: [125000, 250000, 500000, 1000000].map((r) => [String(r), `${r / 1000} kbit/s`]) });
@@ -1159,8 +1223,10 @@
       if (b.type === "encoder") pinField(box, b, "pin_b", "Pin B");
       if (b.type.startsWith("serial_")) serialProps(box, b, d);
       if (b.type.startsWith("can_")) canProps(box, b, d);
+      if (b.type.startsWith("i2c_") || b.type.startsWith("spi_")) busProps(box, b, d);
       // edited above
-      const own = new Set(["pin", "pin_b", "message", "signals", ...(b.type.endsWith("_transmit") ? ["period", "bytes"] : [])]);
+      const own = new Set(["pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
+        ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
       if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "ts", "reset"].includes(k) && !keys.includes(k)) keys.push(k);
       for (const k of keys.filter((k) => !own.has(k))) {

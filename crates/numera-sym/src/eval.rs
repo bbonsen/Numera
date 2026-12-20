@@ -223,7 +223,7 @@ pub fn eval_complex(e: &Expr, env: &dyn Fn(&str) -> Option<Complex>) -> Result<C
             };
             Complex::real(t as i32 as f64)
         }
-        Node::Ufun(f, ..) => return Err(format!("{f}(...)")),
+        Node::Ufun(f, ..) | Node::Pfun(f, ..) => return Err(format!("{f}(...)")),
     })
 }
 

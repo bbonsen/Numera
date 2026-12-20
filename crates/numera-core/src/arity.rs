@@ -11,7 +11,14 @@ use crate::error::{Error, Result};
 /// `Some(None)` is a listed function without a limit, `None` an unlisted one.
 fn max_args(name: &str) -> Option<Option<usize>> {
     Some(Some(match name {
-        "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "toc" | "lasterr" | "path" | "gcf" => 0,
+        "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "toc" | "lasterr" | "path" | "gcf" | "inputParser" => 0,
+        // containers.Map, inputParser and type checks (language)
+        "keys" | "isnumeric" | "islogical" | "isfloat" | "isinteger" | "isscalar" | "isvector" | "isrow" | "iscolumn" | "ismatrix" | "isobject" |
+        "mustBeNumeric" | "mustBeNumericOrLogical" | "mustBePositive" | "mustBeNonnegative" | "mustBeInteger" | "mustBeFinite" | "mustBeNonempty" |
+        "mustBeText" => 1,
+        "values" | "isKey" | "remove" | "isa" | "mustBeMember" => 2,
+        "addRequired" => 3,
+        "addOptional" => 4,
         "eps" | "abs" | "sqrt" | "exp" | "log" | "log10" | "log2" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "floor" |
         "ceil" | "fix" | "sign" | "deg2rad" | "rad2deg" | "isnan" | "length" | "numel" | "isempty" | "inv" | "det" | "trace" | "transpose" | "svd" | "cond" |
         "pinv" | "chol" | "qr" | "lu" | "expm" | "poly" | "rng" | "disp" | "mat2str" | "str2num" | "class" | "run" | "cd" | "help" | "real" | "imag" | "conj"
@@ -19,7 +26,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "string" | "isstring" | "upper" | "lower" | "strtrim" | "strlength" | "str2double" | "which" | "milliseconds" | "seconds" | "minutes" | "hours" |
         "days" | "years" | "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday" | "posixtime" | "datenum" | "exceltime" | "isdatetime" |
         "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "title" | "xlabel" | "ylabel" | "xlim" | "ylim" | "hold" |
-        "grid" | "str2sym" | "simplify" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "double" | "vpa" | "sym2poly" | "isAlways" | "assumptions" |
+        "grid" | "str2sym" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "double" | "sym2poly" | "isAlways" | "assumptions" |
         "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "stepinfo" | "margin" | "piddata" | "pidstddata" |
         "hsvd" | "allmargin" | "simulate" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "ischar" | "isfinite" | "isinf" | "digits" |
         "hankelsv" | "hinfnorm" => 1,
@@ -27,13 +34,13 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "trapz" | "dot" | "cross" | "norm" | "rank" | "roots" | "polyval" | "conv" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
         "histcounts" | "meshgrid" | "sym" | "collect" | "solve" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
-        "kroneckerDelta" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" => 2,
+        "kroneckerDelta" | "vpa" | "rewrite" | "gradient" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" => 2,
         "linspace" | "max" | "min" | "std" | "var" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "innerjoin" | "join" | "matches" | "dateshift" |
         "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "c2d" | "balred" | "loopsens" | "place" |
         "acker" | "sort" | "hinfsyn" | "h2syn" | "ncfsyn" => 3,
-        "ode45" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lsim" | "lqr" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" |
+        "combine" | "ode45" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lsim" | "lqr" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" |
         "kalman" | "arx" | "mixsyn" => 4,
-        "pid" | "pidstd" | "tfest" => 5,
+        "pid" | "pidstd" | "tfest" | "simplify" => 5,
         "lqe" | "idare" => 6,
         "icare" => 7,
         "Inf" | "inf" | "NaN" | "nan" | "true" | "false" | "zeros" | "ones" | "eye" | "rand" | "randn" | "cell" | "strings" | "NaT" | "reshape" | "repmat" |
@@ -41,7 +48,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
         "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
         | "heatmap" | "surf" | "mesh" | "quiver" | "figure" | "legend" | "axis" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve"
-        | "char" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" => return Some(None),
+        | "char" | "containers.Map" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" => return Some(None),
         _ => return None,
     }))
 }

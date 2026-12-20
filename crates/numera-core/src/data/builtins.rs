@@ -34,6 +34,7 @@ pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
             Column::Num(c) => Ok(Value::Num(Matrix::col_vec(c.clone()))),
             Column::Str(c) => Ok(crate::strings::column(c.clone())),
             Column::Time(k, c) => Ok(crate::time::value(*k, Matrix::col_vec(c.clone()))),
+            Column::Complex(re, im) => Ok(Column::complex_value(re, im)),
         },
         other => Err(Error::msg(format!("Cannot read `.{name}` from a {}", other.type_name())).hint("only tables have named columns")),
     }
@@ -48,6 +49,8 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
         Value::Time(tm) if tm.secs.is_scalar() && t.ncols() > 0 => Column::Time(tm.kind, vec![tm.secs.data[0]; t.nrows()]),
         Value::Time(tm) if tm.secs.is_vector() || tm.secs.is_empty() => Column::Time(tm.kind, tm.secs.data.clone()),
         Value::Time(tm) => return Err(Error::msg(format!("a column must be a vector, got a {}×{} {} array", tm.secs.rows, tm.secs.cols, tm.kind.name()))),
+        Value::Complex(z) if z.re.is_scalar() && t.ncols() > 0 => Column::Complex(vec![z.re.data[0]; t.nrows()], vec![z.im.data[0]; t.nrows()]),
+        Value::Complex(_) => complex_column(&v)?,
         _ => {
             let m = v.to_matrix()?;
             if m.is_scalar() && t.ncols() > 0 {
@@ -63,6 +66,15 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
     Ok(t)
 }
 
+/// A complex vector as a table column.
+fn complex_column(v: &Value) -> Result<Column> {
+    let Value::Complex(z) = v else { unreachable!() };
+    if !z.re.is_vector() && !z.re.is_empty() {
+        return Err(Error::msg(format!("a column must be a vector, got a {}×{} complex matrix", z.re.rows, z.re.cols)));
+    }
+    Ok(Column::Complex(z.re.data.clone(), z.im.data.clone()))
+}
+
 fn split_list(s: &str) -> Vec<String> {
     s.split(',').map(|x| x.trim().to_string()).collect()
 }
@@ -76,6 +88,7 @@ fn to_column(v: &Value) -> Result<Column> {
         Value::Strs(a) => Err(Error::msg(format!("a column must be a vector, got a {}×{} string array", a.rows, a.cols))),
         Value::Time(t) if t.secs.is_vector() || t.secs.is_empty() => Ok(Column::Time(t.kind, t.secs.data.clone())),
         Value::Time(t) => Err(Error::msg(format!("a column must be a vector, got a {}×{} {} array", t.secs.rows, t.secs.cols, t.kind.name()))),
+        Value::Complex(_) => complex_column(v),
         _ => {
             let m = v.to_matrix()?;
             if !m.is_vector() && !m.is_empty() {

@@ -1,0 +1,20 @@
+{
+  "name": "converters",
+  "dt": 0.001,
+  "t_end": 1,
+  "solver": "rk4",
+  "target": { "board": "nucleo_f446re", "i2c_speed": 400000 },
+  "blocks": [
+    { "id": "sensor", "pos": [40, 40], "type": "sine", "amplitude": 1, "frequency": 2, "bias": 2 },
+    { "id": "adc", "pos": [200, 40], "type": "i2c_read", "address": 72, "register": 0,
+      "signals": [ { "name": "volts", "start": 7, "length": 16, "order": "big", "signed": true, "scale": 0.000125 } ],
+      "setup": [ [1, 66, 227] ], "status": true, "timeout": 0.05, "sim_input": true },
+    { "id": "half", "pos": [380, 40], "type": "gain", "k": 0.5 },
+    { "id": "dac", "pos": [540, 40], "type": "spi_write", "cs": "PB12", "mode": 0, "frequency": 1000000,
+      "command": [48, 0],
+      "signals": [ { "name": "volts", "start": 3, "length": 12, "order": "big", "scale": 0.0008056640625 } ] },
+    { "id": "fault", "pos": [380, 160], "type": "digital_out", "pin": "PA5" },
+    { "id": "view", "pos": [540, 160], "type": "scope" }
+  ],
+  "connections": [ ["sensor", "adc"], ["adc:1", "half"], ["half", "dac"], ["adc:3", "fault"], ["adc:1", "view"] ]
+}

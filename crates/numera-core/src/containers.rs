@@ -335,16 +335,10 @@ fn name_arg(a: &[Value], i: usize) -> Result<&str> {
 
 /// Split trailing `"UniformOutput", false` style options off a cellfun/arrayfun argument list.
 fn uniform_option(a: &mut Vec<Value>) -> Result<bool> {
-    let mut uniform = true;
-    if a.len() >= 2 {
-        if let Some(k) = a[a.len() - 2].text() {
-            if k.eq_ignore_ascii_case("UniformOutput") {
-                uniform = a[a.len() - 1].is_true();
-                a.truncate(a.len() - 2);
-            }
-        }
-    }
-    Ok(uniform)
+    const NAMES: &[&str] = &["UniformOutput"];
+    let (positional, opts) = crate::options::positional_and_options(a, 2, NAMES)?;
+    *a = positional;
+    Ok(opts.flag("UniformOutput", true))
 }
 
 /// Shared body of cellfun and arrayfun: call `f` on element k of every input.

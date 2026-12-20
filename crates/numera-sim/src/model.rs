@@ -290,6 +290,14 @@ fn default_baud() -> u32 {
     115_200
 }
 
+fn default_i2c_speed() -> u32 {
+    400_000
+}
+
+fn spi_frequency() -> f64 {
+    1e6
+}
+
 fn default_counts() -> f64 {
     2048.0
 }
@@ -319,6 +327,15 @@ pub struct Target {
     /// Let Numera change parameters and show signals over the serial port while the program runs.
     #[serde(default)]
     pub tuning: bool,
+    /// Clock of the I²C bus in bit/s: 100000 or 400000.
+    #[serde(default = "default_i2c_speed")]
+    pub i2c_speed: u32,
+    /// I²C pins as `"SCL/SDA"` (default: the board's first pair).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i2c_pins: Option<String>,
+    /// SPI pins as `"SCK/MISO/MOSI"` (default: the board's first set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spi_pins: Option<String>,
 }
 
 /// Resistor of a digital input pin.
@@ -789,6 +806,83 @@ pub enum BlockKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         period: Option<f64>,
     },
+    /// Reads `bytes` bytes from a device on the I²C bus every step, after writing `register`
+    /// if there is one, and gives one output per signal; the signals are placed in the bytes as
+    /// in a CAN message (bit 0 is the first byte's lowest bit). `setup` is written to the device
+    /// once at start-up, one transfer per list. Status outputs as `can_receive`: `new` when the
+    /// read worked in this step, `timed_out` when none worked for `timeout` seconds.
+    I2cRead {
+        address: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        register: Option<u32>,
+        /// By default as many as the signals need.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u32>,
+        signals: Vec<CanSignal>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setup: Vec<Vec<u32>>,
+        #[serde(default)]
+        status: bool,
+        #[serde(default = "one")]
+        timeout: f64,
+        #[serde(default)]
+        sim_input: bool,
+    },
+    /// Writes its inputs as signals in `bytes` bytes to a device on the I²C bus every `period`,
+    /// after `register` if there is one.
+    I2cWrite {
+        address: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        register: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u32>,
+        signals: Vec<CanSignal>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setup: Vec<Vec<u32>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        period: Option<f64>,
+    },
+    /// Exchanges `bytes` bytes with a device on the SPI bus every step while `cs` is low:
+    /// sends `command` (zeros after it) and gives the signals in what comes back.
+    SpiRead {
+        cs: String,
+        /// Clock polarity and phase, 0 to 3.
+        #[serde(default)]
+        mode: u32,
+        #[serde(default = "spi_frequency")]
+        frequency: f64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u32>,
+        signals: Vec<CanSignal>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setup: Vec<Vec<u32>>,
+        #[serde(default)]
+        status: bool,
+        #[serde(default = "one")]
+        timeout: f64,
+        #[serde(default)]
+        sim_input: bool,
+    },
+    /// Sends its inputs as signals over the SPI bus every `period`, packed into `command`
+    /// (the bits that the signals do not cover keep its value).
+    SpiWrite {
+        cs: String,
+        #[serde(default)]
+        mode: u32,
+        #[serde(default = "spi_frequency")]
+        frequency: f64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u32>,
+        signals: Vec<CanSignal>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setup: Vec<Vec<u32>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        period: Option<f64>,
+    },
     // sinks
     Scope,
     /// External output. In firmware it is `model_Y.<id>`.
@@ -845,6 +939,10 @@ impl BlockKind {
             BlockKind::Encoder { .. } => "encoder",
             BlockKind::SerialReceive { .. } => "serial_receive",
             BlockKind::SerialTransmit { .. } => "serial_transmit",
+            BlockKind::I2cRead { .. } => "i2c_read",
+            BlockKind::I2cWrite { .. } => "i2c_write",
+            BlockKind::SpiRead { .. } => "spi_read",
+            BlockKind::SpiWrite { .. } => "spi_write",
             BlockKind::Scope => "scope",
             BlockKind::Outport => "outport",
         }
@@ -866,6 +964,8 @@ impl BlockKind {
             BlockKind::CanTransmit { signals, .. } => signals.len(),
             BlockKind::SerialReceive { sim_input, signals, .. } => if *sim_input { signals.len() } else { 0 },
             BlockKind::SerialTransmit { signals, .. } => signals.len(),
+            BlockKind::I2cRead { sim_input, signals, .. } | BlockKind::SpiRead { sim_input, signals, .. } => if *sim_input { signals.len() } else { 0 },
+            BlockKind::I2cWrite { signals, .. } | BlockKind::SpiWrite { signals, .. } => signals.len(),
             BlockKind::Script { inputs, .. } => inputs.len(),
             BlockKind::Chart { inputs, events, .. } => inputs.len() + events.len(),
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
@@ -884,9 +984,10 @@ impl BlockKind {
     /// Number of output ports.
     pub fn n_outputs(&self) -> usize {
         match self {
-            BlockKind::Scope | BlockKind::Outport | BlockKind::DigitalOut { .. } | BlockKind::PwmOut { .. } | BlockKind::CanTransmit { .. } | BlockKind::SerialTransmit { .. } => 0,
+            BlockKind::Scope | BlockKind::Outport | BlockKind::DigitalOut { .. } | BlockKind::PwmOut { .. } | BlockKind::CanTransmit { .. } | BlockKind::SerialTransmit { .. } | BlockKind::I2cWrite { .. } | BlockKind::SpiWrite { .. } => 0,
             BlockKind::CanReceive { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
             BlockKind::SerialReceive { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
+            BlockKind::I2cRead { signals, status, .. } | BlockKind::SpiRead { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
             BlockKind::Encoder { .. } => 2,
             BlockKind::Demux { outputs } => *outputs,
             BlockKind::Script { outputs, .. } => outputs.len(),

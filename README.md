@@ -11,9 +11,9 @@ and an MCP server for AI agents.**
 
 | Area | Status |
 |---|---|
-| Language | Matrices, ranges, `A\b`, `'`, `.*`, `end`, logical masks, `if/for/while`, `switch/case/otherwise`, `try/catch err`, functions with multiple outputs and `varargin`/`varargout`, anonymous functions `@(x) ...`, string arrays (`["a" "b"]`, `contains`, `split`, `join`, `upper`, `==`), command syntax (`hold on`, `print -dpng f.png`), about 280 builtins (`help()` lists them) |
+| Language | Matrices, ranges, `A\b`, `'`, `.*`, `end`, logical masks, `if/for/while`, `switch/case/otherwise`, `try/catch err`, functions with multiple outputs and `varargin`/`varargout`, anonymous functions `@(x) ...`, string arrays (`["a" "b"]`, `contains`, `split`, `join`, `upper`, `==`) and `'char'` rows, structs and cell arrays, `containers.Map`, `inputParser` for name-value arguments, type checks and `mustBe*` validators, command syntax (`hold on`, `print -dpng f.png`), about 280 builtins (`help()` lists them) |
 | Structs and cells | `s.a.b = 1`, `s.(name)`, struct arrays (`s(2).x`, `[s.x]`), `struct`, `fieldnames`, `isfield`, `rmfield`; cell arrays `{1, "two"}`, `c{i}`, `c{end+1} = …`, `[a, b] = c{:}`, `cellfun`, `arrayfun`, `cell2mat`, `num2cell` |
-| Complex numbers | `3 + 4i`, `1j`, `complex(a, b)`; arithmetic, `'` (conjugate) and `.'`, `A \ b` with complex values; `abs`, `angle`, `real`, `imag`, `conj`, `isreal`; `sqrt(-4)` and `log(-1)` give complex results |
+| Complex numbers | `3 + 4i`, `1j`, `complex(a, b)`; arithmetic, `'` (conjugate) and `.'`, `A \ b` with complex values; `abs`, `angle`, `real`, `imag`, `conj`, `isreal`; `sqrt(-4)` and `log(-1)` give complex results; complex values in symbolic expressions and table columns |
 | Function files | `addpath("lib")`, then `area(2)` runs `lib/area.nm` (or `area.m`); other functions in the file stay local; a file without `function` runs as a script |
 | Linear algebra | Backed by [faer](https://github.com/sarah-quinones/faer-rs): `A\b` (LU; least squares via QR for tall systems), `det`, `inv`, `norm` (1, 2, Inf, `"fro"`), `rank`, `cond`, `pinv`, `eig` incl. `[V, D] = eig(A)`, `svd` incl. `[U, S, V]`, `chol`, `qr`, `lu`, `expm`, `roots`, `poly`. `eig` and `roots` return complex values where needed (`"parts"` gives `[real, imaginary]` columns instead) |
 | Friendly errors | The failing line with a caret under the failing part, and hints: *"did you mean element-wise `.*`?"*, *"did you mean `sin`?"* |
@@ -22,13 +22,13 @@ and an MCP server for AI agents.**
 | Data | Tables: `readtable`/`writetable` for CSV, **Excel (.xlsx)**, **MAT**, **Parquet** and **Arrow IPC/Feather**, `save`/`load` of variables in MAT files, dates and durations (`datetime("2024-03-01 14:30")`, `t2 - t1`, `t + hours(2)`, `year(t)`, date columns read from CSV, Parquet and Excel), `T.col` (text columns are string arrays), `T.new = …`, `T(T.age > 30, :)`, `T(T.city == "Oslo", :)`, `head`, `summary`, `sortrows`, `groupsummary`, `innerjoin`/`join`, `matches`; plot straight from columns with `plot(T, "x", "y")` |
 | Typeset math | LaTeX math between `$…$` in plot titles, axis labels and legends; `show('\frac{a}{b}')` displays a formula, `show('A', A)` a matrix; `latex(x)` and `latex(p, 's')` give LaTeX for numbers, matrices and polynomials. Typeset by Numera itself, so no LaTeX install is needed |
 | Control | LTI values: `tf`, `zpk`, `ss`, `pid`, `pidstd` (continuous or discrete, `s = tf("s")` for writing models as formulas), conversions, `series`, `parallel`, `feedback`, `minreal`, `*` `+` `-` `/` `^` on systems; MIMO transfer-function matrices `[G11 G12; G21 G22]` with `G(i,j)`, `tzero`; time delays (`exp(-T*s)`, `"InputDelay"`, `pade`), exact inside feedback loops too; `pole`, `zero`, `dcgain`, `isstable`, `c2d`/`d2c` (ZOH, Tustin); `step`, `impulse`, `lsim`, `stepinfo`; `bode`, `nyquist`, `nichols`, `sigma`, `pzmap`, `margin`, `rlocus`; `lqr`, `dlqr`, `care`, `dare`, `lyap`, `place` (multi-input too), `acker`, `ctrb`, `obsv`, `lqe`, `kalman`, `pidtune`; `allmargin`, `loopsens`; models from data with `tfest`, `arx`; reduction with `hsvd`, `balred`. See `examples/control.nmd` |
-| Symbolic math | Own CAS in pure Rust (`numera-sym`): `syms x y`, exact rationals, automatic simplification; `diff`, `int` (rational functions, parts, substitution), `taylor`, `simplify`, `expand`, `factor` (over ℚ), `collect`, `coeffs`, `subs`, `solve` (exact up to degree 4, numeric beyond, linear systems), `jacobian`/`hessian`/`det`/`inv` on symbolic matrices, `matlabFunction`, `double`, `latex(f)`/`show(f)`, `tf(f)` and `sym(G)`; `limit` (one-sided, at ±Inf), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of transfer functions), `dsolve` with initial conditions (`syms y(t)`), assumptions (`assume(x > 0)`, `syms x positive`) used by `simplify` and `solve`. See `examples/symbolic.nmd` |
+| Symbolic math | Own CAS in pure Rust (`numera-sym`): `syms x y`, exact rationals, automatic simplification; `diff`, `int` (rational functions, parts, substitution), `taylor`, `simplify`, `expand`, `factor` (over ℚ), `collect`, `coeffs`, `subs`, `solve` (exact up to degree 4, numeric beyond, linear systems), `jacobian`/`hessian`/`det`/`inv` on symbolic matrices, `matlabFunction`, `double`, `latex(f)`/`show(f)`, `tf(f)` and `sym(G)`; `limit` (one-sided, at ±Inf), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of transfer functions), `dsolve` with initial conditions (`syms y(t)`), assumptions (`assume(x > 0)`, `syms x positive`) used by `simplify` and `solve`; nonlinear systems, multivariate `factor`, `vpa` to any precision, `rewrite`/`combine`, `syms f(x, y)` with `gradient`/`divergence`/`curl`/`laplacian`. See `examples/symbolic.nmd` |
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
 | Export | Notebooks to **PDF** (typeset with Typst, built in: no TeX needed) and **ODT** for LibreOffice/Word with editable formulas, from `numera notebook export` or the app's **Export…** button |
 | Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (states, transitions with events, guards, `after`/`every`, entry/during/exit actions); parameters may be workspace expressions |
 | Block editor | Graphical editor for `.nmodel.json` in the app: searchable block library with icons, drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor, undo, pan/zoom, Simulate (plots that update while it runs, with Stop) and Generate C; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
-| Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs |
+| Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial, I²C, SPI and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
 | Desktop app | Tauri app with notebook, console, variables, file browser, settings and a help window with guides and a function reference; same UI in the browser via `numera web` |
 
@@ -158,7 +158,8 @@ cmake -S drive -B drive/build && cmake --build drive/build --target flash
 ```
 
 Boards: `nucleo_f446re`, `stm32f4discovery` and `raspberry_pi_4`. Blocks: `digital_in`, `digital_out`, `analog_in`,
-`pwm_out`, `encoder`, `serial_receive`, `serial_transmit`, `can_receive`, `can_transmit`. In simulation a hardware input gives its `value`, or with
+`pwm_out`, `encoder`, `serial_receive`, `serial_transmit`, `can_receive`, `can_transmit`, `i2c_read`, `i2c_write`,
+`spi_read`, `spi_write`. In simulation a hardware input gives its `value`, or with
 `sim_input` the signal wired to it, such as a model of the motor; that part of the diagram is left
 out of the firmware. Outputs have a `safe` value for start-up and faults. `"precision": "single"`
 in the target computes in 32-bit floats, which the chip does in hardware. `src/user.c` holds your
@@ -174,6 +175,15 @@ An `encoder` gives the angle and speed of a motor or wheel. On an STM32 a timer 
 the Pi Linux does, which suits slower encoders. The serial blocks exchange lines of numbers as plain
 text (`1.5,20`), so a serial terminal, a plotter or a short Python script can follow and steer a
 running model. `examples/servo.nmodel.json` is a position control with both.
+
+**I²C and SPI** reach sensors and converters outside the chip: the Pi's missing analog inputs, an IMU or a
+DAC. `i2c_read` reads bytes from a device (after a register, if given) every step, and `spi_read` sends a
+command and reads the answer; `i2c_write` and `spi_write` send their inputs. Signals sit in the bytes as in
+a CAN message, in DBC notation, and `setup` lists bytes written once at start-up, such as a converter's
+configuration. A device that does not answer makes the block's `new` output 0 and `timed_out` 1 after its
+time-out, while the rest of the program goes on. Numera refuses transfers that would take more than half
+of a step. `examples/converters.nmodel.json` reads an ADS1115 converter over I²C and drives an MCP4921 DAC
+over SPI.
 
 **Live tuning** changes parameters and shows signals while the program runs on the board. Switch it on
 in the model's board settings (`"tuning": true` in the target), generate and flash the program, then

@@ -36,10 +36,16 @@ pub enum Value {
     Struct(Rc<crate::containers::StructArray>),
     /// Cell array (`{1, "two", [3 4]}`).
     Cell(Rc<crate::containers::CellArray>),
+    /// Handle object (`containers.Map`, `inputParser`): copies share one object.
+    Handle(Rc<std::cell::RefCell<crate::handles::Handle>>),
     /// Complex array (`3 + 4i`); always has a non-zero imaginary part somewhere.
     Complex(Rc<crate::complex::ComplexMatrix>),
     /// Datetimes or durations (`datetime("2024-03-01")`, `hours(2)`), in seconds.
     Time(Rc<crate::time::TimeArray>),
+}
+
+fn handle_as_number(v: &Value) -> Error {
+    Error::msg(format!("Cannot use a {} as a number", v.type_name())).hint("read its entries or properties, e.g. m(key) or m.Count")
 }
 
 /// The character codes of a text, as a row (`double('ab')` is `[97 98]`).
@@ -75,6 +81,7 @@ impl Value {
             Value::Table(_) => "table",
             Value::Sym(_) => "sym",
             Value::Struct(_) => "struct",
+            Value::Handle(h) => h.borrow().class(),
             Value::Cell(_) => "cell",
             Value::Time(t) => t.kind.name(),
         }
@@ -85,6 +92,7 @@ impl Value {
             Value::Num(m) | Value::Bool(m) => Ok(m.clone()),
             Value::Str(s) | Value::Char(s) => Ok(char_codes(s)),
             Value::Strs(_) => Err(crate::strings::not_a_number()),
+            Value::Handle(_) => Err(handle_as_number(self)),
             Value::Func(_) => Err(Error::msg("Cannot use a function handle as a number").hint("call it with arguments, e.g. f(1)")),
             Value::Sys(_) => Err(sys_as_number()),
             Value::Table(_) => Err(table_as_number()),
@@ -98,6 +106,7 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => Ok(m),
             Value::Str(_) | Value::Strs(_) | Value::Char(_) => Err(Error::msg(format!("Expected a number or matrix, got a {}", self.type_name()))),
+            Value::Handle(_) => Err(handle_as_number(self)),
             Value::Func(_) => Err(Error::msg("Expected a number or matrix, got a function handle")),
             Value::Sys(_) => Err(sys_as_number()),
             Value::Table(_) => Err(table_as_number()),
@@ -126,6 +135,7 @@ impl Value {
             Value::Num(m) | Value::Bool(m) => !m.is_empty() && m.data.iter().all(|&x| x != 0.0),
             Value::Str(s) => !s.is_empty(),
             Value::Char(s) => !s.is_empty() && !s.contains('\0'),
+            Value::Handle(_) => true,
             Value::Strs(a) => !a.data.is_empty() && a.data.iter().all(|s| !s.is_empty()),
             Value::Func(_) | Value::Sys(_) | Value::Table(_) | Value::Struct(_) => true,
             Value::Cell(c) => c.numel() > 0,
@@ -138,6 +148,11 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => (m.rows, m.cols),
             Value::Str(_) => (1, 1),
+            // MATLAB: a map is Count×1, so isempty and length count its entries
+            Value::Handle(h) => match &*h.borrow() {
+                crate::handles::Handle::Map(m) => (m.entries.len(), 1),
+                _ => (1, 1),
+            },
             Value::Char(s) if s.is_empty() => (0, 0),
             Value::Char(s) => (1, s.chars().count()),
             Value::Strs(a) => (a.rows, a.cols),
@@ -157,6 +172,7 @@ impl Value {
         match self {
             Value::Str(s) | Value::Char(s) => format!("{name} = {s}\n"),
             Value::Strs(a) => crate::strings::display(a, name),
+            Value::Handle(h) => crate::handles::display(&h.borrow(), name),
             Value::Func(f) => format!("{name} = {}\n", f.describe()),
             Value::Sys(s) => s.display(name),
             Value::Table(t) => t.display(name),

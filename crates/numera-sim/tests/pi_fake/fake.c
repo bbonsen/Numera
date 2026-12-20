@@ -14,6 +14,9 @@
 #include <fcntl.h>
 #include <linux/can.h>
 #include <linux/gpio.h>
+#include <linux/i2c.h>
+#include <linux/i2c-dev.h>
+#include <linux/spi/spidev.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -88,6 +91,38 @@ ssize_t fake_pwrite(int fd, const void *data, size_t n, off_t at)
     return (ssize_t)n;
 }
 
+/* A device at I2C address 0x48 with 16-bit registers; SPI devices answer fake_spi_reply. */
+unsigned fake_i2c_device = 0x48u;
+static unsigned i2c_pointer;
+static uint16_t i2c_regs[4] = { 16000u, 0u, 0x1234u, 0xABCDu };
+static const uint8_t fake_spi_reply[] = { 0x00u, 0x02u, 0x9Au };
+
+static int i2c_rdwr(struct i2c_rdwr_ioctl_data *d)
+{
+    uint32_t m;
+    unsigned k;
+    printf("i2c");
+    for (m = 0; m < d->nmsgs; ++m) {
+        struct i2c_msg *g = &d->msgs[m];
+        printf(" %02X %c", g->addr, g->flags & I2C_M_RD ? 'r' : 'w');
+        if (g->addr != fake_i2c_device) { printf(" no answer\n"); errno = ENXIO; return -1; }
+        for (k = 0; k < g->len; ++k) {
+            if (g->flags & I2C_M_RD) {
+                const uint16_t r = i2c_regs[(i2c_pointer + k / 2u) & 3u];
+                g->buf[k] = (uint8_t)(k & 1u ? r : r >> 8);
+            } else {
+                printf(" %02X", g->buf[k]);
+                if (k == 0) i2c_pointer = g->buf[0];
+                else if (k & 1u) i2c_regs[(i2c_pointer + (k - 1u) / 2u) & 3u] = (uint16_t)(g->buf[k] << 8);
+                else i2c_regs[(i2c_pointer + (k - 1u) / 2u) & 3u] |= g->buf[k];
+            }
+        }
+        if (g->flags & I2C_M_RD) printf("%u", (unsigned)g->len);
+    }
+    printf("\n");
+    return 0;
+}
+
 int fake_ioctl(int fd, unsigned long request, ...)
 {
     va_list ap;
@@ -95,7 +130,25 @@ int fake_ioctl(int fd, unsigned long request, ...)
     va_start(ap, request);
     p = va_arg(ap, void *);
     va_end(ap);
-    if (request == GPIO_GET_CHIPINFO_IOCTL) {
+    if (request == I2C_RDWR) {
+        if (strcmp(names[fd], "/dev/i2c-1") != 0) abort();
+        return i2c_rdwr(p);
+    } else if (request == SPI_IOC_WR_MODE) {
+        printf("%s mode %u\n", names[fd], (unsigned)*(uint8_t *)p);
+    } else if (request == SPI_IOC_WR_MAX_SPEED_HZ) {
+        printf("%s speed %u\n", names[fd], (unsigned)*(uint32_t *)p);
+    } else if (request == SPI_IOC_MESSAGE(1)) {
+        const struct spi_ioc_transfer *t = p;
+        const uint8_t *tx = (const uint8_t *)(uintptr_t)t->tx_buf;
+        uint8_t *rx = (uint8_t *)(uintptr_t)t->rx_buf;
+        uint32_t k;
+        printf("%s %u Hz:", names[fd], (unsigned)t->speed_hz);
+        for (k = 0; k < t->len; ++k) {
+            printf(" %02X", tx ? tx[k] : 0u);
+            if (rx) rx[k] = fake_spi_reply[k % 3u];
+        }
+        printf("\n");
+    } else if (request == GPIO_GET_CHIPINFO_IOCTL) {
         strcpy(((struct gpiochip_info *)p)->label, "pinctrl-bcm2711");
     } else if (request == GPIO_V2_GET_LINE_IOCTL) {
         struct gpio_v2_line_request *r = p;
