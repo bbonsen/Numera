@@ -25,8 +25,8 @@ and an MCP server for AI agents.**
 | Symbolic math | Own CAS in pure Rust (`numera-sym`): `syms x y`, exact rationals, automatic simplification; `diff`, `int` (rational functions, parts, substitution), `taylor`, `simplify`, `expand`, `factor` (over ℚ), `collect`, `coeffs`, `subs`, `solve` (exact up to degree 4, numeric beyond, linear systems), `jacobian`/`hessian`/`det`/`inv` on symbolic matrices, `matlabFunction`, `double`, `latex(f)`/`show(f)`, `tf(f)` and `sym(G)`; `limit` (one-sided, at ±Inf), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of transfer functions), `dsolve` with initial conditions (`syms y(t)`), assumptions (`assume(x > 0)`, `syms x positive`) used by `simplify` and `solve`. See `examples/symbolic.nmd` |
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
 | Export | Notebooks to **PDF** (typeset with Typst, built in: no TeX needed) and **ODT** for LibreOffice/Word with editable formulas, from `numera notebook export` or the app's **Export…** button |
-| Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors |
-| Block editor | Graphical editor for `.nmodel.json` in the app: palette, drag-and-drop, wiring, parameters, subsystems, undo, pan/zoom, Simulate (plots that update while it runs, with Stop) and Generate C |
+| Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (states, transitions with events, guards, `after`/`every`, entry/during/exit actions); parameters may be workspace expressions |
+| Block editor | Graphical editor for `.nmodel.json` in the app: palette, drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor, undo, pan/zoom, Simulate (plots that update while it runs, with Stop) and Generate C |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
 | Desktop app | Tauri app with notebook, console, variables, file browser, settings and a help window with guides and a function reference; same UI in the browser via `numera web` |
@@ -143,12 +143,33 @@ From the language: `[t, y, names] = simulate("motor_speed.nmodel.json")`.
 
 More examples: `digital_control.nmodel.json` (a sampled PI controller in a subsystem, with
 code generation), `bouncing_ball.nmodel.json` (adaptive solver, an integrator reset by a
-zero-crossing event) and `cruise_control.nmodel.json` (a 2-D engine map, rate limiter and a
-muxed scope).
+zero-crossing event), `cruise_control.nmodel.json` (a 2-D engine map, rate limiter and a
+muxed scope) and `thermostat.nmodel.json` (a state-machine chart with a guard, timers and a
+reset event, a script block, and parameters from the model's `init` code).
+
+**Parameters from the workspace.** Any parameter can be an expression, such as
+`"k": "2*Kp"` or `"data": "D(:, [1 3])"`; it is evaluated in the workspace (the notebook's,
+when run from the app) after the model's own `init` code, e.g. `"init": "Kp = 2;"`.
+
+**User blocks.** `from_workspace` / `from_file` play a table or CSV file over time. A `script`
+block runs Numera code (`"code": "y = k * u^2;"`, with `inputs`, `outputs`, `params`, and
+`state` when it has a sample time `ts`). A `chart` block is a state machine:
+
+```json
+{ "id": "heater", "type": "chart", "inputs": ["temp"], "outputs": ["power"],
+  "states": [ { "name": "Off", "entry": "power = 0;" }, { "name": "On", "entry": "power = 1;" } ],
+  "transitions": [ { "from": "Off", "to": "On", "guard": "temp < 20" },
+                   { "from": "On", "to": "Off", "guard": "temp > 22" },
+                   { "from": "On", "to": "Off", "after": 600 } ] }
+```
+
+Transitions may also have an `event` (a signal edge on an extra input), `every: T` and an
+`action`; states have `entry`, `during` and `exit` actions. Scalar script and chart code is
+translated to C by `numera codegen`.
 
 In the desktop app (or `numera web`), **Open…** a `.nmodel.json` file or press **New model** to
 edit it graphically: drag blocks from the palette, drag from an output port to an input port
-to wire them, double-click a subsystem to open it, then **▶ Simulate** or **Generate C**.
+to wire them, double-click a subsystem or a chart to open it, then **▶ Simulate** or **Generate C**.
 
 A model file looks like this (`pos` is only used by the editor):
 
@@ -212,7 +233,7 @@ crates/numera-kernel JSON command API shared by the desktop app and browser mode
 crates/numera-cli    the `numera` binary (REPL, scripts, notebooks, sim, codegen, web, mcp)
 crates/numera-app    the desktop app (Tauri)
 ui/                  the app's interface (plain HTML/CSS/JS, no build step)
-examples/            intro.nm, paper.nmd, motor_speed / digital_control / bouncing_ball / cruise_control .nmodel.json
+examples/            intro.nm, paper.nmd, motor_speed / digital_control / bouncing_ball / cruise_control / thermostat .nmodel.json
 ```
 
 ```bash

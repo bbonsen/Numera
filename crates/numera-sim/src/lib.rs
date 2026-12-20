@@ -4,10 +4,12 @@
 //! fixed-step, adaptive and stiff solvers, zero-crossing events and multirate discrete
 //! blocks, and a C99 code generator ([`generate_c`]) for model-based firmware design.
 
+pub mod chart;
 pub mod codegen;
 pub mod engine;
 pub mod model;
 pub mod ode;
+pub mod script;
 
 pub use codegen::{generate_c, GeneratedCode};
 pub use engine::{simulate, simulate_observed, Compiled, SimResult, SimStats, STOPPED};
@@ -69,19 +71,166 @@ pub fn scope_figures(c: &Compiled, r: &SimResult, xlim: Option<(f64, f64)>, max_
     figs
 }
 
-/// Parse a model from JSON text.
+/// Parse a model from JSON text. Parameters written as expressions (see [`prepare_model`])
+/// are evaluated in a fresh interpreter.
 pub fn parse_model(json: &str) -> Result<Model, String> {
-    serde_json::from_str(json).map_err(|e| format!("invalid model: {e}"))
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("invalid model: {e}"))?;
+    prepare_model(&v, None, None)
 }
 
 /// Load a model from a file path, or parse it directly if the text looks like JSON.
+/// Relative `from_file` paths are relative to the model file.
 pub fn load_model(path_or_json: &str) -> Result<Model, String> {
-    let text = if path_or_json.trim_start().starts_with('{') {
-        path_or_json.to_string()
-    } else {
-        std::fs::read_to_string(path_or_json).map_err(|e| format!("cannot read `{path_or_json}`: {e}"))?
+    load_model_with(path_or_json, None)
+}
+
+/// [`load_model`], evaluating parameter expressions in the interpreter `it` (so they can
+/// refer to its workspace variables).
+pub fn load_model_with(path_or_json: &str, it: Option<&mut Interpreter>) -> Result<Model, String> {
+    if path_or_json.trim_start().starts_with('{') {
+        let v: serde_json::Value = serde_json::from_str(path_or_json).map_err(|e| format!("invalid model: {e}"))?;
+        return prepare_model(&v, it, None);
+    }
+    let text = std::fs::read_to_string(path_or_json).map_err(|e| format!("cannot read `{path_or_json}`: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("invalid model: {e}"))?;
+    prepare_model(&v, it, std::path::Path::new(path_or_json).parent())
+}
+
+/// Keys whose text values are names or code, not expressions.
+const TEXT_KEYS: &[&str] = &[
+    "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial",
+];
+/// Keys that are handled separately (nested diagrams, chart structure, editor data).
+const SKIP_KEYS: &[&str] = &["blocks", "connections", "pos", "states", "transitions", "events"];
+
+/// Turn a model as written (JSON) into a [`Model`]:
+///
+/// * the model's `init` code runs first (in `it`, or a fresh interpreter);
+/// * every parameter given as text is a Numera expression, evaluated in that interpreter:
+///   `"k": "Kp"`, `"den": "[tau 1]"`, `"data": "measured"` (a matrix or a table);
+/// * relative `from_file` paths are made relative to `base` (the model's folder).
+pub fn prepare_model(json: &serde_json::Value, it: Option<&mut Interpreter>, base: Option<&std::path::Path>) -> Result<Model, String> {
+    let mut v = json.clone();
+    let mut ctx = Resolver { it, own: None };
+    if let Some(code) = v.get("init").and_then(|c| c.as_str()).filter(|c| !c.trim().is_empty()) {
+        let code = code.to_string();
+        ctx.interp().eval(&code).map_err(|e| format!("init code: {}", e.message))?;
+    }
+    if let Some(obj) = v.as_object_mut() {
+        for (k, val) in obj.iter_mut() {
+            if !TEXT_KEYS.contains(&k.as_str()) && !SKIP_KEYS.contains(&k.as_str()) {
+                ctx.resolve(val, k, "model", false)?;
+            }
+        }
+    }
+    if let Some(blocks) = v.get_mut("blocks").and_then(|b| b.as_array_mut()) {
+        ctx.blocks(blocks, base)?;
+    }
+    serde_json::from_value(v).map_err(|e| format!("invalid model: {e}"))
+}
+
+/// Evaluates parameter expressions, creating an interpreter only when one is needed.
+struct Resolver<'a> {
+    it: Option<&'a mut Interpreter>,
+    own: Option<Box<Interpreter>>,
+}
+
+impl Resolver<'_> {
+    fn interp(&mut self) -> &mut Interpreter {
+        match &mut self.it {
+            Some(i) => i,
+            None => self.own.get_or_insert_with(Box::default),
+        }
+    }
+
+    fn blocks(&mut self, blocks: &mut [serde_json::Value], base: Option<&std::path::Path>) -> Result<(), String> {
+        for b in blocks {
+            let id = b.get("id").and_then(|i| i.as_str()).unwrap_or("?").to_string();
+            let ty = b.get("type").and_then(|i| i.as_str()).unwrap_or("").to_string();
+            let Some(obj) = b.as_object_mut() else { continue };
+            for (k, val) in obj.iter_mut() {
+                let key = k.as_str();
+                let names = matches!(key, "inputs" | "outputs") && val.is_array();
+                if TEXT_KEYS.contains(&key) || SKIP_KEYS.contains(&key) || names {
+                    continue;
+                }
+                let rows = key == "data" || (key == "a" && ty == "state_space") || (key == "table" && ty == "lookup2d");
+                self.resolve(val, key, &id, rows)?;
+            }
+            if ty == "from_file" {
+                if let (Some(base), Some(serde_json::Value::String(f))) = (base, obj.get_mut("file")) {
+                    if std::path::Path::new(f.as_str()).is_relative() {
+                        *f = base.join(&*f).to_string_lossy().into_owned();
+                    }
+                }
+            }
+            if let Some(inner) = obj.get_mut("blocks").and_then(|x| x.as_array_mut()) {
+                self.blocks(inner, base)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace text in `v` (recursively) by the value of the expression.
+    fn resolve(&mut self, v: &mut serde_json::Value, key: &str, block: &str, rows: bool) -> Result<(), String> {
+        match v {
+            serde_json::Value::String(src) => {
+                let src = src.clone();
+                let value = eval_expr(self.interp(), &src).map_err(|e| format!("{block}: parameter `{key}` = \"{src}\": {e}"))?;
+                *v = value_json(&value, rows).map_err(|e| format!("{block}: parameter `{key}` = \"{src}\": {e}"))?;
+            }
+            serde_json::Value::Array(items) => {
+                for x in items {
+                    self.resolve(x, key, block, false)?;
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (k, x) in map.iter_mut() {
+                    self.resolve(x, k, block, false)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Evaluate one expression.
+pub fn eval_expr(it: &mut Interpreter, src: &str) -> Result<Value, String> {
+    let stmts = numera_core::parser::parse(src).map_err(|e| e.message)?;
+    match stmts.as_slice() {
+        [s] => match &s.kind {
+            numera_core::ast::StmtKind::Expr(e) => it.eval_expr(e).map_err(|e| e.message),
+            _ => Err("expected an expression".into()),
+        },
+        _ => Err("expected one expression".into()),
+    }
+}
+
+/// A numeric value as JSON: a number, a vector (flat array) or a matrix (array of rows);
+/// with `rows`, always an array of rows. Tables become their numeric matrix.
+pub fn value_json(v: &Value, rows: bool) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let m = match v {
+        Value::Num(m) | Value::Bool(m) => m.clone(),
+        Value::Table(t) => t.to_matrix().map_err(|e| e.message)?,
+        Value::Str(_) | Value::Strs(_) => return Err("the value is text, not a number".into()),
+        _ => return Err("the value is not a number, vector or matrix".into()),
     };
-    parse_model(&text)
+    if m.data.iter().any(|x| !x.is_finite()) {
+        // NaN and Inf have no JSON form
+        return Err("the value is not finite".into());
+    }
+    let as_rows = || json!((0..m.rows).map(|r| (0..m.cols).map(|c| m.get(r, c)).collect::<Vec<f64>>()).collect::<Vec<_>>());
+    Ok(if rows {
+        as_rows()
+    } else if m.rows == 1 && m.cols == 1 {
+        json!(m.data[0])
+    } else if m.rows == 1 || m.cols == 1 {
+        json!(m.data)
+    } else {
+        as_rows()
+    })
 }
 
 /// Add `simulate` to the language:
@@ -90,9 +239,10 @@ pub fn register(it: &mut Interpreter) {
     it.register(
         "simulate",
         "[t, y] = simulate(\"model.nmodel.json\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.",
-        |_, a, nargout| {
-            let src = a.first().ok_or_else(|| Error::msg("missing model file"))?.as_str()?;
-            let model = load_model(src).map_err(Error::msg)?;
+        |it, a, nargout| {
+            let src = a.first().ok_or_else(|| Error::msg("missing model file"))?.as_str()?.to_string();
+            // parameters may name variables of the caller's workspace
+            let model = load_model_with(&src, Some(it)).map_err(Error::msg)?;
             let r = simulate(&model).map_err(Error::msg)?;
             let n = r.t.len();
             let mut y = Matrix::zeros(n, r.signals.len());

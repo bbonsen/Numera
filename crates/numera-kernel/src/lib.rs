@@ -317,33 +317,50 @@ fn result_json(c: &numera_sim::Compiled, r: &numera_sim::SimResult) -> Json {
 /// Points per trace in the live plots of a running simulation.
 const LIVE_POINTS: usize = 1500;
 
-fn model_arg(args: &Json) -> Result<numera_sim::Model, String> {
+/// The model of a command, with its parameter expressions evaluated in the workspace.
+fn model_arg(args: &Json, it: &mut Interpreter) -> Result<numera_sim::Model, String> {
+    let m = raw_model(args)?;
+    numera_sim::prepare_model(m, Some(it), None)
+}
+
+/// The model of a command as written (parameters may be expressions).
+fn raw_model(args: &Json) -> Result<&Json, String> {
     let m = args.get("model").ok_or("missing `model`")?;
-    serde_json::from_value(m.clone()).map_err(|e| format!("invalid model: {e}"))
+    check_shape(m)?;
+    Ok(m)
+}
+
+fn check_shape(m: &Json) -> Result<(), String> {
+    if m.get("blocks").and_then(Json::as_array).is_none() || m.get("name").and_then(Json::as_str).is_none() {
+        return Err("invalid model: it needs a `name` and a `blocks` list".into());
+    }
+    Ok(())
 }
 
 /// Commands of the graphical block editor (`.nmodel.json` files).
-fn model_command(cmd: &str, args: &Json) -> Result<Json, String> {
+fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, String> {
     match cmd {
         "open_model" => {
             let path = str_arg(args, "path")?;
             let text = std::fs::read_to_string(path).map_err(|e| format!("cannot open {path}: {e}"))?;
-            let model = numera_sim::parse_model(&text)?;
+            // kept as written: parameters may be expressions of workspace variables
+            let model: Json = serde_json::from_str(&text).map_err(|e| format!("invalid model: {e}"))?;
+            check_shape(&model)?;
             let path = absolute(path);
             enter_folder_of(&path);
             Ok(json!({ "path": path, "model": model }))
         }
         "save_model" => {
             let path = str_arg(args, "path")?;
-            let model = model_arg(args)?;
-            let text = serde_json::to_string_pretty(&model).map_err(|e| e.to_string())? + "\n";
+            let model = raw_model(args)?;
+            let text = serde_json::to_string_pretty(model).map_err(|e| e.to_string())? + "\n";
             std::fs::write(path, text).map_err(|e| format!("cannot save {path}: {e}"))?;
             let path = absolute(path);
             enter_folder_of(&path);
             Ok(json!({ "path": path }))
         }
         "check_model" => {
-            let c = numera_sim::Compiled::new(&model_arg(args)?)?;
+            let c = numera_sim::Compiled::new(&model_arg(args, it)?)?;
             Ok(json!({
                 "blocks": c.model.blocks.len(),
                 "states": c.n_states,
@@ -352,13 +369,13 @@ fn model_command(cmd: &str, args: &Json) -> Result<Json, String> {
             }))
         }
         "simulate_model" => {
-            let model = model_arg(args)?;
+            let model = model_arg(args, it)?;
             let c = numera_sim::Compiled::new(&model)?;
             let r = numera_sim::simulate(&model)?;
             Ok(result_json(&c, &r))
         }
         "codegen_model" => {
-            let code = numera_sim::generate_c(&model_arg(args)?)?;
+            let code = numera_sim::generate_c(&model_arg(args, it)?)?;
             if let Some(dir) = args.get("dir").and_then(Json::as_str).filter(|d| !d.is_empty()) {
                 std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {dir}: {e}"))?;
                 for (name, body) in &code.files {
@@ -503,10 +520,10 @@ impl Kernel {
                 std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path, "format": format }))
             }
-            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" => model_command(cmd, args),
+            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" => model_command(cmd, args, &mut self.interp),
             // live scopes: start a simulation in the background, then poll it
             "simulate_model_start" => {
-                let model = model_arg(args)?;
+                let model = model_arg(args, &mut self.interp)?;
                 numera_sim::Compiled::new(&model)?; // report model errors right away
                 self.next_job += 1;
                 let id = self.next_job;
@@ -680,12 +697,13 @@ mod tests {
 
     #[test]
     fn model_commands_open_simulate_codegen_save() {
+        let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // saving enters the folder
         let mut k = Kernel::new();
         let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/digital_control.nmodel.json");
         let r = k.handle("open_model", &json!({ "path": ex })).unwrap();
         let model = r["model"].clone();
         assert_eq!(model["blocks"][1]["type"], "subsystem");
-        assert_eq!(model["blocks"][0]["pos"], json!([40.0, 120.0]));
+        assert_eq!(model["blocks"][0]["pos"][1].as_f64(), Some(120.0));
         let s = k.handle("simulate_model", &json!({ "model": model })).unwrap();
         assert_eq!(s["figures"].as_array().unwrap().len(), 2); // scope `speed` + outports
         assert!(s["signals"]["speed"].as_array().unwrap().len() > 1000);
@@ -702,6 +720,25 @@ mod tests {
         let mut bad = model.clone();
         bad["connections"] = json!([]);
         assert!(k.handle("simulate_model", &json!({ "model": bad })).unwrap_err().contains("not connected"));
+    }
+
+    #[test]
+    fn model_parameters_see_the_workspace() {
+        let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // saving enters the folder
+        let mut k = Kernel::new();
+        let model = json!({ "name": "ws", "dt": 0.1, "t_end": 1.0,
+            "blocks": [{ "id": "c", "type": "constant", "value": "gain * [1 2]" }, { "id": "y", "type": "outport" }],
+            "connections": [["c", "y"]] });
+        let e = k.handle("simulate_model", &json!({ "model": model })).unwrap_err();
+        assert!(e.contains("c: parameter `value`"), "{e}");
+        k.handle("eval", &json!({ "code": "gain = 4;" })).unwrap();
+        let s = k.handle("simulate_model", &json!({ "model": model })).unwrap();
+        assert_eq!(s["signals"]["y[2]"][0], 8.0);
+        // saving keeps the expression
+        let p = std::env::temp_dir().join(format!("numera_ws_{}.nmodel.json", std::process::id()));
+        k.handle("save_model", &json!({ "path": p.to_str().unwrap(), "model": model })).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap().contains("gain * [1 2]"));
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

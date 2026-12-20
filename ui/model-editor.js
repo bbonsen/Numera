@@ -17,6 +17,8 @@
       sine: { amplitude: 1, frequency: 1, phase: 0, bias: 0 },
       ramp: { slope: 1, start: 0 },
       pulse: { amplitude: 1, period: 1, duty: 0.5, delay: 0 },
+      from_workspace: { data: [[0, 0], [1, 1], [2, 0]], interp: "linear", extrap: "clip" },
+      from_file: { file: "data.csv", interp: "linear", extrap: "clip" },
       inport: { value: 0 },
     }],
     ["Math", {
@@ -60,6 +62,14 @@
       zoh: {},
       discrete_tf: { num: [1], den: [1, -0.5] },
     }],
+    ["User code", {
+      script: { inputs: ["u"], outputs: ["y"], code: "y = 2 * u;" },
+      chart: {
+        inputs: ["u"], outputs: ["y"],
+        states: [{ name: "Off", entry: "y = 0;", pos: [40, 60] }, { name: "On", entry: "y = 1;", pos: [320, 60] }],
+        transitions: [{ from: "Off", to: "On", guard: "u > 0.5" }, { from: "On", to: "Off", guard: "u < 0.5" }],
+      },
+    }],
     ["Sinks", { scope: {}, outport: {} }],
     ["Hierarchy", {
       subsystem: {
@@ -82,8 +92,9 @@
     pulse: "Pulse", min_max: "MinMax", relational: "Relational", logic: "Logic", mux: "Mux", demux: "Demux",
     lookup1d: "1-D lookup", lookup2d: "2-D lookup", dead_zone: "Dead zone", quantizer: "Quantizer",
     backlash: "Backlash", rate_limiter: "Rate limiter",
+    from_workspace: "From workspace", from_file: "From file", script: "Script", chart: "State machine",
   };
-  const DISCRETE = new Set(["unit_delay", "discrete_integrator", "zoh", "discrete_tf", "rate_limiter"]);
+  const DISCRETE = new Set(["unit_delay", "discrete_integrator", "zoh", "discrete_tf", "rate_limiter", "chart"]);
   // parameters chosen from a list
   const OPTIONS = {
     function: [["min", "min"], ["max", "max"]],
@@ -115,7 +126,17 @@
     width: "total play: the output moves once the input is width/2 away",
     inputs: "number of inputs",
     outputs: "number of equal parts the input vector is split into",
+    data: "rows t u1 u2 …, e.g. 0 0; 1 2 — or a workspace variable (matrix or table)",
+    file: "CSV file: time in the first column, a header line is allowed; relative to the model file",
+    code: "Numera code that sets the outputs from the inputs, the parameters and the time t",
+    params: "one per line: name = value (a number, a vector or a workspace expression)",
+    state: "one per line: name = initial value; kept from one sample to the next (needs ts)",
+    variables: "one per line: name = initial value",
+    events: "comma-separated: name or name:rising / name:falling / name:either; each adds an input",
+    script_ts: "sample time in s; empty: evaluated continuously (no state)",
+    expr: "a number, or an expression of workspace variables such as 2*Kp",
   };
+  const isName = (s) => /^[A-Za-z][A-Za-z0-9_]*$/.test(s) && !s.includes("__");
   const SS_MATS = new Set(["a", "b", "c", "d"]);
 
   const nInputs = (b) => {
@@ -129,6 +150,9 @@
       case "switch": return 3;
       case "integrator": return b.reset ? 3 : 1;
       case "subsystem": return (b.blocks || []).filter((x) => x.type === "inport").length;
+      case "from_workspace": case "from_file": return 0;
+      case "script": return (b.inputs || []).length;
+      case "chart": return (b.inputs || []).length + (b.events || []).length;
       default: return 1;
     }
   };
@@ -136,17 +160,26 @@
     if (b.type === "scope" || b.type === "outport") return 0;
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
     if (b.type === "demux") return b.outputs ?? 2;
+    if (b.type === "script") return (b.outputs || []).length;
+    if (b.type === "chart") return (b.outputs || []).length + (b.state_output ? 1 : 0);
     return 1;
   };
   const inLabels = (b) => {
     if (b.type === "switch") return ["u1", "ctl", "u3"];
     if (b.type === "integrator" && b.reset) return ["u", "rst", "x0"];
     if (b.type === "lookup2d") return ["row", "col"];
+    if (b.type === "script") return b.inputs || [];
+    if (b.type === "chart") return [...(b.inputs || []), ...(b.events || []).map((e) => "⚡" + e.name)];
     if (b.type === "sum") return (String(b.signs).match(/[+-]/g) || []);
     if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "inport").map((x) => x.id);
     return [];
   };
-  const outLabels = (b) => (b.type === "subsystem" ? b.blocks.filter((x) => x.type === "outport").map((x) => x.id) : []);
+  const outLabels = (b) => {
+    if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "outport").map((x) => x.id);
+    if (b.type === "script") return b.outputs || [];
+    if (b.type === "chart") return [...(b.outputs || []), ...(b.state_output ? ["state"] : [])];
+    return [];
+  };
   const vfmt = (v) => (Array.isArray(v) ? `[${v.map(fmt).join(" ")}]` : fmt(v));
 
   // ------------------------------------------------------------ formatting
@@ -194,6 +227,10 @@
       case "discrete_integrator": return "K·T/(z−1)";
       case "zoh": return "ZOH";
       case "scope": return "⎍ scope";
+      case "from_workspace": return typeof b.data === "string" ? b.data : `${(b.data || []).length} rows`;
+      case "from_file": return String(b.file || "").split(/[\\/]/).pop();
+      case "script": return String(b.code || "").split("\n")[0];
+      case "chart": return `${(b.states || []).length} states`;
       case "pulse": return `⊓ ${fmt(b.period ?? 1)}s ${Math.round(100 * (b.duty ?? 0.5))}%`;
       case "min_max": return b.function === "max" ? "max" : "min";
       case "relational": return `a ${b.op} b`;
@@ -397,8 +434,19 @@
       </section>`;
     st.root = root;
 
-    // palette
-    const pal = root.querySelector(".me-palette");
+    // palette: blocks, or the chart tools while a chart is open
+    const palRoot = root.querySelector(".me-palette");
+    const cpal = el("div", { class: "pal-chart" }, palRoot);
+    el("h4", {}, cpal, "Chart");
+    const addS = el("button", { class: "item", title: "Add a state (or drag it onto the canvas)", draggable: "true" }, cpal, "State");
+    addS.addEventListener("dragstart", (e) => { e.dataTransfer.setData("application/x-numera-block", "@state"); e.dataTransfer.effectAllowed = "copy"; });
+    addS.addEventListener("click", () => {
+      const r = svg().getBoundingClientRect();
+      const [x, y] = toDiagram(r.left + r.width / 2, r.top + r.height / 2);
+      addState(x - SW / 2, y - SH / 2);
+    });
+    el("div", { class: "hint" }, cpal, "Drag a state's dot onto another state to connect them.");
+    const pal = el("div", { class: "pal-blocks" }, palRoot);
     for (const [group, types] of CATALOG) {
       el("h4", {}, pal, group);
       for (const type of Object.keys(types)) {
@@ -426,6 +474,8 @@
       if (!type) return;
       e.preventDefault();
       const [x, y] = toDiagram(e.clientX, e.clientY);
+      if (type === "@state") { if (st.chart) addState(x - SW / 2, y - SH / 2); return; }
+      if (st.chart) return;
       addBlock(type, x - W / 2, y - 23);
     });
     canvas.addEventListener("pointerdown", onPointerDown);
@@ -456,9 +506,11 @@
   function fit() {
     const d = diagram();
     const r = svg().getBoundingClientRect();
-    if (!d.blocks.length || !r.width) { st.view = { x: 40, y: 30, s: 1 }; renderView(); return; }
-    const xs = d.blocks.flatMap((b) => [b.pos[0] - 20, b.pos[0] + W + 20]);
-    const ys = d.blocks.flatMap((b) => [b.pos[1] - 20, b.pos[1] + blockH(b) + 34]);
+    const c = chartBlock();
+    const items = c ? c.states || [] : d.blocks;
+    if (!items.length || !r.width) { st.view = { x: 40, y: 30, s: 1 }; renderView(); return; }
+    const xs = c ? items.flatMap((x) => [x.pos[0] - 60, x.pos[0] + SW + 40]) : d.blocks.flatMap((b) => [b.pos[0] - 20, b.pos[0] + W + 20]);
+    const ys = c ? items.flatMap((x) => [x.pos[1] - 60, x.pos[1] + SH + 40]) : d.blocks.flatMap((b) => [b.pos[1] - 20, b.pos[1] + blockH(b) + 34]);
     const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
     const s = Math.min(1.5, Math.max(0.2, Math.min(r.width / (x1 - x0), r.height / (y1 - y0))));
     st.view = { s, x: (r.width - (x1 - x0) * s) / 2 - x0 * s, y: (r.height - (y1 - y0) * s) / 2 - y0 * s };
@@ -468,8 +520,10 @@
   // ------------------------------------------------------------ rendering
   function render() {
     const d = diagram();
+    if (st.chart && !chartBlock()) st.chart = null;
     autoLayout(d);
     prune(d);
+    st.root.classList.toggle("chart-mode", !!st.chart);
     renderCrumbs();
     renderDiagram();
     renderProps();
@@ -480,15 +534,16 @@
   function renderCrumbs() {
     const nav = st.root.querySelector(".me-crumbs");
     nav.innerHTML = "";
-    const names = [st.model.name || "model", ...st.stack];
+    const names = [st.model.name || "model", ...st.stack, ...(st.chart ? [`${st.chart} (chart)`] : [])];
     names.forEach((n, i) => {
       if (i) el("span", { class: "chev" }, nav, "›");
       const last = i === names.length - 1;
-      el("button", { class: last ? "cur" : "", title: last ? "" : "Go up to this level", onclick: () => { if (!last) { st.stack = st.stack.slice(0, i); st.sel = null; render(); fit(); } } }, nav, n);
+      el("button", { class: last ? "cur" : "", title: last ? "" : "Go up to this level", onclick: () => { if (!last) { st.stack = st.stack.slice(0, i); st.chart = null; st.sel = null; render(); fit(); } } }, nav, n);
     });
   }
 
   function renderDiagram() {
+    if (st.chart) return renderChart();
     const d = diagram();
     const gw = st.root.querySelector(".me-wires");
     const gb = st.root.querySelector(".me-blocks");
@@ -503,7 +558,8 @@
       if (!sb || !tb) return;
       usedOut.add(`${a.id}:${a.port}`);
       usedIn.add(`${b.id}:${b.port}`);
-      const p = wirePath(outPort(sb, a.port - 1), inPort(tb, b.port - 1));
+      const obs = d.blocks.filter((x) => x !== sb && x !== tb).map(blockRect);
+      const p = wirePath(outPort(sb, a.port - 1), inPort(tb, b.port - 1), obs, [blockRect(sb), blockRect(tb)]);
       const sel = st.sel && st.sel.kind === "wire" && st.sel.index === i;
       svgEl("path", { d: p, class: "me-wire" + (sel ? " selected" : ""), "marker-end": "url(#meArrow)" }, gw);
       svgEl("path", { d: p, class: "me-wire-hit", "data-wire": i }, gw);
@@ -513,7 +569,7 @@
       const sel = st.sel && st.sel.kind === "block" && st.sel.id === b.id;
       const g = svgEl("g", { class: `me-block ${b.type}${sel ? " selected" : ""}`, "data-block": b.id, transform: `translate(${b.pos[0]} ${b.pos[1]})` }, gb);
       const title = svgEl("title", {}, g);
-      title.textContent = `${b.id} (${LABEL[b.type] || b.type})${b.type === "subsystem" ? " — double-click to open" : ""}`;
+      title.textContent = `${b.id} (${LABEL[b.type] || b.type})${b.type === "subsystem" || b.type === "chart" ? " — double-click to open" : ""}`;
       svgEl("rect", { class: "body", width: W, height: h, rx: b.type === "subsystem" ? 3 : 7 }, g);
       if (b.type === "subsystem") svgEl("rect", { class: "body", x: 4, y: 4, width: W - 8, height: h - 8, rx: 2, "fill-opacity": 0 }, g);
       const kind = svgEl("text", { class: "kind", x: W / 2, y: 15, "text-anchor": "middle" }, g);
@@ -521,7 +577,7 @@
       const sm = svgEl("text", { class: "summary", x: W / 2, y: headerH(b) ? (h + headerH(b)) / 2 + 4 : h / 2 + 11, "text-anchor": "middle" }, g);
       sm.textContent = clip(summary(b), headerH(b) ? 8 : 15);
       const idt = svgEl("text", { class: "bid", x: W / 2, y: h + 15, "text-anchor": "middle" }, g);
-      idt.textContent = b.id + (DISCRETE.has(b.type) ? ` · Ts ${b.ts ?? st.model.dt}` : "");
+      idt.textContent = b.id + (DISCRETE.has(b.type) || (b.type === "script" && b.ts !== undefined) ? ` · Ts ${b.ts ?? st.model.dt}` : "");
       const il = inLabels(b), ol = outLabels(b);
       for (let k = 0; k < nInputs(b); k++) {
         const y = portY(b, k, nInputs(b));
@@ -536,14 +592,64 @@
     }
   }
 
-  function wirePath([x1, y1], [x2, y2]) {
-    if (x2 < x1) {
-      // feedback: leave right, run below both ends, come back in from the left
-      const yb = Math.max(y1, y2) + 50;
-      return `M${x1},${y1} H${x1 + 16} Q${x1 + 26},${y1} ${x1 + 26},${y1 + 10} V${yb - 10} Q${x1 + 26},${yb} ${x1 + 16},${yb} H${x2 - 16} Q${x2 - 26},${yb} ${x2 - 26},${yb - 10} V${y2 + 10} Q${x2 - 26},${y2} ${x2 - 16},${y2} H${x2 - 6}`;
+  /** SVG path through `pts` with rounded corners. */
+  function rounded(pts, r = 6) {
+    let d = `M${pts[0][0]},${pts[0][1]}`;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const [ax, ay] = pts[i - 1], [bx, by] = pts[i], [cx, cy] = pts[i + 1];
+      const l1 = Math.hypot(bx - ax, by - ay), l2 = Math.hypot(cx - bx, cy - by);
+      const rr = Math.min(r, l1 / 2, l2 / 2);
+      if (rr < 0.5) { d += ` L${bx},${by}`; continue; }
+      d += ` L${bx - ((bx - ax) / l1) * rr},${by - ((by - ay) / l1) * rr} Q${bx},${by} ${bx + ((cx - bx) / l2) * rr},${by + ((cy - by) / l2) * rr}`;
     }
-    const dx = Math.max(30, Math.abs(x2 - x1) / 2);
-    return `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2 - 6},${y2}`;
+    const e = pts[pts.length - 1];
+    return `${d} L${e[0]},${e[1]}`;
+  }
+  /** Does the axis-aligned segment (x0,y0)–(x1,y1) cross the rectangle R = [left, top, right, bottom]? */
+  const crosses = (x0, y0, x1, y1, R) => Math.max(x0, x1) > R[0] && Math.min(x0, x1) < R[2] && Math.max(y0, y1) > R[1] && Math.min(y0, y1) < R[3];
+  /** Rectangle a wire keeps out of (the block and its name below it). */
+  const blockRect = (b) => [b.pos[0] - 8, b.pos[1] - 8, b.pos[0] + W + 8, b.pos[1] + blockH(b) + 20];
+
+  /**
+   * Orthogonal wire from an output port to an input port. Forward wires run right, down or
+   * up in a vertical channel chosen to cross as few blocks (`obs`) as possible, then right;
+   * wires going back (feedback) leave right, run above or below everything in between
+   * (including the two blocks `ends`), and come in from the left.
+   */
+  function wirePath([x1, y1], [x2, y2], obs = [], ends = []) {
+    const tip = x2 - 6; // room for the arrow head
+    const cost = (pts) => {
+      let c = 0;
+      for (let i = 1; i < pts.length; i++) for (const R of obs) if (crosses(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1], R)) c++;
+      return c;
+    };
+    if (x2 - x1 >= 24) {
+      if (Math.abs(y2 - y1) < 1 && !cost([[x1, y1], [tip, y1]])) return `M${x1},${y1} L${tip},${y1}`;
+      let best = null;
+      const mid = (x1 + x2) / 2, step = (x2 - x1 - 24) / 16;
+      for (let j = 0; j <= 16; j++) {
+        const xm = Math.round(mid + (j % 2 ? 1 : -1) * Math.ceil(j / 2) * step);
+        if (xm < x1 + 12 || xm > x2 - 12) continue;
+        const pts = [[x1, y1], [xm, y1], [xm, y2], [tip, y2]];
+        const c = cost(pts);
+        if (!best || c < best.c) best = { c, pts };
+        if (!c) break;
+      }
+      return rounded(best.pts);
+    }
+    const xa = x1 + 16, xb = x2 - 16;
+    const span = [...ends, ...obs].filter((R) => R[2] > Math.min(xa, xb) && R[0] < Math.max(xa, xb));
+    const clear = (y, dir) => {
+      for (let n = 0; n < 50; n++) {
+        const R = span.find((R) => crosses(xb, y, xa, y, R));
+        if (!R) return y;
+        y = dir > 0 ? R[3] + 6 : R[1] - 6;
+      }
+      return y;
+    };
+    const below = clear(Math.max(y1, y2) + 14, 1), above = clear(Math.min(y1, y2) - 14, -1);
+    const yb = below - Math.max(y1, y2) <= Math.min(y1, y2) - above ? below : above;
+    return rounded([[x1, y1], [xa, y1], [xa, yb], [xb, yb], [xb, y2], [tip, y2]]);
   }
 
   // ------------------------------------------------------------ properties panel
@@ -560,6 +666,66 @@
     if (rows.some((r) => r.length !== rows[0].length)) throw new Error("rows must have equal length");
     return rows;
   }
+  /** A parser that also accepts a workspace expression (kept as text, evaluated by the kernel). */
+  const orExpr = (parse) => (s) => {
+    try { return parse(s); } catch (e) {
+      const t = s.trim();
+      if (!t || /^[-+\d.\s;,eE[\]]+$/.test(t)) throw e; // numbers that do not fit
+      return t;
+    }
+  };
+  const names = (s) => {
+    const v = s.split(/[\s,]+/).filter(Boolean);
+    for (const n of v) if (!isName(n)) throw new Error(`\`${n}\` is not a valid name`);
+    if (new Set(v).size !== v.length) throw new Error("names must be distinct");
+    return v;
+  };
+  /** "name = value" lines ↔ an object (values: numbers, vectors or expressions). */
+  const assignText = (o) => Object.entries(o || {}).map(([k, v]) => `${k} = ${vecText(v)}`).join("\n");
+  function parseAssign(s, scalar) {
+    const o = {};
+    for (const line of s.split(/[\n;]+/).map((l) => l.trim()).filter(Boolean)) {
+      const m = line.match(/^([A-Za-z]\w*)\s*=\s*(.+)$/);
+      if (!m) throw new Error(`write name = value (in \`${line}\`)`);
+      const v = orExpr(scalar ? parseNum : parseVec)(m[2]);
+      o[m[1]] = Array.isArray(v) && v.length === 1 ? v[0] : v;
+    }
+    return o;
+  }
+  const eventsText = (ev) => (ev || []).map((e) => (e.trigger && e.trigger !== "rising" ? `${e.name}:${e.trigger}` : e.name)).join(", ");
+  function parseEvents(s) {
+    return s.split(/[\s,]+/).filter(Boolean).map((x) => {
+      const [name, trigger = "rising"] = x.split(":");
+      if (!isName(name)) throw new Error(`\`${name}\` is not a valid name`);
+      if (!["rising", "falling", "either"].includes(trigger)) throw new Error("trigger: rising, falling or either");
+      return trigger === "rising" ? { name } : { name, trigger };
+    });
+  }
+  const setOrDelete = (o, k, v) => { if (v === undefined || v === "" || (Array.isArray(v) && !v.length) || (typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length)) delete o[k]; else o[k] = v; };
+
+  /** Properties of script and chart blocks. */
+  function userProps(box, b, d) {
+    const nm = (k, label) => field(box, label, (b[k] || []).join(", "), (s) => { const v = names(s); mutate(() => { b[k] = v; prune(d); }); });
+    nm("inputs", "Inputs (names)");
+    nm("outputs", "Outputs (names)");
+    if (b.type === "script") {
+      field(box, "Code", b.code || "", (s) => mutate(() => (b.code = s)), { textarea: 8, hint: PARAM_HINT.code });
+      field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, false); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
+      field(box, "State variables", assignText(b.state), (s) => { const v = parseAssign(s, false); mutate(() => setOrDelete(b, "state", v)); }, { textarea: 2, hint: PARAM_HINT.state });
+      field(box, "Output widths", vecText(b.output_widths || []), (s) => { const v = parseVec(s); mutate(() => setOrDelete(b, "output_widths", v)); }, { placeholder: "1 each", hint: "elements of each output, e.g. 1 3" });
+      field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : orExpr(parseNum)(s); if (typeof v === "number" && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "ts", v)); },
+        { placeholder: "continuous", hint: PARAM_HINT.script_ts });
+      return;
+    }
+    field(box, "Events", eventsText(b.events), (s) => { const v = parseEvents(s); mutate(() => { setOrDelete(b, "events", v); prune(d); }); }, { hint: PARAM_HINT.events });
+    field(box, "Variables", assignText(b.variables), (s) => { const v = parseAssign(s, true); mutate(() => setOrDelete(b, "variables", v)); }, { textarea: 2, hint: PARAM_HINT.variables });
+    field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, true); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
+    const states = (b.states || []).map((x) => [x.name, x.name]);
+    field(box, "Initial state", b.initial || (states[0] || [""])[0], (v) => mutate(() => { if (v === (b.states[0] || {}).name) delete b.initial; else b.initial = v; }), { options: states });
+    field(box, "State output", b.state_output ? "yes" : "no", (v) => mutate(() => { setOrDelete(b, "state_output", v === "yes" ? true : undefined); prune(d); }),
+      { options: [["no", "no"], ["yes", "yes: an output with the active state's number"]] });
+  }
+
   function parseNum(s) {
     const v = Number(s.trim());
     if (s.trim() === "" || !Number.isFinite(v)) throw new Error("not a number");
@@ -572,6 +738,10 @@
     if (opts.options) {
       input = el("select", {}, box);
       for (const [v, t] of opts.options) { const o = el("option", { value: v }, input, t); if (String(value ?? "") === v) o.selected = true; }
+    } else if (opts.textarea) {
+      input = el("textarea", { spellcheck: "false", rows: String(opts.textarea) }, box);
+      input.value = value ?? "";
+      if (opts.placeholder) input.placeholder = opts.placeholder;
     } else {
       input = el("input", { type: "text", spellcheck: "false", value: value ?? "" }, box);
       if (opts.placeholder) input.placeholder = opts.placeholder;
@@ -599,6 +769,7 @@
   function renderProps() {
     const box = st.root.querySelector(".me-props");
     box.innerHTML = "";
+    if (st.chart) return renderChartProps(box);
     const d = diagram();
     if (st.sel && st.sel.kind === "block") {
       const b = blockById(st.sel.id);
@@ -612,8 +783,9 @@
         if (v.includes("__")) throw new Error("double underscores are reserved for subsystem paths");
         mutate(() => { renameBlock(d, b.id, v); b.id = v; st.sel.id = v; });
       });
-      const keys = Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
-      for (const k of Object.keys(b)) if (!["id", "pos", "type", "blocks", "connections", "ts", "reset"].includes(k) && !keys.includes(k)) keys.push(k);
+      if (b.type === "script" || b.type === "chart") userProps(box, b, d);
+      const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
+      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "type", "blocks", "connections", "ts", "reset"].includes(k) && !keys.includes(k)) keys.push(k);
       for (const k of keys) {
         const def = DEFAULTS[b.type]?.[k];
         const val = b[k] ?? def;
@@ -621,25 +793,29 @@
         if (opts) {
           field(box, k, val, (v) => mutate(() => { b[k] = v; prune(d); }), { options: opts, hint: PARAM_HINT[k] });
         } else if (isVals(b, k)) {
-          field(box, k, vecText(val), (s) => { const v = parseVec(s); if (!v.length) throw new Error("not a number"); mutate(() => (b[k] = v.length === 1 ? v[0] : v)); }, { hint: PARAM_HINT[k] });
+          field(box, k, vecText(val), (s) => {
+            const v = orExpr((x) => { const r = parseVec(x); if (!r.length) throw new Error("not a number"); return r; })(s);
+            mutate(() => (b[k] = Array.isArray(v) && v.length === 1 ? v[0] : v));
+          }, { hint: PARAM_HINT[k] || PARAM_HINT.expr });
         } else if (b.type === "state_space" && SS_MATS.has(k)) {
           // a number, a vector or rows separated by ;
           field(box, k, vecText(val), (s) => {
-            const m = s.includes(";") || k === "a" ? parseMat(s) : parseVec(s);
-            mutate(() => (b[k] = !s.includes(";") && k !== "a" && m.length === 1 && k === "d" ? m[0] : m));
+            const m = orExpr((x) => (x.includes(";") || k === "a" ? parseMat(x) : parseVec(x)))(s);
+            mutate(() => (b[k] = Array.isArray(m) && !s.includes(";") && k !== "a" && m.length === 1 && k === "d" ? m[0] : m));
           }, { hint: k === "a" ? PARAM_HINT.a : "a vector, or rows separated by ; for several inputs or outputs" });
         } else if (Array.isArray(def) && Array.isArray(def[0]) || Array.isArray(val) && Array.isArray(val[0])) {
-          field(box, k, vecText(val), (s) => { const m = parseMat(s); mutate(() => (b[k] = m)); }, { hint: PARAM_HINT[k] });
+          field(box, k, vecText(val), (s) => { const m = orExpr(parseMat)(s); mutate(() => (b[k] = m)); }, { hint: PARAM_HINT[k] });
         } else if (Array.isArray(def) || Array.isArray(val)) {
-          field(box, k, vecText(val), (s) => { const v = parseVec(s); mutate(() => (b[k] = v)); }, { hint: PARAM_HINT[k] });
-        } else if (typeof def === "string" || typeof val === "string") {
+          field(box, k, vecText(val), (s) => { const v = orExpr(parseVec)(s); mutate(() => (b[k] = v)); }, { hint: PARAM_HINT[k] });
+        } else if (typeof def === "string" || (typeof val === "string" && typeof def !== "number")) {
           field(box, k, val, (s) => { if (k === "signs" && !/^[+\-| ]+$/.test(s)) throw new Error("use + and -"); mutate(() => (b[k] = s.trim())); }, { hint: PARAM_HINT[k] });
         } else {
+          const structural = k === "inputs" || k === "outputs";
           field(box, k, val, (s) => {
-            const v = parseNum(s);
-            if ((k === "inputs" || k === "outputs") && !(Number.isInteger(v) && v >= 1)) throw new Error("a whole number ≥ 1");
+            const v = structural ? parseNum(s) : orExpr(parseNum)(s);
+            if (structural && !(Number.isInteger(v) && v >= 1)) throw new Error("a whole number ≥ 1");
             mutate(() => { b[k] = v; prune(d); });
-          }, { hint: PARAM_HINT[k] });
+          }, { hint: PARAM_HINT[k] || (structural ? undefined : PARAM_HINT.expr) });
         }
       }
       if (DISCRETE.has(b.type)) {
@@ -652,6 +828,7 @@
       }
       const row = el("div", { class: "row" }, box);
       if (b.type === "subsystem") el("button", { onclick: () => enter(b.id) }, row, "Open subsystem");
+      if (b.type === "chart") el("button", { onclick: () => enterChart(b.id) }, row, "Open chart");
       el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete block");
       return;
     }
@@ -683,6 +860,12 @@
       opt("atol", "Absolute tolerance atol", "1e-8");
       opt("max_step", "Max step [s]", "t_end / 10");
     }
+    if (!st.stack.length) {
+      field(box, "Init code", m.init || "", (s) => mutate(() => setOrDelete(m, "init", s.trim() ? s : undefined)), {
+        textarea: 3, placeholder: "Kp = 2; tau = 0.5;",
+        hint: "Runs in the workspace before each simulation: define the variables that parameters refer to.",
+      });
+    }
     const info = el("div", { class: "info" }, box, "");
     call("check_model", { model: st.model }).then(
       (r) => { info.textContent = `${r.blocks} blocks after flattening · ${r.states} continuous + ${r.discrete_states} discrete states · ${r.zero_crossings} zero crossings`; },
@@ -704,6 +887,21 @@
   function deleteSelection() {
     const d = diagram();
     if (!st.sel) return;
+    if (st.chart) {
+      const c = chartBlock();
+      mutate(() => {
+        if (st.sel.kind === "state") {
+          const n = st.sel.name;
+          c.states = c.states.filter((x) => x.name !== n);
+          c.transitions = c.transitions.filter((t) => t.from !== n && t.to !== n);
+          if (c.initial === n) delete c.initial;
+        } else if (st.sel.kind === "trans") {
+          c.transitions.splice(st.sel.index, 1);
+        }
+        st.sel = null;
+      });
+      return;
+    }
     mutate(() => {
       if (st.sel.kind === "block") {
         const id = st.sel.id;
@@ -738,10 +936,223 @@
     fit();
   }
 
+
+  // ------------------------------------------------------------ state-machine charts
+  // A chart block is edited in place of the diagram: states are boxes, transitions arrows.
+  const SW = 150, SH = 74;
+  const chartBlock = () => (st.chart ? blockById(st.chart) : null);
+  const stateOf = (c, name) => c.states.find((x) => x.name === name);
+  function chartLayout(c) {
+    c.states = c.states || [];
+    c.transitions = c.transitions || [];
+    c.states.forEach((x, i) => { if (!Array.isArray(x.pos)) x.pos = [40 + 240 * (i % 3), 60 + 150 * Math.floor(i / 3)]; });
+  }
+  function enterChart(id) {
+    st.chart = id;
+    st.sel = null;
+    render();
+    fit();
+  }
+  function exitChart() {
+    st.chart = null;
+    st.sel = null;
+    render();
+    fit();
+  }
+  /** Where the line from the centre of state s towards (tx, ty) leaves its box. */
+  function boxEdge(x, tx, ty) {
+    const cx = x.pos[0] + SW / 2, cy = x.pos[1] + SH / 2;
+    const dx = tx - cx, dy = ty - cy;
+    const k = Math.min(SW / 2 / Math.max(Math.abs(dx), 1e-9), SH / 2 / Math.max(Math.abs(dy), 1e-9));
+    return [cx + dx * k, cy + dy * k];
+  }
+  function transLabel(c, t) {
+    const parts = [];
+    const from = c.transitions.filter((x) => x.from === t.from);
+    if (from.length > 1) parts.push(`${from.indexOf(t) + 1}:`);
+    if (t.event) parts.push(t.event);
+    if (t.guard) parts.push(`[${t.guard}]`);
+    if (t.after !== undefined) parts.push(`after(${t.after})`);
+    if (t.every !== undefined) parts.push(`every(${t.every})`);
+    if (t.action) parts.push(`/ ${t.action.replace(/\s+/g, " ")}`);
+    return parts.join(" ");
+  }
+  /** Path and label position of transition t. */
+  function transGeom(c, t) {
+    const a = stateOf(c, t.from), b = stateOf(c, t.to);
+    if (!a || !b) return null;
+    if (a === b) {
+      const n = c.transitions.filter((x) => x.from === t.from && x.to === t.to).indexOf(t);
+      const x = a.pos[0] + SW - 30 - 34 * n, y = a.pos[1];
+      return { d: `M${x - 12},${y} C${x - 22},${y - 44} ${x + 22},${y - 44} ${x + 12},${y - 4}`, lx: x, ly: y - 42 };
+    }
+    const ca = [a.pos[0] + SW / 2, a.pos[1] + SH / 2], cb = [b.pos[0] + SW / 2, b.pos[1] + SH / 2];
+    const len = Math.hypot(cb[0] - ca[0], cb[1] - ca[1]) || 1;
+    const nx = -(cb[1] - ca[1]) / len, ny = (cb[0] - ca[0]) / len; // left normal
+    const twin = c.transitions.some((x) => x.from === t.to && x.to === t.from);
+    const bend = twin ? 22 : 0;
+    const p0 = boxEdge(a, cb[0] + nx * bend, cb[1] + ny * bend);
+    const p1 = boxEdge(b, ca[0] + nx * bend, ca[1] + ny * bend);
+    const mx = (p0[0] + p1[0]) / 2 + nx * bend, my = (p0[1] + p1[1]) / 2 + ny * bend;
+    return { d: `M${p0[0]},${p0[1]} Q${mx},${my} ${p1[0]},${p1[1]}`, lx: mx + nx * 6, ly: my + ny * 6 };
+  }
+  function renderChart() {
+    const c = chartBlock();
+    chartLayout(c);
+    const gw = st.root.querySelector(".me-wires");
+    const gb = st.root.querySelector(".me-blocks");
+    gw.innerHTML = "";
+    gb.innerHTML = "";
+    st.root.querySelector(".me-empty-hint").classList.toggle("hidden", c.states.length > 0);
+    c.transitions.forEach((t, i) => {
+      const g = transGeom(c, t);
+      if (!g) return;
+      const sel = st.sel && st.sel.kind === "trans" && st.sel.index === i;
+      svgEl("path", { d: g.d, class: "me-wire me-trans" + (sel ? " selected" : ""), "marker-end": "url(#meArrow)" }, gw);
+      svgEl("path", { d: g.d, class: "me-wire-hit", "data-trans": i }, gw);
+      const label = transLabel(c, t);
+      if (label) {
+        const tx = svgEl("text", { class: "me-trans-label" + (sel ? " selected" : ""), x: g.lx, y: g.ly, "text-anchor": "middle", "data-trans": i }, gw);
+        tx.textContent = clip(label, 44);
+        svgEl("title", {}, tx).textContent = label;
+      }
+    });
+    const initial = c.initial || c.states[0]?.name;
+    for (const x of c.states) {
+      const sel = st.sel && st.sel.kind === "state" && st.sel.name === x.name;
+      const g = svgEl("g", { class: "me-state" + (sel ? " selected" : ""), "data-state": x.name, transform: `translate(${x.pos[0]} ${x.pos[1]})` }, gb);
+      svgEl("title", {}, g).textContent = `${x.name} — drag the dot on the right onto another state to add a transition`;
+      svgEl("rect", { class: "body", width: SW, height: SH, rx: 14 }, g);
+      const name = svgEl("text", { class: "sname", x: 12, y: 19 }, g);
+      name.textContent = clip(x.name, 18);
+      svgEl("line", { class: "sep", x1: 0, x2: SW, y1: 26, y2: 26 }, g);
+      let y = 40;
+      for (const k of ["entry", "during", "exit"]) {
+        if (!x[k]) continue;
+        const tx = svgEl("text", { class: "saction", x: 10, y }, g);
+        tx.textContent = clip(`${k}: ${x[k].replace(/\s+/g, " ")}`, 24);
+        y += 14;
+      }
+      svgEl("circle", { class: "me-port out me-handle", cx: SW, cy: SH / 2, r: 6, "data-handle": x.name }, g);
+      if (x.name === initial) {
+        svgEl("circle", { class: "me-initial", cx: -34, cy: SH / 2, r: 5 }, g);
+        svgEl("path", { class: "me-wire", d: `M-29,${SH / 2} L-6,${SH / 2}`, "marker-end": "url(#meArrow)" }, g);
+      }
+    }
+  }
+  function addState(x, y) {
+    const c = chartBlock();
+    chartLayout(c);
+    let n = 1;
+    while (stateOf(c, `S${n}`)) n++;
+    const name = `S${n}`;
+    mutate(() => { c.states.push({ name, pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10] }); st.sel = { kind: "state", name }; });
+  }
+  function renderChartProps(box) {
+    const c = chartBlock();
+    const sel = st.sel;
+    if (sel && sel.kind === "state") {
+      const x = stateOf(c, sel.name);
+      if (!x) { st.sel = null; return renderChartProps(box); }
+      const h = el("h3", {}, box, x.name);
+      el("span", { class: "type" }, h, "State");
+      field(box, "Name", x.name, (v) => {
+        v = v.trim();
+        if (!v) throw new Error("required");
+        if (v !== x.name && stateOf(c, v)) throw new Error("name already used");
+        mutate(() => {
+          for (const t of c.transitions) { if (t.from === x.name) t.from = v; if (t.to === x.name) t.to = v; }
+          if (c.initial === x.name) c.initial = v;
+          x.name = v;
+          st.sel.name = v;
+        });
+      });
+      for (const [k, hint] of [["entry", "runs when the state is entered"], ["during", "runs at each execution while the state stays active"], ["exit", "runs when the state is left"]]) {
+        field(box, `${k[0].toUpperCase()}${k.slice(1)} action`, x[k] || "", (v) => mutate(() => setOrDelete(x, k, v.trim() ? v : undefined)), { textarea: 2, hint });
+      }
+      const row = el("div", { class: "row" }, box);
+      if ((c.initial || c.states[0].name) !== x.name) el("button", { onclick: () => mutate(() => (c.initial = x.name)) }, row, "Make initial");
+      el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete state");
+      return;
+    }
+    if (sel && sel.kind === "trans") {
+      const t = c.transitions[sel.index];
+      if (!t) { st.sel = null; return renderChartProps(box); }
+      const h = el("h3", {}, box, `${t.from} → ${t.to}`);
+      el("span", { class: "type" }, h, "Transition");
+      const evs = [["", "none"], ...(c.events || []).map((e) => [e.name, e.name])];
+      field(box, "Event", t.event || "", (v) => mutate(() => setOrDelete(t, "event", v || undefined)), { options: evs, hint: "add events in the chart's properties" });
+      field(box, "Guard", t.guard || "", (v) => mutate(() => setOrDelete(t, "guard", v.trim() || undefined)), { placeholder: "e.g. speed > 10", hint: "a condition on inputs, outputs, variables and t" });
+      const num = (k, hint) => field(box, `${k} [s]`, t[k] ?? "", (v) => {
+        const n = v.trim() === "" ? undefined : parseNum(v);
+        if (n !== undefined && !(n >= 0)) throw new Error("must be ≥ 0");
+        mutate(() => setOrDelete(t, k, n));
+      }, { hint });
+      num("after", "only after the state has been active this long");
+      num("every", "periodically; a self-transition with every keeps the state (an \"on every\" action)");
+      field(box, "Action", t.action || "", (v) => mutate(() => setOrDelete(t, "action", v.trim() ? v : undefined)), { textarea: 2, hint: "runs when the transition is taken" });
+      const same = c.transitions.filter((x) => x.from === t.from);
+      const k = same.indexOf(t);
+      el("label", {}, box, "Priority");
+      el("div", { class: "info" }, box, `${k + 1} of ${same.length} transitions leaving ${t.from} (the first enabled one is taken)`);
+      const move = (dir) => {
+        const other = same[k + dir];
+        if (!other) return;
+        mutate(() => {
+          const i = c.transitions.indexOf(t), j = c.transitions.indexOf(other);
+          [c.transitions[i], c.transitions[j]] = [c.transitions[j], c.transitions[i]];
+          st.sel.index = j;
+        });
+      };
+      const row = el("div", { class: "row" }, box);
+      if (k > 0) el("button", { onclick: () => move(-1) }, row, "↑ Earlier");
+      if (k < same.length - 1) el("button", { onclick: () => move(1) }, row, "↓ Later");
+      el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete transition");
+      return;
+    }
+    const h = el("h3", {}, box, c.id);
+    el("span", { class: "type" }, h, "State machine");
+    el("div", { class: "info" }, box, `Inputs: ${(c.inputs || []).join(", ") || "none"} · outputs: ${(c.outputs || []).join(", ") || "none"} · events: ${(c.events || []).map((e) => e.name).join(", ") || "none"}`);
+    const help = el("div", { class: "help" }, box);
+    help.innerHTML = `<b>How to</b><br>Add states with the palette. Drag the dot on a state's right edge onto another state (or onto itself) to add a transition. Click a state or a transition to edit its actions, guard and timing.<br>
+      Actions are Numera code over the inputs, outputs, variables and <code>t</code>. The chart runs every Ts: the first enabled transition leaving the active state is taken (exit, action, entry); otherwise the state's during action runs.<br><kbd>Esc</kbd> goes back to the diagram.`;
+    el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => exitChart() }, null, "Back to the diagram"));
+  }
+
   // ------------------------------------------------------------ pointer interaction
+  function onChartPointerDown(e) {
+    const c = chartBlock();
+    const [x, y] = toDiagram(e.clientX, e.clientY);
+    const handle = e.target.closest("[data-handle]");
+    const g = e.target.closest("[data-state]");
+    const tr = e.target.closest("[data-trans]");
+    if (e.button === 0 && handle) {
+      st.drag = { kind: "newtrans", from: handle.dataset.handle };
+      e.preventDefault();
+      return;
+    }
+    if (e.button === 0 && g) {
+      const x0 = stateOf(c, g.dataset.state);
+      if (!st.sel || st.sel.kind !== "state" || st.sel.name !== x0.name) { st.sel = { kind: "state", name: x0.name }; renderDiagram(); renderProps(); }
+      st.drag = { kind: "move", block: x0, dx: x - x0.pos[0], dy: y - x0.pos[1], moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
+      e.preventDefault();
+      return;
+    }
+    if (e.button === 0 && tr) {
+      st.sel = { kind: "trans", index: +tr.dataset.trans };
+      renderDiagram();
+      renderProps();
+      return;
+    }
+    if (st.sel) { st.sel = null; renderDiagram(); renderProps(); }
+    st.drag = { kind: "pan", x0: e.clientX, y0: e.clientY, vx: st.view.x, vy: st.view.y };
+    svg().classList.add("panning");
+  }
+
   function onPointerDown(e) {
     if (e.button !== 0 && e.button !== 1) return;
     svg().focus({ preventScroll: true });
+    if (st.chart) return onChartPointerDown(e);
     const port = e.target.closest("[data-port]");
     const g = e.target.closest("[data-block]");
     const wire = e.target.closest("[data-wire]");
@@ -759,6 +1170,7 @@
       if (st.lastDown && st.lastDown.id === b.id && now - st.lastDown.t < 450) {
         st.lastDown = null;
         if (b.type === "subsystem") { enter(b.id); e.preventDefault(); return; }
+        if (b.type === "chart") { enterChart(b.id); e.preventDefault(); return; }
       } else {
         st.lastDown = { id: b.id, t: now };
       }
@@ -793,6 +1205,12 @@
         dr.moved = true;
         renderDiagram();
       }
+    } else if (dr.kind === "newtrans") {
+      const [x, y] = toDiagram(e.clientX, e.clientY);
+      const a = stateOf(chartBlock(), dr.from);
+      const t = st.root.querySelector(".me-temp");
+      t.innerHTML = "";
+      svgEl("path", { class: "me-wire temp", d: `M${a.pos[0] + SW},${a.pos[1] + SH / 2} L${x},${y}`, "marker-end": "url(#meArrow)" }, t);
     } else if (dr.kind === "wire") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
       const b = dr.block;
@@ -816,6 +1234,14 @@
       st.undo.push(dr.before);
       st.redo = [];
       setDirty(true);
+    } else if (dr.kind === "newtrans") {
+      st.root.querySelector(".me-temp").innerHTML = "";
+      const over = document.elementFromPoint(e.clientX, e.clientY);
+      const g = over && over.closest && over.closest("[data-state]");
+      if (g) {
+        const c = chartBlock();
+        mutate(() => { c.transitions.push({ from: dr.from, to: g.dataset.state }); st.sel = { kind: "trans", index: c.transitions.length - 1 }; });
+      }
     } else if (dr.kind === "wire") {
       st.root.querySelector(".me-temp").innerHTML = "";
       const over = document.elementFromPoint(e.clientX, e.clientY);
@@ -851,9 +1277,9 @@
     if (typing) return;
     if (modKey && k === "z") { e.preventDefault(); e.stopImmediatePropagation(); e.shiftKey ? restore(st.redo, st.undo) : restore(st.undo, st.redo); }
     else if (modKey && k === "y") { e.preventDefault(); e.stopImmediatePropagation(); restore(st.redo, st.undo); }
-    else if (modKey && k === "d") { e.preventDefault(); e.stopImmediatePropagation(); duplicateSelection(); }
+    else if (modKey && k === "d") { e.preventDefault(); e.stopImmediatePropagation(); if (!st.chart) duplicateSelection(); }
     else if (e.key === "Delete" || e.key === "Backspace") { if (st.sel) { e.preventDefault(); deleteSelection(); } }
-    else if (e.key === "Escape") { if (st.stack.length) { st.stack.pop(); st.sel = null; render(); fit(); } else if (st.sel) { st.sel = null; render(); } }
+    else if (e.key === "Escape") { if (st.chart) { if (st.sel) { st.sel = null; render(); } else exitChart(); } else if (st.stack.length) { st.stack.pop(); st.sel = null; render(); fit(); } else if (st.sel) { st.sel = null; render(); } }
   }
 
   // ------------------------------------------------------------ toolbar actions
@@ -1034,6 +1460,7 @@
     st.undo = [];
     st.redo = [];
     st.result = st.code = st.error = st.codeError = st.live = null;
+    st.chart = null;
     st.root.classList.remove("hidden");
     st.root.querySelector(".me-results").classList.add("hidden");
     st.dirty = false;

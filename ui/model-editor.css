@@ -63,11 +63,13 @@
 .me-props h3 { margin: 0 0 8px; font-size: 14px; }
 .me-props .type { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 4px; }
 .me-props label { display: block; margin: 8px 0 2px; color: var(--muted); font-size: 12px; }
-.me-props input, .me-props select {
+.me-props input, .me-props select, .me-props textarea {
   width: 100%; padding: 5px 7px; border: 1px solid var(--line); border-radius: 6px;
   background: var(--bg); color: var(--text); font: 12.5px var(--mono);
 }
-.me-props input.bad { border-color: var(--error); background: var(--error-bg); }
+.me-props textarea { resize: vertical; line-height: 1.4; min-height: 2.6em; }
+.me-props input.bad, .me-props textarea.bad { border-color: var(--error); background: var(--error-bg); }
+.me-props code { font: 11.5px var(--mono); }
 .me-props .hint { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
 .me-props .row { display: flex; gap: 6px; margin-top: 14px; flex-wrap: wrap; }
 .me-props .help { white-space: normal; font-family: var(--sans); font-size: 12.5px; line-height: 1.5; margin-top: 14px; }
@@ -90,3 +92,18 @@
 .me-error { color: var(--error); background: var(--error-bg); border-left: 3px solid var(--error); padding: 8px 12px; white-space: pre-wrap; font: 13px/1.5 var(--mono); border-radius: 0 6px 6px 0; }
 
 [data-theme="dark"] .me-plots svg { filter: invert(0.92) hue-rotate(180deg); }
+
+/* state-machine charts */
+.me .pal-chart, .me.chart-mode .pal-blocks { display: none; }
+.me.chart-mode .pal-chart { display: block; }
+.me-palette .hint { color: var(--muted); font-size: 11.5px; margin: 6px 2px; line-height: 1.4; }
+.me-state { cursor: move; }
+.me-state rect.body { fill: var(--panel); stroke: var(--text); stroke-opacity: .55; stroke-width: 1.4; }
+.me-state.selected rect.body { stroke: var(--accent); stroke-opacity: 1; stroke-width: 2.2; fill: var(--accent-soft); }
+.me-state .sname { font: 600 13px var(--sans); fill: var(--text); }
+.me-state .sep { stroke: var(--text); stroke-opacity: .25; }
+.me-state .saction { font: 10.5px var(--mono); fill: var(--muted); }
+.me-state .me-handle { cursor: crosshair; }
+.me-initial { fill: var(--text); fill-opacity: .7; }
+.me-trans-label { font: 11px var(--mono); fill: var(--text); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; cursor: pointer; }
+.me-trans-label.selected { fill: var(--accent); }

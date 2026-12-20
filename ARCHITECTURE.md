@@ -510,8 +510,55 @@ memoryless nonlinear block against its formula with all five solvers, pulse even
 limiter, backlash, vector integrators, MIMO state space against separate transfer functions and
 the width error messages.
 
-Not yet: FromData, Function, state machines, user blocks in Numera script, bus signals,
-sample-time offsets.
+**Workspace parameters.** Any parameter (and `t_end`, `dt`, …) may be a Numera expression
+instead of a number, e.g. `"k": "2*Kp"` or `"data": "D(:, [1 3])"`. Before compiling,
+`prepare_model` evaluates every string value — except identifiers and option names (`id`,
+`type`, `solver`, `interp`, `op`, `code`, …) — in an interpreter: the app's workspace when the
+kernel runs the model (so variables defined in the notebook or console are visible), otherwise
+a fresh one. A model's `init` code runs there first. Saved files keep the expressions.
+
+**Data sources.** `from_workspace` (`data`: rows `t u1 u2 …`, a matrix or a workspace
+expression) and `from_file` (a CSV file, relative to the model file; header line allowed) play
+a table over time with `linear`, `previous` or `nearest` interpolation and `clip`/`hold`/`linear`
+extrapolation. They reuse the 1-D lookup machinery: the time segment is a mode with zero
+crossings on `t`, so adaptive solvers stop at every breakpoint. In C the columns are
+`static const` arrays.
+
+**Script blocks.** `script` runs Numera code: named `inputs` and `outputs`, `params`
+(numbers, vectors or expressions) and, for a sampled block (`ts`), `state` variables kept
+between samples. The code becomes one Numera function `[outs…, state…] = f(ins…, state…,
+params…, t)` defined once per run in the simulation thread's own interpreter (the
+`Interpreter` is not `Send`; it lives in the run state). Without `ts` it is evaluated at every
+solver stage like a memoryless block; with `ts` it executes at sample hits and holds its outputs.
+Outputs may be vectors (`output_widths`). Errors in the code stop the run with the block's name.
+
+**State machines.** `chart` is a Stateflow-like block, executed at its sample time `ts`
+(default `dt`): named inputs, outputs and local `variables`, `params`, input `events` (each an
+extra input port with a `rising`/`falling`/`either` trigger), `states` with `entry`, `during`
+and `exit` actions, and `transitions` (`from`, `to`, optional `event`, `guard`, `after: T`,
+`every: T`, `action`). Semantics, per execution: the first execution enters the initial state
+(its entry action). Later, the transitions leaving the active state are tried in list order;
+one is enabled when its event fired since the last execution, `after` time has elapsed in the
+state, the `every` period has come round, and its guard holds. Taking it runs exit, action,
+entry and resets the state's timers; a self-transition with `every` is *internal* (only the
+action runs, the state is not re-entered). If none is enabled, the `during` action runs. The
+active state is part of the discrete state, so charts are deterministic and identical in
+simulation and C. `state_output: true` adds an output with the active state's 1-based number.
+Actions and guards are Numera code; the action functions are compiled once like script blocks.
+
+**Numera → C.** Script and chart code is translated to C by a small translator
+(`script.rs`): scalar arithmetic, comparisons and logic, `if`/`elseif`/`else`, `for` over a
+range, `while`, `break`/`continue`, and the elementwise math functions (`sin`, `exp`,
+`sqrt`, `abs`, `floor`, `round`, `mod`, `rem`, `min`, `max`, `sign`, `atan2`, …) with Numera's
+semantics (`mod(a,0) = a`, NaN-ignoring `min`/`max`). Code outside that subset (vectors,
+matrices, other function calls) still simulates but is refused by `codegen` with the block and
+construct named. Tests: `tests/user_blocks.rs` (expressions, data blocks, CSV files, script
+blocks with every solver, sampled state, chart transitions with guards, timers and events,
+error messages) and the generated C compared against the simulation in `tests/sil.rs`.
+
+Not yet: Function blocks with vector code in C, bus signals, sample-time offsets; for charts:
+hierarchy, parallel states, history junctions, event broadcasts between charts, triggering a
+chart exactly at a zero crossing (events are sampled at `ts`), and animation.
 
 ### 8.3 Editor (GUI)
 `ui/model-editor.js` / `.css`, opened for `.nmodel.json` files (or **New model**). Palette with
@@ -520,12 +567,25 @@ solver settings, subsystems (double-click to open, breadcrumb to go back), undo/
 zoom, auto-layout for models without positions, **Simulate** (one plot per scope, outports
 together; the plots update while the simulation runs and the button becomes **Stop**) and
 **Generate C** (view and save the files). Vector parameters are typed as `1 2 3`, matrices as
-`0 1; -2 -3`; enumerated parameters (interpolation, operators) are menus. Kernel commands:
+`0 1; -2 -3`; any parameter field also accepts a workspace expression (`2*Kp`), which is kept as
+text and evaluated when the model runs; the model panel has the `init` code. Script blocks get
+a code editor, and parameters and state as `name = value` lines. Wires are routed
+orthogonally with rounded corners: a forward wire picks the vertical channel between its ends
+that crosses the fewest blocks, a feedback wire runs above or below the blocks it spans.
+
+**Chart editor.** Double-click a state-machine block (or **Open chart**) to edit it in place of
+the diagram: states are rounded boxes showing their actions and transitions are arrows labelled
+`n: event [guard] after(T) every(T) / action` (n = priority when a state has several). States come
+from the palette; dragging the dot on a state's edge onto another state (or itself) adds a
+transition. The properties panel edits a state (name, entry/during/exit, initial) or a
+transition (event menu, guard, timers, action, priority up/down); the chart block's own panel
+edits its inputs, outputs, events, variables and parameters. Esc or the breadcrumb goes back.
+Kernel commands:
 `open_model`, `save_model`, `check_model`, `simulate_model`, `simulate_model_start` /
 `_poll` / `_stop`, `codegen_model`.
 
-Next: orthogonal wire routing, "parameter = workspace variable" binding,
-copy/paste between subsystems, grouping a selection into a subsystem.
+Next: copy/paste between subsystems, grouping a selection into a subsystem, highlighting the
+active state while a chart simulates.
 
 ---
 
@@ -617,7 +677,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). ✅ Part 2: `limit` (series, one-sided, at ±∞), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of `tf`), `dsolve` (constant-coefficient linear of any order, first-order linear, separable, linear systems; initial conditions), assumptions used by `simplify`/`solve`, symbolic functions `syms y(t)` (§5.2). Next: variable-coefficient ODEs, functions of several variables, nested-exponential limits, multivariate factorization, nonlinear systems (§5.2) |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`, `pid`/`pidstd`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal` (Krylov/Kalman-decomposition reduction for state space), `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`nichols`/`sigma`/`pzmap`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. MIMO transfer-function matrices (`[G11 G12; G21 G22]`, `G(i,j)`, conversion to and from `ss`), transmission zeros (`tzero`, Rosenbrock pencil via QZ). Time delays (`exp(-T*s)`, `InputDelay`/`OutputDelay`/`IODelay`), exact in `step`/`impulse`/`lsim`/`bode`/`margin` (fractional-step ZOH), `pade`; delays inside loops are exact too (`control/delay.rs`: an LFT of a delay-free core and pure delays, closed-form frequency response, delay-differential simulation with first-order hold; discrete delays become z⁻ᵏ states). Kalman filter (`kalman`, `lqe`, with cross-covariance, continuous and discrete). `pidtune` (P…PIDF, continuous and discrete plants, loop shaping toward a crossover and phase margin). `allmargin` (every crossing, delay margins), `loopsens`. Identification: `arx` (least squares), `tfest` (output-error Levenberg–Marquardt from an ARX start). Reduction: `hsvd`, `balred` (square-root balanced truncation, DC matching). Control plots work with the app's interactive zoom/hover. Log axes and stacked panels in the SVG renderer. Next: MIMO data in `tfest`/`arx` (and an `iddata`-like value), balanced reduction of unstable systems, `c2d` of systems with internal delays, struct outputs for `allmargin`/`loopsens`. **Robust control:** uncertain systems (`ureal`, `ultidyn`, `uss`), H∞ and H2 synthesis (`hinfsyn`, `h2syn`, `mixsyn`, loop shaping `ncfsyn`), `hinfnorm`/`norm(G, Inf)`, structured singular value analysis (`mussv`, `robstab`, `robgain`), `hankelsv` (✅ `balred`/`hsvd`), worst-case Bode and step. **Riccati:** ✅ `care`/`dare`; next: generalized and indefinite (H∞) Riccati equations, Riccati differential equations for finite-horizon LQR. **Noise:** ✅ `randn`; next: seeded generators (`rng`), `awgn`/`wgn`, colored noise, covariance-shaped `mvnrnd`, noise in `lsim`. |
-| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, 1-D/2-D lookup tables, dead zone, rate limiter, pulse, backlash, quantizer, MinMax, relational and logic operators, vector signals (mux/demux, MIMO state space), live scopes, codegen for all of them. Next: FromData/From Workspace, user blocks in Numera script, orthogonal wire routing, parameter = workspace variable, noise sources (band-limited white Gaussian noise, random number block with a seed, reproducible and with C code generation); **event-based state machines (Stateflow-like)**: a chart block with states, hierarchy and parallel states, transitions with events, guards and actions, temporal logic (`after`, `every`), entry/during/exit actions, history junctions, driven by signals and zero-crossing events, with a graphical chart editor, animation during simulation and C code generation (§5). |
+| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, 1-D/2-D lookup tables, dead zone, rate limiter, pulse, backlash, quantizer, MinMax, relational and logic operators, vector signals (mux/demux, MIMO state space), live scopes, parameters as workspace expressions (with model `init` code), From Workspace / From File, script blocks in Numera code, orthogonal wire routing, **state-machine charts** (flat states, entry/during/exit, transitions with events, guards, actions, `after`/`every`, a chart editor), codegen for all of them (a scalar subset of Numera translated to C). Next for charts: hierarchy and parallel states, history junctions, events broadcast between charts, exact zero-crossing triggering, animation during simulation (§5). |
 | **7 — Firmware** | Target packages (STM32, RP2040, ESP32), desktop target packages (Windows, Linux, macOS: a native executable or shared library with a real-time loop, for rapid prototyping, test benches and soft-real-time control), fixed-point, SIL back-to-back tests, HIL hooks. |
 | **8 — PDEs** | Partial differential equations: 1-D `pdepe` (parabolic/elliptic, method of lines onto the stiff ODE solvers), finite differences on rectangular grids (heat, wave, Poisson, advection–diffusion), 2-D finite elements on triangular meshes (mesh generation, assembly, Dirichlet/Neumann conditions, static, transient and eigenvalue problems), sparse matrices and sparse solvers in `faer`, results as surfaces, contours and animations; PDE blocks in the simulator. |
 

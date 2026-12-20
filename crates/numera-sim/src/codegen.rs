@@ -14,7 +14,7 @@ pub struct GeneratedCode {
     pub files: Vec<(String, String)>,
 }
 
-fn c_num(v: f64) -> String {
+pub(crate) fn c_num(v: f64) -> String {
     if v.is_nan() {
         "NAN".into()
     } else if v.is_infinite() {
@@ -35,7 +35,7 @@ fn c_array(v: &[f64]) -> String {
 
 /// C condition for "reset trigger fired" between `zp` (previous) and `z` (current); mirrors
 /// [`crate::engine::crossed`].
-fn c_fired(dir: Reset, zp: &str, z: &str) -> String {
+pub(crate) fn c_fired(dir: Reset, zp: &str, z: &str) -> String {
     let up = format!("(({zp} < 0.0 && {z} >= 0.0) || ({zp} == 0.0 && {z} > 0.0))");
     let down = format!("(({zp} > 0.0 && {z} <= 0.0) || ({zp} == 0.0 && {z} < 0.0))");
     match dir {
@@ -157,9 +157,6 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     let has_discrete = div.iter().any(|d| *d > 0);
     let kinds = |f: fn(&BlockKind) -> bool| model.blocks.iter().any(|b| f(&b.kind));
     let has_relay = kinds(|k| matches!(k, BlockKind::Relay { .. }));
-    let has_lookup = kinds(|k| matches!(k, BlockKind::Lookup1d { .. } | BlockKind::Lookup2d { .. }));
-    let has_pulse = kinds(|k| matches!(k, BlockKind::Pulse { .. }));
-    let has_rate = kinds(|k| matches!(k, BlockKind::RateLimiter { .. }));
     let resets: Vec<(usize, usize, Reset)> = c
         .zcs
         .iter()
@@ -219,19 +216,17 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
         let flat: Vec<f64> = match &b.kind {
             BlockKind::Lookup1d { table, .. } => table.clone(),
             BlockKind::Lookup2d { table, .. } => table.iter().flatten().copied().collect(),
-            _ => unreachable!(),
+            _ => {
+                for (k, col) in c.data_cols[&i].iter().enumerate() {
+                    let _ = writeln!(s, "static const real_t L{i}_C{k}[] = {};", c_array(col));
+                }
+                continue;
+            }
         };
         let _ = writeln!(s, "static const real_t L{i}_T[] = {};", c_array(&flat));
     }
-    if has_lookup {
-        let _ = writeln!(s, "\n{HELPERS_LOOKUP}");
-    }
-    if has_pulse {
-        let _ = writeln!(s, "{HELPER_PULSE}");
-    }
-    if has_rate {
-        let _ = writeln!(s, "{HELPER_RATE}");
-    }
+    // replaced by the helper functions the code uses
+    let _ = writeln!(s, "{HELPERS_MARK}");
 
     // outputs()
     let _ = writeln!(s, "/* Block outputs. `major` is 1 once per step: sample hits, relay switching and backlash happen then. */");
@@ -251,6 +246,36 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
         match &b.kind {
             BlockKind::Scope | BlockKind::Outport => continue,
             BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
+            BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } => {
+                let ax = &c.axes[&i][0];
+                for k in 0..w {
+                    line(format!(
+                        "y[{}] = nm_lookup1(t, L{i}_bp0, {}, L{i}_B0, {}, {}, L{i}_C{k});",
+                        c.out_idx(i, k),
+                        ax.bp.len(),
+                        ax.bounds.len(),
+                        ax.kind.code()
+                    ));
+                }
+                continue;
+            }
+            BlockKind::Script { .. } => {
+                let _ = write!(s, "{}", script_c(&c, i, &div)?);
+                continue;
+            }
+            BlockKind::Chart { .. } => {
+                let info = &c.charts[&i];
+                let ni = info.inputs.len();
+                let ins: Vec<String> = (0..ni).map(|p| u(p, 0)).collect();
+                let evs: Vec<String> = (0..info.events.len()).map(|p| u(ni + p, 0)).collect();
+                let outs: Vec<String> = c.outs[i].iter().map(|&sg| format!("H[{}]", c.sig_off[sg])).collect();
+                let _ = writeln!(s, "    if (major && K % {}UL == 0)  {comment}", div[i]);
+                let _ = write!(s, "{}", crate::chart::emit_c(info, &b.id, od, &ins, &evs, &outs, 1)?);
+                for &sg in &c.outs[i] {
+                    let _ = writeln!(s, "    y[{0}] = H[{0}];", c.sig_off[sg]);
+                }
+                continue;
+            }
             BlockKind::Mux { .. } => {
                 let mut at = c.sig_off[c.outs[i][0]];
                 for p in 0..nin {
@@ -484,8 +509,10 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     }
     for (i, d) in div.iter().enumerate() {
         if *d > 0 {
-            for k in 0..c.width(i) {
-                let _ = writeln!(s, "    H[{}] = 0.0;", c.out_idx(i, k));
+            for &sg in &c.outs[i] {
+                for k in 0..c.sig_w[sg] {
+                    let _ = writeln!(s, "    H[{}] = 0.0;", c.sig_off[sg] + k);
+                }
             }
         }
     }
@@ -539,6 +566,17 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
                 .collect::<Vec<_>>()
                 .join(" "),
             BlockKind::RateLimiter { .. } => (0..w).map(|k| format!("XD[{}] = H[{}];", od + k, c.out_idx(i, k))).collect::<Vec<_>>().join(" "),
+            BlockKind::Script { .. } | BlockKind::Chart { .. } => {
+                // commit the pending state
+                let n = match &b.kind {
+                    BlockKind::Script { state, .. } => state.len(),
+                    _ => c.charts[&i].size(),
+                };
+                if n == 0 || div[i] == 0 {
+                    continue;
+                }
+                format!("int j; for (j = 0; j < {n}; ++j) XD[{od} + j] = XD[{} + j];", od + n)
+            }
             BlockKind::DiscreteTf { .. } => {
                 let ss = &c.ss[&i];
                 let n = ss.n();
@@ -576,6 +614,7 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
         }
     }
     let _ = writeln!(s, "    ++K;\n}}");
+    let s = insert_helpers(s);
 
     // ---------- host harness ----------
     // column names as in the simulator's results: `id`, or `id[k]` (1-based) for vectors
@@ -603,6 +642,110 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     Ok(GeneratedCode {
         files: vec![(format!("{name}.h"), h), (format!("{name}.c"), s), ("main.c".to_string(), m)],
     })
+}
+
+const HELPERS_MARK: &str = "/* @helpers@ */";
+
+/// Replace the marker with the helper functions that the code calls (C compilers warn
+/// about unused static functions).
+fn insert_helpers(s: String) -> String {
+    let mut all: Vec<(String, String)> = Vec::new();
+    for part in [HELPERS_LOOKUP, HELPER_PULSE, HELPER_RATE, crate::script::C_HELPERS] {
+        // one entry per function, named by what precedes its parameter list
+        for f in part.split("\nstatic ").map(|f| if f.starts_with("static ") { f.to_string() } else { format!("static {f}") }) {
+            let Some(name) = f.split('(').next().and_then(|h| h.split_whitespace().last()) else { continue };
+            if name.starts_with("nm_") {
+                all.push((name.trim_start_matches('*').to_string(), f.trim_end().to_string() + "\n"));
+            }
+        }
+    }
+    // dependencies come first, so decide from the last helper backwards
+    let mut used = vec![false; all.len()];
+    let mut text = s.replace(HELPERS_MARK, "");
+    for j in (0..all.len()).rev() {
+        if text.contains(&format!("{}(", all[j].0)) {
+            used[j] = true;
+            text.push_str(&all[j].1);
+        }
+    }
+    let helpers: String = all.iter().zip(&used).filter(|(_, u)| **u).map(|((_, f), _)| format!("{f}\n")).collect();
+    s.replace(HELPERS_MARK, helpers.trim_end())
+}
+
+/// C for a script block in `outputs()`.
+fn script_c(c: &Compiled, i: usize, div: &[u64]) -> Result<String, String> {
+    let b = &c.model.blocks[i];
+    let BlockKind::Script { inputs, outputs, code, params, state, .. } = &b.kind else { unreachable!() };
+    let id = &b.id;
+    let scalar = |w: usize, what: &str, n: &str| -> Result<(), String> {
+        if w == 1 {
+            Ok(())
+        } else {
+            Err(format!("{id}: code generation supports scalar script variables; {what} `{n}` has {w} elements"))
+        }
+    };
+    for (p, n) in inputs.iter().enumerate() {
+        scalar(c.sig_w[c.inputs[i][p]], "input", n)?;
+    }
+    for (p, n) in outputs.iter().enumerate() {
+        scalar(c.sig_w[c.outs[i][p]], "output", n)?;
+    }
+    for (n, v) in params.iter() {
+        scalar(v.len(), "parameter", n)?;
+    }
+    for (n, v) in state.iter() {
+        scalar(v.len(), "state variable", n)?;
+    }
+    let od = c.dstate_offset[i];
+    let ns = state.len();
+    let sampled = c.sample_time[i].is_some();
+    let mut s = String::new();
+    let ind = if sampled { 2 } else { 1 };
+    let pad = "    ".repeat(ind);
+    if sampled {
+        let _ = writeln!(s, "    if (major && K % {}UL == 0) {{  /* {id} (script) */", div[i]);
+    }
+    let _ = writeln!(s, "{pad}{{  /* {id} (script) */");
+    let mut known = std::collections::HashSet::new();
+    for (p, n) in inputs.iter().enumerate() {
+        let _ = writeln!(s, "{pad}    real_t v_{n} = y[{}];", c.in_idx(i, p, 0));
+        known.insert(n.clone());
+    }
+    for (n, v) in params.iter() {
+        let _ = writeln!(s, "{pad}    real_t v_{n} = {};", c_num(v.get(0)));
+        known.insert(n.clone());
+    }
+    for (j, n) in state.keys().enumerate() {
+        let _ = writeln!(s, "{pad}    real_t v_{n} = XD[{}];", od + j);
+        known.insert(n.clone());
+    }
+    for n in outputs {
+        let _ = writeln!(s, "{pad}    real_t v_{n} = 0.0;");
+        known.insert(n.clone());
+    }
+    let voids: String = known.iter().map(|n| format!("(void)v_{n}; ")).collect();
+    let _ = writeln!(s, "{pad}    {}", voids.trim_end());
+    let stmts = crate::script::parse(code, &format!("{id}: code"))?;
+    crate::script::CTranslator { known: &known, what: id }.block(&stmts, ind + 1, &mut s)?;
+    for (p, n) in outputs.iter().enumerate() {
+        let at = c.sig_off[c.outs[i][p]];
+        if sampled {
+            let _ = writeln!(s, "{pad}    H[{at}] = v_{n};");
+        } else {
+            let _ = writeln!(s, "{pad}    y[{at}] = v_{n};");
+        }
+    }
+    for (j, n) in state.keys().enumerate() {
+        let _ = writeln!(s, "{pad}    XD[{}] = v_{n};", od + ns + j);
+    }
+    let _ = writeln!(s, "{pad}}}");
+    if sampled {
+        let _ = writeln!(s, "    }}");
+        for &sg in &c.outs[i] {
+            let _ = writeln!(s, "    y[{0}] = H[{0}];", c.sig_off[sg]);
+        }
+    }
+    Ok(s)
 }
 
 /// C for [`crate::engine`]'s min/max of a and b.

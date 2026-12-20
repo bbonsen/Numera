@@ -213,3 +213,47 @@ fn generated_c_matches_simulation_new_blocks_and_vectors() {
         assert_eq!(r.groups.iter().find(|(id, _)| id == "ymimo").unwrap().1, ["ymimo[1]", "ymimo[2]", "ymimo[3]"]);
     }
 }
+
+/// Workspace parameters, data playback, script blocks and a state machine.
+pub const USER_BLOCKS: &str = r#"{"name":"userblocks","dt":0.002,"t_end":2.5,"solver":"SOLVER",
+  "init":"G = 1.5; D = [0 0 1; 0.5 1 -1; 1.2 0.3 2; 2 -1 0];",
+  "blocks":[
+    {"id":"s","type":"sine","frequency":0.7,"amplitude":2},
+    {"id":"p","type":"pulse","period":0.4,"duty":0.5},
+    {"id":"fw","type":"from_workspace","data":"D"},
+    {"id":"fwp","type":"from_workspace","data":"D(:, [1 3])","interp":"previous"},
+    {"id":"g","type":"gain","k":"2*G"},
+    {"id":"dm","type":"demux","outputs":2},
+    {"id":"f","type":"script","inputs":["u","v"],"outputs":["y"],"params":{"K":0.25},
+     "code":"acc = 0;\nfor i = 1:3\n  acc = acc + u / i;\nend\nif v > 0.5\n  y = max(acc, v) + K;\nelseif v < -0.5\n  y = mod(u, 0.7);\nelse\n  y = abs(u) ^ 1.5 - t;\nend"},
+    {"id":"avg","type":"script","inputs":["u"],"outputs":["count","mean"],"state":{"n":0,"m":1},"ts":0.01,
+     "code":"n = n + 1;\nm = 0.9 * m + 0.1 * u;\ncount = n;\nk = 0;\nfor i = 1:6\n  switch mod(i + n, 5)\n    case {1, 3}\n      continue\n    case 4\n      break\n    otherwise\n      k = k + i;\n  end\nend\nmean = m + k;"},
+    {"id":"x","type":"integrator"},
+    {"id":"c","type":"chart","inputs":["temp"],"outputs":["heat","level"],"ts":0.004,"state_output":true,
+     "events":[{"name":"tick","trigger":"rising"}],
+     "variables":{"cycles":0},
+     "states":[
+       {"name":"Off","entry":"heat = 0; level = 1;"},
+       {"name":"On","entry":"heat = 1; level = 2;","during":"level = level + 0.001;","exit":"level = -level;"},
+       {"name":"Hold","entry":"level = 3 + cycles;"}],
+     "transitions":[
+       {"from":"Off","to":"On","guard":"temp < -1"},
+       {"from":"On","to":"Off","guard":"temp > 1","action":"cycles = cycles + 1;"},
+       {"from":"On","to":"On","every":0.1,"action":"heat = heat * 0.95;"},
+       {"from":"Off","to":"Hold","event":"tick","guard":"cycles >= 1"},
+       {"from":"Hold","to":"Off","after":0.3}]},
+    {"id":"y_fw","type":"outport"},{"id":"y_fwp","type":"outport"},{"id":"y_f","type":"outport"},
+    {"id":"y_n","type":"outport"},{"id":"y_m","type":"outport"},{"id":"y_x","type":"outport"},
+    {"id":"y_heat","type":"outport"},{"id":"y_level","type":"outport"},{"id":"y_state","type":"outport"}],
+  "connections":[
+    ["fw","dm"],["dm:1","g"],["g","f:1"],["s","f:2"],["fwp","y_fwp"],["fw","y_fw"],["f","y_f"],
+    ["s","avg"],["avg:1","y_n"],["avg:2","y_m"],["f","x"],["x","y_x"],
+    ["s","c:1"],["p","c:2"],["c:1","y_heat"],["c:2","y_level"],["c:3","y_state"]]}"#;
+
+#[test]
+fn generated_c_matches_simulation_user_blocks() {
+    for solver in ["rk4", "euler"] {
+        let m = parse_model(&USER_BLOCKS.replace("SOLVER", solver)).unwrap();
+        check_sil(&m, &format!("user_{solver}"));
+    }
+}
