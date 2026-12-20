@@ -46,13 +46,13 @@ struct Ser {
     phi: Vec<(Num, Expr)>,
 }
 
-/// Asymptotic behaviour: a series, a bounded oscillation without limit, or something
-/// that tends to 0 while oscillating (`t·sin(1/t)`).
+/// Asymptotic behaviour: a series, or an oscillation without limit whose size is bounded
+/// by a magnitude series (`sin(1/t)` has magnitude 1, `t·sin(1/t)` magnitude `t` and so
+/// tends to 0, `e^(1/t)·cos(1/t)` is unbounded).
 #[derive(Clone, Debug)]
 enum Asy {
     S(Ser),
-    Osc,
-    ZeroOsc,
+    Osc(Ser),
 }
 
 struct Ctx {
@@ -423,8 +423,11 @@ impl Ctx {
             }
             Node::Pow(b, x) => {
                 if x.free_of(&self.t) {
-                    let Asy::S(sb) = self.ser(b)? else { return self.osc_fun(b) };
-                    return Ok(Asy::S(self.pow(&sb, x)?));
+                    return match self.ser(b)? {
+                        Asy::S(sb) => Ok(Asy::S(self.pow(&sb, x)?)),
+                        Asy::Osc(m) if x.as_num().is_some_and(|k| k.is_integer() && k.is_positive()) => Ok(Asy::Osc(self.pow(&m, x)?)),
+                        Asy::Osc(_) => unknown("a power of an oscillating expression"),
+                    };
                 }
                 // b^x = exp(x·log b)
                 let lb = if matches!(b.node(), Node::Const(crate::expr::Const::E)) {
@@ -444,32 +447,73 @@ impl Ctx {
         }
     }
 
-    fn osc_fun(&self, _e: &Expr) -> R<Asy> {
-        unknown("a power of an oscillating expression")
+    /// `|x|` as a magnitude: its leading power and exponential scale.
+    fn magnitude(&self, x: &Ser) -> R<Ser> {
+        let (e, _) = x.lead()?;
+        Ok(Ser { terms: vec![(e, Expr::one())], order: None, phi: x.phi.clone() })
+    }
+
+    /// Which of two series is larger as `t → 0+` (`Greater`: `a` dominates).
+    fn cmp_mag(&self, a: &Ser, b: &Ser) -> R<std::cmp::Ordering> {
+        use std::cmp::Ordering::*;
+        if a.is_exact_zero() {
+            return Ok(if b.is_exact_zero() { Equal } else { Less });
+        }
+        if b.is_exact_zero() {
+            return Ok(Greater);
+        }
+        if !phi_equal(&a.phi, &b.phi) {
+            let mut d: Vec<(Num, Expr)> = a.phi.clone();
+            d.extend(b.phi.iter().map(|(e, c)| (*e, c.neg())));
+            let d = merge(d, None);
+            return Ok(if self.sign(&d[0].1)? > 0 { Greater } else { Less });
+        }
+        let (ea, _) = a.lead()?;
+        let (eb, _) = b.lead()?;
+        Ok(eb.cmp_value(ea))
+    }
+
+    /// Whether a magnitude tends to 0, stays bounded (`Some(false)`) or grows (`None`).
+    fn mag_to_zero(&self, m: &Ser) -> R<Option<bool>> {
+        if !m.phi.is_empty() {
+            return Ok(if self.phi_sign(m)? < 0 { Some(true) } else { None });
+        }
+        let (e, _) = m.lead()?;
+        Ok(if e.is_positive() {
+            Some(true)
+        } else if e.is_zero() {
+            Some(false)
+        } else {
+            None
+        })
     }
 
     fn asy_add(&self, a: Asy, b: Asy) -> R<Asy> {
         Ok(match (a, b) {
             (Asy::S(x), Asy::S(y)) => Asy::S(self.add(&x, &y)?),
-            (Asy::S(x), o) | (o, Asy::S(x)) => {
+            (Asy::S(mut x), Asy::Osc(m)) | (Asy::Osc(m), Asy::S(mut x)) => {
                 if x.is_exact_zero() {
-                    return Ok(o);
+                    return Ok(Asy::Osc(m));
                 }
-                let (e, _) = x.lead()?;
-                if !x.phi.is_empty() || e.is_negative() {
-                    // something unbounded swamps a bounded oscillation
-                    if x.phi.is_empty() || self.phi_sign(&x)? > 0 {
-                        return Ok(Asy::S(x));
+                if self.cmp_mag(&x, &m)? == std::cmp::Ordering::Greater {
+                    // the series dominates; it is only known up to the oscillation's size
+                    if phi_equal(&x.phi, &m.phi) {
+                        let (em, _) = m.lead()?;
+                        x.order = min_order(x.order, Some(em));
+                        x.terms.retain(|(e, _)| lt(*e, em));
                     }
-                }
-                match o {
-                    Asy::ZeroOsc if !e.is_positive() => Asy::S(x),
-                    Asy::ZeroOsc => Asy::ZeroOsc,
-                    _ => Asy::Osc,
+                    Asy::S(x)
+                } else {
+                    Asy::Osc(m)
                 }
             }
-            (Asy::ZeroOsc, Asy::ZeroOsc) => Asy::ZeroOsc,
-            _ => Asy::Osc,
+            (Asy::Osc(m1), Asy::Osc(m2)) => {
+                if self.cmp_mag(&m1, &m2)? == std::cmp::Ordering::Less {
+                    Asy::Osc(m2)
+                } else {
+                    Asy::Osc(m1)
+                }
+            }
         })
     }
 
@@ -480,36 +524,41 @@ impl Ctx {
     fn asy_mul(&self, a: Asy, b: Asy) -> R<Asy> {
         Ok(match (a, b) {
             (Asy::S(x), Asy::S(y)) => Asy::S(self.mul(&x, &y)?),
-            (Asy::S(x), o) | (o, Asy::S(x)) => {
+            (Asy::S(x), Asy::Osc(m)) | (Asy::Osc(m), Asy::S(x)) => {
                 if x.is_exact_zero() {
                     return Ok(Asy::S(x));
                 }
-                let (e, _) = x.lead()?;
-                let to_zero = (x.phi.is_empty() && e.is_positive()) || (!x.phi.is_empty() && self.phi_sign(&x)? < 0);
-                let finite = x.phi.is_empty() && !e.is_negative();
-                if to_zero {
-                    Asy::ZeroOsc
-                } else if finite {
-                    o
-                } else {
-                    return unknown("an unbounded expression times an oscillating one");
-                }
+                Asy::Osc(self.mul(&self.magnitude(&x)?, &m)?)
             }
-            (Asy::ZeroOsc, _) | (_, Asy::ZeroOsc) => Asy::ZeroOsc,
-            _ => Asy::Osc,
+            (Asy::Osc(m1), Asy::Osc(m2)) => Asy::Osc(self.mul(&m1, &m2)?),
         })
+    }
+
+    /// `f` of an oscillating argument.
+    fn fun_osc(&self, f: Func, m: Ser) -> R<Asy> {
+        let bounded_out = matches!(f, Func::Sin | Func::Cos | Func::Atan | Func::Sign | Func::Heaviside);
+        match self.mag_to_zero(&m)? {
+            Some(true) => {
+                // f(0 + small oscillation) = f(0) + O(m)
+                if matches!(f, Func::Sign | Func::Heaviside) {
+                    return Ok(Asy::Osc(Ser::constant(Expr::one())));
+                }
+                let f0 = Expr::fun(f, Expr::zero());
+                if has_inf(&f0) {
+                    return unknown(format!("{}(...) of an oscillating argument", f.name()));
+                }
+                self.asy_add(Asy::S(Ser::constant(f0)), Asy::Osc(m))
+            }
+            Some(false) if bounded_out || f == Func::Abs => Ok(Asy::Osc(Ser::constant(Expr::one()))),
+            None if bounded_out => Ok(Asy::Osc(Ser::constant(Expr::one()))),
+            _ => unknown(format!("{}(...) of an oscillating argument", f.name())),
+        }
     }
 
     fn fun(&self, f: Func, a: &Expr) -> R<Asy> {
         let sa = match self.ser(a)? {
             Asy::S(s) => s,
-            Asy::Osc => {
-                return match f {
-                    Func::Sin | Func::Cos | Func::Atan | Func::Abs | Func::Sign => Ok(Asy::Osc),
-                    _ => unknown(format!("{}(...) of an oscillating argument", f.name())),
-                }
-            }
-            Asy::ZeroOsc => return unknown(format!("{}(...) of an oscillating argument", f.name())),
+            Asy::Osc(m) => return self.fun_osc(f, m),
         };
         match f {
             Func::Log => return Ok(Asy::S(self.log(&sa)?)),
@@ -530,7 +579,7 @@ impl Ctx {
         let infinite = !sa.phi.is_empty() || e.is_negative();
         if infinite {
             return match f {
-                Func::Sin | Func::Cos => Ok(Asy::Osc),
+                Func::Sin | Func::Cos => Ok(Asy::Osc(Ser::constant(Expr::one()))),
                 Func::Atan => {
                     // atan(z) = sign(z)·π/2 - atan(1/z)
                     let s = if sa.phi.is_empty() { self.real_sign_of_lead(&sa)? } else { self.sign(&sa.terms[0].1)? };
@@ -625,8 +674,7 @@ impl Ctx {
     /// The limit as `t → 0+` of the asymptotic form.
     fn value(&self, a: &Asy) -> R<Expr> {
         let s = match a {
-            Asy::Osc => return Ok(nan()),
-            Asy::ZeroOsc => return Ok(Expr::zero()),
+            Asy::Osc(m) => return Ok(if self.mag_to_zero(m)? == Some(true) { Expr::zero() } else { nan() }),
             Asy::S(s) => s,
         };
         if s.is_exact_zero() {
@@ -817,6 +865,11 @@ mod tests {
         assert_eq!(lim(Expr::fun(Func::Tan, x()) / x(), z.clone(), Dir::Both), "1");
         assert_eq!(lim(x().powi(2), inf().neg(), Dir::Both), "Inf");
         assert_eq!(lim(x().powi(3), inf().neg(), Dir::Both), "-Inf");
+        // a growing oscillation dominated by a faster exponential
+        let r3 = Expr::int(3).sqrt();
+        let f = (Expr::int(-2) * x()).exp() * (x().exp() * c(r3 * x()) - (Expr::int(2) * x()).exp());
+        assert_eq!(lim(f, inf(), Dir::Both), "-1");
+        assert_eq!(lim(x().exp() * s(x()), inf(), Dir::Both), "NaN");
     }
 
     #[test]

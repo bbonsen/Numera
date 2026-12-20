@@ -101,3 +101,83 @@ h = matlabFunction(diff(f, x));
 h([0 1 2])
 double(int(sin(x), x, 0, sym(pi)/2))
 ```
+
+## Limits
+
+`limit` works from series expansions, so the classic indeterminate forms come out exactly;
+one-sided limits take `'left'` or `'right'`, and a two-sided limit whose sides differ is
+`NaN`:
+
+```numera
+syms x a
+limit(sin(x)/x, x, 0)
+limit((1 + a/x)^x, x, Inf)
+limit(sqrt(x^2 + x) - x, x, Inf)
+limit(1/x, x, 0, 'right')
+limit(1/x, x, 0)
+taylor(sin(x)/x, x, 'Order', 5)
+```
+
+## Laplace and Z transforms
+
+Tables, shifts and the derivative rule run forward; inverse transforms use partial
+fractions over the exact poles, combining complex pairs into damped sines and cosines:
+
+```numera
+syms t s
+laplace(t^2*exp(-t))
+laplace(heaviside(t - 2)*sin(t - 2))
+ilaplace(1/(s^2 + 2*s + 5))
+partfrac((s + 3)/(s^2 + 3*s + 2), s)
+```
+
+Together with the `tf` bridge this gives impulse and step responses in closed form. For
+$G(s) = \frac{4}{s^2 + 2s + 4}$, the step response and its final value are:
+
+```numera
+G = tf(4, [1 2 4]);
+ystep = ilaplace(sym(G)/s)
+limit(ystep, t, Inf)
+```
+
+The Z transform does the same for sequences:
+
+```numera
+syms n z
+ztrans(n*(1/2)^n)
+iztrans(z/((z - 1)*(z - 1/2)))
+```
+
+## Differential equations
+
+Declare the unknown with `syms y(t)`; `dsolve` takes the equation and initial conditions.
+Here a damped oscillator released from rest at $y(0) = 1$:
+
+```numera
+syms y(t)
+Dy = diff(y, t);
+ode = diff(y, t, 2) + 2*diff(y, t) + 5*y == 0
+yt = dsolve(ode, y(0) == 1, Dy(0) == 0)
+```
+
+Forcing at the resonance frequency makes the amplitude grow linearly, and a separable
+equation blows up in finite time:
+
+```numera
+dsolve(diff(y, t, 2) + y == cos(t), y(0) == 0, Dy(0) == 0)
+dsolve(diff(y, t) == y^2, y(0) == 1)
+```
+
+## Assumptions
+
+Without assumptions $\sqrt{x^2}$ stays as it is, since $x$ might be negative or complex.
+`assume` and `syms x positive` let `simplify` and `solve` use what is known:
+
+```numera
+syms r
+simplify(sqrt(r^2))
+assume(r > 0)
+simplify(sqrt(r^2) + log(r^3))
+solve(r^2 == 9, r)
+assumptions()
+```

@@ -59,8 +59,16 @@ pub fn laplace(f: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
         return Ok(Expr::equation(laplace(a, t, s)?, laplace(b, t, s)?));
     }
     let mut out = Vec::new();
-    for term in linear_terms(f, t) {
-        out.push(laplace_term(&term, t, s)?);
+    for term in expand_poly(f).terms() {
+        // steps and deltas first: the shift theorem undoes their offsets (sin(t - 2)·θ(t - 2))
+        let shifted = term.factors().iter().any(|x| matches!(x.node(), Node::Fun(Func::Heaviside | Func::Dirac, u) if !u.free_of(t)));
+        if shifted {
+            out.push(laplace_term(&term, t, s)?);
+            continue;
+        }
+        for part in linear_terms(&term, t) {
+            out.push(laplace_term(&part, t, s)?);
+        }
     }
     Ok(Expr::add(out))
 }
@@ -131,6 +139,10 @@ fn laplace_term(term: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
     if term.free_of(t) {
         return Ok(term / s);
     }
+    // a step or delta: the shift theorem works on the rest of the term as a whole
+    if let Some(r) = term.factors().into_iter().find(|x| matches!(x.node(), Node::Fun(Func::Heaviside | Func::Dirac, u) if !u.free_of(t))) {
+        return shifted_transform(term, &r, t, s);
+    }
     let mut c = Vec::new();
     let mut k = Num::ZERO; // power of t
     let mut shift = Expr::zero(); // e^(shift·t)
@@ -167,7 +179,7 @@ fn laplace_term(term: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
                     }
                 }
             }
-            Node::Fun(Func::Heaviside | Func::Dirac, _) | Node::Ufun(..) => {
+            Node::Ufun(..) => {
                 rest.push(f.clone());
                 continue;
             }
@@ -184,25 +196,6 @@ fn laplace_term(term: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
         let g = term / &(rest[0].clone() * c.clone());
         let r = &rest[0];
         return match r.node() {
-            Node::Fun(f @ (Func::Heaviside | Func::Dirac), u) => {
-                let (a, b0) = linear(u, t).filter(|(a, _)| !a.is_zero()).ok_or_else(|| format!("no Laplace transform found for {term}"))?;
-                if a.as_num().is_some_and(|n| n.is_negative()) {
-                    return Err(format!("no Laplace transform found for {term}"));
-                }
-                let tau = simplify(&(b0.neg() / a.clone()));
-                if *f == Func::Dirac {
-                    // δ(a(t - τ)) = δ(t - τ)/|a|
-                    if tau.as_num().is_some_and(|n| n.is_negative()) {
-                        return Ok(Expr::zero());
-                    }
-                    return Ok(c * subs(&g, t, &tau) * (tau.neg() * s.clone()).exp() / a);
-                }
-                if tau.as_num().is_some_and(|n| !n.is_positive()) {
-                    return Ok(c * laplace(&g, t, s)?);
-                }
-                let shifted = laplace(&subs(&g, t, &(t + &tau)), t, s)?;
-                Ok(c * (tau.neg() * s.clone()).exp() * shifted)
-            }
             Node::Ufun(name, u, order) if u == t && g.free_of(t) => {
                 // L{y^(k)} = s^k Y - Σ s^(k-1-j) y^(j)(0)
                 let y = Expr::ufun(&transformed_name("laplace", name), s.clone(), 0);
@@ -256,6 +249,29 @@ fn laplace_term(term: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
         r = subs(&r, s, &(s - &shift));
     }
     Ok(c * r)
+}
+
+/// `L{g(t)·θ(a t - b)}` and `L{g(t)·δ(a t - b)}` by the shift theorem.
+fn shifted_transform(term: &Expr, r: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
+    let g = term / r;
+    let Node::Fun(f, u) = r.node() else { unreachable!() };
+    let (a, b0) = linear(u, t).filter(|(a, _)| !a.is_zero()).ok_or_else(|| format!("no Laplace transform found for {term}"))?;
+    if a.as_num().is_some_and(|n| n.is_negative()) {
+        return Err(format!("no Laplace transform found for {term}"));
+    }
+    let tau = simplify(&(b0.neg() / a.clone()));
+    if *f == Func::Dirac {
+        // δ(a(t - τ)) = δ(t - τ)/|a|
+        if tau.as_num().is_some_and(|n| n.is_negative()) {
+            return Ok(Expr::zero());
+        }
+        return Ok(subs(&g, t, &tau) * (tau.neg() * s.clone()).exp() / a);
+    }
+    if tau.as_num().is_some_and(|n| !n.is_positive()) {
+        return laplace(&g, t, s);
+    }
+    let shifted = laplace(&subs(&g, t, &(t + &tau)), t, s)?;
+    Ok((tau.neg() * s.clone()).exp() * shifted)
 }
 
 // ------------------------------------------------------------------ poles and residues
@@ -839,6 +855,8 @@ mod tests {
         assert_eq!(lap((Expr::int(-2) * t()).exp() * sin(Expr::int(3) * t())), "3/((s + 2)^2 + 9)");
         assert_eq!(lap(Expr::fun(Func::Heaviside, t() - Expr::int(2))), "exp(-2*s)/s");
         assert_eq!(lap(Expr::fun(Func::Dirac, t() - Expr::int(3))), "exp(-3*s)");
+        let two = Expr::int(2);
+        assert_eq!(lap(Expr::fun(Func::Heaviside, t() - two.clone()) * sin(t() - two)), "exp(-2*s)/(s^2 + 1)");
         assert_eq!(lap(t().sqrt()), "sqrt(pi)/(2*s^(3/2))");
         // y'' with initial values
         let y2 = Expr::ufun("y", t(), 2);

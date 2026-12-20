@@ -284,7 +284,9 @@ pub fn simplify(e: &Expr) -> Expr {
     let c = cancel(&e);
     // a sum of fractions is shown combined (1/x + 1/y → (x + y)/(x*y)) unless something is simpler
     let sum_of_fractions = matches!(e.node(), Node::Add(_))
-        && e.terms().iter().any(|t| t.factors().iter().any(|f| matches!(f.node(), Node::Pow(_, x) if x.is_negative_term())));
+        && e.terms().iter().any(|t| {
+            t.factors().iter().any(|f| matches!(f.node(), Node::Pow(b, x) if x.is_negative_term() && !b.is_constant()))
+        });
     let mut cands = vec![c.clone()];
     if !sum_of_fractions {
         cands.push(e.clone());

@@ -6,9 +6,13 @@
 //!   `+`, `*`, `^`, elementary functions) kept in a canonical, automatically simplified form.
 //! * Algebra: [`expand`], [`simplify`], [`cancel`], [`factor`], [`collect`], [`subs`].
 //! * Calculus: [`diff`], [`integrate`], [`taylor`].
-//! * Solving: [`solve`] (linear, polynomial up to degree 4 in radicals, numeric roots beyond)
+//! * Solving: [`solve()`] (linear, polynomial up to degree 4 in radicals, numeric roots beyond)
 //!   and [`solve_linear_system`].
 //! * Matrices: [`SymMatrix`] with `jacobian`, `det`, `inv`.
+//! * Limits by asymptotic series: [`limit()`] (one-sided, at infinity).
+//! * Transforms: [`laplace`], [`ilaplace`], [`ztrans`], [`iztrans`], [`partfrac`].
+//! * Differential equations: [`dsolve`].
+//! * Assumptions on symbols ([`assume`]), used by [`simplify`] and [`solve()`].
 //!
 //! ```
 //! use numera_sym::{Expr, diff, factor};

@@ -43,7 +43,7 @@ numera/
 │   ├── numera-kernel/    JSON command API for the app and browser mode               [MVP done]
 │   ├── numera-doc/       notebook export: PDF (Typst) and OpenDocument text            [done]
 │   ├── numera-cli/       `numera` binary: repl, run, notebook, sim, codegen, mcp     [MVP done]
-│   ├── numera-sym/       computer algebra system (no dependencies)                   [phase 4.1 done]
+│   ├── numera-sym/       computer algebra system (no dependencies)                   [phase 4.1–4.2 done]
 │   ├── (data)            tables, CSV IO, sort/group/join                            [phase 3: numera-core::data]
 │   ├── numera-data/      Parquet and Arrow IPC tables (arrow-rs); HDF5/MAT later     [phase 3 done]
 │   └── numera-app/       desktop GUI (Tauri 2; UI in /ui)                            [MVP done]
@@ -242,12 +242,60 @@ Phase 1 is polynomials, rational functions and differentiation — enough for co
   display, `latex(f)` and `show(f)`; `tf(f)` turns a rational expression in one variable into
   a transfer function and `sym(G)` does the reverse. See `examples/symbolic.nmd`.
 
-**Next (phase 4, part 2):** `limit` and series by power-series arithmetic (so `taylor` works at
-removable singularities), `laplace`/`ilaplace`/`ztrans`, `partfrac`, multivariate
-factorization (Zassenhaus/Hensel lifting instead of the numeric-subset search), assumptions
-(`syms x positive`), `dsolve` for linear ODEs, nonlinear systems (Gröbner bases or resultants),
-Risch for integrals of exp/log towers, and complex numbers as a value type so `double` can
-return complex roots.
+### 5.2 Done (phase 4, part 2)
+
+- **New nodes.** Inequalities (`x > 0`, for `assume`/`isAlways`); undefined functions and
+  their derivatives at a point (`y(t)`, `y'(t)`, `y'(0)` as `Ufun(name, arg, order)`, with the
+  chain rule in `diff`); `heaviside`, `dirac` (derivatives print as `dirac(k, t)`) and
+  `kroneckerDelta`.
+- **Limits (`limit.rs`).** `x → a` becomes `t → 0+` (`x = a ± t`, `x = ±1/t` at infinity);
+  the expression is expanded into a truncated Puiseux series `exp(Φ(t))·Σ c_k t^(e_k)` with
+  rational exponents, an exponential scale `Φ` for `e^(1/t)` and `log t` kept as a symbol in
+  the coefficients (`t·log t → 0`). The truncation is relative and retried longer when the
+  leading terms cancel. Oscillation is tracked with a magnitude (`sin(x)/x → 0` at ∞,
+  `sin(1/x)` at 0 → `NaN`, `e^-2t(e^t cos t − e^2t) → −1`). One-sided limits, `±Inf`,
+  two-sided limits with differing sides are `NaN`; L'Hôpital is the fallback for quotients
+  the series code cannot expand. The same series give `taylor` at removable singularities
+  (`sin(x)/x`).
+- **Transforms (`transform.rs`).** `laplace`: linearity, table for `t^k` (also half-integer
+  powers via Γ), exp/sin/cos/sinh/cosh, frequency shift, `t^k` by `(-d/ds)^k`, products of
+  trig functions by product-to-sum, `heaviside(t − τ)`/`dirac(t − τ)` by the shift theorem,
+  and `y^(k)(t) → s^k·Y(s) − Σ s^(k−1−j) y^(j)(0)`. `ilaplace`: terms grouped by `e^(−τs)`
+  (→ steps), polynomial part → δ, the rest by residues at exact poles (rational, radical or
+  complex; conjugate pairs folded into `e^(at)·cos/sin(bt)`). `ztrans`/`iztrans` the same
+  way (`a^n` scaling, `n^k` by `(−z d/dz)^k`, `kroneckerDelta` shifts; inverse by residues of
+  `F(z)·z^(n−1)` and a Laurent part at 0 for deltas). `partfrac` over ℚ. `ilaplace`/`iztrans`
+  accept transfer functions, so `ilaplace(G)` is the impulse response and
+  `ilaplace(sym(G)/s)` the step response.
+- **ODEs (`ode.rs`).** `dsolve` for linear equations with constant coefficients of any order
+  (characteristic roots with multiplicity, complex pairs as damped sin/cos; particular
+  solution by Laplace with zero initial state, else variation of parameters; homogeneous
+  terms dropped from it), first-order linear by integrating factor, separable first-order
+  equations solved for `y` (with equilibrium solutions), and linear constant-coefficient
+  systems by Laplace transform. Initial conditions `y(t0) == v`, `Dy(t0) == v` fix
+  `C1, C2, …` (wrong branches of nonlinear equations are dropped).
+- **Assumptions (`assume.rs`).** Per-thread table of properties (real, integer, sign range);
+  `range(e)` derives the sign of expressions from it. `simplify` uses it for
+  `sqrt(x^2) → abs(x)` (real) `→ x` (positive), `abs`/`sign`/`heaviside` of known sign,
+  `(a·b)^r → a^r·b^r` and `log(a·b) → log a + log b`, `log(a^r) → r·log a` for positive
+  factors; `solve` drops solutions that violate them; `isAlways` decides inequalities.
+  Constructors stay pure (assumptions never change how an expression is built).
+- **Language.** `syms y(t)` and `f(x) = x^2 + 1` define symbolic functions (callable:
+  `y(0)`, `f(3)`; `diff`, arithmetic and `simplify` keep them functions); `x > 0` etc. build
+  conditions; `syms x positive|real|integer|negative|nonnegative` (and `syms x` clears);
+  `assume`, `assumeAlso`, `assumptions`; `limit`, `laplace`, `ilaplace`, `ztrans`,
+  `iztrans`, `partfrac`, `dsolve` (`[x, y] = dsolve(...)` for systems), `heaviside`,
+  `dirac`, `kroneckerDelta` (numeric and symbolic).
+
+**Next:** structs for `dsolve` of systems with one output (MATLAB returns a struct; Numera
+returns a column), Cauchy–Euler and other variable-coefficient linear ODEs, Bernoulli and
+exact equations, `dsolve` with boundary conditions at two points, symbolic functions of
+several variables, Gruntz-style limits for nested exponentials (`e^(e^x)`), `ilaplace` of
+non-rational functions (`atan(1/s)`, `log`), `int` of `heaviside`/`dirac` against general
+integrands and of special functions (erf, Ei), multivariate factorization
+(Zassenhaus/Hensel lifting), nonlinear systems (Gröbner bases or resultants), Risch for
+integrals of exp/log towers, and complex numbers as a value type so `double` can return
+complex roots.
 
 ---
 
@@ -550,7 +598,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). ✅ Anonymous functions and `@name` handles, `help`. Next: complex numbers, structs/cells, `switch`/`try`, function files on a path, error messages with carets, test suite against Octave outputs. |
 | **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, HTML export, browser mode. ✅ File browser. ✅ Icon toolbar, Help window (guides and function reference), Settings tab (theme, sizes, start folder). ✅ Export to PDF and ODT. ✅ CI (tests and clippy) and release builds of installers and CLI archives for macOS (Apple Silicon, Intel), Windows and Linux on GitHub Actions. Next: CodeMirror editor, interrupting long runs, code signing and notarization. |
 | **3 — Plots & data** | ✅ 20+ SVG plot types (histogram, area, errorbar, stem, pie, boxplot, contour/contourf, imagesc/heatmap with viridis colorbar, surf/mesh, quiver, polarplot), `subplot`, `hold on`, limits, `axis equal`, legend location, line specs, figure size (§6). ✅ Tables with CSV IO, column access, masks, `summary`, `sortrows`, `groupsummary`, joins, plotting from columns (§7). ✅ Parquet and Arrow IPC in `numera-data` (arrow-rs, not Polars: §7), string arrays, PNG/PDF/SVG files (`saveas`, `print`, `exportgraphics`), interactive plots in the app (hover readout, zoom, pan, reset; Bode and other control plots included) (§6). Next: lazy/out-of-core queries, HDF5/MAT/Excel, dates, WebGL for huge series, 3-D rotation, `violin`/`pzmap`, more colormaps. |
-| **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). Next: `limit`, Laplace/Z transforms, `dsolve`, assumptions (§5.1) |
+| **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). ✅ Part 2: `limit` (series, one-sided, at ±∞), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of `tf`), `dsolve` (constant-coefficient linear of any order, first-order linear, separable, linear systems; initial conditions), assumptions used by `simplify`/`solve`, symbolic functions `syms y(t)` (§5.2). Next: variable-coefficient ODEs, functions of several variables, nested-exponential limits, multivariate factorization, nonlinear systems (§5.2) |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`, `pid`/`pidstd`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal` (Krylov/Kalman-decomposition reduction for state space), `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`nichols`/`sigma`/`pzmap`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. MIMO transfer-function matrices (`[G11 G12; G21 G22]`, `G(i,j)`, conversion to and from `ss`), transmission zeros (`tzero`, Rosenbrock pencil via QZ). Time delays (`exp(-T*s)`, `InputDelay`/`OutputDelay`/`IODelay`), exact in `step`/`impulse`/`lsim`/`bode`/`margin` (fractional-step ZOH), `pade`. Kalman filter (`kalman`, `lqe`, with cross-covariance). `pidtune` (P…PIDF, loop shaping toward a crossover and phase margin). Log axes and stacked panels in the SVG renderer. Next: interactive plots in the app (plots session), complex-valued poles once `Value` has complex numbers, delays inside feedback loops (internal delays), `pidtune` for discrete plants, `hinfsyn`/`balred`. |
 | **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, 1-D/2-D lookup tables, dead zone, rate limiter, pulse, backlash, quantizer, MinMax, relational and logic operators, vector signals (mux/demux, MIMO state space), live scopes, codegen for all of them. Next: FromData/From Workspace, user blocks in Numera script, orthogonal wire routing, parameter = workspace variable; **event-based state machines (Stateflow-like)**: a chart block with states, hierarchy and parallel states, transitions with events, guards and actions, temporal logic (`after`, `every`), entry/during/exit actions, history junctions, driven by signals and zero-crossing events, with a graphical chart editor, animation during simulation and C code generation (§5). |

@@ -4,8 +4,8 @@
 //! Assumptions live in a per-thread table, like the expression table. They do not change
 //! how expressions are built (the constructors stay pure); [`apply`] rewrites an
 //! expression with the rules they allow — `sqrt(x^2) → abs(x)` for real `x`,
-//! `abs(x) → x` and `log(x*y) → log(x) + log(y)` for positive ones — and [`simplify`]
-//! (crate::simplify) runs it first. `solve` drops solutions that contradict them.
+//! `abs(x) → x` and `log(x*y) → log(x) + log(y)` for positive ones — and `simplify`
+//! runs it first. `solve` drops solutions that contradict them.
 
 use crate::expr::{Cmp, Const, Expr, Func, Node};
 use crate::num::Num;
