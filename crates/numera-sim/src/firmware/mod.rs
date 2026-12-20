@@ -26,6 +26,10 @@ pub struct BoardInfo {
     pub can_pins: &'static [&'static str],
     /// Choices for the serial pins, as `RX/TX`.
     pub serial_pins: &'static [&'static str],
+    /// Choices for the I²C pins, as `SCL/SDA` (none: fixed).
+    pub i2c_pins: &'static [&'static str],
+    /// Choices for the SPI pins, as `SCK/MISO/MOSI` (none: fixed).
+    pub spi_pins: &'static [&'static str],
     /// Is there something to gain from 32-bit floats?
     pub single: bool,
 }
@@ -33,7 +37,17 @@ pub struct BoardInfo {
 pub fn boards() -> Vec<BoardInfo> {
     let stm = stm32::BOARDS
         .iter()
-        .map(|b| BoardInfo { id: b.id, name: b.name, chip: b.chip, pins: b.pins(), can_pins: b.can_pins, serial_pins: b.serial_pins, single: true });
+        .map(|b| BoardInfo {
+        id: b.id,
+        name: b.name,
+        chip: b.chip,
+        pins: b.pins(),
+        can_pins: b.can_pins,
+        serial_pins: b.serial_pins,
+        i2c_pins: b.i2c_pins,
+        spi_pins: b.spi_pins,
+        single: true,
+    });
     stm.chain([rpi::info()]).collect()
 }
 
@@ -93,6 +107,10 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
                 | BlockKind::Encoder { .. }
                 | BlockKind::SerialReceive { .. }
                 | BlockKind::SerialTransmit { .. }
+                | BlockKind::I2cRead { .. }
+                | BlockKind::I2cWrite { .. }
+                | BlockKind::SpiRead { .. }
+                | BlockKind::SpiWrite { .. }
         )
     };
     if !firmware && !model.blocks.iter().any(|b| is_hw(&b.kind)) {
@@ -140,7 +158,9 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
                 add(b.id.clone(), if *sim_input && !firmware { measured } else { inport(*value) });
                 true
             }
-            BlockKind::CanReceive { signals, status, sim_input, .. } => {
+            BlockKind::CanReceive { signals, status, sim_input, .. }
+            | BlockKind::I2cRead { signals, status, sim_input, .. }
+            | BlockKind::SpiRead { signals, status, sim_input, .. } => {
                 check_signals(&b.id, &b.kind)?;
                 for s in signals {
                     add(format!("{}{PATH_SEP}{}", b.id, s.name), if *sim_input && !firmware { gain() } else { inport(s.value) });
@@ -189,7 +209,7 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
                 }
                 false
             }
-            BlockKind::CanTransmit { signals, .. } => {
+            BlockKind::CanTransmit { signals, .. } | BlockKind::I2cWrite { signals, .. } | BlockKind::SpiWrite { signals, .. } => {
                 check_signals(&b.id, &b.kind)?;
                 for s in signals {
                     add(format!("{}{PATH_SEP}{}", b.id, s.name), BlockKind::Outport);
@@ -310,21 +330,98 @@ fn check_serial_signals(id: &str, signals: &[SerialSignal], status: bool) -> Res
     Ok(())
 }
 
-fn check_signals(id: &str, kind: &BlockKind) -> Result<(), String> {
-    let (message, extended, signals, bytes, status) = match kind {
-        BlockKind::CanReceive { message, extended, signals, status, .. } => (*message, *extended, signals, 8, *status),
-        BlockKind::CanTransmit { message, extended, signals, bytes, .. } => (*message, *extended, signals, bytes.unwrap_or(8), false),
-        _ => return Ok(()),
-    };
+/// Most bytes in one transfer on the I²C or SPI bus.
+const BUS_BYTES: u32 = 32;
+
+/// Bytes that a transfer of a bus block moves (without the register).
+fn frame_bytes(kind: &BlockKind) -> u32 {
+    match kind {
+        BlockKind::I2cRead { bytes, signals, .. } | BlockKind::I2cWrite { bytes, signals, .. } => bytes.unwrap_or_else(|| message_bytes(signals)),
+        BlockKind::SpiRead { bytes, signals, command, .. } | BlockKind::SpiWrite { bytes, signals, command, .. } => {
+            bytes.unwrap_or_else(|| message_bytes(signals).max(command.len() as u32))
+        }
+        _ => 8,
+    }
+}
+
+fn check_can_id(id: &str, message: u32, extended: bool) -> Result<(), String> {
     let max = if extended { 0x1FFF_FFFF } else { 0x7FF };
     if message > max {
         return Err(format!("{id}: message id 0x{message:X} is above 0x{max:X}{}", if extended { "" } else { "; set `extended` for 29-bit ids" }));
     }
-    if signals.is_empty() {
-        return Err(format!("{id}: a CAN message needs at least one signal"));
+    Ok(())
+}
+
+/// Check the settings of an I²C or SPI block that do not depend on the board.
+fn check_bus_block(id: &str, kind: &BlockKind) -> Result<(), String> {
+    let byte_list = |what: &str, list: &[u32]| -> Result<(), String> {
+        if list.len() > BUS_BYTES as usize || list.iter().any(|&b| b > 255) {
+            return Err(format!("{id}: {what} holds up to {BUS_BYTES} bytes, each 0 to 255 (0x00 to 0xFF)"));
+        }
+        Ok(())
+    };
+    let setup = match kind {
+        BlockKind::I2cRead { address, register, setup, .. } | BlockKind::I2cWrite { address, register, setup, .. } => {
+            if !(0x08..=0x77).contains(address) {
+                return Err(format!("{id}: an I²C address is 0x08 to 0x77 (7 bits), not 0x{address:X}"));
+            }
+            if register.is_some_and(|r| r > 255) {
+                return Err(format!("{id}: the register is 0 to 255 (0x00 to 0xFF)"));
+            }
+            setup
+        }
+        BlockKind::SpiRead { mode, frequency, command, setup, .. } | BlockKind::SpiWrite { mode, frequency, command, setup, .. } => {
+            if *mode > 3 {
+                return Err(format!("{id}: the SPI mode is 0, 1, 2 or 3"));
+            }
+            if !(*frequency >= 1e3 && *frequency <= 50e6) {
+                return Err(format!("{id}: the SPI clock must be 1 kHz to 50 MHz"));
+            }
+            byte_list("the command", command)?;
+            if command.len() as u32 > frame_bytes(kind) {
+                return Err(format!("{id}: the command is longer than the {} byte(s) of a transfer", frame_bytes(kind)));
+            }
+            setup
+        }
+        _ => return Ok(()),
+    };
+    for s in setup {
+        if s.is_empty() {
+            return Err(format!("{id}: a setup transfer needs at least one byte"));
+        }
+        byte_list("a setup transfer", s)?;
     }
-    if !(1..=8).contains(&bytes) {
-        return Err(format!("{id}: a CAN message has 1 to 8 bytes"));
+    Ok(())
+}
+
+fn check_signals(id: &str, kind: &BlockKind) -> Result<(), String> {
+    let (signals, bytes, status, what) = match kind {
+        BlockKind::CanReceive { message, extended, signals, status, .. } => {
+            check_can_id(id, *message, *extended)?;
+            (signals, 8, *status, "a CAN message")
+        }
+        BlockKind::CanTransmit { message, extended, signals, bytes, .. } => {
+            check_can_id(id, *message, *extended)?;
+            if !(1..=8).contains(&bytes.unwrap_or(8)) {
+                return Err(format!("{id}: a CAN message has 1 to 8 bytes"));
+            }
+            (signals, bytes.unwrap_or(8), false, "a CAN message")
+        }
+        BlockKind::I2cRead { signals, status, .. } | BlockKind::SpiRead { signals, status, .. } => {
+            check_bus_block(id, kind)?;
+            (signals, frame_bytes(kind), *status, "a transfer")
+        }
+        BlockKind::I2cWrite { signals, .. } | BlockKind::SpiWrite { signals, .. } => {
+            check_bus_block(id, kind)?;
+            (signals, frame_bytes(kind), false, "a transfer")
+        }
+        _ => return Ok(()),
+    };
+    if signals.is_empty() {
+        return Err(format!("{id}: {what} needs at least one signal"));
+    }
+    if bytes == 0 || bytes > BUS_BYTES {
+        return Err(format!("{id}: {what} has 1 to {} bytes", if what == "a transfer" { BUS_BYTES } else { 8 }));
     }
     let mut names = HashSet::new();
     let mut used: HashMap<u32, &str> = HashMap::new();
@@ -336,8 +433,8 @@ fn check_signals(id: &str, kind: &BlockKind) -> Result<(), String> {
         if !names.insert(n.as_str()) || (status && STATUS_PORTS.contains(&n.as_str())) {
             return Err(format!("{id}: signal name `{n}` is used twice"));
         }
-        if !(1..=64).contains(&s.length) || s.start > 63 {
-            return Err(format!("{id}: signal `{n}` must start at bit 0 to 63 and have 1 to 64 bits"));
+        if !(1..=64).contains(&s.length) || s.start >= 8 * bytes {
+            return Err(format!("{id}: signal `{n}` must start at bit 0 to {} and have 1 to 64 bits", 8 * bytes - 1));
         }
         if !(s.scale != 0.0 && s.scale.is_finite() && s.offset.is_finite()) {
             return Err(format!("{id}: signal `{n}` needs a scale that is not 0"));
@@ -346,7 +443,7 @@ fn check_signals(id: &str, kind: &BlockKind) -> Result<(), String> {
             if bit >= 8 * bytes {
                 return Err(format!("{id}: signal `{n}` does not fit in {bytes} byte(s)"));
             }
-            if matches!(kind, BlockKind::CanTransmit { .. }) {
+            if matches!(kind, BlockKind::CanTransmit { .. } | BlockKind::I2cWrite { .. } | BlockKind::SpiWrite { .. }) {
                 if let Some(other) = used.insert(bit, n) {
                     return Err(format!("{id}: signals `{other}` and `{n}` overlap"));
                 }
@@ -558,6 +655,88 @@ fn check_serial(model: &Model, ios: &[Io], errors: &mut Vec<String>) -> bool {
     any
 }
 
+/// An SPI device: its block, chip select pin, mode and clock.
+pub struct SpiDevice<'a> {
+    pub id: &'a str,
+    pub cs: &'a str,
+    pub mode: u32,
+    pub frequency: f64,
+}
+
+/// What the blocks need of the I²C and SPI buses.
+pub struct BusUse<'a> {
+    pub i2c: bool,
+    /// In the order of the blocks: the C code numbers the devices so.
+    pub spi: Vec<SpiDevice<'a>>,
+}
+
+/// Check the I²C and SPI blocks: periods, speed, and whether the transfers fit in a step.
+/// `spi_clock` gives the clock that the board really makes for a device.
+fn check_bus<'a>(model: &Model, ios: &'a [Io], spi_clock: &dyn Fn(f64) -> f64, errors: &mut Vec<String>) -> BusUse<'a> {
+    let target = model.target.as_ref();
+    let speed = target.map_or(400_000, |t| t.i2c_speed);
+    let mut use_ = BusUse { i2c: false, spi: Vec::new() };
+    // seconds of bus time in the busiest step
+    let mut busy = 0.0;
+    for io in ios {
+        let id = io.id.as_str();
+        let bytes = frame_bytes(&io.kind) as f64;
+        match &io.kind {
+            BlockKind::I2cRead { register, timeout, .. } => {
+                use_.i2c = true;
+                // address, register, address again, data: 9 clocks a byte, and start and stop
+                busy += (9.0 * (bytes + if register.is_some() { 3.0 } else { 1.0 }) + 3.0) / speed as f64;
+                if !(*timeout > 0.0 && *timeout / model.dt <= 4e9) {
+                    errors.push(format!("{id}: the time-out must be above 0 s"));
+                }
+            }
+            BlockKind::I2cWrite { register, period, .. } => {
+                use_.i2c = true;
+                busy += (9.0 * (bytes + if register.is_some() { 2.0 } else { 1.0 }) + 2.0) / speed as f64;
+                if let Err(e) = steps_of(period.unwrap_or(model.dt), model.dt) {
+                    errors.push(format!("{id}: the period {e}"));
+                }
+            }
+            BlockKind::SpiRead { cs, mode, frequency, timeout, .. } => {
+                use_.spi.push(SpiDevice { id, cs, mode: *mode, frequency: *frequency });
+                busy += 8.0 * bytes / spi_clock(*frequency) + 2e-6;
+                if !(*timeout > 0.0 && *timeout / model.dt <= 4e9) {
+                    errors.push(format!("{id}: the time-out must be above 0 s"));
+                }
+            }
+            BlockKind::SpiWrite { cs, mode, frequency, period, .. } => {
+                use_.spi.push(SpiDevice { id, cs, mode: *mode, frequency: *frequency });
+                busy += 8.0 * bytes / spi_clock(*frequency) + 2e-6;
+                if let Err(e) = steps_of(period.unwrap_or(model.dt), model.dt) {
+                    errors.push(format!("{id}: the period {e}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if use_.i2c && ![100_000, 400_000].contains(&speed) {
+        errors.push(format!("an I²C speed of {speed} bit/s is not possible; use 100000 or 400000"));
+    }
+    let mut seen: HashMap<&str, &str> = HashMap::new();
+    for d in &use_.spi {
+        if let Some(other) = seen.insert(d.cs, d.id) {
+            errors.push(format!("{other} and {} use the same chip select {}; give each device its own pin", d.id, d.cs));
+        }
+    }
+    if busy > 0.5 * model.dt {
+        errors.push(format!(
+            "the I²C and SPI transfers take about {:.2} ms of each step of {} ms; allow at least twice that: a larger dt, fewer bytes, a faster bus or a longer period",
+            busy * 1e3,
+            model.dt * 1e3
+        ));
+    }
+    use_
+}
+
+fn bytes_c(list: &[u32]) -> String {
+    list.iter().map(|b| format!("0x{b:02X}u")).collect::<Vec<_>>().join(", ")
+}
+
 /// C that stores what a receive block got when `condition` holds, and keeps its status outputs.
 #[allow(clippy::too_many_arguments)]
 fn receive_code(tables: &mut String, reads: &mut String, model: &Model, name: &str, io: &Io, condition: &str, values: &[String], status: bool, timeout: f64) {
@@ -603,6 +782,87 @@ fn send_code(tables: &mut String, writes: &mut String, model: &Model, id: &str, 
     }
 }
 
+/// The C of an I²C or SPI block. SPI devices are numbered in the order of the blocks.
+#[allow(clippy::too_many_arguments)]
+fn bus_code(model: &Model, name: &str, io: &Io, n_spi: &mut u32, tables: &mut String, reads: &mut String, writes: &mut String, init: &mut String) {
+    let id = &io.id;
+    let n = frame_bytes(&io.kind) as usize;
+    let (signals, setup) = match &io.kind {
+        BlockKind::I2cRead { signals, setup, .. }
+        | BlockKind::I2cWrite { signals, setup, .. }
+        | BlockKind::SpiRead { signals, setup, .. }
+        | BlockKind::SpiWrite { signals, setup, .. } => (signals, setup),
+        _ => return,
+    };
+    let _ = writeln!(tables, "static const can_signal_t {id}_signals[] = {{  /* {id} */");
+    for s in signals {
+        let _ = writeln!(tables, "    {},  /* {} */", signal_c(s), s.name);
+    }
+    let _ = writeln!(tables, "}};");
+    // how one transfer of `bytes` goes, given a buffer `out` (n_out bytes) and `in`
+    let transfer = |out: &str, n_out: usize, into: &str, n_in: usize| -> String {
+        match &io.kind {
+            BlockKind::I2cRead { address, .. } | BlockKind::I2cWrite { address, .. } => format!("i2c_transfer(0x{address:02X}u, {out}, {n_out}u, {into}, {n_in}u)"),
+            _ => format!("spi_transfer({}u, {out}, {into}, {n_out}u)", *n_spi),
+        }
+    };
+    for (k, s) in setup.iter().enumerate() {
+        let _ = writeln!(init, "    {{\n        static const uint8_t setup[{}] = {{ {} }};  /* {id}, {} */", s.len(), bytes_c(s), k + 1);
+        let _ = writeln!(init, "        (void){};\n    }}", transfer("setup", s.len(), "0", 0));
+    }
+    match &io.kind {
+        BlockKind::I2cRead { register, status, timeout, .. } => {
+            let _ = writeln!(tables, "static uint8_t {id}_data[{n}];");
+            let condition = match register {
+                Some(r) => {
+                    let _ = writeln!(tables, "static const uint8_t {id}_register[1] = {{ 0x{r:02X}u }};");
+                    format!("{} == 0", transfer(&format!("{id}_register"), 1, &format!("{id}_data"), n))
+                }
+                None => format!("{} == 0", transfer("0", 0, &format!("{id}_data"), n)),
+            };
+            let values: Vec<String> = (0..signals.len()).map(|k| format!("can_unpack({id}_data, &{id}_signals[{k}])")).collect();
+            receive_code(tables, reads, model, name, io, &condition, &values, *status, *timeout);
+        }
+        BlockKind::SpiRead { command, status, timeout, .. } => {
+            let mut padded = command.clone();
+            padded.resize(n, 0);
+            let _ = writeln!(tables, "static uint8_t {id}_data[{n}];\nstatic const uint8_t {id}_command[{n}] = {{ {} }};", bytes_c(&padded));
+            let condition = format!("{} == 0", transfer(&format!("{id}_command"), n, &format!("{id}_data"), n));
+            let values: Vec<String> = (0..signals.len()).map(|k| format!("can_unpack({id}_data, &{id}_signals[{k}])")).collect();
+            receive_code(tables, reads, model, name, io, &condition, &values, *status, *timeout);
+        }
+        BlockKind::I2cWrite { register, period, .. } => {
+            let first: Vec<u32> = register.iter().copied().collect();
+            let skip = first.len();
+            let mut send = format!("        uint8_t data[{}] = {{ {} }};\n", n + skip, if first.is_empty() { "0".into() } else { bytes_c(&first) });
+            for (k, _) in signals.iter().enumerate() {
+                if let Some(p) = &io.ports[k] {
+                    let at = if skip > 0 { format!("data + {skip}") } else { "data".into() };
+                    let _ = writeln!(send, "        can_pack({at}, &{id}_signals[{k}], (double){name}_Y.{p});");
+                }
+            }
+            let _ = writeln!(send, "        (void){};", transfer("data", n + skip, "0", 0));
+            send_code(tables, writes, model, id, *period, &send);
+        }
+        BlockKind::SpiWrite { command, period, .. } => {
+            let mut padded = command.clone();
+            padded.resize(n, 0);
+            let mut send = format!("        uint8_t data[{n}] = {{ {} }};\n", bytes_c(&padded));
+            for (k, _) in signals.iter().enumerate() {
+                if let Some(p) = &io.ports[k] {
+                    let _ = writeln!(send, "        can_pack(data, &{id}_signals[{k}], (double){name}_Y.{p});");
+                }
+            }
+            let _ = writeln!(send, "        (void){};", transfer("data", n, "0", 0));
+            send_code(tables, writes, model, id, *period, &send);
+        }
+        _ => {}
+    }
+    if matches!(io.kind, BlockKind::SpiRead { .. } | BlockKind::SpiWrite { .. }) {
+        *n_spi += 1;
+    }
+}
+
 /// How a board's C reaches the pin of a block, given the block's id (and a C expression).
 struct Access<'a> {
     read_pin: &'a dyn Fn(&str) -> String,
@@ -620,12 +880,17 @@ struct IoCode {
     reads: String,
     writes: String,
     n_receive: usize,
+    /// Statements that set up the devices on the buses once, after the board.
+    init: String,
 }
 
 fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
     let (mut can_tables, mut reads, mut writes) = (String::new(), String::new(), String::new());
     let (mut n_rx, mut n_tx) = (0, 0);
     let mut other = String::new();
+    let mut init = String::new();
+    let mut n_spi = 0u32;
+    let (mut bus_rx, mut bus_tx) = (0, 0);
     for io in ios {
         let id = &io.id;
         let port = |k: usize| io.ports[k].as_deref();
@@ -689,6 +954,14 @@ fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
                 }
                 let _ = writeln!(reads, "    }}");
             }
+            BlockKind::I2cRead { .. } | BlockKind::SpiRead { .. } | BlockKind::I2cWrite { .. } | BlockKind::SpiWrite { .. } => {
+                bus_code(model, name, io, &mut n_spi, &mut can_tables, &mut reads, &mut writes, &mut init);
+                if matches!(io.kind, BlockKind::I2cRead { .. } | BlockKind::SpiRead { .. }) {
+                    bus_rx += 1;
+                } else {
+                    bus_tx += 1;
+                }
+            }
             BlockKind::SerialReceive { signals, status, timeout, .. } => {
                 let n = signals.len();
                 let _ = writeln!(other, "{SERIAL_RECEIVE_C}\nstatic double {id}_numbers[{n}];");
@@ -710,10 +983,10 @@ fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
         }
     }
     let mut tables = String::new();
-    if n_rx + n_tx > 0 {
+    if n_rx + n_tx + bus_rx + bus_tx > 0 {
         tables = CAN_SIGNALS_C.to_string();
         // the helpers come as a pair
-        for (n, head) in [(n_rx, "static double can_unpack("), (n_tx, "static void can_pack(")] {
+        for (n, head) in [(n_rx + bus_rx, "static double can_unpack("), (n_tx + bus_tx, "static void can_pack(")] {
             if n == 0 {
                 tables = tables.replace(head, &format!("__attribute__((unused)) {head}"));
             }
@@ -721,7 +994,10 @@ fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
         let _ = writeln!(tables, "\n{can_tables}");
     }
     tables.push_str(&other);
-    IoCode { tables, reads, writes, n_receive: n_rx }
+    if !init.is_empty() {
+        let _ = writeln!(tables, "\n/* Sets up the devices on the buses, once. */\nvoid devices_init(void)\n{{\n{init}}}");
+    }
+    IoCode { tables, reads, writes, n_receive: n_rx, init }
 }
 
 const USER_H: &str = r#"/* Places for your own code; write it in user.c, or in more files named src/user*.c. */
@@ -912,3 +1188,23 @@ can read them. What arrives before the first line end is skipped, so begin with 
 fn serial_readme(target: &crate::model::Target) -> &'static str {
     if target.tuning { tuning::README } else { SERIAL_README }
 }
+
+/// The board's `bus.c` offers these.
+const BUS_H: &str = r#"#ifndef BUS_H
+#define BUS_H
+
+#include <stdint.h>
+
+@init@
+/* Writes n_out bytes to the device at the 7-bit address, then reads n_in bytes, with a repeated
+ * start between the two. Returns 0, or -1 if the device did not answer or the bus failed. */
+int i2c_transfer(uint8_t address, const uint8_t *out, unsigned n_out, uint8_t *in, unsigned n_in);
+/* Sends n bytes to SPI device k while its chip select is low, and keeps what comes back in `in`
+ * (which may be 0). Returns 0, or -1 if the bus failed. */
+int spi_transfer(unsigned k, const uint8_t *out, uint8_t *in, unsigned n);
+
+extern volatile uint32_t bus_errors;  /* transfers that failed */
+void devices_init(void);              /* in main.c: the setup transfers of the blocks */
+
+#endif
+"#;

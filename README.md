@@ -28,7 +28,7 @@ and an MCP server for AI agents.**
 | Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (states, transitions with events, guards, `after`/`every`, entry/during/exit actions); parameters may be workspace expressions |
 | Block editor | Graphical editor for `.nmodel.json` in the app: searchable block library with icons, drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor, undo, pan/zoom, Simulate (plots that update while it runs, with Stop) and Generate C; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
-| Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs |
+| Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial, I²C, SPI and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
 | Desktop app | Tauri app with notebook, console, variables, file browser, settings and a help window with guides and a function reference; same UI in the browser via `numera web` |
 
@@ -158,7 +158,8 @@ cmake -S drive -B drive/build && cmake --build drive/build --target flash
 ```
 
 Boards: `nucleo_f446re`, `stm32f4discovery` and `raspberry_pi_4`. Blocks: `digital_in`, `digital_out`, `analog_in`,
-`pwm_out`, `encoder`, `serial_receive`, `serial_transmit`, `can_receive`, `can_transmit`. In simulation a hardware input gives its `value`, or with
+`pwm_out`, `encoder`, `serial_receive`, `serial_transmit`, `can_receive`, `can_transmit`, `i2c_read`, `i2c_write`,
+`spi_read`, `spi_write`. In simulation a hardware input gives its `value`, or with
 `sim_input` the signal wired to it, such as a model of the motor; that part of the diagram is left
 out of the firmware. Outputs have a `safe` value for start-up and faults. `"precision": "single"`
 in the target computes in 32-bit floats, which the chip does in hardware. `src/user.c` holds your
@@ -174,6 +175,15 @@ An `encoder` gives the angle and speed of a motor or wheel. On an STM32 a timer 
 the Pi Linux does, which suits slower encoders. The serial blocks exchange lines of numbers as plain
 text (`1.5,20`), so a serial terminal, a plotter or a short Python script can follow and steer a
 running model. `examples/servo.nmodel.json` is a position control with both.
+
+**I²C and SPI** reach sensors and converters outside the chip: the Pi's missing analog inputs, an IMU or a
+DAC. `i2c_read` reads bytes from a device (after a register, if given) every step, and `spi_read` sends a
+command and reads the answer; `i2c_write` and `spi_write` send their inputs. Signals sit in the bytes as in
+a CAN message, in DBC notation, and `setup` lists bytes written once at start-up, such as a converter's
+configuration. A device that does not answer makes the block's `new` output 0 and `timed_out` 1 after its
+time-out, while the rest of the program goes on. Numera refuses transfers that would take more than half
+of a step. `examples/converters.nmodel.json` reads an ADS1115 converter over I²C and drives an MCP4921 DAC
+over SPI.
 
 **Live tuning** changes parameters and shows signals while the program runs on the board. Switch it on
 in the model's board settings (`"tuning": true` in the target), generate and flash the program, then

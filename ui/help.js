@@ -265,12 +265,15 @@ plot(t, Y(:, 1))</pre>
 <code>numera codegen model.nmodel.json -o firmware/</code> (plain C99 for microcontrollers).</p>
 <p><b>Programs for a board.</b> Choose a <b>Board</b> in the model's settings (click the background) and use the blocks of
 the <b>Hardware</b> group: digital and analog inputs, digital and PWM outputs, encoders,
-serial lines of numbers, CAN messages. <b>Generate C</b> then makes a
+serial lines of numbers, CAN messages, and devices on the I²C and SPI buses such as converters and sensors. <b>Generate C</b> then makes a
 complete project that builds with CMake: firmware for an STM32 board, or a Linux program for a Raspberry Pi. Its README says how to
 build and start it. Clashes between
 pins or timers show in the model's settings. Write your own code in <code>src/user.c</code>, which is never overwritten.</p>
 <p>Set <b>simulation input</b> on a hardware input to feed it from a model of your machine: the loop closes in the simulator,
 and that part of the diagram stays out of the firmware. See <code>examples/motor_drive.nmodel.json</code>.</p>
+<p><b>I²C and SPI.</b> <b>I²C read</b> reads bytes from a device's address (after a register) every step; <b>SPI read</b> sends a command
+while its chip select pin is low and reads the answer; the write blocks send their inputs. Signals are written as in a DBC file, with the
+bytes numbered from the first; <b>Setup</b> holds bytes written once at start-up. See <code>examples/converters.nmodel.json</code>.</p>
 <p><b>Live tuning.</b> Set <b>Live tuning</b> to yes in the model's board settings, generate and flash the program, and press
 <b>Live tuning</b> above the diagram. Choose the serial port and connect: from then on each change of a parameter in the diagram
 goes to the board at once, and the plots show what the board computes. <b>Send the diagram's values</b> and <b>Keep the board's values</b>

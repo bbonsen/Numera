@@ -1,7 +1,7 @@
 //! STM32F4 boards: pin and timer planning, and a project with its own register-level drivers,
 //! so that it needs nothing but the compiler.
 
-use super::{check_can, check_serial, io_code, message_bytes, Access, Io, IoCode, SERIAL_H, USER_C, USER_H};
+use super::{check_bus, check_can, check_serial, io_code, message_bytes, Access, BusUse, Io, IoCode, BUS_H, SERIAL_H, USER_C, USER_H};
 use crate::codegen::c_num;
 use super::line_of;
 use crate::model::{BlockKind, Model, Precision, Pull, Target};
@@ -27,6 +27,10 @@ pub struct Board {
     pub can_pins: &'static [&'static str],
     /// Serial pins, `RX/TX`; the first is the default.
     pub serial_pins: &'static [&'static str],
+    /// I²C pins, `SCL/SDA`; the first is the default.
+    pub i2c_pins: &'static [&'static str],
+    /// SPI pins, `SCK/MISO/MOSI`; the first is the default.
+    pub spi_pins: &'static [&'static str],
 }
 
 // PA13 and PA14 (debugger) and PC14/PC15/PH0/PH1 (clocks) are not offered.
@@ -48,6 +52,8 @@ pub const BOARDS: &[Board] = &[
         vdda: 3.3,
         can_pins: &["PB8/PB9", "PA11/PA12"],
         serial_pins: &["PA3/PA2", "PA10/PA9", "PC11/PC10"],
+        i2c_pins: &["PB8/PB9", "PB6/PB7", "PA8/PC9"],
+        spi_pins: &["PB13/PB14/PB15", "PA5/PA6/PA7", "PC10/PC11/PC12"],
     },
     Board {
         id: "stm32f4discovery",
@@ -67,6 +73,8 @@ pub const BOARDS: &[Board] = &[
         vdda: 3.0,
         can_pins: &["PB8/PB9", "PD0/PD1", "PA11/PA12"],
         serial_pins: &["PA3/PA2", "PD6/PD5", "PD9/PD8"],
+        i2c_pins: &["PB6/PB7", "PB8/PB9", "PA8/PC9"],
+        spi_pins: &["PB13/PB14/PB15", "PA5/PA6/PA7", "PC10/PC11/PC12"],
     },
 ];
 
@@ -103,6 +111,27 @@ fn usart(pair: &str) -> (u8, u32) {
         "PA3/PA2" | "PD6/PD5" => (2, 38),
         _ => (3, 39),
     }
+}
+
+/// I²C controller on an `SCL/SDA` pair (alternate function 4): its number.
+fn i2c_port(pair: &str) -> u8 {
+    if pair == "PA8/PC9" { 3 } else { 1 }
+}
+
+/// SPI controller on `SCK/MISO/MOSI` pins: number and alternate function.
+fn spi_port(pins: &str) -> (u8, u32) {
+    match pins {
+        "PA5/PA6/PA7" => (1, 5),
+        "PB13/PB14/PB15" => (2, 5),
+        _ => (3, 6),
+    }
+}
+
+/// The SPI clock divider (0 for /2 … 7 for /256) for at most `frequency`, and the clock it gives.
+fn spi_divider(port: u8, frequency: f64) -> (u32, f64) {
+    let clock = if port == 1 { 84e6 } else { 42e6 };
+    let br = (0..8).find(|&b| clock / f64::from(2u32 << b) <= frequency * (1.0 + 1e-9)).unwrap_or(8);
+    (br, clock / f64::from(2u32 << br.min(7)))
 }
 
 /// ADC1 channel of a pin.
@@ -186,6 +215,8 @@ pub struct Plan<'a> {
     encoders: Vec<(&'a str, Encoder)>,
     can: Option<CanPlan>,
     serial: Option<SerialPlan>,
+    i2c: Option<I2cPlan>,
+    spi: Option<SpiPlan<'a>>,
     /// Prescaler and period of the timer that starts each step.
     tick: (u32, u32),
 }
@@ -195,6 +226,21 @@ struct SerialPlan {
     tx: (char, u8),
     port: u8,
     irq: u32,
+}
+
+struct I2cPlan {
+    scl: (char, u8),
+    sda: (char, u8),
+    port: u8,
+}
+
+struct SpiPlan<'a> {
+    pins: [(char, u8); 3],
+    port: u8,
+    af: u32,
+    /// Chip select pin, mode and clock divider of each device.
+    devices: Vec<((char, u8), u32, u32)>,
+    use_: BusUse<'a>,
 }
 
 struct CanPlan {
@@ -228,6 +274,9 @@ impl<'a> Plan<'a> {
         };
         let (has_can, n_receive) = check_can(model, ios, &mut errors);
         let has_serial = check_serial(model, ios, &mut errors);
+        let spi_pins = target.spi_pins.as_deref().unwrap_or(board.spi_pins[0]);
+        let spi_number = spi_port(spi_pins).0;
+        let bus = check_bus(model, ios, &|f| spi_divider(spi_number, f).1, &mut errors);
         for io in ios {
             let id = io.id.as_str();
             match &io.kind {
@@ -309,6 +358,38 @@ impl<'a> Plan<'a> {
                 _ => errors.push(format!("serial pins {pair} are not possible on the {}; use {}", board.name, board.serial_pins.join(" or "))),
             }
         }
+        let mut i2c = None;
+        if bus.i2c {
+            let pair = target.i2c_pins.as_deref().unwrap_or(board.i2c_pins[0]);
+            match (board.i2c_pins.contains(&pair), pair.split_once('/')) {
+                (true, Some((scl, sda))) => {
+                    if let (Some(scl), Some(sda)) = (claim(scl, "I²C", &mut errors), claim(sda, "I²C", &mut errors)) {
+                        i2c = Some(I2cPlan { scl, sda, port: i2c_port(pair) });
+                    }
+                }
+                _ => errors.push(format!("I²C pins {pair} are not possible on the {}; use {}", board.name, board.i2c_pins.join(" or "))),
+            }
+        }
+        let mut spi = None;
+        if !bus.spi.is_empty() {
+            if !board.spi_pins.contains(&spi_pins) {
+                errors.push(format!("SPI pins {spi_pins} are not possible on the {}; use {}", board.name, board.spi_pins.join(" or ")));
+            } else {
+                let pins: Vec<Option<(char, u8)>> = spi_pins.split('/').map(|p| claim(p, "SPI", &mut errors)).collect();
+                let (port, af) = spi_port(spi_pins);
+                let mut devices = Vec::new();
+                for d in &bus.spi {
+                    let (br, clock) = spi_divider(port, d.frequency);
+                    if br > 7 {
+                        errors.push(format!("{}: the slowest SPI clock on these pins is {:.0} kHz", d.id, clock / 1e3));
+                    }
+                    devices.extend(claim(d.cs, d.id, &mut errors).map(|cs| (cs, d.mode, br.min(7))));
+                }
+                if let [Some(a), Some(b), Some(c)] = pins[..] {
+                    spi = Some(SpiPlan { pins: [a, b, c], port, af, devices, use_: bus });
+                }
+            }
+        }
         let (mut pwm, mut encoders) = (HashMap::new(), Vec::new());
         if wanted_encoders.iter().all(|e| !e.1.is_empty()) && !assign_encoders(&wanted_encoders, &wanted, &mut encoders, &mut pwm) {
             errors.push(
@@ -323,7 +404,7 @@ impl<'a> Plan<'a> {
                 (1, 1)
             }
         };
-        if errors.is_empty() { Ok(Plan { board, target, ios, pins, pwm, encoders, can, serial, tick }) } else { Err(errors.join("\n")) }
+        if errors.is_empty() { Ok(Plan { board, target, ios, pins, pwm, encoders, can, serial, i2c, spi, tick }) } else { Err(errors.join("\n")) }
     }
 }
 
@@ -423,6 +504,10 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
         add("src/can.h", head.clone() + CAN_H);
         add("src/can.c", head.clone() + &can_c(plan));
     }
+    if plan.i2c.is_some() || plan.spi.is_some() {
+        add("src/bus.h", head.clone() + &BUS_H.replace("@init@", "void bus_init(void);"));
+        add("src/bus.c", head.clone() + &bus_c(plan));
+    }
     if let Some(p) = &plan.serial {
         let init = "void serial_init(void);\nvoid serial_interrupt(void);";
         add("src/serial.h", head.clone() + &SERIAL_H.replace("@init@", init));
@@ -440,7 +525,7 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
 
 fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
     let up = name.to_uppercase();
-    let IoCode { tables, reads, writes, n_receive } = io_code(
+    let IoCode { tables, reads, writes, n_receive, init } = io_code(
         model,
         name,
         plan.ios,
@@ -472,6 +557,9 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
     if plan.target.tuning {
         let _ = writeln!(s, "#include \"tuning.h\"");
     }
+    if plan.i2c.is_some() || plan.spi.is_some() {
+        let _ = writeln!(s, "#include \"bus.h\"");
+    }
     if !tables.is_empty() {
         let _ = writeln!(s, "#include <math.h>\n{tables}");
     }
@@ -499,7 +587,7 @@ int main(void)
 {{
     uint32_t seen = 0;
     board_init();  /* the outputs have their safe values from here */
-    {name}_init();
+{devices}    {name}_init();
     user_init();
     board_start();
     for (;;) {{
@@ -513,7 +601,8 @@ int main(void)
     }}
 }}
 ",
-        dt = c_num(model.dt)
+        dt = c_num(model.dt),
+        devices = if init.is_empty() { "" } else { "    devices_init();\n" }
     );
     s
 }
@@ -595,6 +684,31 @@ fn board_c(model: &Model, plan: &Plan) -> String {
             n => apb1 |= 1 << (15 + n as u32),
         }
     }
+    if let Some(i) = &plan.i2c {
+        for (pin, what) in [(i.scl, "SCL"), (i.sda, "SDA")] {
+            ports |= 1 << port_index(pin.0);
+            // open drain, with the weak pull-up of the pin
+            let _ = writeln!(can, "    GPIO_OTYPER(GPIO({p}u)) |= 1u << {n};\n    pin_mode({p}u, {n}u, 2u, 1u, 4u);  /* I²C {what} */", p = port_index(pin.0), n = pin.1);
+        }
+        apb1 |= 1 << if i.port == 3 { 23 } else { 21 };
+    }
+    if let Some(sp) = &plan.spi {
+        for (pin, what) in sp.pins.iter().zip(["SCK", "MISO", "MOSI"]) {
+            ports |= 1 << port_index(pin.0);
+            let _ = writeln!(can, "    pin_mode({}u, {}u, 2u, {}u, {}u);  /* SPI {what} */", port_index(pin.0), pin.1, (what == "MISO") as u8, sp.af);
+        }
+        for ((cs, _, _), d) in sp.devices.iter().zip(&sp.use_.spi) {
+            ports |= 1 << port_index(cs.0);
+            let _ = writeln!(can, "    board_write_pin({p}u, {n}u, 1);\n    pin_mode({p}u, {n}u, 1u, 0u, 0u);  /* {}: chip select */", d.id, p = port_index(cs.0), n = cs.1);
+        }
+        match sp.port {
+            1 => apb2 |= 1 << 12,
+            n => apb1 |= 1 << (12 + n as u32),
+        }
+    }
+    if plan.i2c.is_some() || plan.spi.is_some() {
+        can.push_str("    bus_init();\n");
+    }
     for timer in timers.iter().map(|t| t.timer).chain(plan.encoders.iter().map(|e| e.1.timer)) {
         match timer {
             n @ 2..=5 => apb1 |= 1 << (n - 2),
@@ -638,6 +752,9 @@ fn board_c(model: &Model, plan: &Plan) -> String {
     }
     if plan.serial.is_some() {
         s.push_str("#include \"serial.h\"\n");
+    }
+    if plan.i2c.is_some() || plan.spi.is_some() {
+        s.push_str("#include \"bus.h\"\n");
     }
     s.push_str(BOARD_C_COMMON);
     if has_adc {
@@ -696,6 +813,44 @@ fn serial_c(plan: &Plan, p: &SerialPlan) -> String {
         .replace("@baud@", &baud.to_string())
 }
 
+fn bus_c(plan: &Plan) -> String {
+    let speed = plan.target.i2c_speed;
+    let i2c = match &plan.i2c {
+        None => I2C_NONE.to_string(),
+        Some(i) => {
+            // 42 MHz on APB1; fast mode with a 1:2 clock
+            let (ccr, trise) = if speed == 400_000 { ((1u32 << 15) | 35, 13) } else { (210, 43) };
+            I2C_C
+                .replace("@i2c@", &format!("0x{:08X}u", if i.port == 3 { 0x4000_5C00u32 } else { 0x4000_5400 }))
+                .replace("@ccr@", &format!("0x{ccr:X}u"))
+                .replace("@trise@", &format!("{trise}u"))
+                .replace("@speed@", &speed.to_string())
+        }
+    };
+    let spi = match &plan.spi {
+        None => SPI_NONE.to_string(),
+        Some(sp) => {
+            let base = match sp.port {
+                1 => 0x4001_3000u32,
+                2 => 0x4000_3800,
+                _ => 0x4000_3C00,
+            };
+            let table: String = sp
+                .devices
+                .iter()
+                .zip(&sp.use_.spi)
+                .map(|((cs, mode, br), d)| {
+                    // master, chip select by software
+                    let cr1 = mode | 1 << 2 | br << 3 | 1 << 8 | 1 << 9;
+                    format!("    {{ {}u, {}u, 0x{cr1:04X}u }},  /* {}: mode {mode}, {:.0} kHz */\n", port_index(cs.0), cs.1, d.id, spi_divider(sp.port, d.frequency).1 / 1e3)
+                })
+                .collect();
+            SPI_C.replace("@spi@", &format!("0x{base:08X}u")).replace("@devices@", &table)
+        }
+    };
+    format!("{BUS_C_HEAD}{i2c}{spi}\nvoid bus_init(void)\n{{\n{}{}}}\n", if plan.i2c.is_some() { "    i2c_init();\n" } else { "" }, if plan.spi.is_some() { "    spi_init();\n" } else { "" })
+}
+
 fn startup_c(plan: &Plan) -> String {
     let can = plan.can.is_some();
     let serial = plan.serial.as_ref().map(|p| format!("    [16 + {}] = serial_interrupt,\n", p.irq));
@@ -740,6 +895,9 @@ fn cmake(name: &str, plan: &Plan) -> String {
     if plan.target.tuning {
         drivers.push_str(" src/tuning.c");
     }
+    if plan.i2c.is_some() || plan.spi.is_some() {
+        drivers.push_str(" src/bus.c");
+    }
     let single = if plan.target.precision == Precision::Single {
         format!(
             "# signals are 32-bit floats, which this chip computes in hardware
@@ -774,9 +932,24 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
             BlockKind::SerialTransmit { signals, .. } => ("serial", format!("sends {}", line_of(signals))),
             BlockKind::CanReceive { message, .. } => ("CAN", format!("receives message 0x{message:X}")),
             BlockKind::CanTransmit { message, .. } => ("CAN", format!("sends message 0x{message:X}")),
+            BlockKind::I2cRead { address, .. } => ("I²C", format!("reads device 0x{address:02X}")),
+            BlockKind::I2cWrite { address, .. } => ("I²C", format!("writes device 0x{address:02X}")),
+            BlockKind::SpiRead { cs, .. } => (cs.as_str(), "SPI device (chip select), read".to_string()),
+            BlockKind::SpiWrite { cs, .. } => (cs.as_str(), "SPI device (chip select), written".to_string()),
             _ => continue,
         };
         let _ = writeln!(s, "| {} | {pin} | {what} |", io.id);
+    }
+    if let Some(i) = &plan.i2c {
+        let _ = writeln!(
+            s,
+            "\nI²C runs at {} bit/s with SCL on P{}{} and SDA on P{}{} (I2C{}). The pins pull up only weakly: put a 4.7 kΩ\nresistor from each to 3.3 V, unless the device's board has them. A device that does not answer makes its\nblock's `new` output 0 and counts in `bus_errors`; the other blocks go on.",
+            plan.target.i2c_speed, i.scl.0, i.scl.1, i.sda.0, i.sda.1, i.port
+        );
+    }
+    if let Some(sp) = &plan.spi {
+        let [k, mi, mo] = sp.pins;
+        let _ = writeln!(s, "\nSPI (SPI{}) has SCK on P{}{}, MISO on P{}{} and MOSI on P{}{}; each device has its own chip select pin.", sp.port, k.0, k.1, mi.0, mi.1, mo.0, mo.1);
     }
     if let Some(c) = &plan.can {
         let _ = writeln!(
@@ -840,6 +1013,7 @@ const REGISTERS_H: &str = r#"/* The registers of the STM32F405/407/446 that this
 
 #define GPIO(port)      (0x40020000u + 0x400u * (port))
 #define GPIO_MODER(g)   REG((g) + 0x00u)
+#define GPIO_OTYPER(g)  REG((g) + 0x04u)
 #define GPIO_OSPEEDR(g) REG((g) + 0x08u)
 #define GPIO_PUPDR(g)   REG((g) + 0x0Cu)
 #define GPIO_IDR(g)     REG((g) + 0x10u)
@@ -919,6 +1093,18 @@ const REGISTERS_H: &str = r#"/* The registers of the STM32F405/407/446 that this
 #define CAN_FFA1R       REG(0x40006614u)
 #define CAN_FA1R        REG(0x4000661Cu)
 #define CAN_FR(bank, n) REG(0x40006640u + 8u * (bank) + 4u * (n))
+
+#define I2C_CR1(i)      REG((i) + 0x00u)
+#define I2C_CR2(i)      REG((i) + 0x04u)
+#define I2C_DR(i)       REG((i) + 0x10u)
+#define I2C_SR1(i)      REG((i) + 0x14u)
+#define I2C_SR2(i)      REG((i) + 0x18u)
+#define I2C_CCR(i)      REG((i) + 0x1Cu)
+#define I2C_TRISE(i)    REG((i) + 0x20u)
+
+#define SPI_CR1(s)      REG((s) + 0x00u)
+#define SPI_SR(s)       REG((s) + 0x08u)
+#define SPI_DR(s)       REG((s) + 0x0Cu)
 
 #define IWDG_KR         REG(0x40003000u)
 #define IWDG_PR         REG(0x40003004u)
@@ -1481,4 +1667,188 @@ show up as a USB drive you can copy the `.bin` file onto it.
 If steps stop (a crash, or steps that take too long), the watchdog restarts the board; the outputs
 have their safe values from the start. `steps` and `overruns` can be watched in a debugger:
 `overruns` counts the steps that took longer than the sample time.
+"#;
+
+const BUS_C_HEAD: &str = r#"#include "bus.h"
+#include "board.h"
+
+#define WAIT 20000u  /* polls of a flag, well over a byte at 100 kHz */
+
+volatile uint32_t bus_errors;
+"#;
+
+const I2C_NONE: &str = r#"
+int i2c_transfer(uint8_t address, const uint8_t *out, unsigned n_out, uint8_t *in, unsigned n_in)
+{
+    (void)address; (void)out; (void)n_out; (void)in; (void)n_in;
+    return -1;
+}
+"#;
+
+const SPI_NONE: &str = r#"
+int spi_transfer(unsigned k, const uint8_t *out, uint8_t *in, unsigned n)
+{
+    (void)k; (void)out; (void)in; (void)n;
+    return -1;
+}
+"#;
+
+/* The I²C controller of the F4 (not the newer one of the F7 and later), polled. Steps of a read
+ * that the reference manual says must not be interrupted run with interrupts locked. */
+const I2C_C: &str = r#"
+#define I2C @i2c@
+#define SB    (1u << 0)
+#define ADDR  (1u << 1)
+#define BTF   (1u << 2)
+#define RXNE  (1u << 6)
+#define TXE   (1u << 7)
+#define FAULT (7u << 8)  /* bus error, lost arbitration, no answer */
+#define START (1u << 8)
+#define STOP  (1u << 9)
+#define ACK   (1u << 10)
+#define POS   (1u << 11)
+
+static void i2c_init(void)  /* @speed@ bit/s */
+{
+    I2C_CR1(I2C) = 1u << 15;  /* reset */
+    I2C_CR1(I2C) = 0u;
+    I2C_CR2(I2C) = 42u;       /* MHz */
+    I2C_CCR(I2C) = @ccr@;
+    I2C_TRISE(I2C) = @trise@;
+    I2C_CR1(I2C) = 1u;
+}
+
+/* 0 once one of the flags is set; -1 on a fault or after too long. */
+static int i2c_wait(uint32_t flags)
+{
+    uint32_t n;
+    for (n = 0; n < WAIT; ++n) {
+        const uint32_t sr = I2C_SR1(I2C);
+        if (sr & FAULT) return -1;
+        if (sr & flags) return 0;
+    }
+    return -1;
+}
+
+static int i2c_start(uint8_t address_byte)
+{
+    I2C_CR1(I2C) |= START;
+    if (i2c_wait(SB) != 0) return -1;
+    I2C_DR(I2C) = address_byte;
+    return i2c_wait(ADDR);
+}
+
+static int i2c_read(uint8_t address, uint8_t *in, unsigned n)
+{
+    uint32_t lock;
+    unsigned k;
+    if (n == 2u) I2C_CR1(I2C) |= ACK | POS;
+    else I2C_CR1(I2C) = (I2C_CR1(I2C) & ~POS) | ACK;
+    if (i2c_start((uint8_t)(address << 1 | 1u)) != 0) return -1;
+    if (n == 1u) {
+        I2C_CR1(I2C) &= ~ACK;
+        lock = irq_lock();
+        (void)I2C_SR2(I2C);
+        I2C_CR1(I2C) |= STOP;
+        irq_unlock(lock);
+        if (i2c_wait(RXNE) != 0) return -1;
+        in[0] = (uint8_t)I2C_DR(I2C);
+        return 0;
+    }
+    if (n == 2u) {
+        lock = irq_lock();
+        (void)I2C_SR2(I2C);
+        I2C_CR1(I2C) &= ~ACK;
+        irq_unlock(lock);
+        if (i2c_wait(BTF) != 0) return -1;
+        lock = irq_lock();
+        I2C_CR1(I2C) |= STOP;
+        in[0] = (uint8_t)I2C_DR(I2C);
+        irq_unlock(lock);
+        in[1] = (uint8_t)I2C_DR(I2C);
+        I2C_CR1(I2C) &= ~POS;
+        return 0;
+    }
+    (void)I2C_SR2(I2C);
+    for (k = 0; k + 3u < n; ++k) {
+        if (i2c_wait(RXNE) != 0) return -1;
+        in[k] = (uint8_t)I2C_DR(I2C);
+    }
+    /* the last three: byte n-3 in the register, n-2 in the shift register */
+    if (i2c_wait(BTF) != 0) return -1;
+    I2C_CR1(I2C) &= ~ACK;
+    lock = irq_lock();
+    in[n - 3u] = (uint8_t)I2C_DR(I2C);
+    I2C_CR1(I2C) |= STOP;
+    in[n - 2u] = (uint8_t)I2C_DR(I2C);
+    irq_unlock(lock);
+    if (i2c_wait(RXNE) != 0) return -1;
+    in[n - 1u] = (uint8_t)I2C_DR(I2C);
+    return 0;
+}
+
+int i2c_transfer(uint8_t address, const uint8_t *out, unsigned n_out, uint8_t *in, unsigned n_in)
+{
+    unsigned k;
+    uint32_t n;
+    if (I2C_SR2(I2C) & 2u) i2c_init();  /* still busy from an earlier fault */
+    if (n_out > 0u || n_in == 0u) {
+        if (i2c_start((uint8_t)(address << 1)) != 0) goto fail;
+        (void)I2C_SR2(I2C);
+        for (k = 0; k < n_out; ++k) {
+            if (i2c_wait(TXE) != 0) goto fail;
+            I2C_DR(I2C) = out[k];
+        }
+        if (n_out > 0u && i2c_wait(BTF) != 0) goto fail;
+    }
+    if (n_in > 0u) {
+        if (i2c_read(address, in, n_in) != 0) goto fail;
+    } else {
+        I2C_CR1(I2C) |= STOP;
+    }
+    for (n = 0; n < WAIT && (I2C_CR1(I2C) & STOP); ++n) { }
+    return 0;
+fail:
+    I2C_CR1(I2C) |= STOP;
+    I2C_SR1(I2C) = 0u;  /* clears the faults */
+    ++bus_errors;
+    return -1;
+}
+"#;
+
+const SPI_C: &str = r#"
+#define SPI @spi@
+
+/* Chip select pin and settings of each device. */
+static const struct { uint8_t port, pin; uint16_t cr1; } devices[] = {
+@devices@};
+
+static void spi_init(void)
+{
+    SPI_CR1(SPI) = devices[0].cr1;
+}
+
+int spi_transfer(unsigned k, const uint8_t *out, uint8_t *in, unsigned n)
+{
+    unsigned i;
+    uint32_t w;
+    int ok = 0;
+    SPI_CR1(SPI) = devices[k].cr1;
+    SPI_CR1(SPI) = devices[k].cr1 | (1u << 6);
+    board_write_pin(devices[k].port, devices[k].pin, 0);
+    (void)SPI_DR(SPI);  /* an old byte */
+    for (i = 0; i < n && ok == 0; ++i) {
+        for (w = 0; w < WAIT && !(SPI_SR(SPI) & 2u); ++w) { }
+        SPI_DR(SPI) = out ? out[i] : 0u;
+        for (w = 0; w < WAIT && !(SPI_SR(SPI) & 1u); ++w) { }
+        if (w == WAIT) ok = -1;
+        else if (in) in[i] = (uint8_t)SPI_DR(SPI);
+        else (void)SPI_DR(SPI);
+    }
+    for (w = 0; w < WAIT && (SPI_SR(SPI) & 0x80u); ++w) { }
+    board_write_pin(devices[k].port, devices[k].pin, 1);
+    SPI_CR1(SPI) = devices[k].cr1;
+    if (ok != 0) ++bus_errors;
+    return ok;
+}
 "#;

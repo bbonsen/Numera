@@ -152,6 +152,7 @@ static struct { uint32_t a; volatile uint32_t v; } regs[512];
 static int n_regs;
 static uint32_t last, adc_value = 2048u;
 static int busy;
+static void bus_settle(uint32_t a);
 static volatile uint32_t *raw(uint32_t a)
 {
     int i;
@@ -164,6 +165,7 @@ static void settle(void)
 {
     uint32_t a = last;
     last = 0;
+    bus_settle(a);
     if (a >= 0x40020000u && a < 0x40022000u && (a & 0x3FFu) == 0x18u) {  /* BSRR */
         volatile uint32_t *odr = raw(a - 4u), *bsrr = raw(a);
         *odr = (*odr & ~(*bsrr >> 16)) | (*bsrr & 0xFFFFu);
@@ -174,11 +176,64 @@ static void settle(void)
         *raw(a) &= ~1u;
     }
 }
+/* A device on I2C1 at address 0x48 with 16-bit registers, and SPI2 that answers spi_reply. */
+static int i2c_phase, i2c_count, i2c_reading;
+static unsigned i2c_device = 0x48u, i2c_pointer;
+static uint16_t i2c_regs[4] = { 16000u, 0u, 0x1234u, 0xABCDu };
+static const uint8_t spi_reply[] = { 0x00u, 0x02u, 0x9Au };
+static unsigned spi_at;
+static uint8_t i2c_byte(void)
+{
+    const unsigned k = (unsigned)i2c_count++;
+    const uint16_t r = i2c_regs[(i2c_pointer + k / 2u) & 3u];
+    return (uint8_t)(k & 1u ? r : r >> 8);
+}
+static void bus_settle(uint32_t a)
+{
+    volatile uint32_t *sr1 = raw(0x40005414u);
+    if (a == 0x40005400u) {                                             /* CR1 */
+        uint32_t v = *raw(a);
+        if (v & (1u << 8)) { *raw(a) &= ~(1u << 8); *sr1 |= 1u; if (i2c_phase) printf(" | "); i2c_phase = 1; i2c_reading = 0; }
+        if (v & (1u << 9)) { *raw(a) &= ~(1u << 9); if (i2c_phase) printf("\n"); i2c_phase = 0; *sr1 &= ~0x84u; }
+    }
+    if (a == 0x40005410u && i2c_phase == 1) {                           /* address */
+        const uint32_t b = *raw(a);
+        *sr1 &= ~1u;
+        printf("i2c %02X %c", (unsigned)(b >> 1), b & 1u ? 'r' : 'w');
+        if ((b >> 1) != i2c_device) { *sr1 |= 1u << 10; printf(" no answer"); i2c_phase = 4; return; }
+        *sr1 |= 2u;
+        i2c_reading = (int)(b & 1u);
+        i2c_phase = i2c_reading ? 3 : 2;
+        i2c_count = 0;
+    } else if (a == 0x40005410u && i2c_phase == 2) {                    /* a byte to the device */
+        const uint8_t b = (uint8_t)*raw(a);
+        printf(" %02X", b);
+        if (i2c_count == 0) i2c_pointer = b;
+        else if (i2c_count & 1) i2c_regs[(i2c_pointer + (unsigned)(i2c_count - 1) / 2u) & 3u] = (uint16_t)(b << 8);
+        else i2c_regs[(i2c_pointer + (unsigned)(i2c_count - 1) / 2u) & 3u] |= b;
+        ++i2c_count;
+        *sr1 |= 0x84u;
+    } else if (a == 0x40005410u && i2c_reading) {                       /* the byte was read: the next one */
+        *raw(a) = i2c_byte();
+    }
+    if (a >= 0x40020000u && a < 0x40022000u && (a & 0x3FFu) == 0x18u && (*raw(a) & 0xFFFFu)) spi_at = 0;  /* a chip select goes high */
+    if (a == 0x4000380Cu && *raw(a) <= 0xFFu) {                          /* SPI2 DR, written */
+        printf("spi %02X cs %u\n", (unsigned)*raw(a), (unsigned)((*raw(0x40020414u) >> 12 & 1u) | (*raw(0x40020814u) & 1u)));
+        *raw(a) = 0x100u | spi_reply[spi_at++ % 3u];
+    }
+}
 volatile uint32_t *fake_reg(uint32_t a)
 {
     if (!busy) {
         busy = 1;
         settle();
+        if (a == 0x40005418u && (*raw(0x40005414u) & 2u)) {             /* SR2 clears ADDR */
+            *raw(0x40005414u) &= ~2u;
+            if (i2c_phase == 2) *raw(0x40005414u) |= 0x80u;
+            if (i2c_phase == 3) { *raw(0x40005410u) = i2c_byte(); *raw(0x40005414u) |= 0x44u; }
+        }
+        if (a == 0x40003808u) *raw(a) = 3u;                             /* SPI ready */
+        if (a == 0x4000380Cu && *raw(a) == 0u) *raw(a) = 0x100u;         /* nothing written yet */
         if (a == 0x40023800u) *raw(a) |= (1u << 17) | (1u << 25);               /* clocks ready */
         if (a == 0x40023808u) *raw(a) = (*raw(a) & ~0xCu) | ((*raw(a) & 3u) << 2);
         if (a == 0x40006404u) *raw(a) = 1u;                                     /* CAN configurable */
@@ -209,7 +264,7 @@ fn on_fake_chip(model: &Model, tag: &str, body: &str) -> Option<String> {
     run(&mut cmd);
     let mut cmd = Command::new(cc);
     cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-include"]).arg(d.join("fake.h")).arg("-I").arg(d.join("src"));
-    for f in ["board.c", "can.c", "serial.c", "tuning.c", "user.c", &format!("{name}.c")] {
+    for f in ["board.c", "can.c", "serial.c", "tuning.c", "bus.c", "user.c", &format!("{name}.c")] {
         if d.join("src").join(f).exists() {
             cmd.arg(d.join("src").join(f));
         }
@@ -320,6 +375,80 @@ fn servo_counts_its_encoder_and_talks_serial() {
     assert_eq!(lines[6], "0,0");
     assert_eq!(lines[7], "-0.1533981,1", "{out}");
     assert_eq!(lines.len(), 8);
+}
+
+#[test]
+fn converters_talk_i2c_and_spi() {
+    let body = r#"
+    extern volatile uint32_t bus_errors;
+    void devices_init(void);
+    board_init(); devices_init(); converters_init(); board_start();
+    printf("ccr %X trise %u mode %08X\n", (unsigned)get(0x4000541Cu), (unsigned)get(0x40005420u), (unsigned)get(0x40020400u));
+    step(1);
+    printf("in %.4f out %g errors %u\n", (double)converters_U.adc__volts, (double)converters_Y.dac__volts, (unsigned)bus_errors);
+    i2c_device = 0x49u;                                                  /* the converter is gone */
+    step(49); printf("fault %u\n", (unsigned)(get(0x40020014u) >> 5 & 1u));
+    step(1);  printf("fault %u errors %u in %.4f\n", (unsigned)(get(0x40020014u) >> 5 & 1u), (unsigned)bus_errors, (double)converters_U.adc__volts);
+    i2c_device = 0x48u;
+    step(1);  printf("fault %u\n", (unsigned)(get(0x40020014u) >> 5 & 1u));"#;
+    let Some(out) = on_fake_chip(&example("converters"), "converters", body) else { return };
+    let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with("i2c 48 w no answer")).collect();
+    // 400 kbit/s from 42 MHz; PB8, PB9 alternate, PB12 output, PB13-15 alternate
+    assert_eq!(lines[0], "i2c 48 w 01 42 E3", "{out}");
+    assert_eq!(lines[1], "ccr 8023 trise 13 mode A90A0000");
+    assert_eq!(lines[2], "i2c 48 w 00 | i2c 48 r");
+    // 1.0 V on the 12-bit converter: 1241 = 0x4D9 behind the bits 0011
+    assert_eq!(&lines[3..5], ["spi 34 cs 0", "spi D9 cs 0"]);
+    assert_eq!(lines[5], "in 2.0000 out 1 errors 0");
+    assert_eq!(lines.iter().filter(|l| l.starts_with("fault")).copied().collect::<Vec<_>>(), ["fault 0", "fault 1 errors 50 in 2.0000", "fault 0"]);
+}
+
+#[test]
+fn i2c_reads_of_every_length_and_an_spi_read() {
+    let read = |id: &str, n: u32, len: u32| format!(
+        r#"{{"id":"{id}","type":"i2c_read","address":72,"register":2,"bytes":{n},"signals":[{{"name":"x","start":7,"length":{len},"order":"big"}}]}},{{"id":"o{id}","type":"outport"}}"#
+    );
+    let model = format!(
+        r#"{{"name":"m","dt":0.005,"t_end":1,"target":{{"board":"nucleo_f446re","i2c_speed":100000}},"blocks":[{},{},{},{},
+        {{"id":"s","type":"spi_read","cs":"PC0","mode":3,"frequency":2000000,"command":[1,128,0],"signals":[{{"name":"v","start":9,"length":10,"order":"big"}}]}},{{"id":"os","type":"outport"}}],
+        "connections":[["r1","or1"],["r2","or2"],["r3","or3"],["r4","or4"],["s","os"]]}}"#,
+        read("r1", 1, 8), read("r2", 2, 16), read("r3", 3, 24), read("r4", 4, 32)
+    );
+    let body = r#"
+    board_init(); m_init(); board_start();
+    step(1);
+    printf("%.0f %.0f %.0f %.0f %.0f\n", (double)m_U.r1__x, (double)m_U.r2__x, (double)m_U.r3__x, (double)m_U.r4__x, (double)m_U.s__v);
+    printf("ccr %u cr1 %04X\n", (unsigned)get(0x4000541Cu), (unsigned)get(0x40003800u));"#;
+    let Some(out) = on_fake_chip(&parse_model(&model).unwrap(), "i2c_lengths", body) else { return };
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.iter().filter(|l| *l == &"i2c 48 w 02 | i2c 48 r").count(), 4, "{out}");
+    assert_eq!(lines.iter().filter(|l| l.starts_with("spi")).copied().collect::<Vec<_>>(), ["spi 01 cs 0", "spi 80 cs 0", "spi 00 cs 0"]);
+    assert_eq!(lines[lines.len() - 2], format!("18 4660 {} {} 666", 0x1234AB, 0x1234ABCDu32));
+    // 100 kbit/s; SPI2 at 42 MHz / 32 = 1.3 MHz, mode 3, master, software chip select
+    assert_eq!(lines[lines.len() - 1], "ccr 210 cr1 0327");
+}
+
+#[test]
+fn bus_blocks_are_checked() {
+    let check = |board: &str, blocks: &str, conn: &str, want: &str| {
+        let e = on_board(board, blocks, conn).err().unwrap_or_default();
+        assert!(e.contains(want), "{blocks}: {e}");
+    };
+    let adc = r#"{"id":"a","type":"i2c_read","address":72,"register":0,"signals":[{"name":"v","start":7,"length":16,"order":"big"}]},{"id":"o","type":"outport"}"#;
+    check("nucleo_f446re", &adc.replace("72", "200"), r#"["a","o"]"#, "an I²C address is 0x08 to 0x77");
+    check(
+        "nucleo_f446re",
+        &format!(r#"{adc},{{"id":"t","type":"can_transmit","message":1,"signals":[{{"name":"x","start":0,"length":8}}]}}"#),
+        r#"["a","o"],["c","t"]"#,
+        "pin PB8 is used by both CAN and I²C",
+    );
+    check("nucleo_f446re", &adc.replace(r#""register":0"#, r#""register":0,"bytes":32"#), r#"["a","o"]"#, "transfers take about");
+    let dac = |cs: &str| format!(r#"{{"id":"d","type":"spi_write","cs":"{cs}","command":[48,0],"signals":[{{"name":"v","start":3,"length":12,"order":"big"}}]}}"#);
+    check("nucleo_f446re", &dac("PB13"), r#"["c","d"]"#, "pin PB13 is used by both SPI and d");
+    check("raspberry_pi_4", &dac("GPIO17"), r#"["c","d"]"#, "the chip select is GPIO8 (CE0) or GPIO7 (CE1)");
+    check("nucleo_f446re", &dac("PC0").replace("[48,0]", "[48,0,0,0]").replace(r#""cs""#, r#""bytes":2,"cs""#), r#"["c","d"]"#, "longer than the 2 byte(s)");
+    check("nucleo_f446re", &dac("PC0").replace(r#""cs""#, r#""frequency":100000,"cs""#), r#"["c","d"]"#, "the slowest SPI clock");
+    assert!(on_board("raspberry_pi_4", &dac("GPIO8"), r#"["c","d"]"#).is_ok());
 }
 
 /// A lamp whose brightness can be tuned; everything else in the model is fixed.
@@ -595,7 +724,7 @@ fn arm_build(dir: &Path, name: &str) {
 
 #[test]
 fn projects_build_for_the_boards() {
-    let mut models = vec![("blink", example("blink")), ("motor", example("motor_drive")), ("servo", example("servo"))];
+    let mut models = vec![("blink", example("blink")), ("motor", example("motor_drive")), ("servo", example("servo")), ("converters", example("converters"))];
     let mut single = example("motor_drive");
     single.target.as_mut().unwrap().precision = numera_sim::model::Precision::Single;
     models.push(("single", single));
@@ -684,13 +813,65 @@ fn on_fake_pi(model: &str, tag: &str, user: &str) -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         cmd.arg("-I").arg(fakes.join("macos")); // stand-ins for the Linux headers
     }
-    for f in ["main.c", "board.c", "can.c", "serial.c", "tuning.c", "user.c", "pi.c"] {
+    for f in ["main.c", "board.c", "can.c", "serial.c", "tuning.c", "bus.c", "user.c", "pi.c"] {
         if d.join("src").join(f).exists() {
             cmd.arg(d.join("src").join(f));
         }
     }
     run(cmd.arg(fakes.join("fake.c")).arg("-o").arg(d.join("pi")).arg("-lm"));
     Some(d)
+}
+
+const PI_BUS: &str = r#"{"name":"pi","dt":0.002,"t_end":1,"target":{"board":"raspberry_pi_4","i2c_speed":100000},"blocks":[
+    {"id":"adc","type":"i2c_read","address":72,"register":0,"setup":[[1,66,227]],"status":true,"timeout":0.004,
+     "signals":[{"name":"volts","start":7,"length":16,"order":"big","signed":true,"scale":0.000125}]},
+    {"id":"dac","type":"spi_write","cs":"GPIO8","frequency":1000000,"command":[48,0],"signals":[{"name":"volts","start":3,"length":12,"order":"big","scale":0.0008056640625}]},
+    {"id":"mcp","type":"spi_read","cs":"GPIO7","mode":3,"frequency":500000,"command":[1,128,0],"signals":[{"name":"v","start":9,"length":10,"order":"big"}]},
+    {"id":"half","type":"gain","k":0.5},{"id":"late","type":"digital_out","pin":"GPIO27"},{"id":"o","type":"outport"}],
+    "connections":[["adc:1","half"],["half","dac"],["adc:3","late"],["mcp","o"]]}"#;
+
+#[cfg(unix)]
+#[test]
+fn the_pi_talks_i2c_and_spi() {
+    let user = r#"#include "user.h"
+#include <signal.h>
+#include <stdio.h>
+extern unsigned fake_i2c_device;
+extern int fake_pin[64];
+void user_init(void) { }
+void user_before_step(void) { }
+void user_after_step(void) { printf("in %.4f %.0f late %d\n", (double)pi_U.adc__volts, (double)pi_U.mcp__v, fake_pin[27]); }
+void user_idle(void)
+{
+    if (steps == 1u) fake_i2c_device = 0x49u;
+    if (steps == 4u) raise(SIGTERM);
+}
+"#;
+    let Some(d) = on_fake_pi(PI_BUS, "pi_bus", user) else { return };
+    let out = run(&mut Command::new(d.join("pi")));
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        &lines[..5],
+        [
+            "/dev/spidev0.0 mode 0",
+            "/dev/spidev0.0 speed 1000000",
+            "/dev/spidev0.1 mode 3",
+            "/dev/spidev0.1 speed 500000",
+            "i2c 48 w 01 42 E3",
+        ],
+        "{out}"
+    );
+    assert_eq!(lines[5], "i2c 48 w 00 48 r2");
+    assert_eq!(lines[6], "/dev/spidev0.1 500000 Hz: 01 80 00");
+    assert_eq!(lines[7], "in 2.0000 666 late 0");
+    assert_eq!(lines[8], "/dev/spidev0.0 1000000 Hz: 34 D9");
+    // the converter is gone after step 1: the old value stays; after 4 ms (2 steps) the block says so,
+    // and the pin follows when the outputs are written, after this test prints
+    let ins: Vec<&str> = lines.iter().filter(|l| l.starts_with("in ")).copied().collect();
+    assert_eq!(ins, ["in 2.0000 666 late 0", "in 2.0000 666 late 0", "in 2.0000 666 late 0", "in 2.0000 666 late 1"], "{out}");
+    let readme = std::fs::read_to_string(d.join("README.md")).unwrap();
+    assert!(readme.contains("dtparam=i2c_arm_baudrate=100000") && readme.contains("dtparam=spi=on"), "{readme}");
+    std::fs::remove_dir_all(d).unwrap();
 }
 
 const PI_SERIAL: &str = r#"{"name":"pi","dt":0.002,"t_end":1,"target":{"board":"raspberry_pi_4"},"blocks":[
@@ -802,7 +983,7 @@ fn the_pi_project_builds_on_linux() {
         {"id":"c","type":"constant","value":1},
         {"id":"a","type":"can_transmit","message":1,"signals":[{"name":"x","start":0,"length":8}]}],"connections":[["c","a"]]}"#;
     let tuning = serde_json::to_string(&tuned("raspberry_pi_4", "GPIO18")).unwrap();
-    for (tag, m) in [("pi_all", PI), ("pi_send", only_send), ("pi_serial", PI_SERIAL), ("pi_tuning", &tuning)] {
+    for (tag, m) in [("pi_all", PI), ("pi_send", only_send), ("pi_serial", PI_SERIAL), ("pi_tuning", &tuning), ("pi_bus", PI_BUS)] {
         let d = temp(tag);
         generate(&parse_model(m).unwrap()).unwrap().write_to(&d).unwrap();
         run(Command::new("cmake").arg("-S").arg(&d).arg("-B").arg(d.join("build")).arg("-DCMAKE_C_FLAGS=-Werror"));

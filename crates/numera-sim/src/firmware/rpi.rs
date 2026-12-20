@@ -1,7 +1,7 @@
 //! Raspberry Pi: a Linux program with a real-time loop. It talks to the kernel's own
 //! interfaces (GPIO character device, PWM in sysfs, SocketCAN), so it needs no libraries.
 
-use super::{check_can, check_serial, io_code, line_of, message_bytes, Access, BoardInfo, Io, IoCode, SERIAL_H, USER_C, USER_H};
+use super::{check_bus, check_can, check_serial, io_code, line_of, message_bytes, Access, BoardInfo, Io, IoCode, BusUse, BUS_H, SERIAL_H, USER_C, USER_H};
 use crate::codegen::c_num;
 use crate::model::{BlockKind, Model, Pull, Target};
 use std::collections::HashMap;
@@ -35,7 +35,7 @@ pub fn info() -> BoardInfo {
             (format!("GPIO{n}"), can, label(n))
         })
         .collect();
-    BoardInfo { id: ID, name: NAME, chip: "Linux", pins, can_pins: &[], serial_pins: &[], single: false }
+    BoardInfo { id: ID, name: NAME, chip: "Linux", pins, can_pins: &[], serial_pins: &[], i2c_pins: &[], spi_pins: &[], single: false }
 }
 
 pub struct Plan<'a> {
@@ -48,6 +48,7 @@ pub struct Plan<'a> {
     index: HashMap<&'a str, usize>,
     has_can: bool,
     has_serial: bool,
+    bus: BusUse<'a>,
 }
 
 impl<'a> Plan<'a> {
@@ -59,10 +60,32 @@ impl<'a> Plan<'a> {
         }
         let (has_can, _) = check_can(model, ios, &mut errors);
         let has_serial = check_serial(model, ios, &mut errors);
+        let bus = check_bus(model, ios, &|f| f, &mut errors);
         let (mut pins, mut pins_b, mut index) = (HashMap::new(), HashMap::new(), HashMap::new());
         let mut used: HashMap<u8, &str> = HashMap::new();
         if has_serial {
             used.extend([(14, "the serial port"), (15, "the serial port")]);
+        }
+        if bus.i2c {
+            used.extend([(2, "I²C"), (3, "I²C")]);
+        }
+        if !bus.spi.is_empty() {
+            used.extend([(9, "SPI"), (10, "SPI"), (11, "SPI")]);
+        }
+        for d in &bus.spi {
+            match d.cs {
+                "GPIO8" if has_can => errors.push(format!("{}: the CAN add-on board uses SPI chip select GPIO8 (CE0); use GPIO7", d.id)),
+                "GPIO8" | "GPIO7" => {
+                    let n = if d.cs == "GPIO8" { 8 } else { 7 };
+                    if let Some(other) = used.insert(n, d.id) {
+                        errors.push(format!("pin {} is used by both {other} and {}", d.cs, d.id));
+                    }
+                }
+                _ => errors.push(format!("{}: on the {NAME} the chip select is GPIO8 (CE0) or GPIO7 (CE1)", d.id)),
+            }
+            if d.frequency > 32e6 {
+                errors.push(format!("{}: the SPI clock on the {NAME} is at most 32 MHz", d.id));
+            }
         }
         let mut channels: HashMap<u8, &str> = HashMap::new();
         let mut counts = [0usize; 4];
@@ -116,7 +139,7 @@ impl<'a> Plan<'a> {
             index.insert(id, counts[kind]);
             counts[kind] += 1;
         }
-        if errors.is_empty() { Ok(Plan { target, ios, pins, pins_b, index, has_can, has_serial }) } else { Err(errors.join("\n")) }
+        if errors.is_empty() { Ok(Plan { target, ios, pins, pins_b, index, has_can, has_serial, bus }) } else { Err(errors.join("\n")) }
     }
 }
 
@@ -135,9 +158,15 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
         add("src/serial.h", head.clone() + &SERIAL_H.replace("@init@", init));
         add("src/serial.c", head.clone() + &SERIAL_C.replace("@baud@", &plan.target.serial_baud.to_string()));
     }
+    let has_bus = plan.bus.i2c || !plan.bus.spi.is_empty();
+    if has_bus {
+        let init = "/* Returns 0, or -1 after printing what is wrong. */\nint bus_init(void);";
+        add("src/bus.h", head.clone() + &BUS_H.replace("@init@", init));
+        add("src/bus.c", head.clone() + &bus_c(plan));
+    }
     add("src/user.h", head.clone() + &USER_H.replace("@name@", name));
     add("src/user.c", USER_C.to_string());
-    add("CMakeLists.txt", CMAKE.replace("@name@", name).replace("@can@", &(when(plan.has_can, " src/can.c").to_string() + when(plan.has_serial, " src/serial.c") + when(plan.target.tuning, " src/tuning.c"))));
+    add("CMakeLists.txt", CMAKE.replace("@name@", name).replace("@can@", &(when(plan.has_can, " src/can.c").to_string() + when(plan.has_serial, " src/serial.c") + when(plan.target.tuning, " src/tuning.c") + when(has_bus, " src/bus.c"))));
     add("aarch64-linux-gnu.cmake", TOOLCHAIN_CMAKE.to_string());
     let up = if plan.has_can {
         let loopback = if plan.target.can_loopback { " loopback on" } else { "" };
@@ -155,7 +184,7 @@ fn when(condition: bool, text: &'static str) -> &'static str {
 }
 
 fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
-    let IoCode { tables, reads, writes, n_receive } = io_code(
+    let IoCode { tables, reads, writes, n_receive, init } = io_code(
         model,
         name,
         plan.ios,
@@ -168,13 +197,14 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
         },
     );
     let (can, serial, tuning) = (plan.has_can, plan.has_serial, plan.target.tuning);
+    let bus = plan.bus.i2c || !plan.bus.spi.is_empty();
     let encoders = !plan.pins_b.is_empty();
     let both = |a: &'static str, b: &'static str| when(can, a).to_string() + when(serial, b);
     MAIN_C
         .replace("@NAME@", &name.to_uppercase())
         .replace("@period@", &format!("{}L", (model.dt * 1e9).round() as i64))
         .replace("@dt@", &c_num(model.dt))
-        .replace("@include@", &(both("#include \"can.h\"\n", "#include \"serial.h\"\n") + when(tuning, "#include \"tuning.h\"\n")))
+        .replace("@include@", &(both("#include \"can.h\"\n", "#include \"serial.h\"\n") + when(tuning, "#include \"tuning.h\"\n") + when(bus, "#include \"bus.h\"\n")))
         .replace("@tune@", when(tuning, "        tuning_receive();\n"))
         .replace("@show@", when(tuning, "        tuning_send();\n"))
         .replace("@usage@", &both(" [--can INTERFACE]", " [--serial DEVICE]"))
@@ -186,7 +216,12 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
                 "        else if (strcmp(argv[i], \"--serial\") == 0 && i + 1 < argc) serial = argv[++i];\n",
             ),
         )
-        .replace("@init@", &both("    if (can_init(can) != 0) return 1;\n", "    if (serial_init(serial) != 0) return 1;\n"))
+        .replace(
+            "@init@",
+            &(both("    if (can_init(can) != 0) return 1;\n", "    if (serial_init(serial) != 0) return 1;\n")
+                + when(bus, "    if (bus_init() != 0) return 1;\n")
+                + if init.is_empty() { "" } else { "    devices_init();\n" }),
+        )
         .replace(
             "@lost@",
             when(encoders, "    if (encoder_lost) printf(\"@name@: lost encoder edges %lu times, so the angles are off\\n\", (unsigned long)encoder_lost);\n"),
@@ -288,6 +323,20 @@ fn can_c(plan: &Plan) -> String {
     CAN_C.replace("@nrx@", &format!("{nrx}u")).replace("@ntx@", &format!("{ntx}u")).replace("@rx@", &or_none(rx)).replace("@tx@", &or_none(tx))
 }
 
+fn bus_c(plan: &Plan) -> String {
+    let devices: String = plan
+        .bus
+        .spi
+        .iter()
+        .map(|d| format!("    {{ \"/dev/spidev0.{}\", {}u, {}u }},  /* {} */\n", (d.cs == "GPIO7") as u8, d.mode, d.frequency.round() as u32, d.id))
+        .collect();
+    let devices = if devices.is_empty() { "    { \"\", 0u, 0u }\n".to_string() } else { devices };
+    BUS_C
+        .replace("@i2c@", if plan.bus.i2c { "1" } else { "0" })
+        .replace("@n@", &format!("{}u", plan.bus.spi.len()))
+        .replace("@devices@", &devices)
+}
+
 fn readme(model: &Model, name: &str, plan: &Plan) -> String {
     let mut s = format!(
         "# {} on the {NAME}\n\nGenerated by Numera. The program runs the model every {} s.\n\n| Block | Pin | Function |\n|---|---|---|\n",
@@ -311,11 +360,16 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
             BlockKind::SerialTransmit { signals, .. } => ("serial", format!("sends {}", line_of(signals))),
             BlockKind::CanReceive { message, .. } => ("CAN", format!("receives message 0x{message:X}")),
             BlockKind::CanTransmit { message, .. } => ("CAN", format!("sends message 0x{message:X}")),
+            BlockKind::I2cRead { address, .. } => ("I²C", format!("reads device 0x{address:02X}")),
+            BlockKind::I2cWrite { address, .. } => ("I²C", format!("writes device 0x{address:02X}")),
+            BlockKind::SpiRead { cs, .. } => (cs.as_str(), "SPI device (chip select), read".to_string()),
+            BlockKind::SpiWrite { cs, .. } => (cs.as_str(), "SPI device (chip select), written".to_string()),
             _ => continue,
         };
         let _ = writeln!(s, "| {} | {pin} | {what} |", io.id);
     }
-    if !pwm.is_empty() || plan.has_can || plan.has_serial {
+    let has_bus = plan.bus.i2c || !plan.bus.spi.is_empty();
+    if !pwm.is_empty() || plan.has_can || plan.has_serial || has_bus {
         s.push_str("\n## Once: set up the Pi\n");
     }
     pwm.sort_by_key(|p| p.1);
@@ -343,6 +397,19 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
             "\nSerial port: it runs at {} bit/s with RX on GPIO15 and TX on GPIO14 (3.3 V). In `sudo raspi-config`, under\nInterface Options, Serial Port: switch the login shell off and the port hardware on, then restart. For a USB\nadapter instead, start the program with `--serial /dev/ttyUSB0`.\n{}",
             plan.target.serial_baud,
             super::serial_readme(plan.target)
+        );
+    }
+    if has_bus {
+        let mut lines = String::new();
+        if plan.bus.i2c {
+            let _ = writeln!(lines, "dtparam=i2c_arm=on\ndtparam=i2c_arm_baudrate={}", plan.target.i2c_speed);
+        }
+        if !plan.bus.spi.is_empty() {
+            lines.push_str("dtparam=spi=on\n");
+        }
+        let _ = writeln!(
+            s,
+            "\nI²C and SPI: add these lines to `/boot/firmware/config.txt` and restart (or switch them on in `sudo raspi-config`,\nunder Interface Options):\n\n```\n{lines}```\n\nI²C uses SDA on GPIO2 and SCL on GPIO3 (`/dev/i2c-1`, with pull-up resistors on the Pi). SPI uses SCLK on GPIO11,\nMISO on GPIO9 and MOSI on GPIO10, with chip select GPIO8 (`/dev/spidev0.0`) or GPIO7 (`/dev/spidev0.1`).\n`i2cdetect -y 1` lists the devices on the I²C bus. A device that does not answer makes its block's `new` output 0."
         );
     }
     if !plan.pins_b.is_empty() {
@@ -1033,4 +1100,94 @@ To build on another Linux computer, install `gcc-aarch64-linux-gnu` and add
 
 Linux is not a hard real-time system: steps of 1 ms are usually fine, but a step can come late now and
 then. The program counts steps that took too long and prints their number when it stops.
+"#;
+
+const BUS_C: &str = r#"#define _GNU_SOURCE
+#include "bus.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/i2c.h>
+#include <linux/i2c-dev.h>
+#include <linux/spi/spidev.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#define USE_I2C @i2c@
+#define N_SPI @n@
+
+volatile uint32_t bus_errors;
+static int i2c = -1;
+static int spi[N_SPI + 1u];
+
+/* SPI devices: file, mode and clock in Hz. */
+static const struct { const char *device; uint8_t mode; uint32_t speed; } devices[] = {
+@devices@};
+
+int bus_init(void)
+{
+    unsigned k;
+    if (USE_I2C) {
+        i2c = open("/dev/i2c-1", O_RDWR | O_CLOEXEC);
+        if (i2c < 0) {
+            fprintf(stderr, "/dev/i2c-1: %s; switch I2C on (see README.md)\n", strerror(errno));
+            return -1;
+        }
+    }
+    for (k = 0; k < N_SPI; ++k) {
+        uint8_t mode = devices[k].mode;
+        uint32_t speed = devices[k].speed;
+        spi[k] = open(devices[k].device, O_RDWR | O_CLOEXEC);
+        if (spi[k] < 0 || ioctl(spi[k], SPI_IOC_WR_MODE, &mode) < 0 || ioctl(spi[k], SPI_IOC_WR_MAX_SPEED_HZ, &speed) < 0) {
+            fprintf(stderr, "%s: %s; switch SPI on (see README.md)\n", devices[k].device, strerror(errno));
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int i2c_transfer(uint8_t address, const uint8_t *out, unsigned n_out, uint8_t *in, unsigned n_in)
+{
+    struct i2c_msg m[2];
+    struct i2c_rdwr_ioctl_data d;
+    unsigned n = 0;
+    memset(m, 0, sizeof m);
+    if (n_out > 0u || n_in == 0u) {
+        m[n].addr = address;
+        m[n].len = (uint16_t)n_out;
+        m[n].buf = (uint8_t *)(uintptr_t)out;
+        ++n;
+    }
+    if (n_in > 0u) {
+        m[n].addr = address;
+        m[n].flags = I2C_M_RD;
+        m[n].len = (uint16_t)n_in;
+        m[n].buf = in;
+        ++n;
+    }
+    d.msgs = m;
+    d.nmsgs = n;
+    if (i2c < 0 || ioctl(i2c, I2C_RDWR, &d) < 0) {
+        ++bus_errors;
+        return -1;
+    }
+    return 0;
+}
+
+int spi_transfer(unsigned k, const uint8_t *out, uint8_t *in, unsigned n)
+{
+    struct spi_ioc_transfer t;
+    memset(&t, 0, sizeof t);
+    t.tx_buf = (uintptr_t)out;
+    t.rx_buf = (uintptr_t)in;
+    t.len = n;
+    t.speed_hz = devices[k].speed;
+    t.bits_per_word = 8;
+    if (k >= N_SPI || ioctl(spi[k], SPI_IOC_MESSAGE(1), &t) < 0) {
+        ++bus_errors;
+        return -1;
+    }
+    return 0;
+}
 "#;
