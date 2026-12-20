@@ -8,6 +8,26 @@ use crate::num::Num;
 // ------------------------------------------------------------------ substitution
 
 /// Replace every occurrence of `old` (a symbol or any sub-expression) with `new`.
+/// For `old = s^k` (a symbol to an integer power `k ≥ 2`): replace every `s^(m·k)` by
+/// `new^m`. Other expressions are returned unchanged.
+pub fn subs_power(e: &Expr, old: &Expr, new: &Expr) -> Expr {
+    let Node::Pow(s, k) = old.node() else { return e.clone() };
+    let Some(k) = k.as_num().and_then(|k| k.as_integer()).filter(|&k| k >= 2) else { return e.clone() };
+    if s.as_sym().is_none() {
+        return e.clone();
+    }
+    e.map(&mut |x: &Expr| {
+        if let Node::Pow(b, m) = x.node() {
+            if b == s {
+                if let Some(m) = m.as_num().and_then(|m| m.as_integer()).filter(|m| m % k == 0) {
+                    return new.powi(m / k);
+                }
+            }
+        }
+        x.clone()
+    })
+}
+
 pub fn subs(e: &Expr, old: &Expr, new: &Expr) -> Expr {
     subs_many(e, &[(old.clone(), new.clone())])
 }
@@ -54,7 +74,7 @@ pub fn expand_poly(e: &Expr) -> Expr {
 fn expand_with(e: &Expr, full: bool) -> Expr {
     let expand = |x: &Expr| expand_with(x, full);
     match e.node() {
-        Node::Num(_) | Node::Sym(_) | Node::Const(_) => e.clone(),
+        Node::Num(_) | Node::Sym(_) | Node::Const(_) | Node::Big(_) => e.clone(),
         Node::Rel(..) | Node::Ufun(..) => e.with_args(e.args().iter().map(expand).collect()),
         Node::Add(v) => Expr::add(v.iter().map(expand).collect()),
         Node::Mul(v) => {
@@ -239,7 +259,7 @@ pub fn cancel_parts(e: &Expr) -> (Expr, Expr) {
 // ------------------------------------------------------------------ simplify
 
 /// Complexity used to pick the simplest form: node count, with sums slightly heavier.
-fn complexity(e: &Expr) -> usize {
+pub(crate) fn complexity(e: &Expr) -> usize {
     let own = match e.node() {
         Node::Add(v) => v.len(),
         Node::Num(Num::Rat(p, q)) => ((p.unsigned_abs().max(1) as f64).log10() + (*q as f64).log10()) as usize / 3,
@@ -249,7 +269,7 @@ fn complexity(e: &Expr) -> usize {
 }
 
 /// Rewrite `sin(u)^n` (n ≥ 2) with `1 - cos(u)^2`, or the reverse.
-fn trig_rewrite(e: &Expr, from: Func, to: Func) -> Expr {
+pub(crate) fn trig_rewrite(e: &Expr, from: Func, to: Func) -> Expr {
     e.map(&mut |n| {
         if let Node::Pow(b, x) = n.node() {
             if let (Node::Fun(f, u), Some(k)) = (b.node(), x.as_integer_small()) {
@@ -263,7 +283,7 @@ fn trig_rewrite(e: &Expr, from: Func, to: Func) -> Expr {
     })
 }
 
-fn tan_to_sincos(e: &Expr) -> Expr {
+pub(crate) fn tan_to_sincos(e: &Expr) -> Expr {
     e.map(&mut |n| match n.node() {
         Node::Fun(Func::Tan, u) => Expr::fun(Func::Sin, u.clone()) / Expr::fun(Func::Cos, u.clone()),
         _ => n.clone(),

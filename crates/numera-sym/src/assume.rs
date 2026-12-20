@@ -305,7 +305,7 @@ pub fn range(e: &Expr) -> Option<Range> {
             let ra = range(a)?;
             Some(match f {
                 Func::Cosh => Range::POS,
-                Func::Sign | Func::Sinh | Func::Tanh | Func::Atan => ra,
+                Func::Sign | Func::Sinh | Func::Tanh | Func::Atan | Func::Erf => ra,
                 Func::Sin | Func::Cos | Func::Tan => Range::REAL,
                 Func::Log if ra.is_pos() => Range::REAL,
                 _ => return None,

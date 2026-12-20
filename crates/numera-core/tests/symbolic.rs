@@ -213,7 +213,7 @@ fn numeric_conversion() {
     assert_eq!(it.get_var("w").unwrap().as_scalar().unwrap(), 0.0);
     let e = it.eval("double(x + 1)").unwrap_err();
     assert!(e.hint.unwrap().contains("subs"));
-    assert_eq!(ans(&mut it, "vpa(sqrt(sym(2)))"), "1.414213562373");
+    assert_eq!(ans(&mut it, "vpa(sqrt(sym(2)))"), "1.4142135623730950488016887242097");
 }
 
 #[test]

@@ -59,7 +59,21 @@ pub fn laplace(f: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
         return Ok(Expr::equation(laplace(a, t, s)?, laplace(b, t, s)?));
     }
     let mut out = Vec::new();
-    for term in expand_poly(f).terms() {
+    // terms with a factor 1/t together: L{g(t)/t} = ∫_s^∞ G(σ) dσ, which converges only for
+    // the sum ((1 - e^(-t))/t, sin(t)/t)
+    let (over_t, terms): (Vec<Expr>, Vec<Expr>) = expand_poly(f).terms().into_iter().partition(|term| {
+        term.factors().iter().any(|x| matches!(x.node(), Node::Pow(b, k) if b == t && k.as_num() == Some(Num::int(-1))))
+    });
+    if !over_t.is_empty() {
+        let g = expand_poly(&(Expr::add(over_t.clone()) * t.clone()));
+        let big_g = laplace(&g, t, s)?;
+        let sigma = Expr::sym("\u{1}sigma");
+        let inf = Expr::float(f64::INFINITY);
+        let r = crate::calculus::definite(&subs(&big_g, s, &sigma), &sigma, s, &inf)
+            .map_err(|m| format!("no Laplace transform found for {}: {m}", Expr::add(over_t)))?;
+        out.push(simplify(&r));
+    }
+    for term in terms {
         // steps and deltas first: the shift theorem undoes their offsets (sin(t - 2)·θ(t - 2))
         let shifted = term.factors().iter().any(|x| matches!(x.node(), Node::Fun(Func::Heaviside | Func::Dirac, u) if !u.free_of(t)));
         if shifted {
@@ -75,7 +89,7 @@ pub fn laplace(f: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
 
 /// Expand `e` into terms with at most one `sin`/`cos`/`sinh`/`cosh` factor each, whose
 /// arguments are `a·t` without offset: angle addition and product-to-sum formulas.
-fn linear_terms(e: &Expr, t: &Expr) -> Vec<Expr> {
+pub(crate) fn linear_terms(e: &Expr, t: &Expr) -> Vec<Expr> {
     let trig = |f: &Expr| matches!(f.node(), Node::Fun(Func::Sin | Func::Cos | Func::Sinh | Func::Cosh, u) if !u.free_of(t));
     // offsets: sin(a t + b) = sin(a t) cos b + cos(a t) sin b
     let shifted = e.map(&mut |x: &Expr| {
@@ -196,6 +210,18 @@ fn laplace_term(term: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
         let g = term / &(rest[0].clone() * c.clone());
         let r = &rest[0];
         return match r.node() {
+            Node::Ufun(name, u, order) if &**name == "dirac" && g.free_of(t) => {
+                // δ^(k)(a t + b) = δ^(k)(t - τ)/a^(k+1) for a > 0; L{δ^(k)(t - τ)} = s^k e^(-τ s), τ ≥ 0
+                let (a, b0) = linear(u, t).filter(|(a, _)| !a.is_zero()).ok_or_else(|| format!("no Laplace transform found for {term}"))?;
+                if a.as_num().is_some_and(|n| n.is_negative()) {
+                    return Err(format!("no Laplace transform found for {term}"));
+                }
+                let tau = simplify(&(b0.neg() / a.clone()));
+                if tau.as_num().is_some_and(|n| n.is_negative()) {
+                    return Ok(Expr::zero());
+                }
+                Ok(c * g * s.powi(*order as i128) * (tau.neg() * s.clone()).exp() / a.powi(*order as i128 + 1))
+            }
             Node::Ufun(name, u, order) if u == t && g.free_of(t) => {
                 // L{y^(k)} = s^k Y - Σ s^(k-1-j) y^(j)(0)
                 let y = Expr::ufun(&transformed_name("laplace", name), s.clone(), 0);
@@ -385,7 +411,7 @@ fn polar(z: &Expr) -> Option<(Expr, Expr)> {
 
 /// Turn complex exponentials and powers of complex numbers into real trig form and drop
 /// the imaginary parts that cancel: `e^((a+bi)t) → e^(at)(cos(bt) + i sin(bt))`.
-fn realify(e: &Expr) -> Expr {
+pub(crate) fn realify(e: &Expr) -> Expr {
     let i = Expr::i();
     let ex = expand_poly(&rationalize_complex(e));
     let r = ex.map(&mut |x: &Expr| {
@@ -530,8 +556,18 @@ fn ilaplace_part(f: &Expr, s: &Expr, t: &Expr) -> Result<Expr, String> {
         return Ok(Expr::add(out));
     }
     let (num, den) = numden(&cancel(&f));
-    let nc = coeffs(&num, s).ok_or_else(|| format!("no inverse Laplace transform found for {f}"))?;
-    let dc = coeffs(&den, s).ok_or_else(|| format!("no inverse Laplace transform found for {f}"))?;
+    let (Some(nc), Some(dc)) = (coeffs(&num, s), coeffs(&den, s)) else {
+        // F not rational but F' is (atan(1/s), log((s + a)/(s + b))): L{t f(t)} = -F'(s)
+        let d = simplify(&diff(&f, s));
+        let (dn, dd) = numden(&cancel(&d));
+        let decays = crate::limit::limit(&f, s, &Expr::float(f64::INFINITY), crate::limit::Dir::Both).is_ok_and(|l| l.is_zero());
+        if coeffs(&dn, s).is_some() && coeffs(&dd, s).is_some() && decays {
+            let g = ilaplace_part(&d, s, t)?;
+            out.push(simplify(&(g.neg() / t.clone())));
+            return Ok(Expr::add(out));
+        }
+        return Err(format!("no inverse Laplace transform found for {f}"));
+    };
     let (mut num, den) = (num, den);
     if nc.len() >= dc.len() {
         // polynomial part → δ and its derivatives

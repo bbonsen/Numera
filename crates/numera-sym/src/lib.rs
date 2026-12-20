@@ -24,9 +24,11 @@
 
 pub mod algebra;
 pub mod assume;
+pub mod bigfloat;
 pub mod calculus;
 pub mod eval;
 pub mod expr;
+mod integrate;
 pub mod limit;
 pub mod matrix;
 pub mod mpoly;
@@ -34,12 +36,13 @@ pub mod num;
 pub mod ode;
 pub mod poly;
 pub mod print;
+pub mod rewrite;
 pub mod solve;
 pub mod transform;
 
 pub use algebra::{cancel, coeffs, collect, expand, expand_poly, numden, simplify, subs, subs_many};
 pub use calculus::{diff, integrate, taylor};
-pub use eval::{eval_complex, Complex};
+pub use eval::{eval_complex, vpa, Complex};
 pub use expr::{Cmp, Const, Expr, Func, Node};
 pub use limit::{limit, Dir};
 pub use matrix::SymMatrix;

@@ -411,6 +411,14 @@ fn sym_to_ast(e: &Expr) -> Result<ast::Expr> {
     let bin = |op, a, b| A::Binary(op, Box::new(a), Box::new(b));
     let call = |f: &str, a: A| A::Call(Box::new(A::Ident(f.to_string())), vec![a]);
     Ok(match e.node() {
+        Node::Big(b) => {
+            let v = b.to_f64();
+            if v < 0.0 {
+                A::Unary(ast::UnOp::Neg, Box::new(A::Num(-v)))
+            } else {
+                A::Num(v)
+            }
+        }
         Node::Num(n) => {
             let v = n.to_f64();
             if v < 0.0 {
@@ -535,14 +543,14 @@ fn tf_to_sym(it: &mut Interpreter, g: &Value) -> Result<Expr> {
 // ------------------------------------------------------------------ overloads
 
 const ELEMENTWISE: &[&str] =
-    &["sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "log", "log10", "log2", "sqrt", "abs", "sign", "heaviside", "dirac"];
+    &["sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "log", "log10", "log2", "sqrt", "abs", "sign", "heaviside", "dirac", "erf"];
 
 /// Symbolic versions of numeric builtins, used when an argument is symbolic.
 pub fn overload(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Option<Result<Vec<Value>>> {
     if !a.iter().any(|v| matches!(v, Value::Sym(_))) {
         return None;
     }
-    if ELEMENTWISE.contains(&name) {
+    if ELEMENTWISE.contains(&name) && a.len() == 1 {
         return Some((|| {
             if a.len() != 1 {
                 return Err(Error::msg(format!("{name} takes one argument")));
@@ -708,14 +716,14 @@ fn int_builtin(a: &[Value]) -> Result<Vec<Value>> {
         _ => (var_of(&a[1], 1)?, Some((expr_from(&a[2])?, expr_from(&a[3])?))),
     };
     let out = map_exprs(&f, |e| {
-        let r = match &bounds {
-            None => cas::integrate(e, &x).map(|r| cas::simplify(&r)),
-            Some((lo, hi)) => calculus::integrate_definite(e, &x, lo, hi),
-        };
-        r.ok_or_else(|| {
-            Error::msg(format!("could not find a closed-form integral of {e} with respect to {x}"))
-                .hint("for a number, make a function with matlabFunction(f) and integrate it with trapz")
-        })
+        let hint = "for a number, make a function with matlabFunction(f) and integrate it with trapz";
+        match &bounds {
+            None => cas::integrate(e, &x).map(|r| cas::simplify(&r)).ok_or_else(|| {
+                let why = if cas::calculus::non_elementary(e, &x) { " (it has no elementary antiderivative)" } else { "" };
+                Error::msg(format!("could not find a closed-form integral of {e} with respect to {x}{why}")).hint(hint)
+            }),
+            Some((lo, hi)) => calculus::definite(e, &x, lo, hi).map_err(|m| Error::msg(format!("int: {m}")).hint(hint)),
+        }
     })?;
     one(sym_val(out))
 }
@@ -772,6 +780,8 @@ fn subs_builtin(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
         return Err(Error::msg(format!("subs: {} old values but {} new ones", old.numel(), new.numel())));
     }
     let pairs: Vec<(Expr, Expr)> = old.data.iter().cloned().zip(new.data.iter().cloned()).collect();
+    // a power of a symbol replaces higher powers too: subs(x^4 + x^2, x^2, y) = y^2 + y
+    let f = f.map(|e| pairs.iter().fold(e.clone(), |acc, (o, n)| cas::algebra::subs_power(&acc, o, n)));
     one(sym_val(f.map(|e| cas::subs_many(e, &pairs))))
 }
 
@@ -805,7 +815,8 @@ fn coeffs_builtin(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
 
 fn matlab_function(a: &[Value]) -> Result<Vec<Value>> {
     let f = sym_arg(a, 0)?;
-    let mut vars = symbols_of(&f);
+    // a symbolic function keeps its own argument order: f(t, x) → @(t, x)
+    let mut vars = if f.args.is_empty() { symbols_of(&f) } else { f.args.clone() };
     let mut i = 1;
     while i < a.len() {
         match &a[i] {
@@ -1001,8 +1012,29 @@ pub fn register(it: &mut Interpreter) {
             })])
         },
     );
-    it.register("vpa", "vpa(f) — replace exact numbers and constants by floating-point values", |_, a, _| {
-        one(sym_val(sym_arg(&a, 0)?.map(eval::evalf)))
+    it.register(
+        "vpa",
+        "vpa(f) — evaluate numbers, constants and functions of them to digits() significant digits (32 by default);\n  vpa(f, d) — to d digits: vpa(pi, 50). Exponents stay exact (vpa(x^2/3) = 0.333…*x^2)",
+        |_, a, _| {
+            let f = sym_arg(&a, 0)?;
+            let d = match a.get(1) {
+                None => cas::bigfloat::digits(),
+                Some(Value::Num(m)) if m.data.len() == 1 && m.data[0] >= 1.0 && m.data[0] <= 100_000.0 => m.data[0] as u32,
+                Some(_) => return Err(Error::msg("vpa(f, d): d must be a number of digits between 1 and 100000").hint("e.g. vpa(pi, 50)")),
+            };
+            one(sym_val(f.map(|e| cas::vpa(e, d))))
+        },
+    );
+    it.register("digits", "digits(d) — set the default precision of vpa to d significant digits; digits() — the current value", |_, a, _| {
+        let old = cas::bigfloat::digits();
+        match a.first() {
+            None => Ok(vec![Value::Num(Matrix::scalar(old as f64))]),
+            Some(Value::Num(m)) if m.data.len() == 1 && m.data[0] >= 1.0 && m.data[0] <= 100_000.0 => {
+                cas::bigfloat::set_digits(m.data[0] as u32);
+                Ok(vec![])
+            }
+            Some(_) => Err(Error::msg("digits(d): d must be a whole number between 1 and 100000")),
+        }
     });
     it.register(
         "matlabFunction",
@@ -1049,7 +1081,10 @@ fn syms_builtin(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
                 return Err(Error::msg(format!("`{w}` is not a valid function declaration")).hint("e.g. syms y(t)"));
             }
             if vars.len() != 1 {
-                return Err(Error::msg("symbolic functions of several variables are not supported yet").hint("declare a function of one variable, e.g. syms y(t)"));
+                return Err(Error::msg("unknown functions of several variables (for PDEs) are not supported").hint(format!(
+                    "for a known function, create the variables and assign it: syms {}; {w} = …",
+                    vars.join(" ")
+                )));
             }
             let t = Expr::sym(vars[0]);
             if it.get_var(vars[0]).is_none() {
@@ -1349,11 +1384,33 @@ fn register_phase2(it: &mut Interpreter) {
         "heaviside(x) — unit step: 0 for x < 0, 1/2 at 0, 1 for x > 0 (numeric or symbolic)",
         step_like("heaviside", Func::Heaviside, |x| if x > 0.0 { 1.0 } else if x < 0.0 { 0.0 } else { 0.5 }),
     );
+    let dirac0 = step_like("dirac", Func::Dirac, |x| if x == 0.0 { f64::INFINITY } else { 0.0 });
     it.register(
         "dirac",
-        "dirac(x) — Dirac delta: Inf at 0, otherwise 0 (numeric); symbolic dirac(t - a) for laplace and int",
-        step_like("dirac", Func::Dirac, |x| if x == 0.0 { f64::INFINITY } else { 0.0 }),
+        "dirac(x) — Dirac delta: Inf at 0, otherwise 0 (numeric); symbolic dirac(t - a) for laplace and int;\n  dirac(n, x) — its n-th derivative",
+        move |it, a, n| {
+            if a.len() != 2 {
+                return dirac0(it, a, n);
+            }
+            let k = match &a[0] {
+                Value::Num(m) if m.data.len() == 1 && m.data[0] >= 0.0 && m.data[0].fract() == 0.0 => m.data[0] as u32,
+                _ => return Err(Error::msg("dirac(n, x): n must be a nonnegative integer").hint("e.g. dirac(1, t) is the derivative of dirac(t)")),
+            };
+            match &a[1] {
+                Value::Num(m) => Ok(vec![Value::Num(m.map(|x| if x == 0.0 { f64::INFINITY } else { 0.0 }))]),
+                v => one(sym_val(to_sym(v)?.map(|e| if k == 0 { Expr::fun(Func::Dirac, e.clone()) } else { Expr::ufun("dirac", e.clone(), k) }))),
+            }
+        },
     );
+    it.register(
+        "erf",
+        "erf(x) — error function 2/sqrt(pi)·∫₀ˣ exp(-t²) dt (numeric or symbolic); erfc(x) = 1 - erf(x)",
+        step_like("erf", Func::Erf, cas::eval::erf),
+    );
+    it.register("erfc", "erfc(x) — complementary error function 1 - erf(x)", |_, a, _| match arg(&a, 0)? {
+        Value::Num(m) | Value::Bool(m) => Ok(vec![Value::Num(m.map(|x| 1.0 - cas::eval::erf(x)))]),
+        v => one(sym_val(to_sym(v)?.map(|e| Expr::one() - Expr::fun(Func::Erf, e.clone())))),
+    });
     it.register("kroneckerDelta", "kroneckerDelta(m) or kroneckerDelta(m, n) — 1 when m == n (or m == 0), otherwise 0", |_, a, _| {
         let v = match a.as_slice() {
             [m] => m.clone(),

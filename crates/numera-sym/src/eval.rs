@@ -77,6 +77,37 @@ impl Complex {
     }
 }
 
+/// The error function, accurate to about 1e-15: a series of positive terms for |x| < 3,
+/// the continued fraction of erfc beyond.
+pub fn erf(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let a = x.abs();
+    let r = if a < 3.0 {
+        // erf x = 2/√π e^(-x²) Σ 2^n x^(2n+1) / (1·3·…·(2n+1))
+        let mut term = a;
+        let mut sum = a;
+        let mut n = 0.0;
+        while term > sum * 1e-17 {
+            n += 1.0;
+            term *= 2.0 * a * a / (2.0 * n + 1.0);
+            sum += term;
+        }
+        2.0 / std::f64::consts::PI.sqrt() * (-a * a).exp() * sum
+    } else if a > 6.0 {
+        1.0
+    } else {
+        // erfc x = e^(-x²)/√π · 1/(x + (1/2)/(x + 1/(x + (3/2)/(x + …)))), evaluated backwards
+        let mut f = a;
+        for k in (1..60).rev() {
+            f = a + (k as f64 / 2.0) / f;
+        }
+        1.0 - (-a * a).exp() / std::f64::consts::PI.sqrt() / f
+    };
+    r.copysign(x)
+}
+
 fn apply(f: Func, z: Complex) -> Complex {
     if z.is_real() {
         let x = z.re;
@@ -93,6 +124,7 @@ fn apply(f: Func, z: Complex) -> Complex {
             Func::Log if x > 0.0 => Some(x.ln()),
             Func::Abs => Some(x.abs()),
             Func::Sign => Some(if x == 0.0 { 0.0 } else { x.signum() }),
+            Func::Erf => Some(erf(x)),
             Func::Heaviside => Some(if x > 0.0 {
                 1.0
             } else if x < 0.0 {
@@ -139,6 +171,7 @@ fn apply(f: Func, z: Complex) -> Complex {
         }),
         Func::Dirac => Complex::real(if z.re == 0.0 { f64::INFINITY } else { 0.0 }),
         Func::KroneckerDelta => Complex::real((z.re == 0.0 && z.im == 0.0) as i32 as f64),
+        Func::Erf => Complex::new(f64::NAN, f64::NAN),
         Func::Sign => {
             let a = z.abs();
             if a == 0.0 {
@@ -154,6 +187,7 @@ fn apply(f: Func, z: Complex) -> Complex {
 pub fn eval_complex(e: &Expr, env: &dyn Fn(&str) -> Option<Complex>) -> Result<Complex, String> {
     Ok(match e.node() {
         Node::Num(n) => Complex::real(n.to_f64()),
+        Node::Big(b) => Complex::real(b.to_f64()),
         Node::Const(Const::Pi) => Complex::real(std::f64::consts::PI),
         Node::Const(Const::E) => Complex::real(std::f64::consts::E),
         Node::Const(Const::I) => Complex::i(),
@@ -218,9 +252,42 @@ pub fn evalf(e: &Expr) -> Expr {
     e.with_args(a.iter().map(evalf).collect())
 }
 
+/// Variable-precision evaluation: numbers, π and e become `d`-digit decimals and fold
+/// through arithmetic and functions; exponents of non-constant bases stay exact.
+pub fn vpa(e: &Expr, d: u32) -> Expr {
+    use crate::bigfloat::BigFloat;
+    match e.node() {
+        Node::Num(n) => Expr::big(crate::expr::num_to_big(*n, d)),
+        Node::Big(b) => Expr::big(b.with_prec(d)),
+        Node::Const(crate::expr::Const::Pi) => Expr::big(BigFloat::pi(d)),
+        Node::Const(crate::expr::Const::E) => Expr::big(BigFloat::from_int(1, d).exp()),
+        Node::Pow(b, x) if !b.is_constant() && x.as_num().is_some() => Expr::pow(vpa(b, d), x.clone()),
+        Node::Pow(b, x) if matches!(b.node(), Node::Const(crate::expr::Const::E)) => Expr::pow(b.clone(), vpa(x, d)),
+        _ => {
+            let a = e.args();
+            if a.is_empty() {
+                return e.clone();
+            }
+            e.with_args(a.iter().map(|c| vpa(c, d)).collect())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variable_precision() {
+        let x = Expr::sym("x");
+        assert_eq!(vpa(&Expr::pi(), 40).to_string(), "3.141592653589793238462643383279502884197");
+        assert_eq!(vpa(&Expr::int(2).sqrt(), 30).to_string(), "1.41421356237309504880168872421");
+        assert_eq!(vpa(&(x.powi(2) / Expr::int(3) + Expr::e()), 10).to_string(), "0.3333333333*x^2 + 2.718281828");
+        assert_eq!(vpa(&(Expr::fun(Func::Sin, Expr::one()) - x.clone()), 12).to_string(), "0.841470984808 - 1.0*x"); // as MATLAB prints it
+        assert_eq!(vpa(&Expr::int(-2), 5).to_string(), "-2.0");
+        let v = eval_const(&vpa(&Expr::pi(), 50)).unwrap();
+        assert!((v.re - std::f64::consts::PI).abs() < 1e-15);
+    }
 
     #[test]
     fn evaluates() {
