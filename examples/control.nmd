@@ -174,3 +174,49 @@ hsvd(Pflex)
 Pr = balred(Pflex, 2);
 bode(Pflex, Pr)
 ```
+
+## How sure are we of the plant?
+
+The motor's gain is only known to ±25 %, and above 20 rad/s the model is not trusted at
+all: the true plant may differ from it by up to 100 % there. With the proportional controller from before,
+`robstab` says how much more of that uncertainty the loop survives, and gives the values
+that make it unstable. `step` of the uncertain loop shows the nominal response, random
+plants and the worst case.
+
+```numera
+kg = ureal("kg", 2, "Percentage", 25);
+Delta = ultidyn("Delta", [1 1]);
+W = s / (s + 20);                          % how much is unmodeled, by frequency
+Punc = kg / (s * (0.5*s + 1)) * (1 + W * Delta);
+Tunc = feedback(4 * Punc, 1);
+robstab(Tunc)
+[wcg, wcu] = wcgain(feedback(1, 4 * Punc));  % worst-case sensitivity peak
+wcg
+step(Tunc)
+```
+
+## A finite time to get there
+
+LQR over a fixed horizon: the gains change with time and reach the steady-state `lqr`
+gain when there is plenty of time left.
+
+```numera
+A = [0 1; 0 -2]; B = [0; 4];
+[Kt, Pt, t] = lqrfinite(A, B, diag([10 1]), 1, zeros(2), 3);
+gains = cell2mat(Kt);
+plot(t, gains)
+legend("position gain", "speed gain")
+Klqr = lqr(A, B, diag([10 1]), 1)
+```
+
+## Noisy measurements
+
+The same step, measured with sensor noise (repeatable thanks to `rng`).
+
+```numera
+rng(42);
+t = 0:0.01:4;
+[y, t] = lsim(feedback(4 * P, 1), ones(size(t)), t, "MeasurementNoise", 0.002);
+plot(t, y)
+```
+

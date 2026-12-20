@@ -40,6 +40,11 @@ pub enum Model {
     /// State space with internal delays (continuous): the core `[A, [B1 B2]; [C1; C2], [D11 D12; D21 D22]]`
     /// closed through w_i(t) = z_i(t - tau_i). See `delay.rs`.
     Lft { a: Matrix, b: Matrix, c: Matrix, d: Matrix, tau: Vec<f64> },
+    /// Uncertain system: an LFT of a state-space core with `ureal`/`ultidyn` blocks. See `uncertain.rs`.
+    Unc(Box<super::uncertain::Unc>),
+    /// SISO rational function with uncertain coefficients (static 1×1 systems, highest power
+    /// first). Used for improper intermediate results such as s + k; it turns into `Unc` once proper.
+    URat { num: Vec<Lti>, den: Vec<Lti> },
 }
 
 /// An LTI system. `ts` is 0 for continuous time, the sample time otherwise.
@@ -178,11 +183,14 @@ impl Lti {
         match self.model {
             Model::Tf { .. } | Model::TfMat { .. } => Kind::Tf,
             Model::Zpk { .. } => Kind::Zpk,
-            Model::Ss { .. } | Model::Lft { .. } => Kind::Ss,
+            Model::Ss { .. } | Model::Lft { .. } | Model::Unc(_) | Model::URat { .. } => Kind::Ss,
             Model::Pid { .. } => Kind::Pid,
         }
     }
     pub fn type_name(&self) -> &'static str {
+        if let Model::Unc(_) | Model::URat { .. } = self.model {
+            return "uss";
+        }
         match self.kind() {
             Kind::Tf => "tf",
             Kind::Zpk => "zpk",
@@ -205,6 +213,7 @@ impl Lti {
             Model::Ss { d, .. } => (d.rows, d.cols),
             Model::Lft { d, tau, .. } => (d.rows - tau.len(), d.cols - tau.len()),
             Model::TfMat { rows, cols, .. } => (*rows, *cols),
+            Model::Unc(u) => u.io(),
             _ => (1, 1),
         }
     }
@@ -220,7 +229,23 @@ impl Lti {
             Model::Ss { a, .. } => a.rows == 0,
             Model::Pid { ki, kd, .. } => *ki == 0.0 && *kd == 0.0,
             Model::Lft { .. } => false,
+            Model::Unc(u) => u.a.rows == 0,
+            Model::URat { num, den } => num.len() <= 1 && den.len() == 1,
         }
+    }
+    /// The nominal model of an uncertain system; the system itself otherwise.
+    pub fn nominal(&self) -> Result<Lti> {
+        match &self.model {
+            Model::Unc(u) => u.nominal(self.ts),
+            Model::URat { num, den } => {
+                let nom = |v: &[Lti]| -> Result<Vec<f64>> { v.iter().map(|c| Ok(c.nominal()?.ss_data()?.3.data[0])).collect() };
+                Lti::tf(&nom(num)?, &nom(den)?, self.ts)
+            }
+            _ => Ok(self.clone()),
+        }
+    }
+    pub fn is_unc(&self) -> bool {
+        matches!(self.model, Model::Unc(_) | Model::URat { .. })
     }
 
     pub fn require_siso(&self, what: &str) -> Result<()> {
@@ -248,6 +273,12 @@ impl Lti {
     /// Set the delays (seconds). SISO systems keep their whole delay on the input.
     pub fn with_delays(mut self, input: Vec<f64>, output: Vec<f64>) -> Result<Lti> {
         let (p, m) = self.io();
+        if self.is_unc() {
+            if input.iter().chain(&output).any(|d| *d != 0.0) {
+                return Err(Error::msg("uncertain systems with time delays are not supported").hint("approximate the delay with pade first"));
+            }
+            return Ok(self);
+        }
         if self.is_lft() {
             if input.iter().chain(&output).any(|d| *d != 0.0) {
                 let din = Lti::gain_matrix(&la::eye(m), 0.0).with_delays(if input.is_empty() { vec![0.0; m] } else { input }, vec![])?;
@@ -295,6 +326,7 @@ impl Lti {
             Model::Zpk { z, p, k } => Ok((poly::scale(&poly::from_roots(z), *k), poly::from_roots(p))),
             Model::Pid { kp, ki, kd, tf, .. } => pid_tf(*kp, *ki, *kd, *tf, self.ts),
             Model::Lft { .. } => Err(internal_error("a transfer function")),
+            Model::Unc(_) | Model::URat { .. } => self.nominal()?.tf_data(),
             Model::Ss { a, b, c, d } => {
                 self.require_siso("a transfer function")?;
                 ss_siso_tf(a, b, c, d)
@@ -330,6 +362,7 @@ impl Lti {
         match &self.model {
             Model::Ss { a, b, c, d } => Ok((a.clone(), b.clone(), c.clone(), d.clone())),
             Model::Lft { .. } => Err(internal_error("a delay-free state-space model")),
+            Model::Unc(_) | Model::URat { .. } => self.nominal()?.ss_data(),
             Model::TfMat { rows, cols, num, den } => {
                 // realize every entry, then remove the redundant states
                 let mut parts = Vec::new();
@@ -411,6 +444,7 @@ impl Lti {
             Model::TfMat { .. } => la::eigs(&self.ss_data()?.0),
             Model::Pid { .. } => poly::roots(&self.tf_data()?.1),
             Model::Lft { .. } => Err(internal_error("pole")),
+            Model::Unc(_) | Model::URat { .. } => self.nominal()?.poles(),
         }
     }
 
@@ -419,6 +453,7 @@ impl Lti {
         match &self.model {
             Model::Zpk { z, .. } => Ok(z.clone()),
             Model::Lft { .. } => Err(internal_error("zero")),
+            Model::Unc(_) | Model::URat { .. } => self.nominal()?.zeros(),
             _ if !self.is_siso() => {
                 let (a, b, c, d) = self.ss_data()?;
                 la::tzero(&a, &b, &c, &d)
@@ -432,6 +467,9 @@ impl Lti {
 
     /// Frequency response of a SISO system at the complex point `s` (or `z`), delay included.
     pub fn eval(&self, s: poly::C) -> Result<poly::C> {
+        if self.is_unc() {
+            return self.nominal()?.eval(s);
+        }
         if self.is_lft() {
             return Ok(super::delay::freq(&super::delay::parts(self)?, s)[0][0]);
         }
@@ -455,6 +493,9 @@ impl Lti {
     }
 
     pub fn dcgain(&self) -> Result<Matrix> {
+        if self.is_unc() {
+            return self.nominal()?.dcgain();
+        }
         if self.is_lft() {
             return super::delay::zero_delay(self)?.dcgain();
         }
@@ -505,6 +546,12 @@ impl Lti {
         let tail = if self.is_discrete() { format!("\n  Sample time: {} s\n", fmt_c(self.ts)) } else { "\n".to_string() };
         let siso_delay = if self.is_siso() { self.delay_prefix() } else { String::new() };
         match &self.model {
+            Model::Unc(u) => u.display(name, self.ts),
+            Model::URat { .. } => format!(
+                "{}uncertain improper transfer function (nominal {})\n  (usable inside expressions such as 1/(s + k); divide or multiply to make it proper)\n",
+                if name.is_empty() { String::new() } else { format!("{name} = ") },
+                self.nominal().map(|n| n.display("").trim().to_string()).unwrap_or_default()
+            ),
             Model::Tf { num, den } => format!("{head}{siso_delay}{}{tail}", tf_str(num, den, v)),
             Model::TfMat { rows, cols, num, den } => {
                 let time = if self.is_discrete() { format!("discrete, Ts = {}", fmt_c(self.ts)) } else { "continuous".into() };
@@ -822,6 +869,9 @@ fn delay_connect(op: super::delay::Op, g1: &Lti, g2: &Lti, ts: f64) -> Result<Lt
 
 /// `g2 ∘ g1`: the output of g1 drives g2.
 pub fn series(g1: &Lti, g2: &Lti) -> Result<Lti> {
+    if g1.is_unc() || g2.is_unc() {
+        return super::uncertain::series(g1, g2);
+    }
     let ts = common_ts(g1, g2)?;
     let ((p1, _), (_, m2)) = (g1.io(), g2.io());
     if p1 != m2 {
@@ -859,6 +909,9 @@ pub fn series(g1: &Lti, g2: &Lti) -> Result<Lti> {
 
 /// g1 + sign · g2.
 pub fn parallel(g1: &Lti, g2: &Lti, sign: f64) -> Result<Lti> {
+    if g1.is_unc() || g2.is_unc() {
+        return super::uncertain::parallel(g1, g2, sign);
+    }
     let ts = common_ts(g1, g2)?;
     if g1.io() != g2.io() {
         let ((p1, m1), (p2, m2)) = (g1.io(), g2.io());
@@ -894,6 +947,9 @@ pub fn parallel(g1: &Lti, g2: &Lti, sign: f64) -> Result<Lti> {
 /// Closed loop of `g` with `h` in the feedback path: u = r + sign · h(y).
 /// sign = -1 is negative feedback.
 pub fn feedback(g: &Lti, h: &Lti, sign: f64) -> Result<Lti> {
+    if g.is_unc() || h.is_unc() {
+        return super::uncertain::feedback(g, h, sign);
+    }
     let ts = common_ts(g, h)?;
     if g.has_delay() || h.has_delay() {
         if g.io().1 != h.io().0 || h.io().1 != g.io().0 {
@@ -945,6 +1001,7 @@ pub fn inverse(g: &Lti) -> Result<Lti> {
         }
         Model::Pid { .. } => inverse(&g.to_kind(Kind::Tf)?),
         Model::Lft { .. } => Err(internal_error("an inverse")),
+        Model::Unc(_) | Model::URat { .. } => super::uncertain::inverse(g),
         Model::Zpk { z, p, k } => {
             if *k == 0.0 {
                 return Err(Error::msg("cannot invert a zero system"));
@@ -975,6 +1032,9 @@ fn place(dst: &mut Matrix, src: &Matrix, r0: usize, c0: usize) {
 
 /// Block-diagonal combination (inputs and outputs stacked), in state space.
 pub fn append(gs: &[Lti]) -> Result<Lti> {
+    if gs.iter().any(|g| g.is_unc()) {
+        return super::uncertain::append(gs);
+    }
     let ts = gs.iter().find(|g| !g.is_static()).map_or(gs[0].ts, |g| g.ts);
     let data: Vec<SsData> = gs.iter().map(|g| g.without_delays().ss_data()).collect::<Result<_>>()?;
     let n: usize = data.iter().map(|d| d.0.rows).sum();
@@ -1004,6 +1064,9 @@ pub fn index(g: &Lti, rows: &[usize], cols: &[usize]) -> Result<Lti> {
     }
     if g.is_lft() {
         return super::delay::index(g, rows, cols);
+    }
+    if g.is_unc() {
+        return super::uncertain::index(g, rows, cols);
     }
     let pick = |v: Vec<f64>, idx: &[usize]| idx.iter().map(|&i| v[i]).collect::<Vec<f64>>();
     let (ind, outd) = (pick(g.in_delays(), cols), pick(g.out_delays(), rows));
@@ -1043,6 +1106,9 @@ pub fn index(g: &Lti, rows: &[usize], cols: &[usize]) -> Result<Lti> {
 
 /// Block matrix of systems `[G11 G12; G21 G22]`.
 pub fn concat(blocks: &[Vec<Lti>]) -> Result<Lti> {
+    if blocks.iter().flatten().any(|g| g.is_unc()) {
+        return super::uncertain::concat(blocks);
+    }
     let ts = blocks.iter().flatten().find(|g| !g.is_static() || g.has_delay()).map_or(0.0, |g| g.ts);
     if blocks.iter().flatten().any(|g| (!g.is_static() || g.has_delay()) && g.ts != ts) {
         return Err(Error::msg("cannot concatenate systems with different sample times").hint("convert first with c2d(sys, Ts) or d2c(sys)"));
@@ -1120,6 +1186,7 @@ pub fn concat(blocks: &[Vec<Lti>]) -> Result<Lti> {
 pub fn minreal(g: &Lti, tol: f64) -> Result<Lti> {
     match &g.model {
         Model::Lft { .. } => Ok(g.clone()),
+        Model::Unc(_) | Model::URat { .. } => super::uncertain::map_plant(g, |p| minreal(p, tol)),
         Model::Ss { a, b, c, d } => {
             let (a, b, c) = la::minreal_ss(a, b, c, tol)?;
             Ok(Lti::ss(a, b, c, d.clone(), g.ts)?.copy_delays(g))
@@ -1222,6 +1289,9 @@ pub fn c2d(g: &Lti, ts: f64, method: &str) -> Result<Lti> {
     if g.is_lft() {
         return Err(internal_error("c2d"));
     }
+    if g.is_unc() {
+        return super::uncertain::map_plant(g, |p| c2d(p, ts, method));
+    }
     if ts <= 0.0 || !ts.is_finite() {
         return Err(Error::msg("the sample time must be a positive number"));
     }
@@ -1252,6 +1322,9 @@ pub fn c2d(g: &Lti, ts: f64, method: &str) -> Result<Lti> {
 pub fn d2c(g: &Lti, method: &str) -> Result<Lti> {
     if !g.is_discrete() {
         return Err(Error::msg("the system is already continuous").hint("use c2d(sys, Ts) to discretize it"));
+    }
+    if g.is_unc() {
+        return super::uncertain::map_plant(g, |p| d2c(p, method));
     }
     let ts = g.ts;
     let kind = if g.kind() == Kind::Pid { Kind::Tf } else { g.kind() };

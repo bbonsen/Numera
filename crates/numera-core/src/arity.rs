@@ -22,26 +22,27 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "grid" | "str2sym" | "simplify" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "double" | "vpa" | "sym2poly" | "isAlways" | "assumptions" |
         "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "stepinfo" | "margin" | "piddata" | "pidstddata" |
         "hsvd" | "allmargin" | "simulate" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "ischar" | "isfinite" | "isinf" | "digits" |
-        "hankelsv" | "hinfnorm" => 1,
+        "hankelsv" | "hinfnorm" | "robstab" | "wcgain" => 1,
         "round" | "size" | "diag" | "find" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
         "trapz" | "dot" | "cross" | "norm" | "rank" | "roots" | "polyval" | "conv" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
         "histcounts" | "meshgrid" | "sym" | "collect" | "solve" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
-        "kroneckerDelta" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" => 2,
+        "kroneckerDelta" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" => 2,
         "linspace" | "max" | "min" | "std" | "var" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "innerjoin" | "join" | "matches" | "dateshift" |
         "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "c2d" | "balred" | "loopsens" | "place" |
-        "acker" | "sort" | "hinfsyn" | "h2syn" | "ncfsyn" => 3,
-        "ode45" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lsim" | "lqr" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" |
+        "acker" | "sort" | "hinfsyn" | "h2syn" | "ncfsyn" | "colorednoise" | "mvnrnd" => 3,
+        "ode45" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" |
         "kalman" | "arx" | "mixsyn" => 4,
-        "pid" | "pidstd" | "tfest" => 5,
-        "lqe" | "idare" => 6,
-        "icare" => 7,
+        "pid" | "pidstd" | "tfest" | "uss" => 5,
+        "lqe" | "idare" | "ultidyn" | "dlqrfinite" => 6,
+        "icare" | "lqrfinite" => 7,
+        "lsim" => 8,
         "Inf" | "inf" | "NaN" | "nan" | "true" | "false" | "zeros" | "ones" | "eye" | "rand" | "randn" | "cell" | "strings" | "NaT" | "reshape" | "repmat" |
         "horzcat" | "sprintf" | "fprintf" | "printf" | "error" | "feval" | "clear" | "struct" | "cellfun" | "arrayfun" | "isequal" | "deal" | "strcat" |
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
         "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
         | "heatmap" | "surf" | "mesh" | "quiver" | "figure" | "legend" | "axis" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve"
-        | "char" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" => return Some(None),
+        | "char" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
         _ => return None,
     }))
 }

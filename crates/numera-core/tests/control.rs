@@ -625,3 +625,96 @@ fn complex_zeros_of_a_small_state_space_system() {
     );
     assert!(scalar(&it, "n") == 4.0 && scalar(&it, "r") < 1e-6 && scalar(&it, "s") < 1e-6, "{:?}", num(&it, "z"));
 }
+
+#[test]
+fn uncertain_systems_arithmetic_and_sampling() {
+    let mut it = run(
+        "k = ureal(\"k\", 2, \"Percentage\", 20); s = tf(\"s\");
+         G = tf(k, [1 k]); p0 = pole(G); pn = pole(G.NominalValue);
+         H = 1/(s + k); ph = pole(usubs(H, \"k\", 2.4));
+         G2 = tf([1 k], [1 3*k k^2]); p2 = pole(usubs(G2, \"k\", 2.4));
+         U = uss([-k 1; 0 -3], [0; 1], [1 0], 0); pu = sort(pole(usubs(U, \"k\", 1.7)));
+         rng(1); [S, v] = usample(G); ps = pole(S); kv = v.k;
+         rng(1); [S2, v2] = usample(G); same = isequal(v, v2);
+         C = usample(G, 3); n = numel(C);
+         D = ultidyn(\"D\", [1 1], \"Bound\", 0.5); P = (1 + D)/(s + 1); u = P.Uncertainty; isd = isstruct(u);",
+    );
+    close(&num(&it, "p0"), &[-2.0], 1e-9);
+    close(&num(&it, "pn"), &[-2.0], 1e-9);
+    close(&num(&it, "ph"), &[-2.4], 1e-9);
+    close(&num(&it, "p2"), &[-0.91668, -6.28332], 1e-4);
+    close(&num(&it, "pu"), &[-3.0, -1.7], 1e-9);
+    let kv = scalar(&it, "kv");
+    assert!((1.6..=2.4).contains(&kv));
+    close(&num(&it, "ps"), &[-kv], 1e-9);
+    assert_eq!(scalar(&it, "same"), 1.0);
+    assert_eq!(scalar(&it, "n"), 3.0);
+    let shown = shown(&mut it, "G");
+    assert!(shown.contains("k: real, nominal = 2, range [1.6, 2.4]"), "{shown}");
+    let err = it.eval("x = usubs(G, \"q\", 1)").unwrap_err().to_string();
+    assert!(err.contains("no uncertain element \"q\""), "{err}");
+}
+
+#[test]
+fn structured_singular_value_bounds() {
+    let it = run(
+        "M = [1 2; 3 4];
+         full = mussv(M, [2 2]); nrm = norm(M);
+         rep = mussv(M, [2 0]); rho = max(abs(eig(M)));
+         rl = mussv([0.5 1; 0.2 0.3], [-1 0; -1 0]);",
+    );
+    let (full, nrm) = (num(&it, "full"), scalar(&it, "nrm"));
+    close(&full, &[nrm, nrm], 1e-3);
+    let (rep, rho) = (num(&it, "rep"), scalar(&it, "rho"));
+    close(&rep, &[rho, rho], 1e-3);
+    let rl = num(&it, "rl");
+    assert!(rl[0] >= rl[1] - 1e-9 && (rl[0] - rl[1]).abs() < 0.02, "{rl:?}");
+}
+
+#[test]
+fn robust_stability_and_worst_case_gain() {
+    // s^3 + 3 s^2 + 2 s + k is stable for 0 < k < 6: with k = 4 ± 1 the margin is 2 (k = 6 at √2 rad/s)
+    let it = run(
+        "k = ureal(\"k\", 4, \"PlusMinus\", 1); s = tf(\"s\");
+         [m, wcu] = robstab(feedback(k/(s*(s+1)*(s+2)), 1));
+         lo = m.LowerBound; hi = m.UpperBound; w = m.CriticalFrequency; kw = wcu.k;
+         [g, gu] = wcgain(1/(s + ureal(\"a\", 2, \"Range\", [1 3]))); glo = g.LowerBound; ghi = g.UpperBound; aw = gu.a;
+         D = ultidyn(\"D\", [1 1]);
+         [g2, ~] = wcgain((1 + 0.5*D)/(s + 2)); g2lo = g2.LowerBound; g2hi = g2.UpperBound;
+         [m3, ~] = robstab(feedback(3*(1 + 0.5*D)/(s + 2), 1)); m3lo = m3.LowerBound; m3hi = m3.UpperBound;
+         [r, ru] = robgain(1/(s + ureal(\"a\", 2, \"Range\", [1 3])), 0.8); rlo = r.LowerBound; rhi = r.UpperBound;",
+    );
+    close(&[scalar(&it, "lo"), scalar(&it, "hi")], &[2.0, 2.0], 0.01);
+    close(&[scalar(&it, "w")], &[2f64.sqrt()], 0.01);
+    close(&[scalar(&it, "kw")], &[6.0], 0.01);
+    close(&[scalar(&it, "glo"), scalar(&it, "ghi"), scalar(&it, "aw")], &[1.0, 1.0, 1.0], 0.01);
+    close(&[scalar(&it, "g2lo"), scalar(&it, "g2hi")], &[0.75, 0.75], 0.01);
+    close(&[scalar(&it, "m3lo"), scalar(&it, "m3hi")], &[10.0 / 3.0, 10.0 / 3.0], 0.01);
+    close(&[scalar(&it, "rlo"), scalar(&it, "rhi")], &[0.75, 0.75], 0.01);
+}
+
+#[test]
+fn finite_horizon_lqr_and_noise() {
+    let it = run(
+        "A = [0 1; 0 0]; B = [0; 1]; Q = eye(2); R = 1;
+         [K, P, t] = lqrfinite(A, B, Q, R, zeros(2), 20); k0 = K{1}; kT = K{end}; kinf = lqr(A, B, Q, R);
+         Ad = [1 0.1; 0 1]; Bd = [0.005; 0.1];
+         [Kd, Pd] = dlqrfinite(Ad, Bd, Q, R, eye(2), 300); kd0 = Kd{1}; kdinf = dlqr(Ad, Bd, Q, R);
+         rng(7); a = randn(1, 3); rng(7); b = randn(1, 3); same = isequal(a, b);
+         w = wgn(40000, 1, 3); vw = var(w);
+         x = sin(0.01*(1:40000))'; y = awgn(x, 10, \"measured\"); snr = 10*log10(var(x)/var(y - x));
+         c = colorednoise(8192, \"brown\"); vc = var(c);
+         X = mvnrnd([1 2], [2 0.5; 0.5 1], 40000); mx = mean(X); Xc = X - mx; C = (Xc'*Xc)/40000;
+         s = tf(\"s\"); y2 = lsim(1/(s+1), ones(201,1), 0:0.05:10, \"MeasurementNoise\", 0.01); sd = std(y2(100:end));",
+    );
+    close(&num(&it, "k0"), &num(&it, "kinf"), 1e-6);
+    close(&num(&it, "kT"), &[0.0, 0.0], 1e-12);
+    close(&num(&it, "kd0"), &num(&it, "kdinf"), 1e-6);
+    assert_eq!(scalar(&it, "same"), 1.0);
+    close(&[scalar(&it, "vw")], &[10f64.powf(0.3)], 0.05);
+    close(&[scalar(&it, "snr")], &[10.0], 0.05);
+    close(&[scalar(&it, "vc")], &[1.0], 1e-6);
+    close(&num(&it, "mx"), &[1.0, 2.0], 0.05);
+    close(&num(&it, "C"), &[2.0, 0.5, 0.5, 1.0], 0.05);
+    close(&[scalar(&it, "sd")], &[0.1], 0.15);
+}
