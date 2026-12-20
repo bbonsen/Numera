@@ -231,6 +231,44 @@ pub fn minreal_ss(a: &Matrix, b: &Matrix, c: &Matrix, tol: f64) -> Result<(Matri
     Ok((a, b, c))
 }
 
+/// Diagonal state scaling that balances the rows and columns of [A B; C 0]
+/// (Osborne's iteration with powers of 2, like MATLAB's ssbal). The transfer function is unchanged.
+pub fn ssbal(a: &Matrix, b: &Matrix, c: &Matrix) -> (Matrix, Matrix, Matrix) {
+    let (mut a, mut b, mut c) = (a.clone(), b.clone(), c.clone());
+    let n = a.rows;
+    for _ in 0..40 {
+        let mut changed = false;
+        for i in 0..n {
+            let mut r = (0..n).filter(|&j| j != i).map(|j| a.get(i, j).abs()).sum::<f64>();
+            r += (0..b.cols).map(|j| b.get(i, j).abs()).sum::<f64>();
+            let mut cn = (0..n).filter(|&j| j != i).map(|j| a.get(j, i).abs()).sum::<f64>();
+            cn += (0..c.rows).map(|j| c.get(j, i).abs()).sum::<f64>();
+            if r == 0.0 || cn == 0.0 {
+                continue;
+            }
+            let d = (r / cn).sqrt().log2().round().exp2();
+            if d == 1.0 || (cn * d + r / d) >= 0.95 * (cn + r) {
+                continue;
+            }
+            changed = true;
+            for j in 0..n {
+                a.set(i, j, a.get(i, j) / d);
+                a.set(j, i, a.get(j, i) * d);
+            }
+            for j in 0..b.cols {
+                b.set(i, j, b.get(i, j) / d);
+            }
+            for j in 0..c.rows {
+                c.set(j, i, c.get(j, i) * d);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (a, b, c)
+}
+
 /// Finite generalized eigenvalues of the square pencil (M, N): M v = λ N v.
 fn pencil_eigs(m: &Matrix, n: &Matrix) -> Result<Vec<(f64, f64)>> {
     if m.rows == 0 {

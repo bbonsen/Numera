@@ -92,7 +92,7 @@ fn build(pt: Parts, ts: f64) -> Result<Lti> {
 }
 
 /// Close a state-space system through the static map u = M r + N y and keep out = S y.
-fn close(a: &Matrix, b: &Matrix, c: &Matrix, d: &Matrix, m: &Matrix, n: &Matrix, s: &Matrix) -> Result<(Matrix, Matrix, Matrix, Matrix)> {
+pub(crate) fn close(a: &Matrix, b: &Matrix, c: &Matrix, d: &Matrix, m: &Matrix, n: &Matrix, s: &Matrix) -> Result<(Matrix, Matrix, Matrix, Matrix)> {
     let e = la::sub(&la::eye(d.rows), &mm(d, n)?);
     let q = la::inv(&e).map_err(|_| Error::msg("the interconnection has an algebraic loop without delay or dynamics, so it is ill-posed"))?;
     let qc = mm(&q, c)?;
