@@ -106,6 +106,123 @@ impl C {
         }
         p.mul(self.ln()).exp()
     }
+    fn sin(self) -> C {
+        C::new(self.re.sin() * self.im.cosh(), self.re.cos() * self.im.sinh())
+    }
+    fn cos(self) -> C {
+        C::new(self.re.cos() * self.im.cosh(), -(self.re.sin() * self.im.sinh()))
+    }
+    fn tan(self) -> C {
+        self.sin().div(self.cos())
+    }
+    fn sinh(self) -> C {
+        C::new(self.re.sinh() * self.im.cos(), self.re.cosh() * self.im.sin())
+    }
+    fn cosh(self) -> C {
+        C::new(self.re.cosh() * self.im.cos(), self.re.sinh() * self.im.sin())
+    }
+    fn tanh(self) -> C {
+        self.sinh().div(self.cosh())
+    }
+    /// asin z = −i·ln(iz + √(1 − z²))
+    fn asin(self) -> C {
+        let iz = C::new(-self.im, self.re);
+        let w = iz.add(C::new(1.0, 0.0).sub(self.mul(self)).sqrt()).ln();
+        C::new(w.im, -w.re)
+    }
+    fn acos(self) -> C {
+        C::new(std::f64::consts::FRAC_PI_2, 0.0).sub(self.asin())
+    }
+    /// atan z = (i/2)·(ln(1 − iz) − ln(1 + iz))
+    fn atan(self) -> C {
+        let iz = C::new(-self.im, self.re);
+        let d = C::new(1.0, 0.0).sub(iz).ln().sub(C::new(1.0, 0.0).add(iz).ln());
+        C::new(-d.im / 2.0, d.re / 2.0)
+    }
+    fn asinh(self) -> C {
+        self.add(self.mul(self).add(C::new(1.0, 0.0)).sqrt()).ln()
+    }
+    fn acosh(self) -> C {
+        if self.im == 0.0 && self.re < 1.0 {
+            // exact on the real line: i·acos(x) on [-1, 1), acosh(-x) + iπ below
+            return if self.re >= -1.0 { C::new(0.0, self.re.acos()) } else { C::new((-self.re).acosh(), std::f64::consts::PI) };
+        }
+        let one = C::new(1.0, 0.0);
+        self.add(self.add(one).sqrt().mul(self.sub(one).sqrt())).ln()
+    }
+    fn atanh(self) -> C {
+        if self.im == 0.0 && self.re.abs() > 1.0 {
+            // real x beyond ±1: the branch approached from above, as C99 and Octave do
+            return C::new(0.5 * ((1.0 + self.re) / (1.0 - self.re)).abs().ln(), std::f64::consts::FRAC_PI_2);
+        }
+        let one = C::new(1.0, 0.0);
+        let d = one.add(self).ln().sub(one.sub(self).ln());
+        C::new(d.re / 2.0, d.im / 2.0)
+    }
+    fn log10(self) -> C {
+        let l = self.ln();
+        C::new(l.re / std::f64::consts::LN_10, l.im / std::f64::consts::LN_10)
+    }
+    fn log2(self) -> C {
+        let l = self.ln();
+        C::new(l.re / std::f64::consts::LN_2, l.im / std::f64::consts::LN_2)
+    }
+    fn sign(self) -> C {
+        let r = self.abs();
+        if r == 0.0 { C::new(0.0, 0.0) } else { C::new(self.re / r, self.im / r) }
+    }
+    /// MATLAB's order for complex values: by magnitude, then by angle.
+    fn order(self, o: C) -> std::cmp::Ordering {
+        self.abs().total_cmp(&o.abs()).then(self.arg().total_cmp(&o.arg()))
+    }
+}
+
+/// Determinant by LU with partial pivoting.
+fn det(z: &(Matrix, Matrix)) -> Result<C> {
+    let n = z.0.rows;
+    if n != z.0.cols {
+        return Err(Error::msg("det needs a square matrix"));
+    }
+    let mut a: Vec<C> = (0..n * n).map(|k| C::new(z.0.data[k], z.1.data[k])).collect();
+    let at = |r: usize, c: usize| c * n + r;
+    let mut d = C::new(1.0, 0.0);
+    for k in 0..n {
+        let p = (k..n).max_by(|&x, &y| a[at(x, k)].abs().total_cmp(&a[at(y, k)].abs())).unwrap();
+        if a[at(p, k)].abs() == 0.0 {
+            return Ok(C::new(0.0, 0.0));
+        }
+        if p != k {
+            for c in 0..n {
+                a.swap(at(p, c), at(k, c));
+            }
+            d = C::new(-d.re, -d.im);
+        }
+        let piv = a[at(k, k)];
+        d = d.mul(piv);
+        for r in k + 1..n {
+            let f = a[at(r, k)].div(piv);
+            for c in k..n {
+                a[at(r, c)] = a[at(r, c)].sub(f.mul(a[at(k, c)]));
+            }
+        }
+    }
+    Ok(d)
+}
+
+/// A complex function of a real argument that leaves the real line outside `domain`
+/// (asin(2), log(-1)): Some(complex result) when any element is outside it.
+fn off_domain(a: &[Value], domain: fn(f64) -> bool, f: fn(C) -> C) -> Option<Result<Vec<Value>>> {
+    match a.first() {
+        Some(v @ Value::Complex(_)) => Some(parts(v).map(|z| vec![map(&z, f)])),
+        Some(v @ (Value::Num(_) | Value::Bool(_))) => {
+            let m = v.as_matrix().ok()?;
+            if m.data.iter().all(|&x| domain(x) || x.is_nan()) {
+                return None;
+            }
+            Some(parts(v).map(|z| vec![map(&z, f)]))
+        }
+        _ => None,
+    }
 }
 
 /// A numeric value from real and imaginary parts: real if every imaginary part is 0.
@@ -415,15 +532,151 @@ pub fn register(it: &mut Interpreter) {
         Some(Value::Complex(z)) => Some(Ok(vec![map(&(z.re.clone(), z.im.clone()), C::exp)])),
         _ => None,
     });
-    extend(it, "sqrt", "sqrt(x) — square root; negative numbers give complex results: sqrt(-4) = 2i", |_, a, _, _| match a.first() {
-        Some(v @ Value::Complex(_)) => Some(parts(v).map(|z| vec![map(&z, C::sqrt)])),
-        Some(Value::Num(m)) if m.data.iter().any(|&x| x < 0.0) => Some(parts(&a[0]).map(|z| vec![map(&z, C::sqrt)])),
+    extend(it, "sqrt", "sqrt(x) — square root; negative numbers give complex results: sqrt(-4) = 2i", |_, a, _, _| off_domain(a, |x| x >= 0.0, C::sqrt));
+    extend(it, "log", "log(x) — natural logarithm; negative numbers give complex results: log(-1) = πi", |_, a, _, _| off_domain(a, |x| x >= 0.0, C::ln));
+    extend(it, "log10", "log10(x) — base-10 logarithm (complex for negative or complex x)", |_, a, _, _| off_domain(a, |x| x >= 0.0, C::log10));
+    extend(it, "log2", "log2(x) — base-2 logarithm (complex for negative or complex x)", |_, a, _, _| off_domain(a, |x| x >= 0.0, C::log2));
+    extend(it, "asin", "asin(x) — inverse sine; complex for |x| > 1 or complex x", |_, a, _, _| off_domain(a, |x| x.abs() <= 1.0, C::asin));
+    extend(it, "acos", "acos(x) — inverse cosine; complex for |x| > 1 or complex x", |_, a, _, _| off_domain(a, |x| x.abs() <= 1.0, C::acos));
+    type F = fn(C) -> C;
+    let complex_only: [(&str, F); 7] = [("sin", C::sin), ("cos", C::cos), ("tan", C::tan), ("sinh", C::sinh), ("cosh", C::cosh), ("tanh", C::tanh), ("atan", C::atan)];
+    for (name, f) in complex_only {
+        if let Some(old) = it.builtin_fn(name) {
+            let help = it.builtin_help(name).unwrap_or("");
+            it.register(name, help, move |it, a, nargout| match a.first() {
+                Some(v @ Value::Complex(_)) => Ok(vec![map(&parts(v)?, f)]),
+                _ => old(it, a, nargout),
+            });
+        }
+    }
+    // inverse hyperbolic functions, real where they can be
+    type InverseHyperbolic = (&'static str, &'static str, F, fn(f64) -> f64, fn(f64) -> bool);
+    let inverse_hyperbolic: [InverseHyperbolic; 3] = [
+        ("asinh", "asinh(x) — inverse hyperbolic sine (complex x too)", C::asinh, f64::asinh, |_| true),
+        ("acosh", "acosh(x) — inverse hyperbolic cosine; complex for x < 1", C::acosh, f64::acosh, |x| x >= 1.0),
+        ("atanh", "atanh(x) — inverse hyperbolic tangent; complex for |x| > 1", C::atanh, f64::atanh, |x| x.abs() <= 1.0),
+    ];
+    for (name, help, f, real, domain) in inverse_hyperbolic {
+        it.register(name, help, move |_, a, _| {
+            let v = arg(&a, 0)?;
+            if let Value::Complex(_) = v {
+                return Ok(vec![map(&parts(v)?, f)]);
+            }
+            let m = v.to_matrix()?;
+            if m.data.iter().all(|&x| domain(x) || x.is_nan()) {
+                Ok(vec![Value::Num(m.map(real))])
+            } else {
+                Ok(vec![map(&parts(v)?, f)])
+            }
+        });
+    }
+    extend(it, "sign", "sign(x) — −1, 0 or 1; for complex z, z/|z|", |_, a, _, _| match a.first() {
+        Some(v @ Value::Complex(_)) => Some(parts(v).map(|z| vec![map(&z, C::sign)])),
         _ => None,
     });
-    extend(it, "log", "log(x) — natural logarithm; negative numbers give complex results: log(-1) = πi", |_, a, _, _| match a.first() {
-        Some(v @ Value::Complex(_)) => Some(parts(v).map(|z| vec![map(&z, C::ln)])),
-        Some(Value::Num(m)) if m.data.iter().any(|&x| x < 0.0) => Some(parts(&a[0]).map(|z| vec![map(&z, C::ln)])),
+    for (name, f) in [("isnan", (|z: C| z.re.is_nan() || z.im.is_nan()) as fn(C) -> bool), ("isinf", |z: C| z.re.is_infinite() || z.im.is_infinite()), ("isfinite", |z: C| z.re.is_finite() && z.im.is_finite())] {
+        let help = it.builtin_help(name).unwrap_or(match name {
+            "isinf" => "isinf(x) — true where x is Inf or -Inf",
+            _ => "isfinite(x) — true where x is neither Inf nor NaN",
+        });
+        it.register(name, help, move |_, a, _| {
+            let z = parts(arg(&a, 0)?)?;
+            Ok(vec![Value::Bool(real_map(&z, |c| f(c) as u8 as f64))])
+        });
+    }
+    extend(it, "det", "det(A) — determinant (complex A too)", |_, a, _, _| match a.first() {
+        Some(v @ Value::Complex(_)) => Some(parts(v).and_then(|z| det(&z)).map(|d| vec![complex_val(Matrix::scalar(d.re), Matrix::scalar(d.im))])),
         _ => None,
+    });
+    extend(it, "inv", "inv(A) — matrix inverse, complex A too (prefer A\\b for solving systems)", |_, a, _, _| match a.first() {
+        Some(v @ Value::Complex(_)) => Some((|| {
+            let z = parts(v)?;
+            let n = z.0.rows;
+            if n != z.0.cols {
+                return Err(Error::msg("inv needs a square matrix"));
+            }
+            let (re, im) = solve(&z, &(Matrix::eye(n, n), Matrix::zeros(n, n)))?;
+            Ok(vec![complex_val(re, im)])
+        })()),
+        _ => None,
+    });
+    extend(it, "norm", "norm(v) — 2-norm of a vector (complex too) or a matrix", |_, a, _, _| match (a.first(), a.len()) {
+        (Some(Value::Complex(z)), 1) if z.re.rows == 1 || z.re.cols == 1 => {
+            Some(Ok(vec![Value::scalar(z.re.data.iter().zip(&z.im.data).map(|(r, i)| r * r + i * i).sum::<f64>().sqrt())]))
+        }
+        (Some(Value::Complex(_)), _) => Some(Err(Error::msg("norm of a complex matrix is not supported yet").hint("norm(abs(A)) gives a bound; vectors work"))),
+        _ => None,
+    });
+    extend(it, "dot", "dot(a, b) — dot product of two vectors, sum(conj(a) .* b) for complex input", |_, a, _, _| {
+        if !a.iter().any(|v| matches!(v, Value::Complex(_))) {
+            return None;
+        }
+        Some((|| {
+            let x = parts(arg(a, 0)?)?;
+            let y = parts(arg(a, 1)?)?;
+            if x.0.numel() != y.0.numel() {
+                return Err(Error::msg("dot needs two vectors of the same length"));
+            }
+            let s = (0..x.0.numel()).fold(C::new(0.0, 0.0), |acc, k| acc.add(C::new(x.0.data[k], -x.1.data[k]).mul(C::new(y.0.data[k], y.1.data[k]))));
+            Ok(vec![complex_val(Matrix::scalar(s.re), Matrix::scalar(s.im))])
+        })())
+    });
+    extend(it, "polyval", "polyval(p, x) — evaluate a polynomial (highest power first; complex p or x too)", |_, a, _, _| {
+        if !a.iter().take(2).any(|v| matches!(v, Value::Complex(_))) {
+            return None;
+        }
+        Some((|| {
+            let p = to_pairs(arg(a, 0)?)?;
+            let x = parts(arg(a, 1)?)?;
+            Ok(vec![map(&x, |z| p.iter().fold(C::new(0.0, 0.0), |acc, &(r, i)| acc.mul(z).add(C::new(r, i))))])
+        })())
+    });
+    for (name, is_max) in [("max", true), ("min", false)] {
+        if let (Some(old), Some(help)) = (it.builtin_fn(name), it.builtin_help(name)) {
+            it.register(name, help, move |it, a, nargout| match (a.first(), a.len()) {
+                (Some(Value::Complex(z)), 1) => {
+                    // by magnitude, then angle (as MATLAB); per column for a matrix
+                    let (rows, cols) = z.size();
+                    let (n, groups) = if rows == 1 || cols == 1 { (rows * cols, 1) } else { (rows, cols) };
+                    let (mut re, mut im, mut idx) = (vec![], vec![], vec![]);
+                    for g in 0..groups {
+                        let cs: Vec<C> = (0..n).map(|k| C::new(z.re.data[g * n + k], z.im.data[g * n + k])).collect();
+                        let best = (0..n).reduce(|b, k| {
+                            let o = cs[k].order(cs[b]);
+                            if (is_max && o.is_gt()) || (!is_max && o.is_lt()) { k } else { b }
+                        });
+                        let Some(b) = best else { return Ok(vec![Value::Num(Matrix::empty())]) };
+                        re.push(cs[b].re);
+                        im.push(cs[b].im);
+                        idx.push((b + 1) as f64);
+                    }
+                    let shape = |v: Vec<f64>| Matrix::row_vec(v);
+                    let mut out = vec![complex_val(shape(re), shape(im))];
+                    if nargout > 1 {
+                        out.push(Value::Num(shape(idx)));
+                    }
+                    Ok(out)
+                }
+                (Some(Value::Complex(_)), _) => Err(Error::msg(format!("{name} of complex values takes one argument"))),
+                _ => old(it, a, nargout),
+            });
+        }
+    }
+    extend(it, "sort", "sort(v) — ascending sort; sort(v, \"descend\"); [s, i] = sort(v); complex values by magnitude, then angle", |_, a, nargout, _| {
+        let Some(Value::Complex(z)) = a.first() else { return None };
+        if z.re.rows != 1 && z.re.cols != 1 {
+            return Some(Err(Error::msg("sort of a complex matrix is not supported yet; sort a vector")));
+        }
+        let descend = matches!(a.get(1), Some(Value::Str(s)) if s.eq_ignore_ascii_case("descend"));
+        let cs: Vec<C> = (0..z.numel()).map(|k| C::new(z.re.data[k], z.im.data[k])).collect();
+        let mut order: Vec<usize> = (0..cs.len()).collect();
+        order.sort_by(|&x, &y| if descend { cs[y].order(cs[x]) } else { cs[x].order(cs[y]) });
+        let pick = |f: fn(&C) -> f64| Matrix::new(z.re.rows, z.re.cols, order.iter().map(|&k| f(&cs[k])).collect());
+        let mut out = vec![complex_val(pick(|c| c.re), pick(|c| c.im))];
+        if nargout > 1 {
+            out.push(Value::Num(Matrix::new(z.re.rows, z.re.cols, order.iter().map(|&k| (k + 1) as f64).collect())));
+        }
+        Some(Ok(out))
     });
     extend(it, "prod", "prod(v) — product of elements (per column for a matrix; complex too)", |_, a, _, _| {
         let Some(Value::Complex(z)) = a.first() else { return None };
@@ -446,7 +699,7 @@ pub fn register(it: &mut Interpreter) {
         _ => None,
     });
     // functions that act on real and imaginary parts separately
-    for name in ["sum", "mean", "cumsum", "diff", "reshape", "repmat", "diag", "trace", "transpose", "round", "fix", "floor", "ceil", "fliplr", "flipud", "trapz"] {
+    for name in ["sum", "mean", "cumsum", "diff", "reshape", "flip", "circshift", "repmat", "diag", "trace", "transpose", "round", "fix", "floor", "ceil", "fliplr", "flipud", "trapz"] {
         if let Some(help) = it.builtin_help(name) {
             extend(it, name, help, partwise);
         }

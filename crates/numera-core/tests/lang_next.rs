@@ -343,7 +343,7 @@ fn complex_numbers() {
     assert_eq!(it.eval("z = 3 - 4i").unwrap(), "z = 3 - 4i\n");
     assert_eq!(it.eval("z = [1+2i, 3; 0.5i, 4]").unwrap(), "z =\n\n        1 + 2i        3 + 0i\n   0 + 0.5000i        4 + 0i\n\n");
     assert_eq!(it.eval("disp(1i)").unwrap(), "0 + 1i\n");
-    let e = it.eval("y = sin(1i)").unwrap_err();
+    let e = it.eval("y = mod(1i, 2)").unwrap_err();
     assert!(e.hint.unwrap().contains("real(z)"));
     // control: complex poles are complex values, and complex poles are accepted
     let it = run("p = pole(tf(1, [1 2 5])); G = zpk([], [-1+2i, -1-2i], 5); q = pole(G); [~, d] = tfdata(G);");
