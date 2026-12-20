@@ -178,3 +178,62 @@ pub fn idare(a: &Matrix, b: &Matrix, q: &Matrix, r: &Matrix, s: Option<&Matrix>,
     }
     Ok((x, k, l))
 }
+
+/// Riccati differential equation of the finite-horizon LQR problem
+/// min ∫₀ᵀ (x'Qx + u'Ru) dt + x(T)'F x(T):  -dP/dt = A'P + PA - PBR⁻¹B'P + Q, P(T) = F.
+/// Solved backward on `n` equal steps with the Hamiltonian exponential, restarting from
+/// [I; P] at every step (stable for long horizons). Returns the times and P(t).
+pub fn rde(a: &Matrix, b: &Matrix, q: &Matrix, r: &Matrix, f: &Matrix, tf: f64, n: usize) -> Result<(Vec<f64>, Vec<Matrix>)> {
+    let nx = a.rows;
+    check(a, b, q, r, &Matrix::zeros(nx, b.cols))?;
+    if f.rows != nx || f.cols != nx || !f.is_symmetric() {
+        return Err(Error::msg(format!("the final weight F must be a symmetric {nx}×{nx} matrix")));
+    }
+    if !tf.is_finite() || tf <= 0.0 {
+        return Err(Error::msg("the horizon T must be a positive number"));
+    }
+    let s = mm(b, &la::solve(r, &b.transpose()).map_err(|_| Error::msg("R must be invertible"))?)?;
+    let h = la::blocks(&[&[a, &la::scale(&s, -1.0)], &[&la::scale(q, -1.0), &la::scale(&a.transpose(), -1.0)]]);
+    let tau = tf / n as f64;
+    let e = crate::builtins::expm(&la::scale(&h, -tau))?;
+    let mut p = f.clone();
+    let mut ps = vec![p.clone()];
+    let i = la::eye(nx);
+    for _ in 0..n {
+        let xy = mm(&e, &la::blocks(&[&[&i], &[&p]]))?;
+        let x = la::part(&xy, 0, nx, 0, nx);
+        let y = la::part(&xy, nx, 2 * nx, 0, nx);
+        p = la::symmetrize(&la::solve(&x.transpose(), &y.transpose()).map_err(|_| Error::msg("the Riccati differential equation has a finite escape time on this horizon"))?.transpose());
+        if p.data.iter().any(|v| !v.is_finite()) {
+            return Err(Error::msg("the Riccati differential equation has a finite escape time on this horizon"));
+        }
+        ps.push(p.clone());
+    }
+    ps.reverse();
+    let t = (0..=n).map(|k| tf * k as f64 / n as f64).collect();
+    Ok((t, ps))
+}
+
+/// Discrete finite-horizon LQR: P_N = F, P_k = A'P A - A'P B (R + B'P B)⁻¹ B'P A + Q.
+/// Returns P_0 … P_N and the gains K_0 … K_{N-1} (u_k = -K_k x_k).
+pub fn dre(a: &Matrix, b: &Matrix, q: &Matrix, r: &Matrix, f: &Matrix, n: usize) -> Result<(Vec<Matrix>, Vec<Matrix>)> {
+    let nx = a.rows;
+    check(a, b, q, r, &Matrix::zeros(nx, b.cols))?;
+    if f.rows != nx || f.cols != nx || !f.is_symmetric() {
+        return Err(Error::msg(format!("the final weight F must be a symmetric {nx}×{nx} matrix")));
+    }
+    let mut p = f.clone();
+    let mut ps = vec![p.clone()];
+    let mut ks = Vec::new();
+    for _ in 0..n {
+        let bp = mm(&b.transpose(), &p)?;
+        let k = la::solve(&la::add(r, &mm(&bp, b)?), &mm(&bp, a)?).map_err(|_| Error::msg("R + B'PB became singular"))?;
+        let acl = la::sub(a, &mm(b, &k)?);
+        p = la::symmetrize(&la::add(&la::add(&mm(&acl.transpose(), &mm(&p, &acl)?)?, &mm(&k.transpose(), &mm(r, &k)?)?), q));
+        ps.push(p.clone());
+        ks.push(k);
+    }
+    ps.reverse();
+    ks.reverse();
+    Ok((ps, ks))
+}

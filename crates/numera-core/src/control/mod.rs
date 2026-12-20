@@ -11,11 +11,14 @@ pub mod design;
 pub mod ident;
 pub mod la;
 pub mod lti;
+pub mod mu;
+pub mod noise;
 pub mod pid;
 pub mod poly;
 pub mod reduce;
 pub mod riccati;
 pub mod robust;
+pub mod uncertain;
 
 pub use lti::{Kind, Lti, Model};
 
@@ -216,9 +219,24 @@ pub fn get_field(g: &Lti, name: &str) -> Result<Value> {
         ("ti", Some(p)) => Value::scalar(if p.1 == 0.0 { f64::INFINITY } else { p.0 / p.1 }),
         ("td", Some(p)) => Value::scalar(if p.0 == 0.0 { 0.0 } else { p.2 / p.0 }),
         ("n", Some(p)) => Value::scalar(if p.3 == 0.0 { f64::INFINITY } else { p.2 / p.0 / p.3 }),
+        ("nominalvalue", _) => sys_val(g.nominal()?),
+        ("uncertainty", _) => match &uncertain::as_lft(g)?.model {
+            Model::Unc(u) => {
+                let mut fields = Vec::new();
+                for at in &u.atoms {
+                    let v = match at.kind {
+                        uncertain::AtomKind::Real { nominal, lo, hi } => uncertain::ureal(&at.name, nominal, lo, hi)?,
+                        uncertain::AtomKind::Dyn { rows, cols, bound } => uncertain::ultidyn(&at.name, rows, cols, bound, g.ts)?,
+                    };
+                    fields.push((at.name.as_str(), sys_val(v)));
+                }
+                record(fields)
+            }
+            _ => record(vec![]),
+        },
         _ => {
             return Err(Error::msg(format!("a {} model has no property \"{name}\"", g.type_name()))
-                .hint("properties: InputDelay, OutputDelay, IODelay, InternalDelay, Ts, A, B, C, D, num, den; PID: Kp, Ki, Kd, Tf, Ti, Td, N"))
+                .hint("properties: InputDelay, OutputDelay, IODelay, InternalDelay, Ts, A, B, C, D, num, den; PID: Kp, Ki, Kd, Tf, Ti, Td, N;\n  uncertain: NominalValue, Uncertainty"))
         }
     })
 }
@@ -405,13 +423,19 @@ fn time_response(it: &mut Interpreter, a: Vec<Value>, nargout: usize, which: Res
         Resp::Step => "Step response",
         Resp::Impulse => "Impulse response",
     };
+    if spec.is_none() && gs.iter().any(|g| g.is_unc()) {
+        // the time range of the nominal models, not of the slowest sample
+        let tf = gs.iter().map(|g| g.nominal().and_then(|n| analysis::default_tfinal(&n))).collect::<Result<Vec<_>>>()?.into_iter().fold(0.0, f64::max);
+        spec = Some(Matrix::scalar(tf * 1.5));
+    }
+    let (gs, labels) = expand_for_plot(it, gs)?;
     let mut fig = axes(title, "time [s]", "amplitude");
     for (i, g) in gs.iter().enumerate() {
         let t = analysis::time_vector(g, spec.as_ref())?;
         let y = run(g, &t)?;
         let kind = if g.is_discrete() { PlotKind::Stairs } else { PlotKind::Line };
         for j in 0..y.cols {
-            let lbl = match (label(&gs, i), y.cols > 1) {
+            let lbl = match (labels[i].clone(), y.cols > 1) {
                 (Some(l), true) => Some(format!("{l}, y{}", j + 1)),
                 (Some(l), false) => Some(l),
                 (None, true) => Some(format!("y{}", j + 1)),
@@ -444,11 +468,43 @@ fn lsim(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value
     } else {
         return Err(Error::msg(format!("the input u must have one value per time point ({n}) for each of the {m} inputs, got {}×{}", u.rows, u.cols)));
     };
-    let x0 = match a.get(3) {
+    // trailing options: "ProcessNoise", Q (added to the inputs), "MeasurementNoise", R (added to the outputs)
+    let nopt = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
+    let x0 = match a.get(3).filter(|_| nopt > 3) {
         Some(v) => Some(v.to_matrix()?.data),
         None => None,
     };
-    let y = analysis::simulate(&g, &u, &t, x0.as_deref())?;
+    let (mut qn, mut rn) = (None, None);
+    let mut i = nopt;
+    while i < a.len() {
+        let key = opt_str(&a, i).unwrap_or_default();
+        let v = arg(&a, i + 1).map_err(|_| Error::msg(format!("missing the value of \"{key}\"")))?.to_matrix()?;
+        match key.as_str() {
+            "processnoise" => qn = Some(v),
+            "measurementnoise" => rn = Some(v),
+            _ => return Err(Error::msg(format!("unknown option \"{key}\"")).hint("lsim options: \"ProcessNoise\", Q and \"MeasurementNoise\", R (covariances per sample)")),
+        }
+        i += 2;
+    }
+    let p = g.io().0;
+    let cov = |m: Option<Matrix>, k: usize, what: &str| -> Result<Option<Matrix>> {
+        match m {
+            None => Ok(None),
+            Some(m) if m.is_scalar() => Ok(Some(Matrix::eye(k, k).map(|x| x * m.data[0]))),
+            Some(m) if m.rows == k && m.cols == k => Ok(Some(m)),
+            Some(m) => Err(Error::msg(format!("the {what} covariance must be a scalar or {k}×{k}, got {}×{}", m.rows, m.cols))),
+        }
+    };
+    let (qn, rn) = (cov(qn, m, "process noise")?, cov(rn, p, "measurement noise")?);
+    let mut rnd = uncertain::Rand(&mut it.rng_state);
+    let u_sim = match &qn {
+        Some(q) => la::add(&u, &noise::mvn(&vec![0.0; m], q, n, &mut rnd)?),
+        None => u.clone(),
+    };
+    let mut y = analysis::simulate(&g, &u_sim, &t, x0.as_deref())?;
+    if let Some(r) = &rn {
+        y = la::add(&y, &noise::mvn(&vec![0.0; p], r, n, &mut rnd)?);
+    }
     if nargout > 0 {
         return Ok(vec![num(y), col(t)]);
     }
@@ -516,12 +572,13 @@ fn bode(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value
         return Ok(vec![col(mag), col(ph), col(w)]);
     }
     let (mut mp, mut pp) = bode_figure();
+    let (gs, labels) = expand_for_plot(it, gs)?;
     for (i, g) in gs.iter().enumerate() {
         let w = clip_nyquist(g, &w);
         let (mag, ph) = FreqResp::new(g)?.bode(&w);
-        mp.series.push(Series { x: w.clone(), y: mag.iter().map(|m| 20.0 * m.log10()).collect(), label: label(&gs, i), kind: PlotKind::Line });
+        mp.series.push(Series { x: w.clone(), y: mag.iter().map(|m| 20.0 * m.log10()).collect(), label: labels[i].clone(), kind: PlotKind::Line });
         // labelled for the hover readout; the magnitude panel carries the legend
-        pp.series.push(Series { x: w, y: ph, label: label(&gs, i), kind: PlotKind::Line });
+        pp.series.push(Series { x: w, y: ph, label: labels[i].clone(), kind: PlotKind::Line });
     }
     pp.legend_loc = crate::plot::LegendLoc::Hidden;
     it.push_figure(Figure { title: Some("Bode diagram".into()), panels: vec![mp, pp], ..Default::default() });
@@ -684,7 +741,7 @@ pub fn register(it: &mut Interpreter) {
             let (a, opts) = split_opts(&a);
             let max = match a.first() {
                 Some(Value::Str(_)) => 2,
-                Some(Value::Sys(_)) => 1,
+                Some(Value::Sys(s)) if a.len() == 1 || !s.is_static() => 1,
                 _ => 3,
             };
             at_most("tf", max, a.len())?;
@@ -698,7 +755,13 @@ pub fn register(it: &mut Interpreter) {
                 };
                 return Ok(vec![sys_val(apply_opts(g, opts)?)]);
             }
+            if a.len() >= 2 && (matches!(a[0], Value::Sys(_)) || matches!(a[1], Value::Sys(_))) {
+                // uncertain coefficients
+                let g = uncertain::tf(&coef_sys(&a[0])?, &coef_sys(&a[1])?, ts_arg(a, 2)?)?;
+                return Ok(vec![sys_val(g)]);
+            }
             let g = match (arg(a, 0)?, a.len()) {
+                (Value::Sys(s), _) if s.is_unc() => (**s).clone(),
                 (Value::Sys(s), _) => s.to_kind(Kind::Tf)?,
                 (v, 1) => gain_of(&v.to_matrix()?, 0.0)?,
                 (v, _) => {
@@ -748,7 +811,16 @@ pub fn register(it: &mut Interpreter) {
         "sys = ss(A, B, C, D) — state-space model x' = Ax + Bu, y = Cx + Du; ss(A, B, C, D, Ts) — discrete.\n  ss(sys) converts a tf, zpk or pid model (minimal realization); ss(D) is a static gain.\n  Options: \"InputDelay\", \"OutputDelay\" (seconds, one per input/output).",
         |_, a, _| {
             let (a, opts) = split_opts(&a);
-            at_most("ss", if matches!(a.first(), Some(Value::Sys(_))) { 1 } else { 5 }, a.len())?;
+            at_most("ss", if matches!(a.first(), Some(Value::Sys(s)) if !s.is_static()) { 1 } else { 5 }, a.len())?;
+            if a.len() == 1 {
+                if let Value::Sys(s) = &a[0] {
+                    return Ok(vec![sys_val(apply_opts(s.to_kind(Kind::Ss)?, opts)?)]);
+                }
+            }
+            if a.len() >= 4 && a[..4].iter().any(|v| matches!(v, Value::Sys(_))) {
+                let g = uncertain::ss(&coef_sys(&a[0])?, &coef_sys(&a[1])?, &coef_sys(&a[2])?, &coef_sys(&a[3])?, ts_arg(a, 4)?)?;
+                return Ok(vec![sys_val(g)]);
+            }
             if let Value::Sys(s) = arg(a, 0)? {
                 return Ok(vec![sys_val(apply_opts(s.to_kind(Kind::Ss)?, opts)?)]);
             }
@@ -850,7 +922,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "lsim",
-        "lsim(sys, u, t) — simulate the response to input u at evenly spaced times t (zero-order hold);\n  lsim(sys, u, t, x0) from initial state x0. [y, t] = lsim(...) returns it instead of plotting.",
+        "lsim(sys, u, t) — simulate the response to input u at evenly spaced times t (zero-order hold);\n  lsim(sys, u, t, x0) from initial state x0. [y, t] = lsim(...) returns it instead of plotting.\n  Noise: lsim(..., \"ProcessNoise\", Q, \"MeasurementNoise\", R) adds zero-mean Gaussian noise with covariance Q to the\n  inputs and R to the outputs at every sample (repeatable after rng(seed)).",
         lsim,
     );
     it.register(
@@ -1342,6 +1414,8 @@ fn allmargin_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Res
 
 fn register_more(it: &mut Interpreter) {
     register_robust(it);
+    register_uncertain(it);
+    register_noise(it);
     it.register(
         "arx",
         "[G, fit] = arx(y, u, Ts, [na nb nk]) — ARX model y[k] + a1 y[k-1] + … = b1 u[k-nk] + … fitted by least squares\n  to sampled output y and input u; G is a discrete transfer function, fit the simulation fit in percent.",
@@ -1525,6 +1599,451 @@ fn register_robust(it: &mut Interpreter) {
             let n = g.io().0;
             let cl = lti::feedback(&lti::series(&k, &g)?, &Lti::gain_matrix(&Matrix::eye(n, n), g.ts), -1.0)?;
             Ok(vec![sys_val(k), sys_val(cl), Value::scalar(gam)])
+        },
+    );
+}
+
+// ------------------------------------------------------------ uncertain systems
+
+/// A coefficient argument as a system: uncertain values as they are, numbers as static gains.
+fn coef_sys(v: &Value) -> Result<Lti> {
+    match v {
+        Value::Sys(s) => Ok((**s).clone()),
+        Value::Num(m) | Value::Bool(m) => Ok(Lti::gain_matrix(m, 0.0)),
+        other => Err(Error::msg(format!("expected numbers or uncertain values, got a {}", other.type_name()))),
+    }
+}
+
+fn name_arg(a: &[Value], what: &str) -> Result<String> {
+    match a.first() {
+        Some(Value::Str(s)) if !s.is_empty() => Ok(s.to_string()),
+        _ => Err(Error::msg(format!("{what} needs a name first")).hint("e.g. ureal(\"k\", 2, \"Percentage\", 20)")),
+    }
+}
+
+fn ureal_builtin(a: &[Value]) -> Result<Vec<Value>> {
+    let name = name_arg(a, "ureal")?;
+    let nominal = arg(a, 1).map_err(|_| Error::msg("ureal needs a nominal value"))?.as_scalar()?;
+    let (lo, hi) = match (opt_str(a, 2).as_deref(), a.get(3)) {
+        (None, _) if a.len() == 2 => (nominal - 1.0, nominal + 1.0),
+        (Some("percentage" | "percent"), Some(v)) => {
+            let p = v.to_matrix()?;
+            let (pl, ph) = if p.numel() == 2 { (p.data[0], p.data[1]) } else { (v.as_scalar()?, v.as_scalar()?) };
+            let span = |q: f64| nominal.abs() * q / 100.0;
+            (nominal - span(pl.abs()), nominal + span(ph.abs()))
+        }
+        (Some("plusminus"), Some(v)) => {
+            let p = v.to_matrix()?;
+            if p.numel() == 2 { (nominal + p.data[0].min(0.0), nominal + p.data[1].max(0.0)) } else { (nominal - v.as_scalar()?.abs(), nominal + v.as_scalar()?.abs()) }
+        }
+        (Some("range"), Some(v)) => {
+            let p = v.to_matrix()?;
+            if p.numel() != 2 {
+                return Err(Error::msg("give the range as [low high]"));
+            }
+            (p.data[0], p.data[1])
+        }
+        _ => return Err(Error::msg("ureal takes the uncertainty as \"Percentage\", \"PlusMinus\" or \"Range\"").hint("e.g. ureal(\"k\", 2, \"Percentage\", 20) or ureal(\"k\", 2, \"Range\", [1 3])")),
+    };
+    Ok(vec![sys_val(uncertain::ureal(&name, nominal, lo, hi)?)])
+}
+
+fn ultidyn_builtin(a: &[Value]) -> Result<Vec<Value>> {
+    let name = name_arg(a, "ultidyn")?;
+    let size = match a.get(1) {
+        Some(Value::Num(m)) => m.clone(),
+        _ => Matrix::row_vec(vec![1.0, 1.0]),
+    };
+    let (rows, cols) = match size.numel() {
+        1 => (size.data[0], size.data[0]),
+        2 => (size.data[0], size.data[1]),
+        _ => return Err(Error::msg("give the size as [outputs inputs]").hint("e.g. ultidyn(\"D\", [1 1])")),
+    };
+    if rows.fract() != 0.0 || cols.fract() != 0.0 || rows < 1.0 || cols < 1.0 {
+        return Err(Error::msg("the size must be whole numbers of at least 1"));
+    }
+    let mut bound = 1.0;
+    let mut ts = 0.0;
+    let mut i = if matches!(a.get(1), Some(Value::Num(_))) { 2 } else { 1 };
+    while i < a.len() {
+        match (opt_str(a, i).as_deref(), a.get(i + 1)) {
+            (Some("bound"), Some(v)) => bound = v.as_scalar()?,
+            (Some("ts"), Some(v)) => ts = v.as_scalar()?,
+            _ => return Err(Error::msg("ultidyn options are \"Bound\" (the gain limit) and \"Ts\"")),
+        }
+        i += 2;
+    }
+    Ok(vec![sys_val(uncertain::ultidyn(&name, rows as usize, cols as usize, bound, ts)?)])
+}
+
+fn unc_arg(a: &[Value], i: usize) -> Result<Lti> {
+    let g = sys_arg(a, i)?;
+    if !g.is_unc() {
+        return Err(Error::msg(format!("argument {} must be an uncertain system", i + 1)).hint("build one with ureal or ultidyn, e.g. k = ureal(\"k\", 2, \"Percentage\", 20); G = tf(k, [1 k])"));
+    }
+    uncertain::as_lft(&g)
+}
+
+fn unc_data(g: &Lti) -> &uncertain::Unc {
+    match &g.model {
+        Model::Unc(u) => u,
+        _ => unreachable!(),
+    }
+}
+
+/// Atom values as a struct (real atoms in their own units, dynamics as systems).
+fn values_struct(g: &Lti, vals: &[uncertain::Val], t: f64) -> Value {
+    let u = unc_data(g);
+    let fields = uncertain::named_values(u, vals, t);
+    crate::containers::struct_val(crate::containers::StructArray::scalar(fields))
+}
+
+fn margin_struct(m: &mu::Margin, keys: [&str; 3]) -> Value {
+    record(vec![(keys[0], Value::scalar(m.lower)), (keys[1], Value::scalar(m.upper)), (keys[2], Value::scalar(m.freq))])
+}
+
+fn pct(x: f64) -> String {
+    if x.is_infinite() { "∞".into() } else { format!("{}%", lti::fmt_c((x * 1000.0).round() / 10.0)) }
+}
+
+fn rand_of(it: &mut Interpreter) -> uncertain::Rand<'_> {
+    uncertain::Rand(&mut it.rng_state)
+}
+
+/// Nominal model, random instances and a worst-case one, for plots of uncertain systems.
+fn expand_for_plot(it: &mut Interpreter, gs: Vec<Lti>) -> Result<(Vec<Lti>, Vec<Option<String>>)> {
+    if !gs.iter().any(|g| g.is_unc()) {
+        let labels = (0..gs.len()).map(|i| label(&gs, i)).collect();
+        return Ok((gs, labels));
+    }
+    let mut out = Vec::new();
+    let mut labels = Vec::new();
+    for (i, g) in gs.iter().enumerate() {
+        let tag = |what: &str| if gs.len() > 1 { format!("system {}, {what}", i + 1) } else { what.to_string() };
+        if !g.is_unc() {
+            out.push(g.clone());
+            labels.push(label(&gs, i));
+            continue;
+        }
+        let g = &uncertain::as_lft(g)?;
+        let u = unc_data(g);
+        let mut rnd = rand_of(it);
+        for k in 0..20 {
+            let v = uncertain::random_vals(u, g.ts, &mut rnd)?;
+            out.push(uncertain::instance(u, g.ts, &v, 1.0)?);
+            labels.push((k == 0).then(|| tag("samples")));
+        }
+        if let Ok((v, _)) = mu::worst_instance(g, &mut rnd) {
+            out.push(uncertain::instance(u, g.ts, &v, 1.0)?);
+            labels.push(Some(tag("worst case")));
+        }
+        out.push(g.nominal()?);
+        labels.push(Some(tag("nominal")));
+    }
+    Ok((out, labels))
+}
+
+fn register_uncertain(it: &mut Interpreter) {
+    it.register(
+        "ureal",
+        "k = ureal(name, nominal, \"Percentage\", p) — uncertain real parameter within ±p % of the nominal value;\n  \"PlusMinus\", d (or [dlow dhigh]) or \"Range\", [low high] give the range otherwise (default ±1). Use it like a number:\n  G = tf(k, [1 k]), A = [-k 1; 0 -2], k*G … build uncertain systems. See usample, robstab, wcgain.",
+        |_, a, _| ureal_builtin(&a),
+    );
+    it.register(
+        "ultidyn",
+        "D = ultidyn(name, [outputs inputs]) — uncertain linear dynamics: any stable system with peak gain ≤ 1;\n  ultidyn(name, size, \"Bound\", b) for gain ≤ b. Models unmodeled dynamics, e.g. G*(1 + W*D) for a\n  multiplicative uncertainty with weight W. Option \"Ts\" makes it discrete.",
+        |_, a, _| ultidyn_builtin(&a),
+    );
+    it.register(
+        "uss",
+        "usys = uss(A, B, C, D) — uncertain state-space model from matrices that contain ureal values; uss(A, B, C, D, Ts)\n  is discrete. uss(sys) returns sys as a state-space model.",
+        |_, a, _| {
+            if a.len() == 1 {
+                let g = sys_arg(&a, 0)?;
+                return Ok(vec![sys_val(if g.is_unc() { g } else { g.to_kind(Kind::Ss)? })]);
+            }
+            if a.len() < 4 {
+                return Err(Error::msg("uss needs A, B, C and D").hint("or uss(sys)"));
+            }
+            Ok(vec![sys_val(uncertain::ss(&coef_sys(&a[0])?, &coef_sys(&a[1])?, &coef_sys(&a[2])?, &coef_sys(&a[3])?, ts_arg(&a, 4)?)?)])
+        },
+    );
+    it.register(
+        "usample",
+        "[G, values] = usample(usys) — a random instance of an uncertain system (and the values drawn, as a struct);\n  usample(usys, N) returns N instances in a cell array. Repeatable after rng(seed).",
+        |it, a, _| {
+            let g = unc_arg(&a, 0)?;
+            let n = match a.get(1) {
+                Some(v) => v.as_scalar()?,
+                None => 1.0,
+            };
+            if n < 1.0 || n.fract() != 0.0 || n > 10000.0 {
+                return Err(Error::msg("N must be a whole number from 1 to 10000"));
+            }
+            let u = unc_data(&g);
+            let mut rnd = rand_of(it);
+            let mut sys = Vec::new();
+            let mut vals = Vec::new();
+            for _ in 0..n as usize {
+                let v = uncertain::random_vals(u, g.ts, &mut rnd)?;
+                sys.push(sys_val(uncertain::instance(u, g.ts, &v, 1.0)?));
+                vals.push(values_struct(&g, &v, 1.0));
+            }
+            if n == 1.0 {
+                return Ok(vec![sys.remove(0), vals.remove(0)]);
+            }
+            use crate::containers::{cell_val, CellArray};
+            Ok(vec![cell_val(CellArray::column(sys)), cell_val(CellArray::column(vals))])
+        },
+    );
+    it.register(
+        "usubs",
+        "G = usubs(usys, name, value, …) — replace uncertain elements by values (a number for ureal, a system for\n  ultidyn); usubs(usys, S) takes the values from a struct, such as the wcu output of robstab or wcgain.\n  Elements not named stay uncertain.",
+        |_, a, _| {
+            let g = sys_arg(&a, 0)?;
+            let mut subs = Vec::new();
+            let mut add = |name: &str, v: &Value| -> Result<()> {
+                subs.push((
+                    name.to_string(),
+                    match v {
+                        Value::Sys(s) if s.is_static() && !s.is_unc() && s.io() == (1, 1) => uncertain::SubVal::Real(s.ss_data()?.3.data[0]),
+                        Value::Sys(s) => uncertain::SubVal::Sys((**s).clone()),
+                        other => uncertain::SubVal::Real(other.as_scalar()?),
+                    },
+                ));
+                Ok(())
+            };
+            match a.get(1) {
+                Some(Value::Struct(st)) => {
+                    for (name, _) in st.fields.iter().zip(0..) {
+                        if let Some(v) = st.get(0, name) {
+                            add(name, v)?;
+                        }
+                    }
+                }
+                _ => {
+                    let mut i = 1;
+                    while i < a.len() {
+                        let Some(Value::Str(name)) = a.get(i) else {
+                            return Err(Error::msg("give name, value pairs or a struct").hint("e.g. usubs(G, \"k\", 2.2)"));
+                        };
+                        let v = arg(&a, i + 1).map_err(|_| Error::msg(format!("missing the value for \"{name}\"")))?;
+                        add(name, v)?;
+                        i += 2;
+                    }
+                }
+            }
+            Ok(vec![sys_val(uncertain::substitute(&g, &subs)?)])
+        },
+    );
+    it.register(
+        "robstab",
+        "[marg, wcu] = robstab(usys) — robust stability margin of an uncertain system: marg.LowerBound is the factor by which\n  the modeled uncertainty can grow with the system guaranteed stable (from μ upper bounds), marg.UpperBound the size of\n  a destabilizing perturbation found (wcu holds its values; usubs(usys, wcu) gives that system), and\n  marg.CriticalFrequency where it goes unstable. A margin above 1 means robustly stable. Without outputs it prints a report.",
+        |it, a, n| {
+            let g = unc_arg(&a, 0)?;
+            let m = mu::robstab(&g, &mut rand_of(it))?;
+            let wcu = match &m.worst {
+                Some((v, t)) => values_struct(&g, v, *t),
+                None => record(vec![]),
+            };
+            if n == 0 {
+                let mut s = String::new();
+                if m.lower >= 1.0 {
+                    s.push_str("The system is robustly stable for the modeled uncertainty.\n");
+                } else if m.upper < 1.0 {
+                    s.push_str("The system is not robustly stable for the modeled uncertainty.\n");
+                } else {
+                    s.push_str("Robust stability for the modeled uncertainty could not be decided.\n");
+                }
+                s.push_str(&format!(" -- It can tolerate up to {} of the modeled uncertainty.\n", pct(m.lower)));
+                if m.upper.is_finite() {
+                    s.push_str(&format!(" -- There is a destabilizing perturbation amounting to {} of the modeled uncertainty.\n", pct(m.upper)));
+                    s.push_str(&format!(" -- This perturbation causes an instability at the frequency {} rad/s.\n", lti::fmt_c((m.freq * 1e4).round() / 1e4)));
+                } else {
+                    s.push_str(" -- No destabilizing perturbation was found.\n");
+                }
+                it.print(&s);
+                return Ok(vec![]);
+            }
+            Ok(vec![margin_struct(&m, ["LowerBound", "UpperBound", "CriticalFrequency"]), wcu])
+        },
+    );
+    it.register(
+        "robgain",
+        "[marg, wcu] = robgain(usys, gamma) — robust gain margin: how far the modeled uncertainty can grow (as a factor) with\n  the peak gain staying below gamma. marg.LowerBound is guaranteed, marg.UpperBound comes from a perturbation that\n  reaches gamma (wcu), marg.CriticalFrequency where. Without outputs it prints a report.",
+        |it, a, n| {
+            let g = unc_arg(&a, 0)?;
+            let gamma = arg(&a, 1).map_err(|_| Error::msg("robgain needs the gain bound gamma"))?.as_scalar()?;
+            let m = mu::robgain(&g, gamma, &mut rand_of(it))?;
+            let wcu = match &m.worst {
+                Some((v, t)) => values_struct(&g, v, *t),
+                None => record(vec![]),
+            };
+            if n == 0 {
+                let mut s = format!("The peak gain stays below {} for up to {} of the modeled uncertainty.\n", lti::fmt_c(gamma), pct(m.lower));
+                if m.upper.is_finite() {
+                    s.push_str(&format!(" -- A perturbation of {} of the modeled uncertainty reaches it (near {} rad/s).\n", pct(m.upper), lti::fmt_c((m.freq * 1e4).round() / 1e4)));
+                }
+                it.print(&s);
+                return Ok(vec![]);
+            }
+            Ok(vec![margin_struct(&m, ["LowerBound", "UpperBound", "CriticalFrequency"]), wcu])
+        },
+    );
+    it.register(
+        "wcgain",
+        "[wcg, wcu] = wcgain(usys) — worst-case peak gain over the modeled uncertainty: wcg.LowerBound is the gain of the\n  worst perturbation found (its values in wcu; usubs(usys, wcu) is that system), wcg.UpperBound a guaranteed bound\n  (μ on a frequency grid), wcg.CriticalFrequency where it peaks. bode(usys) and step(usys) show it with random samples.",
+        |it, a, n| {
+            let g = unc_arg(&a, 0)?;
+            let m = mu::wcgain(&g, &mut rand_of(it))?;
+            let wcu = match &m.worst {
+                Some((v, t)) => values_struct(&g, v, *t),
+                None => record(vec![]),
+            };
+            if n == 0 {
+                let s = format!(
+                    "Worst-case peak gain: between {} and {} (near {} rad/s); nominal {}.\n",
+                    lti::fmt_c((m.lower * 1e4).round() / 1e4),
+                    lti::fmt_c((m.upper * 1e4).round() / 1e4),
+                    lti::fmt_c((m.freq * 1e4).round() / 1e4),
+                    lti::fmt_c((robust::hinfnorm(&g.nominal()?)?.0 * 1e4).round() / 1e4)
+                );
+                it.print(&s);
+                return Ok(vec![]);
+            }
+            Ok(vec![margin_struct(&m, ["LowerBound", "UpperBound", "CriticalFrequency"]), wcu])
+        },
+    );
+    it.register(
+        "mussv",
+        "bounds = mussv(M, blk) — upper and lower bound [ub lb] of the structured singular value μ of the (complex) matrix M\n  for the block structure blk: one row per block, [-r 0] a repeated real scalar, [r 0] a repeated complex scalar,\n  [p q] a full complex p×q block. M has as many rows as the blocks have columns. 1/μ is the smallest perturbation\n  (of that structure) that makes I - M·Δ singular.",
+        |it, a, _| {
+            let mv = arg(&a, 0)?;
+            let (re, im) = match mv {
+                Value::Complex(_) => crate::complex::parts(mv)?,
+                v => {
+                    let m = v.to_matrix()?;
+                    let z = Matrix::zeros(m.rows, m.cols);
+                    (m, z)
+                }
+            };
+            let blk = arg(&a, 1).map_err(|_| Error::msg("mussv needs the block structure").hint("e.g. mussv(M, [-1 0; 1 1])"))?.to_matrix()?;
+            let blocks = mu::blocks_from_spec(&blk)?;
+            let (ub, lb) = mu::mussv(&mu::CMat { re, im }, &blocks, &mut rand_of(it))?;
+            Ok(vec![Value::Num(Matrix::row_vec(vec![ub, lb]))])
+        },
+    );
+}
+
+// ------------------------------------------------------------ noise and finite-horizon LQR
+
+fn cells(v: Vec<Value>) -> Value {
+    crate::containers::cell_val(crate::containers::CellArray::column(v))
+}
+
+fn count_arg(a: &[Value], i: usize, what: &str) -> Result<usize> {
+    let v = arg(a, i).map_err(|_| Error::msg(format!("missing {what}")))?.as_scalar()?;
+    if v < 1.0 || v.fract() != 0.0 || v > 1e8 {
+        return Err(Error::msg(format!("{what} must be a positive whole number")));
+    }
+    Ok(v as usize)
+}
+
+fn register_noise(it: &mut Interpreter) {
+    it.register(
+        "wgn",
+        "y = wgn(m, n, p) — m×n white Gaussian noise of power p dBW (variance 10^(p/10));\n  wgn(m, n, p, \"linear\") takes the power in watts. Repeatable after rng(seed).",
+        |it, a, _| {
+            let (m, n) = (count_arg(&a, 0, "the number of rows")?, count_arg(&a, 1, "the number of columns")?);
+            let p = arg(&a, 2).map_err(|_| Error::msg("wgn needs the power p"))?.as_scalar()?;
+            let var = match opt_str(&a, 3).as_deref() {
+                None | Some("dbw") => 10f64.powf(p / 10.0),
+                Some("dbm") => 10f64.powf((p - 30.0) / 10.0),
+                Some("linear") => p,
+                Some(o) => return Err(Error::msg(format!("unknown power unit \"{o}\"")).hint("use \"dBW\" (default), \"dBm\" or \"linear\"")),
+            };
+            if var.is_nan() || var < 0.0 {
+                return Err(Error::msg("the power must not be negative"));
+            }
+            let w = noise::white(m, n, &mut uncertain::Rand(&mut it.rng_state));
+            Ok(vec![num(w.map(|x| x * var.sqrt()))])
+        },
+    );
+    it.register(
+        "awgn",
+        "y = awgn(x, snr) — add white Gaussian noise to the signal x at a signal-to-noise ratio of snr dB, taking the signal power\n  as 0 dBW; awgn(x, snr, \"measured\") measures the power of x first; awgn(x, snr, p) gives it in dBW.",
+        |it, a, _| {
+            let x = arg(&a, 0)?.to_matrix()?;
+            let snr = arg(&a, 1).map_err(|_| Error::msg("awgn needs the signal-to-noise ratio in dB"))?.as_scalar()?;
+            let sig_db = match a.get(2) {
+                None => 0.0,
+                Some(Value::Str(s)) if s.eq_ignore_ascii_case("measured") => {
+                    let pw = x.data.iter().map(|v| v * v).sum::<f64>() / x.data.len().max(1) as f64;
+                    10.0 * pw.max(1e-300).log10()
+                }
+                Some(v) => v.as_scalar()?,
+            };
+            let var = 10f64.powf((sig_db - snr) / 10.0);
+            let w = noise::white(x.rows, x.cols, &mut uncertain::Rand(&mut it.rng_state));
+            Ok(vec![num(la::add(&x, &w.map(|v| v * var.sqrt())))])
+        },
+    );
+    it.register(
+        "colorednoise",
+        "y = colorednoise(n, color) — n samples of unit-variance coloured noise: \"white\", \"pink\" (1/f), \"brown\" (1/f²), \"blue\" (f)\n  or \"violet\" (f²); colorednoise(n, color, k) gives k independent columns. Repeatable after rng(seed).",
+        |it, a, _| {
+            let n = count_arg(&a, 0, "the number of samples")?;
+            let alpha = match a.get(1) {
+                None => 1.0,
+                Some(Value::Str(s)) => match s.to_lowercase().as_str() {
+                    "white" => 0.0,
+                    "pink" => 1.0,
+                    "brown" | "brownian" | "red" => 2.0,
+                    "blue" => -1.0,
+                    "violet" | "purple" => -2.0,
+                    o => return Err(Error::msg(format!("unknown colour \"{o}\"")).hint("white, pink, brown, blue or violet")),
+                },
+                Some(v) => v.as_scalar()?,
+            };
+            let k = if a.len() > 2 { count_arg(&a, 2, "the number of columns")? } else { 1 };
+            Ok(vec![num(noise::colored(n, k, alpha, &mut uncertain::Rand(&mut it.rng_state))?)])
+        },
+    );
+    it.register(
+        "mvnrnd",
+        "X = mvnrnd(mu, Sigma, n) — n samples (rows) of a Gaussian with mean row mu and covariance Sigma (positive\n  semidefinite); mvnrnd(mu, Sigma) draws one. Repeatable after rng(seed).",
+        |it, a, _| {
+            let mu = arg(&a, 0)?.to_matrix()?;
+            let sigma = arg(&a, 1).map_err(|_| Error::msg("mvnrnd needs the covariance"))?.to_matrix()?;
+            let n = if a.len() > 2 { count_arg(&a, 2, "the number of samples")? } else { 1 };
+            Ok(vec![num(noise::mvn(&mu.data, &sigma, n, &mut uncertain::Rand(&mut it.rng_state))?)])
+        },
+    );
+    it.register(
+        "lqrfinite",
+        "[K, P, t] = lqrfinite(A, B, Q, R, F, T) — finite-horizon LQR: minimize ∫₀ᵀ (x'Qx + u'Ru) dt + x(T)'F x(T). Solves the\n  Riccati differential equation backward from P(T) = F; K{i} is the time-varying gain (u = -K x) and P{i} the solution at\n  t(i) (200 steps; lqrfinite(..., N) for N). As T grows, K{1} tends to the lqr gain.",
+        |_, a, _| {
+            let m = |i: usize, w: &str| -> Result<Matrix> { arg(&a, i).map_err(|_| Error::msg(format!("missing {w}")))?.to_matrix() };
+            let (am, bm, q, r, f) = (m(0, "A")?, m(1, "B")?, m(2, "Q")?, m(3, "R")?, m(4, "F")?);
+            let tf = arg(&a, 5).map_err(|_| Error::msg("missing the horizon T"))?.as_scalar()?;
+            let n = if a.len() > 6 { count_arg(&a, 6, "the number of steps")? } else { 200 };
+            let (t, ps) = riccati::rde(&am, &bm, &q, &r, &f, tf, n)?;
+            let mut ks = Vec::new();
+            for p in &ps {
+                ks.push(num(la::solve(&r, &la::mm(&bm.transpose(), p)?)?));
+            }
+            Ok(vec![cells(ks), cells(ps.into_iter().map(num).collect()), col(t)])
+        },
+    );
+    it.register(
+        "dlqrfinite",
+        "[K, P] = dlqrfinite(A, B, Q, R, F, N) — discrete finite-horizon LQR over N steps: minimize Σ (x'Qx + u'Ru) + x_N'F x_N.\n  K{k} is the gain for step k-1 (u = -K x), P{k} the Riccati solution (P{N+1} = F).",
+        |_, a, _| {
+            let m = |i: usize, w: &str| -> Result<Matrix> { arg(&a, i).map_err(|_| Error::msg(format!("missing {w}")))?.to_matrix() };
+            let (am, bm, q, r, f) = (m(0, "A")?, m(1, "B")?, m(2, "Q")?, m(3, "R")?, m(4, "F")?);
+            let n = count_arg(&a, 5, "the number of steps N")?;
+            let (ps, ks) = riccati::dre(&am, &bm, &q, &r, &f, n)?;
+            Ok(vec![cells(ks.into_iter().map(num).collect()), cells(ps.into_iter().map(num).collect())])
         },
     );
 }

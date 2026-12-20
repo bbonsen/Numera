@@ -25,7 +25,7 @@
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
-    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn"],
+    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd"],
     ["Simulation", "simulate findop trim linearize"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 
@@ -276,8 +276,21 @@ MIMO as <code>[G11 G12; G21 G22]</code> with <code>G(i, j)</code>; time delays w
 in loops too (<code>pade</code> approximates them).
 Analysis: <code>pole</code>, <code>zero</code>, <code>tzero</code>, <code>dcgain</code>, <code>step</code>, <code>impulse</code>, <code>lsim</code>,
 <code>bode</code>, <code>nyquist</code>, <code>nichols</code>, <code>sigma</code>, <code>pzmap</code>, <code>rlocus</code>, <code>margin</code>, <code>allmargin</code>, <code>loopsens</code>.
-Design: <code>lqr</code>, <code>place</code>, <code>acker</code>, <code>kalman</code>, <code>lqe</code>, <code>pidtune</code>.
-Models from data: <code>tfest</code>, <code>arx</code>. Reduction: <code>hsvd</code>, <code>balred</code>, <code>minreal</code>.
+Design: <code>lqr</code>, <code>place</code>, <code>acker</code>, <code>kalman</code>, <code>lqe</code>, <code>pidtune</code>,
+finite horizon <code>lqrfinite</code>/<code>dlqrfinite</code>; robust: <code>hinfsyn</code>, <code>h2syn</code>, <code>mixsyn</code>, <code>ncfsyn</code>
+(<code>hinfnorm</code>, <code>norm(G, Inf)</code>, <code>icare</code>, <code>idare</code>, <code>lft</code>).
+Models from data: <code>tfest</code>, <code>arx</code>. Reduction: <code>hsvd</code>, <code>balred</code>, <code>minreal</code>.</p>
+<pre class="ex">k = ureal("k", 4, "PlusMinus", 1);   % uncertain gain 3…5
+D = ultidyn("D", [1 1], "Bound", 0.2);  % unmodeled dynamics
+s = tf("s");
+T = feedback(k * (1 + D) / (s*(s+1)*(s+2)), 1);
+robstab(T)                     % stability margin, destabilizing values
+step(T)                        % nominal, random samples and the worst case</pre>
+<p>Uncertainty: <code>ureal</code>, <code>ultidyn</code> and <code>uss</code> combine like numbers and systems (<code>tf(k, [1 k])</code>,
+matrices with <code>k</code> in them); <code>usample</code>, <code>usubs</code>, <code>.NominalValue</code>. Analysis: <code>robstab</code>,
+<code>robgain</code>, <code>wcgain</code> (μ upper bounds with mixed real/complex scalings, plus a verified worst perturbation),
+<code>mussv</code> for matrices. Noise: <code>rng</code>, <code>wgn</code>, <code>awgn</code>, <code>colorednoise</code>, <code>mvnrnd</code>, and
+<code>lsim(..., "ProcessNoise", Q, "MeasurementNoise", R)</code>.
 See <code>examples/control.nmd</code>.</p>`,
     },
     {
