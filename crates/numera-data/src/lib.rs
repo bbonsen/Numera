@@ -16,7 +16,10 @@ use arrow::datatypes::TimeUnit;
 use numera_core::time::TimeKind;
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema};
-use numera_core::data::{register_format, Column, FileFormat, Table};
+use numera_core::data::{no_options, register_format, register_var_format, Column, FileFormat, Table, VarFormat};
+
+pub mod mat;
+pub mod xlsx;
 use numera_core::error::{Error, Result};
 use numera_core::interp::Interpreter;
 use std::fs::File;
@@ -27,8 +30,11 @@ use std::sync::Arc;
 /// registered process-wide; the interpreter argument keeps the `register` convention of
 /// the other Numera crates.
 pub fn register(_it: &mut Interpreter) {
-    register_format(FileFormat { extensions: &["parquet", "pq"], read: read_parquet, write: write_parquet });
-    register_format(FileFormat { extensions: &["arrow", "feather", "ipc", "arrows"], read: read_ipc, write: write_ipc });
+    register_format(FileFormat { extensions: &["parquet", "pq"], read: |p, o| no_options(o).and_then(|_| read_parquet(p)), write: write_parquet });
+    register_format(FileFormat { extensions: &["arrow", "feather", "ipc", "arrows"], read: |p, o| no_options(o).and_then(|_| read_ipc(p)), write: write_ipc });
+    register_format(FileFormat { extensions: &["xlsx"], read: xlsx::read, write: xlsx::write });
+    register_format(FileFormat { extensions: &["mat"], read: |p, o| no_options(o).and_then(|_| mat::read_table(p)), write: mat::write_table });
+    register_var_format(VarFormat { extensions: &["mat"], read: mat::read_vars, write: mat::write_vars });
 }
 
 fn io_err(what: &str, e: impl std::fmt::Display) -> Error {
@@ -297,5 +303,29 @@ mod tests {
         std::fs::remove_file(&p).ok();
         assert!(err.is_none(), "{err:?}");
         assert!(out.contains("1   2") && out.contains("\"a\""), "{out}");
+    }
+
+    #[test]
+    fn excel_mat_save_and_load_from_the_language() {
+        let mut it = Interpreter::new();
+        register(&mut it);
+        let x = tmp("lang.xlsx").display().to_string().replace('\\', "/");
+        let m = tmp("lang.mat").display().to_string().replace('\\', "/");
+        let (out, err) = it.run(&format!(
+            "T = table(\"name\", [\"a\" \"b\"], \"x\", [1 2], \"t\", datetime(2024, 3, 1:2)); writetable(T, \"{x}\");\n\
+             U = readtable(\"{x}\", \"Sheet\", 1); disp(U.t(2)); disp(class(U.name))\n\
+             A = [8 1 6; 3 5 7; 4 9 2]; s = \"hi\"; save(\"{m}\", \"A\", \"s\", \"T\"); clear; load(\"{m}\"); disp(A(2, 3)); disp(s); disp(width(T))\n\
+             B = load(\"{m}\", \"A\"); disp(all(A(:) == B(:)))"
+        ));
+        assert!(err.is_none(), "{err:?}\n{out}");
+        assert_eq!(out, "2024-03-02\nstring\n7\nhi\n3\n1\n");
+        let (_, err) = it.run(&format!("f = @sin; save(\"{m}\", \"f\")"));
+        assert!(err.unwrap().message.contains("cannot save f (function_handle)"));
+        let (_, err) = it.run(&format!("load(\"{m}\", \"nope\")"));
+        assert!(err.unwrap().message.contains("no variable `nope`"));
+        let (_, err) = it.run("save(\"x.txt\")");
+        assert!(err.unwrap().hint.unwrap().contains("data.mat"));
+        std::fs::remove_file(tmp("lang.xlsx")).ok();
+        std::fs::remove_file(tmp("lang.mat")).ok();
     }
 }

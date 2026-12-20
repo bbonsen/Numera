@@ -16,17 +16,61 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::RwLock;
 
+/// `readtable` options after the file name: lowercased names and their values as text.
+pub type Options = [(String, String)];
+/// A named variable, as `save` writes and `load` reads them.
+pub type Var = (String, crate::Value);
+/// What a variable file holds: the variables Numera can represent, and a note for each one
+/// it skipped (`"s: a sparse matrix"`).
+pub type Loaded = (Vec<Var>, Vec<String>);
+
 /// A table file format other than CSV, chosen by file extension in `readtable` and
 /// `writetable`.
 #[derive(Clone, Copy)]
 pub struct FileFormat {
     /// Lowercase extensions without the dot, e.g. `["parquet"]`.
     pub extensions: &'static [&'static str],
-    pub read: fn(&Path) -> Result<Table>,
+    /// Reads a table; the options are `readtable`'s name/value pairs after the file name,
+    /// names lowercased (e.g. `("sheet", "Data")`). A format rejects options it does not know.
+    pub read: fn(&Path, &Options) -> Result<Table>,
     pub write: fn(&Table, &Path) -> Result<()>,
 }
 
+/// Turn down every option: for formats that take none.
+pub fn no_options(opts: &Options) -> Result<()> {
+    match opts.first() {
+        Some((k, _)) => Err(Error::msg(format!("unknown option \"{k}\" for this file format"))),
+        None => Ok(()),
+    }
+}
+
 static FORMATS: RwLock<Vec<FileFormat>> = RwLock::new(Vec::new());
+
+/// A file format of named variables, for `save` and `load` (MAT files).
+#[derive(Clone, Copy)]
+pub struct VarFormat {
+    pub extensions: &'static [&'static str],
+    /// Every variable the file holds that Numera can represent, and a note for each one it
+    /// skipped (`"s: a struct"`).
+    pub read: fn(&Path) -> Result<Loaded>,
+    /// Writes the variables it can hold and returns a note for each one it skipped.
+    pub write: fn(&Path, &[Var]) -> Result<Vec<String>>,
+}
+
+static VAR_FORMATS: RwLock<Vec<VarFormat>> = RwLock::new(Vec::new());
+
+/// Make `save`/`load` handle a file format (process-wide).
+pub fn register_var_format(f: VarFormat) {
+    let mut all = VAR_FORMATS.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|g| !g.extensions.iter().any(|e| f.extensions.contains(e)));
+    all.push(f);
+}
+
+/// The registered variable format for this file name's extension.
+pub fn var_format_for(path: &str) -> Option<VarFormat> {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str())?.to_lowercase();
+    VAR_FORMATS.read().unwrap_or_else(|e| e.into_inner()).iter().find(|f| f.extensions.contains(&ext.as_str())).copied()
+}
 
 /// Make `readtable`/`writetable` handle more file formats (process-wide; registering an
 /// extension again replaces the earlier format).
