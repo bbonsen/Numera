@@ -21,15 +21,27 @@ summary(C)
 
 ## Columns, filters and new columns
 
-`C.population` is a column vector. Comparisons give logical masks, and `C(mask, :)` keeps
-the matching rows. Text columns are filtered with `matches`.
+`C.population` is a column vector and `C.city` a string array. Comparisons give logical
+masks, and `C(mask, :)` keeps the matching rows.
 
 ```numera
 recent = C(C.year == 2023, :);
 recent.density = recent.population ./ recent.area_km2;
 sortrows(recent, "density", "descend")
-dutch = C(matches(C, "country", "NL") & C.year == 2023, :);
+dutch = C(C.country == "NL" & C.year == 2023, :);
 mean(dutch.population)
+```
+
+## Strings
+
+`["a" "b"]` is a string array. The string functions work on whole arrays, and text columns
+are string arrays, so they filter and transform tables too.
+
+```numera
+names = recent.city';
+upper(names(1:3))
+recent(contains(recent.city, "er"), ["city" "population"])
+join(split("Oslo Rome Paris"), ", ")
 ```
 
 ## Grouping and joining
@@ -92,4 +104,17 @@ subplot(2, 2, 2); stem(0:10, 0.8.^(0:10)); title("stem")
 subplot(2, 2, 3); pie([45 30 25], "rent, food, other"); title("pie")
 subplot(2, 2, 4); polarplot(x, 1 + 0.5*cos(3*x)); title("polar")
 figure
+```
+
+## Saving tables and figures
+
+Tables also go to and from Parquet and Arrow IPC (Feather) files, chosen by extension, and
+figures save as PNG, PDF or SVG. In the app every plot above is interactive: hover to read
+values, drag to pan, Shift+drag or Ctrl/⌘+scroll to zoom, double-click to reset.
+
+```matlab
+writetable(recent, "cities_2023.parquet")
+P = readtable("cities_2023.parquet");
+plot(P, "area_km2", "population", "o")
+saveas(gcf, "cities.png")      % or print -dpdf cities.pdf
 ```

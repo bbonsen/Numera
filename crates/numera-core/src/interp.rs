@@ -658,6 +658,7 @@ impl Interpreter {
                 self.end_ctx.pop();
                 Some(match v? {
                     Value::Str(s) => t.col_list(&s)?,
+                    Value::Strs(a) => a.data.iter().map(|n| t.col_index(n)).collect::<Result<Vec<_>>>()?,
                     v => {
                         let m = v.to_matrix()?;
                         let mut idx = Vec::new();
