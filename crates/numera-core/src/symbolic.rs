@@ -995,6 +995,8 @@ pub fn register(it: &mut Interpreter) {
             let v = arg(&a, 0)?;
             Ok(vec![Value::Num(match v {
                 Value::Sym(m) => to_matrix(m)?,
+                // a string is read as a number (MATLAB); characters give their codes
+                Value::Str(s) => Matrix::scalar(s.trim().parse().unwrap_or(f64::NAN)),
                 other => other.to_matrix()?,
             })])
         },

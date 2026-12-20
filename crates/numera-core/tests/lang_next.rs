@@ -14,8 +14,8 @@ fn num(it: &Interpreter, n: &str) -> Vec<f64> {
 }
 fn text(it: &Interpreter, n: &str) -> String {
     match it.get_var(n) {
-        Some(Value::Str(s)) => s.clone(),
-        v => panic!("{n} is {v:?}"),
+        Some(Value::Str(s) | Value::Char(s)) => s.clone(),
+        other => panic!("{n} is {other:?}"),
     }
 }
 
@@ -60,7 +60,7 @@ fn try_catch_and_error_identifiers() {
     assert_eq!(text(&it, "id"), "geo:neg");
     assert_eq!(text(&it, "m2"), "radius -2 is negative");
     assert_eq!(text(&it, "m3"), "negative", "err.message has no function prefix");
-    assert!(matches!(it.get_var("s3"), Some(Value::Cell(c)) if c.data == [Value::Str("check".into())]));
+    assert!(matches!(it.get_var("s3"), Some(Value::Cell(c)) if c.data == [Value::Char("check".into())]));
     assert_eq!(num(&it, "ok"), [1.0]);
     assert!(text(&it, "last").contains("undefined_fn"));
     assert_eq!(num(&it, "last_k"), [3.0]);
@@ -152,11 +152,11 @@ fn cells() {
          m = {1, 2; 3, 4}; sz = size(m); e = m{2, 1};\n\
          [a, b] = m{1, :};\n\
          all = [m{:}];\n\
-         lens = cellfun(@numel, {[1 2], [], \"abc\"});\n\
+         lens = cellfun(@numel, {[1 2], [], \"abc\", 'abc'});\n\
          dbl = cellfun(@(x) x * 2, {1, [2 3]}, \"UniformOutput\", false); d2 = dbl{2};\n\
          [mn, mx] = cellfun(@(x) deal(min(x), max(x)), {[3 1 2], [5 9]});\n\
          sums = cellfun(@(x, y) x + y, {1, 2}, {10, 20});\n\
-         empt = cellfun(@isempty, {[], 1, \"\"});\n\
+         empt = cellfun(@isempty, {[], 1, '', \"\"});\n\
          sq = arrayfun(@(x) x^2, [1 2 3]);\n\
          nested = {1, {2, {3}}}; deep = nested{2}{2}{1};\n\
          k = cell(2, 3); ks = size(k);\n\
@@ -181,12 +181,12 @@ fn cells() {
     assert_eq!(num(&it, "e"), [3.0]);
     assert_eq!((num(&it, "a"), num(&it, "b")), (vec![1.0], vec![2.0]));
     assert_eq!(num(&it, "all"), [1.0, 3.0, 2.0, 4.0]);
-    assert_eq!(num(&it, "lens"), [2.0, 0.0, 3.0]);
+    assert_eq!(num(&it, "lens"), [2.0, 0.0, 1.0, 3.0], "a string is one element, characters are many");
     assert_eq!(num(&it, "d2"), [4.0, 6.0]);
     assert_eq!(num(&it, "mn"), [1.0, 5.0]);
     assert_eq!(num(&it, "mx"), [3.0, 9.0]);
     assert_eq!(num(&it, "sums"), [11.0, 22.0]);
-    assert_eq!(num(&it, "empt"), [1.0, 0.0, 1.0]);
+    assert_eq!(num(&it, "empt"), [1.0, 0.0, 1.0, 0.0], "'' is empty, \"\" is one (empty) string");
     assert_eq!(num(&it, "sq"), [1.0, 4.0, 9.0]);
     assert_eq!(num(&it, "deep"), [3.0]);
     assert_eq!(num(&it, "ks"), [2.0, 3.0]);
@@ -344,7 +344,7 @@ fn complex_numbers() {
     assert_eq!(it.eval("z = 3 - 4i").unwrap(), "z = 3 - 4i\n");
     assert_eq!(it.eval("z = [1+2i, 3; 0.5i, 4]").unwrap(), "z =\n\n        1 + 2i        3 + 0i\n   0 + 0.5000i        4 + 0i\n\n");
     assert_eq!(it.eval("disp(1i)").unwrap(), "0 + 1i\n");
-    let e = it.eval("y = sin(1i)").unwrap_err();
+    let e = it.eval("y = mod(1i, 2)").unwrap_err();
     assert!(e.hint.unwrap().contains("real(z)"));
     // control: complex poles are complex values, and complex poles are accepted
     let it = run("p = pole(tf(1, [1 2 5])); G = zpk([], [-1+2i, -1-2i], 5); q = pole(G); [~, d] = tfdata(G);");

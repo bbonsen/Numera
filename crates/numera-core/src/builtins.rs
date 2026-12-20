@@ -760,7 +760,7 @@ pub fn register_all(it: &mut Interpreter) {
     );
     it.register("disp", "disp(x) — print a value without its name", |it, a, _| {
         let s = match arg(&a, 0)? {
-            Value::Str(s) => format!("{s}\n"),
+            Value::Str(s) | Value::Char(s) => format!("{s}\n"),
             Value::Strs(a) => crate::strings::grid(a, ""),
             Value::Time(t) => {
                 let texts = crate::time::texts(t);

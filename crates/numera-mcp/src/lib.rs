@@ -25,7 +25,7 @@ impl Default for Server {
 
 fn value_to_json(v: &Value) -> Json {
     match v {
-        Value::Str(s) => json!(s),
+        Value::Str(s) | Value::Char(s) => json!(s),
         Value::Strs(a) => json!((0..a.rows).map(|r| (0..a.cols).map(|c| a.get(r, c)).collect::<Vec<_>>()).collect::<Vec<_>>()),
         Value::Time(t) => {
             let texts = numera_core::time::texts(t);

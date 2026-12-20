@@ -238,7 +238,7 @@ fn check(code: &str, var: &str, want: &Want) -> Result<(), String> {
         (N(w), Value::Num(m) | Value::Bool(m)) => close(&m.data, w),
         (S(shape, w), Value::Num(m) | Value::Bool(m)) => (m.rows, m.cols) == *shape && close(&m.data, w),
         (B(w), Value::Bool(m)) => close(&m.data, w),
-        (T(w), Value::Str(s)) => s == w,
+        (T(w), Value::Str(s) | Value::Char(s)) => s == w,
         (C(re, im), Value::Complex(z)) => close(&z.re.data, re) && close(&z.im.data, im),
         _ => false,
     };

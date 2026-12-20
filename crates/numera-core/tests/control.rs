@@ -47,7 +47,7 @@ fn model_display_and_conversions() {
     close(&num(&it, "d"), &[1.0, 4.0, 5.0, 6.0], 1e-9);
     close(&num(&it, "n2"), &[2.0, 3.0], 1e-9);
     close(&num(&it, "d2"), &[1.0, 4.0, 5.0, 6.0], 1e-9);
-    assert_eq!(it.get_var("c"), Some(&Value::Str("zpk".into())));
+    assert_eq!(it.get_var("c"), Some(&Value::Char("zpk".into())));
     // poles and zeros: a column, complex when needed
     let it = run("p = pole(tf(1, [1 3 2])); q = pole(tf(1, [1 2 5])); z = zero(tf([1 -1], [1 2 5]));");
     close(&num(&it, "p"), &[-1.0, -2.0], 1e-12);

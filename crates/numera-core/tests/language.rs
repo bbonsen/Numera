@@ -122,7 +122,7 @@ fn plots_produce_svg() {
 #[test]
 fn logical_values() {
     let it = run("m = [1 5 3] > 2; c = class(m); n = sum(m);");
-    assert_eq!(it.get_var("c"), Some(&Value::Str("logical".into())));
+    assert_eq!(it.get_var("c"), Some(&Value::Char("logical".into())));
     close(&num(&it, "n"), &[2.0]);
 }
 
@@ -291,7 +291,7 @@ fn latex_in_labels_and_show() {
     assert!(m.starts_with("<svg") && m.contains("polyline") && m.contains(">A<"));
     it.eval(r#"f = sprintf('G(s) = \frac{1}{%s}', latex([1 2], 's')); g = sprintf('$\theta = %g$\n', 2);"#).unwrap();
     match (it.get_var("f").unwrap(), it.get_var("g").unwrap()) {
-        (Value::Str(f), Value::Str(g)) => {
+        (Value::Char(f), Value::Char(g)) => {
             assert_eq!(f, "G(s) = \\frac{1}{s + 2}");
             assert_eq!(g, "$\\theta = 2$\n");
         }
@@ -299,7 +299,7 @@ fn latex_in_labels_and_show() {
     }
     it.eval("p = latex([1 -3 2], 's'); q = latex(1.5e-6);").unwrap();
     match (it.get_var("p").unwrap(), it.get_var("q").unwrap()) {
-        (Value::Str(p), Value::Str(q)) => {
+        (Value::Char(p), Value::Str(q)) => {
             assert_eq!(p, "s^{2} - 3 s + 2");
             assert_eq!(q, "1.5 \\times 10^{-6}");
         }
