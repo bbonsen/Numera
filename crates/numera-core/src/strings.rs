@@ -270,18 +270,7 @@ pub fn register(it: &mut Interpreter) {
         Ok(vec![value(r, c, d)])
     });
     it.register("strings", "strings(n) / strings(r, c) — a string array of empty strings", |_, a, _| {
-        let get = |i: usize| -> Result<usize> {
-            let v = arg(&a, i)?.as_scalar()?;
-            if v < 0.0 || v.fract() != 0.0 {
-                return Err(Error::msg("sizes must be non-negative whole numbers"));
-            }
-            Ok(v as usize)
-        };
-        let (r, c) = match a.len() {
-            0 => (1, 1),
-            1 => (get(0)?, get(0)?),
-            _ => (get(0)?, get(1)?),
-        };
+        let (r, c) = crate::builtins::dims(&a)?;
         Ok(vec![value(r, c, vec![String::new(); r * c])])
     });
     it.register("isstring", "isstring(x) — true for strings and string arrays", |_, a, _| {
@@ -381,6 +370,7 @@ pub fn register(it: &mut Interpreter) {
 
 /// `join(s, delimiter)` on strings (`join` on tables is the table join).
 pub(crate) fn join(a: &[Value]) -> Result<Vec<Value>> {
+    crate::arity::at_most("join of strings", 2, a.len())?;
     let (_, _, d) = to_strings(arg(a, 0)?)?;
     let sep = match a.get(1) {
         Some(_) => text(a, 1, "the delimiter")?,

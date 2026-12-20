@@ -559,7 +559,10 @@ pub fn overload(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -
             it.print(&s);
             Ok(vec![])
         })(),
-        "latex" => (|| one(Value::Str(latex(&sym_arg(a, 0)?))))(),
+        "latex" => (|| {
+            crate::arity::at_most("latex of an expression", 1, a.len())?;
+            one(Value::Str(latex(&sym_arg(a, 0)?)))
+        })(),
         "show" => (|| {
             let src = match a {
                 [v] => latex(&to_sym(v)?),
@@ -577,18 +580,32 @@ pub fn overload(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -
             one(scalar_val(Expr::add((0..m.rows.min(m.cols)).map(|i| m.get(i, i).clone()).collect())))
         })(),
         "sum" | "prod" => (|| {
-            let m = sym_arg(a, 0)?;
+            let mut m = sym_arg(a, 0)?;
+            let dim = a.get(1).map(Value::as_scalar).transpose()?;
+            if dim.is_some_and(|d| d != 1.0 && d != 2.0) {
+                return Err(Error::msg("dimension must be 1 or 2"));
+            }
+            if dim == Some(2.0) {
+                m = m.transpose();
+            }
             let fold = |v: Vec<Expr>| if name == "sum" { Expr::add(v) } else { Expr::mul(v) };
-            if m.rows == 1 || m.cols == 1 {
+            if dim.is_none() && (m.rows == 1 || m.cols == 1) {
                 return one(scalar_val(fold(m.data.clone())));
             }
             let cols = (0..m.cols).map(|c| fold((0..m.rows).map(|r| m.get(r, c).clone()).collect())).collect();
-            one(sym_val(SymMatrix::new(1, m.cols, cols)))
+            let sums = SymMatrix::new(1, m.cols, cols);
+            one(sym_val(if dim == Some(2.0) { sums.transpose() } else { sums }))
         })(),
         "isequal" => (|| {
-            let (x, y) = (sym_arg(a, 0)?, sym_arg(a, 1)?);
-            let same = (x.rows, x.cols) == (y.rows, y.cols) && x.data.iter().zip(&y.data).all(|(p, q)| cas::algebra::is_zero(&(p - q)));
-            one(Value::boolean(same))
+            let x = sym_arg(a, 0)?;
+            sym_arg(a, 1)?;
+            for i in 1..a.len() {
+                let y = sym_arg(a, i)?;
+                if (x.rows, x.cols) != (y.rows, y.cols) || !x.data.iter().zip(&y.data).all(|(p, q)| cas::algebra::is_zero(&(p - q))) {
+                    return one(Value::boolean(false));
+                }
+            }
+            one(Value::boolean(true))
         })(),
         "horzcat" => concat(&[a.to_vec()]).map(|v| vec![v]),
         "vertcat" => concat(&a.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>()).map(|v| vec![v]),
@@ -597,6 +614,7 @@ pub fn overload(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -
             sym_to_tf(it, &e, &a[1..])
         })(),
         "num2str" | "char" | "string" => (|| {
+            crate::arity::at_most("num2str of an expression", 1, a.len())?;
             let m = sym_arg(a, 0)?;
             one(Value::Str(if m.is_scalar() { m.data[0].to_string() } else { format_sym_matrix(&m).trim_end().to_string() }))
         })(),
@@ -760,6 +778,12 @@ fn subs_builtin(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
 fn coeffs_builtin(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
     let f = expr_arg(a, 0)?;
     let all = opt_flag(a, "all");
+    if let Some(Value::Str(s)) = a.iter().skip(1).find(|v| matches!(v, Value::Str(s) if !s.eq_ignore_ascii_case("all"))) {
+        return Err(Error::msg(format!("unknown option '{s}'")).hint("the only option is 'All'"));
+    }
+    if a.len() == 3 && !all {
+        return Err(Error::msg("the third argument of coeffs can only be 'All'"));
+    }
     let x = match a.get(1) {
         Some(Value::Str(_)) | None => default_var(&SymMatrix::scalar(f.clone()))?,
         Some(v) => var_of(v, 1)?,
@@ -789,6 +813,8 @@ fn matlab_function(a: &[Value]) -> Result<Vec<Value>> {
                 vars = vars_of(arg(a, i + 1)?, i + 1)?;
                 i += 2;
             }
+            Value::Str(s) => return Err(Error::msg(format!("unknown option '{s}'")).hint("the only option is 'Vars'")),
+            _ if i > 1 => return Err(Error::msg("give the variables as one list").hint("matlabFunction(f, 'Vars', [t x])")),
             v => {
                 vars = vars_of(v, i)?;
                 i += 1;
@@ -802,6 +828,9 @@ fn matlab_function(a: &[Value]) -> Result<Vec<Value>> {
 
 fn sym_builtin(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
     let v = arg(a, 0)?;
+    if a.len() > 1 && !matches!((v, &a[1]), (Value::Str(_), Value::Num(_))) {
+        return Err(Error::msg("the second argument of sym is a size: sym(\"a\", [2 2])").hint("for an assumption write syms x positive, or assume(x, 'positive')"));
+    }
     match v {
         Value::Str(s) => {
             let is_name = s.chars().next().is_some_and(|c| c.is_alphabetic()) && s.chars().all(|c| c.is_alphanumeric() || c == '_');
@@ -870,6 +899,7 @@ pub fn register(it: &mut Interpreter) {
             "diff(f, x) — derivative of a symbolic expression; diff(f, x, n) — n-th derivative; diff(f, x, y) — mixed partial.\n  diff(v) for a numeric vector — differences v(2:end) - v(1:end-1)",
             |_, a, _| {
                 if let Some(Value::Num(m)) = a.first() {
+                    crate::arity::at_most("diff of numbers", 2, a.len())?;
                     let k = match a.get(1) {
                         Some(v) => v.as_scalar()? as usize,
                         None => 1,
@@ -1132,7 +1162,8 @@ fn limit_builtin(a: &[Value]) -> Result<Vec<Value>> {
     let (x, at) = match rest.as_slice() {
         [] => (default_var(&f)?, Expr::zero()),
         [p] => (default_var(&f)?, to_sym(p)?.data.first().cloned().ok_or_else(|| Error::msg("empty limit point"))?),
-        [v, p, ..] => (var_of(v, 1)?, to_sym(p)?.data.first().cloned().ok_or_else(|| Error::msg("empty limit point"))?),
+        [_, _, _, ..] => return Err(Error::msg("use limit(f, x, a) or limit(f, x, a, 'left')")),
+        [v, p] => (var_of(v, 1)?, to_sym(p)?.data.first().cloned().ok_or_else(|| Error::msg("empty limit point"))?),
     };
     one(map_result(&f, |e| cas::limit(e, &x, &at, dir))?)
 }

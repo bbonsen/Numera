@@ -8,6 +8,7 @@
 //! assert!(out.contains("x ="));
 //! ```
 
+mod arity;
 pub mod ast;
 pub mod builtins;
 pub mod complex;

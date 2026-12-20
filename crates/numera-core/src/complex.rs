@@ -427,6 +427,9 @@ pub fn register(it: &mut Interpreter) {
     });
     extend(it, "prod", "prod(v) — product of elements (per column for a matrix; complex too)", |_, a, _, _| {
         let Some(Value::Complex(z)) = a.first() else { return None };
+        if a.len() > 1 {
+            return Some(Err(Error::msg("prod of complex numbers along a chosen dimension is not supported yet").hint("transpose first: prod(z.')")));
+        }
         let (rows, cols) = z.size();
         let (rows, cols, len) = if rows == 1 || cols == 1 { (1, 1, rows * cols) } else { (1, cols, rows) };
         let mut re = Matrix::zeros(rows, cols);
@@ -441,8 +444,8 @@ pub fn register(it: &mut Interpreter) {
         }
         Some(Ok(vec![complex_val(re, im)]))
     });
-    extend(it, "num2str", "num2str(x) — number to string (complex too: \"3 + 4i\")", |_, a, _, _| match a.first() {
-        Some(Value::Complex(z)) if z.numel() == 1 => Some(Ok(vec![Value::Str(fmt_complex(z.re.data[0], z.im.data[0]))])),
+    extend(it, "num2str", "num2str(x) — number to string (complex too: \"3 + 4i\"); num2str(x, n) — n significant digits; num2str(x, \"%.2f\") — with a format", |_, a, _, _| match a.first() {
+        Some(Value::Complex(z)) if z.numel() == 1 && a.len() == 1 => Some(Ok(vec![Value::Str(fmt_complex(z.re.data[0], z.im.data[0]))])),
         _ => None,
     });
     // functions that act on real and imaginary parts separately

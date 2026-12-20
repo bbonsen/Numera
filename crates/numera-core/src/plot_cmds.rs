@@ -1021,6 +1021,7 @@ fn register_export(it: &mut Interpreter) {
                 Some(v) => (Some(figure_number(v)?), &a[1..]),
                 None => return Err(Error::msg("give a file name: saveas(gcf, \"plot.png\")")),
             };
+            crate::arity::at_most("saveas without a figure number", 2, rest.len())?;
             let path = str_of(rest.first().ok_or_else(|| Error::msg("missing the file name"))?, "the file name")?;
             let format = match rest.get(1) {
                 Some(v) => {
@@ -1046,6 +1047,8 @@ fn register_export(it: &mut Interpreter) {
                     format = Some(ImageFormat::parse(&s).ok_or_else(|| Error::msg(format!("unknown device \"{s}\"")).hint("use -dpng, -dpdf or -dsvg"))?);
                 } else if s.starts_with('-') {
                     return Err(Error::msg(format!("unknown print option \"{s}\"")).hint("options are -dpng, -dpdf, -dsvg and -r<dpi>"));
+                } else if let Some(first) = &path {
+                    return Err(Error::msg(format!("two file names: \"{first}\" and \"{s}\"")));
                 } else {
                     path = Some(s);
                 }

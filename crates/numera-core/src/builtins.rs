@@ -88,6 +88,19 @@ fn reduce_dim(a: &[Value], f: impl Fn(&[f64]) -> f64) -> Result<Matrix> {
     }
 }
 
+/// Whether a running operation goes along the rows: argument `i` is the dimension, by
+/// default the first one that is not 1.
+fn along_rows(a: &[Value], i: usize, m: &Matrix) -> Result<bool> {
+    match a.get(i) {
+        None => Ok(m.rows == 1),
+        Some(_) => match scal(a, i)? {
+            1.0 => Ok(false),
+            2.0 => Ok(true),
+            d => Err(Error::msg(format!("dimension must be 1 or 2, got {}", fmt_num(d)))),
+        },
+    }
+}
+
 fn next_u64(it: &mut Interpreter) -> u64 {
     let mut x = it.rng_state;
     x ^= x >> 12;
@@ -125,7 +138,21 @@ pub fn register_all(it: &mut Interpreter) {
             num(Matrix::filled(r, c, x))
         });
     }
-    it.register("eps", "eps — machine epsilon", |_, _, _| one(Value::scalar(f64::EPSILON)));
+    it.register("eps", "eps — machine epsilon, the gap between 1 and the next number; eps(x) — the gap at x (element-wise)", |_, a, _| match a.first() {
+        None => one(Value::scalar(f64::EPSILON)),
+        Some(Value::Str(s)) if s == "double" => one(Value::scalar(f64::EPSILON)),
+        Some(Value::Str(s)) => Err(Error::msg(format!("unknown class \"{s}\"")).hint("numbers are always \"double\"")),
+        Some(_) => num(mat(&a, 0)?.map(|x| {
+            let x = x.abs();
+            if !x.is_finite() {
+                f64::NAN
+            } else if x == f64::MAX {
+                x - x.next_down()
+            } else {
+                x.next_up() - x
+            }
+        })),
+    });
     for (name, help, x) in [
         ("true", "true — logical 1; true(n) / true(r, c) — a logical matrix of ones", 1.0),
         ("false", "false — logical 0; false(n) / false(r, c) — a logical matrix of zeros", 0.0),
@@ -177,17 +204,23 @@ pub fn register_all(it: &mut Interpreter) {
         }
         num(Matrix::row_vec((0..n).map(|i| x0 + (x1 - x0) * i as f64 / (n - 1) as f64).collect()))
     });
-    it.register("diag", "diag(v) — diagonal matrix from a vector; diag(A) — diagonal of a matrix", |_, a, _| {
+    it.register("diag", "diag(v) — diagonal matrix from a vector; diag(A) — diagonal of a matrix; diag(v, k), diag(A, k) — the k-th diagonal (k > 0: above)", |_, a, _| {
         let m = mat(&a, 0)?;
+        let k = if a.len() > 1 { scal(&a, 1)? } else { 0.0 };
+        if k.fract() != 0.0 || !k.is_finite() {
+            return Err(Error::msg("the diagonal number must be a whole number"));
+        }
+        let (down, right) = ((-k).max(0.0) as usize, k.max(0.0) as usize);
         if m.is_vector() {
-            let n = m.numel();
+            let n = m.numel() + down + right;
             let mut d = Matrix::zeros(n, n);
             for (i, &v) in m.data.iter().enumerate() {
-                d.set(i, i, v);
+                d.set(i + down, i + right, v);
             }
             num(d)
         } else {
-            num(Matrix::col_vec((0..m.rows.min(m.cols)).map(|i| m.get(i, i)).collect()))
+            let n = m.rows.saturating_sub(down).min(m.cols.saturating_sub(right));
+            num(Matrix::col_vec((0..n).map(|i| m.get(i + down, i + right)).collect()))
         }
     });
     it.register("reshape", "reshape(A, r, c) — same elements, new shape (column-major)", |_, a, _| {
@@ -218,7 +251,11 @@ pub fn register_all(it: &mut Interpreter) {
     it.register("size", "size(A) — [rows cols]; [r, c] = size(A); size(A, dim)", |_, a, nargout| {
         let (r, c) = arg(&a, 0)?.size();
         if a.len() > 1 {
-            return one(Value::scalar(if scal(&a, 1)? == 1.0 { r } else { c } as f64));
+            let d = scal(&a, 1)?;
+            if d < 1.0 || d.fract() != 0.0 {
+                return Err(Error::msg("the dimension must be a positive whole number"));
+            }
+            return one(Value::scalar(if d == 1.0 { r } else if d == 2.0 { c } else { 1 } as f64));
         }
         if nargout >= 2 {
             return Ok(vec![Value::scalar(r as f64), Value::scalar(c as f64)]);
@@ -257,12 +294,27 @@ pub fn register_all(it: &mut Interpreter) {
         "tanh" => f64::tanh, "tanh(x) — hyperbolic tangent";
         "floor" => f64::floor, "floor(x) — round toward −∞";
         "ceil" => f64::ceil, "ceil(x) — round toward +∞";
-        "round" => f64::round, "round(x) — round to nearest integer";
         "fix" => f64::trunc, "fix(x) — round toward zero";
         "sign" => |x: f64| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }, "sign(x) — −1, 0 or 1";
         "deg2rad" => f64::to_radians, "deg2rad(x) — degrees to radians";
         "rad2deg" => f64::to_degrees, "rad2deg(x) — radians to degrees";
     );
+    it.register("round", "round(x) — round to nearest integer; round(x, n) — to n decimals (n < 0: tens, hundreds, …)", |_, a, _| {
+        let m = mat(&a, 0)?;
+        if a.len() < 2 {
+            return num(m.map(f64::round));
+        }
+        let n = scal(&a, 1)?;
+        if n.fract() != 0.0 || n.abs() > 300.0 {
+            return Err(Error::msg("the number of decimals must be a whole number"));
+        }
+        let p = 10f64.powi(n.abs() as i32);
+        num(m.map(|x| {
+            let r = if n >= 0.0 { (x * p).round() / p } else { (x / p).round() * p };
+            // x * p overflows only when x has no digits that far down
+            if r.is_finite() { r } else { x }
+        }))
+    });
     it.register("isnan", "isnan(x) — true where x is NaN", |_, a, _| {
         one(Value::Bool(mat(&a, 0)?.map(|x| x.is_nan() as u8 as f64)))
     });
@@ -285,20 +337,29 @@ pub fn register_all(it: &mut Interpreter) {
     it.register("mean", "mean(A) — average of a vector, or of each column; mean(A, 2) — of each row", |_, a, _| {
         num(reduce_dim(&a, |v| v.iter().sum::<f64>() / v.len() as f64)?)
     });
-    it.register("std", "std(A) — sample standard deviation (n−1)", |_, a, _| {
-        num(reduce(&mat(&a, 0)?, |v| {
-            let n = v.len() as f64;
-            let mu = v.iter().sum::<f64>() / n;
-            (v.iter().map(|x| (x - mu).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)).sqrt()
-        }))
-    });
-    it.register("var", "var(A) — sample variance (n−1)", |_, a, _| {
-        num(reduce(&mat(&a, 0)?, |v| {
-            let n = v.len() as f64;
-            let mu = v.iter().sum::<f64>() / n;
-            v.iter().map(|x| (x - mu).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)
-        }))
-    });
+    for (name, help) in [
+        ("std", "std(A) — sample standard deviation (n−1), per column; std(A, 1) divides by n; std(A, 0, 2) — of each row"),
+        ("var", "var(A) — sample variance (n−1), per column; var(A, 1) divides by n; var(A, 0, 2) — of each row"),
+    ] {
+        it.register(name, help, move |_, a, _| {
+            let w = match a.get(1) {
+                None => 0.0,
+                Some(v) if v.to_matrix()?.is_empty() => 0.0,
+                Some(_) => scal(&a, 1)?,
+            };
+            if w != 0.0 && w != 1.0 {
+                return Err(Error::msg("the weight must be 0 (divide by n−1) or 1 (divide by n)").hint(format!("for the deviation of each row write {name}(A, 0, 2)")));
+            }
+            let mut args = vec![arg(&a, 0)?.clone()];
+            args.extend(a.get(2).cloned());
+            num(reduce_dim(&args, |v| {
+                let n = v.len() as f64;
+                let mu = v.iter().sum::<f64>() / n;
+                let var = v.iter().map(|x| (x - mu).powi(2)).sum::<f64>() / if w == 1.0 { n } else { (n - 1.0).max(1.0) };
+                if name == "std" { var.sqrt() } else { var }
+            })?)
+        });
+    }
     it.register("median", "median(A) — median of a vector, or of each column; median(A, 2) — of each row", |_, a, _| {
         num(reduce_dim(&a, |v| {
             let mut s = v.to_vec();
@@ -316,25 +377,19 @@ pub fn register_all(it: &mut Interpreter) {
     it.register("xor", "xor(a, b) — true where exactly one of a and b is non-zero", |_, a, _| {
         one(Value::Bool(mat(&a, 0)?.zip(&mat(&a, 1)?, "xor", |p, q| ((p != 0.0) != (q != 0.0)) as u8 as f64)?))
     });
-    it.register("cumsum", "cumsum(v) — cumulative sum", |_, a, _| {
+    it.register("cumsum", "cumsum(A) — cumulative sum of a vector, or down each column; cumsum(A, 2) — along each row", |_, a, _| {
         let m = mat(&a, 0)?;
-        let mut acc = 0.0;
-        let mut out = m.clone();
-        if m.is_vector() {
-            for x in out.data.iter_mut() {
+        let by_row = along_rows(&a, 1, &m)?;
+        let mut out = if by_row { m.transpose() } else { m };
+        let rows = out.rows.max(1);
+        for col in out.data.chunks_mut(rows) {
+            let mut acc = 0.0;
+            for x in col {
                 acc += *x;
                 *x = acc;
             }
-        } else {
-            for c in 0..m.cols {
-                acc = 0.0;
-                for r in 0..m.rows {
-                    acc += m.get(r, c);
-                    out.set(r, c, acc);
-                }
-            }
         }
-        num(out)
+        num(if by_row { out.transpose() } else { out })
     });
     for (name, is_max) in [("max", true), ("min", false)] {
         let help = if is_max {
@@ -392,25 +447,41 @@ pub fn register_all(it: &mut Interpreter) {
             if nargout >= 2 { Ok(vec![Value::Num(vals), Value::Num(per(&m, &|v| pick(v).1))]) } else { num(vals) }
         });
     }
-    it.register("sort", "sort(v) — ascending sort; sort(v, \"descend\"); [s, i] = sort(v)", |_, a, nargout| {
+    it.register("sort", "sort(v) — ascending sort; a matrix is sorted per column, sort(A, 2) per row; add \"descend\" to reverse; [s, i] = sort(v)", |_, a, nargout| {
         let m = mat(&a, 0)?;
-        let desc = a.get(1).and_then(|v| v.as_str().ok()).is_some_and(|s| s.eq_ignore_ascii_case("descend"));
-        let mut idx: Vec<usize> = (0..m.numel()).collect();
-        idx.sort_by(|&i, &j| {
-            let o = m.data[i].total_cmp(&m.data[j]);
-            if desc { o.reverse() } else { o }
-        });
-        let shape = |d: Vec<f64>| if m.cols == 1 { Matrix::col_vec(d) } else { Matrix::row_vec(d) };
-        let s = shape(idx.iter().map(|&i| m.data[i]).collect());
-        if nargout >= 2 {
-            Ok(vec![Value::Num(s), Value::Num(shape(idx.iter().map(|&i| i as f64 + 1.0).collect()))])
-        } else {
-            num(s)
+        let (mut desc, mut dims) = (false, vec![a[0].clone()]);
+        for v in &a[1..] {
+            match v {
+                Value::Str(s) if s.eq_ignore_ascii_case("descend") => desc = true,
+                Value::Str(s) if s.eq_ignore_ascii_case("ascend") => desc = false,
+                Value::Str(s) => return Err(Error::msg(format!("unknown order \"{s}\"")).hint("use \"ascend\" or \"descend\"")),
+                v => dims.push(v.clone()),
+            }
         }
+        crate::arity::at_most("sort", 2, dims.len())?;
+        let by_row = along_rows(&dims, 1, &m)?;
+        let mut s = if by_row { m.transpose() } else { m };
+        let mut idx = s.clone();
+        let rows = s.rows.max(1);
+        for (col, pos) in s.data.chunks_mut(rows).zip(idx.data.chunks_mut(rows)) {
+            let mut order: Vec<usize> = (0..col.len()).collect();
+            order.sort_by(|&i, &j| {
+                let o = col[i].total_cmp(&col[j]);
+                if desc { o.reverse() } else { o }
+            });
+            let sorted: Vec<f64> = order.iter().map(|&i| col[i]).collect();
+            col.copy_from_slice(&sorted);
+            for (p, i) in pos.iter_mut().zip(order) {
+                *p = i as f64 + 1.0;
+            }
+        }
+        let back = |x: Matrix| Value::Num(if by_row { x.transpose() } else { x });
+        if nargout >= 2 { Ok(vec![back(s), back(idx)]) } else { one(back(s)) }
     });
-    it.register("find", "find(x) — indices of non-zero elements", |_, a, _| {
+    it.register("find", "find(x) — indices of non-zero elements; find(x, n) — the first n", |_, a, _| {
         let m = mat(&a, 0)?;
-        let d: Vec<f64> = m.data.iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(i, _)| i as f64 + 1.0).collect();
+        let n = if a.len() > 1 { usize_arg(&a, 1)? } else { usize::MAX };
+        let d: Vec<f64> = m.data.iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(i, _)| i as f64 + 1.0).take(n).collect();
         num(if m.rows == 1 { Matrix::row_vec(d) } else { Matrix::col_vec(d) })
     });
     it.register("trapz", "trapz(x, y) — trapezoidal integral of y over x; trapz(y) uses unit spacing", |_, a, _| {
@@ -585,7 +656,11 @@ pub fn register_all(it: &mut Interpreter) {
         "roots(p) — roots of the polynomial with coefficients p (highest power first), complex where needed.\n  roots(p, \"parts\") returns them as [real, imaginary] columns.",
         |_, a, _| {
             let p: Vec<f64> = mat(&a, 0)?.data.into_iter().skip_while(|&c| c == 0.0).collect();
-            let parts = matches!(a.get(1), Some(Value::Str(s)) if s == "parts");
+            let parts = match a.get(1) {
+                None => false,
+                Some(Value::Str(s)) if s == "parts" => true,
+                Some(_) => return Err(Error::msg("unknown option").hint("the only option is \"parts\"")),
+            };
             // trailing zeros are roots at 0
             let nz = p.iter().rev().take_while(|&&c| c == 0.0).count();
             let core = &p[..p.len() - nz];
@@ -654,6 +729,7 @@ pub fn register_all(it: &mut Interpreter) {
         |_, a, _| {
             let v = arg(&a, 0)?;
             if let Value::Str(s) = v {
+                crate::arity::at_most("latex of text", 1, a.len())?;
                 return one(Value::Str(s.clone()));
             }
             let m = v.to_matrix()?;
@@ -717,8 +793,16 @@ pub fn register_all(it: &mut Interpreter) {
         Ok(vec![])
     });
     it.register("sprintf", "sprintf(fmt, args...) — formatted string", |_, a, _| one(Value::Str(sprintf(&a)?)));
-    it.register("num2str", "num2str(x) — number to string", |_, a, _| {
+    it.register("num2str", "num2str(x) — number to string; num2str(x, n) — n significant digits; num2str(x, \"%.2f\") — with a format", |_, a, _| {
         let m = mat(&a, 0)?;
+        if let Some(how) = a.get(1) {
+            let fmt = match how {
+                Value::Str(f) => f.clone(),
+                _ => format!("%.{}g", usize_arg(&a, 1)?.clamp(1, 17)),
+            };
+            let texts = m.data.iter().map(|&x| sprintf(&[Value::Str(fmt.clone()), Value::scalar(x)])).collect::<Result<Vec<_>>>()?;
+            return one(Value::Str(texts.join("  ")));
+        }
         one(Value::Str(if m.is_scalar() { fmt_num(m.data[0]) } else { m.data.iter().map(|&x| fmt_num(x)).collect::<Vec<_>>().join("  ") }))
     });
     it.register("mat2str", "mat2str(A) — matrix to its literal, e.g. \"[1 2;3 4]\"", |_, a, _| {
@@ -795,13 +879,27 @@ pub fn register_all(it: &mut Interpreter) {
         Ok(vec![])
     });
     it.register("whos", "whos — list workspace variables", |it, _, n| it.call_named("who", vec![], n));
-    it.register("clear", "clear — remove all workspace variables", |it, _, _| {
-        it.clear_vars();
+    it.register("clear", "clear — remove all workspace variables; clear x y — only those", |it, a, _| {
+        let names = a.iter().map(Value::as_str).collect::<Result<Vec<_>>>().map_err(|_| Error::msg("clear takes variable names").hint("write clear x, or clear(\"x\")"))?;
+        if let Some(n) = names.iter().find(|n| n.contains(['*', '?']) || n.starts_with('-') && **n != "-all") {
+            return Err(Error::msg(format!("clear does not support \"{n}\"")).hint("name the variables, e.g. clear x y"));
+        }
+        if names.is_empty() || names == ["all"] || names == ["-all"] {
+            it.clear_vars();
+        }
+        for n in names {
+            it.clear_var(n);
+        }
         Ok(vec![])
     });
     it.register("clc", "clc — clear the console (no-op outside the GUI)", |_, _, _| Ok(vec![]));
-    it.register("exist", "exist(\"name\") — 1 if a variable, 2 if a function (built in, defined, or a file on the path), else 0", |it, a, _| {
+    it.register("exist", "exist(\"name\") — 1 if a variable, 2 if a function (built in, defined, or a file on the path), else 0;\n  exist(\"name\", \"var\") looks at variables only", |it, a, _| {
         let n = arg(&a, 0)?.as_str()?;
+        match a.get(1) {
+            None => {}
+            Some(Value::Str(s)) if s == "var" => return one(Value::scalar(it.get_var(n).is_some() as u8 as f64)),
+            Some(_) => return Err(Error::msg("the only kind to ask for is \"var\"").hint("or leave it out: exist(\"name\")")),
+        }
         let r = if it.get_var(n).is_some() {
             1.0
         } else if it.builtin_help(n).is_some() || it.has_function(n) || it.find_file(n).is_some() {

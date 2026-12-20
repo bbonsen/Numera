@@ -1,0 +1,77 @@
+//! How many arguments each builtin takes.
+//!
+//! A builtin reads the arguments it knows; one too many used to be ignored, so a call such
+//! as `lyap(A, B, C)` quietly answered a different question. [`check`] runs before every
+//! builtin. A new builtin must be listed here, with its largest number of arguments or as
+//! one that checks its arguments itself (a test compares the lists with the registry).
+
+use crate::error::{Error, Result};
+
+/// The most arguments a builtin takes; None for a function that checks them itself.
+/// `Some(None)` is a listed function without a limit, `None` an unlisted one.
+fn max_args(name: &str) -> Option<Option<usize>> {
+    Some(Some(match name {
+        "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "toc" | "lasterr" | "path" | "gcf" => 0,
+        "eps" | "abs" | "sqrt" | "exp" | "log" | "log10" | "log2" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "floor" |
+        "ceil" | "fix" | "sign" | "deg2rad" | "rad2deg" | "isnan" | "length" | "numel" | "isempty" | "inv" | "det" | "trace" | "transpose" | "svd" | "cond" |
+        "pinv" | "chol" | "qr" | "lu" | "expm" | "poly" | "rng" | "disp" | "mat2str" | "str2num" | "class" | "run" | "cd" | "help" | "real" | "imag" | "conj"
+        | "angle" | "isreal" | "iscomplex" | "fieldnames" | "isstruct" | "struct2cell" | "iscell" | "iscellstr" | "num2cell" | "cell2mat" | "rethrow" |
+        "string" | "isstring" | "upper" | "lower" | "strtrim" | "strlength" | "str2double" | "which" | "milliseconds" | "seconds" | "minutes" | "hours" |
+        "days" | "years" | "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday" | "posixtime" | "datenum" | "exceltime" | "isdatetime" |
+        "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "title" | "xlabel" | "ylabel" | "xlim" | "ylim" | "hold" |
+        "grid" | "str2sym" | "simplify" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "double" | "vpa" | "sym2poly" | "isAlways" | "assumptions" |
+        "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "stepinfo" | "margin" | "piddata" | "pidstddata" |
+        "hsvd" | "allmargin" | "simulate" => 1,
+        "round" | "size" | "diag" | "find" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
+        "trapz" | "dot" | "cross" | "norm" | "rank" | "roots" | "polyval" | "conv" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
+        | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
+        "histcounts" | "meshgrid" | "sym" | "collect" | "solve" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
+        "kroneckerDelta" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" => 2,
+        "linspace" | "max" | "min" | "std" | "var" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "innerjoin" | "join" | "matches" | "dateshift" |
+        "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "c2d" | "balred" | "loopsens" | "place" |
+        "acker" | "sort" => 3,
+        "ode45" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lsim" | "lqr" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" |
+        "kalman" | "arx" => 4,
+        "pid" | "pidstd" | "tfest" => 5,
+        "lqe" => 6,
+        "Inf" | "inf" | "NaN" | "nan" | "true" | "false" | "zeros" | "ones" | "eye" | "rand" | "randn" | "cell" | "strings" | "NaT" | "reshape" | "repmat" |
+        "horzcat" | "sprintf" | "fprintf" | "printf" | "error" | "feval" | "clear" | "struct" | "cellfun" | "arrayfun" | "isequal" | "deal" | "strcat" |
+        "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
+        "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
+        | "heatmap" | "surf" | "mesh" | "quiver" | "figure" | "legend" | "axis" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve"
+        | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" => return Some(None),
+        _ => return None,
+    }))
+}
+
+/// An error if `name` is called with more arguments than it can use.
+pub(crate) fn check(name: &str, given: usize) -> Result<()> {
+    match max_args(name) {
+        Some(Some(max)) if given > max => Err(too_many(name, max, given)),
+        _ => Ok(()),
+    }
+}
+
+/// The same check for a limit that depends on the other arguments.
+pub(crate) fn at_most(name: &str, max: usize, given: usize) -> Result<()> {
+    if given > max { Err(too_many(name, max, given)) } else { Ok(()) }
+}
+
+fn too_many(name: &str, max: usize, given: usize) -> Error {
+    let takes = match max {
+        0 => "no arguments".to_string(),
+        1 => "one argument".to_string(),
+        n => format!("at most {n} arguments"),
+    };
+    Error::msg(format!("{name} takes {takes}, got {given}")).hint(format!("see help(\"{name}\")"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_builtin_declares_its_arguments() {
+        let it = crate::Interpreter::new();
+        let missing: Vec<_> = it.builtin_names().into_iter().filter(|n| super::max_args(n).is_none()).collect();
+        assert!(missing.is_empty(), "add these to max_args in arity.rs: {missing:?}");
+    }
+}

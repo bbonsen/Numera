@@ -243,6 +243,7 @@ pub fn register(it: &mut Interpreter) {
         let t = table_arg(&a, 0, "writetable")?;
         let path = str_arg(&a, 1, "the file name")?;
         if let Some(f) = super::format_for(path) {
+            crate::arity::at_most("writetable to this file type", 2, a.len())?;
             (f.write)(&t, std::path::Path::new(path)).map_err(|e| with_path(path, e))?;
             return Ok(vec![]);
         }
@@ -330,6 +331,9 @@ pub fn register(it: &mut Interpreter) {
         "sortrows",
         "sortrows(T, \"col\") — sort table rows by one or more columns (\"a, b\"); add \"descend\" to reverse.\n  sortrows(A, c) sorts matrix rows by column c (negative c: descending).",
         |_, a, _| match a.first() {
+            Some(first) if !sort_args_ok(first, &a[1..]) => {
+                Err(Error::msg("sortrows takes the columns, then \"ascend\" or \"descend\"").hint("e.g. sortrows(T, \"age\", \"descend\") or sortrows(A, [2 -1])"))
+            }
             Some(Value::Table(t)) => {
                 let desc = matches!(a.last(), Some(Value::Str(s)) if s.eq_ignore_ascii_case("descend"));
                 let keys: Vec<(usize, bool)> = match a.get(1) {
@@ -412,6 +416,18 @@ pub fn register(it: &mut Interpreter) {
         let cols = t.col_list(str_arg(&a, 1, "the column names")?)?;
         table_val(t.remove_cols(&cols))
     });
+}
+
+/// sortrows(x), sortrows(x, cols), sortrows(x, direction) or sortrows(x, cols, direction).
+fn sort_args_ok(first: &Value, rest: &[Value]) -> bool {
+    let direction = |v: &Value| matches!(v, Value::Str(s) if s.eq_ignore_ascii_case("descend") || s.eq_ignore_ascii_case("ascend"));
+    let columns = |v: &Value| matches!(v, Value::Num(_)) || matches!((first, v), (Value::Table(_), Value::Str(_)));
+    match rest {
+        [] => true,
+        [x] => direction(x) || columns(x),
+        [c, d] => columns(c) && direction(d),
+        _ => false,
+    }
 }
 
 fn arg_matrix(a: &[Value], i: usize) -> Result<Matrix> {

@@ -17,6 +17,7 @@ pub mod reduce;
 
 pub use lti::{Kind, Lti, Model};
 
+use crate::arity::at_most;
 use crate::ast::BinOp;
 use crate::error::{Error, Result};
 use crate::interp::Interpreter;
@@ -56,6 +57,13 @@ fn gain_of(m: &Matrix, ts: f64) -> Result<Lti> {
     Ok(Lti::gain_matrix(m, ts))
 }
 
+/// An optional method name: text, or an error for anything else.
+fn method_str(a: &[Value], i: usize) -> Result<Option<String>> {
+    match a.get(i) {
+        Some(Value::Str(_)) | None => Ok(opt_str(a, i)),
+        Some(_) => Err(Error::msg(format!("argument {} must be a name in quotes", i + 1))),
+    }
+}
 fn opt_str(a: &[Value], i: usize) -> Option<String> {
     match a.get(i) {
         Some(Value::Str(s)) => Some(s.to_lowercase()),
@@ -326,10 +334,18 @@ fn binary_sys(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
 
 // ------------------------------------------------------------ plotting helpers
 
-fn split_systems(a: &[Value]) -> Result<(Vec<Lti>, &[Value])> {
+/// Leading systems, then at most `extra` other arguments (a time or frequency range).
+/// With outputs there can be only one system, since only one response is returned.
+fn split_systems(a: &[Value], extra: usize, nargout: usize) -> Result<(Vec<Lti>, &[Value])> {
     let n = a.iter().take_while(|v| matches!(v, Value::Sys(_))).count();
     if n == 0 {
         return Err(not_a_system(0));
+    }
+    if a.len() > n + extra {
+        return Err(Error::msg(if extra == 0 { "only systems can be given here" } else { "give the systems first, then at most one range" }));
+    }
+    if n > 1 && nargout > 0 {
+        return Err(Error::msg("with outputs, give one system").hint("call it once per system, or without outputs to plot them together"));
     }
     Ok((a[..n].iter().map(|v| if let Value::Sys(s) = v { (**s).clone() } else { unreachable!() }).collect(), &a[n..]))
 }
@@ -349,7 +365,7 @@ enum Resp {
 }
 
 fn time_response(it: &mut Interpreter, a: Vec<Value>, nargout: usize, which: Resp) -> Result<Vec<Value>> {
-    let (gs, rest) = split_systems(&a)?;
+    let (gs, rest) = split_systems(&a, 1, nargout)?;
     let mut spec = rest.first().map(|v| v.to_matrix()).transpose()?;
     let run = |g: &Lti, t: &[f64]| match which {
         Resp::Step => analysis::step(g, t),
@@ -472,7 +488,7 @@ fn bode_figure() -> (Figure, Figure) {
 }
 
 fn bode(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-    let (gs, rest) = split_systems(&a)?;
+    let (gs, rest) = split_systems(&a, 1, nargout)?;
     let refs: Vec<&Lti> = gs.iter().collect();
     let w = freq_vector(&refs, rest.first())?;
     if nargout > 0 {
@@ -535,7 +551,7 @@ fn margin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
 }
 
 fn nyquist(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-    let (gs, rest) = split_systems(&a)?;
+    let (gs, rest) = split_systems(&a, 1, nargout)?;
     let refs: Vec<&Lti> = gs.iter().collect();
     let w = freq_vector(&refs, rest.first())?;
     if nargout > 0 {
@@ -616,6 +632,9 @@ fn stepinfo(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<V
 fn ab_args(a: &[Value], second: char) -> Result<(Matrix, Matrix, usize, f64)> {
     if let Some(Value::Sys(s)) = a.first() {
         let (sa, sb, sc, _) = s.ss_data()?;
+        if matches!(a.get(1), Some(Value::Sys(_))) {
+            return Err(Error::msg("give one system"));
+        }
         return Ok((sa, if second == 'B' { sb } else { sc }, 1, s.ts));
     }
     Ok((arg(a, 0)?.to_matrix()?, arg(a, 1)?.to_matrix()?, 2, 0.0))
@@ -623,6 +642,7 @@ fn ab_args(a: &[Value], second: char) -> Result<(Matrix, Matrix, usize, f64)> {
 
 fn lqr_impl(a: &[Value], nargout: usize, discrete: bool) -> Result<Vec<Value>> {
     let (am, bm, next, ts) = ab_args(a, 'B')?;
+    at_most(if discrete { "dlqr" } else { "lqr" }, next + 2, a.len())?;
     let q = arg(a, next)?.to_matrix()?;
     let r = arg(a, next + 1)?.to_matrix()?;
     let (k, x) = if discrete || ts > 0.0 { design::dlqr(&am, &bm, &q, &r)? } else { design::lqr(&am, &bm, &q, &r)? };
@@ -642,6 +662,12 @@ pub fn register(it: &mut Interpreter) {
         "G = tf(num, den) — transfer function from coefficient vectors (highest power first); tf(num, den, Ts) — discrete.\n  s = tf(\"s\") lets you write G = (s + 2) / (s^2 + 3*s + 2); z = tf(\"z\", Ts) for discrete time.\n  tf(sys) converts (a MIMO ss model becomes a transfer-function matrix); tf(K) is a static gain (matrix).\n  Build MIMO models with [G11 G12; G21 G22]. Options: \"InputDelay\", \"OutputDelay\", \"IODelay\" (seconds).",
         |_, a, _| {
             let (a, opts) = split_opts(&a);
+            let max = match a.first() {
+                Some(Value::Str(_)) => 2,
+                Some(Value::Sys(_)) => 1,
+                _ => 3,
+            };
+            at_most("tf", max, a.len())?;
             if let Some(v) = opt_str(a, 0) {
                 let ts = ts_arg(a, 1)?;
                 let g = match v.as_str() {
@@ -672,6 +698,12 @@ pub fn register(it: &mut Interpreter) {
         "G = zpk(z, p, k) — zero-pole-gain model; zpk(z, p, k, Ts) — discrete.\n  Complex zeros/poles as complex numbers, e.g. zpk([], [-1+2i, -1-2i], 5). zpk(sys) converts; zpk(\"s\") gives s.\n  Options: \"InputDelay\", \"IODelay\" (seconds).",
         |_, a, _| {
             let (a, opts) = split_opts(&a);
+            let max = match a.first() {
+                Some(Value::Str(_)) => 2,
+                Some(Value::Sys(_)) => 1,
+                _ => 4,
+            };
+            at_most("zpk", max, a.len())?;
             if let Some(v) = opt_str(a, 0) {
                 let ts = ts_arg(a, 1)?;
                 if (v == "s" && ts == 0.0) || (v == "z" && ts > 0.0) {
@@ -696,6 +728,7 @@ pub fn register(it: &mut Interpreter) {
         "sys = ss(A, B, C, D) — state-space model x' = Ax + Bu, y = Cx + Du; ss(A, B, C, D, Ts) — discrete.\n  ss(sys) converts a tf, zpk or pid model (minimal realization); ss(D) is a static gain.\n  Options: \"InputDelay\", \"OutputDelay\" (seconds, one per input/output).",
         |_, a, _| {
             let (a, opts) = split_opts(&a);
+            at_most("ss", if matches!(a.first(), Some(Value::Sys(_))) { 1 } else { 5 }, a.len())?;
             if let Value::Sys(s) = arg(a, 0)? {
                 return Ok(vec![sys_val(apply_opts(s.to_kind(Kind::Ss)?, opts)?)]);
             }
@@ -775,13 +808,13 @@ pub fn register(it: &mut Interpreter) {
         |_, a, _| {
             let g = sys_arg(&a, 0)?;
             let ts = arg(&a, 1)?.as_scalar()?;
-            let method = opt_str(&a, 2).unwrap_or_else(|| "zoh".into());
+            let method = method_str(&a, 2)?.unwrap_or_else(|| "zoh".into());
             Ok(vec![sys_val(lti::c2d(&g, ts, &method)?)])
         },
     );
     it.register("d2c", "d2c(sys) — continuous equivalent of a discrete system (zero-order hold); d2c(sys, \"tustin\")", |_, a, _| {
         let g = sys_arg(&a, 0)?;
-        let method = opt_str(&a, 1).unwrap_or_else(|| "zoh".into());
+        let method = method_str(&a, 1)?.unwrap_or_else(|| "zoh".into());
         Ok(vec![sys_val(lti::d2c(&g, &method)?)])
     });
 
@@ -855,6 +888,7 @@ pub fn register(it: &mut Interpreter) {
         "K = place(A, B, p) — state feedback u = -K x giving eig(A - B K) = p.\n  Complex poles as complex numbers, e.g. place(A, B, [-1+1i, -1-1i]). Works for several inputs too.",
         |_, a, _| {
             let (am, bm, next, _) = ab_args(&a, 'B')?;
+            at_most("place", next + 1, a.len())?;
             let p = roots_arg(arg(&a, next)?)?;
             Ok(vec![num(design::place(&am, &bm, &p)?)])
         },
@@ -864,15 +898,18 @@ pub fn register(it: &mut Interpreter) {
         if bm.cols != 1 {
             return Err(Error::msg("acker is for single-input systems").hint("use place(A, B, p) for several inputs"));
         }
+        at_most("acker", next + 1, a.len())?;
         let p = roots_arg(arg(&a, next)?)?;
         Ok(vec![num(design::place(&am, &bm, &p)?)])
     });
     it.register("ctrb", "ctrb(A, B) or ctrb(sys) — controllability matrix [B AB A²B …]", |_, a, _| {
-        let (am, bm, _, _) = ab_args(&a, 'B')?;
+        let (am, bm, next, _) = ab_args(&a, 'B')?;
+        at_most("ctrb", next, a.len())?;
         Ok(vec![num(design::ctrb(&am, &bm)?)])
     });
     it.register("obsv", "obsv(A, C) or obsv(sys) — observability matrix [C; CA; CA²; …]", |_, a, _| {
-        let (am, cm, _, _) = ab_args(&a, 'C')?;
+        let (am, cm, next, _) = ab_args(&a, 'C')?;
+        at_most("obsv", next, a.len())?;
         Ok(vec![num(design::obsv(&am, &cm)?)])
     });
     register_next(it);
@@ -881,7 +918,7 @@ pub fn register(it: &mut Interpreter) {
 // ------------------------------------------------------------ MIMO, delay, PID, Kalman and plot builtins
 
 fn sigma_plot(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-    let (gs, rest) = split_systems(&a)?;
+    let (gs, rest) = split_systems(&a, 1, nargout)?;
     let refs: Vec<&Lti> = gs.iter().collect();
     let w = freq_vector(&refs, rest.first())?;
     if nargout > 0 {
@@ -903,7 +940,7 @@ fn sigma_plot(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
 }
 
 fn nichols(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-    let (gs, rest) = split_systems(&a)?;
+    let (gs, rest) = split_systems(&a, 1, nargout)?;
     let refs: Vec<&Lti> = gs.iter().collect();
     let w = freq_vector(&refs, rest.first())?;
     if nargout > 0 {
@@ -925,7 +962,7 @@ fn nichols(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Va
 }
 
 fn pzmap(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-    let (gs, _) = split_systems(&a)?;
+    let (gs, _) = split_systems(&a, 0, nargout)?;
     if nargout > 0 {
         return Ok(vec![roots_out(&gs[0].poles()?), roots_out(&gs[0].zeros()?)]);
     }
@@ -961,6 +998,7 @@ fn scalar_opt(a: &[Value], i: usize, default: f64) -> Result<f64> {
 
 fn pid_builtin(a: &[Value], standard: bool) -> Result<Vec<Value>> {
     if let Some(Value::Sys(s)) = a.first() {
+        at_most("converting a PID controller", 1, a.len())?;
         let Model::Pid { kp, ki, kd, tf, .. } = s.model else {
             return Err(Error::msg("this system is not a PID controller").hint("pidtune(G, \"PID\") designs one for a plant G"));
         };
@@ -1056,7 +1094,10 @@ fn register_next(it: &mut Interpreter) {
         "tzero(sys) or tzero(A, B, C, D) — transmission zeros (invariant zeros of the Rosenbrock pencil); for SISO the same as zero",
         |_, a, _| {
             let z = match a.first() {
-                Some(Value::Sys(s)) => s.zeros()?,
+                Some(Value::Sys(s)) => {
+                    at_most("tzero of a system", 1, a.len())?;
+                    s.zeros()?
+                }
                 _ => {
                     let m = |i: usize| arg(&a, i).and_then(|v| v.to_matrix());
                     let g = Lti::ss(m(0)?, m(1)?, m(2)?, m(3)?, 0.0)?;
@@ -1187,7 +1228,7 @@ fn hsvd_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<V
 fn loopsens_builtin(a: &[Value]) -> Result<Vec<Value>> {
     let p = sys_arg(a, 0)?;
     let c = sys_arg(a, 1)?;
-    let input = match opt_str(a, 2).as_deref() {
+    let input = match method_str(a, 2)?.as_deref() {
         None | Some("output") => false,
         Some("input") => true,
         Some(other) => return Err(Error::msg(format!("unknown side \"{other}\"")).hint("use \"output\" (default) or \"input\"")),
@@ -1272,7 +1313,7 @@ fn register_more(it: &mut Interpreter) {
         |_, a, _| {
             let g = sys_arg(&a, 0)?;
             let r = order(&a, 1, "the reduced order")?;
-            let match_dc = match opt_str(&a, 2).as_deref() {
+            let match_dc = match method_str(&a, 2)?.as_deref() {
                 None | Some("matchdc") => true,
                 Some("truncate") => false,
                 Some(other) => return Err(Error::msg(format!("unknown method \"{other}\"")).hint("use \"matchdc\" (default) or \"truncate\"")),

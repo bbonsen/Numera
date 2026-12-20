@@ -369,3 +369,61 @@ fn max_and_fill_functions_check_their_arguments() {
         assert!(it.eval(bad).is_err(), "{bad} should fail");
     }
 }
+
+#[test]
+fn eps_of_a_number_is_the_gap_to_the_next() {
+    let it = run("a = eps(1) == eps; b = eps([1000 -2 0.5]); z = eps(0); n = eps(Inf);");
+    close(&num(&it, "a"), &[1.0]);
+    assert_eq!(num(&it, "b"), [2f64.powi(-43), 2f64.powi(-51), 2f64.powi(-53)]);
+    assert_eq!(num(&it, "z"), [f64::from_bits(1)]);
+    assert!(num(&it, "n")[0].is_nan());
+}
+
+#[test]
+fn arguments_that_used_to_be_ignored_are_used() {
+    for (code, want) in [
+        ("x = round([1.23456 -2.346], 2);", vec![1.23, -2.35]),
+        ("x = round(1234, -2);", vec![1200.0]),
+        ("x = var([1 2; 3 5], 0, 2);", vec![0.5, 2.0]),
+        ("x = var([1 2 3 4], 1);", vec![1.25]),
+        ("x = std([1 2; 3 5], 1, 1);", vec![1.0, 1.5]),
+        ("x = cumsum([1 2; 3 4], 2);", vec![1.0, 3.0, 3.0, 7.0]),
+        ("x = sort([3 1; 2 4; 1 9]);", vec![1.0, 2.0, 3.0, 1.0, 4.0, 9.0]),
+        ("x = sort([3 1; 2 4], 2, \"descend\");", vec![3.0, 4.0, 1.0, 2.0]),
+        ("[s, x] = sort([3 1; 2 4], 2);", vec![2.0, 1.0, 1.0, 2.0]),
+        ("x = size(ones(2, 3), 3);", vec![1.0]),
+        ("x = find([0 1 1 1], 2);", vec![2.0, 3.0]),
+        ("x = diag([1 2], 1);", vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0]),
+        ("x = diag([1 2; 3 4], -1);", vec![3.0]),
+    ] {
+        close(&num(&run(code), "x"), &want);
+    }
+    let it = run("a = num2str(pi, 8); b = num2str(pi, \"%.2f\");");
+    assert_eq!(it.get_var("a").unwrap().as_str().unwrap(), "3.1415927");
+    assert_eq!(it.get_var("b").unwrap().as_str().unwrap(), "3.14");
+}
+
+#[test]
+fn clear_removes_only_the_named_variables() {
+    let it = run("x = 1; y = 2; z = 3; clear x z");
+    assert!(it.get_var("x").is_none() && it.get_var("z").is_none());
+    close(&num(&it, "y"), &[2.0]);
+    assert!(run("x = 1; y = 2; clear").variables().is_empty());
+}
+
+#[test]
+fn too_many_arguments_is_an_error() {
+    let mut it = Interpreter::new();
+    let e = it.eval("eps(1, 2)").unwrap_err();
+    assert_eq!(e.message, "eps takes one argument, got 2");
+    it.eval("s = tf(\"s\"); G = 1 / (s + 1); syms x").unwrap();
+    for bad in [
+        "pi(2)", "sqrt(4, 2)", "lyap(1, 2, 3)", "sort([2 1], \"down\")", "std([1 2 3], 2)", "size([1 2], 0)", "svd([1 2; 3 4], \"econ\")",
+        "isnan(1, 2)", "pole(G, 1)", "[y, t] = step(G, G)", "ss(G, 1)", "ctrb(ss(G), 1)", "latex(x, 1)", "limit(x, x, 0, \"left\", 1)", "year(datetime(\"now\"), 1)",
+    ] {
+        assert!(it.eval(bad).is_err(), "{bad} should fail");
+    }
+    // a function of one's own may reuse the name with other arguments
+    it.eval("function y = trace(a, b)\n y = a + b;\nend\nt = trace(1, 2);").unwrap();
+    close(&num(&it, "t"), &[3.0]);
+}

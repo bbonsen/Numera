@@ -195,6 +195,9 @@ impl Interpreter {
     pub fn clear_vars(&mut self) {
         self.frames.last_mut().unwrap().clear();
     }
+    pub fn clear_var(&mut self, name: &str) {
+        self.frames.last_mut().unwrap().remove(name);
+    }
     /// Workspace variables, sorted by name.
     pub fn variables(&self) -> Vec<(String, Value)> {
         let mut v: Vec<_> = self.frames.last().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -632,6 +635,7 @@ impl Interpreter {
         if let Some(path) = self.find_file(name) {
             return self.call_file(&path, args, nargout);
         }
+        crate::arity::check(name, args.len())?;
         if let Some(r) = crate::symbolic::overload(self, name, &args, nargout) {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }

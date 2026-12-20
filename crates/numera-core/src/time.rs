@@ -686,13 +686,17 @@ fn datetime_builtin(a: &[Value]) -> Result<Vec<Value>> {
                 .collect::<Result<Vec<_>>>()?;
             return Ok(vec![datetime(Matrix::new(r, c, secs))]);
         }
-        Some(Value::Time(t)) if t.kind == TimeKind::Datetime => return Ok(vec![Value::Time(t.clone())]),
+        Some(Value::Time(t)) if t.kind == TimeKind::Datetime => {
+            crate::arity::at_most("datetime of a datetime", 1, a.len())?;
+            return Ok(vec![Value::Time(t.clone())]);
+        }
         _ => {}
     }
     // numbers: datetime(x, "ConvertFrom", "posixtime") or datetime(y, m, d[, h, mi, s])
     let nums: Vec<&Value> = a.iter().take_while(|v| !matches!(v, Value::Str(_))).collect();
     let opts = options(a, nums.len())?;
     if let Some((_, from)) = opts.iter().find(|(k, _)| k == "convertfrom") {
+        crate::arity::at_most("datetime with \"ConvertFrom\"", 3, a.len())?;
         let x = nums.first().ok_or_else(|| Error::msg("missing the numbers to convert"))?.to_matrix()?;
         let secs = match from.as_str()?.to_lowercase().as_str() {
             "posixtime" => x,
@@ -720,6 +724,9 @@ fn datetime_builtin(a: &[Value]) -> Result<Vec<Value>> {
 }
 
 fn duration_builtin(a: &[Value]) -> Result<Vec<Value>> {
+    if matches!(a.first(), Some(Value::Str(_) | Value::Strs(_) | Value::Time(_))) {
+        crate::arity::at_most("duration of text or a duration", 1, a.len())?;
+    }
     match a.first() {
         Some(Value::Str(_) | Value::Strs(_)) => {
             let (r, c, texts) = crate::strings::elems(&a[0]).expect("text");
@@ -802,12 +809,7 @@ pub fn register(it: &mut Interpreter) {
         Ok(vec![Value::Bool(t.secs.map(|x| x.is_nan() as u8 as f64))])
     });
     it.register("NaT", "NaT — not a time (a missing datetime); NaT(r, c) for an array", |_, a, _| {
-        let n = |i: usize| a.get(i).map(|v| v.as_scalar().map(|x| x as usize)).transpose();
-        let (r, c) = match (n(0)?, n(1)?) {
-            (None, _) => (1, 1),
-            (Some(r), None) => (r, r),
-            (Some(r), Some(c)) => (r, c),
-        };
+        let (r, c) = crate::builtins::dims(&a)?;
         Ok(vec![datetime(Matrix::new(r, c, vec![f64::NAN; r * c]))])
     });
     it.register(
