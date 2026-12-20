@@ -9,3 +9,6 @@ license.workspace = true
 numera-core.workspace = true
 arrow = { version = "60", default-features = false, features = ["ipc", "ipc_compression"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "lz4", "flate2", "flate2-rust_backend"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+quick-xml = "0.38"
+flate2 = "1"

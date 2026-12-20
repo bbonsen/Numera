@@ -33,6 +33,7 @@ pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
         Value::Table(t) => match t.column(name)? {
             Column::Num(c) => Ok(Value::Num(Matrix::col_vec(c.clone()))),
             Column::Str(c) => Ok(crate::strings::column(c.clone())),
+            Column::Time(k, c) => Ok(crate::time::value(*k, Matrix::col_vec(c.clone()))),
         },
         other => Err(Error::msg(format!("Cannot read `.{name}` from a {}", other.type_name())).hint("only tables have named columns")),
     }
@@ -44,6 +45,9 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
         Value::Str(s) if t.ncols() > 0 && !s.contains(',') => Column::Str(vec![s.clone(); t.nrows()]),
         Value::Str(s) => Column::Str(split_list(s)),
         Value::Strs(a) => Column::Str(a.data.clone()),
+        Value::Time(tm) if tm.secs.is_scalar() && t.ncols() > 0 => Column::Time(tm.kind, vec![tm.secs.data[0]; t.nrows()]),
+        Value::Time(tm) if tm.secs.is_vector() || tm.secs.is_empty() => Column::Time(tm.kind, tm.secs.data.clone()),
+        Value::Time(tm) => return Err(Error::msg(format!("a column must be a vector, got a {}×{} {} array", tm.secs.rows, tm.secs.cols, tm.kind.name()))),
         _ => {
             let m = v.to_matrix()?;
             if m.is_scalar() && t.ncols() > 0 {
@@ -70,6 +74,8 @@ fn to_column(v: &Value) -> Result<Column> {
         Value::Str(s) => Ok(Column::Str(split_list(s))),
         Value::Strs(a) if a.rows == 1 || a.cols == 1 => Ok(Column::Str(a.data.clone())),
         Value::Strs(a) => Err(Error::msg(format!("a column must be a vector, got a {}×{} string array", a.rows, a.cols))),
+        Value::Time(t) if t.secs.is_vector() || t.secs.is_empty() => Ok(Column::Time(t.kind, t.secs.data.clone())),
+        Value::Time(t) => Err(Error::msg(format!("a column must be a vector, got a {}×{} {} array", t.secs.rows, t.secs.cols, t.kind.name()))),
         _ => {
             let m = v.to_matrix()?;
             if !m.is_vector() && !m.is_empty() {
@@ -114,11 +120,11 @@ fn delimiter_opt(a: &[Value], from: usize) -> Result<Option<char>> {
 
 fn check_format(path: &str) -> Result<()> {
     let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    if matches!(ext.as_str(), "parquet" | "arrow" | "feather" | "ipc") {
+    if matches!(ext.as_str(), "parquet" | "arrow" | "feather" | "ipc" | "xlsx" | "mat") {
         return Err(Error::msg(format!(".{ext} files need the numera-data crate")).hint("the numera CLI and app include it; a program embedding numera-core calls numera_data::register(&mut interp)"));
     }
-    if matches!(ext.as_str(), "xlsx" | "xls") {
-        return Err(Error::msg(format!(".{ext} files are not supported yet")).hint("save the sheet as CSV, Parquet or Arrow"));
+    if matches!(ext.as_str(), "xls" | "xlsm" | "xlsb" | "ods") {
+        return Err(Error::msg(format!(".{ext} files are not supported")).hint("save the sheet as .xlsx or CSV"));
     }
     Ok(())
 }
@@ -127,14 +133,105 @@ fn with_path(path: &str, e: Error) -> Error {
     if e.message.contains(path) { e } else { Error { message: format!("{path}: {}", e.message), ..e } }
 }
 
+/// `save`/`load` variable names: those given, or all of them.
+fn var_names(a: &[Value], from: usize) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for v in &a[from.min(a.len())..] {
+        match v {
+            Value::Str(s) => out.extend(s.split([',', ' ']).filter(|n| !n.is_empty()).map(str::to_string)),
+            Value::Strs(s) => out.extend(s.data.iter().cloned()),
+            other => return Err(Error::msg(format!("variable names must be text, got a {}", other.type_name())).hint("e.g. save(\"data.mat\", \"x\", \"y\")")),
+        }
+    }
+    Ok(out)
+}
+
+fn var_format(path: &str) -> Result<super::VarFormat> {
+    super::var_format_for(path).ok_or_else(|| {
+        let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if ext == "mat" {
+            Error::msg(".mat files need the numera-data crate").hint("the numera CLI and app include it; a program embedding numera-core calls numera_data::register(&mut interp)")
+        } else {
+            Error::msg(format!("save and load use MAT files, not .{ext}")).hint("name the file data.mat; for tables use writetable / readtable")
+        }
+    })
+}
+
 pub fn register(it: &mut Interpreter) {
     it.register(
+        "save",
+        "save(\"file.mat\") — save every variable in a MATLAB MAT file (v5, compressed); save(\"file.mat\", \"x\", \"y\") only those.\n  Numbers, logicals, text, string arrays, datetimes (as datenum) and durations (as seconds) are saved;\n  tables become a struct of columns. Other values are skipped.",
+        |it, a, _| {
+            let path = str_arg(&a, 0, "the file name")?.to_string();
+            let f = var_format(&path)?;
+            let names = var_names(&a, 1)?;
+            let mut vars = Vec::new();
+            if names.is_empty() {
+                vars = it.variables();
+            } else {
+                for n in names.iter().cloned() {
+                    let v = it.get_var(&n).cloned().ok_or_else(|| Error::msg(format!("no variable `{n}` to save")))?;
+                    vars.push((n, v));
+                }
+            }
+            let skipped = (f.write)(std::path::Path::new(&path), &vars).map_err(|e| with_path(&path, e))?;
+            if !skipped.is_empty() {
+                if !names.is_empty() {
+                    return Err(Error::msg(format!("cannot save {}", skipped.join("; "))).hint("MAT files hold numbers, logicals, text, datetimes, durations and tables"));
+                }
+                it.print(&format!("not saved: {}\n", skipped.join("; ")));
+            }
+            Ok(vec![])
+        },
+    );
+    it.register(
+        "load",
+        "load(\"file.mat\") — put the variables of a MAT file in the workspace; load(\"file.mat\", \"x\") only x;\n  x = load(\"file.mat\", \"x\") returns one variable. Numeric and logical arrays, text and cell arrays of text are read;\n  structs of columns come back as tables; other values are skipped with a note.",
+        |it, a, nargout| {
+            let path = str_arg(&a, 0, "the file name")?.to_string();
+            let f = var_format(&path)?;
+            let names = var_names(&a, 1)?;
+            let (vars, skipped) = (f.read)(std::path::Path::new(&path)).map_err(|e| with_path(&path, e))?;
+            let pick = |n: &str| names.is_empty() || names.iter().any(|m| m == n);
+            for n in &names {
+                if !vars.iter().any(|(v, _)| v == n) {
+                    let why = skipped.iter().find(|s| s.starts_with(&format!("{n}:"))).map(|s| format!(" ({s})")).unwrap_or_default();
+                    return Err(Error::msg(format!("{path} has no variable `{n}` that Numera can read{why}")));
+                }
+            }
+            if nargout > 0 {
+                return match vars.into_iter().filter(|(n, _)| pick(n)).collect::<Vec<_>>().as_slice() {
+                    [(_, v)] => Ok(vec![v.clone()]),
+                    _ => Err(Error::msg("name the one variable to return: x = load(\"file.mat\", \"x\")").hint("or call load(\"file.mat\") to put every variable in the workspace")),
+                };
+            }
+            let mut got = Vec::new();
+            for (n, v) in vars.into_iter().filter(|(n, _)| pick(n)) {
+                got.push(n.clone());
+                it.set_var(&n, v);
+            }
+            if !skipped.is_empty() && names.is_empty() {
+                it.print(&format!("skipped: {}\n", skipped.join("; ")));
+            }
+            Ok(vec![])
+        },
+    );
+    it.register(
         "readtable",
-        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), the rest text. Option: \"delimiter\", \";\" (auto-detected by default).\n  Also reads Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files.",
+        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), dates and hh:mm:ss datetimes and durations, the rest text.\n  Option: \"delimiter\", \";\" (auto-detected by default).\n  Also reads Excel (.xlsx; option \"Sheet\", name or number), MAT (.mat: equal-length vectors become columns),\n  Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files.",
         |_, a, _| {
             let path = str_arg(&a, 0, "the file name")?;
             if let Some(f) = super::format_for(path) {
-                return table_val((f.read)(std::path::Path::new(path)).map_err(|e| with_path(path, e))?);
+                let mut opts = Vec::new();
+                for p in a[1..].chunks(2) {
+                    let k = str_arg(p, 0, "an option name")?.to_lowercase();
+                    let v = match p.get(1) {
+                        Some(Value::Num(m)) if m.is_scalar() => crate::value::fmt_num(m.data[0]),
+                        _ => str_arg(p, 1, &format!("the value of \"{k}\""))?.to_string(),
+                    };
+                    opts.push((k, v));
+                }
+                return table_val((f.read)(std::path::Path::new(path), &opts).map_err(|e| with_path(path, e))?);
             }
             check_format(path)?;
             let text = read_file(path)?;
@@ -142,7 +239,7 @@ pub fn register(it: &mut Interpreter) {
             table_val(csv::parse(&text, delim).map_err(|e| Error { message: format!("{path}: {}", e.message), ..e })?)
         },
     );
-    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\"), or as Parquet / Arrow IPC by extension (.parquet, .arrow, .feather)", |_, a, _| {
+    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\"), or by extension as Excel (.xlsx),\n  MAT (.mat, one variable per column), Parquet or Arrow IPC (.parquet, .arrow, .feather)", |_, a, _| {
         let t = table_arg(&a, 0, "writetable")?;
         let path = str_arg(&a, 1, "the file name")?;
         if let Some(f) = super::format_for(path) {

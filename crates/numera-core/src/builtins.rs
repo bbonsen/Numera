@@ -603,6 +603,10 @@ pub fn register_all(it: &mut Interpreter) {
         let s = match arg(&a, 0)? {
             Value::Str(s) => format!("{s}\n"),
             Value::Strs(a) => crate::strings::grid(a, ""),
+            Value::Time(t) => {
+                let texts = crate::time::texts(t);
+                if t.secs.is_scalar() { format!("{}\n", texts[0]) } else { crate::time::grid(t, &texts, "") }
+            }
             Value::Func(f) => format!("{}\n", f.describe()),
             Value::Sys(s) => s.display(""),
             Value::Table(t) => t.display(""),

@@ -97,6 +97,7 @@ impl Interpreter {
         crate::search_path::register(&mut it);
         crate::complex::register(&mut it);
         crate::symbolic::register(&mut it);
+        crate::time::register(&mut it);
         it
     }
 
@@ -303,6 +304,9 @@ impl Interpreter {
                         let col = |m: &Matrix, c: usize| Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect());
                         (0..z.re.cols).map(|c| crate::complex::complex_val(col(&z.re, c), col(&z.im, c))).collect()
                     }
+                    Value::Time(t) => (0..t.secs.cols)
+                        .map(|c| crate::time::value(t.kind, Matrix::col_vec((0..t.secs.rows).map(|r| t.secs.get(r, c)).collect())))
+                        .collect(),
                 };
                 for it in items {
                     self.set_var(var, it);
@@ -421,6 +425,7 @@ impl Interpreter {
                     UnOp::Neg if matches!(v, Value::Sym(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
                     UnOp::Neg if matches!(v, Value::Complex(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
                     UnOp::Not if matches!(v, Value::Complex(_)) => binary(BinOp::Eq, &v, &Value::scalar(0.0))?,
+                    UnOp::Neg if matches!(&v, Value::Time(t) if t.kind == crate::time::TimeKind::Duration) => binary(BinOp::ElMul, &Value::scalar(-1.0), &v)?,
                     UnOp::Neg => Value::Num(v.to_matrix()?.map(|x| -x)),
                     UnOp::Not => Value::Bool(v.to_matrix()?.map(|x| (x == 0.0) as u8 as f64)),
                 }
@@ -435,6 +440,7 @@ impl Interpreter {
                     let im = if matches!(e, Expr::Transpose(_)) { im.map(|x| -x) } else { im };
                     crate::complex::complex_val(z.re.transpose(), im)
                 }
+                Value::Time(t) => crate::time::value(t.kind, t.secs.transpose()),
                 v => Value::Num(v.to_matrix()?.transpose()),
             },
             Expr::Call(callee, args) => {
@@ -559,6 +565,9 @@ impl Interpreter {
         if evaluated.iter().flatten().any(|v| matches!(v, Value::Sys(_))) {
             return crate::control::concat_values(&evaluated);
         }
+        if let Some(r) = crate::time::concat(&evaluated) {
+            return r;
+        }
         if let Some(r) = crate::strings::concat(rows, &evaluated) {
             return r;
         }
@@ -624,6 +633,9 @@ impl Interpreter {
             return self.call_file(&path, args, nargout);
         }
         if let Some(r) = crate::symbolic::overload(self, name, &args, nargout) {
+            return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
+        }
+        if let Some(r) = crate::time::overload(self, name, &args, nargout) {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
         if let Some(r) = crate::control::overload(name, &args) {
@@ -827,6 +839,9 @@ impl Interpreter {
         if let Value::Strs(s) = v {
             return self.index_strings(s, args);
         }
+        if let Value::Time(t) = v {
+            return self.index_time(t, args);
+        }
         if let Value::Sym(s) = v {
             if !s.args.is_empty() {
                 // a symbolic function: f(2), y(0)
@@ -876,7 +891,7 @@ impl Interpreter {
                     _ => Err(Error::msg("index a system as G(outputs, inputs)").hint("e.g. G(2, 1) is the channel from input 1 to output 2")),
                 };
             }
-            Value::Table(_) | Value::Strs(_) => unreachable!(),
+            Value::Table(_) | Value::Strs(_) | Value::Time(_) => unreachable!(),
         };
         let idx = self.resolve_index(args, (m.rows, m.cols))?;
         let out = match idx.as_slice() {
@@ -1101,7 +1116,7 @@ impl Interpreter {
     /// `cur(args) = rhs`.
     pub(crate) fn assign_index(&mut self, cur: Option<Value>, args: &[Expr], rhs: Value) -> Result<Value> {
         let cur = match cur {
-            Some(Value::Num(m)) if m.is_empty() && matches!(rhs, Value::Cell(_) | Value::Struct(_)) => None,
+            Some(Value::Num(m)) if m.is_empty() && matches!(rhs, Value::Cell(_) | Value::Struct(_) | Value::Time(_)) => None,
             c => c,
         };
         if matches!(rhs, Value::Sym(_)) && !args.is_empty() && args.iter().all(|a| matches!(a.strip(), Expr::Ident(_))) {
@@ -1115,6 +1130,8 @@ impl Interpreter {
         }
         match (&cur, &rhs) {
             (Some(Value::Strs(a)), _) => return self.assign_strings(Some(a), args, &rhs),
+            (Some(Value::Time(t)), _) => return self.assign_time(Some(t), args, &rhs),
+            (None, Value::Time(_)) => return self.assign_time(None, args, &rhs),
             (None, Value::Strs(_)) | (Some(Value::Str(_)), Value::Strs(_)) => {
                 // new variable, or a string growing into a string array: `s(2) = "b"`
                 let old = match &cur {
@@ -1329,6 +1346,7 @@ fn case_matches(v: &Value, c: &Value) -> bool {
         (_, Value::Cell(cs)) => cs.data.iter().any(|x| case_matches(v, x)),
         (Value::Str(a), Value::Str(b)) => a == b,
         (Value::Str(_), _) | (_, Value::Str(_)) => false,
+        (Value::Time(a), Value::Time(b)) => a.kind == b.kind && a.secs.is_scalar() && b.secs.is_scalar() && a.secs.data[0] == b.secs.data[0],
         _ => match (v.to_matrix(), c.to_matrix()) {
             (Ok(a), Ok(b)) => !b.is_empty() && a.is_scalar() && b.data.contains(&a.data[0]) && b.is_scalar(),
             _ => false,
@@ -1408,6 +1426,9 @@ pub fn vcat(ms: &[Matrix]) -> Result<Matrix> {
 }
 
 pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
+    if let Some(r) = crate::time::binary(op, a, b) {
+        return r;
+    }
     if let Some(r) = crate::strings::binary(op, a, b) {
         return r;
     }

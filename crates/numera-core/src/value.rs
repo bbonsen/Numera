@@ -35,6 +35,8 @@ pub enum Value {
     Cell(Rc<crate::containers::CellArray>),
     /// Complex array (`3 + 4i`); always has a non-zero imaginary part somewhere.
     Complex(Rc<crate::complex::ComplexMatrix>),
+    /// Datetimes or durations (`datetime("2024-03-01")`, `hours(2)`), in seconds.
+    Time(Rc<crate::time::TimeArray>),
 }
 
 impl Value {
@@ -55,6 +57,7 @@ impl Value {
             Value::Sym(_) => "sym",
             Value::Struct(_) => "struct",
             Value::Cell(_) => "cell",
+            Value::Time(t) => t.kind.name(),
         }
     }
     /// Numeric view. Strings convert to their character codes, as in MATLAB.
@@ -69,6 +72,7 @@ impl Value {
             Value::Sym(m) => crate::symbolic::to_matrix(m),
             Value::Struct(_) | Value::Cell(_) => Err(container_as_number(self)),
             Value::Complex(_) => Err(complex_as_real()),
+            Value::Time(t) => Err(crate::time::not_a_number(t.kind)),
         }
     }
     pub fn as_matrix(&self) -> Result<&Matrix> {
@@ -82,6 +86,7 @@ impl Value {
                 .hint("convert with double(f), or substitute values with subs(f, x, 2)")),
             Value::Struct(_) | Value::Cell(_) => Err(container_as_number(self)),
             Value::Complex(_) => Err(complex_as_real()),
+            Value::Time(t) => Err(crate::time::not_a_number(t.kind)),
         }
     }
     pub fn as_scalar(&self) -> Result<f64> {
@@ -106,6 +111,7 @@ impl Value {
             Value::Cell(c) => c.numel() > 0,
             Value::Complex(z) => z.numel() > 0 && z.re.data.iter().zip(&z.im.data).all(|(&r, &i)| r != 0.0 || i != 0.0),
             Value::Sym(m) => crate::symbolic::is_true(m),
+            Value::Time(t) => !t.secs.is_empty() && t.secs.data.iter().all(|&x| x != 0.0),
         }
     }
     pub fn size(&self) -> (usize, usize) {
@@ -120,6 +126,7 @@ impl Value {
             Value::Struct(s) => (s.rows, s.cols),
             Value::Cell(c) => (c.rows, c.cols),
             Value::Complex(z) => z.size(),
+            Value::Time(t) => (t.secs.rows, t.secs.cols),
         }
     }
 
@@ -135,6 +142,7 @@ impl Value {
             Value::Struct(s) => crate::containers::display_struct(s, name),
             Value::Cell(c) => crate::containers::display_cell(c, name),
             Value::Complex(z) => crate::complex::display(z, name),
+            Value::Time(t) => crate::time::display(t, name),
             Value::Num(m) | Value::Bool(m) if m.is_empty() => format!("{name} = [](0×0)\n"),
             Value::Num(m) | Value::Bool(m) if m.is_scalar() => format!("{name} = {}\n", fmt_num(m.data[0])),
             Value::Num(m) | Value::Bool(m) => format!("{name} =\n\n{}\n", format_matrix(m)),

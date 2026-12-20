@@ -307,3 +307,19 @@ fn hold_and_subplot_go_on_at_a_prompt() {
     let sub = ["subplot(1, 2, 1)", "plot(1:3)", "subplot(1, 2, 2)", "plot(2:4)", "title(\"right\")", "subplot(2, 1, 1)", "plot(1:2)"];
     assert_eq!(lines(true, &sub), [(1, 1), (1, 2), (1, 2), (2, 1)]);
 }
+
+#[test]
+fn a_million_points_draw_small_and_fast() {
+    let t = std::time::Instant::now();
+    let figs = run("x = linspace(0, 100, 1e6); plot(x, sin(x) + 0.1*randn(1, 1e6)); hold on; scatter(x(1:10:end), cos(x(1:10:end)))");
+    let mut f = figs[0].clone();
+    let svg = f.to_svg();
+    assert_valid_svg(&svg);
+    assert!(svg.len() < 400_000, "SVG is {} bytes", svg.len());
+    // zoomed in, the view is decimated again from the visible points
+    let orig = f.view_state();
+    assert!(f.set_view(&orig, "", Some((10.0, 10.5)), None));
+    let zoomed = f.to_svg();
+    assert!(zoomed.len() < 400_000, "zoomed SVG is {} bytes", zoomed.len());
+    assert!(t.elapsed().as_secs_f64() < 20.0, "took {:?}", t.elapsed());
+}

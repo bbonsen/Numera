@@ -27,6 +27,10 @@ fn value_to_json(v: &Value) -> Json {
     match v {
         Value::Str(s) => json!(s),
         Value::Strs(a) => json!((0..a.rows).map(|r| (0..a.cols).map(|c| a.get(r, c)).collect::<Vec<_>>()).collect::<Vec<_>>()),
+        Value::Time(t) => {
+            let texts = numera_core::time::texts(t);
+            if t.secs.is_scalar() { json!(texts[0]) } else { json!((0..t.secs.rows).map(|r| (0..t.secs.cols).map(|c| texts[c * t.secs.rows + r].clone()).collect::<Vec<_>>()).collect::<Vec<_>>()) }
+        }
         Value::Func(f) => json!(f.describe()),
         Value::Sys(s) => json!(s.display("").trim_end()),
         Value::Table(t) => json!(t.display("").trim_end()),

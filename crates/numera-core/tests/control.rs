@@ -467,7 +467,7 @@ fn control_plots_zoom_and_hover() {
         let pick = f.pick(path, x, y, span(&ser.x, p.xlog).max(1.0), span(&ser.y, p.ylog).max(1.0), 0.08).unwrap_or_else(|| panic!("{name}: no pick"));
         assert!((pick.x - x).abs() <= 1e-9 * x.abs().max(1.0) && (pick.y - y).abs() <= 1e-9 * y.abs().max(1.0), "{name}: {pick:?} vs ({x}, {y})");
         // zooming keeps the axes and renders
-        let orig = f.clone();
+        let orig = f.view_state();
         let mut g = f.clone();
         let (lo, hi) = if p.xlog { (x, x * 10.0) } else { (x - 1.0, x + 1.0) };
         assert!(g.set_view(&orig, path, Some((lo, hi)), None), "{name}: not zoomable");

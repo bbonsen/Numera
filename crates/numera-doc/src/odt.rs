@@ -165,7 +165,7 @@ impl OdtWriter {
         self.figures += 1;
         let n = self.figures;
         let path = format!("Pictures/figure{n}.{}", f.format.extension());
-        self.parts.push((path.clone(), f.format.mime().into(), f.data.clone()));
+        self.parts.push((path.clone(), f.format.mime().into(), crate::image::document_figure(f)));
         let (wpx, hpx) = f.pixel_size().unwrap_or((640.0, 400.0));
         let scale = (MAX_FIG_CM / cm(wpx)).min(1.0);
         let (wcm, hcm) = (cm(wpx) * scale, cm(hpx) * scale);

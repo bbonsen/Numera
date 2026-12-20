@@ -2,18 +2,24 @@
 //!
 //! `register` plugs a reader and writer per format into numera-core's `readtable` and
 //! `writetable`, chosen by file extension. Numeric, boolean and decimal columns become
-//! numeric table columns (nulls are NaN); text columns stay text (nulls are empty); any
-//! other type (dates, timestamps, durations) is read as its text form. Tables are written
-//! as Float64 and Utf8 columns.
+//! numeric table columns (nulls are NaN); text columns stay text (nulls are empty);
+//! dates and timestamps become datetime columns (time zones are converted to UTC), durations
+//! and times of day duration columns (nulls are NaT/NaN); any other type is read as its
+//! text form. Tables are written as Float64, Utf8, Timestamp(µs) and Duration(µs) columns.
 //!
 //! This uses the `arrow` and `parquet` crates rather than Polars: Polars builds, but it
 //! roughly triples the dependency tree for a feature that only needs file I/O (Numera's
 //! own `Table` does the sorting, grouping and joins). See ARCHITECTURE.md §7.
 
-use arrow::array::{Array, ArrayRef, Float64Array, RecordBatch, RecordBatchReader, StringArray};
+use arrow::array::{Array, ArrayRef, DurationMicrosecondArray, Float64Array, Int64Array, RecordBatch, RecordBatchReader, StringArray, TimestampMicrosecondArray};
+use arrow::datatypes::TimeUnit;
+use numera_core::time::TimeKind;
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema};
-use numera_core::data::{register_format, Column, FileFormat, Table};
+use numera_core::data::{no_options, register_format, register_var_format, Column, FileFormat, Table, VarFormat};
+
+pub mod mat;
+pub mod xlsx;
 use numera_core::error::{Error, Result};
 use numera_core::interp::Interpreter;
 use std::fs::File;
@@ -24,8 +30,11 @@ use std::sync::Arc;
 /// registered process-wide; the interpreter argument keeps the `register` convention of
 /// the other Numera crates.
 pub fn register(_it: &mut Interpreter) {
-    register_format(FileFormat { extensions: &["parquet", "pq"], read: read_parquet, write: write_parquet });
-    register_format(FileFormat { extensions: &["arrow", "feather", "ipc", "arrows"], read: read_ipc, write: write_ipc });
+    register_format(FileFormat { extensions: &["parquet", "pq"], read: |p, o| no_options(o).and_then(|_| read_parquet(p)), write: write_parquet });
+    register_format(FileFormat { extensions: &["arrow", "feather", "ipc", "arrows"], read: |p, o| no_options(o).and_then(|_| read_ipc(p)), write: write_ipc });
+    register_format(FileFormat { extensions: &["xlsx"], read: xlsx::read, write: xlsx::write });
+    register_format(FileFormat { extensions: &["mat"], read: |p, o| no_options(o).and_then(|_| mat::read_table(p)), write: mat::write_table });
+    register_var_format(VarFormat { extensions: &["mat"], read: mat::read_vars, write: mat::write_vars });
 }
 
 fn io_err(what: &str, e: impl std::fmt::Display) -> Error {
@@ -119,7 +128,30 @@ fn column(name: &str, ty: &DataType, parts: &[&ArrayRef]) -> Result<Column> {
         }
         return Ok(Column::Num(out));
     }
-    // text, and the text form of everything else (dates, times, durations…)
+    // dates and times: the raw integer in the type's unit, scaled to seconds
+    let per_sec = |u: &TimeUnit| match u {
+        TimeUnit::Second => 1.0,
+        TimeUnit::Millisecond => 1e3,
+        TimeUnit::Microsecond => 1e6,
+        TimeUnit::Nanosecond => 1e9,
+    };
+    let time = match ty {
+        DataType::Date32 => Some((TimeKind::Datetime, 1.0 / 86_400.0)),
+        DataType::Date64 => Some((TimeKind::Datetime, 1e3)),
+        DataType::Timestamp(u, _) => Some((TimeKind::Datetime, per_sec(u))),
+        DataType::Duration(u) | DataType::Time32(u) | DataType::Time64(u) => Some((TimeKind::Duration, per_sec(u))),
+        _ => None,
+    };
+    if let Some((kind, per)) = time {
+        let mut out = Vec::new();
+        for a in parts {
+            let i = cast(a, &DataType::Int64).map_err(unsupported)?;
+            let i = i.as_any().downcast_ref::<Int64Array>().expect("cast to Int64");
+            out.extend((0..i.len()).map(|k| if i.is_null(k) { f64::NAN } else { i.value(k) as f64 / per }));
+        }
+        return Ok(Column::Time(kind, out));
+    }
+    // text, and the text form of everything else
     let _ = is_text(ty);
     let mut out = Vec::new();
     for a in parts {
@@ -153,6 +185,19 @@ fn to_batch(t: &Table) -> Result<RecordBatch> {
             Column::Str(v) => {
                 fields.push(Field::new(name, DataType::Utf8, false));
                 arrays.push(Arc::new(StringArray::from(v.clone())));
+            }
+            Column::Time(k, v) => {
+                let us: Vec<Option<i64>> = v.iter().map(|&s| s.is_finite().then(|| (s * 1e6).round() as i64)).collect();
+                match k {
+                    TimeKind::Datetime => {
+                        fields.push(Field::new(name, DataType::Timestamp(TimeUnit::Microsecond, None), true));
+                        arrays.push(Arc::new(TimestampMicrosecondArray::from(us)));
+                    }
+                    TimeKind::Duration => {
+                        fields.push(Field::new(name, DataType::Duration(TimeUnit::Microsecond), true));
+                        arrays.push(Arc::new(DurationMicrosecondArray::from(us)));
+                    }
+                }
             }
         }
     }
@@ -225,8 +270,25 @@ mod tests {
         assert_eq!(n[0], 1.0);
         assert!(n[1].is_nan());
         assert_eq!(t.cols[1], Column::Num(vec![1.0, 0.0]));
-        let Column::Str(d) = &t.cols[2] else { panic!() };
-        assert!(d[1].starts_with("1970-01-02"), "{d:?}");
+        assert_eq!(t.cols[2], Column::Time(TimeKind::Datetime, vec![0.0, 86_400.0]));
+    }
+
+    #[test]
+    fn dates_and_durations_round_trip() {
+        let t = Table::new(
+            vec!["when".into(), "took".into()],
+            vec![Column::Time(TimeKind::Datetime, vec![1.7e9, f64::NAN]), Column::Time(TimeKind::Duration, vec![90.5, 3600.0])],
+        )
+        .unwrap();
+        for ext in ["parquet", "arrow"] {
+            let p = tmp(&format!("times.{ext}"));
+            if ext == "parquet" { write_parquet(&t, &p).unwrap() } else { write_ipc(&t, &p).unwrap() }
+            let back = if ext == "parquet" { read_parquet(&p).unwrap() } else { read_ipc(&p).unwrap() };
+            std::fs::remove_file(&p).ok();
+            let Column::Time(TimeKind::Datetime, w) = &back.cols[0] else { panic!("{:?}", back.cols[0]) };
+            assert!(w[0] == 1.7e9 && w[1].is_nan());
+            assert_eq!(back.cols[1], t.cols[1]);
+        }
     }
 
     #[test]
@@ -241,5 +303,29 @@ mod tests {
         std::fs::remove_file(&p).ok();
         assert!(err.is_none(), "{err:?}");
         assert!(out.contains("1   2") && out.contains("\"a\""), "{out}");
+    }
+
+    #[test]
+    fn excel_mat_save_and_load_from_the_language() {
+        let mut it = Interpreter::new();
+        register(&mut it);
+        let x = tmp("lang.xlsx").display().to_string().replace('\\', "/");
+        let m = tmp("lang.mat").display().to_string().replace('\\', "/");
+        let (out, err) = it.run(&format!(
+            "T = table(\"name\", [\"a\" \"b\"], \"x\", [1 2], \"t\", datetime(2024, 3, 1:2)); writetable(T, \"{x}\");\n\
+             U = readtable(\"{x}\", \"Sheet\", 1); disp(U.t(2)); disp(class(U.name))\n\
+             A = [8 1 6; 3 5 7; 4 9 2]; s = \"hi\"; save(\"{m}\", \"A\", \"s\", \"T\"); clear; load(\"{m}\"); disp(A(2, 3)); disp(s); disp(width(T))\n\
+             B = load(\"{m}\", \"A\"); disp(all(A(:) == B(:)))"
+        ));
+        assert!(err.is_none(), "{err:?}\n{out}");
+        assert_eq!(out, "2024-03-02\nstring\n7\nhi\n3\n1\n");
+        let (_, err) = it.run(&format!("f = @sin; save(\"{m}\", \"f\")"));
+        assert!(err.unwrap().message.contains("cannot save f (function_handle)"));
+        let (_, err) = it.run(&format!("load(\"{m}\", \"nope\")"));
+        assert!(err.unwrap().message.contains("no variable `nope`"));
+        let (_, err) = it.run("save(\"x.txt\")");
+        assert!(err.unwrap().hint.unwrap().contains("data.mat"));
+        std::fs::remove_file(tmp("lang.xlsx")).ok();
+        std::fs::remove_file(tmp("lang.mat")).ok();
     }
 }

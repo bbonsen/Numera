@@ -6,6 +6,7 @@
 //! figure afterwards.
 
 use crate::data::{Column, Table};
+use crate::time::TimeKind;
 use crate::error::{Error, Result};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
@@ -380,6 +381,10 @@ fn expand_table(a: Vec<Value>) -> Result<Expanded> {
                 args.push(Value::Num(Matrix::col_vec(v.clone())));
                 text.push(None);
             }
+            Column::Time(k, v) => {
+                args.push(crate::time::value(*k, Matrix::col_vec(v.clone())));
+                text.push(None);
+            }
             Column::Str(v) => {
                 let mut cats: Vec<String> = Vec::new();
                 let codes: Vec<f64> = v
@@ -437,20 +442,35 @@ fn push_series(fig: &mut Figure, x: &Matrix, y: &Matrix, kind: PlotKind) -> Resu
     Ok(())
 }
 
+fn set_time(slot: &mut Option<TimeKind>, k: Option<TimeKind>, axis: &str) -> Result<()> {
+    match (*slot, k) {
+        (Some(a), Some(b)) if a != b => Err(Error::msg(format!("the {axis} axis already shows {}s; cannot plot {}s on it too", a.name(), b.name()))),
+        (_, Some(b)) => {
+            *slot = Some(b);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Turn pending data arguments into series; returns how many series were added.
-fn flush(fig: &mut Figure, pending: &mut Vec<Matrix>, kind: PlotKind) -> Result<usize> {
+fn flush(fig: &mut Figure, pending: &mut Vec<(Matrix, Option<TimeKind>)>, kind: PlotKind) -> Result<usize> {
     let before = fig.series.len();
+    // datetimes and durations are plotted as seconds on a time axis; one axis holds one kind
     match pending.len() {
         0 => {}
         1 => {
-            let y = &pending[0];
+            set_time(&mut fig.ytime, pending[0].1, "y")?;
+            let y = &pending[0].0;
             let n = if y.is_vector() { y.numel() } else { y.rows };
             let x = Matrix::row_vec((1..=n).map(|i| i as f64).collect());
             push_series(fig, &x, y, kind)?;
         }
         n if n % 2 == 0 => {
             for c in pending.chunks(2) {
-                push_series(fig, &c[0], &c[1], kind)?;
+                set_time(&mut fig.xtime, c[0].1, "x")?;
+                set_time(&mut fig.ytime, c[1].1, "y")?;
+                push_series(fig, &c[0].0, &c[1].0, kind)?;
             }
         }
         _ => return Err(Error::msg("give x and y data in pairs: plot(x1, y1, x2, y2, ...)")),
@@ -470,7 +490,7 @@ fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
     if ex.text.iter().skip(1).any(Option::is_some) {
         return Err(Error::msg(format!("column `{}` holds text and cannot be plotted as y values", ex.names[1])).hint("count text values with groupsummary(T, \"col\") and plot GroupCount"));
     }
-    let mut pending: Vec<Matrix> = Vec::new();
+    let mut pending: Vec<(Matrix, Option<TimeKind>)> = Vec::new();
     let mut i = 0;
     while i < a.len() {
         match &a[i] {
@@ -487,7 +507,8 @@ fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
                 }
             }
             Value::Str(_) => break,
-            v => pending.push(v.to_matrix()?),
+            Value::Time(t) => pending.push((t.secs.clone(), Some(t.kind))),
+            v => pending.push((v.to_matrix()?, None)),
         }
         i += 1;
     }
@@ -648,6 +669,7 @@ fn pie(a: Vec<Value>) -> Result<Figure> {
                 lbls = match c {
                     Column::Str(v) => v.clone(),
                     Column::Num(v) => v.iter().map(|x| crate::value::fmt_num(*x)).collect(),
+                    c @ Column::Time(..) => (0..c.len()).map(|r| c.cell(r)).collect(),
                 };
                 rest = 3;
             }
@@ -877,6 +899,7 @@ fn category_strings(t: &Table, col: &str) -> Result<Vec<String>> {
     Ok(match t.column(col)? {
         Column::Str(v) => v.clone(),
         Column::Num(v) => v.iter().map(|x| crate::value::fmt_num(*x)).collect(),
+        c @ Column::Time(..) => (0..c.len()).map(|r| c.cell(r)).collect(),
     })
 }
 

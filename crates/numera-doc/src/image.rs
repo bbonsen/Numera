@@ -85,15 +85,30 @@ pub fn figure_png(svg: &str, scale: f64) -> Result<Vec<u8>, String> {
     pixmap.encode_png().map_err(|e| format!("cannot encode PNG: {e}"))
 }
 
+/// The SVG with its text turned into outlines, set in the same fonts as the PNG export
+/// (system fonts, then Typst's). Documents embed figures this way so their text looks
+/// as in the app instead of in Typst's or the word processor's fallback fonts.
+pub fn outline_text(svg: &str) -> Result<String, String> {
+    let tree = resvg::usvg::Tree::from_str(svg, &options()).map_err(|e| format!("cannot read the figure SVG: {e}"))?;
+    Ok(tree.to_string(&resvg::usvg::WriteOptions::default()))
+}
+
+/// Figure bytes for a document: SVG with outlined text (unchanged if that fails), other
+/// formats as they are.
+pub(crate) fn document_figure(f: &crate::Figure) -> Vec<u8> {
+    if f.format != crate::ImageFormat::Svg {
+        return f.data.clone();
+    }
+    std::str::from_utf8(&f.data).ok().and_then(|s| outline_text(s).ok()).map_or_else(|| f.data.clone(), String::into_bytes)
+}
+
 /// A one-page PDF the size of the figure, all vector graphics. Text is turned into
 /// outlines with the same fonts as the PNG, so both look like the figure in the app
 /// (Typst would otherwise set it in its own bundled serif fonts).
 pub fn figure_pdf(svg: &str) -> Result<Vec<u8>, String> {
     let fig = crate::Figure { data: svg.as_bytes().to_vec(), format: crate::ImageFormat::Svg, alt: String::new() };
     let (w, h) = fig.pixel_size().unwrap_or((640.0, 400.0));
-    let opt = options();
-    let tree = resvg::usvg::Tree::from_str(svg, &opt).map_err(|e| format!("cannot read the figure SVG: {e}"))?;
-    let svg = tree.to_string(&resvg::usvg::WriteOptions::default());
+    let svg = outline_text(svg)?;
     // CSS pixels are 3/4 of a point
     let source = format!("#set page(width: {:.2}pt, height: {:.2}pt, margin: 0pt)\n#image(\"figure.svg\", width: 100%)\n", w * 0.75, h * 0.75);
     crate::pdf::compile(source, vec![("figure.svg".into(), svg.as_bytes().to_vec())])
@@ -108,6 +123,17 @@ mod tests {
         let (_, err) = it.run("x = linspace(0, 1, 20); plot(x, x.^2); title(\"$y = x^2$\"); xlabel(\"x\")");
         assert!(err.is_none());
         it.take_figures()[0].to_svg()
+    }
+
+    #[test]
+    fn document_figures_have_outlined_text() {
+        let svg = figure_svg();
+        assert!(svg.contains("<text"));
+        let f = crate::Figure { data: svg.into_bytes(), format: crate::ImageFormat::Svg, alt: String::new() };
+        let out = String::from_utf8(document_figure(&f)).unwrap();
+        assert!(!out.contains("<text") && out.contains("<path"), "text became outlines");
+        let png = crate::Figure { data: vec![1, 2, 3], format: crate::ImageFormat::Png, alt: String::new() };
+        assert_eq!(document_figure(&png), vec![1, 2, 3]);
     }
 
     #[test]

@@ -20,7 +20,8 @@
     ["Polynomials, integrals & ODEs", "poly roots polyval conv trapz ode45"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot contour contourf imagesc heatmap surf mesh quiver polarplot semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
     ["Typeset math", "latex show"],
-    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars"],
+    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
+    ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden diff int taylor solve jacobian hessian isAlways vpa double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest"],
     ["Simulation", "simulate"],
@@ -162,6 +163,9 @@ plot(x, sin(x), "b-", x, cos(x), "r--", "title", "Waves", "xlabel", "t [s]", "le
 <p>Options are name/value pairs after the data: <code>"title"</code>, <code>"xlabel"</code>, <code>"ylabel"</code>,
 <code>"legend"</code>, <code>"grid"</code>, <code>"xlim"</code>, <code>"ylim"</code>, <code>"size"</code>, …
 Line specs combine a colour (<code>r g b c m y k</code>), a line (<code>- -- : -.</code>) and a marker (<code>o s d + x * ^ v .</code>).</p>
+<p>In the app, hover over a plot to read values, drag to pan, Shift+drag to zoom to a box, and double-click to reset.
+Drag a <code>surf</code> or <code>mesh</code> plot to turn it. Plots of millions of points stay quick: only the points that
+change the picture are drawn, and zooming in brings the detail back.</p>
 <h3>Several plots</h3>
 <pre class="ex">x = 0:0.2:6;
 subplot(1, 2, 1); plot(x, sin(x)); title("line")
@@ -188,7 +192,18 @@ sortrows(T, "population", "descend")
 G = groupsummary(T, "country", "sum", "population")
 writetable(G, "summary.csv")</pre>
 <p>Plot straight from columns: <code>bar(G, "country", "sum_population")</code>.
-<code>summary(T)</code> describes every column. The example notebook <code>examples/data.nmd</code> shows more.</p>`,
+<code>summary(T)</code> describes every column. The example notebook <code>examples/data.nmd</code> shows more.</p>
+<h3>Other file formats</h3>
+<p><code>readtable</code> and <code>writetable</code> also take Excel (<code>.xlsx</code>, option <code>"Sheet"</code>),
+MAT (<code>.mat</code>), Parquet and Arrow/Feather files, chosen by extension.
+<code>save("work.mat")</code> stores your variables in a MATLAB file and <code>load("work.mat")</code> brings them back.</p>
+<h3>Dates and times</h3>
+<pre class="ex">t = datetime("2024-03-01 08:00") + hours(0:6:72);
+d = t(end) - t(1)          % a duration: 72:00:00
+day(t(end)), weekday(t(end))
+plot(t, sin(hours(t - t(1)) / 8))</pre>
+<p>Dates in CSV, Parquet and Excel files become datetime columns, so <code>T(T.when > "2024-03-02", :)</code> filters by date
+and plots get calendar ticks.</p>`,
     },
     {
       id: "symbolic",

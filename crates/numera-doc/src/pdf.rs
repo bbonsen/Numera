@@ -159,7 +159,7 @@ impl TypstWriter {
 
     fn figure(&mut self, f: &Figure) -> String {
         let name = format!("fig{}.{}", self.files.len() + 1, f.format.extension());
-        self.files.push((name.clone(), f.data.clone()));
+        self.files.push((name.clone(), crate::image::document_figure(f)));
         // plots are 640 px wide; keep them a little narrower than the text
         let width = match f.pixel_size() {
             Some((w, _)) if w < 500.0 => format!("{:.0}%", (w / 640.0 * 85.0).max(30.0)),

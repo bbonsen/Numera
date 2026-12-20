@@ -198,6 +198,8 @@ body.figure-window { display: block; padding: 12px; }
 .nm-figure.panning, .nm-figure.panning * { cursor: grabbing !important; }
 .nm-figure.boxing, .nm-figure.boxing * { cursor: crosshair !important; }
 .nm-figure rect.nm-axes { cursor: grab; pointer-events: all; }
+.nm-figure rect.nm-3d { cursor: move; pointer-events: all; }
+.nm-figure.rotating, .nm-figure.rotating * { cursor: move !important; }
 .nm-tip {
   position: absolute; display: none; pointer-events: none; z-index: 3; white-space: pre;
   font: 12px/1.4 var(--mono); color: #111827; background: rgba(255,255,255,.94);

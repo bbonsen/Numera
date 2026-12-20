@@ -1,0 +1,549 @@
+//! MATLAB MAT files, version 5 (the default up to v7; v7 adds compression), for `save`,
+//! `load`, `readtable` and `writetable`.
+//!
+//! Read: numeric arrays of every class and logicals (complex values as their real part
+//! with a note), char arrays (one row is a string, more rows a string array), cell arrays
+//! of text (string arrays), and 1×1 structs whose fields are columns of one length
+//! (tables). Sparse matrices, objects (MATLAB `string`, `datetime`, `table`), function
+//! handles and other structs and cells are skipped with a note. v7.3 files are HDF5 and
+//! are refused with a hint.
+//!
+//! Write: compressed v5 elements. Numbers are double, logicals logical, text char, string
+//! arrays cell arrays of char, datetimes MATLAB datenums (`datetime(x, "ConvertFrom",
+//! "datenum")` turns them back), durations seconds, tables a struct of columns.
+
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use numera_core::data::{Column, Table};
+use numera_core::error::{Error, Result};
+use numera_core::time::{TimeKind, DAY};
+use numera_core::value::Value;
+use numera_core::Matrix;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::rc::Rc;
+
+const MI_INT8: u32 = 1;
+const MI_UINT8: u32 = 2;
+const MI_INT16: u32 = 3;
+const MI_UINT16: u32 = 4;
+const MI_INT32: u32 = 5;
+const MI_UINT32: u32 = 6;
+const MI_SINGLE: u32 = 7;
+const MI_DOUBLE: u32 = 9;
+const MI_INT64: u32 = 12;
+const MI_UINT64: u32 = 13;
+const MI_MATRIX: u32 = 14;
+const MI_COMPRESSED: u32 = 15;
+const MI_UTF8: u32 = 16;
+const MI_UTF16: u32 = 17;
+const MI_UTF32: u32 = 18;
+
+const MX_CELL: u8 = 1;
+const MX_STRUCT: u8 = 2;
+const MX_OBJECT: u8 = 3;
+const MX_CHAR: u8 = 4;
+const MX_SPARSE: u8 = 5;
+const MX_DOUBLE: u8 = 6;
+const MX_UINT8: u8 = 9;
+const MX_UINT64: u8 = 15;
+
+const FLAG_COMPLEX: u32 = 0x0800;
+const FLAG_LOGICAL: u32 = 0x0200;
+
+fn bad(what: impl std::fmt::Display) -> Error {
+    Error::msg(format!("not a readable MAT file: {what}"))
+}
+
+// ---------------------------------------------------------------- reading
+
+struct Cursor<'a> {
+    b: &'a [u8],
+    pos: usize,
+    le: bool,
+}
+
+impl<'a> Cursor<'a> {
+    fn u32_at(&self, at: usize) -> Result<u32> {
+        let s: [u8; 4] = self.b.get(at..at + 4).ok_or_else(|| bad("it ends early"))?.try_into().expect("4 bytes");
+        Ok(if self.le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
+    }
+
+    /// The next data element: (type, its bytes). Moves past it and its padding.
+    fn element(&mut self) -> Result<Option<(u32, &'a [u8])>> {
+        if self.pos + 8 > self.b.len() {
+            return Ok(None);
+        }
+        let first = self.u32_at(self.pos)?;
+        if first >> 16 != 0 {
+            // small element: type and size in one word, up to 4 bytes of data after it
+            let (ty, n) = (first & 0xffff, (first >> 16) as usize);
+            let data = self.b.get(self.pos + 4..self.pos + 4 + n.min(4)).ok_or_else(|| bad("it ends early"))?;
+            self.pos += 8;
+            return Ok(Some((ty, data)));
+        }
+        let n = self.u32_at(self.pos + 4)? as usize;
+        let start = self.pos + 8;
+        let data = self.b.get(start..start + n).ok_or_else(|| bad("an element runs past the end"))?;
+        // compressed elements are not padded
+        self.pos = if first == MI_COMPRESSED { start + n } else { start + n.div_ceil(8) * 8 };
+        Ok(Some((first, data)))
+    }
+}
+
+/// Numbers of an element's data as f64.
+fn numbers(ty: u32, d: &[u8], le: bool) -> Result<Vec<f64>> {
+    macro_rules! conv {
+        ($t:ty, $n:expr) => {
+            d.chunks_exact($n).map(|c| { let a = c.try_into().expect("size"); (if le { <$t>::from_le_bytes(a) } else { <$t>::from_be_bytes(a) }) as f64 }).collect()
+        };
+    }
+    Ok(match ty {
+        MI_INT8 => d.iter().map(|&x| x as i8 as f64).collect(),
+        MI_UINT8 | MI_UTF8 => d.iter().map(|&x| x as f64).collect(),
+        MI_INT16 => conv!(i16, 2),
+        MI_UINT16 | MI_UTF16 => conv!(u16, 2),
+        MI_INT32 => conv!(i32, 4),
+        MI_UINT32 | MI_UTF32 => conv!(u32, 4),
+        MI_SINGLE => conv!(f32, 4),
+        MI_DOUBLE => conv!(f64, 8),
+        MI_INT64 => conv!(i64, 8),
+        MI_UINT64 => conv!(u64, 8),
+        other => return Err(bad(format!("unexpected data type {other}"))),
+    })
+}
+
+/// Text of a char array's data element.
+fn chars(ty: u32, d: &[u8], le: bool) -> Result<Vec<char>> {
+    Ok(match ty {
+        MI_UTF8 => String::from_utf8_lossy(d).chars().collect(),
+        MI_UTF16 | MI_UINT16 => {
+            let units: Vec<u16> = numbers(MI_UINT16, d, le)?.into_iter().map(|x| x as u16).collect();
+            char::decode_utf16(units).map(|c| c.unwrap_or('\u{fffd}')).collect()
+        }
+        ty => numbers(ty, d, le)?.into_iter().map(|x| char::from_u32(x as u32).unwrap_or('\u{fffd}')).collect(),
+    })
+}
+
+/// A variable as read: a value, or why it was skipped.
+enum Read_ {
+    Val(Value),
+    Skip(String),
+}
+
+fn matrix(d: &[u8], le: bool) -> Result<(String, Read_)> {
+    let mut c = Cursor { b: d, pos: 0, le };
+    if d.is_empty() {
+        return Ok((String::new(), Read_::Val(Value::Num(Matrix::new(0, 0, vec![])))));
+    }
+    let (_, flags) = c.element()?.ok_or_else(|| bad("a matrix has no flags"))?;
+    let f0 = Cursor { b: flags, pos: 0, le }.u32_at(0)?;
+    let class = (f0 & 0xff) as u8;
+    let (dty, dims) = c.element()?.ok_or_else(|| bad("a matrix has no size"))?;
+    let dims: Vec<usize> = numbers(dty, dims, le)?.into_iter().map(|x| x as usize).collect();
+    let (_, name) = c.element()?.ok_or_else(|| bad("a matrix has no name"))?;
+    let name = String::from_utf8_lossy(name).trim_end_matches('\0').to_string();
+    if dims.len() > 2 && dims[2..].iter().any(|&n| n != 1) {
+        return Ok((name, Read_::Skip(format!("a {}-D array", dims.len()))));
+    }
+    let (rows, cols) = (dims.first().copied().unwrap_or(0), dims.get(1).copied().unwrap_or(1));
+    let n = rows * cols;
+    let out = match class {
+        MX_DOUBLE..=MX_UINT64 => {
+            let (ty, re) = c.element()?.ok_or_else(|| bad("a matrix has no data"))?;
+            let mut re = numbers(ty, re, le)?;
+            re.resize(n, 0.0);
+            let m = Matrix::new(rows, cols, re);
+            let v = if f0 & FLAG_LOGICAL != 0 { Value::Bool(m) } else { Value::Num(m) };
+            if f0 & FLAG_COMPLEX != 0 {
+                return Ok((name, Read_::Skip("complex numbers".into())));
+            }
+            Read_::Val(v)
+        }
+        MX_CHAR => {
+            let text = match c.element()? {
+                Some((ty, d)) => chars(ty, d, le)?,
+                None => Vec::new(),
+            };
+            let row = |r: usize| -> String { (0..cols).filter_map(|k| text.get(k * rows + r)).collect::<String>() };
+            if rows <= 1 {
+                Read_::Val(Value::Str(row(0)))
+            } else {
+                Read_::Val(numera_core::strings::value(rows, 1, (0..rows).map(|r| row(r).trim_end().to_string()).collect()))
+            }
+        }
+        MX_CELL => {
+            let mut texts = Vec::with_capacity(n);
+            for _ in 0..n {
+                let (ty, d) = c.element()?.ok_or_else(|| bad("a cell array ends early"))?;
+                if ty != MI_MATRIX {
+                    return Err(bad("a cell holds something other than an array"));
+                }
+                match matrix(d, le)?.1 {
+                    Read_::Val(Value::Str(s)) => texts.push(s),
+                    Read_::Val(Value::Num(m)) if m.is_empty() => texts.push(String::new()),
+                    _ => return Ok((name, Read_::Skip("a cell array that holds more than text".into()))),
+                }
+            }
+            Read_::Val(numera_core::strings::value(rows, cols, texts))
+        }
+        MX_STRUCT => {
+            let (_, len) = c.element()?.ok_or_else(|| bad("a struct has no field name length"))?;
+            let len = Cursor { b: len, pos: 0, le }.u32_at(0)? as usize;
+            let (_, names) = c.element()?.ok_or_else(|| bad("a struct has no field names"))?;
+            let fields: Vec<String> = names.chunks(len.max(1)).map(|f| String::from_utf8_lossy(f).trim_end_matches('\0').to_string()).collect();
+            if n != 1 {
+                return Ok((name, Read_::Skip(format!("a {rows}×{cols} struct array"))));
+            }
+            let mut cols_ = Vec::new();
+            for f in &fields {
+                let (ty, d) = c.element()?.ok_or_else(|| bad("a struct ends early"))?;
+                if ty != MI_MATRIX {
+                    return Err(bad("a struct field is not an array"));
+                }
+                match matrix(d, le)?.1 {
+                    Read_::Val(v) => match column_of(&v) {
+                        Some(col) => cols_.push((f.clone(), col)),
+                        None => return Ok((name, Read_::Skip(format!("a struct whose field `{f}` is not a column")))),
+                    },
+                    Read_::Skip(why) => return Ok((name, Read_::Skip(format!("a struct whose field `{f}` is {why}")))),
+                }
+            }
+            let len0 = cols_.first().map_or(0, |c| c.1.len());
+            if cols_.iter().any(|c| c.1.len() != len0) {
+                return Ok((name, Read_::Skip("a struct with fields of different lengths".into())));
+            }
+            let (names, cols_): (Vec<String>, Vec<Column>) = cols_.into_iter().unzip();
+            Read_::Val(Value::Table(Rc::new(Table::new(names, cols_)?)))
+        }
+        MX_SPARSE => Read_::Skip("a sparse matrix".into()),
+        MX_OBJECT | 16.. => Read_::Skip("a MATLAB object (string, datetime, table, …); save it as plain arrays or cellstr".into()),
+        other => Read_::Skip(format!("an array of class {other}")),
+    };
+    Ok((name, out))
+}
+
+/// A table column from a vector value.
+fn column_of(v: &Value) -> Option<Column> {
+    let vector = |r: usize, c: usize| r <= 1 || c <= 1;
+    match v {
+        Value::Num(m) | Value::Bool(m) if vector(m.rows, m.cols) => Some(Column::Num(m.data.clone())),
+        Value::Strs(s) if vector(s.rows, s.cols) => Some(Column::Str(s.data.clone())),
+        Value::Str(s) => Some(Column::Str(vec![s.clone()])),
+        Value::Time(t) if vector(t.secs.rows, t.secs.cols) => Some(Column::Time(t.kind, t.secs.data.clone())),
+        _ => None,
+    }
+}
+
+pub fn read_vars(path: &Path) -> Result<numera_core::data::Loaded> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        Error::msg(format!("cannot read \"{}\": {e}", path.display())).hint(format!(
+            "paths are relative to the working directory ({})",
+            std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()
+        ))
+    })?;
+    if bytes.starts_with(b"\x89HDF") || bytes.get(512..516) == Some(b"\x89HDF") {
+        return Err(Error::msg("this is a v7.3 MAT file (HDF5), which Numera cannot read").hint("save it in MATLAB with save(file, \"-v7\")"));
+    }
+    if bytes.len() < 128 {
+        return Err(bad("it is shorter than the 128-byte header"));
+    }
+    let le = match &bytes[126..128] {
+        b"IM" => true,
+        b"MI" => false,
+        _ => return Err(bad("no MAT 5 header").hint("version 4 MAT files are not supported; save it in MATLAB with save(file, \"-v7\")")),
+    };
+    let mut c = Cursor { b: &bytes, pos: 128, le };
+    let (mut vars, mut skipped) = (Vec::new(), Vec::new());
+    let take = |ty: u32, d: &[u8], vars: &mut Vec<(String, Value)>, skipped: &mut Vec<String>| -> Result<()> {
+        if ty != MI_MATRIX {
+            return Ok(());
+        }
+        match matrix(d, le)? {
+            (n, Read_::Val(v)) => vars.push((n, v)),
+            (n, Read_::Skip(why)) => skipped.push(format!("{n}: {why}")),
+        }
+        Ok(())
+    };
+    while let Some((ty, d)) = c.element()? {
+        if ty == MI_COMPRESSED {
+            let mut plain = Vec::new();
+            ZlibDecoder::new(d).read_to_end(&mut plain).map_err(|e| bad(format!("a compressed variable is damaged ({e})")))?;
+            let mut inner = Cursor { b: &plain, pos: 0, le };
+            while let Some((ty, d)) = inner.element()? {
+                take(ty, d, &mut vars, &mut skipped)?;
+            }
+        } else {
+            take(ty, d, &mut vars, &mut skipped)?;
+        }
+    }
+    Ok((vars, skipped))
+}
+
+/// A table from a MAT file: a table (struct) variable if there is exactly one, else every
+/// vector variable of the most common length, in file order.
+pub fn read_table(path: &Path) -> Result<Table> {
+    let (vars, _) = read_vars(path)?;
+    let tables: Vec<&Value> = vars.iter().map(|(_, v)| v).filter(|v| matches!(v, Value::Table(_))).collect();
+    if let [Value::Table(t)] = tables.as_slice() {
+        return Ok((**t).clone());
+    }
+    let cols: Vec<(String, Column)> = vars.iter().filter(|(_, v)| !matches!(v, Value::Str(_))).filter_map(|(n, v)| column_of(v).map(|c| (n.clone(), c))).collect();
+    let mut lens: Vec<usize> = cols.iter().map(|c| c.1.len()).filter(|&l| l > 1).collect();
+    lens.sort_unstable();
+    let best = lens.chunk_by(|a, b| a == b).max_by_key(|g| (g.len(), g[0])).map(|g| g[0]);
+    let Some(len) = best else {
+        return Err(Error::msg("the MAT file has no vectors to use as table columns").hint("load(file) puts its variables in the workspace"));
+    };
+    let (names, cols): (Vec<String>, Vec<Column>) = cols.into_iter().filter(|c| c.1.len() == len).unzip();
+    Table::new(names, cols)
+}
+
+// ---------------------------------------------------------------- writing
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// A data element with its tag and padding to 8 bytes.
+fn element(out: &mut Vec<u8>, ty: u32, data: &[u8]) {
+    put_u32(out, ty);
+    put_u32(out, data.len() as u32);
+    out.extend_from_slice(data);
+    out.resize(out.len().div_ceil(8) * 8, 0);
+}
+
+/// The miMATRIX element of one array.
+fn array(name: &str, v: &Value) -> Option<Vec<u8>> {
+    let mut b = Vec::new();
+    let head = |b: &mut Vec<u8>, class: u8, flags: u32, rows: usize, cols: usize| {
+        let mut f = Vec::new();
+        put_u32(&mut f, class as u32 | flags);
+        put_u32(&mut f, 0);
+        element(b, MI_UINT32, &f);
+        let mut d = Vec::new();
+        d.extend_from_slice(&(rows as i32).to_le_bytes());
+        d.extend_from_slice(&(cols as i32).to_le_bytes());
+        element(b, MI_INT32, &d);
+        element(b, MI_INT8, name.as_bytes());
+    };
+    let doubles = |m: &Matrix| m.data.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    match v {
+        Value::Num(m) => {
+            head(&mut b, MX_DOUBLE, 0, m.rows, m.cols);
+            element(&mut b, MI_DOUBLE, &doubles(m));
+        }
+        Value::Bool(m) => {
+            head(&mut b, MX_UINT8, FLAG_LOGICAL, m.rows, m.cols);
+            element(&mut b, MI_UINT8, &m.data.iter().map(|&x| (x != 0.0) as u8).collect::<Vec<_>>());
+        }
+        Value::Time(t) => {
+            let m = match t.kind {
+                TimeKind::Datetime => t.secs.map(|s| s / DAY + 719_529.0),
+                TimeKind::Duration => t.secs.clone(),
+            };
+            head(&mut b, MX_DOUBLE, 0, m.rows, m.cols);
+            element(&mut b, MI_DOUBLE, &doubles(&m));
+        }
+        Value::Str(s) => {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            head(&mut b, MX_CHAR, 0, if units.is_empty() { 0 } else { 1 }, units.len());
+            element(&mut b, MI_UINT16, &units.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<_>>());
+        }
+        Value::Strs(a) => {
+            head(&mut b, MX_CELL, 0, a.rows, a.cols);
+            for s in &a.data {
+                element(&mut b, MI_MATRIX, &array("", &Value::Str(s.clone()))?);
+            }
+        }
+        Value::Table(t) => {
+            head(&mut b, MX_STRUCT, 0, 1, 1);
+            let fields: Vec<String> = t.names.iter().map(|n| identifier(n)).collect();
+            let len = fields.iter().map(|f| f.len() + 1).max().unwrap_or(1).min(64);
+            element(&mut b, MI_INT32, &(len as i32).to_le_bytes());
+            let mut names = Vec::new();
+            for f in &fields {
+                let mut x = f.as_bytes().to_vec();
+                x.resize(len, 0);
+                names.extend(x);
+            }
+            element(&mut b, MI_INT8, &names);
+            for c in &t.cols {
+                let v = match c {
+                    Column::Num(v) => Value::Num(Matrix::col_vec(v.clone())),
+                    Column::Str(v) => numera_core::strings::value(v.len(), 1, v.clone()),
+                    Column::Time(k, v) => numera_core::time::value(*k, Matrix::col_vec(v.clone())),
+                };
+                element(&mut b, MI_MATRIX, &array("", &v)?);
+            }
+        }
+        _ => return None,
+    }
+    Some(b)
+}
+
+/// A MATLAB name: letters, digits and underscores, starting with a letter, at most 63.
+fn identifier(n: &str) -> String {
+    let mut s: String = n.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    if !s.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        s.insert(0, 'x');
+    }
+    s.chars().take(63).collect()
+}
+
+pub fn write_vars(path: &Path, vars: &[numera_core::data::Var]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let text = format!("MATLAB 5.0 MAT-file, written by Numera {}", env!("CARGO_PKG_VERSION"));
+    let mut head = text.into_bytes();
+    head.resize(116, b' ');
+    out.extend(head);
+    out.extend([0u8; 8]);
+    out.extend(0x0100u16.to_le_bytes());
+    out.extend(b"IM");
+    let mut skipped = Vec::new();
+    for (name, v) in vars {
+        let Some(body) = array(name, v) else {
+            skipped.push(format!("{name} ({})", v.type_name()));
+            continue;
+        };
+        let mut plain = Vec::new();
+        element(&mut plain, MI_MATRIX, &body);
+        let mut z = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&plain).and_then(|_| z.finish().map(|c| {
+            put_u32(&mut out, MI_COMPRESSED);
+            put_u32(&mut out, c.len() as u32);
+            out.extend(c);
+        }))
+        .map_err(|e| Error::msg(format!("cannot compress `{name}`: {e}")))?;
+    }
+    std::fs::write(path, out).map_err(|e| Error::msg(format!("cannot write \"{}\": {e}", path.display())))?;
+    Ok(skipped)
+}
+
+/// One variable per column (datetimes as datenums, durations in seconds).
+pub fn write_table(t: &Table, path: &Path) -> Result<()> {
+    let vars: Vec<(String, Value)> = t
+        .names
+        .iter()
+        .zip(&t.cols)
+        .map(|(n, c)| {
+            let v = match c {
+                Column::Num(v) => Value::Num(Matrix::col_vec(v.clone())),
+                Column::Str(v) => numera_core::strings::value(v.len(), 1, v.clone()),
+                Column::Time(k, v) => numera_core::time::value(*k, Matrix::col_vec(v.clone())),
+            };
+            (identifier(n), v)
+        })
+        .collect();
+    write_vars(path, &vars).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("numera-mat-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn variables_round_trip() {
+        let p = tmp("vars.mat");
+        let vars = vec![
+            ("A".to_string(), Value::Num(Matrix::new(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, f64::NAN]))),
+            ("ok".to_string(), Value::Bool(Matrix::new(1, 2, vec![1.0, 0.0]))),
+            ("s".to_string(), Value::Str("héllo".into())),
+            ("names".to_string(), numera_core::strings::value(1, 2, vec!["a".into(), "".into()])),
+            ("f".to_string(), Value::Func(Rc::new(numera_core::value::Function::Named("sin".into())))),
+        ];
+        let skipped = write_vars(&p, &vars).unwrap();
+        assert_eq!(skipped, vec!["f (function_handle)"]);
+        let (back, skipped) = read_vars(&p).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert!(skipped.is_empty());
+        assert_eq!(back.len(), 4);
+        let Value::Num(a) = &back[0].1 else { panic!() };
+        assert_eq!((a.rows, a.cols, a.data[4]), (2, 3, 5.0));
+        assert!(a.data[5].is_nan());
+        assert!(matches!(&back[1].1, Value::Bool(m) if m.data == vec![1.0, 0.0]));
+        assert!(matches!(&back[2].1, Value::Str(s) if s == "héllo"));
+        assert!(matches!(&back[3].1, Value::Strs(s) if s.data == vec!["a", ""] && s.cols == 2));
+    }
+
+    #[test]
+    fn tables_as_structs_and_columns() {
+        let t = Table::new(
+            vec!["city".into(), "temp C".into(), "when".into()],
+            vec![
+                Column::Str(vec!["Oslo".into(), "Rome".into()]),
+                Column::Num(vec![3.5, 18.0]),
+                Column::Time(TimeKind::Datetime, vec![0.0, DAY]),
+            ],
+        )
+        .unwrap();
+        let p = tmp("t.mat");
+        write_vars(&p, &[("T".into(), Value::Table(Rc::new(t.clone())))]).unwrap();
+        let back = read_table(&p).unwrap();
+        assert_eq!(back.names, vec!["city", "temp_C", "when"]);
+        assert_eq!(back.cols[0], t.cols[0]);
+        assert_eq!(back.cols[2], Column::Num(vec![719_529.0, 719_530.0]), "datetimes are datenums");
+        write_table(&t, &p).unwrap();
+        let back = read_table(&p).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert_eq!(back.names, vec!["city", "temp_C", "when"]);
+        assert_eq!(back.cols[1], t.cols[1]);
+    }
+
+    /// A small file as MATLAB writes it (uncompressed v5 with small elements): x = [1 2 3],
+    /// c = 'ab', and a sparse matrix that is skipped.
+    #[test]
+    fn reads_uncompressed_matlab_layout() {
+        let mut f = b"MATLAB 5.0 MAT-file".to_vec();
+        f.resize(116, b' ');
+        f.extend([0u8; 8]);
+        f.extend(0x0100u16.to_le_bytes());
+        f.extend(b"IM");
+        let small = |ty: u32, data: &[u8]| -> Vec<u8> {
+            let mut e = ((data.len() as u32) << 16 | ty).to_le_bytes().to_vec();
+            let mut d = data.to_vec();
+            d.resize(4, 0);
+            e.extend(d);
+            e
+        };
+        let mat = |class: u8, rows: i32, cols: i32, name: &str, data: Vec<u8>| -> Vec<u8> {
+            let mut b = Vec::new();
+            element(&mut b, MI_UINT32, &[class, 0, 0, 0, 0, 0, 0, 0]);
+            let mut d = rows.to_le_bytes().to_vec();
+            d.extend(cols.to_le_bytes());
+            element(&mut b, MI_INT32, &d);
+            b.extend(small(MI_INT8, name.as_bytes()));
+            b.extend(data);
+            let mut out = Vec::new();
+            element(&mut out, MI_MATRIX, &b);
+            out
+        };
+        let mut xd = Vec::new();
+        element(&mut xd, MI_UINT8, &[1, 2, 3]);
+        f.extend(mat(MX_DOUBLE, 1, 3, "x", xd));
+        f.extend(mat(MX_CHAR, 1, 2, "c", small(MI_UTF8, b"ab")));
+        f.extend(mat(MX_SPARSE, 2, 2, "sp", Vec::new()));
+        let p = tmp("ml.mat");
+        std::fs::write(&p, &f).unwrap();
+        let (vars, skipped) = read_vars(&p).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert!(matches!(&vars[0].1, Value::Num(m) if m.data == vec![1.0, 2.0, 3.0]));
+        assert!(matches!(&vars[1].1, Value::Str(s) if s == "ab"));
+        assert_eq!(skipped, vec!["sp: a sparse matrix"]);
+    }
+
+    #[test]
+    fn refuses_hdf5() {
+        let p = tmp("v73.mat");
+        let mut f = vec![b' '; 512];
+        f.extend(b"\x89HDF\r\n");
+        std::fs::write(&p, &f).unwrap();
+        let e = read_vars(&p).unwrap_err();
+        std::fs::remove_file(&p).ok();
+        assert!(e.message.contains("v7.3") && e.hint.unwrap().contains("-v7"));
+    }
+}
