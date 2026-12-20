@@ -226,6 +226,9 @@ impl Interpreter {
                         .map(|c| Value::Num(Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect())))
                         .collect(),
                     Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
+                    Value::Strs(a) => (0..a.cols)
+                        .map(|c| crate::strings::value(a.rows, 1, (0..a.rows).map(|r| a.get(r, c).to_string()).collect()))
+                        .collect(),
                     Value::Func(_) => return Err(Error::msg("Cannot iterate over a function handle")),
                     Value::Sys(_) => return Err(Error::msg("Cannot iterate over a system")),
                     Value::Table(_) => {
@@ -275,7 +278,7 @@ impl Interpreter {
     fn eval_multi(&mut self, e: &Expr, nargout: usize) -> Result<Vec<Value>> {
         Ok(vec![match e {
             Expr::Num(v) => Value::scalar(*v),
-            Expr::Str(s) => Value::Str(s.clone()),
+            Expr::Str(s) | Expr::DStr(s) => Value::Str(s.clone()),
             Expr::Ident(n) => {
                 if let Some(v) = self.get_var(n) {
                     v.clone()
@@ -322,6 +325,7 @@ impl Interpreter {
             Expr::Transpose(a) => match self.eval_expr(a)? {
                 Value::Bool(m) => Value::Bool(m.transpose()),
                 Value::Sym(m) => crate::symbolic::transpose(&m),
+                Value::Strs(s) => crate::strings::transpose(&s),
                 v => Value::Num(v.to_matrix()?.transpose()),
             },
             Expr::Call(callee, args) => {
@@ -377,6 +381,9 @@ impl Interpreter {
             rows.iter().map(|row| row.iter().map(|e| self.eval_expr(e)).collect::<Result<Vec<_>>>()).collect::<Result<_>>()?;
         if evaluated.iter().flatten().any(|v| matches!(v, Value::Sym(_))) {
             return crate::symbolic::concat(&evaluated);
+        }
+        if let Some(r) = crate::strings::concat(rows, &evaluated) {
+            return r;
         }
         for vals in evaluated {
             if !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Str(_))) {
@@ -547,9 +554,12 @@ impl Interpreter {
         Ok(out)
     }
 
-    fn index_value(&mut self, v: &Value, args: &[Expr]) -> Result<Value> {
+    pub(crate) fn index_value(&mut self, v: &Value, args: &[Expr]) -> Result<Value> {
         if let Value::Table(t) = v {
             return self.index_table(t, args);
+        }
+        if let Value::Strs(s) = v {
+            return self.index_strings(s, args);
         }
         if let Value::Sym(s) = v {
             let idx = self.index_value(&Value::Num(crate::symbolic::index_matrix(s.rows, s.cols)), args)?;
@@ -562,7 +572,7 @@ impl Interpreter {
             Value::Func(_) => unreachable!(),
             Value::Sym(_) => unreachable!(),
             Value::Sys(_) => return Err(Error::msg("Systems cannot be indexed").hint("get the matrices with ssdata(sys) or the coefficients with tfdata(sys)")),
-            Value::Table(_) => unreachable!(),
+            Value::Table(_) | Value::Strs(_) => unreachable!(),
         };
         let idx = self.resolve_index(args, (m.rows, m.cols))?;
         let out = match idx.as_slice() {
@@ -677,8 +687,22 @@ impl Interpreter {
         Ok(Value::Table(Rc::new(out)))
     }
 
-    fn assign_index(&mut self, name: &str, args: &[Expr], rhs: Value) -> Result<()> {
+    pub(crate) fn assign_index(&mut self, name: &str, args: &[Expr], rhs: Value) -> Result<()> {
         let cur = self.get_var(name).cloned();
+        match (&cur, &rhs) {
+            (Some(Value::Strs(a)), _) => return self.assign_strings(name, Some(a), args, &rhs),
+            (None, Value::Str(_) | Value::Strs(_)) | (Some(Value::Str(_)), Value::Strs(_)) => {
+                // new variable, or a string growing into a string array: `s(2) = "b"`
+                let old = match &cur {
+                    Some(Value::Str(s)) => Some(crate::strings::StrArray { rows: 1, cols: 1, data: vec![s.clone()] }),
+                    _ => None,
+                };
+                if old.is_some() || matches!(rhs, Value::Strs(_)) {
+                    return self.assign_strings(name, old.as_ref(), args, &rhs);
+                }
+            }
+            _ => {}
+        }
         if matches!(cur, Some(Value::Sym(_))) || matches!(rhs, Value::Sym(_)) {
             // assign on index placeholders with the numeric code, then map them back
             let old = match &cur {
@@ -862,6 +886,9 @@ pub fn vcat(ms: &[Matrix]) -> Result<Matrix> {
 }
 
 pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
+    if let Some(r) = crate::strings::binary(op, a, b) {
+        return r;
+    }
     if let Some(r) = crate::control::binary(op, a, b) {
         return r;
     }

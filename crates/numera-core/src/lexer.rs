@@ -6,6 +6,8 @@ use crate::error::{Error, Result};
 pub enum Tok {
     Num(f64),
     Str(String),
+    /// Double-quoted string literal (makes string arrays in `[...]`).
+    DStr(String),
     Ident(String),
     Op(&'static str),
     Newline,
@@ -26,7 +28,7 @@ const OPS: &[&str] = &[
 fn ends_value(t: Option<&Token>) -> bool {
     matches!(
         t.map(|t| &t.tok),
-        Some(Tok::Num(_) | Tok::Str(_) | Tok::Ident(_) | Tok::Op(")" | "]" | "}" | "'" | ".'"))
+        Some(Tok::Num(_) | Tok::Str(_) | Tok::DStr(_) | Tok::Ident(_) | Tok::Op(")" | "]" | "}" | "'" | ".'"))
     )
 }
 
@@ -151,7 +153,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                     }
                 }
             }
-            toks.push(Token { tok: Tok::Str(s), line });
+            toks.push(Token { tok: if q == '"' { Tok::DStr(s) } else { Tok::Str(s) }, line });
             continue;
         }
         // Operators

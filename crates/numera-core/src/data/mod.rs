@@ -2,9 +2,9 @@
 //!
 //! A [`Table`] is column-oriented, like a data frame. It lives in numera-core rather
 //! than a separate crate because the language needs it directly (`T.col`, `T(mask, :)`,
-//! plotting from columns) and because CSV needs no dependencies. Readers for heavier
-//! formats (Parquet, Arrow via Polars) can live in a `numera-data` crate that builds
-//! these tables; see ARCHITECTURE.md §7.
+//! plotting from columns) and because CSV needs no dependencies. Heavier formats
+//! (Parquet, Arrow IPC) live in the `numera-data` crate, which plugs a reader and writer
+//! into [`register_format`]; see ARCHITECTURE.md §7.
 
 pub mod builtins;
 pub mod csv;
@@ -13,6 +13,34 @@ use crate::error::{Error, Result};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::path::Path;
+use std::sync::RwLock;
+
+/// A table file format other than CSV, chosen by file extension in `readtable` and
+/// `writetable`.
+#[derive(Clone, Copy)]
+pub struct FileFormat {
+    /// Lowercase extensions without the dot, e.g. `["parquet"]`.
+    pub extensions: &'static [&'static str],
+    pub read: fn(&Path) -> Result<Table>,
+    pub write: fn(&Table, &Path) -> Result<()>,
+}
+
+static FORMATS: RwLock<Vec<FileFormat>> = RwLock::new(Vec::new());
+
+/// Make `readtable`/`writetable` handle more file formats (process-wide; registering an
+/// extension again replaces the earlier format).
+pub fn register_format(f: FileFormat) {
+    let mut all = FORMATS.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|g| !g.extensions.iter().any(|e| f.extensions.contains(e)));
+    all.push(f);
+}
+
+/// The registered format for this file name's extension.
+pub fn format_for(path: &str) -> Option<FileFormat> {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str())?.to_lowercase();
+    FORMATS.read().unwrap_or_else(|e| e.into_inner()).iter().find(|f| f.extensions.contains(&ext.as_str())).copied()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Column {

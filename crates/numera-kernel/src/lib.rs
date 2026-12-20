@@ -23,6 +23,7 @@ impl Default for Kernel {
 fn new_interp() -> Interpreter {
     let mut it = Interpreter::new();
     numera_sim::register(&mut it);
+    numera_data::register(&mut it);
     it
 }
 
@@ -36,6 +37,10 @@ pub fn preview(v: &Value) -> String {
         Value::Str(s) => {
             let s: String = s.chars().take(40).collect();
             format!("\"{s}\"")
+        }
+        Value::Strs(a) => {
+            let s = a.data.iter().take(4).map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(" ");
+            if a.data.len() > 4 { format!("{s} …") } else { s }
         }
         Value::Func(f) => f.describe(),
         Value::Sys(s) => s.display("").lines().next().unwrap_or_default().to_string(),

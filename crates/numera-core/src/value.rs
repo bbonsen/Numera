@@ -20,6 +20,8 @@ pub enum Value {
     /// Logical array (result of comparisons); used for mask indexing.
     Bool(Matrix),
     Str(String),
+    /// String array (`["a" "b"]`, `string(...)`); a 1×1 one is a plain `Str`.
+    Strs(Rc<crate::strings::StrArray>),
     Func(Rc<Function>),
     /// LTI system (transfer function, zero-pole-gain or state space).
     Sys(Rc<crate::control::Lti>),
@@ -40,7 +42,7 @@ impl Value {
         match self {
             Value::Num(_) => "double",
             Value::Bool(_) => "logical",
-            Value::Str(_) => "string",
+            Value::Str(_) | Value::Strs(_) => "string",
             Value::Func(_) => "function_handle",
             Value::Sys(s) => s.type_name(),
             Value::Table(_) => "table",
@@ -52,6 +54,7 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => Ok(m.clone()),
             Value::Str(s) => Ok(Matrix::row_vec(s.chars().map(|c| c as u32 as f64).collect())),
+            Value::Strs(_) => Err(crate::strings::not_a_number()),
             Value::Func(_) => Err(Error::msg("Cannot use a function handle as a number").hint("call it with arguments, e.g. f(1)")),
             Value::Sys(_) => Err(sys_as_number()),
             Value::Table(_) => Err(table_as_number()),
@@ -61,7 +64,7 @@ impl Value {
     pub fn as_matrix(&self) -> Result<&Matrix> {
         match self {
             Value::Num(m) | Value::Bool(m) => Ok(m),
-            Value::Str(_) => Err(Error::msg("Expected a number or matrix, got a string")),
+            Value::Str(_) | Value::Strs(_) => Err(Error::msg("Expected a number or matrix, got a string")),
             Value::Func(_) => Err(Error::msg("Expected a number or matrix, got a function handle")),
             Value::Sys(_) => Err(sys_as_number()),
             Value::Table(_) => Err(table_as_number()),
@@ -77,6 +80,7 @@ impl Value {
     pub fn as_str(&self) -> Result<&str> {
         match self {
             Value::Str(s) => Ok(s),
+            Value::Strs(a) => Err(crate::strings::not_one_string(a)),
             _ => Err(Error::msg("Expected a string")),
         }
     }
@@ -85,6 +89,7 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => !m.is_empty() && m.data.iter().all(|&x| x != 0.0),
             Value::Str(s) => !s.is_empty(),
+            Value::Strs(a) => !a.data.is_empty() && a.data.iter().all(|s| !s.is_empty()),
             Value::Func(_) | Value::Sys(_) | Value::Table(_) => true,
             Value::Sym(m) => crate::symbolic::is_true(m),
         }
@@ -93,6 +98,7 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => (m.rows, m.cols),
             Value::Str(s) => (1, s.chars().count()),
+            Value::Strs(a) => (a.rows, a.cols),
             Value::Func(_) => (1, 1),
             Value::Sys(s) => s.io(),
             Value::Table(t) => (t.nrows(), t.ncols()),
@@ -104,6 +110,7 @@ impl Value {
     pub fn display(&self, name: &str) -> String {
         match self {
             Value::Str(s) => format!("{name} = {s}\n"),
+            Value::Strs(a) => crate::strings::display(a, name),
             Value::Func(f) => format!("{name} = {}\n", f.describe()),
             Value::Sys(s) => s.display(name),
             Value::Table(t) => t.display(name),

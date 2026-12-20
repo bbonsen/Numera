@@ -46,6 +46,10 @@ pub fn to_sym(v: &Value) -> Result<SymMatrix> {
             .hint("call it with symbolic arguments instead: syms x; f(x)")),
         Value::Sys(_) => Err(Error::msg("use sym(G) to turn a transfer function into an expression")),
         Value::Table(_) => Err(Error::msg("cannot turn a table into a symbolic expression").hint("take a column first, e.g. T.x")),
+        Value::Strs(a) => {
+            let parts = a.data.iter().map(|s| str2sym(s).map(|m| m.data[0].clone())).collect::<Result<Vec<_>>>()?;
+            Ok(SymMatrix::new(a.rows, a.cols, parts))
+        }
     }
 }
 
