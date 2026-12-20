@@ -306,3 +306,58 @@ fn latex_in_labels_and_show() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn generalized_eigenvalues_use_b() {
+    let mut it = Interpreter::new();
+    it.eval(
+        "A = [1 2; 3 4]; B = [2 0; 0 1]; e = sort(eig(A, B)); want = sort(eig(inv(B) * A));\n\
+         [V, D] = eig(A, B); r = norm(A*V - B*V*D);\n\
+         S = [2 1; 1 3]; M = [4 1; 1 2]; s = eig(S, M); [Vs, Ds] = eig(S, M); rs = norm(S*Vs - M*Vs*Ds); o = norm(Vs'*M*Vs - eye(2));\n\
+         R = [0 1; -1 0]; [Vc, Dc] = eig(R, B); rc = norm(abs(R*Vc - B*Vc*Dc)); p = eig(R, B, \"parts\");\n\
+         g = sort(eig([1 2; 3 4], [1 0; 0 0])); same = norm(sort(eig(A, eye(2))) - sort(eig(A))); z = size(eig([], []));\n\
+         sc = eig(6, 2); ind = sort(eig([1 0; 0 2], [1 0; 0 -1]));",
+    )
+    .unwrap();
+    close(&num(&it, "e"), &num(&it, "want"));
+    close(&num(&it, "e"), &[(4.5 - 24.25f64.sqrt()) / 2.0, (4.5 + 24.25f64.sqrt()) / 2.0]);
+    for zero in ["r", "rs", "o", "rc", "same"] {
+        assert!(num(&it, zero)[0].abs() < 1e-12, "{zero} = {:?}", num(&it, zero));
+    }
+    // det(S - l*M) = (2 - 4l)(3 - 2l) - (1 - l)^2 = 7l^2 - 14l + 5
+    close(&num(&it, "s"), &[(14.0 - 56f64.sqrt()) / 14.0, (14.0 + 56f64.sqrt()) / 14.0]);
+    let p = num(&it, "p");
+    assert!(p[0].abs() < 1e-12 && (p[2].abs() - 0.5f64.sqrt()).abs() < 1e-12, "{p:?}");
+    let g = num(&it, "g");
+    assert!((g[0] + 0.5).abs() < 1e-12 && g[1].is_infinite(), "{g:?}");
+    close(&num(&it, "sc"), &[3.0]);
+    close(&num(&it, "ind"), &[-2.0, 1.0]);
+    // every size, with real and complex eigenvalues (faer's own wrapper panics on some)
+    it.eval(
+        "rng(7); worst = 0; for n = 1:12\n for k = 1:5\n P = randn(n); Q = randn(n); [V, D] = eig(P, Q);\n\
+         worst = max([worst, max(max(abs(P*V - Q*V*D))) / (1 + max(max(abs(D))))]);\n end\n end",
+    )
+    .unwrap();
+    assert!(num(&it, "worst")[0] < 1e-10, "{:?}", num(&it, "worst"));
+    for bad in ["eig(A, eye(3))", "eig(A, [1 2 3])", "eig(A, \"typo\")", "eig(A, B, 1)", "eig(A, B, \"parts\", 1)"] {
+        assert!(it.eval(bad).is_err(), "{bad} should fail");
+    }
+}
+
+#[test]
+fn more_than_two_dimensions_is_an_error() {
+    let mut it = Interpreter::new();
+    for f in ["zeros", "ones", "eye", "rand", "randn", "cell"] {
+        for args in ["2, 2, 3", "[2 2 3]", "2, 2, 1, 4", "2, 2, 0"] {
+            let e = it.eval(&format!("{f}({args})")).unwrap_err();
+            assert!(e.message.contains("two dimensions"), "{f}({args}): {}", e.message);
+        }
+        // trailing sizes of 1 do not add a dimension
+        it.eval(&format!("a = size({f}(2, 3, 1)); b = size({f}([2 3])); c = size({f}(2));")).unwrap();
+        close(&num(&it, "a"), &[2.0, 3.0]);
+        close(&num(&it, "b"), &[2.0, 3.0]);
+        close(&num(&it, "c"), &[2.0, 2.0]);
+    }
+    assert!(it.eval("repmat(1, 2, 2, 3)").is_err() && it.eval("reshape(1:8, 2, 2, 2)").is_err());
+    assert!(it.eval("zeros(-1, 2)").is_err() && it.eval("zeros([1.5 2])").is_err());
+}

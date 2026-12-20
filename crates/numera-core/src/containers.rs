@@ -482,15 +482,7 @@ pub fn register(it: &mut Interpreter) {
         Ok(vec![cell_val(CellArray::column(s.elems[0].clone()))])
     });
     it.register("cell", "cell(n) — n×n cell array of []; cell(r, c) — r×c", |_, a, _| {
-        let dim = |i: usize| -> Result<usize> {
-            let v = arg(&a, i)?.as_scalar()?;
-            if v < 0.0 || v.fract() != 0.0 {
-                return Err(Error::msg("cell sizes must be whole numbers"));
-            }
-            Ok(v as usize)
-        };
-        let r = dim(0)?;
-        let c = if a.len() > 1 { dim(1)? } else { r };
+        let (r, c) = crate::builtins::dims(&a)?;
         Ok(vec![cell_val(CellArray::filled(r, c))])
     });
     it.register("iscell", "iscell(x) — true for a cell array", |_, a, _| Ok(vec![Value::boolean(matches!(arg(&a, 0)?, Value::Cell(_)))]));

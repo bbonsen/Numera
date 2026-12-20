@@ -611,3 +611,17 @@ fn loop_sensitivities_and_all_margins() {
     assert!(num(&it, "Gm").len() >= 2);
     assert_eq!(scalar(&it, "st"), 1.0);
 }
+
+#[test]
+fn complex_zeros_of_a_small_state_space_system() {
+    // (s^2 + 1) / (s + 1)^2 has zeros at +-i
+    let it = run("z = tzero([0 1; -1 -2], [0; 1], [0 -2], 1); z = sort(abs(z));");
+    let z = num(&it, "z");
+    assert!(z.len() == 2 && z.iter().all(|x| (x - 1.0).abs() < 1e-9), "{z:?}");
+    // zeros of (s^2 + 2s + 5)(s^2 + s + 3) / (s + 1)^5, through a 5-state realization
+    let it = run(
+        "z = tzero(ss(tf(conv([1 2 5], [1 1 3]), poly([-1 -1 -1 -1 -1]))));\n\
+         r = max(abs((z.^2 + 2*z + 5) .* (z.^2 + z + 3))); n = length(z); s = abs(sum(z) + 3);",
+    );
+    assert!(scalar(&it, "n") == 4.0 && scalar(&it, "r") < 1e-6 && scalar(&it, "s") < 1e-6, "{:?}", num(&it, "z"));
+}

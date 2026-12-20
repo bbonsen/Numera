@@ -236,17 +236,15 @@ fn pencil_eigs(m: &Matrix, n: &Matrix) -> Result<Vec<(f64, f64)>> {
     if m.rows == 0 {
         return Ok(Vec::new());
     }
-    let e = m.view().generalized_eigen(n.view()).map_err(|e| Error::msg(format!("the generalized eigenvalue problem did not converge ({e:?})")))?;
+    let (_, pencil) = m.pencil_eigen(n)?;
     let scale = norm1(m).max(1.0);
     let mut out = Vec::new();
-    for i in 0..m.rows {
-        let (al, be) = (e.S_a()[i], e.S_b()[i]);
-        let (an, bn) = (al.re.hypot(al.im), be.re.hypot(be.im));
+    for (re, im, beta) in pencil {
+        let (an, bn) = (re.hypot(im), beta.abs());
         if bn <= 1e-10 * an.max(f64::MIN_POSITIVE) || (an <= 1e-10 * scale && bn <= 1e-10) {
             continue; // infinite, or the pencil is singular
         }
-        let d = be.re * be.re + be.im * be.im;
-        out.push(((al.re * be.re + al.im * be.im) / d, (al.im * be.re - al.re * be.im) / d));
+        out.push((re / beta, im / beta));
     }
     Ok(super::poly::clean(out))
 }

@@ -6,11 +6,15 @@
 //! eigenvalues) is done by faer.
 
 use crate::error::{Error, Result};
+use faer::diag::Diag;
 use faer::linalg::solvers::{Solve, SolveLstsq};
 use faer::{Mat, MatRef, Side};
 
 /// `(V_re, V_im, eigenvalues as (re, im))` from [`Matrix::eigen_general`].
 pub type GeneralEigen = (Matrix, Matrix, Vec<(f64, f64)>);
+
+/// `(packed eigenvectors, (re, im, beta) per eigenvalue)` from [`Matrix::pencil_eigen`].
+pub(crate) type PencilEigen = (Matrix, Vec<(f64, f64, f64)>);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Matrix {
@@ -313,6 +317,115 @@ impl Matrix {
         }
         let vals = (0..n).map(|i| (e.S()[i].re, e.S()[i].im)).collect();
         Ok((vr, vi, vals))
+    }
+
+    /// Generalized eigenvectors and eigenvalues, A v = λ B v, as (V_re, V_im, values).
+    ///
+    /// Symmetric A with symmetric positive definite B gives real, ascending eigenvalues and
+    /// vectors with V' B V = I. Otherwise (QZ) vectors have unit length, and a singular B
+    /// gives infinite eigenvalues (NaN where the pencil itself is singular).
+    pub fn eigen_generalized(&self, b: &Matrix) -> Result<GeneralEigen> {
+        for m in [self, b] {
+            m.require_square("eig")?;
+            m.require_finite("eig")?;
+        }
+        if self.rows != b.rows {
+            return Err(Error::msg(format!("eig(A, B) needs matrices of the same size, got {}×{} and {}×{}", self.rows, self.cols, b.rows, b.cols)));
+        }
+        let n = self.rows;
+        if n == 0 {
+            return Ok((Matrix::zeros(0, 0), Matrix::zeros(0, 0), Vec::new()));
+        }
+        if self.is_symmetric() && b.is_symmetric() {
+            if let Some((v, vals)) = self.eigen_definite(b) {
+                return Ok((v, Matrix::zeros(n, n), vals.into_iter().map(|x| (x, 0.0)).collect()));
+            }
+        }
+        let (u, pencil) = self.pencil_eigen(b)?;
+        let tol = |m: &Matrix| n as f64 * f64::EPSILON * m.data.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let (tol_a, tol_b) = (tol(self), tol(b));
+        let imag: Vec<f64> = pencil.iter().map(|p| p.1).collect();
+        let mut vals = Vec::with_capacity(n);
+        for (re, im, beta) in pencil {
+            vals.push(if beta.abs() <= tol_b {
+                (if re.hypot(im) <= tol_a { f64::NAN } else { f64::INFINITY }, 0.0)
+            } else {
+                (re / beta, im / beta)
+            });
+        }
+        let (mut vr, mut vi) = (Matrix::zeros(n, n), Matrix::zeros(n, n));
+        let mut c = 0;
+        while c < n {
+            // a conjugate pair keeps its real part in column c, its imaginary part in c + 1
+            let pair = imag[c] != 0.0 && c + 1 < n;
+            let im_at = |r: usize| if pair { u.get(r, c + 1) } else { 0.0 };
+            let len = (0..n).map(|r| u.get(r, c).powi(2) + im_at(r).powi(2)).sum::<f64>().sqrt();
+            let len = if len > 0.0 { len } else { 1.0 };
+            for r in 0..n {
+                vr.set(r, c, u.get(r, c) / len);
+                if pair {
+                    vi.set(r, c, im_at(r) / len);
+                    vr.set(r, c + 1, u.get(r, c) / len);
+                    vi.set(r, c + 1, -im_at(r) / len);
+                }
+            }
+            c += if pair { 2 } else { 1 };
+        }
+        Ok((vr, vi, vals))
+    }
+
+    /// QZ of the real square pencil (A, B): right eigenvectors packed as in LAPACK (a conjugate
+    /// pair is stored as its real and imaginary part) and `(re, im, beta)` per eigenvalue,
+    /// λ = (re + im i) / beta.
+    ///
+    /// Calls faer's low-level routine because the `generalized_eigen` wrapper of faer 0.24.4
+    /// reserves too little scratch memory and panics for small pencils with complex eigenvalues.
+    pub(crate) fn pencil_eigen(&self, b: &Matrix) -> Result<PencilEigen> {
+        use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
+        use faer::linalg::{evd::ComputeEigenvectors, gevd};
+        let n = self.rows;
+        let (mut a, mut b) = (self.view().to_owned(), b.view().to_owned());
+        let mut u = Mat::<f64>::zeros(n, n);
+        let (mut re, mut im, mut beta) = (Diag::<f64>::zeros(n), Diag::<f64>::zeros(n), Diag::<f64>::zeros(n));
+        let par = faer::get_global_parallelism();
+        let req = gevd::gevd_scratch::<f64>(n, ComputeEigenvectors::No, ComputeEigenvectors::Yes, par, Default::default())
+            .and(StackReq::new::<f64>(8 * n + 64));
+        gevd::gevd_real(
+            a.as_mut(),
+            b.as_mut(),
+            re.as_mut(),
+            im.as_mut(),
+            beta.as_mut(),
+            None,
+            Some(u.as_mut()),
+            par,
+            MemStack::new(&mut MemBuffer::new(req)),
+            Default::default(),
+        )
+        .map_err(|e| Error::msg(format!("the generalized eigenvalue problem did not converge ({e:?})")))?;
+        let mut vals: Vec<(f64, f64, f64)> = (0..n).map(|i| (re[i], im[i], beta[i])).collect();
+        // faer scales the two halves of a conjugate pair differently, and only the first is
+        // consistent with its beta: take the second as its conjugate.
+        let mut i = 0;
+        while i + 1 < n {
+            if vals[i].1 != 0.0 {
+                let (re, im, beta) = vals[i];
+                vals[i + 1] = (re, -im, beta);
+                i += 1;
+            }
+            i += 1;
+        }
+        Ok((Matrix::from_faer(u.as_ref()), vals))
+    }
+
+    /// Symmetric-definite case through B = R'R; None when B is not (safely) positive definite.
+    fn eigen_definite(&self, b: &Matrix) -> Option<(Matrix, Vec<f64>)> {
+        let r = b.chol().ok()?;
+        let rt = r.transpose();
+        let c = rt.solve(&rt.solve(self).ok()?.transpose()).ok()?;
+        let c = c.zip(&c.transpose(), "+", |x, y| 0.5 * (x + y)).ok()?;
+        let (y, vals) = c.eig_symmetric_vectors().ok()?;
+        Some((r.solve(&y).ok()?, vals))
     }
 
     /// Singular values, largest first.

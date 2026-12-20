@@ -29,21 +29,42 @@ fn one(v: Value) -> Result<Vec<Value>> {
 fn num(m: Matrix) -> Result<Vec<Value>> {
     Ok(vec![Value::Num(m)])
 }
-/// (rows, cols) from `f(n)` or `f(r, c)` or `f([r c])`.
-fn dims(a: &[Value]) -> Result<(usize, usize)> {
-    match a.len() {
-        0 => Ok((1, 1)),
-        1 => {
-            let m = mat(a, 0)?;
-            if m.numel() == 2 {
-                Ok((m.data[0] as usize, m.data[1] as usize))
-            } else {
-                let n = usize_arg(a, 0)?;
-                Ok((n, n))
-            }
+/// (rows, cols) from `f(n)`, `f(r, c)` or `f([r c])`. Further sizes must be 1: there are no
+/// N-d arrays yet, and dropping a size would silently give the wrong shape.
+pub(crate) fn dims(a: &[Value]) -> Result<(usize, usize)> {
+    // zeros(2, 2, "double"): the only numeric class there is
+    let a = match a {
+        [rest @ .., Value::Str(s)] if s == "double" => rest,
+        _ => a,
+    };
+    let whole = |v: f64, i: usize| {
+        if v < 0.0 || v.fract() != 0.0 || !v.is_finite() {
+            return Err(Error::msg(format!("size {} must be a non-negative whole number", i + 1)));
         }
-        _ => Ok((usize_arg(a, 0)?, usize_arg(a, 1)?)),
+        Ok(v as usize)
+    };
+    let sizes = match a {
+        [] => return Ok((1, 1)),
+        [v] => {
+            let m = v.to_matrix()?;
+            if m.is_scalar() {
+                let n = whole(m.data[0], 0)?;
+                return Ok((n, n));
+            }
+            if !m.is_vector() {
+                return Err(Error::msg("sizes must be whole numbers or a vector such as [2 3]"));
+            }
+            m.data
+        }
+        _ => a.iter().map(Value::as_scalar).collect::<Result<Vec<f64>>>()?,
+    };
+    let sizes = sizes.into_iter().enumerate().map(|(i, v)| whole(v, i)).collect::<Result<Vec<usize>>>()?;
+    if sizes[2..].iter().any(|&n| n != 1) {
+        let shape = sizes.iter().map(usize::to_string).collect::<Vec<_>>().join("×");
+        return Err(Error::msg(format!("arrays with more than two dimensions are not supported yet (asked for {shape})"))
+            .hint("use one matrix per page, for example in a cell array: c = cell(1, 3); c{1} = zeros(2, 2)"));
     }
+    Ok((sizes[0], sizes[1]))
 }
 
 /// Apply `f` to each column (or to the whole vector, or `[]`), producing a row vector.
@@ -422,21 +443,38 @@ pub fn register_all(it: &mut Interpreter) {
     );
     it.register(
         "eig",
-        "eig(A) — eigenvalues (complex where needed); [V, D] = eig(A) — eigenvectors in V, eigenvalues on the diagonal of D.\n  eig(A, \"parts\") returns the eigenvalues as [real, imaginary] columns.",
+        "eig(A) — eigenvalues (complex where needed); [V, D] = eig(A) — eigenvectors in V, eigenvalues on the diagonal of D.\n  eig(A, B) — generalized eigenvalues, A*v = lambda*B*v (Inf where B is singular); [V, D] = eig(A, B) gives A*V = B*V*D.\n  eig(A, \"parts\") returns the eigenvalues as [real, imaginary] columns.",
         |_, a, nargout| {
             let m = mat(&a, 0)?;
-            let parts = matches!(a.get(1), Some(Value::Str(s)) if s == "parts");
+            let (b, option) = match &a[1..] {
+                [] => (None, None),
+                [o @ Value::Str(_)] => (None, Some(o)),
+                [_] => (Some(mat(&a, 1)?), None),
+                [_, o] => (Some(mat(&a, 1)?), Some(o)),
+                _ => return Err(Error::msg("too many arguments").hint("use eig(A), eig(A, B) or eig(A, B, \"parts\")")),
+            };
+            let parts = match option {
+                None => false,
+                Some(Value::Str(s)) if s == "parts" => true,
+                Some(_) => return Err(Error::msg("unknown option").hint("the only option is \"parts\"")),
+            };
             if parts {
-                return num(pairs_matrix(&m.eigenvalues()?));
+                return num(pairs_matrix(&match &b {
+                    Some(b) => m.eigen_generalized(b)?.2,
+                    None => m.eigenvalues()?,
+                }));
             }
-            if m.is_symmetric() {
+            if b.is_none() && m.is_symmetric() {
                 if nargout >= 2 {
                     let (v, vals) = m.eig_symmetric_vectors()?;
                     return Ok(vec![Value::Num(v), Value::Num(diag_matrix(&vals))]);
                 }
                 return num(Matrix::col_vec(m.eig_symmetric()?));
             }
-            let (vr, vi, vals) = m.eigen_general()?;
+            let (vr, vi, vals) = match &b {
+                Some(b) => m.eigen_generalized(b)?,
+                None => m.eigen_general()?,
+            };
             if all_real(&vals) {
                 let re: Vec<f64> = vals.iter().map(|v| v.0).collect();
                 if nargout >= 2 {
