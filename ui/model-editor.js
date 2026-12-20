@@ -1,7 +1,7 @@
 // Numera graphical block-diagram editor for .nmodel.json files.
 // Plain JavaScript, no build step. Uses `call`, `toast`, `pickSavePath` and
 // `setWindowTitle` from app.js, and the kernel commands open_model, save_model,
-// check_model, simulate_model and codegen_model.
+// check_model, simulate_model_start/_poll/_stop (live plots) and codegen_model.
 //
 // Public API: window.NumeraModelEditor.open(path), .create(), .close(), .isOpen().
 "use strict";
@@ -16,6 +16,7 @@
       step: { time: 1, before: 0, after: 1 },
       sine: { amplitude: 1, frequency: 1, phase: 0, bias: 0 },
       ramp: { slope: 1, start: 0 },
+      pulse: { amplitude: 1, period: 1, duty: 0.5, delay: 0 },
       inport: { value: 0 },
     }],
     ["Math", {
@@ -24,11 +25,28 @@
       product: {},
       abs: {},
       sign: {},
+      min_max: { function: "min", inputs: 2 },
+    }],
+    ["Logic", {
+      relational: { op: "<" },
+      logic: { op: "and", inputs: 2 },
+    }],
+    ["Signals", {
+      mux: { inputs: 2 },
+      demux: { outputs: 2 },
+    }],
+    ["Lookup tables", {
+      lookup1d: { breakpoints: [0, 1, 2], table: [0, 1, 4], interp: "linear", extrap: "clip" },
+      lookup2d: { row_breakpoints: [0, 1], col_breakpoints: [0, 1], table: [[0, 1], [1, 2]], interp: "linear", extrap: "clip" },
     }],
     ["Discontinuities", {
       saturation: { lower: -1, upper: 1 },
+      dead_zone: { start: -0.5, end: 0.5 },
       switch: { threshold: 0 },
       relay: { on_point: 0.5, off_point: -0.5, on_value: 1, off_value: 0 },
+      quantizer: { interval: 0.5 },
+      backlash: { width: 1, x0: 0 },
+      rate_limiter: { rising: 1, falling: -1 },
     }],
     ["Continuous", {
       integrator: { x0: 0 },
@@ -61,8 +79,21 @@
     integrator: "Integrator", transfer_fn: "Transfer fn", state_space: "State space", pid: "PID",
     unit_delay: "Unit delay", discrete_integrator: "Discrete integrator", zoh: "Zero-order hold", discrete_tf: "Discrete tf",
     scope: "Scope", outport: "Outport", subsystem: "Subsystem",
+    pulse: "Pulse", min_max: "MinMax", relational: "Relational", logic: "Logic", mux: "Mux", demux: "Demux",
+    lookup1d: "1-D lookup", lookup2d: "2-D lookup", dead_zone: "Dead zone", quantizer: "Quantizer",
+    backlash: "Backlash", rate_limiter: "Rate limiter",
   };
-  const DISCRETE = new Set(["unit_delay", "discrete_integrator", "zoh", "discrete_tf"]);
+  const DISCRETE = new Set(["unit_delay", "discrete_integrator", "zoh", "discrete_tf", "rate_limiter"]);
+  // parameters chosen from a list
+  const OPTIONS = {
+    function: [["min", "min"], ["max", "max"]],
+    interp: [["linear", "linear"], ["nearest", "nearest"], ["previous", "previous (staircase)"]],
+    extrap: [["clip", "clip (hold the end values)"], ["linear", "linear (linear interpolation only)"]],
+    "relational.op": ["<", "<=", ">", ">=", "==", "!="].map((o) => [o, o]),
+    "logic.op": ["and", "or", "xor", "not", "nand", "nor"].map((o) => [o, o]),
+  };
+  // a number or a vector (one value per element of a vector signal)
+  const isVals = (b, k) => k === "value" || (k === "x0" && b.type !== "rate_limiter" && b.type !== "state_space") || (k === "k" && b.type === "gain");
   const PARAM_HINT = {
     signs: "one + or − per input, e.g. +-+",
     num: "coefficients, highest power first: 1 2",
@@ -72,13 +103,29 @@
     n: "derivative filter coefficient",
     threshold: "pass input 1 when input 2 ≥ threshold, else input 3",
     reset: "adds a reset trigger input and a reset value input",
+    value: "a number, or a vector such as 1 2 3",
+    x0: "a number, or a vector for a vector signal",
+    breakpoints: "strictly increasing, e.g. 0 1 2",
+    table: "one value per breakpoint",
+    row_breakpoints: "for input 1 (rows of the table)",
+    col_breakpoints: "for input 2 (columns of the table)",
+    duty: "fraction of the period that the pulse is high",
+    rising: "largest rate of increase per second",
+    falling: "largest rate of decrease per second (negative)",
+    width: "total play: the output moves once the input is width/2 away",
+    inputs: "number of inputs",
+    outputs: "number of equal parts the input vector is split into",
   };
+  const SS_MATS = new Set(["a", "b", "c", "d"]);
 
   const nInputs = (b) => {
     switch (b.type) {
-      case "constant": case "step": case "sine": case "ramp": case "inport": return 0;
+      case "constant": case "step": case "sine": case "ramp": case "pulse": case "inport": return 0;
       case "sum": return (String(b.signs || "").match(/[+-]/g) || []).length;
-      case "product": return 2;
+      case "product": case "relational": case "lookup2d": return 2;
+      case "min_max": return b.inputs ?? 1;
+      case "mux": return b.inputs ?? 2;
+      case "logic": return b.op === "not" ? 1 : b.inputs ?? 2;
       case "switch": return 3;
       case "integrator": return b.reset ? 3 : 1;
       case "subsystem": return (b.blocks || []).filter((x) => x.type === "inport").length;
@@ -88,16 +135,19 @@
   const nOutputs = (b) => {
     if (b.type === "scope" || b.type === "outport") return 0;
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
+    if (b.type === "demux") return b.outputs ?? 2;
     return 1;
   };
   const inLabels = (b) => {
     if (b.type === "switch") return ["u1", "ctl", "u3"];
     if (b.type === "integrator" && b.reset) return ["u", "rst", "x0"];
+    if (b.type === "lookup2d") return ["row", "col"];
     if (b.type === "sum") return (String(b.signs).match(/[+-]/g) || []);
     if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "inport").map((x) => x.id);
     return [];
   };
   const outLabels = (b) => (b.type === "subsystem" ? b.blocks.filter((x) => x.type === "outport").map((x) => x.id) : []);
+  const vfmt = (v) => (Array.isArray(v) ? `[${v.map(fmt).join(" ")}]` : fmt(v));
 
   // ------------------------------------------------------------ formatting
   const fmt = (v) => {
@@ -122,12 +172,12 @@
   }
   function summary(b) {
     switch (b.type) {
-      case "constant": return fmt(b.value);
+      case "constant": return vfmt(b.value);
       case "step": return `${fmt(b.before ?? 0)}→${fmt(b.after ?? 1)} @${fmt(b.time ?? 0)}`;
       case "sine": return `${fmt(b.amplitude ?? 1)}·sin ${fmt(b.frequency ?? 1)}Hz`;
       case "ramp": return `slope ${fmt(b.slope ?? 1)}`;
       case "inport": case "outport": return "";
-      case "gain": return `× ${fmt(b.k)}`;
+      case "gain": return `× ${vfmt(b.k)}`;
       case "sum": return "Σ " + String(b.signs);
       case "product": return "×";
       case "abs": return "|u|";
@@ -144,6 +194,18 @@
       case "discrete_integrator": return "K·T/(z−1)";
       case "zoh": return "ZOH";
       case "scope": return "⎍ scope";
+      case "pulse": return `⊓ ${fmt(b.period ?? 1)}s ${Math.round(100 * (b.duty ?? 0.5))}%`;
+      case "min_max": return b.function === "max" ? "max" : "min";
+      case "relational": return `a ${b.op} b`;
+      case "logic": return String(b.op).toUpperCase();
+      case "mux": return "▕ mux";
+      case "demux": return "demux ▏";
+      case "lookup1d": return `table ${b.breakpoints?.length ?? 0} pts`;
+      case "lookup2d": return `table ${b.row_breakpoints?.length ?? 0}×${b.col_breakpoints?.length ?? 0}`;
+      case "dead_zone": return `0 in [${fmt(b.start)}, ${fmt(b.end)}]`;
+      case "quantizer": return `q = ${fmt(b.interval)}`;
+      case "backlash": return `play ${fmt(b.width)}`;
+      case "rate_limiter": return `+${fmt(b.rising ?? 1)}/${fmt(b.falling ?? -1)} /s`;
       case "subsystem": return `${b.blocks.length} blocks`;
       default: return "";
     }
@@ -208,7 +270,7 @@
     return i < 0 ? { id: s, port: 1 } : { id: s.slice(0, i), port: parseInt(s.slice(i + 1), 10) || 1 };
   }
   function srcString(b, port) {
-    return b.type === "subsystem" && (port !== 1 || nOutputs(b) > 1) ? `${b.id}:${port}` : b.id;
+    return port !== 1 || nOutputs(b) > 1 ? `${b.id}:${port}` : b.id;
   }
   /** Drop connections whose blocks or ports no longer exist. */
   function prune(d) {
@@ -555,14 +617,29 @@
       for (const k of keys) {
         const def = DEFAULTS[b.type]?.[k];
         const val = b[k] ?? def;
-        if (Array.isArray(def) && Array.isArray(def[0]) || Array.isArray(val) && Array.isArray(val[0])) {
+        const opts = OPTIONS[`${b.type}.${k}`] || OPTIONS[k];
+        if (opts) {
+          field(box, k, val, (v) => mutate(() => { b[k] = v; prune(d); }), { options: opts, hint: PARAM_HINT[k] });
+        } else if (isVals(b, k)) {
+          field(box, k, vecText(val), (s) => { const v = parseVec(s); if (!v.length) throw new Error("not a number"); mutate(() => (b[k] = v.length === 1 ? v[0] : v)); }, { hint: PARAM_HINT[k] });
+        } else if (b.type === "state_space" && SS_MATS.has(k)) {
+          // a number, a vector or rows separated by ;
+          field(box, k, vecText(val), (s) => {
+            const m = s.includes(";") || k === "a" ? parseMat(s) : parseVec(s);
+            mutate(() => (b[k] = !s.includes(";") && k !== "a" && m.length === 1 && k === "d" ? m[0] : m));
+          }, { hint: k === "a" ? PARAM_HINT.a : "a vector, or rows separated by ; for several inputs or outputs" });
+        } else if (Array.isArray(def) && Array.isArray(def[0]) || Array.isArray(val) && Array.isArray(val[0])) {
           field(box, k, vecText(val), (s) => { const m = parseMat(s); mutate(() => (b[k] = m)); }, { hint: PARAM_HINT[k] });
         } else if (Array.isArray(def) || Array.isArray(val)) {
           field(box, k, vecText(val), (s) => { const v = parseVec(s); mutate(() => (b[k] = v)); }, { hint: PARAM_HINT[k] });
         } else if (typeof def === "string" || typeof val === "string") {
           field(box, k, val, (s) => { if (k === "signs" && !/^[+\-| ]+$/.test(s)) throw new Error("use + and -"); mutate(() => (b[k] = s.trim())); }, { hint: PARAM_HINT[k] });
         } else {
-          field(box, k, val, (s) => { const v = parseNum(s); mutate(() => (b[k] = v)); }, { hint: PARAM_HINT[k] });
+          field(box, k, val, (s) => {
+            const v = parseNum(s);
+            if ((k === "inputs" || k === "outputs") && !(Number.isInteger(v) && v >= 1)) throw new Error("a whole number ≥ 1");
+            mutate(() => { b[k] = v; prune(d); });
+          }, { hint: PARAM_HINT[k] });
         }
       }
       if (DISCRETE.has(b.type)) {
@@ -821,17 +898,62 @@
     renderResults();
   }
 
+  // Simulations run in the kernel's background; the plots are refreshed from snapshots
+  // while they run (live scopes), and the button stops them.
   async function simulate() {
     const btn = st.root.querySelector('[data-act="simulate"]');
-    btn.disabled = true;
+    if (st.job) {
+      // second press: stop the running simulation
+      try { await call("simulate_model_stop", { job: st.job }); } catch (e) { /* already finished */ }
+      return;
+    }
+    let job;
     try {
-      st.result = await call("simulate_model", { model: st.model });
-      st.error = null;
+      job = (await call("simulate_model_start", { model: st.model })).job;
     } catch (e) {
       st.result = null;
+      st.live = null;
       st.error = String(e);
+      showResults("plots");
+      return;
+    }
+    st.job = job;
+    st.result = null;
+    st.live = { time: 0, t_end: st.model.t_end, figures: [] };
+    st.error = null;
+    btn.textContent = "■ Stop";
+    btn.title = "Stop the simulation";
+    showResults("plots");
+    try {
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 150));
+        if (st.job !== job) return; // the editor was closed or another run started
+        const p = await call("simulate_model_poll", { job });
+        if (p.done) {
+          st.result = p;
+          st.live = null;
+          break;
+        }
+        if (p.figures.length) {
+          st.live = p;
+          if (st.resultTab === "plots") renderResults();
+        }
+      }
+    } catch (e) {
+      st.result = null;
+      if (/simulation stopped/.test(String(e)) && st.live && st.live.figures.length) {
+        st.live.stopped = true; // keep the plots up to where it stopped
+        st.error = null;
+      } else {
+        st.live = null;
+        st.error = /simulation stopped/.test(String(e)) ? "Simulation stopped." : String(e);
+      }
     } finally {
-      btn.disabled = false;
+      if (st.job === job) {
+        st.job = null;
+        btn.textContent = "▶ Simulate";
+        btn.title = "Simulate and plot the scopes and outports";
+      }
     }
     showResults("plots");
   }
@@ -867,13 +989,22 @@
     const meta = head.querySelector(".meta");
     const body = st.root.querySelector(".me-results-body");
     body.innerHTML = "";
-    meta.textContent = "";
+    meta.textContent = meta.title = "";
     if (st.resultTab === "plots") {
+      if (st.live) {
+        const pct = st.live.t_end > 0 ? Math.min(100, (100 * st.live.time) / st.live.t_end) : 0;
+        meta.textContent = `${st.live.stopped ? "stopped" : "running"} · t = ${fmt(st.live.time)} s of ${fmt(st.live.t_end)} s (${pct.toFixed(0)}%)`;
+        meta.title = meta.textContent;
+        const grid = el("div", { class: "me-plots" }, body);
+        for (const f of st.live.figures) el("figure", { style: "margin:0" }, grid).innerHTML = f; // Numera's own SVG renderer
+        if (!st.live.figures.length) el("div", { class: "empty" }, body, "Simulating…");
+        return;
+      }
       if (st.error) { el("div", { class: "me-error" }, body, st.error); return; }
       if (!st.result) { el("div", { class: "empty" }, body, "Press ▶ Simulate to plot the scopes and outports."); return; }
       const r = st.result;
       const s = r.stats;
-      meta.textContent = `${st.model.solver || "rk4"} · ${s.steps} steps${s.rejected ? ` (${s.rejected} rejected${s.dense_rejected ? `, ${s.dense_rejected} for output accuracy` : ""})` : ""} · ${s.rhs_evals} evaluations${s.jacobians ? ` · ${s.jacobians} Jacobians` : ""}${r.events.length ? ` · ${r.events.length} events` : ""} · ${r.t.length} points`;
+      meta.title = meta.textContent = `${r.solver || st.model.solver || "rk4"} · ${s.steps} steps${s.rejected ? ` (${s.rejected} rejected${s.dense_rejected ? `, ${s.dense_rejected} for output accuracy` : ""})` : ""} · ${s.rhs_evals} evaluations${s.jacobians ? ` · ${s.jacobians} Jacobians` : ""}${r.events.length ? ` · ${r.events.length} events` : ""} · ${r.t.length} points`;
       const grid = el("div", { class: "me-plots" }, body);
       for (const f of r.figures) {
         const fig = el("figure", { style: "margin:0" }, grid);
@@ -895,13 +1026,14 @@
   // ------------------------------------------------------------ open / close
   function show(model, path) {
     if (!st.root) build();
+    stopJob();
     st.model = model;
     st.path = path;
     st.stack = [];
     st.sel = null;
     st.undo = [];
     st.redo = [];
-    st.result = st.code = st.error = st.codeError = null;
+    st.result = st.code = st.error = st.codeError = st.live = null;
     st.root.classList.remove("hidden");
     st.root.querySelector(".me-results").classList.add("hidden");
     st.dirty = false;
@@ -937,8 +1069,19 @@
     setDirty(true);
   }
 
+  /** Stop a running simulation (its polling loop ends when it sees st.job change). */
+  function stopJob() {
+    if (!st.job) return;
+    call("simulate_model_stop", { job: st.job }).catch(() => {});
+    st.job = null;
+    st.live = null;
+    const btn = st.root && st.root.querySelector('[data-act="simulate"]');
+    if (btn) { btn.textContent = "▶ Simulate"; btn.title = "Simulate and plot the scopes and outports"; }
+  }
+
   function close() {
     if (st.dirty && !confirm("Close the model without saving?")) return;
+    stopJob();
     st.root.classList.add("hidden");
     st.dirty = false;
     if (typeof markDirty === "function") markDirty(typeof nb !== "undefined" && nb.dirty);

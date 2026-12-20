@@ -1216,6 +1216,9 @@ struct Sim<'a> {
     /// Recorded signals: (name, position in `y`).
     rec: Vec<(String, usize)>,
     out: SimResult,
+    /// Called after every recorded point; returning false stops the simulation.
+    observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>,
+    stopped: bool,
 }
 
 impl Rhs for Sim<'_> {
@@ -1227,7 +1230,7 @@ impl Rhs for Sim<'_> {
 }
 
 impl<'a> Sim<'a> {
-    fn new(c: &'a Compiled, stage: Upd) -> Sim<'a> {
+    fn new(c: &'a Compiled, stage: Upd, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Sim<'a> {
         let groups = c.recorded();
         let rec: Vec<(String, usize)> = groups.iter().flat_map(|(_, v)| v.iter().cloned()).collect();
         let out = SimResult {
@@ -1237,7 +1240,7 @@ impl<'a> Sim<'a> {
             events: Vec::new(),
             stats: SimStats::default(),
         };
-        Sim { c, rs: c.initial_run_state(), y: vec![0.0; c.ny], stage, rec, out }
+        Sim { c, rs: c.initial_run_state(), y: vec![0.0; c.ny], stage, rec, out, observer, stopped: false }
     }
 
     fn eval(&mut self, t: f64, x: &[f64], upd: Upd) {
@@ -1250,6 +1253,11 @@ impl<'a> Sim<'a> {
         for (name, at) in &self.rec {
             self.out.signals.get_mut(name).unwrap().push(self.y[*at]);
         }
+        if let Some(f) = self.observer.as_mut() {
+            if !f(&self.out) {
+                self.stopped = true;
+            }
+        }
     }
 
     fn zc(&mut self, t: f64, x: &[f64], g: &mut Vec<f64>) {
@@ -1260,18 +1268,31 @@ impl<'a> Sim<'a> {
 
 /// Simulate a model with its solver.
 pub fn simulate(model: &Model) -> Result<SimResult, String> {
-    let c = Compiled::new(model)?;
+    run(&Compiled::new(model)?, None)
+}
+
+/// Simulate a model, calling `observer` with the results so far after every recorded point
+/// (for live plots). The observer returns false to stop the simulation, which then ends
+/// with the error [`STOPPED`].
+pub fn simulate_observed(model: &Model, observer: &mut dyn FnMut(&SimResult) -> bool) -> Result<SimResult, String> {
+    run(&Compiled::new(model)?, Some(observer))
+}
+
+/// Error message of a simulation stopped by its observer.
+pub const STOPPED: &str = "simulation stopped";
+
+fn run<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Result<SimResult, String> {
     match c.model.solver {
-        Solver::Euler | Solver::Rk4 => run_fixed(&c),
-        Solver::Dopri45 | Solver::Rosenbrock | Solver::Rodas4 => run_adaptive(&c),
+        Solver::Euler | Solver::Rk4 => run_fixed(c, observer),
+        Solver::Dopri45 | Solver::Rosenbrock | Solver::Rodas4 => run_adaptive(c, observer),
     }
 }
 
-fn run_fixed(c: &Compiled) -> Result<SimResult, String> {
+fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Result<SimResult, String> {
     let div = c.step_divisors()?;
     let nx = c.n_states;
     let dt = c.model.dt;
-    let mut sim = Sim::new(c, Upd::MINOR);
+    let mut sim = Sim::new(c, Upd::MINOR, observer);
     let mut x = c.initial_state();
     let resets: Vec<usize> = (0..c.zcs.len()).filter(|&j| matches!(c.zcs[j].kind, ZcKind::Reset(_))).collect();
     // previous trigger values (NaN: no crossing on the first step)
@@ -1295,6 +1316,9 @@ fn run_fixed(c: &Compiled) -> Result<SimResult, String> {
             std::mem::swap(&mut zprev, &mut znow);
         }
         sim.record(t);
+        if sim.stopped {
+            return Err(STOPPED.into());
+        }
         if step == steps {
             break;
         }
@@ -1332,7 +1356,7 @@ fn run_fixed(c: &Compiled) -> Result<SimResult, String> {
     Ok(sim.out)
 }
 
-fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
+fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Result<SimResult, String> {
     let m = &c.model;
     let rtol = m.rtol.unwrap_or(1e-6);
     let atol = m.atol.unwrap_or(1e-8);
@@ -1374,7 +1398,7 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
     }
     let mut rate_k = vec![0u64; rates.len()];
 
-    let mut sim = Sim::new(c, Upd::FROZEN);
+    let mut sim = Sim::new(c, Upd::FROZEN, observer);
     let mut x = c.initial_state();
     let n = x.len();
     let mut t = 0.0;
@@ -1420,6 +1444,9 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
         if (grid_k as f64 * dt - t).abs() <= gtol {
             sim.record(t);
             grid_k += 1;
+        }
+        if sim.stopped {
+            return Err(STOPPED.into());
         }
         if t >= t_end - 1e-12 * t_end.max(1.0) {
             break;
