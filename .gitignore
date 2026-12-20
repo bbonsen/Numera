@@ -6,3 +6,4 @@ figure*.svg
 /node_modules
 /ui/vendor
 crates/numera-app/gen
+.DS_Store
