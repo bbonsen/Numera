@@ -14,6 +14,8 @@ pub mod lti;
 pub mod pid;
 pub mod poly;
 pub mod reduce;
+pub mod riccati;
+pub mod robust;
 
 pub use lti::{Kind, Lti, Model};
 
@@ -236,6 +238,24 @@ pub fn overload(name: &str, args: &[Value]) -> Option<Result<Vec<Value>>> {
                 return Err(not_delay());
             }
             Ok(vec![sys_val(Lti::gain(1.0, 0.0).with_delays(vec![-n[0]], vec![])?)])
+        })()),
+        ("norm", Some(Value::Sys(g))) => Some((|| {
+            let kind = match args.get(1) {
+                None => "2".to_string(),
+                Some(Value::Str(t)) => t.to_lowercase(),
+                Some(v) => {
+                    let x = v.as_scalar()?;
+                    if x.is_infinite() { "inf".into() } else if x == 2.0 { "2".into() } else { format!("{x}") }
+                }
+            };
+            match kind.as_str() {
+                "2" => Ok(vec![Value::scalar(robust::h2norm(g)?)]),
+                "inf" => {
+                    let (n, w) = robust::hinfnorm(g)?;
+                    Ok(vec![Value::scalar(n), Value::scalar(w)])
+                }
+                other => Err(Error::msg(format!("norm of a system takes 2 or Inf, not {other}")).hint("norm(G) or norm(G, 2) is the H2 norm, norm(G, Inf) the peak gain")),
+            }
         })()),
         _ => None,
     }
@@ -1184,6 +1204,42 @@ fn hsvd_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<V
     Ok(vec![])
 }
 
+/// A 1×1 struct with the given fields.
+fn record(fields: Vec<(&str, Value)>) -> Value {
+    crate::containers::struct_val(crate::containers::StructArray::scalar(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect()))
+}
+
+/// All loop transfer functions as a struct, as MATLAB's loopsens returns them.
+fn loopsens_struct(p: &Lti, c: &Lti) -> Result<Value> {
+    let side = |l: &Lti| -> Result<(Lti, Lti)> {
+        let n = l.io().0;
+        let eye = Lti::gain_matrix(&Matrix::eye(n, n), l.ts);
+        Ok((lti::feedback(&eye, l, -1.0)?, lti::feedback(l, &eye, -1.0)?))
+    };
+    let lo = lti::series(c, p)?;
+    let li = lti::series(p, c)?;
+    let (so, to) = side(&lo)?;
+    let (si, ti) = side(&li)?;
+    let psi = lti::feedback(p, c, -1.0)?;
+    let cso = lti::feedback(c, p, -1.0)?;
+    // closed-loop poles: of a Padé model when the loop has delays
+    let rational = lti::pade(&to, 6)?;
+    let poles = rational.poles()?;
+    let stable = analysis::is_stable(&rational)?;
+    Ok(record(vec![
+        ("Si", sys_val(si)),
+        ("Ti", sys_val(ti)),
+        ("Li", sys_val(li)),
+        ("So", sys_val(so)),
+        ("To", sys_val(to)),
+        ("Lo", sys_val(lo)),
+        ("PSi", sys_val(psi)),
+        ("CSo", sys_val(cso)),
+        ("Poles", roots_out(&poles)),
+        ("Stable", Value::boolean(stable)),
+    ]))
+}
+
 fn loopsens_builtin(a: &[Value]) -> Result<Vec<Value>> {
     let p = sys_arg(a, 0)?;
     let c = sys_arg(a, 1)?;
@@ -1210,7 +1266,18 @@ fn allmargin_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Res
     let rational = lti::pade(&g, 6)?;
     let stable = lti::feedback(&rational, &Lti::gain_matrix(&Matrix::eye(g.io().1, g.io().0), g.ts), -1.0).and_then(|cl| analysis::is_stable(&cl)).unwrap_or(false);
     let row = |v: &[(f64, f64)], k: usize| Value::Num(Matrix::row_vec(v.iter().map(|x| if k == 0 { x.0 } else { x.1 }).collect()));
-    if nargout > 0 {
+    if nargout == 1 {
+        return Ok(vec![record(vec![
+            ("GainMargin", row(&gms, 0)),
+            ("GMFrequency", row(&gms, 1)),
+            ("PhaseMargin", row(&pms, 0)),
+            ("PMFrequency", row(&pms, 1)),
+            ("DelayMargin", row(&dms, 0)),
+            ("DMFrequency", row(&dms, 1)),
+            ("Stable", Value::boolean(stable)),
+        ])]);
+    }
+    if nargout > 1 {
         return Ok(vec![row(&gms, 0), row(&gms, 1), row(&pms, 0), row(&pms, 1), row(&dms, 0), row(&dms, 1), Value::boolean(stable)]);
     }
     let f = |x: f64| lti::fmt_c((x * 10000.0).round() / 10000.0);
@@ -1233,6 +1300,7 @@ fn allmargin_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Res
 }
 
 fn register_more(it: &mut Interpreter) {
+    register_robust(it);
     it.register(
         "arx",
         "[G, fit] = arx(y, u, Ts, [na nb nk]) — ARX model y[k] + a1 y[k-1] + … = b1 u[k-nk] + … fitted by least squares\n  to sampled output y and input u; G is a discrete transfer function, fit the simulation fit in percent.",
@@ -1282,12 +1350,140 @@ fn register_more(it: &mut Interpreter) {
     );
     it.register(
         "loopsens",
-        "[S, T, L, PS, CS] = loopsens(P, C) — loop transfer functions of the unity-feedback loop with plant P and\n  controller C, broken at the plant output: L = P C, S = 1/(1 + L), T = L/(1 + L), PS = P/(1 + C P) (load\n  disturbance to output) and CS = C/(1 + P C) (reference to control signal). loopsens(P, C, \"input\") breaks the loop at the\n  plant input (L = C P); the two sides only differ for MIMO loops.",
-        |_, a, _| loopsens_builtin(&a),
+        "loops = loopsens(P, C) — struct of the loop transfer functions: Si, Ti, Li (loop broken at the plant input),\n  So, To, Lo (at the output), PSi, CSo, the closed-loop Poles and whether it is Stable.\n  [S, T, L, PS, CS] = loopsens(P, C) — loop transfer functions of the unity-feedback loop with plant P and\n  controller C, broken at the plant output: L = P C, S = 1/(1 + L), T = L/(1 + L), PS = P/(1 + C P) (load\n  disturbance to output) and CS = C/(1 + P C) (reference to control signal). loopsens(P, C, \"input\") breaks the loop at the\n  plant input (L = C P); the two sides only differ for MIMO loops.",
+        |_, a, n| {
+            if n <= 1 && a.len() == 2 {
+                return Ok(vec![loopsens_struct(&sys_arg(&a, 0)?, &sys_arg(&a, 1)?)?]);
+            }
+            loopsens_builtin(&a)
+        },
     );
     it.register(
         "allmargin",
-        "allmargin(L) — every gain, phase and delay margin of the loop L, and whether the closed loop is stable.\n  [Gm, Wcg, Pm, Wcp, Dm, Wdm, stable] = allmargin(L) returns them (rows; Dm in seconds, in samples if discrete).",
+        "allmargin(L) — every gain, phase and delay margin of the loop L, and whether the closed loop is stable.\n  S = allmargin(L) returns a struct (GainMargin, GMFrequency, PhaseMargin, PMFrequency, DelayMargin,\n  DMFrequency, Stable); [Gm, Wcg, Pm, Wcp, Dm, Wdm, stable] = allmargin(L) returns them (rows; Dm in seconds, in samples if discrete).",
         allmargin_builtin,
+    );
+}
+
+// ------------------------------------------------------------ robust control
+
+/// An optional matrix argument: absent or [] gives None.
+fn opt_matrix(a: &[Value], i: usize) -> Result<Option<Matrix>> {
+    match a.get(i) {
+        None => Ok(None),
+        Some(v) => {
+            let m = v.to_matrix()?;
+            Ok(if m.is_empty() { None } else { Some(m) })
+        }
+    }
+}
+
+/// An optional system argument: absent or [] gives None.
+fn opt_sys(a: &[Value], i: usize) -> Result<Option<Lti>> {
+    match a.get(i) {
+        None => Ok(None),
+        Some(Value::Num(m)) if m.is_empty() => Ok(None),
+        Some(_) => sys_arg(a, i).map(Some),
+    }
+}
+
+fn riccati_builtin(a: &[Value], discrete: bool) -> Result<Vec<Value>> {
+    let m = |i: usize, what: &str| -> Result<Matrix> { arg(a, i).map_err(|_| Error::msg(format!("missing {what}")))?.to_matrix() };
+    let (am, bm, q) = (m(0, "A")?, m(1, "B")?, m(2, "Q")?);
+    let r = match opt_matrix(a, 3)? {
+        Some(r) => r,
+        None => Matrix::eye(bm.cols, bm.cols),
+    };
+    let s = opt_matrix(a, 4)?;
+    let e = opt_matrix(a, 5)?;
+    let (x, k, l) = if discrete {
+        riccati::idare(&am, &bm, &q, &r, s.as_ref(), e.as_ref())?
+    } else {
+        let g = opt_matrix(a, 6)?;
+        riccati::icare(&am, &bm, &q, &r, s.as_ref(), e.as_ref(), g.as_ref())?
+    };
+    Ok(vec![num(x), num(k), roots_out(&l)])
+}
+
+fn synth_dims(a: &[Value], p: &Lti) -> Result<(usize, usize)> {
+    let (pp, pm) = p.io();
+    let ny = match a.get(1) { Some(v) => v.as_scalar()? as usize, None => 1 };
+    let nu = match a.get(2) { Some(v) => v.as_scalar()? as usize, None => 1 };
+    if ny >= pp || nu >= pm {
+        return Err(Error::msg(format!("P has {pp} outputs and {pm} inputs: nmeas must be below {pp} and ncont below {pm}"))
+            .hint("the measurements are the last nmeas outputs of P and the controls its last ncont inputs"));
+    }
+    Ok((ny, nu))
+}
+
+fn register_robust(it: &mut Interpreter) {
+    it.register(
+        "hinfnorm",
+        "[n, w] = hinfnorm(sys) — H∞ norm: the peak gain over frequency (largest singular value for MIMO\n  systems) and the frequency w where it occurs. Inf for unstable systems. Same as norm(sys, Inf).",
+        |_, a, _| {
+            let (n, w) = robust::hinfnorm(&sys_arg(&a, 0)?)?;
+            Ok(vec![Value::scalar(n), Value::scalar(w)])
+        },
+    );
+    it.register(
+        "hankelsv",
+        "hankelsv(sys) — bar chart of the Hankel singular values; h = hankelsv(sys) returns them, largest first.\n  The largest is the Hankel norm. Same as hsvd.",
+        hsvd_builtin,
+    );
+    it.register(
+        "icare",
+        "[X, K, L] = icare(A, B, Q, R, S, E, G) — stabilizing solution of the general continuous Riccati equation\n  E'XA + A'XE - (E'XB + S) R⁻¹ (B'XE + S') + Q + E'XGXE = 0. R may be indefinite (as in H∞ problems);\n  S, E, G are optional ([] skips one). K = R⁻¹(B'XE + S') and L the closed-loop eigenvalues eig(A - BK, E).",
+        |_, a, _| riccati_builtin(&a, false),
+    );
+    it.register(
+        "idare",
+        "[X, K, L] = idare(A, B, Q, R, S, E) — stabilizing solution of the general discrete Riccati equation\n  E'XE = A'XA - (A'XB + S)(B'XB + R)⁻¹(B'XA + S') + Q. S and E are optional ([] skips one).\n  K = (B'XB + R)⁻¹(B'XA + S') and L the closed-loop eigenvalues.",
+        |_, a, _| riccati_builtin(&a, true),
+    );
+    it.register(
+        "lft",
+        "T = lft(P, K) — lower linear fractional transformation: close the last outputs of P through K back to the\n  last inputs of P (as many as K has inputs and outputs). T maps the remaining inputs to the remaining outputs.",
+        |_, a, _| Ok(vec![sys_val(robust::lft(&sys_arg(&a, 0)?, &sys_arg(&a, 1)?)?)]),
+    );
+    it.register(
+        "hinfsyn",
+        "[K, CL, gamma] = hinfsyn(P, nmeas, ncont) — H∞-optimal controller for the generalized plant P, whose last\n  nmeas outputs are measurements and last ncont inputs controls. CL = lft(P, K) and gamma its H∞ norm, within\n  1% of the best possible. hinfsyn(P, nmeas, ncont, gamma) asks for a controller achieving that level.",
+        |_, a, _| {
+            let p = sys_arg(&a, 0)?;
+            let (ny, nu) = synth_dims(&a, &p)?;
+            let gmax = match a.get(3) { Some(v) => Some(v.as_scalar()?), None => None };
+            let (k, cl, g) = robust::hinfsyn(&p, ny, nu, gmax)?;
+            Ok(vec![sys_val(k), sys_val(cl), Value::scalar(g)])
+        },
+    );
+    it.register(
+        "h2syn",
+        "[K, CL, normCL] = h2syn(P, nmeas, ncont) — H2-optimal (LQG) controller for the generalized plant P (last nmeas\n  outputs measured, last ncont inputs controls). CL = lft(P, K) and normCL its H2 norm. P needs D11 = 0.",
+        |_, a, _| {
+            let p = sys_arg(&a, 0)?;
+            let (ny, nu) = synth_dims(&a, &p)?;
+            let (k, cl, n) = robust::h2syn(&p, ny, nu)?;
+            Ok(vec![sys_val(k), sys_val(cl), Value::scalar(n)])
+        },
+    );
+    it.register(
+        "mixsyn",
+        "[K, CL, gamma] = mixsyn(G, W1, W2, W3) — mixed-sensitivity H∞ design: K minimizes ‖[W1·S; W2·K·S; W3·T]‖∞\n  for the loop with plant G (S = 1/(1 + GK), T = GK/(1 + GK)). Give [] for an unused weight. gamma ≤ 1\n  means every weighted function stays below 1: |S| < 1/|W1|, |KS| < 1/|W2|, |T| < 1/|W3|.",
+        |_, a, _| {
+            let g = sys_arg(&a, 0)?;
+            let (k, cl, gam) = robust::mixsyn(&g, opt_sys(&a, 1)?.as_ref(), opt_sys(&a, 2)?.as_ref(), opt_sys(&a, 3)?.as_ref())?;
+            Ok(vec![sys_val(k), sys_val(cl), Value::scalar(gam)])
+        },
+    );
+    it.register(
+        "ncfsyn",
+        "[K, CL, gamma] = ncfsyn(G, W1, W2) — Glover–McFarlane loop shaping: shape the loop with weights W1 (plant\n  input) and W2 (output), then robustly stabilize the shaped plant. K is for negative feedback; CL = feedback(G*K, I);\n  1/gamma is the stability margin (above 0.25 is good). W1 and W2 are optional.",
+        |_, a, _| {
+            let g = sys_arg(&a, 0)?;
+            let (k, gam) = robust::ncfsyn(&g, opt_sys(&a, 1)?.as_ref(), opt_sys(&a, 2)?.as_ref())?;
+            let n = g.io().0;
+            let cl = lti::feedback(&lti::series(&k, &g)?, &Lti::gain_matrix(&Matrix::eye(n, n), g.ts), -1.0)?;
+            Ok(vec![sys_val(k), sys_val(cl), Value::scalar(gam)])
+        },
     );
 }
