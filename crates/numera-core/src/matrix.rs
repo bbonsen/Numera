@@ -122,8 +122,10 @@ impl Matrix {
                 "operands must have equal sizes, or one of them must be a scalar"
             }));
         }
-        let rows = self.rows.max(other.rows);
-        let cols = self.cols.max(other.cols);
+        // a size of 1 stretches to the other one, also when that is 0: [] + 1 is []
+        let stretch = |a: usize, b: usize| if a == 1 { b } else { a };
+        let rows = stretch(self.rows, other.rows);
+        let cols = stretch(self.cols, other.cols);
         let pick = |m: &Matrix, r: usize, c: usize| {
             m.get(if m.rows == 1 { 0 } else { r }, if m.cols == 1 { 0 } else { c })
         };

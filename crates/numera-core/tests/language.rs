@@ -361,3 +361,11 @@ fn more_than_two_dimensions_is_an_error() {
     assert!(it.eval("repmat(1, 2, 2, 3)").is_err() && it.eval("reshape(1:8, 2, 2, 2)").is_err());
     assert!(it.eval("zeros(-1, 2)").is_err() && it.eval("zeros([1.5 2])").is_err());
 }
+
+#[test]
+fn max_and_fill_functions_check_their_arguments() {
+    let mut it = Interpreter::new();
+    for bad in ["max([1 2], [], 3)", "max([1 2], 1, 1)", "max([1 2], [], \"typo\")", "max(1, [], 1, 2)", "min([1 2; 3 4], [1 2 3])", "NaN(2, 2, 2)", "true(-1)"] {
+        assert!(it.eval(bad).is_err(), "{bad} should fail");
+    }
+}

@@ -114,13 +114,27 @@ pub fn register_all(it: &mut Interpreter) {
     // ---- constants ----
     it.register("pi", "pi — the constant π", |_, _, _| one(Value::scalar(std::f64::consts::PI)));
     it.register("e", "e — Euler's number", |_, _, _| one(Value::scalar(std::f64::consts::E)));
-    it.register("Inf", "Inf — positive infinity", |_, _, _| one(Value::scalar(f64::INFINITY)));
-    it.register("inf", "inf — positive infinity", |_, _, _| one(Value::scalar(f64::INFINITY)));
-    it.register("NaN", "NaN — not-a-number", |_, _, _| one(Value::scalar(f64::NAN)));
-    it.register("nan", "nan — not-a-number", |_, _, _| one(Value::scalar(f64::NAN)));
+    for (name, help, x) in [
+        ("Inf", "Inf — positive infinity; Inf(n) / Inf(r, c) — a matrix filled with it", f64::INFINITY),
+        ("inf", "inf — positive infinity; inf(n) / inf(r, c) — a matrix filled with it", f64::INFINITY),
+        ("NaN", "NaN — not-a-number; NaN(n) / NaN(r, c) — a matrix filled with it", f64::NAN),
+        ("nan", "nan — not-a-number; nan(n) / nan(r, c) — a matrix filled with it", f64::NAN),
+    ] {
+        it.register(name, help, move |_, a, _| {
+            let (r, c) = dims(&a)?;
+            num(Matrix::filled(r, c, x))
+        });
+    }
     it.register("eps", "eps — machine epsilon", |_, _, _| one(Value::scalar(f64::EPSILON)));
-    it.register("true", "true — logical 1", |_, _, _| one(Value::boolean(true)));
-    it.register("false", "false — logical 0", |_, _, _| one(Value::boolean(false)));
+    for (name, help, x) in [
+        ("true", "true — logical 1; true(n) / true(r, c) — a logical matrix of ones", 1.0),
+        ("false", "false — logical 0; false(n) / false(r, c) — a logical matrix of zeros", 0.0),
+    ] {
+        it.register(name, help, move |_, a, _| {
+            let (r, c) = dims(&a)?;
+            one(Value::Bool(Matrix::filled(r, c, x)))
+        });
+    }
 
     // ---- construction ----
     it.register("zeros", "zeros(n) / zeros(r, c) — matrix of zeros", |_, a, _| {
@@ -323,15 +337,41 @@ pub fn register_all(it: &mut Interpreter) {
         num(out)
     });
     for (name, is_max) in [("max", true), ("min", false)] {
-        let help = if is_max { "max(A) — largest element (per column); [m, i] = max(v); max(a, b) element-wise" } else { "min(A) — smallest element (per column); [m, i] = min(v); min(a, b) element-wise" };
+        let help = if is_max {
+            "max(A) — largest element (per column); [m, i] = max(v) also gives its position.\n  max(A, [], 1) per column, max(A, [], 2) per row, max(A, [], \"all\") of the whole matrix; max(a, b) element-wise"
+        } else {
+            "min(A) — smallest element (per column); [m, i] = min(v) also gives its position.\n  min(A, [], 1) per column, min(A, [], 2) per row, min(A, [], \"all\") of the whole matrix; min(a, b) element-wise"
+        };
         it.register(name, help, move |_, a, nargout| {
             let better = move |x: f64, y: f64| if is_max { x > y } else { x < y };
-            if a.len() >= 2 {
-                return num(mat(&a, 0)?.zip(&mat(&a, 1)?, name, move |x, y| if better(y, x) || x.is_nan() { y } else { x })?);
-            }
             let m = mat(&a, 0)?;
+            let along = match a.len() {
+                0 | 1 => None,
+                2 => {
+                    return num(m.zip(&mat(&a, 1)?, name, move |x, y| if better(y, x) || x.is_nan() { y } else { x })?);
+                }
+                3 if !mat(&a, 1)?.is_empty() => {
+                    return Err(Error::msg("the second argument must be [] when a dimension is given").hint(format!("write {name}(A, [], 2)")));
+                }
+                3 => match &a[2] {
+                    Value::Str(s) if s == "all" => Some(0),
+                    Value::Str(s) => return Err(Error::msg(format!("unknown option \"{s}\"")).hint("use 1, 2 or \"all\"")),
+                    d => match d.as_scalar()? {
+                        1.0 => Some(1),
+                        2.0 => Some(2),
+                        d => return Err(Error::msg(format!("dimension must be 1 or 2, got {}", fmt_num(d)))),
+                    },
+                },
+                _ => return Err(Error::msg("too many arguments").hint(format!("use {name}(A), {name}(a, b) or {name}(A, [], dim)"))),
+            };
             if m.is_empty() {
-                return Ok(vec![Value::Num(Matrix::empty()), Value::Num(Matrix::empty())]);
+                // nothing to choose from: the reduced dimension becomes 0 (or 1 if only the other is 0)
+                let e = match along {
+                    Some(1) => Matrix::zeros(m.rows.min(1), m.cols),
+                    Some(2) => Matrix::zeros(m.rows, m.cols.min(1)),
+                    _ => Matrix::empty(),
+                };
+                return Ok(if nargout >= 2 { vec![Value::Num(e.clone()), Value::Num(e)] } else { vec![Value::Num(e)] });
             }
             let pick = |v: &[f64]| {
                 let mut bi = 0;
@@ -342,9 +382,14 @@ pub fn register_all(it: &mut Interpreter) {
                 }
                 (v[bi], bi as f64 + 1.0)
             };
-            let vals = reduce(&m, |v| pick(v).0);
-            let idx = reduce(&m, |v| pick(v).1);
-            if nargout >= 2 { Ok(vec![Value::Num(vals), Value::Num(idx)]) } else { num(vals) }
+            let per = |m: &Matrix, f: &dyn Fn(&[f64]) -> f64| match along {
+                None => reduce(m, f),
+                Some(0) => Matrix::scalar(f(&m.data)),
+                Some(1) => Matrix::row_vec(m.data.chunks(m.rows).map(f).collect()),
+                _ => Matrix::col_vec(m.transpose().data.chunks(m.cols).map(f).collect()),
+            };
+            let vals = per(&m, &|v| pick(v).0);
+            if nargout >= 2 { Ok(vec![Value::Num(vals), Value::Num(per(&m, &|v| pick(v).1))]) } else { num(vals) }
         });
     }
     it.register("sort", "sort(v) — ascending sort; sort(v, \"descend\"); [s, i] = sort(v)", |_, a, nargout| {
