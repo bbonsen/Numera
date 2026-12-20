@@ -22,7 +22,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "grid" | "str2sym" | "simplify" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "double" | "vpa" | "sym2poly" | "isAlways" | "assumptions" |
         "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "stepinfo" | "margin" | "piddata" | "pidstddata" |
         "hsvd" | "allmargin" | "simulate" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "ischar" | "isfinite" | "isinf" | "digits" |
-        "hankelsv" | "hinfnorm" => 1,
+        "hankelsv" | "hinfnorm" | "colormap" => 1,
         "round" | "size" | "diag" | "find" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
         "trapz" | "dot" | "cross" | "norm" | "rank" | "roots" | "polyval" | "conv" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
@@ -40,7 +40,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "horzcat" | "sprintf" | "fprintf" | "printf" | "error" | "feval" | "clear" | "struct" | "cellfun" | "arrayfun" | "isequal" | "deal" | "strcat" |
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
         "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
-        | "heatmap" | "surf" | "mesh" | "quiver" | "figure" | "legend" | "axis" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve"
+        | "heatmap" | "violin" | "surf" | "mesh" | "quiver" | "figure" | "legend" | "axis" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve"
         | "char" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" => return Some(None),
         _ => return None,
     }))

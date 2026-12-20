@@ -194,11 +194,18 @@ fn labels(s: &str) -> Vec<String> {
 
 const OPTION_KEYS: &[&str] = &[
     "title", "xlabel", "ylabel", "legend", "grid", "location", "legendlocation", "xlim", "ylim", "axis", "size", "color", "linestyle", "marker",
-    "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale",
+    "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale", "colormap", "bandwidth",
 ];
 
 fn is_option_key(s: &str) -> bool {
     OPTION_KEYS.contains(&s.to_lowercase().as_str())
+}
+
+fn parse_colormap(v: &Value) -> Result<crate::plot::Colormap> {
+    let s = str_of(v, "the colormap")?;
+    crate::plot::Colormap::parse(&s).ok_or_else(|| {
+        Error::msg(format!("unknown colormap \"{s}\"")).hint(format!("use one of {}; add _r to reverse it, e.g. \"gray_r\"", crate::plot::colormap_names().join(", ")))
+    })
 }
 
 /// Make sure every series has a style entry, then change them all.
@@ -223,6 +230,7 @@ fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
         "xlim" => fig.xlim = Some(pair(val, "xlim")?),
         "ylim" => fig.ylim = Some(pair(val, "ylim")?),
         "axis" => apply_axis(fig, val)?,
+        "colormap" => fig.colormap = parse_colormap(val)?,
         "size" => {
             let (w, h) = pair(val, "size")?;
             if !(w >= 100.0 && h >= 80.0 && w <= 4000.0 && h <= 4000.0) {
@@ -701,7 +709,7 @@ fn pie(a: Vec<Value>) -> Result<Figure> {
     Ok(fig)
 }
 
-fn boxplot(a: Vec<Value>) -> Result<Figure> {
+fn boxplot(a: Vec<Value>, violin: bool) -> Result<Figure> {
     let ex = expand_table(a)?;
     let a = ex.args;
     let split = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
@@ -753,9 +761,18 @@ fn boxplot(a: Vec<Value>) -> Result<Figure> {
         }
         _ => {}
     }
+    let mut bandwidth = None;
     apply_options(&mut fig, &a[split..], |_, key, val| {
         if key == "labels" {
             names = crate::strings::label_list(val)?;
+            return Ok(true);
+        }
+        if violin && key == "bandwidth" {
+            let b = val.as_scalar()?;
+            if b.is_nan() || b <= 0.0 {
+                return Err(Error::msg("the bandwidth must be positive"));
+            }
+            bandwidth = Some(b);
             return Ok(true);
         }
         Ok(false)
@@ -764,7 +781,7 @@ fn boxplot(a: Vec<Value>) -> Result<Figure> {
         names = (1..=groups.len()).map(|k| k.to_string()).collect();
     }
     fig.xticklabels = names.into_iter().enumerate().map(|(i, n)| (i as f64 + 1.0, n)).collect();
-    fig.layers.push(Layer::Boxes(Boxes { groups }));
+    fig.layers.push(Layer::Boxes(Boxes { groups, violin, bandwidth }));
     Ok(fig)
 }
 
@@ -1138,9 +1155,36 @@ pub fn register(it: &mut Interpreter) {
         "boxplot",
         "boxplot(X) — one box per column (median, quartiles, whiskers to 1.5 IQR, outliers as circles).\n  boxplot(x, g) groups x by the values of g; boxplot(T, \"col\", \"groupcol\"). Option \"labels\", \"a, b, c\".",
         |it, a, _| {
-            let fig = boxplot(a)?;
+            let fig = boxplot(a, false)?;
             it.push_figure(fig);
             none()
+        },
+    );
+    it.register(
+        "violin",
+        "violin(X) — one violin per column: the distribution's density (Gaussian kernel, Silverman bandwidth), mirrored,\n  with the quartiles as a bar and the median as a dot. violin(x, g) groups x by g; violin(T, \"col\", \"groupcol\").\n  Options \"labels\", \"a, b, c\" and \"bandwidth\", h.",
+        |it, a, _| {
+            let fig = boxplot(a, true)?;
+            it.push_figure(fig);
+            none()
+        },
+    );
+    it.register(
+        "colormap",
+        "colormap(name) — colours of the current figure's fields, surfaces and colorbar: viridis (default), plasma, inferno,\n  magma, cividis, RdBu, BrBG (diverging), gray, hot, cool, jet; add _r to reverse (\"gray_r\"). colormap() returns the name.\n  Also an option of every plot: surf(X, Y, Z, \"colormap\", \"plasma\").",
+        |it, a, nargout| {
+            match a.as_slice() {
+                [] => {
+                    let name = it.current_axes().map(|f| f.colormap.name()).unwrap_or_else(|_| "viridis".into());
+                    if nargout > 0 { Ok(vec![Value::Str(name)]) } else { it.print(&format!("{name}\n")); none() }
+                }
+                [v] => {
+                    let m = parse_colormap(v)?;
+                    it.current_axes()?.colormap = m;
+                    none()
+                }
+                _ => Err(Error::msg("give colormap(name), e.g. colormap(\"plasma\")")),
+            }
         },
     );
     for (name, kind, help) in [

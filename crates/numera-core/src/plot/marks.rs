@@ -83,7 +83,73 @@ pub fn box_stats(data: &[f64]) -> Option<(f64, f64, f64, f64, f64, Vec<f64>)> {
     Some((q1, med, q3, lo, hi, out))
 }
 
+/// Gaussian kernel density of `data` at `n` points from its lowest to highest value:
+/// (positions, densities). Bandwidth `h`, or Silverman's rule of thumb.
+pub(crate) fn kde(data: &[f64], h: Option<f64>, n: usize) -> (Vec<f64>, Vec<f64>) {
+    let v: Vec<f64> = data.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return (vec![], vec![]);
+    }
+    let len = v.len() as f64;
+    let mean = v.iter().sum::<f64>() / len;
+    let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (len - 1.0).max(1.0)).sqrt();
+    let mut sorted = v.clone();
+    sorted.sort_by(f64::total_cmp);
+    let q = |p: f64| {
+        let k = p * (len - 1.0);
+        let (i, f) = (k.floor() as usize, k - k.floor());
+        sorted[i] + (sorted[(i + 1).min(sorted.len() - 1)] - sorted[i]) * f
+    };
+    let iqr = q(0.75) - q(0.25);
+    let spread = if iqr > 0.0 { sd.min(iqr / 1.34) } else { sd };
+    let (lo, hi) = (sorted[0], sorted[sorted.len() - 1]);
+    let h = h.unwrap_or_else(|| {
+        let s = 0.9 * spread * len.powf(-0.2);
+        if s > 0.0 { s } else { ((hi - lo).abs() * 0.1).max(lo.abs() * 0.01).max(1e-3) }
+    });
+    let xs: Vec<f64> = if hi > lo { (0..n).map(|k| lo + (hi - lo) * k as f64 / (n - 1) as f64).collect() } else { vec![lo] };
+    let norm = 1.0 / (len * h * (2.0 * std::f64::consts::PI).sqrt());
+    let ds = xs.iter().map(|&x| norm * v.iter().map(|&d| (-0.5 * ((x - d) / h).powi(2)).exp()).sum::<f64>()).collect();
+    (xs, ds)
+}
+
+fn draw_violins(b: &Boxes, ax: &Axes, s: &mut String) {
+    let unit = (ax.sx(1.0) - ax.sx(0.0)).abs();
+    let hw = (unit * 0.4).min(60.0);
+    let shapes: Vec<(Vec<f64>, Vec<f64>)> = b.groups.iter().map(|g| kde(g, b.bandwidth, 80)).collect();
+    // one scale for all, so the widths compare densities
+    let peak = shapes.iter().flat_map(|(_, d)| d.iter().copied()).fold(0.0, f64::max);
+    for (g, ((xs, ds), data)) in shapes.iter().zip(&b.groups).enumerate() {
+        let Some((q1, med, q3, lo, hi, _)) = box_stats(data) else { continue };
+        let col = super::PALETTE[g % super::PALETTE.len()];
+        let x = ax.sx(g as f64 + 1.0);
+        let w = |d: f64| if peak > 0.0 { d / peak * hw } else { hw * 0.1 };
+        let mut d = String::new();
+        if xs.len() == 1 {
+            let y = ax.sy(xs[0]);
+            let _ = write!(d, "M{:.2},{y:.2}H{:.2}", x - hw * 0.3, x + hw * 0.3);
+        } else {
+            for (k, (&v, &de)) in xs.iter().zip(ds).enumerate() {
+                let _ = write!(d, "{}{:.2},{:.2}", if k == 0 { "M" } else { "L" }, x - w(de), ax.sy(v));
+            }
+            for (&v, &de) in xs.iter().zip(ds).rev() {
+                let _ = write!(d, "L{:.2},{:.2}", x + w(de), ax.sy(v));
+            }
+            d.push('Z');
+        }
+        let _ = write!(s, r#"<path class="violin" d="{d}" fill="{col}" fill-opacity="0.3" stroke="{col}" stroke-width="1.4"/>"#);
+        let _ = write!(s, r#"<path d="M{x:.2},{:.2}V{:.2}" stroke="{col}" stroke-width="1.2"/>"#, ax.sy(lo), ax.sy(hi));
+        let bw = (hw * 0.12).max(2.5);
+        let (y1, y3) = (ax.sy(q1), ax.sy(q3));
+        let _ = write!(s, r#"<rect class="box" x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" fill="{col}" stroke="none"/>"#, x - bw / 2.0, y3.min(y1), bw, (y1 - y3).abs());
+        let _ = write!(s, r##"<circle class="median" cx="{x:.2}" cy="{:.2}" r="3.2" fill="#ffffff" stroke="{col}" stroke-width="1.5"/>"##, ax.sy(med));
+    }
+}
+
 fn draw_boxes(b: &Boxes, ax: &Axes, s: &mut String) {
+    if b.violin {
+        return draw_violins(b, ax, s);
+    }
     let unit = (ax.sx(1.0) - ax.sx(0.0)).abs();
     let hw = (unit * 0.28).min(40.0);
     for (g, data) in b.groups.iter().enumerate() {
