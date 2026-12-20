@@ -65,7 +65,8 @@ pub fn default_tfinal(g: &Lti) -> Result<f64> {
     } else {
         10.0
     };
-    let tf = nice_ceil(tf);
+    let delay = g.in_delays().iter().fold(0.0f64, |a, b| a.max(*b)) + g.out_delays().iter().fold(0.0f64, |a, b| a.max(*b));
+    let tf = nice_ceil(tf + delay);
     Ok(if g.is_discrete() { (tf / g.ts).ceil().max(20.0) * g.ts } else { tf })
 }
 
@@ -98,21 +99,85 @@ pub fn time_vector(g: &Lti, spec: Option<&Matrix>) -> Result<Vec<f64>> {
 
 /// Simulate with a piecewise-constant input. `u` is N×m, rows matching `t`.
 /// Returns the N×p output.
+/// Shift each column of `y` later by `d[j]` seconds (linear interpolation; zero before).
+fn delay_columns(y: &mut Matrix, t: &[f64], d: &[f64]) {
+    for (j, &dj) in d.iter().enumerate() {
+        if dj == 0.0 {
+            continue;
+        }
+        let col: Vec<f64> = (0..y.rows).map(|r| y.get(r, j)).collect();
+        for (k, &tk) in t.iter().enumerate() {
+            let ts = tk - dj;
+            let v = if ts < t[0] - 1e-12 * dj.max(1.0) {
+                0.0
+            } else {
+                let pos = t.partition_point(|&x| x <= ts + 1e-12 * ts.abs().max(1.0)).max(1) - 1;
+                if pos + 1 >= t.len() {
+                    col[t.len() - 1]
+                } else {
+                    let f = ((ts - t[pos]) / (t[pos + 1] - t[pos])).clamp(0.0, 1.0);
+                    col[pos] * (1.0 - f) + col[pos + 1] * f
+                }
+            };
+            y.set(k, j, v);
+        }
+    }
+}
+
+/// `(e^{Ah}, ∫₀ʰ e^{Aσ} dσ · b)` for one input column.
+fn zoh_parts(a: &Matrix, b: &Matrix, h: f64) -> Result<(Matrix, Matrix)> {
+    let (n, m) = (a.rows, b.cols);
+    if h == 0.0 {
+        return Ok((la::eye(n), Matrix::zeros(n, m)));
+    }
+    let big = la::blocks(&[&[a, b], &[&Matrix::zeros(m, n), &Matrix::zeros(m, m)]]);
+    let e = if n == 0 { big } else { crate::builtins::expm(&la::scale(&big, h))? };
+    Ok((la::part(&e, 0, n, 0, n), la::part(&e, 0, n, n, n + m)))
+}
+
+/// Simulate with a piecewise-constant input. `u` is N×m, rows matching `t`.
+/// Input delays are exact (also fractions of the time step); output delays
+/// shift the output by interpolation. Returns the N×p output.
 pub fn simulate(g: &Lti, u: &Matrix, t: &[f64], x0: Option<&[f64]>) -> Result<Matrix> {
-    let (a, b, c, d) = g.ss_data()?;
+    let (a, b, c, d) = g.without_delays().ss_data()?;
     let (n, m, p) = (a.rows, b.cols, c.rows);
     let nt = t.len();
     if u.rows != nt || u.cols != m {
         return Err(Error::msg(format!("the input must have {nt} rows (one per time) and {m} columns (one per input), got {}×{}", u.rows, u.cols)));
     }
-    let (ad, bd) = if g.is_discrete() || nt < 2 {
-        (a, b)
+    let dt = if nt >= 2 { t[1] - t[0] } else if g.is_discrete() { g.ts } else { 1.0 };
+    // per input: whole-step shift l, fractional part tau, and the two input matrices
+    let in_d = g.in_delays();
+    let mut shifts = Vec::with_capacity(m);
+    let mut g0 = Matrix::zeros(n, m);
+    let mut g1 = Matrix::zeros(n, m);
+    let ad;
+    if g.is_discrete() {
+        ad = a.clone();
+        for (j, dj) in in_d.iter().enumerate() {
+            shifts.push(((dj / dt).round() as usize, 0.0));
+            for r in 0..n {
+                g0.set(r, j, b.get(r, j));
+            }
+        }
     } else {
-        let dt = t[1] - t[0];
-        let big = la::blocks(&[&[&a, &b], &[&Matrix::zeros(m, n), &Matrix::zeros(m, m)]]);
-        let e = if n == 0 { big } else { crate::builtins::expm(&la::scale(&big, dt))? };
-        (la::part(&e, 0, n, 0, n), la::part(&e, 0, n, n, n + m))
-    };
+        ad = zoh_parts(&a, &Matrix::zeros(n, 0), dt)?.0;
+        for (j, &dj) in in_d.iter().enumerate() {
+            let l = (dj / dt + 1e-9).floor();
+            let tau = (dj - l * dt).max(0.0);
+            let tau = if tau <= 1e-9 * dt { 0.0 } else { tau };
+            let bj = la::part(&b, 0, n, j, j + 1);
+            let (_, gam0) = zoh_parts(&a, &bj, dt - tau)?;
+            let (e_rest, _) = zoh_parts(&a, &Matrix::zeros(n, 0), dt - tau)?;
+            let gam1 = mm(&e_rest, &zoh_parts(&a, &bj, tau)?.1)?;
+            for r in 0..n {
+                g0.set(r, j, gam0.get(r, 0));
+                g1.set(r, j, gam1.get(r, 0));
+            }
+            shifts.push((l as usize, tau));
+        }
+    }
+    let uat = |k: isize, j: usize| if k < 0 || k as usize >= nt { 0.0 } else { u.get(k as usize, j) };
     let mut x = match x0 {
         Some(v) if v.len() != n => return Err(Error::msg(format!("the initial state must have {n} elements"))),
         Some(v) => Matrix::col_vec(v.to_vec()),
@@ -120,13 +185,18 @@ pub fn simulate(g: &Lti, u: &Matrix, t: &[f64], x0: Option<&[f64]>) -> Result<Ma
     };
     let mut y = Matrix::zeros(nt, p);
     for k in 0..nt {
-        let uk = Matrix::col_vec((0..m).map(|j| u.get(k, j)).collect());
-        let yk = la::add(&mm(&c, &x)?, &mm(&d, &uk)?);
+        let ki = k as isize;
+        // input value seen at t_k, and the two values acting over [t_k, t_k+1)
+        let now = Matrix::col_vec((0..m).map(|j| { let (l, tau) = shifts[j]; uat(ki - l as isize - if tau > 0.0 { 1 } else { 0 }, j) }).collect());
+        let u0 = Matrix::col_vec((0..m).map(|j| uat(ki - shifts[j].0 as isize, j)).collect());
+        let u1 = Matrix::col_vec((0..m).map(|j| uat(ki - shifts[j].0 as isize - 1, j)).collect());
+        let yk = la::add(&mm(&c, &x)?, &mm(&d, &now)?);
         for (j, v) in yk.data.iter().enumerate() {
             y.set(k, j, *v);
         }
-        x = la::add(&mm(&ad, &x)?, &mm(&bd, &uk)?);
+        x = la::add(&la::add(&mm(&ad, &x)?, &mm(&g0, &u0)?), &mm(&g1, &u1)?);
     }
+    delay_columns(&mut y, t, &g.out_delays());
     Ok(y)
 }
 
@@ -154,9 +224,24 @@ pub fn impulse(g: &Lti, t: &[f64]) -> Result<Matrix> {
         }
         return simulate(g, &u, t, None);
     }
-    let (a, b, c, d) = g.ss_data()?;
-    let zero_d = Lti::ss(a, b.clone(), c, Matrix::zeros(d.rows, d.cols), 0.0)?;
-    simulate(&zero_d, &Matrix::zeros(t.len(), 1), t, Some(&b.data))
+    // y(t) = C e^{A (t - d)} B for t >= d
+    let (a, b, c, _) = g.without_delays().ss_data()?;
+    let d = g.in_delays()[0];
+    let nt = t.len();
+    let mut y = Matrix::zeros(nt, c.rows);
+    let Some(k0) = t.iter().position(|&tk| tk >= d - 1e-12 * d.max(1.0)) else { return Ok(y) };
+    let dt = if nt >= 2 { t[1] - t[0] } else { 1.0 };
+    let ad = zoh_parts(&a, &Matrix::zeros(a.rows, 0), dt)?.0;
+    let mut x = mm(&zoh_parts(&a, &Matrix::zeros(a.rows, 0), (t[k0] - d).max(0.0))?.0, &b)?;
+    for k in k0..nt {
+        let yk = mm(&c, &x)?;
+        for (j, v) in yk.data.iter().enumerate() {
+            y.set(k, j, *v);
+        }
+        x = mm(&ad, &x)?;
+    }
+    delay_columns(&mut y, t, &g.out_delays());
+    Ok(y)
 }
 
 /// Step-response characteristics: (overshoot %, rise time 10–90 %, settling time 2 %, peak, peak time, final value).
@@ -244,13 +329,14 @@ pub struct FreqResp {
     p: Vec<C>,
     k: f64,
     ts: f64,
+    delay: f64,
 }
 
 impl FreqResp {
     pub fn new(g: &Lti) -> Result<FreqResp> {
         g.require_siso("a frequency response")?;
-        let (z, p, k) = g.zpk_data()?;
-        Ok(FreqResp { z: z.into_iter().map(C::from).collect(), p: p.into_iter().map(C::from).collect(), k, ts: g.ts })
+        let (z, p, k) = g.without_delays().zpk_data()?;
+        Ok(FreqResp { z: z.into_iter().map(C::from).collect(), p: p.into_iter().map(C::from).collect(), k, ts: g.ts, delay: g.siso_delay() })
     }
     fn point(&self, w: f64) -> C {
         if self.ts > 0.0 { C::new(0.0, w * self.ts).exp() } else { C::new(0.0, w) }
@@ -260,7 +346,7 @@ impl FreqResp {
     pub fn at(&self, w: f64) -> (f64, f64) {
         let s = self.point(w);
         let mut mag = self.k.abs();
-        let mut ph = if self.k < 0.0 { 180.0 } else { 0.0 };
+        let mut ph = if self.k < 0.0 { 180.0 } else { 0.0 } - (w * self.delay).to_degrees();
         for z in &self.z {
             let f = s - *z;
             mag *= f.abs();
@@ -377,6 +463,9 @@ pub fn margins(g: &Lti) -> Result<Margins> {
 /// Returns (real parts, imaginary parts) as n×len(k) matrices.
 pub fn rlocus(g: &Lti, ks: &[f64]) -> Result<(Matrix, Matrix)> {
     g.require_siso("rlocus")?;
+    if g.has_delay() {
+        return Err(Error::msg("rlocus needs a rational system, and this one has a time delay").hint("use rlocus(pade(G, 3))"));
+    }
     let (num, den) = g.tf_data()?;
     let n = den.len() - 1;
     if poly::degree(&num) > n {
@@ -443,4 +532,69 @@ pub fn rlocus_gains(g: &Lti) -> Result<Vec<f64>> {
     let mut ks = vec![0.0];
     ks.extend(logspace((kmax * 1e-4).log10(), kmax.log10(), 400));
     Ok(ks)
+}
+
+// ------------------------------------------------------------ MIMO frequency response
+
+/// G(jw) (or G(e^{jwT})) as (real part, imaginary part), each p×m, delays included.
+pub fn freq_matrix(g: &Lti, w: f64) -> Result<(Matrix, Matrix)> {
+    let (p, m) = g.io();
+    let (mut re, mut im) = (Matrix::zeros(p, m), Matrix::zeros(p, m));
+    let pt = if g.is_discrete() { C::new(0.0, w * g.ts).exp() } else { C::new(0.0, w) };
+    if g.kind() == super::Kind::Ss {
+        // (pt I - A) X = B in real form: [[σ - A, -ω], [ω, σ - A]] [Xr; Xi] = [B; 0]
+        let (a, b, c, d) = g.without_delays().ss_data()?;
+        let n = a.rows;
+        let sig = la::sub(&la::scale(&la::eye(n), pt.re), &a);
+        let om = la::scale(&la::eye(n), pt.im);
+        let big = la::blocks(&[&[&sig, &la::scale(&om, -1.0)], &[&om, &sig]]);
+        let rhs = la::blocks(&[&[&b], &[&Matrix::zeros(n, m)]]);
+        let x = la::solve(&big, &rhs).unwrap_or_else(|_| Matrix::filled(2 * n, m, f64::INFINITY));
+        re = la::add(&d, &mm(&c, &la::part(&x, 0, n, 0, m))?);
+        im = mm(&c, &la::part(&x, n, 2 * n, 0, m))?;
+    } else {
+        for i in 0..p {
+            for j in 0..m {
+                let (num, den) = g.without_delays().tf_entry(i, j)?;
+                let v = poly::polyval(&num, pt) / poly::polyval(&den, pt);
+                re.set(i, j, v.re);
+                im.set(i, j, v.im);
+            }
+        }
+    }
+    let (ind, outd) = (g.in_delays(), g.out_delays());
+    for (i, od) in outd.iter().enumerate() {
+        for (j, id) in ind.iter().enumerate() {
+            let ph = -w * (id + od);
+            if ph != 0.0 {
+                let v = C::new(re.get(i, j), im.get(i, j)) * C::new(ph.cos(), ph.sin());
+                re.set(i, j, v.re);
+                im.set(i, j, v.im);
+            }
+        }
+    }
+    Ok((re, im))
+}
+
+/// Singular values of G(jw) at each frequency: a min(p, m) × len(w) matrix.
+pub fn sigma(g: &Lti, w: &[f64]) -> Result<Matrix> {
+    let (p, m) = g.io();
+    let k = p.min(m);
+    let mut out = Matrix::zeros(k, w.len());
+    for (col, &wi) in w.iter().enumerate() {
+        let (re, im) = freq_matrix(g, wi)?;
+        if re.data.iter().chain(&im.data).any(|v| !v.is_finite()) {
+            for r in 0..k {
+                out.set(r, col, f64::INFINITY);
+            }
+            continue;
+        }
+        // singular values of X + jY are those of [[X, -Y], [Y, X]], each twice
+        let big = la::blocks(&[&[&re, &la::scale(&im, -1.0)], &[&im, &re]]);
+        let s = big.singular_values()?;
+        for r in 0..k {
+            out.set(r, col, s[2 * r]);
+        }
+    }
+    Ok(out)
 }

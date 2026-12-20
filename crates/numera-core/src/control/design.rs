@@ -245,3 +245,43 @@ pub fn dlqr(a: &Matrix, b: &Matrix, q: &Matrix, r: &Matrix) -> Result<(Matrix, M
     }
     Ok((k, x))
 }
+
+/// Kalman estimator gain for x' = Ax + Gw, y = Cx + v with E[ww'] = Q, E[vv'] = R,
+/// E[wv'] = N: returns (L, P) with P the steady-state error covariance.
+/// Continuous: L = (P C' + N̄) R⁻¹. Discrete (predictor form):
+/// L = (A P C' + N̄)(C P C' + R)⁻¹.
+pub fn kalman_gain(a: &Matrix, g: &Matrix, c: &Matrix, q: &Matrix, r: &Matrix, n: Option<&Matrix>, discrete: bool) -> Result<(Matrix, Matrix)> {
+    let nx = a.rows;
+    let p = c.rows;
+    if g.rows != nx || c.cols != nx {
+        return Err(Error::msg("the sizes of A, G and C do not match"));
+    }
+    if q.rows != g.cols || q.cols != g.cols {
+        return Err(Error::msg(format!("Q must be {0}×{0} (one row per noise input), got {1}×{2}", g.cols, q.rows, q.cols)));
+    }
+    if r.rows != p || r.cols != p {
+        return Err(Error::msg(format!("R must be {p}×{p} (one row per measurement), got {}×{}", r.rows, r.cols)));
+    }
+    let qb = la::symmetrize(&mm(g, &mm(q, &g.transpose())?)?);
+    let nb = match n {
+        Some(nm) => mm(g, nm)?,
+        None => Matrix::zeros(nx, p),
+    };
+    let has_n = nb.data.iter().any(|v| *v != 0.0);
+    if discrete {
+        if has_n {
+            return Err(Error::msg("discrete Kalman design with correlated noise (N ≠ 0) is not supported yet"));
+        }
+        let x = dare(&a.transpose(), &c.transpose(), &qb, r)?;
+        let s = la::add(&mm(c, &mm(&x, &c.transpose())?)?, r);
+        let l = mm(&mm(a, &mm(&x, &c.transpose())?)?, &la::inv(&s)?)?;
+        return Ok((l, x));
+    }
+    // cross term: Ã = A - N̄ R⁻¹ C, Q̃ = Q̄ - N̄ R⁻¹ N̄'
+    let rin = la::solve(r, &nb.transpose())?; // R⁻¹ N̄'
+    let at = la::sub(a, &mm(&rin.transpose(), c)?);
+    let qt = la::symmetrize(&la::sub(&qb, &mm(&nb, &rin)?));
+    let x = care(&at.transpose(), &c.transpose(), &qt, r)?;
+    let l = la::solve(r, &la::add(&mm(c, &x)?, &nb.transpose()))?.transpose();
+    Ok((l, x))
+}

@@ -10,6 +10,7 @@ pub mod analysis;
 pub mod design;
 pub mod la;
 pub mod lti;
+pub mod pid;
 pub mod poly;
 
 pub use lti::{Kind, Lti, Model};
@@ -47,11 +48,10 @@ fn sys_arg(a: &[Value], i: usize) -> Result<Lti> {
 }
 
 fn gain_of(m: &Matrix, ts: f64) -> Result<Lti> {
-    if m.is_scalar() {
-        Ok(Lti::gain(m.data[0], ts))
-    } else {
-        Lti::ss(Matrix::zeros(0, 0), Matrix::zeros(0, m.cols), Matrix::zeros(m.rows, 0), m.clone(), ts)
+    if m.is_empty() {
+        return Err(Error::msg("an empty matrix is not a system"));
     }
+    Ok(Lti::gain_matrix(m, ts))
 }
 
 fn opt_str(a: &[Value], i: usize) -> Option<String> {
@@ -107,6 +107,138 @@ fn col(v: Vec<f64>) -> Value {
     Value::Num(Matrix::col_vec(v))
 }
 
+/// Split trailing name/value options (InputDelay, OutputDelay, IODelay) off the arguments.
+fn split_opts(a: &[Value]) -> (&[Value], &[Value]) {
+    let known = ["inputdelay", "outputdelay", "iodelay"];
+    let at = (1..a.len()).find(|&i| matches!(&a[i], Value::Str(s) if known.contains(&s.to_lowercase().as_str()))).unwrap_or(a.len());
+    a.split_at(at)
+}
+
+fn apply_opts(g: Lti, opts: &[Value]) -> Result<Lti> {
+    let mut g = g;
+    let mut i = 0;
+    while i < opts.len() {
+        let key = opts[i].as_str()?.to_lowercase();
+        let v = opts.get(i + 1).ok_or_else(|| Error::msg(format!("option \"{key}\" needs a value")))?.to_matrix()?.data;
+        g = set_delay(g, &key, v)?;
+        i += 2;
+    }
+    Ok(g)
+}
+
+fn set_delay(g: Lti, key: &str, v: Vec<f64>) -> Result<Lti> {
+    let (p, m) = g.io();
+    match key {
+        "inputdelay" => {
+            let v = if v.len() == 1 && m > 1 { vec![v[0]; m] } else { v };
+            let out = g.out_delays();
+            g.with_delays(v, if p == 1 && m == 1 { vec![] } else { out })
+        }
+        "outputdelay" => {
+            let v = if v.len() == 1 && p > 1 { vec![v[0]; p] } else { v };
+            if p == 1 && m == 1 {
+                return g.with_delays(v, vec![]);
+            }
+            let inp = g.in_delays();
+            g.with_delays(inp, v)
+        }
+        "iodelay" => {
+            if p != 1 || m != 1 {
+                return Err(Error::msg("IODelay is only supported for single-input single-output systems").hint("use InputDelay and OutputDelay"));
+            }
+            g.with_delays(v, vec![])
+        }
+        _ => Err(Error::msg(format!("unknown option \"{key}\"")).hint("options: InputDelay, OutputDelay, IODelay")),
+    }
+}
+
+// ------------------------------------------------------------ interpreter hooks
+
+/// `[G1 G2; G3 G4]` with systems (numbers become static gains).
+pub fn concat_values(rows: &[Vec<Value>]) -> Result<Value> {
+    let mut blocks = Vec::new();
+    for row in rows {
+        let mut r = Vec::new();
+        for v in row {
+            match v {
+                Value::Sys(s) => r.push((**s).clone()),
+                Value::Num(m) | Value::Bool(m) if m.is_empty() => {}
+                Value::Num(m) | Value::Bool(m) => r.push(Lti::gain_matrix(m, 0.0)),
+                other => return Err(Error::msg(format!("cannot put a {} in a matrix of systems", other.type_name()))),
+            }
+        }
+        if !r.is_empty() {
+            blocks.push(r);
+        }
+    }
+    Ok(sys_val(lti::concat(&blocks)?))
+}
+
+/// `G(i, j)`: outputs i, inputs j (0-based lists).
+pub fn index_value(g: &Lti, rows: &[usize], cols: &[usize]) -> Result<Value> {
+    Ok(sys_val(lti::index(g, rows, cols)?))
+}
+
+/// `G.name` properties.
+pub fn get_field(g: &Lti, name: &str) -> Result<Value> {
+    let pid = match g.model {
+        Model::Pid { kp, ki, kd, tf, .. } => Some((kp, ki, kd, tf)),
+        _ => None,
+    };
+    let row = |v: Vec<f64>| Value::Num(Matrix::row_vec(v));
+    Ok(match (name.to_lowercase().as_str(), pid) {
+        ("inputdelay", _) => col(g.in_delays()),
+        ("outputdelay", _) => col(g.out_delays()),
+        ("iodelay", _) if g.is_siso() => Value::scalar(g.siso_delay()),
+        ("ts", _) => Value::scalar(g.ts),
+        ("a" | "b" | "c" | "d", _) => {
+            let (a, b, c, d) = g.ss_data()?;
+            num(match name.to_lowercase().as_str() { "a" => a, "b" => b, "c" => c, _ => d })
+        }
+        ("num" | "numerator", _) => row(g.tf_data()?.0),
+        ("den" | "denominator", _) => row(g.tf_data()?.1),
+        ("kp", Some(p)) => Value::scalar(p.0),
+        ("ki", Some(p)) => Value::scalar(p.1),
+        ("kd", Some(p)) => Value::scalar(p.2),
+        ("tf", Some(p)) => Value::scalar(p.3),
+        ("ti", Some(p)) => Value::scalar(if p.1 == 0.0 { f64::INFINITY } else { p.0 / p.1 }),
+        ("td", Some(p)) => Value::scalar(if p.0 == 0.0 { 0.0 } else { p.2 / p.0 }),
+        ("n", Some(p)) => Value::scalar(if p.3 == 0.0 { f64::INFINITY } else { p.2 / p.0 / p.3 }),
+        _ => {
+            return Err(Error::msg(format!("a {} model has no property \"{name}\"", g.type_name()))
+                .hint("properties: InputDelay, OutputDelay, IODelay, Ts, A, B, C, D, num, den; PID: Kp, Ki, Kd, Tf, Ti, Td, N"))
+        }
+    })
+}
+
+/// `G.InputDelay = 0.5` and friends.
+pub fn set_field(g: &Lti, name: &str, v: &Value) -> Result<Value> {
+    let key = name.to_lowercase();
+    if !["inputdelay", "outputdelay", "iodelay"].contains(&key.as_str()) {
+        return Err(Error::msg(format!("the property \"{name}\" cannot be set")).hint("settable: InputDelay, OutputDelay, IODelay"));
+    }
+    Ok(sys_val(set_delay(g.clone(), &key, v.to_matrix()?.data)?))
+}
+
+/// Builtins that also accept systems: `exp(-T*s)` is a time delay.
+pub fn overload(name: &str, args: &[Value]) -> Option<Result<Vec<Value>>> {
+    match (name, args.first()) {
+        ("exp", Some(Value::Sys(g))) => Some((|| {
+            let not_delay = || Error::msg("exp of a system is only defined for a time delay exp(-T*s)").hint("e.g. s = tf(\"s\"); G = exp(-0.5*s) / (s + 1)");
+            if g.is_discrete() || !g.is_siso() || g.has_delay() {
+                return Err(not_delay());
+            }
+            let (n, d) = g.tf_data()?;
+            let n = poly::trim(&n);
+            if d != [1.0] || n.len() != 2 || n[1] != 0.0 || n[0] > 0.0 {
+                return Err(not_delay());
+            }
+            Ok(vec![sys_val(Lti::gain(1.0, 0.0).with_delays(vec![-n[0]], vec![])?)])
+        })()),
+        _ => None,
+    }
+}
+
 // ------------------------------------------------------------ operators
 
 /// Operators on systems: `*` (series), `+`/`-` (parallel), `/` and `\`
@@ -159,8 +291,23 @@ fn binary_sys(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
     if let (BinOp::Eq | BinOp::Ne, Value::Sys(x), Value::Sys(y)) = (op, a, b) {
         return Ok(Value::boolean((x == y) == (op == BinOp::Eq)));
     }
-    let ga = operand(a, b, op, true)?;
-    let gb = operand(b, a, op, false)?;
+    let mut ga = operand(a, b, op, true)?;
+    let mut gb = operand(b, a, op, false)?;
+    // a SISO system times (or plus) a MIMO one acts on every channel
+    if ga.is_siso() != gb.is_siso() {
+        let (s, other, left) = if ga.is_siso() { (&ga, &gb, true) } else { (&gb, &ga, false) };
+        let (p, m) = other.io();
+        let k = match op {
+            BinOp::Add | BinOp::Sub => 0,
+            BinOp::MatMul | BinOp::ElMul | BinOp::MatDiv | BinOp::ElDiv | BinOp::MatLDiv | BinOp::ElLDiv => if left { p } else { m },
+            _ => 0,
+        };
+        if k > 0 {
+            let kind = if s.kind() == Kind::Ss || other.kind() == Kind::Ss { Kind::Ss } else { Kind::Tf };
+            let rep = lti::append(&vec![s.clone(); k])?.to_kind(kind)?;
+            if left { ga = rep } else { gb = rep }
+        }
+    }
     let out = match op {
         BinOp::MatMul | BinOp::ElMul => series(&gb, &ga)?,
         BinOp::Add => parallel(&ga, &gb, 1.0)?,
@@ -283,7 +430,21 @@ fn lsim(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value
 
 fn freq_vector(gs: &[&Lti], spec: Option<&Value>) -> Result<Vec<f64>> {
     match spec {
-        None => analysis::freq_grid(gs, 80),
+        None => {
+            let w = analysis::freq_grid(gs, 80)?;
+            // a delay's phase grows without bound: stop where it reaches -540°
+            let d = gs.iter().map(|g| g.in_delays().iter().cloned().fold(0.0, f64::max) + g.out_delays().iter().cloned().fold(0.0, f64::max)).fold(0.0, f64::max);
+            if d > 0.0 {
+                let cap = 3.0 * std::f64::consts::PI / d;
+                let kept: Vec<f64> = w.iter().copied().filter(|x| *x <= cap).collect();
+                if kept.len() >= 100 {
+                    return Ok(kept);
+                }
+                let lo = w[0].log10().min(cap.log10() - 2.0);
+                return Ok(analysis::logspace(lo, cap.log10(), ((cap.log10() - lo) * 80.0) as usize));
+            }
+            Ok(w)
+        }
         Some(v) => {
             let m = v.to_matrix()?;
             if m.data.iter().any(|w| *w <= 0.0 || !w.is_finite()) {
@@ -474,68 +635,73 @@ fn lqr_impl(a: &[Value], nargout: usize, discrete: bool) -> Result<Vec<Value>> {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "tf",
-        "G = tf(num, den) — transfer function from coefficient vectors (highest power first); tf(num, den, Ts) — discrete.\n  s = tf(\"s\") lets you write G = (s + 2) / (s^2 + 3*s + 2); z = tf(\"z\", Ts) for discrete time.\n  tf(sys) converts a zpk or ss model.",
+        "G = tf(num, den) — transfer function from coefficient vectors (highest power first); tf(num, den, Ts) — discrete.\n  s = tf(\"s\") lets you write G = (s + 2) / (s^2 + 3*s + 2); z = tf(\"z\", Ts) for discrete time.\n  tf(sys) converts (a MIMO ss model becomes a transfer-function matrix); tf(K) is a static gain (matrix).\n  Build MIMO models with [G11 G12; G21 G22]. Options: \"InputDelay\", \"OutputDelay\", \"IODelay\" (seconds).",
         |_, a, _| {
-            if let Some(v) = opt_str(&a, 0) {
-                let ts = ts_arg(&a, 1)?;
-                return match v.as_str() {
-                    "s" if ts == 0.0 => Ok(vec![sys_val(Lti::tf(&[1.0, 0.0], &[1.0], 0.0)?)]),
-                    "z" if ts > 0.0 => Ok(vec![sys_val(Lti::tf(&[1.0, 0.0], &[1.0], ts)?)]),
-                    "z" => Err(Error::msg("tf(\"z\") needs a sample time").hint("e.g. z = tf(\"z\", 0.1)")),
-                    _ => Err(Error::msg("use tf(\"s\") or tf(\"z\", Ts)")),
+            let (a, opts) = split_opts(&a);
+            if let Some(v) = opt_str(a, 0) {
+                let ts = ts_arg(a, 1)?;
+                let g = match v.as_str() {
+                    "s" if ts == 0.0 => Lti::tf(&[1.0, 0.0], &[1.0], 0.0)?,
+                    "z" if ts > 0.0 => Lti::tf(&[1.0, 0.0], &[1.0], ts)?,
+                    "z" => return Err(Error::msg("tf(\"z\") needs a sample time").hint("e.g. z = tf(\"z\", 0.1)")),
+                    _ => return Err(Error::msg("use tf(\"s\") or tf(\"z\", Ts)")),
                 };
+                return Ok(vec![sys_val(apply_opts(g, opts)?)]);
             }
-            match (arg(&a, 0)?, a.len()) {
-                (Value::Sys(s), _) => Ok(vec![sys_val(s.to_kind(Kind::Tf)?)]),
-                (v, 1) => Ok(vec![sys_val(Lti::gain(v.as_scalar()?, 0.0))]),
+            let g = match (arg(a, 0)?, a.len()) {
+                (Value::Sys(s), _) => s.to_kind(Kind::Tf)?,
+                (v, 1) => gain_of(&v.to_matrix()?, 0.0)?,
                 (v, _) => {
                     let n = v.to_matrix()?;
-                    let d = arg(&a, 1)?.to_matrix()?;
+                    let d = arg(a, 1)?.to_matrix()?;
                     if !(n.is_vector() || n.is_empty()) || !d.is_vector() {
-                        return Err(Error::msg("tf takes coefficient vectors").hint("e.g. tf([1 2], [1 3 2]); for matrices use ss"));
+                        return Err(Error::msg("tf takes coefficient vectors").hint("e.g. tf([1 2], [1 3 2]); build MIMO models with [G11 G12; G21 G22]"));
                     }
-                    Ok(vec![sys_val(Lti::tf(&n.data, &d.data, ts_arg(&a, 2)?)?)])
+                    Lti::tf(&n.data, &d.data, ts_arg(a, 2)?)?
                 }
-            }
+            };
+            Ok(vec![sys_val(apply_opts(g, opts)?)])
         },
     );
     it.register(
         "zpk",
-        "G = zpk(z, p, k) — zero-pole-gain model; zpk(z, p, k, Ts) — discrete.\n  Complex zeros/poles as [re im] rows, e.g. zpk([], [-1 2; -1 -2], 5). zpk(sys) converts; zpk(\"s\") gives s.",
+        "G = zpk(z, p, k) — zero-pole-gain model; zpk(z, p, k, Ts) — discrete.\n  Complex zeros/poles as [re im] rows, e.g. zpk([], [-1 2; -1 -2], 5). zpk(sys) converts; zpk(\"s\") gives s.\n  Options: \"InputDelay\", \"IODelay\" (seconds).",
         |_, a, _| {
-            if let Some(v) = opt_str(&a, 0) {
-                let ts = ts_arg(&a, 1)?;
+            let (a, opts) = split_opts(&a);
+            if let Some(v) = opt_str(a, 0) {
+                let ts = ts_arg(a, 1)?;
                 if (v == "s" && ts == 0.0) || (v == "z" && ts > 0.0) {
-                    return Ok(vec![sys_val(Lti::zpk(vec![(0.0, 0.0)], vec![], 1.0, ts)?)]);
+                    return Ok(vec![sys_val(apply_opts(Lti::zpk(vec![(0.0, 0.0)], vec![], 1.0, ts)?, opts)?)]);
                 }
                 return Err(Error::msg("use zpk(\"s\") or zpk(\"z\", Ts)"));
             }
-            if let Value::Sys(s) = arg(&a, 0)? {
-                return Ok(vec![sys_val(s.to_kind(Kind::Zpk)?)]);
+            if let Value::Sys(s) = arg(a, 0)? {
+                return Ok(vec![sys_val(apply_opts(s.to_kind(Kind::Zpk)?, opts)?)]);
             }
-            let z = roots_arg(&arg(&a, 0)?.to_matrix()?);
-            let p = roots_arg(&arg(&a, 1)?.to_matrix()?);
+            let z = roots_arg(&arg(a, 0)?.to_matrix()?);
+            let p = roots_arg(&arg(a, 1)?.to_matrix()?);
             let k = match a.get(2) {
                 Some(v) => v.as_scalar()?,
                 None => 1.0,
             };
-            Ok(vec![sys_val(Lti::zpk(z, p, k, ts_arg(&a, 3)?)?)])
+            Ok(vec![sys_val(apply_opts(Lti::zpk(z, p, k, ts_arg(a, 3)?)?, opts)?)])
         },
     );
     it.register(
         "ss",
-        "sys = ss(A, B, C, D) — state-space model x' = Ax + Bu, y = Cx + Du; ss(A, B, C, D, Ts) — discrete.\n  ss(sys) converts a tf or zpk model (controllable canonical form); ss(D) is a static gain.",
+        "sys = ss(A, B, C, D) — state-space model x' = Ax + Bu, y = Cx + Du; ss(A, B, C, D, Ts) — discrete.\n  ss(sys) converts a tf, zpk or pid model (minimal realization); ss(D) is a static gain.\n  Options: \"InputDelay\", \"OutputDelay\" (seconds, one per input/output).",
         |_, a, _| {
-            if let Value::Sys(s) = arg(&a, 0)? {
-                return Ok(vec![sys_val(s.to_kind(Kind::Ss)?)]);
+            let (a, opts) = split_opts(&a);
+            if let Value::Sys(s) = arg(a, 0)? {
+                return Ok(vec![sys_val(apply_opts(s.to_kind(Kind::Ss)?, opts)?)]);
             }
             if a.len() == 1 {
-                return Ok(vec![sys_val(gain_of(&a[0].to_matrix()?, 0.0)?.to_kind(Kind::Ss)?)]);
+                return Ok(vec![sys_val(apply_opts(gain_of(&a[0].to_matrix()?, 0.0)?.to_kind(Kind::Ss)?, opts)?)]);
             }
             let m = |i: usize| -> Result<Matrix> {
-                arg(&a, i).map_err(|_| Error::msg("ss needs A, B, C and D").hint("e.g. ss(A, B, C, 0)"))?.to_matrix()
+                arg(a, i).map_err(|_| Error::msg("ss needs A, B, C and D").hint("e.g. ss(A, B, C, 0)"))?.to_matrix()
             };
-            Ok(vec![sys_val(Lti::ss(m(0)?, m(1)?, m(2)?, m(3)?, ts_arg(&a, 4)?)?)])
+            Ok(vec![sys_val(apply_opts(Lti::ss(m(0)?, m(1)?, m(2)?, m(3)?, ts_arg(a, 4)?)?, opts)?)])
         },
     );
     it.register("tfdata", "[num, den] = tfdata(sys) — transfer function coefficients (den is monic)", |_, a, _| {
@@ -576,33 +742,21 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "minreal",
-        "minreal(sys) — cancel matching pole/zero pairs; minreal(sys, tol) sets the relative tolerance (default 1e-6)",
+        "minreal(sys) — minimal realization: cancels matching pole/zero pairs (tf, zpk) or removes uncontrollable\n  and unobservable states (ss, by a Kalman decomposition); minreal(sys, tol) sets the relative tolerance",
         |_, a, _| {
             let g = sys_arg(&a, 0)?;
             let tol = match a.get(1) {
                 Some(v) => v.as_scalar()?,
+                None if g.kind() == Kind::Ss => lti::MINREAL_TOL,
                 None => 1e-6,
             };
-            let (mut z, mut p, k) = g.zpk_data()?;
-            let mut i = 0;
-            while i < z.len() {
-                let zi = z[i];
-                let near = |q: &(f64, f64)| (q.0 - zi.0).hypot(q.1 - zi.1) <= tol * zi.0.hypot(zi.1).max(1.0);
-                if let Some(j) = p.iter().position(near) {
-                    p.remove(j);
-                    z.remove(i);
-                } else {
-                    i += 1;
-                }
-            }
-            Ok(vec![sys_val(Lti::zpk(z, p, k, g.ts)?.to_kind(g.kind())?)])
+            Ok(vec![sys_val(lti::minreal(&g, tol)?)])
         },
     );
-
     it.register("pole", "pole(sys) — poles (a column if all real, else [re im] columns)", |_, a, _| {
         Ok(vec![num(roots_out(&sys_arg(&a, 0)?.poles()?))])
     });
-    it.register("zero", "zero(sys) — zeros of a SISO system (a column if all real, else [re im] columns)", |_, a, _| {
+    it.register("zero", "zero(sys) — zeros of a SISO system, transmission zeros of a MIMO one (a column if all real, else [re im] columns)", |_, a, _| {
         Ok(vec![num(roots_out(&sys_arg(&a, 0)?.zeros()?))])
     });
     it.register("dcgain", "dcgain(sys) — steady-state gain G(0) (G(1) in discrete time)", |_, a, _| {
@@ -717,4 +871,279 @@ pub fn register(it: &mut Interpreter) {
         let (am, cm, _, _) = ab_args(&a, 'C')?;
         Ok(vec![num(design::obsv(&am, &cm)?)])
     });
+    register_next(it);
+}
+
+// ------------------------------------------------------------ MIMO, delay, PID, Kalman and plot builtins
+
+fn sigma_plot(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let (gs, rest) = split_systems(&a)?;
+    let refs: Vec<&Lti> = gs.iter().collect();
+    let w = freq_vector(&refs, rest.first())?;
+    if nargout > 0 {
+        let w = clip_nyquist(&gs[0], &w);
+        return Ok(vec![num(analysis::sigma(&gs[0], &w)?), Value::Num(Matrix::row_vec(w))]);
+    }
+    let mut fig = axes("Singular values", "frequency [rad/s]", "singular values [dB]");
+    fig.xlog = true;
+    for (i, g) in gs.iter().enumerate() {
+        let w = clip_nyquist(g, &w);
+        let sv = analysis::sigma(g, &w)?;
+        for r in 0..sv.rows {
+            let y = (0..sv.cols).map(|c| 20.0 * sv.get(r, c).log10()).collect();
+            fig.series.push(Series { x: w.clone(), y, label: if r == 0 { label(&gs, i) } else { None }, kind: PlotKind::Line });
+        }
+    }
+    it.push_figure(fig);
+    Ok(vec![])
+}
+
+fn nichols(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let (gs, rest) = split_systems(&a)?;
+    let refs: Vec<&Lti> = gs.iter().collect();
+    let w = freq_vector(&refs, rest.first())?;
+    if nargout > 0 {
+        let w = clip_nyquist(&gs[0], &w);
+        let (mag, ph) = FreqResp::new(&gs[0])?.bode(&w);
+        return Ok(vec![col(mag), col(ph), col(w)]);
+    }
+    let mut fig = axes("Nichols chart", "open-loop phase [deg]", "open-loop gain [dB]");
+    for (i, g) in gs.iter().enumerate() {
+        let w = clip_nyquist(g, &w);
+        let (mag, ph) = FreqResp::new(g)?.bode(&w);
+        let y = mag.iter().map(|m| 20.0 * m.log10()).collect();
+        fig.series.push(Series { x: ph, y, label: label(&gs, i), kind: PlotKind::Line });
+    }
+    // the critical point -180°, 0 dB (and its 360° repeats in view)
+    fig.series.push(Series { x: vec![-180.0], y: vec![0.0], label: Some("-180°, 0 dB".into()), kind: PlotKind::Cross });
+    it.push_figure(fig);
+    Ok(vec![])
+}
+
+fn pzmap(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let (gs, _) = split_systems(&a)?;
+    if nargout > 0 {
+        return Ok(vec![num(roots_out(&gs[0].poles()?)), num(roots_out(&gs[0].zeros()?))]);
+    }
+    let mut fig = axes("Pole-zero map", "real axis", "imaginary axis");
+    for (i, g) in gs.iter().enumerate() {
+        let p = g.poles()?;
+        let z = g.zeros()?;
+        let suffix = label(&gs, i).map(|l| format!(" ({l})")).unwrap_or_default();
+        if !p.is_empty() {
+            fig.series.push(Series { x: p.iter().map(|r| r.0).collect(), y: p.iter().map(|r| r.1).collect(), label: Some(format!("poles{suffix}")), kind: PlotKind::Cross });
+        }
+        if !z.is_empty() {
+            fig.series.push(Series { x: z.iter().map(|r| r.0).collect(), y: z.iter().map(|r| r.1).collect(), label: Some(format!("zeros{suffix}")), kind: PlotKind::Scatter });
+        }
+    }
+    if gs.iter().any(|g| g.is_discrete()) {
+        let n = 200;
+        let th: Vec<f64> = (0..=n).map(|k| 2.0 * std::f64::consts::PI * k as f64 / n as f64).collect();
+        fig.series.push(Series { x: th.iter().map(|t| t.cos()).collect(), y: th.iter().map(|t| t.sin()).collect(), label: Some("unit circle".into()), kind: PlotKind::Line });
+        fig.axis_equal = true;
+    }
+    it.push_figure(fig);
+    Ok(vec![])
+}
+
+fn scalar_opt(a: &[Value], i: usize, default: f64) -> Result<f64> {
+    match a.get(i) {
+        None => Ok(default),
+        Some(Value::Num(m)) if m.is_empty() => Ok(default),
+        Some(v) => v.as_scalar(),
+    }
+}
+
+fn pid_builtin(a: &[Value], standard: bool) -> Result<Vec<Value>> {
+    if let Some(Value::Sys(s)) = a.first() {
+        let Model::Pid { kp, ki, kd, tf, .. } = s.model else {
+            return Err(Error::msg("this system is not a PID controller").hint("pidtune(G, \"PID\") designs one for a plant G"));
+        };
+        let form = if standard { lti::PidForm::Standard } else { lti::PidForm::Parallel };
+        return Ok(vec![sys_val(Lti::pid(kp, ki, kd, tf, form, s.ts)?)]);
+    }
+    let ts = ts_arg(a, 4)?;
+    let g = if standard {
+        let kp = scalar_opt(a, 0, 1.0)?;
+        let ti = scalar_opt(a, 1, f64::INFINITY)?;
+        let td = scalar_opt(a, 2, 0.0)?;
+        let n = scalar_opt(a, 3, f64::INFINITY)?;
+        if ti <= 0.0 || td < 0.0 || n <= 0.0 {
+            return Err(Error::msg("pidstd needs Ti > 0, Td ≥ 0 and N > 0").hint("Ti = Inf means no integral action, N = Inf no derivative filter"));
+        }
+        let ki = if ti.is_infinite() { 0.0 } else { kp / ti };
+        let tf = if n.is_infinite() || td == 0.0 { 0.0 } else { td / n };
+        Lti::pid(kp, ki, kp * td, tf, lti::PidForm::Standard, ts)?
+    } else {
+        Lti::pid(scalar_opt(a, 0, 1.0)?, scalar_opt(a, 1, 0.0)?, scalar_opt(a, 2, 0.0)?, scalar_opt(a, 3, 0.0)?, lti::PidForm::Parallel, ts)?
+    };
+    Ok(vec![sys_val(g)])
+}
+
+fn pidtune_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let g = sys_arg(&a, 0)?;
+    let kind = match a.get(1) {
+        Some(Value::Str(s)) => pid::PidType::parse(s)?,
+        None => pid::PidType::PI,
+        Some(_) => return Err(Error::msg("the controller type must be a string such as \"PID\"")),
+    };
+    let wc = match a.get(2) {
+        None => None,
+        Some(Value::Num(m)) if m.is_empty() => None,
+        Some(v) => Some(v.as_scalar()?),
+    };
+    let pm = scalar_opt(&a, 3, 60.0)?;
+    if !(0.0..90.0).contains(&pm) || pm == 0.0 {
+        return Err(Error::msg("the target phase margin must be between 0 and 90 degrees"));
+    }
+    let (c, w, achieved) = pid::pidtune(&g, kind, wc, pm)?;
+    if nargout == 0 {
+        it.print(&format!("{}\n  Crossover {} rad/s, phase margin {} deg\n", c.display("C"), lti::fmt_c(w), lti::fmt_c((achieved * 100.0).round() / 100.0)));
+        return Ok(vec![]);
+    }
+    Ok(vec![sys_val(c), Value::scalar(w), Value::scalar(achieved)])
+}
+
+fn kalman_builtin(a: &[Value]) -> Result<Vec<Value>> {
+    let g = sys_arg(a, 0)?;
+    if g.has_delay() {
+        return Err(Error::msg("kalman needs a system without time delays").hint("use pade(sys) first"));
+    }
+    let (am, b, c, d) = g.ss_data()?;
+    let q = arg(a, 1)?.to_matrix()?;
+    let r = arg(a, 2)?.to_matrix()?;
+    let nq = q.rows;
+    if q.cols != nq || nq == 0 || nq > b.cols {
+        return Err(Error::msg(format!("Qn must be square with one row per noise input (the last inputs of sys); sys has {} inputs", b.cols))
+            .hint("model the process noise w as extra inputs: sys = ss(A, [B G], C, [D H])"));
+    }
+    let nu = b.cols - nq;
+    let (bu, gm) = (la::part(&b, 0, am.rows, 0, nu), la::part(&b, 0, am.rows, nu, b.cols));
+    let (du, h) = (la::part(&d, 0, c.rows, 0, nu), la::part(&d, 0, c.rows, nu, b.cols));
+    let nn = match a.get(3) {
+        Some(v) => v.to_matrix()?,
+        None => Matrix::zeros(nq, c.rows),
+    };
+    if r.rows != c.rows || r.cols != c.rows || nn.rows != nq || nn.cols != c.rows {
+        return Err(Error::msg(format!("Rn must be {0}×{0} and Nn {1}×{0} (sys has {0} outputs and {1} noise inputs)", c.rows, nq)));
+    }
+    // noise on the measurements through H: v̄ = v + H w
+    let ht = h.transpose();
+    let rb = la::symmetrize(&la::add(&la::add(&r, &mm(&h, &nn)?), &la::add(&mm(&nn.transpose(), &ht)?, &mm(&h, &mm(&q, &ht)?)?)));
+    let nb = la::add(&mm(&q, &ht)?, &nn);
+    let (l, p) = design::kalman_gain(&am, &gm, &c, &q, &rb, Some(&nb), g.is_discrete())?;
+    let n = am.rows;
+    let ae = la::sub(&am, &mm(&l, &c)?);
+    let be = la::blocks(&[&[&la::sub(&bu, &mm(&l, &du)?), &l]]);
+    let ce = la::blocks(&[&[&c], &[&la::eye(n)]]);
+    let de = la::blocks(&[&[&du, &Matrix::zeros(c.rows, c.rows)], &[&Matrix::zeros(n, nu), &Matrix::zeros(n, c.rows)]]);
+    let est = Lti::ss(ae, be, ce, de, g.ts)?;
+    Ok(vec![sys_val(est), num(l), num(p)])
+}
+
+fn mm(a: &Matrix, b: &Matrix) -> Result<Matrix> {
+    la::mm(a, b)
+}
+
+fn register_next(it: &mut Interpreter) {
+    it.register(
+        "tzero",
+        "tzero(sys) or tzero(A, B, C, D) — transmission zeros (invariant zeros of the Rosenbrock pencil); for SISO the same as zero",
+        |_, a, _| {
+            let z = match a.first() {
+                Some(Value::Sys(s)) => s.zeros()?,
+                _ => {
+                    let m = |i: usize| arg(&a, i).and_then(|v| v.to_matrix());
+                    let g = Lti::ss(m(0)?, m(1)?, m(2)?, m(3)?, 0.0)?;
+                    g.zeros()?
+                }
+            };
+            Ok(vec![num(roots_out(&z))])
+        },
+    );
+    it.register(
+        "pade",
+        "sysx = pade(sys, N) — replace time delays with order-N Padé approximations (default N = 3; discrete delays become z^-k).\n  [num, den] = pade(T, N) — coefficients of the approximation of exp(-T s).",
+        |_, a, n| {
+            let order = scalar_opt(&a, 1, 3.0)?;
+            if order < 0.0 || order.fract() != 0.0 || order > 20.0 {
+                return Err(Error::msg("the Padé order must be a whole number from 0 to 20"));
+            }
+            match arg(&a, 0)? {
+                Value::Sys(s) => Ok(vec![sys_val(lti::pade(s, order as usize)?)]),
+                v => {
+                    let t = v.as_scalar()?;
+                    if t < 0.0 {
+                        return Err(Error::msg("the delay must be zero or positive"));
+                    }
+                    let (nm, d) = lti::pade_tf(t, order as usize);
+                    if n <= 1 {
+                        return Ok(vec![sys_val(Lti::tf(&nm, &d, 0.0)?)]);
+                    }
+                    Ok(vec![Value::Num(Matrix::row_vec(nm)), Value::Num(Matrix::row_vec(d))])
+                }
+            }
+        },
+    );
+    it.register(
+        "pid",
+        "C = pid(Kp, Ki, Kd, Tf) — parallel PID controller Kp + Ki/s + Kd s/(Tf s + 1); omitted terms are 0.\n  pid(Kp, Ki, Kd, Tf, Ts) — discrete (forward Euler). pid(C) converts a pidstd controller to parallel form.",
+        |_, a, _| pid_builtin(&a, false),
+    );
+    it.register(
+        "pidstd",
+        "C = pidstd(Kp, Ti, Td, N) — standard-form PID Kp (1 + 1/(Ti s) + Td s/((Td/N) s + 1)); Ti = Inf: no I, N = Inf: no filter.\n  pidstd(C) converts a parallel pid controller.",
+        |_, a, _| pid_builtin(&a, true),
+    );
+    it.register("piddata", "[Kp, Ki, Kd, Tf] = piddata(C) — parallel PID gains", |_, a, _| {
+        match sys_arg(&a, 0)?.model {
+            Model::Pid { kp, ki, kd, tf, .. } => Ok(vec![Value::scalar(kp), Value::scalar(ki), Value::scalar(kd), Value::scalar(tf)]),
+            _ => Err(Error::msg("piddata needs a PID controller made with pid, pidstd or pidtune")),
+        }
+    });
+    it.register("pidstddata", "[Kp, Ti, Td, N] = pidstddata(C) — standard-form PID parameters", |_, a, _| {
+        let g = sys_arg(&a, 0)?;
+        ["kp", "ti", "td", "n"].iter().map(|f| get_field(&g, f)).collect()
+    });
+    it.register(
+        "pidtune",
+        "C = pidtune(G, type) — tune a PID controller (type \"P\", \"I\", \"PI\" (default), \"PD\", \"PDF\", \"PID\", \"PIDF\")\n  for the plant G by loop shaping: the loop C·G crosses 0 dB at wc with a 60° phase margin.\n  pidtune(G, type, wc) sets the crossover (rad/s); pidtune(G, type, wc, PM) the phase margin (deg; wc = [] picks it).\n  [C, wc, PM] = pidtune(...) also returns the crossover and the phase margin reached.",
+        pidtune_builtin,
+    );
+    it.register(
+        "lqe",
+        "[L, P, E] = lqe(A, G, C, Q, R) — Kalman estimator gain for x' = Ax + Bu + Gw, y = Cx + Du + v\n  with noise covariances E[ww'] = Q, E[vv'] = R: x̂' = Ax̂ + Bu + L(y - Cx̂ - Du). P is the error covariance, E = eig(A - LC).",
+        |_, a, _| {
+            let m = |i: usize| arg(&a, i).and_then(|v| v.to_matrix());
+            let (am, c) = (m(0)?, m(2)?);
+            let nn = match a.get(5) {
+                Some(v) => Some(v.to_matrix()?),
+                None => None,
+            };
+            let (l, p) = design::kalman_gain(&am, &m(1)?, &c, &m(3)?, &m(4)?, nn.as_ref(), false)?;
+            let e = la::eigs(&la::sub(&am, &mm(&l, &c)?))?;
+            Ok(vec![num(l), num(p), num(roots_out(&e))])
+        },
+    );
+    it.register(
+        "kalman",
+        "[kest, L, P] = kalman(sys, Qn, Rn) — Kalman filter for sys = ss(A, [B G], C, [D H]), whose last inputs are the\n  process noise w (E[ww'] = Qn); Rn = E[vv'] for the measurement noise; kalman(sys, Qn, Rn, Nn) with E[wv'] = Nn.\n  kest has inputs [u; y] and outputs [ŷ; x̂]. For a discrete sys this is the one-step predictor.",
+        |_, a, _| kalman_builtin(&a),
+    );
+    it.register(
+        "sigma",
+        "sigma(sys) — singular-value plot of G(jw) (the MIMO generalization of the Bode magnitude); sigma(sys, w); sigma(G1, G2).\n  [sv, w] = sigma(sys) returns the singular values (one row each, absolute) and the frequencies.",
+        sigma_plot,
+    );
+    it.register(
+        "nichols",
+        "nichols(sys) — Nichols chart: open-loop gain (dB) against phase (deg); nichols(sys, w); nichols(G1, G2).\n  [mag, phase, w] = nichols(sys) returns the data.",
+        nichols,
+    );
+    it.register(
+        "pzmap",
+        "pzmap(sys) — pole-zero map (x poles, o zeros; MIMO: transmission zeros); pzmap(G1, G2) overlays.\n  [p, z] = pzmap(sys) returns the poles and zeros.",
+        pzmap,
+    );
 }
