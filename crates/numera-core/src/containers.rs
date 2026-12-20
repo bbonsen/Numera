@@ -114,7 +114,7 @@ impl CellArray {
     }
     /// The strings in a cell array of strings (`{"a", "b"}`), or None.
     pub fn strings(&self) -> Option<Vec<&str>> {
-        self.data.iter().map(|v| if let Value::Str(s) = v { Some(s.as_str()) } else { None }).collect()
+        self.data.iter().map(|v| v.text()).collect()
     }
 }
 
@@ -143,6 +143,7 @@ pub fn summary(v: &Value) -> String {
             }
         }
         Value::Str(s) => format!("\"{s}\""),
+        Value::Char(s) => format!("'{s}'"),
         Value::Struct(s) => format!("[{}×{} struct]", s.rows, s.cols),
         Value::Cell(c) => format!("{{{}×{} cell}}", c.rows, c.cols),
         Value::Func(f) => f.describe(),
@@ -290,7 +291,7 @@ pub fn concat(rows: Vec<Vec<Value>>) -> Result<Value> {
 pub fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Num(x) | Value::Bool(x), Value::Num(y) | Value::Bool(y)) => x.rows == y.rows && x.cols == y.cols && x.data == y.data,
-        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Str(x) | Value::Char(x), Value::Str(y) | Value::Char(y)) => x == y,
         (Value::Complex(x), Value::Complex(y)) => x == y,
         (Value::Cell(x), Value::Cell(y)) => x.rows == y.rows && x.cols == y.cols && x.data.iter().zip(&y.data).all(|(p, q)| values_equal(p, q)),
         (Value::Struct(x), Value::Struct(y)) => {
@@ -327,7 +328,7 @@ fn cell_arg(a: &[Value], i: usize) -> Result<&CellArray> {
 /// A field name argument: a string.
 fn name_arg(a: &[Value], i: usize) -> Result<&str> {
     match arg(a, i)? {
-        Value::Str(s) => Ok(s),
+        Value::Str(s) | Value::Char(s) => Ok(s),
         v => Err(Error::msg(format!("a field name must be a string, got a {}", v.type_name()))),
     }
 }
@@ -336,7 +337,7 @@ fn name_arg(a: &[Value], i: usize) -> Result<&str> {
 fn uniform_option(a: &mut Vec<Value>) -> Result<bool> {
     let mut uniform = true;
     if a.len() >= 2 {
-        if let Value::Str(k) = &a[a.len() - 2] {
+        if let Some(k) = a[a.len() - 2].text() {
             if k.eq_ignore_ascii_case("UniformOutput") {
                 uniform = a[a.len() - 1].is_true();
                 a.truncate(a.len() - 2);
@@ -361,7 +362,7 @@ fn map_elements(
     for k in 0..n {
         let r = match f {
             Value::Func(func) => it.call_function(func, elem(k), nout)?,
-            Value::Str(name) => it.call_named(name, elem(k), nout)?,
+            Value::Str(name) | Value::Char(name) => it.call_named(name, elem(k), nout)?,
             v => return Err(Error::msg(format!("the first argument must be a function handle, got a {}", v.type_name())).hint("e.g. cellfun(@numel, c)")),
         };
         if r.len() < nout {
@@ -438,7 +439,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register("fieldnames", "fieldnames(s) — the field names of a struct, as a cell column", |_, a, _| {
         let s = struct_arg(&a, 0)?;
-        Ok(vec![cell_val(CellArray::column(s.fields.iter().map(|f| Value::Str(f.clone())).collect()))])
+        Ok(vec![cell_val(CellArray::column(s.fields.iter().map(|f| Value::Char(f.clone())).collect()))])
     });
     it.register("isfield", "isfield(s, \"name\") — true if s has that field; isfield(s, {\"a\", \"b\"}) checks each", |_, a, _| {
         let has = |name: &Value| matches!((arg(&a, 0), name), (Ok(Value::Struct(s)), Value::Str(n)) if s.field_index(n).is_some());
@@ -532,7 +533,8 @@ pub fn register(it: &mut Interpreter) {
                         Value::Struct(s) => struct_val(s.element(k)),
                         Value::Cell(c) => cell_val(CellArray::row(vec![c.data[k].clone()])),
                         Value::Bool(m) => Value::boolean(m.data[k] != 0.0),
-                        Value::Str(s) => Value::Str(s.chars().nth(k).map(String::from).unwrap_or_default()),
+                        Value::Char(s) => Value::Char(s.chars().nth(k).map(String::from).unwrap_or_default()),
+                        Value::Str(_) => v.clone(),
                         v => v.to_matrix().map(|m| Value::scalar(m.data[k])).unwrap_or_else(|_| v.clone()),
                     })
                     .collect()
@@ -565,10 +567,7 @@ pub fn register(it: &mut Interpreter) {
     });
     it.register("rethrow", "rethrow(err) — raise a caught error again (err from `catch err`)", |_, a, _| {
         let s = struct_arg(&a, 0)?;
-        let text = |f: &str| match s.get(0, f) {
-            Some(Value::Str(t)) => t.clone(),
-            _ => String::new(),
-        };
+        let text = |f: &str| s.get(0, f).and_then(|v| v.text()).unwrap_or_default().to_string();
         let mut e = Error::msg(text("message"));
         let id = text("identifier");
         if !id.is_empty() {

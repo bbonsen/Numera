@@ -19,7 +19,10 @@ pub enum Value {
     Num(Matrix),
     /// Logical array (result of comparisons); used for mask indexing.
     Bool(Matrix),
+    /// A string scalar (`"abc"`): one element, however long the text.
     Str(String),
+    /// A character row vector (`'abc'`): 1×n, one element per character, as in MATLAB.
+    Char(String),
     /// String array (`["a" "b"]`, `string(...)`); a 1×1 one is a plain `Str`.
     Strs(Rc<crate::strings::StrArray>),
     Func(Rc<Function>),
@@ -37,7 +40,22 @@ pub enum Value {
     Complex(Rc<crate::complex::ComplexMatrix>),
 }
 
+/// The character codes of a text, as a row (`double('ab')` is `[97 98]`).
+pub fn char_codes(s: &str) -> Matrix {
+    if s.is_empty() {
+        return Matrix::empty();
+    }
+    Matrix::row_vec(s.chars().map(|c| c as u32 as f64).collect())
+}
+
 impl Value {
+    /// The text of a string scalar or a character row.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) | Value::Char(s) => Some(s),
+            _ => None,
+        }
+    }
     pub fn scalar(v: f64) -> Value {
         Value::Num(Matrix::scalar(v))
     }
@@ -49,6 +67,7 @@ impl Value {
             Value::Num(_) | Value::Complex(_) => "double",
             Value::Bool(_) => "logical",
             Value::Str(_) | Value::Strs(_) => "string",
+            Value::Char(_) => "char",
             Value::Func(_) => "function_handle",
             Value::Sys(s) => s.type_name(),
             Value::Table(_) => "table",
@@ -61,7 +80,7 @@ impl Value {
     pub fn to_matrix(&self) -> Result<Matrix> {
         match self {
             Value::Num(m) | Value::Bool(m) => Ok(m.clone()),
-            Value::Str(s) => Ok(Matrix::row_vec(s.chars().map(|c| c as u32 as f64).collect())),
+            Value::Str(s) | Value::Char(s) => Ok(char_codes(s)),
             Value::Strs(_) => Err(crate::strings::not_a_number()),
             Value::Func(_) => Err(Error::msg("Cannot use a function handle as a number").hint("call it with arguments, e.g. f(1)")),
             Value::Sys(_) => Err(sys_as_number()),
@@ -74,7 +93,7 @@ impl Value {
     pub fn as_matrix(&self) -> Result<&Matrix> {
         match self {
             Value::Num(m) | Value::Bool(m) => Ok(m),
-            Value::Str(_) | Value::Strs(_) => Err(Error::msg("Expected a number or matrix, got a string")),
+            Value::Str(_) | Value::Strs(_) | Value::Char(_) => Err(Error::msg(format!("Expected a number or matrix, got a {}", self.type_name()))),
             Value::Func(_) => Err(Error::msg("Expected a number or matrix, got a function handle")),
             Value::Sys(_) => Err(sys_as_number()),
             Value::Table(_) => Err(table_as_number()),
@@ -91,7 +110,7 @@ impl Value {
     }
     pub fn as_str(&self) -> Result<&str> {
         match self {
-            Value::Str(s) => Ok(s),
+            Value::Str(s) | Value::Char(s) => Ok(s),
             Value::Strs(a) => Err(crate::strings::not_one_string(a)),
             _ => Err(Error::msg("Expected a string")),
         }
@@ -101,6 +120,7 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => !m.is_empty() && m.data.iter().all(|&x| x != 0.0),
             Value::Str(s) => !s.is_empty(),
+            Value::Char(s) => !s.is_empty() && !s.contains('\0'),
             Value::Strs(a) => !a.data.is_empty() && a.data.iter().all(|s| !s.is_empty()),
             Value::Func(_) | Value::Sys(_) | Value::Table(_) | Value::Struct(_) => true,
             Value::Cell(c) => c.numel() > 0,
@@ -111,7 +131,9 @@ impl Value {
     pub fn size(&self) -> (usize, usize) {
         match self {
             Value::Num(m) | Value::Bool(m) => (m.rows, m.cols),
-            Value::Str(s) => (1, s.chars().count()),
+            Value::Str(_) => (1, 1),
+            Value::Char(s) if s.is_empty() => (0, 0),
+            Value::Char(s) => (1, s.chars().count()),
             Value::Strs(a) => (a.rows, a.cols),
             Value::Func(_) => (1, 1),
             Value::Sys(s) => s.io(),
@@ -126,7 +148,7 @@ impl Value {
     /// Render as `name = value` the way the REPL shows it.
     pub fn display(&self, name: &str) -> String {
         match self {
-            Value::Str(s) => format!("{name} = {s}\n"),
+            Value::Str(s) | Value::Char(s) => format!("{name} = {s}\n"),
             Value::Strs(a) => crate::strings::display(a, name),
             Value::Func(f) => format!("{name} = {}\n", f.describe()),
             Value::Sys(s) => s.display(name),

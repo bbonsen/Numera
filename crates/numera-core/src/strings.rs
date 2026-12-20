@@ -1,9 +1,9 @@
 //! String arrays: `["a" "b"]`, `string`, `split`, `contains`, `==` and friends.
 //!
 //! A 1×1 string array is an ordinary [`Value::Str`]; larger ones are [`Value::Strs`].
-//! A matrix literal makes a string array when one of its elements is a double-quoted
-//! literal or a string array (MATLAB's `["a" "b"]`); rows of single-quoted literals or
-//! plain string variables still concatenate as characters (`['ab' 'cd']` is `'abcd'`).
+//! Single-quoted text is a character row ([`Value::Char`]), as in MATLAB. A matrix
+//! literal makes a string array when one of its elements is a string or string array
+//! (`["a" 'b']`); character rows alone concatenate as characters (`['ab' 'cd']` is `'abcd'`).
 
 use crate::ast::{BinOp, Expr};
 use crate::error::{Error, Result};
@@ -51,7 +51,7 @@ pub fn column(data: Vec<String>) -> Value {
 /// The elements of a string or string array, with its shape.
 pub fn elems(v: &Value) -> Option<(usize, usize, Vec<String>)> {
     match v {
-        Value::Str(s) => Some((1, 1, vec![s.clone()])),
+        Value::Str(s) | Value::Char(s) => Some((1, 1, vec![s.clone()])),
         Value::Strs(a) => Some((a.rows, a.cols, a.data.clone())),
         _ => None,
     }
@@ -118,10 +118,9 @@ pub fn grid(a: &StrArray, indent: &str) -> String {
 /// `[...]` with strings: a string array if any element is a double-quoted literal or a
 /// string array. Returns `None` to fall back to numeric/character concatenation.
 pub(crate) fn concat(rows: &[Vec<Expr>], vals: &[Vec<Value>]) -> Option<Result<Value>> {
-    let any_dq = rows.iter().flatten().any(|e| matches!(e.strip(), Expr::DStr(_)));
-    let any_arr = vals.iter().flatten().any(|v| matches!(v, Value::Strs(_)));
-    let any_str = vals.iter().flatten().any(|v| matches!(v, Value::Str(_) | Value::Strs(_)));
-    if !(any_str && (any_dq || any_arr)) {
+    // a string (not characters) anywhere makes a string array, as in MATLAB
+    let _ = rows;
+    if !vals.iter().flatten().any(|v| matches!(v, Value::Str(_) | Value::Strs(_))) {
         return None;
     }
     Some((|| {
@@ -168,7 +167,9 @@ pub(crate) fn concat(rows: &[Vec<Expr>], vals: &[Vec<Value>]) -> Option<Result<V
 /// broadcast. Also `==`/`~=` between two strings, which compares whole strings
 /// (`"ab" == "abc"` is false rather than a size error).
 pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
-    let both_text = matches!(a, Value::Str(_)) && matches!(b, Value::Str(_)) && matches!(op, BinOp::Eq | BinOp::Ne);
+    // a string compared with a string or characters compares whole texts; two char rows
+    // compare character by character (the numeric code handles that)
+    let both_text = matches!((a, b), (Value::Str(_), Value::Str(_) | Value::Char(_)) | (Value::Char(_), Value::Str(_))) && matches!(op, BinOp::Eq | BinOp::Ne);
     if !matches!(a, Value::Strs(_)) && !matches!(b, Value::Strs(_)) && !both_text {
         return None;
     }
@@ -219,6 +220,82 @@ impl Interpreter {
             .collect();
         Ok(value(pos.rows, pos.cols, data))
     }
+}
+
+// ---------------------------------------------------------------- char vs string at builtin calls
+
+/// Builtins that see character rows as they are (they report types and shapes, or keep
+/// values unchanged). All other builtins get character rows as strings, so each one
+/// handles text once; see [`text_args`].
+const RAW_CHAR: &[&str] = &[
+    "class", "ischar", "isstring", "iscellstr", "iscell", "isstruct", "isnumeric", "islogical", "isa", "isreal", "isfloat",
+    "size", "numel", "length", "isempty", "ndims", "isrow", "iscolumn", "isvector", "isscalar", "double", "char",
+    "cellfun", "arrayfun", "cell", "num2cell", "cell2mat", "struct", "setfield", "getfield", "deal", "isequal", "struct2cell",
+    "disp", "display", "whos",
+    "containers.Map", "isKey", "keys", "values", "remove", "addRequired", "addOptional", "addParameter", "addParamValue", "parse",
+    "assignin", "evalin", "eval", "feval", "inputParser",
+];
+
+/// Builtins that keep their first argument raw (so `fliplr('abc')` stays characters) but
+/// get text options as strings (`sort(s, 'descend')`).
+const RAW_FIRST: &[&str] = &["fliplr", "flipud", "flip", "circshift", "repmat", "reshape", "sort", "unique"];
+
+/// Builtins that return a string whatever their input (MATLAB's `string`).
+const STRING_OUT: &[&str] = &["string", "strings", "compose"];
+
+/// Builtins whose text result is a character row whatever their input, as in MATLAB.
+const CHAR_OUT: &[&str] = &[
+    "num2str", "mat2str", "int2str", "class", "pwd", "lasterr", "which", "path", "blanks", "func2str", "datestr", "fileread", "tempdir",
+];
+
+/// Builtins that keep the characters of a character row in a new order (`fliplr('abc')`).
+const CHAR_SHAPE: &[&str] = &["fliplr", "flipud", "flip", "circshift", "repmat", "sort", "unique"];
+
+fn char_to_string(v: &Value) -> Option<Value> {
+    match v {
+        Value::Char(s) => Some(Value::Str(s.clone())),
+        Value::Cell(c) if c.data.iter().any(|x| matches!(x, Value::Char(_) | Value::Cell(_))) => {
+            let data = c.data.iter().map(|x| char_to_string(x).unwrap_or_else(|| x.clone())).collect();
+            Some(Value::Cell(Rc::new(crate::containers::CellArray::new(c.rows, c.cols, data))))
+        }
+        _ => None,
+    }
+}
+
+/// Which arguments of a builtin call were character rows.
+#[derive(Clone, Copy)]
+pub(crate) struct CharArgs {
+    any: bool,
+    first: bool,
+    /// a string or string array was given too: text results stay strings (`strrep("ab", 'a', 'x')`)
+    string: bool,
+}
+
+/// Arguments for the builtin `name`: character rows become strings (inside cells too),
+/// unless the builtin wants them raw. Also says which arguments were character rows.
+pub(crate) fn text_args(name: &str, args: Vec<Value>) -> (Vec<Value>, CharArgs) {
+    let had_char = CharArgs { any: args.iter().any(|v| matches!(v, Value::Char(_))), first: matches!(args.first(), Some(Value::Char(_))), string: args.iter().any(|v| matches!(v, Value::Str(_) | Value::Strs(_))) };
+    if RAW_CHAR.contains(&name) || !args.iter().any(|v| matches!(v, Value::Char(_) | Value::Cell(_))) {
+        return (args, had_char);
+    }
+    let keep = RAW_FIRST.contains(&name) as usize;
+    (args.into_iter().enumerate().map(|(k, v)| if k < keep { v } else { char_to_string(&v).unwrap_or(v) }).collect(), had_char)
+}
+
+/// The result of the builtin `name` as MATLAB types it: text from character input comes
+/// back as characters (`upper('ab')` is char), as do the always-char builtins.
+pub(crate) fn char_result(name: &str, mut out: Vec<Value>, had_char: CharArgs) -> Vec<Value> {
+    if let Some(first) = out.first_mut() {
+        let as_char = CHAR_OUT.contains(&name) || (had_char.any && !had_char.string && !STRING_OUT.contains(&name));
+        match first {
+            Value::Str(s) if as_char => *first = Value::Char(std::mem::take(s)),
+            Value::Num(m) if had_char.first && CHAR_SHAPE.contains(&name) && (m.rows == 1 || m.is_empty()) => {
+                *first = Value::Char(m.data.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect())
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- builtins
@@ -283,6 +360,28 @@ pub fn register(it: &mut Interpreter) {
             _ => (get(0)?, get(1)?),
         };
         Ok(vec![value(r, c, vec![String::new(); r * c])])
+    });
+    it.register("ischar", "ischar(x) — true for a character row such as 'abc' (\"abc\" is a string)", |_, a, _| {
+        Ok(vec![Value::boolean(matches!(arg(&a, 0)?, Value::Char(_)))])
+    });
+    it.register("char", "char(x) — characters: char(\"abc\") is 'abc', char([72 105]) is 'Hi'", |_, a, _| {
+        let v = arg(&a, 0)?;
+        let text = match v {
+            Value::Str(s) | Value::Char(s) => s.clone(),
+            Value::Cell(c) if c.numel() == 1 => c.data[0].text().map(str::to_string).ok_or_else(|| Error::msg("char of a cell needs text in it"))?,
+            Value::Strs(_) | Value::Cell(_) => {
+                return Err(Error::msg("char of several strings would make a character matrix, which is not supported yet")
+                    .hint("keep them as a string array, or use a cell array of character rows"))
+            }
+            other => {
+                let m = other.to_matrix()?;
+                if m.rows > 1 {
+                    return Err(Error::msg("char of a matrix with several rows is not supported yet"));
+                }
+                m.data.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect()
+            }
+        };
+        Ok(vec![Value::Char(text)])
     });
     it.register("isstring", "isstring(x) — true for strings and string arrays", |_, a, _| {
         Ok(vec![Value::boolean(matches!(arg(&a, 0)?, Value::Str(_) | Value::Strs(_)))])

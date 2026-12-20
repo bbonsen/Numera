@@ -21,8 +21,8 @@ fn literals_index_and_assign() {
     // a 2×2 string array, and its transpose
     let out = run("m = [\"a\" \"b\"; \"c\" \"d\"]; t = m'; disp(t(1, 2))");
     assert_eq!(out, "c\n");
-    // single-quoted pieces still concatenate as characters
-    assert_eq!(run("w = ['ab' 'cd']; disp(w); disp(class(w))"), "abcd\nstring\n");
+    // single-quoted pieces concatenate as characters
+    assert_eq!(run("w = ['ab' 'cd']; disp(w); disp(class(w))"), "abcd\nchar\n");
     // a double-quoted literal next to a number makes a string array, like MATLAB
     assert_eq!(run("x = [\"n = \" 3]; disp(size(x)); disp(x(2))"), "   1   2\n3\n");
     assert!(run("s = [\"x\" \"yy\"]").contains("1×2 string array"));

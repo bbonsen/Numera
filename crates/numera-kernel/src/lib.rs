@@ -76,7 +76,7 @@ fn str_arg<'a>(args: &'a Json, key: &str) -> Result<&'a str, String> {
 /// Short human-readable preview of a value for the variables panel.
 pub fn preview(v: &Value) -> String {
     match v {
-        Value::Str(s) => {
+        Value::Str(s) | Value::Char(s) => {
             let s: String = s.chars().take(40).collect();
             format!("\"{s}\"")
         }

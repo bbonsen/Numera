@@ -284,7 +284,9 @@ impl Interpreter {
                     Value::Num(m) | Value::Bool(m) => (0..m.cols)
                         .map(|c| Value::Num(Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect())))
                         .collect(),
-                    Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
+                    Value::Char(s) => s.chars().map(|c| Value::Char(c.to_string())).collect(),
+                    // a string scalar is one element
+                    Value::Str(_) => vec![r.clone()],
                     Value::Strs(a) => (0..a.cols)
                         .map(|c| crate::strings::value(a.rows, 1, (0..a.rows).map(|r| a.get(r, c).to_string()).collect()))
                         .collect(),
@@ -380,7 +382,8 @@ impl Interpreter {
             Expr::At(col, inner) => return self.eval_multi(inner, nargout).map_err(|err| err.at_col(*col)),
             Expr::Num(v) => Value::scalar(*v),
             Expr::Imag(v) => crate::complex::complex_val(Matrix::scalar(0.0), Matrix::scalar(*v)),
-            Expr::Str(s) | Expr::DStr(s) => Value::Str(s.clone()),
+            Expr::Str(s) => Value::Char(s.clone()),
+            Expr::DStr(s) => Value::Str(s.clone()),
             Expr::Ident(n) => {
                 if let Some(v) = self.get_var(n) {
                     v.clone()
@@ -531,7 +534,7 @@ impl Interpreter {
     /// The field name in `s.(expr)`.
     fn field_name(&mut self, e: &Expr) -> Result<String> {
         match self.eval_expr(e)? {
-            Value::Str(s) => Ok(s),
+            Value::Str(s) | Value::Char(s) => Ok(s),
             v => Err(Error::msg(format!("A dynamic field name must be a string, got a {}", v.type_name()))),
         }
     }
@@ -584,8 +587,10 @@ fn concat_numeric(evaluated: Vec<Vec<Value>>) -> Result<Value> {
     let mut row_vals: Vec<Value> = Vec::new();
     {
         for vals in evaluated {
-            if !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Str(_))) {
-                row_vals.push(Value::Str(vals.iter().map(|v| v.as_str().unwrap()).collect()));
+            if vals.iter().any(|v| matches!(v, Value::Char(_))) {
+                // characters, with numbers taken as character codes: ['a' 66] is 'aB'
+                let mats: Vec<Matrix> = vals.iter().map(|v| v.to_matrix()).collect::<Result<Vec<_>>>()?.into_iter().filter(|m| !m.is_empty()).collect();
+                row_vals.push(Value::Char(codes_to_text(&hcat(&mats)?)));
                 continue;
             }
             let all_bool = vals.iter().all(|v| matches!(v, Value::Bool(_)));
@@ -597,8 +602,9 @@ fn concat_numeric(evaluated: Vec<Vec<Value>>) -> Result<Value> {
         if row_vals.len() == 1 {
             return Ok(row_vals.pop().unwrap());
         }
-        if row_vals.iter().any(|v| matches!(v, Value::Str(_))) && row_vals.iter().all(|v| matches!(v, Value::Str(_))) {
-            return Err(Error::msg("Vertical concatenation of strings is not supported yet").hint("use separate variables or a single string with \"\\n\""));
+        if row_vals.iter().any(|v| matches!(v, Value::Char(_))) {
+            return Err(Error::msg("Character matrices with several rows are not supported yet")
+                .hint("use a string array [\"ab\"; \"cd\"] or a cell array {'ab'; 'cd'}"));
         }
         let mats: Vec<Matrix> =
             row_vals.iter().map(|v| v.to_matrix()).collect::<Result<Vec<_>>>()?.into_iter().filter(|m| !m.is_empty()).collect();
@@ -624,6 +630,7 @@ impl Interpreter {
         if let Some(path) = self.find_file(name) {
             return self.call_file(&path, args, nargout);
         }
+        let (args, had_char) = crate::strings::text_args(name, args);
         if let Some(r) = crate::symbolic::overload(self, name, &args, nargout) {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
@@ -631,14 +638,15 @@ impl Interpreter {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
         if let Some(b) = self.builtins.get(name).cloned() {
-            return (b.f)(self, args, nargout).map_err(|e| {
+            let out = (b.f)(self, args, nargout).map_err(|e| {
                 // errors raised on purpose by the program keep their own message
                 if matches!(name, "error" | "rethrow") {
                     // no caret under a deliberate `error(…)` call
                     return Error { col: e.col.or(Some(0)), ..e };
                 }
                 if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } }
-            });
+            })?;
+            return Ok(crate::strings::char_result(name, out, had_char));
         }
         let mut err = Error::msg(format!("`{name}` is not defined"));
         if let Some(s) = self.suggest(name) {
@@ -845,8 +853,13 @@ impl Interpreter {
             let elems = p.data.iter().map(|&k| st.elems[k as usize - 1].clone()).collect();
             return Ok(struct_val(StructArray { rows: p.rows, cols: p.cols, fields: st.fields.clone(), elems }));
         }
+        if let Value::Str(s) = v {
+            // a string scalar indexes like a 1×1 string array: "abc"(1) is "abc"
+            return self.index_strings(&crate::strings::StrArray { rows: 1, cols: 1, data: vec![s.clone()] }, args);
+        }
         let (m, is_str, is_bool) = match v {
-            Value::Str(_) => (v.to_matrix()?, true, false),
+            Value::Char(_) => (v.to_matrix()?, true, false),
+            Value::Str(_) => unreachable!(),
             Value::Bool(m) => (m.clone(), false, true),
             Value::Num(m) => (m.clone(), false, false),
             Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) => unreachable!(),
@@ -927,7 +940,7 @@ impl Interpreter {
             _ => return Err(Error::msg("Only 1-D and 2-D indexing is supported")),
         };
         Ok(if is_str {
-            Value::Str(out.data.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect())
+            Value::Char(codes_to_text(&out))
         } else if is_bool {
             Value::Bool(out)
         } else {
@@ -956,7 +969,7 @@ impl Interpreter {
                 let v = self.eval_expr(e);
                 self.end_ctx.pop();
                 Some(match v? {
-                    Value::Str(s) => t.col_list(&s)?,
+                    Value::Str(s) | Value::Char(s) => t.col_list(&s)?,
                     Value::Strs(a) => a.data.iter().map(|n| t.col_index(n)).collect::<Result<Vec<_>>>()?,
                     v => {
                         let m = v.to_matrix()?;
@@ -1110,7 +1123,7 @@ impl Interpreter {
         }
         match (&cur, &rhs) {
             (Some(Value::Strs(a)), _) => return self.assign_strings(Some(a), args, &rhs),
-            (None, Value::Strs(_)) | (Some(Value::Str(_)), Value::Strs(_)) => {
+            (None, Value::Strs(_)) | (Some(Value::Str(_)), Value::Strs(_) | Value::Str(_)) => {
                 // new variable, or a string growing into a string array: `s(2) = "b"`
                 let old = match &cur {
                     Some(Value::Str(s)) => Some(crate::strings::StrArray { rows: 1, cols: 1, data: vec![s.clone()] }),
@@ -1207,7 +1220,8 @@ impl Interpreter {
             let idx = self.assign_index(Some(Value::Num(crate::symbolic::index_matrix(r, c))), args, Value::Num(placeholders))?.to_matrix()?;
             return Ok(crate::symbolic::rebuild(old.as_ref(), &new, &idx));
         }
-        let was_str = matches!(cur, Some(Value::Str(_)));
+        // assigning into characters keeps characters: s(1) = 'X', s(2) = 66
+        let was_str = matches!(cur, Some(Value::Char(_))) || (cur.is_none() && matches!(rhs, Value::Char(_)));
         let mut m = match &cur {
             Some(v) => v.to_matrix()?,
             None => Matrix::empty(),
@@ -1310,8 +1324,8 @@ impl Interpreter {
             }
             _ => return Err(Error::msg("Only 1-D and 2-D indexed assignment is supported")),
         }
-        Ok(if was_str && matches!(rhs, Value::Str(_)) {
-            Value::Str(m.data.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect())
+        Ok(if was_str {
+            Value::Char(codes_to_text(&m))
         } else {
             Value::Num(m)
         })
@@ -1322,8 +1336,8 @@ impl Interpreter {
 fn case_matches(v: &Value, c: &Value) -> bool {
     match (v, c) {
         (_, Value::Cell(cs)) => cs.data.iter().any(|x| case_matches(v, x)),
-        (Value::Str(a), Value::Str(b)) => a == b,
-        (Value::Str(_), _) | (_, Value::Str(_)) => false,
+        (Value::Str(a) | Value::Char(a), Value::Str(b) | Value::Char(b)) => a == b,
+        (Value::Str(_) | Value::Char(_), _) | (_, Value::Str(_) | Value::Char(_)) => false,
         _ => match (v.to_matrix(), c.to_matrix()) {
             (Ok(a), Ok(b)) => !b.is_empty() && a.is_scalar() && b.data.contains(&a.data[0]) && b.is_scalar(),
             _ => false,
@@ -1334,9 +1348,9 @@ fn case_matches(v: &Value, c: &Value) -> bool {
 /// The `err` value bound by `catch err`: a struct with `message`, `identifier` and `stack`.
 pub(crate) fn error_struct(e: &Error) -> Value {
     struct_val(StructArray::scalar(vec![
-        ("message".into(), Value::Str(e.message.clone())),
-        ("identifier".into(), Value::Str(e.info.identifier.clone().unwrap_or_default())),
-        ("stack".into(), cell_val(CellArray::column(e.info.stack.iter().map(|f| Value::Str(f.clone())).collect()))),
+        ("message".into(), Value::Char(e.message.clone())),
+        ("identifier".into(), Value::Char(e.info.identifier.clone().unwrap_or_default())),
+        ("stack".into(), cell_val(CellArray::column(e.info.stack.iter().map(|f| Value::Char(f.clone())).collect()))),
     ]))
 }
 
@@ -1412,7 +1426,8 @@ pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
     if let Some(r) = crate::symbolic::binary(op, a, b) {
         return r;
     }
-    if let (BinOp::Add, Value::Str(x), Value::Str(y)) = (op, a, b) {
+    // "a" + "b" joins strings ('a' + 'b' adds character codes, as in MATLAB)
+    if let (BinOp::Add, Value::Str(x), Value::Str(y) | Value::Char(y)) | (BinOp::Add, Value::Char(x), Value::Str(y)) = (op, a, b) {
         return Ok(Value::Str(format!("{x}{y}")));
     }
     if matches!(a, Value::Complex(_)) || matches!(b, Value::Complex(_)) {
@@ -1542,4 +1557,9 @@ fn bind_params(frame: &mut HashMap<String, Value>, params: &[String], mut args: 
         frame.insert("varargin".to_string(), Value::Cell(Rc::new(c)));
     }
     Ok(())
+}
+
+/// Character codes back to text (indexing and assigning into a char row).
+fn codes_to_text(m: &Matrix) -> String {
+    m.data.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect()
 }
