@@ -115,7 +115,7 @@ impl Column {
         match self {
             Column::Num(v) => fmt_short(v[r]),
             Column::Str(v) => v[r].clone(),
-            Column::Time(k, v) => crate::time::texts(&crate::time::TimeArray { kind: *k, secs: crate::Matrix::scalar(v[r]) }).remove(0),
+            Column::Time(k, v) => crate::time::texts(&crate::time::TimeArray::new(*k, crate::Matrix::scalar(v[r]))).remove(0),
         }
     }
     fn key(&self, r: usize) -> Key {
@@ -493,7 +493,7 @@ impl Table {
                     let missing = v.len() - ok.len();
                     let min = ok.iter().copied().fold(f64::NAN, f64::min);
                     let max = ok.iter().copied().fold(f64::NAN, f64::max);
-                    let tx = crate::time::texts(&crate::time::TimeArray { kind: *k, secs: crate::Matrix::row_vec(vec![min, max]) });
+                    let tx = crate::time::texts(&crate::time::TimeArray::new(*k, crate::Matrix::row_vec(vec![min, max])));
                     let _ = write!(s, "  {n:<w$}  {:<8} min {}  max {}", k.name(), tx[0], tx[1]);
                     if missing > 0 {
                         let _ = write!(s, "  missing {missing}");

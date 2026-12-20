@@ -515,7 +515,8 @@ fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
                 }
             }
             Value::Str(_) => break,
-            Value::Time(t) => pending.push((t.secs.clone(), Some(t.kind))),
+            // zoned datetimes are drawn at their clock times
+            Value::Time(t) => pending.push((t.local(), Some(t.kind))),
             v => pending.push((v.to_matrix()?, None)),
         }
         i += 1;

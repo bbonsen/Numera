@@ -200,7 +200,7 @@ pub fn write(t: &Table, delim: char) -> String {
         .iter()
         .map(|c| match c {
             Column::Time(k, v) => Some(
-                crate::time::texts(&crate::time::TimeArray { kind: *k, secs: crate::Matrix::col_vec(v.clone()) })
+                crate::time::texts(&crate::time::TimeArray::new(*k, crate::Matrix::col_vec(v.clone())))
                     .into_iter()
                     .map(|s| if s == "NaT" || s == "NaN" { String::new() } else { s })
                     .collect(),

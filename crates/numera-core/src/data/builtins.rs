@@ -45,8 +45,9 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
         Value::Str(s) if t.ncols() > 0 && !s.contains(',') => Column::Str(vec![s.clone(); t.nrows()]),
         Value::Str(s) => Column::Str(split_list(s)),
         Value::Strs(a) => Column::Str(a.data.clone()),
-        Value::Time(tm) if tm.secs.is_scalar() && t.ncols() > 0 => Column::Time(tm.kind, vec![tm.secs.data[0]; t.nrows()]),
-        Value::Time(tm) if tm.secs.is_vector() || tm.secs.is_empty() => Column::Time(tm.kind, tm.secs.data.clone()),
+        // table columns hold clock times: a zoned datetime keeps its local time
+        Value::Time(tm) if tm.secs.is_scalar() && t.ncols() > 0 => Column::Time(tm.kind, vec![tm.local().data[0]; t.nrows()]),
+        Value::Time(tm) if tm.secs.is_vector() || tm.secs.is_empty() => Column::Time(tm.kind, tm.local().data),
         Value::Time(tm) => return Err(Error::msg(format!("a column must be a vector, got a {}×{} {} array", tm.secs.rows, tm.secs.cols, tm.kind.name()))),
         _ => {
             let m = v.to_matrix()?;
@@ -74,7 +75,7 @@ fn to_column(v: &Value) -> Result<Column> {
         Value::Str(s) => Ok(Column::Str(split_list(s))),
         Value::Strs(a) if a.rows == 1 || a.cols == 1 => Ok(Column::Str(a.data.clone())),
         Value::Strs(a) => Err(Error::msg(format!("a column must be a vector, got a {}×{} string array", a.rows, a.cols))),
-        Value::Time(t) if t.secs.is_vector() || t.secs.is_empty() => Ok(Column::Time(t.kind, t.secs.data.clone())),
+        Value::Time(t) if t.secs.is_vector() || t.secs.is_empty() => Ok(Column::Time(t.kind, t.local().data)),
         Value::Time(t) => Err(Error::msg(format!("a column must be a vector, got a {}×{} {} array", t.secs.rows, t.secs.cols, t.kind.name()))),
         _ => {
             let m = v.to_matrix()?;
