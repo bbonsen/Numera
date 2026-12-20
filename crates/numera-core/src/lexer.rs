@@ -161,7 +161,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
         }
         // Strings: "..." always; '...' unless it is a transpose
         let prev_ws = i > 0 && matches!(chars[i - 1], ' ' | '\t');
-        let is_transpose = c == '\'' && ends_value(toks.last()) && !(prev_ws && in_matrix(&brackets));
+        // after a keyword such as `case` or `switch`, a quote starts text, not a transpose
+        let after_keyword = matches!(toks.last().map(|t| &t.tok), Some(Tok::Ident(k)) if matches!(k.as_str(), "case" | "switch" | "if" | "elseif" | "while" | "until" | "return"));
+        let is_transpose = c == '\'' && ends_value(toks.last()) && !after_keyword && !(prev_ws && in_matrix(&brackets));
         if c == '"' || (c == '\'' && !is_transpose) {
             let q = c;
             i += 1;

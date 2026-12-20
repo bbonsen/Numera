@@ -46,12 +46,25 @@ fn dims(a: &[Value]) -> Result<(usize, usize)> {
     }
 }
 
-/// Apply `f` to each column (or to the whole vector), producing a row vector.
+/// Apply `f` to each column (or to the whole vector, or `[]`), producing a row vector.
 fn reduce(m: &Matrix, f: impl Fn(&[f64]) -> f64) -> Matrix {
-    if m.rows == 1 || m.cols == 1 {
+    if m.rows == 1 || m.cols == 1 || (m.rows == 0 && m.cols == 0) {
         return Matrix::scalar(f(&m.data));
     }
     Matrix::row_vec((0..m.cols).map(|c| f(&m.data[c * m.rows..(c + 1) * m.rows])).collect())
+}
+
+/// `f(A)` or `f(A, dim)`: reduce along dimension 1 (columns) or 2 (rows).
+fn reduce_dim(a: &[Value], f: impl Fn(&[f64]) -> f64) -> Result<Matrix> {
+    let m = mat(a, 0)?;
+    match a.get(1) {
+        None => Ok(reduce(&m, f)),
+        Some(_) => match scal(a, 1)? {
+            1.0 => Ok(Matrix::row_vec((0..m.cols).map(|c| f(&m.data[c * m.rows..(c + 1) * m.rows])).collect())),
+            2.0 => Ok(Matrix::col_vec((0..m.rows).map(|r| f(&(0..m.cols).map(|c| m.get(r, c)).collect::<Vec<_>>())).collect())),
+            d => Err(Error::msg(format!("dimension must be 1 or 2, got {}", fmt_num(d)))),
+        },
+    }
 }
 
 fn next_u64(it: &mut Interpreter) -> u64 {
@@ -232,10 +245,10 @@ pub fn register_all(it: &mut Interpreter) {
     });
 
     // ---- reductions ----
-    it.register("sum", "sum(A) — sum of a vector, or of each column", |_, a, _| num(reduce(&mat(&a, 0)?, |v| v.iter().sum())));
-    it.register("prod", "prod(A) — product of a vector, or of each column", |_, a, _| num(reduce(&mat(&a, 0)?, |v| v.iter().product())));
-    it.register("mean", "mean(A) — average of a vector, or of each column", |_, a, _| {
-        num(reduce(&mat(&a, 0)?, |v| v.iter().sum::<f64>() / v.len() as f64))
+    it.register("sum", "sum(A) — sum of a vector, or of each column; sum(A, 2) — of each row", |_, a, _| num(reduce_dim(&a, |v| v.iter().sum())?));
+    it.register("prod", "prod(A) — product of a vector, or of each column; prod(A, 2) — of each row", |_, a, _| num(reduce_dim(&a, |v| v.iter().product())?));
+    it.register("mean", "mean(A) — average of a vector, or of each column; mean(A, 2) — of each row", |_, a, _| {
+        num(reduce_dim(&a, |v| v.iter().sum::<f64>() / v.len() as f64)?)
     });
     it.register("std", "std(A) — sample standard deviation (n−1)", |_, a, _| {
         num(reduce(&mat(&a, 0)?, |v| {
@@ -251,19 +264,22 @@ pub fn register_all(it: &mut Interpreter) {
             v.iter().map(|x| (x - mu).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)
         }))
     });
-    it.register("median", "median(A) — median of a vector, or of each column", |_, a, _| {
-        num(reduce(&mat(&a, 0)?, |v| {
+    it.register("median", "median(A) — median of a vector, or of each column; median(A, 2) — of each row", |_, a, _| {
+        num(reduce_dim(&a, |v| {
             let mut s = v.to_vec();
             s.sort_by(|a, b| a.total_cmp(b));
             let n = s.len();
             if n == 0 { f64::NAN } else if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
-        }))
+        })?)
     });
-    it.register("any", "any(A) — true if any element is non-zero", |_, a, _| {
-        one(Value::Bool(reduce(&mat(&a, 0)?, |v| v.iter().any(|&x| x != 0.0) as u8 as f64)))
+    it.register("any", "any(A) — true if any element is non-zero (per column for a matrix; any(A, 2) per row)", |_, a, _| {
+        one(Value::Bool(reduce_dim(&a, |v| v.iter().any(|&x| x != 0.0) as u8 as f64)?))
     });
-    it.register("all", "all(A) — true if all elements are non-zero", |_, a, _| {
-        one(Value::Bool(reduce(&mat(&a, 0)?, |v| v.iter().all(|&x| x != 0.0) as u8 as f64)))
+    it.register("all", "all(A) — true if all elements are non-zero (per column for a matrix; all(A, 2) per row)", |_, a, _| {
+        one(Value::Bool(reduce_dim(&a, |v| v.iter().all(|&x| x != 0.0) as u8 as f64)?))
+    });
+    it.register("xor", "xor(a, b) — true where exactly one of a and b is non-zero", |_, a, _| {
+        one(Value::Bool(mat(&a, 0)?.zip(&mat(&a, 1)?, "xor", |p, q| ((p != 0.0) != (q != 0.0)) as u8 as f64)?))
     });
     it.register("cumsum", "cumsum(v) — cumulative sum", |_, a, _| {
         let m = mat(&a, 0)?;
@@ -623,9 +639,18 @@ pub fn register_all(it: &mut Interpreter) {
         let rows: Vec<String> = (0..m.rows).map(|r| (0..m.cols).map(|c| fmt_num(m.get(r, c))).collect::<Vec<_>>().join(" ")).collect();
         one(Value::Str(if m.is_scalar() { rows[0].clone() } else { format!("[{}]", rows.join(";")) }))
     });
-    it.register("str2num", "str2num(s) — parse a number", |_, a, _| {
+    it.register("str2num", "str2num(s) — the number or matrix written in s, e.g. str2num(\"[1 2 3]\")", |it, a, _| {
         let s = arg(&a, 0)?.as_str()?;
-        one(Value::scalar(s.trim().parse().map_err(|_| Error::msg(format!("`{s}` is not a number")))?))
+        if let Ok(x) = s.trim().parse::<f64>() {
+            return one(Value::scalar(x));
+        }
+        // like MATLAB, evaluate the text as an expression (a number or matrix literal)
+        let bad = || Error::msg(format!("`{s}` is not a number or matrix"));
+        let stmts = crate::parser::parse(&format!("[{s}]")).map_err(|_| bad())?;
+        match stmts.as_slice() {
+            [crate::ast::Stmt { kind: crate::ast::StmtKind::Expr(e), .. }] => one(it.eval_expr(e).map_err(|_| bad())?),
+            _ => Err(bad()),
+        }
     });
     it.register("strcmp", "strcmp(a, b) — true if the strings are equal; with a cell array of strings, one answer per element", |_, a, _| {
         let eq = |x: &Value, y: &Value| matches!((x, y), (Value::Str(x), Value::Str(y)) if x == y);
