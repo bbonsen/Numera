@@ -22,8 +22,8 @@ and an MCP server for AI agents.**
 | Symbolic math | Own CAS in pure Rust (`numera-sym`): `syms x y`, exact rationals, automatic simplification; `diff`, `int` (rational functions, parts, substitution), `taylor`, `simplify`, `expand`, `factor` (over ℚ), `collect`, `coeffs`, `subs`, `solve` (exact up to degree 4, numeric beyond, linear systems), `jacobian`/`hessian`/`det`/`inv` on symbolic matrices, `matlabFunction`, `double`, `latex(f)`/`show(f)`, `tf(f)` and `sym(G)`. See `examples/symbolic.nmd` |
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
 | Export | Notebooks to **PDF** (typeset with Typst, built in: no TeX needed) and **ODT** for LibreOffice/Word with editable formulas, from `numera notebook export` or the app's **Export…** button |
-| Simulation | Block diagrams in JSON with nested subsystems: sources, gain, sum, product, abs, sign, saturation, switch, relay, integrator (with reset), transfer function, state space, PID, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors |
-| Block editor | Graphical editor for `.nmodel.json` in the app: palette, drag-and-drop, wiring, parameters, subsystems, undo, pan/zoom, Simulate (plots) and Generate C |
+| Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors |
+| Block editor | Graphical editor for `.nmodel.json` in the app: palette, drag-and-drop, wiring, parameters, subsystems, undo, pan/zoom, Simulate (plots that update while it runs, with Stop) and Generate C |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
 | Desktop app | Tauri app with notebook, console, variables, file browser, settings and a help window with guides and a function reference; same UI in the browser via `numera web` |
@@ -137,8 +137,9 @@ On a microcontroller: call `motor_speed_init()` once, then from a timer interrup
 From the language: `[t, y, names] = simulate("motor_speed.nmodel.json")`.
 
 More examples: `digital_control.nmodel.json` (a sampled PI controller in a subsystem, with
-code generation) and `bouncing_ball.nmodel.json` (adaptive solver, an integrator reset by a
-zero-crossing event).
+code generation), `bouncing_ball.nmodel.json` (adaptive solver, an integrator reset by a
+zero-crossing event) and `cruise_control.nmodel.json` (a 2-D engine map, rate limiter and a
+muxed scope).
 
 In the desktop app (or `numera web`), **Open…** a `.nmodel.json` file or press **New model** to
 edit it graphically: drag blocks from the palette, drag from an output port to an input port
@@ -166,7 +167,26 @@ A model file looks like this (`pos` is only used by the editor):
 
 Subsystems are blocks of `"type": "subsystem"` with their own `blocks` and `connections`; their
 `inport`/`outport` blocks are the subsystem's ports, in order. Connect to `"ctrl:2"` (input 2)
-and from `"ctrl:2"` (output 2).
+and from `"ctrl:2"` (output 2); the same holds for demux outputs.
+
+Signals can be vectors: a constant `"value": [1, 2, 3]`, an integrator with a vector `x0`, a
+mux, or a state space block with several inputs or outputs. Element-wise blocks (gain, sum,
+saturation, lookup, …) work on every element and broadcast scalars; `"k": [1, 2, 3]` is an
+element-wise gain. Sum and MinMax with one input reduce a vector to a scalar.
+
+| Block | Parameters |
+|---|---|
+| `pulse` | `amplitude`, `period`, `duty` (0..1), `delay` |
+| `lookup1d` | `breakpoints`, `table`, `interp` (`linear`, `nearest`, `previous`), `extrap` (`clip`, `linear`) |
+| `lookup2d` | `row_breakpoints` (input 1), `col_breakpoints` (input 2), `table` (rows), `interp`, `extrap` |
+| `dead_zone` | `start`, `end` |
+| `rate_limiter` | `rising`, `falling` (per second), optional `x0`, `ts` (discrete, default `dt`) |
+| `backlash` | `width`, `x0` |
+| `quantizer` | `interval` |
+| `min_max` | `function` (`min`, `max`), `inputs` |
+| `relational` | `op` (`<`, `<=`, `>`, `>=`, `==`, `!=`) |
+| `logic` | `op` (`and`, `or`, `xor`, `not`, `nand`, `nor`), `inputs` |
+| `mux` / `demux` | `inputs` / `outputs` |
 
 ### Use from Claude or other agents (MCP)
 
@@ -186,7 +206,7 @@ crates/numera-kernel JSON command API shared by the desktop app and browser mode
 crates/numera-cli    the `numera` binary (REPL, scripts, notebooks, sim, codegen, web, mcp)
 crates/numera-app    the desktop app (Tauri)
 ui/                  the app's interface (plain HTML/CSS/JS, no build step)
-examples/            intro.nm, paper.nmd, motor_speed / digital_control / bouncing_ball .nmodel.json
+examples/            intro.nm, paper.nmd, motor_speed / digital_control / bouncing_ball / cruise_control .nmodel.json
 ```
 
 ```bash

@@ -9,9 +9,29 @@ use numera_core::Interpreter;
 use pulldown_cmark::{html, Event, Options, Parser};
 use serde_json::{json, Value as Json};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub struct Kernel {
     interp: Interpreter,
+    /// Simulations running in the background for live scopes, by job id.
+    sim_jobs: std::collections::HashMap<u64, Arc<SimJob>>,
+    next_job: u64,
+}
+
+/// A simulation running on its own thread; `simulate_model_poll` reads its progress.
+struct SimJob {
+    model: numera_sim::Model,
+    state: Mutex<SimJobState>,
+    stop: AtomicBool,
+}
+
+#[derive(Default)]
+struct SimJobState {
+    /// The results so far, refreshed a few times per second.
+    snapshot: Option<numera_sim::SimResult>,
+    /// The final result or error.
+    done: Option<Result<numera_sim::SimResult, String>>,
 }
 
 impl Default for Kernel {
@@ -248,6 +268,23 @@ document.addEventListener("DOMContentLoaded", () => {{
 
 // ---------------------------------------------------------------- block diagrams
 
+/// A finished simulation for the editor: data, statistics and one plot per scope (the
+/// outports share one).
+fn result_json(c: &numera_sim::Compiled, r: &numera_sim::SimResult) -> Json {
+    let figures: Vec<String> = numera_sim::scope_figures(c, r, None, 0).iter().map(|f| f.to_svg()).collect();
+    json!({
+        "t": r.t,
+        "signals": r.signals,
+        "groups": r.groups,
+        "events": r.events,
+        "stats": { "steps": r.stats.steps, "rejected": r.stats.rejected, "rhs_evals": r.stats.rhs_evals, "jacobians": r.stats.jacobians, "dense_rejected": r.stats.dense_rejected },
+        "figures": figures,
+    })
+}
+
+/// Points per trace in the live plots of a running simulation.
+const LIVE_POINTS: usize = 1500;
+
 fn model_arg(args: &Json) -> Result<numera_sim::Model, String> {
     let m = args.get("model").ok_or("missing `model`")?;
     serde_json::from_value(m.clone()).map_err(|e| format!("invalid model: {e}"))
@@ -286,28 +323,7 @@ fn model_command(cmd: &str, args: &Json) -> Result<Json, String> {
             let model = model_arg(args)?;
             let c = numera_sim::Compiled::new(&model)?;
             let r = numera_sim::simulate(&model)?;
-            // one plot per scope; the outports share one
-            let mut figures = Vec::new();
-            let mut outports = numera_sim::SimResult { signals: Default::default(), ..r.clone() };
-            for b in &c.model.blocks {
-                let Some(sig) = r.signals.get(&b.id) else { continue };
-                if matches!(b.kind, numera_sim::BlockKind::Outport) {
-                    outports.signals.insert(b.id.clone(), sig.clone());
-                } else {
-                    let one = numera_sim::SimResult { signals: [(b.id.clone(), sig.clone())].into(), ..r.clone() };
-                    figures.push(numera_sim::result_figure(&b.id, &one).to_svg());
-                }
-            }
-            if !outports.signals.is_empty() {
-                figures.push(numera_sim::result_figure("outports", &outports).to_svg());
-            }
-            Ok(json!({
-                "t": r.t,
-                "signals": r.signals,
-                "events": r.events,
-                "stats": { "steps": r.stats.steps, "rejected": r.stats.rejected, "rhs_evals": r.stats.rhs_evals, "jacobians": r.stats.jacobians, "dense_rejected": r.stats.dense_rejected },
-                "figures": figures,
-            }))
+            Ok(result_json(&c, &r))
         }
         "codegen_model" => {
             let code = numera_sim::generate_c(&model_arg(args)?)?;
@@ -326,7 +342,7 @@ fn model_command(cmd: &str, args: &Json) -> Result<Json, String> {
 
 impl Kernel {
     pub fn new() -> Self {
-        Kernel { interp: new_interp() }
+        Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0 }
     }
 
     pub fn variables(&self) -> Json {
@@ -406,6 +422,64 @@ impl Kernel {
                 Ok(json!({ "path": path, "format": format }))
             }
             "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" => model_command(cmd, args),
+            // live scopes: start a simulation in the background, then poll it
+            "simulate_model_start" => {
+                let model = model_arg(args)?;
+                numera_sim::Compiled::new(&model)?; // report model errors right away
+                self.next_job += 1;
+                let id = self.next_job;
+                let job = Arc::new(SimJob { model, state: Mutex::default(), stop: AtomicBool::new(false) });
+                self.sim_jobs.insert(id, job.clone());
+                std::thread::Builder::new()
+                    .name("numera-sim".into())
+                    .spawn(move || {
+                        let mut last = std::time::Instant::now();
+                        let mut observe = |r: &numera_sim::SimResult| {
+                            if last.elapsed() >= std::time::Duration::from_millis(100) {
+                                last = std::time::Instant::now();
+                                if let Ok(mut st) = job.state.lock() {
+                                    st.snapshot = Some(r.clone());
+                                }
+                            }
+                            !job.stop.load(Ordering::Relaxed)
+                        };
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| numera_sim::simulate_observed(&job.model, &mut observe)))
+                            .unwrap_or_else(|_| Err("internal error in the simulator (please report this)".into()));
+                        if let Ok(mut st) = job.state.lock() {
+                            st.done = Some(r);
+                            st.snapshot = None;
+                        }
+                    })
+                    .map_err(|e| format!("cannot start the simulation: {e}"))?;
+                Ok(json!({ "job": id }))
+            }
+            "simulate_model_poll" => {
+                let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;
+                let job = self.sim_jobs.get(&id).cloned().ok_or("no such simulation")?;
+                let c = numera_sim::Compiled::new(&job.model)?;
+                let (snapshot, done) = {
+                    let mut st = job.state.lock().map_err(|e| e.to_string())?;
+                    (st.snapshot.clone(), st.done.take())
+                };
+                if let Some(r) = done {
+                    self.sim_jobs.remove(&id);
+                    let mut out = result_json(&c, &r?);
+                    out["done"] = json!(true);
+                    return Ok(out);
+                }
+                let t_end = job.model.t_end;
+                let Some(r) = snapshot else { return Ok(json!({ "done": false, "time": 0.0, "t_end": t_end, "figures": [] })) };
+                let figures: Vec<String> =
+                    numera_sim::scope_figures(&c, &r, Some((0.0, t_end)), LIVE_POINTS).iter().map(|f| f.to_svg()).collect();
+                Ok(json!({ "done": false, "time": r.t.last().copied().unwrap_or(0.0), "t_end": t_end, "points": r.t.len(), "figures": figures }))
+            }
+            "simulate_model_stop" => {
+                let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;
+                if let Some(job) = self.sim_jobs.get(&id) {
+                    job.stop.store(true, Ordering::Relaxed);
+                }
+                Ok(json!({}))
+            }
             other => Err(format!("unknown command `{other}`")),
         }
     }
@@ -503,6 +577,70 @@ mod tests {
         let mut bad = model.clone();
         bad["connections"] = json!([]);
         assert!(k.handle("simulate_model", &json!({ "model": bad })).unwrap_err().contains("not connected"));
+    }
+
+    #[test]
+    fn live_simulation_streams_and_stops() {
+        let mut k = Kernel::new();
+        // long enough to be polled while it runs
+        let model = json!({ "name": "live", "dt": 1e-4, "t_end": 2000.0, "solver": "rk4",
+            "blocks": [{ "id": "s", "type": "sine" }, { "id": "x", "type": "integrator", "x0": [0, 1] },
+                       { "id": "y", "type": "scope" }],
+            "connections": [["s", "x"], ["x", "y"]] });
+        let job = k.handle("simulate_model_start", &json!({ "model": model })).unwrap()["job"].clone();
+        let mut frames = 0;
+        let mut last_time = 0.0;
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let p = k.handle("simulate_model_poll", &json!({ "job": job })).unwrap();
+            assert_eq!(p["done"], false);
+            if let Some(f) = p["figures"].as_array().filter(|f| !f.is_empty()) {
+                assert_eq!(f.len(), 1);
+                let t = p["time"].as_f64().unwrap();
+                assert!(t >= last_time);
+                last_time = t;
+                frames += 1;
+                if frames == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(frames, 3, "no live frames");
+        k.handle("simulate_model_stop", &json!({ "job": job })).unwrap();
+        let mut stopped = false;
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            match k.handle("simulate_model_poll", &json!({ "job": job })) {
+                Err(e) => {
+                    assert!(e.contains("stopped"), "{e}");
+                    stopped = true;
+                    break;
+                }
+                Ok(p) => assert_eq!(p["done"], false),
+            }
+        }
+        assert!(stopped);
+        assert!(k.handle("simulate_model_poll", &json!({ "job": job })).is_err());
+
+        // a short one finishes with the full result, vector signals grouped in one plot
+        let mut short = model.clone();
+        short["t_end"] = json!(1.0);
+        short["dt"] = json!(0.01);
+        let job = k.handle("simulate_model_start", &json!({ "model": short })).unwrap()["job"].clone();
+        let done = loop {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let p = k.handle("simulate_model_poll", &json!({ "job": job })).unwrap();
+            if p["done"] == true {
+                break p;
+            }
+        };
+        assert_eq!(done["figures"].as_array().unwrap().len(), 1);
+        assert_eq!(done["groups"][0][1], json!(["y[1]", "y[2]"]));
+        assert_eq!(done["signals"]["y[2]"].as_array().unwrap().len(), 101);
+        // model errors are reported when starting
+        let mut bad = short.clone();
+        bad["connections"] = json!([]);
+        assert!(k.handle("simulate_model_start", &json!({ "model": bad })).unwrap_err().contains("not connected"));
     }
 
     #[test]

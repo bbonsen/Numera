@@ -15,6 +15,187 @@ fn default_dt() -> f64 {
 fn default_solver() -> Solver {
     Solver::Rk4
 }
+fn two() -> usize {
+    2
+}
+fn one_input() -> usize {
+    1
+}
+fn half() -> f64 {
+    0.5
+}
+fn minus_one() -> f64 {
+    -1.0
+}
+
+/// A parameter that is a number or a vector (one value per element of a vector signal; a
+/// single number applies to every element).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Vals {
+    One(f64),
+    Many(Vec<f64>),
+}
+
+impl Default for Vals {
+    fn default() -> Self {
+        Vals::One(0.0)
+    }
+}
+
+impl From<f64> for Vals {
+    fn from(v: f64) -> Self {
+        Vals::One(v)
+    }
+}
+
+impl Vals {
+    pub fn as_slice(&self) -> &[f64] {
+        match self {
+            Vals::One(v) => std::slice::from_ref(v),
+            Vals::Many(v) => v,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+    /// Element k, with a single value applying to every element.
+    pub fn get(&self, k: usize) -> f64 {
+        let s = self.as_slice();
+        if s.len() == 1 { s[0] } else { s[k] }
+    }
+}
+
+/// A matrix parameter: a number, a vector or a list of rows. How a plain vector is read
+/// (as a row or a column) depends on the parameter.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum MatParam {
+    One(f64),
+    Vector(Vec<f64>),
+    Rows(Vec<Vec<f64>>),
+}
+
+impl Default for MatParam {
+    fn default() -> Self {
+        MatParam::One(0.0)
+    }
+}
+
+impl MatParam {
+    /// Rows of the matrix; a plain vector is a column if `vector_is_column`, else a row.
+    pub fn rows(&self, vector_is_column: bool) -> Vec<Vec<f64>> {
+        match self {
+            MatParam::One(v) => vec![vec![*v]],
+            MatParam::Vector(v) if vector_is_column => v.iter().map(|x| vec![*x]).collect(),
+            MatParam::Vector(v) => vec![v.clone()],
+            MatParam::Rows(r) => r.clone(),
+        }
+    }
+}
+
+/// Interpolation of a lookup table between its breakpoints.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Interp {
+    #[default]
+    Linear,
+    /// The table value of the nearest breakpoint.
+    Nearest,
+    /// The table value of the breakpoint at or below the input (a staircase).
+    Previous,
+}
+
+/// What a lookup table outputs outside its breakpoints.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Extrap {
+    /// Hold the first or last table value.
+    #[default]
+    Clip,
+    /// Continue the first or last segment (linear interpolation only).
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MinMaxFn {
+    #[default]
+    Min,
+    Max,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RelOp {
+    #[serde(rename = "<")]
+    Lt,
+    #[serde(rename = "<=")]
+    Le,
+    #[serde(rename = ">")]
+    Gt,
+    #[serde(rename = ">=")]
+    Ge,
+    #[serde(rename = "==")]
+    Eq,
+    #[serde(rename = "!=", alias = "~=")]
+    Ne,
+}
+
+impl RelOp {
+    pub fn eval(self, a: f64, b: f64) -> bool {
+        match self {
+            RelOp::Lt => a < b,
+            RelOp::Le => a <= b,
+            RelOp::Gt => a > b,
+            RelOp::Ge => a >= b,
+            RelOp::Eq => a == b,
+            RelOp::Ne => a != b,
+        }
+    }
+    pub fn c_op(self) -> &'static str {
+        match self {
+            RelOp::Lt => "<",
+            RelOp::Le => "<=",
+            RelOp::Gt => ">",
+            RelOp::Ge => ">=",
+            RelOp::Eq => "==",
+            RelOp::Ne => "!=",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LogicOp {
+    And,
+    Or,
+    Xor,
+    Not,
+    Nand,
+    Nor,
+}
+
+impl LogicOp {
+    /// Result for the inputs' truth values (nonzero is true).
+    pub fn eval(self, ins: impl Iterator<Item = bool>) -> bool {
+        let (mut n, mut t) = (0, 0);
+        for b in ins {
+            n += 1;
+            t += b as usize;
+        }
+        match self {
+            LogicOp::And => t == n,
+            LogicOp::Or => t > 0,
+            LogicOp::Xor => t % 2 == 1,
+            LogicOp::Not => t == 0,
+            LogicOp::Nand => t != n,
+            LogicOp::Nor => t == 0,
+        }
+    }
+}
 
 /// Integration method.
 ///
@@ -100,19 +281,81 @@ pub enum Reset {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BlockKind {
     // sources
-    Constant { value: f64 },
+    /// A number or a vector.
+    Constant { value: Vals },
     Step { #[serde(default)] time: f64, #[serde(default)] before: f64, #[serde(default = "one")] after: f64 },
     Sine { #[serde(default = "one")] amplitude: f64, #[serde(default = "one")] frequency: f64, #[serde(default)] phase: f64, #[serde(default)] bias: f64 },
     Ramp { #[serde(default = "one")] slope: f64, #[serde(default)] start: f64 },
-    /// External input. In simulation it holds `value`; in firmware it is `model_U.<id>`.
-    /// Inside a subsystem it is the subsystem's next input port.
-    Inport { #[serde(default)] value: f64 },
-    // math
-    Gain { k: f64 },
+    /// Rectangular pulses: `amplitude` for `duty`·`period` at the start of every period after
+    /// `delay`, else 0.
+    Pulse {
+        #[serde(default = "one")]
+        amplitude: f64,
+        #[serde(default = "one")]
+        period: f64,
+        /// Fraction of the period that the pulse is high (0..1).
+        #[serde(default = "half")]
+        duty: f64,
+        #[serde(default)]
+        delay: f64,
+    },
+    /// External input. In simulation it holds `value` (a number or a vector, which also sets
+    /// the width); in firmware it is `model_U.<id>`. Inside a subsystem it is the subsystem's
+    /// next input port.
+    Inport { #[serde(default)] value: Vals },
+    // math; element-wise on vector signals, a scalar input applying to every element
+    /// Element-wise gain: a number or one gain per element.
+    Gain { k: Vals },
     Sum { signs: String },
     Product,
     Abs,
     Sign,
+    /// With one input, the smallest (largest) element; with several, element-wise.
+    MinMax {
+        #[serde(default)]
+        function: MinMaxFn,
+        #[serde(default = "one_input")]
+        inputs: usize,
+    },
+    /// 1 if `input1 <op> input2`, else 0.
+    Relational { op: RelOp },
+    /// Inputs are true when nonzero; the output is 1 or 0. `not` has one input.
+    Logic {
+        op: LogicOp,
+        #[serde(default = "two")]
+        inputs: usize,
+    },
+    /// Concatenates its inputs into one vector.
+    Mux {
+        #[serde(default = "two")]
+        inputs: usize,
+    },
+    /// Splits a vector into `outputs` equal parts (ports `demux:1`, `demux:2`, …).
+    Demux {
+        #[serde(default = "two")]
+        outputs: usize,
+    },
+    // lookup tables
+    /// y = table(u), interpolated between strictly increasing breakpoints.
+    Lookup1d {
+        breakpoints: Vec<f64>,
+        table: Vec<f64>,
+        #[serde(default)]
+        interp: Interp,
+        #[serde(default)]
+        extrap: Extrap,
+    },
+    /// y = table(u1, u2): rows follow `row_breakpoints` (input 1), columns `col_breakpoints`
+    /// (input 2).
+    Lookup2d {
+        row_breakpoints: Vec<f64>,
+        col_breakpoints: Vec<f64>,
+        table: Vec<Vec<f64>>,
+        #[serde(default)]
+        interp: Interp,
+        #[serde(default)]
+        extrap: Extrap,
+    },
     // discontinuities (zero-crossing aware with the adaptive solvers)
     Saturation { lower: f64, upper: f64 },
     /// Output input 1 if input 2 >= threshold, else input 3.
@@ -128,28 +371,65 @@ pub enum BlockKind {
         #[serde(default)]
         off_value: f64,
     },
+    /// 0 between `start` and `end`; outside, the input minus the nearer limit.
+    DeadZone { start: f64, end: f64 },
+    /// Rounds the input to a multiple of `interval`.
+    Quantizer { interval: f64 },
+    /// Play (mechanical backlash) of total `width`: the output follows the input only once
+    /// the input has moved by more than `width`/2 from it. The output position is updated at
+    /// every major time step.
+    Backlash {
+        width: f64,
+        #[serde(default)]
+        x0: Vals,
+    },
     // continuous dynamics
     /// With `reset`, the integrator has three inputs: the derivative, a reset trigger and the
     /// value the state is set to when the trigger crosses zero in the given direction.
     Integrator {
         #[serde(default)]
-        x0: f64,
+        x0: Vals,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reset: Option<Reset>,
     },
     TransferFn { num: Vec<f64>, den: Vec<f64> },
-    StateSpace { a: Vec<Vec<f64>>, b: Vec<f64>, c: Vec<f64>, #[serde(default)] d: f64, #[serde(default)] x0: Vec<f64> },
+    /// x' = A x + B u, y = C x + D u. MIMO: B is n×m, C is p×n and D is p×m for an input
+    /// vector of width m and an output of width p; a plain vector is a column for B and a
+    /// row for C (single input, single output).
+    StateSpace {
+        #[serde(default)]
+        a: Vec<Vec<f64>>,
+        b: MatParam,
+        c: MatParam,
+        #[serde(default)]
+        d: MatParam,
+        #[serde(default)]
+        x0: Vec<f64>,
+    },
     Pid { #[serde(default)] kp: f64, #[serde(default)] ki: f64, #[serde(default)] kd: f64, /// derivative filter coefficient
         #[serde(default = "hundred")] n: f64 },
     // discrete dynamics; `ts` is the sample time and defaults to the model's `dt`
     /// y[k] = x[k], x[k+1] = u[k].
-    UnitDelay { #[serde(default)] x0: f64, #[serde(default, skip_serializing_if = "Option::is_none")] ts: Option<f64> },
+    UnitDelay { #[serde(default)] x0: Vals, #[serde(default, skip_serializing_if = "Option::is_none")] ts: Option<f64> },
     /// Forward Euler: y[k] = x[k], x[k+1] = x[k] + k·ts·u[k].
     DiscreteIntegrator {
         #[serde(default = "one")]
         k: f64,
         #[serde(default)]
-        x0: f64,
+        x0: Vals,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts: Option<f64>,
+    },
+    /// Limits the rate of change to `rising` (> 0) and `falling` (< 0) per second, sampled
+    /// every `ts`: y[k] = y[k-1] + clamp(u[k] - y[k-1], falling·ts, rising·ts). Without `x0`
+    /// the first sample passes the input through.
+    RateLimiter {
+        #[serde(default = "one")]
+        rising: f64,
+        #[serde(default = "minus_one")]
+        falling: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x0: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ts: Option<f64>,
     },
@@ -178,6 +458,18 @@ impl BlockKind {
             BlockKind::Step { .. } => "step",
             BlockKind::Sine { .. } => "sine",
             BlockKind::Ramp { .. } => "ramp",
+            BlockKind::Pulse { .. } => "pulse",
+            BlockKind::MinMax { .. } => "min_max",
+            BlockKind::Relational { .. } => "relational",
+            BlockKind::Logic { .. } => "logic",
+            BlockKind::Mux { .. } => "mux",
+            BlockKind::Demux { .. } => "demux",
+            BlockKind::Lookup1d { .. } => "lookup1d",
+            BlockKind::Lookup2d { .. } => "lookup2d",
+            BlockKind::DeadZone { .. } => "dead_zone",
+            BlockKind::Quantizer { .. } => "quantizer",
+            BlockKind::Backlash { .. } => "backlash",
+            BlockKind::RateLimiter { .. } => "rate_limiter",
             BlockKind::Inport { .. } => "inport",
             BlockKind::Gain { .. } => "gain",
             BlockKind::Sum { .. } => "sum",
@@ -208,7 +500,12 @@ impl BlockKind {
             | BlockKind::Step { .. }
             | BlockKind::Sine { .. }
             | BlockKind::Ramp { .. }
+            | BlockKind::Pulse { .. }
             | BlockKind::Inport { .. } => 0,
+            BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
+            BlockKind::Logic { op: LogicOp::Not, .. } => 1,
+            BlockKind::Logic { inputs, .. } => *inputs,
+            BlockKind::Relational { .. } | BlockKind::Lookup2d { .. } => 2,
             BlockKind::Sum { signs } => signs.chars().filter(|c| matches!(c, '+' | '-')).count(),
             BlockKind::Product => 2,
             BlockKind::Switch { .. } => 3,
@@ -222,6 +519,7 @@ impl BlockKind {
     pub fn n_outputs(&self) -> usize {
         match self {
             BlockKind::Scope | BlockKind::Outport => 0,
+            BlockKind::Demux { outputs } => *outputs,
             BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).count(),
             _ => 1,
         }
@@ -233,20 +531,92 @@ impl BlockKind {
             BlockKind::UnitDelay { ts, .. }
             | BlockKind::DiscreteIntegrator { ts, .. }
             | BlockKind::Zoh { ts }
+            | BlockKind::RateLimiter { ts, .. }
             | BlockKind::DiscreteTf { ts, .. } => Some(ts.unwrap_or(default_dt)),
             _ => None,
         }
     }
 }
 
-/// SISO state-space realisation used for `transfer_fn`, `state_space` and `discrete_tf` blocks.
+/// State-space realisation used for `transfer_fn`, `state_space` and `discrete_tf` blocks:
+/// A is n×n, B n×m, C p×n, D p×m.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ss {
     pub a: Vec<Vec<f64>>,
-    pub b: Vec<f64>,
-    pub c: Vec<f64>,
-    pub d: f64,
+    pub b: Vec<Vec<f64>>,
+    pub c: Vec<Vec<f64>>,
+    pub d: Vec<Vec<f64>>,
     pub x0: Vec<f64>,
+}
+
+impl Ss {
+    pub fn n(&self) -> usize {
+        self.a.len()
+    }
+    /// Number of inputs m.
+    pub fn m(&self) -> usize {
+        self.d.first().map_or(0, |r| r.len())
+    }
+    /// Number of outputs p.
+    pub fn p(&self) -> usize {
+        self.d.len()
+    }
+    pub fn has_feedthrough(&self) -> bool {
+        self.d.iter().flatten().any(|v| *v != 0.0)
+    }
+
+    /// Build and check the realisation of a `state_space` block.
+    pub fn from_params(a: &[Vec<f64>], b: &MatParam, c: &MatParam, d: &MatParam, x0: &[f64]) -> Result<Ss, String> {
+        let n = a.len();
+        if a.iter().any(|r| r.len() != n) {
+            return Err(format!("A must be square ({n}×{n})"));
+        }
+        let mut b = b.rows(true);
+        let mut c = c.rows(false);
+        if n == 0 {
+            // a pure gain D: B and C are empty
+            b.clear();
+            c.retain(|r| !r.is_empty());
+            if !c.is_empty() {
+                return Err("C must be empty when A is empty".into());
+            }
+        }
+        if b.len() != n {
+            return Err(format!("B must have {n} rows (one per state)"));
+        }
+        let m = match (b.first(), d) {
+            (Some(r), _) => r.len(),
+            (None, MatParam::One(_)) => 1,
+            (None, d) => d.rows(false).first().map_or(1, |r| r.len()),
+        };
+        if b.iter().any(|r| r.len() != m) {
+            return Err("all rows of B must have the same length".into());
+        }
+        if c.iter().any(|r| r.len() != n) {
+            return Err(format!("C must have {n} columns (one per state)"));
+        }
+        let p = if n == 0 { d.rows(false).len() } else { c.len() };
+        if n == 0 {
+            c = vec![Vec::new(); p];
+        }
+        let d = match d {
+            MatParam::One(v) if *v == 0.0 => vec![vec![0.0; m]; p],
+            MatParam::One(v) if p == 1 && m == 1 => vec![vec![*v]],
+            MatParam::One(_) => return Err(format!("D must be {p}×{m}")),
+            d => d.rows(false),
+        };
+        if d.len() != p || d.iter().any(|r| r.len() != m) {
+            return Err(format!("D must be {p}×{m}"));
+        }
+        if p == 0 || m == 0 {
+            return Err("the system needs at least one input and one output".into());
+        }
+        let x0 = if x0.is_empty() { vec![0.0; n] } else { x0.to_vec() };
+        if x0.len() != n {
+            return Err(format!("x0 must have {n} elements"));
+        }
+        Ok(Ss { a: a.to_vec(), b, c, d, x0 })
+    }
 }
 
 /// Controllable canonical form of num/den (coefficients highest power first). Works the
@@ -275,12 +645,12 @@ pub fn tf_to_ss(num: &[f64], den: &[f64]) -> Result<Ss, String> {
             am[n - 1][j] = -a[n - j];
         }
     }
-    let mut bv = vec![0.0; n];
+    let mut bv = vec![vec![0.0]; n];
     if n > 0 {
-        bv[n - 1] = 1.0;
+        bv[n - 1][0] = 1.0;
     }
     let c: Vec<f64> = (0..n).map(|j| b[n - j] - a[n - j] * b0).collect();
-    Ok(Ss { a: am, b: bv, c, d: b0, x0: vec![0.0; n] })
+    Ok(Ss { a: am, b: bv, c: vec![c], d: vec![vec![b0]], x0: vec![0.0; n] })
 }
 
 /// Separator between a subsystem id and an inner block id in a flattened model.
@@ -319,11 +689,11 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
             let kind = match ib.kind {
                 BlockKind::Inport { .. } => {
                     i_ids.push(id.clone());
-                    BlockKind::Gain { k: 1.0 }
+                    BlockKind::Gain { k: Vals::One(1.0) }
                 }
                 BlockKind::Outport => {
                     o_ids.push(id.clone());
-                    BlockKind::Gain { k: 1.0 }
+                    BlockKind::Gain { k: Vals::One(1.0) }
                 }
                 k => k,
             };
@@ -339,8 +709,7 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
         let (s, sp) = split_port(src)?;
         let s = match outs.get(s) {
             Some(o) => o.get(sp.wrapping_sub(1)).cloned().ok_or_else(|| format!("subsystem `{s}` has {} output(s); port {sp} does not exist", o.len()))?,
-            None if sp == 1 => s.to_string(),
-            None => return Err(format!("block `{s}` has one output; `{src}` does not exist")),
+            None => src.to_string(),
         };
         let (d, dp) = split_port(dst)?;
         let d = match ins.get(d) {

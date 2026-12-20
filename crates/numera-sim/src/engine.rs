@@ -2,32 +2,38 @@
 //!
 //! Evaluation follows the usual block-diagram semantics:
 //!
+//! * **Signals** are vectors: every output port carries a signal of some width (1 for a
+//!   scalar), inferred when the model is compiled. Element-wise blocks apply to every
+//!   element, a scalar input or parameter applying to all of them; `mux` and `demux` build
+//!   and split vectors, and a `state_space` block can be MIMO.
 //! * **Continuous states** (integrators, transfer functions, state space, PID) are advanced by
 //!   the solver. The fixed-step solvers (Euler, RK4) match the generated C code exactly; the
-//!   adaptive ones (Dormand–Prince 4(5); Rosenbrock 2(3) and Rodas4 for stiff systems) control the local
-//!   error to `rtol`/`atol`.
+//!   adaptive ones (Dormand–Prince 4(5); Rosenbrock 2(3) and Rodas4 for stiff systems) control
+//!   the local error to `rtol`/`atol`.
 //! * **Discrete blocks** (unit delay, discrete integrator, zero-order hold, discrete transfer
-//!   function) each have a sample time. At a sample hit the block computes its output from its
-//!   state (and its input, if it has direct feedthrough), then updates its state; between hits
-//!   it holds its output. Adaptive solvers stop exactly on every hit, so several rates and the
-//!   continuous states mix correctly.
-//! * **Discontinuous blocks** (saturation, switch, relay, sign, abs, step, integrator reset)
-//!   keep a *mode* that is frozen while the adaptive solver takes a step. Each has a
-//!   zero-crossing function; when one changes sign during a step the crossing is located by
+//!   function, rate limiter) each have a sample time. At a sample hit the block computes its
+//!   output from its state (and its input, if it has direct feedthrough), then updates its
+//!   state; between hits it holds its output. Adaptive solvers stop exactly on every hit, so
+//!   several rates and the continuous states mix correctly.
+//! * **Discontinuous blocks** (saturation, dead zone, switch, relay, sign, abs, quantizer,
+//!   lookup tables, relational and logic operators, step, pulse, integrator reset) keep a
+//!   *mode* per element that is frozen while the adaptive solver takes a step. Each has
+//!   zero-crossing functions; when one changes sign during a step the crossing is located by
 //!   bisection on the solver's dense output, the step is cut there and the modes are updated,
-//!   so the solver never integrates across a discontinuity. Fixed-step solvers evaluate these
-//!   blocks directly instead (and relays and resets once per step), like the C code.
+//!   so the solver never integrates across a discontinuity (or a lookup table's kink).
+//!   Fixed-step solvers evaluate these blocks directly instead (and relays, backlash and
+//!   resets once per step), like the C code.
 
-use crate::model::{flatten, tf_to_ss, BlockKind, Model, Reset, Solver, Ss};
+use crate::model::{flatten, tf_to_ss, BlockKind, Extrap, Interp, MinMaxFn, Model, Reset, Solver, Ss};
 use crate::ode::{self, Rhs};
 use std::collections::{BTreeMap, HashMap};
 
 /// Kinds of zero-crossing function.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ZcKind {
-    /// Saturation input minus the lower limit.
+    /// Saturation / dead zone input minus the lower limit (start).
     Lower,
-    /// Saturation input minus the upper limit.
+    /// Saturation / dead zone input minus the upper limit (end).
     Upper,
     /// The input itself (sign, abs).
     Input,
@@ -37,24 +43,124 @@ pub enum ZcKind {
     Relay,
     /// `t - time` for a step block.
     Time(f64),
+    /// `t` minus the time of the next edge of a pulse generator.
+    Pulse,
     /// Integrator reset trigger.
     Reset(Reset),
+    /// Input minus the lower / upper bound of the current region of a lookup table axis
+    /// (0 or 1) or a quantizer.
+    SegLo(u8),
+    SegHi(u8),
+    /// Relational operator: input 1 minus input 2.
+    Compare,
+    /// Logic operator: input p.
+    LogicIn(usize),
 }
 
+/// A zero-crossing function: element `k` of block `block`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Zc {
     pub block: usize,
     pub kind: ZcKind,
+    pub k: usize,
 }
 
-/// A model checked, flattened, sorted and with its states laid out — shared by the
-/// simulator and the code generator so both give the same results.
+/// Interpolation rule of one lookup-table axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AxisKind {
+    LinearClip,
+    LinearExtrap,
+    Nearest,
+    Previous,
+}
+
+impl AxisKind {
+    /// Code for the generated C helper.
+    pub fn code(self) -> u8 {
+        match self {
+            AxisKind::LinearClip => 0,
+            AxisKind::LinearExtrap => 1,
+            AxisKind::Nearest => 2,
+            AxisKind::Previous => 3,
+        }
+    }
+}
+
+/// One axis of a lookup table. The input range is split into regions at `bounds`; within a
+/// region the output is a fixed formula (a segment or a constant), so the region is the
+/// block's mode and the bounds are its zero crossings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Axis {
+    pub bp: Vec<f64>,
+    pub bounds: Vec<f64>,
+    pub kind: AxisKind,
+}
+
+impl Axis {
+    pub fn new(bp: &[f64], interp: Interp, extrap: Extrap, what: &str) -> Result<Axis, String> {
+        let n = bp.len();
+        if n == 0 || bp.iter().any(|v| !v.is_finite()) || bp.windows(2).any(|w| w[1] <= w[0]) {
+            return Err(format!("{what} must be finite and strictly increasing"));
+        }
+        let kind = match (interp, extrap) {
+            (Interp::Linear, _) if n < 2 => return Err(format!("linear interpolation needs at least 2 {what}")),
+            (Interp::Linear, Extrap::Clip) => AxisKind::LinearClip,
+            (Interp::Linear, Extrap::Linear) => AxisKind::LinearExtrap,
+            (Interp::Nearest, _) => AxisKind::Nearest,
+            (Interp::Previous, _) => AxisKind::Previous,
+        };
+        let bounds = match kind {
+            AxisKind::LinearClip => bp.to_vec(),
+            AxisKind::LinearExtrap => bp[1..n - 1].to_vec(),
+            AxisKind::Nearest => bp.windows(2).map(|w| w[0] + 0.5 * (w[1] - w[0])).collect(),
+            AxisKind::Previous => bp[1..].to_vec(),
+        };
+        Ok(Axis { bp: bp.to_vec(), bounds, kind })
+    }
+
+    /// Region of x: the number of bounds at or below it.
+    pub fn region(&self, x: f64) -> usize {
+        let mut r = 0;
+        while r < self.bounds.len() && x >= self.bounds[r] {
+            r += 1;
+        }
+        r
+    }
+
+    /// Table indices and weight in region r: the value is `T[j0] + w·(T[j1] − T[j0])`.
+    pub fn weights(&self, r: usize, x: f64) -> (usize, usize, f64) {
+        let n = self.bp.len();
+        let seg = |j: usize| (j, j + 1, (x - self.bp[j]) / (self.bp[j + 1] - self.bp[j]));
+        match self.kind {
+            AxisKind::LinearClip if r == 0 => (0, 0, 0.0),
+            AxisKind::LinearClip if r == n => (n - 1, n - 1, 0.0),
+            AxisKind::LinearClip => seg(r - 1),
+            AxisKind::LinearExtrap => seg(r),
+            AxisKind::Nearest | AxisKind::Previous => (r, r, 0.0),
+        }
+    }
+
+    /// Bounds of region r (None: unbounded).
+    pub fn region_bounds(&self, r: usize) -> (Option<f64>, Option<f64>) {
+        (r.checked_sub(1).map(|j| self.bounds[j]), self.bounds.get(r).copied())
+    }
+}
+
+/// A model checked, flattened, sorted and with its signals and states laid out — shared by
+/// the simulator and the code generator so both give the same results.
 #[derive(Debug, Clone)]
 pub struct Compiled {
     /// The model with subsystems flattened (ids `sub__block`).
     pub model: Model,
-    /// For each block, the source block of each input port.
+    /// For each block, the signal connected to each input port.
     pub inputs: Vec<Vec<usize>>,
+    /// For each block, the signal of each output port.
+    pub outs: Vec<Vec<usize>>,
+    /// Offset of each signal in the value vector `y`, and its width.
+    pub sig_off: Vec<usize>,
+    pub sig_w: Vec<usize>,
+    /// Length of `y`.
+    pub ny: usize,
     /// Blocks in evaluation order.
     pub order: Vec<usize>,
     /// For each block, the offset of its first continuous state.
@@ -63,10 +169,16 @@ pub struct Compiled {
     /// For each block, the offset of its first discrete state.
     pub dstate_offset: Vec<usize>,
     pub n_dstates: usize,
+    /// For each block, the offset of its first mode and the number of modes per element.
+    pub mode_offset: Vec<usize>,
+    pub modes_per_elem: Vec<usize>,
+    pub n_modes: usize,
     /// Sample time of each discrete block.
     pub sample_time: Vec<Option<f64>>,
     /// State-space realisation of `transfer_fn` / `state_space` / `discrete_tf` blocks.
     pub ss: HashMap<usize, Ss>,
+    /// Axes of the lookup tables.
+    pub axes: HashMap<usize, Vec<Axis>>,
     /// Zero-crossing functions of the discontinuous blocks.
     pub zcs: Vec<Zc>,
 }
@@ -89,8 +201,12 @@ pub struct SimResult {
     /// Output times. Adaptive solvers report the `dt` grid plus both sides of every event,
     /// so a time can appear twice (the value just before and just after a jump).
     pub t: Vec<f64>,
-    /// Recorded signals by block id (scopes and outports; all blocks if there are none).
+    /// Recorded signals by name: the block id for a scalar, `id[k]` (1-based) for element k
+    /// of a vector. Scopes and outports record their input; without any, every block output
+    /// is recorded (`id:p` for port p of a block with several outputs).
     pub signals: BTreeMap<String, Vec<f64>>,
+    /// The recorded blocks in model order, each with its signal names in element order.
+    pub groups: Vec<(String, Vec<String>)>,
     /// Times of located zero-crossing events (adaptive solvers only).
     pub events: Vec<f64>,
     pub stats: SimStats,
@@ -99,24 +215,25 @@ pub struct SimResult {
 /// Run-time state that is not a continuous state.
 #[derive(Debug, Clone)]
 pub struct RunState {
-    /// Discrete states.
+    /// Discrete states (and the memory of backlash blocks).
     pub xd: Vec<f64>,
-    /// Held output of each discrete block.
+    /// Held output of discrete blocks, by position in `y`.
     pub held: Vec<f64>,
-    /// Mode of each discontinuous block (relays: 1 = on).
-    pub modes: Vec<i8>,
+    /// Modes of the discontinuous blocks (relays: 1 = on; lookup tables: the region).
+    pub modes: Vec<i64>,
     /// Blocks with a sample hit in the current major evaluation.
     pub hit: Vec<bool>,
     /// Values for inports (default: the block's `value`).
-    pub inports: HashMap<String, f64>,
+    pub inports: HashMap<String, Vec<f64>>,
 }
 
 /// Which modes an evaluation may update.
 #[derive(Clone, Copy, Debug)]
 pub struct Upd {
-    /// Saturation, switch, sign, abs, step: recompute from the inputs.
+    /// Memoryless discontinuities (saturation, switch, lookup tables, …): recompute from the
+    /// inputs.
     pub memoryless: bool,
-    /// Relays: apply hysteresis switching.
+    /// Blocks with memory (relays, backlash): update once per major step.
     pub relay: bool,
 }
 
@@ -152,11 +269,32 @@ impl ZcKind {
     fn fired(self, g0: f64, g: f64) -> bool {
         match self {
             // time only moves forward; a step that starts exactly at its time is no event
-            ZcKind::Time(_) => g0 < 0.0 && g >= 0.0,
+            ZcKind::Time(_) | ZcKind::Pulse => g0 < 0.0 && g >= 0.0,
             ZcKind::Reset(d) => crossed(g0, g, d),
             _ => crossed(g0, g, Reset::Either),
         }
     }
+}
+
+/// Number of pulse edges at or before t (even: low, odd: high).
+pub fn pulse_edges(t: f64, period: f64, duty: f64, delay: f64) -> i64 {
+    if t < delay {
+        return 0;
+    }
+    let q = ((t - delay) / period).floor();
+    let r = (t - delay) - q * period;
+    2 * q as i64 + 1 + (r >= duty * period) as i64
+}
+
+/// Time of pulse edge number m (0-based).
+pub fn pulse_edge_time(m: i64, period: f64, duty: f64, delay: f64) -> f64 {
+    delay + (m / 2) as f64 * period + if m % 2 == 1 { duty * period } else { 0.0 }
+}
+
+/// Element-wise broadcast of several widths: all equal, or 1.
+fn broadcast(ws: &[usize]) -> Option<usize> {
+    let w = ws.iter().copied().max().unwrap_or(1);
+    ws.iter().all(|&v| v == 1 || v == w).then_some(w)
 }
 
 impl Compiled {
@@ -178,12 +316,27 @@ impl Compiled {
             }
         }
         let nb = model.blocks.len();
+        // signals: one per output port
+        let mut outs = Vec::with_capacity(nb);
+        let mut sig_block = Vec::new();
+        for (i, b) in model.blocks.iter().enumerate() {
+            outs.push((0..b.kind.n_outputs()).map(|_| {
+                sig_block.push(i);
+                sig_block.len() - 1
+            }).collect::<Vec<_>>());
+        }
+        let nsig = sig_block.len();
         let mut inputs: Vec<Vec<Option<usize>>> = model.blocks.iter().map(|b| vec![None; b.kind.n_inputs()]).collect();
         for (src, dst) in &model.connections {
             let (sname, sport) = split_port(src)?;
             let s = *index.get(sname).ok_or_else(|| format!("connection from unknown block `{sname}`"))?;
-            if sport != 1 || model.blocks[s].kind.n_outputs() == 0 {
-                return Err(format!("block `{sname}` ({}) has no output {sport}", model.blocks[s].kind.type_name()));
+            let n_out = model.blocks[s].kind.n_outputs();
+            if sport == 0 || sport > n_out {
+                return Err(if n_out == 0 {
+                    format!("block `{sname}` ({}) has no output", model.blocks[s].kind.type_name())
+                } else {
+                    format!("block `{sname}` ({}) has {n_out} output(s); `{src}` does not exist", model.blocks[s].kind.type_name())
+                });
             }
             let (dname, port) = split_port(dst)?;
             let d = *index.get(dname).ok_or_else(|| format!("connection to unknown block `{dname}`"))?;
@@ -198,7 +351,7 @@ impl Compiled {
             if slots[port - 1].is_some() {
                 return Err(format!("input {port} of `{dname}` is connected twice"));
             }
-            slots[port - 1] = Some(s);
+            slots[port - 1] = Some(outs[s][sport - 1]);
         }
         let mut inputs_ok = Vec::with_capacity(nb);
         for (i, slots) in inputs.into_iter().enumerate() {
@@ -209,15 +362,72 @@ impl Compiled {
             inputs_ok.push(v);
         }
 
-        // State layout, realisations and sample times
+        // realisations and lookup axes
         let mut ss = HashMap::new();
+        let mut axes = HashMap::new();
+        for (i, b) in model.blocks.iter().enumerate() {
+            let id = &b.id;
+            match &b.kind {
+                BlockKind::TransferFn { num, den } => {
+                    ss.insert(i, tf_to_ss(num, den).map_err(|e| format!("{id}: {e}"))?);
+                }
+                BlockKind::DiscreteTf { num, den, .. } => {
+                    ss.insert(i, tf_to_ss(num, den).map_err(|e| format!("{id}: {}", e.replace("transfer_fn", "discrete_tf")))?);
+                }
+                BlockKind::StateSpace { a, b: bm, c, d, x0 } => {
+                    ss.insert(i, Ss::from_params(a, bm, c, d, x0).map_err(|e| format!("{id}: {e}"))?);
+                }
+                BlockKind::Lookup1d { breakpoints, table, interp, extrap } => {
+                    if table.len() != breakpoints.len() {
+                        return Err(format!("{id}: the table needs one value per breakpoint ({})", breakpoints.len()));
+                    }
+                    axes.insert(i, vec![Axis::new(breakpoints, *interp, *extrap, "breakpoints").map_err(|e| format!("{id}: {e}"))?]);
+                }
+                BlockKind::Lookup2d { row_breakpoints, col_breakpoints, table, interp, extrap } => {
+                    if table.len() != row_breakpoints.len() || table.iter().any(|r| r.len() != col_breakpoints.len()) {
+                        return Err(format!(
+                            "{id}: the table must be {}×{} (rows × columns breakpoints)",
+                            row_breakpoints.len(),
+                            col_breakpoints.len()
+                        ));
+                    }
+                    axes.insert(
+                        i,
+                        vec![
+                            Axis::new(row_breakpoints, *interp, *extrap, "row breakpoints").map_err(|e| format!("{id}: {e}"))?,
+                            Axis::new(col_breakpoints, *interp, *extrap, "column breakpoints").map_err(|e| format!("{id}: {e}"))?,
+                        ],
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let sig_w = infer_widths(&model, &inputs_ok, &outs, nsig, &ss)?;
+        let mut sig_off = Vec::with_capacity(nsig);
+        let mut ny = 0;
+        for w in &sig_w {
+            sig_off.push(ny);
+            ny += w;
+        }
+        // element count of each block: its first output, or its input for sinks
+        let width = |i: usize| match (outs[i].first(), inputs_ok[i].first()) {
+            (Some(&s), _) | (None, Some(&s)) => sig_w[s],
+            _ => 1,
+        };
+
+        // state layout, modes and sample times
         let mut state_offset = vec![0; nb];
         let mut dstate_offset = vec![0; nb];
+        let mut mode_offset = vec![0; nb];
+        let mut modes_per_elem = vec![0; nb];
         let mut sample_time = vec![None; nb];
-        let (mut n_states, mut n_dstates) = (0, 0);
+        let (mut n_states, mut n_dstates, mut n_modes) = (0, 0, 0);
         for (i, b) in model.blocks.iter().enumerate() {
+            let w = width(i);
             state_offset[i] = n_states;
             dstate_offset[i] = n_dstates;
+            mode_offset[i] = n_modes;
             if let Some(ts) = b.kind.sample_time(model.dt) {
                 if !(ts > 0.0 && ts.is_finite()) {
                     return Err(format!("{}: sample time must be > 0", b.id));
@@ -225,44 +435,39 @@ impl Compiled {
                 sample_time[i] = Some(ts);
             }
             n_states += match &b.kind {
-                BlockKind::Integrator { .. } => 1,
-                BlockKind::Pid { .. } => 2,
-                BlockKind::TransferFn { num, den } => {
-                    let r = tf_to_ss(num, den).map_err(|e| format!("{}: {e}", b.id))?;
-                    let n = r.b.len();
-                    ss.insert(i, r);
-                    n
-                }
-                BlockKind::StateSpace { a, b: bb, c, d, x0 } => {
-                    let n = bb.len();
-                    if a.len() != n || a.iter().any(|r| r.len() != n) || c.len() != n {
-                        return Err(format!("{}: A must be {n}×{n} and C must have {n} elements", b.id));
-                    }
-                    let x0 = if x0.is_empty() { vec![0.0; n] } else { x0.clone() };
-                    if x0.len() != n {
-                        return Err(format!("{}: x0 must have {n} elements", b.id));
-                    }
-                    ss.insert(i, Ss { a: a.clone(), b: bb.clone(), c: c.clone(), d: *d, x0 });
-                    n
-                }
+                BlockKind::Integrator { .. } => w,
+                BlockKind::Pid { .. } => 2 * w,
+                BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => ss[&i].n(),
                 _ => 0,
             };
             n_dstates += match &b.kind {
-                BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } => 1,
-                BlockKind::DiscreteTf { num, den, .. } => {
-                    let r = tf_to_ss(num, den).map_err(|e| format!("{}: {}", b.id, e.replace("transfer_fn", "discrete_tf")))?;
-                    let n = r.b.len();
-                    ss.insert(i, r);
-                    n
-                }
+                BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::RateLimiter { .. } | BlockKind::Backlash { .. } => w,
+                BlockKind::DiscreteTf { .. } => ss[&i].n(),
                 _ => 0,
             };
+            modes_per_elem[i] = match &b.kind {
+                BlockKind::Step { .. }
+                | BlockKind::Pulse { .. }
+                | BlockKind::Abs
+                | BlockKind::Sign
+                | BlockKind::Saturation { .. }
+                | BlockKind::DeadZone { .. }
+                | BlockKind::Switch { .. }
+                | BlockKind::Relay { .. }
+                | BlockKind::Quantizer { .. }
+                | BlockKind::Relational { .. }
+                | BlockKind::Logic { .. }
+                | BlockKind::Lookup1d { .. } => 1,
+                BlockKind::Lookup2d { .. } => 2,
+                _ => 0,
+            };
+            n_modes += modes_per_elem[i] * w;
         }
 
         // Evaluation order: a block must come after its sources only if it has direct feedthrough.
         let feedthrough = |i: usize| match &model.blocks[i].kind {
             BlockKind::Integrator { .. } | BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } => false,
-            BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::DiscreteTf { .. } => ss[&i].d != 0.0,
+            BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::DiscreteTf { .. } => ss[&i].has_feedthrough(),
             _ => true,
         };
         let mut indeg = vec![0usize; nb];
@@ -270,7 +475,7 @@ impl Compiled {
         for d in 0..nb {
             if feedthrough(d) {
                 for &s in &inputs_ok[d] {
-                    succ[s].push(d);
+                    succ[sig_block[s]].push(d);
                     indeg[d] += 1;
                 }
             }
@@ -296,40 +501,101 @@ impl Compiled {
 
         let mut zcs = Vec::new();
         for (i, b) in model.blocks.iter().enumerate() {
-            let mut add = |kind| zcs.push(Zc { block: i, kind });
-            match &b.kind {
+            let w = width(i);
+            let kinds: Vec<ZcKind> = match &b.kind {
                 BlockKind::Saturation { lower, upper } => {
                     if lower > upper {
                         return Err(format!("{}: lower limit is above the upper limit", b.id));
                     }
-                    add(ZcKind::Lower);
-                    add(ZcKind::Upper);
+                    vec![ZcKind::Lower, ZcKind::Upper]
                 }
-                BlockKind::Abs | BlockKind::Sign => add(ZcKind::Input),
-                BlockKind::Switch { .. } => add(ZcKind::Control),
+                BlockKind::DeadZone { start, end } => {
+                    if start > end {
+                        return Err(format!("{}: the start of the dead zone is above its end", b.id));
+                    }
+                    vec![ZcKind::Lower, ZcKind::Upper]
+                }
+                BlockKind::Abs | BlockKind::Sign => vec![ZcKind::Input],
+                BlockKind::Switch { .. } => vec![ZcKind::Control],
                 BlockKind::Relay { on_point, off_point, .. } => {
                     if off_point > on_point {
                         return Err(format!("{}: the switch-off point must not be above the switch-on point", b.id));
                     }
-                    add(ZcKind::Relay)
+                    vec![ZcKind::Relay]
                 }
-                BlockKind::Step { time, .. } => add(ZcKind::Time(*time)),
-                BlockKind::Integrator { reset: Some(r), .. } => add(ZcKind::Reset(*r)),
-                _ => {}
+                BlockKind::Step { time, .. } => vec![ZcKind::Time(*time)],
+                BlockKind::Pulse { period, duty, .. } => {
+                    if !(*period > 0.0 && period.is_finite()) || !(0.0..=1.0).contains(duty) {
+                        return Err(format!("{}: the period must be > 0 and the duty cycle between 0 and 1", b.id));
+                    }
+                    vec![ZcKind::Pulse]
+                }
+                BlockKind::Integrator { reset: Some(r), .. } => vec![ZcKind::Reset(*r)],
+                BlockKind::Quantizer { interval } => {
+                    if !(*interval > 0.0 && interval.is_finite()) {
+                        return Err(format!("{}: the quantization interval must be > 0", b.id));
+                    }
+                    vec![ZcKind::SegLo(0), ZcKind::SegHi(0)]
+                }
+                BlockKind::Lookup1d { .. } => vec![ZcKind::SegLo(0), ZcKind::SegHi(0)],
+                BlockKind::Lookup2d { .. } => vec![ZcKind::SegLo(0), ZcKind::SegHi(0), ZcKind::SegLo(1), ZcKind::SegHi(1)],
+                BlockKind::Relational { .. } => vec![ZcKind::Compare],
+                BlockKind::Logic { .. } => (0..b.kind.n_inputs()).map(ZcKind::LogicIn).collect(),
+                BlockKind::Backlash { width, .. } if !(*width >= 0.0 && width.is_finite()) => {
+                    return Err(format!("{}: the backlash width must be >= 0", b.id));
+                }
+                BlockKind::RateLimiter { rising, falling, .. } if !(*rising >= 0.0 && *falling <= 0.0) => {
+                    return Err(format!("{}: the rising rate must be >= 0 and the falling rate <= 0", b.id));
+                }
+                _ => vec![],
+            };
+            for k in 0..w {
+                for &kind in &kinds {
+                    zcs.push(Zc { block: i, kind, k });
+                }
             }
         }
         Ok(Compiled {
             model,
             inputs: inputs_ok,
+            outs,
+            sig_off,
+            sig_w,
+            ny,
             order,
             state_offset,
             n_states,
             dstate_offset,
             n_dstates,
+            mode_offset,
+            modes_per_elem,
+            n_modes,
             sample_time,
             ss,
+            axes,
             zcs,
         })
+    }
+
+    /// Number of elements of block i: the width of its (first) output, or of its input for
+    /// scopes and outports.
+    pub fn width(&self, i: usize) -> usize {
+        match (self.outs[i].first(), self.inputs[i].first()) {
+            (Some(&s), _) | (None, Some(&s)) => self.sig_w[s],
+            _ => 1,
+        }
+    }
+
+    /// Position in `y` of element k of input p of block i (a scalar input applies to every
+    /// element).
+    pub fn in_idx(&self, i: usize, p: usize, k: usize) -> usize {
+        let s = self.inputs[i][p];
+        self.sig_off[s] + if self.sig_w[s] == 1 { 0 } else { k }
+    }
+
+    /// Position in `y` of element k of block i's first output.
+    pub fn out_idx(&self, i: usize, k: usize) -> usize {
+        self.sig_off[self.outs[i][0]] + k
     }
 
     pub fn initial_state(&self) -> Vec<f64> {
@@ -337,7 +603,11 @@ impl Compiled {
         for (i, b) in self.model.blocks.iter().enumerate() {
             let o = self.state_offset[i];
             match &b.kind {
-                BlockKind::Integrator { x0, .. } => x[o] = *x0,
+                BlockKind::Integrator { x0, .. } => {
+                    for k in 0..self.width(i) {
+                        x[o + k] = x0.get(k);
+                    }
+                }
                 BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
                     for (k, v) in self.ss[&i].x0.iter().enumerate() {
                         x[o + k] = *v;
@@ -352,21 +622,26 @@ impl Compiled {
     pub fn initial_discrete_state(&self) -> Vec<f64> {
         let mut xd = vec![0.0; self.n_dstates];
         for (i, b) in self.model.blocks.iter().enumerate() {
-            match &b.kind {
-                BlockKind::UnitDelay { x0, .. } | BlockKind::DiscreteIntegrator { x0, .. } => xd[self.dstate_offset[i]] = *x0,
-                _ => {}
+            let od = self.dstate_offset[i];
+            for k in 0..self.width(i) {
+                match &b.kind {
+                    BlockKind::UnitDelay { x0, .. } | BlockKind::DiscreteIntegrator { x0, .. } | BlockKind::Backlash { x0, .. } => {
+                        xd[od + k] = x0.get(k)
+                    }
+                    BlockKind::RateLimiter { x0, .. } => xd[od + k] = x0.unwrap_or(f64::NAN),
+                    _ => {}
+                }
             }
         }
         xd
     }
 
     pub fn initial_run_state(&self) -> RunState {
-        let nb = self.model.blocks.len();
         RunState {
             xd: self.initial_discrete_state(),
-            held: vec![0.0; nb],
-            modes: vec![0; nb],
-            hit: vec![false; nb],
+            held: vec![0.0; self.ny],
+            modes: vec![0; self.n_modes],
+            hit: vec![false; self.model.blocks.len()],
             inports: HashMap::new(),
         }
     }
@@ -375,101 +650,231 @@ impl Compiled {
     pub fn outputs(&self, t: f64, x: &[f64], rs: &mut RunState, upd: Upd, y: &mut [f64]) {
         for &i in &self.order {
             let b = &self.model.blocks[i];
-            let u = |p: usize| y[self.inputs[i][p]];
             let o = self.state_offset[i];
-            let mode = &mut rs.modes[i];
-            let v = match &b.kind {
-                BlockKind::Constant { value } => *value,
-                BlockKind::Step { time, before, after } => {
-                    if upd.memoryless {
-                        *mode = (t >= *time) as i8;
-                    }
-                    if *mode == 1 { *after } else { *before }
-                }
-                BlockKind::Sine { amplitude, frequency, phase, bias } => {
-                    bias + amplitude * (2.0 * std::f64::consts::PI * frequency * t + phase).sin()
-                }
-                BlockKind::Ramp { slope, start } => if t >= *start { slope * (t - start) } else { 0.0 },
-                BlockKind::Inport { value } => *rs.inports.get(&b.id).unwrap_or(value),
-                BlockKind::Gain { k } => k * u(0),
-                BlockKind::Sum { signs } => signs
-                    .chars()
-                    .filter(|c| matches!(c, '+' | '-'))
-                    .enumerate()
-                    .map(|(p, s)| if s == '-' { -u(p) } else { u(p) })
-                    .sum(),
-                BlockKind::Product => u(0) * u(1),
-                BlockKind::Abs => {
-                    if upd.memoryless {
-                        *mode = if u(0) < 0.0 { -1 } else { 1 };
-                    }
-                    if *mode < 0 { -u(0) } else { u(0) }
-                }
-                BlockKind::Sign => {
-                    if upd.memoryless {
-                        let v = u(0);
-                        *mode = if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 };
-                    }
-                    *mode as f64
-                }
-                BlockKind::Saturation { lower, upper } => {
-                    if upd.memoryless {
-                        let v = u(0);
-                        *mode = if v < *lower { -1 } else if v > *upper { 1 } else { 0 };
-                    }
-                    match *mode {
-                        -1 => *lower,
-                        1 => *upper,
-                        _ => u(0),
-                    }
-                }
-                BlockKind::Switch { threshold } => {
-                    if upd.memoryless {
-                        *mode = (u(1) >= *threshold) as i8;
-                    }
-                    if *mode == 1 { u(0) } else { u(2) }
-                }
-                BlockKind::Relay { on_point, off_point, on_value, off_value } => {
-                    if upd.relay {
-                        if *mode == 0 && u(0) >= *on_point {
-                            *mode = 1;
-                        } else if *mode == 1 && u(0) <= *off_point {
-                            *mode = 0;
+            let od = self.dstate_offset[i];
+            let w = self.width(i);
+            let nin = self.inputs[i].len();
+            match &b.kind {
+                BlockKind::Scope | BlockKind::Outport => continue,
+                BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
+                BlockKind::Mux { .. } => {
+                    let mut at = self.sig_off[self.outs[i][0]];
+                    for p in 0..nin {
+                        let s = self.inputs[i][p];
+                        for k in 0..self.sig_w[s] {
+                            y[at] = y[self.sig_off[s] + k];
+                            at += 1;
                         }
                     }
-                    if *mode == 1 { *on_value } else { *off_value }
+                    continue;
                 }
-                BlockKind::Integrator { .. } => x[o],
-                BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
-                    let s = &self.ss[&i];
-                    s.c.iter().enumerate().map(|(k, c)| c * x[o + k]).sum::<f64>() + if s.d != 0.0 { s.d * u(0) } else { 0.0 }
-                }
-                BlockKind::Pid { kp, ki, kd, n } => {
-                    let e = u(0);
-                    kp * e + ki * x[o] + kd * n * (e - x[o + 1])
-                }
-                BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::Zoh { .. } | BlockKind::DiscreteTf { .. } => {
-                    if rs.hit[i] {
-                        let od = self.dstate_offset[i];
-                        let v = match &b.kind {
-                            BlockKind::Zoh { .. } => u(0),
-                            BlockKind::DiscreteTf { .. } => {
-                                let s = &self.ss[&i];
-                                s.c.iter().enumerate().map(|(k, c)| c * rs.xd[od + k]).sum::<f64>()
-                                    + if s.d != 0.0 { s.d * u(0) } else { 0.0 }
-                            }
-                            _ => rs.xd[od],
-                        };
-                        rs.held[i] = v;
-                        v
-                    } else {
-                        rs.held[i]
+                BlockKind::Demux { .. } => {
+                    let s = self.inputs[i][0];
+                    let mut from = self.sig_off[s];
+                    for &os in &self.outs[i] {
+                        for k in 0..self.sig_w[os] {
+                            y[self.sig_off[os] + k] = y[from];
+                            from += 1;
+                        }
                     }
+                    continue;
                 }
-                BlockKind::Scope | BlockKind::Outport => u(0),
-                BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
-            };
-            y[i] = v;
+                BlockKind::StateSpace { .. } | BlockKind::TransferFn { .. } => {
+                    let s = &self.ss[&i];
+                    for r in 0..s.p() {
+                        let mut v: f64 = s.c[r].iter().enumerate().map(|(j, c)| c * x[o + j]).sum();
+                        if s.has_feedthrough() {
+                            v += s.d[r].iter().enumerate().map(|(q, d)| d * y[self.in_idx(i, 0, q)]).sum::<f64>();
+                        }
+                        y[self.out_idx(i, r)] = v;
+                    }
+                    continue;
+                }
+                BlockKind::DiscreteTf { .. } => {
+                    let at = self.out_idx(i, 0);
+                    if rs.hit[i] {
+                        let s = &self.ss[&i];
+                        let mut v: f64 = s.c[0].iter().enumerate().map(|(j, c)| c * rs.xd[od + j]).sum();
+                        if s.has_feedthrough() {
+                            v += s.d[0][0] * y[self.in_idx(i, 0, 0)];
+                        }
+                        rs.held[at] = v;
+                    }
+                    y[at] = rs.held[at];
+                    continue;
+                }
+                BlockKind::MinMax { function, inputs: 1 } => {
+                    // reduce over the elements of the input
+                    let s = self.inputs[i][0];
+                    let mut v = y[self.sig_off[s]];
+                    for k in 1..self.sig_w[s] {
+                        v = minmax(*function, v, y[self.sig_off[s] + k]);
+                    }
+                    y[self.out_idx(i, 0)] = v;
+                    continue;
+                }
+                BlockKind::Sum { signs } if nin == 1 => {
+                    let s = self.inputs[i][0];
+                    let v: f64 = (0..self.sig_w[s]).map(|k| y[self.sig_off[s] + k]).sum();
+                    y[self.out_idx(i, 0)] = if signs.contains('-') { -v } else { v };
+                    continue;
+                }
+                _ => {}
+            }
+            for k in 0..w {
+                let mi = self.mode_offset[i] + k * self.modes_per_elem[i];
+                let at = self.out_idx(i, k);
+                let u = |p: usize| y[self.in_idx(i, p, k)];
+                let v = match &b.kind {
+                    BlockKind::Constant { value } => value.get(k),
+                    BlockKind::Step { time, before, after } => {
+                        if upd.memoryless {
+                            rs.modes[mi] = (t >= *time) as i64;
+                        }
+                        if rs.modes[mi] == 1 { *after } else { *before }
+                    }
+                    BlockKind::Pulse { amplitude, period, duty, delay } => {
+                        if upd.memoryless {
+                            rs.modes[mi] = pulse_edges(t, *period, *duty, *delay);
+                        }
+                        if rs.modes[mi] % 2 == 1 { *amplitude } else { 0.0 }
+                    }
+                    BlockKind::Sine { amplitude, frequency, phase, bias } => {
+                        bias + amplitude * (2.0 * std::f64::consts::PI * frequency * t + phase).sin()
+                    }
+                    BlockKind::Ramp { slope, start } => if t >= *start { slope * (t - start) } else { 0.0 },
+                    BlockKind::Inport { value } => rs.inports.get(&b.id).and_then(|v| v.get(k).copied()).unwrap_or_else(|| value.get(k)),
+                    BlockKind::Gain { k: g } => g.get(k) * u(0),
+                    BlockKind::Sum { signs } => signs
+                        .chars()
+                        .filter(|c| matches!(c, '+' | '-'))
+                        .enumerate()
+                        .map(|(p, s)| if s == '-' { -u(p) } else { u(p) })
+                        .sum(),
+                    BlockKind::Product => u(0) * u(1),
+                    BlockKind::MinMax { function, .. } => (1..nin).fold(u(0), |a, p| minmax(*function, a, u(p))),
+                    BlockKind::Abs => {
+                        if upd.memoryless {
+                            rs.modes[mi] = if u(0) < 0.0 { -1 } else { 1 };
+                        }
+                        if rs.modes[mi] < 0 { -u(0) } else { u(0) }
+                    }
+                    BlockKind::Sign => {
+                        if upd.memoryless {
+                            let v = u(0);
+                            rs.modes[mi] = if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 };
+                        }
+                        rs.modes[mi] as f64
+                    }
+                    BlockKind::Saturation { lower, upper } => {
+                        if upd.memoryless {
+                            let v = u(0);
+                            rs.modes[mi] = if v < *lower { -1 } else if v > *upper { 1 } else { 0 };
+                        }
+                        match rs.modes[mi] {
+                            -1 => *lower,
+                            1 => *upper,
+                            _ => u(0),
+                        }
+                    }
+                    BlockKind::DeadZone { start, end } => {
+                        if upd.memoryless {
+                            let v = u(0);
+                            rs.modes[mi] = if v < *start { -1 } else if v > *end { 1 } else { 0 };
+                        }
+                        match rs.modes[mi] {
+                            -1 => u(0) - start,
+                            1 => u(0) - end,
+                            _ => 0.0,
+                        }
+                    }
+                    BlockKind::Quantizer { interval } => {
+                        if upd.memoryless {
+                            rs.modes[mi] = (u(0) / interval).round().clamp(-1e15, 1e15) as i64;
+                        }
+                        interval * rs.modes[mi] as f64
+                    }
+                    BlockKind::Switch { threshold } => {
+                        if upd.memoryless {
+                            rs.modes[mi] = (u(1) >= *threshold) as i64;
+                        }
+                        if rs.modes[mi] == 1 { u(0) } else { u(2) }
+                    }
+                    BlockKind::Relay { on_point, off_point, on_value, off_value } => {
+                        if upd.relay {
+                            if rs.modes[mi] == 0 && u(0) >= *on_point {
+                                rs.modes[mi] = 1;
+                            } else if rs.modes[mi] == 1 && u(0) <= *off_point {
+                                rs.modes[mi] = 0;
+                            }
+                        }
+                        if rs.modes[mi] == 1 { *on_value } else { *off_value }
+                    }
+                    BlockKind::Relational { op } => {
+                        if upd.memoryless {
+                            rs.modes[mi] = op.eval(u(0), u(1)) as i64;
+                        }
+                        rs.modes[mi] as f64
+                    }
+                    BlockKind::Logic { op, .. } => {
+                        if upd.memoryless {
+                            rs.modes[mi] = op.eval((0..nin).map(|p| u(p) != 0.0)) as i64;
+                        }
+                        rs.modes[mi] as f64
+                    }
+                    BlockKind::Lookup1d { table, .. } => {
+                        let ax = &self.axes[&i][0];
+                        let xin = u(0);
+                        if upd.memoryless {
+                            rs.modes[mi] = ax.region(xin) as i64;
+                        }
+                        let (j0, j1, wt) = ax.weights(rs.modes[mi] as usize, xin);
+                        table[j0] + wt * (table[j1] - table[j0])
+                    }
+                    BlockKind::Lookup2d { table, .. } => {
+                        let ax = &self.axes[&i];
+                        let (xr, xc) = (u(0), u(1));
+                        if upd.memoryless {
+                            rs.modes[mi] = ax[0].region(xr) as i64;
+                            rs.modes[mi + 1] = ax[1].region(xc) as i64;
+                        }
+                        let (r0, r1, wr) = ax[0].weights(rs.modes[mi] as usize, xr);
+                        let (c0, c1, wc) = ax[1].weights(rs.modes[mi + 1] as usize, xc);
+                        let v0 = table[r0][c0] + wc * (table[r0][c1] - table[r0][c0]);
+                        let v1 = table[r1][c0] + wc * (table[r1][c1] - table[r1][c0]);
+                        v0 + wr * (v1 - v0)
+                    }
+                    BlockKind::Backlash { width, .. } => {
+                        let h = 0.5 * width;
+                        let clamp = |m: f64| if m < u(0) - h { u(0) - h } else if m > u(0) + h { u(0) + h } else { m };
+                        if upd.relay {
+                            rs.xd[od + k] = clamp(rs.xd[od + k]);
+                        }
+                        clamp(rs.xd[od + k])
+                    }
+                    BlockKind::Integrator { .. } => x[o + k],
+                    BlockKind::Pid { kp, ki, kd, n } => {
+                        let e = u(0);
+                        kp * e + ki * x[o + k] + kd * n * (e - x[o + w + k])
+                    }
+                    BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::Zoh { .. } | BlockKind::RateLimiter { .. } => {
+                        if rs.hit[i] {
+                            rs.held[at] = match &b.kind {
+                                BlockKind::Zoh { .. } => u(0),
+                                BlockKind::RateLimiter { rising, falling, .. } => {
+                                    let prev = rs.xd[od + k];
+                                    let ts = self.sample_time[i].unwrap_or(0.0);
+                                    rate_limit(prev, u(0), falling * ts, rising * ts)
+                                }
+                                _ => rs.xd[od + k],
+                            };
+                        }
+                        rs.held[at]
+                    }
+                    _ => unreachable!("{} handled above", b.kind.type_name()),
+                };
+                y[at] = v;
+            }
         }
     }
 
@@ -478,17 +883,24 @@ impl Compiled {
         for (i, b) in self.model.blocks.iter().enumerate() {
             let o = self.state_offset[i];
             match &b.kind {
-                BlockKind::Integrator { .. } => dx[o] = y[self.inputs[i][0]],
+                BlockKind::Integrator { .. } => {
+                    for k in 0..self.width(i) {
+                        dx[o + k] = y[self.in_idx(i, 0, k)];
+                    }
+                }
                 BlockKind::Pid { n, .. } => {
-                    let e = y[self.inputs[i][0]];
-                    dx[o] = e;
-                    dx[o + 1] = n * (e - x[o + 1]);
+                    let w = self.width(i);
+                    for k in 0..w {
+                        let e = y[self.in_idx(i, 0, k)];
+                        dx[o + k] = e;
+                        dx[o + w + k] = n * (e - x[o + w + k]);
+                    }
                 }
                 BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
                     let s = &self.ss[&i];
-                    let u = y[self.inputs[i][0]];
-                    for r in 0..s.b.len() {
-                        dx[o + r] = s.a[r].iter().enumerate().map(|(k, a)| a * x[o + k]).sum::<f64>() + s.b[r] * u;
+                    for r in 0..s.n() {
+                        dx[o + r] = s.a[r].iter().enumerate().map(|(j, a)| a * x[o + j]).sum::<f64>()
+                            + s.b[r].iter().enumerate().map(|(q, b)| b * y[self.in_idx(i, 0, q)]).sum::<f64>();
                     }
                 }
                 _ => {}
@@ -504,18 +916,21 @@ impl Compiled {
             }
             rs.hit[i] = false;
             let od = self.dstate_offset[i];
-            let u = || y[self.inputs[i][0]];
-            match &b.kind {
-                BlockKind::UnitDelay { .. } => rs.xd[od] = u(),
-                BlockKind::DiscreteIntegrator { k, .. } => rs.xd[od] += k * self.sample_time[i].unwrap_or(0.0) * u(),
-                BlockKind::DiscreteTf { .. } => {
-                    let s = &self.ss[&i];
-                    let n = s.b.len();
-                    let next: Vec<f64> =
-                        (0..n).map(|r| s.a[r].iter().enumerate().map(|(k, a)| a * rs.xd[od + k]).sum::<f64>() + s.b[r] * u()).collect();
-                    rs.xd[od..od + n].copy_from_slice(&next);
+            for k in 0..self.width(i) {
+                let u = y[self.in_idx(i, 0, k)];
+                match &b.kind {
+                    BlockKind::UnitDelay { .. } => rs.xd[od + k] = u,
+                    BlockKind::DiscreteIntegrator { k: g, .. } => rs.xd[od + k] += g * self.sample_time[i].unwrap_or(0.0) * u,
+                    BlockKind::RateLimiter { .. } => rs.xd[od + k] = rs.held[self.out_idx(i, k)],
+                    BlockKind::DiscreteTf { .. } => {
+                        let s = &self.ss[&i];
+                        let n = s.n();
+                        let next: Vec<f64> =
+                            (0..n).map(|r| s.a[r].iter().enumerate().map(|(j, a)| a * rs.xd[od + j]).sum::<f64>() + s.b[r][0] * u).collect();
+                        rs.xd[od..od + n].copy_from_slice(&next);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -524,18 +939,40 @@ impl Compiled {
     pub fn zc_values(&self, t: f64, y: &[f64], rs: &RunState, g: &mut Vec<f64>) {
         g.clear();
         for z in &self.zcs {
-            let i = z.block;
-            let u = |p: usize| y[self.inputs[i][p]];
+            let (i, k) = (z.block, z.k);
+            let u = |p: usize| y[self.in_idx(i, p, k)];
+            let mi = self.mode_offset[i] + k * self.modes_per_elem[i];
+            let bound = |lo: Option<f64>, hi: Option<f64>, x: f64, upper: bool| match (upper, lo, hi) {
+                (false, Some(b), _) | (true, _, Some(b)) => x - b,
+                // no bound on this side: never crosses
+                (false, None, _) => 1.0,
+                (true, _, None) => -1.0,
+            };
             g.push(match (z.kind, &self.model.blocks[i].kind) {
                 (ZcKind::Lower, BlockKind::Saturation { lower, .. }) => u(0) - lower,
                 (ZcKind::Upper, BlockKind::Saturation { upper, .. }) => u(0) - upper,
+                (ZcKind::Lower, BlockKind::DeadZone { start, .. }) => u(0) - start,
+                (ZcKind::Upper, BlockKind::DeadZone { end, .. }) => u(0) - end,
                 (ZcKind::Input, _) => u(0),
                 (ZcKind::Control, BlockKind::Switch { threshold }) => u(1) - threshold,
                 (ZcKind::Relay, BlockKind::Relay { on_point, off_point, .. }) => {
-                    if rs.modes[i] == 1 { u(0) - off_point } else { u(0) - on_point }
+                    if rs.modes[mi] == 1 { u(0) - off_point } else { u(0) - on_point }
                 }
                 (ZcKind::Time(time), _) => t - time,
+                (ZcKind::Pulse, BlockKind::Pulse { period, duty, delay, .. }) => t - pulse_edge_time(rs.modes[mi], *period, *duty, *delay),
                 (ZcKind::Reset(_), _) => u(1),
+                (ZcKind::SegLo(_) | ZcKind::SegHi(_), BlockKind::Quantizer { interval }) => {
+                    let m = rs.modes[mi] as f64;
+                    let upper = matches!(z.kind, ZcKind::SegHi(_));
+                    u(0) - interval * (m + if upper { 0.5 } else { -0.5 })
+                }
+                (ZcKind::SegLo(d) | ZcKind::SegHi(d), _) => {
+                    let d = d as usize;
+                    let (lo, hi) = self.axes[&i][d].region_bounds(rs.modes[mi + d] as usize);
+                    bound(lo, hi, u(d), matches!(z.kind, ZcKind::SegHi(_)))
+                }
+                (ZcKind::Compare, _) => u(0) - u(1),
+                (ZcKind::LogicIn(p), _) => u(p),
                 _ => unreachable!(),
             });
         }
@@ -548,7 +985,7 @@ impl Compiled {
         for (j, z) in self.zcs.iter().enumerate() {
             if let ZcKind::Reset(_) = z.kind {
                 if z.kind.fired(g0[j], g[j]) {
-                    x[self.state_offset[z.block]] = y[self.inputs[z.block][2]];
+                    x[self.state_offset[z.block] + z.k] = y[self.in_idx(z.block, 2, z.k)];
                     any = true;
                 }
             }
@@ -556,17 +993,36 @@ impl Compiled {
         any
     }
 
-    /// Which blocks get recorded.
-    pub fn recorded(&self) -> Vec<usize> {
-        let r: Vec<usize> = self
-            .model
-            .blocks
+    /// The recorded signals: per recorded block, its id and its (name, position in `y`) pairs.
+    pub fn recorded(&self) -> Vec<(String, Vec<(String, usize)>)> {
+        let blocks = &self.model.blocks;
+        let named = |base: &str, s: usize| -> Vec<(String, usize)> {
+            let w = self.sig_w[s];
+            (0..w).map(|k| (if w == 1 { base.to_string() } else { format!("{base}[{}]", k + 1) }, self.sig_off[s] + k)).collect()
+        };
+        let sinks: Vec<_> = blocks
             .iter()
             .enumerate()
             .filter(|(_, b)| matches!(b.kind, BlockKind::Scope | BlockKind::Outport))
-            .map(|(i, _)| i)
+            .map(|(i, b)| (b.id.clone(), named(&b.id, self.inputs[i][0])))
             .collect();
-        if r.is_empty() { (0..self.model.blocks.len()).collect() } else { r }
+        if !sinks.is_empty() {
+            return sinks;
+        }
+        blocks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.outs[*i].is_empty())
+            .map(|(i, b)| {
+                let several = self.outs[i].len() > 1;
+                let sig = self.outs[i]
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(p, &s)| named(&if several { format!("{}:{}", b.id, p + 1) } else { b.id.clone() }, s))
+                    .collect();
+                (b.id.clone(), sig)
+            })
+            .collect()
     }
 
     pub fn n_steps(&self) -> usize {
@@ -598,6 +1054,158 @@ impl Compiled {
     }
 }
 
+fn minmax(f: MinMaxFn, a: f64, b: f64) -> f64 {
+    match f {
+        MinMaxFn::Min => if b < a { b } else { a },
+        MinMaxFn::Max => if b > a { b } else { a },
+    }
+}
+
+/// One rate-limiter sample: `prev` moved towards `u` by at most `lo..hi` (NaN `prev`: the
+/// first sample, which passes `u` through).
+pub fn rate_limit(prev: f64, u: f64, lo: f64, hi: f64) -> f64 {
+    if prev.is_nan() {
+        return u;
+    }
+    let d = u - prev;
+    prev + if d < lo { lo } else if d > hi { hi } else { d }
+}
+
+/// Width of every signal. Propagates from sources through element-wise blocks; in a loop
+/// whose width cannot be decided, an integrator or delay without a vector `x0` is scalar.
+fn infer_widths(model: &Model, inputs: &[Vec<usize>], outs: &[Vec<usize>], nsig: usize, ss: &HashMap<usize, Ss>) -> Result<Vec<usize>, String> {
+    let mut w: Vec<Option<usize>> = vec![None; nsig];
+    let nb = model.blocks.len();
+    let mut done = vec![false; nb];
+    loop {
+        let mut progress = false;
+        for i in 0..nb {
+            if done[i] {
+                continue;
+            }
+            let inw: Vec<Option<usize>> = inputs[i].iter().map(|&s| w[s]).collect();
+            if let Some(ws) = out_widths(&model.blocks[i], ss.get(&i), &inw, false)? {
+                for (p, &s) in outs[i].iter().enumerate() {
+                    w[s] = Some(ws[p]);
+                }
+                done[i] = true;
+                progress = true;
+            }
+        }
+        if done.iter().all(|d| *d) {
+            break;
+        }
+        if !progress {
+            // break a loop at its first state block
+            let i = (0..nb)
+                .find(|&i| {
+                    !done[i]
+                        && matches!(
+                            model.blocks[i].kind,
+                            BlockKind::Integrator { .. } | BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::Pid { .. }
+                        )
+                })
+                .or_else(|| (0..nb).find(|&i| !done[i]))
+                .unwrap();
+            let inw: Vec<Option<usize>> = inputs[i].iter().map(|&s| w[s]).collect();
+            let ws = out_widths(&model.blocks[i], ss.get(&i), &inw, true)?.unwrap_or_else(|| vec![1; outs[i].len()]);
+            for (p, &s) in outs[i].iter().enumerate() {
+                w[s] = Some(ws[p]);
+            }
+            done[i] = true;
+        }
+    }
+    let w: Vec<usize> = w.into_iter().map(|v| v.unwrap_or(1)).collect();
+    // check every block against the final widths
+    for (i, b) in model.blocks.iter().enumerate() {
+        let inw: Vec<Option<usize>> = inputs[i].iter().map(|&s| Some(w[s])).collect();
+        let ws = out_widths(b, ss.get(&i), &inw, true)?.unwrap_or_default();
+        let have: Vec<usize> = outs[i].iter().map(|&s| w[s]).collect();
+        if ws != have {
+            return Err(format!(
+                "{}: its inputs give an output of width {} but it feeds back a signal of width {} — give one integrator or delay in the loop a vector x0 of the right length",
+                b.id,
+                ws.first().copied().unwrap_or(0),
+                have.first().copied().unwrap_or(0)
+            ));
+        }
+    }
+    Ok(w)
+}
+
+/// Output widths of a block for its input widths (None while they are not all known).
+fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], force: bool) -> Result<Option<Vec<usize>>, String> {
+    let id = &b.id;
+    let known: Option<Vec<usize>> = inw.iter().copied().collect();
+    let bc = |extra: &[usize]| -> Result<Option<Vec<usize>>, String> {
+        let Some(k) = &known else { return Ok(None) };
+        let all: Vec<usize> = k.iter().chain(extra).copied().collect();
+        match broadcast(&all) {
+            Some(w) => Ok(Some(vec![w])),
+            None => Err(format!(
+                "{id}: input and parameter widths {} do not match (each must be 1 or the same length)",
+                all.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
+            )),
+        }
+    };
+    // state blocks: the width also follows from a vector x0, or is forced scalar in a loop
+    let stateful = |x0: usize| -> Result<Option<Vec<usize>>, String> {
+        match &known {
+            Some(k) => {
+                let w = broadcast(&[k[0], x0]).ok_or_else(|| format!("{id}: x0 has {x0} elements but the input has width {}", k[0]))?;
+                if k.len() > 1 && broadcast(&k[1..].iter().copied().chain([w]).collect::<Vec<_>>()) != Some(w) {
+                    return Err(format!("{id}: the reset inputs must be scalar or as wide as the input ({w})"));
+                }
+                Ok(Some(vec![w]))
+            }
+            None if x0 > 1 || force => Ok(Some(vec![x0])),
+            None => Ok(None),
+        }
+    };
+    let scalar_in = |what: &str| -> Result<Option<Vec<usize>>, String> {
+        match &known {
+            Some(k) if k.iter().any(|&w| w != 1) => Err(format!("{id}: {what} has a scalar input (got width {})", k[0])),
+            _ => Ok(Some(vec![1])),
+        }
+    };
+    Ok(match &b.kind {
+        BlockKind::Constant { value } | BlockKind::Inport { value } => {
+            if value.is_empty() {
+                return Err(format!("{id}: the value must not be empty"));
+            }
+            Some(vec![value.len()])
+        }
+        BlockKind::Step { .. } | BlockKind::Sine { .. } | BlockKind::Ramp { .. } | BlockKind::Pulse { .. } => Some(vec![1]),
+        BlockKind::TransferFn { .. } => scalar_in("a transfer function")?,
+        BlockKind::DiscreteTf { .. } => scalar_in("a discrete transfer function")?,
+        BlockKind::StateSpace { .. } => {
+            let s = ss.unwrap();
+            if let Some(k) = &known {
+                if k[0] != s.m() && !(k[0] == 1 && s.m() == 1) {
+                    return Err(format!("{id}: B and D have {} input column(s) but the input has width {}", s.m(), k[0]));
+                }
+            }
+            Some(vec![s.p()])
+        }
+        BlockKind::Scope | BlockKind::Outport => Some(vec![]),
+        BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
+        BlockKind::Mux { .. } => known.map(|k| vec![k.iter().sum()]),
+        BlockKind::Demux { outputs } => match &known {
+            Some(k) if *outputs == 0 || k[0] % outputs != 0 => {
+                return Err(format!("{id}: an input of width {} cannot be split into {outputs} equal parts", k[0]));
+            }
+            Some(k) => Some(vec![k[0] / outputs; *outputs]),
+            None => None,
+        },
+        BlockKind::Sum { .. } | BlockKind::MinMax { .. } if inw.len() == 1 => known.map(|_| vec![1]),
+        BlockKind::Gain { k } => bc(&[k.len()])?,
+        BlockKind::Integrator { x0, .. } | BlockKind::UnitDelay { x0, .. } | BlockKind::DiscreteIntegrator { x0, .. } => stateful(x0.len())?,
+        BlockKind::Backlash { x0, .. } => bc(&[x0.len()])?,
+        BlockKind::Pid { .. } => stateful(1)?,
+        _ => bc(&[])?,
+    })
+}
+
 /// Simulation context: the compiled model plus everything that changes while it runs.
 struct Sim<'a> {
     c: &'a Compiled,
@@ -605,8 +1213,12 @@ struct Sim<'a> {
     y: Vec<f64>,
     /// Mode handling during solver stages.
     stage: Upd,
-    rec: Vec<usize>,
+    /// Recorded signals: (name, position in `y`).
+    rec: Vec<(String, usize)>,
     out: SimResult,
+    /// Called after every recorded point; returning false stops the simulation.
+    observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>,
+    stopped: bool,
 }
 
 impl Rhs for Sim<'_> {
@@ -618,15 +1230,17 @@ impl Rhs for Sim<'_> {
 }
 
 impl<'a> Sim<'a> {
-    fn new(c: &'a Compiled, stage: Upd) -> Sim<'a> {
-        let rec = c.recorded();
+    fn new(c: &'a Compiled, stage: Upd, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Sim<'a> {
+        let groups = c.recorded();
+        let rec: Vec<(String, usize)> = groups.iter().flat_map(|(_, v)| v.iter().cloned()).collect();
         let out = SimResult {
             t: Vec::new(),
-            signals: rec.iter().map(|&i| (c.model.blocks[i].id.clone(), Vec::new())).collect(),
+            signals: rec.iter().map(|(n, _)| (n.clone(), Vec::new())).collect(),
+            groups: groups.into_iter().map(|(id, v)| (id, v.into_iter().map(|(n, _)| n).collect())).collect(),
             events: Vec::new(),
             stats: SimStats::default(),
         };
-        Sim { c, rs: c.initial_run_state(), y: vec![0.0; c.model.blocks.len()], stage, rec, out }
+        Sim { c, rs: c.initial_run_state(), y: vec![0.0; c.ny], stage, rec, out, observer, stopped: false }
     }
 
     fn eval(&mut self, t: f64, x: &[f64], upd: Upd) {
@@ -636,8 +1250,13 @@ impl<'a> Sim<'a> {
     /// Record the current outputs `y` at time t.
     fn record(&mut self, t: f64) {
         self.out.t.push(t);
-        for &i in &self.rec {
-            self.out.signals.get_mut(&self.c.model.blocks[i].id).unwrap().push(self.y[i]);
+        for (name, at) in &self.rec {
+            self.out.signals.get_mut(name).unwrap().push(self.y[*at]);
+        }
+        if let Some(f) = self.observer.as_mut() {
+            if !f(&self.out) {
+                self.stopped = true;
+            }
         }
     }
 
@@ -649,18 +1268,31 @@ impl<'a> Sim<'a> {
 
 /// Simulate a model with its solver.
 pub fn simulate(model: &Model) -> Result<SimResult, String> {
-    let c = Compiled::new(model)?;
+    run(&Compiled::new(model)?, None)
+}
+
+/// Simulate a model, calling `observer` with the results so far after every recorded point
+/// (for live plots). The observer returns false to stop the simulation, which then ends
+/// with the error [`STOPPED`].
+pub fn simulate_observed(model: &Model, observer: &mut dyn FnMut(&SimResult) -> bool) -> Result<SimResult, String> {
+    run(&Compiled::new(model)?, Some(observer))
+}
+
+/// Error message of a simulation stopped by its observer.
+pub const STOPPED: &str = "simulation stopped";
+
+fn run<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Result<SimResult, String> {
     match c.model.solver {
-        Solver::Euler | Solver::Rk4 => run_fixed(&c),
-        Solver::Dopri45 | Solver::Rosenbrock | Solver::Rodas4 => run_adaptive(&c),
+        Solver::Euler | Solver::Rk4 => run_fixed(c, observer),
+        Solver::Dopri45 | Solver::Rosenbrock | Solver::Rodas4 => run_adaptive(c, observer),
     }
 }
 
-fn run_fixed(c: &Compiled) -> Result<SimResult, String> {
+fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Result<SimResult, String> {
     let div = c.step_divisors()?;
     let nx = c.n_states;
     let dt = c.model.dt;
-    let mut sim = Sim::new(c, Upd::MINOR);
+    let mut sim = Sim::new(c, Upd::MINOR, observer);
     let mut x = c.initial_state();
     let resets: Vec<usize> = (0..c.zcs.len()).filter(|&j| matches!(c.zcs[j].kind, ZcKind::Reset(_))).collect();
     // previous trigger values (NaN: no crossing on the first step)
@@ -676,7 +1308,7 @@ fn run_fixed(c: &Compiled) -> Result<SimResult, String> {
         sim.eval(t, &x, Upd::ALL);
         if !resets.is_empty() {
             for &j in &resets {
-                znow[j] = sim.y[c.inputs[c.zcs[j].block][1]];
+                znow[j] = sim.y[c.in_idx(c.zcs[j].block, 1, c.zcs[j].k)];
             }
             if c.apply_resets(&zprev, &znow, &sim.y, &mut x) {
                 sim.eval(t, &x, Upd::ALL);
@@ -684,11 +1316,16 @@ fn run_fixed(c: &Compiled) -> Result<SimResult, String> {
             std::mem::swap(&mut zprev, &mut znow);
         }
         sim.record(t);
+        if sim.stopped {
+            return Err(STOPPED.into());
+        }
         if step == steps {
             break;
         }
         c.discrete_update(&sim.y, &mut sim.rs);
         sim.out.stats.steps += 1;
+        // the first stage reuses the major-step evaluation of the outputs above
+        sim.out.stats.rhs_evals += 1;
         match c.model.solver {
             Solver::Euler => {
                 c.derivatives(&x, &sim.y, &mut k1);
@@ -719,7 +1356,7 @@ fn run_fixed(c: &Compiled) -> Result<SimResult, String> {
     Ok(sim.out)
 }
 
-fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
+fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Result<SimResult, String> {
     let m = &c.model;
     let rtol = m.rtol.unwrap_or(1e-6);
     let atol = m.atol.unwrap_or(1e-8);
@@ -742,6 +1379,9 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
         Some(_) => return Err("max_step must be > 0".into()),
         None => (t_end / 10.0).max(f64::MIN_POSITIVE),
     };
+    // without continuous states nothing limits the step size, so a zero crossing could be
+    // stepped over: take output-interval steps
+    let hmax = if c.n_states == 0 { hmax.min(dt) } else { hmax };
     let gtol = 1e-9 * dt; // grid matching tolerance
 
     // distinct sample rates and, per rate, the index of its next hit
@@ -758,7 +1398,7 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
     }
     let mut rate_k = vec![0u64; rates.len()];
 
-    let mut sim = Sim::new(c, Upd::FROZEN);
+    let mut sim = Sim::new(c, Upd::FROZEN, observer);
     let mut x = c.initial_state();
     let n = x.len();
     let mut t = 0.0;
@@ -804,6 +1444,9 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
         if (grid_k as f64 * dt - t).abs() <= gtol {
             sim.record(t);
             grid_k += 1;
+        }
+        if sim.stopped {
+            return Err(STOPPED.into());
         }
         if t >= t_end - 1e-12 * t_end.max(1.0) {
             break;
@@ -880,12 +1523,24 @@ fn run_adaptive(c: &Compiled) -> Result<SimResult, String> {
 
         // ---- zero crossings in (t, t1] ----
         sim.zc(t1, &step.x1, &mut g1);
-        let fired: Vec<usize> = (0..g1.len()).filter(|&j| c.zcs[j].kind.fired(g0[j], g1[j])).collect();
+        let mut fired: Vec<usize> = (0..g1.len()).filter(|&j| c.zcs[j].kind.fired(g0[j], g1[j])).collect();
+        // a function that crosses and returns within the step is caught at its midpoint
+        let mut t_hi = t1;
+        if !c.zcs.is_empty() {
+            let tm = t + 0.5 * (t1 - t);
+            step.dense.eval((tm - t) / hh, &mut xm);
+            sim.zc(tm, &xm, &mut gm);
+            let at_mid: Vec<usize> = (0..gm.len()).filter(|&j| c.zcs[j].kind.fired(g0[j], gm[j])).collect();
+            if !at_mid.is_empty() {
+                fired = at_mid;
+                t_hi = tm;
+            }
+        }
         let (tn, event) = if fired.is_empty() {
             (t1, false)
         } else {
             // bisection for the first time any of them has fired
-            let (mut lo, mut hi) = (t, t1);
+            let (mut lo, mut hi) = (t, t_hi);
             for _ in 0..200 {
                 if hi - lo <= 4.0 * f64::EPSILON * hi.abs().max(1e-300) + 1e-15 * dt {
                     break;

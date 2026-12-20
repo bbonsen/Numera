@@ -10,21 +10,63 @@ pub mod model;
 pub mod ode;
 
 pub use codegen::{generate_c, GeneratedCode};
-pub use engine::{simulate, Compiled, SimResult, SimStats};
+pub use engine::{simulate, simulate_observed, Compiled, SimResult, SimStats, STOPPED};
 pub use model::{flatten, Block, BlockKind, Model, Reset, Solver};
 
 use numera_core::{Error, Interpreter, Matrix, Value};
 
 /// A line plot of every recorded signal against time.
 pub fn result_figure(title: &str, r: &SimResult) -> numera_core::plot::Figure {
+    let names: Vec<&str> = r.groups.iter().flat_map(|(_, v)| v.iter().map(String::as_str)).collect();
+    signals_figure(title, r, &names, None, 1)
+}
+
+/// A line plot of the named signals; `xlim` fixes the time axis and every `stride`-th point
+/// is drawn (cheaper previews of long results).
+pub fn signals_figure(title: &str, r: &SimResult, names: &[&str], xlim: Option<(f64, f64)>, stride: usize) -> numera_core::plot::Figure {
     use numera_core::plot::{Figure, PlotKind, Series};
+    let stride = stride.max(1);
+    let pick = |v: &[f64]| -> Vec<f64> {
+        let mut out: Vec<f64> = v.iter().step_by(stride).copied().collect();
+        // keep the last point so the trace reaches the current time
+        if stride > 1 && !(v.len() - 1).is_multiple_of(stride) {
+            out.extend(v.last());
+        }
+        out
+    };
     Figure {
         title: Some(title.to_string()),
         xlabel: Some("time [s]".into()),
         grid: true,
-        series: r.signals.iter().map(|(k, v)| Series { x: r.t.clone(), y: v.clone(), label: Some(k.clone()), kind: PlotKind::Line }).collect(),
+        xlim,
+        series: names
+            .iter()
+            .filter_map(|n| r.signals.get(*n).map(|v| (n, v)))
+            .map(|(n, v)| Series { x: pick(&r.t), y: pick(v), label: Some(n.to_string()), kind: PlotKind::Line })
+            .collect(),
         ..Default::default()
     }
+}
+
+/// The editor's plots of a result: one figure per scope (all elements of a vector signal
+/// together) and one for all outports.
+pub fn scope_figures(c: &Compiled, r: &SimResult, xlim: Option<(f64, f64)>, max_points: usize) -> Vec<numera_core::plot::Figure> {
+    let stride = if max_points == 0 { 1 } else { r.t.len().div_ceil(max_points).max(1) };
+    let mut figs = Vec::new();
+    let mut outs: Vec<&str> = Vec::new();
+    for (id, names) in &r.groups {
+        let is_outport = c.model.blocks.iter().any(|b| &b.id == id && matches!(b.kind, BlockKind::Outport));
+        if is_outport {
+            outs.extend(names.iter().map(String::as_str));
+        } else {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            figs.push(signals_figure(id, r, &names, xlim, stride));
+        }
+    }
+    if !outs.is_empty() {
+        figs.push(signals_figure("outports", r, &outs, xlim, stride));
+    }
+    figs
 }
 
 /// Parse a model from JSON text.

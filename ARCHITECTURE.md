@@ -352,10 +352,19 @@ not done: lazy queries, out-of-core data, HDF5/MAT/Excel, dates, categorical typ
      accurate Jacobian, so it uses central differences. Like all Rosenbrock methods it loses order
      on Prothero–Robinson-type problems (stiff decay towards a time-dependent forcing): it is
      still accurate there, just with more steps than its order suggests.
-   - **Zero crossings** — saturation, switch, relay (with hysteresis), sign, abs, step and
-     integrator reset keep their mode frozen during an adaptive step. When a zero-crossing
-     function changes sign, the crossing is located by bisection on the dense output, the step
-     is cut there, modes are updated, resets applied, and both sides of the jump are recorded.
+   - **Zero crossings** — saturation, dead zone, switch, relay (with hysteresis), backlash,
+     quantizer, sign, abs, min/max, relational and logic operators, lookup-table segments, step,
+     pulse edges and integrator reset keep their mode frozen during an adaptive step. When a
+     zero-crossing function changes sign, the crossing is located by bisection on the dense
+     output, the step is cut there, modes are updated, resets applied, and both sides of the jump
+     are recorded. Zero-crossing functions are also checked at each step's midpoint, so a signal
+     that crosses a threshold and comes back within one step is caught; models without
+     continuous states take steps of at most `dt`.
+   - **Lookup tables** — each axis is divided into *regions* (for linear interpolation the
+     intervals between breakpoints; for `nearest` the midpoints; for `previous` the breakpoints;
+     with `extrap: clip` the ends are regions of their own). The region is a block mode, so a
+     kink in the table is an event and the solver never steps across it with a stale segment.
+     1-D tables interpolate within the region; 2-D tables are bilinear.
    - **Multirate discrete blocks** — unit delay, discrete integrator, zero-order hold and
      discrete transfer function each have a sample time `ts` (default `dt`). At a hit the block
      computes its output (with feedthrough for ZOH and biproper discrete TFs), holds it until the
@@ -371,24 +380,44 @@ not done: lazy queries, out-of-core data, HDF5/MAT/Excel, dates, categorical typ
      can grow by 100× when the step doubles.) Dormand–Prince's 4th-order interpolant needs no cap.
 5. Results: the `dt` output grid (plus event times), events and solver statistics.
 
-Tests (`crates/numera-sim/tests/solvers.rs`) check each solver against analytic or reference
+**Vector signals.** Every output port carries a signal with a *width*, inferred by a fixpoint
+over the blocks (sources take the width of their parameters, element-wise blocks the widest
+input, mux the sum and demux the split; a feedback loop is broken at the first state block,
+which takes the width of its `x0`), then checked: inputs of an element-wise block must have the
+same width or width 1 (scalars and scalar parameters broadcast). The signal vector `y` is flat;
+each block's modes and zero crossings are per element. State space is MIMO (`b` n×m, `c` p×n,
+`d` p×m). Scopes and the CLI show elements as `id[k]` (1-based).
+
+**Live scopes.** `simulate_observed` calls an observer after each recorded output point; it can
+stop the run. The kernel runs a simulation on a background thread (`simulate_model_start`),
+keeps a snapshot updated every 100 ms, and `simulate_model_poll` returns the scope figures
+rendered from it (x axis fixed at 0..`t_end`, at most 1500 points per trace) until the final
+result is ready; `simulate_model_stop` stops the run.
+
+Tests (`crates/numera-sim/tests/solvers.rs`, `blocks.rs`) check each solver against analytic or reference
 solutions: harmonic oscillator, tolerance scaling, a stiff linear problem with exact solution
 `cos t`, the Robertson chemical kinetics problem (Rodas4 to 1e-8 relative against the reference),
 Rodas4's 4th-order convergence and dense output (`ode.rs`), a bouncing ball (impact times), saturation /
-relay / switch event times, multirate discrete blocks and subsystem flattening.
+relay / switch event times, multirate discrete blocks and subsystem flattening; every
+memoryless nonlinear block against its formula with all five solvers, pulse event times, rate
+limiter, backlash, vector integrators, MIMO state space against separate transfer functions and
+the width error messages.
 
-Not yet: Pulse, FromData, Function, DeadZone, RateLimiter, Lookup tables, state machines, user
-blocks in Numera script, vector signals, sample-time offsets.
+Not yet: FromData, Function, state machines, user blocks in Numera script, bus signals,
+sample-time offsets.
 
 ### 8.3 Editor (GUI)
 `ui/model-editor.js` / `.css`, opened for `.nmodel.json` files (or **New model**). Palette with
 drag-and-drop, wiring by dragging between ports, a properties panel for block parameters and
 solver settings, subsystems (double-click to open, breadcrumb to go back), undo/redo, pan and
 zoom, auto-layout for models without positions, **Simulate** (one plot per scope, outports
-together) and **Generate C** (view and save the files). Kernel commands: `open_model`,
-`save_model`, `check_model`, `simulate_model`, `codegen_model`.
+together; the plots update while the simulation runs and the button becomes **Stop**) and
+**Generate C** (view and save the files). Vector parameters are typed as `1 2 3`, matrices as
+`0 1; -2 -3`; enumerated parameters (interpolation, operators) are menus. Kernel commands:
+`open_model`, `save_model`, `check_model`, `simulate_model`, `simulate_model_start` /
+`_poll` / `_stop`, `codegen_model`.
 
-Next: orthogonal wire routing, live-updating scopes, "parameter = workspace variable" binding,
+Next: orthogonal wire routing, "parameter = workspace variable" binding,
 copy/paste between subsystems, grouping a selection into a subsystem.
 
 ---
@@ -419,7 +448,8 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
 
 Today: `numera codegen model.json` emits `<name>.c`/`<name>.h` with `<name>_init()` and a fixed-step
 `<name>_step()` (Euler or RK4, as the model specifies), plus a host `main.c` test harness. It
-supports every block kind, flattened subsystems and multirate discrete blocks (step counters
+supports every block kind (lookup tables as `static const` arrays), vector signals (flat
+arrays; vector inports and outports are array fields), flattened subsystems and multirate discrete blocks (step counters
 `K % N`); relays switch and integrator resets fire once per step, as in the fixed-step simulator.
 Adaptive-solver models are refused. Software-in-the-loop tests compile the C and check it against
 the simulator (≤ 1e-9), including a model with every block kind.
@@ -480,7 +510,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). Next: `limit`, Laplace/Z transforms, `dsolve`, assumptions (§5.1) |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`, `pid`/`pidstd`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal` (Krylov/Kalman-decomposition reduction for state space), `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`nichols`/`sigma`/`pzmap`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. MIMO transfer-function matrices (`[G11 G12; G21 G22]`, `G(i,j)`, conversion to and from `ss`), transmission zeros (`tzero`, Rosenbrock pencil via QZ). Time delays (`exp(-T*s)`, `InputDelay`/`OutputDelay`/`IODelay`), exact in `step`/`impulse`/`lsim`/`bode`/`margin` (fractional-step ZOH), `pade`. Kalman filter (`kalman`, `lqe`, with cross-covariance). `pidtune` (P…PIDF, loop shaping toward a crossover and phase margin). Log axes and stacked panels in the SVG renderer. Next: interactive plots in the app (plots session), complex-valued poles once `Value` has complex numbers, delays inside feedback loops (internal delays), `pidtune` for discrete plants, `hinfsyn`/`balred`. |
-| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, codegen for all of them. Next: more blocks (lookup tables, dead zone, rate limiter, pulse), vector signals, live scopes; **event-based state machines (Stateflow-like)**: a chart block with states, hierarchy and parallel states, transitions with events, guards and actions, temporal logic (`after`, `every`), entry/during/exit actions, history junctions, driven by signals and zero-crossing events, with a graphical chart editor, animation during simulation and C code generation (§5). |
+| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, 1-D/2-D lookup tables, dead zone, rate limiter, pulse, backlash, quantizer, MinMax, relational and logic operators, vector signals (mux/demux, MIMO state space), live scopes, codegen for all of them. Next: FromData/From Workspace, user blocks in Numera script, orthogonal wire routing, parameter = workspace variable; **event-based state machines (Stateflow-like)**: a chart block with states, hierarchy and parallel states, transitions with events, guards and actions, temporal logic (`after`, `every`), entry/during/exit actions, history junctions, driven by signals and zero-crossing events, with a graphical chart editor, animation during simulation and C code generation (§5). |
 | **7 — Firmware** | Target packages (STM32, RP2040, ESP32), desktop target packages (Windows, Linux, macOS: a native executable or shared library with a real-time loop, for rapid prototyping, test benches and soft-real-time control), fixed-point, SIL back-to-back tests, HIL hooks. |
 
 ---

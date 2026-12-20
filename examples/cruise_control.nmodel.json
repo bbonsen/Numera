@@ -1,0 +1,238 @@
+{
+  "name": "cruise_control",
+  "dt": 0.05,
+  "t_end": 40,
+  "solver": "dopri45",
+  "blocks": [
+    {
+      "id": "setpoint",
+      "pos": [
+        20,
+        40
+      ],
+      "type": "step",
+      "time": 5,
+      "before": 20,
+      "after": 30
+    },
+    {
+      "id": "ramp_limit",
+      "pos": [
+        170,
+        40
+      ],
+      "type": "rate_limiter",
+      "rising": 1,
+      "falling": -1,
+      "ts": 0.1
+    },
+    {
+      "id": "error",
+      "pos": [
+        320,
+        60
+      ],
+      "type": "sum",
+      "signs": "+-"
+    },
+    {
+      "id": "controller",
+      "pos": [
+        470,
+        60
+      ],
+      "type": "pid",
+      "kp": 0.4,
+      "ki": 0.08,
+      "kd": 0
+    },
+    {
+      "id": "throttle",
+      "pos": [
+        620,
+        60
+      ],
+      "type": "saturation",
+      "lower": 0,
+      "upper": 1
+    },
+    {
+      "id": "engine",
+      "pos": [
+        770,
+        90
+      ],
+      "type": "lookup2d",
+      "row_breakpoints": [
+        0,
+        0.5,
+        1
+      ],
+      "col_breakpoints": [
+        0,
+        20,
+        40
+      ],
+      "table": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          2000,
+          1800,
+          1500
+        ],
+        [
+          4000,
+          3600,
+          3000
+        ]
+      ]
+    },
+    {
+      "id": "v_squared",
+      "pos": [
+        770,
+        240
+      ],
+      "type": "product"
+    },
+    {
+      "id": "drag",
+      "pos": [
+        920,
+        240
+      ],
+      "type": "gain",
+      "k": 0.45
+    },
+    {
+      "id": "net_force",
+      "pos": [
+        920,
+        110
+      ],
+      "type": "sum",
+      "signs": "+-"
+    },
+    {
+      "id": "inv_mass",
+      "pos": [
+        1070,
+        110
+      ],
+      "type": "gain",
+      "k": 0.000833
+    },
+    {
+      "id": "speed",
+      "pos": [
+        1220,
+        110
+      ],
+      "type": "integrator",
+      "x0": 20
+    },
+    {
+      "id": "ref_and_speed",
+      "pos": [
+        1370,
+        40
+      ],
+      "type": "mux",
+      "inputs": 2
+    },
+    {
+      "id": "speeds",
+      "pos": [
+        1520,
+        40
+      ],
+      "type": "scope"
+    },
+    {
+      "id": "throttle_scope",
+      "pos": [
+        770,
+        -60
+      ],
+      "type": "scope"
+    }
+  ],
+  "connections": [
+    [
+      "setpoint",
+      "ramp_limit"
+    ],
+    [
+      "ramp_limit",
+      "error:1"
+    ],
+    [
+      "speed",
+      "error:2"
+    ],
+    [
+      "error",
+      "controller"
+    ],
+    [
+      "controller",
+      "throttle"
+    ],
+    [
+      "throttle",
+      "engine:1"
+    ],
+    [
+      "speed",
+      "engine:2"
+    ],
+    [
+      "speed",
+      "v_squared:1"
+    ],
+    [
+      "speed",
+      "v_squared:2"
+    ],
+    [
+      "v_squared",
+      "drag"
+    ],
+    [
+      "engine",
+      "net_force:1"
+    ],
+    [
+      "drag",
+      "net_force:2"
+    ],
+    [
+      "net_force",
+      "inv_mass"
+    ],
+    [
+      "inv_mass",
+      "speed"
+    ],
+    [
+      "ramp_limit",
+      "ref_and_speed:1"
+    ],
+    [
+      "speed",
+      "ref_and_speed:2"
+    ],
+    [
+      "ref_and_speed",
+      "speeds"
+    ],
+    [
+      "throttle",
+      "throttle_scope"
+    ]
+  ]
+}

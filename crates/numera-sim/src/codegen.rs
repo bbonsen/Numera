@@ -2,10 +2,12 @@
 //!
 //! The generated code is static-memory, allocation-free and deterministic. It mirrors
 //! [`Compiled::outputs`] / [`Compiled::derivatives`] exactly, so simulation and firmware
-//! agree (verified by the software-in-the-loop test in `tests/sil.rs`).
+//! agree (verified by the software-in-the-loop tests in `tests/sil.rs`). Vector signals are
+//! laid out in one array `y` exactly as in the simulator; vector inports and outports are
+//! arrays in the input and output structs.
 
-use crate::engine::{Compiled, ZcKind};
-use crate::model::{BlockKind, Model, Reset, Solver};
+use crate::engine::{rate_limit, Compiled, ZcKind};
+use crate::model::{BlockKind, LogicOp, MinMaxFn, Model, Reset, Solver};
 use std::fmt::Write;
 
 pub struct GeneratedCode {
@@ -23,6 +25,14 @@ fn c_num(v: f64) -> String {
     }
 }
 
+fn c_array(v: &[f64]) -> String {
+    if v.is_empty() {
+        "{ 0.0 }".into()
+    } else {
+        format!("{{ {} }}", v.iter().map(|x| c_num(*x)).collect::<Vec<_>>().join(", "))
+    }
+}
+
 /// C condition for "reset trigger fired" between `zp` (previous) and `z` (current); mirrors
 /// [`crate::engine::crossed`].
 fn c_fired(dir: Reset, zp: &str, z: &str) -> String {
@@ -34,6 +44,77 @@ fn c_fired(dir: Reset, zp: &str, z: &str) -> String {
         Reset::Either => format!("({up} || {down})"),
     }
 }
+
+/// `a0 + c1*a1 + …` for the nonzero coefficients, or `0.0`.
+fn lin(terms: impl Iterator<Item = (f64, String)>) -> String {
+    let t: Vec<String> = terms.filter(|(c, _)| *c != 0.0).map(|(c, v)| format!("{} * {v}", c_num(c))).collect();
+    if t.is_empty() { "0.0".into() } else { t.join(" + ") }
+}
+
+const HELPERS_LOOKUP: &str = r#"/* Lookup tables: region of x among the bounds B, then the table indices and weight in that
+ * region (kind 0: linear, clipped; 1: linear, extrapolated; 2: nearest; 3: previous). */
+static int nm_region(real_t x, const real_t *B, int nb)
+{
+    int r = 0;
+    while (r < nb && x >= B[r]) ++r;
+    return r;
+}
+
+static void nm_weights(real_t x, const real_t *bp, int n, int kind, int r, int *j0, int *j1, real_t *w)
+{
+    int j;
+    if (kind == 0) {
+        if (r == 0) { *j0 = 0; *j1 = 0; *w = 0.0; return; }
+        if (r == n) { *j0 = n - 1; *j1 = n - 1; *w = 0.0; return; }
+        j = r - 1;
+    } else if (kind == 1) {
+        j = r;
+    } else {
+        *j0 = r; *j1 = r; *w = 0.0; return;
+    }
+    *j0 = j; *j1 = j + 1;
+    *w = (x - bp[j]) / (bp[j + 1] - bp[j]);
+}
+
+static real_t nm_lookup1(real_t x, const real_t *bp, int n, const real_t *B, int nb, int kind, const real_t *T)
+{
+    int j0, j1;
+    real_t w;
+    nm_weights(x, bp, n, kind, nm_region(x, B, nb), &j0, &j1, &w);
+    return T[j0] + w * (T[j1] - T[j0]);
+}
+
+static real_t nm_lookup2(real_t xr, real_t xc, const real_t *rbp, int nr, const real_t *RB, int nrb,
+                         const real_t *cbp, int nc, const real_t *CB, int ncb, int kind, const real_t *T)
+{
+    int r0, r1, c0, c1;
+    real_t wr, wc, v0, v1;
+    nm_weights(xr, rbp, nr, kind, nm_region(xr, RB, nrb), &r0, &r1, &wr);
+    nm_weights(xc, cbp, nc, kind, nm_region(xc, CB, ncb), &c0, &c1, &wc);
+    v0 = T[r0 * nc + c0] + wc * (T[r0 * nc + c1] - T[r0 * nc + c0]);
+    v1 = T[r1 * nc + c0] + wc * (T[r1 * nc + c1] - T[r1 * nc + c0]);
+    return v0 + wr * (v1 - v0);
+}
+"#;
+
+const HELPER_PULSE: &str = r#"static real_t nm_pulse(real_t t, real_t amplitude, real_t period, real_t duty, real_t delay)
+{
+    real_t q, r;
+    if (t < delay) return 0.0;
+    q = floor((t - delay) / period);
+    r = (t - delay) - q * period;
+    return r >= duty * period ? 0.0 : amplitude;
+}
+"#;
+
+const HELPER_RATE: &str = r#"static real_t nm_rate(real_t prev, real_t u, real_t lo, real_t hi)
+{
+    real_t d;
+    if (isnan(prev)) return u;
+    d = u - prev;
+    return prev + (d < lo ? lo : (d > hi ? hi : d));
+}
+"#;
 
 /// Generate `<name>.h`, `<name>.c` and a host test harness `main.c`.
 ///
@@ -49,23 +130,40 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
         .to_lowercase());
     }
     let c = Compiled::new(model)?;
+    // the rate limiter's helper mirrors the simulator's
+    debug_assert_eq!(rate_limit(f64::NAN, 1.0, -1.0, 1.0), 1.0);
     let div = c.step_divisors()?;
     let model = &c.model;
     let name: String = model.name.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' }).collect();
     let name = if name.is_empty() || name.starts_with(|ch: char| ch.is_ascii_digit()) { format!("m_{name}") } else { name };
     let up = name.to_uppercase();
-    let nb = model.blocks.len();
     let nx = c.n_states;
     let nxd = c.n_dstates;
-    let inports: Vec<&str> =
-        model.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Inport { .. })).map(|b| b.id.as_str()).collect();
-    let outports: Vec<&str> = model.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).map(|b| b.id.as_str()).collect();
+    let ny = c.ny;
+    // (id, width) of the inports and outports
+    let port = |want_in: bool| -> Vec<(usize, &str, usize)> {
+        model
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| if want_in { matches!(b.kind, BlockKind::Inport { .. }) } else { matches!(b.kind, BlockKind::Outport) })
+            .map(|(i, b)| (i, b.id.as_str(), c.width(i)))
+            .collect()
+    };
+    let inports = port(true);
+    let outports = port(false);
+    let field = |id: &str, w: usize| if w == 1 { format!("real_t {id};") } else { format!("real_t {id}[{w}];") };
+    let elem = |id: &str, w: usize, k: usize| if w == 1 { id.to_string() } else { format!("{id}[{k}]") };
     let has_discrete = div.iter().any(|d| *d > 0);
-    let has_relay = model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Relay { .. }));
-    let resets: Vec<(usize, Reset)> = c
+    let kinds = |f: fn(&BlockKind) -> bool| model.blocks.iter().any(|b| f(&b.kind));
+    let has_relay = kinds(|k| matches!(k, BlockKind::Relay { .. }));
+    let has_lookup = kinds(|k| matches!(k, BlockKind::Lookup1d { .. } | BlockKind::Lookup2d { .. }));
+    let has_pulse = kinds(|k| matches!(k, BlockKind::Pulse { .. }));
+    let has_rate = kinds(|k| matches!(k, BlockKind::RateLimiter { .. }));
+    let resets: Vec<(usize, usize, Reset)> = c
         .zcs
         .iter()
-        .filter_map(|z| if let ZcKind::Reset(r) = z.kind { Some((z.block, r)) } else { None })
+        .filter_map(|z| if let ZcKind::Reset(r) = z.kind { Some((z.block, z.k, r)) } else { None })
         .collect();
 
     // ---------- header ----------
@@ -75,24 +173,19 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     let _ = writeln!(h, "#ifndef REAL_T\n#define REAL_T double\n#endif\ntypedef REAL_T real_t;\n");
     let _ = writeln!(h, "/** Sample time in seconds: call {name}_step() at this period. */");
     let _ = writeln!(h, "#define {up}_DT {}\n", c_num(model.dt));
-    let _ = writeln!(h, "typedef struct {{");
-    for p in &inports {
-        let _ = writeln!(h, "    real_t {p};");
+    for (title, ports) in [("inputs", &inports), ("outputs", &outports)] {
+        let _ = writeln!(h, "typedef struct {{");
+        for (_, p, w) in ports.iter() {
+            let _ = writeln!(h, "    {}", field(p, *w));
+        }
+        if ports.is_empty() {
+            let _ = writeln!(h, "    char _unused;");
+        }
+        let _ = writeln!(h, "}} {name}_{title}_t;\n");
     }
-    if inports.is_empty() {
-        let _ = writeln!(h, "    char _unused;");
-    }
-    let _ = writeln!(h, "}} {name}_inputs_t;\n");
-    let _ = writeln!(h, "typedef struct {{");
-    for p in &outports {
-        let _ = writeln!(h, "    real_t {p};");
-    }
-    if outports.is_empty() {
-        let _ = writeln!(h, "    char _unused;");
-    }
-    let _ = writeln!(h, "}} {name}_outputs_t;\n");
     let _ = writeln!(h, "extern {name}_inputs_t {name}_U;   /* write inputs here before each step */");
     let _ = writeln!(h, "extern {name}_outputs_t {name}_Y;  /* read outputs here after each step */\n");
+    let _ = writeln!(h, "/** Resets the states and sets the inputs to the model's inport values. */");
     let _ = writeln!(h, "void {name}_init(void);\nvoid {name}_step(void);\n");
     let _ = writeln!(h, "#endif /* {up}_H */");
 
@@ -100,105 +193,240 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     let mut s = String::new();
     let _ = writeln!(s, "/* Generated by Numera from model \"{}\". Do not edit by hand. */", model.name);
     let _ = writeln!(s, "#include \"{name}.h\"\n#include <math.h>\n");
-    let _ = writeln!(s, "#define NX {nx}\n#define NB {nb}\n#define NX_ALLOC {}\n#define NB_ALLOC {}\n", nx.max(1), nb.max(1));
+    let _ = writeln!(s, "#define NX {nx}\n#define NX_ALLOC {}\n#define NY_ALLOC {}\n", nx.max(1), ny.max(1));
     let _ = writeln!(s, "{name}_inputs_t {name}_U;\n{name}_outputs_t {name}_Y;\n");
     let _ = writeln!(s, "static real_t X[NX_ALLOC];  /* continuous states */");
     if nxd > 0 {
-        let _ = writeln!(s, "static real_t XD[{nxd}];  /* discrete states */");
+        let _ = writeln!(s, "static real_t XD[{nxd}];  /* discrete states and block memory */");
     }
     if has_discrete {
-        let _ = writeln!(s, "static real_t H[NB_ALLOC];  /* held outputs of discrete blocks */");
+        let _ = writeln!(s, "static real_t H[NY_ALLOC];  /* held outputs of discrete blocks */");
     }
     if has_relay {
-        let _ = writeln!(s, "static signed char M[NB_ALLOC];  /* relay states (1 = on) */");
+        let _ = writeln!(s, "static signed char M[{}];  /* relay states (1 = on) */", c.n_modes.max(1));
     }
     if !resets.is_empty() {
         let _ = writeln!(s, "static real_t ZP[{}];  /* previous reset triggers */", resets.len());
     }
     let _ = writeln!(s, "static unsigned long K;     /* step counter */\n");
+    // lookup-table data
+    for (i, b) in model.blocks.iter().enumerate() {
+        let Some(axes) = c.axes.get(&i) else { continue };
+        for (d, ax) in axes.iter().enumerate() {
+            let _ = writeln!(s, "static const real_t L{i}_bp{d}[] = {};  /* {} */", c_array(&ax.bp), b.id);
+            let _ = writeln!(s, "static const real_t L{i}_B{d}[] = {};", c_array(&ax.bounds));
+        }
+        let flat: Vec<f64> = match &b.kind {
+            BlockKind::Lookup1d { table, .. } => table.clone(),
+            BlockKind::Lookup2d { table, .. } => table.iter().flatten().copied().collect(),
+            _ => unreachable!(),
+        };
+        let _ = writeln!(s, "static const real_t L{i}_T[] = {};", c_array(&flat));
+    }
+    if has_lookup {
+        let _ = writeln!(s, "\n{HELPERS_LOOKUP}");
+    }
+    if has_pulse {
+        let _ = writeln!(s, "{HELPER_PULSE}");
+    }
+    if has_rate {
+        let _ = writeln!(s, "{HELPER_RATE}");
+    }
 
     // outputs()
-    let _ = writeln!(s, "/* Block outputs. `major` is 1 once per step: sample hits and relay switching happen then. */");
+    let _ = writeln!(s, "/* Block outputs. `major` is 1 once per step: sample hits, relay switching and backlash happen then. */");
     let _ = writeln!(s, "static void outputs(real_t t, const real_t *x, real_t *y, int major)\n{{");
     let _ = writeln!(s, "    (void)t; (void)x; (void)major;");
     for &i in &c.order {
         let b = &model.blocks[i];
-        let u = |p: usize| format!("y[{}]", c.inputs[i][p]);
         let o = c.state_offset[i];
         let od = c.dstate_offset[i];
+        let w = c.width(i);
+        let nin = c.inputs[i].len();
         let comment = format!("/* {} ({}) */", b.id, b.kind.type_name());
-        let expr = match &b.kind {
-            BlockKind::Constant { value } => c_num(*value),
-            BlockKind::Step { time, before, after } => format!("(t >= {} ? {} : {})", c_num(*time), c_num(*after), c_num(*before)),
-            BlockKind::Sine { amplitude, frequency, phase, bias } => format!(
-                "{} + {} * sin(2.0 * 3.14159265358979323846 * {} * t + {})",
-                c_num(*bias), c_num(*amplitude), c_num(*frequency), c_num(*phase)
-            ),
-            BlockKind::Ramp { slope, start } => format!("(t >= {st} ? {} * (t - {st}) : 0.0)", c_num(*slope), st = c_num(*start)),
-            BlockKind::Inport { .. } => format!("{name}_U.{}", b.id),
-            BlockKind::Gain { k } => format!("{} * {}", c_num(*k), u(0)),
-            BlockKind::Sum { signs } => signs
-                .chars()
-                .filter(|ch| matches!(ch, '+' | '-'))
-                .enumerate()
-                .map(|(p, sg)| format!("{} {}", if sg == '-' { "-" } else { "+" }, u(p)))
-                .collect::<Vec<_>>()
-                .join(" "),
-            BlockKind::Product => format!("{} * {}", u(0), u(1)),
-            BlockKind::Abs => format!("({u} < 0.0 ? -{u} : {u})", u = u(0)),
-            BlockKind::Sign => format!("({u} > 0.0 ? 1.0 : ({u} < 0.0 ? -1.0 : 0.0))", u = u(0)),
-            BlockKind::Saturation { lower, upper } => {
-                format!("({u} < {lo} ? {lo} : ({u} > {hi} ? {hi} : {u}))", u = u(0), lo = c_num(*lower), hi = c_num(*upper))
-            }
-            BlockKind::Switch { threshold } => format!("({} >= {} ? {} : {})", u(1), c_num(*threshold), u(0), u(2)),
-            BlockKind::Relay { on_point, off_point, on_value, off_value } => {
-                let _ = writeln!(
-                    s,
-                    "    if (major) {{ if (M[{i}] == 0 && {u} >= {}) M[{i}] = 1; else if (M[{i}] == 1 && {u} <= {}) M[{i}] = 0; }}",
-                    c_num(*on_point),
-                    c_num(*off_point),
-                    u = u(0)
-                );
-                format!("(M[{i}] ? {} : {})", c_num(*on_value), c_num(*off_value))
-            }
-            BlockKind::Integrator { .. } => format!("x[{o}]"),
-            BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
-                let ss = &c.ss[&i];
-                let mut terms: Vec<String> = ss.c.iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(k, v)| format!("{} * x[{}]", c_num(*v), o + k)).collect();
-                if ss.d != 0.0 {
-                    terms.push(format!("{} * {}", c_num(ss.d), u(0)));
-                }
-                if terms.is_empty() { "0.0".into() } else { terms.join(" + ") }
-            }
-            BlockKind::Pid { kp, ki, kd, n } => format!(
-                "{} * {e} + {} * x[{o}] + {} * {} * ({e} - x[{}])",
-                c_num(*kp), c_num(*ki), c_num(*kd), c_num(*n), o + 1, e = u(0)
-            ),
-            BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::Zoh { .. } | BlockKind::DiscreteTf { .. } => {
-                let fresh = match &b.kind {
-                    BlockKind::Zoh { .. } => u(0),
-                    BlockKind::DiscreteTf { .. } => {
-                        let ss = &c.ss[&i];
-                        let mut terms: Vec<String> =
-                            ss.c.iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(k, v)| format!("{} * XD[{}]", c_num(*v), od + k)).collect();
-                        if ss.d != 0.0 {
-                            terms.push(format!("{} * {}", c_num(ss.d), u(0)));
-                        }
-                        if terms.is_empty() { "0.0".into() } else { terms.join(" + ") }
+        let u = |p: usize, k: usize| format!("y[{}]", c.in_idx(i, p, k));
+        let mut line = |text: String| {
+            let _ = writeln!(s, "    {text}  {comment}");
+        };
+        match &b.kind {
+            BlockKind::Scope | BlockKind::Outport => continue,
+            BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
+            BlockKind::Mux { .. } => {
+                let mut at = c.sig_off[c.outs[i][0]];
+                for p in 0..nin {
+                    let sg = c.inputs[i][p];
+                    for k in 0..c.sig_w[sg] {
+                        line(format!("y[{at}] = y[{}];", c.sig_off[sg] + k));
+                        at += 1;
                     }
-                    _ => format!("XD[{od}]"),
-                };
-                let _ = writeln!(
-                    s,
-                    "    if (major && K % {}UL == 0) {{ y[{i}] = {fresh}; H[{i}] = y[{i}]; }} else y[{i}] = H[{i}];  {comment}",
-                    div[i]
-                );
+                }
                 continue;
             }
-            BlockKind::Scope | BlockKind::Outport => u(0),
-            BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
-        };
-        let _ = writeln!(s, "    y[{i}] = {expr};  {comment}");
+            BlockKind::Demux { .. } => {
+                let mut from = c.sig_off[c.inputs[i][0]];
+                for &os in &c.outs[i] {
+                    for k in 0..c.sig_w[os] {
+                        line(format!("y[{}] = y[{from}];", c.sig_off[os] + k));
+                        from += 1;
+                    }
+                }
+                continue;
+            }
+            BlockKind::StateSpace { .. } | BlockKind::TransferFn { .. } => {
+                let ss = &c.ss[&i];
+                for r in 0..ss.p() {
+                    let xs = ss.c[r].iter().enumerate().map(|(j, v)| (*v, format!("x[{}]", o + j)));
+                    let us = ss.d[r].iter().enumerate().map(|(q, v)| (*v, u(0, q)));
+                    line(format!("y[{}] = {};", c.out_idx(i, r), lin(xs.chain(us))));
+                }
+                continue;
+            }
+            BlockKind::DiscreteTf { .. } => {
+                let ss = &c.ss[&i];
+                let at = c.out_idx(i, 0);
+                let xs = ss.c[0].iter().enumerate().map(|(j, v)| (*v, format!("XD[{}]", od + j)));
+                let fresh = lin(xs.chain([(ss.d[0][0], u(0, 0))]));
+                line(format!("if (major && K % {}UL == 0) H[{at}] = {fresh}; y[{at}] = H[{at}];", div[i]));
+                continue;
+            }
+            BlockKind::MinMax { function, inputs: 1 } => {
+                // successive updates of the output, like the simulator's fold
+                let sg = c.inputs[i][0];
+                let at = format!("y[{}]", c.out_idx(i, 0));
+                line(format!("{at} = y[{}];", c.sig_off[sg]));
+                for k in 1..c.sig_w[sg] {
+                    line(format!("{at} = {};", minmax_c(*function, &at, &format!("y[{}]", c.sig_off[sg] + k))));
+                }
+                continue;
+            }
+            BlockKind::Sum { signs } if nin == 1 => {
+                let sg = c.inputs[i][0];
+                let terms: Vec<String> = (0..c.sig_w[sg]).map(|k| format!("y[{}]", c.sig_off[sg] + k)).collect();
+                let sum = format!("({})", terms.join(" + "));
+                line(format!("y[{}] = {}{sum};", c.out_idx(i, 0), if signs.contains('-') { "-" } else { "" }));
+                continue;
+            }
+            _ => {}
+        }
+        for k in 0..w {
+            let at = c.out_idx(i, k);
+            let mi = c.mode_offset[i] + k * c.modes_per_elem[i];
+            let expr = match &b.kind {
+                BlockKind::Constant { value } => c_num(value.get(k)),
+                BlockKind::Step { time, before, after } => format!("(t >= {} ? {} : {})", c_num(*time), c_num(*after), c_num(*before)),
+                BlockKind::Pulse { amplitude, period, duty, delay } => {
+                    format!("nm_pulse(t, {}, {}, {}, {})", c_num(*amplitude), c_num(*period), c_num(*duty), c_num(*delay))
+                }
+                BlockKind::Sine { amplitude, frequency, phase, bias } => format!(
+                    "{} + {} * sin(2.0 * 3.14159265358979323846 * {} * t + {})",
+                    c_num(*bias), c_num(*amplitude), c_num(*frequency), c_num(*phase)
+                ),
+                BlockKind::Ramp { slope, start } => format!("(t >= {st} ? {} * (t - {st}) : 0.0)", c_num(*slope), st = c_num(*start)),
+                BlockKind::Inport { .. } => format!("{name}_U.{}", elem(&b.id, w, k)),
+                BlockKind::Gain { k: g } => format!("{} * {}", c_num(g.get(k)), u(0, k)),
+                BlockKind::Sum { signs } => signs
+                    .chars()
+                    .filter(|ch| matches!(ch, '+' | '-'))
+                    .enumerate()
+                    .map(|(p, sg)| format!("{} {}", if sg == '-' { "-" } else { "+" }, u(p, k)))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                BlockKind::Product => format!("{} * {}", u(0, k), u(1, k)),
+                BlockKind::MinMax { function, .. } => {
+                    let _ = writeln!(s, "    y[{at}] = {};  {comment}", u(0, k));
+                    for p in 1..nin {
+                        let _ = writeln!(s, "    y[{at}] = {};  {comment}", minmax_c(*function, &format!("y[{at}]"), &u(p, k)));
+                    }
+                    continue;
+                }
+                BlockKind::Abs => format!("({u} < 0.0 ? -{u} : {u})", u = u(0, k)),
+                BlockKind::Sign => format!("({u} > 0.0 ? 1.0 : ({u} < 0.0 ? -1.0 : 0.0))", u = u(0, k)),
+                BlockKind::Saturation { lower, upper } => {
+                    format!("({u} < {lo} ? {lo} : ({u} > {hi} ? {hi} : {u}))", u = u(0, k), lo = c_num(*lower), hi = c_num(*upper))
+                }
+                BlockKind::DeadZone { start, end } => {
+                    format!("({u} < {lo} ? {u} - {lo} : ({u} > {hi} ? {u} - {hi} : 0.0))", u = u(0, k), lo = c_num(*start), hi = c_num(*end))
+                }
+                BlockKind::Quantizer { interval } => format!("{q} * round({} / {q})", u(0, k), q = c_num(*interval)),
+                BlockKind::Switch { threshold } => format!("({} >= {} ? {} : {})", u(1, k), c_num(*threshold), u(0, k), u(2, k)),
+                BlockKind::Relay { on_point, off_point, on_value, off_value } => {
+                    let _ = writeln!(
+                        s,
+                        "    if (major) {{ if (M[{mi}] == 0 && {u} >= {}) M[{mi}] = 1; else if (M[{mi}] == 1 && {u} <= {}) M[{mi}] = 0; }}",
+                        c_num(*on_point),
+                        c_num(*off_point),
+                        u = u(0, k)
+                    );
+                    format!("(M[{mi}] ? {} : {})", c_num(*on_value), c_num(*off_value))
+                }
+                BlockKind::Relational { op } => format!("({} {} {} ? 1.0 : 0.0)", u(0, k), op.c_op(), u(1, k)),
+                BlockKind::Logic { op, .. } => {
+                    let n = nin;
+                    let count = format!("({})", (0..n).map(|p| format!("({} != 0.0)", u(p, k))).collect::<Vec<_>>().join(" + "));
+                    let cond = match op {
+                        LogicOp::And => format!("{count} == {n}"),
+                        LogicOp::Or => format!("{count} > 0"),
+                        LogicOp::Xor => format!("{count} % 2 == 1"),
+                        LogicOp::Not | LogicOp::Nor => format!("{count} == 0"),
+                        LogicOp::Nand => format!("{count} != {n}"),
+                    };
+                    format!("({cond} ? 1.0 : 0.0)")
+                }
+                BlockKind::Lookup1d { .. } => {
+                    let ax = &c.axes[&i][0];
+                    format!(
+                        "nm_lookup1({}, L{i}_bp0, {}, L{i}_B0, {}, {}, L{i}_T)",
+                        u(0, k),
+                        ax.bp.len(),
+                        ax.bounds.len(),
+                        ax.kind.code()
+                    )
+                }
+                BlockKind::Lookup2d { .. } => {
+                    let ax = &c.axes[&i];
+                    format!(
+                        "nm_lookup2({}, {}, L{i}_bp0, {}, L{i}_B0, {}, L{i}_bp1, {}, L{i}_B1, {}, {}, L{i}_T)",
+                        u(0, k),
+                        u(1, k),
+                        ax[0].bp.len(),
+                        ax[0].bounds.len(),
+                        ax[1].bp.len(),
+                        ax[1].bounds.len(),
+                        ax[0].kind.code()
+                    )
+                }
+                BlockKind::Backlash { width, .. } => {
+                    let hw = 0.5 * width;
+                    let _ = writeln!(
+                        s,
+                        "    {{ const real_t lo = {u} - {hw}, hi = {u} + {hw}; real_t m; if (major) {{ m = XD[{d}]; XD[{d}] = m < lo ? lo : (m > hi ? hi : m); }} m = XD[{d}]; y[{at}] = m < lo ? lo : (m > hi ? hi : m); }}  {comment}",
+                        u = u(0, k),
+                        hw = c_num(hw),
+                        d = od + k
+                    );
+                    continue;
+                }
+                BlockKind::Integrator { .. } => format!("x[{}]", o + k),
+                BlockKind::Pid { kp, ki, kd, n } => format!(
+                    "{} * {e} + {} * x[{}] + {} * {} * ({e} - x[{}])",
+                    c_num(*kp), c_num(*ki), o + k, c_num(*kd), c_num(*n), o + w + k, e = u(0, k)
+                ),
+                BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::Zoh { .. } | BlockKind::RateLimiter { .. } => {
+                    let fresh = match &b.kind {
+                        BlockKind::Zoh { .. } => u(0, k),
+                        BlockKind::RateLimiter { rising, falling, .. } => {
+                            let ts = c.sample_time[i].unwrap_or(0.0);
+                            format!("nm_rate(XD[{}], {}, {}, {})", od + k, u(0, k), c_num(falling * ts), c_num(rising * ts))
+                        }
+                        _ => format!("XD[{}]", od + k),
+                    };
+                    let _ = writeln!(s, "    if (major && K % {}UL == 0) H[{at}] = {fresh}; y[{at}] = H[{at}];  {comment}", div[i]);
+                    continue;
+                }
+                _ => unreachable!("{} handled above", b.kind.type_name()),
+            };
+            let _ = writeln!(s, "    y[{at}] = {expr};  {comment}");
+        }
     }
     let _ = writeln!(s, "}}\n");
 
@@ -207,23 +435,27 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     let _ = writeln!(s, "    (void)x; (void)y; (void)dx;");
     for (i, b) in model.blocks.iter().enumerate() {
         let o = c.state_offset[i];
-        let u = || format!("y[{}]", c.inputs[i][0]);
+        let w = c.width(i);
+        let u = |k: usize| format!("y[{}]", c.in_idx(i, 0, k));
         match &b.kind {
             BlockKind::Integrator { .. } => {
-                let _ = writeln!(s, "    dx[{o}] = {};  /* {} */", u(), b.id);
+                for k in 0..w {
+                    let _ = writeln!(s, "    dx[{}] = {};  /* {} */", o + k, u(k), b.id);
+                }
             }
             BlockKind::Pid { n, .. } => {
-                let _ = writeln!(s, "    dx[{o}] = {};  /* {} integral */", u(), b.id);
-                let _ = writeln!(s, "    dx[{}] = {} * ({} - x[{}]);  /* {} derivative filter */", o + 1, c_num(*n), u(), o + 1, b.id);
+                for k in 0..w {
+                    let _ = writeln!(s, "    dx[{}] = {};  /* {} integral */", o + k, u(k), b.id);
+                    let f = o + w + k;
+                    let _ = writeln!(s, "    dx[{f}] = {} * ({} - x[{f}]);  /* {} derivative filter */", c_num(*n), u(k), b.id);
+                }
             }
             BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
                 let ss = &c.ss[&i];
-                for r in 0..ss.b.len() {
-                    let mut terms: Vec<String> = ss.a[r].iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(k, v)| format!("{} * x[{}]", c_num(*v), o + k)).collect();
-                    if ss.b[r] != 0.0 {
-                        terms.push(format!("{} * {}", c_num(ss.b[r]), u()));
-                    }
-                    let _ = writeln!(s, "    dx[{}] = {};  /* {} */", o + r, if terms.is_empty() { "0.0".into() } else { terms.join(" + ") }, b.id);
+                for r in 0..ss.n() {
+                    let xs = ss.a[r].iter().enumerate().map(|(j, v)| (*v, format!("x[{}]", o + j)));
+                    let us = ss.b[r].iter().enumerate().map(|(q, v)| (*v, u(q)));
+                    let _ = writeln!(s, "    dx[{}] = {};  /* {} */", o + r, lin(xs.chain(us)), b.id);
                 }
             }
             _ => {}
@@ -236,6 +468,14 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     let xd0 = c.initial_discrete_state();
     let _ = writeln!(s, "void {name}_init(void)\n{{");
     let _ = writeln!(s, "    K = 0;");
+    // inputs start at the model's inport values
+    for (i, id, w) in &inports {
+        if let BlockKind::Inport { value } = &model.blocks[*i].kind {
+            for k in 0..*w {
+                let _ = writeln!(s, "    {name}_U.{} = {};", elem(id, *w, k), c_num(value.get(k)));
+            }
+        }
+    }
     for (k, v) in x0.iter().enumerate() {
         let _ = writeln!(s, "    X[{k}] = {};", c_num(*v));
     }
@@ -244,12 +484,16 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     }
     for (i, d) in div.iter().enumerate() {
         if *d > 0 {
-            let _ = writeln!(s, "    H[{i}] = 0.0;");
+            for k in 0..c.width(i) {
+                let _ = writeln!(s, "    H[{}] = 0.0;", c.out_idx(i, k));
+            }
         }
     }
     for (i, b) in model.blocks.iter().enumerate() {
         if matches!(b.kind, BlockKind::Relay { .. }) {
-            let _ = writeln!(s, "    M[{i}] = 0;");
+            for k in 0..c.width(i) {
+                let _ = writeln!(s, "    M[{}] = 0;", c.mode_offset[i] + k);
+            }
         }
     }
     for j in 0..resets.len() {
@@ -261,51 +505,50 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     let _ = writeln!(s, "/* Computes outputs at the current time, then advances the states by one step. */");
     let _ = writeln!(s, "void {name}_step(void)\n{{");
     let _ = writeln!(s, "    const real_t dt = {up}_DT;\n    const real_t t = (real_t)K * dt;");
-    let _ = writeln!(s, "    real_t y[NB_ALLOC];\n    real_t k1[NX_ALLOC];\n    int i;\n    (void)i; (void)k1;");
+    let _ = writeln!(s, "    real_t y[NY_ALLOC];\n    real_t k1[NX_ALLOC];\n    int i;\n    (void)i; (void)k1; (void)dt;");
     let _ = writeln!(s, "    outputs(t, X, y, 1);");
     if !resets.is_empty() {
         let _ = writeln!(s, "    {{\n        int reset = 0;\n        real_t z;");
-        for (j, (bi, dir)) in resets.iter().enumerate() {
-            let _ = writeln!(s, "        z = y[{}];  /* {} reset trigger */", c.inputs[*bi][1], model.blocks[*bi].id);
+        for (j, (bi, k, dir)) in resets.iter().enumerate() {
+            let _ = writeln!(s, "        z = y[{}];  /* {} reset trigger */", c.in_idx(*bi, 1, *k), model.blocks[*bi].id);
             let _ = writeln!(
                 s,
                 "        if {} {{ X[{}] = y[{}]; reset = 1; }}",
                 c_fired(*dir, &format!("ZP[{j}]"), "z"),
-                c.state_offset[*bi],
-                c.inputs[*bi][2]
+                c.state_offset[*bi] + k,
+                c.in_idx(*bi, 2, *k)
             );
             let _ = writeln!(s, "        ZP[{j}] = z;");
         }
         let _ = writeln!(s, "        if (reset) outputs(t, X, y, 1);\n    }}");
     }
-    for (i, b) in model.blocks.iter().enumerate() {
-        if matches!(b.kind, BlockKind::Outport) {
-            let _ = writeln!(s, "    {name}_Y.{} = y[{i}];", b.id);
+    for (i, id, w) in &outports {
+        for k in 0..*w {
+            let _ = writeln!(s, "    {name}_Y.{} = y[{}];", elem(id, *w, k), c.in_idx(*i, 0, k));
         }
     }
     // discrete state updates
     for (i, b) in model.blocks.iter().enumerate() {
         let od = c.dstate_offset[i];
-        let u = || format!("y[{}]", c.inputs[i][0]);
+        let w = c.width(i);
+        let u = |k: usize| format!("y[{}]", c.in_idx(i, 0, k));
         let body = match &b.kind {
-            BlockKind::UnitDelay { .. } => format!("XD[{od}] = {};", u()),
-            BlockKind::DiscreteIntegrator { k, .. } => {
-                format!("XD[{od}] += {} * {} * {};", c_num(*k), c_num(c.sample_time[i].unwrap_or(0.0)), u())
-            }
+            BlockKind::UnitDelay { .. } => (0..w).map(|k| format!("XD[{}] = {};", od + k, u(k))).collect::<Vec<_>>().join(" "),
+            BlockKind::DiscreteIntegrator { k: g, .. } => (0..w)
+                .map(|k| format!("XD[{}] += {} * {} * {};", od + k, c_num(*g), c_num(c.sample_time[i].unwrap_or(0.0)), u(k)))
+                .collect::<Vec<_>>()
+                .join(" "),
+            BlockKind::RateLimiter { .. } => (0..w).map(|k| format!("XD[{}] = H[{}];", od + k, c.out_idx(i, k))).collect::<Vec<_>>().join(" "),
             BlockKind::DiscreteTf { .. } => {
                 let ss = &c.ss[&i];
-                let n = ss.b.len();
+                let n = ss.n();
                 if n == 0 {
                     continue;
                 }
                 let mut body = String::new();
                 for r in 0..n {
-                    let mut terms: Vec<String> =
-                        ss.a[r].iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(k, v)| format!("{} * XD[{}]", c_num(*v), od + k)).collect();
-                    if ss.b[r] != 0.0 {
-                        terms.push(format!("{} * {}", c_num(ss.b[r]), u()));
-                    }
-                    let _ = write!(body, "real_t n{r} = {}; ", if terms.is_empty() { "0.0".into() } else { terms.join(" + ") });
+                    let xs = ss.a[r].iter().enumerate().map(|(j, v)| (*v, format!("XD[{}]", od + j)));
+                    let _ = write!(body, "real_t n{r} = {}; ", lin(xs.chain([(ss.b[r][0], u(0))])));
                 }
                 for r in 0..n {
                     let _ = write!(body, "XD[{}] = n{r}; ", od + r);
@@ -335,19 +578,37 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     let _ = writeln!(s, "    ++K;\n}}");
 
     // ---------- host harness ----------
+    // column names as in the simulator's results: `id`, or `id[k]` (1-based) for vectors
+    let cols: Vec<(String, String)> = outports
+        .iter()
+        .flat_map(|(_, id, w)| {
+            (0..*w).map(move |k| {
+                let label = if *w == 1 { id.to_string() } else { format!("{id}[{}]", k + 1) };
+                (label, elem(id, *w, k))
+            })
+        })
+        .collect();
     let mut m = String::new();
     let _ = writeln!(m, "/* Host test harness: runs the model and prints outports as CSV.");
     let _ = writeln!(m, " * On a microcontroller, call {name}_init() once and {name}_step() from a");
     let _ = writeln!(m, " * timer interrupt every {up}_DT seconds, writing {name}_U before and reading {name}_Y after. */");
     let _ = writeln!(m, "#include <stdio.h>\n#include \"{name}.h\"\n");
     let _ = writeln!(m, "int main(void)\n{{\n    unsigned long k, n = {};\n    {name}_init();", c.n_steps());
-    let _ = writeln!(m, "    printf(\"t{}\\n\");", outports.iter().map(|p| format!(",{p}")).collect::<String>());
+    let _ = writeln!(m, "    printf(\"t{}\\n\");", cols.iter().map(|(l, _)| format!(",{l}")).collect::<String>());
     let _ = writeln!(m, "    for (k = 0; k < n; ++k) {{\n        {name}_step();");
-    let fmt: String = outports.iter().map(|_| ",%.17g").collect();
-    let args: String = outports.iter().map(|p| format!(", (double){name}_Y.{p}")).collect();
+    let fmt: String = cols.iter().map(|_| ",%.17g").collect();
+    let args: String = cols.iter().map(|(_, e)| format!(", (double){name}_Y.{e}")).collect();
     let _ = writeln!(m, "        printf(\"%.17g{fmt}\\n\", (double)k * {up}_DT{args});\n    }}\n    return 0;\n}}");
 
     Ok(GeneratedCode {
         files: vec![(format!("{name}.h"), h), (format!("{name}.c"), s), ("main.c".to_string(), m)],
     })
+}
+
+/// C for [`crate::engine`]'s min/max of a and b.
+fn minmax_c(f: MinMaxFn, a: &str, b: &str) -> String {
+    match f {
+        MinMaxFn::Min => format!("({b} < {a} ? {b} : {a})"),
+        MinMaxFn::Max => format!("({b} > {a} ? {b} : {a})"),
+    }
 }

@@ -4,16 +4,17 @@
   grid-area: 2 / 1 / 5 / 3; z-index: 5; min-height: 0; min-width: 0;
   display: grid; grid-template-rows: auto 1fr auto; background: var(--bg);
 }
+/* In a narrow window the buttons wrap to a second line rather than squeezing the model name. */
 .me-bar {
-  display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 10px;
   background: var(--panel); border-bottom: 1px solid var(--line); min-width: 0;
 }
-.me-crumbs { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; white-space: nowrap; font-weight: 600; }
+.me-crumbs { display: flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; font-weight: 600; flex: 0 1 auto; }
 .me-crumbs button { border: none; background: none; padding: 2px 4px; font-weight: 600; }
 .me-crumbs .cur { color: var(--text); cursor: default; }
 .me-crumbs .cur:hover { color: var(--text); }
 .me-crumbs .chev { color: var(--muted); }
-.me-file { color: var(--muted); font-weight: 400; font-size: 12.5px; margin-left: 6px; overflow: hidden; text-overflow: ellipsis; }
+.me-file { color: var(--muted); font-weight: 400; font-size: 12.5px; margin-left: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 4em; flex: 0 1 auto; }
 .me-file.dirty::before { content: "● "; color: var(--accent); }
 .me-bar .grow { flex: 1; }
 .me-bar button { white-space: nowrap; }
@@ -78,9 +79,10 @@
 .me-results { display: flex; flex-direction: column; height: 42vh; min-height: 120px; border-top: 1px solid var(--line); background: var(--panel); }
 .me-results-head { display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-bottom: 1px solid var(--line); }
 .me-results-head .tab { flex: none; padding: 4px 10px; }
-.me-results-head .meta { color: var(--muted); font-size: 12px; margin-left: 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* the run statistics wrap instead of being cut off in a narrow window */
+.me-results-head .meta { color: var(--muted); font-size: 12px; margin-left: 8px; min-width: 0; flex: 1 1 auto; line-height: 1.35; overflow-wrap: anywhere; }
 .me-results-body { flex: 1; overflow: auto; padding: 10px; min-height: 0; }
-.me-plots { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 10px; }
+.me-plots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(420px, 100%), 1fr)); gap: 10px; }
 .me-plots svg { width: 100%; height: auto; display: block; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
 .me-code-tabs { display: flex; gap: 4px; margin-bottom: 6px; align-items: center; }
 .me-code-tabs button.active { border-color: var(--accent); color: var(--accent); }

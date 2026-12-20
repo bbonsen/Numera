@@ -43,7 +43,7 @@ fn algebraic_loop_is_reported() {
 }
 
 /// Compile the generated C with the host compiler and run it; `None` if there is no compiler.
-fn run_generated_c(model: &Model, tag: &str) -> Option<Vec<Vec<f64>>> {
+fn run_generated_c(model: &Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
     let cc = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok());
     let Some(cc) = cc else {
         eprintln!("no C compiler found; skipping SIL test");
@@ -69,20 +69,19 @@ fn run_generated_c(model: &Model, tag: &str) -> Option<Vec<Vec<f64>>> {
     let out = Command::new(&exe).output().unwrap();
     let csv = String::from_utf8(out.stdout).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    Some(csv.lines().skip(1).map(|l| l.split(',').map(|x| x.parse().unwrap()).collect()).collect())
+    let header: Vec<String> = csv.lines().next().unwrap().split(',').skip(1).map(String::from).collect();
+    Some((header, csv.lines().skip(1).map(|l| l.split(',').map(|x| x.parse().unwrap()).collect()).collect()))
 }
 
 /// The C outports (in block order) must match the simulation at every step.
 fn check_sil(model: &Model, tag: &str) {
     let sim = simulate(model).unwrap();
-    let Some(rows) = run_generated_c(model, tag) else { return };
-    let flat = flatten(model).unwrap();
-    let outs: Vec<&str> = flat.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).map(|b| b.id.as_str()).collect();
+    let Some((outs, rows)) = run_generated_c(model, tag) else { return };
     assert!(!outs.is_empty());
     assert_eq!(rows.len(), sim.t.len() - 1);
     for (k, row) in rows.iter().enumerate() {
         for (c, name) in outs.iter().enumerate() {
-            let v = sim.signals[*name][k];
+            let v = sim.signals[name][k];
             assert!((row[c + 1] - v).abs() < 1e-9, "{tag} step {k} `{name}`: C {} vs sim {v}", row[c + 1]);
         }
     }
@@ -155,4 +154,62 @@ fn codegen_refuses_adaptive_solvers() {
     m.solver = Solver::Dopri45;
     let e = generate_c(&m).err().unwrap();
     assert!(e.contains("fixed-step"), "{e}");
+}
+
+/// The newer blocks and vector signals: lookup tables, dead zone, quantizer, backlash, rate
+/// limiter, pulse, min/max, relational and logic operators, mux/demux, element-wise vector
+/// blocks, vector inports/outports and a MIMO state-space block.
+#[test]
+fn generated_c_matches_simulation_new_blocks_and_vectors() {
+    for solver in ["rk4", "euler"] {
+        let m = parse_model(&r#"{"name":"newblocks","dt":0.002,"t_end":3,"solver":"SOLVER",
+          "blocks":[
+            {"id":"s","type":"sine","frequency":0.7,"amplitude":3},
+            {"id":"c","type":"sine","frequency":1.1,"amplitude":2,"phase":1},
+            {"id":"lut","type":"lookup1d","breakpoints":[-2,-1,0.5,2],"table":[4,1,0,3]},
+            {"id":"lutx","type":"lookup1d","breakpoints":[-1,0,1],"table":[-1,0,2],"extrap":"linear"},
+            {"id":"lutn","type":"lookup1d","breakpoints":[-1,0,1],"table":[5,6,7],"interp":"nearest"},
+            {"id":"lutp","type":"lookup1d","breakpoints":[-1,0,1],"table":[5,6,7],"interp":"previous"},
+            {"id":"lut2","type":"lookup2d","row_breakpoints":[-2,0,2],"col_breakpoints":[-1,1],"table":[[1,2],[3,5],[0,-1]]},
+            {"id":"dz","type":"dead_zone","start":-0.5,"end":1},
+            {"id":"q","type":"quantizer","interval":0.25},
+            {"id":"bl","type":"backlash","width":0.8,"x0":0.1},
+            {"id":"rl","type":"rate_limiter","rising":2,"falling":-1,"ts":0.01},
+            {"id":"pu","type":"pulse","amplitude":2,"period":0.4,"duty":0.3,"delay":0.1},
+            {"id":"mn","type":"min_max","function":"min","inputs":2},
+            {"id":"gt","type":"relational","op":">"},
+            {"id":"lo","type":"logic","op":"xor"},
+            {"id":"nt","type":"logic","op":"not"},
+            {"id":"mx","type":"mux","inputs":3},
+            {"id":"vg","type":"gain","k":[1,-2,0.5]},
+            {"id":"vs","type":"saturation","lower":-1,"upper":1},
+            {"id":"vi","type":"integrator","x0":[0,1,-1]},
+            {"id":"vsum","type":"sum","signs":"+-"},
+            {"id":"vmax","type":"min_max","function":"max"},
+            {"id":"tot","type":"sum","signs":"+"},
+            {"id":"vu","type":"inport","value":[0.3,-0.2]},
+            {"id":"vd","type":"unit_delay","x0":[1,2,3],"ts":0.01},
+            {"id":"dm","type":"demux","outputs":3},
+            {"id":"mimo","type":"state_space","a":[[-1,0.5],[0,-2]],"b":[[1,0],[0.5,1]],"c":[[1,0],[0,1],[1,1]],"d":[[0,0],[0,0.1],[0,0]]},
+            {"id":"ymimo","type":"outport"},{"id":"yvec","type":"outport"},{"id":"ydm","type":"outport"},
+            {"id":"y1","type":"outport"},{"id":"y2","type":"outport"},{"id":"y3","type":"outport"},{"id":"y4","type":"outport"},
+            {"id":"y5","type":"outport"},{"id":"y6","type":"outport"},{"id":"y7","type":"outport"},{"id":"y8","type":"outport"},
+            {"id":"y9","type":"outport"},{"id":"y10","type":"outport"},{"id":"y11","type":"outport"},{"id":"y12","type":"outport"},
+            {"id":"y13","type":"outport"},{"id":"y14","type":"outport"},{"id":"y15","type":"outport"},{"id":"y16","type":"outport"}],
+          "connections":[
+            ["s","lut"],["s","lutx"],["c","lutn"],["c","lutp"],["s","lut2:1"],["c","lut2:2"],
+            ["s","dz"],["s","q"],["s","bl"],["s","rl"],["s","mn:1"],["c","mn:2"],["s","gt:1"],["c","gt:2"],
+            ["gt","lo:1"],["pu","lo:2"],["pu","nt"],
+            ["s","mx:1"],["c","mx:2"],["pu","mx:3"],["mx","vg"],["vg","vs"],["vs","vsum:1"],["vi","vsum:2"],["vsum","vi"],
+            ["vi","vmax"],["vi","tot"],["vi","vd"],["vd","dm"],
+            ["vu","mimo"],["mimo","ymimo"],["vi","yvec"],["dm:2","ydm"],
+            ["lut","y1"],["lutx","y2"],["lutn","y3"],["lutp","y4"],["lut2","y5"],["dz","y6"],["q","y7"],["bl","y8"],
+            ["rl","y9"],["pu","y10"],["mn","y11"],["lo","y12"],["nt","y13"],["vmax","y14"],["tot","y15"],["dm:3","y16"]]}"#
+            .replace("SOLVER", solver))
+        .unwrap();
+        check_sil(&m, &format!("new_{solver}"));
+        let r = simulate(&m).unwrap();
+        assert_eq!(r.signals["yvec[3]"].len(), r.t.len());
+        assert_eq!(r.groups.iter().find(|(id, _)| id == "ymimo").unwrap().1, ["ymimo[1]", "ymimo[2]", "ymimo[3]"]);
+    }
 }
