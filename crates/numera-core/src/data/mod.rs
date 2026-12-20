@@ -47,14 +47,18 @@ pub fn no_options(opts: &Options) -> Result<()> {
 static FORMATS: RwLock<Vec<FileFormat>> = RwLock::new(Vec::new());
 
 /// A file format of named variables, for `save` and `load` (MAT files).
+/// Writes variables (with `save`'s flags) and returns a note for each one it skipped.
+pub type VarWriter = fn(&Path, &[Var], &[String]) -> Result<Vec<String>>;
+
 #[derive(Clone, Copy)]
 pub struct VarFormat {
     pub extensions: &'static [&'static str],
     /// Every variable the file holds that Numera can represent, and a note for each one it
     /// skipped (`"s: a struct"`).
     pub read: fn(&Path) -> Result<Loaded>,
-    /// Writes the variables it can hold and returns a note for each one it skipped.
-    pub write: fn(&Path, &[Var]) -> Result<Vec<String>>,
+    /// Writes the variables it can hold and returns a note for each one it skipped. The
+    /// last argument holds `save`'s flags, such as `"-v7.3"`.
+    pub write: VarWriter,
 }
 
 static VAR_FORMATS: RwLock<Vec<VarFormat>> = RwLock::new(Vec::new());

@@ -393,8 +393,16 @@ quiver), `pie`, `polar`, `surface` (surf/mesh), `style` (line specs and markers)
   Pie and polar plots stay static. Figures in a notebook opened from disk are static until the cell is run
   again; the zoomed view is what a later save stores.
 
-Not done yet: `wgpu` 3-D with lighting, `violin`, `pzmap`, colormaps other than viridis,
-`colorbar` options, annotations, date ticks on 3-D and polar axes.
+`violin` reuses the box layer: a mirrored Gaussian kernel density per group (Silverman's
+bandwidth or `"bandwidth"`, one width scale for all groups, cut at the data range so the
+bounds stay those of a box plot) with the quartiles as a bar and the median as a dot.
+Colormaps are per figure (`colormap(name)` or the `"colormap"` option; `hold` keeps a
+non-default one): viridis, plasma, inferno, magma, cividis, RdBu, BrBG (11-point tables,
+interpolated), gray, hot, cool and jet (formulas); `_r` reverses. Fields, surfaces and
+colorbars (21 gradient stops) take their colors from it.
+
+Not done yet: `wgpu` 3-D with lighting, `pzmap`, `colorbar` options, custom colormap
+matrices, annotations, date ticks on 3-D and polar axes.
 
 ---
 
@@ -469,14 +477,46 @@ honoured. Writing makes one sheet with a frozen bold header and date/time format
 v5 (compressed or not, either byte order) is read and written by hand with `flate2`:
 numeric classes, logical, char (one row → string, more → string array), cell arrays of text
 (string arrays) and 1×1 structs of equal-length columns (tables); sparse, complex, N-D arrays,
-objects (MATLAB `string`, `datetime`, `table`) are skipped with a note, and v7.3 (HDF5) is
-refused with a hint to save with `-v7`. Datetimes are written as datenums and durations as
-seconds. Checked against `scipy.io` in both directions. `save`/`load` use a second registry of
+objects (MATLAB `string`, `datetime`, `table`) are skipped with a note. Datetimes are
+written as datenums (clock times for zoned ones) and durations as seconds. Checked against `scipy.io` in both directions. `save`/`load` use a second registry of
 variable formats (`data::register_var_format`); `readtable` on a `.mat` takes a struct
 variable or the vectors of the most common length, and `writetable` writes one variable per
 column.
 
-Not done: lazy queries, out-of-core data, HDF5 and MAT v7.3, `.xls`/`.ods`, time zones,
+**HDF5 and MAT v7.3** (`numera-data/src/hdf5.rs`) are read and written by hand too, with no
+HDF5 library or new crate. The reader handles superblocks v0–v3, object headers v1/v2 with
+continuations, symbol-table groups (B-tree v1 + local heap) and compact link groups,
+compact/contiguous/chunked layouts (B-tree v1 chunk index, and the v4 single-chunk and
+implicit indexes) with deflate, shuffle and Fletcher-32, and integer, float, fixed and
+variable-length string (global heap), complex compound and object-reference types. On top
+sit MATLAB's v7.3 conventions: dims reversed, `MATLAB_class`, UTF-16 `char`, uint8 logicals,
+`MATLAB_empty`, cells as references into `/#refs#`, structs as groups (field order from
+`MATLAB_fields`), struct arrays, and sparse matrices (made dense). Structs of equal-length
+columns come back as tables, cells of text as string arrays, other cells as cells. Files
+without `MATLAB_class` (h5py) are read by datatype with dims reversed like `h5read`; groups
+become structs. Dense groups (fractal heaps), the fixed/extensible-array and B-tree v2 chunk
+indexes and other filters (szip, blosc…) give a friendly error. `load` picks HDF5 by its
+signature (at 0 or after a 512…4096-byte user block), so `.mat` of any version and `.h5`
+work. `save(file, "-v7.3")` and `save("x.h5")` write superblock v0, v1 object headers,
+symbol-table groups and contiguous datasets laid out like MATLAB's own files (plus a
+`MATLAB_fields` global heap), after the 512-byte MAT header for `.mat`; they also keep
+complex numbers, cells and structs, which v5 skips. Checked against a file written by
+MATLAB 7.4 (scipy's `testhdf5_7.4_GLNX86.mat`, when scipy is installed) and a hand-built
+chunked, shuffled and deflated dataset; no HDF5 library was at hand to read the written
+files back, so MATLAB/h5py opening them is still unverified.
+
+**Time zones** (`numera-core/src/tz.rs`): a datetime may carry a zone, an IANA name read
+from the system's TZif files (`/usr/share/zoneinfo` or `$TZDIR`, with the POSIX footer
+rule for later years), a fixed offset or `"local"`. Its seconds are then UTC instants; the
+zone gives the clock time shown, the parts (`hour`, `day`…), `dateshift` and `datestr`
+(`z`, `Z`/`xxx` tokens). `t.TimeZone = z` converts, `""` drops the zone and keeps the clock
+time; giving an unzoned datetime a zone keeps its clock time. Local times skipped by a DST
+change move forward by the gap; repeated ones are the first. Zoned and unzoned datetimes do
+not mix. `tzoffset` and `timezones` list offsets and names. Plots, table columns and MAT
+files use the clock time. Windows has no TZif files: named zones there give a hint to use
+an offset.
+
+Not done: lazy queries, out-of-core data, `.xls`/`.ods`, zones in table columns,
 calendar durations (`calmonths`), categorical types, `missing` strings, regular expressions,
 string arrays in cells and structs.
 
@@ -792,7 +832,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). ✅ Anonymous functions and `@name` handles, `help`. ✅ `switch`/`case`/`otherwise`, `try`/`catch err` with identifiers and `rethrow`. ✅ Error messages with a caret under the failing column. ✅ Structs (nested fields, dynamic fields, struct arrays) and cell arrays (`c{i}`, cs-lists, `cellfun`/`arrayfun`). ✅ Function files on a search path (`addpath`, local functions, scripts). ✅ Complex numbers (`3 + 4i`, arithmetic, linear algebra, `eig`/`roots`/`pole` return complex values). ✅ Octave-compatibility test suite (`tests/octave_compat.rs`). ✅ `varargin`/`varargout`. Next: `inputParser`-style options, string arrays vs char, `containers.Map`, complex `sin`/`cos`/… and complex values in tables and symbolic expressions. |
 | **1b — Core numerics** | Everyday functions that m-script users expect; comes before phase 8 and the images and maps of phase 3. Next: **signals** (`fft`/`ifft`, `fftshift`, `filter`, `filtfilt`, `butter`, `freqz`), **interpolation and fitting** (`interp1`, `interp2`, `spline`, `pchip`, `polyfit`, `deconv`, `residue`), **integration and ODEs** (`integral`, `integral2`, stiff `ode15s`/`ode23s` in the language on the simulator's solvers), **root finding and optimization** (`fzero`, `fsolve`, `fminsearch`, `fminunc`, `lsqnonlin`, `lsqcurvefit`, then `linprog`, `quadprog`, `fmincon`), **linear algebra** (first `triu`/`tril`, `blkdiag`, `kron`; then `schur`; ✅ generalized `eig(A,B)`; `hess`, `qz`, `ldl`, `balance`, pivoted `[Q,R,P] = qr(A)`; `null`, `orth`, `rref`, `logm`, `sqrtm`, `funm`, `givens`, `subspace`; solvers `linsolve`, `lsqminnorm`, `lsqnonneg`, `sylvester`; matrix builders `toeplitz`, `hankel`, `vander`, `circshift`, `compan`, `hilb`, `magic`), **sets and text** (`unique`, `ismember`, `union`, `intersect`, `setdiff`, `regexp`, `regexprep`), **statistics and special functions** (`randi`, `corrcoef`, `cov`, `erf`, `gamma`, `normpdf`/`normcdf`/`norminv`, linear regression), **arrays** (N-D arrays, integer types; until then `zeros(2,2,3)` and the like give an error), ✅ **argument checks** (builtins reject extra arguments instead of ignoring them; every builtin declares its limit in `arity.rs`). Each function is checked in the Octave-compatibility suite. |
 | **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, HTML export, browser mode. ✅ File browser. ✅ Icon toolbar, Help window (guides and function reference), Settings tab (theme, sizes, start folder). ✅ Export to PDF and ODT. ✅ CI (tests and clippy) and release builds of installers and CLI archives for macOS (Apple Silicon, Intel), Windows and Linux on GitHub Actions. Next: CodeMirror editor, interrupting long runs, code signing and notarization. |
-| **3 — Plots & data** | ✅ 20+ SVG plot types (histogram, area, errorbar, stem, pie, boxplot, contour/contourf, imagesc/heatmap with viridis colorbar, surf/mesh, quiver, polarplot), `subplot`, `hold on`, limits, `axis equal`, legend location, line specs, figure size (§6). ✅ Tables with CSV IO, column access, masks, `summary`, `sortrows`, `groupsummary`, joins, plotting from columns (§7). ✅ Parquet and Arrow IPC in `numera-data` (arrow-rs, not Polars: §7), string arrays, PNG/PDF/SVG files (`saveas`, `print`, `exportgraphics`), interactive plots in the app (hover readout, zoom, pan, reset; Bode and other control plots included) (§6). ✅ Dates and durations (`datetime`, `duration`, arithmetic, table columns from CSV/Parquet/Excel, date axes), Excel `.xlsx` and MAT v5 files, `save`/`load` (§7), min-max decimation so 10⁶-point plots stay quick, dragging to rotate 3-D plots, notebook PDF/ODT figures in the PNG fonts (§6). Next: lazy/out-of-core queries, HDF5 and MAT v7.3, time zones, `violin`/`pzmap`, more colormaps. **Images:** `imread` of PNG, JPEG and TIFF into matrices (gray H×W, color H×W×3, 8/16-bit and float, with N-D arrays or per-channel matrices until then), `imwrite` back to PNG, JPEG (quality) and TIFF (16-bit, float); `imshow`/`image` with colormaps and true color; basic processing (`imresize`, `rgb2gray`, `imfilter`/`conv2`, `imrotate`, histogram). **Maps:** geographic plots (`geoplot`, `geoscatter`, `geodensity`) on map projections (equirectangular, Mercator), coastline/border outlines, offline tile backgrounds, raster maps with lat/lon axes, GeoTIFF and GeoJSON import. |
+| **3 — Plots & data** | ✅ 20+ SVG plot types (histogram, area, errorbar, stem, pie, boxplot, contour/contourf, imagesc/heatmap with viridis colorbar, surf/mesh, quiver, polarplot), `subplot`, `hold on`, limits, `axis equal`, legend location, line specs, figure size (§6). ✅ Tables with CSV IO, column access, masks, `summary`, `sortrows`, `groupsummary`, joins, plotting from columns (§7). ✅ Parquet and Arrow IPC in `numera-data` (arrow-rs, not Polars: §7), string arrays, PNG/PDF/SVG files (`saveas`, `print`, `exportgraphics`), interactive plots in the app (hover readout, zoom, pan, reset; Bode and other control plots included) (§6). ✅ Dates and durations (`datetime`, `duration`, arithmetic, table columns from CSV/Parquet/Excel, date axes), Excel `.xlsx` and MAT v5 files, `save`/`load` (§7), min-max decimation so 10⁶-point plots stay quick, dragging to rotate 3-D plots, notebook PDF/ODT figures in the PNG fonts (§6). ✅ `violin` and eleven colormaps (`colormap`, `"colormap"` option, `_r`) (§6); time zones for datetimes (IANA zones from the system's TZif files, offsets, `t.TimeZone`, `tzoffset`), HDF5 and MAT v7.3 read and write by hand (`load`, `save -v7.3`, `.h5`) (§7). Next: lazy/out-of-core queries, `pzmap`, custom colormaps. **Images:** `imread` of PNG, JPEG and TIFF into matrices (gray H×W, color H×W×3, 8/16-bit and float, with N-D arrays or per-channel matrices until then), `imwrite` back to PNG, JPEG (quality) and TIFF (16-bit, float); `imshow`/`image` with colormaps and true color; basic processing (`imresize`, `rgb2gray`, `imfilter`/`conv2`, `imrotate`, histogram). **Maps:** geographic plots (`geoplot`, `geoscatter`, `geodensity`) on map projections (equirectangular, Mercator), coastline/border outlines, offline tile backgrounds, raster maps with lat/lon axes, GeoTIFF and GeoJSON import. |
 | **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). ✅ Part 2: `limit` (series, one-sided, at ±∞), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of `tf`), `dsolve` (constant-coefficient linear of any order, first-order linear, separable, linear systems; initial conditions), assumptions used by `simplify`/`solve`, symbolic functions `syms y(t)` (§5.2). Next: variable-coefficient ODEs, functions of several variables, nested-exponential limits, multivariate factorization, nonlinear systems (§5.2) |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`, `pid`/`pidstd`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal` (Krylov/Kalman-decomposition reduction for state space), `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`nichols`/`sigma`/`pzmap`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. MIMO transfer-function matrices (`[G11 G12; G21 G22]`, `G(i,j)`, conversion to and from `ss`), transmission zeros (`tzero`, Rosenbrock pencil via QZ). Time delays (`exp(-T*s)`, `InputDelay`/`OutputDelay`/`IODelay`), exact in `step`/`impulse`/`lsim`/`bode`/`margin` (fractional-step ZOH), `pade`; delays inside loops are exact too (`control/delay.rs`: an LFT of a delay-free core and pure delays, closed-form frequency response, delay-differential simulation with first-order hold; discrete delays become z⁻ᵏ states). Kalman filter (`kalman`, `lqe`, with cross-covariance, continuous and discrete). `pidtune` (P…PIDF, continuous and discrete plants, loop shaping toward a crossover and phase margin). `allmargin` (every crossing, delay margins), `loopsens`. Identification: `arx` (least squares), `tfest` (output-error Levenberg–Marquardt from an ARX start). Reduction: `hsvd`, `balred` (square-root balanced truncation, DC matching). Control plots work with the app's interactive zoom/hover. Log axes and stacked panels in the SVG renderer. Next: MIMO data in `tfest`/`arx` (and an `iddata`-like value), balanced reduction of unstable systems, `c2d` of systems with internal delays, struct outputs for `allmargin`/`loopsens`. **Robust control:** uncertain systems (`ureal`, `ultidyn`, `uss`), H∞ and H2 synthesis (`hinfsyn`, `h2syn`, `mixsyn`, loop shaping `ncfsyn`), `hinfnorm`/`norm(G, Inf)`, structured singular value analysis (`mussv`, `robstab`, `robgain`), `hankelsv` (✅ `balred`/`hsvd`), worst-case Bode and step. **Riccati:** ✅ `care`/`dare`; next: generalized and indefinite (H∞) Riccati equations, Riccati differential equations for finite-horizon LQR. **Noise:** ✅ `randn`; next: seeded generators (`rng`), `awgn`/`wgn`, colored noise, covariance-shaped `mvnrnd`, noise in `lsim`. |

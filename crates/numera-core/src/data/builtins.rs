@@ -150,10 +150,10 @@ fn var_names(a: &[Value], from: usize) -> Result<Vec<String>> {
 fn var_format(path: &str) -> Result<super::VarFormat> {
     super::var_format_for(path).ok_or_else(|| {
         let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-        if ext == "mat" {
-            Error::msg(".mat files need the numera-data crate").hint("the numera CLI and app include it; a program embedding numera-core calls numera_data::register(&mut interp)")
+        if matches!(ext.as_str(), "mat" | "h5" | "hdf5") {
+            Error::msg(format!(".{ext} files need the numera-data crate")).hint("the numera CLI and app include it; a program embedding numera-core calls numera_data::register(&mut interp)")
         } else {
-            Error::msg(format!("save and load use MAT files, not .{ext}")).hint("name the file data.mat; for tables use writetable / readtable")
+            Error::msg(format!("save and load use MAT and HDF5 files, not .{ext}")).hint("name the file data.mat (or data.h5); for tables use writetable / readtable")
         }
     })
 }
@@ -161,11 +161,17 @@ fn var_format(path: &str) -> Result<super::VarFormat> {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "save",
-        "save(\"file.mat\") — save every variable in a MATLAB MAT file (v5, compressed); save(\"file.mat\", \"x\", \"y\") only those.\n  Numbers, logicals, text, string arrays, datetimes (as datenum) and durations (as seconds) are saved;\n  tables become a struct of columns. Other values are skipped.",
+        "save(\"file.mat\") — save every variable in a MATLAB MAT file (v5, compressed); save(\"file.mat\", \"x\", \"y\") only those;\n  save(\"file.mat\", \"-v7.3\") an HDF5-based v7.3 file; save(\"file.h5\") a plain HDF5 file.\n  Numbers, logicals, text, string arrays, datetimes (as datenum) and durations (as seconds) are saved;\n  tables become a struct of columns (v7.3 and HDF5 also keep complex numbers, cells and structs). Other values are skipped.",
         |it, a, _| {
             let path = str_arg(&a, 0, "the file name")?.to_string();
             let f = var_format(&path)?;
-            let names = var_names(&a, 1)?;
+            let mut names = var_names(&a, 1)?;
+            // -v7.3, -v7, -v6: flags, not names
+            let flags: Vec<String> = names.iter().filter(|n| n.starts_with('-')).cloned().collect();
+            names.retain(|n| !n.starts_with('-'));
+            if let Some(bad) = flags.iter().find(|f| !matches!(f.as_str(), "-v7.3" | "-v7" | "-v6" | "-v73")) {
+                return Err(Error::msg(format!("save: unknown option \"{bad}\"")).hint("the MAT versions are \"-v7.3\" (HDF5) and \"-v7\" (the default)"));
+            }
             let mut vars = Vec::new();
             if names.is_empty() {
                 vars = it.variables();
@@ -175,7 +181,7 @@ pub fn register(it: &mut Interpreter) {
                     vars.push((n, v));
                 }
             }
-            let skipped = (f.write)(std::path::Path::new(&path), &vars).map_err(|e| with_path(&path, e))?;
+            let skipped = (f.write)(std::path::Path::new(&path), &vars, &flags).map_err(|e| with_path(&path, e))?;
             if !skipped.is_empty() {
                 if !names.is_empty() {
                     return Err(Error::msg(format!("cannot save {}", skipped.join("; "))).hint("MAT files hold numbers, logicals, text, datetimes, durations and tables"));
@@ -187,7 +193,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "load",
-        "load(\"file.mat\") — put the variables of a MAT file in the workspace; load(\"file.mat\", \"x\") only x;\n  x = load(\"file.mat\", \"x\") returns one variable. Numeric and logical arrays, text and cell arrays of text are read;\n  structs of columns come back as tables; other values are skipped with a note.",
+        "load(\"file.mat\") — put the variables of a MAT file (v5, v7 or v7.3) in the workspace; load(\"file.mat\", \"x\") only x;\n  x = load(\"file.mat\", \"x\") returns one variable. Numeric and logical arrays, text and cell arrays of text are read;\n  structs of columns come back as tables; v7.3 files also give complex numbers, cells, structs and sparse matrices (dense).\n  load(\"file.h5\") reads the datasets of an HDF5 file (dims reversed, like h5read; groups become structs).\n  Other values are skipped with a note.",
         |it, a, nargout| {
             let path = str_arg(&a, 0, "the file name")?.to_string();
             let f = var_format(&path)?;
