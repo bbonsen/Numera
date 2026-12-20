@@ -13,7 +13,8 @@
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
   --serif: "Iowan Old Style", Georgia, "Times New Roman", serif;
-  --console-h: 220px;
+  --console-h: 220px; /* as chosen with the splitter */
+  --console-shown: max(80px, min(var(--console-h), calc(100vh - 220px))); /* leaves room for the editor */
   --ui-size: 14px;
   --code-size: 13.5px;
 }
@@ -37,7 +38,7 @@ html, body { height: 100%; margin: 0; }
 body {
   display: grid;
   grid-template-columns: 280px 1fr;
-  grid-template-rows: auto 1fr 6px var(--console-h);
+  grid-template-rows: auto minmax(0, 1fr) 6px var(--console-shown);
   grid-template-areas: "top top" "side main" "side split" "side console";
   background: var(--bg);
   color: var(--text);
@@ -124,7 +125,9 @@ ul.files li.notebook .ficon, ul.files li.script .ficon, ul.files li.model .ficon
 ul.files li.empty { color: var(--muted); padding: 8px 6px; }
 .files-hint { color: var(--muted); font-size: 11px; margin: 6px 2px 0; }
 /* ---------- notebook ---------- */
-.notebook { grid-area: main; overflow-y: auto; padding: 24px 0 120px; }
+.notebook { grid-area: main; overflow-y: auto; padding: 24px 0 0; }
+/* room to scroll past the end; as padding it would keep a small editor from shrinking */
+.notebook::after { content: ""; display: block; height: 120px; }
 .cell {
   position: relative; display: grid; grid-template-columns: 56px 1fr; gap: 0;
   max-width: 920px; margin: 0 auto; padding: 4px 24px 4px 0; border-radius: 8px;
@@ -246,7 +249,7 @@ body.figure-window { display: block; padding: 12px; }
 
 /* toast */
 .toast {
-  position: fixed; bottom: calc(var(--console-h) + 22px); left: 50%; transform: translateX(-50%);
+  position: fixed; bottom: calc(var(--console-shown) + 22px); left: 50%; transform: translateX(-50%);
   background: #1d2330; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 13px;
   box-shadow: 0 6px 24px rgba(0,0,0,.2); z-index: 10;
 }
@@ -255,7 +258,8 @@ body.figure-window { display: block; padding: 12px; }
 
 /* code-only scripts: no text cells, and one continuous page of text that looks like the
    console; the prompt in front of each section runs it */
-.script-mode .notebook { background: var(--panel); padding: 8px 0 60px; cursor: text; }
+.script-mode .notebook { background: var(--panel); padding: 8px 0 0; cursor: text; }
+.script-mode .notebook::after { height: 60px; }
 .script-mode .cell { max-width: none; margin: 0; padding: 0 12px; grid-template-columns: calc(2ch + 6px) 1fr; border: none; border-radius: 0; font: calc(var(--code-size) - 0.5px)/1.5 var(--mono); }
 .script-mode .cell.selected.code { background: none; box-shadow: none; }
 .script-mode .gutter { display: block; padding: 0; }

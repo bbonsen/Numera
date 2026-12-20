@@ -855,7 +855,7 @@ syncViewMenu();
 $("#splitter").addEventListener("mousedown", (e) => {
   e.preventDefault();
   const move = (ev) => {
-    const h = Math.min(Math.max(window.innerHeight - ev.clientY - 3, 80), window.innerHeight - 200);
+    const h = Math.min(Math.max(window.innerHeight - ev.clientY - 3, 80), window.innerHeight - 220);
     document.documentElement.style.setProperty("--console-h", h + "px");
   };
   const up = () => {

@@ -286,7 +286,7 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
                 let at = c.out_idx(i, 0);
                 let xs = ss.c[0].iter().enumerate().map(|(j, v)| (*v, format!("XD[{}]", od + j)));
                 let fresh = lin(xs.chain([(ss.d[0][0], u(0, 0))]));
-                line(format!("if (major && K % {}UL == 0) H[{at}] = {fresh}; y[{at}] = H[{at}];", div[i]));
+                line(format!("if (major && K % {}UL == 0) {{ H[{at}] = {fresh}; }} y[{at}] = H[{at}];", div[i]));
                 continue;
             }
             BlockKind::MinMax { function, inputs: 1 } => {
@@ -420,7 +420,7 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
                         }
                         _ => format!("XD[{}]", od + k),
                     };
-                    let _ = writeln!(s, "    if (major && K % {}UL == 0) H[{at}] = {fresh}; y[{at}] = H[{at}];  {comment}", div[i]);
+                    let _ = writeln!(s, "    if (major && K % {}UL == 0) {{ H[{at}] = {fresh}; }} y[{at}] = H[{at}];  {comment}", div[i]);
                     continue;
                 }
                 _ => unreachable!("{} handled above", b.kind.type_name()),
