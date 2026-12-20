@@ -122,3 +122,51 @@ fn name_value_options_and_type_checks() {
     let mut it = Interpreter::new();
     assert!(it.eval("mustBeMember(2, [1 2 3]); mustBeText(\"x\"); mustBeNonempty(1)").is_ok());
 }
+
+fn cparts(it: &Interpreter, n: &str) -> (Vec<f64>, Vec<f64>) {
+    match it.get_var(n) {
+        Some(Value::Complex(z)) => (z.re.data.clone(), z.im.data.clone()),
+        Some(v) => (v.to_matrix().unwrap().data, vec![]),
+        None => panic!("no variable {n}"),
+    }
+}
+
+#[test]
+fn complex_values_in_symbolic_expressions() {
+    let it = run(
+        "syms x; f = x + (1 + 2i); d = double(subs(f, x, 1)); r = double(solve(x^2 + 1)); z = double(sym(2 - 3i));\n\
+         h = double(sym(1i)^2); w = double(subs(x^2, x, 1 + 1i)); g = diff(1i * x^2, x); gs = char(g); real_ok = double(sym(2) * 3);",
+    );
+    assert_eq!(cparts(&it, "d"), (vec![2.0], vec![2.0]));
+    let (re, im) = cparts(&it, "r");
+    assert_eq!(re, [0.0, 0.0]);
+    assert_eq!({ let mut v = im.clone(); v.sort_by(f64::total_cmp); v }, [-1.0, 1.0]);
+    assert_eq!(cparts(&it, "z"), (vec![2.0], vec![-3.0]));
+    assert_eq!(num(&it, "h"), [-1.0], "a real result is a plain number");
+    assert_eq!(cparts(&it, "w"), (vec![0.0], vec![2.0]), "round-off in the real part is dropped");
+    assert!(text(&it, "gs").contains('i'), "{}", text(&it, "gs"));
+    assert_eq!(num(&it, "real_ok"), [6.0]);
+}
+
+#[test]
+fn complex_values_in_tables() {
+    let dir = std::env::temp_dir().join(format!("numera-cplx-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("c.csv");
+    let csv = csv.to_str().unwrap();
+    let mut it = Interpreter::new();
+    let shown = it.eval("T = table('k', [1;2;3], 'z', [1+2i; 3; -4i])").unwrap();
+    assert!(shown.contains("1 + 2i") && shown.contains("3 + 0i") && shown.contains("0 - 4i"), "{shown}");
+    it.eval(&format!(
+        "T.w = T.z * 2; z = T.z; T2 = T(T.k > 1, :); z2 = T2.z; writetable(T, '{csv}'); R = readtable('{csv}'); zr = R.z; T.c = 1i; zc = T.c;"
+    ))
+    .unwrap();
+    assert_eq!(cparts(&it, "z"), (vec![1.0, 3.0, 0.0], vec![2.0, 0.0, -4.0]));
+    assert_eq!(cparts(&it, "z2"), (vec![3.0, 0.0], vec![0.0, -4.0]));
+    assert_eq!(cparts(&it, "zr"), cparts(&it, "z"), "CSV keeps complex values");
+    assert_eq!(cparts(&it, "zc"), (vec![0.0; 3], vec![1.0; 3]), "a scalar fills the column");
+    assert_eq!(std::fs::read_to_string(csv).unwrap().lines().nth(3).unwrap(), "3,0-4i,0-8i");
+    let e = Interpreter::new().eval("T = table('z', [1i; 2]); M = table2array(T)").unwrap_err();
+    assert!(e.message.contains("complex"), "{}", e.message);
+    std::fs::remove_dir_all(&dir).ok();
+}

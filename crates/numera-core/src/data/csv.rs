@@ -165,6 +165,8 @@ pub fn parse(text: &str, delim: Option<char>) -> Result<Table> {
                 Column::Time(crate::time::TimeKind::Datetime, v)
             } else if let Some(v) = all(is_clock) {
                 Column::Time(crate::time::TimeKind::Duration, v)
+            } else if let Some(z) = complex_cells(rows, c) {
+                z
             } else {
                 Column::Str(rows.iter().map(|r| r[c].trim().to_string()).collect())
             }
@@ -189,6 +191,65 @@ pub(crate) fn fmt_csv_number(v: f64) -> String {
         if v > 0.0 { "Inf".into() } else { "-Inf".into() }
     } else {
         format!("{v}")
+    }
+}
+
+/// A column of complex numbers (3+4i), mixed with plain numbers and empty cells, if it has
+/// at least one complex cell.
+fn complex_cells(rows: &[Vec<String>], c: usize) -> Option<Column> {
+    complex_text_column(rows.iter().map(|r| r[c].as_str()))
+}
+
+/// Text cells as a complex column, if every cell is a complex number (3+4i), a plain number
+/// or empty, and at least one is complex. Spreadsheets and Parquet files store complex
+/// values as such text.
+pub fn complex_text_column<'a>(cells: impl Iterator<Item = &'a str>) -> Option<Column> {
+    let mut any = false;
+    let (mut re, mut im) = (Vec::new(), Vec::new());
+    for s in cells {
+        let s = s.trim();
+        let (a, b) = if s.is_empty() {
+            (f64::NAN, 0.0)
+        } else if let Some(x) = parse_number(s) {
+            (x, 0.0)
+        } else {
+            any = true;
+            parse_complex(s)?
+        };
+        re.push(a);
+        im.push(b);
+    }
+    any.then_some(Column::Complex(re, im))
+}
+
+/// A complex cell as text, `3+4i` (empty when missing): CSV, spreadsheets and Parquet store it so.
+pub fn complex_csv(re: f64, im: f64) -> String {
+    if re.is_nan() {
+        return String::new();
+    }
+    let sign = if im < 0.0 { '-' } else { '+' };
+    // + 0.0 turns -0 into 0
+    format!("{}{sign}{}i", fmt_csv_number(re + 0.0), fmt_csv_number(im.abs()))
+}
+
+/// A complex number written as `3+4i`, `-2.5-1i` or `4i` (also with j), if `s` is one.
+pub fn parse_complex(s: &str) -> Option<(f64, f64)> {
+    let s = s.trim();
+    let body = s.strip_suffix(['i', 'j'])?;
+    if body.is_empty() {
+        return None;
+    }
+    // split at the last + or - that is not a leading sign or part of an exponent
+    let b = body.as_bytes();
+    let cut = (1..b.len()).rev().find(|&k| (b[k] == b'+' || b[k] == b'-') && !matches!(b[k - 1], b'e' | b'E'));
+    match cut {
+        Some(k) => {
+            let re: f64 = body[..k].trim().parse().ok()?;
+            let im_text = body[k..].replace(' ', "");
+            let im: f64 = if im_text == "+" || im_text == "-" { format!("{im_text}1").parse().ok()? } else { im_text.parse().ok()? };
+            Some((re, im))
+        }
+        None => Some((0.0, body.trim().parse().ok()?)),
     }
 }
 
@@ -218,6 +279,8 @@ pub fn write(t: &Table, delim: char) -> String {
                 Column::Num(v) => fmt_csv_number(v[r]),
                 Column::Str(v) => quote(&v[r], delim),
                 Column::Time(..) => tx.as_ref().map_or(String::new(), |tx| tx[r].clone()),
+                // complex cells as 3+4i, which reading back recognises
+                Column::Complex(re, im) => complex_csv(re[r], im[r]),
             })
             .collect();
         s.push_str(&row.join(&delim.to_string()));

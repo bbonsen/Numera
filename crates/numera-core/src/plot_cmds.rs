@@ -385,6 +385,10 @@ fn expand_table(a: Vec<Value>) -> Result<Expanded> {
                 args.push(crate::time::value(*k, Matrix::col_vec(v.clone())));
                 text.push(None);
             }
+            Column::Complex(..) => {
+                return Err(Error::msg(format!("column `{n}` holds complex numbers, which cannot be plotted directly"))
+                    .hint(format!("plot a part, e.g. T.mag = abs(T.{n}), or real and imaginary parts against each other")))
+            }
             Column::Str(v) => {
                 let mut cats: Vec<String> = Vec::new();
                 let codes: Vec<f64> = v
@@ -669,7 +673,7 @@ fn pie(a: Vec<Value>) -> Result<Figure> {
                 lbls = match c {
                     Column::Str(v) => v.clone(),
                     Column::Num(v) => v.iter().map(|x| crate::value::fmt_num(*x)).collect(),
-                    c @ Column::Time(..) => (0..c.len()).map(|r| c.cell(r)).collect(),
+                    c @ (Column::Time(..) | Column::Complex(..)) => (0..c.len()).map(|r| c.cell(r)).collect(),
                 };
                 rest = 3;
             }
@@ -899,7 +903,7 @@ fn category_strings(t: &Table, col: &str) -> Result<Vec<String>> {
     Ok(match t.column(col)? {
         Column::Str(v) => v.clone(),
         Column::Num(v) => v.iter().map(|x| crate::value::fmt_num(*x)).collect(),
-        c @ Column::Time(..) => (0..c.len()).map(|r| c.cell(r)).collect(),
+        c @ (Column::Time(..) | Column::Complex(..)) => (0..c.len()).map(|r| c.cell(r)).collect(),
     })
 }
 

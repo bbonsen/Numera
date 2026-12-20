@@ -1,15 +1,14 @@
 //! MATLAB MAT files, version 5 (the default up to v7; v7 adds compression), for `save`,
 //! `load`, `readtable` and `writetable`.
 //!
-//! Read: numeric arrays of every class and logicals (complex values as their real part
-//! with a note), char arrays (one row is a string, more rows a string array), cell arrays
+//! Read: numeric arrays of every class, complex arrays, and logicals, char arrays (one row is a string, more rows a string array), cell arrays
 //! of text (string arrays), and 1×1 structs whose fields are columns of one length
 //! (tables). Sparse matrices, objects (MATLAB `string`, `datetime`, `table`), function
 //! handles and other structs and cells are skipped with a note. v7.3 files are HDF5 and
 //! are refused with a hint.
 //!
 //! Write: compressed v5 elements. Numbers are double, logicals logical, text char, string
-//! arrays cell arrays of char, datetimes MATLAB datenums (`datetime(x, "ConvertFrom",
+//! arrays cell arrays of char, complex arrays complex, datetimes MATLAB datenums (`datetime(x, "ConvertFrom",
 //! "datenum")` turns them back), durations seconds, tables a struct of columns.
 
 use flate2::read::ZlibDecoder;
@@ -154,10 +153,14 @@ fn matrix(d: &[u8], le: bool) -> Result<(String, Read_)> {
             let mut re = numbers(ty, re, le)?;
             re.resize(n, 0.0);
             let m = Matrix::new(rows, cols, re);
-            let v = if f0 & FLAG_LOGICAL != 0 { Value::Bool(m) } else { Value::Num(m) };
             if f0 & FLAG_COMPLEX != 0 {
-                return Ok((name, Read_::Skip("complex numbers".into())));
+                // the imaginary parts follow the real parts
+                let (ty, im) = c.element()?.ok_or_else(|| bad("a complex matrix has no imaginary part"))?;
+                let mut im = numbers(ty, im, le)?;
+                im.resize(n, 0.0);
+                return Ok((name, Read_::Val(numera_core::complex::complex_val(m, Matrix::new(rows, cols, im)))));
             }
+            let v = if f0 & FLAG_LOGICAL != 0 { Value::Bool(m) } else { Value::Num(m) };
             Read_::Val(v)
         }
         MX_CHAR => {
@@ -231,6 +234,7 @@ fn column_of(v: &Value) -> Option<Column> {
         Value::Strs(s) if vector(s.rows, s.cols) => Some(Column::Str(s.data.clone())),
         Value::Str(s) => Some(Column::Str(vec![s.clone()])),
         Value::Time(t) if vector(t.secs.rows, t.secs.cols) => Some(Column::Time(t.kind, t.secs.data.clone())),
+        Value::Complex(z) if vector(z.re.rows, z.re.cols) => Some(Column::Complex(z.re.data.clone(), z.im.data.clone())),
         _ => None,
     }
 }
@@ -333,6 +337,11 @@ fn array(name: &str, v: &Value) -> Option<Vec<u8>> {
             head(&mut b, MX_DOUBLE, 0, m.rows, m.cols);
             element(&mut b, MI_DOUBLE, &doubles(m));
         }
+        Value::Complex(z) => {
+            head(&mut b, MX_DOUBLE, FLAG_COMPLEX, z.re.rows, z.re.cols);
+            element(&mut b, MI_DOUBLE, &doubles(&z.re));
+            element(&mut b, MI_DOUBLE, &doubles(&z.im));
+        }
         Value::Bool(m) => {
             head(&mut b, MX_UINT8, FLAG_LOGICAL, m.rows, m.cols);
             element(&mut b, MI_UINT8, &m.data.iter().map(|&x| (x != 0.0) as u8).collect::<Vec<_>>());
@@ -373,6 +382,7 @@ fn array(name: &str, v: &Value) -> Option<Vec<u8>> {
                     Column::Num(v) => Value::Num(Matrix::col_vec(v.clone())),
                     Column::Str(v) => numera_core::strings::value(v.len(), 1, v.clone()),
                     Column::Time(k, v) => numera_core::time::value(*k, Matrix::col_vec(v.clone())),
+                    Column::Complex(re, im) => Column::complex_value(re, im),
                 };
                 element(&mut b, MI_MATRIX, &array("", &v)?);
             }
@@ -431,6 +441,7 @@ pub fn write_table(t: &Table, path: &Path) -> Result<()> {
                 Column::Num(v) => Value::Num(Matrix::col_vec(v.clone())),
                 Column::Str(v) => numera_core::strings::value(v.len(), 1, v.clone()),
                 Column::Time(k, v) => numera_core::time::value(*k, Matrix::col_vec(v.clone())),
+                Column::Complex(re, im) => Column::complex_value(re, im),
             };
             (identifier(n), v)
         })

@@ -401,6 +401,13 @@ fn to_table(rows: Vec<Vec<Cell>>) -> Result<Table> {
                 Column::Num(cells.iter().map(|x| if let Cell::Num(v) = x { *v } else { f64::NAN }).collect())
             } else if !kinds.is_empty() && kinds.iter().all(|k| *k == kinds[0]) && all(|x| matches!(x, Cell::Time(..))) {
                 Column::Time(kinds[0].expect("a kind"), cells.iter().map(|x| if let Cell::Time(_, v) = x { *v } else { f64::NAN }).collect())
+            } else if let Some(z) = numera_core::data::csv::complex_text_column(cells.iter().map(|x| match x {
+                Cell::Text(s) => s.as_str(),
+                Cell::Empty => "",
+                _ => "x",
+            })) {
+                // complex numbers are text in a spreadsheet (3+4i), as Excel's COMPLEX() writes them
+                z
             } else {
                 Column::Str(
                     cells
@@ -491,6 +498,12 @@ pub fn write(t: &Table, path: &Path) -> Result<()> {
                 Column::Time(_, v) if !v[r].is_finite() => {}
                 Column::Time(TimeKind::Datetime, v) => sheet.push_str(&format!(r#"<c r="{at}" s="{}"><v>{}</v></c>"#, date_style[c], v[r] / DAY + 25_569.0)),
                 Column::Time(TimeKind::Duration, v) => sheet.push_str(&format!(r#"<c r="{at}" s="{STYLE_DURATION}"><v>{}</v></c>"#, v[r] / DAY)),
+                // Excel's own form for complex numbers (as COMPLEX() and IMSUM() use): text such as 3+4i
+                Column::Complex(re, _) if re[r].is_nan() => {}
+                Column::Complex(re, im) => sheet.push_str(&format!(
+                    r#"<c r="{at}" t="inlineStr"><is><t>{}</t></is></c>"#,
+                    numera_core::data::csv::complex_csv(re[r], im[r])
+                )),
             }
         }
         sheet.push_str("</row>");
