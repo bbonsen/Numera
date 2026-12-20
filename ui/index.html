@@ -7,23 +7,45 @@
   <link rel="stylesheet" href="vendor/katex/katex.min.css">
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="model-editor.css">
+  <link rel="stylesheet" href="help.css">
+  <script src="settings.js"></script>
   <script src="vendor/katex/katex.min.js" defer></script>
+  <script src="help.js" defer></script>
   <script src="app.js" defer></script>
   <script src="model-editor.js" defer></script>
 </head>
 <body>
+  <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+    <defs>
+      <g id="i-file"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></g>
+    </defs>
+    <symbol id="i-new" viewBox="0 0 24 24"><use href="#i-file"/><path d="M12 11.5v6M9 14.5h6"/></symbol>
+    <symbol id="i-script" viewBox="0 0 24 24"><use href="#i-file"/><path d="M10 12.5l-2 2 2 2M14 12.5l2 2-2 2"/></symbol>
+    <symbol id="i-open" viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-7H7v7M7 3v4h8"/></symbol>
+    <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3v12M7.5 7.5 12 3l4.5 4.5"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></symbol>
+    <symbol id="i-model" viewBox="0 0 24 24"><rect x="2.5" y="4" width="7" height="6" rx="1.2"/><rect x="14.5" y="14" width="7" height="6" rx="1.2"/><path d="M9.5 7h4a2 2 0 0 1 2 2v5"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.8v14.4a.8.8 0 0 0 1.2.7l11.2-7.2a.8.8 0 0 0 0-1.4L8.2 4.1A.8.8 0 0 0 7 4.8z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-restart" viewBox="0 0 24 24"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.5"/><path d="M3.5 3.5v5h5"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.2 9.3a2.9 2.9 0 0 1 5.6.9c0 1.9-2.8 2.6-2.8 4"/><path d="M12 17.3h.01" stroke-width="2.6"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1l2.6 2.6"/><path d="M20.5 3.5v5h-5"/></symbol>
+  </svg>
   <header class="toolbar">
     <div class="brand"><span class="logo" aria-hidden="true"></span>Numera</div>
     <div class="doc-title" id="docTitle">Untitled.nmd</div>
     <nav class="actions" aria-label="Notebook">
-      <button id="btnNew" title="New notebook (Ctrl/⌘ N)">New</button>
-      <button id="btnNewScript" title="New code-only script (Ctrl/⌘ Shift N)">New script</button>
-      <button id="btnOpen" title="Open notebook (Ctrl/⌘ O)">Open…</button>
-      <button id="btnSave" title="Save (Ctrl/⌘ S)">Save</button>
-      <button id="btnExport" title="Export with all results as PDF, OpenDocument text (.odt) or a web page">Export…</button>
+      <button id="btnNew" class="icon-btn" title="New notebook (Ctrl/⌘ N)" aria-label="New notebook"><svg class="icon" aria-hidden="true"><use href="#i-new"/></svg></button>
+      <button id="btnNewScript" class="icon-btn" title="New script (Ctrl/⌘ Shift N)" aria-label="New script"><svg class="icon" aria-hidden="true"><use href="#i-script"/></svg></button>
+      <button id="btnOpen" class="icon-btn" title="Open a notebook, script or model (Ctrl/⌘ O)" aria-label="Open a notebook, script or model"><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg></button>
+      <button id="btnSave" class="icon-btn" title="Save (Ctrl/⌘ S)" aria-label="Save"><svg class="icon" aria-hidden="true"><use href="#i-save"/></svg></button>
+      <button id="btnExport" class="icon-btn" title="Export as PDF, ODT or HTML" aria-label="Export as PDF, ODT or HTML"><svg class="icon" aria-hidden="true"><use href="#i-export"/></svg></button>
       <span class="sep"></span>
-      <button id="btnRunAll" class="primary" title="Run every code cell from the top">▶ Run all</button>
-      <button id="btnRestart" title="Clear all variables and start fresh">Restart</button>
+      <button id="btnRunAll" class="icon-btn primary" title="Run all cells" aria-label="Run all cells"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg></button>
+      <button id="btnRestart" class="icon-btn" title="Restart: clear all variables" aria-label="Restart: clear all variables"><svg class="icon" aria-hidden="true"><use href="#i-restart"/></svg></button>
+      <span class="sep"></span>
+      <button id="btnHelp" class="icon-btn" title="Help and function reference (F1)" aria-label="Help and function reference"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg></button>
     </nav>
     <div class="status" id="status"><span class="dot"></span><span id="statusText">Ready</span></div>
   </header>
@@ -32,7 +54,7 @@
     <div class="tabs" role="tablist">
       <button role="tab" class="tab active" data-tab="vars" aria-selected="true">Variables</button>
       <button role="tab" class="tab" data-tab="files" aria-selected="false">Files</button>
-      <button role="tab" class="tab" data-tab="funcs" aria-selected="false">Functions</button>
+      <button role="tab" class="tab" data-tab="settings" aria-selected="false">Settings</button>
     </div>
     <section class="panel" id="panel-vars">
       <table class="vars">
@@ -43,18 +65,14 @@
     </section>
     <section class="panel hidden" id="panel-files">
       <div class="files-bar">
-        <button id="filesUp" title="Parent folder (Backspace)" aria-label="Parent folder">↑</button>
+        <button id="filesUp" class="icon-btn" title="Parent folder (Backspace)" aria-label="Parent folder"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></button>
         <input id="filesPath" spellcheck="false" autocomplete="off" title="Current folder — relative paths in your code start here. Type a path and press Enter." aria-label="Current folder">
-        <button id="filesRefresh" title="Refresh" aria-label="Refresh">⟳</button>
+        <button id="filesRefresh" class="icon-btn" title="Refresh" aria-label="Refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
       </div>
       <ul class="files" id="filesList" role="listbox" tabindex="0" aria-label="Files in the current folder"></ul>
       <p class="files-hint">Double-click: open a notebook or block diagram, run a <code>.nm</code> script, or enter a folder.</p>
     </section>
-    <section class="panel hidden" id="panel-funcs">
-      <input id="funcSearch" type="search" placeholder="Search functions…" autocomplete="off" spellcheck="false">
-      <ul class="funcs" id="funcList"></ul>
-      <div class="help" id="funcHelp"></div>
-    </section>
+    <section class="panel hidden" id="panel-settings" aria-label="Settings"></section>
   </aside>
 
   <main class="notebook" id="notebook" aria-label="Notebook"></main>

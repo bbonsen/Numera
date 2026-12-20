@@ -1,0 +1,146 @@
+// Numera settings: stored in localStorage, applied at once, shown in the sidebar's Settings tab.
+//
+// Loaded without `defer` in <head>, so the theme and font sizes are set before the page is
+// drawn (no flash of the wrong theme). The panel itself is built once the DOM is ready.
+(function () {
+  "use strict";
+
+  const KEY = "numera.settings";
+  const DEFAULTS = {
+    theme: "system", // system | light | dark
+    uiSize: 14, // px
+    codeSize: 13.5, // px
+    startFolder: "", // "" = the folder used last time
+    exportCode: true, // include code cells in PDF/ODT/HTML exports
+    rememberConsole: true, // keep the console height between launches
+  };
+  const listeners = {};
+  let values = { ...DEFAULTS };
+  try {
+    values = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) || "{}") };
+  } catch {}
+
+  const media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  function applyTheme() {
+    const dark = values.theme === "dark" || (values.theme === "system" && media && media.matches);
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  }
+  function applySizes() {
+    const r = document.documentElement.style;
+    r.setProperty("--ui-size", values.uiSize + "px");
+    r.setProperty("--code-size", values.codeSize + "px");
+  }
+  media?.addEventListener?.("change", () => values.theme === "system" && applyTheme());
+  applyTheme();
+  applySizes();
+  if (values.rememberConsole) {
+    try {
+      const h = localStorage.getItem("numera.consoleHeight");
+      if (h) document.documentElement.style.setProperty("--console-h", h);
+    } catch {}
+  }
+
+  function save() {
+    try {
+      localStorage.setItem(KEY, JSON.stringify(values));
+    } catch {}
+  }
+  function get(k) {
+    return values[k];
+  }
+  function set(k, v) {
+    values[k] = v;
+    save();
+    if (k === "theme") applyTheme();
+    if (k === "uiSize" || k === "codeSize") applySizes();
+    (listeners[k] || []).forEach((fn) => fn(v));
+  }
+  function on(k, fn) {
+    (listeners[k] = listeners[k] || []).push(fn);
+  }
+
+  // ------------------------------------------------------------ panel
+  const SIZES_UI = [[13, "Small"], [14, "Normal"], [15, "Large"], [16, "Larger"]];
+  const SIZES_CODE = [[12.5, "Small"], [13.5, "Normal"], [14.5, "Large"], [16, "Larger"]];
+
+  function option(list, cur) {
+    return list.map(([v, l]) => `<option value="${v}"${v === cur ? " selected" : ""}>${l}</option>`).join("");
+  }
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+  function render(panel) {
+    const app = window.NumeraApp || {};
+    panel.innerHTML = `
+      <form class="settings" onsubmit="return false">
+        <fieldset>
+          <legend>Appearance</legend>
+          <div class="seg" role="radiogroup" aria-label="Theme">
+            ${["system", "light", "dark"].map((t) => `<label><input type="radio" name="theme" value="${t}"${values.theme === t ? " checked" : ""}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join("")}
+          </div>
+          <label class="row">Text size <select name="uiSize">${option(SIZES_UI, values.uiSize)}</select></label>
+          <label class="row">Code size <select name="codeSize">${option(SIZES_CODE, values.codeSize)}</select></label>
+        </fieldset>
+        <fieldset>
+          <legend>Start folder</legend>
+          <p class="hint">The folder Numera opens in. Relative paths in your code start there.</p>
+          <label class="check"><input type="radio" name="startMode" value="last"${values.startFolder ? "" : " checked"}> The folder I used last</label>
+          <label class="check"><input type="radio" name="startMode" value="fixed"${values.startFolder ? " checked" : ""}> Always this folder:</label>
+          <div class="folder-row">
+            <input name="startFolder" value="${esc(values.startFolder)}" placeholder="/path/to/projects" spellcheck="false" autocomplete="off"${values.startFolder ? "" : " disabled"}>
+            ${app.pickFolder ? `<button type="button" data-act="browse" title="Choose a folder">Browse…</button>` : ""}
+          </div>
+          <button type="button" class="link" data-act="current">Use the current folder</button>
+        </fieldset>
+        <fieldset>
+          <legend>Notebooks &amp; console</legend>
+          <label class="check"><input type="checkbox" name="exportCode"${values.exportCode ? " checked" : ""}> Include code when exporting to PDF, ODT or HTML</label>
+          <label class="check"><input type="checkbox" name="rememberConsole"${values.rememberConsole ? " checked" : ""}> Remember the console height</label>
+        </fieldset>
+        <div class="settings-foot">
+          <button type="button" data-act="reset">Reset to defaults</button>
+        </div>
+      </form>`;
+    const form = panel.querySelector("form");
+    const folder = form.elements.startFolder;
+    form.addEventListener("change", (e) => {
+      const t = e.target;
+      if (t.name === "theme") set("theme", t.value);
+      else if (t.name === "uiSize" || t.name === "codeSize") set(t.name, Number(t.value));
+      else if (t.name === "exportCode" || t.name === "rememberConsole") set(t.name, t.checked);
+      else if (t.name === "startMode") {
+        folder.disabled = t.value !== "fixed";
+        if (t.value === "fixed") {
+          (async () => {
+            if (!folder.value && app.currentFolder) folder.value = (await app.currentFolder()) || "";
+            set("startFolder", folder.value.trim());
+            folder.focus();
+          })();
+        } else set("startFolder", "");
+      } else if (t.name === "startFolder") set("startFolder", t.value.trim());
+    });
+    form.addEventListener("click", async (e) => {
+      const act = e.target.closest("[data-act]")?.dataset.act;
+      if (!act) return;
+      if (act === "current" || act === "browse") {
+        const p = act === "current" ? await app.currentFolder?.() : await app.pickFolder();
+        if (!p) return;
+        form.elements.startMode.value = "fixed";
+        folder.disabled = false;
+        folder.value = p;
+        set("startFolder", p);
+      } else if (act === "reset") {
+        Object.keys(DEFAULTS).forEach((k) => set(k, DEFAULTS[k]));
+        try { localStorage.removeItem("numera.consoleHeight"); } catch {}
+        document.documentElement.style.setProperty("--console-h", "220px");
+        render(panel);
+      }
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    const panel = document.getElementById("panel-settings");
+    if (panel) render(panel);
+  });
+
+  window.NumeraSettings = { get, set, on, defaults: DEFAULTS };
+})();

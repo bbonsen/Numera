@@ -1,0 +1,463 @@
+// Numera help window: guides plus a searchable function reference.
+//
+// Open with F1, the toolbar's help button, or `doc` / `doc name` in the console.
+// The function reference comes from the kernel (`functions` command: name + help text), so
+// every built-in is listed; the groups below only decide where each one is shown. A function
+// that is in no group appears under "Other", so new built-ins are never missing.
+(function () {
+  "use strict";
+
+  const GROUPS = [
+    ["Workspace & output", "help disp printf fprintf sprintf num2str str2num mat2str class exist who whos clear clc tic toc error feval run cd pwd"],
+    ["Constants", "pi e eps Inf inf NaN nan true false"],
+    ["Strings", "strcmp strcat upper lower matches"],
+    ["Creating & shaping arrays", "zeros ones eye rand randn rng linspace meshgrid repmat diag reshape horzcat transpose size length numel isempty find sort"],
+    ["Elementary math", "abs sign sqrt exp log log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh hypot floor ceil round fix mod rem deg2rad rad2deg isnan"],
+    ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
+    ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol pinv expm dot cross"],
+    ["Polynomials, integrals & ODEs", "poly roots polyval conv trapz ode45"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot contour contourf imagesc heatmap surf mesh quiver polarplot semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view"],
+    ["Typeset math", "latex show"],
+    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars"],
+    ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden diff int taylor solve jacobian hessian isAlways vpa double matlabFunction sym2poly poly2sym symvar"],
+    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv"],
+    ["Simulation", "simulate"],
+  ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
+
+  const isMac = navigator.platform.toUpperCase().includes("MAC");
+  const MOD = isMac ? "⌘" : "Ctrl";
+
+  // Guides: short, task-oriented pages. Code in <pre class="ex"> gets a "Run in console" button.
+  const GUIDES = [
+    {
+      id: "start",
+      title: "Getting started",
+      html: `
+<p>Numera is a math environment: a language close to MATLAB/Octave, notebooks that mix text,
+math and code, plots, symbolic math, control design and a block-diagram simulator.</p>
+<h3>The window</h3>
+<ul>
+  <li><b>Notebook</b> (middle): code cells and text cells. Run a cell with <kbd>Shift</kbd>+<kbd>Enter</kbd>.</li>
+  <li><b>Console</b> (bottom): type a command and press <kbd>Enter</kbd>. All cells and the console share one workspace.</li>
+  <li><b>Variables</b> (left): everything in the workspace; click a row to print it.</li>
+  <li><b>Files</b> (left): the current folder. Relative paths in your code start here.</li>
+</ul>
+<h3>Try it</h3>
+<pre class="ex">x = linspace(0, 2*pi, 200);
+plot(x, sin(x), "title", "A first plot")</pre>
+<pre class="ex">A = [4 1; 2 3];
+eig(A)</pre>
+<h3>Finding a function</h3>
+<p>Search above, browse the <a href="#" data-goto="fn:">function reference</a>, or type
+<code>doc name</code> in the console. <code>help("name")</code> prints the same text in the console.</p>`,
+    },
+    {
+      id: "language",
+      title: "Language basics",
+      html: `
+<h3>Values and matrices</h3>
+<pre class="ex">a = 3                 % a number; % or # starts a comment
+v = [1 2 3]           % row vector
+w = [1; 2; 3]         % column vector
+A = [1 2; 3 4]        % matrix: ; separates rows
+r = 0:0.5:2           % range start:step:stop
+s = "text"            % strings: "..." or '...'</pre>
+<p>End a statement with <code>;</code> to hide its result. Results without a name go to <code>ans</code>.</p>
+<h3>Indexing</h3>
+<pre class="ex">A = [1 2 3; 4 5 6];
+A(2, 3)               % row 2, column 3 (indices start at 1)
+A(:, 1)               % whole first column
+A(end, :)             % last row
+v = 10:10:50;
+v(v > 25)             % logical mask</pre>
+<h3>Operators</h3>
+<p><code>+ - * / ^</code> are matrix operations; <code>.* ./ .^</code> work element by element.
+<code>A'</code> transposes, <code>A \\ b</code> solves <i>Ax = b</i>.
+Comparisons <code>== != ~= &lt; &lt;= &gt; &gt;=</code>; logic <code>&amp;&amp; || ! ~</code>.
+<code>+</code> joins strings.</p>
+<h3>Control flow</h3>
+<pre class="ex">for k = 1:3
+  if mod(k, 2) == 0
+    printf("%d is even\\n", k)
+  else
+    printf("%d is odd\\n", k)
+  end
+end</pre>
+<p>Also <code>while … end</code>, <code>elseif</code>, <code>break</code>, <code>continue</code> and <code>return</code>.</p>
+<h3>Functions</h3>
+<pre class="ex">f = @(x) x.^2 + 1;    % anonymous function
+f(3)
+g = @sin;             % handle to a built-in
+g(pi/2)</pre>
+<p>Scripts and notebooks can define named functions:</p>
+<pre>function y = square(x)
+  y = x^2;
+end</pre>`,
+    },
+    {
+      id: "notebooks",
+      title: "Notebooks & scripts",
+      html: `
+<p>A notebook (<code>.nmd</code>) is a Markdown file: text cells are Markdown and code cells are
+<code>\`\`\`numera</code> blocks. After a run, results are stored in the file too, so it reads well on GitHub.</p>
+<h3>Text cells</h3>
+<ul>
+  <li><code># Heading</code>, <code>*italic*</code>, <code>**bold**</code>, lists, tables and links.</li>
+  <li>Math in LaTeX: inline <code>$E = mc^2$</code>, or on its own line <code>$$\\int_0^1 x^2\\,dx$$</code>.</li>
+  <li>Double-click a text cell to edit it; <kbd>Esc</kbd> shows it rendered again.</li>
+</ul>
+<h3>Code cells</h3>
+<p><kbd>Shift</kbd>+<kbd>Enter</kbd> runs a cell and moves on, <kbd>${MOD}</kbd>+<kbd>Enter</kbd> runs it and stays.
+The <b>Run all</b> button runs every cell from the top; <b>Restart</b> clears the workspace.</p>
+<h3>Scripts</h3>
+<p>Plain scripts (<code>.nm</code>, <code>.m</code>) open in script mode: one code file, where lines starting
+with <code>%%</code> split it into sections you can run one at a time.</p>
+<h3>From the command line</h3>
+<pre>numera notebook run paper.nmd                 # writes paper.out.md with results
+numera notebook export paper.nmd -o paper.pdf # or .odt
+numera run script.nm</pre>`,
+    },
+    {
+      id: "plots",
+      title: "Plots",
+      html: `
+<pre class="ex">x = linspace(0, 10, 300);
+plot(x, sin(x), "b-", x, cos(x), "r--", "title", "Waves", "xlabel", "t [s]", "legend", "sin, cos")</pre>
+<p>Options are name/value pairs after the data: <code>"title"</code>, <code>"xlabel"</code>, <code>"ylabel"</code>,
+<code>"legend"</code>, <code>"grid"</code>, <code>"xlim"</code>, <code>"ylim"</code>, <code>"size"</code>, …
+Line specs combine a colour (<code>r g b c m y k</code>), a line (<code>- -- : -.</code>) and a marker (<code>o s d + x * ^ v .</code>).</p>
+<h3>Several plots</h3>
+<pre class="ex">x = 0:0.2:6;
+subplot(1, 2, 1); plot(x, sin(x)); title("line")
+subplot(1, 2, 2); stem(0:10, 0.8.^(0:10)); title("stem")</pre>
+<p><code>hold on</code> adds the next plot to the current one; <code>hold off</code> starts fresh.</p>
+<h3>Math in labels</h3>
+<p>Text between <code>$…$</code> is typeset as LaTeX: <code>title("$y = e^{-t/\\tau}$")</code>.</p>
+<h3>Plot types</h3>
+<p>${"plot scatter bar stairs area errorbar stem pie histogram boxplot contour contourf imagesc heatmap surf mesh quiver polarplot semilogx semilogy loglog"
+        .split(" ").map((n) => `<a href="#" data-goto="fn:${n}"><code>${n}</code></a>`).join(" ")}</p>`,
+    },
+    {
+      id: "tables",
+      title: "Tables & data",
+      html: `
+<pre>T = readtable("data/cities.csv");   % read a CSV file
+head(T)                             % first rows
+T.population                        % a column as a vector
+big = T(T.population > 500000, :);  % rows where a condition holds
+sortrows(T, "population", "descend")
+G = groupsummary(T, "country", "sum", "population")
+writetable(G, "summary.csv")</pre>
+<p>Plot straight from columns: <code>bar(G, "country", "sum_population")</code>.
+<code>summary(T)</code> describes every column. The example notebook <code>examples/data.nmd</code> shows more.</p>`,
+    },
+    {
+      id: "symbolic",
+      title: "Symbolic math",
+      html: `
+<pre class="ex">syms x a
+f = x^3 - 4*x
+diff(f, x)
+int(x*exp(x), x)
+solve(x^2 - 2*x - 1 == 0, x)
+factor(x^4 + 4)</pre>
+<p>Numbers stay exact (<code>sym(1)/3</code> is <code>1/3</code>). Use <code>subs</code> to substitute,
+<code>double</code> or <code>vpa</code> for numbers, and <code>matlabFunction</code> to get a numeric function.</p>
+<pre class="ex">syms x
+show("\\frac{d}{dx}\\sin^2 x", diff(sin(x)^2, x))</pre>
+<p><code>show</code> typesets a result; <code>latex(f)</code> gives its LaTeX source.
+Rational functions of <code>s</code> convert to transfer functions with <code>tf(f)</code>.</p>`,
+    },
+    {
+      id: "control",
+      title: "Control systems",
+      html: `
+<pre class="ex">s = tf("s");
+P = 2 / (s * (0.5*s + 1))    % plant
+T = feedback(4 * P, 1);      % unity feedback with gain 4
+step(T)
+stepinfo(T)</pre>
+<pre class="ex">s = tf("s");
+P = 2 / (s * (0.5*s + 1));
+margin(4 * P)                % Bode plot with gain and phase margins</pre>
+<p>Models: <code>tf</code>, <code>zpk</code>, <code>ss</code> (continuous or discrete, <code>c2d</code>/<code>d2c</code>).
+Analysis: <code>pole</code>, <code>zero</code>, <code>dcgain</code>, <code>step</code>, <code>impulse</code>, <code>lsim</code>,
+<code>bode</code>, <code>nyquist</code>, <code>rlocus</code>. Design: <code>lqr</code>, <code>place</code>, <code>acker</code>.
+See <code>examples/control.nmd</code>.</p>`,
+    },
+    {
+      id: "simulation",
+      title: "Simulation & C code",
+      html: `
+<p>Block diagrams (<code>.nmodel.json</code>) open in the graphical editor: drag blocks from the palette,
+wire ports together, set parameters, then <b>Simulate</b> or <b>Generate C</b>. Double-click a subsystem to open it.</p>
+<p>Solvers: fixed-step Euler and RK4, adaptive Dormand–Prince, and stiff Rosenbrock and Rodas4, with
+zero-crossing detection for switches, saturation and resets.</p>
+<pre>[t, Y, names] = simulate("motor_speed.nmodel.json");
+plot(t, Y(:, 1))</pre>
+<p>From the command line: <code>numera sim model.nmodel.json --plot out.svg</code> and
+<code>numera codegen model.nmodel.json -o firmware/</code> (plain C99 for microcontrollers).</p>`,
+    },
+    {
+      id: "export",
+      title: "Export",
+      html: `
+<p>The <b>Export</b> button saves the notebook with all its results as:</p>
+<ul>
+  <li><b>PDF</b>: typeset with Typst, built in (no TeX needed), with real formulas, highlighted code and vector plots.</li>
+  <li><b>ODT</b>: OpenDocument text for LibreOffice or Word; formulas stay editable.</li>
+  <li><b>HTML</b>: a single web page.</li>
+</ul>
+<p>The file extension you choose picks the format. Run the notebook first: cells that have not run are exported without results.</p>`,
+    },
+    {
+      id: "keys",
+      title: "Keyboard shortcuts",
+      html: `
+<table class="keys">
+<tr><th colspan="2">Anywhere</th></tr>
+<tr><td><kbd>F1</kbd></td><td>Open this help</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>N</kbd> / <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd></td><td>New notebook / new script</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>O</kbd></td><td>Open</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>S</kbd> / <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd></td><td>Save / save as</td></tr>
+<tr><th colspan="2">In a cell</th></tr>
+<tr><td><kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>Run and go to the next cell</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>Enter</kbd></td><td>Run and stay</td></tr>
+<tr><td><kbd>Tab</kbd></td><td>Indent</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Leave the cell (text cells show rendered)</td></tr>
+<tr><th colspan="2">Console</th></tr>
+<tr><td><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>Run / new line</td></tr>
+<tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>Command history</td></tr>
+<tr><th colspan="2">Files</th></tr>
+<tr><td><kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Enter</kbd></td><td>Select, open</td></tr>
+<tr><td><kbd>Backspace</kbd></td><td>Parent folder</td></tr>
+</table>`,
+    },
+  ];
+
+  const st = { functions: [], byName: new Map(), root: null, current: "guide:start", runInConsole: null };
+  const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  const $ = (s, el = document) => el.querySelector(s);
+
+  function groupOf(name) {
+    for (const g of GROUPS) if (g.names.includes(name)) return g.name;
+    return "Other";
+  }
+
+  // "sig — description\n  more lines" → parts
+  function parse(f) {
+    const [first, ...rest] = f.help.split("\n");
+    const i = first.indexOf(" — ");
+    return {
+      sig: i > 0 ? first.slice(0, i) : f.name,
+      desc: i > 0 ? first.slice(i + 3) : first,
+      more: rest.map((l) => l.replace(/^ {2}/, "")).join("\n").trim(),
+    };
+  }
+
+  // Link other functions mentioned as `name(` or `name ` in help text.
+  function linkify(text, self) {
+    return esc(text).replace(/\b([A-Za-z][A-Za-z0-9_]*)(?=\()/g, (m, n) =>
+      n !== self && st.byName.has(n) ? `<a href="#" data-goto="fn:${n}">${n}</a>` : m,
+    );
+  }
+
+  function build() {
+    const root = document.createElement("div");
+    root.id = "helpWindow";
+    root.className = "help-window hidden";
+    root.setAttribute("role", "dialog");
+    root.setAttribute("aria-modal", "true");
+    root.setAttribute("aria-label", "Numera help");
+    root.innerHTML = `
+      <div class="help-backdrop" data-close></div>
+      <div class="help-box">
+        <div class="help-head">
+          <svg class="icon" aria-hidden="true"><use href="#i-help"/></svg>
+          <span class="help-title">Help</span>
+          <input id="helpSearch" type="search" placeholder="Search functions and guides…" autocomplete="off" spellcheck="false" aria-label="Search help">
+          <button class="icon-btn" data-close title="Close (Esc)" aria-label="Close help"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+        </div>
+        <div class="help-body">
+          <nav class="help-nav" aria-label="Help contents"></nav>
+          <article class="help-page" tabindex="-1"></article>
+        </div>
+      </div>`;
+    document.body.appendChild(root);
+    root.addEventListener("click", (e) => {
+      if (e.target.closest("[data-close]")) return close();
+      const go = e.target.closest("[data-goto]");
+      if (go) {
+        e.preventDefault();
+        show(go.dataset.goto);
+        return;
+      }
+      const runBtn = e.target.closest("[data-run]");
+      if (runBtn && st.runInConsole) {
+        st.runInConsole(runBtn.closest(".ex-wrap").querySelector("pre").textContent);
+        close();
+      }
+      const ins = e.target.closest("[data-insert]");
+      if (ins) {
+        const cin = document.getElementById("consoleInput");
+        if (cin) {
+          cin.value = ins.dataset.insert;
+          close();
+          cin.focus();
+          cin.setSelectionRange(cin.value.length, cin.value.length);
+        }
+      }
+    });
+    root.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if ($("#helpSearch").value) {
+          $("#helpSearch").value = "";
+          renderNav();
+        } else close();
+      }
+    });
+    $("#helpSearch", root).addEventListener("input", renderNav);
+    $("#helpSearch", root).addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        const first = $(".help-nav [data-goto]", root);
+        if (first) show(first.dataset.goto);
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        $(".help-nav [data-goto]", root)?.focus();
+      }
+    });
+    $(".help-nav", root).addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      const links = [...root.querySelectorAll(".help-nav [data-goto]")];
+      const i = links.indexOf(document.activeElement);
+      if (i < 0) return;
+      e.preventDefault();
+      const j = i + (e.key === "ArrowDown" ? 1 : -1);
+      if (j < 0) $("#helpSearch").focus();
+      else links[Math.min(j, links.length - 1)].focus();
+    });
+    st.root = root;
+  }
+
+  function renderNav() {
+    const q = $("#helpSearch").value.trim().toLowerCase();
+    const nav = $(".help-nav", st.root);
+    const guides = GUIDES.filter((g) => !q || g.title.toLowerCase().includes(q) || g.html.toLowerCase().includes(q));
+    const guideHtml = guides.length
+      ? `<div class="help-group">Guides</div>` + guides.map((g) => `<a href="#" data-goto="guide:${g.id}">${esc(g.title)}</a>`).join("")
+      : "";
+    let html = "";
+    if (q) {
+      // searching: matching functions first (exact and prefix matches on top), then guides
+      const fns = st.functions.filter((f) => f.name.toLowerCase().includes(q) || f.help.toLowerCase().includes(q));
+      fns.sort((a, b) => rank(a, q) - rank(b, q) || a.name.localeCompare(b.name));
+      if (fns.length) html += `<div class="help-group">Functions</div>` + fns.map((f) => `<a href="#" class="fn" data-goto="fn:${f.name}">${f.name}</a>`).join("");
+      html += guideHtml;
+    } else {
+      html += guideHtml + `<div class="help-group">Function reference</div><a href="#" data-goto="fn:">All functions by topic</a>`;
+      for (const g of [...GROUPS.map((g) => g.name), "Other"]) {
+        if (st.functions.some((f) => groupOf(f.name) === g)) html += `<a href="#" class="sub" data-goto="group:${esc(g)}">${esc(g)}</a>`;
+      }
+    }
+    if (!html) html = `<p class="help-none">Nothing matches “${esc(q)}”.</p>`;
+    nav.innerHTML = html;
+    markCurrent();
+  }
+
+  function rank(f, q) {
+    const n = f.name.toLowerCase();
+    return n === q ? 0 : n.startsWith(q) ? 1 : n.includes(q) ? 2 : 3;
+  }
+
+  function markCurrent() {
+    st.root.querySelectorAll(".help-nav [data-goto]").forEach((a) => a.classList.toggle("active", a.dataset.goto === st.current));
+  }
+
+  function exampleBlocks(html) {
+    // wrap runnable examples with a button
+    return html.replace(/<pre class="ex">([\s\S]*?)<\/pre>/g, (m, code) =>
+      `<div class="ex-wrap"><pre class="ex">${code}</pre><button class="run-ex" data-run title="Run this example in the console">` +
+      `<svg class="icon" aria-hidden="true"><use href="#i-play"/></svg>Run</button></div>`,
+    );
+  }
+
+  function fnCard(f, full) {
+    const p = parse(f);
+    return `<section class="fn-card" id="fn-${f.name}">
+      <h3>${full ? "" : `<a href="#" data-goto="fn:${f.name}">`}<code>${esc(f.name)}</code>${full ? "" : "</a>"}</h3>
+      <pre class="sig">${linkify(p.sig, f.name)}</pre>
+      <p>${linkify(p.desc, f.name)}</p>
+      ${p.more ? `<pre class="more">${linkify(p.more, f.name)}</pre>` : ""}
+    </section>`;
+  }
+
+  function show(target) {
+    st.current = target;
+    const page = $(".help-page", st.root);
+    const [kind, arg] = [target.slice(0, target.indexOf(":")), target.slice(target.indexOf(":") + 1)];
+    if (kind === "guide") {
+      const g = GUIDES.find((x) => x.id === arg) || GUIDES[0];
+      page.innerHTML = `<h2>${esc(g.title)}</h2>${exampleBlocks(g.html)}`;
+    } else if (kind === "group") {
+      const fns = st.functions.filter((f) => groupOf(f.name) === arg);
+      page.innerHTML = `<h2>${esc(arg)}</h2>` + fns.map((f) => fnCard(f, false)).join("");
+    } else if (kind === "fn" && arg) {
+      const f = st.byName.get(arg);
+      if (!f) {
+        page.innerHTML = `<h2>${esc(arg)}</h2><p>There is no built-in function called <code>${esc(arg)}</code>.
+          Try searching, or see <a href="#" data-goto="fn:">all functions</a>.</p>`;
+      } else {
+        const g = groupOf(f.name);
+        const related = st.functions.filter((x) => x.name !== f.name && groupOf(x.name) === g).slice(0, 40);
+        page.innerHTML = `<div class="crumb"><a href="#" data-goto="group:${esc(g)}">${esc(g)}</a></div>
+          <h2><code>${esc(f.name)}</code></h2>${fnCard(f, true).replace(/<h3>[\s\S]*?<\/h3>/, "")}
+          <p><button class="insert" data-insert="${esc(f.name)}(">Use in the console</button></p>
+          ${related.length ? `<h3 class="related">Related</h3><p class="related-list">${related
+            .map((x) => `<a href="#" data-goto="fn:${x.name}"><code>${x.name}</code></a>`).join(" ")}</p>` : ""}`;
+      }
+    } else {
+      let html = `<h2>Function reference</h2><p>${st.functions.length} built-in functions. Click a name for details.</p>`;
+      for (const g of [...GROUPS.map((g) => g.name), "Other"]) {
+        const fns = st.functions.filter((f) => groupOf(f.name) === g);
+        if (!fns.length) continue;
+        html += `<h3><a href="#" data-goto="group:${esc(g)}">${esc(g)}</a></h3><dl class="fn-index">` +
+          fns.map((f) => `<dt><a href="#" data-goto="fn:${f.name}"><code>${f.name}</code></a></dt><dd>${esc(parse(f).desc)}</dd>`).join("") + "</dl>";
+      }
+      page.innerHTML = html;
+    }
+    page.scrollTop = 0;
+    markCurrent();
+  }
+
+  function open(topic) {
+    if (!st.root) build();
+    renderNav();
+    st.root.classList.remove("hidden");
+    if (topic) show(st.byName.has(topic) || topic === "" ? `fn:${topic}` : topic.includes(":") ? topic : `fn:${topic}`);
+    else show(st.current);
+    $("#helpSearch").focus();
+    $("#helpSearch").select();
+  }
+
+  function close() {
+    st.root?.classList.add("hidden");
+  }
+
+  const isOpen = () => !!st.root && !st.root.classList.contains("hidden");
+
+  function setFunctions(list) {
+    st.functions = [...list].sort((a, b) => a.name.localeCompare(b.name));
+    st.byName = new Map(st.functions.map((f) => [f.name, f]));
+    if (isOpen()) renderNav();
+  }
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "F1") {
+      e.preventDefault();
+      isOpen() ? close() : open();
+    }
+  });
+
+  window.NumeraHelp = { open, close, isOpen, setFunctions, onRun: (fn) => (st.runInConsole = fn), groups: GROUPS };
+})();

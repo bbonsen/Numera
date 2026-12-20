@@ -26,7 +26,7 @@ and an MCP server for AI agents.**
 | Block editor | Graphical editor for `.nmodel.json` in the app: palette, drag-and-drop, wiring, parameters, subsystems, undo, pan/zoom, Simulate (plots) and Generate C |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
-| Desktop app | Tauri app with notebook, console, variables, file browser and function help; same UI in the browser via `numera web` |
+| Desktop app | Tauri app with notebook, console, variables, file browser, settings and a help window with guides and a function reference; same UI in the browser via `numera web` |
 
 ## Build
 
@@ -65,9 +65,12 @@ The app has:
   `Shift+Enter` runs a cell and moves on; double-click text to edit it; hover a cell to move,
   delete, or switch it between code and text.
 - **Console** — a command line under the notebook that shares the same variables.
-- **Variables** panel and a searchable **Functions** panel with help for every function.
-- **Open / Save** `.nmd` notebooks (the same format the CLI uses), **Export HTML** with all
-  results and plots, **Run all**, **Restart**. Relative paths in a notebook resolve from its folder.
+- **Sidebar** — **Variables**, **Files** (the current folder) and **Settings** (light, dark or
+  system theme, text and code size, start folder, export options; remembered between launches).
+- **Help** (`F1`, the **?** button, or `doc name` in the console) — guides with runnable examples
+  and a searchable reference of every function, grouped by topic.
+- **Toolbar** — new notebook or script, open, save, export (PDF, ODT or HTML), new block diagram,
+  run all and restart. Relative paths in a notebook resolve from its folder.
 
 No desktop install? `numera web` serves the same interface to your browser on
 `127.0.0.1` (with a one-time token in the printed URL).

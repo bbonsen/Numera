@@ -955,8 +955,10 @@
     if (!nav || !anchor) return;
     const b = document.createElement("button");
     b.id = "btnNewModel";
-    b.textContent = "New model";
-    b.title = "Open the block-diagram editor with a new model";
+    b.className = "icon-btn";
+    b.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-model"/></svg>';
+    b.title = "New block diagram (opens the block editor)";
+    b.setAttribute("aria-label", "New block diagram");
     b.addEventListener("click", create);
     anchor.after(b);
   });

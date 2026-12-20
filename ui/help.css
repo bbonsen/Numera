@@ -1,0 +1,57 @@
+/* Help window (help.js) */
+.help-window { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; }
+.help-window.hidden { display: none; }
+.help-backdrop { position: absolute; inset: 0; background: rgba(15, 18, 25, .45); }
+.help-box {
+  position: relative; width: min(1040px, 94vw); height: min(760px, 90vh);
+  display: flex; flex-direction: column; background: var(--panel); color: var(--text);
+  border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,.3); overflow: hidden;
+}
+.help-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--line); }
+.help-head > .icon { color: var(--accent); }
+.help-title { font-weight: 650; }
+#helpSearch {
+  flex: 1; max-width: 420px; margin-left: 12px; padding: 6px 10px; font: inherit; color: var(--text);
+  background: var(--bg); border: 1px solid var(--line); border-radius: 7px;
+}
+.help-head .icon-btn { margin-left: auto; }
+.help-body { flex: 1; display: grid; grid-template-columns: 230px 1fr; min-height: 0; }
+.help-nav { overflow: auto; padding: 10px 8px; border-right: 1px solid var(--line); background: var(--bg); }
+.help-nav a { display: block; padding: 4px 10px; border-radius: 6px; color: var(--text); text-decoration: none; font-size: 13.5px; }
+.help-nav a.sub { padding-left: 18px; color: var(--muted); }
+.help-nav a.fn { font-family: var(--mono); font-size: 13px; }
+.help-nav a:hover, .help-nav a:focus-visible { background: var(--accent-soft); color: var(--accent); outline: none; }
+.help-nav a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.help-group { margin: 12px 10px 4px; font-size: 11.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.help-group:first-child { margin-top: 2px; }
+.help-none { color: var(--muted); padding: 4px 10px; }
+.help-page { overflow: auto; padding: 18px 28px 40px; line-height: 1.55; outline: none; }
+.help-page h2 { margin: 0 0 12px; font-size: 1.45em; }
+.help-page h2 code { font-size: .95em; }
+.help-page h3 { margin: 1.4em 0 .4em; font-size: 1.05em; }
+.help-page a { color: var(--accent); text-decoration: none; }
+.help-page a:hover { text-decoration: underline; }
+.help-page code, .help-page kbd { font-family: var(--mono); font-size: .9em; }
+.help-page p code { background: var(--code-bg); padding: 1px 4px; border-radius: 4px; }
+.help-page kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; background: var(--bg); font-size: .82em; }
+.help-page pre { margin: .5em 0; padding: 10px 12px; background: var(--code-bg); border-radius: 8px; font: calc(var(--code-size) - .5px)/1.5 var(--mono); overflow-x: auto; white-space: pre; }
+.help-page ul { padding-left: 1.3em; }
+.help-page .crumb { font-size: 13px; margin-bottom: 4px; }
+.ex-wrap { position: relative; }
+.ex-wrap .run-ex {
+  position: absolute; top: 6px; right: 6px; display: inline-flex; align-items: center; gap: 4px;
+  font-size: 12px; padding: 2px 8px 2px 6px; color: var(--accent); background: var(--panel);
+}
+.ex-wrap .run-ex .icon { width: 12px; height: 12px; }
+.fn-card h3 { margin-bottom: .2em; }
+.fn-card pre.sig { background: var(--accent-soft); color: var(--text); white-space: pre-wrap; }
+.fn-card pre.more { background: none; padding: 0 0 0 2px; white-space: pre-wrap; color: var(--text); font-size: calc(var(--code-size) - 1px); }
+.help-page button.insert { font-size: 13px; }
+dl.fn-index { display: grid; grid-template-columns: max-content 1fr; gap: 3px 16px; margin: .3em 0 0; }
+dl.fn-index dt { margin: 0; }
+dl.fn-index dd { margin: 0; color: var(--muted); }
+.related-list a { margin-right: 6px; }
+table.keys { border-collapse: collapse; }
+table.keys th { text-align: left; padding: 12px 0 4px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+table.keys td { padding: 4px 18px 4px 0; vertical-align: top; }
+@media (max-width: 720px) { .help-body { grid-template-columns: 1fr; } .help-nav { display: none; } }

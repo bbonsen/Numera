@@ -442,7 +442,7 @@ async function exportDocument() {
   const unrun = nb.cells.filter((c) => c.kind === "code" && c.count == null && $(".source", c.el).value.trim()).length;
   try {
     toast(`Exporting ${path.split(/[\\/]/).pop()}…`);
-    await call("export_document", { path, title: stem, cells });
+    await call("export_document", { path, title: stem, cells, include_code: window.NumeraSettings?.get("exportCode") ?? true });
     toast(`Exported ${path.split(/[\\/]/).pop()}` + (unrun ? ` (${unrun} cell${unrun > 1 ? "s were" : " was"} not run, so without results)` : ""));
   } catch (e) {
     toast(String(e), true);
@@ -479,26 +479,9 @@ let functionDocs = [];
 async function loadFunctions() {
   functionDocs = await call("functions");
   FUNCTIONS = new Set(functionDocs.map((f) => f.name));
-  renderFunctions();
+  window.NumeraHelp?.setFunctions(functionDocs);
   nb.cells.forEach(syncEditor);
 }
-function renderFunctions() {
-  const q = $("#funcSearch").value.trim().toLowerCase();
-  const list = $("#funcList");
-  list.innerHTML = "";
-  for (const f of functionDocs) {
-    if (q && !f.name.toLowerCase().includes(q) && !f.help.toLowerCase().includes(q)) continue;
-    const li = document.createElement("li");
-    li.textContent = f.name;
-    li.addEventListener("click", () => {
-      list.querySelectorAll("li.active").forEach((x) => x.classList.remove("active"));
-      li.classList.add("active");
-      $("#funcHelp").textContent = f.help;
-    });
-    list.appendChild(li);
-  }
-}
-
 // ---------------------------------------------------------------- file browser
 // The Files tab shows the kernel's current folder. Browsing a folder makes it the
 // current folder, so relative paths in code (load, run, simulate) resolve from it.
@@ -624,14 +607,13 @@ $("#filesList").addEventListener("keydown", (e) => {
 });
 
 function showTab(name) {
+  if (!document.getElementById(`panel-${name}`)) name = "vars";
   document.querySelectorAll(".tab").forEach((x) => { x.classList.toggle("active", x.dataset.tab === name); x.setAttribute("aria-selected", x.dataset.tab === name); });
-  for (const p of ["vars", "files", "funcs"]) $(`#panel-${p}`).classList.toggle("hidden", p !== name);
+  document.querySelectorAll(".sidebar .panel").forEach((p) => p.classList.toggle("hidden", p.id !== `panel-${name}`));
   try { localStorage.setItem("numera.tab", name); } catch {}
-  if (name === "funcs") $("#funcSearch").focus();
   if (name === "files") listFiles(files.path || undefined);
 }
 document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
-$("#funcSearch").addEventListener("input", renderFunctions);
 
 // ---------------------------------------------------------------- console
 const history = [];
@@ -652,6 +634,14 @@ function logConsole(kind, text) {
 let consoleChain = Promise.resolve();
 function consoleRun(code) {
   if (!code.trim()) return;
+  // `doc`, `doc name` or `doc("name")` opens the help window instead of running
+  const doc = code.match(/^\s*doc\s*(?:\(\s*)?["']?([A-Za-z_][\w.]*)?["']?\s*\)?\s*;?\s*$/);
+  if (doc && window.NumeraHelp) {
+    history.push(code);
+    histPos = history.length;
+    window.NumeraHelp.open(doc[1] ? doc[1] : undefined);
+    return;
+  }
   history.push(code);
   histPos = history.length;
   consoleChain = consoleChain.then(() => consoleRunNow(code));
@@ -702,7 +692,13 @@ $("#splitter").addEventListener("mousedown", (e) => {
     const h = Math.min(Math.max(window.innerHeight - ev.clientY - 3, 80), window.innerHeight - 200);
     document.documentElement.style.setProperty("--console-h", h + "px");
   };
-  const up = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up); };
+  const up = () => {
+    window.removeEventListener("mousemove", move);
+    window.removeEventListener("mouseup", up);
+    if (window.NumeraSettings?.get("rememberConsole")) {
+      try { localStorage.setItem("numera.consoleHeight", getComputedStyle(document.documentElement).getPropertyValue("--console-h").trim()); } catch {}
+    }
+  };
   window.addEventListener("mousemove", move);
   window.addEventListener("mouseup", up);
 });
@@ -715,6 +711,14 @@ $("#btnSave").addEventListener("click", () => saveNotebook(false));
 $("#btnExport").addEventListener("click", exportDocument);
 $("#btnRunAll").addEventListener("click", runAll);
 $("#btnRestart").addEventListener("click", restart);
+$("#btnHelp").addEventListener("click", () => window.NumeraHelp?.open());
+window.NumeraHelp?.onRun((code) => consoleRun(code.trim()));
+
+// for the Settings tab (settings.js)
+window.NumeraApp = {
+  currentFolder: async () => files.path || (await call("list_dir", {}).catch(() => ({}))).path || "",
+  pickFolder: TAURI ? () => TAURI.dialog.open({ directory: true, multiple: false }) : null,
+};
 window.addEventListener("keydown", (e) => {
   if (!mod(e)) return;
   const k = e.key.toLowerCase();
@@ -731,13 +735,13 @@ window.addEventListener("beforeunload", (e) => { if (nb.dirty && !TAURI) e.preve
   try {
     await loadFunctions();
     // Start in the folder used last time; fall back to the kernel's own folder.
-    let last = null;
-    try { last = localStorage.getItem("numera.folder"); } catch {}
+    let last = window.NumeraSettings?.get("startFolder") || null;
+    if (!last) try { last = localStorage.getItem("numera.folder"); } catch {}
     if (last) await call("list_dir", { path: last }).then((r) => (files.path = r.path), () => {});
     let tab = "vars";
     try { tab = localStorage.getItem("numera.tab") || "vars"; } catch {}
     if (tab !== "vars") showTab(tab);
-    logConsole("info", "Numera ready. Type commands here, or write a notebook above. Try: help()");
+    logConsole("info", "Numera ready. Type commands here, or write a notebook above. Press F1 or type doc for help.");
   } catch (e) {
     logConsole("err", `Cannot reach the Numera kernel: ${e}`);
   }

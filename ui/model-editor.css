@@ -87,6 +87,4 @@
 .me-code { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px solid var(--line); border-radius: 6px; font: 12.5px/1.5 var(--mono); white-space: pre; overflow: auto; }
 .me-error { color: var(--error); background: var(--error-bg); border-left: 3px solid var(--error); padding: 8px 12px; white-space: pre-wrap; font: 13px/1.5 var(--mono); border-radius: 0 6px 6px 0; }
 
-@media (prefers-color-scheme: dark) {
-  .me-plots svg { filter: invert(0.92) hue-rotate(180deg); }
-}
+[data-theme="dark"] .me-plots svg { filter: invert(0.92) hue-rotate(180deg); }
