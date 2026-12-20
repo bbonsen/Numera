@@ -8,6 +8,8 @@
 #undef bind
 #undef setsockopt
 #undef if_nametoindex
+#undef tcgetattr
+#undef tcsetattr
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/can.h>
@@ -18,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <termios.h>
 #include <unistd.h>
 
 int fake_pin[64];
@@ -26,6 +29,8 @@ static char names[256][96];      /* file descriptor -> PWM file */
 static int pin_of[256];          /* file descriptor -> GPIO pin */
 static char period[32], polarity[32], enable[32];
 static int bus = -1;
+int fake_wire = -1;               /* other end of the serial port */
+int fake_edges = -1;              /* writes here become edges of the encoder */
 
 static void at_end(void)
 {
@@ -39,6 +44,15 @@ int fake_open(const char *path, int flags, ...)
     (void)flags;
     if (first) { first = 0; atexit(at_end); }
     if (strncmp(path, "/dev/gpiochip", 13) == 0 && strcmp(path, "/dev/gpiochip1") != 0) { errno = ENOENT; return -1; }
+    if (strcmp(path, "/dev/serial0") == 0) {
+        int s[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, s) != 0) abort();
+        fcntl(s[0], F_SETFL, O_NONBLOCK);
+        fcntl(s[1], F_SETFL, O_NONBLOCK);
+        fake_wire = s[1];
+        names[s[0]][0] = names[s[1]][0] = '\0';
+        return s[0];
+    }
     fd = open("/dev/null", O_RDWR);
     if (fd < 0 || fd >= 256) abort();
     snprintf(names[fd], sizeof names[fd], "%s", path);
@@ -85,6 +99,14 @@ int fake_ioctl(int fd, unsigned long request, ...)
         strcpy(((struct gpiochip_info *)p)->label, "pinctrl-bcm2711");
     } else if (request == GPIO_V2_GET_LINE_IOCTL) {
         struct gpio_v2_line_request *r = p;
+        if (r->num_lines == 2) {
+            int s[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, s) != 0) abort();
+            r->fd = s[0];
+            fake_edges = s[1];
+            names[s[0]][0] = names[s[1]][0] = '\0';
+            return 0;
+        }
         if (r->num_lines != 1 || r->offsets[0] >= 64u) abort();
         if (r->offsets[0] == 17u && r->config.flags != (GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_BIAS_PULL_UP)) abort();
         r->fd = open("/dev/null", O_RDWR);
@@ -126,6 +148,20 @@ int fake_setsockopt(int fd, int level, int name, const void *value, socklen_t n)
 {
     (void)fd; (void)level; (void)name; (void)value;
     if (n != sizeof(struct can_filter)) abort();  /* one message to receive */
+    return 0;
+}
+
+int fake_tcgetattr(int fd, struct termios *t)
+{
+    (void)fd;
+    memset(t, 0, sizeof *t);
+    return 0;
+}
+
+int fake_tcsetattr(int fd, int when, const struct termios *t)
+{
+    (void)fd; (void)when;
+    if (cfgetospeed(t) != B115200 || (t->c_cflag & CSIZE) != CS8) abort();
     return 0;
 }
 

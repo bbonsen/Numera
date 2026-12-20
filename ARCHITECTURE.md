@@ -714,6 +714,11 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   outputs on stop, crash and hang. Tests run the whole program with the system calls replaced, and
   CI builds it with the real Linux headers. Still to do: **running on a real Pi**, the Pi 5 (its PWM
   sits in another chip), installing over SSH, external converters over SPI/I²C.
+- **Encoders and the serial port** (both targets): `encoder` uses a timer in encoder mode on the
+  STM32 and edge events on the Pi; in simulation it samples and counts like the board.
+  `serial_receive` and `serial_transmit` exchange lines of numbers as text, with conversions of
+  their own (no `printf`); damaged or overrun lines are dropped. Next: live tuning of parameters and
+  scopes over this port. Later: index pulses, SPI and I²C, a second serial port.
 - Verification: **software-in-the-loop** — compile the generated C on the host, run it
   against the simulator, and compare outputs automatically (back-to-back testing).
 - Later emitters: Rust `no_std` (embedded-hal), and Python/Julia for portability.

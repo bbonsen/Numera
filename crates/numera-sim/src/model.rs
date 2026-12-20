@@ -286,6 +286,14 @@ fn default_bitrate() -> u32 {
     500_000
 }
 
+fn default_baud() -> u32 {
+    115_200
+}
+
+fn default_counts() -> f64 {
+    2048.0
+}
+
 /// Firmware settings of a model.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Target {
@@ -302,6 +310,12 @@ pub struct Target {
     /// Connect the CAN controller to itself: for tests without a bus.
     #[serde(default)]
     pub can_loopback: bool,
+    /// Speed of the serial port in bit/s.
+    #[serde(default = "default_baud")]
+    pub serial_baud: u32,
+    /// Serial pins as `"RX/TX"` (default: the board's first pair).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_pins: Option<String>,
 }
 
 /// Resistor of a digital input pin.
@@ -339,6 +353,15 @@ pub struct CanSignal {
     #[serde(default)]
     pub offset: f64,
     /// Value before the first message, and in simulation.
+    #[serde(default)]
+    pub value: f64,
+}
+
+/// A number in a line of text on the serial port.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SerialSignal {
+    pub name: String,
+    /// Value before the first line, and in simulation (for received numbers).
     #[serde(default)]
     pub value: f64,
 }
@@ -730,6 +753,39 @@ pub enum BlockKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bytes: Option<u32>,
     },
+    /// Quadrature encoder on two pins. Outputs: the angle in rad, 0 at start-up, and the speed
+    /// in rad/s over the last step. The simulation port takes the angle.
+    Encoder {
+        pin: String,
+        pin_b: String,
+        /// Counts per turn: four times the number of lines.
+        #[serde(default = "default_counts")]
+        counts: f64,
+        #[serde(default)]
+        pull: Pull,
+        /// Count the other way.
+        #[serde(default)]
+        invert: bool,
+        #[serde(default)]
+        sim_input: bool,
+    },
+    /// Receives lines of numbers as text, such as `1.5,20`: one output per number, and the same
+    /// `status` outputs as `can_receive`.
+    SerialReceive {
+        signals: Vec<SerialSignal>,
+        #[serde(default)]
+        status: bool,
+        #[serde(default = "one")]
+        timeout: f64,
+        #[serde(default)]
+        sim_input: bool,
+    },
+    /// Sends its inputs as a line of text every `period` seconds (default: `dt`).
+    SerialTransmit {
+        signals: Vec<SerialSignal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        period: Option<f64>,
+    },
     // sinks
     Scope,
     /// External output. In firmware it is `model_Y.<id>`.
@@ -783,6 +839,9 @@ impl BlockKind {
             BlockKind::PwmOut { .. } => "pwm_out",
             BlockKind::CanReceive { .. } => "can_receive",
             BlockKind::CanTransmit { .. } => "can_transmit",
+            BlockKind::Encoder { .. } => "encoder",
+            BlockKind::SerialReceive { .. } => "serial_receive",
+            BlockKind::SerialTransmit { .. } => "serial_transmit",
             BlockKind::Scope => "scope",
             BlockKind::Outport => "outport",
         }
@@ -799,9 +858,11 @@ impl BlockKind {
             | BlockKind::FromWorkspace { .. }
             | BlockKind::FromFile { .. }
             | BlockKind::Inport { .. } => 0,
-            BlockKind::DigitalIn { sim_input, .. } | BlockKind::AnalogIn { sim_input, .. } => *sim_input as usize,
+            BlockKind::DigitalIn { sim_input, .. } | BlockKind::AnalogIn { sim_input, .. } | BlockKind::Encoder { sim_input, .. } => *sim_input as usize,
             BlockKind::CanReceive { sim_input, signals, .. } => if *sim_input { signals.len() } else { 0 },
             BlockKind::CanTransmit { signals, .. } => signals.len(),
+            BlockKind::SerialReceive { sim_input, signals, .. } => if *sim_input { signals.len() } else { 0 },
+            BlockKind::SerialTransmit { signals, .. } => signals.len(),
             BlockKind::Script { inputs, .. } => inputs.len(),
             BlockKind::Chart { inputs, events, .. } => inputs.len() + events.len(),
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
@@ -820,8 +881,10 @@ impl BlockKind {
     /// Number of output ports.
     pub fn n_outputs(&self) -> usize {
         match self {
-            BlockKind::Scope | BlockKind::Outport | BlockKind::DigitalOut { .. } | BlockKind::PwmOut { .. } | BlockKind::CanTransmit { .. } => 0,
+            BlockKind::Scope | BlockKind::Outport | BlockKind::DigitalOut { .. } | BlockKind::PwmOut { .. } | BlockKind::CanTransmit { .. } | BlockKind::SerialTransmit { .. } => 0,
             BlockKind::CanReceive { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
+            BlockKind::SerialReceive { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
+            BlockKind::Encoder { .. } => 2,
             BlockKind::Demux { outputs } => *outputs,
             BlockKind::Script { outputs, .. } => outputs.len(),
             BlockKind::Chart { outputs, state_output, .. } => outputs.len() + *state_output as usize,

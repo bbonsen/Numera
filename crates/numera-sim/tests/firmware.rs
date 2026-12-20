@@ -98,6 +98,18 @@ fn clashes_are_reported() {
         "overlap",
     );
     check(r#"{"id":"a","type":"can_transmit","message":2048,"signals":[{"name":"x","start":0,"length":8}]}"#, r#"["c","a"]"#, "extended");
+    let encoder = |id: &str, a: &str, b: &str| format!(r#"{{"id":"{id}","type":"encoder","pin":"{a}","pin_b":"{b}"}},{{"id":"o{id}","type":"outport"}}"#);
+    check(&encoder("e", "PA0", "PB5"), r#"["e","oe"]"#, "no timer counts an encoder on PA0 and PB5");
+    check(&encoder("e", "PA0", "PA0"), r#"["e","oe"]"#, "used by both e and e");
+    // PB6 and PB7 need timer 4, and so does PB8
+    check(&(encoder("e", "PB6", "PB7") + r#",{"id":"a","type":"pwm_out","pin":"PB8"}"#), r#"["e","oe"],["c","a"]"#, "timer of its own");
+    let send = |id: &str, more: &str| format!(r#"{{"id":"{id}","type":"serial_transmit","signals":[{{"name":"x"}}]{more}}}"#);
+    check(&send("a", ""), r#"["c","a"],["c","a:2"]"#, "does not exist");
+    check(&(send("a", "") + "," + &send("b", "")), two, "both send on the serial port");
+    check(&(send("a", "") + r#",{"id":"b","type":"digital_out","pin":"PA2"}"#), two, "pin PA2 is used by both");
+    check(r#"{"id":"a","type":"serial_transmit","signals":[{"name":"x"},{"name":"y"}]}"#, r#"["c","a"],["c","a:2"]"#, "at least 1.4 ms");
+    // PA0 and PA1 can use timer 5 when PA5 needs timer 2
+    on_board("nucleo_f446re", &(encoder("e", "PA1", "PA0") + r#",{"id":"a","type":"pwm_out","pin":"PA5"}"#), r#"["e","oe"],["c","a"]"#).unwrap();
     let e = on_board("arduino", r#"{"id":"a","type":"digital_out","pin":"PA5"}"#, r#"["c","a"]"#).unwrap_err();
     assert!(e.contains("unknown board") && e.contains("nucleo_f446re"), "{e}");
     // PA0 can use TIM2 or TIM5, so different frequencies on PA0 and PA1 fit
@@ -196,7 +208,7 @@ fn on_fake_chip(model: &Model, tag: &str, body: &str) -> Option<String> {
     run(&mut cmd);
     let mut cmd = Command::new(cc);
     cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-include"]).arg(d.join("fake.h")).arg("-I").arg(d.join("src"));
-    for f in ["board.c", "can.c", "user.c", &format!("{name}.c")] {
+    for f in ["board.c", "can.c", "serial.c", "user.c", &format!("{name}.c")] {
         if d.join("src").join(f).exists() {
             cmd.arg(d.join("src").join(f));
         }
@@ -257,6 +269,109 @@ fn motor_drive_measures_controls_and_talks_can() {
     let sent: Vec<&str> = out.lines().filter(|l| l.starts_with("can")).collect();
     assert_eq!(sent.len(), 51);
     assert!(sent[0].starts_with("can 20200000 3 00000294"), "{}", sent[0]);
+}
+
+#[test]
+fn the_servo_example_settles_in_whole_counts() {
+    let r = simulate(&example("servo")).unwrap();
+    assert!((r.signals["view"].last().unwrap() - 1.5).abs() < 0.01);
+    let count = r.signals["report__angle"].last().unwrap() * 4096.0 / std::f64::consts::TAU;
+    assert!((count - count.round()).abs() < 1e-6, "{count}");
+}
+
+#[test]
+fn servo_counts_its_encoder_and_talks_serial() {
+    let body = r#"
+    const char *text = "1,2\n 1.5\r\n9";
+    void serial_interrupt(void);
+    int k;
+    board_init(); servo_init(); board_start();
+    printf("baud %g slave %u\n", 42e6 / get(0x40004408u), (unsigned)get(0x40000008u));
+    step(1);
+    *raw(0x40004400u) = 0x20u;                                           /* characters arrive */
+    for (; *text; ++text) { *raw(0x40004404u) = (uint8_t)*text; serial_interrupt(); }
+    *raw(0x40000024u) = 100u;                                            /* forward */
+    step(1); printf("%g %.6f %.4f\n", (double)servo_U.command__angle, (double)servo_U.encoder__angle, (double)servo_U.encoder__speed);
+    *raw(0x40000024u) = 65436u;                                          /* back, past 0 */
+    step(1); printf("%g %.6f\n", (double)servo_U.command__angle, (double)servo_U.encoder__angle);
+    for (k = 0; k < 600; ++k) { *raw(0x40004404u) = '7'; serial_interrupt(); }   /* too much at once */
+    *raw(0x40004404u) = '\n'; serial_interrupt();
+    step(1); printf("%g\n", (double)servo_U.command__angle);              /* not used */
+    *raw(0x40004404u) = '\n'; serial_interrupt();
+    *raw(0x40004404u) = '2'; serial_interrupt();
+    *raw(0x40004400u) = 0x22u; *raw(0x40004404u) = '0'; serial_interrupt();      /* a disturbed character */
+    *raw(0x40004400u) = 0x20u; *raw(0x40004404u) = '\n'; serial_interrupt();
+    step(1); printf("%g\n", (double)servo_U.command__angle);
+    *raw(0x40004404u) = '\n'; serial_interrupt();
+    *raw(0x40004404u) = '3'; serial_interrupt();
+    *raw(0x40004404u) = '\n'; serial_interrupt();
+    step(21); printf("%g\n", (double)servo_U.command__angle);
+    *raw(0x40004400u) = 0x80u;                                           /* ready to send */
+    while (get(0x4000440Cu) & 0x80u) { serial_interrupt(); putchar((int)get(0x40004404u)); }"#;
+    let Some(out) = on_fake_chip(&example("servo"), "servo", body) else { return };
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "baud 115068 slave 3");
+    let q = std::f64::consts::TAU / 4096.0;
+    assert_eq!(lines[1], format!("1.5 {:.6} {:.4}", 100.0 * q, 100.0 * q / 0.002));
+    assert_eq!(lines[2], format!("1.5 {:.6}", -100.0 * q));
+    assert_eq!(&lines[3..6], ["1.5", "1.5", "3"]);
+    // steps 1 and 26
+    assert_eq!(lines[6], "0,0");
+    assert_eq!(lines[7], "-0.1533981,1", "{out}");
+    assert_eq!(lines.len(), 8);
+}
+
+/// The generated text conversion against the C library's.
+#[test]
+fn numbers_survive_the_serial_port() {
+    let Some(cc) = host_cc() else { return };
+    let code = generate(&example("servo")).unwrap();
+    let main = file(&code, "src/main.c");
+    let part = &main[main.find("\n/* Reads exactly n").unwrap()..main.find("static uint32_t report_wait").unwrap()];
+    let d = temp("numbers");
+    std::fs::create_dir_all(&d).unwrap();
+    let c = r#"#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+static int serial_read(void) { return -1; }
+PART
+int main(void)
+{
+    static const char *good[] = { "0", "-0.5", "+3.", ".25", "1e3", "1.5E-3", "123456.789", "  7 ", "1e-400" };
+    static const char *bad[] = { "", "-", ".", "1e", "1,2", "x", "1x", "nan", "1e999", "0x10", "1 2" };
+    static const double exact[] = { 0.0, 1.0, -1.0, 0.1, 10.0, 999999.9, 9999999.0, 9999999.6, 1e7, 1e-5, 9.9999999e-6, 123.4567, 1e300, 1e-299, 2000.0 };
+    double x[3];
+    unsigned k, seed = 1;
+    (void)serial_receive; (void)command_numbers; (void)encoder_count;
+    for (k = 0; k < sizeof good / sizeof *good; ++k)
+        if (!parse_numbers(good[k], x, 1) || fabs(x[0] - strtod(good[k], NULL)) > 1e-15 * fabs(x[0])) printf("good %s: %g\n", good[k], x[0]);
+    for (k = 0; k < sizeof bad / sizeof *bad; ++k) if (parse_numbers(bad[k], x, 1)) printf("bad %s\n", bad[k]);
+    if (!parse_numbers("1, 2;3", x, 3) || x[0] != 1 || x[1] != 2 || x[2] != 3) printf("three\n");
+    for (k = 0; k < 200000u; ++k) {
+        char s[32];
+        double v;
+        unsigned n;
+        seed = seed * 1103515245u + 12345u;
+        v = k < sizeof exact / sizeof *exact ? exact[k]
+            : (seed & 64u ? -1.0 : 1.0) * (1.0 + (seed >> 8) / 16777216.0 * 9.0) * pow(10.0, (int)(k % 41u) - 20);
+        n = put_number(s, v);
+        s[n] = 0;
+        if (n > 14u || !parse_numbers(s, x, 1) || fabs(x[0] - v) > 5.001e-7 * fabs(v)) { printf("%.17g: %s\n", v, s); return 1; }
+    }
+    for (k = 0; k < 3u; ++k) {
+        static const double odd[] = { NAN, INFINITY, -INFINITY };
+        char s[32];
+        s[put_number(s, odd[k])] = 0;
+        printf("%s ", s);
+    }
+    return 0;
+}
+"#;
+    std::fs::write(d.join("n.c"), c.replace("PART", part)).unwrap();
+    run(Command::new(cc).args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1"]).arg(d.join("n.c")).arg("-o").arg(d.join("n")).arg("-lm"));
+    assert_eq!(run(&mut Command::new(d.join("n"))), "nan inf -inf ");
+    std::fs::remove_dir_all(d).unwrap();
 }
 
 /// What the generated C should put in a message: a straightforward bit-by-bit model.
@@ -344,7 +459,7 @@ fn arm_build(dir: &Path, name: &str) {
 
 #[test]
 fn projects_build_for_the_boards() {
-    let mut models = vec![("blink", example("blink")), ("motor", example("motor_drive"))];
+    let mut models = vec![("blink", example("blink")), ("motor", example("motor_drive")), ("servo", example("servo"))];
     let mut single = example("motor_drive");
     single.target.as_mut().unwrap().precision = numera_sim::model::Precision::Single;
     models.push(("single", single));
@@ -394,6 +509,7 @@ fn the_pi_refuses_what_it_cannot_do() {
     let two = r#"["c","a"],["c","b"]"#;
     check(r#"{"id":"a","type":"pwm_out","pin":"GPIO12"},{"id":"b","type":"pwm_out","pin":"GPIO18"}"#, two, "same PWM channel");
     check(r#"{"id":"a","type":"pwm_out","pin":"GPIO12"},{"id":"b","type":"digital_out","pin":"GPIO12"}"#, two, "used by both a and b");
+    check(r#"{"id":"e","type":"encoder","pin":"GPIO4","pin_b":"GPIO14"},{"id":"o","type":"outport"},{"id":"a","type":"serial_transmit","signals":[{"name":"x"}]}"#, r#"["e","o"],["c","a"]"#, "GPIO14 is used by both the serial port and e");
 }
 
 #[test]
@@ -414,18 +530,87 @@ fn the_pi_project_is_complete() {
     }
 }
 
-/// The whole program, with the kernel's GPIO, PWM and CAN replaced by `pi_fake/fake.c`. The
-/// test's own user.c plays the outside world.
+/// The whole program, with the kernel's GPIO, PWM, CAN and serial port replaced by
+/// `pi_fake/fake.c`. The test's own user.c plays the outside world.
+#[cfg(unix)]
+fn on_fake_pi(model: &str, tag: &str, user: &str) -> Option<PathBuf> {
+    let cc = host_cc()?;
+    let d = temp(tag);
+    generate(&parse_model(model).unwrap()).unwrap().write_to(&d).unwrap();
+    std::fs::write(d.join("src/user.c"), user).unwrap();
+    let fakes = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pi_fake");
+    let mut cmd = Command::new(cc);
+    cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-U_FORTIFY_SOURCE", "-O0", "-include"]).arg(fakes.join("fake.h"));
+    if cfg!(target_os = "macos") {
+        cmd.arg("-I").arg(fakes.join("macos")); // stand-ins for the Linux headers
+    }
+    for f in ["main.c", "board.c", "can.c", "serial.c", "user.c", "pi.c"] {
+        if d.join("src").join(f).exists() {
+            cmd.arg(d.join("src").join(f));
+        }
+    }
+    run(cmd.arg(fakes.join("fake.c")).arg("-o").arg(d.join("pi")).arg("-lm"));
+    Some(d)
+}
+
+const PI_SERIAL: &str = r#"{"name":"pi","dt":0.002,"t_end":1,"target":{"board":"raspberry_pi_4"},"blocks":[
+    {"id":"wheel","type":"encoder","pin":"GPIO5","pin_b":"GPIO6","counts":4,"pull":"up"},
+    {"id":"in","type":"serial_receive","signals":[{"name":"a"},{"name":"b"}],"status":true},
+    {"id":"late","type":"digital_out","pin":"GPIO27"},
+    {"id":"out","type":"serial_transmit","signals":[{"name":"a"},{"name":"b"},{"name":"angle"}],"period":0.004}],
+    "connections":[["in:1","out:1"],["in:2","out:2"],["wheel:1","out:3"],["in:4","late"]]}"#;
+
+#[cfg(unix)]
+#[test]
+fn the_pi_counts_an_encoder_and_talks_serial() {
+    let user = r#"#include "user.h"
+#include <linux/gpio.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+extern int fake_wire, fake_edges, fake_pin[64];
+static void edge(unsigned pin, int up)
+{
+    static uint32_t n;
+    struct gpio_v2_line_event e;
+    memset(&e, 0, sizeof e);
+    e.id = up ? GPIO_V2_LINE_EVENT_RISING_EDGE : GPIO_V2_LINE_EVENT_FALLING_EDGE;
+    e.offset = pin;
+    e.seqno = ++n;
+    if (write(fake_edges, &e, sizeof e) != (ssize_t)sizeof e) raise(SIGABRT);
+}
+void user_init(void) { }
+void user_before_step(void) { }
+void user_after_step(void) { }
+void user_idle(void)
+{
+    static const char text[] = "9 9\n1.5;-2e1\r\n3,";
+    if (steps == 1u || steps == 2u) printf("late %d\n", fake_pin[27]);
+    if (steps == 1u && write(fake_wire, text, sizeof text - 1) < 0) raise(SIGABRT);
+    if (steps == 2u) {
+        edge(5, 1); edge(6, 1); edge(5, 0); edge(6, 0);  /* a turn forward */
+        edge(6, 1);                                      /* and a quarter back */
+    }
+    if (steps == 3u) {
+        char sent[100];
+        const ssize_t n = read(fake_wire, sent, sizeof sent);
+        printf("%.*s", (int)n, sent);
+        raise(SIGTERM);
+    }
+}
+"#;
+    let Some(d) = on_fake_pi(PI_SERIAL, "piserial", user) else { return };
+    let out = run(&mut Command::new(d.join("pi")));
+    assert!(out.starts_with("late 1\nlate 0\n0,0,0\n1.5,-20,4.712389\npi: 3 steps"), "{out}");
+    assert!(!out.contains("lost"), "{out}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn the_pi_program_runs() {
-    let Some(cc) = host_cc() else { return };
-    let code = generate(&parse_model(PI).unwrap()).unwrap();
-    let d = temp("pi");
-    code.write_to(&d).unwrap();
-    std::fs::write(
-        d.join("src/user.c"),
-        r#"#include "user.h"
+    let user = r#"#include "user.h"
 #include <signal.h>
 #include <stdio.h>
 extern int fake_pin[64];
@@ -444,19 +629,8 @@ void user_idle(void)
     if (steps == 2u) fake_pin[17] = 0;  /* press */
     if (steps == 3u) raise(SIGTERM);
 }
-"#,
-    )
-    .unwrap();
-    let fakes = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pi_fake");
-    let mut cmd = Command::new(cc);
-    cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-U_FORTIFY_SOURCE", "-O0", "-include"]).arg(fakes.join("fake.h"));
-    if cfg!(target_os = "macos") {
-        cmd.arg("-I").arg(fakes.join("macos")); // stand-ins for the Linux headers
-    }
-    for f in ["main.c", "board.c", "can.c", "user.c", "pi.c"] {
-        cmd.arg(d.join("src").join(f));
-    }
-    run(cmd.arg(fakes.join("fake.c")).arg("-o").arg(d.join("pi")).arg("-lm"));
+"#;
+    let Some(d) = on_fake_pi(PI, "pi", user) else { return };
     let out = run(&mut Command::new(d.join("pi")));
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(
@@ -487,7 +661,7 @@ fn the_pi_project_builds_on_linux() {
     let only_send = r#"{"name":"pi","dt":0.01,"t_end":1,"target":{"board":"raspberry_pi_4"},"blocks":[
         {"id":"c","type":"constant","value":1},
         {"id":"a","type":"can_transmit","message":1,"signals":[{"name":"x","start":0,"length":8}]}],"connections":[["c","a"]]}"#;
-    for (tag, m) in [("pi_all", PI), ("pi_send", only_send)] {
+    for (tag, m) in [("pi_all", PI), ("pi_send", only_send), ("pi_serial", PI_SERIAL)] {
         let d = temp(tag);
         generate(&parse_model(m).unwrap()).unwrap().write_to(&d).unwrap();
         run(Command::new("cmake").arg("-S").arg(&d).arg("-B").arg(d.join("build")).arg("-DCMAKE_C_FLAGS=-Werror"));

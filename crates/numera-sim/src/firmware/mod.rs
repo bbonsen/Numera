@@ -10,7 +10,7 @@ mod rpi;
 mod stm32;
 
 use crate::codegen::{c_name, c_num, generate_c, GeneratedCode};
-use crate::model::{flatten, split_port, Block, BlockKind, ByteOrder, CanSignal, Extrap, Interp, LogicOp, Model, Vals, PATH_SEP};
+use crate::model::{flatten, split_port, Block, BlockKind, ByteOrder, CanSignal, Extrap, Interp, LogicOp, Model, SerialSignal, Vals, PATH_SEP};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -19,10 +19,12 @@ pub struct BoardInfo {
     pub id: &'static str,
     pub name: &'static str,
     pub chip: &'static str,
-    /// Name, what it can do (`digital`, `analog`, `pwm`) and label of every pin.
+    /// Name, what it can do (`digital`, `analog`, `pwm`, `encoder`) and label of every pin.
     pub pins: Vec<(String, Vec<&'static str>, &'static str)>,
     /// Choices for the CAN pins, as `RX/TX`.
     pub can_pins: &'static [&'static str],
+    /// Choices for the serial pins, as `RX/TX`.
+    pub serial_pins: &'static [&'static str],
     /// Is there something to gain from 32-bit floats?
     pub single: bool,
 }
@@ -30,7 +32,7 @@ pub struct BoardInfo {
 pub fn boards() -> Vec<BoardInfo> {
     let stm = stm32::BOARDS
         .iter()
-        .map(|b| BoardInfo { id: b.id, name: b.name, chip: b.chip, pins: b.pins(), can_pins: b.can_pins, single: true });
+        .map(|b| BoardInfo { id: b.id, name: b.name, chip: b.chip, pins: b.pins(), can_pins: b.can_pins, serial_pins: b.serial_pins, single: true });
     stm.chain([rpi::info()]).collect()
 }
 
@@ -61,6 +63,11 @@ pub struct Io {
 }
 
 const STATUS_PORTS: [&str; 2] = ["new", "timed_out"];
+const ENCODER_PORTS: [&str; 2] = ["angle", "speed"];
+
+/// Numbers in a line on the serial port, at most.
+const SERIAL_SIGNALS: usize = 16;
+const SERIAL_BAUDS: [u32; 8] = [9600, 19200, 38400, 57600, 115_200, 230_400, 460_800, 921_600];
 
 /// Replace the hardware blocks of a flattened model by what stands for them in simulation.
 pub fn lower_for_simulation(model: &Model) -> Result<Model, String> {
@@ -80,12 +87,16 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>), String> {
                 | BlockKind::PwmOut { .. }
                 | BlockKind::CanReceive { .. }
                 | BlockKind::CanTransmit { .. }
+                | BlockKind::Encoder { .. }
+                | BlockKind::SerialReceive { .. }
+                | BlockKind::SerialTransmit { .. }
         )
     };
     if !firmware && !model.blocks.iter().any(|b| is_hw(&b.kind)) {
         return Ok((model.clone(), Vec::new()));
     }
     let mut blocks = Vec::new();
+    let mut connections = Vec::new();
     let mut ios: Vec<Io> = Vec::new();
     // hardware block id -> its index in `ios` and whether it is an input of the model
     let mut hw: HashMap<&str, (usize, bool)> = HashMap::new();
@@ -137,6 +148,43 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>), String> {
                 }
                 true
             }
+            BlockKind::Encoder { counts, sim_input, .. } => {
+                if !(*counts >= 1.0 && counts.fract() == 0.0 && *counts <= 1e9) {
+                    return Err(format!("{}: `counts` must be a whole number above 0", b.id));
+                }
+                let [angle, speed] = ENCODER_PORTS.map(|p| format!("{}{PATH_SEP}{p}", b.id));
+                if *sim_input && !firmware {
+                    // sampled and in whole counts, as on the board
+                    add(angle.clone(), BlockKind::Quantizer { interval: std::f64::consts::TAU / counts });
+                    add(speed.clone(), BlockKind::DiscreteTf { num: vec![1.0 / model.dt, -1.0 / model.dt], den: vec![1.0, 0.0], ts: None });
+                    let sampled = format!("{}{PATH_SEP}sampled", b.id);
+                    blocks.push(Block::new(&sampled, BlockKind::Zoh { ts: None }));
+                    connections.push((sampled, angle.clone()));
+                    connections.push((angle, speed));
+                } else {
+                    add(angle, inport(0.0));
+                    add(speed, inport(0.0));
+                }
+                true
+            }
+            BlockKind::SerialReceive { signals, status, sim_input, .. } => {
+                check_serial_signals(&b.id, signals, *status)?;
+                for s in signals {
+                    add(format!("{}{PATH_SEP}{}", b.id, s.name), if *sim_input && !firmware { gain() } else { inport(s.value) });
+                }
+                if *status {
+                    add(format!("{}{PATH_SEP}{}", b.id, STATUS_PORTS[0]), inport(if firmware { 0.0 } else { 1.0 }));
+                    add(format!("{}{PATH_SEP}{}", b.id, STATUS_PORTS[1]), inport(if firmware { 1.0 } else { 0.0 }));
+                }
+                true
+            }
+            BlockKind::SerialTransmit { signals, .. } => {
+                check_serial_signals(&b.id, signals, false)?;
+                for s in signals {
+                    add(format!("{}{PATH_SEP}{}", b.id, s.name), BlockKind::Outport);
+                }
+                false
+            }
             BlockKind::CanTransmit { signals, .. } => {
                 check_signals(&b.id, &b.kind)?;
                 for s in signals {
@@ -157,7 +205,6 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>), String> {
             format!("block `{}` ({}) has {} {what}(s); port {port} does not exist", io.id, io.kind.type_name(), io.ports.len())
         })
     };
-    let mut connections = Vec::new();
     for (src, dst) in &model.connections {
         let (s, sp) = split_port(src)?;
         let (d, dp) = split_port(dst)?;
@@ -175,7 +222,11 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>), String> {
                 if firmware {
                     continue; // only for simulation
                 }
-                port_name(&ios[i], dp, "input")?
+                if matches!(ios[i].kind, BlockKind::Encoder { .. }) {
+                    format!("{d}{PATH_SEP}sampled")
+                } else {
+                    port_name(&ios[i], dp, "input")?
+                }
             }
             Some(&(i, false)) => port_name(&ios[i], dp, "input")?,
             None => dst.clone(),
@@ -232,6 +283,26 @@ fn message_bytes(signals: &[CanSignal]) -> u32 {
     signals.iter().flat_map(signal_bits).max().map_or(0, |b| b / 8 + 1)
 }
 
+fn valid_signal_name(n: &str) -> bool {
+    n.starts_with(|c: char| c.is_ascii_alphabetic()) && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !n.contains(PATH_SEP)
+}
+
+fn check_serial_signals(id: &str, signals: &[SerialSignal], status: bool) -> Result<(), String> {
+    if signals.is_empty() || signals.len() > SERIAL_SIGNALS {
+        return Err(format!("{id}: a line on the serial port has 1 to {SERIAL_SIGNALS} numbers"));
+    }
+    let mut names = HashSet::new();
+    for s in signals {
+        if !valid_signal_name(&s.name) {
+            return Err(format!("{id}: `{}` is not a valid signal name", s.name));
+        }
+        if !names.insert(s.name.as_str()) || (status && STATUS_PORTS.contains(&s.name.as_str())) {
+            return Err(format!("{id}: signal name `{}` is used twice", s.name));
+        }
+    }
+    Ok(())
+}
+
 fn check_signals(id: &str, kind: &BlockKind) -> Result<(), String> {
     let (message, extended, signals, bytes, status) = match kind {
         BlockKind::CanReceive { message, extended, signals, status, .. } => (*message, *extended, signals, 8, *status),
@@ -252,8 +323,7 @@ fn check_signals(id: &str, kind: &BlockKind) -> Result<(), String> {
     let mut used: HashMap<u32, &str> = HashMap::new();
     for s in signals {
         let n = &s.name;
-        let valid = n.starts_with(|c: char| c.is_ascii_alphabetic()) && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !valid || n.contains(PATH_SEP) {
+        if !valid_signal_name(n) {
             return Err(format!("{id}: `{n}` is not a valid signal name"));
         }
         if !names.insert(n.as_str()) || (status && STATUS_PORTS.contains(&n.as_str())) {
@@ -434,17 +504,103 @@ fn check_can(model: &Model, ios: &[Io], errors: &mut Vec<String>) -> (bool, usiz
     (any, n_receive)
 }
 
+/// Check the blocks on the serial port. Returns whether there are any.
+fn check_serial(model: &Model, ios: &[Io], errors: &mut Vec<String>) -> bool {
+    let baud = model.target.as_ref().map_or(0, |t| t.serial_baud);
+    let (mut receive, mut transmit): (Option<&str>, Option<&str>) = (None, None);
+    for io in ios {
+        let id = io.id.as_str();
+        match &io.kind {
+            BlockKind::SerialReceive { timeout, .. } => {
+                if let Some(other) = receive.replace(id) {
+                    errors.push(format!("{other} and {id} both receive from the serial port; use one block with all numbers"));
+                }
+                if !(*timeout > 0.0 && *timeout / model.dt <= 4e9) {
+                    errors.push(format!("{id}: the time-out must be above 0 s"));
+                }
+            }
+            BlockKind::SerialTransmit { signals, period } => {
+                if let Some(other) = transmit.replace(id) {
+                    errors.push(format!("{other} and {id} both send on the serial port; use one block with all numbers"));
+                }
+                let period = period.unwrap_or(model.dt);
+                if let Err(e) = steps_of(period, model.dt) {
+                    errors.push(format!("{id}: the period {e}"));
+                }
+                // a number takes about 8 characters of 10 bits
+                let bits = 80.0 * signals.len() as f64;
+                if bits / period > baud as f64 {
+                    errors.push(format!("{id}: too much for {baud} bit/s; use a period of at least {:.1} ms", 1e3 * bits / baud as f64));
+                }
+            }
+            _ => {}
+        }
+    }
+    let any = receive.is_some() || transmit.is_some();
+    if any && !SERIAL_BAUDS.contains(&baud) {
+        errors.push(format!("a serial speed of {baud} bit/s is not possible; use {}", SERIAL_BAUDS.map(|b| b.to_string()).join(", ")));
+    }
+    any
+}
+
+/// C that stores what a receive block got when `condition` holds, and keeps its status outputs.
+#[allow(clippy::too_many_arguments)]
+fn receive_code(tables: &mut String, reads: &mut String, model: &Model, name: &str, io: &Io, condition: &str, values: &[String], status: bool, timeout: f64) {
+    let id = &io.id;
+    let n = values.len();
+    let _ = writeln!(reads, "    if ({condition}) {{  /* {id} */");
+    for (p, v) in io.ports.iter().zip(values) {
+        if let Some(p) = p {
+            let _ = writeln!(reads, "        {name}_U.{p} = (real_t){v};");
+        }
+    }
+    let (new, late) = if status { (io.ports[n].as_deref(), io.ports[n + 1].as_deref()) } else { (None, None) };
+    if let Some(p) = new {
+        let _ = writeln!(reads, "        {name}_U.{p} = 1.0;");
+    }
+    if let Some(p) = late {
+        let _ = writeln!(reads, "        {name}_U.{p} = 0.0;\n        {id}_age = 0;");
+    }
+    if new.or(late).is_none() {
+        let _ = writeln!(reads, "    }}");
+        return;
+    }
+    let _ = writeln!(reads, "    }} else {{");
+    if let Some(p) = new {
+        let _ = writeln!(reads, "        {name}_U.{p} = 0.0;");
+    }
+    if let Some(p) = late {
+        let limit = (timeout / model.dt).round().max(1.0) as u32;
+        let _ = writeln!(tables, "static uint32_t {id}_age;  /* steps since the last message */");
+        let _ = writeln!(reads, "        if ({id}_age < {limit}u) ++{id}_age;\n        if ({id}_age >= {limit}u) {name}_U.{p} = 1.0;");
+    }
+    let _ = writeln!(reads, "    }}");
+}
+
+/// C that runs `send` every `period`.
+fn send_code(tables: &mut String, writes: &mut String, model: &Model, id: &str, period: Option<f64>, send: &str) {
+    let n = steps_of(period.unwrap_or(model.dt), model.dt).unwrap_or(1);
+    if n > 1 {
+        let _ = writeln!(tables, "static uint32_t {id}_wait;  /* steps until the next message */");
+        let _ = writeln!(writes, "    if ({id}_wait == 0u) {{  /* {id} */\n{send}        {id}_wait = {n}u;\n    }}\n    --{id}_wait;");
+    } else {
+        let _ = writeln!(writes, "    {{  /* {id} */\n{send}    }}");
+    }
+}
+
 /// How a board's C reaches the pin of a block, given the block's id (and a C expression).
 struct Access<'a> {
     read_pin: &'a dyn Fn(&str) -> String,
     write_pin: &'a dyn Fn(&str, &str) -> String,
     read_volts: &'a dyn Fn(&str) -> String,
     write_duty: &'a dyn Fn(&str, &str) -> String,
+    /// Encoder counts since the last call.
+    read_counts: &'a dyn Fn(&str) -> String,
 }
 
 /// C that connects the model's input and output structs to the hardware.
 struct IoCode {
-    /// CAN helpers and signal tables.
+    /// Helpers and tables for CAN, encoders and the serial port.
     tables: String,
     reads: String,
     writes: String,
@@ -454,6 +610,7 @@ struct IoCode {
 fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
     let (mut can_tables, mut reads, mut writes) = (String::new(), String::new(), String::new());
     let (mut n_rx, mut n_tx) = (0, 0);
+    let mut other = String::new();
     for io in ios {
         let id = &io.id;
         let port = |k: usize| io.ports[k].as_deref();
@@ -484,31 +641,8 @@ fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
                     let _ = writeln!(can_tables, "    {},  /* {} */", signal_c(s), s.name);
                 }
                 let _ = writeln!(can_tables, "}};");
-                let _ = writeln!(reads, "    if (can_receive({n_rx}u, data)) {{  /* {id} */");
-                for (k, _) in signals.iter().enumerate() {
-                    if let Some(p) = port(k) {
-                        let _ = writeln!(reads, "        {name}_U.{p} = (real_t)can_unpack(data, &{id}_signals[{k}]);");
-                    }
-                }
-                let (new, late) = if *status { (port(signals.len()), port(signals.len() + 1)) } else { (None, None) };
-                if let Some(p) = new {
-                    let _ = writeln!(reads, "        {name}_U.{p} = 1.0;");
-                }
-                if let Some(p) = late {
-                    let _ = writeln!(reads, "        {name}_U.{p} = 0.0;\n        {id}_age = 0;");
-                }
-                let _ = writeln!(reads, "    }} else {{");
-                if let Some(p) = new {
-                    let _ = writeln!(reads, "        {name}_U.{p} = 0.0;");
-                }
-                if let Some(p) = late {
-                    let limit = (timeout / model.dt).round().max(1.0) as u32;
-                    let _ = writeln!(can_tables, "static uint32_t {id}_age;  /* steps since the last message */");
-                    let _ = writeln!(reads, "        if ({id}_age < {limit}u) ++{id}_age;\n        if ({id}_age >= {limit}u) {name}_U.{p} = 1.0;");
-                }
-                let _ = writeln!(reads, "    }}");
-                // nothing to do without a message
-                reads = reads.replace(" else {\n    }\n", "\n");
+                let values: Vec<String> = (0..signals.len()).map(|k| format!("can_unpack(data, &{id}_signals[{k}])")).collect();
+                receive_code(&mut can_tables, &mut reads, model, name, io, &format!("can_receive({n_rx}u, data)"), &values, *status, *timeout);
                 n_rx += 1;
             }
             BlockKind::CanTransmit { signals, period, .. } => {
@@ -517,26 +651,45 @@ fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
                     let _ = writeln!(can_tables, "    {},  /* {} */", signal_c(s), s.name);
                 }
                 let _ = writeln!(can_tables, "}};");
-                let n = steps_of(period.unwrap_or(model.dt), model.dt).unwrap_or(1);
-                let ind = if n > 1 {
-                    let _ = writeln!(can_tables, "static uint32_t {id}_wait;  /* steps until the next message */");
-                    let _ = writeln!(writes, "    if ({id}_wait == 0u) {{  /* {id} */\n        {id}_wait = {n}u;");
-                    "        "
-                } else {
-                    let _ = writeln!(writes, "    {{  /* {id} */");
-                    "        "
-                };
-                let _ = writeln!(writes, "{ind}uint8_t data[8] = {{ 0 }};");
+                let mut send = String::from("        uint8_t data[8] = { 0 };\n");
                 for (k, _) in signals.iter().enumerate() {
                     if let Some(p) = port(k) {
-                        let _ = writeln!(writes, "{ind}can_pack(data, &{id}_signals[{k}], (double){name}_Y.{p});");
+                        let _ = writeln!(send, "        can_pack(data, &{id}_signals[{k}], (double){name}_Y.{p});");
                     }
                 }
-                let _ = writeln!(writes, "{ind}can_send({n_tx}u, data);\n    }}");
-                if n > 1 {
-                    let _ = writeln!(writes, "    --{id}_wait;");
-                }
+                let _ = writeln!(send, "        can_send({n_tx}u, data);");
+                send_code(&mut can_tables, &mut writes, model, id, *period, &send);
                 n_tx += 1;
+            }
+            BlockKind::Encoder { pin, pin_b, counts, invert, .. } => {
+                let rad = std::f64::consts::TAU / counts;
+                let sign = if *invert { "-" } else { "" };
+                let _ = writeln!(reads, "    {{  /* {id}: {pin}, {pin_b} */\n        const int32_t moved = {sign}{};", (access.read_counts)(id));
+                if let Some(p) = port(0) {
+                    let _ = writeln!(other, "static int64_t {id}_count;  /* since the start */");
+                    let _ = writeln!(reads, "        {id}_count += moved;\n        {name}_U.{p} = (real_t)((double){id}_count * {});", c_num(rad));
+                }
+                if let Some(p) = port(1) {
+                    let _ = writeln!(reads, "        {name}_U.{p} = (real_t)((double)moved * {});", c_num(rad / model.dt));
+                }
+                let _ = writeln!(reads, "    }}");
+            }
+            BlockKind::SerialReceive { signals, status, timeout, .. } => {
+                let n = signals.len();
+                let _ = writeln!(other, "{SERIAL_RECEIVE_C}\nstatic double {id}_numbers[{n}];");
+                let values: Vec<String> = (0..n).map(|k| format!("{id}_numbers[{k}]")).collect();
+                receive_code(&mut other, &mut reads, model, name, io, &format!("serial_receive({id}_numbers, {n}u)"), &values, *status, *timeout);
+            }
+            BlockKind::SerialTransmit { signals, period } => {
+                other.push_str(SERIAL_TRANSMIT_C);
+                let n = signals.len();
+                let mut send = format!("        char line[{}];\n        unsigned n = 0;\n", 15 * n);
+                for (k, p) in io.ports.iter().flatten().enumerate() {
+                    let end = if k + 1 < n { "','" } else { "'\\n'" };
+                    let _ = writeln!(send, "        n += put_number(line + n, (double){name}_Y.{p});\n        line[n++] = {end};");
+                }
+                send.push_str("        serial_write(line, n);\n");
+                send_code(&mut other, &mut writes, model, id, *period, &send);
             }
             _ => {}
         }
@@ -552,6 +705,7 @@ fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
         }
         let _ = writeln!(tables, "\n{can_tables}");
     }
+    tables.push_str(&other);
     IoCode { tables, reads, writes, n_receive: n_rx }
 }
 
@@ -582,3 +736,159 @@ void user_after_step(void) { }
 void user_idle(void) { }
 "#;
 
+
+/// The board's `serial.c` offers these.
+const SERIAL_H: &str = r#"#ifndef SERIAL_H
+#define SERIAL_H
+
+#include <stdint.h>
+
+@init@
+/* The next character that arrived, -1 if there is none, or -2 if some were lost here. */
+int serial_read(void);
+/* Sends the text, or nothing at all if it does not fit in the queue. */
+void serial_write(const char *text, unsigned n);
+
+extern volatile uint32_t serial_lost;  /* texts that were not sent */
+
+#endif
+"#;
+
+const SERIAL_TRANSMIT_C: &str = r#"
+/* Writes x with at most 7 digits, without the size and the memory use of printf. Returns the
+ * number of characters, 14 or less. */
+static unsigned put_number(char *to, double x)
+{
+    char digits[7];
+    unsigned at = 0, used = 7, k;
+    int e;
+    uint32_t m;
+    if (!(x == x)) {
+        to[0] = 'n', to[1] = 'a', to[2] = 'n';
+        return 3;
+    }
+    if (x < 1e-300 && x > -1e-300) {
+        to[0] = '0';
+        return 1;
+    }
+    if (x < 0.0) {
+        to[at++] = '-';
+        x = -x;
+    }
+    if (x > 1e300) {
+        to[at++] = 'i', to[at++] = 'n', to[at++] = 'f';
+        return at;
+    }
+    e = (int)floor(log10(x));
+    m = (uint32_t)floor(x / pow(10.0, e - 6) + 0.5);
+    if (m < 1000000u) m = (uint32_t)floor(x / pow(10.0, --e - 6) + 0.5);  /* log10 was rounded up */
+    if (m >= 10000000u) {
+        m /= 10u;
+        ++e;
+    }
+    for (k = 7; k > 0; m /= 10u) digits[--k] = (char)('0' + m % 10u);
+    while (used > 1 && digits[used - 1] == '0') --used;
+    if (e < -5 || e > 6) {
+        to[at++] = digits[0];
+        if (used > 1) to[at++] = '.';
+        for (k = 1; k < used; ++k) to[at++] = digits[k];
+        to[at++] = 'e';
+        if (e < 0) {
+            to[at++] = '-';
+            e = -e;
+        }
+        if (e >= 100) to[at++] = (char)('0' + e / 100);
+        if (e >= 10) to[at++] = (char)('0' + e / 10 % 10);
+        to[at++] = (char)('0' + e % 10);
+        return at;
+    }
+    if (e < 0) {
+        to[at++] = '0', to[at++] = '.';
+        for (; e < -1; ++e) to[at++] = '0';
+        for (k = 0; k < used; ++k) to[at++] = digits[k];
+        return at;
+    }
+    for (k = 0; k < used || (int)k <= e; ++k) {
+        if ((int)k == e + 1) to[at++] = '.';
+        to[at++] = k < used ? digits[k] : '0';
+    }
+    return at;
+}
+"#;
+
+const SERIAL_RECEIVE_C: &str = r#"
+/* Reads exactly n numbers, separated by commas, semicolons or spaces. Returns 0 if the text is
+ * anything else. */
+static int parse_numbers(const char *s, double *x, unsigned n)
+{
+    unsigned k;
+    for (k = 0; k < n; ++k) {
+        double value = 0.0;
+        int negative, digits = 0, shift = 0;
+        while (*s == ' ' || *s == '\t') ++s;
+        if (k > 0 && (*s == ',' || *s == ';')) ++s;
+        while (*s == ' ' || *s == '\t') ++s;
+        negative = *s == '-';
+        if (*s == '-' || *s == '+') ++s;
+        for (; *s >= '0' && *s <= '9'; ++s, ++digits) value = 10.0 * value + (*s - '0');
+        if (*s == '.') {
+            for (++s; *s >= '0' && *s <= '9'; ++s, ++digits, --shift) value = 10.0 * value + (*s - '0');
+        }
+        if (digits == 0) return 0;
+        if (*s == 'e' || *s == 'E') {
+            int power = 0, down;
+            ++s;
+            down = *s == '-';
+            if (*s == '-' || *s == '+') ++s;
+            if (*s < '0' || *s > '9') return 0;
+            for (; *s >= '0' && *s <= '9'; ++s) if (power < 1000) power = 10 * power + (*s - '0');
+            shift += down ? -power : power;
+        }
+        value = shift < 0 ? value / pow(10.0, -shift) : value * pow(10.0, shift);
+        if (!(value <= 1e300)) return 0;  /* too large, or not a number */
+        x[k] = negative ? -value : value;
+    }
+    while (*s == ' ' || *s == '\t') ++s;
+    return *s == '\0';
+}
+
+/* Takes the characters that arrived. Returns 1 and the numbers of the newest complete line, if
+ * there was a valid one. The text before the first line end is skipped: it can be the rest of a
+ * line that began before the program did. */
+static int serial_receive(double *x, unsigned n)
+{
+    static char line[256];
+    static unsigned used;
+    static int skip = 1;
+    double numbers[16];
+    unsigned k;
+    int c, got = 0;
+    while ((c = serial_read()) != -1) {
+        if (c == -2) {
+            skip = 1;
+        } else if (c == '\n' || c == '\r') {
+            line[used] = '\0';
+            if (!skip && used > 0 && parse_numbers(line, numbers, n)) {
+                for (k = 0; k < n; ++k) x[k] = numbers[k];
+                got = 1;
+            }
+            used = 0;
+            skip = 0;
+        } else if (used < sizeof line - 1) {
+            line[used++] = (char)c;
+        } else {
+            skip = 1;
+        }
+    }
+    return got;
+}
+"#;
+
+/// A line on the serial port, for the README.
+fn line_of(signals: &[SerialSignal]) -> String {
+    format!("`{}`", signals.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(","))
+}
+
+const SERIAL_README: &str = "
+A line holds the numbers in the order of the table, as text: `1.5,20`. Any serial terminal or plotter
+can read them. What arrives before the first line end is skipped, so begin with an empty line.";

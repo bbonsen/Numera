@@ -1,8 +1,9 @@
 //! STM32F4 boards: pin and timer planning, and a project with its own register-level drivers,
 //! so that it needs nothing but the compiler.
 
-use super::{check_can, io_code, message_bytes, Access, Io, IoCode, USER_C, USER_H};
+use super::{check_can, check_serial, io_code, message_bytes, Access, Io, IoCode, SERIAL_H, USER_C, USER_H};
 use crate::codegen::c_num;
+use super::line_of;
 use crate::model::{BlockKind, Model, Precision, Pull, Target};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -24,6 +25,8 @@ pub struct Board {
     vdda: f64,
     /// CAN1 pins, `RX/TX`; the first is the default.
     pub can_pins: &'static [&'static str],
+    /// Serial pins, `RX/TX`; the first is the default.
+    pub serial_pins: &'static [&'static str],
 }
 
 // PA13 and PA14 (debugger) and PC14/PC15/PH0/PH1 (clocks) are not offered.
@@ -44,6 +47,7 @@ pub const BOARDS: &[Board] = &[
         hse_bypass: true,
         vdda: 3.3,
         can_pins: &["PB8/PB9", "PA11/PA12"],
+        serial_pins: &["PA3/PA2", "PA10/PA9", "PC11/PC10"],
     },
     Board {
         id: "stm32f4discovery",
@@ -62,6 +66,7 @@ pub const BOARDS: &[Board] = &[
         hse_bypass: false,
         vdda: 3.0,
         can_pins: &["PB8/PB9", "PD0/PD1", "PA11/PA12"],
+        serial_pins: &["PA3/PA2", "PD6/PD5", "PD9/PD8"],
     },
 ];
 
@@ -85,6 +90,20 @@ const PWM_PINS: &[(&str, u8, u8, u8)] = &[
     ("PA2", 9, 1, 3), ("PA3", 9, 2, 3), ("PE5", 9, 1, 3), ("PE6", 9, 2, 3),
     ("PB14", 12, 1, 9), ("PB15", 12, 2, 9),
 ];
+
+/// Can the timer count an encoder on its channels 1 and 2?
+fn counts_encoders(timer: u8) -> bool {
+    matches!(timer, 1..=5 | 8)
+}
+
+/// Serial port on an `RX/TX` pair, alternate function 7: (number, interrupt).
+fn usart(pair: &str) -> (u8, u32) {
+    match pair {
+        "PA10/PA9" => (1, 37),
+        "PA3/PA2" | "PD6/PD5" => (2, 38),
+        _ => (3, 39),
+    }
+}
 
 /// ADC1 channel of a pin.
 fn adc_channel(pin: (char, u8)) -> Option<u8> {
@@ -114,7 +133,7 @@ impl Board {
         }
     }
 
-    /// Every pin with what it can do (`digital`, `analog`, `pwm`) and its label.
+    /// Every pin with what it can do (`digital`, `analog`, `pwm`, `encoder`) and its label.
     pub fn pins(&self) -> Vec<(String, Vec<&'static str>, &'static str)> {
         let mut out = Vec::new();
         for (port, mask) in self.ports {
@@ -126,6 +145,9 @@ impl Board {
                 }
                 if PWM_PINS.iter().any(|p| p.0 == name) {
                     can.push("pwm");
+                }
+                if PWM_PINS.iter().any(|p| p.0 == name && p.2 <= 2 && counts_encoders(p.1)) {
+                    can.push("encoder");
                 }
                 let label = self.labels.iter().find(|l| l.0 == name).map_or("", |l| l.1);
                 out.push((name, can, label));
@@ -144,6 +166,15 @@ struct Pwm {
     period: u32,
 }
 
+#[derive(Clone, Copy)]
+struct Encoder {
+    b: (char, u8),
+    timer: u8,
+    af: u8,
+    /// Pin A is on channel 2: the timer counts the other way.
+    swapped: bool,
+}
+
 /// What every hardware block uses, checked for clashes.
 pub struct Plan<'a> {
     board: &'static Board,
@@ -151,9 +182,19 @@ pub struct Plan<'a> {
     ios: &'a [Io],
     pins: HashMap<&'a str, (char, u8)>,
     pwm: HashMap<&'a str, Pwm>,
+    /// In the order of the blocks.
+    encoders: Vec<(&'a str, Encoder)>,
     can: Option<CanPlan>,
+    serial: Option<SerialPlan>,
     /// Prescaler and period of the timer that starts each step.
     tick: (u32, u32),
+}
+
+struct SerialPlan {
+    rx: (char, u8),
+    tx: (char, u8),
+    port: u8,
+    irq: u32,
 }
 
 struct CanPlan {
@@ -170,6 +211,7 @@ impl<'a> Plan<'a> {
         let mut used: HashMap<(char, u8), String> = HashMap::new();
         let mut pins = HashMap::new();
         let mut wanted: Vec<(&str, &str, f64)> = Vec::new();
+        let mut wanted_encoders: Vec<(&str, Vec<Encoder>)> = Vec::new();
         let mut claim = |pin: &str, who: &str, errors: &mut Vec<String>| -> Option<(char, u8)> {
             match board.pin(pin) {
                 Err(e) => {
@@ -185,6 +227,7 @@ impl<'a> Plan<'a> {
             }
         };
         let (has_can, n_receive) = check_can(model, ios, &mut errors);
+        let has_serial = check_serial(model, ios, &mut errors);
         for io in ios {
             let id = io.id.as_str();
             match &io.kind {
@@ -217,6 +260,21 @@ impl<'a> Plan<'a> {
                         }
                     }
                 }
+                BlockKind::Encoder { pin, pin_b, .. } => {
+                    if let (Some(a), Some(b)) = (claim(pin, id, &mut errors), claim(pin_b, id, &mut errors)) {
+                        pins.insert(id, a);
+                        let mut options = Vec::new();
+                        for ta in PWM_PINS.iter().filter(|t| t.0 == pin && t.2 <= 2 && counts_encoders(t.1)) {
+                            if PWM_PINS.iter().any(|tb| tb.0 == pin_b && tb.1 == ta.1 && tb.2 == 3 - ta.2) {
+                                options.push(Encoder { b, timer: ta.1, af: ta.3, swapped: ta.2 == 2 });
+                            }
+                        }
+                        if options.is_empty() {
+                            errors.push(format!("{id}: no timer counts an encoder on {pin} and {pin_b}; use a pair such as PA0 and PA1, PA6 and PA7, PB6 and PB7 or PC6 and PC7"));
+                        }
+                        wanted_encoders.push((id, options));
+                    }
+                }
                 _ => {}
             }
         }
@@ -238,10 +296,23 @@ impl<'a> Plan<'a> {
                 _ => errors.push(format!("CAN pins {pair} are not possible on the {}; use {}", board.name, board.can_pins.join(" or "))),
             }
         }
-        let mut pwm = HashMap::new();
-        if !assign_timers(&wanted, &mut pwm) {
+        let mut serial = None;
+        if has_serial {
+            let pair = target.serial_pins.as_deref().unwrap_or(board.serial_pins[0]);
+            match (board.serial_pins.contains(&pair), pair.split_once('/')) {
+                (true, Some((rx, tx))) => {
+                    if let (Some(rx), Some(tx)) = (claim(rx, "the serial port", &mut errors), claim(tx, "the serial port", &mut errors)) {
+                        let (port, irq) = usart(pair);
+                        serial = Some(SerialPlan { rx, tx, port, irq });
+                    }
+                }
+                _ => errors.push(format!("serial pins {pair} are not possible on the {}; use {}", board.name, board.serial_pins.join(" or "))),
+            }
+        }
+        let (mut pwm, mut encoders) = (HashMap::new(), Vec::new());
+        if wanted_encoders.iter().all(|e| !e.1.is_empty()) && !assign_encoders(&wanted_encoders, &wanted, &mut encoders, &mut pwm) {
             errors.push(
-                "the PWM outputs do not fit on the timers: outputs of one timer share its frequency, and a timer channel drives one pin. Choose other pins or equal frequencies"
+                "the encoders and PWM outputs do not fit on the timers: outputs of one timer share its frequency, and a timer channel drives one pin. An encoder needs a timer of its own. Choose other pins or equal frequencies"
                     .into(),
             );
         }
@@ -252,7 +323,7 @@ impl<'a> Plan<'a> {
                 (1, 1)
             }
         };
-        if errors.is_empty() { Ok(Plan { board, target, ios, pins, pwm, can, tick }) } else { Err(errors.join("\n")) }
+        if errors.is_empty() { Ok(Plan { board, target, ios, pins, pwm, encoders, can, serial, tick }) } else { Err(errors.join("\n")) }
     }
 }
 
@@ -268,10 +339,33 @@ fn tick_timer(dt: f64) -> Result<(u32, u32), String> {
     Ok((p, ((dt * TIMER_CLOCK) / p as f64).round() as u32))
 }
 
-/// Give every PWM output a timer channel (backtracking over the pins' options).
-fn assign_timers<'a>(wanted: &[(&'a str, &'a str, f64)], done: &mut HashMap<&'a str, Pwm>) -> bool {
+/// Give every encoder a timer, and the PWM outputs what is left (backtracking).
+fn assign_encoders<'a>(
+    wanted: &[(&'a str, Vec<Encoder>)],
+    pwm: &[(&'a str, &'a str, f64)],
+    done: &mut Vec<(&'a str, Encoder)>,
+    pwm_done: &mut HashMap<&'a str, Pwm>,
+) -> bool {
+    let Some(((id, options), rest)) = wanted.split_first() else {
+        let taken: Vec<u8> = done.iter().map(|e| e.1.timer).collect();
+        return assign_timers(pwm, &taken, pwm_done);
+    };
+    for e in options {
+        if done.iter().all(|o| o.1.timer != e.timer) {
+            done.push((id, *e));
+            if assign_encoders(rest, pwm, done, pwm_done) {
+                return true;
+            }
+            done.pop();
+        }
+    }
+    false
+}
+
+/// Give every PWM output a channel of a timer that is not `taken` (backtracking).
+fn assign_timers<'a>(wanted: &[(&'a str, &'a str, f64)], taken: &[u8], done: &mut HashMap<&'a str, Pwm>) -> bool {
     let Some(((id, pin, freq), rest)) = wanted.split_first() else { return true };
-    for &(_, timer, channel, af) in PWM_PINS.iter().filter(|t| t.0 == *pin) {
+    for &(_, timer, channel, af) in PWM_PINS.iter().filter(|t| t.0 == *pin && !taken.contains(&t.1)) {
         let clock = if matches!(timer, 1 | 8 | 9) { 2.0 * TIMER_CLOCK } else { TIMER_CLOCK };
         let prescaler = (clock / freq / 65535.0).ceil().max(1.0);
         let period = (clock / prescaler / freq).round();
@@ -279,7 +373,7 @@ fn assign_timers<'a>(wanted: &[(&'a str, &'a str, f64)], done: &mut HashMap<&'a 
         let fits = done.values().all(|o| o.timer != timer || (o.channel != channel && (o.prescaler, o.period) == (p.prescaler, p.period)));
         if fits {
             done.insert(id, p);
-            if assign_timers(rest, done) {
+            if assign_timers(rest, taken, done) {
                 return true;
             }
             done.remove(id);
@@ -329,6 +423,11 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
         add("src/can.h", head.clone() + CAN_H);
         add("src/can.c", head.clone() + &can_c(plan));
     }
+    if let Some(p) = &plan.serial {
+        let init = "void serial_init(void);\nvoid serial_interrupt(void);";
+        add("src/serial.h", head.clone() + &SERIAL_H.replace("@init@", init));
+        add("src/serial.c", head.clone() + &serial_c(plan, p));
+    }
     add("src/startup.c", head.clone() + &startup_c(plan));
     add("src/stm32f4.h", head.clone() + REGISTERS_H);
     add("src/user.h", head.clone() + &USER_H.replace("@name@", name));
@@ -359,13 +458,19 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
                 let p = plan.pwm[id];
                 format!("board_write_duty(TIM{}, {}u, {}u, {duty})", p.timer, p.channel, p.period)
             },
+            read_counts: &|id| format!("board_read_counts({}u)", plan.encoders.iter().position(|e| e.0 == id).unwrap_or(0)),
         },
     );
     let mut s = String::new();
     let _ = writeln!(s, "#include \"{name}.h\"\n#include \"board.h\"\n#include \"user.h\"");
     if plan.can.is_some() {
-        let _ = writeln!(s, "#include \"can.h\"\n#include <math.h>");
-        s.push_str(&tables);
+        let _ = writeln!(s, "#include \"can.h\"");
+    }
+    if plan.serial.is_some() {
+        let _ = writeln!(s, "#include \"serial.h\"");
+    }
+    if !tables.is_empty() {
+        let _ = writeln!(s, "#include <math.h>\n{tables}");
     }
     let data = if n_receive > 0 { "    uint8_t data[8];\n" } else { "" };
     let _ = writeln!(s, "\nvolatile uint32_t steps;     /* steps done */\nvolatile uint32_t overruns;  /* steps that took longer than {up}_DT */\n");
@@ -409,11 +514,20 @@ int main(void)
     s
 }
 
+fn pull_bits(pull: Pull) -> u32 {
+    match pull {
+        Pull::None => 0,
+        Pull::Up => 1,
+        Pull::Down => 2,
+    }
+}
+
 fn board_c(model: &Model, plan: &Plan) -> String {
     let b = plan.board;
     let (mut setup, mut safe) = (String::new(), String::new());
     let mut ports = 0u32;
     let mut timers: Vec<Pwm> = Vec::new();
+    let mut counters = String::new();
     let mut has_adc = false;
     for io in plan.ios {
         let id = io.id.as_str();
@@ -422,11 +536,7 @@ fn board_c(model: &Model, plan: &Plan) -> String {
         ports |= 1 << pi;
         match &io.kind {
             BlockKind::DigitalIn { pull, .. } => {
-                let pull = match pull {
-                    Pull::None => 0,
-                    Pull::Up => 1,
-                    Pull::Down => 2,
-                };
+                let pull = pull_bits(*pull);
                 let _ = writeln!(setup, "    pin_mode({pi}u, {n}u, 0u, {pull}u, 0u);  /* {id}: input */");
             }
             BlockKind::DigitalOut { invert, safe: v, .. } => {
@@ -449,6 +559,19 @@ fn board_c(model: &Model, plan: &Plan) -> String {
                     t.timer, t.channel, *invert as u8, t.af
                 );
             }
+            BlockKind::Encoder { pull, .. } => {
+                let Some((_, e)) = plan.encoders.iter().find(|e| e.0 == id) else { continue };
+                let (pull, pb) = (pull_bits(*pull), port_index(e.b.0));
+                ports |= 1 << pb;
+                let _ = writeln!(counters, "    {{ TIM{}, 0u, {} }},  /* {id} */", e.timer, if e.swapped { -1 } else { 1 });
+                let _ = writeln!(
+                    setup,
+                    "    pin_mode({pi}u, {n}u, 2u, {pull}u, {af}u);  /* {id}: encoder */\n    pin_mode({pb}u, {}u, 2u, {pull}u, {af}u);\n    encoder_init(TIM{});",
+                    e.b.1,
+                    e.timer,
+                    af = e.af
+                );
+            }
             _ => {}
         }
     }
@@ -459,14 +582,23 @@ fn board_c(model: &Model, plan: &Plan) -> String {
         let _ = writeln!(can, "    pin_mode({}u, {}u, 2u, 0u, 9u);  /* CAN TX */\n    can_init();", port_index(c.tx.0), c.tx.1);
     }
     let (mut apb1, mut apb2) = (1u32 << 4, 0u32); // TIM6
-    for t in &timers {
-        match t.timer {
+    if let Some(p) = &plan.serial {
+        ports |= 1 << port_index(p.rx.0) | 1 << port_index(p.tx.0);
+        let _ = writeln!(can, "    pin_mode({}u, {}u, 2u, 1u, 7u);  /* serial RX */", port_index(p.rx.0), p.rx.1);
+        let _ = writeln!(can, "    pin_mode({}u, {}u, 2u, 0u, 7u);  /* serial TX */\n    serial_init();", port_index(p.tx.0), p.tx.1);
+        match p.port {
+            1 => apb2 |= 1 << 4,
+            n => apb1 |= 1 << (15 + n as u32),
+        }
+    }
+    for timer in timers.iter().map(|t| t.timer).chain(plan.encoders.iter().map(|e| e.1.timer)) {
+        match timer {
             n @ 2..=5 => apb1 |= 1 << (n - 2),
             12 => apb1 |= 1 << 6,
             1 => apb2 |= 1,
             8 => apb2 |= 1 << 1,
             9 => apb2 |= 1 << 16,
-            _ => unreachable!("no such PWM timer"),
+            _ => unreachable!("no such timer"),
         }
     }
     if plan.can.is_some() {
@@ -493,11 +625,15 @@ fn board_c(model: &Model, plan: &Plan) -> String {
             .replace("@setup@", &setup)
             .replace("@safe@", &safe)
             .replace("@can@", &can)
+            .replace("@counters@", &counters)
             .replace("@adc@", if has_adc { "    adc_init();\n" } else { "" })
     };
     let mut s = String::from("#include \"board.h\"\n");
     if plan.can.is_some() {
         s.push_str("#include \"can.h\"\n");
+    }
+    if plan.serial.is_some() {
+        s.push_str("#include \"serial.h\"\n");
     }
     s.push_str(BOARD_C_COMMON);
     if has_adc {
@@ -505,6 +641,9 @@ fn board_c(model: &Model, plan: &Plan) -> String {
     }
     if !timers.is_empty() {
         s.push_str(BOARD_C_PWM);
+    }
+    if !plan.encoders.is_empty() {
+        s.push_str(BOARD_C_ENCODER);
     }
     s.push_str(BOARD_C_INIT);
     fill(&s)
@@ -543,9 +682,22 @@ fn can_c(plan: &Plan) -> String {
         .replace("@rate@", &format!("{} bit/s{}", plan.target.can_bitrate, if plan.target.can_loopback { ", connected to itself" } else { "" }))
 }
 
+fn serial_c(plan: &Plan, p: &SerialPlan) -> String {
+    let baud = plan.target.serial_baud;
+    let clock = if p.port == 1 { 84_000_000 } else { 42_000_000 };
+    SERIAL_C
+        .replace("@uart@", &format!("USART{}", p.port))
+        .replace("@irq@", &format!("{}u", p.irq))
+        .replace("@brr@", &format!("{}u", (clock + baud / 2) / baud))
+        .replace("@baud@", &baud.to_string())
+}
+
 fn startup_c(plan: &Plan) -> String {
     let can = plan.can.is_some();
+    let serial = plan.serial.as_ref().map(|p| format!("    [16 + {}] = serial_interrupt,\n", p.irq));
     STARTUP_C
+        .replace("@serial_decl@", if serial.is_some() { "void serial_interrupt(void);\n" } else { "" })
+        .replace("@serial_vec@", &serial.unwrap_or_default())
         .replace("@can_decl@", if can { "void CAN1_TX_IRQHandler(void);\nvoid CAN1_RX0_IRQHandler(void);\n" } else { "" })
         .replace("@can_vec@", if can { "    [16 + 19] = CAN1_TX_IRQHandler,\n    [16 + 20] = CAN1_RX0_IRQHandler,\n" } else { "" })
 }
@@ -574,7 +726,13 @@ _min_stack = 4K;  /* the linker complains if less is left */
 }
 
 fn cmake(name: &str, plan: &Plan) -> String {
-    let can = if plan.can.is_some() { " src/can.c" } else { "" };
+    let mut drivers = String::new();
+    if plan.can.is_some() {
+        drivers.push_str(" src/can.c");
+    }
+    if plan.serial.is_some() {
+        drivers.push_str(" src/serial.c");
+    }
     let single = if plan.target.precision == Precision::Single {
         format!(
             "# signals are 32-bit floats, which this chip computes in hardware
@@ -585,7 +743,7 @@ set_source_files_properties(src/{name}.c PROPERTIES COMPILE_OPTIONS \"-fsingle-p
     } else {
         String::new()
     };
-    CMAKE.replace("@name@", name).replace("@can@", can).replace("@single@", &single)
+    CMAKE.replace("@name@", name).replace("@can@", &drivers).replace("@single@", &single)
 }
 
 fn readme(model: &Model, name: &str, plan: &Plan) -> String {
@@ -594,11 +752,19 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
         model.name, plan.board.name, model.dt
     );
     for io in plan.ios {
+        let both;
         let (pin, what) = match &io.kind {
             BlockKind::DigitalIn { pin, .. } => (pin.as_str(), "digital input".to_string()),
             BlockKind::DigitalOut { pin, .. } => (pin.as_str(), "digital output".into()),
             BlockKind::AnalogIn { pin, .. } => (pin.as_str(), format!("analog input, 0 to {} V", plan.board.vdda)),
             BlockKind::PwmOut { pin, frequency, .. } => (pin.as_str(), format!("PWM, {frequency} Hz (TIM{})", plan.pwm[io.id.as_str()].timer)),
+            BlockKind::Encoder { pin, pin_b, counts, .. } => {
+                let timer = plan.encoders.iter().find(|e| e.0 == io.id).map_or(0, |e| e.1.timer);
+                both = format!("{pin}, {pin_b}");
+                (both.as_str(), format!("encoder, {counts} counts per turn (TIM{timer})"))
+            }
+            BlockKind::SerialReceive { signals, .. } => ("serial", format!("receives {}", line_of(signals))),
+            BlockKind::SerialTransmit { signals, .. } => ("serial", format!("sends {}", line_of(signals))),
             BlockKind::CanReceive { message, .. } => ("CAN", format!("receives message 0x{message:X}")),
             BlockKind::CanTransmit { message, .. } => ("CAN", format!("sends message 0x{message:X}")),
             _ => continue,
@@ -611,6 +777,15 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
             "\nCAN runs at {} bit/s with RX on P{}{} and TX on P{}{}. The chip needs a CAN transceiver (for example\nan SN65HVD230 module) between these pins and the bus, and the bus a 120 Ω resistor at both ends.",
             plan.target.can_bitrate, c.rx.0, c.rx.1, c.tx.0, c.tx.1
         );
+    }
+    if let Some(p) = &plan.serial {
+        let (rx, tx) = (format!("P{}{}", p.rx.0, p.rx.1), format!("P{}{}", p.tx.0, p.tx.1));
+        let cable = if plan.board.labels.iter().any(|l| l.0 == rx && l.1.contains("serial")) {
+            "These pins reach your computer through the board's USB cable.".to_string()
+        } else {
+            format!("Connect {rx} to the TX and {tx} to the RX pin of a 3.3 V serial adapter, and both grounds.")
+        };
+        let _ = writeln!(s, "\nThe serial port runs at {} bit/s with RX on {rx} and TX on {tx}. {cable}\n{}", plan.target.serial_baud, super::SERIAL_README);
     }
     s + &README.replace("@name@", name)
 }
@@ -636,6 +811,8 @@ int board_read_pin(uint32_t port, uint32_t pin);
 void board_write_pin(uint32_t port, uint32_t pin, int high);
 double board_read_volts(uint32_t channel);
 void board_write_duty(uint32_t timer, uint32_t channel, uint32_t period, double duty);
+/* Counts of encoder k since the last call. */
+int32_t board_read_counts(uint32_t k);
 
 extern volatile uint32_t steps;     /* steps done */
 extern volatile uint32_t overruns;  /* steps that took longer than the sample time */
@@ -686,15 +863,25 @@ const REGISTERS_H: &str = r#"/* The registers of the STM32F405/407/446 that this
 #define TIM9            0x40014000u
 #define TIM12           0x40001800u
 #define TIM_CR1(t)      REG((t) + 0x00u)
+#define TIM_SMCR(t)     REG((t) + 0x08u)
 #define TIM_DIER(t)     REG((t) + 0x0Cu)
 #define TIM_SR(t)       REG((t) + 0x10u)
 #define TIM_EGR(t)      REG((t) + 0x14u)
 #define TIM_CCMR(t, n)  REG((t) + 0x18u + 4u * (n))
 #define TIM_CCER(t)     REG((t) + 0x20u)
+#define TIM_CNT(t)      REG((t) + 0x24u)
 #define TIM_PSC(t)      REG((t) + 0x28u)
 #define TIM_ARR(t)      REG((t) + 0x2Cu)
 #define TIM_CCR(t, ch)  REG((t) + 0x30u + 4u * (ch))
 #define TIM_BDTR(t)     REG((t) + 0x44u)
+
+#define USART1          0x40011000u
+#define USART2          0x40004400u
+#define USART3          0x40004800u
+#define USART_SR(u)     REG((u) + 0x00u)
+#define USART_DR(u)     REG((u) + 0x04u)
+#define USART_BRR(u)    REG((u) + 0x08u)
+#define USART_CR1(u)    REG((u) + 0x0Cu)
 
 #define ADC1_SR         REG(0x40012000u)
 #define ADC1_CR2        REG(0x40012008u)
@@ -897,6 +1084,34 @@ void board_write_duty(uint32_t timer, uint32_t channel, uint32_t period, double 
 }
 "#;
 
+const BOARD_C_ENCODER: &str = r#"
+static struct {
+    uint32_t timer;
+    uint16_t last;
+    int8_t direction;
+} encoders[] = {
+@counters@};
+
+/* The timer counts every edge of both signals. */
+static void encoder_init(uint32_t t)
+{
+    TIM_CCMR(t, 0u) = 0x6161u;  /* channels 1 and 2 are inputs, with a filter against noise */
+    TIM_SMCR(t) = 3u;
+    TIM_PSC(t) = 0u;
+    TIM_ARR(t) = 0xFFFFu;
+    TIM_EGR(t) = 1u;
+    TIM_CR1(t) = 1u;
+}
+
+int32_t board_read_counts(uint32_t k)
+{
+    const uint16_t now = (uint16_t)TIM_CNT(encoders[k].timer);
+    const int16_t moved = (int16_t)(uint16_t)(now - encoders[k].last);  /* also past 65535 */
+    encoders[k].last = now;
+    return (int32_t)moved * encoders[k].direction;
+}
+"#;
+
 const BOARD_C_INIT: &str = r#"
 void board_safe_outputs(void)
 {
@@ -1067,13 +1282,82 @@ void CAN1_TX_IRQHandler(void)
 }
 "#;
 
+const SERIAL_C: &str = r#"#include "serial.h"
+#include "stm32f4.h"
+
+#define SIZE 512u  /* a power of 2 */
+
+/* The counters run on; their difference is the number of characters in the queue. */
+static volatile uint8_t received[SIZE], sending[SIZE];
+static volatile uint32_t rx_in, rx_out, rx_lost, tx_in, tx_out;
+volatile uint32_t serial_lost;
+
+/* @baud@ bit/s, 8 data bits, no parity, 1 stop bit. */
+void serial_init(void)
+{
+    USART_BRR(@uart@) = @brr@;
+    USART_CR1(@uart@) = (1u << 13) | (1u << 5) | (1u << 3) | (1u << 2);
+    irq_enable(@irq@, 4u);
+}
+
+void serial_interrupt(void)
+{
+    const uint32_t state = USART_SR(@uart@);
+    if (state & 0x28u) {
+        const uint8_t c = (uint8_t)USART_DR(@uart@);
+        /* after a loss nothing more is taken until serial_read has reported it */
+        if ((state & 0xFu) || rx_in - rx_out == SIZE) rx_lost = 1u;
+        if (!rx_lost) {
+            received[rx_in % SIZE] = c;
+            ++rx_in;
+        }
+    }
+    if ((state & 0x80u) && tx_out != tx_in) {
+        USART_DR(@uart@) = sending[tx_out % SIZE];
+        ++tx_out;
+    }
+    if (tx_out == tx_in) USART_CR1(@uart@) &= ~0x80u;
+}
+
+int serial_read(void)
+{
+    const uint32_t lock = irq_lock();
+    int c = -1;
+    if (rx_out != rx_in) {
+        c = received[rx_out % SIZE];
+        ++rx_out;
+    } else if (rx_lost) {
+        rx_lost = 0u;
+        c = -2;
+    }
+    irq_unlock(lock);
+    return c;
+}
+
+void serial_write(const char *text, unsigned n)
+{
+    const uint32_t lock = irq_lock();
+    if (SIZE - (tx_in - tx_out) < n) {
+        ++serial_lost;
+    } else if (n > 0u) {
+        unsigned k;
+        for (k = 0; k < n; ++k) {
+            sending[tx_in % SIZE] = (uint8_t)text[k];
+            ++tx_in;
+        }
+        USART_CR1(@uart@) |= 0x80u;  /* the interrupt sends them */
+    }
+    irq_unlock(lock);
+}
+"#;
+
 const STARTUP_C: &str = r#"#include "board.h"
 
 extern uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss;
 int main(void);
 void Reset_Handler(void);
 void TIM6_DAC_IRQHandler(void);
-@can_decl@
+@can_decl@@serial_decl@
 /* A crash: make the outputs safe; the watchdog then restarts the board. */
 static void Fault_Handler(void)
 {
@@ -1097,7 +1381,7 @@ static const handler_t vectors[16 + 97] = {
     [12] = Fault_Handler,
     [14] = Fault_Handler,
     [15] = Fault_Handler,
-@can_vec@    [16 + 54] = TIM6_DAC_IRQHandler,
+@can_vec@@serial_vec@    [16 + 54] = TIM6_DAC_IRQHandler,
 };
 
 void Reset_Handler(void)

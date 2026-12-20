@@ -88,6 +88,9 @@
       pwm_out: { pin: "", frequency: 20000, invert: false, safe: 0 },
       can_receive: { message: 256, extended: false, signals: [{ name: "x", start: 0, length: 16 }], status: false, timeout: 1, sim_input: false },
       can_transmit: { message: 257, extended: false, signals: [{ name: "x", start: 0, length: 16 }] },
+      encoder: { pin: "", pin_b: "", counts: 2048, pull: "up", invert: false, sim_input: false },
+      serial_receive: { signals: [{ name: "x" }], status: false, timeout: 1, sim_input: false },
+      serial_transmit: { signals: [{ name: "x" }], period: 0.05 },
     }],
   ];
   const DEFAULTS = Object.assign({}, ...CATALOG.map(([, g]) => g));
@@ -104,6 +107,7 @@
     from_workspace: "From workspace", from_file: "From file", script: "Script", chart: "State machine",
     digital_in: "Digital in", digital_out: "Digital out", analog_in: "Analog in", pwm_out: "PWM out",
     can_receive: "CAN receive", can_transmit: "CAN transmit",
+    encoder: "Encoder", serial_receive: "Serial receive", serial_transmit: "Serial transmit",
   };
   // One line per block, for the palette's tooltips and search.
   const ABOUT = {
@@ -153,6 +157,9 @@
     pwm_out: "pulse-width modulation on a pin: motor, dimmer",
     can_receive: "signals from a CAN message, DBC",
     can_transmit: "sends signals in a CAN message, DBC",
+    encoder: "angle and speed of a motor or wheel, quadrature",
+    serial_receive: "lines of numbers from a computer, UART, USB",
+    serial_transmit: "sends numbers as lines of text, UART, USB, plotter",
   };
 
   // Block icons on a 24 × 24 grid; class "ax" is for axes and other faint lines.
@@ -207,6 +214,9 @@
     pwm_out: path("M2 17h2V7h6v10h3V7h3v10h3.5V7H21v10h1"),
     can_receive: '<rect x="2.5" y="5" width="11" height="14" rx="2"/>' + path("M5.5 9h5M5.5 12h5M5.5 15h3M22 12h-6M19 9l-3 3 3 3"),
     can_transmit: '<rect x="2.5" y="5" width="11" height="14" rx="2"/>' + path("M5.5 9h5M5.5 12h5M5.5 15h3M16 12h6M19 9l3 3-3 3"),
+    encoder: '<circle cx="12" cy="12" r="9"/><circle class="solid" cx="12" cy="12" r="1.5"/>' + path("M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.9 2.9M15.5 15.5l2.9 2.9M18.4 5.6l-2.9 2.9M8.5 15.5l-2.9 2.9"),
+    serial_receive: path("M3 5h11M3 9.5h8M3 14h11M3 18.5h6M22 12h-6M19 9l-3 3 3 3"),
+    serial_transmit: path("M3 5h11M3 9.5h8M3 14h11M3 18.5h6M16 12h6M19 9l3 3-3 3"),
     state: '<rect x="3" y="6" width="18" height="12" rx="4"/>',
   };
   const iconSvg = (type) => `<svg class="me-icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[type] || ICONS.subsystem}</svg>`;
@@ -253,6 +263,8 @@
     variables: "one per line: name = initial value",
     events: "comma-separated: name or name:rising / name:falling / name:either; each adds an input",
     invert: "active low: the pin is low when the signal is 1",
+    "encoder.invert": "count the other way",
+    "encoder.sim_input": "adds an input that stands for the angle in rad in simulation, for example from a model of the motor; that part is left out of the firmware",
     safe: "at start-up and after a fault",
     sim_input: "adds an input that stands for the pin or the message in simulation, for example from a model of the plant; that part is left out of the firmware",
     scale: "y = volts × scale + offset",
@@ -261,6 +273,7 @@
     extended: "29-bit identifier",
     status: "adds the outputs new and timed_out",
     timeout: "in s, for the timed_out output",
+    counts: "counts per turn: 4 × the encoder's lines. Outputs: angle in rad, 0 at start-up, and speed in rad/s",
     period: "in s; empty: every step",
     signals: "one per line as in a DBC file: name : start|length@order sign (scale,offset) — @1 Intel, @0 Motorola; + unsigned, - signed",
     script_ts: "sample time in s; empty: evaluated continuously (no state)",
@@ -281,17 +294,18 @@
       case "integrator": return b.reset ? 3 : 1;
       case "subsystem": return (b.blocks || []).filter((x) => x.type === "inport").length;
       case "from_workspace": case "from_file": return 0;
-      case "digital_in": case "analog_in": return b.sim_input ? 1 : 0;
-      case "can_receive": return b.sim_input ? (b.signals || []).length : 0;
-      case "can_transmit": return (b.signals || []).length;
+      case "digital_in": case "analog_in": case "encoder": return b.sim_input ? 1 : 0;
+      case "can_receive": case "serial_receive": return b.sim_input ? (b.signals || []).length : 0;
+      case "can_transmit": case "serial_transmit": return (b.signals || []).length;
       case "script": return (b.inputs || []).length;
       case "chart": return (b.inputs || []).length + (b.events || []).length;
       default: return 1;
     }
   };
   const nOutputs = (b) => {
-    if (["scope", "outport", "digital_out", "pwm_out", "can_transmit"].includes(b.type)) return 0;
-    if (b.type === "can_receive") return (b.signals || []).length + (b.status ? 2 : 0);
+    if (["scope", "outport", "digital_out", "pwm_out", "can_transmit", "serial_transmit"].includes(b.type)) return 0;
+    if (b.type === "can_receive" || b.type === "serial_receive") return (b.signals || []).length + (b.status ? 2 : 0);
+    if (b.type === "encoder") return 2;
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
     if (b.type === "demux") return b.outputs ?? 2;
     if (b.type === "script") return (b.outputs || []).length;
@@ -304,14 +318,15 @@
     if (b.type === "lookup2d") return ["row", "col"];
     if (b.type === "script") return b.inputs || [];
     if (b.type === "chart") return [...(b.inputs || []), ...(b.events || []).map((e) => "⚡" + e.name)];
-    if (b.type === "can_transmit" || (b.type === "can_receive" && b.sim_input)) return (b.signals || []).map((x) => x.name);
+    if (b.type.endsWith("_transmit") || (b.type.endsWith("_receive") && b.sim_input)) return (b.signals || []).map((x) => x.name);
     if (b.type === "sum") return (String(b.signs).match(/[+-]/g) || []);
     if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "inport").map((x) => x.id);
     return [];
   };
   const outLabels = (b) => {
     if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "outport").map((x) => x.id);
-    if (b.type === "can_receive") return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
+    if (b.type === "encoder") return ["angle", "speed"];
+    if (b.type.endsWith("_receive")) return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
     if (b.type === "script") return b.outputs || [];
     if (b.type === "chart") return [...(b.outputs || []), ...(b.state_output ? ["state"] : [])];
     return [];
@@ -383,6 +398,8 @@
       case "subsystem": return `${b.blocks.length} blocks`;
       case "digital_in": case "digital_out": case "analog_in": return b.pin || "no pin";
       case "pwm_out": return `${b.pin || "no pin"} ${b.frequency >= 1000 ? fmt(b.frequency / 1000) + "k" : fmt(b.frequency ?? 20000)}Hz`;
+      case "encoder": return b.pin && b.pin_b ? `${b.pin} ${b.pin_b}` : "no pins";
+      case "serial_receive": case "serial_transmit": return (b.signals || []).map((x) => x.name).join(",");
       case "can_receive": case "can_transmit": return "0x" + Number(b.message).toString(16).toUpperCase();
       default: return "";
     }
@@ -916,19 +933,19 @@
     if (st.root && st.model) renderProps();
   }
   const board = () => (boards || []).find((x) => x.id === st.model.target?.board);
-  const PIN_USE = { digital_in: "digital", digital_out: "digital", analog_in: "analog", pwm_out: "pwm" };
+  const PIN_USE = { digital_in: "digital", digital_out: "digital", analog_in: "analog", pwm_out: "pwm", encoder: "encoder" };
   /** Ids of the blocks on each pin, in the whole model. */
   function pinUsers(blocks, map = new Map()) {
     for (const b of blocks) {
-      if (b.pin) map.set(b.pin, [...(map.get(b.pin) || []), b]);
+      for (const p of [b.pin, b.pin_b]) if (p) map.set(p, [...(map.get(p) || []), b]);
       if (b.blocks) pinUsers(b.blocks, map);
     }
     return map;
   }
-  function pinField(box, b) {
+  function pinField(box, b, key = "pin", label = "Pin") {
     const bd = board();
     if (!bd) {
-      field(box, "Pin", b.pin || "", (s) => mutate(() => (b.pin = s.trim().toUpperCase())), { placeholder: "PA5 or GPIO17", hint: "Choose a board in the model's settings (click the background) to pick from its pins." });
+      field(box, label, b[key] || "", (s) => mutate(() => (b[key] = s.trim().toUpperCase())), { placeholder: "PA5 or GPIO17", hint: "Choose a board in the model's settings (click the background) to pick from its pins." });
       return;
     }
     const users = pinUsers(st.model.blocks);
@@ -937,8 +954,8 @@
       const other = (users.get(p.name) || []).find((x) => x !== b);
       options.push([p.name, [p.name, p.label, other && `used by ${other.id}`].filter(Boolean).join(" · ")]);
     }
-    if (b.pin && !options.some((o) => o[0] === b.pin)) options.push([b.pin, `${b.pin} · not possible on this board`]);
-    field(box, "Pin", b.pin || "", (v) => mutate(() => (b.pin = v)), { options, hint: options.length === 1 ? `The ${bd.name} has no pins for this.` : undefined });
+    if (b[key] && !options.some((o) => o[0] === b[key])) options.push([b[key], `${b[key]} · not possible on this board`]);
+    field(box, label, b[key] || "", (v) => mutate(() => (b[key] = v)), { options, hint: options.length === 1 ? `The ${bd.name} has no pins for this.` : undefined });
   }
   /** CAN signals as in a DBC file: "speed : 0|16@1+ (0.1,0)". */
   const signalsText = (v) => (v || []).map((x) =>
@@ -970,27 +987,44 @@
       mutate(() => { b.message = v; if (v > 0x7ff) b.extended = true; });
     }, { hint: PARAM_HINT.message });
     field(box, "Signals", signalsText(b.signals), (s) => { const v = parseSignals(s, b.signals); mutate(() => { b.signals = v; prune(d); }); }, { textarea: 4, hint: PARAM_HINT.signals });
-    if (b.type === "can_receive") {
-      field(box, "Start values", (b.signals || []).map((x) => x.value ?? 0).join(" "), (s) => {
-        const v = parseVec(s);
-        if (v.length !== b.signals.length) throw new Error("one number per signal");
-        mutate(() => b.signals.forEach((x, i) => { if (v[i]) x.value = v[i]; else delete x.value; }));
-      }, { hint: "one per signal: before the first message, and in simulation" });
-    } else {
-      const positive = (k, whole) => (s) => {
+    if (b.type === "can_receive") startValues(box, b, "message");
+    else {
+      periodField(box, b);
+      field(box, "bytes", b.bytes ?? "", (s) => {
         const v = s.trim() === "" ? undefined : parseNum(s);
-        if (v !== undefined && !(v > 0 && (!whole || (Number.isInteger(v) && v <= 8)))) throw new Error(whole ? "1 to 8" : "must be > 0");
-        mutate(() => setOrDelete(b, k, v));
-      };
-      field(box, "period", b.period ?? "", positive("period"), { placeholder: `dt = ${st.model.dt}`, hint: PARAM_HINT.period });
-      field(box, "bytes", b.bytes ?? "", positive("bytes", true), { placeholder: "as needed", hint: "data length, 1 to 8" });
+        if (v !== undefined && !(Number.isInteger(v) && v >= 1 && v <= 8)) throw new Error("1 to 8");
+        mutate(() => setOrDelete(b, "bytes", v));
+      }, { placeholder: "as needed", hint: "data length, 1 to 8" });
     }
+  }
+  function startValues(box, b, what) {
+    field(box, "Start values", (b.signals || []).map((x) => x.value ?? 0).join(" "), (s) => {
+      const v = parseVec(s);
+      if (v.length !== b.signals.length) throw new Error("one number per signal");
+      mutate(() => b.signals.forEach((x, i) => { if (v[i]) x.value = v[i]; else delete x.value; }));
+    }, { hint: `one per signal: on the board before the first ${what}, and in simulation` });
+  }
+  function periodField(box, b) {
+    field(box, "period", b.period ?? "", (s) => {
+      const v = s.trim() === "" ? undefined : parseNum(s);
+      if (v !== undefined && !(v > 0)) throw new Error("must be > 0");
+      mutate(() => setOrDelete(b, "period", v));
+    }, { placeholder: `dt = ${st.model.dt}`, hint: PARAM_HINT.period });
+  }
+  function serialProps(box, b, d) {
+    field(box, "Numbers (names)", (b.signals || []).map((x) => x.name).join(", "), (s) => {
+      const v = names(s);
+      if (!v.length || v.length > 16) throw new Error("1 to 16 names");
+      mutate(() => { b.signals = v.map((name) => b.signals.find((x) => x.name === name) || { name }); prune(d); });
+    }, { hint: "in the order of the line, separated by commas" });
+    if (b.type === "serial_receive") startValues(box, b, "line");
+    else periodField(box, b);
   }
   /** The board and its settings, in the model's properties. */
   function boardProps(box, m) {
     if (!boards) { loadBoards(); return; }
     field(box, "Board", m.target?.board || "", (v) => mutate(() => { if (v) m.target = { ...m.target, board: v }; else delete m.target;
-      if (m.target) delete m.target.can_pins;
+      if (m.target) { delete m.target.can_pins; delete m.target.serial_pins; }
       if (m.target && !boards.find((x) => x.id === v)?.single) delete m.target.precision;
     }), {
       options: [["", "none: C code only"], ...boards.map((x) => [x.id, `${x.name} (${x.chip})`])],
@@ -1002,8 +1036,14 @@
     if (!bd || bd.single) field(box, "Number format", t.precision || "double", set("precision", "double"), {
       options: [["double", "double: as in the simulator"], ["single", "single: much faster on this chip"]],
     });
-    const hasCan = (bs) => bs.some((b) => b.type.startsWith("can_") || (b.blocks && hasCan(b.blocks)));
-    if (!bd || !hasCan(m.blocks)) return;
+    if (!bd) return;
+    const uses = (kind, bs) => bs.some((b) => b.type.startsWith(kind) || (b.blocks && uses(kind, b.blocks)));
+    if (uses("serial_", m.blocks)) {
+      field(box, "Serial speed", String(t.serial_baud ?? 115200), (v) => set("serial_baud", 115200)(+v), { options: [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600].map((r) => [String(r), `${r} bit/s`]) });
+      const label = (p) => { const l = bd.pins.find((x) => x.name === p.split("/")[0])?.label; return l ? `${p} · ${l}` : p; };
+      if (bd.serial_pins.length) field(box, "Serial pins (RX/TX)", t.serial_pins || bd.serial_pins[0], set("serial_pins", bd.serial_pins[0]), { options: bd.serial_pins.map((p) => [p, label(p)]) });
+    }
+    if (!uses("can_", m.blocks)) return;
     field(box, "CAN bit rate", String(t.can_bitrate ?? 500000), (v) => set("can_bitrate", 500000)(+v), { options: [125000, 250000, 500000, 1000000].map((r) => [String(r), `${r / 1000} kbit/s`]) });
     if (bd.can_pins.length) field(box, "CAN pins (RX/TX)", t.can_pins || bd.can_pins[0], set("can_pins", bd.can_pins[0]), { options: bd.can_pins.map((p) => [p, p]) });
     field(box, "CAN loopback", t.can_loopback ? "yes" : "no", (v) => mutate(() => setOrDelete(t, "can_loopback", v === "yes" ? true : undefined)), { options: [["no", "no"], ["yes", "yes: connected to itself, for tests without a bus"]] });
@@ -1090,10 +1130,12 @@
         mutate(() => { renameBlock(d, b.id, v); b.id = v; st.sel.id = v; });
       });
       if (b.type === "script" || b.type === "chart") userProps(box, b, d);
-      if (b.type in PIN_USE) { if (!boards) loadBoards(); pinField(box, b); }
+      if (b.type in PIN_USE) { if (!boards) loadBoards(); pinField(box, b, "pin", b.type === "encoder" ? "Pin A" : "Pin"); }
+      if (b.type === "encoder") pinField(box, b, "pin_b", "Pin B");
+      if (b.type.startsWith("serial_")) serialProps(box, b, d);
       if (b.type.startsWith("can_")) canProps(box, b, d);
       // edited above
-      const own = new Set(["pin", "message", "signals", ...(b.type === "can_transmit" ? ["period", "bytes"] : [])]);
+      const own = new Set(["pin", "pin_b", "message", "signals", ...(b.type.endsWith("_transmit") ? ["period", "bytes"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
       if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "ts", "reset"].includes(k) && !keys.includes(k)) keys.push(k);
       for (const k of keys.filter((k) => !own.has(k))) {
@@ -1102,7 +1144,7 @@
         const opts = OPTIONS[`${b.type}.${k}`] || OPTIONS[k];
         if (typeof def === "boolean") {
           const label = k === "sim_input" ? "simulation input" : k;
-          field(box, label, val ? "yes" : "no", (v) => mutate(() => { b[k] = v === "yes"; prune(d); }), { options: [["no", "no"], ["yes", "yes"]], hint: PARAM_HINT[k] });
+          field(box, label, val ? "yes" : "no", (v) => mutate(() => { b[k] = v === "yes"; prune(d); }), { options: [["no", "no"], ["yes", "yes"]], hint: PARAM_HINT[`${b.type}.${k}`] || PARAM_HINT[k] });
         } else if (opts) {
           field(box, k, val, (v) => mutate(() => { b[k] = v; prune(d); }), { options: opts, hint: PARAM_HINT[k] });
         } else if (isVals(b, k)) {

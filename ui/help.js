@@ -264,7 +264,8 @@ plot(t, Y(:, 1))</pre>
 <p>From the command line: <code>numera sim model.nmodel.json --plot out.svg</code> and
 <code>numera codegen model.nmodel.json -o firmware/</code> (plain C99 for microcontrollers).</p>
 <p><b>Programs for a board.</b> Choose a <b>Board</b> in the model's settings (click the background) and use the blocks of
-the <b>Hardware</b> group: digital and analog inputs, digital and PWM outputs, CAN messages. <b>Generate C</b> then makes a
+the <b>Hardware</b> group: digital and analog inputs, digital and PWM outputs, encoders,
+serial lines of numbers, CAN messages. <b>Generate C</b> then makes a
 complete project that builds with CMake: firmware for an STM32 board, or a Linux program for a Raspberry Pi. Its README says how to
 build and start it. Clashes between
 pins or timers show in the model's settings. Write your own code in <code>src/user.c</code>, which is never overwritten.</p>

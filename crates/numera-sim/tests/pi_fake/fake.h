@@ -10,6 +10,8 @@
 #define bind fake_bind
 #define setsockopt fake_setsockopt
 #define if_nametoindex fake_if_nametoindex
+#define tcgetattr fake_tcgetattr
+#define tcsetattr fake_tcsetattr
 #ifdef __APPLE__
 #include "macos/compat.h"
 #endif

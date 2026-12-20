@@ -1,0 +1,241 @@
+{
+  "name": "servo",
+  "dt": 0.002,
+  "t_end": 2,
+  "target": {
+    "board": "nucleo_f446re"
+  },
+  "blocks": [
+    {
+      "id": "wish",
+      "pos": [
+        40,
+        40
+      ],
+      "type": "step",
+      "time": 0.1,
+      "after": 1.5
+    },
+    {
+      "id": "command",
+      "pos": [
+        200,
+        40
+      ],
+      "type": "serial_receive",
+      "signals": [
+        {
+          "name": "angle"
+        }
+      ],
+      "sim_input": true
+    },
+    {
+      "id": "encoder",
+      "pos": [
+        200,
+        200
+      ],
+      "type": "encoder",
+      "pin": "PA0",
+      "pin_b": "PA1",
+      "counts": 4096,
+      "pull": "up",
+      "sim_input": true
+    },
+    {
+      "id": "error",
+      "pos": [
+        420,
+        60
+      ],
+      "type": "sum",
+      "signs": "+-"
+    },
+    {
+      "id": "stiffness",
+      "pos": [
+        580,
+        60
+      ],
+      "type": "gain",
+      "k": 1
+    },
+    {
+      "id": "damping",
+      "pos": [
+        580,
+        200
+      ],
+      "type": "gain",
+      "k": 0.05
+    },
+    {
+      "id": "drive",
+      "pos": [
+        740,
+        80
+      ],
+      "type": "sum",
+      "signs": "+-"
+    },
+    {
+      "id": "limit",
+      "pos": [
+        900,
+        80
+      ],
+      "type": "saturation",
+      "lower": -1,
+      "upper": 1
+    },
+    {
+      "id": "size",
+      "pos": [
+        1060,
+        40
+      ],
+      "type": "abs"
+    },
+    {
+      "id": "motor",
+      "pos": [
+        1220,
+        40
+      ],
+      "type": "pwm_out",
+      "pin": "PA8",
+      "frequency": 20000
+    },
+    {
+      "id": "forward",
+      "pos": [
+        1060,
+        140
+      ],
+      "type": "saturation",
+      "lower": 0,
+      "upper": 1
+    },
+    {
+      "id": "direction",
+      "pos": [
+        1220,
+        140
+      ],
+      "type": "digital_out",
+      "pin": "PB5"
+    },
+    {
+      "id": "report",
+      "pos": [
+        1060,
+        260
+      ],
+      "type": "serial_transmit",
+      "signals": [
+        {
+          "name": "angle"
+        },
+        {
+          "name": "duty"
+        }
+      ],
+      "period": 0.05
+    },
+    {
+      "id": "plant",
+      "pos": [
+        580,
+        360
+      ],
+      "type": "transfer_fn",
+      "num": [
+        40
+      ],
+      "den": [
+        0.1,
+        1,
+        0
+      ]
+    },
+    {
+      "id": "view",
+      "pos": [
+        900,
+        360
+      ],
+      "type": "scope"
+    }
+  ],
+  "connections": [
+    [
+      "wish",
+      "command"
+    ],
+    [
+      "command",
+      "error:1"
+    ],
+    [
+      "encoder:1",
+      "error:2"
+    ],
+    [
+      "error",
+      "stiffness"
+    ],
+    [
+      "encoder:2",
+      "damping"
+    ],
+    [
+      "stiffness",
+      "drive:1"
+    ],
+    [
+      "damping",
+      "drive:2"
+    ],
+    [
+      "drive",
+      "limit"
+    ],
+    [
+      "limit",
+      "size"
+    ],
+    [
+      "size",
+      "motor"
+    ],
+    [
+      "limit",
+      "forward"
+    ],
+    [
+      "forward",
+      "direction"
+    ],
+    [
+      "encoder:1",
+      "report:1"
+    ],
+    [
+      "limit",
+      "report:2"
+    ],
+    [
+      "limit",
+      "plant"
+    ],
+    [
+      "plant",
+      "encoder"
+    ],
+    [
+      "plant",
+      "view"
+    ]
+  ]
+}

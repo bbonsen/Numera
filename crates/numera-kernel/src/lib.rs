@@ -369,7 +369,7 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             .into_iter()
             .map(|b| {
                 let pins: Vec<Json> = b.pins.into_iter().map(|(n, can, label)| json!({ "name": n, "can": can, "label": label })).collect();
-                json!({ "id": b.id, "name": b.name, "chip": b.chip, "can_pins": b.can_pins, "single": b.single, "pins": pins })
+                json!({ "id": b.id, "name": b.name, "chip": b.chip, "can_pins": b.can_pins, "serial_pins": b.serial_pins, "single": b.single, "pins": pins })
             })
             .collect()),
         "check_model" => {

@@ -1,7 +1,7 @@
 //! Raspberry Pi: a Linux program with a real-time loop. It talks to the kernel's own
 //! interfaces (GPIO character device, PWM in sysfs, SocketCAN), so it needs no libraries.
 
-use super::{check_can, io_code, message_bytes, Access, BoardInfo, Io, IoCode, USER_C, USER_H};
+use super::{check_can, check_serial, io_code, line_of, message_bytes, Access, BoardInfo, Io, IoCode, SERIAL_H, USER_C, USER_H};
 use crate::codegen::c_num;
 use crate::model::{BlockKind, Model, Pull, Target};
 use std::collections::HashMap;
@@ -28,23 +28,26 @@ fn label(pin: u8) -> &'static str {
 pub fn info() -> BoardInfo {
     let pins = PINS
         .map(|n| {
-            let mut can = vec!["digital"];
+            let mut can = vec!["digital", "encoder"];
             if PWM_PINS.iter().any(|p| p.0 == n) {
                 can.push("pwm");
             }
             (format!("GPIO{n}"), can, label(n))
         })
         .collect();
-    BoardInfo { id: ID, name: NAME, chip: "Linux", pins, can_pins: &[], single: false }
+    BoardInfo { id: ID, name: NAME, chip: "Linux", pins, can_pins: &[], serial_pins: &[], single: false }
 }
 
 pub struct Plan<'a> {
     target: &'a Target,
     ios: &'a [Io],
     pins: HashMap<&'a str, u8>,
-    /// Number of each digital input, digital output and PWM output in its C table.
+    /// Pin B of each encoder.
+    pins_b: HashMap<&'a str, u8>,
+    /// Number of each digital input, digital output, PWM output and encoder in its C table.
     index: HashMap<&'a str, usize>,
     has_can: bool,
+    has_serial: bool,
 }
 
 impl<'a> Plan<'a> {
@@ -55,34 +58,47 @@ impl<'a> Plan<'a> {
             errors.push(format!("dt = {} s: the sample time on the {NAME} must be 100 µs to 1 s", model.dt));
         }
         let (has_can, _) = check_can(model, ios, &mut errors);
-        let (mut pins, mut index) = (HashMap::new(), HashMap::new());
+        let has_serial = check_serial(model, ios, &mut errors);
+        let (mut pins, mut pins_b, mut index) = (HashMap::new(), HashMap::new(), HashMap::new());
         let mut used: HashMap<u8, &str> = HashMap::new();
+        if has_serial {
+            used.extend([(14, "the serial port"), (15, "the serial port")]);
+        }
         let mut channels: HashMap<u8, &str> = HashMap::new();
-        let mut counts = [0usize; 3];
+        let mut counts = [0usize; 4];
         for io in ios {
             let id = io.id.as_str();
             let (pin, kind) = match &io.kind {
                 BlockKind::DigitalIn { pin, .. } => (pin, 0),
                 BlockKind::DigitalOut { pin, .. } => (pin, 1),
                 BlockKind::PwmOut { pin, .. } => (pin, 2),
+                BlockKind::Encoder { pin, .. } => (pin, 3),
                 BlockKind::AnalogIn { .. } => {
                     errors.push(format!("{id}: the {NAME} cannot measure voltages; send them over CAN from another board, for example"));
                     continue;
                 }
                 _ => continue,
             };
-            let n = pin.strip_prefix("GPIO").and_then(|n| n.parse::<u8>().ok()).filter(|n| format!("GPIO{n}") == *pin);
-            let Some(n) = n else {
-                errors.push(format!("{id}: `{pin}` is not a pin name such as GPIO17"));
-                continue;
+            let mut claim = |pin: &str| -> Option<u8> {
+                let n = pin.strip_prefix("GPIO").and_then(|n| n.parse::<u8>().ok()).filter(|n| format!("GPIO{n}") == *pin);
+                let Some(n) = n else {
+                    errors.push(format!("{id}: `{pin}` is not a pin name such as GPIO17"));
+                    return None;
+                };
+                if !PINS.contains(&n) {
+                    errors.push(format!("{id}: pin {pin} is not available on the {NAME}"));
+                    return None;
+                }
+                if let Some(other) = used.insert(n, id) {
+                    errors.push(format!("pin {pin} is used by both {other} and {id}"));
+                }
+                Some(n)
             };
-            if !PINS.contains(&n) {
-                errors.push(format!("{id}: pin {pin} is not available on the {NAME}"));
-                continue;
+            let n = claim(pin);
+            if let BlockKind::Encoder { pin_b, .. } = &io.kind {
+                pins_b.extend(claim(pin_b).map(|b| (id, b)));
             }
-            if let Some(other) = used.insert(n, id) {
-                errors.push(format!("pin {pin} is used by both {other} and {id}"));
-            }
+            let Some(n) = n else { continue };
             if let BlockKind::PwmOut { frequency, .. } = &io.kind {
                 match PWM_PINS.iter().find(|p| p.0 == n) {
                     None => errors.push(format!("{id}: pin {pin} has no PWM; use GPIO12, GPIO13, GPIO18 or GPIO19")),
@@ -100,7 +116,7 @@ impl<'a> Plan<'a> {
             index.insert(id, counts[kind]);
             counts[kind] += 1;
         }
-        if errors.is_empty() { Ok(Plan { target, ios, pins, index, has_can }) } else { Err(errors.join("\n")) }
+        if errors.is_empty() { Ok(Plan { target, ios, pins, pins_b, index, has_can, has_serial }) } else { Err(errors.join("\n")) }
     }
 }
 
@@ -114,9 +130,14 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
         add("src/can.h", head.clone() + CAN_H);
         add("src/can.c", head.clone() + &can_c(plan));
     }
+    if plan.has_serial {
+        let init = "/* Returns 0, or -1 after printing what is wrong. */\nint serial_init(const char *device);";
+        add("src/serial.h", head.clone() + &SERIAL_H.replace("@init@", init));
+        add("src/serial.c", head.clone() + &SERIAL_C.replace("@baud@", &plan.target.serial_baud.to_string()));
+    }
     add("src/user.h", head.clone() + &USER_H.replace("@name@", name));
     add("src/user.c", USER_C.to_string());
-    add("CMakeLists.txt", CMAKE.replace("@name@", name).replace("@can@", if plan.has_can { " src/can.c" } else { "" }));
+    add("CMakeLists.txt", CMAKE.replace("@name@", name).replace("@can@", &(when(plan.has_can, " src/can.c").to_string() + when(plan.has_serial, " src/serial.c"))));
     add("aarch64-linux-gnu.cmake", TOOLCHAIN_CMAKE.to_string());
     let up = if plan.has_can {
         let loopback = if plan.target.can_loopback { " loopback on" } else { "" };
@@ -129,6 +150,10 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
     add("README.md", readme(model, name, plan));
 }
 
+fn when(condition: bool, text: &'static str) -> &'static str {
+    if condition { text } else { "" }
+}
+
 fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
     let IoCode { tables, reads, writes, n_receive } = io_code(
         model,
@@ -139,37 +164,57 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
             write_pin: &|id, on| format!("board_write_pin({}u, {on})", plan.index[id]),
             read_volts: &|_| unreachable!("the plan refuses analog inputs"),
             write_duty: &|id, duty| format!("board_write_duty({}u, {duty})", plan.index[id]),
+            read_counts: &|id| format!("board_read_counts({}u)", plan.index[id]),
         },
     );
-    let can = plan.has_can;
+    let (can, serial) = (plan.has_can, plan.has_serial);
+    let encoders = !plan.pins_b.is_empty();
+    let both = |a: &'static str, b: &'static str| when(can, a).to_string() + when(serial, b);
     MAIN_C
-        .replace("@name@", name)
         .replace("@NAME@", &name.to_uppercase())
         .replace("@period@", &format!("{}L", (model.dt * 1e9).round() as i64))
         .replace("@dt@", &c_num(model.dt))
-        .replace("@can_include@", if can { "#include \"can.h\"\n" } else { "" })
-        .replace("@can_usage@", if can { " [--can INTERFACE]" } else { "" })
-        .replace("@can_var@", if can { "    const char *can = \"can0\";\n" } else { "" })
-        .replace("@can_arg@", if can { "        else if (strcmp(argv[i], \"--can\") == 0 && i + 1 < argc) can = argv[++i];\n" } else { "" })
-        .replace("@can_init@", if can { "    if (can_init(can) != 0) return 1;\n" } else { "" })
+        .replace("@include@", &both("#include \"can.h\"\n", "#include \"serial.h\"\n"))
+        .replace("@usage@", &both(" [--can INTERFACE]", " [--serial DEVICE]"))
+        .replace("@var@", &both("    const char *can = \"can0\";\n", "    const char *serial = \"/dev/serial0\";\n"))
+        .replace(
+            "@arg@",
+            &both(
+                "        else if (strcmp(argv[i], \"--can\") == 0 && i + 1 < argc) can = argv[++i];\n",
+                "        else if (strcmp(argv[i], \"--serial\") == 0 && i + 1 < argc) serial = argv[++i];\n",
+            ),
+        )
+        .replace("@init@", &both("    if (can_init(can) != 0) return 1;\n", "    if (serial_init(serial) != 0) return 1;\n"))
+        .replace(
+            "@lost@",
+            when(encoders, "    if (encoder_lost) printf(\"@name@: lost encoder edges %lu times, so the angles are off\\n\", (unsigned long)encoder_lost);\n"),
+        )
         .replace("@tables@", &tables)
         .replace("@data@", if n_receive > 0 { "    uint8_t data[8];\n" } else { "" })
         .replace("@reads@", &reads)
         .replace("@writes@", &writes)
+        .replace("@name@", name)
+}
+
+fn bias(pull: Pull) -> &'static str {
+    match pull {
+        Pull::None => "GPIO_V2_LINE_FLAG_BIAS_DISABLED",
+        Pull::Up => "GPIO_V2_LINE_FLAG_BIAS_PULL_UP",
+        Pull::Down => "GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN",
+    }
 }
 
 fn board_c(plan: &Plan) -> String {
-    let (mut ins, mut outs, mut pwms) = (String::new(), String::new(), String::new());
+    let (mut ins, mut outs, mut pwms, mut encoders) = (String::new(), String::new(), String::new(), String::new());
     for io in plan.ios {
         let id = &io.id;
         match &io.kind {
             BlockKind::DigitalIn { pull, .. } => {
-                let bias = match pull {
-                    Pull::None => "GPIO_V2_LINE_FLAG_BIAS_DISABLED",
-                    Pull::Up => "GPIO_V2_LINE_FLAG_BIAS_PULL_UP",
-                    Pull::Down => "GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN",
-                };
-                let _ = writeln!(ins, "    {{ {}u, {bias}, -1 }},  /* {id} */", plan.pins[id.as_str()]);
+                let _ = writeln!(ins, "    {{ {}u, {}, -1 }},  /* {id} */", plan.pins[id.as_str()], bias(*pull));
+            }
+            BlockKind::Encoder { pull, .. } => {
+                let (a, b) = (plan.pins[id.as_str()], plan.pins_b[id.as_str()]);
+                let _ = writeln!(encoders, "    {{ {a}u, {b}u, {}, -1, 0, 0, 0u }},  /* {id} */", bias(*pull));
             }
             BlockKind::DigitalOut { invert, safe, .. } => {
                 let _ = writeln!(outs, "    {{ {}u, {}, -1 }},  /* {id} */", plan.pins[id.as_str()], ((*safe != 0.0) != *invert) as u8);
@@ -183,9 +228,16 @@ fn board_c(plan: &Plan) -> String {
         }
     }
     let mut s = String::from(BOARD_C_HEAD);
-    let (gpio, pwm) = (!ins.is_empty() || !outs.is_empty(), !pwms.is_empty());
+    let single = !ins.is_empty() || !outs.is_empty();
+    let (gpio, pwm) = (single || !encoders.is_empty(), !pwms.is_empty());
     if gpio {
+        s.push_str(BOARD_C_CHIP);
+    }
+    if single {
         s.push_str(BOARD_C_GPIO);
+    }
+    if !encoders.is_empty() {
+        s.push_str(&BOARD_C_ENCODER.replace("@table@", &encoders));
     }
     if !ins.is_empty() {
         s.push_str(&BOARD_C_IN.replace("@table@", &ins));
@@ -196,10 +248,10 @@ fn board_c(plan: &Plan) -> String {
     if pwm {
         s.push_str(&BOARD_C_PWM.replace("@table@", &pwms));
     }
-    let when = |c: bool, t: &'static str| if c { t } else { "" };
     s + &BOARD_C_INIT
         .replace("@chip@", when(gpio, "    if (open_chip() != 0) return -1;\n"))
         .replace("@in@", when(!ins.is_empty(), "    if (inputs_init() != 0) return -1;\n"))
+        .replace("@encoders@", when(!encoders.is_empty(), "    if (encoders_init() != 0) return -1;\n"))
         .replace("@out@", when(!outs.is_empty(), "    if (outputs_init() != 0) return -1;\n"))
         .replace("@pwm@", when(pwm, "    if (pwm_init() != 0) return -1;\n"))
         .replace("@close@", when(gpio, "    close(chip);\n"))
@@ -241,6 +293,7 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
     );
     let mut pwm: Vec<(u8, u8, u8)> = Vec::new();
     for io in plan.ios {
+        let both;
         let (pin, what) = match &io.kind {
             BlockKind::DigitalIn { pin, .. } => (pin.as_str(), "digital input, 3.3 V at most".to_string()),
             BlockKind::DigitalOut { pin, .. } => (pin.as_str(), "digital output".into()),
@@ -248,13 +301,19 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
                 pwm.extend(PWM_PINS.iter().find(|p| p.0 == plan.pins[io.id.as_str()]));
                 (pin.as_str(), format!("PWM, {frequency} Hz"))
             }
+            BlockKind::Encoder { pin, pin_b, counts, .. } => {
+                both = format!("{pin}, {pin_b}");
+                (both.as_str(), format!("encoder, {counts} counts per turn, 3.3 V at most"))
+            }
+            BlockKind::SerialReceive { signals, .. } => ("serial", format!("receives {}", line_of(signals))),
+            BlockKind::SerialTransmit { signals, .. } => ("serial", format!("sends {}", line_of(signals))),
             BlockKind::CanReceive { message, .. } => ("CAN", format!("receives message 0x{message:X}")),
             BlockKind::CanTransmit { message, .. } => ("CAN", format!("sends message 0x{message:X}")),
             _ => continue,
         };
         let _ = writeln!(s, "| {} | {pin} | {what} |", io.id);
     }
-    if !pwm.is_empty() || plan.has_can {
+    if !pwm.is_empty() || plan.has_can || plan.has_serial {
         s.push_str("\n## Once: set up the Pi\n");
     }
     pwm.sort_by_key(|p| p.1);
@@ -276,6 +335,17 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
             plan.target.can_bitrate
         );
     }
+    if plan.has_serial {
+        let _ = writeln!(
+            s,
+            "\nSerial port: it runs at {} bit/s with RX on GPIO15 and TX on GPIO14 (3.3 V). In `sudo raspi-config`, under\nInterface Options, Serial Port: switch the login shell off and the port hardware on, then restart. For a USB\nadapter instead, start the program with `--serial /dev/ttyUSB0`.\n{}",
+            plan.target.serial_baud,
+            super::SERIAL_README
+        );
+    }
+    if !plan.pins_b.is_empty() {
+        s.push_str("\nEncoders are counted by Linux, up to 1024 edges per step. The program counts how often edges got lost, and\nprints it when it stops; use an STM32 board for fast encoders.\n");
+    }
     s + &README.replace("@name@", name)
 }
 
@@ -283,7 +353,7 @@ const MAIN_C: &str = r#"#define _GNU_SOURCE
 #include "@name@.h"
 #include "board.h"
 #include "user.h"
-@can_include@#include <errno.h>
+@include@#include <errno.h>
 #include <math.h>
 #include <sched.h>
 #include <signal.h>
@@ -342,16 +412,16 @@ int main(int argc, char **argv)
     struct timespec next, now;
     unsigned k;
     int i, safe_only = 0;
-@can_var@    for (i = 1; i < argc; ++i) {
+@var@    for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--safe") == 0) safe_only = 1;
-@can_arg@        else {
-            fprintf(stderr, "usage: %s [--safe]@can_usage@\n", argv[0]);
+@arg@        else {
+            fprintf(stderr, "usage: %s [--safe]@usage@\n", argv[0]);
             return 2;
         }
     }
     if (board_init() != 0) return 1;  /* the outputs have their safe values from here */
     if (safe_only) return 0;
-@can_init@    signal(SIGINT, on_stop);
+@init@    signal(SIGINT, on_stop);
     signal(SIGTERM, on_stop);
     for (k = 0; k < sizeof faults / sizeof faults[0]; ++k) signal(faults[k], on_fault);
     @name@_init();
@@ -382,7 +452,7 @@ int main(int argc, char **argv)
     }
     board_safe_outputs();
     printf("@name@: %lu steps, %lu too long\n", (unsigned long)steps, (unsigned long)overruns);
-    return 0;
+@lost@    return 0;
 }
 "#;
 
@@ -401,7 +471,10 @@ void board_watchdog(void);
 int board_read_pin(unsigned k);
 void board_write_pin(unsigned k, int high);
 void board_write_duty(unsigned k, double duty);
+/* Counts of encoder k since the last call. */
+int32_t board_read_counts(unsigned k);
 
+extern volatile uint32_t encoder_lost;  /* times that edges came too fast to count */
 extern volatile uint32_t steps;     /* steps done */
 extern volatile uint32_t overruns;  /* steps that took longer than the sample time */
 
@@ -424,7 +497,7 @@ const BOARD_C_HEAD: &str = r#"#define _GNU_SOURCE
 #include <unistd.h>
 "#;
 
-const BOARD_C_GPIO: &str = r#"
+const BOARD_C_CHIP: &str = r#"
 static int chip = -1;
 
 /* The GPIO chip of the 40-pin header; its number differs between kernels. */
@@ -444,7 +517,9 @@ static int open_chip(void)
     fprintf(stderr, "no GPIO pins found: is this a Raspberry Pi 4, and may this user open /dev/gpiochip0?\n");
     return -1;
 }
+"#;
 
+const BOARD_C_GPIO: &str = r#"
 static int request_line(unsigned pin, uint64_t flags, int value)
 {
     struct gpio_v2_line_request r;
@@ -464,6 +539,75 @@ static int request_line(unsigned pin, uint64_t flags, int value)
         return -1;
     }
     return r.fd;
+}
+"#;
+
+const BOARD_C_ENCODER: &str = r#"
+volatile uint32_t encoder_lost;
+
+static struct {
+    unsigned a, b;  /* pins */
+    uint64_t bias;
+    int fd;
+    int level_a, level_b;
+    uint32_t seen;  /* number of the last edge */
+} encoders[] = {
+@table@};
+
+/* Linux keeps the last 1024 edges of each encoder. */
+static int encoders_init(void)
+{
+    unsigned k;
+    for (k = 0; k < sizeof encoders / sizeof encoders[0]; ++k) {
+        struct gpio_v2_line_request r;
+        struct gpio_v2_line_values v;
+        memset(&r, 0, sizeof r);
+        r.offsets[0] = encoders[k].a;
+        r.offsets[1] = encoders[k].b;
+        r.num_lines = 2;
+        r.event_buffer_size = 1024;
+        strcpy(r.consumer, "numera");
+        r.config.flags = GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_EDGE_RISING | GPIO_V2_LINE_FLAG_EDGE_FALLING | encoders[k].bias;
+        v.mask = 3;
+        v.bits = 0;
+        if (ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &r) != 0 || fcntl(r.fd, F_SETFL, O_NONBLOCK) != 0
+            || ioctl(r.fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &v) != 0) {
+            fprintf(stderr, "encoder on GPIO%u and GPIO%u: %s\n", encoders[k].a, encoders[k].b, strerror(errno));
+            return -1;
+        }
+        encoders[k].fd = r.fd;
+        encoders[k].level_a = (int)(v.bits & 1u);
+        encoders[k].level_b = (int)(v.bits >> 1 & 1u);
+    }
+    return 0;
+}
+
+int32_t board_read_counts(unsigned k)
+{
+    struct gpio_v2_line_event e[64];
+    int32_t moved = 0;
+    ssize_t n;
+    do {
+        size_t i;
+        n = read(encoders[k].fd, e, sizeof e);
+        for (i = 0; n > 0 && i < (size_t)n / sizeof e[0]; ++i) {
+            const int level = e[i].id == GPIO_V2_LINE_EVENT_RISING_EDGE;
+            if (e[i].seqno != ++encoders[k].seen) {
+                ++encoder_lost;
+                encoders[k].seen = e[i].seqno;
+            }
+            if (e[i].offset == encoders[k].a) {
+                if (level == encoders[k].level_a) continue;
+                encoders[k].level_a = level;
+                moved += level != encoders[k].level_b ? 1 : -1;
+            } else {
+                if (level == encoders[k].level_b) continue;
+                encoders[k].level_b = level;
+                moved += level == encoders[k].level_a ? 1 : -1;
+            }
+        }
+    } while (n == (ssize_t)sizeof e);
+    return moved;
 }
 "#;
 
@@ -619,7 +763,7 @@ void board_safe_outputs(void)
 
 int board_init(void)
 {
-@chip@@out@@pwm@@in@@close@    return 0;
+@chip@@out@@pwm@@in@@encoders@@close@    return 0;
 }
 
 void board_watchdog(void)
@@ -746,6 +890,70 @@ void can_send(uint32_t k, const uint8_t *data)
     f.can_dlc = (uint8_t)TX[k].bytes;
     memcpy(f.data, data, 8);
     if (write(fd, &f, sizeof f) != (ssize_t)sizeof f) ++can_lost;
+}
+"#;
+
+const SERIAL_C: &str = r#"#define _GNU_SOURCE
+#include "serial.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <termios.h>
+#include <unistd.h>
+
+static int fd = -1;
+volatile uint32_t serial_lost;
+
+/* @baud@ bit/s, 8 data bits, no parity, 1 stop bit. */
+int serial_init(const char *device)
+{
+    struct termios t;
+    fd = open(device, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0 && tcgetattr(fd, &t) == 0) {
+        cfmakeraw(&t);
+        t.c_cflag |= CLOCAL | CREAD;
+        if (cfsetispeed(&t, B@baud@) == 0 && cfsetospeed(&t, B@baud@) == 0 && tcsetattr(fd, TCSANOW, &t) == 0) return 0;
+    }
+    fprintf(stderr, "serial port %s: %s (see README.md)\n", device, strerror(errno));
+    return -1;
+}
+
+int serial_read(void)
+{
+    static unsigned char buffer[256];
+    static ssize_t have, next;
+    if (next >= have) {
+        next = 0;
+        have = read(fd, buffer, sizeof buffer);
+        if (have <= 0) {
+            have = 0;
+            return -1;
+        }
+    }
+    return buffer[next++];
+}
+
+void serial_write(const char *text, unsigned n)
+{
+    static char rest[512];  /* what Linux did not take yet */
+    static size_t waiting;
+    ssize_t sent;
+    if (waiting > 0) {
+        sent = write(fd, rest, waiting);
+        if (sent > 0) {
+            waiting -= (size_t)sent;
+            memmove(rest, rest + sent, waiting);
+        }
+    }
+    if (waiting > 0 || n > sizeof rest) {
+        ++serial_lost;
+        return;
+    }
+    sent = write(fd, text, n);
+    if (sent < 0) sent = 0;
+    waiting = n - (size_t)sent;
+    memcpy(rest, text + sent, waiting);
 }
 "#;
 
