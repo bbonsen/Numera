@@ -565,7 +565,7 @@ pub fn overload(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -
                 [n, v] => format!("{} = {}", n.as_str()?, latex(&to_sym(v)?)),
                 _ => return Err(Error::msg("use show(f) or show('name', f)")),
             };
-            it.figures.push(crate::plot::Figure { math: Some(src), ..Default::default() });
+            it.push_formula(src);
             Ok(vec![])
         })(),
         "det" => (|| one(scalar_val(sym_arg(a, 0)?.det().map_err(err)?)))(),

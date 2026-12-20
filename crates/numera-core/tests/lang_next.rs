@@ -261,7 +261,8 @@ fn function_files_on_the_search_path() {
     assert_eq!(it.eval("x = fact(3)").unwrap(), "x = -1\n");
     // without the folder on the path the builtin comes back
     it.eval(&format!("rmpath(\"{d}\")")).unwrap();
-    assert!(it.eval("y = area(2)").is_err(), "the built-in area plot returns no value");
+    it.eval("y = area(2)").unwrap();
+    assert_eq!(it.take_figures().len(), 1, "the built-in area plots");
     let e = it.eval("addpath(\"/no/such/folder/here\")").unwrap_err();
     assert!(e.message.contains("not a folder"));
     let _ = std::fs::remove_dir_all(&dir);

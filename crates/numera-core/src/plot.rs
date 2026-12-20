@@ -79,6 +79,8 @@ impl LegendLoc {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Figure {
+    /// The number the interpreter gave it (1, 2, …); 0 for panels and other loose figures.
+    pub number: usize,
     pub title: Option<String>,
     pub xlabel: Option<String>,
     pub ylabel: Option<String>,

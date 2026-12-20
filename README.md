@@ -68,12 +68,14 @@ The app has:
   `Shift+Enter` runs a cell and moves on; double-click text to edit it; hover a cell to move,
   delete, or switch it between code and text.
 - **Console** — a command line under the notebook that shares the same variables.
+  Plots open in their own windows, or in the notebook and console if you prefer (Settings).
+  The editor and the console can each be hidden from the **View** menu or the Settings tab.
 - **Sidebar** — **Variables**, **Files** (the current folder) and **Settings** (light, dark or
   system theme, text and code size, start folder, export options; remembered between launches).
-- **Help** (`F1`, the **?** button, or `doc name` in the console) — guides with runnable examples
+- **Help** (`F1`, the **?** button, the desktop app's **Help** menu, or `doc name` in the console) — guides with runnable examples
   and a searchable reference of every function, grouped by topic.
 - **Toolbar** — new notebook or script, open, save, export (PDF, ODT or HTML), new block diagram,
-  run all and restart. Relative paths in a notebook resolve from its folder.
+  run all and restart. The desktop app has these in the **File** menu too, with recent files. Relative paths in a notebook resolve from its folder.
 
 No desktop install? `numera web` serves the same interface to your browser on
 `127.0.0.1` (with a one-time token in the printed URL).

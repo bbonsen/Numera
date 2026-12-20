@@ -44,6 +44,14 @@ body {
   font: var(--ui-size)/1.45 var(--sans);
   overflow: hidden;
 }
+/* The editor and the console can each be hidden (View menu, Settings). The four rows stay,
+   because the model editor covers them by line number. */
+[data-console="off"] body { grid-template-rows: auto 1fr 0 0; }
+[data-editor="off"][data-console="on"] body { grid-template-rows: auto 0 0 1fr; }
+[data-editor="off"] .notebook, [data-console="off"] .console,
+[data-editor="off"] .splitter, [data-console="off"] .splitter { display: none; }
+.no-panes { display: none; grid-area: main; place-self: center; text-align: center; color: var(--muted); }
+[data-editor="off"][data-console="off"] .no-panes { display: block; }
 button {
   font: inherit; color: inherit; background: var(--panel);
   border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer;
@@ -85,6 +93,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 }
 .tabs { display: flex; border-bottom: 1px solid var(--line); }
 .tab { flex: 1; border: none; border-radius: 0; background: none; padding: 9px 0; color: var(--muted); border-bottom: 2px solid transparent; }
+.tab .icon { display: inline-block; width: 15px; height: 15px; margin-right: 5px; vertical-align: -2.5px; }
 .tab.active { color: var(--text); border-bottom-color: var(--accent); }
 .panel { flex: 1; overflow: auto; padding: 8px 10px; min-height: 0; display: flex; flex-direction: column; }
 .hidden { display: none !important; }
@@ -172,6 +181,14 @@ ul.files li.empty { color: var(--muted); padding: 8px 6px; }
 .outputs figure { margin: 6px 0; }
 .outputs svg { max-width: 100%; height: auto; display: block; border-radius: 6px; border: 1px solid var(--line); }
 
+/* a plot that opened in its own window: the link in its place, and the window itself */
+.figure-link { display: block; margin: 6px 0; color: var(--accent); font: 13px/1.4 var(--sans); text-align: left; }
+body.figure-window { display: block; padding: 12px; }
+.figure-window #figure, .figure-window .nm-figure-svg { width: 100%; height: 100%; max-width: none; }
+.figure-window #figure svg { width: 100%; height: 100%; max-width: none; display: block; }
+.figure-window .figure-error { color: var(--muted); display: grid; place-items: center; }
+[data-theme="dark"] .figure-window #figure svg { filter: invert(0.92) hue-rotate(180deg); }
+
 /* interactive figures (figures.js) */
 .nm-figure { position: relative; width: fit-content; max-width: 100%; }
 .nm-figure-svg svg { max-width: 100%; height: auto; display: block; }
@@ -212,7 +229,7 @@ ul.files li.empty { color: var(--muted); padding: 8px 6px; }
 /* ---------- console ---------- */
 .splitter { grid-area: split; cursor: row-resize; background: var(--line); }
 .splitter:hover { background: var(--accent); }
-.console { grid-area: console; display: flex; flex-direction: column; background: var(--panel); min-height: 0; }
+.console { cursor: text; grid-area: console; display: flex; flex-direction: column; background: var(--panel); min-height: 0; }
 .console-head { display: flex; justify-content: space-between; align-items: center; padding: 4px 12px; color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .5px; }
 .console-log { flex: 1; overflow-y: auto; padding: 0 12px; font: calc(var(--code-size) - 0.5px)/1.5 var(--mono); }
 .console-log .in { color: var(--muted); white-space: pre-wrap; }
@@ -233,9 +250,30 @@ ul.files li.empty { color: var(--muted); padding: 8px 6px; }
   background: #1d2330; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 13px;
   box-shadow: 0 6px 24px rgba(0,0,0,.2); z-index: 10;
 }
+[data-console="off"] .toast, [data-editor="off"] .toast { bottom: 64px; }
 .toast.error { background: var(--error); }
 
-/* code-only scripts: no text cells */
+/* code-only scripts: no text cells, and one continuous page of text that looks like the
+   console; the prompt in front of each section runs it */
+.script-mode .notebook { background: var(--panel); padding: 8px 0 60px; cursor: text; }
+.script-mode .cell { max-width: none; margin: 0; padding: 0 12px; grid-template-columns: calc(2ch + 6px) 1fr; border: none; border-radius: 0; font: calc(var(--code-size) - 0.5px)/1.5 var(--mono); }
+.script-mode .cell.selected.code { background: none; box-shadow: none; }
+.script-mode .gutter { display: block; padding: 0; }
+.script-mode .gutter .count { display: none; }
+.script-mode .gutter .run { width: auto; height: auto; border: none; border-radius: 0; background: none; color: var(--accent); font: inherit; font-size: 0; }
+.script-mode .gutter .run::before { content: ">>"; font-size: calc(var(--code-size) - 0.5px); }
+.script-mode .gutter .run:hover::before { content: "▶"; }
+.script-mode .cell.running .gutter .run { background: none; color: #f59f00; }
+.script-mode .editor .highlight, .script-mode .editor .source { padding: 0; border: none; border-radius: 0; outline: none; background: none; font: inherit; }
+.script-mode .editor .highlight { min-height: 1.5em; }
+.script-mode .outputs { margin: 0 0 0 calc(-2ch - 6px); } /* under the prompt */
+.script-mode .outputs pre { margin: 0 0 4px; padding: 0; border: none; font: inherit; }
+.script-mode .outputs pre.error { background: none; }
+.script-mode .outputs svg { max-width: min(520px, 100%); }
+.script-mode .cell-tools { top: 0; right: 12px; z-index: 1; }
+.script-mode .cell.selected:not(:hover) .cell-tools { display: none; }
+.script-mode .inserter { max-width: none; height: 8px; z-index: 1; }
+.script-mode .inserter.last { height: 20px; margin-top: 10px; }
 .script-mode .cell-tools [data-act="toggle"] { display: none; }
 
 /* ---------- icons ---------- */
@@ -270,3 +308,5 @@ button.icon-btn.primary:hover { background: var(--accent); color: #fff; filter: 
 .settings .seg input:checked + span { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.12); font-weight: 600; }
 .settings .seg input:focus-visible + span { outline: 2px solid var(--accent); }
 .settings-foot { border-top: 1px solid var(--line); padding-top: 12px; }
+.settings .row.stacked { display: block; }
+.settings .row.stacked select { display: block; width: 100%; max-width: none; margin-top: 4px; }

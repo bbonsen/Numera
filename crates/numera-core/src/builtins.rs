@@ -595,7 +595,7 @@ pub fn register_all(it: &mut Interpreter) {
                 1 => as_tex(&a[0])?,
                 _ => format!("{} = {}", a[0].as_str()?, as_tex(&a[1])?),
             };
-            it.figures.push(crate::plot::Figure { math: Some(src), ..Default::default() });
+            it.push_formula(src);
             Ok(vec![])
         },
     );

@@ -3,7 +3,7 @@
 // `setWindowTitle` from app.js, and the kernel commands open_model, save_model,
 // check_model, simulate_model_start/_poll/_stop (live plots) and codegen_model.
 //
-// Public API: window.NumeraModelEditor.open(path), .create(), .close(), .isOpen().
+// Public API: window.NumeraModelEditor.open(path), .create(), .save(saveAs), .close(), .isOpen().
 "use strict";
 
 (function () {
@@ -847,8 +847,7 @@
     const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "");
     const modKey = navigator.platform.toUpperCase().includes("MAC") ? e.metaKey : e.ctrlKey;
     const k = e.key.toLowerCase();
-    if (modKey && k === "s") { e.preventDefault(); e.stopImmediatePropagation(); save(e.shiftKey); return; }
-    if (modKey && k === "n") { e.preventDefault(); e.stopImmediatePropagation(); return; }
+    // new, open and save: see fileCommand in app.js
     if (typing) return;
     if (modKey && k === "z") { e.preventDefault(); e.stopImmediatePropagation(); e.shiftKey ? restore(st.redo, st.undo) : restore(st.undo, st.redo); }
     else if (modKey && k === "y") { e.preventDefault(); e.stopImmediatePropagation(); restore(st.redo, st.undo); }
@@ -886,6 +885,7 @@
       const r = await call("save_model", { path, model: st.model });
       st.path = r.path;
       setDirty(false);
+      addRecent(r.path);
       toast(`Saved ${fileName()}`);
     } catch (e) {
       toast(String(e), true);
@@ -1046,7 +1046,9 @@
     try {
       const r = await call("open_model", { path });
       show(r.model, r.path);
+      addRecent(r.path);
     } catch (e) {
+      removeRecent(path); // moved or deleted
       toast(String(e), true);
     }
   }
@@ -1089,7 +1091,7 @@
 
   const isOpen = () => !!st.root && !st.root.classList.contains("hidden");
 
-  window.NumeraModelEditor = { open, create, close, isOpen, isModelPath: (p) => /\.nmodel\.json$/i.test(p || "") };
+  window.NumeraModelEditor = { open, create, save, close, isOpen, isModelPath: (p) => /\.nmodel\.json$/i.test(p || "") };
 
   // "New model" button next to the notebook actions
   document.addEventListener("DOMContentLoaded", () => {

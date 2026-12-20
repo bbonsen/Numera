@@ -258,3 +258,52 @@ fn control_plots_respect_hold_and_subplot() {
     let figs = run("G = tf(1, [1 1]); plot(1:3); hold on; bode(G)");
     assert_eq!(figs.len(), 2);
 }
+
+#[test]
+fn later_code_changes_the_shown_figure() {
+    let mut it = Interpreter::new();
+    let mut run = |src: &str| {
+        let (out, err) = it.run(src);
+        (out, err.map(|e| e.to_string()), it.take_figures())
+    };
+    assert!(run("ylabel(\"hi\")").1.unwrap().contains("no figure to change yet"));
+    let (out, err, figs) = run("x = 0:3;\na = plot(x, sin(x), \"r-\", x, cos(x), \"b.\")");
+    assert_eq!((err, figs[0].number), (None, 1));
+    assert!(out.contains("a = 1"), "{out}");
+    // the same figure comes back, changed
+    let figs = run("ylabel(\"hi\");").2;
+    assert_eq!((figs.len(), figs[0].number, figs[0].ylabel.as_deref(), figs[0].series.len()), (1, 1, Some("hi"), 2));
+    // formulas and plain code in between do not get in the way
+    run("show(\"x^2\"); y = 2;");
+    assert_eq!(run("title(\"T\")").2[0].ylabel.as_deref(), Some("hi"));
+    // go back to an older figure
+    assert_eq!(run("b = bar(x);").2[0].number, 3);
+    assert_eq!(run("xlabel(\"new\")").2[0].number, 3);
+    assert_eq!(run("figure(a); xlabel(\"old\")").2[0].number, 1);
+    assert!(run("gcf").0.contains("1"));
+    assert!(run("figure(99)").1.unwrap().contains("there is no figure 99"));
+    // figure() ends it
+    run("figure()");
+    assert!(run("title(\"T\")").1.is_some());
+    // only plots give a number
+    assert!(run("q = hold(\"off\")").1.unwrap().contains("produced no value"));
+}
+
+#[test]
+fn hold_and_subplot_go_on_at_a_prompt() {
+    let lines = |interactive: bool, src: &[&str]| -> Vec<(usize, usize)> {
+        let mut it = Interpreter::new();
+        it.interactive = interactive;
+        let mut out = Vec::new();
+        for s in src {
+            it.eval(s).unwrap();
+            out.extend(it.take_figures().iter().map(|f| (f.number, f.series.len() + f.panels.iter().filter(|p| !p.series.is_empty()).count())));
+        }
+        out
+    };
+    let hold = ["plot(1:3)", "hold on", "plot(2:4)", "hold off", "plot(1:2)"];
+    assert_eq!(lines(true, &hold), [(1, 1), (1, 2), (2, 1)]);
+    assert_eq!(lines(false, &hold), [(1, 1), (2, 1), (3, 1)]);
+    let sub = ["subplot(1, 2, 1)", "plot(1:3)", "subplot(1, 2, 2)", "plot(2:4)", "title(\"right\")", "subplot(2, 1, 1)", "plot(1:2)"];
+    assert_eq!(lines(true, &sub), [(1, 1), (1, 2), (1, 2), (2, 1)]);
+}

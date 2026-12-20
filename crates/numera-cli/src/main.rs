@@ -35,11 +35,11 @@ fn new_interp() -> Interpreter {
     it
 }
 
-fn save_figures(it: &mut Interpreter, counter: &mut usize) -> Vec<PathBuf> {
+/// Write the new and changed figures as `figure<n>.svg`.
+fn save_figures(it: &mut Interpreter) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for fig in it.take_figures() {
-        *counter += 1;
-        let p = PathBuf::from(format!("figure{counter}.svg"));
+        let p = PathBuf::from(format!("figure{}.svg", fig.number));
         match std::fs::write(&p, fig.to_svg()) {
             Ok(_) => paths.push(p),
             Err(e) => eprintln!("could not save figure: {e}"),
@@ -114,8 +114,7 @@ fn run_code(src: &str) -> Result<(), String> {
     let mut it = new_interp();
     let (out, err) = it.run(src);
     print!("{out}");
-    let mut n = 0;
-    for p in save_figures(&mut it, &mut n) {
+    for p in save_figures(&mut it) {
         println!("[figure saved to {}]", p.display());
     }
     match err {
@@ -129,7 +128,7 @@ fn repl() -> Result<(), String> {
     let mut rl = rustyline::DefaultEditor::new().map_err(|e| e.to_string())?;
     println!("Numera {} — type help() for functions, exit to quit.", env!("CARGO_PKG_VERSION"));
     let mut it = new_interp();
-    let mut figs = 0;
+    it.interactive = true;
     let mut buf = String::new();
     loop {
         let prompt = if buf.is_empty() { ">> " } else { ".. " };
@@ -153,7 +152,7 @@ fn repl() -> Result<(), String> {
                 if let Some(e) = err {
                     eprintln!("{e}");
                 }
-                for p in save_figures(&mut it, &mut figs) {
+                for p in save_figures(&mut it) {
                     println!("[figure saved to {}]", p.display());
                 }
             }

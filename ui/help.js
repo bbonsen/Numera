@@ -1,6 +1,6 @@
 // Numera help window: guides plus a searchable function reference.
 //
-// Open with F1, the toolbar's help button, or `doc` / `doc name` in the console.
+// Open with F1, the toolbar's help button, the app's Help menu, or `doc` / `doc name` in the console.
 // The function reference comes from the kernel (`functions` command: name + help text), so
 // every built-in is listed; the groups below only decide where each one is shown. A function
 // that is in no group appears under "Other", so new built-ins are never missing.
@@ -44,6 +44,9 @@ math and code, plots, symbolic math, control design and a block-diagram simulato
   <li><b>Variables</b> (left): everything in the workspace; click a row to print it.</li>
   <li><b>Files</b> (left): the current folder. Relative paths in your code start here.</li>
 </ul>
+<p>Plots open in their own windows; running a cell again updates its window. To show plots inline, in the
+notebook or console, change <b>Settings</b> &rsaquo; Show plots.</p>
+<p>The notebook and the console can each be hidden: use the <b>View</b> menu of the desktop app, or <b>Settings</b> &rsaquo; Window.</p>
 <h3>Try it</h3>
 <pre class="ex">x = linspace(0, 2*pi, 200);
 plot(x, sin(x), "title", "A first plot")</pre>
@@ -142,7 +145,9 @@ roots([1 2 5])</pre>`,
 The <b>Run all</b> button runs every cell from the top; <b>Restart</b> clears the workspace.</p>
 <h3>Scripts</h3>
 <p>Plain scripts (<code>.nm</code>, <code>.m</code>) open in script mode: one code file, where lines starting
-with <code>%%</code> split it into sections you can run one at a time.</p>
+with <code>%%</code> split it into sections you can run one at a time. It looks like the console, but
+<kbd>Enter</kbd> starts a new line: run a section with <kbd>Shift</kbd>+<kbd>Enter</kbd> or a click on its
+<code>&gt;&gt;</code>.</p>
 <h3>From the command line</h3>
 <pre>numera notebook run paper.nmd                 # writes paper.out.md with results
 numera notebook export paper.nmd -o paper.pdf # or .odt
@@ -162,6 +167,9 @@ Line specs combine a colour (<code>r g b c m y k</code>), a line (<code>- -- : -
 subplot(1, 2, 1); plot(x, sin(x)); title("line")
 subplot(1, 2, 2); stem(0:10, 0.8.^(0:10)); title("stem")</pre>
 <p><code>hold on</code> adds the next plot to the current one; <code>hold off</code> starts fresh.</p>
+<p><code>title</code>, <code>ylabel</code>, <code>legend</code> and the like change the last plot, also from a later
+cell or console line. <code>f = plot(x, y)</code> gives the figure's number: <code>figure(f)</code> goes back to it, and
+<code>saveas(f, "plot.png")</code> saves it.</p>
 <h3>Math in labels</h3>
 <p>Text between <code>$…$</code> is typeset as LaTeX: <code>title("$y = e^{-t/\\tau}$")</code>.</p>
 <h3>Plot types</h3>

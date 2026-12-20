@@ -395,9 +395,15 @@ impl Kernel {
         match cmd {
             "eval" => {
                 let code = str_arg(args, "code")?;
+                self.interp.interactive = args.get("console").and_then(Json::as_bool).unwrap_or(false);
                 let (output, err) = self.interp.run(code);
                 let figs = self.interp.take_figures();
                 let figures: Vec<String> = figs.iter().map(|f| f.to_svg()).collect();
+                // typeset formulas stay in the text; plots may open in their own window
+                let info: Vec<Json> = figs
+                    .iter()
+                    .map(|f| json!({ "plot": f.math.is_none(), "number": f.number, "title": f.title.as_deref().unwrap_or("") }))
+                    .collect();
                 let mut ids = Vec::new();
                 for f in figs {
                     let id = self.next_figure;
@@ -413,8 +419,15 @@ impl Kernel {
                     "error": err.map(|e| json!({ "message": e.to_string(), "line": e.line })),
                     "figures": figures,
                     "figure_ids": ids,
+                    "figure_info": info,
                     "variables": self.variables(),
                 }))
+            }
+            "figure_svg" => {
+                // a figure as currently zoomed, for its own window
+                let id = args.get("id").and_then(Json::as_u64).ok_or("missing the figure id")?;
+                let (_, _, cur) = self.figures.iter().find(|f| f.0 == id).ok_or("this figure is no longer available; run the code again")?;
+                Ok(json!({ "svg": cur.to_svg() }))
             }
             "figure_view" => {
                 // zoom/pan: new limits for one panel (null restores the drawn ones)
@@ -567,6 +580,13 @@ mod tests {
         let r = k.handle("eval", &json!({ "code": "x = 0:0.5:10; plot(x, x.^2, \"legend\", \"sq\"); s = tf(\"s\"); bode(1/(s+1))" })).unwrap();
         let ids: Vec<u64> = r["figure_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
         assert_eq!(ids.len(), 2);
+        assert_eq!(r["figure_info"][0]["plot"], true);
+        let m = k.handle("eval", &json!({ "code": "show(\"x^2\"); plot(1:3, \"title\", \"T\")" })).unwrap();
+        assert_eq!((&m["figure_info"][0]["plot"], &m["figure_info"][1]["plot"]), (&json!(false), &json!(true)));
+        assert_eq!(m["figure_info"][1]["title"], "T");
+        let one = k.handle("figure_svg", &json!({ "id": ids[0] })).unwrap();
+        assert_eq!(one["svg"], r["figures"][0]);
+        assert!(k.handle("figure_svg", &json!({ "id": 999 })).is_err());
         // zoom the line plot
         let v = k.handle("figure_view", &json!({ "id": ids[0], "path": "", "xlim": [2, 4], "ylim": [0, 20] })).unwrap();
         assert!(v["svg"].as_str().unwrap().contains("data-axes=\"2 4 0 20 0 0 0\""));
@@ -580,6 +600,21 @@ mod tests {
         assert_eq!(v["svg"].as_str().unwrap().matches("data-axes=\"-1 0 ").count(), 0);
         assert!(k.handle("figure_view", &json!({ "id": 999, "path": "" })).unwrap_err().contains("run the cell again"));
         assert!(k.handle("figure_view", &json!({ "id": ids[0], "xlim": [3, 1] })).is_err());
+    }
+
+    #[test]
+    fn console_lines_change_the_shown_figure() {
+        let mut k = Kernel::new();
+        let mut line = |code: &str, console: bool| k.handle("eval", &json!({ "code": code, "console": console })).unwrap();
+        let first = line("plot(1:3)", true);
+        let r = line("ylabel(\"hi\");", true);
+        assert!(r["error"].is_null() && r["figures"][0].as_str().unwrap().contains(">hi<"));
+        assert_eq!(r["figure_info"][0]["number"], first["figure_info"][0]["number"]);
+        assert_ne!(r["figure_ids"][0], first["figure_ids"][0]);
+        // a cell keeps to itself, also while hold is on
+        line("hold on", true);
+        assert_eq!(line("plot(3:5)", true)["figure_info"][0]["number"], 1);
+        assert_eq!(line("plot(3:5)", false)["figure_info"][0]["number"], 2);
     }
 
     #[test]

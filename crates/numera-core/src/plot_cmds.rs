@@ -16,6 +16,9 @@ use crate::plot::{
 use crate::plot::export::{self, ImageFormat};
 use crate::value::Value;
 
+/// How many shown figures can still be changed or saved by later code.
+const KEEP_SHOWN: usize = 20;
+
 #[derive(Debug, Default)]
 pub struct PlotState {
     pub hold: bool,
@@ -26,6 +29,14 @@ pub struct PlotState {
     /// `figures.len()` right after the last plot command; the last figure is "current"
     /// (and `hold on` adds to it) only while this still matches.
     live: usize,
+    /// The number of the newest figure (they count from 1 for as long as the interpreter lives).
+    last_number: usize,
+    /// How many plots were made; tells whether a command plotted something.
+    pub(crate) plots: usize,
+    /// Plots already taken away for display, oldest first, and the number of the current
+    /// one: `title`, `xlim`… in a later cell or console line change it and show it again.
+    shown: std::collections::VecDeque<Figure>,
+    current: Option<usize>,
 }
 
 impl Interpreter {
@@ -35,13 +46,24 @@ impl Interpreter {
 
     /// Add a figure made by a plot command, honouring `hold` and `subplot`.
     pub fn push_figure(&mut self, mut fig: Figure) {
+        self.plot_state.plots += 1;
+        if self.interactive && self.figures.is_empty() {
+            // typed line by line, `hold` and `subplot` go on with the plot shown before
+            let goes_on = self.shown_figure().is_some_and(|f| match self.plot_state.subplot {
+                Some((m, n, _)) => f.grid_layout == Some((m, n)),
+                None => self.plot_state.hold && f.can_merge(&fig),
+            });
+            if goes_on {
+                self.reopen_shown();
+            }
+        }
         let live = self.figure_is_live();
         let hold = self.plot_state.hold;
         if let Some((m, n, k)) = self.plot_state.subplot {
             let reuse = live && self.figures.last().is_some_and(|f| f.grid_layout == Some((m, n)));
             if !reuse {
                 let cont = Figure { grid_layout: Some((m, n)), panels: vec![Figure::default(); m * n], size: self.plot_state.size, ..Default::default() };
-                self.figures.push(cont);
+                self.add_numbered(cont);
             }
             let cell = &mut self.figures.last_mut().expect("container").panels[k - 1];
             fig.size = None;
@@ -56,20 +78,87 @@ impl Interpreter {
             if fig.size.is_none() {
                 fig.size = self.plot_state.size;
             }
-            self.figures.push(fig);
+            self.add_numbered(fig);
         }
         self.plot_state.live = self.figures.len();
     }
 
-    /// Forget the current figure (figures were taken away for display).
-    pub(crate) fn reset_current_figure(&mut self) {
+    /// Show a typeset formula (LaTeX math, or text with `$…$`).
+    pub(crate) fn push_formula(&mut self, src: String) {
+        self.add_numbered(Figure { math: Some(src), ..Default::default() });
+    }
+
+    fn add_numbered(&mut self, mut fig: Figure) {
+        self.plot_state.last_number += 1;
+        fig.number = self.plot_state.last_number;
+        self.figures.push(fig);
+    }
+
+    /// Start afresh: the next plot makes a new figure.
+    fn reset_current_figure(&mut self) {
         self.plot_state.live = 0;
+        self.plot_state.current = None;
+    }
+
+    /// Take the figures made or changed since the last call, for display. A figure that was
+    /// shown before and then changed comes back with the same `number`.
+    pub fn take_figures(&mut self) -> Vec<Figure> {
+        let mut figs = std::mem::take(&mut self.figures);
+        let st = &mut self.plot_state;
+        if let Some(last) = figs.iter().rev().find(|f| f.math.is_none()) {
+            // `live` is 0 if `figure()` came after the last plot
+            st.current = (st.live > 0).then_some(last.number);
+        }
+        st.live = 0;
+        figs.sort_by_key(|f| f.number);
+        st.shown.extend(figs.iter().filter(|f| f.math.is_none()).cloned());
+        while st.shown.len() > KEEP_SHOWN {
+            st.shown.pop_front();
+        }
+        figs
+    }
+
+    /// The current figure, if it was already taken away for display.
+    fn shown_figure(&self) -> Option<&Figure> {
+        let n = self.plot_state.current?;
+        self.plot_state.shown.iter().find(|f| f.number == n)
+    }
+
+    /// Bring the shown current figure back, to change it and show it again.
+    fn reopen_shown(&mut self) -> bool {
+        let st = &mut self.plot_state;
+        let Some(f) = st.shown.iter().position(|f| Some(f.number) == st.current).and_then(|i| st.shown.remove(i)) else { return false };
+        self.figures.push(f);
+        st.live = self.figures.len();
+        true
+    }
+
+    /// The number of the current figure (`gcf`).
+    pub(crate) fn current_figure_number(&self) -> Option<usize> {
+        self.figures.last().or_else(|| self.shown_figure()).map(|f| f.number)
+    }
+
+    /// `figure(n)`: make an existing figure the current one.
+    fn select_figure(&mut self, n: usize) -> Result<()> {
+        if let Some(i) = self.figures.iter().position(|f| f.number == n) {
+            let f = self.figures.remove(i);
+            self.figures.push(f);
+            self.plot_state.live = self.figures.len();
+        } else if self.plot_state.shown.iter().any(|f| f.number == n) {
+            self.plot_state.current = Some(n);
+            if !self.figures.is_empty() {
+                self.reopen_shown();
+            }
+        } else {
+            return Err(no_figure(n));
+        }
+        Ok(())
     }
 
     /// The figure (or subplot cell) that `title`, `xlim`, `legend`… change.
     fn current_axes(&mut self) -> Result<&mut Figure> {
-        if self.figures.is_empty() {
-            return Err(Error::msg("there is no figure to change yet").hint("make a plot first, e.g. plot(x, y), then call this in the same cell"));
+        if self.figures.is_empty() && !self.reopen_shown() {
+            return Err(Error::msg("there is no figure to change yet").hint("make a plot first, e.g. plot(x, y)"));
         }
         let cell = self.plot_state.subplot.filter(|_| self.figure_is_live());
         let f = self.figures.last_mut().expect("non-empty");
@@ -862,16 +951,17 @@ fn on_off(a: &[Value], current: bool) -> Result<bool> {
     }
 }
 
+fn no_figure(n: usize) -> Error {
+    Error::msg(format!("there is no figure {n}")).hint(format!("gcf is the current figure; the last {KEEP_SHOWN} are kept"))
+}
+
 /// `saveas(fig, file)` / `print -dpng file` / `exportgraphics(fig, file)`: write figure
-/// `index` (0-based) of this cell.
-fn save_figure(it: &mut Interpreter, index: Option<usize>, path: &str, format: Option<ImageFormat>, dpi: Option<f64>) -> Result<()> {
-    if it.figures.is_empty() {
-        return Err(Error::msg("there is no figure to save yet").hint("make a plot first, then save it in the same cell"));
-    }
-    let k = index.unwrap_or(it.figures.len() - 1);
-    let fig = it.figures.get(k).ok_or_else(|| {
-        Error::msg(format!("there is no figure {}", k + 1)).hint(format!("this cell has made {} figure(s); gcf is the current one", it.figures.len()))
-    })?;
+/// `number`, or the current one.
+fn save_figure(it: &mut Interpreter, number: Option<usize>, path: &str, format: Option<ImageFormat>, dpi: Option<f64>) -> Result<()> {
+    let n = number
+        .or_else(|| it.current_figure_number())
+        .ok_or_else(|| Error::msg("there is no figure to save yet").hint("make a plot first, e.g. plot(x, y)"))?;
+    let fig = it.figures.iter().chain(&it.plot_state.shown).find(|f| f.number == n).ok_or_else(|| no_figure(n))?;
     let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).and_then(ImageFormat::parse);
     let format = format.or(ext).unwrap_or(ImageFormat::Png);
     // a file name without an extension gets the format's
@@ -885,21 +975,19 @@ fn save_figure(it: &mut Interpreter, index: Option<usize>, path: &str, format: O
     Ok(())
 }
 
-/// A figure number argument (from `gcf`), 1-based.
-fn figure_index(v: &Value) -> Result<usize> {
+/// A figure number argument (from `gcf` or `f = plot(…)`).
+fn figure_number(v: &Value) -> Result<usize> {
     let n = v.as_scalar().map_err(|_| Error::msg("the first argument must be a figure number, e.g. gcf"))?;
     if n < 1.0 || n.fract() != 0.0 {
         return Err(Error::msg("figure numbers are 1, 2, …").hint("use gcf for the current figure"));
     }
-    Ok(n as usize - 1)
+    Ok(n as usize)
 }
 
 fn register_export(it: &mut Interpreter) {
-    it.register("gcf", "gcf — the number of the current figure (for saveas and exportgraphics)", |it, _, _| {
-        if it.figures.is_empty() {
-            return Err(Error::msg("there is no figure yet").hint("make a plot first"));
-        }
-        Ok(vec![Value::scalar(it.figures.len() as f64)])
+    it.register("gcf", "gcf — the number of the current figure, for figure(n), saveas and exportgraphics; f = plot(...) gives it too", |it, _, _| {
+        let n = it.current_figure_number().ok_or_else(|| Error::msg("there is no figure yet").hint("make a plot first"))?;
+        Ok(vec![Value::scalar(n as f64)])
     });
     it.register(
         "saveas",
@@ -907,7 +995,7 @@ fn register_export(it: &mut Interpreter) {
         |it, a, _| {
             let (index, rest) = match a.first() {
                 Some(Value::Str(_)) => (None, &a[..]),
-                Some(v) => (Some(figure_index(v)?), &a[1..]),
+                Some(v) => (Some(figure_number(v)?), &a[1..]),
                 None => return Err(Error::msg("give a file name: saveas(gcf, \"plot.png\")")),
             };
             let path = str_of(rest.first().ok_or_else(|| Error::msg("missing the file name"))?, "the file name")?;
@@ -948,7 +1036,7 @@ fn register_export(it: &mut Interpreter) {
         "exportgraphics",
         "exportgraphics(gcf, \"plot.png\") — save a figure (PNG, PDF or SVG by extension); option \"Resolution\", 300 (dpi, PNG)",
         |it, a, _| {
-            let index = figure_index(a.first().ok_or_else(|| Error::msg("give exportgraphics(gcf, \"plot.png\")"))?)?;
+            let index = figure_number(a.first().ok_or_else(|| Error::msg("give exportgraphics(gcf, \"plot.png\")"))?)?;
             let path = str_of(a.get(1).ok_or_else(|| Error::msg("missing the file name"))?, "the file name")?;
             let dpi = match (a.get(2), a.get(3)) {
                 (Some(k), Some(v)) if str_of(k, "an option")?.eq_ignore_ascii_case("resolution") => Some(v.as_scalar()?),
@@ -964,7 +1052,7 @@ fn register_export(it: &mut Interpreter) {
 pub fn register(it: &mut Interpreter) {
     register_export(it);
     for (name, kind, help) in [
-        ("plot", PlotKind::Line, "plot(x, y, ...) — line plot. Several series: plot(x, [y1; y2]) or plot(x1, y1, \"r--\", x2, y2, \"bo\").\n  From a table: plot(T, \"xcol\", \"ycol\"). Line specs: colour r g b c m y k, line - -- : -., marker o s d + x * ^ v .\n  Options as name/value pairs: \"title\", \"xlabel\", \"ylabel\", \"legend\" (comma-separated), \"location\", \"grid\" (\"on\"/\"off\"),\n  \"xlim\", \"ylim\", \"axis\" (\"equal\"), \"size\" ([w h] pixels), \"color\", \"linestyle\", \"marker\", \"linewidth\", \"xscale\"/\"yscale\" (\"log\")."),
+        ("plot", PlotKind::Line, "plot(x, y, ...) — line plot. Several series: plot(x, [y1; y2]) or plot(x1, y1, \"r--\", x2, y2, \"bo\").\n  From a table: plot(T, \"xcol\", \"ycol\"). Line specs: colour r g b c m y k, line - -- : -., marker o s d + x * ^ v .\n  Options as name/value pairs: \"title\", \"xlabel\", \"ylabel\", \"legend\" (comma-separated), \"location\", \"grid\" (\"on\"/\"off\"),\n  \"xlim\", \"ylim\", \"axis\" (\"equal\"), \"size\" ([w h] pixels), \"color\", \"linestyle\", \"marker\", \"linewidth\", \"xscale\"/\"yscale\" (\"log\").\n  f = plot(...) also gives the figure's number, for figure(f) or saveas(f, \"plot.png\")."),
         ("scatter", PlotKind::Scatter, "scatter(x, y, ...) — scatter plot; scatter(T, \"x\", \"y\"); same options as plot"),
         ("bar", PlotKind::Bar, "bar(y) / bar(x, y, ...) — bar chart; bar(T, \"category\", \"value\") labels the bars; same options as plot"),
         ("stairs", PlotKind::Stairs, "stairs(x, y, ...) — staircase plot (for discrete-time signals); same options as plot"),
@@ -1083,7 +1171,7 @@ pub fn register(it: &mut Interpreter) {
     });
 
     // ---- figure state ----
-    it.register("hold", "hold on / hold off — add the next plots to the current figure (within one cell or script)", |it, a, _| {
+    it.register("hold", "hold on / hold off — add the next plots to the current figure (within one cell or script, or line by line in the console)", |it, a, _| {
         it.plot_state.hold = on_off(&a, it.plot_state.hold)?;
         none()
     });
@@ -1111,8 +1199,12 @@ pub fn register(it: &mut Interpreter) {
             none()
         },
     );
-    it.register("figure", "figure() — start a new figure (ends hold and subplot); figure(w, h) also sets the size in pixels", |it, a, _| {
+    it.register("figure", "figure() — start a new figure (ends hold and subplot); figure(w, h) also sets the size in pixels.\n  figure(n) makes figure n current again, e.g. f = plot(x, y); ... figure(f); title(\"A\")", |it, a, _| {
         it.plot_state.subplot = None;
+        if let [n] = a.as_slice() {
+            it.select_figure(figure_number(n)?)?;
+            return none();
+        }
         it.plot_state.hold = false;
         it.reset_current_figure();
         match a.as_slice() {
@@ -1124,7 +1216,7 @@ pub fn register(it: &mut Interpreter) {
                 }
                 it.plot_state.size = Some((w, h));
             }
-            _ => return Err(Error::msg("give figure() or figure(width, height)")),
+            _ => return Err(Error::msg("give figure(), figure(n) or figure(width, height)")),
         }
         none()
     });

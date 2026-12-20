@@ -66,11 +66,12 @@ function setBusy(delta) {
 
 // One request at a time, in order, so cells and console never interleave.
 let queue = Promise.resolve();
-function run(code) {
+// `console`: typed at the prompt, so `hold` and `subplot` go on with the last plot.
+function run(code, console = false) {
   const p = queue.then(async () => {
     setBusy(1);
     try {
-      const r = await call("eval", { code });
+      const r = await call("eval", { code, console });
       renderVariables(r.variables);
       if (filesVisible()) listFiles();
       return r;
@@ -132,7 +133,7 @@ function cellIndex(cell) {
 
 function createCell(kind, source = "") {
   const el = $("#cellTemplate").content.firstElementChild.cloneNode(true);
-  const cell = { id: nextId++, kind, el, output: "", error: null, figures: [], count: null };
+  const cell = { id: nextId++, kind, el, output: "", error: null, figures: [], windows: [], count: null };
   const ta = $(".source", el);
   ta.value = source;
   ta.addEventListener("input", () => { syncEditor(cell); markDirty(); });
@@ -189,6 +190,66 @@ function editMarkdown(cell, on) {
   else renderMarkdown(cell);
 }
 
+// ---------------------------------------------------------------- plot windows
+// Plots open in their own window (figure.html), depending on the `plotsIn` setting; a link
+// takes their place in the notebook or console. Typeset formulas always stay in the text.
+let figureWindows = 0;
+// The window of each figure, by figure number: a figure changed later (`title`, `hold on`…)
+// is shown again in the same window.
+const windowOf = new Map();
+
+// Opens the window `w` = { key, id, title, width, height }, or shows `w` in the window that
+// already has this key. False if that is not possible (a browser's pop-up blocker).
+async function openFigureWindow(w, activate = false) {
+  if (TAURI) {
+    await TAURI.core.invoke("show_figure", { ...w, activate });
+    return true;
+  }
+  const q = new URLSearchParams({ id: w.id, title: w.title, token: TOKEN });
+  return !!window.open(`figure.html?${q}`, `numera-${w.key}`, `popup,width=${w.width},height=${w.height}`);
+}
+
+// Open the plots of a run. Returns one entry per figure: its window, or null to draw it inline.
+// `place` is "window" for cells and "console" for the console.
+async function openFigures(r, place, keyOf) {
+  const mode = window.NumeraSettings.get("plotsIn");
+  const out = r.figures.map(() => null);
+  if (mode === "inline" || (mode === "console" && place !== "console")) return out;
+  for (const [i, svg] of r.figures.entries()) {
+    const info = r.figure_info?.[i];
+    if (!info?.plot) continue;
+    const id = r.figure_ids[i];
+    const size = svg.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/) || [0, 640, 400];
+    const known = windowOf.get(info.number);
+    const w = {
+      key: known ? known.key : keyOf(i),
+      id,
+      title: `Figure ${info.number}${info.title ? ` — ${info.title}` : ""}`,
+      width: Math.round(Number(size[1])) + 24,
+      height: Math.round(Number(size[2])) + 24,
+    };
+    try {
+      if (!(await openFigureWindow(w))) continue;
+      // earlier links to this figure follow the change
+      out[i] = known ? Object.assign(known, w) : w;
+      for (const [n, other] of windowOf) if (other.key === w.key) windowOf.delete(n);
+      windowOf.set(info.number, out[i]);
+    } catch (e) {
+      toast(`Cannot open a plot window: ${e}`, true);
+    }
+  }
+  return out;
+}
+
+function figureLink(w) {
+  const b = document.createElement("button");
+  b.className = "figure-link";
+  b.title = "Show the plot window";
+  b.textContent = `${w.title} ↗`;
+  b.addEventListener("click", () => openFigureWindow(w, true).catch((e) => toast(String(e), true)));
+  return b;
+}
+
 function renderOutputs(cell) {
   const box = $(".outputs", cell.el);
   box.innerHTML = "";
@@ -205,6 +266,7 @@ function renderOutputs(cell) {
     box.appendChild(pre);
   }
   cell.figures.forEach((svg, i) => {
+    if (cell.windows[i]) return box.appendChild(figureLink(cell.windows[i]));
     const f = document.createElement("figure");
     f.innerHTML = svg; // produced by Numera's own SVG renderer
     box.appendChild(f);
@@ -295,6 +357,9 @@ async function runCell(cell) {
     cell.error = r.error ? r.error.message : null;
     cell.figures = r.figures;
     cell.figureIds = r.figure_ids || [];
+    // running a cell again reuses its windows
+    cell.windowKey = cell.windowKey || `cell-${++figureWindows}`;
+    cell.windows = await openFigures(r, "window", (i) => `${cell.windowKey}-${i}`);
     renderOutputs(cell);
     return !r.error;
   } catch (e) {
@@ -307,6 +372,7 @@ async function runCell(cell) {
 }
 
 async function runAll() {
+  showPane("showEditor"); // the results appear there
   for (const cell of nb.cells) {
     if (cell.kind === "markdown") continue;
     const ok = await runCell(cell);
@@ -341,8 +407,43 @@ function onCellKey(e, cell) {
     ta.setRangeText("  ", s, en, "end");
     syncEditor(cell);
     markDirty();
+  } else if (nb.script && (e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !mod(e)) {
+    // a script reads as one text: the arrow keys move on to the next section
+    const up = e.key === "ArrowUp";
+    const to = nb.cells[cellIndex(cell) + (up ? -1 : 1)];
+    if (!to || ta.selectionStart !== ta.selectionEnd || !atEdge(ta, up)) return;
+    e.preventDefault();
+    const next = $(".source", to.el);
+    const column = ta.selectionStart - (ta.value.lastIndexOf("\n", ta.selectionStart - 1) + 1);
+    const start = up ? next.value.lastIndexOf("\n") + 1 : 0;
+    const end = up ? next.value.length : (next.value + "\n").indexOf("\n");
+    const pos = Math.min(start + column, end);
+    next.focus();
+    next.setSelectionRange(pos, pos);
+    to.el.scrollIntoView({ block: "nearest" });
   }
 }
+
+// Is the cursor on the first (or last) line of the text? On a line that wraps, only its very
+// start (or end) counts, so that the arrow keys still move between the wrapped rows.
+function atEdge(ta, first) {
+  const pos = ta.selectionStart;
+  const rest = first ? ta.value.slice(0, pos) : ta.value.slice(pos);
+  if (rest.includes("\n")) return false;
+  const line = first ? ta.value.split("\n", 1)[0] : ta.value.slice(ta.value.lastIndexOf("\n") + 1);
+  const ctx = document.createElement("canvas").getContext("2d");
+  ctx.font = getComputedStyle(ta).font;
+  return !rest || ctx.measureText(line).width < ta.clientWidth;
+}
+
+// Like in the console, a click on the empty space of a script puts the cursor in the text.
+$("#notebook").addEventListener("click", (e) => {
+  if (!nb.script || !window.getSelection().isCollapsed) return;
+  if (e.target.id !== "notebook" && !e.target.matches(".inserter.last")) return;
+  const ta = $(".source", nb.cells[nb.cells.length - 1].el);
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+});
 
 // ---------------------------------------------------------------- files
 function cellsForSave() {
@@ -354,7 +455,9 @@ function setScriptMode(on) {
   document.body.classList.toggle("script-mode", on);
 }
 
+let started = false; // the first notebook must not bring back a hidden editor
 function loadCells(cells, path, format = isScriptPath(path) ? "script" : "notebook") {
+  if (started) showPane("showEditor");
   setScriptMode(format === "script");
   nb.cells = cells.map((c) => createCell(c.kind, c.source));
   if (!nb.cells.length) nb.cells.push(createCell("code"));
@@ -366,6 +469,7 @@ function loadCells(cells, path, format = isScriptPath(path) ? "script" : "notebo
 }
 
 function newNotebook() {
+  if (!leaveModel()) return;
   if (nb.dirty && !confirm("Discard unsaved changes?")) return;
   loadCells(
     [
@@ -377,6 +481,7 @@ function newNotebook() {
 }
 
 function newScript() {
+  if (!leaveModel()) return;
   if (nb.dirty && !confirm("Discard unsaved changes?")) return;
   loadCells(
     [
@@ -390,18 +495,42 @@ function newScript() {
 
 async function openNotebook() {
   const path = await pickOpenPath();
-  if (!path) return;
+  if (path) openPath(path);
+}
+
+function openPath(path) {
   // block diagrams open in the model editor (model-editor.js)
   if (window.NumeraModelEditor?.isModelPath(path)) return window.NumeraModelEditor.open(path);
-  if (nb.dirty && !confirm("Discard unsaved changes?")) return;
-  try {
-    const r = await call("open_notebook", { path });
-    loadCells(r.cells, r.path, r.format);
-    if (filesVisible()) listFiles();
-  } catch (e) {
-    toast(String(e), true);
-  }
+  return openNotebookAt(path);
 }
+
+// The model editor covers the notebook: close it (it asks about unsaved changes) before
+// showing another notebook. False if the user keeps the model open.
+function leaveModel() {
+  const editor = window.NumeraModelEditor;
+  if (editor?.isOpen()) editor.close();
+  return !editor?.isOpen();
+}
+
+// ---------------------------------------------------------------- recent files
+// Newest first; shown in the desktop app's File menu. Also called by model-editor.js.
+const MAX_RECENT = 10;
+let recent = [];
+try { recent = JSON.parse(localStorage.getItem("numera.recent") || "[]"); } catch {}
+function setRecent(list) {
+  recent = list.slice(0, MAX_RECENT);
+  try { localStorage.setItem("numera.recent", JSON.stringify(recent)); } catch {}
+  const name = (p) => p.split(/[\\/]/).pop();
+  const files = recent.map((path) => {
+    // two files with the same name: show the folder as well
+    const twin = recent.some((q) => q !== path && name(q) === name(path));
+    return { path, title: twin ? `${name(path)} — ${path.split(/[\\/]/).slice(-2, -1)}` : name(path) };
+  });
+  TAURI?.core.invoke("set_recent_menu", { files }).catch(() => {});
+}
+const addRecent = (path) => path && setRecent([path, ...recent.filter((p) => p !== path)]);
+const removeRecent = (path) => recent.includes(path) && setRecent(recent.filter((p) => p !== path));
+setRecent(recent);
 
 async function saveNotebook(saveAs = false) {
   let path = nb.path;
@@ -414,7 +543,7 @@ async function saveNotebook(saveAs = false) {
         !confirm("Scripts hold code only: text cells will be saved as % comments. Continue?")) return;
   }
   try {
-    await call("save_notebook", { path, cells: cellsForSave() });
+    const saved = await call("save_notebook", { path, cells: cellsForSave() });
     nb.path = path;
     if (isScriptPath(path) !== !!nb.script) {
       // switched format: reopen so the cells match what is on disk
@@ -422,6 +551,7 @@ async function saveNotebook(saveAs = false) {
       loadCells(r.cells, r.path, r.format);
     }
     markDirty(false);
+    addRecent(saved.path);
     toast(`Saved ${fileName()}`);
     if (filesVisible()) listFiles();
   } catch (e) {
@@ -454,6 +584,7 @@ async function exportDocument() {
 
 async function restart() {
   await call("reset");
+  windowOf.clear(); // figures are numbered from 1 again
   nb.counter = 0;
   nb.cells.forEach((c) => { c.count = null; renderOutputs(c); });
   renderVariables([]);
@@ -577,12 +708,15 @@ function openEntry(f) {
 }
 
 async function openNotebookAt(path) {
+  if (!leaveModel()) return;
   if (nb.dirty && !confirm("Discard unsaved changes?")) return;
   try {
     const r = await call("open_notebook", { path });
     loadCells(r.cells, r.path, r.format);
+    addRecent(r.path);
     if (filesVisible()) listFiles();
   } catch (e) {
+    removeRecent(path); // moved or deleted
     toast(String(e), true);
   }
 }
@@ -645,6 +779,7 @@ function consoleRun(code) {
     window.NumeraHelp.open(doc[1] ? doc[1] : undefined);
     return;
   }
+  showPane("showConsole"); // also runs from Variables, Files and Help
   history.push(code);
   histPos = history.length;
   consoleChain = consoleChain.then(() => consoleRunNow(code));
@@ -653,10 +788,12 @@ function consoleRun(code) {
 async function consoleRunNow(code) {
   logConsole("in", code);
   try {
-    const r = await run(code);
+    const r = await run(code, true);
     if (r.output) logConsole("out", r.output.replace(/\n+$/, ""));
     if (r.error) logConsole("err", r.error.message);
+    const windows = await openFigures(r, "console", () => `console-${++figureWindows}`);
     r.figures.forEach((svg, i) => {
+      if (windows[i]) return $("#consoleLog").appendChild(figureLink(windows[i]));
       const d = document.createElement("div");
       d.innerHTML = svg;
       $("#consoleLog").appendChild(d);
@@ -687,7 +824,32 @@ cin.addEventListener("keydown", (e) => {
     if (histPos < history.length) { histPos++; cin.value = history[histPos] ?? ""; e.preventDefault(); autosizeConsole(); }
   }
 });
+// A click anywhere in the console puts the cursor at the prompt, except on something
+// clickable or when the click ends a text selection (to copy output).
+$(".console").addEventListener("click", (e) => {
+  if (e.target.closest("button, a, textarea, .nm-figure")) return;
+  if (!window.getSelection().isCollapsed) return;
+  cin.focus();
+});
 $("#btnClearConsole").addEventListener("click", () => ($("#consoleLog").innerHTML = ""));
+
+// ---------------------------------------------------------------- editor & console visibility
+// The settings `showEditor` / `showConsole` hold the state; the View menu and the Settings
+// tab change it, and opening a file or running a command brings back what it needs.
+function showPane(key) {
+  if (!window.NumeraSettings.get(key)) window.NumeraSettings.set(key, true);
+}
+function syncViewMenu() {
+  const S = window.NumeraSettings;
+  TAURI?.core.invoke("set_view_menu", { editor: S.get("showEditor"), console: S.get("showConsole") }).catch(() => {});
+}
+for (const key of ["showEditor", "showConsole"]) window.NumeraSettings.on(key, syncViewMenu);
+window.NumeraSettings.on("showConsole", (v) => {
+  if (v) $("#consoleLog").scrollTop = $("#consoleLog").scrollHeight;
+});
+TAURI?.event?.listen("toggle-pane", (e) => window.NumeraSettings.set(e.payload, !window.NumeraSettings.get(e.payload)));
+document.querySelectorAll("[data-show]").forEach((b) => b.addEventListener("click", () => showPane(b.dataset.show)));
+syncViewMenu();
 
 // console resize
 $("#splitter").addEventListener("mousedown", (e) => {
@@ -716,6 +878,8 @@ $("#btnExport").addEventListener("click", exportDocument);
 $("#btnRunAll").addEventListener("click", runAll);
 $("#btnRestart").addEventListener("click", restart);
 $("#btnHelp").addEventListener("click", () => window.NumeraHelp?.open());
+// The desktop app's Help menu sends the page to show ("" for the last one).
+TAURI?.event?.listen("open-help", (e) => window.NumeraHelp?.open(e.payload));
 window.NumeraHelp?.onRun((code) => consoleRun(code.trim()));
 
 // for the Settings tab (settings.js)
@@ -723,18 +887,43 @@ window.NumeraApp = {
   currentFolder: async () => files.path || (await call("list_dir", {}).catch(() => ({}))).path || "",
   pickFolder: TAURI ? () => TAURI.dialog.open({ directory: true, multiple: false }) : null,
 };
+
+// The File menu and the keyboard shortcuts. A key press can arrive twice, from the page and
+// from the menu's own shortcut, depending on the platform: the second one is ignored.
+let lastCommand = "";
+let lastCommandAt = 0;
+function fileCommand(cmd) {
+  if (cmd === lastCommand && performance.now() - lastCommandAt < 300) return;
+  lastCommand = cmd;
+  lastCommandAt = performance.now();
+  const model = window.NumeraModelEditor;
+  const save = (as) => (model?.isOpen() ? model.save(as) : saveNotebook(as));
+  if (cmd === "new") newNotebook();
+  else if (cmd === "new-script") newScript();
+  else if (cmd === "new-model") model?.create();
+  else if (cmd === "open") openNotebook();
+  else if (cmd === "save") save(false);
+  else if (cmd === "save-as") save(true);
+  else if (cmd === "export") exportDocument();
+  else if (cmd === "clear-recent") setRecent([]);
+  else if (cmd.startsWith("recent:")) openPath(cmd.slice("recent:".length));
+  lastCommandAt = performance.now(); // a question to the user may have taken a while
+}
+TAURI?.event?.listen("file-command", (e) => fileCommand(e.payload));
 window.addEventListener("keydown", (e) => {
   if (!mod(e)) return;
   const k = e.key.toLowerCase();
-  if (k === "s") { e.preventDefault(); saveNotebook(e.shiftKey); }
-  else if (k === "o") { e.preventDefault(); openNotebook(); }
-  else if (k === "n") { e.preventDefault(); e.shiftKey ? newScript() : newNotebook(); }
+  const cmd = k === "s" ? (e.shiftKey ? "save-as" : "save") : k === "o" ? "open" : k === "n" ? (e.shiftKey ? "new-script" : "new") : null;
+  if (!cmd) return;
+  e.preventDefault();
+  fileCommand(cmd);
 });
 window.addEventListener("beforeunload", (e) => { if (nb.dirty && !TAURI) e.preventDefault(); });
 
 // ---------------------------------------------------------------- start
 (async function start() {
   newNotebook();
+  started = true;
   markDirty(false);
   try {
     await loadFunctions();
@@ -747,6 +936,7 @@ window.addEventListener("beforeunload", (e) => { if (nb.dirty && !TAURI) e.preve
     if (tab !== "vars") showTab(tab);
     logConsole("info", "Numera ready. Type commands here, or write a notebook above. Press F1 or type doc for help.");
   } catch (e) {
+    showPane("showConsole");
     logConsole("err", `Cannot reach the Numera kernel: ${e}`);
   }
 })();

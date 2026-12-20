@@ -42,6 +42,9 @@ pub struct Interpreter {
     output: String,
     /// Figures produced by plot commands since the last `take_figures`.
     pub figures: Vec<Figure>,
+    /// The code comes line by line from a prompt: `hold` and `subplot` then go on with a plot
+    /// that was already shown. Notebook cells each start their own.
+    pub interactive: bool,
     end_ctx: Vec<usize>,
     pub(crate) rng_state: u64,
     depth: usize,
@@ -76,6 +79,7 @@ impl Interpreter {
             builtins: HashMap::new(),
             output: String::new(),
             figures: Vec::new(),
+            interactive: false,
             end_ctx: Vec::new(),
             rng_state: 0x2545_F491_4F6C_DD1D,
             depth: 0,
@@ -177,11 +181,6 @@ impl Interpreter {
 
     pub fn print(&mut self, s: &str) {
         self.output.push_str(s);
-    }
-
-    pub fn take_figures(&mut self) -> Vec<Figure> {
-        self.reset_current_figure();
-        std::mem::take(&mut self.figures)
     }
 
     // ---------------- variables ----------------
@@ -631,14 +630,20 @@ impl Interpreter {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
         if let Some(b) = self.builtins.get(name).cloned() {
-            return (b.f)(self, args, nargout).map_err(|e| {
+            let plots = self.plot_state.plots;
+            let out = (b.f)(self, args, nargout).map_err(|e| {
                 // errors raised on purpose by the program keep their own message
                 if matches!(name, "error" | "rethrow") {
                     // no caret under a deliberate `error(…)` call
                     return Error { col: e.col.or(Some(0)), ..e };
                 }
                 if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } }
-            });
+            })?;
+            // `f = plot(…)`: a command that plotted gives its figure's number
+            if nargout > 0 && out.is_empty() && self.plot_state.plots != plots {
+                return Ok(self.current_figure_number().map(|n| Value::scalar(n as f64)).into_iter().collect());
+            }
+            return Ok(out);
         }
         let mut err = Error::msg(format!("`{name}` is not defined"));
         if let Some(s) = self.suggest(name) {

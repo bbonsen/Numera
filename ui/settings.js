@@ -13,6 +13,9 @@
     startFolder: "", // "" = the folder used last time
     exportCode: true, // include code cells in PDF/ODT/HTML exports
     rememberConsole: true, // keep the console height between launches
+    plotsIn: "window", // window | console (notebook plots stay in the notebook) | inline
+    showEditor: true, // the notebook/script editor (also in the desktop app's View menu)
+    showConsole: true, // the console (likewise)
   };
   const listeners = {};
   let values = { ...DEFAULTS };
@@ -30,9 +33,16 @@
     r.setProperty("--ui-size", values.uiSize + "px");
     r.setProperty("--code-size", values.codeSize + "px");
   }
+  // style.css lays the window out from these two attributes
+  function applyPanes() {
+    const d = document.documentElement.dataset;
+    d.editor = values.showEditor ? "on" : "off";
+    d.console = values.showConsole ? "on" : "off";
+  }
   media?.addEventListener?.("change", () => values.theme === "system" && applyTheme());
   applyTheme();
   applySizes();
+  applyPanes();
   if (values.rememberConsole) {
     try {
       const h = localStorage.getItem("numera.consoleHeight");
@@ -53,6 +63,7 @@
     save();
     if (k === "theme") applyTheme();
     if (k === "uiSize" || k === "codeSize") applySizes();
+    if (k === "showEditor" || k === "showConsole") applyPanes();
     (listeners[k] || []).forEach((fn) => fn(v));
   }
   function on(k, fn) {
@@ -62,6 +73,8 @@
   // ------------------------------------------------------------ panel
   const SIZES_UI = [[13, "Small"], [14, "Normal"], [15, "Large"], [16, "Larger"]];
   const SIZES_CODE = [[12.5, "Small"], [13.5, "Normal"], [14.5, "Large"], [16, "Larger"]];
+
+  const PLOTS_IN = [["window", "In a separate window"], ["inline", "Inline"], ["console", "Inline in notebooks only"]];
 
   function option(list, cur) {
     return list.map(([v, l]) => `<option value="${v}"${v === cur ? " selected" : ""}>${l}</option>`).join("");
@@ -81,6 +94,11 @@
           <label class="row">Code size <select name="codeSize">${option(SIZES_CODE, values.codeSize)}</select></label>
         </fieldset>
         <fieldset>
+          <legend>Window</legend>
+          <label class="check"><input type="checkbox" name="showEditor"${values.showEditor ? " checked" : ""}> Show the editor</label>
+          <label class="check"><input type="checkbox" name="showConsole"${values.showConsole ? " checked" : ""}> Show the console</label>
+        </fieldset>
+        <fieldset>
           <legend>Start folder</legend>
           <p class="hint">The folder Numera opens in. Relative paths in your code start there.</p>
           <label class="check"><input type="radio" name="startMode" value="last"${values.startFolder ? "" : " checked"}> The folder I used last</label>
@@ -93,6 +111,7 @@
         </fieldset>
         <fieldset>
           <legend>Notebooks &amp; console</legend>
+          <label class="row stacked">Show plots <select name="plotsIn">${option(PLOTS_IN, values.plotsIn)}</select></label>
           <label class="check"><input type="checkbox" name="exportCode"${values.exportCode ? " checked" : ""}> Include code when exporting to PDF, ODT or HTML</label>
           <label class="check"><input type="checkbox" name="rememberConsole"${values.rememberConsole ? " checked" : ""}> Remember the console height</label>
         </fieldset>
@@ -104,9 +123,9 @@
     const folder = form.elements.startFolder;
     form.addEventListener("change", (e) => {
       const t = e.target;
-      if (t.name === "theme") set("theme", t.value);
+      if (t.name === "theme" || t.name === "plotsIn") set(t.name, t.value);
       else if (t.name === "uiSize" || t.name === "codeSize") set(t.name, Number(t.value));
-      else if (t.name === "exportCode" || t.name === "rememberConsole") set(t.name, t.checked);
+      else if (["exportCode", "rememberConsole", "showEditor", "showConsole"].includes(t.name)) set(t.name, t.checked);
       else if (t.name === "startMode") {
         folder.disabled = t.value !== "fixed";
         if (t.value === "fixed") {
@@ -139,7 +158,12 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     const panel = document.getElementById("panel-settings");
-    if (panel) render(panel);
+    if (!panel) return;
+    render(panel);
+    // changed from the View menu, or shown because something needed them
+    for (const k of ["showEditor", "showConsole"]) {
+      on(k, (v) => (panel.querySelector(`[name="${k}"]`).checked = v));
+    }
   });
 
   window.NumeraSettings = { get, set, on, defaults: DEFAULTS };

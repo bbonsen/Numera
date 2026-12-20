@@ -338,7 +338,11 @@ quiver), `pie`, `polar`, `surface` (surf/mesh), `style` (line specs and markers)
   `figure(w, h)`, MATLAB line specs (`"r--o"`) and `color`/`linestyle`/`marker`/`linewidth`,
   `view(az, el)`.
 - `hold on` adds plots to the current figure and `subplot(m, n, k)` fills an m × n grid,
-  within one script or notebook cell (figures leave the interpreter after each cell). The
+  within one script or notebook cell; at a prompt (`Interpreter::interactive`) they go on with
+  the plot shown before. Figures leave the interpreter after each cell, but it keeps the last
+  20 by number, so `title`, `xlim`… in a later cell change the current one, which is then shown
+  again with the same number (the app reuses its window). `f = plot(…)` returns that number for
+  `figure(f)` and `saveas(f, …)`. The
   control plots (`step`, `impulse`, `lsim`, `bode`, `margin`, `nyquist`, `rlocus`) follow both:
   held Bode diagrams merge panel by panel, and a Bode diagram in a subplot cell keeps its two
   stacked panels (the row grows to fit).

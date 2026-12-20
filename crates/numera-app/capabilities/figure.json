@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "figure",
+  "description": "Permissions for plot windows",
+  "windows": ["figure-*"],
+  "permissions": ["core:event:default"]
+}

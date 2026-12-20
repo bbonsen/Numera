@@ -10,6 +10,8 @@ use numera_kernel::Kernel;
 use serde_json::Value as Json;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 type Reply = Sender<Result<Json, String>>;
 
@@ -41,6 +43,196 @@ async fn kernel(cmd: String, args: Json, state: tauri::State<'_, KernelHandle>) 
         .map_err(|e| e.to_string())?
 }
 
+/// Menu item ids starting with this show or hide a part of the window; the rest of the id
+/// is the setting in `ui/settings.js` that holds its state.
+const PANE_PREFIX: &str = "pane:";
+
+/// The check marks in the View menu.
+struct ViewMenu {
+    editor: CheckMenuItem<tauri::Wry>,
+    console: CheckMenuItem<tauri::Wry>,
+}
+
+/// The UI owns the state (it is a saved setting) and reports it here after every change.
+#[tauri::command]
+fn set_view_menu(editor: bool, console: bool, view: tauri::State<'_, ViewMenu>) -> Result<(), String> {
+    view.editor.set_checked(editor).and_then(|_| view.console.set_checked(console)).map_err(|e| e.to_string())
+}
+
+/// Labels of plot windows start with this; `capabilities/figure.json` names them too.
+const FIGURE_PREFIX: &str = "figure-";
+
+/// Show figure `id` in the plot window `key`, opening it if needed. The window loads the
+/// figure from the kernel itself (`ui/figure-window.js`). `activate` also gives it the keyboard.
+/// Async, because creating a window in a
+/// synchronous command deadlocks on Windows.
+#[tauri::command]
+async fn show_figure(
+    app: tauri::AppHandle,
+    key: String,
+    id: u64,
+    title: String,
+    width: f64,
+    height: f64,
+    activate: bool,
+) -> Result<(), String> {
+    let label = format!("{FIGURE_PREFIX}{key}");
+    let show = || -> tauri::Result<()> {
+        if let Some(w) = app.get_webview_window(&label) {
+            w.set_title(&title)?;
+            app.emit_to(&label, "show-figure", id)?;
+            if w.is_minimized()? {
+                w.unminimize()?;
+            }
+            if activate {
+                return w.set_focus();
+            }
+            // Raise it but leave the keyboard where it is, so a cell can be run again and again.
+            w.set_always_on_top(true)?;
+            return w.set_always_on_top(false);
+        }
+        // Staggered over the main window, and without taking the keyboard from it.
+        let n = app.webview_windows().keys().filter(|l| l.starts_with(FIGURE_PREFIX)).count();
+        let mut w = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(format!("figure.html?id={id}").into()))
+            .title(&title)
+            .inner_size(width, height)
+            .min_inner_size(240.0, 180.0)
+            .focused(activate);
+        if let Some(main) = app.get_webview_window("main") {
+            let at = main.outer_position()?.to_logical::<f64>(main.scale_factor()?);
+            let step = 60.0 + 28.0 * (n % 12) as f64;
+            w = w.position(at.x + 280.0 + step, at.y + step);
+        }
+        w.build().map(|_| ())
+    };
+    show().map_err(|e| e.to_string())
+}
+
+/// Menu item ids starting with this are file commands; the rest of the id is the command for
+/// `fileCommand` in `ui/app.js`.
+const FILE_PREFIX: &str = "file:";
+
+/// File › Open Recent.
+struct RecentMenu(Submenu<tauri::Wry>);
+
+#[derive(serde::Deserialize)]
+struct RecentFile {
+    path: String,
+    title: String,
+}
+
+/// The UI keeps the list of recent files and sends it here after every change.
+#[tauri::command]
+fn set_recent_menu(app: tauri::AppHandle, files: Vec<RecentFile>, menu: tauri::State<'_, RecentMenu>) -> Result<(), String> {
+    fill_recent(&app, &menu.0, &files).map_err(|e| e.to_string())
+}
+
+fn fill_recent(app: &tauri::AppHandle, menu: &Submenu<tauri::Wry>, files: &[RecentFile]) -> tauri::Result<()> {
+    while menu.remove_at(0)?.is_some() {}
+    if files.is_empty() {
+        return menu.append(&MenuItem::new(app, "No Recent Files", false, None::<&str>)?);
+    }
+    for f in files {
+        menu.append(&menu_item(app, FILE_PREFIX, &format!("recent:{}", f.path), &f.title, None)?)?;
+    }
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&menu_item(app, FILE_PREFIX, "clear-recent", "Clear Menu", None)?)
+}
+
+/// An item with the id `prefix` + `id`. `&` marks a shortcut letter in menu text, so a
+/// literal one is doubled.
+fn menu_item(app: &tauri::AppHandle, prefix: &str, id: &str, title: &str, key: Option<&str>) -> tauri::Result<MenuItem<tauri::Wry>> {
+    MenuItem::with_id(app, format!("{prefix}{id}"), title.replace('&', "&&"), true, key)
+}
+
+/// Guides listed in the Help menu: id in `ui/help.js` and title.
+const HELP_GUIDES: &[(&str, &str)] = &[
+    ("start", "Getting Started"),
+    ("language", "Language Basics"),
+    ("notebooks", "Notebooks & Scripts"),
+    ("plots", "Plots"),
+    ("tables", "Tables & Data"),
+    ("symbolic", "Symbolic Math"),
+    ("control", "Control Systems"),
+    ("simulation", "Simulation & C Code"),
+    ("export", "Export"),
+    ("keys", "Keyboard Shortcuts"),
+];
+
+/// Menu item ids starting with this open the Help window; the rest of the id is the
+/// page for `NumeraHelp.open` (empty: wherever the window was last).
+const HELP_PREFIX: &str = "help:";
+
+/// The system's default menu, plus the file commands in File, the editor and console in View
+/// and the in-app help in Help.
+fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::default(app)?;
+    if let Some(help) = menu.get(HELP_SUBMENU_ID).and_then(|m| m.as_submenu().cloned()) {
+        let item = |page: &str, title: &str| menu_item(app, HELP_PREFIX, page, title, None);
+        let has_items = !help.items()?.is_empty();
+        let mut at = 0;
+        let mut add = |i: &dyn tauri::menu::IsMenuItem<tauri::Wry>| {
+            at += 1;
+            help.insert(i, at - 1)
+        };
+        add(&item("", "Numera Help")?)?;
+        add(&item("fn:", "Function Reference")?)?;
+        add(&PredefinedMenuItem::separator(app)?)?;
+        for (id, title) in HELP_GUIDES {
+            add(&item(&format!("guide:{id}"), title)?)?;
+        }
+        if has_items {
+            add(&PredefinedMenuItem::separator(app)?)?;
+        }
+    }
+
+    let pane = |key: &str, title: &str| {
+        CheckMenuItem::with_id(app, format!("{PANE_PREFIX}{key}"), title, true, true, None::<&str>)
+    };
+    let view = ViewMenu { editor: pane("showEditor", "Editor")?, console: pane("showConsole", "Console")? };
+    let find = |title: &str| -> tauri::Result<Option<(usize, Submenu<tauri::Wry>)>> {
+        let items = menu.items()?;
+        let mut subs = items.iter().enumerate().filter_map(|(i, m)| Some((i, m.as_submenu()?.clone())));
+        Ok(subs.find(|(_, s)| s.text().is_ok_and(|t| t == title)))
+    };
+    // Only macOS has a View menu by default; elsewhere it goes after Edit.
+    match find("View")? {
+        Some((_, m)) => m.insert_items(&[&view.editor, &view.console, &PredefinedMenuItem::separator(app)?], 0)?,
+        None => {
+            let at = find("Edit")?.map_or(0, |(i, _)| i + 1);
+            menu.insert(&Submenu::with_items(app, "View", true, &[&view.editor, &view.console])?, at)?;
+        }
+    }
+    app.manage(view);
+
+    let file = |id: &str, title: &str, key: Option<&str>| menu_item(app, FILE_PREFIX, id, title, key);
+    let recent = Submenu::new(app, "Open Recent", true)?;
+    fill_recent(app, &recent, &[])?;
+    let file_items: [&dyn tauri::menu::IsMenuItem<tauri::Wry>; 11] = [
+        &file("new", "New Notebook", Some("CmdOrCtrl+N"))?,
+        &file("new-script", "New Script", Some("CmdOrCtrl+Shift+N"))?,
+        &file("new-model", "New Block Diagram", None)?,
+        &PredefinedMenuItem::separator(app)?,
+        &file("open", "Open…", Some("CmdOrCtrl+O"))?,
+        &recent,
+        &PredefinedMenuItem::separator(app)?,
+        &file("save", "Save", Some("CmdOrCtrl+S"))?,
+        &file("save-as", "Save As…", Some("CmdOrCtrl+Shift+S"))?,
+        &PredefinedMenuItem::separator(app)?,
+        &file("export", "Export…", None)?,
+    ];
+    // Linux has no File menu by default; elsewhere it already holds Close (and Quit).
+    match find("File")? {
+        Some((_, m)) => {
+            m.insert_items(&file_items, 0)?;
+            m.insert(&PredefinedMenuItem::separator(app)?, file_items.len())?;
+        }
+        None => menu.insert(&Submenu::with_items(app, "File", true, &file_items)?, 0)?,
+    }
+    app.manage(RecentMenu(recent));
+    Ok(menu)
+}
+
 fn main() {
     // Apps launched from Finder or the Start menu start in `/` (or a system folder);
     // the Files tab and relative paths are more useful from the home folder.
@@ -52,8 +244,39 @@ fn main() {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .menu(build_menu)
+        // Plot windows do not outlive the main window.
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.app_handle().exit(0);
+            }
+        })
+        .on_menu_event(|app, event| {
+            // File, Help and View act on the main window, also when a plot window is in front.
+            if let (true, Some(main)) = (event.id().as_ref().contains(':'), app.get_webview_window("main")) {
+                let _ = main.set_focus();
+            }
+            if let Some(page) = event.id().as_ref().strip_prefix(HELP_PREFIX) {
+                let _ = app.emit("open-help", page);
+            } else if let Some(key) = event.id().as_ref().strip_prefix(PANE_PREFIX) {
+                let _ = app.emit("toggle-pane", key);
+            } else if let Some(cmd) = event.id().as_ref().strip_prefix(FILE_PREFIX) {
+                let _ = app.emit("file-command", cmd);
+            }
+        })
         .manage(KernelHandle(Mutex::new(spawn_kernel())))
-        .invoke_handler(tauri::generate_handler![kernel])
+        .invoke_handler(tauri::generate_handler![kernel, set_view_menu, set_recent_menu, show_figure])
         .run(tauri::generate_context!())
         .expect("error while running Numera");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn help_menu_lists_every_guide() {
+        let js = include_str!("../../../ui/help.js");
+        let guides: Vec<&str> =
+            js.lines().filter_map(|l| l.strip_prefix("      id: \"")?.strip_suffix("\",")).collect();
+        assert_eq!(guides, super::HELP_GUIDES.iter().map(|g| g.0).collect::<Vec<_>>());
+    }
 }

@@ -3597,6 +3597,7 @@ name = "numera-app"
 version = "0.1.0"
 dependencies = [
  "numera-kernel",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",
