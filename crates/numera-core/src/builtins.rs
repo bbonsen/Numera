@@ -1,5 +1,6 @@
 //! The standard library of builtin functions.
 
+use crate::complex::complex_val;
 use crate::error::{Error, Result};
 use crate::interp::{hcat, Interpreter};
 use crate::matrix::Matrix;
@@ -45,12 +46,25 @@ fn dims(a: &[Value]) -> Result<(usize, usize)> {
     }
 }
 
-/// Apply `f` to each column (or to the whole vector), producing a row vector.
+/// Apply `f` to each column (or to the whole vector, or `[]`), producing a row vector.
 fn reduce(m: &Matrix, f: impl Fn(&[f64]) -> f64) -> Matrix {
-    if m.rows == 1 || m.cols == 1 {
+    if m.rows == 1 || m.cols == 1 || (m.rows == 0 && m.cols == 0) {
         return Matrix::scalar(f(&m.data));
     }
     Matrix::row_vec((0..m.cols).map(|c| f(&m.data[c * m.rows..(c + 1) * m.rows])).collect())
+}
+
+/// `f(A)` or `f(A, dim)`: reduce along dimension 1 (columns) or 2 (rows).
+fn reduce_dim(a: &[Value], f: impl Fn(&[f64]) -> f64) -> Result<Matrix> {
+    let m = mat(a, 0)?;
+    match a.get(1) {
+        None => Ok(reduce(&m, f)),
+        Some(_) => match scal(a, 1)? {
+            1.0 => Ok(Matrix::row_vec((0..m.cols).map(|c| f(&m.data[c * m.rows..(c + 1) * m.rows])).collect())),
+            2.0 => Ok(Matrix::col_vec((0..m.rows).map(|r| f(&(0..m.cols).map(|c| m.get(r, c)).collect::<Vec<_>>())).collect())),
+            d => Err(Error::msg(format!("dimension must be 1 or 2, got {}", fmt_num(d)))),
+        },
+    }
 }
 
 fn next_u64(it: &mut Interpreter) -> u64 {
@@ -231,10 +245,10 @@ pub fn register_all(it: &mut Interpreter) {
     });
 
     // ---- reductions ----
-    it.register("sum", "sum(A) — sum of a vector, or of each column", |_, a, _| num(reduce(&mat(&a, 0)?, |v| v.iter().sum())));
-    it.register("prod", "prod(A) — product of a vector, or of each column", |_, a, _| num(reduce(&mat(&a, 0)?, |v| v.iter().product())));
-    it.register("mean", "mean(A) — average of a vector, or of each column", |_, a, _| {
-        num(reduce(&mat(&a, 0)?, |v| v.iter().sum::<f64>() / v.len() as f64))
+    it.register("sum", "sum(A) — sum of a vector, or of each column; sum(A, 2) — of each row", |_, a, _| num(reduce_dim(&a, |v| v.iter().sum())?));
+    it.register("prod", "prod(A) — product of a vector, or of each column; prod(A, 2) — of each row", |_, a, _| num(reduce_dim(&a, |v| v.iter().product())?));
+    it.register("mean", "mean(A) — average of a vector, or of each column; mean(A, 2) — of each row", |_, a, _| {
+        num(reduce_dim(&a, |v| v.iter().sum::<f64>() / v.len() as f64)?)
     });
     it.register("std", "std(A) — sample standard deviation (n−1)", |_, a, _| {
         num(reduce(&mat(&a, 0)?, |v| {
@@ -250,19 +264,22 @@ pub fn register_all(it: &mut Interpreter) {
             v.iter().map(|x| (x - mu).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)
         }))
     });
-    it.register("median", "median(A) — median of a vector, or of each column", |_, a, _| {
-        num(reduce(&mat(&a, 0)?, |v| {
+    it.register("median", "median(A) — median of a vector, or of each column; median(A, 2) — of each row", |_, a, _| {
+        num(reduce_dim(&a, |v| {
             let mut s = v.to_vec();
             s.sort_by(|a, b| a.total_cmp(b));
             let n = s.len();
             if n == 0 { f64::NAN } else if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
-        }))
+        })?)
     });
-    it.register("any", "any(A) — true if any element is non-zero", |_, a, _| {
-        one(Value::Bool(reduce(&mat(&a, 0)?, |v| v.iter().any(|&x| x != 0.0) as u8 as f64)))
+    it.register("any", "any(A) — true if any element is non-zero (per column for a matrix; any(A, 2) per row)", |_, a, _| {
+        one(Value::Bool(reduce_dim(&a, |v| v.iter().any(|&x| x != 0.0) as u8 as f64)?))
     });
-    it.register("all", "all(A) — true if all elements are non-zero", |_, a, _| {
-        one(Value::Bool(reduce(&mat(&a, 0)?, |v| v.iter().all(|&x| x != 0.0) as u8 as f64)))
+    it.register("all", "all(A) — true if all elements are non-zero (per column for a matrix; all(A, 2) per row)", |_, a, _| {
+        one(Value::Bool(reduce_dim(&a, |v| v.iter().all(|&x| x != 0.0) as u8 as f64)?))
+    });
+    it.register("xor", "xor(a, b) — true where exactly one of a and b is non-zero", |_, a, _| {
+        one(Value::Bool(mat(&a, 0)?.zip(&mat(&a, 1)?, "xor", |p, q| ((p != 0.0) != (q != 0.0)) as u8 as f64)?))
     });
     it.register("cumsum", "cumsum(v) — cumulative sum", |_, a, _| {
         let m = mat(&a, 0)?;
@@ -405,7 +422,7 @@ pub fn register_all(it: &mut Interpreter) {
     );
     it.register(
         "eig",
-        "eig(A) — eigenvalues; [V, D] = eig(A) — eigenvectors in V, eigenvalues on the diagonal of D.\n  Complex eigenvalues: eig(A, \"parts\") returns [real, imaginary] columns\n  (complex numbers are not a value type yet).",
+        "eig(A) — eigenvalues (complex where needed); [V, D] = eig(A) — eigenvectors in V, eigenvalues on the diagonal of D.\n  eig(A, \"parts\") returns the eigenvalues as [real, imaginary] columns.",
         |_, a, nargout| {
             let m = mat(&a, 0)?;
             let parts = matches!(a.get(1), Some(Value::Str(s)) if s == "parts");
@@ -420,16 +437,19 @@ pub fn register_all(it: &mut Interpreter) {
                 return num(Matrix::col_vec(m.eig_symmetric()?));
             }
             let (vr, vi, vals) = m.eigen_general()?;
-            if !all_real(&vals) {
-                return Err(Error::msg("the eigenvalues are complex, and complex numbers are not supported yet")
-                    .hint("eig(A, \"parts\") returns them as [real, imaginary] columns"));
+            if all_real(&vals) {
+                let re: Vec<f64> = vals.iter().map(|v| v.0).collect();
+                if nargout >= 2 {
+                    return Ok(vec![Value::Num(vr), Value::Num(diag_matrix(&re))]);
+                }
+                return num(Matrix::col_vec(re));
             }
-            let re: Vec<f64> = vals.iter().map(|v| v.0).collect();
             if nargout >= 2 {
-                let _ = vi;
-                return Ok(vec![Value::Num(vr), Value::Num(diag_matrix(&re))]);
+                let re: Vec<f64> = vals.iter().map(|v| v.0).collect();
+                let im: Vec<f64> = vals.iter().map(|v| v.1).collect();
+                return Ok(vec![complex_val(vr, vi), complex_val(diag_matrix(&re), diag_matrix(&im))]);
             }
-            num(Matrix::col_vec(re))
+            one(crate::complex::from_pairs(&vals))
         },
     );
     it.register("svd", "s = svd(A) — singular values, largest first; [U, S, V] = svd(A) — A = U*S*V'", |_, a, nargout| {
@@ -479,7 +499,7 @@ pub fn register_all(it: &mut Interpreter) {
     it.register("expm", "expm(A) — matrix exponential e^A (e.g. for x(t) = expm(A*t) * x0)", |_, a, _| num(expm(&mat(&a, 0)?)?));
     it.register(
         "roots",
-        "roots(p) — roots of the polynomial with coefficients p (highest power first).\n  Complex roots: roots(p, \"parts\") returns [real, imaginary] columns.",
+        "roots(p) — roots of the polynomial with coefficients p (highest power first), complex where needed.\n  roots(p, \"parts\") returns them as [real, imaginary] columns.",
         |_, a, _| {
             let p: Vec<f64> = mat(&a, 0)?.data.into_iter().skip_while(|&c| c == 0.0).collect();
             let parts = matches!(a.get(1), Some(Value::Str(s)) if s == "parts");
@@ -502,19 +522,16 @@ pub fn register_all(it: &mut Interpreter) {
             if parts {
                 return num(pairs_matrix(&vals));
             }
-            if !all_real(&vals) {
-                return Err(Error::msg("the roots are complex, and complex numbers are not supported yet")
-                    .hint("roots(p, \"parts\") returns them as [real, imaginary] columns"));
-            }
-            num(Matrix::col_vec(vals.iter().map(|v| v.0).collect()))
+            one(crate::complex::from_pairs(&vals))
         },
     );
-    it.register("poly", "poly(A) — characteristic polynomial of a square matrix; poly(r) — polynomial with roots r", |_, a, _| {
-        let m = mat(&a, 0)?;
-        let vals: Vec<(f64, f64)> = if m.rows == m.cols && m.rows > 1 {
-            m.eigenvalues()?
+    it.register("poly", "poly(A) — characteristic polynomial of a square matrix; poly(r) — polynomial with roots r (complex roots in conjugate pairs)", |_, a, _| {
+        let v = arg(&a, 0)?;
+        let (rows, cols) = v.size();
+        let vals: Vec<(f64, f64)> = if rows == cols && rows > 1 {
+            v.to_matrix()?.eigenvalues()?
         } else {
-            m.data.iter().map(|&x| (x, 0.0)).collect()
+            crate::complex::to_pairs(v)?
         };
         num(Matrix::row_vec(poly_from_roots(&vals)))
     });
@@ -589,6 +606,11 @@ pub fn register_all(it: &mut Interpreter) {
             Value::Func(f) => format!("{}\n", f.describe()),
             Value::Sys(s) => s.display(""),
             Value::Table(t) => t.display(""),
+            Value::Complex(z) => crate::complex::plain(z),
+            v @ (Value::Struct(_) | Value::Cell(_)) => {
+                let d = v.display("");
+                d.split_once('\n').map_or(d.clone(), |(_, rest)| rest.to_string())
+            }
             v => {
                 let m = v.to_matrix()?;
                 if m.is_scalar() { format!("{}\n", fmt_num(m.data[0])) } else { format_matrix(&m) }
@@ -617,17 +639,53 @@ pub fn register_all(it: &mut Interpreter) {
         let rows: Vec<String> = (0..m.rows).map(|r| (0..m.cols).map(|c| fmt_num(m.get(r, c))).collect::<Vec<_>>().join(" ")).collect();
         one(Value::Str(if m.is_scalar() { rows[0].clone() } else { format!("[{}]", rows.join(";")) }))
     });
-    it.register("str2num", "str2num(s) — parse a number", |_, a, _| {
+    it.register("str2num", "str2num(s) — the number or matrix written in s, e.g. str2num(\"[1 2 3]\")", |it, a, _| {
         let s = arg(&a, 0)?.as_str()?;
-        one(Value::scalar(s.trim().parse().map_err(|_| Error::msg(format!("`{s}` is not a number")))?))
+        if let Ok(x) = s.trim().parse::<f64>() {
+            return one(Value::scalar(x));
+        }
+        // like MATLAB, evaluate the text as an expression (a number or matrix literal)
+        let bad = || Error::msg(format!("`{s}` is not a number or matrix"));
+        let stmts = crate::parser::parse(&format!("[{s}]")).map_err(|_| bad())?;
+        match stmts.as_slice() {
+            [crate::ast::Stmt { kind: crate::ast::StmtKind::Expr(e), .. }] => one(it.eval_expr(e).map_err(|_| bad())?),
+            _ => Err(bad()),
+        }
     });
-    it.register("strcmp", "strcmp(a, b) — true if the strings are equal", |_, a, _| {
-        one(Value::boolean(matches!((arg(&a, 0)?, arg(&a, 1)?), (Value::Str(x), Value::Str(y)) if x == y)))
+    it.register("strcmp", "strcmp(a, b) — true if the strings are equal; with a cell array of strings, one answer per element", |_, a, _| {
+        let eq = |x: &Value, y: &Value| matches!((x, y), (Value::Str(x), Value::Str(y)) if x == y);
+        match (arg(&a, 0)?, arg(&a, 1)?) {
+            (Value::Cell(c), Value::Cell(d)) if c.numel() == d.numel() => {
+                one(Value::Bool(Matrix::new(c.rows, c.cols, c.data.iter().zip(&d.data).map(|(x, y)| eq(x, y) as u8 as f64).collect())))
+            }
+            (Value::Cell(c), y) | (y, Value::Cell(c)) => one(Value::Bool(Matrix::new(c.rows, c.cols, c.data.iter().map(|x| eq(x, y) as u8 as f64).collect()))),
+            (x, y) => one(Value::boolean(eq(x, y))),
+        }
     });
     it.register("class", "class(x) — type name", |_, a, _| one(Value::Str(arg(&a, 0)?.type_name().into())));
-    it.register("error", "error(msg) — raise an error", |_, a, _| {
-        Err(Error::msg(if a.len() > 1 { sprintf(&a)? } else { arg(&a, 0)?.as_str()?.to_string() }))
-    });
+    it.register(
+        "error",
+        "error(msg) — raise an error; error(fmt, values…) formats like sprintf.\n  error(\"pkg:id\", fmt, values…) also sets the identifier that err.identifier shows in catch.",
+        |_, a, _| {
+            if let Value::Struct(s) = arg(&a, 0)? {
+                let text = |f: &str| match s.get(0, f) {
+                    Some(Value::Str(t)) => t.clone(),
+                    _ => String::new(),
+                };
+                let mut e = Error::msg(text("message"));
+                e.info.identifier = Some(text("identifier")).filter(|i| !i.is_empty());
+                return Err(e);
+            }
+            let first = arg(&a, 0)?.as_str()?;
+            let is_id = a.len() > 1 && first.contains(':') && !first.contains(char::is_whitespace) && !first.contains('%');
+            if is_id {
+                let mut e = Error::msg(sprintf(&a[1..])?);
+                e.info.identifier = Some(first.to_string());
+                return Err(e);
+            }
+            Err(Error::msg(if a.len() > 1 { sprintf(&a)? } else { first.to_string() }))
+        },
+    );
     it.register("feval", "feval(f, args...) — call a function by handle or name", |it, a, nargout| {
         let f = arg(&a, 0)?.clone();
         let rest = a[1..].to_vec();
@@ -655,9 +713,15 @@ pub fn register_all(it: &mut Interpreter) {
         Ok(vec![])
     });
     it.register("clc", "clc — clear the console (no-op outside the GUI)", |_, _, _| Ok(vec![]));
-    it.register("exist", "exist(\"name\") — 1 if a variable, 2 if a function, else 0", |it, a, _| {
+    it.register("exist", "exist(\"name\") — 1 if a variable, 2 if a function (built in, defined, or a file on the path), else 0", |it, a, _| {
         let n = arg(&a, 0)?.as_str()?;
-        let r = if it.get_var(n).is_some() { 1.0 } else if it.builtin_help(n).is_some() { 2.0 } else { 0.0 };
+        let r = if it.get_var(n).is_some() {
+            1.0
+        } else if it.builtin_help(n).is_some() || it.has_function(n) || it.find_file(n).is_some() {
+            2.0
+        } else {
+            0.0
+        };
         one(Value::scalar(r))
     });
     it.register("run", "run(\"script.nm\") — run a script file in the current workspace", |it, a, _| {
@@ -678,6 +742,7 @@ pub fn register_all(it: &mut Interpreter) {
         let Some(v) = a.first() else { return it.call_named("pwd", vec![], nargout) };
         let p = v.as_str()?;
         std::env::set_current_dir(p).map_err(|e| Error::msg(format!("cannot change to `{p}`: {e}")))?;
+        it.refresh_path();
         Ok(vec![])
     });
     it.register("tic", "tic — start a stopwatch", |_, _, _| {

@@ -10,6 +10,8 @@
 
 pub mod ast;
 pub mod builtins;
+pub mod complex;
+pub mod containers;
 pub mod control;
 pub mod data;
 pub mod strings;
@@ -20,6 +22,7 @@ pub mod matrix;
 pub mod notebook;
 pub mod parser;
 pub mod plot;
+mod search_path;
 mod plot_cmds;
 pub mod symbolic;
 pub mod tex;

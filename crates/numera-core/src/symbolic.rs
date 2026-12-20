@@ -50,6 +50,8 @@ pub fn to_sym(v: &Value) -> Result<SymMatrix> {
             let parts = a.data.iter().map(|s| str2sym(s).map(|m| m.data[0].clone())).collect::<Result<Vec<_>>>()?;
             Ok(SymMatrix::new(a.rows, a.cols, parts))
         }
+        Value::Complex(_) => Err(Error::msg("complex numbers are not supported in symbolic expressions yet")),
+        other => Err(Error::msg(format!("cannot turn a {} into a symbolic expression", other.type_name()))),
     }
 }
 

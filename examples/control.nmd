@@ -71,7 +71,7 @@ step(cl / dcgain(cl))
 `place` puts the closed-loop poles exactly where we ask; here a damping ratio of 0.7:
 
 ```numera
-Kp = place(A, B, [-3 3; -3 -3])
+Kp = place(A, B, [-3+3i, -3-3i])
 pole(ss(A - B*Kp, B, Cm, 0))
 ```
 

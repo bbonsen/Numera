@@ -100,10 +100,22 @@ Numera's standard library rather than emulated.
   `cargo run --release -p numera-core --example bench_linalg` times the main operations; on an
   Apple M5 Max, faer is about 26× faster than the old hand-written loops for a 1000×1000
   product (5.7 ms) and 14× faster for `A\b` (16 ms). Sparse matrices via `faer::sparse` later.
-- Complex numbers, integer types, and `single` arrive after the core types are stable. Until
-  then, complex eigenvalues and roots come back as `[real, imaginary]` columns with
-  `eig(A, "parts")` and `roots(p, "parts")`; without `"parts"` a complex result is an error
-  that says so.
+- **Types:** `Value` holds real and logical matrices, strings, function handles, struct
+  arrays and cell arrays (`containers.rs`, column-major like `Matrix`), complex arrays
+  (`complex.rs`: a pair of real matrices; results with no imaginary part turn real again),
+  plus LTI systems, tables and symbolic values. Container indexing and assignment reuse the
+  numeric code on a matrix of element positions, so growing, deleting and `end` behave the
+  same everywhere. Assignment targets are paths (`s.a{2}(3) = v`) applied recursively.
+  Complex linear algebra goes through the real 2n×2n form. `eig(A, "parts")` and
+  `roots(p, "parts")` still give `[real, imaginary]` columns. Integer types, `single` and
+  N-d arrays are not planned yet.
+- **Errors** carry line, column, the source line (shown with a caret), the function stack and
+  an identifier for `try/catch`. The interpreter parses with `Expr::At` column wrappers
+  (`parse_with_positions`); plain `parse` stays wrapper-free for other users of the AST.
+- **Function files:** a name that is not a variable or a defined function is looked up as
+  `name.nm` or `name.m` in the current folder and then on the `addpath` search path, before
+  builtins (as in MATLAB, a file shadows a builtin). Other functions in the file are local to
+  it; a file without `function` is a script. Parsed files are cached by modification time.
 
 ---
 
@@ -294,8 +306,8 @@ several variables, Gruntz-style limits for nested exponentials (`e^(e^x)`), `ila
 non-rational functions (`atan(1/s)`, `log`), `int` of `heaviside`/`dirac` against general
 integrands and of special functions (erf, Ei), multivariate factorization
 (Zassenhaus/Hensel lifting), nonlinear systems (Gröbner bases or resultants), Risch for
-integrals of exp/log towers, and complex numbers as a value type so `double` can return
-complex roots.
+integrals of exp/log towers, and complex values in symbolic expressions (`double` and the
+numeric side already support complex numbers).
 
 ---
 
@@ -595,7 +607,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | Phase | Deliverable |
 |---|---|
 | **0 — Foundations** | ✅ Workspace, language MVP, REPL, script runner, Markdown notebook runner, SVG plots, MCP server, block simulator (RK4), C codegen MVP. |
-| **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). ✅ Anonymous functions and `@name` handles, `help`. Next: complex numbers, structs/cells, `switch`/`try`, function files on a path, error messages with carets, test suite against Octave outputs. |
+| **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). ✅ Anonymous functions and `@name` handles, `help`. ✅ `switch`/`case`/`otherwise`, `try`/`catch err` with identifiers and `rethrow`. ✅ Error messages with a caret under the failing column. ✅ Structs (nested fields, dynamic fields, struct arrays) and cell arrays (`c{i}`, cs-lists, `cellfun`/`arrayfun`). ✅ Function files on a search path (`addpath`, local functions, scripts). ✅ Complex numbers (`3 + 4i`, arithmetic, linear algebra, `eig`/`roots`/`pole` return complex values). ✅ Octave-compatibility test suite (`tests/octave_compat.rs`). ✅ `varargin`/`varargout`. Next: `inputParser`-style options, string arrays vs char, `containers.Map`, complex `sin`/`cos`/… and complex values in tables and symbolic expressions. |
 | **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, HTML export, browser mode. ✅ File browser. ✅ Icon toolbar, Help window (guides and function reference), Settings tab (theme, sizes, start folder). ✅ Export to PDF and ODT. ✅ CI (tests and clippy) and release builds of installers and CLI archives for macOS (Apple Silicon, Intel), Windows and Linux on GitHub Actions. Next: CodeMirror editor, interrupting long runs, code signing and notarization. |
 | **3 — Plots & data** | ✅ 20+ SVG plot types (histogram, area, errorbar, stem, pie, boxplot, contour/contourf, imagesc/heatmap with viridis colorbar, surf/mesh, quiver, polarplot), `subplot`, `hold on`, limits, `axis equal`, legend location, line specs, figure size (§6). ✅ Tables with CSV IO, column access, masks, `summary`, `sortrows`, `groupsummary`, joins, plotting from columns (§7). ✅ Parquet and Arrow IPC in `numera-data` (arrow-rs, not Polars: §7), string arrays, PNG/PDF/SVG files (`saveas`, `print`, `exportgraphics`), interactive plots in the app (hover readout, zoom, pan, reset; Bode and other control plots included) (§6). Next: lazy/out-of-core queries, HDF5/MAT/Excel, dates, WebGL for huge series, 3-D rotation, `violin`/`pzmap`, more colormaps. **Images:** `imread` of PNG, JPEG and TIFF into matrices (gray H×W, color H×W×3, 8/16-bit and float, with N-D arrays or per-channel matrices until then), `imwrite` back to PNG, JPEG (quality) and TIFF (16-bit, float); `imshow`/`image` with colormaps and true color; basic processing (`imresize`, `rgb2gray`, `imfilter`/`conv2`, `imrotate`, histogram). **Maps:** geographic plots (`geoplot`, `geoscatter`, `geodensity`) on map projections (equirectangular, Mercator), coastline/border outlines, offline tile backgrounds, raster maps with lat/lon axes, GeoTIFF and GeoJSON import. |
 | **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). ✅ Part 2: `limit` (series, one-sided, at ±∞), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of `tf`), `dsolve` (constant-coefficient linear of any order, first-order linear, separable, linear systems; initial conditions), assumptions used by `simplify`/`solve`, symbolic functions `syms y(t)` (§5.2). Next: variable-coefficient ODEs, functions of several variables, nested-exponential limits, multivariate factorization, nonlinear systems (§5.2) |

@@ -39,7 +39,7 @@ pub fn place(a: &Matrix, b: &Matrix, p: &[(f64, f64)]) -> Result<Matrix> {
         return Err(Error::msg(format!("give {n} desired poles (one per state), got {}", p.len())));
     }
     if !poly::conjugate_pairs(p) {
-        return Err(Error::msg("complex poles must come in conjugate pairs").hint("give [re im] rows for both, e.g. [-1 2; -1 -2]"));
+        return Err(Error::msg("complex poles must come in conjugate pairs").hint("give both, e.g. [-1+2i, -1-2i]"));
     }
     if m == 1 {
         // Ackermann: K = [0 … 0 1] Wc^-1 φ(A)

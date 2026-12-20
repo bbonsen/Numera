@@ -1,0 +1,240 @@
+//! Octave/MATLAB compatibility: small programs with the results Octave and MATLAB give,
+//! checked by hand against their documented behaviour (Octave is not run here).
+//!
+//! Each case is `(code, variable, expected)`. A failing case names the code, so the
+//! table doubles as a list of the semantics Numera promises to share with m-script.
+//!
+//! Known, deliberate differences (not tested here): text in '…' and "…" is one string
+//! type, so `class('a')` is "string" rather than "char"; there are no integer types or
+//! N-d arrays; `disp` and matrix display use Numera's own number format.
+
+use numera_core::{Interpreter, Value};
+
+enum Want {
+    /// Values in column-major order, compared to 1e-9 (NaN matches NaN).
+    N(&'static [f64]),
+    /// Size, then values.
+    S((usize, usize), &'static [f64]),
+    T(&'static str),
+    /// Logical with these values.
+    B(&'static [f64]),
+    /// Real and imaginary parts.
+    C(&'static [f64], &'static [f64]),
+}
+use Want::*;
+
+const CASES: &[(&str, &str, Want)] = &[
+    // ---- arithmetic and precedence ----
+    ("x = -2^2;", "x", N(&[-4.0])),
+    ("x = 2^3^2;", "x", N(&[64.0])), // ^ is left-associative
+    ("x = 2^-1;", "x", N(&[0.5])),
+    ("x = 7/2;", "x", N(&[3.5])),
+    ("x = 1 - 2 - 3;", "x", N(&[-4.0])),
+    ("x = -3:-1;", "x", N(&[-3.0, -2.0, -1.0])),
+    ("x = ~0 + 1;", "x", N(&[2.0])),
+    ("x = 1/0;", "x", N(&[f64::INFINITY])),
+    ("x = -1/0;", "x", N(&[f64::NEG_INFINITY])),
+    ("x = 0/0;", "x", N(&[f64::NAN])),
+    ("x = Inf - Inf;", "x", N(&[f64::NAN])),
+    ("x = NaN == NaN;", "x", B(&[0.0])),
+    ("x = 0.1 + 0.2 == 0.3;", "x", B(&[0.0])),
+    ("x = true + true;", "x", N(&[2.0])),
+    ("x = class(true + true);", "x", T("double")),
+    ("x = class(1 == 1);", "x", T("logical")),
+    ("x = [1 2 3] .* [4 5 6];", "x", N(&[4.0, 10.0, 18.0])),
+    ("x = [1 2; 3 4] * [5; 6];", "x", N(&[17.0, 39.0])),
+    ("x = [2 4] ./ [1 2];", "x", N(&[2.0, 2.0])),
+    ("x = 2 .\\ [4 6];", "x", N(&[2.0, 3.0])),
+    ("x = [1 2 3] + [10; 20];", "x", S((2, 3), &[11.0, 21.0, 12.0, 22.0, 13.0, 23.0])), // broadcasting
+    ("x = [1 2; 3 4]^2;", "x", N(&[7.0, 15.0, 10.0, 22.0])),
+    ("x = [1 2; 3 4] .^ 2;", "x", N(&[1.0, 9.0, 4.0, 16.0])),
+    ("x = [4 -2; 1 1] \\ [2; 3];", "x", N(&[4.0 / 3.0, 5.0 / 3.0])),
+    ("x = [1 2] / [1 2; 3 4];", "x", N(&[1.0, 0.0])),
+    ("x = xor(true, false);", "x", B(&[1.0])),
+    // ---- matrix literals and whitespace ----
+    ("x = [1 -2];", "x", N(&[1.0, -2.0])),
+    ("x = [1 - 2];", "x", N(&[-1.0])),
+    ("x = [1 , 2\n3 , 4];", "x", S((2, 2), &[1.0, 3.0, 2.0, 4.0])),
+    ("a = [1 2]; x = [a' a'];", "x", S((2, 2), &[1.0, 2.0, 1.0, 2.0])),
+    ("x = [[] 1 [] 2];", "x", N(&[1.0, 2.0])),
+    ("x = size([]);", "x", N(&[0.0, 0.0])),
+    ("x = size(zeros(3, 0));", "x", N(&[3.0, 0.0])),
+    // ---- ranges ----
+    ("x = size(1:0);", "x", N(&[1.0, 0.0])),
+    ("x = numel(0:0.1:0.3);", "x", N(&[4.0])),
+    ("x = 10:-3:1;", "x", N(&[10.0, 7.0, 4.0, 1.0])),
+    ("x = linspace(0, 1, 5);", "x", N(&[0.0, 0.25, 0.5, 0.75, 1.0])),
+    // ---- rounding and remainders ----
+    ("x = round([-2.5 2.5 -0.5]);", "x", N(&[-3.0, 3.0, -1.0])),
+    ("x = fix([-2.7 2.7]);", "x", N(&[-2.0, 2.0])),
+    ("x = floor(-2.5);", "x", N(&[-3.0])),
+    ("x = ceil(-2.5);", "x", N(&[-2.0])),
+    ("x = mod(-1, 3);", "x", N(&[2.0])),
+    ("x = mod(7, -3);", "x", N(&[-2.0])),
+    ("x = mod(5, 0);", "x", N(&[5.0])),
+    ("x = rem(-7, 3);", "x", N(&[-1.0])),
+    ("x = rem(10, 4);", "x", N(&[2.0])),
+    ("x = sign([-2 0 3]);", "x", N(&[-1.0, 0.0, 1.0])),
+    ("x = hypot(3, 4);", "x", N(&[5.0])),
+    // ---- indexing ----
+    ("A = [1 2 3; 4 5 6]; x = A(:)';", "x", N(&[1.0, 4.0, 2.0, 5.0, 3.0, 6.0])),
+    ("A = [1 2 3; 4 5 6]; x = A(end, end);", "x", N(&[6.0])),
+    ("A = [1 2 3; 4 5 6]; x = A(end);", "x", N(&[6.0])),
+    ("A = [1 2 3; 4 5 6]; x = A(2, :);", "x", N(&[4.0, 5.0, 6.0])),
+    ("A = [1 2 3; 4 5 6]; x = A(:, [1 3]);", "x", S((2, 2), &[1.0, 4.0, 3.0, 6.0])),
+    ("A = [1 2 3; 4 5 6]; A(2, :) = []; x = A;", "x", S((1, 3), &[1.0, 2.0, 3.0])),
+    ("A = [1 2 3; 4 5 6]; A(:, 2) = []; x = A;", "x", S((2, 2), &[1.0, 4.0, 3.0, 6.0])),
+    ("v = 1:5; x = v(v > 2 & v < 5);", "x", N(&[3.0, 4.0])),
+    ("v = 1:5; v(v > 3) = 0; x = v;", "x", N(&[1.0, 2.0, 3.0, 0.0, 0.0])),
+    ("x = []; x(3) = 1;", "x", S((1, 3), &[0.0, 0.0, 1.0])),
+    ("A = eye(2); A(3, 3) = 9; x = A;", "x", S((3, 3), &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 9.0])),
+    ("A = [1 2; 3 4]; A(:, end + 1) = [5; 6]; x = size(A);", "x", N(&[2.0, 3.0])),
+    ("v = [5 6 7]; x = v([true false true]);", "x", N(&[5.0, 7.0])),
+    ("v = 10:10:50; x = v(end - 1:end);", "x", N(&[40.0, 50.0])),
+    // ---- shape functions ----
+    ("x = reshape(1:6, 2, 3);", "x", S((2, 3), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])),
+    ("x = repmat([1 2], 2, 2);", "x", S((2, 4), &[1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0])),
+    ("x = length(zeros(3, 7));", "x", N(&[7.0])),
+    ("x = numel(zeros(3, 7));", "x", N(&[21.0])),
+    ("x = isempty(zeros(0, 3));", "x", B(&[1.0])),
+    ("x = diag([1 2]);", "x", S((2, 2), &[1.0, 0.0, 0.0, 2.0])),
+    ("x = diag([1 2; 3 4]);", "x", N(&[1.0, 4.0])),
+    ("x = size(ones(2, 3));", "x", N(&[2.0, 3.0])),
+    // ---- reductions ----
+    ("x = sum([1 2; 3 4]);", "x", N(&[4.0, 6.0])),
+    ("x = sum([1 2; 3 4], 2);", "x", S((2, 1), &[3.0, 7.0])),
+    ("x = sum([1 2 3]);", "x", N(&[6.0])),
+    ("x = prod([1 2 3 4]);", "x", N(&[24.0])),
+    ("x = mean([1 2; 3 4]);", "x", N(&[2.0, 3.0])),
+    ("x = cumsum([1 2 3]);", "x", N(&[1.0, 3.0, 6.0])),
+    ("x = cumsum([1 2; 3 4]);", "x", S((2, 2), &[1.0, 4.0, 2.0, 6.0])),
+    ("x = diff([1 4 9 16]);", "x", N(&[3.0, 5.0, 7.0])),
+    ("x = max([3 1 4 1 5]);", "x", N(&[5.0])),
+    ("[m, k] = max([3 1 4 1 5]); x = k;", "x", N(&[5.0])),
+    ("[m, k] = min([3 1 4 1 5]); x = k;", "x", N(&[2.0])), // first of equal minima
+    ("x = max([1 5; 7 2]);", "x", N(&[7.0, 5.0])),
+    ("x = max([1 5 2], 3);", "x", N(&[3.0, 5.0, 3.0])),
+    ("x = sort([3 1 2], \"descend\");", "x", N(&[3.0, 2.0, 1.0])),
+    ("[s, k] = sort([3 1 2]); x = k;", "x", N(&[2.0, 3.0, 1.0])),
+    ("x = find([0 1 0 1]);", "x", N(&[2.0, 4.0])),
+    ("x = any([0 0 1]);", "x", B(&[1.0])),
+    ("x = all([1 1 0]);", "x", B(&[0.0])),
+    ("x = all([]);", "x", B(&[1.0])),
+    ("x = any([]);", "x", B(&[0.0])),
+    ("x = median([1 3 2 4]);", "x", N(&[2.5])),
+    ("x = var([2 4 4 4 5 5 7 9]);", "x", N(&[32.0 / 7.0])), // normalised by N - 1
+    ("x = trapz([1 2 3]);", "x", N(&[4.0])),
+    // ---- linear algebra and polynomials ----
+    ("x = det([1 2; 3 4]);", "x", N(&[-2.0])),
+    ("x = inv([2 0; 0 4]);", "x", N(&[0.5, 0.0, 0.0, 0.25])),
+    ("x = trace([1 2; 3 4]);", "x", N(&[5.0])),
+    ("x = norm([3 4]);", "x", N(&[5.0])),
+    ("x = dot([1 2 3], [4 5 6]);", "x", N(&[32.0])),
+    ("x = cross([1 0 0], [0 1 0]);", "x", N(&[0.0, 0.0, 1.0])),
+    ("x = rank([1 2; 2 4]);", "x", N(&[1.0])),
+    ("x = polyval([1 2 3], 2);", "x", N(&[11.0])),
+    ("x = conv([1 1], [1 -1]);", "x", N(&[1.0, 0.0, -1.0])),
+    ("x = sort(roots([1 -3 2]));", "x", S((2, 1), &[1.0, 2.0])),
+    ("x = poly([2 3]);", "x", N(&[1.0, -5.0, 6.0])),
+    // ---- strings ----
+    ("x = 'it''s';", "x", T("it's")),
+    ("x = ['ab', 'cd'];", "x", T("abcd")),
+    ("x = numel('hello');", "x", N(&[5.0])),
+    ("x = upper('abc');", "x", T("ABC")),
+    ("x = strcat('a', 'b', 'c');", "x", T("abc")),
+    ("x = strcmp('a', 'a');", "x", B(&[1.0])),
+    ("x = strcmp('a', 'ab');", "x", B(&[0.0])),
+    ("x = num2str(pi);", "x", T("3.1416")),
+    ("x = num2str(42);", "x", T("42")),
+    ("x = sprintf('%d', 3);", "x", T("3")),
+    ("x = sprintf('%5.2f|', pi);", "x", T(" 3.14|")),
+    ("x = sprintf('%d,', [1 2 3]);", "x", T("1,2,3,")),
+    ("x = sprintf('%s=%d', 'n', 4);", "x", T("n=4")),
+    ("x = mat2str([1 2; 3 4]);", "x", T("[1 2;3 4]")),
+    ("x = str2num('[1 2 3]');", "x", N(&[1.0, 2.0, 3.0])),
+    ("x = double('A');", "x", N(&[65.0])),
+    ("x = 'a' + 1;", "x", N(&[98.0])),
+    ("x = isempty('');", "x", B(&[1.0])),
+    // ---- control flow and functions ----
+    ("x = 0; for k = 1:4, x = x + k; end", "x", N(&[10.0])),
+    ("x = 0; for c = [1 2; 3 4], x = x + c(1); end", "x", N(&[3.0])), // loops over columns
+    ("x = 0; for k = [], x = 1; end", "x", N(&[0.0])),
+    ("x = 0; while true, x = x + 1; if x >= 3, break; end, end", "x", N(&[3.0])),
+    ("x = 0; k = 0; while k < 5, k = k + 1; if mod(k, 2), continue; end, x = x + k; end", "x", N(&[6.0])),
+    ("if [], x = 1; else, x = 2; end", "x", N(&[2.0])), // empty is false
+    ("if [1 1 0], x = 1; else, x = 2; end", "x", N(&[2.0])), // all elements must be true
+    ("x = 0; if 1 || error('never'), x = 1; end", "x", N(&[1.0])), // short-circuit
+    ("function r = f(a, b)\n  if nargin < 2, b = 10; end\n  r = a + b;\nend\nx = f(1);", "x", N(&[11.0])),
+    ("function varargout_test = g()\n  varargout_test = nargout;\nend\nx = g();", "x", N(&[1.0])),
+    ("function [s, p] = sp(a, b)\n  s = a + b; p = a * b;\nend\n[~, x] = sp(3, 4);", "x", N(&[12.0])),
+    ("function r = va(a, varargin)\n  r = nargin + numel(varargin);\nend\nx = va(1, 2, 3);", "x", N(&[5.0])),
+    ("function varargout = vo()\n  varargout = {1, 2, 3};\nend\n[a, b] = vo(); x = a + b;", "x", N(&[3.0])),
+    ("function r = vs(varargin)\n  r = class(varargin);\nend\nx = vs();", "x", T("cell")),
+    ("f = @(x, y) x .* y + 1; x = f([1 2], 3);", "x", N(&[4.0, 7.0])),
+    ("a = 2; f = @(x) a * x; a = 100; x = f(3);", "x", N(&[6.0])), // captured at creation
+    ("f = @sin; x = f(0);", "x", N(&[0.0])),
+    ("x = feval(@plus_one_missing_ok, 1);", "x", N(&[2.0])),
+    ("switch 'abc', case {'x', 'abc'}, x = 1; otherwise, x = 2; end", "x", N(&[1.0])),
+    ("switch 3, case 1, x = 1; case {2, 3}, x = 23; end", "x", N(&[23.0])),
+    ("try, error('Octave:some-id', 'bad %d', 5); catch e, x = e.message; end", "x", T("bad 5")),
+    ("try, error('Octave:some-id', 'bad'); catch e, x = e.identifier; end", "x", T("Octave:some-id")),
+    ("try, x = 1; catch, x = 2; end", "x", N(&[1.0])),
+    // ---- structs and cells ----
+    ("s.a = 1; s.b = 'x'; x = numel(fieldnames(s));", "x", N(&[2.0])),
+    ("s = struct('a', {1, 2, 3}); x = size(s);", "x", N(&[1.0, 3.0])),
+    ("s = struct('a', {1, 2, 3}); x = [s.a];", "x", N(&[1.0, 2.0, 3.0])),
+    ("s.a.b = 5; x = s.a.b;", "x", N(&[5.0])),
+    ("s = struct(); x = isstruct(s);", "x", B(&[1.0])),
+    ("c = {1, 'two', [3 4]}; x = c{2};", "x", T("two")),
+    ("c = {1, 'two', [3 4]}; x = c{3}(2);", "x", N(&[4.0])),
+    ("c = cell(2, 3); x = size(c);", "x", N(&[2.0, 3.0])),
+    ("c = {}; c{end + 1} = 1; c{end + 1} = 2; x = numel(c);", "x", N(&[2.0])),
+    ("c = {[1 2], [], 'abc'}; x = cellfun(@isempty, c);", "x", B(&[0.0, 1.0, 0.0])),
+    ("c = {[1 2], [], 'abc'}; x = cellfun('length', c);", "x", N(&[2.0, 0.0, 3.0])),
+    ("c = {1, 2}; [a, b] = c{:}; x = a + b;", "x", N(&[3.0])),
+    ("x = iscellstr({'a', 'b'});", "x", B(&[1.0])),
+    ("x = isequal({1, 'a'}, {1, 'a'});", "x", B(&[1.0])),
+    // ---- complex numbers ----
+    ("x = abs(3 + 4i);", "x", N(&[5.0])),
+    ("x = (1 + 2i)';", "x", C(&[1.0], &[-2.0])),
+    ("x = (1 + 2i).';", "x", C(&[1.0], &[2.0])),
+    ("x = sqrt(-1);", "x", C(&[0.0], &[1.0])),
+    ("x = (1 + 2i) * (3 - 1i);", "x", C(&[5.0], &[5.0])),
+    ("x = 1i^2;", "x", N(&[-1.0])),
+    ("x = real([1+2i, 3-4i]);", "x", N(&[1.0, 3.0])),
+    ("x = imag([1+2i, 3-4i]);", "x", N(&[2.0, -4.0])),
+    ("x = isreal(1 + 0i);", "x", B(&[1.0])),
+    ("x = angle(-1);", "x", N(&[std::f64::consts::PI])),
+    ("x = exp(1i * pi / 2);", "x", C(&[0.0], &[1.0])),
+    ("x = [1+1i 2] == [1+1i 2];", "x", B(&[1.0, 1.0])),
+];
+
+fn check(code: &str, var: &str, want: &Want) -> Result<(), String> {
+    let mut it = Interpreter::new();
+    it.eval("function y = plus_one_missing_ok(x)\n  y = x + 1;\nend").unwrap();
+    it.eval(code).map_err(|e| e.to_string())?;
+    let v = it.get_var(var).ok_or_else(|| format!("`{var}` was not set"))?;
+    let close = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.is_nan() && y.is_nan()) || x == y || (x - y).abs() < 1e-9);
+    let ok = match (want, v) {
+        (N(w), Value::Num(m) | Value::Bool(m)) => close(&m.data, w),
+        (S(shape, w), Value::Num(m) | Value::Bool(m)) => (m.rows, m.cols) == *shape && close(&m.data, w),
+        (B(w), Value::Bool(m)) => close(&m.data, w),
+        (T(w), Value::Str(s)) => s == w,
+        (C(re, im), Value::Complex(z)) => close(&z.re.data, re) && close(&z.im.data, im),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("got {}", v.display(var).trim_end()))
+    }
+}
+
+#[test]
+fn octave_compatibility() {
+    let failures: Vec<String> = CASES
+        .iter()
+        .filter_map(|(code, var, want)| check(code, var, want).err().map(|e| format!("  {code:?}\n    {e}")))
+        .collect();
+    assert!(failures.is_empty(), "{} of {} cases differ from Octave:\n{}", failures.len(), CASES.len(), failures.join("\n"));
+}

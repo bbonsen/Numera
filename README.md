@@ -11,9 +11,12 @@ and an MCP server for AI agents.**
 
 | Area | Status |
 |---|---|
-| Language | Matrices, ranges, `A\b`, `'`, `.*`, `end`, logical masks, `if/for/while`, functions with multiple outputs, anonymous functions `@(x) ...`, string arrays (`["a" "b"]`, `contains`, `split`, `join`, `upper`, `==`), command syntax (`hold on`, `print -dpng f.png`), about 230 builtins (`help()` lists them) |
-| Linear algebra | Backed by [faer](https://github.com/sarah-quinones/faer-rs): `A\b` (LU; least squares via QR for tall systems), `det`, `inv`, `norm` (1, 2, Inf, `"fro"`), `rank`, `cond`, `pinv`, `eig` incl. `[V, D] = eig(A)`, `svd` incl. `[U, S, V]`, `chol`, `qr`, `lu`, `expm`, `roots`, `poly`. There is no complex type yet: `eig(A, "parts")` and `roots(p, "parts")` return complex results as `[real, imaginary]` columns |
-| Friendly errors | Line numbers and hints: *"did you mean element-wise `.*`?"*, *"did you mean `sin`?"* |
+| Language | Matrices, ranges, `A\b`, `'`, `.*`, `end`, logical masks, `if/for/while`, `switch/case/otherwise`, `try/catch err`, functions with multiple outputs and `varargin`/`varargout`, anonymous functions `@(x) ...`, string arrays (`["a" "b"]`, `contains`, `split`, `join`, `upper`, `==`), command syntax (`hold on`, `print -dpng f.png`), about 280 builtins (`help()` lists them) |
+| Structs and cells | `s.a.b = 1`, `s.(name)`, struct arrays (`s(2).x`, `[s.x]`), `struct`, `fieldnames`, `isfield`, `rmfield`; cell arrays `{1, "two"}`, `c{i}`, `c{end+1} = …`, `[a, b] = c{:}`, `cellfun`, `arrayfun`, `cell2mat`, `num2cell` |
+| Complex numbers | `3 + 4i`, `1j`, `complex(a, b)`; arithmetic, `'` (conjugate) and `.'`, `A \ b` with complex values; `abs`, `angle`, `real`, `imag`, `conj`, `isreal`; `sqrt(-4)` and `log(-1)` give complex results |
+| Function files | `addpath("lib")`, then `area(2)` runs `lib/area.nm` (or `area.m`); other functions in the file stay local; a file without `function` runs as a script |
+| Linear algebra | Backed by [faer](https://github.com/sarah-quinones/faer-rs): `A\b` (LU; least squares via QR for tall systems), `det`, `inv`, `norm` (1, 2, Inf, `"fro"`), `rank`, `cond`, `pinv`, `eig` incl. `[V, D] = eig(A)`, `svd` incl. `[U, S, V]`, `chol`, `qr`, `lu`, `expm`, `roots`, `poly`. `eig` and `roots` return complex values where needed (`"parts"` gives `[real, imaginary]` columns instead) |
+| Friendly errors | The failing line with a caret under the failing part, and hints: *"did you mean element-wise `.*`?"*, *"did you mean `sin`?"* |
 | ODEs | `ode45` (adaptive Dormand–Prince) |
 | Plots | SVG: `plot`, `scatter`, `bar`, `stairs`, `area`, `stem`, `histogram`, `errorbar`, `pie`, `boxplot`, `contour`, `contourf`, `imagesc`, `heatmap`, `surf`, `mesh`, `quiver`, `polarplot`, `semilogx`/`semilogy`/`loglog`. Viridis colorbars, `subplot(m, n, k)`, `hold on`, `xlim`/`ylim`, `axis equal`, legend location, line specs such as `"r--o"`, figure size, `view(az, el)`. Save as PNG, PDF or SVG with `saveas(gcf, "plot.png")`, `print -dpdf plot.pdf` or `exportgraphics`. In the app, plots are interactive: hover for values, drag to pan, Shift+drag or Ctrl/⌘+scroll to zoom, double-click to reset (Bode and step plots too). See `examples/data.nmd` |
 | Data | Tables: `readtable`/`writetable` for CSV, **Parquet** and **Arrow IPC/Feather**, `T.col` (text columns are string arrays), `T.new = …`, `T(T.age > 30, :)`, `T(T.city == "Oslo", :)`, `head`, `summary`, `sortrows`, `groupsummary`, `innerjoin`/`join`, `matches`; plot straight from columns with `plot(T, "x", "y")` |
@@ -118,8 +121,8 @@ G(s) = 4 / (s^2 + 2 s + 4)
 >> [y, t] = step(G);                      % ...or return the data
 ```
 
-Complex numbers are not a value type yet: `pole`, `zero` and `zpkdata` return a real column
-when every value is real and `[re im]` columns otherwise; `zpk` and `place` accept the same forms.
+`pole`, `zero` and `zpkdata` return columns that are complex where needed; `zpk` and `place`
+take complex poles such as `[-1+2i, -1-2i]` (and the older `[re im]` rows).
 
 ### Simulation and firmware
 

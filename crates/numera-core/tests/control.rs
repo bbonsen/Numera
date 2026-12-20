@@ -9,8 +9,12 @@ fn run(src: &str) -> Interpreter {
     }
     it
 }
+/// Values in column order; a complex value gives its real parts, then its imaginary parts.
 fn num(it: &Interpreter, n: &str) -> Vec<f64> {
-    it.get_var(n).unwrap_or_else(|| panic!("no variable {n}")).to_matrix().unwrap().data
+    match it.get_var(n).unwrap_or_else(|| panic!("no variable {n}")) {
+        Value::Complex(z) => z.re.data.iter().chain(&z.im.data).copied().collect(),
+        v => v.to_matrix().unwrap().data,
+    }
 }
 fn scalar(it: &Interpreter, n: &str) -> f64 {
     let v = num(it, n);
@@ -44,7 +48,7 @@ fn model_display_and_conversions() {
     close(&num(&it, "n2"), &[2.0, 3.0], 1e-9);
     close(&num(&it, "d2"), &[1.0, 4.0, 5.0, 6.0], 1e-9);
     assert_eq!(it.get_var("c"), Some(&Value::Str("zpk".into())));
-    // poles and zeros: real column, or [re im] columns when complex
+    // poles and zeros: a column, complex when needed
     let it = run("p = pole(tf(1, [1 3 2])); q = pole(tf(1, [1 2 5])); z = zero(tf([1 -1], [1 2 5]));");
     close(&num(&it, "p"), &[-1.0, -2.0], 1e-12);
     close(&num(&it, "q"), &[-1.0, -1.0, 2.0, -2.0], 1e-12);

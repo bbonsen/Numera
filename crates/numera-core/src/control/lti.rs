@@ -105,7 +105,7 @@ impl Lti {
     pub fn zpk(z: Vec<(f64, f64)>, p: Vec<(f64, f64)>, k: f64, ts: f64) -> Result<Lti> {
         if !poly::conjugate_pairs(&z) || !poly::conjugate_pairs(&p) {
             return Err(Error::msg("complex zeros and poles must come in conjugate pairs")
-                .hint("give [re im] rows for both members, e.g. [-1 2; -1 -2]"));
+                .hint("give both members, e.g. [-1+2i, -1-2i]"));
         }
         let (mut z, mut p) = (poly::clean(z), poly::clean(p));
         let order = |a: &(f64, f64), b: &(f64, f64)| b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1));

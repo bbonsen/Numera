@@ -87,6 +87,11 @@ pub fn preview(v: &Value) -> String {
         Value::Func(f) => f.describe(),
         Value::Sys(s) => s.display("").lines().next().unwrap_or_default().to_string(),
         Value::Table(t) => format!("{}×{} table: {}", t.nrows(), t.ncols(), t.names.join(", ")),
+        Value::Struct(s) if s.numel() == 1 => format!("struct: {}", s.fields.join(", ")),
+        Value::Struct(s) => format!("{}×{} struct array: {}", s.rows, s.cols, s.fields.join(", ")),
+        Value::Cell(c) => format!("{}×{} cell", c.rows, c.cols),
+        Value::Complex(z) if z.numel() == 1 => numera_core::complex::fmt_complex(z.re.data[0], z.im.data[0]),
+        Value::Complex(z) => format!("{}×{} complex", z.re.rows, z.re.cols),
         Value::Sym(m) if m.is_scalar() => {
             let s = m.data[0].to_string();
             if s.chars().count() > 60 { format!("{}…", s.chars().take(60).collect::<String>()) } else { s }
