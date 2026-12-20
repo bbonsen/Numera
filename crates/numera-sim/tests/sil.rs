@@ -262,3 +262,28 @@ fn generated_c_matches_simulation_user_blocks() {
         check_sil(&m, &format!("user_{solver}"));
     }
 }
+
+const DELAYS: &str = r#"{
+  "name": "delays", "dt": 0.01, "t_end": 3, "solver": "SOLVER",
+  "blocks": [
+    { "id": "r", "type": "step", "time": 0.1 },
+    { "id": "e", "type": "sum", "signs": "+-" },
+    { "id": "c", "type": "gain", "k": 2 },
+    { "id": "p", "type": "transfer_fn", "num": [1], "den": [0.5, 1] },
+    { "id": "d", "type": "transport_delay", "delay": 0.2 },
+    { "id": "w", "type": "sine", "frequency": 0.7 },
+    { "id": "v", "type": "mux", "inputs": 2 },
+    { "id": "dv", "type": "transport_delay", "delay": 0.035, "initial": [1, -1] },
+    { "id": "y", "type": "outport" }, { "id": "yv", "type": "outport" }
+  ],
+  "connections": [["r", "e:1"], ["d", "e:2"], ["e", "c"], ["c", "p"], ["p", "d"], ["p", "y"],
+                  ["w", "v:1"], ["p", "v:2"], ["v", "dv"], ["dv", "yv"]]
+}"#;
+
+#[test]
+fn generated_c_matches_simulation_transport_delays() {
+    for solver in ["rk4", "euler"] {
+        let m = parse_model(&DELAYS.replace("SOLVER", solver)).unwrap();
+        check_sil(&m, &format!("delays_{solver}"));
+    }
+}

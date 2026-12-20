@@ -408,8 +408,69 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             }
             Ok(json!({ "files": code.files.iter().map(|(n, c)| json!({ "name": n, "content": c })).collect::<Vec<_>>() }))
         }
+        "linearize_model" => linearize_model(args, it),
         _ => unreachable!(),
     }
+}
+
+/// Linearize the editor's model at its linearization points; the system goes into the
+/// workspace (default name `linsys`, its operating point `linsys_op`).
+fn linearize_model(args: &Json, it: &mut Interpreter) -> Result<Json, String> {
+    use numera_sim::linearize as lz;
+    let model = model_arg(args, it)?;
+    let c = numera_sim::Compiled::new(&model)?;
+    let t = args.get("t").and_then(Json::as_f64).unwrap_or(0.0);
+    let op = match args.get("op").and_then(Json::as_str).unwrap_or("initial") {
+        "trim" | "steady" => {
+            let op = lz::trim(&c, &lz::TrimSpec { t, ..Default::default() })?;
+            if op.residual.is_nan() || op.residual > 1e-6 {
+                return Err(format!("no steady state found (the equations are left at {:.3e}); try the initial state or a time", op.residual));
+            }
+            op
+        }
+        "snapshot" | "time" => lz::snapshot(&model, t)?,
+        _ => lz::initial_op(&c),
+    };
+    let opts = lz::LinOptions {
+        ts: args.get("ts").and_then(Json::as_f64),
+        method: if args.get("method").and_then(Json::as_str) == Some("tustin") { lz::Method::Tustin } else { lz::Method::Zoh },
+        reduce: args.get("reduce").and_then(Json::as_bool).unwrap_or(true),
+    };
+    let r = lz::linearize(&c, &c.model.linearization, &op, &opts)?;
+    let name = args.get("name").and_then(Json::as_str).filter(|n| !n.is_empty()).unwrap_or("linsys");
+    it.set_var(name, numera_core::value::Value::Sys(std::rc::Rc::new(r.sys.clone())));
+    it.set_var(&format!("{name}_op"), lz::op_value(&op));
+    let rows = |m: &numera_core::matrix::Matrix| (0..m.rows).map(|i| (0..m.cols).map(|j| m.get(i, j)).collect::<Vec<f64>>()).collect::<Vec<_>>();
+    let (matrices, poles) = if r.sys.is_lft() {
+        (Json::Null, Json::Null)
+    } else {
+        let (a, b, cm, d) = r.sys.ss_data().map_err(|e| e.message)?;
+        let poles: Vec<[f64; 2]> = r.sys.poles().map_err(|e| e.message)?.into_iter().map(|(re, im)| [re, im]).collect();
+        (json!({ "a": rows(&a), "b": rows(&b), "c": rows(&cm), "d": rows(&d) }), json!(poles))
+    };
+    let margins = if r.sys.is_siso() {
+        numera_core::control::analysis::margins(&r.sys)
+            .ok()
+            .map(|m| json!({ "gm_db": 20.0 * m.gm.log10(), "pm": m.pm, "wcg": m.wcg, "wcp": m.wcp }))
+    } else {
+        None
+    };
+    let figure = lz::bode_figure(&r.sys, &r.inputs, &r.outputs).to_svg();
+    let finite = |v: f64| if v.is_finite() { json!(v) } else { Json::Null };
+    Ok(json!({
+        "name": name,
+        "ts": r.sys.ts,
+        "states": r.states,
+        "inputs": r.inputs,
+        "outputs": r.outputs,
+        "notes": r.notes,
+        "matrices": matrices,
+        "poles": poles,
+        "delays": r.sys.internal_delays(),
+        "margins": margins.map(|m| json!({ "gm_db": finite(m["gm_db"].as_f64().unwrap_or(f64::NAN)), "pm": finite(m["pm"].as_f64().unwrap_or(f64::NAN)), "wcg": finite(m["wcg"].as_f64().unwrap_or(f64::NAN)), "wcp": finite(m["wcp"].as_f64().unwrap_or(f64::NAN)) })),
+        "figure": figure,
+        "op": { "t": op.t, "residual": finite(op.residual) },
+    }))
 }
 
 impl Kernel {
@@ -549,7 +610,9 @@ impl Kernel {
                 std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path, "format": format }))
             }
-            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "boards" => model_command(cmd, args, &mut self.interp),
+            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "boards" | "linearize_model" => {
+                model_command(cmd, args, &mut self.interp)
+            }
             // live scopes: start a simulation in the background, then poll it
             "simulate_model_start" => {
                 let model = model_arg(args, &mut self.interp)?;
@@ -916,6 +979,25 @@ mod tests {
         let mut bad = model.clone();
         bad["connections"] = json!([]);
         assert!(k.handle("simulate_model", &json!({ "model": bad })).unwrap_err().contains("not connected"));
+    }
+
+    #[test]
+    fn linearize_model_gives_bode_margins_and_a_workspace_system() {
+        let mut k = Kernel::new();
+        let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nmodel.json");
+        let model = k.handle("open_model", &json!({ "path": ex })).unwrap()["model"].clone();
+        let r = k.handle("linearize_model", &json!({ "model": model, "op": "trim", "name": "L" })).unwrap();
+        // loop transfer at the motor output: PI 0.08 + 0.6/s times 25/(0.1 s + 1)
+        assert_eq!(r["inputs"], json!(["motor"]));
+        assert_eq!(r["states"].as_array().unwrap().len(), 2);
+        let pm = r["margins"]["pm"].as_f64().unwrap();
+        assert!((pm - 96.2).abs() < 0.5, "{pm}");
+        assert!(r["figure"].as_str().unwrap().starts_with("<svg"));
+        let v = k.handle("eval", &json!({ "code": "p = sort(real(pole(L)))'; disp(p)" })).unwrap();
+        assert!(v.to_string().contains("-10"), "{v}");
+        let mut none = model.clone();
+        none.as_object_mut().unwrap().remove("linearization");
+        assert!(k.handle("linearize_model", &json!({ "model": none })).unwrap_err().contains("linearization point"));
     }
 
     #[test]

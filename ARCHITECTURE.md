@@ -609,6 +609,56 @@ construct named. Tests: `tests/user_blocks.rs` (expressions, data blocks, CSV fi
 blocks with every solver, sampled state, chart transitions with guards, timers and events,
 error messages) and the generated C compared against the simulation in `tests/sil.rs`.
 
+**Transport delay.** `transport_delay` (`delay`, `initial`) gives y(t) = u(t − delay). The
+simulator keeps a history of the input at major time points (and at the output grid inside
+adaptive steps) and interpolates it linearly; adaptive steps are at most the shortest delay and
+fixed-step solvers need delay ≥ dt. The generated C keeps a ring buffer of the last
+⌈delay/dt⌉ + 2 samples and interpolates the same way (checked against the simulator).
+
+### 8.2a Linearization (`linearize.rs`)
+- **Operating points** (`OpPoint`: time, continuous and discrete states, inport values, the
+  outputs of the transport delays): the initial conditions; `findop(model, t)`, the state of a
+  simulation at time t; or `trim` / `findop(model, spec)`, a steady state — derivatives zero,
+  discrete states unchanged by an update, delays holding their input — with inport elements
+  fixed or free (NaN), output targets and fixed states, solved by Levenberg–Marquardt on
+  central-difference Jacobians. The residual is reported; `findop` fails unless asked for
+  `[op, report]` when no steady state is found.
+- **Per block** (`block_lin`): every block gets its own (A, B, C, D) at the operating point,
+  with inputs and outputs addressed by their position in the signal vector. Exact for gains,
+  sums, products (the other input's value), min/max (the selected input), abs, saturation and
+  dead zone (the current branch), switches (the selected data input), 1-D/2-D lookup tables
+  (the slope of the current segment or cell), backlash (1 when engaged), mux/demux,
+  integrators, PID, transfer functions, state space, unit delays, discrete integrators,
+  discrete TFs, ZOH and rate limiters (1 when not limiting). Sources, sinks, sign, relays,
+  quantizers, relational and logic blocks have no signal-dependent output (zero), and so do
+  state machines (noted). Script blocks, and any block without a rule, use central finite
+  differences of that block alone (`Compiled::block_outputs`) with its modes frozen; sampled
+  script blocks include their state update.
+- **One sample time.** The result is continuous when no block is discrete, otherwise
+  discrete at the slowest sample time (option `ts`, 0 for continuous). Continuous blocks
+  are discretized with ZOH (or Tustin); a discrete block at a rate that divides the target
+  is lifted exactly (Aʳ, (I + A + … + Aʳ⁻¹)B, input held); other rate changes go through
+  d2c/c2d, falling back from ZOH to Tustin with a note. In continuous time a unit delay is an
+  exact delay of its sample time. Transport delays stay exact: internal delays of an LFT model
+  in continuous time, shift registers of whole samples in discrete time (an error names the
+  block when the delay is not a whole number of samples).
+- **Interconnection.** x' = A x + B y_c, y = C x + D y_c + F w, z = Z y_c, y_c = S y + E u,
+  where y_c is what blocks read (S zeroes opened signals, E adds the inputs), w and z are the
+  delay channels. Solving (I − D S) y = … gives the closed form (a singular matrix is an
+  algebraic loop). Linearization points (`model.linearization`, or names given to
+  `linearize`): `input` adds to a signal, `output` measures it, `open_input` / `open_output`
+  also open the loop there, and `loop` gives the loop transfer with the sign for negative
+  feedback, so `margin` applies directly. States that the inputs cannot reach or the outputs
+  cannot see are dropped structurally (state names are kept; option `reduce`).
+- Language: `op = findop(model[, t | spec])`, `op = trim(model, spec)`,
+  `[sys, info] = linearize(model[, inputs, outputs | io][, op])`; `info` has the state, input
+  and output names, the sample time and notes. Tests (`tests/linearize.rs`): a mass-spring
+  system against its transfer function, a pendulum (script block) trimmed at an angle and
+  its poles, every exact rule against finite differences of the whole model in several
+  segments and branches, loop margins and closed-loop frequency response with a transport
+  delay, a multirate model against the hand-built sampled system, snapshots, delays shifting
+  signals with every solver, and `margin`, `lqr` and `pidtune` on the results.
+
 Not yet: Function blocks with vector code in C, bus signals, sample-time offsets; for charts:
 hierarchy, parallel states, history junctions, event broadcasts between charts, triggering a
 chart exactly at a zero crossing (events are sampled at `ts`), and animation.
@@ -636,6 +686,14 @@ edits its inputs, outputs, events, variables and parameters. Esc or the breadcru
 Kernel commands:
 `open_model`, `save_model`, `check_model`, `simulate_model`, `simulate_model_start` /
 `_poll` / `_stop`, `codegen_model`.
+
+**Linearization in the editor.** Selecting a wire offers a *Linearization point* (input, output,
+loop transfer, open input, open output), drawn as a badge at the start of the wire and kept in
+the model. **Linearize** (toolbar) opens the *Linear* results tab: operating point (initial
+state, steady state, or simulated up to t), sample time, workspace name; it shows the Bode
+diagram, the margins of a SISO result, poles, notes and the matrices, and puts the system
+(`linsys`) and its operating point (`linsys_op`) into the workspace. Kernel command
+`linearize_model`.
 
 Next: copy/paste between subsystems, grouping a selection into a subsystem, highlighting the
 active state while a chart simulates.
@@ -796,7 +854,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). ✅ Part 2: `limit` (series, one-sided, at ±∞), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of `tf`), `dsolve` (constant-coefficient linear of any order, first-order linear, separable, linear systems; initial conditions), assumptions used by `simplify`/`solve`, symbolic functions `syms y(t)` (§5.2). Next: variable-coefficient ODEs, functions of several variables, nested-exponential limits, multivariate factorization, nonlinear systems (§5.2) |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`, `pid`/`pidstd`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal` (Krylov/Kalman-decomposition reduction for state space), `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`nichols`/`sigma`/`pzmap`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. MIMO transfer-function matrices (`[G11 G12; G21 G22]`, `G(i,j)`, conversion to and from `ss`), transmission zeros (`tzero`, Rosenbrock pencil via QZ). Time delays (`exp(-T*s)`, `InputDelay`/`OutputDelay`/`IODelay`), exact in `step`/`impulse`/`lsim`/`bode`/`margin` (fractional-step ZOH), `pade`; delays inside loops are exact too (`control/delay.rs`: an LFT of a delay-free core and pure delays, closed-form frequency response, delay-differential simulation with first-order hold; discrete delays become z⁻ᵏ states). Kalman filter (`kalman`, `lqe`, with cross-covariance, continuous and discrete). `pidtune` (P…PIDF, continuous and discrete plants, loop shaping toward a crossover and phase margin). `allmargin` (every crossing, delay margins), `loopsens`. Identification: `arx` (least squares), `tfest` (output-error Levenberg–Marquardt from an ARX start). Reduction: `hsvd`, `balred` (square-root balanced truncation, DC matching). Control plots work with the app's interactive zoom/hover. Log axes and stacked panels in the SVG renderer. Next: MIMO data in `tfest`/`arx` (and an `iddata`-like value), balanced reduction of unstable systems, `c2d` of systems with internal delays, struct outputs for `allmargin`/`loopsens`. **Robust control:** uncertain systems (`ureal`, `ultidyn`, `uss`), H∞ and H2 synthesis (`hinfsyn`, `h2syn`, `mixsyn`, loop shaping `ncfsyn`), `hinfnorm`/`norm(G, Inf)`, structured singular value analysis (`mussv`, `robstab`, `robgain`), `hankelsv` (✅ `balred`/`hsvd`), worst-case Bode and step. **Riccati:** ✅ `care`/`dare`; next: generalized and indefinite (H∞) Riccati equations, Riccati differential equations for finite-horizon LQR. **Noise:** ✅ `randn`; next: seeded generators (`rng`), `awgn`/`wgn`, colored noise, covariance-shaped `mvnrnd`, noise in `lsim`. |
-| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, 1-D/2-D lookup tables, dead zone, rate limiter, pulse, backlash, quantizer, MinMax, relational and logic operators, vector signals (mux/demux, MIMO state space), live scopes, parameters as workspace expressions (with model `init` code), From Workspace / From File, script blocks in Numera code, orthogonal wire routing, **state-machine charts** (flat states, entry/during/exit, transitions with events, guards, actions, `after`/`every`, a chart editor), codegen for all of them (a scalar subset of Numera translated to C). Next for charts: hierarchy and parallel states, history junctions, events broadcast between charts, exact zero-crossing triggering, animation during simulation (§5). **Linearizing a diagram:** find an operating point (`trim`/`findop`: steady state for given inputs, outputs or states), then `linearize(model, op)` between chosen inputs and outputs gives an `ss` for `bode`, `margin`, `lqr` and `pidtune`; exact derivatives per block where known, finite differences for script blocks, lookup tables and switches at their current branch, delays kept exact, multirate models converted to one sample time; also from the block editor, with linearization points marked on wires. |
+| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, 1-D/2-D lookup tables, dead zone, rate limiter, pulse, backlash, quantizer, MinMax, relational and logic operators, vector signals (mux/demux, MIMO state space), live scopes, parameters as workspace expressions (with model `init` code), From Workspace / From File, script blocks in Numera code, orthogonal wire routing, **state-machine charts** (flat states, entry/during/exit, transitions with events, guards, actions, `after`/`every`, a chart editor), codegen for all of them (a scalar subset of Numera translated to C). **Linearizing a diagram** (§8.2a): operating points from the initial state, a simulation snapshot or a steady-state search (`findop`/`trim` with free inputs, output targets and fixed states), `linearize(model, io, op)` between linearization points (input, output, loop transfer, loop openings) giving an `ss` for `bode`, `margin`, `lqr` and `pidtune`; exact derivatives per block, finite differences for script blocks and blocks without a rule, a new transport-delay block kept exact (internal delays), multirate models converted to one sample time; in the block editor linearization points are badges on wires and **Linearize** shows Bode, margins and poles. Next for charts: hierarchy and parallel states, history junctions, events broadcast between charts, exact zero-crossing triggering, animation during simulation (§5). Next for linearization: linearizing across chart transitions (as a set of models), frequency-response estimation by simulation, parameter sweeps. |
 | **7 — Firmware** | Target packages (STM32, Raspberry Pi, RP2040, ESP32) that give a complete project which compiles and runs on the board as it is, with hardware blocks: GPIO, PWM, ADC, encoders, CAN/CAN FD with DBC files, serial, SPI, I²C (§9); live tuning and scopes on the running target; desktop target packages (Windows, Linux, macOS: a native executable or shared library with a real-time loop, for rapid prototyping, test benches and soft-real-time control), fixed-point, SIL back-to-back tests, HIL hooks. |
 | **8 — PDEs** | Partial differential equations: 1-D `pdepe` (parabolic/elliptic, method of lines onto the stiff ODE solvers), finite differences on rectangular grids (heat, wave, Poisson, advection–diffusion), 2-D finite elements on triangular meshes (mesh generation, assembly, Dirichlet/Neumann conditions, static, transient and eigenvalue problems), sparse matrices and sparse solvers in `faer`, iterative solvers and partial decompositions for large problems (`pcg`, `gmres`, `eigs`, `svds`), results as surfaces, contours and animations; PDE blocks in the simulator. |
 

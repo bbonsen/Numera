@@ -24,7 +24,7 @@
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden diff int taylor solve jacobian hessian isAlways vpa double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn"],
-    ["Simulation", "simulate"],
+    ["Simulation", "simulate findop trim linearize"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 
   const isMac = navigator.platform.toUpperCase().includes("MAC");
@@ -261,6 +261,12 @@ Settings can make diagrams always open in a separate window.</p>
 zero-crossing detection for switches, saturation and resets.</p>
 <pre>[t, Y, names] = simulate("motor_speed.nmodel.json");
 plot(t, Y(:, 1))</pre>
+<p><b>Linearizing.</b> Select a wire and set its <b>Linearization point</b>: an input, an output, or a loop transfer
+(the loop is opened there, ready for <code>margin</code>). <b>Linearize</b> shows the Bode diagram, margins and poles at the
+initial state, a steady state or a simulated time, and puts the system into the workspace as <code>linsys</code>. In code:</p>
+<pre>op = findop("motor_speed.nmodel.json");      % steady state; findop(model, t) takes a simulated time
+L = linearize("motor_speed.nmodel.json", op);  % between the model's linearization points
+margin(L)</pre>
 <p>From the command line: <code>numera sim model.nmodel.json --plot out.svg</code> and
 <code>numera codegen model.nmodel.json -o firmware/</code> (plain C99 for microcontrollers).</p>
 <p><b>Programs for a board.</b> Choose a <b>Board</b> in the model's settings (click the background) and use the blocks of

@@ -25,7 +25,7 @@ and an MCP server for AI agents.**
 | Symbolic math | Own CAS in pure Rust (`numera-sym`): `syms x y`, exact rationals, automatic simplification; `diff`, `int` (rational functions, parts, substitution), `taylor`, `simplify`, `expand`, `factor` (over ℚ), `collect`, `coeffs`, `subs`, `solve` (exact up to degree 4, numeric beyond, linear systems), `jacobian`/`hessian`/`det`/`inv` on symbolic matrices, `matlabFunction`, `double`, `latex(f)`/`show(f)`, `tf(f)` and `sym(G)`; `limit` (one-sided, at ±Inf), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of transfer functions), `dsolve` with initial conditions (`syms y(t)`), assumptions (`assume(x > 0)`, `syms x positive`) used by `simplify` and `solve`. See `examples/symbolic.nmd` |
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
 | Export | Notebooks to **PDF** (typeset with Typst, built in: no TeX needed) and **ODT** for LibreOffice/Word with editable formulas, from `numera notebook export` or the app's **Export…** button |
-| Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (states, transitions with events, guards, `after`/`every`, entry/during/exit actions); parameters may be workspace expressions |
+| Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, transport delay, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (states, transitions with events, guards, `after`/`every`, entry/during/exit actions); parameters may be workspace expressions; linearization (`findop`/`trim` operating points, `linearize` to an `ss` between linearization points, exact delays) |
 | Block editor | Graphical editor for `.nmodel.json` in the app: searchable block library with icons, drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor, undo, pan/zoom, Simulate (plots that update while it runs, with Stop) and Generate C; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
 | Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs |
@@ -219,6 +219,20 @@ block runs Numera code (`"code": "y = k * u^2;"`, with `inputs`, `outputs`, `par
 Transitions may also have an `event` (a signal edge on an extra input), `every: T` and an
 `action`; states have `entry`, `during` and `exit` actions. Scalar script and chart code is
 translated to C by `numera codegen`.
+
+**Linearization.** Mark linearization points on signals (`"linearization": [{ "signal": "motor",
+"type": "loop" }]`, or select a wire in the editor), then
+
+```
+>> op = findop("motor_speed.nmodel.json");          % a steady state (or findop(model, t), trim(model, spec))
+>> [L, info] = linearize("motor_speed.nmodel.json", op);
+>> margin(L), bode(L)
+>> P = linearize("pendulum.nmodel.json", "torque", "angle", op);   % or name the inputs and outputs
+```
+
+Each block is linearized exactly where its derivative is known (finite differences for script
+blocks), `transport_delay` blocks stay exact delays, and discrete and continuous parts are brought
+to one sample time. In the editor, **Linearize** shows the Bode diagram, margins and poles.
 
 In the desktop app (or `numera web`), **Open…** a `.nmodel.json` file or press **New model** to
 edit it graphically: drag blocks from the palette, drag from an output port to an input port

@@ -265,10 +265,41 @@ pub struct Model {
     /// The board that firmware is generated for (see [`crate::firmware`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Target>,
+    /// Linearization points (analysis points) on signals, used by `linearize` when no
+    /// inputs and outputs are given; the editor marks them on the wires.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linearization: Vec<LinPoint>,
     pub blocks: Vec<Block>,
     /// `["source", "target:port"]`; ports are 1-based and default to 1. A subsystem with
     /// several outputs is a source as `"sub:2"`.
     pub connections: Vec<(String, String)>,
+}
+
+/// A linearization point on a signal: `signal` is a block output, `"id"` or `"id:port"`
+/// (blocks inside subsystems as `"sub__id"`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LinPoint {
+    pub signal: String,
+    #[serde(rename = "type")]
+    pub kind: LinKind,
+}
+
+/// What a linearization point does.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LinKind {
+    /// An input added to the signal.
+    Input,
+    /// An output: the signal is measured.
+    Output,
+    /// An input that replaces the signal (the loop is opened here).
+    OpenInput,
+    /// An output, with the loop opened after it: what reads the signal sees nothing.
+    OpenOutput,
+    /// The loop transfer at this point: the loop is opened, the input enters after the
+    /// opening and the output is measured before it, with the sign for negative feedback
+    /// (so `margin` applies directly).
+    Loop,
 }
 
 /// Number format of the model's signals on the target.
@@ -642,6 +673,12 @@ pub enum BlockKind {
         #[serde(default)]
         x0: Vec<f64>,
     },
+    /// A pure time delay: y(t) = u(t - delay), `initial` before that.
+    TransportDelay {
+        delay: f64,
+        #[serde(default)]
+        initial: Vals,
+    },
     Pid { #[serde(default)] kp: f64, #[serde(default)] ki: f64, #[serde(default)] kd: f64, /// derivative filter coefficient
         #[serde(default = "hundred")] n: f64 },
     // discrete dynamics; `ts` is the sample time and defaults to the model's `dt`
@@ -827,6 +864,7 @@ impl BlockKind {
             BlockKind::TransferFn { .. } => "transfer_fn",
             BlockKind::StateSpace { .. } => "state_space",
             BlockKind::Pid { .. } => "pid",
+            BlockKind::TransportDelay { .. } => "transport_delay",
             BlockKind::UnitDelay { .. } => "unit_delay",
             BlockKind::DiscreteIntegrator { .. } => "discrete_integrator",
             BlockKind::Zoh { .. } => "zoh",

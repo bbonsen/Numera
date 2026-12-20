@@ -5,6 +5,7 @@
 //! blocks, and a C99 code generator ([`generate_c`]) for model-based firmware design.
 
 pub mod chart;
+pub mod linearize;
 pub mod codegen;
 pub mod engine;
 pub mod firmware;
@@ -102,7 +103,7 @@ const TEXT_KEYS: &[&str] = &[
     "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pin_b", "pull",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
-const SKIP_KEYS: &[&str] = &["blocks", "connections", "pos", "states", "transitions", "events", "size", "target", "signals"];
+const SKIP_KEYS: &[&str] = &["blocks", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals"];
 
 /// Turn a model as written (JSON) into a [`Model`]:
 ///
@@ -237,6 +238,7 @@ pub fn value_json(v: &Value, rows: bool) -> Result<serde_json::Value, String> {
 /// Add `simulate` to the language:
 /// `[t, y, names] = simulate("model.nmodel.json")`.
 pub fn register(it: &mut Interpreter) {
+    linearize::register(it);
     it.register(
         "simulate",
         "[t, y] = simulate(\"model.nmodel.json\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.",
