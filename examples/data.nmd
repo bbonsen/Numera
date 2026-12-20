@@ -1,9 +1,9 @@
 # Data and plots
 
-*A tour of tables and plot types: read a CSV file, filter, group, join, and plot straight from columns.*
+*A tour of tables and plot types: read a CSV file, filter, group, join, plot straight from columns, and work with dates.*
 
 The data are in `examples/data/`: populations of a few cities in 2020 and 2023,
-and the countries they are in. Paths are relative to this notebook's folder.
+the countries they are in, and a week of temperature readings. Paths are relative to this notebook's folder.
 
 ## Reading a table
 
@@ -106,15 +106,65 @@ subplot(2, 2, 4); polarplot(x, 1 + 0.5*cos(3*x)); title("polar")
 figure
 ```
 
-## Saving tables and figures
+In the app, drag the surface to turn it.
 
-Tables also go to and from Parquet and Arrow IPC (Feather) files, chosen by extension, and
-figures save as PNG, PDF or SVG. In the app every plot above is interactive: hover to read
-values, drag to pan, Shift+drag or Ctrl/⌘+scroll to zoom, double-click to reset.
+## Dates and time series
+
+`readtable` recognises dates, so `time` below is a datetime column. Subtracting two
+datetimes gives a duration, numbers added to a datetime count as days, and comparisons take
+dates written as text.
+
+```numera
+R = readtable("data/readings.csv");
+R.time([1 3])
+span = R.time(end) - R.time(1)
+oslo = R(R.station == "Oslo", :);
+warm = oslo(oslo.temp_C > 0 & oslo.time >= "2024-03-04", :);
+height(warm)
+```
+
+Plotting datetimes gives calendar ticks; `hours`, `days` and the other unit functions turn
+durations into numbers and back.
+
+```numera
+rome = R(R.station == "Rome", :);
+plot(oslo, "time", "temp_C", "title", "Oslo")
+```
+
+```numera
+plot(oslo.time, oslo.temp_C, "b-", rome.time, rome.temp_C, "r-", "title", "Temperature, March 2024", "ylabel", "°C", "legend", "Oslo, Rome")
+```
+
+```numera
+t0 = datetime("2024-03-01");
+daily = dateshift(oslo.time, "start", "day");
+[year(t0) month(t0) weekday(t0)]
+datestr(t0 + days(3) + hours(8), "eee dd MMM, HH:mm")
+```
+
+## Large data
+
+Long series are drawn with min-max decimation: per pixel column only the first, lowest,
+highest and last point are kept, so a million points look exactly like the full line and
+the figure stays small. Zooming in (in the app) redraws from all the data.
+
+```numera
+t = linspace(0, 100, 1e6);
+y = sin(t) + 0.3*sin(37*t) + 0.05*randn(1, 1e6);
+plot(t, y, "title", "10^6 points")
+```
+
+## Saving tables, variables and figures
+
+Tables also go to and from Excel (`.xlsx`), MAT, Parquet and Arrow IPC (Feather) files,
+chosen by extension; dates stay dates. `save` and `load` keep variables in a MATLAB MAT file,
+and figures save as PNG, PDF or SVG. In the app every plot above is interactive: hover to
+read values, drag to pan, Shift+drag or Ctrl/⌘+scroll to zoom, double-click to reset.
 
 ```matlab
+writetable(R, "readings.xlsx")
+X = readtable("readings.xlsx", "Sheet", 1);
 writetable(recent, "cities_2023.parquet")
-P = readtable("cities_2023.parquet");
-plot(P, "area_km2", "population", "o")
-saveas(gcf, "cities.png")      % or print -dpdf cities.pdf
+save("work.mat", "R", "G")      % and later: load("work.mat")
+saveas(gcf, "cities.png")       % or print -dpdf cities.pdf
 ```

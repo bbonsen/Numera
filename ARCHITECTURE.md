@@ -44,8 +44,8 @@ numera/
 │   ├── numera-doc/       notebook export: PDF (Typst) and OpenDocument text            [done]
 │   ├── numera-cli/       `numera` binary: repl, run, notebook, sim, codegen, mcp     [MVP done]
 │   ├── numera-sym/       computer algebra system (no dependencies)                   [phase 4.1 done]
-│   ├── (data)            tables, CSV IO, sort/group/join                            [phase 3: numera-core::data]
-│   ├── numera-data/      Parquet and Arrow IPC tables (arrow-rs); HDF5/MAT later     [phase 3 done]
+│   ├── (data)            tables, CSV IO, sort/group/join, dates (time.rs)           [phase 3: numera-core::data]
+│   ├── numera-data/      Parquet, Arrow IPC, Excel .xlsx and MAT v5 files            [phase 3 done]
 │   └── numera-app/       desktop GUI (Tauri 2; UI in /ui)                            [MVP done]
 ```
 
@@ -175,11 +175,12 @@ source, so every exporter typesets them as real formulas instead of pictures.
 
 - **PDF** (`numera_doc::pdf`): the model becomes Typst markup (math through
   `tex::latex_to_typst`, code highlighted, outputs with a side bar, SVG figures as virtual
-  files) and compiles in-process with Typst 0.15 and fonts bundled in the binary (New
+  files, their text turned into outlines in the same fonts as the PNG export so a figure
+  looks the same everywhere) and compiles in-process with Typst 0.15 and fonts bundled in the binary (New
   Computer Modern): no TeX or Typst install, nothing downloaded.
 - **ODF `.odt`** (`numera_doc::odt`): written directly as a zip of XML with named styles
   (Heading 1–6, Text body, Numera Code/Output/Error/Figure/Formula) so it is easy to restyle.
-  Figures are embedded SVG. Each formula is an embedded formula object holding MathML
+  Figures are embedded SVG (text as outlines, as in the PDF). Each formula is an embedded formula object holding MathML
   (`tex::latex_to_mathml`, with the LaTeX kept as an annotation) that LibreOffice can edit,
   plus an SVG picture of it for other programs. LibreOffice sizes the formula frames itself;
   inline formulas sit on the text baseline.
@@ -285,8 +286,20 @@ quiver), `pie`, `polar`, `surface` (surf/mesh), `style` (line specs and markers)
 - Fields use viridis with a colorbar. Contours are traced on the two triangles of every grid
   cell (exact for the piecewise-linear surface, no case tables); filled bands are the
   triangles clipped to each band.
-- `surf`/`mesh` project orthographically with a fixed, settable view and draw faces back to
-  front (painter's algorithm); there is no lighting or interactive rotation yet.
+- `surf`/`mesh` project orthographically with a settable view and draw faces back to front
+  (painter's algorithm); there is no lighting. In the app, dragging a 3-D plot turns it (below).
+- **Long series** (`plot/decimate.rs`): a line of more than 4000 points is cut to the view
+  (plus one point beyond each edge) and, if its x values are sorted, reduced per pixel column
+  to the first, lowest, highest and last point in their original order (min-max decimation),
+  which keeps the envelope and every spike; unsorted lines keep one point per pixel cell.
+  Markers keep one per 2×2-pixel cell and drop those outside the view. A 10⁶-point line
+  with 10⁵ scatter points draws as a ~300 kB SVG in well under a second, and zooming in
+  redraws from the full data, so detail comes back. No WebGL is needed for that.
+- **Dates on axes**: plotting datetime or duration values (`plot(t, y)`, `plot(T, "date",
+  "y")`) sets `Figure::xtime`/`ytime`; the axis then gets calendar ticks (seconds, minutes,
+  hours, days, weeks starting Monday, months, quarters, years, chosen for about 7 ticks) with
+  labels such as `Mar 2024`, `Jan 08` or `14:30`, and durations ticks in the largest unit
+  that fits (`30 min`, `2 h`).
 - Every plot type has a test that checks for well-formed SVG and the expected elements
   (`numera-core/tests/plots.rs`).
 - **Files:** `saveas(gcf, "plot.png")`, `print -dpng plot.png` (devices `-dpng`, `-dpdf`,
@@ -299,21 +312,25 @@ quiver), `pie`, `polar`, `surface` (surf/mesh), `style` (line specs and markers)
   fonts; the PDF is vector graphics but its text cannot be selected. resvg cannot slant fonts,
   so a small font resolver picks a family with a real italic face for math letters.
 - **Interactive plots in the app** (`ui/figures.js`): the renderer ends every cartesian plot
-  area with an invisible `<rect class="nm-axes" data-path data-axes="x0 x1 y0 y1 xlog ylog
-  yrev">` (`plot/interact.rs`), so the app maps the mouse to data values; resvg, Typst and
-  browsers ignore it. The kernel keeps the last 200 figures of the session. `figure_view`
+  area with an invisible `<rect class="nm-axes" data-path data-time="xkind ykind" data-axes="x0
+  x1 y0 y1 xlog ylog yrev">` (`plot/interact.rs`), so the app maps the mouse to data values
+  (shown as dates or hh:mm:ss on time axes); resvg, Typst and browsers ignore it. The kernel
+  keeps the last 200 figures of the session, each once, with a `ViewState` of the limits and
+  3-D views they were drawn with for the reset (no second copy of the data). `figure_view`
   redraws one with new limits, so ticks, labels and clipping are recomputed in Rust rather
   than faked with a CSS transform; stacked panels share x, so zooming a Bode magnitude plot
   zooms its phase plot too. `figure_pick` returns the nearest data point, or the value read
   off a line between samples. Gestures: hover for the readout, drag to pan, Shift+drag to zoom
   to a box, Ctrl/⌘+scroll or pinch to zoom at the cursor (plain scrolling still scrolls the
   notebook), double-click or ⟲ to reset. This covers every plot made of cartesian axes,
-  including `bode`, `step`, `nyquist`, `rlocus`, heatmaps and subplots; pie, polar and 3-D
-  plots stay static. Figures in a notebook opened from disk are static until the cell is run
+  including `bode`, `step`, `nyquist`, `rlocus`, heatmaps and subplots. 3-D plots end with
+  `<rect class="nm-3d" data-path data-view="az el">`; dragging over one turns it (half a degree
+  per pixel, elevation within ±90°) through `figure_view` with `view: [az, el]`, redrawn in Rust.
+  Pie and polar plots stay static. Figures in a notebook opened from disk are static until the cell is run
   again; the zoomed view is what a later save stores.
 
-Not done yet: WebGL for very large series and `wgpu` 3-D, rotating 3-D plots, `violin`, `pzmap`,
-colormaps other than viridis, `colorbar` options, date axes, annotations.
+Not done yet: `wgpu` 3-D with lighting, `violin`, `pzmap`, colormaps other than viridis,
+`colorbar` options, annotations, date ticks on 3-D and polar axes.
 
 ---
 
@@ -338,9 +355,10 @@ categories (`bar(T, "city", "pop")`, `boxplot(T, "v", "group")`, `heatmap(T, "a"
 **Parquet and Arrow IPC** are in the `numera-data` crate, which plugs a reader and a writer
 into numera-core's format registry (`data::register_format`); `readtable`/`writetable` pick
 them by extension (`.parquet`, `.arrow`, `.feather`, `.ipc`). Numeric, boolean and decimal
-columns become numbers (null → NaN), text stays text (null → empty), and other types (dates,
-timestamps, durations) are read as their text form; tables are written as Float64 and Utf8
-columns, Parquet with zstd. Snappy, zstd, LZ4 and gzip Parquet files and LZ4/zstd Feather
+columns become numbers (null → NaN), text stays text (null → empty), Date32/Date64/Timestamp
+become datetime columns (time zones converted to UTC) and Duration/Time32/Time64 duration
+columns; other types are read as their text form. Tables are written as Float64, Utf8,
+Timestamp(µs) and Duration(µs) columns, Parquet with zstd. Snappy, zstd, LZ4 and gzip Parquet files and LZ4/zstd Feather
 files are read. The CLI, the kernel (app) and the MCP server register it.
 
 It uses the `arrow` and `parquet` crates rather than Polars. Both build cleanly; measured on
@@ -360,8 +378,43 @@ broadcasting) and `+` (join), `string`, `strings`, `isstring`, `strcat`, `upper`
 as string arrays (`T(T.city == "Oslo", :)`, `contains(T.name, "an")`) and string arrays assign
 as text columns; `legend` and plot labels accept them.
 
-Not done: lazy queries, out-of-core data, HDF5/MAT/Excel, dates and categorical types,
-`missing` strings, regular expressions, string arrays in cells and structs.
+**Dates and durations** (`numera_core::time`, `Value::Time`): a `TimeArray` is a matrix of
+seconds tagged datetime (since 1970-01-01, no time zone: text with `Z` or `+02:00` is converted
+to UTC) or duration; NaN is NaT. Calendar conversion uses Howard Hinnant's day-count
+algorithms (proleptic Gregorian, no table of months). `datetime` parses ISO 8601 and
+`01-Mar-2024`, takes `"InputFormat"` (`dd/MM/yy HH:mm`…), parts (`datetime(y, m, d, h, mi, s)`,
+days and months roll over) or `"ConvertFrom"` (posixtime, datenum, excel, yyyymmdd); `duration`,
+`seconds`…`years` both make and measure durations. Arithmetic follows MATLAB: t2 − t1 is a
+duration, t ± duration and t + number (days) a datetime, duration × number, duration /
+duration a number, and comparisons accept date text (`t > "2024-01-01"`). Parts with
+`year`…`second`, `weekday`; `datestr`, `dateshift`, `posixtime`, `datenum`, `exceltime`,
+`isdatetime`, `isduration`, `isnat`, `NaT`. `sort`, `min`, `max`, `mean`, `median`, `diff`,
+`sum`, `cumsum`, `unique`, `linspace`… keep the type by running on the seconds. Indexing,
+assignment (growing fills with NaT), concatenation, `for` and display work as for matrices.
+Tables have a `Column::Time`: CSV columns of ISO dates or `hh:mm:ss` are detected, sorting,
+grouping, joins and `summary` handle them, and CSV/Parquet/Arrow/Excel write them back.
+
+**Excel and MAT files** (`numera_data::xlsx`, `numera_data::mat`) plug into the same
+registry. `.xlsx` is read and written with `zip` and `quick-xml` (both already in the build)
+rather than `calamine` + `rust_xlsxwriter`, since a table needs cell values only: the first
+sheet or `readtable(f, "Sheet", name|number)` (registered formats receive `readtable`'s
+options), the first non-empty row as header, shared, inline and rich strings, cached formula
+values, booleans, and number formats that show dates (built-in ids and custom codes) or
+elapsed time (`[h]:mm:ss`) become datetime/duration columns; the 1904 date system is
+honoured. Writing makes one sheet with a frozen bold header and date/time formats. MAT
+v5 (compressed or not, either byte order) is read and written by hand with `flate2`:
+numeric classes, logical, char (one row → string, more → string array), cell arrays of text
+(string arrays) and 1×1 structs of equal-length columns (tables); sparse, complex, N-D arrays,
+objects (MATLAB `string`, `datetime`, `table`) are skipped with a note, and v7.3 (HDF5) is
+refused with a hint to save with `-v7`. Datetimes are written as datenums and durations as
+seconds. Checked against `scipy.io` in both directions. `save`/`load` use a second registry of
+variable formats (`data::register_var_format`); `readtable` on a `.mat` takes a struct
+variable or the vectors of the most common length, and `writetable` writes one variable per
+column.
+
+Not done: lazy queries, out-of-core data, HDF5 and MAT v7.3, `.xls`/`.ods`, time zones,
+calendar durations (`calmonths`), categorical types, `missing` strings, regular expressions,
+string arrays in cells and structs.
 
 ---
 
@@ -549,7 +602,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **0 — Foundations** | ✅ Workspace, language MVP, REPL, script runner, Markdown notebook runner, SVG plots, MCP server, block simulator (RK4), C codegen MVP. |
 | **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). ✅ Anonymous functions and `@name` handles, `help`. Next: complex numbers, structs/cells, `switch`/`try`, function files on a path, error messages with carets, test suite against Octave outputs. |
 | **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, HTML export, browser mode. ✅ File browser. ✅ Icon toolbar, Help window (guides and function reference), Settings tab (theme, sizes, start folder). ✅ Export to PDF and ODT. ✅ CI (tests and clippy) and release builds of installers and CLI archives for macOS (Apple Silicon, Intel), Windows and Linux on GitHub Actions. Next: CodeMirror editor, interrupting long runs, code signing and notarization. |
-| **3 — Plots & data** | ✅ 20+ SVG plot types (histogram, area, errorbar, stem, pie, boxplot, contour/contourf, imagesc/heatmap with viridis colorbar, surf/mesh, quiver, polarplot), `subplot`, `hold on`, limits, `axis equal`, legend location, line specs, figure size (§6). ✅ Tables with CSV IO, column access, masks, `summary`, `sortrows`, `groupsummary`, joins, plotting from columns (§7). ✅ Parquet and Arrow IPC in `numera-data` (arrow-rs, not Polars: §7), string arrays, PNG/PDF/SVG files (`saveas`, `print`, `exportgraphics`), interactive plots in the app (hover readout, zoom, pan, reset; Bode and other control plots included) (§6). Next: lazy/out-of-core queries, HDF5/MAT/Excel, dates, WebGL for huge series, 3-D rotation, `violin`/`pzmap`, more colormaps. |
+| **3 — Plots & data** | ✅ 20+ SVG plot types (histogram, area, errorbar, stem, pie, boxplot, contour/contourf, imagesc/heatmap with viridis colorbar, surf/mesh, quiver, polarplot), `subplot`, `hold on`, limits, `axis equal`, legend location, line specs, figure size (§6). ✅ Tables with CSV IO, column access, masks, `summary`, `sortrows`, `groupsummary`, joins, plotting from columns (§7). ✅ Parquet and Arrow IPC in `numera-data` (arrow-rs, not Polars: §7), string arrays, PNG/PDF/SVG files (`saveas`, `print`, `exportgraphics`), interactive plots in the app (hover readout, zoom, pan, reset; Bode and other control plots included) (§6). ✅ Dates and durations (`datetime`, `duration`, arithmetic, table columns from CSV/Parquet/Excel, date axes), Excel `.xlsx` and MAT v5 files, `save`/`load` (§7), min-max decimation so 10⁶-point plots stay quick, dragging to rotate 3-D plots, notebook PDF/ODT figures in the PNG fonts (§6). Next: lazy/out-of-core queries, HDF5 and MAT v7.3, time zones, `violin`/`pzmap`, more colormaps. |
 | **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). Next: `limit`, Laplace/Z transforms, `dsolve`, assumptions (§5.1) |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`, `pid`/`pidstd`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal` (Krylov/Kalman-decomposition reduction for state space), `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`nichols`/`sigma`/`pzmap`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. MIMO transfer-function matrices (`[G11 G12; G21 G22]`, `G(i,j)`, conversion to and from `ss`), transmission zeros (`tzero`, Rosenbrock pencil via QZ). Time delays (`exp(-T*s)`, `InputDelay`/`OutputDelay`/`IODelay`), exact in `step`/`impulse`/`lsim`/`bode`/`margin` (fractional-step ZOH), `pade`. Kalman filter (`kalman`, `lqe`, with cross-covariance). `pidtune` (P…PIDF, loop shaping toward a crossover and phase margin). Log axes and stacked panels in the SVG renderer. Next: interactive plots in the app (plots session), complex-valued poles once `Value` has complex numbers, delays inside feedback loops (internal delays), `pidtune` for discrete plants, `hinfsyn`/`balred`. |

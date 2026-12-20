@@ -13,6 +13,7 @@ fn data_notebook_runs() {
     assert_eq!(report.failed, None, "{}", report.markdown);
     assert!(report.cells >= 10);
     assert!(report.markdown.contains("Netherlands"));
+    assert!(report.markdown.contains("span = 165:00:00"), "dates section");
     let svgs = std::fs::read_dir(&figs).unwrap().count();
-    assert_eq!(svgs, 7, "one figure per plotting cell");
+    assert_eq!(svgs, 10, "one figure per plotting cell");
 }
