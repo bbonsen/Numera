@@ -152,8 +152,7 @@ fn parse_local(url: &str) -> Result<(String, u16, String), String> {
 fn dechunk(raw: &[u8]) -> (Vec<u8>, usize) {
     let mut out = Vec::new();
     let mut at = 0;
-    loop {
-        let Some(nl) = raw[at..].windows(2).position(|w| w == b"\r\n") else { break };
+    while let Some(nl) = raw[at..].windows(2).position(|w| w == b"\r\n") {
         let line = String::from_utf8_lossy(&raw[at..at + nl]);
         let Ok(size) = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16) else { break };
         let start = at + nl + 2;

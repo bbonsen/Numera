@@ -395,13 +395,19 @@ pub struct Block {
     /// Width and height in the graphical editor, if not automatic (ignored by the simulator).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<[f64; 2]>,
+    /// `"circle"` draws a sum, gain or product block round in the editor (ignored by the simulator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+    /// `"top"` puts a round block's second input on its top instead of its bottom (editor only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_in: Option<String>,
     #[serde(flatten)]
     pub kind: BlockKind,
 }
 
 impl Block {
     pub fn new(id: &str, kind: BlockKind) -> Block {
-        Block { id: id.to_string(), pos: None, size: None, kind }
+        Block { id: id.to_string(), pos: None, size: None, shape: None, second_in: None, kind }
     }
 }
 
@@ -1171,7 +1177,7 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
                 }
                 k => k,
             };
-            blocks.push(Block { id, pos: None, size: None, kind });
+            blocks.push(Block { id, pos: None, size: None, shape: None, second_in: None, kind });
         }
         for (s, d) in inner.connections {
             connections.push((pre(&s), pre(&d)));

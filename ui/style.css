@@ -57,10 +57,10 @@ body:not(.model-window) > .me { grid-area: 2 / 1 / 6 / 5; }
 body[data-split="on"] { grid-template-columns: var(--side-col) minmax(260px, var(--nb-w, 1fr)) 5px minmax(380px, 1fr) var(--chat-col); }
 body[data-split="on"] > .me { grid-area: 2 / 4 / 6 / 5; z-index: 1; }
 body[data-split="on"] > .me { container: me / inline-size; }
-body[data-split="on"] .me .me-body { grid-template-columns: 150px minmax(0, 1fr) 220px; }
+body[data-split="on"] .me .me-body { grid-template-columns: 150px minmax(0, 1fr) var(--props-col, 220px); }
 /* a narrow diagram: the palette shows only the block icons (their names are in the tooltips) */
 @container me (max-width: 720px) {
-  body[data-split="on"] .me .me-body { grid-template-columns: 48px minmax(0, 1fr) 200px; }
+  body[data-split="on"] .me .me-body { grid-template-columns: 48px minmax(0, 1fr) var(--props-col, 200px); }
   body .me .me-palette { padding: 4px 3px 12px; }
   body .me .me-palette .find { display: none; }
   body .me .me-palette summary { font-size: 0; justify-content: center; padding: 4px 0; gap: 0; }

@@ -518,10 +518,22 @@
   const headerH = (b) => (inLabels(b).length > 1 || outLabels(b).length > 1 ? 20 : 0);
   // `size: [width, height]` is set by dragging a corner; the ports always fit
   const minH = (b) => Math.max(46, 20 * Math.max(nInputs(b), nOutputs(b)) + 14 + headerH(b));
-  const blockW = (b) => Math.max(MIN_W, b.size?.[0] ?? W);
-  const blockH = (b) => Math.max(minH(b), b.size?.[1] ?? 0);
+  // Sum, Gain and Product can be drawn round (`shape: "circle"`): a round block takes its
+  // second and third inputs on its bottom and top (`second_in: "top"` swaps them)
+  const ROUNDABLE = new Set(["sum", "gain", "product"]);
+  const isRound = (b) => ROUNDABLE.has(b.type) && b.shape === "circle" && nInputs(b) <= 3;
+  const roundD = (b) => Math.max(32, Math.min(b.size?.[0] ?? 44, b.size?.[1] ?? 44));
+  const blockW = (b) => (isRound(b) ? roundD(b) : Math.max(MIN_W, b.size?.[0] ?? W));
+  const blockH = (b) => (isRound(b) ? roundD(b) : Math.max(minH(b), b.size?.[1] ?? 0));
   const portY = (b, k, n) => headerH(b) + ((blockH(b) - headerH(b)) * (k + 0.5)) / Math.max(1, n);
-  const inPort = (b, k) => [b.pos[0], b.pos[1] + portY(b, k, nInputs(b))];
+  const roundSide = (b, k) => (k === 0 ? "left" : (k === 1) === (b.second_in !== "top") ? "bottom" : "top");
+  /** Where input k sits on the block, and on which side: [x, y, "left" | "top" | "bottom"]. */
+  function inXY(b, k) {
+    if (!isRound(b)) return [0, portY(b, k, nInputs(b)), "left"];
+    const d = blockW(b), side = roundSide(b, k);
+    return side === "top" ? [d / 2, 0, side] : side === "bottom" ? [d / 2, d, side] : [0, d / 2, side];
+  }
+  const inPort = (b, k) => { const [x, y] = inXY(b, k); return [b.pos[0] + x, b.pos[1] + y]; };
   const outPort = (b, k) => [b.pos[0] + blockW(b), b.pos[1] + portY(b, k, nOutputs(b))];
 
   /** Give blocks without a position a layered left-to-right layout. */
@@ -585,6 +597,7 @@
     popout: '<path d="M14 4h6v6M20 4l-8 8"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>',
     dock: '<path d="M10 20H4v-6M4 20l8-8"/><path d="M6 10V6a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-4"/>',
     close: '<path d="M6 6l12 12M18 6 6 18"/>',
+    props: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
   };
   const barIcon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${BAR_ICONS[name]}</svg>`;
   const barButton = (act, label, title, cls = "") =>
@@ -628,7 +641,10 @@
             <button data-act="zoomin" title="Zoom in">+</button>
           </div>
         </div>
-        <aside class="me-props" aria-label="Properties"></aside>
+        <aside class="me-side">
+          <button type="button" class="me-props-bar" data-act="props" title="Hide the properties" aria-label="Hide the properties" aria-expanded="true">${barIcon("props")}<span>Properties</span></button>
+          <div class="me-props" aria-label="Properties"></div>
+        </aside>
       </div>
       <section class="me-results hidden" aria-label="Results">
         <div class="me-results-head">
@@ -644,6 +660,7 @@
     st.root = root;
 
     // palette: blocks, or the chart tools while a chart is open
+    try { if (localStorage.getItem("numera.propsCollapsed") === "1") setPropsCollapsed(true, root); } catch {}
     const palRoot = root.querySelector(".me-palette");
     const cpal = el("div", { class: "pal-chart" }, palRoot);
     el("h4", {}, cpal, "Chart");
@@ -816,7 +833,7 @@
       usedOut.add(`${a.id}:${a.port}`);
       usedIn.add(`${b.id}:${b.port}`);
       const obs = d.blocks.filter((x) => x !== sb && x !== tb).map(blockRect);
-      const p = wirePath(outPort(sb, a.port - 1), inPort(tb, b.port - 1), obs, [blockRect(sb), blockRect(tb)]);
+      const p = wireInto(outPort(sb, a.port - 1), tb, b.port - 1, obs, [blockRect(sb), blockRect(tb)]);
       const sel = st.sel && st.sel.kind === "wire" && st.sel.index === i;
       svgEl("path", { d: p, class: "me-wire" + (sel ? " selected" : ""), "marker-end": "url(#meArrow)" }, gw);
       svgEl("path", { d: p, class: "me-wire-hit", "data-wire": i }, gw);
@@ -827,27 +844,44 @@
       const g = svgEl("g", { class: `me-block ${b.type}${sel ? " selected" : ""}`, "data-block": b.id, transform: `translate(${b.pos[0]} ${b.pos[1]})` }, gb);
       const title = svgEl("title", {}, g);
       title.textContent = `${b.id} (${LABEL[b.type] || b.type})${b.type === "subsystem" || b.type === "chart" ? " — double-click to open" : ""}`;
-      svgEl("rect", { class: "body", width: w, height: h, rx: b.type === "subsystem" ? 3 : 7 }, g);
-      if (b.type === "subsystem") svgEl("rect", { class: "body", x: 4, y: 4, width: w - 8, height: h - 8, rx: 2, "fill-opacity": 0 }, g);
-      const kind = svgEl("text", { class: "kind", x: w / 2, y: 15, "text-anchor": "middle" }, g);
-      kind.textContent = clip(LABEL[b.type] || b.type, Math.round(w / 6.5));
-      if (ICON_ONLY.has(b.type)) {
-        const icon = Math.max(22, Math.min(w - 40, h - 30, 96)); // grows with the block
-        const ic = svgEl("svg", { class: "me-icon", viewBox: "0 0 24 24", x: (w - icon) / 2, y: (h + 18 - icon) / 2, width: icon, height: icon }, g);
+      const round = isRound(b);
+      if (round) {
+        svgEl("circle", { class: "body", cx: w / 2, cy: h / 2, r: w / 2 }, g);
+        const text = b.type === "sum" ? "Σ" : b.type === "product" ? "×" : vfmt(b.k);
+        const gl = svgEl("text", { class: "glyph" + (text.length > 2 ? " long" : ""), x: w / 2, y: h / 2, "text-anchor": "middle", "dominant-baseline": "central" }, g);
+        gl.textContent = clip(text, Math.max(3, Math.round(w / 7)));
+      } else {
+        svgEl("rect", { class: "body", width: w, height: h, rx: b.type === "subsystem" ? 3 : 7 }, g);
+        if (b.type === "subsystem") svgEl("rect", { class: "body", x: 4, y: 4, width: w - 8, height: h - 8, rx: 2, "fill-opacity": 0 }, g);
+        const kind = svgEl("text", { class: "kind", x: w / 2, y: 13, "text-anchor": "middle" }, g);
+        kind.textContent = clip(LABEL[b.type] || b.type, Math.round(w / 6));
+      }
+      if (!round && ICON_ONLY.has(b.type)) {
+        const icon = Math.max(22, Math.min(w - 14, h - 22, 200)); // as large as the block allows
+        const ic = svgEl("svg", { class: "me-icon", viewBox: "0 0 24 24", x: (w - icon) / 2, y: (h + 16 - icon) / 2, width: icon, height: icon }, g);
         ic.innerHTML = ICONS[b.type];
       }
-      const sm = svgEl("text", { class: "summary", x: w / 2, y: headerH(b) ? (h + headerH(b)) / 2 + 4 : h / 2 + 11, "text-anchor": "middle" }, g);
-      sm.textContent = ICON_ONLY.has(b.type) ? "" : clip(summary(b), Math.round((w - (headerH(b) ? 50 : 0)) / 7.3));
-      const idt = svgEl("text", { class: "bid", x: w / 2, y: h + 15, "text-anchor": "middle" }, g);
+      if (!round) {
+        const sm = svgEl("text", { class: "summary", x: w / 2, y: headerH(b) ? (h + headerH(b)) / 2 + 4 : h / 2 + 10, "text-anchor": "middle" }, g);
+        sm.textContent = ICON_ONLY.has(b.type) ? "" : clip(summary(b), Math.round((w - (headerH(b) ? 50 : 0)) / 6.8));
+      }
+      const below = round && [...Array(nInputs(b)).keys()].some((k) => roundSide(b, k) === "bottom");
+      const idt = svgEl("text", below ? { class: "bid", x: w + 2, y: h + 10 } : { class: "bid", x: w / 2, y: h + 15, "text-anchor": "middle" }, g);
       idt.textContent = b.id + (DISCRETE.has(b.type) || (b.type === "script" && b.ts !== undefined) ? ` · Ts ${b.ts ?? st.model.dt}` : "");
       const il = inLabels(b), ol = outLabels(b);
       for (let k = 0; k < nInputs(b); k++) {
-        const y = portY(b, k, nInputs(b));
-        svgEl("circle", { class: "me-port in" + (usedIn.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: 0, cy: y, r: 5, "data-port": "in", "data-k": k }, g);
-        if (il[k] && nInputs(b) > 1) { const t = svgEl("text", { class: "plabel", x: 8, y: y + 3 }, g); t.textContent = clip(il[k], 6); }
+        const [x, y, side] = inXY(b, k);
+        svgEl("circle", { class: "me-port in" + (usedIn.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: x, cy: y, r: 5, "data-port": "in", "data-k": k }, g);
+        if (round) {
+          // the signs of a round sum sit just outside, next to their inputs
+          if (b.type !== "sum") continue;
+          const at = side === "top" ? { x: x + 8, y: -4 } : side === "bottom" ? { x: x + 8, y: y + 12 } : { x: -6, y: y - 7, "text-anchor": "end" };
+          const t = svgEl("text", { class: "sign", ...at }, g);
+          t.textContent = il[k] === "-" ? "−" : "+";
+        } else if (il[k] && nInputs(b) > 1) { const t = svgEl("text", { class: "plabel", x: 8, y: y + 3 }, g); t.textContent = clip(il[k], 6); }
       }
       for (let k = 0; k < nOutputs(b); k++) {
-        const y = portY(b, k, nOutputs(b));
+        const y = round ? h / 2 : portY(b, k, nOutputs(b));
         svgEl("circle", { class: "me-port out" + (usedOut.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: w, cy: y, r: 5, "data-port": "out", "data-k": k }, g);
         if (ol[k] && nOutputs(b) > 1) { const t = svgEl("text", { class: "plabel", x: w - 8, y: y + 3, "text-anchor": "end" }, g); t.textContent = clip(ol[k], 6); }
       }
@@ -857,6 +891,27 @@
         }
       }
     }
+  }
+
+  /** A wire to input k of block `tb`: from the left as usual, or from above or below. */
+  function wireInto(from, tb, k, obs, ends) {
+    const [px, py, side] = inXY(tb, k);
+    const to = [tb.pos[0] + px, tb.pos[1] + py];
+    if (side === "left") return wirePath(from, to, obs, ends);
+    const s = side === "top" ? -1 : 1;
+    const [x1, y1] = from;
+    const tip = to[1] + s * 6; // room for the arrow head
+    // straight across and then in, when the source is beyond that side already
+    if ((s < 0 ? y1 <= to[1] - 14 : y1 >= to[1] + 14) && to[0] > x1 + 12) return rounded([[x1, y1], [to[0], y1], [to[0], tip]]);
+    // otherwise out to the right, around below (or above) what is in the way, and in
+    const xo = x1 + 14;
+    let ya = to[1] + s * 24;
+    for (let i = 0; i < 20; i++) {
+      const R = obs.find((r) => crosses(Math.min(xo, to[0]), ya, Math.max(xo, to[0]), ya, r));
+      if (!R) break;
+      ya = s > 0 ? R[3] + 10 : R[1] - 10;
+    }
+    return rounded([[x1, y1], [xo, y1], [xo, ya], [to[0], ya], [to[0], tip]]);
   }
 
   /** SVG path through `pts` with rounded corners. */
@@ -1228,7 +1283,7 @@
       const own = new Set(["pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
         ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
-      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "ts", "reset"].includes(k) && !keys.includes(k)) keys.push(k);
+      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "ts", "reset", "shape", "second_in"].includes(k) && !keys.includes(k)) keys.push(k);
       for (const k of keys.filter((k) => !own.has(k))) {
         const def = DEFAULTS[b.type]?.[k];
         const val = b[k] ?? def;
@@ -1267,6 +1322,14 @@
       if (DISCRETE.has(b.type)) {
         field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : parseNum(s); if (v !== undefined && !(v > 0)) throw new Error("must be > 0"); mutate(() => { if (v === undefined) delete b.ts; else b.ts = v; }); },
           { placeholder: `dt = ${st.model.dt}`, hint: PARAM_HINT.ts });
+      }
+      if (ROUNDABLE.has(b.type)) {
+        field(box, "Shape", b.shape === "circle" ? "circle" : "rectangle", (v) => mutate(() => { setOrDelete(b, "shape", v === "circle" ? "circle" : undefined); delete b.size; }),
+          { options: [["rectangle", "rectangle"], ["circle", "circle"]], hint: nInputs(b) > 3 ? "a circle takes at most 3 inputs" : "a circle takes its second and third inputs on the bottom and top" });
+        if (b.shape === "circle" && nInputs(b) >= 2) {
+          field(box, "Second input", b.second_in === "top" ? "top" : "bottom", (v) => mutate(() => setOrDelete(b, "second_in", v === "top" ? "top" : undefined)),
+            { options: [["bottom", "on the bottom"], ["top", "on the top"]], hint: nInputs(b) === 3 ? "the third input takes the other side" : undefined });
+        }
       }
       if (b.type === "integrator") {
         field(box, "reset", b.reset ?? "", (v) => mutate(() => { if (v) b.reset = v; else delete b.reset; }),
@@ -1757,12 +1820,24 @@
   }
 
   // ------------------------------------------------------------ toolbar actions
+  /** The properties panel folds to a narrow bar on the right; a click on the bar opens it again. */
+  function setPropsCollapsed(on, root = st.root) {
+    root.classList.toggle("props-collapsed", on);
+    const bar = root.querySelector(".me-props-bar");
+    const t = on ? "Show the properties" : "Hide the properties";
+    bar.title = t;
+    bar.setAttribute("aria-label", t);
+    bar.setAttribute("aria-expanded", String(!on));
+    try { localStorage.setItem("numera.propsCollapsed", on ? "1" : "0"); } catch {}
+  }
+
   async function action(act) {
     switch (act) {
       case "undo": return restore(st.undo, st.redo);
       case "redo": return restore(st.redo, st.undo);
       case "save": return save(false);
       case "saveas": return save(true);
+      case "props": return setPropsCollapsed(!st.root.classList.contains("props-collapsed"));
       case "simulate": return simulate();
       case "codegen": return codegen();
       case "tune": return openTuning();

@@ -102,7 +102,7 @@ const TEXT_KEYS: &[&str] = &[
     "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pin_b", "pull", "cs",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
-const SKIP_KEYS: &[&str] = &["blocks", "connections", "pos", "states", "transitions", "events", "size", "target", "signals"];
+const SKIP_KEYS: &[&str] = &["blocks", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in"];
 
 /// Turn a model as written (JSON) into a [`Model`]:
 ///
