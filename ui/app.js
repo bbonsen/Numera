@@ -985,7 +985,48 @@ window.NumeraHelp?.onRun((code) => consoleRun(code.trim()));
 window.NumeraApp = {
   currentFolder: async () => files.path || (await call("list_dir", {}).catch(() => ({}))).path || "",
   pickFolder: TAURI ? () => TAURI.dialog.open({ directory: true, multiple: false }) : null,
+  // for the AI assistant (chat.js)
+  showTab,
+  chatContext,
+  insertCode(code) {
+    if (document.body.dataset.view === "model") ModelView.show("notebook");
+    showPane("showEditor");
+    const at = nb.selected ? nb.cells.indexOf(nb.selected) + 1 : nb.cells.length;
+    const cell = createCell("code", nb.script && at > 0 && !/^%%/.test(code) ? `%%\n${code}` : code);
+    nb.cells.splice(at, 0, cell);
+    renderNotebook();
+    markDirty();
+    select(cell);
+    cell.el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  },
+  runInConsole: (code) => consoleRun(code.trim()),
 };
+
+// What the assistant may see when the user shares: the side used last, as Markdown or JSON.
+function chatContext(peek) {
+  const model = window.NumeraModelEditor;
+  const view = document.body.dataset.view;
+  if (model?.isOpen() && (view === "model" || (view === "both" && lastPane === "model"))) {
+    const info = model.info();
+    if (peek) return { kind: "block diagram", name: info?.name || "" };
+    return { kind: "block diagram", name: info?.name || "diagram", text: "```json\n" + JSON.stringify(model.copy().model) + "\n```" };
+  }
+  const kind = nb.script ? "script" : "notebook";
+  if (peek) return { kind, name: docName(nb) };
+  const clip = (s, n) => (s.length > n ? s.slice(0, n) + "\n…" : s);
+  const text = nb.cells
+    .map((c) => {
+      const src = $(".source", c.el).value;
+      if (c.kind === "markdown") return src;
+      let t = "```numera\n" + src + "\n```";
+      if (c.output) t += "\nOutput:\n```\n" + clip(c.output.replace(/\n+$/, ""), 3000) + "\n```";
+      if (c.error) t += `\nError: ${c.error.message || c.error}`;
+      if (c.figures?.length) t += `\n(${c.figures.length} plot${c.figures.length > 1 ? "s" : ""})`;
+      return t;
+    })
+    .join("\n\n");
+  return { kind, name: docName(nb), text };
+}
 
 // The File menu and the keyboard shortcuts. A key press can arrive twice, from the page and
 // from the menu's own shortcut, depending on the platform: the second one is ignored.

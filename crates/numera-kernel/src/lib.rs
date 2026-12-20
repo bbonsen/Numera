@@ -3,6 +3,7 @@
 //! One JSON command API over a Numera session. The desktop app (Tauri) and the
 //! browser mode (`numera web`) both call [`Kernel::handle`], so they behave the same.
 
+pub mod ai;
 pub mod figures;
 pub mod serial;
 pub mod tuning;
@@ -28,6 +29,8 @@ pub struct Kernel {
     /// currently zoomed or turned (`.2`), so the app can zoom, pan, rotate and read values
     /// (`figure_view`, `figure_pick`).
     figures: std::collections::VecDeque<(u64, numera_core::plot::interact::ViewState, numera_core::plot::Figure)>,
+    /// Requests of the chat panel to model servers on this computer.
+    ai: ai::Proxy,
     next_figure: u64,
 }
 
@@ -415,7 +418,7 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
 
 impl Kernel {
     pub fn new() -> Self {
-        Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1 }
+        Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1, ai: Default::default() }
     }
 
     pub fn variables(&self) -> Json {
@@ -529,6 +532,11 @@ impl Kernel {
                     }
                 }
             }
+            "ai_settings" => Ok(ai::get_settings(args)),
+            "ai_settings_set" => ai::set_settings(args),
+            "ai_request" => self.ai.start(args),
+            "ai_poll" => self.ai.poll(args),
+            "ai_cancel" => Ok(self.ai.cancel(args)),
             "variables" => Ok(self.variables()),
             "reset" => {
                 self.interp = new_interp();

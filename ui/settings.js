@@ -18,6 +18,7 @@
     showEditor: true, // the notebook/script editor (also in the desktop app's View menu)
     showConsole: true, // the console (likewise)
     showSidebar: true, // Variables, Files and Settings (Ctrl/⌘ B)
+    showChat: false, // the AI assistant (Ctrl/⌘ Shift L)
   };
   const listeners = {};
   let values = { ...DEFAULTS };
@@ -41,6 +42,7 @@
     d.editor = values.showEditor ? "on" : "off";
     d.console = values.showConsole ? "on" : "off";
     d.sidebar = values.showSidebar ? "on" : "off";
+    d.chat = values.showChat ? "on" : "off";
   }
   media?.addEventListener?.("change", () => values.theme === "system" && applyTheme());
   applyTheme();
@@ -49,6 +51,8 @@
   try {
     const w = localStorage.getItem("numera.sidebarWidth");
     if (w) document.documentElement.style.setProperty("--side-w", w);
+    const c = localStorage.getItem("numera.chatWidth");
+    if (c) document.documentElement.style.setProperty("--chat-w", c);
   } catch {}
   if (values.rememberConsole) {
     try {
@@ -78,7 +82,7 @@
     save();
     if (k === "theme") applyTheme();
     if (k === "uiSize" || k === "codeSize") applySizes();
-    if (k === "showEditor" || k === "showConsole" || k === "showSidebar") applyPanes();
+    if (k === "showEditor" || k === "showConsole" || k === "showSidebar" || k === "showChat") applyPanes();
     (listeners[k] || []).forEach((fn) => fn(v));
   }
   function on(k, fn) {
@@ -133,6 +137,7 @@
           <label class="check"><input type="checkbox" name="exportCode"${values.exportCode ? " checked" : ""}> Include code when exporting to PDF, ODT or HTML</label>
           <label class="check"><input type="checkbox" name="rememberConsole"${values.rememberConsole ? " checked" : ""}> Remember the console height</label>
         </fieldset>
+        <fieldset class="ai-settings" id="aiSettings"></fieldset>
         <div class="settings-foot">
           <button type="button" data-act="reset">Reset to defaults</button>
         </div>
@@ -172,6 +177,8 @@
         render(panel);
       }
     });
+    // the AI assistant fills its own part: its settings live in a file, not here (chat.js)
+    window.NumeraChat?.renderSettings(form.querySelector("#aiSettings"));
   }
 
   document.addEventListener("DOMContentLoaded", () => {
