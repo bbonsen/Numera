@@ -29,6 +29,10 @@ pub enum Value {
     Table(Rc<crate::data::Table>),
     /// Symbolic expression, or a matrix of them (`syms x`, `sym("x")`).
     Sym(Rc<numera_sym::SymMatrix>),
+    /// Struct array (`s.a = 1`, `struct("a", 1)`); a plain struct is 1×1.
+    Struct(Rc<crate::containers::StructArray>),
+    /// Cell array (`{1, "two", [3 4]}`).
+    Cell(Rc<crate::containers::CellArray>),
 }
 
 impl Value {
@@ -47,6 +51,8 @@ impl Value {
             Value::Sys(s) => s.type_name(),
             Value::Table(_) => "table",
             Value::Sym(_) => "sym",
+            Value::Struct(_) => "struct",
+            Value::Cell(_) => "cell",
         }
     }
     /// Numeric view. Strings convert to their character codes, as in MATLAB.
@@ -59,6 +65,7 @@ impl Value {
             Value::Sys(_) => Err(sys_as_number()),
             Value::Table(_) => Err(table_as_number()),
             Value::Sym(m) => crate::symbolic::to_matrix(m),
+            Value::Struct(_) | Value::Cell(_) => Err(container_as_number(self)),
         }
     }
     pub fn as_matrix(&self) -> Result<&Matrix> {
@@ -70,6 +77,7 @@ impl Value {
             Value::Table(_) => Err(table_as_number()),
             Value::Sym(_) => Err(Error::msg("Expected a number or matrix, got a symbolic expression")
                 .hint("convert with double(f), or substitute values with subs(f, x, 2)")),
+            Value::Struct(_) | Value::Cell(_) => Err(container_as_number(self)),
         }
     }
     pub fn as_scalar(&self) -> Result<f64> {
@@ -90,7 +98,8 @@ impl Value {
             Value::Num(m) | Value::Bool(m) => !m.is_empty() && m.data.iter().all(|&x| x != 0.0),
             Value::Str(s) => !s.is_empty(),
             Value::Strs(a) => !a.data.is_empty() && a.data.iter().all(|s| !s.is_empty()),
-            Value::Func(_) | Value::Sys(_) | Value::Table(_) => true,
+            Value::Func(_) | Value::Sys(_) | Value::Table(_) | Value::Struct(_) => true,
+            Value::Cell(c) => c.numel() > 0,
             Value::Sym(m) => crate::symbolic::is_true(m),
         }
     }
@@ -103,6 +112,8 @@ impl Value {
             Value::Sys(s) => s.io(),
             Value::Table(t) => (t.nrows(), t.ncols()),
             Value::Sym(m) => (m.rows, m.cols),
+            Value::Struct(s) => (s.rows, s.cols),
+            Value::Cell(c) => (c.rows, c.cols),
         }
     }
 
@@ -115,10 +126,19 @@ impl Value {
             Value::Sys(s) => s.display(name),
             Value::Table(t) => t.display(name),
             Value::Sym(m) => crate::symbolic::display(m, name),
+            Value::Struct(s) => crate::containers::display_struct(s, name),
+            Value::Cell(c) => crate::containers::display_cell(c, name),
             Value::Num(m) | Value::Bool(m) if m.is_empty() => format!("{name} = [](0×0)\n"),
             Value::Num(m) | Value::Bool(m) if m.is_scalar() => format!("{name} = {}\n", fmt_num(m.data[0])),
             Value::Num(m) | Value::Bool(m) => format!("{name} =\n\n{}\n", format_matrix(m)),
         }
+    }
+}
+
+fn container_as_number(v: &Value) -> Error {
+    match v {
+        Value::Cell(_) => Error::msg("Cannot use a cell array as a number").hint("take an element out with braces: c{1}"),
+        _ => Error::msg("Cannot use a struct as a number").hint("take a field out with s.name"),
     }
 }
 

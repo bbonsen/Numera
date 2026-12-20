@@ -30,6 +30,7 @@ fn value_to_json(v: &Value) -> Json {
         Value::Func(f) => json!(f.describe()),
         Value::Sys(s) => json!(s.display("").trim_end()),
         Value::Table(t) => json!(t.display("").trim_end()),
+        Value::Struct(_) | Value::Cell(_) => json!(v.display("").trim_start_matches(" =").trim()),
         Value::Sym(m) if m.is_scalar() => json!(m.data[0].to_string()),
         Value::Sym(m) => json!((0..m.rows).map(|r| (0..m.cols).map(|c| m.get(r, c).to_string()).collect::<Vec<_>>()).collect::<Vec<_>>()),
         Value::Num(m) | Value::Bool(m) => {

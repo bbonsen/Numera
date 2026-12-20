@@ -38,16 +38,8 @@ pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
     }
 }
 
-/// `T.name = values`: add or replace a column (a scalar fills every row). Creates the
-/// table if `var` is not defined yet.
-pub(crate) fn assign_column(it: &mut Interpreter, var: &str, name: &str, v: Value) -> Result<()> {
-    let mut t = match it.get_var(var) {
-        Some(Value::Table(t)) => (**t).clone(),
-        Some(other) => {
-            return Err(Error::msg(format!("Cannot set `.{name}` on a {}", other.type_name())).hint(format!("`{var}` is not a table; make one with table(\"{name}\", values)")))
-        }
-        None => Table::default(),
-    };
+/// `t` with column `name` added or replaced (a scalar fills every row).
+pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
     let col = match &v {
         Value::Str(s) if t.ncols() > 0 && !s.contains(',') => Column::Str(vec![s.clone(); t.nrows()]),
         Value::Str(s) => Column::Str(split_list(s)),
@@ -64,8 +56,7 @@ pub(crate) fn assign_column(it: &mut Interpreter, var: &str, name: &str, v: Valu
         }
     };
     t.set_column(name, col)?;
-    it.set_var(var, Value::Table(Rc::new(t)));
-    Ok(())
+    Ok(t)
 }
 
 fn split_list(s: &str) -> Vec<String> {

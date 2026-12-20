@@ -1,18 +1,36 @@
 use std::fmt;
 
-/// A user-facing error with an optional hint and source line.
-#[derive(Debug, Clone, PartialEq)]
+/// A user-facing error with an optional hint, position and source line.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Error {
     pub message: String,
     pub hint: Option<String>,
+    /// 1-based line of the statement that failed.
     pub line: Option<usize>,
+    /// 1-based column (in characters) of the failing part of that line; `Some(0)` means
+    /// "show the line without a caret".
+    pub col: Option<usize>,
+    /// Where the error came from beyond line and column (boxed to keep `Error` small).
+    pub info: Box<ErrorInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ErrorInfo {
+    /// Text of the failing line, for the caret display.
+    pub source: Option<String>,
+    /// File the line belongs to, when it is not the code being run (function files).
+    pub file: Option<String>,
+    /// Message identifier, e.g. `"myPkg:badInput"` from `error("myPkg:badInput", …)`.
+    pub identifier: Option<String>,
+    /// Functions the error passed through, innermost first.
+    pub stack: Vec<String>,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     pub fn msg(m: impl Into<String>) -> Self {
-        Error { message: m.into(), hint: None, line: None }
+        Error { message: m.into(), ..Default::default() }
     }
     pub fn hint(mut self, h: impl Into<String>) -> Self {
         self.hint = Some(h.into());
@@ -24,13 +42,54 @@ impl Error {
         }
         self
     }
+    /// Record the column of the innermost failing expression. Ignored once the error has a
+    /// line, so a column from a caller never lands on a line inside the called function.
+    pub fn at_col(mut self, col: usize) -> Self {
+        if self.line.is_none() && self.col.is_none() {
+            self.col = Some(col);
+        }
+        self
+    }
+    /// Attach the source text of the failing line, taken from `src`.
+    pub fn with_source(mut self, src: &str) -> Self {
+        if self.info.source.is_none() {
+            if let Some(l) = self.line {
+                self.info.source = src.lines().nth(l.saturating_sub(1)).map(str::to_string);
+            }
+        }
+        self
+    }
+    /// The message with the function context: `in f: in g: message`.
+    pub fn full_message(&self) -> String {
+        let mut s = String::new();
+        for f in self.info.stack.iter().rev() {
+            s.push_str("in ");
+            s.push_str(f);
+            s.push_str(": ");
+        }
+        s.push_str(&self.message);
+        s
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "error: {}", self.message)?;
-        if let Some(l) = self.line {
-            write!(f, " (line {l})")?;
+        write!(f, "error: {}", self.full_message())?;
+        match (self.line, &self.info.file) {
+            (Some(l), Some(file)) => write!(f, " (line {l} of {file})")?,
+            (Some(l), None) => write!(f, " (line {l})")?,
+            _ => {}
+        }
+        if let Some(src) = &self.info.source {
+            let text: String = src.chars().map(|c| if c == '\t' { ' ' } else { c }).collect();
+            let indent = text.chars().take_while(|c| *c == ' ').count();
+            let shown = text.trim();
+            if !shown.is_empty() {
+                write!(f, "\n  {shown}")?;
+                if let Some(c) = self.col.filter(|&c| c > indent && c - indent <= shown.chars().count() + 1) {
+                    write!(f, "\n  {}^", " ".repeat(c - 1 - indent))?;
+                }
+            }
         }
         if let Some(h) = &self.hint {
             write!(f, "\n  hint: {h}")?;

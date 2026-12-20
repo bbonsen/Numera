@@ -589,6 +589,10 @@ pub fn register_all(it: &mut Interpreter) {
             Value::Func(f) => format!("{}\n", f.describe()),
             Value::Sys(s) => s.display(""),
             Value::Table(t) => t.display(""),
+            v @ (Value::Struct(_) | Value::Cell(_)) => {
+                let d = v.display("");
+                d.split_once('\n').map_or(d.clone(), |(_, rest)| rest.to_string())
+            }
             v => {
                 let m = v.to_matrix()?;
                 if m.is_scalar() { format!("{}\n", fmt_num(m.data[0])) } else { format_matrix(&m) }
@@ -621,13 +625,40 @@ pub fn register_all(it: &mut Interpreter) {
         let s = arg(&a, 0)?.as_str()?;
         one(Value::scalar(s.trim().parse().map_err(|_| Error::msg(format!("`{s}` is not a number")))?))
     });
-    it.register("strcmp", "strcmp(a, b) — true if the strings are equal", |_, a, _| {
-        one(Value::boolean(matches!((arg(&a, 0)?, arg(&a, 1)?), (Value::Str(x), Value::Str(y)) if x == y)))
+    it.register("strcmp", "strcmp(a, b) — true if the strings are equal; with a cell array of strings, one answer per element", |_, a, _| {
+        let eq = |x: &Value, y: &Value| matches!((x, y), (Value::Str(x), Value::Str(y)) if x == y);
+        match (arg(&a, 0)?, arg(&a, 1)?) {
+            (Value::Cell(c), Value::Cell(d)) if c.numel() == d.numel() => {
+                one(Value::Bool(Matrix::new(c.rows, c.cols, c.data.iter().zip(&d.data).map(|(x, y)| eq(x, y) as u8 as f64).collect())))
+            }
+            (Value::Cell(c), y) | (y, Value::Cell(c)) => one(Value::Bool(Matrix::new(c.rows, c.cols, c.data.iter().map(|x| eq(x, y) as u8 as f64).collect()))),
+            (x, y) => one(Value::boolean(eq(x, y))),
+        }
     });
     it.register("class", "class(x) — type name", |_, a, _| one(Value::Str(arg(&a, 0)?.type_name().into())));
-    it.register("error", "error(msg) — raise an error", |_, a, _| {
-        Err(Error::msg(if a.len() > 1 { sprintf(&a)? } else { arg(&a, 0)?.as_str()?.to_string() }))
-    });
+    it.register(
+        "error",
+        "error(msg) — raise an error; error(fmt, values…) formats like sprintf.\n  error(\"pkg:id\", fmt, values…) also sets the identifier that err.identifier shows in catch.",
+        |_, a, _| {
+            if let Value::Struct(s) = arg(&a, 0)? {
+                let text = |f: &str| match s.get(0, f) {
+                    Some(Value::Str(t)) => t.clone(),
+                    _ => String::new(),
+                };
+                let mut e = Error::msg(text("message"));
+                e.info.identifier = Some(text("identifier")).filter(|i| !i.is_empty());
+                return Err(e);
+            }
+            let first = arg(&a, 0)?.as_str()?;
+            let is_id = a.len() > 1 && first.contains(':') && !first.contains(char::is_whitespace) && !first.contains('%');
+            if is_id {
+                let mut e = Error::msg(sprintf(&a[1..])?);
+                e.info.identifier = Some(first.to_string());
+                return Err(e);
+            }
+            Err(Error::msg(if a.len() > 1 { sprintf(&a)? } else { first.to_string() }))
+        },
+    );
     it.register("feval", "feval(f, args...) — call a function by handle or name", |it, a, nargout| {
         let f = arg(&a, 0)?.clone();
         let rest = a[1..].to_vec();

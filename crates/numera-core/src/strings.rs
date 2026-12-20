@@ -118,7 +118,7 @@ pub fn grid(a: &StrArray, indent: &str) -> String {
 /// `[...]` with strings: a string array if any element is a double-quoted literal or a
 /// string array. Returns `None` to fall back to numeric/character concatenation.
 pub(crate) fn concat(rows: &[Vec<Expr>], vals: &[Vec<Value>]) -> Option<Result<Value>> {
-    let any_dq = rows.iter().flatten().any(|e| matches!(e, Expr::DStr(_)));
+    let any_dq = rows.iter().flatten().any(|e| matches!(e.strip(), Expr::DStr(_)));
     let any_arr = vals.iter().flatten().any(|v| matches!(v, Value::Strs(_)));
     let any_str = vals.iter().flatten().any(|v| matches!(v, Value::Str(_) | Value::Strs(_)));
     if !(any_str && (any_dq || any_arr)) {
@@ -204,26 +204,20 @@ impl Interpreter {
     }
 
     /// `s(idx) = "x"` on a string array (or a new variable): assign element positions.
-    pub(crate) fn assign_strings(&mut self, name: &str, cur: Option<&StrArray>, args: &[Expr], rhs: &Value) -> Result<()> {
+    pub(crate) fn assign_strings(&mut self, cur: Option<&StrArray>, args: &[Expr], rhs: &Value) -> Result<Value> {
         let (rr, rc, rd) = to_strings(rhs)?;
         let old: Vec<String> = cur.map(|a| a.data.clone()).unwrap_or_default();
         let (r, c) = cur.map_or((0, 0), |a| (a.rows, a.cols));
         // positions: k + 1 = old element k, -(j + 1) = new element j, 0 = grown and empty
-        let tmp = "\u{0}strpos";
-        self.set_var(tmp, Value::Num(Matrix::new(r, c, (1..=old.len()).map(|k| k as f64).collect())));
+        let old_pos = Value::Num(Matrix::new(r, c, (1..=old.len()).map(|k| k as f64).collect()));
         let rhs_pos = Value::Num(Matrix::new(rr, rc, (1..=rd.len()).map(|j| -(j as f64)).collect()));
-        let res = self.assign_index(tmp, args, rhs_pos);
-        let pos = self.get_var(tmp).cloned();
-        self.remove_var(tmp);
-        res?;
-        let pos = pos.expect("assigned").to_matrix()?;
+        let pos = self.assign_index(Some(old_pos), args, rhs_pos)?.to_matrix()?;
         let data = pos
             .data
             .iter()
             .map(|&p| if p > 0.0 { old[p as usize - 1].clone() } else if p < 0.0 { rd[(-p) as usize - 1].clone() } else { String::new() })
             .collect();
-        self.set_var(name, value(pos.rows, pos.cols, data));
-        Ok(())
+        Ok(value(pos.rows, pos.cols, data))
     }
 }
 

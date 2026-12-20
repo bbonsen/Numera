@@ -53,16 +53,43 @@ pub enum Expr {
     AnonFn(Vec<String>, Rc<Expr>),
     /// `@name`
     FuncHandle(String),
-    /// `value.name` — a table column.
+    /// `value.name` — a struct field or table column.
     Field(Box<Expr>, String),
+    /// `value.(expr)` — a field named by a string expression.
+    DynField(Box<Expr>, Box<Expr>),
+    /// `c{args}` — cell contents.
+    CellIndex(Box<Expr>, Vec<Expr>),
+    /// `{a, b; c, d}` — a cell array literal.
+    Cell(Vec<Vec<Expr>>),
+    /// Source column (1-based) of the wrapped expression, for error carets. Transparent:
+    /// only [`crate::parser::parse_with_positions`] produces it.
+    At(usize, Box<Expr>),
+}
+
+impl Expr {
+    /// The expression without its position wrapper.
+    pub fn strip(&self) -> &Expr {
+        match self {
+            Expr::At(_, e) => e.strip(),
+            e => e,
+        }
+    }
+}
+
+/// One step of an assignment target: `(i)`, `{i}`, `.name` or `.(expr)`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Access {
+    Paren(Vec<Expr>),
+    Brace(Vec<Expr>),
+    Field(String),
+    DynField(Expr),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LValue {
     Var(String),
-    Index(String, Vec<Expr>),
-    /// `T.name = …`
-    Field(String, String),
+    /// `x(i) = …`, `s.a.b = …`, `c{2}.name(3) = …`
+    Path(String, Vec<Access>),
     /// `~` in `[~, i] = max(x)`
     Ignore,
 }
@@ -82,6 +109,10 @@ pub enum StmtKind {
     If(Vec<(Expr, Vec<Stmt>)>, Option<Vec<Stmt>>),
     For(String, Expr, Vec<Stmt>),
     While(Expr, Vec<Stmt>),
+    /// `switch value, case a, …, otherwise, …, end`
+    Switch(Expr, Vec<(Expr, Vec<Stmt>)>, Option<Vec<Stmt>>),
+    /// `try, body, catch err, handler, end`
+    Try(Vec<Stmt>, Option<String>, Vec<Stmt>),
     Break,
     Continue,
     Return,

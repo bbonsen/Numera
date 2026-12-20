@@ -18,6 +18,8 @@ pub enum Tok {
 pub struct Token {
     pub tok: Tok,
     pub line: usize,
+    /// 1-based column (in characters) where the token starts.
+    pub col: usize,
 }
 
 const OPS: &[&str] = &[
@@ -40,12 +42,14 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
     let mut toks: Vec<Token> = Vec::new();
     let mut i = 0;
     let mut line = 1;
+    let mut line_start = 0;
     // Stack of open brackets: '[' / '{' make whitespace and newlines significant.
     let mut brackets: Vec<char> = Vec::new();
     let in_matrix = |b: &Vec<char>| matches!(b.last(), Some('[') | Some('{'));
 
     while i < chars.len() {
         let c = chars[i];
+        let col = i + 1 - line_start;
         // Whitespace (not newline)
         if c == ' ' || c == '\t' || c == '\r' {
             let start = i;
@@ -61,7 +65,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                     || (matches!(n, '+' | '-') && !matches!(next2, ' ' | '\t' | '='))
                     || (matches!(n, '!' | '~') && next2 != '=');
                 if starts_value && start < i {
-                    toks.push(Token { tok: Tok::Op(","), line });
+                    toks.push(Token { tok: Tok::Op(","), line, col });
                 }
             }
             continue;
@@ -75,12 +79,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
         }
         if c == '\n' {
             if in_matrix(&brackets) {
-                toks.push(Token { tok: Tok::Op(";"), line });
+                toks.push(Token { tok: Tok::Op(";"), line, col });
             } else if brackets.is_empty() {
-                toks.push(Token { tok: Tok::Newline, line });
+                toks.push(Token { tok: Tok::Newline, line, col });
             }
             line += 1;
             i += 1;
+            line_start = i;
             continue;
         }
         // Numbers
@@ -109,7 +114,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             }
             let s: String = chars[start..i].iter().collect();
             let v: f64 = s.parse().map_err(|_| Error::msg(format!("Invalid number `{s}`")).at_line(line))?;
-            toks.push(Token { tok: Tok::Num(v), line });
+            toks.push(Token { tok: Tok::Num(v), line, col });
             continue;
         }
         // Identifiers
@@ -120,7 +125,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             }
             let word: String = chars[start..i].iter().collect();
             let at_statement_start = brackets.is_empty() && matches!(toks.last().map(|t| &t.tok), None | Some(Tok::Newline | Tok::Op(";" | ",")));
-            toks.push(Token { tok: Tok::Ident(word.clone()), line });
+            toks.push(Token { tok: Tok::Ident(word.clone()), line, col });
             // `print -dpng plot.png`: the rest of the line is words (command syntax),
             // passed on as identifiers for the parser's command-syntax rule
             if at_statement_start && RAW_COMMANDS.contains(&word.as_str()) && matches!(chars.get(i), Some(' ' | '\t')) {
@@ -136,7 +141,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                             i += 1;
                         }
                         if i > s {
-                            toks.push(Token { tok: Tok::Ident(chars[s..i].iter().collect()), line });
+                            toks.push(Token { tok: Tok::Ident(chars[s..i].iter().collect()), line, col: s - line_start + 1 });
                         }
                         while matches!(chars.get(i), Some(' ' | '\t' | '\r')) {
                             i += 1;
@@ -181,7 +186,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                     }
                 }
             }
-            toks.push(Token { tok: if q == '"' { Tok::DStr(s) } else { Tok::Str(s) }, line });
+            toks.push(Token { tok: if q == '"' { Tok::DStr(s) } else { Tok::Str(s) }, line, col });
             continue;
         }
         // Operators
@@ -197,6 +202,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             }
             i += 1;
             line += 1;
+            line_start = i;
             continue;
         }
         match *op {
@@ -207,11 +213,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             _ => {}
         }
         // A `;` immediately followed by newline inside a matrix: avoid an empty row later
-        toks.push(Token { tok: Tok::Op(op), line });
+        toks.push(Token { tok: Tok::Op(op), line, col });
         i += op.len();
     }
-    toks.push(Token { tok: Tok::Newline, line });
-    toks.push(Token { tok: Tok::Eof, line });
+    let col = i + 1 - line_start;
+    toks.push(Token { tok: Tok::Newline, line, col });
+    toks.push(Token { tok: Tok::Eof, line, col });
     Ok(toks)
 }
 
