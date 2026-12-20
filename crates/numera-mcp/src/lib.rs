@@ -32,6 +32,7 @@ fn value_to_json(v: &Value) -> Json {
             if t.secs.is_scalar() { json!(texts[0]) } else { json!((0..t.secs.rows).map(|r| (0..t.secs.cols).map(|c| texts[c * t.secs.rows + r].clone()).collect::<Vec<_>>()).collect::<Vec<_>>()) }
         }
         Value::Func(f) => json!(f.describe()),
+        Value::Handle(h) => json!(numera_core::handles::describe(&h.borrow())),
         Value::Sys(s) => json!(s.display("").trim_end()),
         Value::Table(t) => json!(t.display("").trim_end()),
         Value::Struct(_) | Value::Cell(_) => json!(v.display("").trim_start_matches(" =").trim()),

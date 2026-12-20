@@ -21,13 +21,16 @@ pub mod error;
 pub mod interp;
 pub mod lexer;
 pub mod matrix;
+pub mod handles;
 pub mod notebook;
+pub mod options;
 pub mod parser;
 pub mod plot;
 mod search_path;
 mod plot_cmds;
 pub mod symbolic;
 pub mod tex;
+pub mod types;
 pub mod value;
 
 pub use error::{Error, Result};
