@@ -1,5 +1,6 @@
-//! Linear time-invariant system values: transfer function, zero-pole-gain and
-//! state space, continuous or discrete, plus conversions and interconnections.
+//! Linear time-invariant system values: transfer function (SISO or matrix),
+//! zero-pole-gain, state space and PID controllers, continuous or discrete,
+//! with input/output time delays, plus conversions and interconnections.
 
 use super::la::{self, mm};
 use super::poly;
@@ -12,50 +13,93 @@ pub enum Kind {
     Tf,
     Zpk,
     Ss,
+    Pid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PidForm {
+    /// Kp + Ki/s + Kd s/(Tf s + 1)
+    Parallel,
+    /// Kp (1 + 1/(Ti s) + Td s/((Td/N) s + 1))
+    Standard,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Model {
     /// SISO transfer function, coefficients highest power first; `den` is monic.
     Tf { num: Vec<f64>, den: Vec<f64> },
+    /// Matrix of SISO transfer functions, stored column-major (entry (i, j) at j*rows + i).
+    TfMat { rows: usize, cols: usize, num: Vec<Vec<f64>>, den: Vec<Vec<f64>> },
     /// SISO zeros, poles (as (re, im)) and gain.
     Zpk { z: Vec<(f64, f64)>, p: Vec<(f64, f64)>, k: f64 },
     /// x' = A x + B u, y = C x + D u (MIMO allowed).
     Ss { a: Matrix, b: Matrix, c: Matrix, d: Matrix },
+    /// PID controller, always stored with parallel gains; `form` picks the display.
+    /// Discrete controllers use forward-Euler integrator and derivative.
+    Pid { kp: f64, ki: f64, kd: f64, tf: f64, form: PidForm },
 }
 
 /// An LTI system. `ts` is 0 for continuous time, the sample time otherwise.
+/// Delays are in seconds (multiples of `ts` for discrete systems); empty means none.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lti {
     pub model: Model,
     pub ts: f64,
+    pub in_delay: Vec<f64>,
+    pub out_delay: Vec<f64>,
 }
 
 pub type ZpkData = (Vec<(f64, f64)>, Vec<(f64, f64)>, f64);
 pub type SsData = (Matrix, Matrix, Matrix, Matrix);
 
+/// Default relative tolerance for minimal realizations.
+pub const MINREAL_TOL: f64 = 1.5e-8;
+
 fn siso_only(what: &str, (p, m): (usize, usize)) -> Error {
     Error::msg(format!("{what} needs a single-input single-output system; this one has {m} inputs and {p} outputs"))
-        .hint("pick one input/output pair, e.g. ss(A, B(:, 1), C(1, :), D(1, 1))")
+        .hint("pick one channel with G(i, j)")
+}
+
+fn delay_error(what: &str) -> Error {
+    Error::msg(format!("{what} with a time delay is not a rational system"))
+        .hint("approximate the delay first with pade(sys), e.g. feedback(pade(G, 3), 1)")
+}
+
+fn new(model: Model, ts: f64) -> Lti {
+    Lti { model, ts, in_delay: Vec::new(), out_delay: Vec::new() }
 }
 
 impl Lti {
     pub fn tf(num: &[f64], den: &[f64], ts: f64) -> Result<Lti> {
-        let den = poly::trim(den);
-        if poly::is_zero(&den) {
-            return Err(Error::msg("the denominator is zero").hint("e.g. tf([1], [1 2 1]) for 1 / (s^2 + 2 s + 1)"));
+        let (num, den) = norm_tf(num, den)?;
+        Ok(new(Model::Tf { num, den }, ts))
+    }
+
+    /// A transfer-function matrix; a 1×1 matrix becomes a plain SISO model.
+    pub fn tf_matrix(rows: usize, cols: usize, num: Vec<Vec<f64>>, den: Vec<Vec<f64>>, ts: f64) -> Result<Lti> {
+        if rows == 1 && cols == 1 {
+            return Lti::tf(&num[0], &den[0], ts);
         }
-        if num.iter().chain(&den).any(|v| !v.is_finite()) {
-            return Err(Error::msg("transfer function coefficients must be finite"));
+        let mut n2 = Vec::with_capacity(num.len());
+        let mut d2 = Vec::with_capacity(den.len());
+        for (n, d) in num.iter().zip(&den) {
+            let (n, d) = norm_tf(n, d)?;
+            n2.push(n);
+            d2.push(d);
         }
-        let lead = den[0];
-        let num = poly::scale(&poly::trim(num), 1.0 / lead);
-        let den = poly::scale(&den, 1.0 / lead);
-        Ok(Lti { model: Model::Tf { num, den }, ts })
+        Ok(new(Model::TfMat { rows, cols, num: n2, den: d2 }, ts))
     }
 
     pub fn gain(k: f64, ts: f64) -> Lti {
-        Lti { model: Model::Tf { num: vec![k], den: vec![1.0] }, ts }
+        new(Model::Tf { num: vec![k], den: vec![1.0] }, ts)
+    }
+
+    /// A static gain matrix (a transfer-function matrix of constants).
+    pub fn gain_matrix(k: &Matrix, ts: f64) -> Lti {
+        if k.is_scalar() {
+            return Lti::gain(k.data[0], ts);
+        }
+        new(Model::TfMat { rows: k.rows, cols: k.cols, num: k.data.iter().map(|v| vec![*v]).collect(), den: vec![vec![1.0]; k.numel()] }, ts)
     }
 
     pub fn zpk(z: Vec<(f64, f64)>, p: Vec<(f64, f64)>, k: f64, ts: f64) -> Result<Lti> {
@@ -67,7 +111,7 @@ impl Lti {
         let order = |a: &(f64, f64), b: &(f64, f64)| b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1));
         z.sort_by(order);
         p.sort_by(order);
-        Ok(Lti { model: Model::Zpk { z, p, k }, ts })
+        Ok(new(Model::Zpk { z, p, k }, ts))
     }
 
     pub fn ss(a: Matrix, b: Matrix, c: Matrix, d: Matrix, ts: f64) -> Result<Lti> {
@@ -93,14 +137,27 @@ impl Lti {
         if [&a, &b, &c, &d].iter().any(|x| x.data.iter().any(|v| !v.is_finite())) {
             return Err(Error::msg("state-space matrices must be finite"));
         }
-        Ok(Lti { model: Model::Ss { a, b, c, d }, ts })
+        Ok(new(Model::Ss { a, b, c, d }, ts))
     }
+
+    pub fn pid(kp: f64, ki: f64, kd: f64, tf: f64, form: PidForm, ts: f64) -> Result<Lti> {
+        if [kp, ki, kd, tf].iter().any(|v| !v.is_finite()) {
+            return Err(Error::msg("PID gains must be finite"));
+        }
+        if tf < 0.0 {
+            return Err(Error::msg("the derivative filter time constant Tf must be zero or positive"));
+        }
+        Ok(new(Model::Pid { kp, ki, kd, tf, form }, ts))
+    }
+
+    // ------------------------------------------------------------ properties
 
     pub fn kind(&self) -> Kind {
         match self.model {
-            Model::Tf { .. } => Kind::Tf,
+            Model::Tf { .. } | Model::TfMat { .. } => Kind::Tf,
             Model::Zpk { .. } => Kind::Zpk,
             Model::Ss { .. } => Kind::Ss,
+            Model::Pid { .. } => Kind::Pid,
         }
     }
     pub fn type_name(&self) -> &'static str {
@@ -108,6 +165,10 @@ impl Lti {
             Kind::Tf => "tf",
             Kind::Zpk => "zpk",
             Kind::Ss => "ss",
+            Kind::Pid => match self.model {
+                Model::Pid { form: PidForm::Standard, .. } => "pidstd",
+                _ => "pid",
+            },
         }
     }
     pub fn is_discrete(&self) -> bool {
@@ -120,25 +181,21 @@ impl Lti {
     pub fn io(&self) -> (usize, usize) {
         match &self.model {
             Model::Ss { d, .. } => (d.rows, d.cols),
+            Model::TfMat { rows, cols, .. } => (*rows, *cols),
             _ => (1, 1),
         }
     }
     pub fn is_siso(&self) -> bool {
         self.io() == (1, 1)
     }
-    pub fn order(&self) -> usize {
-        match &self.model {
-            Model::Tf { den, .. } => den.len() - 1,
-            Model::Zpk { p, .. } => p.len(),
-            Model::Ss { a, .. } => a.rows,
-        }
-    }
     /// A pure gain (no dynamics) can be combined with systems of any sample time.
     pub fn is_static(&self) -> bool {
         match &self.model {
             Model::Tf { num, den } => num.len() == 1 && den.len() == 1,
+            Model::TfMat { num, den, .. } => num.iter().chain(den).all(|p| p.len() == 1),
             Model::Zpk { z, p, .. } => z.is_empty() && p.is_empty(),
             Model::Ss { a, .. } => a.rows == 0,
+            Model::Pid { ki, kd, .. } => *ki == 0.0 && *kd == 0.0,
         }
     }
 
@@ -146,22 +203,78 @@ impl Lti {
         if self.is_siso() { Ok(()) } else { Err(siso_only(what, self.io())) }
     }
 
-    /// (num, den) with `den` monic.
+    // ------------------------------------------------------------ delays
+
+    pub fn in_delays(&self) -> Vec<f64> {
+        if self.in_delay.is_empty() { vec![0.0; self.io().1] } else { self.in_delay.clone() }
+    }
+    pub fn out_delays(&self) -> Vec<f64> {
+        if self.out_delay.is_empty() { vec![0.0; self.io().0] } else { self.out_delay.clone() }
+    }
+    pub fn has_delay(&self) -> bool {
+        self.in_delay.iter().chain(&self.out_delay).any(|d| *d != 0.0)
+    }
+    /// Total delay of a SISO system.
+    pub fn siso_delay(&self) -> f64 {
+        self.in_delays().iter().sum::<f64>() + self.out_delays().iter().sum::<f64>()
+    }
+    pub fn without_delays(&self) -> Lti {
+        Lti { in_delay: Vec::new(), out_delay: Vec::new(), ..self.clone() }
+    }
+    /// Set the delays (seconds). SISO systems keep their whole delay on the input.
+    pub fn with_delays(mut self, input: Vec<f64>, output: Vec<f64>) -> Result<Lti> {
+        let (p, m) = self.io();
+        let input = if input.is_empty() { vec![0.0; m] } else { input };
+        let output = if output.is_empty() { vec![0.0; p] } else { output };
+        if input.len() != m {
+            return Err(Error::msg(format!("give one input delay per input ({m}), got {}", input.len())));
+        }
+        if output.len() != p {
+            return Err(Error::msg(format!("give one output delay per output ({p}), got {}", output.len())));
+        }
+        if input.iter().chain(&output).any(|d| *d < 0.0 || !d.is_finite()) {
+            return Err(Error::msg("time delays must be zero or positive"));
+        }
+        if self.is_discrete() {
+            for d in input.iter().chain(&output) {
+                let k = d / self.ts;
+                if (k - k.round()).abs() > 1e-9 * k.max(1.0) {
+                    return Err(Error::msg(format!("the delay {} is not a whole number of samples (Ts = {})", fmt_c(*d), fmt_c(self.ts)))
+                        .hint("discrete-time delays must be multiples of the sample time"));
+                }
+            }
+        }
+        let (input, output) = if (p, m) == (1, 1) { (vec![input[0] + output[0]], vec![0.0]) } else { (input, output) };
+        self.in_delay = if input.iter().all(|d| *d == 0.0) { Vec::new() } else { input };
+        self.out_delay = if output.iter().all(|d| *d == 0.0) { Vec::new() } else { output };
+        Ok(self)
+    }
+    fn copy_delays(self, from: &Lti) -> Lti {
+        Lti { in_delay: from.in_delay.clone(), out_delay: from.out_delay.clone(), ..self }
+    }
+
+    // ------------------------------------------------------------ data
+
+    /// (num, den) with `den` monic (SISO).
     pub fn tf_data(&self) -> Result<(Vec<f64>, Vec<f64>)> {
         match &self.model {
             Model::Tf { num, den } => Ok((num.clone(), den.clone())),
+            Model::TfMat { .. } => Err(siso_only("tfdata", self.io())),
             Model::Zpk { z, p, k } => Ok((poly::scale(&poly::from_roots(z), *k), poly::from_roots(p))),
+            Model::Pid { kp, ki, kd, tf, .. } => pid_tf(*kp, *ki, *kd, *tf, self.ts),
             Model::Ss { a, b, c, d } => {
                 self.require_siso("a transfer function")?;
-                let den = poly::from_roots(&la::eigs(a)?);
-                // det(sI - A + BC) = det(sI - A) (1 + C (sI - A)^-1 B)
-                let abc = la::sub(a, &mm(b, c)?);
-                let pbc = poly::from_roots(&la::eigs(&abc)?);
-                let num = poly::add(&poly::add(&pbc, &poly::scale(&den, -1.0)), &poly::scale(&den, d.data[0]));
-                let scale = num.iter().chain(&den).fold(0.0f64, |m, v| m.max(v.abs()));
-                let num: Vec<f64> = poly::trim_tol(&num, scale).into_iter().map(|v| if v.abs() <= 1e-13 * scale { 0.0 } else { v }).collect();
-                Ok((num, den))
+                ss_siso_tf(a, b, c, d)
             }
+        }
+    }
+
+    /// Entry (i, j) of the transfer-function matrix.
+    pub fn tf_entry(&self, i: usize, j: usize) -> Result<(Vec<f64>, Vec<f64>)> {
+        match &self.model {
+            Model::TfMat { rows, num, den, .. } => Ok((num[j * rows + i].clone(), den[j * rows + i].clone())),
+            Model::Ss { a, b, c, d } => ss_siso_tf(a, &la::part(b, 0, b.rows, j, j + 1), &la::part(c, i, i + 1, 0, c.cols), &Matrix::scalar(d.get(i, j))),
+            _ => self.tf_data(),
         }
     }
 
@@ -169,7 +282,9 @@ impl Lti {
         match &self.model {
             Model::Zpk { z, p, k } => Ok((z.clone(), p.clone(), *k)),
             _ => {
+                self.require_siso("a zero-pole-gain model")?;
                 let (num, den) = self.tf_data()?;
+                let num = poly::trim(&num);
                 if poly::is_zero(&num) {
                     return Ok((Vec::new(), poly::roots(&den)?, 0.0));
                 }
@@ -181,31 +296,35 @@ impl Lti {
     pub fn ss_data(&self) -> Result<SsData> {
         match &self.model {
             Model::Ss { a, b, c, d } => Ok((a.clone(), b.clone(), c.clone(), d.clone())),
+            Model::TfMat { rows, cols, num, den } => {
+                // realize every entry, then remove the redundant states
+                let mut parts = Vec::new();
+                for j in 0..*cols {
+                    for i in 0..*rows {
+                        parts.push((i, j, siso_ss(&num[j * rows + i], &den[j * rows + i])?));
+                    }
+                }
+                let n: usize = parts.iter().map(|p| p.2 .0.rows).sum();
+                let (mut a, mut b, mut c, mut d) = (Matrix::zeros(n, n), Matrix::zeros(n, *cols), Matrix::zeros(*rows, n), Matrix::zeros(*rows, *cols));
+                let mut k = 0;
+                for (i, j, (pa, pb, pc, pd)) in &parts {
+                    let ni = pa.rows;
+                    for r in 0..ni {
+                        for q in 0..ni {
+                            a.set(k + r, k + q, pa.get(r, q));
+                        }
+                        b.set(k + r, *j, pb.get(r, 0));
+                        c.set(*i, k + r, pc.get(0, r));
+                    }
+                    d.set(*i, *j, pd.data[0]);
+                    k += ni;
+                }
+                let (a, b, c) = la::minreal_ss(&a, &b, &c, MINREAL_TOL)?;
+                Ok((a, b, c, d))
+            }
             _ => {
                 let (num, den) = self.tf_data()?;
-                let num = poly::trim(&num);
-                let n = den.len() - 1;
-                if num.len() > den.len() && !poly::is_zero(&num) {
-                    return Err(Error::msg("this transfer function is improper (more zeros than poles), so it has no state-space form")
-                        .hint("add poles, e.g. multiply by a fast filter 1/(0.01 s + 1)"));
-                }
-                // controllable canonical form (den is monic)
-                let mut b = vec![0.0; n + 1 - num.len().min(n + 1)];
-                b.extend(&num);
-                let d0 = b[0];
-                let mut a = Matrix::zeros(n, n);
-                for i in 0..n.saturating_sub(1) {
-                    a.set(i, i + 1, 1.0);
-                }
-                for j in 0..n {
-                    a.set(n - 1, j, -den[n - j]);
-                }
-                let mut bm = Matrix::zeros(n, 1);
-                if n > 0 {
-                    bm.set(n - 1, 0, 1.0);
-                }
-                let c = Matrix::row_vec((0..n).map(|j| b[n - j] - den[n - j] * d0).collect());
-                Ok((a, bm, c, Matrix::scalar(d0)))
+                siso_ss(&num, &den)
             }
         }
     }
@@ -214,20 +333,40 @@ impl Lti {
         if kind == self.kind() {
             return Ok(self.clone());
         }
-        match kind {
-            Kind::Tf => {
+        let out = match kind {
+            Kind::Tf if self.is_siso() => {
                 let (n, d) = self.tf_data()?;
-                Lti::tf(&n, &d, self.ts)
+                Lti::tf(&n, &d, self.ts)?
+            }
+            Kind::Tf => {
+                let (a, b, c, d) = self.ss_data()?;
+                let (p, m) = (c.rows, b.cols);
+                let (mut nums, mut dens) = (Vec::new(), Vec::new());
+                for j in 0..m {
+                    for i in 0..p {
+                        let (n, de) = ss_siso_tf(&a, &la::part(&b, 0, b.rows, j, j + 1), &la::part(&c, i, i + 1, 0, c.cols), &Matrix::scalar(d.get(i, j)))?;
+                        nums.push(n);
+                        dens.push(de);
+                    }
+                }
+                Lti::tf_matrix(p, m, nums, dens, self.ts)?
             }
             Kind::Zpk => {
+                if !self.is_siso() {
+                    return Err(Error::msg("zpk models are single-input single-output").hint("use tf or ss for systems with several inputs or outputs"));
+                }
                 let (z, p, k) = self.zpk_data()?;
-                Lti::zpk(z, p, k, self.ts)
+                Lti::zpk(z, p, k, self.ts)?
             }
             Kind::Ss => {
                 let (a, b, c, d) = self.ss_data()?;
-                Lti::ss(a, b, c, d, self.ts)
+                Lti::ss(a, b, c, d, self.ts)?
             }
-        }
+            Kind::Pid => {
+                return Err(Error::msg("this system cannot be converted to a PID controller").hint("make one with pid(Kp, Ki, Kd) or pidtune(G, \"PID\")"))
+            }
+        };
+        Ok(out.copy_delays(self))
     }
 
     pub fn poles(&self) -> Result<Vec<(f64, f64)>> {
@@ -235,23 +374,29 @@ impl Lti {
             Model::Tf { den, .. } => poly::roots(den),
             Model::Zpk { p, .. } => Ok(p.clone()),
             Model::Ss { a, .. } => la::eigs(a),
+            Model::TfMat { .. } => la::eigs(&self.ss_data()?.0),
+            Model::Pid { .. } => poly::roots(&self.tf_data()?.1),
         }
     }
 
+    /// Zeros of a SISO system; transmission zeros of a MIMO one.
     pub fn zeros(&self) -> Result<Vec<(f64, f64)>> {
         match &self.model {
             Model::Zpk { z, .. } => Ok(z.clone()),
+            _ if !self.is_siso() => {
+                let (a, b, c, d) = self.ss_data()?;
+                la::tzero(&a, &b, &c, &d)
+            }
             _ => {
-                self.require_siso("zero")?;
                 let (num, _) = self.tf_data()?;
                 if poly::is_zero(&num) { Ok(Vec::new()) } else { poly::roots(&num) }
             }
         }
     }
 
-    /// Frequency response at the complex point `s` (or `z`).
+    /// Frequency response of a SISO system at the complex point `s` (or `z`), delay included.
     pub fn eval(&self, s: poly::C) -> Result<poly::C> {
-        Ok(match &self.model {
+        let g = match &self.model {
             Model::Zpk { z, p, k } => {
                 let f = |v: &[(f64, f64)]| v.iter().fold(poly::C::new(1.0, 0.0), |acc, &r| acc * (s - r.into()));
                 poly::C::new(*k, 0.0) * f(z) / f(p)
@@ -260,19 +405,25 @@ impl Lti {
                 let (num, den) = self.tf_data()?;
                 poly::polyval(&num, s) / poly::polyval(&den, s)
             }
-        })
+        };
+        let d = self.siso_delay();
+        if d == 0.0 {
+            return Ok(g);
+        }
+        let e = if self.is_discrete() { s.ln() } else { s };
+        let k = if self.is_discrete() { d / self.ts } else { d };
+        Ok(g * poly::C::new(-k * e.re, -k * e.im).exp())
     }
 
     pub fn dcgain(&self) -> Result<Matrix> {
-        if let Model::Ss { a, b, c, d } = &self.model {
-            if !self.is_siso() {
-                // G(0) = D - C A^-1 B, or G(1) = D + C (I - A)^-1 B
-                let m = if self.is_discrete() { la::sub(&la::eye(a.rows), a) } else { la::scale(a, -1.0) };
-                return match la::solve(&m, b) {
-                    Ok(x) => Ok(la::add(d, &mm(c, &x)?)),
-                    Err(_) => Ok(Matrix::filled(d.rows, d.cols, f64::INFINITY)),
-                };
-            }
+        if !self.is_siso() {
+            let (a, b, c, d) = self.ss_data()?;
+            // G(0) = D - C A^-1 B, or G(1) = D + C (I - A)^-1 B
+            let m = if self.is_discrete() { la::sub(&la::eye(a.rows), &a) } else { la::scale(&a, -1.0) };
+            return match la::solve(&m, &b) {
+                Ok(x) => Ok(la::add(&d, &mm(&c, &x)?)),
+                Err(_) => Ok(Matrix::filled(d.rows, d.cols, f64::INFINITY)),
+            };
         }
         let pt = if self.is_discrete() { poly::C::new(1.0, 0.0) } else { poly::C::new(0.0, 0.0) };
         let (num, den) = self.tf_data()?;
@@ -283,22 +434,48 @@ impl Lti {
 
     // ------------------------------------------------------------ display
 
+    fn delay_prefix(&self) -> String {
+        let d = self.siso_delay();
+        if d == 0.0 {
+            String::new()
+        } else if self.is_discrete() {
+            format!("{}^(-{}) * ", self.var(), fmt_c((d / self.ts).round()))
+        } else {
+            format!("exp(-{} s) * ", fmt_c(d))
+        }
+    }
+
+    fn delay_lines(&self) -> String {
+        let mut s = String::new();
+        let list = |v: &[f64]| v.iter().map(|x| fmt_c(*x)).collect::<Vec<_>>().join(" ");
+        if !self.in_delay.is_empty() {
+            s.push_str(&format!("  Input delays: [{}] s\n", list(&self.in_delay)));
+        }
+        if !self.out_delay.is_empty() {
+            s.push_str(&format!("  Output delays: [{}] s\n", list(&self.out_delay)));
+        }
+        s
+    }
+
     pub fn display(&self, name: &str) -> String {
         let v = self.var();
         let head = if name.is_empty() { String::new() } else { format!("{name}({v}) = ") };
         let tail = if self.is_discrete() { format!("\n  Sample time: {} s\n", fmt_c(self.ts)) } else { "\n".to_string() };
+        let siso_delay = if self.is_siso() { self.delay_prefix() } else { String::new() };
         match &self.model {
-            Model::Tf { num, den } => {
-                let n = poly_str(num, v);
-                let body = if den.len() == 1 {
-                    poly_str(&poly::scale(num, 1.0 / den[0]), v)
-                } else {
-                    let nn = if num.iter().filter(|c| **c != 0.0).count() > 1 { format!("({n})") } else { n };
-                    let d = poly_str(den, v);
-                    let dd = if den.iter().filter(|c| **c != 0.0).count() > 1 { format!("({d})") } else { d };
-                    format!("{nn} / {dd}")
-                };
-                format!("{head}{body}{tail}")
+            Model::Tf { num, den } => format!("{head}{siso_delay}{}{tail}", tf_str(num, den, v)),
+            Model::TfMat { rows, cols, num, den } => {
+                let time = if self.is_discrete() { format!("discrete, Ts = {}", fmt_c(self.ts)) } else { "continuous".into() };
+                let nm = if name.is_empty() { "G" } else { name };
+                let lead = if name.is_empty() { String::new() } else { format!("{name} = ") };
+                let mut s = format!("{lead}{rows}×{cols} transfer function matrix ({time})\n");
+                for i in 0..*rows {
+                    for j in 0..*cols {
+                        s.push_str(&format!("  {nm}({},{}) = {}\n", i + 1, j + 1, tf_str(&num[j * rows + i], &den[j * rows + i], v)));
+                    }
+                }
+                s.push_str(&self.delay_lines());
+                s
             }
             Model::Zpk { z, p, k } => {
                 let (zf, zc) = factors(z, v);
@@ -319,19 +496,65 @@ impl Lti {
                     1 => format!("{num} / {pf}"),
                     _ => format!("{num} / ({pf})"),
                 };
-                format!("{head}{body}{tail}")
+                format!("{head}{siso_delay}{body}{tail}")
+            }
+            Model::Pid { kp, ki, kd, tf, form } => {
+                let disc = self.is_discrete();
+                let integ = if disc { "Ts/(z - 1)" } else { "1/s" };
+                let mut terms = Vec::new();
+                let mut vals = Vec::new();
+                let s = match form {
+                    PidForm::Parallel => {
+                        if *kp != 0.0 || (*ki == 0.0 && *kd == 0.0) {
+                            terms.push("Kp".to_string());
+                            vals.push(format!("Kp = {}", fmt_c(*kp)));
+                        }
+                        if *ki != 0.0 {
+                            terms.push(format!("Ki {integ}"));
+                            vals.push(format!("Ki = {}", fmt_c(*ki)));
+                        }
+                        if *kd != 0.0 {
+                            terms.push(match (*tf == 0.0, disc) {
+                                (true, false) => "Kd s".into(),
+                                (true, true) => "Kd (z - 1)/Ts".into(),
+                                (false, false) => "Kd s/(Tf s + 1)".into(),
+                                (false, true) => "Kd/(Tf + Ts/(z - 1))".into(),
+                            });
+                            vals.push(format!("Kd = {}", fmt_c(*kd)));
+                            if *tf != 0.0 {
+                                vals.push(format!("Tf = {}", fmt_c(*tf)));
+                            }
+                        }
+                        terms.join(" + ")
+                    }
+                    PidForm::Standard => {
+                        let mut inner = vec!["1".to_string()];
+                        vals.push(format!("Kp = {}", fmt_c(*kp)));
+                        if *ki != 0.0 {
+                            inner.push(if disc { "Ts/(Ti (z - 1))".into() } else { "1/(Ti s)".into() });
+                            vals.push(format!("Ti = {}", fmt_c(kp / ki)));
+                        }
+                        if *kd != 0.0 {
+                            let td = kd / kp;
+                            inner.push(if *tf == 0.0 { "Td s".into() } else { "Td s/((Td/N) s + 1)".into() });
+                            vals.push(format!("Td = {}", fmt_c(td)));
+                            if *tf != 0.0 {
+                                vals.push(format!("N = {}", fmt_c(td / tf)));
+                            }
+                        }
+                        format!("Kp ({})", inner.join(" + "))
+                    }
+                };
+                let what = if *form == PidForm::Standard { "standard-form PID controller" } else { "parallel-form PID controller" };
+                let time = if disc { format!(", discrete, Ts = {}", fmt_c(self.ts)) } else { String::new() };
+                format!("{head}{siso_delay}{s}\n  with {}\n  ({what}{time})\n", vals.join(", "))
             }
             Model::Ss { a, b, c, d } => {
                 let (p, m) = self.io();
                 let plural = |k: usize, w: &str| format!("{k} {w}{}", if k == 1 { "" } else { "s" });
                 let time = if self.is_discrete() { format!("discrete, Ts = {}", fmt_c(self.ts)) } else { "continuous".into() };
-                let head = if name.is_empty() { String::new() } else { format!("{name} = ") };
-                let mut s = format!(
-                    "{head}state-space model: {}, {}, {} ({time})\n",
-                    plural(a.rows, "state"),
-                    plural(m, "input"),
-                    plural(p, "output")
-                );
+                let lead = if name.is_empty() { String::new() } else { format!("{name} = ") };
+                let mut s = format!("{lead}state-space model: {}, {}, {} ({time})\n", plural(a.rows, "state"), plural(m, "input"), plural(p, "output"));
                 for (lbl, mat) in [("A", a), ("B", b), ("C", c), ("D", d)] {
                     if mat.is_empty() {
                         s.push_str(&format!("\n  {lbl} = []({}×{})\n", mat.rows, mat.cols));
@@ -339,10 +562,100 @@ impl Lti {
                         s.push_str(&format!("\n  {lbl} =\n{}", format_matrix(mat)));
                     }
                 }
+                let dl = self.delay_lines();
+                if !dl.is_empty() {
+                    s.push('\n');
+                    s.push_str(&dl);
+                }
                 s
             }
         }
     }
+}
+
+fn norm_tf(num: &[f64], den: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
+    let den = poly::trim(den);
+    if poly::is_zero(&den) {
+        return Err(Error::msg("the denominator is zero").hint("e.g. tf([1], [1 2 1]) for 1 / (s^2 + 2 s + 1)"));
+    }
+    if num.iter().chain(&den).any(|v| !v.is_finite()) {
+        return Err(Error::msg("transfer function coefficients must be finite"));
+    }
+    let lead = den[0];
+    Ok((poly::scale(&poly::trim(num), 1.0 / lead), poly::scale(&den, 1.0 / lead)))
+}
+
+/// Transfer function of a SISO realization, after removing redundant states.
+fn ss_siso_tf(a: &Matrix, b: &Matrix, c: &Matrix, d: &Matrix) -> Result<(Vec<f64>, Vec<f64>)> {
+    let (a, b, c) = la::minreal_ss(a, b, c, MINREAL_TOL)?;
+    let den = poly::from_roots(&la::eigs(&a)?);
+    // det(sI - A + BC) = det(sI - A) (1 + C (sI - A)^-1 B)
+    let abc = la::sub(&a, &mm(&b, &c)?);
+    let pbc = poly::from_roots(&la::eigs(&abc)?);
+    let num = poly::add(&poly::add(&pbc, &poly::scale(&den, -1.0)), &poly::scale(&den, d.data[0]));
+    let scale = num.iter().chain(&den).fold(0.0f64, |m, v| m.max(v.abs()));
+    let num: Vec<f64> = poly::trim_tol(&num, scale).into_iter().map(|v| if v.abs() <= 1e-13 * scale { 0.0 } else { v }).collect();
+    Ok((num, den))
+}
+
+/// Controllable canonical realization of a SISO transfer function (den monic).
+fn siso_ss(num: &[f64], den: &[f64]) -> Result<SsData> {
+    let num = poly::trim(num);
+    let n = den.len() - 1;
+    if num.len() > den.len() && !poly::is_zero(&num) {
+        return Err(Error::msg("this transfer function is improper (more zeros than poles), so it has no state-space form")
+            .hint("add poles, e.g. multiply by a fast filter 1/(0.01 s + 1), or give a PID a derivative filter Tf"));
+    }
+    let mut b = vec![0.0; n + 1 - num.len().min(n + 1)];
+    b.extend(&num);
+    let d0 = b[0];
+    let mut a = Matrix::zeros(n, n);
+    for i in 0..n.saturating_sub(1) {
+        a.set(i, i + 1, 1.0);
+    }
+    for j in 0..n {
+        a.set(n - 1, j, -den[n - j]);
+    }
+    let mut bm = Matrix::zeros(n, 1);
+    if n > 0 {
+        bm.set(n - 1, 0, 1.0);
+    }
+    let c = Matrix::row_vec((0..n).map(|j| b[n - j] - den[n - j] * d0).collect());
+    Ok((a, bm, c, Matrix::scalar(d0)))
+}
+
+/// Transfer function of a PID controller (forward Euler when discrete).
+fn pid_tf(kp: f64, ki: f64, kd: f64, tf: f64, ts: f64) -> Result<(Vec<f64>, Vec<f64>)> {
+    let mut terms: Vec<(Vec<f64>, Vec<f64>)> = vec![(vec![kp], vec![1.0])];
+    if ki != 0.0 {
+        terms.push(if ts > 0.0 { (vec![ki * ts], vec![1.0, -1.0]) } else { (vec![ki], vec![1.0, 0.0]) });
+    }
+    if kd != 0.0 {
+        terms.push(match (ts > 0.0, tf == 0.0) {
+            (false, true) => (vec![kd, 0.0], vec![1.0]),
+            (false, false) => (vec![kd, 0.0], vec![tf, 1.0]),
+            (true, true) => (vec![kd / ts, -kd / ts], vec![1.0]),
+            (true, false) => (vec![kd, -kd], vec![tf, ts - tf]),
+        });
+    }
+    let mut num = vec![0.0];
+    let mut den = vec![1.0];
+    for (n, d) in terms {
+        num = poly::add(&poly::mul(&num, &d), &poly::mul(&n, &den));
+        den = poly::mul(&den, &d);
+    }
+    norm_tf(&num, &den)
+}
+
+fn tf_str(num: &[f64], den: &[f64], v: &str) -> String {
+    let n = poly_str(num, v);
+    if den.len() == 1 {
+        return poly_str(&poly::scale(num, 1.0 / den[0]), v);
+    }
+    let nn = if num.iter().filter(|c| **c != 0.0).count() > 1 { format!("({n})") } else { n };
+    let d = poly_str(den, v);
+    let dd = if den.iter().filter(|c| **c != 0.0).count() > 1 { format!("({d})") } else { d };
+    format!("{nn} / {dd}")
 }
 
 /// Short number with five significant digits and no trailing zeros.
@@ -407,10 +720,10 @@ fn factors(r: &[(f64, f64)], v: &str) -> (String, usize) {
 // ------------------------------------------------------------ interconnection
 
 fn common_ts(a: &Lti, b: &Lti) -> Result<f64> {
-    if a.is_static() {
+    if a.is_static() && !a.has_delay() {
         return Ok(b.ts);
     }
-    if b.is_static() || a.ts == b.ts {
+    if (b.is_static() && !b.has_delay()) || a.ts == b.ts {
         return Ok(a.ts);
     }
     Err(Error::msg(format!(
@@ -422,76 +735,99 @@ fn common_ts(a: &Lti, b: &Lti) -> Result<f64> {
 }
 
 fn result_kind(a: &Lti, b: &Lti) -> Kind {
+    let mimo = !a.is_siso() || !b.is_siso();
     match (a.kind(), b.kind()) {
         (Kind::Ss, _) | (_, Kind::Ss) => Kind::Ss,
-        (Kind::Zpk, _) | (_, Kind::Zpk) => Kind::Zpk,
+        (Kind::Zpk, _) | (_, Kind::Zpk) if !mimo => Kind::Zpk,
         _ => Kind::Tf,
     }
+}
+
+/// Finish a computation done in state space: convert back to the wanted kind.
+fn back(r: Lti, kind: Kind) -> Result<Lti> {
+    if kind == Kind::Ss { Ok(r) } else { r.to_kind(kind) }
 }
 
 /// `g2 ∘ g1`: the output of g1 drives g2.
 pub fn series(g1: &Lti, g2: &Lti) -> Result<Lti> {
     let ts = common_ts(g1, g2)?;
-    match result_kind(g1, g2) {
-        Kind::Ss => {
-            let (a1, b1, c1, d1) = g1.ss_data()?;
-            let (a2, b2, c2, d2) = g2.ss_data()?;
-            if c1.rows != b2.cols {
-                return Err(Error::msg(format!("series: the first system has {} outputs but the second has {} inputs", c1.rows, b2.cols)));
-            }
-            let z12 = Matrix::zeros(a1.rows, a2.rows);
-            let a = la::blocks(&[&[&a1, &z12], &[&mm(&b2, &c1)?, &a2]]);
-            let b = la::blocks(&[&[&b1], &[&mm(&b2, &d1)?]]);
-            let c = la::blocks(&[&[&mm(&d2, &c1)?, &c2]]);
-            Lti::ss(a, b, c, mm(&d2, &d1)?, ts)
-        }
-        Kind::Zpk => {
-            let (z1, p1, k1) = g1.zpk_data()?;
-            let (z2, p2, k2) = g2.zpk_data()?;
-            Lti::zpk([z1, z2].concat(), [p1, p2].concat(), k1 * k2, ts)
-        }
-        Kind::Tf => {
-            let (n1, d1) = g1.tf_data()?;
-            let (n2, d2) = g2.tf_data()?;
-            Lti::tf(&poly::mul(&n1, &n2), &poly::mul(&d1, &d2), ts)
-        }
+    let ((p1, _), (_, m2)) = (g1.io(), g2.io());
+    if p1 != m2 {
+        return Err(Error::msg(format!("series: the first system has {p1} outputs but the second has {m2} inputs")));
     }
+    // delays between the two systems must be equal on every channel, so they can move to the input
+    let internal: Vec<f64> = g1.out_delays().iter().zip(g2.in_delays()).map(|(a, b)| a + b).collect();
+    let dly = internal.first().copied().unwrap_or(0.0);
+    if internal.iter().any(|x| (x - dly).abs() > 1e-12 * dly.max(1.0)) {
+        return Err(Error::msg("series: the delays between the two systems differ from channel to channel").hint("approximate them with pade(sys) first"));
+    }
+    let in_d: Vec<f64> = g1.in_delays().iter().map(|x| x + dly).collect();
+    let out_d = g2.out_delays();
+    let (g1, g2) = (g1.without_delays(), g2.without_delays());
+    let kind = result_kind(&g1, &g2);
+    let core = if kind == Kind::Ss || !g1.is_siso() || !g2.is_siso() {
+        let (a1, b1, c1, d1) = g1.ss_data()?;
+        let (a2, b2, c2, d2) = g2.ss_data()?;
+        let z12 = Matrix::zeros(a1.rows, a2.rows);
+        let a = la::blocks(&[&[&a1, &z12], &[&mm(&b2, &c1)?, &a2]]);
+        let b = la::blocks(&[&[&b1], &[&mm(&b2, &d1)?]]);
+        let c = la::blocks(&[&[&mm(&d2, &c1)?, &c2]]);
+        back(Lti::ss(a, b, c, mm(&d2, &d1)?, ts)?, kind)?
+    } else if kind == Kind::Zpk {
+        let (z1, p1, k1) = g1.zpk_data()?;
+        let (z2, p2, k2) = g2.zpk_data()?;
+        Lti::zpk([z1, z2].concat(), [p1, p2].concat(), k1 * k2, ts)?
+    } else {
+        let (n1, d1) = g1.tf_data()?;
+        let (n2, d2) = g2.tf_data()?;
+        Lti::tf(&poly::mul(&n1, &n2), &poly::mul(&d1, &d2), ts)?
+    };
+    core.with_delays(in_d, out_d)
 }
 
 /// g1 + sign · g2.
 pub fn parallel(g1: &Lti, g2: &Lti, sign: f64) -> Result<Lti> {
     let ts = common_ts(g1, g2)?;
-    let kind = result_kind(g1, g2);
-    if kind == Kind::Ss {
+    if g1.io() != g2.io() {
+        let ((p1, m1), (p2, m2)) = (g1.io(), g2.io());
+        return Err(Error::msg(format!("parallel: the systems have different sizes ({p1}×{m1} and {p2}×{m2} outputs × inputs)")));
+    }
+    let same = |a: Vec<f64>, b: Vec<f64>| a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-12 * x.max(1.0));
+    if !same(g1.in_delays(), g2.in_delays()) || !same(g1.out_delays(), g2.out_delays()) {
+        return Err(delay_error("a sum of systems with different delays"));
+    }
+    let (in_d, out_d) = (g1.in_delays(), g1.out_delays());
+    let (g1, g2) = (g1.without_delays(), g2.without_delays());
+    let kind = result_kind(&g1, &g2);
+    let core = if kind == Kind::Ss || !g1.is_siso() {
         let (a1, b1, c1, d1) = g1.ss_data()?;
         let (a2, b2, c2, d2) = g2.ss_data()?;
-        if (d1.rows, d1.cols) != (d2.rows, d2.cols) {
-            return Err(Error::msg(format!(
-                "parallel: the systems have different sizes ({}×{} and {}×{} outputs × inputs)",
-                d1.rows, d1.cols, d2.rows, d2.cols
-            )));
-        }
         let a = la::blocks(&[&[&a1, &Matrix::zeros(a1.rows, a2.rows)], &[&Matrix::zeros(a2.rows, a1.rows), &a2]]);
         let b = la::blocks(&[&[&b1], &[&b2]]);
         let c = la::blocks(&[&[&c1, &la::scale(&c2, sign)]]);
-        return Lti::ss(a, b, c, la::add(&d1, &la::scale(&d2, sign)), ts);
-    }
-    let (n1, d1) = g1.tf_data()?;
-    let (n2, d2) = g2.tf_data()?;
-    let (num, den) = if d1 == d2 {
-        (poly::add(&n1, &poly::scale(&n2, sign)), d1)
+        back(Lti::ss(a, b, c, la::add(&d1, &la::scale(&d2, sign)), ts)?, kind)?
     } else {
-        (poly::add(&poly::mul(&n1, &d2), &poly::scale(&poly::mul(&n2, &d1), sign)), poly::mul(&d1, &d2))
+        let (n1, d1) = g1.tf_data()?;
+        let (n2, d2) = g2.tf_data()?;
+        let (num, den) = if d1 == d2 {
+            (poly::add(&n1, &poly::scale(&n2, sign)), d1)
+        } else {
+            (poly::add(&poly::mul(&n1, &d2), &poly::scale(&poly::mul(&n2, &d1), sign)), poly::mul(&d1, &d2))
+        };
+        Lti::tf(&num, &den, ts)?.to_kind(kind)?
     };
-    Lti::tf(&num, &den, ts)?.to_kind(kind)
+    core.with_delays(in_d, out_d)
 }
 
 /// Closed loop of `g` with `h` in the feedback path: u = r + sign · h(y).
 /// sign = -1 is negative feedback.
 pub fn feedback(g: &Lti, h: &Lti, sign: f64) -> Result<Lti> {
     let ts = common_ts(g, h)?;
+    if g.has_delay() || h.has_delay() {
+        return Err(delay_error("a feedback loop"));
+    }
     let kind = result_kind(g, h);
-    if kind == Kind::Ss {
+    if kind == Kind::Ss || !g.is_siso() || !h.is_siso() {
         let (a1, b1, c1, d1) = g.ss_data()?;
         let (a2, b2, c2, d2) = h.ss_data()?;
         if b2.cols != c1.rows || c2.rows != b1.cols {
@@ -507,7 +843,7 @@ pub fn feedback(g: &Lti, h: &Lti, sign: f64) -> Result<Lti> {
         let b = mm(&bb, &f)?;
         let c0 = la::blocks(&[&[&c1, &Matrix::zeros(c1.rows, a2.rows)]]);
         let c = la::add(&c0, &mm(&d1, &kx)?);
-        return Lti::ss(a, b, c, mm(&d1, &f)?, ts);
+        return back(Lti::ss(a, b, c, mm(&d1, &f)?, ts)?, kind);
     }
     let (ng, dg) = g.tf_data()?;
     let (nh, dh) = h.tf_data()?;
@@ -522,6 +858,9 @@ pub fn feedback(g: &Lti, h: &Lti, sign: f64) -> Result<Lti> {
 
 /// The inverse system 1/g.
 pub fn inverse(g: &Lti) -> Result<Lti> {
+    if g.has_delay() {
+        return Err(Error::msg("a system with a time delay cannot be inverted (that would need a prediction)"));
+    }
     match &g.model {
         Model::Tf { num, den } => {
             if poly::is_zero(num) {
@@ -529,12 +868,14 @@ pub fn inverse(g: &Lti) -> Result<Lti> {
             }
             Lti::tf(den, num, g.ts)
         }
+        Model::Pid { .. } => inverse(&g.to_kind(Kind::Tf)?),
         Model::Zpk { z, p, k } => {
             if *k == 0.0 {
                 return Err(Error::msg("cannot invert a zero system"));
             }
             Lti::zpk(p.clone(), z.clone(), 1.0 / k, g.ts)
         }
+        Model::TfMat { .. } => inverse(&g.to_kind(Kind::Ss)?)?.to_kind(Kind::Tf),
         Model::Ss { a, b, c, d } => {
             if d.rows != d.cols {
                 return Err(Error::msg("only square systems (as many inputs as outputs) can be inverted"));
@@ -548,7 +889,248 @@ pub fn inverse(g: &Lti) -> Result<Lti> {
     }
 }
 
+fn place(dst: &mut Matrix, src: &Matrix, r0: usize, c0: usize) {
+    for c in 0..src.cols {
+        for r in 0..src.rows {
+            dst.set(r0 + r, c0 + c, src.get(r, c));
+        }
+    }
+}
+
+/// Block-diagonal combination (inputs and outputs stacked), in state space.
+pub fn append(gs: &[Lti]) -> Result<Lti> {
+    let ts = gs.iter().find(|g| !g.is_static()).map_or(gs[0].ts, |g| g.ts);
+    let data: Vec<SsData> = gs.iter().map(|g| g.without_delays().ss_data()).collect::<Result<_>>()?;
+    let n: usize = data.iter().map(|d| d.0.rows).sum();
+    let m: usize = data.iter().map(|d| d.1.cols).sum();
+    let p: usize = data.iter().map(|d| d.2.rows).sum();
+    let (mut a, mut b, mut c, mut d) = (Matrix::zeros(n, n), Matrix::zeros(n, m), Matrix::zeros(p, n), Matrix::zeros(p, m));
+    let (mut k, mut j, mut i) = (0, 0, 0);
+    for (ga, gb, gc, gd) in &data {
+        place(&mut a, ga, k, k);
+        place(&mut b, gb, k, j);
+        place(&mut c, gc, i, k);
+        place(&mut d, gd, i, j);
+        k += ga.rows;
+        j += gb.cols;
+        i += gc.rows;
+    }
+    let ind: Vec<f64> = gs.iter().flat_map(|g| g.in_delays()).collect();
+    let outd: Vec<f64> = gs.iter().flat_map(|g| g.out_delays()).collect();
+    Lti::ss(a, b, c, d, ts)?.with_delays(ind, outd)
+}
+
+/// Select outputs `rows` and inputs `cols` (0-based).
+pub fn index(g: &Lti, rows: &[usize], cols: &[usize]) -> Result<Lti> {
+    let (p, m) = g.io();
+    if rows.iter().any(|&r| r >= p) || cols.iter().any(|&c| c >= m) {
+        return Err(Error::msg(format!("index exceeds the system's size ({p} outputs × {m} inputs)")).hint("G(i, j) picks output i and input j"));
+    }
+    let pick = |v: Vec<f64>, idx: &[usize]| idx.iter().map(|&i| v[i]).collect::<Vec<f64>>();
+    let (ind, outd) = (pick(g.in_delays(), cols), pick(g.out_delays(), rows));
+    let out = match &g.model {
+        Model::Ss { a, b, c, d } => {
+            let sel = |mat: &Matrix, r: &[usize], cc: &[usize]| {
+                let mut o = Matrix::zeros(r.len(), cc.len());
+                for (j, &cj) in cc.iter().enumerate() {
+                    for (i, &ri) in r.iter().enumerate() {
+                        o.set(i, j, mat.get(ri, cj));
+                    }
+                }
+                o
+            };
+            let all: Vec<usize> = (0..a.rows).collect();
+            Lti::ss(a.clone(), sel(b, &all, cols), sel(c, rows, &all), sel(d, rows, cols), g.ts)?
+        }
+        Model::TfMat { rows: nr, num, den, .. } => {
+            let (mut ns, mut ds) = (Vec::new(), Vec::new());
+            for &j in cols {
+                for &i in rows {
+                    ns.push(num[j * nr + i].clone());
+                    ds.push(den[j * nr + i].clone());
+                }
+            }
+            Lti::tf_matrix(rows.len(), cols.len(), ns, ds, g.ts)?
+        }
+        _ => {
+            if rows.len() != 1 || cols.len() != 1 {
+                return Err(Error::msg("repeating channels of a SISO system is not supported").hint("build a matrix with [G G]"));
+            }
+            g.without_delays()
+        }
+    };
+    out.with_delays(ind, outd)
+}
+
+/// Block matrix of systems `[G11 G12; G21 G22]`.
+pub fn concat(blocks: &[Vec<Lti>]) -> Result<Lti> {
+    let ts = blocks.iter().flatten().find(|g| !g.is_static() || g.has_delay()).map_or(0.0, |g| g.ts);
+    if blocks.iter().flatten().any(|g| (!g.is_static() || g.has_delay()) && g.ts != ts) {
+        return Err(Error::msg("cannot concatenate systems with different sample times").hint("convert first with c2d(sys, Ts) or d2c(sys)"));
+    }
+    let heights: Vec<usize> = blocks.iter().map(|r| r[0].io().0).collect();
+    let widths: Vec<usize> = blocks[0].iter().map(|g| g.io().1).collect();
+    for (bi, row) in blocks.iter().enumerate() {
+        if row.len() != widths.len() {
+            return Err(Error::msg("each block row must have the same number of systems"));
+        }
+        for (bj, g) in row.iter().enumerate() {
+            if g.io() != (heights[bi], widths[bj]) {
+                return Err(Error::msg("system sizes do not line up in this block matrix")
+                    .hint("systems in one row need the same number of outputs, in one column the same number of inputs"));
+            }
+        }
+    }
+    // delays: only input delays shared down each block column are supported
+    let mut in_d = Vec::new();
+    for bj in 0..widths.len() {
+        let col: Vec<Vec<f64>> = blocks.iter().map(|r| r[bj].in_delays()).collect();
+        if col.iter().any(|d| *d != col[0]) || blocks.iter().any(|r| r[bj].out_delays().iter().any(|d| *d != 0.0)) {
+            return Err(delay_error("a block matrix of systems with different delays"));
+        }
+        in_d.extend(col[0].clone());
+    }
+    let (p, m): (usize, usize) = (heights.iter().sum(), widths.iter().sum());
+    let any_ss = blocks.iter().flatten().any(|g| g.kind() == Kind::Ss);
+    let core = if any_ss {
+        let data: Vec<Vec<SsData>> =
+            blocks.iter().map(|r| r.iter().map(|g| g.without_delays().ss_data()).collect::<Result<_>>()).collect::<Result<_>>()?;
+        let n: usize = data.iter().flatten().map(|d| d.0.rows).sum();
+        let (mut a, mut b, mut c, mut d) = (Matrix::zeros(n, n), Matrix::zeros(n, m), Matrix::zeros(p, n), Matrix::zeros(p, m));
+        let (mut k, mut i0) = (0, 0);
+        for (bi, row) in data.iter().enumerate() {
+            let mut j0 = 0;
+            for (bj, (ga, gb, gc, gd)) in row.iter().enumerate() {
+                place(&mut a, ga, k, k);
+                place(&mut b, gb, k, j0);
+                place(&mut c, gc, i0, k);
+                place(&mut d, gd, i0, j0);
+                k += ga.rows;
+                j0 += widths[bj];
+            }
+            i0 += heights[bi];
+        }
+        Lti::ss(a, b, c, d, ts)?
+    } else {
+        let mut num = vec![Vec::new(); p * m];
+        let mut den = vec![Vec::new(); p * m];
+        let mut i0 = 0;
+        for (bi, row) in blocks.iter().enumerate() {
+            let mut j0 = 0;
+            for (bj, g) in row.iter().enumerate() {
+                let g = g.without_delays();
+                for j in 0..widths[bj] {
+                    for i in 0..heights[bi] {
+                        let (n, d) = g.tf_entry(i, j)?;
+                        num[(j0 + j) * p + i0 + i] = n;
+                        den[(j0 + j) * p + i0 + i] = d;
+                    }
+                }
+                j0 += widths[bj];
+            }
+            i0 += heights[bi];
+        }
+        Lti::tf_matrix(p, m, num, den, ts)?
+    };
+    core.with_delays(in_d, vec![])
+}
+
+// ------------------------------------------------------------ minimal realization
+
+/// Remove cancelling poles and zeros (SISO) or redundant states (state space).
+pub fn minreal(g: &Lti, tol: f64) -> Result<Lti> {
+    match &g.model {
+        Model::Ss { a, b, c, d } => {
+            let (a, b, c) = la::minreal_ss(a, b, c, tol)?;
+            Ok(Lti::ss(a, b, c, d.clone(), g.ts)?.copy_delays(g))
+        }
+        Model::TfMat { rows, cols, num, den } => {
+            let (mut ns, mut ds) = (Vec::new(), Vec::new());
+            for (n, d) in num.iter().zip(den) {
+                let e = minreal(&Lti::tf(n, d, g.ts)?, tol)?;
+                let (n2, d2) = e.tf_data()?;
+                ns.push(n2);
+                ds.push(d2);
+            }
+            Ok(Lti::tf_matrix(*rows, *cols, ns, ds, g.ts)?.copy_delays(g))
+        }
+        _ => {
+            let kind = if g.kind() == Kind::Pid { Kind::Tf } else { g.kind() };
+            let (mut z, mut p, k) = g.zpk_data()?;
+            let mut i = 0;
+            while i < z.len() {
+                let zi = z[i];
+                let near = |q: &(f64, f64)| (q.0 - zi.0).hypot(q.1 - zi.1) <= tol.max(1e-6) * zi.0.hypot(zi.1).max(1.0);
+                if let Some(j) = p.iter().position(near) {
+                    p.remove(j);
+                    z.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            Ok(Lti::zpk(z, p, k, g.ts)?.to_kind(kind)?.copy_delays(g))
+        }
+    }
+}
+
+// ------------------------------------------------------------ delays
+
+/// Padé approximation of e^(-sT) of order n: (num, den), highest power first.
+pub fn pade_tf(t: f64, n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut c = vec![1.0];
+    for k in 0..n {
+        let next = c[k] * (n - k) as f64 / ((2 * n - k) as f64 * (k + 1) as f64);
+        c.push(next);
+    }
+    let den: Vec<f64> = (0..=n).rev().map(|k| c[k] * t.powi(k as i32)).collect();
+    let num: Vec<f64> = (0..=n).rev().map(|k| c[k] * (-t).powi(k as i32)).collect();
+    (num, den)
+}
+
+/// Replace time delays by rational approximations (Padé of order n for continuous
+/// systems, exact z^-k shift registers for discrete ones).
+pub fn pade(g: &Lti, n: usize) -> Result<Lti> {
+    if !g.has_delay() {
+        return Ok(g.clone());
+    }
+    let block = |d: f64| -> Result<Lti> {
+        if d == 0.0 {
+            return Ok(Lti::gain(1.0, g.ts));
+        }
+        if g.is_discrete() {
+            let k = (d / g.ts).round() as usize;
+            let mut den = vec![0.0; k + 1];
+            den[0] = 1.0;
+            Lti::tf(&[1.0], &den, g.ts)
+        } else {
+            let (num, den) = pade_tf(d, n);
+            Lti::tf(&num, &den, 0.0)
+        }
+    };
+    let kind = if g.kind() == Kind::Pid { Kind::Tf } else { g.kind() };
+    let core = g.without_delays();
+    let out = if g.is_siso() {
+        series(&block(g.siso_delay())?, &core)?
+    } else {
+        let pin = append(&g.in_delays().into_iter().map(block).collect::<Result<Vec<_>>>()?)?;
+        let pout = append(&g.out_delays().into_iter().map(block).collect::<Result<Vec<_>>>()?)?;
+        series(&series(&pin, &core)?, &pout)?
+    };
+    out.to_kind(kind)
+}
+
 // ------------------------------------------------------------ discretization
+
+fn check_delay_samples(g: &Lti, ts: f64) -> Result<()> {
+    for d in g.in_delays().iter().chain(&g.out_delays()) {
+        let k = d / ts;
+        if (k - k.round()).abs() > 1e-9 * k.max(1.0) {
+            return Err(Error::msg(format!("the delay {} is not a whole number of samples of {}", fmt_c(*d), fmt_c(ts)))
+                .hint("pick a sample time that divides the delay, or approximate it with pade(sys) first"));
+        }
+    }
+    Ok(())
+}
 
 pub fn c2d(g: &Lti, ts: f64, method: &str) -> Result<Lti> {
     if g.is_discrete() {
@@ -557,8 +1139,9 @@ pub fn c2d(g: &Lti, ts: f64, method: &str) -> Result<Lti> {
     if ts <= 0.0 || !ts.is_finite() {
         return Err(Error::msg("the sample time must be a positive number"));
     }
-    let kind = g.kind();
-    let (a, b, c, d) = g.ss_data()?;
+    check_delay_samples(g, ts)?;
+    let kind = if g.kind() == Kind::Pid { Kind::Tf } else { g.kind() };
+    let (a, b, c, d) = g.without_delays().ss_data()?;
     let (n, m) = (a.rows, b.cols);
     let out = match method {
         "zoh" => {
@@ -568,8 +1151,7 @@ pub fn c2d(g: &Lti, ts: f64, method: &str) -> Result<Lti> {
         }
         "tustin" | "bilinear" => {
             let half = la::scale(&a, ts / 2.0);
-            let e = la::inv(&la::sub(&la::eye(n), &half))
-                .map_err(|_| Error::msg("Tustin discretization fails: the system has a pole at s = 2/Ts"))?;
+            let e = la::inv(&la::sub(&la::eye(n), &half)).map_err(|_| Error::msg("Tustin discretization fails: the system has a pole at s = 2/Ts"))?;
             let ad = mm(&e, &la::add(&la::eye(n), &half))?;
             let bd = la::scale(&mm(&e, &b)?, ts);
             let cd = mm(&c, &e)?;
@@ -578,7 +1160,7 @@ pub fn c2d(g: &Lti, ts: f64, method: &str) -> Result<Lti> {
         }
         other => return Err(Error::msg(format!("unknown discretization method \"{other}\"")).hint("use \"zoh\" or \"tustin\"")),
     };
-    out.to_kind(kind)
+    out.to_kind(kind)?.with_delays(g.in_delays(), g.out_delays())
 }
 
 pub fn d2c(g: &Lti, method: &str) -> Result<Lti> {
@@ -586,16 +1168,17 @@ pub fn d2c(g: &Lti, method: &str) -> Result<Lti> {
         return Err(Error::msg("the system is already continuous").hint("use c2d(sys, Ts) to discretize it"));
     }
     let ts = g.ts;
-    let kind = g.kind();
-    let (a, b, c, d) = g.ss_data()?;
+    let kind = if g.kind() == Kind::Pid { Kind::Tf } else { g.kind() };
+    let (a, b, c, d) = g.without_delays().ss_data()?;
     let (n, m) = (a.rows, b.cols);
     let out = match method {
         "zoh" => {
             let big = la::blocks(&[&[&a, &b], &[&Matrix::zeros(m, n), &la::eye(m)]]);
-            let l = if n + m == 0 { big } else {
+            let l = if n + m == 0 {
+                big
+            } else {
                 la::logm(&big).map_err(|_| {
-                    Error::msg("d2c with \"zoh\" fails: the system has a pole at z = 0 or on the negative real axis")
-                        .hint("try d2c(sys, \"tustin\")")
+                    Error::msg("d2c with \"zoh\" fails: the system has a pole at z = 0 or on the negative real axis").hint("try d2c(sys, \"tustin\")")
                 })?
             };
             let l = la::scale(&l, 1.0 / ts);
@@ -611,5 +1194,5 @@ pub fn d2c(g: &Lti, method: &str) -> Result<Lti> {
         }
         other => return Err(Error::msg(format!("unknown conversion method \"{other}\"")).hint("use \"zoh\" or \"tustin\"")),
     };
-    out.to_kind(kind)
+    out.to_kind(kind)?.with_delays(g.in_delays(), g.out_delays())
 }

@@ -184,3 +184,108 @@ pub fn eigs(a: &Matrix) -> Result<Vec<(f64, f64)>> {
     }
     Ok(super::poly::clean(a.eigenvalues()?))
 }
+
+/// Orthonormal basis of the column space of `m` (singular values above `tol`).
+pub fn orth(m: &Matrix, tol: f64) -> Result<Matrix> {
+    if m.rows == 0 || m.cols == 0 {
+        return Ok(Matrix::zeros(m.rows, 0));
+    }
+    let (u, s, _) = m.svd()?;
+    let r = s.iter().filter(|&&v| v > tol).count();
+    Ok(part(&u, 0, m.rows, 0, r))
+}
+
+/// Project (A, B, C) onto the controllable subspace (orthogonal Krylov basis).
+/// Returns `None` when the realization is already controllable.
+fn controllable_part(a: &Matrix, b: &Matrix, c: &Matrix, tol: f64) -> Result<Option<(Matrix, Matrix, Matrix)>> {
+    let n = a.rows;
+    let scale = norm1(a).max(norm1(b)).max(1.0);
+    let t = tol * scale;
+    let mut v = orth(b, t)?;
+    while v.cols < n {
+        let av = mm(a, &v)?;
+        let w = orth(&blocks(&[&[&v, &av]]), t)?;
+        if w.cols == v.cols {
+            break;
+        }
+        v = w;
+    }
+    if v.cols == n {
+        return Ok(None);
+    }
+    let vt = v.transpose();
+    Ok(Some((mm(&vt, &mm(a, &v)?)?, mm(&vt, b)?, mm(c, &v)?)))
+}
+
+/// Minimal realization of a state-space model: removes uncontrollable and
+/// unobservable states (Kalman decomposition with orthogonal transformations).
+pub fn minreal_ss(a: &Matrix, b: &Matrix, c: &Matrix, tol: f64) -> Result<(Matrix, Matrix, Matrix)> {
+    let (mut a, mut b, mut c) = (a.clone(), b.clone(), c.clone());
+    if let Some((a1, b1, c1)) = controllable_part(&a, &b, &c, tol)? {
+        (a, b, c) = (a1, b1, c1);
+    }
+    // observability is controllability of the dual (A', C', B')
+    if let Some((a1, c1, b1)) = controllable_part(&a.transpose(), &c.transpose(), &b.transpose(), tol)? {
+        (a, b, c) = (a1.transpose(), b1.transpose(), c1.transpose());
+    }
+    Ok((a, b, c))
+}
+
+/// Finite generalized eigenvalues of the square pencil (M, N): M v = λ N v.
+fn pencil_eigs(m: &Matrix, n: &Matrix) -> Result<Vec<(f64, f64)>> {
+    if m.rows == 0 {
+        return Ok(Vec::new());
+    }
+    let e = m.view().generalized_eigen(n.view()).map_err(|e| Error::msg(format!("the generalized eigenvalue problem did not converge ({e:?})")))?;
+    let scale = norm1(m).max(1.0);
+    let mut out = Vec::new();
+    for i in 0..m.rows {
+        let (al, be) = (e.S_a()[i], e.S_b()[i]);
+        let (an, bn) = (al.re.hypot(al.im), be.re.hypot(be.im));
+        if bn <= 1e-10 * an.max(f64::MIN_POSITIVE) || (an <= 1e-10 * scale && bn <= 1e-10) {
+            continue; // infinite, or the pencil is singular
+        }
+        let d = be.re * be.re + be.im * be.im;
+        out.push(((al.re * be.re + al.im * be.im) / d, (al.im * be.re - al.re * be.im) / d));
+    }
+    Ok(super::poly::clean(out))
+}
+
+fn square_zeros(a: &Matrix, b: &Matrix, c: &Matrix, d: &Matrix) -> Result<Vec<(f64, f64)>> {
+    let n = a.rows;
+    let m = b.cols;
+    let pm = blocks(&[&[a, b], &[c, d]]);
+    let pn = blocks(&[&[&eye(n), &Matrix::zeros(n, m)], &[&Matrix::zeros(m, n), &Matrix::zeros(m, m)]]);
+    pencil_eigs(&pm, &pn)
+}
+
+/// Transmission (invariant) zeros of a state-space realization.
+pub fn tzero(a: &Matrix, b: &Matrix, c: &Matrix, d: &Matrix) -> Result<Vec<(f64, f64)>> {
+    let (p, m) = (c.rows, b.cols);
+    if p == m {
+        return square_zeros(a, b, c, d);
+    }
+    // Non-square: the zeros are common to the square systems obtained with two
+    // generic projections of the extra outputs (or inputs).
+    let k = p.min(m);
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    };
+    let mut sets = Vec::new();
+    for _ in 0..2 {
+        let z = if p > m {
+            let w = Matrix::new(k, p, (0..k * p).map(|_| rnd()).collect());
+            square_zeros(a, b, &mm(&w, c)?, &mm(&w, d)?)?
+        } else {
+            let v = Matrix::new(m, k, (0..m * k).map(|_| rnd()).collect());
+            square_zeros(a, &mm(b, &v)?, c, &mm(d, &v)?)?
+        };
+        sets.push(z);
+    }
+    let close = |x: &(f64, f64), y: &(f64, f64)| (x.0 - y.0).hypot(x.1 - y.1) <= 1e-6 * x.0.hypot(x.1).max(1.0);
+    Ok(sets[0].iter().filter(|z| sets[1].iter().any(|w| close(z, w))).copied().collect())
+}

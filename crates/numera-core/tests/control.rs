@@ -268,3 +268,170 @@ fn plots_when_no_output_is_requested() {
     it.eval("[y, t] = step(G);").unwrap();
     assert!(it.take_figures().is_empty());
 }
+
+// ------------------------------------------------------------ MIMO, delays, PID, Kalman
+
+#[test]
+fn mimo_transfer_matrices_index_and_convert() {
+    let mut it = Interpreter::new();
+    let d = shown(&mut it, "s = tf(\"s\"); G = [1/(s+1), 2/(s+2); (s+3)/(s^2+3*s+2), 1/(s+4)]");
+    assert!(d.starts_with("G = 2×2 transfer function matrix (continuous)\n  G(1,1) = 1 / (s + 1)\n"), "{d}");
+    assert_eq!(shown(&mut it, "G12 = G(1, 2)"), "G12(s) = 2 / (s + 2)\n");
+    // transmission zeros: det G = -(s^2 + 10 s + 20) / ((s+1)(s+2)^2(s+4))
+    let it = run(
+        "s = tf(\"s\"); G = [1/(s+1), 2/(s+2); (s+3)/(s^2+3*s+2), 1/(s+4)]; z = tzero(G); \
+         S = ss(G); [A, B, C, D] = ssdata(S); n = size(A, 1); \
+         [n21, d21] = tfdata(tf(S)(2, 1)); col2 = G(:, 2); [p2, m2] = size(ssdata(ss(col2))); \
+         k = dcgain(G); M = 2 * G; [nm, dm] = tfdata(M(2, 2));",
+    );
+    let r5 = 5f64.sqrt();
+    close(&num(&it, "z"), &[-5.0 + r5, -5.0 - r5], 1e-8);
+    assert_eq!(scalar(&it, "n"), 4.0); // McMillan degree
+    close(&num(&it, "n21"), &[1.0, 3.0], 1e-8);
+    close(&num(&it, "d21"), &[1.0, 3.0, 2.0], 1e-8);
+    close(&num(&it, "k"), &[1.0, 1.5, 1.0, 0.25], 1e-9);
+    close(&num(&it, "nm"), &[2.0], 1e-12);
+    close(&num(&it, "dm"), &[1.0, 4.0], 1e-12);
+    // tzero of a non-square state-space system: (s+1)/(s+2)^2 and (s+1)/(s+3) share the zero -1
+    let it = run("s = tf(\"s\"); z = tzero(ss([(s+1)/(s+2)^2; (s+1)/(s+3)]));");
+    close(&num(&it, "z"), &[-1.0], 1e-6);
+}
+
+#[test]
+fn minreal_removes_hidden_states() {
+    // mode -2 is unreachable, mode -3 unobservable
+    let it = run(
+        "H = ss([-1 0 0; 0 -2 0; 0 0 -3], [1; 0; 1], [1 1 0], 0); M = minreal(H); [A, B, C, D] = ssdata(M); \
+         [n, d] = tfdata(M);",
+    );
+    close(&num(&it, "A"), &[-1.0], 1e-9);
+    close(&num(&it, "n"), &[1.0], 1e-9);
+    close(&num(&it, "d"), &[1.0, 1.0], 1e-9);
+    // a two-input system with a duplicated mode keeps one copy
+    let it = run("S = ss(-eye(2), eye(2), [1 1], [0 0]); M = minreal(S); n = size(ssdata(M), 1);");
+    assert_eq!(scalar(&it, "n"), 1.0);
+}
+
+#[test]
+fn time_delays_exact_and_pade() {
+    let mut it = Interpreter::new();
+    assert_eq!(shown(&mut it, "s = tf(\"s\"); D = exp(-0.5*s) / (s + 1)"), "D(s) = exp(-0.5 s) * 1 / (s + 1)\n");
+    let it = run(
+        "s = tf(\"s\"); D = exp(-0.5*s) / (s + 1); d = D.InputDelay; \
+         t = 0:0.01:3; y = step(D, t); \
+         E = tf(1, [1 1], \"InputDelay\", 0.537); y2 = step(E, t); \
+         [mag, ph, w] = bode(D, [2 2.0001]); \
+         [num, den] = pade(0.5, 2); P = pade(D, 3); [np, dp] = tfdata(P); \
+         [Gm, Pm, Wcg, Wcp] = margin(2 * exp(-0.2*s) / (s + 1)); \
+         F = tf(1, [1 1]); F.InputDelay = 0.25; f = F.InputDelay; \
+         Dz = tf(1, [1 -0.5], 0.1, \"InputDelay\", 0.3); yz = step(Dz, 0:0.1:0.6);",
+    );
+    assert_eq!(scalar(&it, "d"), 0.5);
+    assert_eq!(scalar(&it, "f"), 0.25);
+    let t: Vec<f64> = (0..=300).map(|k| k as f64 * 0.01).collect();
+    let y = num(&it, "y");
+    let y2 = num(&it, "y2");
+    for (k, tk) in t.iter().enumerate() {
+        let want = if *tk > 0.5 { 1.0 - (-(tk - 0.5)).exp() } else { 0.0 };
+        assert!((y[k] - want).abs() < 1e-9, "t = {tk}: {} vs {want}", y[k]);
+        // a delay that is not a whole number of steps is exact too
+        let want2 = if *tk > 0.537 { 1.0 - (-(tk - 0.537)).exp() } else { 0.0 };
+        assert!((y2[k] - want2).abs() < 1e-9, "t = {tk}: {} vs {want2}", y2[k]);
+    }
+    // phase of exp(-0.5 jw)/(jw + 1) at w = 2: -atan(2) - 1 rad
+    let ph = num(&it, "ph")[0];
+    assert!((ph - (-(2f64.atan()) - 1.0).to_degrees()).abs() < 1e-6, "{ph}");
+    close(&num(&it, "num"), &[0.25 / 12.0, -0.25, 1.0], 1e-12);
+    close(&num(&it, "den"), &[0.25 / 12.0, 0.25, 1.0], 1e-12);
+    assert_eq!(num(&it, "dp").len(), 5);
+    // margins with delay: |G| = 1 at w = √3; Pm = 180 - atan(√3)·180/π - 0.2√3·180/π
+    let w3 = 3f64.sqrt();
+    close(&[scalar(&it, "Wcp")], &[w3], 1e-6);
+    close(&[scalar(&it, "Pm")], &[180.0 - 60.0 - (0.2 * w3).to_degrees()], 1e-6);
+    // discrete delay of 3 samples
+    let yz = num(&it, "yz");
+    close(&yz, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.5, 1.75], 1e-12);
+}
+
+#[test]
+fn delay_errors_are_friendly() {
+    let mut it = Interpreter::new();
+    let e = it.eval("s = tf(\"s\"); feedback(exp(-s)/(s+1), 1)").unwrap_err();
+    assert!(e.hint.as_deref().unwrap_or("").contains("pade"), "{e:?}");
+    let e = it.eval("exp(s + 1)").unwrap_err();
+    assert!(e.message.contains("time delay"), "{e:?}");
+}
+
+#[test]
+fn pid_objects_and_tuning() {
+    let mut it = Interpreter::new();
+    assert_eq!(
+        shown(&mut it, "C = pid(2, 1, 0.5, 0.05)"),
+        "C(s) = Kp + Ki 1/s + Kd s/(Tf s + 1)\n  with Kp = 2, Ki = 1, Kd = 0.5, Tf = 0.05\n  (parallel-form PID controller)\n"
+    );
+    let it = run(
+        "C = pid(2, 1, 0.5, 0.05); [n, d] = tfdata(C); S = pidstd(C); [kp, ti, td, nf] = pidstddata(S); \
+         [a, b, c, e] = piddata(pidstd(4, 2, 0.5)); ti2 = S.Ti; \
+         s = tf(\"s\"); P = 1/(s+1)^3; \
+         [C1, wc1, pm1] = pidtune(P, \"PID\", 1); [Gm, Pm, Wcg, Wcp] = margin(C1 * P); \
+         [C2, wc2, pm2] = pidtune(P, \"PIDF\"); [Gm2, Pm2, x, Wcp2] = margin(C2 * P); \
+         [C3, wc3] = pidtune(exp(-0.3*s)/(s+1), \"PI\"); [x, Pm3] = margin(C3 * exp(-0.3*s)/(s+1)); \
+         st = isstable(feedback(pade(C3 * exp(-0.3*s)/(s+1), 4), 1));",
+    );
+    close(&num(&it, "n"), &[0.6 / 0.05, 2.05 / 0.05, 1.0 / 0.05], 1e-9);
+    close(&num(&it, "d"), &[1.0, 20.0, 0.0], 1e-9);
+    close(&[scalar(&it, "kp"), scalar(&it, "ti"), scalar(&it, "td"), scalar(&it, "nf")], &[2.0, 2.0, 0.25, 5.0], 1e-12);
+    close(&[scalar(&it, "a"), scalar(&it, "b"), scalar(&it, "c"), scalar(&it, "e")], &[4.0, 2.0, 2.0, 0.0], 1e-12);
+    assert_eq!(scalar(&it, "ti2"), 2.0);
+    close(&[scalar(&it, "Wcp"), scalar(&it, "Pm")], &[1.0, 60.0], 1e-6);
+    close(&[scalar(&it, "Wcp2"), scalar(&it, "Pm2")], &[scalar(&it, "wc2"), 60.0], 1e-4);
+    close(&[scalar(&it, "Pm3")], &[60.0], 1e-4);
+    assert_eq!(scalar(&it, "st"), 1.0);
+}
+
+#[test]
+fn kalman_and_lqe_solve_the_filter_riccati_equation() {
+    let it = run(
+        "A = [0 1; -2 -3]; G = [0; 1]; C = [1 0]; Q = 1; R = 0.1; \
+         [L, P, E] = lqe(A, G, C, Q, R); \
+         res = A*P + P*A' - P*C'*inv(R)*C*P + G*Q*G'; \
+         sys = ss(A, [[0; 1] G], C, [0 0]); [kest, L2, P2] = kalman(sys, Q, R); \
+         [Ae, Be, Ce, De] = ssdata(kest); \
+         Ad = [1 0.1; 0 0.9]; Cd = [1 0]; dsys = ss(Ad, [0 0; 0.1 0.1], Cd, [0 0], 0.1); \
+         [kd, Ld, Pd] = kalman(dsys, 2, 0.5); Gd = [0; 0.1]; \
+         resd = Ad*Pd*Ad' - Ad*Pd*Cd'*inv(Cd*Pd*Cd' + 0.5)*Cd*Pd*Ad' + Gd*2*Gd' - Pd;",
+    );
+    assert!(num(&it, "res").iter().all(|v| v.abs() < 1e-9), "{:?}", num(&it, "res"));
+    assert!(num(&it, "resd").iter().all(|v| v.abs() < 1e-9), "{:?}", num(&it, "resd"));
+    close(&num(&it, "L"), &num(&it, "L2"), 1e-12);
+    assert!(num(&it, "E").iter().step_by(1).take(2).all(|re| *re < 0.0));
+    // estimator: A - LC, inputs [u y], outputs [ŷ; x̂]
+    let (a, l) = (num(&it, "Ae"), num(&it, "L"));
+    close(&a, &[-l[0], -2.0 - l[1], 1.0, -3.0], 1e-12);
+    assert_eq!(num(&it, "Ce").len(), 6);
+    assert_eq!(num(&it, "Be").len(), 4);
+}
+
+#[test]
+fn sigma_nichols_pzmap() {
+    let mut it = Interpreter::new();
+    it.eval(
+        "s = tf(\"s\"); G = [1/(s+1), 2/(s+2); (s+3)/(s^2+3*s+2), 1/(s+4)]; sigma(G); \
+         nichols(1/(s*(s+1)*(s+2))); pzmap(G, tf(1, [1 -0.5], 0.1))",
+    )
+    .unwrap();
+    let figs = it.take_figures();
+    assert_eq!(figs.len(), 3);
+    assert!(figs[0].xlog && figs[0].series.len() == 2);
+    assert_eq!(figs[1].xlabel.as_deref(), Some("open-loop phase [deg]"));
+    assert!(figs[2].series.iter().any(|s| s.label.as_deref() == Some("unit circle")));
+    for f in &figs {
+        assert!(f.to_svg().starts_with("<svg"));
+    }
+    // sigma of a SISO system is its gain; of a static gain matrix its singular values
+    let it = run("s = tf(\"s\"); [sv, w] = sigma(1/(s+1), [1 1 1]); sk = sigma(ss([3 0; 0 4]), [1 2]); [p, z] = pzmap(tf([1 1], [1 3 2]));");
+    close(&num(&it, "sv"), &[0.5f64.sqrt(); 3], 1e-12);
+    close(&num(&it, "sk")[..2], &[4.0, 3.0], 1e-12);
+    close(&num(&it, "p"), &[-1.0, -2.0], 1e-12);
+    close(&num(&it, "z"), &[-1.0], 1e-12);
+}

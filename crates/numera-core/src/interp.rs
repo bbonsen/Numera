@@ -193,7 +193,12 @@ impl Interpreter {
                             self.set_var(n, v);
                         }
                         LValue::Field(n, f) => {
-                            crate::data::builtins::assign_column(self, n, f, v)?;
+                            if let Some(Value::Sys(g)) = self.get_var(n) {
+                                let nv = crate::control::set_field(g, f, &v)?;
+                                self.set_var(n, nv);
+                            } else {
+                                crate::data::builtins::assign_column(self, n, f, v)?;
+                            }
                             if s.print {
                                 let d = self.get_var(n).unwrap().display(n);
                                 self.print(&d);
@@ -357,7 +362,11 @@ impl Interpreter {
             Expr::FuncHandle(n) => Value::Func(Rc::new(Function::Named(n.clone()))),
             Expr::Field(base, name) => {
                 let v = self.eval_expr(base)?;
-                crate::data::builtins::get_column(&v, name)?
+                if let Value::Sys(g) = &v {
+                    crate::control::get_field(g, name)?
+                } else {
+                    crate::data::builtins::get_column(&v, name)?
+                }
             }
         }])
     }
@@ -377,6 +386,9 @@ impl Interpreter {
             rows.iter().map(|row| row.iter().map(|e| self.eval_expr(e)).collect::<Result<Vec<_>>>()).collect::<Result<_>>()?;
         if evaluated.iter().flatten().any(|v| matches!(v, Value::Sym(_))) {
             return crate::symbolic::concat(&evaluated);
+        }
+        if evaluated.iter().flatten().any(|v| matches!(v, Value::Sys(_))) {
+            return crate::control::concat_values(&evaluated);
         }
         for vals in evaluated {
             if !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Str(_))) {
@@ -407,6 +419,9 @@ impl Interpreter {
             return self.call_user(&f, args, nargout);
         }
         if let Some(r) = crate::symbolic::overload(self, name, &args, nargout) {
+            return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
+        }
+        if let Some(r) = crate::control::overload(name, &args) {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
         if let Some(b) = self.builtins.get(name).cloned() {
@@ -561,7 +576,27 @@ impl Interpreter {
             Value::Num(m) => (m.clone(), false, false),
             Value::Func(_) => unreachable!(),
             Value::Sym(_) => unreachable!(),
-            Value::Sys(_) => return Err(Error::msg("Systems cannot be indexed").hint("get the matrices with ssdata(sys) or the coefficients with tfdata(sys)")),
+            Value::Sys(g) => {
+                let (p, m) = g.io();
+                let idx = self.resolve_index(args, (p, m))?;
+                let list = |i: &Idx, n: usize| -> Result<Vec<usize>> {
+                    let l = match i {
+                        Idx::All => (0..n).collect(),
+                        Idx::List(l, _) => l.clone(),
+                    };
+                    if let Some(bad) = l.iter().find(|&&k| k >= n) {
+                        return Err(Error::msg(format!("Index {} out of bounds; the system has {p} outputs and {m} inputs", bad + 1)));
+                    }
+                    Ok(l)
+                };
+                return match idx.as_slice() {
+                    [] => Ok(v.clone()),
+                    [r, c] => crate::control::index_value(g, &list(r, p)?, &list(c, m)?),
+                    [one] if p == 1 => crate::control::index_value(g, &[0], &list(one, m)?),
+                    [one] if m == 1 => crate::control::index_value(g, &list(one, p)?, &[0]),
+                    _ => Err(Error::msg("index a system as G(outputs, inputs)").hint("e.g. G(2, 1) is the channel from input 1 to output 2")),
+                };
+            }
             Value::Table(_) => unreachable!(),
         };
         let idx = self.resolve_index(args, (m.rows, m.cols))?;

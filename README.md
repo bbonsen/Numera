@@ -18,7 +18,7 @@ and an MCP server for AI agents.**
 | Plots | SVG: `plot`, `scatter`, `bar`, `stairs`, `area`, `stem`, `histogram`, `errorbar`, `pie`, `boxplot`, `contour`, `contourf`, `imagesc`, `heatmap`, `surf`, `mesh`, `quiver`, `polarplot`, `semilogx`/`semilogy`/`loglog`. Viridis colorbars, `subplot(m, n, k)`, `hold on`, `xlim`/`ylim`, `axis equal`, legend location, line specs such as `"r--o"`, figure size, `view(az, el)`. See `examples/data.nmd` |
 | Data | Tables: `readtable`/`writetable` (CSV), `T.col`, `T.new = …`, `T(T.age > 30, :)`, `head`, `summary`, `sortrows`, `groupsummary`, `innerjoin`/`join`, `matches`; plot straight from columns with `plot(T, "x", "y")`. No Parquet yet |
 | Typeset math | LaTeX math between `$…$` in plot titles, axis labels and legends; `show('\frac{a}{b}')` displays a formula, `show('A', A)` a matrix; `latex(x)` and `latex(p, 's')` give LaTeX for numbers, matrices and polynomials. Typeset by Numera itself, so no LaTeX install is needed |
-| Control | LTI values: `tf`, `zpk`, `ss` (continuous or discrete, `s = tf("s")` for writing models as formulas), conversions, `series`, `parallel`, `feedback`, `minreal`, `*` `+` `-` `/` `^` on systems; `pole`, `zero`, `dcgain`, `isstable`, `c2d`/`d2c` (ZOH, Tustin); `step`, `impulse`, `lsim`, `stepinfo`; `bode`, `nyquist`, `margin`, `rlocus`; `lqr`, `dlqr`, `care`, `dare`, `lyap`, `place` (multi-input too), `acker`, `ctrb`, `obsv`. See `examples/control.nmd` |
+| Control | LTI values: `tf`, `zpk`, `ss`, `pid`, `pidstd` (continuous or discrete, `s = tf("s")` for writing models as formulas), conversions, `series`, `parallel`, `feedback`, `minreal`, `*` `+` `-` `/` `^` on systems; MIMO transfer-function matrices `[G11 G12; G21 G22]` with `G(i,j)`, `tzero`; time delays (`exp(-T*s)`, `"InputDelay"`, `pade`); `pole`, `zero`, `dcgain`, `isstable`, `c2d`/`d2c` (ZOH, Tustin); `step`, `impulse`, `lsim`, `stepinfo`; `bode`, `nyquist`, `nichols`, `sigma`, `pzmap`, `margin`, `rlocus`; `lqr`, `dlqr`, `care`, `dare`, `lyap`, `place` (multi-input too), `acker`, `ctrb`, `obsv`, `lqe`, `kalman`, `pidtune`. See `examples/control.nmd` |
 | Symbolic math | Own CAS in pure Rust (`numera-sym`): `syms x y`, exact rationals, automatic simplification; `diff`, `int` (rational functions, parts, substitution), `taylor`, `simplify`, `expand`, `factor` (over ℚ), `collect`, `coeffs`, `subs`, `solve` (exact up to degree 4, numeric beyond, linear systems), `jacobian`/`hessian`/`det`/`inv` on symbolic matrices, `matlabFunction`, `double`, `latex(f)`/`show(f)`, `tf(f)` and `sym(G)`. See `examples/symbolic.nmd` |
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
 | Export | Notebooks to **PDF** (typeset with Typst, built in: no TeX needed) and **ODT** for LibreOffice/Word with editable formulas, from `numera notebook export` or the app's **Export…** button |
@@ -89,7 +89,7 @@ error: Inner matrix dimensions must agree: 1×3 * 1×3 (line 1)
 ```bash
 cd examples
 numera notebook run paper.nmd            # writes paper.out.md + paper_files/*.svg
-numera notebook run control.nmd          # control toolbox tour: step, root locus, margins, LQR
+numera notebook run control.nmd          # control toolbox tour: step, margins, LQR, PID, delays, Kalman, MIMO
 numera notebook export paper.nmd -o paper.pdf   # a typeset PDF with results and figures
 numera notebook export paper.nmd -o paper.odt   # OpenDocument text with editable formulas
 ```

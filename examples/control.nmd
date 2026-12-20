@@ -85,3 +85,53 @@ Cd = c2d(C, 0.05, "tustin");
 step(feedback(C * P, 1), feedback(Cd * Pd, 1))
 bode(P, Pd)
 ```
+
+## PID tuning
+
+`pidtune` shapes the loop: it places the 0 dB crossover and gives a 60° phase margin. If
+we give no crossover frequency, it picks the fastest one that still leaves a gain margin
+and real integral action.
+
+```numera
+[Cpid, wc, pm] = pidtune(P, "PIDF")
+margin(Cpid * P)
+step(feedback(Cpid * P, 1))
+```
+
+## A delay in the loop
+
+Sensing over a network adds 0.1 s of dead time. `exp(-T*s)` is an exact delay: `bode` and
+`step` include it as it is. `feedback` needs a rational model, so `pade` approximates the
+delay first.
+
+```numera
+Pdel = exp(-0.1*s) * P
+nichols(Cpid * P, Cpid * Pdel)
+step(feedback(pade(Cpid * Pdel, 3), 1))
+```
+
+## Estimating the speed: a Kalman filter
+
+Only the angle is measured, and the measurement is noisy. Torque disturbances act like extra
+voltage at the input, so they enter through `B`. The Kalman filter estimates both states
+from the voltage and the measured angle.
+
+```numera
+plant = ss(A, [B B], Cm, [0 0]);
+[kest, L, Pcov] = kalman(plant, 0.5, 0.01);
+L
+pzmap(kest)
+```
+
+## Two inputs, two outputs
+
+Two coupled motors make a transfer-function matrix. We can index channels, find the
+transmission zeros, and plot the singular values, which are the MIMO counterpart of the Bode
+magnitude.
+
+```numera
+G2 = [P, 0.5 / (s + 2); 0.2 / (s + 1), P]
+G2(2, 1)
+tzero(G2)
+sigma(G2)
+```
