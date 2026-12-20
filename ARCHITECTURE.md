@@ -782,6 +782,56 @@ Layout ("simpler than MATLAB"): one window with a left sidebar (Files · Variabl
 a central tab area (notebook / script / model), and a bottom console. A command palette
 (Ctrl/Cmd-K) replaces deep menus.
 
+### 10.4 User interface track
+The interface is plain JavaScript and CSS in `ui/`, shared by the desktop app and `numera web`.
+The aim is a convenient, efficient desktop app: fewer clicks, keyboard shortcuts for what is
+used often, one icon style everywhere, and a dark theme as good as the light one.
+
+**Survey (December 2026).** What the interface had, and what got in the way:
+- One notebook or script at a time: opening a file asked to discard the current one.
+- Notebook and block diagram replaced each other. Side by side only with *Separate window*,
+  which in the desktop app opens on top of the main window (offset 60 × 40 px), and in a
+  browser only from a click (pop-up blocker).
+- Plots had two hover buttons (⟲ reset, ? help): no saving, copying or editing from the app.
+- The block editor's bar uses text buttons and ↶ ↷ ↗ ✕ characters, the cell tools ↑ ↓ ✕ and
+  "→ Text", while the main toolbar has line icons; in a narrow window the block editor's bar
+  wraps to two rows.
+- No command palette (promised in §10.3), no shortcuts for Run all, Restart, the console or
+  the sidebar; the sidebar has a fixed width and cannot be hidden.
+- In the dark theme, plots and images are inverted with a CSS filter, which changes the
+  colours a user picked; the hover readout stays white.
+- In a narrow window the file name and the status text disappear from the toolbar.
+
+**Track.**
+- **Editor tabs:** several notebooks and scripts open at once, one tab each (dirty dot,
+  close button, middle-click closes); opening a file already open shows its tab; an untouched
+  *Untitled* tab is reused. Ctrl/⌘ Shift [ and ], Ctrl+PageUp/PageDown switch tabs. Tabs
+  share the one workspace. The open files come back at the next start.
+- **Side by side:** a *Both* view puts the notebook and the block diagram next to each other
+  in the main window, with a draggable divider; keys act on the side that has the focus.
+  *Separate window* still moves the diagram to its own window.
+- **Plot tools:** an icon bar in plot windows and on inline plots: save (PNG, SVG, PDF),
+  export the data (CSV), zoom in and out, reset the view, edit title and axis labels, edit line
+  colour, width, style and markers and the grid, copy to the clipboard (PNG). Kernel commands
+  `figure_save`, `figure_image`, `figure_data`, `figure_props`, `figure_edit`.
+- **AI chat panel:** a panel on the right that talks to an AI of the user's choice, in the
+  cloud or local. Settings › AI assistant: provider (OpenAI-compatible, which covers Ollama,
+  LM Studio, OpenRouter and OpenAI itself, or Anthropic), base URL, model and API key. The key
+  stays on the computer in Numera's own settings file (`ai.json` in the user's configuration
+  folder, readable by the user only), never in notebooks, models or exports. The panel sends
+  the current notebook or diagram only when the user ticks *Share the notebook/diagram*.
+  Code blocks in answers get *Insert as cell* and *Run in console*. Local endpoints
+  (`http://localhost`) go through the kernel, so no CORS set-up is needed.
+- **Consistency and efficiency:** a command palette (Ctrl/⌘ K) with every toolbar and menu
+  action and the open tabs; shortcuts for Run all (Ctrl/⌘ Shift Enter), toggling the console
+  (Ctrl/⌘ J), the sidebar (Ctrl/⌘ B) and the chat (Ctrl/⌘ Shift L); a resizable sidebar;
+  icons in the block editor's bar and the cell tools.
+
+Next: plots drawn in dark colours by the renderer instead of the inverted filter, a
+CodeMirror editor (§10.3), cell navigation from the keyboard (Jupyter-style command mode),
+chat answers that edit the diagram, tabs for several block diagrams, the window layout
+(sidebar width, tabs, chat width) per screen.
+
 ---
 
 ## 11. Roadmap
@@ -792,6 +842,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). ✅ Anonymous functions and `@name` handles, `help`. ✅ `switch`/`case`/`otherwise`, `try`/`catch err` with identifiers and `rethrow`. ✅ Error messages with a caret under the failing column. ✅ Structs (nested fields, dynamic fields, struct arrays) and cell arrays (`c{i}`, cs-lists, `cellfun`/`arrayfun`). ✅ Function files on a search path (`addpath`, local functions, scripts). ✅ Complex numbers (`3 + 4i`, arithmetic, linear algebra, `eig`/`roots`/`pole` return complex values). ✅ Octave-compatibility test suite (`tests/octave_compat.rs`). ✅ `varargin`/`varargout`. Next: `inputParser`-style options, string arrays vs char, `containers.Map`, complex `sin`/`cos`/… and complex values in tables and symbolic expressions. |
 | **1b — Core numerics** | Everyday functions that m-script users expect; comes before phase 8 and the images and maps of phase 3. Next: **signals** (`fft`/`ifft`, `fftshift`, `filter`, `filtfilt`, `butter`, `freqz`), **interpolation and fitting** (`interp1`, `interp2`, `spline`, `pchip`, `polyfit`, `deconv`, `residue`), **integration and ODEs** (`integral`, `integral2`, stiff `ode15s`/`ode23s` in the language on the simulator's solvers), **root finding and optimization** (`fzero`, `fsolve`, `fminsearch`, `fminunc`, `lsqnonlin`, `lsqcurvefit`, then `linprog`, `quadprog`, `fmincon`), **linear algebra** (first `triu`/`tril`, `blkdiag`, `kron`; then `schur`; ✅ generalized `eig(A,B)`; `hess`, `qz`, `ldl`, `balance`, pivoted `[Q,R,P] = qr(A)`; `null`, `orth`, `rref`, `logm`, `sqrtm`, `funm`, `givens`, `subspace`; solvers `linsolve`, `lsqminnorm`, `lsqnonneg`, `sylvester`; matrix builders `toeplitz`, `hankel`, `vander`, `circshift`, `compan`, `hilb`, `magic`), **sets and text** (`unique`, `ismember`, `union`, `intersect`, `setdiff`, `regexp`, `regexprep`), **statistics and special functions** (`randi`, `corrcoef`, `cov`, `erf`, `gamma`, `normpdf`/`normcdf`/`norminv`, linear regression), **arrays** (N-D arrays, integer types; until then `zeros(2,2,3)` and the like give an error), ✅ **argument checks** (builtins reject extra arguments instead of ignoring them; every builtin declares its limit in `arity.rs`). Each function is checked in the Octave-compatibility suite. |
 | **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, HTML export, browser mode. ✅ File browser. ✅ Icon toolbar, Help window (guides and function reference), Settings tab (theme, sizes, start folder). ✅ Export to PDF and ODT. ✅ CI (tests and clippy) and release builds of installers and CLI archives for macOS (Apple Silicon, Intel), Windows and Linux on GitHub Actions. Next: CodeMirror editor, interrupting long runs, code signing and notarization. |
+| **2b — User interface** | Next: editor tabs for several notebooks and scripts, notebook and block diagram side by side in one window, an icon bar on plots (save, export data, zoom, reset, edit title, labels, line styles and grid, copy), an AI chat panel for cloud or local models (OpenAI-compatible such as Ollama and LM Studio, or Anthropic; the key kept on the computer), a command palette, more shortcuts, a resizable sidebar, icons in the block editor and cell tools (§10.4). Then: dark plot colours from the renderer, keyboard cell navigation, chat that edits diagrams. |
 | **3 — Plots & data** | ✅ 20+ SVG plot types (histogram, area, errorbar, stem, pie, boxplot, contour/contourf, imagesc/heatmap with viridis colorbar, surf/mesh, quiver, polarplot), `subplot`, `hold on`, limits, `axis equal`, legend location, line specs, figure size (§6). ✅ Tables with CSV IO, column access, masks, `summary`, `sortrows`, `groupsummary`, joins, plotting from columns (§7). ✅ Parquet and Arrow IPC in `numera-data` (arrow-rs, not Polars: §7), string arrays, PNG/PDF/SVG files (`saveas`, `print`, `exportgraphics`), interactive plots in the app (hover readout, zoom, pan, reset; Bode and other control plots included) (§6). ✅ Dates and durations (`datetime`, `duration`, arithmetic, table columns from CSV/Parquet/Excel, date axes), Excel `.xlsx` and MAT v5 files, `save`/`load` (§7), min-max decimation so 10⁶-point plots stay quick, dragging to rotate 3-D plots, notebook PDF/ODT figures in the PNG fonts (§6). Next: lazy/out-of-core queries, HDF5 and MAT v7.3, time zones, `violin`, more colormaps. **Images:** `imread` of PNG, JPEG and TIFF into matrices (gray H×W, color H×W×3, 8/16-bit and float, with N-D arrays or per-channel matrices until then), `imwrite` back to PNG, JPEG (quality) and TIFF (16-bit, float); `imshow`/`image` with colormaps and true color; basic processing (`imresize`, `rgb2gray`, `imfilter`/`conv2`, `imrotate`, histogram). **Maps:** geographic plots (`geoplot`, `geoscatter`, `geodensity`) on map projections (equirectangular, Mercator), coastline/border outlines, offline tile backgrounds, raster maps with lat/lon axes, GeoTIFF and GeoJSON import. |
 | **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). ✅ Part 2: `limit` (series, one-sided, at ±∞), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of `tf`), `dsolve` (constant-coefficient linear of any order, first-order linear, separable, linear systems; initial conditions), assumptions used by `simplify`/`solve`, symbolic functions `syms y(t)` (§5.2). Next: variable-coefficient ODEs, functions of several variables, nested-exponential limits, multivariate factorization, nonlinear systems (§5.2) |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
