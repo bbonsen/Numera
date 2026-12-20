@@ -3640,6 +3640,7 @@ version = "0.1.0"
 dependencies = [
  "numera-core",
  "pulldown-cmark",
+ "resvg",
  "typst",
  "typst-assets",
  "typst-layout",

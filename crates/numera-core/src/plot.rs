@@ -9,6 +9,7 @@
 //! quiver), `pie`, `polar` and `surface` (surf/mesh).
 
 mod colormap;
+pub mod export;
 mod field;
 mod layer;
 mod marks;

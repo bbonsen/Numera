@@ -25,6 +25,9 @@ const OPS: &[&str] = &[
     "^", "'", "<", ">", "&", "|", "!", "~", "=", ":", "(", ")", "[", "]", "{", "}", ",", ";", "@", ".",
 ];
 
+/// Commands whose arguments are raw words (`print -dpng plot.png`), not expressions.
+const RAW_COMMANDS: &[&str] = &["print"];
+
 fn ends_value(t: Option<&Token>) -> bool {
     matches!(
         t.map(|t| &t.tok),
@@ -115,7 +118,32 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
                 i += 1;
             }
-            toks.push(Token { tok: Tok::Ident(chars[start..i].iter().collect()), line });
+            let word: String = chars[start..i].iter().collect();
+            let at_statement_start = brackets.is_empty() && matches!(toks.last().map(|t| &t.tok), None | Some(Tok::Newline | Tok::Op(";" | ",")));
+            toks.push(Token { tok: Tok::Ident(word.clone()), line });
+            // `print -dpng plot.png`: the rest of the line is words (command syntax),
+            // passed on as identifiers for the parser's command-syntax rule
+            if at_statement_start && RAW_COMMANDS.contains(&word.as_str()) && matches!(chars.get(i), Some(' ' | '\t')) {
+                let mut j = i;
+                while matches!(chars.get(j), Some(' ' | '\t')) {
+                    j += 1;
+                }
+                if chars.get(j).is_some_and(|&c| c == '-' || c.is_alphanumeric() || c == '.' || c == '/' || c == '_') && chars.get(j + 1) != Some(&'=') {
+                    i = j;
+                    while i < chars.len() && !matches!(chars[i], '\n' | ';' | ',' | '%' | '#') {
+                        let s = i;
+                        while i < chars.len() && !matches!(chars[i], ' ' | '\t' | '\r' | '\n' | ';' | ',' | '%' | '#') {
+                            i += 1;
+                        }
+                        if i > s {
+                            toks.push(Token { tok: Tok::Ident(chars[s..i].iter().collect()), line });
+                        }
+                        while matches!(chars.get(i), Some(' ' | '\t' | '\r')) {
+                            i += 1;
+                        }
+                    }
+                }
+            }
             continue;
         }
         // Strings: "..." always; '...' unless it is a transpose

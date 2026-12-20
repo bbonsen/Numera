@@ -24,6 +24,7 @@ fn new_interp() -> Interpreter {
     let mut it = Interpreter::new();
     numera_sim::register(&mut it);
     numera_data::register(&mut it);
+    numera_doc::image::register();
     it
 }
 

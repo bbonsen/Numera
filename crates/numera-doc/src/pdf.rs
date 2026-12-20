@@ -44,6 +44,11 @@ pub fn to_typst(doc: &Document) -> (String, Vec<(String, Vec<u8>)>) {
 /// Compile the document to PDF bytes.
 pub fn to_pdf(doc: &Document) -> Result<Vec<u8>, String> {
     let (source, files) = to_typst(doc);
+    compile(source, files)
+}
+
+/// Compile Typst markup, with extra files it can read, to PDF bytes.
+pub(crate) fn compile(source: String, files: Vec<(String, Vec<u8>)>) -> Result<Vec<u8>, String> {
     let world = DocWorld::new(source, files);
     let result = typst::compile::<PagedDocument>(&world);
     let paged = result.output.map_err(|errs| diagnostics(&errs))?;

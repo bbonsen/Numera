@@ -53,6 +53,8 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 }
 
 fn main() -> ExitCode {
+    // PNG/PDF figure export for saveas and print, in every mode (REPL, run, MCP server)
+    numera_doc::image::register();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         None => repl(),
