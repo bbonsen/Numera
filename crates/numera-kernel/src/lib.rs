@@ -85,6 +85,11 @@ pub fn preview(v: &Value) -> String {
             let s = a.data.iter().take(4).map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(" ");
             if a.data.len() > 4 { format!("{s} …") } else { s }
         }
+        Value::Time(t) => {
+            let texts = numera_core::time::texts(t);
+            let s = texts.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            if texts.len() > 3 { format!("{}×{} {}: {s}, …", t.secs.rows, t.secs.cols, t.kind.name()) } else { s }
+        }
         Value::Func(f) => f.describe(),
         Value::Sys(s) => s.display("").lines().next().unwrap_or_default().to_string(),
         Value::Table(t) => format!("{}×{} table: {}", t.nrows(), t.ncols(), t.names.join(", ")),

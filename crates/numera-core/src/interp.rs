@@ -65,6 +65,7 @@ impl Interpreter {
         };
         crate::builtins::register_all(&mut it);
         crate::symbolic::register(&mut it);
+        crate::time::register(&mut it);
         it
     }
 
@@ -242,6 +243,9 @@ impl Interpreter {
                     Value::Sym(m) => (0..m.cols)
                         .map(|c| crate::symbolic::sym_val(numera_sym::SymMatrix::new(m.rows, 1, (0..m.rows).map(|r| m.get(r, c).clone()).collect())))
                         .collect(),
+                    Value::Time(t) => (0..t.secs.cols)
+                        .map(|c| crate::time::value(t.kind, Matrix::col_vec((0..t.secs.rows).map(|r| t.secs.get(r, c)).collect())))
+                        .collect(),
                 };
                 for it in items {
                     self.set_var(var, it);
@@ -323,6 +327,7 @@ impl Interpreter {
                     UnOp::Plus => v,
                     UnOp::Neg if matches!(v, Value::Sys(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
                     UnOp::Neg if matches!(v, Value::Sym(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
+                    UnOp::Neg if matches!(&v, Value::Time(t) if t.kind == crate::time::TimeKind::Duration) => binary(BinOp::ElMul, &Value::scalar(-1.0), &v)?,
                     UnOp::Neg => Value::Num(v.to_matrix()?.map(|x| -x)),
                     UnOp::Not => Value::Bool(v.to_matrix()?.map(|x| (x == 0.0) as u8 as f64)),
                 }
@@ -331,6 +336,7 @@ impl Interpreter {
                 Value::Bool(m) => Value::Bool(m.transpose()),
                 Value::Sym(m) => crate::symbolic::transpose(&m),
                 Value::Strs(s) => crate::strings::transpose(&s),
+                Value::Time(t) => crate::time::value(t.kind, t.secs.transpose()),
                 v => Value::Num(v.to_matrix()?.transpose()),
             },
             Expr::Call(callee, args) => {
@@ -394,6 +400,9 @@ impl Interpreter {
         if evaluated.iter().flatten().any(|v| matches!(v, Value::Sys(_))) {
             return crate::control::concat_values(&evaluated);
         }
+        if let Some(r) = crate::time::concat(&evaluated) {
+            return r;
+        }
         if let Some(r) = crate::strings::concat(rows, &evaluated) {
             return r;
         }
@@ -426,6 +435,9 @@ impl Interpreter {
             return self.call_user(&f, args, nargout);
         }
         if let Some(r) = crate::symbolic::overload(self, name, &args, nargout) {
+            return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
+        }
+        if let Some(r) = crate::time::overload(self, name, &args, nargout) {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
         if let Some(r) = crate::control::overload(name, &args) {
@@ -576,6 +588,9 @@ impl Interpreter {
         if let Value::Strs(s) = v {
             return self.index_strings(s, args);
         }
+        if let Value::Time(t) = v {
+            return self.index_time(t, args);
+        }
         if let Value::Sym(s) = v {
             let idx = self.index_value(&Value::Num(crate::symbolic::index_matrix(s.rows, s.cols)), args)?;
             return Ok(crate::symbolic::pick(s, idx.as_matrix()?));
@@ -607,7 +622,7 @@ impl Interpreter {
                     _ => Err(Error::msg("index a system as G(outputs, inputs)").hint("e.g. G(2, 1) is the channel from input 1 to output 2")),
                 };
             }
-            Value::Table(_) | Value::Strs(_) => unreachable!(),
+            Value::Table(_) | Value::Strs(_) | Value::Time(_) => unreachable!(),
         };
         let idx = self.resolve_index(args, (m.rows, m.cols))?;
         let out = match idx.as_slice() {
@@ -727,6 +742,8 @@ impl Interpreter {
         let cur = self.get_var(name).cloned();
         match (&cur, &rhs) {
             (Some(Value::Strs(a)), _) => return self.assign_strings(name, Some(a), args, &rhs),
+            (Some(Value::Time(t)), _) => return self.assign_time(name, Some(t), args, &rhs),
+            (None, Value::Time(_)) => return self.assign_time(name, None, args, &rhs),
             (None, Value::Str(_) | Value::Strs(_)) | (Some(Value::Str(_)), Value::Strs(_)) => {
                 // new variable, or a string growing into a string array: `s(2) = "b"`
                 let old = match &cur {
@@ -922,6 +939,9 @@ pub fn vcat(ms: &[Matrix]) -> Result<Matrix> {
 }
 
 pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
+    if let Some(r) = crate::time::binary(op, a, b) {
+        return r;
+    }
     if let Some(r) = crate::strings::binary(op, a, b) {
         return r;
     }

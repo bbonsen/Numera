@@ -50,6 +50,7 @@ pub fn to_sym(v: &Value) -> Result<SymMatrix> {
             let parts = a.data.iter().map(|s| str2sym(s).map(|m| m.data[0].clone())).collect::<Result<Vec<_>>>()?;
             Ok(SymMatrix::new(a.rows, a.cols, parts))
         }
+        Value::Time(t) => Err(crate::time::not_a_number(t.kind)),
     }
 }
 

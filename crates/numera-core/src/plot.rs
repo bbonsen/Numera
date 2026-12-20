@@ -116,6 +116,9 @@ pub struct Figure {
     /// Text tick labels at fixed positions (categories, boxplot groups).
     pub xticklabels: Vec<(f64, String)>,
     pub yticklabels: Vec<(f64, String)>,
+    /// The x (y) values are datetimes or durations in seconds: calendar ticks and labels.
+    pub xtime: Option<crate::time::TimeKind>,
+    pub ytime: Option<crate::time::TimeKind>,
     /// The layers were drawn before the series (`histogram`, `hold on`, `plot`): they come
     /// first in the legend and in the colour order.
     pub layers_first: bool,
@@ -312,6 +315,8 @@ impl Figure {
         self.axis_equal |= other.axis_equal;
         self.xlim = self.xlim.or(other.xlim);
         self.ylim = self.ylim.or(other.ylim);
+        self.xtime = self.xtime.or(other.xtime);
+        self.ytime = self.ytime.or(other.ytime);
         if self.xticklabels.is_empty() {
             self.xticklabels = other.xticklabels;
         }
@@ -653,7 +658,7 @@ impl Figure {
         if let Some(t) = &self.ylabel {
             s.push_str(&svg_label(t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, "#111827", ""));
         }
-        interact::axes_marker(s, &ax, path);
+        interact::axes_marker(s, &ax, path, self.xtime, self.ytime);
     }
 
     /// Tick positions (axis units), minor ticks and labels for the x (`is_x`) or y axis.
@@ -665,6 +670,14 @@ impl Figure {
             let every = inside.len() / if is_x { 14 } else { 24 } + 1;
             let pick: Vec<&&(f64, String)> = inside.iter().step_by(every).collect();
             return (pick.iter().map(|p| p.0).collect(), Vec::new(), pick.iter().map(|p| p.1.clone()).collect());
+        }
+        if let Some(k) = if is_x { self.xtime } else { self.ytime } {
+            let target = if is_x { 7 } else { 6 };
+            let (t, l) = match k {
+                crate::time::TimeKind::Datetime => crate::time::date_ticks(lo, hi, target),
+                crate::time::TimeKind::Duration => crate::time::duration_ticks(lo, hi, target),
+            };
+            return (t, Vec::new(), l);
         }
         if log {
             let (a, b) = log_ticks(lo, hi);

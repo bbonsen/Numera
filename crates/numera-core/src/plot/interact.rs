@@ -1,7 +1,8 @@
 //! Support for interactive figures in the app: hover readout, zoom, pan and reset.
 //!
 //! Every cartesian plot area ends with an invisible marker,
-//! `<rect class="nm-axes" data-path="…" data-axes="x0 x1 y0 y1 xlog ylog yrev" …/>`,
+//! `<rect class="nm-axes" data-path="…" data-time="xkind ykind" data-axes="x0 x1 y0 y1 xlog ylog yrev" …/>`
+//! (a kind is `datetime`, `duration` or `-`),
 //! covering the plot area. From it the app maps the mouse to data values. To zoom or pan
 //! it asks the kernel to draw the figure again with new limits ([`Figure::set_view`]),
 //! so ticks, labels and clipping stay right; hovering asks for the nearest data point
@@ -20,11 +21,14 @@
 use super::{Axes, Figure, Layer, PlotKind};
 use std::fmt::Write;
 
-pub(crate) fn axes_marker(s: &mut String, ax: &Axes, path: &str) {
+pub(crate) fn axes_marker(s: &mut String, ax: &Axes, path: &str, xtime: Option<crate::time::TimeKind>, ytime: Option<crate::time::TimeKind>) {
     let b = |v: bool| if v { 1 } else { 0 };
+    let t = |k: Option<crate::time::TimeKind>| k.map_or("-", |k| k.name());
     let _ = write!(
         s,
-        r#"<rect class="nm-axes" data-path="{path}" data-axes="{} {} {} {} {} {} {}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="none" stroke="none"/>"#,
+        r#"<rect class="nm-axes" data-path="{path}" data-time="{} {}" data-axes="{} {} {} {} {} {} {}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="none" stroke="none"/>"#,
+        t(xtime),
+        t(ytime),
         ax.x0,
         ax.x1,
         ax.y0,

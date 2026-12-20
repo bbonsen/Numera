@@ -33,6 +33,7 @@ pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
         Value::Table(t) => match t.column(name)? {
             Column::Num(c) => Ok(Value::Num(Matrix::col_vec(c.clone()))),
             Column::Str(c) => Ok(crate::strings::column(c.clone())),
+            Column::Time(k, c) => Ok(crate::time::value(*k, Matrix::col_vec(c.clone()))),
         },
         other => Err(Error::msg(format!("Cannot read `.{name}` from a {}", other.type_name())).hint("only tables have named columns")),
     }
@@ -52,6 +53,9 @@ pub(crate) fn assign_column(it: &mut Interpreter, var: &str, name: &str, v: Valu
         Value::Str(s) if t.ncols() > 0 && !s.contains(',') => Column::Str(vec![s.clone(); t.nrows()]),
         Value::Str(s) => Column::Str(split_list(s)),
         Value::Strs(a) => Column::Str(a.data.clone()),
+        Value::Time(tm) if tm.secs.is_scalar() && t.ncols() > 0 => Column::Time(tm.kind, vec![tm.secs.data[0]; t.nrows()]),
+        Value::Time(tm) if tm.secs.is_vector() || tm.secs.is_empty() => Column::Time(tm.kind, tm.secs.data.clone()),
+        Value::Time(tm) => return Err(Error::msg(format!("a column must be a vector, got a {}×{} {} array", tm.secs.rows, tm.secs.cols, tm.kind.name()))),
         _ => {
             let m = v.to_matrix()?;
             if m.is_scalar() && t.ncols() > 0 {
@@ -79,6 +83,8 @@ fn to_column(v: &Value) -> Result<Column> {
         Value::Str(s) => Ok(Column::Str(split_list(s))),
         Value::Strs(a) if a.rows == 1 || a.cols == 1 => Ok(Column::Str(a.data.clone())),
         Value::Strs(a) => Err(Error::msg(format!("a column must be a vector, got a {}×{} string array", a.rows, a.cols))),
+        Value::Time(t) if t.secs.is_vector() || t.secs.is_empty() => Ok(Column::Time(t.kind, t.secs.data.clone())),
+        Value::Time(t) => Err(Error::msg(format!("a column must be a vector, got a {}×{} {} array", t.secs.rows, t.secs.cols, t.kind.name()))),
         _ => {
             let m = v.to_matrix()?;
             if !m.is_vector() && !m.is_empty() {

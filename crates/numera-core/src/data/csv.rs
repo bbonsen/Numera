@@ -141,9 +141,32 @@ pub fn parse(text: &str, delim: Option<char>) -> Result<Table> {
     let cols = (0..names.len())
         .map(|c| {
             let nums: Option<Vec<f64>> = rows.iter().map(|r| parse_number(&r[c])).collect();
-            match nums {
-                Some(v) => Column::Num(v),
-                None => Column::Str(rows.iter().map(|r| r[c].trim().to_string()).collect()),
+            if let Some(v) = nums {
+                return Column::Num(v);
+            }
+            // dates (2024-03-01, 2024-03-01 14:30, …) or durations (01:30:00); empty cells are missing
+            let all = |f: fn(&str) -> Option<f64>| -> Option<Vec<f64>> {
+                let mut any = false;
+                let v = rows
+                    .iter()
+                    .map(|r| {
+                        let s = r[c].trim();
+                        if s.is_empty() {
+                            return Some(f64::NAN);
+                        }
+                        any = true;
+                        f(s)
+                    })
+                    .collect::<Option<Vec<f64>>>()?;
+                any.then_some(v)
+            };
+            let is_clock = |s: &str| if s.contains(':') && !s.contains(['-', '/']) { crate::time::parse_duration(s) } else { None };
+            if let Some(v) = all(crate::time::parse_datetime) {
+                Column::Time(crate::time::TimeKind::Datetime, v)
+            } else if let Some(v) = all(is_clock) {
+                Column::Time(crate::time::TimeKind::Duration, v)
+            } else {
+                Column::Str(rows.iter().map(|r| r[c].trim().to_string()).collect())
             }
         })
         .collect();
@@ -171,14 +194,30 @@ pub(crate) fn fmt_csv_number(v: f64) -> String {
 
 pub fn write(t: &Table, delim: char) -> String {
     let mut s = t.names.iter().map(|n| quote(n, delim)).collect::<Vec<_>>().join(&delim.to_string());
+    // dates and durations are written in ISO form (empty when missing), each column in one format
+    let times: Vec<Option<Vec<String>>> = t
+        .cols
+        .iter()
+        .map(|c| match c {
+            Column::Time(k, v) => Some(
+                crate::time::texts(&crate::time::TimeArray { kind: *k, secs: crate::Matrix::col_vec(v.clone()) })
+                    .into_iter()
+                    .map(|s| if s == "NaT" || s == "NaN" { String::new() } else { s })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect();
     s.push('\n');
     for r in 0..t.nrows() {
         let row: Vec<String> = t
             .cols
             .iter()
-            .map(|c| match c {
+            .zip(&times)
+            .map(|(c, tx)| match c {
                 Column::Num(v) => fmt_csv_number(v[r]),
                 Column::Str(v) => quote(&v[r], delim),
+                Column::Time(..) => tx.as_ref().map_or(String::new(), |tx| tx[r].clone()),
             })
             .collect();
         s.push_str(&row.join(&delim.to_string()));

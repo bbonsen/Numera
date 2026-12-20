@@ -46,12 +46,14 @@ pub fn format_for(path: &str) -> Option<FileFormat> {
 pub enum Column {
     Num(Vec<f64>),
     Str(Vec<String>),
+    /// Datetimes or durations, in seconds (NaN is missing).
+    Time(crate::time::TimeKind, Vec<f64>),
 }
 
 impl Column {
     pub fn len(&self) -> usize {
         match self {
-            Column::Num(v) => v.len(),
+            Column::Num(v) | Column::Time(_, v) => v.len(),
             Column::Str(v) => v.len(),
         }
     }
@@ -62,17 +64,19 @@ impl Column {
         match self {
             Column::Num(v) => Column::Num(idx.iter().map(|&i| v[i]).collect()),
             Column::Str(v) => Column::Str(idx.iter().map(|&i| v[i].clone()).collect()),
+            Column::Time(k, v) => Column::Time(*k, idx.iter().map(|&i| v[i]).collect()),
         }
     }
-    fn cell(&self, r: usize) -> String {
+    pub fn cell(&self, r: usize) -> String {
         match self {
             Column::Num(v) => fmt_short(v[r]),
             Column::Str(v) => v[r].clone(),
+            Column::Time(k, v) => crate::time::texts(&crate::time::TimeArray { kind: *k, secs: crate::Matrix::scalar(v[r]) }).remove(0),
         }
     }
     fn key(&self, r: usize) -> Key {
         match self {
-            Column::Num(v) => Key::Num(v[r]),
+            Column::Num(v) | Column::Time(_, v) => Key::Num(v[r]),
             Column::Str(v) => Key::Str(v[r].clone()),
         }
     }
@@ -80,6 +84,7 @@ impl Column {
         match self {
             Column::Num(_) => "numeric",
             Column::Str(_) => "text",
+            Column::Time(k, _) => k.name(),
         }
     }
 }
@@ -178,6 +183,7 @@ impl Table {
         match self.column(name)? {
             Column::Num(v) => Ok(v),
             Column::Str(_) => Err(text_column(name)),
+            Column::Time(k, _) => Err(Error::msg(format!("column `{name}` holds {}s, not numbers", k.name()))),
         }
     }
     /// Column indices from a list such as `"a, b"` (whitespace and commas separate names).
@@ -244,6 +250,13 @@ impl Table {
             }
             (Column::Str(v), Some(x)) => v.iter().map(|s| csv::parse_number(s) == Some(x)).collect(),
             (Column::Str(v), None) => v.iter().map(|s| s == value).collect(),
+            (Column::Time(k, v), _) => {
+                let x = match k {
+                    crate::time::TimeKind::Datetime => crate::time::parse_datetime(value),
+                    crate::time::TimeKind::Duration => crate::time::parse_duration(value),
+                };
+                v.iter().map(|&y| Some(y) == x).collect()
+            }
         }
     }
 
@@ -269,6 +282,7 @@ impl Table {
             .map(|(k, &c)| match &self.cols[c] {
                 Column::Num(_) => Column::Num(groups.iter().map(|g| if let Key::Num(v) = g.0[k] { v } else { f64::NAN }).collect()),
                 Column::Str(_) => Column::Str(groups.iter().map(|g| if let Key::Str(s) = &g.0[k] { s.clone() } else { String::new() }).collect()),
+                Column::Time(kind, _) => Column::Time(*kind, groups.iter().map(|g| if let Key::Num(v) = g.0[k] { v } else { f64::NAN }).collect()),
             })
             .collect();
         names.push("GroupCount".into());
@@ -343,6 +357,7 @@ impl Table {
             let col = match &other.cols[c] {
                 Column::Num(v) => Column::Num(rb.iter().map(|b| b.map_or(f64::NAN, |b| v[b])).collect()),
                 Column::Str(v) => Column::Str(rb.iter().map(|b| b.map_or(String::new(), |b| v[b].clone())).collect()),
+                Column::Time(k, v) => Column::Time(*k, rb.iter().map(|b| b.map_or(f64::NAN, |b| v[b])).collect()),
             };
             let mut n = name.clone();
             if out.names.contains(&n) {
@@ -361,6 +376,7 @@ impl Table {
             match c {
                 Column::Num(v) => data.extend_from_slice(v),
                 Column::Str(_) => return Err(text_column(n)),
+                Column::Time(k, _) => return Err(Error::msg(format!("column `{n}` holds {}s, not numbers", k.name())).hint("convert it first, e.g. T.t = hours(T.t - T.t(1))")),
             }
         }
         Ok(crate::Matrix::new(self.nrows(), self.ncols(), data))
@@ -392,7 +408,7 @@ impl Table {
                     .zip(&cells)
                     .zip(&widths)
                     .map(|((col, cs), w)| match col {
-                        Column::Num(_) => format!("{:>w$}", cs[i]),
+                        Column::Num(_) | Column::Time(..) => format!("{:>w$}", cs[i]),
                         Column::Str(_) => format!("{:<w$}", cs[i]),
                     })
                     .collect(),
@@ -423,6 +439,18 @@ impl Table {
                         fmt_short(max),
                         fmt_short(stats::mean(&ok))
                     );
+                    if missing > 0 {
+                        let _ = write!(s, "  missing {missing}");
+                    }
+                    s.push('\n');
+                }
+                Column::Time(k, v) => {
+                    let ok: Vec<f64> = v.iter().copied().filter(|x| !x.is_nan()).collect();
+                    let missing = v.len() - ok.len();
+                    let min = ok.iter().copied().fold(f64::NAN, f64::min);
+                    let max = ok.iter().copied().fold(f64::NAN, f64::max);
+                    let tx = crate::time::texts(&crate::time::TimeArray { kind: *k, secs: crate::Matrix::row_vec(vec![min, max]) });
+                    let _ = write!(s, "  {n:<w$}  {:<8} min {}  max {}", k.name(), tx[0], tx[1]);
                     if missing > 0 {
                         let _ = write!(s, "  missing {missing}");
                     }
