@@ -313,7 +313,9 @@ fn split_product(h: &Expr, t: &Expr, y: &Expr) -> Option<(Expr, Expr)> {
 
 /// Linear systems with constant coefficients by Laplace transform; the initial values
 /// `y_i^(k)(0)` become the constants.
-fn solve_system(eqs: &[Expr], names: &[String], nodes: &[(String, Expr, u32)], t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<(Vec<(String, Expr)>, Vec<Expr>), String> {
+type Solutions = (Vec<(String, Expr)>, Vec<Expr>);
+
+fn solve_system(eqs: &[Expr], names: &[String], nodes: &[(String, Expr, u32)], t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<Solutions, String> {
     let s = Expr::sym("\u{1}s");
     let mut consts = Vec::new();
     let mut init = Vec::new();
@@ -448,15 +450,15 @@ mod tests {
         assert_eq!(s, "2*exp(-t) - exp(-2*t)");
         // oscillator with forcing: y'' + 4y = sin(t)
         let eq = Expr::equation(y(2) + Expr::int(4) * y(0), Expr::fun(Func::Sin, t()));
-        let r = dsolve(&[eq.clone()], &[]).unwrap();
+        let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
         check(&eq, &r[0].values[0]);
         // resonance: y'' + y = cos(t)
         let eq = Expr::equation(y(2) + y(0), Expr::fun(Func::Cos, t()));
-        let r = dsolve(&[eq.clone()], &[Expr::equation(at(0, 0), Expr::zero()), Expr::equation(at(0, 1), Expr::zero())]).unwrap();
+        let r = dsolve(std::slice::from_ref(&eq), &[Expr::equation(at(0, 0), Expr::zero()), Expr::equation(at(0, 1), Expr::zero())]).unwrap();
         assert_eq!(r[0].values[0].to_string(), "t*sin(t)/2");
         // repeated root and polynomial forcing: y'' - 2y' + y = t
         let eq = Expr::equation(y(2) - Expr::int(2) * y(1) + y(0), t());
-        let r = dsolve(&[eq.clone()], &[]).unwrap();
+        let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
         check(&eq, &r[0].values[0]);
         // damped: y'' + 2y' + 5y = 0
         let eq = Expr::equation(y(2) + Expr::int(2) * y(1) + Expr::int(5) * y(0), Expr::zero());
@@ -470,7 +472,7 @@ mod tests {
     fn first_order_and_separable() {
         // y' + 2t y = t
         let eq = Expr::equation(y(1) + Expr::int(2) * t() * y(0), t());
-        let r = dsolve(&[eq.clone()], &[]).unwrap();
+        let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
         check(&eq, &r[0].values[0]);
         // y' = y^2, y(0) = 1  →  1/(1 - t)
         let eq = Expr::equation(y(1), y(0).powi(2));
@@ -478,7 +480,7 @@ mod tests {
         assert_eq!(s, "-1/(t - 1)");
         // y' = t*y
         let eq = Expr::equation(y(1), t() * y(0));
-        let r = dsolve(&[eq.clone()], &[]).unwrap();
+        let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
         check(&eq, &r[0].values[0]);
     }
 

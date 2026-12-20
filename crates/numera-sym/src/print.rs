@@ -72,6 +72,11 @@ pub fn display_terms(e: &Expr) -> Vec<Expr> {
                     return db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal);
                 }
             }
+            // y''(t) + 3*y'(t) + 2*y(t): higher derivatives first
+            let (oa, ob) = (ufun_order(a), ufun_order(b));
+            if oa != ob {
+                return ob.cmp(&oa);
+            }
             // exp(-t)/2 - exp(-2*t) + exp(-3*t)/2: larger exponential rates first
             if let (Some(ra), Some(rb)) = (exp_rate(a), exp_rate(b)) {
                 if ra != rb {
@@ -81,14 +86,26 @@ pub fn display_terms(e: &Expr) -> Vec<Expr> {
             a.cmp(b)
         })
     });
-    // `1 - x` reads better than `-x + 1`
+    // `1 - x` reads better than `-x + 1`, and `a - b` better than `-b + a`
     if t.first().is_some_and(|f| f.is_negative_term()) && t.len() == 2 {
-        if let Some(i) = t.iter().position(|x| !x.is_negative_term() && x.is_constant()) {
+        if let Some(i) = t.iter().position(|x| !x.is_negative_term()) {
             let p = t.remove(i);
             t.insert(0, p);
         }
     }
     t
+}
+
+/// The highest derivative order of an undefined function in a term (-1 if none).
+fn ufun_order(term: &Expr) -> i64 {
+    term.factors()
+        .iter()
+        .map(|f| match f.base_exp().0.node() {
+            Node::Ufun(_, _, k) => *k as i64,
+            _ => -1,
+        })
+        .max()
+        .unwrap_or(-1)
 }
 
 /// The numeric rate `k` of an `exp(k*u)` factor in a term.

@@ -244,9 +244,9 @@ fn control_bridge() {
 #[test]
 fn friendly_errors() {
     let mut it = with_syms();
-    let e = it.eval("x < 2").unwrap_err();
+    let e = it.eval("x | y").unwrap_err();
     assert!(e.hint.is_some());
-    let e = it.eval("taylor(sin(x)/x, x)").unwrap_err();
+    let e = it.eval("taylor(1/x, x)").unwrap_err();
     assert!(e.message.contains("singular"));
     let e = it.eval("diff(x^2, 2*x)").unwrap_err();
     assert!(e.hint.unwrap().contains("syms"));
@@ -261,4 +261,112 @@ fn example_notebook_runs() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(report.failed, None, "{}", report.markdown);
     assert!(report.markdown.contains("kk = 4"));
+}
+
+// ------------------------------------------------------------------ phase 4, part 2
+
+#[test]
+fn limits() {
+    let mut it = with_syms();
+    let cases = [
+        ("limit(sin(x)/x, x, 0)", "1"),
+        ("limit((1 - cos(x))/x^2, x, 0)", "1/2"),
+        ("limit((1 + 1/x)^x, x, Inf)", "exp(1)"),
+        ("limit((1 + a/x)^x, x, Inf)", "exp(a)"),
+        ("limit(x*exp(-x), x, Inf)", "0"),
+        ("limit(x*log(x), x, 0, 'right')", "0"),
+        ("limit(sqrt(x^2 + x) - x, x, Inf)", "1/2"),
+        ("limit(1/x, x, 0, 'right')", "Inf"),
+        ("limit(1/x, x, 0, 'left')", "-Inf"),
+        ("limit(1/x, x, 0)", "NaN"),
+        ("limit(abs(x)/x, x, 0, 'left')", "-1"),
+        ("limit(sin(1/x), x, 0)", "NaN"),
+        ("limit(atan(x), x, -Inf)", "-pi/2"),
+        ("limit((x^2 - 4)/(x - 2), x, 2)", "4"),
+        ("limit((x^2 - 4)/(x - 2), 2)", "4"),
+        ("limit(x^2 + 3)", "3"),
+        ("limit(sin(x)/x, x, Inf)", "0"),
+        ("limit((exp(x) - 1 - x)/x^2, x, 0)", "1/2"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(ans(&mut it, src), want, "{src}");
+    }
+    // taylor now handles removable singularities
+    assert_eq!(ans(&mut it, "taylor(sin(x)/x, x, 'Order', 5)"), "x^4/120 - x^2/6 + 1");
+}
+
+#[test]
+fn transforms() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms t s n z w");
+    let cases = [
+        ("laplace(t^2*exp(-t))", "2/(s + 1)^3"),
+        ("laplace(sin(w*t))", "w/(w^2 + s^2)"),
+        ("laplace(heaviside(t - 2))", "exp(-2*s)/s"),
+        ("laplace(sin(t)^2)", "1/(2*s) - s/(2*(s^2 + 4))"),
+        ("ilaplace(1/(s*(s + 1)))", "1 - exp(-t)"),
+        ("ilaplace(1/(s^2 + 2*s + 5))", "exp(-t)*sin(2*t)/2"),
+        ("ilaplace(exp(-3*s)/(s + 1))", "exp(3 - t)*heaviside(t - 3)"),
+        ("ilaplace(tf(1, [1 3 2]))", "exp(-t) - exp(-2*t)"),
+        ("ztrans(n)", "z/(z - 1)^2"),
+        ("ztrans(2^n)", "z/(z - 2)"),
+        ("iztrans(z/(z - 1/2))", "(1/2)^n"),
+        ("iztrans(z/((z - 1)*(z - 2)))", "2^n - 1"),
+        ("partfrac((s + 3)/(s^2 + 3*s + 2), s)", "2/(s + 1) - 1/(s + 2)"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(ans(&mut it, src), want, "{src}");
+    }
+    // round trip and the tf bridge: the step response of 1/(s^2 + 3s + 2)
+    assert_eq!(ans(&mut it, "simplify(ilaplace(laplace(t*exp(-2*t))))"), "t*exp(-2*t)");
+    assert_eq!(ans(&mut it, "G = tf(1, [1 3 2]); y = ilaplace(sym(G)/s); subs(y, t, 0)"), "0");
+    assert_eq!(ans(&mut it, "limit(y, t, Inf)"), "1/2");
+    // laplace result → transfer function
+    let g1 = shown(&mut it, "G1 = tf(laplace(exp(-t)))");
+    let g2 = shown(&mut Interpreter::new(), "G1 = tf(1, [1 1])");
+    assert_eq!(g1, g2);
+}
+
+#[test]
+fn differential_equations() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms y(t)");
+    assert_eq!(shown(&mut it, "y"), "y(t) = y(t)\n");
+    assert_eq!(ans(&mut it, "dsolve(diff(y, t, 2) + 3*diff(y, t) + 2*y == 0)"), "C1*exp(-t) + C2*exp(-2*t)");
+    shown(&mut it, "Dy = diff(y, t);");
+    assert_eq!(ans(&mut it, "dsolve(diff(y, t, 2) + 3*diff(y, t) + 2*y == 0, y(0) == 1, Dy(0) == 0)"), "2*exp(-t) - exp(-2*t)");
+    assert_eq!(ans(&mut it, "dsolve(diff(y, t) + y == 1, y(0) == 0)"), "1 - exp(-t)");
+    assert_eq!(ans(&mut it, "dsolve(diff(y, t, 2) + y == cos(t), y(0) == 0, Dy(0) == 0)"), "t*sin(t)/2");
+    assert_eq!(ans(&mut it, "dsolve(diff(y, t) == y^2, y(0) == 1)"), "-1/(t - 1)");
+    assert_eq!(ans(&mut it, "dsolve(diff(y, t) == -2*t*y, y(0) == 1)"), "exp(-t^2)");
+    // a system: x' = y, y' = -x
+    shown(&mut it, "syms u(t) v(t)");
+    assert_eq!(shown(&mut it, "[U, V] = dsolve(diff(u, t) == v, diff(v, t) == -u, u(0) == 1, v(0) == 0)"), "U = cos(t)\nV = -sin(t)\n");
+    // a symbolic function by assignment
+    shown(&mut it, "syms x");
+    assert_eq!(shown(&mut it, "f(x) = x^2 + 1"), "f(x) = x^2 + 1\n");
+    assert_eq!(ans(&mut it, "f(3)"), "10");
+    assert_eq!(shown(&mut it, "df = diff(f)"), "df(x) = 2*x\n");
+    assert_eq!(ans(&mut it, "df(1)"), "2");
+}
+
+#[test]
+fn assumptions_in_simplify_and_solve() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms x");
+    assert_eq!(ans(&mut it, "simplify(sqrt(x^2))"), "sqrt(x^2)");
+    shown(&mut it, "assume(x, 'real')");
+    assert_eq!(ans(&mut it, "simplify(sqrt(x^2))"), "abs(x)");
+    shown(&mut it, "assume(x > 0)");
+    assert_eq!(ans(&mut it, "simplify(sqrt(x^2))"), "x");
+    assert_eq!(ans(&mut it, "simplify(abs(x) + log(x^2))"), "x + 2*log(x)");
+    assert_eq!(ans(&mut it, "solve(x^2 == 9, x)"), "3");
+    assert_eq!(ans(&mut it, "isAlways(x + 1 > 0)"), "1");
+    shown(&mut it, "syms y positive");
+    assert_eq!(ans(&mut it, "simplify(log(x*y))"), "log(x) + log(y)");
+    assert!(shown(&mut it, "assumptions()").contains("0 < y"));
+    // syms x clears the assumptions on x
+    shown(&mut it, "syms x");
+    assert_eq!(ans(&mut it, "simplify(sqrt(x^2))"), "sqrt(x^2)");
+    assert!(shown(&mut it, "solve(x^2 == 9, x)").contains("-3"));
 }
