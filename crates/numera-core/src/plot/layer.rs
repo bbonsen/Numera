@@ -45,10 +45,14 @@ pub struct Pie {
     pub labels: Vec<String>,
 }
 
-/// Box-and-whisker summaries of several groups, at x = 1, 2, …
+/// Box-and-whisker summaries (or violins) of several groups, at x = 1, 2, …
 #[derive(Clone, Debug, PartialEq)]
 pub struct Boxes {
     pub groups: Vec<Vec<f64>>,
+    /// Draw a density outline with the quartiles inside instead of a box.
+    pub violin: bool,
+    /// Kernel bandwidth for violins; None for Silverman's rule.
+    pub bandwidth: Option<f64>,
 }
 
 /// Arrows (u, v) at points (x, y).

@@ -323,3 +323,33 @@ fn a_million_points_draw_small_and_fast() {
     assert!(zoomed.len() < 400_000, "zoomed SVG is {} bytes", zoomed.len());
     assert!(t.elapsed().as_secs_f64() < 20.0, "took {:?}", t.elapsed());
 }
+
+#[test]
+fn violins_and_colormaps() {
+    let mut it = Interpreter::new();
+    let (_, err) = it.run("violin([randn(200, 1), 1 + 2*randn(200, 1)], \"labels\", \"a, b\")");
+    assert!(err.is_none(), "{err:?}");
+    let svg = it.figures.last().unwrap().to_svg();
+    assert_eq!(svg.matches("class=\"violin\"").count(), 2);
+    assert_eq!(svg.matches("class=\"median\"").count(), 2);
+    assert!(svg.contains(">a<") && svg.contains(">b<"));
+    // grouped, from a table, one-point and constant groups do not break
+    let (_, err) = it.run("T = table(\"v\", [1 2 3 4 5 6]', \"g\", [\"x\" \"x\" \"y\" \"y\" \"z\" \"z\"]'); violin(T, \"v\", \"g\", \"bandwidth\", 0.5); violin([3 3 3]'); violin(5)");
+    assert!(err.is_none(), "{err:?}");
+    assert!(it.run("violin([1 2 3]', \"bandwidth\", -1)").1.unwrap().message.contains("positive"));
+
+    let (_, err) = it.run("[X, Y] = meshgrid(-2:0.5:2); contourf(X, Y, X.*Y, \"colormap\", \"RdBu\")");
+    assert!(err.is_none(), "{err:?}");
+    let f = it.figures.last().unwrap().clone();
+    assert_eq!(f.colormap.name(), "RdBu");
+    let svg = f.to_svg();
+    let plain = numera_core::plot::Figure { colormap: Default::default(), ..f }.to_svg();
+    assert_ne!(svg, plain);
+    let (out, err) = it.run("surf(X, Y, X.*Y); colormap(\"hot\"); disp(colormap())");
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(out, "hot\n");
+    let svg = it.figures.last().unwrap().to_svg();
+    assert!(svg.contains("stop-color=\"#ffffff\""), "hot colorbar ends in white");
+    let e = it.run("colormap(\"rainbowish\")").1.unwrap();
+    assert!(e.hint.unwrap().contains("cividis"));
+}

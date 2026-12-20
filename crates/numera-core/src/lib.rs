@@ -17,6 +17,7 @@ pub mod control;
 pub mod data;
 pub mod strings;
 pub mod time;
+pub mod tz;
 pub mod error;
 pub mod interp;
 pub mod lexer;

@@ -2,8 +2,11 @@
 //!
 //! Both are a [`Matrix`] of seconds in a [`TimeArray`]: a datetime counts from
 //! 1970-01-01 00:00:00, a duration is a length of time. NaN is "not a time" (NaT).
-//! Datetimes carry no time zone: text with `Z` or an offset such as `+02:00` is converted
-//! to UTC, everything else is taken as written. Arithmetic follows MATLAB:
+//! A datetime without a time zone is a clock time as written (text with `Z` or an offset
+//! such as `+02:00` is converted to UTC). With a zone (`datetime(…, "TimeZone",
+//! "Europe/Amsterdam")`, `t.TimeZone = …`, see [`crate::tz`]) the seconds are the UTC
+//! instant and the zone gives the clock time shown, the parts and `dateshift`; arithmetic
+//! and comparisons then work on instants, and zoned and unzoned datetimes do not mix. Arithmetic follows MATLAB:
 //! datetime − datetime is a duration, datetime ± duration a datetime, and a plain
 //! number added to either counts as days.
 
@@ -12,6 +15,7 @@ use crate::error::{Error, Result};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
 use crate::value::Value;
+use crate::tz::Zone;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +38,35 @@ impl TimeKind {
 pub struct TimeArray {
     pub kind: TimeKind,
     pub secs: Matrix,
+    /// The time zone of datetimes that have one; `secs` are then UTC instants.
+    pub zone: Option<Rc<Zone>>,
+}
+
+impl TimeArray {
+    pub fn new(kind: TimeKind, secs: Matrix) -> TimeArray {
+        TimeArray { kind, secs, zone: None }
+    }
+
+    /// The same kind and zone with other seconds.
+    pub fn with_secs(&self, secs: Matrix) -> Value {
+        Value::Time(Rc::new(TimeArray { kind: self.kind, secs, zone: self.zone.clone() }))
+    }
+
+    /// Clock times: the seconds shifted by the zone's offset (unchanged without a zone).
+    pub fn local(&self) -> Matrix {
+        match &self.zone {
+            Some(z) => self.secs.map(|t| z.to_local(t)),
+            None => self.secs.clone(),
+        }
+    }
+
+    /// Seconds for a clock time in this array's zone.
+    fn utc_of_local(&self, local: f64) -> f64 {
+        match &self.zone {
+            Some(z) => z.to_utc(local),
+            None => local,
+        }
+    }
 }
 
 pub const DAY: f64 = 86_400.0;
@@ -41,7 +74,12 @@ pub const DAY: f64 = 86_400.0;
 pub const YEAR: f64 = 365.2425 * DAY;
 
 pub fn value(kind: TimeKind, secs: Matrix) -> Value {
-    Value::Time(Rc::new(TimeArray { kind, secs }))
+    Value::Time(Rc::new(TimeArray::new(kind, secs)))
+}
+
+/// Datetimes, with a zone or without.
+pub fn zoned(secs: Matrix, zone: Option<Rc<Zone>>) -> Value {
+    Value::Time(Rc::new(TimeArray { kind: TimeKind::Datetime, secs, zone }))
 }
 
 pub fn datetime(secs: Matrix) -> Value {
@@ -128,20 +166,34 @@ const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 /// A datetime from text: ISO 8601 (`2024-03-01`, `2024-03-01 14:30`, `2024-03-01T14:30:05.25Z`,
 /// with `/` or `.` between date parts too), or MATLAB's `01-Mar-2024 14:30:00`.
 pub fn parse_datetime(s: &str) -> Option<f64> {
+    parse_datetime_full(s).map(|p| p.0)
+}
+
+/// A datetime from text in a zone: text without an offset is a clock time there.
+pub fn parse_datetime_in(s: &str, zone: Option<&Zone>) -> Option<f64> {
+    let (t, had_offset) = parse_datetime_full(s)?;
+    Some(match zone {
+        Some(z) if !had_offset => z.to_utc(t),
+        _ => t,
+    })
+}
+
+/// The seconds of a datetime in text, and whether the text gave a UTC offset or `Z`.
+fn parse_datetime_full(s: &str) -> Option<(f64, bool)> {
     let s = s.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("NaT") {
-        return if s.is_empty() { None } else { Some(f64::NAN) };
+        return if s.is_empty() { None } else { Some((f64::NAN, false)) };
     }
     let (date, time) = match s.find(['T', ' ']) {
         Some(i) if i >= 8 => (&s[..i], s[i + 1..].trim()),
         _ => (s, ""),
     };
     let (y, mo, d) = parse_date(date)?;
-    let (h, mi, sec, off) = if time.is_empty() { (0.0, 0.0, 0.0, 0.0) } else { parse_clock(time)? };
+    let (h, mi, sec, off) = if time.is_empty() { (0.0, 0.0, 0.0, None) } else { parse_clock(time)? };
     if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
         return None;
     }
-    Some(from_parts(y as f64, mo as f64, d as f64, h, mi, sec) - off)
+    Some((from_parts(y as f64, mo as f64, d as f64, h, mi, sec) - off.unwrap_or(0.0), off.is_some()))
 }
 
 fn days_in_month(y: i64, m: i64) -> i64 {
@@ -166,10 +218,10 @@ fn parse_date(s: &str) -> Option<(i64, i64, i64)> {
     Some((num(parts[2])?, mo, num(parts[0])?))
 }
 
-/// `HH:mm[:ss[.fff]]` with an optional `Z` or `±hh[:mm]` offset: (h, m, s, offset seconds).
-fn parse_clock(s: &str) -> Option<(f64, f64, f64, f64)> {
+/// `HH:mm[:ss[.fff]]` with an optional `Z` or `±hh[:mm]` offset: (h, m, s, offset seconds if given).
+fn parse_clock(s: &str) -> Option<(f64, f64, f64, Option<f64>)> {
     let (clock, off) = if let Some(c) = s.strip_suffix(['Z', 'z']) {
-        (c, 0.0)
+        (c, Some(0.0))
     } else if let Some(i) = s.rfind(['+', '-']).filter(|&i| i >= 4) {
         let (c, o) = (&s[..i], &s[i..]);
         let sign = if o.starts_with('-') { -1.0 } else { 1.0 };
@@ -179,9 +231,9 @@ fn parse_clock(s: &str) -> Option<(f64, f64, f64, f64)> {
         }
         let hh: f64 = o[..2].parse().ok()?;
         let mm: f64 = if o.len() == 4 { o[2..].parse().ok()? } else { 0.0 };
-        (c, sign * (hh * 3600.0 + mm * 60.0))
+        (c, Some(sign * (hh * 3600.0 + mm * 60.0)))
     } else {
-        (s, 0.0)
+        (s, None)
     };
     let f: Vec<&str> = clock.trim().split(':').collect();
     if f.len() < 2 || f.len() > 3 || f.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit() || b == b'.')) {
@@ -270,9 +322,22 @@ pub fn parse_duration(s: &str) -> Option<f64> {
 // ---------------------------------------------------------------- formatting
 
 /// Text of a datetime in a MATLAB-style format: `yyyy`, `yy`, `MMMM`, `MMM`, `MM`, `dd`,
-/// `eee` (weekday), `HH`, `mm`, `ss`, `S…` (fraction of a second); other characters
-/// appear as written.
+/// `eee` (weekday), `HH`, `mm`, `ss`, `S…` (fraction of a second), and for zoned
+/// datetimes `z` (abbreviation such as CET) and `Z` or `xxx` (offset such as +01:00);
+/// other characters appear as written.
 pub fn format_datetime(t: f64, fmt: &str) -> String {
+    format_in(t, fmt, None)
+}
+
+/// Text of the instant `t` as a clock time in `zone` (or of a clock time without one).
+pub fn format_zoned(t: f64, fmt: &str, zone: Option<&Zone>) -> String {
+    match zone {
+        Some(z) => format_in(z.to_local(t), fmt, Some((z.abbr(t), z.offset(t)))),
+        None => format_in(t, fmt, None),
+    }
+}
+
+fn format_in(t: f64, fmt: &str, zinfo: Option<(String, f64)>) -> String {
     if t.is_nan() {
         return "NaT".into();
     }
@@ -308,6 +373,8 @@ pub fn format_datetime(t: f64, fmt: &str) -> String {
                 let frac = ((p.s - p.s.floor()) * 10f64.powi(n as i32)).round() as i64;
                 out.push_str(&format!("{frac:0n$}"));
             }
+            ('z', _) => out.push_str(zinfo.as_ref().map_or("", |z| z.0.as_str())),
+            ('Z' | 'x', _) => out.push_str(&zinfo.as_ref().map_or(String::new(), |z| Zone::offset_text(z.1))),
             (c, n) => (0..n).for_each(|_| out.push(c)),
         }
         j += run;
@@ -363,8 +430,12 @@ pub fn format_duration(d: f64, frac: bool) -> String {
 pub fn texts(a: &TimeArray) -> Vec<String> {
     match a.kind {
         TimeKind::Datetime => {
-            let fmt = default_format(&a.secs.data);
-            a.secs.data.iter().map(|&t| format_datetime(t, fmt)).collect()
+            let local = a.local();
+            let fmt = default_format(&local.data);
+            match &a.zone {
+                Some(z) => a.secs.data.iter().map(|&t| if t.is_nan() { "NaT".into() } else { format_zoned(t, &format!("{fmt} z"), Some(z)) }).collect(),
+                None => local.data.iter().map(|&t| format_datetime(t, fmt)).collect(),
+            }
         }
         TimeKind::Duration => {
             let frac = a.secs.data.iter().any(|d| d.is_finite() && (d * 1000.0).round() % 1000.0 != 0.0);
@@ -381,7 +452,8 @@ pub fn display(a: &TimeArray, name: &str) -> String {
     if a.secs.is_empty() {
         return format!("{name} = {}×{} empty {}\n", a.secs.rows, a.secs.cols, a.kind.name());
     }
-    format!("{name} = {}×{} {} array\n\n{}\n", a.secs.rows, a.secs.cols, a.kind.name(), grid(a, &t, "    "))
+    let zone = a.zone.as_ref().map_or(String::new(), |z| format!(" ({})", z.name));
+    format!("{name} = {}×{} {} array{zone}\n\n{}\n", a.secs.rows, a.secs.cols, a.kind.name(), grid(a, &t, "    "))
 }
 
 /// The values one row per line, columns aligned.
@@ -401,15 +473,39 @@ fn kind_of(v: &Value) -> Option<TimeKind> {
     if let Value::Time(t) = v { Some(t.kind) } else { None }
 }
 
+/// The zone of a datetime value: `Some(None)` for an unzoned datetime, None for anything else.
+fn zone_of(v: &Value) -> Option<Option<Rc<Zone>>> {
+    match v {
+        Value::Time(t) if t.kind == TimeKind::Datetime => Some(t.zone.clone()),
+        _ => None,
+    }
+}
+
+fn zone_mismatch() -> Error {
+    Error::msg("Cannot combine datetimes with and without a time zone")
+        .hint("give both a zone, e.g. t.TimeZone = \"UTC\", or remove it with t.TimeZone = \"\"")
+}
+
+/// The zone shared by the datetimes among `vals` (first one wins; zoned values in another
+/// zone are the same instants). An error if zoned and unzoned datetimes meet.
+fn common_zone<'a>(vals: impl Iterator<Item = &'a Value>) -> Result<Option<Rc<Zone>>> {
+    let zones: Vec<Option<Rc<Zone>>> = vals.filter_map(zone_of).collect();
+    if zones.iter().any(Option::is_some) && zones.iter().any(Option::is_none) {
+        return Err(zone_mismatch());
+    }
+    Ok(zones.into_iter().flatten().next())
+}
+
 /// Seconds of a value that takes part in time arithmetic: a time array as it is, a
-/// number as days, text as a datetime (`t > "2024-01-01"`) or a duration.
-fn operand(v: &Value, want: TimeKind) -> Result<Matrix> {
+/// number as days, text as a datetime (`t > "2024-01-01"`, a clock time in `zone`) or a
+/// duration.
+fn operand(v: &Value, want: TimeKind, zone: Option<&Zone>) -> Result<Matrix> {
     match v {
         Value::Time(t) => Ok(t.secs.clone()),
         Value::Str(_) | Value::Strs(_) => {
             let (r, c, d) = crate::strings::elems(v).expect("text");
             let parse = |s: &String| match want {
-                TimeKind::Datetime => parse_datetime(s),
+                TimeKind::Datetime => parse_datetime_in(s, zone),
                 TimeKind::Duration => parse_duration(s),
             };
             let secs = d.iter().map(|s| parse(s).ok_or_else(|| Error::msg(format!("\"{s}\" is not a {}", want.name())).hint("write dates as 2024-03-01 or 2024-03-01 14:30, durations as 01:30:00"))).collect::<Result<Vec<_>>>()?;
@@ -428,6 +524,8 @@ pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
     }
     use TimeKind::*;
     Some((|| {
+        let zone = common_zone([a, b].into_iter())?;
+        let z = zone.as_deref();
         let zip = |x: &Matrix, y: &Matrix, name: &str, f: fn(f64, f64) -> f64| x.zip(y, name, f);
         match op {
             BinOp::Add => {
@@ -435,8 +533,9 @@ pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
                 if ka == Some(Datetime) && kb == Some(Datetime) {
                     return Err(Error::msg("Cannot add two datetimes").hint("subtract them for the time between (a duration), or add a duration such as hours(2)"));
                 }
-                let (x, y) = (operand(a, Duration)?, operand(b, Duration)?);
-                Ok(value(kind, zip(&x, &y, "+", |p, q| p + q)?))
+                let (x, y) = (operand(a, Duration, z)?, operand(b, Duration, z)?);
+                let m = zip(&x, &y, "+", |p, q| p + q)?;
+                Ok(if kind == Datetime { zoned(m, zone) } else { value(kind, m) })
             }
             BinOp::Sub => {
                 let kind = match (ka, kb) {
@@ -447,8 +546,9 @@ pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
                     _ => Duration,
                 };
                 let want = |k: Option<TimeKind>, other: Option<TimeKind>| if k.is_none() && other == Some(Datetime) && kind == Duration { Datetime } else { Duration };
-                let (x, y) = (operand(a, want(ka, kb))?, operand(b, want(kb, ka))?);
-                Ok(value(kind, zip(&x, &y, "-", |p, q| p - q)?))
+                let (x, y) = (operand(a, want(ka, kb), z)?, operand(b, want(kb, ka), z)?);
+                let m = zip(&x, &y, "-", |p, q| p - q)?;
+                Ok(if kind == Datetime { zoned(m, zone) } else { value(kind, m) })
             }
             BinOp::MatMul | BinOp::ElMul => {
                 if ka == Some(Datetime) || kb == Some(Datetime) || (ka.is_some() && kb.is_some()) {
@@ -468,7 +568,7 @@ pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
                 if ka.is_some() && kb.is_some() && ka != kb {
                     return Err(Error::msg("Cannot compare a datetime with a duration"));
                 }
-                let (x, y) = (cmp_operand(a, kind)?, cmp_operand(b, kind)?);
+                let (x, y) = (cmp_operand(a, kind, z)?, cmp_operand(b, kind, z)?);
                 let f: fn(f64, f64) -> f64 = match op {
                     BinOp::Eq => |p, q| (p == q) as u8 as f64,
                     BinOp::Ne => |p, q| (p != q) as u8 as f64,
@@ -493,12 +593,12 @@ fn time_or_num(v: &Value) -> Result<Matrix> {
 
 /// For comparisons, text is parsed as the other side's kind; a number is compared with a
 /// duration as days, and not at all with a datetime.
-fn cmp_operand(v: &Value, kind: TimeKind) -> Result<Matrix> {
+fn cmp_operand(v: &Value, kind: TimeKind, zone: Option<&Zone>) -> Result<Matrix> {
     match (v, kind) {
         (Value::Time(t), _) => Ok(t.secs.clone()),
-        (Value::Str(_) | Value::Strs(_), k) => operand(v, k),
+        (Value::Str(_) | Value::Strs(_), k) => operand(v, k, zone),
         (_, TimeKind::Datetime) => Err(Error::msg("Cannot compare a datetime with a number").hint("compare with a datetime or a date in text, e.g. t > \"2024-01-01\"")),
-        (v, TimeKind::Duration) => operand(v, TimeKind::Duration),
+        (v, TimeKind::Duration) => operand(v, TimeKind::Duration, None),
     }
 }
 
@@ -508,6 +608,7 @@ fn cmp_operand(v: &Value, kind: TimeKind) -> Result<Matrix> {
 pub(crate) fn concat(vals: &[Vec<Value>]) -> Option<Result<Value>> {
     let kind = vals.iter().flatten().find_map(kind_of)?;
     Some((|| {
+        let zone = common_zone(vals.iter().flatten())?;
         let mut rows = Vec::new();
         for row in vals {
             let mut mats = Vec::new();
@@ -516,7 +617,7 @@ pub(crate) fn concat(vals: &[Vec<Value>]) -> Option<Result<Value>> {
                     Value::Time(t) if t.kind == kind => mats.push(t.secs.clone()),
                     Value::Time(t) => return Err(Error::msg(format!("Cannot put a {} and a {} in one array", kind.name(), t.kind.name()))),
                     Value::Num(m) if m.is_empty() => {}
-                    Value::Str(_) | Value::Strs(_) => mats.push(operand(v, kind)?),
+                    Value::Str(_) | Value::Strs(_) => mats.push(operand(v, kind, zone.as_deref())?),
                     other => {
                         return Err(Error::msg(format!("Cannot put a {} and a {} in one array", kind.name(), other.type_name()))
                             .hint(if kind == TimeKind::Duration { "turn numbers into durations with hours(x), minutes(x), …" } else { "turn numbers into datetimes with datetime(y, m, d)" }))
@@ -527,7 +628,8 @@ pub(crate) fn concat(vals: &[Vec<Value>]) -> Option<Result<Value>> {
                 rows.push(crate::interp::hcat(&mats)?);
             }
         }
-        Ok(value(kind, if rows.len() == 1 { rows.pop().expect("one") } else { crate::interp::vcat(&rows)? }))
+        let m = if rows.len() == 1 { rows.pop().expect("one") } else { crate::interp::vcat(&rows)? };
+        Ok(if kind == TimeKind::Datetime { zoned(m, zone) } else { value(kind, m) })
     })())
 }
 
@@ -535,17 +637,29 @@ impl Interpreter {
     /// `t(idx)`: index the seconds like a matrix.
     pub(crate) fn index_time(&mut self, a: &TimeArray, args: &[crate::ast::Expr]) -> Result<Value> {
         let picked = self.index_value(&Value::Num(a.secs.clone()), args)?.to_matrix()?;
-        Ok(value(a.kind, picked))
+        Ok(a.with_secs(picked))
     }
 
     /// `t(idx) = v` on a time array (or a new variable from a time value).
     pub(crate) fn assign_time(&mut self, cur: Option<&TimeArray>, args: &[crate::ast::Expr], rhs: &Value) -> Result<Value> {
         let kind = cur.map(|c| c.kind).or(kind_of(rhs)).expect("a time side");
+        let zone = match cur {
+            Some(c) if c.kind == TimeKind::Datetime => {
+                if let Some(rz) = zone_of(rhs) {
+                    if rz.is_some() != c.zone.is_some() {
+                        return Err(zone_mismatch());
+                    }
+                }
+                c.zone.clone()
+            }
+            Some(_) => None,
+            None => zone_of(rhs).flatten(),
+        };
         let rhs_secs = match rhs {
             Value::Time(t) if t.kind == kind => t.secs.clone(),
             Value::Time(t) => return Err(Error::msg(format!("Cannot store a {} in a {} array", t.kind.name(), kind.name()))),
             Value::Num(m) if m.is_empty() => m.clone(),
-            v => operand(v, kind)?,
+            v => operand(v, kind, zone.as_deref())?,
         };
         let old = cur.map_or_else(|| Matrix::new(0, 0, vec![]), |c| c.secs.clone());
         let n = rhs_secs.numel();
@@ -562,7 +676,7 @@ impl Interpreter {
                 }
             }
         }
-        Ok(value(kind, m))
+        Ok(if kind == TimeKind::Datetime { zoned(m, zone) } else { value(kind, m) })
     }
 }
 
@@ -589,10 +703,11 @@ pub(crate) fn overload(it: &mut Interpreter, name: &str, a: &[Value], nargout: u
     let numeric = |a: &[Value]| -> Vec<Value> {
         a.iter().map(|v| if let Value::Time(t) = v { Value::Num(t.secs.clone()) } else { v.clone() }).collect()
     };
-    let wrap_first = |out: Result<Vec<Value>>, k: TimeKind| -> Result<Vec<Value>> {
+    let wrap_first = |out: Result<Vec<Value>>, k: TimeKind, zone: Option<Rc<Zone>>| -> Result<Vec<Value>> {
         let mut out = out?;
         if let Some(first) = out.first_mut() {
-            *first = value(k, first.to_matrix()?);
+            let m = first.to_matrix()?;
+            *first = if k == TimeKind::Datetime { zoned(m, zone) } else { value(k, m) };
         }
         Ok(out)
     };
@@ -600,16 +715,20 @@ pub(crate) fn overload(it: &mut Interpreter, name: &str, a: &[Value], nargout: u
         if a.iter().any(|v| matches!(v, Value::Time(t) if t.kind != kind)) {
             return Some(Err(Error::msg(format!("{name}: cannot mix datetimes and durations"))));
         }
-        return Some(wrap_first(it.call_named(name, numeric(a), nargout), kind));
+        let zone = match common_zone(a.iter()) {
+            Ok(z) => z,
+            Err(e) => return Some(Err(e)),
+        };
+        return Some(wrap_first(it.call_named(name, numeric(a), nargout), kind, zone));
     }
     if name == "diff" {
-        return Some(wrap_first(it.call_named(name, numeric(a), nargout), TimeKind::Duration));
+        return Some(wrap_first(it.call_named(name, numeric(a), nargout), TimeKind::Duration, None));
     }
     if DURATION_ONLY.contains(&name) {
         if kind == TimeKind::Datetime {
             return Some(Err(Error::msg(format!("{name} is not defined for datetimes")).hint("subtract a start time first: t - t(1) is a duration")));
         }
-        return Some(wrap_first(it.call_named(name, numeric(a), nargout), TimeKind::Duration));
+        return Some(wrap_first(it.call_named(name, numeric(a), nargout), TimeKind::Duration, None));
     }
     if matches!(name, "isnan" | "isnat" | "isfinite") {
         let Value::Time(t) = &a[0] else { return None };
@@ -662,21 +781,27 @@ fn datetime_builtin(a: &[Value]) -> Result<Vec<Value>> {
             let (r, c, texts) = crate::strings::elems(first.expect("arg")).expect("text");
             let opts = options(a, 1)?;
             let fmt = opts.iter().find(|(k, _)| k == "inputformat").map(|(_, v)| v.as_str().map(str::to_string)).transpose()?;
-            if let Some((k, _)) = opts.iter().find(|(k, _)| k != "inputformat") {
-                return Err(Error::msg(format!("unknown option \"{k}\"")).hint("the option for text is \"InputFormat\", e.g. \"dd/MM/yyyy HH:mm\""));
+            if let Some((k, _)) = opts.iter().find(|(k, _)| k != "inputformat" && k != "timezone") {
+                return Err(Error::msg(format!("unknown option \"{k}\"")).hint("the options for text are \"InputFormat\", e.g. \"dd/MM/yyyy HH:mm\", and \"TimeZone\""));
             }
-            let today = (now() / DAY).floor() * DAY;
+            let zone = zone_option(&opts)?;
+            let z = zone.as_deref();
+            // "today" and friends are clock times in the zone (UTC without one)
+            let today_local = |n: f64| match z {
+                Some(z) => z.to_utc(((z.to_local(now()) / DAY).floor() + n) * DAY),
+                None => ((now() / DAY).floor() + n) * DAY,
+            };
             let secs = texts
                 .iter()
                 .map(|s| {
                     let parsed = match (s.trim().to_lowercase().as_str(), &fmt) {
                         ("now", None) => Some(now()),
-                        ("today", None) => Some(today),
-                        ("tomorrow", None) => Some(today + DAY),
-                        ("yesterday", None) => Some(today - DAY),
+                        ("today", None) => Some(today_local(0.0)),
+                        ("tomorrow", None) => Some(today_local(1.0)),
+                        ("yesterday", None) => Some(today_local(-1.0)),
                         ("", _) => Some(f64::NAN),
-                        (_, Some(f)) => parse_with_format(s, f),
-                        (_, None) => parse_datetime(s),
+                        (_, Some(f)) => parse_with_format(s, f).map(|t| z.map_or(t, |z| z.to_utc(t))),
+                        (_, None) => parse_datetime_in(s, z),
                     };
                     parsed.ok_or_else(|| match &fmt {
                         Some(f) => Error::msg(format!("\"{s}\" does not match the format \"{f}\"")),
@@ -684,17 +809,26 @@ fn datetime_builtin(a: &[Value]) -> Result<Vec<Value>> {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            return Ok(vec![datetime(Matrix::new(r, c, secs))]);
+            return Ok(vec![zoned(Matrix::new(r, c, secs), zone)]);
         }
         Some(Value::Time(t)) if t.kind == TimeKind::Datetime => {
-            crate::arity::at_most("datetime of a datetime", 1, a.len())?;
-            return Ok(vec![Value::Time(t.clone())]);
+            // datetime(t, "TimeZone", z): the same instants shown in another zone
+            let opts = options(a, 1)?;
+            if let Some((k, _)) = opts.iter().find(|(k, _)| k != "timezone") {
+                return Err(Error::msg(format!("unknown option \"{k}\"")).hint("for a datetime, the option is \"TimeZone\""));
+            }
+            if opts.is_empty() {
+                return Ok(vec![Value::Time(t.clone())]);
+            }
+            return set_field(t, "TimeZone", &opts[0].1).map(|v| vec![v]);
         }
         _ => {}
     }
     // numbers: datetime(x, "ConvertFrom", "posixtime") or datetime(y, m, d[, h, mi, s])
     let nums: Vec<&Value> = a.iter().take_while(|v| !matches!(v, Value::Str(_))).collect();
-    let opts = options(a, nums.len())?;
+    let mut opts = options(a, nums.len())?;
+    let zone = zone_option(&opts)?;
+    opts.retain(|(k, _)| k != "timezone");
     if let Some((_, from)) = opts.iter().find(|(k, _)| k == "convertfrom") {
         crate::arity::at_most("datetime with \"ConvertFrom\"", 3, a.len())?;
         let x = nums.first().ok_or_else(|| Error::msg("missing the numbers to convert"))?.to_matrix()?;
@@ -705,10 +839,16 @@ fn datetime_builtin(a: &[Value]) -> Result<Vec<Value>> {
             "yyyymmdd" => x.map(|v| from_parts((v / 10_000.0).floor(), ((v / 100.0).floor()) % 100.0, v % 100.0, 0.0, 0.0, 0.0)),
             other => return Err(Error::msg(format!("cannot convert from \"{other}\"")).hint("use \"posixtime\", \"datenum\", \"excel\" or \"yyyymmdd\"")),
         };
-        return Ok(vec![datetime(secs)]);
+        // posixtime counts UTC seconds; the others are clock times
+        let posix = from.as_str()?.eq_ignore_ascii_case("posixtime");
+        let secs = match &zone {
+            Some(z) if !posix => secs.map(|t| z.to_utc(t)),
+            _ => secs,
+        };
+        return Ok(vec![zoned(secs, zone)]);
     }
     if let Some((k, _)) = opts.first() {
-        return Err(Error::msg(format!("unknown option \"{k}\"")).hint("with numbers, the option is \"ConvertFrom\""));
+        return Err(Error::msg(format!("unknown option \"{k}\"")).hint("with numbers, the options are \"ConvertFrom\" and \"TimeZone\""));
     }
     let ms: Vec<Matrix> = nums.iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
     let ms: Vec<Matrix> = match ms.len() {
@@ -719,8 +859,47 @@ fn datetime_builtin(a: &[Value]) -> Result<Vec<Value>> {
     };
     let (r, c) = broadcast(&ms)?;
     let g = |i: usize, k: usize| ms.get(i).map_or(0.0, |m| at(m, k));
-    let secs = (0..r * c).map(|k| from_parts(g(0, k), g(1, k), g(2, k), g(3, k), g(4, k), g(5, k))).collect();
-    Ok(vec![datetime(Matrix::new(r, c, secs))])
+    let secs = (0..r * c).map(|k| from_parts(g(0, k), g(1, k), g(2, k), g(3, k), g(4, k), g(5, k))).map(|t| zone.as_ref().map_or(t, |z| z.to_utc(t))).collect();
+    Ok(vec![zoned(Matrix::new(r, c, secs), zone)])
+}
+
+/// The zone of a `"TimeZone"` option: none for `""`.
+fn zone_option(opts: &[(String, Value)]) -> Result<Option<Rc<Zone>>> {
+    match opts.iter().find(|(k, _)| k == "timezone") {
+        Some((_, v)) => zone_value(v),
+        None => Ok(None),
+    }
+}
+
+fn zone_value(v: &Value) -> Result<Option<Rc<Zone>>> {
+    let name = v.as_str().map_err(|_| Error::msg("a time zone is text, such as \"Europe/Amsterdam\", \"UTC\" or \"+05:30\""))?;
+    if name.trim().is_empty() { Ok(None) } else { crate::tz::zone(name).map(Some) }
+}
+
+/// `t.TimeZone`, `t.Format`-free fields of a time array.
+pub(crate) fn get_field(t: &TimeArray, name: &str) -> Result<Value> {
+    match (t.kind, name.to_lowercase().as_str()) {
+        (TimeKind::Datetime, "timezone") => Ok(Value::Str(t.zone.as_ref().map_or(String::new(), |z| z.name.clone()))),
+        (TimeKind::Datetime, _) => Err(Error::msg(format!("a datetime has no field `{name}`")).hint("datetimes have .TimeZone; for parts use year(t), month(t), hour(t), …")),
+        (TimeKind::Duration, _) => Err(Error::msg(format!("a duration has no field `{name}`")).hint("convert with hours(d), minutes(d), seconds(d), …")),
+    }
+}
+
+/// `t.TimeZone = z`. From a zone to another the instants stay and the clock times change;
+/// giving an unzoned datetime a zone keeps its clock times (they become times in that zone);
+/// `""` removes the zone and keeps the clock times.
+pub(crate) fn set_field(t: &TimeArray, name: &str, v: &Value) -> Result<Value> {
+    if t.kind != TimeKind::Datetime || !name.eq_ignore_ascii_case("timezone") {
+        return Err(Error::msg(format!("cannot set `.{name}` on a {}", t.kind.name())).hint("only datetimes have a field to set: t.TimeZone = \"Europe/Amsterdam\""));
+    }
+    let new = zone_value(v)?;
+    let secs = match (&t.zone, &new) {
+        (Some(_), Some(_)) => t.secs.clone(),
+        (None, Some(z)) => t.secs.map(|s| z.to_utc(s)),
+        (Some(_), None) => t.local(),
+        (None, None) => t.secs.clone(),
+    };
+    Ok(zoned(secs, new))
 }
 
 fn duration_builtin(a: &[Value]) -> Result<Vec<Value>> {
@@ -755,7 +934,7 @@ fn duration_builtin(a: &[Value]) -> Result<Vec<Value>> {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "datetime",
-        "datetime(\"2024-03-01 14:30\") — a date and time; datetime(\"now\"), datetime(y, m, d[, h, mi, s]),\n  datetime(s, \"InputFormat\", \"dd/MM/yyyy\"), datetime(x, \"ConvertFrom\", \"posixtime\"|\"datenum\"|\"excel\").\n  t2 - t1 is a duration; t + hours(2), t + 1 (days); compare with t > \"2024-01-01\"",
+        "datetime(\"2024-03-01 14:30\") — a date and time; datetime(\"now\"), datetime(y, m, d[, h, mi, s]),\n  datetime(s, \"InputFormat\", \"dd/MM/yyyy\"), datetime(x, \"ConvertFrom\", \"posixtime\"|\"datenum\"|\"excel\").\n  Any of them with \"TimeZone\", \"Europe/Amsterdam\" (or \"UTC\", \"+05:30\", \"local\"); t.TimeZone = z converts.\n  t2 - t1 is a duration; t + hours(2), t + 1 (days); compare with t > \"2024-01-01\"",
         |_, a, _| datetime_builtin(&a),
     );
     it.register("duration", "duration(h, mi, s) — a length of time; duration(\"01:30:00\"); also hours(x), minutes(x), …", |_, a, _| duration_builtin(&a));
@@ -786,11 +965,35 @@ pub fn register(it: &mut Interpreter) {
     for (name, help, f) in part_fns {
         it.register(name, help, move |_, a, _| {
             let t = time_arg(&a, 0, TimeKind::Datetime, name)?;
-            Ok(vec![Value::Num(t.secs.map(|s| if s.is_nan() { f64::NAN } else { f(&parts(s), s) }))])
+            Ok(vec![Value::Num(t.local().map(|s| if s.is_nan() { f64::NAN } else { f(&parts(s), s) }))])
         });
     }
-    it.register("posixtime", "posixtime(t) — seconds since 1970-01-01 00:00:00", |_, a, _| {
+    it.register("posixtime", "posixtime(t) — seconds since 1970-01-01 00:00:00 UTC (clock time for datetimes without a zone)", |_, a, _| {
         Ok(vec![Value::Num(time_arg(&a, 0, TimeKind::Datetime, "posixtime")?.secs.clone())])
+    });
+    it.register(
+        "tzoffset",
+        "[off, dst] = tzoffset(t) — the UTC offset of each zoned datetime as a duration, and the daylight saving part\n  (one hour, or zero); NaN for datetimes without a zone",
+        |_, a, nargout| {
+            let t = time_arg(&a, 0, TimeKind::Datetime, "tzoffset")?;
+            let (off, dst) = match &t.zone {
+                Some(z) => (t.secs.map(|s| if s.is_nan() { f64::NAN } else { z.offset(s) }), t.secs.map(|s| if s.is_nan() { f64::NAN } else if z.is_dst(s) { z.dst_part(s) } else { 0.0 })),
+                None => (t.secs.map(|_| f64::NAN), t.secs.map(|_| f64::NAN)),
+            };
+            let mut out = vec![duration(off)];
+            if nargout > 1 {
+                out.push(duration(dst));
+            }
+            Ok(out)
+        },
+    );
+    it.register("timezones", "timezones() — the IANA time zone names on this computer, as a string array;\n  timezones(\"Europe\") — those that start with a region", |_, a, _| {
+        let prefix = match a.first() {
+            Some(v) => v.as_str()?.to_string(),
+            None => String::new(),
+        };
+        let names: Vec<String> = crate::tz::names().into_iter().filter(|n| n.to_lowercase().starts_with(&prefix.to_lowercase())).collect();
+        Ok(vec![crate::strings::value(names.len(), 1, names)])
     });
     it.register("datenum", "datenum(t) — MATLAB serial day number (days since year 0)", |_, a, _| {
         Ok(vec![Value::Num(time_arg(&a, 0, TimeKind::Datetime, "datenum")?.secs.map(|s| s / DAY + 719_529.0))])
@@ -819,9 +1022,9 @@ pub fn register(it: &mut Interpreter) {
             let t = time_arg(&a, 0, TimeKind::Datetime, "datestr")?;
             let fmt = match a.get(1) {
                 Some(f) => f.as_str()?.to_string(),
-                None => default_format(&t.secs.data).to_string(),
+                None => default_format(&t.local().data).to_string(),
             };
-            let texts: Vec<String> = t.secs.data.iter().map(|&s| format_datetime(s, &fmt)).collect();
+            let texts: Vec<String> = t.secs.data.iter().map(|&s| format_zoned(s, &fmt, t.zone.as_deref())).collect();
             Ok(vec![crate::strings::value(t.secs.rows, t.secs.cols, texts)])
         },
     );
@@ -859,22 +1062,24 @@ pub fn register(it: &mut Interpreter) {
                     _ => s + 1.0,
                 })
             };
+            // on clock times, so the start of a day in a zone is its local midnight
             let secs = t
-                .secs
+                .local()
                 .data
                 .iter()
                 .map(|&s| {
                     if s.is_nan() {
                         return Ok(s);
                     }
-                    match which.as_str() {
-                        "start" => start(s),
-                        "end" => Ok(next(start(s)?)? - 1e-3),
-                        other => Err(Error::msg(format!("dateshift: \"{other}\" should be \"start\" or \"end\""))),
-                    }
+                    let local = match which.as_str() {
+                        "start" => start(s)?,
+                        "end" => next(start(s)?)? - 1e-3,
+                        other => return Err(Error::msg(format!("dateshift: \"{other}\" should be \"start\" or \"end\""))),
+                    };
+                    Ok(t.utc_of_local(local))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(vec![datetime(Matrix::new(t.secs.rows, t.secs.cols, secs))])
+            Ok(vec![t.with_secs(Matrix::new(t.secs.rows, t.secs.cols, secs))])
         },
     );
 }

@@ -47,14 +47,18 @@ pub fn no_options(opts: &Options) -> Result<()> {
 static FORMATS: RwLock<Vec<FileFormat>> = RwLock::new(Vec::new());
 
 /// A file format of named variables, for `save` and `load` (MAT files).
+/// Writes variables (with `save`'s flags) and returns a note for each one it skipped.
+pub type VarWriter = fn(&Path, &[Var], &[String]) -> Result<Vec<String>>;
+
 #[derive(Clone, Copy)]
 pub struct VarFormat {
     pub extensions: &'static [&'static str],
     /// Every variable the file holds that Numera can represent, and a note for each one it
     /// skipped (`"s: a struct"`).
     pub read: fn(&Path) -> Result<Loaded>,
-    /// Writes the variables it can hold and returns a note for each one it skipped.
-    pub write: fn(&Path, &[Var]) -> Result<Vec<String>>,
+    /// Writes the variables it can hold and returns a note for each one it skipped. The
+    /// last argument holds `save`'s flags, such as `"-v7.3"`.
+    pub write: VarWriter,
 }
 
 static VAR_FORMATS: RwLock<Vec<VarFormat>> = RwLock::new(Vec::new());
@@ -118,7 +122,7 @@ impl Column {
         match self {
             Column::Num(v) => fmt_short(v[r]),
             Column::Str(v) => v[r].clone(),
-            Column::Time(k, v) => crate::time::texts(&crate::time::TimeArray { kind: *k, secs: crate::Matrix::scalar(v[r]) }).remove(0),
+            Column::Time(k, v) => crate::time::texts(&crate::time::TimeArray::new(*k, crate::Matrix::scalar(v[r]))).remove(0),
             Column::Complex(re, im) => complex_cell(re[r], im[r]),
         }
     }
@@ -526,7 +530,7 @@ impl Table {
                     let missing = v.len() - ok.len();
                     let min = ok.iter().copied().fold(f64::NAN, f64::min);
                     let max = ok.iter().copied().fold(f64::NAN, f64::max);
-                    let tx = crate::time::texts(&crate::time::TimeArray { kind: *k, secs: crate::Matrix::row_vec(vec![min, max]) });
+                    let tx = crate::time::texts(&crate::time::TimeArray::new(*k, crate::Matrix::row_vec(vec![min, max])));
                     let _ = write!(s, "  {n:<w$}  {:<8} min {}  max {}", k.name(), tx[0], tx[1]);
                     if missing > 0 {
                         let _ = write!(s, "  missing {missing}");

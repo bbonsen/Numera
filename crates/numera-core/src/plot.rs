@@ -20,7 +20,12 @@ mod polar;
 mod style;
 mod surface;
 
-pub use colormap::{viridis, viridis_rgb};
+pub use colormap::{viridis, viridis_rgb, Colormap};
+
+/// The colormap names `colormap` accepts.
+pub fn colormap_names() -> &'static [&'static str] {
+    colormap::NAMES
+}
 pub use marks::{box_stats, quantile};
 pub use layer::{Boxes, ErrorBar, Field, FieldKind, Hist, Layer, Pie, Quiver, Surface};
 pub use style::{parse_color, parse_linespec, Dash, Marker, Style};
@@ -121,6 +126,8 @@ pub struct Figure {
     /// The x (y) values are datetimes or durations in seconds: calendar ticks and labels.
     pub xtime: Option<crate::time::TimeKind>,
     pub ytime: Option<crate::time::TimeKind>,
+    /// Colours of fields, surfaces and colorbars (`colormap("plasma")`, default viridis).
+    pub colormap: Colormap,
     /// The layers were drawn before the series (`histogram`, `hold on`, `plot`): they come
     /// first in the legend and in the colour order.
     pub layers_first: bool,
@@ -318,6 +325,9 @@ impl Figure {
         self.xlim = self.xlim.or(other.xlim);
         self.ylim = self.ylim.or(other.ylim);
         self.xtime = self.xtime.or(other.xtime);
+        if self.colormap == Colormap::default() {
+            self.colormap = other.colormap;
+        }
         self.ytime = self.ytime.or(other.ytime);
         if self.xticklabels.is_empty() {
             self.xticklabels = other.xticklabels;
@@ -634,7 +644,7 @@ impl Figure {
         // filled fields sit under everything else
         for l in &self.layers {
             if let Layer::Field(f) = l {
-                field::draw(f, &ax, s);
+                field::draw(f, &ax, s, self.colormap);
             }
         }
         for (i, ser) in self.series.iter().enumerate() {
@@ -646,7 +656,7 @@ impl Figure {
         s.push_str("</g>");
         let _ = write!(s, r##"<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="none" stroke="#9ca3af"/>"##);
         if let Some(cb) = &cbar {
-            field::colorbar(s, cb, ml + pw + 16.0, mt, ph, id);
+            field::colorbar(s, cb, ml + pw + 16.0, mt, ph, id, self.colormap);
         }
         // an outside legend goes to the right of the colorbar
         let lpw = if outside && cbar.is_some() { pw + 70.0 } else { pw };

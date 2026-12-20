@@ -415,7 +415,7 @@ fn to_table(rows: Vec<Vec<Cell>>) -> Result<Table> {
                         .map(|x| match x {
                             Cell::Empty => String::new(),
                             Cell::Num(v) => numera_core::value::fmt_num(*v),
-                            Cell::Time(k, v) => numera_core::time::texts(&numera_core::time::TimeArray { kind: *k, secs: numera_core::Matrix::scalar(*v) }).remove(0),
+                            Cell::Time(k, v) => numera_core::time::texts(&numera_core::time::TimeArray::new(*k, numera_core::Matrix::scalar(*v))).remove(0),
                             Cell::Text(s) => s.clone(),
                         })
                         .collect(),

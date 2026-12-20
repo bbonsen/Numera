@@ -114,3 +114,35 @@ fn times_in_cells_structs_and_switch() {
                    switch c{1}\n case hours(1)\n disp(\"one\")\n case {hours(2), hours(3)}\n disp(\"two or three\")\n end");
     assert_eq!(out.split_whitespace().collect::<Vec<_>>(), ["1", "duration", "2024-03-02", "two", "or", "three"], "{out}");
 }
+
+#[test]
+fn time_zones() {
+    // fixed offsets need no database
+    assert_eq!(run("t = datetime(\"2024-07-01 12:00\", \"TimeZone\", \"+05:30\")"), "t = 2024-07-01 12:00 +05:30\n");
+    assert_eq!(run("t = datetime(\"2024-07-01 12:00\", \"TimeZone\", \"UTC\"); t.TimeZone = \"-03:00\"; disp(hour(t)); disp(t.TimeZone)"), "9\n-03:00\n");
+    assert_eq!(run("t = datetime(\"2024-07-01T12:00Z\", \"TimeZone\", \"+02:00\"); disp(t)"), "2024-07-01 14:00 +02:00\n", "an offset in the text wins");
+    // the same instant in two zones is equal; differences are true elapsed time
+    assert_eq!(run("a = datetime(\"2024-07-01 12:00\", \"TimeZone\", \"+02:00\"); b = datetime(\"2024-07-01 10:00\", \"TimeZone\", \"UTC\"); disp(a == b); disp(hours(a - b))"), "1\n0\n");
+    assert_eq!(run("t = datetime(\"2024-07-01 12:00\", \"TimeZone\", \"+01:00\"); disp(t > \"2024-07-01 11:30\")"), "1\n", "text is a clock time in the zone");
+    // removing the zone keeps the clock time; giving one keeps it too
+    assert_eq!(run("t = datetime(\"2024-07-01 12:00\", \"TimeZone\", \"+01:00\"); t.TimeZone = \"\"; disp(t)"), "2024-07-01 12:00\n");
+    assert_eq!(run("t = datetime(2024, 7, 1, 12, 0, 0); t.TimeZone = \"+01:00\"; disp(posixtime(t) - posixtime(datetime(2024, 7, 1, 11, 0, 0)))"), "0\n");
+    assert_eq!(run("disp(datestr(datetime(\"2024-07-01 12:00\", \"TimeZone\", \"+05:30\"), \"HH:mm xxx\"))"), "12:00 +05:30\n");
+    let e = err("a = datetime(\"2024-01-01\", \"TimeZone\", \"UTC\"); b = a - datetime(\"2024-01-01\")");
+    assert!(e.hint.unwrap().contains("TimeZone"));
+    let e = err("t = datetime(\"2024-01-01\", \"TimeZone\", \"Nowhere/Atlantis\")");
+    assert!(e.hint.unwrap().contains("Europe/Amsterdam"));
+    let e = err("d = hours(1); d.TimeZone = \"UTC\"");
+    assert!(e.hint.is_some());
+    // named zones, where the system has the database
+    let mut it = Interpreter::new();
+    if it.run("x = datetime(\"2024-01-01\", \"TimeZone\", \"Europe/Amsterdam\");").1.is_some() {
+        return;
+    }
+    // 02:30 on the last Sunday of March does not exist in Amsterdam
+    assert_eq!(run("t = datetime(\"2024-03-31 01:30\", \"TimeZone\", \"Europe/Amsterdam\") + hours(1); disp(t)"), "2024-03-31 03:30 CEST\n");
+    assert_eq!(run("t = datetime(\"2024-07-01 12:00\", \"TimeZone\", \"Europe/Amsterdam\"); t.TimeZone = \"America/New_York\"; disp(t)"), "2024-07-01 06:00 EDT\n");
+    assert_eq!(run("[o, d] = tzoffset(datetime([\"2024-01-15\" \"2024-07-15\"], \"TimeZone\", \"Europe/Amsterdam\")); disp(hours(o)); disp(hours(d))"), "   1   2\n   0   1\n");
+    assert_eq!(run("t = dateshift(datetime(\"2024-07-01 12:00\", \"TimeZone\", \"Asia/Tokyo\"), \"start\", \"day\"); disp(hour(t))"), "0\n", "a local midnight");
+    assert_eq!(run("disp(any(timezones(\"Europe\") == \"Europe/Amsterdam\"))"), "1\n");
+}

@@ -4,7 +4,6 @@
 //! counter-clockwise from the negative y axis, elevation upwards from the x-y plane.
 //! The data are scaled into a box of fixed aspect before projecting.
 
-use super::colormap::viridis;
 use super::field::{colorbar, Colorbar};
 use super::layer::Surface;
 use super::{fmt_tick, ticks, Figure};
@@ -126,7 +125,7 @@ pub(crate) fn draw(fig: &Figure, sf: &Surface, s: &mut String, top: f64, w: f64,
     quads.sort_by(|a, b| a.0.total_cmp(&b.0));
     let dense = quads.len() > 3600;
     for (_, zm, q) in &quads {
-        let col = viridis((zm - z0) / (z1 - z0));
+        let col = fig.colormap.hex((zm - z0) / (z1 - z0));
         if sf.mesh {
             let _ = write!(s, r##"<path class="face" d="{}" fill="#ffffff" stroke="{col}" stroke-width="0.9"/>"##, poly(q));
         } else if dense {
@@ -165,7 +164,7 @@ pub(crate) fn draw(fig: &Figure, sf: &Surface, s: &mut String, top: f64, w: f64,
     }
     if !sf.mesh {
         let id = super::fnv(sf.z.iter().map(|v| v.to_bits()).chain([index as u64, top.to_bits()]));
-        colorbar(s, &Colorbar { lo: z0, hi: z1, bands: None }, w - 70.0, top + head + 10.0, ah, id);
+        colorbar(s, &Colorbar { lo: z0, hi: z1, bands: None }, w - 70.0, top + head + 10.0, ah, id, fig.colormap);
     }
     if let Some(t) = &fig.title {
         s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 24.0), 15.0, Anchor::Middle, "#111827", r#" font-weight="600""#));

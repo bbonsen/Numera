@@ -20,10 +20,10 @@
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol pinv expm dot cross"],
     ["Polynomials, integrals & ODEs", "poly roots polyval conv trapz ode45"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot contour contourf imagesc heatmap surf mesh quiver polarplot semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
     ["Typeset math", "latex show"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
-    ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift posixtime datenum exceltime isdatetime isduration isnat"],
+    ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn"],
     ["Simulation", "simulate findop trim linearize"],
@@ -194,7 +194,7 @@ cell or console line. <code>f = plot(x, y)</code> gives the figure's number: <co
 <h3>Math in labels</h3>
 <p>Text between <code>$…$</code> is typeset as LaTeX: <code>title("$y = e^{-t/\\tau}$")</code>.</p>
 <h3>Plot types</h3>
-<p>${"plot scatter bar stairs area errorbar stem pie histogram boxplot contour contourf imagesc heatmap surf mesh quiver polarplot semilogx semilogy loglog"
+<p>${"plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot semilogx semilogy loglog"
         .split(" ").map((n) => `<a href="#" data-goto="fn:${n}"><code>${n}</code></a>`).join(" ")}</p>`,
     },
     {
@@ -213,14 +213,21 @@ writetable(G, "summary.csv")</pre>
 <h3>Other file formats</h3>
 <p><code>readtable</code> and <code>writetable</code> also take Excel (<code>.xlsx</code>, option <code>"Sheet"</code>),
 MAT (<code>.mat</code>), Parquet and Arrow/Feather files, chosen by extension.
-<code>save("work.mat")</code> stores your variables in a MATLAB file and <code>load("work.mat")</code> brings them back.</p>
+<code>save("work.mat")</code> stores your variables in a MATLAB file and <code>load("work.mat")</code> brings them back.
+<code>save("work.mat", "-v7.3")</code> writes the HDF5-based v7.3 format, which also keeps complex numbers, cells and structs;
+<code>load</code> reads MAT files of any version and HDF5 files (<code>.h5</code>).</p>
 <h3>Dates and times</h3>
 <pre class="ex">t = datetime("2024-03-01 08:00") + hours(0:6:72);
 d = t(end) - t(1)          % a duration: 72:00:00
 day(t(end)), weekday(t(end))
 plot(t, sin(hours(t - t(1)) / 8))</pre>
 <p>Dates in CSV, Parquet and Excel files become datetime columns, so <code>T(T.when > "2024-03-02", :)</code> filters by date
-and plots get calendar ticks.</p>`,
+and plots get calendar ticks.</p>
+<pre class="ex">m = datetime("2024-07-01 09:00", "TimeZone", "Europe/Amsterdam")
+m.TimeZone = "America/New_York"   % the same moment: 03:00 EDT
+tzoffset(m)                       % -04:00:00</pre>
+<p>A datetime with a time zone is a moment in time: differences and comparisons are exact across zones and
+daylight saving changes, and <code>hour</code>, <code>day</code> and <code>dateshift</code> use the local clock.</p>`,
     },
     {
       id: "symbolic",

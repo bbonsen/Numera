@@ -313,7 +313,7 @@ impl Interpreter {
                         (0..z.re.cols).map(|c| crate::complex::complex_val(col(&z.re, c), col(&z.im, c))).collect()
                     }
                     Value::Time(t) => (0..t.secs.cols)
-                        .map(|c| crate::time::value(t.kind, Matrix::col_vec((0..t.secs.rows).map(|r| t.secs.get(r, c)).collect())))
+                        .map(|c| t.with_secs(Matrix::col_vec((0..t.secs.rows).map(|r| t.secs.get(r, c)).collect())))
                         .collect(),
                 };
                 for it in items {
@@ -449,7 +449,7 @@ impl Interpreter {
                     let im = if matches!(e, Expr::Transpose(_)) { im.map(|x| -x) } else { im };
                     crate::complex::complex_val(z.re.transpose(), im)
                 }
-                Value::Time(t) => crate::time::value(t.kind, t.secs.transpose()),
+                Value::Time(t) => t.with_secs(t.secs.transpose()),
                 v => Value::Num(v.to_matrix()?.transpose()),
             },
             Expr::Call(callee, args) => {
@@ -512,6 +512,7 @@ impl Interpreter {
                 let v = self.eval_expr(base)?;
                 match &v {
                     Value::Sys(g) => crate::control::get_field(g, name)?,
+                    Value::Time(t) => crate::time::get_field(t, name)?,
                     Value::Handle(h) => {
                         let p = crate::handles::property(&h.borrow(), name);
                         match p {
@@ -1157,6 +1158,7 @@ impl Interpreter {
                 crate::handles::set_property(&h, f, &rhs)?;
                 return Ok(Value::Handle(h));
             }
+            Some(Value::Time(t)) if rest.is_empty() => return crate::time::set_field(&t, f, &rhs),
             Some(Value::Table(t)) => {
                 let col = match rest {
                     [] => rhs,

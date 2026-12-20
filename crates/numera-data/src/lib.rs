@@ -18,6 +18,7 @@ use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema};
 use numera_core::data::{no_options, register_format, register_var_format, Column, FileFormat, Table, VarFormat};
 
+pub mod hdf5;
 pub mod mat;
 pub mod xlsx;
 use numera_core::error::{Error, Result};
@@ -35,6 +36,7 @@ pub fn register(_it: &mut Interpreter) {
     register_format(FileFormat { extensions: &["xlsx"], read: xlsx::read, write: xlsx::write });
     register_format(FileFormat { extensions: &["mat"], read: |p, o| no_options(o).and_then(|_| mat::read_table(p)), write: mat::write_table });
     register_var_format(VarFormat { extensions: &["mat"], read: mat::read_vars, write: mat::write_vars });
+    register_var_format(VarFormat { extensions: &["h5", "hdf5", "he5"], read: mat::read_vars, write: |p, v, _| mat::write_hdf5(p, v, false) });
 }
 
 fn io_err(what: &str, e: impl std::fmt::Display) -> Error {

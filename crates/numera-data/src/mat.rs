@@ -5,11 +5,12 @@
 //! of text (string arrays), and 1×1 structs whose fields are columns of one length
 //! (tables). Sparse matrices, objects (MATLAB `string`, `datetime`, `table`), function
 //! handles and other structs and cells are skipped with a note. v7.3 files are HDF5 and
-//! are refused with a hint.
+//! are read by [`crate::hdf5`].
 //!
 //! Write: compressed v5 elements. Numbers are double, logicals logical, text char, string
 //! arrays cell arrays of char, complex arrays complex, datetimes MATLAB datenums (`datetime(x, "ConvertFrom",
 //! "datenum")` turns them back), durations seconds, tables a struct of columns.
+//! `save(file, "-v7.3")` writes HDF5 instead (see [`crate::hdf5`]).
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -246,8 +247,12 @@ pub fn read_vars(path: &Path) -> Result<numera_core::data::Loaded> {
             std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()
         ))
     })?;
-    if bytes.starts_with(b"\x89HDF") || bytes.get(512..516) == Some(b"\x89HDF") {
-        return Err(Error::msg("this is a v7.3 MAT file (HDF5), which Numera cannot read").hint("save it in MATLAB with save(file, \"-v7\")"));
+    // v7.3 files (and plain HDF5 files) have the HDF5 signature at 0 or after a user block
+    if [0usize, 512, 1024, 2048, 4096].iter().any(|&at| bytes.get(at..at + 4) == Some(b"\x89HDF")) {
+        return crate::hdf5::read(&bytes);
+    }
+    if path.extension().is_some_and(|e| !e.eq_ignore_ascii_case("mat")) {
+        return Err(Error::msg("not an HDF5 file: it has no HDF5 signature"));
     }
     if bytes.len() < 128 {
         return Err(bad("it is shorter than the 128-byte header"));
@@ -348,7 +353,7 @@ fn array(name: &str, v: &Value) -> Option<Vec<u8>> {
         }
         Value::Time(t) => {
             let m = match t.kind {
-                TimeKind::Datetime => t.secs.map(|s| s / DAY + 719_529.0),
+                TimeKind::Datetime => t.local().map(|s| s / DAY + 719_529.0),
                 TimeKind::Duration => t.secs.clone(),
             };
             head(&mut b, MX_DOUBLE, 0, m.rows, m.cols);
@@ -401,7 +406,22 @@ fn identifier(n: &str) -> String {
     s.chars().take(63).collect()
 }
 
-pub fn write_vars(path: &Path, vars: &[numera_core::data::Var]) -> Result<Vec<String>> {
+/// `save`: v5 (compressed), or v7.3 (HDF5) with the `-v7.3` flag.
+pub fn write_vars(path: &Path, vars: &[numera_core::data::Var], flags: &[String]) -> Result<Vec<String>> {
+    if flags.iter().any(|f| f == "-v7.3" || f == "-v73") {
+        return write_hdf5(path, vars, true);
+    }
+    write_v5(path, vars)
+}
+
+/// An HDF5 file, after the MAT v7.3 header with `mat`.
+pub fn write_hdf5(path: &Path, vars: &[numera_core::data::Var], mat: bool) -> Result<Vec<String>> {
+    let (bytes, skipped) = crate::hdf5::write(vars, mat);
+    std::fs::write(path, bytes).map_err(|e| Error::msg(format!("cannot write \"{}\": {e}", path.display())))?;
+    Ok(skipped)
+}
+
+fn write_v5(path: &Path, vars: &[numera_core::data::Var]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let text = format!("MATLAB 5.0 MAT-file, written by Numera {}", env!("CARGO_PKG_VERSION"));
     let mut head = text.into_bytes();
@@ -446,7 +466,7 @@ pub fn write_table(t: &Table, path: &Path) -> Result<()> {
             (identifier(n), v)
         })
         .collect();
-    write_vars(path, &vars).map(|_| ())
+    write_v5(path, &vars).map(|_| ())
 }
 
 #[cfg(test)]
@@ -467,7 +487,7 @@ mod tests {
             ("names".to_string(), numera_core::strings::value(1, 2, vec!["a".into(), "".into()])),
             ("f".to_string(), Value::Func(Rc::new(numera_core::value::Function::Named("sin".into())))),
         ];
-        let skipped = write_vars(&p, &vars).unwrap();
+        let skipped = write_vars(&p, &vars, &[]).unwrap();
         assert_eq!(skipped, vec!["f (function_handle)"]);
         let (back, skipped) = read_vars(&p).unwrap();
         std::fs::remove_file(&p).ok();
@@ -493,7 +513,7 @@ mod tests {
         )
         .unwrap();
         let p = tmp("t.mat");
-        write_vars(&p, &[("T".into(), Value::Table(Rc::new(t.clone())))]).unwrap();
+        write_vars(&p, &[("T".into(), Value::Table(Rc::new(t.clone())))], &[]).unwrap();
         let back = read_table(&p).unwrap();
         assert_eq!(back.names, vec!["city", "temp_C", "when"]);
         assert_eq!(back.cols[0], t.cols[0]);
@@ -548,13 +568,28 @@ mod tests {
     }
 
     #[test]
-    fn refuses_hdf5() {
+    fn v73_files() {
+        // a damaged v7.3 file gives an error, not a panic
         let p = tmp("v73.mat");
         let mut f = vec![b' '; 512];
-        f.extend(b"\x89HDF\r\n");
+        f.extend(b"\x89HDF\r\n\x1a\n\x00");
         std::fs::write(&p, &f).unwrap();
         let e = read_vars(&p).unwrap_err();
+        assert!(e.message.contains("HDF5"), "{}", e.message);
+        // save -v7.3, then load and readtable
+        let t = Table::new(vec!["city".into(), "temp".into()], vec![Column::Str(vec!["Oslo".into(), "Rome".into()]), Column::Num(vec![3.5, 18.0])]).unwrap();
+        let vars = vec![("T".to_string(), Value::Table(Rc::new(t.clone()))), ("x".into(), Value::scalar(2.0))];
+        assert!(write_vars(&p, &vars, &["-v7.3".into()]).unwrap().is_empty());
+        let bytes = std::fs::read(&p).unwrap();
+        assert!(bytes.starts_with(b"MATLAB 7.3 MAT-file") && &bytes[512..516] == b"\x89HDF");
+        let back = read_table(&p).unwrap();
         std::fs::remove_file(&p).ok();
-        assert!(e.message.contains("v7.3") && e.hint.unwrap().contains("-v7"));
+        assert_eq!(back.names, vec!["city", "temp"]);
+        assert_eq!(back.cols, t.cols);
+        // a plain .h5 without the signature
+        let q = tmp("plain.h5");
+        std::fs::write(&q, b"hello").unwrap();
+        assert!(read_vars(&q).is_err());
+        std::fs::remove_file(&q).ok();
     }
 }

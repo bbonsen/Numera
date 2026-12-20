@@ -5,7 +5,7 @@
 //! two levels is the triangle clipped to `lo <= z <= hi`. This is exact for the
 //! piecewise-linear surface and needs no case tables.
 
-use super::colormap::{is_dark, viridis};
+use super::colormap::Colormap;
 use super::layer::{cell_edges, Field, FieldKind};
 use super::{fmt_tick, ticks, Axes};
 use std::fmt::Write;
@@ -76,7 +76,7 @@ fn level_segment(t: &[P; 3], level: f64) -> Option<(P, P)> {
     (pts.len() == 2).then(|| (pts[0], pts[1]))
 }
 
-pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String) {
+pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String, cmap: Colormap) {
     let (lo, hi) = f.zrange();
     let norm = |v: f64| (v - lo) / (hi - lo);
     match f.kind {
@@ -90,12 +90,12 @@ pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String) {
                     let (xa, xb) = (ax.sx(xe[i]), ax.sx(xe[i + 1]));
                     let (ya, yb) = (ax.sy(ye[j]), ax.sy(ye[j + 1]));
                     let (x, y, w, h) = (xa.min(xb), ya.min(yb), (xb - xa).abs(), (yb - ya).abs());
-                    let col = if v.is_finite() { viridis(norm(v)) } else { "#e5e7eb".into() };
+                    let col = if v.is_finite() { cmap.hex(norm(v)) } else { "#e5e7eb".into() };
                     // a hair of overlap hides anti-aliasing seams between cells
                     let pad = if many { 0.3 } else { 0.0 };
                     let _ = write!(s, r#"<rect x="{x:.2}" y="{y:.2}" width="{:.2}" height="{:.2}" fill="{col}"/>"#, w + pad, h + pad);
                     if f.annotate && v.is_finite() {
-                        let fg = if is_dark(norm(v)) { "#ffffff" } else { "#111827" };
+                        let fg = if cmap.is_dark(norm(v)) { "#ffffff" } else { "#111827" };
                         let size = (w.min(h) * 0.32).clamp(7.0, 12.0);
                         let _ = write!(
                             s,
@@ -116,7 +116,7 @@ pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String) {
             let tris = triangles(f);
             for b in 0..edges.len() - 1 {
                 let (a, c) = (edges[b], edges[b + 1]);
-                let col = viridis(norm((a + c) / 2.0));
+                let col = cmap.hex(norm((a + c) / 2.0));
                 let mut d = String::new();
                 for t in &tris {
                     let (tmin, tmax) = t.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(m, n), p| (m.min(p.2), n.max(p.2)));
@@ -147,7 +147,7 @@ pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String) {
         }
         FieldKind::Contour => {
             let levels = f.levels();
-            draw_lines(f, ax, s, &levels, |l| viridis(norm(l)), 1.4);
+            draw_lines(f, ax, s, &levels, |l| cmap.hex(norm(l)), 1.4);
         }
     }
 }
@@ -179,7 +179,7 @@ fn fmt_value(v: f64) -> String {
 }
 
 /// Draw a vertical colorbar at x, from `top` down `h` pixels.
-pub(crate) fn colorbar(s: &mut String, cb: &Colorbar, x: f64, top: f64, h: f64, id: u64) {
+pub(crate) fn colorbar(s: &mut String, cb: &Colorbar, x: f64, top: f64, h: f64, id: u64, cmap: Colormap) {
     let w = 14.0;
     let (lo, hi) = (cb.lo, cb.hi);
     let y_of = |v: f64| top + h - (v - lo) / (hi - lo) * h;
@@ -191,14 +191,14 @@ pub(crate) fn colorbar(s: &mut String, cb: &Colorbar, x: f64, top: f64, h: f64, 
             edges.push(hi);
             for b in 0..edges.len() - 1 {
                 let (ya, yb) = (y_of(edges[b + 1]), y_of(edges[b]));
-                let _ = write!(s, r#"<rect x="{x:.1}" y="{ya:.2}" width="{w}" height="{:.2}" fill="{}"/>"#, yb - ya, viridis(norm((edges[b] + edges[b + 1]) / 2.0)));
+                let _ = write!(s, r#"<rect x="{x:.1}" y="{ya:.2}" width="{w}" height="{:.2}" fill="{}"/>"#, yb - ya, cmap.hex(norm((edges[b] + edges[b + 1]) / 2.0)));
             }
         }
         None => {
             let _ = write!(s, r#"<linearGradient id="g{id:x}" x1="0" y1="1" x2="0" y2="0">"#);
-            for k in 0..=10 {
-                let t = k as f64 / 10.0;
-                let _ = write!(s, r#"<stop offset="{t:.1}" stop-color="{}"/>"#, viridis(t));
+            for k in 0..=20 {
+                let t = k as f64 / 20.0;
+                let _ = write!(s, r#"<stop offset="{t:.2}" stop-color="{}"/>"#, cmap.hex(t));
             }
             let _ = write!(s, r#"</linearGradient><rect x="{x:.1}" y="{top:.1}" width="{w}" height="{h:.1}" fill="url(#g{id:x})"/>"#);
         }
