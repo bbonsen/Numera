@@ -12,6 +12,27 @@ use std::path::Path;
 
 pub struct Kernel {
     interp: Interpreter,
+    /// Recent figures by id, as drawn (`.1`) and as currently zoomed (`.2`), so the app
+    /// can zoom, pan and read values (`figure_view`, `figure_pick`).
+    figures: std::collections::VecDeque<(u64, numera_core::plot::Figure, numera_core::plot::Figure)>,
+    next_figure: u64,
+}
+
+/// How many figures stay interactive.
+const KEEP_FIGURES: usize = 200;
+
+fn limits(args: &Json, key: &str) -> Result<Option<(f64, f64)>, String> {
+    match args.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => {
+            let a = v.as_array().filter(|a| a.len() == 2).ok_or(format!("{key} must be [lo, hi] or null"))?;
+            let (lo, hi) = (a[0].as_f64().ok_or(format!("{key}: not a number"))?, a[1].as_f64().ok_or(format!("{key}: not a number"))?);
+            if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+                return Err(format!("{key} must be increasing finite numbers"));
+            }
+            Ok(Some((lo, hi)))
+        }
+    }
 }
 
 impl Default for Kernel {
@@ -332,7 +353,7 @@ fn model_command(cmd: &str, args: &Json) -> Result<Json, String> {
 
 impl Kernel {
     pub fn new() -> Self {
-        Kernel { interp: new_interp() }
+        Kernel { interp: new_interp(), figures: Default::default(), next_figure: 1 }
     }
 
     pub fn variables(&self) -> Json {
@@ -354,13 +375,50 @@ impl Kernel {
             "eval" => {
                 let code = str_arg(args, "code")?;
                 let (output, err) = self.interp.run(code);
-                let figures: Vec<String> = self.interp.take_figures().iter().map(|f| f.to_svg()).collect();
+                let figs = self.interp.take_figures();
+                let figures: Vec<String> = figs.iter().map(|f| f.to_svg()).collect();
+                let mut ids = Vec::new();
+                for f in figs {
+                    let id = self.next_figure;
+                    self.next_figure += 1;
+                    ids.push(id);
+                    self.figures.push_back((id, f.clone(), f));
+                    if self.figures.len() > KEEP_FIGURES {
+                        self.figures.pop_front();
+                    }
+                }
                 Ok(json!({
                     "output": output,
                     "error": err.map(|e| json!({ "message": e.to_string(), "line": e.line })),
                     "figures": figures,
+                    "figure_ids": ids,
                     "variables": self.variables(),
                 }))
+            }
+            "figure_view" => {
+                // zoom/pan: new limits for one panel (null restores the drawn ones)
+                let id = args.get("id").and_then(Json::as_u64).ok_or("missing the figure id")?;
+                let path = args.get("path").and_then(Json::as_str).unwrap_or("");
+                let (xlim, ylim) = (limits(args, "xlim")?, limits(args, "ylim")?);
+                let (_, orig, cur) = self.figures.iter_mut().find(|f| f.0 == id).ok_or("this figure is no longer interactive; run the cell again")?;
+                if args.get("reset").and_then(Json::as_bool).unwrap_or(false) {
+                    *cur = orig.clone();
+                } else if !cur.set_view(orig, path, xlim, ylim) {
+                    return Err(format!("figure {id} has no zoomable axes at \"{path}\""));
+                }
+                Ok(json!({ "svg": cur.to_svg() }))
+            }
+            "figure_pick" => {
+                // hover readout: the data point nearest to (x, y)
+                let id = args.get("id").and_then(Json::as_u64).ok_or("missing the figure id")?;
+                let path = args.get("path").and_then(Json::as_str).unwrap_or("");
+                let num = |k: &str| args.get(k).and_then(Json::as_f64).ok_or(format!("missing {k}"));
+                let (_, _, cur) = self.figures.iter().find(|f| f.0 == id).ok_or("this figure is no longer interactive; run the cell again")?;
+                let p = cur.pick(path, num("x")?, num("y")?, num("xspan")?, num("yspan")?, 0.08);
+                Ok(match p {
+                    Some(p) => json!({ "x": p.x, "y": p.y, "label": p.label, "series": p.series, "color": p.color }),
+                    None => Json::Null,
+                })
             }
             "variables" => Ok(self.variables()),
             "reset" => {
@@ -420,6 +478,27 @@ mod tests {
 
     /// Tests that change the process's current folder must not run at the same time.
     static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn figures_zoom_pan_and_pick() {
+        let mut k = Kernel::new();
+        let r = k.handle("eval", &json!({ "code": "x = 0:0.5:10; plot(x, x.^2, \"legend\", \"sq\"); s = tf(\"s\"); bode(1/(s+1))" })).unwrap();
+        let ids: Vec<u64> = r["figure_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        assert_eq!(ids.len(), 2);
+        // zoom the line plot
+        let v = k.handle("figure_view", &json!({ "id": ids[0], "path": "", "xlim": [2, 4], "ylim": [0, 20] })).unwrap();
+        assert!(v["svg"].as_str().unwrap().contains("data-axes=\"2 4 0 20 0 0 0\""));
+        // hover near (3, 9): the sample on the curve
+        let p = k.handle("figure_pick", &json!({ "id": ids[0], "path": "", "x": 3.02, "y": 9.1, "xspan": 2, "yspan": 20 })).unwrap();
+        assert_eq!((p["x"].as_f64(), p["y"].as_f64(), p["label"].as_str()), (Some(3.0), Some(9.0), Some("sq")));
+        // Bode: zooming the phase panel zooms the magnitude's x too
+        let v = k.handle("figure_view", &json!({ "id": ids[1], "path": "1", "xlim": [0.1, 1], "ylim": null })).unwrap();
+        assert_eq!(v["svg"].as_str().unwrap().matches("data-axes=\"-1 0 ").count(), 2);
+        let v = k.handle("figure_view", &json!({ "id": ids[1], "reset": true })).unwrap();
+        assert_eq!(v["svg"].as_str().unwrap().matches("data-axes=\"-1 0 ").count(), 0);
+        assert!(k.handle("figure_view", &json!({ "id": 999, "path": "" })).unwrap_err().contains("run the cell again"));
+        assert!(k.handle("figure_view", &json!({ "id": ids[0], "xlim": [3, 1] })).is_err());
+    }
 
     #[test]
     fn export_document_writes_pdf_odt_and_html() {

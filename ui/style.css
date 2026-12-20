@@ -179,6 +179,32 @@ ul.funcs li:hover, ul.funcs li.active { background: var(--accent-soft); color: v
 .outputs figure { margin: 6px 0; }
 .outputs svg { max-width: 100%; height: auto; display: block; border-radius: 6px; border: 1px solid var(--line); }
 
+/* interactive figures (figures.js) */
+.nm-figure { position: relative; width: fit-content; max-width: 100%; }
+.nm-figure-svg svg { max-width: 100%; height: auto; display: block; }
+.nm-figure.panning, .nm-figure.panning * { cursor: grabbing !important; }
+.nm-figure.boxing, .nm-figure.boxing * { cursor: crosshair !important; }
+.nm-figure rect.nm-axes { cursor: grab; pointer-events: all; }
+.nm-tip {
+  position: absolute; display: none; pointer-events: none; z-index: 3; white-space: pre;
+  font: 12px/1.4 var(--mono); color: #111827; background: rgba(255,255,255,.94);
+  border: 1px solid #d1d5db; border-radius: 5px; padding: 2px 7px; box-shadow: 0 1px 3px rgba(0,0,0,.12);
+}
+.nm-tip.free { color: #6b7280; }
+.nm-dot {
+  position: absolute; display: none; pointer-events: none; z-index: 2; width: 8px; height: 8px;
+  margin: -6px 0 0 -6px; border: 2px solid; border-radius: 50%; background: #fff;
+}
+.nm-band { position: absolute; display: none; pointer-events: none; border: 1px dashed #3b5bdb; background: rgba(59,91,219,.08); }
+.nm-tools { position: absolute; top: 6px; right: 6px; display: flex; gap: 4px; opacity: 0; transition: opacity .12s; }
+.nm-figure:hover .nm-tools { opacity: 1; }
+.nm-tools .nm-reset { display: none; }
+.nm-figure.zoomed .nm-tools .nm-reset { display: inline-block; }
+.nm-tools button, .nm-tools .nm-help {
+  font: 12px/1 var(--sans); color: #374151; background: #fff; border: 1px solid #d1d5db; border-radius: 5px; padding: 3px 7px; cursor: pointer;
+}
+.nm-tools .nm-help { cursor: help; }
+
 .cell-tools {
   position: absolute; top: -12px; right: 24px; display: none; gap: 2px;
   background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 2px;
