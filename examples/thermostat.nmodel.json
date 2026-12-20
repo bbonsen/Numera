@@ -1,0 +1,194 @@
+{
+  "name": "thermostat",
+  "dt": 0.01,
+  "t_end": 20,
+  "solver": "rk4",
+  "init": "Tset = 21; Ploss = 0.15;",
+  "blocks": [
+    {
+      "id": "heater",
+      "type": "chart",
+      "pos": [
+        240,
+        40
+      ],
+      "inputs": [
+        "temp"
+      ],
+      "outputs": [
+        "power"
+      ],
+      "state_output": true,
+      "params": {
+        "Tset": "Tset"
+      },
+      "events": [
+        {
+          "name": "reset"
+        }
+      ],
+      "states": [
+        {
+          "name": "Off",
+          "entry": "power = 0;",
+          "pos": [
+            40,
+            60
+          ]
+        },
+        {
+          "name": "On",
+          "entry": "power = 1;",
+          "pos": [
+            320,
+            60
+          ]
+        },
+        {
+          "name": "Cooldown",
+          "pos": [
+            180,
+            240
+          ]
+        }
+      ],
+      "transitions": [
+        {
+          "from": "Off",
+          "to": "On",
+          "guard": "temp < Tset - 0.5"
+        },
+        {
+          "from": "On",
+          "to": "Off",
+          "guard": "temp > Tset + 0.5",
+          "action": "power = 0;"
+        },
+        {
+          "from": "On",
+          "to": "Cooldown",
+          "after": 4
+        },
+        {
+          "from": "Cooldown",
+          "to": "Off",
+          "after": 1
+        },
+        {
+          "from": "Off",
+          "to": "Off",
+          "event": "reset"
+        }
+      ]
+    },
+    {
+      "id": "room",
+      "type": "integrator",
+      "x0": 18,
+      "pos": [
+        640,
+        40
+      ]
+    },
+    {
+      "id": "loss",
+      "type": "script",
+      "inputs": [
+        "T"
+      ],
+      "outputs": [
+        "dT"
+      ],
+      "params": {
+        "k": "Ploss"
+      },
+      "code": "dT = -k * (T - 15);",
+      "pos": [
+        440,
+        260
+      ]
+    },
+    {
+      "id": "sum",
+      "type": "sum",
+      "signs": "++",
+      "pos": [
+        500,
+        40
+      ]
+    },
+    {
+      "id": "gain",
+      "type": "gain",
+      "k": "2",
+      "pos": [
+        400,
+        40
+      ]
+    },
+    {
+      "id": "reset",
+      "type": "pulse",
+      "period": 7,
+      "duty": 0.1,
+      "pos": [
+        40,
+        120
+      ]
+    },
+    {
+      "id": "T",
+      "type": "scope",
+      "pos": [
+        820,
+        40
+      ]
+    },
+    {
+      "id": "state",
+      "type": "scope",
+      "pos": [
+        820,
+        200
+      ]
+    }
+  ],
+  "connections": [
+    [
+      "room",
+      "heater:1"
+    ],
+    [
+      "reset",
+      "heater:2"
+    ],
+    [
+      "heater:1",
+      "gain"
+    ],
+    [
+      "gain",
+      "sum:1"
+    ],
+    [
+      "loss",
+      "sum:2"
+    ],
+    [
+      "sum",
+      "room"
+    ],
+    [
+      "room",
+      "loss"
+    ],
+    [
+      "room",
+      "T"
+    ],
+    [
+      "heater:2",
+      "state"
+    ]
+  ]
+}
