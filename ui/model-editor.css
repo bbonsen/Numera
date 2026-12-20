@@ -157,3 +157,20 @@ body.model-window { display: block; }
 .me-live summary { cursor: pointer; color: var(--muted); }
 .me-live details label { display: block; margin: 3px 0; font-family: var(--mono); }
 @media (max-width: 760px) { .me-live { grid-template-columns: minmax(0, 1fr); } }
+
+/* linearization points and results */
+.me-linpt { cursor: pointer; }
+.me-linpt rect { fill: var(--accent); stroke: var(--bg); stroke-width: 1.5; }
+.me-linpt.output rect, .me-linpt.open_output rect { fill: #2f9e6e; }
+.me-linpt.loop rect { fill: #c2702b; }
+.me-linpt text { font: 600 9.5px var(--sans); fill: #fff; pointer-events: none; }
+.me-lin-form { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-bottom: 10px; font-size: 12.5px; }
+.me-lin-form label { display: flex; align-items: center; gap: 4px; color: var(--muted); }
+.me-lin-form input, .me-lin-form select { font: inherit; padding: 2px 4px; }
+.me-lin { display: grid; grid-template-columns: minmax(320px, 1.4fr) minmax(240px, 1fr); gap: 14px; align-items: start; }
+.me-lin-info { font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.me-lin-info .note { color: var(--muted); font-style: italic; }
+.me-lin-info .me-code { max-height: 220px; margin: 8px 0; }
+@media (max-width: 760px) { .me-lin { grid-template-columns: 1fr; } }
+.me-lin > * { min-width: 0; }
+.me-lin figure svg { width: 100%; height: auto; display: block; }

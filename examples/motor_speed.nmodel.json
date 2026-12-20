@@ -3,6 +3,7 @@
   "dt": 0.001,
   "t_end": 3.0,
   "solver": "rk4",
+  "linearization": [{ "signal": "motor", "type": "loop" }],
   "blocks": [
     { "id": "setpoint", "type": "step", "time": 0.2, "after": 100.0 },
     { "id": "speed_meas", "type": "inport", "value": 0.0 },

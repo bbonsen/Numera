@@ -54,6 +54,7 @@
       transfer_fn: { num: [1], den: [1, 1] },
       state_space: { a: [[-1]], b: [1], c: [1], d: 0 },
       pid: { kp: 1, ki: 0, kd: 0, n: 100 },
+      transport_delay: { delay: 0.1, initial: 0 },
     }],
     ["Discrete", {
       unit_delay: { x0: 0 },
@@ -102,7 +103,7 @@
     constant: "Constant", step: "Step", sine: "Sine", ramp: "Ramp", inport: "Inport",
     gain: "Gain", sum: "Sum", product: "Product", abs: "Abs", sign: "Sign",
     saturation: "Saturation", switch: "Switch", relay: "Relay",
-    integrator: "Integrator", transfer_fn: "Transfer fn", state_space: "State space", pid: "PID",
+    integrator: "Integrator", transfer_fn: "Transfer fn", state_space: "State space", pid: "PID", transport_delay: "Transport delay",
     unit_delay: "Unit delay", discrete_integrator: "Discrete integrator", zoh: "Zero-order hold", discrete_tf: "Discrete tf",
     scope: "Scope", outport: "Outport", subsystem: "Subsystem",
     pulse: "Pulse", min_max: "MinMax", relational: "Relational", logic: "Logic", mux: "Mux", demux: "Demux",
@@ -401,6 +402,7 @@
       case "discrete_integrator": return "K·T/(z−1)";
       case "zoh": return "ZOH";
       case "scope": return "⎍ scope";
+      case "transport_delay": return `e^(−${fmt(b.delay ?? 0)} s)`;
       case "from_workspace": return typeof b.data === "string" ? b.data : `${(b.data || []).length} rows`;
       case "from_file": return String(b.file || "").split(/[\\/]/).pop();
       case "script": return String(b.code || "").split("\n")[0];
@@ -504,6 +506,38 @@
   function renameBlock(d, oldId, newId) {
     const ren = (s) => (parseEnd(s).id === oldId ? newId + s.slice(oldId.length) : s);
     d.connections = d.connections.map(([s, t]) => [ren(s), ren(t)]);
+    // linearization points name flattened signals: `sub__inner:port`
+    const pre = linPrefix();
+    for (const p of st.model.linearization || []) {
+      if (p.signal.startsWith(pre + oldId) && /^(:|__|$)/.test(p.signal.slice((pre + oldId).length))) p.signal = pre + newId + p.signal.slice((pre + oldId).length);
+    }
+  }
+
+  // ------------------------------------------------------------ linearization points
+  // Kept in the model as `linearization: [{ signal, type }]`, the signal being a block
+  // output as the simulator flattens it (`sub__block:2`); drawn as a badge on the wires.
+  const LIN_TYPES = [["", "none"], ["input", "input (added to the signal)"], ["output", "output (measured)"], ["loop", "loop transfer (opened here)"],
+    ["open_input", "input, loop opened"], ["open_output", "output, loop opened"]];
+  const LIN_BADGE = { input: "in", output: "out", loop: "loop", open_input: "×in", open_output: "out×" };
+  const linPrefix = () => (st.stack.length ? st.stack.join("__") + "__" : "");
+  const normSig = (sig) => sig.replace(/:1$/, "");
+  function linSignal(src) {
+    const e = parseEnd(src);
+    return linPrefix() + e.id + (e.port > 1 ? `:${e.port}` : "");
+  }
+  const linPoint = (sig) => (st.model.linearization || []).find((p) => normSig(p.signal) === normSig(sig));
+  function setLinPoint(sig, type) {
+    mutate(() => {
+      const keep = (st.model.linearization || []).filter((p) => normSig(p.signal) !== normSig(sig));
+      if (type) keep.push({ signal: sig, type });
+      if (keep.length) st.model.linearization = keep; else delete st.model.linearization;
+    });
+  }
+  /** Drop the points of a deleted block (and of everything inside it). */
+  function dropLinPoints(id) {
+    const pre = linPrefix() + id;
+    const keep = (st.model.linearization || []).filter((p) => !(p.signal.startsWith(pre) && /^(:|__|$)/.test(p.signal.slice(pre.length))));
+    if (keep.length) st.model.linearization = keep; else delete st.model.linearization;
   }
   function uniqueId(d, base) {
     base = base.replace(/[^A-Za-z0-9_]/g, "_");
@@ -587,6 +621,7 @@
         <span class="sep"></span>
         <button data-act="simulate" class="primary" title="Simulate and plot the scopes and outports">▶ Simulate</button>
         <button data-act="codegen" title="Generate C code, or the whole program for the model's board">Generate C</button>
+        <button data-act="linearize" title="The linear model between the linearization points marked on wires (select a wire to mark one)">Linearize</button>
         <button data-act="tune" class="hidden" title="Change parameters and watch signals while the program runs on the board">Live tuning</button>
         <span class="sep"></span>
         ${inOwnWindow
@@ -617,6 +652,7 @@
         <div class="me-results-head">
           <button class="tab" data-tab="plots">Plots</button>
           <button class="tab" data-tab="code">C code</button>
+          <button class="tab" data-tab="linear">Linear</button>
           <button class="tab" data-tab="live">Live</button>
           <span class="meta"></span>
           <span class="grow" style="flex:1"></span>
@@ -792,6 +828,7 @@
     st.root.querySelector(".me-empty-hint").classList.toggle("hidden", d.blocks.length > 0);
     const by = new Map(d.blocks.map((b) => [b.id, b]));
     const usedIn = new Set(), usedOut = new Set();
+    const badges = new Map();
     d.connections.forEach(([s, t], i) => {
       const a = parseEnd(s), b = parseEnd(t);
       const sb = by.get(a.id), tb = by.get(b.id);
@@ -803,7 +840,18 @@
       const sel = st.sel && st.sel.kind === "wire" && st.sel.index === i;
       svgEl("path", { d: p, class: "me-wire" + (sel ? " selected" : ""), "marker-end": "url(#meArrow)" }, gw);
       svgEl("path", { d: p, class: "me-wire-hit", "data-wire": i }, gw);
+      const lp = linPoint(linSignal(s));
+      if (lp && !badges.has(normSig(s))) badges.set(normSig(s), { at: outPort(sb, a.port - 1), lp, i });
     });
+    for (const { at, lp, i } of badges.values()) {
+      const label = LIN_BADGE[lp.type] || lp.type;
+      const bw = 8 + 6.2 * label.length;
+      const g = svgEl("g", { class: `me-linpt ${lp.type}`, "data-wire": i, transform: `translate(${at[0] + 10} ${at[1] - 19})` }, gw);
+      svgEl("title", {}, g).textContent = `Linearization point: ${LIN_TYPES.find((t) => t[0] === lp.type)?.[1] || lp.type} — ${lp.signal}`;
+      svgEl("rect", { width: bw, height: 14, rx: 7 }, g);
+      const tx = svgEl("text", { x: bw / 2, y: 10.5, "text-anchor": "middle" }, g);
+      tx.textContent = label;
+    }
     for (const b of d.blocks) {
       const h = blockH(b), w = blockW(b);
       const sel = st.sel && st.sel.kind === "block" && st.sel.id === b.id;
@@ -1265,6 +1313,11 @@
       const c = d.connections[st.sel.index];
       el("h3", {}, box, "Connection");
       el("div", { class: "info" }, box, `${c[0]} → ${c[1]}`);
+      const sig = linSignal(c[0]);
+      field(box, "Linearization point", linPoint(sig)?.type || "", (v) => setLinPoint(sig, v), {
+        options: LIN_TYPES,
+        hint: "Marks the signal for Linearize: inputs and outputs of the linear model; a loop point gives the loop transfer for margin.",
+      });
       el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => deleteSelection() }, null, "Delete connection"));
       return;
     }
@@ -1338,6 +1391,7 @@
     mutate(() => {
       if (st.sel.kind === "block") {
         const id = st.sel.id;
+        dropLinPoints(id);
         d.blocks = d.blocks.filter((b) => b.id !== id);
         d.connections = d.connections.filter(([s, t]) => parseEnd(s).id !== id && parseEnd(t).id !== id);
       } else {
@@ -1746,6 +1800,7 @@
       case "saveas": return save(true);
       case "simulate": return simulate();
       case "codegen": return codegen();
+      case "linearize": return linearizeModel();
       case "tune": return openTuning();
       case "close": return close();
       case "popout": return window.ModelView.popOut();
@@ -1879,6 +1934,78 @@
     }
   }
 
+  // ------------------------------------------------------------ linearization
+  const linSettings = () => (st.linSet ||= { op: "initial", t: 0, ts: "", name: "linsys" });
+  async function linearizeModel() {
+    st.resultTab = "linear";
+    st.root.querySelector(".me-results").classList.remove("hidden");
+    const ls = linSettings();
+    if (!(st.model.linearization || []).length) {
+      st.lin = null;
+      st.linError = "Mark linearization points first: select a wire and pick input, output or loop under Linearization point.";
+      return renderResults();
+    }
+    st.linError = null;
+    st.lin = { busy: true };
+    renderResults();
+    try {
+      const args = { model: st.model, op: ls.op, t: ls.t, name: ls.name || "linsys" };
+      if (String(ls.ts).trim() !== "") args.ts = parseNum(String(ls.ts));
+      st.lin = await call("linearize_model", args);
+    } catch (e) {
+      st.lin = null;
+      st.linError = String(e);
+    }
+    renderResults();
+  }
+  function renderLinear(body, meta) {
+    const ls = linSettings();
+    const form = el("div", { class: "me-lin-form" }, body);
+    const opSel = el("select", { title: "Where to linearize" }, el("label", {}, form, "Operating point "));
+    for (const [v, t] of [["initial", "initial state"], ["trim", "steady state (trim)"], ["snapshot", "simulated up to t"]]) el("option", { value: v }, opSel, t);
+    opSel.value = ls.op;
+    opSel.onchange = () => { ls.op = opSel.value; renderResults(); };
+    if (ls.op === "snapshot") {
+      const t = el("input", { type: "text", value: String(ls.t), size: "6", title: "time in s" }, el("label", {}, form, "t [s] "));
+      t.onchange = () => { ls.t = Number(t.value) || 0; };
+    }
+    const ts = el("input", { type: "text", value: String(ls.ts), size: "6", placeholder: "auto", title: "sample time of the result: empty = continuous for a continuous model, else the slowest rate; 0 = continuous" }, el("label", {}, form, "Ts [s] "));
+    ts.onchange = () => { ls.ts = ts.value; };
+    const nm = el("input", { type: "text", value: ls.name, size: "8", title: "workspace variable for the system" }, el("label", {}, form, "Save as "));
+    nm.onchange = () => { ls.name = nm.value.trim() || "linsys"; };
+    el("button", { class: "primary", onclick: () => linearizeModel() }, form, "Linearize");
+    if (st.linError) { el("div", { class: "me-error" }, body, st.linError); return; }
+    const r = st.lin;
+    if (!r) {
+      el("div", { class: "empty" }, body, "Select a wire and set its Linearization point (input, output or loop), then press Linearize.");
+      return;
+    }
+    if (r.busy) { el("div", { class: "empty" }, body, "Linearizing…"); return; }
+    const kind = r.ts > 0 ? `discrete, Ts = ${fmt(r.ts)} s` : "continuous";
+    meta.title = meta.textContent = `${r.states.length} states · ${r.inputs.length} input${r.inputs.length === 1 ? "" : "s"} · ${r.outputs.length} output${r.outputs.length === 1 ? "" : "s"} · ${kind} · in the workspace as ${r.name}`;
+    const grid = el("div", { class: "me-lin" }, body);
+    el("figure", { style: "margin:0" }, grid).innerHTML = r.figure; // Numera's own SVG renderer
+    const side = el("div", { class: "me-lin-info" }, grid);
+    const line = (k, v) => { const d = el("div", {}, side); el("b", {}, d, k + " "); d.appendChild(document.createTextNode(v)); };
+    line("Inputs", r.inputs.join(", "));
+    line("Outputs", r.outputs.join(", "));
+    line("States", r.states.join(", ") || "none");
+    if (r.delays.length) line("Internal delays", r.delays.map((d) => fmt(d) + " s").join(", "));
+    if (r.margins) {
+      const m = r.margins;
+      line("Gain margin", m.gm_db === null ? "∞" : `${fmt(m.gm_db)} dB at ${fmt(m.wcg)} rad/s`);
+      line("Phase margin", m.pm === null ? "∞" : `${fmt(m.pm)}° at ${fmt(m.wcp)} rad/s`);
+    }
+    if (r.poles) line("Poles", r.poles.map(([re, im]) => (im ? `${fmt(re)} ${im < 0 ? "−" : "+"} ${fmt(Math.abs(im))}i` : fmt(re))).join(", ") || "none");
+    if (r.op.residual !== null) line("Steady state", `equations met to ${r.op.residual.toExponential(1)}`);
+    for (const n of r.notes) el("div", { class: "note" }, side, n);
+    if (r.matrices) {
+      const mat = (x) => x.map((row) => row.map((v) => fmt(v)).join("  ")).join("\n");
+      el("pre", { class: "me-code" }, side, ["A", "B", "C", "D"].map((k) => `${k} =\n${mat(r.matrices[k.toLowerCase()]) || "  []"}`).join("\n\n"));
+    }
+    el("div", { class: "help" }, side, `Use it in the console, e.g. bode(${r.name}), margin(${r.name}), step(feedback(${r.name}, 1)).`);
+  }
+
   function renderResults() {
     const head = st.root.querySelector(".me-results-head");
     head.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === st.resultTab));
@@ -1909,6 +2036,8 @@
       if (!r.figures.length) el("div", { class: "empty" }, body, "Add a scope or outport block to see signals here.");
     } else if (st.resultTab === "live") {
       renderTuning(body);
+    } else if (st.resultTab === "linear") {
+      renderLinear(body, meta);
     } else {
       if (st.codeError) { el("div", { class: "me-error" }, body, st.codeError); return; }
       if (!st.code) { el("div", { class: "empty" }, body, "Press Generate C to produce allocation-free C99 code."); return; }
@@ -2233,7 +2362,7 @@
   }
 
   // ------------------------------------------------------------ moving to another window
-  const MOVED = ["model", "path", "dirty", "stack", "chart", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune"];
+  const MOVED = ["model", "path", "dirty", "stack", "chart", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "lin", "linError", "linSet"];
 
   /** Everything the editor needs to go on in another window. */
   function stateNow() {
