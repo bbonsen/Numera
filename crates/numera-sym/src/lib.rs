@@ -6,9 +6,13 @@
 //!   `+`, `*`, `^`, elementary functions) kept in a canonical, automatically simplified form.
 //! * Algebra: [`expand`], [`simplify`], [`cancel`], [`factor`], [`collect`], [`subs`].
 //! * Calculus: [`diff`], [`integrate`], [`taylor`].
-//! * Solving: [`solve`] (linear, polynomial up to degree 4 in radicals, numeric roots beyond)
+//! * Solving: [`solve()`] (linear, polynomial up to degree 4 in radicals, numeric roots beyond)
 //!   and [`solve_linear_system`].
 //! * Matrices: [`SymMatrix`] with `jacobian`, `det`, `inv`.
+//! * Limits by asymptotic series: [`limit()`] (one-sided, at infinity).
+//! * Transforms: [`laplace`], [`ilaplace`], [`ztrans`], [`iztrans`], [`partfrac`].
+//! * Differential equations: [`dsolve`].
+//! * Assumptions on symbols ([`assume`]), used by [`simplify`] and [`solve()`].
 //!
 //! ```
 //! use numera_sym::{Expr, diff, factor};
@@ -19,21 +23,28 @@
 //! ```
 
 pub mod algebra;
+pub mod assume;
 pub mod calculus;
 pub mod eval;
 pub mod expr;
+pub mod limit;
 pub mod matrix;
 pub mod mpoly;
 pub mod num;
+pub mod ode;
 pub mod poly;
 pub mod print;
 pub mod solve;
+pub mod transform;
 
 pub use algebra::{cancel, coeffs, collect, expand, expand_poly, numden, simplify, subs, subs_many};
 pub use calculus::{diff, integrate, taylor};
 pub use eval::{eval_complex, Complex};
-pub use expr::{Const, Expr, Func, Node};
+pub use expr::{Cmp, Const, Expr, Func, Node};
+pub use limit::{limit, Dir};
 pub use matrix::SymMatrix;
 pub use num::Num;
+pub use ode::{dsolve, OdeSolution};
 pub use poly::factor;
 pub use solve::{solve, solve_linear_system};
+pub use transform::{ilaplace, iztrans, laplace, partfrac, ztrans};

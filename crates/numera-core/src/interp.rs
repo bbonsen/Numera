@@ -577,6 +577,11 @@ impl Interpreter {
             return self.index_strings(s, args);
         }
         if let Value::Sym(s) = v {
+            if !s.args.is_empty() {
+                // a symbolic function: f(2), y(0)
+                let vals = args.iter().map(|e| self.eval_expr(e)).collect::<Result<Vec<_>>>()?;
+                return crate::symbolic::call_symfun(s, &vals);
+            }
             let idx = self.index_value(&Value::Num(crate::symbolic::index_matrix(s.rows, s.cols)), args)?;
             return Ok(crate::symbolic::pick(s, idx.as_matrix()?));
         }
@@ -725,6 +730,16 @@ impl Interpreter {
 
     pub(crate) fn assign_index(&mut self, name: &str, args: &[Expr], rhs: Value) -> Result<()> {
         let cur = self.get_var(name).cloned();
+        if matches!(rhs, Value::Sym(_)) && !args.is_empty() && args.iter().all(|a| matches!(a, Expr::Ident(_))) {
+            // f(x) = x^2 with a symbolic x defines a symbolic function
+            let vals: Vec<Value> = args.iter().filter_map(|a| self.eval_expr(a).ok()).collect();
+            if vals.len() == args.len() {
+                if let Some(f) = crate::symbolic::symfun_def(vals, &rhs) {
+                    self.set_var(name, f?);
+                    return Ok(());
+                }
+            }
+        }
         match (&cur, &rhs) {
             (Some(Value::Strs(a)), _) => return self.assign_strings(name, Some(a), args, &rhs),
             (None, Value::Str(_) | Value::Strs(_)) | (Some(Value::Str(_)), Value::Strs(_)) => {

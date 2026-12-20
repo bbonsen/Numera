@@ -93,6 +93,13 @@ fn apply(f: Func, z: Complex) -> Complex {
             Func::Log if x > 0.0 => Some(x.ln()),
             Func::Abs => Some(x.abs()),
             Func::Sign => Some(if x == 0.0 { 0.0 } else { x.signum() }),
+            Func::Heaviside => Some(if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                0.0
+            } else {
+                0.5
+            }),
             _ => None,
         };
         if let Some(r) = r {
@@ -123,6 +130,15 @@ fn apply(f: Func, z: Complex) -> Complex {
         // atan z = i/2 · ln((1 - iz)/(1 + iz))
         Func::Atan => i.mul(half).mul(Complex::ONE.sub(i.mul(z)).div(Complex::ONE.add(i.mul(z))).ln()),
         Func::Abs => Complex::real(z.abs()),
+        Func::Heaviside => Complex::real(if z.re > 0.0 {
+            1.0
+        } else if z.re < 0.0 {
+            0.0
+        } else {
+            0.5
+        }),
+        Func::Dirac => Complex::real(if z.re == 0.0 { f64::INFINITY } else { 0.0 }),
+        Func::KroneckerDelta => Complex::real((z.re == 0.0 && z.im == 0.0) as i32 as f64),
         Func::Sign => {
             let a = z.abs();
             if a == 0.0 {
@@ -162,6 +178,18 @@ pub fn eval_complex(e: &Expr, env: &dyn Fn(&str) -> Option<Complex>) -> Result<C
         }
         Node::Fun(f, a) => apply(*f, eval_complex(a, env)?),
         Node::Eq(a, b) => eval_complex(a, env)?.sub(eval_complex(b, env)?),
+        Node::Rel(o, a, b) => {
+            let (a, b) = (eval_complex(a, env)?, eval_complex(b, env)?);
+            let t = match o {
+                crate::expr::Cmp::Lt => a.re < b.re,
+                crate::expr::Cmp::Le => a.re <= b.re,
+                crate::expr::Cmp::Gt => a.re > b.re,
+                crate::expr::Cmp::Ge => a.re >= b.re,
+                crate::expr::Cmp::Ne => a != b,
+            };
+            Complex::real(t as i32 as f64)
+        }
+        Node::Ufun(f, ..) => return Err(format!("{f}(...)")),
     })
 }
 

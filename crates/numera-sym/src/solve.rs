@@ -40,7 +40,7 @@ pub fn solve(eq: &Expr, x: &Expr) -> Result<Vec<Expr>, String> {
                 continue;
             }
         }
-        if !out.contains(&s) {
+        if !out.contains(&s) && crate::assume::admits(x, &s) {
             out.push(s);
         }
     }

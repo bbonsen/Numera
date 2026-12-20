@@ -40,6 +40,12 @@ pub enum Func {
     Log,
     Abs,
     Sign,
+    /// The unit step (`heaviside(0) = 1/2`).
+    Heaviside,
+    /// The Dirac delta (its derivatives are `Node::Ufun` named `dirac`).
+    Dirac,
+    /// The discrete unit impulse: `kroneckerDelta(0) = 1`, otherwise 0.
+    KroneckerDelta,
 }
 
 impl Func {
@@ -57,6 +63,9 @@ impl Func {
             Func::Log => "log",
             Func::Abs => "abs",
             Func::Sign => "sign",
+            Func::Heaviside => "heaviside",
+            Func::Dirac => "dirac",
+            Func::KroneckerDelta => "kroneckerDelta",
         }
     }
     pub fn from_name(s: &str) -> Option<Func> {
@@ -73,6 +82,9 @@ impl Func {
             "log" => Func::Log,
             "abs" => Func::Abs,
             "sign" => Func::Sign,
+            "heaviside" => Func::Heaviside,
+            "dirac" => Func::Dirac,
+            "kroneckerDelta" => Func::KroneckerDelta,
             _ => return None,
         })
     }
@@ -89,6 +101,33 @@ pub enum Node {
     Fun(Func, Expr),
     /// An equation `lhs == rhs` (only built by `Expr::equation`, never simplified).
     Eq(Expr, Expr),
+    /// An inequality such as `x > 0` (used by `assume` and `isAlways`).
+    Rel(Cmp, Expr, Expr),
+    /// The `k`-th derivative of an undefined function at an argument: `y(t)` is
+    /// `Ufun("y", t, 0)`, `y'(0)` is `Ufun("y", 0, 1)`.
+    Ufun(Rc<str>, Expr, u32),
+}
+
+/// The comparison of an inequality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Cmp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Ne,
+}
+
+impl Cmp {
+    pub fn op(self) -> &'static str {
+        match self {
+            Cmp::Lt => "<",
+            Cmp::Le => "<=",
+            Cmp::Gt => ">",
+            Cmp::Ge => ">=",
+            Cmp::Ne => "~=",
+        }
+    }
 }
 
 struct Inner {
@@ -163,11 +202,13 @@ fn rank(e: &Expr) -> u8 {
         Node::Num(_) => 0,
         Node::Const(_) => 1,
         Node::Sym(_) => 2,
-        Node::Pow(..) => 3,
-        Node::Mul(_) => 4,
-        Node::Add(_) => 5,
-        Node::Fun(..) => 6,
-        Node::Eq(..) => 7,
+        Node::Ufun(..) => 3,
+        Node::Pow(..) => 4,
+        Node::Mul(_) => 5,
+        Node::Add(_) => 6,
+        Node::Fun(..) => 7,
+        Node::Eq(..) => 8,
+        Node::Rel(..) => 9,
     }
 }
 
@@ -200,6 +241,8 @@ impl Ord for Expr {
             (Node::Mul(a), Node::Mul(b)) | (Node::Add(a), Node::Add(b)) => cmp_slices(a, b),
             (Node::Fun(f, a), Node::Fun(g, b)) => f.cmp(g).then_with(|| a.cmp(b)),
             (Node::Eq(a, b), Node::Eq(c, d)) => a.cmp(c).then_with(|| b.cmp(d)),
+            (Node::Rel(o, a, b), Node::Rel(p, c, d)) => o.cmp(p).then_with(|| a.cmp(c)).then_with(|| b.cmp(d)),
+            (Node::Ufun(f, a, k), Node::Ufun(g, b, l)) => f.cmp(g).then_with(|| k.cmp(l)).then_with(|| a.cmp(b)),
             _ => Ordering::Equal,
         }
     }
@@ -271,6 +314,14 @@ impl Expr {
     pub fn equation(lhs: Expr, rhs: Expr) -> Expr {
         intern(Node::Eq(lhs, rhs))
     }
+    /// An inequality `lhs op rhs`.
+    pub fn relation(op: Cmp, lhs: Expr, rhs: Expr) -> Expr {
+        intern(Node::Rel(op, lhs, rhs))
+    }
+    /// The `order`-th derivative of the undefined function `name` at `arg`.
+    pub fn ufun(name: &str, arg: Expr, order: u32) -> Expr {
+        intern(Node::Ufun(Rc::from(name), arg, order))
+    }
 
     /// A product built without the automatic distribution of a number over a sum, so that
     /// factored results such as `2*(x + 1)` stay factored.
@@ -331,7 +382,8 @@ impl Expr {
             Node::Num(_) | Node::Sym(_) | Node::Const(_) => vec![],
             Node::Add(v) | Node::Mul(v) => v.clone(),
             Node::Pow(a, b) | Node::Eq(a, b) => vec![a.clone(), b.clone()],
-            Node::Fun(_, a) => vec![a.clone()],
+            Node::Fun(_, a) | Node::Ufun(_, a, _) => vec![a.clone()],
+            Node::Rel(_, a, b) => vec![a.clone(), b.clone()],
         }
     }
     /// Rebuild this node with new children (re-simplifying).
@@ -343,6 +395,8 @@ impl Expr {
             Node::Pow(..) => Expr::pow(a[0].clone(), a[1].clone()),
             Node::Eq(..) => Expr::equation(a[0].clone(), a[1].clone()),
             Node::Fun(f, _) => Expr::fun(*f, a[0].clone()),
+            Node::Rel(o, ..) => Expr::relation(*o, a[0].clone(), a[1].clone()),
+            Node::Ufun(f, _, k) => intern(Node::Ufun(f.clone(), a[0].clone(), *k)),
         }
     }
     /// Apply `f` to every child, bottom-up, rebuilding the tree.
@@ -768,6 +822,9 @@ fn fun_rules(f: Func, a: &Expr) -> Option<Expr> {
                 Log if x > 0.0 => x.ln(),
                 Abs => x.abs(),
                 Sign => x.signum(),
+                Heaviside => return Some(heaviside_num(n)),
+                Dirac => return Some(dirac_num(n)),
+                KroneckerDelta => return Some(Expr::int((x == 0.0) as i128)),
                 _ => return None,
             };
             return Some(Expr::float(v));
@@ -778,11 +835,17 @@ fn fun_rules(f: Func, a: &Expr) -> Option<Expr> {
                 Cos | Cosh => Some(Expr::one()),
                 Acos => Some(Expr::rat(1, 2) * Expr::pi()),
                 Log => Some(Expr::float(f64::NEG_INFINITY)),
+                Heaviside => Some(Expr::rat(1, 2)),
+                Dirac => Some(Expr::float(f64::INFINITY)),
+                KroneckerDelta => Some(Expr::one()),
             };
         }
         match f {
             Abs => return Some(Expr::num(n.abs())),
             Sign => return Some(Expr::int(if n.is_negative() { -1 } else { 1 })),
+            Heaviside => return Some(heaviside_num(n)),
+            Dirac => return Some(dirac_num(n)),
+            KroneckerDelta => return Some(Expr::zero()),
             Log if n.is_one() => return Some(Expr::zero()),
             Acos if n.is_one() => return Some(Expr::zero()),
             Asin if n.is_one() => return Some(Expr::rat(1, 2) * Expr::pi()),
@@ -796,6 +859,19 @@ fn fun_rules(f: Func, a: &Expr) -> Option<Expr> {
         (Sin | Cos | Tan, Node::Const(Const::Pi)) => return trig_at(f, Num::ONE),
         (Abs, Node::Fun(Abs, _)) => return Some(a.clone()),
         (Abs, Node::Const(Const::Pi | Const::E)) => return Some(a.clone()),
+        (Heaviside | Dirac | KroneckerDelta | Sign, _) if a.is_constant() => {
+            // a constant such as pi - 4: decide by its value
+            if let Ok(z) = crate::eval::eval_const(a) {
+                if z.im == 0.0 && z.re != 0.0 && z.re.is_finite() {
+                    let pos = z.re > 0.0;
+                    return Some(match f {
+                        Heaviside => Expr::int(pos as i128),
+                        Sign => Expr::int(if pos { 1 } else { -1 }),
+                        _ => Expr::zero(),
+                    });
+                }
+            }
+        }
         (Sin | Cos | Tan, Node::Mul(v)) if v.len() == 2 && matches!(v[1].node(), Node::Const(Const::Pi)) => {
             if let Some(k) = v[0].as_num() {
                 if let Some(r) = trig_at(f, k) {
@@ -825,11 +901,30 @@ fn fun_rules(f: Func, a: &Expr) -> Option<Expr> {
         let m = a.neg();
         match f {
             Sin | Tan | Asin | Atan | Sinh | Tanh | Sign => return Some(Expr::fun(f, m).neg()),
-            Cos | Cosh | Abs => return Some(Expr::fun(f, m)),
+            Cos | Cosh | Abs | Dirac | KroneckerDelta => return Some(Expr::fun(f, m)),
             _ => {}
         }
     }
     None
+}
+
+fn heaviside_num(n: Num) -> Expr {
+    let x = n.to_f64();
+    if x > 0.0 {
+        Expr::one()
+    } else if x < 0.0 {
+        Expr::zero()
+    } else {
+        Expr::rat(1, 2)
+    }
+}
+
+fn dirac_num(n: Num) -> Expr {
+    if n.to_f64() == 0.0 {
+        Expr::float(f64::INFINITY)
+    } else {
+        Expr::zero()
+    }
 }
 
 // ------------------------------------------------------------------ operators

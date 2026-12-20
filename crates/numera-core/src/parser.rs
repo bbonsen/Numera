@@ -193,7 +193,26 @@ impl Parser {
                 let mut names = Vec::new();
                 while let Tok::Ident(s) = self.peek().clone() {
                     self.next();
-                    names.push(Expr::Str(s));
+                    let mut word = s;
+                    // syms y(t): a symbolic function
+                    if self.eat_op("(") {
+                        word.push('(');
+                        let mut first = true;
+                        while let Tok::Ident(v) = self.peek().clone() {
+                            self.next();
+                            if !first {
+                                word.push(',');
+                            }
+                            word.push_str(&v);
+                            first = false;
+                            self.eat_op(",");
+                        }
+                        if !self.eat_op(")") {
+                            return Err(self.err("Expected `)` in a symbolic function declaration such as syms y(t)"));
+                        }
+                        word.push(')');
+                    }
+                    names.push(Expr::Str(word));
                 }
                 StmtKind::Expr(Expr::Call(Box::new(Expr::Ident("syms".into())), names))
             }

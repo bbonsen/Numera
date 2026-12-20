@@ -10,18 +10,21 @@ pub struct SymMatrix {
     pub rows: usize,
     pub cols: usize,
     pub data: Vec<Expr>,
+    /// For a symbolic function such as `f(x) = x^2` or `y(t)`: its arguments; empty for a
+    /// plain expression.
+    pub args: Vec<Expr>,
 }
 
 impl SymMatrix {
     pub fn new(rows: usize, cols: usize, data: Vec<Expr>) -> SymMatrix {
         assert_eq!(rows * cols, data.len());
-        SymMatrix { rows, cols, data }
+        SymMatrix { rows, cols, data, args: vec![] }
     }
     pub fn scalar(e: Expr) -> SymMatrix {
-        SymMatrix { rows: 1, cols: 1, data: vec![e] }
+        SymMatrix { rows: 1, cols: 1, data: vec![e], args: vec![] }
     }
     pub fn zeros(rows: usize, cols: usize) -> SymMatrix {
-        SymMatrix { rows, cols, data: vec![Expr::zero(); rows * cols] }
+        SymMatrix { rows, cols, data: vec![Expr::zero(); rows * cols], args: vec![] }
     }
     pub fn identity(n: usize) -> SymMatrix {
         let mut m = SymMatrix::zeros(n, n);
@@ -55,7 +58,7 @@ impl SymMatrix {
         self.data[c * self.rows + r] = e;
     }
     pub fn map(&self, f: impl Fn(&Expr) -> Expr) -> SymMatrix {
-        SymMatrix { rows: self.rows, cols: self.cols, data: self.data.iter().map(f).collect() }
+        SymMatrix { rows: self.rows, cols: self.cols, data: self.data.iter().map(f).collect(), args: self.args.clone() }
     }
     pub fn transpose(&self) -> SymMatrix {
         let mut m = SymMatrix::zeros(self.cols, self.rows);
@@ -68,16 +71,22 @@ impl SymMatrix {
     }
     /// Element-wise combination with scalar broadcasting.
     pub fn zip(&self, o: &SymMatrix, f: impl Fn(&Expr, &Expr) -> Expr) -> Result<SymMatrix, String> {
+        let args = if self.args.is_empty() { o.args.clone() } else { self.args.clone() };
         if self.is_scalar() {
-            return Ok(o.map(|b| f(&self.data[0], b)));
+            return Ok(SymMatrix { args, ..o.map(|b| f(&self.data[0], b)) });
         }
         if o.is_scalar() {
-            return Ok(self.map(|a| f(a, &o.data[0])));
+            return Ok(SymMatrix { args, ..self.map(|a| f(a, &o.data[0])) });
         }
         if (self.rows, self.cols) != (o.rows, o.cols) {
             return Err(format!("sizes differ: {}×{} and {}×{}", self.rows, self.cols, o.rows, o.cols));
         }
-        Ok(SymMatrix { rows: self.rows, cols: self.cols, data: self.data.iter().zip(&o.data).map(|(a, b)| f(a, b)).collect() })
+        Ok(SymMatrix {
+            rows: self.rows,
+            cols: self.cols,
+            data: self.data.iter().zip(&o.data).map(|(a, b)| f(a, b)).collect(),
+            args,
+        })
     }
     pub fn matmul(&self, o: &SymMatrix) -> Result<SymMatrix, String> {
         if self.is_scalar() || o.is_scalar() {
