@@ -652,13 +652,11 @@ impl Interpreter {
         match f {
             Function::Named(n) => self.call_named(n, args, nargout),
             Function::Anon { params, body, captured } => {
-                if args.len() > params.len() {
-                    return Err(Error::msg(format!("Too many arguments: expected {}, got {}", params.len(), args.len())));
-                }
                 let mut frame = captured.clone();
-                for (p, a) in params.iter().zip(args) {
-                    frame.insert(p.clone(), a);
-                }
+                bind_params(&mut frame, params, args).map_err(|n| {
+                    Error::msg(format!("Too many arguments: expected {n}, got more"))
+                        .hint("end the parameter list with `varargin` to accept any number of arguments")
+                })?;
                 self.push_frame(frame)?;
                 let r = self.eval_multi(body, nargout);
                 self.frames.pop();
@@ -703,20 +701,14 @@ impl Interpreter {
     }
 
     fn call_user(&mut self, f: &FuncDef, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-        if args.len() > f.params.len() {
-            return Err(Error::msg(format!(
-                "{}: too many arguments (expected at most {}, got {})",
-                f.name,
-                f.params.len(),
-                args.len()
-            )));
-        }
         let mut frame = HashMap::new();
         frame.insert("nargin".to_string(), Value::scalar(args.len() as f64));
         frame.insert("nargout".to_string(), Value::scalar(nargout as f64));
-        for (p, a) in f.params.iter().zip(args) {
-            frame.insert(p.clone(), a);
-        }
+        let given = args.len();
+        bind_params(&mut frame, &f.params, args).map_err(|n| {
+            Error::msg(format!("{}: too many arguments (expected at most {n}, got {given})", f.name))
+                .hint("end the parameter list with `varargin` to accept any number of arguments")
+        })?;
         self.push_frame(frame)?;
         let r = self.exec_block(&f.body);
         let frame = self.frames.pop().unwrap();
@@ -726,13 +718,36 @@ impl Interpreter {
             e
         })?;
         let mut out = Vec::new();
-        for (i, o) in f.outputs.iter().enumerate() {
+        let (fixed, var_out) = match f.outputs.split_last() {
+            Some((last, rest)) if last == "varargout" => (rest, true),
+            _ => (&f.outputs[..], false),
+        };
+        for (i, o) in fixed.iter().enumerate() {
             match frame.get(o) {
                 Some(v) => out.push(v.clone()),
                 None if i < nargout.max(1) && !(i == 0 && nargout == 0) => {
                     return Err(Error::msg(format!("{}: output `{o}` was never assigned", f.name)))
                 }
-                None => break,
+                None => return Ok(out),
+            }
+        }
+        if var_out {
+            let wanted = nargout.max(1);
+            match frame.get("varargout") {
+                Some(Value::Cell(c)) => out.extend(c.data.iter().take(wanted.saturating_sub(out.len())).cloned()),
+                Some(v) => {
+                    return Err(Error::msg(format!("{}: varargout must be a cell array, got a {}", f.name, v.type_name()))
+                        .hint("assign outputs with varargout{k} = value"))
+                }
+                None => {}
+            }
+            if nargout > out.len() {
+                return Err(Error::msg(format!(
+                    "{}: {} outputs were requested, but only {} were assigned (varargout has too few elements)",
+                    f.name,
+                    nargout,
+                    out.len()
+                )));
             }
         }
         Ok(out)
@@ -1504,4 +1519,27 @@ fn levenshtein(a: &str, b: &str) -> usize {
         prev = cur;
     }
     prev[b.len()]
+}
+
+/// Bind call arguments to parameter names. A final `varargin` parameter collects the
+/// remaining arguments as a 1×n cell array. Err(n) when there are more arguments than
+/// the n fixed parameters allow.
+fn bind_params(frame: &mut HashMap<String, Value>, params: &[String], mut args: Vec<Value>) -> std::result::Result<(), usize> {
+    let (fixed, var_in) = match params.split_last() {
+        Some((last, rest)) if last == "varargin" => (rest, true),
+        _ => (params, false),
+    };
+    if !var_in && args.len() > fixed.len() {
+        return Err(fixed.len());
+    }
+    let rest = if args.len() > fixed.len() { args.split_off(fixed.len()) } else { Vec::new() };
+    for (p, a) in fixed.iter().zip(args) {
+        frame.insert(p.clone(), a);
+    }
+    if var_in {
+        let n = rest.len();
+        let c = crate::containers::CellArray::new(if n == 0 { 0 } else { 1 }, n, rest);
+        frame.insert("varargin".to_string(), Value::Cell(Rc::new(c)));
+    }
+    Ok(())
 }

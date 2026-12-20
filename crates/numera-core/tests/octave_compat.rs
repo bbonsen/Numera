@@ -167,6 +167,9 @@ const CASES: &[(&str, &str, Want)] = &[
     ("function r = f(a, b)\n  if nargin < 2, b = 10; end\n  r = a + b;\nend\nx = f(1);", "x", N(&[11.0])),
     ("function varargout_test = g()\n  varargout_test = nargout;\nend\nx = g();", "x", N(&[1.0])),
     ("function [s, p] = sp(a, b)\n  s = a + b; p = a * b;\nend\n[~, x] = sp(3, 4);", "x", N(&[12.0])),
+    ("function r = va(a, varargin)\n  r = nargin + numel(varargin);\nend\nx = va(1, 2, 3);", "x", N(&[5.0])),
+    ("function varargout = vo()\n  varargout = {1, 2, 3};\nend\n[a, b] = vo(); x = a + b;", "x", N(&[3.0])),
+    ("function r = vs(varargin)\n  r = class(varargin);\nend\nx = vs();", "x", T("cell")),
     ("f = @(x, y) x .* y + 1; x = f([1 2], 3);", "x", N(&[4.0, 7.0])),
     ("a = 2; f = @(x) a * x; a = 100; x = f(3);", "x", N(&[6.0])), // captured at creation
     ("f = @sin; x = f(0);", "x", N(&[0.0])),

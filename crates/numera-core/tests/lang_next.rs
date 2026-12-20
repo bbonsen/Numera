@@ -351,3 +351,35 @@ fn complex_numbers() {
     cclose(&it, "q", &[-1.0, -1.0], &[2.0, -2.0]);
     assert_eq!(num(&it, "d"), [1.0, 2.0, 5.0]);
 }
+
+#[test]
+fn varargin_and_varargout() {
+    let it = run(
+        "function s = total(varargin)\n  s = 0;\n  for k = 1:numel(varargin), s = s + varargin{k}; end\nend\n\
+         function varargout = spread(v)\n  for k = 1:nargout, varargout{k} = v(k); end\nend\n\
+         function [first, varargout] = split(varargin)\n  first = varargin{1};\n  varargout = varargin(2:end);\nend\n\
+         function r = show(fmt, varargin)\n  r = sprintf(fmt, varargin{:});\nend\n\
+         function [n, sz] = count(a, varargin)\n  n = nargin; sz = size(varargin);\nend\n\
+         function varargout = one()\n  varargout{1} = 7;\nend\n\
+         a = total(1, 2, 3); b = total(); [x, y, z] = spread([10 20 30]);\n\
+         [p, q, r] = split(1, 'two', 3); t = show('%d-%d', 4, 5);\n\
+         [n, sz] = count(1, 2, 3, 4); [n0, sz0] = count(1); w = one();\n\
+         f = @(varargin) numel(varargin); m = f(1, 2, 3); g = @(x, varargin) x + numel(varargin); g2 = g(10, 'a', 'b');",
+    );
+    assert_eq!(num(&it, "a"), [6.0]);
+    assert_eq!(num(&it, "b"), [0.0]);
+    assert_eq!((num(&it, "x"), num(&it, "y"), num(&it, "z")), (vec![10.0], vec![20.0], vec![30.0]));
+    assert_eq!((num(&it, "p"), text(&it, "q"), num(&it, "r")), (vec![1.0], "two".to_string(), vec![3.0]));
+    assert_eq!(text(&it, "t"), "4-5");
+    assert_eq!((num(&it, "n"), num(&it, "sz")), (vec![4.0], vec![1.0, 3.0]));
+    assert_eq!((num(&it, "n0"), num(&it, "sz0")), (vec![1.0], vec![0.0, 0.0]));
+    assert_eq!(num(&it, "w"), [7.0]);
+    assert_eq!((num(&it, "m"), num(&it, "g2")), (vec![3.0], vec![12.0]));
+
+    let mut it = Interpreter::new();
+    it.eval("function varargout = one()\n  varargout{1} = 7;\nend\nfunction varargout = bad()\n  varargout = 3;\nend\nfunction r = h(a)\n  r = a;\nend").unwrap();
+    assert_eq!(it.eval("one()").unwrap(), "ans = 7\n");
+    assert!(it.eval("[u, v] = one();").unwrap_err().message.contains("varargout has too few elements"));
+    assert!(it.eval("x = bad();").unwrap_err().message.contains("varargout must be a cell array"));
+    assert!(it.eval("h(1, 2)").unwrap_err().hint.unwrap().contains("varargin"));
+}
