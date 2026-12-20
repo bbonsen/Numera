@@ -37,6 +37,9 @@ pub enum Model {
     /// PID controller, always stored with parallel gains; `form` picks the display.
     /// Discrete controllers use forward-Euler integrator and derivative.
     Pid { kp: f64, ki: f64, kd: f64, tf: f64, form: PidForm },
+    /// State space with internal delays (continuous): the core `[A, [B1 B2]; [C1; C2], [D11 D12; D21 D22]]`
+    /// closed through w_i(t) = z_i(t - tau_i). See `delay.rs`.
+    Lft { a: Matrix, b: Matrix, c: Matrix, d: Matrix, tau: Vec<f64> },
 }
 
 /// An LTI system. `ts` is 0 for continuous time, the sample time otherwise.
@@ -63,6 +66,11 @@ fn siso_only(what: &str, (p, m): (usize, usize)) -> Error {
 fn delay_error(what: &str) -> Error {
     Error::msg(format!("{what} with a time delay is not a rational system"))
         .hint("approximate the delay first with pade(sys), e.g. feedback(pade(G, 3), 1)")
+}
+
+fn internal_error(what: &str) -> Error {
+    Error::msg(format!("{what} is not available for a system with internal time delays (a delay inside a loop)"))
+        .hint("approximate the delays with pade(sys, N) to get a rational model")
 }
 
 fn new(model: Model, ts: f64) -> Lti {
@@ -150,13 +158,27 @@ impl Lti {
         Ok(new(Model::Pid { kp, ki, kd, tf, form }, ts))
     }
 
+    /// A system with internal delays; see `Model::Lft`.
+    pub fn lft(a: Matrix, b: Matrix, c: Matrix, d: Matrix, tau: Vec<f64>, ts: f64) -> Lti {
+        new(Model::Lft { a, b, c, d, tau }, ts)
+    }
+    pub fn internal_delays(&self) -> Vec<f64> {
+        match &self.model {
+            Model::Lft { tau, .. } => tau.clone(),
+            _ => Vec::new(),
+        }
+    }
+    pub fn is_lft(&self) -> bool {
+        matches!(self.model, Model::Lft { .. })
+    }
+
     // ------------------------------------------------------------ properties
 
     pub fn kind(&self) -> Kind {
         match self.model {
             Model::Tf { .. } | Model::TfMat { .. } => Kind::Tf,
             Model::Zpk { .. } => Kind::Zpk,
-            Model::Ss { .. } => Kind::Ss,
+            Model::Ss { .. } | Model::Lft { .. } => Kind::Ss,
             Model::Pid { .. } => Kind::Pid,
         }
     }
@@ -181,6 +203,7 @@ impl Lti {
     pub fn io(&self) -> (usize, usize) {
         match &self.model {
             Model::Ss { d, .. } => (d.rows, d.cols),
+            Model::Lft { d, tau, .. } => (d.rows - tau.len(), d.cols - tau.len()),
             Model::TfMat { rows, cols, .. } => (*rows, *cols),
             _ => (1, 1),
         }
@@ -196,6 +219,7 @@ impl Lti {
             Model::Zpk { z, p, .. } => z.is_empty() && p.is_empty(),
             Model::Ss { a, .. } => a.rows == 0,
             Model::Pid { ki, kd, .. } => *ki == 0.0 && *kd == 0.0,
+            Model::Lft { .. } => false,
         }
     }
 
@@ -212,7 +236,7 @@ impl Lti {
         if self.out_delay.is_empty() { vec![0.0; self.io().0] } else { self.out_delay.clone() }
     }
     pub fn has_delay(&self) -> bool {
-        self.in_delay.iter().chain(&self.out_delay).any(|d| *d != 0.0)
+        self.is_lft() || self.in_delay.iter().chain(&self.out_delay).any(|d| *d != 0.0)
     }
     /// Total delay of a SISO system.
     pub fn siso_delay(&self) -> f64 {
@@ -224,6 +248,14 @@ impl Lti {
     /// Set the delays (seconds). SISO systems keep their whole delay on the input.
     pub fn with_delays(mut self, input: Vec<f64>, output: Vec<f64>) -> Result<Lti> {
         let (p, m) = self.io();
+        if self.is_lft() {
+            if input.iter().chain(&output).any(|d| *d != 0.0) {
+                let din = Lti::gain_matrix(&la::eye(m), 0.0).with_delays(if input.is_empty() { vec![0.0; m] } else { input }, vec![])?;
+                let dout = Lti::gain_matrix(&la::eye(p), 0.0).with_delays(vec![], if output.is_empty() { vec![0.0; p] } else { output })?;
+                return series(&series(&din, &self)?, &dout);
+            }
+            return Ok(self);
+        }
         let input = if input.is_empty() { vec![0.0; m] } else { input };
         let output = if output.is_empty() { vec![0.0; p] } else { output };
         if input.len() != m {
@@ -262,6 +294,7 @@ impl Lti {
             Model::TfMat { .. } => Err(siso_only("tfdata", self.io())),
             Model::Zpk { z, p, k } => Ok((poly::scale(&poly::from_roots(z), *k), poly::from_roots(p))),
             Model::Pid { kp, ki, kd, tf, .. } => pid_tf(*kp, *ki, *kd, *tf, self.ts),
+            Model::Lft { .. } => Err(internal_error("a transfer function")),
             Model::Ss { a, b, c, d } => {
                 self.require_siso("a transfer function")?;
                 ss_siso_tf(a, b, c, d)
@@ -296,6 +329,7 @@ impl Lti {
     pub fn ss_data(&self) -> Result<SsData> {
         match &self.model {
             Model::Ss { a, b, c, d } => Ok((a.clone(), b.clone(), c.clone(), d.clone())),
+            Model::Lft { .. } => Err(internal_error("a delay-free state-space model")),
             Model::TfMat { rows, cols, num, den } => {
                 // realize every entry, then remove the redundant states
                 let mut parts = Vec::new();
@@ -376,6 +410,7 @@ impl Lti {
             Model::Ss { a, .. } => la::eigs(a),
             Model::TfMat { .. } => la::eigs(&self.ss_data()?.0),
             Model::Pid { .. } => poly::roots(&self.tf_data()?.1),
+            Model::Lft { .. } => Err(internal_error("pole")),
         }
     }
 
@@ -383,6 +418,7 @@ impl Lti {
     pub fn zeros(&self) -> Result<Vec<(f64, f64)>> {
         match &self.model {
             Model::Zpk { z, .. } => Ok(z.clone()),
+            Model::Lft { .. } => Err(internal_error("zero")),
             _ if !self.is_siso() => {
                 let (a, b, c, d) = self.ss_data()?;
                 la::tzero(&a, &b, &c, &d)
@@ -396,6 +432,9 @@ impl Lti {
 
     /// Frequency response of a SISO system at the complex point `s` (or `z`), delay included.
     pub fn eval(&self, s: poly::C) -> Result<poly::C> {
+        if self.is_lft() {
+            return Ok(super::delay::freq(&super::delay::parts(self)?, s)[0][0]);
+        }
         let g = match &self.model {
             Model::Zpk { z, p, k } => {
                 let f = |v: &[(f64, f64)]| v.iter().fold(poly::C::new(1.0, 0.0), |acc, &r| acc * (s - r.into()));
@@ -416,6 +455,9 @@ impl Lti {
     }
 
     pub fn dcgain(&self) -> Result<Matrix> {
+        if self.is_lft() {
+            return super::delay::zero_delay(self)?.dcgain();
+        }
         if !self.is_siso() {
             let (a, b, c, d) = self.ss_data()?;
             // G(0) = D - C A^-1 B, or G(1) = D + C (I - A)^-1 B
@@ -548,6 +590,19 @@ impl Lti {
                 let what = if *form == PidForm::Standard { "standard-form PID controller" } else { "parallel-form PID controller" };
                 let time = if disc { format!(", discrete, Ts = {}", fmt_c(self.ts)) } else { String::new() };
                 format!("{head}{siso_delay}{s}\n  with {}\n  ({what}{time})\n", vals.join(", "))
+            }
+            Model::Lft { a, tau, .. } => {
+                let (p, m) = self.io();
+                let plural = |k: usize, w: &str| format!("{k} {w}{}", if k == 1 { "" } else { "s" });
+                let lead = if name.is_empty() { String::new() } else { format!("{name} = ") };
+                let list = tau.iter().map(|x| fmt_c(*x)).collect::<Vec<_>>().join(" ");
+                format!(
+                    "{lead}state-space model with internal delays: {}, {}, {} (continuous)\n  Internal delays: [{list}] s\n  (exact in step, lsim, bode, nyquist, margin; pade({}) gives a rational model)\n",
+                    plural(a.rows, "state"),
+                    plural(m, "input"),
+                    plural(p, "output"),
+                    if name.is_empty() { "sys" } else { name }
+                )
             }
             Model::Ss { a, b, c, d } => {
                 let (p, m) = self.io();
@@ -748,6 +803,23 @@ fn back(r: Lti, kind: Kind) -> Result<Lti> {
     if kind == Kind::Ss { Ok(r) } else { r.to_kind(kind) }
 }
 
+/// Interconnection with delays that do not reduce to input/output delays. Continuous:
+/// exact internal delays. Discrete: delays become z^-k states, which is exact too.
+fn delay_connect(op: super::delay::Op, g1: &Lti, g2: &Lti, ts: f64) -> Result<Lti> {
+    use super::delay::Op;
+    let retime = |g: &Lti| -> Lti { if g.is_static() && !g.has_delay() { Lti { ts, ..g.clone() } } else { g.clone() } };
+    let (g1, g2) = (retime(g1), retime(g2));
+    if ts > 0.0 {
+        let (r1, r2) = (pade(&g1, 0)?, pade(&g2, 0)?);
+        return match op {
+            Op::Series => series(&r1, &r2),
+            Op::Parallel(s) => parallel(&r1, &r2, s),
+            Op::Feedback(s) => feedback(&r1, &r2, s),
+        };
+    }
+    super::delay::connect(op, &g1, &g2)
+}
+
 /// `g2 ∘ g1`: the output of g1 drives g2.
 pub fn series(g1: &Lti, g2: &Lti) -> Result<Lti> {
     let ts = common_ts(g1, g2)?;
@@ -758,8 +830,8 @@ pub fn series(g1: &Lti, g2: &Lti) -> Result<Lti> {
     // delays between the two systems must be equal on every channel, so they can move to the input
     let internal: Vec<f64> = g1.out_delays().iter().zip(g2.in_delays()).map(|(a, b)| a + b).collect();
     let dly = internal.first().copied().unwrap_or(0.0);
-    if internal.iter().any(|x| (x - dly).abs() > 1e-12 * dly.max(1.0)) {
-        return Err(Error::msg("series: the delays between the two systems differ from channel to channel").hint("approximate them with pade(sys) first"));
+    if g1.is_lft() || g2.is_lft() || internal.iter().any(|x| (x - dly).abs() > 1e-12 * dly.max(1.0)) {
+        return delay_connect(super::delay::Op::Series, g1, g2, ts);
     }
     let in_d: Vec<f64> = g1.in_delays().iter().map(|x| x + dly).collect();
     let out_d = g2.out_delays();
@@ -793,8 +865,8 @@ pub fn parallel(g1: &Lti, g2: &Lti, sign: f64) -> Result<Lti> {
         return Err(Error::msg(format!("parallel: the systems have different sizes ({p1}×{m1} and {p2}×{m2} outputs × inputs)")));
     }
     let same = |a: Vec<f64>, b: Vec<f64>| a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-12 * x.max(1.0));
-    if !same(g1.in_delays(), g2.in_delays()) || !same(g1.out_delays(), g2.out_delays()) {
-        return Err(delay_error("a sum of systems with different delays"));
+    if g1.is_lft() || g2.is_lft() || !same(g1.in_delays(), g2.in_delays()) || !same(g1.out_delays(), g2.out_delays()) {
+        return delay_connect(super::delay::Op::Parallel(sign), g1, g2, ts);
     }
     let (in_d, out_d) = (g1.in_delays(), g1.out_delays());
     let (g1, g2) = (g1.without_delays(), g2.without_delays());
@@ -824,7 +896,10 @@ pub fn parallel(g1: &Lti, g2: &Lti, sign: f64) -> Result<Lti> {
 pub fn feedback(g: &Lti, h: &Lti, sign: f64) -> Result<Lti> {
     let ts = common_ts(g, h)?;
     if g.has_delay() || h.has_delay() {
-        return Err(delay_error("a feedback loop"));
+        if g.io().1 != h.io().0 || h.io().1 != g.io().0 {
+            return Err(Error::msg("feedback: the sizes do not match (H must map the outputs of G back to its inputs)"));
+        }
+        return delay_connect(super::delay::Op::Feedback(sign), g, h, ts);
     }
     let kind = result_kind(g, h);
     if kind == Kind::Ss || !g.is_siso() || !h.is_siso() {
@@ -869,6 +944,7 @@ pub fn inverse(g: &Lti) -> Result<Lti> {
             Lti::tf(den, num, g.ts)
         }
         Model::Pid { .. } => inverse(&g.to_kind(Kind::Tf)?),
+        Model::Lft { .. } => Err(internal_error("an inverse")),
         Model::Zpk { z, p, k } => {
             if *k == 0.0 {
                 return Err(Error::msg("cannot invert a zero system"));
@@ -925,6 +1001,9 @@ pub fn index(g: &Lti, rows: &[usize], cols: &[usize]) -> Result<Lti> {
     let (p, m) = g.io();
     if rows.iter().any(|&r| r >= p) || cols.iter().any(|&c| c >= m) {
         return Err(Error::msg(format!("index exceeds the system's size ({p} outputs × {m} inputs)")).hint("G(i, j) picks output i and input j"));
+    }
+    if g.is_lft() {
+        return super::delay::index(g, rows, cols);
     }
     let pick = |v: Vec<f64>, idx: &[usize]| idx.iter().map(|&i| v[i]).collect::<Vec<f64>>();
     let (ind, outd) = (pick(g.in_delays(), cols), pick(g.out_delays(), rows));
@@ -1040,6 +1119,7 @@ pub fn concat(blocks: &[Vec<Lti>]) -> Result<Lti> {
 /// Remove cancelling poles and zeros (SISO) or redundant states (state space).
 pub fn minreal(g: &Lti, tol: f64) -> Result<Lti> {
     match &g.model {
+        Model::Lft { .. } => Ok(g.clone()),
         Model::Ss { a, b, c, d } => {
             let (a, b, c) = la::minreal_ss(a, b, c, tol)?;
             Ok(Lti::ss(a, b, c, d.clone(), g.ts)?.copy_delays(g))
@@ -1093,6 +1173,9 @@ pub fn pade(g: &Lti, n: usize) -> Result<Lti> {
     if !g.has_delay() {
         return Ok(g.clone());
     }
+    if g.is_lft() {
+        return super::delay::pade(g, n);
+    }
     let block = |d: f64| -> Result<Lti> {
         if d == 0.0 {
             return Ok(Lti::gain(1.0, g.ts));
@@ -1135,6 +1218,9 @@ fn check_delay_samples(g: &Lti, ts: f64) -> Result<()> {
 pub fn c2d(g: &Lti, ts: f64, method: &str) -> Result<Lti> {
     if g.is_discrete() {
         return Err(Error::msg("the system is already discrete").hint("use d2c(sys) to go back to continuous time"));
+    }
+    if g.is_lft() {
+        return Err(internal_error("c2d"));
     }
     if ts <= 0.0 || !ts.is_finite() {
         return Err(Error::msg("the sample time must be a positive number"));

@@ -7,11 +7,14 @@
 //! accept the same two forms.
 
 pub mod analysis;
+pub mod delay;
 pub mod design;
+pub mod ident;
 pub mod la;
 pub mod lti;
 pub mod pid;
 pub mod poly;
+pub mod reduce;
 
 pub use lti::{Kind, Lti, Model};
 
@@ -189,7 +192,8 @@ pub fn get_field(g: &Lti, name: &str) -> Result<Value> {
     Ok(match (name.to_lowercase().as_str(), pid) {
         ("inputdelay", _) => col(g.in_delays()),
         ("outputdelay", _) => col(g.out_delays()),
-        ("iodelay", _) if g.is_siso() => Value::scalar(g.siso_delay()),
+        ("iodelay", _) if g.is_siso() && !g.is_lft() => Value::scalar(g.siso_delay()),
+        ("internaldelay", _) => col(g.internal_delays()),
         ("ts", _) => Value::scalar(g.ts),
         ("a" | "b" | "c" | "d", _) => {
             let (a, b, c, d) = g.ss_data()?;
@@ -206,7 +210,7 @@ pub fn get_field(g: &Lti, name: &str) -> Result<Value> {
         ("n", Some(p)) => Value::scalar(if p.3 == 0.0 { f64::INFINITY } else { p.2 / p.0 / p.3 }),
         _ => {
             return Err(Error::msg(format!("a {} model has no property \"{name}\"", g.type_name()))
-                .hint("properties: InputDelay, OutputDelay, IODelay, Ts, A, B, C, D, num, den; PID: Kp, Ki, Kd, Tf, Ti, Td, N"))
+                .hint("properties: InputDelay, OutputDelay, IODelay, InternalDelay, Ts, A, B, C, D, num, den; PID: Kp, Ki, Kd, Tf, Ti, Td, N"))
         }
     })
 }
@@ -482,8 +486,10 @@ fn bode(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value
         let w = clip_nyquist(g, &w);
         let (mag, ph) = FreqResp::new(g)?.bode(&w);
         mp.series.push(Series { x: w.clone(), y: mag.iter().map(|m| 20.0 * m.log10()).collect(), label: label(&gs, i), kind: PlotKind::Line });
-        pp.series.push(Series { x: w, y: ph, label: None, kind: PlotKind::Line });
+        // labelled for the hover readout; the magnitude panel carries the legend
+        pp.series.push(Series { x: w, y: ph, label: label(&gs, i), kind: PlotKind::Line });
     }
+    pp.legend_loc = crate::plot::LegendLoc::Hidden;
     it.push_figure(Figure { title: Some("Bode diagram".into()), panels: vec![mp, pp], ..Default::default() });
     Ok(vec![])
 }
@@ -1145,5 +1151,145 @@ fn register_next(it: &mut Interpreter) {
         "pzmap",
         "pzmap(sys) — pole-zero map (x poles, o zeros; MIMO: transmission zeros); pzmap(G1, G2) overlays.\n  [p, z] = pzmap(sys) returns the poles and zeros.",
         pzmap,
+    );
+    register_more(it);
+}
+
+// ------------------------------------------------------------ identification, reduction, loop analysis
+
+fn data_vec(a: &[Value], i: usize, what: &str) -> Result<Vec<f64>> {
+    let m = arg(a, i)?.to_matrix()?;
+    if !m.is_vector() && !m.is_empty() {
+        return Err(Error::msg(format!("{what} must be a vector (one sample per element)")).hint("single-input single-output data only, for now"));
+    }
+    Ok(m.data)
+}
+
+fn order(a: &[Value], i: usize, what: &str) -> Result<usize> {
+    let v = arg(a, i).map_err(|_| Error::msg(format!("missing {what}")))?.as_scalar()?;
+    if v < 0.0 || v.fract() != 0.0 || v > 50.0 {
+        return Err(Error::msg(format!("{what} must be a whole number from 0 to 50")));
+    }
+    Ok(v as usize)
+}
+
+fn hsvd_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let g = sys_arg(&a, 0)?;
+    let h = reduce::hsvd(&g)?;
+    if nargout > 0 {
+        return Ok(vec![col(h)]);
+    }
+    let mut fig = axes("Hankel singular values", "state", "singular value");
+    fig.ylog = h.iter().all(|v| *v > 0.0) && !h.is_empty();
+    fig.series.push(Series { x: (1..=h.len()).map(|k| k as f64).collect(), y: h, label: None, kind: PlotKind::Bar });
+    it.push_figure(fig);
+    Ok(vec![])
+}
+
+fn loopsens_builtin(a: &[Value]) -> Result<Vec<Value>> {
+    let p = sys_arg(a, 0)?;
+    let c = sys_arg(a, 1)?;
+    let input = match opt_str(a, 2).as_deref() {
+        None | Some("output") => false,
+        Some("input") => true,
+        Some(other) => return Err(Error::msg(format!("unknown side \"{other}\"")).hint("use \"output\" (default) or \"input\"")),
+    };
+    // loop broken at the plant output (Lo = P C) or input (Li = C P)
+    let l = if input { lti::series(&p, &c)? } else { lti::series(&c, &p)? };
+    let n = l.io().0;
+    let eye = Lti::gain_matrix(&Matrix::eye(n, n), l.ts);
+    let sens = lti::feedback(&eye, &l, -1.0)?;
+    let comp = lti::feedback(&l, &eye, -1.0)?;
+    let ps = lti::feedback(&p, &c, -1.0)?;
+    let cs = lti::feedback(&c, &p, -1.0)?;
+    Ok(vec![sys_val(sens), sys_val(comp), sys_val(l), sys_val(ps), sys_val(cs)])
+}
+
+fn allmargin_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let g = sys_arg(&a, 0)?;
+    let (gms, pms) = analysis::all_margins(&g)?;
+    let dms: Vec<(f64, f64)> = pms.iter().map(|&(pm, w)| (analysis::delay_margin(pm, w, g.ts), w)).collect();
+    let rational = lti::pade(&g, 6)?;
+    let stable = lti::feedback(&rational, &Lti::gain_matrix(&Matrix::eye(g.io().1, g.io().0), g.ts), -1.0).and_then(|cl| analysis::is_stable(&cl)).unwrap_or(false);
+    let row = |v: &[(f64, f64)], k: usize| Value::Num(Matrix::row_vec(v.iter().map(|x| if k == 0 { x.0 } else { x.1 }).collect()));
+    if nargout > 0 {
+        return Ok(vec![row(&gms, 0), row(&gms, 1), row(&pms, 0), row(&pms, 1), row(&dms, 0), row(&dms, 1), Value::boolean(stable)]);
+    }
+    let f = |x: f64| lti::fmt_c((x * 10000.0).round() / 10000.0);
+    let list = |v: &[(f64, f64)], unit: &str, conv: &dyn Fn(f64) -> f64| {
+        if v.is_empty() {
+            "    none\n".to_string()
+        } else {
+            v.iter().map(|&(m, w)| format!("    {} {unit} at {} rad/s\n", f(conv(m)), f(w))).collect()
+        }
+    };
+    let dunit = if g.is_discrete() { "samples" } else { "s" };
+    it.print(&format!(
+        "  Gain margins (phase crossovers):\n{}  Phase margins (gain crossovers):\n{}  Delay margins:\n{}  Closed loop stable: {}\n",
+        list(&gms, "dB", &|m| 20.0 * m.log10()),
+        list(&pms, "deg", &|m| m),
+        list(&dms, dunit, &|m| m),
+        if stable { "yes" } else { "no" }
+    ));
+    Ok(vec![])
+}
+
+fn register_more(it: &mut Interpreter) {
+    it.register(
+        "arx",
+        "[G, fit] = arx(y, u, Ts, [na nb nk]) — ARX model y[k] + a1 y[k-1] + … = b1 u[k-nk] + … fitted by least squares\n  to sampled output y and input u; G is a discrete transfer function, fit the simulation fit in percent.",
+        |_, a, _| {
+            let y = data_vec(&a, 0, "y")?;
+            let u = data_vec(&a, 1, "u")?;
+            let ts = arg(&a, 2)?.as_scalar()?;
+            let o = arg(&a, 3)?.to_matrix()?;
+            if o.numel() != 3 || o.data.iter().any(|v| *v < 0.0 || v.fract() != 0.0) {
+                return Err(Error::msg("the orders must be [na nb nk]: whole numbers").hint("e.g. arx(y, u, 0.1, [2 2 1])"));
+            }
+            let (g, fit) = ident::arx(&y, &u, ts, o.data[0] as usize, o.data[1] as usize, o.data[2] as usize)?;
+            Ok(vec![sys_val(g), Value::scalar(fit)])
+        },
+    );
+    it.register(
+        "tfest",
+        "[G, fit] = tfest(y, u, Ts, np) — continuous transfer function with np poles fitted to output y and input u\n  sampled every Ts (zero-order hold), by output-error least squares; tfest(y, u, Ts, np, nz) sets the zeros\n  (default np - 1). fit is the simulation fit in percent.",
+        |_, a, _| {
+            let y = data_vec(&a, 0, "y")?;
+            let u = data_vec(&a, 1, "u")?;
+            let ts = arg(&a, 2)?.as_scalar()?;
+            let np = order(&a, 3, "the number of poles")?;
+            let nz = if a.len() > 4 { order(&a, 4, "the number of zeros")? } else { np.saturating_sub(1) };
+            let (g, fit) = ident::tfest(&y, &u, ts, np, nz)?;
+            Ok(vec![sys_val(g), Value::scalar(fit)])
+        },
+    );
+    it.register(
+        "hsvd",
+        "hsvd(sys) — bar chart of the Hankel singular values (the energy of each balanced state);\n  h = hsvd(sys) returns them, largest first. Small values mark states balred can remove.",
+        hsvd_builtin,
+    );
+    it.register(
+        "balred",
+        "rsys = balred(sys, r) — reduce a stable system to r states by balanced truncation, keeping the DC gain\n  (singular perturbation); balred(sys, r, \"truncate\") keeps the high-frequency behaviour instead.",
+        |_, a, _| {
+            let g = sys_arg(&a, 0)?;
+            let r = order(&a, 1, "the reduced order")?;
+            let match_dc = match opt_str(&a, 2).as_deref() {
+                None | Some("matchdc") => true,
+                Some("truncate") => false,
+                Some(other) => return Err(Error::msg(format!("unknown method \"{other}\"")).hint("use \"matchdc\" (default) or \"truncate\"")),
+            };
+            Ok(vec![sys_val(reduce::balred(&g, r, match_dc)?)])
+        },
+    );
+    it.register(
+        "loopsens",
+        "[S, T, L, PS, CS] = loopsens(P, C) — loop transfer functions of the unity-feedback loop with plant P and\n  controller C, broken at the plant output: L = P C, S = 1/(1 + L), T = L/(1 + L), PS = P/(1 + C P) (load\n  disturbance to output) and CS = C/(1 + P C) (reference to control signal). loopsens(P, C, \"input\") breaks the loop at the\n  plant input (L = C P); the two sides only differ for MIMO loops.",
+        |_, a, _| loopsens_builtin(&a),
+    );
+    it.register(
+        "allmargin",
+        "allmargin(L) — every gain, phase and delay margin of the loop L, and whether the closed loop is stable.\n  [Gm, Wcg, Pm, Wcp, Dm, Wdm, stable] = allmargin(L) returns them (rows; Dm in seconds, in samples if discrete).",
+        allmargin_builtin,
     );
 }

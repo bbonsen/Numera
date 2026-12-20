@@ -20,7 +20,7 @@
     ["Typeset math", "latex show"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden diff int taylor solve jacobian hessian isAlways vpa double matlabFunction sym2poly poly2sym symvar"],
-    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade"],
+    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest"],
     ["Simulation", "simulate"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 
@@ -180,9 +180,18 @@ stepinfo(T)</pre>
 <pre class="ex">s = tf("s");
 P = 2 / (s * (0.5*s + 1));
 margin(4 * P)                % Bode plot with gain and phase margins</pre>
-<p>Models: <code>tf</code>, <code>zpk</code>, <code>ss</code> (continuous or discrete, <code>c2d</code>/<code>d2c</code>).
-Analysis: <code>pole</code>, <code>zero</code>, <code>dcgain</code>, <code>step</code>, <code>impulse</code>, <code>lsim</code>,
-<code>bode</code>, <code>nyquist</code>, <code>rlocus</code>. Design: <code>lqr</code>, <code>place</code>, <code>acker</code>.
+<pre class="ex">s = tf("s");
+P = exp(-0.2*s) / (s + 1)^2;   % plant with a dead time
+C = pidtune(P, "PID");         % loop shaping: 60° phase margin
+step(feedback(C * P, 1))       % exact delay inside the loop
+allmargin(C * P)</pre>
+<p>Models: <code>tf</code>, <code>zpk</code>, <code>ss</code>, <code>pid</code>/<code>pidstd</code> (continuous or discrete, <code>c2d</code>/<code>d2c</code>);
+MIMO as <code>[G11 G12; G21 G22]</code> with <code>G(i, j)</code>; time delays with <code>exp(-T*s)</code> or <code>"InputDelay"</code>, exact
+in loops too (<code>pade</code> approximates them).
+Analysis: <code>pole</code>, <code>zero</code>, <code>tzero</code>, <code>dcgain</code>, <code>step</code>, <code>impulse</code>, <code>lsim</code>,
+<code>bode</code>, <code>nyquist</code>, <code>nichols</code>, <code>sigma</code>, <code>pzmap</code>, <code>rlocus</code>, <code>margin</code>, <code>allmargin</code>, <code>loopsens</code>.
+Design: <code>lqr</code>, <code>place</code>, <code>acker</code>, <code>kalman</code>, <code>lqe</code>, <code>pidtune</code>.
+Models from data: <code>tfest</code>, <code>arx</code>. Reduction: <code>hsvd</code>, <code>balred</code>, <code>minreal</code>.
 See <code>examples/control.nmd</code>.</p>`,
     },
     {

@@ -269,12 +269,16 @@ pub fn kalman_gain(a: &Matrix, g: &Matrix, c: &Matrix, q: &Matrix, r: &Matrix, n
     };
     let has_n = nb.data.iter().any(|v| *v != 0.0);
     if discrete {
-        if has_n {
-            return Err(Error::msg("discrete Kalman design with correlated noise (N ≠ 0) is not supported yet"));
-        }
-        let x = dare(&a.transpose(), &c.transpose(), &qb, r)?;
+        // with a cross term, DARE on Ã = A - N̄ R⁻¹ C and Q̃ = Q̄ - N̄ R⁻¹ N̄'
+        let (ad, qd) = if has_n {
+            let rin = la::solve(r, &nb.transpose())?;
+            (la::sub(a, &mm(&rin.transpose(), c)?), la::symmetrize(&la::sub(&qb, &mm(&nb, &rin)?)))
+        } else {
+            (a.clone(), qb.clone())
+        };
+        let x = dare(&ad.transpose(), &c.transpose(), &qd, r)?;
         let s = la::add(&mm(c, &mm(&x, &c.transpose())?)?, r);
-        let l = mm(&mm(a, &mm(&x, &c.transpose())?)?, &la::inv(&s)?)?;
+        let l = mm(&la::add(&mm(a, &mm(&x, &c.transpose())?)?, &nb), &la::inv(&s)?)?;
         return Ok((l, x));
     }
     // cross term: Ã = A - N̄ R⁻¹ C, Q̃ = Q̄ - N̄ R⁻¹ N̄'

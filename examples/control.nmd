@@ -100,14 +100,26 @@ step(feedback(Cpid * P, 1))
 
 ## A delay in the loop
 
-Sensing over a network adds 0.1 s of dead time. `exp(-T*s)` is an exact delay: `bode` and
-`step` include it as it is. `feedback` needs a rational model, so `pade` approximates the
-delay first.
+Sensing over a network adds 0.1 s of dead time. `exp(-T*s)` is an exact delay, also inside
+the feedback loop: `step` solves the delay equation and `bode` evaluates $e^{-j\omega T}$
+directly. `allmargin` lists every crossing, and the delay margin says how much more dead time
+the loop tolerates.
 
 ```numera
 Pdel = exp(-0.1*s) * P
 nichols(Cpid * P, Cpid * Pdel)
-step(feedback(pade(Cpid * Pdel, 3), 1))
+Tdel = feedback(Cpid * Pdel, 1)
+step(feedback(Cpid * P, 1), Tdel)
+allmargin(Cpid * Pdel)
+```
+
+`loopsens` gives the other closed-loop transfer functions: the sensitivity $S$ (disturbance
+at the output), $T$, and $CS$ (from the reference to the motor voltage).
+
+```numera
+[S, T, L, PS, CS] = loopsens(P, Cpid);
+bode(S, T)
+step(CS, 1)
 ```
 
 ## Estimating the speed: a Kalman filter
@@ -134,4 +146,31 @@ G2 = [P, 0.5 / (s + 2); 0.2 / (s + 1), P]
 G2(2, 1)
 tzero(G2)
 sigma(G2)
+```
+
+## A model from measurements
+
+Suppose we did not know the plant. We drive the motor's speed with a square wave, record it
+at 100 Hz with some sensor noise, and fit a first-order model with `tfest`. (The speed is
+$\dot\theta$, so its transfer function is $sP(s)$.)
+
+```numera
+Ts = 0.01; t = 0:Ts:6;
+u = sign(sin(2*t));
+speed = lsim(s * P, u, t) + 0.02 * (sin(97*t) .* cos(31*t))';
+[Pest, fit] = tfest(speed, u, Ts, 1)
+lsim(Pest, u, t)
+```
+
+## A simpler model
+
+A flexible shaft adds a lightly damped mode far above the motor's bandwidth. The Hankel
+singular values show how little the extra states contribute, and `balred` removes them
+while keeping the steady-state gain.
+
+```numera
+Pflex = ss(10 / ((s + 1) * (s + 2)) * 400 / (s^2 + 4*s + 400));
+hsvd(Pflex)
+Pr = balred(Pflex, 2);
+bode(Pflex, Pr)
 ```
