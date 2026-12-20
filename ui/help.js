@@ -13,6 +13,8 @@
     ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double"],
     ["Creating & shaping arrays", "zeros ones eye rand randn rng linspace meshgrid repmat diag reshape horzcat transpose size length numel isempty find sort"],
     ["Structs & cells", "struct fieldnames isfield rmfield getfield setfield isstruct struct2cell cell iscell iscellstr cellfun arrayfun num2cell cell2mat deal"],
+    ["Maps & argument parsing", "containers.Map keys values isKey remove inputParser addRequired addOptional addParameter addParamValue parse"],
+    ["Type checks & validators", "isnumeric islogical isfloat isinteger isscalar isvector isrow iscolumn ismatrix isobject isa mustBeNumeric mustBeNumericOrLogical mustBePositive mustBeNonnegative mustBeInteger mustBeFinite mustBeNonempty mustBeText mustBeMember"],
     ["Complex numbers", "i j complex real imag conj angle isreal iscomplex"],
     ["Elementary math", "abs sign sqrt exp log log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh hypot floor ceil round fix mod rem deg2rad rad2deg isnan xor isequal"],
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
@@ -124,6 +126,21 @@ fieldnames(p)
 c = {1, "two", [3 4]};  % cell array: any values
 c{3}(2)
 cellfun(@numel, c)</pre>
+<h3>Maps</h3>
+<pre class="ex">m = containers.Map();   % text keys, any values
+m('pump') = 12;
+m('fan') = 3;
+keys(m)                 % sorted: {'fan', 'pump'}
+isKey(m, 'valve')</pre>
+<h3>Name-value arguments</h3>
+<pre class="ex">function r = area_of(w, varargin)
+  p = inputParser;
+  addRequired(p, 'w', @(x) isnumeric(x) && x > 0);
+  addParameter(p, 'Units', 'm', @ischar);
+  parse(p, w, varargin{:});
+  r = p.Results;
+end
+area_of(2, 'units', 'cm')</pre>
 <h3>Complex numbers</h3>
 <pre class="ex">z = 3 + 4i;
 [abs(z), angle(z)]

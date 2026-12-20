@@ -51,7 +51,14 @@ pub fn to_sym(v: &Value) -> Result<SymMatrix> {
             Ok(SymMatrix::new(a.rows, a.cols, parts))
         }
         Value::Time(t) => Err(crate::time::not_a_number(t.kind)),
-        Value::Complex(_) => Err(Error::msg("complex numbers are not supported in symbolic expressions yet")),
+        Value::Complex(z) => {
+            // a + b·i with the symbolic imaginary unit; exact parts where they have a short form
+            let parts = z.re.data.iter().zip(&z.im.data).map(|(&r, &i)| {
+                let im = if i == 0.0 { Expr::from_f64(0.0) } else { Expr::from_f64(i) * Expr::i() };
+                if r == 0.0 { im } else { Expr::from_f64(r) + im }
+            });
+            Ok(SymMatrix::new(z.re.rows, z.re.cols, parts.collect()))
+        }
         other => Err(Error::msg(format!("cannot turn a {} into a symbolic expression", other.type_name()))),
     }
 }
@@ -166,6 +173,28 @@ pub fn latex(m: &SymMatrix) -> String {
     format!("\\begin{{bmatrix}} {} \\end{{bmatrix}}", rows.join(" \\\\ "))
 }
 
+/// Numeric values of constant expressions, complex where an element is complex
+/// (`double(sym(1i)^2)`, `double(solve(x^2 + 1))`).
+pub fn to_value(m: &SymMatrix) -> Result<Value> {
+    let mut re = Vec::with_capacity(m.numel());
+    let mut im = Vec::with_capacity(m.numel());
+    for e in &m.data {
+        match eval::eval_const(e) {
+            Ok(z) => {
+                // round-off from evaluating in floating point: (1 + i)^2 is 2i, not 1e-16 + 2i
+                // (a part is dropped only next to a much larger other part, so 1e-15 stays)
+                re.push(if z.im != 0.0 && z.re.abs() <= 1e-12 * z.im.abs() { 0.0 } else { z.re });
+                im.push(if z.im.abs() <= 1e-12 * z.re.abs().max(1.0) { 0.0 } else { z.im });
+            }
+            Err(s) => {
+                return Err(Error::msg(format!("cannot use a symbolic expression as a number: it still contains {s}"))
+                    .hint("substitute values with subs(f, x, 2), or make a function with matlabFunction(f)"))
+            }
+        }
+    }
+    Ok(crate::complex::complex_val(Matrix::new(m.rows, m.cols, re), Matrix::new(m.rows, m.cols, im)))
+}
+
 /// Numeric values, if every element is a real constant.
 pub fn to_matrix(m: &SymMatrix) -> Result<Matrix> {
     let mut data = Vec::with_capacity(m.numel());
@@ -173,8 +202,8 @@ pub fn to_matrix(m: &SymMatrix) -> Result<Matrix> {
         match eval::eval_const(e) {
             Ok(z) if z.im.abs() <= 1e-12 * z.re.abs().max(1.0) => data.push(z.re),
             Ok(_) => {
-                return Err(Error::msg(format!("{e} is complex, and complex numbers are not a value type yet"))
-                    .hint("take real and imaginary parts symbolically, or keep the result symbolic"))
+                return Err(Error::msg(format!("{e} is complex, but a real number is needed here"))
+                    .hint("double(f) gives the complex value; real(f) and imag(f) its parts"))
             }
             Err(s) => {
                 return Err(Error::msg(format!("cannot use a symbolic expression as a number: it still contains {s}"))
@@ -1004,12 +1033,15 @@ pub fn register(it: &mut Interpreter) {
         "double(x) — numeric value: evaluates a symbolic expression without variables (sym(pi)/2 → 1.5708)",
         |_, a, _| {
             let v = arg(&a, 0)?;
-            Ok(vec![Value::Num(match v {
-                Value::Sym(m) => to_matrix(m)?,
-                // a string is read as a number (MATLAB); characters give their codes
-                Value::Str(s) => Matrix::scalar(s.trim().parse().unwrap_or(f64::NAN)),
-                other => other.to_matrix()?,
-            })])
+            Ok(vec![match v {
+                Value::Sym(m) => to_value(m)?,
+                v @ Value::Complex(_) => v.clone(),
+                v => Value::Num(match v {
+                    // a string is read as a number (MATLAB); characters give their codes
+                    Value::Str(s) => Matrix::scalar(s.trim().parse().unwrap_or(f64::NAN)),
+                    other => other.to_matrix()?,
+                }),
+            }])
         },
     );
     it.register(

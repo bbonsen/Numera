@@ -11,7 +11,14 @@ use crate::error::{Error, Result};
 /// `Some(None)` is a listed function without a limit, `None` an unlisted one.
 fn max_args(name: &str) -> Option<Option<usize>> {
     Some(Some(match name {
-        "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "toc" | "lasterr" | "path" | "gcf" => 0,
+        "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "toc" | "lasterr" | "path" | "gcf" | "inputParser" => 0,
+        // containers.Map, inputParser and type checks (language)
+        "keys" | "isnumeric" | "islogical" | "isfloat" | "isinteger" | "isscalar" | "isvector" | "isrow" | "iscolumn" | "ismatrix" | "isobject" |
+        "mustBeNumeric" | "mustBeNumericOrLogical" | "mustBePositive" | "mustBeNonnegative" | "mustBeInteger" | "mustBeFinite" | "mustBeNonempty" |
+        "mustBeText" => 1,
+        "values" | "isKey" | "remove" | "isa" | "mustBeMember" => 2,
+        "addRequired" => 3,
+        "addOptional" => 4,
         "eps" | "abs" | "sqrt" | "exp" | "log" | "log10" | "log2" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "floor" |
         "ceil" | "fix" | "sign" | "deg2rad" | "rad2deg" | "isnan" | "length" | "numel" | "isempty" | "inv" | "det" | "trace" | "transpose" | "svd" | "cond" |
         "pinv" | "chol" | "qr" | "lu" | "expm" | "poly" | "rng" | "disp" | "mat2str" | "str2num" | "class" | "run" | "cd" | "help" | "real" | "imag" | "conj"
@@ -41,7 +48,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
         "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
         | "heatmap" | "surf" | "mesh" | "quiver" | "figure" | "legend" | "axis" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve"
-        | "char" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" => return Some(None),
+        | "char" | "containers.Map" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" => return Some(None),
         _ => return None,
     }))
 }

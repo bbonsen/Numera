@@ -94,6 +94,8 @@ impl Interpreter {
         };
         crate::builtins::register_all(&mut it);
         crate::containers::register(&mut it);
+        crate::handles::register(&mut it);
+        crate::types::register(&mut it);
         crate::search_path::register(&mut it);
         crate::complex::register(&mut it);
         crate::symbolic::register(&mut it);
@@ -294,6 +296,7 @@ impl Interpreter {
                         .map(|c| crate::strings::value(a.rows, 1, (0..a.rows).map(|r| a.get(r, c).to_string()).collect()))
                         .collect(),
                     Value::Func(_) => return Err(Error::msg("Cannot iterate over a function handle")),
+                    Value::Handle(_) => return Err(Error::msg(format!("Cannot iterate over a {}", r.type_name())).hint("loop over its keys: for k = keys(m)")),
                     Value::Sys(_) => return Err(Error::msg("Cannot iterate over a system")),
                     Value::Table(_) => {
                         return Err(Error::msg("Cannot iterate over a table").hint("loop over row numbers: for k = 1:height(T)"))
@@ -461,6 +464,28 @@ impl Interpreter {
                     let a = self.eval_args(args)?;
                     return self.call_named(name, a, nargout);
                 }
+                if let Expr::Field(base, name) = callee.strip() {
+                    if self.is_package(base, "containers") && name == "Map" {
+                        let a = self.eval_args(args)?;
+                        return self.call_named("containers.Map", a, nargout);
+                    }
+                    let b = self.eval_expr(base)?;
+                    if let Value::Handle(h) = &b {
+                        // h.prop(args) indexes a property; h.method(args) calls method(h, args)
+                        if let Some(p) = crate::handles::property(&h.borrow(), name) {
+                            return Ok(vec![self.index_value(&p, args)?]);
+                        }
+                        let mut a = vec![b.clone()];
+                        a.extend(self.eval_args(args)?);
+                        return self.call_named(name, a, nargout);
+                    }
+                    let v = self.field_value(&b, name)?;
+                    if let Value::Func(f) = &v {
+                        let a = self.eval_args(args)?;
+                        return self.call_function(f, a, nargout);
+                    }
+                    return Ok(vec![self.index_value(&v, args)?]);
+                }
                 let v = self.eval_expr(callee)?;
                 if let Value::Func(f) = &v {
                     let a = self.eval_args(args)?;
@@ -481,11 +506,21 @@ impl Interpreter {
             }
             Expr::FuncHandle(n) => Value::Func(Rc::new(Function::Named(n.clone()))),
             Expr::Field(base, name) => {
+                if self.is_package(base, "containers") && name == "Map" {
+                    return self.call_named("containers.Map", vec![], nargout);
+                }
                 let v = self.eval_expr(base)?;
-                if let Value::Sys(g) = &v {
-                    crate::control::get_field(g, name)?
-                } else {
-                    return field_values(&v, name);
+                match &v {
+                    Value::Sys(g) => crate::control::get_field(g, name)?,
+                    Value::Handle(h) => {
+                        let p = crate::handles::property(&h.borrow(), name);
+                        match p {
+                            Some(p) => p,
+                            // m.keys, p.parse without parentheses call the method
+                            None => return self.call_named(name, vec![v.clone()], nargout),
+                        }
+                    }
+                    _ => return field_values(&v, name),
                 }
             }
             Expr::DynField(base, name) => {
@@ -536,6 +571,34 @@ impl Interpreter {
         match e.strip() {
             Expr::CellIndex(..) | Expr::Field(..) | Expr::DynField(..) => self.eval_multi(e, 1),
             _ => Ok(vec![self.eval_expr(e)?]),
+        }
+    }
+
+    /// Is `e` the bare name `pkg` with no variable of that name (`containers.Map`)?
+    fn is_package(&self, e: &Expr, pkg: &str) -> bool {
+        matches!(e.strip(), Expr::Ident(n) if n == pkg) && self.get_var(pkg).is_none()
+    }
+
+    /// `v.name` as one value (the first of a struct array's), for `v.name(args)`.
+    fn field_value(&mut self, v: &Value, name: &str) -> Result<Value> {
+        if let Value::Sys(g) = v {
+            return crate::control::get_field(g, name);
+        }
+        let mut vals = field_values(v, name)?;
+        if vals.is_empty() {
+            return Err(Error::msg(format!("`.{name}` of an empty struct array has no value")));
+        }
+        Ok(vals.swap_remove(0))
+    }
+
+    /// `m(key)` on a containers.Map.
+    fn index_handle(&mut self, h: &Rc<std::cell::RefCell<crate::handles::Handle>>, args: &[Expr]) -> Result<Value> {
+        let keys = self.eval_args(args)?;
+        let b = h.borrow();
+        match (&*b, keys.as_slice()) {
+            (crate::handles::Handle::Map(m), [k]) => m.get(k),
+            (crate::handles::Handle::Map(_), _) => Err(Error::msg("index a containers.Map with one key: m(key)").hint("for several keys use values(m, {k1, k2})")),
+            (other, _) => Err(Error::msg(format!("An {} cannot be indexed", other.class()))),
         }
     }
 
@@ -659,6 +722,10 @@ impl Interpreter {
                 if matches!(name, "error" | "rethrow") {
                     // no caret under a deliberate `error(…)` call
                     return Error { col: e.col.or(Some(0)), ..e };
+                }
+                // argument validation reports in MATLAB's words, with the function name inputParser was given
+                if name == "parse" || name.starts_with("mustBe") {
+                    return e;
                 }
                 if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } }
             })?;
@@ -876,6 +943,9 @@ impl Interpreter {
             let elems = p.data.iter().map(|&k| st.elems[k as usize - 1].clone()).collect();
             return Ok(struct_val(StructArray { rows: p.rows, cols: p.cols, fields: st.fields.clone(), elems }));
         }
+        if let Value::Handle(h) = v {
+            return self.index_handle(h, args);
+        }
         if let Value::Str(s) = v {
             // a string scalar indexes like a 1×1 string array: "abc"(1) is "abc"
             return self.index_strings(&crate::strings::StrArray { rows: 1, cols: 1, data: vec![s.clone()] }, args);
@@ -885,7 +955,7 @@ impl Interpreter {
             Value::Str(_) => unreachable!(),
             Value::Bool(m) => (m.clone(), false, true),
             Value::Num(m) => (m.clone(), false, false),
-            Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) => unreachable!(),
+            Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) | Value::Handle(_) => unreachable!(),
             Value::Sys(g) => {
                 let (p, m) = g.io();
                 let idx = self.resolve_index(args, (p, m))?;
@@ -1083,6 +1153,10 @@ impl Interpreter {
                     .hint(format!("set one element: s(k).{f} = value")))
             }
             Some(Value::Sys(g)) if rest.is_empty() => return crate::control::set_field(&g, f, &rhs),
+            Some(Value::Handle(h)) if rest.is_empty() => {
+                crate::handles::set_property(&h, f, &rhs)?;
+                return Ok(Value::Handle(h));
+            }
             Some(Value::Table(t)) => {
                 let col = match rest {
                     [] => rhs,
@@ -1157,6 +1231,20 @@ impl Interpreter {
                 return self.assign_strings(old.as_ref(), args, &rhs);
             }
             _ => {}
+        }
+        if let Some(Value::Handle(h)) = &cur {
+            // m(key) = v changes the map itself (a handle), so every copy sees it
+            let keys = self.eval_args(args)?;
+            let mut b = h.borrow_mut();
+            return match (&mut *b, keys.as_slice()) {
+                (crate::handles::Handle::Map(m), [k]) => {
+                    m.set(k, rhs)?;
+                    drop(b);
+                    Ok(Value::Handle(h.clone()))
+                }
+                (crate::handles::Handle::Map(_), _) => Err(Error::msg("assign into a containers.Map with one key: m(key) = value")),
+                (other, _) => Err(Error::msg(format!("An {} cannot be indexed", other.class()))),
+            };
         }
         let deleting = matches!(&rhs, Value::Num(m) if m.is_empty());
         match (&cur, &rhs) {

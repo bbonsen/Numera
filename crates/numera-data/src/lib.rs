@@ -159,7 +159,8 @@ fn column(name: &str, ty: &DataType, parts: &[&ArrayRef]) -> Result<Column> {
         let s = s.as_any().downcast_ref::<StringArray>().expect("cast to Utf8");
         out.extend((0..s.len()).map(|i| if s.is_null(i) { String::new() } else { s.value(i).to_string() }));
     }
-    Ok(Column::Str(out))
+    // complex values are written as text (3+4i)
+    Ok(numera_core::data::csv::complex_text_column(out.iter().map(String::as_str)).unwrap_or(Column::Str(out)))
 }
 
 fn from_batches(schema: &Schema, batches: &[RecordBatch]) -> Result<Table> {
@@ -185,6 +186,12 @@ fn to_batch(t: &Table) -> Result<RecordBatch> {
             Column::Str(v) => {
                 fields.push(Field::new(name, DataType::Utf8, false));
                 arrays.push(Arc::new(StringArray::from(v.clone())));
+            }
+            // Arrow has no complex type: complex cells are written as text, 3+4i
+            Column::Complex(re, im) => {
+                let text: Vec<String> = re.iter().zip(im).map(|(a, b)| numera_core::data::csv::complex_csv(*a, *b)).collect();
+                fields.push(Field::new(name, DataType::Utf8, false));
+                arrays.push(Arc::new(StringArray::from(text)));
             }
             Column::Time(k, v) => {
                 let us: Vec<Option<i64>> = v.iter().map(|&s| s.is_finite().then(|| (s * 1e6).round() as i64)).collect();
