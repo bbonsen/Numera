@@ -218,6 +218,12 @@ async function openFigures(r, place, keyOf) {
   return out;
 }
 
+// A file name for a plot: its title, if the SVG has one.
+function figureName(svg) {
+  const t = /font-weight="600">([^<]+)<\/text>/.exec(svg);
+  return t ? t[1].replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">") : "figure";
+}
+
 function figureLink(w) {
   const b = document.createElement("button");
   b.className = "figure-link";
@@ -248,7 +254,7 @@ function renderOutputs(cell) {
     f.innerHTML = svg; // produced by Numera's own SVG renderer
     box.appendChild(f);
     // figures from this session can be zoomed, panned and read (figures.js)
-    Figures.attach(f, cell.figureIds && cell.figureIds[i], call, (s) => { cell.figures[i] = s; });
+    Figures.attach(f, cell.figureIds && cell.figureIds[i], call, (s) => { cell.figures[i] = s; }, { name: figureName(svg) });
   });
   $(".count", cell.el).textContent = cell.count ? `[${cell.count}]` : "";
 }
@@ -868,7 +874,7 @@ async function consoleRunNow(code) {
       const d = document.createElement("div");
       d.innerHTML = svg;
       $("#consoleLog").appendChild(d);
-      Figures.attach(d, r.figure_ids && r.figure_ids[i], call);
+      Figures.attach(d, r.figure_ids && r.figure_ids[i], call, null, { name: figureName(svg) });
     });
     $("#consoleLog").scrollTop = $("#consoleLog").scrollHeight;
   } catch (e) {

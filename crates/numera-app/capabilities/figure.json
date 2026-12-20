@@ -3,5 +3,5 @@
   "identifier": "figure",
   "description": "Permissions for plot windows",
   "windows": ["figure-*"],
-  "permissions": ["core:event:default"]
+  "permissions": ["core:event:default", "dialog:default"]
 }

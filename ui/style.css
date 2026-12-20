@@ -30,7 +30,7 @@
   --error: #ff8787;
   --error-bg: #2b1d20;
 }
-[data-theme="dark"] .cell .outputs svg, [data-theme="dark"] .console-log svg, [data-theme="dark"] .rendered img { filter: invert(0.92) hue-rotate(180deg); }
+[data-theme="dark"] .cell .outputs svg:not(.icon), [data-theme="dark"] .console-log svg:not(.icon), [data-theme="dark"] .rendered img { filter: invert(0.92) hue-rotate(180deg); }
 :root[data-theme="dark"] { color-scheme: dark; }
 
 * { box-sizing: border-box; }
@@ -214,15 +214,15 @@ main.notebook::after { content: ""; display: block; height: 120px; }
 .outputs pre { margin: 0 0 6px; padding: 8px 12px; font: calc(var(--code-size) - 0.5px)/1.5 var(--mono); white-space: pre-wrap; border-left: 3px solid var(--line); }
 .outputs pre.error { color: var(--error); background: var(--error-bg); border-left-color: var(--error); border-radius: 0 6px 6px 0; }
 .outputs figure { margin: 6px 0; }
-.outputs svg { max-width: 100%; height: auto; display: block; border-radius: 6px; border: 1px solid var(--line); }
+.outputs svg:not(.icon) { max-width: 100%; height: auto; display: block; border-radius: 6px; border: 1px solid var(--line); }
 
 /* a plot that opened in its own window: the link in its place, and the window itself */
 .figure-link { display: block; margin: 6px 0; color: var(--accent); font: 13px/1.4 var(--sans); text-align: left; }
-body.figure-window { display: block; padding: 12px; }
+body.figure-window { padding: 10px 12px 12px; }
 .figure-window #figure, .figure-window .nm-figure-svg { width: 100%; height: 100%; max-width: none; }
-.figure-window #figure svg { width: 100%; height: 100%; max-width: none; display: block; }
+.figure-window #figure svg:not(.icon) { width: 100%; height: 100%; max-width: none; display: block; }
 .figure-window .figure-error { color: var(--muted); display: grid; place-items: center; }
-[data-theme="dark"] .figure-window #figure svg { filter: invert(0.92) hue-rotate(180deg); }
+[data-theme="dark"] .figure-window #figure svg:not(.icon) { filter: invert(0.92) hue-rotate(180deg); }
 
 /* interactive figures (figures.js) */
 .nm-figure { position: relative; width: fit-content; max-width: 100%; }
@@ -243,14 +243,44 @@ body.figure-window { display: block; padding: 12px; }
   margin: -6px 0 0 -6px; border: 2px solid; border-radius: 50%; background: #fff;
 }
 .nm-band { position: absolute; display: none; pointer-events: none; border: 1px dashed #3b5bdb; background: rgba(59,91,219,.08); }
-.nm-tools { position: absolute; top: 6px; right: 6px; display: flex; gap: 4px; opacity: 0; transition: opacity .12s; }
-.nm-figure:hover .nm-tools { opacity: 1; }
-.nm-tools .nm-reset { display: none; }
-.nm-figure.zoomed .nm-tools .nm-reset { display: inline-block; }
-.nm-tools button, .nm-tools .nm-help {
-  font: 12px/1 var(--sans); color: #374151; background: #fff; border: 1px solid #d1d5db; border-radius: 5px; padding: 3px 7px; cursor: pointer;
+/* the plot's icon bar: on hover over an inline plot, always at the top of a plot window */
+.nm-tools {
+  position: absolute; top: 6px; right: 6px; z-index: 4; display: flex; align-items: center; gap: 1px; padding: 2px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 7px; box-shadow: 0 2px 8px rgba(0,0,0,.12);
+  opacity: 0; pointer-events: none; transition: opacity .12s;
 }
+.nm-figure:hover .nm-tools, .nm-tools:focus-within { opacity: 1; pointer-events: auto; }
+.nm-tools .nm-tool, .nm-tools .nm-help {
+  display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0;
+  border: none; border-radius: 5px; background: none; color: var(--muted);
+}
+.nm-tools .nm-tool:hover { background: var(--accent-soft); color: var(--accent); }
+.nm-tools .icon { width: 16px; height: 16px; }
 .nm-tools .nm-help { cursor: help; }
+.nm-tools .nm-sep { width: 1px; height: 16px; background: var(--line); margin: 0 3px; }
+/* a plot window: the bar above the plot, the plot fills the rest */
+body.figure-window { display: flex; flex-direction: column; height: 100vh; }
+.figure-window #figure.nm-figure { display: flex; flex-direction: column; width: 100%; flex: 1; min-height: 0; }
+.nm-figure.in-window .nm-tools { position: static; order: -1; align-self: flex-start; opacity: 1; pointer-events: auto; box-shadow: none; margin-bottom: 8px; }
+.figure-window #figure.nm-figure .nm-figure-svg { flex: 1; min-height: 0; }
+/* the edit dialog */
+.nm-dialog { border: 1px solid var(--line); border-radius: 10px; padding: 0; background: var(--panel); color: var(--text); box-shadow: 0 12px 40px rgba(0,0,0,.3); max-width: min(640px, 94vw); }
+.nm-dialog::backdrop { background: rgba(0,0,0,.25); }
+.nm-dialog form { display: flex; flex-direction: column; gap: 9px; padding: 16px 18px; font: 13.5px/1.4 var(--sans); }
+.nm-dialog h3 { margin: 0 0 2px; font-size: 15px; }
+.nm-dialog fieldset { border: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.nm-dialog label { display: grid; grid-template-columns: 86px 1fr; align-items: center; gap: 8px; color: var(--muted); }
+.nm-dialog label.check { display: flex; color: var(--text); }
+.nm-dialog input:not([type]), .nm-dialog input[type="number"], .nm-dialog select {
+  font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 7px; min-width: 0;
+}
+.nm-dialog input[type="color"] { width: 38px; height: 26px; padding: 0 2px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); }
+.nm-lines { border-collapse: collapse; width: 100%; margin-top: 4px; }
+.nm-lines th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; padding: 2px 6px 4px 0; }
+.nm-lines td { padding: 3px 6px 3px 0; }
+.nm-lines td.name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nm-lines input[type="number"] { width: 64px; }
+.nm-dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 
 .cell-tools {
   position: absolute; top: -12px; right: 24px; display: none; gap: 2px;
@@ -273,7 +303,7 @@ body.figure-window { display: block; padding: 12px; }
 .console-log .in::before { content: ">> "; color: var(--accent); }
 .console-log .out { white-space: pre-wrap; margin: 0 0 4px; }
 .console-log .err { white-space: pre-wrap; color: var(--error); margin: 0 0 4px; }
-.console-log svg { max-width: 520px; height: auto; border: 1px solid var(--line); border-radius: 6px; margin: 4px 0; display: block; }
+.console-log svg:not(.icon) { max-width: 520px; height: auto; border: 1px solid var(--line); border-radius: 6px; margin: 4px 0; display: block; }
 .console-input { display: flex; align-items: flex-start; gap: 6px; padding: 6px 12px 10px; border-top: 1px solid var(--line); }
 .console-input .prompt { font: calc(var(--code-size) - 0.5px)/1.6 var(--mono); color: var(--accent); padding-top: 2px; }
 .console-input textarea {
@@ -307,7 +337,7 @@ body.figure-window { display: block; padding: 12px; }
 .script-mode .outputs { margin: 0 0 0 calc(-2ch - 6px); } /* under the prompt */
 .script-mode .outputs pre { margin: 0 0 4px; padding: 0; border: none; font: inherit; }
 .script-mode .outputs pre.error { background: none; }
-.script-mode .outputs svg { max-width: min(520px, 100%); }
+.script-mode .outputs svg:not(.icon) { max-width: min(520px, 100%); }
 .script-mode .cell-tools { top: 0; right: 12px; z-index: 1; }
 .script-mode .cell.selected:not(:hover) .cell-tools { display: none; }
 .script-mode .inserter { max-width: none; height: 8px; z-index: 1; }

@@ -270,7 +270,7 @@ impl Figure {
         self.styles.get(i).cloned().unwrap_or_default()
     }
 
-    pub(crate) fn series_color(&self, i: usize) -> String {
+    pub fn series_color(&self, i: usize) -> String {
         let k = if self.layers_first { self.layers.len() + i } else { i };
         self.styles.get(i).and_then(|s| s.color.clone()).unwrap_or_else(|| PALETTE[k % PALETTE.len()].to_string())
     }
