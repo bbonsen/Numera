@@ -33,6 +33,8 @@ pub enum Value {
     Struct(Rc<crate::containers::StructArray>),
     /// Cell array (`{1, "two", [3 4]}`).
     Cell(Rc<crate::containers::CellArray>),
+    /// Complex array (`3 + 4i`); always has a non-zero imaginary part somewhere.
+    Complex(Rc<crate::complex::ComplexMatrix>),
 }
 
 impl Value {
@@ -44,7 +46,7 @@ impl Value {
     }
     pub fn type_name(&self) -> &'static str {
         match self {
-            Value::Num(_) => "double",
+            Value::Num(_) | Value::Complex(_) => "double",
             Value::Bool(_) => "logical",
             Value::Str(_) | Value::Strs(_) => "string",
             Value::Func(_) => "function_handle",
@@ -66,6 +68,7 @@ impl Value {
             Value::Table(_) => Err(table_as_number()),
             Value::Sym(m) => crate::symbolic::to_matrix(m),
             Value::Struct(_) | Value::Cell(_) => Err(container_as_number(self)),
+            Value::Complex(_) => Err(complex_as_real()),
         }
     }
     pub fn as_matrix(&self) -> Result<&Matrix> {
@@ -78,6 +81,7 @@ impl Value {
             Value::Sym(_) => Err(Error::msg("Expected a number or matrix, got a symbolic expression")
                 .hint("convert with double(f), or substitute values with subs(f, x, 2)")),
             Value::Struct(_) | Value::Cell(_) => Err(container_as_number(self)),
+            Value::Complex(_) => Err(complex_as_real()),
         }
     }
     pub fn as_scalar(&self) -> Result<f64> {
@@ -100,6 +104,7 @@ impl Value {
             Value::Strs(a) => !a.data.is_empty() && a.data.iter().all(|s| !s.is_empty()),
             Value::Func(_) | Value::Sys(_) | Value::Table(_) | Value::Struct(_) => true,
             Value::Cell(c) => c.numel() > 0,
+            Value::Complex(z) => z.numel() > 0 && z.re.data.iter().zip(&z.im.data).all(|(&r, &i)| r != 0.0 || i != 0.0),
             Value::Sym(m) => crate::symbolic::is_true(m),
         }
     }
@@ -114,6 +119,7 @@ impl Value {
             Value::Sym(m) => (m.rows, m.cols),
             Value::Struct(s) => (s.rows, s.cols),
             Value::Cell(c) => (c.rows, c.cols),
+            Value::Complex(z) => z.size(),
         }
     }
 
@@ -128,11 +134,16 @@ impl Value {
             Value::Sym(m) => crate::symbolic::display(m, name),
             Value::Struct(s) => crate::containers::display_struct(s, name),
             Value::Cell(c) => crate::containers::display_cell(c, name),
+            Value::Complex(z) => crate::complex::display(z, name),
             Value::Num(m) | Value::Bool(m) if m.is_empty() => format!("{name} = [](0×0)\n"),
             Value::Num(m) | Value::Bool(m) if m.is_scalar() => format!("{name} = {}\n", fmt_num(m.data[0])),
             Value::Num(m) | Value::Bool(m) => format!("{name} =\n\n{}\n", format_matrix(m)),
         }
     }
+}
+
+fn complex_as_real() -> Error {
+    Error::msg("Expected a real number, got a complex one").hint("take a real part with real(z), imag(z) or abs(z)")
 }
 
 fn container_as_number(v: &Value) -> Error {

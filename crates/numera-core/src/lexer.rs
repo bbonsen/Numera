@@ -5,6 +5,8 @@ use crate::error::{Error, Result};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
     Num(f64),
+    /// Imaginary literal: `4i` or `2.5j`.
+    Imag(f64),
     Str(String),
     /// Double-quoted string literal (makes string arrays in `[...]`).
     DStr(String),
@@ -33,7 +35,7 @@ const RAW_COMMANDS: &[&str] = &["print"];
 fn ends_value(t: Option<&Token>) -> bool {
     matches!(
         t.map(|t| &t.tok),
-        Some(Tok::Num(_) | Tok::Str(_) | Tok::DStr(_) | Tok::Ident(_) | Tok::Op(")" | "]" | "}" | "'" | ".'"))
+        Some(Tok::Num(_) | Tok::Imag(_) | Tok::Str(_) | Tok::DStr(_) | Tok::Ident(_) | Tok::Op(")" | "]" | "}" | "'" | ".'"))
     )
 }
 
@@ -114,6 +116,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             }
             let s: String = chars[start..i].iter().collect();
             let v: f64 = s.parse().map_err(|_| Error::msg(format!("Invalid number `{s}`")).at_line(line))?;
+            // `4i`, `2.5j`: an imaginary literal, unless the letter starts a longer name
+            if matches!(chars.get(i), Some('i' | 'j')) && !chars.get(i + 1).is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                i += 1;
+                toks.push(Token { tok: Tok::Imag(v), line, col });
+                continue;
+            }
             toks.push(Token { tok: Tok::Num(v), line, col });
             continue;
         }

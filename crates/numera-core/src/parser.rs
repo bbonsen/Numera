@@ -597,9 +597,12 @@ impl Parser {
                 self.index_depth = saved;
                 self.expect_op(")")?;
                 e = self.at(col, Expr::DynField(Box::new(e), Box::new(name)));
-            } else if self.is_op("'") || self.is_op(".'") {
+            } else if self.is_op("'") {
                 self.next();
                 e = Expr::Transpose(Box::new(e));
+            } else if self.is_op(".'") {
+                self.next();
+                e = Expr::DotTranspose(Box::new(e));
             } else {
                 return Ok(e);
             }
@@ -610,6 +613,7 @@ impl Parser {
         let col = self.col();
         match self.next() {
             Tok::Num(v) => Ok(Expr::Num(v)),
+            Tok::Imag(v) => Ok(Expr::Imag(v)),
             Tok::Str(s) => Ok(Expr::Str(s)),
             Tok::DStr(s) => Ok(Expr::DStr(s)),
             Tok::Ident(s) if s == "end" && self.index_depth > 0 => Ok(Expr::End),
@@ -720,6 +724,7 @@ fn to_lvalue(e: &Expr) -> Option<LValue> {
 fn describe(t: &Tok) -> String {
     match t {
         Tok::Num(v) => format!("number `{v}`"),
+        Tok::Imag(v) => format!("number `{v}i`"),
         Tok::Str(s) | Tok::DStr(s) => format!("string \"{s}\""),
         Tok::Ident(s) => format!("`{s}`"),
         Tok::Op(o) => format!("`{o}`"),

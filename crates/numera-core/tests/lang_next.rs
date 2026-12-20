@@ -266,3 +266,88 @@ fn function_files_on_the_search_path() {
     assert!(e.message.contains("not a folder"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Real and imaginary parts of a variable.
+fn cparts(it: &Interpreter, n: &str) -> (Vec<f64>, Vec<f64>) {
+    match it.get_var(n) {
+        Some(Value::Complex(z)) => (z.re.data.clone(), z.im.data.clone()),
+        Some(v) => {
+            let m = v.to_matrix().unwrap();
+            let z = vec![0.0; m.numel()];
+            (m.data, z)
+        }
+        None => panic!("no variable {n}"),
+    }
+}
+fn cclose(it: &Interpreter, n: &str, re: &[f64], im: &[f64]) {
+    let (r, i) = cparts(it, n);
+    let ok = r.len() == re.len() && r.iter().zip(re).chain(i.iter().zip(im)).all(|(a, b)| (a - b).abs() < 1e-12);
+    assert!(ok, "{n} = {r:?} + {i:?}i, expected {re:?} + {im:?}i");
+}
+
+#[test]
+fn complex_numbers() {
+    let it = run(
+        "z = 3 + 4i; a = abs(z); p = angle(1i); r = real(2 - 5j); m = imag(2 - 5j); c = conj(z);\n\
+         w = (1 + 2i) * (1 - 2i); q = (1 + 2i) / (3 - 4i); u = 1i^2; v = 3i^2;\n\
+         s = sqrt(-4); l = log(-1); e = exp(1i * pi); cube = (-8)^(1/3);\n\
+         M = [1 + 2i, 3; -1i, 4]; Mh = M'; Mt = M.'; el = M(2, 1); M(1, 2) = 5i;\n\
+         A = [1 1i; -1i 2]; b = [1; 1i]; x = A \\ b; res = norm(abs(A * x - b));\n\
+         P = A * A; Pi = A^-1 * A;\n\
+         t = sum([1i, 2, 3 - 1i]); pr = prod([1i, 1i]); cat = [1i, 2];\n\
+         eqs = [1i 2] == [1i 3]; isr = isreal(z); isr2 = isreal(5); cl = class(z);\n\
+         rt = roots([1 2 5]); ev = eig([0 1; -1 0]); back = poly(rt); pc = complex(1, 2);\n\
+         total = 0; for k = [1i, 2i], total = total + k; end\n\
+         i = 3; shadowed = 2 * i;",
+    );
+    cclose(&it, "z", &[3.0], &[4.0]);
+    cclose(&it, "a", &[5.0], &[0.0]);
+    cclose(&it, "p", &[std::f64::consts::FRAC_PI_2], &[0.0]);
+    cclose(&it, "r", &[2.0], &[0.0]);
+    cclose(&it, "m", &[-5.0], &[0.0]);
+    cclose(&it, "c", &[3.0], &[-4.0]);
+    assert!(matches!(it.get_var("w"), Some(Value::Num(_))), "results with no imaginary part are real");
+    cclose(&it, "w", &[5.0], &[0.0]);
+    cclose(&it, "q", &[-0.2], &[0.4]);
+    cclose(&it, "u", &[-1.0], &[0.0]);
+    cclose(&it, "v", &[-9.0], &[0.0]);
+    cclose(&it, "s", &[0.0], &[2.0]);
+    cclose(&it, "l", &[0.0], &[std::f64::consts::PI]);
+    let (er, ei) = cparts(&it, "e");
+    assert!((er[0] + 1.0).abs() < 1e-12 && ei[0].abs() < 1e-12);
+    cclose(&it, "cube", &[1.0], &[3f64.sqrt()]);
+    cclose(&it, "Mh", &[1.0, 3.0, 0.0, 4.0], &[-2.0, 0.0, 1.0, 0.0]);
+    cclose(&it, "Mt", &[1.0, 3.0, 0.0, 4.0], &[2.0, 0.0, -1.0, 0.0]);
+    cclose(&it, "el", &[0.0], &[-1.0]);
+    cclose(&it, "M", &[1.0, 0.0, 0.0, 4.0], &[2.0, -1.0, 5.0, 0.0]);
+    cclose(&it, "x", &[3.0, 0.0], &[0.0, 2.0]);
+    assert!(num(&it, "res")[0] < 1e-12);
+    cclose(&it, "P", &[2.0, 0.0, 0.0, 5.0], &[0.0, -3.0, 3.0, 0.0]);
+    cclose(&it, "Pi", &[1.0, 0.0, 0.0, 1.0], &[0.0, 0.0, 0.0, 0.0]);
+    cclose(&it, "t", &[5.0], &[0.0]);
+    cclose(&it, "pr", &[-1.0], &[0.0]);
+    cclose(&it, "cat", &[0.0, 2.0], &[1.0, 0.0]);
+    assert_eq!(num(&it, "eqs"), [1.0, 0.0]);
+    assert_eq!((num(&it, "isr"), num(&it, "isr2")), (vec![0.0], vec![1.0]));
+    assert_eq!(text(&it, "cl"), "double");
+    let (rr, ri) = cparts(&it, "rt");
+    assert!(rr.iter().all(|x| (x + 1.0).abs() < 1e-12) && (ri[0].abs() - 2.0).abs() < 1e-12 && (ri[0] + ri[1]).abs() < 1e-12);
+    cclose(&it, "ev", &[0.0, 0.0], &[1.0, -1.0]);
+    let back = num(&it, "back");
+    assert!(back.iter().zip([1.0, 2.0, 5.0]).all(|(a, b)| (a - b).abs() < 1e-12), "{back:?}");
+    cclose(&it, "pc", &[1.0], &[2.0]);
+    cclose(&it, "total", &[0.0], &[3.0]);
+    assert_eq!(num(&it, "shadowed"), [6.0], "a variable named i shadows the imaginary unit");
+
+    let mut it = Interpreter::new();
+    assert_eq!(it.eval("z = 3 - 4i").unwrap(), "z = 3 - 4i\n");
+    assert_eq!(it.eval("z = [1+2i, 3; 0.5i, 4]").unwrap(), "z =\n\n        1 + 2i        3 + 0i\n   0 + 0.5000i        4 + 0i\n\n");
+    assert_eq!(it.eval("disp(1i)").unwrap(), "0 + 1i\n");
+    let e = it.eval("y = sin(1i)").unwrap_err();
+    assert!(e.hint.unwrap().contains("real(z)"));
+    // control: complex poles are complex values, and complex poles are accepted
+    let it = run("p = pole(tf(1, [1 2 5])); G = zpk([], [-1+2i, -1-2i], 5); q = pole(G); [~, d] = tfdata(G);");
+    cclose(&it, "p", &[-1.0, -1.0], &[2.0, -2.0]);
+    cclose(&it, "q", &[-1.0, -1.0], &[2.0, -2.0]);
+    assert_eq!(num(&it, "d"), [1.0, 2.0, 5.0]);
+}

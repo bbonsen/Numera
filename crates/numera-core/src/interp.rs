@@ -91,6 +91,7 @@ impl Interpreter {
         crate::builtins::register_all(&mut it);
         crate::containers::register(&mut it);
         crate::search_path::register(&mut it);
+        crate::complex::register(&mut it);
         crate::symbolic::register(&mut it);
         it
     }
@@ -103,6 +104,11 @@ impl Interpreter {
         f: impl Fn(&mut Interpreter, Vec<Value>, usize) -> Result<Vec<Value>> + 'static,
     ) {
         self.builtins.insert(name.to_string(), Builtin { f: Rc::new(f), help });
+    }
+
+    /// The function behind a builtin, e.g. to wrap it with an extended version.
+    pub fn builtin_fn(&self, name: &str) -> Option<BuiltinFn> {
+        self.builtins.get(name).map(|b| b.f.clone())
     }
 
     pub fn builtin_help(&self, name: &str) -> Option<&'static str> {
@@ -294,6 +300,10 @@ impl Interpreter {
                         .map(|col| cell_val(CellArray::column((0..c.rows).map(|r| c.get(r, col).clone()).collect())))
                         .collect(),
                     Value::Struct(st) => (0..st.numel()).map(|k| struct_val(st.element(k))).collect(),
+                    Value::Complex(z) => {
+                        let col = |m: &Matrix, c: usize| Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect());
+                        (0..z.re.cols).map(|c| crate::complex::complex_val(col(&z.re, c), col(&z.im, c))).collect()
+                    }
                 };
                 for it in items {
                     self.set_var(var, it);
@@ -369,6 +379,7 @@ impl Interpreter {
         Ok(vec![match e {
             Expr::At(col, inner) => return self.eval_multi(inner, nargout).map_err(|err| err.at_col(*col)),
             Expr::Num(v) => Value::scalar(*v),
+            Expr::Imag(v) => crate::complex::complex_val(Matrix::scalar(0.0), Matrix::scalar(*v)),
             Expr::Str(s) | Expr::DStr(s) => Value::Str(s.clone()),
             Expr::Ident(n) => {
                 if let Some(v) = self.get_var(n) {
@@ -409,14 +420,22 @@ impl Interpreter {
                     UnOp::Plus => v,
                     UnOp::Neg if matches!(v, Value::Sys(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
                     UnOp::Neg if matches!(v, Value::Sym(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
+                    UnOp::Neg if matches!(v, Value::Complex(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
+                    UnOp::Not if matches!(v, Value::Complex(_)) => binary(BinOp::Eq, &v, &Value::scalar(0.0))?,
                     UnOp::Neg => Value::Num(v.to_matrix()?.map(|x| -x)),
                     UnOp::Not => Value::Bool(v.to_matrix()?.map(|x| (x == 0.0) as u8 as f64)),
                 }
             }
-            Expr::Transpose(a) => match self.eval_expr(a)? {
+            Expr::Transpose(a) | Expr::DotTranspose(a) => match self.eval_expr(a)? {
                 Value::Bool(m) => Value::Bool(m.transpose()),
                 Value::Sym(m) => crate::symbolic::transpose(&m),
                 Value::Strs(s) => crate::strings::transpose(&s),
+                Value::Complex(z) => {
+                    // `'` conjugates, `.'` does not
+                    let im = z.im.transpose();
+                    let im = if matches!(e, Expr::Transpose(_)) { im.map(|x| -x) } else { im };
+                    crate::complex::complex_val(z.re.transpose(), im)
+                }
                 v => Value::Num(v.to_matrix()?.transpose()),
             },
             Expr::Call(callee, args) => {
@@ -524,7 +543,6 @@ impl Interpreter {
     }
 
     fn build_matrix(&mut self, rows: &[Vec<Expr>]) -> Result<Value> {
-        let mut row_vals: Vec<Value> = Vec::new();
         let mut evaluated: Vec<Vec<Value>> = Vec::new();
         for row in rows {
             let mut vals = Vec::new();
@@ -545,6 +563,26 @@ impl Interpreter {
         if let Some(r) = crate::strings::concat(rows, &evaluated) {
             return r;
         }
+        if evaluated.iter().flatten().any(|v| matches!(v, Value::Complex(_))) {
+            // concatenate real and imaginary parts separately
+            let split = |want_im: bool| -> Result<Vec<Vec<Value>>> {
+                evaluated
+                    .iter()
+                    .map(|row| row.iter().map(|v| crate::complex::parts(v).map(|(r, i)| Value::Num(if want_im { i } else { r }))).collect())
+                    .collect()
+            };
+            let re = concat_numeric(split(false)?)?.to_matrix()?;
+            let im = concat_numeric(split(true)?)?.to_matrix()?;
+            return Ok(crate::complex::complex_val(re, im));
+        }
+        concat_numeric(evaluated)
+    }
+}
+
+/// `[a, b; c, d]` for numbers, logicals and strings.
+fn concat_numeric(evaluated: Vec<Vec<Value>>) -> Result<Value> {
+    let mut row_vals: Vec<Value> = Vec::new();
+    {
         for vals in evaluated {
             if !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Str(_))) {
                 row_vals.push(Value::Str(vals.iter().map(|v| v.as_str().unwrap()).collect()));
@@ -566,7 +604,9 @@ impl Interpreter {
             row_vals.iter().map(|v| v.to_matrix()).collect::<Result<Vec<_>>>()?.into_iter().filter(|m| !m.is_empty()).collect();
         Ok(Value::Num(vcat(&mats)?))
     }
+}
 
+impl Interpreter {
     // ---------------- calls ----------------
 
     pub fn call_named(&mut self, name: &str, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
@@ -776,6 +816,11 @@ impl Interpreter {
             let idx = self.index_value(&Value::Num(crate::symbolic::index_matrix(s.rows, s.cols)), args)?;
             return Ok(crate::symbolic::pick(s, idx.as_matrix()?));
         }
+        if let Value::Complex(z) = v {
+            let re = self.index_value(&Value::Num(z.re.clone()), args)?.to_matrix()?;
+            let im = self.index_value(&Value::Num(z.im.clone()), args)?.to_matrix()?;
+            return Ok(crate::complex::complex_val(re, im));
+        }
         if let Value::Cell(c) = v {
             let p = self.positions(c.rows, c.cols, args)?;
             return Ok(cell_val(CellArray::new(p.rows, p.cols, p.data.iter().map(|&k| c.data[k as usize - 1].clone()).collect())));
@@ -789,7 +834,7 @@ impl Interpreter {
             Value::Str(_) => (v.to_matrix()?, true, false),
             Value::Bool(m) => (m.clone(), false, true),
             Value::Num(m) => (m.clone(), false, false),
-            Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) => unreachable!(),
+            Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) => unreachable!(),
             Value::Sys(g) => {
                 let (p, m) = g.io();
                 let idx = self.resolve_index(args, (p, m))?;
@@ -1121,6 +1166,20 @@ impl Interpreter {
             }
             _ => {}
         }
+        if matches!(cur, Some(Value::Complex(_))) || matches!(rhs, Value::Complex(_)) {
+            // real and imaginary parts are assigned separately
+            let (cur_re, cur_im) = match &cur {
+                Some(v) => {
+                    let (r, i) = crate::complex::parts(v)?;
+                    (Some(Value::Num(r)), Some(Value::Num(i)))
+                }
+                None => (None, None),
+            };
+            let (rhs_re, rhs_im) = crate::complex::parts(&rhs)?;
+            let re = self.assign_index(cur_re, args, Value::Num(rhs_re))?.to_matrix()?;
+            let im = self.assign_index(cur_im, args, Value::Num(rhs_im))?.to_matrix()?;
+            return Ok(crate::complex::complex_val(re, im));
+        }
         if matches!(cur, Some(Value::Sym(_))) || matches!(rhs, Value::Sym(_)) {
             // assign on index placeholders with the numeric code, then map them back
             let old = match &cur {
@@ -1341,8 +1400,15 @@ pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
     if let (BinOp::Add, Value::Str(x), Value::Str(y)) = (op, a, b) {
         return Ok(Value::Str(format!("{x}{y}")));
     }
+    if matches!(a, Value::Complex(_)) || matches!(b, Value::Complex(_)) {
+        return crate::complex::binary(op, a, b);
+    }
     let x = a.to_matrix()?;
     let y = b.to_matrix()?;
+    if matches!(op, BinOp::ElPow | BinOp::MatPow) && (op == BinOp::ElPow || (x.is_scalar() && y.is_scalar())) && crate::complex::real_pow_is_complex(&x, &y) {
+        // (-8) ^ (1/3) is complex, as in MATLAB
+        return crate::complex::binary(op, a, b);
+    }
     let bool_op = |f: fn(f64, f64) -> bool, name: &str| -> Result<Value> {
         Ok(Value::Bool(x.zip(&y, name, |p, q| f(p, q) as u8 as f64)?))
     };
@@ -1405,7 +1471,7 @@ fn collect_idents(e: &Expr, f: &mut dyn FnMut(&str)) {
             collect_idents(a, f);
             collect_idents(b, f);
         }
-        Expr::Unary(_, a) | Expr::Transpose(a) => collect_idents(a, f),
+        Expr::Unary(_, a) | Expr::Transpose(a) | Expr::DotTranspose(a) => collect_idents(a, f),
         Expr::Call(c, args) => {
             collect_idents(c, f);
             args.iter().for_each(|x| collect_idents(x, f));

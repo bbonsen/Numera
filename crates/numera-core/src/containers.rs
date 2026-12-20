@@ -146,6 +146,7 @@ pub fn summary(v: &Value) -> String {
         Value::Struct(s) => format!("[{}×{} struct]", s.rows, s.cols),
         Value::Cell(c) => format!("{{{}×{} cell}}", c.rows, c.cols),
         Value::Func(f) => f.describe(),
+        Value::Complex(z) if z.numel() == 1 => crate::complex::fmt_complex(z.re.data[0], z.im.data[0]),
         other => {
             let (r, c) = other.size();
             format!("[{r}×{c} {}]", other.type_name())
@@ -290,6 +291,7 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Num(x) | Value::Bool(x), Value::Num(y) | Value::Bool(y)) => x.rows == y.rows && x.cols == y.cols && x.data == y.data,
         (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Complex(x), Value::Complex(y)) => x == y,
         (Value::Cell(x), Value::Cell(y)) => x.rows == y.rows && x.cols == y.cols && x.data.iter().zip(&y.data).all(|(p, q)| values_equal(p, q)),
         (Value::Struct(x), Value::Struct(y)) => {
             x.rows == y.rows

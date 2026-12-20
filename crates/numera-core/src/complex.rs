@@ -1,0 +1,454 @@
+//! Complex numbers: `3 + 4i`, arithmetic, `abs`/`angle`/`real`/`imag`/`conj`, display.
+//!
+//! A complex array is a pair of real matrices. Results whose imaginary parts are all zero
+//! become real again, as in MATLAB, so `(1 + 2i) * (1 - 2i)` is the real number 5.
+
+use crate::ast::BinOp;
+use crate::error::{Error, Result};
+use crate::interp::Interpreter;
+use crate::matrix::Matrix;
+use crate::value::{fmt_num, Value};
+use std::fmt::Write;
+use std::rc::Rc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComplexMatrix {
+    pub re: Matrix,
+    pub im: Matrix,
+}
+
+impl ComplexMatrix {
+    pub fn numel(&self) -> usize {
+        self.re.numel()
+    }
+    pub fn size(&self) -> (usize, usize) {
+        (self.re.rows, self.re.cols)
+    }
+}
+
+/// A complex scalar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct C {
+    pub re: f64,
+    pub im: f64,
+}
+
+impl C {
+    pub fn new(re: f64, im: f64) -> C {
+        C { re, im }
+    }
+    fn add(self, o: C) -> C {
+        C::new(self.re + o.re, self.im + o.im)
+    }
+    fn sub(self, o: C) -> C {
+        C::new(self.re - o.re, self.im - o.im)
+    }
+    fn mul(self, o: C) -> C {
+        if self.im == 0.0 && o.im == 0.0 {
+            return C::new(self.re * o.re, 0.0);
+        }
+        C::new(self.re * o.re - self.im * o.im, self.re * o.im + self.im * o.re)
+    }
+    fn div(self, o: C) -> C {
+        if o.im == 0.0 {
+            return C::new(self.re / o.re, self.im / o.re);
+        }
+        // Smith's algorithm avoids overflow in |o|²
+        if o.re.abs() >= o.im.abs() {
+            let r = o.im / o.re;
+            let d = o.re + o.im * r;
+            C::new((self.re + self.im * r) / d, (self.im - self.re * r) / d)
+        } else {
+            let r = o.re / o.im;
+            let d = o.re * r + o.im;
+            C::new((self.re * r + self.im) / d, (self.im * r - self.re) / d)
+        }
+    }
+    pub fn abs(self) -> f64 {
+        self.re.hypot(self.im)
+    }
+    pub fn arg(self) -> f64 {
+        self.im.atan2(self.re)
+    }
+    fn exp(self) -> C {
+        let e = self.re.exp();
+        if self.im == 0.0 {
+            return C::new(e, 0.0);
+        }
+        C::new(e * self.im.cos(), e * self.im.sin())
+    }
+    fn ln(self) -> C {
+        C::new(self.abs().ln(), self.arg())
+    }
+    fn sqrt(self) -> C {
+        if self.im == 0.0 && self.re >= 0.0 {
+            return C::new(self.re.sqrt(), 0.0);
+        }
+        let r = self.abs();
+        let re = ((r + self.re) / 2.0).sqrt();
+        let im = ((r - self.re) / 2.0).sqrt();
+        C::new(re, if self.im < 0.0 { -im } else { im })
+    }
+    fn pow(self, p: C) -> C {
+        if p.im == 0.0 && self.im == 0.0 && (self.re >= 0.0 || p.re.fract() == 0.0) {
+            return C::new(self.re.powf(p.re), 0.0);
+        }
+        if p.im == 0.0 && p.re.fract() == 0.0 && p.re.abs() <= 64.0 {
+            // exact repeated multiplication for small integer powers
+            let mut acc = C::new(1.0, 0.0);
+            for _ in 0..p.re.abs() as u32 {
+                acc = acc.mul(self);
+            }
+            return if p.re < 0.0 { C::new(1.0, 0.0).div(acc) } else { acc };
+        }
+        if self.re == 0.0 && self.im == 0.0 {
+            return if p.re > 0.0 { C::new(0.0, 0.0) } else { C::new(f64::INFINITY, 0.0) };
+        }
+        p.mul(self.ln()).exp()
+    }
+}
+
+/// A numeric value from real and imaginary parts: real if every imaginary part is 0.
+pub fn complex_val(re: Matrix, im: Matrix) -> Value {
+    if im.data.iter().all(|&x| x == 0.0) {
+        Value::Num(re)
+    } else {
+        Value::Complex(Rc::new(ComplexMatrix { re, im }))
+    }
+}
+
+/// Real and imaginary parts of a numeric value.
+pub fn parts(v: &Value) -> Result<(Matrix, Matrix)> {
+    match v {
+        Value::Complex(z) => Ok((z.re.clone(), z.im.clone())),
+        v => {
+            let m = v.to_matrix()?;
+            let z = Matrix::zeros(m.rows, m.cols);
+            Ok((m, z))
+        }
+    }
+}
+
+/// A column of complex values from (re, im) pairs.
+pub fn from_pairs(v: &[(f64, f64)]) -> Value {
+    complex_val(Matrix::col_vec(v.iter().map(|p| p.0).collect()), Matrix::col_vec(v.iter().map(|p| p.1).collect()))
+}
+
+/// (re, im) pairs of every element of a numeric value.
+pub fn to_pairs(v: &Value) -> Result<Vec<(f64, f64)>> {
+    let (re, im) = parts(v)?;
+    Ok(re.data.into_iter().zip(im.data).collect())
+}
+
+pub fn fmt_complex(re: f64, im: f64) -> String {
+    let sign = if im < 0.0 { '-' } else { '+' };
+    format!("{} {sign} {}i", fmt_num(re), fmt_num(im.abs()))
+}
+
+fn cells(z: &ComplexMatrix) -> Vec<String> {
+    z.re.data.iter().zip(&z.im.data).map(|(&r, &i)| fmt_complex(r, i)).collect()
+}
+
+fn rows_text(z: &ComplexMatrix) -> String {
+    let c = cells(z);
+    let w = c.iter().map(|s| s.chars().count()).max().unwrap_or(1);
+    let (rows, cols) = z.size();
+    let mut out = String::new();
+    for r in 0..rows {
+        for col in 0..cols {
+            let _ = write!(out, "   {:>w$}", c[col * rows + r]);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub fn display(z: &ComplexMatrix, name: &str) -> String {
+    if z.numel() == 1 {
+        return format!("{name} = {}\n", fmt_complex(z.re.data[0], z.im.data[0]));
+    }
+    format!("{name} =\n\n{}\n", rows_text(z))
+}
+
+/// `disp(z)`: the value without its name.
+pub fn plain(z: &ComplexMatrix) -> String {
+    if z.numel() == 1 {
+        return format!("{}\n", fmt_complex(z.re.data[0], z.im.data[0]));
+    }
+    rows_text(z)
+}
+
+// ---------------- arithmetic ----------------
+
+/// Element-wise op with MATLAB broadcasting on complex operands.
+fn zip(a: &(Matrix, Matrix), b: &(Matrix, Matrix), op: &str, f: impl Fn(C, C) -> C) -> Result<Value> {
+    let shape = a.0.zip(&b.0, op, |_, _| 0.0)?; // checks sizes, gives the result shape
+    let pick = |m: &Matrix, r: usize, c: usize| m.get(if m.rows == 1 { 0 } else { r }, if m.cols == 1 { 0 } else { c });
+    let mut re = Matrix::zeros(shape.rows, shape.cols);
+    let mut im = Matrix::zeros(shape.rows, shape.cols);
+    for c in 0..shape.cols {
+        for r in 0..shape.rows {
+            let z = f(C::new(pick(&a.0, r, c), pick(&a.1, r, c)), C::new(pick(&b.0, r, c), pick(&b.1, r, c)));
+            re.set(r, c, z.re);
+            im.set(r, c, z.im);
+        }
+    }
+    Ok(complex_val(re, im))
+}
+
+/// Element-wise comparison or logic on complex operands.
+fn zip_bool(a: &(Matrix, Matrix), b: &(Matrix, Matrix), op: &str, f: impl Fn(C, C) -> bool) -> Result<Value> {
+    let v = zip(a, b, op, |x, y| C::new(f(x, y) as u8 as f64, 0.0))?;
+    Ok(Value::Bool(v.to_matrix()?))
+}
+
+fn sub(a: &Matrix, b: &Matrix) -> Result<Matrix> {
+    a.zip(b, "-", |p, q| p - q)
+}
+fn add(a: &Matrix, b: &Matrix) -> Result<Matrix> {
+    a.zip(b, "+", |p, q| p + q)
+}
+
+fn matmul(a: &(Matrix, Matrix), b: &(Matrix, Matrix)) -> Result<(Matrix, Matrix)> {
+    let re = sub(&a.0.matmul(&b.0)?, &a.1.matmul(&b.1)?)?;
+    let im = add(&a.0.matmul(&b.1)?, &a.1.matmul(&b.0)?)?;
+    Ok((re, im))
+}
+
+/// Solve A X = B for complex A and B through the real system [Ar -Ai; Ai Ar].
+fn solve(a: &(Matrix, Matrix), b: &(Matrix, Matrix)) -> Result<(Matrix, Matrix)> {
+    let (m, n) = (a.0.rows, a.0.cols);
+    let k = b.0.cols;
+    if b.0.rows != m {
+        return Err(Error::msg(format!("Dimension mismatch in `\\`: {m}×{n} \\ {}×{k}", b.0.rows)));
+    }
+    let mut big = Matrix::zeros(2 * m, 2 * n);
+    let mut rhs = Matrix::zeros(2 * m, k);
+    for c in 0..n {
+        for r in 0..m {
+            let (x, y) = (a.0.get(r, c), a.1.get(r, c));
+            big.set(r, c, x);
+            big.set(r, c + n, -y);
+            big.set(r + m, c, y);
+            big.set(r + m, c + n, x);
+        }
+    }
+    for c in 0..k {
+        for r in 0..m {
+            rhs.set(r, c, b.0.get(r, c));
+            rhs.set(r + m, c, b.1.get(r, c));
+        }
+    }
+    let x = big.solve(&rhs)?;
+    let mut re = Matrix::zeros(n, k);
+    let mut im = Matrix::zeros(n, k);
+    for c in 0..k {
+        for r in 0..n {
+            re.set(r, c, x.get(r, c));
+            im.set(r, c, x.get(r + n, c));
+        }
+    }
+    Ok((re, im))
+}
+
+fn transpose(z: &(Matrix, Matrix)) -> (Matrix, Matrix) {
+    (z.0.transpose(), z.1.transpose())
+}
+
+/// Binary operators when either side is complex (or a real power needs a complex result).
+pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
+    let x = parts(a)?;
+    let y = parts(b)?;
+    let scalar = |m: &(Matrix, Matrix)| m.0.is_scalar();
+    Ok(match op {
+        BinOp::Add => zip(&x, &y, "+", C::add)?,
+        BinOp::Sub => zip(&x, &y, "-", C::sub)?,
+        BinOp::ElMul => zip(&x, &y, ".*", C::mul)?,
+        BinOp::ElDiv => zip(&x, &y, "./", C::div)?,
+        BinOp::ElLDiv => zip(&x, &y, ".\\", |p, q| q.div(p))?,
+        BinOp::ElPow => zip(&x, &y, ".^", C::pow)?,
+        BinOp::MatMul if scalar(&x) || scalar(&y) => zip(&x, &y, "*", C::mul)?,
+        BinOp::MatMul => {
+            if x.0.cols != y.0.rows {
+                return Err(Error::msg(format!("Inner matrix dimensions must agree: {}×{} * {}×{}", x.0.rows, x.0.cols, y.0.rows, y.0.cols))
+                    .hint("did you mean element-wise `.*`?"));
+            }
+            let (re, im) = matmul(&x, &y)?;
+            complex_val(re, im)
+        }
+        BinOp::MatDiv if scalar(&y) => zip(&x, &y, "/", C::div)?,
+        BinOp::MatDiv => {
+            // A / B = (B.' \ A.').'
+            let (re, im) = transpose(&solve(&transpose(&y), &transpose(&x))?);
+            complex_val(re, im)
+        }
+        BinOp::MatLDiv if scalar(&x) => zip(&x, &y, "\\", |p, q| q.div(p))?,
+        BinOp::MatLDiv => {
+            let (re, im) = solve(&x, &y)?;
+            complex_val(re, im)
+        }
+        BinOp::MatPow if scalar(&x) && scalar(&y) => zip(&x, &y, "^", C::pow)?,
+        BinOp::MatPow => {
+            let p = match (y.0.as_scalar(), y.1.as_scalar()) {
+                (Some(p), Some(0.0)) if p.fract() == 0.0 => p,
+                _ => return Err(Error::msg("`^` needs a square matrix and an integer exponent").hint("use `.^` for element-wise power")),
+            };
+            if x.0.rows != x.0.cols {
+                return Err(Error::msg("Matrix power requires a square matrix").hint("use `.^` for element-wise power"));
+            }
+            let n = x.0.rows;
+            let mut base = if p < 0.0 { solve(&x, &(Matrix::eye(n, n), Matrix::zeros(n, n)))? } else { x };
+            let mut acc = (Matrix::eye(n, n), Matrix::zeros(n, n));
+            let mut e = p.abs() as u64;
+            while e > 0 {
+                if e & 1 == 1 {
+                    acc = matmul(&acc, &base)?;
+                }
+                base = matmul(&base, &base)?;
+                e >>= 1;
+            }
+            complex_val(acc.0, acc.1)
+        }
+        BinOp::Eq => zip_bool(&x, &y, "==", |p, q| p == q)?,
+        BinOp::Ne => zip_bool(&x, &y, "~=", |p, q| p != q)?,
+        // ordering compares real parts, as in MATLAB
+        BinOp::Lt => zip_bool(&x, &y, "<", |p, q| p.re < q.re)?,
+        BinOp::Le => zip_bool(&x, &y, "<=", |p, q| p.re <= q.re)?,
+        BinOp::Gt => zip_bool(&x, &y, ">", |p, q| p.re > q.re)?,
+        BinOp::Ge => zip_bool(&x, &y, ">=", |p, q| p.re >= q.re)?,
+        BinOp::And => zip_bool(&x, &y, "&", |p, q| (p.re != 0.0 || p.im != 0.0) && (q.re != 0.0 || q.im != 0.0))?,
+        BinOp::Or => zip_bool(&x, &y, "|", |p, q| (p.re != 0.0 || p.im != 0.0) || (q.re != 0.0 || q.im != 0.0))?,
+        BinOp::AndAnd | BinOp::OrOr => unreachable!(),
+    })
+}
+
+/// True when a real `x .^ y` has a complex answer: a negative base to a fractional power.
+pub fn real_pow_is_complex(x: &Matrix, y: &Matrix) -> bool {
+    x.data.iter().any(|&b| b < 0.0) && y.data.iter().any(|&p| p.fract() != 0.0 && p.is_finite())
+}
+
+/// Element-wise function of a complex value.
+fn map(z: &(Matrix, Matrix), f: impl Fn(C) -> C) -> Value {
+    let (rows, cols) = (z.0.rows, z.0.cols);
+    let mut re = Matrix::zeros(rows, cols);
+    let mut im = Matrix::zeros(rows, cols);
+    for k in 0..z.0.numel() {
+        let w = f(C::new(z.0.data[k], z.1.data[k]));
+        re.data[k] = w.re;
+        im.data[k] = w.im;
+    }
+    complex_val(re, im)
+}
+
+fn real_map(z: &(Matrix, Matrix), f: impl Fn(C) -> f64) -> Matrix {
+    Matrix::new(z.0.rows, z.0.cols, z.0.data.iter().zip(&z.1.data).map(|(&r, &i)| f(C::new(r, i))).collect())
+}
+
+fn arg(a: &[Value], i: usize) -> Result<&Value> {
+    a.get(i).ok_or_else(|| Error::msg(format!("missing argument {}", i + 1)))
+}
+
+/// Wrap the builtin `name` so a complex first argument is handled by `f`, and anything
+/// else goes to the original real version unchanged.
+/// A complex-aware extension of a builtin: Some(result) if it handled the call.
+type Extension = fn(&mut Interpreter, &[Value], usize, &crate::interp::BuiltinFn) -> Option<Result<Vec<Value>>>;
+
+fn extend(it: &mut Interpreter, name: &str, help: &'static str, f: Extension) {
+    let Some(old) = it.builtin_fn(name) else { return };
+    it.register(name, help, move |it, a, nargout| match f(it, &a, nargout, &old) {
+        Some(r) => r,
+        None => old(it, a, nargout),
+    });
+}
+
+/// Apply a builtin that is linear in its first argument (sum, reshape, …) to the real
+/// and imaginary parts separately.
+fn partwise(it: &mut Interpreter, a: &[Value], nargout: usize, old: &crate::interp::BuiltinFn) -> Option<Result<Vec<Value>>> {
+    let Some(Value::Complex(z)) = a.first() else { return None };
+    let mut run = |m: &Matrix| -> Result<Matrix> {
+        let mut args = a.to_vec();
+        args[0] = Value::Num(m.clone());
+        let r = old(it, args, nargout.max(1))?;
+        r.into_iter().next().ok_or_else(|| Error::msg("no result"))?.to_matrix()
+    };
+    Some((|| {
+        let re = run(&z.re)?;
+        let im = run(&z.im)?;
+        Ok(vec![complex_val(re, im)])
+    })())
+}
+
+pub fn register(it: &mut Interpreter) {
+    let unit = || Value::Complex(Rc::new(ComplexMatrix { re: Matrix::scalar(0.0), im: Matrix::scalar(1.0) }));
+    it.register("i", "i — the imaginary unit (also j and 1i); write 3 + 4i for complex numbers", move |_, _, _| Ok(vec![unit()]));
+    it.register("j", "j — the imaginary unit, the same as i", move |_, _, _| Ok(vec![unit()]));
+    it.register("complex", "complex(a, b) — the complex number a + b·i (element-wise)", |_, a, _| {
+        let re = arg(&a, 0)?.to_matrix()?;
+        let im = match a.get(1) {
+            Some(v) => v.to_matrix()?,
+            None => Matrix::zeros(re.rows, re.cols),
+        };
+        let im = if im.is_scalar() && !re.is_scalar() { Matrix::filled(re.rows, re.cols, im.data[0]) } else { im };
+        let re = if re.is_scalar() && !im.is_scalar() { Matrix::filled(im.rows, im.cols, re.data[0]) } else { re };
+        if (re.rows, re.cols) != (im.rows, im.cols) {
+            return Err(Error::msg("the real and imaginary parts must have the same size"));
+        }
+        Ok(vec![complex_val(re, im)])
+    });
+    it.register("real", "real(z) — real part", |_, a, _| Ok(vec![Value::Num(parts(arg(&a, 0)?)?.0)]));
+    it.register("imag", "imag(z) — imaginary part", |_, a, _| Ok(vec![Value::Num(parts(arg(&a, 0)?)?.1)]));
+    it.register("conj", "conj(z) — complex conjugate", |_, a, _| {
+        let (re, im) = parts(arg(&a, 0)?)?;
+        Ok(vec![complex_val(re, im.map(|x| -x))])
+    });
+    it.register("angle", "angle(z) — phase angle in radians, between -π and π", |_, a, _| {
+        Ok(vec![Value::Num(real_map(&parts(arg(&a, 0)?)?, C::arg))])
+    });
+    it.register("isreal", "isreal(x) — true unless x is complex", |_, a, _| Ok(vec![Value::boolean(!matches!(arg(&a, 0)?, Value::Complex(_)))]));
+    it.register("iscomplex", "iscomplex(x) — true if x is complex", |_, a, _| Ok(vec![Value::boolean(matches!(arg(&a, 0)?, Value::Complex(_)))]));
+
+    extend(it, "abs", "abs(x) — absolute value; for complex z, the magnitude |z|", |_, a, _, _| match a.first() {
+        Some(Value::Complex(z)) => Some(Ok(vec![Value::Num(real_map(&(z.re.clone(), z.im.clone()), C::abs))])),
+        _ => None,
+    });
+    extend(it, "exp", "exp(x) — exponential (complex z too: exp(1i*pi) = -1)", |_, a, _, _| match a.first() {
+        Some(Value::Complex(z)) => Some(Ok(vec![map(&(z.re.clone(), z.im.clone()), C::exp)])),
+        _ => None,
+    });
+    extend(it, "sqrt", "sqrt(x) — square root; negative numbers give complex results: sqrt(-4) = 2i", |_, a, _, _| match a.first() {
+        Some(v @ Value::Complex(_)) => Some(parts(v).map(|z| vec![map(&z, C::sqrt)])),
+        Some(Value::Num(m)) if m.data.iter().any(|&x| x < 0.0) => Some(parts(&a[0]).map(|z| vec![map(&z, C::sqrt)])),
+        _ => None,
+    });
+    extend(it, "log", "log(x) — natural logarithm; negative numbers give complex results: log(-1) = πi", |_, a, _, _| match a.first() {
+        Some(v @ Value::Complex(_)) => Some(parts(v).map(|z| vec![map(&z, C::ln)])),
+        Some(Value::Num(m)) if m.data.iter().any(|&x| x < 0.0) => Some(parts(&a[0]).map(|z| vec![map(&z, C::ln)])),
+        _ => None,
+    });
+    extend(it, "prod", "prod(v) — product of elements (per column for a matrix; complex too)", |_, a, _, _| {
+        let Some(Value::Complex(z)) = a.first() else { return None };
+        let (rows, cols) = z.size();
+        let (rows, cols, len) = if rows == 1 || cols == 1 { (1, 1, rows * cols) } else { (1, cols, rows) };
+        let mut re = Matrix::zeros(rows, cols);
+        let mut im = Matrix::zeros(rows, cols);
+        for c in 0..cols {
+            let mut acc = C::new(1.0, 0.0);
+            for k in 0..len {
+                acc = acc.mul(C::new(z.re.data[c * len + k], z.im.data[c * len + k]));
+            }
+            re.data[c] = acc.re;
+            im.data[c] = acc.im;
+        }
+        Some(Ok(vec![complex_val(re, im)]))
+    });
+    extend(it, "num2str", "num2str(x) — number to string (complex too: \"3 + 4i\")", |_, a, _, _| match a.first() {
+        Some(Value::Complex(z)) if z.numel() == 1 => Some(Ok(vec![Value::Str(fmt_complex(z.re.data[0], z.im.data[0]))])),
+        _ => None,
+    });
+    // functions that act on real and imaginary parts separately
+    for name in ["sum", "mean", "cumsum", "diff", "reshape", "repmat", "diag", "trace", "transpose", "round", "fix", "floor", "ceil", "fliplr", "flipud", "trapz"] {
+        if let Some(help) = it.builtin_help(name) {
+            extend(it, name, help, partwise);
+        }
+    }
+}

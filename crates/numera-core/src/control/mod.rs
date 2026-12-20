@@ -1,10 +1,9 @@
 //! Control systems toolbox: LTI model values (`tf`, `zpk`, `ss`), their
 //! arithmetic, time and frequency responses, and controller design.
 //!
-//! Complex numbers are not a value type yet, so poles, zeros and other complex
-//! results come back as a real column when they are all real, and as
-//! `[re im]` columns otherwise. Functions that take poles (`zpk`, `place`)
-//! accept the same two forms.
+//! Poles, zeros and other roots come back as a column, complex where needed.
+//! Functions that take poles (`zpk`, `place`) accept a real or complex vector, and
+//! also `[re im]` rows (n×2) as written before complex numbers existed.
 
 pub mod analysis;
 pub mod design;
@@ -74,29 +73,28 @@ fn ts_arg(a: &[Value], i: usize) -> Result<f64> {
     }
 }
 
-/// Roots given as a real vector, or as `[re im]` rows (n×2, n ≥ 2).
-fn roots_arg(m: &Matrix) -> Vec<(f64, f64)> {
-    if m.cols == 2 && m.rows >= 2 {
+/// Roots given as a real or complex vector, or as `[re im]` rows (n×2, n ≥ 2).
+fn roots_arg(v: &Value) -> Result<Vec<(f64, f64)>> {
+    if let Value::Complex(_) = v {
+        return crate::complex::to_pairs(v);
+    }
+    let m = v.to_matrix()?;
+    Ok(if m.cols == 2 && m.rows >= 2 {
         (0..m.rows).map(|r| (m.get(r, 0), m.get(r, 1))).collect()
     } else {
         m.data.iter().map(|&x| (x, 0.0)).collect()
-    }
+    })
 }
 
-/// A real column if every value is real, else `[re im]` columns.
-/// Sorted by descending real part (then imaginary part) for a stable order.
-fn roots_out(v: &[(f64, f64)]) -> Matrix {
+/// A column of roots, complex where needed. Sorted by descending real part (then
+/// imaginary part) for a stable order; imaginary parts that are round-off become 0.
+fn roots_out(v: &[(f64, f64)]) -> Value {
     let mut v = v.to_vec();
     v.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1)));
     if poly::all_real(&v) {
-        return Matrix::col_vec(v.iter().map(|r| r.0).collect());
+        return col(v.iter().map(|r| r.0).collect());
     }
-    let mut m = Matrix::zeros(v.len(), 2);
-    for (i, r) in v.iter().enumerate() {
-        m.set(i, 0, r.0);
-        m.set(i, 1, r.1);
-    }
-    m
+    crate::complex::from_pairs(&v)
 }
 
 fn num(m: Matrix) -> Value {
@@ -625,7 +623,7 @@ fn lqr_impl(a: &[Value], nargout: usize, discrete: bool) -> Result<Vec<Value>> {
     let mut out = vec![num(k.clone()), num(x)];
     if nargout >= 3 {
         let cl = la::sub(&am, &la::mm(&bm, &k)?);
-        out.push(num(roots_out(&la::eigs(&cl)?)));
+        out.push(roots_out(&la::eigs(&cl)?));
     }
     Ok(out)
 }
@@ -665,7 +663,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "zpk",
-        "G = zpk(z, p, k) — zero-pole-gain model; zpk(z, p, k, Ts) — discrete.\n  Complex zeros/poles as [re im] rows, e.g. zpk([], [-1 2; -1 -2], 5). zpk(sys) converts; zpk(\"s\") gives s.\n  Options: \"InputDelay\", \"IODelay\" (seconds).",
+        "G = zpk(z, p, k) — zero-pole-gain model; zpk(z, p, k, Ts) — discrete.\n  Complex zeros/poles as complex numbers, e.g. zpk([], [-1+2i, -1-2i], 5). zpk(sys) converts; zpk(\"s\") gives s.\n  Options: \"InputDelay\", \"IODelay\" (seconds).",
         |_, a, _| {
             let (a, opts) = split_opts(&a);
             if let Some(v) = opt_str(a, 0) {
@@ -678,8 +676,8 @@ pub fn register(it: &mut Interpreter) {
             if let Value::Sys(s) = arg(a, 0)? {
                 return Ok(vec![sys_val(apply_opts(s.to_kind(Kind::Zpk)?, opts)?)]);
             }
-            let z = roots_arg(&arg(a, 0)?.to_matrix()?);
-            let p = roots_arg(&arg(a, 1)?.to_matrix()?);
+            let z = roots_arg(arg(a, 0)?)?;
+            let p = roots_arg(arg(a, 1)?)?;
             let k = match a.get(2) {
                 Some(v) => v.as_scalar()?,
                 None => 1.0,
@@ -708,9 +706,9 @@ pub fn register(it: &mut Interpreter) {
         let (n, d) = sys_arg(&a, 0)?.tf_data()?;
         Ok(vec![Value::Num(Matrix::row_vec(n)), Value::Num(Matrix::row_vec(d))])
     });
-    it.register("zpkdata", "[z, p, k] = zpkdata(sys) — zeros, poles and gain (complex values as [re im] columns)", |_, a, _| {
+    it.register("zpkdata", "[z, p, k] = zpkdata(sys) — zeros, poles and gain (complex columns where needed)", |_, a, _| {
         let (z, p, k) = sys_arg(&a, 0)?.zpk_data()?;
-        Ok(vec![num(roots_out(&z)), num(roots_out(&p)), Value::scalar(k)])
+        Ok(vec![roots_out(&z), roots_out(&p), Value::scalar(k)])
     });
     it.register("ssdata", "[A, B, C, D] = ssdata(sys) — state-space matrices", |_, a, _| {
         let (am, b, c, d) = sys_arg(&a, 0)?.ss_data()?;
@@ -753,11 +751,11 @@ pub fn register(it: &mut Interpreter) {
             Ok(vec![sys_val(lti::minreal(&g, tol)?)])
         },
     );
-    it.register("pole", "pole(sys) — poles (a column if all real, else [re im] columns)", |_, a, _| {
-        Ok(vec![num(roots_out(&sys_arg(&a, 0)?.poles()?))])
+    it.register("pole", "pole(sys) — poles, as a column (complex where needed)", |_, a, _| {
+        Ok(vec![roots_out(&sys_arg(&a, 0)?.poles()?)])
     });
-    it.register("zero", "zero(sys) — zeros of a SISO system, transmission zeros of a MIMO one (a column if all real, else [re im] columns)", |_, a, _| {
-        Ok(vec![num(roots_out(&sys_arg(&a, 0)?.zeros()?))])
+    it.register("zero", "zero(sys) — zeros of a SISO system, transmission zeros of a MIMO one, as a column (complex where needed)", |_, a, _| {
+        Ok(vec![roots_out(&sys_arg(&a, 0)?.zeros()?)])
     });
     it.register("dcgain", "dcgain(sys) — steady-state gain G(0) (G(1) in discrete time)", |_, a, _| {
         Ok(vec![num(sys_arg(&a, 0)?.dcgain()?)])
@@ -848,10 +846,10 @@ pub fn register(it: &mut Interpreter) {
     });
     it.register(
         "place",
-        "K = place(A, B, p) — state feedback u = -K x giving eig(A - B K) = p.\n  Complex poles as [re im] rows, e.g. place(A, B, [-1 1; -1 -1]). Works for several inputs too.",
+        "K = place(A, B, p) — state feedback u = -K x giving eig(A - B K) = p.\n  Complex poles as complex numbers, e.g. place(A, B, [-1+1i, -1-1i]). Works for several inputs too.",
         |_, a, _| {
             let (am, bm, next, _) = ab_args(&a, 'B')?;
-            let p = roots_arg(&arg(&a, next)?.to_matrix()?);
+            let p = roots_arg(arg(&a, next)?)?;
             Ok(vec![num(design::place(&am, &bm, &p)?)])
         },
     );
@@ -860,7 +858,7 @@ pub fn register(it: &mut Interpreter) {
         if bm.cols != 1 {
             return Err(Error::msg("acker is for single-input systems").hint("use place(A, B, p) for several inputs"));
         }
-        let p = roots_arg(&arg(&a, next)?.to_matrix()?);
+        let p = roots_arg(arg(&a, next)?)?;
         Ok(vec![num(design::place(&am, &bm, &p)?)])
     });
     it.register("ctrb", "ctrb(A, B) or ctrb(sys) — controllability matrix [B AB A²B …]", |_, a, _| {
@@ -923,7 +921,7 @@ fn nichols(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Va
 fn pzmap(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
     let (gs, _) = split_systems(&a)?;
     if nargout > 0 {
-        return Ok(vec![num(roots_out(&gs[0].poles()?)), num(roots_out(&gs[0].zeros()?))]);
+        return Ok(vec![roots_out(&gs[0].poles()?), roots_out(&gs[0].zeros()?)]);
     }
     let mut fig = axes("Pole-zero map", "real axis", "imaginary axis");
     for (i, g) in gs.iter().enumerate() {
@@ -1059,7 +1057,7 @@ fn register_next(it: &mut Interpreter) {
                     g.zeros()?
                 }
             };
-            Ok(vec![num(roots_out(&z))])
+            Ok(vec![roots_out(&z)])
         },
     );
     it.register(
@@ -1123,7 +1121,7 @@ fn register_next(it: &mut Interpreter) {
             };
             let (l, p) = design::kalman_gain(&am, &m(1)?, &c, &m(3)?, &m(4)?, nn.as_ref(), false)?;
             let e = la::eigs(&la::sub(&am, &mm(&l, &c)?))?;
-            Ok(vec![num(l), num(p), num(roots_out(&e))])
+            Ok(vec![num(l), num(p), roots_out(&e)])
         },
     );
     it.register(

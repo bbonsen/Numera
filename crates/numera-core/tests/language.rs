@@ -170,10 +170,10 @@ fn linear_algebra_backend() {
 }
 
 #[test]
-fn complex_eigenvalues_explain_themselves() {
+fn complex_eigenvalues_are_complex_values() {
     let mut it = Interpreter::new();
-    let e = it.eval("eig([0 1; -1 0])").unwrap_err();
-    assert!(e.hint.unwrap().contains("\"parts\""));
+    assert_eq!(it.eval("e = eig([0 1; -1 0])").unwrap(), "e =\n\n   0 + 1i\n   0 - 1i\n\n");
+    assert_eq!(it.eval("p = eig([0 1; -1 0], \"parts\")").unwrap(), "p =\n\n    0    1\n    0   -1\n\n");
     let e = it.eval("x = [1 2; 2 4] \\ [1; 2]").unwrap_err();
     assert!(e.message.contains("singular"));
 }
@@ -225,8 +225,7 @@ fn linear_algebra_errors_are_clear() {
     }
     let e = it.eval("x = [1 2 3; 4 5 6] \\ [1; 2]").unwrap_err();
     assert!(e.hint.unwrap().contains("pinv"));
-    let e = it.eval("roots([1 0 1])").unwrap_err();
-    assert!(e.hint.unwrap().contains("\"parts\""));
+    assert_eq!(it.eval("r = roots([1 0 1])").unwrap(), "r =\n\n   0 + 1i\n   0 - 1i\n\n");
 }
 
 #[test]

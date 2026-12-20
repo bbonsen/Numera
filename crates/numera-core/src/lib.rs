@@ -10,6 +10,7 @@
 
 pub mod ast;
 pub mod builtins;
+pub mod complex;
 pub mod containers;
 pub mod control;
 pub mod data;

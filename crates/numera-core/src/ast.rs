@@ -34,6 +34,8 @@ pub enum UnOp {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Num(f64),
+    /// Imaginary literal `4i`.
+    Imag(f64),
     Str(String),
     /// Double-quoted string literal: like `Str`, but `["a" "b"]` makes a string array.
     DStr(String),
@@ -46,7 +48,10 @@ pub enum Expr {
     Range(Box<Expr>, Option<Box<Expr>>, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Unary(UnOp, Box<Expr>),
+    /// `x'` — conjugate transpose.
     Transpose(Box<Expr>),
+    /// `x.'` — transpose without conjugation.
+    DotTranspose(Box<Expr>),
     /// `f(args)` — a function call or an index, decided at runtime.
     Call(Box<Expr>, Vec<Expr>),
     /// `@(x, y) body`

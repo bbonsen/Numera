@@ -1,5 +1,6 @@
 //! The standard library of builtin functions.
 
+use crate::complex::complex_val;
 use crate::error::{Error, Result};
 use crate::interp::{hcat, Interpreter};
 use crate::matrix::Matrix;
@@ -405,7 +406,7 @@ pub fn register_all(it: &mut Interpreter) {
     );
     it.register(
         "eig",
-        "eig(A) — eigenvalues; [V, D] = eig(A) — eigenvectors in V, eigenvalues on the diagonal of D.\n  Complex eigenvalues: eig(A, \"parts\") returns [real, imaginary] columns\n  (complex numbers are not a value type yet).",
+        "eig(A) — eigenvalues (complex where needed); [V, D] = eig(A) — eigenvectors in V, eigenvalues on the diagonal of D.\n  eig(A, \"parts\") returns the eigenvalues as [real, imaginary] columns.",
         |_, a, nargout| {
             let m = mat(&a, 0)?;
             let parts = matches!(a.get(1), Some(Value::Str(s)) if s == "parts");
@@ -420,16 +421,19 @@ pub fn register_all(it: &mut Interpreter) {
                 return num(Matrix::col_vec(m.eig_symmetric()?));
             }
             let (vr, vi, vals) = m.eigen_general()?;
-            if !all_real(&vals) {
-                return Err(Error::msg("the eigenvalues are complex, and complex numbers are not supported yet")
-                    .hint("eig(A, \"parts\") returns them as [real, imaginary] columns"));
+            if all_real(&vals) {
+                let re: Vec<f64> = vals.iter().map(|v| v.0).collect();
+                if nargout >= 2 {
+                    return Ok(vec![Value::Num(vr), Value::Num(diag_matrix(&re))]);
+                }
+                return num(Matrix::col_vec(re));
             }
-            let re: Vec<f64> = vals.iter().map(|v| v.0).collect();
             if nargout >= 2 {
-                let _ = vi;
-                return Ok(vec![Value::Num(vr), Value::Num(diag_matrix(&re))]);
+                let re: Vec<f64> = vals.iter().map(|v| v.0).collect();
+                let im: Vec<f64> = vals.iter().map(|v| v.1).collect();
+                return Ok(vec![complex_val(vr, vi), complex_val(diag_matrix(&re), diag_matrix(&im))]);
             }
-            num(Matrix::col_vec(re))
+            one(crate::complex::from_pairs(&vals))
         },
     );
     it.register("svd", "s = svd(A) — singular values, largest first; [U, S, V] = svd(A) — A = U*S*V'", |_, a, nargout| {
@@ -479,7 +483,7 @@ pub fn register_all(it: &mut Interpreter) {
     it.register("expm", "expm(A) — matrix exponential e^A (e.g. for x(t) = expm(A*t) * x0)", |_, a, _| num(expm(&mat(&a, 0)?)?));
     it.register(
         "roots",
-        "roots(p) — roots of the polynomial with coefficients p (highest power first).\n  Complex roots: roots(p, \"parts\") returns [real, imaginary] columns.",
+        "roots(p) — roots of the polynomial with coefficients p (highest power first), complex where needed.\n  roots(p, \"parts\") returns them as [real, imaginary] columns.",
         |_, a, _| {
             let p: Vec<f64> = mat(&a, 0)?.data.into_iter().skip_while(|&c| c == 0.0).collect();
             let parts = matches!(a.get(1), Some(Value::Str(s)) if s == "parts");
@@ -502,19 +506,16 @@ pub fn register_all(it: &mut Interpreter) {
             if parts {
                 return num(pairs_matrix(&vals));
             }
-            if !all_real(&vals) {
-                return Err(Error::msg("the roots are complex, and complex numbers are not supported yet")
-                    .hint("roots(p, \"parts\") returns them as [real, imaginary] columns"));
-            }
-            num(Matrix::col_vec(vals.iter().map(|v| v.0).collect()))
+            one(crate::complex::from_pairs(&vals))
         },
     );
-    it.register("poly", "poly(A) — characteristic polynomial of a square matrix; poly(r) — polynomial with roots r", |_, a, _| {
-        let m = mat(&a, 0)?;
-        let vals: Vec<(f64, f64)> = if m.rows == m.cols && m.rows > 1 {
-            m.eigenvalues()?
+    it.register("poly", "poly(A) — characteristic polynomial of a square matrix; poly(r) — polynomial with roots r (complex roots in conjugate pairs)", |_, a, _| {
+        let v = arg(&a, 0)?;
+        let (rows, cols) = v.size();
+        let vals: Vec<(f64, f64)> = if rows == cols && rows > 1 {
+            v.to_matrix()?.eigenvalues()?
         } else {
-            m.data.iter().map(|&x| (x, 0.0)).collect()
+            crate::complex::to_pairs(v)?
         };
         num(Matrix::row_vec(poly_from_roots(&vals)))
     });
@@ -589,6 +590,7 @@ pub fn register_all(it: &mut Interpreter) {
             Value::Func(f) => format!("{}\n", f.describe()),
             Value::Sys(s) => s.display(""),
             Value::Table(t) => t.display(""),
+            Value::Complex(z) => crate::complex::plain(z),
             v @ (Value::Struct(_) | Value::Cell(_)) => {
                 let d = v.display("");
                 d.split_once('\n').map_or(d.clone(), |(_, rest)| rest.to_string())
