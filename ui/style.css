@@ -49,7 +49,7 @@ body {
    because the model editor covers them by line number. */
 [data-console="off"] body { grid-template-rows: auto 1fr 0 0; }
 [data-editor="off"][data-console="on"] body { grid-template-rows: auto 0 0 1fr; }
-[data-editor="off"] .notebook, [data-console="off"] .console,
+[data-editor="off"] main.notebook, [data-console="off"] .console,
 [data-editor="off"] .splitter, [data-console="off"] .splitter { display: none; }
 .no-panes { display: none; grid-area: main; place-self: center; text-align: center; color: var(--muted); }
 [data-editor="off"][data-console="off"] .no-panes { display: block; }
@@ -125,9 +125,9 @@ ul.files li.notebook .ficon, ul.files li.script .ficon, ul.files li.model .ficon
 ul.files li.empty { color: var(--muted); padding: 8px 6px; }
 .files-hint { color: var(--muted); font-size: 11px; margin: 6px 2px 0; }
 /* ---------- notebook ---------- */
-.notebook { grid-area: main; overflow-y: auto; padding: 24px 0 0; }
+main.notebook { grid-area: main; overflow-y: auto; padding: 24px 0 0; }
 /* room to scroll past the end; as padding it would keep a small editor from shrinking */
-.notebook::after { content: ""; display: block; height: 120px; }
+main.notebook::after { content: ""; display: block; height: 120px; }
 .cell {
   position: relative; display: grid; grid-template-columns: 56px 1fr; gap: 0;
   max-width: 920px; margin: 0 auto; padding: 4px 24px 4px 0; border-radius: 8px;
@@ -258,8 +258,8 @@ body.figure-window { display: block; padding: 12px; }
 
 /* code-only scripts: no text cells, and one continuous page of text that looks like the
    console; the prompt in front of each section runs it */
-.script-mode .notebook { background: var(--panel); padding: 8px 0 0; cursor: text; }
-.script-mode .notebook::after { height: 60px; }
+.script-mode main.notebook { background: var(--panel); padding: 8px 0 0; cursor: text; }
+.script-mode main.notebook::after { height: 60px; }
 .script-mode .cell { max-width: none; margin: 0; padding: 0 12px; grid-template-columns: calc(2ch + 6px) 1fr; border: none; border-radius: 0; font: calc(var(--code-size) - 0.5px)/1.5 var(--mono); }
 .script-mode .cell.selected.code { background: none; box-shadow: none; }
 .script-mode .gutter { display: block; padding: 0; }
