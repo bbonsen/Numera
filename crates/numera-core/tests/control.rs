@@ -360,8 +360,10 @@ fn time_delays_exact_and_pade() {
 #[test]
 fn delay_errors_are_friendly() {
     let mut it = Interpreter::new();
-    let e = it.eval("s = tf(\"s\"); feedback(exp(-s)/(s+1), 1)").unwrap_err();
+    let e = it.eval("s = tf(\"s\"); T = feedback(exp(-s)/(s+1), 1); pole(T)").unwrap_err();
     assert!(e.hint.as_deref().unwrap_or("").contains("pade"), "{e:?}");
+    let e = it.eval("tf(T)").unwrap_err();
+    assert!(e.message.contains("internal time delays"), "{e:?}");
     let e = it.eval("exp(s + 1)").unwrap_err();
     assert!(e.message.contains("time delay"), "{e:?}");
 }
@@ -438,4 +440,174 @@ fn sigma_nichols_pzmap() {
     close(&num(&it, "sk")[..2], &[4.0, 3.0], 1e-12);
     close(&num(&it, "p"), &[-1.0, -2.0], 1e-12);
     close(&num(&it, "z"), &[-1.0], 1e-12);
+}
+
+#[test]
+fn control_plots_zoom_and_hover() {
+    let mut it = Interpreter::new();
+    it.eval(
+        "s = tf(\"s\"); G = 4 / (s * (s + 2)); G2 = exp(-0.3*s) * G; \
+         bode(G, G2); step(feedback(G, 1)); nichols(G); sigma([G, 1/(s+1); 0, G]); pzmap(G, c2d(G, 0.1)); margin(G); nyquist(G)",
+    )
+    .unwrap();
+    let figs = it.take_figures();
+    assert_eq!(figs.len(), 7);
+    let names = ["bode", "step", "nichols", "sigma", "pzmap", "margin", "nyquist"];
+    for (f, name) in figs.iter().zip(names) {
+        let path = if f.panels.is_empty() { "" } else { "0" };
+        let p = f.panel(path).unwrap();
+        // hover on the first finite sample of the first series reads that sample back
+        let ser = &p.series[0];
+        let k = (0..ser.x.len()).find(|&k| ser.x[k].is_finite() && ser.y[k].is_finite()).unwrap();
+        let (x, y) = (ser.x[k], ser.y[k]);
+        let span = |v: &[f64], log: bool| {
+            let v: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).map(|x| if log { x.log10() } else { x }).collect();
+            v.iter().cloned().fold(f64::MIN, f64::max) - v.iter().cloned().fold(f64::MAX, f64::min)
+        };
+        let pick = f.pick(path, x, y, span(&ser.x, p.xlog).max(1.0), span(&ser.y, p.ylog).max(1.0), 0.08).unwrap_or_else(|| panic!("{name}: no pick"));
+        assert!((pick.x - x).abs() <= 1e-9 * x.abs().max(1.0) && (pick.y - y).abs() <= 1e-9 * y.abs().max(1.0), "{name}: {pick:?} vs ({x}, {y})");
+        // zooming keeps the axes and renders
+        let orig = f.clone();
+        let mut g = f.clone();
+        let (lo, hi) = if p.xlog { (x, x * 10.0) } else { (x - 1.0, x + 1.0) };
+        assert!(g.set_view(&orig, path, Some((lo, hi)), None), "{name}: not zoomable");
+        assert!(g.to_svg().contains("nm-axes"), "{name}");
+    }
+}
+
+#[test]
+fn bode_phase_hover_names_the_system() {
+    let mut it = Interpreter::new();
+    it.eval("s = tf(\"s\"); bode(1/(s+1), 2/(s+3))").unwrap();
+    let f = &it.take_figures()[0];
+    let ph = f.panel("1").unwrap();
+    assert_eq!(ph.legend_loc, numera_core::plot::LegendLoc::Hidden);
+    let s1 = &ph.series[1];
+    let k = s1.x.len() / 2;
+    let p = f.pick("1", s1.x[k], s1.y[k], 4.0, 90.0, 0.08).unwrap();
+    assert_eq!(p.label.as_deref(), Some("system 2"));
+    assert!(!f.to_svg().is_empty());
+}
+
+// ------------------------------------------------------------ internal delays, identification, reduction
+
+#[test]
+fn delays_inside_loops_are_exact() {
+    let mut it = Interpreter::new();
+    let d = shown(&mut it, "s = tf(\"s\"); T = feedback(exp(-s)/(s+1), 1)");
+    assert!(d.starts_with("T = state-space model with internal delays: 1 state, 1 input, 1 output"), "{d}");
+    let it = run(
+        "s = tf(\"s\"); T = feedback(exp(-s)/(s+1), 1); tau = T.InternalDelay; t = 0:0.01:3; y = step(T, t); k = dcgain(T); \
+         [mag, ph] = bode(T, [0.5 0.5 0.5]); [Gm, Pm, Wcg] = margin(exp(-s)/(s+1)); \
+         P = exp(-s)/(s+1) + exp(-2*s)/(s+2); y2 = step(P, t); st = isstable(T); \
+         Tp = pade(T, 6); yp = step(Tp, t);",
+    );
+    assert_eq!(scalar(&it, "tau"), 1.0);
+    let y = num(&it, "y");
+    for (k, &yk) in y.iter().enumerate() {
+        let t = k as f64 * 0.01;
+        // method of steps: the loop's first two delay intervals
+        let e1 = if t >= 1.0 { 1.0 - (-(t - 1.0)).exp() } else { 0.0 };
+        let e2 = if t >= 2.0 { 1.0 - (-(t - 2.0)).exp() * (1.0 + t - 2.0) } else { 0.0 };
+        assert!((yk - (e1 - e2)).abs() < 1e-5, "t = {t}: {yk} vs {}", e1 - e2);
+    }
+    // a sum of differently delayed systems is exact as well
+    for (k, &yk) in num(&it, "y2").iter().enumerate() {
+        let t = k as f64 * 0.01;
+        let want = if t >= 1.0 { 1.0 - (-(t - 1.0)).exp() } else { 0.0 } + if t >= 2.0 { 0.5 * (1.0 - (-2.0 * (t - 2.0)).exp()) } else { 0.0 };
+        assert!((yk - want).abs() < 1e-5, "t = {t}: {yk} vs {want}");
+    }
+    assert!((scalar(&it, "k") - 0.5).abs() < 1e-12);
+    // |T(j/2)| with G = e^{-jw}/(1 + jw)
+    let w: f64 = 0.5;
+    let (gr, gi) = ((-w).cos(), (-w).sin());
+    let (dr, di) = (1.0, w);
+    let den2 = dr * dr + di * di;
+    let (re, im) = ((gr * dr + gi * di) / den2, (gi * dr - gr * di) / den2);
+    let t_abs = re.hypot(im) / (1.0 + re).hypot(im);
+    assert!((num(&it, "mag")[0] - t_abs).abs() < 1e-12);
+    // phase crossover of e^{-s}/(s+1): atan(w) + w = π, Gm = sqrt(1 + w²)
+    let wcg = scalar(&it, "Wcg");
+    assert!((wcg.atan() + wcg - std::f64::consts::PI).abs() < 1e-8);
+    assert!((scalar(&it, "Gm") - (1.0 + wcg * wcg).sqrt()).abs() < 1e-8);
+    assert_eq!(scalar(&it, "st"), 1.0);
+    let yp = num(&it, "yp");
+    // Padé converges to the exact response (it rings briefly at each delay edge)
+    assert!(y.iter().zip(&yp).all(|(a, b)| (a - b).abs() < 0.03));
+    assert!(y[150..].iter().zip(&yp[150..]).all(|(a, b)| (a - b).abs() < 0.002));
+    // discrete loops with delays become exact shift registers
+    let it = run("s = tf(\"s\"); Pd = c2d(1/(s+1), 0.1); Pd.InputDelay = 0.3; [n, d] = tfdata(feedback(Pd, 1));");
+    let a = (-0.1f64).exp();
+    close(&num(&it, "d"), &[1.0, -a, 0.0, 0.0, 1.0 - a], 1e-9);
+}
+
+#[test]
+fn discrete_pidtune_and_correlated_kalman() {
+    let it = run(
+        "s = tf(\"s\"); Pz = c2d(1/(s+1)^2, 0.1); [C, wc, pm] = pidtune(Pz, \"PI\"); [Gm, Pm, Wcg, Wcp] = margin(C*Pz); \
+         [C2, wc2] = pidtune(Pz, \"PIDF\", 1.5); [x, Pm2, y, Wcp2] = margin(C2*Pz); ts = C2.Ts; \
+         Ad = [1 0.1; 0 0.9]; Cd = [1 0]; Gd = [0; 0.1]; dsys = ss(Ad, [0 0; 0.1 0.1], Cd, [0 0], 0.1); \
+         [kd, L, P] = kalman(dsys, 2, 0.5, 0.3); Nb = Gd*0.3; \
+         res = Ad*P*Ad' + Gd*2*Gd' - (Ad*P*Cd' + Nb)*inv(Cd*P*Cd' + 0.5)*(Ad*P*Cd' + Nb)' - P;",
+    );
+    close(&[scalar(&it, "Pm"), scalar(&it, "Wcp")], &[60.0, scalar(&it, "wc")], 1e-4);
+    close(&[scalar(&it, "Pm2"), scalar(&it, "Wcp2")], &[60.0, 1.5], 1e-4);
+    assert_eq!(scalar(&it, "ts"), 0.1);
+    assert!(num(&it, "res").iter().all(|v| v.abs() < 1e-10), "{:?}", num(&it, "res"));
+}
+
+#[test]
+fn identification_recovers_known_models() {
+    let it = run(
+        "s = tf(\"s\"); G = (2*s + 3) / (s^2 + 1.2*s + 4); Ts = 0.05; t = 0:Ts:20; \
+         u = sign(sin(0.7*t)) + 0.5*sign(sin(2.3*t + 1)); y = lsim(G, u, t); \
+         [Ge, fit] = tfest(y, u, Ts, 2, 1); [ne, de] = tfdata(Ge); \
+         Gd = c2d(G, Ts); yd = lsim(Gd, u, t); [Ga, fa] = arx(yd, u, Ts, [2 2 1]); [na, da] = tfdata(Ga); [nd, dd] = tfdata(Gd);",
+    );
+    close(&num(&it, "ne"), &[2.0, 3.0], 1e-5);
+    close(&num(&it, "de"), &[1.0, 1.2, 4.0], 1e-5);
+    assert!(scalar(&it, "fit") > 99.99);
+    close(&num(&it, "da"), &num(&it, "dd"), 1e-8);
+    close(&num(&it, "na")[1..], &num(&it, "nd")[1..], 1e-8);
+    assert!(scalar(&it, "fa") > 99.999);
+}
+
+#[test]
+fn balanced_reduction() {
+    let it = run(
+        "h1 = hsvd(tf(1, [1 1])); H = ss(tf(1, [1 1]) + tf(0.01, [1 10]) + tf(1, [1 2])); h = hsvd(H); \
+         R = balred(H, 2); n = size(ssdata(R), 1); dc = dcgain(H) - dcgain(R); \
+         R1 = balred(H, 1, \"truncate\"); [mag, ph] = bode(H - R1, [100 100 100]);",
+    );
+    close(&num(&it, "h1"), &[0.5], 1e-10);
+    let h = num(&it, "h");
+    assert!(h.len() == 3 && h[0] > h[1] && h[1] > h[2] && h[2] > 0.0);
+    assert_eq!(scalar(&it, "n"), 2.0);
+    assert!(scalar(&it, "dc").abs() < 1e-12);
+    // truncation is accurate at high frequency (error bound: twice the discarded singular values)
+    assert!(num(&it, "mag")[0] <= 2.0 * (h[1] + h[2]));
+}
+
+#[test]
+fn loop_sensitivities_and_all_margins() {
+    let it = run(
+        "s = tf(\"s\"); [S, T, L, PS, CS] = loopsens(1/(s*(s+1)), 2); [ns, ds] = tfdata(S); [n1, d1] = tfdata(minreal(S + T)); \
+         [nps, dps] = tfdata(PS); \
+         [Gm, Wcg, Pm, Wcp, Dm, Wdm, st] = allmargin(exp(-0.5*s)*4/(s*(s+2))); \
+         [Gm0, Wcg0, Pm0, Wcp0, Dm0] = allmargin(4/(s*(s+2)));",
+    );
+    close(&num(&it, "ns"), &[1.0, 1.0, 0.0], 1e-12);
+    close(&num(&it, "ds"), &[1.0, 1.0, 2.0], 1e-12);
+    close(&num(&it, "n1"), &[1.0], 1e-9);
+    close(&num(&it, "d1"), &[1.0], 1e-9);
+    close(&num(&it, "nps"), &[1.0], 1e-12);
+    close(&num(&it, "dps"), &[1.0, 1.0, 2.0], 1e-12);
+    let w = (-2.0 + 20f64.sqrt()).sqrt();
+    let pm0 = 90.0 - (w / 2.0).atan().to_degrees();
+    close(&num(&it, "Wcp"), &[w], 1e-8);
+    close(&num(&it, "Pm"), &[pm0 - (0.5 * w).to_degrees()], 1e-6);
+    close(&num(&it, "Dm0"), &[pm0.to_radians() / w], 1e-8);
+    assert!(num(&it, "Gm0").is_empty());
+    assert!(num(&it, "Gm").len() >= 2);
+    assert_eq!(scalar(&it, "st"), 1.0);
 }

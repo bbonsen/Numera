@@ -1,7 +1,7 @@
 //! Time and frequency responses, stability margins and root locus.
 
 use super::la::{self, mm};
-use super::lti::Lti;
+use super::lti::{self, Lti};
 use super::poly::{self, C};
 use crate::error::{Error, Result};
 use crate::matrix::Matrix;
@@ -15,7 +15,14 @@ fn nice_ceil(x: f64) -> f64 {
 }
 
 /// Poles mapped to continuous time (z = e^{sT} for discrete systems).
+/// A rational stand-in for a system with internal delays (Padé), for picking time
+/// spans and frequency ranges; the system itself otherwise.
+fn rational(g: &Lti, n: usize) -> Result<std::borrow::Cow<'_, Lti>> {
+    Ok(if g.is_lft() { std::borrow::Cow::Owned(lti::pade(g, n)?) } else { std::borrow::Cow::Borrowed(g) })
+}
+
 fn s_poles(g: &Lti) -> Result<Vec<C>> {
+    let g = &*rational(g, 2)?;
     let p = g.poles()?;
     Ok(p.into_iter()
         .filter_map(|r| {
@@ -31,6 +38,7 @@ fn s_poles(g: &Lti) -> Result<Vec<C>> {
 
 /// True if every pole is in the open left half plane (inside the unit circle).
 pub fn is_stable(g: &Lti) -> Result<bool> {
+    let g = &*rational(g, 6)?;
     let p = g.poles()?;
     Ok(if g.is_discrete() {
         p.iter().all(|r| r.0.hypot(r.1) < 1.0 - 1e-12)
@@ -65,7 +73,9 @@ pub fn default_tfinal(g: &Lti) -> Result<f64> {
     } else {
         10.0
     };
-    let delay = g.in_delays().iter().fold(0.0f64, |a, b| a.max(*b)) + g.out_delays().iter().fold(0.0f64, |a, b| a.max(*b));
+    let delay = g.in_delays().iter().fold(0.0f64, |a, b| a.max(*b))
+        + g.out_delays().iter().fold(0.0f64, |a, b| a.max(*b))
+        + 3.0 * g.internal_delays().iter().fold(0.0f64, |a, b| a.max(*b));
     let tf = nice_ceil(tf + delay);
     Ok(if g.is_discrete() { (tf / g.ts).ceil().max(20.0) * g.ts } else { tf })
 }
@@ -139,6 +149,9 @@ fn zoh_parts(a: &Matrix, b: &Matrix, h: f64) -> Result<(Matrix, Matrix)> {
 /// Input delays are exact (also fractions of the time step); output delays
 /// shift the output by interpolation. Returns the N×p output.
 pub fn simulate(g: &Lti, u: &Matrix, t: &[f64], x0: Option<&[f64]>) -> Result<Matrix> {
+    if g.is_lft() {
+        return super::delay::simulate(g, u, t, x0);
+    }
     let (a, b, c, d) = g.without_delays().ss_data()?;
     let (n, m, p) = (a.rows, b.cols, c.rows);
     let nt = t.len();
@@ -217,6 +230,10 @@ pub fn step(g: &Lti, t: &[f64]) -> Result<Matrix> {
 /// For a discrete system this is the response to a unit pulse at k = 0.
 pub fn impulse(g: &Lti, t: &[f64]) -> Result<Matrix> {
     single_input(g, "impulse")?;
+    if g.is_lft() {
+        return Err(Error::msg("impulse is not available for a system with internal delays (its response can contain delayed impulses)")
+            .hint("use step(sys), or impulse(pade(sys, 5))"));
+    }
     if g.is_discrete() {
         let mut u = Matrix::zeros(t.len(), 1);
         if !t.is_empty() {
@@ -272,6 +289,7 @@ pub fn step_info(y: &[f64], t: &[f64], yfinal: f64) -> [f64; 6] {
 
 /// Characteristic frequencies of the poles and zeros (rad/s).
 fn corner_freqs(g: &Lti) -> Result<Vec<f64>> {
+    let g = &*rational(g, 1)?;
     let mut v = Vec::new();
     let mut add = |r: (f64, f64)| {
         let c = C::from(r);
@@ -330,13 +348,26 @@ pub struct FreqResp {
     k: f64,
     ts: f64,
     delay: f64,
+    /// systems with internal delays are evaluated directly
+    lft: Option<super::delay::Parts>,
+    /// integrators minus differentiators: the low-frequency phase is near -90° times this
+    n0: i32,
 }
 
 impl FreqResp {
     pub fn new(g: &Lti) -> Result<FreqResp> {
         g.require_siso("a frequency response")?;
+        let at_origin = |r: &[(f64, f64)]| {
+            r.iter().filter(|&&(re, im)| if g.is_discrete() { (re - 1.0).hypot(im) < 1e-9 } else { re.hypot(im) < 1e-12 }).count() as i32
+        };
+        if g.is_lft() {
+            let (z, p, _) = lti::pade(g, 1)?.to_kind(super::Kind::Zpk)?.zpk_data()?;
+            let n0 = at_origin(&p) - at_origin(&z);
+            return Ok(FreqResp { z: vec![], p: vec![], k: 1.0, ts: g.ts, delay: 0.0, lft: Some(super::delay::parts(g)?), n0 });
+        }
         let (z, p, k) = g.without_delays().zpk_data()?;
-        Ok(FreqResp { z: z.into_iter().map(C::from).collect(), p: p.into_iter().map(C::from).collect(), k, ts: g.ts, delay: g.siso_delay() })
+        let n0 = at_origin(&p) - at_origin(&z);
+        Ok(FreqResp { z: z.into_iter().map(C::from).collect(), p: p.into_iter().map(C::from).collect(), k, ts: g.ts, delay: g.siso_delay(), lft: None, n0 })
     }
     fn point(&self, w: f64) -> C {
         if self.ts > 0.0 { C::new(0.0, w * self.ts).exp() } else { C::new(0.0, w) }
@@ -345,6 +376,15 @@ impl FreqResp {
     /// so it is continuous in w without unwrapping.
     pub fn at(&self, w: f64) -> (f64, f64) {
         let s = self.point(w);
+        if let Some(pt) = &self.lft {
+            // phase in (-360, 0]: the branch cut stays away from the -180° crossings
+            let h = super::delay::freq(pt, s)[0][0];
+            let mut ph = h.arg().to_degrees();
+            if ph > 0.0 {
+                ph -= 360.0;
+            }
+            return (h.abs(), ph);
+        }
         let mut mag = self.k.abs();
         let mut ph = if self.k < 0.0 { 180.0 } else { 0.0 } - (w * self.delay).to_degrees();
         for z in &self.z {
@@ -371,6 +411,14 @@ impl FreqResp {
             if d.abs() > 180.0 {
                 let shift = (d / 360.0).round() * 360.0;
                 ph[i] -= shift;
+            }
+        }
+        // start the curve nearest the low-frequency asymptote -90° n0 (a negative gain and a
+        // right-half-plane zero each add 180° to the factor sum, which together is 0°)
+        if let Some(&first) = ph.iter().find(|v| v.is_finite()) {
+            let shift = 360.0 * ((-90.0 * self.n0 as f64 - first) / 360.0).round();
+            if shift != 0.0 {
+                ph.iter_mut().for_each(|v| *v += shift);
             }
         }
         for m in mag.iter_mut() {
@@ -405,18 +453,28 @@ pub struct Margins {
     pub wcp: f64,
 }
 
-pub fn margins(g: &Lti) -> Result<Margins> {
+/// Every crossing of the loop `g`: (gain margins with their phase-crossover
+/// frequencies, phase margins in degrees with their gain-crossover frequencies),
+/// both sorted by frequency.
+pub type Crossings = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+
+pub fn all_margins(g: &Lti) -> Result<Crossings> {
     let fr = FreqResp::new(g)?;
     let base = freq_grid(&[g], 50)?;
     let (e0, mut e1) = (base[0].log10() - 2.0, base[base.len() - 1].log10() + 2.0);
     if g.is_discrete() {
         e1 = e1.min((std::f64::consts::PI / g.ts).log10());
     }
+    let d: f64 = g.in_delays().iter().chain(&g.out_delays()).chain(&g.internal_delays()).sum();
+    if d > 0.0 {
+        // a delay's phase turns ever faster: stop while the grid still follows it
+        e1 = e1.min((50.0 / d).log10()).max(e0 + 1.0);
+    }
     let w = logspace(e0, e1, ((e1 - e0) * 200.0) as usize);
     let (mag, ph) = fr.bode(&w);
     let lm = |x: f64| fr.at(x).0.ln();
     // gain crossovers: |G| = 1
-    let mut best_pm: Option<(f64, f64)> = None;
+    let mut pms = Vec::new();
     for i in 1..w.len() {
         let (a, b) = (mag[i - 1].ln(), mag[i].ln());
         if a.is_finite() && b.is_finite() && (a == 0.0 || (a < 0.0) != (b < 0.0)) {
@@ -426,13 +484,11 @@ pub fn margins(g: &Lti) -> Result<Margins> {
             if pm > 180.0 {
                 pm -= 360.0;
             }
-            if best_pm.is_none_or(|(p, _)| pm.abs() < p.abs()) {
-                best_pm = Some((pm, wc));
-            }
+            pms.push((pm, wc));
         }
     }
     // phase crossovers: phase = -180 (mod 360)
-    let mut best_gm: Option<(f64, f64)> = None;
+    let mut gms = Vec::new();
     for i in 1..w.len() {
         let (a, b) = (ph[i - 1], ph[i]);
         let ka = ((a + 180.0) / 360.0).floor();
@@ -444,17 +500,31 @@ pub fn margins(g: &Lti) -> Result<Margins> {
             let off = a - fr.at(wl).1;
             let wc = bisect(wl, wh, |x| fr.at(x).1 + off - target);
             let m = fr.at(wc).0;
-            if m > 0.0 && m.is_finite() {
-                let gm = 1.0 / m;
-                if best_gm.is_none_or(|(g0, _)| gm.ln().abs() < f64::ln(g0).abs()) {
-                    best_gm = Some((gm, wc));
-                }
+            // a delay adds endless crossings at ever lower gain: report those within 60 dB
+            if m > 0.0 && m.is_finite() && (d == 0.0 || m > 1e-3) {
+                gms.push((1.0 / m, wc));
             }
         }
     }
+    Ok((gms, pms))
+}
+
+/// The smallest margins (closest to instability), as `margin` reports them.
+pub fn margins(g: &Lti) -> Result<Margins> {
+    let (gms, pms) = all_margins(g)?;
+    let best_gm = gms.into_iter().min_by(|a, b| a.0.ln().abs().total_cmp(&b.0.ln().abs()));
+    let best_pm = pms.into_iter().min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()));
     let (gm, wcg) = best_gm.unwrap_or((f64::INFINITY, f64::NAN));
     let (pm, wcp) = best_pm.unwrap_or((f64::INFINITY, f64::NAN));
     Ok(Margins { gm, pm, wcg, wcp })
+}
+
+/// Delay margin of a phase margin `pm` (deg) at `w`: the extra delay that makes the
+/// loop marginally stable, in seconds (in samples for a discrete loop).
+pub fn delay_margin(pm: f64, w: f64, ts: f64) -> f64 {
+    let pm = if pm < 0.0 { pm + 360.0 } else { pm };
+    let d = pm.to_radians() / w;
+    if ts > 0.0 { d / ts } else { d }
 }
 
 // ------------------------------------------------------------ root locus
@@ -541,6 +611,16 @@ pub fn freq_matrix(g: &Lti, w: f64) -> Result<(Matrix, Matrix)> {
     let (p, m) = g.io();
     let (mut re, mut im) = (Matrix::zeros(p, m), Matrix::zeros(p, m));
     let pt = if g.is_discrete() { C::new(0.0, w * g.ts).exp() } else { C::new(0.0, w) };
+    if g.is_lft() {
+        let h = super::delay::freq(&super::delay::parts(g)?, pt);
+        for (i, row) in h.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                re.set(i, j, v.re);
+                im.set(i, j, v.im);
+            }
+        }
+        return Ok((re, im));
+    }
     if g.kind() == super::Kind::Ss {
         // (pt I - A) X = B in real form: [[σ - A, -ω], [ω, σ - A]] [Xr; Xi] = [B; 0]
         let (a, b, c, d) = g.without_delays().ss_data()?;
