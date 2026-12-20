@@ -9,6 +9,7 @@
 //! quiver), `pie`, `polar` and `surface` (surf/mesh).
 
 mod colormap;
+mod decimate;
 pub mod export;
 pub mod interact;
 mod field;
@@ -396,7 +397,11 @@ impl Figure {
         for l in &self.layers {
             match l {
                 Layer::Pie(p) => return pie::draw(self, p, s, top, w, h),
-                Layer::Surface(sf) => return surface::draw(self, sf, s, top, w, h, index),
+                Layer::Surface(sf) => {
+                    surface::draw(self, sf, s, top, w, h, index);
+                    interact::view_marker(s, sf.az, sf.el, path, top, w, h);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -683,46 +688,55 @@ impl Figure {
             .map(|(&a, &b)| (ax.sx(a), ax.sy(b)))
             .filter(|(a, b)| a.is_finite() && b.is_finite())
             .collect();
-        match ser.kind {
-            PlotKind::Line | PlotKind::Stairs | PlotKind::Area => {
-                let mut d = String::new();
-                for (k, (x, y)) in pts.iter().enumerate() {
-                    if k == 0 {
-                        let _ = write!(d, "M{x:.2},{y:.2}");
-                    } else if ser.kind == PlotKind::Stairs {
-                        let _ = write!(d, "H{x:.2}V{y:.2}");
-                    } else {
-                        let _ = write!(d, "L{x:.2},{y:.2}");
-                    }
-                }
-                if ser.kind == PlotKind::Area && pts.len() > 1 {
-                    let base = ax.base();
-                    let _ = write!(
-                        s,
-                        r#"<path d="{d}L{:.2},{base:.2}L{:.2},{base:.2}Z" fill="{col}" fill-opacity="0.35" stroke="none"/>"#,
-                        pts[pts.len() - 1].0,
-                        pts[0].0
-                    );
-                }
-                let dash = st.dash.unwrap_or_default();
-                if dash != Dash::None && !d.is_empty() {
-                    let _ = write!(
-                        s,
-                        r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="{width}" stroke-linejoin="round"{}/>"#,
-                        style::dash_attr(dash)
-                    );
-                }
-                if let Some(m) = st.marker {
-                    for &(x, y) in &pts {
-                        style::marker_svg(s, m, x, y, 3.5, &col);
-                    }
+        let area = (ax.left, ax.top, ax.left + ax.pw, ax.top + ax.ph);
+        if matches!(ser.kind, PlotKind::Line | PlotKind::Stairs | PlotKind::Area) {
+            // long series are decimated to what the pixels can show (plot/decimate.rs)
+            let marks = st.marker.map(|m| (m, decimate::markers(pts.clone(), area)));
+            let pts = decimate::line(pts, ax.left, ax.left + ax.pw);
+            let mut d = String::new();
+            for (k, (x, y)) in pts.iter().enumerate() {
+                if k == 0 {
+                    let _ = write!(d, "M{x:.2},{y:.2}");
+                } else if ser.kind == PlotKind::Stairs {
+                    let _ = write!(d, "H{x:.2}V{y:.2}");
+                } else {
+                    let _ = write!(d, "L{x:.2},{y:.2}");
                 }
             }
+            if ser.kind == PlotKind::Area && pts.len() > 1 {
+                let base = ax.base();
+                let _ = write!(
+                    s,
+                    r#"<path d="{d}L{:.2},{base:.2}L{:.2},{base:.2}Z" fill="{col}" fill-opacity="0.35" stroke="none"/>"#,
+                    pts[pts.len() - 1].0,
+                    pts[0].0
+                );
+            }
+            let dash = st.dash.unwrap_or_default();
+            if dash != Dash::None && !d.is_empty() {
+                let _ = write!(
+                    s,
+                    r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="{width}" stroke-linejoin="round"{}/>"#,
+                    style::dash_attr(dash)
+                );
+            }
+            if let Some((m, marks)) = marks {
+                for (x, y) in marks {
+                    style::marker_svg(s, m, x, y, 3.5, &col);
+                }
+            }
+            return;
+        }
+        let pts = if ser.kind == PlotKind::Bar { pts } else { decimate::markers(pts, area) };
+        match ser.kind {
+            PlotKind::Line | PlotKind::Stairs | PlotKind::Area => unreachable!("drawn above"),
             PlotKind::Scatter => match st.marker {
                 None | Some(Marker::Circle) => {
+                    let _ = write!(s, r#"<g fill="{col}" fill-opacity="0.75">"#);
                     for (x, y) in pts {
-                        let _ = write!(s, r#"<circle cx="{x:.2}" cy="{y:.2}" r="3" fill="{col}" fill-opacity="0.75"/>"#);
+                        let _ = write!(s, r#"<circle cx="{x:.1}" cy="{y:.1}" r="3"/>"#);
                     }
+                    s.push_str("</g>");
                 }
                 Some(m) => {
                     for (x, y) in pts {

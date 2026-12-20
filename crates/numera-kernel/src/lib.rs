@@ -17,9 +17,10 @@ pub struct Kernel {
     /// Simulations running in the background for live scopes, by job id.
     sim_jobs: std::collections::HashMap<u64, Arc<SimJob>>,
     next_job: u64,
-    /// Recent figures by id, as drawn (`.1`) and as currently zoomed (`.2`), so the app
-    /// can zoom, pan and read values (`figure_view`, `figure_pick`).
-    figures: std::collections::VecDeque<(u64, numera_core::plot::Figure, numera_core::plot::Figure)>,
+    /// Recent figures by id, with the limits and views they were drawn with (`.1`) and as
+    /// currently zoomed or turned (`.2`), so the app can zoom, pan, rotate and read values
+    /// (`figure_view`, `figure_pick`).
+    figures: std::collections::VecDeque<(u64, numera_core::plot::interact::ViewState, numera_core::plot::Figure)>,
     next_figure: u64,
 }
 
@@ -398,7 +399,7 @@ impl Kernel {
                     let id = self.next_figure;
                     self.next_figure += 1;
                     ids.push(id);
-                    self.figures.push_back((id, f.clone(), f));
+                    self.figures.push_back((id, f.view_state(), f));
                     if self.figures.len() > KEEP_FIGURES {
                         self.figures.pop_front();
                     }
@@ -418,7 +419,13 @@ impl Kernel {
                 let (xlim, ylim) = (limits(args, "xlim")?, limits(args, "ylim")?);
                 let (_, orig, cur) = self.figures.iter_mut().find(|f| f.0 == id).ok_or("this figure is no longer interactive; run the cell again")?;
                 if args.get("reset").and_then(Json::as_bool).unwrap_or(false) {
-                    *cur = orig.clone();
+                    cur.restore_view(orig);
+                } else if let Some(v) = args.get("view").filter(|v| !v.is_null()) {
+                    // 3-D: [azimuth, elevation] in degrees
+                    let a = v.as_array().filter(|a| a.len() == 2).and_then(|a| Some((a[0].as_f64()?, a[1].as_f64()?))).ok_or("view must be [az, el]")?;
+                    if !cur.set_rotation(path, a.0, a.1) {
+                        return Err(format!("figure {id} has no 3-D plot at \"{path}\""));
+                    }
                 } else if !cur.set_view(orig, path, xlim, ylim) {
                     return Err(format!("figure {id} has no zoomable axes at \"{path}\""));
                 }
@@ -574,6 +581,12 @@ mod tests {
         let v = k.handle("figure_view", &json!({ "id": ids[1], "reset": true })).unwrap();
         assert_eq!(v["svg"].as_str().unwrap().matches("data-axes=\"-1 0 ").count(), 0);
         assert!(k.handle("figure_view", &json!({ "id": 999, "path": "" })).unwrap_err().contains("run the cell again"));
+        // a surface turns
+        let r = k.handle("eval", &json!({ "code": "[X, Y] = meshgrid(-1:0.5:1); surf(X, Y, X.*Y)" })).unwrap();
+        let sid = r["figure_ids"][0].as_u64().unwrap();
+        let v = k.handle("figure_view", &json!({ "id": sid, "path": "", "view": [10, 60] })).unwrap();
+        assert!(v["svg"].as_str().unwrap().contains("data-view=\"10 60\""));
+        assert!(k.handle("figure_view", &json!({ "id": ids[0], "path": "", "view": [10, 60] })).is_err());
         assert!(k.handle("figure_view", &json!({ "id": ids[0], "xlim": [3, 1] })).is_err());
     }
 

@@ -13,6 +13,7 @@
 //   shift + drag     zoom to a box
 //   ctrl/⌘ + wheel   zoom at the cursor (trackpad pinch too)
 //   double-click     reset (also the ⟲ button)
+//   drag on 3-D      turn the view (azimuth, elevation); `view(az, el)` sets it in code
 "use strict";
 
 const Figures = (() => {
@@ -37,6 +38,18 @@ const Figures = (() => {
     return null;
   }
 
+  // the 3-D plot under a client point, if any
+  function rotorAt(root, cx, cy) {
+    for (const r of root.querySelectorAll("rect.nm-3d")) {
+      const b = r.getBoundingClientRect();
+      if (cx >= b.left && cx <= b.right && cy >= b.top && cy <= b.bottom) {
+        const [az, el] = r.dataset.view.split(" ").map(Number);
+        return { path: r.dataset.path, az, el };
+      }
+    }
+    return null;
+  }
+
   // client point -> axis units, and back
   function toAxis(ax, cx, cy) {
     const fx = (cx - ax.box.left) / ax.box.width;
@@ -56,7 +69,7 @@ const Figures = (() => {
   // Make `host` (an element whose innerHTML is the figure's SVG) interactive.
   // `onSvg(svg)` hears about every redraw, so the cell can keep the zoomed figure.
   function attach(host, id, call, onSvg) {
-    if (!id || !host.querySelector("rect.nm-axes")) return;
+    if (!id || !host.querySelector("rect.nm-axes, rect.nm-3d")) return;
     host.classList.add("nm-figure");
     host.title = "";
     const svgHost = document.createElement("div");
@@ -73,7 +86,9 @@ const Figures = (() => {
     reset.title = "Reset the view (or double-click the plot)";
     const help = el("span", "nm-help");
     help.textContent = "?";
-    help.title = "Drag to pan · Shift+drag to zoom to a box · Ctrl/⌘+scroll or pinch to zoom · double-click to reset";
+    help.title = host.querySelector("rect.nm-axes")
+      ? "Drag to pan · Shift+drag to zoom to a box · Ctrl/⌘+scroll or pinch to zoom · double-click to reset"
+      : "Drag to turn the 3-D view · double-click to reset";
     tools.append(help, reset);
     host.append(tip, dot, band, tools);
 
@@ -182,6 +197,8 @@ const Figures = (() => {
 
     host.addEventListener("mousedown", (ev) => {
       if (ev.button !== 0 || ev.target.closest(".nm-tools")) return;
+      const rot = rotorAt(svgHost, ev.clientX, ev.clientY);
+      if (rot) return startRotate(ev, rot);
       const ax = axesAt(svgHost, ev.clientX, ev.clientY);
       if (!ax) return;
       ev.preventDefault();
@@ -191,6 +208,31 @@ const Figures = (() => {
       window.addEventListener("mouseup", dragEnd, { once: true });
       window.addEventListener("mousemove", dragMove);
     });
+
+    // 3-D: half a degree per pixel; dragging right turns the plot to the right
+    function startRotate(ev, rot) {
+      ev.preventDefault();
+      hideTip();
+      const start = { x: ev.clientX, y: ev.clientY };
+      host.classList.add("rotating");
+      const move = (e) => {
+        const az = rot.az - (e.clientX - start.x) * 0.5;
+        const el = Math.max(-90, Math.min(90, rot.el + (e.clientY - start.y) * 0.5));
+        setZoomed(true);
+        showTip(`az = ${az.toFixed(0)}°   el = ${el.toFixed(0)}°`, null, null);
+        view({ path: rot.path, view: [az, el] });
+      };
+      window.addEventListener("mousemove", move);
+      window.addEventListener(
+        "mouseup",
+        () => {
+          window.removeEventListener("mousemove", move);
+          host.classList.remove("rotating");
+          hideTip();
+        },
+        { once: true },
+      );
+    }
 
     function dragMove(ev) {
       if (!drag) return;
@@ -251,7 +293,7 @@ const Figures = (() => {
     );
 
     host.addEventListener("dblclick", (ev) => {
-      if (axesAt(svgHost, ev.clientX, ev.clientY) && zoomed) doReset();
+      if ((axesAt(svgHost, ev.clientX, ev.clientY) || rotorAt(svgHost, ev.clientX, ev.clientY)) && zoomed) doReset();
     });
     reset.addEventListener("click", doReset);
   }
