@@ -1,0 +1,122 @@
+name: Release
+
+# Builds the desktop installers and CLI archives for macOS (Apple Silicon and Intel), Windows
+# and Linux, and attaches them to the GitHub release of the tag. Runs when a `v*` tag is pushed,
+# or by hand for an existing tag. Tags with a `-` (v0.2.0-alpha.1) become pre-releases.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and attach assets to (e.g. v0.1.0-alpha.1)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  release:
+    name: Create the release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Create it unless it exists
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists; assets will be added to it."
+          else
+            pre=""; [[ "$TAG" == *-* ]] && pre="--prerelease"
+            gh release create "$TAG" --verify-tag --title "Numera ${TAG#v}" --generate-notes $pre
+          fi
+
+  app:
+    name: App (${{ matrix.name }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS Apple Silicon, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: macOS Intel, os: macos-latest, target: x86_64-apple-darwin }
+          - { name: Windows, os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { name: Linux, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Tauri system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Front-end assets
+        run: |
+          npm ci
+          npm run vendor
+      - name: Build and upload the installers
+        uses: tauri-apps/tauri-action@v0
+        with:
+          tagName: ${{ env.TAG }}
+          args: --target ${{ matrix.target }}
+
+  cli:
+    name: CLI (${{ matrix.target }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, archive: tar.gz }
+          - { os: macos-latest, target: x86_64-apple-darwin, archive: tar.gz }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, archive: zip }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, archive: tar.gz }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked -p numera-cli --target ${{ matrix.target }}
+      - name: Package and upload
+        run: |
+          name="numera-${TAG#v}-${{ matrix.target }}"
+          mkdir "$name"
+          exe=target/${{ matrix.target }}/release/numera
+          [[ -f "$exe.exe" ]] && exe="$exe.exe"
+          cp "$exe" LICENSE* README.md "$name/"
+          cp -R examples "$name/"
+          if [[ "${{ matrix.archive }}" == zip ]]; then
+            7z a -tzip "$name.zip" "$name" >/dev/null
+          else
+            tar czf "$name.tar.gz" "$name"
+          fi
+          gh release upload "$TAG" "$name.${{ matrix.archive }}" --clobber

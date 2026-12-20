@@ -38,6 +38,15 @@ cargo build --release
 
 The command-line binary is `target/release/numera`.
 
+### Downloads
+
+Pre-releases with the desktop app (`.dmg`, `.msi`/`.exe`, `.deb`/`.rpm`/`.AppImage`) and the
+`numera` CLI for macOS, Windows and Linux are on the
+[Releases](https://github.com/bbonsen/Numera/releases) page. They are built by
+`.github/workflows/release.yml` whenever a `v*` tag is pushed; tags with a `-` (such as
+`v0.2.0-alpha.1`) become pre-releases. The builds are not code-signed yet: on macOS, open the
+app with right-click → Open the first time.
+
 ### Desktop app
 
 The desktop app is a [Tauri 2](https://tauri.app) shell around the same kernel. It also needs
