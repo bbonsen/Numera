@@ -19,21 +19,28 @@
 //! ```
 
 pub mod algebra;
+pub mod assume;
 pub mod calculus;
 pub mod eval;
 pub mod expr;
+pub mod limit;
 pub mod matrix;
 pub mod mpoly;
 pub mod num;
+pub mod ode;
 pub mod poly;
 pub mod print;
 pub mod solve;
+pub mod transform;
 
 pub use algebra::{cancel, coeffs, collect, expand, expand_poly, numden, simplify, subs, subs_many};
 pub use calculus::{diff, integrate, taylor};
 pub use eval::{eval_complex, Complex};
-pub use expr::{Const, Expr, Func, Node};
+pub use expr::{Cmp, Const, Expr, Func, Node};
+pub use limit::{limit, Dir};
 pub use matrix::SymMatrix;
 pub use num::Num;
+pub use ode::{dsolve, OdeSolution};
 pub use poly::factor;
 pub use solve::{solve, solve_linear_system};
+pub use transform::{ilaplace, iztrans, laplace, partfrac, ztrans};

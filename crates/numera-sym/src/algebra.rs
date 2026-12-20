@@ -55,6 +55,7 @@ fn expand_with(e: &Expr, full: bool) -> Expr {
     let expand = |x: &Expr| expand_with(x, full);
     match e.node() {
         Node::Num(_) | Node::Sym(_) | Node::Const(_) => e.clone(),
+        Node::Rel(..) | Node::Ufun(..) => e.with_args(e.args().iter().map(expand).collect()),
         Node::Add(v) => Expr::add(v.iter().map(expand).collect()),
         Node::Mul(v) => {
             let mut acc = Expr::one();
@@ -275,7 +276,11 @@ pub fn simplify(e: &Expr) -> Expr {
     if let Node::Eq(a, b) = e.node() {
         return Expr::equation(simplify(a), simplify(b));
     }
-    let e = map_fun_args(e, &simplify);
+    if let Node::Rel(o, a, b) = e.node() {
+        return Expr::relation(*o, simplify(a), simplify(b));
+    }
+    let e = crate::assume::apply(e);
+    let e = map_fun_args(&e, &simplify);
     let c = cancel(&e);
     // a sum of fractions is shown combined (1/x + 1/y → (x + y)/(x*y)) unless something is simpler
     let sum_of_fractions = matches!(e.node(), Node::Add(_))
@@ -320,7 +325,7 @@ pub fn simplify(e: &Expr) -> Expr {
             best = x.clone();
         }
     }
-    best
+    crate::assume::apply(&best)
 }
 
 /// Whether an expression is identically zero (as far as [`simplify`] can tell).

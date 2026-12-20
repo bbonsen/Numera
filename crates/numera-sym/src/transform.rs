@@ -1,0 +1,895 @@
+//! Integral transforms: Laplace (`laplace`, `ilaplace`) and Z (`ztrans`, `iztrans`), plus
+//! partial fractions (`partfrac`).
+//!
+//! The forward transforms work term by term on the expanded expression: a term
+//! `c · t^k · e^(a·t) · g(t)` with `g` one of `1, sin, cos, sinh, cosh` uses the table for
+//! `g`, the shift theorem for `e^(a·t)` and `(-d/ds)^k` for `t^k`; unit steps and deltas
+//! at `t = τ` give `e^(-τ·s)` factors; derivatives of an undefined function `y(t)` give
+//! `s^k·Y(s) - …` with the initial values. The inverse transforms group terms by their
+//! `e^(-τ·s)` factor and invert each rational part by residues, at exact poles (rational,
+//! radical or complex — complex pairs are combined into real `e^(αt)·cos/sin(βt)` form).
+
+use crate::algebra::{cancel, coeffs, expand_poly, numden, simplify, subs};
+use crate::calculus::diff;
+use crate::expr::{Const, Expr, Func, Node};
+use crate::num::Num;
+use crate::poly::{factor_upoly, UPoly};
+
+/// `u = a·x + b` with `a`, `b` free of `x`.
+fn linear(u: &Expr, x: &Expr) -> Option<(Expr, Expr)> {
+    let c = coeffs(u, x)?;
+    match c.len() {
+        1 => Some((Expr::zero(), c[0].clone())),
+        2 => Some((c[1].clone(), c[0].clone())),
+        _ => None,
+    }
+}
+
+/// Γ(x) for positive integers and half-integers.
+fn gamma(x: Num) -> Option<Expr> {
+    if x.is_integer() && x.is_positive() {
+        let mut f = Num::ONE;
+        for k in 1..x.as_integer()? {
+            f = f.mul(Num::int(k));
+        }
+        return Some(Expr::num(f));
+    }
+    if x.denom() == 2 && x.is_positive() {
+        // Γ(k + 1/2) = (2k)! / (4^k k!) · √π
+        let k = x.sub(Num::rat(1, 2)).as_integer()?;
+        let mut c = Num::ONE;
+        for j in 1..=k {
+            c = c.mul(Num::rat(2 * j - 1, 2));
+        }
+        return Some(Expr::num(c) * Expr::pi().sqrt());
+    }
+    None
+}
+
+/// The name of the transform of an undefined function: `laplace(y)`.
+fn transformed_name(kind: &str, f: &str) -> String {
+    format!("{kind}({f})")
+}
+
+// ------------------------------------------------------------------ Laplace
+
+/// The Laplace transform `∫_0^∞ f(t) e^(-s t) dt`.
+pub fn laplace(f: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
+    if let Node::Eq(a, b) = f.node() {
+        return Ok(Expr::equation(laplace(a, t, s)?, laplace(b, t, s)?));
+    }
+    let mut out = Vec::new();
+    for term in linear_terms(f, t) {
+        out.push(laplace_term(&term, t, s)?);
+    }
+    Ok(Expr::add(out))
+}
+
+/// Expand `e` into terms with at most one `sin`/`cos`/`sinh`/`cosh` factor each, whose
+/// arguments are `a·t` without offset: angle addition and product-to-sum formulas.
+fn linear_terms(e: &Expr, t: &Expr) -> Vec<Expr> {
+    let trig = |f: &Expr| matches!(f.node(), Node::Fun(Func::Sin | Func::Cos | Func::Sinh | Func::Cosh, u) if !u.free_of(t));
+    // offsets: sin(a t + b) = sin(a t) cos b + cos(a t) sin b
+    let shifted = e.map(&mut |x: &Expr| {
+        if let Node::Fun(f @ (Func::Sin | Func::Cos), u) = x.node() {
+            if let Some((a, b)) = linear(u, t) {
+                if !b.is_zero() && !a.is_zero() {
+                    let at = a * t.clone();
+                    let (sa, ca) = (Expr::fun(Func::Sin, at.clone()), Expr::fun(Func::Cos, at));
+                    let (sb, cb) = (Expr::fun(Func::Sin, b.clone()), Expr::fun(Func::Cos, b));
+                    return if *f == Func::Sin { sa * cb + ca * sb } else { ca * cb - sa * sb };
+                }
+            }
+        }
+        x.clone()
+    });
+    let mut out = Vec::new();
+    let mut stack: Vec<Expr> = expand_poly(&shifted).terms();
+    while let Some(term) = stack.pop() {
+        // factors as a list, powers of trig functions unrolled
+        let mut fs = Vec::new();
+        let mut others = Vec::new();
+        for f in term.factors() {
+            let (b, k) = f.base_exp();
+            if trig(&b) {
+                if let Some(k) = k.as_integer_small().filter(|&k| k > 0) {
+                    for _ in 0..k {
+                        fs.push(b.clone());
+                    }
+                    continue;
+                }
+            }
+            others.push(f);
+        }
+        if fs.len() < 2 {
+            out.push(term);
+            continue;
+        }
+        if fs.iter().any(|f| matches!(f.node(), Node::Fun(Func::Sinh | Func::Cosh, _))) {
+            let r = rewrite_hyperbolic(&term);
+            stack.extend(expand_poly(&r).terms());
+            continue;
+        }
+        let (Node::Fun(f1, a), Node::Fun(f2, b)) = (fs[0].node(), fs[1].node()) else { unreachable!() };
+        let half = Expr::rat(1, 2);
+        let (d, s) = (expand_poly(&(a - b)), expand_poly(&(a + b)));
+        let comb = match (f1, f2) {
+            (Func::Sin, Func::Sin) => half * (Expr::fun(Func::Cos, d) - Expr::fun(Func::Cos, s)),
+            (Func::Cos, Func::Cos) => half * (Expr::fun(Func::Cos, d) + Expr::fun(Func::Cos, s)),
+            (Func::Sin, Func::Cos) => half * (Expr::fun(Func::Sin, s) + Expr::fun(Func::Sin, d)),
+            _ => half * (Expr::fun(Func::Sin, s) - Expr::fun(Func::Sin, d)),
+        };
+        let mut rest = others;
+        rest.extend(fs[2..].iter().cloned());
+        rest.push(comb);
+        stack.extend(expand_poly(&Expr::mul(rest)).terms());
+    }
+    out
+}
+
+fn laplace_term(term: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
+    if term.free_of(t) {
+        return Ok(term / s);
+    }
+    let mut c = Vec::new();
+    let mut k = Num::ZERO; // power of t
+    let mut shift = Expr::zero(); // e^(shift·t)
+    let mut kernel: Option<Expr> = None;
+    let mut rest: Vec<Expr> = Vec::new(); // factors handled by step/delta theorems
+    for f in term.factors() {
+        if f.free_of(t) {
+            c.push(f);
+            continue;
+        }
+        if f == *t {
+            k = k.add(Num::ONE);
+            continue;
+        }
+        match f.node() {
+            Node::Pow(b, e) if b == t && e.as_num().is_some() => {
+                k = k.add(e.as_num().unwrap());
+                continue;
+            }
+            Node::Pow(b, e) if b.free_of(t) => {
+                if let Some((a, b0)) = linear(e, t) {
+                    // b^(a t + b0) = b^b0 · e^(a log(b) t)
+                    let lb = if matches!(b.node(), Node::Const(Const::E)) { Expr::one() } else { b.log() };
+                    c.push(Expr::pow(b.clone(), b0));
+                    shift = shift + a * lb;
+                    continue;
+                }
+            }
+            Node::Fun(Func::Sin | Func::Cos | Func::Sinh | Func::Cosh, u) if kernel.is_none() => {
+                if let Some((_, b0)) = linear(u, t) {
+                    if b0.is_zero() {
+                        kernel = Some(f.clone());
+                        continue;
+                    }
+                }
+            }
+            Node::Fun(Func::Heaviside | Func::Dirac, _) | Node::Ufun(..) => {
+                rest.push(f.clone());
+                continue;
+            }
+            _ => {}
+        }
+        return Err(format!("no Laplace transform found for {term}"));
+    }
+    let c = Expr::mul(c);
+    if !rest.is_empty() {
+        if rest.len() > 1 {
+            return Err(format!("no Laplace transform found for {term}"));
+        }
+        // g(t)·θ(t - τ) or g(t)·δ(t - τ) or y^(k)(t)
+        let g = term / &(rest[0].clone() * c.clone());
+        let r = &rest[0];
+        return match r.node() {
+            Node::Fun(f @ (Func::Heaviside | Func::Dirac), u) => {
+                let (a, b0) = linear(u, t).filter(|(a, _)| !a.is_zero()).ok_or_else(|| format!("no Laplace transform found for {term}"))?;
+                if a.as_num().is_some_and(|n| n.is_negative()) {
+                    return Err(format!("no Laplace transform found for {term}"));
+                }
+                let tau = simplify(&(b0.neg() / a.clone()));
+                if *f == Func::Dirac {
+                    // δ(a(t - τ)) = δ(t - τ)/|a|
+                    if tau.as_num().is_some_and(|n| n.is_negative()) {
+                        return Ok(Expr::zero());
+                    }
+                    return Ok(c * subs(&g, t, &tau) * (tau.neg() * s.clone()).exp() / a);
+                }
+                if tau.as_num().is_some_and(|n| !n.is_positive()) {
+                    return Ok(c * laplace(&g, t, s)?);
+                }
+                let shifted = laplace(&subs(&g, t, &(t + &tau)), t, s)?;
+                Ok(c * (tau.neg() * s.clone()).exp() * shifted)
+            }
+            Node::Ufun(name, u, order) if u == t && g.free_of(t) => {
+                // L{y^(k)} = s^k Y - Σ s^(k-1-j) y^(j)(0)
+                let y = Expr::ufun(&transformed_name("laplace", name), s.clone(), 0);
+                let mut r = s.powi(*order as i128) * y;
+                for j in 0..*order {
+                    r = r - s.powi((*order - 1 - j) as i128) * Expr::ufun(name, Expr::zero(), j);
+                }
+                Ok(c * g * r)
+            }
+            _ => Err(format!("no Laplace transform found for {term}")),
+        };
+    }
+    // base transform of the kernel
+    let base = match kernel.as_ref().map(|k| k.node()) {
+        None => {
+            if k.is_integer() && !k.is_negative() {
+                s.recip()
+            } else {
+                // t^ν = Γ(ν+1)/s^(ν+1) for ν > -1
+                let g = gamma(k.add(Num::ONE)).ok_or_else(|| format!("no Laplace transform found for {term}"))?;
+                let r = g / Expr::pow(s.clone(), Expr::num(k.add(Num::ONE)));
+                k = Num::ZERO;
+                r
+            }
+        }
+        Some(Node::Fun(f, u)) => {
+            let (b, _) = linear(u, t).unwrap();
+            let s2 = s.powi(2);
+            match f {
+                Func::Sin => b.clone() / (s2 + b.powi(2)),
+                Func::Cos => s.clone() / (s2 + b.powi(2)),
+                Func::Sinh => b.clone() / (s2 - b.powi(2)),
+                _ => s.clone() / (s2 - b.powi(2)),
+            }
+        }
+        _ => unreachable!(),
+    };
+    if !k.is_integer() {
+        return Err(format!("no Laplace transform found for {term}"));
+    }
+    // t^k: (-d/ds)^k
+    let mut r = base;
+    let kk = k.as_integer().unwrap();
+    for _ in 0..kk {
+        r = diff(&r, s).neg();
+    }
+    if kk > 0 {
+        r = crate::poly::factor(&cancel(&r));
+    }
+    if !shift.is_zero() {
+        r = subs(&r, s, &(s - &shift));
+    }
+    Ok(c * r)
+}
+
+// ------------------------------------------------------------------ poles and residues
+
+/// Divide the polynomial with coefficients `c` (lowest first) by `(x - p)`.
+fn synthetic_div(c: &[Expr], p: &Expr) -> Vec<Expr> {
+    let n = c.len();
+    if n <= 1 {
+        return vec![Expr::zero()];
+    }
+    let mut q = vec![Expr::zero(); n - 1];
+    let mut acc = c[n - 1].clone();
+    for i in (0..n - 1).rev() {
+        q[i] = acc.clone();
+        acc = expand_poly(&(&c[i] + &(p * &acc)));
+    }
+    q
+}
+
+/// The poles of `num/den` (in `x`) with multiplicities.
+pub(crate) fn poles(den: &Expr, x: &Expr) -> Result<Vec<(Expr, usize)>, String> {
+    let dc = coeffs(den, x).ok_or_else(|| format!("the denominator {den} is not a polynomial in {x}"))?;
+    let mut out = Vec::new();
+    if dc.iter().all(|c| c.as_num().is_some_and(|n| n.is_exact())) {
+        let p = UPoly::new(dc.iter().map(|c| c.as_num().unwrap()).collect());
+        let (_, fs) = factor_upoly(&p);
+        for (f, m) in fs {
+            if f.deg() == 0 {
+                continue;
+            }
+            for r in crate::solve::solve_upoly(&f) {
+                out.push((simplify(&r), m));
+            }
+        }
+        return Ok(out);
+    }
+    let fac = crate::poly::factor(den);
+    for f in fac.factors() {
+        let (b, e) = f.base_exp();
+        if b.free_of(x) {
+            continue;
+        }
+        let m = e.as_num().and_then(|n| n.as_integer()).filter(|&m| m > 0).ok_or("bad factor")? as usize;
+        for r in crate::solve::solve(&b, x)? {
+            out.push((simplify(&r), m));
+        }
+    }
+    Ok(out)
+}
+
+/// Replace `1/(a + b·i)` by `(a - b·i)/(a² + b²)` so complex values come out as `p + q·i`.
+fn rationalize_complex(e: &Expr) -> Expr {
+    e.map(&mut |x: &Expr| {
+        if let Node::Pow(b, k) = x.node() {
+            if let Some(n) = k.as_integer_small() {
+                if n < 0 && b.contains(&Expr::i()) && matches!(b.node(), Node::Add(_)) {
+                    let conj = subs(b, &Expr::i(), &Expr::i().neg());
+                    let norm = simplify(&expand_poly(&(b * &conj)));
+                    if norm.free_of(&Expr::i()) {
+                        return expand_poly(&Expr::pow(conj / norm, Expr::int(-n as i128)));
+                    }
+                }
+            }
+        }
+        x.clone()
+    })
+}
+
+/// Real and imaginary parts `(a, b)` of `a + b·i` (when `a` and `b` come out free of `i`).
+pub(crate) fn re_im(z: &Expr) -> Option<(Expr, Expr)> {
+    let z = expand_poly(&rationalize_complex(z));
+    let mut re = Vec::new();
+    let mut im = Vec::new();
+    for t in z.terms() {
+        if t.contains(&Expr::i()) {
+            im.push(t / Expr::i());
+        } else {
+            re.push(t);
+        }
+    }
+    let (a, b) = (simplify(&Expr::add(re)), simplify(&Expr::add(im)));
+    if b.contains(&Expr::i()) || a.contains(&Expr::i()) {
+        return None;
+    }
+    Some((a, b))
+}
+
+/// The polar form of a constant complex number `a + b·i`: `(r, θ)`.
+fn polar(z: &Expr) -> Option<(Expr, Expr)> {
+    let (a, b) = re_im(z)?;
+    let r = simplify(&(a.powi(2) + b.powi(2)).sqrt());
+    let av = crate::eval::eval_const(&a).ok()?.re;
+    let th = if av == 0.0 {
+        let bv = crate::eval::eval_const(&b).ok()?.re;
+        Expr::rat(if bv > 0.0 { 1 } else { -1 }, 2) * Expr::pi()
+    } else {
+        let base = Expr::fun(Func::Atan, simplify(&(b.clone() / a.clone())));
+        if av > 0.0 {
+            base
+        } else {
+            let bv = crate::eval::eval_const(&b).ok()?.re;
+            if bv >= 0.0 {
+                base + Expr::pi()
+            } else {
+                base - Expr::pi()
+            }
+        }
+    };
+    Some((r, th))
+}
+
+/// Turn complex exponentials and powers of complex numbers into real trig form and drop
+/// the imaginary parts that cancel: `e^((a+bi)t) → e^(at)(cos(bt) + i sin(bt))`.
+fn realify(e: &Expr) -> Expr {
+    let i = Expr::i();
+    let ex = expand_poly(&rationalize_complex(e));
+    let r = ex.map(&mut |x: &Expr| {
+        if let Node::Pow(b, p) = x.node() {
+            if matches!(b.node(), Node::Const(Const::E)) && p.contains(&i) {
+                let (re, im): (Vec<Expr>, Vec<Expr>) = expand_poly(p).terms().into_iter().partition(|t| !t.contains(&i));
+                let w = expand_poly(&(Expr::add(im) / i.clone()));
+                if !w.contains(&i) {
+                    return Expr::add(re).exp() * (Expr::fun(Func::Cos, w.clone()) + i.clone() * Expr::fun(Func::Sin, w));
+                }
+            }
+            if b.contains(&i) && b.is_constant() && !p.is_constant() {
+                if let Some((r, th)) = polar(b) {
+                    let w = expand_poly(&(p * &th));
+                    return Expr::pow(r, p.clone()) * (Expr::fun(Func::Cos, w.clone()) + i.clone() * Expr::fun(Func::Sin, w));
+                }
+            }
+        }
+        x.clone()
+    });
+    let r = expand_poly(&r);
+    // drop imaginary parts that cancel numerically-exactly
+    let mut re = Vec::new();
+    let mut im = Vec::new();
+    for t in r.terms() {
+        if t.contains(&i) {
+            im.push(t);
+        } else {
+            re.push(t);
+        }
+    }
+    let imag = Expr::add(im);
+    if imag.is_zero() || crate::algebra::is_zero(&imag) {
+        Expr::add(re)
+    } else {
+        r
+    }
+}
+
+/// Σ residues of `num/den · kernel(x)` over the poles of `num/den`.
+fn sum_residues(num: &Expr, den: &Expr, x: &Expr, kernel: &Expr, skip_zero: bool) -> Result<Expr, String> {
+    let dc = coeffs(den, x).ok_or_else(|| format!("the denominator {den} is not a polynomial in {x}"))?;
+    let mut out = Vec::new();
+    for (p, m) in poles(den, x)? {
+        if skip_zero && p.is_zero() {
+            continue;
+        }
+        let mut q = dc.clone();
+        for _ in 0..m {
+            q = synthetic_div(&q, &p);
+        }
+        let qe = Expr::add(q.iter().enumerate().map(|(i, c)| c * &x.powi(i as i128)).collect());
+        let g = num / &qe * kernel.clone();
+        let mut d = g;
+        let mut fact = Num::ONE;
+        for j in 1..m {
+            d = diff(&d, x);
+            fact = fact.mul(Num::int(j as i128));
+        }
+        let v = subs(&d, x, &p);
+        out.push(Expr::num(fact.recip()) * rationalize_complex(&expand_poly(&v)));
+    }
+    Ok(Expr::add(out))
+}
+
+/// Split `F(s)` into groups by their `e^(-τ s)` factor: returns `(τ, part)` pairs.
+fn split_delays(f: &Expr, s: &Expr) -> Result<Vec<(Expr, Expr)>, String> {
+    let ex = expand_poly(f);
+    let mut groups: Vec<(Expr, Vec<Expr>)> = Vec::new();
+    for t in ex.terms() {
+        let mut tau = Expr::zero();
+        let mut rest = Vec::new();
+        for fac in t.factors() {
+            if let Node::Pow(b, e) = fac.node() {
+                if matches!(b.node(), Node::Const(Const::E)) && !e.free_of(s) {
+                    let (a, b0) = linear(e, s).ok_or_else(|| format!("no inverse transform found for {t}"))?;
+                    tau = tau - a;
+                    rest.push(b0.exp());
+                    continue;
+                }
+            }
+            rest.push(fac);
+        }
+        let tau = simplify(&tau);
+        match groups.iter_mut().find(|(t0, _)| *t0 == tau) {
+            Some(g) => g.1.push(Expr::mul(rest)),
+            None => groups.push((tau, vec![Expr::mul(rest)])),
+        }
+    }
+    Ok(groups.into_iter().map(|(t, v)| (t, Expr::add(v))).collect())
+}
+
+/// The inverse Laplace transform.
+pub fn ilaplace(f: &Expr, s: &Expr, t: &Expr) -> Result<Expr, String> {
+    if let Node::Eq(a, b) = f.node() {
+        return Ok(Expr::equation(ilaplace(a, s, t)?, ilaplace(b, s, t)?));
+    }
+    let mut out = Vec::new();
+    for (tau, part) in split_delays(f, s)? {
+        let g = ilaplace_part(&part, s, t)?;
+        if tau.is_zero() {
+            out.push(g);
+        } else {
+            let tt = t - &tau;
+            out.push(subs(&g, t, &tt) * Expr::fun(Func::Heaviside, tt));
+        }
+    }
+    Ok(Expr::add(out))
+}
+
+fn ilaplace_part(f: &Expr, s: &Expr, t: &Expr) -> Result<Expr, String> {
+    // transformed undefined functions and pure powers first, term by term
+    let mut plain = Vec::new();
+    let mut out = Vec::new();
+    for term in expand_poly(f).terms() {
+        let (c, rest): (Vec<Expr>, Vec<Expr>) = term.factors().into_iter().partition(|x| x.free_of(s));
+        let c = Expr::mul(c);
+        let rest = Expr::mul(rest);
+        if let Node::Ufun(name, u, 0) = rest.node() {
+            if u == s {
+                if let Some(inner) = name.strip_prefix("laplace(").and_then(|n| n.strip_suffix(')')) {
+                    out.push(c * Expr::ufun(inner, t.clone(), 0));
+                    continue;
+                }
+            }
+        }
+        if let Node::Pow(b, e) = rest.node() {
+            if b == s {
+                if let Some(n) = e.as_num().filter(|n| !n.is_integer() && n.is_negative()) {
+                    // s^(-ν) → t^(ν-1)/Γ(ν)
+                    let nu = n.neg();
+                    let g = gamma(nu).ok_or_else(|| format!("no inverse Laplace transform found for {term}"))?;
+                    out.push(c * Expr::pow(t.clone(), Expr::num(nu.sub(Num::ONE))) / g);
+                    continue;
+                }
+            }
+        }
+        plain.push(term);
+    }
+    let f = Expr::add(plain);
+    if f.is_zero() {
+        return Ok(Expr::add(out));
+    }
+    let (num, den) = numden(&cancel(&f));
+    let nc = coeffs(&num, s).ok_or_else(|| format!("no inverse Laplace transform found for {f}"))?;
+    let dc = coeffs(&den, s).ok_or_else(|| format!("no inverse Laplace transform found for {f}"))?;
+    let (mut num, den) = (num, den);
+    if nc.len() >= dc.len() {
+        // polynomial part → δ and its derivatives
+        let (q, r) = poly_divrem(&nc, &dc);
+        for (k, qk) in q.iter().enumerate() {
+            if qk.is_zero() {
+                continue;
+            }
+            let d = if k == 0 { Expr::fun(Func::Dirac, t.clone()) } else { Expr::ufun("dirac", t.clone(), k as u32) };
+            out.push(simplify(qk) * d);
+        }
+        num = Expr::add(r.iter().enumerate().map(|(i, c)| c * &s.powi(i as i128)).collect());
+    }
+    if !num.is_zero() {
+        let kernel = (s * t).exp();
+        let r = sum_residues(&num, &den, s, &kernel, false)?;
+        out.push(tidy(&realify(&r)));
+    }
+    Ok(Expr::add(out))
+}
+
+/// `b^(n + k) → b^k·b^n` for a number `k`, so `3·3^(n-1)` becomes `3^n`.
+fn split_pow_sums(e: &Expr) -> Expr {
+    e.map(&mut |x: &Expr| {
+        if let Node::Pow(b, p) = x.node() {
+            if let Node::Add(v) = p.node() {
+                if let Some(k) = v[0].as_num() {
+                    if !matches!(b.node(), Node::Const(Const::E)) || k.is_integer() {
+                        return Expr::pow(b.clone(), Expr::num(k)) * Expr::pow(b.clone(), Expr::add(v[1..].to_vec()));
+                    }
+                }
+            }
+        }
+        x.clone()
+    })
+}
+
+/// Simplify, but keep a sum of exponential terms as a sum.
+fn tidy(e: &Expr) -> Expr {
+    let e = &expand_poly(&split_pow_sums(e));
+    let s = simplify(e);
+    if crate::print::display_terms(&s).len() >= e.terms().len() || s.size() <= e.size() {
+        s
+    } else {
+        e.clone()
+    }
+}
+
+/// Polynomial division with expression coefficients (lowest first): (quotient, remainder).
+fn poly_divrem(n: &[Expr], d: &[Expr]) -> (Vec<Expr>, Vec<Expr>) {
+    let mut r: Vec<Expr> = n.to_vec();
+    let dl = d.len();
+    let lc = d[dl - 1].clone();
+    let mut q = vec![Expr::zero(); n.len() + 1 - dl];
+    for k in (0..q.len()).rev() {
+        let c = cancel(&(&r[k + dl - 1] / &lc));
+        q[k] = c.clone();
+        for (j, dj) in d.iter().enumerate() {
+            r[k + j] = expand_poly(&(&r[k + j] - &(&c * dj)));
+        }
+    }
+    r.truncate(dl - 1);
+    if r.is_empty() {
+        r.push(Expr::zero());
+    }
+    (q, r)
+}
+
+// ------------------------------------------------------------------ Z transform
+
+/// The (unilateral) Z transform `Σ_{n≥0} f(n) z^(-n)`.
+pub fn ztrans(f: &Expr, n: &Expr, z: &Expr) -> Result<Expr, String> {
+    if let Node::Eq(a, b) = f.node() {
+        return Ok(Expr::equation(ztrans(a, n, z)?, ztrans(b, n, z)?));
+    }
+    let mut out = Vec::new();
+    for term in linear_terms(&rewrite_hyperbolic(f), n) {
+        out.push(ztrans_term(&term, n, z)?);
+    }
+    Ok(Expr::add(out))
+}
+
+fn rewrite_hyperbolic(e: &Expr) -> Expr {
+    e.map(&mut |x: &Expr| match x.node() {
+        Node::Fun(Func::Sinh, u) => (u.exp() - u.neg().exp()) / Expr::int(2),
+        Node::Fun(Func::Cosh, u) => (u.exp() + u.neg().exp()) / Expr::int(2),
+        _ => x.clone(),
+    })
+}
+
+fn ztrans_term(term: &Expr, n: &Expr, z: &Expr) -> Result<Expr, String> {
+    let fail = || format!("no Z transform found for {term}");
+    if term.free_of(n) {
+        return Ok(term * &(z / &(z - &Expr::one())));
+    }
+    let mut c = Vec::new();
+    let mut k = 0i128;
+    let mut scale = Expr::one(); // a in a^n
+    let mut kernel: Option<(Func, Expr)> = None;
+    let mut special: Option<Expr> = None;
+    for f in term.factors() {
+        if f.free_of(n) {
+            c.push(f);
+            continue;
+        }
+        if f == *n {
+            k += 1;
+            continue;
+        }
+        match f.node() {
+            Node::Pow(b, e) if b == n => {
+                k += e.as_integer_small().filter(|&k| k >= 0).ok_or_else(fail)? as i128;
+                continue;
+            }
+            Node::Pow(b, e) if b.free_of(n) => {
+                let (a, b0) = linear(e, n).ok_or_else(fail)?;
+                c.push(Expr::pow(b.clone(), b0));
+                scale = scale * Expr::pow(b.clone(), a);
+                continue;
+            }
+            Node::Fun(f @ (Func::Sin | Func::Cos), u) if kernel.is_none() => {
+                let (w, b0) = linear(u, n).ok_or_else(fail)?;
+                if b0.is_zero() {
+                    kernel = Some((*f, w));
+                    continue;
+                }
+            }
+            Node::Fun(Func::KroneckerDelta | Func::Heaviside, _) if special.is_none() => {
+                special = Some(f.clone());
+                continue;
+            }
+            _ => {}
+        }
+        return Err(fail());
+    }
+    let c = Expr::mul(c);
+    if let Some(sp) = special {
+        let g = term / &(sp.clone() * c.clone());
+        let Node::Fun(f, u) = sp.node() else { unreachable!() };
+        let (a, b0) = linear(u, n).filter(|(a, _)| a.is_one()).ok_or_else(fail)?;
+        let _ = a;
+        let m = b0.neg(); // δ(n - m), θ(n - m)
+        let mi = m.as_integer_small().ok_or_else(fail)?;
+        if *f == Func::KroneckerDelta {
+            if mi < 0 {
+                return Ok(Expr::zero());
+            }
+            return Ok(c * subs(&g, n, &m) * z.powi(-(mi as i128)));
+        }
+        if mi <= 0 {
+            return Ok(c * ztrans(&g, n, z)?);
+        }
+        // Σ_{n≥m} g(n) z^-n = z^-m Z{g(n + m)}
+        let shifted = ztrans(&subs(&g, n, &(n + &m)), n, z)?;
+        return Ok(c * z.powi(-(mi as i128)) * shifted);
+    }
+    let base = match &kernel {
+        None => z / &(z - &Expr::one()),
+        Some((f, w)) => {
+            let (sw, cw) = (Expr::fun(Func::Sin, w.clone()), Expr::fun(Func::Cos, w.clone()));
+            let den = z.powi(2) - Expr::int(2) * z.clone() * cw.clone() + Expr::one();
+            if *f == Func::Sin {
+                z * &sw / den
+            } else {
+                z * &(z - &cw) / den
+            }
+        }
+    };
+    let mut r = if scale.is_one() { base } else { subs(&base, z, &(z / &scale)) };
+    for _ in 0..k {
+        r = (z.neg() * diff(&r, z)).clone();
+    }
+    if k > 0 || !scale.is_one() {
+        r = crate::poly::factor(&cancel(&r));
+    }
+    Ok(c * r)
+}
+
+/// The inverse Z transform (for `n ≥ 0`).
+pub fn iztrans(f: &Expr, z: &Expr, n: &Expr) -> Result<Expr, String> {
+    if let Node::Eq(a, b) = f.node() {
+        return Ok(Expr::equation(iztrans(a, z, n)?, iztrans(b, z, n)?));
+    }
+    let (num, den) = numden(&cancel(f));
+    if coeffs(&num, z).is_none() || coeffs(&den, z).is_none() {
+        return Err(format!("no inverse Z transform found for {f}"));
+    }
+    // F(z)/z = z^(-m0)·h(z): Laurent part at 0 gives deltas, other poles residues of F z^(n-1)
+    let g_den = expand_poly(&(den.clone() * z.clone()));
+    let mut out = Vec::new();
+    let poles_all = poles(&g_den, z)?;
+    if let Some((_, m0)) = poles_all.iter().find(|(p, _)| p.is_zero()) {
+        // h(z) = num / (den·z / z^m0)
+        let mut q = coeffs(&g_den, z).unwrap();
+        for _ in 0..*m0 {
+            q = synthetic_div(&q, &Expr::zero());
+        }
+        let qe = Expr::add(q.iter().enumerate().map(|(i, c)| c * &z.powi(i as i128)).collect());
+        let h = &num / &qe;
+        let mut d = h;
+        let mut fact = Num::ONE;
+        for j in 0..*m0 {
+            if j > 0 {
+                d = diff(&d, z);
+                fact = fact.mul(Num::int(j as i128));
+            }
+            // coefficient of z^(j - m0) in F/z → z^(j - m0 + 1) in F → δ(n - (m0 - j - 1))
+            let cj = simplify(&(subs(&d, z, &Expr::zero()) / Expr::num(fact)));
+            if !cj.is_zero() {
+                out.push(cj * Expr::fun(Func::KroneckerDelta, n - &Expr::int(*m0 as i128 - 1 - j as i128)));
+            }
+        }
+    }
+    let kernel = Expr::pow(z.clone(), n.clone());
+    let r = sum_residues(&num, &g_den, z, &kernel, true)?;
+    out.push(tidy(&realify(&r)));
+    Ok(Expr::add(out))
+}
+
+// ------------------------------------------------------------------ partial fractions
+
+/// Partial fraction decomposition over the rationals: a polynomial plus `A/f^j` terms with
+/// `f` irreducible over Q. Expressions with non-rational coefficients come back unchanged.
+pub fn partfrac(e: &Expr, x: &Expr) -> Result<Expr, String> {
+    let (num, den) = numden(&cancel(e));
+    let to_up = |p: &Expr| -> Option<UPoly> {
+        let c = coeffs(p, x)?;
+        let v: Option<Vec<Num>> = c.iter().map(|k| k.as_num().filter(|n| n.is_exact())).collect();
+        Some(UPoly::new(v?))
+    };
+    let (Some(pn), Some(pd)) = (to_up(&num), to_up(&den)) else {
+        return Ok(e.clone());
+    };
+    if pd.deg() == 0 {
+        return Ok(e.clone());
+    }
+    let (q, r) = pn.divrem(&pd);
+    let (_, fs) = factor_upoly(&pd);
+    let k = pd.lc();
+    let r = r.scale(k.recip());
+    let monic: Vec<(UPoly, usize)> = fs.iter().filter(|(f, _)| f.deg() > 0).map(|(f, m)| (f.monic(), *m)).collect();
+    let mut dm = UPoly::constant(Num::ONE);
+    for (f, m) in &monic {
+        for _ in 0..*m {
+            dm = dm.mul(f);
+        }
+    }
+    // unknowns: numerator coefficients of A_ij / f_i^j
+    let mut basis: Vec<UPoly> = Vec::new();
+    let mut shape: Vec<(usize, usize, usize)> = Vec::new(); // (factor, j, power)
+    for (i, (f, m)) in monic.iter().enumerate() {
+        let mut fj = UPoly::constant(Num::ONE);
+        for j in 1..=*m {
+            fj = fj.mul(f);
+            let b = dm.divrem(&fj).0;
+            for xp in 0..f.deg() {
+                let mut bx = b.clone();
+                for _ in 0..xp {
+                    bx = bx.mul(&UPoly::linear(Num::ONE, Num::ZERO));
+                }
+                basis.push(bx);
+                shape.push((i, j, xp));
+            }
+        }
+    }
+    let nu = basis.len();
+    let mut a: Vec<Vec<Num>> = (0..nu)
+        .map(|row| {
+            let mut v: Vec<Num> = basis.iter().map(|b| b.0.get(row).copied().unwrap_or(Num::ZERO)).collect();
+            v.push(r.0.get(row).copied().unwrap_or(Num::ZERO));
+            v
+        })
+        .collect();
+    let sol = crate::calculus::solve_rational_system(&mut a).ok_or("partial fractions: singular system")?;
+    let mut out = vec![q.to_expr(x)];
+    let mut idx = 0;
+    for (i, (f, m)) in monic.iter().enumerate() {
+        for j in 1..=*m {
+            let mut numer = Vec::new();
+            while idx < nu && shape[idx].0 == i && shape[idx].1 == j {
+                numer.push(Expr::num(sol[idx]) * x.powi(shape[idx].2 as i128));
+                idx += 1;
+            }
+            let numer = Expr::add(numer);
+            if !numer.is_zero() {
+                out.push(Expr::mul_raw(vec![numer, Expr::pow(f.to_expr(x), Expr::int(-(j as i128)))]));
+            }
+        }
+    }
+    Ok(Expr::add(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::algebra::{expand, is_zero};
+
+    fn t() -> Expr {
+        Expr::sym("t")
+    }
+    fn s() -> Expr {
+        Expr::sym("s")
+    }
+    fn lap(f: Expr) -> String {
+        laplace(&f, &t(), &s()).unwrap().to_string()
+    }
+    fn ilap(f: Expr) -> String {
+        ilaplace(&f, &s(), &t()).unwrap().to_string()
+    }
+
+    #[test]
+    fn laplace_table() {
+        let sin = |e: Expr| Expr::fun(Func::Sin, e);
+        let cos = |e: Expr| Expr::fun(Func::Cos, e);
+        assert_eq!(lap(Expr::one()), "1/s");
+        assert_eq!(lap(t().powi(3)), "6/s^4");
+        assert_eq!(lap(t().neg().exp()), "1/(s + 1)");
+        assert_eq!(lap(sin(Expr::int(2) * t())), "2/(s^2 + 4)");
+        assert_eq!(lap(t().powi(2) * t().neg().exp()), "2/(s + 1)^3");
+        assert_eq!(lap(t() * cos(t())), "(s - 1)*(s + 1)/(s^2 + 1)^2");
+        assert_eq!(lap((Expr::int(-2) * t()).exp() * sin(Expr::int(3) * t())), "3/((s + 2)^2 + 9)");
+        assert_eq!(lap(Expr::fun(Func::Heaviside, t() - Expr::int(2))), "exp(-2*s)/s");
+        assert_eq!(lap(Expr::fun(Func::Dirac, t() - Expr::int(3))), "exp(-3*s)");
+        assert_eq!(lap(t().sqrt()), "sqrt(pi)/(2*s^(3/2))");
+        // y'' with initial values
+        let y2 = Expr::ufun("y", t(), 2);
+        assert_eq!(lap(y2), "s^2*laplace(y)(s) - s*y(0) - y'(0)");
+    }
+
+    #[test]
+    fn inverse_laplace() {
+        assert_eq!(ilap(Expr::one() / (s() * (s() + Expr::one()))), "1 - exp(-t)");
+        assert_eq!(ilap(Expr::one() / (s().powi(2) + Expr::int(2) * s() + Expr::int(5))), "exp(-t)*sin(2*t)/2");
+        assert_eq!(ilap(Expr::one() / (s() + Expr::int(2)).powi(3)), "t^2*exp(-2*t)/2");
+        assert_eq!(ilap(s() / (s().powi(2) + Expr::int(4))), "cos(2*t)");
+        assert_eq!(ilap(Expr::one()), "dirac(t)");
+        assert_eq!(ilap((Expr::int(-2) * s()).exp() / s()), "heaviside(t - 2)");
+        // round trips
+        for f in [
+            t().powi(2) * (Expr::int(3) * t()).exp(),
+            Expr::fun(Func::Cos, Expr::int(3) * t()) * t().neg().exp(),
+            t() * Expr::fun(Func::Sin, t()),
+            Expr::fun(Func::Sinh, Expr::int(2) * t()) + t(),
+        ] {
+            let back = ilaplace(&laplace(&f, &t(), &s()).unwrap(), &s(), &t()).unwrap();
+            assert!(is_zero(&expand(&rewrite_hyperbolic(&(back.clone() - f.clone())))), "{f} -> {back}");
+        }
+        // three real poles and a cubic: 1/((s+1)(s+2)(s+3))
+        let f = Expr::one() / ((s() + Expr::one()) * (s() + Expr::int(2)) * (s() + Expr::int(3)));
+        assert_eq!(ilap(f), "exp(-t)/2 - exp(-2*t) + exp(-3*t)/2");
+    }
+
+    #[test]
+    fn z_transform() {
+        let n = Expr::sym("n");
+        let z = Expr::sym("z");
+        let zt = |f: Expr| ztrans(&f, &n, &z).unwrap().to_string();
+        assert_eq!(zt(Expr::one()), "z/(z - 1)");
+        assert_eq!(zt(n.clone()), "z/(z - 1)^2");
+        assert_eq!(zt(Expr::pow(Expr::rat(1, 2), n.clone())), "2*z/(2*z - 1)");
+        assert_eq!(zt(Expr::fun(Func::KroneckerDelta, n.clone() - Expr::int(2))), "1/z^2");
+        let izt = |f: Expr| iztrans(&f, &z, &n).unwrap().to_string();
+        assert_eq!(izt(z.clone() / (z.clone() - Expr::int(2))), "2^n");
+        assert_eq!(izt(Expr::one()), "kroneckerDelta(n)");
+        for f in [Expr::pow(Expr::int(3), n.clone()) * n.clone(), n.powi(2), Expr::fun(Func::Cos, Expr::rat(1, 2) * Expr::pi() * n.clone())] {
+            let back = iztrans(&ztrans(&f, &n, &z).unwrap(), &z, &n).unwrap();
+            assert!(is_zero(&expand(&(back.clone() - f.clone()))), "{f} -> {back}");
+        }
+    }
+
+    #[test]
+    fn partial_fractions() {
+        let x = Expr::sym("x");
+        let f = (x.powi(2) + Expr::one()) / (x.powi(3) - x.clone());
+        assert_eq!(partfrac(&f, &x).unwrap().to_string(), "1/(x - 1) + 1/(x + 1) - 1/x");
+    }
+}

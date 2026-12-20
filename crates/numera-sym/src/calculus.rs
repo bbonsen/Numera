@@ -58,11 +58,16 @@ pub fn diff(e: &Expr, x: &Expr) -> Expr {
                 Func::Tanh => one - Expr::fun(Func::Tanh, u.clone()).powi(2),
                 Func::Log => u.recip(),
                 Func::Abs => Expr::fun(Func::Sign, u.clone()),
-                Func::Sign => Expr::zero(),
+                Func::Sign | Func::KroneckerDelta => Expr::zero(),
+                Func::Heaviside => Expr::fun(Func::Dirac, u.clone()),
+                Func::Dirac => Expr::ufun("dirac", u.clone(), 1),
             };
             outer * du
         }
         Node::Eq(a, b) => Expr::equation(diff(a, x), diff(b, x)),
+        Node::Rel(o, a, b) => Expr::relation(*o, diff(a, x), diff(b, x)),
+        // chain rule: d/dx y^(k)(u) = y^(k+1)(u)·u'
+        Node::Ufun(f, u, k) => Expr::ufun(f, u.clone(), k + 1) * diff(u, x),
     }
 }
 
@@ -86,12 +91,21 @@ pub fn taylor(f: &Expr, x: &Expr, a: &Expr, order: usize) -> Result<Expr, String
             fact = fact.mul(Num::int(k as i128));
         }
         let c = cancel(&subs(&d, x, a));
-        if has_infinity(&c) {
-            return Err(format!("the expression is singular at {x} = {a}, so it has no Taylor series there"));
+        if has_infinity(&c) || has_nan(&c) {
+            // a removable singularity such as sin(x)/x: expand by series instead
+            return crate::limit::power_series(f, x, a, order)
+                .map_err(|m| format!("the expression is singular at {x} = {a}, so it has no Taylor series there ({m})"));
         }
         terms.push(Expr::num(fact.recip()) * c * h.powi(k as i128));
     }
     Ok(Expr::add(terms))
+}
+
+fn has_nan(e: &Expr) -> bool {
+    match e.node() {
+        Node::Num(n) => n.to_f64().is_nan(),
+        _ => e.args().iter().any(has_nan),
+    }
 }
 
 fn has_infinity(e: &Expr) -> bool {
@@ -200,6 +214,9 @@ fn table(g: &Expr, x: &Expr) -> Option<Expr> {
                 Func::Acos => u * &Expr::fun(Func::Acos, u.clone()) - (one - u.powi(2)).sqrt(),
                 Func::Sign => u * &Expr::fun(Func::Sign, u.clone()),
                 Func::Abs => u * &Expr::fun(Func::Abs, u.clone()) / Expr::int(2),
+                Func::Heaviside => u * &Expr::fun(Func::Heaviside, u.clone()),
+                Func::Dirac => Expr::fun(Func::Heaviside, u.clone()),
+                Func::KroneckerDelta => return None,
             };
             Some(r / a)
         }
@@ -497,7 +514,11 @@ mod tests {
         assert_eq!(t.to_string(), "x^3/6 + x^2/2 + x + 1");
         let t = taylor(&Expr::fun(Func::Sin, x()), &x(), &Expr::zero(), 6).unwrap();
         assert_eq!(t.to_string(), "x^5/120 - x^3/6 + x");
-        assert!(taylor(&(Expr::fun(Func::Sin, x()) / x()), &x(), &Expr::zero(), 3).is_err());
+        // removable singularity: expanded by series
+        let t = taylor(&(Expr::fun(Func::Sin, x()) / x()), &x(), &Expr::zero(), 3).unwrap();
+        assert_eq!(t.to_string(), "1 - x^2/6");
+        // a pole has no Taylor series
+        assert!(taylor(&(Expr::one() / x()), &x(), &Expr::zero(), 3).is_err());
     }
 
     fn check_int(f: Expr) -> Expr {

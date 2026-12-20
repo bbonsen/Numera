@@ -21,7 +21,8 @@ fn degree(e: &Expr) -> f64 {
         },
         Node::Mul(v) => v.iter().map(degree).sum(),
         Node::Add(v) => v.iter().map(degree).fold(0.0, f64::max),
-        Node::Eq(..) => 0.0,
+        Node::Eq(..) | Node::Rel(..) => 0.0,
+        Node::Ufun(..) => 1.0,
     }
 }
 
@@ -71,6 +72,12 @@ pub fn display_terms(e: &Expr) -> Vec<Expr> {
                     return db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal);
                 }
             }
+            // exp(-t)/2 - exp(-2*t) + exp(-3*t)/2: larger exponential rates first
+            if let (Some(ra), Some(rb)) = (exp_rate(a), exp_rate(b)) {
+                if ra != rb {
+                    return rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal);
+                }
+            }
             a.cmp(b)
         })
     });
@@ -82,6 +89,14 @@ pub fn display_terms(e: &Expr) -> Vec<Expr> {
         }
     }
     t
+}
+
+/// The numeric rate `k` of an `exp(k*u)` factor in a term.
+fn exp_rate(term: &Expr) -> Option<f64> {
+    term.factors().iter().find_map(|f| match f.node() {
+        Node::Pow(b, u) if matches!(b.node(), Node::Const(Const::E)) => Some(u.split_coeff().0.to_f64()),
+        _ => None,
+    })
 }
 
 /// A product split into sign, numerator and denominator: `-3x/(2y) → (true, [3, x], [2, y])`.
@@ -181,6 +196,8 @@ fn text_p(e: &Expr) -> (String, u8) {
         Node::Const(Const::E) => ("exp(1)".into(), P_ATOM),
         Node::Const(Const::I) => ("1i".into(), P_ATOM),
         Node::Eq(a, b) => (format!("{} == {}", text(a, P_ADD), text(b, P_ADD)), P_EQ),
+        Node::Rel(o, a, b) => (format!("{} {} {}", text(a, P_ADD), o.op(), text(b, P_ADD)), P_EQ),
+        Node::Ufun(f, a, k) => (ufun_text(f, a, *k, &text(a, P_EQ)), P_ATOM),
         Node::Add(_) => {
             let mut s = String::new();
             for (i, t) in display_terms(e).iter().enumerate() {
@@ -221,6 +238,17 @@ fn text_p(e: &Expr) -> (String, u8) {
         }
         Node::Fun(f, a) => (format!("{}({})", f.name(), text(a, P_EQ)), P_ATOM),
     }
+}
+
+/// `y(t)`, `diff(y(t), t, 2)` style is reserved for derivatives in the function's own
+/// variable, which the caller cannot see here; derivatives print with primes: `y''(t)`,
+/// `y'(0)`. Derivatives of the delta print as MATLAB does: `dirac(1, t)`.
+fn ufun_text(f: &str, _a: &Expr, k: u32, arg: &str) -> String {
+    if f == "dirac" {
+        return format!("dirac({k}, {arg})");
+    }
+    let primes = if k <= 3 { "'".repeat(k as usize) } else { format!("^({k})") };
+    format!("{f}{primes}({arg})")
 }
 
 fn text_pow(b: &Expr, x: &Expr) -> (String, u8) {
@@ -295,6 +323,9 @@ fn latex_fun(f: Func) -> &'static str {
         Func::Log => "\\ln",
         Func::Abs => "",
         Func::Sign => "\\operatorname{sign}",
+        Func::Heaviside => "\\operatorname{H}",
+        Func::Dirac => "\\delta",
+        Func::KroneckerDelta => "\\delta",
     }
 }
 
@@ -354,6 +385,23 @@ fn tex_p(e: &Expr) -> (String, u8) {
         Node::Const(Const::E) => ("e".into(), P_ATOM),
         Node::Const(Const::I) => ("i".into(), P_ATOM),
         Node::Eq(a, b) => (format!("{} = {}", tex(a, P_ADD), tex(b, P_ADD)), P_EQ),
+        Node::Rel(o, a, b) => {
+            let op = match o {
+                crate::expr::Cmp::Lt => "<",
+                crate::expr::Cmp::Le => "\\le",
+                crate::expr::Cmp::Gt => ">",
+                crate::expr::Cmp::Ge => "\\ge",
+                crate::expr::Cmp::Ne => "\\ne",
+            };
+            (format!("{} {op} {}", tex(a, P_ADD), tex(b, P_ADD)), P_EQ)
+        }
+        Node::Ufun(f, a, k) => {
+            if &**f == "dirac" {
+                return (format!("\\delta^{{({k})}}{}", paren(&tex(a, P_EQ))), P_ATOM);
+            }
+            let primes = if *k <= 3 { "'".repeat(*k as usize) } else { format!("^{{({k})}}") };
+            (format!("{}{primes}{}", latex_name(f), paren(&tex(a, P_EQ))), P_ATOM)
+        }
         Node::Add(_) => {
             let mut s = String::new();
             for (i, t) in display_terms(e).iter().enumerate() {

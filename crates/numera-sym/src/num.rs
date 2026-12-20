@@ -101,6 +101,9 @@ impl Num {
             Num::Float(x) => x < 0.0,
         }
     }
+    pub fn is_positive(self) -> bool {
+        !self.is_zero() && !self.is_negative()
+    }
     pub fn numer(self) -> i128 {
         match self {
             Num::Rat(n, _) => n,
