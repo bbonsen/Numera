@@ -365,9 +365,24 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             enter_folder_of(&path);
             Ok(json!({ "path": path }))
         }
+        "boards" => Ok(numera_sim::firmware::boards()
+            .into_iter()
+            .map(|b| {
+                let pins: Vec<Json> = b.pins.into_iter().map(|(n, can, label)| json!({ "name": n, "can": can, "label": label })).collect();
+                json!({ "id": b.id, "name": b.name, "chip": b.chip, "can_pins": b.can_pins, "single": b.single, "pins": pins })
+            })
+            .collect()),
         "check_model" => {
-            let c = numera_sim::Compiled::new(&model_arg(args, it)?)?;
+            let model = model_arg(args, it)?;
+            let c = numera_sim::Compiled::new(&model)?;
+            // what stands in the way of firmware does not stop a simulation
+            let (target, target_error) = match numera_sim::firmware::check(&model) {
+                Ok(t) => (t, None),
+                Err(e) => (None, Some(e)),
+            };
             Ok(json!({
+                "target": target,
+                "target_error": target_error,
                 "blocks": c.model.blocks.len(),
                 "states": c.n_states,
                 "discrete_states": c.n_dstates,
@@ -381,13 +396,9 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             Ok(result_json(&c, &r))
         }
         "codegen_model" => {
-            let code = numera_sim::generate_c(&model_arg(args, it)?)?;
+            let code = numera_sim::generate(&model_arg(args, it)?)?;
             if let Some(dir) = args.get("dir").and_then(Json::as_str).filter(|d| !d.is_empty()) {
-                std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {dir}: {e}"))?;
-                for (name, body) in &code.files {
-                    let p = std::path::Path::new(dir).join(name);
-                    std::fs::write(&p, body).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
-                }
+                code.write_to(std::path::Path::new(dir))?;
             }
             Ok(json!({ "files": code.files.iter().map(|(n, c)| json!({ "name": n, "content": c })).collect::<Vec<_>>() }))
         }
@@ -532,7 +543,7 @@ impl Kernel {
                 std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path, "format": format }))
             }
-            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" => model_command(cmd, args, &mut self.interp),
+            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "boards" => model_command(cmd, args, &mut self.interp),
             // live scopes: start a simulation in the background, then poll it
             "simulate_model_start" => {
                 let model = model_arg(args, &mut self.interp)?;

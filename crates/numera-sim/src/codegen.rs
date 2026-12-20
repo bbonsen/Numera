@@ -10,8 +10,44 @@ use crate::engine::{rate_limit, Compiled, ZcKind};
 use crate::model::{BlockKind, LogicOp, MinMaxFn, Model, Reset, Solver};
 use std::fmt::Write;
 
+#[derive(Debug)]
 pub struct GeneratedCode {
+    /// Path in the project (with `/`) and contents.
     pub files: Vec<(String, String)>,
+    /// Files for the user's own code: written once, never overwritten.
+    pub keep: Vec<String>,
+}
+
+impl GeneratedCode {
+    /// Write the files into `dir` and return the paths written. Existing files of [`Self::keep`]
+    /// stay as they are.
+    pub fn write_to(&self, dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
+        let mut out = Vec::new();
+        for (name, body) in &self.files {
+            let p = dir.join(name);
+            if self.keep.contains(name) && p.exists() {
+                continue;
+            }
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&p, body).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+            out.push(p);
+        }
+        Ok(out)
+    }
+}
+
+/// A complete firmware project if the model has a `target` board, else the plain C of
+/// [`generate_c`].
+pub fn generate(model: &Model) -> Result<GeneratedCode, String> {
+    if model.target.is_some() { crate::firmware::generate_project(model) } else { generate_c(model) }
+}
+
+/// The C name of a model: its name with other characters replaced by `_`.
+pub fn c_name(model: &Model) -> String {
+    let name: String = model.name.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' }).collect();
+    if name.is_empty() || name.starts_with(|ch: char| ch.is_ascii_digit()) { format!("m_{name}") } else { name }
 }
 
 pub(crate) fn c_num(v: f64) -> String {
@@ -134,8 +170,7 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     debug_assert_eq!(rate_limit(f64::NAN, 1.0, -1.0, 1.0), 1.0);
     let div = c.step_divisors()?;
     let model = &c.model;
-    let name: String = model.name.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' }).collect();
-    let name = if name.is_empty() || name.starts_with(|ch: char| ch.is_ascii_digit()) { format!("m_{name}") } else { name };
+    let name = c_name(model);
     let up = name.to_uppercase();
     let nx = c.n_states;
     let nxd = c.n_dstates;
@@ -205,7 +240,7 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     if !resets.is_empty() {
         let _ = writeln!(s, "static real_t ZP[{}];  /* previous reset triggers */", resets.len());
     }
-    let _ = writeln!(s, "static unsigned long K;     /* step counter */\n");
+    let _ = writeln!(s, "static unsigned long long K;  /* step counter; 32 bits would wrap after 50 days at 1 kHz */\n");
     // lookup-table data
     for (i, b) in model.blocks.iter().enumerate() {
         let Some(axes) = c.axes.get(&i) else { continue };
@@ -641,6 +676,7 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
 
     Ok(GeneratedCode {
         files: vec![(format!("{name}.h"), h), (format!("{name}.c"), s), ("main.c".to_string(), m)],
+        keep: Vec::new(),
     })
 }
 

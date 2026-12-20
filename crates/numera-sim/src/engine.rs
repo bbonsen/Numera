@@ -339,7 +339,7 @@ impl Compiled {
         if !(model.dt > 0.0 && model.dt.is_finite()) || !(model.t_end >= 0.0 && model.t_end.is_finite()) {
             return Err("dt must be > 0 and t_end >= 0".into());
         }
-        let mut model = flatten(model)?;
+        let mut model = crate::firmware::lower_for_simulation(&flatten(model)?)?;
         load_data_files(&mut model.blocks)?;
         let mut index = HashMap::new();
         for (i, b) in model.blocks.iter().enumerate() {

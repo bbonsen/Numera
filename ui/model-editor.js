@@ -3,7 +3,9 @@
 // `setWindowTitle` from app.js, and the kernel commands open_model, save_model,
 // check_model, simulate_model_start/_poll/_stop (live plots) and codegen_model.
 //
-// Public API: window.NumeraModelEditor.open(path), .create(), .save(saveAs), .close(), .isOpen().
+// Public API: window.NumeraModelEditor (at the end of this file). The editor runs in the main
+// window, next to the notebook, or in a window of its own (model-view.js, model-window.js).
+// It fires "model-changed" on the document when it is shown, hidden, changed or saved.
 "use strict";
 
 (function () {
@@ -79,6 +81,14 @@
         transitions: [{ from: "Off", to: "On", guard: "u > 0.5" }, { from: "On", to: "Off", guard: "u < 0.5" }],
       },
     }],
+    ["Hardware", {
+      digital_in: { pin: "", pull: "none", invert: false, value: 0, sim_input: false },
+      digital_out: { pin: "", invert: false, safe: 0 },
+      analog_in: { pin: "", scale: 1, offset: 0, value: 0, sim_input: false },
+      pwm_out: { pin: "", frequency: 20000, invert: false, safe: 0 },
+      can_receive: { message: 256, extended: false, signals: [{ name: "x", start: 0, length: 16 }], status: false, timeout: 1, sim_input: false },
+      can_transmit: { message: 257, extended: false, signals: [{ name: "x", start: 0, length: 16 }] },
+    }],
   ];
   const DEFAULTS = Object.assign({}, ...CATALOG.map(([, g]) => g));
   const LABEL = {
@@ -92,6 +102,8 @@
     lookup1d: "1-D lookup", lookup2d: "2-D lookup", dead_zone: "Dead zone", quantizer: "Quantizer",
     backlash: "Backlash", rate_limiter: "Rate limiter",
     from_workspace: "From workspace", from_file: "From file", script: "Script", chart: "State machine",
+    digital_in: "Digital in", digital_out: "Digital out", analog_in: "Analog in", pwm_out: "PWM out",
+    can_receive: "CAN receive", can_transmit: "CAN transmit",
   };
   // One line per block, for the palette's tooltips and search.
   const ABOUT = {
@@ -135,6 +147,12 @@
     lookup2d: "interpolates in a table of two inputs, map",
     script: "your own Numera code",
     chart: "states and transitions, statechart",
+    digital_in: "reads a pin: button, switch, GPIO",
+    digital_out: "sets a pin: LED, relay, GPIO",
+    analog_in: "measures a voltage: sensor, ADC",
+    pwm_out: "pulse-width modulation on a pin: motor, dimmer",
+    can_receive: "signals from a CAN message, DBC",
+    can_transmit: "sends signals in a CAN message, DBC",
   };
 
   // Block icons on a 24 × 24 grid; class "ax" is for axes and other faint lines.
@@ -183,6 +201,12 @@
     lookup2d: path("M4 4h16v16H4zM4 9.3h16M4 14.7h16M9.3 4v16M14.7 4v16"),
     script: path("M7 7l-5 5 5 5M17 7l5 5-5 5M14 5l-4 14"),
     chart: '<rect x="2.5" y="4" width="8" height="6" rx="2"/><rect x="13.5" y="14" width="8" height="6" rx="2"/>' + path("M10.5 7h5a2 2 0 0 1 2 2v5M13.5 17h-5a2 2 0 0 1-2-2v-5"),
+    digital_in: path("M3 16h3V8h5v8h3M14 12h7M18 9l3 3-3 3"),
+    digital_out: path("M3 12h7M7 9l3 3-3 3M10 16h3V8h5v8h3"),
+    analog_in: path("M2.5 13c2-7 4-7 6 0s3.5 4 4.5 0M14 12h7M18 9l3 3-3 3"),
+    pwm_out: path("M2 17h2V7h6v10h3V7h3v10h3.5V7H21v10h1"),
+    can_receive: '<rect x="2.5" y="5" width="11" height="14" rx="2"/>' + path("M5.5 9h5M5.5 12h5M5.5 15h3M22 12h-6M19 9l-3 3 3 3"),
+    can_transmit: '<rect x="2.5" y="5" width="11" height="14" rx="2"/>' + path("M5.5 9h5M5.5 12h5M5.5 15h3M16 12h6M19 9l3 3-3 3"),
     state: '<rect x="3" y="6" width="18" height="12" rx="4"/>',
   };
   const iconSvg = (type) => `<svg class="me-icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[type] || ICONS.subsystem}</svg>`;
@@ -194,11 +218,12 @@
     function: [["min", "min"], ["max", "max"]],
     interp: [["linear", "linear"], ["nearest", "nearest"], ["previous", "previous (staircase)"]],
     extrap: [["clip", "clip (hold the end values)"], ["linear", "linear (linear interpolation only)"]],
+    pull: [["none", "none"], ["up", "pull-up"], ["down", "pull-down"]],
     "relational.op": ["<", "<=", ">", ">=", "==", "!="].map((o) => [o, o]),
     "logic.op": ["and", "or", "xor", "not", "nand", "nor"].map((o) => [o, o]),
   };
   // a number or a vector (one value per element of a vector signal)
-  const isVals = (b, k) => k === "value" || (k === "x0" && b.type !== "rate_limiter" && b.type !== "state_space") || (k === "k" && b.type === "gain");
+  const isVals = (b, k) => (k === "value" && !b.type.endsWith("_in")) || (k === "x0" && b.type !== "rate_limiter" && b.type !== "state_space") || (k === "k" && b.type === "gain");
   const PARAM_HINT = {
     signs: "one + or − per input, e.g. +-+",
     num: "coefficients, highest power first: 1 2",
@@ -227,6 +252,17 @@
     state: "one per line: name = initial value; kept from one sample to the next (needs ts)",
     variables: "one per line: name = initial value",
     events: "comma-separated: name or name:rising / name:falling / name:either; each adds an input",
+    invert: "active low: the pin is low when the signal is 1",
+    safe: "at start-up and after a fault",
+    sim_input: "adds an input that stands for the pin or the message in simulation, for example from a model of the plant; that part is left out of the firmware",
+    scale: "y = volts × scale + offset",
+    frequency: "in Hz; the input is the duty cycle, 0 to 1",
+    message: "identifier, such as 0x100",
+    extended: "29-bit identifier",
+    status: "adds the outputs new and timed_out",
+    timeout: "in s, for the timed_out output",
+    period: "in s; empty: every step",
+    signals: "one per line as in a DBC file: name : start|length@order sign (scale,offset) — @1 Intel, @0 Motorola; + unsigned, - signed",
     script_ts: "sample time in s; empty: evaluated continuously (no state)",
     expr: "a number, or an expression of workspace variables such as 2*Kp",
   };
@@ -245,13 +281,17 @@
       case "integrator": return b.reset ? 3 : 1;
       case "subsystem": return (b.blocks || []).filter((x) => x.type === "inport").length;
       case "from_workspace": case "from_file": return 0;
+      case "digital_in": case "analog_in": return b.sim_input ? 1 : 0;
+      case "can_receive": return b.sim_input ? (b.signals || []).length : 0;
+      case "can_transmit": return (b.signals || []).length;
       case "script": return (b.inputs || []).length;
       case "chart": return (b.inputs || []).length + (b.events || []).length;
       default: return 1;
     }
   };
   const nOutputs = (b) => {
-    if (b.type === "scope" || b.type === "outport") return 0;
+    if (["scope", "outport", "digital_out", "pwm_out", "can_transmit"].includes(b.type)) return 0;
+    if (b.type === "can_receive") return (b.signals || []).length + (b.status ? 2 : 0);
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
     if (b.type === "demux") return b.outputs ?? 2;
     if (b.type === "script") return (b.outputs || []).length;
@@ -264,12 +304,14 @@
     if (b.type === "lookup2d") return ["row", "col"];
     if (b.type === "script") return b.inputs || [];
     if (b.type === "chart") return [...(b.inputs || []), ...(b.events || []).map((e) => "⚡" + e.name)];
+    if (b.type === "can_transmit" || (b.type === "can_receive" && b.sim_input)) return (b.signals || []).map((x) => x.name);
     if (b.type === "sum") return (String(b.signs).match(/[+-]/g) || []);
     if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "inport").map((x) => x.id);
     return [];
   };
   const outLabels = (b) => {
     if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "outport").map((x) => x.id);
+    if (b.type === "can_receive") return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
     if (b.type === "script") return b.outputs || [];
     if (b.type === "chart") return [...(b.outputs || []), ...(b.state_output ? ["state"] : [])];
     return [];
@@ -284,6 +326,7 @@
     return a >= 1e4 || a < 1e-3 ? v.toExponential(2).replace("e+", "e") : String(+v.toPrecision(4));
   };
   function poly(c, x) {
+    if (!Array.isArray(c)) return typeof c === "number" ? fmt(c) : String(c); // an expression of workspace variables
     const n = c.length - 1;
     const terms = [];
     c.forEach((v, i) => {
@@ -338,6 +381,9 @@
       case "backlash": return `play ${fmt(b.width)}`;
       case "rate_limiter": return `+${fmt(b.rising ?? 1)}/${fmt(b.falling ?? -1)} /s`;
       case "subsystem": return `${b.blocks.length} blocks`;
+      case "digital_in": case "digital_out": case "analog_in": return b.pin || "no pin";
+      case "pwm_out": return `${b.pin || "no pin"} ${b.frequency >= 1000 ? fmt(b.frequency / 1000) + "k" : fmt(b.frequency ?? 20000)}Hz`;
+      case "can_receive": case "can_transmit": return "0x" + Number(b.message).toString(16).toUpperCase();
       default: return "";
     }
   }
@@ -391,8 +437,10 @@
       f.textContent = st.path ? st.path.split(/[\\/]/).pop() : "unsaved model";
       f.classList.toggle("dirty", d);
     }
-    if (typeof setWindowTitle === "function") setWindowTitle(`${d ? "● " : ""}${fileName()} — Numera`);
+    if (isOpen()) setWindowTitle(`${d ? "● " : ""}${fileName()} — Numera`);
+    changed();
   }
+  const changed = () => document.dispatchEvent(new CustomEvent("model-changed"));
   const fileName = () => (st.path ? st.path.split(/[\\/]/).pop() : `${st.model?.name || "model"}.nmodel.json`);
 
   // ------------------------------------------------------------ connections
@@ -424,13 +472,16 @@
   }
 
   // ------------------------------------------------------------ layout
-  const W = 110;
+  const W = 110, MIN_W = 60; // automatic and smallest width
   // blocks with named ports keep the ports below the title line
   const headerH = (b) => (inLabels(b).length > 1 || outLabels(b).length > 1 ? 20 : 0);
-  const blockH = (b) => Math.max(46, 20 * Math.max(nInputs(b), nOutputs(b)) + 14 + headerH(b));
+  // `size: [width, height]` is set by dragging a corner; the ports always fit
+  const minH = (b) => Math.max(46, 20 * Math.max(nInputs(b), nOutputs(b)) + 14 + headerH(b));
+  const blockW = (b) => Math.max(MIN_W, b.size?.[0] ?? W);
+  const blockH = (b) => Math.max(minH(b), b.size?.[1] ?? 0);
   const portY = (b, k, n) => headerH(b) + ((blockH(b) - headerH(b)) * (k + 0.5)) / Math.max(1, n);
   const inPort = (b, k) => [b.pos[0], b.pos[1] + portY(b, k, nInputs(b))];
-  const outPort = (b, k) => [b.pos[0] + W, b.pos[1] + portY(b, k, nOutputs(b))];
+  const outPort = (b, k) => [b.pos[0] + blockW(b), b.pos[1] + portY(b, k, nOutputs(b))];
 
   /** Give blocks without a position a layered left-to-right layout. */
   function autoLayout(d) {
@@ -479,6 +530,7 @@
   }
 
   // ------------------------------------------------------------ build UI
+  const inOwnWindow = document.body.classList.contains("model-window");
   function build() {
     const root = el("section", { class: "me hidden", "aria-label": "Block diagram editor" }, document.body);
     root.innerHTML = `
@@ -493,9 +545,12 @@
         <button data-act="saveas" title="Save model as…">Save as…</button>
         <span class="sep"></span>
         <button data-act="simulate" class="primary" title="Simulate and plot the scopes and outports">▶ Simulate</button>
-        <button data-act="codegen" title="Generate C99 code for a microcontroller">Generate C</button>
+        <button data-act="codegen" title="Generate C code, or the whole program for the model's board">Generate C</button>
         <span class="sep"></span>
-        <button data-act="close" title="Back to the notebook">✕ Close</button>
+        ${inOwnWindow
+          ? '<button data-act="dock" title="Move the diagram back into the main window">↙ Main window</button>'
+          : `<button data-act="popout" title="Move the diagram to a window of its own">↗ Separate window</button>
+        <button data-act="close" title="Close this diagram">✕ Close</button>`}
       </header>
       <div class="me-body">
         <aside class="me-palette" aria-label="Block palette"></aside>
@@ -649,7 +704,7 @@
     const c = chartBlock();
     const items = c ? c.states || [] : d.blocks;
     if (!items.length || !r.width) { st.view = { x: 40, y: 30, s: 1 }; renderView(); return; }
-    const xs = c ? items.flatMap((x) => [x.pos[0] - 60, x.pos[0] + SW + 40]) : d.blocks.flatMap((b) => [b.pos[0] - 20, b.pos[0] + W + 20]);
+    const xs = c ? items.flatMap((x) => [x.pos[0] - 60, x.pos[0] + SW + 40]) : d.blocks.flatMap((b) => [b.pos[0] - 20, b.pos[0] + blockW(b) + 20]);
     const ys = c ? items.flatMap((x) => [x.pos[1] - 60, x.pos[1] + SH + 40]) : d.blocks.flatMap((b) => [b.pos[1] - 20, b.pos[1] + blockH(b) + 34]);
     const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
     const s = Math.min(1.5, Math.max(0.2, Math.min(r.width / (x1 - x0), r.height / (y1 - y0))));
@@ -705,22 +760,23 @@
       svgEl("path", { d: p, class: "me-wire-hit", "data-wire": i }, gw);
     });
     for (const b of d.blocks) {
-      const h = blockH(b);
+      const h = blockH(b), w = blockW(b);
       const sel = st.sel && st.sel.kind === "block" && st.sel.id === b.id;
       const g = svgEl("g", { class: `me-block ${b.type}${sel ? " selected" : ""}`, "data-block": b.id, transform: `translate(${b.pos[0]} ${b.pos[1]})` }, gb);
       const title = svgEl("title", {}, g);
       title.textContent = `${b.id} (${LABEL[b.type] || b.type})${b.type === "subsystem" || b.type === "chart" ? " — double-click to open" : ""}`;
-      svgEl("rect", { class: "body", width: W, height: h, rx: b.type === "subsystem" ? 3 : 7 }, g);
-      if (b.type === "subsystem") svgEl("rect", { class: "body", x: 4, y: 4, width: W - 8, height: h - 8, rx: 2, "fill-opacity": 0 }, g);
-      const kind = svgEl("text", { class: "kind", x: W / 2, y: 15, "text-anchor": "middle" }, g);
-      kind.textContent = clip(LABEL[b.type] || b.type, 17);
+      svgEl("rect", { class: "body", width: w, height: h, rx: b.type === "subsystem" ? 3 : 7 }, g);
+      if (b.type === "subsystem") svgEl("rect", { class: "body", x: 4, y: 4, width: w - 8, height: h - 8, rx: 2, "fill-opacity": 0 }, g);
+      const kind = svgEl("text", { class: "kind", x: w / 2, y: 15, "text-anchor": "middle" }, g);
+      kind.textContent = clip(LABEL[b.type] || b.type, Math.round(w / 6.5));
       if (ICON_ONLY.has(b.type)) {
-        const ic = svgEl("svg", { class: "me-icon", viewBox: "0 0 24 24", x: W / 2 - 11, y: (h + 18) / 2 - 11, width: 22, height: 22 }, g);
+        const icon = Math.max(22, Math.min(w - 40, h - 30, 96)); // grows with the block
+        const ic = svgEl("svg", { class: "me-icon", viewBox: "0 0 24 24", x: (w - icon) / 2, y: (h + 18 - icon) / 2, width: icon, height: icon }, g);
         ic.innerHTML = ICONS[b.type];
       }
-      const sm = svgEl("text", { class: "summary", x: W / 2, y: headerH(b) ? (h + headerH(b)) / 2 + 4 : h / 2 + 11, "text-anchor": "middle" }, g);
-      sm.textContent = ICON_ONLY.has(b.type) ? "" : clip(summary(b), headerH(b) ? 8 : 15);
-      const idt = svgEl("text", { class: "bid", x: W / 2, y: h + 15, "text-anchor": "middle" }, g);
+      const sm = svgEl("text", { class: "summary", x: w / 2, y: headerH(b) ? (h + headerH(b)) / 2 + 4 : h / 2 + 11, "text-anchor": "middle" }, g);
+      sm.textContent = ICON_ONLY.has(b.type) ? "" : clip(summary(b), Math.round((w - (headerH(b) ? 50 : 0)) / 7.3));
+      const idt = svgEl("text", { class: "bid", x: w / 2, y: h + 15, "text-anchor": "middle" }, g);
       idt.textContent = b.id + (DISCRETE.has(b.type) || (b.type === "script" && b.ts !== undefined) ? ` · Ts ${b.ts ?? st.model.dt}` : "");
       const il = inLabels(b), ol = outLabels(b);
       for (let k = 0; k < nInputs(b); k++) {
@@ -730,8 +786,13 @@
       }
       for (let k = 0; k < nOutputs(b); k++) {
         const y = portY(b, k, nOutputs(b));
-        svgEl("circle", { class: "me-port out" + (usedOut.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: W, cy: y, r: 5, "data-port": "out", "data-k": k }, g);
-        if (ol[k] && nOutputs(b) > 1) { const t = svgEl("text", { class: "plabel", x: W - 8, y: y + 3, "text-anchor": "end" }, g); t.textContent = clip(ol[k], 6); }
+        svgEl("circle", { class: "me-port out" + (usedOut.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: w, cy: y, r: 5, "data-port": "out", "data-k": k }, g);
+        if (ol[k] && nOutputs(b) > 1) { const t = svgEl("text", { class: "plabel", x: w - 8, y: y + 3, "text-anchor": "end" }, g); t.textContent = clip(ol[k], 6); }
+      }
+      if (sel) {
+        for (const c of ["nw", "ne", "sw", "se"]) {
+          svgEl("rect", { class: `me-size ${c}`, x: (c[1] === "e" ? w : 0) - 4, y: (c[0] === "s" ? h : 0) - 4, width: 8, height: 8, rx: 1.5, "data-size": c }, g);
+        }
       }
     }
   }
@@ -752,7 +813,7 @@
   /** Does the axis-aligned segment (x0,y0)–(x1,y1) cross the rectangle R = [left, top, right, bottom]? */
   const crosses = (x0, y0, x1, y1, R) => Math.max(x0, x1) > R[0] && Math.min(x0, x1) < R[2] && Math.max(y0, y1) > R[1] && Math.min(y0, y1) < R[3];
   /** Rectangle a wire keeps out of (the block and its name below it). */
-  const blockRect = (b) => [b.pos[0] - 8, b.pos[1] - 8, b.pos[0] + W + 8, b.pos[1] + blockH(b) + 20];
+  const blockRect = (b) => [b.pos[0] - 8, b.pos[1] - 8, b.pos[0] + blockW(b) + 8, b.pos[1] + blockH(b) + 20];
 
   /**
    * Orthogonal wire from an output port to an input port. Forward wires run right, down or
@@ -847,6 +908,107 @@
   }
   const setOrDelete = (o, k, v) => { if (v === undefined || v === "" || (Array.isArray(v) && !v.length) || (typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length)) delete o[k]; else o[k] = v; };
 
+  // boards that firmware can be made for, from the kernel
+  let boards = null;
+  async function loadBoards() {
+    if (boards) return;
+    try { boards = await call("boards", {}); } catch { boards = []; }
+    if (st.root && st.model) renderProps();
+  }
+  const board = () => (boards || []).find((x) => x.id === st.model.target?.board);
+  const PIN_USE = { digital_in: "digital", digital_out: "digital", analog_in: "analog", pwm_out: "pwm" };
+  /** Ids of the blocks on each pin, in the whole model. */
+  function pinUsers(blocks, map = new Map()) {
+    for (const b of blocks) {
+      if (b.pin) map.set(b.pin, [...(map.get(b.pin) || []), b]);
+      if (b.blocks) pinUsers(b.blocks, map);
+    }
+    return map;
+  }
+  function pinField(box, b) {
+    const bd = board();
+    if (!bd) {
+      field(box, "Pin", b.pin || "", (s) => mutate(() => (b.pin = s.trim().toUpperCase())), { placeholder: "PA5 or GPIO17", hint: "Choose a board in the model's settings (click the background) to pick from its pins." });
+      return;
+    }
+    const users = pinUsers(st.model.blocks);
+    const options = [["", "choose a pin"]];
+    for (const p of bd.pins.filter((p) => p.can.includes(PIN_USE[b.type]))) {
+      const other = (users.get(p.name) || []).find((x) => x !== b);
+      options.push([p.name, [p.name, p.label, other && `used by ${other.id}`].filter(Boolean).join(" · ")]);
+    }
+    if (b.pin && !options.some((o) => o[0] === b.pin)) options.push([b.pin, `${b.pin} · not possible on this board`]);
+    field(box, "Pin", b.pin || "", (v) => mutate(() => (b.pin = v)), { options, hint: options.length === 1 ? `The ${bd.name} has no pins for this.` : undefined });
+  }
+  /** CAN signals as in a DBC file: "speed : 0|16@1+ (0.1,0)". */
+  const signalsText = (v) => (v || []).map((x) =>
+    `${x.name} : ${x.start}|${x.length}@${x.order === "big" ? 0 : 1}${x.signed ? "-" : "+"} (${x.scale ?? 1},${x.offset ?? 0})`).join("\n");
+  function parseSignals(s, old) {
+    const out = [];
+    for (const line of s.split("\n").map((l) => l.trim()).filter(Boolean)) {
+      const m = line.match(/^(?:SG_\s+)?([A-Za-z]\w*)\s*:?\s*(\d+)\s*\|\s*(\d+)(?:\s*@\s*([01])\s*([+-]))?(?:\s*\(\s*([^,\s]+)\s*,\s*([^)\s]+)\s*\))?/);
+      if (!m) throw new Error(`write name : start|length@1+ (scale,offset), in \`${line}\``);
+      const x = { name: m[1], start: +m[2], length: +m[3] };
+      if (m[4] === "0") x.order = "big";
+      if (m[5] === "-") x.signed = true;
+      if (m[6] !== undefined) {
+        const scale = parseNum(m[6]), offset = parseNum(m[7]);
+        if (scale !== 1) x.scale = scale;
+        if (offset !== 0) x.offset = offset;
+      }
+      const before = (old || []).find((o) => o.name === x.name);
+      if (before?.value !== undefined) x.value = before.value; // not in the text
+      out.push(x);
+    }
+    if (!out.length) throw new Error("at least one signal");
+    return out;
+  }
+  function canProps(box, b, d) {
+    field(box, "Message id", "0x" + Number(b.message).toString(16).toUpperCase(), (s) => {
+      const v = Number(s.trim());
+      if (s.trim() === "" || !Number.isInteger(v) || v < 0 || v > 0x1fffffff) throw new Error("a number such as 0x100 or 256");
+      mutate(() => { b.message = v; if (v > 0x7ff) b.extended = true; });
+    }, { hint: PARAM_HINT.message });
+    field(box, "Signals", signalsText(b.signals), (s) => { const v = parseSignals(s, b.signals); mutate(() => { b.signals = v; prune(d); }); }, { textarea: 4, hint: PARAM_HINT.signals });
+    if (b.type === "can_receive") {
+      field(box, "Start values", (b.signals || []).map((x) => x.value ?? 0).join(" "), (s) => {
+        const v = parseVec(s);
+        if (v.length !== b.signals.length) throw new Error("one number per signal");
+        mutate(() => b.signals.forEach((x, i) => { if (v[i]) x.value = v[i]; else delete x.value; }));
+      }, { hint: "one per signal: before the first message, and in simulation" });
+    } else {
+      const positive = (k, whole) => (s) => {
+        const v = s.trim() === "" ? undefined : parseNum(s);
+        if (v !== undefined && !(v > 0 && (!whole || (Number.isInteger(v) && v <= 8)))) throw new Error(whole ? "1 to 8" : "must be > 0");
+        mutate(() => setOrDelete(b, k, v));
+      };
+      field(box, "period", b.period ?? "", positive("period"), { placeholder: `dt = ${st.model.dt}`, hint: PARAM_HINT.period });
+      field(box, "bytes", b.bytes ?? "", positive("bytes", true), { placeholder: "as needed", hint: "data length, 1 to 8" });
+    }
+  }
+  /** The board and its settings, in the model's properties. */
+  function boardProps(box, m) {
+    if (!boards) { loadBoards(); return; }
+    field(box, "Board", m.target?.board || "", (v) => mutate(() => { if (v) m.target = { ...m.target, board: v }; else delete m.target;
+      if (m.target) delete m.target.can_pins;
+      if (m.target && !boards.find((x) => x.id === v)?.single) delete m.target.precision;
+    }), {
+      options: [["", "none: C code only"], ...boards.map((x) => [x.id, `${x.name} (${x.chip})`])],
+      hint: "Generate C then makes a complete program for the board.",
+    });
+    const t = m.target, bd = board();
+    if (!t) return;
+    const set = (k, plain) => (v) => mutate(() => setOrDelete(t, k, v === plain ? undefined : v));
+    if (!bd || bd.single) field(box, "Number format", t.precision || "double", set("precision", "double"), {
+      options: [["double", "double: as in the simulator"], ["single", "single: much faster on this chip"]],
+    });
+    const hasCan = (bs) => bs.some((b) => b.type.startsWith("can_") || (b.blocks && hasCan(b.blocks)));
+    if (!bd || !hasCan(m.blocks)) return;
+    field(box, "CAN bit rate", String(t.can_bitrate ?? 500000), (v) => set("can_bitrate", 500000)(+v), { options: [125000, 250000, 500000, 1000000].map((r) => [String(r), `${r / 1000} kbit/s`]) });
+    if (bd.can_pins.length) field(box, "CAN pins (RX/TX)", t.can_pins || bd.can_pins[0], set("can_pins", bd.can_pins[0]), { options: bd.can_pins.map((p) => [p, p]) });
+    field(box, "CAN loopback", t.can_loopback ? "yes" : "no", (v) => mutate(() => setOrDelete(t, "can_loopback", v === "yes" ? true : undefined)), { options: [["no", "no"], ["yes", "yes: connected to itself, for tests without a bus"]] });
+  }
+
   /** Properties of script and chart blocks. */
   function userProps(box, b, d) {
     const nm = (k, label) => field(box, label, (b[k] || []).join(", "), (s) => { const v = names(s); mutate(() => { b[k] = v; prune(d); }); });
@@ -928,13 +1090,20 @@
         mutate(() => { renameBlock(d, b.id, v); b.id = v; st.sel.id = v; });
       });
       if (b.type === "script" || b.type === "chart") userProps(box, b, d);
+      if (b.type in PIN_USE) { if (!boards) loadBoards(); pinField(box, b); }
+      if (b.type.startsWith("can_")) canProps(box, b, d);
+      // edited above
+      const own = new Set(["pin", "message", "signals", ...(b.type === "can_transmit" ? ["period", "bytes"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
-      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "type", "blocks", "connections", "ts", "reset"].includes(k) && !keys.includes(k)) keys.push(k);
-      for (const k of keys) {
+      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "ts", "reset"].includes(k) && !keys.includes(k)) keys.push(k);
+      for (const k of keys.filter((k) => !own.has(k))) {
         const def = DEFAULTS[b.type]?.[k];
         const val = b[k] ?? def;
         const opts = OPTIONS[`${b.type}.${k}`] || OPTIONS[k];
-        if (opts) {
+        if (typeof def === "boolean") {
+          const label = k === "sim_input" ? "simulation input" : k;
+          field(box, label, val ? "yes" : "no", (v) => mutate(() => { b[k] = v === "yes"; prune(d); }), { options: [["no", "no"], ["yes", "yes"]], hint: PARAM_HINT[k] });
+        } else if (opts) {
           field(box, k, val, (v) => mutate(() => { b[k] = v; prune(d); }), { options: opts, hint: PARAM_HINT[k] });
         } else if (isVals(b, k)) {
           field(box, k, vecText(val), (s) => {
@@ -1005,6 +1174,7 @@
       opt("max_step", "Max step [s]", "t_end / 10");
     }
     if (!st.stack.length) {
+      boardProps(box, m);
       field(box, "Init code", m.init || "", (s) => mutate(() => setOrDelete(m, "init", s.trim() ? s : undefined)), {
         textarea: 3, placeholder: "Kp = 2; tau = 0.5;",
         hint: "Runs in the workspace before each simulation: define the variables that parameters refer to.",
@@ -1012,11 +1182,14 @@
     }
     const info = el("div", { class: "info" }, box, "");
     call("check_model", { model: st.model }).then(
-      (r) => { info.textContent = `${r.blocks} blocks after flattening · ${r.states} continuous + ${r.discrete_states} discrete states · ${r.zero_crossings} zero crossings`; },
+      (r) => { info.textContent = `${r.blocks} blocks after flattening · ${r.states} continuous + ${r.discrete_states} discrete states · ${r.zero_crossings} zero crossings`;
+        if (r.target) el("div", {}, info, r.target);
+        for (const line of (r.target_error || "").split("\n").filter(Boolean)) el("div", { class: "err" }, info, `Firmware: ${line}`);
+      },
       (e) => { info.className = "err"; info.textContent = String(e); },
     );
     const help = el("div", { class: "help" }, box);
-    help.innerHTML = `<b>How to</b><br>Drag blocks from the palette (or click them). Drag from an output port (right) to an input port (left) to connect. Click a block to edit it; double-click a subsystem to open it.<br>
+    help.innerHTML = `<b>How to</b><br>Drag blocks from the palette (or click them). Drag from an output port (right) to an input port (left) to connect. Click a block to edit it, and drag a corner to resize it; double-click a subsystem to open it.<br>
       Scroll or pinch to zoom, drag the background to pan.<br><kbd>Del</kbd> deletes the selection, <kbd>Ctrl/⌘ Z</kbd> undoes, <kbd>Ctrl/⌘ D</kbd> duplicates.`;
   }
 
@@ -1301,6 +1474,14 @@
     const g = e.target.closest("[data-block]");
     const wire = e.target.closest("[data-wire]");
     const [x, y] = toDiagram(e.clientX, e.clientY);
+    const corner = e.target.closest("[data-size]");
+    if (e.button === 0 && corner && g) {
+      const b = blockById(g.dataset.block);
+      const left = b.pos[0], top = b.pos[1];
+      st.drag = { kind: "size", block: b, corner: corner.dataset.size, box: [left, top, left + blockW(b), top + blockH(b)], moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
+      e.preventDefault();
+      return;
+    }
     if (e.button === 0 && port && g) {
       const b = blockById(g.dataset.block);
       st.drag = { kind: "wire", from: port.dataset.port, block: b, k: +port.dataset.k };
@@ -1349,6 +1530,19 @@
         dr.moved = true;
         renderDiagram();
       }
+    } else if (dr.kind === "size") {
+      // the opposite corner stays where it is
+      const [x, y] = toDiagram(e.clientX, e.clientY).map((v) => Math.round(v / 10) * 10);
+      const b = dr.block;
+      let [x0, y0, x1, y1] = dr.box;
+      if (dr.corner[1] === "e") x1 = Math.max(x, x0 + MIN_W); else x0 = Math.min(x, x1 - MIN_W);
+      if (dr.corner[0] === "s") y1 = Math.max(y, y0 + minH(b)); else y0 = Math.min(y, y1 - minH(b));
+      if (x1 - x0 !== blockW(b) || y1 - y0 !== blockH(b)) {
+        b.pos = [x0, y0];
+        b.size = [x1 - x0, y1 - y0];
+        dr.moved = true;
+        renderDiagram();
+      }
     } else if (dr.kind === "newtrans") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
       const a = stateOf(chartBlock(), dr.from);
@@ -1374,10 +1568,11 @@
     if (!dr) return;
     st.drag = null;
     svg().classList.remove("panning");
-    if (dr.kind === "move" && dr.moved) {
+    if ((dr.kind === "move" || dr.kind === "size") && dr.moved) {
       st.undo.push(dr.before);
       st.redo = [];
       setDirty(true);
+      if (dr.kind === "size") renderProps();
     } else if (dr.kind === "newtrans") {
       st.root.querySelector(".me-temp").innerHTML = "";
       const over = document.elementFromPoint(e.clientX, e.clientY);
@@ -1436,6 +1631,8 @@
       case "simulate": return simulate();
       case "codegen": return codegen();
       case "close": return close();
+      case "popout": return window.ModelView.popOut();
+      case "dock": return window.ModelView.dock();
       case "zoomin": { const r = svg().getBoundingClientRect(); return zoomAt(1.25, r.left + r.width / 2, r.top + r.height / 2); }
       case "zoomout": { const r = svg().getBoundingClientRect(); return zoomAt(0.8, r.left + r.width / 2, r.top + r.height / 2); }
       case "fit": return fit();
@@ -1471,7 +1668,6 @@
   // Simulations run in the kernel's background; the plots are refreshed from snapshots
   // while they run (live scopes), and the button stops them.
   async function simulate() {
-    const btn = st.root.querySelector('[data-act="simulate"]');
     if (st.job) {
       // second press: stop the running simulation
       try { await call("simulate_model_stop", { job: st.job }); } catch (e) { /* already finished */ }
@@ -1487,18 +1683,31 @@
       showResults("plots");
       return;
     }
-    st.job = job;
     st.result = null;
     st.live = { time: 0, t_end: st.model.t_end, figures: [] };
     st.error = null;
-    btn.textContent = "■ Stop";
-    btn.title = "Stop the simulation";
     showResults("plots");
+    return follow(job);
+  }
+
+  function simulateButton() {
+    const btn = st.root?.querySelector('[data-act="simulate"]');
+    if (!btn) return;
+    btn.textContent = st.job ? "■ Stop" : "▶ Simulate";
+    btn.title = st.job ? "Stop the simulation" : "Simulate and plot the scopes and outports";
+  }
+
+  // Show the progress and the result of a running simulation.
+  async function follow(job) {
+    st.job = job;
+    simulateButton();
     try {
       for (;;) {
         await new Promise((r) => setTimeout(r, 150));
         if (st.job !== job) return; // the editor was closed or another run started
-        const p = await call("simulate_model_poll", { job });
+        st.poll = call("simulate_model_poll", { job });
+        const p = await st.poll;
+        if (st.job !== job) return;
         if (p.done) {
           st.result = p;
           st.live = null;
@@ -1510,6 +1719,7 @@
         }
       }
     } catch (e) {
+      if (st.job !== job) return;
       st.result = null;
       if (/simulation stopped/.test(String(e)) && st.live && st.live.figures.length) {
         st.live.stopped = true; // keep the plots up to where it stopped
@@ -1521,8 +1731,7 @@
     } finally {
       if (st.job === job) {
         st.job = null;
-        btn.textContent = "▶ Simulate";
-        btn.title = "Simulate and plot the scopes and outports";
+        simulateButton();
       }
     }
     showResults("plots");
@@ -1584,7 +1793,9 @@
     } else {
       if (st.codeError) { el("div", { class: "me-error" }, body, st.codeError); return; }
       if (!st.code) { el("div", { class: "empty" }, body, "Press Generate C to produce allocation-free C99 code."); return; }
-      meta.textContent = "C99, static memory: call init() once, then step() every dt.";
+      meta.textContent = st.code.files.some((f) => f.name === "CMakeLists.txt")
+        ? "A complete program for the board: save the files, then see README.md."
+        : "C99, static memory: call init() once, then step() every dt.";
       const tabs = el("div", { class: "me-code-tabs" }, body);
       st.code.files.forEach((f, i) => el("button", { class: i === st.codeTab ? "active" : "", onclick: () => { st.codeTab = i; renderResults(); } }, tabs, f.name));
       el("span", { style: "flex:1" }, tabs);
@@ -1605,27 +1816,38 @@
     st.redo = [];
     st.result = st.code = st.error = st.codeError = st.live = null;
     st.chart = null;
-    st.root.classList.remove("hidden");
     st.root.querySelector(".me-results").classList.add("hidden");
     st.dirty = false;
+    st.unfitted = true;
     render();
-    requestAnimationFrame(fit);
+    reveal();
   }
 
+  const mayReplace = () => !st.dirty || confirm(`Discard the unsaved changes to ${fileName()}?`);
+
   async function open(path) {
-    if (isOpen() && st.dirty && !confirm("Discard unsaved changes to the model?")) return;
+    if (!mayReplace()) return false;
     try {
       const r = await call("open_model", { path });
       show(r.model, r.path);
       addRecent(r.path);
+      return true;
     } catch (e) {
       removeRecent(path); // moved or deleted
       toast(String(e), true);
+      return false;
     }
   }
 
   function create() {
-    if (isOpen() && st.dirty && !confirm("Discard unsaved changes to the model?")) return;
+    if (!mayReplace()) return false;
+    blank();
+    setDirty(true);
+    return true;
+  }
+
+  /** A small model to start from. It counts as unchanged until it is edited. */
+  function blank() {
     show({
       name: "untitled",
       dt: 0.01,
@@ -1638,8 +1860,6 @@
       ],
       connections: [["input", "plant:1"], ["plant", "output:1"]],
     }, null);
-    st.dirty = true;
-    setDirty(true);
   }
 
   /** Stop a running simulation (its polling loop ends when it sees st.job change). */
@@ -1648,35 +1868,80 @@
     call("simulate_model_stop", { job: st.job }).catch(() => {});
     st.job = null;
     st.live = null;
-    const btn = st.root && st.root.querySelector('[data-act="simulate"]');
-    if (btn) { btn.textContent = "▶ Simulate"; btn.title = "Simulate and plot the scopes and outports"; }
+    simulateButton();
   }
 
   function close() {
-    if (st.dirty && !confirm("Close the model without saving?")) return;
+    if (st.dirty && !confirm(`Close ${fileName()} without saving?`)) return;
     stopJob();
-    st.root.classList.add("hidden");
-    st.dirty = false;
-    if (typeof markDirty === "function") markDirty(typeof nb !== "undefined" && nb.dirty);
+    drop();
+    markDirty(nb.dirty); // the window title is the notebook's again
   }
 
   const isOpen = () => !!st.root && !st.root.classList.contains("hidden");
+  const hasModel = () => !!st.model;
 
-  window.NumeraModelEditor = { open, create, save, close, isOpen, isModelPath: (p) => /\.nmodel\.json$/i.test(p || "") };
+  function reveal() {
+    st.root.classList.remove("hidden");
+    setDirty(st.dirty);
+    if (st.unfitted) requestAnimationFrame(fit);
+    st.unfitted = false;
+  }
+  /** Out of view, but still open; a simulation goes on. */
+  function hide() {
+    st.root.classList.add("hidden");
+    changed();
+  }
+  /** Let go of the model (closed, or moved to another window). */
+  function drop() {
+    st.model = st.path = st.job = st.live = null;
+    st.dirty = false;
+    if (st.root) hide();
+  }
 
-  // "New model" button next to the notebook actions
-  document.addEventListener("DOMContentLoaded", () => {
-    const nav = document.querySelector(".toolbar .actions");
-    const anchor = document.getElementById("btnExport");
-    if (!nav || !anchor) return;
-    const b = document.createElement("button");
-    b.id = "btnNewModel";
-    b.className = "icon-btn";
-    b.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-model"/></svg>';
-    b.title = "New block diagram (opens the block editor)";
-    b.setAttribute("aria-label", "New block diagram");
-    b.addEventListener("click", create);
-    anchor.after(b);
-  });
-  window.addEventListener("beforeunload", (e) => { if (isOpen() && st.dirty && !window.__TAURI__) e.preventDefault(); });
+  // ------------------------------------------------------------ moving to another window
+  const MOVED = ["model", "path", "dirty", "stack", "chart", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job"];
+
+  /** Everything the editor needs to go on in another window. */
+  function stateNow() {
+    const s = Object.fromEntries(MOVED.map((k) => [k, st[k] ?? null]));
+    // the plots are drawn already: of the signals only the number of points is shown
+    s.result = st.result && { figures: st.result.figures, stats: st.result.stats, solver: st.result.solver, events: { length: st.result.events.length }, t: { length: st.result.t.length } };
+    s.resultsShown = !st.root.querySelector(".me-results").classList.contains("hidden");
+    st.job = null; // the other window follows the simulation now
+    return s;
+  }
+  async function exportState() {
+    // the answer to a poll under way may be the final result, which is given only once
+    if (st.job && st.poll) await st.poll.then(() => {}, () => {}).then(() => new Promise((r) => setTimeout(r)));
+    st.moving = st.job;
+    return stateNow();
+  }
+  /** The move failed: follow the simulation here again. */
+  function resume() {
+    if (st.moving) follow(st.moving);
+    st.moving = null;
+  }
+  function importState(s) {
+    if (!st.root) build();
+    for (const k of MOVED) st[k] = s[k];
+    st.job = null;
+    st.result = s.result;
+    st.sel = null;
+    st.unfitted = true;
+    st.root.querySelector(".me-results").classList.toggle("hidden", !s.resultsShown);
+    render();
+    if (s.resultsShown) renderResults();
+    if (s.job) follow(s.job);
+    else simulateButton();
+  }
+
+  window.NumeraModelEditor = {
+    open, create, blank, save, close, isOpen, hasModel, reveal, hide, drop,
+    exportState, stateNow, importState, resume,
+    /** The diagram alone, without undo steps and results: what a lost window leaves behind. */
+    copy: () => ({ model: st.model, path: st.path, dirty: st.dirty, stack: [], undo: [], redo: [], codeTab: 0, resultTab: "plots", resultsShown: false }),
+    info: () => (st.model ? { name: fileName(), dirty: st.dirty } : null),
+    isModelPath: (p) => /\.nmodel\.json$/i.test(p || ""),
+  };
 })();

@@ -12,8 +12,10 @@
   <script src="vendor/katex/katex.min.js" defer></script>
   <script src="help.js" defer></script>
   <script src="figures.js" defer></script>
-  <script src="app.js" defer></script>
+  <script src="common.js" defer></script>
   <script src="model-editor.js" defer></script>
+  <script src="model-view.js" defer></script>
+  <script src="app.js" defer></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
@@ -36,6 +38,10 @@
   </svg>
   <header class="toolbar">
     <div class="brand"><span class="logo" aria-hidden="true"></span>Numera</div>
+    <div class="view-switch" role="group" aria-label="View">
+      <button data-view="notebook" aria-pressed="true" title="Notebook and console (Ctrl/⌘ E switches)">Notebook</button>
+      <button data-view="model" aria-pressed="false">Simulation</button>
+    </div>
     <div class="doc-title" id="docTitle">Untitled.nmd</div>
     <nav class="actions" aria-label="Notebook">
       <button id="btnNew" class="icon-btn" title="New notebook (Ctrl/⌘ N)" aria-label="New notebook"><svg class="icon" aria-hidden="true"><use href="#i-new"/></svg></button>
@@ -43,6 +49,7 @@
       <button id="btnOpen" class="icon-btn" title="Open a notebook, script or model (Ctrl/⌘ O)" aria-label="Open a notebook, script or model"><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg></button>
       <button id="btnSave" class="icon-btn" title="Save (Ctrl/⌘ S)" aria-label="Save"><svg class="icon" aria-hidden="true"><use href="#i-save"/></svg></button>
       <button id="btnExport" class="icon-btn" title="Export as PDF, ODT or HTML" aria-label="Export as PDF, ODT or HTML"><svg class="icon" aria-hidden="true"><use href="#i-export"/></svg></button>
+      <button id="btnNewModel" class="icon-btn" title="New block diagram" aria-label="New block diagram"><svg class="icon" aria-hidden="true"><use href="#i-model"/></svg></button>
       <span class="sep"></span>
       <button id="btnRunAll" class="icon-btn primary" title="Run all cells" aria-label="Run all cells"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg></button>
       <button id="btnRestart" class="icon-btn" title="Restart: clear all variables" aria-label="Restart: clear all variables"><svg class="icon" aria-hidden="true"><use href="#i-restart"/></svg></button>

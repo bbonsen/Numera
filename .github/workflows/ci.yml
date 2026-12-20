@@ -29,6 +29,12 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Arm compiler (firmware projects)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake gcc-arm-none-eabi libnewlib-arm-none-eabi
+          echo NUMERA_REQUIRE_ARM=1 >> "$GITHUB_ENV"
       - name: Tests
         run: cargo test --workspace --exclude numera-app
       - name: Clippy

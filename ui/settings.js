@@ -13,6 +13,7 @@
     startFolder: "", // "" = the folder used last time
     exportCode: true, // include code cells in PDF/ODT/HTML exports
     rememberConsole: true, // keep the console height between launches
+    modelIn: "main", // main | window: where block diagrams open
     plotsIn: "window", // window | console (notebook plots stay in the notebook) | inline
     showEditor: true, // the notebook/script editor (also in the desktop app's View menu)
     showConsole: true, // the console (likewise)
@@ -55,6 +56,14 @@
       localStorage.setItem(KEY, JSON.stringify(values));
     } catch {}
   }
+  // follow changes made in another window
+  window.addEventListener("storage", (e) => {
+    if (e.key !== KEY || !e.newValue) return;
+    values = { ...DEFAULTS, ...JSON.parse(e.newValue) };
+    applyTheme();
+    applySizes();
+    applyPanes();
+  });
   function get(k) {
     return values[k];
   }
@@ -74,6 +83,7 @@
   const SIZES_UI = [[13, "Small"], [14, "Normal"], [15, "Large"], [16, "Larger"]];
   const SIZES_CODE = [[12.5, "Small"], [13.5, "Normal"], [14.5, "Large"], [16, "Larger"]];
 
+  const MODEL_IN = [["main", "In the main window"], ["window", "In a separate window"]];
   const PLOTS_IN = [["window", "In a separate window"], ["inline", "Inline"], ["console", "Inline in notebooks only"]];
 
   function option(list, cur) {
@@ -97,6 +107,7 @@
           <legend>Window</legend>
           <label class="check"><input type="checkbox" name="showEditor"${values.showEditor ? " checked" : ""}> Show the editor</label>
           <label class="check"><input type="checkbox" name="showConsole"${values.showConsole ? " checked" : ""}> Show the console</label>
+          <label class="row stacked">Open block diagrams <select name="modelIn">${option(MODEL_IN, values.modelIn)}</select></label>
         </fieldset>
         <fieldset>
           <legend>Start folder</legend>
@@ -123,7 +134,7 @@
     const folder = form.elements.startFolder;
     form.addEventListener("change", (e) => {
       const t = e.target;
-      if (t.name === "theme" || t.name === "plotsIn") set(t.name, t.value);
+      if (t.name === "theme" || t.name === "plotsIn" || t.name === "modelIn") set(t.name, t.value);
       else if (t.name === "uiSize" || t.name === "codeSize") set(t.name, Number(t.value));
       else if (["exportCode", "rememberConsole", "showEditor", "showConsole"].includes(t.name)) set(t.name, t.checked);
       else if (t.name === "startMode") {

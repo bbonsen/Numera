@@ -80,10 +80,18 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 }
 .doc-title { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 30vw; }
 .doc-title.dirty::before { content: "● "; color: var(--accent); }
+.view-switch { display: flex; flex: none; border: 1px solid var(--line); border-radius: 7px; padding: 2px; background: var(--bg); }
+.view-switch button { border: none; background: none; border-radius: 5px; padding: 2px 11px; color: var(--muted); }
+.view-switch button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.view-switch button.dirty::before { content: "● "; color: var(--accent); }
+.view-switch button.away::after { content: " ↗"; }
+body[data-view="model"] .doc-title { visibility: hidden; } /* the block editor shows its own file name */
+.actions button:disabled { opacity: .35; pointer-events: none; }
 .actions { display: flex; gap: 6px; align-items: center; margin-left: auto; }
 .sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
 .status { display: flex; align-items: center; gap: 6px; color: var(--muted); min-width: 92px; }
-.status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+@media (max-width: 900px) { .status { min-width: 0; } #statusText { display: none; } .toolbar { gap: 10px; } .doc-title { min-width: 0; } }
+.status .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
 .status.busy .dot { background: #f59f00; animation: pulse 1s infinite; }
 @keyframes pulse { 50% { opacity: .3; } }
 

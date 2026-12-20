@@ -18,6 +18,9 @@ fn default_solver() -> Solver {
 fn two() -> usize {
     2
 }
+fn pwm_frequency() -> f64 {
+    20_000.0
+}
 fn one_input() -> usize {
     1
 }
@@ -259,10 +262,85 @@ pub struct Model {
     /// callback): it typically defines the workspace variables that parameters refer to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init: Option<String>,
+    /// The board that firmware is generated for (see [`crate::firmware`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Target>,
     pub blocks: Vec<Block>,
     /// `["source", "target:port"]`; ports are 1-based and default to 1. A subsystem with
     /// several outputs is a source as `"sub:2"`.
     pub connections: Vec<(String, String)>,
+}
+
+/// Number format of the model's signals on the target.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Precision {
+    /// Same results as the simulator; emulated in software on a Cortex-M4.
+    #[default]
+    Double,
+    /// Fast on a Cortex-M4F.
+    Single,
+}
+
+fn default_bitrate() -> u32 {
+    500_000
+}
+
+/// Firmware settings of a model.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Target {
+    /// Board name, see [`crate::firmware::boards`].
+    pub board: String,
+    #[serde(default)]
+    pub precision: Precision,
+    /// CAN bit rate in bit/s.
+    #[serde(default = "default_bitrate")]
+    pub can_bitrate: u32,
+    /// CAN pins as `"RX/TX"` (default: the board's first pair).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_pins: Option<String>,
+    /// Connect the CAN controller to itself: for tests without a bus.
+    #[serde(default)]
+    pub can_loopback: bool,
+}
+
+/// Resistor of a digital input pin.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Pull {
+    #[default]
+    None,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ByteOrder {
+    /// Intel; `start` is the least significant bit.
+    #[default]
+    Little,
+    /// Motorola; `start` is the most significant bit, numbered as in DBC files.
+    Big,
+}
+
+/// A signal in a CAN message: value = raw · `scale` + `offset`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CanSignal {
+    pub name: String,
+    pub start: u32,
+    pub length: u32,
+    #[serde(default)]
+    pub order: ByteOrder,
+    #[serde(default)]
+    pub signed: bool,
+    #[serde(default = "one")]
+    pub scale: f64,
+    #[serde(default)]
+    pub offset: f64,
+    /// Value before the first message, and in simulation.
+    #[serde(default)]
+    pub value: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -271,13 +349,16 @@ pub struct Block {
     /// Position in the graphical editor (ignored by the simulator).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<[f64; 2]>,
+    /// Width and height in the graphical editor, if not automatic (ignored by the simulator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[f64; 2]>,
     #[serde(flatten)]
     pub kind: BlockKind,
 }
 
 impl Block {
     pub fn new(id: &str, kind: BlockKind) -> Block {
-        Block { id: id.to_string(), pos: None, kind }
+        Block { id: id.to_string(), pos: None, size: None, kind }
     }
 }
 
@@ -574,6 +655,81 @@ pub enum BlockKind {
         #[serde(default)]
         connections: Vec<(String, String)>,
     },
+    // hardware I/O (see [`crate::firmware`]). In simulation an input gives its `value`, or with
+    // `sim_input` the signal at its input port, typically from a model of the plant; that part
+    // of the diagram is left out of the firmware.
+    /// Reads a pin: 1 or 0.
+    DigitalIn {
+        pin: String,
+        #[serde(default)]
+        pull: Pull,
+        /// 1 when the pin is low.
+        #[serde(default)]
+        invert: bool,
+        #[serde(default)]
+        value: f64,
+        #[serde(default)]
+        sim_input: bool,
+    },
+    /// Sets a pin high when its input is nonzero.
+    DigitalOut {
+        pin: String,
+        #[serde(default)]
+        invert: bool,
+        /// Value at start-up and after a fault.
+        #[serde(default)]
+        safe: f64,
+    },
+    /// Measures a pin's voltage: y = volts · `scale` + `offset`. `value` stands for y, and the
+    /// simulation port takes the voltage.
+    AnalogIn {
+        pin: String,
+        #[serde(default = "one")]
+        scale: f64,
+        #[serde(default)]
+        offset: f64,
+        #[serde(default)]
+        value: f64,
+        #[serde(default)]
+        sim_input: bool,
+    },
+    /// Pulse-width modulation; the input is the duty cycle, 0 to 1.
+    PwmOut {
+        pin: String,
+        #[serde(default = "pwm_frequency")]
+        frequency: f64,
+        #[serde(default)]
+        invert: bool,
+        /// Duty cycle at start-up and after a fault.
+        #[serde(default)]
+        safe: f64,
+    },
+    /// One output per signal of a CAN message. With `status` two more: `new` (1 in the step
+    /// after a message arrived) and `timed_out` (1 without a message for `timeout` seconds).
+    CanReceive {
+        message: u32,
+        #[serde(default)]
+        extended: bool,
+        signals: Vec<CanSignal>,
+        #[serde(default)]
+        status: bool,
+        #[serde(default = "one")]
+        timeout: f64,
+        #[serde(default)]
+        sim_input: bool,
+    },
+    /// Sends a CAN message with one input per signal every `period` seconds (default: `dt`).
+    CanTransmit {
+        message: u32,
+        #[serde(default)]
+        extended: bool,
+        signals: Vec<CanSignal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        period: Option<f64>,
+        /// Data length; by default as many bytes as the signals need.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u32>,
+    },
     // sinks
     Scope,
     /// External output. In firmware it is `model_Y.<id>`.
@@ -621,6 +777,12 @@ impl BlockKind {
             BlockKind::FromFile { .. } => "from_file",
             BlockKind::Script { .. } => "script",
             BlockKind::Chart { .. } => "chart",
+            BlockKind::DigitalIn { .. } => "digital_in",
+            BlockKind::DigitalOut { .. } => "digital_out",
+            BlockKind::AnalogIn { .. } => "analog_in",
+            BlockKind::PwmOut { .. } => "pwm_out",
+            BlockKind::CanReceive { .. } => "can_receive",
+            BlockKind::CanTransmit { .. } => "can_transmit",
             BlockKind::Scope => "scope",
             BlockKind::Outport => "outport",
         }
@@ -637,6 +799,9 @@ impl BlockKind {
             | BlockKind::FromWorkspace { .. }
             | BlockKind::FromFile { .. }
             | BlockKind::Inport { .. } => 0,
+            BlockKind::DigitalIn { sim_input, .. } | BlockKind::AnalogIn { sim_input, .. } => *sim_input as usize,
+            BlockKind::CanReceive { sim_input, signals, .. } => if *sim_input { signals.len() } else { 0 },
+            BlockKind::CanTransmit { signals, .. } => signals.len(),
             BlockKind::Script { inputs, .. } => inputs.len(),
             BlockKind::Chart { inputs, events, .. } => inputs.len() + events.len(),
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
@@ -655,7 +820,8 @@ impl BlockKind {
     /// Number of output ports.
     pub fn n_outputs(&self) -> usize {
         match self {
-            BlockKind::Scope | BlockKind::Outport => 0,
+            BlockKind::Scope | BlockKind::Outport | BlockKind::DigitalOut { .. } | BlockKind::PwmOut { .. } | BlockKind::CanTransmit { .. } => 0,
+            BlockKind::CanReceive { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
             BlockKind::Demux { outputs } => *outputs,
             BlockKind::Script { outputs, .. } => outputs.len(),
             BlockKind::Chart { outputs, state_output, .. } => outputs.len() + *state_output as usize,
@@ -797,7 +963,7 @@ pub fn tf_to_ss(num: &[f64], den: &[f64]) -> Result<Ss, String> {
 /// Separator between a subsystem id and an inner block id in a flattened model.
 pub const PATH_SEP: &str = "__";
 
-fn split_port(s: &str) -> Result<(&str, usize), String> {
+pub(crate) fn split_port(s: &str) -> Result<(&str, usize), String> {
     match s.split_once(':') {
         Some((d, p)) => Ok((d, p.parse::<usize>().map_err(|_| format!("bad port in `{s}`"))?)),
         None => Ok((s, 1)),
@@ -838,7 +1004,7 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
                 }
                 k => k,
             };
-            blocks.push(Block { id, pos: None, kind });
+            blocks.push(Block { id, pos: None, size: None, kind });
         }
         for (s, d) in inner.connections {
             connections.push((pre(&s), pre(&d)));

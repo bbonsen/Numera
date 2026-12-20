@@ -99,7 +99,7 @@ impl Server {
             },
             {
                 "name": "codegen",
-                "description": "Generate allocation-free C99 code (model.h, model.c and a host test main.c) from a block-diagram model, for running on a microcontroller.",
+                "description": "Generate allocation-free C99 code (model.h, model.c and a host test main.c) from a block-diagram model. If the model has a `target` board, e.g. {\"board\": \"nucleo_f446re\"} (or stm32f4discovery, raspberry_pi_4), generate a complete firmware project with drivers for its hardware blocks.",
                 "inputSchema": { "type": "object", "properties": {
                     "model": { "description": "Model JSON object, JSON string, or file path" }
                 }, "required": ["model"] }
@@ -166,7 +166,7 @@ impl Server {
                     Err(e) => text_result(e, true),
                 }
             }
-            "codegen" => match Self::model_arg(args).and_then(|m| numera_sim::generate_c(&m)) {
+            "codegen" => match Self::model_arg(args).and_then(|m| numera_sim::generate(&m)) {
                 Ok(code) => {
                     let mut s = String::new();
                     for (n, body) in code.files {

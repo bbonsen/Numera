@@ -38,7 +38,6 @@
   document.title = params.get("title") || "Figure";
   show(Number(params.get("id")));
   // the cell was run again: the same window shows its new plot
-  TAURI?.event?.listen("show-figure", (e) => show(e.payload));
-  // follow a theme change made in the main window
-  window.addEventListener("storage", (e) => e.key === "numera.settings" && location.reload());
+  // (listening on this window only: `event.listen` also hears what is sent to other plot windows)
+  TAURI?.webviewWindow.getCurrentWebviewWindow().listen("show-figure", (e) => show(e.payload));
 })();

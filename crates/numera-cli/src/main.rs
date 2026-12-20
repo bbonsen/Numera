@@ -271,12 +271,17 @@ fn run_sim(path: &str, csv: Option<String>, plot: Option<String>) -> Result<(), 
 
 fn run_codegen(path: &str, dir: String) -> Result<(), String> {
     let model = numera_sim::load_model(path)?;
-    let code = numera_sim::generate_c(&model)?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    for (name, body) in &code.files {
-        let p = Path::new(&dir).join(name);
-        std::fs::write(&p, body).map_err(|e| e.to_string())?;
+    let code = numera_sim::generate(&model)?;
+    for p in code.write_to(Path::new(&dir))? {
         println!("wrote {}", p.display());
+    }
+    if code.files.iter().any(|(n, _)| n.ends_with(".service")) {
+        println!("\nBuild and run on the Raspberry Pi (see {dir}/README.md):\n  cmake -S {dir} -B {dir}/build && cmake --build {dir}/build\n  sudo {dir}/build/{}", numera_sim::codegen::c_name(&model));
+        return Ok(());
+    }
+    if model.target.is_some() {
+        println!("\nBuild and flash the board (see {dir}/README.md):\n  cmake -S {dir} -B {dir}/build && cmake --build {dir}/build --target flash");
+        return Ok(());
     }
     let c_file = code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").map(|(n, _)| n.as_str()).unwrap_or("model.c");
     println!("\nBuild and run on this computer:\n  cc -std=c99 -O2 -o {dir}/model_test {dir}/main.c {dir}/{c_file} -lm && {dir}/model_test");

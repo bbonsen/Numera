@@ -7,11 +7,12 @@
 pub mod chart;
 pub mod codegen;
 pub mod engine;
+pub mod firmware;
 pub mod model;
 pub mod ode;
 pub mod script;
 
-pub use codegen::{generate_c, GeneratedCode};
+pub use codegen::{generate, generate_c, GeneratedCode};
 pub use engine::{simulate, simulate_observed, Compiled, SimResult, SimStats, STOPPED};
 pub use model::{flatten, Block, BlockKind, Model, Reset, Solver};
 
@@ -98,10 +99,10 @@ pub fn load_model_with(path_or_json: &str, it: Option<&mut Interpreter>) -> Resu
 
 /// Keys whose text values are names or code, not expressions.
 const TEXT_KEYS: &[&str] = &[
-    "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial",
+    "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pull",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
-const SKIP_KEYS: &[&str] = &["blocks", "connections", "pos", "states", "transitions", "events"];
+const SKIP_KEYS: &[&str] = &["blocks", "connections", "pos", "states", "transitions", "events", "size", "target", "signals"];
 
 /// Turn a model as written (JSON) into a [`Model`]:
 ///

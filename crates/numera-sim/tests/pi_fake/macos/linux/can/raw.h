@@ -1,0 +1,2 @@
+#define SOL_CAN_RAW 101
+#define CAN_RAW_FILTER 1

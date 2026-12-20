@@ -700,6 +700,20 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   (RP2040/RP2350) is a bare-metal target like STM32. Order: GPIO, PWM, ADC and CAN on STM32;
   the same set on the Raspberry Pi; then encoders, serial buses and live tuning of parameters
   and scopes over serial, CAN or UDP (external mode).
+- **First version (STM32F4: Nucleo-F446RE, STM32F4DISCOVERY)**, in `numera-sim/src/firmware`:
+  hardware blocks are lowered to inports and outports before a model is compiled, so the
+  simulator and the C emitter know nothing about them; for firmware, whatever reaches no output
+  (a plant model wired to the inputs' simulation ports) is dropped. The project has its own
+  register-level drivers instead of the vendor HAL: nothing to download, and tests run the
+  drivers against simulated registers. CI builds the examples with `arm-none-eabi-gcc`. Still
+  to do: **running on real hardware**, ADC through DMA, edge interrupts, reading DBC files (signals
+  can be pasted in DBC notation), CAN bus error outputs, more boards.
+- **First version (Raspberry Pi 4)**, in `firmware/rpi.rs`: the same blocks and checks, except
+  analog inputs. A C99 program on the kernel's own interfaces (GPIO character device v2, PWM in
+  sysfs, SocketCAN), without libraries; `SCHED_FIFO` loop, `systemd` service with watchdog, safe
+  outputs on stop, crash and hang. Tests run the whole program with the system calls replaced, and
+  CI builds it with the real Linux headers. Still to do: **running on a real Pi**, the Pi 5 (its PWM
+  sits in another chip), installing over SSH, external converters over SPI/I²C.
 - Verification: **software-in-the-loop** — compile the generated C on the host, run it
   against the simulator, and compare outputs automatically (back-to-back testing).
 - Later emitters: Rust `no_std` (embedded-hal), and Python/Julia for portability.

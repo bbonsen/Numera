@@ -1,23 +1,6 @@
-// Numera desktop UI. Plain JavaScript, no build step.
-// Talks to the kernel through `call(cmd, args)`: Tauri's invoke in the desktop app,
-// or HTTP in browser mode (`numera web`).
+// Numera desktop UI, main window. Plain JavaScript, no build step. common.js has `call`, which
+// talks to the kernel.
 "use strict";
-
-// ---------------------------------------------------------------- backend
-const TAURI = window.__TAURI__;
-const TOKEN = new URLSearchParams(location.search).get("token") || "";
-
-async function call(cmd, args = {}) {
-  if (TAURI) return TAURI.core.invoke("kernel", { cmd, args });
-  const r = await fetch(`/api/${cmd}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Numera-Token": TOKEN },
-    body: JSON.stringify(args),
-  });
-  const j = await r.json();
-  if (!r.ok) throw j.error || `request failed (${r.status})`;
-  return j;
-}
 
 const NB_FILTERS = [{ name: "Numera notebook", extensions: ["nmd", "md"] }];
 const SCRIPT_FILTERS = [{ name: "Numera script (code only)", extensions: ["nm", "m"] }];
@@ -34,28 +17,10 @@ async function pickOpenPath() {
   if (TAURI) return TAURI.dialog.open({ multiple: false, directory: false, filters: OPEN_FILTERS });
   return prompt("Path of the notebook (.nmd), script (.nm) or block diagram (.nmodel.json) to open:", "examples/paper.nmd");
 }
-async function pickSavePath(defaultPath, filters = NB_FILTERS) {
-  if (TAURI) return TAURI.dialog.save({ defaultPath, filters });
-  return prompt("Save to path:", defaultPath);
-}
-function setWindowTitle(t) {
-  document.title = t;
-  if (TAURI?.window) TAURI.window.getCurrentWindow().setTitle(t).catch(() => {});
-}
 
 // ---------------------------------------------------------------- helpers
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-const isMac = navigator.platform.toUpperCase().includes("MAC");
-const mod = (e) => (isMac ? e.metaKey : e.ctrlKey);
-
-function toast(msg, isError = false) {
-  const t = document.createElement("div");
-  t.className = "toast" + (isError ? " error" : "");
-  t.textContent = msg;
-  document.body.appendChild(t);
-  setTimeout(() => t.remove(), isError ? 5000 : 2200);
-}
 
 let busy = 0;
 function setBusy(delta) {
@@ -372,7 +337,7 @@ async function runCell(cell) {
 }
 
 async function runAll() {
-  showPane("showEditor"); // the results appear there
+  showNotebook(); // the results appear there
   for (const cell of nb.cells) {
     if (cell.kind === "markdown") continue;
     const ok = await runCell(cell);
@@ -455,9 +420,16 @@ function setScriptMode(on) {
   document.body.classList.toggle("script-mode", on);
 }
 
+// Bring the notebook in view: not the block diagram, and not hidden in the View menu. An open
+// diagram stays open behind it.
+function showNotebook() {
+  ModelView.show("notebook");
+  showPane("showEditor");
+}
+
 let started = false; // the first notebook must not bring back a hidden editor
 function loadCells(cells, path, format = isScriptPath(path) ? "script" : "notebook") {
-  if (started) showPane("showEditor");
+  if (started) showNotebook();
   setScriptMode(format === "script");
   nb.cells = cells.map((c) => createCell(c.kind, c.source));
   if (!nb.cells.length) nb.cells.push(createCell("code"));
@@ -469,7 +441,6 @@ function loadCells(cells, path, format = isScriptPath(path) ? "script" : "notebo
 }
 
 function newNotebook() {
-  if (!leaveModel()) return;
   if (nb.dirty && !confirm("Discard unsaved changes?")) return;
   loadCells(
     [
@@ -481,7 +452,6 @@ function newNotebook() {
 }
 
 function newScript() {
-  if (!leaveModel()) return;
   if (nb.dirty && !confirm("Discard unsaved changes?")) return;
   loadCells(
     [
@@ -500,16 +470,8 @@ async function openNotebook() {
 
 function openPath(path) {
   // block diagrams open in the model editor (model-editor.js)
-  if (window.NumeraModelEditor?.isModelPath(path)) return window.NumeraModelEditor.open(path);
+  if (window.NumeraModelEditor.isModelPath(path)) return ModelView.open(path);
   return openNotebookAt(path);
-}
-
-// The model editor covers the notebook: close it (it asks about unsaved changes) before
-// showing another notebook. False if the user keeps the model open.
-function leaveModel() {
-  const editor = window.NumeraModelEditor;
-  if (editor?.isOpen()) editor.close();
-  return !editor?.isOpen();
 }
 
 // ---------------------------------------------------------------- recent files
@@ -693,12 +655,7 @@ function fileAction(f) {
   if (kind === "notebook") return { label: "double-click to open the notebook", run: () => openNotebookAt(joinPath(files.path, f.name)) };
   if (kind === "script") return { label: "double-click to open the script", run: () => openNotebookAt(joinPath(files.path, f.name)) };
   if (kind === "model")
-    return window.NumeraModelEditor
-      ? { label: "double-click to open it in the block editor", run: () => window.NumeraModelEditor.open(joinPath(files.path, f.name)) }
-      : {
-          label: "double-click to simulate and plot",
-          run: () => consoleRun(`[t, y] = simulate(${quoteStr(f.name)}); plot(t, y, "title", ${quoteStr(f.name.replace(/\.nmodel\.json$/i, ""))})`),
-        };
+    return { label: "double-click to open it in the block editor", run: () => ModelView.open(joinPath(files.path, f.name)) };
   return { label: "no viewer for this file type yet", run: () => toast(`Numera has no viewer for ${f.name} yet`) };
 }
 
@@ -708,7 +665,6 @@ function openEntry(f) {
 }
 
 async function openNotebookAt(path) {
-  if (!leaveModel()) return;
   if (nb.dirty && !confirm("Discard unsaved changes?")) return;
   try {
     const r = await call("open_notebook", { path });
@@ -779,6 +735,7 @@ function consoleRun(code) {
     window.NumeraHelp.open(doc[1] ? doc[1] : undefined);
     return;
   }
+  ModelView.show("notebook");
   showPane("showConsole"); // also runs from Variables, Files and Help
   history.push(code);
   histPos = history.length;
@@ -847,7 +804,7 @@ for (const key of ["showEditor", "showConsole"]) window.NumeraSettings.on(key, s
 window.NumeraSettings.on("showConsole", (v) => {
   if (v) $("#consoleLog").scrollTop = $("#consoleLog").scrollHeight;
 });
-TAURI?.event?.listen("toggle-pane", (e) => window.NumeraSettings.set(e.payload, !window.NumeraSettings.get(e.payload)));
+onAppEvent("toggle-pane", (key) => window.NumeraSettings.set(key, !window.NumeraSettings.get(key)));
 document.querySelectorAll("[data-show]").forEach((b) => b.addEventListener("click", () => showPane(b.dataset.show)));
 syncViewMenu();
 
@@ -872,6 +829,7 @@ $("#splitter").addEventListener("mousedown", (e) => {
 // ---------------------------------------------------------------- toolbar & shortcuts
 $("#btnNew").addEventListener("click", newNotebook);
 $("#btnNewScript").addEventListener("click", newScript);
+$("#btnNewModel").addEventListener("click", () => ModelView.create());
 $("#btnOpen").addEventListener("click", openNotebook);
 $("#btnSave").addEventListener("click", () => saveNotebook(false));
 $("#btnExport").addEventListener("click", exportDocument);
@@ -879,7 +837,7 @@ $("#btnRunAll").addEventListener("click", runAll);
 $("#btnRestart").addEventListener("click", restart);
 $("#btnHelp").addEventListener("click", () => window.NumeraHelp?.open());
 // The desktop app's Help menu sends the page to show ("" for the last one).
-TAURI?.event?.listen("open-help", (e) => window.NumeraHelp?.open(e.payload));
+onAppEvent("open-help", (page) => window.NumeraHelp?.open(page));
 window.NumeraHelp?.onRun((code) => consoleRun(code.trim()));
 
 // for the Settings tab (settings.js)
@@ -893,14 +851,16 @@ window.NumeraApp = {
 let lastCommand = "";
 let lastCommandAt = 0;
 function fileCommand(cmd) {
-  if (cmd === lastCommand && performance.now() - lastCommandAt < 300) return;
+  const same = cmd.startsWith("toggle-view") && lastCommand.startsWith("toggle-view");
+  if ((same || cmd === lastCommand) && performance.now() - lastCommandAt < 300) return;
   lastCommand = cmd;
   lastCommandAt = performance.now();
   const model = window.NumeraModelEditor;
-  const save = (as) => (model?.isOpen() ? model.save(as) : saveNotebook(as));
+  const save = (as) => (model.isOpen() ? model.save(as) : saveNotebook(as));
   if (cmd === "new") newNotebook();
   else if (cmd === "new-script") newScript();
-  else if (cmd === "new-model") model?.create();
+  else if (cmd === "new-model") ModelView.create();
+  else if (cmd.startsWith("toggle-view")) ModelView.toggle(cmd.split(":")[1]);
   else if (cmd === "open") openNotebook();
   else if (cmd === "save") save(false);
   else if (cmd === "save-as") save(true);
@@ -909,11 +869,11 @@ function fileCommand(cmd) {
   else if (cmd.startsWith("recent:")) openPath(cmd.slice("recent:".length));
   lastCommandAt = performance.now(); // a question to the user may have taken a while
 }
-TAURI?.event?.listen("file-command", (e) => fileCommand(e.payload));
+onAppEvent("file-command", fileCommand);
 window.addEventListener("keydown", (e) => {
   if (!mod(e)) return;
   const k = e.key.toLowerCase();
-  const cmd = k === "s" ? (e.shiftKey ? "save-as" : "save") : k === "o" ? "open" : k === "n" ? (e.shiftKey ? "new-script" : "new") : null;
+  const cmd = k === "s" ? (e.shiftKey ? "save-as" : "save") : k === "o" ? "open" : k === "n" ? (e.shiftKey ? "new-script" : "new") : k === "e" ? "toggle-view" : null;
   if (!cmd) return;
   e.preventDefault();
   fileCommand(cmd);

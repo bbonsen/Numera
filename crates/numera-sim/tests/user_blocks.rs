@@ -211,3 +211,19 @@ fn user_blocks_survive_a_json_round_trip() {
     let again = parse_model(&serde_json::to_string(&m).unwrap()).unwrap();
     assert_eq!(m, again);
 }
+
+#[test]
+fn block_sizes_are_kept_and_do_not_matter_to_the_simulator() {
+    let src = r#"{"name":"m","dt":0.1,"t_end":1.0,"blocks":[
+        {"id":"c","pos":[10,20],"size":[200,90],"type":"constant","value":2},
+        {"id":"g","type":"gain","k":3},
+        {"id":"y","type":"outport"}],"connections":[["c","g"],["g","y"]]}"#;
+    let m = parse_model(src).unwrap();
+    assert_eq!(m.blocks[0].size, Some([200.0, 90.0]));
+    let text = serde_json::to_string(&m).unwrap();
+    assert_eq!(text.matches("size").count(), 1, "{text}");
+    assert_eq!(parse_model(&text).unwrap(), m);
+    let mut plain = m.clone();
+    plain.blocks[0].size = None;
+    assert_eq!(numera_sim::generate_c(&m).unwrap().files, numera_sim::generate_c(&plain).unwrap().files);
+}

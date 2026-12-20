@@ -1,0 +1,61 @@
+{
+  "name": "blink",
+  "dt": 0.01,
+  "t_end": 4,
+  "target": {
+    "board": "stm32f4discovery"
+  },
+  "blocks": [
+    {
+      "id": "clock",
+      "pos": [
+        40,
+        40
+      ],
+      "type": "pulse",
+      "amplitude": 1,
+      "period": 1,
+      "duty": 0.5,
+      "delay": 0
+    },
+    {
+      "id": "green",
+      "pos": [
+        240,
+        40
+      ],
+      "type": "digital_out",
+      "pin": "PD12"
+    },
+    {
+      "id": "button",
+      "pos": [
+        40,
+        140
+      ],
+      "type": "digital_in",
+      "pin": "PA0",
+      "pull": "down",
+      "value": 0
+    },
+    {
+      "id": "blue",
+      "pos": [
+        240,
+        140
+      ],
+      "type": "digital_out",
+      "pin": "PD15"
+    }
+  ],
+  "connections": [
+    [
+      "clock",
+      "green"
+    ],
+    [
+      "button",
+      "blue"
+    ]
+  ]
+}

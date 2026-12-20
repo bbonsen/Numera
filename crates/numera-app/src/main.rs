@@ -51,12 +51,46 @@ const PANE_PREFIX: &str = "pane:";
 struct ViewMenu {
     editor: CheckMenuItem<tauri::Wry>,
     console: CheckMenuItem<tauri::Wry>,
+    model_window: CheckMenuItem<tauri::Wry>,
 }
 
 /// The UI owns the state (it is a saved setting) and reports it here after every change.
 #[tauri::command]
 fn set_view_menu(editor: bool, console: bool, view: tauri::State<'_, ViewMenu>) -> Result<(), String> {
     view.editor.set_checked(editor).and_then(|_| view.console.set_checked(console)).map_err(|e| e.to_string())
+}
+
+/// Is the block diagram in its own window? Reported by `ui/model-view.js`.
+#[tauri::command]
+fn set_model_menu(separate: bool, view: tauri::State<'_, ViewMenu>) -> Result<(), String> {
+    view.model_window.set_checked(separate).map_err(|e| e.to_string())
+}
+
+/// Label of the block diagram's own window; `capabilities/model.json` names it too.
+const MODEL_WINDOW: &str = "model";
+
+/// Open the block diagram's window, or bring it to the front. It asks the main window for the
+/// diagram itself (`ui/model-window.js`). Async for the same reason as `show_figure`.
+#[tauri::command]
+async fn show_model_window(app: tauri::AppHandle) -> Result<(), String> {
+    let show = || -> tauri::Result<()> {
+        if let Some(w) = app.get_webview_window(MODEL_WINDOW) {
+            if w.is_minimized()? {
+                w.unminimize()?;
+            }
+            return w.set_focus();
+        }
+        let mut w = WebviewWindowBuilder::new(&app, MODEL_WINDOW, WebviewUrl::App("model.html".into()))
+            .title("Block diagram — Numera")
+            .inner_size(1180.0, 800.0)
+            .min_inner_size(700.0, 450.0);
+        if let Some(main) = app.get_webview_window("main") {
+            let at = main.outer_position()?.to_logical::<f64>(main.scale_factor()?);
+            w = w.position(at.x + 60.0, at.y + 40.0);
+        }
+        w.build().map(|_| ())
+    };
+    show().map_err(|e| e.to_string())
 }
 
 /// Labels of plot windows start with this; `capabilities/figure.json` names them too.
@@ -163,6 +197,10 @@ const HELP_GUIDES: &[(&str, &str)] = &[
 /// page for `NumeraHelp.open` (empty: wherever the window was last).
 const HELP_PREFIX: &str = "help:";
 
+/// View menu items for the block diagram.
+const TOGGLE_VIEW: &str = "view:toggle";
+const SEPARATE_MODEL: &str = "view:model-window";
+
 /// The system's default menu, plus the file commands in File, the editor and console in View
 /// and the in-app help in Help.
 fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
@@ -189,7 +227,14 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let pane = |key: &str, title: &str| {
         CheckMenuItem::with_id(app, format!("{PANE_PREFIX}{key}"), title, true, true, None::<&str>)
     };
-    let view = ViewMenu { editor: pane("showEditor", "Editor")?, console: pane("showConsole", "Console")? };
+    let view = ViewMenu {
+        editor: pane("showEditor", "Editor")?,
+        console: pane("showConsole", "Console")?,
+        model_window: CheckMenuItem::with_id(app, SEPARATE_MODEL, "Simulation in Separate Window", true, false, None::<&str>)?,
+    };
+    let toggle = menu_item(app, "", TOGGLE_VIEW, "Switch Notebook / Simulation", Some("CmdOrCtrl+E"))?;
+    let line = PredefinedMenuItem::separator(app)?;
+    let view_items: [&dyn tauri::menu::IsMenuItem<tauri::Wry>; 5] = [&toggle, &view.model_window, &line, &view.editor, &view.console];
     let find = |title: &str| -> tauri::Result<Option<(usize, Submenu<tauri::Wry>)>> {
         let items = menu.items()?;
         let mut subs = items.iter().enumerate().filter_map(|(i, m)| Some((i, m.as_submenu()?.clone())));
@@ -197,10 +242,13 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     };
     // Only macOS has a View menu by default; elsewhere it goes after Edit.
     match find("View")? {
-        Some((_, m)) => m.insert_items(&[&view.editor, &view.console, &PredefinedMenuItem::separator(app)?], 0)?,
+        Some((_, m)) => {
+            m.insert_items(&view_items, 0)?;
+            m.insert(&PredefinedMenuItem::separator(app)?, view_items.len())?;
+        }
         None => {
             let at = find("Edit")?.map_or(0, |(i, _)| i + 1);
-            menu.insert(&Submenu::with_items(app, "View", true, &[&view.editor, &view.console])?, at)?;
+            menu.insert(&Submenu::with_items(app, "View", true, &view_items)?, at)?;
         }
     }
     app.manage(view);
@@ -252,20 +300,31 @@ fn main() {
             }
         })
         .on_menu_event(|app, event| {
-            // File, Help and View act on the main window, also when a plot window is in front.
-            if let (true, Some(main)) = (event.id().as_ref().contains(':'), app.get_webview_window("main")) {
+            let id = event.id().as_ref();
+            let in_model = app.get_webview_window(MODEL_WINDOW).is_some_and(|w| w.is_focused().unwrap_or(false));
+            // Save in the block diagram's window saves the diagram.
+            if let (true, Some(cmd @ ("save" | "save-as"))) = (in_model, id.strip_prefix(FILE_PREFIX)) {
+                let _ = app.emit_to(MODEL_WINDOW, "file-command", cmd);
+                return;
+            }
+            // File, Help and View act on the main window, also when another one is in front.
+            if let (true, Some(main)) = (id.contains(':'), app.get_webview_window("main")) {
                 let _ = main.set_focus();
             }
-            if let Some(page) = event.id().as_ref().strip_prefix(HELP_PREFIX) {
-                let _ = app.emit("open-help", page);
-            } else if let Some(key) = event.id().as_ref().strip_prefix(PANE_PREFIX) {
-                let _ = app.emit("toggle-pane", key);
-            } else if let Some(cmd) = event.id().as_ref().strip_prefix(FILE_PREFIX) {
-                let _ = app.emit("file-command", cmd);
+            if let Some(page) = id.strip_prefix(HELP_PREFIX) {
+                let _ = app.emit_to("main", "open-help", page);
+            } else if let Some(key) = id.strip_prefix(PANE_PREFIX) {
+                let _ = app.emit_to("main", "toggle-pane", key);
+            } else if let Some(cmd) = id.strip_prefix(FILE_PREFIX) {
+                let _ = app.emit_to("main", "file-command", cmd);
+            } else if id == TOGGLE_VIEW {
+                let _ = app.emit_to("main", "file-command", if in_model { "toggle-view:model" } else { "toggle-view" });
+            } else if id == SEPARATE_MODEL {
+                let _ = app.emit_to("main", "model-window", ());
             }
         })
         .manage(KernelHandle(Mutex::new(spawn_kernel())))
-        .invoke_handler(tauri::generate_handler![kernel, set_view_menu, set_recent_menu, show_figure])
+        .invoke_handler(tauri::generate_handler![kernel, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window])
         .run(tauri::generate_context!())
         .expect("error while running Numera");
 }

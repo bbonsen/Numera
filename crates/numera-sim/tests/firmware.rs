@@ -1,0 +1,499 @@
+//! Firmware projects: hardware blocks in simulation, planning of pins and timers, the generated
+//! drivers against simulated chip registers, and a build with the Arm compiler if there is one
+//! (always in CI, which sets NUMERA_REQUIRE_ARM).
+
+use numera_sim::{generate, load_model, parse_model, simulate, Model};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn example(name: &str) -> Model {
+    load_model(&format!("{}/../../examples/{name}.nmodel.json", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+fn file<'a>(code: &'a numera_sim::GeneratedCode, name: &str) -> &'a str {
+    &code.files.iter().find(|f| f.0 == name).unwrap_or_else(|| panic!("no {name}")).1
+}
+
+fn temp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("numera_fw_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// A model on a board with the given blocks, all unconnected sources fed by constants.
+fn on_board(board: &str, blocks: &str, connections: &str) -> Result<numera_sim::GeneratedCode, String> {
+    generate(&parse_model(&format!(
+        r#"{{"name":"m","dt":0.001,"t_end":1,"target":{{"board":"{board}"}},"blocks":[
+        {{"id":"c","type":"constant","value":0.5}},{blocks}],"connections":[{connections}]}}"#
+    ))?)
+}
+
+#[test]
+fn the_motor_example_settles_in_simulation() {
+    let r = simulate(&example("motor_drive")).unwrap();
+    let v = *r.signals["view"].last().unwrap();
+    assert!((v - 60.0).abs() < 0.5, "{v}");
+    assert!(r.signals.contains_key("report__duty") && r.signals.contains_key("bridge"));
+}
+
+#[test]
+fn a_simulated_analog_input_is_the_pin_voltage() {
+    let m = parse_model(
+        r#"{"name":"a","dt":0.1,"t_end":1,"blocks":[{"id":"u","type":"constant","value":2.5},
+        {"id":"t","type":"analog_in","pin":"PA0","scale":100,"offset":-50,"sim_input":true},{"id":"y","type":"outport"}],
+        "connections":[["u","t"],["t","y"]]}"#,
+    )
+    .unwrap();
+    assert!((simulate(&m).unwrap().signals["y"][0] - 200.0).abs() < 1e-9);
+}
+
+#[test]
+fn the_plant_is_not_in_the_firmware() {
+    let code = generate(&example("motor_drive")).unwrap();
+    let c = file(&code, "src/motor_drive.c");
+    assert!(c.contains("control (pid)") && !c.contains("motor (") && !c.contains("tacho"), "{c}");
+    assert_eq!(code.keep, ["src/user.c"]);
+}
+
+#[test]
+fn own_code_is_not_overwritten() {
+    let code = generate(&example("blink")).unwrap();
+    let d = temp("keep");
+    code.write_to(&d).unwrap();
+    std::fs::write(d.join("src/user.c"), "mine").unwrap();
+    std::fs::write(d.join("src/main.c"), "old").unwrap();
+    code.write_to(&d).unwrap();
+    assert_eq!(std::fs::read_to_string(d.join("src/user.c")).unwrap(), "mine");
+    assert_ne!(std::fs::read_to_string(d.join("src/main.c")).unwrap(), "old");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn clashes_are_reported() {
+    let check = |blocks: &str, conn: &str, want: &str| {
+        let e = on_board("nucleo_f446re", blocks, conn).unwrap_err();
+        assert!(e.contains(want), "{e}");
+    };
+    let two = r#"["c","a"],["c","b"]"#;
+    check(r#"{"id":"a","type":"digital_out","pin":"PA5"},{"id":"b","type":"pwm_out","pin":"PA5"}"#, two, "pin PA5 is used by both a and b");
+    check(r#"{"id":"a","type":"digital_out","pin":"PB11"}"#, r#"["c","a"]"#, "PB11 is not available");
+    check(r#"{"id":"a","type":"digital_out","pin":"PA13"}"#, r#"["c","a"]"#, "PA13 is not available");
+    check(r#"{"id":"a","type":"digital_out","pin":"LED"}"#, r#"["c","a"]"#, "not a pin name");
+    check(r#"{"id":"a","type":"pwm_out","pin":"PC0"}"#, r#"["c","a"]"#, "no timer output");
+    check(
+        r#"{"id":"a","type":"pwm_out","pin":"PA8","frequency":1000},{"id":"b","type":"pwm_out","pin":"PA9","frequency":2000}"#,
+        two,
+        "do not fit on the timers",
+    );
+    check(r#"{"id":"i","type":"analog_in","pin":"PB5"},{"id":"a","type":"digital_out","pin":"PA5"}"#, r#"["i","a"]"#, "cannot measure");
+    check(
+        r#"{"id":"a","type":"can_transmit","message":1,"signals":[{"name":"x","start":0,"length":8}]},{"id":"b","type":"digital_out","pin":"PB8"}"#,
+        two,
+        "pin PB8 is used by both",
+    );
+    check(r#"{"id":"a","type":"can_transmit","message":1,"period":0.0015,"signals":[{"name":"x","start":0,"length":8}]}"#, r#"["c","a"]"#, "whole number of steps");
+    check(
+        r#"{"id":"a","type":"can_transmit","message":1,"signals":[{"name":"x","start":0,"length":8},{"name":"y","start":7,"length":8}]}"#,
+        r#"["c","a"],["c","a:2"]"#,
+        "overlap",
+    );
+    check(r#"{"id":"a","type":"can_transmit","message":2048,"signals":[{"name":"x","start":0,"length":8}]}"#, r#"["c","a"]"#, "extended");
+    let e = on_board("arduino", r#"{"id":"a","type":"digital_out","pin":"PA5"}"#, r#"["c","a"]"#).unwrap_err();
+    assert!(e.contains("unknown board") && e.contains("nucleo_f446re"), "{e}");
+    // PA0 can use TIM2 or TIM5, so different frequencies on PA0 and PA1 fit
+    on_board(
+        "nucleo_f446re",
+        r#"{"id":"a","type":"pwm_out","pin":"PA0","frequency":1000},{"id":"b","type":"pwm_out","pin":"PA1","frequency":2000}"#,
+        two,
+    )
+    .unwrap();
+}
+
+/// A C compiler for this computer that takes GCC options.
+fn host_cc() -> Option<&'static str> {
+    ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok())
+}
+
+fn run(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{cmd:?}\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Simulated registers: enough of the chip's behaviour for the drivers.
+const FAKE_H: &str = r#"
+#include <stdint.h>
+volatile uint32_t *fake_reg(uint32_t address);
+#define REG(address) (*fake_reg(address))
+"#;
+const FAKE_C: &str = r#"
+#include <stdio.h>
+#include <string.h>
+#include "board.h"
+#include "MODEL.h"
+void TIM6_DAC_IRQHandler(void);
+void CAN1_RX0_IRQHandler(void);
+void can_init(void);
+
+static struct { uint32_t a; volatile uint32_t v; } regs[512];
+static int n_regs;
+static uint32_t last, adc_value = 2048u;
+static int busy;
+static volatile uint32_t *raw(uint32_t a)
+{
+    int i;
+    for (i = 0; i < n_regs; ++i) if (regs[i].a == a) return &regs[i].v;
+    regs[n_regs].a = a;
+    return &regs[n_regs++].v;
+}
+/* Let the last write take effect. */
+static void settle(void)
+{
+    uint32_t a = last;
+    last = 0;
+    if (a >= 0x40020000u && a < 0x40022000u && (a & 0x3FFu) == 0x18u) {  /* BSRR */
+        volatile uint32_t *odr = raw(a - 4u), *bsrr = raw(a);
+        *odr = (*odr & ~(*bsrr >> 16)) | (*bsrr & 0xFFFFu);
+        *bsrr = 0;
+    }
+    if (a >= 0x40006580u && a < 0x400065B0u && (a & 0xFu) == 0u && (*raw(a) & 1u)) {  /* CAN TIR */
+        printf("can %08X %u %08X %08X\n", (unsigned)(*raw(a) & ~1u), (unsigned)*raw(a + 4u), (unsigned)*raw(a + 8u), (unsigned)*raw(a + 12u));
+        *raw(a) &= ~1u;
+    }
+}
+volatile uint32_t *fake_reg(uint32_t a)
+{
+    if (!busy) {
+        busy = 1;
+        settle();
+        if (a == 0x40023800u) *raw(a) |= (1u << 17) | (1u << 25);               /* clocks ready */
+        if (a == 0x40023808u) *raw(a) = (*raw(a) & ~0xCu) | ((*raw(a) & 3u) << 2);
+        if (a == 0x40006404u) *raw(a) = 1u;                                     /* CAN configurable */
+        if (a == 0x40006408u) *raw(a) = 7u << 26;                               /* mailboxes empty */
+        if (a == 0x40012000u) *raw(a) |= 2u;                                    /* ADC done */
+        if (a == 0x4001204Cu) *raw(a) = adc_value;
+        last = a;
+        busy = 0;
+    }
+    return raw(a);
+}
+uint32_t get(uint32_t a) { settle(); return *raw(a); }
+static void step(int n) { while (n-- > 0) TIM6_DAC_IRQHandler(); settle(); }
+"#;
+
+/// Build the project's C for this computer with simulated registers and run `body` as main.
+fn on_fake_chip(model: &Model, tag: &str, body: &str) -> Option<String> {
+    let cc = host_cc()?;
+    let code = generate(model).unwrap();
+    let d = temp(tag);
+    code.write_to(&d).unwrap();
+    let name = numera_sim::codegen::c_name(model);
+    std::fs::write(d.join("fake.h"), FAKE_H).unwrap();
+    std::fs::write(d.join("fake.c"), format!("{}\nint main(void)\n{{\n{body}\n    return 0;\n}}\n", FAKE_C.replace("MODEL", &name))).unwrap();
+    let mut cmd = Command::new(cc);
+    cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-include"]).arg(d.join("fake.h")).arg("-I").arg(d.join("src"));
+    cmd.arg("-Dmain=firmware_main").arg("-c").arg(d.join("src/main.c")).arg("-o").arg(d.join("main.o"));
+    run(&mut cmd);
+    let mut cmd = Command::new(cc);
+    cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-include"]).arg(d.join("fake.h")).arg("-I").arg(d.join("src"));
+    for f in ["board.c", "can.c", "user.c", &format!("{name}.c")] {
+        if d.join("src").join(f).exists() {
+            cmd.arg(d.join("src").join(f));
+        }
+    }
+    run(cmd.arg(d.join("main.o")).arg(d.join("fake.c")).arg("-o").arg(d.join("fw")).arg("-lm"));
+    let out = run(&mut Command::new(d.join("fw")));
+    std::fs::remove_dir_all(d).unwrap();
+    Some(out)
+}
+
+#[test]
+fn blink_drives_its_pins() {
+    let body = r#"
+    board_init(); blink_init(); board_start();
+    printf("mode %08X\n", (unsigned)get(0x40020C00u));                  /* PD12, PD15 outputs */
+    printf("tick %g\n", (get(0x40001028u) + 1.0) * (get(0x4000102Cu) + 1.0) / 84e6);
+    step(1);  printf("%04X\n", (unsigned)get(0x40020C14u));             /* LED on */
+    step(60); printf("%04X\n", (unsigned)get(0x40020C14u));             /* off after half a second */
+    *raw(0x40020010u) = 1u;                                             /* press the button */
+    step(1);  printf("%04X\n", (unsigned)get(0x40020C14u));
+    board_safe_outputs(); printf("%04X\n", (unsigned)get(0x40020C14u));"#;
+    let Some(out) = on_fake_chip(&example("blink"), "blink", body) else { return };
+    assert_eq!(out, "mode 41000000\ntick 0.01\n1000\n0000\n8000\n0000\n");
+}
+
+#[test]
+fn motor_drive_measures_controls_and_talks_can() {
+    let body = r#"
+    board_init(); motor_drive_init(); board_start();
+    *raw(0x40020810u) = 1u << 13;                                        /* button not pressed */
+    printf("pwm %g\n", 168e6 / (get(0x40010028u) + 1.0) / (get(0x4001002Cu) + 1.0));
+    step(1);
+    printf("duty %u led %u\n", (unsigned)get(0x40010034u), (unsigned)(get(0x40020014u) >> 5 & 1u));  /* no command yet */
+    *raw(0x400065B0u) = 0x100u << 21;                                    /* command: 80.0 */
+    *raw(0x400065B4u) = 2u; *raw(0x400065B8u) = 800u; *raw(0x4000640Cu) = 1u;
+    CAN1_RX0_IRQHandler();
+    *raw(0x4000640Cu) = 0u;
+    step(1);
+    printf("in %g %g %g\n", (double)motor_drive_U.command__speed, (double)motor_drive_U.command__timed_out, (double)motor_drive_U.speed);
+    printf("duty %u led %u\n", (unsigned)get(0x40010034u), (unsigned)(get(0x40020014u) >> 5 & 1u));
+    step(498); printf("late %g\n", (double)motor_drive_U.command__timed_out);
+    step(2);   printf("late %g\n", (double)motor_drive_U.command__timed_out);
+    printf("btr %08X filter %08X\n", (unsigned)get(0x4000641Cu), (unsigned)get(0x40006640u));"#;
+    let Some(out) = on_fake_chip(&example("motor_drive"), "motor", body) else { return };
+    let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with("can")).collect();
+    assert_eq!(lines[0], "pwm 20000");
+    assert_eq!(lines[1], "duty 0 led 0");
+    let volts = 2048.0 * 3.3 / 4095.0 * 40.0;
+    assert_eq!(lines[2], format!("in 80 0 {:.4}", volts));
+    // error 13.98 * kp 0.02 = 0.28 of the 8400 timer counts
+    let duty: f64 = lines[3].split(' ').nth(1).unwrap().parse().unwrap();
+    assert!((duty / 8400.0 - 0.02 * (80.0 - volts)).abs() < 0.02, "{out}");
+    assert!(lines[3].ends_with("led 1"));
+    assert_eq!(&lines[4..6], ["late 0", "late 1"]);
+    // 500 kbit/s from 42 MHz: 84 = 6 * 14 clocks; message 0x100 in the filter
+    assert_eq!(lines[6], "btr 011A0005 filter 20000000");
+    // every 10 ms of 502 steps: 0x101, 3 bytes, speed 66.0 = 660
+    let sent: Vec<&str> = out.lines().filter(|l| l.starts_with("can")).collect();
+    assert_eq!(sent.len(), 51);
+    assert!(sent[0].starts_with("can 20200000 3 00000294"), "{}", sent[0]);
+}
+
+/// What the generated C should put in a message: a straightforward bit-by-bit model.
+fn reference_pack(data: &mut [u8; 8], start: u32, length: u32, big: bool, raw: u64) {
+    for k in 0..length {
+        let (bit, shift) = if big {
+            // count from the most significant bit in network order
+            let net = (start / 8) * 8 + (7 - start % 8) + k;
+            ((net / 8) * 8 + (7 - net % 8), length - 1 - k)
+        } else {
+            (start + k, k)
+        };
+        if raw >> shift & 1 == 1 {
+            data[(bit / 8) as usize] |= 1 << (bit % 8);
+        }
+    }
+}
+
+#[test]
+fn can_signals_pack_like_a_dbc_file() {
+    // start, length, big, signed, scale, offset, value, raw
+    type Case = (u32, u32, bool, bool, f64, f64, f64, i64);
+    let cases: &[Case] = &[
+        (0, 8, false, false, 1.0, 0.0, 200.0, 200),
+        (0, 8, false, false, 1.0, 0.0, 300.0, 255),
+        (0, 8, false, false, 1.0, 0.0, -5.0, 0),
+        (12, 12, false, true, 0.1, 0.0, -12.3, -123),
+        (4, 10, false, true, 1.0, 0.0, -9999.0, -512),
+        (7, 16, true, false, 0.25, -100.0, 25.0, 500),
+        (19, 13, true, true, 0.5, 10.0, -40.0, -100),
+        (0, 64, false, true, 1.0, 0.0, -2.0, -2),
+        (7, 64, true, false, 1.0, 0.0, 65536.0, 65536),
+        (33, 1, false, false, 1.0, 0.0, 1.0, 1),
+    ];
+    let bool_order = |b: bool| if b { "big" } else { "little" };
+    for (i, &(start, length, big, signed, scale, offset, value, raw)) in cases.iter().enumerate() {
+        let sig = format!(
+            r#"[{{"name":"x","start":{start},"length":{length},"order":"{}","signed":{signed},"scale":{scale:?},"offset":{offset:?}}}]"#,
+            bool_order(big)
+        );
+        let m = parse_model(&format!(
+            r#"{{"name":"p","dt":0.001,"t_end":1,"target":{{"board":"nucleo_f446re"}},"blocks":[
+            {{"id":"v","type":"constant","value":{value:?}}},
+            {{"id":"tx","type":"can_transmit","message":5,"bytes":8,"signals":{sig}}},
+            {{"id":"rx","type":"can_receive","message":6,"extended":true,"signals":{sig}}},
+            {{"id":"y","type":"outport"}}],"connections":[["v","tx"],["rx","y"]]}}"#
+        ))
+        .unwrap();
+        let mask = if length == 64 { u64::MAX } else { (1 << length) - 1 };
+        let mut data = [0u8; 8];
+        reference_pack(&mut data, start, length, big, raw as u64 & mask);
+        let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+        let (lo, hi) = (word(&data[..4]), word(&data[4..]));
+        let body = format!(
+            r#"
+    board_init(); p_init(); step(1);
+    *raw(0x400065B0u) = (6u << 3) | 4u; *raw(0x400065B4u) = 8u;
+    *raw(0x400065B8u) = 0x{lo:X}u; *raw(0x400065BCu) = 0x{hi:X}u; *raw(0x4000640Cu) = 1u;
+    CAN1_RX0_IRQHandler(); *raw(0x4000640Cu) = 0u;
+    step(1); printf("y %.12g\n", (double)p_Y.y);"#
+        );
+        let Some(out) = on_fake_chip(&m, &format!("pack{i}"), &body) else { return };
+        let back = raw as f64 * scale + offset;
+        let want = format!("can 00A00000 8 {lo:08X} {hi:08X}\n");
+        assert_eq!(out, format!("{want}{want}y {back}\n"), "case {i}");
+    }
+}
+
+fn arm_build(dir: &Path, name: &str) {
+    let cc = "arm-none-eabi-gcc";
+    if Command::new(cc).arg("--version").output().is_err() {
+        assert!(std::env::var_os("NUMERA_REQUIRE_ARM").is_none(), "{cc} is missing");
+        eprintln!("no {cc}; skipping the build for the board");
+        return;
+    }
+    let build = dir.join("build");
+    run(Command::new("cmake").arg("-S").arg(dir).arg("-B").arg(&build).arg("-DCMAKE_C_FLAGS=-Werror"));
+    run(Command::new("cmake").arg("--build").arg(&build));
+    let bin = std::fs::read(build.join(format!("{name}.bin"))).unwrap();
+    let word = |i: usize| u32::from_le_bytes(bin[4 * i..4 * i + 4].try_into().unwrap());
+    assert_eq!(word(0), 0x2002_0000, "initial stack pointer");
+    assert!((0x0800_0000..0x0800_0000 + bin.len() as u32).contains(&word(1)) && word(1) & 1 == 1, "reset vector {:08X}", word(1));
+    assert_eq!(word(16 + 54) & 1, 1, "timer vector");
+}
+
+#[test]
+fn projects_build_for_the_boards() {
+    let mut models = vec![("blink", example("blink")), ("motor", example("motor_drive"))];
+    let mut single = example("motor_drive");
+    single.target.as_mut().unwrap().precision = numera_sim::model::Precision::Single;
+    models.push(("single", single));
+    let mut other = example("blink");
+    other.target.as_mut().unwrap().board = "nucleo_f446re".into();
+    for b in &mut other.blocks {
+        if let numera_sim::BlockKind::DigitalOut { pin, .. } = &mut b.kind {
+            *pin = if pin == "PD12" { "PA5".into() } else { "PB3".into() };
+        }
+    }
+    models.push(("nucleo", other));
+    for (tag, io, conn) in [
+        ("send", r#"{"id":"a","type":"can_transmit","message":1,"signals":[{"name":"x","start":0,"length":8}]}"#, r#"["c","a"]"#),
+        ("receive", r#"{"id":"r","type":"can_receive","message":1,"signals":[{"name":"x","start":0,"length":8}]},{"id":"a","type":"digital_out","pin":"PA5"}"#, r#"["r","a"]"#),
+    ] {
+        let text = format!(
+            r#"{{"name":"{tag}","dt":0.001,"t_end":1,"target":{{"board":"nucleo_f446re"}},"blocks":[{{"id":"c","type":"constant","value":1}},{io}],"connections":[{conn}]}}"#
+        );
+        models.push((tag, parse_model(&text).unwrap()));
+    }
+    for (tag, m) in models {
+        let d = temp(&format!("arm_{tag}"));
+        generate(&m).unwrap().write_to(&d).unwrap();
+        arm_build(&d, &m.name);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}
+
+const PI: &str = r#"{"name":"pi","dt":0.002,"t_end":1,"target":{"board":"raspberry_pi_4","can_bitrate":250000},"blocks":[
+    {"id":"button","type":"digital_in","pin":"GPIO17","pull":"up","invert":true},
+    {"id":"led","type":"digital_out","pin":"GPIO27","safe":1},
+    {"id":"command","type":"can_receive","message":256,"signals":[{"name":"duty","start":0,"length":8,"scale":0.01}]},
+    {"id":"motor","type":"pwm_out","pin":"GPIO18","frequency":1000,"safe":0.1},
+    {"id":"report","type":"can_transmit","message":4096,"extended":true,"bytes":2,"signals":[{"name":"on","start":8,"length":8}]}],
+    "connections":[["button","led"],["command","motor"],["button","report"]]}"#;
+
+#[test]
+fn the_pi_refuses_what_it_cannot_do() {
+    let check = |blocks: &str, conn: &str, want: &str| {
+        let e = on_board("raspberry_pi_4", blocks, conn).unwrap_err();
+        assert!(e.contains(want), "{e}");
+    };
+    check(r#"{"id":"i","type":"analog_in","pin":"GPIO4"},{"id":"a","type":"digital_out","pin":"GPIO5"}"#, r#"["i","a"]"#, "cannot measure voltages");
+    check(r#"{"id":"a","type":"digital_out","pin":"PA5"}"#, r#"["c","a"]"#, "not a pin name such as GPIO17");
+    check(r#"{"id":"a","type":"digital_out","pin":"GPIO28"}"#, r#"["c","a"]"#, "not available");
+    check(r#"{"id":"a","type":"pwm_out","pin":"GPIO17"}"#, r#"["c","a"]"#, "no PWM");
+    let two = r#"["c","a"],["c","b"]"#;
+    check(r#"{"id":"a","type":"pwm_out","pin":"GPIO12"},{"id":"b","type":"pwm_out","pin":"GPIO18"}"#, two, "same PWM channel");
+    check(r#"{"id":"a","type":"pwm_out","pin":"GPIO12"},{"id":"b","type":"digital_out","pin":"GPIO12"}"#, two, "used by both a and b");
+}
+
+#[test]
+fn the_pi_example_simulates_and_generates() {
+    let m = example("pi_lamp");
+    simulate(&m).unwrap();
+    assert!(file(&generate(&m).unwrap(), "src/board.c").contains("{ 0u, 1000000u, 0, "));
+}
+
+#[test]
+fn the_pi_project_is_complete() {
+    let code = generate(&parse_model(PI).unwrap()).unwrap();
+    assert!(file(&code, "pi.service").contains("can0 up type can bitrate 250000"));
+    assert!(file(&code, "README.md").contains("dtoverlay=pwm,pin=18,func=2"));
+    assert!(file(&code, "CMakeLists.txt").contains("src/can.c"));
+    for (f, body) in &code.files {
+        assert!(!body.contains('@') || f.ends_with(".c") && !body.contains("@name"), "placeholder left in {f}");
+    }
+}
+
+/// The whole program, with the kernel's GPIO, PWM and CAN replaced by `pi_fake/fake.c`. The
+/// test's own user.c plays the outside world.
+#[cfg(unix)]
+#[test]
+fn the_pi_program_runs() {
+    let Some(cc) = host_cc() else { return };
+    let code = generate(&parse_model(PI).unwrap()).unwrap();
+    let d = temp("pi");
+    code.write_to(&d).unwrap();
+    std::fs::write(
+        d.join("src/user.c"),
+        r#"#include "user.h"
+#include <signal.h>
+#include <stdio.h>
+extern int fake_pin[64];
+extern char fake_duty[32];
+void fake_can_put(uint32_t id, unsigned n, const uint8_t *data);
+void fake_can_print(void);
+void user_init(void) { printf("safe: led %d duty %s\n", fake_pin[27], fake_duty); fake_pin[17] = 1; }
+void user_before_step(void) { }
+void user_after_step(void) { }
+void user_idle(void)
+{
+    const uint8_t duty[1] = { 75 };
+    printf("%u: led %d duty %s ", (unsigned)steps, fake_pin[27], fake_duty);
+    fake_can_print();
+    if (steps == 1u) fake_can_put(0x100u, 1u, duty);
+    if (steps == 2u) fake_pin[17] = 0;  /* press */
+    if (steps == 3u) raise(SIGTERM);
+}
+"#,
+    )
+    .unwrap();
+    let fakes = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pi_fake");
+    let mut cmd = Command::new(cc);
+    cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-U_FORTIFY_SOURCE", "-O0", "-include"]).arg(fakes.join("fake.h"));
+    if cfg!(target_os = "macos") {
+        cmd.arg("-I").arg(fakes.join("macos")); // stand-ins for the Linux headers
+    }
+    for f in ["main.c", "board.c", "can.c", "user.c", "pi.c"] {
+        cmd.arg(d.join("src").join(f));
+    }
+    run(cmd.arg(fakes.join("fake.c")).arg("-o").arg(d.join("pi")).arg("-lm"));
+    let out = run(&mut Command::new(d.join("pi")));
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        &lines[..4],
+        [
+            "safe: led 1 duty 100000",
+            "1: led 0 duty 0 can 80001000 2 00 00",
+            "2: led 0 duty 750000 can 80001000 2 00 00",
+            "3: led 1 duty 750000 can 80001000 2 00 01",
+        ],
+        "{out}"
+    );
+    assert!(lines[4].starts_with("pi: 3 steps"), "{out}");
+    assert_eq!(lines[5], "end: led 1 duty 100000 period 1000000 polarity normal enable 1");
+    let safe = run(Command::new(d.join("pi")).arg("--safe"));
+    assert_eq!(safe, "end: led 1 duty 100000 period 1000000 polarity normal enable 1\n");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// With the real Linux headers and CMake, as on the Pi.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_pi_project_builds_on_linux() {
+    if Command::new("cmake").arg("--version").output().is_err() {
+        assert!(std::env::var_os("NUMERA_REQUIRE_ARM").is_none(), "cmake is missing");
+        return;
+    }
+    let only_send = r#"{"name":"pi","dt":0.01,"t_end":1,"target":{"board":"raspberry_pi_4"},"blocks":[
+        {"id":"c","type":"constant","value":1},
+        {"id":"a","type":"can_transmit","message":1,"signals":[{"name":"x","start":0,"length":8}]}],"connections":[["c","a"]]}"#;
+    for (tag, m) in [("pi_all", PI), ("pi_send", only_send)] {
+        let d = temp(tag);
+        generate(&parse_model(m).unwrap()).unwrap().write_to(&d).unwrap();
+        run(Command::new("cmake").arg("-S").arg(&d).arg("-B").arg(d.join("build")).arg("-DCMAKE_C_FLAGS=-Werror"));
+        run(Command::new("cmake").arg("--build").arg(d.join("build")));
+        let out = Command::new(d.join("build/pi")).arg("--nonsense").output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}

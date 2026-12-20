@@ -1,0 +1,1193 @@
+//! STM32F4 boards: pin and timer planning, and a project with its own register-level drivers,
+//! so that it needs nothing but the compiler.
+
+use super::{check_can, io_code, message_bytes, Access, Io, IoCode, USER_C, USER_H};
+use crate::codegen::c_num;
+use crate::model::{BlockKind, Model, Precision, Pull, Target};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+pub struct Board {
+    /// Name in the model file.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub chip: &'static str,
+    /// Pins per port letter, as a bit mask (reserved pins are left out).
+    ports: &'static [(char, u16)],
+    /// Pins with something on the board.
+    pub labels: &'static [(&'static str, &'static str)],
+    flash_kb: u32,
+    ram_kb: u32,
+    /// The 8 MHz clock comes from outside (not a crystal).
+    hse_bypass: bool,
+    /// Supply of the analog part, in volts.
+    vdda: f64,
+    /// CAN1 pins, `RX/TX`; the first is the default.
+    pub can_pins: &'static [&'static str],
+}
+
+// PA13 and PA14 (debugger) and PC14/PC15/PH0/PH1 (clocks) are not offered.
+pub const BOARDS: &[Board] = &[
+    Board {
+        id: "nucleo_f446re",
+        name: "Nucleo-F446RE",
+        chip: "STM32F446RE",
+        ports: &[('A', 0x9FFF), ('B', 0xF7FF), ('C', 0x3FFF), ('D', 0x0004)],
+        labels: &[
+            ("PA5", "green LED"),
+            ("PC13", "blue button, low when pressed"),
+            ("PA2", "ST-LINK serial"),
+            ("PA3", "ST-LINK serial"),
+        ],
+        flash_kb: 512,
+        ram_kb: 128,
+        hse_bypass: true,
+        vdda: 3.3,
+        can_pins: &["PB8/PB9", "PA11/PA12"],
+    },
+    Board {
+        id: "stm32f4discovery",
+        name: "STM32F4DISCOVERY",
+        chip: "STM32F407VG",
+        ports: &[('A', 0x9FFF), ('B', 0xFFFF), ('C', 0x3FFF), ('D', 0xFFFF), ('E', 0xFFFF)],
+        labels: &[
+            ("PD12", "green LED"),
+            ("PD13", "orange LED"),
+            ("PD14", "red LED"),
+            ("PD15", "blue LED"),
+            ("PA0", "blue button, high when pressed"),
+        ],
+        flash_kb: 1024,
+        ram_kb: 128,
+        hse_bypass: false,
+        vdda: 3.0,
+        can_pins: &["PB8/PB9", "PD0/PD1", "PA11/PA12"],
+    },
+];
+
+pub fn board(id: &str) -> Option<&'static Board> {
+    BOARDS.iter().find(|b| b.id == id)
+}
+
+/// Timer channels on pins: (pin, timer, channel, alternate function).
+#[rustfmt::skip]
+const PWM_PINS: &[(&str, u8, u8, u8)] = &[
+    ("PA8", 1, 1, 1), ("PA9", 1, 2, 1), ("PA10", 1, 3, 1), ("PA11", 1, 4, 1),
+    ("PE9", 1, 1, 1), ("PE11", 1, 2, 1), ("PE13", 1, 3, 1), ("PE14", 1, 4, 1),
+    ("PA0", 2, 1, 1), ("PA1", 2, 2, 1), ("PA2", 2, 3, 1), ("PA3", 2, 4, 1),
+    ("PA5", 2, 1, 1), ("PA15", 2, 1, 1), ("PB3", 2, 2, 1), ("PB10", 2, 3, 1), ("PB11", 2, 4, 1),
+    ("PA6", 3, 1, 2), ("PA7", 3, 2, 2), ("PB0", 3, 3, 2), ("PB1", 3, 4, 2), ("PB4", 3, 1, 2), ("PB5", 3, 2, 2),
+    ("PC6", 3, 1, 2), ("PC7", 3, 2, 2), ("PC8", 3, 3, 2), ("PC9", 3, 4, 2),
+    ("PB6", 4, 1, 2), ("PB7", 4, 2, 2), ("PB8", 4, 3, 2), ("PB9", 4, 4, 2),
+    ("PD12", 4, 1, 2), ("PD13", 4, 2, 2), ("PD14", 4, 3, 2), ("PD15", 4, 4, 2),
+    ("PA0", 5, 1, 2), ("PA1", 5, 2, 2), ("PA2", 5, 3, 2), ("PA3", 5, 4, 2),
+    ("PC6", 8, 1, 3), ("PC7", 8, 2, 3), ("PC8", 8, 3, 3), ("PC9", 8, 4, 3),
+    ("PA2", 9, 1, 3), ("PA3", 9, 2, 3), ("PE5", 9, 1, 3), ("PE6", 9, 2, 3),
+    ("PB14", 12, 1, 9), ("PB15", 12, 2, 9),
+];
+
+/// ADC1 channel of a pin.
+fn adc_channel(pin: (char, u8)) -> Option<u8> {
+    match pin {
+        ('A', n @ 0..=7) => Some(n),
+        ('B', n @ 0..=1) => Some(8 + n),
+        ('C', n @ 0..=5) => Some(10 + n),
+        _ => None,
+    }
+}
+
+const TIMER_CLOCK: f64 = 84e6; // APB1 timers; the APB2 timers run at twice this
+const CAN_CLOCK: u32 = 42_000_000;
+
+impl Board {
+    fn pin(&self, text: &str) -> Result<(char, u8), String> {
+        let mut ch = text.chars();
+        let pin = match (ch.next(), ch.next(), ch.as_str().parse::<u8>()) {
+            (Some('P'), Some(port), Ok(n)) if n < 16 && format!("P{port}{n}") == text => Some((port, n)),
+            _ => None,
+        };
+        let Some((port, n)) = pin else { return Err(format!("`{text}` is not a pin name such as PA5")) };
+        if self.ports.iter().any(|(p, mask)| *p == port && mask >> n & 1 == 1) {
+            Ok((port, n))
+        } else {
+            Err(format!("pin {text} is not available on the {}", self.name))
+        }
+    }
+
+    /// Every pin with what it can do (`digital`, `analog`, `pwm`) and its label.
+    pub fn pins(&self) -> Vec<(String, Vec<&'static str>, &'static str)> {
+        let mut out = Vec::new();
+        for (port, mask) in self.ports {
+            for n in (0..16).filter(|n| mask >> n & 1 == 1) {
+                let name = format!("P{port}{n}");
+                let mut can = vec!["digital"];
+                if adc_channel((*port, n)).is_some() {
+                    can.push("analog");
+                }
+                if PWM_PINS.iter().any(|p| p.0 == name) {
+                    can.push("pwm");
+                }
+                let label = self.labels.iter().find(|l| l.0 == name).map_or("", |l| l.1);
+                out.push((name, can, label));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pwm {
+    timer: u8,
+    channel: u8,
+    af: u8,
+    prescaler: u32,
+    period: u32,
+}
+
+/// What every hardware block uses, checked for clashes.
+pub struct Plan<'a> {
+    board: &'static Board,
+    target: &'a Target,
+    ios: &'a [Io],
+    pins: HashMap<&'a str, (char, u8)>,
+    pwm: HashMap<&'a str, Pwm>,
+    can: Option<CanPlan>,
+    /// Prescaler and period of the timer that starts each step.
+    tick: (u32, u32),
+}
+
+struct CanPlan {
+    rx: (char, u8),
+    tx: (char, u8),
+    /// The bit timing register.
+    btr: u32,
+}
+
+impl<'a> Plan<'a> {
+    pub fn new(model: &'a Model, board: &'static Board, ios: &'a [Io]) -> Result<Plan<'a>, String> {
+        let target = model.target.as_ref().ok_or("the model has no target board")?;
+        let mut errors: Vec<String> = Vec::new();
+        let mut used: HashMap<(char, u8), String> = HashMap::new();
+        let mut pins = HashMap::new();
+        let mut wanted: Vec<(&str, &str, f64)> = Vec::new();
+        let mut claim = |pin: &str, who: &str, errors: &mut Vec<String>| -> Option<(char, u8)> {
+            match board.pin(pin) {
+                Err(e) => {
+                    errors.push(format!("{who}: {e}"));
+                    None
+                }
+                Ok(p) => {
+                    if let Some(other) = used.insert(p, who.to_string()) {
+                        errors.push(format!("pin {pin} is used by both {other} and {who}"));
+                    }
+                    Some(p)
+                }
+            }
+        };
+        let (has_can, n_receive) = check_can(model, ios, &mut errors);
+        for io in ios {
+            let id = io.id.as_str();
+            match &io.kind {
+                BlockKind::DigitalIn { pin, .. } => {
+                    pins.extend(claim(pin, id, &mut errors).map(|p| (id, p)));
+                }
+                BlockKind::DigitalOut { pin, .. } => {
+                    pins.extend(claim(pin, id, &mut errors).map(|p| (id, p)));
+                }
+                BlockKind::AnalogIn { pin, scale, offset, .. } => {
+                    if let Some(p) = claim(pin, id, &mut errors) {
+                        if adc_channel(p).is_none() {
+                            errors.push(format!("{id}: pin {pin} cannot measure a voltage (use PA0–PA7, PB0, PB1 or PC0–PC5)"));
+                        }
+                        pins.insert(id, p);
+                    }
+                    if !(scale.is_finite() && offset.is_finite()) {
+                        errors.push(format!("{id}: scale and offset must be numbers"));
+                    }
+                }
+                BlockKind::PwmOut { pin, frequency, .. } => {
+                    if let Some(p) = claim(pin, id, &mut errors) {
+                        pins.insert(id, p);
+                        if !PWM_PINS.iter().any(|t| t.0 == pin) {
+                            errors.push(format!("{id}: pin {pin} has no timer output for PWM"));
+                        } else if !(*frequency >= 1.0 && *frequency <= 1e6) {
+                            errors.push(format!("{id}: the PWM frequency must be 1 Hz to 1 MHz"));
+                        } else {
+                            wanted.push((id, pin, *frequency));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if n_receive > 28 {
+            errors.push(format!("{n_receive} CAN messages to receive; the chip filters at most 28"));
+        }
+        let mut can = None;
+        if has_can {
+            let pair = target.can_pins.as_deref().unwrap_or(board.can_pins[0]);
+            match (board.can_pins.contains(&pair), pair.split_once('/')) {
+                (true, Some((rx, tx))) => {
+                    let (rx, tx) = (claim(rx, "CAN", &mut errors), claim(tx, "CAN", &mut errors));
+                    match (bit_timing(target.can_bitrate), rx, tx) {
+                        (Some(btr), Some(rx), Some(tx)) => can = Some(CanPlan { rx, tx, btr }),
+                        (None, ..) => errors.push(format!("a CAN bit rate of {} bit/s is not possible; try 125000, 250000, 500000 or 1000000", target.can_bitrate)),
+                        _ => {}
+                    }
+                }
+                _ => errors.push(format!("CAN pins {pair} are not possible on the {}; use {}", board.name, board.can_pins.join(" or "))),
+            }
+        }
+        let mut pwm = HashMap::new();
+        if !assign_timers(&wanted, &mut pwm) {
+            errors.push(
+                "the PWM outputs do not fit on the timers: outputs of one timer share its frequency, and a timer channel drives one pin. Choose other pins or equal frequencies"
+                    .into(),
+            );
+        }
+        let tick = match tick_timer(model.dt) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(e);
+                (1, 1)
+            }
+        };
+        if errors.is_empty() { Ok(Plan { board, target, ios, pins, pwm, can, tick }) } else { Err(errors.join("\n")) }
+    }
+}
+
+/// Prescaler and period for a step every `dt`, exact where the clock allows it.
+fn tick_timer(dt: f64) -> Result<(u32, u32), String> {
+    if !(1e-5..=1.0).contains(&dt) {
+        return Err(format!("dt = {dt} s: the sample time on the board must be 10 µs to 1 s"));
+    }
+    let total = (dt * TIMER_CLOCK).round() as u32;
+    let first = total.div_ceil(65536).max(1);
+    let exact = (first..=65536.min(total)).find(|p| total.is_multiple_of(*p) && total / p >= 2);
+    let p = exact.unwrap_or(first);
+    Ok((p, ((dt * TIMER_CLOCK) / p as f64).round() as u32))
+}
+
+/// Give every PWM output a timer channel (backtracking over the pins' options).
+fn assign_timers<'a>(wanted: &[(&'a str, &'a str, f64)], done: &mut HashMap<&'a str, Pwm>) -> bool {
+    let Some(((id, pin, freq), rest)) = wanted.split_first() else { return true };
+    for &(_, timer, channel, af) in PWM_PINS.iter().filter(|t| t.0 == *pin) {
+        let clock = if matches!(timer, 1 | 8 | 9) { 2.0 * TIMER_CLOCK } else { TIMER_CLOCK };
+        let prescaler = (clock / freq / 65535.0).ceil().max(1.0);
+        let period = (clock / prescaler / freq).round();
+        let p = Pwm { timer, channel, af, prescaler: prescaler as u32, period: period as u32 };
+        let fits = done.values().all(|o| o.timer != timer || (o.channel != channel && (o.prescaler, o.period) == (p.prescaler, p.period)));
+        if fits {
+            done.insert(id, p);
+            if assign_timers(rest, done) {
+                return true;
+            }
+            done.remove(id);
+        }
+    }
+    false
+}
+
+/// bxCAN bit timing register for an exact bit rate, sampling as near to 87.5 % as possible.
+fn bit_timing(bitrate: u32) -> Option<u32> {
+    if bitrate == 0 || bitrate > 1_000_000 || !CAN_CLOCK.is_multiple_of(bitrate) {
+        return None;
+    }
+    let clocks = CAN_CLOCK / bitrate;
+    let mut best: Option<(f64, u32)> = None;
+    for quanta in 8..=25u32 {
+        if !clocks.is_multiple_of(quanta) || clocks / quanta > 1024 {
+            continue;
+        }
+        for ts2 in 2..=8u32 {
+            let ts1 = quanta - 1 - ts2.min(quanta - 2);
+            if !(1..=16).contains(&ts1) || 1 + ts1 + ts2 != quanta {
+                continue;
+            }
+            let off = ((1 + ts1) as f64 / quanta as f64 - 0.875).abs();
+            if best.is_none_or(|(b, _)| off < b - 1e-9) {
+                let sjw = ts2.min(4);
+                best = Some((off, (sjw - 1) << 24 | (ts2 - 1) << 20 | (ts1 - 1) << 16 | (clocks / quanta - 1)));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+fn port_index(p: char) -> u32 {
+    p as u32 - 'A' as u32
+}
+
+/// Add the board's files to the model's.
+pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, String)>) {
+    let head = format!("/* Generated by Numera from model \"{}\" for the {}. Do not edit by hand. */\n", model.name, plan.board.name);
+    let mut add = |f: &str, body: String| files.push((f.to_string(), body));
+    add("src/main.c", head.clone() + &main_c(model, name, plan));
+    add("src/board.h", head.clone() + BOARD_H);
+    add("src/board.c", head.clone() + &board_c(model, plan));
+    if plan.can.is_some() {
+        add("src/can.h", head.clone() + CAN_H);
+        add("src/can.c", head.clone() + &can_c(plan));
+    }
+    add("src/startup.c", head.clone() + &startup_c(plan));
+    add("src/stm32f4.h", head.clone() + REGISTERS_H);
+    add("src/user.h", head.clone() + &USER_H.replace("@name@", name));
+    add("src/user.c", USER_C.to_string());
+    add("stm32.ld", linker_script(plan.board));
+    add("arm-none-eabi.cmake", TOOLCHAIN_CMAKE.to_string());
+    add("CMakeLists.txt", cmake(name, plan));
+    add("README.md", readme(model, name, plan));
+}
+
+fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
+    let up = name.to_uppercase();
+    let IoCode { tables, reads, writes, n_receive } = io_code(
+        model,
+        name,
+        plan.ios,
+        &Access {
+            read_pin: &|id| {
+                let (p, n) = plan.pins[id];
+                format!("board_read_pin({}u, {n}u)", port_index(p))
+            },
+            write_pin: &|id, on| {
+                let (p, n) = plan.pins[id];
+                format!("board_write_pin({}u, {n}u, {on})", port_index(p))
+            },
+            read_volts: &|id| format!("board_read_volts({}u)", adc_channel(plan.pins[id]).unwrap_or(0)),
+            write_duty: &|id, duty| {
+                let p = plan.pwm[id];
+                format!("board_write_duty(TIM{}, {}u, {}u, {duty})", p.timer, p.channel, p.period)
+            },
+        },
+    );
+    let mut s = String::new();
+    let _ = writeln!(s, "#include \"{name}.h\"\n#include \"board.h\"\n#include \"user.h\"");
+    if plan.can.is_some() {
+        let _ = writeln!(s, "#include \"can.h\"\n#include <math.h>");
+        s.push_str(&tables);
+    }
+    let data = if n_receive > 0 { "    uint8_t data[8];\n" } else { "" };
+    let _ = writeln!(s, "\nvolatile uint32_t steps;     /* steps done */\nvolatile uint32_t overruns;  /* steps that took longer than {up}_DT */\n");
+    let _ = writeln!(s, "static void read_inputs(void)\n{{\n{data}{reads}}}\n");
+    let _ = writeln!(s, "static void write_outputs(void)\n{{\n{writes}}}\n");
+    let _ = write!(
+        s,
+        "/* One step of the model, every {up}_DT = {dt} s. */
+void TIM6_DAC_IRQHandler(void)
+{{
+    board_step_begin();
+    read_inputs();
+    user_before_step();
+    {name}_step();
+    user_after_step();
+    write_outputs();
+    ++steps;
+    if (board_step_late()) ++overruns;
+}}
+
+int main(void)
+{{
+    uint32_t seen = 0;
+    board_init();  /* the outputs have their safe values from here */
+    {name}_init();
+    user_init();
+    board_start();
+    for (;;) {{
+        /* no more steps, no more watchdog: the board restarts */
+        if (steps != seen) {{
+            seen = steps;
+            board_watchdog();
+        }}
+        user_idle();
+        board_sleep();
+    }}
+}}
+",
+        dt = c_num(model.dt)
+    );
+    s
+}
+
+fn board_c(model: &Model, plan: &Plan) -> String {
+    let b = plan.board;
+    let (mut setup, mut safe) = (String::new(), String::new());
+    let mut ports = 0u32;
+    let mut timers: Vec<Pwm> = Vec::new();
+    let mut has_adc = false;
+    for io in plan.ios {
+        let id = io.id.as_str();
+        let Some(&(p, n)) = plan.pins.get(id) else { continue };
+        let pi = port_index(p);
+        ports |= 1 << pi;
+        match &io.kind {
+            BlockKind::DigitalIn { pull, .. } => {
+                let pull = match pull {
+                    Pull::None => 0,
+                    Pull::Up => 1,
+                    Pull::Down => 2,
+                };
+                let _ = writeln!(setup, "    pin_mode({pi}u, {n}u, 0u, {pull}u, 0u);  /* {id}: input */");
+            }
+            BlockKind::DigitalOut { invert, safe: v, .. } => {
+                let _ = writeln!(safe, "    board_write_pin({pi}u, {n}u, {});  /* {id} */", ((*v != 0.0) != *invert) as u8);
+                let _ = writeln!(setup, "    pin_mode({pi}u, {n}u, 1u, 0u, 0u);  /* {id}: output */");
+            }
+            BlockKind::AnalogIn { .. } => {
+                has_adc = true;
+                let _ = writeln!(setup, "    pin_mode({pi}u, {n}u, 3u, 0u, 0u);  /* {id}: analog */");
+            }
+            BlockKind::PwmOut { frequency, invert, safe: v, .. } => {
+                let t = plan.pwm[id];
+                if !timers.iter().any(|o| o.timer == t.timer) {
+                    timers.push(t);
+                }
+                let _ = writeln!(safe, "    board_write_duty(TIM{}, {}u, {}u, {});  /* {id} */", t.timer, t.channel, t.period, c_num(*v));
+                let _ = writeln!(
+                    setup,
+                    "    pwm_channel(TIM{}, {}u, {}u);  /* {id}: {frequency} Hz */\n    pin_mode({pi}u, {n}u, 2u, 0u, {}u);",
+                    t.timer, t.channel, *invert as u8, t.af
+                );
+            }
+            _ => {}
+        }
+    }
+    let mut can = String::new();
+    if let Some(c) = &plan.can {
+        ports |= 1 << port_index(c.rx.0) | 1 << port_index(c.tx.0);
+        let _ = writeln!(can, "    pin_mode({}u, {}u, 2u, 1u, 9u);  /* CAN RX */", port_index(c.rx.0), c.rx.1);
+        let _ = writeln!(can, "    pin_mode({}u, {}u, 2u, 0u, 9u);  /* CAN TX */\n    can_init();", port_index(c.tx.0), c.tx.1);
+    }
+    let (mut apb1, mut apb2) = (1u32 << 4, 0u32); // TIM6
+    for t in &timers {
+        match t.timer {
+            n @ 2..=5 => apb1 |= 1 << (n - 2),
+            12 => apb1 |= 1 << 6,
+            1 => apb2 |= 1,
+            8 => apb2 |= 1 << 1,
+            9 => apb2 |= 1 << 16,
+            _ => unreachable!("no such PWM timer"),
+        }
+    }
+    if plan.can.is_some() {
+        apb1 |= 1 << 25;
+    }
+    if has_adc {
+        apb2 |= 1 << 8;
+    }
+    let base: String = timers.iter().map(|t| format!("    pwm_timer(TIM{}, {}u, {}u);\n", t.timer, t.prescaler, t.period)).collect();
+    let start: String = timers.iter().map(|t| format!("    pwm_start(TIM{});\n", t.timer)).collect();
+    // the watchdog counts at 125 Hz
+    let dog = ((10.0 * model.dt).max(1.0) * 125.0).round() as u32;
+    let fill = |s: &str| {
+        s.replace("@hse@", if b.hse_bypass { "RCC_HSEBYP | RCC_HSEON" } else { "RCC_HSEON" })
+            .replace("@ports@", &format!("0x{ports:X}u"))
+            .replace("@apb1@", &format!("0x{apb1:X}u"))
+            .replace("@apb2@", &format!("0x{apb2:X}u"))
+            .replace("@dog@", &format!("{dog}u"))
+            .replace("@vdda@", &c_num(b.vdda))
+            .replace("@tick_psc@", &format!("{}u", plan.tick.0))
+            .replace("@tick_arr@", &format!("{}u", plan.tick.1))
+            .replace("@timers@", &base)
+            .replace("@start@", &start)
+            .replace("@setup@", &setup)
+            .replace("@safe@", &safe)
+            .replace("@can@", &can)
+            .replace("@adc@", if has_adc { "    adc_init();\n" } else { "" })
+    };
+    let mut s = String::from("#include \"board.h\"\n");
+    if plan.can.is_some() {
+        s.push_str("#include \"can.h\"\n");
+    }
+    s.push_str(BOARD_C_COMMON);
+    if has_adc {
+        s.push_str(BOARD_C_ADC);
+    }
+    if !timers.is_empty() {
+        s.push_str(BOARD_C_PWM);
+    }
+    s.push_str(BOARD_C_INIT);
+    fill(&s)
+}
+
+fn can_c(plan: &Plan) -> String {
+    let (mut rx, mut tx) = (Vec::new(), Vec::new());
+    for io in plan.ios {
+        match &io.kind {
+            BlockKind::CanReceive { message, extended, signals, .. } => rx.push((&io.id, *message, *extended, message_bytes(signals))),
+            BlockKind::CanTransmit { message, extended, signals, bytes, .. } => {
+                tx.push((&io.id, *message, *extended, bytes.unwrap_or_else(|| message_bytes(signals))))
+            }
+            _ => {}
+        }
+    }
+    let table = |t: &[(&String, u32, bool, u32)]| -> String {
+        if t.is_empty() {
+            return "    { 0u, 0u }\n".into();
+        }
+        t.iter()
+            .map(|(id, m, ext, n)| {
+                // as in the mailbox registers
+                let bits = if *ext { m << 3 | 4 } else { m << 21 };
+                format!("    {{ 0x{bits:08X}u, {n}u }},  /* {id}: 0x{m:X}{} */\n", if *ext { " (extended)" } else { "" })
+            })
+            .collect()
+    };
+    let btr = plan.can.as_ref().map_or(0, |c| c.btr) | if plan.target.can_loopback { 1 << 30 } else { 0 };
+    CAN_C
+        .replace("@nrx@", &format!("{}u", rx.len()))
+        .replace("@ntx@", &format!("{}u", tx.len()))
+        .replace("@rx@", &table(&rx))
+        .replace("@tx@", &table(&tx))
+        .replace("@btr@", &format!("0x{btr:08X}u"))
+        .replace("@rate@", &format!("{} bit/s{}", plan.target.can_bitrate, if plan.target.can_loopback { ", connected to itself" } else { "" }))
+}
+
+fn startup_c(plan: &Plan) -> String {
+    let can = plan.can.is_some();
+    STARTUP_C
+        .replace("@can_decl@", if can { "void CAN1_TX_IRQHandler(void);\nvoid CAN1_RX0_IRQHandler(void);\n" } else { "" })
+        .replace("@can_vec@", if can { "    [16 + 19] = CAN1_TX_IRQHandler,\n    [16 + 20] = CAN1_RX0_IRQHandler,\n" } else { "" })
+}
+
+fn linker_script(b: &Board) -> String {
+    format!(
+        "/* {chip}: {} KB flash, {} KB RAM. */
+ENTRY(Reset_Handler)
+
+MEMORY
+{{
+    FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = {}K
+    RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = {}K
+}}
+
+_estack = ORIGIN(RAM) + LENGTH(RAM);
+_min_stack = 4K;  /* the linker complains if less is left */
+
+{LINKER_SECTIONS}",
+        b.flash_kb,
+        b.ram_kb,
+        b.flash_kb,
+        b.ram_kb,
+        chip = b.chip
+    )
+}
+
+fn cmake(name: &str, plan: &Plan) -> String {
+    let can = if plan.can.is_some() { " src/can.c" } else { "" };
+    let single = if plan.target.precision == Precision::Single {
+        format!(
+            "# signals are 32-bit floats, which this chip computes in hardware
+target_compile_definitions({name}.elf PRIVATE REAL_T=float)
+set_source_files_properties(src/{name}.c PROPERTIES COMPILE_OPTIONS \"-fsingle-precision-constant;-include;tgmath.h\")
+"
+        )
+    } else {
+        String::new()
+    };
+    CMAKE.replace("@name@", name).replace("@can@", can).replace("@single@", &single)
+}
+
+fn readme(model: &Model, name: &str, plan: &Plan) -> String {
+    let mut s = format!(
+        "# {} on the {}\n\nGenerated by Numera. The program runs the model every {} s.\n\n| Block | Pin | Function |\n|---|---|---|\n",
+        model.name, plan.board.name, model.dt
+    );
+    for io in plan.ios {
+        let (pin, what) = match &io.kind {
+            BlockKind::DigitalIn { pin, .. } => (pin.as_str(), "digital input".to_string()),
+            BlockKind::DigitalOut { pin, .. } => (pin.as_str(), "digital output".into()),
+            BlockKind::AnalogIn { pin, .. } => (pin.as_str(), format!("analog input, 0 to {} V", plan.board.vdda)),
+            BlockKind::PwmOut { pin, frequency, .. } => (pin.as_str(), format!("PWM, {frequency} Hz (TIM{})", plan.pwm[io.id.as_str()].timer)),
+            BlockKind::CanReceive { message, .. } => ("CAN", format!("receives message 0x{message:X}")),
+            BlockKind::CanTransmit { message, .. } => ("CAN", format!("sends message 0x{message:X}")),
+            _ => continue,
+        };
+        let _ = writeln!(s, "| {} | {pin} | {what} |", io.id);
+    }
+    if let Some(c) = &plan.can {
+        let _ = writeln!(
+            s,
+            "\nCAN runs at {} bit/s with RX on P{}{} and TX on P{}{}. The chip needs a CAN transceiver (for example\nan SN65HVD230 module) between these pins and the bus, and the bus a 120 Ω resistor at both ends.",
+            plan.target.can_bitrate, c.rx.0, c.rx.1, c.tx.0, c.tx.1
+        );
+    }
+    s + &README.replace("@name@", name)
+}
+
+const BOARD_H: &str = r#"#ifndef BOARD_H
+#define BOARD_H
+
+#include "stm32f4.h"
+
+void board_init(void);
+void board_start(void);
+void board_safe_outputs(void);
+
+/* For the step: acknowledge the timer; has the next step come due already? */
+void board_step_begin(void);
+int board_step_late(void);
+
+void board_watchdog(void);
+void board_sleep(void);
+
+/* port 0 = A, 1 = B, ... */
+int board_read_pin(uint32_t port, uint32_t pin);
+void board_write_pin(uint32_t port, uint32_t pin, int high);
+double board_read_volts(uint32_t channel);
+void board_write_duty(uint32_t timer, uint32_t channel, uint32_t period, double duty);
+
+extern volatile uint32_t steps;     /* steps done */
+extern volatile uint32_t overruns;  /* steps that took longer than the sample time */
+
+#endif
+"#;
+
+const REGISTERS_H: &str = r#"/* The registers of the STM32F405/407/446 that this program uses (reference manuals RM0090
+ * and RM0390). */
+#ifndef STM32F4_H
+#define STM32F4_H
+
+#include <stdint.h>
+
+#ifndef REG
+#define REG(address) (*(volatile uint32_t *)(address))
+#endif
+
+#define GPIO(port)      (0x40020000u + 0x400u * (port))
+#define GPIO_MODER(g)   REG((g) + 0x00u)
+#define GPIO_OSPEEDR(g) REG((g) + 0x08u)
+#define GPIO_PUPDR(g)   REG((g) + 0x0Cu)
+#define GPIO_IDR(g)     REG((g) + 0x10u)
+#define GPIO_BSRR(g)    REG((g) + 0x18u)
+#define GPIO_AFR(g, n)  REG((g) + 0x20u + 4u * (n))
+
+#define RCC_CR          REG(0x40023800u)
+#define RCC_PLLCFGR     REG(0x40023804u)
+#define RCC_CFGR        REG(0x40023808u)
+#define RCC_AHB1ENR     REG(0x40023830u)
+#define RCC_APB1ENR     REG(0x40023840u)
+#define RCC_APB2ENR     REG(0x40023844u)
+#define RCC_HSEON       (1u << 16)
+#define RCC_HSERDY      (1u << 17)
+#define RCC_HSEBYP      (1u << 18)
+#define RCC_PLLON       (1u << 24)
+#define RCC_PLLRDY      (1u << 25)
+
+#define FLASH_ACR       REG(0x40023C00u)
+
+#define TIM1            0x40010000u
+#define TIM2            0x40000000u
+#define TIM3            0x40000400u
+#define TIM4            0x40000800u
+#define TIM5            0x40000C00u
+#define TIM6            0x40001000u
+#define TIM8            0x40010400u
+#define TIM9            0x40014000u
+#define TIM12           0x40001800u
+#define TIM_CR1(t)      REG((t) + 0x00u)
+#define TIM_DIER(t)     REG((t) + 0x0Cu)
+#define TIM_SR(t)       REG((t) + 0x10u)
+#define TIM_EGR(t)      REG((t) + 0x14u)
+#define TIM_CCMR(t, n)  REG((t) + 0x18u + 4u * (n))
+#define TIM_CCER(t)     REG((t) + 0x20u)
+#define TIM_PSC(t)      REG((t) + 0x28u)
+#define TIM_ARR(t)      REG((t) + 0x2Cu)
+#define TIM_CCR(t, ch)  REG((t) + 0x30u + 4u * (ch))
+#define TIM_BDTR(t)     REG((t) + 0x44u)
+
+#define ADC1_SR         REG(0x40012000u)
+#define ADC1_CR2        REG(0x40012008u)
+#define ADC1_SMPR1      REG(0x4001200Cu)
+#define ADC1_SMPR2      REG(0x40012010u)
+#define ADC1_SQR1       REG(0x4001202Cu)
+#define ADC1_SQR3       REG(0x40012034u)
+#define ADC1_DR         REG(0x4001204Cu)
+#define ADC_CCR         REG(0x40012304u)
+
+#define CAN_MCR         REG(0x40006400u)
+#define CAN_MSR         REG(0x40006404u)
+#define CAN_TSR         REG(0x40006408u)
+#define CAN_RF0R        REG(0x4000640Cu)
+#define CAN_IER         REG(0x40006414u)
+#define CAN_BTR         REG(0x4000641Cu)
+#define CAN_TIR(m)      REG(0x40006580u + 0x10u * (m))
+#define CAN_TDTR(m)     REG(0x40006584u + 0x10u * (m))
+#define CAN_TDLR(m)     REG(0x40006588u + 0x10u * (m))
+#define CAN_TDHR(m)     REG(0x4000658Cu + 0x10u * (m))
+#define CAN_RIR         REG(0x400065B0u)
+#define CAN_RDTR        REG(0x400065B4u)
+#define CAN_RDLR        REG(0x400065B8u)
+#define CAN_RDHR        REG(0x400065BCu)
+#define CAN_FMR         REG(0x40006600u)
+#define CAN_FM1R        REG(0x40006604u)
+#define CAN_FS1R        REG(0x4000660Cu)
+#define CAN_FFA1R       REG(0x40006614u)
+#define CAN_FA1R        REG(0x4000661Cu)
+#define CAN_FR(bank, n) REG(0x40006640u + 8u * (bank) + 4u * (n))
+
+#define IWDG_KR         REG(0x40003000u)
+#define IWDG_PR         REG(0x40003004u)
+#define IWDG_RLR        REG(0x40003008u)
+#define IWDG_SR         REG(0x4000300Cu)
+#define DBG_APB1_FZ     REG(0xE0042008u)
+
+#define NVIC_ISER(n)    REG(0xE000E100u + 4u * (n))
+#define NVIC_IPR(n)     REG(0xE000E400u + 4u * (n))
+#define SCB_CPACR       REG(0xE000ED88u)
+
+#ifdef __arm__
+#define WAIT_FOR_INTERRUPT() __asm__ volatile("wfi")
+#define BARRIER()            __asm__ volatile("dsb\n\tisb" : : : "memory")
+static inline uint32_t irq_lock(void)
+{
+    uint32_t state;
+    __asm__ volatile("mrs %0, primask\n\tcpsid i" : "=r"(state) : : "memory");
+    return state;
+}
+static inline void irq_unlock(uint32_t state)
+{
+    __asm__ volatile("msr primask, %0" : : "r"(state) : "memory");
+}
+#else  /* tests on a computer */
+#define WAIT_FOR_INTERRUPT() ((void)0)
+#define BARRIER()            ((void)0)
+static inline uint32_t irq_lock(void) { return 0u; }
+static inline void irq_unlock(uint32_t state) { (void)state; }
+#endif
+
+/* Priorities 0 (most urgent) to 15. */
+static inline void irq_enable(uint32_t irq, uint32_t priority)
+{
+    const uint32_t shift = 8u * (irq & 3u) + 4u;
+    NVIC_IPR(irq >> 2) = (NVIC_IPR(irq >> 2) & ~(0xFu << shift)) | (priority << shift);
+    NVIC_ISER(irq >> 5) = 1u << (irq & 31u);
+}
+
+#endif
+"#;
+
+const BOARD_C_COMMON: &str = r#"
+#define TIMEOUT 1000000u
+
+/* mode: 0 input, 1 output, 2 alternate function af, 3 analog; pull: 0 none, 1 up, 2 down. */
+static void pin_mode(uint32_t port, uint32_t pin, uint32_t mode, uint32_t pull, uint32_t af)
+{
+    const uint32_t g = GPIO(port), s = 2u * pin, a = 4u * (pin & 7u);
+    GPIO_AFR(g, pin >> 3) = (GPIO_AFR(g, pin >> 3) & ~(0xFu << a)) | (af << a);
+    GPIO_PUPDR(g) = (GPIO_PUPDR(g) & ~(3u << s)) | (pull << s);
+    GPIO_OSPEEDR(g) = (GPIO_OSPEEDR(g) & ~(3u << s)) | (1u << s);
+    GPIO_MODER(g) = (GPIO_MODER(g) & ~(3u << s)) | (mode << s);
+}
+
+int board_read_pin(uint32_t port, uint32_t pin)
+{
+    return (int)((GPIO_IDR(GPIO(port)) >> pin) & 1u);
+}
+
+void board_write_pin(uint32_t port, uint32_t pin, int high)
+{
+    GPIO_BSRR(GPIO(port)) = high ? 1u << pin : 1u << (pin + 16u);
+}
+
+/* 168 MHz from the 8 MHz clock on the board, or from the chip's own oscillator if that one
+ * does not start. If the PLL fails, the watchdog restarts the board. */
+static void clock_init(void)
+{
+    uint32_t n, source = 1u << 22, m = 4u;
+    RCC_CR |= @hse@;
+    for (n = 0; n < TIMEOUT && !(RCC_CR & RCC_HSERDY); ++n) { }
+    if (!(RCC_CR & RCC_HSERDY)) {
+        source = 0u;
+        m = 8u;
+    }
+    /* 2 MHz * 168 / 2 */
+    RCC_PLLCFGR = (2u << 28) | (7u << 24) | source | (168u << 6) | m;
+    RCC_CR |= RCC_PLLON;
+    while (!(RCC_CR & RCC_PLLRDY)) { }
+    FLASH_ACR = 0x705u;  /* caches, prefetch, 5 wait states */
+    while ((FLASH_ACR & 0xFu) != 5u) { }
+    RCC_CFGR = (4u << 13) | (5u << 10);  /* APB2 84 MHz, APB1 42 MHz */
+    RCC_CFGR |= 2u;
+    while ((RCC_CFGR & 0xCu) != 8u) { }
+}
+
+void board_watchdog(void)
+{
+    IWDG_KR = 0xAAAAu;
+}
+
+static void watchdog_init(void)
+{
+    uint32_t n;
+    DBG_APB1_FZ |= (1u << 12) | (1u << 4);  /* stop with the debugger */
+    IWDG_KR = 0xCCCCu;
+    IWDG_KR = 0x5555u;
+    IWDG_PR = 6u;  /* 32 kHz / 256 */
+    IWDG_RLR = @dog@;
+    for (n = 0; n < TIMEOUT && IWDG_SR; ++n) { }
+    board_watchdog();
+}
+
+void board_step_begin(void)
+{
+    TIM_SR(TIM6) = 0u;
+}
+
+int board_step_late(void)
+{
+    return (int)(TIM_SR(TIM6) & 1u);
+}
+
+void board_sleep(void)
+{
+    WAIT_FOR_INTERRUPT();
+}
+"#;
+
+const BOARD_C_ADC: &str = r#"
+static void adc_init(void)
+{
+    volatile uint32_t n;
+    ADC_CCR = 1u << 16;          /* 21 MHz */
+    ADC1_SMPR1 = 0x04924924u;    /* 84 cycles for every channel: 4.6 us per measurement */
+    ADC1_SMPR2 = 0x24924924u;
+    ADC1_SQR1 = 0u;
+    ADC1_CR2 = 1u;
+    for (n = 0; n < 1000u; ++n) { }  /* the converter needs 3 us to start */
+}
+
+double board_read_volts(uint32_t channel)
+{
+    uint32_t n;
+    ADC1_SQR3 = channel;
+    ADC1_SR = 0u;
+    ADC1_CR2 = 1u | (1u << 30);
+    for (n = 0; n < 10000u && !(ADC1_SR & 2u); ++n) { }
+    return (double)(ADC1_DR & 0xFFFu) * (@vdda@ / 4095.0);
+}
+"#;
+
+const BOARD_C_PWM: &str = r#"
+static void pwm_timer(uint32_t t, uint32_t prescaler, uint32_t period)
+{
+    TIM_PSC(t) = prescaler - 1u;
+    TIM_ARR(t) = period - 1u;
+}
+
+static void pwm_channel(uint32_t t, uint32_t channel, uint32_t inverted)
+{
+    const uint32_t c = channel - 1u, s = 8u * (c & 1u);
+    TIM_CCMR(t, c >> 1) |= 0x68u << s;  /* PWM mode 1; a new duty cycle starts with a period */
+    TIM_CCER(t) |= (1u | (inverted << 1)) << (4u * c);
+}
+
+static void pwm_start(uint32_t t)
+{
+    TIM_EGR(t) = 1u;
+    if (t == TIM1 || t == TIM8) TIM_BDTR(t) = 1u << 15;
+    TIM_CR1(t) = 0x81u;
+}
+
+void board_write_duty(uint32_t timer, uint32_t channel, uint32_t period, double duty)
+{
+    if (!(duty > 0.0)) duty = 0.0;  /* also when it is not a number */
+    if (duty > 1.0) duty = 1.0;
+    TIM_CCR(timer, channel) = (uint32_t)(duty * (double)period + 0.5);
+}
+"#;
+
+const BOARD_C_INIT: &str = r#"
+void board_safe_outputs(void)
+{
+@safe@}
+
+void board_init(void)
+{
+    watchdog_init();
+    clock_init();
+    RCC_AHB1ENR |= @ports@;
+    RCC_APB1ENR |= @apb1@;
+    RCC_APB2ENR |= @apb2@;
+    (void)RCC_APB2ENR;  /* the clocks need a moment */
+    BARRIER();
+@timers@    board_safe_outputs();
+@setup@@start@@adc@@can@}
+
+/* Starts the steps; everything else is ready. */
+void board_start(void)
+{
+    TIM_PSC(TIM6) = @tick_psc@ - 1u;
+    TIM_ARR(TIM6) = @tick_arr@ - 1u;
+    TIM_EGR(TIM6) = 1u;
+    TIM_SR(TIM6) = 0u;
+    TIM_DIER(TIM6) = 1u;
+    irq_enable(54u, 8u);
+    board_watchdog();
+    TIM_CR1(TIM6) = 1u;
+}
+"#;
+
+const CAN_H: &str = r#"#ifndef CAN_H
+#define CAN_H
+
+#include <stdint.h>
+
+void can_init(void);
+/* Copies the data of receive message k and returns 1 if it arrived since the last call. */
+int can_receive(uint32_t k, uint8_t *data);
+/* Sends transmit message k; data still waiting from before is replaced. */
+void can_send(uint32_t k, const uint8_t *data);
+
+extern volatile uint32_t can_lost;  /* received messages dropped because the chip's queue was full */
+
+#endif
+"#;
+
+const CAN_C: &str = r#"#include "can.h"
+#include "stm32f4.h"
+
+#define NRX @nrx@
+#define NTX @ntx@
+
+/* Identifier as in the mailbox registers, and the number of data bytes. */
+typedef struct {
+    uint32_t id, bytes;
+} message_t;
+
+typedef struct {
+    uint32_t low, high;  /* the 8 data bytes */
+    uint32_t waiting;
+} buffer_t;
+
+static const message_t RX[] = {
+@rx@};
+static const message_t TX[] = {
+@tx@};
+static volatile buffer_t received[NRX + 1u], sending[NTX + 1u];
+volatile uint32_t can_lost;
+
+/* Bit timing: @rate@. */
+void can_init(void)
+{
+    uint32_t n, bank;
+    CAN_MCR = 1u;  /* leave sleep, configure */
+    for (n = 0; n < 1000000u && !(CAN_MSR & 1u); ++n) { }
+    CAN_BTR = @btr@;
+    CAN_MCR = 1u | (1u << 6);  /* come back by itself after bus-off */
+    /* each filter bank passes two identifiers; the last one twice if their number is odd */
+    CAN_FMR = (CAN_FMR & ~(0x3Fu << 8)) | (14u << 8) | 1u;
+    CAN_FA1R = 0u;
+    for (bank = 0; bank != (NRX + 1u) / 2u; ++bank) {
+        const uint32_t k = 2u * bank;
+        CAN_FR(bank, 0u) = RX[k].id;
+        CAN_FR(bank, 1u) = k + 1u != NRX ? RX[k + 1u].id : RX[k].id;
+        CAN_FM1R |= 1u << bank;
+        CAN_FS1R |= 1u << bank;
+        CAN_FFA1R &= ~(1u << bank);
+        CAN_FA1R |= 1u << bank;
+    }
+    CAN_FMR &= ~1u;
+    CAN_IER = 3u;  /* a mailbox became empty; a message arrived */
+    irq_enable(19u, 4u);
+    irq_enable(20u, 4u);
+    CAN_MCR &= ~1u;  /* joins the bus once it is quiet; no need to wait for that */
+}
+
+void CAN1_RX0_IRQHandler(void)
+{
+    if (CAN_RF0R & (1u << 4)) {
+        ++can_lost;
+        CAN_RF0R = 1u << 4;
+    }
+    if (CAN_RF0R & 3u) {
+        const uint32_t id = CAN_RIR & ~1u, bytes = CAN_RDTR & 0xFu;
+        uint32_t k;
+        for (k = 0; k != NRX; ++k) {
+            if (RX[k].id == id && bytes >= RX[k].bytes) {
+                received[k].low = CAN_RDLR;
+                received[k].high = CAN_RDHR;
+                received[k].waiting = 1u;
+            }
+        }
+        CAN_RF0R = 1u << 5;
+    }
+}
+
+int can_receive(uint32_t k, uint8_t *data)
+{
+    const uint32_t lock = irq_lock();
+    const uint32_t waiting = received[k].waiting, low = received[k].low, high = received[k].high;
+    uint32_t i;
+    received[k].waiting = 0u;
+    irq_unlock(lock);
+    for (i = 0; i < 4u; ++i) {
+        data[i] = (uint8_t)(low >> (8u * i));
+        data[i + 4u] = (uint8_t)(high >> (8u * i));
+    }
+    return waiting != 0u;
+}
+
+/* Moves waiting messages to free mailboxes. */
+static void can_pump(void)
+{
+    const uint32_t lock = irq_lock();
+    uint32_t k;
+    for (k = 0; k != NTX; ++k) {
+        const uint32_t empty = (CAN_TSR >> 26) & 7u;
+        uint32_t m;
+        if (!empty) break;
+        if (!sending[k].waiting) continue;
+        m = (empty & 1u) ? 0u : (empty & 2u) ? 1u : 2u;
+        CAN_TDTR(m) = TX[k].bytes;
+        CAN_TDLR(m) = sending[k].low;
+        CAN_TDHR(m) = sending[k].high;
+        sending[k].waiting = 0u;
+        CAN_TIR(m) = TX[k].id | 1u;
+    }
+    irq_unlock(lock);
+}
+
+void can_send(uint32_t k, const uint8_t *data)
+{
+    const uint32_t low = data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+    const uint32_t high = data[4] | ((uint32_t)data[5] << 8) | ((uint32_t)data[6] << 16) | ((uint32_t)data[7] << 24);
+    const uint32_t lock = irq_lock();
+    sending[k].low = low;
+    sending[k].high = high;
+    sending[k].waiting = 1u;
+    irq_unlock(lock);
+    can_pump();
+}
+
+void CAN1_TX_IRQHandler(void)
+{
+    CAN_TSR = 1u | (1u << 8) | (1u << 16);  /* request completed */
+    can_pump();
+}
+"#;
+
+const STARTUP_C: &str = r#"#include "board.h"
+
+extern uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss;
+int main(void);
+void Reset_Handler(void);
+void TIM6_DAC_IRQHandler(void);
+@can_decl@
+/* A crash: make the outputs safe; the watchdog then restarts the board. */
+static void Fault_Handler(void)
+{
+    (void)irq_lock();
+    board_safe_outputs();
+    for (;;) { }
+}
+
+typedef void (*handler_t)(void);
+
+__attribute__((section(".isr_vector"), used))
+static const handler_t vectors[16 + 97] = {
+    [0] = (handler_t)&_estack,
+    [1] = Reset_Handler,
+    [2] = Fault_Handler,
+    [3] = Fault_Handler,
+    [4] = Fault_Handler,
+    [5] = Fault_Handler,
+    [6] = Fault_Handler,
+    [11] = Fault_Handler,
+    [12] = Fault_Handler,
+    [14] = Fault_Handler,
+    [15] = Fault_Handler,
+@can_vec@    [16 + 54] = TIM6_DAC_IRQHandler,
+};
+
+void Reset_Handler(void)
+{
+    volatile uint32_t *to = &_sdata;
+    const uint32_t *from = &_sidata;
+    SCB_CPACR |= 0xFu << 20;  /* floating-point unit */
+    BARRIER();
+    while (to < &_edata) *to++ = *from++;
+    for (to = &_sbss; to < &_ebss; ++to) *to = 0u;
+    (void)main();
+    Fault_Handler();
+}
+"#;
+
+const LINKER_SECTIONS: &str = r#"SECTIONS
+{
+    .isr_vector : { KEEP(*(.isr_vector)) } > FLASH
+    .text : { *(.text .text.*) *(.rodata .rodata.*) . = ALIGN(4); } > FLASH
+    .ARM.exidx : { *(.ARM.exidx* .gnu.linkonce.armexidx.*) . = ALIGN(4); } > FLASH
+    .data : { . = ALIGN(4); _sdata = .; *(.data .data.*) . = ALIGN(4); _edata = .; } > RAM AT > FLASH
+    _sidata = LOADADDR(.data);
+    .bss (NOLOAD) : { . = ALIGN(4); _sbss = .; *(.bss .bss.* COMMON) . = ALIGN(4); _ebss = .; } > RAM
+    end = _ebss;
+    /DISCARD/ : { *(.ARM.extab* .gnu.linkonce.armextab.*) }
+}
+
+ASSERT(_ebss + _min_stack <= _estack, "not enough RAM")
+"#;
+
+const TOOLCHAIN_CMAKE: &str = r#"set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR arm)
+set(CMAKE_C_COMPILER arm-none-eabi-gcc)
+set(CMAKE_OBJCOPY arm-none-eabi-objcopy)
+set(CMAKE_SIZE arm-none-eabi-size)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+"#;
+
+const CMAKE: &str = r#"# Generated by Numera. See README.md.
+cmake_minimum_required(VERSION 3.16)
+if(NOT CMAKE_TOOLCHAIN_FILE)
+  set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/arm-none-eabi.cmake)
+endif()
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+project(@name@ C)
+
+# your own files: src/user*.c
+file(GLOB USER_SOURCES CONFIGURE_DEPENDS src/user*.c)
+add_executable(@name@.elf src/main.c src/board.c src/startup.c src/@name@.c@can@ ${USER_SOURCES})
+set(CPU -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard)
+target_compile_options(@name@.elf PRIVATE ${CPU} -std=c99 -O2 -g -Wall -Wextra -ffunction-sections -fdata-sections)
+@single@target_link_options(@name@.elf PRIVATE ${CPU} -nostartfiles -specs=nano.specs -specs=nosys.specs
+  -T${CMAKE_CURRENT_SOURCE_DIR}/stm32.ld -Wl,--gc-sections -Wl,-Map=@name@.map)
+target_link_libraries(@name@.elf PRIVATE m)
+set_target_properties(@name@.elf PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/stm32.ld)
+add_custom_command(TARGET @name@.elf POST_BUILD
+  COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:@name@.elf> @name@.bin
+  COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:@name@.elf> @name@.hex
+  COMMAND ${CMAKE_SIZE} $<TARGET_FILE:@name@.elf>)
+
+add_custom_target(flash
+  COMMAND openocd -f interface/stlink.cfg -f target/stm32f4x.cfg -c "program @name@.elf verify reset exit"
+  DEPENDS @name@.elf)
+"#;
+
+const README: &str = r#"
+## Build and flash
+
+You need CMake, the Arm compiler (`arm-none-eabi-gcc`) and, for flashing, OpenOCD.
+
+```bash
+cmake -B build
+cmake --build build
+cmake --build build --target flash
+```
+
+`build/@name@.bin` and `build/@name@.hex` also work with STM32CubeProgrammer, and on boards that
+show up as a USB drive you can copy the `.bin` file onto it.
+
+## What is in here
+
+- `src/@name@.c`, `src/@name@.h`: the model.
+- `src/main.c`: connects the model to the pins and runs it from a timer interrupt.
+- `src/board.c`, `src/startup.c`, `stm32.ld`: clock, drivers, start-up and memory layout.
+- `src/user.c`: **your own code**. Generating again keeps this file and replaces all others.
+- `host_test/main.c`: runs the model on your computer and prints its outports.
+
+If steps stop (a crash, or steps that take too long), the watchdog restarts the board; the outputs
+have their safe values from the start. `steps` and `overruns` can be watched in a debugger:
+`overruns` counts the steps that took longer than the sample time.
+"#;

@@ -1,0 +1,73 @@
+{
+  "name": "pi_lamp",
+  "dt": 0.01,
+  "t_end": 10,
+  "target": {
+    "board": "raspberry_pi_4"
+  },
+  "blocks": [
+    {
+      "id": "breathe",
+      "pos": [
+        40,
+        40
+      ],
+      "type": "sine",
+      "amplitude": 0.5,
+      "frequency": 2,
+      "bias": 0.5
+    },
+    {
+      "id": "lamp",
+      "pos": [
+        300,
+        40
+      ],
+      "type": "pwm_out",
+      "pin": "GPIO18",
+      "frequency": 1000
+    },
+    {
+      "id": "button",
+      "pos": [
+        40,
+        160
+      ],
+      "type": "digital_in",
+      "pin": "GPIO17",
+      "pull": "up",
+      "invert": true
+    },
+    {
+      "id": "led",
+      "pos": [
+        300,
+        160
+      ],
+      "type": "digital_out",
+      "pin": "GPIO27"
+    },
+    {
+      "id": "view",
+      "pos": [
+        300,
+        280
+      ],
+      "type": "scope"
+    }
+  ],
+  "connections": [
+    [
+      "breathe",
+      "lamp"
+    ],
+    [
+      "button",
+      "led"
+    ],
+    [
+      "breathe",
+      "view"
+    ]
+  ]
+}

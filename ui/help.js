@@ -254,12 +254,22 @@ See <code>examples/control.nmd</code>.</p>`,
       html: `
 <p>Block diagrams (<code>.nmodel.json</code>) open in the graphical editor: drag blocks from the palette,
 wire ports together, set parameters, then <b>Simulate</b> or <b>Generate C</b>. Double-click a subsystem to open it.</p>
+<p><b>Notebook | Simulation</b> at the top (or <kbd>${MOD}</kbd>+<kbd>E</kbd>) switches between the two; the diagram and a running
+simulation stay open. <b>Separate window</b> moves the diagram to a window of its own, and closing that window brings it back.
+Settings can make diagrams always open in a separate window.</p>
 <p>Solvers: fixed-step Euler and RK4, adaptive Dormand–Prince, and stiff Rosenbrock and Rodas4, with
 zero-crossing detection for switches, saturation and resets.</p>
 <pre>[t, Y, names] = simulate("motor_speed.nmodel.json");
 plot(t, Y(:, 1))</pre>
 <p>From the command line: <code>numera sim model.nmodel.json --plot out.svg</code> and
-<code>numera codegen model.nmodel.json -o firmware/</code> (plain C99 for microcontrollers).</p>`,
+<code>numera codegen model.nmodel.json -o firmware/</code> (plain C99 for microcontrollers).</p>
+<p><b>Programs for a board.</b> Choose a <b>Board</b> in the model's settings (click the background) and use the blocks of
+the <b>Hardware</b> group: digital and analog inputs, digital and PWM outputs, CAN messages. <b>Generate C</b> then makes a
+complete project that builds with CMake: firmware for an STM32 board, or a Linux program for a Raspberry Pi. Its README says how to
+build and start it. Clashes between
+pins or timers show in the model's settings. Write your own code in <code>src/user.c</code>, which is never overwritten.</p>
+<p>Set <b>simulation input</b> on a hardware input to feed it from a model of your machine: the loop closes in the simulator,
+and that part of the diagram stays out of the firmware. See <code>examples/motor_drive.nmodel.json</code>.</p>`,
     },
     {
       id: "export",
@@ -283,6 +293,7 @@ plot(t, Y(:, 1))</pre>
 <tr><td><kbd>${MOD}</kbd>+<kbd>N</kbd> / <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd></td><td>New notebook / new script</td></tr>
 <tr><td><kbd>${MOD}</kbd>+<kbd>O</kbd></td><td>Open</td></tr>
 <tr><td><kbd>${MOD}</kbd>+<kbd>S</kbd> / <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd></td><td>Save / save as</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>E</kbd></td><td>Switch between the notebook and the simulation</td></tr>
 <tr><th colspan="2">In a cell</th></tr>
 <tr><td><kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>Run and go to the next cell</td></tr>
 <tr><td><kbd>${MOD}</kbd>+<kbd>Enter</kbd></td><td>Run and stay</td></tr>

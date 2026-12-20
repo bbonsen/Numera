@@ -2,8 +2,10 @@
 
 .me {
   grid-area: 2 / 1 / 5 / 3; z-index: 5; min-height: 0; min-width: 0;
-  display: grid; grid-template-rows: auto 1fr auto; background: var(--bg);
+  display: grid; grid-template: auto 1fr auto / minmax(0, 1fr); background: var(--bg);
 }
+body.model-window { display: block; }
+.model-window .me { height: 100vh; }
 /* In a narrow window the buttons wrap to a second line rather than squeezing the model name. */
 .me-bar {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 10px;
@@ -71,6 +73,8 @@
 .me-block .bid { font: 11.5px var(--mono); fill: var(--muted); }
 .me-block .plabel { font: 9.5px var(--mono); fill: var(--muted); }
 .me-block { cursor: move; }
+.me-size { fill: var(--panel); stroke: var(--accent); stroke-width: 1.4; cursor: nwse-resize; }
+.me-size.ne, .me-size.sw { cursor: nesw-resize; }
 .me-port { fill: var(--panel); stroke: var(--text); stroke-opacity: .7; stroke-width: 1.2; cursor: crosshair; }
 .me-port:hover, .me-port.target { fill: var(--accent); stroke: var(--accent); }
 .me-port.in.connected, .me-port.out.connected { fill: var(--text); fill-opacity: .7; }
@@ -108,7 +112,7 @@
 .me-results-body { flex: 1; overflow: auto; padding: 10px; min-height: 0; }
 .me-plots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(420px, 100%), 1fr)); gap: 10px; }
 .me-plots svg { width: 100%; height: auto; display: block; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
-.me-code-tabs { display: flex; gap: 4px; margin-bottom: 6px; align-items: center; }
+.me-code-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; align-items: center; }
 .me-code-tabs button.active { border-color: var(--accent); color: var(--accent); }
 .me-code { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px solid var(--line); border-radius: 6px; font: 12.5px/1.5 var(--mono); white-space: pre; overflow: auto; }
 .me-error { color: var(--error); background: var(--error-bg); border-left: 3px solid var(--error); padding: 8px 12px; white-space: pre-wrap; font: 13px/1.5 var(--mono); border-radius: 0 6px 6px 0; }
