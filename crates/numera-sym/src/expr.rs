@@ -7,6 +7,7 @@
 //! (`x·x² → x³`) are collected, and simple identities (`x^0`, `log(e^u)`, `sin(0)`, …) are
 //! applied. Subtraction is `a + (-1)·b` and division is `a · b^-1`.
 
+use crate::bigfloat::BigFloat;
 use crate::num::Num;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -46,6 +47,8 @@ pub enum Func {
     Dirac,
     /// The discrete unit impulse: `kroneckerDelta(0) = 1`, otherwise 0.
     KroneckerDelta,
+    /// The error function `2/√π ∫₀ˣ e^(-t²) dt`.
+    Erf,
 }
 
 impl Func {
@@ -66,6 +69,7 @@ impl Func {
             Func::Heaviside => "heaviside",
             Func::Dirac => "dirac",
             Func::KroneckerDelta => "kroneckerDelta",
+            Func::Erf => "erf",
         }
     }
     pub fn from_name(s: &str) -> Option<Func> {
@@ -85,6 +89,7 @@ impl Func {
             "heaviside" => Func::Heaviside,
             "dirac" => Func::Dirac,
             "kroneckerDelta" => Func::KroneckerDelta,
+            "erf" => Func::Erf,
             _ => return None,
         })
     }
@@ -106,6 +111,8 @@ pub enum Node {
     /// The `k`-th derivative of an undefined function at an argument: `y(t)` is
     /// `Ufun("y", t, 0)`, `y'(0)` is `Ufun("y", 0, 1)`.
     Ufun(Rc<str>, Expr, u32),
+    /// An arbitrary-precision decimal number (from `vpa`).
+    Big(Rc<BigFloat>),
 }
 
 /// The comparison of an inequality.
@@ -199,7 +206,7 @@ fn intern(node: Node) -> Expr {
 
 fn rank(e: &Expr) -> u8 {
     match e.node() {
-        Node::Num(_) => 0,
+        Node::Num(_) | Node::Big(_) => 0,
         Node::Const(_) => 1,
         Node::Sym(_) => 2,
         Node::Ufun(..) => 3,
@@ -235,6 +242,9 @@ impl Ord for Expr {
         }
         match (self.node(), o.node()) {
             (Node::Num(a), Node::Num(b)) => a.cmp_value(*b).then_with(|| a.is_exact().cmp(&b.is_exact())),
+            (Node::Big(a), Node::Big(b)) => a.cmp_value(b),
+            (Node::Num(a), Node::Big(b)) => a.to_f64().partial_cmp(&b.to_f64()).unwrap_or(Ordering::Equal).then(Ordering::Less),
+            (Node::Big(a), Node::Num(b)) => a.to_f64().partial_cmp(&b.to_f64()).unwrap_or(Ordering::Equal).then(Ordering::Greater),
             (Node::Const(a), Node::Const(b)) => a.cmp(b),
             (Node::Sym(a), Node::Sym(b)) => a.cmp(b),
             (Node::Pow(a, b), Node::Pow(c, d)) => a.cmp(c).then_with(|| b.cmp(d)),
@@ -361,6 +371,15 @@ impl Expr {
             _ => None,
         }
     }
+    pub fn big(b: BigFloat) -> Expr {
+        intern(Node::Big(Rc::new(b)))
+    }
+    pub fn as_big(&self) -> Option<&BigFloat> {
+        match self.node() {
+            Node::Big(b) => Some(b),
+            _ => None,
+        }
+    }
     pub fn as_sym(&self) -> Option<&str> {
         match self.node() {
             Node::Sym(s) => Some(s),
@@ -379,7 +398,7 @@ impl Expr {
     /// The children of this node.
     pub fn args(&self) -> Vec<Expr> {
         match self.node() {
-            Node::Num(_) | Node::Sym(_) | Node::Const(_) => vec![],
+            Node::Num(_) | Node::Sym(_) | Node::Const(_) | Node::Big(_) => vec![],
             Node::Add(v) | Node::Mul(v) => v.clone(),
             Node::Pow(a, b) | Node::Eq(a, b) => vec![a.clone(), b.clone()],
             Node::Fun(_, a) | Node::Ufun(_, a, _) => vec![a.clone()],
@@ -389,7 +408,7 @@ impl Expr {
     /// Rebuild this node with new children (re-simplifying).
     pub fn with_args(&self, a: Vec<Expr>) -> Expr {
         match self.node() {
-            Node::Num(_) | Node::Sym(_) | Node::Const(_) => self.clone(),
+            Node::Num(_) | Node::Sym(_) | Node::Const(_) | Node::Big(_) => self.clone(),
             Node::Add(_) => Expr::add(a),
             Node::Mul(_) => Expr::mul(a),
             Node::Pow(..) => Expr::pow(a[0].clone(), a[1].clone()),
@@ -453,7 +472,11 @@ impl Expr {
     }
     /// Whether the expression reads with a leading minus sign.
     pub fn is_negative_term(&self) -> bool {
-        self.split_coeff().0.is_negative()
+        match self.node() {
+            Node::Big(b) => b.is_negative(),
+            Node::Mul(v) if matches!(v[0].node(), Node::Big(_)) => v[0].as_big().unwrap().is_negative(),
+            _ => self.split_coeff().0.is_negative(),
+        }
     }
     /// Base and exponent: `x^n → (x, n)`, otherwise `(self, 1)`.
     pub fn base_exp(&self) -> (Expr, Expr) {
@@ -481,6 +504,7 @@ impl Expr {
 
     pub fn add(args: Vec<Expr>) -> Expr {
         let mut num = Num::ZERO;
+        let mut big: Option<BigFloat> = None;
         let mut order: Vec<Expr> = Vec::new();
         let mut coef: HashMap<Expr, Num> = HashMap::new();
         let mut stack = args;
@@ -489,6 +513,7 @@ impl Expr {
             match a.node() {
                 Node::Add(v) => stack.extend(v.iter().rev().cloned()),
                 Node::Num(n) => num = num.add(*n),
+                Node::Big(b) => big = Some(big.map_or_else(|| (**b).clone(), |s| s.add(b))),
                 _ => {
                     let (c, rest) = a.split_coeff();
                     match coef.get_mut(&rest) {
@@ -509,6 +534,17 @@ impl Expr {
             }
             terms.push(with_coeff(c, &rest));
         }
+        if let Some(b) = big {
+            let s = b.add(&num_to_big(num, b.prec()));
+            if !s.is_zero() || terms.is_empty() {
+                terms.push(Expr::big(s));
+            }
+            if terms.len() == 1 {
+                return terms.pop().unwrap();
+            }
+            terms.sort();
+            return intern(Node::Add(terms));
+        }
         if !(num.is_zero() && num.is_exact()) || terms.is_empty() {
             terms.push(Expr::num(num));
         }
@@ -525,6 +561,7 @@ impl Expr {
 
     fn mul_depth(args: Vec<Expr>, depth: usize) -> Expr {
         let mut num = Num::ONE;
+        let mut big: Option<BigFloat> = None;
         let mut order: Vec<Expr> = Vec::new();
         let mut exps: HashMap<Expr, Vec<Expr>> = HashMap::new();
         let mut first: HashMap<Expr, Expr> = HashMap::new();
@@ -534,6 +571,7 @@ impl Expr {
             match a.node() {
                 Node::Mul(v) => stack.extend(v.iter().rev().cloned()),
                 Node::Num(n) => num = num.mul(*n),
+                Node::Big(b) => big = Some(big.map_or_else(|| (**b).clone(), |s| s.mul(b))),
                 _ => {
                     let (b, e) = a.base_exp();
                     match exps.get_mut(&b) {
@@ -567,9 +605,25 @@ impl Expr {
                 _ => factors.push(p),
             }
         }
+        if let Some(b) = &big {
+            factors.push(Expr::big(b.clone()));
+        }
         if again && depth < 8 {
             factors.push(Expr::num(num));
             return Expr::mul_depth(factors, depth + 1);
+        }
+        if let Some(b) = big {
+            factors.pop();
+            let c = b.mul(&num_to_big(num, b.prec()));
+            if c.is_zero() {
+                return Expr::big(c);
+            }
+            factors.sort();
+            if factors.is_empty() {
+                return Expr::big(c);
+            }
+            factors.insert(0, Expr::big(c));
+            return intern(Node::Mul(factors));
         }
         if num.is_zero() && num.is_exact() {
             return Expr::zero();
@@ -606,6 +660,22 @@ impl Expr {
             return Expr::one();
         }
         match (b.node(), e.node()) {
+            (Node::Big(x), Node::Num(n)) => {
+                if let Some(r) = x.pow(&num_to_big(*n, x.prec())) {
+                    return Expr::big(r);
+                }
+            }
+            (Node::Num(x), Node::Big(n)) => {
+                if let Some(r) = num_to_big(*x, n.prec()).pow(n) {
+                    return Expr::big(r);
+                }
+            }
+            (Node::Big(x), Node::Big(n)) => {
+                if let Some(r) = x.pow(n) {
+                    return Expr::big(r);
+                }
+            }
+            (Node::Const(Const::E), Node::Big(n)) => return Expr::big(n.exp()),
             (Node::Num(x), Node::Num(n)) => return num_pow(*x, *n),
             (Node::Const(Const::I), Node::Num(n)) if n.is_integer() => {
                 return match n.as_integer().unwrap().rem_euclid(4) {
@@ -622,6 +692,29 @@ impl Expr {
                     if let (Node::Num(_), Node::Fun(Func::Log, u)) = (v[0].node(), v[1].node()) {
                         return Expr::pow(u.clone(), v[0].clone());
                     }
+                }
+            }
+            (Node::Const(Const::E), Node::Add(v)) => {
+                // e^(k·log u + rest) → u^k·e^rest
+                let mut out = Vec::new();
+                let mut rest = Vec::new();
+                for term in v {
+                    let lg = match term.node() {
+                        Node::Fun(Func::Log, u) => Some((u.clone(), Expr::one())),
+                        Node::Mul(w) if w.len() == 2 => match (w[0].node(), w[1].node()) {
+                            (Node::Num(_), Node::Fun(Func::Log, u)) => Some((u.clone(), w[0].clone())),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match lg {
+                        Some((u, k)) => out.push(Expr::pow(u, k)),
+                        None => rest.push(term.clone()),
+                    }
+                }
+                if !out.is_empty() {
+                    out.push(Expr::pow(b.clone(), Expr::add(rest)));
+                    return Expr::mul(out);
                 }
             }
             (Node::Pow(b2, e2), Node::Num(n)) if n.is_integer() => {
@@ -804,8 +897,70 @@ fn trig_at(f: Func, k: Num) -> Option<Expr> {
     }
 }
 
+/// An exact or float number at the given precision.
+pub fn num_to_big(n: Num, prec: u32) -> BigFloat {
+    match n {
+        Num::Rat(p, q) => {
+            let b = BigFloat::from_int(p, prec + 5);
+            if q == 1 {
+                b.with_prec(prec)
+            } else {
+                b.div(&BigFloat::from_int(q, prec + 5)).unwrap().with_prec(prec)
+            }
+        }
+        Num::Float(x) => BigFloat::from_f64(x, prec),
+    }
+}
+
+/// `f` of an arbitrary-precision number, if defined there.
+fn big_fun(f: Func, x: &BigFloat) -> Option<BigFloat> {
+    use Func::*;
+    let p = x.prec();
+    let one = BigFloat::from_int(1, p);
+    Some(match f {
+        Sin => x.sin_cos().0,
+        Cos => x.sin_cos().1,
+        Tan => {
+            let (s, c) = x.sin_cos();
+            s.div(&c)?
+        }
+        Atan => x.atan(),
+        Asin => {
+            let c = one.sub(&x.mul(x)).sqrt()?;
+            if c.is_zero() {
+                let h = BigFloat::pi(p).div_int(2);
+                if x.is_negative() { h.neg() } else { h }
+            } else {
+                x.div(&c)?.atan()
+            }
+        }
+        Acos => BigFloat::pi(p).div_int(2).sub(&big_fun(Asin, x)?),
+        Sinh => x.exp().sub(&x.neg().exp()).div_int(2),
+        Cosh => x.exp().add(&x.neg().exp()).div_int(2),
+        Tanh => {
+            let e2 = x.mul_int(2).exp();
+            e2.sub(&one).div(&e2.add(&one))?
+        }
+        Log => x.log()?,
+        Abs => x.abs(),
+        Sign => BigFloat::from_int(if x.is_zero() { 0 } else if x.is_negative() { -1 } else { 1 }, p),
+        Erf => x.erf(),
+        Heaviside => {
+            if x.is_zero() {
+                one.div_int(2)
+            } else {
+                BigFloat::from_int((!x.is_negative()) as i128, p)
+            }
+        }
+        _ => return None,
+    })
+}
+
 fn fun_rules(f: Func, a: &Expr) -> Option<Expr> {
     use Func::*;
+    if let Node::Big(x) = a.node() {
+        return big_fun(f, x).map(Expr::big);
+    }
     if let Some(n) = a.as_num() {
         if !n.is_exact() {
             let x = n.to_f64();
@@ -825,13 +980,14 @@ fn fun_rules(f: Func, a: &Expr) -> Option<Expr> {
                 Heaviside => return Some(heaviside_num(n)),
                 Dirac => return Some(dirac_num(n)),
                 KroneckerDelta => return Some(Expr::int((x == 0.0) as i128)),
+                Erf => crate::eval::erf(x),
                 _ => return None,
             };
             return Some(Expr::float(v));
         }
         if n.is_zero() {
             return match f {
-                Sin | Tan | Asin | Atan | Sinh | Tanh | Abs | Sign => Some(Expr::zero()),
+                Sin | Tan | Asin | Atan | Sinh | Tanh | Abs | Sign | Erf => Some(Expr::zero()),
                 Cos | Cosh => Some(Expr::one()),
                 Acos => Some(Expr::rat(1, 2) * Expr::pi()),
                 Log => Some(Expr::float(f64::NEG_INFINITY)),
@@ -900,7 +1056,7 @@ fn fun_rules(f: Func, a: &Expr) -> Option<Expr> {
     if a.is_negative_term() {
         let m = a.neg();
         match f {
-            Sin | Tan | Asin | Atan | Sinh | Tanh | Sign => return Some(Expr::fun(f, m).neg()),
+            Sin | Tan | Asin | Atan | Sinh | Tanh | Sign | Erf => return Some(Expr::fun(f, m).neg()),
             Cos | Cosh | Abs | Dirac | KroneckerDelta => return Some(Expr::fun(f, m)),
             _ => {}
         }

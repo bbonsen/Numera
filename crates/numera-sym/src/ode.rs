@@ -120,12 +120,272 @@ fn solve_single(f: &Expr, name: &str, t: &Expr, order: u32, fresh: &mut dyn FnMu
         if order == 1 {
             return first_order_linear(&a, &r, t, fresh);
         }
-        return Err(format!("dsolve solves linear equations of order {order} only with constant coefficients"));
+        if let Some(res) = cauchy_euler(&a, &r, t, fresh)? {
+            return Ok(res);
+        }
+        if order == 2 {
+            return reduction_of_order(&a, &r, t, fresh);
+        }
+        return Err(format!("dsolve solves linear equations of order {order} only with constant coefficients or of Cauchy–Euler type"));
     }
     if order == 1 {
-        return separable(&g, &ys[0], &ys[1], t, fresh);
+        return first_order_nonlinear(&g, name, &ys[0], &ys[1], t, fresh);
     }
-    Err("dsolve solves linear equations with constant coefficients, first-order linear and separable equations".into())
+    Err("dsolve solves linear equations (constant coefficients, Cauchy–Euler, second order with a guessable solution) and first-order separable, homogeneous, Bernoulli and exact equations".into())
+}
+
+type General = (Vec<Expr>, Vec<Expr>);
+
+/// `Σ c_k t^k y^(k) = q(t)`: with `t = e^x` the indicial polynomial `Σ c_k λ(λ-1)…(λ-k+1)`
+/// gives `t^r log(t)^j` (and `t^a cos/sin(b log t)` for complex roots).
+fn cauchy_euler(a: &[Expr], r: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<Option<General>, String> {
+    let n = a.len() - 1;
+    let lead = cancel(&(&a[n] / &t.powi(n as i128)));
+    let mut c = Vec::new();
+    for (k, ak) in a.iter().enumerate() {
+        let ck = cancel(&(ak / &(t.powi(k as i128) * lead.clone())));
+        if !ck.free_of(t) {
+            return Ok(None);
+        }
+        c.push(ck);
+    }
+    let lam = Expr::sym("\u{1}lambda");
+    let mut p = Vec::new();
+    for (k, ck) in c.iter().enumerate() {
+        let mut falling = Expr::one();
+        for j in 0..k {
+            falling = falling * (&lam - &Expr::int(j as i128));
+        }
+        p.push(ck * &falling);
+    }
+    let p = expand_poly(&Expr::add(p));
+    let mut roots = crate::transform::poles(&p, &lam)?;
+    let key = |r: &Expr| crate::eval::eval_const(r).map(|z| z.re).unwrap_or(0.0);
+    roots.sort_by(|a, b| key(&a.0).partial_cmp(&key(&b.0)).unwrap_or(std::cmp::Ordering::Equal));
+    let lt = t.log();
+    let mut basis = Vec::new();
+    for (root, m) in roots {
+        let parts = if root.contains(&Expr::i()) { crate::transform::re_im(&root) } else { None };
+        for j in 0..m {
+            let lj = lt.powi(j as i128);
+            match &parts {
+                Some((re, im)) => {
+                    if crate::eval::eval_const(im).map(|z| z.re).unwrap_or(1.0) < 0.0 {
+                        continue;
+                    }
+                    let tp = Expr::pow(t.clone(), re.clone());
+                    basis.push(&lj * &tp * Expr::fun(crate::expr::Func::Cos, im * &lt));
+                    basis.push(&lj * &tp * Expr::fun(crate::expr::Func::Sin, im * &lt));
+                }
+                None => basis.push(&lj * &Expr::pow(t.clone(), root.clone())),
+            }
+        }
+    }
+    if basis.len() != n {
+        return Err("could not find all roots of the indicial polynomial".into());
+    }
+    Ok(Some(combine(basis, &a[n], r, t, fresh)?))
+}
+
+/// `C1 φ1 + … + y_p`, with `y_p` by variation of parameters for `Σ a_k y^(k) + r = 0`.
+fn combine(basis: Vec<Expr>, an: &Expr, r: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
+    let mut yp = Expr::zero();
+    if !r.is_zero() {
+        yp = variation_of_parameters(&basis, an, &r.neg(), t)?;
+        yp = drop_homogeneous(&yp, &basis, t);
+    }
+    let consts: Vec<Expr> = basis.iter().map(|_| fresh()).collect();
+    let y = Expr::add(consts.iter().zip(&basis).map(|(c, b)| c * b).collect::<Vec<_>>()) + yp;
+    Ok((vec![y], consts))
+}
+
+/// Second order `a2 y'' + a1 y' + a0 y + r = 0` with variable coefficients: guess one
+/// solution `y1` (powers of t, exponentials), then `y2 = y1 ∫ e^(-∫a1/a2) / y1² dt`.
+fn reduction_of_order(a: &[Expr], r: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
+    let lhs = |y: &Expr| simplify(&(&a[2] * &diff_n(y, t, 2) + &a[1] * &diff(y, t) + &a[0] * y));
+    let mut cands: Vec<Expr> = Vec::new();
+    for k in [1, 2, 3, -1, -2, 4, 0] {
+        cands.push(t.powi(k));
+    }
+    for k in [1, -1, 2, -2] {
+        cands.push((Expr::int(k) * t.clone()).exp());
+    }
+    for k in [Expr::rat(1, 2), Expr::rat(-1, 2), Expr::one(), Expr::int(-1)] {
+        cands.push((k * t.powi(2)).exp());
+    }
+    cands.push(Expr::fun(crate::expr::Func::Sin, t.clone()) / t.clone());
+    cands.push(Expr::fun(crate::expr::Func::Cos, t.clone()) / t.clone());
+    let y1 = cands
+        .into_iter()
+        .find(|y| crate::algebra::is_zero(&lhs(y)))
+        .ok_or("dsolve: this second-order equation has variable coefficients and no solution of a simple form (powers of t or exponentials) to start reduction of order from")?;
+    let p = simplify(&(&a[1] / &a[2]));
+    let ip = integrate(&p, t).ok_or_else(|| format!("could not integrate {p}"))?;
+    let w = simplify(&(ip.neg().exp() / y1.powi(2)));
+    let iw = integrate(&w, t).ok_or_else(|| format!("could not integrate {w}"))?;
+    let y2 = basis_form(&simplify(&(&y1 * &iw)));
+    combine(vec![y1, y2], &a[2], r, t, fresh)
+}
+
+/// A basis function without numeric factors or an overall minus sign (the constant absorbs them).
+fn basis_form(e: &Expr) -> Expr {
+    let e = match e.node() {
+        Node::Mul(v) if v[0].as_num().is_some() => Expr::mul(v[1..].to_vec()),
+        _ => e.clone(),
+    };
+    if let Node::Add(v) = e.node() {
+        if v.iter().all(|x| x.is_negative_term()) {
+            return e.neg();
+        }
+    }
+    e
+}
+
+/// First-order equations that are not linear: separable, homogeneous `y' = F(y/t)`,
+/// Bernoulli `y' + P y = Q y^n`, and exact `M + N y' = 0` (with an integrating factor
+/// depending on t or y alone). Exact equations that cannot be solved for y give an
+/// implicit solution `F(t, y(t)) == C1`.
+#[allow(clippy::type_complexity)]
+fn first_order_nonlinear(g: &Expr, name: &str, y0: &Expr, y1: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
+    // every method needs exactly one constant: share it so failed attempts do not use up C1
+    let c1 = fresh();
+    let fresh = &mut || c1.clone();
+    let mut last = String::new();
+    if let Ok(rhs) = crate::solve::solve(g, y1) {
+        for h in &rhs {
+            let attempts: [&dyn Fn(&mut dyn FnMut() -> Expr) -> Result<General, String>; 3] =
+                [&|f| separable(h, y0, t, f), &|f| homogeneous(h, y0, t, f), &|f| bernoulli(h, y0, t, f)];
+            for at in attempts {
+                match at(fresh) {
+                    Ok(r) if rhs.len() == 1 => return Ok(r),
+                    Ok(_) => {}
+                    Err(m) => last = m,
+                }
+            }
+        }
+        if rhs.len() > 1 {
+            // several branches y' = h_i: solve each as separable when possible
+            let c = fresh();
+            let mut out = Vec::new();
+            for h in &rhs {
+                if let Ok((v, _)) = separable(h, y0, t, fresh) {
+                    out.extend(v);
+                }
+            }
+            if !out.is_empty() {
+                return Ok((out, vec![c]));
+            }
+        }
+    }
+    match exact(g, name, y0, y1, t, fresh) {
+        Ok(r) => Ok(r),
+        Err(m) => Err(if last.is_empty() { m } else { format!("{last}; {m}") }),
+    }
+}
+
+/// `y' = F(y/t)`: with `y = t v`, `t v' = F(v) - v` is separable.
+fn homogeneous(h: &Expr, y0: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
+    let v = Expr::sym("\u{1}v");
+    let f = simplify(&subs(h, y0, &(&v * t)));
+    if !f.free_of(t) {
+        return Err(format!("{h} is not a function of y/t alone"));
+    }
+    let d = simplify(&(&f - &v));
+    if d.is_zero() {
+        return Err("degenerate homogeneous equation".into());
+    }
+    let lhs = integrate(&simplify(&d.recip()), &v).ok_or_else(|| format!("could not integrate 1/({d})"))?;
+    let c = fresh();
+    let rhs = t.log() + c.clone();
+    let vs = crate::solve::solve(&Expr::equation(lhs, rhs), &v).map_err(|m| format!("homogeneous equation: {m}"))?;
+    if vs.is_empty() {
+        return Err("could not solve the homogeneous equation for y".into());
+    }
+    Ok((vs.iter().map(|s| simplify(&(s * t))).collect(), vec![c]))
+}
+
+/// `y' = -P y + Q y^n`: `v = y^(1-n)` solves `v' + (1-n) P v = (1-n) Q`.
+fn bernoulli(h: &Expr, y0: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
+    let ex = expand_poly(h);
+    let mut lin = Vec::new();
+    let mut pw: Option<(Expr, Vec<Expr>)> = None;
+    for term in ex.terms() {
+        let mut k = Expr::zero();
+        let mut rest = Vec::new();
+        for f in term.factors() {
+            let (b, e) = f.base_exp();
+            if b == *y0 {
+                k = k + e;
+            } else if f.free_of(y0) {
+                rest.push(f);
+            } else {
+                return Err("not a Bernoulli equation".into());
+            }
+        }
+        if k.is_one() {
+            lin.push(Expr::mul(rest));
+        } else if k.is_zero() || !k.free_of(t) {
+            return Err("not a Bernoulli equation".into());
+        } else {
+            match &mut pw {
+                None => pw = Some((k, vec![Expr::mul(rest)])),
+                Some((k0, v)) if *k0 == k => v.push(Expr::mul(rest)),
+                _ => return Err("not a Bernoulli equation".into()),
+            }
+        }
+    }
+    let Some((n, q)) = pw else { return Err("not a Bernoulli equation".into()) };
+    let p = Expr::add(lin).neg();
+    let q = Expr::add(q);
+    let m = Expr::one() - n.clone();
+    // v' + m P v = m Q
+    let (vs, consts) = first_order_linear(&[&m * &p, Expr::one()], &(&m * &q).neg(), t, fresh)?;
+    Ok((vs.iter().map(|v| simplify(&Expr::pow(v.clone(), m.recip()))).collect(), consts))
+}
+
+/// `M(t, y) + N(t, y) y' = 0` with `∂M/∂y = ∂N/∂t` (after an integrating factor `μ(t)` or
+/// `μ(y)` if needed): the solution is `F = C` with `F_t = M`, `F_y = N`.
+fn exact(g: &Expr, name: &str, y0: &Expr, y1: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
+    let e = expand_poly(g);
+    let nn = cancel(&diff(&e, y1));
+    if !nn.free_of(y1) {
+        return Err("the equation is not of the form M + N y' = 0".into());
+    }
+    let mut m = subs(&e, y1, &Expr::zero());
+    let mut nn = nn;
+    let gap = |m: &Expr, n: &Expr| simplify(&(diff(m, y0) - diff(n, t)));
+    let d = gap(&m, &nn);
+    if !d.is_zero() {
+        let ft = simplify(&(&d / &nn));
+        let fy = simplify(&(d.neg() / m.clone()));
+        let mu = if ft.free_of(y0) {
+            simplify(&integrate(&ft, t).ok_or("integrating factor")?.exp())
+        } else if fy.free_of(t) {
+            simplify(&integrate(&fy, y0).ok_or("integrating factor")?.exp())
+        } else {
+            return Err("the equation is not exact and has no integrating factor depending on t or y alone".into());
+        };
+        m = simplify(&(&m * &mu));
+        nn = simplify(&(&nn * &mu));
+        if !gap(&m, &nn).is_zero() {
+            return Err("could not make the equation exact".into());
+        }
+    }
+    let fm = integrate(&m, t).ok_or_else(|| format!("could not integrate {m}"))?;
+    let hp = simplify(&(&nn - &diff(&fm, y0)));
+    if !hp.free_of(t) {
+        return Err("the equation is not exact".into());
+    }
+    let h = integrate(&hp, y0).ok_or_else(|| format!("could not integrate {hp}"))?;
+    let f = simplify(&(fm + h));
+    let c = fresh();
+    let sols = crate::solve::solve(&Expr::equation(f.clone(), c.clone()), y0).unwrap_or_default();
+    if !sols.is_empty() {
+        return Ok((sols.iter().map(simplify).collect(), vec![c]));
+    }
+    // implicit: F(t, y(t)) == C1
+    let yt = Expr::ufun(name, t.clone(), 0);
+    Ok((vec![Expr::equation(subs(&f, y0, &yt), c.clone())], vec![c]))
 }
 
 /// `g = Σ a_k Y_k + r` with `a_k`, `r` free of the `Y`: returns `(a, r)`.
@@ -244,22 +504,18 @@ fn first_order_linear(a: &[Expr], r: &Expr, t: &Expr, fresh: &mut dyn FnMut() ->
     Ok((vec![y], vec![c]))
 }
 
-fn separable(g: &Expr, y0: &Expr, y1: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<(Vec<Expr>, Vec<Expr>), String> {
-    let rhs = crate::solve::solve(g, y1).map_err(|e| format!("cannot solve the equation for the derivative: {e}"))?;
-    if rhs.is_empty() {
-        return Err("cannot solve the equation for the derivative".into());
-    }
+/// `y' = h` with `h = f(t)·g(y)`.
+fn separable(h: &Expr, y0: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
+    let (ft, gy) = split_product(h, t, y0).ok_or_else(|| format!("y' = {h} is not separable"))?;
     let c = fresh();
     let mut out = Vec::new();
-    for h in rhs {
-        // h = f(t)·g(y)
-        let (ft, gy) = split_product(&h, t, y0).ok_or_else(|| format!("the equation {y1} = {h} is not separable"))?;
+    {
         // ∫ dy/g(y) = ∫ f dt + C
         let lhs = integrate(&simplify(&gy.recip()), y0).ok_or_else(|| format!("could not integrate 1/({gy})"))?;
         let rhs = integrate(&ft, t).ok_or_else(|| format!("could not integrate {ft}"))? + c.clone();
         let sols = crate::solve::solve(&Expr::equation(lhs.clone(), rhs.clone()), y0).unwrap_or_default();
         if sols.is_empty() {
-            return Err(format!("found the implicit solution {} = {}, but could not solve it for y", lhs, rhs));
+            return Err(format!("found the implicit solution {} = {}, but could not solve it for y", lhs, rhs).replace('\u{1}', ""));
         }
         for s in sols {
             out.push(simplify(&s));
@@ -375,6 +631,15 @@ fn apply_conditions(sols: &[(String, Expr)], consts: &[Expr], conds: &[Expr], t:
             return Err(format!("the condition {c} must be at a point, such as y(0)"));
         }
         let (_, y) = sols.iter().find(|(n, _)| **n == **fname).ok_or_else(|| format!("the condition {c} is about an unknown function that does not appear in the equations"))?;
+        if let Node::Eq(l, r) = y.node() {
+            // implicit solution F(t, y(t)) == C: F(t0, v) == C
+            if k != 0 {
+                return Err(format!("the condition {c} needs an explicit solution"));
+            }
+            let f = subs(&subs(&(l - r), &Expr::ufun(fname, t.clone(), 0), val), t, t0);
+            eqs.push(Expr::equation(f, Expr::zero()));
+            continue;
+        }
         let v = subs(&diff_n(y, t, k as usize), t, t0);
         eqs.push(Expr::equation(v, val.clone()));
     }
@@ -407,6 +672,9 @@ fn apply_conditions(sols: &[(String, Expr)], consts: &[Expr], conds: &[Expr], t:
             let Node::Eq(l, rv) = c.node() else { return true };
             let (Node::Ufun(f, a, k), v) = (l.node(), rv) else { return true };
             let Some(i) = sols.iter().position(|(n, _)| **n == **f) else { return true };
+            if matches!(r[i].node(), Node::Eq(..)) {
+                return true;
+            }
             let val = subs(&diff_n(&r[i], t, *k as usize), t, a);
             !val.is_constant() || crate::algebra::is_zero(&(val - v.clone()))
         })
@@ -482,6 +750,46 @@ mod tests {
         let eq = Expr::equation(y(1), t() * y(0));
         let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
         check(&eq, &r[0].values[0]);
+    }
+
+    #[test]
+    fn variable_coefficients() {
+        let tt = t();
+        // Cauchy–Euler: t^2 y'' - 2 t y' + 2 y = 0  →  C1 t + C2 t^2
+        let eq = Expr::equation(tt.powi(2) * y(2) - Expr::int(2) * tt.clone() * y(1) + Expr::int(2) * y(0), Expr::zero());
+        assert_eq!(one(eq.clone(), &[]), "C2*t^2 + C1*t");
+        // with a repeated root and forcing: t^2 y'' + t y' = t  (λ² = 0 → 1, log t)
+        let eq = Expr::equation(tt.powi(2) * y(2) + tt.clone() * y(1), tt.clone());
+        let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
+        check(&eq, &r[0].values[0]);
+        // complex indicial roots: t^2 y'' + t y' + y = 0
+        let eq = Expr::equation(tt.powi(2) * y(2) + tt.clone() * y(1) + y(0), Expr::zero());
+        assert_eq!(one(eq, &[]), "C1*cos(log(t)) + C2*sin(log(t))");
+        // reduction of order: t y'' - (t + 1) y' + y = 0 has y1 = t + 1? (y1 = e^t works)
+        let eq = Expr::equation(tt.clone() * y(2) - (tt.clone() + Expr::one()) * y(1) + y(0), Expr::zero());
+        let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
+        check(&eq, &r[0].values[0]);
+    }
+
+    #[test]
+    fn nonlinear_first_order() {
+        let tt = t();
+        // Bernoulli: y' + y = y^2
+        let eq = Expr::equation(y(1) + y(0), y(0).powi(2));
+        let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
+        check(&eq, &r[0].values[0]);
+        // homogeneous: y' = (t + y)/t
+        let eq = Expr::equation(y(1), (tt.clone() + y(0)) / tt.clone());
+        let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
+        check(&eq, &r[0].values[0]);
+        // exact: 2 t y + (t^2 + 3 y^2) y' = 0, implicit: t^2 y + y^3 == C1
+        let eq = Expr::equation(Expr::int(2) * tt.clone() * y(0) + (tt.powi(2) + Expr::int(3) * y(0).powi(2)) * y(1), Expr::zero());
+        let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
+        let s = r[0].values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ; ");
+        assert!(s.contains("C1"), "{s}");
+        // exact with a condition
+        let eq2 = Expr::equation(Expr::int(2) * tt.clone() * y(0) + tt.powi(2) * y(1), Expr::zero());
+        assert_eq!(one(eq2, &[Expr::equation(at(1, 0), Expr::int(3))]), "3/t^2");
     }
 
     #[test]

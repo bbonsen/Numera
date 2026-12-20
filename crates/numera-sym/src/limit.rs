@@ -536,7 +536,7 @@ impl Ctx {
 
     /// `f` of an oscillating argument.
     fn fun_osc(&self, f: Func, m: Ser) -> R<Asy> {
-        let bounded_out = matches!(f, Func::Sin | Func::Cos | Func::Atan | Func::Sign | Func::Heaviside);
+        let bounded_out = matches!(f, Func::Sin | Func::Cos | Func::Atan | Func::Sign | Func::Heaviside | Func::Erf);
         match self.mag_to_zero(&m)? {
             Some(true) => {
                 // f(0 + small oscillation) = f(0) + O(m)
@@ -587,6 +587,11 @@ impl Ctx {
                     let Asy::S(at) = self.fun_finite(Func::Atan, &inv)? else { unreachable!() };
                     let half = Ser::constant(Expr::rat(s as i128, 2) * Expr::pi());
                     Ok(Asy::S(self.add(&half, &at.scale(&Expr::int(-1)))?))
+                }
+                Func::Erf if sa.phi.is_empty() => {
+                    // erf(z) = sign(z) - O(e^(-z²)): the tail is beyond every power of t
+                    let s = self.real_sign_of_lead(&sa)?;
+                    Ok(Asy::S(Ser::constant(Expr::int(s as i128))))
                 }
                 _ => unknown(format!("{} of an unbounded argument", f.name())),
             };

@@ -13,7 +13,7 @@ const P_ATOM: u8 = 4;
 /// Total polynomial degree of a term, used to print sums highest degree first.
 fn degree(e: &Expr) -> f64 {
     match e.node() {
-        Node::Num(_) | Node::Const(_) => 0.0,
+        Node::Num(_) | Node::Const(_) | Node::Big(_) => 0.0,
         Node::Sym(_) | Node::Fun(..) => 1.0,
         Node::Pow(b, x) => match x.as_num() {
             Some(n) => n.to_f64() * degree(b).max(if b.is_constant() { 0.0 } else { 1.0 }),
@@ -129,7 +129,7 @@ fn split_frac(e: &Expr) -> Frac {
     fs.sort_by(|a, b| {
         let (ba, bb) = (a.base_exp().0, b.base_exp().0);
         let key = |x: &Expr| match x.node() {
-            Node::Num(_) => 0,
+            Node::Num(_) | Node::Big(_) => 0,
             Node::Const(Const::I) => 4,
             Node::Const(Const::E) | Node::Fun(..) => 2,
             Node::Const(_) | Node::Sym(_) => 1,
@@ -159,6 +159,12 @@ fn split_frac(e: &Expr) -> Frac {
                         }
                     }
                 }
+            }
+            Node::Big(b) => {
+                if b.is_negative() {
+                    f.neg = !f.neg;
+                }
+                f.num.insert(0, Expr::big(b.abs()));
             }
             Node::Pow(b, ex) if ex.is_negative_term() && !matches!(b.node(), Node::Const(Const::E)) => {
                 f.den.push(Expr::pow(b.clone(), ex.neg()));
@@ -208,6 +214,7 @@ fn text_p(e: &Expr) -> (String, u8) {
         Node::Num(Num::Rat(p, 1)) => (p.to_string(), if *p < 0 { P_MUL } else { P_ATOM }),
         Node::Num(Num::Rat(p, q)) => (format!("{p}/{q}"), P_MUL),
         Node::Num(Num::Float(x)) => (fmt_float(*x), if *x < 0.0 { P_MUL } else { P_ATOM }),
+        Node::Big(b) => (b.to_string(), if b.is_negative() { P_MUL } else { P_ATOM }),
         Node::Sym(s) => (s.to_string(), P_ATOM),
         Node::Const(Const::Pi) => ("pi".into(), P_ATOM),
         Node::Const(Const::E) => ("exp(1)".into(), P_ATOM),
@@ -343,6 +350,7 @@ fn latex_fun(f: Func) -> &'static str {
         Func::Heaviside => "\\operatorname{H}",
         Func::Dirac => "\\delta",
         Func::KroneckerDelta => "\\delta",
+        Func::Erf => "\\operatorname{erf}",
     }
 }
 
@@ -397,6 +405,14 @@ fn tex_product(v: &[Expr]) -> String {
 fn tex_p(e: &Expr) -> (String, u8) {
     match e.node() {
         Node::Num(n) => tex_num(*n),
+        Node::Big(b) => {
+            let s = b.to_string();
+            let s = match s.split_once('e') {
+                Some((m, e)) => format!("{m} \\cdot 10^{{{}}}", e.trim_start_matches('+')),
+                None => s,
+            };
+            (s, if b.is_negative() { P_MUL } else { P_ATOM })
+        }
         Node::Sym(s) => (latex_name(s), P_ATOM),
         Node::Const(Const::Pi) => ("\\pi".into(), P_ATOM),
         Node::Const(Const::E) => ("e".into(), P_ATOM),

@@ -16,7 +16,7 @@ pub fn diff(e: &Expr, x: &Expr) -> Expr {
         return Expr::zero();
     }
     match e.node() {
-        Node::Num(_) | Node::Sym(_) | Node::Const(_) => Expr::zero(),
+        Node::Num(_) | Node::Sym(_) | Node::Const(_) | Node::Big(_) => Expr::zero(),
         Node::Add(v) => Expr::add(v.iter().map(|t| diff(t, x)).collect()),
         Node::Mul(v) => {
             let mut terms = Vec::new();
@@ -61,6 +61,7 @@ pub fn diff(e: &Expr, x: &Expr) -> Expr {
                 Func::Sign | Func::KroneckerDelta => Expr::zero(),
                 Func::Heaviside => Expr::fun(Func::Dirac, u.clone()),
                 Func::Dirac => Expr::ufun("dirac", u.clone(), 1),
+                Func::Erf => Expr::int(2) / Expr::pi().sqrt() * u.powi(2).neg().exp(),
             };
             outer * du
         }
@@ -125,7 +126,7 @@ pub fn integrate(e: &Expr, x: &Expr) -> Option<Expr> {
     integrate_depth(e, x, 0)
 }
 
-fn integrate_depth(e: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
+pub(crate) fn integrate_depth(e: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
     if depth > 6 {
         return None;
     }
@@ -151,9 +152,11 @@ fn integrate_depth(e: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
     let g = Expr::mul(g);
     let c = Expr::mul(c);
     let r = table(&g, x)
+        .or_else(|| crate::integrate::early(&g, x, depth))
         .or_else(|| by_parts(&g, x, depth))
         .or_else(|| rational(&g, x))
         .or_else(|| substitution(&g, x, depth))
+        .or_else(|| crate::integrate::heuristics(&g, x, depth))
         .or_else(|| {
             let ex = expand(&g);
             (ex != g && matches!(ex.node(), Node::Add(_))).then(|| integrate_depth(&ex, x, depth + 1)).flatten()
@@ -217,6 +220,7 @@ fn table(g: &Expr, x: &Expr) -> Option<Expr> {
                 Func::Heaviside => u * &Expr::fun(Func::Heaviside, u.clone()),
                 Func::Dirac => Expr::fun(Func::Heaviside, u.clone()),
                 Func::KroneckerDelta => return None,
+                Func::Erf => u * &Expr::fun(Func::Erf, u.clone()) + u.powi(2).neg().exp() / Expr::pi().sqrt(),
             };
             Some(r / a)
         }
@@ -438,9 +442,15 @@ fn quadratic_term(b: Num, c: Num, f: &UPoly, j: usize, x: &Expr) -> Expr {
 
 /// `∫ dx / (x² + p x + q)^j` by the reduction formula.
 fn inv_quadratic_power(p: Num, q: Num, j: usize, x: &Expr) -> Expr {
-    let disc = Expr::num(Num::int(4).mul(q).sub(p.mul(p))); // > 0
+    let dn = Num::int(4).mul(q).sub(p.mul(p));
+    let disc = Expr::num(dn);
     let fe = x.powi(2) + Expr::num(p) * x.clone() + Expr::num(q);
     let lin = Expr::int(2) * x.clone() + Expr::num(p);
+    if j == 1 && dn.is_negative() {
+        // irrational real roots: log((2x + p − s)/(2x + p + s))/s with s = √(p² − 4q)
+        let s = disc.neg().sqrt();
+        return ((lin.clone() - s.clone()).log() - (lin + s.clone()).log()) / s;
+    }
     if j == 1 {
         let s = disc.sqrt();
         return Expr::int(2) / s.clone() * Expr::fun(Func::Atan, lin / s);
@@ -476,12 +486,103 @@ pub fn solve_rational_system(a: &mut [Vec<Num>]) -> Option<Vec<Num>> {
 
 /// Definite integral `∫_a^b e dx` via an antiderivative.
 pub fn integrate_definite(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Option<Expr> {
-    let f = integrate(e, x)?;
-    let r = cancel(&(subs(&f, x, b) - subs(&f, x, a)));
-    if has_infinity(&r) {
-        return None;
+    definite(e, x, a, b).ok()
+}
+
+/// `∫_a^b e dx` by the antiderivative, with limits at infinite or singular endpoints
+/// (improper integrals); an error says why there is no value (divergent, a pole inside).
+pub fn definite(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Result<Expr, String> {
+    use crate::limit::{limit, Dir};
+    let f = integrate(e, x).ok_or_else(|| format!("could not find an antiderivative of {e}"))?;
+    if let (Ok(av), Ok(bv)) = (crate::eval::eval_const(a), crate::eval::eval_const(b)) {
+        if av.re.is_finite() && bv.re.is_finite() {
+            let (lo, hi) = if av.re <= bv.re { (av.re, bv.re) } else { (bv.re, av.re) };
+            if let Some(p) = interior_singularity(e, x, lo, hi) {
+                return Err(format!("the integrand is singular at {x} = {p} inside the interval, so the integral does not converge"));
+            }
+        }
     }
-    Some(crate::algebra::simplify(&r))
+    let end = |v: &Expr, dir: Dir| -> Result<Expr, String> {
+        if has_infinity(v) {
+            return limit(&f, x, v, Dir::Both);
+        }
+        let direct = cancel(&subs(&f, x, v));
+        if !has_infinity(&direct) && !has_nan(&direct) {
+            return Ok(direct);
+        }
+        limit(&f, x, v, dir)
+    };
+    let upper_left = !matches!(crate::eval::eval_const(&(b - a)), Ok(z) if z.re < 0.0);
+    let (db, da) = if upper_left { (Dir::Left, Dir::Right) } else { (Dir::Right, Dir::Left) };
+    let r = cancel(&(end(b, db)? - end(a, da)?));
+    if has_nan(&r) {
+        return Err("the integral has no limit at an endpoint (it oscillates)".into());
+    }
+    if has_infinity(&r) {
+        return Err(format!("the integral diverges (it is {})", crate::algebra::simplify(&r)));
+    }
+    Ok(crate::algebra::simplify(&r))
+}
+
+/// Whether `e` is known to have no elementary antiderivative: `p(x)·e^(q(x))` with
+/// polynomials `p`, `q` (deg q ≥ 2) for which the Risch equation `r' + q'r = p` has no
+/// polynomial solution (`e^(x²)`, `e^(x³)`), and `sin(x)/x`-type quotients.
+pub fn non_elementary(e: &Expr, x: &Expr) -> bool {
+    let fs = e.factors();
+    let rest_poly = |skip: usize| coeffs(&Expr::mul(fs.iter().enumerate().filter(|(j, _)| *j != skip).map(|(_, f)| f.clone()).collect()), x).is_some();
+    for (i, f) in fs.iter().enumerate() {
+        match f.node() {
+            Node::Pow(b, q) if matches!(b.node(), Node::Const(Const::E)) && coeffs(q, x).is_some_and(|c| c.len() >= 3) => return rest_poly(i),
+            Node::Fun(Func::Sin | Func::Cos | Func::Sinh | Func::Cosh, u) if linear_coeff(u, x).is_some() => {
+                // trig(u)/x^k, exp(u)/x
+                let r = Expr::mul(fs.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, f)| f.clone()).collect());
+                return matches!(r.node(), Node::Pow(b, k) if b == x && k.as_num().is_some_and(|k| k.is_negative()));
+            }
+            Node::Pow(b, u) if matches!(b.node(), Node::Const(Const::E)) && linear_coeff(u, x).is_some() => {
+                let r = Expr::mul(fs.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, f)| f.clone()).collect());
+                return matches!(r.node(), Node::Pow(b, k) if b == x && k.as_num().is_some_and(|k| k.is_negative()));
+            }
+            Node::Fun(Func::Log, u) if u == x => {
+                let r = Expr::mul(fs.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, f)| f.clone()).collect());
+                return matches!(r.node(), Node::Pow(b, k) if b == f && k.as_num() == Some(Num::int(-2)));
+            }
+            _ => {}
+        }
+    }
+    matches!(e.node(), Node::Pow(b, k) if matches!(b.node(), Node::Fun(Func::Log, u) if u == x) && k.as_num() == Some(Num::int(-1)))
+}
+
+/// A real zero of a denominator of `e` strictly between `lo` and `hi`.
+fn interior_singularity(e: &Expr, x: &Expr, lo: f64, hi: f64) -> Option<Expr> {
+    let mut dens = Vec::new();
+    fn walk(e: &Expr, out: &mut Vec<Expr>) {
+        if let Node::Pow(b, p) = e.node() {
+            if p.as_num().is_some_and(|n| n.is_negative()) {
+                out.push(b.clone());
+            }
+        }
+        if let Node::Fun(Func::Log | Func::Tan, u) = e.node() {
+            out.push(u.clone()); // log(u) at u = 0 and tan only loosely
+        }
+        for c in e.args() {
+            walk(&c, out);
+        }
+    }
+    walk(e, &mut dens);
+    for d in dens {
+        if d.free_of(x) {
+            continue;
+        }
+        let Ok(roots) = crate::solve::solve(&d, x) else { continue };
+        for r in roots {
+            if let Ok(z) = crate::eval::eval_const(&r) {
+                if z.im.abs() < 1e-12 && z.re > lo + 1e-12 && z.re < hi - 1e-12 {
+                    return Some(r);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
