@@ -6,9 +6,13 @@ use crate::error::{Error, Result};
 use crate::matrix::Matrix;
 use crate::parser::parse_with_positions as parse;
 use crate::plot::Figure;
+use crate::search_path::Origin;
 use crate::value::{Function, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
+
+/// The functions of one function file, visible to each other.
+pub(crate) type LocalFunctions = Rc<HashMap<String, Rc<FuncDef>>>;
 
 pub type BuiltinFn = Rc<dyn Fn(&mut Interpreter, Vec<Value>, usize) -> Result<Vec<Value>>>;
 
@@ -45,6 +49,17 @@ pub struct Interpreter {
     pub(crate) plot_state: crate::plot_cmds::PlotState,
     /// Message of the most recent error caught by `try` (for `lasterr`).
     pub(crate) last_error: String,
+    /// Folders searched for function files (`addpath`), after the current folder.
+    pub(crate) search_path: Vec<std::path::PathBuf>,
+    pub(crate) file_cache: HashMap<std::path::PathBuf, Rc<crate::search_path::Loaded>>,
+    /// Function files by name, listed from the folders (built on first lookup).
+    pub(crate) path_index: Option<HashMap<String, std::path::PathBuf>>,
+    /// Local functions visible to the running function file (None outside one).
+    local_scopes: Vec<Option<LocalFunctions>>,
+    /// The code being run, innermost last; errors take their source line from it.
+    origins: Vec<Rc<Origin>>,
+    /// Where each function defined in running code came from.
+    func_origins: HashMap<String, Rc<Origin>>,
 }
 
 impl Default for Interpreter {
@@ -66,9 +81,16 @@ impl Interpreter {
             depth: 0,
             plot_state: Default::default(),
             last_error: String::new(),
+            search_path: Vec::new(),
+            file_cache: HashMap::new(),
+            path_index: None,
+            local_scopes: Vec::new(),
+            origins: Vec::new(),
+            func_origins: HashMap::new(),
         };
         crate::builtins::register_all(&mut it);
         crate::containers::register(&mut it);
+        crate::search_path::register(&mut it);
         crate::symbolic::register(&mut it);
         it
     }
@@ -103,10 +125,14 @@ impl Interpreter {
 
     /// Run source code; returns the printed output and the error, if any.
     pub fn run(&mut self, src: &str) -> (String, Option<Error>) {
-        let res = parse(src).and_then(|stmts| self.exec_block(&stmts));
+        self.refresh_path();
+        let origin = Rc::new(Origin { text: src.into(), file: None });
+        let res = parse(src).and_then(|stmts| self.with_origin(origin, |it| it.exec_stmts(&stmts)));
         self.frames.truncate(1);
         self.depth = 0;
         self.end_ctx.clear();
+        self.origins.clear();
+        self.local_scopes.clear();
         (std::mem::take(&mut self.output), res.err().map(|e| e.with_source(src)))
     }
 
@@ -114,7 +140,33 @@ impl Interpreter {
     /// such as `run("script.nm")` that execute code from inside a running program.
     pub fn exec_source(&mut self, src: &str) -> Result<()> {
         let stmts = parse(src).map_err(|e| e.with_source(src))?;
-        self.exec_block(&stmts).map(|_| ()).map_err(|e| e.with_source(src))
+        let origin = Rc::new(Origin { text: src.into(), file: None });
+        self.with_origin(origin, |it| it.exec_stmts(&stmts))
+    }
+
+    pub(crate) fn exec_stmts(&mut self, stmts: &[Stmt]) -> Result<()> {
+        self.exec_block(stmts).map(|_| ())
+    }
+
+    /// Run `f` as code from `origin`: an error located on a line inside it gets that
+    /// line's text (and file name) for display.
+    pub(crate) fn with_origin<T>(&mut self, origin: Rc<Origin>, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.origins.push(origin.clone());
+        let r = f(self);
+        self.origins.pop();
+        r.map_err(|mut e| {
+            if e.line.is_some() && e.info.source.is_none() {
+                e.info.file = origin.file.clone();
+                e.with_source(&origin.text)
+            } else {
+                e
+            }
+        })
+    }
+
+    /// True if `name` is a function defined in the running code.
+    pub fn has_function(&self, name: &str) -> bool {
+        self.functions.contains_key(name)
     }
 
     pub fn print(&mut self, s: &str) {
@@ -296,6 +348,9 @@ impl Interpreter {
             StmtKind::Return => return Ok(Flow::Return),
             StmtKind::Function(f) => {
                 self.functions.insert(f.name.clone(), f.clone());
+                if let Some(o) = self.origins.last() {
+                    self.func_origins.insert(f.name.clone(), o.clone());
+                }
             }
         }
         Ok(Flow::Normal)
@@ -515,8 +570,19 @@ impl Interpreter {
     // ---------------- calls ----------------
 
     pub fn call_named(&mut self, name: &str, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+        if let Some(Some(scope)) = self.local_scopes.last() {
+            if let Some(f) = scope.get(name).cloned() {
+                let scope = scope.clone();
+                let origin = self.origins.last().cloned();
+                return self.call_user_in(&f, origin, Some(scope), args, nargout);
+            }
+        }
         if let Some(f) = self.functions.get(name).cloned() {
-            return self.call_user(&f, args, nargout);
+            let origin = self.func_origins.get(name).cloned();
+            return self.call_user_in(&f, origin, None, args, nargout);
+        }
+        if let Some(path) = self.find_file(name) {
+            return self.call_file(&path, args, nargout);
         }
         if let Some(r) = crate::symbolic::overload(self, name, &args, nargout) {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
@@ -557,7 +623,13 @@ impl Interpreter {
                 let r = self.eval_multi(body, nargout);
                 self.frames.pop();
                 self.depth -= 1;
-                r
+                // the body's columns belong to where it was written; let the caller's apply
+                r.map_err(|mut e| {
+                    if e.line.is_none() {
+                        e.col = None;
+                    }
+                    e
+                })
             }
         }
     }
@@ -570,6 +642,24 @@ impl Interpreter {
         }
         self.frames.push(frame);
         Ok(())
+    }
+
+    /// Call a user function with its origin (for error lines) and its file's local functions.
+    pub(crate) fn call_user_in(
+        &mut self,
+        f: &FuncDef,
+        origin: Option<Rc<Origin>>,
+        locals: Option<LocalFunctions>,
+        args: Vec<Value>,
+        nargout: usize,
+    ) -> Result<Vec<Value>> {
+        self.local_scopes.push(locals);
+        let r = match origin {
+            Some(o) => self.with_origin(o, |it| it.call_user(f, args, nargout)),
+            None => self.call_user(f, args, nargout),
+        };
+        self.local_scopes.pop();
+        r
     }
 
     fn call_user(&mut self, f: &FuncDef, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {

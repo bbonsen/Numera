@@ -686,9 +686,15 @@ pub fn register_all(it: &mut Interpreter) {
         Ok(vec![])
     });
     it.register("clc", "clc — clear the console (no-op outside the GUI)", |_, _, _| Ok(vec![]));
-    it.register("exist", "exist(\"name\") — 1 if a variable, 2 if a function, else 0", |it, a, _| {
+    it.register("exist", "exist(\"name\") — 1 if a variable, 2 if a function (built in, defined, or a file on the path), else 0", |it, a, _| {
         let n = arg(&a, 0)?.as_str()?;
-        let r = if it.get_var(n).is_some() { 1.0 } else if it.builtin_help(n).is_some() { 2.0 } else { 0.0 };
+        let r = if it.get_var(n).is_some() {
+            1.0
+        } else if it.builtin_help(n).is_some() || it.has_function(n) || it.find_file(n).is_some() {
+            2.0
+        } else {
+            0.0
+        };
         one(Value::scalar(r))
     });
     it.register("run", "run(\"script.nm\") — run a script file in the current workspace", |it, a, _| {
@@ -709,6 +715,7 @@ pub fn register_all(it: &mut Interpreter) {
         let Some(v) = a.first() else { return it.call_named("pwd", vec![], nargout) };
         let p = v.as_str()?;
         std::env::set_current_dir(p).map_err(|e| Error::msg(format!("cannot change to `{p}`: {e}")))?;
+        it.refresh_path();
         Ok(vec![])
     });
     it.register("tic", "tic — start a stopwatch", |_, _, _| {

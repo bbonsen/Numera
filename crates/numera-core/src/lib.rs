@@ -21,6 +21,7 @@ pub mod matrix;
 pub mod notebook;
 pub mod parser;
 pub mod plot;
+mod search_path;
 mod plot_cmds;
 pub mod symbolic;
 pub mod tex;

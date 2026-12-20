@@ -207,3 +207,62 @@ fn cells() {
     let e = it.eval("c = {1, 2}; y = c + 1").unwrap_err();
     assert!(e.hint.unwrap().contains("c{1}"));
 }
+
+/// A fresh folder for function files.
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("numera-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn function_files_on_the_search_path() {
+    let dir = temp_dir("path");
+    let w = |name: &str, src: &str| std::fs::write(dir.join(name), src).unwrap();
+    w("area.nm", "function a = area(r)\n  % shadows the built-in area plot\n  a = sq(r) * pi;\nend\n\nfunction y = sq(x)\n  y = x .^ 2;\nend\n");
+    w("fact.m", "function r = fact(n)\n  if n <= 1\n    r = 1;\n  else\n    r = n * fact(n - 1);\n  end\nend\n");
+    w("bad.nm", "function y = bad(x)\n  z = 1;\n  y = x * [1 2 3];\nend\n");
+    w("setup_vals.nm", "k = 42;\nm = k + 1;\n");
+    w("twoout.nm", "function [s, p] = twoout(a, b)\n  s = a + b;\n  p = a * b;\nend\n");
+    w("mixed.nm", "function f = mixed()\n  f = 1;\nend\ndisp(2)\n");
+    let d = dir.display().to_string().replace('\\', "/");
+
+    let it = run(&format!(
+        "addpath(\"{d}\");\n\
+         a = area(2); f = fact(5); setup_vals; [s, p] = twoout(3, 4);\n\
+         h = @area; ah = h(1); c = cellfun(@area, {{1, 2}}); e = exist(\"fact\"); w = which(\"area\");"
+    ));
+    assert!((num(&it, "a")[0] - 4.0 * std::f64::consts::PI).abs() < 1e-12);
+    assert_eq!(num(&it, "f"), [120.0]);
+    assert_eq!(num(&it, "m"), [43.0], "a script file runs in the caller's workspace");
+    assert_eq!((num(&it, "s"), num(&it, "p")), (vec![7.0], vec![12.0]));
+    assert!((num(&it, "ah")[0] - std::f64::consts::PI).abs() < 1e-12);
+    assert_eq!(num(&it, "c").len(), 2);
+    assert_eq!(num(&it, "e"), [2.0]);
+    assert!(text(&it, "w").contains("shadows the built-in area"));
+
+    let mut it = Interpreter::new();
+    it.eval(&format!("addpath(\"{d}\")")).unwrap();
+    // local functions stay private to their file
+    let e = it.eval("y = sq(2)").unwrap_err();
+    assert!(e.message.contains("not defined"));
+    // errors inside a file show its line and name
+    let e = it.eval("y = bad([1 2])").unwrap_err();
+    assert_eq!(e.line, Some(3));
+    assert!(e.to_string().contains("(line 3 of bad.nm)\n  y = x * [1 2 3];\n        ^"), "{e}");
+    let e = it.eval("mixed()").unwrap_err();
+    assert!(e.message.contains("only contain functions"), "{e}");
+    // edits are picked up
+    w("fact.m", "function r = fact(n)\n  r = -1;\nend\n");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let f = std::fs::File::options().append(true).open(dir.join("fact.m")).unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(it.eval("x = fact(3)").unwrap(), "x = -1\n");
+    // without the folder on the path the builtin comes back
+    it.eval(&format!("rmpath(\"{d}\")")).unwrap();
+    assert!(it.eval("y = area(2)").is_err(), "the built-in area plot returns no value");
+    let e = it.eval("addpath(\"/no/such/folder/here\")").unwrap_err();
+    assert!(e.message.contains("not a folder"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
