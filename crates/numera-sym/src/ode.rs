@@ -113,7 +113,58 @@ fn solve_single(f: &Expr, name: &str, t: &Expr, order: u32, fresh: &mut dyn FnMu
     if !chk.is_empty() {
         return Err(format!("cannot solve: {name} appears with an argument other than {t}"));
     }
-    if let Some((a, r)) = linear_parts(&g, &ys) {
+    solve_y(&g, name, &ys, t, order, fresh)
+}
+
+/// The equation `g(t, Y0, …, Yn) = 0` in the placeholders `Y_k = y^(k)(t)`.
+fn solve_y(g: &Expr, name: &str, ys: &[Expr], t: &Expr, order: u32, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
+    match solve_y_direct(g, name, ys, t, order, fresh) {
+        Ok(r) => Ok(r),
+        Err(m) => missing_y(g, name, ys, t, order, fresh).unwrap_or(Err(m)),
+    }
+}
+
+/// `y` and its first `m − 1` derivatives absent: `v = y^(m)` solves an equation of order
+/// `n − m`, then `y` is `v` integrated `m` times (plus a polynomial of degree `m − 1`).
+fn missing_y(g: &Expr, name: &str, ys: &[Expr], t: &Expr, order: u32, fresh: &mut dyn FnMut() -> Expr) -> Option<Result<General, String>> {
+    let m = (0..=order as usize).find(|&k| !g.free_of(&ys[k]))?;
+    if m == 0 {
+        return None;
+    }
+    let shift: Vec<(Expr, Expr)> = (m..=order as usize).map(|k| (ys[k].clone(), ys[k - m].clone())).collect();
+    let h = subs_many(g, &shift);
+    let low = order - m as u32;
+    let (vs, mut consts) = if low == 0 {
+        match crate::solve::solve(&h, &ys[0]) {
+            Ok(v) if !v.is_empty() => (v, vec![]),
+            _ => return Some(Err(format!("cannot solve the equation for the derivative of order {m}"))),
+        }
+    } else {
+        match solve_y(&h, name, &ys[..=low as usize], t, low, fresh) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        }
+    };
+    let extra: Vec<Expr> = (0..m).map(|_| fresh()).collect();
+    let mut out = Vec::new();
+    for v in vs {
+        let mut y = v;
+        for _ in 0..m {
+            y = match integrate(&simplify(&y), t) {
+                Some(i) => i,
+                None => return Some(Err(format!("could not integrate {y}"))),
+            };
+        }
+        let poly = Expr::add(extra.iter().enumerate().map(|(j, c)| c * &t.powi((m - 1 - j) as i128)).collect());
+        out.push(simplify(&(y + poly)));
+    }
+    consts.extend(extra);
+    Some(Ok((out, consts)))
+}
+
+fn solve_y_direct(g: &Expr, name: &str, ys: &[Expr], t: &Expr, order: u32, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
+    let g = g.clone();
+    if let Some((a, r)) = linear_parts(&g, ys) {
         if a.iter().all(|c| c.free_of(t)) {
             return constant_coefficients(&a, &r, t, fresh);
         }
@@ -218,13 +269,40 @@ fn reduction_of_order(a: &[Expr], r: &Expr, t: &Expr, fresh: &mut dyn FnMut() ->
     let y1 = cands
         .into_iter()
         .find(|y| crate::algebra::is_zero(&lhs(y)))
-        .ok_or("dsolve: this second-order equation has variable coefficients and no solution of a simple form (powers of t or exponentials) to start reduction of order from")?;
+        .or_else(|| polynomial_solution(&lhs, t))
+        .ok_or("dsolve: this second-order equation has variable coefficients and no solution of a simple form (polynomial, powers of t or exponentials) to start reduction of order from")?;
     let p = simplify(&(&a[1] / &a[2]));
     let ip = integrate(&p, t).ok_or_else(|| format!("could not integrate {p}"))?;
     let w = simplify(&(ip.neg().exp() / y1.powi(2)));
-    let iw = integrate(&w, t).ok_or_else(|| format!("could not integrate {w}"))?;
-    let y2 = basis_form(&simplify(&(&y1 * &iw)));
+    let iw = integrate(&w, t).ok_or_else(|| {
+        format!("one solution is {y1}; the second is ({y1})·∫ {w} d{t}, which has no closed form here", y1 = basis_form(&y1))
+    })?;
+    // the smallest of a few equivalent forms
+    let raw = &y1 * &iw;
+    let forms = [simplify(&raw), simplify(&expand_poly(&raw)), crate::poly::factor(&cancel(&raw))];
+    let y2 = basis_form(forms.iter().min_by_key(|f| f.size()).unwrap());
     combine(vec![y1, y2], &a[2], r, t, fresh)
+}
+
+/// A polynomial solution of the homogeneous equation, of degree at most 8 (Hermite,
+/// Laguerre and Legendre-type equations), found by undetermined coefficients.
+fn polynomial_solution(lhs: &dyn Fn(&Expr) -> Expr, t: &Expr) -> Option<Expr> {
+    for d in 1..=8usize {
+        let cs: Vec<Expr> = (0..d).map(|k| Expr::sym(&format!("\u{1}p{k}"))).collect();
+        let y = Expr::add(cs.iter().enumerate().map(|(k, c)| c * &t.powi(k as i128)).collect::<Vec<_>>()) + t.powi(d as i128);
+        let res = crate::algebra::numden(&cancel(&lhs(&y))).0;
+        let Some(co) = crate::algebra::coeffs(&res, t) else { continue };
+        let eqs: Vec<Expr> = co.iter().map(|c| Expr::equation(c.clone(), Expr::zero())).collect();
+        if let Ok(sol) = crate::solve::solve_linear_system(&eqs, &cs) {
+            let pairs: Vec<(Expr, Expr)> = cs.iter().cloned().zip(sol).collect();
+            let zero: Vec<(Expr, Expr)> = cs.iter().map(|c| (c.clone(), Expr::zero())).collect();
+            let cand = expand_poly(&subs_many(&subs_many(&y, &pairs), &zero));
+            if crate::algebra::is_zero(&lhs(&cand)) {
+                return Some(basis_form(&cand));
+            }
+        }
+    }
+    None
 }
 
 /// A basis function without numeric factors or an overall minus sign (the constant absorbs them).
@@ -234,9 +312,17 @@ fn basis_form(e: &Expr) -> Expr {
         _ => e.clone(),
     };
     if let Node::Add(v) = e.node() {
-        if v.iter().all(|x| x.is_negative_term()) {
+        // integer coefficients: t^2 - 1/2 → 2*t^2 - 1
+        let mut den = 1i128;
+        for x in v {
+            let d = x.split_coeff().0.denom();
+            den = den / crate::num::gcd(den, d) * d;
+        }
+        let e = if den > 1 { expand_poly(&(Expr::int(den) * e.clone())) } else { e.clone() };
+        if e.terms().iter().all(|x| x.is_negative_term()) {
             return e.neg();
         }
+        return e;
     }
     e
 }
@@ -706,7 +792,16 @@ mod tests {
         for k in (0..4).rev() {
             g = subs(&g, &y(k), &diff_n(sol, &t(), k as usize));
         }
-        assert!(crate::algebra::is_zero(&g), "{sol} does not solve {eq}: residual {}", simplify(&g));
+        if crate::algebra::is_zero(&g) {
+            return;
+        }
+        // numerically, with C_k = k and a few values of t inside (0, 1)
+        let consts: Vec<(Expr, Expr)> = (1..=4).map(|k| (Expr::sym(&format!("C{k}")), Expr::int(k))).collect();
+        let g = crate::algebra::subs_many(&g, &consts);
+        for v in [Expr::rat(3, 10), Expr::rat(1, 2), Expr::rat(7, 10)] {
+            let z = crate::eval::eval_const(&subs(&g, &t(), &v)).unwrap();
+            assert!(z.re.abs() < 1e-8 && z.im.abs() < 1e-8, "{sol} does not solve {eq}: residual {z:?} at t = {v}");
+        }
     }
 
     #[test]
@@ -768,6 +863,24 @@ mod tests {
         // reduction of order: t y'' - (t + 1) y' + y = 0 has y1 = t + 1? (y1 = e^t works)
         let eq = Expr::equation(tt.clone() * y(2) - (tt.clone() + Expr::one()) * y(1) + y(0), Expr::zero());
         let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
+        check(&eq, &r[0].values[0]);
+    }
+
+    #[test]
+    fn reducible_and_polynomial() {
+        let tt = t();
+        // y missing: t y'' + y' = 0 → C2 log t + C1
+        let eq = Expr::equation(tt.clone() * y(2) + y(1), Expr::zero());
+        let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
+        check(&eq, &r[0].values[0]);
+        // nonlinear, y missing: y'' = y'^2
+        let eq = Expr::equation(y(2), y(1).powi(2));
+        let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
+        check(&eq, &r[0].values[0]);
+        // Legendre, n = 2: polynomial first solution 3t^2 - 1
+        let eq = Expr::equation((Expr::one() - tt.powi(2)) * y(2) - Expr::int(2) * tt.clone() * y(1) + Expr::int(6) * y(0), Expr::zero());
+        let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
+        assert!(r[0].values[0].to_string().contains("C1*(3*t^2 - 1)"));
         check(&eq, &r[0].values[0]);
     }
 

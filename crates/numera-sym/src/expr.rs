@@ -113,6 +113,9 @@ pub enum Node {
     Ufun(Rc<str>, Expr, u32),
     /// An arbitrary-precision decimal number (from `vpa`).
     Big(Rc<BigFloat>),
+    /// An unknown function of several variables and a partial derivative of it:
+    /// `f(x, y)` is `Pfun("f", [x, y], [0, 0])`, `∂²f/∂x∂y` has orders `[1, 1]`.
+    Pfun(Rc<str>, Vec<Expr>, Vec<u32>),
 }
 
 /// The comparison of an inequality.
@@ -209,7 +212,7 @@ fn rank(e: &Expr) -> u8 {
         Node::Num(_) | Node::Big(_) => 0,
         Node::Const(_) => 1,
         Node::Sym(_) => 2,
-        Node::Ufun(..) => 3,
+        Node::Ufun(..) | Node::Pfun(..) => 3,
         Node::Pow(..) => 4,
         Node::Mul(_) => 5,
         Node::Add(_) => 6,
@@ -253,6 +256,9 @@ impl Ord for Expr {
             (Node::Eq(a, b), Node::Eq(c, d)) => a.cmp(c).then_with(|| b.cmp(d)),
             (Node::Rel(o, a, b), Node::Rel(p, c, d)) => o.cmp(p).then_with(|| a.cmp(c)).then_with(|| b.cmp(d)),
             (Node::Ufun(f, a, k), Node::Ufun(g, b, l)) => f.cmp(g).then_with(|| k.cmp(l)).then_with(|| a.cmp(b)),
+            (Node::Pfun(f, a, k), Node::Pfun(g, b, l)) => f.cmp(g).then_with(|| k.cmp(l)).then_with(|| cmp_slices(a, b)),
+            (Node::Ufun(..), Node::Pfun(..)) => Ordering::Less,
+            (Node::Pfun(..), Node::Ufun(..)) => Ordering::Greater,
             _ => Ordering::Equal,
         }
     }
@@ -329,6 +335,10 @@ impl Expr {
         intern(Node::Rel(op, lhs, rhs))
     }
     /// The `order`-th derivative of the undefined function `name` at `arg`.
+    /// An unknown function of several variables, or a partial derivative of it.
+    pub fn pfun(name: &str, args: Vec<Expr>, orders: Vec<u32>) -> Expr {
+        intern(Node::Pfun(Rc::from(name), args, orders))
+    }
     pub fn ufun(name: &str, arg: Expr, order: u32) -> Expr {
         intern(Node::Ufun(Rc::from(name), arg, order))
     }
@@ -402,6 +412,7 @@ impl Expr {
             Node::Add(v) | Node::Mul(v) => v.clone(),
             Node::Pow(a, b) | Node::Eq(a, b) => vec![a.clone(), b.clone()],
             Node::Fun(_, a) | Node::Ufun(_, a, _) => vec![a.clone()],
+            Node::Pfun(_, a, _) => a.clone(),
             Node::Rel(_, a, b) => vec![a.clone(), b.clone()],
         }
     }
@@ -416,6 +427,7 @@ impl Expr {
             Node::Fun(f, _) => Expr::fun(*f, a[0].clone()),
             Node::Rel(o, ..) => Expr::relation(*o, a[0].clone(), a[1].clone()),
             Node::Ufun(f, _, k) => intern(Node::Ufun(f.clone(), a[0].clone(), *k)),
+            Node::Pfun(f, _, k) => intern(Node::Pfun(f.clone(), a, k.clone())),
         }
     }
     /// Apply `f` to every child, bottom-up, rebuilding the tree.

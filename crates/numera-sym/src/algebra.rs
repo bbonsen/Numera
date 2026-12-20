@@ -75,7 +75,7 @@ fn expand_with(e: &Expr, full: bool) -> Expr {
     let expand = |x: &Expr| expand_with(x, full);
     match e.node() {
         Node::Num(_) | Node::Sym(_) | Node::Const(_) | Node::Big(_) => e.clone(),
-        Node::Rel(..) | Node::Ufun(..) => e.with_args(e.args().iter().map(expand).collect()),
+        Node::Rel(..) | Node::Ufun(..) | Node::Pfun(..) => e.with_args(e.args().iter().map(expand).collect()),
         Node::Add(v) => Expr::add(v.iter().map(expand).collect()),
         Node::Mul(v) => {
             let mut acc = Expr::one();

@@ -118,7 +118,13 @@ fn solutions() {
     assert_eq!(column(&mut it, "solve(x^3 - 6*x^2 + 11*x - 6)"), ["1", "2", "3"]);
     assert_eq!(column(&mut it, "solve(exp(x) == 2)"), ["log(2)"]);
     assert_eq!(column(&mut it, "solve(a*x + b, x)"), ["-b/a"]);
-    assert_eq!(column(&mut it, "solve([x + y == 3, x - y == 1], [x y])"), ["1", "2"]);
+    shown(&mut it, "S = solve([x + y == 3, x - y == 1], [x y]);");
+    assert_eq!(ans(&mut it, "S.y"), "1");
+    // nonlinear systems: one column per unknown, a row per solution
+    shown(&mut it, "[xs, ys] = solve([x^2 + y^2 == 25, x - y == 1], [x y]);");
+    assert_eq!(column(&mut it, "xs"), ["-3", "4"]);
+    assert_eq!(column(&mut it, "ys"), ["-4", "3"]);
+    assert_eq!(column(&mut it, "solve([x*y == 6, x + y == 5], [x y]).x"), ["2", "3"]);
     // radicals for cubics and quartics: check numerically
     shown(&mut it, "r = double(solve(x^3 - 3*x + 1)); q = double(solve(x^4 - 10*x^2 + 1));");
     let r = it.get_var("r").unwrap().to_matrix().unwrap();
@@ -369,4 +375,25 @@ fn assumptions_in_simplify_and_solve() {
     shown(&mut it, "syms x");
     assert_eq!(ans(&mut it, "simplify(sqrt(x^2))"), "sqrt(x^2)");
     assert!(shown(&mut it, "solve(x^2 == 9, x)").contains("-3"));
+}
+
+#[test]
+fn phase_four_finish() {
+    let mut it = with_syms();
+    // multivariate factorization
+    assert_eq!(ans(&mut it, "factor(x^3 - y^3)"), "(x - y)*(x^2 + x*y + y^2)");
+    assert_eq!(ans(&mut it, "factor(x^2*y + x*y^2 + x + y)"), "(x*y + 1)*(x + y)");
+    // nested exponentials
+    assert_eq!(ans(&mut it, "limit(exp(x + exp(-x)) - exp(x), x, Inf)"), "1");
+    assert_eq!(ans(&mut it, "limit(exp(exp(x))/x^100, x, Inf)"), "Inf");
+    // reducible ODE (y missing)
+    shown(&mut it, "syms z(t)");
+    assert_eq!(ans(&mut it, "dsolve(t*diff(z, t, 2) + diff(z, t) == 0)"), "C2*log(t) + C1");
+    // functions of several variables
+    shown(&mut it, "syms f(u, v)");
+    assert!(shown(&mut it, "diff(f, u, v)").contains("diff(f(u, v), u, v)"));
+    assert_eq!(column(&mut it, "gradient(x^2*y, [x y])"), ["2*x*y", "x^2"]);
+    assert_eq!(ans(&mut it, "divergence([x*y; y], [x y])"), "y + 1");
+    assert_eq!(column(&mut it, "curl([-y; x; 0], [x y a])"), ["0", "0", "2"]);
+    assert_eq!(ans(&mut it, "laplacian(x^2 + y^2, [x y])"), "4");
 }

@@ -24,7 +24,7 @@
     ["Typeset math", "latex show"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift posixtime datenum exceltime isdatetime isduration isnat"],
-    ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden diff int taylor solve jacobian hessian isAlways vpa double matlabFunction sym2poly poly2sym symvar"],
+    ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn"],
     ["Simulation", "simulate"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
@@ -237,7 +237,15 @@ factor(x^4 + 4)</pre>
 <pre class="ex">syms x
 show("\\frac{d}{dx}\\sin^2 x", diff(sin(x)^2, x))</pre>
 <p><code>show</code> typesets a result; <code>latex(f)</code> gives its LaTeX source.
-Rational functions of <code>s</code> convert to transfer functions with <code>tf(f)</code>.</p>`,
+Rational functions of <code>s</code> convert to transfer functions with <code>tf(f)</code>.</p>
+<pre class="ex">syms y(t)
+dsolve(diff(y, t, 2) + y == 0, y(0) == 1)
+S = solve([x^2 + a^2 == 25, x - a == 1], [x a])
+limit(exp(x + exp(-x)) - exp(x), x, Inf)
+gradient(x^2*a, [x a])</pre>
+<p>Systems return a struct (<code>S.x</code>), or one column per unknown with
+<code>[xs, as] = solve(...)</code>. <code>syms f(x, y)</code> declares an unknown function of
+several variables.</p>`,
     },
     {
       id: "control",

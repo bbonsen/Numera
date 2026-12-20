@@ -22,7 +22,7 @@ fn degree(e: &Expr) -> f64 {
         Node::Mul(v) => v.iter().map(degree).sum(),
         Node::Add(v) => v.iter().map(degree).fold(0.0, f64::max),
         Node::Eq(..) | Node::Rel(..) => 0.0,
-        Node::Ufun(..) => 1.0,
+        Node::Ufun(..) | Node::Pfun(..) => 1.0,
     }
 }
 
@@ -222,6 +222,7 @@ fn text_p(e: &Expr) -> (String, u8) {
         Node::Eq(a, b) => (format!("{} == {}", text(a, P_ADD), text(b, P_ADD)), P_EQ),
         Node::Rel(o, a, b) => (format!("{} {} {}", text(a, P_ADD), o.op(), text(b, P_ADD)), P_EQ),
         Node::Ufun(f, a, k) => (ufun_text(f, a, *k, &text(a, P_EQ)), P_ATOM),
+        Node::Pfun(f, a, k) => (pfun_text(f, a, k, &|x| text(x, P_EQ)), P_ATOM),
         Node::Add(_) => {
             let mut s = String::new();
             for (i, t) in display_terms(e).iter().enumerate() {
@@ -262,6 +263,23 @@ fn text_p(e: &Expr) -> (String, u8) {
         }
         Node::Fun(f, a) => (format!("{}({})", f.name(), text(a, P_EQ)), P_ATOM),
     }
+}
+
+/// `f(x, y)`, and partial derivatives as MATLAB prints them: `diff(f(x, y), x, y)` (the
+/// variables listed once per order; arguments that are not symbols use their position).
+fn pfun_text(f: &str, a: &[Expr], k: &[u32], show: &dyn Fn(&Expr) -> String) -> String {
+    let call = format!("{f}({})", a.iter().map(show).collect::<Vec<_>>().join(", "));
+    if k.iter().all(|&o| o == 0) {
+        return call;
+    }
+    let mut vars = Vec::new();
+    for (i, &o) in k.iter().enumerate() {
+        let name = if a[i].as_sym().is_some() { show(&a[i]) } else { format!("#{}", i + 1) };
+        for _ in 0..o {
+            vars.push(name.clone());
+        }
+    }
+    format!("diff({call}, {})", vars.join(", "))
 }
 
 /// `y(t)`, `diff(y(t), t, 2)` style is reserved for derivatives in the function's own
@@ -427,6 +445,21 @@ fn tex_p(e: &Expr) -> (String, u8) {
                 crate::expr::Cmp::Ne => "\\ne",
             };
             (format!("{} {op} {}", tex(a, P_ADD), tex(b, P_ADD)), P_EQ)
+        }
+        Node::Pfun(f, a, k) => {
+            let call = format!("{}{}", latex_name(f), paren(&a.iter().map(|x| tex(x, P_EQ)).collect::<Vec<_>>().join(", ")));
+            let n: u32 = k.iter().sum();
+            if n == 0 {
+                return (call, P_ATOM);
+            }
+            let mut den = String::new();
+            for (i, &o) in k.iter().enumerate() {
+                if o > 0 {
+                    den += &format!("\\partial {}{}", tex(&a[i], P_POW), if o > 1 { format!("^{{{o}}}") } else { String::new() });
+                }
+            }
+            let top = if n > 1 { format!("\\partial^{{{n}}}") } else { "\\partial".to_string() };
+            (format!("\\frac{{{top}}}{{{den}}}{call}"), P_ATOM)
         }
         Node::Ufun(f, a, k) => {
             if &**f == "dirac" {

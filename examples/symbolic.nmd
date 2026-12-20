@@ -181,3 +181,29 @@ simplify(sqrt(r^2) + log(r^3))
 solve(r^2 == 9, r)
 assumptions()
 ```
+
+## Several unknowns and several variables
+
+Nonlinear systems are solved by elimination; one output gives a struct:
+
+```numera
+syms u v
+S = solve([u^2 + v^2 == 25, u - v == 1], [u v]);
+[S.u, S.v]
+factor(u^3 - v^3)
+```
+
+Vector calculus on fields of several variables, and an unknown function `f(u, v)`:
+
+```numera
+gradient(u^2*v, [u v])
+curl([-v; u; 0], [u v r])
+syms f(u, v)
+diff(f, u, v)
+```
+
+Limits with exponentials inside exponentials:
+
+```numera
+limit(exp(u + exp(-u)) - exp(u), u, Inf)
+```
