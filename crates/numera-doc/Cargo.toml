@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 numera-core.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
+resvg = { version = "0.47", default-features = false, features = ["text", "system-fonts"] }
 typst = "0.15.1"
 typst-assets = { version = "0.15.1", features = ["fonts"] }
 typst-layout = "0.15.1"

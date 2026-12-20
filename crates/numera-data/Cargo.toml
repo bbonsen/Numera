@@ -1,0 +1,11 @@
+[package]
+name = "numera-data"
+description = "Numera tables in Parquet and Arrow IPC files (arrow-rs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+numera-core.workspace = true
+arrow = { version = "60", default-features = false, features = ["ipc", "ipc_compression"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "lz4", "flate2", "flate2-rust_backend"] }

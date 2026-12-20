@@ -10,17 +10,17 @@
   const GROUPS = [
     ["Workspace & output", "help disp printf fprintf sprintf num2str str2num mat2str class exist who whos clear clc tic toc error feval run cd pwd"],
     ["Constants", "pi e eps Inf inf NaN nan true false"],
-    ["Strings", "strcmp strcat upper lower matches"],
+    ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double"],
     ["Creating & shaping arrays", "zeros ones eye rand randn rng linspace meshgrid repmat diag reshape horzcat transpose size length numel isempty find sort"],
     ["Elementary math", "abs sign sqrt exp log log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh hypot floor ceil round fix mod rem deg2rad rad2deg isnan"],
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol pinv expm dot cross"],
     ["Polynomials, integrals & ODEs", "poly roots polyval conv trapz ode45"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot contour contourf imagesc heatmap surf mesh quiver polarplot semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot contour contourf imagesc heatmap surf mesh quiver polarplot semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
     ["Typeset math", "latex show"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden diff int taylor solve jacobian hessian isAlways vpa double matlabFunction sym2poly poly2sym symvar"],
-    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv"],
+    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade"],
     ["Simulation", "simulate"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 

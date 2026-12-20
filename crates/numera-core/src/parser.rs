@@ -489,6 +489,7 @@ impl Parser {
         match self.next() {
             Tok::Num(v) => Ok(Expr::Num(v)),
             Tok::Str(s) => Ok(Expr::Str(s)),
+            Tok::DStr(s) => Ok(Expr::DStr(s)),
             Tok::Ident(s) if s == "end" && self.index_depth > 0 => Ok(Expr::End),
             Tok::Ident(s) if KEYWORDS.contains(&s.as_str()) => {
                 Err(self.err(&format!("Unexpected keyword `{s}`")))
@@ -557,7 +558,7 @@ impl Parser {
 fn describe(t: &Tok) -> String {
     match t {
         Tok::Num(v) => format!("number `{v}`"),
-        Tok::Str(s) => format!("string \"{s}\""),
+        Tok::Str(s) | Tok::DStr(s) => format!("string \"{s}\""),
         Tok::Ident(s) => format!("`{s}`"),
         Tok::Op(o) => format!("`{o}`"),
         Tok::Newline => "end of line".into(),

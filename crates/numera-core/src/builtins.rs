@@ -585,6 +585,7 @@ pub fn register_all(it: &mut Interpreter) {
     it.register("disp", "disp(x) — print a value without its name", |it, a, _| {
         let s = match arg(&a, 0)? {
             Value::Str(s) => format!("{s}\n"),
+            Value::Strs(a) => crate::strings::grid(a, ""),
             Value::Func(f) => format!("{}\n", f.describe()),
             Value::Sys(s) => s.display(""),
             Value::Table(t) => t.display(""),
@@ -620,18 +621,6 @@ pub fn register_all(it: &mut Interpreter) {
         let s = arg(&a, 0)?.as_str()?;
         one(Value::scalar(s.trim().parse().map_err(|_| Error::msg(format!("`{s}` is not a number")))?))
     });
-    it.register("strcat", "strcat(a, b, ...) — concatenate strings", |_, a, _| {
-        let mut s = String::new();
-        for v in &a {
-            match v {
-                Value::Str(x) => s.push_str(x),
-                v => s.push_str(&fmt_num(v.as_scalar()?)),
-            }
-        }
-        one(Value::Str(s))
-    });
-    it.register("upper", "upper(s) — uppercase", |_, a, _| one(Value::Str(arg(&a, 0)?.as_str()?.to_uppercase())));
-    it.register("lower", "lower(s) — lowercase", |_, a, _| one(Value::Str(arg(&a, 0)?.as_str()?.to_lowercase())));
     it.register("strcmp", "strcmp(a, b) — true if the strings are equal", |_, a, _| {
         one(Value::boolean(matches!((arg(&a, 0)?, arg(&a, 1)?), (Value::Str(x), Value::Str(y)) if x == y)))
     });
@@ -730,6 +719,7 @@ pub fn register_all(it: &mut Interpreter) {
     // ---- plotting and tables ----
     crate::plot_cmds::register(it);
     crate::data::builtins::register(it);
+    crate::strings::register(it);
 
     crate::control::register(it);
 }

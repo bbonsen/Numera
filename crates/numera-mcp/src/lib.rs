@@ -26,6 +26,7 @@ impl Default for Server {
 fn value_to_json(v: &Value) -> Json {
     match v {
         Value::Str(s) => json!(s),
+        Value::Strs(a) => json!((0..a.rows).map(|r| (0..a.cols).map(|c| a.get(r, c)).collect::<Vec<_>>()).collect::<Vec<_>>()),
         Value::Func(f) => json!(f.describe()),
         Value::Sys(s) => json!(s.display("").trim_end()),
         Value::Table(t) => json!(t.display("").trim_end()),
@@ -54,6 +55,7 @@ impl Server {
     pub fn new() -> Self {
         let mut interp = Interpreter::new();
         numera_sim::register(&mut interp);
+        numera_data::register(&mut interp);
         Server { interp, figure_dir: std::env::temp_dir().join("numera-figures"), figure_count: 0 }
     }
 

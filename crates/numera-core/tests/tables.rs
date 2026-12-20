@@ -55,8 +55,10 @@ fn add_columns_and_write_back() {
     // a new table from columns
     it.eval("S = table(\"x\", [3 1 2], \"tag\", \"c, a, b\"); S = sortrows(S, \"x\");").unwrap();
     assert_eq!(num(&mut it, "S.x'"), [1.0, 2.0, 3.0]);
-    let e = it.eval("T.name").unwrap_err();
-    assert!(e.message.contains("holds text") && e.hint.unwrap().contains("matches"));
+    // text columns come out as string arrays, and filter with ==
+    assert_eq!(it.eval("class(T.name)").unwrap(), "ans = string\n");
+    assert_eq!(num(&mut it, "size(T.name)"), [5.0, 1.0]);
+    assert_eq!(num(&mut it, "height(T(T.city == \"Paris\", :))"), [2.0]);
 }
 
 #[test]
@@ -103,7 +105,7 @@ fn summary_and_errors() {
     let e = it.eval("readtable(\"no/such/file.csv\")").unwrap_err();
     assert!(e.message.contains("cannot read"));
     let e = it.eval("readtable(\"data.parquet\")").unwrap_err();
-    assert!(e.message.contains("not supported yet"));
+    assert!(e.message.contains("need the numera-data crate"), "{}", e.message);
     let e = it.eval("T(9, :)").unwrap_err();
     assert!(e.message.contains("Row 9 out of bounds"));
     let e = it.eval("T.bad = [1 2]").unwrap_err();

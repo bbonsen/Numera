@@ -35,6 +35,8 @@ pub enum UnOp {
 pub enum Expr {
     Num(f64),
     Str(String),
+    /// Double-quoted string literal: like `Str`, but `["a" "b"]` makes a string array.
+    DStr(String),
     Ident(String),
     /// Bare `:` inside an index, meaning "all".
     Colon,

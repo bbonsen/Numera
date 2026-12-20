@@ -9,6 +9,8 @@
 //! quiver), `pie`, `polar` and `surface` (surf/mesh).
 
 mod colormap;
+pub mod export;
+pub mod interact;
 mod field;
 mod layer;
 mod marks;
@@ -150,16 +152,20 @@ fn log_ticks(lo: f64, hi: f64) -> (Vec<f64>, Vec<f64>) {
     let (e0, e1) = (lo.ceil() as i32, hi.floor() as i32);
     let every = ((e1 - e0) / 8 + 1).max(1);
     let major: Vec<f64> = (e0..=e1).filter(|e| (e - e0) % every == 0).map(|e| e as f64).collect();
+    let mut major = major;
     let mut minor = Vec::new();
     if hi - lo <= 7.0 {
+        // with few decades in view (a zoomed Bode plot), label 2× and 5× too
+        let label_more = major.len() < 3;
         for e in (lo.floor() as i32)..=(hi.ceil() as i32) {
             for k in 2..10 {
                 let v = e as f64 + (k as f64).log10();
                 if v > lo && v < hi {
-                    minor.push(v);
+                    if label_more && (k == 2 || k == 5) { major.push(v) } else { minor.push(v) }
                 }
             }
         }
+        major.sort_by(f64::total_cmp);
     }
     (major, minor)
 }
@@ -334,14 +340,14 @@ impl Figure {
                 let (r, c) = (k / n, k % n);
                 let y = head + row_h[..r].iter().sum::<f64>();
                 let _ = write!(s, r#"<g transform="translate({:.1} {y:.1})">"#, c as f64 * cw);
-                p.draw_panel(&mut s, 0.0, cw, row_h[r], k);
+                p.draw_panel(&mut s, 0.0, cw, row_h[r], k, &k.to_string());
                 s.push_str("</g>");
             }
             self.draw_title(&mut s, w);
         } else if self.panels.is_empty() {
             let (w, h) = self.size.unwrap_or((640.0, 400.0));
             header(&mut s, w, h);
-            self.draw_panel(&mut s, 0.0, w, h, 0);
+            self.draw_panel(&mut s, 0.0, w, h, 0, "");
         } else {
             let (w, ph) = match self.size {
                 Some((w, h)) => (w, (h - head) / self.panels.len() as f64),
@@ -350,7 +356,7 @@ impl Figure {
             let h = head + ph * self.panels.len() as f64;
             header(&mut s, w, h);
             for (i, p) in self.panels.iter().enumerate() {
-                p.draw_panel(&mut s, head + ph * i as f64, w, ph, i);
+                p.draw_panel(&mut s, head + ph * i as f64, w, ph, i, &i.to_string());
             }
             self.draw_title(&mut s, w);
         }
@@ -364,8 +370,9 @@ impl Figure {
         }
     }
 
-    /// Draw one plot (of whatever kind) into the box [0, w] × [top, top + h].
-    fn draw_panel(&self, s: &mut String, top: f64, w: f64, h: f64, index: usize) {
+    /// Draw one plot (of whatever kind) into the box [0, w] × [top, top + h]. `path` names
+    /// the panel for interaction (see `plot::interact`).
+    fn draw_panel(&self, s: &mut String, top: f64, w: f64, h: f64, index: usize, path: &str) {
         if self.is_blank() {
             return;
         }
@@ -379,7 +386,7 @@ impl Figure {
             let head = if self.title.is_some() { 26.0 } else { 0.0 };
             let ph = (h - head) / self.panels.len() as f64;
             for (i, p) in self.panels.iter().enumerate() {
-                p.draw_panel(s, top + head + ph * i as f64, w, ph, index * 16 + i);
+                p.draw_panel(s, top + head + ph * i as f64, w, ph, index * 16 + i, &format!("{path}.{i}"));
             }
             if let Some(t) = &self.title {
                 s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 20.0), 14.0, Anchor::Middle, "#111827", r#" font-weight="600""#));
@@ -396,7 +403,7 @@ impl Figure {
         if self.polar {
             return polar::draw(self, s, top, w, h);
         }
-        self.draw_axes(s, top, w, h, index);
+        self.draw_axes(s, top, w, h, index, path);
     }
 
     /// Data range in axis units: (x0, x1, y0, y1), before padding.
@@ -562,7 +569,7 @@ impl Figure {
     }
 
     /// Draw this figure's axes, series and labels into the box [0, w] × [top, top + h].
-    fn draw_axes(&self, s: &mut String, top: f64, w: f64, h: f64, index: usize) {
+    fn draw_axes(&self, s: &mut String, top: f64, w: f64, h: f64, index: usize, path: &str) {
         let cbar = self.layers.iter().find_map(Layer::colorbar);
         let entries = self.legend_entries();
         let outside = self.legend_loc == LegendLoc::Outside && !entries.is_empty();
@@ -641,6 +648,7 @@ impl Figure {
         if let Some(t) = &self.ylabel {
             s.push_str(&svg_label(t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, "#111827", ""));
         }
+        interact::axes_marker(s, &ax, path);
     }
 
     /// Tick positions (axis units), minor ticks and labels for the x (`is_x`) or y axis.

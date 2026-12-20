@@ -13,6 +13,7 @@ use crate::plot::{
     parse_color, parse_linespec, Boxes, ErrorBar, Field, FieldKind, Figure, Hist, Layer, LegendLoc, Marker, Pie, PlotKind, Quiver, Series,
     Style, Surface,
 };
+use crate::plot::export::{self, ImageFormat};
 use crate::value::Value;
 
 #[derive(Debug, Default)]
@@ -123,7 +124,7 @@ fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
         "xlabel" => fig.xlabel = Some(str_of(val, "the x label")?),
         "ylabel" => fig.ylabel = Some(str_of(val, "the y label")?),
         "grid" => fig.grid = str_of(val, "grid")? != "off",
-        "legend" => set_legend(fig, &labels(&str_of(val, "the legend")?)),
+        "legend" => set_legend(fig, &crate::strings::label_list(val)?),
         "location" | "legendlocation" => {
             let s = str_of(val, "the legend location")?;
             fig.legend_loc = LegendLoc::parse(&s)
@@ -580,7 +581,7 @@ fn pie(a: Vec<Value>) -> Result<Figure> {
     }
     apply_options(&mut fig, &a[k..], |_, key, val| {
         if key == "labels" {
-            lbls = labels(&str_of(val, "the labels")?);
+            lbls = crate::strings::label_list(val)?;
             return Ok(true);
         }
         Ok(false)
@@ -643,7 +644,7 @@ fn boxplot(a: Vec<Value>) -> Result<Figure> {
     }
     apply_options(&mut fig, &a[split..], |_, key, val| {
         if key == "labels" {
-            names = labels(&str_of(val, "the labels")?);
+            names = crate::strings::label_list(val)?;
             return Ok(true);
         }
         Ok(false)
@@ -861,7 +862,107 @@ fn on_off(a: &[Value], current: bool) -> Result<bool> {
     }
 }
 
+/// `saveas(fig, file)` / `print -dpng file` / `exportgraphics(fig, file)`: write figure
+/// `index` (0-based) of this cell.
+fn save_figure(it: &mut Interpreter, index: Option<usize>, path: &str, format: Option<ImageFormat>, dpi: Option<f64>) -> Result<()> {
+    if it.figures.is_empty() {
+        return Err(Error::msg("there is no figure to save yet").hint("make a plot first, then save it in the same cell"));
+    }
+    let k = index.unwrap_or(it.figures.len() - 1);
+    let fig = it.figures.get(k).ok_or_else(|| {
+        Error::msg(format!("there is no figure {}", k + 1)).hint(format!("this cell has made {} figure(s); gcf is the current one", it.figures.len()))
+    })?;
+    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).and_then(ImageFormat::parse);
+    let format = format.or(ext).unwrap_or(ImageFormat::Png);
+    // a file name without an extension gets the format's
+    let path = if ext.is_none() { format!("{path}.{}", format.extension()) } else { path.to_string() };
+    let scale = dpi.map_or(2.0, |d| d / 96.0);
+    if !(0.25..=10.0).contains(&scale) {
+        return Err(Error::msg("the resolution must be between 24 and 960 dpi"));
+    }
+    let bytes = export::export(&fig.to_svg(), format, scale).map_err(Error::msg)?;
+    std::fs::write(&path, bytes).map_err(|e| Error::msg(format!("cannot write \"{path}\": {e}")))?;
+    Ok(())
+}
+
+/// A figure number argument (from `gcf`), 1-based.
+fn figure_index(v: &Value) -> Result<usize> {
+    let n = v.as_scalar().map_err(|_| Error::msg("the first argument must be a figure number, e.g. gcf"))?;
+    if n < 1.0 || n.fract() != 0.0 {
+        return Err(Error::msg("figure numbers are 1, 2, …").hint("use gcf for the current figure"));
+    }
+    Ok(n as usize - 1)
+}
+
+fn register_export(it: &mut Interpreter) {
+    it.register("gcf", "gcf — the number of the current figure (for saveas and exportgraphics)", |it, _, _| {
+        if it.figures.is_empty() {
+            return Err(Error::msg("there is no figure yet").hint("make a plot first"));
+        }
+        Ok(vec![Value::scalar(it.figures.len() as f64)])
+    });
+    it.register(
+        "saveas",
+        "saveas(gcf, \"plot.png\") — save a figure as PNG, PDF or SVG (by extension, or saveas(gcf, \"name\", \"pdf\"));\n  saveas(\"plot.svg\") saves the current figure",
+        |it, a, _| {
+            let (index, rest) = match a.first() {
+                Some(Value::Str(_)) => (None, &a[..]),
+                Some(v) => (Some(figure_index(v)?), &a[1..]),
+                None => return Err(Error::msg("give a file name: saveas(gcf, \"plot.png\")")),
+            };
+            let path = str_of(rest.first().ok_or_else(|| Error::msg("missing the file name"))?, "the file name")?;
+            let format = match rest.get(1) {
+                Some(v) => {
+                    let f = str_of(v, "the format")?;
+                    Some(ImageFormat::parse(&f).ok_or_else(|| Error::msg(format!("unknown format \"{f}\"")).hint("use png, pdf or svg"))?)
+                }
+                None => None,
+            };
+            save_figure(it, index, &path, format, None)?;
+            none()
+        },
+    );
+    it.register(
+        "print",
+        "print -dpng plot.png — save the current figure; devices -dpng, -dpdf, -dsvg; -r300 sets the PNG resolution in dpi.\n  Function form: print(\"-dpdf\", \"plot.pdf\")",
+        |it, a, _| {
+            let (mut path, mut format, mut dpi) = (None, None, None);
+            for v in &a {
+                let s = str_of(v, "a print option")?;
+                if let Some(d) = s.strip_prefix("-r") {
+                    dpi = Some(d.parse::<f64>().map_err(|_| Error::msg(format!("bad resolution \"{s}\"")).hint("e.g. -r300"))?);
+                } else if s.starts_with("-d") {
+                    format = Some(ImageFormat::parse(&s).ok_or_else(|| Error::msg(format!("unknown device \"{s}\"")).hint("use -dpng, -dpdf or -dsvg"))?);
+                } else if s.starts_with('-') {
+                    return Err(Error::msg(format!("unknown print option \"{s}\"")).hint("options are -dpng, -dpdf, -dsvg and -r<dpi>"));
+                } else {
+                    path = Some(s);
+                }
+            }
+            let path = path.ok_or_else(|| Error::msg("give a file name: print -dpng plot.png"))?;
+            save_figure(it, None, &path, format, dpi)?;
+            none()
+        },
+    );
+    it.register(
+        "exportgraphics",
+        "exportgraphics(gcf, \"plot.png\") — save a figure (PNG, PDF or SVG by extension); option \"Resolution\", 300 (dpi, PNG)",
+        |it, a, _| {
+            let index = figure_index(a.first().ok_or_else(|| Error::msg("give exportgraphics(gcf, \"plot.png\")"))?)?;
+            let path = str_of(a.get(1).ok_or_else(|| Error::msg("missing the file name"))?, "the file name")?;
+            let dpi = match (a.get(2), a.get(3)) {
+                (Some(k), Some(v)) if str_of(k, "an option")?.eq_ignore_ascii_case("resolution") => Some(v.as_scalar()?),
+                (None, _) => None,
+                _ => return Err(Error::msg("the only option is \"Resolution\", dpi")),
+            };
+            save_figure(it, Some(index), &path, None, dpi)?;
+            none()
+        },
+    );
+}
+
 pub fn register(it: &mut Interpreter) {
+    register_export(it);
     for (name, kind, help) in [
         ("plot", PlotKind::Line, "plot(x, y, ...) — line plot. Several series: plot(x, [y1; y2]) or plot(x1, y1, \"r--\", x2, y2, \"bo\").\n  From a table: plot(T, \"xcol\", \"ycol\"). Line specs: colour r g b c m y k, line - -- : -., marker o s d + x * ^ v .\n  Options as name/value pairs: \"title\", \"xlabel\", \"ylabel\", \"legend\" (comma-separated), \"location\", \"grid\" (\"on\"/\"off\"),\n  \"xlim\", \"ylim\", \"axis\" (\"equal\"), \"size\" ([w h] pixels), \"color\", \"linestyle\", \"marker\", \"linewidth\", \"xscale\"/\"yscale\" (\"log\")."),
         ("scatter", PlotKind::Scatter, "scatter(x, y, ...) — scatter plot; scatter(T, \"x\", \"y\"); same options as plot"),
@@ -1051,6 +1152,11 @@ pub fn register(it: &mut Interpreter) {
             let mut names = Vec::new();
             let mut i = 0;
             while i < a.len() {
+                if let Value::Strs(arr) = &a[i] {
+                    names.extend(arr.data.iter().cloned());
+                    i += 1;
+                    continue;
+                }
                 let s = str_of(&a[i], "a legend entry")?;
                 if s.eq_ignore_ascii_case("location") {
                     let loc = str_of(a.get(i + 1).ok_or_else(|| Error::msg("\"location\" needs a value"))?, "the location")?;

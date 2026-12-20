@@ -9,6 +9,7 @@
 //! into MathML, both through `numera_core::tex`, the parser that also draws formulas in the
 //! app. Figures made by `show()` are recognised and exported as real formulas, not pictures.
 
+pub mod image;
 pub mod odt;
 pub mod pdf;
 

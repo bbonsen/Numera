@@ -204,11 +204,13 @@ function renderOutputs(cell) {
     pre.textContent = cell.error;
     box.appendChild(pre);
   }
-  for (const svg of cell.figures) {
+  cell.figures.forEach((svg, i) => {
     const f = document.createElement("figure");
     f.innerHTML = svg; // produced by Numera's own SVG renderer
     box.appendChild(f);
-  }
+    // figures from this session can be zoomed, panned and read (figures.js)
+    Figures.attach(f, cell.figureIds && cell.figureIds[i], call, (s) => { cell.figures[i] = s; });
+  });
   $(".count", cell.el).textContent = cell.count ? `[${cell.count}]` : "";
 }
 
@@ -292,6 +294,7 @@ async function runCell(cell) {
     cell.output = r.output;
     cell.error = r.error ? r.error.message : null;
     cell.figures = r.figures;
+    cell.figureIds = r.figure_ids || [];
     renderOutputs(cell);
     return !r.error;
   } catch (e) {
@@ -653,11 +656,12 @@ async function consoleRunNow(code) {
     const r = await run(code);
     if (r.output) logConsole("out", r.output.replace(/\n+$/, ""));
     if (r.error) logConsole("err", r.error.message);
-    for (const svg of r.figures) {
+    r.figures.forEach((svg, i) => {
       const d = document.createElement("div");
       d.innerHTML = svg;
       $("#consoleLog").appendChild(d);
-    }
+      Figures.attach(d, r.figure_ids && r.figure_ids[i], call);
+    });
     $("#consoleLog").scrollTop = $("#consoleLog").scrollHeight;
   } catch (e) {
     logConsole("err", String(e));

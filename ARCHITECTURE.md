@@ -45,7 +45,7 @@ numera/
 │   ├── numera-cli/       `numera` binary: repl, run, notebook, sim, codegen, mcp     [MVP done]
 │   ├── numera-sym/       computer algebra system (no dependencies)                   [phase 4.1 done]
 │   ├── (data)            tables, CSV IO, sort/group/join                            [phase 3: numera-core::data]
-│   ├── numera-data/      Parquet/Arrow/HDF5/MAT readers via Polars, lazy queries     [planned]
+│   ├── numera-data/      Parquet and Arrow IPC tables (arrow-rs); HDF5/MAT later     [phase 3 done]
 │   └── numera-app/       desktop GUI (Tauri 2; UI in /ui)                            [MVP done]
 ```
 
@@ -289,9 +289,31 @@ quiver), `pie`, `polar`, `surface` (surf/mesh), `style` (line specs and markers)
   front (painter's algorithm); there is no lighting or interactive rotation yet.
 - Every plot type has a test that checks for well-formed SVG and the expected elements
   (`numera-core/tests/plots.rs`).
+- **Files:** `saveas(gcf, "plot.png")`, `print -dpng plot.png` (devices `-dpng`, `-dpdf`,
+  `-dsvg`, resolution `-r300`) and `exportgraphics(gcf, "plot.pdf", "Resolution", 300)`.
+  numera-core writes SVG itself (`plot/export.rs`) and hands PNG and PDF to an exporter that
+  `numera-doc` installs (`numera-doc/src/image.rs`), so numera-core gains no dependency:
+  PNG through `resvg` (already in the build through Typst) with the system fonts plus Typst's
+  bundled ones, PDF as a one-page Typst document. For the PDF, text is first turned into
+  outlines with the same fonts as the PNG, because Typst would set SVG text in its own serif
+  fonts; the PDF is vector graphics but its text cannot be selected. resvg cannot slant fonts,
+  so a small font resolver picks a family with a real italic face for math letters.
+- **Interactive plots in the app** (`ui/figures.js`): the renderer ends every cartesian plot
+  area with an invisible `<rect class="nm-axes" data-path data-axes="x0 x1 y0 y1 xlog ylog
+  yrev">` (`plot/interact.rs`), so the app maps the mouse to data values; resvg, Typst and
+  browsers ignore it. The kernel keeps the last 200 figures of the session. `figure_view`
+  redraws one with new limits, so ticks, labels and clipping are recomputed in Rust rather
+  than faked with a CSS transform; stacked panels share x, so zooming a Bode magnitude plot
+  zooms its phase plot too. `figure_pick` returns the nearest data point, or the value read
+  off a line between samples. Gestures: hover for the readout, drag to pan, Shift+drag to zoom
+  to a box, Ctrl/⌘+scroll or pinch to zoom at the cursor (plain scrolling still scrolls the
+  notebook), double-click or ⟲ to reset. This covers every plot made of cartesian axes,
+  including `bode`, `step`, `nyquist`, `rlocus`, heatmaps and subplots; pie, polar and 3-D
+  plots stay static. Figures in a notebook opened from disk are static until the cell is run
+  again; the zoomed view is what a later save stores.
 
-Not done yet: interactive rendering in the app, PNG/PDF output, WebGL and `wgpu` 3-D, `violin`,
-`pzmap`, colormaps other than viridis, `colorbar` options, date axes, annotations.
+Not done yet: WebGL for very large series and `wgpu` 3-D, rotating 3-D plots, `violin`, `pzmap`,
+colormaps other than viridis, `colorbar` options, date axes, annotations.
 
 ---
 
@@ -313,12 +335,33 @@ quoted fields, delimiter auto-detection), `table`, `array2table`, `table2array`,
 join), `removevars`. Plot builtins accept `plot(T, "x", "y")`, and text columns become labelled
 categories (`bar(T, "city", "pop")`, `boxplot(T, "v", "group")`, `heatmap(T, "a", "b")`).
 
-Polars is not used yet. It is a large dependency (hundreds of crates and several minutes of
-extra build time), it could not be checked here on Linux and Windows, and the language has
-no string arrays yet to hold text columns outside tables. The plan is a `numera-data` crate,
-behind a cargo feature, that reads Parquet and Arrow IPC with Polars (or `arrow`/`parquet`)
-into the same `Table`; `readtable` already gives a clear error for those extensions. Also
-not done: lazy queries, out-of-core data, HDF5/MAT/Excel, dates, categorical types, string arrays.
+**Parquet and Arrow IPC** are in the `numera-data` crate, which plugs a reader and a writer
+into numera-core's format registry (`data::register_format`); `readtable`/`writetable` pick
+them by extension (`.parquet`, `.arrow`, `.feather`, `.ipc`). Numeric, boolean and decimal
+columns become numbers (null → NaN), text stays text (null → empty), and other types (dates,
+timestamps, durations) are read as their text form; tables are written as Float64 and Utf8
+columns, Parquet with zstd. Snappy, zstd, LZ4 and gzip Parquet files and LZ4/zstd Feather
+files are read. The CLI, the kernel (app) and the MCP server register it.
+
+It uses the `arrow` and `parquet` crates rather than Polars. Both build cleanly; measured on
+the same machine, a fresh build of Polars with just `parquet`, `ipc` and the data types needs
+350 crates, 35 s and 4.2 GB of `target/`, against 95 crates, 17 s and 1 GB for arrow-rs. Numera
+only needs file I/O here (its own `Table` sorts, groups and joins), so Polars' query engine
+would be weight without use. If lazy or out-of-core queries come, Polars can be added behind
+a feature in this crate, reading into the same `Table`.
+
+**String arrays** (`numera_core::strings`, `Value::Strs`): `["a" "b"]` makes a string array
+when an element is a double-quoted literal or a string array (MATLAB's rule); a 1×1 one is a
+plain string, and single-quoted pieces still concatenate as characters (`['ab' 'cd']`).
+Indexing, assignment (`s(4) = "d"` grows it), transpose, `for`, `==`/`~=` (whole strings, with
+broadcasting) and `+` (join), `string`, `strings`, `isstring`, `strcat`, `upper`, `lower`,
+`strtrim`, `strlength`, `contains` (+ `"IgnoreCase"`), `startsWith`, `endsWith`,
+`replace`/`strrep`, `split`/`strsplit`, `join`/`strjoin`, `str2double`. Text table columns read
+as string arrays (`T(T.city == "Oslo", :)`, `contains(T.name, "an")`) and string arrays assign
+as text columns; `legend` and plot labels accept them.
+
+Not done: lazy queries, out-of-core data, HDF5/MAT/Excel, dates and categorical types,
+`missing` strings, regular expressions, string arrays in cells and structs.
 
 ---
 
@@ -506,7 +549,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **0 — Foundations** | ✅ Workspace, language MVP, REPL, script runner, Markdown notebook runner, SVG plots, MCP server, block simulator (RK4), C codegen MVP. |
 | **1 — Language** | ✅ `faer` backend (LU, QR, Cholesky, SVD, eigenvalues, `expm`). ✅ Anonymous functions and `@name` handles, `help`. Next: complex numbers, structs/cells, `switch`/`try`, function files on a path, error messages with carets, test suite against Octave outputs. |
 | **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, HTML export, browser mode. ✅ File browser. ✅ Icon toolbar, Help window (guides and function reference), Settings tab (theme, sizes, start folder). ✅ Export to PDF and ODT. ✅ CI (tests and clippy) and release builds of installers and CLI archives for macOS (Apple Silicon, Intel), Windows and Linux on GitHub Actions. Next: CodeMirror editor, interrupting long runs, code signing and notarization. |
-| **3 — Plots & data** | ✅ 20+ SVG plot types (histogram, area, errorbar, stem, pie, boxplot, contour/contourf, imagesc/heatmap with viridis colorbar, surf/mesh, quiver, polarplot), `subplot`, `hold on`, limits, `axis equal`, legend location, line specs, figure size (§6). ✅ Tables with CSV IO, column access, masks, `summary`, `sortrows`, `groupsummary`, joins, plotting from columns (§7). Next: Parquet/Arrow via Polars in `numera-data`, string arrays, interactive plots in the app, PNG/PDF output. |
+| **3 — Plots & data** | ✅ 20+ SVG plot types (histogram, area, errorbar, stem, pie, boxplot, contour/contourf, imagesc/heatmap with viridis colorbar, surf/mesh, quiver, polarplot), `subplot`, `hold on`, limits, `axis equal`, legend location, line specs, figure size (§6). ✅ Tables with CSV IO, column access, masks, `summary`, `sortrows`, `groupsummary`, joins, plotting from columns (§7). ✅ Parquet and Arrow IPC in `numera-data` (arrow-rs, not Polars: §7), string arrays, PNG/PDF/SVG files (`saveas`, `print`, `exportgraphics`), interactive plots in the app (hover readout, zoom, pan, reset; Bode and other control plots included) (§6). Next: lazy/out-of-core queries, HDF5/MAT/Excel, dates, WebGL for huge series, 3-D rotation, `violin`/`pzmap`, more colormaps. |
 | **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). Next: `limit`, Laplace/Z transforms, `dsolve`, assumptions (§5.1) |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`, `pid`/`pidstd`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal` (Krylov/Kalman-decomposition reduction for state space), `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`nichols`/`sigma`/`pzmap`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. MIMO transfer-function matrices (`[G11 G12; G21 G22]`, `G(i,j)`, conversion to and from `ss`), transmission zeros (`tzero`, Rosenbrock pencil via QZ). Time delays (`exp(-T*s)`, `InputDelay`/`OutputDelay`/`IODelay`), exact in `step`/`impulse`/`lsim`/`bode`/`margin` (fractional-step ZOH), `pade`. Kalman filter (`kalman`, `lqe`, with cross-covariance). `pidtune` (P…PIDF, loop shaping toward a crossover and phase margin). Log axes and stacked panels in the SVG renderer. Next: interactive plots in the app (plots session), complex-valued poles once `Value` has complex numbers, delays inside feedback loops (internal delays), `pidtune` for discrete plants, `hinfsyn`/`balred`. |

@@ -1,6 +1,6 @@
 //! Table builtins: readtable, writetable, table, head, summary, sortrows, groupsummary, joins…
 
-use super::{csv, text_column, Column, Table};
+use super::{csv, Column, Table};
 use crate::error::{Error, Result};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
@@ -27,12 +27,12 @@ fn table_val(t: Table) -> Result<Vec<Value>> {
     Ok(vec![Value::Table(Rc::new(t))])
 }
 
-/// `T.name`: a numeric column as a column vector.
+/// `T.name`: a numeric column as a column vector, a text column as a string array.
 pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
     match v {
         Value::Table(t) => match t.column(name)? {
             Column::Num(c) => Ok(Value::Num(Matrix::col_vec(c.clone()))),
-            Column::Str(_) => Err(text_column(name)),
+            Column::Str(c) => Ok(crate::strings::column(c.clone())),
         },
         other => Err(Error::msg(format!("Cannot read `.{name}` from a {}", other.type_name())).hint("only tables have named columns")),
     }
@@ -49,7 +49,9 @@ pub(crate) fn assign_column(it: &mut Interpreter, var: &str, name: &str, v: Valu
         None => Table::default(),
     };
     let col = match &v {
+        Value::Str(s) if t.ncols() > 0 && !s.contains(',') => Column::Str(vec![s.clone(); t.nrows()]),
         Value::Str(s) => Column::Str(split_list(s)),
+        Value::Strs(a) => Column::Str(a.data.clone()),
         _ => {
             let m = v.to_matrix()?;
             if m.is_scalar() && t.ncols() > 0 {
@@ -75,6 +77,8 @@ fn split_list(s: &str) -> Vec<String> {
 fn to_column(v: &Value) -> Result<Column> {
     match v {
         Value::Str(s) => Ok(Column::Str(split_list(s))),
+        Value::Strs(a) if a.rows == 1 || a.cols == 1 => Ok(Column::Str(a.data.clone())),
+        Value::Strs(a) => Err(Error::msg(format!("a column must be a vector, got a {}×{} string array", a.rows, a.cols))),
         _ => {
             let m = v.to_matrix()?;
             if !m.is_vector() && !m.is_empty() {
@@ -119,27 +123,41 @@ fn delimiter_opt(a: &[Value], from: usize) -> Result<Option<char>> {
 
 fn check_format(path: &str) -> Result<()> {
     let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    if matches!(ext.as_str(), "parquet" | "arrow" | "feather" | "ipc" | "xlsx" | "xls") {
-        return Err(Error::msg(format!(".{ext} files are not supported yet")).hint("save the data as CSV; Parquet and Arrow support via Polars is planned (ARCHITECTURE.md §7)"));
+    if matches!(ext.as_str(), "parquet" | "arrow" | "feather" | "ipc") {
+        return Err(Error::msg(format!(".{ext} files need the numera-data crate")).hint("the numera CLI and app include it; a program embedding numera-core calls numera_data::register(&mut interp)"));
+    }
+    if matches!(ext.as_str(), "xlsx" | "xls") {
+        return Err(Error::msg(format!(".{ext} files are not supported yet")).hint("save the sheet as CSV, Parquet or Arrow"));
     }
     Ok(())
+}
+
+fn with_path(path: &str, e: Error) -> Error {
+    if e.message.contains(path) { e } else { Error { message: format!("{path}: {}", e.message), ..e } }
 }
 
 pub fn register(it: &mut Interpreter) {
     it.register(
         "readtable",
-        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), the rest text. Option: \"delimiter\", \";\" (auto-detected by default).",
+        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), the rest text. Option: \"delimiter\", \";\" (auto-detected by default).\n  Also reads Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files.",
         |_, a, _| {
             let path = str_arg(&a, 0, "the file name")?;
+            if let Some(f) = super::format_for(path) {
+                return table_val((f.read)(std::path::Path::new(path)).map_err(|e| with_path(path, e))?);
+            }
             check_format(path)?;
             let text = read_file(path)?;
             let delim = delimiter_opt(&a, 1)?.or(path.to_lowercase().ends_with(".tsv").then_some('\t'));
             table_val(csv::parse(&text, delim).map_err(|e| Error { message: format!("{path}: {}", e.message), ..e })?)
         },
     );
-    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\")", |_, a, _| {
+    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\"), or as Parquet / Arrow IPC by extension (.parquet, .arrow, .feather)", |_, a, _| {
         let t = table_arg(&a, 0, "writetable")?;
         let path = str_arg(&a, 1, "the file name")?;
+        if let Some(f) = super::format_for(path) {
+            (f.write)(&t, std::path::Path::new(path)).map_err(|e| with_path(path, e))?;
+            return Ok(vec![]);
+        }
         check_format(path)?;
         let delim = delimiter_opt(&a, 2)?.unwrap_or(if path.to_lowercase().ends_with(".tsv") { '\t' } else { ',' });
         std::fs::write(path, csv::write(&t, delim)).map_err(|e| Error::msg(format!("cannot write \"{path}\": {e}")))?;
@@ -269,9 +287,12 @@ pub fn register(it: &mut Interpreter) {
     );
     for (name, left, help) in [
         ("innerjoin", false, "innerjoin(A, B) / innerjoin(A, B, \"key\") — rows of A and B with equal keys (default: the columns they share)"),
-        ("join", true, "join(A, B) / join(A, B, \"key\") — every row of A, with B's columns where the key matches (NaN or empty text where not)"),
+        ("join", true, "join(A, B) / join(A, B, \"key\") — every row of A, with B's columns where the key matches (NaN or empty text where not);\n  join(s, delimiter) joins a string array into one string"),
     ] {
         it.register(name, help, move |_, a, _| {
+            if name == "join" && !matches!(a.first(), Some(Value::Table(_))) {
+                return crate::strings::join(&a);
+            }
             let (ta, tb) = (table_arg(&a, 0, name)?, table_arg(&a, 1, name)?);
             let keys: Vec<String> = match a.get(2) {
                 Some(Value::Str(s)) => s.split([',', ' ']).filter(|x| !x.is_empty()).map(String::from).collect(),

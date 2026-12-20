@@ -1,0 +1,205 @@
+//! Support for interactive figures in the app: hover readout, zoom, pan and reset.
+//!
+//! Every cartesian plot area ends with an invisible marker,
+//! `<rect class="nm-axes" data-path="…" data-axes="x0 x1 y0 y1 xlog ylog yrev" …/>`,
+//! covering the plot area. From it the app maps the mouse to data values. To zoom or pan
+//! it asks the kernel to draw the figure again with new limits ([`Figure::set_view`]),
+//! so ticks, labels and clipping stay right; hovering asks for the nearest data point
+//! ([`Figure::pick`]).
+//!
+//! A path names one panel: `""` for a single plot, `"k"` for subplot cell or stacked
+//! panel `k` (0-based), `"k.i"` for panel `i` of a stacked figure (a Bode diagram) in
+//! subplot cell `k`.
+
+use super::{Axes, Figure, PlotKind};
+use std::fmt::Write;
+
+pub(crate) fn axes_marker(s: &mut String, ax: &Axes, path: &str) {
+    let b = |v: bool| if v { 1 } else { 0 };
+    let _ = write!(
+        s,
+        r#"<rect class="nm-axes" data-path="{path}" data-axes="{} {} {} {} {} {} {}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="none" stroke="none"/>"#,
+        ax.x0,
+        ax.x1,
+        ax.y0,
+        ax.y1,
+        b(ax.xlog),
+        b(ax.ylog),
+        b(ax.yrev),
+        ax.left,
+        ax.top,
+        ax.pw,
+        ax.ph
+    );
+}
+
+/// The nearest data point to a position, for the hover readout.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pick {
+    pub x: f64,
+    pub y: f64,
+    /// The series' legend label, if it has one.
+    pub label: Option<String>,
+    /// Index of the series in the panel.
+    pub series: usize,
+    pub color: String,
+}
+
+impl Figure {
+    fn path_indices(path: &str) -> Option<Vec<usize>> {
+        if path.is_empty() {
+            return Some(vec![]);
+        }
+        path.split('.').map(|p| p.parse().ok()).collect()
+    }
+
+    /// The panel a path names.
+    pub fn panel(&self, path: &str) -> Option<&Figure> {
+        let mut f = self;
+        for k in Self::path_indices(path)? {
+            f = f.panels.get(k)?;
+        }
+        Some(f)
+    }
+
+    /// Change the limits of the panel at `path`: `Some` sets a limit, `None` restores
+    /// the one the figure was drawn with (`original`). Stacked panels share their x axis,
+    /// so a new x range applies to all of them (zooming the magnitude of a Bode diagram
+    /// also zooms the phase). Returns false if the path names no cartesian panel.
+    pub fn set_view(&mut self, original: &Figure, path: &str, xlim: Option<(f64, f64)>, ylim: Option<(f64, f64)>) -> bool {
+        let Some(idx) = Self::path_indices(path) else { return false };
+        let (Some(target), Some(orig)) = (self.panel(path), original.panel(path)) else { return false };
+        if !target.panels.is_empty() || target.math.is_some() || target.polar {
+            return false;
+        }
+        let orig = orig.clone();
+        // siblings in a stacked figure (not subplot cells, which are independent)
+        let parent_path = idx[..idx.len().saturating_sub(1)].iter().map(|k| k.to_string()).collect::<Vec<_>>().join(".");
+        let stacked = !idx.is_empty() && self.panel(&parent_path).is_some_and(|p| p.grid_layout.is_none() && p.panels.len() > 1);
+        let siblings: Vec<String> = if stacked {
+            let n = self.panel(&parent_path).map_or(0, |p| p.panels.len());
+            (0..n).map(|i| if parent_path.is_empty() { i.to_string() } else { format!("{parent_path}.{i}") }).collect()
+        } else {
+            vec![path.to_string()]
+        };
+        for sp in &siblings {
+            let orig_x = original.panel(sp).and_then(|p| p.xlim);
+            if let Some(p) = self.panel_mut(sp) {
+                p.xlim = xlim.or(orig_x);
+            }
+        }
+        if let Some(p) = self.panel_mut(path) {
+            p.ylim = ylim.or(orig.ylim);
+        }
+        true
+    }
+
+    fn panel_mut(&mut self, path: &str) -> Option<&mut Figure> {
+        let mut f = self;
+        for k in Self::path_indices(path)? {
+            f = f.panels.get_mut(k)?;
+        }
+        Some(f)
+    }
+
+    /// The data point of the panel at `path` nearest to (x, y), measuring distance in
+    /// units of `(xspan, yspan)` (the visible ranges, in axis units: log10 on a log axis)
+    /// so that both axes count alike. Points farther than `max` (a fraction of the span)
+    /// are ignored.
+    pub fn pick(&self, path: &str, x: f64, y: f64, xspan: f64, yspan: f64, max: f64) -> Option<Pick> {
+        let p = self.panel(path)?;
+        let tx = |v: f64| if p.xlog { v.log10() } else { v };
+        let ty = |v: f64| if p.ylog { v.log10() } else { v };
+        let (cx, cy) = (tx(x), ty(y));
+        let (sx, sy) = (xspan.abs().max(1e-300), yspan.abs().max(1e-300));
+        // samples, and points read off a line between samples; a sample close by wins
+        let mut sample: Option<(f64, Pick)> = None;
+        let mut between: Option<(f64, Pick)> = None;
+        for (i, ser) in p.series.iter().enumerate() {
+            let line = matches!(ser.kind, PlotKind::Line | PlotKind::Area | PlotKind::Stairs);
+            let consider = |best: &mut Option<(f64, Pick)>, px: f64, py: f64, d: f64| {
+                if d.is_finite() && d <= max && best.as_ref().is_none_or(|b| d < b.0) {
+                    *best = Some((d, Pick { x: px, y: py, label: ser.label.clone(), series: i, color: p.series_color(i) }));
+                }
+            };
+            for (k, (&px, &py)) in ser.x.iter().zip(&ser.y).enumerate() {
+                let (dx, dy) = ((tx(px) - cx) / sx, (ty(py) - cy) / sy);
+                consider(&mut sample, px, py, (dx * dx + dy * dy).sqrt());
+                // on a line, a point between samples reads the interpolated value
+                if line && k + 1 < ser.x.len() {
+                    let (qx, qy) = (ser.x[k + 1], ser.y[k + 1]);
+                    let (ax, bx) = (tx(px), tx(qx));
+                    if (ax - cx) * (bx - cx) < 0.0 {
+                        let f = (cx - ax) / (bx - ax);
+                        let iy_axis = ty(py) + f * (ty(qy) - ty(py));
+                        let d = ((iy_axis - cy) / sy).abs();
+                        let iy = if p.ylog { 10f64.powf(iy_axis) } else { iy_axis };
+                        consider(&mut between, x, iy, d);
+                    }
+                }
+            }
+        }
+        const SNAP: f64 = 0.03;
+        match (sample, between) {
+            (Some(s), _) if s.0 <= SNAP => Some(s.1),
+            (Some(s), Some(b)) => Some(if s.0 <= b.0 { s.1 } else { b.1 }),
+            (s, b) => s.or(b).map(|x| x.1),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plot::Series;
+
+    fn line(x: Vec<f64>, y: Vec<f64>) -> Series {
+        Series { x, y, kind: PlotKind::Line, label: Some("a".into()) }
+    }
+
+    #[test]
+    fn markers_and_view() {
+        let mut f = Figure { series: vec![line(vec![0.0, 1.0, 2.0], vec![0.0, 1.0, 4.0])], ..Default::default() };
+        let svg = f.to_svg();
+        assert!(svg.contains(r#"class="nm-axes" data-path="""#), "{svg}");
+        let orig = f.clone();
+        assert!(f.set_view(&orig, "", Some((0.5, 1.5)), None));
+        assert_eq!(f.xlim, Some((0.5, 1.5)));
+        let svg = f.to_svg();
+        assert!(svg.contains("data-axes=\"0.5 1.5 "), "{svg}");
+        assert!(f.set_view(&orig, "", None, None));
+        assert_eq!(f.xlim, None);
+    }
+
+    #[test]
+    fn stacked_panels_share_x() {
+        let bode = Figure {
+            panels: vec![
+                Figure { series: vec![line(vec![0.1, 1.0, 10.0], vec![0.0, -3.0, -20.0])], xlog: true, ..Default::default() },
+                Figure { series: vec![line(vec![0.1, 1.0, 10.0], vec![0.0, -45.0, -90.0])], xlog: true, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut f = Figure { grid_layout: Some((1, 2)), panels: vec![bode, Figure::default()], ..Default::default() };
+        let svg = f.to_svg();
+        assert!(svg.contains(r#"data-path="0.0""#) && svg.contains(r#"data-path="0.1""#));
+        let orig = f.clone();
+        assert!(f.set_view(&orig, "0.1", Some((0.5, 5.0)), Some((-60.0, 0.0))));
+        assert_eq!(f.panel("0.0").unwrap().xlim, Some((0.5, 5.0)));
+        assert_eq!(f.panel("0.0").unwrap().ylim, None, "y stays per panel");
+        assert_eq!(f.panel("0.1").unwrap().ylim, Some((-60.0, 0.0)));
+        assert!(!f.set_view(&orig, "0", None, None), "a stacked container is not one axes");
+        assert!(!f.set_view(&orig, "7", None, None));
+    }
+
+    #[test]
+    fn pick_nearest_and_interpolated() {
+        let f = Figure { series: vec![line(vec![0.0, 1.0, 2.0], vec![0.0, 1.0, 4.0])], ..Default::default() };
+        let p = f.pick("", 1.02, 1.1, 2.0, 4.0, 0.1).unwrap();
+        assert_eq!((p.x, p.y, p.label.as_deref()), (1.0, 1.0, Some("a")));
+        // between samples on a line: the interpolated value
+        let p = f.pick("", 1.5, 2.5, 2.0, 4.0, 0.1).unwrap();
+        assert_eq!((p.x, p.y), (1.5, 2.5));
+        assert!(f.pick("", 0.0, 3.5, 2.0, 4.0, 0.1).is_none(), "too far away");
+    }
+}
