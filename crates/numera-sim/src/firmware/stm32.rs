@@ -469,9 +469,13 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
     if plan.serial.is_some() {
         let _ = writeln!(s, "#include \"serial.h\"");
     }
+    if plan.target.tuning {
+        let _ = writeln!(s, "#include \"tuning.h\"");
+    }
     if !tables.is_empty() {
         let _ = writeln!(s, "#include <math.h>\n{tables}");
     }
+    let (tune, show) = if plan.target.tuning { ("    tuning_receive();\n", "    tuning_send();\n") } else { ("", "") };
     let data = if n_receive > 0 { "    uint8_t data[8];\n" } else { "" };
     let _ = writeln!(s, "\nvolatile uint32_t steps;     /* steps done */\nvolatile uint32_t overruns;  /* steps that took longer than {up}_DT */\n");
     let _ = writeln!(s, "static void read_inputs(void)\n{{\n{data}{reads}}}\n");
@@ -482,12 +486,12 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
 void TIM6_DAC_IRQHandler(void)
 {{
     board_step_begin();
-    read_inputs();
+{tune}    read_inputs();
     user_before_step();
     {name}_step();
     user_after_step();
     write_outputs();
-    ++steps;
+{show}    ++steps;
     if (board_step_late()) ++overruns;
 }}
 
@@ -733,6 +737,9 @@ fn cmake(name: &str, plan: &Plan) -> String {
     if plan.serial.is_some() {
         drivers.push_str(" src/serial.c");
     }
+    if plan.target.tuning {
+        drivers.push_str(" src/tuning.c");
+    }
     let single = if plan.target.precision == Precision::Single {
         format!(
             "# signals are 32-bit floats, which this chip computes in hardware
@@ -785,7 +792,7 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
         } else {
             format!("Connect {rx} to the TX and {tx} to the RX pin of a 3.3 V serial adapter, and both grounds.")
         };
-        let _ = writeln!(s, "\nThe serial port runs at {} bit/s with RX on {rx} and TX on {tx}. {cable}\n{}", plan.target.serial_baud, super::SERIAL_README);
+        let _ = writeln!(s, "\nThe serial port runs at {} bit/s with RX on {rx} and TX on {tx}. {cable}\n{}", plan.target.serial_baud, super::serial_readme(plan.target));
     }
     s + &README.replace("@name@", name)
 }

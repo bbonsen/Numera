@@ -2,6 +2,7 @@
 //! drivers against simulated chip registers, and a build with the Arm compiler if there is one
 //! (always in CI, which sets NUMERA_REQUIRE_ARM).
 
+use numera_sim::firmware::tuning::{self, TuningInfo};
 use numera_sim::{generate, load_model, parse_model, simulate, Model};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -208,7 +209,7 @@ fn on_fake_chip(model: &Model, tag: &str, body: &str) -> Option<String> {
     run(&mut cmd);
     let mut cmd = Command::new(cc);
     cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-include"]).arg(d.join("fake.h")).arg("-I").arg(d.join("src"));
-    for f in ["board.c", "can.c", "serial.c", "user.c", &format!("{name}.c")] {
+    for f in ["board.c", "can.c", "serial.c", "tuning.c", "user.c", &format!("{name}.c")] {
         if d.join("src").join(f).exists() {
             cmd.arg(d.join("src").join(f));
         }
@@ -319,6 +320,141 @@ fn servo_counts_its_encoder_and_talks_serial() {
     assert_eq!(lines[6], "0,0");
     assert_eq!(lines[7], "-0.1533981,1", "{out}");
     assert_eq!(lines.len(), 8);
+}
+
+/// A lamp whose brightness can be tuned; everything else in the model is fixed.
+fn tuned(board: &str, pin: &str) -> Model {
+    parse_model(&format!(
+        r#"{{"name":"pi","dt":0.002,"t_end":1,"target":{{"board":"{board}","tuning":true}},"blocks":[
+        {{"id":"c","type":"constant","value":0.5}},{{"id":"q","type":"quantizer","interval":0.25}},
+        {{"id":"a","type":"pwm_out","pin":"{pin}","frequency":1000}},{{"id":"view","type":"scope"}}],"connections":[["c","q"],["q","a"],["c","view"]]}}"#
+    ))
+    .unwrap()
+}
+
+/// Lines to the board as a C string, and the intact lines that came back.
+fn to_board(lines: &[String]) -> String {
+    lines.iter().map(|l| tuning::frame(l).replace('\n', "\\n")).collect()
+}
+fn from_board(out: &str) -> Vec<&str> {
+    out.lines().filter_map(tuning::unframe).collect()
+}
+
+#[test]
+fn the_board_obeys_live_tuning() {
+    let m = tuned("nucleo_f446re", "PA8");
+    let info = TuningInfo::new(&m).unwrap();
+    assert_eq!(info.parameters.iter().map(|p| p.name()).collect::<Vec<_>>(), ["c.value", "q.interval"]);
+    assert_eq!(info.signals.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["c", "q", "a"]);
+    assert_eq!(info.views, [("view".to_string(), vec![0]), ("outputs".to_string(), vec![2])]);
+    let write = |version: u32, k: usize, x: f64| format!("w{version:08X}{k:04X}{:016X}", x.to_bits());
+    let v = info.version;
+    let text = to_board(&[
+        "cBEEF".into(),
+        "?".into(),
+        "r0001".into(),
+        write(v, 0, 0.8),
+        write(v ^ 1, 0, 0.1),          // for another program
+        write(v, 1, 0.0),              // a quantizer cannot work with 0
+        write(v, 0, f64::NAN),
+        write(v, 2, 1.0),              // no such parameter
+        "s070000000200000001".into(),  // c and q, every 2 steps
+        "s080000000100000009".into(),  // no such signal
+    ]);
+    let damaged = to_board(&[write(v, 0, 0.2)]).replace("*", "0*");
+    let body = format!(
+        r#"
+    const char *text = "noise$w{text}{damaged}";
+    void serial_interrupt(void);
+    int k;
+    board_init(); pi_init(); board_start();
+    step(1);
+    *raw(0x40004400u) = 0x20u;
+    for (; *text; ++text) {{ *raw(0x40004404u) = (uint8_t)*text; serial_interrupt(); if (*text == '\n') step(1); }}
+    step(3);
+    *raw(0x40004400u) = 0x80u;
+    for (k = 0; k < 600 && (get(0x4000440Cu) & 0x80u); ++k) {{ serial_interrupt(); putchar((int)get(0x40004404u)); }}
+    printf("%g %g\n", (double)pi_P.c__value, (double)pi_P.q__interval);"#
+    );
+    let Some(out) = on_fake_chip(&m, "tuned", &body) else { return };
+    let got = from_board(&out);
+    let bits = |x: f64| format!("{:016X}", x.to_bits());
+    let want = [
+        format!("i{v:08X}00000001BEEF"),
+        format!("i{v:08X}00000002BEEF"),
+        format!("p0001{}", bits(0.25)),
+        format!("p0000{}", bits(0.8)),
+        format!("i{v:08X}00000005BEEF"),
+        "e0001".into(),
+        "e0000".into(),
+        format!("i{v:08X}00000008BEEF"),
+        "s07".into(),
+    ];
+    assert_eq!(got[..9], want, "{out}");
+    let shown = |step: u32| format!("d{step:08X}{:08X}{:08X}", 0.8f32.to_bits(), 0.75f32.to_bits());
+    assert_eq!(got[9..], [shown(9), shown(11), shown(13)], "{out}");
+    assert_eq!(out.lines().last(), Some("0.8 0.25"));
+}
+
+#[test]
+fn live_tuning_belongs_to_one_version_of_a_model() {
+    let m = tuned("nucleo_f446re", "PA8");
+    let version = |m: &Model| TuningInfo::new(m).unwrap().version;
+    let change = |f: &dyn Fn(&mut Model)| {
+        let mut m = m.clone();
+        f(&mut m);
+        version(&m)
+    };
+    assert_eq!(version(&m), change(&|m| m.blocks[0].kind = numera_sim::BlockKind::Constant { value: 7.0.into() }));
+    assert_ne!(version(&m), change(&|m| m.dt = 0.001));
+    assert_ne!(version(&m), change(&|m| m.target.as_mut().unwrap().precision = numera_sim::model::Precision::Single));
+    // the program contains the same number
+    assert!(file(&generate(&m).unwrap(), "src/tuning.c").contains(&format!("#define VERSION 0x{:08X}u", version(&m))));
+    // without live tuning nothing of it is in the program
+    let mut off = m.clone();
+    off.target.as_mut().unwrap().tuning = false;
+    let code = generate(&off).unwrap();
+    assert!(code.files.iter().all(|(n, c)| !n.contains("tuning") && !c.contains("pi_P") && !c.contains("tuning")));
+    // the serial port cannot do two things at once
+    let mut both = example("servo");
+    both.target.as_mut().unwrap().tuning = true;
+    assert!(generate(&both).unwrap_err().contains("live tuning needs the serial port for itself, but command uses it too"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_pi_obeys_live_tuning() {
+    let m = tuned("raspberry_pi_4", "GPIO18");
+    let v = TuningInfo::new(&m).unwrap().version;
+    let text = to_board(&[format!("w{v:08X}0000{:016X}", 0.8f64.to_bits())]);
+    let user = r#"#include "user.h"
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+extern int fake_wire;
+extern char fake_duty[32];
+void user_init(void) { }
+void user_before_step(void) { }
+void user_after_step(void) { }
+void user_idle(void)
+{
+    static const char text[] = "TEXT";
+    printf("duty %s\n", fake_duty);
+    if (steps == 1u && write(fake_wire, text, sizeof text - 1) < 0) raise(SIGABRT);
+    if (steps == 2u) {
+        char sent[100];
+        const ssize_t n = read(fake_wire, sent, sizeof sent);
+        printf("%.*s", (int)n, sent);
+        raise(SIGTERM);
+    }
+}
+"#
+    .replace("TEXT", &text);
+    let Some(d) = on_fake_pi(&serde_json::to_string(&m).unwrap(), "pitune", &user) else { return };
+    let out = run(&mut Command::new(d.join("pi")));
+    assert!(out.starts_with("duty 500000\nduty 750000\n"), "{out}");
+    assert_eq!(from_board(&out), [format!("p0000{:016X}", 0.8f64.to_bits())]);
+    std::fs::remove_dir_all(d).unwrap();
 }
 
 /// The generated text conversion against the C library's.
@@ -480,6 +616,10 @@ fn projects_build_for_the_boards() {
         );
         models.push((tag, parse_model(&text).unwrap()));
     }
+    let tuning = tuned("stm32f4discovery", "PA8");
+    let mut tuning_single = tuning.clone();
+    tuning_single.target.as_mut().unwrap().precision = numera_sim::model::Precision::Single;
+    models.extend([("tuning", tuning), ("tuning_single", tuning_single)]);
     for (tag, m) in models {
         let d = temp(&format!("arm_{tag}"));
         generate(&m).unwrap().write_to(&d).unwrap();
@@ -544,7 +684,7 @@ fn on_fake_pi(model: &str, tag: &str, user: &str) -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         cmd.arg("-I").arg(fakes.join("macos")); // stand-ins for the Linux headers
     }
-    for f in ["main.c", "board.c", "can.c", "serial.c", "user.c", "pi.c"] {
+    for f in ["main.c", "board.c", "can.c", "serial.c", "tuning.c", "user.c", "pi.c"] {
         if d.join("src").join(f).exists() {
             cmd.arg(d.join("src").join(f));
         }
@@ -661,7 +801,8 @@ fn the_pi_project_builds_on_linux() {
     let only_send = r#"{"name":"pi","dt":0.01,"t_end":1,"target":{"board":"raspberry_pi_4"},"blocks":[
         {"id":"c","type":"constant","value":1},
         {"id":"a","type":"can_transmit","message":1,"signals":[{"name":"x","start":0,"length":8}]}],"connections":[["c","a"]]}"#;
-    for (tag, m) in [("pi_all", PI), ("pi_send", only_send), ("pi_serial", PI_SERIAL)] {
+    let tuning = serde_json::to_string(&tuned("raspberry_pi_4", "GPIO18")).unwrap();
+    for (tag, m) in [("pi_all", PI), ("pi_send", only_send), ("pi_serial", PI_SERIAL), ("pi_tuning", &tuning)] {
         let d = temp(tag);
         generate(&parse_model(m).unwrap()).unwrap().write_to(&d).unwrap();
         run(Command::new("cmake").arg("-S").arg(&d).arg("-B").arg(d.join("build")).arg("-DCMAKE_C_FLAGS=-Werror"));

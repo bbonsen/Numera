@@ -316,6 +316,9 @@ pub struct Target {
     /// Serial pins as `"RX/TX"` (default: the board's first pair).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_pins: Option<String>,
+    /// Let Numera change parameters and show signals over the serial port while the program runs.
+    #[serde(default)]
+    pub tuning: bool,
 }
 
 /// Resistor of a digital input pin.
@@ -1034,8 +1037,8 @@ pub(crate) fn split_port(s: &str) -> Result<(&str, usize), String> {
 }
 
 /// Replace every subsystem by its contents, recursively. Inner blocks get ids
-/// `<subsystem>__<block>`; a subsystem's inports and outports become unit gains so that
-/// signals keep their names. The result has single-output blocks only.
+/// `<subsystem>__<block>`; a subsystem's inports and outports become pass-throughs (a mux with
+/// one input), so that signals keep their names. The result has single-output blocks only.
 pub fn flatten(model: &Model) -> Result<Model, String> {
     if !model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Subsystem { .. })) {
         return Ok(model.clone());
@@ -1059,11 +1062,11 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
             let kind = match ib.kind {
                 BlockKind::Inport { .. } => {
                     i_ids.push(id.clone());
-                    BlockKind::Gain { k: Vals::One(1.0) }
+                    BlockKind::Mux { inputs: 1 }
                 }
                 BlockKind::Outport => {
                     o_ids.push(id.clone());
-                    BlockKind::Gain { k: Vals::One(1.0) }
+                    BlockKind::Mux { inputs: 1 }
                 }
                 k => k,
             };

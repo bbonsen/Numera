@@ -4,6 +4,7 @@ use numera_core::notebook;
 mod web;
 
 use numera_core::Interpreter;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -22,6 +23,10 @@ Usage:
                                       Simulate a block-diagram model
   numera codegen <model.nmodel.json> [-o <dir>]
                                       Generate C code for a microcontroller
+  numera tune <model.nmodel.json> [--port <port>] [--set <block.parameter=value>]...
+              [--watch <seconds>] [--csv <out.csv>]
+                                      Show and change the parameters of the program that runs
+                                      on the model's board, and record its signals
   numera web [--port <n>] [--ui <dir>]
                                       Open the notebook app in your browser
   numera mcp                          Serve the Model Context Protocol on stdio
@@ -86,6 +91,10 @@ fn main() -> ExitCode {
         Some("codegen") => match args.get(1) {
             Some(f) => run_codegen(f, flag(&args, "-o").unwrap_or_else(|| "generated".into())),
             None => Err("usage: numera codegen <model.nmodel.json> [-o <dir>]".into()),
+        },
+        Some("tune") => match args.get(1).filter(|f| !f.starts_with("--")) {
+            Some(f) => run_tune(f, &args),
+            None => Err("usage: numera tune <model.nmodel.json> [--port <port>] [--set <block.parameter=value>]... [--watch <seconds>] [--csv <out.csv>]".into()),
         },
         Some("web") => {
             let port = flag(&args, "--port").and_then(|p| p.parse().ok()).unwrap_or(8737);
@@ -285,5 +294,95 @@ fn run_codegen(path: &str, dir: String) -> Result<(), String> {
     }
     let c_file = code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").map(|(n, _)| n.as_str()).unwrap_or("model.c");
     println!("\nBuild and run on this computer:\n  cc -std=c99 -O2 -o {dir}/model_test {dir}/main.c {dir}/{c_file} -lm && {dir}/model_test");
+    Ok(())
+}
+
+/// Live tuning of the program on a board.
+fn run_tune(path: &str, args: &[String]) -> Result<(), String> {
+    use numera_kernel::tuning::{Session, Status};
+    use std::time::Duration;
+    let info = numera_sim::firmware::tuning::TuningInfo::new(&numera_sim::load_model(path)?)?;
+    // read the command line before anything changes on the board
+    let mut changes = Vec::new();
+    for text in args.windows(2).filter(|w| w[0] == "--set").map(|w| &w[1]) {
+        let (name, value) = text.split_once('=').ok_or(format!("`{text}`: write --set block.parameter=value"))?;
+        let k = info.parameters.iter().position(|p| p.name() == name.trim()).ok_or_else(|| {
+            let names: Vec<String> = info.parameters.iter().map(|p| p.name()).collect();
+            format!("there is no parameter `{}`; the model has: {}", name.trim(), names.join(", "))
+        })?;
+        changes.push((k, value.trim().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or(format!("`{value}` is not a number"))?));
+    }
+    let csv = flag(args, "--csv");
+    let seconds = match flag(args, "--watch") {
+        Some(s) => Some(s.parse::<f64>().ok().filter(|s| *s > 0.0 && *s <= 1e6).ok_or("--watch needs a number of seconds")?),
+        None => csv.as_ref().map(|_| 10.0),
+    };
+    let port = match flag(args, "--port") {
+        Some(p) => p,
+        None => match numera_kernel::serial::ports().as_slice() {
+            [one] => one.clone(),
+            [] => return Err("no serial port found: connect the board, or name its port with --port".into()),
+            many => return Err(format!("choose the board's port with --port: {}", many.join(", "))),
+        },
+    };
+    let session = Session::open(info.clone(), &port)?;
+    // returns when `done` holds
+    let wait = |done: &dyn Fn(&numera_kernel::tuning::State) -> bool| -> Result<(), String> {
+        loop {
+            {
+                let s = session.state();
+                match s.status {
+                    Status::Ended => return Err(s.error.clone().unwrap_or_else(|| "the connection ended".into())),
+                    Status::Lost => return Err("the board does not answer any more".into()),
+                    _ if done(&s) => return Ok(()),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&|s| s.status == Status::Connected && s.complete())?;
+    for (k, value) in changes {
+        session.write(k, value)?;
+        wait(&|s| !s.pending(k))?;
+        if let Some(e) = session.state().failed.get(&k) {
+            return Err(format!("{}: {e}", info.parameters[k].name()));
+        }
+    }
+    println!("{:<32} {:>14} {:>14}", "parameter", "on the board", "in the model");
+    for (p, value) in info.parameters.iter().zip(&session.state().values) {
+        let value = value.map_or("?".into(), |v| info.shortest(v).to_string());
+        println!("{:<32} {value:>14} {:>14}", p.name(), p.value.to_string());
+    }
+    let Some(seconds) = seconds else { return Ok(()) };
+    let names: Vec<&str> = session.state().watched.iter().map(|k| info.signals[*k].name.as_str()).collect();
+    if names.is_empty() {
+        return Err("the model has no scope or output to watch".into());
+    }
+    let mut out: Box<dyn std::io::Write> = match &csv {
+        Some(f) => Box::new(std::io::BufWriter::new(std::fs::File::create(f).map_err(|e| format!("cannot write {f}: {e}"))?)),
+        None => Box::new(std::io::stdout()),
+    };
+    let failed = |e: std::io::Error| e.to_string();
+    writeln!(out, "t,{}", names.join(",")).map_err(failed)?;
+    wait(&|s| !s.t.is_empty())?;
+    let start = session.state().t[0];
+    let (mut last, restarts) = (f64::NEG_INFINITY, session.state().restarts);
+    while last - start < seconds {
+        wait(&|s| s.restarts != restarts || s.t.back().is_some_and(|t| *t > last))?;
+        let s = session.state();
+        if s.restarts != restarts {
+            return Err("the board restarted".into());
+        }
+        for (t, row) in s.t.iter().zip(&s.data).filter(|(t, _)| **t > last && **t - start <= seconds) {
+            let row: Vec<String> = row.iter().map(|x| x.to_string()).collect();
+            writeln!(out, "{},{}", (t * 1e9).round() / 1e9, row.join(",")).map_err(failed)?;
+        }
+        last = s.t.back().copied().unwrap_or(last);
+    }
+    out.flush().map_err(failed)?;
+    if let Some(f) = csv {
+        println!("\n{seconds} s of {} signals written to {f}", names.len());
+    }
     Ok(())
 }

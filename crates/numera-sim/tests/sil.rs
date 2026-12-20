@@ -75,6 +75,11 @@ fn run_generated_c(model: &Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64
 
 /// The C outports (in block order) must match the simulation at every step.
 fn check_sil(model: &Model, tag: &str) {
+    // the same with parameters that live tuning can change
+    if model.target.is_none() {
+        let target = serde_json::from_value(serde_json::json!({ "board": "nucleo_f446re", "tuning": true })).unwrap();
+        check_sil(&Model { target: Some(target), ..model.clone() }, &format!("{tag}_tuning"));
+    }
     let sim = simulate(model).unwrap();
     let Some((outs, rows)) = run_generated_c(model, tag) else { return };
     assert!(!outs.is_empty());

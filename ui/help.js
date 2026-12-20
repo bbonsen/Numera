@@ -270,7 +270,12 @@ complete project that builds with CMake: firmware for an STM32 board, or a Linux
 build and start it. Clashes between
 pins or timers show in the model's settings. Write your own code in <code>src/user.c</code>, which is never overwritten.</p>
 <p>Set <b>simulation input</b> on a hardware input to feed it from a model of your machine: the loop closes in the simulator,
-and that part of the diagram stays out of the firmware. See <code>examples/motor_drive.nmodel.json</code>.</p>`,
+and that part of the diagram stays out of the firmware. See <code>examples/motor_drive.nmodel.json</code>.</p>
+<p><b>Live tuning.</b> Set <b>Live tuning</b> to yes in the model's board settings, generate and flash the program, and press
+<b>Live tuning</b> above the diagram. Choose the serial port and connect: from then on each change of a parameter in the diagram
+goes to the board at once, and the plots show what the board computes. <b>Send the diagram's values</b> and <b>Keep the board's values</b>
+appear when the two differ. A restarted board has the values it was flashed with, so flash again to keep changes.
+On the command line: <code>numera tune model.nmodel.json</code>.</p>`,
     },
     {
       id: "export",

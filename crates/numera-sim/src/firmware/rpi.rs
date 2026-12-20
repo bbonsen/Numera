@@ -137,7 +137,7 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
     }
     add("src/user.h", head.clone() + &USER_H.replace("@name@", name));
     add("src/user.c", USER_C.to_string());
-    add("CMakeLists.txt", CMAKE.replace("@name@", name).replace("@can@", &(when(plan.has_can, " src/can.c").to_string() + when(plan.has_serial, " src/serial.c"))));
+    add("CMakeLists.txt", CMAKE.replace("@name@", name).replace("@can@", &(when(plan.has_can, " src/can.c").to_string() + when(plan.has_serial, " src/serial.c") + when(plan.target.tuning, " src/tuning.c"))));
     add("aarch64-linux-gnu.cmake", TOOLCHAIN_CMAKE.to_string());
     let up = if plan.has_can {
         let loopback = if plan.target.can_loopback { " loopback on" } else { "" };
@@ -167,14 +167,16 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
             read_counts: &|id| format!("board_read_counts({}u)", plan.index[id]),
         },
     );
-    let (can, serial) = (plan.has_can, plan.has_serial);
+    let (can, serial, tuning) = (plan.has_can, plan.has_serial, plan.target.tuning);
     let encoders = !plan.pins_b.is_empty();
     let both = |a: &'static str, b: &'static str| when(can, a).to_string() + when(serial, b);
     MAIN_C
         .replace("@NAME@", &name.to_uppercase())
         .replace("@period@", &format!("{}L", (model.dt * 1e9).round() as i64))
         .replace("@dt@", &c_num(model.dt))
-        .replace("@include@", &both("#include \"can.h\"\n", "#include \"serial.h\"\n"))
+        .replace("@include@", &(both("#include \"can.h\"\n", "#include \"serial.h\"\n") + when(tuning, "#include \"tuning.h\"\n")))
+        .replace("@tune@", when(tuning, "        tuning_receive();\n"))
+        .replace("@show@", when(tuning, "        tuning_send();\n"))
         .replace("@usage@", &both(" [--can INTERFACE]", " [--serial DEVICE]"))
         .replace("@var@", &both("    const char *can = \"can0\";\n", "    const char *serial = \"/dev/serial0\";\n"))
         .replace(
@@ -340,7 +342,7 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
             s,
             "\nSerial port: it runs at {} bit/s with RX on GPIO15 and TX on GPIO14 (3.3 V). In `sudo raspi-config`, under\nInterface Options, Serial Port: switch the login shell off and the port hardware on, then restart. For a USB\nadapter instead, start the program with `--serial /dev/ttyUSB0`.\n{}",
             plan.target.serial_baud,
-            super::SERIAL_README
+            super::serial_readme(plan.target)
         );
     }
     if !plan.pins_b.is_empty() {
@@ -430,12 +432,12 @@ int main(int argc, char **argv)
 
     clock_gettime(CLOCK_MONOTONIC, &next);
     while (!stop) {
-        read_inputs();
+@tune@        read_inputs();
         user_before_step();
         @name@_step();
         user_after_step();
         write_outputs();
-        ++steps;
+@show@        ++steps;
         board_watchdog();
         user_idle();
         next.tv_nsec += PERIOD_NS;

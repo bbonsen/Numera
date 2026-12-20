@@ -3,9 +3,13 @@
 //! One JSON command API over a Numera session. The desktop app (Tauri) and the
 //! browser mode (`numera web`) both call [`Kernel::handle`], so they behave the same.
 
+pub mod serial;
+pub mod tuning;
+
 use numera_core::notebook::{is_script_path, parse_cells, parse_script, serialize_cells, serialize_script, Cell};
 use numera_core::value::{fmt_num, Value};
 use numera_core::Interpreter;
+use numera_sim::firmware::tuning::TuningInfo;
 use pulldown_cmark::{html, Event, Options, Parser};
 use serde_json::{json, Value as Json};
 use std::path::Path;
@@ -17,6 +21,8 @@ pub struct Kernel {
     /// Simulations running in the background for live scopes, by job id.
     sim_jobs: std::collections::HashMap<u64, Arc<SimJob>>,
     next_job: u64,
+    /// The connection to a board, with its id and the model's parameters as last seen.
+    tuning: Option<(u64, tuning::Session, TuningInfo)>,
     /// Recent figures by id, with the limits and views they were drawn with (`.1`) and as
     /// currently zoomed or turned (`.2`), so the app can zoom, pan, rotate and read values
     /// (`figure_view`, `figure_pick`).
@@ -408,7 +414,7 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
 
 impl Kernel {
     pub fn new() -> Self {
-        Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, figures: Default::default(), next_figure: 1 }
+        Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1 }
     }
 
     pub fn variables(&self) -> Json {
@@ -602,9 +608,170 @@ impl Kernel {
                 }
                 Ok(json!({}))
             }
+            "serial_ports" => Ok(json!(serial::ports())),
+            // live tuning of the program on a board
+            "tune_start" => {
+                let info = TuningInfo::new(&model_arg(args, &mut self.interp)?)?;
+                let port = args.get("port").and_then(Json::as_str).filter(|p| !p.is_empty()).ok_or("choose the serial port of the board")?;
+                self.tuning = None; // there is one connection at a time, and it may be this port
+                let session = tuning::Session::open(info.clone(), port)?;
+                self.next_job += 1;
+                let out = json!({
+                    "job": self.next_job,
+                    "parameters": info.parameters.iter().map(|p| json!({ "name": p.name(), "block": p.block, "key": p.key, "element": p.element })).collect::<Vec<_>>(),
+                    "signals": info.signals.iter().map(|s| &s.name).collect::<Vec<_>>(),
+                    "watched": session.state().watched,
+                    "most": numera_sim::firmware::tuning::MAX_WATCHED,
+                });
+                self.tuning = Some((self.next_job, session, info));
+                Ok(out)
+            }
+            "tune_poll" => {
+                let (_, session, model) = self.tuning(args)?;
+                let window = args.get("window").and_then(Json::as_f64).filter(|w| *w > 0.0).unwrap_or(10.0);
+                let mut out = tuning_json(session, model);
+                out["figures"] = tuning_figures(session, window).iter().map(|f| f.to_svg()).collect();
+                Ok(out)
+            }
+            // the model was edited: pass changed parameters on to the board
+            "tune_sync" => {
+                let id = self.tuning(args)?.0;
+                let new = TuningInfo::new(&model_arg(args, &mut self.interp)?)?;
+                let Some((_, session, old)) = self.tuning.as_mut().filter(|t| t.0 == id) else { return Err(NOT_CONNECTED.into()) };
+                if new.version != old.version {
+                    return Ok(json!({ "matches": false, "sent": 0 }));
+                }
+                let mut sent = 0;
+                for (k, (a, b)) in old.parameters.iter().zip(&new.parameters).enumerate() {
+                    let there = {
+                        let s = session.state();
+                        s.values[k] == Some(new.stored(b.value)) && !s.pending(k)
+                    };
+                    if a.value != b.value && !there {
+                        session.write(k, b.value)?;
+                        sent += 1;
+                    }
+                }
+                *old = new;
+                Ok(json!({ "matches": true, "sent": sent }))
+            }
+            // give the board all values of the model
+            "tune_send" => {
+                let (_, session, model) = self.tuning(args)?;
+                for (k, p) in model.parameters.iter().enumerate() {
+                    let there = session.state().values[k] == Some(model.stored(p.value));
+                    if !there {
+                        session.write(k, p.value)?;
+                    }
+                }
+                Ok(json!({}))
+            }
+            "tune_watch" => {
+                let list = args.get("signals").and_then(Json::as_array).ok_or("missing `signals`")?;
+                let signals: Option<Vec<usize>> = list.iter().map(|s| s.as_u64().map(|s| s as usize)).collect();
+                self.tuning(args)?.1.watch(&signals.ok_or("`signals` must be numbers")?)?;
+                Ok(json!({}))
+            }
+            "tune_stop" => {
+                if self.tuning(args).is_ok() {
+                    self.tuning = None;
+                }
+                Ok(json!({}))
+            }
             other => Err(format!("unknown command `{other}`")),
         }
     }
+
+    /// The open connection for live tuning, with its id.
+    pub fn tuning_session(&self) -> Option<(u64, &tuning::Session)> {
+        self.tuning.as_ref().map(|t| (t.0, &t.1))
+    }
+
+    /// The connection that a command is about.
+    fn tuning(&self, args: &Json) -> Result<&(u64, tuning::Session, TuningInfo), String> {
+        let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;
+        self.tuning.as_ref().filter(|t| t.0 == id).ok_or(NOT_CONNECTED.into())
+    }
+}
+
+const NOT_CONNECTED: &str = "live tuning is not connected any more";
+
+/// The state of a connection for the editor. `model` has the model's values.
+fn tuning_json(session: &tuning::Session, model: &TuningInfo) -> Json {
+    let s = session.state();
+    let parameters: Vec<Json> = model
+        .parameters
+        .iter()
+        .enumerate()
+        .map(|(k, p)| {
+            json!({
+                "model": p.value,
+                "board": s.values[k].map(|v| model.shortest(v)),
+                "same": s.values[k] == Some(model.stored(p.value)),
+                "pending": s.pending(k),
+                "error": s.failed.get(&k),
+            })
+        })
+        .collect();
+    let status = match s.status {
+        tuning::Status::Connecting => "connecting",
+        tuning::Status::Connected => "connected",
+        tuning::Status::Lost => "lost",
+        tuning::Status::Ended => "ended",
+    };
+    json!({ "status": status, "error": s.error, "restarts": s.restarts, "period": s.period, "time": s.t.back(), "parameters": parameters })
+}
+
+/// The watched signals of the last `window` seconds: a plot for every scope and for all
+/// outputs, and one for every other block.
+pub fn tuning_figures(session: &tuning::Session, window: f64) -> Vec<numera_core::plot::Figure> {
+    use numera_core::plot::{Figure, PlotKind, Series};
+    let info = session.info();
+    let s = session.state();
+    let Some(&end) = s.t.back() else { return Vec::new() };
+    let first = s.t.partition_point(|t| *t < end - window);
+    let points = s.t.len() - first;
+    let stride = points.div_ceil(LIVE_POINTS).max(1);
+    // the last point always counts
+    let rows: Vec<usize> = (first..s.t.len()).filter(|k| (s.t.len() - 1 - k).is_multiple_of(stride)).collect();
+    let x: Vec<f64> = rows.iter().map(|k| s.t[*k]).collect();
+    let mut left = s.watched.clone();
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (name, signals) in &info.views {
+        let shown: Vec<usize> = signals.iter().copied().filter(|k| s.watched.contains(k)).collect();
+        if !shown.is_empty() {
+            left.retain(|k| !shown.contains(k));
+            groups.push((name.clone(), shown));
+        }
+    }
+    let views = groups.len();
+    for k in left {
+        let name = info.signals[k].name.split(['[', ':']).next().unwrap_or_default().to_string();
+        match groups.iter_mut().skip(views).find(|g| g.0 == name) {
+            Some(g) => g.1.push(k),
+            None => groups.push((name, vec![k])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(title, signals)| Figure {
+            title: Some(title),
+            xlabel: Some("time on the board [s]".into()),
+            grid: true,
+            xlim: Some(((end - window).max(0.0), end.max(window))),
+            series: signals
+                .iter()
+                .filter_map(|k| s.watched.iter().position(|w| w == k).map(|column| (k, column)))
+                .map(|(k, column)| Series {
+                    x: x.clone(),
+                    y: rows.iter().map(|r| s.data[*r][column] as f64).collect(),
+                    label: Some(info.signals[*k].name.clone()),
+                    kind: PlotKind::Line,
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .collect()
 }
 
 #[cfg(test)]

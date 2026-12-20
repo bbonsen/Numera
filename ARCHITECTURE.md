@@ -717,8 +717,16 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
 - **Encoders and the serial port** (both targets): `encoder` uses a timer in encoder mode on the
   STM32 and edge events on the Pi; in simulation it samples and counts like the board.
   `serial_receive` and `serial_transmit` exchange lines of numbers as text, with conversions of
-  their own (no `printf`); damaged or overrun lines are dropped. Next: live tuning of parameters and
-  scopes over this port. Later: index pulses, SPI and I²C, a second serial port.
+  their own (no `printf`); damaged or overrun lines are dropped. Later: index pulses, SPI and I²C, a second serial port.
+- **Live tuning** (external mode, both targets; `firmware/tuning.rs` describes the protocol): with
+  `"tuning": true` the emitter puts the parameters in a struct instead of writing them as constants
+  and copies all signals of a step. The board knows parameters and signals by number only; a
+  fingerprint of the generated code, without the parameter values, ties them to the model. Lines
+  carry a CRC-16 and values travel as the bits of a float. Commands are handled between two steps, and
+  the board checks every value itself. `numera-kernel/src/tuning.rs` keeps the connection: it repeats
+  what got lost, notices a restart and never rewrites values by itself. Tests run the generated C as a
+  program behind a pseudo terminal, also with characters missing. Still to do: **a real board**, Windows,
+  a Pi over the network, coefficients of transfer functions and lookup tables, CAN.
 - Verification: **software-in-the-loop** — compile the generated C on the host, run it
   against the simulator, and compare outputs automatically (back-to-back testing).
 - Later emitters: Rust `no_std` (embedded-hal), and Python/Julia for portability.

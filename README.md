@@ -28,7 +28,7 @@ and an MCP server for AI agents.**
 | Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (states, transitions with events, guards, `after`/`every`, entry/during/exit actions); parameters may be workspace expressions |
 | Block editor | Graphical editor for `.nmodel.json` in the app: searchable block library with icons, drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor, undo, pan/zoom, Simulate (plots that update while it runs, with Stop) and Generate C; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
-| Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial and CAN blocks, pin and timer clash checks, a watchdog and a file for your own code |
+| Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
 | Desktop app | Tauri app with notebook, console, variables, file browser, settings and a help window with guides and a function reference; same UI in the browser via `numera web` |
 
@@ -174,6 +174,23 @@ An `encoder` gives the angle and speed of a motor or wheel. On an STM32 a timer 
 the Pi Linux does, which suits slower encoders. The serial blocks exchange lines of numbers as plain
 text (`1.5,20`), so a serial terminal, a plotter or a short Python script can follow and steer a
 running model. `examples/servo.nmodel.json` is a position control with both.
+
+**Live tuning** changes parameters and shows signals while the program runs on the board. Switch it on
+in the model's board settings (`"tuning": true` in the target), generate and flash the program, then
+press **Live tuning** in the editor and choose the serial port. From then on every change of a parameter
+in the diagram goes to the board at once, and the scopes show what the board computes. Or from the
+command line:
+
+```bash
+numera tune motor_drive.nmodel.json --set control.kp=0.05 --watch 5 --csv step.csv
+```
+
+The change lasts until the board restarts; save the diagram and flash again to keep it. Numera checks
+every value before it is sent, and refuses a board that runs another version of the diagram. Gains,
+limits, constants, PID settings and the like can be tuned; transfer functions, lookup tables and charts
+cannot yet. Live tuning needs the serial port for itself, so it does not go together with the serial
+blocks, and it does not work on Windows yet. It has been tested with the generated program running on
+a computer, not on a real board.
 
 From the language: `[t, y, names] = simulate("motor_speed.nmodel.json")`.
 

@@ -563,6 +563,7 @@
         <span class="sep"></span>
         <button data-act="simulate" class="primary" title="Simulate and plot the scopes and outports">▶ Simulate</button>
         <button data-act="codegen" title="Generate C code, or the whole program for the model's board">Generate C</button>
+        <button data-act="tune" class="hidden" title="Change parameters and watch signals while the program runs on the board">Live tuning</button>
         <span class="sep"></span>
         ${inOwnWindow
           ? '<button data-act="dock" title="Move the diagram back into the main window">↙ Main window</button>'
@@ -592,6 +593,7 @@
         <div class="me-results-head">
           <button class="tab" data-tab="plots">Plots</button>
           <button class="tab" data-tab="code">C code</button>
+          <button class="tab" data-tab="live">Live</button>
           <span class="meta"></span>
           <span class="grow" style="flex:1"></span>
           <button class="link" data-act="hideresults" title="Hide results">✕</button>
@@ -741,6 +743,8 @@
     renderProps();
     renderView();
     setDirty(st.dirty);
+    tuningButtons();
+    tuneSync();
   }
 
   function renderCrumbs() {
@@ -1037,8 +1041,12 @@
       options: [["double", "double: as in the simulator"], ["single", "single: much faster on this chip"]],
     });
     if (!bd) return;
+    field(box, "Live tuning", t.tuning ? "yes" : "no", (v) => mutate(() => setOrDelete(t, "tuning", v === "yes" ? true : undefined)), {
+      options: [["no", "no"], ["yes", "yes: over the serial port"]],
+      hint: "Change parameters and watch signals here while the program runs on the board. It needs the serial port for itself.",
+    });
     const uses = (kind, bs) => bs.some((b) => b.type.startsWith(kind) || (b.blocks && uses(kind, b.blocks)));
-    if (uses("serial_", m.blocks)) {
+    if (t.tuning || uses("serial_", m.blocks)) {
       field(box, "Serial speed", String(t.serial_baud ?? 115200), (v) => set("serial_baud", 115200)(+v), { options: [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600].map((r) => [String(r), `${r} bit/s`]) });
       const label = (p) => { const l = bd.pins.find((x) => x.name === p.split("/")[0])?.label; return l ? `${p} · ${l}` : p; };
       if (bd.serial_pins.length) field(box, "Serial pins (RX/TX)", t.serial_pins || bd.serial_pins[0], set("serial_pins", bd.serial_pins[0]), { options: bd.serial_pins.map((p) => [p, label(p)]) });
@@ -1672,6 +1680,7 @@
       case "saveas": return save(true);
       case "simulate": return simulate();
       case "codegen": return codegen();
+      case "tune": return openTuning();
       case "close": return close();
       case "popout": return window.ModelView.popOut();
       case "dock": return window.ModelView.dock();
@@ -1832,6 +1841,8 @@
         fig.innerHTML = f; // produced by Numera's own SVG renderer
       }
       if (!r.figures.length) el("div", { class: "empty" }, body, "Add a scope or outport block to see signals here.");
+    } else if (st.resultTab === "live") {
+      renderTuning(body);
     } else {
       if (st.codeError) { el("div", { class: "me-error" }, body, st.codeError); return; }
       if (!st.code) { el("div", { class: "empty" }, body, "Press Generate C to produce allocation-free C99 code."); return; }
@@ -1844,6 +1855,219 @@
       el("button", { "data-act": "savecode", title: "Write the files to a folder" }, tabs, "Save files…");
       el("pre", { class: "me-code" }, body, st.code.files[st.codeTab].content);
     }
+  }
+
+  // ------------------------------------------------------------ live tuning of the board
+  // st.tune holds the connection: plain data, because it can move to another window. The
+  // model is the place to edit; every change of a parameter in it is passed on to the board.
+  const tuning = () => !!st.model?.target?.tuning;
+  const WINDOWS = [5, 10, 30, 120];
+
+  function tuningButtons() {
+    const on = tuning() || !!st.tune;
+    st.root.querySelector('[data-act="tune"]').classList.toggle("hidden", !on);
+    st.root.querySelector('.tab[data-tab="live"]').classList.toggle("hidden", !on);
+    if (!on && st.resultTab === "live") { st.resultTab = "plots"; renderResults(); }
+  }
+
+  async function openTuning() {
+    showResults("live");
+    if (!st.tune) await findPorts();
+  }
+
+  async function findPorts() {
+    try { st.ports = await call("serial_ports", {}); } catch (e) { st.ports = []; }
+    if (st.resultTab === "live" && !st.tune) renderResults();
+  }
+
+  async function connectBoard(port) {
+    st.tuneError = null;
+    st.port = port;
+    try {
+      const r = await call("tune_start", { model: st.model, port });
+      followBoard((st.tune = { ...r, port, window: 10, poll: null, note: "" }));
+    } catch (e) {
+      st.tuneError = String(e);
+    }
+    renderResults();
+  }
+
+  function stopTuning() {
+    if (!st.tune) return;
+    call("tune_stop", { job: st.tune.job }).catch(() => {});
+    st.tune = null;
+    st.tuneError = null;
+  }
+
+  // Show what the board does until the connection ends.
+  async function followBoard(t) {
+    while (st.tune === t) {
+      try {
+        const p = await call("tune_poll", { job: t.job, window: t.window });
+        if (st.tune !== t) return;
+        t.poll = p;
+        if (p.status === "ended") throw p.error || "The connection ended.";
+        updateTuning();
+      } catch (e) {
+        if (st.tune !== t) return;
+        stopTuning();
+        st.tuneError = String(e);
+        tuningButtons();
+        if (st.resultTab === "live") renderResults();
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+
+  // Pass changes of the model on to the board; one call at a time, the last one counts.
+  let syncing = false, syncAgain = false, synced = "";
+  async function tuneSync() {
+    const t = st.tune;
+    if (!t) { synced = ""; return; }
+    const model = JSON.stringify(st.model);
+    if (model === synced) return;
+    if (syncing) { syncAgain = true; return; }
+    syncing = true;
+    synced = model;
+    try {
+      const r = await call("tune_sync", { job: t.job, model: JSON.parse(model) });
+      t.note = r.matches ? "" : "The diagram now differs from the program on the board, so changes are not sent. Undo the change, or generate, build and flash the program again.";
+    } catch (e) {
+      t.note = `Not sent to the board: ${e}`;
+    }
+    syncing = false;
+    updateTuning();
+    if (syncAgain) { syncAgain = false; tuneSync(); }
+  }
+
+  /** Where the model keeps a parameter: its text for the user, and how to change it. */
+  function modelParam(p) {
+    const ids = p.block.split("__");
+    let blocks = st.model.blocks, b;
+    for (const id of ids) { b = blocks?.find((x) => x.id === id); blocks = b?.blocks; }
+    if (!b) return null;
+    const own = b.type === "script" ? b.params || {} : b;
+    const v = own[p.key];
+    const put = (x) => { if (Array.isArray(own[p.key])) own[p.key][p.element ?? 0] = x; else own[p.key] = x; };
+    const now = Array.isArray(v) ? v[p.element ?? 0] : v;
+    // an expression for the whole vector, or for this value
+    return { expr: typeof now === "string" ? now : null, put };
+  }
+  /** Change parameters in the model: [parameter, value] pairs. Those set by expressions stay. */
+  function putParams(list) {
+    const todo = list.map(([p, v]) => [modelParam(p), v]).filter(([m]) => m && m.expr === null);
+    if (todo.length) mutate(() => todo.forEach(([m, v]) => m.put(v)));
+    return todo.length === list.length;
+  }
+
+  function renderTuning(body) {
+    const t = st.tune;
+    if (!t) {
+      const box = el("div", { class: "me-live-start" }, body);
+      if (st.tuneError) el("div", { class: "me-error" }, box, st.tuneError);
+      if (!tuning()) { el("div", { class: "empty" }, box, "Switch on Live tuning in the model's board settings."); return; }
+      const row = el("form", { class: "row" }, box);
+      el("label", { for: "mePort" }, row, "Serial port");
+      const input = el("input", { id: "mePort", type: "text", spellcheck: "false", list: "mePorts", placeholder: "/dev/…", value: st.port || st.ports?.[0] || "" }, row);
+      const list = el("datalist", { id: "mePorts" }, row);
+      for (const p of st.ports || []) el("option", { value: p }, list);
+      const go = el("button", { class: "primary", type: "submit" }, row, "Connect");
+      el("button", { type: "button", title: "Look for serial ports again", onclick: () => { st.port = null; findPorts(); } }, row, "Search again");
+      row.addEventListener("submit", (e) => { e.preventDefault(); go.disabled = true; connectBoard(input.value.trim()); });
+      el("p", { class: "hint" }, box, st.ports && !st.ports.length
+        ? "No serial port found. Connect the board with its USB cable, then search again."
+        : "The board must run the program that Generate C makes from this diagram. Then every change of a parameter in the diagram goes to the board at once.");
+      return;
+    }
+    const bar = el("div", { class: "me-live-bar" }, body);
+    el("span", { class: "me-live-note" }, bar);
+    el("span", { style: "flex:1" }, bar);
+    const win = el("select", { title: "Time shown in the plots", "aria-label": "Time shown in the plots" }, bar);
+    for (const w of WINDOWS) { const o = el("option", { value: w }, win, `${w} s`); o.selected = w === t.window; }
+    win.addEventListener("change", () => { t.window = +win.value; });
+    el("button", { class: "send", title: "Give the board all values of the diagram", onclick: () => call("tune_send", { job: t.job }).catch((e) => toast(String(e), true)) }, bar, "Send the diagram's values");
+    el("button", { class: "keep", title: "Take the values on the board over into the diagram", onclick: () => {
+      const list = t.parameters.map((p, k) => [p, t.poll?.parameters[k]]).filter(([, q]) => q && !q.same && q.board !== null).map(([p, q]) => [p, q.board]);
+      if (!putParams(list)) toast("Parameters that are set by an expression were not changed.");
+    } }, bar, "Keep the board's values");
+    el("button", { onclick: () => { stopTuning(); tuningButtons(); findPorts(); renderResults(); } }, bar, "Disconnect");
+    el("div", { class: "me-error me-live-error hidden" }, body);
+
+    const cols = el("div", { class: "me-live" }, body);
+    const side = el("div", { class: "me-live-side" }, cols);
+    const table = el("table", {}, side);
+    const head = el("tr", {}, el("thead", {}, table));
+    for (const h of ["Parameter", "Diagram", "Board"]) el("th", {}, head, h);
+    const rows = el("tbody", {}, table);
+    t.parameters.forEach((p, k) => {
+      const tr = el("tr", { "data-k": k }, rows);
+      el("td", { title: p.name }, tr, p.name);
+      const input = el("input", { type: "text", spellcheck: "false", "aria-label": p.name }, el("td", {}, tr));
+      input.addEventListener("change", () => {
+        const v = Number(input.value.trim().replace(",", "."));
+        if (input.value.trim() === "" || !Number.isFinite(v)) { input.classList.add("bad"); return; }
+        input.classList.remove("bad");
+        if (v !== t.poll?.parameters[k].model) putParams([[p, v]]);
+      });
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") { input.classList.remove("bad"); input.blur(); updateTuning(); }
+      });
+      el("td", { class: "board" }, tr, "…");
+    });
+    if (!t.parameters.length) el("div", { class: "hint" }, side, "This diagram has no parameters that can be tuned.");
+    const pick = el("details", {}, side);
+    el("summary", {}, pick, "Signals to show");
+    t.signals.forEach((name, k) => {
+      const label = el("label", {}, pick);
+      const box = el("input", { type: "checkbox" }, label);
+      box.checked = t.watched.includes(k);
+      label.append(` ${name}`);
+      box.addEventListener("change", async () => {
+        const want = box.checked ? [...t.watched, k] : t.watched.filter((x) => x !== k);
+        try { await call("tune_watch", { job: t.job, signals: want }); t.watched = want; }
+        catch (e) { box.checked = !box.checked; toast(String(e), true); }
+      });
+    });
+    el("div", { class: "me-plots" }, cols);
+    updateTuning();
+  }
+
+  /** Without the last digits, where rounding errors show. */
+  const plain = (x) => String(+x.toPrecision(12));
+
+  // Refresh the panel in place, so that a field being edited is left alone.
+  function updateTuning() {
+    const t = st.tune, body = st.root.querySelector(".me-results-body");
+    const bar = body.querySelector(".me-live-bar");
+    if (!t || st.resultTab !== "live" || !bar) return;
+    const p = t.poll;
+    const differ = p ? p.parameters.filter((x) => x.board !== null && !x.same && !x.pending).length : 0;
+    const status = { connecting: "Connecting…", connected: "Connected", lost: "The board does not answer; trying again…" }[p?.status || "connecting"];
+    const note = bar.querySelector(".me-live-note");
+    note.textContent = `${status} · ${t.port}${p?.restarts ? ` · the board restarted ${p.restarts === 1 ? "once" : `${p.restarts} times`}` : ""}${differ ? ` · ${differ} value${differ === 1 ? " differs" : "s differ"}` : ""}`;
+    note.classList.toggle("lost", p?.status === "lost");
+    bar.querySelector(".send").classList.toggle("hidden", !differ);
+    bar.querySelector(".keep").classList.toggle("hidden", !differ);
+    const error = body.querySelector(".me-live-error");
+    error.textContent = t.note;
+    error.classList.toggle("hidden", !t.note);
+    if (!p) return;
+    body.querySelectorAll("tr[data-k]").forEach((tr) => {
+      const k = +tr.dataset.k, q = p.parameters[k], m = modelParam(t.parameters[k]);
+      const input = tr.querySelector("input"), cell = tr.querySelector(".board");
+      input.disabled = !m || m.expr !== null;
+      input.title = m?.expr ? `Set by the expression ${m.expr}: change it in the block or in the init code` : "";
+      if (document.activeElement !== input && !input.classList.contains("bad")) input.value = plain(q.model);
+      const there = q.board === null ? "…" : plain(q.board);
+      cell.textContent = q.error ? `⚠ ${there}` : q.pending ? "…" : there;
+      cell.title = q.error || "";
+      cell.className = `board${q.error ? " bad" : q.board !== null && !q.same && !q.pending ? " differs" : ""}`;
+    });
+    const plots = body.querySelector(".me-plots");
+    plots.innerHTML = "";
+    for (const f of p.figures) el("figure", { style: "margin:0" }, plots).innerHTML = f; // Numera's own SVG renderer
+    if (!p.figures.length) el("div", { class: "empty" }, plots, t.watched.length ? "Waiting for signals…" : "Choose signals to show.");
   }
 
   // ------------------------------------------------------------ open / close
@@ -1906,6 +2130,7 @@
 
   /** Stop a running simulation (its polling loop ends when it sees st.job change). */
   function stopJob() {
+    stopTuning();
     if (!st.job) return;
     call("simulate_model_stop", { job: st.job }).catch(() => {});
     st.job = null;
@@ -1936,13 +2161,13 @@
   }
   /** Let go of the model (closed, or moved to another window). */
   function drop() {
-    st.model = st.path = st.job = st.live = null;
+    st.model = st.path = st.job = st.live = st.tune = null;
     st.dirty = false;
     if (st.root) hide();
   }
 
   // ------------------------------------------------------------ moving to another window
-  const MOVED = ["model", "path", "dirty", "stack", "chart", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job"];
+  const MOVED = ["model", "path", "dirty", "stack", "chart", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune"];
 
   /** Everything the editor needs to go on in another window. */
   function stateNow() {
@@ -1950,19 +2175,21 @@
     // the plots are drawn already: of the signals only the number of points is shown
     s.result = st.result && { figures: st.result.figures, stats: st.result.stats, solver: st.result.solver, events: { length: st.result.events.length }, t: { length: st.result.t.length } };
     s.resultsShown = !st.root.querySelector(".me-results").classList.contains("hidden");
-    st.job = null; // the other window follows the simulation now
+    st.job = st.tune = null; // the other window follows the simulation and the board now
     return s;
   }
   async function exportState() {
     // the answer to a poll under way may be the final result, which is given only once
     if (st.job && st.poll) await st.poll.then(() => {}, () => {}).then(() => new Promise((r) => setTimeout(r)));
     st.moving = st.job;
+    st.movingTune = st.tune;
     return stateNow();
   }
   /** The move failed: follow the simulation here again. */
   function resume() {
     if (st.moving) follow(st.moving);
-    st.moving = null;
+    if (st.movingTune) followBoard((st.tune = st.movingTune));
+    st.moving = st.movingTune = null;
   }
   function importState(s) {
     if (!st.root) build();
@@ -1974,6 +2201,7 @@
     st.root.querySelector(".me-results").classList.toggle("hidden", !s.resultsShown);
     render();
     if (s.resultsShown) renderResults();
+    if (s.tune) followBoard(st.tune);
     if (s.job) follow(s.job);
     else simulateButton();
   }

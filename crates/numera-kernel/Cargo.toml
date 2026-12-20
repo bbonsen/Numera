@@ -12,3 +12,6 @@ numera-sim.workspace = true
 numera-data.workspace = true
 serde_json.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

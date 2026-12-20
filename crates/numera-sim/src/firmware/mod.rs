@@ -8,8 +8,9 @@
 
 mod rpi;
 mod stm32;
+pub mod tuning;
 
-use crate::codegen::{c_name, c_num, generate_c, GeneratedCode};
+use crate::codegen::{c_name, c_num, generate_versioned, GeneratedCode};
 use crate::model::{flatten, split_port, Block, BlockKind, ByteOrder, CanSignal, Extrap, Interp, LogicOp, Model, SerialSignal, Vals, PATH_SEP};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -76,8 +77,10 @@ pub fn lower_for_simulation(model: &Model) -> Result<Model, String> {
 
 /// Replace the hardware blocks of a flattened model by inports and outports. For firmware, the
 /// scopes and everything that reaches no output are left out, such as a model of the plant that
-/// only feeds the hardware inputs' simulation ports.
-fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>), String> {
+/// only feeds the hardware inputs' simulation ports. The last result is what every scope
+/// shows: its id and the output port that feeds it.
+#[allow(clippy::type_complexity)]
+fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, String)>), String> {
     let is_hw = |k: &BlockKind| {
         matches!(
             k,
@@ -93,10 +96,11 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>), String> {
         )
     };
     if !firmware && !model.blocks.iter().any(|b| is_hw(&b.kind)) {
-        return Ok((model.clone(), Vec::new()));
+        return Ok((model.clone(), Vec::new(), Vec::new()));
     }
     let mut blocks = Vec::new();
     let mut connections = Vec::new();
+    let mut scopes = Vec::new();
     let mut ios: Vec<Io> = Vec::new();
     // hardware block id -> its index in `ios` and whether it is an input of the model
     let mut hw: HashMap<&str, (usize, bool)> = HashMap::new();
@@ -231,6 +235,9 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>), String> {
             Some(&(i, false)) => port_name(&ios[i], dp, "input")?,
             None => dst.clone(),
         };
+        if model.blocks.iter().any(|b| b.id == d && matches!(b.kind, BlockKind::Scope)) {
+            scopes.push((d.to_string(), from.clone()));
+        }
         connections.push((from, to));
     }
     if firmware {
@@ -257,7 +264,7 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>), String> {
         }
         ios.retain(|io| io.ports.iter().any(Option::is_some));
     }
-    Ok((Model { blocks, connections, ..model.clone() }, ios))
+    Ok((Model { blocks, connections, ..model.clone() }, ios, scopes))
 }
 
 /// The bit positions of a signal in the 64 data bits (bit 0 is the first byte's lowest), most
@@ -353,7 +360,7 @@ fn check_signals(id: &str, kind: &BlockKind) -> Result<(), String> {
 /// Returns a summary for the user, or `None` if the model has no target.
 pub fn check(model: &Model) -> Result<Option<String>, String> {
     let Some(t) = &model.target else { return Ok(None) };
-    let (m, ios) = lower(&flatten(model)?, true)?;
+    let (m, ios, _) = lower(&flatten(model)?, true)?;
     plan(&m, &ios)?;
     let name = boards().iter().find(|b| b.id == t.board).map_or("", |b| b.name);
     Ok(Some(format!("{name}: {} hardware block{}", ios.len(), if ios.len() == 1 { "" } else { "s" })))
@@ -361,12 +368,12 @@ pub fn check(model: &Model) -> Result<Option<String>, String> {
 
 /// Generate the complete firmware project of a model with a `target`.
 pub fn generate_project(model: &Model) -> Result<GeneratedCode, String> {
-    let (m, ios) = lower(&flatten(model)?, true)?;
+    let (m, ios, _) = lower(&flatten(model)?, true)?;
     if m.blocks.is_empty() {
         return Err("the firmware would do nothing: add a hardware output or an outport".into());
     }
     let plan = plan(&m, &ios)?;
-    let code = generate_c(&m)?;
+    let (code, version) = generate_versioned(&m)?;
     let compiled = crate::Compiled::new(&m)?;
     for io in &ios {
         for p in io.ports.iter().flatten() {
@@ -381,6 +388,10 @@ pub fn generate_project(model: &Model) -> Result<GeneratedCode, String> {
     for (f, body) in code.files {
         // the test harness for this computer stays available next to the firmware
         files.push((if f == "main.c" { "host_test/main.c".to_string() } else { format!("src/{f}") }, body));
+    }
+    if m.target.as_ref().is_some_and(|t| t.tuning) {
+        files.push(("src/tuning.h".into(), tuning::TUNING_H.into()));
+        files.push(("src/tuning.c".into(), tuning::tuning_c(&compiled.model, &name, version)));
     }
     match &plan {
         Plan::Stm32(p) => stm32::project(&m, &name, p, &mut files),
@@ -504,7 +515,7 @@ fn check_can(model: &Model, ios: &[Io], errors: &mut Vec<String>) -> (bool, usiz
     (any, n_receive)
 }
 
-/// Check the blocks on the serial port. Returns whether there are any.
+/// Check the blocks on the serial port, or live tuning. Returns whether the port is used.
 fn check_serial(model: &Model, ios: &[Io], errors: &mut Vec<String>) -> bool {
     let baud = model.target.as_ref().map_or(0, |t| t.serial_baud);
     let (mut receive, mut transmit): (Option<&str>, Option<&str>) = (None, None);
@@ -536,7 +547,11 @@ fn check_serial(model: &Model, ios: &[Io], errors: &mut Vec<String>) -> bool {
             _ => {}
         }
     }
-    let any = receive.is_some() || transmit.is_some();
+    let tuning = model.target.as_ref().is_some_and(|t| t.tuning);
+    if let (true, Some(id)) = (tuning, receive.or(transmit)) {
+        errors.push(format!("live tuning needs the serial port for itself, but {id} uses it too: switch live tuning off, or leave the block out"));
+    }
+    let any = receive.is_some() || transmit.is_some() || tuning;
     if any && !SERIAL_BAUDS.contains(&baud) {
         errors.push(format!("a serial speed of {baud} bit/s is not possible; use {}", SERIAL_BAUDS.map(|b| b.to_string()).join(", ")));
     }
@@ -892,3 +907,8 @@ fn line_of(signals: &[SerialSignal]) -> String {
 const SERIAL_README: &str = "
 A line holds the numbers in the order of the table, as text: `1.5,20`. Any serial terminal or plotter
 can read them. What arrives before the first line end is skipped, so begin with an empty line.";
+
+/// How to use the serial port, for the README.
+fn serial_readme(target: &crate::model::Target) -> &'static str {
+    if target.tuning { tuning::README } else { SERIAL_README }
+}

@@ -7,7 +7,7 @@
 //! arrays in the input and output structs.
 
 use crate::engine::{rate_limit, Compiled, ZcKind};
-use crate::model::{BlockKind, LogicOp, MinMaxFn, Model, Reset, Solver};
+use crate::model::{BlockKind, LogicOp, MinMaxFn, Model, Precision, Reset, Solver};
 use std::fmt::Write;
 
 #[derive(Debug)]
@@ -156,8 +156,101 @@ const HELPER_RATE: &str = r#"static real_t nm_rate(real_t prev, real_t u, real_t
 ///
 /// Supports the fixed-step solvers (`euler`, `rk4`) and discrete blocks whose sample times
 /// are whole multiples of `dt`. Subsystems are flattened; their blocks keep their path in
-/// comments.
+/// comments. With live tuning ([`crate::model::Target::tuning`]) the parameters are variables
+/// and the signals can be read.
 pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
+    Ok(generate_versioned(model)?.0)
+}
+
+/// A parameter that live tuning can change.
+pub(crate) struct Tunable {
+    pub block: String,
+    pub key: String,
+    /// One value, or one per element.
+    pub values: Vec<f64>,
+    /// The values that the block can work with.
+    pub range: (f64, f64),
+}
+
+impl Tunable {
+    /// Its name in the generated parameter struct.
+    pub fn field(&self) -> String {
+        format!("{}{}{}", self.block, crate::model::PATH_SEP, self.key)
+    }
+}
+
+/// The parameters that live tuning can change, in the order of the generated struct.
+pub(crate) fn tunables(model: &Model) -> Vec<Tunable> {
+    const ANY: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+    const ABOVE_0: (f64, f64) = (f64::MIN_POSITIVE, f64::INFINITY);
+    let mut all = Vec::new();
+    for b in &model.blocks {
+        let mut add = |key: &str, values: &[f64], range: (f64, f64)| {
+            all.push(Tunable { block: b.id.clone(), key: key.into(), values: values.to_vec(), range });
+        };
+        let mut each = |list: &[(&str, f64)]| list.iter().for_each(|(k, v)| add(k, &[*v], ANY));
+        match &b.kind {
+            BlockKind::Constant { value } => add("value", value.as_slice(), ANY),
+            BlockKind::Gain { k } => add("k", k.as_slice(), ANY),
+            BlockKind::Step { time, before, after } => each(&[("time", *time), ("before", *before), ("after", *after)]),
+            BlockKind::Pulse { amplitude, period, duty, delay } => {
+                each(&[("amplitude", *amplitude), ("delay", *delay)]);
+                add("period", &[*period], ABOVE_0);
+                add("duty", &[*duty], (0.0, 1.0));
+            }
+            BlockKind::Sine { amplitude, frequency, phase, bias } => {
+                each(&[("amplitude", *amplitude), ("frequency", *frequency), ("phase", *phase), ("bias", *bias)]);
+            }
+            BlockKind::Ramp { slope, start } => each(&[("slope", *slope), ("start", *start)]),
+            BlockKind::Saturation { lower, upper } => each(&[("lower", *lower), ("upper", *upper)]),
+            BlockKind::DeadZone { start, end } => each(&[("start", *start), ("end", *end)]),
+            BlockKind::Quantizer { interval } => add("interval", &[*interval], ABOVE_0),
+            BlockKind::Switch { threshold } => each(&[("threshold", *threshold)]),
+            BlockKind::Relay { on_point, off_point, on_value, off_value } => {
+                each(&[("on_point", *on_point), ("off_point", *off_point), ("on_value", *on_value), ("off_value", *off_value)]);
+            }
+            BlockKind::Backlash { width, .. } => add("width", &[*width], (0.0, f64::INFINITY)),
+            BlockKind::Pid { kp, ki, kd, n } => each(&[("kp", *kp), ("ki", *ki), ("kd", *kd), ("n", *n)]),
+            BlockKind::RateLimiter { rising, falling, .. } => {
+                add("rising", &[*rising], (0.0, f64::INFINITY));
+                add("falling", &[*falling], (f64::NEG_INFINITY, 0.0));
+            }
+            BlockKind::DiscreteIntegrator { k, .. } => each(&[("k", *k)]),
+            BlockKind::Script { params, .. } => params.iter().for_each(|(n, v)| add(n, v.as_slice(), ANY)),
+            _ => {}
+        }
+    }
+    all
+}
+
+/// The parameters of a block in C: numbers, or the fields that live tuning changes.
+struct Params<'a> {
+    /// The C name of the model, with live tuning.
+    model: Option<&'a str>,
+    block: &'a str,
+}
+
+impl Params<'_> {
+    fn one(&self, key: &str, v: f64) -> String {
+        match self.model {
+            Some(m) => format!("{m}_P.{}{}{key}", self.block, crate::model::PATH_SEP),
+            None => c_num(v),
+        }
+    }
+    fn element(&self, key: &str, v: &crate::model::Vals, k: usize) -> String {
+        let name = self.one(key, v.get(k));
+        if self.model.is_some() && v.len() > 1 { format!("{name}[{k}]") } else { name }
+    }
+}
+
+/// FNV-1a.
+fn fingerprint(parts: &[&str]) -> u32 {
+    parts.iter().flat_map(|p| p.bytes()).fold(0x811C_9DC5, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
+/// [`generate_c`], and a number that identifies the code apart from the values of its tunable
+/// parameters.
+pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), String> {
     if !model.solver.is_fixed_step() {
         return Err(format!(
             "code generation needs a fixed-step solver (euler or rk4), not {:?} — set \"solver\": \"rk4\" and choose dt as the firmware sample time",
@@ -171,6 +264,8 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     let div = c.step_divisors()?;
     let model = &c.model;
     let name = c_name(model);
+    let target = model.target.as_ref().filter(|t| t.tuning);
+    let tuning = target.map(|_| name.as_str());
     let up = name.to_uppercase();
     let nx = c.n_states;
     let nxd = c.n_dstates;
@@ -217,6 +312,20 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     }
     let _ = writeln!(h, "extern {name}_inputs_t {name}_U;   /* write inputs here before each step */");
     let _ = writeln!(h, "extern {name}_outputs_t {name}_Y;  /* read outputs here after each step */\n");
+    if tuning.is_some() {
+        let _ = writeln!(h, "/** The parameters: they can be changed between two steps. */\ntypedef struct {{");
+        let all = tunables(model);
+        for p in &all {
+            let _ = writeln!(h, "    {}", field(&p.field(), p.values.len()));
+        }
+        if all.is_empty() {
+            let _ = writeln!(h, "    char _unused;");
+        }
+        let _ = writeln!(h, "}} {name}_params_t;\n");
+        let _ = writeln!(h, "extern {name}_params_t {name}_P;");
+        let _ = writeln!(h, "#define {up}_SIGNALS {}", ny.max(1));
+        let _ = writeln!(h, "extern real_t {name}_S[{up}_SIGNALS];  /* all signals of the last step */\n");
+    }
     let _ = writeln!(h, "/** Resets the states and sets the inputs to the model's inport values. */");
     let _ = writeln!(h, "void {name}_init(void);\nvoid {name}_step(void);\n");
     let _ = writeln!(h, "#endif /* {up}_H */");
@@ -227,6 +336,9 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     let _ = writeln!(s, "#include \"{name}.h\"\n#include <math.h>\n");
     let _ = writeln!(s, "#define NX {nx}\n#define NX_ALLOC {}\n#define NY_ALLOC {}\n", nx.max(1), ny.max(1));
     let _ = writeln!(s, "{name}_inputs_t {name}_U;\n{name}_outputs_t {name}_Y;\n");
+    if tuning.is_some() {
+        let _ = writeln!(s, "{name}_params_t {name}_P = {{{VALUES_MARK}}};\nreal_t {name}_S[{up}_SIGNALS];\n");
+    }
     let _ = writeln!(s, "static real_t X[NX_ALLOC];  /* continuous states */");
     if nxd > 0 {
         let _ = writeln!(s, "static real_t XD[{nxd}];  /* discrete states and block memory */");
@@ -275,6 +387,7 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
         let nin = c.inputs[i].len();
         let comment = format!("/* {} ({}) */", b.id, b.kind.type_name());
         let u = |p: usize, k: usize| format!("y[{}]", c.in_idx(i, p, k));
+        let par = Params { model: tuning, block: &b.id };
         let mut line = |text: String| {
             let _ = writeln!(s, "    {text}  {comment}");
         };
@@ -295,7 +408,7 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
                 continue;
             }
             BlockKind::Script { .. } => {
-                let _ = write!(s, "{}", script_c(&c, i, &div)?);
+                let _ = write!(s, "{}", script_c(&c, i, &div, &par)?);
                 continue;
             }
             BlockKind::Chart { .. } => {
@@ -372,18 +485,24 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
             let at = c.out_idx(i, k);
             let mi = c.mode_offset[i] + k * c.modes_per_elem[i];
             let expr = match &b.kind {
-                BlockKind::Constant { value } => c_num(value.get(k)),
-                BlockKind::Step { time, before, after } => format!("(t >= {} ? {} : {})", c_num(*time), c_num(*after), c_num(*before)),
+                BlockKind::Constant { value } => par.element("value", value, k),
+                BlockKind::Step { time, before, after } => format!("(t >= {} ? {} : {})", par.one("time", *time), par.one("after", *after), par.one("before", *before)),
                 BlockKind::Pulse { amplitude, period, duty, delay } => {
-                    format!("nm_pulse(t, {}, {}, {}, {})", c_num(*amplitude), c_num(*period), c_num(*duty), c_num(*delay))
+                    format!(
+                        "nm_pulse(t, {}, {}, {}, {})",
+                        par.one("amplitude", *amplitude),
+                        par.one("period", *period),
+                        par.one("duty", *duty),
+                        par.one("delay", *delay)
+                    )
                 }
                 BlockKind::Sine { amplitude, frequency, phase, bias } => format!(
                     "{} + {} * sin(2.0 * 3.14159265358979323846 * {} * t + {})",
-                    c_num(*bias), c_num(*amplitude), c_num(*frequency), c_num(*phase)
+                    par.one("bias", *bias), par.one("amplitude", *amplitude), par.one("frequency", *frequency), par.one("phase", *phase)
                 ),
-                BlockKind::Ramp { slope, start } => format!("(t >= {st} ? {} * (t - {st}) : 0.0)", c_num(*slope), st = c_num(*start)),
+                BlockKind::Ramp { slope, start } => format!("(t >= {st} ? {} * (t - {st}) : 0.0)", par.one("slope", *slope), st = par.one("start", *start)),
                 BlockKind::Inport { .. } => format!("{name}_U.{}", elem(&b.id, w, k)),
-                BlockKind::Gain { k: g } => format!("{} * {}", c_num(g.get(k)), u(0, k)),
+                BlockKind::Gain { k: g } => format!("{} * {}", par.element("k", g, k), u(0, k)),
                 BlockKind::Sum { signs } => signs
                     .chars()
                     .filter(|ch| matches!(ch, '+' | '-'))
@@ -402,22 +521,22 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
                 BlockKind::Abs => format!("({u} < 0.0 ? -{u} : {u})", u = u(0, k)),
                 BlockKind::Sign => format!("({u} > 0.0 ? 1.0 : ({u} < 0.0 ? -1.0 : 0.0))", u = u(0, k)),
                 BlockKind::Saturation { lower, upper } => {
-                    format!("({u} < {lo} ? {lo} : ({u} > {hi} ? {hi} : {u}))", u = u(0, k), lo = c_num(*lower), hi = c_num(*upper))
+                    format!("({u} < {lo} ? {lo} : ({u} > {hi} ? {hi} : {u}))", u = u(0, k), lo = par.one("lower", *lower), hi = par.one("upper", *upper))
                 }
                 BlockKind::DeadZone { start, end } => {
-                    format!("({u} < {lo} ? {u} - {lo} : ({u} > {hi} ? {u} - {hi} : 0.0))", u = u(0, k), lo = c_num(*start), hi = c_num(*end))
+                    format!("({u} < {lo} ? {u} - {lo} : ({u} > {hi} ? {u} - {hi} : 0.0))", u = u(0, k), lo = par.one("start", *start), hi = par.one("end", *end))
                 }
-                BlockKind::Quantizer { interval } => format!("{q} * round({} / {q})", u(0, k), q = c_num(*interval)),
-                BlockKind::Switch { threshold } => format!("({} >= {} ? {} : {})", u(1, k), c_num(*threshold), u(0, k), u(2, k)),
+                BlockKind::Quantizer { interval } => format!("{q} * round({} / {q})", u(0, k), q = par.one("interval", *interval)),
+                BlockKind::Switch { threshold } => format!("({} >= {} ? {} : {})", u(1, k), par.one("threshold", *threshold), u(0, k), u(2, k)),
                 BlockKind::Relay { on_point, off_point, on_value, off_value } => {
                     let _ = writeln!(
                         s,
                         "    if (major) {{ if (M[{mi}] == 0 && {u} >= {}) M[{mi}] = 1; else if (M[{mi}] == 1 && {u} <= {}) M[{mi}] = 0; }}",
-                        c_num(*on_point),
-                        c_num(*off_point),
+                        par.one("on_point", *on_point),
+                        par.one("off_point", *off_point),
                         u = u(0, k)
                     );
-                    format!("(M[{mi}] ? {} : {})", c_num(*on_value), c_num(*off_value))
+                    format!("(M[{mi}] ? {} : {})", par.one("on_value", *on_value), par.one("off_value", *off_value))
                 }
                 BlockKind::Relational { op } => format!("({} {} {} ? 1.0 : 0.0)", u(0, k), op.c_op(), u(1, k)),
                 BlockKind::Logic { op, .. } => {
@@ -456,12 +575,11 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
                     )
                 }
                 BlockKind::Backlash { width, .. } => {
-                    let hw = 0.5 * width;
+                    let hw = if tuning.is_some() { format!("0.5 * {}", par.one("width", *width)) } else { c_num(0.5 * width) };
                     let _ = writeln!(
                         s,
                         "    {{ const real_t lo = {u} - {hw}, hi = {u} + {hw}; real_t m; if (major) {{ m = XD[{d}]; XD[{d}] = m < lo ? lo : (m > hi ? hi : m); }} m = XD[{d}]; y[{at}] = m < lo ? lo : (m > hi ? hi : m); }}  {comment}",
                         u = u(0, k),
-                        hw = c_num(hw),
                         d = od + k
                     );
                     continue;
@@ -469,14 +587,15 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
                 BlockKind::Integrator { .. } => format!("x[{}]", o + k),
                 BlockKind::Pid { kp, ki, kd, n } => format!(
                     "{} * {e} + {} * x[{}] + {} * {} * ({e} - x[{}])",
-                    c_num(*kp), c_num(*ki), o + k, c_num(*kd), c_num(*n), o + w + k, e = u(0, k)
+                    par.one("kp", *kp), par.one("ki", *ki), o + k, par.one("kd", *kd), par.one("n", *n), o + w + k, e = u(0, k)
                 ),
                 BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::Zoh { .. } | BlockKind::RateLimiter { .. } => {
                     let fresh = match &b.kind {
                         BlockKind::Zoh { .. } => u(0, k),
                         BlockKind::RateLimiter { rising, falling, .. } => {
                             let ts = c.sample_time[i].unwrap_or(0.0);
-                            format!("nm_rate(XD[{}], {}, {}, {})", od + k, u(0, k), c_num(falling * ts), c_num(rising * ts))
+                            let rate = |key: &str, v: f64| if tuning.is_some() { format!("{} * {}", par.one(key, v), c_num(ts)) } else { c_num(v * ts) };
+                            format!("nm_rate(XD[{}], {}, {}, {})", od + k, u(0, k), rate("falling", *falling), rate("rising", *rising))
                         }
                         _ => format!("XD[{}]", od + k),
                     };
@@ -507,7 +626,7 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
                 for k in 0..w {
                     let _ = writeln!(s, "    dx[{}] = {};  /* {} integral */", o + k, u(k), b.id);
                     let f = o + w + k;
-                    let _ = writeln!(s, "    dx[{f}] = {} * ({} - x[{f}]);  /* {} derivative filter */", c_num(*n), u(k), b.id);
+                    let _ = writeln!(s, "    dx[{f}] = {} * ({} - x[{f}]);  /* {} derivative filter */", Params { model: tuning, block: &b.id }.one("n", *n), u(k), b.id);
                 }
             }
             BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
@@ -584,6 +703,9 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
         }
         let _ = writeln!(s, "        if (reset) outputs(t, X, y, 1);\n    }}");
     }
+    if tuning.is_some() {
+        let _ = writeln!(s, "    for (i = 0; i < NY_ALLOC; ++i) {name}_S[i] = {};", if ny > 0 { "y[i]" } else { "0.0" });
+    }
     for (i, id, w) in &outports {
         for k in 0..*w {
             let _ = writeln!(s, "    {name}_Y.{} = y[{}];", elem(id, *w, k), c.in_idx(*i, 0, k));
@@ -597,7 +719,7 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
         let body = match &b.kind {
             BlockKind::UnitDelay { .. } => (0..w).map(|k| format!("XD[{}] = {};", od + k, u(k))).collect::<Vec<_>>().join(" "),
             BlockKind::DiscreteIntegrator { k: g, .. } => (0..w)
-                .map(|k| format!("XD[{}] += {} * {} * {};", od + k, c_num(*g), c_num(c.sample_time[i].unwrap_or(0.0)), u(k)))
+                .map(|k| format!("XD[{}] += {} * {} * {};", od + k, Params { model: tuning, block: &b.id }.one("k", *g), c_num(c.sample_time[i].unwrap_or(0.0)), u(k)))
                 .collect::<Vec<_>>()
                 .join(" "),
             BlockKind::RateLimiter { .. } => (0..w).map(|k| format!("XD[{}] = H[{}];", od + k, c.out_idx(i, k))).collect::<Vec<_>>().join(" "),
@@ -649,7 +771,16 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
         }
     }
     let _ = writeln!(s, "    ++K;\n}}");
-    let s = insert_helpers(s);
+    let mut s = insert_helpers(s);
+    // the same for other values of the parameters
+    let version = fingerprint(&[&h, &s, if target.is_some_and(|t| t.precision == Precision::Single) { "single" } else { "" }]);
+    if tuning.is_some() {
+        let values: String = tunables(model)
+            .iter()
+            .map(|p| format!("\n    .{} = {},", p.field(), if let [v] = p.values[..] { c_num(v) } else { c_array(&p.values) }))
+            .collect();
+        s = s.replace(VALUES_MARK, &if values.is_empty() { " 0 ".to_string() } else { values + "\n" });
+    }
 
     // ---------- host harness ----------
     // column names as in the simulator's results: `id`, or `id[k]` (1-based) for vectors
@@ -674,12 +805,11 @@ pub fn generate_c(model: &Model) -> Result<GeneratedCode, String> {
     let args: String = cols.iter().map(|(_, e)| format!(", (double){name}_Y.{e}")).collect();
     let _ = writeln!(m, "        printf(\"%.17g{fmt}\\n\", (double)k * {up}_DT{args});\n    }}\n    return 0;\n}}");
 
-    Ok(GeneratedCode {
-        files: vec![(format!("{name}.h"), h), (format!("{name}.c"), s), ("main.c".to_string(), m)],
-        keep: Vec::new(),
-    })
+    let files = vec![(format!("{name}.h"), h), (format!("{name}.c"), s), ("main.c".to_string(), m)];
+    Ok((GeneratedCode { files, keep: Vec::new() }, version))
 }
 
+const VALUES_MARK: &str = "/* @values@ */";
 const HELPERS_MARK: &str = "/* @helpers@ */";
 
 /// Replace the marker with the helper functions that the code calls (C compilers warn
@@ -709,7 +839,7 @@ fn insert_helpers(s: String) -> String {
 }
 
 /// C for a script block in `outputs()`.
-fn script_c(c: &Compiled, i: usize, div: &[u64]) -> Result<String, String> {
+fn script_c(c: &Compiled, i: usize, div: &[u64], par: &Params) -> Result<String, String> {
     let b = &c.model.blocks[i];
     let BlockKind::Script { inputs, outputs, code, params, state, .. } = &b.kind else { unreachable!() };
     let id = &b.id;
@@ -748,7 +878,7 @@ fn script_c(c: &Compiled, i: usize, div: &[u64]) -> Result<String, String> {
         known.insert(n.clone());
     }
     for (n, v) in params.iter() {
-        let _ = writeln!(s, "{pad}    real_t v_{n} = {};", c_num(v.get(0)));
+        let _ = writeln!(s, "{pad}    real_t v_{n} = {};", par.element(n, v, 0));
         known.insert(n.clone());
     }
     for (j, n) in state.keys().enumerate() {
