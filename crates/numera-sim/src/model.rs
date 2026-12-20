@@ -1,7 +1,7 @@
 //! The block-diagram model, stored as `.nmodel.json`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn one() -> f64 {
     1.0
@@ -23,6 +23,15 @@ fn one_input() -> usize {
 }
 fn half() -> f64 {
     0.5
+}
+fn default_in() -> Vec<String> {
+    vec!["u".into()]
+}
+fn default_out() -> Vec<String> {
+    vec!["y".into()]
+}
+fn rising() -> Reset {
+    Reset::Rising
 }
 fn minus_one() -> f64 {
     -1.0
@@ -246,6 +255,10 @@ pub struct Model {
     /// Largest step of the adaptive solvers (default t_end / 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_step: Option<f64>,
+    /// Numera code run before the model's parameters are evaluated (like a preload
+    /// callback): it typically defines the workspace variables that parameters refer to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<String>,
     pub blocks: Vec<Block>,
     /// `["source", "target:port"]`; ports are 1-based and default to 1. A subsystem with
     /// several outputs is a source as `"sub:2"`.
@@ -266,6 +279,49 @@ impl Block {
     pub fn new(id: &str, kind: BlockKind) -> Block {
         Block { id: id.to_string(), pos: None, kind }
     }
+}
+
+/// An input event of a chart: present at a chart execution when its input signal crossed
+/// zero (in the `trigger` direction) since the previous execution.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ChartEvent {
+    pub name: String,
+    #[serde(default = "rising")]
+    pub trigger: Reset,
+}
+
+/// A state of a chart, with its actions (Numera code).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct ChartState {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub entry: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub during: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exit: String,
+    /// Position in the chart editor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos: Option<[f64; 2]>,
+}
+
+/// A transition of a chart. It is taken when its source state is active, its `event` (if
+/// any) is present, its source state has been active for `after` seconds (if given), and its
+/// `guard` (if any) is true; `every` makes it fire periodically while the state stays active.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct Transition {
+    pub from: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
 }
 
 /// Which zero crossings of an integrator's reset input reset its state.
@@ -383,6 +439,79 @@ pub enum BlockKind {
         #[serde(default)]
         x0: Vals,
     },
+    // data
+    /// Plays back data: each row is `[t, u1, u2, …]` (times strictly increasing); the output
+    /// is the vector `[u1, u2, …]` interpolated at the simulation time. In a model file
+    /// `data` is usually the name of a workspace variable (a matrix or a table).
+    FromWorkspace {
+        data: Vec<Vec<f64>>,
+        #[serde(default)]
+        interp: Interp,
+        #[serde(default)]
+        extrap: Extrap,
+    },
+    /// Like `from_workspace`, with the rows read from a CSV file (first column the time; a
+    /// header line is allowed). A relative path is relative to the model file.
+    FromFile {
+        file: String,
+        #[serde(default)]
+        interp: Interp,
+        #[serde(default)]
+        extrap: Extrap,
+        /// Filled in when the model is prepared (not written to model files).
+        #[serde(default, skip_serializing)]
+        data: Vec<Vec<f64>>,
+    },
+    // user code
+    /// A block written in Numera: `code` computes the `outputs` from the `inputs` (variables
+    /// of those names), the `params` and the simulation time `t`. Without `ts` it is
+    /// evaluated whenever the block's output is needed and must be a pure function; with a
+    /// sample time `ts` it runs once per sample and its `state` variables keep their values
+    /// from one sample to the next.
+    Script {
+        #[serde(default = "default_in")]
+        inputs: Vec<String>,
+        #[serde(default = "default_out")]
+        outputs: Vec<String>,
+        code: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, Vals>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        state: BTreeMap<String, Vals>,
+        /// Width of each output (default 1).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        output_widths: Vec<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts: Option<f64>,
+    },
+    /// An event-based state machine (see [`crate::chart`]).
+    Chart {
+        /// Data inputs (scalar), by variable name.
+        #[serde(default)]
+        inputs: Vec<String>,
+        /// Outputs (scalar), by variable name; they keep their value until an action sets them.
+        #[serde(default)]
+        outputs: Vec<String>,
+        /// Input events: each adds an input port after the data inputs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        events: Vec<ChartEvent>,
+        /// Local variables with their initial values.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        variables: BTreeMap<String, f64>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, f64>,
+        states: Vec<ChartState>,
+        #[serde(default)]
+        transitions: Vec<Transition>,
+        /// The state entered first (default: the first state).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial: Option<String>,
+        /// Adds an output with the active state's number (1-based, in `states` order).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        state_output: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts: Option<f64>,
+    },
     // continuous dynamics
     /// With `reset`, the integrator has three inputs: the derivative, a reset trigger and the
     /// value the state is set to when the trigger crosses zero in the given direction.
@@ -488,6 +617,10 @@ impl BlockKind {
             BlockKind::Zoh { .. } => "zoh",
             BlockKind::DiscreteTf { .. } => "discrete_tf",
             BlockKind::Subsystem { .. } => "subsystem",
+            BlockKind::FromWorkspace { .. } => "from_workspace",
+            BlockKind::FromFile { .. } => "from_file",
+            BlockKind::Script { .. } => "script",
+            BlockKind::Chart { .. } => "chart",
             BlockKind::Scope => "scope",
             BlockKind::Outport => "outport",
         }
@@ -501,7 +634,11 @@ impl BlockKind {
             | BlockKind::Sine { .. }
             | BlockKind::Ramp { .. }
             | BlockKind::Pulse { .. }
+            | BlockKind::FromWorkspace { .. }
+            | BlockKind::FromFile { .. }
             | BlockKind::Inport { .. } => 0,
+            BlockKind::Script { inputs, .. } => inputs.len(),
+            BlockKind::Chart { inputs, events, .. } => inputs.len() + events.len(),
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
             BlockKind::Logic { op: LogicOp::Not, .. } => 1,
             BlockKind::Logic { inputs, .. } => *inputs,
@@ -520,6 +657,8 @@ impl BlockKind {
         match self {
             BlockKind::Scope | BlockKind::Outport => 0,
             BlockKind::Demux { outputs } => *outputs,
+            BlockKind::Script { outputs, .. } => outputs.len(),
+            BlockKind::Chart { outputs, state_output, .. } => outputs.len() + *state_output as usize,
             BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).count(),
             _ => 1,
         }
@@ -532,7 +671,9 @@ impl BlockKind {
             | BlockKind::DiscreteIntegrator { ts, .. }
             | BlockKind::Zoh { ts }
             | BlockKind::RateLimiter { ts, .. }
-            | BlockKind::DiscreteTf { ts, .. } => Some(ts.unwrap_or(default_dt)),
+            | BlockKind::DiscreteTf { ts, .. }
+            | BlockKind::Chart { ts, .. } => Some(ts.unwrap_or(default_dt)),
+            BlockKind::Script { ts: Some(ts), .. } => Some(*ts),
             _ => None,
         }
     }

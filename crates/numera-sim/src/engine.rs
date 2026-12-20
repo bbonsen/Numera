@@ -24,9 +24,13 @@
 //!   Fixed-step solvers evaluate these blocks directly instead (and relays, backlash and
 //!   resets once per step), like the C code.
 
+use crate::chart::{ChartFns, ChartInfo};
 use crate::model::{flatten, tf_to_ss, BlockKind, Extrap, Interp, MinMaxFn, Model, Reset, Solver, Ss};
 use crate::ode::{self, Rhs};
+use crate::script::{self, Host};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 /// Kinds of zero-crossing function.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -177,8 +181,12 @@ pub struct Compiled {
     pub sample_time: Vec<Option<f64>>,
     /// State-space realisation of `transfer_fn` / `state_space` / `discrete_tf` blocks.
     pub ss: HashMap<usize, Ss>,
-    /// Axes of the lookup tables.
+    /// Axes of the lookup tables (and the time axis of `from_workspace` / `from_file`).
     pub axes: HashMap<usize, Vec<Axis>>,
+    /// Data columns (without the time) of `from_workspace` / `from_file` blocks.
+    pub data_cols: HashMap<usize, Vec<Vec<f64>>>,
+    /// State machines.
+    pub charts: HashMap<usize, ChartInfo>,
     /// Zero-crossing functions of the discontinuous blocks.
     pub zcs: Vec<Zc>,
 }
@@ -225,6 +233,35 @@ pub struct RunState {
     pub hit: Vec<bool>,
     /// Values for inports (default: the block's `value`).
     pub inports: HashMap<String, Vec<f64>>,
+    /// The interpreter running script blocks and chart actions (shared by clones).
+    pub rt: Option<Rc<RefCell<Runtime>>>,
+    /// The first error of user code; it stops the simulation.
+    pub error: Option<String>,
+}
+
+/// User code of a model, defined as functions of a Numera interpreter.
+#[derive(Debug)]
+pub struct Runtime {
+    pub host: Host,
+    pub scripts: HashMap<usize, String>,
+    pub charts: HashMap<usize, ChartFns>,
+}
+
+/// Read the data of `from_file` blocks that have not been loaded yet.
+pub fn load_data_files(blocks: &mut [crate::model::Block]) -> Result<(), String> {
+    for b in blocks {
+        match &mut b.kind {
+            BlockKind::FromFile { file, data, .. } if data.is_empty() => {
+                let text = std::fs::read_to_string(&*file).map_err(|e| format!("{}: cannot read `{file}`: {e}", b.id))?;
+                let t = numera_core::data::csv::parse(&text, None).map_err(|e| format!("{}: `{file}`: {}", b.id, e.message))?;
+                let m = t.to_matrix().map_err(|e| format!("{}: `{file}`: {}", b.id, e.message))?;
+                *data = (0..m.rows).map(|r| (0..m.cols).map(|c| m.get(r, c)).collect()).collect();
+            }
+            BlockKind::Subsystem { blocks, .. } => load_data_files(blocks)?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Which modes an evaluation may update.
@@ -302,7 +339,8 @@ impl Compiled {
         if !(model.dt > 0.0 && model.dt.is_finite()) || !(model.t_end >= 0.0 && model.t_end.is_finite()) {
             return Err("dt must be > 0 and t_end >= 0".into());
         }
-        let model = flatten(model)?;
+        let mut model = flatten(model)?;
+        load_data_files(&mut model.blocks)?;
         let mut index = HashMap::new();
         for (i, b) in model.blocks.iter().enumerate() {
             if b.id.is_empty()
@@ -365,9 +403,45 @@ impl Compiled {
         // realisations and lookup axes
         let mut ss = HashMap::new();
         let mut axes = HashMap::new();
+        let mut data_cols = HashMap::new();
+        let mut charts = HashMap::new();
         for (i, b) in model.blocks.iter().enumerate() {
             let id = &b.id;
             match &b.kind {
+                BlockKind::FromWorkspace { data, interp, extrap } | BlockKind::FromFile { data, interp, extrap, .. } => {
+                    let nc = data.first().map_or(0, Vec::len);
+                    if data.is_empty() || nc < 2 || data.iter().any(|r| r.len() != nc) {
+                        return Err(format!("{id}: the data must be rows [t, u1, u2, …] with a time and at least one value each"));
+                    }
+                    let t: Vec<f64> = data.iter().map(|r| r[0]).collect();
+                    axes.insert(i, vec![Axis::new(&t, *interp, *extrap, "data times").map_err(|e| format!("{id}: {e}"))?]);
+                    data_cols.insert(i, (1..nc).map(|c| data.iter().map(|r| r[c]).collect()).collect::<Vec<Vec<f64>>>());
+                }
+                BlockKind::Script { inputs, outputs, code, params, state, output_widths, ts } => {
+                    script::check_names(&[
+                        ("input", inputs.iter().map(String::as_str).collect()),
+                        ("output", outputs.iter().map(String::as_str).collect()),
+                        ("state variable", state.keys().map(String::as_str).collect()),
+                        ("parameter", params.keys().map(String::as_str).collect()),
+                    ])
+                    .map_err(|e| format!("{id}: {e}"))?;
+                    if outputs.is_empty() {
+                        return Err(format!("{id}: a script block needs at least one output"));
+                    }
+                    if !state.is_empty() && ts.is_none() {
+                        return Err(format!("{id}: a script block with state variables needs a sample time `ts`"));
+                    }
+                    if !output_widths.is_empty() && (output_widths.len() != outputs.len() || output_widths.contains(&0)) {
+                        return Err(format!("{id}: output_widths needs one width (≥ 1) per output"));
+                    }
+                    if let Some((n, _)) = params.iter().chain(state.iter()).find(|(_, v)| v.is_empty()) {
+                        return Err(format!("{id}: `{n}` must not be empty"));
+                    }
+                    script::parse(code, "code").map_err(|e| format!("{id}: {e}"))?;
+                }
+                BlockKind::Chart { inputs, outputs, events, variables, params, states, transitions, initial, state_output, .. } => {
+                    charts.insert(i, ChartInfo::new(id, inputs, outputs, events, variables, params, states, transitions, initial, *state_output)?);
+                }
                 BlockKind::TransferFn { num, den } => {
                     ss.insert(i, tf_to_ss(num, den).map_err(|e| format!("{id}: {e}"))?);
                 }
@@ -443,6 +517,9 @@ impl Compiled {
             n_dstates += match &b.kind {
                 BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::RateLimiter { .. } | BlockKind::Backlash { .. } => w,
                 BlockKind::DiscreteTf { .. } => ss[&i].n(),
+                // committed and pending copies
+                BlockKind::Script { state, .. } => 2 * state.values().map(|v| v.len()).sum::<usize>(),
+                BlockKind::Chart { .. } => 2 * charts[&i].size(),
                 _ => 0,
             };
             modes_per_elem[i] = match &b.kind {
@@ -459,9 +536,11 @@ impl Compiled {
                 | BlockKind::Logic { .. }
                 | BlockKind::Lookup1d { .. } => 1,
                 BlockKind::Lookup2d { .. } => 2,
+                BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } => 1,
                 _ => 0,
             };
-            n_modes += modes_per_elem[i] * w;
+            // data blocks: one time region for all elements
+            n_modes += if matches!(b.kind, BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. }) { 1 } else { modes_per_elem[i] * w };
         }
 
         // Evaluation order: a block must come after its sources only if it has direct feedthrough.
@@ -537,7 +616,7 @@ impl Compiled {
                     }
                     vec![ZcKind::SegLo(0), ZcKind::SegHi(0)]
                 }
-                BlockKind::Lookup1d { .. } => vec![ZcKind::SegLo(0), ZcKind::SegHi(0)],
+                BlockKind::Lookup1d { .. } | BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } => vec![ZcKind::SegLo(0), ZcKind::SegHi(0)],
                 BlockKind::Lookup2d { .. } => vec![ZcKind::SegLo(0), ZcKind::SegHi(0), ZcKind::SegLo(1), ZcKind::SegHi(1)],
                 BlockKind::Relational { .. } => vec![ZcKind::Compare],
                 BlockKind::Logic { .. } => (0..b.kind.n_inputs()).map(ZcKind::LogicIn).collect(),
@@ -549,6 +628,7 @@ impl Compiled {
                 }
                 _ => vec![],
             };
+            let w = if matches!(b.kind, BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. }) { 1 } else { w };
             for k in 0..w {
                 for &kind in &kinds {
                     zcs.push(Zc { block: i, kind, k });
@@ -573,6 +653,8 @@ impl Compiled {
             sample_time,
             ss,
             axes,
+            data_cols,
+            charts,
             zcs,
         })
     }
@@ -632,18 +714,105 @@ impl Compiled {
                     _ => {}
                 }
             }
+            match &b.kind {
+                BlockKind::Script { state, .. } => {
+                    let init: Vec<f64> = state.values().flat_map(|v| v.as_slice().to_vec()).collect();
+                    xd[od..od + init.len()].copy_from_slice(&init);
+                    xd[od + init.len()..od + 2 * init.len()].copy_from_slice(&init);
+                }
+                BlockKind::Chart { .. } => {
+                    let init = self.charts[&i].initial_xd();
+                    xd[od..od + init.len()].copy_from_slice(&init);
+                }
+                _ => {}
+            }
         }
         xd
     }
 
     pub fn initial_run_state(&self) -> RunState {
-        RunState {
+        let mut rs = RunState {
             xd: self.initial_discrete_state(),
             held: vec![0.0; self.ny],
             modes: vec![0; self.n_modes],
             hit: vec![false; self.model.blocks.len()],
             inports: HashMap::new(),
+            rt: None,
+            error: None,
+        };
+        let user = self.model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Script { .. } | BlockKind::Chart { .. }));
+        if user {
+            match self.runtime() {
+                Ok(rt) => rs.rt = Some(Rc::new(RefCell::new(rt))),
+                Err(e) => rs.error = Some(e),
+            }
         }
+        rs
+    }
+
+    /// Define the script blocks' code and the charts' actions in a new interpreter.
+    fn runtime(&self) -> Result<Runtime, String> {
+        let mut rt = Runtime { host: Host::new(), scripts: HashMap::new(), charts: HashMap::new() };
+        for (i, b) in self.model.blocks.iter().enumerate() {
+            match &b.kind {
+                BlockKind::Script { inputs, outputs, code, params, state, .. } => {
+                    let args: Vec<&str> =
+                        inputs.iter().chain(state.keys()).chain(params.keys()).map(String::as_str).chain(["t"]).collect();
+                    let outs: Vec<&str> = outputs.iter().chain(state.keys()).map(String::as_str).collect();
+                    let name = rt.host.define(&args, &outs, code).map_err(|e| format!("{}: {e}", b.id))?;
+                    rt.scripts.insert(i, name);
+                }
+                BlockKind::Chart { .. } => {
+                    let fns = ChartFns::define(&self.charts[&i], &mut rt.host).map_err(|e| format!("{}: {e}", b.id))?;
+                    rt.charts.insert(i, fns);
+                }
+                _ => {}
+            }
+        }
+        Ok(rt)
+    }
+
+    /// Evaluate a script block: its outputs into `y` (and the held outputs and pending
+    /// state of a sampled one).
+    fn run_script(&self, i: usize, t: f64, y: &mut [f64], rs: &mut RunState) -> Result<(), String> {
+        let BlockKind::Script { inputs, outputs, params, state, .. } = &self.model.blocks[i].kind else { unreachable!() };
+        let rt = rs.rt.clone().ok_or("the script interpreter is not available")?;
+        let mut rt = rt.borrow_mut();
+        let name = rt.scripts[&i].clone();
+        let mut args: Vec<numera_core::Value> = (0..inputs.len())
+            .map(|p| {
+                let s = self.inputs[i][p];
+                script::value_of(&y[self.sig_off[s]..self.sig_off[s] + self.sig_w[s]])
+            })
+            .collect();
+        let od = self.dstate_offset[i];
+        let n_state: usize = state.values().map(|v| v.len()).sum();
+        let mut at = od;
+        for v in state.values() {
+            args.push(script::value_of(&rs.xd[at..at + v.len()]));
+            at += v.len();
+        }
+        args.extend(params.values().map(|v| script::value_of(v.as_slice())));
+        args.push(numera_core::Value::scalar(t));
+        let out = rt.host.call(&name, args, outputs.len() + state.len())?;
+        if out.len() < outputs.len() + state.len() {
+            return Err("the code must set every output and state variable".into());
+        }
+        for (p, oname) in outputs.iter().enumerate() {
+            let s = self.outs[i][p];
+            let v = script::elements(&out[p], self.sig_w[s], &format!("output `{oname}`"))?;
+            y[self.sig_off[s]..self.sig_off[s] + v.len()].copy_from_slice(&v);
+            if self.sample_time[i].is_some() {
+                rs.held[self.sig_off[s]..self.sig_off[s] + v.len()].copy_from_slice(&v);
+            }
+        }
+        let mut at = od + n_state;
+        for (j, (sname, v0)) in state.iter().enumerate() {
+            let v = script::elements(&out[outputs.len() + j], v0.len(), &format!("state variable `{sname}`"))?;
+            rs.xd[at..at + v.len()].copy_from_slice(&v);
+            at += v.len();
+        }
+        Ok(())
     }
 
     /// Block outputs at time t for continuous state x.
@@ -657,6 +826,61 @@ impl Compiled {
             match &b.kind {
                 BlockKind::Scope | BlockKind::Outport => continue,
                 BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
+                BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } => {
+                    let ax = &self.axes[&i][0];
+                    let mi = self.mode_offset[i];
+                    if upd.memoryless {
+                        rs.modes[mi] = ax.region(t) as i64;
+                    }
+                    let (j0, j1, wt) = ax.weights(rs.modes[mi] as usize, t);
+                    for (k, col) in self.data_cols[&i].iter().enumerate() {
+                        y[self.out_idx(i, k)] = col[j0] + wt * (col[j1] - col[j0]);
+                    }
+                    continue;
+                }
+                BlockKind::Script { .. } => {
+                    if self.sample_time[i].is_none() || rs.hit[i] {
+                        if let Err(e) = self.run_script(i, t, y, rs) {
+                            rs.error.get_or_insert_with(|| format!("{}: {e}", b.id));
+                        }
+                    }
+                    if self.sample_time[i].is_some() {
+                        for &s in &self.outs[i] {
+                            let r = self.sig_off[s]..self.sig_off[s] + self.sig_w[s];
+                            y[r.clone()].copy_from_slice(&rs.held[r]);
+                        }
+                    }
+                    continue;
+                }
+                BlockKind::Chart { .. } => {
+                    if rs.hit[i] {
+                        let info = &self.charts[&i];
+                        let n = info.size();
+                        let mut st = rs.xd[od..od + n].to_vec();
+                        let ni = info.inputs.len();
+                        let ins: Vec<f64> = (0..ni).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                        let evs: Vec<f64> = (0..info.events.len()).map(|p| y[self.in_idx(i, ni + p, 0)]).collect();
+                        let res = match rs.rt.clone() {
+                            Some(rt) => {
+                                let mut rt = rt.borrow_mut();
+                                let Runtime { host, charts, .. } = &mut *rt;
+                                crate::chart::execute(info, &charts[&i], host, &mut st, &ins, &evs, t)
+                            }
+                            None => Err("the chart interpreter is not available".into()),
+                        };
+                        if let Err(e) = res {
+                            rs.error.get_or_insert_with(|| format!("{}: {e}", b.id));
+                        }
+                        rs.xd[od + n..od + 2 * n].copy_from_slice(&st);
+                        for (j, &s) in self.outs[i].iter().enumerate() {
+                            rs.held[self.sig_off[s]] = if j < info.outputs.len() { st[info.off_out(j)] } else { st[0] + 1.0 };
+                        }
+                    }
+                    for &s in &self.outs[i] {
+                        y[self.sig_off[s]] = rs.held[self.sig_off[s]];
+                    }
+                    continue;
+                }
                 BlockKind::Mux { .. } => {
                     let mut at = self.sig_off[self.outs[i][0]];
                     for p in 0..nin {
@@ -916,6 +1140,18 @@ impl Compiled {
             }
             rs.hit[i] = false;
             let od = self.dstate_offset[i];
+            // commit the pending state of script blocks and charts
+            let pending = match &b.kind {
+                BlockKind::Script { state, .. } => state.values().map(|v| v.len()).sum(),
+                BlockKind::Chart { .. } => self.charts[&i].size(),
+                _ => 0,
+            };
+            if pending > 0 {
+                rs.xd.copy_within(od + pending..od + 2 * pending, od);
+            }
+            if matches!(b.kind, BlockKind::Script { .. } | BlockKind::Chart { .. }) {
+                continue;
+            }
             for k in 0..self.width(i) {
                 let u = y[self.in_idx(i, 0, k)];
                 match &b.kind {
@@ -965,6 +1201,10 @@ impl Compiled {
                     let m = rs.modes[mi] as f64;
                     let upper = matches!(z.kind, ZcKind::SegHi(_));
                     u(0) - interval * (m + if upper { 0.5 } else { -0.5 })
+                }
+                (ZcKind::SegLo(_) | ZcKind::SegHi(_), BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. }) => {
+                    let (lo, hi) = self.axes[&i][0].region_bounds(rs.modes[mi] as usize);
+                    bound(lo, hi, t, matches!(z.kind, ZcKind::SegHi(_)))
                 }
                 (ZcKind::SegLo(d) | ZcKind::SegHi(d), _) => {
                     let d = d as usize;
@@ -1176,6 +1416,18 @@ fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], f
             Some(vec![value.len()])
         }
         BlockKind::Step { .. } | BlockKind::Sine { .. } | BlockKind::Ramp { .. } | BlockKind::Pulse { .. } => Some(vec![1]),
+        BlockKind::FromWorkspace { data, .. } | BlockKind::FromFile { data, .. } => Some(vec![data.first().map_or(1, |r| r.len().max(2) - 1)]),
+        BlockKind::Script { outputs, output_widths, .. } => {
+            Some(if output_widths.is_empty() { vec![1; outputs.len()] } else { output_widths.clone() })
+        }
+        BlockKind::Chart { .. } => {
+            if let Some(k) = &known {
+                if let Some(p) = k.iter().position(|&w| w != 1) {
+                    return Err(format!("{id}: chart inputs are scalar, but input {} has width {}", p + 1, k[p]));
+                }
+            }
+            Some(vec![1; b.kind.n_outputs()])
+        }
         BlockKind::TransferFn { .. } => scalar_in("a transfer function")?,
         BlockKind::DiscreteTf { .. } => scalar_in("a discrete transfer function")?,
         BlockKind::StateSpace { .. } => {
@@ -1260,6 +1512,11 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// Why the simulation must end now: an error of user code, or the observer's stop.
+    fn halted(&mut self) -> Option<String> {
+        self.rs.error.take().or_else(|| self.stopped.then(|| STOPPED.to_string()))
+    }
+
     fn zc(&mut self, t: f64, x: &[f64], g: &mut Vec<f64>) {
         self.eval(t, x, Upd::FROZEN);
         self.c.zc_values(t, &self.y, &self.rs, g);
@@ -1316,8 +1573,8 @@ fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult)
             std::mem::swap(&mut zprev, &mut znow);
         }
         sim.record(t);
-        if sim.stopped {
-            return Err(STOPPED.into());
+        if let Some(e) = sim.halted() {
+            return Err(e);
         }
         if step == steps {
             break;
@@ -1445,8 +1702,8 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             sim.record(t);
             grid_k += 1;
         }
-        if sim.stopped {
-            return Err(STOPPED.into());
+        if let Some(e) = sim.halted() {
+            return Err(e);
         }
         if t >= t_end - 1e-12 * t_end.max(1.0) {
             break;
