@@ -34,6 +34,8 @@
     <symbol id="i-settings" viewBox="0 0 24 24"><path d="M10.40 5.08L10.58 2.51L13.42 2.51L13.60 5.08A7.1 7.1 0 0 1 15.76 5.98L17.71 4.28L19.72 6.29L18.02 8.24A7.1 7.1 0 0 1 18.92 10.40L21.49 10.58L21.49 13.42L18.92 13.60A7.1 7.1 0 0 1 18.02 15.76L19.72 17.71L17.71 19.72L15.76 18.02A7.1 7.1 0 0 1 13.60 18.92L13.42 21.49L10.58 21.49L10.40 18.92A7.1 7.1 0 0 1 8.24 18.02L6.29 19.72L4.28 17.71L5.98 15.76A7.1 7.1 0 0 1 5.08 13.60L2.51 13.42L2.51 10.58L5.08 10.40A7.1 7.1 0 0 1 5.98 8.24L4.28 6.29L6.29 4.28L8.24 5.98A7.1 7.1 0 0 1 10.40 5.08z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
     <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></symbol>
+    <symbol id="i-notebook" viewBox="0 0 24 24"><use href="#i-file"/><path d="M8.5 12.5h7M8.5 16h5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1l2.6 2.6"/><path d="M20.5 3.5v5h-5"/></symbol>
   </svg>
   <header class="toolbar">
@@ -42,7 +44,6 @@
       <button data-view="notebook" aria-pressed="true" title="Notebook and console (Ctrl/⌘ E switches)">Notebook</button>
       <button data-view="model" aria-pressed="false">Simulation</button>
     </div>
-    <div class="doc-title" id="docTitle">Untitled.nmd</div>
     <nav class="actions" aria-label="Notebook">
       <button id="btnNew" class="icon-btn" title="New notebook (Ctrl/⌘ N)" aria-label="New notebook"><svg class="icon" aria-hidden="true"><use href="#i-new"/></svg></button>
       <button id="btnNewScript" class="icon-btn" title="New script (Ctrl/⌘ Shift N)" aria-label="New script"><svg class="icon" aria-hidden="true"><use href="#i-script"/></svg></button>
@@ -84,6 +85,7 @@
     <section class="panel hidden" id="panel-settings" aria-label="Settings"></section>
   </aside>
 
+  <div class="doc-tabs" id="docTabs" role="tablist" aria-label="Open notebooks and scripts"></div>
   <main class="notebook" id="notebook" aria-label="Notebook"></main>
 
   <div class="no-panes">

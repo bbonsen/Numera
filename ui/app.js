@@ -73,22 +73,34 @@ function highlight(src) {
 }
 
 // ---------------------------------------------------------------- notebook model
-const nb = {
-  path: null,
-  cells: [], // { id, kind: "code"|"markdown", el, output, error, figures, count }
-  dirty: false,
-  selected: null,
-  counter: 0,
-};
+// Each open notebook or script is a document with a tab; `nb` is the one in view. All the
+// documents share the one kernel, so they see the same variables.
+let nextDocId = 1;
+function newDoc() {
+  return {
+    id: nextDocId++,
+    path: null,
+    cells: [], // { id, kind: "code"|"markdown", el, output, error, figures, count }
+    dirty: false,
+    selected: null,
+    counter: 0,
+    script: false,
+    scroll: 0,
+  };
+}
+let nb = newDoc();
+const docs = [nb];
 let nextId = 1;
 
+function docName(d) {
+  return d.path ? d.path.split(/[\\/]/).pop() : d.script ? "Untitled.nm" : "Untitled.nmd";
+}
 function fileName() {
-  return nb.path ? nb.path.split(/[\\/]/).pop() : nb.script ? "Untitled.nm" : "Untitled.nmd";
+  return docName(nb);
 }
 function markDirty(d = true) {
   nb.dirty = d;
-  $("#docTitle").textContent = fileName();
-  $("#docTitle").classList.toggle("dirty", d);
+  renderTabs();
   setWindowTitle(`${d ? "● " : ""}${fileName()} — Numera`);
 }
 
@@ -314,10 +326,11 @@ function cellAction(cell, act) {
 async function runCell(cell) {
   if (cell.kind === "markdown") { editMarkdown(cell, false); return true; }
   const code = $(".source", cell.el).value;
+  const doc = nb; // the tab may change while it runs
   cell.el.classList.add("running");
   try {
     const r = await run(code);
-    cell.count = ++nb.counter;
+    cell.count = ++doc.counter;
     cell.output = r.output;
     cell.error = r.error ? r.error.message : null;
     cell.figures = r.figures;
@@ -338,7 +351,9 @@ async function runCell(cell) {
 
 async function runAll() {
   showNotebook(); // the results appear there
-  for (const cell of nb.cells) {
+  const doc = nb;
+  for (const cell of doc.cells) {
+    if (nb !== doc) return; // another tab came in view
     if (cell.kind === "markdown") continue;
     const ok = await runCell(cell);
     if (!ok) {
@@ -428,6 +443,7 @@ function showNotebook() {
 }
 
 let started = false; // the first notebook must not bring back a hidden editor
+// Fill the current tab with these cells.
 function loadCells(cells, path, format = isScriptPath(path) ? "script" : "notebook") {
   if (started) showNotebook();
   setScriptMode(format === "script");
@@ -436,13 +452,106 @@ function loadCells(cells, path, format = isScriptPath(path) ? "script" : "notebo
   nb.path = path;
   nb.counter = 0;
   nb.selected = null;
+  nb.scroll = 0;
   renderNotebook();
+  $("#notebook").scrollTop = 0;
   markDirty(false);
+  saveTabs();
+}
+
+// A tab nobody has used yet: a new file can take its place.
+const pristine = (d) => !d.path && !d.dirty && d.counter === 0;
+
+// Open these cells in a tab of their own (or in the current one, if it is unused).
+function openDoc(cells, path, format) {
+  if (!pristine(nb)) {
+    const d = newDoc();
+    docs.splice(docs.indexOf(nb) + 1, 0, d);
+    switchTo(d, false);
+  }
+  loadCells(cells, path, format);
+}
+
+// Bring another tab in view; its cells keep their results and the place it was scrolled to.
+function switchTo(d, draw = true) {
+  if (!d) return;
+  if (d === nb) return showNotebook();
+  if (docs.includes(nb)) nb.scroll = $("#notebook").scrollTop;
+  nb = d;
+  setScriptMode(d.script);
+  if (started) showNotebook();
+  if (!draw) return;
+  renderNotebook();
+  $("#notebook").scrollTop = d.scroll;
+  markDirty(d.dirty);
+  saveTabs();
+  const sel = d.selected && $(".source", d.selected.el);
+  if (sel && d.selected.kind === "code") sel.focus({ preventScroll: true });
+}
+
+function closeDoc(d = nb) {
+  if (d.dirty && !confirm(`Close ${docName(d)} without saving?`)) return;
+  const i = docs.indexOf(d);
+  if (i < 0) return;
+  docs.splice(i, 1);
+  for (const c of d.cells) for (const w of c.windows || []) windowOf.forEach((v, k) => v === w && windowOf.delete(k));
+  if (!docs.length) {
+    const blank = newDoc();
+    docs.push(blank);
+    nb = blank;
+    newNotebook();
+    return;
+  }
+  if (d === nb) switchTo(docs[Math.min(i, docs.length - 1)]);
+  else renderTabs();
+  saveTabs();
+}
+
+function cycleTab(step) {
+  const i = docs.indexOf(nb);
+  switchTo(docs[(i + step + docs.length) % docs.length]);
+}
+
+// The tab strip above the editor.
+function renderTabs() {
+  const bar = $("#docTabs");
+  if (!bar) return;
+  bar.innerHTML = "";
+  for (const d of docs) {
+    const t = document.createElement("div");
+    t.className = "doc-tab" + (d === nb ? " active" : "") + (d.dirty ? " dirty" : "");
+    t.setAttribute("role", "tab");
+    t.setAttribute("aria-selected", String(d === nb));
+    t.title = d.path || `${docName(d)} (not saved yet)`;
+    t.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${d.script ? "i-script" : "i-notebook"}"/></svg><span class="name"></span><button class="close" title="Close" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>`;
+    $(".name", t).textContent = docName(d);
+    t.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+    t.addEventListener("auxclick", (e) => { if (e.button === 1) closeDoc(d); });
+    t.addEventListener("click", (e) => {
+      if (e.target.closest(".close")) closeDoc(d);
+      else switchTo(d);
+    });
+    bar.appendChild(t);
+  }
+  const add = document.createElement("button");
+  add.className = "doc-add icon-btn";
+  add.title = "New notebook (Ctrl/⌘ N) · Shift+click: new script";
+  add.setAttribute("aria-label", "New notebook");
+  add.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>';
+  add.addEventListener("click", (e) => (e.shiftKey ? newScript() : newNotebook()));
+  bar.appendChild(add);
+  bar.querySelector(".doc-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+// The files that were open come back at the next start.
+function saveTabs() {
+  if (!started) return;
+  const paths = docs.filter((d) => d.path).map((d) => d.path);
+  try { localStorage.setItem("numera.tabs", JSON.stringify({ paths, active: nb.path })); } catch {}
 }
 
 function newNotebook() {
-  if (nb.dirty && !confirm("Discard unsaved changes?")) return;
-  loadCells(
+  openDoc(
     [
       { kind: "markdown", source: "# Untitled\n\nWrite text and math here — for example $E = mc^2$." },
       { kind: "code", source: "x = linspace(0, 2*pi, 200);\nplot(x, sin(x), \"title\", \"A first plot\")" },
@@ -452,8 +561,7 @@ function newNotebook() {
 }
 
 function newScript() {
-  if (nb.dirty && !confirm("Discard unsaved changes?")) return;
-  loadCells(
+  openDoc(
     [
       { kind: "code", source: "% Untitled script — code only. Lines starting with %% begin a new section.\nx = linspace(0, 2*pi, 200);" },
       { kind: "code", source: "%% Plot\nplot(x, sin(x), \"title\", \"A first plot\")" },
@@ -513,6 +621,7 @@ async function saveNotebook(saveAs = false) {
       loadCells(r.cells, r.path, r.format);
     }
     markDirty(false);
+    saveTabs();
     addRecent(saved.path);
     toast(`Saved ${fileName()}`);
     if (filesVisible()) listFiles();
@@ -547,8 +656,10 @@ async function exportDocument() {
 async function restart() {
   await call("reset");
   windowOf.clear(); // figures are numbered from 1 again
-  nb.counter = 0;
-  nb.cells.forEach((c) => { c.count = null; renderOutputs(c); });
+  for (const d of docs) {
+    d.counter = 0;
+    d.cells.forEach((c) => { c.count = null; renderOutputs(c); });
+  }
   renderVariables([]);
   logConsole("info", "Kernel restarted — all variables cleared.");
 }
@@ -664,16 +775,19 @@ function openEntry(f) {
   else fileAction(f).run();
 }
 
-async function openNotebookAt(path) {
-  if (nb.dirty && !confirm("Discard unsaved changes?")) return;
+async function openNotebookAt(path, quiet = false) {
+  const open = docs.find((d) => d.path && d.path === path);
+  if (open) return switchTo(open);
   try {
     const r = await call("open_notebook", { path });
-    loadCells(r.cells, r.path, r.format);
+    const same = docs.find((d) => d.path === r.path);
+    if (same) return switchTo(same);
+    openDoc(r.cells, r.path, r.format);
     addRecent(r.path);
     if (filesVisible()) listFiles();
   } catch (e) {
     removeRecent(path); // moved or deleted
-    toast(String(e), true);
+    if (!quiet) toast(String(e), true);
   }
 }
 
@@ -871,6 +985,17 @@ function fileCommand(cmd) {
 }
 onAppEvent("file-command", fileCommand);
 window.addEventListener("keydown", (e) => {
+  // tabs: Ctrl+PageUp/PageDown, Ctrl+(Shift+)Tab, Ctrl/⌘ Shift [ and ]
+  const tabStep =
+    e.ctrlKey && !e.altKey && e.key === "PageDown" ? 1 :
+    e.ctrlKey && !e.altKey && e.key === "PageUp" ? -1 :
+    e.ctrlKey && !e.metaKey && e.key === "Tab" ? (e.shiftKey ? -1 : 1) :
+    mod(e) && e.shiftKey && e.code === "BracketRight" ? 1 :
+    mod(e) && e.shiftKey && e.code === "BracketLeft" ? -1 : 0;
+  if (tabStep) {
+    e.preventDefault();
+    return cycleTab(tabStep);
+  }
   if (!mod(e)) return;
   const k = e.key.toLowerCase();
   const cmd = k === "s" ? (e.shiftKey ? "save-as" : "save") : k === "o" ? "open" : k === "n" ? (e.shiftKey ? "new-script" : "new") : k === "e" ? "toggle-view" : null;
@@ -878,15 +1003,22 @@ window.addEventListener("keydown", (e) => {
   e.preventDefault();
   fileCommand(cmd);
 });
-window.addEventListener("beforeunload", (e) => { if (nb.dirty && !TAURI) e.preventDefault(); });
+window.addEventListener("beforeunload", (e) => { if (docs.some((d) => d.dirty) && !TAURI) e.preventDefault(); });
 
 // ---------------------------------------------------------------- start
 (async function start() {
   newNotebook();
-  started = true;
   markDirty(false);
   try {
     await loadFunctions();
+    // the files that were open last time
+    let tabs = null;
+    try { tabs = JSON.parse(localStorage.getItem("numera.tabs") || "null"); } catch {}
+    for (const p of tabs?.paths || []) await openNotebookAt(p, true);
+    const active = docs.find((d) => d.path && d.path === tabs?.active);
+    if (active) switchTo(active);
+    started = true;
+    saveTabs();
     // Start in the folder used last time; fall back to the kernel's own folder.
     let last = window.NumeraSettings?.get("startFolder") || null;
     if (!last) try { last = localStorage.getItem("numera.folder"); } catch {}
@@ -896,6 +1028,7 @@ window.addEventListener("beforeunload", (e) => { if (nb.dirty && !TAURI) e.preve
     if (tab !== "vars") showTab(tab);
     logConsole("info", "Numera ready. Type commands here, or write a notebook above. Press F1 or type doc for help.");
   } catch (e) {
+    started = true;
     showPane("showConsole");
     logConsole("err", `Cannot reach the Numera kernel: ${e}`);
   }
