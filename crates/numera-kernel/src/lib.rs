@@ -3,7 +3,7 @@
 //! One JSON command API over a Numera session. The desktop app (Tauri) and the
 //! browser mode (`numera web`) both call [`Kernel::handle`], so they behave the same.
 
-use numera_core::notebook::{parse_cells, serialize_cells, Cell};
+use numera_core::notebook::{is_script_path, parse_cells, parse_script, serialize_cells, serialize_script, Cell};
 use numera_core::value::{fmt_num, Value};
 use numera_core::Interpreter;
 use pulldown_cmark::{html, Event, Options, Parser};
@@ -374,12 +374,15 @@ impl Kernel {
                 let text = std::fs::read_to_string(path).map_err(|e| format!("cannot open {path}: {e}"))?;
                 let path = absolute(path);
                 enter_folder_of(&path);
-                Ok(json!({ "path": path, "cells": cells_to_json(&parse_cells(&text)) }))
+                let script = is_script_path(&path);
+                let cells = if script { parse_script(&text) } else { parse_cells(&text) };
+                Ok(json!({ "path": path, "cells": cells_to_json(&cells), "format": if script { "script" } else { "notebook" } }))
             }
             "save_notebook" => {
                 let path = str_arg(args, "path")?;
                 let cells = cells_from_json(args.get("cells").unwrap_or(&Json::Null))?;
-                std::fs::write(path, serialize_cells(&cells)).map_err(|e| format!("cannot save {path}: {e}"))?;
+                let text = if is_script_path(path) { serialize_script(&cells) } else { serialize_cells(&cells) };
+                std::fs::write(path, text).map_err(|e| format!("cannot save {path}: {e}"))?;
                 let path = absolute(path);
                 enter_folder_of(&path);
                 Ok(json!({ "path": path }))
@@ -513,6 +516,15 @@ mod tests {
         let r = k.handle("open_notebook", &json!({ "path": p })).unwrap();
         assert_eq!(r["cells"], cells);
         assert!(std::path::Path::new(r["path"].as_str().unwrap()).is_absolute());
+        assert_eq!(r["format"], "notebook");
+        // the same cells saved as a code-only script, then reopened
+        let sp = p.replace(".nmd", ".nm");
+        k.handle("save_notebook", &json!({ "path": sp, "cells": cells })).unwrap();
+        assert_eq!(std::fs::read_to_string(&sp).unwrap(), "% # Hi\n\n%%\na = 1\n");
+        let r = k.handle("open_notebook", &json!({ "path": sp })).unwrap();
+        assert_eq!(r["format"], "script");
+        assert_eq!(r["cells"], json!([{ "kind": "code", "source": "% # Hi" }, { "kind": "code", "source": "%%\na = 1" }]));
+        let _ = std::fs::remove_file(&sp);
         let _ = std::fs::remove_file(p);
     }
 }

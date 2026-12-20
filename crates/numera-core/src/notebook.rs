@@ -189,6 +189,56 @@ pub fn serialize_cells(cells: &[Cell]) -> String {
     out
 }
 
+/// True for code-only script files (`.nm`, and MATLAB/Octave `.m`).
+pub fn is_script_path(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.ends_with(".nm") || p.ends_with(".m")
+}
+
+fn is_section_marker(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("%%") || t.starts_with("##")
+}
+
+/// Split a script into code sections. A line starting with `%%` (or `##`) begins a new
+/// section, as in MATLAB's cell mode; the marker line stays at the top of its section.
+pub fn parse_script(src: &str) -> Vec<Cell> {
+    let mut cells = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    for line in src.lines() {
+        if is_section_marker(line) && cur.iter().any(|l| !l.trim().is_empty()) {
+            cells.push(Cell::Code(cur.join("\n").trim_end().to_string()));
+            cur.clear();
+        }
+        cur.push(line);
+    }
+    let last = cur.join("\n");
+    if !last.trim().is_empty() || cells.is_empty() {
+        cells.push(Cell::Code(last.trim_end().to_string()));
+    }
+    cells
+}
+
+/// Write cells as a plain script. Sections are joined with `%%` markers (added where a
+/// section does not start with one); text cells become `%` comment lines.
+pub fn serialize_script(cells: &[Cell]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for c in cells {
+        let body = match c {
+            Cell::Code(code) => code.trim_end().to_string(),
+            Cell::Markdown(md) => md.trim_end().lines().map(|l| if l.is_empty() { "%".to_string() } else { format!("% {l}") }).collect::<Vec<_>>().join("\n"),
+        };
+        if body.trim().is_empty() {
+            continue;
+        }
+        let needs_marker = !parts.is_empty() && !body.lines().next().is_some_and(is_section_marker);
+        parts.push(if needs_marker { format!("%%\n{body}") } else { body });
+    }
+    let mut out = parts.join("\n\n");
+    out.push('\n');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +257,30 @@ mod tests {
         let mut it2 = Interpreter::new();
         let r2 = run(&r.markdown, &mut it2, &dir, "figs").unwrap();
         assert_eq!(r.markdown, r2.markdown);
+    }
+
+    #[test]
+    fn scripts_split_on_section_markers() {
+        let src = "% setup\nx = 1;\n\n%% Plot\nplot(x, x)\n%% Done\ndisp(x)\n";
+        let cells = parse_script(src);
+        assert_eq!(
+            cells,
+            vec![
+                Cell::Code("% setup\nx = 1;".into()),
+                Cell::Code("%% Plot\nplot(x, x)".into()),
+                Cell::Code("%% Done\ndisp(x)".into()),
+            ]
+        );
+        assert_eq!(serialize_script(&cells), "% setup\nx = 1;\n\n%% Plot\nplot(x, x)\n\n%% Done\ndisp(x)\n");
+        assert_eq!(parse_script(&serialize_script(&cells)), cells);
+        assert_eq!(parse_script(""), vec![Cell::Code(String::new())]);
+        assert!(is_script_path("a/b.NM") && is_script_path("x.m") && !is_script_path("p.nmd"));
+    }
+
+    #[test]
+    fn notebook_saved_as_script_keeps_text_as_comments() {
+        let cells = vec![Cell::Markdown("# Title\n\nSome text".into()), Cell::Code("a = 1".into()), Cell::Code("b = 2".into())];
+        assert_eq!(serialize_script(&cells), "% # Title\n%\n% Some text\n\n%%\na = 1\n\n%%\nb = 2\n");
     }
 
     #[test]

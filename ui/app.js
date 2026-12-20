@@ -20,11 +20,19 @@ async function call(cmd, args = {}) {
 }
 
 const NB_FILTERS = [{ name: "Numera notebook", extensions: ["nmd", "md"] }];
-const OPEN_FILTERS = [{ name: "Notebook or block diagram", extensions: ["nmd", "md", "json"] }, ...NB_FILTERS, { name: "Block diagram", extensions: ["json"] }];
+const SCRIPT_FILTERS = [{ name: "Numera script (code only)", extensions: ["nm", "m"] }];
+const OPEN_FILTERS = [
+  { name: "Notebook, script or block diagram", extensions: ["nmd", "md", "nm", "m", "json"] },
+  ...NB_FILTERS,
+  ...SCRIPT_FILTERS,
+  { name: "Block diagram", extensions: ["json"] },
+];
+// Code-only scripts (.nm, .m): `%%` lines split them into sections, no text cells.
+const isScriptPath = (p) => /\.(nm|m)$/i.test(p || "");
 
 async function pickOpenPath() {
   if (TAURI) return TAURI.dialog.open({ multiple: false, directory: false, filters: OPEN_FILTERS });
-  return prompt("Path of the notebook (.nmd) or block diagram (.nmodel.json) to open:", "examples/paper.nmd");
+  return prompt("Path of the notebook (.nmd), script (.nm) or block diagram (.nmodel.json) to open:", "examples/paper.nmd");
 }
 async function pickSavePath(defaultPath, filters = NB_FILTERS) {
   if (TAURI) return TAURI.dialog.save({ defaultPath, filters });
@@ -109,7 +117,7 @@ const nb = {
 let nextId = 1;
 
 function fileName() {
-  return nb.path ? nb.path.split(/[\\/]/).pop() : "Untitled.nmd";
+  return nb.path ? nb.path.split(/[\\/]/).pop() : nb.script ? "Untitled.nm" : "Untitled.nmd";
 }
 function markDirty(d = true) {
   nb.dirty = d;
@@ -221,7 +229,8 @@ function renderNotebook() {
 function inserter(index) {
   const d = document.createElement("div");
   d.className = "inserter";
-  for (const [label, kind] of [["+ Code", "code"], ["+ Text", "markdown"]]) {
+  const kinds = nb.script ? [["+ Section", "code"]] : [["+ Code", "code"], ["+ Text", "markdown"]];
+  for (const [label, kind] of kinds) {
     const b = document.createElement("button");
     b.textContent = label;
     b.addEventListener("click", () => insertCell(index, kind, true));
@@ -231,7 +240,8 @@ function inserter(index) {
 }
 
 function insertCell(index, kind, focus) {
-  const cell = createCell(kind, "");
+  // a new script section starts with a %% marker, so it survives saving
+  const cell = createCell(kind, nb.script && index > 0 ? "%% " : "");
   nb.cells.splice(index, 0, cell);
   renderNotebook();
   markDirty();
@@ -263,7 +273,7 @@ function cellAction(cell, act) {
     [nb.cells[i - 1], nb.cells[i]] = [nb.cells[i], nb.cells[i - 1]];
   } else if (act === "down" && i < nb.cells.length - 1) {
     [nb.cells[i + 1], nb.cells[i]] = [nb.cells[i], nb.cells[i + 1]];
-  } else if (act === "toggle") {
+  } else if (act === "toggle" && !nb.script) {
     cell.el.classList.remove("editing");
     setKind(cell, cell.kind === "code" ? "markdown" : "code");
     if (cell.kind === "markdown") editMarkdown(cell, true);
@@ -336,7 +346,13 @@ function cellsForSave() {
   return nb.cells.map((c) => ({ kind: c.kind, source: $(".source", c.el).value }));
 }
 
-function loadCells(cells, path) {
+function setScriptMode(on) {
+  nb.script = on;
+  document.body.classList.toggle("script-mode", on);
+}
+
+function loadCells(cells, path, format = isScriptPath(path) ? "script" : "notebook") {
+  setScriptMode(format === "script");
   nb.cells = cells.map((c) => createCell(c.kind, c.source));
   if (!nb.cells.length) nb.cells.push(createCell("code"));
   nb.path = path;
@@ -357,6 +373,18 @@ function newNotebook() {
   );
 }
 
+function newScript() {
+  if (nb.dirty && !confirm("Discard unsaved changes?")) return;
+  loadCells(
+    [
+      { kind: "code", source: "% Untitled script — code only. Lines starting with %% begin a new section.\nx = linspace(0, 2*pi, 200);" },
+      { kind: "code", source: "%% Plot\nplot(x, sin(x), \"title\", \"A first plot\")" },
+    ],
+    null,
+    "script",
+  );
+}
+
 async function openNotebook() {
   const path = await pickOpenPath();
   if (!path) return;
@@ -365,7 +393,7 @@ async function openNotebook() {
   if (nb.dirty && !confirm("Discard unsaved changes?")) return;
   try {
     const r = await call("open_notebook", { path });
-    loadCells(r.cells, r.path);
+    loadCells(r.cells, r.path, r.format);
     if (filesVisible()) listFiles();
   } catch (e) {
     toast(String(e), true);
@@ -375,13 +403,21 @@ async function openNotebook() {
 async function saveNotebook(saveAs = false) {
   let path = nb.path;
   if (!path || saveAs) {
-    path = await pickSavePath(fileName());
+    path = await pickSavePath(fileName(), nb.script ? [...SCRIPT_FILTERS, ...NB_FILTERS] : [...NB_FILTERS, ...SCRIPT_FILTERS]);
     if (!path) return;
-    if (!/\.(nmd|md)$/i.test(path)) path += ".nmd";
+    if (!/\.(nmd|md|nm|m)$/i.test(path)) path += nb.script ? ".nm" : ".nmd";
+    const toScript = isScriptPath(path);
+    if (toScript && !nb.script && nb.cells.some((c) => c.kind === "markdown") &&
+        !confirm("Scripts hold code only: text cells will be saved as % comments. Continue?")) return;
   }
   try {
     await call("save_notebook", { path, cells: cellsForSave() });
     nb.path = path;
+    if (isScriptPath(path) !== !!nb.script) {
+      // switched format: reopen so the cells match what is on disk
+      const r = await call("open_notebook", { path });
+      loadCells(r.cells, r.path, r.format);
+    }
     markDirty(false);
     toast(`Saved ${fileName()}`);
     if (filesVisible()) listFiles();
@@ -398,7 +434,7 @@ const EXPORT_FILTERS = [
 
 // Export the notebook with its current results; the file extension picks the format.
 async function exportDocument() {
-  const stem = fileName().replace(/\.(nmd|md)$/i, "");
+  const stem = fileName().replace(/\.(nmd|md|nm|m)$/i, "");
   let path = await pickSavePath(stem + ".pdf", EXPORT_FILTERS);
   if (!path) return;
   if (!/\.(pdf|odt|html?)$/i.test(path)) path += ".pdf";
@@ -470,7 +506,7 @@ const files = { path: "", entries: [], selected: null };
 const FILE_ICONS = [
   [/\.nmodel\.json$/i, "◇", "model"],
   [/\.(nmd|md)$/i, "▤", "notebook"],
-  [/\.nm$/i, "ƒ", "script"],
+  [/\.(nm|m)$/i, "ƒ", "script"],
   [/\.(csv|tsv|txt|dat|json)$/i, "▦", "data"],
   [/\.(svg|png|jpe?g|gif)$/i, "▨", "image"],
 ];
@@ -538,7 +574,7 @@ function joinPath(dir, name) {
 function fileAction(f) {
   const kind = fileKind(f.name)[2];
   if (kind === "notebook") return { label: "double-click to open the notebook", run: () => openNotebookAt(joinPath(files.path, f.name)) };
-  if (kind === "script") return { label: "double-click to run it in the console", run: () => consoleRun(`run(${quoteStr(f.name)})`) };
+  if (kind === "script") return { label: "double-click to open the script", run: () => openNotebookAt(joinPath(files.path, f.name)) };
   if (kind === "model")
     return window.NumeraModelEditor
       ? { label: "double-click to open it in the block editor", run: () => window.NumeraModelEditor.open(joinPath(files.path, f.name)) }
@@ -558,7 +594,7 @@ async function openNotebookAt(path) {
   if (nb.dirty && !confirm("Discard unsaved changes?")) return;
   try {
     const r = await call("open_notebook", { path });
-    loadCells(r.cells, r.path);
+    loadCells(r.cells, r.path, r.format);
     if (filesVisible()) listFiles();
   } catch (e) {
     toast(String(e), true);
@@ -673,6 +709,7 @@ $("#splitter").addEventListener("mousedown", (e) => {
 
 // ---------------------------------------------------------------- toolbar & shortcuts
 $("#btnNew").addEventListener("click", newNotebook);
+$("#btnNewScript").addEventListener("click", newScript);
 $("#btnOpen").addEventListener("click", openNotebook);
 $("#btnSave").addEventListener("click", () => saveNotebook(false));
 $("#btnExport").addEventListener("click", exportDocument);
@@ -683,7 +720,7 @@ window.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   if (k === "s") { e.preventDefault(); saveNotebook(e.shiftKey); }
   else if (k === "o") { e.preventDefault(); openNotebook(); }
-  else if (k === "n") { e.preventDefault(); newNotebook(); }
+  else if (k === "n") { e.preventDefault(); e.shiftKey ? newScript() : newNotebook(); }
 });
 window.addEventListener("beforeunload", (e) => { if (nb.dirty && !TAURI) e.preventDefault(); });
 

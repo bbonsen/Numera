@@ -215,3 +215,6 @@ ul.funcs li:hover, ul.funcs li.active { background: var(--accent-soft); color: v
   box-shadow: 0 6px 24px rgba(0,0,0,.2); z-index: 10;
 }
 .toast.error { background: var(--error); }
+
+/* code-only scripts: no text cells */
+.script-mode .cell-tools [data-act="toggle"] { display: none; }
