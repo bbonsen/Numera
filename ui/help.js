@@ -8,11 +8,13 @@
   "use strict";
 
   const GROUPS = [
-    ["Workspace & output", "help disp printf fprintf sprintf num2str str2num mat2str class exist who whos clear clc tic toc error feval run cd pwd"],
+    ["Workspace & output", "help disp printf fprintf sprintf num2str str2num mat2str class exist who whos clear clc tic toc error rethrow lasterr feval run cd pwd addpath rmpath path which"],
     ["Constants", "pi e eps Inf inf NaN nan true false"],
     ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double"],
     ["Creating & shaping arrays", "zeros ones eye rand randn rng linspace meshgrid repmat diag reshape horzcat transpose size length numel isempty find sort"],
-    ["Elementary math", "abs sign sqrt exp log log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh hypot floor ceil round fix mod rem deg2rad rad2deg isnan"],
+    ["Structs & cells", "struct fieldnames isfield rmfield getfield setfield isstruct struct2cell cell iscell iscellstr cellfun arrayfun num2cell cell2mat deal"],
+    ["Complex numbers", "i j complex real imag conj angle isreal iscomplex"],
+    ["Elementary math", "abs sign sqrt exp log log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh hypot floor ceil round fix mod rem deg2rad rad2deg isnan xor isequal"],
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol pinv expm dot cross"],
     ["Polynomials, integrals & ODEs", "poly roots polyval conv trapz ode45"],
@@ -89,10 +91,39 @@ end</pre>
 f(3)
 g = @sin;             % handle to a built-in
 g(pi/2)</pre>
-<p>Scripts and notebooks can define named functions:</p>
+<p>Scripts and notebooks can define named functions. A file <code>square.nm</code> (or
+<code>.m</code>) in the current folder, or in a folder added with <code>addpath</code>, defines the
+function <code>square</code>; other functions in that file stay private to it.</p>
 <pre>function y = square(x)
   y = x^2;
-end</pre>`,
+end
+function s = total(varargin)   % any number of arguments, as a cell
+  s = sum([varargin{:}]);
+end</pre>
+<h3>switch and try</h3>
+<pre class="ex">unit = "cm";
+switch unit
+  case {"mm", "cm"}
+    disp("metric")
+  otherwise
+    disp("other")
+end
+try
+  [1 2] * [3 4]
+catch err
+  disp(err.message)
+end</pre>
+<h3>Structs and cell arrays</h3>
+<pre class="ex">p.name = "pump";      % struct with fields
+p.flow.max = 12;
+fieldnames(p)
+c = {1, "two", [3 4]};  % cell array: any values
+c{3}(2)
+cellfun(@numel, c)</pre>
+<h3>Complex numbers</h3>
+<pre class="ex">z = 3 + 4i;
+[abs(z), angle(z)]
+roots([1 2 5])</pre>`,
     },
     {
       id: "notebooks",
