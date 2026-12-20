@@ -609,6 +609,44 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   loop, I/O through CSV files, UDP or a serial port, and `SCHED_FIFO`/`timeBeginPeriod`
   for soft real time). Each package emits `main.c` with a timer-driven
   `model_step()` and a CMake/PlatformIO project.
+- **The result is a whole program, not only a step function** (requirement for every target
+  package): the generated folder compiles as it is, without adding or editing code, and runs the
+  model on the board.
+
+  | In the project | STM32 | Raspberry Pi |
+  |---|---|---|
+  | Start-up | clock tree, start-up file, linker script, interrupt vectors | `main()`, real-time priority, locked memory, clean stop on a signal |
+  | Drivers | HAL/LL sources it uses, pins and peripherals set from the blocks | `libgpiod`, SocketCAN, `spidev`, `i2c-dev`, set from the blocks |
+  | Model loop | timer interrupt calling `model_step()`, with an overrun check | timer thread calling `model_step()`, with an overrun check |
+  | Safety | watchdog, safe output values on a fault | safe output values on exit or a fault |
+  | Build and run | CMake with `arm-none-eabi-gcc`; flash with OpenOCD or STM32CubeProgrammer | CMake, on the Pi or cross-compiled; installed as a `systemd` service |
+
+  The board (for example a Nucleo board, or a Pi 4/5) and the pins are chosen in the model, and
+  clashes between pins or timers are reported before any code is made. Own code goes in marked
+  files that are never overwritten. **Done means:** CI builds an example project for each
+  supported board with the real compiler, and a blink, a PWM/ADC control loop and a CAN example
+  have each been run on real hardware.
+- **Hardware blocks** (planned): a library group per board, so a model reads and drives real
+  I/O. The same blocks simulate on the desktop (an input plays back a signal, an output is a
+  scope), so a model runs unchanged before it is flashed.
+
+  | Blocks | STM32 | Raspberry Pi (Linux) |
+  |---|---|---|
+  | Digital in/out, edge interrupt | GPIO, EXTI | `libgpiod` |
+  | PWM, servo | timers, with dead time for bridges | hardware PWM through sysfs |
+  | Encoder, frequency/pulse capture | timer encoder and capture modes | GPIO edge events (slower) |
+  | Analog in/out | ADC with DMA and timer trigger, DAC | external converters over SPI/I²C (no ADC on board) |
+  | **CAN / CAN FD** send and receive | bxCAN, FDCAN | SocketCAN, with a CAN HAT such as MCP2515/MCP2518FD |
+  | Serial, SPI, I²C | UART, SPI, I²C | `/dev/tty*`, `spidev`, `i2c-dev` |
+  | Network | — at first | UDP send and receive |
+
+  CAN blocks pack and unpack signals (start bit, length, byte order, scale, offset), and read
+  them from a **DBC** file; receive blocks also give "new message" and time-out outputs, and
+  the bus reports error states. The Raspberry Pi package builds on the Linux desktop target
+  (cross-compiled or built on the Pi, `SCHED_FIFO` loop, installed over SSH); the Pico
+  (RP2040/RP2350) is a bare-metal target like STM32. Order: GPIO, PWM, ADC and CAN on STM32;
+  the same set on the Raspberry Pi; then encoders, serial buses and live tuning of parameters
+  and scopes over serial, CAN or UDP (external mode).
 - Verification: **software-in-the-loop** — compile the generated C on the host, run it
   against the simulator, and compare outputs automatically (back-to-back testing).
 - Later emitters: Rust `no_std` (embedded-hal), and Python/Julia for portability.
@@ -678,7 +716,7 @@ a central tab area (notebook / script / model), and a bottom console. A command 
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`, `pid`/`pidstd`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal` (Krylov/Kalman-decomposition reduction for state space), `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`nichols`/`sigma`/`pzmap`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. MIMO transfer-function matrices (`[G11 G12; G21 G22]`, `G(i,j)`, conversion to and from `ss`), transmission zeros (`tzero`, Rosenbrock pencil via QZ). Time delays (`exp(-T*s)`, `InputDelay`/`OutputDelay`/`IODelay`), exact in `step`/`impulse`/`lsim`/`bode`/`margin` (fractional-step ZOH), `pade`; delays inside loops are exact too (`control/delay.rs`: an LFT of a delay-free core and pure delays, closed-form frequency response, delay-differential simulation with first-order hold; discrete delays become z⁻ᵏ states). Kalman filter (`kalman`, `lqe`, with cross-covariance, continuous and discrete). `pidtune` (P…PIDF, continuous and discrete plants, loop shaping toward a crossover and phase margin). `allmargin` (every crossing, delay margins), `loopsens`. Identification: `arx` (least squares), `tfest` (output-error Levenberg–Marquardt from an ARX start). Reduction: `hsvd`, `balred` (square-root balanced truncation, DC matching). Control plots work with the app's interactive zoom/hover. Log axes and stacked panels in the SVG renderer. Next: MIMO data in `tfest`/`arx` (and an `iddata`-like value), balanced reduction of unstable systems, `c2d` of systems with internal delays, struct outputs for `allmargin`/`loopsens`. **Robust control:** uncertain systems (`ureal`, `ultidyn`, `uss`), H∞ and H2 synthesis (`hinfsyn`, `h2syn`, `mixsyn`, loop shaping `ncfsyn`), `hinfnorm`/`norm(G, Inf)`, structured singular value analysis (`mussv`, `robstab`, `robgain`), `hankelsv` (✅ `balred`/`hsvd`), worst-case Bode and step. **Riccati:** ✅ `care`/`dare`; next: generalized and indefinite (H∞) Riccati equations, Riccati differential equations for finite-horizon LQR. **Noise:** ✅ `randn`; next: seeded generators (`rng`), `awgn`/`wgn`, colored noise, covariance-shaped `mvnrnd`, noise in `lsim`. |
 | **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, 1-D/2-D lookup tables, dead zone, rate limiter, pulse, backlash, quantizer, MinMax, relational and logic operators, vector signals (mux/demux, MIMO state space), live scopes, parameters as workspace expressions (with model `init` code), From Workspace / From File, script blocks in Numera code, orthogonal wire routing, **state-machine charts** (flat states, entry/during/exit, transitions with events, guards, actions, `after`/`every`, a chart editor), codegen for all of them (a scalar subset of Numera translated to C). Next for charts: hierarchy and parallel states, history junctions, events broadcast between charts, exact zero-crossing triggering, animation during simulation (§5). |
-| **7 — Firmware** | Target packages (STM32, RP2040, ESP32), desktop target packages (Windows, Linux, macOS: a native executable or shared library with a real-time loop, for rapid prototyping, test benches and soft-real-time control), fixed-point, SIL back-to-back tests, HIL hooks. |
+| **7 — Firmware** | Target packages (STM32, Raspberry Pi, RP2040, ESP32) that give a complete project which compiles and runs on the board as it is, with hardware blocks: GPIO, PWM, ADC, encoders, CAN/CAN FD with DBC files, serial, SPI, I²C (§9); live tuning and scopes on the running target; desktop target packages (Windows, Linux, macOS: a native executable or shared library with a real-time loop, for rapid prototyping, test benches and soft-real-time control), fixed-point, SIL back-to-back tests, HIL hooks. |
 | **8 — PDEs** | Partial differential equations: 1-D `pdepe` (parabolic/elliptic, method of lines onto the stiff ODE solvers), finite differences on rectangular grids (heat, wave, Poisson, advection–diffusion), 2-D finite elements on triangular meshes (mesh generation, assembly, Dirichlet/Neumann conditions, static, transient and eigenvalue problems), sparse matrices and sparse solvers in `faer`, results as surfaces, contours and animations; PDE blocks in the simulator. |
 
 ---

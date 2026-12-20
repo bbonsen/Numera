@@ -19,15 +19,37 @@
 .me-bar .grow { flex: 1; }
 .me-bar button { white-space: nowrap; }
 
-.me-body { display: grid; grid-template-columns: 140px 1fr 250px; min-height: 0; }
+.me-body { display: grid; grid-template-columns: 184px 1fr 250px; min-height: 0; }
 
 /* palette */
 .me-palette { overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); padding: 6px 8px 16px; }
 .me-palette h4 { margin: 10px 0 4px; font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
-.me-palette .item {
-  display: block; width: 100%; text-align: left; margin: 2px 0; padding: 3px 8px; font-size: 12.5px;
-  border-radius: 5px; cursor: grab; user-select: none;
+.me-palette .find {
+  position: sticky; top: 0; z-index: 1; width: 100%; margin: 0 0 4px; box-shadow: 0 0 0 6px var(--panel); padding: 5px 8px; font: inherit; font-size: 12.5px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text);
 }
+.me-palette details { border-top: 1px solid var(--line); padding: 2px 0 4px; }
+.me-palette details:first-of-type { border-top: none; }
+.me-palette summary {
+  display: flex; align-items: center; gap: 6px; padding: 5px 2px; cursor: pointer; user-select: none; list-style: none;
+  font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .5px;
+}
+.me-palette summary::-webkit-details-marker { display: none; }
+.me-palette summary::before { content: "▸"; width: 9px; font-size: 10px; transition: transform .12s; }
+.me-palette details[open] > summary::before { transform: rotate(90deg); }
+.me-palette summary:hover { color: var(--text); }
+.me-palette .item {
+  display: flex; align-items: center; gap: 9px; width: 100%; text-align: left; margin: 0; padding: 3px 6px; font-size: 12.5px;
+  border-color: transparent; background: none; border-radius: 5px; cursor: grab; user-select: none;
+}
+.me-palette .item:hover { background: var(--accent-soft); border-color: transparent; }
+.me-palette .hidden { display: none; }
+
+/* block icons, in the palette and in the diagram */
+.me-icon { width: 22px; height: 22px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+.me-icon .ax { stroke-width: 1.1; opacity: .4; }
+.me-icon .solid { fill: currentColor; stroke: none; }
+.me-icon text { fill: currentColor; stroke: none; font-family: var(--sans); font-weight: 600; text-anchor: middle; }
 .me-palette .item:active { cursor: grabbing; }
 
 /* canvas */

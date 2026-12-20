@@ -14,12 +14,23 @@
     ["Sources", {
       constant: { value: 1 },
       step: { time: 1, before: 0, after: 1 },
-      sine: { amplitude: 1, frequency: 1, phase: 0, bias: 0 },
       ramp: { slope: 1, start: 0 },
+      sine: { amplitude: 1, frequency: 1, phase: 0, bias: 0 },
       pulse: { amplitude: 1, period: 1, duty: 0.5, delay: 0 },
       from_workspace: { data: [[0, 0], [1, 1], [2, 0]], interp: "linear", extrap: "clip" },
       from_file: { file: "data.csv", interp: "linear", extrap: "clip" },
+    }],
+    ["Scopes & ports", {
+      scope: {},
       inport: { value: 0 },
+      outport: {},
+      subsystem: {
+        blocks: [
+          { id: "in1", pos: [40, 60], type: "inport", value: 0 },
+          { id: "out1", pos: [260, 60], type: "outport" },
+        ],
+        connections: [["in1", "out1"]],
+      },
     }],
     ["Math", {
       gain: { k: 1 },
@@ -29,26 +40,12 @@
       sign: {},
       min_max: { function: "min", inputs: 2 },
     }],
-    ["Logic", {
+    ["Logic & routing", {
       relational: { op: "<" },
       logic: { op: "and", inputs: 2 },
-    }],
-    ["Signals", {
+      switch: { threshold: 0 },
       mux: { inputs: 2 },
       demux: { outputs: 2 },
-    }],
-    ["Lookup tables", {
-      lookup1d: { breakpoints: [0, 1, 2], table: [0, 1, 4], interp: "linear", extrap: "clip" },
-      lookup2d: { row_breakpoints: [0, 1], col_breakpoints: [0, 1], table: [[0, 1], [1, 2]], interp: "linear", extrap: "clip" },
-    }],
-    ["Discontinuities", {
-      saturation: { lower: -1, upper: 1 },
-      dead_zone: { start: -0.5, end: 0.5 },
-      switch: { threshold: 0 },
-      relay: { on_point: 0.5, off_point: -0.5, on_value: 1, off_value: 0 },
-      quantizer: { interval: 0.5 },
-      backlash: { width: 1, x0: 0 },
-      rate_limiter: { rising: 1, falling: -1 },
     }],
     ["Continuous", {
       integrator: { x0: 0 },
@@ -59,25 +56,27 @@
     ["Discrete", {
       unit_delay: { x0: 0 },
       discrete_integrator: { k: 1, x0: 0 },
-      zoh: {},
       discrete_tf: { num: [1], den: [1, -0.5] },
+      zoh: {},
     }],
-    ["User code", {
+    ["Nonlinear", {
+      saturation: { lower: -1, upper: 1 },
+      dead_zone: { start: -0.5, end: 0.5 },
+      rate_limiter: { rising: 1, falling: -1 },
+      relay: { on_point: 0.5, off_point: -0.5, on_value: 1, off_value: 0 },
+      quantizer: { interval: 0.5 },
+      backlash: { width: 1, x0: 0 },
+    }],
+    ["Lookup tables", {
+      lookup1d: { breakpoints: [0, 1, 2], table: [0, 1, 4], interp: "linear", extrap: "clip" },
+      lookup2d: { row_breakpoints: [0, 1], col_breakpoints: [0, 1], table: [[0, 1], [1, 2]], interp: "linear", extrap: "clip" },
+    }],
+    ["Custom", {
       script: { inputs: ["u"], outputs: ["y"], code: "y = 2 * u;" },
       chart: {
         inputs: ["u"], outputs: ["y"],
         states: [{ name: "Off", entry: "y = 0;", pos: [40, 60] }, { name: "On", entry: "y = 1;", pos: [320, 60] }],
         transitions: [{ from: "Off", to: "On", guard: "u > 0.5" }, { from: "On", to: "Off", guard: "u < 0.5" }],
-      },
-    }],
-    ["Sinks", { scope: {}, outport: {} }],
-    ["Hierarchy", {
-      subsystem: {
-        blocks: [
-          { id: "in1", pos: [40, 60], type: "inport", value: 0 },
-          { id: "out1", pos: [260, 60], type: "outport" },
-        ],
-        connections: [["in1", "out1"]],
       },
     }],
   ];
@@ -94,6 +93,101 @@
     backlash: "Backlash", rate_limiter: "Rate limiter",
     from_workspace: "From workspace", from_file: "From file", script: "Script", chart: "State machine",
   };
+  // One line per block, for the palette's tooltips and search.
+  const ABOUT = {
+    constant: "a fixed value or vector",
+    step: "jumps from one value to another",
+    ramp: "rises at a fixed slope",
+    sine: "sine wave",
+    pulse: "repeating rectangular pulse, square wave, PWM",
+    from_workspace: "signal from a variable or table",
+    from_file: "signal from a CSV file",
+    scope: "plots its input",
+    inport: "input of the model or subsystem, port",
+    outport: "output of the model or subsystem, port",
+    subsystem: "a diagram inside a block",
+    gain: "multiplies by a constant",
+    sum: "adds and subtracts",
+    product: "multiplies two signals",
+    abs: "absolute value",
+    sign: "−1, 0 or 1",
+    min_max: "smallest or largest input",
+    relational: "compares two signals: < <= > >= == !=",
+    logic: "and, or, xor, not, nand, nor",
+    switch: "passes one of two signals, chosen by a third",
+    mux: "joins signals into a vector",
+    demux: "splits a vector",
+    integrator: "1/s, with optional reset",
+    transfer_fn: "ratio of polynomials in s",
+    state_space: "matrices A, B, C and D",
+    pid: "controller with a filtered derivative",
+    unit_delay: "1/z: the previous sample, memory",
+    discrete_integrator: "sums its samples, accumulator",
+    discrete_tf: "ratio of polynomials in z, digital filter",
+    zoh: "zero-order hold: samples and holds its input",
+    saturation: "limits to a range, clamp",
+    dead_zone: "no output for small inputs",
+    rate_limiter: "limits how fast a signal changes",
+    relay: "on/off with hysteresis",
+    quantizer: "rounds to steps, ADC",
+    backlash: "play, as between gears",
+    lookup1d: "interpolates in a table, curve",
+    lookup2d: "interpolates in a table of two inputs, map",
+    script: "your own Numera code",
+    chart: "states and transitions, statechart",
+  };
+
+  // Block icons on a 24 × 24 grid; class "ax" is for axes and other faint lines.
+  const AXES = '<path class="ax" d="M4 4v16h16"/>', CROSS = '<path class="ax" d="M3 12h18M12 4v16"/>';
+  const path = (d) => `<path d="${d}"/>`;
+  const label = (t, y, size) => `<text x="12" y="${y}" font-size="${size}">${t}</text>`;
+  const ratio = (num, den) => label(num, 9.5, 10) + path("M3 12h18") + label(den, 21.5, 10);
+  const ICONS = {
+    constant: AXES + path("M4 10h16"),
+    step: AXES + path("M4 17h7V8h9"),
+    ramp: AXES + path("M4 17h4L19 6"),
+    sine: '<path class="ax" d="M3 12h18"/>' + path("M3 12c3-11 6-11 9 0s6 11 9 0"),
+    pulse: AXES + path("M4 17h3V8h4v9h4V8h4v9"),
+    from_workspace: path("M3 5h12v14H3zM3 9.5h12M3 14.5h12M8 5v14M15 12h6M18.5 9.5 21 12l-2.5 2.5"),
+    from_file: path("M14 8.5V8l-4-4H4v16h10v-4.5M10 4v4h4M9 12h12M18 9l3 3-3 3"),
+    scope: '<rect x="3" y="4" width="18" height="16" rx="2.5"/>' + path("M6 12.5c2-6.5 4-6.5 6 0s4 6 6 0"),
+    inport: path("M11 5h9v14h-9M3 12h11M10.5 8.5 14 12l-3.5 3.5"),
+    outport: path("M13 5H4v14h9M10 12h11M17.5 8.5 21 12l-3.5 3.5"),
+    subsystem: '<rect x="2.5" y="4" width="19" height="16" rx="1.5"/><rect x="5.5" y="9" width="4.5" height="6"/><rect x="14" y="9" width="4.5" height="6"/>' + path("M10 12h4"),
+    gain: path("M5 4l15 8-15 8z"),
+    sum: '<circle cx="12" cy="12" r="8.5"/>' + path("M12 8v8M8 12h8"),
+    product: '<circle cx="12" cy="12" r="8.5"/>' + path("M9 9l6 6M15 9l-6 6"),
+    abs: '<path class="ax" d="M3 18h18M12 4v14"/>' + path("M4 7l8 11 8-11"),
+    sign: CROSS + path("M4 18h8V6h8"),
+    min_max: path("M7.5 19V5M4 8.5 7.5 5 11 8.5M16.5 5v14M13 15.5l3.5 3.5 3.5-3.5"),
+    relational: path("M18 4 6 9.5 18 15M6 20h12"),
+    logic: path("M6 5h6a7 7 0 0 1 0 14H6zM2 9h4M2 15h4M19 12h3"),
+    switch: path("M2 6h4M2 18h4M18 12h4M7.8 7l8.4 4.2") + '<circle cx="7" cy="6" r="1.3"/><circle cx="7" cy="18" r="1.3"/><circle cx="17" cy="12" r="1.3"/>',
+    mux: path("M3 6h9M3 12h9M3 18h9M14 12h7") + '<rect class="solid" x="11.5" y="3" width="2.5" height="18"/>',
+    demux: path("M12 6h9M12 12h9M12 18h9M3 12h7") + '<rect class="solid" x="10" y="3" width="2.5" height="18"/>',
+    integrator: path("M16.5 4.5c-2.5-1.5-4 0-4.3 3l-.9 9c-.3 3-1.8 4.5-4.3 3"),
+    transfer_fn: ratio("1", "s+1"),
+    state_space: path("M7 4H4v16h3M17 4h3v16h-3") + '<circle class="solid" cx="9" cy="9" r="1"/><circle class="solid" cx="15" cy="9" r="1"/><circle class="solid" cx="9" cy="15" r="1"/><circle class="solid" cx="15" cy="15" r="1"/>',
+    pid: '<rect x="1.5" y="5" width="21" height="14" rx="2.5"/>' + label("PID", 15.5, 9.5),
+    unit_delay: ratio("1", "z"),
+    discrete_integrator: AXES + path("M4 17h4v-4h4V9h4V5h4"),
+    discrete_tf: ratio("1", "z+a"),
+    zoh: '<path class="ax" d="M3 19C10 18 11 7 21 5"/>' + path("M3 19h6v-6h6V7h6"),
+    saturation: CROSS + path("M3 18h5l8-12h5"),
+    dead_zone: CROSS + path("M4 18l4-6h8l4-6"),
+    rate_limiter: '<path class="ax" d="M8 18V6h8"/>' + path("M3 18h5l8-12h5"),
+    relay: path("M3 18h12V6M21 6H9v12M13 13l2-2.5 2 2.5M7 11l2 2.5 2-2.5"),
+    quantizer: '<path class="ax" d="M4 20 20 4"/>' + path("M3 18h5v-4h4v-4h4V6h5"),
+    backlash: path("M3 19h8L21 5h-8z"),
+    lookup1d: AXES + path("M6 16l4-6 4 2.5L19 6") + '<circle class="solid" cx="6" cy="16" r="1.3"/><circle class="solid" cx="10" cy="10" r="1.3"/><circle class="solid" cx="14" cy="12.5" r="1.3"/><circle class="solid" cx="19" cy="6" r="1.3"/>',
+    lookup2d: path("M4 4h16v16H4zM4 9.3h16M4 14.7h16M9.3 4v16M14.7 4v16"),
+    script: path("M7 7l-5 5 5 5M17 7l5 5-5 5M14 5l-4 14"),
+    chart: '<rect x="2.5" y="4" width="8" height="6" rx="2"/><rect x="13.5" y="14" width="8" height="6" rx="2"/>' + path("M10.5 7h5a2 2 0 0 1 2 2v5M13.5 17h-5a2 2 0 0 1-2-2v-5"),
+    state: '<rect x="3" y="6" width="18" height="12" rx="4"/>',
+  };
+  const iconSvg = (type) => `<svg class="me-icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[type] || ICONS.subsystem}</svg>`;
+  // blocks without a value worth reading show their icon in the diagram instead
+  const ICON_ONLY = new Set(["scope", "inport", "outport", "product", "abs", "sign", "mux", "demux", "zoh", "state_space"]);
   const DISCRETE = new Set(["unit_delay", "discrete_integrator", "zoh", "discrete_tf", "rate_limiter", "chart"]);
   // parameters chosen from a list
   const OPTIONS = {
@@ -438,7 +532,8 @@
     const palRoot = root.querySelector(".me-palette");
     const cpal = el("div", { class: "pal-chart" }, palRoot);
     el("h4", {}, cpal, "Chart");
-    const addS = el("button", { class: "item", title: "Add a state (or drag it onto the canvas)", draggable: "true" }, cpal, "State");
+    const addS = el("button", { class: "item", title: "Add a state (or drag it onto the canvas)", draggable: "true" }, cpal);
+    addS.innerHTML = `${iconSvg("state")}<span>State</span>`;
     addS.addEventListener("dragstart", (e) => { e.dataTransfer.setData("application/x-numera-block", "@state"); e.dataTransfer.effectAllowed = "copy"; });
     addS.addEventListener("click", () => {
       const r = svg().getBoundingClientRect();
@@ -447,10 +542,25 @@
     });
     el("div", { class: "hint" }, cpal, "Drag a state's dot onto another state to connect them.");
     const pal = el("div", { class: "pal-blocks" }, palRoot);
+    const find = el("input", { class: "find", type: "search", placeholder: "Find a block", "aria-label": "Find a block", spellcheck: "false", autocomplete: "off" }, pal);
+    // groups fold; the folded ones are remembered
+    let folded = [];
+    try { folded = JSON.parse(localStorage.getItem("numera.paletteFolded") || "[]"); } catch {}
+    const groups = [];
     for (const [group, types] of CATALOG) {
-      el("h4", {}, pal, group);
+      const box = el("details", {}, pal);
+      box.open = !folded.includes(group);
+      const head = el("summary", {}, box, group);
+      head.addEventListener("click", () => setTimeout(() => {
+        if (find.value.trim()) return; // a search opens groups by itself
+        try { localStorage.setItem("numera.paletteFolded", JSON.stringify(groups.filter((g) => !g.box.open).map((g) => g.group))); } catch {}
+      }));
+      const items = [];
+      groups.push({ group, box, items });
       for (const type of Object.keys(types)) {
-        const b = el("button", { class: "item", draggable: "true", title: `Drag onto the canvas (or click) to add a ${LABEL[type]} block` }, pal, LABEL[type]);
+        const b = el("button", { class: "item", draggable: "true", title: `${LABEL[type]}: ${ABOUT[type]}\nDrag it onto the canvas, or click to add it` }, box);
+        b.innerHTML = `${iconSvg(type)}<span>${LABEL[type]}</span>`;
+        items.push({ b, text: `${LABEL[type]} ${type} ${ABOUT[type]} ${group}`.toLowerCase() });
         b.addEventListener("dragstart", (e) => { e.dataTransfer.setData("application/x-numera-block", type); e.dataTransfer.effectAllowed = "copy"; });
         b.addEventListener("click", () => {
           const r = svg().getBoundingClientRect();
@@ -459,6 +569,36 @@
         });
       }
     }
+    const none = el("div", { class: "hint hidden" }, pal, "No block matches.");
+    const filter = () => {
+      const words = find.value.toLowerCase().split(/\s+/).filter(Boolean);
+      let any = false;
+      for (const g of groups) {
+        let shown = false;
+        for (const { b, text } of g.items) {
+          const hit = words.every((w) => text.includes(w));
+          b.classList.toggle("hidden", !hit);
+          shown = shown || hit;
+        }
+        if (words.length) {
+          if (g.before === undefined) g.before = g.box.open;
+          g.box.open = true;
+        } else if (g.before !== undefined) {
+          g.box.open = g.before;
+          g.before = undefined;
+        }
+        g.box.classList.toggle("hidden", !shown);
+        any = any || shown;
+      }
+      none.classList.toggle("hidden", any);
+    };
+    find.addEventListener("input", filter);
+    find.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && find.value.trim()) pal.querySelector(".item:not(.hidden)")?.click();
+      else if (e.key === "Escape") { find.value = ""; filter(); }
+      else return;
+      e.preventDefault();
+    });
 
     root.addEventListener("click", (e) => {
       const b = e.target.closest("[data-act]");
@@ -574,8 +714,12 @@
       if (b.type === "subsystem") svgEl("rect", { class: "body", x: 4, y: 4, width: W - 8, height: h - 8, rx: 2, "fill-opacity": 0 }, g);
       const kind = svgEl("text", { class: "kind", x: W / 2, y: 15, "text-anchor": "middle" }, g);
       kind.textContent = clip(LABEL[b.type] || b.type, 17);
+      if (ICON_ONLY.has(b.type)) {
+        const ic = svgEl("svg", { class: "me-icon", viewBox: "0 0 24 24", x: W / 2 - 11, y: (h + 18) / 2 - 11, width: 22, height: 22 }, g);
+        ic.innerHTML = ICONS[b.type];
+      }
       const sm = svgEl("text", { class: "summary", x: W / 2, y: headerH(b) ? (h + headerH(b)) / 2 + 4 : h / 2 + 11, "text-anchor": "middle" }, g);
-      sm.textContent = clip(summary(b), headerH(b) ? 8 : 15);
+      sm.textContent = ICON_ONLY.has(b.type) ? "" : clip(summary(b), headerH(b) ? 8 : 15);
       const idt = svgEl("text", { class: "bid", x: W / 2, y: h + 15, "text-anchor": "middle" }, g);
       idt.textContent = b.id + (DISCRETE.has(b.type) || (b.type === "script" && b.ts !== undefined) ? ` · Ts ${b.ts ?? st.model.dt}` : "");
       const il = inLabels(b), ol = outLabels(b);
