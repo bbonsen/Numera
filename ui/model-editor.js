@@ -24,6 +24,8 @@
     }],
     ["Scopes & ports", {
       scope: {},
+      display: { digits: 4 },
+      led: { style: "onoff", threshold: 0.5, colors: ["#3a3f4b", "#2fd15a"] },
       inport: { value: 0 },
       outport: {},
       subsystem: {
@@ -46,6 +48,7 @@
       relational: { op: "<" },
       logic: { op: "and", inputs: 2 },
       switch: { threshold: 0 },
+      multiport_switch: { inputs: 3 },
       mux: { inputs: 2 },
       demux: { outputs: 2 },
     }],
@@ -104,7 +107,8 @@
     saturation: "Saturation", switch: "Switch", relay: "Relay",
     integrator: "Integrator", transfer_fn: "Transfer fn", state_space: "State space", pid: "PID",
     unit_delay: "Unit delay", discrete_integrator: "Discrete integrator", zoh: "Zero-order hold", discrete_tf: "Discrete tf",
-    scope: "Scope", outport: "Outport", subsystem: "Subsystem",
+    scope: "Scope", outport: "Outport", subsystem: "Subsystem", display: "Display", led: "LED",
+    multiport_switch: "Multiport switch",
     pulse: "Pulse", min_max: "MinMax", relational: "Relational", logic: "Logic", mux: "Mux", demux: "Demux",
     lookup1d: "1-D lookup", lookup2d: "2-D lookup", dead_zone: "Dead zone", quantizer: "Quantizer",
     backlash: "Backlash", rate_limiter: "Rate limiter",
@@ -124,6 +128,9 @@
     from_workspace: "signal from a variable or table",
     from_file: "signal from a CSV file",
     scope: "plots its input",
+    display: "shows the value of its input, number readout",
+    led: "a lamp: on/off, or a colour per value, indicator",
+    multiport_switch: "passes one of several signals, chosen by number, selector",
     inport: "input of the model or subsystem, port",
     outport: "output of the model or subsystem, port",
     subsystem: "a diagram inside a block",
@@ -197,6 +204,9 @@
     relational: path("M18 4 6 9.5 18 15M6 20h12"),
     logic: path("M6 5h6a7 7 0 0 1 0 14H6zM2 9h4M2 15h4M19 12h3"),
     switch: path("M2 6h4M2 18h4M18 12h4M7.8 7l8.4 4.2") + '<circle cx="7" cy="6" r="1.3"/><circle cx="7" cy="18" r="1.3"/><circle cx="17" cy="12" r="1.3"/>',
+    display: '<rect x="2.5" y="6" width="19" height="12" rx="2"/>' + label("1.25", 15.5, 8),
+    led: '<circle cx="12" cy="13" r="5"/>' + path("M12 3.5v2M5.3 6.3l1.4 1.4M18.7 6.3l-1.4 1.4M3 13h2M19 13h2"),
+    multiport_switch: path("M2 4.5h4M2 12h4M2 19.5h4M18 12h4M8 12.4l8.2-.4M12 21v-4") + '<circle cx="7" cy="4.5" r="1.2"/><circle cx="7" cy="12" r="1.2"/><circle cx="7" cy="19.5" r="1.2"/><circle cx="17" cy="12" r="1.2"/>',
     mux: path("M3 6h9M3 12h9M3 18h9M14 12h7") + '<rect class="solid" x="11.5" y="3" width="2.5" height="18"/>',
     demux: path("M12 6h9M12 12h9M12 18h9M3 12h7") + '<rect class="solid" x="10" y="3" width="2.5" height="18"/>',
     integrator: path("M16.5 4.5c-2.5-1.5-4 0-4.3 3l-.9 9c-.3 3-1.8 4.5-4.3 3"),
@@ -244,6 +254,7 @@
     pull: [["none", "none"], ["up", "pull-up"], ["down", "pull-down"]],
     "relational.op": ["<", "<=", ">", ">=", "==", "!="].map((o) => [o, o]),
     "logic.op": ["and", "or", "xor", "not", "nand", "nor"].map((o) => [o, o]),
+    "led.style": [["onoff", "on/off"], ["levels", "a colour per value"]],
   };
   // a number or a vector (one value per element of a vector signal)
   const isVals = (b, k) => (k === "value" && !b.type.endsWith("_in")) || (k === "x0" && b.type !== "rate_limiter" && b.type !== "state_space") || (k === "k" && b.type === "gain");
@@ -255,6 +266,10 @@
     ts: "sample time in s (empty: the model's dt)",
     n: "derivative filter coefficient",
     threshold: "pass input 1 when input 2 ≥ threshold, else input 3",
+    "led.threshold": "on at or above this value (on/off style)",
+    "led.style": "on/off: two colours, off and on; levels: one colour for each whole value 0, 1, 2 …",
+    "display.digits": "significant digits shown",
+    "multiport_switch.inputs": "data inputs; the first input (sel) picks one: 1, 2, … (rounded, held to the range)",
     reset: "adds a reset trigger input and a reset value input",
     value: "a number, or a vector such as 1 2 3",
     x0: "a number, or a vector for a vector signal",
@@ -311,6 +326,7 @@
       case "product": case "relational": case "lookup2d": return 2;
       case "min_max": return b.inputs ?? 1;
       case "mux": return b.inputs ?? 2;
+      case "multiport_switch": return (b.inputs ?? 2) + 1;
       case "logic": return b.op === "not" ? 1 : b.inputs ?? 2;
       case "switch": return 3;
       case "integrator": return b.reset ? 3 : 1;
@@ -325,7 +341,7 @@
     }
   };
   const nOutputs = (b) => {
-    if (["scope", "outport", "digital_out", "pwm_out", "can_transmit", "serial_transmit", "i2c_write", "spi_write"].includes(b.type)) return 0;
+    if (["scope", "display", "led", "outport", "digital_out", "pwm_out", "can_transmit", "serial_transmit", "i2c_write", "spi_write"].includes(b.type)) return 0;
     if (["can_receive", "serial_receive", "i2c_read", "spi_read"].includes(b.type)) return (b.signals || []).length + (b.status ? 2 : 0);
     if (b.type === "encoder") return 2;
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
@@ -336,6 +352,7 @@
   };
   const inLabels = (b) => {
     if (b.type === "switch") return ["u1", "ctl", "u3"];
+    if (b.type === "multiport_switch") return ["sel", ...Array.from({ length: b.inputs ?? 2 }, (_, i) => String(i + 1))];
     if (b.type === "integrator" && b.reset) return ["u", "rst", "x0"];
     if (b.type === "lookup2d") return ["row", "col"];
     if (b.type === "script") return b.inputs || [];
@@ -410,6 +427,9 @@
       case "relational": return `a ${b.op} b`;
       case "logic": return String(b.op).toUpperCase();
       case "mux": return "▕ mux";
+      case "multiport_switch": return `sel → 1…${b.inputs ?? 2}`;
+      case "display": return displayText(b);
+      case "led": return "";
       case "demux": return "demux ▏";
       case "lookup1d": return `table ${b.breakpoints?.length ?? 0} pts`;
       case "lookup2d": return `table ${b.row_breakpoints?.length ?? 0}×${b.col_breakpoints?.length ?? 0}`;
@@ -479,6 +499,7 @@
       f.classList.toggle("dirty", d);
     }
     if (isOpen()) setWindowTitle(`${d ? "● " : ""}${fileName()} — Numera`);
+    renderTabs();
     changed();
   }
   const changed = () => document.dispatchEvent(new CustomEvent("model-changed"));
@@ -517,24 +538,40 @@
   // blocks with named ports keep the ports below the title line
   const headerH = (b) => (inLabels(b).length > 1 || outLabels(b).length > 1 ? 20 : 0);
   // `size: [width, height]` is set by dragging a corner; the ports always fit
-  const minH = (b) => Math.max(46, 20 * Math.max(nInputs(b), nOutputs(b)) + 14 + headerH(b));
+  // `rotation` (90, 180, 270) turns the ports a quarter turn at a time, clockwise; names
+  // and icons stay upright
+  const rotOf = (b) => ((((b.rotation || 0) % 360) + 360) % 360) - ((((b.rotation || 0) % 360) + 360) % 90);
+  const vertical = (b) => rotOf(b) % 180 !== 0;
+  const isTri = (b) => b.type === "gain" && b.shape === "triangle";
+  const DEFAULT_W = { led: 60 };
+  const portsLen = (b) => 20 * Math.max(nInputs(b), nOutputs(b)) + 14;
+  const minH = (b) => Math.max(46, (vertical(b) ? 0 : portsLen(b)) + headerH(b));
+  const minW = (b) => Math.max(MIN_W, vertical(b) ? portsLen(b) : 0);
   // Sum, Gain and Product can be drawn round (`shape: "circle"`): a round block takes its
   // second and third inputs on its bottom and top (`second_in: "top"` swaps them)
   const ROUNDABLE = new Set(["sum", "gain", "product"]);
   const isRound = (b) => ROUNDABLE.has(b.type) && b.shape === "circle" && nInputs(b) <= 3;
   const roundD = (b) => Math.max(32, Math.min(b.size?.[0] ?? 44, b.size?.[1] ?? 44));
-  const blockW = (b) => (isRound(b) ? roundD(b) : Math.max(MIN_W, b.size?.[0] ?? W));
-  const blockH = (b) => (isRound(b) ? roundD(b) : Math.max(minH(b), b.size?.[1] ?? 0));
+  const blockW = (b) => (isRound(b) ? roundD(b) : isTri(b) ? Math.max(36, b.size?.[0] ?? 56) : Math.max(minW(b), b.size?.[0] ?? DEFAULT_W[b.type] ?? W));
+  const blockH = (b) => (isRound(b) ? roundD(b) : isTri(b) ? Math.max(36, b.size?.[1] ?? 50) : Math.max(minH(b), b.size?.[1] ?? 0));
   const portY = (b, k, n) => headerH(b) + ((blockH(b) - headerH(b)) * (k + 0.5)) / Math.max(1, n);
   const roundSide = (b, k) => (k === 0 ? "left" : (k === 1) === (b.second_in !== "top") ? "bottom" : "top");
-  /** Where input k sits on the block, and on which side: [x, y, "left" | "top" | "bottom"]. */
-  function inXY(b, k) {
-    if (!isRound(b)) return [0, portY(b, k, nInputs(b)), "left"];
-    const d = blockW(b), side = roundSide(b, k);
-    return side === "top" ? [d / 2, 0, side] : side === "bottom" ? [d / 2, d, side] : [0, d / 2, side];
+  // a quarter turn clockwise: left → top → right → bottom → left
+  const ROT_SIDE = { left: ["left", "top", "right", "bottom"], top: ["top", "right", "bottom", "left"], right: ["right", "bottom", "left", "top"], bottom: ["bottom", "left", "top", "right"] };
+  /** Where port k (`dir` "in" or "out") sits on the block: [x, y, side], the side the wire meets. */
+  function portAt(b, dir, k) {
+    const w = blockW(b), h = blockH(b), n = dir === "in" ? nInputs(b) : nOutputs(b);
+    // the side before turning, and the place along it (0 … 1: top to bottom, left to right)
+    let side = dir === "in" ? "left" : "right";
+    let f = vertical(b) ? (k + 0.5) / Math.max(1, n) : portY(b, k, n) / h;
+    if (isRound(b) || isTri(b)) f = 0.5;
+    if (dir === "in" && isRound(b)) side = roundSide(b, k);
+    side = ROT_SIDE[side][rotOf(b) / 90];
+    return [side === "left" ? 0 : side === "right" ? w : f * w, side === "top" ? 0 : side === "bottom" ? h : f * h, side];
   }
-  const inPort = (b, k) => { const [x, y] = inXY(b, k); return [b.pos[0] + x, b.pos[1] + y]; };
-  const outPort = (b, k) => [b.pos[0] + blockW(b), b.pos[1] + portY(b, k, nOutputs(b))];
+  const inXY = (b, k) => portAt(b, "in", k);
+  const inPort = (b, k) => { const [x, y] = portAt(b, "in", k); return [b.pos[0] + x, b.pos[1] + y]; };
+  const outPort = (b, k) => { const [x, y] = portAt(b, "out", k); return [b.pos[0] + x, b.pos[1] + y]; };
 
   /** Give blocks without a position a layered left-to-right layout. */
   function autoLayout(d) {
@@ -597,6 +634,8 @@
     popout: '<path d="M14 4h6v6M20 4l-8 8"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>',
     dock: '<path d="M10 20H4v-6M4 20l8-8"/><path d="M6 10V6a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-4"/>',
     close: '<path d="M6 6l12 12M18 6 6 18"/>',
+    diagram: '<rect x="2.5" y="4" width="7" height="6" rx="1.2"/><rect x="14.5" y="14" width="7" height="6" rx="1.2"/><path d="M9.5 7h4a2 2 0 0 1 2 2v5"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
     props: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
   };
   const barIcon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${BAR_ICONS[name]}</svg>`;
@@ -624,6 +663,7 @@
           : `${barButton("popout", "Window", "Move the diagram to a window of its own")}
         ${barButton("close", "Close", "Close this diagram")}`}
       </header>
+      <div class="me-tabs" role="tablist" aria-label="Open block diagrams"></div>
       <div class="me-body">
         <aside class="me-palette" aria-label="Block palette"></aside>
         <div class="me-canvas-wrap">
@@ -833,7 +873,7 @@
       usedOut.add(`${a.id}:${a.port}`);
       usedIn.add(`${b.id}:${b.port}`);
       const obs = d.blocks.filter((x) => x !== sb && x !== tb).map(blockRect);
-      const p = wireInto(outPort(sb, a.port - 1), tb, b.port - 1, obs, [blockRect(sb), blockRect(tb)]);
+      const p = wireBetween(sb, a.port - 1, tb, b.port - 1, obs, [blockRect(sb), blockRect(tb)]);
       const sel = st.sel && st.sel.kind === "wire" && st.sel.index === i;
       svgEl("path", { d: p, class: "me-wire" + (sel ? " selected" : ""), "marker-end": "url(#meArrow)" }, gw);
       svgEl("path", { d: p, class: "me-wire-hit", "data-wire": i }, gw);
@@ -844,8 +884,17 @@
       const g = svgEl("g", { class: `me-block ${b.type}${sel ? " selected" : ""}`, "data-block": b.id, transform: `translate(${b.pos[0]} ${b.pos[1]})` }, gb);
       const title = svgEl("title", {}, g);
       title.textContent = `${b.id} (${LABEL[b.type] || b.type})${b.type === "subsystem" || b.type === "chart" ? " — double-click to open" : ""}`;
-      const round = isRound(b);
-      if (round) {
+      const round = isRound(b), tri = isTri(b);
+      if (tri) {
+        // the triangle points to the output, as the block is turned
+        const r = rotOf(b);
+        const pts = r === 0 ? [[0, 0], [w, h / 2], [0, h]] : r === 90 ? [[0, 0], [w, 0], [w / 2, h]] : r === 180 ? [[w, 0], [0, h / 2], [w, h]] : [[0, h], [w, h], [w / 2, 0]];
+        svgEl("path", { class: "body", d: `M${pts.map((p) => p.join(",")).join(" L")} Z` }, g);
+        const cx = (pts[0][0] + pts[1][0] + pts[2][0]) / 3, cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3;
+        const text = vfmt(b.k);
+        const gl = svgEl("text", { class: "glyph" + (text.length > 2 ? " long" : ""), x: cx, y: cy, "text-anchor": "middle", "dominant-baseline": "central" }, g);
+        gl.textContent = clip(text, Math.max(3, Math.round(w / 9)));
+      } else if (round) {
         svgEl("circle", { class: "body", cx: w / 2, cy: h / 2, r: w / 2 }, g);
         const text = b.type === "sum" ? "Σ" : b.type === "product" ? "×" : vfmt(b.k);
         const gl = svgEl("text", { class: "glyph" + (text.length > 2 ? " long" : ""), x: w / 2, y: h / 2, "text-anchor": "middle", "dominant-baseline": "central" }, g);
@@ -856,16 +905,22 @@
         const kind = svgEl("text", { class: "kind", x: w / 2, y: 13, "text-anchor": "middle" }, g);
         kind.textContent = clip(LABEL[b.type] || b.type, Math.round(w / 6));
       }
-      if (!round && ICON_ONLY.has(b.type)) {
+      if (b.type === "led") {
+        const r = Math.max(6, Math.min(w, h - 14) / 2 - 7), c = ledColor(b);
+        const lamp = svgEl("circle", { class: "led-lamp", cx: w / 2, cy: (h + 14) / 2, r }, g);
+        lamp.style.fill = c.color;
+        if (c.lit) lamp.style.filter = `drop-shadow(0 0 ${Math.round(r / 2)}px ${c.color})`;
+      }
+      if (!round && !tri && ICON_ONLY.has(b.type)) {
         const icon = Math.max(22, Math.min(w - 14, h - 22, 200)); // as large as the block allows
         const ic = svgEl("svg", { class: "me-icon", viewBox: "0 0 24 24", x: (w - icon) / 2, y: (h + 16 - icon) / 2, width: icon, height: icon }, g);
         ic.innerHTML = ICONS[b.type];
       }
-      if (!round) {
-        const sm = svgEl("text", { class: "summary", x: w / 2, y: headerH(b) ? (h + headerH(b)) / 2 + 4 : h / 2 + 10, "text-anchor": "middle" }, g);
+      if (!round && !tri && b.type !== "led") {
+        const sm = svgEl("text", { class: b.type === "display" ? "summary dvalue" : "summary", x: w / 2, y: headerH(b) ? (h + headerH(b)) / 2 + 4 : h / 2 + 10, "text-anchor": "middle" }, g);
         sm.textContent = ICON_ONLY.has(b.type) ? "" : clip(summary(b), Math.round((w - (headerH(b) ? 50 : 0)) / 6.8));
       }
-      const below = round && [...Array(nInputs(b)).keys()].some((k) => roundSide(b, k) === "bottom");
+      const below = [...Array(nInputs(b)).keys()].some((k) => portAt(b, "in", k)[2] === "bottom") || [...Array(nOutputs(b)).keys()].some((k) => portAt(b, "out", k)[2] === "bottom");
       const idt = svgEl("text", below ? { class: "bid", x: w + 2, y: h + 10 } : { class: "bid", x: w / 2, y: h + 15, "text-anchor": "middle" }, g);
       idt.textContent = b.id + (DISCRETE.has(b.type) || (b.type === "script" && b.ts !== undefined) ? ` · Ts ${b.ts ?? st.model.dt}` : "");
       const il = inLabels(b), ol = outLabels(b);
@@ -875,15 +930,15 @@
         if (round) {
           // the signs of a round sum sit just outside, next to their inputs
           if (b.type !== "sum") continue;
-          const at = side === "top" ? { x: x + 8, y: -4 } : side === "bottom" ? { x: x + 8, y: y + 12 } : { x: -6, y: y - 7, "text-anchor": "end" };
+          const at = side === "top" ? { x: x + 8, y: -4 } : side === "bottom" ? { x: x + 8, y: y + 12 } : side === "right" ? { x: x + 6, y: y - 7 } : { x: -6, y: y - 7, "text-anchor": "end" };
           const t = svgEl("text", { class: "sign", ...at }, g);
           t.textContent = il[k] === "-" ? "−" : "+";
-        } else if (il[k] && nInputs(b) > 1) { const t = svgEl("text", { class: "plabel", x: 8, y: y + 3 }, g); t.textContent = clip(il[k], 6); }
+        } else if (il[k] && nInputs(b) > 1) portLabel(g, x, y, side, il[k]);
       }
       for (let k = 0; k < nOutputs(b); k++) {
-        const y = round ? h / 2 : portY(b, k, nOutputs(b));
-        svgEl("circle", { class: "me-port out" + (usedOut.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: w, cy: y, r: 5, "data-port": "out", "data-k": k }, g);
-        if (ol[k] && nOutputs(b) > 1) { const t = svgEl("text", { class: "plabel", x: w - 8, y: y + 3, "text-anchor": "end" }, g); t.textContent = clip(ol[k], 6); }
+        const [x, y, side] = portAt(b, "out", k);
+        svgEl("circle", { class: "me-port out" + (usedOut.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: x, cy: y, r: 5, "data-port": "out", "data-k": k }, g);
+        if (ol[k] && nOutputs(b) > 1) portLabel(g, x, y, side, ol[k]);
       }
       if (sel) {
         for (const c of ["nw", "ne", "sw", "se"]) {
@@ -893,16 +948,45 @@
     }
   }
 
-  /** A wire to input k of block `tb`: from the left as usual, or from above or below. */
-  function wireInto(from, tb, k, obs, ends) {
-    const [px, py, side] = inXY(tb, k);
-    const to = [tb.pos[0] + px, tb.pos[1] + py];
-    if (side === "left") return wirePath(from, to, obs, ends);
+  const DIRS = { left: [-1, 0], right: [1, 0], top: [0, -1], bottom: [0, 1] };
+  /** The wire from output `sp` of block `sb` to input `tp` of `tb`, whichever sides they face. */
+  function wireBetween(sb, sp, tb, tp, obs, ends) {
+    const [ox, oy, oside] = portAt(sb, "out", sp), [ix, iy, iside] = portAt(tb, "in", tp);
+    const from = [sb.pos[0] + ox, sb.pos[1] + oy], to = [tb.pos[0] + ix, tb.pos[1] + iy];
+    if (oside === "right" && iside === "left") return wirePath(from, to, obs, ends);
+    if (oside === "right" && (iside === "top" || iside === "bottom")) return wireInto(from, to, iside, obs);
+    // turned blocks: out of the port, into the port, with one or two corners between;
+    // the route that crosses the fewest blocks (the two ends by their bodies only)
+    const [dx1, dy1] = DIRS[oside], [dx2, dy2] = DIRS[iside];
+    const s1 = [from[0] + 14 * dx1, from[1] + 14 * dy1], e1 = [to[0] + 18 * dx2, to[1] + 18 * dy2], tip = [to[0] + 6 * dx2, to[1] + 6 * dy2];
+    const body = (b) => [b.pos[0], b.pos[1], b.pos[0] + blockW(b), b.pos[1] + blockH(b)];
+    const all = [...obs, body(sb), body(tb)];
+    const cost = (pts) => {
+      let c = 0;
+      for (let i = 2; i < pts.length - 1; i++) for (const R of all) if (crosses(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1], R)) c++;
+      return c;
+    };
+    const xm = (s1[0] + e1[0]) / 2, ym = (s1[1] + e1[1]) / 2;
+    const routes = [
+      [[s1[0], e1[1]]],
+      [[e1[0], s1[1]]],
+      [[xm, s1[1]], [xm, e1[1]]],
+      [[s1[0], ym], [e1[0], ym]],
+    ].map((mid) => [from, s1, ...mid, e1, tip]);
+    let best = routes[0], bc = Infinity;
+    for (const r of routes) { const c = cost(r); if (c < bc) { best = r; bc = c; } }
+    return rounded(best);
+  }
+
+  /** A wire from an output on the right into an input on the top or the bottom of a block. */
+  function wireInto(from, to, side, obs) {
     const s = side === "top" ? -1 : 1;
     const [x1, y1] = from;
     const tip = to[1] + s * 6; // room for the arrow head
-    // straight across and then in, when the source is beyond that side already
-    if ((s < 0 ? y1 <= to[1] - 14 : y1 >= to[1] + 14) && to[0] > x1 + 12) return rounded([[x1, y1], [to[0], y1], [to[0], tip]]);
+    // straight across and then in, when the source is beyond that side already and the way is clear
+    const clear = (pts) => !obs.some((R) => pts.slice(1).some((p, i) => crosses(pts[i][0], pts[i][1], p[0], p[1], R)));
+    const straight = [[x1, y1], [to[0], y1], [to[0], tip]];
+    if ((s < 0 ? y1 <= to[1] - 14 : y1 >= to[1] + 14) && to[0] > x1 + 12 && clear(straight)) return rounded(straight);
     // otherwise out to the right, around below (or above) what is in the way, and in
     const xo = x1 + 14;
     let ya = to[1] + s * 24;
@@ -912,6 +996,29 @@
       ya = s > 0 ? R[3] + 10 : R[1] - 10;
     }
     return rounded([[x1, y1], [xo, y1], [xo, ya], [to[0], ya], [to[0], tip]]);
+  }
+
+  /** A port's name, just inside the block next to the port. */
+  function portLabel(g, x, y, side, text) {
+    const at = side === "left" ? { x: x + 8, y: y + 3 } : side === "right" ? { x: x - 8, y: y + 3, "text-anchor": "end" } : side === "top" ? { x, y: y + 13, "text-anchor": "middle" } : { x, y: y - 5, "text-anchor": "middle" };
+    svgEl("text", { class: "plabel", ...at }, g).textContent = clip(text, 6);
+  }
+  /** The latest values of a display or LED block from the running or finished simulation. */
+  const sinkValues = (b) => st.values?.[[...st.stack, b.id].join("__")] || null;
+  function displayText(b) {
+    const v = sinkValues(b);
+    if (!v || !v.length) return "—";
+    const d = Math.min(15, Math.max(1, Math.round(b.digits ?? 4)));
+    return v.map((x) => (Number.isFinite(x) ? String(+x.toPrecision(d)) : String(x))).join(" ");
+  }
+  const LED_COLORS = { onoff: ["#3a3f4b", "#2fd15a"], levels: ["#3a3f4b", "#e5484d", "#f5b83d", "#2fd15a"] };
+  function ledColor(b) {
+    const style = b.style === "levels" ? "levels" : "onoff";
+    const colors = b.colors?.length >= 2 ? b.colors : LED_COLORS[style];
+    const v = sinkValues(b)?.[0];
+    if (v === undefined || !Number.isFinite(v)) return { color: colors[0], lit: false };
+    const i = style === "levels" ? Math.min(colors.length - 1, Math.max(0, Math.round(v))) : v >= (b.threshold ?? 0.5) ? 1 : 0;
+    return { color: colors[i], lit: i > 0 };
   }
 
   /** SVG path through `pts` with rounded corners. */
@@ -1280,10 +1387,10 @@
       if (b.type.startsWith("can_")) canProps(box, b, d);
       if (b.type.startsWith("i2c_") || b.type.startsWith("spi_")) busProps(box, b, d);
       // edited above
-      const own = new Set(["pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
+      const own = new Set([...(b.type === "led" ? ["colors"] : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
         ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
-      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "ts", "reset", "shape", "second_in"].includes(k) && !keys.includes(k)) keys.push(k);
+      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "ts", "reset", "shape", "second_in", "rotation"].includes(k) && !keys.includes(k)) keys.push(k);
       for (const k of keys.filter((k) => !own.has(k))) {
         const def = DEFAULTS[b.type]?.[k];
         const val = b[k] ?? def;
@@ -1292,7 +1399,7 @@
           const label = k === "sim_input" ? "simulation input" : k;
           field(box, label, val ? "yes" : "no", (v) => mutate(() => { b[k] = v === "yes"; prune(d); }), { options: [["no", "no"], ["yes", "yes"]], hint: PARAM_HINT[`${b.type}.${k}`] || PARAM_HINT[k] });
         } else if (opts) {
-          field(box, k, val, (v) => mutate(() => { b[k] = v; prune(d); }), { options: opts, hint: PARAM_HINT[k] });
+          field(box, k, val, (v) => mutate(() => { b[k] = v; if (k === "style" && b.type === "led") b.colors = [...LED_COLORS[v === "levels" ? "levels" : "onoff"]]; prune(d); }), { options: opts, hint: PARAM_HINT[`${b.type}.${k}`] || PARAM_HINT[k] });
         } else if (isVals(b, k)) {
           field(box, k, vecText(val), (s) => {
             const v = orExpr((x) => { const r = parseVec(x); if (!r.length) throw new Error("not a number"); return r; })(s);
@@ -1316,16 +1423,27 @@
             const v = structural ? parseNum(s) : orExpr(parseNum)(s);
             if (structural && !(Number.isInteger(v) && v >= 1)) throw new Error("a whole number ≥ 1");
             mutate(() => { b[k] = v; prune(d); });
-          }, { hint: PARAM_HINT[k] || (structural ? undefined : PARAM_HINT.expr) });
+          }, { hint: PARAM_HINT[`${b.type}.${k}`] || PARAM_HINT[k] || (structural ? undefined : PARAM_HINT.expr) });
         }
       }
       if (DISCRETE.has(b.type)) {
         field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : parseNum(s); if (v !== undefined && !(v > 0)) throw new Error("must be > 0"); mutate(() => { if (v === undefined) delete b.ts; else b.ts = v; }); },
           { placeholder: `dt = ${st.model.dt}`, hint: PARAM_HINT.ts });
       }
+      if (b.type === "led") {
+        field(box, "Colours", (b.colors?.length ? b.colors : LED_COLORS[b.style === "levels" ? "levels" : "onoff"]).join(" "), (s) => {
+          const v = s.split(/[\s,]+/).filter(Boolean);
+          if (v.some((c) => !/^(#[0-9a-fA-F]{3,8}|[a-zA-Z]+)$/.test(c))) throw new Error("colours such as #2fd15a or green");
+          if (v.length < 2) throw new Error("at least two colours");
+          mutate(() => (b.colors = v));
+        }, { hint: b.style === "levels" ? "one for each value: 0 1 2 …" : "off, then on" });
+      }
+      field(box, "Rotation", String(rotOf(b)), (v) => mutate(() => { setOrDelete(b, "rotation", +v || undefined); delete b.size; }),
+        { options: [["0", "0°"], ["90", "90° (inputs on top)"], ["180", "180° (inputs on the right)"], ["270", "270° (inputs below)"]], hint: "R turns the selected block a quarter turn, Shift R back" });
       if (ROUNDABLE.has(b.type)) {
-        field(box, "Shape", b.shape === "circle" ? "circle" : "rectangle", (v) => mutate(() => { setOrDelete(b, "shape", v === "circle" ? "circle" : undefined); delete b.size; }),
-          { options: [["rectangle", "rectangle"], ["circle", "circle"]], hint: nInputs(b) > 3 ? "a circle takes at most 3 inputs" : "a circle takes its second and third inputs on the bottom and top" });
+        const shapes = [["rectangle", "rectangle"], ["circle", "circle"], ...(b.type === "gain" ? [["triangle", "triangle"]] : [])];
+        field(box, "Shape", shapes.some(([v]) => v === b.shape) ? b.shape : "rectangle", (v) => mutate(() => { setOrDelete(b, "shape", v === "rectangle" ? undefined : v); delete b.size; }),
+          { options: shapes, hint: b.type === "gain" && b.shape === "triangle" ? undefined : nInputs(b) > 3 ? "a circle takes at most 3 inputs" : "a circle takes its second and third inputs on the bottom and top" });
         if (b.shape === "circle" && nInputs(b) >= 2) {
           field(box, "Second input", b.second_in === "top" ? "top" : "bottom", (v) => mutate(() => setOrDelete(b, "second_in", v === "top" ? "top" : undefined)),
             { options: [["bottom", "on the bottom"], ["top", "on the top"]], hint: nInputs(b) === 3 ? "the third input takes the other side" : undefined });
@@ -1815,6 +1933,16 @@
     if (modKey && k === "z") { e.preventDefault(); e.stopImmediatePropagation(); e.shiftKey ? restore(st.redo, st.undo) : restore(st.undo, st.redo); }
     else if (modKey && k === "y") { e.preventDefault(); e.stopImmediatePropagation(); restore(st.redo, st.undo); }
     else if (modKey && k === "d") { e.preventDefault(); e.stopImmediatePropagation(); if (!st.chart) duplicateSelection(); }
+    else if (!modKey && !e.altKey && k === "r" && st.sel?.kind === "block" && !st.chart) {
+      e.preventDefault();
+      const b = blockById(st.sel.id);
+      if (b) mutate(() => { setOrDelete(b, "rotation", (rotOf(b) + (e.shiftKey ? 270 : 90)) % 360 || undefined); delete b.size; });
+    }
+    else if (e.ctrlKey && !e.altKey && (e.key === "PageDown" || e.key === "PageUp") && tabs.length > 1) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      switchTab((cur + (e.key === "PageDown" ? 1 : -1) + tabs.length) % tabs.length);
+    }
     else if (e.key === "Delete" || e.key === "Backspace") { if (st.sel) { e.preventDefault(); deleteSelection(); } }
     else if (e.key === "Escape") { if (st.chart) { if (st.sel) { st.sel = null; render(); } else exitChart(); } else if (st.stack.length) { st.stack.pop(); st.sel = null; render(); fit(); } else if (st.sel) { st.sel = null; render(); } }
   }
@@ -1885,16 +2013,26 @@
       return;
     }
     let job;
+    const model = st.model;
+    // another tab shown while the run starts: the run belongs to the diagram it started from
+    const elsewhere = () => (st.model === model ? null : tabs.find((t) => t.s?.model === model)?.s);
     try {
-      job = (await call("simulate_model_start", { model: st.model })).job;
+      job = (await call("simulate_model_start", { model })).job;
     } catch (e) {
+      const other = elsewhere();
+      if (other) { Object.assign(other, { result: null, live: null, error: String(e), resultsShown: true }); return; }
+      if (st.model !== model) return;
       st.result = null;
       st.live = null;
       st.error = String(e);
       showResults("plots");
       return;
     }
+    const other = elsewhere();
+    if (other) { Object.assign(other, { job, result: null, values: null, error: null, live: { time: 0, t_end: model.t_end, figures: [] }, resultsShown: true }); return; }
+    if (st.model !== model) { call("simulate_model_stop", { job }).catch(() => {}); return; } // closed meanwhile
     st.result = null;
+    st.values = null;
     st.live = { time: 0, t_end: st.model.t_end, figures: [] };
     st.error = null;
     showResults("plots");
@@ -1912,14 +2050,21 @@
   // Show the progress and the result of a running simulation.
   async function follow(job) {
     st.job = job;
+    // a loop of its own: switching tabs ends it, and coming back starts a new one
+    const gen = (followGen += 1);
+    const gone = () => st.job !== job || followGen !== gen;
     simulateButton();
     try {
       for (;;) {
         await new Promise((r) => setTimeout(r, 150));
-        if (st.job !== job) return; // the editor was closed or another run started
+        if (gone()) return; // the editor was closed, another run started, or another tab shown
         st.poll = call("simulate_model_poll", { job });
         const p = await st.poll;
-        if (st.job !== job) return;
+        if (gone()) return;
+        if (p.values && Object.keys(p.values).length) {
+          st.values = p.values;
+          renderDiagram();
+        }
         if (p.done) {
           st.result = p;
           st.live = null;
@@ -1931,7 +2076,7 @@
         }
       }
     } catch (e) {
-      if (st.job !== job) return;
+      if (gone()) return;
       st.result = null;
       if (/simulation stopped/.test(String(e)) && st.live && st.live.figures.length) {
         st.live.stopped = true; // keep the plots up to where it stopped
@@ -2241,7 +2386,8 @@
     st.sel = null;
     st.undo = [];
     st.redo = [];
-    st.result = st.code = st.error = st.codeError = st.live = null;
+    st.result = st.code = st.error = st.codeError = st.live = st.values = null;
+    st.view = { x: 40, y: 30, s: 1 };
     st.chart = null;
     st.root.querySelector(".me-results").classList.add("hidden");
     st.dirty = false;
@@ -2250,12 +2396,87 @@
     reveal();
   }
 
-  const mayReplace = () => !st.dirty || confirm(`Discard the unsaved changes to ${fileName()}?`);
+  // ------------------------------------------------------------ tabs: several diagrams
+  // The diagram in view lives in `st`; the others wait in `tabs` as saved states
+  // (`tabs[cur]` is the place of the one in view).
+  const tabs = [{ s: null }];
+  let cur = 0;
+  let followGen = 0;
+  const TAB_KEYS = [...new Set(["model", "path", "dirty", "stack", "chart", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted"])];
+  /** An untouched new diagram, which the next one opened replaces. */
+  const pristine = () => !st.dirty && !st.path && !st.undo?.length;
+  function captureTab() {
+    const s = Object.fromEntries(TAB_KEYS.map((k) => [k, st[k] ?? null]));
+    s.resultsShown = !st.root.querySelector(".me-results").classList.contains("hidden");
+    st.job = st.tune = null; // their loops end here; the tab picks them up again when shown
+    return s;
+  }
+  function loadTab(s) {
+    for (const k of TAB_KEYS) st[k] = s[k] ?? null;
+    st.stack ??= [];
+    st.undo ??= [];
+    st.redo ??= [];
+    st.view ??= { x: 40, y: 30, s: 1 };
+    st.codeTab ??= 0;
+    st.resultTab ??= "plots";
+    st.root.querySelector(".me-results").classList.toggle("hidden", !s.resultsShown);
+    render();
+    if (s.resultsShown) renderResults();
+    if (st.tune) followBoard(st.tune);
+    if (st.job) follow(st.job);
+    else simulateButton();
+    if (st.unfitted && isOpen()) { st.unfitted = false; requestAnimationFrame(fit); }
+  }
+  /** Keep the diagram in view in its tab and make room for another one. */
+  function pushTab() {
+    if (!st.model) return;
+    tabs[cur].s = captureTab();
+    tabs.push({ s: null });
+    cur = tabs.length - 1;
+  }
+  function switchTab(i) {
+    if (i === cur || !tabs[i]?.s) return;
+    tabs[cur].s = captureTab();
+    cur = i;
+    const s = tabs[i].s;
+    tabs[i].s = null;
+    loadTab(s);
+  }
+  const tabState = (i) => (i === cur ? st : tabs[i].s);
+  const tabName = (s) => (s.path ? s.path.split(/[\\/]/).pop() : `${s.model?.name || "model"}.nmodel.json`);
+  function renderTabs() {
+    const bar = st.root?.querySelector(".me-tabs");
+    if (!bar) return;
+    bar.innerHTML = "";
+    tabs.forEach((t, i) => {
+      const s = tabState(i);
+      if (!s?.model) return;
+      const b = el("div", { class: `me-tab${i === cur ? " active" : ""}${s.dirty ? " dirty" : ""}`, role: "tab", "aria-selected": String(i === cur), title: s.path || tabName(s) }, bar);
+      b.innerHTML = `${barIcon("diagram")}<span class="nm"></span><button type="button" class="x" title="Close" aria-label="Close">${barIcon("close")}</button>`;
+      b.querySelector(".nm").textContent = tabName(s);
+      b.addEventListener("click", (e) => {
+        switchTab(i);
+        if (e.target.closest(".x")) close();
+      });
+      b.addEventListener("auxclick", (e) => { if (e.button === 1) { switchTab(i); close(); } });
+    });
+    const add = el("button", { type: "button", class: "me-tab-add", title: "New block diagram", "aria-label": "New block diagram" }, bar);
+    add.innerHTML = barIcon("plus");
+    add.addEventListener("click", () => create());
+  }
 
   async function open(path) {
-    if (!mayReplace()) return false;
     try {
       const r = await call("open_model", { path });
+      // open already: show its tab
+      const at = tabs.findIndex((t, i) => tabState(i)?.path === r.path);
+      if (at >= 0) {
+        switchTab(at);
+        reveal();
+        addRecent(r.path);
+        return true;
+      }
+      if (st.model && !pristine()) pushTab();
       show(r.model, r.path);
       addRecent(r.path);
       return true;
@@ -2267,7 +2488,7 @@
   }
 
   function create() {
-    if (!mayReplace()) return false;
+    if (st.model && !pristine()) pushTab();
     blank();
     setDirty(true);
     return true;
@@ -2302,6 +2523,14 @@
   function close() {
     if (st.dirty && !confirm(`Close ${fileName()} without saving?`)) return;
     stopJob();
+    if (tabs.length > 1) {
+      tabs.splice(cur, 1);
+      cur = Math.min(cur, tabs.length - 1);
+      const s = tabs[cur].s;
+      tabs[cur].s = null;
+      loadTab(s);
+      return;
+    }
     drop();
     markDirty(nb.dirty); // the window title is the notebook's again
   }
@@ -2322,6 +2551,8 @@
   }
   /** Let go of the model (closed, or moved to another window). */
   function drop() {
+    tabs.splice(0, tabs.length, { s: null });
+    cur = 0;
     st.model = st.path = st.job = st.live = st.tune = null;
     st.dirty = false;
     if (st.root) hide();
@@ -2334,8 +2565,10 @@
   function stateNow() {
     const s = Object.fromEntries(MOVED.map((k) => [k, st[k] ?? null]));
     // the plots are drawn already: of the signals only the number of points is shown
-    s.result = st.result && { figures: st.result.figures, stats: st.result.stats, solver: st.result.solver, events: { length: st.result.events.length }, t: { length: st.result.t.length } };
+    s.result = light(st.result);
     s.resultsShown = !st.root.querySelector(".me-results").classList.contains("hidden");
+    // the other diagrams go along, each with what it showed
+    s.others = tabs.map((t, i) => (i === cur || !t.s ? null : { ...t.s, result: light(t.s.result) })).filter(Boolean);
     st.job = st.tune = null; // the other window follows the simulation and the board now
     return s;
   }
@@ -2352,9 +2585,17 @@
     if (st.movingTune) followBoard((st.tune = st.movingTune));
     st.moving = st.movingTune = null;
   }
+  /** A result without its signals: the plots are drawn already, and of the signals only the number of points is shown. */
+  function light(r) {
+    return r && { figures: r.figures, stats: r.stats, solver: r.solver, values: r.values, events: { length: r.events?.length ?? 0 }, t: { length: r.t?.length ?? 0 } };
+  }
   function importState(s) {
     if (!st.root) build();
+    // diagrams open here already stay, in their tabs
+    if (st.model) pushTab();
+    for (const o of s.others || []) tabs.push({ s: { ...o, unfitted: true } });
     for (const k of MOVED) st[k] = s[k];
+    st.values = s.result?.values || null;
     st.job = null;
     st.result = s.result;
     st.sel = null;
@@ -2371,8 +2612,11 @@
     open, create, blank, save, close, isOpen, hasModel, reveal, hide, drop,
     exportState, stateNow, importState, resume,
     /** The diagram alone, without undo steps and results: what a lost window leaves behind. */
-    copy: () => ({ model: st.model, path: st.path, dirty: st.dirty, stack: [], undo: [], redo: [], codeTab: 0, resultTab: "plots", resultsShown: false }),
-    info: () => (st.model ? { name: fileName(), dirty: st.dirty } : null),
+    copy: () => ({
+      model: st.model, path: st.path, dirty: st.dirty, stack: [], undo: [], redo: [], codeTab: 0, resultTab: "plots", resultsShown: false,
+      others: tabs.map((t, i) => (i === cur || !t.s ? null : { model: t.s.model, path: t.s.path, dirty: t.s.dirty, stack: [], undo: [], redo: [] })).filter(Boolean),
+    }),
+    info: () => (st.model ? { name: fileName(), dirty: st.dirty || tabs.some((t, i) => i !== cur && t.s?.dirty), tabs: tabs.length } : null),
     isModelPath: (p) => /\.nmodel\.json$/i.test(p || ""),
   };
 })();

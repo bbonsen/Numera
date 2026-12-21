@@ -262,3 +262,33 @@ fn generated_c_matches_simulation_user_blocks() {
         check_sil(&m, &format!("user_{solver}"));
     }
 }
+
+#[test]
+fn multiport_switch_picks_the_nearest_input_and_display_blocks_only_record() {
+    let src = r##"{"name":"mps","dt":0.01,"t_end":4.0,"solver":"rk4","blocks":[
+        {"id":"sel","type":"ramp","slope":1,"start":0},
+        {"id":"a","type":"constant","value":10},
+        {"id":"b","type":"constant","value":20},
+        {"id":"c","type":"constant","value":30},
+        {"id":"m","type":"multiport_switch","inputs":3},
+        {"id":"d","type":"display","digits":3},
+        {"id":"l","type":"led","style":"levels","colors":["#000","#f00","#ff0","#0f0"]},
+        {"id":"y","type":"outport"}],
+      "connections":[["sel","m:1"],["a","m:2"],["b","m:3"],["c","m:4"],["m","y"],["m","d"],["sel","l"]]}"##;
+    let m = parse_model(src).unwrap();
+    assert_eq!(m.blocks[4].kind.n_inputs(), 4);
+    let r = simulate(&m).unwrap();
+    let at = |t: f64| r.t.iter().position(|x| (x - t).abs() < 1e-9).unwrap();
+    let y = &r.signals["y"];
+    // below 1.5 the first input (held at 1 below 1), then the second, the third from 2.5 on
+    assert_eq!((y[at(0.2)], y[at(1.2)], y[at(2.0)], y[at(3.9)]), (10.0, 10.0, 20.0, 30.0));
+    // display and LED record their input but get no plot of their own
+    assert_eq!(r.signals["d"].last(), y.last());
+    assert!(r.signals.contains_key("l"));
+    let c = Compiled::new(&m).unwrap();
+    let figs = scope_figures(&c, &r, None, 0);
+    assert_eq!(figs.len(), 1, "only the outports figure");
+    assert_eq!(parse_model(&serde_json::to_string(&m).unwrap()).unwrap(), m);
+    // the generated C ignores the display blocks and switches the same way
+    check_sil(&m, "mps");
+}

@@ -392,7 +392,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let _ = writeln!(s, "    {text}  {comment}");
         };
         match &b.kind {
-            BlockKind::Scope | BlockKind::Outport => continue,
+            BlockKind::Scope | BlockKind::Display { .. } | BlockKind::Led { .. } | BlockKind::Outport => continue,
             BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
             BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } => {
                 let ax = &c.axes[&i][0];
@@ -528,6 +528,14 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 }
                 BlockKind::Quantizer { interval } => format!("{q} * round({} / {q})", u(0, k), q = par.one("interval", *interval)),
                 BlockKind::Switch { threshold } => format!("({} >= {} ? {} : {})", u(1, k), par.one("threshold", *threshold), u(0, k), u(2, k)),
+                // the nearest whole number of input 1, held to 1 … inputs, picks the data input
+                BlockKind::MultiportSwitch { inputs } => {
+                    let mut e = u(*inputs, k);
+                    for p in (1..*inputs).rev() {
+                        e = format!("({} < {}.5 ? {} : {e})", u(0, k), p, u(p, k));
+                    }
+                    e
+                }
                 BlockKind::Relay { on_point, off_point, on_value, off_value } => {
                     let _ = writeln!(
                         s,

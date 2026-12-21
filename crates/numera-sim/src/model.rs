@@ -15,6 +15,15 @@ fn default_dt() -> f64 {
 fn default_solver() -> Solver {
     Solver::Rk4
 }
+/// How a [`BlockKind::Led`] shows its input.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LedStyle {
+    #[default]
+    Onoff,
+    Levels,
+}
+
 fn two() -> usize {
     2
 }
@@ -401,13 +410,16 @@ pub struct Block {
     /// `"top"` puts a round block's second input on its top instead of its bottom (editor only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_in: Option<String>,
+    /// Quarter turns of the ports in the editor, in degrees: 90, 180 or 270 (editor only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<i32>,
     #[serde(flatten)]
     pub kind: BlockKind,
 }
 
 impl Block {
     pub fn new(id: &str, kind: BlockKind) -> Block {
-        Block { id: id.to_string(), pos: None, size: None, shape: None, second_in: None, kind }
+        Block { id: id.to_string(), pos: None, size: None, shape: None, second_in: None, rotation: None, kind }
     }
 }
 
@@ -546,6 +558,9 @@ pub enum BlockKind {
     Saturation { lower: f64, upper: f64 },
     /// Output input 1 if input 2 >= threshold, else input 3.
     Switch { #[serde(default)] threshold: f64 },
+    /// Input 1 picks one of the `inputs` data inputs that follow it: the nearest whole
+    /// number, held to 1 … `inputs`.
+    MultiportSwitch { #[serde(default = "two")] inputs: usize },
     /// Hysteresis: switches on when the input reaches `on_point`, off when it falls to `off_point`.
     Relay {
         #[serde(default)]
@@ -891,6 +906,22 @@ pub enum BlockKind {
     },
     // sinks
     Scope,
+    /// Shows the input's value in the editor (simulation only, not in generated code).
+    Display {
+        /// Significant digits shown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digits: Option<u32>,
+    },
+    /// A lamp in the editor (simulation only): on at or above `threshold` (`style` "onoff",
+    /// `colors` = [off, on]), or one colour per whole value (`style` "levels").
+    Led {
+        #[serde(default)]
+        style: LedStyle,
+        #[serde(default = "half")]
+        threshold: f64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        colors: Vec<String>,
+    },
     /// External output. In firmware it is `model_Y.<id>`.
     Outport,
 }
@@ -922,6 +953,7 @@ impl BlockKind {
             BlockKind::Sign => "sign",
             BlockKind::Saturation { .. } => "saturation",
             BlockKind::Switch { .. } => "switch",
+            BlockKind::MultiportSwitch { .. } => "multiport_switch",
             BlockKind::Relay { .. } => "relay",
             BlockKind::Integrator { .. } => "integrator",
             BlockKind::TransferFn { .. } => "transfer_fn",
@@ -950,6 +982,8 @@ impl BlockKind {
             BlockKind::SpiRead { .. } => "spi_read",
             BlockKind::SpiWrite { .. } => "spi_write",
             BlockKind::Scope => "scope",
+            BlockKind::Display { .. } => "display",
+            BlockKind::Led { .. } => "led",
             BlockKind::Outport => "outport",
         }
     }
@@ -981,6 +1015,7 @@ impl BlockKind {
             BlockKind::Sum { signs } => signs.chars().filter(|c| matches!(c, '+' | '-')).count(),
             BlockKind::Product => 2,
             BlockKind::Switch { .. } => 3,
+            BlockKind::MultiportSwitch { inputs } => inputs + 1,
             BlockKind::Integrator { reset: Some(_), .. } => 3,
             BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Inport { .. })).count(),
             _ => 1,
@@ -990,7 +1025,7 @@ impl BlockKind {
     /// Number of output ports.
     pub fn n_outputs(&self) -> usize {
         match self {
-            BlockKind::Scope | BlockKind::Outport | BlockKind::DigitalOut { .. } | BlockKind::PwmOut { .. } | BlockKind::CanTransmit { .. } | BlockKind::SerialTransmit { .. } | BlockKind::I2cWrite { .. } | BlockKind::SpiWrite { .. } => 0,
+            BlockKind::Scope | BlockKind::Display { .. } | BlockKind::Led { .. } | BlockKind::Outport | BlockKind::DigitalOut { .. } | BlockKind::PwmOut { .. } | BlockKind::CanTransmit { .. } | BlockKind::SerialTransmit { .. } | BlockKind::I2cWrite { .. } | BlockKind::SpiWrite { .. } => 0,
             BlockKind::CanReceive { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
             BlockKind::SerialReceive { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
             BlockKind::I2cRead { signals, status, .. } | BlockKind::SpiRead { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
@@ -1177,7 +1212,7 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
                 }
                 k => k,
             };
-            blocks.push(Block { id, pos: None, size: None, shape: None, second_in: None, kind });
+            blocks.push(Block { id, pos: None, size: None, shape: None, second_in: None, rotation: None, kind });
         }
         for (s, d) in inner.connections {
             connections.push((pre(&s), pre(&d)));
