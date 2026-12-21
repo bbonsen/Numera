@@ -1,7 +1,7 @@
 //! The computer's side of live tuning: a thread that talks to the board
 //! ([`numera_sim::firmware::tuning`] describes the protocol).
 
-use crate::serial::Port;
+use crate::serial::Channel;
 use numera_sim::firmware::tuning::{frame, unframe, TuningInfo, MAX_WATCHED};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,7 +91,7 @@ pub struct Session {
 
 impl Session {
     pub fn open(info: TuningInfo, port: &str) -> Result<Session, String> {
-        let port = Port::open(port, info.baud)?;
+        let port = Channel::open(port, info.baud)?;
         let watched = info.first_choice();
         let state = State {
             status: Status::Connecting,
@@ -175,17 +175,17 @@ impl Drop for Session {
 }
 
 /// Steps and seconds between two messages with `n` signals: as often as 60% of the serial
-/// port's speed allows, and at most 500 times per second.
+/// port's speed allows (UDP: no limit), and at most 500 times per second.
 fn period(info: &TuningInfo, n: usize) -> (u32, f64) {
     let bits = 10.0 * (16 + 8 * n) as f64;
-    let seconds = (bits / (0.6 * info.baud as f64)).max(0.002);
+    let seconds = if info.baud == 0 { 0.002 } else { (bits / (0.6 * info.baud as f64)).max(0.002) };
     let steps = (seconds / info.dt - 1e-6).ceil().max(1.0);
     (steps as u32, steps * info.dt)
 }
 
 struct Link<'a> {
     shared: &'a Shared,
-    port: Port,
+    port: Channel,
     started: Instant,
     /// The last intact line from the board.
     heard: Option<Instant>,
@@ -217,7 +217,7 @@ fn number(text: &str, from: usize, digits: usize) -> Option<u64> {
 }
 
 impl<'a> Link<'a> {
-    fn new(shared: &'a Shared, port: Port) -> Link<'a> {
+    fn new(shared: &'a Shared, port: Channel) -> Link<'a> {
         let now = Instant::now();
         Link {
             shared,
@@ -383,6 +383,9 @@ impl<'a> Link<'a> {
         }
         if !self.connected {
             if self.heard.is_none() && now - self.started > SILENCE {
+                if self.shared.info.baud == 0 {
+                    return Err("No answer from the program. Is it running, made by Generate C with live tuning on, and listening on this UDP port (--tuning)?".into());
+                }
                 return Err(format!(
                     "No answer from the board. Is this its port, is it running a program generated with live tuning on, and at {} bit/s?",
                     self.shared.info.baud

@@ -6,6 +6,7 @@
 //! [`generate_project`] then adds the start-up code, the drivers and the main loop that connect
 //! the ports to the pins.
 
+pub mod desktop;
 mod rpi;
 mod stm32;
 pub mod tuning;
@@ -48,13 +49,14 @@ pub fn boards() -> Vec<BoardInfo> {
         spi_pins: b.spi_pins,
         single: true,
     });
-    stm.chain([rpi::info()]).collect()
+    stm.chain([rpi::info(), desktop::info()]).collect()
 }
 
 /// The checked settings of a project, by kind of board.
 enum Plan<'a> {
     Stm32(stm32::Plan<'a>),
     Rpi(rpi::Plan<'a>),
+    Desktop(desktop::Plan<'a>),
 }
 
 fn plan<'a>(model: &'a Model, ios: &'a [Io]) -> Result<Plan<'a>, String> {
@@ -63,6 +65,8 @@ fn plan<'a>(model: &'a Model, ios: &'a [Io]) -> Result<Plan<'a>, String> {
         Ok(Plan::Stm32(stm32::Plan::new(model, b, ios)?))
     } else if id == rpi::ID {
         Ok(Plan::Rpi(rpi::Plan::new(model, ios)?))
+    } else if id == desktop::ID {
+        Ok(Plan::Desktop(desktop::Plan::new(model, ios)?))
     } else {
         Err(format!("unknown board `{id}`; supported: {}", boards().iter().map(|b| b.id).collect::<Vec<_>>().join(", ")))
     }
@@ -491,12 +495,18 @@ pub fn generate_project(model: &Model) -> Result<GeneratedCode, String> {
         files.push((if f == "main.c" { "host_test/main.c".to_string() } else { format!("src/{f}") }, body));
     }
     if m.target.as_ref().is_some_and(|t| t.tuning) {
+        let mut c = tuning::tuning_c(&compiled.model, &name, version);
+        if matches!(plan, Plan::Desktop(_)) {
+            // the same protocol over UDP
+            c = c.replace("#include \"serial.h\"", "#include \"link.h\"").replace("serial_read()", "link_read()").replace("serial_write(", "link_write(");
+        }
         files.push(("src/tuning.h".into(), tuning::TUNING_H.into()));
-        files.push(("src/tuning.c".into(), tuning::tuning_c(&compiled.model, &name, version)));
+        files.push(("src/tuning.c".into(), c));
     }
     match &plan {
         Plan::Stm32(p) => stm32::project(&m, &name, p, &mut files),
         Plan::Rpi(p) => rpi::project(&m, &name, p, &mut files),
+        Plan::Desktop(p) => desktop::project(&m, &name, p, &mut files)?,
     }
     Ok(GeneratedCode { files, keep: vec!["src/user.c".into()] })
 }

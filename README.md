@@ -33,9 +33,9 @@ and an MCP server for AI agents.**
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures; `{{x}}` in the text shows a variable's value as typeset math (symbolic results, numbers, matrices) as computed above it, refreshed on every run and kept in exports |
 | Export | Notebooks to **PDF** (typeset with Typst, built in: no TeX needed) and **ODT** for LibreOffice/Word with editable formulas, from `numera notebook export` or the app's **Export…** button, which asks for the format and whether to include the code |
 | Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, multiport switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, transport delay, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, display, LED, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (substates, parallel states, history junctions, transitions with events, guards, `after`/`every`, entry/during/exit actions, local and output events between states and charts, exactly located triggers); parameters may be workspace expressions; linearization (`findop`/`trim` operating points, `linearize` to an `ss` between linearization points, exact delays; `frestimate` by simulation) |
-| Block editor | Graphical editor for `.nsim` in the app: searchable block library with icons, your own block libraries (each a palette section; save a selection as a library block and edit it), drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor (nested and parallel states, the active states animated after a run), undo, pan/zoom, Simulate (plots that update while it runs, with Stop) and Generate C; several diagrams in tabs; blocks turn in quarter turns (R); select several blocks (Shift click or drag) and copy, cut and paste them with their wires; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
+| Block editor | Graphical editor for `.nsim` in the app: searchable block library with icons, your own block libraries (each a palette section; save a selection as a library block and edit it), drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor (nested and parallel states, the active states animated after a run), undo, pan/zoom, Simulate (plots that update while it runs, with Stop), **Real time** (runs paced to the clock with a speed factor, live scopes, parameter changes taken while running, overruns counted) and Generate C; several diagrams in tabs; blocks turn in quarter turns (R); select several blocks (Shift click or drag) and copy, cut and paste them with their wires; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
-| Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial, I²C, SPI and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs |
+| Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial, I²C, SPI and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs. A **desktop target** for macOS, Linux and Windows: a native program with a real-time loop (high-resolution timers, overrun counting, inports and outports over UDP, serial ports, CAN through SocketCAN or UDP, CSV logs, live tuning over UDP) and a shared library with a `step()` function, for test benches and rapid prototyping |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
 | Desktop app | Tauri app with notebook, console, variables, file browser, settings and a help window with guides and a function reference; same UI in the browser via `numera web` |
 
@@ -215,7 +215,7 @@ cmake -S drive -B drive/build && cmake --build drive/build --target flash
     "signals": [ { "name": "speed", "start": 0, "length": 16, "scale": 0.1 } ] } ]
 ```
 
-Boards: `nucleo_f446re`, `stm32f4discovery` and `raspberry_pi_4`. Blocks: `digital_in`, `digital_out`, `analog_in`,
+Boards: `nucleo_f446re`, `stm32f4discovery`, `raspberry_pi_4` and `desktop`. Blocks: `digital_in`, `digital_out`, `analog_in`,
 `pwm_out`, `encoder`, `serial_receive`, `serial_transmit`, `can_receive`, `can_transmit`, `i2c_read`, `i2c_write`,
 `spi_read`, `spi_write`. In simulation a hardware input gives its `value`, or with
 `sim_input` the signal wired to it, such as a model of the motor; that part of the diagram is left
@@ -260,7 +260,35 @@ cannot yet. Live tuning needs the serial port for itself, so it does not go toge
 blocks, and it does not work on Windows yet. It has been tested with the generated program running on
 a computer, not on a real board.
 
-From the language: `[t, y, names] = simulate("motor_speed.nsim")`.
+**On a desktop computer** (`"board": "desktop"`) the project is a native program for macOS, Linux or
+Windows that runs the model in a real-time loop on the system's high-resolution clock, for test benches,
+rapid prototyping and soft-real-time control. It builds with CMake, or with `make` on macOS and Linux:
+
+```bash
+numera codegen bench.nsim -o bench
+make -C bench && ./bench/bench --duration 10 --log run.csv --in 17726 --out 127.0.0.1:17727
+```
+
+It counts *overruns* (steps that end after their period) and prints them with the latest step when it
+stops; `--speed 2` runs twice as fast, `--fast` does not wait at all. The model's inports and outports
+travel over UDP (8-byte numbers, or text such as `1.5,20` for the inputs), serial blocks use a serial
+port of the computer, and CAN blocks use SocketCAN on Linux or CAN frames in UDP datagrams anywhere.
+Live tuning works as with the boards, over UDP: connect to `udp://127.0.0.1:17725` in the editor, or
+`numera tune bench.nsim --port udp://127.0.0.1:17725`. The same project also builds a shared library
+(`libbench_lib.dylib`, `.so` or `.dll`) whose `bench_lib_step(inputs, outputs)` takes one step, for
+C, C++, Python's `ctypes` or another simulator; it does not wait, so the caller keeps the time. A
+desktop computer has no pins, I²C or SPI. The program and library are built and checked against the
+simulation on macOS in the tests; the Linux and Windows parts of the code have not been compiled yet.
+
+**Real time in the simulator.** Press **Real time** next to Simulate to pace a fixed-step model to the
+clock (×0.1 to ×10, to `t_end` or until Stop). The scopes scroll like an oscilloscope, every change of a
+number in the diagram is taken between two steps while it runs (a change of structure waits for the next
+run), and the results bar shows overruns and the load of a step. The computer's other work can make a
+step late now and then; the run then goes on from the present instead of hurrying to catch up.
+
+From the language: `[t, y, names] = simulate("motor_speed.nsim")`, and in real time
+`[t, y, names, info] = simulate("motor_speed.nsim", "RealTime", 1, "Duration", 5)`, where `info` holds the
+steps, overruns, latest step and load.
 
 More examples: `digital_control.nsim` (a sampled PI controller in a subsystem, with
 code generation), `bouncing_ball.nsim` (adaptive solver, an integrator reset by a

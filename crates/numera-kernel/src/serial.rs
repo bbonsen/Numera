@@ -1,6 +1,85 @@
-//! Serial ports of this computer: 8 data bits, no parity, 1 stop bit.
+//! Serial ports of this computer: 8 data bits, no parity, 1 stop bit. Live tuning also reaches
+//! programs on desktop computers over UDP ([`Channel`]).
 
 use std::time::Duration;
+
+/// Where live tuning talks to a program: a serial port, or `udp://HOST:PORT`.
+pub enum Channel {
+    Serial(Port),
+    Udp(UdpPort),
+}
+
+impl Channel {
+    pub fn open(name: &str, baud: u32) -> Result<Channel, String> {
+        match name.strip_prefix("udp://") {
+            Some(address) => Ok(Channel::Udp(UdpPort::open(address)?)),
+            None => Ok(Channel::Serial(Port::open(name, baud)?)),
+        }
+    }
+
+    /// What arrived; waits at most `wait` for it, and gives 0 if there is nothing.
+    pub fn read(&mut self, buffer: &mut [u8], wait: Duration) -> Result<usize, String> {
+        match self {
+            Channel::Serial(p) => p.read(buffer, wait),
+            Channel::Udp(p) => p.read(buffer, wait),
+        }
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Channel::Serial(p) => p.write(data),
+            Channel::Udp(p) => p.write(data),
+        }
+    }
+}
+
+/// A program that answers on a UDP port, such as one generated for a desktop computer.
+pub struct UdpPort {
+    socket: std::net::UdpSocket,
+    name: String,
+}
+
+impl UdpPort {
+    pub fn open(address: &str) -> Result<UdpPort, String> {
+        use std::net::ToSocketAddrs;
+        let name = format!("udp://{address}");
+        let to = address
+            .to_socket_addrs()
+            .map_err(|e| format!("{name}: {e} (write udp://HOST:PORT, such as udp://127.0.0.1:17725)"))?
+            .next()
+            .ok_or_else(|| format!("{name}: no such host"))?;
+        let here = match (to.is_ipv4(), to.ip().is_loopback()) {
+            (true, true) => "127.0.0.1:0",
+            (true, false) => "0.0.0.0:0",
+            (false, true) => "[::1]:0",
+            (false, false) => "[::]:0",
+        };
+        let socket = std::net::UdpSocket::bind(here).map_err(|e| format!("{name}: {e}"))?;
+        // only its datagrams arrive here
+        socket.connect(to).map_err(|e| format!("{name}: {e}"))?;
+        Ok(UdpPort { socket, name })
+    }
+
+    pub fn read(&mut self, buffer: &mut [u8], wait: Duration) -> Result<usize, String> {
+        use std::io::ErrorKind;
+        self.socket.set_read_timeout(Some(wait.max(Duration::from_millis(1)))).map_err(|e| format!("{}: {e}", self.name))?;
+        match self.socket.recv(buffer) {
+            Ok(n) => Ok(n),
+            // nothing yet, or nobody listens there (yet)
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset) => Ok(0),
+            Err(e) => Err(format!("{}: {e}", self.name)),
+        }
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<(), String> {
+        use std::io::ErrorKind;
+        match self.socket.send(data) {
+            Ok(_) => Ok(()),
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset | ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(()),
+            Err(e) => Err(format!("{}: {e}", self.name)),
+        }
+    }
+}
 
 /// The ports that a board can be on, the likeliest first.
 pub fn ports() -> Vec<String> {
@@ -25,7 +104,7 @@ pub struct Port;
 #[cfg(not(unix))]
 impl Port {
     pub fn open(_name: &str, _baud: u32) -> Result<Port, String> {
-        Err("live tuning is not available on Windows yet".into())
+        Err("live tuning over a serial port is not available on Windows yet; programs for a desktop computer answer on udp://127.0.0.1:17725".into())
     }
     pub fn read(&mut self, _buffer: &mut [u8], _wait: Duration) -> Result<usize, String> {
         Err("no serial port".into())

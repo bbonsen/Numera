@@ -1,7 +1,8 @@
 //! Live tuning: the computer changes parameters and watches signals over the serial port
 //! while the program runs.
 //!
-//! Both sides send lines `$<text>*<CRC-16>\n`; everything else on the port is ignored. Numbers
+//! Boards use their serial port; a program on a desktop computer ([`super::desktop`]) uses UDP,
+//! one line per datagram. Both sides send lines `$<text>*<CRC-16>\n`; everything else on the port is ignored. Numbers
 //! are hexadecimal with a fixed number of digits, and values are the bits of a floating-point
 //! number, so they arrive exactly and cost the board little time.
 //!
@@ -37,6 +38,7 @@ pub const MAX_WATCHED: usize = 16;
 pub struct TuningInfo {
     pub version: u32,
     pub dt: f64,
+    /// Speed of the serial port; 0 for a program on a desktop computer, which talks over UDP.
     pub baud: u32,
     /// The board calculates with 32-bit numbers.
     pub single: bool,
@@ -135,7 +137,8 @@ impl TuningInfo {
         if !outputs.is_empty() {
             views.push(("outputs".into(), outputs));
         }
-        Ok(TuningInfo { version, dt: model.dt, baud: target.serial_baud, single: target.precision == Precision::Single, parameters, signals, views })
+        let baud = if target.board == super::desktop::ID { 0 } else { target.serial_baud };
+        Ok(TuningInfo { version, dt: model.dt, baud, single: target.precision == Precision::Single, parameters, signals, views })
     }
 
     /// The signals to show at first: those on scopes, then the outputs.

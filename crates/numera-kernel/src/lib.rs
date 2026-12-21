@@ -40,6 +40,10 @@ struct SimJob {
     model: numera_sim::Model,
     state: Mutex<SimJobState>,
     stop: AtomicBool,
+    /// Paced to the clock ([`numera_sim::realtime`]).
+    realtime: Option<numera_sim::RealTime>,
+    /// A changed model for a real-time run, to take between two steps.
+    update: Mutex<Option<numera_sim::Model>>,
 }
 
 #[derive(Default)]
@@ -48,6 +52,53 @@ struct SimJobState {
     snapshot: Option<numera_sim::SimResult>,
     /// The final result or error.
     done: Option<Result<numera_sim::SimResult, String>>,
+    /// How a real-time run keeps up with the clock.
+    rt: Option<numera_sim::RtStats>,
+}
+
+/// The `realtime` argument of `simulate_model_start`: a speed, `true`, or
+/// `{ speed, until_stopped }`.
+fn realtime_arg(args: &Json) -> Result<Option<numera_sim::RealTime>, String> {
+    let mut rt = numera_sim::RealTime { keep: 60.0, ..Default::default() };
+    match args.get("realtime") {
+        None | Some(Json::Null) | Some(Json::Bool(false)) => return Ok(None),
+        Some(Json::Bool(true)) => {}
+        Some(Json::Number(n)) => rt.speed = n.as_f64().unwrap_or(1.0),
+        Some(Json::Object(o)) => {
+            rt.speed = o.get("speed").and_then(Json::as_f64).unwrap_or(1.0);
+            if o.get("until_stopped").and_then(Json::as_bool).unwrap_or(false) {
+                rt.duration = Some(f64::INFINITY);
+            }
+        }
+        Some(_) => return Err("`realtime` must be a speed, true, or { speed, until_stopped }".into()),
+    }
+    if !(rt.speed > 0.0 && rt.speed <= 1000.0) {
+        return Err("the speed of a real-time run must be above 0 and at most 1000".into());
+    }
+    Ok(Some(rt))
+}
+
+/// Ask the system to run this thread on time, for a real-time run.
+fn urgent_thread() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: changes the scheduling class of the calling thread only.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+fn rt_json(s: &numera_sim::RtStats, speed: f64) -> Json {
+    json!({
+        "speed": speed,
+        "steps": s.steps,
+        "overruns": s.overruns,
+        "max_late": s.max_late,
+        "load": s.load,
+        "max_load": s.max_load,
+        "wall": s.wall,
+        "updates": s.updates,
+        "note": s.note,
+    })
 }
 
 /// How many figures stay interactive.
@@ -900,13 +951,47 @@ impl Kernel {
             "simulate_model_start" => {
                 let model = model_arg(args, &mut self.interp)?;
                 numera_sim::Compiled::new(&model)?; // report model errors right away
+                let realtime = realtime_arg(args)?;
+                if realtime.is_some() && !model.solver.is_fixed_step() {
+                    return Err("real-time runs need a fixed-step solver (euler or rk4): change the solver in the model's properties".into());
+                }
                 self.next_job += 1;
                 let id = self.next_job;
-                let job = Arc::new(SimJob { model, state: Mutex::default(), stop: AtomicBool::new(false) });
+                let job = Arc::new(SimJob { model, state: Mutex::default(), stop: AtomicBool::new(false), realtime, update: Mutex::default() });
                 self.sim_jobs.insert(id, job.clone());
                 std::thread::Builder::new()
                     .name("numera-sim".into())
                     .spawn(move || {
+                        if let Some(opts) = &job.realtime {
+                            urgent_thread();
+                            let mut last: Option<std::time::Instant> = None;
+                            let mut control = |r: &numera_sim::SimResult, s: &numera_sim::RtStats| {
+                                if last.is_none_or(|l| l.elapsed() >= std::time::Duration::from_millis(100)) {
+                                    last = Some(std::time::Instant::now());
+                                    if let Ok(mut st) = job.state.lock() {
+                                        st.snapshot = Some(r.clone());
+                                        st.rt = Some(s.clone());
+                                    }
+                                }
+                                if job.stop.load(Ordering::Relaxed) {
+                                    return numera_sim::realtime::Control::Stop;
+                                }
+                                match job.update.try_lock().ok().and_then(|mut u| u.take()) {
+                                    Some(m) => numera_sim::realtime::Control::Update(Box::new(m)),
+                                    None => numera_sim::realtime::Control::Go,
+                                }
+                            };
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| numera_sim::simulate_realtime(&job.model, opts, &mut control)))
+                                .unwrap_or_else(|_| Err("internal error in the simulator (please report this)".into()));
+                            if let Ok(mut st) = job.state.lock() {
+                                st.done = Some(r.map(|(r, s)| {
+                                    st.rt = Some(s);
+                                    r
+                                }));
+                                st.snapshot = None;
+                            }
+                            return;
+                        }
                         let mut last = std::time::Instant::now();
                         let mut observe = |r: &numera_sim::SimResult| {
                             if last.elapsed() >= std::time::Duration::from_millis(100) {
@@ -931,10 +1016,12 @@ impl Kernel {
                 let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;
                 let job = self.sim_jobs.get(&id).cloned().ok_or("no such simulation")?;
                 let c = numera_sim::Compiled::new(&job.model)?;
-                let (snapshot, done) = {
+                let (snapshot, done, rt) = {
                     let mut st = job.state.lock().map_err(|e| e.to_string())?;
-                    (st.snapshot.clone(), st.done.take())
+                    (st.snapshot.clone(), st.done.take(), st.rt.clone())
                 };
+                let speed = job.realtime.as_ref().map(|o| o.speed);
+                let rt = rt.zip(speed).map(|(s, speed)| rt_json(&s, speed));
                 if let Some(r) = done {
                     self.sim_jobs.remove(&id);
                     let r = r?;
@@ -942,13 +1029,32 @@ impl Kernel {
                     let mut out = result_json(&c, &r);
                     out["saved"] = json!(saved);
                     out["done"] = json!(true);
+                    out["realtime"] = json!(rt);
                     return Ok(out);
                 }
-                let t_end = job.model.t_end;
-                let Some(r) = snapshot else { return Ok(json!({ "done": false, "time": 0.0, "t_end": t_end, "figures": [] })) };
-                let figures: Vec<String> =
-                    numera_sim::scope_figures(&c, &r, Some((0.0, t_end)), LIVE_POINTS).iter().map(|f| f.to_svg()).collect();
-                Ok(json!({ "done": false, "time": r.t.last().copied().unwrap_or(0.0), "t_end": t_end, "points": r.t.len(), "figures": figures, "values": sink_values(&c, &r), "charts": charts_json(&r) }))
+                // a real-time run until stopped has no end
+                let t_end = match &job.realtime {
+                    Some(o) => o.duration.unwrap_or(job.model.t_end),
+                    None => job.model.t_end,
+                };
+                let Some(r) = snapshot else { return Ok(json!({ "done": false, "time": 0.0, "t_end": t_end, "figures": [], "realtime": rt })) };
+                let time = r.t.last().copied().unwrap_or(0.0);
+                // real time: the last seconds, as on an oscilloscope
+                let window = args.get("window").and_then(Json::as_f64).filter(|w| *w > 0.0).unwrap_or(10.0);
+                let xlim = if speed.is_some() && t_end > window { ((time - window).max(0.0), time.max(window)) } else { (0.0, t_end) };
+                let figures: Vec<String> = numera_sim::scope_figures(&c, &r, Some(xlim), LIVE_POINTS).iter().map(|f| f.to_svg()).collect();
+                Ok(json!({ "done": false, "time": time, "t_end": if t_end.is_finite() { json!(t_end) } else { Json::Null }, "points": r.t.len(), "figures": figures, "values": sink_values(&c, &r), "charts": charts_json(&r), "realtime": rt }))
+            }
+            // a real-time run takes the parameters of the edited model between two steps
+            "simulate_model_update" => {
+                let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;
+                let job = self.sim_jobs.get(&id).cloned().ok_or("no such simulation")?;
+                if job.realtime.is_none() {
+                    return Err("only real-time runs take changes while running".into());
+                }
+                let model = model_arg(args, &mut self.interp)?;
+                *job.update.lock().map_err(|e| e.to_string())? = Some(model);
+                Ok(json!({}))
             }
             "simulate_model_stop" => {
                 let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;

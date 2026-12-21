@@ -1937,7 +1937,7 @@ pub fn simulate_final(c: &Compiled) -> Result<(SimResult, Vec<f64>, RunState), S
     run_full(c, None)
 }
 
-type Final = (SimResult, Vec<f64>, RunState);
+pub(crate) type Final = (SimResult, Vec<f64>, RunState);
 
 fn run_full<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Result<Final, String> {
     match c.model.solver {
@@ -1947,6 +1947,32 @@ fn run_full<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) 
 }
 
 fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Result<Final, String> {
+    match run_fixed_from(c, observer, None)? {
+        Segment::Done(f) => Ok(f),
+        Segment::Paused(_) => Err(STOPPED.into()),
+    }
+}
+
+/// Where a fixed-step run that its observer paused goes on: real-time runs pause to take
+/// changed parameters (a model compiled again with the same layout) between two steps.
+pub(crate) struct Carry {
+    /// The next step.
+    step: usize,
+    x: Vec<f64>,
+    rs: RunState,
+    pub(crate) out: SimResult,
+    zprev: Vec<f64>,
+    gprev: Vec<f64>,
+}
+
+pub(crate) enum Segment {
+    Done(Final),
+    Paused(Carry),
+}
+
+/// A fixed-step run from the start, or from where it paused. When the observer returns
+/// false, the step whose point it saw is completed and the run pauses.
+pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>, carry: Option<Carry>) -> Result<Segment, String> {
     let div = c.step_divisors()?;
     let nx = c.n_states;
     let dt = c.model.dt;
@@ -1962,7 +1988,11 @@ fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult)
     let mut gnow = Vec::new();
     let (mut k1, mut k2, mut k3, mut k4, mut xt) = (vec![0.0; nx], vec![0.0; nx], vec![0.0; nx], vec![0.0; nx], vec![0.0; nx]);
     let steps = c.n_steps();
-    for step in 0..=steps {
+    let mut first = 0;
+    if let Some(k) = carry {
+        (first, x, sim.rs, sim.out, zprev, gprev) = (k.step, k.x, k.rs, k.out, k.zprev, k.gprev);
+    }
+    for step in first..=steps {
         let t = step as f64 * dt;
         for (i, d) in div.iter().enumerate() {
             sim.rs.hit[i] = *d > 0 && (step as u64).is_multiple_of(*d);
@@ -1985,7 +2015,7 @@ fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult)
         }
         c.record_delays(t, &sim.y, &mut sim.rs);
         sim.record(t);
-        if let Some(e) = sim.halted() {
+        if let Some(e) = sim.rs.error.take() {
             return Err(e);
         }
         if step == steps {
@@ -2025,8 +2055,14 @@ fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult)
             }
         }
         c.clamp_states(&mut x);
+        if sim.stopped {
+            return Ok(Segment::Paused(Carry { step: step + 1, x, rs: sim.rs, out: sim.out, zprev, gprev }));
+        }
     }
-    Ok((sim.out, x, sim.rs))
+    if sim.stopped {
+        return Ok(Segment::Paused(Carry { step: steps + 1, x, rs: sim.rs, out: sim.out, zprev, gprev }));
+    }
+    Ok(Segment::Done((sim.out, x, sim.rs)))
 }
 
 fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Result<Final, String> {
