@@ -533,6 +533,7 @@ impl Compiled {
                 | BlockKind::Saturation { .. }
                 | BlockKind::DeadZone { .. }
                 | BlockKind::Switch { .. }
+                | BlockKind::MultiportSwitch { .. }
                 | BlockKind::Relay { .. }
                 | BlockKind::Quantizer { .. }
                 | BlockKind::Relational { .. }
@@ -846,7 +847,7 @@ impl Compiled {
         let w = self.width(i);
         let nin = self.inputs[i].len();
         match &b.kind {
-            BlockKind::Scope | BlockKind::Outport => return,
+            BlockKind::Scope | BlockKind::Display { .. } | BlockKind::Led { .. } | BlockKind::Outport => return,
             BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
             BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } => {
                 let ax = &self.axes[&i][0];
@@ -1045,6 +1046,12 @@ impl Compiled {
                         rs.modes[mi] = (u(1) >= *threshold) as i64;
                     }
                     if rs.modes[mi] == 1 { u(0) } else { u(2) }
+                }
+                BlockKind::MultiportSwitch { inputs } => {
+                    if upd.memoryless {
+                        rs.modes[mi] = u(0).round().clamp(1.0, *inputs as f64) as i64;
+                    }
+                    u(rs.modes[mi].clamp(1, *inputs as i64) as usize)
                 }
                 BlockKind::Relay { on_point, off_point, on_value, off_value } => {
                     if upd.relay {
@@ -1293,7 +1300,7 @@ impl Compiled {
         let sinks: Vec<_> = blocks
             .iter()
             .enumerate()
-            .filter(|(_, b)| matches!(b.kind, BlockKind::Scope | BlockKind::Outport))
+            .filter(|(_, b)| matches!(b.kind, BlockKind::Scope | BlockKind::Display { .. } | BlockKind::Led { .. } | BlockKind::Outport))
             .map(|(i, b)| (b.id.clone(), named(&b.id, self.inputs[i][0])))
             .collect();
         if !sinks.is_empty() {
@@ -1507,7 +1514,7 @@ fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], f
             }
             Some(vec![s.p()])
         }
-        BlockKind::Scope | BlockKind::Outport => Some(vec![]),
+        BlockKind::Scope | BlockKind::Display { .. } | BlockKind::Led { .. } | BlockKind::Outport => Some(vec![]),
         BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
         BlockKind::Mux { .. } => known.map(|k| vec![k.iter().sum()]),
         BlockKind::Demux { outputs } => match &known {

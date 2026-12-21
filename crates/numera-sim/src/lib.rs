@@ -59,8 +59,11 @@ pub fn scope_figures(c: &Compiled, r: &SimResult, xlim: Option<(f64, f64)>, max_
     let mut figs = Vec::new();
     let mut outs: Vec<&str> = Vec::new();
     for (id, names) in &r.groups {
-        let is_outport = c.model.blocks.iter().any(|b| &b.id == id && matches!(b.kind, BlockKind::Outport));
-        if is_outport {
+        let kind = c.model.blocks.iter().find(|b| &b.id == id).map(|b| &b.kind);
+        if matches!(kind, Some(BlockKind::Display { .. } | BlockKind::Led { .. })) {
+            continue; // shown on the block itself
+        }
+        if matches!(kind, Some(BlockKind::Outport)) {
             outs.extend(names.iter().map(String::as_str));
         } else {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -100,10 +103,10 @@ pub fn load_model_with(path_or_json: &str, it: Option<&mut Interpreter>) -> Resu
 
 /// Keys whose text values are names or code, not expressions.
 const TEXT_KEYS: &[&str] = &[
-    "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pin_b", "pull", "cs",
+    "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pin_b", "pull", "cs", "style", "colors",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
-const SKIP_KEYS: &[&str] = &["blocks", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in"];
+const SKIP_KEYS: &[&str] = &["blocks", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation"];
 
 /// Turn a model as written (JSON) into a [`Model`]:
 ///

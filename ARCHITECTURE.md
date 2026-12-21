@@ -973,11 +973,17 @@ used often, one icon style everywhere, and a dark theme as good as the light one
 - ✅ **Block editor:** smaller names in the block library and in blocks; icons as large as the
   block allows; Sum, Gain and Product can be round (`shape: "circle"`), a round block taking
   its second and third inputs on the bottom and top (`second_in: "top"` swaps them); the
-  properties panel folds to a narrow bar and opens again with a click.
+  properties panel folds to a narrow bar and opens again with a click. Gain can also be a
+  triangle (`shape: "triangle"`). Blocks turn in quarter turns (`rotation`: 90, 180, 270;
+  R / Shift R): the ports move, names and icons stay upright. New blocks: multiport switch,
+  Display (the latest value on the block, live during a run) and LED (on/off with a
+  threshold, or a colour per value).
+- ✅ **Several block diagrams** open in tabs above the diagram, like the editor tabs; each
+  keeps its own undo, results and running simulation, and they move to a window together.
 
 Next: plots drawn in dark colours by the renderer instead of the inverted filter, a
 CodeMirror editor (§10.3), cell navigation from the keyboard (Jupyter-style command mode),
-chat answers that edit the diagram, tabs for several block diagrams, the window layout
+chat answers that edit the diagram, the window layout
 (sidebar width, tabs, chat width) per screen.
 
 ---

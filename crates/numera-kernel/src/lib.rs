@@ -328,7 +328,22 @@ fn result_json(c: &numera_sim::Compiled, r: &numera_sim::SimResult) -> Json {
         "events": r.events,
         "stats": { "steps": r.stats.steps, "rejected": r.stats.rejected, "rhs_evals": r.stats.rhs_evals, "jacobians": r.stats.jacobians, "dense_rejected": r.stats.dense_rejected },
         "figures": figures,
+        "values": sink_values(c, r),
     })
+}
+
+/// The latest value of every display and LED block (one number per element), by block id
+/// (`sub__d` inside subsystems): the editor draws them on the blocks.
+fn sink_values(c: &numera_sim::Compiled, r: &numera_sim::SimResult) -> Json {
+    let mut out = serde_json::Map::new();
+    for (id, names) in &r.groups {
+        let shown = c.model.blocks.iter().any(|b| &b.id == id && matches!(b.kind, numera_sim::BlockKind::Display { .. } | numera_sim::BlockKind::Led { .. }));
+        if shown {
+            let v: Vec<f64> = names.iter().filter_map(|n| r.signals.get(n).and_then(|s| s.last().copied())).collect();
+            out.insert(id.clone(), json!(v));
+        }
+    }
+    Json::Object(out)
 }
 
 /// Points per trace in the live plots of a running simulation.
@@ -700,7 +715,7 @@ impl Kernel {
                 let Some(r) = snapshot else { return Ok(json!({ "done": false, "time": 0.0, "t_end": t_end, "figures": [] })) };
                 let figures: Vec<String> =
                     numera_sim::scope_figures(&c, &r, Some((0.0, t_end)), LIVE_POINTS).iter().map(|f| f.to_svg()).collect();
-                Ok(json!({ "done": false, "time": r.t.last().copied().unwrap_or(0.0), "t_end": t_end, "points": r.t.len(), "figures": figures }))
+                Ok(json!({ "done": false, "time": r.t.last().copied().unwrap_or(0.0), "t_end": t_end, "points": r.t.len(), "figures": figures, "values": sink_values(&c, &r) }))
             }
             "simulate_model_stop" => {
                 let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;

@@ -2,7 +2,7 @@
 
 .me {
   grid-area: 2 / 1 / 5 / 3; z-index: 5; min-height: 0; min-width: 0;
-  display: grid; grid-template: auto 1fr auto / minmax(0, 1fr); background: var(--bg);
+  display: grid; grid-template: auto auto 1fr auto / minmax(0, 1fr); background: var(--bg);
 }
 body.model-window { display: block; }
 .model-window .me { height: 100vh; }
@@ -74,6 +74,10 @@ body.model-window { display: block; }
 .me-block .kind { font: 600 9.5px var(--sans); fill: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
 .me-block .summary { font: 11.5px var(--mono); fill: var(--text); }
 .me-block .bid { font: 10.5px var(--mono); fill: var(--muted); }
+.me-block path.body { fill: var(--panel); stroke: var(--text); stroke-opacity: .55; stroke-width: 1.2; stroke-linejoin: round; }
+.me-block.selected path.body { stroke: var(--accent); stroke-opacity: 1; stroke-width: 2.2; fill: var(--accent-soft); }
+.me-block .dvalue { font: 600 15px var(--mono); fill: var(--text); }
+.me-block .led-lamp { stroke: var(--text); stroke-opacity: .35; stroke-width: 1.2; }
 .me-block circle.body { fill: var(--panel); stroke: var(--text); stroke-opacity: .55; stroke-width: 1.2; }
 .me-block.selected circle.body { stroke: var(--accent); stroke-opacity: 1; stroke-width: 2.2; fill: var(--accent-soft); }
 .me-block .glyph { font: 17px var(--sans); fill: var(--text); }
@@ -192,3 +196,22 @@ body.model-window { display: block; }
 @media (max-width: 760px) { .me-lin { grid-template-columns: 1fr; } }
 .me-lin > * { min-width: 0; }
 .me-lin figure svg { width: 100%; height: auto; display: block; }
+/* tabs: one per open block diagram */
+.me-tabs { display: flex; align-items: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; background: var(--panel); border-bottom: 1px solid var(--line); }
+.me-tabs::-webkit-scrollbar { display: none; }
+.me-tab { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 4px 0 10px; border-right: 1px solid var(--line); color: var(--muted); font-size: 12.5px; cursor: pointer; white-space: nowrap; user-select: none; }
+.me-tab:hover { color: var(--text); background: var(--bg); }
+.me-tab.active { color: var(--text); background: var(--bg); box-shadow: inset 0 2px 0 var(--accent); }
+.me-tab .icon { width: 15px; height: 15px; flex: none; }
+.me-tab .nm { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.me-tab .x { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px; background: none; color: inherit; opacity: .6; }
+.me-tab .x:hover { opacity: 1; background: var(--accent-soft); color: var(--accent); }
+.me-tab .x .icon { width: 12px; height: 12px; }
+.me-tab.dirty .x .icon { visibility: hidden; }
+.me-tab.dirty .x::after { content: ""; position: absolute; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.me-tab.dirty .x { position: relative; }
+.me-tab.dirty .x:hover .icon { visibility: visible; }
+.me-tab.dirty .x:hover::after { display: none; }
+.me-tab-add { display: inline-flex; align-items: center; justify-content: center; width: 30px; border: none; border-radius: 0; background: none; color: var(--muted); padding: 0; }
+.me-tab-add:hover { color: var(--accent); background: var(--accent-soft); }
+.me-tab-add .icon { width: 15px; height: 15px; }

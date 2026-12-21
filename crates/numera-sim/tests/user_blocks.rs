@@ -233,7 +233,7 @@ fn round_blocks_keep_their_shape_and_simulate_the_same() {
     let src = r#"{"name":"m","dt":0.1,"t_end":1.0,"blocks":[
         {"id":"c","type":"constant","value":2},
         {"id":"s","type":"sum","signs":"+-","shape":"circle","second_in":"top"},
-        {"id":"g","type":"gain","k":3,"shape":"circle"},
+        {"id":"g","type":"gain","k":3,"shape":"triangle","rotation":90},
         {"id":"y","type":"outport"}],"connections":[["c","s:1"],["c","s:2"],["s","g"],["g","y"]]}"#;
     let m = parse_model(src).unwrap();
     assert_eq!((m.blocks[1].shape.as_deref(), m.blocks[1].second_in.as_deref()), (Some("circle"), Some("top")));
@@ -243,6 +243,7 @@ fn round_blocks_keep_their_shape_and_simulate_the_same() {
     for b in &mut plain.blocks {
         b.shape = None;
         b.second_in = None;
+        b.rotation = None;
     }
     assert_eq!(numera_sim::generate_c(&m).unwrap().files, numera_sim::generate_c(&plain).unwrap().files);
     // the expression resolver leaves them alone
