@@ -8,6 +8,7 @@ pub mod chart;
 pub mod frest;
 pub mod linearize;
 pub mod codegen;
+pub mod cond;
 pub mod engine;
 pub mod firmware;
 mod lang_ode;
@@ -179,7 +180,7 @@ pub fn load_model_with(path_or_json: &str, it: Option<&mut Interpreter>) -> Resu
 /// Keys whose text values are names or code, not expressions.
 const TEXT_KEYS: &[&str] = &[
     "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pin_b", "pull", "cs", "style", "colors",
-    "distribution",
+    "distribution", "control", "trigger", "conditions", "names", "select",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
 const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation"];

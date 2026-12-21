@@ -135,7 +135,7 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
         }
         let mut ports = Vec::new();
         let mut add = |name: String, kind: BlockKind| {
-            blocks.push(Block::new(&name, kind));
+            blocks.push(Block { cond: b.cond.clone(), ..Block::new(&name, kind) });
             ports.push(Some(name));
         };
         let inport = |v: f64| BlockKind::Inport { value: Vals::One(v) };
@@ -269,6 +269,12 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
         let mut feeds: HashMap<&str, Vec<&str>> = HashMap::new();
         for (s, d) in &connections {
             feeds.entry(split_port(d)?.0).or_default().push(split_port(s)?.0);
+        }
+        // a block of a conditional subsystem needs the condition that runs it
+        for b in &blocks {
+            if let Some(c) = &b.cond {
+                feeds.entry(b.id.as_str()).or_default().push(c.as_str());
+            }
         }
         let mut todo: Vec<&str> = blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).map(|b| b.id.as_str()).collect();
         let mut keep: HashSet<String> = HashSet::new();

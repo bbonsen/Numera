@@ -1,0 +1,101 @@
+//! Conditional subsystems, merge and bus models shared by their tests and the SIL tests.
+//! `SOLVER` is replaced by the solver under test.
+#![allow(dead_code)]
+
+/// Two enabled subsystems driven by a pulse (on 0–1, off 1–2, on 2–3 …), each integrating
+/// 1: one holds its state and output, the other resets both.
+pub const ENABLED: &str = r#"{"name":"enabled","dt":0.01,"t_end":3.5,"solver":"SOLVER","blocks":[
+ {"id":"one","type":"constant","value":1},
+ {"id":"p","type":"pulse","period":2,"duty":0.5},
+ {"id":"held","type":"subsystem","control":"enabled","blocks":[
+   {"id":"u","type":"inport"},{"id":"i","type":"integrator"},{"id":"d","type":"unit_delay","ts":0.1},
+   {"id":"y","type":"outport"},{"id":"yd","type":"outport"}],
+  "connections":[["u","i"],["i","y"],["i","d"],["d","yd"]]},
+ {"id":"fresh","type":"subsystem","control":"enabled","reset_states":true,"reset_outputs":true,"initial_outputs":[-1],"blocks":[
+   {"id":"u","type":"inport"},{"id":"i","type":"integrator","x0":0.5},{"id":"y","type":"outport"}],
+  "connections":[["u","i"],["i","y"]]},
+ {"id":"h","type":"outport"},{"id":"hd","type":"outport"},{"id":"r","type":"outport"}],
+ "connections":[["one","held:1"],["p","held:2"],["one","fresh:1"],["p","fresh:2"],["held:1","h"],["held:2","hd"],["fresh","r"]]}"#;
+
+/// A triggered subsystem counting the rising edges of a sine and sampling a ramp at them;
+/// an enabled-and-triggered one counting only while a step is on.
+pub const TRIGGERED: &str = r#"{"name":"triggered","dt":0.01,"t_end":4.2,"solver":"SOLVER","blocks":[
+ {"id":"w","type":"sine","frequency":1,"phase":0.5},
+ {"id":"r","type":"ramp","slope":1},
+ {"id":"en","type":"step","time":2,"before":0,"after":1},
+ {"id":"cnt","type":"subsystem","control":"triggered","trigger":"rising","blocks":[
+   {"id":"u","type":"inport"},{"id":"one","type":"constant","value":1},{"id":"s","type":"sum","signs":"++"},
+   {"id":"d","type":"unit_delay"},{"id":"n","type":"outport"},{"id":"sample","type":"outport"}],
+  "connections":[["one","s:1"],["d","s:2"],["s","d"],["s","n"],["u","sample"]]},
+ {"id":"both","type":"subsystem","control":"enabled_triggered","trigger":"either","blocks":[
+   {"id":"one","type":"constant","value":1},{"id":"s","type":"sum","signs":"++"},
+   {"id":"d","type":"unit_delay"},{"id":"n","type":"outport"}],
+  "connections":[["one","s:1"],["d","s:2"],["s","d"],["s","n"]]},
+ {"id":"n","type":"outport"},{"id":"sample","type":"outport"},{"id":"m","type":"outport"}],
+ "connections":[["r","cnt:1"],["w","cnt:2"],["cnt:1","n"],["cnt:2","sample"],["en","both:1"],["w","both:2"],["both","m"]]}"#;
+
+/// A chart sends `tick` every 0.3 s; a function-call subsystem counts the calls.
+pub const FUNCTION_CALL: &str = r#"{"name":"fcall","dt":0.01,"t_end":1.5,"solver":"SOLVER","blocks":[
+ {"id":"s","type":"chart","outputs":["sent"],"ts":0.1,"events":[{"name":"tick","scope":"output"}],
+  "states":[{"name":"S"}],
+  "transitions":[{"from":"S","to":"S","every":0.3,"action":"send(tick);\nsent = sent + 1;"}]},
+ {"id":"f","type":"subsystem","control":"triggered","trigger":"function_call","blocks":[
+   {"id":"one","type":"constant","value":1},{"id":"s","type":"sum","signs":"++"},
+   {"id":"d","type":"unit_delay"},{"id":"n","type":"outport"}],
+  "connections":[["one","s:1"],["d","s:2"],["s","d"],["s","n"]]},
+ {"id":"calls","type":"outport"},{"id":"sent","type":"outport"}],
+ "connections":[["s:2","f"],["f","calls"],["s:1","sent"]]}"#;
+
+/// y = 2u for u > 0.5, −u for u < −0.5, else 0 (default action), with if-action subsystems
+/// and a merge; the same with a switch case on round(3·sin).
+pub const IF_MERGE: &str = r#"{"name":"ifmerge","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
+ {"id":"u","type":"sine","frequency":0.5,"amplitude":2},
+ {"id":"c","type":"if","inputs":1,"conditions":["u1 > 0.5","u1 < -0.5"]},
+ {"id":"pos","type":"subsystem","control":"action","blocks":[
+   {"id":"x","type":"inport"},{"id":"g","type":"gain","k":2},{"id":"y","type":"outport"}],
+  "connections":[["x","g"],["g","y"]]},
+ {"id":"neg","type":"subsystem","control":"action","blocks":[
+   {"id":"x","type":"inport"},{"id":"g","type":"gain","k":-1},{"id":"y","type":"outport"}],
+  "connections":[["x","g"],["g","y"]]},
+ {"id":"mid","type":"subsystem","control":"action","blocks":[
+   {"id":"z","type":"constant","value":0},{"id":"y","type":"outport"}],
+  "connections":[["z","y"]]},
+ {"id":"m","type":"merge","inputs":3},
+ {"id":"k","type":"gain","k":1.5},
+ {"id":"sc","type":"switch_case","cases":[[1,2],-1]},
+ {"id":"a","type":"subsystem","control":"action","blocks":[
+   {"id":"c","type":"constant","value":10},{"id":"y","type":"outport"}],"connections":[["c","y"]]},
+ {"id":"b","type":"subsystem","control":"action","blocks":[
+   {"id":"c","type":"constant","value":20},{"id":"y","type":"outport"}],"connections":[["c","y"]]},
+ {"id":"o","type":"subsystem","control":"action","reset_states":true,"blocks":[
+   {"id":"i","type":"discrete_integrator","k":1},{"id":"one","type":"constant","value":1},{"id":"y","type":"outport"}],
+  "connections":[["one","i"],["i","y"]]},
+ {"id":"ms","type":"merge","inputs":3,"y0":-5},
+ {"id":"y","type":"outport"},{"id":"ys","type":"outport"}],
+ "connections":[["u","c"],["c:1","pos:2"],["c:2","neg:2"],["c:3","mid:1"],["u","pos:1"],["u","neg:1"],
+   ["pos","m:1"],["neg","m:2"],["mid","m:3"],["m","y"],
+   ["u","k"],["k","sc"],["sc:1","a:1"],["sc:2","b:1"],["sc:3","o:1"],["a","ms:1"],["b","ms:2"],["o","ms:3"],["ms","ys"]]}"#;
+
+/// A nested bus into a subsystem, elements selected inside and outside, a bus outport and a
+/// bus through a unit delay.
+pub const BUS: &str = r#"{"name":"bus","dt":0.01,"t_end":1,"solver":"SOLVER","blocks":[
+ {"id":"speed","type":"sine","frequency":1},
+ {"id":"pos","type":"ramp","slope":2},
+ {"id":"temp","type":"constant","value":[20, 21]},
+ {"id":"motion","type":"bus_creator","inputs":2},
+ {"id":"all","type":"bus_creator","inputs":2,"names":["motion","temps"]},
+ {"id":"d","type":"unit_delay","x0":[0,0,0,0]},
+ {"id":"sub","type":"subsystem","blocks":[
+   {"id":"b","type":"inport"},{"id":"sel","type":"bus_selector","select":["motion.pos","temps"]},
+   {"id":"g","type":"gain","k":3},{"id":"y","type":"outport"},{"id":"t","type":"outport"}],
+  "connections":[["b","sel"],["sel:1","g"],["g","y"],["sel:2","t"]]},
+ {"id":"pick","type":"bus_selector","select":["motion"]},
+ {"id":"inner","type":"bus_selector","select":["speed"]},
+ {"id":"scope","type":"scope"},
+ {"id":"y","type":"outport"},{"id":"t","type":"outport"},{"id":"bus","type":"outport"},{"id":"late","type":"outport"},{"id":"sp","type":"outport"}],
+ "connections":[["speed","motion:1"],["pos","motion:2"],["motion","all:1"],["temp","all:2"],["all","sub"],
+   ["sub:1","y"],["sub:2","t"],["all","bus"],["all","d"],["d","late"],["all","pick"],["pick","inner"],["inner","sp"],["all","scope"]]}"#;
+
+pub fn with_solver(m: &str, solver: &str) -> String {
+    m.replace("SOLVER", solver)
+}

@@ -25,12 +25,14 @@
 //!   resets once per step), like the C code.
 
 use crate::chart::{ChartFns, ChartInfo};
+use crate::cond::Expr;
 use crate::model::{flatten, tf_to_ss, BlockKind, Extrap, Interp, MinMaxFn, Model, Reset, Solver, Ss};
 use crate::ode::{self, Rhs};
 use crate::script::{self, Host};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Kinds of zero-crossing function.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +63,58 @@ pub enum ZcKind {
     LogicIn(usize),
     /// Trigger n of an exact chart, with its rule (an edge direction, or `None` for a time).
     Chart(usize, Option<Reset>),
+    /// Enable (or action) input of a conditional subsystem.
+    Enable,
+    /// Trigger input of a triggered subsystem.
+    Trigger(Reset),
+    /// Zero-crossing function n of an `if` block's conditions.
+    IfCmp(usize),
+    /// `switch_case`: the input minus a bound where its truncated value changes.
+    CaseBound(f64),
+}
+
+/// One element of a bus: a named signal of some width, or a nested bus.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BusElem {
+    pub name: String,
+    pub width: usize,
+    pub bus: Option<Arc<Bus>>,
+}
+
+/// The structure of a bus signal: its elements, laid out one after the other in the signal.
+pub type Bus = Vec<BusElem>;
+
+/// Offset, width and (nested) structure of the element `path` (`a` or `a.b`) of a bus.
+pub fn bus_find(bus: &Bus, path: &str) -> Result<(usize, usize, Option<Arc<Bus>>), String> {
+    let (head, rest) = match path.split_once('.') {
+        Some((h, r)) => (h, Some(r)),
+        None => (path, None),
+    };
+    let mut off = 0;
+    for e in bus {
+        if e.name == head {
+            return match (rest, &e.bus) {
+                (None, _) => Ok((off, e.width, e.bus.clone())),
+                (Some(r), Some(sub)) => bus_find(sub, r).map(|(o, w, b)| (off + o, w, b)),
+                (Some(_), None) => Err(format!("`{head}` is not a bus, so `{path}` does not exist")),
+            };
+        }
+        off += e.width;
+    }
+    let names: Vec<&str> = bus.iter().map(|e| e.name.as_str()).collect();
+    Err(format!("the bus has no element `{head}` (it has {})", names.join(", ")))
+}
+
+/// Names of the scalar elements of a bus, `prefix.a`, `prefix.b.c`, `prefix.v[2]`, in order.
+pub fn bus_leaves(bus: &Bus, prefix: &str, out: &mut Vec<String>) {
+    for e in bus {
+        let name = format!("{prefix}.{}", e.name);
+        match &e.bus {
+            Some(sub) => bus_leaves(sub, &name, out),
+            None if e.width == 1 => out.push(name),
+            None => out.extend((1..=e.width).map(|k| format!("{name}[{k}]"))),
+        }
+    }
 }
 
 /// A zero-crossing function: element `k` of block `block`.
@@ -191,6 +245,21 @@ pub struct Compiled {
     pub charts: HashMap<usize, ChartInfo>,
     /// Zero-crossing functions of the discontinuous blocks.
     pub zcs: Vec<Zc>,
+    /// For each block in a conditional subsystem, its [`BlockKind::Condition`] block.
+    pub cond: Vec<Option<usize>>,
+    /// For each condition block, every block it controls (nested ones included).
+    pub members: HashMap<usize, Vec<usize>>,
+    /// Outputs of conditional subsystems (their outport pass-throughs): the initial value
+    /// and whether they go back to it while the subsystem does not execute.
+    pub cond_outs: HashMap<usize, (f64, bool)>,
+    /// `if` blocks: the conditions and the zero-crossing functions.
+    pub if_exprs: HashMap<usize, (Vec<Expr>, Vec<Expr>)>,
+    /// `merge` blocks: the condition block of the subsystem each input comes from.
+    pub merge_src: HashMap<usize, Vec<Option<usize>>>,
+    /// The structure of each bus signal (None: not a bus).
+    pub bus: Vec<Option<Arc<Bus>>>,
+    /// `bus_selector` blocks: the offset of each selected element in the input.
+    pub bus_sel: HashMap<usize, Vec<usize>>,
 }
 
 /// Solver statistics.
@@ -255,6 +324,15 @@ pub struct RunState {
     pub delay_hist: HashMap<usize, Vec<VecDeque<(f64, f64)>>>,
     /// Exact charts: the input events located at the current instant, by chart.
     pub chart_fired: HashMap<usize, Vec<bool>>,
+    /// Outputs of the blocks of conditional subsystems, kept while they do not execute.
+    pub ghold: Vec<f64>,
+    /// Condition blocks whose subsystem was enabled with `reset_states`: its continuous
+    /// states are reset by [`Compiled::major_resets`].
+    pub pending_resets: Vec<usize>,
+    /// Integrator reset triggers at the previous major time point, by zero-crossing index.
+    pub zprev: Vec<f64>,
+    /// Set when a triggered subsystem executed (the outputs changed at a major point).
+    pub executed: bool,
 }
 
 /// User code of a model, defined as functions of a Numera interpreter.
@@ -290,15 +368,21 @@ pub struct Upd {
     pub memoryless: bool,
     /// Blocks with memory (relays, backlash): update once per major step.
     pub relay: bool,
+    /// Keep the outputs of conditional subsystems that execute (as at a major step), for
+    /// when they stop executing.
+    pub hold: bool,
 }
 
 impl Upd {
     /// Major evaluation: every mode follows its inputs.
-    pub const ALL: Upd = Upd { memoryless: true, relay: true };
+    pub const ALL: Upd = Upd { memoryless: true, relay: true, hold: true };
     /// Fixed-step solver stages: memoryless blocks evaluated directly, relays held.
-    pub const MINOR: Upd = Upd { memoryless: true, relay: false };
+    pub const MINOR: Upd = Upd { memoryless: true, relay: false, hold: false };
     /// Adaptive solver stages: every mode frozen.
-    pub const FROZEN: Upd = Upd { memoryless: false, relay: false };
+    pub const FROZEN: Upd = Upd { memoryless: false, relay: false, hold: false };
+    /// Adaptive solvers just before an event: modes frozen, outputs of conditional
+    /// subsystems kept.
+    pub const BEFORE_EVENT: Upd = Upd { memoryless: false, relay: false, hold: true };
 }
 
 fn split_port(s: &str) -> Result<(&str, usize), String> {
@@ -325,7 +409,7 @@ impl ZcKind {
         match self {
             // time only moves forward; a step that starts exactly at its time is no event
             ZcKind::Time(_) | ZcKind::Pulse => g0 < 0.0 && g >= 0.0,
-            ZcKind::Reset(d) | ZcKind::Chart(_, Some(d)) => crossed(g0, g, d),
+            ZcKind::Reset(d) | ZcKind::Chart(_, Some(d)) | ZcKind::Trigger(d) => crossed(g0, g, d),
             ZcKind::Chart(_, None) => g0 < 0.0 && g >= 0.0,
             _ => crossed(g0, g, Reset::Either),
         }
@@ -375,6 +459,52 @@ impl Compiled {
             }
         }
         let nb = model.blocks.len();
+        let cond: Vec<Option<usize>> = model
+            .blocks
+            .iter()
+            .map(|b| b.cond.as_ref().map(|c| index.get(c).copied().ok_or_else(|| format!("{}: unknown condition block `{c}`", b.id))).transpose())
+            .collect::<Result<_, _>>()?;
+        let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+        for i in 0..nb {
+            let mut g = cond[i];
+            while let Some(c) = g {
+                members.entry(c).or_default().push(i);
+                g = cond[c];
+            }
+        }
+        let triggered = |i: usize| {
+            let mut g = cond[i];
+            while let Some(c) = g {
+                if matches!(model.blocks[c].kind, BlockKind::Condition { control, .. } if control.has_trigger()) {
+                    return true;
+                }
+                g = cond[c];
+            }
+            false
+        };
+        for (i, b) in model.blocks.iter().enumerate() {
+            if cond[i].is_none() {
+                continue;
+            }
+            let shown = b.id.replace(crate::model::PATH_SEP, "/");
+            if matches!(
+                b.kind,
+                BlockKind::Chart { .. } | BlockKind::Script { .. } | BlockKind::TransportDelay { .. } | BlockKind::VariableDelay { .. } | BlockKind::Derivative { .. }
+            ) {
+                return Err(format!("{shown}: a {} block cannot be inside a conditional subsystem", b.kind.type_name()));
+            }
+            if triggered(i) && matches!(b.kind, BlockKind::RandomNumber { .. }) {
+                return Err(format!("{shown}: a random number block cannot be inside a triggered subsystem"));
+            }
+            if triggered(i)
+                && matches!(b.kind, BlockKind::Integrator { .. } | BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::Pid { .. })
+            {
+                return Err(format!(
+                    "{shown}: a triggered subsystem executes only at its trigger events, so it cannot hold continuous blocks ({}) — use discrete blocks",
+                    b.kind.type_name()
+                ));
+            }
+        }
         // signals: one per output port
         let mut outs = Vec::with_capacity(nb);
         let mut sig_block = Vec::new();
@@ -426,6 +556,7 @@ impl Compiled {
         let mut axes = HashMap::new();
         let mut data_cols = HashMap::new();
         let mut charts = HashMap::new();
+        let mut if_exprs = HashMap::new();
         for (i, b) in model.blocks.iter().enumerate() {
             let id = &b.id;
             match &b.kind {
@@ -463,6 +594,30 @@ impl Compiled {
                 BlockKind::Chart { .. } => {
                     charts.insert(i, ChartInfo::from_block(id, &b.kind)?);
                 }
+                BlockKind::If { inputs, conditions, .. } => {
+                    if conditions.is_empty() {
+                        return Err(format!("{id}: an if block needs at least one condition"));
+                    }
+                    let mut zs = Vec::new();
+                    let mut es = Vec::new();
+                    for (n, src) in conditions.iter().enumerate() {
+                        let e = crate::cond::parse(src, *inputs).map_err(|e| format!("{id}: condition {}: {e}", n + 1))?;
+                        e.crossings(&mut zs);
+                        es.push(e);
+                    }
+                    if_exprs.insert(i, (es, zs));
+                }
+                BlockKind::SwitchCase { cases, .. } => {
+                    if cases.is_empty() || cases.iter().any(|c| c.is_empty()) {
+                        return Err(format!("{id}: a switch case block needs at least one case, each with a value"));
+                    }
+                    if let Some(v) = cases.iter().flat_map(|c| c.as_slice()).find(|v| v.fract() != 0.0 || !v.is_finite()) {
+                        return Err(format!("{id}: case values must be whole numbers (got {v})"));
+                    }
+                }
+                BlockKind::BusSelector { select } if select.is_empty() => {
+                    return Err(format!("{id}: select at least one element of the bus"));
+                }
                 BlockKind::TransferFn { num, den } => {
                     ss.insert(i, tf_to_ss(num, den).map_err(|e| format!("{id}: {e}"))?);
                 }
@@ -498,7 +653,25 @@ impl Compiled {
             }
         }
 
-        let sig_w = infer_widths(&model, &inputs_ok, &outs, nsig, &ss)?;
+        let (sig_w, bus) = infer_widths(&model, &inputs_ok, &outs, nsig, &ss)?;
+        let mut bus_sel = HashMap::new();
+        for (i, b) in model.blocks.iter().enumerate() {
+            if let BlockKind::BusSelector { select } = &b.kind {
+                let ib = bus[inputs_ok[i][0]].as_ref().ok_or_else(|| format!("{}: its input is not a bus", b.id))?;
+                bus_sel.insert(i, select.iter().map(|p| bus_find(ib, p).map(|r| r.0)).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{}: {e}", b.id))?);
+            }
+            if let BlockKind::If { .. } = &b.kind {
+                if let Some(&s) = inputs_ok[i].iter().find(|&&s| sig_w[s] != 1) {
+                    return Err(format!("{}: the inputs of an if block are scalar (got width {})", b.id, sig_w[s]));
+                }
+            }
+            if matches!(b.kind, BlockKind::SwitchCase { .. } | BlockKind::Condition { .. }) {
+                if let Some(&s) = inputs_ok[i].iter().find(|&&s| sig_w[s] != 1) {
+                    let what = if matches!(b.kind, BlockKind::Condition { .. }) { "control inputs of a conditional subsystem" } else { "input of a switch case block" };
+                    return Err(format!("{}: the {what} must be scalar (got width {})", b.id.replace(crate::model::PATH_SEP, "/"), sig_w[s]));
+                }
+            }
+        }
         let mut sig_off = Vec::with_capacity(nsig);
         let mut ny = 0;
         for w in &sig_w {
@@ -543,6 +716,8 @@ impl Compiled {
                 // committed and pending copies
                 BlockKind::Script { state, .. } => 2 * state.values().map(|v| v.len()).sum::<usize>(),
                 BlockKind::Chart { .. } => 2 * charts[&i].size(),
+                // the trigger input at the previous major time point
+                BlockKind::Condition { control, .. } if control.has_trigger() => 1,
                 _ => 0,
             };
             modes_per_elem[i] = match &b.kind {
@@ -561,6 +736,10 @@ impl Compiled {
                 | BlockKind::Lookup1d { .. } => 1,
                 BlockKind::Lookup2d { .. } => 2,
                 BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } => 1,
+                // the chosen output
+                BlockKind::If { .. } | BlockKind::SwitchCase { .. } => 1,
+                // enable input > 0, and enabled at the previous major evaluation
+                BlockKind::Condition { .. } => 2,
                 _ => 0,
             };
             // data blocks: one time region for all elements
@@ -585,6 +764,13 @@ impl Compiled {
                 }
             }
         }
+        // a conditional subsystem's blocks come after its condition
+        for (i, &g) in cond.iter().enumerate() {
+            if let Some(g) = g {
+                succ[g].push(i);
+                indeg[i] += 1;
+            }
+        }
         let mut ready: Vec<usize> = (0..nb).filter(|&i| indeg[i] == 0).rev().collect();
         let mut order = Vec::with_capacity(nb);
         while let Some(i) = ready.pop() {
@@ -597,7 +783,7 @@ impl Compiled {
             }
         }
         if order.len() != nb {
-            let stuck: Vec<&str> = (0..nb).filter(|&i| indeg[i] > 0).map(|i| model.blocks[i].id.as_str()).collect();
+            let stuck: Vec<&str> = (0..nb).filter(|&i| indeg[i] > 0 && !matches!(model.blocks[i].kind, BlockKind::Condition { .. })).map(|i| model.blocks[i].id.as_str()).collect();
             return Err(format!(
                 "algebraic loop through blocks: {} — insert an integrator, a strictly proper transfer function or a delay in the loop",
                 stuck.join(", ")
@@ -650,6 +836,27 @@ impl Compiled {
                     let info = &charts[&i];
                     (0..info.triggers.len()).map(|n| ZcKind::Chart(n, info.trigger_rule(n))).collect()
                 }
+                BlockKind::Condition { control, trigger, .. } => {
+                    let mut v = Vec::new();
+                    if control.has_enable() {
+                        v.push(ZcKind::Enable);
+                    }
+                    if let Some(d) = trigger.edge().filter(|_| control.has_trigger()) {
+                        v.push(ZcKind::Trigger(d));
+                    }
+                    v
+                }
+                BlockKind::If { .. } => (0..if_exprs[&i].1.len()).map(ZcKind::IfCmp).collect(),
+                BlockKind::SwitchCase { cases, .. } => {
+                    let mut bounds: Vec<f64> = cases
+                        .iter()
+                        .flat_map(|c| c.as_slice())
+                        .flat_map(|&v| if v >= 1.0 { [v, v + 1.0] } else if v <= -1.0 { [v - 1.0, v] } else { [-1.0, 1.0] })
+                        .collect();
+                    bounds.sort_by(f64::total_cmp);
+                    bounds.dedup();
+                    bounds.into_iter().map(ZcKind::CaseBound).collect()
+                }
                 BlockKind::Backlash { width, .. } if !(*width >= 0.0 && width.is_finite()) => {
                     return Err(format!("{}: the backlash width must be >= 0", b.id));
                 }
@@ -667,15 +874,60 @@ impl Compiled {
                 }
                 _ => vec![],
             };
-            let w = if matches!(b.kind, BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } | BlockKind::Chart { .. }) { 1 } else { w };
+            let w = if matches!(
+                b.kind,
+                BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } | BlockKind::Chart { .. } | BlockKind::Condition { .. } | BlockKind::If { .. } | BlockKind::SwitchCase { .. }
+            ) {
+                1
+            } else {
+                w
+            };
             for k in 0..w {
                 for &kind in &kinds {
                     zcs.push(Zc { block: i, kind, k });
                 }
             }
         }
+        // outputs of conditional subsystems, and where the inputs of merge blocks come from
+        let mut cond_outs = HashMap::new();
+        for b in &model.blocks {
+            if let BlockKind::Condition { outports, reset_outputs, .. } = &b.kind {
+                for (id, y0) in outports {
+                    cond_outs.insert(index[id], (*y0, *reset_outputs));
+                }
+            }
+        }
+        let mut merge_src = HashMap::new();
+        for (i, b) in model.blocks.iter().enumerate() {
+            if let BlockKind::Merge { .. } = b.kind {
+                let src = inputs_ok[i]
+                    .iter()
+                    .map(|&s| {
+                        // back through the pass-throughs of subsystem ports
+                        let mut j = sig_block[s];
+                        loop {
+                            if let Some(g) = cond[j] {
+                                return Some(g);
+                            }
+                            match model.blocks[j].kind {
+                                BlockKind::Mux { inputs: 1 } => j = sig_block[inputs_ok[j][0]],
+                                _ => return None,
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                merge_src.insert(i, src);
+            }
+        }
         Ok(Compiled {
             model,
+            cond,
+            members,
+            cond_outs,
+            if_exprs,
+            merge_src,
+            bus,
+            bus_sel,
             inputs: inputs_ok,
             outs,
             sig_off,
@@ -765,6 +1017,8 @@ impl Compiled {
                     let init = self.charts[&i].initial_xd();
                     xd[od..od + init.len()].copy_from_slice(&init);
                 }
+                // no trigger value yet
+                BlockKind::Condition { control, .. } if control.has_trigger() => xd[od] = f64::NAN,
                 _ => {}
             }
         }
@@ -785,7 +1039,22 @@ impl Compiled {
                 .map(|i| (i, vec![VecDeque::new(); self.width(i)]))
                 .collect(),
             chart_fired: HashMap::new(),
+            ghold: vec![0.0; self.ny],
+            pending_resets: Vec::new(),
+            zprev: vec![f64::NAN; self.zcs.len()],
+            executed: false,
         };
+        for (&i, &(y0, _)) in &self.cond_outs {
+            let s = self.outs[i][0];
+            rs.ghold[self.sig_off[s]..self.sig_off[s] + self.sig_w[s]].fill(y0);
+        }
+        for (i, b) in self.model.blocks.iter().enumerate() {
+            if let BlockKind::Merge { y0, .. } = &b.kind {
+                for k in 0..self.width(i) {
+                    rs.held[self.out_idx(i, k)] = y0.get(k);
+                }
+            }
+        }
         let user = self.model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Script { .. } | BlockKind::Chart { .. }));
         if user {
             match self.runtime() {
@@ -864,7 +1133,161 @@ impl Compiled {
     /// Block outputs at time t for continuous state x.
     pub fn outputs(&self, t: f64, x: &[f64], rs: &mut RunState, upd: Upd, y: &mut [f64]) {
         for &i in &self.order {
-            self.block_outputs(i, t, x, rs, upd, y);
+            let Some(g) = self.cond[i] else {
+                self.block_outputs(i, t, x, rs, upd, y);
+                continue;
+            };
+            if self.active(g, y) || matches!(self.model.blocks[i].kind, BlockKind::Condition { .. }) {
+                self.block_outputs(i, t, x, rs, upd, y);
+                if upd.hold {
+                    for &s in &self.outs[i] {
+                        let r = self.sig_off[s]..self.sig_off[s] + self.sig_w[s];
+                        rs.ghold[r.clone()].copy_from_slice(&y[r]);
+                    }
+                }
+            } else {
+                for &s in &self.outs[i] {
+                    let r = self.sig_off[s]..self.sig_off[s] + self.sig_w[s];
+                    match self.cond_outs.get(&i) {
+                        Some(&(y0, true)) => y[r].fill(y0),
+                        _ => y[r.clone()].copy_from_slice(&rs.ghold[r]),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The condition block of the nearest triggered subsystem around block i: its blocks
+    /// sample at its trigger events.
+    pub fn trigger_of(&self, i: usize) -> Option<usize> {
+        let mut g = self.cond[i];
+        while let Some(c) = g {
+            if matches!(self.model.blocks[c].kind, BlockKind::Condition { control, .. } if control.has_trigger()) {
+                return Some(c);
+            }
+            g = self.cond[c];
+        }
+        None
+    }
+
+    /// Whether the conditional subsystem of condition block g executes in this evaluation.
+    pub fn active(&self, g: usize, y: &[f64]) -> bool {
+        y[self.out_idx(g, 0)] != 0.0
+    }
+
+    /// Whether block i executes (it is in no conditional subsystem, or in one that does).
+    pub fn runs(&self, i: usize, y: &[f64]) -> bool {
+        self.cond[i].is_none_or(|g| self.active(g, y))
+    }
+
+    /// The input a merge block passes on: the last one whose subsystem executes now.
+    pub fn merge_pick(&self, i: usize, y: &[f64]) -> Option<usize> {
+        self.merge_src[&i].iter().rposition(|g| g.is_none_or(|g| self.active(g, y)))
+    }
+
+    /// Number of continuous states of block i.
+    pub fn block_states(&self, i: usize) -> usize {
+        self.state_offset.get(i + 1).copied().unwrap_or(self.n_states) - self.state_offset[i]
+    }
+
+    /// A conditional subsystem with `reset_states` is enabled again: its blocks' discrete
+    /// states, memories and held outputs start again; its continuous states are reset by
+    /// [`Compiled::major_resets`].
+    fn reset_group(&self, g: usize, rs: &mut RunState) {
+        let xd0 = self.initial_discrete_state();
+        let rs0 = self.initial_run_state_plain();
+        for &j in &self.members[&g] {
+            let od = self.dstate_offset[j];
+            let nd = self.dstate_offset.get(j + 1).copied().unwrap_or(self.n_dstates) - od;
+            rs.xd[od..od + nd].copy_from_slice(&xd0[od..od + nd]);
+            let mo = self.mode_offset[j];
+            let nm = self.mode_offset.get(j + 1).copied().unwrap_or(self.n_modes) - mo;
+            rs.modes[mo..mo + nm].fill(0);
+            for &s in &self.outs[j] {
+                let r = self.sig_off[s]..self.sig_off[s] + self.sig_w[s];
+                rs.held[r.clone()].copy_from_slice(&rs0.held[r.clone()]);
+                match self.cond_outs.get(&j) {
+                    Some(&(y0, _)) => rs.ghold[r].fill(y0),
+                    None => rs.ghold[r].fill(0.0),
+                }
+            }
+            for (zj, z) in self.zcs.iter().enumerate() {
+                if z.block == j {
+                    rs.zprev[zj] = f64::NAN;
+                }
+            }
+        }
+        rs.pending_resets.push(g);
+    }
+
+    /// The run-time state at the start, without the interpreter of user code.
+    fn initial_run_state_plain(&self) -> RunState {
+        let mut held = vec![0.0; self.ny];
+        for (i, b) in self.model.blocks.iter().enumerate() {
+            if let BlockKind::Merge { y0, .. } = &b.kind {
+                for k in 0..self.width(i) {
+                    held[self.out_idx(i, k)] = y0.get(k);
+                }
+            }
+        }
+        RunState {
+            xd: Vec::new(),
+            held,
+            modes: Vec::new(),
+            hit: Vec::new(),
+            inports: HashMap::new(),
+            rt: None,
+            error: None,
+            delay_hist: HashMap::new(),
+            chart_fired: HashMap::new(),
+            ghold: Vec::new(),
+            pending_resets: Vec::new(),
+            zprev: Vec::new(),
+            executed: false,
+        }
+    }
+
+    /// After an evaluation at a major time point (`Upd::ALL`): integrators whose reset
+    /// trigger fired since the previous major time point get the value of their reset input,
+    /// and re-enabled conditional subsystems with `reset_states` their initial continuous
+    /// states. Returns whether a state changed (then evaluate the outputs again).
+    pub fn major_resets(&self, y: &[f64], rs: &mut RunState, x: &mut [f64]) -> bool {
+        let mut any = false;
+        let x0 = if rs.pending_resets.is_empty() { Vec::new() } else { self.initial_state() };
+        for g in std::mem::take(&mut rs.pending_resets) {
+            for &j in &self.members[&g] {
+                let (o, n) = (self.state_offset[j], self.block_states(j));
+                if n > 0 {
+                    x[o..o + n].copy_from_slice(&x0[o..o + n]);
+                    any = true;
+                }
+            }
+        }
+        for (j, z) in self.zcs.iter().enumerate() {
+            if let ZcKind::Reset(_) = z.kind {
+                let now = y[self.in_idx(z.block, 1, z.k)];
+                if z.kind.fired(rs.zprev[j], now) && self.runs(z.block, y) {
+                    x[self.state_offset[z.block] + z.k] = y[self.in_idx(z.block, 2, z.k)];
+                    any = true;
+                }
+                rs.zprev[j] = now;
+            }
+        }
+        if any {
+            self.clamp_states(x);
+        }
+        any
+    }
+
+    /// At the end of a major time point: remember the trigger inputs of the triggered
+    /// subsystems, to find the next trigger events.
+    pub fn commit_triggers(&self, y: &[f64], rs: &mut RunState) {
+        for (i, b) in self.model.blocks.iter().enumerate() {
+            if let BlockKind::Condition { control, .. } = b.kind {
+                if control.has_trigger() {
+                    rs.xd[self.dstate_offset[i]] = y[self.in_idx(i, control.has_enable() as usize, 0)];
+                }
+            }
         }
     }
 
@@ -946,7 +1369,87 @@ impl Compiled {
                 }
                 return;
             }
-            BlockKind::Mux { .. } => {
+            BlockKind::Condition { control, trigger, reset_states, .. } => {
+                let parent = self.cond[i].is_none_or(|g| self.active(g, y));
+                let mi = self.mode_offset[i];
+                if control.has_enable() && upd.relay {
+                    rs.modes[mi] = (y[self.in_idx(i, 0, 0)] > 0.0) as i64;
+                }
+                let enabled = parent && (!control.has_enable() || rs.modes[mi] == 1);
+                if upd.relay {
+                    if enabled && rs.modes[mi + 1] == 0 && *reset_states {
+                        self.reset_group(i, rs);
+                    }
+                    rs.modes[mi + 1] = enabled as i64;
+                }
+                let mut active = enabled;
+                if control.has_trigger() {
+                    let (prev, now) = (rs.xd[od], y[self.in_idx(i, control.has_enable() as usize, 0)]);
+                    let fired = upd.relay
+                        && enabled
+                        && match trigger.edge() {
+                            Some(d) => crossed(prev, now, d),
+                            None => !prev.is_nan() && now != prev,
+                        };
+                    // the blocks inside sample at the trigger events only
+                    for &j in &self.members[&i] {
+                        if self.sample_time[j].is_some() {
+                            rs.hit[j] = fired;
+                        }
+                    }
+                    rs.executed |= fired;
+                    active = fired;
+                }
+                y[self.out_idx(i, 0)] = if active { 1.0 } else { 0.0 };
+                return;
+            }
+            BlockKind::If { .. } | BlockKind::SwitchCase { .. } => {
+                let mi = self.mode_offset[i];
+                if upd.memoryless {
+                    let u = |p: usize| y[self.in_idx(i, p, 0)];
+                    rs.modes[mi] = match &b.kind {
+                        BlockKind::If { .. } => {
+                            let es = &self.if_exprs[&i].0;
+                            es.iter().position(|e| e.eval(&u) != 0.0).unwrap_or(es.len())
+                        }
+                        BlockKind::SwitchCase { cases, .. } => {
+                            let v = u(0).trunc();
+                            cases.iter().position(|c| c.as_slice().contains(&v)).unwrap_or(cases.len())
+                        }
+                        _ => unreachable!(),
+                    } as i64;
+                }
+                for (p, &s) in self.outs[i].iter().enumerate() {
+                    y[self.sig_off[s]] = if rs.modes[mi] == p as i64 { 1.0 } else { 0.0 };
+                }
+                return;
+            }
+            BlockKind::Merge { .. } => {
+                let pick = self.merge_pick(i, y);
+                for k in 0..w {
+                    let at = self.out_idx(i, k);
+                    match pick {
+                        Some(p) => {
+                            y[at] = y[self.in_idx(i, p, k)];
+                            if upd.relay {
+                                rs.held[at] = y[at];
+                            }
+                        }
+                        None => y[at] = rs.held[at],
+                    }
+                }
+                return;
+            }
+            BlockKind::BusSelector { .. } => {
+                let from = self.sig_off[self.inputs[i][0]];
+                for (&os, &off) in self.outs[i].iter().zip(&self.bus_sel[&i]) {
+                    for k in 0..self.sig_w[os] {
+                        y[self.sig_off[os] + k] = y[from + off + k];
+                    }
+                }
+                return;
+            }
+            BlockKind::Mux { .. } | BlockKind::BusCreator { .. } => {
                 let mut at = self.sig_off[self.outs[i][0]];
                 for p in 0..nin {
                     let s = self.inputs[i][p];
@@ -1255,6 +1758,12 @@ impl Compiled {
     pub fn derivatives(&self, x: &[f64], y: &[f64], dx: &mut [f64]) {
         for (i, b) in self.model.blocks.iter().enumerate() {
             let o = self.state_offset[i];
+            if !self.runs(i, y) {
+                // a disabled subsystem holds its states
+                let n = self.block_states(i);
+                dx[o..o + n].fill(0.0);
+                continue;
+            }
             match &b.kind {
                 BlockKind::Integrator { lower, upper, .. } => {
                     for k in 0..self.width(i) {
@@ -1291,6 +1800,9 @@ impl Compiled {
                 continue;
             }
             rs.hit[i] = false;
+            if !self.runs(i, y) {
+                continue;
+            }
             let od = self.dstate_offset[i];
             // commit the pending state of script blocks and charts
             let pending = match &b.kind {
@@ -1367,6 +1879,10 @@ impl Compiled {
                 (ZcKind::Compare, _) => u(0) - u(1),
                 (ZcKind::LogicIn(p), _) => u(p),
                 (ZcKind::Chart(n, _), _) => self.chart_trigger(i, n, t, y, rs),
+                (ZcKind::Enable, _) => u(0),
+                (ZcKind::Trigger(_), BlockKind::Condition { control, .. }) => u(control.has_enable() as usize),
+                (ZcKind::IfCmp(n), _) => self.if_exprs[&i].1[n].eval(&|p| y[self.in_idx(i, p, 0)]),
+                (ZcKind::CaseBound(b), _) => u(0) - b,
                 _ => unreachable!(),
             });
         }
@@ -1421,24 +1937,6 @@ impl Compiled {
         any
     }
 
-    /// Integrators with a reset input whose trigger fired between `g0` and `g` (zero-crossing
-    /// values) get the value of their third input. Returns whether any state changed.
-    fn apply_resets(&self, g0: &[f64], g: &[f64], y: &[f64], x: &mut [f64]) -> bool {
-        let mut any = false;
-        for (j, z) in self.zcs.iter().enumerate() {
-            if let ZcKind::Reset(_) = z.kind {
-                if z.kind.fired(g0[j], g[j]) {
-                    x[self.state_offset[z.block] + z.k] = y[self.in_idx(z.block, 2, z.k)];
-                    any = true;
-                }
-            }
-        }
-        if any {
-            self.clamp_states(x);
-        }
-        any
-    }
-
     /// Hold the states of limited integrators within their limits (a step can overshoot
     /// them). Returns whether any state changed.
     pub fn clamp_states(&self, x: &mut [f64]) -> bool {
@@ -1466,6 +1964,12 @@ impl Compiled {
         let blocks = &self.model.blocks;
         let named = |base: &str, s: usize| -> Vec<(String, usize)> {
             let w = self.sig_w[s];
+            if let Some(bus) = &self.bus[s] {
+                // bus elements by name: `id.a`, `id.b.c`
+                let mut names = Vec::new();
+                bus_leaves(bus, base, &mut names);
+                return names.into_iter().enumerate().map(|(k, n)| (n, self.sig_off[s] + k)).collect();
+            }
             (0..w).map(|k| (if w == 1 { base.to_string() } else { format!("{base}[{}]", k + 1) }, self.sig_off[s] + k)).collect()
         };
         let sinks: Vec<_> = blocks
@@ -1665,10 +2169,20 @@ pub fn rate_limit(prev: f64, u: f64, lo: f64, hi: f64) -> f64 {
 
 /// Width of every signal. Propagates from sources through element-wise blocks; in a loop
 /// whose width cannot be decided, an integrator or delay without a vector `x0` is scalar.
-fn infer_widths(model: &Model, inputs: &[Vec<usize>], outs: &[Vec<usize>], nsig: usize, ss: &HashMap<usize, Ss>) -> Result<Vec<usize>, String> {
+#[allow(clippy::type_complexity)]
+fn infer_widths(model: &Model, inputs: &[Vec<usize>], outs: &[Vec<usize>], nsig: usize, ss: &HashMap<usize, Ss>) -> Result<(Vec<usize>, Vec<Option<Arc<Bus>>>), String> {
     let mut w: Vec<Option<usize>> = vec![None; nsig];
+    let mut bus: Vec<Option<Arc<Bus>>> = vec![None; nsig];
     let nb = model.blocks.len();
     let mut done = vec![false; nb];
+    // the name of a signal in a bus: its source block's id (and port)
+    let mut sig_name = vec![String::new(); nsig];
+    for (i, b) in model.blocks.iter().enumerate() {
+        let base = b.id.rsplit(crate::model::PATH_SEP).next().unwrap_or(&b.id);
+        for (p, &s) in outs[i].iter().enumerate() {
+            sig_name[s] = if outs[i].len() > 1 { format!("{base}_{}", p + 1) } else { base.to_string() };
+        }
+    }
     loop {
         let mut progress = false;
         for i in 0..nb {
@@ -1676,9 +2190,12 @@ fn infer_widths(model: &Model, inputs: &[Vec<usize>], outs: &[Vec<usize>], nsig:
                 continue;
             }
             let inw: Vec<Option<usize>> = inputs[i].iter().map(|&s| w[s]).collect();
-            if let Some(ws) = out_widths(&model.blocks[i], ss.get(&i), &inw, false)? {
+            let inb: Vec<Option<Arc<Bus>>> = inputs[i].iter().map(|&s| bus[s].clone()).collect();
+            if let Some(ws) = out_widths(&model.blocks[i], ss.get(&i), &inw, &inb, false)? {
+                let ob = out_buses(&model.blocks[i], &inputs[i], &inw, &inb, &ws, &sig_name)?;
                 for (p, &s) in outs[i].iter().enumerate() {
                     w[s] = Some(ws[p]);
+                    bus[s] = ob[p].clone();
                 }
                 done[i] = true;
                 progress = true;
@@ -1705,7 +2222,8 @@ fn infer_widths(model: &Model, inputs: &[Vec<usize>], outs: &[Vec<usize>], nsig:
                 .or_else(|| (0..nb).find(|&i| !done[i]))
                 .unwrap();
             let inw: Vec<Option<usize>> = inputs[i].iter().map(|&s| w[s]).collect();
-            let ws = out_widths(&model.blocks[i], ss.get(&i), &inw, true)?.unwrap_or_else(|| vec![1; outs[i].len()]);
+            let inb: Vec<Option<Arc<Bus>>> = inputs[i].iter().map(|&s| bus[s].clone()).collect();
+            let ws = out_widths(&model.blocks[i], ss.get(&i), &inw, &inb, true)?.unwrap_or_else(|| vec![1; outs[i].len()]);
             for (p, &s) in outs[i].iter().enumerate() {
                 w[s] = Some(ws[p]);
             }
@@ -1716,7 +2234,8 @@ fn infer_widths(model: &Model, inputs: &[Vec<usize>], outs: &[Vec<usize>], nsig:
     // check every block against the final widths
     for (i, b) in model.blocks.iter().enumerate() {
         let inw: Vec<Option<usize>> = inputs[i].iter().map(|&s| Some(w[s])).collect();
-        let ws = out_widths(b, ss.get(&i), &inw, true)?.unwrap_or_default();
+        let inb: Vec<Option<Arc<Bus>>> = inputs[i].iter().map(|&s| bus[s].clone()).collect();
+        let ws = out_widths(b, ss.get(&i), &inw, &inb, true)?.unwrap_or_default();
         let have: Vec<usize> = outs[i].iter().map(|&s| w[s]).collect();
         if ws != have {
             return Err(format!(
@@ -1727,11 +2246,54 @@ fn infer_widths(model: &Model, inputs: &[Vec<usize>], outs: &[Vec<usize>], nsig:
             ));
         }
     }
-    Ok(w)
+    Ok((w, bus))
+}
+
+/// The bus structure of each output of a block, for its input widths and buses.
+fn out_buses(
+    b: &crate::model::Block,
+    ins: &[usize],
+    inw: &[Option<usize>],
+    inb: &[Option<Arc<Bus>>],
+    ws: &[usize],
+    sig_name: &[String],
+) -> Result<Vec<Option<Arc<Bus>>>, String> {
+    // a bus passes through these blocks unchanged (from input `p`)
+    let through = |p: usize| -> Vec<Option<Arc<Bus>>> {
+        match (inb.get(p), inw.get(p)) {
+            (Some(Some(bb)), Some(Some(iw))) if ws.first() == Some(iw) => vec![Some(bb.clone())],
+            _ => vec![None; ws.len()],
+        }
+    };
+    Ok(match &b.kind {
+        BlockKind::BusCreator { names, .. } => {
+            let mut elems: Bus = Vec::new();
+            for (p, &s) in ins.iter().enumerate() {
+                let name = names.get(p).filter(|n| !n.trim().is_empty()).map(|n| n.trim().to_string()).unwrap_or_else(|| sig_name[s].clone());
+                if !name.chars().all(|c| c.is_alphanumeric() || c == '_') || name.is_empty() {
+                    return Err(format!("{}: `{name}` is not a valid bus element name (letters, digits, _)", b.id));
+                }
+                if elems.iter().any(|e| e.name == name) {
+                    return Err(format!("{}: two bus elements are named `{name}` — give the inputs different names", b.id));
+                }
+                elems.push(BusElem { name, width: inw[p].unwrap_or(1), bus: inb[p].clone() });
+            }
+            vec![Some(Arc::new(elems))]
+        }
+        BlockKind::BusSelector { select } => match &inb[0] {
+            Some(bb) => select.iter().map(|p| bus_find(bb, p).map(|r| r.2)).collect::<Result<_, _>>().map_err(|e| format!("{}: {e}", b.id))?,
+            None => vec![None; ws.len()],
+        },
+        BlockKind::Mux { inputs: 1 } | BlockKind::Merge { .. } | BlockKind::UnitDelay { .. } | BlockKind::Zoh { .. } | BlockKind::Switch { .. } | BlockKind::TransportDelay { .. } => {
+            through(0)
+        }
+        BlockKind::MultiportSwitch { .. } => through(1),
+        _ => vec![None; ws.len()],
+    })
 }
 
 /// Output widths of a block for its input widths (None while they are not all known).
-fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], force: bool) -> Result<Option<Vec<usize>>, String> {
+fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], inb: &[Option<Arc<Bus>>], force: bool) -> Result<Option<Vec<usize>>, String> {
     let id = &b.id;
     let known: Option<Vec<usize>> = inw.iter().copied().collect();
     let bc = |extra: &[usize]| -> Result<Option<Vec<usize>>, String> {
@@ -1806,7 +2368,15 @@ fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], f
         | BlockKind::Led { .. }
         | BlockKind::Outport => Some(vec![]),
         BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
-        BlockKind::Mux { .. } => known.map(|k| vec![k.iter().sum()]),
+        BlockKind::Condition { .. } => Some(vec![1]),
+        BlockKind::If { .. } | BlockKind::SwitchCase { .. } => Some(vec![1; b.kind.n_outputs()]),
+        BlockKind::Merge { y0, .. } => bc(&[y0.len()])?,
+        BlockKind::BusSelector { select } => match (&known, inb.first()) {
+            (Some(_), Some(Some(bb))) => Some(select.iter().map(|p| bus_find(bb, p).map(|r| r.1)).collect::<Result<_, _>>().map_err(|e| format!("{id}: {e}"))?),
+            (Some(_), _) if force => return Err(format!("{id}: its input is not a bus — connect a bus creator (or a bus) to it")),
+            _ => None,
+        },
+        BlockKind::Mux { .. } | BlockKind::BusCreator { .. } => known.map(|k| vec![k.iter().sum()]),
         BlockKind::Demux { outputs } => match &known {
             Some(k) if *outputs == 0 || k[0] % outputs != 0 => {
                 return Err(format!("{id}: an input of width {} cannot be split into {outputs} equal parts", k[0]));
@@ -1952,10 +2522,6 @@ fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult)
     let dt = c.model.dt;
     let mut sim = Sim::new(c, Upd::MINOR, observer);
     let mut x = c.initial_state();
-    let resets: Vec<usize> = (0..c.zcs.len()).filter(|&j| matches!(c.zcs[j].kind, ZcKind::Reset(_))).collect();
-    // previous trigger values (NaN: no crossing on the first step)
-    let mut zprev = vec![f64::NAN; c.zcs.len()];
-    let mut znow = zprev.clone();
     // exact charts: their trigger values after the previous step
     let exact = c.zcs.iter().any(|z| matches!(z.kind, ZcKind::Chart(..)));
     let mut gprev = vec![f64::NAN; c.zcs.len()];
@@ -1968,14 +2534,8 @@ fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult)
             sim.rs.hit[i] = *d > 0 && (step as u64).is_multiple_of(*d);
         }
         sim.eval(t, &x, Upd::ALL);
-        if !resets.is_empty() {
-            for &j in &resets {
-                znow[j] = sim.y[c.in_idx(c.zcs[j].block, 1, c.zcs[j].k)];
-            }
-            if c.apply_resets(&zprev, &znow, &sim.y, &mut x) {
-                sim.eval(t, &x, Upd::ALL);
-            }
-            std::mem::swap(&mut zprev, &mut znow);
+        if c.major_resets(&sim.y, &mut sim.rs, &mut x) {
+            sim.eval(t, &x, Upd::ALL);
         }
         if exact {
             c.zc_values(t, &sim.y, &sim.rs, &mut gnow);
@@ -1991,6 +2551,7 @@ fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult)
         if step == steps {
             break;
         }
+        c.commit_triggers(&sim.y, &mut sim.rs);
         c.discrete_update(&sim.y, &mut sim.rs);
         if exact {
             c.zc_values(t, &sim.y, &sim.rs, &mut gprev);
@@ -2062,7 +2623,19 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
     // distinct sample rates and, per rate, the index of its next hit
     let mut rates: Vec<f64> = Vec::new();
     let mut rate_of = vec![usize::MAX; m.blocks.len()];
+    // blocks of triggered subsystems sample at the trigger events instead
+    let mut by_trigger = vec![false; m.blocks.len()];
+    for (g, b) in m.blocks.iter().enumerate() {
+        if matches!(b.kind, BlockKind::Condition { control, .. } if control.has_trigger()) {
+            for &j in &c.members[&g] {
+                by_trigger[j] = true;
+            }
+        }
+    }
     for (i, ts) in c.sample_time.iter().enumerate() {
+        if by_trigger[i] {
+            continue;
+        }
         if let Some(ts) = ts {
             let r = rates.iter().position(|r| (r - ts).abs() <= 1e-12 * ts).unwrap_or_else(|| {
                 rates.push(*ts);
@@ -2105,7 +2678,12 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
         }
         if any_hit || first {
             sim.eval(t, &x, Upd::ALL);
+            if c.major_resets(&sim.y, &mut sim.rs, &mut x) {
+                sim.eval(t, &x, Upd::ALL);
+            }
             c.discrete_update(&sim.y, &mut sim.rs);
+            c.commit_triggers(&sim.y, &mut sim.rs);
+            sim.rs.executed = false;
         }
         match fsal.take() {
             Some(f) if !any_hit => f0 = f,
@@ -2246,16 +2824,21 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             c.clamp_states(&mut x);
             // the value just before the event
             sim.zc(tn, &x, &mut g1);
+            if !c.members.is_empty() {
+                sim.eval(tn, &x, Upd::BEFORE_EVENT);
+            }
             sim.record(tn);
             c.fire_chart_triggers(&g0, &g1, &mut sim.rs);
             sim.eval(tn, &x, Upd::ALL);
-            if c.apply_resets(&g0, &g1, &sim.y, &mut x) {
+            if c.major_resets(&sim.y, &mut sim.rs, &mut x) {
                 sim.eval(tn, &x, Upd::ALL);
             }
-            // charts executed at the event (exact triggers, events from other charts)
+            // charts and triggered subsystems executed at the event
             if sim.rs.hit.iter().any(|&h| h) {
                 c.discrete_update(&sim.y, &mut sim.rs);
             }
+            c.commit_triggers(&sim.y, &mut sim.rs);
+            sim.rs.executed = false;
             if (grid_k as f64 * dt - tn).abs() > gtol {
                 sim.record(tn); // just after (a grid point here is recorded below)
             }
@@ -2270,9 +2853,18 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             // refresh the modes (corrects any crossing too fast to be seen)
             let before = sim.rs.modes.clone();
             sim.eval(tn, &x, Upd::ALL);
-            if sim.rs.modes == before && !clamped {
+            let reset = c.major_resets(&sim.y, &mut sim.rs, &mut x);
+            if reset {
+                sim.eval(tn, &x, Upd::ALL);
+            }
+            if sim.rs.hit.iter().any(|&h| h) {
+                c.discrete_update(&sim.y, &mut sim.rs);
+            }
+            c.commit_triggers(&sim.y, &mut sim.rs);
+            if sim.rs.modes == before && !clamped && !reset && !sim.rs.executed {
                 fsal = Some(step.f1);
             }
+            sim.rs.executed = false;
         }
         t = tn;
     }
