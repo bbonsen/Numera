@@ -8,7 +8,9 @@
 #   scripts/release-local.sh v0.3.0 --dry-run  build only; prints what it would upload
 #
 # The tag must exist on GitHub (git tag -a v0.3.0 -m "Numera 0.3.0" && git push origin v0.3.0).
-# The release is created if it does not exist yet: a pre-release when the tag has a "-".
+# The release is created as a draft if it does not exist yet (a pre-release when the tag has
+# a "-"); this script never publishes it, because published releases are immutable here. The
+# Release workflow publishes the draft once every platform is in it.
 # A pushed tag also starts the Release workflow, which builds every platform; run this script
 # when the macOS part should come from this Mac instead (see docs/RELEASING.md).
 #
@@ -93,10 +95,13 @@ sort -k2 "$WORK/keep.txt" "$WORK/mine.txt" > "$OUT/SHA256SUMS.txt"
 echo; echo "Built in $OUT:"; ls -la "$OUT"
 if $DRY; then echo "Dry run: nothing uploaded."; exit 0; fi
 
-if ! gh release view "$TAG" >/dev/null 2>&1; then
+if draft=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
+  [[ "$draft" == true ]] || { echo "Release $TAG is already published and cannot change: tag a new version." >&2; exit 1; }
+else
   pre=(); [[ "$TAG" == *-* ]] && pre=(--prerelease)
-  gh release create "$TAG" --verify-tag --title "Numera $VERSION" --generate-notes "${pre[@]}"
+  notes=(--generate-notes); [[ -f "docs/release-notes/$TAG.md" ]] && notes=(--notes-file "docs/release-notes/$TAG.md")
+  gh release create "$TAG" --draft --verify-tag --title "Numera $VERSION" "${notes[@]}" "${pre[@]}"
 fi
 gh release upload "$TAG" "$OUT"/* --clobber
 echo "Uploaded to $(gh release view "$TAG" --json url -q .url)"
-echo "Windows and Linux come from the Release workflow (Actions → Release)."
+echo "The release is a draft: run the Release workflow for $TAG (windows-linux) to add the rest; it publishes the draft when every platform is in."

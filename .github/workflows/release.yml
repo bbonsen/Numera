@@ -44,21 +44,38 @@ env:
   WINDOWS_TIMESTAMP_URL: http://timestamp.digicert.com
 
 jobs:
+  # Releases of this repository are immutable once published (Settings → General →
+  # Releases): nothing can be added to them afterwards. So the release starts as a draft,
+  # every job uploads to the draft, and the Checksums job publishes it when every platform
+  # built. Notes come from docs/release-notes/<tag>.md when that file exists.
   release:
     name: Create the release
     runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.create.outputs.id }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
-      - name: Create it unless it exists
+      - name: Create it as a draft unless it exists
+        id: create
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists; assets will be added to it."
+          if draft=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
+            if [[ "$draft" != true ]]; then
+              echo "::error::Release $TAG is already published, and published releases cannot change here. Tag a new version."
+              exit 1
+            fi
+            echo "Draft release $TAG exists; assets will be added to it."
           else
             pre=""; [[ "$TAG" == *-* ]] && pre="--prerelease"
-            gh release create "$TAG" --verify-tag --title "Numera ${TAG#v}" --generate-notes $pre
+            notes=(--generate-notes)
+            [[ -f "docs/release-notes/$TAG.md" ]] && notes=(--notes-file "docs/release-notes/$TAG.md")
+            gh release create "$TAG" --draft --verify-tag --title "Numera ${TAG#v}" "${notes[@]}" $pre
           fi
+          # tauri-action finds a draft by its id only
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate -q ".[] | select(.tag_name == \"$TAG\" and .draft) | .id" | head -1)
+          [[ -n "$id" ]] || { echo "::error::No draft release for $TAG"; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
   app:
     name: App (${{ matrix.name }})
@@ -190,6 +207,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         with:
           tagName: ${{ env.TAG }}
+          releaseId: ${{ needs.release.outputs.id }}
           args: --target ${{ matrix.target }} ${{ env.NUMERA_TAURI_ARGS }}
 
       # Tauri notarizes and staples the .app inside the disk image; the image itself is
@@ -493,3 +511,14 @@ jobs:
           files=(assets/SHA256SUMS.txt)
           [[ -f assets/SHA256SUMS.txt.asc ]] && files+=(assets/SHA256SUMS.txt.asc)
           gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Publish
+        if: needs.app.result == 'success' && needs.cli.result == 'success'
+        run: |
+          latest=(); [[ "$TAG" != *-* ]] && latest=(--latest)
+          gh release edit "$TAG" --draft=false "${latest[@]}" --repo "$GITHUB_REPOSITORY"
+          echo "Published $TAG." >> "$GITHUB_STEP_SUMMARY"
+      - name: Leave it as a draft
+        if: needs.app.result != 'success' || needs.cli.result != 'success'
+        run: |
+          msg="A platform failed, so $TAG stays a draft. Run this workflow again for the tag to add what is missing; it publishes when every platform has built."
+          echo "::warning::$msg"; echo "$msg" >> "$GITHUB_STEP_SUMMARY"

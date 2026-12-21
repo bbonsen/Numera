@@ -188,8 +188,12 @@ GitHub secrets cannot be read back. Secrets are not passed to workflows triggere
 
    A tag with a `-` (`v0.2.0-alpha.3`, `v0.2.0-rc.1`) becomes a pre-release. The push starts the
    Release workflow, which builds every platform; follow it under *Actions → Release*. The
-   release is created first, each platform adds its assets as it finishes, and the **Checksums**
-   job adds `SHA256SUMS.txt` last.
+   release is created as a **draft**, each platform adds its assets as it finishes, and the
+   **Checksums** job adds `SHA256SUMS.txt` last and publishes the release, but only when every
+   platform built. Releases here are immutable once published (Settings → General → Releases):
+   their files and tag can no longer change, so a broken release needs a new version number.
+   Write the release notes first in `docs/release-notes/<tag>.md` (for example
+   `docs/release-notes/v0.3.1.md`); without that file GitHub generates them.
 3. Optional, to build the macOS part on a Mac instead (this also creates the release when it
    does not exist yet):
 
@@ -202,9 +206,10 @@ GitHub secrets cannot be read back. Secrets are not passed to workflows triggere
    assets it did not build. `--dry-run` builds without uploading. For a signed and notarized
    build, set `APPLE_SIGNING_IDENTITY` and the notarization variables first (section 2 lists them);
    without them it signs ad hoc.
-4. To rebuild an existing tag (after adding secrets, or when one platform failed): *Actions →
-   Release → Run workflow*, with the tag and **all**, **windows-linux** or **macos**. That tag's
-   assets are replaced, and the **Checksums** job recomputes `SHA256SUMS.txt` over every asset.
+4. When a platform failed, the release stays a draft: fix the cause and run *Actions → Release →
+   Run workflow* with the tag and **all**, **windows-linux** or **macos**. The draft's assets are
+   replaced, `SHA256SUMS.txt` is recomputed, and the release is published once every platform is
+   in. A published release cannot be rebuilt; tag a new version instead.
 5. Edit the generated release notes if needed.
 
 ## 4. Verifying a release

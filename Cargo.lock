@@ -3594,7 +3594,7 @@ dependencies = [
 
 [[package]]
 name = "numera-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "numera-kernel",
  "serde",
@@ -3606,7 +3606,7 @@ dependencies = [
 
 [[package]]
 name = "numera-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "numera-core",
  "numera-data",
@@ -3620,7 +3620,7 @@ dependencies = [
 
 [[package]]
 name = "numera-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "faer",
  "fancy-regex",
@@ -3631,7 +3631,7 @@ dependencies = [
 
 [[package]]
 name = "numera-data"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arrow",
  "flate2",
@@ -3645,7 +3645,7 @@ dependencies = [
 
 [[package]]
 name = "numera-doc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "numera-core",
  "pulldown-cmark",
@@ -3659,7 +3659,7 @@ dependencies = [
 
 [[package]]
 name = "numera-kernel"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "numera-core",
@@ -3672,7 +3672,7 @@ dependencies = [
 
 [[package]]
 name = "numera-mcp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "numera-core",
  "numera-data",
@@ -3682,7 +3682,7 @@ dependencies = [
 
 [[package]]
 name = "numera-sim"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "faer",
  "numera-core",
@@ -3692,7 +3692,7 @@ dependencies = [
 
 [[package]]
 name = "numera-sym"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "objc2"
