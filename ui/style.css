@@ -596,4 +596,22 @@ button.icon-btn.primary:hover { background: var(--accent); color: #fff; filter: 
 .chat-edit-status.ok { color: var(--ok, #2fa65a); }
 .chat-edit details { margin-top: 6px; font-size: 12px; color: var(--muted); }
 .chat-edit details pre { max-height: 200px; overflow: auto; }
+/* the assistant's tools: a line for reading, a card for a change (diff) or a run */
+.chat-msg.tool.line { color: var(--muted); font-size: 12px; }
+.chat-msg.tool.line p { display: flex; align-items: center; gap: 5px; }
+.chat-msg.tool.line .icon { width: 13px; height: 13px; flex: none; }
+.chat-msg.tool .chat-edit { margin: 2px 0; }
+.chat-msg.tool .chat-edit.applied { border-color: var(--ok, #2fa65a); }
+.chat-diff { margin: 6px 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--code-bg); }
+.chat-diff-head { padding: 3px 8px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); background: var(--panel); }
+.chat-diff pre { margin: 0; padding: 4px 0; max-height: 320px; overflow: auto; font: calc(var(--code-size) - 1.5px) var(--mono); }
+.chat-diff pre span { display: block; padding: 0 8px; white-space: pre; min-height: 1.3em; }
+.chat-diff .add { background: color-mix(in srgb, #2fa65a 18%, transparent); }
+.chat-diff .del { background: color-mix(in srgb, #e5484d 16%, transparent); }
+.chat-diff .gap { color: var(--muted); font-style: italic; }
+.chat-run-code { margin: 4px 0; padding: 6px 8px; max-height: 220px; overflow: auto; border-radius: 6px; background: var(--code-bg); font: calc(var(--code-size) - 1.5px) var(--mono); }
+.chat-run-code code { background: none; padding: 0; white-space: pre; }
+.chat-edit-status details pre { white-space: pre-wrap; max-height: 220px; overflow: auto; margin: 4px 0 0; padding: 6px 8px; border-radius: 6px; background: var(--code-bg); color: var(--fg, inherit); font: calc(var(--code-size) - 1.5px) var(--mono); }
+.chat-edit-status .hint { color: var(--muted); }
+.chat-edit-status button.link { color: var(--accent); padding: 0; font-size: inherit; text-decoration: underline; }
 .chat-edit.decided .chat-edit-tools button { opacity: .45; background: none; color: inherit; border-color: var(--line); }

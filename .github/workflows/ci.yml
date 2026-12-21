@@ -50,6 +50,9 @@ jobs:
       - name: Clippy
         if: runner.os == 'Linux'
         run: cargo clippy --workspace --exclude numera-app --all-targets -- -D warnings
+      - name: UI tests
+        if: runner.os == 'Linux'
+        run: node --test ui/tests/
 
   app:
     name: Desktop app builds

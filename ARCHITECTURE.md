@@ -1187,6 +1187,22 @@ used often, one icon style everywhere, and a dark theme as good as the light one
   list checked against the diagram (`checkProposal`), with code-bearing parameters flagged;
   **Apply** (`applyProposal`) is one undo step, **Reject** changes nothing, and the next
   question tells the model which it was.
+- ✅ **The assistant acts on open files (tool use):** with *Share* ticked, `ui/chat.js` offers the
+  model tools defined in `ui/chat-tools.js`, in both providers' formats (Anthropic `tools` /
+  `tool_use` / `tool_result`, OpenAI `tools` / `tool_calls` / `role: "tool"`), and loops — answer,
+  tool calls, results — up to 16 steps per question. `list_open_files` and `read_file` look
+  (cells with output and errors, a script also as one text, a diagram as JSON); `edit_file`
+  (cell operations `edit`/`replace`/`insert`/`delete` by the numbers as read, or a script's whole
+  `text`, planned by `planCells`) and `edit_diagram` (the operations above) show a card — a line
+  diff per cell, or the checked list — and wait for **Apply** or **Reject**; `run_code`,
+  `run_cells` and `simulate` run in the console, the notebook or the block editor and return the
+  output, errors, or a summary of the signals (`summarizeSim`), asking first unless Settings ›
+  AI assistant is *Run without asking* (`aiRun`). The editors make the change:
+  `NumeraApp.assistant` (`app.js`: cells keep their results, new text goes in through the editor
+  as an undo step, the tab is marked unsaved, the card's **Undo** restores the cells) and
+  `NumeraModelEditor.assistant` (list, read, simulate and wait). Stop answers waiting cards as
+  stopped, and the conversation stays valid for the next question. A model that refuses tools
+  is asked again without them. Tests: `node --test ui/tests/` (Node's own runner).
 
 Next: plots drawn in dark colours by the renderer instead of the inverted filter (the app's
 theme is wired to it once the renderer has them), the window

@@ -105,8 +105,11 @@ The app has:
 - **Settings** (File ▸ Settings…, Ctrl/⌘ ,) — light, dark or system theme, text and code size,
   start folder and the AI assistant; remembered between launches.
 - **Assistant** — a chat panel for a cloud or local model. With *Share* ticked it sees the open
-  notebook or diagram; code in answers inserts as a cell or runs in the console with a click,
-  and changes it proposes to a block diagram are listed for you to apply (one undo step) or reject.
+  notebook or diagram and can work on your open files with tools: read scripts, notebooks and
+  diagrams, change them (each change shown first as a diff or a list, for you to apply or
+  reject; Undo on the card and Ctrl/⌘ Z take it back), and run code in the console, cells or a
+  simulation to check its work (asking first, unless Settings › AI assistant says otherwise).
+  Code in answers inserts as a cell or runs in the console with a click.
 - **Help** (`F1`, the **?** button, the desktop app's **Help** menu, or `doc name` in the console) — guides with runnable examples
   and a searchable reference of every function, grouped by topic.
 - **Toolbar** — new notebook or script, open, save, export (PDF, ODT or HTML; the Export dialog asks

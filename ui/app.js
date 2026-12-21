@@ -1177,6 +1177,7 @@ async function consoleRunNow(code) {
   logConsole("in", code);
   try {
     const r = await run(code, true);
+    consoleRunNow.last = r;
     if (r.output) logConsole("out", r.output.replace(/\n+$/, ""));
     if (r.error) logConsole("err", r.error.message);
     refreshValueCells(); // text cells still waiting for a value
@@ -1192,6 +1193,7 @@ async function consoleRunNow(code) {
     if (/\b(pkg|addpath|rmpath|savepath|cd)\b/.test(code)) refreshFunctions();
   } catch (e) {
     logConsole("err", String(e));
+    consoleRunNow.last = { output: "", error: { message: String(e) }, figures: [] };
   }
 }
 
@@ -1336,11 +1338,146 @@ window.NumeraApp = {
     cell.el.scrollIntoView({ block: "nearest", behavior: "smooth" });
   },
   runInConsole: (code) => consoleRun(code.trim()),
+  // the assistant's tools (chat.js, chat-tools.js)
+  assistant: assistantApi(),
   // search path (settings.js, help.js)
   refreshFunctions,
   openLibrary,
   openFile: (path) => openNotebookAt(path),
 };
+
+// What the assistant's tools do with notebooks, scripts and the console. Changes go through
+// the editor like typing does: a cell whose text changes gets one undo step of its own
+// (Ctrl/⌘ Z in the cell), the tab is marked as changed, and `restore` takes the whole change
+// back (the chat's Undo button).
+function assistantApi() {
+  const kindOf = (d) => (d.lang ? "C source" : d.script ? "script" : "notebook");
+  const sourceOf = (c) => $(".source", c.el).value;
+  /** A tab by "#id", id, file name or path; none given: the one in view. */
+  function find(ref) {
+    if (ref == null || ref === "") return nb;
+    const r = String(ref).trim();
+    const id = /^#?\d+$/.test(r) ? Number(r.replace("#", "")) : null;
+    return docs.find((d) => d.id === id) || docs.find((d) => d.path === r) || docs.find((d) => docName(d) === r) || null;
+  }
+  function need(ref) {
+    const d = find(ref);
+    if (!d) throw new Error(`no open notebook or script is called “${ref}”: list_open_files names them`);
+    return d;
+  }
+  /** Bring a tab in view (the change or run happens where the user can see it). */
+  function show(d) {
+    if (d !== nb) switchTo(d);
+    else showNotebook();
+  }
+  return {
+    list: () => docs.map((d) => ({ id: `#${d.id}`, name: docName(d), kind: kindOf(d), path: d.path || null, unsaved: d.dirty, in_view: d === nb })),
+    find,
+    describe: (d) => ({ id: `#${d.id}`, name: docName(d), kind: kindOf(d), script: !!d.script, lang: d.lang || null }),
+    /** The cells of a tab: [{ kind, source, output?, error?, plots? }]. */
+    cells(ref) {
+      const d = need(ref);
+      return d.cells.map((c) => {
+        const o = { kind: c.kind, source: sourceOf(c) };
+        if (c.count) o.ran = true;
+        if (c.output?.trim()) o.output = c.output.replace(/\n+$/, "");
+        if (c.error) o.error = String(c.error.message || c.error);
+        if (c.figures?.length) o.plots = c.figures.length;
+        return o;
+      });
+    },
+    /**
+     * Make a planned change (chat-tools.js planCells): cells that stay keep their results and
+     * get their new text as an undo step; new cells are made, missing ones removed. Returns
+     * what was there before, for `restore`.
+     */
+    apply(ref, planned) {
+      const d = need(ref);
+      if (d.lang) throw new Error("C source is not changed by the assistant");
+      show(d);
+      const before = d.cells.map((c) => ({ kind: c.kind, source: sourceOf(c) }));
+      const old = d.cells.slice();
+      const cells = planned.map((p) => {
+        const c = p.orig != null && old[p.orig];
+        if (!c) return createCell(p.kind, p.source);
+        if (c.kind !== p.kind) setKind(c, p.kind);
+        return c;
+      });
+      const structural = cells.length !== old.length || cells.some((c, i) => c !== old[i]);
+      if (structural) {
+        d.cells = cells;
+        if (!cells.includes(d.selected)) d.selected = null;
+        renderNotebook();
+      }
+      // the new text of kept cells, as typing would: one undo step each
+      planned.forEach((p, i) => {
+        const c = cells[i];
+        const ta = $(".source", c.el);
+        if (ta.value === p.source) return;
+        if (c.kind === "markdown" && !c.el.classList.contains("editing")) {
+          ta.value = p.source;
+          renderMarkdown(c);
+        } else Editor.insert(ta, p.source, 0, ta.value.length);
+        syncEditor(c);
+      });
+      if (document.activeElement?.classList?.contains("source")) document.activeElement.blur();
+      const first = cells.find((c, i) => c !== old[i] || before[planned[i].orig ?? -1]?.source !== planned[i].source);
+      if (first) {
+        select(first);
+        first.el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+      markDirty();
+      return before;
+    },
+    /** Put back the cells `apply` returned (the results of those cells are gone). */
+    restore(ref, before) {
+      const d = need(ref);
+      show(d);
+      d.cells = before.map((c) => createCell(c.kind, c.source));
+      d.selected = null;
+      renderNotebook();
+      markDirty();
+    },
+    /** Run cells (numbers from 1; none: all) in order, stopping at an error. */
+    async run(ref, numbers) {
+      const d = need(ref);
+      if (d.lang) throw new Error("C source is not run");
+      show(d);
+      const list = numbers?.length ? numbers.map((n) => {
+        const c = d.cells[Number(n) - 1];
+        if (!c) throw new Error(`there is no cell ${n} (cells 1 to ${d.cells.length})`);
+        return [Number(n), c];
+      }) : d.cells.map((c, i) => [i + 1, c]);
+      const out = [];
+      for (const [n, c] of list) {
+        if (nb !== d) { out.push({ cell: n, skipped: "another tab came in view" }); break; }
+        if (c.kind === "markdown") continue;
+        select(c);
+        c.el.scrollIntoView({ block: "nearest" });
+        const ok = await runCell(c, true);
+        const o = { cell: n };
+        if (c.output?.trim()) o.output = c.output.replace(/\n+$/, "");
+        if (c.error) o.error = String(c.error);
+        if (c.figures?.length) o.plots = c.figures.length;
+        out.push(o);
+        if (!ok) break;
+      }
+      refreshValueCells();
+      return out;
+    },
+    /** Run code in the console, after what is queued there; resolves to its result. */
+    console(code) {
+      code = String(code).trim();
+      ModelView.show("notebook");
+      showPane("showConsole");
+      history.push(code);
+      histPos = history.length;
+      const p = consoleChain.then(() => consoleRunNow(code)).then(() => consoleRunNow.last);
+      consoleChain = p.catch(() => {});
+      return p;
+    },
+  };
+}
 
 // What the assistant may see when the user shares: the side used last, as Markdown or JSON.
 function chatContext(peek) {

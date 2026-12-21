@@ -8,7 +8,10 @@
 //
 // https services are called by the page itself. Servers on this computer (http://localhost…)
 // go through the kernel (ai_request / ai_poll), which needs no CORS set-up on their side.
-// The open notebook or diagram is sent along only while "Share" is ticked.
+// The open notebook or diagram is sent along only while "Share" is ticked. Then the model also
+// gets tools (chat-tools.js) to read, change and run the open files: changes are shown as a
+// diff or a list with Apply and Reject, runs ask first (Settings › AI assistant), and the
+// answer goes on once the user has decided.
 (function () {
   "use strict";
 
@@ -19,13 +22,18 @@
   // Anthropic models that take server-side fallbacks after a refusal
   const FALLBACK_MODELS = /^claude-(fable-5-[12]|opus-5(-5)?|sonnet-5-5)$/;
   const MAX_CONTEXT = 60000; // characters of notebook or diagram sent along
+  const MAX_ROUNDS = 16; // tool calls and answers per question
+  const T = () => window.NumeraChatTools;
 
   const $ = (s, el = document) => el.querySelector(s);
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   const icon = (id) => `<svg class="icon" aria-hidden="true"><use href="#${id}"/></svg>`;
 
   let settings = null; // what the kernel keeps, without the key
-  const messages = []; // { role: "user" | "assistant", content }
+  // { role: "user", content } | { role: "assistant", content, calls?: [{ id, name, input }] }
+  // | { role: "tool", results: [{ id, content, error? }] }: turned into each provider's format
+  const messages = [];
+  let noTools = false; // the model answered that it cannot use tools: ask without them
   let busy = null; // { stop() } while an answer arrives
   let root = null;
 
@@ -43,7 +51,7 @@
   const isLocal = (url) => /^http:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?(\/|$)/i.test(url);
 
   // ------------------------------------------------------------ what the model sees
-  function systemPrompt(context) {
+  function systemPrompt(context, tools) {
     let s =
       "You are the assistant inside Numera, an open-source numerical computing app. Numera runs a " +
       "MATLAB/Octave-compatible language in notebooks (.nmd: Markdown text cells and code cells), " +
@@ -52,17 +60,22 @@
       "```numera, each one runnable on its own; the user can insert a block as a cell or run it " +
       "in the console with one click. Use only functions you are confident Numera has; if unsure, " +
       "say so and suggest `doc name` to check.";
-    if (context) s += `\n\nThe user shares their open ${context.kind} "${context.name}":\n\n${context.text}`;
-    if (context?.kind === "block diagram") s += "\n\n" + diagramEditPrompt();
+    if (tools) s += "\n\n" + T().PROMPT;
+    if (context) s += `\n\nThe user shares their open ${context.kind} "${context.name}"${tools ? " (in view now; read_file gives the current version)" : ""}:\n\n${context.text}`;
+    if (tools && window.NumeraModelEditor?.assistant?.list().length) s += "\n\nBlock types for edit_diagram (inputs, outputs, default parameters):\n" + blockTypes();
+    else if (!tools && context?.kind === "block diagram") s += "\n\n" + diagramEditPrompt();
     return s;
   }
 
   // How the model proposes a change to the shared diagram: JSON in a ```numera-diagram block.
   // The chat shows it as a list of changes with Apply and Reject (renderEdit); nothing in the
   // diagram changes until the user clicks Apply.
-  function diagramEditPrompt() {
+  function blockTypes() {
     const cat = window.NumeraModelEditor?.catalog?.() || {};
-    const types = Object.entries(cat).map(([t, c]) => `${t} (${c.label}; in ${c.inputs ?? "?"}, out ${c.outputs ?? "?"}): ${JSON.stringify(c.params)}`).join("\n");
+    return Object.entries(cat).map(([t, c]) => `${t} (${c.label}; in ${c.inputs ?? "?"}, out ${c.outputs ?? "?"}): ${JSON.stringify(c.params)}`).join("\n");
+  }
+  function diagramEditPrompt() {
+    const types = blockTypes();
     return (
       "You can propose a change to this block diagram when the user asks for one. Write it as one " +
       "fenced block marked ```numera-diagram holding JSON: " +
@@ -101,13 +114,43 @@
     };
   }
 
-  function buildRequest(key, context) {
+  // The conversation in Anthropic's format: tool calls are tool_use blocks, their results
+  // tool_result blocks in a user turn; turns of the same role are merged.
+  function anthropicHistory() {
+    const out = [];
+    const push = (role, blocks) => {
+      if (!blocks.length) return;
+      const last = out[out.length - 1];
+      if (last?.role === role) last.content.push(...blocks);
+      else out.push({ role, content: blocks });
+    };
+    for (const m of messages) {
+      if (m.role === "user") push("user", [{ type: "text", text: m.content }]);
+      else if (m.role === "assistant") push("assistant", [...(m.content.trim() ? [{ type: "text", text: m.content }] : []), ...(m.calls || []).map((c) => ({ type: "tool_use", id: c.id, name: c.name, input: c.input }))]);
+      else if (m.role === "tool") push("user", m.results.map((r) => ({ type: "tool_result", tool_use_id: r.id, content: r.content, ...(r.error ? { is_error: true } : {}) })));
+    }
+    return out;
+  }
+  // …and in the OpenAI format: tool_calls on the assistant's message, one "tool" message each.
+  function openaiHistory() {
+    const out = [];
+    for (const m of messages) {
+      if (m.role === "user") out.push({ role: "user", content: m.content });
+      else if (m.role === "assistant") {
+        const calls = (m.calls || []).map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: JSON.stringify(c.input) } }));
+        out.push(calls.length ? { role: "assistant", content: m.content || null, tool_calls: calls } : { role: "assistant", content: m.content });
+      } else if (m.role === "tool") for (const r of m.results) out.push({ role: "tool", tool_call_id: r.id, content: r.content });
+    }
+    return out;
+  }
+
+  function buildRequest(key, context, tools) {
     const p = provider();
-    const sys = systemPrompt(context);
-    const history = messages.map((m) => ({ role: m.role, content: m.content }));
+    const sys = systemPrompt(context, tools);
     if (p === "anthropic") {
       const base = baseUrl().replace(/\/v1$/, "");
-      const body = { model: modelName(), max_tokens: 16000, system: sys, messages: history, stream: true };
+      const body = { model: modelName(), max_tokens: 16000, system: sys, messages: anthropicHistory(), stream: true };
+      if (tools) body.tools = T().toolsFor("anthropic");
       const headers = {
         "content-type": "application/json",
         "anthropic-version": "2026-10-21",
@@ -124,16 +167,29 @@
     }
     const headers = { "content-type": "application/json" };
     if (key) headers.authorization = `Bearer ${key}`;
-    const body = { model: modelName(), stream: true, messages: [{ role: "system", content: sys }, ...history] };
+    const body = { model: modelName(), stream: true, messages: [{ role: "system", content: sys }, ...openaiHistory()] };
+    if (tools) body.tools = T().toolsFor("openai");
     return { url: `${baseUrl()}/chat/completions`, headers, body: JSON.stringify(body) };
   }
 
   // Understands both providers' events; returns text to add, or throws on an error event.
-  function eventText(data, note) {
+  // Tool calls are collected in `calls` (by block or call index) as they stream in.
+  function eventText(data, note, calls) {
     if (!data || data === "[DONE]") return "";
     let e;
     try { e = JSON.parse(data); } catch { return ""; }
     if (e.error) throw new Error(e.error.message || JSON.stringify(e.error));
+    if (calls && e.type === "content_block_start" && e.content_block?.type === "tool_use") calls[`a${e.index}`] = { id: e.content_block.id, name: e.content_block.name, json: "" };
+    if (calls && e.type === "content_block_delta" && e.delta?.type === "input_json_delta" && calls[`a${e.index}`]) calls[`a${e.index}`].json += e.delta.partial_json || "";
+    if (calls) {
+      for (const tc of e.choices?.[0]?.delta?.tool_calls || []) {
+        const t = (calls[`o${tc.index ?? 0}`] ||= { id: "", name: "", json: "" });
+        if (tc.id) t.id = tc.id;
+        if (tc.function?.name && !t.name) t.name = tc.function.name;
+        const a = tc.function?.arguments;
+        if (a != null) t.json += typeof a === "string" ? a : JSON.stringify(a);
+      }
+    }
     if (e.type === "content_block_delta" && e.delta?.type === "text_delta") return e.delta.text;
     if (e.type === "message_delta" && e.delta?.stop_reason === "refusal") note("The model declined to answer this.");
     if (e.type === "message_delta" && e.delta?.stop_reason === "max_tokens") note("The answer was cut off at the length limit.");
@@ -141,6 +197,17 @@
     if (c?.delta?.content) return c.delta.content;
     if (c?.finish_reason === "length") note("The answer was cut off at the length limit.");
     return "";
+  }
+
+  /** The tool calls collected by eventText: [{ id, name, input, bad? }]. */
+  function finishCalls(calls) {
+    return Object.values(calls).filter((t) => t.name).map((t, i) => {
+      let input = {};
+      let bad = null;
+      try { input = t.json.trim() ? JSON.parse(t.json) : {}; } catch (e) { bad = e.message; }
+      if (!input || typeof input !== "object" || Array.isArray(input)) input = {};
+      return { id: t.id || `call_${Date.now().toString(36)}_${i}`, name: t.name, input, ...(bad ? { bad } : {}) };
+    });
   }
 
   function errorText(status, text) {
@@ -155,12 +222,12 @@
   }
 
   // Sends one request and streams the text to onText. Returns { stop }; resolves `done`.
-  function send(req, onText, onNote) {
+  function send(req, onText, onNote, calls) {
     let stopped = false;
     let job = null;
     const ctrl = new AbortController();
     const parse = sseParser((d) => {
-      const t = eventText(d, onNote);
+      const t = eventText(d, onNote, calls);
       if (t) onText(t);
     });
     const done = (async () => {
@@ -279,7 +346,7 @@
       </div>
       <div class="chat-log" id="chatLog" aria-live="polite"></div>
       <form class="chat-form">
-        <label class="chat-share" title="Send the open notebook or block diagram with each question"><input type="checkbox" id="chatShare" autocomplete="off"> Share the open <span id="chatShareWhat">notebook</span></label>
+        <label class="chat-share" title="Send the open notebook or block diagram with each question, and let the assistant read, change (after your OK) and run your open files"><input type="checkbox" id="chatShare" autocomplete="off"> Share the open <span id="chatShareWhat">notebook</span></label>
         <div class="chat-input">
           <textarea id="chatInput" rows="2" placeholder="Ask about your code, a plot or a model…  (Enter sends, Shift+Enter: new line)"></textarea>
           <button type="submit" class="chat-send" id="chatSend" title="Send (Enter)" aria-label="Send">${icon("i-send")}</button>
@@ -328,7 +395,7 @@
     log.innerHTML = `<div class="chat-empty">
       <p>Ask questions about Numera code, your results or a block diagram.</p>
       ${configured ? "" : `<p>First choose a provider and a model: a local server such as Ollama or LM Studio, or a cloud service. <button type="button" class="link" data-act="settings">Open the settings</button></p>`}
-      <p class="hint">Tick <em>Share</em> to send the open notebook or diagram with your question. Nothing is shared otherwise.</p>
+      <p class="hint">Tick <em>Share</em> to send the open notebook or diagram with your question. Then the assistant can also read your open scripts, notebooks and block diagrams, propose changes that you apply or reject, and run code or a simulation to check its work. Nothing is shared otherwise.</p>
     </div>`;
   }
 
@@ -366,9 +433,64 @@
     // what became of proposed changes, so the model knows
     const told = outcomes.splice(0).map((o) => `(${o})`).join(" ");
     messages.push({ role: "user", content: told ? `${told}\n\n${text}` : text });
+    const asked = messages.length;
     addMessage("user", `<p>${esc(text).replace(/\n/g, "<br>")}</p>`);
-    const context = $("#chatShare", root).checked ? sharedContext() : null;
-    if (context) addMessage("note", `Shared: ${esc(context.kind)} “${esc(context.name)}”`);
+    const share = $("#chatShare", root).checked;
+    let context = share ? sharedContext() : null;
+    const target = context?.target;
+    if (context) addMessage("note", `Shared: ${esc(context.kind)} “${esc(context.name)}”${T() && !noTools ? " · the assistant may read, change and run open files" : ""}`);
+    let stopped = false;
+    let current = null; // the request streaming now
+    busy = {
+      stop() {
+        stopped = true;
+        current?.stop();
+        for (const f of [...waiting]) f(null); // cards waiting for a decision
+      },
+    };
+    setBusy(true);
+    try {
+      const { api_key } = provider() === "openai" && isLocal(baseUrl()) && !settings.has_key ? {} : await call("ai_settings", { with_key: true });
+      for (let round = 0; !stopped; round++) {
+        if (round >= MAX_ROUNDS) {
+          addMessage("note", `The assistant stopped after ${MAX_ROUNDS} steps. Ask it to go on if there is more to do.`);
+          break;
+        }
+        const tools = share && !noTools && !!T();
+        if (round > 0 && share) context = sharedContext() || context; // with the changes made so far
+        let r;
+        try {
+          r = await streamAnswer(api_key, context, tools, target, (s) => (current = s));
+        } catch (e) {
+          // a model or server without tools: ask again without them
+          if (tools && /tool|function/i.test(String(e.message || e)) && /support|unknown|invalid|not allowed|unrecognized|extra/i.test(String(e.message || e))) {
+            noTools = true;
+            addMessage("note", "This model cannot use tools here: it answers without reading or changing your files.");
+            round--;
+            continue;
+          }
+          throw e;
+        }
+        const calls = stopped ? [] : r.calls;
+        if (r.answer.trim() || calls.length) messages.push({ role: "assistant", content: r.answer, ...(calls.length ? { calls } : {}) });
+        if (!calls.length) break;
+        const results = [];
+        for (const c of calls) results.push(stopped ? { id: c.id, content: "Not done: the user stopped the assistant.", error: true } : await runTool(c));
+        messages.push({ role: "tool", results });
+      }
+    } catch (e) {
+      addMessage("error", `<p>${esc(e.message || e)}</p>`);
+    } finally {
+      // nothing came back at all: the question can be asked again
+      if (messages.length === asked) messages.pop();
+      busy = null;
+      setBusy(false);
+      input.focus();
+    }
+  }
+
+  // One answer of the model, streamed into a message of its own: { answer, calls }.
+  async function streamAnswer(key, context, tools, target, started) {
     const el = addMessage("assistant", `<p class="chat-wait">…</p>`);
     let answer = "";
     let frame = 0;
@@ -379,35 +501,31 @@
       const edits = [];
       el.innerHTML = renderMarkdown(answer, edits) || `<p class="chat-wait">…</p>`;
       // a proposal is shown once its block is complete
-      edits.forEach((e, i) => e.closed && renderEdit(el.querySelector(`.chat-edit[data-i="${i}"]`), e.code, context?.target));
+      edits.forEach((e, i) => e.closed && renderEdit(el.querySelector(`.chat-edit[data-i="${i}"]`), e.code, target));
       if (atEnd) log.scrollTop = log.scrollHeight;
     };
     const notes = [];
-    setBusy(true);
+    const acc = {};
     try {
-      const { api_key } = provider() === "openai" && isLocal(baseUrl()) && !settings.has_key ? {} : await call("ai_settings", { with_key: true });
-      const req = buildRequest(api_key, context);
-      const s = send(req, (t) => {
+      const s = send(buildRequest(key, context, tools), (t) => {
         answer += t;
         if (!frame) frame = requestAnimationFrame(draw);
-      }, (n) => notes.push(n));
-      busy = s;
+      }, (n) => notes.push(n), acc);
+      started(s);
       await s.done;
       if (frame) cancelAnimationFrame(frame);
-      draw();
-      if (!answer.trim() && !notes.length) notes.push("The model sent an empty answer.");
+      const calls = finishCalls(acc);
+      if (answer.trim()) draw();
+      else el.remove();
+      if (!answer.trim() && !calls.length && !notes.length) notes.push("The model sent an empty answer.");
+      return { answer, calls };
     } catch (e) {
       if (frame) cancelAnimationFrame(frame);
-      draw();
-      if (!answer) el.remove();
-      addMessage("error", `<p>${esc(e.message || e)}</p>`);
+      if (answer.trim()) draw();
+      else el.remove();
+      throw e;
     } finally {
       notes.forEach((n) => addMessage("note", esc(n)));
-      if (answer.trim()) messages.push({ role: "assistant", content: answer });
-      else messages.pop(); // nothing came back: the question can be asked again
-      busy = null;
-      setBusy(false);
-      input.focus();
     }
   }
 
@@ -470,6 +588,279 @@
     status("ok", "Applied. Ctrl/⌘ Z in the diagram takes it back.");
   }
 
+  // ------------------------------------------------------------ tools
+  // Each call gets a card in the conversation. Reading shows a line; a change shows its diff
+  // or list with Apply and Reject; a run shows what runs, asks first unless Settings say
+  // otherwise, and then its outcome. The model gets the result as text (JSON).
+  const waiting = new Set(); // resolvers of cards waiting for the user (Stop resolves them)
+  const app = () => window.NumeraApp?.assistant;
+  const diagrams = () => window.NumeraModelEditor?.assistant;
+  const askBeforeRun = () => window.NumeraSettings?.get("aiRun") !== "auto";
+
+  function toolCard(cls, html) {
+    const el = addMessage(`tool ${cls}`, html);
+    return el;
+  }
+  function toolLine(iconId, text) {
+    toolCard("line", `<p>${icon(iconId)}${text}</p>`);
+  }
+  /** Show buttons on a card and wait for one: resolves to its `data-tool` value, or null (Stop). */
+  function decide(card, buttons) {
+    const bar = document.createElement("div");
+    bar.className = "chat-edit-tools";
+    bar.innerHTML = buttons.map((b) => `<button type="button" data-tool="${b.act}"${b.primary ? ' class="primary"' : ""}${b.title ? ` title="${esc(b.title)}"` : ""}>${b.icon ? icon(b.icon) : ""}${esc(b.label)}</button>`).join("");
+    card.querySelector(".chat-edit").appendChild(bar);
+    const log = $("#chatLog", root);
+    log.scrollTop = log.scrollHeight;
+    return new Promise((resolve) => {
+      const done = (v) => {
+        waiting.delete(done);
+        bar.querySelectorAll("button").forEach((b) => (b.disabled = true));
+        card.querySelector(".chat-edit").classList.add("decided");
+        resolve(v);
+      };
+      waiting.add(done);
+      bar.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-tool]");
+        if (b && !b.disabled) done(b.dataset.tool);
+      });
+    });
+  }
+  function cardStatus(card, cls, html) {
+    const box = card.querySelector(".chat-edit");
+    box.querySelector(".chat-edit-status")?.remove();
+    box.insertAdjacentHTML("beforeend", `<p class="chat-edit-status ${cls}">${html}</p>`);
+    return box.lastElementChild;
+  }
+  const ok = (c, value) => ({ id: c.id, content: typeof value === "string" ? value : JSON.stringify(value) });
+  const fail = (c, msg) => ({ id: c.id, content: `Error: ${msg}`, error: true });
+
+  /** The file a tool means: { kind: "doc", doc } or { kind: "diagram", target }. */
+  function resolveFile(ref, want) {
+    const a = app();
+    const ds = diagrams();
+    const given = ref != null && String(ref).trim() !== "";
+    const inView = window.NumeraApp?.chatContext?.(true)?.kind === "block diagram" ? "diagram" : "doc";
+    const tryDoc = () => { const d = a?.find(given ? ref : null); return d ? { kind: "doc", doc: d } : null; };
+    const tryDiagram = () => { const t = ds?.target(given ? ref : null); return t ? { kind: "diagram", target: t } : null; };
+    const order = want === "diagram" ? [tryDiagram] : want === "doc" ? [tryDoc] : given || inView === "doc" ? [tryDoc, tryDiagram] : [tryDiagram, tryDoc];
+    for (const f of order) { const r = f(); if (r) return r; }
+    const away = window.ModelView?.awayName?.();
+    if (want === "diagram" || (given && /\.nsim$/i.test(ref))) {
+      throw new Error(away ? `the block diagram “${away}” is in a window of its own: ask the user to bring it back (View › Simulation in Separate Window) so you can work on it` : given ? `no open block diagram is called “${ref}”` : "no block diagram is open");
+    }
+    throw new Error(given ? `no open file is called “${ref}”: list_open_files names them` : "no file is open");
+  }
+
+  async function runTool(c) {
+    if (c.bad) return fail(c, `the arguments are not valid JSON (${c.bad}); send them again`);
+    const a = c.input;
+    try {
+      switch (c.name) {
+        case "list_open_files": {
+          toolLine("i-open", "Looked at the open files");
+          const away = window.ModelView?.awayName?.();
+          return ok(c, { notebooks_and_scripts: app()?.list() || [], block_diagrams: diagrams()?.list() || [], ...(away ? { note: `the block diagram “${away}” is in a window of its own, out of reach of the tools` } : {}) });
+        }
+        case "read_file": return ok(c, readFile(a.file));
+        case "edit_file": return await editFile(c);
+        case "edit_diagram": return await editDiagram(c);
+        case "run_code":
+        case "run_cells":
+        case "simulate": return await runSomething(c);
+        default: return fail(c, `there is no tool “${c.name}”`);
+      }
+    } catch (e) {
+      toolLine("i-close", `${esc(c.name)}: ${esc(e.message || e)}`);
+      return fail(c, e.message || String(e));
+    }
+  }
+
+  function readFile(ref) {
+    const f = resolveFile(ref);
+    if (f.kind === "diagram") {
+      toolLine("i-model", `Read the block diagram “${esc(f.target.name)}”`);
+      return { file: { name: f.target.name, path: f.target.path, kind: "block diagram" }, model: diagrams().read(f.target) };
+    }
+    const info = app().describe(f.doc);
+    const cells = app().cells(info.id);
+    toolLine(info.script ? "i-script" : "i-notebook", `Read ${esc(info.kind)} “${esc(info.name)}”`);
+    const clip = T().clip;
+    const out = {
+      file: { id: info.id, name: info.name, kind: info.kind },
+      cells: cells.map((x, i) => ({ cell: i + 1, ...x, ...(x.output ? { output: clip(x.output, 2000) } : {}) })),
+    };
+    if (info.script) out.text = T().joinScript(cells);
+    return out;
+  }
+
+  // the diff of a planned change, cell by cell
+  function diffHtml(blocks) {
+    return blocks.map((b) =>
+      `<div class="chat-diff"><div class="chat-diff-head">${esc(b.title)}</div><pre>` +
+      b.diff.map((l) => (l.t === "…" ? `<span class="gap">⋯ ${l.n} unchanged line${l.n > 1 ? "s" : ""}</span>` : `<span class="${l.t === "+" ? "add" : l.t === "-" ? "del" : ""}">${esc(l.t === " " ? "  " : l.t + " ")}${esc(l.s)}</span>`)).join("") +
+      `</pre></div>`).join("");
+  }
+
+  async function editFile(c) {
+    const a = c.input;
+    const f = resolveFile(a.file, "doc");
+    const info = app().describe(f.doc);
+    if (info.lang) throw new Error("C source files are not changed by the assistant");
+    const before = app().cells(info.id).map((x) => ({ kind: x.kind, source: x.source }));
+    const plan = T().planCells(before, a, info.script);
+    const card = toolCard("change",
+      `<div class="chat-edit"><p class="chat-edit-head">${icon(info.script ? "i-script" : "i-notebook")}Change to “${esc(info.name)}”</p>` +
+      (a.summary ? `<p>${esc(String(a.summary))}</p>` : "") +
+      (plan.lines.some((l) => l.error) ? `<ul>${plan.lines.map((l) => `<li class="${l.error ? "err" : ""}">${esc(l.text)}${l.error ? `<span>${esc(l.error)}</span>` : ""}</li>`).join("")}</ul>` : "") +
+      (plan.error ? `<p class="chat-edit-err">${esc(plan.error)}</p>` : diffHtml(T().previewCells(before, plan))) +
+      `</div>`);
+    if (plan.error) {
+      card.querySelector(".chat-edit").classList.add("decided");
+      return fail(c, `not applied: ${plan.error}`);
+    }
+    if (!plan.cells.some((p, i) => p.orig !== i || p.source !== before[p.orig]?.source || p.kind !== before[p.orig]?.kind) && plan.cells.length === before.length) {
+      card.querySelector(".chat-edit").classList.add("decided");
+      cardStatus(card, "", "Nothing to change.");
+      return ok(c, "Nothing changed: the file already reads like this.");
+    }
+    const choice = await decide(card, [
+      { act: "apply", label: "Apply", icon: "i-check", primary: true, title: "Change the file (it is marked as unsaved; Undo takes it back)" },
+      { act: "reject", label: "Reject", icon: "i-close", title: "Leave the file as it is" },
+    ]);
+    if (choice !== "apply") {
+      card.querySelector(".chat-edit").classList.add("rejected");
+      cardStatus(card, "", choice ? "Rejected: the file was not changed." : "Stopped: the file was not changed.");
+      return ok(c, choice ? "The user rejected this change: the file was not changed. Ask what they would like instead, or try another way." : "The user stopped the assistant: the file was not changed.");
+    }
+    // the file may have changed while the card waited
+    const now = app().cells(info.id).map((x) => ({ kind: x.kind, source: x.source }));
+    const plan2 = JSON.stringify(now) === JSON.stringify(before) ? plan : T().planCells(now, a, info.script);
+    if (plan2.error) {
+      cardStatus(card, "err", `Not applied: the file has changed since (${esc(plan2.error)}).`);
+      return fail(c, `not applied: the file changed while the user looked (${plan2.error}); read it again`);
+    }
+    const old = app().apply(info.id, plan2.cells);
+    card.querySelector(".chat-edit").classList.add("applied");
+    const st = cardStatus(card, "ok", `Applied. <button type="button" class="link" data-tool="undo">Undo</button> <span class="hint">(or Ctrl/⌘ Z in a changed cell)</span>`);
+    st.querySelector("button").addEventListener("click", (e) => {
+      app().restore(info.id, old);
+      e.target.closest("p").innerHTML = "Undone: the file is as it was before this change.";
+      outcomes.push(`The user undid your change to ${info.name}.`);
+    }, { once: true });
+    const structural = plan2.cells.length !== before.length || plan2.cells.some((p, i) => p.orig !== i);
+    return ok(c, `The user applied the change to ${info.name} (not saved yet). It has ${plan2.cells.length} cells now${structural ? "; cell numbers have changed, read the file again before changing cells by number" : ""}.`);
+  }
+
+  async function editDiagram(c) {
+    const a = c.input;
+    const f = resolveFile(a.file, "diagram");
+    const ed = window.NumeraModelEditor;
+    const edit = { summary: a.summary, changes: Array.isArray(a.changes) ? a.changes : [] };
+    if (!edit.changes.length) throw new Error("give `changes`");
+    const check = ed.checkProposal(edit, f.target);
+    const lines = check.lines || [];
+    const card = toolCard("change",
+      `<div class="chat-edit"><p class="chat-edit-head">${icon("i-model")}Change to “${esc(f.target.name)}”</p>` +
+      (edit.summary ? `<p>${esc(String(edit.summary))}</p>` : "") +
+      (lines.length ? `<ul>${lines.map((l) => `<li class="${l.error ? "err" : l.warn ? "warn" : ""}">${esc(l.text)}${l.error ? `<span>${esc(l.error)}</span>` : l.warn ? `<span>${esc(l.warn)}</span>` : ""}</li>`).join("")}</ul>` : "") +
+      (check.error ? `<p class="chat-edit-err">${esc(check.error)}</p>` : "") +
+      `<details><summary>JSON</summary><pre><code>${esc(JSON.stringify(edit.changes, null, 1))}</code></pre></details></div>`);
+    if (check.error) {
+      card.querySelector(".chat-edit").classList.add("decided");
+      const errs = lines.filter((l) => l.error).map((l) => `${l.text}: ${l.error}`);
+      return fail(c, `not applied: ${errs.length ? errs.join("; ") : check.error}`);
+    }
+    const choice = await decide(card, [
+      { act: "apply", label: "Apply", icon: "i-check", primary: true, title: "Change the diagram (one undo step)" },
+      { act: "reject", label: "Reject", icon: "i-close", title: "Leave the diagram as it is" },
+    ]);
+    if (choice !== "apply") {
+      card.querySelector(".chat-edit").classList.add("rejected");
+      cardStatus(card, "", choice ? "Rejected: the diagram was not changed." : "Stopped: the diagram was not changed.");
+      return ok(c, choice ? "The user rejected this change: the diagram was not changed." : "The user stopped the assistant: the diagram was not changed.");
+    }
+    showDiagram();
+    const r = ed.applyProposal(edit, f.target);
+    if (r.error) {
+      cardStatus(card, "err", `Not applied: ${esc(r.error)}.`);
+      return fail(c, `not applied: ${r.error}`);
+    }
+    card.querySelector(".chat-edit").classList.add("applied");
+    cardStatus(card, "ok", "Applied. Ctrl/⌘ Z in the diagram takes it back.");
+    return ok(c, `The user applied the change to ${f.target.name} (not saved yet).`);
+  }
+  // the diagram in view, beside the notebook if they are side by side
+  function showDiagram() {
+    const mv = window.ModelView;
+    if (mv && document.body.dataset.view === "notebook") mv.show("model");
+  }
+
+  async function runSomething(c) {
+    const a = c.input;
+    let what;
+    let f = null;
+    if (c.name === "run_code") {
+      if (!String(a.code || "").trim()) throw new Error("`code` is empty");
+      what = `<p class="chat-edit-head">${icon("i-play")}Run in the console</p><pre class="chat-run-code"><code>${esc(String(a.code).trim())}</code></pre>`;
+    } else if (c.name === "run_cells") {
+      f = resolveFile(a.file, "doc");
+      const info = app().describe(f.doc);
+      const cells = Array.isArray(a.cells) && a.cells.length ? a.cells : null;
+      what = `<p class="chat-edit-head">${icon("i-play")}Run ${cells ? `cell${cells.length > 1 ? "s" : ""} ${esc(cells.join(", "))} of` : "all cells of"} “${esc(info.name)}”</p>`;
+      f.info = info;
+      f.cells = cells;
+    } else {
+      f = resolveFile(a.file, "diagram");
+      what = `<p class="chat-edit-head">${icon("i-play")}Simulate “${esc(f.target.name)}”</p>`;
+    }
+    const card = toolCard("run", `<div class="chat-edit">${what}</div>`);
+    if (askBeforeRun()) {
+      const choice = await decide(card, [
+        { act: "run", label: c.name === "simulate" ? "Simulate" : "Run", icon: "i-play", primary: true },
+        { act: "skip", label: "Don't run", icon: "i-close" },
+        { act: "always", label: "Always run", title: "Run what the assistant asks without asking first (Settings › AI assistant)" },
+      ]);
+      if (choice === "always") window.NumeraSettings?.set("aiRun", "auto");
+      if (choice !== "run" && choice !== "always") {
+        card.querySelector(".chat-edit").classList.add("rejected");
+        cardStatus(card, "", choice ? "Not run." : "Stopped: not run.");
+        return ok(c, choice ? "The user chose not to run this." : "The user stopped the assistant: nothing ran.");
+      }
+    }
+    card.querySelector(".chat-edit").classList.add("decided");
+    const st = cardStatus(card, "", "Running…");
+    const show = (ok2, text, detail) => {
+      st.className = `chat-edit-status ${ok2 ? "ok" : "err"}`;
+      st.innerHTML = esc(text) + (detail ? `<details><summary>Output</summary><pre>${esc(detail)}</pre></details>` : "");
+    };
+    const clip = T().clip;
+    if (c.name === "run_code") {
+      const r = await app().console(a.code);
+      const out = { output: clip(r.output || "") };
+      if (r.error) out.error = r.error.message || String(r.error);
+      if (r.figures?.length) out.plots = r.figures.length;
+      show(!r.error, r.error ? `Error: ${out.error}` : `Done${out.plots ? `, ${out.plots} plot${out.plots > 1 ? "s" : ""}` : ""}.`, r.output?.trim() ? r.output : "");
+      return ok(c, out);
+    }
+    if (c.name === "run_cells") {
+      const res = await app().run(f.info.id, f.cells);
+      const err = res.find((x) => x.error);
+      const text = res.map((x) => [x.output, x.error].filter(Boolean).join("\n")).filter(Boolean).join("\n");
+      show(!err, err ? `Error in cell ${err.cell}: ${err.error}` : `Ran ${res.length} cell${res.length === 1 ? "" : "s"}.`, text);
+      return ok(c, { cells: res.map((x) => ({ ...x, ...(x.output ? { output: clip(x.output, 2000) } : {}) })) });
+    }
+    showDiagram();
+    const r = await diagrams().simulate(f.target);
+    if (r.error) {
+      show(false, `Error: ${r.error}`);
+      return ok(c, { error: r.error });
+    }
+    const sum = T().summarizeSim(r.result);
+    show(true, `Simulated to t = ${sum.t_end} (${sum.points} points${sum.plots ? `, ${sum.plots} plot${sum.plots > 1 ? "s" : ""}` : ""}).`);
+    return ok(c, sum);
+  }
+
   async function onClick(e) {
     const btn = e.target.closest("[data-act]");
     if (!btn) return;
@@ -481,6 +872,7 @@
       stop();
       messages.length = 0;
       outcomes.length = 0;
+      noTools = false;
       $("#chatLog", root).innerHTML = "";
       showEmpty();
       return $("#chatInput", root).focus();
@@ -534,6 +926,11 @@
       <label class="row stacked">Model <span class="folder-row"><input name="aiModel" list="aiModels" value="${esc(settings.model || "")}" placeholder="${esc(PROVIDERS[p].model || "e.g. llama3.2, qwen2.5-coder")}" spellcheck="false" autocomplete="off"><button type="button" data-ai="models" title="Ask the server which models it has">List</button></span></label>
       <datalist id="aiModels"></datalist>
       <label class="row stacked">API key <input name="aiKey" type="password" value="" placeholder="${settings.has_key ? `saved ${esc(settings.key_hint || "")} · type to replace` : p === "openai" ? "not needed for local servers" : "required"}" autocomplete="off" spellcheck="false"></label>
+      <label class="row stacked">Running code and simulations the assistant asks for <select name="aiRun">
+        <option value="ask"${window.NumeraSettings?.get("aiRun") !== "auto" ? " selected" : ""}>Ask me each time</option>
+        <option value="auto"${window.NumeraSettings?.get("aiRun") === "auto" ? " selected" : ""}>Run without asking</option>
+      </select></label>
+      <p class="hint">Changes to your files are always shown first, for you to apply or reject.</p>
       <div class="ai-actions">
         ${settings.has_key ? `<button type="button" class="link" data-ai="forget">Forget the key</button>` : ""}
         <span class="ai-status" role="status"></span>
@@ -554,6 +951,7 @@
     };
     fs.addEventListener("change", async (e) => {
       const t = e.target;
+      if (t.name === "aiRun") return window.NumeraSettings?.set("aiRun", t.value);
       if (t.name === "aiProvider") {
         // another provider: its own defaults, the key forgotten (it belongs to the old one)
         await save({ provider: t.value, base_url: "", model: "", api_key: "" });
@@ -632,5 +1030,5 @@
     document.addEventListener("pointerup", () => root && updateHead(), true);
   });
 
-  window.NumeraChat = { toggle, renderSettings, _test: { renderMarkdown, eventText, sseParser, buildRequest } };
+  window.NumeraChat = { toggle, renderSettings, _test: { renderMarkdown, eventText, sseParser, buildRequest, finishCalls, messages } };
 })();

@@ -4267,8 +4267,36 @@
     return [t, { label: LABEL[t] || t, ...ports, params: p }];
   }));
 
+  /** For the assistant's tools (chat.js): the open diagrams, read one, simulate one. */
+  const assistant = {
+    list: () => tabs.map((t, i) => tabState(i)).map((s, i) => s?.model && { name: tabName(s), path: s.path || null, unsaved: !!s.dirty, in_view: i === cur && isOpen(), running: !!s.job }).filter(Boolean),
+    /** { path, name } of a diagram by name or path; none given: the one in view. */
+    target(ref) {
+      const r = ref == null ? "" : String(ref).trim();
+      const i = r ? tabs.findIndex((t, k) => { const s = tabState(k); return s?.model && (s.path === r || tabName(s) === r); }) : cur;
+      const s = i >= 0 && tabState(i);
+      return s?.model ? { path: s.path || null, name: tabName(s) } : null;
+    },
+    read(target) {
+      const i = tabFor(target);
+      return i < 0 ? null : JSON.parse(JSON.stringify(tabState(i).model));
+    },
+    /** Simulate as the Simulate button does and wait for the end: { result } or { error }. */
+    async simulate(target) {
+      const i = tabFor(target);
+      if (i < 0) return { error: `“${target?.name || "the diagram"}” is not open any more` };
+      switchTab(i);
+      reveal();
+      if (st.job) return { error: "a simulation of this diagram is running already: wait for it or press Stop" };
+      if (realtime.on && realtime.forever) return { error: "the diagram is set to simulate in real time until stopped: turn real time off to simulate it from here" };
+      const s = st;
+      await simulate();
+      return s.error ? { error: s.error } : s.result ? { result: s.result } : { error: s.live?.stopped ? "the simulation was stopped" : "the simulation gave no result" };
+    },
+  };
+
   window.NumeraModelEditor = {
-    checkProposal, applyProposal, catalog,
+    checkProposal, applyProposal, catalog, assistant,
     open, create, blank, save, close, isOpen, hasModel, reveal, hide, drop,
     exportState, stateNow, importState, resume,
     /** The diagram alone, without undo steps and results: what a lost window leaves behind. */
