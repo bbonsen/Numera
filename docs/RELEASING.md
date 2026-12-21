@@ -1,10 +1,10 @@
 # Releasing Numera
 
-The macOS builds are made on a Mac with [`scripts/release-local.sh`](../scripts/release-local.sh),
-and Windows and Linux by [`.github/workflows/release.yml`](../.github/workflows/release.yml), which
-runs only by hand. (GitHub bills Actions minutes on a private repository, macOS minutes at ten
-times the Linux rate; on a public repository they are free, and the workflow can build all four
-platforms again.) Together they build:
+Releases are built by [`.github/workflows/release.yml`](../.github/workflows/release.yml) when a
+`v*` tag is pushed (Actions minutes are free for this public repository).
+[`scripts/release-local.sh`](../scripts/release-local.sh) can build the macOS part on a Mac
+instead, for example to sign it with a certificate that is not in the repository secrets. They
+build:
 
 | Platform | Desktop app | Command-line tool |
 |---|---|---|
@@ -186,9 +186,12 @@ GitHub secrets cannot be read back. Secrets are not passed to workflows triggere
    git push origin v0.2.0
    ```
 
-   A tag with a `-` (`v0.2.0-alpha.3`, `v0.2.0-rc.1`) becomes a pre-release. Pushing a tag no
-   longer starts a build.
-3. Build the macOS app and CLI on a Mac and upload them (this creates the release):
+   A tag with a `-` (`v0.2.0-alpha.3`, `v0.2.0-rc.1`) becomes a pre-release. The push starts the
+   Release workflow, which builds every platform; follow it under *Actions → Release*. The
+   release is created first, each platform adds its assets as it finishes, and the **Checksums**
+   job adds `SHA256SUMS.txt` last.
+3. Optional, to build the macOS part on a Mac instead (this also creates the release when it
+   does not exist yet):
 
    ```bash
    scripts/release-local.sh v0.2.0
@@ -199,10 +202,9 @@ GitHub secrets cannot be read back. Secrets are not passed to workflows triggere
    assets it did not build. `--dry-run` builds without uploading. For a signed and notarized
    build, set `APPLE_SIGNING_IDENTITY` and the notarization variables first (section 2 lists them);
    without them it signs ad hoc.
-4. Windows and Linux: *Actions → Release → Run workflow*, with the tag and **windows-linux**. The
-   **Checksums** job then recomputes `SHA256SUMS.txt` over every asset, and the summary page lists
-   what was signed. **all** builds every platform on GitHub, **macos** only the Macs. Running it
-   again for a tag replaces that tag's assets.
+4. To rebuild an existing tag (after adding secrets, or when one platform failed): *Actions →
+   Release → Run workflow*, with the tag and **all**, **windows-linux** or **macos**. That tag's
+   assets are replaced, and the **Checksums** job recomputes `SHA256SUMS.txt` over every asset.
 5. Edit the generated release notes if needed.
 
 ## 4. Verifying a release

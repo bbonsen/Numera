@@ -1,8 +1,8 @@
 name: CI
 
-# Runs on pull requests and by hand. Not on every push to main while the repository is private
-# (Actions minutes are billed then); run `cargo test` locally before pushing.
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

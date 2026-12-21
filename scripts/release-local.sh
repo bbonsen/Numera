@@ -9,8 +9,8 @@
 #
 # The tag must exist on GitHub (git tag -a v0.3.0 -m "Numera 0.3.0" && git push origin v0.3.0).
 # The release is created if it does not exist yet: a pre-release when the tag has a "-".
-# Windows and Linux are built by the Release workflow, run by hand with "windows-linux"
-# (see docs/RELEASING.md).
+# A pushed tag also starts the Release workflow, which builds every platform; run this script
+# when the macOS part should come from this Mac instead (see docs/RELEASING.md).
 #
 # Signing: with APPLE_SIGNING_IDENTITY set (and, for notarization, APPLE_ID, APPLE_PASSWORD
 # and APPLE_TEAM_ID, or APPLE_API_ISSUER, APPLE_API_KEY and APPLE_API_KEY_PATH), Tauri signs
@@ -99,4 +99,4 @@ if ! gh release view "$TAG" >/dev/null 2>&1; then
 fi
 gh release upload "$TAG" "$OUT"/* --clobber
 echo "Uploaded to $(gh release view "$TAG" --json url -q .url)"
-echo "Windows and Linux: run the Release workflow with tag $TAG and platforms windows-linux."
+echo "Windows and Linux come from the Release workflow (Actions → Release)."

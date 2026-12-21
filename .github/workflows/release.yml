@@ -1,10 +1,10 @@
 name: Release
 
 # Builds the desktop installers and CLI archives for macOS (Apple Silicon and Intel), Windows
-# and Linux, and attaches them to the GitHub release of the tag. Runs only by hand, for an
-# existing tag (Actions minutes on a private repository are billed; macOS builds are made
-# locally with scripts/release-local.sh). Choose "windows-linux" to add the platforms a Mac
-# cannot build to a release made locally. Tags with a `-` (v0.2.0-alpha.1) become pre-releases.
+# and Linux, and attaches them to the GitHub release of the tag. Runs when a `v*` tag is pushed,
+# or by hand for an existing tag, where "windows-linux" or "macos" rebuilds only those platforms
+# (scripts/release-local.sh builds the macOS ones on a Mac instead). Tags with a `-`
+# (v0.2.0-alpha.1) become pre-releases.
 #
 # Signing is optional and switches itself on per platform when its secrets exist (see
 # docs/RELEASING.md): macOS Developer ID signing plus notarization and stapling, Windows
@@ -13,6 +13,8 @@ name: Release
 # unsigned, as before. Each job writes which artifacts were signed to its log and summary.
 
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
