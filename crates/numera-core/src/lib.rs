@@ -25,6 +25,7 @@ pub mod matrix;
 pub mod handles;
 pub mod notebook;
 pub mod options;
+pub mod optim;
 pub mod parser;
 pub mod plot;
 mod search_path;

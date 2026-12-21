@@ -100,6 +100,7 @@ impl Interpreter {
         crate::complex::register(&mut it);
         crate::symbolic::register(&mut it);
         crate::time::register(&mut it);
+        crate::optim::register(&mut it);
         it
     }
 

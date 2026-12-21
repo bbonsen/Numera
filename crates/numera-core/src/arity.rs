@@ -46,6 +46,14 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "lqe" | "idare" | "ultidyn" | "dlqrfinite" => 6,
         "icare" | "lqrfinite" => 7,
         "lsim" => 8,
+        // root finding and optimization
+        "optimget" | "fzero" | "fminsearch" | "fminunc" | "fsolve" | "lsqnonneg" => 3,
+        "fminbnd" => 4,
+        "lsqnonlin" => 5,
+        "lsqcurvefit" => 7,
+        "linprog" => 8,
+        "quadprog" | "fmincon" => 10,
+        "optimset" | "optimoptions" => return Some(None),
         "Inf" | "inf" | "NaN" | "nan" | "true" | "false" | "zeros" | "ones" | "eye" | "rand" | "randn" | "cell" | "strings" | "NaT" | "reshape" | "repmat" |
         "horzcat" | "sprintf" | "fprintf" | "printf" | "error" | "feval" | "clear" | "struct" | "cellfun" | "arrayfun" | "isequal" | "deal" | "strcat" |
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
