@@ -528,7 +528,9 @@ mod tests {
         assert_eq!(fixed_offset("Europe/Paris"), None);
         assert_eq!(zone("+05:30").unwrap().name, "+05:30");
         assert!(zone("../etc/passwd").is_err());
-        assert!(zone("Mars/Olympus_Mons").unwrap_err().hint.unwrap().contains("Europe/Amsterdam"));
+        // without a time zone database (Windows) the hint is to use a fixed offset
+        let hint = zone("Mars/Olympus_Mons").unwrap_err().hint.unwrap();
+        assert!(hint.contains("Europe/Amsterdam") || hint.contains("fixed offset"), "{hint}");
     }
 
     /// Uses the system database where there is one.

@@ -46,7 +46,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake gcc-arm-none-eabi libnewlib-arm-none-eabi
           echo NUMERA_REQUIRE_ARM=1 >> "$GITHUB_ENV"
       - name: Tests
-        run: cargo test --workspace --exclude numera-app
+        # every failure at once, not only the first test binary's
+        run: cargo test --workspace --exclude numera-app --no-fail-fast
       - name: Clippy
         if: runner.os == 'Linux'
         run: cargo clippy --workspace --exclude numera-app --all-targets -- -D warnings
