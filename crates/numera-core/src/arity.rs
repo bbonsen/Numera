@@ -10,6 +10,9 @@ use crate::error::{Error, Result};
 /// The most arguments a builtin takes; None for a function that checks them itself.
 /// `Some(None)` is a listed function without a limit, `None` an unlisted one.
 fn max_args(name: &str) -> Option<Option<usize>> {
+    if let Some(n) = crate::stats::max_args(name) {
+        return Some(n);
+    }
     Some(Some(match name {
         "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "toc" | "lasterr" | "path" | "gcf" | "inputParser" => 0,
         // containers.Map, inputParser and type checks (language)

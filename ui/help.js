@@ -11,6 +11,8 @@
     ["Workspace & output", "help disp printf fprintf sprintf num2str str2num mat2str class exist who whos clear clc tic toc error rethrow lasterr feval run cd pwd addpath rmpath path which"],
     ["Constants", "pi e eps Inf inf NaN nan true false"],
     ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double"],
+    ["Sets", "unique ismember union intersect setdiff setxor"],
+    ["Regular expressions & padding", "regexp regexpi regexprep pad strip"],
     ["Creating & shaping arrays", "zeros ones eye rand randn rng linspace meshgrid repmat diag reshape horzcat transpose size length numel isempty find sort"],
     ["Structs & cells", "struct fieldnames isfield rmfield getfield setfield isstruct struct2cell cell iscell iscellstr cellfun arrayfun num2cell cell2mat deal"],
     ["Maps & argument parsing", "containers.Map keys values isKey remove inputParser addRequired addOptional addParameter addParamValue parse"],
@@ -18,6 +20,9 @@
     ["Complex numbers", "i j complex real imag conj angle isreal iscomplex"],
     ["Elementary math", "abs sign sqrt exp log log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh hypot floor ceil round fix mod rem deg2rad rad2deg isnan xor isequal"],
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
+    ["Statistics & regression", "mode prctile quantile iqr skewness kurtosis zscore cov corrcoef cummax cummin movmean movmedian movsum movmax movmin movstd movvar randi randperm regress fitlm"],
+    ["Special functions", "gamma gammaln gammainc beta betaln betainc psi erfinv erfcinv factorial nchoosek besselj bessely besseli besselk"],
+    ["Probability distributions", "normpdf normcdf norminv tpdf tcdf tinv chi2pdf chi2cdf chi2inv fpdf fcdf finv exppdf expcdf expinv unifpdf unifcdf poisspdf poisscdf binopdf binocdf"],
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol ldl pinv expm logm sqrtm funm schur hess qz balance null orth rref subspace givens triu tril kron blkdiag sylvester linsolve lsqminnorm lsqnonneg dot cross"],
     ["Special matrices", "toeplitz hankel vander compan hilb magic circshift"],
     ["Polynomials, integrals & ODEs", "poly roots polyval conv trapz ode45"],
@@ -254,6 +259,42 @@ L = logm(A);  norm(expm(L) - A)
 C = funm(A, @cos)</pre>
 <p><code>sylvester(A, B, C)</code> solves <code>A*X + X*B = C</code>. Test matrices: <code>magic</code>, <code>hilb</code>,
 <code>toeplitz</code>, <code>hankel</code>, <code>vander</code>, <code>compan</code>.</p>`,
+    },
+    {
+      id: "statistics",
+      title: "Statistics, sets & text",
+      html: `
+<p>Statistics work down the columns of a matrix (or along a vector); give a dimension to work along rows.
+Percentiles, <code>mode</code>, <code>skewness</code> and <code>kurtosis</code> skip NaN.</p>
+<pre class="ex">rng(1);                          % repeatable random numbers
+x = randn(200, 1) * 2 + 10;
+[mean(x) median(x) mode(round(x))]
+prctile(x, [5 50 95])
+iqr(x), skewness(x), kurtosis(x)
+plot(movmean(x, 20))</pre>
+<h3>Regression</h3>
+<pre class="ex">t = (1:20)';  y = 3 + 0.5*t + randn(20, 1);
+[b, bint, r, rint, stats] = regress(y, [ones(20, 1) t])   % bint: 95% intervals
+mdl = fitlm(t, y);  mdl.Coefficients                      % estimates, SE, t and p
+corrcoef(t, y)</pre>
+<h3>Distributions and special functions</h3>
+<pre class="ex">tinv(0.975, 10)        % critical t value for a 95% interval
+1 - normcdf(1.96)      % upper tail
+chi2inv(0.95, 2), binopdf(0:3, 3, 0.5)
+gamma(0.5)^2, besselj(0, 2.4048), nchoosek(10, 3)</pre>
+<h3>Sets</h3>
+<pre class="ex">[c, ia, ic] = unique([3 1 2 3 1])      % c = a(ia), a = c(ic)
+unique([3 1 2 3 1], "stable")
+[tf, loc] = ismember(["b" "x"], ["a" "b" "c"])
+union([1 3], [2 3]), intersect({'a', 'b'}, {'b', 'c'}), setdiff(1:6, [2 4])</pre>
+<p>They take numbers, text (strings, string arrays, cell arrays of text), matrix rows with <code>"rows"</code>, and table rows.</p>
+<h3>Regular expressions</h3>
+<pre class="ex">regexp('x=12, y=345', '\\d+', 'match')
+tok = regexp('key=value', '(\\w+)=(\\w+)', 'tokens', 'once')
+n = regexp('2024-03-01', '(?<year>\\d+)-(?<month>\\d+)', 'names')
+regexprep('hello world', '(\\w+) (\\w+)', '$2 $1')</pre>
+<p>MATLAB's syntax: lookaround, backreferences, named tokens and the word anchors <code>\\&lt;</code> and <code>\\&gt;</code>.
+Positions count characters from 1.</p>`,
     },
     {
       id: "symbolic",

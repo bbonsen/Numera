@@ -62,6 +62,12 @@ pub fn to_strings(v: &Value) -> Result<(usize, usize, Vec<String>)> {
     if let Some(e) = elems(v) {
         return Ok(e);
     }
+    // a cell array of text ({'a', 'b'}), as MATLAB's string functions take it
+    if let Value::Cell(c) = v {
+        if let Some(d) = c.data.iter().map(|x| x.text().map(str::to_string)).collect::<Option<Vec<_>>>() {
+            return Ok((c.rows, c.cols, d));
+        }
+    }
     let m = v.to_matrix()?;
     Ok((m.rows, m.cols, m.data.iter().map(|&x| short_num(x)).collect()))
 }
@@ -234,6 +240,8 @@ const RAW_CHAR: &[&str] = &[
     "disp", "display", "whos",
     "containers.Map", "isKey", "keys", "values", "remove", "addRequired", "addOptional", "addParameter", "addParamValue", "parse",
     "assignin", "evalin", "eval", "feval", "inputParser",
+    // sets and regular expressions tell characters from strings themselves
+    "ismember", "union", "intersect", "setdiff", "setxor", "regexp", "regexpi", "regexprep",
 ];
 
 /// Builtins that keep their first argument raw (so `fliplr('abc')` stays characters) but

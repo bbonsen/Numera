@@ -209,6 +209,7 @@ const HELP_GUIDES: &[(&str, &str)] = &[
     ("plots", "Plots"),
     ("tables", "Tables & Data"),
     ("linalg", "Linear Algebra"),
+    ("statistics", "Statistics, Sets & Text"),
     ("symbolic", "Symbolic Math"),
     ("control", "Control Systems"),
     ("signals", "Signal Processing"),
