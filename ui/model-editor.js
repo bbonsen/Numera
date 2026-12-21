@@ -119,7 +119,7 @@
     signal_builder: "Signal builder", random_number: "Random number", xy_scope: "XY scope", terminator: "Terminator",
     to_workspace: "To workspace", to_file: "To file", transfer_fn: "Transfer fn", state_space: "State space", pid: "PID", transport_delay: "Transport delay",
     unit_delay: "Unit delay", discrete_integrator: "Discrete integrator", zoh: "Zero-order hold", discrete_tf: "Discrete tf",
-    scope: "Scope", outport: "Outport", subsystem: "Subsystem", display: "Display", led: "LED",
+    scope: "Scope", outport: "Outport", subsystem: "Subsystem", library_block: "Library block", display: "Display", led: "LED",
     multiport_switch: "Multiport switch",
     pulse: "Pulse", min_max: "MinMax", relational: "Relational", logic: "Logic", mux: "Mux", demux: "Demux",
     lookup1d: "1-D lookup", lookup2d: "2-D lookup", dead_zone: "Dead zone", quantizer: "Quantizer",
@@ -156,6 +156,7 @@
     inport: "input of the model or subsystem, port",
     outport: "output of the model or subsystem, port",
     subsystem: "a diagram inside a block",
+    library_block: "a block from a block library (a masked subsystem)",
     gain: "multiplies by a constant",
     sum: "adds and subtracts",
     product: "multiplies two signals",
@@ -380,6 +381,7 @@
       case "variable_delay": case "xy_scope": return 2;
       case "signal_builder": case "random_number": return 0;
       case "subsystem": return (b.blocks || []).filter((x) => x.type === "inport").length;
+      case "library_block": return libPorts(b, "inport").length;
       case "from_workspace": case "from_file": return 0;
       case "digital_in": case "analog_in": case "encoder": return b.sim_input ? 1 : 0;
       case "can_receive": case "serial_receive": case "i2c_read": case "spi_read": return b.sim_input ? (b.signals || []).length : 0;
@@ -397,6 +399,7 @@
     if (["can_receive", "serial_receive", "i2c_read", "spi_read"].includes(b.type)) return (b.signals || []).length + (b.status ? 2 : 0);
     if (b.type === "encoder") return 2;
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
+    if (b.type === "library_block") return libPorts(b, "outport").length;
     if (b.type === "demux") return b.outputs ?? 2;
     if (b.type === "script") return (b.outputs || []).length;
     if (b.type === "chart") return (b.outputs || []).length + outEvents(b).length + (b.state_output ? 1 : 0);
@@ -414,10 +417,12 @@
     if (b.type.endsWith("_transmit") || (b.type.endsWith("_receive") && b.sim_input)) return (b.signals || []).map((x) => x.name);
     if (b.type === "sum") return (String(b.signs).match(/[+-]/g) || []);
     if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "inport").map((x) => x.id);
+    if (b.type === "library_block") return libPorts(b, "inport");
     return [];
   };
   const outLabels = (b) => {
     if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "outport").map((x) => x.id);
+    if (b.type === "library_block") return libPorts(b, "outport");
     if (b.type === "encoder") return ["angle", "speed"];
     if (b.type.endsWith("_receive")) return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
     if (b.type === "script") return b.outputs || [];
@@ -500,6 +505,7 @@
       case "backlash": return `play ${fmt(b.width)}`;
       case "rate_limiter": return `+${fmt(b.rising ?? 1)}/${fmt(b.falling ?? -1)} /s`;
       case "subsystem": return `${b.blocks.length} blocks`;
+      case "library_block": return libSummary(b);
       case "digital_in": case "digital_out": case "analog_in": return b.pin || "no pin";
       case "pwm_out": return `${b.pin || "no pin"} ${b.frequency >= 1000 ? fmt(b.frequency / 1000) + "k" : fmt(b.frequency ?? 20000)}Hz`;
       case "encoder": return b.pin && b.pin_b ? `${b.pin} ${b.pin_b}` : "no pins";
@@ -565,6 +571,8 @@
     changed();
   }
   const changed = () => document.dispatchEvent(new CustomEvent("model-changed"));
+  // model documents: models, library block files and blocks of single-file libraries (x.nlib#block)
+  const MODEL_PATH = /(\.nmodel\.json|\.nblock|\.nlib#[A-Za-z_][A-Za-z0-9_]*)$/i;
   const fileName = () => (st.path ? st.path.split(/[\\/]/).pop() : `${st.model?.name || "model"}.nmodel.json`);
 
   // ------------------------------------------------------------ connections
@@ -642,9 +650,9 @@
   const rotOf = (b) => ((((b.rotation || 0) % 360) + 360) % 360) - ((((b.rotation || 0) % 360) + 360) % 90);
   const vertical = (b) => rotOf(b) % 180 !== 0;
   const isTri = (b) => b.type === "gain" && b.shape === "triangle";
-  const DEFAULT_W = { led: 60 };
+  const DEFAULT_W = { led: 60, library_block: 140 };
   const portsLen = (b) => 20 * Math.max(nInputs(b), nOutputs(b)) + 14;
-  const minH = (b) => Math.max(46, (vertical(b) ? 0 : portsLen(b)) + headerH(b));
+  const minH = (b) => Math.max(b.type === "library_block" ? 64 : 46, (vertical(b) ? 0 : portsLen(b)) + headerH(b));
   const minW = (b) => Math.max(MIN_W, vertical(b) ? portsLen(b) : 0);
   // Sum, Gain and Product can be drawn round (`shape: "circle"`): a round block takes its
   // second and third inputs on its bottom and top (`second_in: "top"` swaps them)
@@ -825,7 +833,8 @@
     // groups fold; the folded ones are remembered
     let folded = [];
     try { folded = JSON.parse(localStorage.getItem("numera.paletteFolded") || "[]"); } catch {}
-    const groups = [];
+    const groups = (st.palGroups = []);
+    st.palFolded = folded;
     for (const [group, types] of CATALOG) {
       const box = el("details", {}, pal);
       box.open = !folded.includes(group);
@@ -848,6 +857,7 @@
         });
       }
     }
+    el("div", { class: "pal-libs" }, pal);
     const none = el("div", { class: "hint hidden" }, pal, "No block matches.");
     const filter = () => {
       const words = find.value.toLowerCase().split(/\s+/).filter(Boolean);
@@ -871,6 +881,7 @@
       }
       none.classList.toggle("hidden", any);
     };
+    st.palFilter = filter;
     find.addEventListener("input", filter);
     find.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && find.value.trim()) pal.querySelector(".item:not(.hidden)")?.click();
@@ -1016,7 +1027,7 @@
       const sel = selIds().includes(b.id);
       const g = svgEl("g", { class: `me-block ${b.type}${sel ? " selected" : ""}`, "data-block": b.id, transform: `translate(${b.pos[0]} ${b.pos[1]})` }, gb);
       const title = svgEl("title", {}, g);
-      title.textContent = `${b.id} (${LABEL[b.type] || b.type})${b.type === "subsystem" || b.type === "chart" ? " — double-click to open" : ""}`;
+      title.textContent = b.type === "library_block" ? libTooltip(b) : `${b.id} (${LABEL[b.type] || b.type})${b.type === "subsystem" || b.type === "chart" ? " — double-click to open" : ""}`;
       const round = isRound(b), tri = isTri(b);
       if (tri) {
         // the triangle points to the output, as the block is turned
@@ -1033,10 +1044,11 @@
         const gl = svgEl("text", { class: "glyph" + (text.length > 2 ? " long" : ""), x: w / 2, y: h / 2, "text-anchor": "middle", "dominant-baseline": "central" }, g);
         gl.textContent = clip(text, Math.max(3, Math.round(w / 7)));
       } else {
-        svgEl("rect", { class: "body", width: w, height: h, rx: b.type === "subsystem" ? 3 : 7 }, g);
+        svgEl("rect", { class: "body", width: w, height: h, rx: b.type === "subsystem" || b.type === "library_block" ? 3 : 7 }, g);
         if (b.type === "subsystem") svgEl("rect", { class: "body", x: 4, y: 4, width: w - 8, height: h - 8, rx: 2, "fill-opacity": 0 }, g);
         const kind = svgEl("text", { class: "kind", x: w / 2, y: 13, "text-anchor": "middle" }, g);
-        kind.textContent = clip(LABEL[b.type] || b.type, Math.round(w / 6));
+        kind.textContent = clip(blockLabel(b), Math.round(w / 6));
+        if (b.type === "library_block") drawLibBlock(g, b, w, h);
       }
       if (b.type === "led") {
         const r = Math.max(6, Math.min(w, h - 14) / 2 - 7), c = ledColor(b);
@@ -1049,7 +1061,7 @@
         const ic = svgEl("svg", { class: "me-icon", viewBox: "0 0 24 24", x: (w - icon) / 2, y: (h + 16 - icon) / 2, width: icon, height: icon }, g);
         ic.innerHTML = ICONS[b.type];
       }
-      if (!round && !tri && b.type !== "led") {
+      if (!round && !tri && b.type !== "led" && b.type !== "library_block") {
         const sm = svgEl("text", { class: b.type === "display" ? "summary dvalue" : "summary", x: w / 2, y: headerH(b) ? (h + headerH(b)) / 2 + 4 : h / 2 + 10, "text-anchor": "middle" }, g);
         sm.textContent = ICON_ONLY.has(b.type) ? "" : clip(summary(b), Math.round((w - (headerH(b) ? 50 : 0)) / 6.8));
       }
@@ -1517,13 +1529,16 @@
       const n = selIds().length;
       el("h3", {}, box, `${n} blocks selected`);
       el("div", { class: "hint" }, box, "Drag one to move them all. Ctrl/⌘ C copies them with the wires between them, Ctrl/⌘ X cuts, Ctrl/⌘ V pastes, Ctrl/⌘ D duplicates, R turns them, Delete removes them. Shift or Ctrl/⌘ click adds or removes a block; Shift drag on the background draws a selection box.");
+      const row = el("div", { class: "row" }, box);
+      el("button", { onclick: () => groupSelection(), title: "Put the selected blocks in a subsystem; wires that cross its edge get inports and outports" }, row, "Make subsystem");
+      el("button", { onclick: () => { const sub = groupSelection(); if (sub) saveAsLibraryBlock(sub); }, title: "Put the selected blocks in a subsystem and save it as a block of a block library" }, row, "Save as library block…");
       return;
     }
     if (st.sel && st.sel.kind === "block") {
       const b = blockById(st.sel.id);
       if (!b) { st.sel = null; return renderProps(); }
       const h = el("h3", {}, box, b.id);
-      el("span", { class: "type" }, h, LABEL[b.type] || b.type);
+      el("span", { class: "type" }, h, blockLabel(b));
       field(box, "Name", b.id, (v) => {
         v = v.trim();
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(v)) throw new Error("letters, digits and _ only, not starting with a digit");
@@ -1531,6 +1546,7 @@
         if (v.includes("__")) throw new Error("double underscores are reserved for subsystem paths");
         mutate(() => { renameBlock(d, b.id, v); b.id = v; st.sel.id = v; });
       });
+      if (b.type === "library_block") return libraryProps(box, b, d);
       if (b.type === "script" || b.type === "chart") userProps(box, b, d);
       if (b.type in PIN_USE) { if (!boards) loadBoards(); pinField(box, b, "pin", b.type === "encoder" ? "Pin A" : "Pin"); }
       if (b.type === "encoder") pinField(box, b, "pin_b", "Pin B");
@@ -1616,7 +1632,13 @@
           { options: [["", "none"], ["rising", "rising"], ["falling", "falling"], ["either", "either"]], hint: PARAM_HINT.reset });
       }
       const row = el("div", { class: "row" }, box);
-      if (b.type === "subsystem") el("button", { onclick: () => enter(b.id) }, row, "Open subsystem");
+      if (b.type === "subsystem") {
+        el("button", { onclick: () => enter(b.id) }, row, "Open subsystem");
+        el("button", { onclick: () => saveAsLibraryBlock(b), title: "Save this subsystem as a block of a block library, with parameters set on each instance" }, row, "Save as library block…");
+      }
+      if (!["subsystem", "inport", "outport"].includes(b.type)) {
+        el("button", { onclick: () => { const sub = groupSelection(); if (sub) saveAsLibraryBlock(sub); }, title: "Put this block in a subsystem and save it as a block of a block library" }, row, "Save as library block…");
+      }
       if (b.type === "chart") el("button", { onclick: () => enterChart(b.id) }, row, "Open chart");
       el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete block");
       return;
@@ -1654,6 +1676,7 @@
       opt("atol", "Absolute tolerance atol", "1e-8");
       opt("max_step", "Max step [s]", "t_end / 10");
     }
+    if (!st.stack.length && m.mask) maskProps(box, m);
     if (!st.stack.length) {
       boardProps(box, m);
       field(box, "Init code", m.init || "", (s) => mutate(() => setOrDelete(m, "init", s.trim() ? s : undefined)), {
@@ -1674,8 +1697,366 @@
       Scroll or pinch to zoom, drag the background to pan.<br>Shift or Ctrl/⌘ click, or Shift drag on the background, selects several blocks; <kbd>Ctrl/⌘ A</kbd> selects all.<br><kbd>Ctrl/⌘ C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> copy, cut and paste blocks with the wires between them, <kbd>Ctrl/⌘ D</kbd> duplicates, <kbd>R</kbd> turns, <kbd>Del</kbd> deletes, <kbd>Ctrl/⌘ Z</kbd> undoes.`;
   }
 
+  // ------------------------------------------------------------ block libraries
+  // Libraries come from the kernel (list_libraries); each is a palette section of its own.
+  // An instance is { type: "library_block", library, block, params, copy }: it links to the
+  // library and keeps a copy of the definition, so the model still works without the library.
+  // The kernel refreshes the copies when a model is opened, checked or simulated.
+  let libs = null; // { libraries: [{ id, name, description, path, blocks: [{ name, title, path, definition }] }], errors, folders, user_folder }
+  const libPorts = (b, type) => (b.copy?.blocks || []).filter((x) => x.type === type).map((x) => x.id);
+  const libEntry = (lib, name) => libs?.libraries?.find((l) => l.id === lib)?.blocks.find((x) => x.name === name);
+  const libParams = (def) => def?.mask?.params || [];
+  const libTitle = (b) => b.copy?.mask?.title || b.block || "Library block";
+  const blockLabel = (b) => (b.type === "library_block" ? libTitle(b) : LABEL[b.type] || b.type);
+  const IMG_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9eE.,\s+-]+$/; // SVG path data only: nothing a shared library could run
+  const escHtml = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  /** "missing": no library and no copy; "unlinked": the library is not here, the copy is used. */
+  const libStatus = (b) => (!b.copy ? "missing" : libs && !libEntry(b.library, b.block) ? "unlinked" : "");
+  function libSummary(b) {
+    const p = b.params || {};
+    return libParams(b.copy).filter((x) => x.name in p).map((x) => `${x.name}=${vecText(p[x.name])}`).join(" ");
+  }
+  function libTooltip(b) {
+    const s = libStatus(b);
+    return `${b.id} (${b.library} ▸ ${b.block})${b.copy?.mask?.description ? "\n" + b.copy.mask.description : ""}` +
+      (s === "missing" ? "\nThe library is missing and the model holds no copy of this block." : s === "unlinked" ? "\nThe library is not here: the copy saved in the model is used." : "\nDouble-click to edit the library block.");
+  }
+  function libIconSvg(def) {
+    const img = def?.mask?.image;
+    if (img && IMG_RE.test(img)) return `<svg class="me-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${img}"/></svg>`;
+    const t = String(def?.mask?.icon || def?.name || "?").slice(0, 3);
+    return `<svg class="me-icon" viewBox="0 0 24 24" aria-hidden="true"><text x="12" y="16" font-size="${t.length > 2 ? 8 : 11}" text-anchor="middle">${escHtml(t)}</text></svg>`;
+  }
+  /** The icon (image or text) in the middle, the parameters set on this instance below it. */
+  function drawLibBlock(g, b, w, h) {
+    const sm = libSummary(b), top = 17, bottom = sm ? 15 : 5;
+    const mask = b.copy?.mask || {};
+    const room = Math.max(12, Math.min(w - 16, h - top - bottom));
+    const cy = top + (h - top - bottom) / 2;
+    if (mask.image && IMG_RE.test(mask.image)) {
+      const size = Math.min(room, 90);
+      const ic = svgEl("svg", { class: "me-icon", viewBox: "0 0 24 24", x: (w - size) / 2, y: cy - size / 2, width: size, height: size }, g);
+      svgEl("path", { d: mask.image }, ic);
+    } else {
+      const text = String(mask.icon || b.block || "?");
+      const t = svgEl("text", { class: "glyph lib-icon", x: w / 2, y: cy, "text-anchor": "middle", "dominant-baseline": "central" }, g);
+      t.style.fontSize = `${Math.max(10, Math.min(room * 0.6, (w - 12) / Math.max(1, text.length) * 1.6, 28))}px`;
+      t.textContent = clip(text, 12);
+    }
+    if (sm) {
+      const t = svgEl("text", { class: "summary", x: w / 2, y: h - 5, "text-anchor": "middle" }, g);
+      t.textContent = clip(sm, Math.round(w / 6));
+    }
+    const s = libStatus(b);
+    if (s) {
+      const t = svgEl("text", { class: `lib-badge ${s}`, x: w + 3, y: 2 }, g);
+      t.textContent = s === "missing" ? "✕" : "⚠";
+    }
+  }
+
+  async function loadLibraries(announce) {
+    try {
+      libs = await call("list_libraries", { path: st.path || "" });
+    } catch (e) {
+      libs = { libraries: [], errors: [String(e)] };
+    }
+    relinkTabs();
+    if (!st.root) return;
+    renderLibPalette();
+    if (st.model && isOpen()) { renderDiagram(); if (!st.chart && (!st.sel || st.sel.kind === "block")) renderProps(); }
+    if (announce) {
+      const n = libs.libraries.length;
+      toast(libs.errors?.length ? libs.errors.join("\n") : `${n} block librar${n === 1 ? "y" : "ies"}`, !!libs.errors?.length);
+    }
+  }
+  /** Instances in the open diagrams take the library's current definition. */
+  function relinkTabs() {
+    const walk = (blocks) => {
+      for (const b of blocks || []) {
+        if (b.type === "subsystem") walk(b.blocks);
+        if (b.type !== "library_block") continue;
+        const e = libEntry(b.library, b.block);
+        if (e && JSON.stringify(e.definition) !== JSON.stringify(b.copy)) b.copy = JSON.parse(JSON.stringify(e.definition));
+      }
+    };
+    tabs.forEach((t, i) => walk(tabState(i)?.model?.blocks));
+  }
+  function renderLibPalette() {
+    const box = st.root.querySelector(".pal-libs");
+    if (!box || !st.palGroups) return;
+    box.innerHTML = "";
+    for (let i = st.palGroups.length - 1; i >= 0; i--) if (st.palGroups[i].lib) st.palGroups.splice(i, 1);
+    const head = el("h4", { class: "pal-libs-head" }, box, "Block libraries");
+    el("button", { type: "button", class: "link", title: "Look for libraries again", "aria-label": "Reload the block libraries", onclick: () => loadLibraries(true) }, head, "↻");
+    for (const lib of libs?.libraries || []) {
+      const group = `lib:${lib.id}`;
+      const det = el("details", { class: "lib", title: `${lib.description ? lib.description + "\n" : ""}${lib.path}` }, box);
+      det.open = !st.palFolded.includes(group);
+      el("summary", {}, det, lib.name);
+      det.querySelector("summary").addEventListener("click", () => setTimeout(() => {
+        const f = st.palFolded.filter((g) => g !== group);
+        if (!det.open) f.push(group);
+        st.palFolded.splice(0, st.palFolded.length, ...f);
+        try { localStorage.setItem("numera.paletteFolded", JSON.stringify(st.palFolded)); } catch {}
+      }));
+      const items = [];
+      for (const blk of lib.blocks) {
+        const key = `lib:${lib.id}/${blk.name}`;
+        const b = el("button", { class: "item", draggable: "true", title: `${blk.title}${blk.description ? ": " + blk.description : ""}\nDrag it onto the canvas, or click to add it` }, det);
+        b.innerHTML = `${libIconSvg(blk.definition)}<span></span>`;
+        b.querySelector("span").textContent = blk.title;
+        items.push({ b, text: `${blk.title} ${blk.name} ${blk.description} ${lib.name}`.toLowerCase() });
+        b.addEventListener("dragstart", (e) => { e.dataTransfer.setData("application/x-numera-block", key); e.dataTransfer.effectAllowed = "copy"; });
+        b.addEventListener("click", () => {
+          if (st.chart) return;
+          const r = svg().getBoundingClientRect();
+          const [x, y] = toDiagram(r.left + r.width / 2, r.top + r.height / 2);
+          addBlock(key, x - W / 2, y - 32);
+        });
+      }
+      if (!lib.blocks.length) el("div", { class: "hint" }, det, "No blocks yet.");
+      st.palGroups.push({ group, box: det, items, lib: true });
+    }
+    if (!libs?.libraries?.length) {
+      el("div", { class: "hint" }, box, `No libraries yet. Select blocks or a subsystem and choose “Save as library block…”, or put library folders in ${libs?.user_folder || "the user library folder"} (Settings ▸ Block libraries).`);
+    }
+    st.palFilter?.();
+  }
+
+  function addLibraryBlock(key, x, y) {
+    const [lib, name] = key.split("/");
+    const e = libEntry(lib, name);
+    if (!e) return toast(`Library block ${lib}/${name} was not found`, true);
+    const d = diagram();
+    const b = { id: uniqueId(d, name), pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10], type: "library_block", library: lib, block: name, params: {}, copy: JSON.parse(JSON.stringify(e.definition)) };
+    mutate(() => { d.blocks.push(b); st.sel = { kind: "block", id: b.id }; });
+  }
+
+  /** A number, a vector, a matrix, or else an expression of the model's workspace (kept as text). */
+  const paramValue = orExpr((x) => {
+    const m = x.includes(";") ? parseMat(x) : parseVec(x);
+    if (!m.length) throw new Error("not a number");
+    return !x.includes(";") && m.length === 1 ? m[0] : m;
+  });
+
+  function libraryProps(box, b, d) {
+    const e = libEntry(b.library, b.block);
+    const status = libStatus(b);
+    el("div", { class: "info" }, box, `Library ${b.library} ▸ ${b.block}${b.copy?.mask?.description ? " — " + b.copy.mask.description : ""}`);
+    if (status === "missing") el("div", { class: "err" }, box, `Library “${b.library}” was not found and the model holds no copy of this block, so the model cannot run. Add the library in Settings ▸ Block libraries.`);
+    if (status === "unlinked") el("div", { class: "warn" }, box, `Library “${b.library}” is not here: the copy saved in the model is used. Add the library (Settings ▸ Block libraries) to follow its changes.`);
+    const params = libParams(b.copy);
+    for (const p of params) {
+      const cur = b.params?.[p.name];
+      field(box, p.label ? `${p.name} — ${p.label}` : p.name, cur === undefined ? "" : vecText(cur), (s) => {
+        const v = s.trim() === "" ? undefined : paramValue(s);
+        mutate(() => { b.params ||= {}; if (v === undefined) delete b.params[p.name]; else b.params[p.name] = v; });
+      }, { placeholder: `default: ${vecText(p.default ?? 0)}` });
+    }
+    if (params.length) el("div", { class: "hint" }, box, "Each parameter is a number or an expression of workspace variables; empty takes the default.");
+    else el("div", { class: "hint" }, box, "This block has no parameters.");
+    field(box, "Rotation", String(rotOf(b)), (v) => mutate(() => { setOrDelete(b, "rotation", +v || undefined); delete b.size; }),
+      { options: [["0", "0°"], ["90", "90° (inputs on top)"], ["180", "180° (inputs on the right)"], ["270", "270° (inputs below)"]] });
+    const row = el("div", { class: "row" }, box);
+    if (e) el("button", { onclick: () => editLibraryBlock(b), title: "Open the block's diagram from its library; saving it updates every model that uses it" }, row, "Edit library block");
+    el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete block");
+  }
+
+  function editLibraryBlock(b) {
+    const e = libEntry(b.library, b.block);
+    if (!e) return toast(`Library “${b.library}” is not here: add it in Settings ▸ Block libraries to edit ${b.block}.`, true);
+    open(e.path);
+  }
+
+  /** Put the selected blocks in a new subsystem; wires that cross its edge get inports and outports. */
+  function groupSelection() {
+    const d = diagram();
+    const ids = new Set(selIds());
+    if (!ids.size || st.chart) return null;
+    const inner = d.blocks.filter((b) => ids.has(b.id));
+    if (inner.some((b) => b.type === "inport" || b.type === "outport")) {
+      toast("Leave inports and outports out of the selection: the new subsystem gets its own.", true);
+      return null;
+    }
+    const x0 = Math.min(...inner.map((b) => b.pos[0])), y0 = Math.min(...inner.map((b) => b.pos[1]));
+    const blocks = inner.map((b) => ({ ...JSON.parse(JSON.stringify(b)), pos: [b.pos[0] - x0 + 180, b.pos[1] - y0 + 40] }));
+    const right = Math.max(...blocks.map((b) => b.pos[0] + blockW(b))) + 80;
+    const ins = [], outs = [], conns = [], keep = [];
+    const taken = () => ({ blocks: [...blocks, ...ins, ...outs] });
+    const sub = { id: uniqueId(d, "subsystem"), pos: [x0, y0], type: "subsystem" };
+    const inBy = new Map(), outBy = new Map();
+    for (const [s, t] of d.connections) {
+      const si = ids.has(parseEnd(s).id), ti = ids.has(parseEnd(t).id);
+      if (si && ti) conns.push([s, t]);
+      else if (!si && ti) {
+        if (!inBy.has(s)) {
+          const id = uniqueId(taken(), "in");
+          ins.push({ id, pos: [40, 40 + 70 * ins.length], type: "inport", value: 0 });
+          inBy.set(s, id);
+          keep.push([s, `${sub.id}:${ins.length}`]);
+        }
+        conns.push([inBy.get(s), t]);
+      } else if (si && !ti) {
+        if (!outBy.has(s)) {
+          const id = uniqueId(taken(), "out");
+          outs.push({ id, pos: [right, 40 + 70 * outs.length], type: "outport" });
+          outBy.set(s, outs.length);
+          conns.push([s, `${id}:1`]);
+        }
+        const k = outBy.get(s);
+        keep.push([k === 1 ? sub.id : `${sub.id}:${k}`, t]);
+      } else keep.push([s, t]);
+    }
+    sub.blocks = [...ins, ...blocks, ...outs];
+    sub.connections = conns;
+    mutate(() => {
+      ids.forEach(dropLinPoints);
+      d.blocks = [...d.blocks.filter((b) => !ids.has(b.id)), sub];
+      d.connections = keep;
+      st.sel = { kind: "block", id: sub.id };
+    });
+    return sub;
+  }
+
+  // names a parameter refers to (candidates for mask parameters); text keys hold names or code
+  const NOT_PARAMS = new Set(["id", "type", "pos", "size", "rotation", "shape", "second_in", "signs", "code", "states", "transitions", "events", "inputs", "outputs", "interp", "extrap",
+    "op", "function", "reset", "file", "pin", "pin_b", "pull", "cs", "style", "colors", "distribution", "name", "initial", "library", "block", "copy", "signals", "message"]);
+  const KNOWN_NAMES = new Set(["pi", "e", "i", "j", "Inf", "inf", "NaN", "nan", "eps", "true", "false", "end"]);
+  function freeNames(blocks, found = new Set()) {
+    const scan = (v) => {
+      if (typeof v === "string") { for (const m of v.matchAll(/\b([A-Za-z_]\w*)\b(?!\s*\()/g)) if (!KNOWN_NAMES.has(m[1])) found.add(m[1]); }
+      else if (Array.isArray(v)) v.forEach(scan);
+      else if (v && typeof v === "object") Object.values(v).forEach(scan);
+    };
+    for (const b of blocks || []) {
+      for (const [k, v] of Object.entries(b)) {
+        if (k === "blocks") freeNames(v, found);
+        else if (!NOT_PARAMS.has(k)) scan(v);
+      }
+    }
+    return found;
+  }
+  /** "name = default  % label" lines ↔ mask parameters. */
+  const paramsText = (list) => list.map((p) => `${p.name} = ${vecText(p.default ?? 0)}${p.label ? "  % " + p.label : ""}`).join("\n");
+  function parseParams(s) {
+    const out = [];
+    for (const line of s.split("\n")) {
+      if (!line.trim()) continue;
+      const m = line.match(/^\s*([A-Za-z_]\w*)\s*(?:=\s*([^%]*?))?\s*(?:%\s*(.*?))?\s*$/);
+      if (!m) throw new Error(`“${line.trim()}”: write name = default`);
+      if (m[1].includes("__")) throw new Error(`${m[1]}: double underscores are reserved`);
+      if (out.some((p) => p.name === m[1])) throw new Error(`${m[1]} appears twice`);
+      const p = { name: m[1], default: m[2] ? paramValue(m[2]) : 0 };
+      if (m[3]) p.label = m[3];
+      out.push(p);
+    }
+    return out;
+  }
+
+  /** A small form over the editor; resolves to the values, or null when cancelled. */
+  function dialog(title, fields, ok) {
+    return new Promise((resolve) => {
+      const back = el("div", { class: "me-dialog-back" }, st.root);
+      const form = el("form", { class: "me-dialog", role: "dialog", "aria-label": title }, back);
+      el("h3", {}, form, title);
+      const inputs = {};
+      for (const f of fields) {
+        const lab = el("label", {}, form, f.label);
+        const input = f.textarea ? el("textarea", { rows: String(f.textarea), spellcheck: "false" }, form) : el("input", { type: "text", spellcheck: "false", autocomplete: "off" }, form);
+        input.value = f.value ?? "";
+        if (f.placeholder) input.placeholder = f.placeholder;
+        if (f.list) {
+          const id = `meList${Math.random().toString(36).slice(2)}`;
+          const dl = el("datalist", { id }, form);
+          for (const o of f.list) el("option", { value: o }, dl);
+          input.setAttribute("list", id);
+        }
+        if (f.hint) el("div", { class: "hint" }, form, f.hint);
+        lab.htmlFor = input.id = `meDlg_${f.key}`;
+        inputs[f.key] = input;
+      }
+      const err = el("div", { class: "err" }, form);
+      const row = el("div", { class: "row" }, form);
+      const cancel = el("button", { type: "button" }, row, "Cancel");
+      el("button", { type: "submit", class: "primary" }, row, ok);
+      const done = (v) => { back.remove(); resolve(v); };
+      cancel.addEventListener("click", () => done(null));
+      back.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } });
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const v = Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.value]));
+        try {
+          for (const f of fields) if (f.check) f.check(v[f.key], v);
+          done(v);
+        } catch (x) { err.textContent = x.message; }
+      });
+      setTimeout(() => inputs[fields[0].key]?.focus(), 0);
+    });
+  }
+
+  async function saveAsLibraryBlock(sub) {
+    if (!libs) await loadLibraries();
+    const used = [...freeNames(sub.blocks)];
+    let last = "";
+    try { last = localStorage.getItem("numera.lastLibrary") || ""; } catch {}
+    const ids = (libs?.libraries || []).map((l) => l.id);
+    const v = await dialog("Save as library block", [
+      { key: "library", label: "Library", value: last || ids[0] || "my_blocks", list: ids, hint: `An existing library, or a new one in ${libs?.user_folder || "the user library folder"}.`,
+        check: (x) => { if (!/^[\p{L}\p{N}_][\p{L}\p{N}_ .-]*$/u.test(x.trim())) throw new Error("Library: letters, digits, spaces, - and _"); } },
+      { key: "name", label: "Block name", value: sub.id.replace(/\d+$/, "") || "block", check: (x) => { if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(x.trim()) || x.includes("__")) throw new Error("Block name: letters, digits and _, not starting with a digit"); } },
+      { key: "title", label: "Title", value: "", placeholder: "shown in the palette and on the block" },
+      { key: "icon", label: "Icon text", value: "", placeholder: "a short text drawn in the block, e.g. PI" },
+      { key: "description", label: "Description", value: "", textarea: 2 },
+      { key: "params", label: "Parameters (one per line: name = default  % label)", textarea: 4, value: paramsText(used.map((n) => ({ name: n, default: 1 }))),
+        hint: used.length ? `Found in the blocks' parameters: ${used.join(", ")}. This instance keeps using the model's variables of the same name.` : "Inner parameters can use these names.",
+        check: (x) => parseParams(x) },
+    ], "Save");
+    if (!v) return;
+    const library = v.library.trim(), name = v.name.trim();
+    const params = parseParams(v.params);
+    const def = {
+      format: 1,
+      name,
+      mask: { title: v.title.trim() || name, ...(v.icon.trim() ? { icon: v.icon.trim() } : {}), ...(v.description.trim() ? { description: v.description.trim() } : {}), params },
+      dt: st.model.dt, t_end: st.model.t_end, ...(st.model.solver ? { solver: st.model.solver } : {}),
+      blocks: JSON.parse(JSON.stringify(sub.blocks)),
+      connections: JSON.parse(JSON.stringify(sub.connections || [])),
+    };
+    try {
+      const r = await call("save_library_block", { library, block: def, path: st.path || "" });
+      try { localStorage.setItem("numera.lastLibrary", library); } catch {}
+      await loadLibraries();
+      const d = diagram();
+      const at = d.blocks.findIndex((b) => b.id === sub.id);
+      if (at >= 0) {
+        // the subsystem becomes an instance; names the model defines keep their values
+        const inst = { id: sub.id, pos: sub.pos, type: "library_block", library, block: name, params: Object.fromEntries(params.filter((p) => used.includes(p.name)).map((p) => [p.name, p.name])), copy: libEntry(library, name)?.definition || def };
+        for (const k of ["size", "rotation"]) if (sub[k] !== undefined) inst[k] = sub[k];
+        mutate(() => { d.blocks[at] = inst; st.sel = { kind: "block", id: inst.id }; });
+      }
+      toast(`Saved ${name} in library ${library} (${r.path.split(/[\\/]/).pop()})`);
+    } catch (e) {
+      toast(String(e), true);
+    }
+  }
+
+  /** The mask of a library block file: what instances show and set. */
+  function maskProps(box, m) {
+    el("div", { class: "info" }, box, "This is a block of a library: its inports and outports are the block's ports, and its parameters are set on each instance. Save to update the library; models pick up the change when opened or simulated.");
+    const mask = m.mask;
+    const set = (k) => (s) => mutate(() => setOrDelete(mask, k, s.trim() ? s.trim() : undefined));
+    field(box, "Block title", mask.title || "", set("title"));
+    field(box, "Icon text", mask.icon || "", set("icon"), { placeholder: "e.g. PI" });
+    field(box, "Icon image", mask.image || "", (s) => { if (s.trim() && !IMG_RE.test(s.trim())) throw new Error("SVG path data only, such as M2 20h5l4-14h11"); set("image")(s); },
+      { placeholder: "SVG path data, 24×24", hint: "Optional: drawn in place of the icon text." });
+    field(box, "Description", mask.description || "", set("description"), { textarea: 2 });
+    field(box, "Parameters", paramsText(mask.params || []), (s) => { const p = parseParams(s); mutate(() => (mask.params = p)); },
+      { textarea: 4, placeholder: "Kp = 1  % proportional gain", hint: "One per line: name = default  % label. Inner parameters, and the init code, use these names; a default may use the ones before it." });
+  }
+
   // ------------------------------------------------------------ editing
   function addBlock(type, x, y) {
+    if (type.startsWith("lib:")) return addLibraryBlock(type.slice(4), x, y);
     const d = diagram();
     const def = JSON.parse(JSON.stringify(DEFAULTS[type] || {}));
     const base = type === "inport" ? "in" : type === "outport" ? "out" : type;
@@ -2225,6 +2606,7 @@
         st.lastDown = null;
         if (b.type === "subsystem") { enter(b.id); e.preventDefault(); return; }
         if (b.type === "chart") { enterChart(b.id); e.preventDefault(); return; }
+        if (b.type === "library_block") { editLibraryBlock(b); e.preventDefault(); return; }
       } else {
         st.lastDown = { id: b.id, t: now };
       }
@@ -2463,6 +2845,8 @@
       setDirty(false);
       addRecent(r.path);
       toast(`Saved ${fileName()}`);
+      // a library block was edited, or the model moved next to other libraries
+      loadLibraries();
     } catch (e) {
       toast(String(e), true);
     }
@@ -2943,6 +3327,7 @@
     st.unfitted = true;
     render();
     reveal();
+    loadLibraries();
   }
 
   // ------------------------------------------------------------ tabs: several diagrams
@@ -3028,6 +3413,8 @@
       if (st.model && !pristine()) pushTab();
       show(r.model, r.path);
       addRecent(r.path);
+      // a library that is missing: the model still opens, from the copies it holds
+      if (r.warnings?.length) toast(r.warnings.length > 2 ? `${r.warnings.slice(0, 2).join("\n")}\n… and ${r.warnings.length - 2} more` : r.warnings.join("\n"), true);
       return true;
     } catch (e) {
       removeRecent(path); // moved or deleted
@@ -3339,6 +3726,7 @@
       others: tabs.map((t, i) => (i === cur || !t.s ? null : { model: t.s.model, path: t.s.path, dirty: t.s.dirty, stack: [], undo: [], redo: [] })).filter(Boolean),
     }),
     info: () => (st.model ? { name: fileName(), path: st.path, dirty: st.dirty || tabs.some((t, i) => i !== cur && t.s?.dirty), tabs: tabs.length } : null),
-    isModelPath: (p) => /\.nmodel\.json$/i.test(p || ""),
+    isModelPath: (p) => MODEL_PATH.test(p || ""),
+    reloadLibraries: () => loadLibraries(true),
   };
 })();

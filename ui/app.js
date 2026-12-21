@@ -799,6 +799,7 @@ async function loadFunctions() {
 const files = { path: "", entries: [], selected: null };
 const FILE_ICONS = [
   [/\.nmodel\.json$/i, "◇", "model"],
+  [/\.nblock$/i, "◇", "model"], // a block of a block library
   [/\.(nmd|md)$/i, "▤", "notebook"],
   [/\.(nm|m)$/i, "ƒ", "script"],
   [/\.(csv|tsv|txt|dat|json)$/i, "▦", "data"],

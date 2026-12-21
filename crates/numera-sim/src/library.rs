@@ -523,7 +523,10 @@ pub fn read_document(path: &str) -> Result<Json, String> {
 pub fn write_document(path: &str, doc: &Json) -> Result<(), String> {
     match split_fragment(path) {
         (file, Some(name)) => {
-            let def = normalize(doc.clone(), name)?;
+            // the name after `#` is the block's name
+            let mut doc = doc.clone();
+            doc["name"] = json!(name);
+            let def = normalize(doc, name)?;
             let p = Path::new(file);
             let mut lib = if p.exists() { read_json(p)? } else { json!({ "format": FORMAT, "name": stem(p), "blocks": [] }) };
             let blocks = lib.get_mut("blocks").and_then(Json::as_array_mut).ok_or_else(|| format!("{file} has no `blocks` list"))?;

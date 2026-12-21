@@ -9,7 +9,7 @@
       "id": "force",
       "pos": [
         40,
-        40
+        60
       ],
       "type": "step",
       "time": 0.5,
@@ -198,7 +198,7 @@
       "id": "stiff",
       "pos": [
         220,
-        130
+        140
       ],
       "type": "library_block",
       "library": "mechatronics",
@@ -375,8 +375,8 @@
     {
       "id": "springs",
       "pos": [
-        420,
-        60
+        440,
+        70
       ],
       "type": "mux",
       "inputs": 2
@@ -384,8 +384,8 @@
     {
       "id": "positions",
       "pos": [
-        560,
-        60
+        600,
+        70
       ],
       "type": "scope"
     },
@@ -393,7 +393,7 @@
       "id": "ref",
       "pos": [
         40,
-        300
+        320
       ],
       "type": "step",
       "time": 0.5,
@@ -403,8 +403,8 @@
     {
       "id": "err",
       "pos": [
-        180,
-        300
+        200,
+        320
       ],
       "type": "sum",
       "signs": "+-"
@@ -412,8 +412,8 @@
     {
       "id": "ctrl",
       "pos": [
-        320,
-        290
+        340,
+        300
       ],
       "type": "library_block",
       "library": "mechatronics",
@@ -616,8 +616,8 @@
     {
       "id": "plant",
       "pos": [
-        500,
-        290
+        560,
+        300
       ],
       "type": "library_block",
       "library": "mechatronics",
@@ -795,8 +795,8 @@
     {
       "id": "loop",
       "pos": [
-        680,
-        300
+        780,
+        320
       ],
       "type": "mux",
       "inputs": 2
@@ -804,16 +804,16 @@
     {
       "id": "tracking",
       "pos": [
-        820,
-        300
+        940,
+        320
       ],
       "type": "scope"
     },
     {
       "id": "y",
       "pos": [
-        680,
-        420
+        780,
+        440
       ],
       "type": "outport"
     }

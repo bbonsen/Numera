@@ -12,6 +12,7 @@ use numera_core::notebook::{is_script_path, parse_cells, parse_script, serialize
 use numera_core::value::{fmt_num, Value};
 use numera_core::Interpreter;
 use numera_sim::firmware::tuning::TuningInfo;
+use numera_sim::library as lib;
 use pulldown_cmark::{html, Event, Options, Parser};
 use serde_json::{json, Value as Json};
 use std::path::Path;
@@ -150,6 +151,14 @@ pub fn render_markdown(md: &str) -> String {
     let mut out = String::new();
     html::push_html(&mut out, events);
     out
+}
+
+/// The absolute form of a model document path; a block of a single-file library keeps its `#block`.
+fn document_path(path: &str) -> String {
+    match path.rsplit_once('#') {
+        Some((file, block)) if lib::is_block_path(path) => format!("{}#{block}", absolute(file)),
+        _ => absolute(path),
+    }
 }
 
 fn absolute(path: &str) -> String {
@@ -391,21 +400,63 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
     match cmd {
         "open_model" => {
             let path = str_arg(args, "path")?;
-            let text = std::fs::read_to_string(path).map_err(|e| format!("cannot open {path}: {e}"))?;
             // kept as written: parameters may be expressions of workspace variables
-            let model: Json = serde_json::from_str(&text).map_err(|e| format!("invalid model: {e}"))?;
+            let mut model = lib::read_document(path).map_err(|e| format!("cannot open {path}: {e}"))?;
             check_shape(&model)?;
-            let path = absolute(path);
-            enter_folder_of(&path);
-            Ok(json!({ "path": path, "model": model }))
+            let path = document_path(path);
+            if !lib::is_block_path(&path) {
+                enter_folder_of(&path);
+            }
+            // library blocks: refresh their copies; a missing library leaves the copy in use
+            let warnings = if lib::uses_libraries(&model) { lib::link(&mut model, &lib::Libraries::for_model(Path::new(&path).parent())) } else { Vec::new() };
+            Ok(json!({ "path": path, "model": model, "warnings": warnings }))
         }
         "save_model" => {
             let path = str_arg(args, "path")?;
             let model = raw_model(args)?;
-            let text = serde_json::to_string_pretty(model).map_err(|e| e.to_string())? + "\n";
-            std::fs::write(path, text).map_err(|e| format!("cannot save {path}: {e}"))?;
-            let path = absolute(path);
-            enter_folder_of(&path);
+            lib::write_document(path, model).map_err(|e| format!("cannot save {path}: {e}"))?;
+            let path = document_path(path);
+            if !lib::is_block_path(&path) {
+                enter_folder_of(&path);
+            }
+            Ok(json!({ "path": path }))
+        }
+        "link_model" => {
+            let mut model = raw_model(args)?.clone();
+            let base = args.get("path").and_then(Json::as_str).filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent());
+            let warnings = lib::link(&mut model, &lib::Libraries::for_model(base));
+            Ok(json!({ "model": model, "warnings": warnings }))
+        }
+        "list_libraries" => {
+            let base = args.get("path").and_then(Json::as_str).filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent());
+            let mut out = lib::Libraries::for_model(base).to_json();
+            out["user_folder"] = json!(lib::user_folder().map(|f| f.to_string_lossy().into_owned()));
+            Ok(out)
+        }
+        "library_settings" => {
+            let s = lib::load_settings();
+            Ok(json!({
+                "user_folder": s.user_folder.as_ref().map(|f| f.to_string_lossy()),
+                "default_user_folder": lib::default_user_folder().map(|f| f.to_string_lossy().into_owned()),
+                "folders": s.folders.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(),
+            }))
+        }
+        "library_settings_set" => {
+            let text = |v: &Json| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+            let s = lib::Settings {
+                user_folder: args.get("user_folder").and_then(text),
+                folders: args.get("folders").and_then(Json::as_array).into_iter().flatten().filter_map(text).collect(),
+            };
+            lib::save_settings(&s)?;
+            Ok(json!({ "ok": true }))
+        }
+        "save_library_block" => {
+            let library = str_arg(args, "library")?;
+            let def = args.get("block").ok_or("missing `block`")?;
+            let user = lib::user_folder().ok_or("cannot find the user library folder: set one in Settings ▸ Block libraries")?;
+            let base = args.get("path").and_then(Json::as_str).filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent());
+            let libs = lib::Libraries::for_model(base);
+            let path = lib::save_block(library, def, &libs, &user)?;
             Ok(json!({ "path": path }))
         }
         "boards" => Ok(numera_sim::firmware::boards()
@@ -683,7 +734,8 @@ impl Kernel {
                 std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path, "format": format }))
             }
-            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "boards" | "linearize_model" => {
+            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "boards" | "linearize_model" | "link_model" | "list_libraries" | "library_settings"
+            | "library_settings_set" | "save_library_block" => {
                 model_command(cmd, args, &mut self.interp)
             }
             // live scopes: start a simulation in the background, then poll it
@@ -1066,6 +1118,41 @@ mod tests {
         let r = k.handle("list_dir", &json!({ "path": ".." })).unwrap();
         assert!(r["path"].as_str().unwrap().ends_with(&format!("numera_ls_{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn library_blocks_open_simulate_and_save() {
+        let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // opening enters the folder
+        let mut k = Kernel::new();
+        let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/library_demo.nmodel.json");
+        let r = k.handle("open_model", &json!({ "path": ex })).unwrap();
+        assert_eq!(r["warnings"], json!([]));
+        let model = r["model"].clone();
+        let path = r["path"].as_str().unwrap().to_string();
+        let libs = k.handle("list_libraries", &json!({ "path": path })).unwrap();
+        let mech = libs["libraries"].as_array().unwrap().iter().find(|l| l["id"] == "mechatronics").unwrap();
+        assert_eq!(mech["blocks"].as_array().unwrap().len(), 2);
+        let s = k.handle("simulate_model", &json!({ "model": model, "path": path })).unwrap();
+        assert!(s["signals"]["y"].as_array().is_some());
+        // the copy keeps the model working without its library
+        let mut lost = model.clone();
+        lost["blocks"][1]["library"] = json!("gone");
+        let r = k.handle("link_model", &json!({ "model": lost })).unwrap();
+        assert!(r["warnings"][0].as_str().unwrap().contains("using the copy"));
+        k.handle("check_model", &json!({ "model": r["model"] })).unwrap();
+        // a block file opens as a model; save one into a new library
+        let block = mech["blocks"][0]["path"].as_str().unwrap();
+        let b = k.handle("open_model", &json!({ "path": block })).unwrap();
+        assert_eq!(b["model"]["mask"]["title"], "Mass-spring-damper");
+        let dir = std::env::temp_dir().join(format!("numera_kernel_lib_{}", std::process::id()));
+        let nlib = dir.join("kit.nlib");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = format!("{}#spring", nlib.display());
+        k.handle("save_model", &json!({ "path": target, "model": b["model"] })).unwrap();
+        let again = k.handle("open_model", &json!({ "path": target })).unwrap();
+        assert_eq!(again["model"]["name"], "spring");
+        assert!(again["path"].as_str().unwrap().ends_with("kit.nlib#spring"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
