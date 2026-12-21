@@ -239,7 +239,7 @@ const RAW_CHAR: &[&str] = &[
     "cellfun", "arrayfun", "cell", "num2cell", "cell2mat", "struct", "setfield", "getfield", "deal", "isequal", "struct2cell",
     "disp", "display", "whos",
     "containers.Map", "isKey", "keys", "values", "remove", "addRequired", "addOptional", "addParameter", "addParamValue", "parse",
-    "assignin", "evalin", "eval", "feval", "inputParser",
+    "assignin", "evalin", "eval", "feval", "inputParser", "cellstr", "global", "persistent", "transpose", "ctranspose",
     // sets and regular expressions tell characters from strings themselves
     "ismember", "union", "intersect", "setdiff", "setxor", "regexp", "regexpi", "regexprep",
 ];
@@ -262,6 +262,8 @@ const CHAR_SHAPE: &[&str] = &["fliplr", "flipud", "flip", "circshift", "repmat",
 fn char_to_string(v: &Value) -> Option<Value> {
     match v {
         Value::Char(s) => Some(Value::Str(s.clone())),
+        // a character matrix gives one string per row (string(['ab'; 'cd']) is ["ab"; "cd"])
+        Value::CharMat(m) => Some(value(m.rows, 1, crate::value::char_rows(m))),
         Value::Cell(c) if c.data.iter().any(|x| matches!(x, Value::Char(_) | Value::Cell(_))) => {
             let data = c.data.iter().map(|x| char_to_string(x).unwrap_or_else(|| x.clone())).collect();
             Some(Value::Cell(Rc::new(crate::containers::CellArray::new(c.rows, c.cols, data))))
@@ -275,6 +277,8 @@ fn char_to_string(v: &Value) -> Option<Value> {
 pub(crate) struct CharArgs {
     any: bool,
     first: bool,
+    /// a character matrix was given: string-array results come back as one
+    mat: bool,
     /// a string or string array was given too: text results stay strings (`strrep("ab", 'a', 'x')`)
     string: bool,
 }
@@ -282,8 +286,14 @@ pub(crate) struct CharArgs {
 /// Arguments for the builtin `name`: character rows become strings (inside cells too),
 /// unless the builtin wants them raw. Also says which arguments were character rows.
 pub(crate) fn text_args(name: &str, args: Vec<Value>) -> (Vec<Value>, CharArgs) {
-    let had_char = CharArgs { any: args.iter().any(|v| matches!(v, Value::Char(_))), first: matches!(args.first(), Some(Value::Char(_))), string: args.iter().any(|v| matches!(v, Value::Str(_) | Value::Strs(_))) };
-    if RAW_CHAR.contains(&name) || !args.iter().any(|v| matches!(v, Value::Char(_) | Value::Cell(_))) {
+    let is_char = |v: &Value| matches!(v, Value::Char(_) | Value::CharMat(_));
+    let had_char = CharArgs {
+        any: args.iter().any(is_char),
+        first: args.first().is_some_and(is_char),
+        mat: args.iter().any(|v| matches!(v, Value::CharMat(_))),
+        string: args.iter().any(|v| matches!(v, Value::Str(_) | Value::Strs(_))),
+    };
+    if !args.iter().any(|v| matches!(v, Value::Char(_) | Value::CharMat(_) | Value::Cell(_))) || RAW_CHAR.contains(&name) {
         return (args, had_char);
     }
     let keep = RAW_FIRST.contains(&name) as usize;
@@ -293,13 +303,15 @@ pub(crate) fn text_args(name: &str, args: Vec<Value>) -> (Vec<Value>, CharArgs) 
 /// The result of the builtin `name` as MATLAB types it: text from character input comes
 /// back as characters (`upper('ab')` is char), as do the always-char builtins.
 pub(crate) fn char_result(name: &str, mut out: Vec<Value>, had_char: CharArgs) -> Vec<Value> {
-    if let Some(first) = out.first_mut() {
+    if let Some(first @ (Value::Str(_) | Value::Strs(_) | Value::Num(_))) = out.first_mut() {
+        if matches!(first, Value::Num(_)) && !had_char.first {
+            return out;
+        }
         let as_char = CHAR_OUT.contains(&name) || (had_char.any && !had_char.string && !STRING_OUT.contains(&name));
         match first {
             Value::Str(s) if as_char => *first = Value::Char(std::mem::take(s)),
-            Value::Num(m) if had_char.first && CHAR_SHAPE.contains(&name) && (m.rows == 1 || m.is_empty()) => {
-                *first = Value::Char(m.data.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect())
-            }
+            Value::Strs(x) if as_char && had_char.mat && x.cols == 1 => *first = crate::value::char_padded(&x.data),
+            Value::Num(m) if had_char.first && CHAR_SHAPE.contains(&name) => *first = crate::value::char_value(m),
             _ => {}
         }
     }
@@ -358,28 +370,62 @@ pub fn register(it: &mut Interpreter) {
         let (r, c) = crate::builtins::dims(&a)?;
         Ok(vec![value(r, c, vec![String::new(); r * c])])
     });
-    it.register("ischar", "ischar(x) — true for a character row such as 'abc' (\"abc\" is a string)", |_, a, _| {
-        Ok(vec![Value::boolean(matches!(arg(&a, 0)?, Value::Char(_)))])
+    it.register("ischar", "ischar(x) — true for characters such as 'abc' or ['ab'; 'cd'] (\"abc\" is a string)", |_, a, _| {
+        Ok(vec![Value::boolean(matches!(arg(&a, 0)?, Value::Char(_) | Value::CharMat(_)))])
     });
-    it.register("char", "char(x) — characters: char(\"abc\") is 'abc', char([72 105]) is 'Hi'", |_, a, _| {
-        let v = arg(&a, 0)?;
-        let text = match v {
-            Value::Str(s) | Value::Char(s) => s.clone(),
-            Value::Cell(c) if c.numel() == 1 => c.data[0].text().map(str::to_string).ok_or_else(|| Error::msg("char of a cell needs text in it"))?,
-            Value::Strs(_) | Value::Cell(_) => {
-                return Err(Error::msg("char of several strings would make a character matrix, which is not supported yet")
-                    .hint("keep them as a string array, or use a cell array of character rows"))
+    it.register(
+        "char",
+        "char(x) — characters: char(\"abc\") is 'abc', char([72 105]) is 'Hi'; char(a, b, ...), char({'a', 'bcd'}) or char of a string array\n  makes a character matrix with one row per text, padded with spaces",
+        |_, a, _| {
+            if a.is_empty() {
+                return Ok(vec![Value::Char(String::new())]);
             }
-            other => {
-                let m = other.to_matrix()?;
-                if m.rows > 1 {
-                    return Err(Error::msg("char of a matrix with several rows is not supported yet"));
+            // every argument gives rows: text one row each, cells and string arrays one per element
+            let mut rows: Vec<String> = Vec::new();
+            for v in &a {
+                match v {
+                    Value::Str(s) | Value::Char(s) => rows.push(s.clone()),
+                    Value::CharMat(m) => rows.extend(crate::value::char_rows(m)),
+                    Value::Strs(x) => rows.extend(x.data.iter().cloned()),
+                    Value::Cell(c) => {
+                        for x in &c.data {
+                            match x {
+                                Value::CharMat(m) => rows.extend(crate::value::char_rows(m)),
+                                x => rows.push(x.text().map(str::to_string).ok_or_else(|| Error::msg(format!("char of a cell needs text in every cell, got a {}", x.type_name())))?),
+                            }
+                        }
+                    }
+                    // numbers are character codes, keeping their shape: char([72 105; 72 111])
+                    other if a.len() == 1 => return Ok(vec![crate::value::char_value(&other.to_matrix()?)]),
+                    other => rows.push(crate::value::codes_text(&other.to_matrix()?.data)),
                 }
-                m.data.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect()
             }
-        };
-        Ok(vec![Value::Char(text)])
-    });
+            Ok(vec![crate::value::char_padded(&rows)])
+        },
+    );
+    it.register(
+        "cellstr",
+        "cellstr(x) — a cell array of character rows: one per row of a character matrix (trailing blanks removed), or one per string",
+        |_, a, _| {
+            let v = arg(&a, 0)?;
+            let cell = |rows: usize, cols: usize, items: Vec<String>| {
+                Value::Cell(Rc::new(crate::containers::CellArray::new(rows, cols, items.into_iter().map(Value::Char).collect())))
+            };
+            Ok(vec![match v {
+                Value::Char(s) => cell(1, 1, vec![s.trim_end().to_string()]),
+                Value::CharMat(m) => {
+                    let rows: Vec<String> = crate::value::char_rows(m).into_iter().map(|r| r.trim_end().to_string()).collect();
+                    cell(rows.len(), 1, rows)
+                }
+                Value::Str(s) => cell(1, 1, vec![s.clone()]),
+                Value::Strs(x) => cell(x.rows, x.cols, x.data.clone()),
+                Value::Cell(c) if c.data.iter().all(|x| matches!(x, Value::Char(_) | Value::Str(_))) => {
+                    cell(c.rows, c.cols, c.data.iter().map(|x| x.text().unwrap_or_default().to_string()).collect())
+                }
+                v => return Err(Error::msg(format!("cellstr needs text, got a {}", v.type_name())).hint("e.g. cellstr(['ab'; 'cd']) or cellstr([\"a\" \"b\"])")),
+            }])
+        },
+    );
     it.register("isstring", "isstring(x) — true for strings and string arrays", |_, a, _| {
         Ok(vec![Value::boolean(matches!(arg(&a, 0)?, Value::Str(_) | Value::Strs(_)))])
     });

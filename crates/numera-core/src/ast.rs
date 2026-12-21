@@ -114,6 +114,11 @@ pub enum StmtKind {
     If(Vec<(Expr, Vec<Stmt>)>, Option<Vec<Stmt>>),
     For(String, Expr, Vec<Stmt>),
     While(Expr, Vec<Stmt>),
+    /// `do, body, until cond`: the body runs at least once.
+    DoUntil(Vec<Stmt>, Expr),
+    /// `unwind_protect, body, unwind_protect_cleanup, cleanup, end_unwind_protect`: the
+    /// cleanup runs however the body ends (normally, by error, break or return).
+    Unwind(Vec<Stmt>, Vec<Stmt>),
     /// `switch value, case a, …, otherwise, …, end`
     Switch(Expr, Vec<(Expr, Vec<Stmt>)>, Option<Vec<Stmt>>),
     /// `try, body, catch err, handler, end`

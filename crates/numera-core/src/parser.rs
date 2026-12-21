@@ -39,13 +39,14 @@ fn is_block_end(w: &str) -> bool {
     matches!(
         w,
         "end" | "else" | "elseif" | "endif" | "endfor" | "endwhile" | "endfunction" | "case" | "otherwise" | "endswitch"
-            | "catch" | "end_try_catch"
+            | "catch" | "end_try_catch" | "until" | "unwind_protect_cleanup" | "end_unwind_protect"
     )
 }
 
 const KEYWORDS: &[&str] = &[
     "if", "elseif", "else", "end", "for", "while", "function", "break", "continue", "return", "endif", "endfor",
     "endwhile", "endfunction", "switch", "case", "otherwise", "endswitch", "try", "catch", "end_try_catch",
+    "do", "until", "unwind_protect", "unwind_protect_cleanup", "end_unwind_protect",
 ];
 
 struct Parser {
@@ -258,6 +259,26 @@ impl Parser {
                 }
                 self.end_block("end_try_catch")?;
                 StmtKind::Try(body, var, handler)
+            }
+            // `do` starts a loop unless it is used as a name (`do = 1`, `do(2)`)
+            Some("do") if !matches!(self.peek_at(1), Tok::Op("=" | "(" | "." | "{")) => {
+                self.next();
+                let body = self.block(&["until"])?;
+                self.next();
+                let cond = self.expr()?;
+                StmtKind::DoUntil(body, cond)
+            }
+            Some("unwind_protect") => {
+                self.next();
+                let body = self.block(&["unwind_protect_cleanup", "end_unwind_protect", "end"])?;
+                let cleanup = if self.peek_ident() == Some("unwind_protect_cleanup") {
+                    self.next();
+                    self.block(&["end_unwind_protect", "end"])?
+                } else {
+                    Vec::new()
+                };
+                self.end_block("end_unwind_protect")?;
+                StmtKind::Unwind(body, cleanup)
             }
             Some("while") => {
                 self.next();

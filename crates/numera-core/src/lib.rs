@@ -25,6 +25,7 @@ pub mod lexer;
 pub mod linalg;
 mod linalg_cmds;
 pub mod matrix;
+mod fxhash;
 pub mod handles;
 pub mod notebook;
 pub mod numeric;
@@ -40,6 +41,7 @@ pub mod symbolic;
 pub mod tex;
 pub mod types;
 pub mod value;
+pub mod workspace;
 
 pub use error::{Error, Result};
 pub use interp::Interpreter;

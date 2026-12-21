@@ -10,11 +10,12 @@
   const GROUPS = [
     ["Workspace & output", "help disp printf fprintf sprintf num2str str2num mat2str class exist who whos clear clc tic toc error rethrow lasterr feval run cd pwd addpath rmpath path which"],
     ["Constants", "pi e eps Inf inf NaN nan true false"],
-    ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double"],
+    ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double char ischar cellstr"],
     ["Sets", "unique ismember union intersect setdiff setxor"],
     ["Regular expressions & padding", "regexp regexpi regexprep pad strip"],
     ["Creating & shaping arrays", "zeros ones eye rand randn rng linspace meshgrid repmat diag reshape horzcat transpose size length numel isempty find sort"],
     ["Structs & cells", "struct fieldnames isfield rmfield getfield setfield isstruct struct2cell cell iscell iscellstr cellfun arrayfun num2cell cell2mat deal"],
+    ["Workspaces & evaluation", "global persistent eval evalin assignin narginchk nargoutchk nargin nargout"],
     ["Maps & argument parsing", "containers.Map keys values isKey remove inputParser addRequired addOptional addParameter addParamValue parse"],
     ["Type checks & validators", "isnumeric islogical isfloat isinteger isscalar isvector isrow iscolumn ismatrix isobject isa mustBeNumeric mustBeNumericOrLogical mustBePositive mustBeNonnegative mustBeInteger mustBeFinite mustBeNonempty mustBeText mustBeMember"],
     ["Complex numbers", "i j complex real imag conj angle isreal iscomplex"],
@@ -137,6 +138,28 @@ fieldnames(p)
 c = {1, "two", [3 4]};  % cell array: any values
 c{3}(2)
 cellfun(@numel, c)</pre>
+<h3>More control flow</h3>
+<pre class="ex">k = 0;
+do                       % runs at least once
+  k = k + 1;
+until k >= 3
+unwind_protect           % the cleanup always runs
+  error('oops');
+unwind_protect_cleanup
+  disp('cleaned up');
+end_unwind_protect</pre>
+<h3>Persistent and global variables</h3>
+<pre class="ex">function c = counter()
+  persistent n           % keeps its value between calls
+  if isempty(n), n = 0; end
+  n = n + 1;
+  c = n;
+end
+counter(); counter()</pre>
+<h3>Character matrices</h3>
+<pre class="ex">names = char('pump', 'fan')   % rows padded to one width
+size(names)
+cellstr(names)</pre>
 <h3>Maps</h3>
 <pre class="ex">m = containers.Map();   % text keys, any values
 m('pump') = 12;

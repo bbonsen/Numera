@@ -7,6 +7,7 @@ use crate::matrix::Matrix;
 use crate::parser::parse_with_positions as parse;
 use crate::plot::Figure;
 use crate::search_path::Origin;
+use crate::fxhash::FxMap;
 use crate::value::{Function, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -20,6 +21,8 @@ pub type BuiltinFn = Rc<dyn Fn(&mut Interpreter, Vec<Value>, usize) -> Result<Ve
 pub struct Builtin {
     pub f: BuiltinFn,
     pub help: &'static str,
+    /// The most arguments it takes (from arity.rs, looked up once at registration).
+    max_args: Option<usize>,
 }
 
 enum Flow {
@@ -29,6 +32,29 @@ enum Flow {
     Return,
 }
 
+/// One workspace: the base workspace, or a running function's.
+#[derive(Default)]
+pub(crate) struct Frame {
+    vars: FxMap<String, Value>,
+    /// Names declared `global` or `persistent` in this workspace; their values live in
+    /// the interpreter's stores, not in `vars`.
+    links: HashMap<String, Link>,
+    /// The user function running in this frame (persistent variables belong to it).
+    func: Option<Rc<str>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Link {
+    Global,
+    Persistent,
+}
+
+impl Frame {
+    fn with_vars(vars: FxMap<String, Value>) -> Frame {
+        Frame { vars, ..Default::default() }
+    }
+}
+
 /// Resolved index along one dimension.
 enum Idx {
     All,
@@ -36,9 +62,13 @@ enum Idx {
 }
 
 pub struct Interpreter {
-    frames: Vec<HashMap<String, Value>>,
+    frames: Vec<Frame>,
+    /// Values of `global` variables, shared by every workspace that declares them.
+    globals: HashMap<String, Value>,
+    /// Values of `persistent` variables, by function name and variable name.
+    persistents: HashMap<(Rc<str>, String), Value>,
     functions: HashMap<String, Rc<FuncDef>>,
-    builtins: HashMap<String, Builtin>,
+    builtins: FxMap<String, Builtin>,
     output: String,
     /// Figures produced by plot commands since the last `take_figures`.
     pub figures: Vec<Figure>,
@@ -74,9 +104,11 @@ impl Default for Interpreter {
 impl Interpreter {
     pub fn new() -> Self {
         let mut it = Interpreter {
-            frames: vec![HashMap::new()],
+            frames: vec![Frame::default()],
+            globals: HashMap::new(),
+            persistents: HashMap::new(),
             functions: HashMap::new(),
-            builtins: HashMap::new(),
+            builtins: FxMap::default(),
             output: String::new(),
             figures: Vec::new(),
             interactive: false,
@@ -97,6 +129,7 @@ impl Interpreter {
         crate::containers::register(&mut it);
         crate::handles::register(&mut it);
         crate::types::register(&mut it);
+        crate::workspace::register(&mut it);
         crate::search_path::register(&mut it);
         crate::complex::register(&mut it);
         crate::symbolic::register(&mut it);
@@ -113,7 +146,7 @@ impl Interpreter {
         help: &'static str,
         f: impl Fn(&mut Interpreter, Vec<Value>, usize) -> Result<Vec<Value>> + 'static,
     ) {
-        self.builtins.insert(name.to_string(), Builtin { f: Rc::new(f), help });
+        self.builtins.insert(name.to_string(), Builtin { f: Rc::new(f), help, max_args: crate::arity::limit(name) });
     }
 
     /// The function behind a builtin, e.g. to wrap it with an extended version.
@@ -180,6 +213,11 @@ impl Interpreter {
         })
     }
 
+    /// True if `name` is a builtin.
+    pub(crate) fn has_builtin(&self, name: &str) -> bool {
+        self.builtins.contains_key(name)
+    }
+
     /// True if `name` is a function defined in the running code.
     pub fn has_function(&self, name: &str) -> bool {
         self.functions.contains_key(name)
@@ -192,20 +230,201 @@ impl Interpreter {
     // ---------------- variables ----------------
 
     pub fn get_var(&self, name: &str) -> Option<&Value> {
-        self.frames.last().unwrap().get(name)
+        self.lookup(self.frames.last().unwrap(), name)
+    }
+    /// A variable of `frame`, following `global` and `persistent` links.
+    fn lookup<'a>(&'a self, frame: &'a Frame, name: &str) -> Option<&'a Value> {
+        if !frame.links.is_empty() {
+            match frame.links.get(name) {
+                Some(Link::Global) => return self.globals.get(name),
+                Some(Link::Persistent) => return self.persistents.get(&(frame.func.clone().unwrap_or_else(|| "".into()), name.to_string())),
+                None => {}
+            }
+        }
+        frame.vars.get(name)
     }
     pub fn set_var(&mut self, name: &str, v: Value) {
-        self.frames.last_mut().unwrap().insert(name.to_string(), v);
+        let frame = self.frames.last_mut().unwrap();
+        if !frame.links.is_empty() {
+            match frame.links.get(name) {
+                Some(Link::Global) => {
+                    self.globals.insert(name.to_string(), v);
+                    return;
+                }
+                Some(Link::Persistent) => {
+                    let f = frame.func.clone().unwrap_or_else(|| "".into());
+                    self.persistents.insert((f, name.to_string()), v);
+                    return;
+                }
+                None => {}
+            }
+        }
+        // look up before inserting: most assignments replace an existing variable
+        match frame.vars.get_mut(name) {
+            Some(slot) => *slot = v,
+            None => {
+                frame.vars.insert(name.to_string(), v);
+            }
+        }
     }
     pub fn clear_vars(&mut self) {
-        self.frames.last_mut().unwrap().clear();
+        let frame = self.frames.last_mut().unwrap();
+        frame.vars.clear();
+        frame.links.clear();
     }
+    /// A variable to change in place, following `global` and `persistent` links.
+    fn var_mut(&mut self, name: &str) -> Option<&mut Value> {
+        let frame = self.frames.last_mut().unwrap();
+        match frame.links.get(name).copied() {
+            Some(Link::Global) => self.globals.get_mut(name),
+            Some(Link::Persistent) => {
+                let f = frame.func.clone().unwrap_or_else(|| "".into());
+                self.persistents.get_mut(&(f, name.to_string()))
+            }
+            None => frame.vars.get_mut(name),
+        }
+    }
+
+    /// `x(i) = v` and `x(r, c) = v` for a real scalar v into a numeric variable, done in
+    /// place: within bounds, or appending one element to a vector (`x(end + 1) = v`).
+    /// Returns false (having changed nothing and run nothing with side effects) when the
+    /// general path must handle it.
+    fn assign_in_place(&mut self, name: &str, args: &[Expr], rhs: &Value) -> Result<bool> {
+        let (x, rhs_bool) = match rhs {
+            Value::Num(m) if m.is_scalar() => (m.data[0], false),
+            Value::Bool(m) if m.is_scalar() => (m.data[0], true),
+            _ => return Ok(false),
+        };
+        let shape = match self.get_var(name) {
+            // a logical stays logical only when a logical is stored
+            Some(Value::Num(m)) => (m.rows, m.cols),
+            Some(Value::Bool(m)) if rhs_bool => (m.rows, m.cols),
+            _ => return Ok(false),
+        };
+        // the index is evaluated here and must not be evaluated again by the general path
+        if !args.iter().all(|a| self.pure_index(a)) {
+            return Ok(false);
+        }
+        let idx = self.resolve_index(args, shape)?;
+        let one = |i: &Idx| match i {
+            Idx::List(l, _) if l.len() == 1 => Some(l[0]),
+            _ => None,
+        };
+        let Some(Value::Num(m) | Value::Bool(m)) = self.var_mut(name) else { return Ok(false) };
+        match idx.as_slice() {
+            [i] => match one(i) {
+                Some(k) if k < m.data.len() => m.data[k] = x,
+                // growing a vector by one element
+                Some(k) if k == m.data.len() && (m.rows == 1 || m.data.is_empty() && m.rows == 0) => {
+                    m.data.push(x);
+                    m.rows = 1;
+                    m.cols = m.data.len();
+                }
+                Some(k) if k == m.data.len() && m.cols == 1 => {
+                    m.data.push(x);
+                    m.rows = m.data.len();
+                }
+                _ => return Ok(false),
+            },
+            [r, c] => match (one(r), one(c)) {
+                (Some(r), Some(c)) if r < m.rows && c < m.cols => m.set(r, c, x),
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Can `e` be evaluated twice without anyone noticing? Numbers, variables, `end`, `:`,
+    /// arithmetic and indexing into variables are; function calls are not.
+    fn pure_index(&mut self, e: &Expr) -> bool {
+        /// Builtins that only compute: calling them twice changes nothing.
+        const PURE: &[&str] = &[
+            "mod", "rem", "abs", "floor", "ceil", "round", "fix", "min", "max", "numel", "length", "size", "sqrt", "sign",
+        ];
+        match e {
+            Expr::At(_, a) | Expr::Unary(_, a) | Expr::Transpose(a) | Expr::DotTranspose(a) => self.pure_index(a),
+            Expr::Num(_) | Expr::End | Expr::Colon => true,
+            Expr::Ident(n) => self.get_var(n).is_some(),
+            Expr::Binary(_, a, b) => self.pure_index(a) && self.pure_index(b),
+            Expr::Range(a, s, b) => self.pure_index(a) && s.as_deref().is_none_or(|s| self.pure_index(s)) && self.pure_index(b),
+            Expr::Call(f, args) => {
+                let Expr::Ident(n) = f.strip() else { return false };
+                let callee_ok = match self.get_var(n) {
+                    Some(v) => matches!(v, Value::Num(_) | Value::Bool(_)),
+                    // a pure builtin, not shadowed by a function of the user's
+                    None => PURE.contains(&n.as_str()) && self.builtins.contains_key(n.as_str()) && self.find_user_function(n).is_none(),
+                };
+                callee_ok && args.iter().all(|a| self.pure_index(a))
+            }
+            _ => false,
+        }
+    }
+
+    /// `clear x`: removes the variable, or this workspace's link to a global or persistent one.
     pub fn clear_var(&mut self, name: &str) {
-        self.frames.last_mut().unwrap().remove(name);
+        let frame = self.frames.last_mut().unwrap();
+        frame.vars.remove(name);
+        frame.links.remove(name);
+    }
+    /// `clear global`: forget every global value and link.
+    pub(crate) fn clear_globals(&mut self) {
+        self.globals.clear();
+        for f in &mut self.frames {
+            f.links.retain(|_, l| *l != Link::Global);
+        }
+    }
+    /// `clear functions` / `clear all`: forget persistent values.
+    pub(crate) fn clear_persistents(&mut self) {
+        self.persistents.clear();
+    }
+    /// Declare `name` global in the current workspace (`global x`). A global that has no
+    /// value yet starts as []; a local variable of that name is replaced by the global.
+    pub(crate) fn declare_global(&mut self, name: &str) {
+        self.globals.entry(name.to_string()).or_insert_with(crate::containers::empty);
+        let frame = self.frames.last_mut().unwrap();
+        frame.vars.remove(name);
+        frame.links.insert(name.to_string(), Link::Global);
+    }
+    /// Declare `name` persistent in the running function (`persistent n`): it keeps its
+    /// value between calls and starts as [].
+    pub(crate) fn declare_persistent(&mut self, name: &str) -> Result<()> {
+        let frame = self.frames.last_mut().unwrap();
+        let Some(f) = frame.func.clone() else {
+            return Err(Error::msg("persistent variables can only be declared inside a function").hint("use a global variable, or a plain variable in a script"));
+        };
+        if frame.vars.contains_key(name) {
+            return Err(Error::msg(format!("`{name}` already has a value in this function; declare it persistent before using it")));
+        }
+        frame.links.insert(name.to_string(), Link::Persistent);
+        self.persistents.entry((f, name.to_string())).or_insert_with(crate::containers::empty);
+        Ok(())
+    }
+    /// Names declared global in the current workspace.
+    pub(crate) fn global_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.frames.last().unwrap().links.iter().filter(|(_, l)| **l == Link::Global).map(|(n, _)| n.clone()).collect();
+        v.sort();
+        v
+    }
+    /// Run `f` with the workspace `level` frames below the current one as the current
+    /// workspace (`evalin("caller", …)`); `None` for the base workspace.
+    pub(crate) fn in_workspace<T>(&mut self, level: Option<usize>, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let n = self.frames.len();
+        let target = match level {
+            None => 0,
+            Some(k) => n.checked_sub(1 + k).ok_or_else(|| Error::msg("there is no caller workspace here").hint("evalin(\"caller\", …) works inside a function"))?,
+        };
+        let above = self.frames.split_off(target + 1);
+        let r = f(self);
+        self.frames.truncate(target + 1);
+        self.frames.extend(above);
+        r
     }
     /// Workspace variables, sorted by name.
     pub fn variables(&self) -> Vec<(String, Value)> {
-        let mut v: Vec<_> = self.frames.last().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let frame = self.frames.last().unwrap();
+        let mut v: Vec<_> = frame.vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        v.extend(frame.links.keys().filter_map(|k| self.lookup(frame, k).map(|v| (k.clone(), v.clone()))));
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
@@ -265,6 +484,15 @@ impl Interpreter {
                             self.set_var(n, v);
                         }
                         LValue::Path(n, path) => {
+                            if let [Access::Paren(args)] = path.as_slice() {
+                                if self.assign_in_place(n, args, &v)? {
+                                    if s.print {
+                                        let d = self.get_var(n).unwrap().display(n);
+                                        self.print(&d);
+                                    }
+                                    continue;
+                                }
+                            }
                             let cur = self.get_var(n).cloned();
                             let new = self.assign_path(cur, path, v)?;
                             self.set_var(n, new);
@@ -287,12 +515,47 @@ impl Interpreter {
                 }
             }
             StmtKind::For(var, range, body) => {
+                // `for k = a:s:b` counts without building the range
+                if let Expr::Range(a, st, b) = range.strip() {
+                    let a = self.eval_expr(a)?.as_scalar()?;
+                    let st = match st {
+                        Some(e) => self.eval_expr(e)?.as_scalar()?,
+                        None => 1.0,
+                    };
+                    let b = self.eval_expr(b)?.as_scalar()?;
+                    let n = range_len(a, st, b)?;
+                    if n == 0 {
+                        // MATLAB leaves an empty loop variable
+                        self.set_var(var, Value::Num(Matrix::zeros(1, 0)));
+                    }
+                    for i in 0..n {
+                        self.set_var(var, Value::scalar(a + st * i as f64));
+                        match self.exec_block(body)? {
+                            Flow::Break => break,
+                            Flow::Return => return Ok(Flow::Return),
+                            _ => {}
+                        }
+                    }
+                    return Ok(Flow::Normal);
+                }
                 let r = self.eval_expr(range)?;
+                // a matrix: one column at a time, made as the loop gets there
+                if let Value::Num(m) | Value::Bool(m) = &r {
+                    for c in 0..m.cols {
+                        self.set_var(var, Value::Num(Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect())));
+                        match self.exec_block(body)? {
+                            Flow::Break => break,
+                            Flow::Return => return Ok(Flow::Return),
+                            _ => {}
+                        }
+                    }
+                    return Ok(Flow::Normal);
+                }
                 let items: Vec<Value> = match &r {
-                    Value::Num(m) | Value::Bool(m) => (0..m.cols)
-                        .map(|c| Value::Num(Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect())))
-                        .collect(),
+                    Value::Num(_) | Value::Bool(_) => unreachable!(),
                     Value::Char(s) => s.chars().map(|c| Value::Char(c.to_string())).collect(),
+                    // a character matrix: one column at a time, like a matrix
+                    Value::CharMat(m) => (0..m.cols).map(|c| crate::value::char_value(&Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect()))).collect(),
                     // a string scalar is one element
                     Value::Str(_) => vec![r.clone()],
                     Value::Strs(a) => (0..a.cols)
@@ -358,6 +621,30 @@ impl Interpreter {
                     }
                 }
             }
+            StmtKind::DoUntil(body, cond) => loop {
+                match self.exec_block(body)? {
+                    Flow::Break => break,
+                    Flow::Return => return Ok(Flow::Return),
+                    _ => {}
+                }
+                if self.eval_expr(cond)?.is_true() {
+                    break;
+                }
+            },
+            StmtKind::Unwind(body, cleanup) => {
+                let depth = (self.frames.len(), self.depth, self.end_ctx.len());
+                let r = self.exec_block(body);
+                if r.is_err() {
+                    self.frames.truncate(depth.0);
+                    self.depth = depth.1;
+                    self.end_ctx.truncate(depth.2);
+                }
+                // the cleanup's own error or break/return wins; otherwise the body's outcome stands
+                match self.exec_block(cleanup)? {
+                    Flow::Normal => return r,
+                    f => return Ok(f),
+                }
+            }
             StmtKind::While(cond, body) => {
                 while self.eval_expr(cond)?.is_true() {
                     match self.exec_block(body)? {
@@ -383,6 +670,26 @@ impl Interpreter {
     // ---------------- expressions ----------------
 
     pub fn eval_expr(&mut self, e: &Expr) -> Result<Value> {
+        // the common nodes without the Vec that eval_multi returns
+        match e {
+            Expr::At(col, inner) => return self.eval_expr(inner).map_err(|err| err.at_col(*col)),
+            Expr::Num(v) => return Ok(Value::scalar(*v)),
+            Expr::Ident(n) => {
+                if let Some(v) = self.get_var(n) {
+                    return Ok(v.clone());
+                }
+            }
+            Expr::Binary(op, a, b) if !matches!(op, BinOp::AndAnd | BinOp::OrOr) => {
+                let a = self.eval_expr(a)?;
+                let b = self.eval_expr(b)?;
+                return binary(*op, &a, &b);
+            }
+            Expr::Unary(op, a) => {
+                let v = self.eval_expr(a)?;
+                return unary(*op, v);
+            }
+            _ => {}
+        }
         self.eval_multi(e, 1)?
             .into_iter()
             .next()
@@ -431,16 +738,7 @@ impl Interpreter {
             }
             Expr::Unary(op, a) => {
                 let v = self.eval_expr(a)?;
-                match op {
-                    UnOp::Plus => v,
-                    UnOp::Neg if matches!(v, Value::Sys(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
-                    UnOp::Neg if matches!(v, Value::Sym(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
-                    UnOp::Neg if matches!(v, Value::Complex(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
-                    UnOp::Not if matches!(v, Value::Complex(_)) => binary(BinOp::Eq, &v, &Value::scalar(0.0))?,
-                    UnOp::Neg if matches!(&v, Value::Time(t) if t.kind == crate::time::TimeKind::Duration) => binary(BinOp::ElMul, &Value::scalar(-1.0), &v)?,
-                    UnOp::Neg => Value::Num(v.to_matrix()?.map(|x| -x)),
-                    UnOp::Not => Value::Bool(v.to_matrix()?.map(|x| (x == 0.0) as u8 as f64)),
-                }
+                unary(*op, v)?
             }
             Expr::Transpose(a) | Expr::DotTranspose(a) => match self.eval_expr(a)? {
                 Value::Bool(m) => Value::Bool(m.transpose()),
@@ -453,10 +751,22 @@ impl Interpreter {
                     crate::complex::complex_val(z.re.transpose(), im)
                 }
                 Value::Time(t) => t.with_secs(t.secs.transpose()),
+                // a char stays a char: 'abc'' is a 3×1 column of characters
+                v @ (Value::Char(_) | Value::CharMat(_)) => crate::value::char_value(&v.to_matrix()?.transpose()),
                 v => Value::Num(v.to_matrix()?.transpose()),
             },
             Expr::Call(callee, args) => {
                 if let Expr::Ident(name) = callee.strip() {
+                    // x(k) on a numeric variable: index it where it is, without copying x
+                    if let Some(Value::Num(m) | Value::Bool(m)) = self.get_var(name) {
+                        let shape = (m.rows, m.cols);
+                        let idx = self.resolve_index(args, shape)?;
+                        return match self.get_var(name) {
+                            Some(Value::Num(m)) => Ok(vec![Value::Num(gather(m, &idx)?)]),
+                            Some(Value::Bool(m)) => Ok(vec![Value::Bool(gather(m, &idx)?)]),
+                            _ => Err(Error::msg(format!("`{name}` changed while its index was evaluated"))),
+                        };
+                    }
                     if let Some(v) = self.get_var(name).cloned() {
                         if let Value::Func(f) = &v {
                             let a = self.eval_args(args)?;
@@ -665,10 +975,10 @@ fn concat_numeric(evaluated: Vec<Vec<Value>>) -> Result<Value> {
     let mut row_vals: Vec<Value> = Vec::new();
     {
         for vals in evaluated {
-            if vals.iter().any(|v| matches!(v, Value::Char(_))) {
+            if vals.iter().any(|v| matches!(v, Value::Char(_) | Value::CharMat(_))) {
                 // characters, with numbers taken as character codes: ['a' 66] is 'aB'
                 let mats: Vec<Matrix> = vals.iter().map(|v| v.to_matrix()).collect::<Result<Vec<_>>>()?.into_iter().filter(|m| !m.is_empty()).collect();
-                row_vals.push(Value::Char(codes_to_text(&hcat(&mats)?)));
+                row_vals.push(crate::value::char_value(&hcat(&mats)?));
                 continue;
             }
             let all_bool = vals.iter().all(|v| matches!(v, Value::Bool(_)));
@@ -680,9 +990,14 @@ fn concat_numeric(evaluated: Vec<Vec<Value>>) -> Result<Value> {
         if row_vals.len() == 1 {
             return Ok(row_vals.pop().unwrap());
         }
-        if row_vals.iter().any(|v| matches!(v, Value::Char(_))) {
-            return Err(Error::msg("Character matrices with several rows are not supported yet")
-                .hint("use a string array [\"ab\"; \"cd\"] or a cell array {'ab'; 'cd'}"));
+        if row_vals.iter().any(|v| matches!(v, Value::Char(_) | Value::CharMat(_))) {
+            // rows of a character matrix must have one length: ['ab'; 'cd']
+            let mats: Vec<Matrix> = row_vals.iter().map(|v| v.to_matrix()).collect::<Result<Vec<_>>>()?.into_iter().filter(|m| !m.is_empty()).collect();
+            if let Some(m) = mats.iter().find(|m| m.cols != mats[0].cols) {
+                return Err(Error::msg(format!("vertical dimensions mismatch ({}×{} vs {}×{})", mats[0].rows, mats[0].cols, m.rows, m.cols))
+                    .hint("rows of a character matrix need the same length: char('a', 'bcd') pads them, or use a cell array {'a'; 'bcd'}"));
+            }
+            return Ok(crate::value::char_value(&vcat(&mats)?));
         }
         let mats: Vec<Matrix> =
             row_vals.iter().map(|v| v.to_matrix()).collect::<Result<Vec<_>>>()?.into_iter().filter(|m| !m.is_empty()).collect();
@@ -708,7 +1023,12 @@ impl Interpreter {
         if let Some(path) = self.find_file(name) {
             return self.call_file(&path, args, nargout);
         }
-        crate::arity::check(name, args.len())?;
+        let builtin = self.builtins.get(name).map(|b| (b.f.clone(), b.max_args));
+        match &builtin {
+            Some((_, Some(max))) => crate::arity::at_most(name, *max, args.len())?,
+            Some((_, None)) => {}
+            None => crate::arity::check(name, args.len())?,
+        }
         let (args, had_char) = crate::strings::text_args(name, args);
         if let Some(r) = crate::symbolic::overload(self, name, &args, nargout) {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
@@ -719,16 +1039,17 @@ impl Interpreter {
         if let Some(r) = crate::control::overload(name, &args) {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
-        if let Some(b) = self.builtins.get(name).cloned() {
+        if let Some((f, _)) = builtin {
             let plots = self.plot_state.plots;
-            let out = (b.f)(self, args, nargout).map_err(|e| {
+            let out = f(self, args, nargout).map_err(|e| {
                 // errors raised on purpose by the program keep their own message
                 if matches!(name, "error" | "rethrow") {
                     // no caret under a deliberate `error(…)` call
                     return Error { col: e.col.or(Some(0)), ..e };
                 }
                 // argument validation reports in MATLAB's words, with the function name inputParser was given
-                if name == "parse" || name.starts_with("mustBe") {
+                // and eval'd code reports its own errors
+                if matches!(name, "parse" | "narginchk" | "nargoutchk" | "eval" | "evalin") || name.starts_with("mustBe") {
                     return e;
                 }
                 if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } }
@@ -746,17 +1067,50 @@ impl Interpreter {
         Err(err)
     }
 
+    /// The user function `name` would call (local, defined in the running code, or a
+    /// function file), if any.
+    pub(crate) fn find_user_function(&mut self, name: &str) -> Option<Rc<FuncDef>> {
+        if let Some(Some(scope)) = self.local_scopes.last() {
+            if let Some(f) = scope.get(name) {
+                return Some(f.clone());
+            }
+        }
+        if let Some(f) = self.functions.get(name) {
+            return Some(f.clone());
+        }
+        let path = self.find_file(name)?;
+        match &self.load_file(&path).ok()?.unit {
+            crate::search_path::Unit::Function { main, .. } => Some(main.clone()),
+            crate::search_path::Unit::Script(_) => None,
+        }
+    }
+
+    /// `eval(code)`: run statements in the current workspace (printing as usual), or, when
+    /// values are wanted, evaluate one expression.
+    pub(crate) fn eval_text(&mut self, code: &str, nargout: usize) -> Result<Vec<Value>> {
+        let stmts = parse(code).map_err(|e| e.with_source(code))?;
+        let origin = Rc::new(Origin { text: code.into(), file: None });
+        if nargout > 0 {
+            return match stmts.as_slice() {
+                [Stmt { kind: StmtKind::Expr(e), .. }] => self.with_origin(origin, |it| it.eval_multi(e, nargout)),
+                _ => Err(Error::msg("eval with an output needs a single expression").hint("e.g. x = eval(\"2 + 3\"); put statements in eval without an output")),
+            };
+        }
+        self.with_origin(origin, |it| it.exec_stmts(&stmts))?;
+        Ok(vec![])
+    }
+
     /// Call any function value (used by builtins such as `ode45`).
     pub fn call_function(&mut self, f: &Function, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
         match f {
             Function::Named(n) => self.call_named(n, args, nargout),
             Function::Anon { params, body, captured } => {
-                let mut frame = captured.clone();
+                let mut frame: FxMap<String, Value> = captured.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 bind_params(&mut frame, params, args).map_err(|n| {
                     Error::msg(format!("Too many arguments: expected {n}, got more"))
                         .hint("end the parameter list with `varargin` to accept any number of arguments")
                 })?;
-                self.push_frame(frame)?;
+                self.push_frame(Frame::with_vars(frame))?;
                 let r = self.eval_multi(body, nargout);
                 self.frames.pop();
                 self.depth -= 1;
@@ -771,7 +1125,7 @@ impl Interpreter {
         }
     }
 
-    fn push_frame(&mut self, frame: HashMap<String, Value>) -> Result<()> {
+    fn push_frame(&mut self, frame: Frame) -> Result<()> {
         self.depth += 1;
         if self.depth > 256 {
             self.depth -= 1;
@@ -800,7 +1154,7 @@ impl Interpreter {
     }
 
     fn call_user(&mut self, f: &FuncDef, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-        let mut frame = HashMap::new();
+        let mut frame = FxMap::default();
         frame.insert("nargin".to_string(), Value::scalar(args.len() as f64));
         frame.insert("nargout".to_string(), Value::scalar(nargout as f64));
         let given = args.len();
@@ -808,7 +1162,7 @@ impl Interpreter {
             Error::msg(format!("{}: too many arguments (expected at most {n}, got {given})", f.name))
                 .hint("end the parameter list with `varargin` to accept any number of arguments")
         })?;
-        self.push_frame(frame)?;
+        self.push_frame(Frame { vars: frame, links: HashMap::new(), func: Some(f.name.as_str().into()) })?;
         let r = self.exec_block(&f.body);
         let frame = self.frames.pop().unwrap();
         self.depth -= 1;
@@ -822,7 +1176,7 @@ impl Interpreter {
             _ => (&f.outputs[..], false),
         };
         for (i, o) in fixed.iter().enumerate() {
-            match frame.get(o) {
+            match self.lookup(&frame, o) {
                 Some(v) => out.push(v.clone()),
                 None if i < nargout.max(1) && !(i == 0 && nargout == 0) => {
                     return Err(Error::msg(format!("{}: output `{o}` was never assigned", f.name)))
@@ -832,7 +1186,7 @@ impl Interpreter {
         }
         if var_out {
             let wanted = nargout.max(1);
-            match frame.get("varargout") {
+            match self.lookup(&frame, "varargout") {
                 Some(Value::Cell(c)) => out.extend(c.data.iter().take(wanted.saturating_sub(out.len())).cloned()),
                 Some(v) => {
                     return Err(Error::msg(format!("{}: varargout must be a cell array, got a {}", f.name, v.type_name()))
@@ -858,7 +1212,7 @@ impl Interpreter {
             .builtins
             .keys()
             .chain(self.functions.keys())
-            .chain(self.frames.last().unwrap().keys());
+            .chain(self.frames.last().unwrap().vars.keys());
         for c in cands {
             let d = levenshtein(name, c);
             // ties: prefer the shorter, then alphabetically first, name (deterministic)
@@ -954,11 +1308,16 @@ impl Interpreter {
             // a string scalar indexes like a 1×1 string array: "abc"(1) is "abc"
             return self.index_strings(&crate::strings::StrArray { rows: 1, cols: 1, data: vec![s.clone()] }, args);
         }
-        let (m, is_str, is_bool) = match v {
-            Value::Char(_) => (v.to_matrix()?, true, false),
+        let owned;
+        let (m, is_str, is_bool): (&Matrix, bool, bool) = match v {
+            Value::Char(_) | Value::CharMat(_) => {
+                owned = v.to_matrix()?;
+                (&owned, true, false)
+            }
             Value::Str(_) => unreachable!(),
-            Value::Bool(m) => (m.clone(), false, true),
-            Value::Num(m) => (m.clone(), false, false),
+            // borrowed, not copied: x(k) in a loop must not copy x
+            Value::Bool(m) => (m, false, true),
+            Value::Num(m) => (m, false, false),
             Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) | Value::Handle(_) => unreachable!(),
             Value::Sys(g) => {
                 let (p, m) = g.io();
@@ -984,60 +1343,9 @@ impl Interpreter {
             Value::Table(_) | Value::Strs(_) | Value::Time(_) => unreachable!(),
         };
         let idx = self.resolve_index(args, (m.rows, m.cols))?;
-        let out = match idx.as_slice() {
-            [] => m.clone(),
-            [one] => {
-                let n = m.numel();
-                let (list, ishape) = match one {
-                    Idx::All => ((0..n).collect::<Vec<_>>(), (n, 1)),
-                    Idx::List(l, s) => (l.clone(), *s),
-                };
-                for &i in &list {
-                    if i >= n {
-                        return Err(Error::msg(format!("Index {} out of bounds; value has {n} elements", i + 1)));
-                    }
-                }
-                let data: Vec<f64> = list.iter().map(|&i| m.data[i]).collect();
-                let len = data.len();
-                if matches!(one, Idx::All) {
-                    Matrix::col_vec(data)
-                } else if m.rows == 1 && (ishape.0 == 1 || ishape.1 == 1) {
-                    Matrix::row_vec(data)
-                } else if m.cols == 1 && (ishape.0 == 1 || ishape.1 == 1) {
-                    Matrix::col_vec(data)
-                } else if ishape.0 * ishape.1 == len {
-                    Matrix::new(ishape.0, ishape.1, data)
-                } else {
-                    Matrix::col_vec(data)
-                }
-            }
-            [ri, ci] => {
-                let rows: Vec<usize> = match ri {
-                    Idx::All => (0..m.rows).collect(),
-                    Idx::List(l, _) => l.clone(),
-                };
-                let cols: Vec<usize> = match ci {
-                    Idx::All => (0..m.cols).collect(),
-                    Idx::List(l, _) => l.clone(),
-                };
-                if let Some(&r) = rows.iter().find(|&&r| r >= m.rows) {
-                    return Err(Error::msg(format!("Row index {} out of bounds; value has {} rows", r + 1, m.rows)));
-                }
-                if let Some(&c) = cols.iter().find(|&&c| c >= m.cols) {
-                    return Err(Error::msg(format!("Column index {} out of bounds; value has {} columns", c + 1, m.cols)));
-                }
-                let mut out = Matrix::zeros(rows.len(), cols.len());
-                for (j, &c) in cols.iter().enumerate() {
-                    for (i, &r) in rows.iter().enumerate() {
-                        out.set(i, j, m.get(r, c));
-                    }
-                }
-                out
-            }
-            _ => return Err(Error::msg("Only 1-D and 2-D indexing is supported")),
-        };
+        let out = gather(m, &idx)?;
         Ok(if is_str {
-            Value::Char(codes_to_text(&out))
+            crate::value::char_value(&out)
         } else if is_bool {
             Value::Bool(out)
         } else {
@@ -1339,7 +1647,7 @@ impl Interpreter {
             return Ok(crate::symbolic::rebuild(old.as_ref(), &new, &idx));
         }
         // assigning into characters keeps characters: s(1) = 'X', s(2) = 66
-        let was_str = matches!(cur, Some(Value::Char(_))) || (cur.is_none() && matches!(rhs, Value::Char(_)));
+        let was_str = matches!(cur, Some(Value::Char(_) | Value::CharMat(_))) || (cur.is_none() && matches!(rhs, Value::Char(_) | Value::CharMat(_)));
         let mut m = match &cur {
             Some(v) => v.to_matrix()?,
             None => Matrix::empty(),
@@ -1443,7 +1751,7 @@ impl Interpreter {
             _ => return Err(Error::msg("Only 1-D and 2-D indexed assignment is supported")),
         }
         Ok(if was_str {
-            Value::Char(codes_to_text(&m))
+            crate::value::char_value(&m)
         } else {
             Value::Num(m)
         })
@@ -1498,14 +1806,23 @@ fn check_rhs(r: &Matrix, n: usize) -> Result<()> {
 }
 
 pub fn make_range(a: f64, s: f64, b: f64) -> Result<Matrix> {
-    if s == 0.0 || (s > 0.0 && a > b) || (s < 0.0 && a < b) {
+    let n = range_len(a, s, b)?;
+    if n == 0 {
         return Ok(Matrix::zeros(1, 0));
+    }
+    Ok(Matrix::row_vec((0..n).map(|i| a + s * i as f64).collect()))
+}
+
+/// How many elements `a:s:b` has; element i is `a + s * i`.
+fn range_len(a: f64, s: f64, b: f64) -> Result<usize> {
+    if s == 0.0 || (s > 0.0 && a > b) || (s < 0.0 && a < b) || a.is_nan() || s.is_nan() || b.is_nan() {
+        return Ok(0);
     }
     let n = ((b - a) / s + 1e-10).floor() as usize + 1;
     if n > 100_000_000 {
         return Err(Error::msg("Range is too large"));
     }
-    Ok(Matrix::row_vec((0..n).map(|i| a + s * i as f64).collect()))
+    Ok(n)
 }
 
 pub fn hcat(ms: &[Matrix]) -> Result<Matrix> {
@@ -1536,6 +1853,14 @@ pub fn vcat(ms: &[Matrix]) -> Result<Matrix> {
 }
 
 pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
+    // two real numbers: the common case in loops, without copies or overload checks
+    if let (Value::Num(x) | Value::Bool(x), Value::Num(y) | Value::Bool(y)) = (a, b) {
+        if x.rows == 1 && x.cols == 1 && y.rows == 1 && y.cols == 1 {
+            if let Some(v) = scalar_binary(op, x.data[0], y.data[0]) {
+                return Ok(v);
+            }
+        }
+    }
     if let Some(r) = crate::time::binary(op, a, b) {
         return r;
     }
@@ -1608,6 +1933,52 @@ pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
     })
 }
 
+/// `-v`, `+v` and `~v`.
+fn unary(op: UnOp, v: Value) -> Result<Value> {
+    Ok(match op {
+        UnOp::Plus => v,
+        UnOp::Neg if matches!(v, Value::Sys(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
+        UnOp::Neg if matches!(v, Value::Sym(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
+        UnOp::Neg if matches!(v, Value::Complex(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
+        UnOp::Not if matches!(v, Value::Complex(_)) => binary(BinOp::Eq, &v, &Value::scalar(0.0))?,
+        UnOp::Neg if matches!(&v, Value::Time(t) if t.kind == crate::time::TimeKind::Duration) => binary(BinOp::ElMul, &Value::scalar(-1.0), &v)?,
+        // a number is negated where it is, without a copy
+        UnOp::Neg => match v {
+            Value::Num(mut m) => {
+                m.data.iter_mut().for_each(|x| *x = -*x);
+                Value::Num(m)
+            }
+            v => Value::Num(v.to_matrix()?.map(|x| -x)),
+        },
+        UnOp::Not => Value::Bool(v.to_matrix()?.map(|x| (x == 0.0) as u8 as f64)),
+    })
+}
+
+/// `p op q` for two real scalars, as [`binary`] computes it; None where the result is not
+/// a real number (a negative base to a fractional power is complex).
+fn scalar_binary(op: BinOp, p: f64, q: f64) -> Option<Value> {
+    let num = Value::scalar;
+    let bool = |b: bool| Value::boolean(b);
+    Some(match op {
+        BinOp::Add => num(p + q),
+        BinOp::Sub => num(p - q),
+        BinOp::ElMul | BinOp::MatMul => num(p * q),
+        BinOp::ElDiv | BinOp::MatDiv => num(p / q),
+        BinOp::ElLDiv | BinOp::MatLDiv => num(q / p),
+        BinOp::ElPow | BinOp::MatPow if p >= 0.0 || q.fract() == 0.0 || !q.is_finite() => num(p.powf(q)),
+        BinOp::ElPow | BinOp::MatPow => return None,
+        BinOp::Eq => bool(p == q),
+        BinOp::Ne => bool(p != q),
+        BinOp::Lt => bool(p < q),
+        BinOp::Le => bool(p <= q),
+        BinOp::Gt => bool(p > q),
+        BinOp::Ge => bool(p >= q),
+        BinOp::And => bool(p != 0.0 && q != 0.0),
+        BinOp::Or => bool(p != 0.0 || q != 0.0),
+        BinOp::AndAnd | BinOp::OrOr => return None,
+    })
+}
+
 fn collect_idents(e: &Expr, f: &mut dyn FnMut(&str)) {
     match e {
         Expr::Ident(n) => f(n),
@@ -1661,7 +2032,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
 /// Bind call arguments to parameter names. A final `varargin` parameter collects the
 /// remaining arguments as a 1×n cell array. Err(n) when there are more arguments than
 /// the n fixed parameters allow.
-fn bind_params(frame: &mut HashMap<String, Value>, params: &[String], mut args: Vec<Value>) -> std::result::Result<(), usize> {
+fn bind_params(frame: &mut FxMap<String, Value>, params: &[String], mut args: Vec<Value>) -> std::result::Result<(), usize> {
     let (fixed, var_in) = match params.split_last() {
         Some((last, rest)) if last == "varargin" => (rest, true),
         _ => (params, false),
@@ -1681,7 +2052,60 @@ fn bind_params(frame: &mut HashMap<String, Value>, params: &[String], mut args: 
     Ok(())
 }
 
-/// Character codes back to text (indexing and assigning into a char row).
-fn codes_to_text(m: &Matrix) -> String {
-    m.data.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect()
+
+/// The elements of `m` at resolved indices (1-D or 2-D), shaped as MATLAB shapes them.
+fn gather(m: &Matrix, idx: &[Idx]) -> Result<Matrix> {
+let out = match idx {
+        [] => m.clone(),
+        [one] => {
+            let n = m.numel();
+            let (list, ishape) = match one {
+                Idx::All => ((0..n).collect::<Vec<_>>(), (n, 1)),
+                Idx::List(l, s) => (l.clone(), *s),
+            };
+            for &i in &list {
+                if i >= n {
+                    return Err(Error::msg(format!("Index {} out of bounds; value has {n} elements", i + 1)));
+                }
+            }
+            let data: Vec<f64> = list.iter().map(|&i| m.data[i]).collect();
+            let len = data.len();
+            if matches!(one, Idx::All) {
+                Matrix::col_vec(data)
+            } else if m.rows == 1 && (ishape.0 == 1 || ishape.1 == 1) {
+                Matrix::row_vec(data)
+            } else if m.cols == 1 && (ishape.0 == 1 || ishape.1 == 1) {
+                Matrix::col_vec(data)
+            } else if ishape.0 * ishape.1 == len {
+                Matrix::new(ishape.0, ishape.1, data)
+            } else {
+                Matrix::col_vec(data)
+            }
+        }
+        [ri, ci] => {
+            let rows: Vec<usize> = match ri {
+                Idx::All => (0..m.rows).collect(),
+                Idx::List(l, _) => l.clone(),
+            };
+            let cols: Vec<usize> = match ci {
+                Idx::All => (0..m.cols).collect(),
+                Idx::List(l, _) => l.clone(),
+            };
+            if let Some(&r) = rows.iter().find(|&&r| r >= m.rows) {
+                return Err(Error::msg(format!("Row index {} out of bounds; value has {} rows", r + 1, m.rows)));
+            }
+            if let Some(&c) = cols.iter().find(|&&c| c >= m.cols) {
+                return Err(Error::msg(format!("Column index {} out of bounds; value has {} columns", c + 1, m.cols)));
+            }
+            let mut out = Matrix::zeros(rows.len(), cols.len());
+            for (j, &c) in cols.iter().enumerate() {
+                for (i, &r) in rows.iter().enumerate() {
+                    out.set(i, j, m.get(r, c));
+                }
+            }
+            out
+        }
+        _ => return Err(Error::msg("Only 1-D and 2-D indexing is supported")),
+    };
+    Ok(out)
 }
