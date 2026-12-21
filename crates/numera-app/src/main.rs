@@ -278,7 +278,7 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let file = |id: &str, title: &str, key: Option<&str>| menu_item(app, FILE_PREFIX, id, title, key);
     let recent = Submenu::new(app, "Open Recent", true)?;
     fill_recent(app, &recent, &[])?;
-    let file_items: [&dyn tauri::menu::IsMenuItem<tauri::Wry>; 11] = [
+    let file_items: [&dyn tauri::menu::IsMenuItem<tauri::Wry>; 13] = [
         &file("new", "New Notebook", Some("CmdOrCtrl+N"))?,
         &file("new-script", "New Script", Some("CmdOrCtrl+Shift+N"))?,
         &file("new-model", "New Block Diagram", None)?,
@@ -290,6 +290,8 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         &file("save-as", "Save As…", Some("CmdOrCtrl+Shift+S"))?,
         &PredefinedMenuItem::separator(app)?,
         &file("export", "Export…", None)?,
+        &PredefinedMenuItem::separator(app)?,
+        &file("settings", "Settings…", Some("CmdOrCtrl+,"))?,
     ];
     // Linux has no File menu by default; elsewhere it already holds Close (and Quit).
     match find("File")? {

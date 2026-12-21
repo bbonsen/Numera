@@ -215,3 +215,4 @@ body.model-window { display: block; }
 .me-tab-add { display: inline-flex; align-items: center; justify-content: center; width: 30px; border: none; border-radius: 0; background: none; color: var(--muted); padding: 0; }
 .me-tab-add:hover { color: var(--accent); background: var(--accent-soft); }
 .me-tab-add .icon { width: 15px; height: 15px; }
+.me-box { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1; stroke-dasharray: 4 3; }

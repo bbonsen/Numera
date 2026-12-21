@@ -72,6 +72,7 @@
       <button id="btnHelp" class="tool-btn" title="Help and function reference (F1)" aria-label="Help and function reference"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg><span class="lbl">Help</span></button>
       <button id="btnChat" class="tool-btn" title="AI assistant (Ctrl/⌘ Shift L)" aria-label="AI assistant"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><span class="lbl">Assistant</span></button>
     </nav>
+    <button id="btnSettings" class="icon-btn" title="Settings (Ctrl/⌘ ,)" aria-label="Settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></button>
     <button id="btnPalette" class="icon-btn" title="All commands (Ctrl/⌘ K)" aria-label="All commands"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></button>
     <div class="status" id="status"><span class="dot"></span><span id="statusText">Ready</span></div>
   </header>
@@ -81,7 +82,6 @@
     <div class="tabs" role="tablist">
       <button role="tab" class="tab active" data-tab="vars" aria-selected="true">Variables</button>
       <button role="tab" class="tab" data-tab="files" aria-selected="false">Files</button>
-      <button role="tab" class="tab" data-tab="settings" aria-selected="false"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>Settings</button>
     </div>
     <section class="panel" id="panel-vars">
       <table class="vars">
@@ -99,8 +99,13 @@
       <ul class="files" id="filesList" role="listbox" tabindex="0" aria-label="Files in the current folder"></ul>
       <p class="files-hint">Double-click: open a notebook or block diagram, run a <code>.nm</code> script, or enter a folder.</p>
     </section>
-    <section class="panel hidden" id="panel-settings" aria-label="Settings"></section>
   </aside>
+  <!-- File ▸ Settings… (Ctrl/⌘ ,) -->
+  <dialog class="settings-dialog" id="settingsDialog" aria-labelledby="settingsTitle">
+    <header><h2 id="settingsTitle"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>Settings</h2>
+      <button type="button" class="icon-btn" id="settingsClose" title="Close (Esc)" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+    <section id="panel-settings" aria-label="Settings"></section>
+  </dialog>
 
   <div class="doc-tabs" id="docTabs" role="tablist" aria-label="Open notebooks and scripts"></div>
   <main class="notebook" id="notebook" aria-label="Notebook"></main>

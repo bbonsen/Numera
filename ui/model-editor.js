@@ -560,6 +560,11 @@
     const keep = (st.model.linearization || []).filter((p) => !(p.signal.startsWith(pre) && /^(:|__|$)/.test(p.signal.slice(pre.length))));
     if (keep.length) st.model.linearization = keep; else delete st.model.linearization;
   }
+  /** The selected blocks: one, or several (Shift or Ctrl/⌘ click, Shift drag, Ctrl/⌘ A). */
+  const selIds = () => (st.sel?.kind === "block" ? st.sel.ids || [st.sel.id] : []);
+  function selectBlocks(ids) {
+    st.sel = ids.length ? { kind: "block", id: ids[ids.length - 1], ...(ids.length > 1 ? { ids } : {}) } : null;
+  }
   function uniqueId(d, base) {
     base = base.replace(/[^A-Za-z0-9_]/g, "_");
     let i = 1;
@@ -832,6 +837,12 @@
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("keydown", onKey, true);
+    document.addEventListener("copy", (e) => onCopy(e, false));
+    document.addEventListener("cut", (e) => onCopy(e, true));
+    document.addEventListener("paste", onPaste);
+    document.addEventListener("beforecopy", (e) => enableClip(e, true));
+    document.addEventListener("beforecut", (e) => enableClip(e, true));
+    document.addEventListener("beforepaste", (e) => enableClip(e, false));
     window.addEventListener("resize", () => isOpen() && renderView());
   }
 
@@ -929,7 +940,7 @@
     }
     for (const b of d.blocks) {
       const h = blockH(b), w = blockW(b);
-      const sel = st.sel && st.sel.kind === "block" && st.sel.id === b.id;
+      const sel = selIds().includes(b.id);
       const g = svgEl("g", { class: `me-block ${b.type}${sel ? " selected" : ""}`, "data-block": b.id, transform: `translate(${b.pos[0]} ${b.pos[1]})` }, gb);
       const title = svgEl("title", {}, g);
       title.textContent = `${b.id} (${LABEL[b.type] || b.type})${b.type === "subsystem" || b.type === "chart" ? " — double-click to open" : ""}`;
@@ -1417,6 +1428,12 @@
     box.innerHTML = "";
     if (st.chart) return renderChartProps(box);
     const d = diagram();
+    if (selIds().length > 1) {
+      const n = selIds().length;
+      el("h3", {}, box, `${n} blocks selected`);
+      el("div", { class: "hint" }, box, "Drag one to move them all. Ctrl/⌘ C copies them with the wires between them, Ctrl/⌘ X cuts, Ctrl/⌘ V pastes, Ctrl/⌘ D duplicates, R turns them, Delete removes them. Shift or Ctrl/⌘ click adds or removes a block; Shift drag on the background draws a selection box.");
+      return;
+    }
     if (st.sel && st.sel.kind === "block") {
       const b = blockById(st.sel.id);
       if (!b) { st.sel = null; return renderProps(); }
@@ -1558,7 +1575,7 @@
     );
     const help = el("div", { class: "help" }, box);
     help.innerHTML = `<b>How to</b><br>Drag blocks from the palette (or click them). Drag from an output port (right) to an input port (left) to connect. Click a block to edit it, and drag a corner to resize it; double-click a subsystem to open it.<br>
-      Scroll or pinch to zoom, drag the background to pan.<br><kbd>Del</kbd> deletes the selection, <kbd>Ctrl/⌘ Z</kbd> undoes, <kbd>Ctrl/⌘ D</kbd> duplicates.`;
+      Scroll or pinch to zoom, drag the background to pan.<br>Shift or Ctrl/⌘ click, or Shift drag on the background, selects several blocks; <kbd>Ctrl/⌘ A</kbd> selects all.<br><kbd>Ctrl/⌘ C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> copy, cut and paste blocks with the wires between them, <kbd>Ctrl/⌘ D</kbd> duplicates, <kbd>R</kbd> turns, <kbd>Del</kbd> deletes, <kbd>Ctrl/⌘ Z</kbd> undoes.`;
   }
 
   // ------------------------------------------------------------ editing
@@ -1589,10 +1606,10 @@
     }
     mutate(() => {
       if (st.sel.kind === "block") {
-        const id = st.sel.id;
-        dropLinPoints(id);
-        d.blocks = d.blocks.filter((b) => b.id !== id);
-        d.connections = d.connections.filter(([s, t]) => parseEnd(s).id !== id && parseEnd(t).id !== id);
+        const ids = new Set(selIds());
+        ids.forEach(dropLinPoints);
+        d.blocks = d.blocks.filter((b) => !ids.has(b.id));
+        d.connections = d.connections.filter(([s, t]) => !ids.has(parseEnd(s).id) && !ids.has(parseEnd(t).id));
       } else {
         d.connections.splice(st.sel.index, 1);
       }
@@ -1600,13 +1617,101 @@
     });
   }
   function duplicateSelection() {
-    if (!st.sel || st.sel.kind !== "block") return;
-    const d = diagram();
-    const b = JSON.parse(JSON.stringify(blockById(st.sel.id)));
-    b.id = uniqueId(d, b.id.replace(/\d+$/, ""));
-    b.pos = [b.pos[0] + 30, b.pos[1] + 30];
-    mutate(() => { d.blocks.push(b); st.sel = { kind: "block", id: b.id }; });
+    const clip = copyBlocks();
+    if (clip) pasteBlocks(clip, 30);
   }
+
+  // ------------------------------------------------------------ copy and paste
+  // The selected blocks, and the wires between them, go to the clipboard as JSON text, so
+  // they paste into another tab, another window or another Numera.
+  const CLIP_MARK = "numera-blocks";
+  let pasteCount = 0;
+  function copyBlocks() {
+    const ids = new Set(selIds());
+    if (!ids.size || st.chart) return null;
+    const d = diagram();
+    const blocks = d.blocks.filter((b) => ids.has(b.id));
+    const connections = d.connections.filter(([s, t]) => ids.has(parseEnd(s).id) && ids.has(parseEnd(t).id));
+    pasteCount = 0;
+    return JSON.parse(JSON.stringify({ [CLIP_MARK]: 1, blocks, connections }));
+  }
+  function pasteBlocks(clip, offset) {
+    if (!clip?.blocks?.length || st.chart) return;
+    const d = diagram();
+    const rename = new Map();
+    const blocks = clip.blocks.map((b0) => {
+      const b = JSON.parse(JSON.stringify(b0));
+      const id = d.blocks.some((x) => x.id === b.id) || [...rename.values()].includes(b.id) ? uniqueId({ blocks: [...d.blocks, ...[...rename.values()].map((id) => ({ id }))] }, b.id.replace(/\d+$/, "") || b.type) : b.id;
+      rename.set(b.id, id);
+      b.id = id;
+      b.pos = [(b.pos?.[0] ?? 0) + offset, (b.pos?.[1] ?? 0) + offset];
+      return b;
+    });
+    const ren = (s) => { const e = parseEnd(s); return rename.get(e.id) + s.slice(e.id.length); };
+    const connections = (clip.connections || []).filter(([s, t]) => rename.has(parseEnd(s).id) && rename.has(parseEnd(t).id)).map(([s, t]) => [ren(s), ren(t)]);
+    mutate(() => {
+      d.blocks.push(...blocks);
+      d.connections.push(...connections);
+      selectBlocks(blocks.map((b) => b.id));
+    });
+  }
+  /** Copy, cut and paste reach the diagram when it has the focus and no text is being edited or selected. */
+  function clipTarget() {
+    if (!isOpen() || st.chart) return false;
+    const a = document.activeElement;
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(a?.tagName || "") || a?.isContentEditable) return false;
+    if (document.body.dataset.split === "on" && !st.root.contains(a)) return false;
+    if (st.root.querySelector(".me-results")?.contains(window.getSelection()?.anchorNode)) return false;
+    return true;
+  }
+  // Two ways in: the copy, cut and paste events (they also reach the system clipboard), and
+  // the key press itself, for a WebView whose Edit menu does not send the events when no
+  // text is selected. `clipOp` keeps the two from doing the same thing twice.
+  let clipOp = null;
+  const keepClip = (clip) => { try { localStorage.setItem("numera.blockClipboard", JSON.stringify(clip)); } catch {} };
+  const keptClip = () => { try { return JSON.parse(localStorage.getItem("numera.blockClipboard") || "null"); } catch { return null; } };
+  function pasteClip(clip) {
+    pasteCount += 1;
+    pasteBlocks(clip, 30 * pasteCount);
+  }
+  function onClipKey(k) {
+    const op = (clipOp = { kind: k, done: false, t: performance.now() });
+    if (k === "v") {
+      setTimeout(() => { if (!op.done) { op.done = true; const c = keptClip(); if (c?.[CLIP_MARK]) pasteClip(c); } }, 150);
+      return;
+    }
+    const clip = copyBlocks();
+    if (!clip) return;
+    keepClip(clip);
+    if (k === "x") setTimeout(() => { if (!op.done) { op.done = true; deleteSelection(); } }, 150);
+  }
+  function onCopy(e, cut) {
+    if (!clipTarget()) return;
+    const clip = copyBlocks();
+    if (!clip) return;
+    e.preventDefault();
+    e.clipboardData?.setData("text/plain", JSON.stringify(clip, null, 1));
+    keepClip(clip);
+    if (cut && !(clipOp?.kind === "x" && clipOp.done)) {
+      if (clipOp) clipOp.done = true;
+      deleteSelection();
+    }
+  }
+  function onPaste(e) {
+    if (!clipTarget()) return;
+    // after Ctrl/⌘ V the key press pastes if this event does not come in time
+    const op = clipOp?.kind === "v" && performance.now() - clipOp.t < 1000 ? clipOp : null;
+    if (op?.done) return;
+    if (op) op.done = true;
+    const text = e.clipboardData?.getData("text/plain");
+    let clip = null;
+    try { clip = text ? JSON.parse(text) : keptClip(); } catch { clip = null; }
+    if (!clip || !clip[CLIP_MARK]) return; // other text on the clipboard: not ours
+    e.preventDefault();
+    pasteClip(clip);
+  }
+  // WebKit enables Edit ▸ Copy, Cut and Paste without a text selection only when asked to
+  const enableClip = (e, need) => { if (clipTarget() && (!need || selIds().length)) e.preventDefault(); };
   function connect(src, srcPort, dst, dstPort) {
     const d = diagram();
     mutate(() => {
@@ -1868,8 +1973,17 @@
       } else {
         st.lastDown = { id: b.id, t: now };
       }
-      if (!st.sel || st.sel.kind !== "block" || st.sel.id !== b.id) { st.sel = { kind: "block", id: b.id }; renderDiagram(); renderProps(); }
-      st.drag = { kind: "move", block: b, dx: x - b.pos[0], dy: y - b.pos[1], moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
+      const ids = selIds();
+      if (e.shiftKey || e.metaKey || e.ctrlKey) {
+        // add to the selection, or take it out
+        selectBlocks(ids.includes(b.id) ? ids.filter((i) => i !== b.id) : [...ids, b.id]);
+        renderDiagram();
+        renderProps();
+        if (!selIds().includes(b.id)) { e.preventDefault(); return; }
+      } else if (!ids.includes(b.id)) { st.sel = { kind: "block", id: b.id }; renderDiagram(); renderProps(); }
+      // all selected blocks move together
+      const group = selIds().map(blockById).filter(Boolean).map((m) => ({ b: m, x: m.pos[0], y: m.pos[1] }));
+      st.drag = { kind: "move", block: b, group, x0: b.pos[0], y0: b.pos[1], dx: x - b.pos[0], dy: y - b.pos[1], moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
       e.preventDefault();
       return;
     }
@@ -1879,9 +1993,19 @@
       renderProps();
       return;
     }
+    if (e.button === 0 && e.shiftKey) {
+      // a box drawn with Shift held selects the blocks it touches
+      st.drag = { kind: "box", x0: x, y0: y, keep: selIds() };
+      e.preventDefault();
+      return;
+    }
     if (st.sel) { st.sel = null; renderDiagram(); renderProps(); }
     st.drag = { kind: "pan", x0: e.clientX, y0: e.clientY, vx: st.view.x, vy: st.view.y };
     svg().classList.add("panning");
+  }
+  function boxBlocks(dr, x, y) {
+    const [x0, x1] = [Math.min(dr.x0, x), Math.max(dr.x0, x)], [y0, y1] = [Math.min(dr.y0, y), Math.max(dr.y0, y)];
+    return diagram().blocks.filter((b) => b.pos[0] < x1 && b.pos[0] + blockW(b) > x0 && b.pos[1] < y1 && b.pos[1] + blockH(b) > y0).map((b) => b.id);
   }
 
   function onPointerMove(e) {
@@ -1895,10 +2019,17 @@
       const [x, y] = toDiagram(e.clientX, e.clientY);
       const nx = Math.round((x - dr.dx) / 10) * 10, ny = Math.round((y - dr.dy) / 10) * 10;
       if (nx !== dr.block.pos[0] || ny !== dr.block.pos[1]) {
-        dr.block.pos = [nx, ny];
+        for (const m of dr.group) m.b.pos = [m.x + nx - dr.x0, m.y + ny - dr.y0];
         dr.moved = true;
         renderDiagram();
       }
+    } else if (dr.kind === "box") {
+      const [x, y] = toDiagram(e.clientX, e.clientY);
+      const t = st.root.querySelector(".me-temp");
+      t.innerHTML = "";
+      svgEl("rect", { class: "me-box", x: Math.min(dr.x0, x), y: Math.min(dr.y0, y), width: Math.abs(x - dr.x0), height: Math.abs(y - dr.y0) }, t);
+      selectBlocks([...new Set([...dr.keep, ...boxBlocks(dr, x, y)])]);
+      st.root.querySelectorAll(".me-block").forEach((g) => g.classList.toggle("selected", selIds().includes(g.dataset.block)));
     } else if (dr.kind === "size") {
       // the opposite corner stays where it is
       const [x, y] = toDiagram(e.clientX, e.clientY).map((v) => Math.round(v / 10) * 10);
@@ -1937,7 +2068,11 @@
     if (!dr) return;
     st.drag = null;
     svg().classList.remove("panning");
-    if ((dr.kind === "move" || dr.kind === "size") && dr.moved) {
+    if (dr.kind === "box") {
+      st.root.querySelector(".me-temp").innerHTML = "";
+      renderDiagram();
+      renderProps();
+    } else if ((dr.kind === "move" || dr.kind === "size") && dr.moved) {
       st.undo.push(dr.before);
       st.redo = [];
       setDirty(true);
@@ -1990,9 +2125,11 @@
     else if (modKey && k === "d") { e.preventDefault(); e.stopImmediatePropagation(); if (!st.chart) duplicateSelection(); }
     else if (!modKey && !e.altKey && k === "r" && st.sel?.kind === "block" && !st.chart) {
       e.preventDefault();
-      const b = blockById(st.sel.id);
-      if (b) mutate(() => { setOrDelete(b, "rotation", (rotOf(b) + (e.shiftKey ? 270 : 90)) % 360 || undefined); delete b.size; });
+      const bs = selIds().map(blockById).filter(Boolean);
+      mutate(() => { for (const b of bs) { setOrDelete(b, "rotation", (rotOf(b) + (e.shiftKey ? 270 : 90)) % 360 || undefined); delete b.size; } });
     }
+    else if (modKey && !e.shiftKey && !e.altKey && (k === "c" || k === "x" || k === "v") && clipTarget()) onClipKey(k); // the events follow
+    else if (modKey && k === "a" && !st.chart) { e.preventDefault(); e.stopImmediatePropagation(); selectBlocks(diagram().blocks.map((b) => b.id)); renderDiagram(); renderProps(); }
     else if (e.ctrlKey && !e.altKey && (e.key === "PageDown" || e.key === "PageUp") && tabs.length > 1) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -2618,7 +2755,7 @@
   }
 
   function create() {
-    if (st.model && !pristine()) pushTab();
+    if (st.model) pushTab(); // a new diagram always gets a tab of its own
     blank();
     setDirty(true);
     return true;
