@@ -2531,7 +2531,6 @@ pub(crate) struct Carry {
     x: Vec<f64>,
     rs: RunState,
     pub(crate) out: SimResult,
-    zprev: Vec<f64>,
     gprev: Vec<f64>,
 }
 
@@ -2556,7 +2555,7 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
     let steps = c.n_steps();
     let mut first = 0;
     if let Some(k) = carry {
-        (first, x, sim.rs, sim.out, zprev, gprev) = (k.step, k.x, k.rs, k.out, k.zprev, k.gprev);
+        (first, x, sim.rs, sim.out, gprev) = (k.step, k.x, k.rs, k.out, k.gprev);
     }
     for step in first..=steps {
         let t = step as f64 * dt;
@@ -2617,11 +2616,11 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
         }
         c.clamp_states(&mut x);
         if sim.stopped {
-            return Ok(Segment::Paused(Carry { step: step + 1, x, rs: sim.rs, out: sim.out, zprev, gprev }));
+            return Ok(Segment::Paused(Carry { step: step + 1, x, rs: sim.rs, out: sim.out, gprev }));
         }
     }
     if sim.stopped {
-        return Ok(Segment::Paused(Carry { step: steps + 1, x, rs: sim.rs, out: sim.out, zprev, gprev }));
+        return Ok(Segment::Paused(Carry { step: steps + 1, x, rs: sim.rs, out: sim.out, gprev }));
     }
     Ok(Segment::Done((sim.out, x, sim.rs)))
 }
