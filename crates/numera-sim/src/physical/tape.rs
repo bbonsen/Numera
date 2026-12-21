@@ -11,6 +11,9 @@ enum Op {
     Mul(u32),
     Pow,
     PowI(i32),
+    /// A power of ½: a square root, rounded correctly (C compilers turn `pow(x, 0.5)` into
+    /// `sqrt`, which can differ from `pow` in the last bit).
+    Sqrt,
     Exp,
     Fun(Func),
 }
@@ -61,6 +64,10 @@ impl Tape {
                 Op::PowI(k) => {
                     let b = st.pop().unwrap();
                     st.push(format!("nm_powi({b}, {k})"));
+                }
+                Op::Sqrt => {
+                    let b = st.pop().unwrap();
+                    st.push(format!("sqrt({b})"));
                 }
                 Op::Exp => {
                     let a = st.pop().unwrap();
@@ -116,6 +123,10 @@ impl Tape {
                 Op::PowI(k) => {
                     let b = stack.pop().unwrap();
                     stack.push(b.powi(k));
+                }
+                Op::Sqrt => {
+                    let b = stack.pop().unwrap();
+                    stack.push(b.sqrt());
                 }
                 Op::Exp => {
                     let a = stack.pop().unwrap();
@@ -184,6 +195,9 @@ fn emit(e: &Expr, leaf: &dyn Fn(&str) -> Result<Leaf, String>, ops: &mut Vec<Op>
             if matches!(b.node(), Node::Const(Const::E)) {
                 emit(x, leaf, ops)?;
                 ops.push(Op::Exp);
+            } else if x.as_num().is_some_and(|n| n.to_f64() == 0.5) {
+                emit(b, leaf, ops)?;
+                ops.push(Op::Sqrt);
             } else if let Some(k) = x.as_num().map(|n| n.to_f64()).filter(|k| k.fract() == 0.0 && k.abs() < 1e6) {
                 emit(b, leaf, ops)?;
                 ops.push(Op::PowI(k as i32));

@@ -1,0 +1,289 @@
+{
+  "name": "heated_room",
+  "dt": 10,
+  "t_end": 172800,
+  "solver": "rodas4",
+  "notes": [
+    {
+      "text": "A room heated by a 3 kW heater under a thermostat (20 \u00b0C, \u00b10.5 \u00b0C) over two days: the air, a heavy wall, a window and the outside air that is 0 \u00b0C to 10 \u00b0C between night and day",
+      "pos": [
+        20,
+        -150
+      ],
+      "size": "large"
+    },
+    {
+      "text": "Temperatures in the network are in kelvin; the sums turn them into \u00b0C for the scopes.",
+      "pos": [
+        20,
+        360
+      ]
+    }
+  ],
+  "blocks": [
+    {
+      "id": "setpoint",
+      "type": "constant",
+      "value": 293.15,
+      "pos": [
+        20,
+        40
+      ]
+    },
+    {
+      "id": "error",
+      "type": "sum",
+      "signs": "+-",
+      "pos": [
+        170,
+        36
+      ]
+    },
+    {
+      "id": "thermostat",
+      "type": "relay",
+      "on_point": 0.5,
+      "off_point": -0.5,
+      "on_value": 3000,
+      "off_value": 0,
+      "pos": [
+        300,
+        40
+      ]
+    },
+    {
+      "id": "heater",
+      "type": "Heater",
+      "pos": [
+        440,
+        30
+      ]
+    },
+    {
+      "id": "air",
+      "type": "HeatCapacitor",
+      "C": 500000.0,
+      "T0": 288.15,
+      "pos": [
+        560,
+        -40
+      ]
+    },
+    {
+      "id": "inside",
+      "type": "Convection",
+      "h": 8,
+      "A": 60,
+      "pos": [
+        640,
+        40
+      ]
+    },
+    {
+      "id": "wall",
+      "type": "HeatCapacitor",
+      "C": 8000000.0,
+      "T0": 288.15,
+      "pos": [
+        760,
+        -40
+      ]
+    },
+    {
+      "id": "insulation",
+      "type": "ThermalConductor",
+      "G": 30,
+      "pos": [
+        840,
+        40
+      ]
+    },
+    {
+      "id": "outside_film",
+      "type": "Convection",
+      "h": 25,
+      "A": 60,
+      "pos": [
+        960,
+        40
+      ]
+    },
+    {
+      "id": "window",
+      "type": "ThermalConductor",
+      "G": 12,
+      "pos": [
+        760,
+        130
+      ]
+    },
+    {
+      "id": "weather",
+      "type": "sine",
+      "amplitude": 5,
+      "frequency": 1.1574074074074073e-05,
+      "phase": -1.5707963267948966,
+      "bias": 278.15,
+      "pos": [
+        900,
+        220
+      ]
+    },
+    {
+      "id": "outside",
+      "type": "PrescribedTemperature",
+      "rotation": 0,
+      "pos": [
+        1060,
+        180
+      ]
+    },
+    {
+      "id": "room_T",
+      "type": "TemperatureSensor",
+      "pos": [
+        440,
+        150
+      ]
+    },
+    {
+      "id": "K",
+      "type": "constant",
+      "value": 273.15,
+      "pos": [
+        440,
+        240
+      ]
+    },
+    {
+      "id": "room_C",
+      "type": "sum",
+      "signs": "+-",
+      "pos": [
+        600,
+        236
+      ]
+    },
+    {
+      "id": "room",
+      "type": "scope",
+      "pos": [
+        720,
+        240
+      ]
+    },
+    {
+      "id": "out_C",
+      "type": "sum",
+      "signs": "+-",
+      "pos": [
+        1060,
+        296
+      ]
+    },
+    {
+      "id": "outdoor",
+      "type": "scope",
+      "pos": [
+        1180,
+        300
+      ]
+    },
+    {
+      "id": "heat",
+      "type": "scope",
+      "pos": [
+        440,
+        -80
+      ]
+    }
+  ],
+  "connections": [
+    [
+      "setpoint",
+      "error:1"
+    ],
+    [
+      "room_T",
+      "error:2"
+    ],
+    [
+      "error",
+      "thermostat"
+    ],
+    [
+      "thermostat",
+      "heater"
+    ],
+    [
+      "thermostat",
+      "heat"
+    ],
+    [
+      "weather",
+      "outside"
+    ],
+    [
+      "room_T",
+      "room_C:1"
+    ],
+    [
+      "K",
+      "room_C:2"
+    ],
+    [
+      "room_C",
+      "room"
+    ],
+    [
+      "weather",
+      "out_C:1"
+    ],
+    [
+      "K",
+      "out_C:2"
+    ],
+    [
+      "out_C",
+      "outdoor"
+    ]
+  ],
+  "links": [
+    [
+      "heater.port",
+      "air.port"
+    ],
+    [
+      "air.port",
+      "inside.port_a"
+    ],
+    [
+      "inside.port_b",
+      "wall.port"
+    ],
+    [
+      "wall.port",
+      "insulation.port_a"
+    ],
+    [
+      "insulation.port_b",
+      "outside_film.port_a"
+    ],
+    [
+      "outside_film.port_b",
+      "outside.port"
+    ],
+    [
+      "air.port",
+      "window.port_a"
+    ],
+    [
+      "window.port_b",
+      "outside.port"
+    ],
+    [
+      "room_T.port",
+      "air.port"
+    ]
+  ]
+}

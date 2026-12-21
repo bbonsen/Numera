@@ -463,13 +463,19 @@
   const isComp = (b) => /^[A-Z]/.test(b?.type || "");
   const comp = (b) => phys?.get(b.type);
   const symOf = (b) => PH.symbolOf(comp(b));
-  const PHYS_GROUPS = [["electrical", "Electrical"], ["translational", "Translational (mechanics)"], ["rotational", "Rotational (mechanics)"]];
+  const LINK_RULE = { electrical: "voltages are equal and the currents add up to zero", translational: "positions are equal and the forces add up to zero",
+    rotational: "angles are equal and the torques add up to zero", hydraulic: "pressures are equal and the flows add up to zero", thermal: "temperatures are equal and the heat flows add up to zero" };
+  const PHYS_GROUPS = [["electrical", "Electrical"], ["translational", "Translational (mechanics)"], ["rotational", "Rotational (mechanics)"], ["hydraulic", "Hydraulic"], ["thermal", "Thermal"]];
   // the first letters of new components' names, as on a schematic
   const PHYS_ID = { Ground: "GND", Resistor: "R", Capacitor: "C", Inductor: "L", ConstantVoltage: "V", SignalVoltage: "V", ConstantCurrent: "I", SignalCurrent: "I",
     VoltageSensor: "Vm", CurrentSensor: "Am", EMF: "EMF", Fixed: "fixed", Mass: "mass", Spring: "spring", Damper: "damper", SpringDamper: "suspension",
     Force: "force", Position: "shaker", PositionSensor: "pos", SpeedSensor: "speed", ForceSensor: "fsensor", RotationalFixed: "fixed", Inertia: "J", TorsionSpring: "shaft",
     RotationalDamper: "friction", Torque: "torque", AngleSensor: "angle", AngularSpeedSensor: "speed", TorqueSensor: "tsensor",
-    Diode: "D", IdealSwitch: "S", HardStop: "stop", Friction: "friction" };
+    Diode: "D", IdealSwitch: "S", HardStop: "stop", Friction: "friction", IdealGear: "gear", RackPinion: "rack",
+    Tank: "tank", SignalPressure: "supply", SignalFlow: "flow", Pump: "pump", Pipe: "pipe", Orifice: "orifice", Valve: "valve", ProportionalValve: "valve",
+    Cylinder: "cylinder", Accumulator: "acc", PressureSensor: "pressure", FlowSensor: "flow", HeatCapacitor: "mass", ThermalConductor: "wall",
+    Convection: "conv", Radiation: "rad", FixedTemperature: "outside", PrescribedTemperature: "temp", Heater: "heater", HeatingResistor: "Rh",
+    TemperatureSensor: "T", HeatFlowSensor: "heatflow" };
   async function loadPhysical() {
     if (phys) return;
     try {
@@ -2275,7 +2281,7 @@
       const [a, b] = d.links[st.sel.index];
       el("h3", {}, box, "Physical link");
       el("div", { class: "info" }, box, `${a} — ${b}`);
-      el("div", { class: "hint" }, box, `Joins the two ports into one node: their ${portDomain(a) === "electrical" ? "voltages are equal and the currents add up to zero" : portDomain(a) === "rotational" ? "angles are equal and the torques add up to zero" : "positions are equal and the forces add up to zero"}. Drag from a port onto a link to join that node too.`);
+      el("div", { class: "hint" }, box, `Joins the two ports into one node: their ${LINK_RULE[portDomain(a)] || LINK_RULE.translational}. Drag from a port onto a link to join that node too.`);
       el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, null, "Delete link"));
       return;
     }

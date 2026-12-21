@@ -284,6 +284,7 @@ body.model-window { display: block; }
 .me-block.phys.unknown .phys-hit { stroke: #e03131; stroke-dasharray: 4 3; }
 .me-block .sym, .phys-icon .sym { fill: none; stroke: var(--text); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .me-block .sym.thick, .phys-icon .sym.thick { stroke-width: 3; }
+.me-block .sym.thin { stroke-width: 1; }
 .me-block .sym.fill, .phys-icon .sym.fill { fill: var(--panel); }
 .me-block .sym.solid, .phys-icon .sym.solid { fill: var(--text); stroke: none; }
 .me-block.phys.selected .sym { stroke: var(--accent); }

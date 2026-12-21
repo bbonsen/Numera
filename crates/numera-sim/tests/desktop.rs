@@ -371,7 +371,8 @@ fn a_physical_model_runs_on_the_desktop() {
     }
     v["solver"] = "rk4".into();
     v["t_end"] = 0.3.into();
-    let m = on_desktop(&parse_model(&v.to_string()).unwrap(), true);
+    // without live tuning: the other tests' programs listen on its port
+    let m = on_desktop(&parse_model(&v.to_string()).unwrap(), false);
     let Some(d) = build(&m, "physical") else { return };
     let steps = simulate(&m).unwrap().t.len() - 1;
     run(Command::new(d.join("dc_motor")).args(["--fast", "--quiet", "--log"]).arg(d.join("run.csv")).args(["--steps", &steps.to_string()]));

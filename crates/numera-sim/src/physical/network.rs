@@ -1671,6 +1671,8 @@ pub fn domain_name(connector: &str) -> &str {
         "Pin" => "an electrical pin",
         "Flange" => "a translational flange",
         "RotFlange" => "a rotational flange",
+        "FluidPort" => "a hydraulic port",
+        "HeatPort" => "a heat port",
         c => c,
     }
 }

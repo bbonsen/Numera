@@ -28,12 +28,15 @@ pub fn is_component(ty: &str) -> bool {
     library::component(ty).is_some()
 }
 
-/// The domain of a connector class: `electrical`, `translational`, `rotational`.
+/// The domain of a connector class: `electrical`, `translational`, `rotational`, `hydraulic`,
+/// `thermal`.
 pub fn connector_domain(connector: &str) -> &str {
     match connector {
         "Pin" => "electrical",
         "Flange" => "translational",
         "RotFlange" => "rotational",
+        "FluidPort" => "hydraulic",
+        "HeatPort" => "thermal",
         other => other,
     }
 }

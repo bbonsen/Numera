@@ -1,7 +1,8 @@
 # Phase 9: physical modelling — plan
 
 Status: M1 (the core), M2 (index reduction and initialization), M3 (the editor), M4 (events),
-M5 (analysis) and M6 (C code) are built — see "M1 as built" to "M6 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
+M5 (analysis), M6 (C code) and M7 (hydraulic and thermal) are built — see "M1 as built" to
+"M7 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
 phase 9.
 
 Decided (2026-12-21): a Modelica-like component language; the first release covers the
@@ -463,6 +464,41 @@ with a constant and a driven source, `initial equation` and `fixed = true`.
   program.
 - Not yet: live tuning of component parameters (they are constants in the C), networks in
   single precision checked against the simulation, a Jacobian kept across ROS2 steps.
+
+### M7 as built
+
+- **Connectors**: `FluidPort` (pressure `p` in Pa above the tank, flow `q` in m³/s) and
+  `HeatPort` (temperature `T` in K, heat flow `Q` in W), with the domains `hydraulic` and
+  `thermal`; units `bar` and `L` for parameters.
+- **Hydraulic** (`library.mo`): Tank (the reference), SignalPressure, SignalFlow, Pump, Pipe
+  (laminar), Orifice and Valve (turbulent, regularized below `dp_tr` so Newton's method has a
+  finite slope at zero: `q = Cd A dp √(2 / (ρ √(dp² + dp_tr²)))`), ProportionalValve (P, A,
+  T; the areas follow `(u + |u|)/2` and `(|u| − u)/2`, with a leak), Cylinder (single-acting,
+  a compressible chamber `(V0 + A s)/β · dp/dt = q − A ds/dt`), Accumulator, PressureSensor,
+  FlowSensor. The liquid is incompressible outside chambers and accumulators; there is no
+  cavitation, so a chamber's pressure can go below the tank's if a load pulls on it.
+- **Thermal**: HeatCapacitor, ThermalConductor, Convection, Radiation, FixedTemperature,
+  PrescribedTemperature, Heater, HeatingResistor (electrical to thermal, with a temperature
+  coefficient), TemperatureSensor, HeatFlowSensor.
+- **Converters**: Pump (rotational → hydraulic), Cylinder (hydraulic → translational),
+  HeatingResistor (electrical → thermal), and the IdealGear and RackPinion (rotational →
+  translational) from the §4 list.
+- **Editor**: a symbol per component (ISO-like for hydraulics), cyan and red ports and links,
+  palette groups Hydraulic and Thermal.
+- **Square roots**: a power of ½ in a network is evaluated as `sqrt` (one more tape op), in the
+  simulator and in the C: C compilers turn `pow(x, 0.5)` into `sqrt`, which differs from the
+  system's `pow` in the last bit, and the orifices made the C drift by that much.
+- **Examples**: `hydraulic_cylinder.nsim` (100 bar supply, proportional valve with a 20 ms
+  spool lag, cylinder, load on a spring, P control of the position) and `heated_room.nsim`
+  (air, a heavy wall, a window, outside air between 0 and 10 °C, a 3 kW heater under a relay
+  thermostat).
+- **Tests**: a thermal mass cooling, a heating resistor with and without a temperature
+  coefficient, radiation against a heater, an accumulator filling through a pipe, an orifice
+  in both directions (Newton), a pump loading its shaft, a gear and a rack reflecting inertia,
+  a cylinder against a spring, links between domains refused, both examples, and both
+  examples in C against the simulation (RK4 and ROS2, bit for bit).
+- Not yet: a double-acting cylinder and a directional (4/3) valve, fluid properties that
+  depend on pressure or temperature, cavitation, thermal–hydraulic coupling, °C in parameters.
 
 ## 6. Risks
 

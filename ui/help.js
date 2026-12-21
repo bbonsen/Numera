@@ -917,7 +917,8 @@ In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code
       html: `
 <p>Physical components are drawn and joined as in a schematic: a resistor, a capacitor, a spring or an inertia is a block of its own,
 drawn as its symbol, and its ports are joined by <b>links</b> instead of signal wires. A link has no direction: it joins ports into a
-node where the voltages (positions, angles) are equal and the currents (forces, torques) add up to zero. Numera writes the equations,
+node where the voltages (positions, angles, pressures, temperatures) are equal and the currents (forces, torques, flows, heat
+flows) add up to zero. Numera writes the equations,
 reduces them and solves them while the simulation runs, next to the ordinary blocks.</p>
 <figure class="help-shot"><img src="help/app-physical.jpg" alt="An RC filter drawn with physical components, and its simulation" loading="lazy"><figcaption>examples/rc_filter.nsim: a square wave drives a voltage source; the voltmeter's output goes to a scope.</figcaption></figure>
 <p><b>Components.</b> The palette has a group per domain:</p>
@@ -928,13 +929,27 @@ control signal is above 0.5).</li>
 <li><b>Translational</b>: Fixed, Mass, Spring, Damper, SpringDamper, Force, Position, PositionSensor, SpeedSensor, ForceSensor,
 HardStop (end stops between <code>s_min</code> and <code>s_max</code>) and Friction (sticks until the force reaches <code>F_s</code>,
 then slides against <code>F_c</code>).</li>
-<li><b>Rotational</b>: RotationalFixed, Inertia, TorsionSpring, RotationalDamper, Torque, AngleSensor, AngularSpeedSensor, TorqueSensor.</li>
+<li><b>Rotational</b>: RotationalFixed, Inertia, TorsionSpring, RotationalDamper, Torque, AngleSensor, AngularSpeedSensor, TorqueSensor,
+IdealGear (<code>ratio</code>) and RackPinion (a shaft driving a rack, radius <code>r</code>).</li>
+<li><b>Hydraulic</b> (pressures in Pa above the tank, flows in m³/s, the liquid incompressible): Tank (the reference),
+SignalPressure, SignalFlow, Pump (a shaft turns it: <code>D</code> m³ per radian), Pipe (laminar, <code>dp = R q</code>), Orifice
+(turbulent, <code>q = Cd A √(2|dp|/ρ)</code>, laminar below <code>dp_tr</code>), Valve (an orifice opened by a signal 0…1),
+ProportionalValve (three ports: <code>u</code> from 0 to 1 opens P to A, from 0 to −1 opens A to T), Cylinder (single-acting: the
+chamber's pressure pushes the rod with <code>p A</code>; the oil in it is compressed by its bulk modulus <code>beta</code>),
+Accumulator, PressureSensor and FlowSensor.</li>
+<li><b>Thermal</b> (temperatures in kelvin, heat flows in W): HeatCapacitor (a thermal mass, starting at <code>T0</code>),
+ThermalConductor, Convection (<code>h A</code>), Radiation (<code>σ ε A (T_a⁴ − T_b⁴)</code>), FixedTemperature (the surroundings),
+PrescribedTemperature, Heater (a heat flow from a signal), HeatingResistor (an electrical resistor whose power heats its heat port),
+TemperatureSensor and HeatFlowSensor. For °C, subtract 273.15 from a sensor's output.</li>
 </ul>
+<p>Components with ports of two domains join them: the EMF (a circuit and a shaft), the Pump (a shaft and oil), the Cylinder (oil and a
+rod), the HeatingResistor (a circuit and heat) and the RackPinion (a shaft and a rack).</p>
 <p><b>Linking.</b> Physical ports are small squares in the colour of their domain: blue for electrical, green for translational, orange for
-rotational. Drag from a square to another to link them; drop onto a link to join the node at its nearer end. A dot marks a port where
+rotational, cyan for hydraulic, red for thermal. Drag from a square to another to link them; drop onto a link to join the node at its nearer end. A dot marks a port where
 several links meet. A port cannot be linked to one of another domain: an EMF joins a circuit to a shaft. Select a link to delete it.
 <kbd>R</kbd> turns the selected components a quarter turn.</p>
-<p><b>Signals in and out.</b> Driven sources (SignalVoltage, SignalCurrent, Force, Torque, Position) have a round signal input, and
+<p><b>Signals in and out.</b> Driven sources (SignalVoltage, SignalCurrent, Force, Torque, Position, SignalPressure, SignalFlow, Heater, PrescribedTemperature) and
+valves have a round signal input, and
 sensors a round signal output, wired with ordinary connections. That is how a controller drives a motor and how a scope shows a
 voltage or a speed.</p>
 <p><b>Parameters.</b> Select a component to set its parameters, a number or an expression of the workspace (<code>R = "Rload"</code>
@@ -964,7 +979,8 @@ nothing depends on is left free automatically.</p>
 <p><b>Examples.</b> <code>examples/rc_filter.nsim</code> (RC low-pass filter), <code>examples/dc_motor.nsim</code> (speed control of a
 motor built from R, L, EMF, inertia and friction, with a probe of its current), <code>examples/quarter_car.nsim</code> (a quarter car over a bump),
 <code>examples/buck_converter.nsim</code> (a switching converter), <code>examples/hard_stop.nsim</code> (a mass bouncing on a stop)
-and <code>examples/stick_slip.nsim</code> (dry friction).</p>
+<code>examples/stick_slip.nsim</code> (dry friction), <code>examples/hydraulic_cylinder.nsim</code> (position control of a cylinder
+through a proportional valve) and <code>examples/heated_room.nsim</code> (a room, a wall and a window with a thermostat over two days).</p>
 <p><b>In the file</b> a component is <code>{"id": "C1", "type": "Capacitor", "C": 1e-5}</code> and the links are a list of port pairs:</p>
 <pre>"links": [["R1.n", "C1.p"], ["C1.n", "GND1.p"]]</pre>
 <p><b>Own components</b> are written in a Modelica-like language (see <code>docs/PHYSICAL-MODELLING.md</code>). Modes are

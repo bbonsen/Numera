@@ -1,0 +1,296 @@
+{
+  "name": "hydraulic_cylinder",
+  "dt": 0.001,
+  "t_end": 3,
+  "solver": "rodas4",
+  "notes": [
+    {
+      "text": "Position control of a hydraulic cylinder: a proportional valve meters oil from a 100 bar supply into a single-acting cylinder that pushes a mass against a spring",
+      "pos": [
+        20,
+        -150
+      ],
+      "size": "large"
+    },
+    {
+      "text": "u > 0 opens the supply P to the cylinder A, u < 0 lets the oil out of A to the tank T; the spool follows u with a 20 ms lag. The probe reads the chamber pressure.",
+      "pos": [
+        20,
+        340
+      ]
+    }
+  ],
+  "blocks": [
+    {
+      "id": "setpoint",
+      "type": "step",
+      "time": 0.2,
+      "before": 0,
+      "after": 0.1,
+      "pos": [
+        20,
+        60
+      ]
+    },
+    {
+      "id": "error",
+      "type": "sum",
+      "signs": "+-",
+      "pos": [
+        170,
+        56
+      ]
+    },
+    {
+      "id": "controller",
+      "type": "pid",
+      "kp": 20.0,
+      "ki": 0,
+      "kd": 0,
+      "pos": [
+        300,
+        60
+      ]
+    },
+    {
+      "id": "limit",
+      "type": "saturation",
+      "lower": -1,
+      "upper": 1,
+      "pos": [
+        420,
+        60
+      ]
+    },
+    {
+      "id": "spool",
+      "type": "transfer_fn",
+      "num": [
+        1
+      ],
+      "den": [
+        0.02,
+        1
+      ],
+      "pos": [
+        550,
+        60
+      ]
+    },
+    {
+      "id": "valve",
+      "type": "ProportionalValve",
+      "A_max": 1e-06,
+      "pos": [
+        700,
+        40
+      ]
+    },
+    {
+      "id": "supply_p",
+      "type": "constant",
+      "value": 10000000.0,
+      "pos": [
+        330,
+        150
+      ]
+    },
+    {
+      "id": "supply",
+      "type": "SignalPressure",
+      "pos": [
+        570,
+        190
+      ]
+    },
+    {
+      "id": "tank1",
+      "type": "Tank",
+      "pos": [
+        525,
+        250
+      ]
+    },
+    {
+      "id": "tank2",
+      "type": "Tank",
+      "pos": [
+        730,
+        150
+      ]
+    },
+    {
+      "id": "cyl",
+      "type": "Cylinder",
+      "A": 0.001,
+      "V0": 0.0001,
+      "beta": 1000000000.0,
+      "pos": [
+        722,
+        -60
+      ]
+    },
+    {
+      "id": "load",
+      "type": "Mass",
+      "m": 20,
+      "pos": [
+        840,
+        -60
+      ]
+    },
+    {
+      "id": "spring",
+      "type": "Spring",
+      "c": 20000.0,
+      "pos": [
+        950,
+        -75
+      ]
+    },
+    {
+      "id": "damper",
+      "type": "Damper",
+      "d": 500.0,
+      "pos": [
+        950,
+        5
+      ]
+    },
+    {
+      "id": "wall",
+      "type": "Fixed",
+      "rotation": 180,
+      "pos": [
+        1070,
+        -65
+      ]
+    },
+    {
+      "id": "pos",
+      "type": "PositionSensor",
+      "pos": [
+        840,
+        40
+      ]
+    },
+    {
+      "id": "position",
+      "type": "scope",
+      "pos": [
+        1000,
+        60
+      ]
+    },
+    {
+      "id": "p_cyl",
+      "type": "probe",
+      "signal": "cyl.p",
+      "pos": [
+        900,
+        200
+      ]
+    },
+    {
+      "id": "to_bar",
+      "type": "gain",
+      "k": 1e-05,
+      "pos": [
+        1020,
+        200
+      ]
+    },
+    {
+      "id": "pressure_bar",
+      "type": "scope",
+      "pos": [
+        1140,
+        200
+      ]
+    }
+  ],
+  "connections": [
+    [
+      "setpoint",
+      "error:1"
+    ],
+    [
+      "pos",
+      "error:2"
+    ],
+    [
+      "error",
+      "controller"
+    ],
+    [
+      "controller",
+      "limit"
+    ],
+    [
+      "supply_p",
+      "supply"
+    ],
+    [
+      "pos",
+      "position"
+    ],
+    [
+      "p_cyl",
+      "to_bar"
+    ],
+    [
+      "to_bar",
+      "pressure_bar"
+    ],
+    [
+      "limit",
+      "spool"
+    ],
+    [
+      "spool",
+      "valve"
+    ]
+  ],
+  "links": [
+    [
+      "valve.A",
+      "cyl.port"
+    ],
+    [
+      "valve.P",
+      "supply.port_b"
+    ],
+    [
+      "supply.port_a",
+      "tank1.port"
+    ],
+    [
+      "valve.T",
+      "tank2.port"
+    ],
+    [
+      "cyl.flange",
+      "load.flange_a"
+    ],
+    [
+      "load.flange_b",
+      "spring.flange_a"
+    ],
+    [
+      "spring.flange_b",
+      "wall.flange"
+    ],
+    [
+      "load.flange_b",
+      "damper.flange_a"
+    ],
+    [
+      "damper.flange_b",
+      "wall.flange"
+    ],
+    [
+      "pos.flange",
+      "load.flange_a"
+    ]
+  ]
+}

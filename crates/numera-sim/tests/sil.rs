@@ -478,3 +478,13 @@ fn generated_c_matches_simulation_ros2() {
     assert!(v.iter().all(|x| x.is_finite()) && v.iter().cloned().fold(0.0, f64::max) > 9.0, "{:?}", &v[..20]);
     check_sil(&m, "ros2_rectifier");
 }
+
+/// Hydraulic and thermal networks in C: the heated room (a relay thermostat, RK4) and the
+/// hydraulic cylinder (orifices solved by Newton's method inside every step; RK4 and, for the
+/// stiff oil, ROS2).
+#[test]
+fn generated_c_matches_simulation_hydraulic_and_thermal() {
+    check_sil(&physical_example("heated_room", "rk4", 10.0, 20000.0), "heated_room");
+    check_sil(&physical_example("hydraulic_cylinder", "rk4", 1e-4, 0.6), "hydraulic_cylinder_rk4");
+    check_sil(&physical_example("hydraulic_cylinder", "ros2", 1e-4, 0.6), "hydraulic_cylinder");
+}

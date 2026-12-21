@@ -20,6 +20,16 @@ connector RotFlange "Rotational flange"
   flow Real tau(unit = "N.m") "Torque on the component";
 end RotFlange;
 
+connector FluidPort "Hydraulic port"
+  Real p(unit = "Pa") "Pressure (above the reference)";
+  flow Real q(unit = "m3/s") "Volume flow into the component";
+end FluidPort;
+
+connector HeatPort "Thermal port"
+  Real T(unit = "K") "Temperature";
+  flow Real Q(unit = "W") "Heat flow into the component";
+end HeatPort;
+
 // ---------------------------------------------------------------- electrical
 
 partial model OnePort "Two pins with the voltage across and the current through"
@@ -396,3 +406,281 @@ equation
   flange_b.tau = -tau;
   annotation(icon = "torque_sensor", domain = "rotational");
 end TorqueSensor;
+
+model IdealGear "Ideal gear: flange_a turns ratio times as fast as flange_b"
+  RotFlange flange_a, flange_b;
+  parameter Real ratio = 10 "Speed ratio w_a / w_b";
+equation
+  flange_a.phi = ratio * flange_b.phi;
+  0 = ratio * flange_a.tau + flange_b.tau;
+  annotation(icon = "gear", label = ratio, domain = "rotational");
+end IdealGear;
+
+model RackPinion "Rack and pinion: a shaft (flange_a) moves a rack (flange_b) by r per radian"
+  RotFlange flange_a;
+  Flange flange_b;
+  parameter Real r(unit = "m") = 0.01 "Pinion radius";
+equation
+  flange_b.s = r * flange_a.phi;
+  0 = flange_a.tau + r * flange_b.f;
+  annotation(icon = "rack_pinion", label = r, domain = "rotational");
+end RackPinion;
+
+// ---------------------------------------------------------------- hydraulic
+// Incompressible liquid at a gauge pressure (0 is the tank); a flow q is positive into the
+// component. Chambers (Cylinder) and accumulators hold the compliance.
+
+partial model FluidTwoPort "Two hydraulic ports with the pressure drop across and the flow through"
+  FluidPort port_a, port_b;
+  Real dp(unit = "Pa") "Pressure drop port_a.p - port_b.p";
+  Real q(unit = "m3/s") "Flow from port_a to port_b";
+equation
+  dp = port_a.p - port_b.p;
+  0 = port_a.q + port_b.q;
+  q = port_a.q;
+end FluidTwoPort;
+
+model Tank "Tank at a constant pressure: the hydraulic reference"
+  FluidPort port;
+  parameter Real p0(unit = "Pa") = 0 "Pressure";
+equation
+  port.p = p0;
+  annotation(icon = "tank", domain = "hydraulic");
+end Tank;
+
+model SignalPressure "Pressure source driven by a signal: port_b is dp above port_a"
+  extends FluidTwoPort;
+  input Real p_s(unit = "Pa") "Pressure rise from port_a to port_b";
+equation
+  dp = -p_s;
+  annotation(icon = "pressure_source", domain = "hydraulic");
+end SignalPressure;
+
+model SignalFlow "Flow source driven by a signal: pushes q from port_a to port_b"
+  extends FluidTwoPort;
+  input Real q_s(unit = "m3/s") "Flow";
+equation
+  q = q_s;
+  annotation(icon = "flow_source", domain = "hydraulic");
+end SignalFlow;
+
+model Pump "Fixed-displacement pump turned by a shaft: D per radian from port_a to port_b"
+  extends FluidTwoPort;
+  RotFlange flange;
+  parameter Real D(unit = "m3/rad") = 1e-6 "Displacement";
+  parameter Real k_leak(unit = "m3/(s.Pa)") = 0 "Leakage from port_b back to port_a";
+  Real w(unit = "rad/s") "Shaft speed";
+equation
+  w = der(flange.phi);
+  q = D * w + k_leak * dp;
+  flange.tau = -D * dp;
+  annotation(icon = "pump", label = D, domain = "hydraulic");
+end Pump;
+
+model Pipe "Pipe with laminar flow: dp = R q"
+  extends FluidTwoPort;
+  parameter Real R(unit = "Pa.s/m3") = 1e9 "Flow resistance";
+equation
+  dp = R * q;
+  annotation(icon = "pipe", label = R, domain = "hydraulic");
+end Pipe;
+
+model Orifice "Fixed orifice: turbulent flow, q = Cd A sqrt(2 |dp| / rho), laminar below dp_tr"
+  extends FluidTwoPort;
+  parameter Real A(unit = "m2") = 1e-5 "Area";
+  parameter Real Cd = 0.7 "Discharge coefficient";
+  parameter Real rho(unit = "kg/m3") = 850 "Density of the liquid";
+  parameter Real dp_tr(unit = "Pa") = 1e4 "Pressure drop where the flow turns laminar";
+equation
+  q = Cd * A * dp * sqrt(2 / (rho * sqrt(dp ^ 2 + dp_tr ^ 2)));
+  annotation(icon = "orifice", label = A, domain = "hydraulic");
+end Orifice;
+
+model Valve "Valve: an orifice opened by a signal from 0 (closed, only the leak) to 1"
+  extends FluidTwoPort;
+  input Real opening "Opening, 0 to 1";
+  parameter Real A(unit = "m2") = 1e-5 "Area when fully open";
+  parameter Real A_leak(unit = "m2") = 1e-10 "Area when closed";
+  parameter Real Cd = 0.7 "Discharge coefficient";
+  parameter Real rho(unit = "kg/m3") = 850 "Density of the liquid";
+  parameter Real dp_tr(unit = "Pa") = 1e4 "Pressure drop where the flow turns laminar";
+equation
+  q = Cd * (A * opening + A_leak) * dp * sqrt(2 / (rho * sqrt(dp ^ 2 + dp_tr ^ 2)));
+  annotation(icon = "valve", domain = "hydraulic");
+end Valve;
+
+model ProportionalValve "Three-way proportional valve: u from 0 to 1 opens P to A, from 0 to -1 opens A to T"
+  FluidPort P, A, T;
+  input Real u "Spool position, -1 to 1";
+  parameter Real A_max(unit = "m2") = 1e-5 "Area of each path when fully open";
+  parameter Real A_leak(unit = "m2") = 1e-10 "Area of each path when closed";
+  parameter Real Cd = 0.7 "Discharge coefficient";
+  parameter Real rho(unit = "kg/m3") = 850 "Density of the liquid";
+  parameter Real dp_tr(unit = "Pa") = 1e4 "Pressure drop where the flow turns laminar";
+  Real dp_pa(unit = "Pa") "Pressure drop P to A";
+  Real dp_at(unit = "Pa") "Pressure drop A to T";
+  Real q_pa(unit = "m3/s") "Flow P to A";
+  Real q_at(unit = "m3/s") "Flow A to T";
+equation
+  dp_pa = P.p - A.p;
+  dp_at = A.p - T.p;
+  q_pa = Cd * (A_max * (u + abs(u)) / 2 + A_leak) * dp_pa * sqrt(2 / (rho * sqrt(dp_pa ^ 2 + dp_tr ^ 2)));
+  q_at = Cd * (A_max * (abs(u) - u) / 2 + A_leak) * dp_at * sqrt(2 / (rho * sqrt(dp_at ^ 2 + dp_tr ^ 2)));
+  P.q = q_pa;
+  T.q = -q_at;
+  A.q = q_at - q_pa;
+  annotation(icon = "proportional_valve", domain = "hydraulic");
+end ProportionalValve;
+
+model Cylinder "Single-acting cylinder: the pressure in its chamber pushes the rod (flange) out with p A"
+  FluidPort port;
+  Flange flange;
+  parameter Real A(unit = "m2") = 1e-3 "Piston area";
+  parameter Real V0(unit = "m3") = 1e-5 "Chamber volume at s = 0 (the dead volume)";
+  parameter Real beta(unit = "Pa") = 1e9 "Bulk modulus of the liquid";
+  parameter Real p0(unit = "Pa") = 0 "Initial pressure";
+  Real p(unit = "Pa", start = p0) "Chamber pressure";
+  Real s(unit = "m") "Rod position";
+equation
+  s = flange.s;
+  p = port.p;
+  (V0 + A * s) / beta * der(p) = port.q - A * der(s);
+  flange.f = -p * A;
+  annotation(icon = "cylinder", label = A, domain = "hydraulic");
+end Cylinder;
+
+model Accumulator "Accumulator: stores volume C per pascal (a spring- or gas-loaded piston)"
+  FluidPort port;
+  parameter Real C(unit = "m3/Pa") = 1e-10 "Capacitance";
+  parameter Real p0(unit = "Pa") = 0 "Initial pressure";
+  Real p(unit = "Pa", start = p0) "Pressure";
+equation
+  p = port.p;
+  C * der(p) = port.q;
+  annotation(icon = "accumulator", label = C, domain = "hydraulic");
+end Accumulator;
+
+model PressureSensor "Measures the pressure at a port"
+  FluidPort port;
+  output Real p(unit = "Pa") "Pressure";
+equation
+  port.q = 0;
+  p = port.p;
+  annotation(icon = "pressure_sensor", domain = "hydraulic");
+end PressureSensor;
+
+model FlowSensor "Measures the flow from port_a to port_b"
+  FluidPort port_a, port_b;
+  output Real q(unit = "m3/s") "Flow";
+equation
+  port_a.p = port_b.p;
+  port_a.q = q;
+  port_b.q = -q;
+  annotation(icon = "flow_sensor", domain = "hydraulic");
+end FlowSensor;
+
+// ---------------------------------------------------------------- thermal
+// Temperatures in kelvin; a heat flow Q is positive into the component.
+
+partial model ThermalTwoPort "Two heat ports with the temperature difference across and the heat flow through"
+  HeatPort port_a, port_b;
+  Real dT(unit = "K") "port_a.T - port_b.T";
+  Real Q(unit = "W") "Heat flow from port_a to port_b";
+equation
+  dT = port_a.T - port_b.T;
+  0 = port_a.Q + port_b.Q;
+  Q = port_a.Q;
+end ThermalTwoPort;
+
+model HeatCapacitor "Thermal mass: C joules per kelvin at one temperature"
+  HeatPort port;
+  parameter Real C(unit = "J/K") = 1000 "Heat capacity";
+  parameter Real T0(unit = "K") = 293.15 "Initial temperature";
+  Real T(unit = "K", start = T0) "Temperature";
+equation
+  T = port.T;
+  C * der(T) = port.Q;
+  annotation(icon = "heat_capacitor", label = C, domain = "thermal");
+end HeatCapacitor;
+
+model ThermalConductor "Heat conduction: Q = G dT"
+  extends ThermalTwoPort;
+  parameter Real G(unit = "W/K") = 1 "Thermal conductance";
+equation
+  Q = G * dT;
+  annotation(icon = "thermal_conductor", label = G, domain = "thermal");
+end ThermalConductor;
+
+model Convection "Convection from a surface (port_a) to a fluid (port_b): Q = h A dT"
+  extends ThermalTwoPort;
+  parameter Real h(unit = "W/(m2.K)") = 10 "Heat transfer coefficient";
+  parameter Real A(unit = "m2") = 1 "Area";
+equation
+  Q = h * A * dT;
+  annotation(icon = "convection", label = h, domain = "thermal");
+end Convection;
+
+model Radiation "Radiation between two surfaces: Q = sigma eps A (T_a^4 - T_b^4)"
+  extends ThermalTwoPort;
+  parameter Real eps = 0.9 "Emissivity";
+  parameter Real A(unit = "m2") = 1 "Area";
+  parameter Real sigma(unit = "W/(m2.K4)") = 5.670374419e-8 "Stefan-Boltzmann constant";
+equation
+  Q = sigma * eps * A * (port_a.T ^ 4 - port_b.T ^ 4);
+  annotation(icon = "radiation", label = eps, domain = "thermal");
+end Radiation;
+
+model FixedTemperature "A node at a fixed temperature (the surroundings): the thermal reference"
+  HeatPort port;
+  parameter Real T(unit = "K") = 293.15 "Temperature";
+equation
+  port.T = T;
+  annotation(icon = "fixed_temperature", label = T, domain = "thermal");
+end FixedTemperature;
+
+model PrescribedTemperature "A node at the temperature of a signal"
+  HeatPort port;
+  input Real T(unit = "K") "Temperature";
+equation
+  port.T = T;
+  annotation(icon = "prescribed_temperature", domain = "thermal");
+end PrescribedTemperature;
+
+model Heater "Heat flow into a node, from a signal (a heater, the sun, a load)"
+  HeatPort port;
+  input Real P(unit = "W") "Heat flow";
+equation
+  port.Q = -P;
+  annotation(icon = "heater", domain = "thermal");
+end Heater;
+
+model HeatingResistor "Resistor that heats: its electrical power flows out of its heat port"
+  extends OnePort;
+  HeatPort heat;
+  parameter Real R(unit = "Ohm") = 1 "Resistance at T_ref";
+  parameter Real alpha(unit = "1/K") = 0 "Temperature coefficient";
+  parameter Real T_ref(unit = "K") = 293.15 "Reference temperature";
+equation
+  v = R * (1 + alpha * (heat.T - T_ref)) * i;
+  heat.Q = -v * i;
+  annotation(icon = "heating_resistor", label = R, domain = "electrical");
+end HeatingResistor;
+
+model TemperatureSensor "Measures the temperature of a node"
+  HeatPort port;
+  output Real T(unit = "K") "Temperature";
+equation
+  port.Q = 0;
+  T = port.T;
+  annotation(icon = "temperature_sensor", domain = "thermal");
+end TemperatureSensor;
+
+model HeatFlowSensor "Measures the heat flow from port_a to port_b"
+  HeatPort port_a, port_b;
+  output Real Q(unit = "W") "Heat flow";
+equation
+  port_a.T = port_b.T;
+  port_a.Q = Q;
+  port_b.Q = -Q;
+  annotation(icon = "heat_flow_sensor", domain = "thermal");
+end HeatFlowSensor;

@@ -963,3 +963,168 @@ fn a_newton_network_in_c() {
         assert!((c - y[0]).abs() < 1e-12, "u = {u}: C {c} vs {}", y[0]);
     }
 }
+
+// ---------------------------------------------------------------- M7: hydraulic, thermal, converters
+
+/// A hot mass cools through a conductor to the surroundings: T = 293.15 + 80 e^(-t/100).
+#[test]
+fn a_thermal_mass_cools_exponentially() {
+    let r = sim(r#"{"name":"cool","dt":0.5,"t_end":300,"solver":"dopri45","rtol":1e-9,"atol":1e-9,
+      "blocks":[{"id":"M","type":"HeatCapacitor","C":1000,"T0":373.15},{"id":"K","type":"ThermalConductor","G":10},
+        {"id":"A","type":"FixedTemperature","T":293.15},{"id":"TS","type":"TemperatureSensor"},{"id":"Q","type":"HeatFlowSensor"},
+        {"id":"T","type":"scope"},{"id":"q","type":"scope"}],
+      "connections":[["TS","T"],["Q","q"]],
+      "links":[["M.port","Q.port_a"],["Q.port_b","K.port_a"],["K.port_b","A.port"],["TS.port","M.port"]]}"#);
+    let e = max_err(&r, "T", |t| 293.15 + 80.0 * (-t / 100.0).exp());
+    let eq = max_err(&r, "q", |t| 800.0 * (-t / 100.0).exp());
+    assert!(e < 1e-5 && eq < 1e-4, "errors {e} {eq}");
+}
+
+/// A heating resistor on 10 V (10 Ω, 10 W) warms a thermal mass of 100 J/K at 0.1 K/s; with a
+/// temperature coefficient the power falls as it warms.
+#[test]
+fn a_heating_resistor_turns_power_into_heat() {
+    let model = |alpha: f64| {
+        sim(&format!(r#"{{"name":"heat","dt":0.1,"t_end":50,"solver":"rodas4","rtol":1e-9,"atol":1e-9,
+          "blocks":[{{"id":"V","type":"ConstantVoltage","V":10}},{{"id":"R","type":"HeatingResistor","R":10,"alpha":{alpha}}},
+            {{"id":"G","type":"Ground"}},{{"id":"M","type":"HeatCapacitor","C":100}},{{"id":"TS","type":"TemperatureSensor"}},
+            {{"id":"AM","type":"CurrentSensor"}},{{"id":"T","type":"scope"}},{{"id":"i","type":"scope"}}],
+          "connections":[["TS","T"],["AM","i"]],
+          "links":[["V.p","AM.p"],["AM.n","R.p"],["R.n","G.p"],["V.n","G.p"],["R.heat","M.port"],["TS.port","M.port"]]}}"#))
+    };
+    let r = model(0.0);
+    assert!(max_err(&r, "T", |t| 293.15 + 0.1 * t) < 1e-8);
+    // R = 10 (1 + α (T − T_ref)), C dT/dt = V² / R: (T − T_ref) + α/2 (T − T_ref)² = V² t / (10 C)
+    let a = 0.004;
+    let r = model(a);
+    let exact = |t: f64| 293.15 + (-1.0 + (1.0 + 2.0 * a * 0.1 * t).sqrt()) / a;
+    let e = max_err(&r, "T", exact);
+    let last = *r.signals["i"].last().unwrap();
+    assert!(e < 1e-6 && (last - 10.0 / (10.0 * (1.0 + a * (exact(50.0) - 293.15)))).abs() < 1e-8, "error {e}, i {last}");
+}
+
+/// A 100 W heater against radiation to 0 K settles where σ T⁴ = 100 W/m².
+#[test]
+fn radiation_balances_a_heater() {
+    let r = sim(r#"{"name":"rad","dt":1,"t_end":200,"solver":"rodas4",
+      "blocks":[{"id":"P","type":"constant","value":100},{"id":"H","type":"Heater"},{"id":"M","type":"HeatCapacitor","C":10,"T0":150},
+        {"id":"R","type":"Radiation","eps":1,"A":1},{"id":"S","type":"FixedTemperature","T":0},{"id":"TS","type":"TemperatureSensor"},
+        {"id":"T","type":"scope"}],
+      "connections":[["P","H"],["TS","T"]],
+      "links":[["H.port","M.port"],["M.port","R.port_a"],["R.port_b","S.port"],["TS.port","M.port"]]}"#);
+    let t = *r.signals["T"].last().unwrap();
+    let exact = (100.0 / 5.670374419e-8_f64).powf(0.25);
+    assert!((t - exact).abs() < 1e-6, "{t} vs {exact}");
+}
+
+/// A pressure source fills an accumulator through a laminar pipe: p = 1 bar (1 − e^(−t/RC)).
+#[test]
+fn an_accumulator_fills_through_a_pipe() {
+    let r = sim(r#"{"name":"acc","dt":1e-4,"t_end":0.05,"solver":"dopri45","rtol":1e-10,"atol":1e-6,
+      "blocks":[{"id":"ps","type":"constant","value":1e5},{"id":"T","type":"Tank"},{"id":"S","type":"SignalPressure"},
+        {"id":"P","type":"Pipe","R":1e9},{"id":"A","type":"Accumulator","C":1e-11},{"id":"PS","type":"PressureSensor"},
+        {"id":"FS","type":"FlowSensor"},{"id":"p","type":"scope"},{"id":"q","type":"scope"}],
+      "connections":[["ps","S"],["PS","p"],["FS","q"]],
+      "links":[["T.port","S.port_a"],["S.port_b","FS.port_a"],["FS.port_b","P.port_a"],["P.port_b","A.port"],["PS.port","A.port"]]}"#);
+    let (ep, eq) = (max_err(&r, "p", |t| 1e5 * (1.0 - (-t / 0.01).exp())), max_err(&r, "q", |t| 1e-4 * (-t / 0.01).exp()));
+    assert!(ep < 1e-3 && eq < 1e-12, "errors {ep} {eq}");
+}
+
+/// 10 bar across an orifice (solved by Newton's method in the network): the flow of the
+/// orifice formula, and the reverse flow when the pressure is reversed.
+#[test]
+fn an_orifice_passes_the_turbulent_flow() {
+    for dp in [1e6, -1e6, 2e3] {
+        let r = sim(&format!(r#"{{"name":"orifice","dt":0.01,"t_end":0.05,"solver":"rk4",
+          "blocks":[{{"id":"ps","type":"constant","value":{dp}}},{{"id":"T","type":"Tank"}},{{"id":"S","type":"SignalPressure"}},
+            {{"id":"O","type":"Orifice","A":1e-5,"Cd":0.7,"rho":850}},{{"id":"FS","type":"FlowSensor"}},{{"id":"q","type":"scope"}}],
+          "connections":[["ps","S"],["FS","q"]],
+          "links":[["T.port","S.port_a"],["S.port_b","FS.port_a"],["FS.port_b","O.port_a"],["O.port_b","T.port"]]}}"#));
+        let q = *r.signals["q"].last().unwrap();
+        let exact = 0.7 * 1e-5 * dp * (2.0 / (850.0 * (dp * dp + 1e8_f64).sqrt())).sqrt();
+        assert!((q - exact).abs() < 1e-12 * exact.abs().max(1e-6), "dp {dp}: {q} vs {exact}");
+    }
+    // for a large drop it is the turbulent law
+    let big = 0.7 * 1e-5 * (2.0 * 1e6 / 850.0_f64).sqrt();
+    assert!((big - 0.7 * 1e-5 * 1e6 * (2.0 / (850.0 * (1e12 + 1e8_f64).sqrt())).sqrt()).abs() < 1e-4 * big);
+}
+
+/// A torque turns a pump that pushes oil through a pipe to the tank: the shaft settles at
+/// w = τ / (D² R), the flow is D w and the pressure R q.
+#[test]
+fn a_pump_loads_its_shaft() {
+    let r = sim(r#"{"name":"pump","dt":0.01,"t_end":8,"solver":"rodas4","rtol":1e-9,"atol":1e-9,
+      "blocks":[{"id":"tau","type":"constant","value":0.1},{"id":"Tq","type":"Torque"},{"id":"J","type":"Inertia","J":1e-3},
+        {"id":"Pu","type":"Pump","D":1e-6},{"id":"Pi","type":"Pipe","R":1e9},{"id":"T","type":"Tank"},
+        {"id":"W","type":"AngularSpeedSensor"},{"id":"FS","type":"FlowSensor"},{"id":"PS","type":"PressureSensor"},
+        {"id":"w","type":"scope"},{"id":"q","type":"scope"},{"id":"p","type":"scope"}],
+      "connections":[["tau","Tq"],["W","w"],["FS","q"],["PS","p"]],
+      "links":[["Tq.flange","J.flange_a"],["J.flange_b","Pu.flange"],["W.flange","J.flange_a"],["Pu.port_a","T.port"],
+        ["Pu.port_b","FS.port_a"],["FS.port_b","Pi.port_a"],["Pi.port_b","T.port"],["PS.port","Pi.port_a"]]}"#);
+    let w = |t: f64| 100.0 * (1.0 - (-t).exp());
+    let (ew, eq, ep) = (max_err(&r, "w", w), max_err(&r, "q", |t| 1e-6 * w(t)), max_err(&r, "p", |t| 1e3 * w(t)));
+    assert!(ew < 1e-6 && eq < 1e-12 && ep < 1e-3, "errors {ew} {eq} {ep}");
+}
+
+/// A gear and a rack and pinion: the inertias and the mass add up as seen from the shaft.
+#[test]
+fn gears_and_racks_reflect_inertia() {
+    let r = sim(r#"{"name":"gear","dt":0.01,"t_end":1,"solver":"rodas4","rtol":1e-9,"atol":1e-9,
+      "blocks":[{"id":"tau","type":"constant","value":1},{"id":"Tq","type":"Torque"},{"id":"J1","type":"Inertia","J":1},
+        {"id":"G","type":"IdealGear","ratio":2},{"id":"J2","type":"Inertia","J":0.75},{"id":"RP","type":"RackPinion","r":0.5},
+        {"id":"M","type":"Mass","m":1},{"id":"W","type":"AngularSpeedSensor"},{"id":"V","type":"SpeedSensor"},
+        {"id":"w","type":"scope"},{"id":"v","type":"scope"}],
+      "connections":[["tau","Tq"],["W","w"],["V","v"]],
+      "links":[["Tq.flange","J1.flange_a"],["J1.flange_b","G.flange_a"],["G.flange_b","J2.flange_a"],["J2.flange_b","RP.flange_a"],
+        ["RP.flange_b","M.flange_a"],["W.flange","J1.flange_a"],["V.flange","M.flange_b"]]}"#);
+    // at the motor: J1 + (J2 + m r²) / ratio² = 1 + (0.75 + 0.25) / 4 = 1.25
+    let (ew, ev) = (max_err(&r, "w", |t| t / 1.25), max_err(&r, "v", |t| 0.5 * t / 2.5));
+    assert!(ew < 1e-8 && ev < 1e-8, "errors {ew} {ev}");
+}
+
+/// 10 bar into a cylinder (10 cm²) against a spring of 10 kN/m: the rod settles at 0.1 m.
+#[test]
+fn a_cylinder_pushes_against_a_spring() {
+    let r = sim(r#"{"name":"cyl","dt":0.001,"t_end":3,"solver":"rodas4",
+      "blocks":[{"id":"ps","type":"constant","value":1e6},{"id":"T","type":"Tank"},{"id":"S","type":"SignalPressure"},
+        {"id":"P","type":"Pipe","R":1e9},{"id":"C","type":"Cylinder","A":1e-3},{"id":"M","type":"Mass","m":10},
+        {"id":"K","type":"Spring","c":1e4},{"id":"F","type":"Fixed"},{"id":"PS","type":"PositionSensor"},{"id":"s","type":"scope"}],
+      "connections":[["ps","S"],["PS","s"]],
+      "links":[["T.port","S.port_a"],["S.port_b","P.port_a"],["P.port_b","C.port"],["C.flange","M.flange_a"],
+        ["M.flange_b","K.flange_a"],["K.flange_b","F.flange"],["PS.flange","M.flange_a"]]}"#);
+    let s = &r.signals["s"];
+    let last = *s.last().unwrap();
+    assert!((last - 0.1).abs() < 1e-4 && s.iter().all(|x| *x > -1e-6 && *x < 0.2), "{last}");
+}
+
+/// The new connectors cannot be linked to other domains.
+#[test]
+fn a_heat_port_does_not_join_a_pin() {
+    let m = parse_model(r#"{"name":"x","dt":0.01,"t_end":1,
+      "blocks":[{"id":"M","type":"HeatCapacitor"},{"id":"R","type":"Resistor"},{"id":"G","type":"Ground"}],
+      "connections":[],"links":[["M.port","R.p"],["R.n","G.p"]]}"#)
+    .unwrap();
+    let e = simulate(&m).unwrap_err();
+    assert!(e.contains("a heat port") && e.contains("an electrical pin"), "{e}");
+}
+
+/// The hydraulic cylinder example follows its setpoint; the chamber pressure stays between
+/// the tank and the supply.
+#[test]
+fn the_hydraulic_cylinder_example_follows_its_setpoint() {
+    let r = simulate(&load_model(&format!("{}/../../examples/hydraulic_cylinder.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+    let at = |name: &str, t: f64| r.signals[name][r.t.iter().position(|&x| x >= t).unwrap()];
+    assert!(at("position", 0.19).abs() < 1e-4 && (at("position", 3.0) - 0.1).abs() < 1e-3);
+    // no cavitation: the chamber stays above the tank pressure
+    assert!(r.signals["pressure_bar"].iter().all(|p| *p > -0.01 && *p < 100.0));
+}
+
+/// The heated room example: after warming up, the thermostat holds the room near 20 °C.
+#[test]
+fn the_heated_room_example_holds_its_temperature() {
+    let r = simulate(&load_model(&format!("{}/../../examples/heated_room.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+    let late: Vec<f64> = r.t.iter().zip(&r.signals["room"]).filter(|(t, _)| **t > 43200.0).map(|(_, y)| *y).collect();
+    let (lo, hi) = late.iter().fold((f64::MAX, f64::MIN), |(a, b), y| (a.min(*y), b.max(*y)));
+    let on = r.signals["heat"].iter().filter(|p| **p > 0.0).count() as f64 / r.t.len() as f64;
+    assert!(lo > 19.3 && hi < 20.7 && on > 0.1 && on < 0.9, "room {lo}..{hi}, on {on}");
+}

@@ -14,7 +14,7 @@
   "use strict";
 
   /** The colour of a domain's ports and links. */
-  const DOMAIN_COLOR = { electrical: "#3b82f6", translational: "#16a34a", rotational: "#d97706" };
+  const DOMAIN_COLOR = { electrical: "#3b82f6", translational: "#16a34a", rotational: "#d97706", hydraulic: "#0891b2", thermal: "#dc2626" };
 
   // ------------------------------------------------------------ drawing pieces
   const f = (x) => Math.round(x * 10) / 10;
@@ -56,6 +56,7 @@
   const twoPort = (w, h, a, b) => ({ [a]: [0, h / 2, L], [b]: [w, h / 2, R] });
   const pins = (w, h) => twoPort(w, h, "p", "n");
   const flanges = (w, h) => twoPort(w, h, "flange_a", "flange_b");
+  const fports = (w, h) => twoPort(w, h, "port_a", "port_b");
   /** A round source or meter on a two-pin line. */
   const roundOnLine = (w, h, r = 14) => path(`M0,${h / 2} H${w / 2 - r} M${w / 2 + r},${h / 2} H${w}`) + circle(w / 2, h / 2, r, "fill");
   const upright = (w, h) => ({ p: [w / 2, 0, T], n: [w / 2, h, B] });
@@ -118,6 +119,69 @@
     angle_sensor: { w: 60, h: 30, ports: { flange: [0, 15, L] }, outs: [[60, 15, R]], body: sensorBody(60, 30), texts: [[30, 15, "φ"]] },
     angular_speed_sensor: { w: 60, h: 30, ports: { flange: [0, 15, L] }, outs: [[60, 15, R]], body: sensorBody(60, 30), texts: [[30, 15, "ω"]] },
     torque_sensor: { w: 60, h: 40, ports: flanges(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "τ"]] },
+    // two meshing wheels, the larger one on flange_a's side
+    gear: {
+      w: 70, h: 50, ports: flanges(70, 50),
+      body: path(`M0,25 H16 M52,25 H70`, "thick") + `<rect class="sym fill" x="16" y="3" width="14" height="44" rx="2"/><rect class="sym fill" x="38" y="15" width="14" height="20" rx="2"/>` + path(`M30,19 H38 M30,25 H38 M30,31 H38`),
+    },
+    // a pinion on the shaft (left) driving a toothed rack (right)
+    rack_pinion: {
+      w: 70, h: 44, ports: { flange_a: [0, 15, L], flange_b: [70, 34, R] },
+      body: path(`M0,15 H17`, "thick") + circle(28, 15, 11, "fill") + path(`M12,34 H70 M18,34 v-5 M26,34 v-5 M34,34 v-5 M42,34 v-5 M50,34 v-5`),
+    },
+    // ---- hydraulic
+    tank: { w: 50, h: 44, ports: { port: [25, 0, T] }, body: path(`M25,0 V24 M8,12 V40 H42 V12`) + path(`M12,24 H38`, "thin") },
+    pressure_source: { w: 70, h: 40, ports: fports(70, 40), ins: [[35, 0, T]], body: roundOnLine(70, 40, 13) + path(`M35,0 V7`), texts: [[35, 20, "p"]] },
+    flow_source: { w: 70, h: 40, ports: fports(70, 40), ins: [[35, 0, T]], body: roundOnLine(70, 40, 13) + path(`M35,0 V7 M26,20 H42`) + `<path class="sym solid" d="M40,16 L46,20 L40,24 Z"/>` },
+    // the pump symbol: a circle with a triangle at its outlet, the shaft below
+    pump: {
+      w: 70, h: 60, ports: { port_a: [0, 25, L], port_b: [70, 25, R], flange: [35, 60, B] },
+      body: path(`M0,25 H21 M49,25 H70`) + circle(35, 25, 14, "fill") + `<path class="sym solid" d="M38,17 L48,25 L38,33 Z"/>` + path(`M35,39 V60`, "thick"),
+    },
+    pipe: { w: 80, h: 24, ports: fports(80, 24), body: path(`M0,12 H12 M68,12 H80 M12,5 H68 M12,19 H68 M12,5 V19 M68,5 V19`) },
+    orifice: { w: 60, h: 30, ports: fports(60, 30), body: path(`M0,15 H60`) + path(`M23,3 Q31,15 23,27 M37,3 Q29,15 37,27`) },
+    valve: {
+      w: 60, h: 44, ports: { port_a: [0, 30, L], port_b: [60, 30, R] }, ins: [[30, 0, T]],
+      body: path(`M0,30 H14 M46,30 H60`) + `<path class="sym fill" d="M14,20 V40 L46,20 V40 Z"/>` + path(`M30,0 V30 M24,10 H36`),
+    },
+    // two cells of a spool: P to A on the left, A to T on the right; the signal moves it
+    proportional_valve: {
+      w: 80, h: 60, ports: { A: [40, 0, T], P: [25, 60, B], T: [55, 60, B] }, ins: [[0, 30, L]],
+      body: path(`M0,30 H10`) + `<rect class="sym fill" x="10" y="14" width="60" height="32"/>` + path(`M40,0 V14 M40,14 V46 M25,46 V60 M55,46 V60`) +
+        path(`M25,44 L37,17 M48,17 L55,44`) + `<path class="sym solid" d="M33,18 L38,15 L38,21 Z"/><path class="sym solid" d="M52,40 L55,45 L58,40 Z"/>`,
+    },
+    // a barrel with the piston and its rod; the oil comes in below
+    cylinder: {
+      w: 90, h: 44, ports: { port: [18, 44, B], flange: [90, 20, R] },
+      body: `<rect class="sym fill" x="4" y="6" width="56" height="28"/>` + path(`M38,6 V34`, "thick") + path(`M38,20 H90`, "thick") + path(`M18,34 V44`),
+    },
+    accumulator: { w: 40, h: 60, ports: { port: [20, 60, B] }, body: `<rect class="sym fill" x="6" y="4" width="28" height="44" rx="14"/>` + path(`M6,26 H34 M20,48 V60`) },
+    pressure_sensor: { w: 50, h: 50, ports: { port: [22, 50, B] }, outs: [[50, 20, R]], body: circle(22, 20, 12, "fill") + path(`M22,32 V50 M34,20 H50`), texts: [[22, 20, "p"]] },
+    flow_sensor: { w: 60, h: 40, ports: fports(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "q"]] },
+    // ---- thermal
+    heat_capacitor: { w: 50, h: 50, ports: { port: [25, 50, B] }, body: `<rect class="sym fill" x="5" y="4" width="40" height="32" rx="3"/>` + path(`M25,36 V50`), texts: [[25, 20, "C"]] },
+    thermal_conductor: {
+      w: 80, h: 30, ports: fports(80, 30),
+      body: path(`M0,15 H24 M56,15 H80`) + `<rect class="sym fill" x="24" y="4" width="32" height="22"/>` + path(`M24,22 l6,-12 M33,26 l10,-22 M45,26 l10,-22`, "thin"),
+    },
+    // a wall (port_a) giving heat to a moving fluid (port_b)
+    convection: {
+      w: 80, h: 40, ports: fports(80, 40),
+      body: path(`M0,20 H22 M60,20 H80`) + path(`M22,6 V34`, "thick") + path(`M30,12 q5,-5 10,0 t10,0 M30,20 q5,-5 10,0 t10,0 M30,28 q5,-5 10,0 t10,0 M50,12 H60 M50,20 H60 M50,28 H60`),
+    },
+    radiation: {
+      w: 80, h: 40, ports: fports(80, 40),
+      body: path(`M0,20 H22 M58,20 H80`) + path(`M22,6 V34 M58,6 V34`, "thick") + path(`M28,13 l5,-4 l5,4 l5,-4 l5,4 M28,27 l5,-4 l5,4 l5,-4 l5,4`) + `<path class="sym solid" d="M48,8 L54,13 L48,15 Z"/><path class="sym solid" d="M48,22 L54,27 L48,29 Z"/>`,
+    },
+    fixed_temperature: { w: 50, h: 40, ports: { port: [50, 20, R] }, body: `<rect class="sym fill" x="4" y="6" width="30" height="28"/>` + path(`M34,20 H50`), texts: [[19, 20, "T"]] },
+    prescribed_temperature: { w: 60, h: 40, ports: { port: [60, 20, R] }, ins: [[0, 20, L]], body: path(`M0,20 H12`) + `<rect class="sym fill" x="12" y="6" width="30" height="28"/>` + path(`M42,20 H60`), texts: [[27, 20, "T"]] },
+    heater: { w: 60, h: 40, ports: { port: [60, 20, R] }, ins: [[0, 20, L]], body: path(`M0,20 H10`) + `<rect class="sym fill" x="10" y="6" width="32" height="28"/>` + path(zigzag(14, 38, 20, 3, 6)) + path(`M42,20 H60`) },
+    heating_resistor: {
+      w: 80, h: 44, ports: { p: [0, 15, L], n: [80, 15, R], heat: [40, 44, B] },
+      body: path(`M0,15 H18`) + path(zigzag(18, 62, 15, 3, 8)) + path(`M62,15 H80`) + path(`M40,27 V44 M34,30 q3,3 0,6 M46,30 q3,3 0,6`),
+    },
+    temperature_sensor: { w: 60, h: 30, ports: { port: [0, 15, L] }, outs: [[60, 15, R]], body: sensorBody(60, 30), texts: [[30, 15, "T"]] },
+    heat_flow_sensor: { w: 60, h: 40, ports: fports(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "Q"]] },
   };
   /** A component whose symbol is unknown (a user component, later): a box with its ports. */
   function boxSymbol(c) {
@@ -156,10 +220,11 @@
   }
 
   // ------------------------------------------------------------ values
-  const UNIT_SHOWN = { Ohm: "Ω", "N.m": "N·m", "kg.m2": "kg·m²", "N.s/m": "N·s/m", "N.m/rad": "N·m/rad", "N.m.s/rad": "N·m·s/rad", "N.m/A": "N·m/A" };
+  const UNIT_SHOWN = { Ohm: "Ω", "N.m": "N·m", "kg.m2": "kg·m²", "N.s/m": "N·s/m", "N.m/rad": "N·m/rad", "N.m.s/rad": "N·m·s/rad", "N.m/A": "N·m/A",
+    m2: "m²", m3: "m³", "m3/s": "m³/s", "m3/rad": "m³/rad", "m3/Pa": "m³/Pa", "Pa.s/m3": "Pa·s/m³", "W/(m2.K)": "W/(m²·K)", "kg/m3": "kg/m³" };
   const showUnit = (u) => UNIT_SHOWN[u] ?? (u || "").replace(/\./g, "·");
   // SI prefixes go in front of simple units only (1 µF, 4.7 kΩ), not of N/m
-  const PREFIXABLE = new Set(["V", "A", "F", "H", "Ohm", "W", "s"]);
+  const PREFIXABLE = new Set(["V", "A", "F", "H", "Ohm", "W", "s", "Pa", "J/K"]);
   const PREFIX = [[1e9, "G"], [1e6, "M"], [1e3, "k"], [1, ""], [1e-3, "m"], [1e-6, "µ"], [1e-9, "n"], [1e-12, "p"]];
   const num = (x) => String(Number(x.toPrecision(4)));
   /** A parameter's value for the symbol: `10 µF`, `c = 2000 N/m`, `C = Cbig`. */
