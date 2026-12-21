@@ -174,6 +174,22 @@ const CASES: &[(&str, &str, Want)] = &[
     ("x = double('A');", "x", N(&[65.0])),
     ("x = 'a' + 1;", "x", N(&[98.0])),
     ("x = isempty('');", "x", B(&[1.0])),
+    // ---- root finding and optimization (MATLAB's documented results, rounded) ----
+    ("x = round(fzero(@(x) x.^3 - 2*x - 5, 2) * 1e9) / 1e9;", "x", N(&[2.094551482])),
+    ("x = round(fzero(@cos, [1 2]) * 1e12) / 1e12;", "x", N(&[1.570796326795])),
+    ("[x, fv, flag] = fzero(@(x) x - 1, 1);", "flag", N(&[1.0])),
+    ("x = round(fminbnd(@cos, 3, 4) * 1e4) / 1e4;", "x", N(&[3.1416])),
+    ("[x, fv] = fminsearch(@(x) 100*(x(2) - x(1)^2)^2 + (1 - x(1))^2, [-1.2 1]); x = round(x * 1e3) / 1e3;", "x", S((1, 2), &[1.0, 1.0])),
+    ("[x, fv, e, o] = fminsearch(@(x) 100*(x(2) - x(1)^2)^2 + (1 - x(1))^2, [-1.2 1]); x = [o.iterations o.funcCount];", "x", N(&[85.0, 159.0])),
+    ("x = round(fminunc(@(x) 100*(x(2) - x(1)^2)^2 + (1 - x(1))^2, [-1.2; 1]) * 1e4) / 1e4;", "x", S((2, 1), &[1.0, 1.0])),
+    ("x = round(fsolve(@(x) [2*x(1) - x(2) - exp(-x(1)); -x(1) + 2*x(2) - exp(-x(2))], [-5; -5]) * 1e4) / 1e4;", "x", N(&[0.5671, 0.5671])),
+    ("x = round(linprog([-1 -1/3], [1 1; 1 1/4; 1 -1; -1/4 -1; -1 -1; -1 1], [2 1 2 1 -1 2]) * 1e4) / 1e4;", "x", S((2, 1), &[0.6667, 1.3333])),
+    ("[x, fv, flag] = linprog(-1, [], [], [], [], 0, []);", "flag", N(&[-3.0])),
+    ("[x, fv, flag] = linprog(1, -1, -1, [], [], [], 0);", "flag", N(&[-2.0])),
+    ("[x, fv] = quadprog([1 -1; -1 2], [-2; -6], [1 1; -1 2; 2 1], [2; 2; 3]); x = round(fv * 1e4) / 1e4;", "x", N(&[-8.2222])),
+    ("x = round(fmincon(@(x) 100*(x(2) - x(1)^2)^2 + (1 - x(1))^2, [-1 2], [1 2], 1) * 1e4) / 1e4;", "x", S((1, 2), &[0.5022, 0.2489])),
+    ("o = optimset('TolX', 1e-8); x = optimget(o, 'TolX');", "x", N(&[1e-8])),
+    ("x = optimget(optimset(), 'MaxIter', 50);", "x", N(&[50.0])),
     // ---- control flow and functions ----
     ("x = 0; for k = 1:4, x = x + k; end", "x", N(&[10.0])),
     ("x = 0; for c = [1 2; 3 4], x = x + c(1); end", "x", N(&[3.0])), // loops over columns

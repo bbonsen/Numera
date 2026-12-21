@@ -1,0 +1,95 @@
+# Optimization and root finding
+
+*Roots, minima, curve fits and constrained problems with Numera's solvers, which follow
+MATLAB's: `[x, fval, exitflag, output] = solver(f, x0, …)`.*
+
+## Roots of a function
+
+`fzero` finds a root near a start point, or inside a bracket where the function changes sign.
+This is the equation Wallis used to demonstrate Newton's method:
+
+```numera
+f = @(x) x.^3 - 2*x - 5;
+[x, fval, exitflag, output] = fzero(f, 2)
+fzero(@cos, [1 2]) - pi/2
+```
+
+## Minimum on an interval
+
+```numera
+[x, fval] = fminbnd(@(x) x.^3 - 2*x, 0, 2)
+sqrt(2/3)
+```
+
+## Rosenbrock's banana
+
+The classic test: a curved valley with its minimum at $(1, 1)$. `fminsearch` needs only
+function values; `fminunc` uses gradients (by finite differences, or your own).
+
+```numera
+rb = @(x) 100*(x(2) - x(1)^2)^2 + (1 - x(1))^2;
+[x1, f1, flag1, out1] = fminsearch(rb, [-1.2 1]);
+[x2, f2, flag2, out2] = fminunc(rb, [-1.2; 1]);
+printf("fminsearch: x = [%.5f %.5f] after %d evaluations\n", x1, out1.funcCount)
+printf("fminunc:    x = [%.5f %.5f] after %d evaluations\n", x2, out2.funcCount)
+```
+
+Options come from `optimset` or `optimoptions`; tighter tolerances give more digits
+(and `"Display", "iter"` would print every step):
+
+```numera
+x = fminsearch(rb, [-1.2 1], optimset("TolX", 1e-8, "TolFun", 1e-8, "MaxFunEvals", 1000))
+```
+
+## A system of equations
+
+```numera
+F = @(x) [2*x(1) - x(2) - exp(-x(1)); -x(1) + 2*x(2) - exp(-x(2))];
+[x, fval, exitflag] = fsolve(F, [-5; -5])
+```
+
+## Fitting a model to data
+
+`lsqcurvefit` adjusts the parameters of a model so that it matches measured data in the
+least-squares sense. Here: a decay $y = a e^{-k t} + c$ with a little noise.
+
+```numera
+rng(1);
+t = 0:0.25:6;
+y = 3*exp(-0.7*t) + 0.5 + 0.03*randn(size(t));
+model = @(p, t) p(1)*exp(-p(2)*t) + p(3);
+[p, resnorm] = lsqcurvefit(model, [1 1 0], t, y)
+tt = linspace(0, 6, 200);
+plot(t, y, "o", tt, model(p, tt), "-", "title", "Exponential decay fit", "legend", ["data" "fit"])
+```
+
+## Linear and quadratic programs
+
+A workshop makes two products with profits 3 and 5 per unit, limited by three machines.
+Maximizing profit is minimizing its negative:
+
+```numera
+f = [-3 -5];
+A = [1 0; 0 2; 3 2]; b = [4 12 18];
+[x, fval, exitflag, output, lambda] = linprog(f, A, b, [], [], [0 0], []);
+x, profit = -fval
+shadow_prices = lambda.ineqlin
+```
+
+A quadratic objective with linear constraints:
+
+```numera
+H = [1 -1; -1 2]; f = [-2; -6];
+A = [1 1; -1 2; 2 1]; b = [2; 2; 3];
+[x, fval] = quadprog(H, f, A, b)
+```
+
+## Nonlinear constraints
+
+The banana again, now restricted to the unit disk $x_1^2 + x_2^2 \le 1$:
+
+```numera
+disk = @(x) deal(x(1)^2 + x(2)^2 - 1, []);
+[x, fval, exitflag, output] = fmincon(rb, [0 0], [], [], [], [], [], [], disk)
+norm(x)
+```
