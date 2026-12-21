@@ -11,6 +11,12 @@ use crate::error::{Error, Result};
 /// `Some(None)` is a listed function without a limit, `None` an unlisted one.
 fn max_args(name: &str) -> Option<Option<usize>> {
     Some(Some(match name {
+        // fitting, interpolation and integration (numeric/)
+        "unmkpp" => 1,
+        "deconv" | "polyder" | "polyint" | "ppval" => 2,
+        "polyfit" | "residue" | "spline" | "pchip" | "makima" | "mkpp" | "trapz" | "cumtrapz" => 3,
+        "polyval" => 4,
+        "interp1" | "interp2" | "griddedInterpolant" | "integral" | "quadgk" | "integral2" | "integral3" => return Some(None),
         "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "toc" | "lasterr" | "path" | "gcf" | "inputParser" => 0,
         // containers.Map, inputParser and type checks (language)
         "keys" | "isnumeric" | "islogical" | "isfloat" | "isinteger" | "isscalar" | "isvector" | "isrow" | "iscolumn" | "ismatrix" | "isobject" |
@@ -33,7 +39,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "findop" | "trim" => 2,
         "linearize" => 5,
         "round" | "size" | "diag" | "find" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
-        "trapz" | "dot" | "cross" | "norm" | "rank" | "roots" | "polyval" | "conv" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
+        "dot" | "cross" | "norm" | "rank" | "roots" | "conv" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
         "histcounts" | "meshgrid" | "sym" | "collect" | "solve" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
         "kroneckerDelta" | "vpa" | "rewrite" | "gradient" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" => 2,

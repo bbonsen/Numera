@@ -24,6 +24,7 @@ pub mod lexer;
 pub mod matrix;
 pub mod handles;
 pub mod notebook;
+pub mod numeric;
 pub mod options;
 pub mod parser;
 pub mod plot;
