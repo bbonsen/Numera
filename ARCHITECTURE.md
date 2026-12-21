@@ -300,7 +300,7 @@ Phase 1 is polynomials, rational functions and differentiation — enough for co
   `iztrans`, `partfrac`, `dsolve` (`[x, y] = dsolve(...)` for systems), `heaviside`,
   `dirac`, `kroneckerDelta` (numeric and symbolic).
 
-### 5.3 Done (phase 4, parts 3 and 4)
+### 5.3 Done (phase 4, parts 3 to 5)
 
 - **ODEs.** Cauchy–Euler equations of any order (indicial polynomial, `t^r log(t)^j`,
   `t^a cos/sin(b log t)`); second-order linear equations with variable coefficients by
@@ -321,26 +321,50 @@ Phase 1 is polynomials, rational functions and differentiation — enough for co
   the series expansion; series coefficients may contain `1/log t`, so Gruntz's
   `e^x(e^(1/x − e^(−x)) − e^(1/x)) → −1` works, as do `e^(x + e^(−x)) − e^x → 1` and
   `e^(e^x)/x^100 → ∞`.
-- **Multivariate factorization.** After content and square-free parts, Kronecker
-  substitution `x_i → z^(w_i)` maps a polynomial to one variable, which is factored over ℚ;
-  subsets of its factors are mapped back and kept when they divide exactly
-  (`x³ − y³ = (x − y)(x² + xy + y²)`, `x²y + xy² + x + y = (xy + 1)(x + y)`). Limited to small
-  degrees (weights ≤ 40, ≤ 16 univariate factors); factors read with a positive leading term.
-- **Nonlinear systems.** `solve([eqs], [vars])` tries linear elimination, substitution of an
-  isolated unknown, elimination by resultants (Sylvester determinants) down to one
-  variable, then back substitution; every solution is checked. One output gives a struct
-  (`S.x`), several outputs one column per unknown.
+- **Multivariate factorization (`hensel.rs`).** After content and square-free parts
+  (square-freeness first checked on a univariate image, which skips the costly multivariate
+  gcd), Wang-style Hensel lifting over ℚ: choose a main variable and an evaluation point
+  that keeps its degree and a square-free image, factor the image, and lift a split of the
+  image factors into two groups in all other variables at once (one total degree per step,
+  Bézout coefficients of the two image factors). The leading coefficient `L` in the main
+  variable is imposed on both factors (`L·q` is lifted), so the primitive parts are the
+  true factors; splits that are not true factorizations fail the exact final check
+  (`x³ + y³ + z³ − 3xyz = (x + y + z)(x² + y² + z² − xy − yz − zx)`, three factors of three
+  variables in ~20 ms). Kronecker substitution remains the fallback when lifting cannot
+  decide. Factors read with integer coefficients and a positive leading term.
+- **Univariate robustness.** gcds through a primitive remainder sequence, with a modular
+  coprimality test first (a gcd of 1 modulo a prime proves a gcd of 1 over ℚ); rational
+  roots by exact trial division. Both used to overflow `i128` into floats for leading
+  coefficients around 10⁵ and degree 8.
+- **Gröbner bases (`gbasis.rs`).** Buchberger with the coprime and chain criteria and the
+  normal selection strategy, fraction-free reduction with primitive integer polynomials,
+  reduced bases; orders `'degreeInverseLexicographic'` (grevlex, the default) and
+  `'lexicographic'`. A lex basis of a zero-dimensional ideal is computed by FGLM from the
+  grevlex basis (direct lex overflows on Katsura-3). `gbasis(P, vars, 'MonomialOrder', …)`.
+- **Nonlinear systems.** `solve([eqs], [vars])`: linear systems directly; polynomial
+  systems with exact coefficients through their lexicographic Gröbner basis (triangular,
+  so solved from the last unknown up; basis `1` means no solution, a basis that is not
+  zero-dimensional means infinitely many and is reported as such); otherwise, or when the
+  basis grows too large, substitution of an isolated unknown and elimination by resultants
+  (Sylvester determinants). Every solution is checked. One output gives a struct (`S.x`),
+  several outputs one column per unknown. Katsura-3 (4 unknowns, 8 solutions) takes ~0.1 s.
+- **Boundary-value ODEs.** Conditions at two or more points (`y(0) == a, y(1) == b`, also on
+  derivatives) fix the constants through the same linear system as initial conditions; at
+  an eigenvalue of the problem the error says whether there is no solution or a family
+  (`C2·sin(t)` for `y'' + y = 0`, `y(0) = y(π) = 0`).
+- **Readable reduction of order.** Second solutions with logarithms are written as
+  `Σ p_k·(log u_k ± …) + r` with integer polynomials (Legendre `n = 2`:
+  `(3t² − 1)(log(t − 1) − log(t + 1)) + 6t`).
 - **Functions of several variables.** `syms f(x, y)` makes an unknown function
   (`Pfun(name, args, orders)`): `diff` applies the chain rule over each argument and partial
   derivatives print as MATLAB does (`diff(f(x, y), x, y)`), in LaTeX as `∂²/∂x∂y`. Vector
   calculus: `gradient`, `divergence`, `curl`, `laplacian` (variables default to the
   function's own).
 
-**Next:** PDEs (`pdsolve` is not planned in MATLAB either, but separable PDEs would be
-useful), `dsolve` with boundary conditions at two points, `ilaplace` of non-rational
-functions (`atan(1/s)`, `log`), full Risch for exp/log towers, multivariate factorization by
-Hensel lifting (Kronecker substitution grows exponentially with degree), Gröbner bases for
-systems that resultants make too large, and complex values in symbolic expressions.
+**Next:** arbitrary-size integers for exact coefficients (`i128` rationals overflow on
+large Gröbner bases and lifts; the code then gives up or falls back), separable PDEs,
+`ilaplace` of non-rational functions (`atan(1/s)`, `log`), full Risch for exp/log towers,
+and parametric solutions of positive-dimensional systems (MATLAB's `ReturnConditions`).
 
 ---
 
@@ -1004,7 +1028,7 @@ chat answers that edit the diagram, the window layout
 | **2 — Desktop app** | ✅ Tauri shell: notebook editor, console, variable browser, HTML export, browser mode. ✅ File browser. ✅ Icon toolbar, Help window (guides and function reference), Settings dialog (theme, sizes, start folder). ✅ Export to PDF and ODT. ✅ CI (tests and clippy) and release builds of installers and CLI archives for macOS (Apple Silicon, Intel), Windows and Linux on GitHub Actions. Next: CodeMirror editor, interrupting long runs, code signing and notarization. |
 | **2b — User interface** | ✅ Editor tabs for several notebooks and scripts. ✅ Notebook and block diagram side by side in one window; diagram windows placed beside the main window. ✅ An icon bar on plots, inline and in plot windows (save, export data, zoom, reset, edit title, labels, line styles and grid, copy). ✅ An AI chat panel for cloud or local models (OpenAI-compatible such as Ollama and LM Studio, or Anthropic; the key kept on the computer). ✅ Command palette, shortcuts, a resizable and hideable sidebar, labelled icons in the toolbars, the block editor and the cell tools. ✅ Round Sum, Gain and Product blocks, a folding properties panel (§10.4). Next: dark plot colours from the renderer, keyboard cell navigation, chat that edits diagrams, tabs for several block diagrams. |
 | **3 — Plots & data** | ✅ 20+ SVG plot types (histogram, area, errorbar, stem, pie, boxplot, contour/contourf, imagesc/heatmap with viridis colorbar, surf/mesh, quiver, polarplot), `subplot`, `hold on`, limits, `axis equal`, legend location, line specs, figure size (§6). ✅ Tables with CSV IO, column access, masks, `summary`, `sortrows`, `groupsummary`, joins, plotting from columns (§7). ✅ Parquet and Arrow IPC in `numera-data` (arrow-rs, not Polars: §7), string arrays, PNG/PDF/SVG files (`saveas`, `print`, `exportgraphics`), interactive plots in the app (hover readout, zoom, pan, reset; Bode and other control plots included) (§6). ✅ Dates and durations (`datetime`, `duration`, arithmetic, table columns from CSV/Parquet/Excel, date axes), Excel `.xlsx` and MAT v5 files, `save`/`load` (§7), min-max decimation so 10⁶-point plots stay quick, dragging to rotate 3-D plots, notebook PDF/ODT figures in the PNG fonts (§6). ✅ `violin` and eleven colormaps (`colormap`, `"colormap"` option, `_r`) (§6); time zones for datetimes (IANA zones from the system's TZif files, offsets, `t.TimeZone`, `tzoffset`), HDF5 and MAT v7.3 read and write by hand (`load`, `save -v7.3`, `.h5`) (§7). Next: lazy/out-of-core queries, custom colormaps. **Images:** `imread` of PNG, JPEG and TIFF into matrices (gray H×W, color H×W×3, 8/16-bit and float, with N-D arrays or per-channel matrices until then), `imwrite` back to PNG, JPEG (quality) and TIFF (16-bit, float); `imshow`/`image` with colormaps and true color; basic processing (`imresize`, `rgb2gray`, `imfilter`/`conv2`, `imrotate`, histogram). **Maps:** geographic plots (`geoplot`, `geoscatter`, `geodensity`) on map projections (equirectangular, Mercator), coastline/border outlines, offline tile backgrounds, raster maps with lat/lon axes, GeoTIFF and GeoJSON import. |
-| **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). ✅ Part 2: `limit` (series, one-sided, at ±∞), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of `tf`), `dsolve` (constant-coefficient linear of any order, first-order linear, separable, linear systems; initial conditions), assumptions used by `simplify`/`solve`, symbolic functions `syms y(t)` (§5.2). ✅ Parts 3–4: Cauchy–Euler, reduction of order, reducible and nonlinear first-order ODEs; integration heuristics, `erf`; `vpa` in arbitrary precision; `simplify` options, `rewrite`, `combine`; nested-exponential limits; multivariate `factor`; nonlinear systems in `solve` (struct output); `syms f(x, y)` with partial derivatives, `gradient`/`divergence`/`curl`/`laplacian` (§5.3). Next: boundary-value ODEs, Hensel lifting, Gröbner bases (§5.3) |
+| **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). ✅ Part 2: `limit` (series, one-sided, at ±∞), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of `tf`), `dsolve` (constant-coefficient linear of any order, first-order linear, separable, linear systems; initial conditions), assumptions used by `simplify`/`solve`, symbolic functions `syms y(t)` (§5.2). ✅ Parts 3–4: Cauchy–Euler, reduction of order, reducible and nonlinear first-order ODEs; integration heuristics, `erf`; `vpa` in arbitrary precision; `simplify` options, `rewrite`, `combine`; nested-exponential limits; multivariate `factor`; nonlinear systems in `solve` (struct output); `syms f(x, y)` with partial derivatives, `gradient`/`divergence`/`curl`/`laplacian` (§5.3). ✅ Part 5: boundary-value ODEs, Hensel lifting in `factor`, Gröbner bases (`gbasis`, FGLM) used by `solve` (§5.3). Next: big integers for exact coefficients, parametric solutions (§5.3) |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`, `pid`/`pidstd`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal` (Krylov/Kalman-decomposition reduction for state space), `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`nichols`/`sigma`/`pzmap`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. MIMO transfer-function matrices (`[G11 G12; G21 G22]`, `G(i,j)`, conversion to and from `ss`), transmission zeros (`tzero`, Rosenbrock pencil via QZ). Time delays (`exp(-T*s)`, `InputDelay`/`OutputDelay`/`IODelay`), exact in `step`/`impulse`/`lsim`/`bode`/`margin` (fractional-step ZOH), `pade`; delays inside loops are exact too (`control/delay.rs`: an LFT of a delay-free core and pure delays, closed-form frequency response, delay-differential simulation with first-order hold; discrete delays become z⁻ᵏ states). Kalman filter (`kalman`, `lqe`, with cross-covariance, continuous and discrete). `pidtune` (P…PIDF, continuous and discrete plants, loop shaping toward a crossover and phase margin). `allmargin` (every crossing, delay margins), `loopsens`. Identification: `arx` (least squares), `tfest` (output-error Levenberg–Marquardt from an ARX start). Reduction: `hsvd`, `balred` (square-root balanced truncation, DC matching). Control plots work with the app's interactive zoom/hover. Log axes and stacked panels in the SVG renderer. `allmargin`/`loopsens` also return MATLAB-style structs. **Robust control** ✅: `norm(G, 2)`/`norm(G, Inf)`, `hinfnorm` (Hamiltonian two-step), `hankelsv`, `lft`; `hinfsyn` (Glover–Doyle central controller with γ-iteration, D12/D21 regularization), `h2syn`, `mixsyn`, `ncfsyn`. Uncertain systems (`control/uncertain.rs`): `ureal`, `ultidyn`, `uss` as an LFT of a state-space core and normalized blocks, closed under `* + - /`, `feedback`, `[ ]`, indexing, `tf(num, den)`/`uss(A, B, C, D)` with uncertain entries (improper intermediates such as `s + k` kept as rational forms), `usample`, `usubs`, `.NominalValue`, `c2d`; other functions use the nominal model. μ analysis (`control/mu.rs`): `mussv`, `robstab`, `robgain`, `wcgain` with D- and mixed real/complex G-scaling upper bounds on a frequency grid and lower bounds from perturbations that are closed into the model and verified (dynamic blocks realized as all-pass interpolants); `step`/`bode` of an uncertain system show the nominal model, random samples and the worst case. **Riccati** ✅: `care`/`dare`, generalized/indefinite `icare`/`idare`, Riccati differential equations for finite-horizon LQR (`lqrfinite`, Hamiltonian exponential with restarts; discrete `dlqrfinite`). **Noise** ✅: seeded `rng` (shared with `usample`), `wgn`, `awgn`, `colorednoise` (pink/brown/blue/violet), `mvnrnd`, process and measurement noise in `lsim`. Next: MIMO data in `tfest`/`arx` (and an `iddata`-like value), balanced reduction of unstable systems, `c2d` of systems with internal delays, repeated `ultidyn` blocks in μ (now treated as independent, which is conservative), μ-synthesis (D–K iteration), `wcdiskmargin`, frequency-response data models. |
 | **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, 1-D/2-D lookup tables, dead zone, rate limiter, pulse, backlash, quantizer, MinMax, relational and logic operators, vector signals (mux/demux, MIMO state space), live scopes, parameters as workspace expressions (with model `init` code), From Workspace / From File, script blocks in Numera code, orthogonal wire routing, **state-machine charts** (flat states, entry/during/exit, transitions with events, guards, actions, `after`/`every`, a chart editor), codegen for all of them (a scalar subset of Numera translated to C). **Linearizing a diagram** (§8.2a): operating points from the initial state, a simulation snapshot or a steady-state search (`findop`/`trim` with free inputs, output targets and fixed states), `linearize(model, io, op)` between linearization points (input, output, loop transfer, loop openings) giving an `ss` for `bode`, `margin`, `lqr` and `pidtune`; exact derivatives per block, finite differences for script blocks and blocks without a rule, a new transport-delay block kept exact (internal delays), multirate models converted to one sample time; in the block editor linearization points are badges on wires and **Linearize** shows Bode, margins and poles. Next for charts: hierarchy and parallel states, history junctions, events broadcast between charts, exact zero-crossing triggering, animation during simulation (§5). Next for linearization: linearizing across chart transitions (as a set of models), frequency-response estimation by simulation, parameter sweeps. |

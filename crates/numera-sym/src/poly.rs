@@ -86,13 +86,32 @@ impl UPoly {
         self.scale(self.lc().recip())
     }
     pub fn gcd(&self, o: &UPoly) -> UPoly {
-        let (mut a, mut b) = (self.clone(), o.clone());
+        self.gcd_primitive(o).monic()
+    }
+    /// The gcd as a primitive integer polynomial: a remainder sequence with the content
+    /// removed at every step, which keeps exact coefficients from growing (plain Euclid
+    /// over ℚ overflows quickly).
+    pub fn gcd_primitive(&self, o: &UPoly) -> UPoly {
+        if !self.is_exact() || !o.is_exact() {
+            let (mut a, mut b) = (self.clone(), o.clone());
+            while !b.is_zero() {
+                let r = a.divrem(&b).1;
+                a = b;
+                b = r;
+            }
+            return a;
+        }
+        if coprime_mod_p(self, o) {
+            return UPoly::constant(Num::ONE);
+        }
+        let prim = |p: &UPoly| if p.is_zero() { p.clone() } else { p.primitive().1 };
+        let (mut a, mut b) = (prim(self), prim(o));
         while !b.is_zero() {
-            let r = a.divrem(&b).1;
+            let r = prim(&a.divrem(&b).1);
             a = b;
             b = r;
         }
-        a.monic()
+        a
     }
     pub fn deriv(&self) -> UPoly {
         UPoly::new(self.0.iter().enumerate().skip(1).map(|(i, c)| c.mul(Num::int(i as i128))).collect())
@@ -128,19 +147,19 @@ impl UPoly {
 
     /// Square-free decomposition (Yun): monic factors with their multiplicities.
     pub fn squarefree(&self) -> Vec<(UPoly, usize)> {
-        let a = self.monic();
+        let a = if self.is_exact() { self.primitive().1 } else { self.monic() };
         if a.deg() == 0 {
             return vec![];
         }
         let b = a.deriv();
-        let c = a.gcd(&b);
+        let c = a.gcd_primitive(&b);
         let mut w = a.divrem(&c).0;
         let mut y = b.divrem(&c).0;
         let mut z = y.sub(&w.deriv());
         let mut out = Vec::new();
         let mut i = 1;
         while w.deg() > 0 && i < 1000 {
-            let g = w.gcd(&z);
+            let g = w.gcd_primitive(&z);
             if g.deg() > 0 {
                 out.push((g.clone(), i));
             }
@@ -219,6 +238,56 @@ impl UPoly {
     }
 }
 
+/// Whether `a` and `b` are certainly coprime over ℚ: their images modulo a prime that
+/// keeps both degrees have gcd 1 (a common factor over ℚ would survive the reduction).
+fn coprime_mod_p(a: &UPoly, b: &UPoly) -> bool {
+    fn md(x: i128, p: i128) -> i128 {
+        x.rem_euclid(p)
+    }
+    fn inv(x: i128, p: i128) -> i128 {
+        // Fermat: x^(p−2)
+        let (mut r, mut b, mut e) = (1i128, md(x, p), p - 2);
+        while e > 0 {
+            if e & 1 == 1 {
+                r = r * b % p;
+            }
+            b = b * b % p;
+            e >>= 1;
+        }
+        r
+    }
+    let image = |u: &UPoly, p: i128| -> Option<Vec<i128>> {
+        let v: Option<Vec<i128>> = u.0.iter().map(|c| (md(c.denom(), p) != 0).then(|| md(c.numer(), p) * inv(c.denom(), p) % p)).collect();
+        let v = v?;
+        (v.last().is_some_and(|&l| l != 0)).then_some(v)
+    };
+    if a.deg() == 0 || b.deg() == 0 {
+        return !a.is_zero() && !b.is_zero();
+    }
+    for p in [1_000_003i128, 998_244_353, 2_147_483_647] {
+        let (Some(mut x), Some(mut y)) = (image(a, p), image(b, p)) else { continue };
+        // Euclid over Z_p
+        while !y.is_empty() {
+            while x.len() >= y.len() {
+                let k = x[x.len() - 1] * inv(y[y.len() - 1], p) % p;
+                let off = x.len() - y.len();
+                for (j, c) in y.iter().enumerate() {
+                    x[off + j] = md(x[off + j] - k * c, p);
+                }
+                while x.last() == Some(&0) {
+                    x.pop();
+                }
+                if x.is_empty() {
+                    break;
+                }
+            }
+            std::mem::swap(&mut x, &mut y);
+        }
+        return x.len() == 1;
+    }
+    false
+}
+
 fn divisors(n: i128) -> Vec<i128> {
     let n = n.abs();
     let mut out = Vec::new();
@@ -266,11 +335,12 @@ pub fn factor_squarefree(p: &UPoly) -> Vec<UPoly> {
                 if num.abs() > 1e15 {
                     continue;
                 }
-                let cand = Num::rat(num as i128, s);
-                if q.eval(cand).is_zero() {
-                    let lin = UPoly::linear(Num::int(s), Num::int(-(num as i128))).primitive().1;
-                    out.push(lin.clone());
-                    q = q.divrem(&lin).0.primitive().1;
+                // exact trial division (evaluating at num/s can overflow into floats)
+                let lin = UPoly::linear(Num::int(s), Num::int(-(num as i128))).primitive().1;
+                let (quo, rem) = q.divrem(&lin);
+                if rem.is_zero() && quo.is_exact() {
+                    out.push(lin);
+                    q = quo.primitive().1;
                     changed = true;
                     break;
                 }
@@ -325,7 +395,7 @@ fn split_by_root_subsets(q: &UPoly) -> Vec<UPoly> {
                     if coeffs.iter().all(|c| c.abs() < 1e15 && (c - c.round()).abs() < 1e-6 * (1.0 + c.abs())) {
                         let cand = UPoly::new(coeffs.iter().map(|c| Num::int(c.round() as i128)).collect());
                         let (quo, rem) = q.divrem(&cand);
-                        if rem.is_zero() && cand.deg() > 0 {
+                        if rem.is_zero() && quo.is_exact() && cand.deg() > 0 {
                             let mut out = split_by_root_subsets(&cand.primitive().1);
                             out.extend(split_by_root_subsets(&quo.primitive().1));
                             return out;
@@ -429,7 +499,10 @@ fn factor_poly(p: &Expr) -> Expr {
         let (b, k) = part.base_exp();
         let many = vars.iter().filter(|v| !b.free_of(v)).count() >= 2;
         if many && matches!(b.node(), Node::Add(_)) && k.as_num().is_some() {
-            for f in kronecker_split(&b, &vars) {
+            // Hensel lifting; Kronecker substitution when it cannot decide
+            let fs = crate::hensel::factors(&b, &vars).map(normalise_signs).unwrap_or_else(|| kronecker_split(&b, &vars));
+            for f in fs {
+                let f = if vars.iter().filter(|v| !f.free_of(v)).count() < 2 && f.as_num().is_none() { factor_poly(&f) } else { f };
                 out.push(Expr::pow(f, k.clone()));
             }
         } else {
@@ -532,7 +605,41 @@ fn kronecker_split(p: &Expr, vars: &[Expr]) -> Vec<Expr> {
     }
     // the last factor carries the constant; every factor reads with a positive leading term
     out.push(rest);
-    let mut negative = false;
+    normalise_signs(out)
+}
+
+/// Integer coefficients and a positive leading term for every factor; the constants
+/// collected in front.
+fn normalise_signs(fs: Vec<Expr>) -> Vec<Expr> {
+    let mut out = Vec::new();
+    let mut k = Num::ONE;
+    for f in fs {
+        if let Some(n) = f.as_num() {
+            k = k.mul(n);
+            continue;
+        }
+        // clear denominators and the numeric content
+        let ts = expand(&f).terms();
+        let mut den = 1i128;
+        let mut num = 0i128;
+        for t in &ts {
+            let c = t.split_coeff().0;
+            if !c.is_exact() {
+                den = 1;
+                num = 1;
+                break;
+            }
+            den = den / crate::num::gcd(den, c.denom()) * c.denom();
+            num = crate::num::gcd(num, c.numer());
+        }
+        let scale = Num::rat(den, num.max(1));
+        k = k.div(scale);
+        out.push(expand(&(Expr::num(scale) * f)));
+    }
+    let mut negative = k.is_negative();
+    if negative {
+        k = k.neg();
+    }
     for f in out.iter_mut() {
         if leading_negative(f) {
             *f = expand(&f.neg());
@@ -540,7 +647,10 @@ fn kronecker_split(p: &Expr, vars: &[Expr]) -> Vec<Expr> {
         }
     }
     if negative {
-        out.insert(0, Expr::int(-1));
+        k = k.neg();
+    }
+    if !k.is_one() {
+        out.insert(0, Expr::num(k));
     }
     out
 }
@@ -595,6 +705,12 @@ fn squarefree_mpoly(p: &P, l: usize, vars: &[Expr], out: &mut Vec<Expr>) {
         out.push(mpoly::to_expr(p, vars));
         return;
     }
+    // square-free when an image in v_l alone keeps its degree and is square-free (a repeated
+    // factor of positive degree in v_l would survive the evaluation); skips the costly gcd
+    if image_squarefree(p, l, vars) {
+        out.push(split_monomial_factors(p, vars));
+        return;
+    }
     // a lone variable power v^k
     let a = p.clone();
     let b = a.deriv(l);
@@ -625,6 +741,21 @@ fn squarefree_mpoly(p: &P, l: usize, vars: &[Expr], out: &mut Vec<Expr>) {
             out.push(mpoly::to_expr(&rest, vars));
         }
     }
+}
+
+fn image_squarefree(p: &P, l: usize, vars: &[Expr]) -> bool {
+    let e = mpoly::to_expr(p, vars);
+    let d = p.deg_at(l);
+    for pt in [[3i128, -2, 5, 7, -4, 2, 11, -3], [-5, 4, 2, -7, 3, 6, -2, 9]] {
+        let pairs: Vec<(Expr, Expr)> = vars.iter().enumerate().filter(|(i, _)| *i != l).map(|(i, v)| (v.clone(), Expr::int(pt[i % pt.len()]))).collect();
+        let img = expand(&crate::algebra::subs_many(&e, &pairs));
+        if let Some(u) = UPoly::from_expr(&img, &vars[l]) {
+            if u.is_exact() && u.deg() == d && u.gcd(&u.deriv()).deg() == 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn pow_p(p: &P, k: usize) -> P {

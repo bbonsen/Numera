@@ -397,3 +397,26 @@ fn phase_four_finish() {
     assert_eq!(column(&mut it, "curl([-y; x; 0], [x y a])"), ["0", "0", "2"]);
     assert_eq!(ans(&mut it, "laplacian(x^2 + y^2, [x y])"), "4");
 }
+
+#[test]
+fn boundary_values_groebner_hensel() {
+    let mut it = with_syms();
+    // boundary-value problems
+    shown(&mut it, "syms z(t)");
+    assert_eq!(ans(&mut it, "dsolve(diff(z, t, 2) + z == 0, z(0) == 0, z(pi/2) == 1)"), "sin(t)");
+    let e = it.eval("dsolve(diff(z, t, 2) + z == 0, z(0) == 0, z(pi) == 1)").unwrap_err().to_string();
+    assert!(e.contains("no solution"), "{e}");
+    let e = it.eval("dsolve(diff(z, t, 2) + z == 0, z(0) == 0, z(pi) == 0)").unwrap_err().to_string();
+    assert!(e.contains("unique"), "{e}");
+    // Hensel lifting
+    shown(&mut it, "syms c");
+    assert_eq!(ans(&mut it, "factor(x^3 + y^3 + c^3 - 3*x*y*c)"), "(c + x + y)*(x^2 - c*x - x*y + c^2 - c*y + y^2)");
+    // Gröbner bases
+    assert_eq!(shown(&mut it, "gbasis([x^2 + y^2 - 25, x - y - 1], [x y], 'MonomialOrder', 'lexicographic')").split_whitespace().collect::<String>(), "ans=[x-y-1,y^2+y-12]");
+    // a system solved through its lexicographic basis: 8 solutions
+    shown(&mut it, "syms a b d");
+    shown(&mut it, "S = solve([a + 2*b + 2*c + 2*d == 1, a^2 + 2*b^2 + 2*c^2 + 2*d^2 == a, 2*a*b + 2*b*c + 2*c*d == b, b^2 + 2*a*c + 2*b*d == c], [a b c d]);");
+    assert_eq!(ans(&mut it, "numel(S.a)"), "8");
+    let e = it.eval("solve([x^2 - y*c == 1, y^2 - x*c == 1, c^2 - x*y == 1], [x y c])").unwrap_err().to_string();
+    assert!(e.contains("infinitely many"), "{e}");
+}

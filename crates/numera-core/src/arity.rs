@@ -40,7 +40,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "linspace" | "max" | "min" | "std" | "var" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "innerjoin" | "join" | "matches" | "dateshift" |
         "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "c2d" | "balred" | "loopsens" | "place" |
         "acker" | "sort" | "hinfsyn" | "h2syn" | "ncfsyn" | "colorednoise" | "mvnrnd" => 3,
-        "combine" | "ode45" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" |
+        "combine" | "gbasis" | "ode45" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" |
         "kalman" | "arx" | "mixsyn" => 4,
         "pid" | "pidstd" | "tfest" | "simplify" | "uss" => 5,
         "lqe" | "idare" | "ultidyn" | "dlqrfinite" => 6,

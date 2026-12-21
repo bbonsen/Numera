@@ -207,3 +207,20 @@ Limits with exponentials inside exponentials:
 ```numera
 limit(exp(u + exp(-u)) - exp(u), u, Inf)
 ```
+
+## Boundary values and Gröbner bases
+
+Conditions at two points make a boundary-value problem:
+
+```numera
+syms y(t)
+dsolve(diff(y, t, 2) + y == 0, y(0) == 0, y(pi/2) == 2)
+```
+
+A lexicographic Gröbner basis is a triangular form of a polynomial system (`solve` uses it):
+
+```numera
+syms u v
+gbasis([u^2 + v^2 - 25, u*v - 12], [u v], 'MonomialOrder', 'lexicographic')
+factor(u^3 + v^3 + 1 - 3*u*v)
+```

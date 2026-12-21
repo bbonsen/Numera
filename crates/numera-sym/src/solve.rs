@@ -338,7 +338,15 @@ pub fn solve_system(eqs: &[Expr], vars: &[Expr]) -> Result<Vec<Vec<Expr>>, Strin
     if let Ok(s) = solve_linear_system(eqs, vars) {
         return Ok(vec![s]);
     }
-    let found = system_rec(&fs, vars, 0)?;
+    let found = match groebner_triangular(&fs, vars) {
+        Some(Ok((gb, _))) if gb.len() == 1 && gb[0].is_one() => return Ok(vec![]),
+        Some(Ok((_, false))) => {
+            return Err("the system has infinitely many solutions (they form a curve or a surface); add independent equations or solve for fewer unknowns".into())
+        }
+        // a lexicographic basis is triangular: solved from the last unknown up
+        Some(Ok((gb, true))) => system_rec(&gb, vars, 0).or_else(|_| system_rec(&fs, vars, 0))?,
+        _ => system_rec(&fs, vars, 0)?,
+    };
     let mut out: Vec<Vec<Expr>> = Vec::new();
     for a in found {
         let vals: Vec<Expr> = vars.iter().map(|v| a.iter().find(|(w, _)| w == v).map(|(_, x)| simplify(x)).unwrap_or_else(|| v.clone())).collect();
@@ -359,6 +367,16 @@ pub fn solve_system(eqs: &[Expr], vars: &[Expr]) -> Result<Vec<Vec<Expr>>, Strin
         key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
     });
     Ok(out)
+}
+
+/// The lexicographic Gröbner basis of a polynomial system with exact coefficients in two or
+/// more unknowns (`None` when it is not such a system).
+fn groebner_triangular(fs: &[Expr], vars: &[Expr]) -> Option<Result<(Vec<Expr>, bool), String>> {
+    let live: Vec<Expr> = vars.iter().filter(|v| fs.iter().any(|f| !f.free_of(v))).cloned().collect();
+    if fs.len() < 2 || live.len() < 2 || fs.iter().any(|f| f.symbols().iter().any(|s| !live.contains(s))) {
+        return None;
+    }
+    Some(crate::gbasis::lex_basis(fs, &live))
 }
 
 fn satisfied(e: &Expr) -> bool {

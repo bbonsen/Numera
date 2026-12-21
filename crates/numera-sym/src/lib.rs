@@ -28,6 +28,8 @@ pub mod bigfloat;
 pub mod calculus;
 pub mod eval;
 pub mod expr;
+pub mod gbasis;
+mod hensel;
 mod integrate;
 pub mod limit;
 pub mod matrix;

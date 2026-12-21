@@ -280,7 +280,7 @@ fn reduction_of_order(a: &[Expr], r: &Expr, t: &Expr, fresh: &mut dyn FnMut() ->
     // the smallest of a few equivalent forms
     let raw = &y1 * &iw;
     let forms = [simplify(&raw), simplify(&expand_poly(&raw)), crate::poly::factor(&cancel(&raw))];
-    let y2 = basis_form(forms.iter().min_by_key(|f| f.size()).unwrap());
+    let y2 = log_sum_basis(&raw, t).unwrap_or_else(|| basis_form(forms.iter().min_by_key(|f| f.size()).unwrap()));
     combine(vec![y1, y2], &a[2], r, t, fresh)
 }
 
@@ -303,6 +303,101 @@ fn polynomial_solution(lhs: &dyn Fn(&Expr) -> Expr, t: &Expr) -> Option<Expr> {
         }
     }
     None
+}
+
+/// A basis function `Σ p_k·(±log u_k ± …) + r` with polynomial `p_k` and `r` in integer
+/// coefficients (no overall constant: the constant of the solution absorbs it), logs with
+/// equal or opposite coefficients grouped: `(3t² − 1)·(log(t − 1) − log(t + 1)) + 6t`
+/// rather than one large rational expression.
+fn log_sum_basis(e: &Expr, t: &Expr) -> Option<Expr> {
+    use crate::num::Num;
+    use crate::poly::UPoly;
+    let mut logs: Vec<Expr> = Vec::new();
+    collect_logs(&expand(e), t, &mut logs);
+    if logs.is_empty() || logs.len() > 4 {
+        return None;
+    }
+    let syms: Vec<Expr> = (0..logs.len()).map(|k| Expr::sym(&format!("\u{1}L{k}"))).collect();
+    let pairs: Vec<(Expr, Expr)> = logs.iter().cloned().zip(syms.iter().cloned()).collect();
+    let g = expand(&subs_many(e, &pairs));
+    let zero: Vec<(Expr, Expr)> = syms.iter().map(|s| (s.clone(), Expr::zero())).collect();
+    let poly = |c: &Expr| -> Option<UPoly> {
+        let c = cancel(c);
+        UPoly::from_expr(&expand(&c), t).filter(|u| u.is_exact())
+    };
+    let mut cs = Vec::new();
+    for s in &syms {
+        let c = crate::algebra::coeffs(&g, s).filter(|c| c.len() <= 2)?;
+        cs.push(poly(&subs_many(c.get(1)?, &zero))?);
+    }
+    let rest = poly(&subs_many(&g, &zero))?;
+    // one scale for everything: integer coefficients without a common factor
+    let all: Vec<Num> = cs.iter().chain(std::iter::once(&rest)).flat_map(|u| u.0.clone()).filter(|c| !c.is_zero()).collect();
+    let mut den = 1i128;
+    let mut num = 0i128;
+    for c in &all {
+        den = den / crate::num::gcd(den, c.denom()) * c.denom();
+    }
+    for c in &all {
+        num = crate::num::gcd(num, c.mul(Num::int(den)).numer());
+    }
+    let k = Num::rat(den, num.max(1));
+    let mut used = vec![false; logs.len()];
+    let mut parts = Vec::new();
+    for i in 0..logs.len() {
+        if used[i] || cs[i].is_zero() {
+            continue;
+        }
+        used[i] = true;
+        let ci = cs[i].scale(k);
+        let (content, mut p) = ci.primitive();
+        let negative = content.is_negative();
+        let content = content.abs();
+        let mut inner = vec![logs[i].clone()];
+        for j in i + 1..logs.len() {
+            if used[j] {
+                continue;
+            }
+            if cs[j].add(&cs[i]).is_zero() {
+                used[j] = true;
+                inner.push(logs[j].neg());
+            } else if cs[j].sub(&cs[i]).is_zero() {
+                used[j] = true;
+                inner.push(logs[j].clone());
+            }
+        }
+        // a positive polynomial in front; the sign moves into the logs
+        if negative {
+            inner = inner.iter().map(|l| l.neg()).collect();
+        }
+        let mut f = Vec::new();
+        if !content.is_one() {
+            f.push(Expr::num(content));
+        }
+        if p.deg() > 0 || !p.lc().is_one() {
+            if p.lc().is_negative() {
+                p = p.scale(Num::MINUS_ONE);
+                inner = inner.iter().map(|l| l.neg()).collect();
+            }
+            f.push(p.to_expr(t));
+        }
+        f.push(Expr::add(inner));
+        parts.push(Expr::mul_raw(f));
+    }
+    parts.push(rest.scale(k).to_expr(t));
+    Some(Expr::add(parts))
+}
+
+fn collect_logs(e: &Expr, t: &Expr, out: &mut Vec<Expr>) {
+    if let Node::Fun(crate::expr::Func::Log, u) = e.node() {
+        if !u.free_of(t) && !out.contains(e) {
+            out.push(e.clone());
+        }
+        return;
+    }
+    for a in e.args() {
+        collect_logs(&a, t, out);
+    }
 }
 
 /// A basis function without numeric factors or an overall minus sign (the constant absorbs them).
@@ -731,8 +826,30 @@ fn apply_conditions(sols: &[(String, Expr)], consts: &[Expr], conds: &[Expr], t:
     }
     let used: Vec<Expr> = consts.iter().filter(|c| eqs.iter().any(|e| e.contains(c))).cloned().collect();
     let free: Vec<Expr> = used.iter().take(eqs.len()).cloned().collect();
-    let mut results = Vec::new();
+    // a boundary-value problem: conditions at two or more points
+    let mut points: Vec<Expr> = Vec::new();
+    for c in conds {
+        if let Node::Eq(l, r) = c.node() {
+            for side in [l, r] {
+                if let Node::Ufun(_, a, _) = side.node() {
+                    if !points.contains(a) {
+                        points.push(a.clone());
+                    }
+                }
+            }
+        }
+    }
+    let shown = conds.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ");
+    let kind = if points.len() > 1 { "boundary conditions" } else { "conditions" };
+    let mut results: Vec<Vec<Expr>> = Vec::new();
     match crate::solve::solve_linear_system(&eqs, &free) {
+        Err(e) if e.contains("inconsistent") && !free.is_empty() => {
+            return Err(if points.len() > 1 {
+                format!("no solution satisfies the boundary conditions {shown}: the boundary-value problem has no solution (the points may be at an eigenvalue of the equation)")
+            } else {
+                format!("no solution satisfies the conditions {shown}: they contradict each other")
+            });
+        }
         Ok(vals) => {
             let pairs: Vec<(Expr, Expr)> = free.iter().cloned().zip(vals).collect();
             results.push(sols.iter().map(|(_, y)| tidy(&subs_many(y, &pairs))).collect());
@@ -751,6 +868,16 @@ fn apply_conditions(sols: &[(String, Expr)], consts: &[Expr], conds: &[Expr], t:
             }
         }
         Err(e) => return Err(format!("cannot apply the conditions: {e}")),
+    }
+    // as many conditions as constants, yet a constant survives: infinitely many solutions
+    let present: Vec<&Expr> = consts.iter().filter(|c| sols.iter().any(|(_, y)| y.contains(c))).collect();
+    if conds.len() >= present.len() {
+        for r in &results {
+            if let Some(c) = present.iter().find(|c| r.iter().any(|y: &Expr| y.contains(c))) {
+                let fam = r.iter().map(|y| y.to_string()).collect::<Vec<_>>().join(", ");
+                return Err(format!("the {kind} {shown} do not determine a unique solution: {fam} solves the problem for every value of {c}"));
+            }
+        }
     }
     // drop candidates that violate a condition (e.g. the wrong branch of a square root)
     results.retain(|r: &Vec<Expr>| {
@@ -867,6 +994,25 @@ mod tests {
     }
 
     #[test]
+    fn boundary_values() {
+        let pi = Expr::constant(crate::expr::Const::Pi);
+        let at_e = |p: Expr, k: u32| Expr::ufun("y", p, k);
+        let osc = Expr::equation(y(2) + y(0), Expr::zero());
+        // y'' + y = 0, y(0) = 0, y(pi/2) = 1
+        let c = [Expr::equation(at(0, 0), Expr::zero()), Expr::equation(at_e(&pi / &Expr::int(2), 0), Expr::one())];
+        assert_eq!(one(osc.clone(), &c), "sin(t)");
+        // derivative condition at the far end
+        let eq = Expr::equation(y(2), Expr::int(6) * t());
+        let c = [Expr::equation(at(0, 0), Expr::one()), Expr::equation(at(1, 1), Expr::zero())];
+        assert_eq!(one(eq, &c), "t^3 - 3*t + 1");
+        // at an eigenvalue: no solution, or infinitely many
+        let c = [Expr::equation(at(0, 0), Expr::zero()), Expr::equation(at_e(pi.clone(), 0), Expr::one())];
+        assert!(dsolve(std::slice::from_ref(&osc), &c).unwrap_err().contains("no solution"));
+        let c = [Expr::equation(at(0, 0), Expr::zero()), Expr::equation(at_e(pi, 0), Expr::zero())];
+        assert!(dsolve(std::slice::from_ref(&osc), &c).unwrap_err().contains("unique"));
+    }
+
+    #[test]
     fn reducible_and_polynomial() {
         let tt = t();
         // y missing: t y'' + y' = 0 → C2 log t + C1
@@ -880,7 +1026,7 @@ mod tests {
         // Legendre, n = 2: polynomial first solution 3t^2 - 1
         let eq = Expr::equation((Expr::one() - tt.powi(2)) * y(2) - Expr::int(2) * tt.clone() * y(1) + Expr::int(6) * y(0), Expr::zero());
         let r = dsolve(std::slice::from_ref(&eq), &[]).unwrap();
-        assert!(r[0].values[0].to_string().contains("C1*(3*t^2 - 1)"));
+        assert_eq!(r[0].values[0].to_string(), "C2*((3*t^2 - 1)*(log(t - 1) - log(t + 1)) + 6*t) + C1*(3*t^2 - 1)");
         check(&eq, &r[0].values[0]);
     }
 

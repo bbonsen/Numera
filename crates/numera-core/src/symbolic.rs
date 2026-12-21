@@ -1107,6 +1107,37 @@ pub fn register(it: &mut Interpreter) {
         };
         one(sym_val(f.jacobian(&vars)))
     });
+    it.register(
+        "gbasis",
+        "gbasis(P, [x y], 'MonomialOrder', 'lexicographic') — reduced Gröbner basis of the polynomials P (default order 'degreeInverseLexicographic')",
+        |_, a, _| {
+            let p = sym_arg(&a, 0)?;
+            let mut order = cas::gbasis::Order::GRevLex;
+            let mut vars: Option<Vec<Expr>> = None;
+            let mut i = 1;
+            while i < a.len() {
+                if let Ok(name) = a[i].as_str() {
+                    if !name.eq_ignore_ascii_case("MonomialOrder") {
+                        return Err(Error::msg(format!("gbasis has no option '{name}'")).hint("the option is 'MonomialOrder', 'lexicographic' or 'degreeInverseLexicographic'"));
+                    }
+                    let v = a.get(i + 1).ok_or_else(|| Error::msg("'MonomialOrder' needs a value"))?.as_str()?;
+                    order = match v.to_ascii_lowercase().as_str() {
+                        "lexicographic" | "lex" => cas::gbasis::Order::Lex,
+                        "degreeinverselexicographic" | "grevlex" => cas::gbasis::Order::GRevLex,
+                        _ => return Err(Error::msg(format!("unknown monomial order '{v}'")).hint("use 'lexicographic' or 'degreeInverseLexicographic'")),
+                    };
+                    i += 2;
+                } else {
+                    vars = Some(vars_of(&a[i], i)?);
+                    i += 1;
+                }
+            }
+            let vars = vars.unwrap_or_else(|| symbols_of(&p));
+            let g = cas::gbasis::gbasis(&p.data, &vars, order).map_err(|m| err(format!("gbasis: {m}")).hint("gbasis takes polynomials with exact coefficients in the listed variables"))?;
+            let n = g.len();
+            one(sym_val(SymMatrix::new(1, n, g)))
+        },
+    );
     it.register("gradient", "gradient(f, [x y z]) — column of partial derivatives of a scalar f (variables default to f's own)", |_, a, _| {
         let f = sym_arg(&a, 0)?;
         let vars = field_vars(&f, &a)?;
@@ -1401,7 +1432,14 @@ fn dsolve_builtin(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
             }
         }
     }
-    let sols = cas::dsolve(&eqs, &conds).map_err(|m| err(format!("dsolve: {m}")).hint("declare the unknown with syms y(t) and write derivatives as diff(y, t)"))?;
+    let sols = cas::dsolve(&eqs, &conds).map_err(|m| {
+        let hint = if m.contains("conditions") {
+            "check the conditions: drop or change one, or leave them out to see the general solution"
+        } else {
+            "declare the unknown with syms y(t) and write derivatives as diff(y, t)"
+        };
+        err(format!("dsolve: {m}")).hint(hint)
+    })?;
     if sols.len() == 1 {
         let v = &sols[0].values;
         return one(sym_val(SymMatrix::new(v.len(), 1, v.clone())));
