@@ -62,11 +62,12 @@ math and code, plots, symbolic math, control design and a block-diagram simulato
   <li><b>Variables</b> (left): everything in the workspace; click a row to print it.</li>
   <li><b>Files</b> (left): the current folder. Relative paths in your code start here.</li>
 </ul>
+<figure class="help-shot"><img src="help/app-notebook.png" alt="The Numera window" loading="lazy"><figcaption>The window with a notebook open: variables on the left, a code cell with its plot in the middle, the console at the bottom.</figcaption></figure>
 <p>Plots open in their own windows; running a cell again updates its window. To show plots inline, in the
 notebook or console, change <b>Settings</b> &rsaquo; Show plots.</p>
 <p>The notebook and the console can each be hidden: use the <b>View</b> menu of the desktop app, or <b>Settings</b> &rsaquo; Window.</p>
 <h3>Try it</h3>
-<pre class="ex">x = linspace(0, 2*pi, 200);
+<pre class="ex" data-fig="start-plot">x = linspace(0, 2*pi, 200);
 plot(x, sin(x), "title", "A first plot")</pre>
 <pre class="ex">A = [4 1; 2 3];
 eig(A)</pre>
@@ -310,7 +311,7 @@ numera run script.nm</pre>`,
       id: "plots",
       title: "Plots",
       html: `
-<pre class="ex">x = linspace(0, 10, 300);
+<pre class="ex" data-fig="plots-waves">x = linspace(0, 10, 300);
 plot(x, sin(x), "b-", x, cos(x), "r--", "title", "Waves", "xlabel", "t [s]", "legend", "sin, cos")</pre>
 <p>Options are name/value pairs after the data: <code>"title"</code>, <code>"xlabel"</code>, <code>"ylabel"</code>,
 <code>"legend"</code>, <code>"grid"</code>, <code>"xlim"</code>, <code>"ylim"</code>, <code>"size"</code>, …
@@ -321,7 +322,7 @@ x only and y only), or hold Alt (x) or Shift (y) with Ctrl/⌘+scroll.
 Drag a <code>surf</code> or <code>mesh</code> plot to turn it. Plots of millions of points stay quick: only the points that
 change the picture are drawn, and zooming in brings the detail back.</p>
 <h3>Several plots</h3>
-<pre class="ex">x = 0:0.2:6;
+<pre class="ex" data-fig="plots-subplot">x = 0:0.2:6;
 subplot(1, 2, 1); plot(x, sin(x)); title("line")
 subplot(1, 2, 2); stem(0:10, 0.8.^(0:10)); title("stem")</pre>
 <p><code>hold on</code> adds the next plot to the current one; <code>hold off</code> starts fresh.</p>
@@ -332,7 +333,7 @@ cell or console line. <code>f = plot(x, y)</code> gives the figure's number: <co
 <p>As in MATLAB, <code>figure(n)</code> makes figure n current, creating it if there is none, and the next
 <code>plot</code>, <code>xlabel</code>, <code>title</code>, <code>subplot</code> or <code>legend</code> draws into it: a new
 plot replaces what the figure shows, or is added under <code>hold on</code>.</p>
-<pre class="ex">x = 0:0.1:10;
+<pre class="ex" data-fig="plots-figures">x = 0:0.1:10;
 figure(1); plot(x, sin(x)); title("sine")
 figure(2); plot(x, cos(x)); xlabel("x"); ylabel("cos x")
 figure(1); hold on; plot(x, 0.5*sin(2*x)); hold off</pre>
@@ -346,7 +347,7 @@ The command line saves each as <code>figure&lt;n&gt;.svg</code>.</p>
 <h3>Math in labels</h3>
 <p>Text between <code>$…$</code> is typeset as LaTeX: <code>title("$y = e^{-t/\\tau}$")</code>.</p>
 <h3>Colours and legends</h3>
-<pre class="ex">x = 0:0.1:6;
+<pre class="ex" data-fig="plots-colours">x = 0:0.1:6;
 hold on
 plot(x, sin(x), "Color", [0 0.45 0.74], "DisplayName", "measured")
 plot(x, sin(x) + 0.1 * randn(size(x)), "o", "Color", "#d95319", "DisplayName", "noisy")
@@ -358,7 +359,7 @@ legend show</pre>
 <p>Plots follow the app's light or dark theme on screen; files from <code>saveas</code>/<code>print</code> stay light.
 <code>theme("dark")</code> (or the <code>"theme"</code> option) fixes a figure's theme, in files too.</p>
 <h3>Images</h3>
-<pre class="ex">[X, Y] = meshgrid(linspace(-2, 2, 200));
+<pre class="ex" data-fig="plots-images">[X, Y] = meshgrid(linspace(-2, 2, 200));
 I = exp(-(X.^2 + Y.^2));
 imwrite(I, "blob.png");
 J = imread("blob.png");           % 0–255
@@ -367,8 +368,75 @@ subplot(1, 2, 2); imshow(imfilter(J, fspecial("sobel"), "replicate"), []); color
 <p><code>imread</code> reads PNG, JPEG, TIFF, GIF, BMP and WebP: a grey image is a matrix, a colour image
 <code>{R, G, B}</code> (three matrices), with values 0–255 (16-bit files 0–65535).</p>
 <h3>Plot types</h3>
-<p>${"plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc imshow image heatmap surf mesh quiver polarplot semilogx semilogy loglog"
-        .split(" ").map((n) => `<a href="#" data-goto="fn:${n}"><code>${n}</code></a>`).join(" ")}</p>`,
+<p>One example of each; click a name for its full description.</p>
+<div class="gallery">
+<div class="gal"><h4><a href="#" data-goto="fn:plot"><code>plot</code></a></h4>
+<pre class="ex" data-fig="fn-plot">x = linspace(0, 10, 200);
+plot(x, sin(x), x, cos(x), "--", "legend", "sin, cos")</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:scatter"><code>scatter</code></a></h4>
+<pre class="ex" data-fig="fn-scatter">x = randn(200, 1);
+scatter(x, 0.6*x + 0.5*randn(200, 1))</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:bar"><code>bar</code></a></h4>
+<pre class="ex" data-fig="fn-bar">bar(2020:2024, [3 7 4 8 5])</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:stairs"><code>stairs</code></a></h4>
+<pre class="ex" data-fig="fn-stairs">n = 0:15;
+stairs(n, 1 - 0.8.^n)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:area"><code>area</code></a></h4>
+<pre class="ex" data-fig="fn-area">x = linspace(0, 2*pi, 100);
+area(x, sin(x).^2)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:errorbar"><code>errorbar</code></a></h4>
+<pre class="ex" data-fig="fn-errorbar">x = 1:8;
+errorbar(x, sqrt(x), 0.3*ones(1, 8))</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:stem"><code>stem</code></a></h4>
+<pre class="ex" data-fig="fn-stem">n = 0:20;
+stem(n, 0.85.^n .* cos(n))</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:pie"><code>pie</code></a></h4>
+<pre class="ex" data-fig="fn-pie">pie([35 25 20 20], "rent, food, travel, other")</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:histogram"><code>histogram</code></a></h4>
+<pre class="ex" data-fig="fn-histogram">histogram(randn(1000, 1), 30)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:boxplot"><code>boxplot</code></a></h4>
+<pre class="ex" data-fig="fn-boxplot">boxplot([randn(100, 1), 1 + 2*randn(100, 1), 4*rand(100, 1)], "labels", "a, b, c")</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:violin"><code>violin</code></a></h4>
+<pre class="ex" data-fig="fn-violin">violin([randn(200, 1), 1 + 0.5*randn(200, 1)], "labels", "a, b")</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:contour"><code>contour</code></a></h4>
+<pre class="ex" data-fig="fn-contour">[X, Y] = meshgrid(linspace(-2, 2, 60));
+contour(X, Y, X .* exp(-X.^2 - Y.^2), 12)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:contourf"><code>contourf</code></a></h4>
+<pre class="ex" data-fig="fn-contourf">[X, Y] = meshgrid(linspace(-3, 3, 40));
+contourf(X, Y, sin(X) .* cos(Y), 10)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:imagesc"><code>imagesc</code></a></h4>
+<pre class="ex" data-fig="fn-imagesc">imagesc(magic(8))</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:imshow"><code>imshow</code></a></h4>
+<pre class="ex" data-fig="fn-imshow">[X, Y] = meshgrid(linspace(-3, 3, 200));
+imshow(exp(-(X.^2 + Y.^2) / 2))</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:image"><code>image</code></a></h4>
+<pre class="ex" data-fig="fn-image">image(magic(6))
+colormap(jet(36))</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:heatmap"><code>heatmap</code></a></h4>
+<pre class="ex" data-fig="fn-heatmap">heatmap("Mon, Tue, Wed", "am, pm", [3 5 2; 4 1 6])</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:surf"><code>surf</code></a></h4>
+<pre class="ex" data-fig="fn-surf">[X, Y] = meshgrid(linspace(-2, 2, 40));
+surf(X, Y, X .* exp(-X.^2 - Y.^2))</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:mesh"><code>mesh</code></a></h4>
+<pre class="ex" data-fig="fn-mesh">[X, Y] = meshgrid(linspace(-8, 8, 40));
+R = sqrt(X.^2 + Y.^2) + eps;
+mesh(X, Y, sin(R) ./ R)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:quiver"><code>quiver</code></a></h4>
+<pre class="ex" data-fig="fn-quiver">[X, Y] = meshgrid(-2:0.4:2);
+quiver(X, Y, -Y, X)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:polarplot"><code>polarplot</code></a></h4>
+<pre class="ex" data-fig="fn-polarplot">th = linspace(0, 2*pi, 400);
+polarplot(th, abs(cos(3*th)))</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:semilogx"><code>semilogx</code></a></h4>
+<pre class="ex" data-fig="fn-semilogx">f = logspace(-1, 2, 200);
+semilogx(f, 1 ./ sqrt(1 + f.^2))</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:semilogy"><code>semilogy</code></a></h4>
+<pre class="ex" data-fig="fn-semilogy">n = 0:30;
+semilogy(n, 0.7.^n)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:loglog"><code>loglog</code></a></h4>
+<pre class="ex" data-fig="fn-loglog">f = logspace(-1, 3, 200);
+loglog(f, 1 ./ (1 + f.^2))</pre></div>
+</div>`,
     },
     {
       id: "tables",
@@ -474,6 +542,7 @@ solve(x^2 - 2*x - 1 == 0, x)
 factor(x^4 + 4)</pre>
 <p>Numbers stay exact (<code>sym(1)/3</code> is <code>1/3</code>). Use <code>subs</code> to substitute,
 <code>double</code> or <code>vpa</code> for numbers, and <code>matlabFunction</code> to get a numeric function.</p>
+<figure class="help-shot"><img src="help/app-symbolic.png" alt="Symbolic results in a notebook" loading="lazy"><figcaption>Symbolic results in a notebook are typeset as math, next to text cells with formulas.</figcaption></figure>
 <pre class="ex">syms x
 show("\\frac{d}{dx}\\sin^2 x", diff(sin(x)^2, x))</pre>
 <p><code>show</code> typesets a result; <code>latex(f)</code> gives its LaTeX source.
@@ -529,7 +598,7 @@ and stops the solver by returning true.</p>`,
       title: "Fitting, interpolation & ODEs",
       html: `
 <h3>Fitting</h3>
-<pre class="ex">x = 0:0.5:5;
+<pre class="ex" data-fig="fit">x = 0:0.5:5;
 y = 2*x.^2 - 3*x + 1 + 0.3*randn(size(x));
 [p, S] = polyfit(x, y, 2)      % coefficients, highest power first
 [yfit, delta] = polyval(p, x, S);  % fit and prediction error
@@ -538,7 +607,7 @@ plot(x, y, "o", x, yfit, "-")</pre>
 Polynomial algebra: <code>conv</code>, <code>deconv</code>, <code>polyder</code>, <code>polyint</code>, <code>roots</code>, <code>poly</code>, and
 <code>[r, p, k] = residue(b, a)</code> for partial fractions.</p>
 <h3>Interpolation</h3>
-<pre class="ex">x = 0:5;  y = [0 1 0 2 1 3];
+<pre class="ex" data-fig="interp">x = 0:5;  y = [0 1 0 2 1 3];
 xq = 0:0.05:5;
 plot(x, y, "o", xq, interp1(x, y, xq), xq, interp1(x, y, xq, "spline"), xq, pchip(x, y, xq))
 legend(["data", "linear", "spline", "pchip"])</pre>
@@ -552,7 +621,7 @@ cumtrapz(0:0.1:1, (0:0.1:1).^2)</pre>
 <p>The integrand gets a vector x, so write it with <code>.*</code>, <code>./</code> and <code>.^</code>
 (or set <code>"ArrayValued", true</code>). Options: <code>"AbsTol"</code>, <code>"RelTol"</code>, <code>"Waypoints"</code>.</p>
 <h3>Differential equations</h3>
-<pre class="ex">f = @(t, y) [y(2); (1 - y(1)^2)*y(2) - y(1)];   % van der Pol
+<pre class="ex" data-fig="ode">f = @(t, y) [y(2); (1 - y(1)^2)*y(2) - y(1)];   % van der Pol
 [t, y] = ode45(f, [0 20], [2; 0]);
 plot(t, y(:, 1))</pre>
 <pre class="ex">opts = odeset("RelTol", 1e-6, "AbsTol", 1e-9);
@@ -601,7 +670,7 @@ c·u<sub>t</sub> = x<sup>−m</sup>(x<sup>m</sup>f)<sub>x</sub> + s for x in [a,
 <code>[c, f, s] = pdefun(x, t, u, dudx)</code>, <code>u0 = icfun(x)</code> and boundary conditions p + q·f = 0 from
 <code>[pl, ql, pr, qr] = bcfun(xl, ul, xr, ur, t)</code> (q = 0 fixes u). c = 0 makes an equation elliptic.
 <code>sol(i, j, k)</code> is component k at <code>tspan(i)</code> and <code>xmesh(j)</code>.</p>
-<pre class="ex">x = linspace(0, 1, 41); t = linspace(0, 0.5, 26);
+<pre class="ex" data-fig="pdepe">x = linspace(0, 1, 41); t = linspace(0, 0.5, 26);
 sol = pdepe(0, @(x,t,u,dudx) deal(1, dudx, 0), @(x) sin(pi*x), ...
             @(xl,ul,xr,ur,t) deal(ul, 0, ur, 0), x, t);
 max(max(abs(sol - exp(-pi^2*t') * sin(pi*x))))   % exact: exp(-π²t) sin(πx)
@@ -612,7 +681,7 @@ MaxStep, InitialStep.</p>
 <p>For the heat, wave and advection–diffusion equations on rectangular grids, write the spatial derivatives as sparse
 matrices (the method of lines) and integrate in time with <code>ode15s</code> (stiff) or <code>ode45</code>; give a constant
 Jacobian with <code>odeset("Jacobian", J)</code>. Poisson's equation is one sparse solve (above).</p>
-<pre class="ex">n = 200; x = linspace(0, 1, n+2)'; xi = x(2:end-1); h = x(2) - x(1);
+<pre class="ex" data-fig="heat">n = 200; x = linspace(0, 1, n+2)'; xi = x(2:end-1); h = x(2) - x(1);
 e = ones(n, 1); D = 2e-3; a = 1;
 J = D*spdiags([e -2*e e], -1:1, n, n)/h^2 - a*spdiags([-e e], [-1 1], n, n)/(2*h);
 [t, U] = ode15s(@(t, u) J*u, linspace(0, 0.5, 26), exp(-(xi - 0.2).^2/0.005), odeset("Jacobian", J));
@@ -624,15 +693,15 @@ surf(xi, t, U)</pre>
       id: "control",
       title: "Control systems",
       html: `
-<pre class="ex">s = tf("s");
+<pre class="ex" data-fig="control-step">s = tf("s");
 P = 2 / (s * (0.5*s + 1))    % plant
 T = feedback(4 * P, 1);      % unity feedback with gain 4
 step(T)
 stepinfo(T)</pre>
-<pre class="ex">s = tf("s");
+<pre class="ex" data-fig="control-margin">s = tf("s");
 P = 2 / (s * (0.5*s + 1));
 margin(4 * P)                % Bode plot with gain and phase margins</pre>
-<pre class="ex">s = tf("s");
+<pre class="ex" data-fig="control-delay">s = tf("s");
 P = exp(-0.2*s) / (s + 1)^2;   % plant with a dead time
 C = pidtune(P, "PID");         % loop shaping: 60° phase margin
 step(feedback(C * P, 1))       % exact delay inside the loop
@@ -646,7 +715,7 @@ Design: <code>lqr</code>, <code>place</code>, <code>acker</code>, <code>kalman</
 finite horizon <code>lqrfinite</code>/<code>dlqrfinite</code>; robust: <code>hinfsyn</code>, <code>h2syn</code>, <code>mixsyn</code>, <code>ncfsyn</code>
 (<code>hinfnorm</code>, <code>norm(G, Inf)</code>, <code>icare</code>, <code>idare</code>, <code>lft</code>).
 Models from data: <code>tfest</code>, <code>arx</code>. Reduction: <code>hsvd</code>, <code>balred</code>, <code>minreal</code>.</p>
-<pre class="ex">k = ureal("k", 4, "PlusMinus", 1);   % uncertain gain 3…5
+<pre class="ex" data-fig="control-robust">k = ureal("k", 4, "PlusMinus", 1);   % uncertain gain 3…5
 D = ultidyn("D", [1 1], "Bound", 0.2);  % unmodeled dynamics
 s = tf("s");
 T = feedback(k * (1 + D) / (s*(s+1)*(s+2)), 1);
@@ -665,16 +734,51 @@ diskmargin(H)</pre>
 <p>Frequency-response data: <code>frd</code>, <code>frdata</code>, <code>.ResponseData</code>/<code>.Frequency</code>; frd models plot,
 give margins, combine with systems point by point and feed <code>tfest</code>. Noise: <code>rng</code>, <code>wgn</code>, <code>awgn</code>, <code>colorednoise</code>, <code>mvnrnd</code>, and
 <code>lsim(..., "ProcessNoise", Q, "MeasurementNoise", R)</code>.
-See <code>examples/control.nmd</code>.</p>`,
+See <code>examples/control.nmd</code>.</p>
+<h3>Response plots</h3>
+<p>Each plots when called without outputs; with outputs it returns the numbers instead.</p>
+<div class="gallery">
+<div class="gal"><h4><a href="#" data-goto="fn:step"><code>step</code></a></h4>
+<pre class="ex" data-fig="fn-step">G = tf(4, [1 1.2 4]);
+step(G)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:impulse"><code>impulse</code></a></h4>
+<pre class="ex" data-fig="fn-impulse">G = tf(4, [1 1.2 4]);
+impulse(G)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:lsim"><code>lsim</code></a></h4>
+<pre class="ex" data-fig="fn-lsim">G = tf(1, [1 1]);
+t = 0:0.01:10;
+lsim(G, sign(sin(t)), t)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:bode"><code>bode</code></a></h4>
+<pre class="ex" data-fig="fn-bode">G = tf(10, [1 2 10]);
+bode(G)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:margin"><code>margin</code></a></h4>
+<pre class="ex" data-fig="fn-margin">G = tf(20, [1 6 8 0]);
+margin(G)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:nyquist"><code>nyquist</code></a></h4>
+<pre class="ex" data-fig="fn-nyquist">G = tf(20, [1 6 8 0]);
+nyquist(G)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:nichols"><code>nichols</code></a></h4>
+<pre class="ex" data-fig="fn-nichols">G = tf(20, [1 6 8 0]);
+nichols(G)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:sigma"><code>sigma</code></a></h4>
+<pre class="ex" data-fig="fn-sigma">G = ss([-1 2; 0 -3], eye(2), eye(2), 0);
+sigma(G)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:rlocus"><code>rlocus</code></a></h4>
+<pre class="ex" data-fig="fn-rlocus">G = tf([1 3], [1 6 8 0]);
+rlocus(G)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:pzmap"><code>pzmap</code></a></h4>
+<pre class="ex" data-fig="fn-pzmap">G = zpk([-1 -4], [-2, -3+2i, -3-2i], 1);
+pzmap(G)</pre></div>
+</div>`,
     },
     {
       id: "signals",
       title: "Signal processing",
       html: `
-<pre class="ex">fs = 1000; t = (0:999) / fs;
+<pre class="ex" data-fig="signals-pwelch">fs = 1000; t = (0:999) / fs;
 x = sin(2*pi*50*t) + 0.5*sin(2*pi*120*t) + 0.5*randn(size(t));
 pwelch(x, 256, 128, 512, fs)          % power spectral density in dB/Hz</pre>
-<pre class="ex">[b, a] = butter(4, 0.2);             % cutoff as a fraction of Nyquist (fs/2)
+<pre class="ex" data-fig="signals-filter">[b, a] = butter(4, 0.2);             % cutoff as a fraction of Nyquist (fs/2)
 freqz(b, a)                           % magnitude and phase
 x = randn(1, 500);
 y = filtfilt(b, a, x);                % zero-phase filtering
@@ -689,7 +793,25 @@ band pass, <code>"stop"</code>; <code>"s"</code> for analog filters in rad/s; <c
 into the control toolbox.</p>
 <p>Spectra: <code>periodogram</code>, <code>pwelch</code>, <code>spectrogram</code> (each plots when called without outputs);
 windows <code>hann</code>, <code>hamming</code>, <code>blackman</code>, <code>kaiser</code>, <code>rectwin</code>.
-See <code>examples/signals.nmd</code>.</p>`,
+See <code>examples/signals.nmd</code>.</p>
+<h3>Plots</h3>
+<div class="gallery">
+<div class="gal"><h4><a href="#" data-goto="fn:freqz"><code>freqz</code></a></h4>
+<pre class="ex" data-fig="fn-freqz">[b, a] = butter(6, 0.3);
+freqz(b, a)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:freqs"><code>freqs</code></a></h4>
+<pre class="ex" data-fig="fn-freqs">[b, a] = butter(3, 10, "s");
+freqs(b, a)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:periodogram"><code>periodogram</code></a></h4>
+<pre class="ex" data-fig="fn-periodogram">fs = 1000; t = (0:999) / fs;
+periodogram(sin(2*pi*80*t) + 0.3*randn(size(t)), [], 1024, fs)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:pwelch"><code>pwelch</code></a></h4>
+<pre class="ex" data-fig="fn-pwelch">fs = 1000; t = (0:9999) / fs;
+pwelch(sin(2*pi*80*t) + randn(size(t)), 512, 256, 512, fs)</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:spectrogram"><code>spectrogram</code></a></h4>
+<pre class="ex" data-fig="fn-spectrogram">fs = 1000; t = (0:3999) / fs;
+spectrogram(sin(2*pi*(50 + 50*t).*t), 256, 128, 256, fs)</pre></div>
+</div>`,
     },
     {
       id: "simulation",
@@ -697,6 +819,7 @@ See <code>examples/signals.nmd</code>.</p>`,
       html: `
 <p>Block diagrams (<code>.nsim</code>; older <code>.nmodel.json</code> files open too) open in the graphical editor: drag blocks from the palette,
 wire ports together, set parameters, then <b>Simulate</b> or <b>Generate C</b>. Double-click a subsystem to open it.</p>
+<figure class="help-shot"><img src="help/app-simulation.png" alt="The block-diagram editor with simulation results" loading="lazy"><figcaption>The block-diagram editor: the palette on the left, the properties of the selection on the right, and the plots of the last simulation below.</figcaption></figure>
 <p><b>Notebook | Simulation</b> at the top (or <kbd>${MOD}</kbd>+<kbd>E</kbd>) switches between the two; the diagram and a running
 simulation stay open. <b>Separate window</b> moves the diagram to a window of its own, and closing that window brings it back.
 Settings can make diagrams always open in a separate window.</p>
@@ -715,6 +838,7 @@ initial state, a steady state or a simulated time, and puts the system into the 
 L = linearize("motor_speed.nsim", op);  % between the model's linearization points
 margin(L)
 H = frestimate("motor_speed.nsim", logspace(-1, 2, 20));  % by simulation, at the same points</pre>
+<figure class="help-shot"><img src="help/app-linearize.png" alt="The Linear tab after linearizing a model" loading="lazy"><figcaption>The <b>Linear</b> tab: the Bode diagram, the margins, the poles and the state-space matrices of the linearized model.</figcaption></figure>
 <p><b>Conditional subsystems.</b> The <b>Conditional &amp; buses</b> palette has subsystems that run only some of the time;
 their control ports sit on the top edge. An <b>enabled</b> subsystem runs while its <code>en</code> input is &gt; 0; a
 <b>triggered</b> one runs once at each rising ↑, falling ↓ or either ↕ edge of its trigger (a sample and hold); <b>enabled &amp;
@@ -747,6 +871,7 @@ substate; a state with substates has <b>exclusive</b> substates (one active, sta
 another chart reads with a <b>count</b> input event. <b>Exact triggers</b> runs the chart at the instant an event, a guard or a timer
 fires instead of the next sample. After a simulation the chart shows the active states; the bar at its top plays the run.
 See <code>examples/traffic_light.nsim</code>.</p>
+<figure class="help-shot"><img src="help/app-codegen.png" alt="The C code tab" loading="lazy"><figcaption><b>Generate C</b> shows the generated files in the <b>C code</b> tab; <b>Save files…</b> writes them to a folder.</figcaption></figure>
 <p>From the command line: <code>numera sim model.nsim --plot out.svg</code> and
 <code>numera codegen model.nsim -o firmware/</code> (plain C99 for microcontrollers).</p>
 <p><b>Programs for a board.</b> Choose a <b>Board</b> in the model's settings (click the background) and use the blocks of
@@ -904,6 +1029,18 @@ text, results and plots always do. Numera remembers the choice for the next expo
         show(go.dataset.goto);
         return;
       }
+      // a picture opens full size over the help; a click closes it
+      const zoom = e.target.closest(".help-zoom");
+      if (zoom) { zoom.remove(); return; }
+      const pic = e.target.closest(".help-fig img, .help-shot img");
+      if (pic) {
+        const z = document.createElement("div");
+        z.className = "help-zoom" + (pic.closest(".help-fig") ? " plot" : "");
+        z.title = "Click to close";
+        z.innerHTML = `<img src="${pic.getAttribute("src")}" alt="${esc(pic.alt)}">`;
+        $(".help-box", st.root).appendChild(z);
+        return;
+      }
       const runBtn = e.target.closest("[data-run]");
       if (runBtn && st.runInConsole) {
         st.runInConsole(runBtn.closest(".ex-wrap").querySelector("pre").textContent);
@@ -992,12 +1129,32 @@ text, results and plots always do. Numera remembers the choice for the next expo
     st.root.querySelectorAll(".help-nav [data-goto]").forEach((a) => a.classList.toggle("active", a.dataset.goto === st.current));
   }
 
+  // The pictures the examples draw: ui/help/*.svg, listed in ui/help/index.js by
+  // scripts/help-figures.mjs (run it again after changing an example with data-fig).
+  function figures(name) {
+    const files = (name && window.NUMERA_HELP_FIGURES?.[name]) || [];
+    return files.length
+      ? `<div class="help-fig">${files.map((f) => `<img src="help/${f}" alt="The plot this example draws" loading="lazy">`).join("")}</div>`
+      : "";
+  }
+
   function exampleBlocks(html) {
-    // wrap runnable examples with a button
-    return html.replace(/<pre class="ex">([\s\S]*?)<\/pre>/g, (m, code) =>
+    // wrap runnable examples with a button, and show what they draw
+    return html.replace(/<pre class="ex"(?: data-fig="([\w-]+)")?>([\s\S]*?)<\/pre>/g, (m, fig, code) =>
       `<div class="ex-wrap"><pre class="ex">${code}</pre><button class="run-ex" data-run title="Run this example in the console">` +
-      `<svg class="icon" aria-hidden="true"><use href="#i-play"/></svg>Run</button></div>`,
+      `<svg class="icon" aria-hidden="true"><use href="#i-play"/></svg>Run</button></div>` + figures(fig),
     );
+  }
+
+  // Examples of single functions, from the galleries in the guides (data-fig="fn-name").
+  let fnExamples = null;
+  function fnExample(name) {
+    if (!fnExamples) {
+      fnExamples = new Map();
+      for (const g of GUIDES) for (const m of g.html.matchAll(/<pre class="ex" data-fig="fn-(\w+)">[\s\S]*?<\/pre>/g)) fnExamples.set(m[1], m[0]);
+    }
+    const ex = fnExamples.get(name);
+    return ex ? `<h3>Example</h3>${exampleBlocks(ex)}` : "";
   }
 
   function fnCard(f, full) {
@@ -1030,7 +1187,7 @@ text, results and plots always do. Numera remembers the choice for the next expo
         const g = groupOf(f.name);
         const related = st.functions.filter((x) => x.name !== f.name && groupOf(x.name) === g).slice(0, 40);
         page.innerHTML = `<div class="crumb"><a href="#" data-goto="group:${esc(g)}">${esc(g)}</a></div>
-          <h2><code>${esc(f.name)}</code></h2>${fnCard(f, true).replace(/<h3>[\s\S]*?<\/h3>/, "")}
+          <h2><code>${esc(f.name)}</code></h2>${fnCard(f, true).replace(/<h3>[\s\S]*?<\/h3>/, "")}${f.user ? "" : fnExample(f.name)}
           ${f.user ? `<p class="fn-file">${f.script ? "Script" : "Function"} file <code>${esc(f.file)}</code>${f.package ? ` in package <b>${esc(f.package)}</b>` : ""}</p>` : ""}
           <p><button class="insert" data-insert="${esc(f.name)}${f.script ? "" : "("}">Use in the console</button>${f.user && window.NumeraApp?.openFile ? ` <button class="insert" data-open="${esc(f.file)}">Open the file</button>` : ""}</p>
           ${related.length ? `<h3 class="related">Related</h3><p class="related-list">${related

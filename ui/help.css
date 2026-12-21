@@ -54,4 +54,18 @@ dl.fn-index dd { margin: 0; color: var(--muted); }
 table.keys { border-collapse: collapse; }
 table.keys th { text-align: left; padding: 12px 0 4px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
 table.keys td { padding: 4px 18px 4px 0; vertical-align: top; }
+/* pictures: the plots examples draw (SVG, light; inverted in the dark theme like plots in the app) and screenshots */
+.help-fig { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 14px; }
+.help-fig img { width: 100%; max-width: 520px; height: auto; border: 1px solid var(--line); border-radius: 8px; cursor: zoom-in; background: #fff; }
+[data-theme="dark"] .help-fig img, [data-theme="dark"] .help-zoom.plot img { filter: invert(0.92) hue-rotate(180deg); }
+.help-shot { margin: 10px 0 16px; }
+.help-shot img { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px; cursor: zoom-in; box-shadow: 0 2px 10px rgba(0,0,0,.08); }
+.help-shot figcaption { margin-top: 4px; font-size: 13px; color: var(--muted); }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 4px 18px; }
+.gallery .gal { min-width: 0; }
+.gallery h4 { margin: .9em 0 .2em; font-size: 1em; }
+.gallery .help-fig { margin-bottom: 4px; }
+.gallery pre.ex { white-space: pre-wrap; padding-right: 64px; }
+.help-zoom { position: absolute; inset: 0; z-index: 2; display: grid; place-items: center; padding: 20px; background: rgba(15, 18, 25, .72); cursor: zoom-out; }
+.help-zoom img { max-width: 100%; max-height: 100%; border-radius: 8px; background: #fff; box-shadow: 0 10px 40px rgba(0,0,0,.4); }
 @media (max-width: 720px) { .help-body { grid-template-columns: 1fr; } .help-nav { display: none; } }
