@@ -135,7 +135,7 @@ fn chart_structure_errors_are_reported() {
 
 #[test]
 fn the_traffic_light_example_cycles_flashes_at_night_and_resumes() {
-    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/traffic_light.nmodel.json")).unwrap();
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/traffic_light.nsim")).unwrap();
     let r = sim(&text);
     let lights = |t: f64| [at(&r, "red", t), at(&r, "yellow", t), at(&r, "green", t), at(&r, "walk", t)];
     assert_eq!(lights(1.0), [0.0, 0.0, 1.0, 0.0]);

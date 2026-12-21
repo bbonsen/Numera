@@ -6,10 +6,11 @@ const NB_FILTERS = [{ name: "Numera notebook", extensions: ["nmd", "md"] }];
 const SCRIPT_FILTERS = [{ name: "Numera script (code only)", extensions: ["nm", "m"] }];
 const C_FILTERS = [{ name: "C source", extensions: ["c", "h"] }];
 const OPEN_FILTERS = [
-  { name: "Notebook, script, block diagram or C source", extensions: ["nmd", "md", "nm", "m", "json", "c", "h"] },
+  { name: "Notebook, script, block diagram or C source", extensions: ["nmd", "md", "nm", "m", "nsim", "json", "c", "h"] },
   ...NB_FILTERS,
   ...SCRIPT_FILTERS,
-  { name: "Block diagram", extensions: ["json"] },
+  { name: "Simulation model", extensions: ["nsim"] },
+  { name: "Older simulation model (.nmodel.json)", extensions: ["json"] },
   ...C_FILTERS,
 ];
 // Code-only scripts (.nm, .m): `%%` lines split them into sections, no text cells.
@@ -19,7 +20,7 @@ const isCPath = (p) => /\.[ch]$/i.test(p || "");
 
 async function pickOpenPath() {
   if (TAURI) return TAURI.dialog.open({ multiple: false, directory: false, filters: OPEN_FILTERS });
-  return prompt("Path of the notebook (.nmd), script (.nm), block diagram (.nmodel.json) or C file (.c, .h) to open:", "examples/paper.nmd");
+  return prompt("Path of the notebook (.nmd), script (.nm), simulation model (.nsim) or C file (.c, .h) to open:", "examples/paper.nmd");
 }
 
 // ---------------------------------------------------------------- helpers
@@ -899,7 +900,7 @@ async function loadFunctions() {
 // current folder, so relative paths in code (load, run, simulate) resolve from it.
 const files = { path: "", entries: [], selected: null };
 const FILE_ICONS = [
-  [/\.nmodel\.json$/i, "◇", "model"],
+  [/\.(nsim|nmodel\.json)$/i, "◇", "model"],
   [/\.(nmd|md)$/i, "▤", "notebook"],
   [/\.(nm|m)$/i, "ƒ", "script"],
   [/\.[ch]$/i, "C", "csource"],
@@ -1290,6 +1291,12 @@ function fileCommand(cmd) {
   lastCommandAt = performance.now(); // a question to the user may have taken a while
 }
 onAppEvent("file-command", fileCommand);
+// files the system asked the desktop app to open (a double-clicked .nsim model)
+async function openSystemFiles() {
+  for (const path of (await TAURI?.core.invoke("take_opened_files").catch(() => [])) || []) openPath(path);
+}
+onAppEvent("files-opened", openSystemFiles);
+openSystemFiles();
 window.addEventListener("keydown", (e) => {
   // tabs: Ctrl+PageUp/PageDown, Ctrl+(Shift+)Tab, Ctrl/⌘ Shift [ and ]
   const tabStep =

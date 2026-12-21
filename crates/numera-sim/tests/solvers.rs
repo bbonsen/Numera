@@ -264,7 +264,7 @@ fn fixed_step_rejects_sample_time_not_multiple_of_dt() {
 
 #[test]
 fn subsystem_flattens_to_the_same_result() {
-    let flat = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nmodel.json")).unwrap();
+    let flat = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nsim")).unwrap();
     let flat = parse_model(&flat).unwrap();
     // the controller (sum, PID, limiter) in a subsystem, itself holding a nested subsystem
     let nested = parse_model(
@@ -302,7 +302,7 @@ fn subsystem_flattens_to_the_same_result() {
 
 #[test]
 fn bouncing_ball_example_runs() {
-    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bouncing_ball.nmodel.json")).unwrap();
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bouncing_ball.nsim")).unwrap();
     let r = simulate(&parse_model(&text).unwrap()).unwrap();
     assert_eq!(r.events.len(), 4);
     assert!((r.events[0] - (20.0f64 / 9.81).sqrt()).abs() < 1e-9);

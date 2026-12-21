@@ -417,7 +417,7 @@ fn check_shape(m: &Json) -> Result<(), String> {
     Ok(())
 }
 
-/// Commands of the graphical block editor (`.nmodel.json` files).
+/// Commands of the graphical block editor (`.nsim` files).
 fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, String> {
     match cmd {
         "open_model" => {
@@ -1161,7 +1161,7 @@ mod tests {
     fn model_commands_open_simulate_codegen_save() {
         let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // saving enters the folder
         let mut k = Kernel::new();
-        let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/digital_control.nmodel.json");
+        let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/digital_control.nsim");
         let r = k.handle("open_model", &json!({ "path": ex })).unwrap();
         let model = r["model"].clone();
         assert_eq!(model["blocks"][1]["type"], "subsystem");
@@ -1173,7 +1173,7 @@ mod tests {
         assert!(c["files"][1]["content"].as_str().unwrap().contains("digital_control_step"));
         let info = k.handle("check_model", &json!({ "model": model })).unwrap();
         assert_eq!(info["discrete_states"], 1);
-        let p = std::env::temp_dir().join(format!("numera_kernel_{}.nmodel.json", std::process::id()));
+        let p = std::env::temp_dir().join(format!("numera_kernel_{}.nsim", std::process::id()));
         let p = p.to_str().unwrap();
         k.handle("save_model", &json!({ "path": p, "model": model })).unwrap();
         let again = k.handle("open_model", &json!({ "path": p })).unwrap();
@@ -1187,7 +1187,7 @@ mod tests {
     #[test]
     fn linearize_model_gives_bode_margins_and_a_workspace_system() {
         let mut k = Kernel::new();
-        let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nmodel.json");
+        let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nsim");
         let model = k.handle("open_model", &json!({ "path": ex })).unwrap()["model"].clone();
         let r = k.handle("linearize_model", &json!({ "model": model, "op": "trim", "name": "L" })).unwrap();
         // loop transfer at the motor output: PI 0.08 + 0.6/s times 25/(0.1 s + 1)
@@ -1216,7 +1216,7 @@ mod tests {
         let s = k.handle("simulate_model", &json!({ "model": model })).unwrap();
         assert_eq!(s["signals"]["y[2]"][0], 8.0);
         // saving keeps the expression
-        let p = std::env::temp_dir().join(format!("numera_ws_{}.nmodel.json", std::process::id()));
+        let p = std::env::temp_dir().join(format!("numera_ws_{}.nsim", std::process::id()));
         k.handle("save_model", &json!({ "path": p.to_str().unwrap(), "model": model })).unwrap();
         assert!(std::fs::read_to_string(&p).unwrap().contains("gain * [1 2]"));
         let _ = std::fs::remove_file(&p);

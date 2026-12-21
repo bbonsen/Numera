@@ -1,6 +1,6 @@
 # Numera — architecture and roadmap
 
-> Project name: Numera. Scripts use `.nm`, notebooks `.nmd`, models `.nmodel.json`.
+> Project name: Numera. Scripts use `.nm`, notebooks `.nmd`, models `.nsim`.
 
 Numera is an open-source, cross-platform (Windows, macOS, Linux) environment for numerical and
 symbolic math, written in Rust. It combines:
@@ -21,7 +21,7 @@ symbolic math, written in Rust. It combines:
 | Principle | What it means in practice |
 |---|---|
 | One kernel, many faces | GUI, CLI, notebooks and MCP all talk to the same `numera-core` interpreter. No feature lives only in the GUI. |
-| Plain-text files | Scripts (`.nm`), notebooks (`.nmd`, Markdown) and models (`.nmodel.json`) are diffable and git-friendly. |
+| Plain-text files | Scripts (`.nm`), notebooks (`.nmd`, Markdown) and models (`.nsim`) are diffable and git-friendly. |
 | Friendlier than MATLAB | Clear error messages with the line and a hint; `help foo` everywhere; sensible defaults; no license manager; one installer. |
 | M-script familiarity | 1-based indexing, `[1 2; 3 4]`, `A'`, `.*`, `end`, `;` to suppress output — so existing users and `.m` files carry over. |
 | Pure Rust where possible | Easy cross-compilation, single static binary for the CLI, no Fortran toolchain required. |
@@ -649,7 +649,8 @@ string arrays in cells and structs.
 
 ### 8.1 Model
 - A model is a graph of **blocks** with typed **ports** and **connections**, plus subsystems,
-  stored as `.nmodel.json`.
+  stored as `.nsim` (JSON inside). Files of the older `.nmodel.json` name still open
+  everywhere (editor, CLI, `simulate`); the editor saves them under `.nsim`.
 - Block library: sources (Constant, Step, Ramp, Sine, Pulse, FromData), math (Gain, Sum,
   Product, Function), continuous (Integrator, TransferFn, StateSpace, PID, Delay),
   discrete (UnitDelay, ZOH, DiscreteTF, DiscretePID), nonlinear (Saturation, DeadZone,
@@ -880,7 +881,7 @@ junctions with conditions (flow graphs), transitions between parallel states, gr
 functions, temporal logic beyond `after`/`every`, and vector data in charts.
 
 ### 8.3 Editor (GUI)
-`ui/model-editor.js` / `.css`, opened for `.nmodel.json` files (or **New model**). Palette with
+`ui/model-editor.js` / `.css`, opened for `.nsim` files (or **New model**). Palette with
 drag-and-drop, wiring by dragging between ports, a properties panel for block parameters and
 solver settings, subsystems (double-click to open, breadcrumb to go back), undo/redo, pan and
 zoom, auto-layout for models without positions, **Simulate** (one plot per scope, outports

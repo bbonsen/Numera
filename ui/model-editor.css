@@ -1,4 +1,4 @@
-/* Graphical block-diagram editor for .nmodel.json files (see model-editor.js). */
+/* Graphical block-diagram editor for .nsim files (see model-editor.js). */
 
 .me {
   grid-area: 2 / 1 / 5 / 3; z-index: 5; min-height: 0; min-width: 0;
@@ -73,6 +73,8 @@ body.model-window { display: block; }
 .me-block.selected rect.body { stroke: var(--accent); stroke-opacity: 1; stroke-width: 2.2; fill: var(--accent-soft); }
 .me-block .kind { font: 600 9.5px var(--sans); fill: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
 .me-block .summary { font: 11.5px var(--mono); fill: var(--text); }
+.me-block .summary.small { font: 9.5px var(--mono); fill: var(--text); fill-opacity: .8; }
+.me-block .me-icon { color: var(--text); }
 .me-block .bid { font: 10.5px var(--mono); fill: var(--muted); }
 .me-block path.body { fill: var(--panel); stroke: var(--text); stroke-opacity: .55; stroke-width: 1.2; stroke-linejoin: round; }
 .me-block.selected path.body { stroke: var(--accent); stroke-opacity: 1; stroke-width: 2.2; fill: var(--accent-soft); }

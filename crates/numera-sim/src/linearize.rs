@@ -1289,7 +1289,7 @@ fn lin_args(c: &Compiled, args: &[Value]) -> NResult<(Vec<LinPoint>, OpPoint, Li
             pts.extend(names[1].iter().map(|s| LinPoint { signal: s.clone(), kind: LinKind::Output }));
             points = Some(pts);
         }
-        _ => return Err(Error::msg("linearize: give the input signals and the output signals as two lists of names").hint("e.g. linearize(\"m.nmodel.json\", \"u\", \"plant\")")),
+        _ => return Err(Error::msg("linearize: give the input signals and the output signals as two lists of names").hint("e.g. linearize(\"m.nsim\", \"u\", \"plant\")")),
     }
     let points = points.unwrap_or_else(|| c.model.linearization.clone());
     Ok((points, op.unwrap_or_else(|| initial_op(c)), opts))
