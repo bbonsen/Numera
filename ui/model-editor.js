@@ -743,6 +743,7 @@
     saveas: '<path d="M12 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v3"/><path d="M7 3v4h8M7 21v-7h5"/><path d="M14.5 21v-2.5l5-5 2.5 2.5-5 5z"/>',
     simulate: '<path d="M7 4.8v14.4a.8.8 0 0 0 1.2.7l11.2-7.2a.8.8 0 0 0 0-1.4L8.2 4.1A.8.8 0 0 0 7 4.8z" fill="currentColor" stroke="none"/>',
     stop: '<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/>',
+    realtime: '<circle cx="12" cy="13.5" r="7.5"/><path d="M12 9.5v4l2.6 2.2M9.5 3h5M12 3v3"/>',
     codegen: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/><path d="M13.5 10.2a2.4 2.4 0 1 0 0 3.6"/>',
     linearize: '<path d="M3 19c3-1 5-4 7-8s4-6 7-7"/><path d="M4 17 20 6" stroke-dasharray="2 2.5"/><circle cx="12" cy="11.5" r="1.8" fill="currentColor" stroke="none"/>',
     tune: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
@@ -770,6 +771,11 @@
         ${barButton("saveas", "Save as", "Save model as…")}
         <span class="sep"></span>
         ${barButton("simulate", "Simulate", "Simulate and plot the scopes and outports", "primary")}
+        ${barButton("realtime", "Real time", "Real time: run paced to the clock, with live scopes, and take parameter changes while running")}
+        <span class="me-rt hidden" title="Real-time runs">
+          <select class="me-rt-speed" aria-label="Speed of real-time runs">${[0.1, 0.25, 0.5, 1, 2, 5, 10].map((v) => `<option value="${v}">×${v}</option>`).join("")}</select>
+          <select class="me-rt-end" aria-label="End of real-time runs"><option value="t_end">to t_end</option><option value="stop">until Stop</option></select>
+        </span>
         ${barButton("codegen", "Generate C", "Generate C code, or the whole program for the model's board")}
         ${barButton("linearize", "Linearize", "The linear model between the linearization points marked on wires (select a wire to mark one)")}
         ${barButton("tune", "Live tuning", "Change parameters and watch signals while the program runs on the board", "hidden")}
@@ -909,6 +915,12 @@
       const t = e.target.closest(".me-results-head .tab");
       if (t) { st.resultTab = t.dataset.tab; renderResults(); }
     });
+    root.querySelector(".me-rt").addEventListener("change", () => {
+      realtime.speed = Number(root.querySelector(".me-rt-speed").value) || 1;
+      realtime.forever = root.querySelector(".me-rt-end").value === "stop";
+      saveRealtime();
+    });
+    realtimeButton(root);
 
     const canvas = svg();
     canvas.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("application/x-numera-block")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } });
@@ -981,6 +993,7 @@
     setDirty(st.dirty);
     tuningButtons();
     tuneSync();
+    rtSync();
   }
 
   function renderCrumbs() {
@@ -1460,12 +1473,16 @@
       options: [["double", "double: as in the simulator"], ["single", "single: much faster on this chip"]],
     });
     if (!bd) return;
+    const desktop = bd.id === "desktop";
     field(box, "Live tuning", t.tuning ? "yes" : "no", (v) => mutate(() => setOrDelete(t, "tuning", v === "yes" ? true : undefined)), {
-      options: [["no", "no"], ["yes", "yes: over the serial port"]],
-      hint: "Change parameters and watch signals here while the program runs on the board. It needs the serial port for itself.",
+      options: [["no", "no"], ["yes", desktop ? "yes: over UDP" : "yes: over the serial port"]],
+      hint: desktop
+        ? "Change parameters and watch signals here while the program runs; it answers on UDP port 17725. The shared library then also offers the parameters."
+        : "Change parameters and watch signals here while the program runs on the board. It needs the serial port for itself.",
     });
+    if (desktop) el("div", { class: "hint" }, box, "Generate C makes a program with a real-time loop for macOS, Linux and Windows (inports and outports over UDP, CAN, serial ports) and a shared library with a step function. See its README.md.");
     const uses = (kind, bs) => bs.some((b) => b.type.startsWith(kind) || (b.blocks && uses(kind, b.blocks)));
-    if (t.tuning || uses("serial_", m.blocks)) {
+    if ((t.tuning && !desktop) || uses("serial_", m.blocks)) {
       field(box, "Serial speed", String(t.serial_baud ?? 115200), (v) => set("serial_baud", 115200)(+v), { options: [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600].map((r) => [String(r), `${r} bit/s`]) });
       const label = (p) => { const l = bd.pins.find((x) => x.name === p.split("/")[0])?.label; return l ? `${p} · ${l}` : p; };
       if (bd.serial_pins.length) field(box, "Serial pins (RX/TX)", t.serial_pins || bd.serial_pins[0], set("serial_pins", bd.serial_pins[0]), { options: bd.serial_pins.map((p) => [p, label(p)]) });
@@ -2853,6 +2870,7 @@
       case "saveas": return save(true);
       case "props": return setPropsCollapsed(!st.root.classList.contains("props-collapsed"));
       case "simulate": return simulate();
+      case "realtime": realtime.on = !realtime.on; saveRealtime(); return realtimeButton();
       case "codegen": return codegen();
       case "linearize": return linearizeModel();
       case "tune": return openTuning();
@@ -2907,10 +2925,11 @@
     }
     let job;
     const model = st.model;
+    const rt = realtime.on ? { speed: realtime.speed, until_stopped: realtime.forever } : null;
     // another tab shown while the run starts: the run belongs to the diagram it started from
     const elsewhere = () => (st.model === model ? null : tabs.find((t) => t.s?.model === model)?.s);
     try {
-      job = (await call("simulate_model_start", { model, path: st.path || undefined })).job;
+      job = (await call("simulate_model_start", { model, path: st.path || undefined, realtime: rt || undefined })).job;
     } catch (e) {
       const other = elsewhere();
       if (other) { Object.assign(other, { result: null, live: null, error: String(e), resultsShown: true }); return; }
@@ -2922,12 +2941,15 @@
       return;
     }
     const other = elsewhere();
-    if (other) { Object.assign(other, { job, result: null, values: null, error: null, live: { time: 0, t_end: model.t_end, figures: [] }, resultsShown: true }); return; }
+    const live = { time: 0, t_end: rt?.until_stopped ? null : model.t_end, figures: [], realtime: rt && { speed: rt.speed } };
+    const rtState = { jobRealtime: !!rt, rtSent: rt ? JSON.stringify(model) : "", rtError: null };
+    if (other) { Object.assign(other, { job, result: null, values: null, error: null, live, resultsShown: true, ...rtState }); return; }
     if (st.model !== model) { call("simulate_model_stop", { job }).catch(() => {}); return; } // closed meanwhile
     st.result = null;
     st.values = null;
     st.animT = null;
-    st.live = { time: 0, t_end: st.model.t_end, figures: [] };
+    st.live = live;
+    Object.assign(st, rtState);
     st.error = null;
     showResults("plots");
     return follow(job);
@@ -2937,8 +2959,44 @@
     const btn = st.root?.querySelector('[data-act="simulate"]');
     if (!btn) return;
     btn.innerHTML = `${barIcon(st.job ? "stop" : "simulate")}<span class="lbl">${st.job ? "Stop" : "Simulate"}</span>`;
-    btn.title = st.job ? "Stop the simulation" : "Simulate and plot the scopes and outports";
+    btn.title = st.job ? "Stop the simulation" : realtime.on ? "Simulate in real time, with live scopes" : "Simulate and plot the scopes and outports";
     btn.setAttribute("aria-label", btn.title);
+  }
+
+  // Real-time runs: paced to the clock (with a speed factor). While one runs, every change of
+  // the model goes to it and is taken between two steps if only numbers changed.
+  const realtime = (() => {
+    try { return { on: false, speed: 1, forever: false, ...JSON.parse(localStorage.getItem("numera.realtime") || "{}") }; } catch { return { on: false, speed: 1, forever: false }; }
+  })();
+  function saveRealtime() {
+    try { localStorage.setItem("numera.realtime", JSON.stringify(realtime)); } catch {}
+    simulateButton();
+  }
+  function realtimeButton(root = st.root) {
+    const btn = root?.querySelector('[data-act="realtime"]');
+    if (!btn) return;
+    btn.setAttribute("aria-pressed", String(realtime.on));
+    root.querySelector(".me-rt").classList.toggle("hidden", !realtime.on);
+    root.querySelector(".me-rt-speed").value = String(realtime.speed);
+    root.querySelector(".me-rt-end").value = realtime.forever ? "stop" : "t_end";
+    simulateButton();
+  }
+  // one call at a time; the last model counts
+  async function rtSync() {
+    const s = st;
+    if (!s.job || !s.jobRealtime || s.rtBusy) { if (s.rtBusy) s.rtAgain = true; return; }
+    const model = JSON.stringify(s.model);
+    if (model === s.rtSent) return;
+    s.rtBusy = true;
+    s.rtSent = model;
+    try {
+      await call("simulate_model_update", { job: s.job, model: JSON.parse(model), path: s.path || undefined });
+      s.rtError = null;
+    } catch (e) {
+      s.rtError = String(e);
+    }
+    s.rtBusy = false;
+    if (s.rtAgain) { s.rtAgain = false; if (st === s) rtSync(); }
   }
 
   // Show the progress and the result of a running simulation.
@@ -2985,6 +3043,7 @@
     } finally {
       if (st.job === job) {
         st.job = null;
+        st.jobRealtime = false;
         simulateButton();
       }
     }
@@ -3088,6 +3147,13 @@
     el("div", { class: "help" }, side, `Use it in the console, e.g. bode(${r.name}), margin(${r.name}), step(feedback(${r.name}, 1)).`);
   }
 
+  /** How a real-time run kept up with the clock. */
+  function realtimeText(rt) {
+    const n = rt.overruns || 0;
+    const late = n ? ` (latest ${fmt(1000 * rt.max_late)} ms)` : "";
+    return `${n} overrun${n === 1 ? "" : "s"}${late} · load ${(100 * (rt.load || 0)).toFixed(0)}%, most ${(100 * (rt.max_load || 0)).toFixed(0)}%${rt.updates ? ` · ${rt.updates} change${rt.updates === 1 ? "" : "s"} taken` : ""}`;
+  }
+
   function renderResults() {
     const head = st.root.querySelector(".me-results-head");
     head.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === st.resultTab));
@@ -3098,8 +3164,14 @@
     if (st.resultTab === "plots") {
       if (st.live) {
         const pct = st.live.t_end > 0 ? Math.min(100, (100 * st.live.time) / st.live.t_end) : 0;
-        meta.textContent = `${st.live.stopped ? "stopped" : "running"} · t = ${fmt(st.live.time)} s of ${fmt(st.live.t_end)} s (${pct.toFixed(0)}%)`;
+        const rt = st.live.realtime;
+        const when = st.live.t_end == null ? `t = ${fmt(st.live.time)} s` : `t = ${fmt(st.live.time)} s of ${fmt(st.live.t_end)} s (${pct.toFixed(0)}%)`;
+        meta.textContent = `${st.live.stopped ? "stopped" : "running"}${rt ? ` in real time ×${rt.speed}` : ""} · ${when}${rt?.steps ? ` · ${realtimeText(rt)}` : ""}`;
         meta.title = meta.textContent;
+        if (rt) {
+          const note = st.rtError || (rt.note ? `Not taken while running: ${rt.note}` : "");
+          el("div", { class: note ? "me-error" : "hint me-rt-hint" }, body, note || "Change parameters in the diagram: the run takes them between two steps.");
+        }
         const grid = el("div", { class: "me-plots" }, body);
         for (const f of st.live.figures) el("figure", { style: "margin:0" }, grid).innerHTML = f; // Numera's own SVG renderer
         if (!st.live.figures.length) el("div", { class: "empty" }, body, "Simulating…");
@@ -3109,7 +3181,7 @@
       if (!st.result) { el("div", { class: "empty" }, body, "Press ▶ Simulate to plot the scopes and outports."); return; }
       const r = st.result;
       const s = r.stats;
-      meta.title = meta.textContent = `${r.solver || st.model.solver || "rk4"} · ${s.steps} steps${s.rejected ? ` (${s.rejected} rejected${s.dense_rejected ? `, ${s.dense_rejected} for output accuracy` : ""})` : ""} · ${s.rhs_evals} evaluations${s.jacobians ? ` · ${s.jacobians} Jacobians` : ""}${r.events.length ? ` · ${r.events.length} events` : ""} · ${r.t.length} points`;
+      meta.title = meta.textContent = `${r.realtime ? `real time ×${r.realtime.speed}: ${realtimeText(r.realtime)} · ` : ""}${r.solver || st.model.solver || "rk4"} · ${s.steps} steps${s.rejected ? ` (${s.rejected} rejected${s.dense_rejected ? `, ${s.dense_rejected} for output accuracy` : ""})` : ""} · ${s.rhs_evals} evaluations${s.jacobians ? ` · ${s.jacobians} Jacobians` : ""}${r.events.length ? ` · ${r.events.length} events` : ""} · ${r.t.length} points`;
       const grid = el("div", { class: "me-plots" }, body);
       for (const f of r.figures) {
         const fig = el("figure", { style: "margin:0" }, grid);
@@ -3153,8 +3225,11 @@
     if (!st.tune) await findPorts();
   }
 
+  const DESKTOP_TUNING = "udp://127.0.0.1:17725";
+  const onDesktop = () => st.model?.target?.board === "desktop";
   async function findPorts() {
     try { st.ports = await call("serial_ports", {}); } catch (e) { st.ports = []; }
+    if (onDesktop()) st.ports = [DESKTOP_TUNING, ...st.ports];
     if (st.resultTab === "live" && !st.tune) renderResults();
   }
 
@@ -3246,14 +3321,16 @@
       if (st.tuneError) el("div", { class: "me-error" }, box, st.tuneError);
       if (!tuning()) { el("div", { class: "empty" }, box, "Switch on Live tuning in the model's board settings."); return; }
       const row = el("form", { class: "row" }, box);
-      el("label", { for: "mePort" }, row, "Serial port");
-      const input = el("input", { id: "mePort", type: "text", spellcheck: "false", list: "mePorts", placeholder: "/dev/…", value: st.port || st.ports?.[0] || "" }, row);
+      el("label", { for: "mePort" }, row, onDesktop() ? "Program at" : "Serial port");
+      const input = el("input", { id: "mePort", type: "text", spellcheck: "false", list: "mePorts", placeholder: onDesktop() ? "udp://HOST:PORT" : "/dev/…", value: st.port || st.ports?.[0] || "" }, row);
       const list = el("datalist", { id: "mePorts" }, row);
       for (const p of st.ports || []) el("option", { value: p }, list);
       const go = el("button", { class: "primary", type: "submit" }, row, "Connect");
       el("button", { type: "button", title: "Look for serial ports again", onclick: () => { st.port = null; findPorts(); } }, row, "Search again");
       row.addEventListener("submit", (e) => { e.preventDefault(); go.disabled = true; connectBoard(input.value.trim()); });
-      el("p", { class: "hint" }, box, st.ports && !st.ports.length
+      el("p", { class: "hint" }, box, onDesktop()
+        ? "Start the program that Generate C makes from this diagram (see its README.md); it answers on UDP port 17725, or the one given with --tuning. Then every change of a parameter in the diagram goes to it at once."
+        : st.ports && !st.ports.length
         ? "No serial port found. Connect the board with its USB cable, then search again."
         : "The board must run the program that Generate C makes from this diagram. Then every change of a parameter in the diagram goes to the board at once.");
       return;

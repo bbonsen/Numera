@@ -665,7 +665,16 @@ bytes numbered from the first; <b>Setup</b> holds bytes written once at start-up
 <b>Live tuning</b> above the diagram. Choose the serial port and connect: from then on each change of a parameter in the diagram
 goes to the board at once, and the plots show what the board computes. <b>Send the diagram's values</b> and <b>Keep the board's values</b>
 appear when the two differ. A restarted board has the values it was flashed with, so flash again to keep changes.
-On the command line: <code>numera tune model.nsim</code>.</p>`,
+On the command line: <code>numera tune model.nsim</code>.</p>
+<p><b>Desktop computer.</b> With the board <b>Desktop computer</b>, <b>Generate C</b> makes a program for macOS, Linux or Windows that runs
+the model in a real-time loop, and a shared library with a step function. The model's inports and outports travel over UDP, the serial
+blocks use a serial port of the computer, and CAN uses SocketCAN on Linux or UDP. The program counts the steps that end late (overruns);
+it can log every step to a CSV file, run faster than real time or as fast as it can. With live tuning on it answers on UDP: press
+<b>Live tuning</b> and connect to <code>udp://127.0.0.1:17725</code>. Its README.md lists the options.</p>
+<p><b>Real time.</b> Press <b>Real time</b> next to Simulate to run a fixed-step model paced to the clock, at the speed chosen next to it,
+to the stop time or until Stop. The plots scroll while it runs, and each change of a number in the diagram is taken between two
+steps; other changes wait for the next run. The bar above the plots shows the overruns (steps that ended late) and the load of a step.
+In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code>.</p>`,
     },
     {
       id: "export",

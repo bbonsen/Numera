@@ -14,11 +14,13 @@ mod lang_ode;
 pub mod library;
 pub mod model;
 pub mod ode;
+pub mod realtime;
 pub mod script;
 
 pub use codegen::{generate, generate_c, GeneratedCode};
 pub use engine::{simulate, simulate_observed, Compiled, SimResult, SimStats, STOPPED};
 pub use library::Libraries;
+pub use realtime::{simulate_realtime, RealTime, RtStats};
 pub use model::{flatten, Block, BlockKind, Model, Reset, Solver};
 
 use numera_core::{Error, Interpreter, Matrix, Value};
@@ -384,19 +386,57 @@ pub fn value_json(v: &Value, rows: bool) -> Result<serde_json::Value, String> {
     })
 }
 
+/// The options of `simulate` after the model: `"RealTime", speed` and `"Duration", seconds`.
+fn realtime_options(a: &[Value]) -> Result<Option<RealTime>, Error> {
+    if !a.len().is_multiple_of(2) {
+        return Err(Error::msg("simulate: options come in pairs, such as \"RealTime\", 1"));
+    }
+    let mut rt: Option<RealTime> = None;
+    let mut duration = None;
+    for pair in a.chunks(2) {
+        let name = pair[0].as_str()?.to_ascii_lowercase();
+        let v = &pair[1];
+        match name.as_str() {
+            "realtime" => {
+                // true or a speed; false or 0: as fast as possible
+                let speed = match v {
+                    Value::Bool(_) => if v.as_scalar()? != 0.0 { 1.0 } else { 0.0 },
+                    _ => v.as_scalar()?,
+                };
+                rt = (speed != 0.0).then(|| RealTime { speed, ..RealTime::default() });
+            }
+            "duration" => duration = Some(v.as_scalar()?),
+            _ => return Err(Error::msg(format!("simulate: unknown option `{}`; use RealTime or Duration", pair[0].as_str()?))),
+        }
+    }
+    if let Some(r) = rt.as_mut() {
+        r.duration = duration;
+    } else if duration.is_some() {
+        return Err(Error::msg("simulate: Duration is an option of real-time runs (\"RealTime\", 1)"));
+    }
+    Ok(rt)
+}
+
 /// Add `simulate` to the language:
-/// `[t, y, names] = simulate("model.nsim")`.
+/// `[t, y, names, info] = simulate("model.nsim", "RealTime", speed, "Duration", seconds)`.
 pub fn register(it: &mut Interpreter) {
     linearize::register(it);
     lang_ode::register(it);
     it.register(
         "simulate",
-        "[t, y] = simulate(\"model.nsim\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.",
+        "[t, y] = simulate(\"model.nsim\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.\n  [t, y, names, info] = simulate(\"model.nsim\", \"RealTime\", speed, \"Duration\", seconds) runs a fixed-step\n  model paced to the clock (speed 1: real time); info has steps, overruns, max_late, load and wall.",
         |it, a, nargout| {
             let src = a.first().ok_or_else(|| Error::msg("missing model file"))?.as_str()?.to_string();
+            let rt = realtime_options(&a[1..])?;
             // parameters may name variables of the caller's workspace
             let model = load_model_with(&src, Some(it)).map_err(Error::msg)?;
-            let r = simulate(&model).map_err(Error::msg)?;
+            let (r, stats) = match &rt {
+                Some(opts) => {
+                    let (r, s) = simulate_realtime(&model, opts, &mut |_, _| realtime::Control::Go).map_err(Error::msg)?;
+                    (r, Some(s))
+                }
+                None => (simulate(&model).map_err(Error::msg)?, None),
+            };
             save_logged(&model, &r, Some(it)).map_err(Error::msg)?;
             let n = r.t.len();
             let mut y = Matrix::zeros(n, r.signals.len());
@@ -408,6 +448,18 @@ pub fn register(it: &mut Interpreter) {
             let mut out = vec![Value::Num(Matrix::col_vec(r.t)), Value::Num(y)];
             if nargout >= 3 {
                 out.push(Value::Str(r.signals.keys().cloned().collect::<Vec<_>>().join(",")));
+            }
+            if nargout >= 4 {
+                let s = stats.unwrap_or_default();
+                let f = |k: &str, v: f64| (k.to_string(), Value::scalar(v));
+                out.push(Value::Struct(std::rc::Rc::new(numera_core::containers::StructArray::scalar(vec![
+                    f("steps", s.steps as f64),
+                    f("overruns", s.overruns as f64),
+                    f("max_late", s.max_late),
+                    f("load", s.load),
+                    f("max_load", s.max_load),
+                    f("wall", s.wall),
+                ]))));
             }
             Ok(out)
         },
