@@ -164,7 +164,7 @@ pub(crate) fn draw(fig: &Figure, sf: &Surface, s: &mut String, top: f64, w: f64,
     }
     if !sf.mesh {
         let id = super::fnv(sf.z.iter().map(|v| v.to_bits()).chain([index as u64, top.to_bits()]));
-        colorbar(s, &Colorbar { lo: z0, hi: z1, bands: None }, w - 70.0, top + head + 10.0, ah, id, fig.colormap);
+        colorbar(s, &Colorbar { lo: z0, hi: z1, bands: None }, w - 70.0, top + head + 10.0, ah, id, &fig.colormap);
     }
     if let Some(t) = &fig.title {
         s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 24.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));

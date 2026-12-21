@@ -20,7 +20,8 @@
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol pinv expm dot cross"],
     ["Polynomials, integrals & ODEs", "poly roots polyval conv trapz ode45"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
+    ["Images", "imread imwrite imshow image imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Typeset math", "latex show"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
@@ -193,8 +194,29 @@ cell or console line. <code>f = plot(x, y)</code> gives the figure's number: <co
 <code>saveas(f, "plot.png")</code> saves it.</p>
 <h3>Math in labels</h3>
 <p>Text between <code>$…$</code> is typeset as LaTeX: <code>title("$y = e^{-t/\\tau}$")</code>.</p>
+<h3>Colours and legends</h3>
+<pre class="ex">x = 0:0.1:6;
+hold on
+plot(x, sin(x), "Color", [0 0.45 0.74], "DisplayName", "measured")
+plot(x, sin(x) + 0.1 * randn(size(x)), "o", "Color", "#d95319", "DisplayName", "noisy")
+legend show</pre>
+<p><code>"Color"</code> takes a name (<code>"red"</code>, <code>"r"</code>), <code>"#rrggbb"</code>, <code>[r g b]</code>
+(0–1 or 0–255) or <code>[r g b a]</code> with transparency; an N×3 matrix colours N series in turn.
+<code>"DisplayName"</code> names a series for the legend. <code>colormap("plasma")</code> or
+<code>colormap(M)</code> with an N×3 matrix (e.g. <code>jet(8)</code>) colours surfaces, fields and images.</p>
+<p>Plots follow the app's light or dark theme on screen; files from <code>saveas</code>/<code>print</code> stay light.
+<code>theme("dark")</code> (or the <code>"theme"</code> option) fixes a figure's theme, in files too.</p>
+<h3>Images</h3>
+<pre class="ex">[X, Y] = meshgrid(linspace(-2, 2, 200));
+I = exp(-(X.^2 + Y.^2));
+imwrite(I, "blob.png");
+J = imread("blob.png");           % 0–255
+subplot(1, 2, 1); imshow(J)
+subplot(1, 2, 2); imshow(imfilter(J, fspecial("sobel"), "replicate"), []); colormap(hot)</pre>
+<p><code>imread</code> reads PNG, JPEG, TIFF, GIF, BMP and WebP: a grey image is a matrix, a colour image
+<code>{R, G, B}</code> (three matrices), with values 0–255 (16-bit files 0–65535).</p>
 <h3>Plot types</h3>
-<p>${"plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot semilogx semilogy loglog"
+<p>${"plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc imshow image heatmap surf mesh quiver polarplot semilogx semilogy loglog"
         .split(" ").map((n) => `<a href="#" data-goto="fn:${n}"><code>${n}</code></a>`).join(" ")}</p>`,
     },
     {

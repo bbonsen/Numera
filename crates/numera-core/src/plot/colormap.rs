@@ -7,10 +7,13 @@
 //! jet are the classic formula maps. A name ending in `_r` reverses a map.
 
 /// A sequential or diverging map from [0, 1] to colours.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Colormap {
     pub kind: MapKind,
     pub reversed: bool,
+    /// The colours of `colormap(M)`, an N×3 matrix: value t takes colour floor(t·N), as
+    /// MATLAB does (no blending). Overrides `kind`.
+    pub custom: Option<std::sync::Arc<Vec<Rgb>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,7 +32,7 @@ pub enum MapKind {
     Jet,
 }
 
-type Rgb = (u8, u8, u8);
+pub type Rgb = (u8, u8, u8);
 
 /// Tables sampled at 0, 0.1, …, 1 (matplotlib and ColorBrewer); values in between are
 /// interpolated linearly, which stays within a few levels of the full tables.
@@ -100,10 +103,23 @@ impl Colormap {
             "jet" => MapKind::Jet,
             _ => return None,
         };
-        Some(Colormap { kind, reversed })
+        Some(Colormap { kind, reversed, custom: None })
+    }
+
+    /// A map of these colours, from the lowest value to the highest.
+    pub fn from_colors(colors: Vec<Rgb>) -> Colormap {
+        Colormap { custom: Some(std::sync::Arc::new(colors)), ..Colormap::default() }
+    }
+
+    /// The colours of a custom map.
+    pub fn colors(&self) -> Option<&[Rgb]> {
+        self.custom.as_deref().map(Vec::as_slice)
     }
 
     pub fn name(&self) -> String {
+        if self.custom.is_some() {
+            return "custom".into();
+        }
         let base = NAMES[self.kind as usize];
         if self.reversed { format!("{base}_r") } else { base.to_string() }
     }
@@ -112,6 +128,9 @@ impl Colormap {
     pub fn rgb(&self, t: f64) -> Rgb {
         let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
         let t = if self.reversed { 1.0 - t } else { t };
+        if let Some(c) = self.colors().filter(|c| !c.is_empty()) {
+            return c[((t * c.len() as f64).floor() as usize).min(c.len() - 1)];
+        }
         match self.kind {
             MapKind::Viridis => table(&VIRIDIS, t),
             MapKind::Plasma => table(&PLASMA, t),

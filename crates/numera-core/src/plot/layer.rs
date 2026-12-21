@@ -84,6 +84,39 @@ pub struct Hist {
     pub label: Option<String>,
 }
 
+/// The pixels of a raster, row by row from the first.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pixels {
+    /// True colour: 4 bytes per pixel.
+    Rgba(Vec<u8>),
+    /// Values coloured with the figure's colormap from `lo` to `hi` when drawn (so a later
+    /// `colormap(...)` recolours them); NaN is transparent.
+    Scaled { values: Vec<f64>, lo: f64, hi: f64 },
+    /// Values 1, 2, … pick colours of the figure's colormap directly (`image(C)`): the
+    /// rows of a custom map, or 256 steps of a named one. NaN is transparent.
+    Indexed(Vec<f64>),
+}
+
+/// A pixel image (`imshow`, `image`). Pixel centres run from `x.0` to `x.1` and from
+/// `y.0` (row 1) to `y.1`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Raster {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Pixels,
+    pub x: (f64, f64),
+    pub y: (f64, f64),
+}
+
+impl Raster {
+    /// Outer edges [x0, x1, y0, y1] of the first and last pixels.
+    pub fn edges(&self) -> [f64; 4] {
+        let half = |(a, b): (f64, f64), n: usize| if n > 1 { (b - a) / (n - 1) as f64 / 2.0 } else { 0.5 };
+        let (hx, hy) = (half(self.x, self.width), half(self.y, self.height));
+        [self.x.0 - hx, self.x.1 + hx, self.y.0 - hy, self.y.1 + hy]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Layer {
     Field(Field),
@@ -93,6 +126,7 @@ pub enum Layer {
     Quiver(Quiver),
     ErrorBar(ErrorBar),
     Hist(Hist),
+    Raster(Raster),
 }
 
 fn span(v: &[f64]) -> (f64, f64) {
@@ -169,6 +203,10 @@ impl Layer {
                 let ((a, b), (_, d)) = (span(&h.edges), span(&h.counts));
                 [a, b, 0.0, d]
             }
+            Layer::Raster(r) => {
+                let [a, b, c, d] = r.edges();
+                [a.min(b), a.max(b), c.min(d), c.max(d)]
+            }
             Layer::Surface(_) | Layer::Pie(_) => return None,
         };
         b.iter().all(|v| v.is_finite()).then_some(b)
@@ -176,7 +214,7 @@ impl Layer {
 
     /// No padding around the data (fields fill the plot area).
     pub fn tight(&self) -> bool {
-        matches!(self, Layer::Field(_))
+        matches!(self, Layer::Field(_) | Layer::Raster(_))
     }
 
     /// The y range includes 0 (bars standing on the axis).
@@ -215,6 +253,13 @@ impl Layer {
             Layer::Quiver(q) => vec![&q.x, &q.y, &q.u, &q.v],
             Layer::ErrorBar(e) => vec![&e.x, &e.y, &e.err],
             Layer::Hist(h) => vec![&h.edges, &h.counts],
+            Layer::Raster(r) => {
+                return match &r.pixels {
+                    Pixels::Rgba(b) => super::fnv(b.chunks(8).map(|c| c.iter().fold(0u64, |a, &b| a << 8 | b as u64)).chain([r.width as u64])),
+                    Pixels::Scaled { values, lo, hi } => super::fnv(values.iter().chain([lo, hi]).map(|x| x.to_bits()).chain([r.width as u64])),
+                    Pixels::Indexed(values) => super::fnv(values.iter().map(|x| x.to_bits()).chain([r.width as u64, 1])),
+                }
+            }
         };
         super::fnv(v.into_iter().flatten().map(|x| x.to_bits()))
     }

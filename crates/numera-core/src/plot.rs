@@ -17,17 +17,18 @@ mod layer;
 mod marks;
 mod pie;
 mod polar;
+pub mod raster;
 mod style;
 mod surface;
 
-pub use colormap::{viridis, viridis_rgb, Colormap};
+pub use colormap::{viridis, viridis_rgb, Colormap, Rgb};
 
 /// The colormap names `colormap` accepts.
 pub fn colormap_names() -> &'static [&'static str] {
     colormap::NAMES
 }
 pub use marks::{box_stats, quantile};
-pub use layer::{Boxes, ErrorBar, Field, FieldKind, Hist, Layer, Pie, Quiver, Surface};
+pub use layer::{Boxes, ErrorBar, Field, FieldKind, Hist, Layer, Pie, Pixels, Quiver, Raster, Surface};
 pub use style::{parse_color, parse_linespec, Dash, Marker, Style};
 pub(crate) use style::parse_dash;
 
@@ -134,6 +135,8 @@ pub struct Figure {
     /// The layers were drawn before the series (`histogram`, `hold on`, `plot`): they come
     /// first in the legend and in the colour order.
     pub layers_first: bool,
+    /// No ticks, grid, frame or axis labels (`imshow`, `axis off`).
+    pub axes_off: bool,
     /// Light or dark axes, text and background, when the figure chose one
     /// (`theme("dark")`); None follows the display theme on screen and is light in files.
     pub theme: Option<Theme>,
@@ -405,6 +408,7 @@ impl Figure {
         }
         self.ytime = self.ytime.or(other.ytime);
         self.theme = self.theme.or(other.theme);
+        self.axes_off |= other.axes_off;
         if self.xticklabels.is_empty() {
             self.xticklabels = other.xticklabels;
         }
@@ -691,17 +695,17 @@ impl Figure {
         // left margin: room for the widest y tick label and the y-axis label
         let probe = self.make_axes(64.0, top, 100.0, 100.0);
         let ylab_chars = self.axis_ticks(false, probe.y0, probe.y1).2.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-        let ml = 64f64.max(36.0 + 6.8 * ylab_chars as f64);
-        let mr = 20.0 + if cbar.is_some() { 70.0 } else { 0.0 } + if outside { legend_width(&entries) + 14.0 } else { 0.0 };
-        let (mt, mb) = (top + if self.title.is_some() { 40.0 } else { 20.0 }, 52.0);
+        let ml = if self.axes_off { 12.0 } else { 64f64.max(36.0 + 6.8 * ylab_chars as f64) };
+        let mr = if self.axes_off { 12.0 } else { 20.0 } + if cbar.is_some() { 70.0 } else { 0.0 } + if outside { legend_width(&entries) + 14.0 } else { 0.0 };
+        let (mt, mb) = (top + if self.title.is_some() { 40.0 } else if self.axes_off { 12.0 } else { 20.0 }, if self.axes_off { 12.0 } else { 52.0 });
         let pw = (w - ml - mr).max(10.0);
         let ph = (h - (mt - top) - mb).max(10.0);
         let ax = self.make_axes(ml, mt, pw, ph);
 
         // grid & ticks
-        let (xt, xminor, xlabels) = self.axis_ticks(true, ax.x0, ax.x1);
-        let (yt, yminor, ylabels) = self.axis_ticks(false, ax.y0, ax.y1);
-        if self.grid {
+        let (xt, xminor, xlabels) = if self.axes_off { Default::default() } else { self.axis_ticks(true, ax.x0, ax.x1) };
+        let (yt, yminor, ylabels) = if self.axes_off { Default::default() } else { self.axis_ticks(false, ax.y0, ax.y1) };
+        if self.grid && !self.axes_off {
             for t in xminor {
                 let x = ax.fx(t);
                 let _ = write!(s, r##"<line x1="{x:.1}" y1="{mt}" x2="{x:.1}" y2="{:.1}" stroke="nm:minor"/>"##, mt + ph);
@@ -713,7 +717,7 @@ impl Figure {
         }
         for (t, l) in xt.iter().zip(&xlabels) {
             let x = ax.fx(*t);
-            if self.grid {
+            if self.grid && !self.axes_off {
                 let _ = write!(s, r##"<line x1="{x:.1}" y1="{mt}" x2="{x:.1}" y2="{:.1}" stroke="nm:grid"/>"##, mt + ph);
             }
             let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="nm:sub">{}</text>"##, mt + ph + 16.0, esc(l));
@@ -736,8 +740,10 @@ impl Figure {
         let _ = write!(s, r#"<clipPath id="c{id:x}"><rect x="{ml}" y="{mt}" width="{pw}" height="{ph}"/></clipPath><g clip-path="url(#c{id:x})">"#);
         // filled fields sit under everything else
         for l in &self.layers {
-            if let Layer::Field(f) = l {
-                field::draw(f, &ax, s, self.colormap);
+            match l {
+                Layer::Field(f) => field::draw(f, &ax, s, &self.colormap),
+                Layer::Raster(r) => raster::draw(r, &ax, s, &self.colormap),
+                _ => {}
             }
         }
         for (i, ser) in self.series.iter().enumerate() {
@@ -755,9 +761,11 @@ impl Figure {
             }
         }
         s.push_str("</g>");
-        let _ = write!(s, r##"<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="none" stroke="nm:frame"/>"##);
+        if !self.axes_off {
+            let _ = write!(s, r##"<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="none" stroke="nm:frame"/>"##);
+        }
         if let Some(cb) = &cbar {
-            field::colorbar(s, cb, ml + pw + 16.0, mt, ph, id, self.colormap);
+            field::colorbar(s, cb, ml + pw + 16.0, mt, ph, id, &self.colormap);
         }
         // an outside legend goes to the right of the colorbar
         let lpw = if outside && cbar.is_some() { pw + 70.0 } else { pw };
@@ -765,10 +773,10 @@ impl Figure {
         if let Some(t) = &self.title {
             s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + 24.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
         }
-        if let Some(t) = &self.xlabel {
+        if let Some(t) = self.xlabel.as_ref().filter(|_| !self.axes_off) {
             s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + h - 12.0), 12.0, Anchor::Middle, "nm:ink", ""));
         }
-        if let Some(t) = &self.ylabel {
+        if let Some(t) = self.ylabel.as_ref().filter(|_| !self.axes_off) {
             s.push_str(&svg_label(t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, "nm:ink", ""));
         }
         interact::axes_marker(s, &ax, path, self.xtime, self.ytime);

@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 faer = "0.24.4"
+flate2 = "1"
 numera-sym.workspace = true

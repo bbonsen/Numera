@@ -76,7 +76,7 @@ fn level_segment(t: &[P; 3], level: f64) -> Option<(P, P)> {
     (pts.len() == 2).then(|| (pts[0], pts[1]))
 }
 
-pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String, cmap: Colormap) {
+pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String, cmap: &Colormap) {
     let (lo, hi) = f.zrange();
     let norm = |v: f64| (v - lo) / (hi - lo);
     match f.kind {
@@ -179,7 +179,7 @@ fn fmt_value(v: f64) -> String {
 }
 
 /// Draw a vertical colorbar at x, from `top` down `h` pixels.
-pub(crate) fn colorbar(s: &mut String, cb: &Colorbar, x: f64, top: f64, h: f64, id: u64, cmap: Colormap) {
+pub(crate) fn colorbar(s: &mut String, cb: &Colorbar, x: f64, top: f64, h: f64, id: u64, cmap: &Colormap) {
     let w = 14.0;
     let (lo, hi) = (cb.lo, cb.hi);
     let y_of = |v: f64| top + h - (v - lo) / (hi - lo) * h;

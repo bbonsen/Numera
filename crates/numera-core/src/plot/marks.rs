@@ -16,9 +16,11 @@ pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str) {
                     continue;
                 }
                 let (top, hgt) = if y < base { (y, base - y) } else { (base, y - base) };
+                // narrow bars (many bins) get no outline, which would hide them
+                let outline = if (xb - xa).abs() >= 4.0 { r##" stroke="nm:bg" stroke-width="0.8""## } else { "" };
                 let _ = write!(
                     s,
-                    r##"<rect class="bin" x="{:.2}" y="{top:.2}" width="{:.2}" height="{hgt:.2}" fill="{col}" fill-opacity="0.8" stroke="nm:bg" stroke-width="0.8"/>"##,
+                    r##"<rect class="bin" x="{:.2}" y="{top:.2}" width="{:.2}" height="{hgt:.2}" fill="{col}" fill-opacity="0.8"{outline}/>"##,
                     xa.min(xb),
                     (xb - xa).abs()
                 );
@@ -52,7 +54,7 @@ pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str) {
         }
         Layer::Boxes(b) => draw_boxes(b, ax, s),
         Layer::Quiver(q) => draw_quiver(q, ax, s, col),
-        Layer::Field(_) | Layer::Surface(_) | Layer::Pie(_) => {}
+        Layer::Field(_) | Layer::Raster(_) | Layer::Surface(_) | Layer::Pie(_) => {}
     }
 }
 

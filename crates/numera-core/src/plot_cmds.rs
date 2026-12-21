@@ -256,6 +256,9 @@ fn is_option_key(s: &str) -> bool {
 }
 
 fn parse_colormap(v: &Value) -> Result<crate::plot::Colormap> {
+    if let Value::Num(m) = v {
+        return crate::imaging::colormap_of(m);
+    }
     let s = str_of(v, "the colormap")?;
     crate::plot::Colormap::parse(&s).ok_or_else(|| {
         Error::msg(format!("unknown colormap \"{s}\"")).hint(format!("use one of {}; add _r to reverse it, e.g. \"gray_r\"", crate::plot::colormap_names().join(", ")))
@@ -358,8 +361,10 @@ fn apply_axis(fig: &mut Figure, val: &Value) -> Result<()> {
                         fig.ylim = None;
                     }
                     "ij" => fig.yreverse = true,
+                    "off" => fig.axes_off = true,
+                    "on" => fig.axes_off = false,
                     "xy" => fig.yreverse = false,
-                    other => return Err(Error::msg(format!("unknown axis mode \"{other}\"")).hint("use equal, normal, tight, ij, xy, or limits [x0 x1 y0 y1]")),
+                    other => return Err(Error::msg(format!("unknown axis mode \"{other}\"")).hint("use equal, normal, tight, ij, xy, off, on, or limits [x0 x1 y0 y1]")),
                 }
             }
         }
@@ -395,6 +400,11 @@ fn apply_options(fig: &mut Figure, opts: &[Value], mut extra: impl FnMut(&mut Fi
         i += 2;
     }
     Ok(())
+}
+
+/// Options of `imshow` and `image` (the common plot options).
+pub(crate) fn apply_image_options(fig: &mut Figure, opts: &[Value]) -> Result<()> {
+    apply_options(fig, opts, no_extra)
 }
 
 fn no_extra(_: &mut Figure, _: &str, _: &Value) -> Result<bool> {
@@ -1239,11 +1249,17 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "colormap",
-        "colormap(name) — colours of the current figure's fields, surfaces and colorbar: viridis (default), plasma, inferno,\n  magma, cividis, RdBu, BrBG (diverging), gray, hot, cool, jet; add _r to reverse (\"gray_r\"). colormap() returns the name.\n  Also an option of every plot: surf(X, Y, Z, \"colormap\", \"plasma\").",
+        "colormap(name) — colours of the current figure's fields, surfaces and colorbar: viridis (default), plasma, inferno,\n  magma, cividis, RdBu, BrBG (diverging), gray, hot, cool, jet; add _r to reverse (\"gray_r\"). colormap() returns the name.\n  colormap(M) uses the rows of an N×3 matrix (0–1) as N colours, e.g. colormap(jet(8)) or colormap([0 0 1; 1 1 1; 1 0 0]);\n  M = colormap() then returns that matrix. Also an option of every plot: surf(X, Y, Z, \"colormap\", \"plasma\").",
         |it, a, nargout| {
             match a.as_slice() {
                 [] => {
-                    let name = it.current_axes().map(|f| f.colormap.name()).unwrap_or_else(|_| "viridis".into());
+                    let map = it.current_axes().map(|f| f.colormap.clone()).unwrap_or_default();
+                    if let (Some(c), true) = (map.colors(), nargout > 0) {
+                        let n = c.len();
+                        let data = (0..3).flat_map(|k| c.iter().map(move |rgb| [rgb.0, rgb.1, rgb.2][k] as f64 / 255.0)).collect();
+                        return Ok(vec![Value::Num(Matrix::new(n, 3, data))]);
+                    }
+                    let name = map.name();
                     if nargout > 0 { Ok(vec![Value::Str(name)]) } else { it.print(&format!("{name}\n")); none() }
                 }
                 [v] => {
