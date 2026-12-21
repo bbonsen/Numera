@@ -213,6 +213,7 @@ const HELP_GUIDES: &[(&str, &str)] = &[
     ("symbolic", "Symbolic Math"),
     ("optimization", "Optimization & Root Finding"),
     ("numerics", "Fitting, Interpolation & ODEs"),
+    ("pdes", "Sparse Matrices & PDEs"),
     ("control", "Control Systems"),
     ("signals", "Signal Processing"),
     ("simulation", "Simulation & C Code"),

@@ -133,6 +133,7 @@ impl Interpreter {
         crate::stats::register_all(&mut it);
         crate::optim::register(&mut it);
         crate::numtype::register(&mut it);
+        crate::sparse::cmds::register(&mut it);
         it
     }
 
@@ -553,6 +554,7 @@ impl Interpreter {
                     Value::Typed(t) => (0..t.m.cols)
                         .map(|c| crate::numtype::rewrap(t, Matrix::col_vec((0..t.m.rows).map(|r| t.m.get(r, c)).collect())))
                         .collect(),
+                    Value::Sparse(sp) => (0..sp.cols).map(|c| crate::sparse::cmds::index(sp, &[Idx::All, Idx::List(vec![c], vec![1, 1])])).collect::<Result<_>>()?,
                     Value::Char(s) => s.chars().map(|c| Value::Char(c.to_string())).collect(),
                     // a character matrix: one column at a time, like a matrix
                     Value::CharMat(m) => (0..m.cols).map(|c| crate::value::char_value(&Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect()))).collect(),
@@ -755,6 +757,7 @@ impl Interpreter {
                 v @ (Value::Char(_) | Value::CharMat(_)) => crate::value::char_value(&v.to_matrix()?.transpose()),
                 v if v.dims().len() > 2 => return Err(Error::msg("Transpose is not defined for arrays with more than two dimensions").hint("use permute(A, [2 1 3]) to swap the first two dimensions")),
                 Value::Typed(t) => crate::numtype::rewrap(&t, t.m.transpose()),
+                Value::Sparse(sp) => crate::sparse::value(sp.transpose()),
                 v => Value::Num(v.to_matrix()?.transpose()),
             },
             Expr::Call(callee, args) => {
@@ -1285,6 +1288,10 @@ impl Interpreter {
             let idx = self.index_value(&Value::Num(crate::symbolic::index_matrix(s.rows, s.cols)), args)?;
             return Ok(crate::symbolic::pick(s, idx.as_matrix()?));
         }
+        if let Value::Sparse(sp) = v {
+            let idx = self.resolve_index(args, &[sp.rows, sp.cols])?;
+            return crate::sparse::cmds::index(sp, &idx);
+        }
         if let Value::Typed(t) = v {
             let m = self.index_value(&Value::Num(t.m.clone()), args)?.to_matrix()?;
             return Ok(crate::numtype::rewrap(t, m));
@@ -1320,7 +1327,7 @@ impl Interpreter {
             // borrowed, not copied: x(k) in a loop must not copy x
             Value::Bool(m) => (m, false, true),
             Value::Num(m) => (m, false, false),
-            Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) | Value::Handle(_) | Value::Typed(_) => unreachable!(),
+            Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) | Value::Handle(_) | Value::Typed(_) | Value::Sparse(_) => unreachable!(),
             Value::Sys(g) => {
                 let (p, m) = g.io();
                 let idx = self.resolve_index(args, &[p, m])?;
@@ -1637,6 +1644,15 @@ impl Interpreter {
             let im = self.assign_index(cur_im, args, Value::Num(rhs_im))?.to_matrix()?;
             return Ok(crate::complex::complex_val(re, im));
         }
+        if let Some(Value::Sparse(sp)) = &cur {
+            if !matches!(rhs, Value::Complex(_)) && !args.is_empty() && args.len() <= 2 {
+                let idx = self.resolve_index(args, &[sp.rows, sp.cols])?;
+                return crate::sparse::cmds::assign(sp, &idx, &rhs);
+            }
+        }
+        if matches!(rhs, Value::Sparse(_)) {
+            return self.assign_index(cur, args, crate::sparse::full_value(&rhs));
+        }
         if matches!(cur, Some(Value::Typed(_))) || matches!(rhs, Value::Typed(_)) {
             // assign as doubles; the variable keeps its class
             let class = crate::numtype::assign_class(&cur, &rhs);
@@ -1792,6 +1808,9 @@ pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
     if let Some(r) = crate::numtype::binary(op, a, b) {
         return r;
     }
+    if let Some(r) = crate::sparse::binary(op, a, b) {
+        return r;
+    }
     if matches!(a, Value::Complex(_)) || matches!(b, Value::Complex(_)) {
         return crate::complex::binary(op, a, b);
     }
@@ -1854,6 +1873,10 @@ fn unary(op: UnOp, v: Value) -> Result<Value> {
         UnOp::Plus => v,
         op if matches!(v, Value::Typed(_)) => match &v {
             Value::Typed(t) => crate::numtype::unary(op, t),
+            _ => unreachable!(),
+        },
+        UnOp::Neg if matches!(v, Value::Sparse(_)) => match &v {
+            Value::Sparse(sp) => crate::sparse::negate(sp),
             _ => unreachable!(),
         },
         UnOp::Neg if matches!(v, Value::Sys(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,

@@ -1,0 +1,167 @@
+# PDEs: sparse matrices, pdepe and finite differences
+
+*A tour of roadmap phase 8: sparse matrices and their solvers, the 1-D PDE solver `pdepe`,
+and finite differences on rectangular grids with sparse matrices and `ode15s`. Each result
+is checked against an exact solution.*
+
+## Sparse matrices
+
+A sparse matrix stores only its non-zeros. The 1-D second-difference matrix has three
+diagonals; `spdiags` puts the columns of a matrix on chosen diagonals.
+
+```numera
+n = 6;
+e = ones(n, 1);
+T = spdiags([-e 2*e -e], -1:1, n, n);
+full(T)
+fprintf("%d non-zeros of %d entries, issparse = %d\n", nnz(T), numel(T), issparse(T));
+```
+
+Sparse matrices keep their form through `+ - * .* '`, indexing and `kron`. The 2-D
+Laplacian on an n×n grid is a Kronecker sum of the 1-D one: for n = 100 it has 10 000 rows
+but under 50 000 non-zeros.
+
+```numera
+n = 100;
+h = 1 / (n + 1);
+e = ones(n, 1);
+T = spdiags([-e 2*e -e], -1:1, n, n) / h^2;
+I = speye(n);
+A = kron(I, T) + kron(T, I);
+fprintf("A is %d×%d with %d non-zeros (%.3f%% full)\n", size(A, 1), size(A, 2), nnz(A), 100 * nnz(A) / numel(A));
+```
+
+## Poisson's equation
+
+−∇²u = 2π² sin(πx) sin(πy) on the unit square with u = 0 on the boundary has the exact
+solution u = sin(πx) sin(πy). `A \ b` uses a sparse Cholesky factorization here (A is
+symmetric with a positive diagonal); the error is O(h²).
+
+```numera
+x = (1:n) * h;
+[X, Y] = meshgrid(x, x);
+f = 2 * pi^2 * sin(pi * X) .* sin(pi * Y);
+u = A \ f(:);
+U = reshape(u, n, n);
+fprintf("max error %.2e (h^2 = %.2e)\n", max(abs(U(:) - sin(pi * X(:)) .* sin(pi * Y(:)))), h^2);
+contourf(X, Y, U, "title", "Poisson: u = sin(πx) sin(πy)", "axis", "equal")
+```
+
+For larger problems an iterative solver needs only products with A. Take a uniform load
+b = 1: conjugate gradients with an incomplete Cholesky preconditioner (`ichol`) need far
+fewer iterations than without one.
+
+```numera
+b = ones(n^2, 1);
+ud = A \ b;
+L = ichol(A);
+[u1, flag1, rel1, it1] = pcg(A, b, 1e-8, 1000, L, L');
+[u0, flag0, rel0, it0] = pcg(A, b, 1e-8, 1000);
+fprintf("pcg with ichol: %d iterations (flag %d), without: %d iterations (flag %d)\n", it1, flag1, it0, flag0);
+fprintf("difference to the direct solution: %.1e\n", norm(u1 - ud) / norm(ud));
+```
+
+(With the sine right-hand side above, plain CG would finish in one iteration: that f is an
+exact eigenvector of the discrete Laplacian.)
+
+`gmres` and `bicgstab` do the same for non-symmetric matrices (with `ilu` as preconditioner).
+`eigs` finds a few eigenvalues: the smallest of the 2-D Laplacian approach π²(i² + j²).
+
+```numera
+d = eigs(A, 4, "smallestabs");
+exact = pi^2 * [2; 5; 5; 8];
+disp([d exact])
+```
+
+## The heat equation with pdepe
+
+`pdepe` solves c·uₜ = x⁻ᵐ(xᵐ f)ₓ + s in one space dimension. The heat equation uₜ = uₓₓ
+on [0, 1] with u = 0 at both ends (p = u, q = 0) and u(x, 0) = sin(πx) decays as
+exp(−π²t) sin(πx).
+
+```numera
+heat = @(x, t, u, dudx) deal(1, dudx, 0);      % c, f, s
+ic = @(x) sin(pi * x);
+bc = @(xl, ul, xr, ur, t) deal(ul, 0, ur, 0);   % pl, ql, pr, qr
+x = linspace(0, 1, 41);
+t = linspace(0, 0.5, 26);
+sol = pdepe(0, heat, ic, bc, x, t);
+exact = exp(-pi^2 * t') * sin(pi * x);
+fprintf("max error %.2e\n", max(abs(sol(:) - exact(:))));
+surf(x, t, sol, "title", "Heat equation: pdepe", "xlabel", "x", "ylabel", "t")
+```
+
+The ends can also be insulated (zero flux: p = 0, q = 1), and m = 1 or 2 solves in a
+cylinder or a sphere. Here a ball cools through its surface, held at u = 0:
+
+```numera
+r = linspace(0, 1, 41);
+ball = pdepe(2, heat, @(r) 1, @(rl, ul, rr, ur, t) deal(0, 1, ur, 0), r, t);
+plot(t, ball(:, 1), t, ball(:, 21), "title", "Cooling ball", "xlabel", "t")
+legend("centre", "r = 1/2")
+```
+
+## Finite differences with sparse matrices and ode15s
+
+On a grid, a PDE becomes a system of ODEs (the method of lines): write the spatial
+derivatives as sparse matrices and hand du/dt to `ode15s`, giving the matrix as the
+Jacobian.
+
+**Advection–diffusion** uₜ + a·uₓ = D·uₓₓ on [0, 1] with central differences carries a
+Gaussian pulse to the right while it spreads; on an infinite line the exact solution stays
+Gaussian. Central differences stay free of wiggles while the grid Péclet number a·h/(2D)
+is below 1.
+
+```numera
+n = 300;
+x = linspace(0, 1, n + 2)';
+xi = x(2:end-1);
+h = x(2) - x(1);
+a = 1; D = 2e-3;
+fprintf("grid Péclet number %.2f\n", a * h / (2 * D));
+e = ones(n, 1);
+Dxx = spdiags([e -2*e e], -1:1, n, n) / h^2;
+Dx = spdiags([-e e], [-1 1], n, n) / (2*h);
+J = D * Dxx - a * Dx;
+gauss = @(x, t) exp(-(x - 0.2 - a*t).^2 / (4*D*t + 0.005)) * sqrt(0.005 / (4*D*t + 0.005));
+opts = odeset("Jacobian", J, "RelTol", 1e-6, "AbsTol", 1e-8);
+[t, U] = ode15s(@(t, u) J * u, linspace(0, 0.5, 26), gauss(xi, 0), opts);
+fprintf("max error at t = 0.5: %.2e\n", max(abs(U(end, :)' - gauss(xi, 0.5))));
+surf(xi, t, U, "title", "Advection–diffusion", "xlabel", "x", "ylabel", "t")
+```
+
+**The wave equation** uₜₜ = c²uₓₓ becomes a first-order system for (u, v = uₜ). A standing
+wave sin(πx)·cos(cπt) comes back after one period 2/c.
+
+```numera
+n = 100;
+x = linspace(0, 1, n + 2)';
+xi = x(2:end-1);
+h = x(2) - x(1);
+c = 1;
+e = ones(n, 1);
+L = spdiags([e -2*e e], -1:1, n, n) / h^2;
+W = [sparse(n, n), speye(n); c^2 * L, sparse(n, n)];
+opts = odeset("RelTol", 1e-8, "AbsTol", 1e-10);
+[t, Y] = ode45(@(t, y) W * y, linspace(0, 2, 41), [sin(pi * xi); zeros(n, 1)], opts);
+fprintf("after one period: max |u - u0| = %.2e\n", max(abs(Y(end, 1:n)' - sin(pi * xi))));
+surf(xi, t, Y(:, 1:n), "title", "Wave equation: a standing wave", "xlabel", "x", "ylabel", "t")
+```
+
+**Heat in two dimensions** uₜ = ∇²u on the unit square: `numgrid` numbers the interior
+points and `delsq` gives the matching 5-point Laplacian (−∇² times h²). The mode
+sin(πx) sin(2πy) decays as exp(−5π²t).
+
+```numera
+m = 32;
+G = numgrid("S", m + 2);
+h = 1 / (m + 1);
+K = -delsq(G) / h^2;
+[X, Y] = meshgrid((1:m) * h);
+u0 = sin(pi * X) .* sin(2 * pi * Y);
+opts = odeset("Jacobian", K, "RelTol", 1e-6, "AbsTol", 1e-8);
+[t, U] = ode15s(@(t, u) K * u, [0 0.01 0.02], u0(:), opts);
+Uend = reshape(U(end, :), m, m);
+fprintf("max error at t = 0.02: %.2e\n", max(abs(Uend(:) - exp(-5 * pi^2 * 0.02) * u0(:))));
+contourf(X, Y, Uend, "title", "2-D heat at t = 0.02", "axis", "equal")
+```

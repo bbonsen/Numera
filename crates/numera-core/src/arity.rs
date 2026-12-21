@@ -23,6 +23,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "odeget" | "deval" => 3,
         "ode45" | "ode23" | "ode23s" | "ode15s" => 4,
         "odeset" => return Some(None),
+        // 1-D PDEs (numera-sim's pdepe)
+        "pdeval" => 4,
+        "pdepe" => return Some(None),
         "interp1" | "interp2" | "griddedInterpolant" | "integral" | "quadgk" | "integral2" | "integral3" => return Some(None),
         "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "toc" | "lasterr" | "path" | "gcf" | "inputParser" => 0,
         // containers.Map, inputParser and type checks (language)
@@ -52,13 +55,24 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "hsvd" | "allmargin" | "simulate" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "ischar" | "isfinite" | "isinf" | "digits" |
         "hankelsv" | "hinfnorm" | "colormap" | "theme" | "im2double" | "rgb2gray" | "imread" | "viridis" | "plasma" | "inferno" | "magma" | "cividis" | "gray" | "hot" | "cool" | "jet" | "robstab" | "wcgain" | "frdata" => 1,
         "findop" | "trim" => 2,
+        // sparse matrices and iterative solvers (phase 8)
+        "full" | "issparse" | "nnz" | "nzmax" | "nonzeros" | "spones" | "delsq" => 1,
+        "speye" | "spfun" | "numgrid" | "ilu" | "sprandsym" => 2,
+        "spalloc" | "sprand" | "sprandn" | "find" => 3,
+        "spdiags" => 4,
+        "sparse" => 6,
+        "ichol" => 2,
+        "gallery" => 5,
+        "pcg" | "bicgstab" => 7,
+        "gmres" => 8,
+        "eigs" | "svds" => return Some(None),
         // linear algebra (phase 1b)
         "sqrtm" | "logm" | "vander" | "compan" | "hilb" | "magic" => 1,
         "triu" | "tril" | "null" | "orth" | "rref" | "schur" | "hess" | "ldl" | "balance" | "funm" | "givens" | "subspace" | "lsqnonneg" | "toeplitz" | "hankel" => 2,
         "qr" | "qz" | "sylvester" | "linsolve" | "lsqminnorm" | "circshift" => 3,
         "linearize" => 5,
         "frestimate" => 4,
-        "round" | "size" | "diag" | "find" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
+        "round" | "size" | "diag" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
         "dot" | "cross" | "norm" | "rank" | "roots" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
         "histcounts" | "meshgrid" | "sym" | "collect" | "solve" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |

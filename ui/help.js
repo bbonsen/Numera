@@ -29,6 +29,9 @@
     ["Polynomials & fitting", "poly roots polyval polyfit polyder polyint conv deconv residue"],
     ["Interpolation", "interp1 interp2 spline pchip makima ppval mkpp unmkpp griddedInterpolant"],
     ["Integrals & ODEs", "trapz cumtrapz integral quadgk integral2 integral3 ode45 ode23 ode23s ode15s odeset odeget deval"],
+    ["Sparse matrices", "sparse full issparse nnz nzmax nonzeros spones spfun speye spalloc spdiags sprand sprandn sprandsym numgrid delsq gallery ichol ilu"],
+    ["Iterative solvers & eigs", "pcg gmres bicgstab eigs svds"],
+    ["PDEs", "pdepe pdeval"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon optimset optimget optimoptions"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
@@ -450,6 +453,62 @@ plot(t, y(:, 1))</pre>
 <code>"Mass"</code> matrix and an optional <code>"Jacobian"</code>). An <code>"Events"</code> function
 <code>[value, isterminal, direction] = f(t, y)</code> finds when value crosses zero; <code>[t, y, te, ye, ie] = ode45(...)</code>
 returns them. <code>sol = ode45(...)</code> gives a struct for <code>deval(sol, t)</code>.</p>`,
+    },
+    {
+      id: "pdes",
+      title: "Sparse matrices & PDEs",
+      html: `
+<h3>Sparse matrices</h3>
+<p>A sparse matrix stores only its non-zeros. Build one with <code>sparse(i, j, v, m, n)</code> (duplicates are summed),
+<code>speye</code>, <code>spdiags</code> or <code>sparse(A)</code>; <code>full</code> converts back. Sparse matrices keep their form through
+<code>+ - * .* '</code>, scaling, indexing, <code>kron</code>, <code>diag</code>, <code>tril</code>/<code>triu</code> and <code>sum</code>;
+a sparse times a full matrix is full. <code>A\b</code> factors a sparse <code>A</code> with a sparse Cholesky (symmetric, positive
+diagonal), LU (square) or QR (tall, least squares). Other functions see the full matrix.</p>
+<pre class="ex">n = 100; h = 1/(n+1); e = ones(n, 1);
+T = spdiags([-e 2*e -e], -1:1, n, n) / h^2;   % -d²/dx²
+A = kron(speye(n), T) + kron(T, speye(n));    % -∇² on an n×n grid
+nnz(A)
+[X, Y] = meshgrid((1:n)*h);
+u = A \ (2*pi^2*sin(pi*X(:)).*sin(pi*Y(:)));   % exact: sin(πx) sin(πy)
+contourf(X, Y, reshape(u, n, n))</pre>
+<p><code>numgrid("S", n)</code> numbers the points of a square (also <code>"L"</code>, <code>"D"</code>, <code>"C"</code>) and <code>delsq(G)</code> gives the
+5-point Laplacian on them; <code>gallery("poisson", n)</code> and <code>gallery("tridiag", n)</code> are shortcuts.</p>
+<h3>Iterative solvers and a few eigenvalues</h3>
+<p><code>pcg</code> (symmetric positive definite), <code>gmres</code> and <code>bicgstab</code> take MATLAB's arguments
+<code>(A, b, tol, maxit, M1, M2, x0)</code> (<code>gmres</code> has <code>restart</code> third) and return
+<code>[x, flag, relres, iter, resvec]</code>. A and the preconditioner may be function handles. Incomplete factorizations make
+good preconditioners: <code>L = ichol(A)</code>, <code>[L, U] = ilu(A)</code>.</p>
+<pre class="ex">b = ones(n^2, 1);
+L = ichol(A);
+[x, flag, relres, iter] = pcg(A, b, 1e-8, 500, L, L')
+d = eigs(A, 4, "smallestabs")   % ≈ π²·[2 5 5 8]
+s = svds(A, 3)</pre>
+<p><code>eigs(A, k, sigma)</code>: sigma <code>"largestabs"</code> (default), <code>"smallestabs"</code>, <code>"largestreal"</code>,
+<code>"smallestreal"</code> or a number (eigenvalues nearest it, by shift-invert with a sparse LU).</p>
+<h3>1-D PDEs with pdepe</h3>
+<p><code>sol = pdepe(m, pdefun, icfun, bcfun, xmesh, tspan)</code> solves
+c·u<sub>t</sub> = x<sup>−m</sup>(x<sup>m</sup>f)<sub>x</sub> + s for x in [a, b] (m = 0 slab, 1 cylinder, 2 sphere), with
+<code>[c, f, s] = pdefun(x, t, u, dudx)</code>, <code>u0 = icfun(x)</code> and boundary conditions p + q·f = 0 from
+<code>[pl, ql, pr, qr] = bcfun(xl, ul, xr, ur, t)</code> (q = 0 fixes u). c = 0 makes an equation elliptic.
+<code>sol(i, j, k)</code> is component k at <code>tspan(i)</code> and <code>xmesh(j)</code>.</p>
+<pre class="ex">x = linspace(0, 1, 41); t = linspace(0, 0.5, 26);
+sol = pdepe(0, @(x,t,u,dudx) deal(1, dudx, 0), @(x) sin(pi*x), ...
+            @(xl,ul,xr,ur,t) deal(ul, 0, ur, 0), x, t);
+max(max(abs(sol - exp(-pi^2*t') * sin(pi*x))))   % exact: exp(-π²t) sin(πx)
+surf(x, t, sol)</pre>
+<p><code>pdeval(m, xmesh, sol(i, :, k), xout)</code> interpolates a solution. Options from <code>odeset</code>: RelTol, AbsTol,
+MaxStep, InitialStep.</p>
+<h3>Finite differences on grids</h3>
+<p>For the heat, wave and advection–diffusion equations on rectangular grids, write the spatial derivatives as sparse
+matrices (the method of lines) and integrate in time with <code>ode15s</code> (stiff) or <code>ode45</code>; give a constant
+Jacobian with <code>odeset("Jacobian", J)</code>. Poisson's equation is one sparse solve (above).</p>
+<pre class="ex">n = 200; x = linspace(0, 1, n+2)'; xi = x(2:end-1); h = x(2) - x(1);
+e = ones(n, 1); D = 2e-3; a = 1;
+J = D*spdiags([e -2*e e], -1:1, n, n)/h^2 - a*spdiags([-e e], [-1 1], n, n)/(2*h);
+[t, U] = ode15s(@(t, u) J*u, linspace(0, 0.5, 26), exp(-(xi - 0.2).^2/0.005), odeset("Jacobian", J));
+surf(xi, t, U)</pre>
+<p>The wave equation u<sub>tt</sub> = c²u<sub>xx</sub> becomes <code>[u; v]' = [0 I; c²L 0]·[u; v]</code>. See
+<code>examples/pdes.nmd</code> for all of these checked against exact solutions.</p>`,
     },
     {
       id: "control",

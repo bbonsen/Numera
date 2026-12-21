@@ -13,6 +13,7 @@ pub mod firmware;
 mod lang_ode;
 pub mod model;
 pub mod ode;
+mod pdepe;
 pub mod script;
 
 pub use codegen::{generate, generate_c, GeneratedCode};
@@ -320,6 +321,7 @@ pub fn value_json(v: &Value, rows: bool) -> Result<serde_json::Value, String> {
 pub fn register(it: &mut Interpreter) {
     linearize::register(it);
     lang_ode::register(it);
+    pdepe::register(it);
     it.register(
         "simulate",
         "[t, y] = simulate(\"model.nmodel.json\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.",
