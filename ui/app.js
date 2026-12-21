@@ -1295,7 +1295,8 @@ $("#btnNew").addEventListener("click", newNotebook);
 $("#btnNewScript").addEventListener("click", newScript);
 $("#btnNewModel").addEventListener("click", () => ModelView.create());
 $("#btnOpen").addEventListener("click", openNotebook);
-$("#btnSave").addEventListener("click", () => saveNotebook(false));
+// Save saves the side in use, as Ctrl/⌘ S does: the block diagram when it is in view
+$("#btnSave").addEventListener("click", () => fileCommand("save"));
 $("#btnExport").addEventListener("click", exportDocument);
 $("#btnRunAll").addEventListener("click", runAll);
 $("#btnStop").addEventListener("click", stopRun);
@@ -1509,8 +1510,124 @@ function chatContext(peek) {
 // The File menu and the keyboard shortcuts. A key press can arrive twice, from the page and
 // from the menu's own shortcut, depending on the platform: the second one is ignored.
 let lastPane = "notebook";
-document.addEventListener("pointerdown", (e) => (lastPane = e.target.closest?.(".me") ? "model" : e.target.closest?.("#notebook, .doc-tabs, .console") ? "notebook" : lastPane), true);
-document.addEventListener("focusin", (e) => (lastPane = e.target.closest?.(".me") ? "model" : e.target.closest?.("#notebook, .console") ? "notebook" : lastPane));
+document.addEventListener("pointerdown", (e) => { lastPane = e.target.closest?.(".me") ? "model" : e.target.closest?.("#notebook, .doc-tabs, .console") ? "notebook" : lastPane; Toolbar.update(); }, true);
+document.addEventListener("focusin", (e) => { lastPane = e.target.closest?.(".me") ? "model" : e.target.closest?.("#notebook, .console") ? "notebook" : lastPane; Toolbar.update(); });
+
+// The toolbar shows the buttons of the side in use: the notebook or script, or the block
+// diagram (side by side: the side used last). Buttons that do not fit, from the end, go into
+// the More menu; their names stay under the icons. Run all and Simulate go there last.
+const Toolbar = (() => {
+  const nav = $(".toolbar .actions");
+  const more = $("#btnMore");
+  let menu = null;
+  let queued = false;
+  // the toolbar's own items in order, the diagram's group opened up
+  const items = () => [...nav.children].flatMap((e) => (e.id === "modelActions" ? [...e.children] : [e]));
+  const shown = (e) => e.getClientRects().length > 0;
+  function active() {
+    const view = document.body.dataset.view;
+    return view === "model" || (view === "both" && lastPane === "model") ? "model" : "notebook";
+  }
+  function layout() {
+    queued = false;
+    const side = active();
+    if (document.body.dataset.active !== side) document.body.dataset.active = side;
+    const all = items();
+    for (const e of all) e.classList.remove("ovf", "off");
+    more.hidden = true;
+    tidy(all);
+    if (nav.scrollWidth > nav.clientWidth + 1) {
+      more.hidden = false;
+      // from the end, but Run all and Simulate last of all
+      const vis = all.filter(shown);
+      const order = [...vis.filter((e) => e.classList.contains("primary")), ...vis.filter((e) => !e.classList.contains("primary"))];
+      while (order.length && nav.scrollWidth > nav.clientWidth + 1) order.pop().classList.add("ovf");
+      tidy(all);
+    }
+    observer.takeRecords(); // our own changes
+    if (menu) fillMenu();
+  }
+  // no separator at either end or next to another one
+  function tidy(all) {
+    let prevSep = null, any = false;
+    for (const e of all) {
+      if (e.classList.contains("ovf") || !shown(e)) continue;
+      if (e.classList.contains("sep")) {
+        if (!any || prevSep) e.classList.add("off");
+        else prevSep = e;
+      } else { prevSep = null; any = true; }
+    }
+    prevSep?.classList.add("off");
+  }
+  function update() {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(layout);
+  }
+
+  // The menu: the hidden buttons, each with its icon and name; a click presses the button.
+  function fillMenu() {
+    menu.textContent = "";
+    let sep = false;
+    for (const e of items()) {
+      if (!e.classList.contains("ovf")) continue;
+      if (e.classList.contains("sep")) { sep = menu.children.length > 0; continue; }
+      if (sep) { menu.appendChild(document.createElement("hr")); sep = false; }
+      if (e.classList.contains("me-rt")) {
+        // the real-time options: copies that set the real ones
+        const copy = e.cloneNode(true);
+        copy.querySelectorAll("select").forEach((c, i) => {
+          const orig = e.querySelectorAll("select")[i];
+          c.value = orig.value;
+          c.addEventListener("change", () => { orig.value = c.value; orig.dispatchEvent(new Event("change", { bubbles: true })); });
+        });
+        menu.appendChild(copy);
+        continue;
+      }
+      const b = document.createElement("button");
+      b.type = "button";
+      b.setAttribute("role", "menuitem");
+      b.title = e.title;
+      b.disabled = e.disabled;
+      if (e.hasAttribute("aria-pressed")) b.setAttribute("aria-pressed", e.getAttribute("aria-pressed"));
+      const icon = e.querySelector("svg")?.cloneNode(true);
+      if (icon) b.appendChild(icon);
+      b.append(e.querySelector(".lbl")?.textContent || e.getAttribute("aria-label") || "");
+      b.addEventListener("click", () => { closeMenu(); e.click(); });
+      menu.appendChild(b);
+    }
+    if (!menu.children.length) closeMenu();
+  }
+  function openMenu() {
+    menu = document.createElement("div");
+    menu.className = "more-menu";
+    menu.setAttribute("role", "menu");
+    document.body.appendChild(menu);
+    fillMenu();
+    if (!menu) return;
+    const r = more.getBoundingClientRect();
+    menu.style.top = `${r.bottom + 4}px`;
+    menu.style.left = `${Math.max(8, Math.min(r.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 8))}px`;
+    more.setAttribute("aria-expanded", "true");
+    menu.querySelector("button")?.focus();
+  }
+  function closeMenu() {
+    menu?.remove();
+    menu = null;
+    more.setAttribute("aria-expanded", "false");
+  }
+  more.addEventListener("click", () => (menu ? closeMenu() : openMenu()));
+  document.addEventListener("pointerdown", (e) => { if (menu && !menu.contains(e.target) && !more.contains(e.target)) closeMenu(); }, true);
+  document.addEventListener("keydown", (e) => { if (menu && e.key === "Escape") { e.stopPropagation(); closeMenu(); more.focus(); } }, true);
+
+  // again when the window, the view, or a button (Stop, Live tuning, Real time) changes
+  const observer = new MutationObserver(update);
+  observer.observe(nav, { subtree: true, childList: true, attributes: true, attributeFilter: ["class", "disabled", "hidden"] });
+  observer.observe(document.body, { attributes: true, attributeFilter: ["data-view", "data-split"] });
+  window.addEventListener("resize", update);
+  update();
+  return { update };
+})();
 let lastCommand = "";
 let lastCommandAt = 0;
 function fileCommand(cmd) {
