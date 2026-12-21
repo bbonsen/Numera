@@ -20,6 +20,7 @@
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol pinv expm dot cross"],
     ["Polynomials, integrals & ODEs", "poly roots polyval conv trapz ode45"],
+    ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit lsqnonneg linprog quadprog fmincon optimset optimget optimoptions"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
     ["Typeset math", "latex show"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
@@ -253,6 +254,43 @@ gradient(x^2*a, [x a])</pre>
 <p>Systems return a struct (<code>S.x</code>), or one column per unknown with
 <code>[xs, as] = solve(...)</code>. <code>syms f(x, y)</code> declares an unknown function of
 several variables.</p>`,
+    },
+    {
+      id: "optimization",
+      title: "Optimization & root finding",
+      html: `
+<p>The solvers follow MATLAB's: each takes a function handle and a start point and returns
+<code>[x, fval, exitflag, output]</code>. An <code>exitflag</code> above 0 means success, 0 that a limit was
+reached, below 0 that something failed; <code>output.message</code> says what happened.</p>
+<pre class="ex">x = fzero(@(x) x.^3 - 2*x - 5, 2)          % a root near 2
+x = fzero(@cos, [1 2])                      % a root in a bracket
+[x, fval] = fminbnd(@(x) x.^3 - 2*x, 0, 2)  % minimum on an interval</pre>
+<h3>Unconstrained minimization</h3>
+<pre class="ex">rb = @(x) 100*(x(2) - x(1)^2)^2 + (1 - x(1))^2;
+[x, fval, flag, out] = fminsearch(rb, [-1.2 1])   % no derivatives (Nelder–Mead)
+x = fminunc(rb, [-1.2; 1])                         % quasi-Newton (BFGS)</pre>
+<p>With <code>optimoptions("fminunc", "SpecifyObjectiveGradient", true)</code> the function returns
+<code>[f, g]</code> and no finite differences are needed.</p>
+<h3>Equations and curve fitting</h3>
+<pre class="ex">F = @(x) [2*x(1) - x(2) - exp(-x(1)); -x(1) + 2*x(2) - exp(-x(2))];
+x = fsolve(F, [-5; -5])
+xd = 0:0.5:5; yd = 3*exp(-0.7*xd) + 0.5 + 0.02*randn(size(xd));
+p = lsqcurvefit(@(p, x) p(1)*exp(-p(2)*x) + p(3), [1 1 0], xd, yd)</pre>
+<p><code>lsqnonlin(F, x0, lb, ub)</code> minimizes <code>sum(F(x).^2)</code>; <code>lsqnonneg(C, d)</code> solves
+<code>C*x ≈ d</code> with <code>x &gt;= 0</code>.</p>
+<h3>Constraints</h3>
+<p>Constraints are given as <code>A*x &lt;= b</code>, <code>Aeq*x = beq</code>, <code>lb &lt;= x &lt;= ub</code> and,
+for <code>fmincon</code>, <code>[c, ceq] = nonlcon(x)</code> with <code>c &lt;= 0</code>, <code>ceq = 0</code>.
+Use <code>[]</code> for any that are absent. The fifth output, <code>lambda</code>, holds the Lagrange multipliers.</p>
+<pre class="ex">x = linprog([-3 -5], [1 0; 0 2; 3 2], [4 12 18], [], [], [0 0], [])
+x = quadprog([1 -1; -1 2], [-2; -6], [1 1; -1 2; 2 1], [2; 2; 3])
+x = fmincon(rb, [0 0], [], [], [], [], [], [], @(x) deal(x(1)^2 + x(2)^2 - 1, []))</pre>
+<h3>Options</h3>
+<p><code>optimset("TolX", 1e-8, "Display", "iter")</code> uses the classic names, <code>optimoptions("fminunc",
+"StepTolerance", 1e-8)</code> the newer ones; every solver reads both. <code>Display</code> is
+<code>"notify"</code> by default (a message only when a solver fails); <code>"iter"</code> prints progress and
+<code>"final"</code> the exit message. <code>OutputFcn</code> is called as <code>stop = f(x, optimValues, state)</code>
+and stops the solver by returning true.</p>`,
     },
     {
       id: "control",

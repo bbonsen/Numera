@@ -368,3 +368,16 @@ fn argument_checks() {
     let it = run("[x, fv, flag] = fmincon(@(x) x, 1, [], [], [], [], 2, 1, [], optimset('Display', 'off'));");
     assert_eq!(num(&it, "flag"), [-2.0]);
 }
+
+#[test]
+fn example_notebook_runs() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/optimization.nmd");
+    let src = std::fs::read_to_string(path).unwrap();
+    let figs = std::env::temp_dir().join(format!("numera-optim-nb-{}", std::process::id()));
+    std::fs::create_dir_all(&figs).unwrap();
+    let mut it = Interpreter::new();
+    let report = numera_core::notebook::run(&src, &mut it, &figs, "figs").unwrap();
+    assert_eq!(report.failed, None, "{}", report.markdown);
+    assert!(report.markdown.contains("profit = 36"), "{}", report.markdown);
+    let _ = std::fs::remove_dir_all(&figs);
+}
