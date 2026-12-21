@@ -632,6 +632,15 @@ initial state, a steady state or a simulated time, and puts the system into the 
 L = linearize("motor_speed.nsim", op);  % between the model's linearization points
 margin(L)
 H = frestimate("motor_speed.nsim", logspace(-1, 2, 20));  % by simulation, at the same points</pre>
+<p><b>Block libraries.</b> Make your own blocks: select some blocks (or a subsystem) and press <b>Save as library block…</b>.
+Give the block a name, a title, an icon text and its <b>parameters</b> (<code>Kp = 1  % gain</code>, one per line); the inner blocks'
+parameters use those names. Each library is a section of the palette, below the built-in blocks: drag its blocks in like any other and
+set the parameters of each instance (a number or an expression of workspace variables; empty takes the default).
+Double-click an instance, or press <b>Edit library block</b>, to open the block itself; saving it updates the library, and models
+pick up the change. A library is a folder of <code>.nblock</code> files (or one <code>.nlib</code> file): share it by copying it into
+a library folder — <code>blocks</code> next to the model, the user library folder, or another folder set in
+<b>Settings ▸ Block libraries</b>. A model keeps a copy of each library block it uses, so it still opens, runs and generates C
+when the library is missing (the block shows ⚠). See <code>examples/library_demo.nsim</code>.</p>
 <p><b>State charts.</b> Double-click a state-machine block to edit it. Drop a state onto another (or drag it there) to make it a
 substate; a state with substates has <b>exclusive</b> substates (one active, starting at the initial one) or <b>parallel</b> ones
 (all active, dashed borders), and a <b>history</b> junction (H: resume the last substate, H*: all of them). Actions can

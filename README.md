@@ -31,7 +31,7 @@ and an MCP server for AI agents.**
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures; `{{x}}` in the text shows a variable's value as typeset math (symbolic results, numbers, matrices) as computed above it, refreshed on every run and kept in exports |
 | Export | Notebooks to **PDF** (typeset with Typst, built in: no TeX needed) and **ODT** for LibreOffice/Word with editable formulas, from `numera notebook export` or the app's **Export…** button, which asks for the format and whether to include the code |
 | Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, multiport switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, transport delay, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, display, LED, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (substates, parallel states, history junctions, transitions with events, guards, `after`/`every`, entry/during/exit actions, local and output events between states and charts, exactly located triggers); parameters may be workspace expressions; linearization (`findop`/`trim` operating points, `linearize` to an `ss` between linearization points, exact delays; `frestimate` by simulation) |
-| Block editor | Graphical editor for `.nsim` in the app: searchable block library with icons, drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor (nested and parallel states, the active states animated after a run), undo, pan/zoom, Simulate (plots that update while it runs, with Stop) and Generate C; several diagrams in tabs; blocks turn in quarter turns (R); select several blocks (Shift click or drag) and copy, cut and paste them with their wires; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
+| Block editor | Graphical editor for `.nsim` in the app: searchable block library with icons, your own block libraries (each a palette section; save a selection as a library block and edit it), drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor (nested and parallel states, the active states animated after a run), undo, pan/zoom, Simulate (plots that update while it runs, with Stop) and Generate C; several diagrams in tabs; blocks turn in quarter turns (R); select several blocks (Shift click or drag) and copy, cut and paste them with their wires; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
 | Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial, I²C, SPI and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
@@ -327,6 +327,28 @@ A model file looks like this (`pos` is only used by the editor):
 Subsystems are blocks of `"type": "subsystem"` with their own `blocks` and `connections`; their
 `inport`/`outport` blocks are the subsystem's ports, in order. Connect to `"ctrl:2"` (input 2)
 and from `"ctrl:2"` (output 2); the same holds for demux outputs.
+
+**Block libraries.** Your own blocks live in libraries, each a section of the editor's palette. A
+library block is a masked subsystem: a small model with inports and outports, an icon, and
+parameters set on each instance. In the editor, select blocks (or a subsystem) and choose **Save as
+library block…**; double-click an instance or press **Edit library block** to change the block, and
+save it to update every model that uses it. A library is a folder of `.nblock` files (with an
+optional `library.json`: name, description, author, version) or a single `.nlib` file, so sharing one
+is copying it into a library folder: `blocks/` next to your model, the user library folder (default
+`~/Numera/blocks`, set in Settings ▸ Block libraries), or another folder added there.
+
+```json
+{ "id": "plant", "type": "library_block", "library": "mechatronics", "block": "msd",
+  "params": { "m": 2, "k": "k_spring" }, "copy": { "…": "the block definition" } }
+```
+
+An instance links to its library and keeps a copy of the block. When the library is found its
+current version is used; when it is missing the model still opens, simulates and generates C from the
+copy, with a warning. Parameters are expressions in the model's workspace; inside the block only its
+own parameters and the values its `init` code defines are visible, which keeps libraries
+self-contained. See `examples/library_demo.nsim` and its library in `examples/blocks/mechatronics`
+(a mass-spring-damper and a PI controller with anti-windup); the file format is described in
+`crates/numera-sim/src/library.rs`.
 
 Signals can be vectors: a constant `"value": [1, 2, 3]`, an integrator with a vector `x0`, a
 mux, or a state space block with several inputs or outputs. Element-wise blocks (gain, sum,

@@ -136,6 +136,7 @@
           <label class="check"><input type="checkbox" name="rememberConsole"${values.rememberConsole ? " checked" : ""}> Remember the console height</label>
         </fieldset>
         <fieldset class="path-settings" id="pathSettings"></fieldset>
+        <fieldset class="lib-settings" id="libSettings"></fieldset>
         <fieldset class="ai-settings" id="aiSettings"></fieldset>
         <div class="settings-foot">
           <button type="button" data-act="reset">Reset to defaults</button>
@@ -179,6 +180,47 @@
     renderPath(form.querySelector("#pathSettings"));
     // the AI assistant fills its own part: its settings live in a file, not here (chat.js)
     window.NumeraChat?.renderSettings(form.querySelector("#aiSettings"));
+    renderLibraries(form.querySelector("#libSettings"));
+  }
+
+  // Block libraries: kept by the kernel in libraries.json (the simulator and the command line
+  // read them too), not in localStorage.
+  async function renderLibraries(box) {
+    if (!box || typeof call !== "function") return;
+    let cfg;
+    try { cfg = await call("library_settings"); } catch { box.remove(); return; }
+    const app = window.NumeraApp || {};
+    box.innerHTML = `
+      <legend>Block libraries</legend>
+      <p class="hint">Each library is a folder of blocks (or a .nlib file); it shows as a section of the block editor's palette. Libraries in a <code>blocks</code> folder next to a model are found too.</p>
+      <label class="row stacked">User library folder
+        <div class="folder-row">
+          <input name="libUser" value="${esc(cfg.user_folder || "")}" placeholder="${esc(cfg.default_user_folder || "~/Numera/blocks")}" spellcheck="false" autocomplete="off">
+          ${app.pickFolder ? `<button type="button" data-lib="browse" title="Choose a folder">Browse…</button>` : ""}
+        </div>
+      </label>
+      <label class="row stacked">More library folders (one per line)
+        <textarea name="libFolders" rows="2" spellcheck="false" placeholder="/path/to/shared/blocks">${esc((cfg.folders || []).join("\n"))}</textarea>
+      </label>`;
+    const user = box.querySelector("[name=libUser]"), more = box.querySelector("[name=libFolders]");
+    const save = async () => {
+      try {
+        await call("library_settings_set", { user_folder: user.value.trim(), folders: more.value.split("\n").map((x) => x.trim()).filter(Boolean) });
+        window.NumeraModelEditor?.reloadLibraries?.();
+      } catch (e) {
+        window.toast?.(String(e), true);
+      }
+    };
+    // the form's own change handler ignores these names
+    user.addEventListener("change", save);
+    more.addEventListener("change", save);
+    box.querySelector("[data-lib=browse]")?.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const p = await app.pickFolder();
+      if (!p) return;
+      user.value = p;
+      save();
+    });
   }
 
   // ------------------------------------------------------------ function search path

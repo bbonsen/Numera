@@ -1,0 +1,875 @@
+{
+  "name": "library_demo",
+  "dt": 0.005,
+  "t_end": 8,
+  "solver": "rk4",
+  "init": "c_plant = 4;  % parameters of the library blocks can be workspace expressions",
+  "blocks": [
+    {
+      "id": "force",
+      "pos": [
+        40,
+        60
+      ],
+      "type": "step",
+      "time": 0.5,
+      "before": 0,
+      "after": 1
+    },
+    {
+      "id": "soft",
+      "pos": [
+        220,
+        20
+      ],
+      "type": "library_block",
+      "library": "mechatronics",
+      "block": "msd",
+      "params": {
+        "k": 2,
+        "c": 0.2
+      },
+      "copy": {
+        "format": 1,
+        "name": "msd",
+        "mask": {
+          "title": "Mass-spring-damper",
+          "description": "m·x'' + c·x' + k·x = F. Input: force F [N]. Outputs: position x [m] and velocity v [m/s].",
+          "icon": "m·k·c",
+          "image": "M1 12h3l1.5-4 3 8 3-8 3 8 1.5-4H18M18 7h5v10h-5z",
+          "params": [
+            {
+              "name": "m",
+              "label": "mass [kg]",
+              "default": 1
+            },
+            {
+              "name": "c",
+              "label": "damping [N·s/m]",
+              "default": 0.5
+            },
+            {
+              "name": "k",
+              "label": "stiffness [N/m]",
+              "default": 4
+            },
+            {
+              "name": "x0",
+              "label": "initial position [m]",
+              "default": 0
+            },
+            {
+              "name": "v0",
+              "label": "initial velocity [m/s]",
+              "default": 0
+            }
+          ]
+        },
+        "dt": 0.01,
+        "t_end": 10,
+        "blocks": [
+          {
+            "id": "F",
+            "pos": [
+              40,
+              100
+            ],
+            "type": "inport",
+            "value": 1
+          },
+          {
+            "id": "net",
+            "pos": [
+              180,
+              100
+            ],
+            "type": "sum",
+            "signs": "+--"
+          },
+          {
+            "id": "inv_m",
+            "pos": [
+              320,
+              100
+            ],
+            "type": "gain",
+            "k": "1/m"
+          },
+          {
+            "id": "vel",
+            "pos": [
+              460,
+              100
+            ],
+            "type": "integrator",
+            "x0": "v0"
+          },
+          {
+            "id": "pos",
+            "pos": [
+              600,
+              100
+            ],
+            "type": "integrator",
+            "x0": "x0"
+          },
+          {
+            "id": "damper",
+            "pos": [
+              460,
+              220
+            ],
+            "type": "gain",
+            "k": "c",
+            "rotation": 180
+          },
+          {
+            "id": "spring",
+            "pos": [
+              460,
+              320
+            ],
+            "type": "gain",
+            "k": "k",
+            "rotation": 180
+          },
+          {
+            "id": "x",
+            "pos": [
+              760,
+              100
+            ],
+            "type": "outport"
+          },
+          {
+            "id": "v",
+            "pos": [
+              760,
+              200
+            ],
+            "type": "outport"
+          }
+        ],
+        "connections": [
+          [
+            "F",
+            "net:1"
+          ],
+          [
+            "damper",
+            "net:2"
+          ],
+          [
+            "spring",
+            "net:3"
+          ],
+          [
+            "net",
+            "inv_m:1"
+          ],
+          [
+            "inv_m",
+            "vel:1"
+          ],
+          [
+            "vel",
+            "pos:1"
+          ],
+          [
+            "vel",
+            "damper:1"
+          ],
+          [
+            "pos",
+            "spring:1"
+          ],
+          [
+            "pos",
+            "x:1"
+          ],
+          [
+            "vel",
+            "v:1"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "stiff",
+      "pos": [
+        220,
+        140
+      ],
+      "type": "library_block",
+      "library": "mechatronics",
+      "block": "msd",
+      "params": {
+        "k": 20,
+        "c": 0.2
+      },
+      "copy": {
+        "format": 1,
+        "name": "msd",
+        "mask": {
+          "title": "Mass-spring-damper",
+          "description": "m·x'' + c·x' + k·x = F. Input: force F [N]. Outputs: position x [m] and velocity v [m/s].",
+          "icon": "m·k·c",
+          "image": "M1 12h3l1.5-4 3 8 3-8 3 8 1.5-4H18M18 7h5v10h-5z",
+          "params": [
+            {
+              "name": "m",
+              "label": "mass [kg]",
+              "default": 1
+            },
+            {
+              "name": "c",
+              "label": "damping [N·s/m]",
+              "default": 0.5
+            },
+            {
+              "name": "k",
+              "label": "stiffness [N/m]",
+              "default": 4
+            },
+            {
+              "name": "x0",
+              "label": "initial position [m]",
+              "default": 0
+            },
+            {
+              "name": "v0",
+              "label": "initial velocity [m/s]",
+              "default": 0
+            }
+          ]
+        },
+        "dt": 0.01,
+        "t_end": 10,
+        "blocks": [
+          {
+            "id": "F",
+            "pos": [
+              40,
+              100
+            ],
+            "type": "inport",
+            "value": 1
+          },
+          {
+            "id": "net",
+            "pos": [
+              180,
+              100
+            ],
+            "type": "sum",
+            "signs": "+--"
+          },
+          {
+            "id": "inv_m",
+            "pos": [
+              320,
+              100
+            ],
+            "type": "gain",
+            "k": "1/m"
+          },
+          {
+            "id": "vel",
+            "pos": [
+              460,
+              100
+            ],
+            "type": "integrator",
+            "x0": "v0"
+          },
+          {
+            "id": "pos",
+            "pos": [
+              600,
+              100
+            ],
+            "type": "integrator",
+            "x0": "x0"
+          },
+          {
+            "id": "damper",
+            "pos": [
+              460,
+              220
+            ],
+            "type": "gain",
+            "k": "c",
+            "rotation": 180
+          },
+          {
+            "id": "spring",
+            "pos": [
+              460,
+              320
+            ],
+            "type": "gain",
+            "k": "k",
+            "rotation": 180
+          },
+          {
+            "id": "x",
+            "pos": [
+              760,
+              100
+            ],
+            "type": "outport"
+          },
+          {
+            "id": "v",
+            "pos": [
+              760,
+              200
+            ],
+            "type": "outport"
+          }
+        ],
+        "connections": [
+          [
+            "F",
+            "net:1"
+          ],
+          [
+            "damper",
+            "net:2"
+          ],
+          [
+            "spring",
+            "net:3"
+          ],
+          [
+            "net",
+            "inv_m:1"
+          ],
+          [
+            "inv_m",
+            "vel:1"
+          ],
+          [
+            "vel",
+            "pos:1"
+          ],
+          [
+            "vel",
+            "damper:1"
+          ],
+          [
+            "pos",
+            "spring:1"
+          ],
+          [
+            "pos",
+            "x:1"
+          ],
+          [
+            "vel",
+            "v:1"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "springs",
+      "pos": [
+        440,
+        70
+      ],
+      "type": "mux",
+      "inputs": 2
+    },
+    {
+      "id": "positions",
+      "pos": [
+        600,
+        70
+      ],
+      "type": "scope"
+    },
+    {
+      "id": "ref",
+      "pos": [
+        40,
+        320
+      ],
+      "type": "step",
+      "time": 0.5,
+      "before": 0,
+      "after": 1
+    },
+    {
+      "id": "err",
+      "pos": [
+        200,
+        320
+      ],
+      "type": "sum",
+      "signs": "+-"
+    },
+    {
+      "id": "ctrl",
+      "pos": [
+        340,
+        300
+      ],
+      "type": "library_block",
+      "library": "mechatronics",
+      "block": "pi_aw",
+      "params": {
+        "Kp": 4,
+        "Ki": 4,
+        "umin": -6,
+        "umax": 6
+      },
+      "copy": {
+        "format": 1,
+        "name": "pi_aw",
+        "mask": {
+          "title": "PI controller (anti-windup)",
+          "description": "u = sat(Kp·e + ∫(Ki·e + Kaw·(u − v)) dt): a PI controller whose integrator is held back by back-calculation while the output saturates.",
+          "icon": "PI",
+          "image": "M2 20h5l4-14h11",
+          "params": [
+            {
+              "name": "Kp",
+              "label": "proportional gain",
+              "default": 1
+            },
+            {
+              "name": "Ki",
+              "label": "integral gain [1/s]",
+              "default": 1
+            },
+            {
+              "name": "umin",
+              "label": "lower output limit",
+              "default": -1
+            },
+            {
+              "name": "umax",
+              "label": "upper output limit",
+              "default": 1
+            },
+            {
+              "name": "Kaw",
+              "label": "anti-windup gain (default Ki/Kp)",
+              "default": "Ki/Kp"
+            },
+            {
+              "name": "I0",
+              "label": "initial integrator value",
+              "default": 0
+            }
+          ]
+        },
+        "dt": 0.01,
+        "t_end": 10,
+        "blocks": [
+          {
+            "id": "e",
+            "pos": [
+              40,
+              60
+            ],
+            "type": "inport",
+            "value": 1
+          },
+          {
+            "id": "kp",
+            "pos": [
+              200,
+              40
+            ],
+            "type": "gain",
+            "k": "Kp"
+          },
+          {
+            "id": "ki",
+            "pos": [
+              200,
+              160
+            ],
+            "type": "gain",
+            "k": "Ki"
+          },
+          {
+            "id": "isum",
+            "pos": [
+              340,
+              160
+            ],
+            "type": "sum",
+            "signs": "++"
+          },
+          {
+            "id": "integ",
+            "pos": [
+              480,
+              160
+            ],
+            "type": "integrator",
+            "x0": "I0"
+          },
+          {
+            "id": "v",
+            "pos": [
+              620,
+              60
+            ],
+            "type": "sum",
+            "signs": "++"
+          },
+          {
+            "id": "sat",
+            "pos": [
+              760,
+              60
+            ],
+            "type": "saturation",
+            "lower": "umin",
+            "upper": "umax"
+          },
+          {
+            "id": "diff",
+            "pos": [
+              760,
+              260
+            ],
+            "type": "sum",
+            "signs": "+-",
+            "rotation": 180
+          },
+          {
+            "id": "kaw",
+            "pos": [
+              480,
+              260
+            ],
+            "type": "gain",
+            "k": "Kaw",
+            "rotation": 180
+          },
+          {
+            "id": "u",
+            "pos": [
+              920,
+              60
+            ],
+            "type": "outport"
+          }
+        ],
+        "connections": [
+          [
+            "e",
+            "kp:1"
+          ],
+          [
+            "e",
+            "ki:1"
+          ],
+          [
+            "ki",
+            "isum:1"
+          ],
+          [
+            "kaw",
+            "isum:2"
+          ],
+          [
+            "isum",
+            "integ:1"
+          ],
+          [
+            "kp",
+            "v:1"
+          ],
+          [
+            "integ",
+            "v:2"
+          ],
+          [
+            "v",
+            "sat:1"
+          ],
+          [
+            "sat",
+            "diff:1"
+          ],
+          [
+            "v",
+            "diff:2"
+          ],
+          [
+            "diff",
+            "kaw:1"
+          ],
+          [
+            "sat",
+            "u:1"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "plant",
+      "pos": [
+        560,
+        300
+      ],
+      "type": "library_block",
+      "library": "mechatronics",
+      "block": "msd",
+      "params": {
+        "m": 1,
+        "c": "c_plant",
+        "k": 4
+      },
+      "copy": {
+        "format": 1,
+        "name": "msd",
+        "mask": {
+          "title": "Mass-spring-damper",
+          "description": "m·x'' + c·x' + k·x = F. Input: force F [N]. Outputs: position x [m] and velocity v [m/s].",
+          "icon": "m·k·c",
+          "image": "M1 12h3l1.5-4 3 8 3-8 3 8 1.5-4H18M18 7h5v10h-5z",
+          "params": [
+            {
+              "name": "m",
+              "label": "mass [kg]",
+              "default": 1
+            },
+            {
+              "name": "c",
+              "label": "damping [N·s/m]",
+              "default": 0.5
+            },
+            {
+              "name": "k",
+              "label": "stiffness [N/m]",
+              "default": 4
+            },
+            {
+              "name": "x0",
+              "label": "initial position [m]",
+              "default": 0
+            },
+            {
+              "name": "v0",
+              "label": "initial velocity [m/s]",
+              "default": 0
+            }
+          ]
+        },
+        "dt": 0.01,
+        "t_end": 10,
+        "blocks": [
+          {
+            "id": "F",
+            "pos": [
+              40,
+              100
+            ],
+            "type": "inport",
+            "value": 1
+          },
+          {
+            "id": "net",
+            "pos": [
+              180,
+              100
+            ],
+            "type": "sum",
+            "signs": "+--"
+          },
+          {
+            "id": "inv_m",
+            "pos": [
+              320,
+              100
+            ],
+            "type": "gain",
+            "k": "1/m"
+          },
+          {
+            "id": "vel",
+            "pos": [
+              460,
+              100
+            ],
+            "type": "integrator",
+            "x0": "v0"
+          },
+          {
+            "id": "pos",
+            "pos": [
+              600,
+              100
+            ],
+            "type": "integrator",
+            "x0": "x0"
+          },
+          {
+            "id": "damper",
+            "pos": [
+              460,
+              220
+            ],
+            "type": "gain",
+            "k": "c",
+            "rotation": 180
+          },
+          {
+            "id": "spring",
+            "pos": [
+              460,
+              320
+            ],
+            "type": "gain",
+            "k": "k",
+            "rotation": 180
+          },
+          {
+            "id": "x",
+            "pos": [
+              760,
+              100
+            ],
+            "type": "outport"
+          },
+          {
+            "id": "v",
+            "pos": [
+              760,
+              200
+            ],
+            "type": "outport"
+          }
+        ],
+        "connections": [
+          [
+            "F",
+            "net:1"
+          ],
+          [
+            "damper",
+            "net:2"
+          ],
+          [
+            "spring",
+            "net:3"
+          ],
+          [
+            "net",
+            "inv_m:1"
+          ],
+          [
+            "inv_m",
+            "vel:1"
+          ],
+          [
+            "vel",
+            "pos:1"
+          ],
+          [
+            "vel",
+            "damper:1"
+          ],
+          [
+            "pos",
+            "spring:1"
+          ],
+          [
+            "pos",
+            "x:1"
+          ],
+          [
+            "vel",
+            "v:1"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "loop",
+      "pos": [
+        780,
+        320
+      ],
+      "type": "mux",
+      "inputs": 2
+    },
+    {
+      "id": "tracking",
+      "pos": [
+        940,
+        320
+      ],
+      "type": "scope"
+    },
+    {
+      "id": "y",
+      "pos": [
+        780,
+        440
+      ],
+      "type": "outport"
+    }
+  ],
+  "connections": [
+    [
+      "force",
+      "soft:1"
+    ],
+    [
+      "force",
+      "stiff:1"
+    ],
+    [
+      "soft:1",
+      "springs:1"
+    ],
+    [
+      "stiff:1",
+      "springs:2"
+    ],
+    [
+      "springs",
+      "positions:1"
+    ],
+    [
+      "ref",
+      "err:1"
+    ],
+    [
+      "plant:1",
+      "err:2"
+    ],
+    [
+      "err",
+      "ctrl:1"
+    ],
+    [
+      "ctrl",
+      "plant:1"
+    ],
+    [
+      "ref",
+      "loop:1"
+    ],
+    [
+      "plant:1",
+      "loop:2"
+    ],
+    [
+      "loop",
+      "tracking:1"
+    ],
+    [
+      "plant:1",
+      "y:1"
+    ]
+  ]
+}
