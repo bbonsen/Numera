@@ -1,7 +1,7 @@
 # Phase 9: physical modelling — plan
 
-Status: M1 (the core) and M2 (index reduction and initialization) are built — see "M1 as
-built" and "M2 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
+Status: M1 (the core), M2 (index reduction and initialization) and M3 (the editor) are built —
+see "M1 as built", "M2 as built" and "M3 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
 phase 9.
 
 Decided (2026-12-21): a Modelica-like component language; the first release covers the
@@ -289,6 +289,43 @@ Tests: a loop of three capacitors (C1 and C2 start at 1 V, so C3 at −2 V, and 
 holds throughout), two rigidly joined inertias against the exact speed, the Cartesian pendulum
 (index 3) against θ″ = −(g/L) sin θ to 1e-8 with no drift of the rod length, a steady start
 with a constant and a driven source, `initial equation` and `fixed = true`.
+
+### M3 as built
+
+- **Catalog** (`physical::catalog`, kernel command `physical_components`): per component its
+  description, domain, symbol name (`icon` annotation), the parameter shown next to the symbol
+  (`label`), its physical ports with their domains, its signal inputs and outputs, and its
+  parameters with defaults, units and descriptions. The editor builds its palette, symbols and
+  properties from it.
+- **Symbols** (`ui/physical.js`, pure functions, tested in Node): each symbol is drawn in its
+  own frame with its ports at named places on the edges; `rotation` turns it with its ports,
+  texts stay upright. Resistor (zigzag), capacitor, inductor, ground, sources and voltmeter
+  upright (p on top) as on a schematic, ammeter, EMF; hatched wall, mass, coil spring, dashpot,
+  spring and damper in parallel, force arrow, position source, inertia disk, torque arrow, and
+  round sensors marked s, v, f, φ, ω, τ. The value is written beside the symbol with an SI
+  prefix where the unit takes one (`10 µF`, `4.7 kΩ`) or as `c = 2000 N/m`; the value and the
+  name go on sides without ports.
+- **Editor** (`ui/model-editor.js`): a component's type is its capitalized name. Physical ports
+  are squares in the domain's colour (electrical blue, translational green, rotational orange),
+  signal ports the usual circles. Dragging from a square port to another adds a link; dropping
+  on a link joins the nearer end's node; a port of another domain is refused with a message.
+  Links are drawn in the domain's colour with a dot where several meet, routed with one or two
+  corners around the blocks; they are selected, deleted, renamed with their blocks, copied and
+  pasted with them, and undone like wires. Palette groups per domain; the properties panel
+  shows each parameter with its unit, description and default; the model panel has the
+  physical start (start values or steady state).
+- **Assistant**: the block catalog it is given lists the components with their ports, and its
+  diagram changes take `link` and `unlink` operations.
+- **Library**: `Position` (a flange follows a signal), for driving a mechanism by a prescribed
+  motion such as a road profile.
+- **Examples**: `examples/rc_filter.nsim` (square wave through R into C), `examples/dc_motor.nsim`
+  (PI speed control of a motor built from R, L, EMF, inertia and friction) and
+  `examples/quarter_car.nsim` (tyre, wheel, suspension and body over a bump); tests run each
+  and check the result (the RC exponentials, the motor at its setpoint, the body's overshoot
+  and return).
+- Not yet: scopes on network variables by name (a sensor gives any voltage, current, position
+  or speed as a signal meanwhile; moved to M5), dragging link routes by hand, components inside
+  subsystems, the IEC rectangle for resistors as a setting.
 
 ## 6. Risks
 

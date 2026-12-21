@@ -1,0 +1,32 @@
+{
+  "name": "rc_filter",
+  "dt": 0.0001,
+  "t_end": 0.12,
+  "solver": "rodas4",
+  "notes": [
+    { "text": "RC low-pass filter: a 5 V square wave through 1 kΩ into 10 µF (τ = RC = 10 ms)", "pos": [20, 0], "size": "large" }
+  ],
+  "blocks": [
+    { "id": "square", "type": "pulse", "amplitude": 5, "period": 0.04, "duty": 0.5, "delay": 0, "pos": [20, 90] },
+    { "id": "V1", "type": "SignalVoltage", "pos": [170, 78] },
+    { "id": "GND1", "type": "Ground", "pos": [172, 190] },
+    { "id": "R1", "type": "Resistor", "R": 1000, "pos": [240, 40] },
+    { "id": "C1", "type": "Capacitor", "C": 1e-5, "rotation": 90, "pos": [343, 100] },
+    { "id": "GND2", "type": "Ground", "pos": [340, 190] },
+    { "id": "Vm1", "type": "VoltageSensor", "pos": [450, 100] },
+    { "id": "GND3", "type": "Ground", "pos": [452, 210] },
+    { "id": "v_C", "type": "scope", "pos": [550, 112] }
+  ],
+  "connections": [
+    ["square", "V1"],
+    ["Vm1", "v_C"]
+  ],
+  "links": [
+    ["V1.n", "GND1.p"],
+    ["V1.p", "R1.p"],
+    ["R1.n", "C1.p"],
+    ["C1.n", "GND2.p"],
+    ["Vm1.p", "C1.p"],
+    ["Vm1.n", "GND3.p"]
+  ]
+}

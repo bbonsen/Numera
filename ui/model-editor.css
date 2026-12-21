@@ -277,3 +277,29 @@ body.model-window { display: block; }
 .me-dialog .hint { color: var(--muted); font-size: 11.5px; }
 .me-dialog .err { color: var(--error); font-size: 12px; min-height: 1em; margin-top: 6px; }
 .me-dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+
+/* physical components: drawn as their symbols, square ports in their domain's colour */
+.me-block .phys-hit { fill: transparent; stroke: none; }
+.me-block.phys.selected .phys-hit { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.2; stroke-dasharray: 4 3; }
+.me-block.phys.unknown .phys-hit { stroke: #e03131; stroke-dasharray: 4 3; }
+.me-block .sym, .phys-icon .sym { fill: none; stroke: var(--text); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.me-block .sym.thick, .phys-icon .sym.thick { stroke-width: 3; }
+.me-block .sym.fill, .phys-icon .sym.fill { fill: var(--panel); }
+.me-block .sym.solid, .phys-icon .sym.solid { fill: var(--text); stroke: none; }
+.me-block.phys.selected .sym { stroke: var(--accent); }
+.me-block.phys.selected .sym.solid { fill: var(--accent); }
+.me-block .sym-text { font: 600 13px var(--sans); fill: var(--text); pointer-events: none; }
+.phys-icon .sym-text { font: 600 16px var(--sans); fill: currentColor; }
+.phys-icon .sym { stroke: currentColor; stroke-width: 3.5; }
+.phys-icon .sym.thick { stroke-width: 6; }
+.phys-icon .sym.solid { fill: currentColor; }
+.me-block .phys-value { font: 11px var(--mono); fill: var(--text); pointer-events: none; }
+.me-block.phys .bid { pointer-events: none; }
+.me-pport { stroke: var(--panel); stroke-width: 1.2; cursor: crosshair; }
+.me-pport:not(.connected) { fill-opacity: .45; }
+.me-pport:hover, .me-pport.target { stroke: var(--text); stroke-width: 2; fill-opacity: 1; }
+.me-link { fill: none; stroke: var(--text); stroke-width: 2; stroke-linejoin: round; }
+.me-link.selected { stroke-width: 3.4; filter: drop-shadow(0 0 2px var(--accent)); }
+.me-link.temp { stroke-dasharray: 5 4; }
+.me-wire-hit.target { stroke: var(--accent); stroke-opacity: .25; }
+.me-node { stroke: none; }

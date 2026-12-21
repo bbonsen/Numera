@@ -72,7 +72,7 @@
   // diagram changes until the user clicks Apply.
   function blockTypes() {
     const cat = window.NumeraModelEditor?.catalog?.() || {};
-    return Object.entries(cat).map(([t, c]) => `${t} (${c.label}; in ${c.inputs ?? "?"}, out ${c.outputs ?? "?"}): ${JSON.stringify(c.params)}`).join("\n");
+    return Object.entries(cat).map(([t, c]) => `${t} (${c.label}; in ${c.inputs ?? "?"}, out ${c.outputs ?? "?"}${c.ports ? `; physical ports ${c.ports.join(", ")}` : ""}): ${JSON.stringify(c.params)}`).join("\n");
   }
   function diagramEditPrompt() {
     const types = blockTypes();
@@ -86,7 +86,10 @@
       "(null restores the default); " +
       '{"op":"connect","from":"sum1","to":"k2:1"} (ports are "id:n", counted from 1, the first ' +
       "when left out; a wire into an input that has one replaces it); " +
-      '{"op":"disconnect","from":"sum1","to":"k2:1"}; {"op":"rename","id":"k2","to":"gain2"}. ' +
+      '{"op":"disconnect","from":"sum1","to":"k2:1"}; {"op":"rename","id":"k2","to":"gain2"}; ' +
+      'physical components (types with physical ports: Resistor, Capacitor, Mass, …) are joined port to port, ' +
+      'undirected: {"op":"link","a":"R1.n","b":"C1.p"}, {"op":"unlink","a":"R1.n","b":"C1.p"}; every electrical ' +
+      "circuit needs a Ground, mechanics a Fixed or RotationalFixed. " +
       'Add "in":"sub1/inner" to work inside a subsystem. Parameters may be numbers or Numera ' +
       "expressions in strings. The user sees every change and accepts or rejects it with one " +
       "click, so explain briefly what it does and why. Block types (inputs, outputs, default " +

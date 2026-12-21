@@ -1,0 +1,45 @@
+{
+  "name": "dc_motor",
+  "dt": 0.001,
+  "t_end": 3,
+  "solver": "rodas4",
+  "notes": [
+    { "text": "Speed control of a DC motor built from physical components: armature R and L, EMF, rotor inertia and friction", "pos": [20, -40], "size": "large" }
+  ],
+  "blocks": [
+    { "id": "setpoint", "type": "step", "time": 0.1, "before": 0, "after": 100, "pos": [20, 60] },
+    { "id": "error", "type": "sum", "signs": "+-", "pos": [170, 56] },
+    { "id": "controller", "type": "pid", "kp": 0.2, "ki": 0.22, "kd": 0, "pos": [320, 60] },
+    { "id": "limit", "type": "saturation", "lower": -24, "upper": 24, "pos": [470, 60] },
+    { "id": "V1", "type": "SignalVoltage", "pos": [620, 48] },
+    { "id": "GND1", "type": "Ground", "pos": [622, 160] },
+    { "id": "Ra", "type": "Resistor", "R": 1, "pos": [700, 10] },
+    { "id": "La", "type": "Inductor", "L": 0.01, "pos": [820, 10] },
+    { "id": "motor", "type": "EMF", "k": 0.1, "pos": [930, 60] },
+    { "id": "GND2", "type": "Ground", "pos": [936, 160] },
+    { "id": "rotor", "type": "Inertia", "J": 0.01, "pos": [1030, 65] },
+    { "id": "friction", "type": "RotationalDamper", "d": 0.001, "pos": [1140, 75] },
+    { "id": "housing", "type": "RotationalFixed", "rotation": 180, "pos": [1260, 65] },
+    { "id": "tacho", "type": "AngularSpeedSensor", "rotation": 90, "pos": [1105, 170] },
+    { "id": "speed", "type": "scope", "pos": [1180, 250] }
+  ],
+  "connections": [
+    ["setpoint", "error:1"],
+    ["tacho", "error:2"],
+    ["error", "controller"],
+    ["controller", "limit"],
+    ["limit", "V1"],
+    ["tacho", "speed"]
+  ],
+  "links": [
+    ["V1.n", "GND1.p"],
+    ["V1.p", "Ra.p"],
+    ["Ra.n", "La.p"],
+    ["La.n", "motor.p"],
+    ["motor.n", "GND2.p"],
+    ["motor.flange", "rotor.flange_a"],
+    ["rotor.flange_b", "friction.flange_a"],
+    ["friction.flange_b", "housing.flange"],
+    ["tacho.flange", "friction.flange_a"]
+  ]
+}

@@ -451,7 +451,44 @@
   const isName = (s) => /^[A-Za-z][A-Za-z0-9_]*$/.test(s) && !s.includes("__");
   const SS_MATS = new Set(["a", "b", "c", "d"]);
 
+  // ------------------------------------------------------------ physical components
+  // A component's type is its name, capitalized (`Resistor`); the built-in block types are
+  // lower case. The kernel's catalog (physical_components) gives its ports and parameters;
+  // physical.js its symbol. Its physical ports are joined by the diagram's `links`.
+  const PH = window.NumeraPhysical;
+  let phys = null; // name -> catalog entry, once loaded
+  const isComp = (b) => /^[A-Z]/.test(b?.type || "");
+  const comp = (b) => phys?.get(b.type);
+  const symOf = (b) => PH.symbolOf(comp(b));
+  const PHYS_GROUPS = [["electrical", "Electrical"], ["translational", "Translational (mechanics)"], ["rotational", "Rotational (mechanics)"]];
+  // the first letters of new components' names, as on a schematic
+  const PHYS_ID = { Ground: "GND", Resistor: "R", Capacitor: "C", Inductor: "L", ConstantVoltage: "V", SignalVoltage: "V", ConstantCurrent: "I", SignalCurrent: "I",
+    VoltageSensor: "Vm", CurrentSensor: "Am", EMF: "EMF", Fixed: "fixed", Mass: "mass", Spring: "spring", Damper: "damper", SpringDamper: "suspension",
+    Force: "force", Position: "shaker", PositionSensor: "pos", SpeedSensor: "speed", ForceSensor: "fsensor", RotationalFixed: "fixed", Inertia: "J", TorsionSpring: "shaft",
+    RotationalDamper: "friction", Torque: "torque", AngleSensor: "angle", AngularSpeedSensor: "speed", TorqueSensor: "tsensor" };
+  async function loadPhysical() {
+    if (phys) return;
+    try {
+      const r = await call("physical_components", {});
+      phys = new Map(r.components.map((c) => [c.name, c]));
+    } catch (e) {
+      console.warn("physical components:", e);
+      return;
+    }
+    if (!st.root) return;
+    renderPhysPalette();
+    if (st.model && isOpen() && !st.chart) { renderDiagram(); renderProps(); }
+  }
+  /** Where a physical port of a component sits in its block: [x, y, side]. */
+  function pportAt(b, name) {
+    const s = symOf(b), p = s.ports[name];
+    return p ? PH.turnPort(s, PH.rotOf(b), p) : null;
+  }
+  const pportXY = (b, name) => { const p = pportAt(b, name); return p && [b.pos[0] + p[0], b.pos[1] + p[1], p[2]]; };
+  const linksOf = (d) => d.links || (d.links = []);
+
   const nInputs = (b) => {
+    if (isComp(b)) return comp(b)?.inputs.length ?? 0;
     switch (b.type) {
       case "constant": case "step": case "sine": case "ramp": case "pulse": case "inport": return 0;
       case "sum": return (String(b.signs || "").match(/[+-]/g) || []).length;
@@ -481,6 +518,7 @@
   const inEvents = (b) => (b.events || []).filter((e) => !e.scope || e.scope === "input");
   const outEvents = (b) => (b.events || []).filter((e) => e.scope === "output");
   const nOutputs = (b) => {
+    if (isComp(b)) return comp(b)?.outputs.length ?? 0;
     if (["scope", "xy_scope", "terminator", "to_workspace", "to_file", "display", "led", "outport", "digital_out", "pwm_out", "can_transmit", "serial_transmit", "i2c_write", "spi_write"].includes(b.type)) return 0;
     if (["can_receive", "serial_receive", "i2c_read", "spi_read"].includes(b.type)) return (b.signals || []).length + (b.status ? 2 : 0);
     if (b.type === "encoder") return 2;
@@ -495,6 +533,7 @@
     return 1;
   };
   const inLabels = (b) => {
+    if (isComp(b)) return (comp(b)?.inputs || []).map((x) => x.name);
     if (b.type === "switch") return ["u1", "ctl", "u3"];
     if (b.type === "multiport_switch") return ["sel", ...Array.from({ length: b.inputs ?? 2 }, (_, i) => String(i + 1))];
     if (isIntegrator(b) && b.reset) return ["u", "rst", "x0"];
@@ -512,6 +551,7 @@
     return [];
   };
   const outLabels = (b) => {
+    if (isComp(b)) return (comp(b)?.outputs || []).map((x) => x.name);
     if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "outport").map((x) => x.id);
     if (b.type === "library_block") return libPorts(b, "outport");
     if (b.type === "encoder") return ["angle", "speed"];
@@ -688,12 +728,21 @@
     d.connections = d.connections.filter(([s, t]) => {
       const a = parseEnd(s), b = parseEnd(t);
       const sb = by.get(a.id), tb = by.get(b.id);
+      // a component's ports are known once the catalog is in
+      if ((isComp(sb) && !comp(sb)) || (isComp(tb) && !comp(tb))) return sb && tb;
       return sb && tb && a.port >= 1 && a.port <= nOutputs(sb) && b.port >= 1 && b.port <= nInputs(tb);
     });
+    if (!d.links) return;
+    d.links = d.links.filter((l) => l.slice(0, 2).every((e) => {
+      const { id, port } = PH.linkEnd(e), b = by.get(id);
+      return b && isComp(b) && (!comp(b) || !!symOf(b).ports[port]);
+    }));
+    if (!d.links.length) delete d.links;
   }
   function renameBlock(d, oldId, newId) {
     const ren = (s) => (parseEnd(s).id === oldId ? newId + s.slice(oldId.length) : s);
     d.connections = d.connections.map(([s, t, ...m]) => [ren(s), ren(t), ...m]);
+    if (d.links) d.links = PH.renameLinks(d.links, oldId, newId);
     // linearization points name flattened signals: `sub__inner:port`
     const pre = linPrefix();
     for (const p of st.model.linearization || []) {
@@ -743,7 +792,7 @@
   const W = 110, MIN_W = 60; // automatic and smallest width
   // blocks with named ports keep the ports below the title line
   // (the control ports of a conditional subsystem are on its top edge: not counted)
-  const headerH = (b) => (inLabels(b).length - ctlPorts(b).length > 1 || outLabels(b).length > 1 ? 20 : 0);
+  const headerH = (b) => (isComp(b) ? 0 : inLabels(b).length - ctlPorts(b).length > 1 || outLabels(b).length > 1 ? 20 : 0);
   // `size: [width, height]` is set by dragging a corner; the ports always fit
   // `rotation` (90, 180, 270) turns the ports a quarter turn at a time, clockwise; names
   // and icons stay upright
@@ -759,14 +808,18 @@
   const ROUNDABLE = new Set(["sum", "gain", "product"]);
   const isRound = (b) => ROUNDABLE.has(b.type) && b.shape === "circle" && nInputs(b) <= 3;
   const roundD = (b) => Math.max(32, Math.min(b.size?.[0] ?? 44, b.size?.[1] ?? 44));
-  const blockW = (b) => (isRound(b) ? roundD(b) : isTri(b) ? Math.max(36, b.size?.[0] ?? 56) : Math.max(minW(b), b.size?.[0] ?? DEFAULT_W[b.type] ?? W));
-  const blockH = (b) => (isRound(b) ? roundD(b) : isTri(b) ? Math.max(36, b.size?.[1] ?? 50) : Math.max(minH(b), b.size?.[1] ?? 0));
+  const blockW = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[0] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(36, b.size?.[0] ?? 56) : Math.max(minW(b), b.size?.[0] ?? DEFAULT_W[b.type] ?? W));
+  const blockH = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[1] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(36, b.size?.[1] ?? 50) : Math.max(minH(b), b.size?.[1] ?? 0));
   const portY = (b, k, n) => headerH(b) + ((blockH(b) - headerH(b)) * (k + 0.5)) / Math.max(1, n);
   const roundSide = (b, k) => (k === 0 ? "left" : (k === 1) === (b.second_in !== "top") ? "bottom" : "top");
   // a quarter turn clockwise: left → top → right → bottom → left
   const ROT_SIDE = { left: ["left", "top", "right", "bottom"], top: ["top", "right", "bottom", "left"], right: ["right", "bottom", "left", "top"], bottom: ["bottom", "left", "top", "right"] };
   /** Where port k (`dir` "in" or "out") sits on the block: [x, y, side], the side the wire meets. */
   function portAt(b, dir, k) {
+    if (isComp(b)) {
+      const s = symOf(b), p = (dir === "in" ? s.ins : s.outs)?.[k];
+      return p ? PH.turnPort(s, PH.rotOf(b), p) : [0, 0, "left"];
+    }
     const w = blockW(b), h = blockH(b), nc = dir === "in" ? ctlPorts(b).length : 0, n = (dir === "in" ? nInputs(b) : nOutputs(b)) - nc;
     // the side before turning, and the place along it (0 … 1: top to bottom, left to right)
     let side = dir === "in" ? "left" : "right";
@@ -987,6 +1040,7 @@
         });
       }
     }
+    el("div", { class: "pal-phys" }, pal);
     {
       const box = el("details", {}, pal);
       box.open = !folded.includes("Annotation");
@@ -1104,8 +1158,13 @@
     const items = c ? c.states || [] : d.blocks;
     if (!items.length || !r.width) { st.view = { x: 40, y: 30, s: 1 }; renderView(); return; }
     const boxes = c ? [...chartBoxes(c).values()] : [];
-    const xs = c ? boxes.flatMap((b) => [b.x - 60, b.x + b.w + 40]) : d.blocks.flatMap((b) => [b.pos[0] - 20, b.pos[0] + blockW(b) + 20]);
-    const ys = c ? boxes.flatMap((b) => [b.y - 70, b.y + b.h + 40]) : d.blocks.flatMap((b) => [b.pos[1] - 20, b.pos[1] + blockH(b) + 34]);
+    // text labels count too (their size as renderNotes draws them)
+    const notes = c ? [] : (d.notes || []).map((n) => {
+      const px = NOTE_PX[n.size || ""] ?? 13, lines = String(n.text || "").split("\n");
+      return [n.pos[0], n.pos[1], n.pos[0] + 0.58 * px * Math.max(...lines.map((l) => l.length)) + 8, n.pos[1] + lines.length * px * 1.3 + 6];
+    });
+    const xs = c ? boxes.flatMap((b) => [b.x - 60, b.x + b.w + 40]) : [...d.blocks.flatMap((b) => [b.pos[0] - 20, b.pos[0] + blockW(b) + 20]), ...notes.flatMap((n) => [n[0] - 20, n[2] + 20])];
+    const ys = c ? boxes.flatMap((b) => [b.y - 70, b.y + b.h + 40]) : [...d.blocks.flatMap((b) => [b.pos[1] - 20, b.pos[1] + blockH(b) + 34]), ...notes.flatMap((n) => [n[1] - 20, n[3] + 20])];
     const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
     const s = Math.min(1.5, Math.max(0.2, Math.min(r.width / (x1 - x0), r.height / (y1 - y0))));
     st.view = { s, x: (r.width - (x1 - x0) * s) / 2 - x0 * s, y: (r.height - (y1 - y0) * s) / 2 - y0 * s };
@@ -1216,6 +1275,7 @@
       lines.forEach((l, k) => { svgEl("text", { x: x + w / 2, y: y + 13 + 13 * k, "text-anchor": "middle" }, g).textContent = l; });
     }
     renderNotes(d, gb);
+    const linked = renderLinks(d, gw, by);
     for (const { at, lp, i } of badges.values()) {
       const label = LIN_BADGE[lp.type] || lp.type;
       const bw = 8 + 6.2 * label.length;
@@ -1228,6 +1288,7 @@
     for (const b of d.blocks) {
       const h = blockH(b), w = blockW(b);
       const sel = selIds().includes(b.id);
+      if (isComp(b)) { drawComponent(gb, b, sel, usedIn, usedOut, linked); continue; }
       const g = svgEl("g", { class: `me-block ${b.type}${sel ? " selected" : ""}`, "data-block": b.id, transform: `translate(${b.pos[0]} ${b.pos[1]})` }, gb);
       const title = svgEl("title", {}, g);
       title.textContent = b.type === "library_block" ? libTooltip(b) : `${b.id} (${LABEL[b.type] || b.type})${b.type === "subsystem" || b.type === "chart" ? " — double-click to open" : ""}`;
@@ -1329,6 +1390,105 @@
       }
     }
   }
+
+  // ------------------------------------------------------------ physical links and components
+  /** The route of a link between two physical ports ([x, y, side] each): out of each port, with one or two corners. */
+  function linkRoute(a, b, obs) {
+    const [dx1, dy1] = DIRS[a[2]], [dx2, dy2] = DIRS[b[2]];
+    const from = [a[0], a[1]], to = [b[0], b[1]];
+    const s1 = [from[0] + 12 * dx1, from[1] + 12 * dy1], e1 = [to[0] + 12 * dx2, to[1] + 12 * dy2];
+    const cost = (pts) => {
+      let c = 0;
+      for (let i = 2; i < pts.length - 1; i++) for (const R of obs) if (crosses(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1], R)) c++;
+      return c;
+    };
+    // facing ports on one line: straight across
+    if (a[1] === b[1] && ((a[2] === "right" && b[2] === "left" && a[0] < b[0]) || (a[2] === "left" && b[2] === "right" && a[0] > b[0]))) return [from, to];
+    if (a[0] === b[0] && ((a[2] === "bottom" && b[2] === "top" && a[1] < b[1]) || (a[2] === "top" && b[2] === "bottom" && a[1] > b[1]))) return [from, to];
+    const xm = (s1[0] + e1[0]) / 2, ym = (s1[1] + e1[1]) / 2;
+    // the cost is counted on the full route (a route that turns back over its own block crosses it)
+    const routes = [[[s1[0], e1[1]]], [[e1[0], s1[1]]], [[xm, s1[1]], [xm, e1[1]]], [[s1[0], ym], [e1[0], ym]]].map((mid) => [from, s1, ...mid, e1, to]);
+    let best = routes[0], bc = Infinity;
+    for (const r of routes) { const c = cost(r) * 1000 + simplify(r).length; if (c < bc) { best = r; bc = c; } }
+    return simplify(best);
+  }
+  /** Draw the links; returns how many links meet at each port ("R1.p" -> n). */
+  function renderLinks(d, gw, by) {
+    const count = new Map();
+    st.linkPts = [];
+    (d.links || []).forEach((l, i) => {
+      const ends = l.slice(0, 2).map((e) => { const { id, port } = PH.linkEnd(e); const b = by.get(id); return b && comp(b) ? { b, port, at: pportXY(b, port) } : null; });
+      if (ends.some((e) => !e?.at)) return;
+      for (const e of l.slice(0, 2)) count.set(e, (count.get(e) || 0) + 1);
+      const body = (b) => [b.pos[0], b.pos[1], b.pos[0] + blockW(b), b.pos[1] + blockH(b)];
+      const obs = [...d.blocks.filter((x) => x !== ends[0].b && x !== ends[1].b).map(blockRect), body(ends[0].b), body(ends[1].b)];
+      const P = linkRoute(ends[0].at, ends[1].at, obs);
+      st.linkPts[i] = P;
+      const domain = comp(ends[0].b).ports.find((p) => p.name === ends[0].port)?.domain;
+      const sel = st.sel?.kind === "link" && st.sel.index === i;
+      const path = svgEl("path", { d: rounded(P, 4), class: "me-link" + (sel ? " selected" : "") }, gw);
+      path.style.stroke = PH.DOMAIN_COLOR[domain] || "";
+      svgEl("path", { d: rounded(P, 4), class: "me-wire-hit", "data-link": i }, gw);
+    });
+    // a port where several links meet is a node: a dot
+    for (const [e, n] of count) {
+      if (n < 2) continue;
+      const { id, port } = PH.linkEnd(e), at = pportXY(by.get(id), port);
+      const dot = svgEl("circle", { class: "me-node", cx: at[0], cy: at[1], r: 3.5 }, gw);
+      dot.style.fill = PH.DOMAIN_COLOR[comp(by.get(id)).ports.find((p) => p.name === port)?.domain] || "";
+    }
+    return count;
+  }
+  /** Which of the free sides of a block (no ports there) comes first in `order`. */
+  function freeSide(b, order, taken = []) {
+    const s = symOf(b), r = PH.rotOf(b);
+    const used = new Set([...Object.values(s.ports), ...(s.ins || []), ...(s.outs || [])].map((p) => PH.turnSide(p[2], r)));
+    return order.find((x) => !used.has(x) && !taken.includes(x)) || null;
+  }
+  /** Text beside a block on one side: [attrs] for an svg text. */
+  function besideAt(side, w, h, line = 0) {
+    if (side === "top") return { x: w / 2, y: -6 - 13 * line, "text-anchor": "middle" };
+    if (side === "bottom") return { x: w / 2, y: h + 14 + 13 * line, "text-anchor": "middle" };
+    if (side === "left") return { x: -6, y: h / 2 + 4 + 13 * line, "text-anchor": "end" };
+    return { x: w + 6, y: h / 2 + 4 + 13 * line };
+  }
+  /** A component: its symbol, its value and name beside it, square physical ports, round signal ports. */
+  function drawComponent(gb, b, sel, usedIn, usedOut, linked) {
+    const c = comp(b), w = blockW(b), h = blockH(b), s = symOf(b), r = PH.rotOf(b);
+    const g = svgEl("g", { class: `me-block phys${sel ? " selected" : ""}${c ? "" : " unknown"}`, "data-block": b.id, transform: `translate(${b.pos[0]} ${b.pos[1]})` }, gb);
+    svgEl("title", {}, g).textContent = c ? `${b.id} (${b.type}): ${c.doc}` : `${b.id}: ${phys ? `there is no component ${b.type}` : "loading the components…"}`;
+    svgEl("rect", { class: "phys-hit", x: -3, y: -3, width: w + 6, height: h + 6, rx: 4 }, g);
+    const sym = svgEl("g", { class: "phys-sym", transform: PH.transform(s, r) }, g);
+    sym.innerHTML = s.body;
+    for (const [x, y, t] of s.texts || []) {
+      const [tx, ty] = PH.turnPoint(s, r, x, y);
+      svgEl("text", { class: "sym-text", x: tx, y: ty, "text-anchor": "middle", "dominant-baseline": "central" }, g).textContent = t;
+    }
+    const value = c ? PH.blockValue(c, b) : "";
+    // the value and the name go on sides without ports; with one free side they share it
+    const vside = value ? freeSide(b, ["top", "bottom", "right", "left"]) || "top" : null;
+    if (value) svgEl("text", { class: "phys-value", ...besideAt(vside, w, h) }, g).textContent = value;
+    const iside = freeSide(b, ["bottom", "top", "right", "left"], vside ? [vside] : []);
+    const idAt = iside ? besideAt(iside, w, h) : besideAt(vside, w, h, 1); // above the value on top, below it elsewhere
+    svgEl("text", { class: "bid", ...idAt }, g).textContent = b.id;
+    for (const p of c?.ports || []) {
+      const at = pportAt(b, p.name);
+      if (!at) continue;
+      const q = svgEl("rect", { class: "me-pport" + (linked.has(`${b.id}.${p.name}`) ? " connected" : ""), x: at[0] - 4, y: at[1] - 4, width: 8, height: 8, rx: 1, "data-pport": p.name }, g);
+      q.style.fill = PH.DOMAIN_COLOR[p.domain] || "";
+      svgEl("title", {}, q).textContent = `${b.id}.${p.name} (${p.domain})`;
+    }
+    for (let k = 0; k < nInputs(b); k++) {
+      const [x, y] = portAt(b, "in", k);
+      svgEl("circle", { class: "me-port in" + (usedIn.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: x, cy: y, r: 5, "data-port": "in", "data-k": k }, g);
+    }
+    for (let k = 0; k < nOutputs(b); k++) {
+      const [x, y] = portAt(b, "out", k);
+      svgEl("circle", { class: "me-port out" + (usedOut.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: x, cy: y, r: 5, "data-port": "out", "data-k": k }, g);
+    }
+  }
+  /** The domain of a physical port, "R1.p". */
+  const portDomain = (e) => { const { id, port } = PH.linkEnd(e), b = blockById(id); return b && comp(b)?.ports.find((p) => p.name === port)?.domain; };
 
   // ------------------------------------------------------------ text labels (notes)
   // `notes: [{ text, pos: [x, y], size? }]` on a diagram: free text anywhere, for titles and
@@ -1981,6 +2141,7 @@
         mutate(() => { renameBlock(d, b.id, v); b.id = v; st.sel.id = v; });
       });
       if (b.type === "library_block") return libraryProps(box, b, d);
+      if (isComp(b)) return componentProps(box, b);
       if (b.type === "script" || b.type === "chart") userProps(box, b, d);
       if (b.type in PIN_USE) { if (!boards) loadBoards(); pinField(box, b, "pin", b.type === "encoder" ? "Pin A" : "Pin"); }
       if (b.type === "encoder") pinField(box, b, "pin_b", "Pin B");
@@ -2097,6 +2258,14 @@
       row.appendChild(el("button", { onclick: () => deleteSelection() }, null, "Delete connection"));
       return;
     }
+    if (st.sel?.kind === "link" && d.links?.[st.sel.index]) {
+      const [a, b] = d.links[st.sel.index];
+      el("h3", {}, box, "Physical link");
+      el("div", { class: "info" }, box, `${a} — ${b}`);
+      el("div", { class: "hint" }, box, `Joins the two ports into one node: their ${portDomain(a) === "electrical" ? "voltages are equal and the currents add up to zero" : portDomain(a) === "rotational" ? "angles are equal and the torques add up to zero" : "positions are equal and the forces add up to zero"}. Drag from a port onto a link to join that node too.`);
+      el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, null, "Delete link"));
+      return;
+    }
     if (st.sel && st.sel.kind === "note") {
       const n = d.notes?.[st.sel.index];
       if (n) {
@@ -2119,6 +2288,12 @@
       options: [["rk4", "RK4 (fixed step)"], ["euler", "Euler (fixed step)"], ["dopri45", "Dormand–Prince 4(5) (adaptive)"], ["rosenbrock", "Rosenbrock 2(3) (stiff, loose tol.)"], ["rodas4", "Rodas4 (stiff, tight tol.)"]],
       hint: "Code generation needs a fixed-step solver.",
     });
+    if (!st.stack.length && m.blocks.some(isComp)) {
+      field(box, "Physical start", m.steady_start ? "steady" : "start", (v) => mutate(() => setOrDelete(m, "steady_start", v === "steady" || undefined)), {
+        options: [["start", "start values (capacitors at v0, masses at rest, …)"], ["steady", "steady state (all derivatives zero)"]],
+        hint: "How the physical components start. Rodas4 suits most physical models: they are often stiff.",
+      });
+    }
     field(box, "Stop time t_end [s]", m.t_end, (s) => { const v = parseNum(s); if (v < 0) throw new Error("must be ≥ 0"); mutate(() => (m.t_end = v)); });
     const adaptive = ["dopri45", "ode45", "rosenbrock", "ode23s", "rodas4", "rodas"].includes(m.solver);
     field(box, adaptive ? "Output interval dt [s]" : "Step size dt [s]", m.dt ?? 0.001, (s) => { const v = parseNum(s); if (!(v > 0)) throw new Error("must be > 0"); mutate(() => (m.dt = v)); },
@@ -2160,7 +2335,7 @@
   const libEntry = (lib, name) => libs?.libraries?.find((l) => l.id === lib)?.blocks.find((x) => x.name === name);
   const libParams = (def) => def?.mask?.params || [];
   const libTitle = (b) => b.copy?.mask?.title || b.block || "Library block";
-  const blockLabel = (b) => (b.type === "library_block" ? libTitle(b) : LABEL[b.type] || b.type);
+  const blockLabel = (b) => (b.type === "library_block" ? libTitle(b) : isComp(b) ? b.type : LABEL[b.type] || b.type);
   const IMG_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9eE.,\s+-]+$/; // SVG path data only: nothing a shared library could run
   const escHtml = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   /** "missing": no library and no copy; "unlinked": the library is not here, the copy is used. */
@@ -2216,6 +2391,7 @@
     relinkTabs();
     if (!st.root) return;
     renderLibPalette();
+    renderPhysPalette();
     if (st.model && isOpen()) { renderDiagram(); if (!st.chart && (!st.sel || st.sel.kind === "block")) renderProps(); }
     if (announce) {
       const n = libs.libraries.length;
@@ -2276,6 +2452,65 @@
     st.palFilter?.();
   }
 
+  /** The physical components, a palette group per domain. */
+  function renderPhysPalette() {
+    const box = st.root.querySelector(".pal-phys");
+    if (!box || !st.palGroups || !phys) return;
+    box.innerHTML = "";
+    for (let i = st.palGroups.length - 1; i >= 0; i--) if (st.palGroups[i].phys) st.palGroups.splice(i, 1);
+    for (const [domain, title] of PHYS_GROUPS) {
+      const det = el("details", { class: "phys" }, box);
+      det.open = !st.palFolded.includes(title);
+      el("summary", {}, det, title);
+      det.querySelector("summary").addEventListener("click", () => setTimeout(() => {
+        const f = st.palFolded.filter((g) => g !== title);
+        if (!det.open) f.push(title);
+        st.palFolded.splice(0, st.palFolded.length, ...f);
+        try { localStorage.setItem("numera.paletteFolded", JSON.stringify(st.palFolded)); } catch {}
+      }));
+      const items = [];
+      for (const c of phys.values()) {
+        if (c.domain !== domain) continue;
+        const key = `phys:${c.name}`;
+        const b = el("button", { class: "item", draggable: "true", title: `${c.name}: ${c.doc}\nDrag it onto the canvas, or click to add it` }, det);
+        b.innerHTML = `${PH.iconSvg(c)}<span></span>`;
+        b.querySelector("span").textContent = c.name.replace(/([a-z])([A-Z])/g, "$1 $2");
+        items.push({ b, text: `${c.name} ${c.doc} ${title} physical`.toLowerCase() });
+        b.addEventListener("dragstart", (e) => { e.dataTransfer.setData("application/x-numera-block", key); e.dataTransfer.effectAllowed = "copy"; });
+        b.addEventListener("click", () => {
+          if (st.chart) return;
+          const r = svg().getBoundingClientRect();
+          const [x, y] = toDiagram(r.left + r.width / 2, r.top + r.height / 2);
+          addBlock(key, x - 40, y - 20);
+        });
+      }
+      st.palGroups.push({ group: title, box: det, items, phys: true });
+    }
+    st.palFilter?.();
+  }
+  /** A component's properties: its parameters (a number or an expression of the workspace), with units and defaults. */
+  function componentProps(box, b) {
+    const c = comp(b);
+    if (!c) {
+      el("div", { class: "hint" }, box, phys ? `There is no physical component ${b.type}.` : "Loading the components…");
+      return;
+    }
+    el("div", { class: "hint" }, box, c.doc);
+    for (const p of c.params) {
+      const unit = p.unit ? ` [${PH.showUnit(p.unit)}]` : "";
+      const v = b[p.name];
+      field(box, `${p.name}${unit}`, v === undefined ? "" : vecText(v), (s) => {
+        const t = s.trim();
+        mutate(() => setOrDelete(b, p.name, t === "" ? undefined : paramValue(t)));
+      }, { placeholder: p.default === undefined || p.default === null ? "" : `${p.default} (default)`, hint: p.doc });
+    }
+    const ports = c.ports.map((p) => `${p.name} (${p.domain})`).join(", ");
+    const sig = [...c.inputs.map((x) => `input ${x.name}${x.unit ? ` [${PH.showUnit(x.unit)}]` : ""}`), ...c.outputs.map((x) => `output ${x.name}${x.unit ? ` [${PH.showUnit(x.unit)}]` : ""}`)].join(", ");
+    el("div", { class: "hint" }, box, `Ports: ${ports}${sig ? `. Signals: ${sig}` : ""}. Drag from a square port to another to link them.`);
+    field(box, "Rotation", String(PH.rotOf(b)), (v) => mutate(() => setOrDelete(b, "rotation", +v || undefined)),
+      { options: [["0", "0°"], ["90", "90°"], ["180", "180°"], ["270", "270°"]], hint: "R turns the selected block a quarter turn, Shift R back" });
+    el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, null, "Delete block"));
+  }
   function addLibraryBlock(key, x, y) {
     const [lib, name] = key.split("/");
     const e = libEntry(lib, name);
@@ -2533,12 +2768,32 @@
   }
   function addBlock(type, x, y) {
     if (type.startsWith("lib:")) return addLibraryBlock(type.slice(4), x, y);
+    if (type.startsWith("phys:")) return addComponent(type.slice(5), x, y);
     const d = diagram();
     const def = JSON.parse(JSON.stringify(DEFAULTS[type] || {}));
     const base = type === "inport" ? "in" : type === "outport" ? "out" : PALETTE_ID[type] || type;
     const b = Object.assign({ id: uniqueId(d, base), pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10], type: PALETTE_TYPE[type] || type }, def);
     placeFree(d, b);
     mutate(() => { d.blocks.push(b); st.sel = { kind: "block", id: b.id }; });
+  }
+  /** A physical component, with the value its symbol shows set to the default. */
+  function addComponent(name, x, y) {
+    const c = phys?.get(name);
+    if (!c) return toast(`There is no component ${name}`, true);
+    const d = diagram();
+    const b = { id: uniqueId(d, PHYS_ID[name] || name), pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10], type: name };
+    const main = c.params.find((p) => p.name === c.label);
+    if (main && main.default !== undefined) b[main.name] = main.default;
+    placeFree(d, b);
+    mutate(() => { d.blocks.push(b); st.sel = { kind: "block", id: b.id }; });
+  }
+  /** Join two physical ports ("R1.p"); a port is joined to the same node only once. */
+  function addLink(a, b) {
+    const d = diagram();
+    if (a === b) return renderDiagram();
+    const node = PH.nodes(d.links);
+    if (node.has(a) && node.get(a) === node.get(b)) { toast("These ports are joined already"); return renderDiagram(); }
+    mutate(() => { linksOf(d).push([a, b]); st.sel = { kind: "link", index: d.links.length - 1 }; });
   }
   function deleteSelection() {
     const d = diagram();
@@ -2567,6 +2822,9 @@
         ids.forEach(dropLinPoints);
         d.blocks = d.blocks.filter((b) => !ids.has(b.id));
         d.connections = d.connections.filter(([s, t]) => !ids.has(parseEnd(s).id) && !ids.has(parseEnd(t).id));
+        if (d.links) d.links = d.links.filter(([a, b]) => !ids.has(PH.linkEnd(a).id) && !ids.has(PH.linkEnd(b).id));
+      } else if (st.sel.kind === "link") {
+        d.links.splice(st.sel.index, 1);
       } else if (st.sel.kind === "note") {
         d.notes.splice(st.sel.index, 1);
         if (!d.notes.length) delete d.notes;
@@ -2592,8 +2850,9 @@
     const d = diagram();
     const blocks = d.blocks.filter((b) => ids.has(b.id));
     const connections = d.connections.filter(([s, t]) => ids.has(parseEnd(s).id) && ids.has(parseEnd(t).id));
+    const links = (d.links || []).filter(([a, b]) => ids.has(PH.linkEnd(a).id) && ids.has(PH.linkEnd(b).id));
     pasteCount = 0;
-    return JSON.parse(JSON.stringify({ [CLIP_MARK]: 1, blocks, connections }));
+    return JSON.parse(JSON.stringify({ [CLIP_MARK]: 1, blocks, connections, ...(links.length ? { links } : {}) }));
   }
   function pasteBlocks(clip, offset) {
     if (!clip?.blocks?.length || st.chart) return;
@@ -2609,9 +2868,12 @@
     });
     const ren = (s) => { const e = parseEnd(s); return rename.get(e.id) + s.slice(e.id.length); };
     const connections = (clip.connections || []).filter(([s, t]) => rename.has(parseEnd(s).id) && rename.has(parseEnd(t).id)).map(([s, t, m]) => (m ? [ren(s), ren(t), shiftWire(m, offset, offset)] : [ren(s), ren(t)]));
+    const links = (clip.links || []).filter(([a, b]) => rename.has(PH.linkEnd(a).id) && rename.has(PH.linkEnd(b).id))
+      .map(([a, b]) => [a, b].map((e) => { const { id, port } = PH.linkEnd(e); return `${rename.get(id)}.${port}`; }));
     mutate(() => {
       d.blocks.push(...blocks);
       d.connections.push(...connections);
+      if (links.length) linksOf(d).push(...links);
       selectBlocks(blocks.map((b) => b.id));
     });
   }
@@ -3078,6 +3340,21 @@
       e.preventDefault();
       return;
     }
+    // from a physical port: a link to another port, or onto a link (its nearer end)
+    const pport = e.target.closest("[data-pport]");
+    if (e.button === 0 && pport && g) {
+      const b = blockById(g.dataset.block);
+      st.drag = { kind: "link", block: b, port: pport.dataset.pport, end: `${b.id}.${pport.dataset.pport}` };
+      e.preventDefault();
+      return;
+    }
+    const link = e.target.closest("[data-link]");
+    if (e.button === 0 && link) {
+      const i = +link.dataset.link;
+      if (!(st.sel?.kind === "link" && st.sel.index === i)) { st.sel = { kind: "link", index: i }; renderDiagram(); renderProps(); }
+      e.preventDefault();
+      return;
+    }
     if (e.button === 0 && g) {
       const b = blockById(g.dataset.block);
       // double-click (detected here: selecting re-renders the block between the clicks)
@@ -3217,6 +3494,16 @@
       const t = st.root.querySelector(".me-temp");
       t.innerHTML = "";
       svgEl("path", { class: "me-wire temp", d: `M${a.x + hx},${a.y + hy} L${x},${y}`, "marker-end": "url(#meArrow)" }, t);
+    } else if (dr.kind === "link") {
+      const [x, y] = toDiagram(e.clientX, e.clientY);
+      const p = pportXY(dr.block, dr.port);
+      const t = st.root.querySelector(".me-temp");
+      t.innerHTML = "";
+      const tmp = svgEl("path", { class: "me-link temp", d: `M${p[0]},${p[1]} L${x},${y}` }, t);
+      tmp.style.stroke = PH.DOMAIN_COLOR[portDomain(dr.end)] || "";
+      st.root.querySelectorAll(".me-pport.target, .me-wire-hit.target").forEach((c) => c.classList.remove("target"));
+      const to = linkTarget(e, dr);
+      if (to?.el) to.el.classList.add("target");
     } else if (dr.kind === "wire") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
       const b = dr.block;
@@ -3231,6 +3518,27 @@
     }
   }
 
+  /** Where a link being dragged would go: a physical port, or the nearer end of a link under the pointer. */
+  function linkTarget(e, dr) {
+    const over = document.elementFromPoint(e.clientX, e.clientY);
+    const pp = over?.closest?.("[data-pport]"), og = pp?.closest("[data-block]");
+    let end = null, el = null;
+    if (pp && og) { end = `${og.dataset.block}.${pp.dataset.pport}`; el = pp; }
+    const ln = !end && over?.closest?.("[data-link]");
+    if (ln) {
+      const l = diagram().links?.[+ln.dataset.link];
+      if (!l) return null;
+      const [x, y] = toDiagram(e.clientX, e.clientY);
+      const dist = (s) => { const { id, port } = PH.linkEnd(s), p = pportXY(blockById(id), port); return Math.hypot(p[0] - x, p[1] - y); };
+      end = dist(l[0]) <= dist(l[1]) ? l[0] : l[1];
+      el = ln;
+    }
+    if (!end || end === dr.end) return null;
+    const a = portDomain(dr.end), b = portDomain(end);
+    const an = (w) => (/^[aeiou]/.test(w) ? "an" : "a");
+    if (a !== b) return { bad: `${an(a) === "an" ? "An" : "A"} ${a} port cannot be joined to ${an(b)} ${b} port`, el: null };
+    return { end, el };
+  }
   function onPointerUp(e) {
     const dr = st.drag;
     if (!dr) return;
@@ -3263,6 +3571,10 @@
         const c = chartBlock();
         mutate(() => { c.transitions.push({ from: dr.from, to: g.dataset.state }); st.sel = { kind: "trans", index: c.transitions.length - 1 }; });
       }
+    } else if (dr.kind === "link") {
+      st.root.querySelector(".me-temp").innerHTML = "";
+      const to = linkTarget(e, dr);
+      if (to?.bad) { toast(to.bad, true); renderDiagram(); } else if (to) addLink(dr.end, to.end); else renderDiagram();
     } else if (dr.kind === "wire") {
       st.root.querySelector(".me-temp").innerHTML = "";
       const over = document.elementFromPoint(e.clientX, e.clientY);
@@ -3911,6 +4223,7 @@
     render();
     reveal();
     loadLibraries();
+    loadPhysical();
   }
 
   // ------------------------------------------------------------ tabs: several diagrams
@@ -4162,6 +4475,22 @@
           case "add": {
             const type = String(op.type || "");
             line.text = `Add ${LABEL[type] || type}${op.id ? ` “${op.id}”` : ""}${where}${Object.keys(params).length ? ` (${showParams(params)})` : ""}`;
+            if (phys?.has(type)) {
+              // a physical component: its parameters, as in the palette
+              const c = phys.get(type);
+              const id = op.id ? String(op.id) : uniqueId(d, PHYS_ID[type] || type);
+              if (!ID_RE.test(id) || id.includes("__")) throw new Error(`“${id}” is not a valid name`);
+              if (find(id)) throw new Error(`a block “${id}” exists already`);
+              const bad = Object.keys(params).find((k) => !c.params.some((x) => x.name === k));
+              if (bad) throw new Error(`a ${type} has no parameter “${bad}” (its parameters: ${c.params.map((x) => x.name).join(", ") || "none"})`);
+              const b = { id, type };
+              const main = c.params.find((x) => x.name === c.label);
+              if (main && main.default !== undefined && main.default !== null) b[main.name] = main.default;
+              for (const [k, v] of Object.entries(params)) { if (v === null) delete b[k]; else b[k] = JSON.parse(JSON.stringify(v)); }
+              d.blocks.push(b);
+              placed.push([d, b, typeof op.near === "string" ? op.near : null]);
+              break;
+            }
             if (!DEFAULTS[type]) throw new Error(`unknown block type “${type}”`);
             const id = op.id ? String(op.id) : uniqueId(d, PALETTE_ID[type] || type);
             if (!ID_RE.test(id) || id.includes("__")) throw new Error(`“${id}” is not a valid name`);
@@ -4179,6 +4508,7 @@
             line.text = `Remove ${LABEL[b.type] || b.type} “${b.id}”${where}${wires ? ` and its ${wires} wire${wires > 1 ? "s" : ""}` : ""}`;
             d.blocks = d.blocks.filter((x) => x !== b);
             d.connections = d.connections.filter(([s, t]) => parseEnd(s).id !== b.id && parseEnd(t).id !== b.id);
+            if (d.links) { d.links = d.links.filter(([x, y]) => PH.linkEnd(x).id !== b.id && PH.linkEnd(y).id !== b.id); if (!d.links.length) delete d.links; }
             removed.push([...path, b.id].join("__"));
             break;
           }
@@ -4212,6 +4542,32 @@
             d.connections = d.connections.filter((c) => !hit.includes(c));
             break;
           }
+          case "link": {
+            const a = String(op.a || ""), t = String(op.b || "");
+            line.text = `Link ${a} — ${t}${where}`;
+            const dom = (e) => {
+              const { id, port } = PH.linkEnd(e), b = need(id), c = comp(b);
+              if (!c) throw new Error(`“${id}” is not a physical component`);
+              const p = c.ports.find((x) => x.name === port);
+              if (!p) throw new Error(`a ${b.type} has no port “${port}” (its ports: ${c.ports.map((x) => x.name).join(", ")})`);
+              return p.domain;
+            };
+            const da = dom(a), dt = dom(t);
+            if (da !== dt) throw new Error(`a ${da} port cannot be joined to a ${dt} port`);
+            const node = PH.nodes(d.links);
+            if (a === t || (node.has(a) && node.get(a) === node.get(t))) throw new Error("these ports are joined already");
+            (d.links = d.links || []).push([a, t]);
+            break;
+          }
+          case "unlink": {
+            const a = String(op.a || ""), t = String(op.b || "");
+            line.text = `Unlink ${a} — ${t}${where}`;
+            const hit = (d.links || []).filter(([x, y]) => (x === a && y === t) || (x === t && y === a));
+            if (!hit.length) throw new Error("there is no such link");
+            d.links = d.links.filter((l) => !hit.includes(l));
+            if (!d.links.length) delete d.links;
+            break;
+          }
           case "rename": {
             const b = need(op.id);
             const to = String(op.to || "");
@@ -4224,7 +4580,7 @@
           }
           default:
             line.text = `${op.op ?? "?"}`;
-            throw new Error("unknown operation (add, remove, set, connect, disconnect, rename)");
+            throw new Error("unknown operation (add, remove, set, connect, disconnect, link, unlink, rename)");
         }
       } catch (e) {
         line.error = e.message;
@@ -4286,7 +4642,10 @@
     let ports = {};
     try { ports = { inputs: nInputs(b), outputs: nOutputs(b) }; } catch {}
     return [t, { label: LABEL[t] || t, ...ports, params: p }];
-  }));
+  }).concat([...(phys?.values() || [])].map((c) => [c.name, {
+    label: c.doc, inputs: c.inputs.length, outputs: c.outputs.length, ports: c.ports.map((x) => `${x.name} (${x.domain})`),
+    params: Object.fromEntries(c.params.map((x) => [x.name, x.default])),
+  }])));
 
   /** For the assistant's tools (chat.js): the open diagrams, read one, simulate one. */
   const assistant = {

@@ -28,6 +28,54 @@ pub fn is_component(ty: &str) -> bool {
     library::component(ty).is_some()
 }
 
+/// The domain of a connector class: `electrical`, `translational`, `rotational`.
+pub fn connector_domain(connector: &str) -> &str {
+    match connector {
+        "Pin" => "electrical",
+        "Flange" => "translational",
+        "RotFlange" => "rotational",
+        other => other,
+    }
+}
+
+/// The built-in components for the editor: per component its name, description, domain,
+/// symbol (`icon`), the parameter shown next to the symbol (`label`), its physical ports with
+/// their domains, its signal inputs and outputs, and its parameters with defaults and units.
+pub fn catalog() -> serde_json::Value {
+    use serde_json::json;
+    fn number(e: &lang::Ex) -> Option<f64> {
+        match e {
+            lang::Ex::Num(x) => Some(*x),
+            lang::Ex::Neg(a) => number(a).map(|x| -x),
+            _ => None,
+        }
+    }
+    let list: Vec<serde_json::Value> = library::component_names()
+        .into_iter()
+        .filter_map(library::component)
+        .map(|c| {
+            let sig = |v: &library::Var| json!({ "name": v.name, "unit": v.unit });
+            json!({
+                "name": c.name,
+                "doc": c.doc,
+                "domain": c.annotation("domain"),
+                "icon": c.annotation("icon"),
+                "label": c.annotation("label"),
+                "ports": c.ports.iter().map(|p| json!({ "name": p.name, "domain": connector_domain(&p.connector) })).collect::<Vec<_>>(),
+                "inputs": c.inputs().into_iter().map(sig).collect::<Vec<_>>(),
+                "outputs": c.outputs().into_iter().map(sig).collect::<Vec<_>>(),
+                "params": c.params.iter().map(|p| json!({
+                    "name": p.name,
+                    "default": p.default.as_ref().map(|d| number(d).map_or_else(|| json!(d.to_string()), |x| json!(x))),
+                    "unit": p.unit,
+                    "doc": p.doc,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({ "components": list })
+}
+
 /// The numbers of signal inputs and outputs of a component.
 pub fn io_counts(component: &str) -> (usize, usize) {
     library::component(component).map_or((0, 0), |c| (c.inputs().len(), c.outputs().len()))

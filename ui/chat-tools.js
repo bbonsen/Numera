@@ -57,7 +57,8 @@
         '{"op":"add","type":"gain","id":"k2","params":{"k":3},"near":"sum1"} (params override the defaults; near is optional), ' +
         '{"op":"remove","id":"k2"} (its wires go too), {"op":"set","id":"k2","params":{"k":"2*Kp"}} (null restores the default), ' +
         '{"op":"connect","from":"sum1","to":"k2:1"} (ports "id:n" counted from 1; a wire into an input that has one replaces it), ' +
-        '{"op":"disconnect","from":"sum1","to":"k2:1"}, {"op":"rename","id":"k2","to":"gain2"}. ' +
+        '{"op":"disconnect","from":"sum1","to":"k2:1"}, {"op":"rename","id":"k2","to":"gain2"}, ' +
+        'and for physical components (Resistor, Capacitor, Mass, …), joined port to port: {"op":"link","a":"R1.n","b":"C1.p"}, {"op":"unlink","a":"R1.n","b":"C1.p"}. ' +
         'Add "in":"sub1/inner" to work inside a subsystem. Parameters are numbers or Numera expressions in strings. ' +
         "The system prompt lists the block types when a diagram is open.",
       input_schema: {

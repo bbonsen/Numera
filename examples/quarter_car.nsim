@@ -1,0 +1,33 @@
+{
+  "name": "quarter_car",
+  "dt": 0.001,
+  "t_end": 3,
+  "solver": "rodas4",
+  "notes": [
+    { "text": "Quarter car over a 5 cm bump:\ntyre spring, wheel,\nsuspension (spring and damper), body", "pos": [420, 260], "size": "large" }
+  ],
+  "blocks": [
+    { "id": "road", "type": "signal_builder", "time": [0, 0.5, 0.6, 1.5, 1.6, 3], "values": [0, 0, 0.05, 0.05, 0, 0], "interp": "linear", "pos": [100, 600] },
+    { "id": "shaker", "type": "Position", "rotation": 270, "pos": [285, 520] },
+    { "id": "tyre", "type": "Spring", "c": 200000, "rotation": 270, "pos": [285, 420] },
+    { "id": "wheel", "type": "Mass", "m": 40, "rotation": 270, "pos": [280, 320] },
+    { "id": "suspension", "type": "SpringDamper", "c": 20000, "d": 1500, "rotation": 270, "pos": [272, 210] },
+    { "id": "body", "type": "Mass", "m": 300, "rotation": 270, "pos": [280, 110] },
+    { "id": "height", "type": "PositionSensor", "pos": [340, 60] },
+    { "id": "both", "type": "mux", "inputs": 2, "pos": [460, 48] },
+    { "id": "body_and_road", "type": "scope", "pos": [610, 52] }
+  ],
+  "connections": [
+    ["road", "shaker"],
+    ["height", "both:1"],
+    ["road", "both:2"],
+    ["both", "body_and_road"]
+  ],
+  "links": [
+    ["shaker.flange", "tyre.flange_a"],
+    ["tyre.flange_b", "wheel.flange_a"],
+    ["wheel.flange_b", "suspension.flange_a"],
+    ["suspension.flange_b", "body.flange_a"],
+    ["body.flange_b", "height.flange"]
+  ]
+}

@@ -1,7 +1,7 @@
 //! Physical networks (electrical, translational, rotational) against their exact solutions,
 //! and the messages for networks that cannot be solved.
 
-use numera_sim::physical::{lang, library, network};
+use numera_sim::physical::{self, lang, library, network};
 use numera_sim::*;
 use std::collections::{BTreeMap, HashMap};
 
@@ -422,5 +422,62 @@ fn initial_equations_and_fixed_start_values() {
         let links: Vec<(String, String)> = [("C.p", "R.p"), ("C.n", "G.p"), ("R.n", "G.p")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         let net = network::build(&insts, &links, Default::default()).unwrap();
         assert_eq!(net.x0, vec![want], "{name}");
+    }
+}
+
+fn example(name: &str) -> SimResult {
+    let m = load_model(&format!("{}/../../examples/{name}.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    simulate(&m).unwrap()
+}
+
+/// The value of a signal at the sample nearest to `t`.
+fn at(r: &SimResult, name: &str, t: f64) -> f64 {
+    let k = r.t.iter().enumerate().min_by(|a, b| (a.1 - t).abs().total_cmp(&(b.1 - t).abs())).unwrap().0;
+    r.signals[name][k]
+}
+
+/// examples/rc_filter.nsim: a square wave through R into C (τ = 10 ms).
+#[test]
+fn example_rc_filter_charges_and_discharges() {
+    let r = example("rc_filter");
+    let high = 5.0 * (1.0 - (-2.0f64).exp()); // after 20 ms high
+    assert!((at(&r, "v_C", 0.02) - high).abs() < 0.02, "{}", at(&r, "v_C", 0.02));
+    assert!((at(&r, "v_C", 0.04) - high * (-2.0f64).exp()).abs() < 0.02, "{}", at(&r, "v_C", 0.04));
+}
+
+/// examples/dc_motor.nsim: the PI controller brings the physical motor to 100 rad/s.
+#[test]
+fn example_dc_motor_reaches_its_setpoint() {
+    let r = example("dc_motor");
+    let last = *r.signals["speed"].last().unwrap();
+    assert!((last - 100.0).abs() < 1.0, "{last}");
+}
+
+/// examples/quarter_car.nsim: the body follows the 5 cm bump with some overshoot and comes back.
+#[test]
+fn example_quarter_car_rides_over_the_bump() {
+    let r = example("quarter_car");
+    let body = "body_and_road[1]";
+    let peak = r.signals[body].iter().cloned().fold(f64::MIN, f64::max);
+    assert!(peak > 0.05 && peak < 0.08, "peak {peak}");
+    assert!(at(&r, body, 3.0).abs() < 0.015, "end {}", at(&r, body, 3.0));
+}
+
+/// The editor's catalog: every component with its symbol, ports and parameters.
+#[test]
+fn catalog_lists_the_components_for_the_editor() {
+    let c = physical::catalog();
+    let list = c["components"].as_array().unwrap();
+    let cap = list.iter().find(|x| x["name"] == "Capacitor").unwrap();
+    assert_eq!(cap["icon"], "capacitor");
+    assert_eq!(cap["label"], "C");
+    assert_eq!(cap["ports"][0]["domain"], "electrical");
+    assert_eq!(cap["params"][0]["default"], 1e-6);
+    let emf = list.iter().find(|x| x["name"] == "EMF").unwrap();
+    assert_eq!(emf["ports"].as_array().unwrap().len(), 3);
+    let force = list.iter().find(|x| x["name"] == "Force").unwrap();
+    assert_eq!(force["inputs"][0]["name"], "f");
+    for x in list {
+        assert!(x["icon"].is_string() && x["domain"].is_string(), "{x}");
     }
 }

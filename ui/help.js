@@ -822,7 +822,8 @@ spectrogram(sin(2*pi*(50 + 50*t).*t), 256, 128, 256, fs)</pre></div>
       title: "Simulation & C code",
       html: `
 <p>Block diagrams (<code>.nsim</code>; older <code>.nmodel.json</code> files open too) open in the graphical editor: drag blocks from the palette,
-wire ports together, set parameters, then <b>Simulate</b> or <b>Generate C</b>. Double-click a subsystem to open it.</p>
+wire ports together, set parameters, then <b>Simulate</b> or <b>Generate C</b>. Double-click a subsystem to open it.
+Resistors, capacitors, springs, masses and motors drawn as their symbols are in <a href="#" data-goto="guide:physical">Physical modelling</a>.</p>
 <figure class="help-shot"><img src="help/app-simulation.png" alt="The block-diagram editor with simulation results" loading="lazy"><figcaption>The block-diagram editor: the palette on the left, the properties of the selection on the right, and the plots of the last simulation below.</figcaption></figure>
 <p><b>Model</b> in the toolbar starts a new block model. While you work on a diagram (side by side: after a click in it), the
 toolbar shows its buttons in place of the notebook's: <b>Undo</b> and <b>Redo</b>, <b>Save as</b>, <b>Simulate</b> (while a simulation
@@ -909,6 +910,44 @@ it can log every step to a CSV file, run faster than real time or as fast as it 
 to the stop time or until Stop. The plots scroll while it runs, and each change of a number in the diagram is taken between two
 steps; other changes wait for the next run. The bar above the plots shows the overruns (steps that ended late) and the load of a step.
 In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code>.</p>`,
+    },
+    {
+      id: "physical",
+      title: "Physical modelling",
+      html: `
+<p>Physical components are drawn and joined as in a schematic: a resistor, a capacitor, a spring or an inertia is a block of its own,
+drawn as its symbol, and its ports are joined by <b>links</b> instead of signal wires. A link has no direction: it joins ports into a
+node where the voltages (positions, angles) are equal and the currents (forces, torques) add up to zero. Numera writes the equations,
+reduces them and solves them while the simulation runs, next to the ordinary blocks.</p>
+<figure class="help-shot"><img src="help/app-physical.jpg" alt="An RC filter drawn with physical components, and its simulation" loading="lazy"><figcaption>examples/rc_filter.nsim: a square wave drives a voltage source; the voltmeter's output goes to a scope.</figcaption></figure>
+<p><b>Components.</b> The palette has a group per domain:</p>
+<ul>
+<li><b>Electrical</b>: Ground, Resistor, Capacitor, Inductor, ConstantVoltage, ConstantCurrent, SignalVoltage, SignalCurrent,
+VoltageSensor, CurrentSensor, and EMF (an ideal DC machine between a circuit and a shaft).</li>
+<li><b>Translational</b>: Fixed, Mass, Spring, Damper, SpringDamper, Force, Position, PositionSensor, SpeedSensor, ForceSensor.</li>
+<li><b>Rotational</b>: RotationalFixed, Inertia, TorsionSpring, RotationalDamper, Torque, AngleSensor, AngularSpeedSensor, TorqueSensor.</li>
+</ul>
+<p><b>Linking.</b> Physical ports are small squares in the colour of their domain: blue for electrical, green for translational, orange for
+rotational. Drag from a square to another to link them; drop onto a link to join the node at its nearer end. A dot marks a port where
+several links meet. A port cannot be linked to one of another domain: an EMF joins a circuit to a shaft. Select a link to delete it.
+<kbd>R</kbd> turns the selected components a quarter turn.</p>
+<p><b>Signals in and out.</b> Driven sources (SignalVoltage, SignalCurrent, Force, Torque, Position) have a round signal input, and
+sensors a round signal output, wired with ordinary connections. That is how a controller drives a motor and how a scope shows a
+voltage or a speed.</p>
+<p><b>Parameters.</b> Select a component to set its parameters, a number or an expression of the workspace (<code>R = "Rload"</code>
+with <code>Rload</code> set in the model's init code). Each shows its unit, and an empty field takes the default. The main value is
+written beside the symbol: <code>10 µF</code>, <code>c = 2000 N/m</code>.</p>
+<p><b>Rules.</b> Every circuit needs a Ground. Flows are positive into a component (Modelica's sign conventions); mechanical flanges
+carry positions and angles. A Capacitor starts at <code>v0</code>, an Inductor at <code>i0</code>, a Mass at <code>s0</code> and
+<code>v0</code>. In the model's properties, <b>Physical start</b> = steady state starts the components at rest instead (all
+derivatives zero). Physical models are often stiff: Rodas4 suits them. A network that cannot be solved (a voltage source shorted
+by another, a capacitor straight across a driven source) is reported with the components involved.</p>
+<p><b>Examples.</b> <code>examples/rc_filter.nsim</code> (RC low-pass filter), <code>examples/dc_motor.nsim</code> (speed control of a
+motor built from R, L, EMF, inertia and friction) and <code>examples/quarter_car.nsim</code> (a quarter car over a bump).</p>
+<p><b>In the file</b> a component is <code>{"id": "C1", "type": "Capacitor", "C": 1e-5}</code> and the links are a list of port pairs:</p>
+<pre>"links": [["R1.n", "C1.p"], ["C1.n", "GND1.p"]]</pre>
+<p>Not yet: components inside subsystems, C code generation for physical components (planned), and diodes and switches (events).
+The design is in <code>docs/PHYSICAL-MODELLING.md</code>.</p>`,
     },
     {
       id: "assistant",

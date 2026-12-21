@@ -208,6 +208,14 @@ equation
   annotation(icon = "force", domain = "translational");
 end Force;
 
+model Position "Moves a flange to the position of a signal (a road, a shaker)"
+  Flange flange;
+  input Real s_ref(unit = "m") "Position";
+equation
+  flange.s = s_ref;
+  annotation(icon = "position_source", domain = "translational");
+end Position;
+
 model PositionSensor "Measures the position of a flange"
   Flange flange;
   output Real s(unit = "m") "Position";

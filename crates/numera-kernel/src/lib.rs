@@ -581,6 +581,8 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             let path = lib::save_block(library, def, &libs, &user)?;
             Ok(json!({ "path": path }))
         }
+        // the physical components for the editor's palette, symbols and properties
+        "physical_components" => Ok(numera_sim::physical::catalog()),
         "boards" => Ok(numera_sim::firmware::boards()
             .into_iter()
             .map(|b| {
@@ -956,7 +958,7 @@ impl Kernel {
                 std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path, "format": format }))
             }
-            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "boards" | "linearize_model" | "link_model" | "list_libraries" | "library_settings"
+            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "boards" | "physical_components" | "linearize_model" | "link_model" | "list_libraries" | "library_settings"
             | "library_settings_set" | "save_library_block" => {
                 model_command(cmd, args, &mut self.interp)
             }
