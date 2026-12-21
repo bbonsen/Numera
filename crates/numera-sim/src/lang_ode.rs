@@ -12,6 +12,8 @@
 //! solving for z = y ./ AbsTol with an absolute tolerance of 1, which gives every component
 //! its own error scale AbsTol(i) + RelTol·|y(i)| with the simulator's integrators.
 
+#![allow(clippy::needless_range_loop)]
+
 use crate::ode::{self, Dense, Rhs, Step};
 use faer::Mat;
 use numera_core::containers::{struct_val, StructArray};
@@ -601,7 +603,7 @@ fn integrate(it: &mut Interpreter, solver: Solver, fun: &Rc<Function>, tspan: &[
             return Err(Error::msg(format!("{}: too many steps", solver.name())).hint(if solver.stiff() { "check the problem and tolerances" } else { "the problem may be stiff: try ode15s or ode23s" }));
         }
         let err = step.as_ref().map_or(f64::INFINITY, |s| s.err);
-        if !(err <= 1.0) {
+        if err.is_nan() || err > 1.0 {
             let fac = if err.is_finite() { (0.9 * err.powf(-1.0 / p)).clamp(0.1, 0.9) } else { 0.25 };
             h *= fac;
             if h < hmin {

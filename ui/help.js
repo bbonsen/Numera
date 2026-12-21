@@ -19,7 +19,9 @@
     ["Elementary math", "abs sign sqrt exp log log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh hypot floor ceil round fix mod rem deg2rad rad2deg isnan xor isequal"],
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol pinv expm dot cross"],
-    ["Polynomials, integrals & ODEs", "poly roots polyval conv trapz ode45"],
+    ["Polynomials & fitting", "poly roots polyval polyfit polyder polyint conv deconv residue"],
+    ["Interpolation", "interp1 interp2 spline pchip makima ppval mkpp unmkpp griddedInterpolant"],
+    ["Integrals & ODEs", "trapz cumtrapz integral quadgk integral2 integral3 ode45 ode23 ode23s ode15s odeset odeget deval"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
     ["Typeset math", "latex show"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
@@ -253,6 +255,46 @@ gradient(x^2*a, [x a])</pre>
 <p>Systems return a struct (<code>S.x</code>), or one column per unknown with
 <code>[xs, as] = solve(...)</code>. <code>syms f(x, y)</code> declares an unknown function of
 several variables.</p>`,
+    },
+    {
+      id: "numerics",
+      title: "Fitting, interpolation & ODEs",
+      html: `
+<h3>Fitting</h3>
+<pre class="ex">x = 0:0.5:5;
+y = 2*x.^2 - 3*x + 1 + 0.3*randn(size(x));
+[p, S] = polyfit(x, y, 2)      % coefficients, highest power first
+[yfit, delta] = polyval(p, x, S);  % fit and prediction error
+plot(x, y, "o", x, yfit, "-")</pre>
+<p><code>[p, S, mu] = polyfit(x, y, n)</code> centers and scales x for high degrees; pass <code>mu</code> on to <code>polyval</code>.
+Polynomial algebra: <code>conv</code>, <code>deconv</code>, <code>polyder</code>, <code>polyint</code>, <code>roots</code>, <code>poly</code>, and
+<code>[r, p, k] = residue(b, a)</code> for partial fractions.</p>
+<h3>Interpolation</h3>
+<pre class="ex">x = 0:5;  y = [0 1 0 2 1 3];
+xq = 0:0.05:5;
+plot(x, y, "o", xq, interp1(x, y, xq), xq, interp1(x, y, xq, "spline"), xq, pchip(x, y, xq))
+legend(["data", "linear", "spline", "pchip"])</pre>
+<p><code>interp1</code> methods: linear, nearest, previous, next, spline, pchip, makima; outside the data the result is NaN unless
+you add <code>"extrap"</code> or a value. <code>pp = spline(x, y)</code> returns a piecewise polynomial for <code>ppval</code>.
+Gridded data: <code>interp2(X, Y, V, Xq, Yq, method)</code>, or <code>F = griddedInterpolant(x, v)</code> and then <code>F(xq)</code>.</p>
+<h3>Integrals</h3>
+<pre class="ex">integral(@(x) exp(-x.^2), -Inf, Inf)    % sqrt(pi)
+integral2(@(x, y) x.*y, 0, 1, 0, @(x) x)  % y from 0 to x
+cumtrapz(0:0.1:1, (0:0.1:1).^2)</pre>
+<p>The integrand gets a vector x, so write it with <code>.*</code>, <code>./</code> and <code>.^</code>
+(or set <code>"ArrayValued", true</code>). Options: <code>"AbsTol"</code>, <code>"RelTol"</code>, <code>"Waypoints"</code>.</p>
+<h3>Differential equations</h3>
+<pre class="ex">f = @(t, y) [y(2); (1 - y(1)^2)*y(2) - y(1)];   % van der Pol
+[t, y] = ode45(f, [0 20], [2; 0]);
+plot(t, y(:, 1))</pre>
+<pre class="ex">opts = odeset("RelTol", 1e-6, "AbsTol", 1e-9);
+stiff = @(t, y) [y(2); 1000*(1 - y(1)^2)*y(2) - y(1)];
+[t, y] = ode15s(stiff, [0 3000], [2; 0], opts);
+plot(t, y(:, 1))</pre>
+<p><code>ode45</code> and <code>ode23</code> are for non-stiff problems; <code>ode15s</code> and <code>ode23s</code> for stiff ones (also with a
+<code>"Mass"</code> matrix and an optional <code>"Jacobian"</code>). An <code>"Events"</code> function
+<code>[value, isterminal, direction] = f(t, y)</code> finds when value crosses zero; <code>[t, y, te, ye, ie] = ode45(...)</code>
+returns them. <code>sol = ode45(...)</code> gives a struct for <code>deval(sol, t)</code>.</p>`,
     },
     {
       id: "control",

@@ -41,10 +41,10 @@ const WG: [f64; 4] = [0.129_484_966_168_869_7, 0.279_705_391_489_276_7, 0.381_83
 /// The 15 nodes on [-1, 1] with Kronrod and Gauss weights.
 fn nodes() -> [(f64, f64, f64); 15] {
     let mut out = [(0.0, 0.0, 0.0); 15];
-    for k in 0..15 {
+    for (k, slot) in out.iter_mut().enumerate() {
         let (i, sign) = if k < 7 { (k, -1.0) } else { (14 - k, 1.0) };
         let g = if i % 2 == 1 { WG[i / 2] } else { 0.0 };
-        out[k] = (sign * XGK[i], WGK[i], g);
+        *slot = (sign * XGK[i], WGK[i], g);
     }
     out
 }
