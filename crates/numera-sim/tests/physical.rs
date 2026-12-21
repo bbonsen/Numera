@@ -159,14 +159,65 @@ fn capacitors_in_parallel_act_as_one() {
     assert!(e.contains("start at different values"), "{e}");
 }
 
-/// Three capacitors in a loop: their voltages add up to zero, an equation of states only.
+/// Three capacitors in a loop (index 2): their voltages add up to zero, so only two are
+/// states. C1 and C2 start at 1 V, which makes C3 start at -2 V; the loop law holds throughout.
 #[test]
-fn a_loop_of_capacitors_needs_index_reduction() {
+fn a_loop_of_capacitors_is_reduced() {
+    let r = sim(r#"{"name":"x","dt":1e-4,"t_end":5e-3,"solver":"rodas4",
+      "blocks":[{"id":"C1","type":"Capacitor","C":1e-6,"v0":1},{"id":"C2","type":"Capacitor","C":2e-6,"v0":1},{"id":"C3","type":"Capacitor","C":1e-6},
+        {"id":"R1","type":"Resistor","R":1000},{"id":"R2","type":"Resistor","R":2000},{"id":"G","type":"Ground"},
+        {"id":"S1","type":"VoltageSensor"},{"id":"S2","type":"VoltageSensor"},{"id":"S3","type":"VoltageSensor"},
+        {"id":"v1","type":"scope"},{"id":"v2","type":"scope"},{"id":"v3","type":"scope"}],
+      "connections":[["S1","v1"],["S2","v2"],["S3","v3"]],
+      "links":[["C1.n","C2.p"],["C2.n","C3.p"],["C3.n","C1.p"],["C3.p","G.p"],["C1.p","R1.p"],["R1.n","G.p"],["C2.p","R2.p"],["R2.n","G.p"],
+        ["S1.p","C1.p"],["S1.n","C1.n"],["S2.p","C2.p"],["S2.n","C2.n"],["S3.p","C3.p"],["S3.n","C3.n"]]}"#);
+    let (v1, v2, v3) = (&r.signals["v1"], &r.signals["v2"], &r.signals["v3"]);
+    assert!((v1[0] - 1.0).abs() < 1e-12 && (v2[0] - 1.0).abs() < 1e-12 && (v3[0] + 2.0).abs() < 1e-12, "{} {} {}", v1[0], v2[0], v3[0]);
+    for k in 0..r.t.len() {
+        assert!((v1[k] + v2[k] + v3[k]).abs() < 1e-9, "loop law at t = {}", r.t[k]);
+    }
+    // the capacitors discharge through the resistors
+    assert!(v1.last().unwrap().abs() < 0.5 && v2.last().unwrap().abs() < 0.9);
+}
+
+/// Two inertias joined rigidly (index 2): one speed, as one inertia of J1 + J2.
+#[test]
+fn rigidly_joined_inertias_turn_together() {
+    let r = sim(r#"{"name":"rot2","dt":0.01,"t_end":10,"solver":"dopri45","rtol":1e-9,"atol":1e-12,
+      "blocks":[{"id":"tau","type":"constant","value":1},{"id":"T","type":"Torque"},{"id":"J1","type":"Inertia","J":1.5},
+        {"id":"J2","type":"Inertia","J":0.5},{"id":"D","type":"RotationalDamper","d":0.5},{"id":"F","type":"RotationalFixed"},
+        {"id":"W","type":"AngularSpeedSensor"},{"id":"w","type":"scope"}],
+      "connections":[["tau","T"],["W","w"]],
+      "links":[["T.flange","J1.flange_a"],["J1.flange_b","J2.flange_a"],["J2.flange_b","D.flange_a"],["D.flange_b","F.flange"],["W.flange","J2.flange_b"]]}"#);
+    let e = max_err(&r, "w", |t| 2.0 * (1.0 - (-0.25 * t).exp()));
+    assert!(e < 1e-6, "error {e}");
+}
+
+/// A capacitor directly across a driven voltage source would need the input's derivative.
+#[test]
+fn a_capacitor_across_a_driven_source_is_explained() {
     let e = sim_err(r#"{"name":"x","dt":0.1,"t_end":1,
-      "blocks":[{"id":"C1","type":"Capacitor"},{"id":"C2","type":"Capacitor"},{"id":"C3","type":"Capacitor"},
-        {"id":"R1","type":"Resistor"},{"id":"R2","type":"Resistor"},{"id":"G","type":"Ground"}],
-      "connections":[],"links":[["C1.n","C2.p"],["C2.n","C3.p"],["C3.n","C1.p"],["C3.p","G.p"],["C1.p","R1.p"],["R1.n","G.p"],["C2.p","R2.p"],["R2.n","G.p"]]}"#);
-    assert!(e.contains("index reduction"), "{e}");
+      "blocks":[{"id":"u","type":"sine"},{"id":"V","type":"SignalVoltage"},{"id":"C","type":"Capacitor"},{"id":"G","type":"Ground"}],
+      "connections":[["u","V"]],"links":[["V.p","C.p"],["V.n","G.p"],["C.n","G.p"]]}"#);
+    assert!(e.contains("derivative of the input"), "{e}");
+}
+
+/// A steady start: the capacitor starts charged to the source voltage, with a constant or a
+/// driven source (whose value is known only when the simulation starts).
+#[test]
+fn steady_start_charges_the_capacitor_first() {
+    for source in [r#"{"id":"V","type":"ConstantVoltage","V":5}"#, r#"{"id":"V","type":"SignalVoltage"}"#] {
+        let r = sim(&format!(
+            r#"{{"name":"x","dt":1e-4,"t_end":2e-3,"solver":"rodas4","steady_start":true,
+          "blocks":[{source},{{"id":"five","type":"constant","value":5}},{{"id":"R","type":"Resistor","R":1000}},{{"id":"C","type":"Capacitor","C":1e-6}},
+            {{"id":"G","type":"Ground"}},{{"id":"S","type":"VoltageSensor"}},{{"id":"v","type":"scope"}}],
+          "connections":[{}["S","v"]],
+          "links":[["V.p","R.p"],["R.n","C.p"],["C.n","G.p"],["V.n","G.p"],["S.p","C.p"],["S.n","G.p"]]}}"#,
+            if source.contains("Signal") { r#"["five","V"],"# } else { "" }
+        ));
+        let e = max_err(&r, "v", |_| 5.0);
+        assert!(e < 1e-9, "{source}: error {e}");
+    }
 }
 
 #[test]
@@ -205,7 +256,7 @@ fn an_unconstrained_variable_is_under_determined() {
     let comps = custom("model Loose Pin p; Real x(unit = \"V\"); equation p.i = 0; end Loose;");
     let p = BTreeMap::new();
     let insts = [network::Instance { id: "L", comp: &comps["Loose"], params: &p }, network::Instance { id: "G", comp: library::component("Ground").unwrap(), params: &p }];
-    let e = network::build(&insts, &[("L.p".into(), "G.p".into())]).unwrap_err();
+    let e = network::build(&insts, &[("L.p".into(), "G.p".into())], Default::default()).unwrap_err();
     assert!(e.contains("under-determined") && e.contains("L.x"), "{e}");
 }
 
@@ -237,7 +288,7 @@ fn nonlinear_diode_is_solved_by_newton() {
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
-    let net = network::build(&insts, &links).unwrap();
+    let net = network::build(&insts, &links, Default::default()).unwrap();
     assert_eq!(net.n_states(), 0);
     let mut y = [0.0];
     net.outputs(&[], &[], &mut y);
@@ -278,4 +329,98 @@ fn physical_networks_are_not_generated_to_c_yet() {
     .unwrap();
     let e = generate_c(&m).unwrap_err();
     assert!(e.contains("not supported yet"), "{e}");
+}
+
+/// The Cartesian pendulum (index 3): x² + y² = L², with the rod force as a multiplier.
+/// Compared with θ'' = -(g/L) sin θ.
+#[test]
+fn cartesian_pendulum_follows_the_angle_equation() {
+    let comps = custom(
+        r#"model Pendulum
+             parameter Real m(unit = "kg") = 1;
+             parameter Real L(unit = "m") = 1;
+             parameter Real g(unit = "m/s2") = 9.81;
+             parameter Real theta0(unit = "rad") = 0.5;
+             Real x(unit = "m", start = L * sin(theta0));
+             Real y(unit = "m", start = -L * cos(theta0));
+             Real vx(unit = "m/s", start = 0);
+             Real vy(unit = "m/s", start = 0);
+             Real lam(unit = "N/m");
+             output Real px(unit = "m");
+             output Real py(unit = "m");
+           equation
+             der(x) = vx;
+             der(y) = vy;
+             m * der(vx) = -lam * x;
+             m * der(vy) = -lam * y - m * g;
+             x^2 + y^2 = L^2;
+             px = x;
+             py = y;
+           end Pendulum;"#,
+    );
+    let none = BTreeMap::new();
+    let net = network::build(&[network::Instance { id: "P", comp: &comps["Pendulum"], params: &none }], &[], Default::default()).unwrap();
+    assert_eq!(net.n_states(), 2, "states {:?}", net.state_names);
+    // RK4 on the network and on the angle equation
+    let f = |x: &[f64]| {
+        let mut dx = vec![0.0; x.len()];
+        net.derivatives(&[], x, &mut dx);
+        dx
+    };
+    let rk4 = |f: &dyn Fn(&[f64]) -> Vec<f64>, x: &mut Vec<f64>, h: f64| {
+        let k1 = f(x);
+        let k2 = f(&x.iter().zip(&k1).map(|(a, b)| a + h / 2.0 * b).collect::<Vec<_>>());
+        let k3 = f(&x.iter().zip(&k2).map(|(a, b)| a + h / 2.0 * b).collect::<Vec<_>>());
+        let k4 = f(&x.iter().zip(&k3).map(|(a, b)| a + h * b).collect::<Vec<_>>());
+        for i in 0..x.len() {
+            x[i] += h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+        }
+    };
+    let mut x = net.x0.clone();
+    let mut th = vec![0.5, 0.0];
+    let angle = |s: &[f64]| vec![s[1], -9.81 * s[0].sin()];
+    let h = 1e-3;
+    let mut worst: f64 = 0.0;
+    for _ in 0..3000 {
+        rk4(&f, &mut x, h);
+        rk4(&angle, &mut th, h);
+        let mut y = [0.0, 0.0];
+        net.outputs(&[], &x, &mut y);
+        worst = worst.max((y[0] - th[0].sin()).abs()).max((y[1] + th[0].cos()).abs());
+        assert!((y[0] * y[0] + y[1] * y[1] - 1.0).abs() < 1e-10, "the rod length drifts");
+    }
+    assert!(worst < 1e-8, "error {worst}");
+}
+
+/// `initial equation` in a component, and `fixed = true`.
+#[test]
+fn initial_equations_and_fixed_start_values() {
+    let comps = custom(
+        r#"model Charged
+             extends OnePort;
+             parameter Real C(unit = "F") = 1;
+           equation
+             C * der(v) = i;
+           initial equation
+             v = 3;
+           end Charged;
+           model FixedCap
+             extends OnePort(v(start = 2, fixed = true));
+             parameter Real C(unit = "F") = 1;
+           equation
+             C * der(v) = i;
+           end FixedCap;"#,
+    );
+    let none = BTreeMap::new();
+    let lib = |n: &str| library::component(n).unwrap();
+    for (name, want) in [("Charged", 3.0), ("FixedCap", 2.0)] {
+        let insts = [
+            network::Instance { id: "C", comp: &comps[name], params: &none },
+            network::Instance { id: "R", comp: lib("Resistor"), params: &none },
+            network::Instance { id: "G", comp: lib("Ground"), params: &none },
+        ];
+        let links: Vec<(String, String)> = [("C.p", "R.p"), ("C.n", "G.p"), ("R.n", "G.p")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let net = network::build(&insts, &links, Default::default()).unwrap();
+        assert_eq!(net.x0, vec![want], "{name}");
+    }
 }

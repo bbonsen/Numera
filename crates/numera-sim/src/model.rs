@@ -285,6 +285,10 @@ pub struct Model {
     /// element is editor data, as on connections.
     #[serde(default, deserialize_with = "wires", skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<(String, String)>,
+    /// Physical networks start in a steady state (all their state derivatives zero) instead
+    /// of at their start values.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steady_start: bool,
 }
 
 /// Reads connections written as `[source, target]` or `[source, target, {editor data}]`.

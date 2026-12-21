@@ -1,6 +1,7 @@
 # Phase 9: physical modelling — plan
 
-Status: M1 (the core) is built — see "M1 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
+Status: M1 (the core) and M2 (index reduction and initialization) are built — see "M1 as
+built" and "M2 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
 phase 9.
 
 Decided (2026-12-21): a Modelica-like component language; the first release covers the
@@ -226,7 +227,8 @@ Code: `crates/numera-sim/src/physical/`. Tests: `crates/numera-sim/tests/physica
   with modifiers (`extends OnePort(v(start = v0))`), `parameter`/`flow`/`input`/`output`
   `Real` declarations with `unit` and `start`, connector instances, `equation` sections with
   `+ - * / ^`, `der()` and the elementary functions, and `annotation(name = value, …)`.
-  `if`/`when` and `initial equation` are rejected with a message that they come later.
+  `if`/`when` are rejected with a message that they come later (M4); `initial equation`
+  sections and `fixed = true` are used from M2.
 - `units.rs` checks that both sides of every equation have the same SI dimension (prefixes
   such as `kOhm` or `uF` scale parameter values).
 - `library.mo` holds the built-in components, written in that language: Ground, Resistor,
@@ -255,11 +257,38 @@ Code: `crates/numera-sim/src/physical/`. Tests: `crates/numera-sim/tests/physica
   the network. C code generation reports that networks are not supported yet (M6).
 
 Alias elimination already handles the simplest higher-index cases (capacitors in parallel,
-masses joined rigidly, a mass on a fixed point). Others — a loop of capacitors, a capacitor
-across a signal-driven voltage source — give a message that index reduction is needed (M2).
-Not in M1: physical components inside subsystems, `time` in component equations, components
+masses joined rigidly, a mass on a fixed point); M2 handles the rest. Not in M1: physical components inside subsystems, `time` in component equations, components
 defined by the user (the language and `library::resolve` support them; loading them from files
 comes with M3).
+
+### M2 as built
+
+- **Index reduction** (`network.rs`, `Pantelides`): equations are differentiated symbolically
+  (`d/dt` of a residual is Σ ∂r/∂v · v′, with derivative symbols `der(v)`, `der2(v)`, …)
+  until every equation has a highest derivative of its own. Without index problems nothing is
+  differentiated and the result is the M1 one.
+- **Dummy derivatives** (`select_columns`): from the most differentiated equations down, as
+  many derivatives become algebraic as there are equations at that level, chosen by full
+  pivoting of the Jacobian at the start values (by structure if that is singular). A
+  derivative order is a state when the next one is not a dummy. For the Cartesian pendulum
+  that gives x and vx as states (y from the rod constraint by Newton) when it starts away from
+  the horizontal. The choice is fixed for the run: a pendulum that swings through the
+  horizontal needs dynamic state selection, which is not done.
+- **Initialization**: one system of the equations, the components' `initial equation`s and
+  start values, solved with the same matching, sorting and solving as the run. Start values
+  are added while they keep the system solvable: `fixed = true` first (an error if it cannot
+  hold), then start values that use a parameter set on the block, then defaults, then zero
+  for the remaining states. `"steady_start": true` on the model replaces the start values by
+  der(state) = 0. Networks driven by signals are initialized again when the simulation
+  starts, with their inputs' values then (`Compiled::init_networks`, also used by
+  `linearize`).
+- A capacitor directly across a signal-driven voltage source needs the input's derivative;
+  that gives a message suggesting a resistor in between.
+
+Tests: a loop of three capacitors (C1 and C2 start at 1 V, so C3 at −2 V, and the loop law
+holds throughout), two rigidly joined inertias against the exact speed, the Cartesian pendulum
+(index 3) against θ″ = −(g/L) sin θ to 1e-8 with no drift of the rod length, a steady start
+with a constant and a driven source, `initial equation` and `fixed = true`.
 
 ## 6. Risks
 

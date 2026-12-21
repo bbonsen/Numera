@@ -48,6 +48,8 @@ pub struct Var {
     pub prefix: Prefix,
     pub unit: Option<String>,
     pub start: Option<Ex>,
+    /// `fixed = true`: the start value must hold at the initial time.
+    pub fixed: bool,
 }
 
 /// A component class ready to instantiate.
@@ -59,6 +61,7 @@ pub struct Component {
     pub params: Vec<Param>,
     pub vars: Vec<Var>,
     pub equations: Vec<Equation>,
+    pub initial_equations: Vec<Equation>,
     pub annotation: Vec<(String, String)>,
 }
 
@@ -98,17 +101,17 @@ pub fn component_names() -> Vec<&'static str> {
 }
 
 /// A class's elements, equations and annotation items, with its bases merged in.
-type Merged = (Vec<Elem>, Vec<Equation>, Vec<(String, String)>);
+type Merged = (Vec<Elem>, Vec<Equation>, Vec<Equation>, Vec<(String, String)>);
 
 /// Merge a class's bases into it (the bases' elements first) and apply their modifiers.
 fn merged(c: &Class, lib: &HashMap<String, Class>, depth: usize) -> Result<Merged, String> {
     if depth > 16 {
         return Err(format!("{}: `extends` goes round in a circle", c.name));
     }
-    let (mut elems, mut eqs, mut ann) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut elems, mut eqs, mut init, mut ann) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (base, mods) in &c.extends {
         let b = lib.get(base).ok_or_else(|| format!("{}: `extends {base}`: there is no class {base}", c.name))?;
-        let (mut be, beq, bann) = merged(b, lib, depth + 1)?;
+        let (mut be, beq, binit, bann) = merged(b, lib, depth + 1)?;
         for (elem, m) in mods {
             let e = be.iter_mut().find(|e| &e.name == elem).ok_or_else(|| format!("{}: `extends {base}({elem}(…))`: {base} has no element {elem}", c.name))?;
             for (k, v) in m {
@@ -118,6 +121,7 @@ fn merged(c: &Class, lib: &HashMap<String, Class>, depth: usize) -> Result<Merge
         }
         elems.extend(be);
         eqs.extend(beq);
+        init.extend(binit);
         ann.extend(bann);
     }
     for e in &c.elems {
@@ -127,11 +131,12 @@ fn merged(c: &Class, lib: &HashMap<String, Class>, depth: usize) -> Result<Merge
         elems.push(e.clone());
     }
     eqs.extend(c.equations.iter().cloned());
+    init.extend(c.initial_equations.iter().cloned());
     for (k, v) in &c.annotation {
         ann.retain(|(n, _)| n != k);
         ann.push((k.clone(), v.clone()));
     }
-    Ok((elems, eqs, ann))
+    Ok((elems, eqs, init, ann))
 }
 
 /// Resolve a model class against the classes in `lib`.
@@ -139,11 +144,8 @@ pub fn resolve(c: &Class, lib: &HashMap<String, Class>) -> Result<Component, Str
     if c.kind != ClassKind::Model {
         return Err(format!("{} is a connector, not a component", c.name));
     }
-    if !c.initial_equations.is_empty() {
-        return Err(format!("{}: `initial equation` is not supported yet: it comes with consistent initialization in a later version", c.name));
-    }
-    let (elems, equations, annotation) = merged(c, lib, 0)?;
-    let mut comp = Component { name: c.name.clone(), doc: c.doc.clone(), ports: vec![], params: vec![], vars: vec![], equations, annotation };
+    let (elems, equations, initial_equations, annotation) = merged(c, lib, 0)?;
+    let mut comp = Component { name: c.name.clone(), doc: c.doc.clone(), ports: vec![], params: vec![], vars: vec![], equations, initial_equations, annotation };
     for e in elems {
         let at = |m: &str| format!("{}, line {}: {m}", c.name, e.line);
         if e.ty == "Real" {
@@ -162,7 +164,8 @@ pub fn resolve(c: &Class, lib: &HashMap<String, Class>) -> Result<Component, Str
                     if e.value.is_some() {
                         return Err(at(&format!("`{}` has a value in its declaration: write it as an equation", e.name)));
                     }
-                    comp.vars.push(Var { name: e.name.clone(), prefix: p, unit: e.unit().map(str::to_string), start })
+                    let fixed = matches!(e.modifier("fixed"), Some(ModVal::Bool(true)));
+                    comp.vars.push(Var { name: e.name.clone(), prefix: p, unit: e.unit().map(str::to_string), start, fixed })
                 }
             }
             continue;
@@ -210,7 +213,7 @@ impl Component {
 /// Both sides of every equation in the same unit.
 fn check_units(c: &Component) -> Result<(), String> {
     let dim = |n: &str| c.dim(n);
-    for eq in &c.equations {
+    for eq in c.equations.iter().chain(&c.initial_equations) {
         let at = |m: String| format!("{}, line {}: {m}", c.name, eq.line);
         let l = units::infer(&eq.lhs, &dim).map_err(at)?;
         let r = units::infer(&eq.rhs, &dim).map_err(at)?;

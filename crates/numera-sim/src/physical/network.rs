@@ -3,8 +3,16 @@
 //! solve each block — symbolically when it is one equation linear in its unknown, as a linear
 //! system when the block is linear, and with Newton's method otherwise.
 //!
-//! The states are the variables that appear differentiated (`der(x)`), so the network must
-//! have index 1 after alias elimination: index reduction comes in a later milestone.
+//! Higher-index networks (a loop of capacitors, rigidly joined inertias, a pendulum in
+//! Cartesian coordinates) are reduced by Pantelides' algorithm, which differentiates equations
+//! until each has a highest derivative of its own, and the dummy derivative method, which picks
+//! the states: in each set of differentiated equations as many derivatives become algebraic as
+//! there are equations, chosen by the largest pivots at the start values. The choice is made
+//! once (no dynamic state selection).
+//!
+//! The initial values solve the equations, the components' initial equations and enough start
+//! values (those with `fixed = true` first, then start values set on the blocks, then
+//! defaults), or a steady state, all together.
 
 use super::lang::{Ex, Prefix};
 use super::library::Component;
@@ -32,6 +40,8 @@ pub struct Network {
     n_in: usize,
     n_slots: usize,
     steps: Vec<Step>,
+    /// Solves states and unknowns together at the start.
+    init_steps: Vec<Step>,
     der_slots: Vec<usize>,
     outputs: Vec<Tape>,
     feedthrough: Vec<bool>,
@@ -41,6 +51,17 @@ pub struct Network {
 impl PartialEq for Network {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
+    }
+}
+
+impl Step {
+    /// The slots a step writes and the tapes it reads.
+    fn parts(&self) -> (Vec<usize>, Vec<&Tape>) {
+        match self {
+            Step::Assign(s, t) => (vec![*s], vec![t]),
+            Step::Linear { slots, a, b } => (slots.clone(), a.iter().chain(b).collect()),
+            Step::Newton { slots, f, jac } => (slots.clone(), f.iter().chain(jac).collect()),
+        }
     }
 }
 
@@ -73,21 +94,47 @@ impl Network {
         self.feedthrough.get(p).copied().unwrap_or(false)
     }
 
+    /// Consistent initial states for inputs `u` (None if they cannot be found); also sets the
+    /// guesses of the unknowns.
+    pub fn initial(&self, u: &[f64]) -> Option<Vec<f64>> {
+        let mut v = self.guess.lock().map(|g| g.clone()).unwrap_or_else(|_| vec![0.0; self.n_slots]);
+        v[..self.n_in].copy_from_slice(&u[..self.n_in]);
+        Self::run(&self.init_steps, &mut v);
+        if !v.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        if let Ok(mut g) = self.guess.lock() {
+            g.clone_from(&v);
+        }
+        Some(v[self.n_in..self.n_in + self.x0.len()].to_vec())
+    }
+
     /// All values of the network at inputs `u` and states `x`.
     fn values(&self, u: &[f64], x: &[f64]) -> Vec<f64> {
         let mut v = self.guess.lock().map(|g| g.clone()).unwrap_or_else(|_| vec![0.0; self.n_slots]);
         v[..self.n_in].copy_from_slice(&u[..self.n_in]);
         v[self.n_in..self.n_in + x.len()].copy_from_slice(x);
+        let newton = Self::run(&self.steps, &mut v);
+        if newton && v.iter().all(|x| x.is_finite()) {
+            if let Ok(mut g) = self.guess.lock() {
+                g.clone_from(&v);
+            }
+        }
+        v
+    }
+
+    /// Evaluate `steps` in order on `v`; true if one of them iterates.
+    fn run(steps: &[Step], v: &mut [f64]) -> bool {
         let mut newton = false;
         STACK.with(|st| {
             let st = &mut *st.borrow_mut();
-            for step in &self.steps {
+            for step in steps {
                 match step {
-                    Step::Assign(s, t) => v[*s] = t.eval(&v, st),
+                    Step::Assign(s, t) => v[*s] = t.eval(v, st),
                     Step::Linear { slots, a, b } => {
                         let n = slots.len();
-                        let mut m: Vec<f64> = a.iter().map(|t| t.eval(&v, st)).collect();
-                        let mut r: Vec<f64> = b.iter().map(|t| t.eval(&v, st)).collect();
+                        let mut m: Vec<f64> = a.iter().map(|t| t.eval(v, st)).collect();
+                        let mut r: Vec<f64> = b.iter().map(|t| t.eval(v, st)).collect();
                         if !lu_solve(n, &mut m, &mut r) {
                             r.iter_mut().for_each(|x| *x = f64::NAN);
                         }
@@ -100,10 +147,10 @@ impl Network {
                         let n = slots.len();
                         let mut ok = false;
                         let norm = |v: &[f64], st: &mut Vec<f64>| f.iter().map(|t| t.eval(v, st).powi(2)).sum::<f64>();
-                        let mut fx = norm(&v, st);
+                        let mut fx = norm(v, st);
                         for _ in 0..100 {
-                            let mut r: Vec<f64> = f.iter().map(|t| -t.eval(&v, st)).collect();
-                            let mut m: Vec<f64> = jac.iter().map(|t| t.eval(&v, st)).collect();
+                            let mut r: Vec<f64> = f.iter().map(|t| -t.eval(v, st)).collect();
+                            let mut m: Vec<f64> = jac.iter().map(|t| t.eval(v, st)).collect();
                             if !lu_solve(n, &mut m, &mut r) {
                                 break;
                             }
@@ -114,7 +161,7 @@ impl Network {
                                 for (k, s) in slots.iter().enumerate() {
                                     v[*s] = x0[k] + alpha * r[k];
                                 }
-                                let fy = norm(&v, st);
+                                let fy = norm(v, st);
                                 if fy.is_finite() && (fy <= (1.0 - 1e-4 * alpha) * fx || alpha < 1e-8) {
                                     fx = fy;
                                     break;
@@ -135,12 +182,7 @@ impl Network {
                 }
             }
         });
-        if newton && v.iter().all(|x| x.is_finite()) {
-            if let Ok(mut g) = self.guess.lock() {
-                g.clone_from(&v);
-            }
-        }
-        v
+        newton
     }
 
     pub fn outputs(&self, u: &[f64], x: &[f64], y: &mut [f64]) {
@@ -192,6 +234,17 @@ fn lu_solve(n: usize, m: &mut [f64], r: &mut [f64]) -> bool {
     true
 }
 
+/// Whether `e` names something `pred` accepts.
+fn uses_any(e: &Ex, pred: &dyn Fn(&str) -> bool) -> bool {
+    match e {
+        Ex::Num(_) => false,
+        Ex::Name(n) => pred(n),
+        Ex::Neg(a) => uses_any(a, pred),
+        Ex::Bin(_, a, b) => uses_any(a, pred) || uses_any(b, pred),
+        Ex::Call(_, args) => args.iter().any(|a| uses_any(a, pred)),
+    }
+}
+
 /// A number from an expression of the parameters (defaults and start values).
 fn number(e: &Ex, env: &dyn Fn(&str) -> Option<f64>) -> Result<f64, String> {
     Ok(match e {
@@ -228,7 +281,8 @@ enum Kind {
     Var(usize),
     Input(usize),
     Param,
-    Der(usize),
+    /// A derivative of a variable: the variable and the order (1 or more).
+    Der(usize, u32),
     Other,
 }
 
@@ -236,6 +290,10 @@ struct Var {
     name: String,
     start: Option<f64>,
     explicit_start: bool,
+    /// `fixed = true`: the start value must hold at the initial time.
+    fixed: bool,
+    /// The start value comes from a parameter set on the block (not only from defaults).
+    user_start: bool,
     /// Declared in the component (not a connector variable).
     own: bool,
     potential_pin: bool,
@@ -247,7 +305,16 @@ struct Equation {
 }
 
 fn der_name(v: &str) -> String {
-    format!("der({v})")
+    dname(v, 1)
+}
+
+/// The name of the `k`-th derivative of `v`: `v`, `der(v)`, `der2(v)`, …
+fn dname(v: &str, k: u32) -> String {
+    match k {
+        0 => v.to_string(),
+        1 => format!("der({v})"),
+        k => format!("der{k}({v})"),
+    }
 }
 
 /// The network's symbols and how to read them.
@@ -269,27 +336,41 @@ impl Names {
         if self.params.contains_key(s) {
             return Kind::Param;
         }
-        if let Some(inner) = s.strip_prefix("der(").and_then(|x| x.strip_suffix(')')) {
-            if let Some(&k) = self.var_index.get(inner) {
-                return Kind::Der(k);
+        if let Some(rest) = s.strip_prefix("der") {
+            let digits = rest.chars().take_while(char::is_ascii_digit).count();
+            let order = if digits == 0 { 1 } else { rest[..digits].parse().unwrap_or(0) };
+            if let Some(inner) = rest[digits..].strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+                if let (Some(&v), true) = (self.var_index.get(inner), order >= 1) {
+                    return Kind::Der(v, order);
+                }
             }
         }
         Kind::Other
     }
 
-    /// `d/dt e` for `e` in variables and parameters: Σ ∂e/∂v · der(v).
+    /// `d/dt e` for `e` in variables, their derivatives and parameters: Σ ∂e/∂v · v'.
     fn der(&self, e: &Expr) -> Result<Expr, String> {
         let mut terms = Vec::new();
         for s in e.symbols() {
             let name = s.as_sym().unwrap_or_default().to_string();
             match self.kind(&name) {
                 Kind::Var(_) => terms.push(Expr::mul(vec![diff(e, &s), Expr::sym(&der_name(&name))])),
+                Kind::Der(v, k) => terms.push(Expr::mul(vec![diff(e, &s), Expr::sym(&dname(&self.vars[v].name, k + 1))])),
                 Kind::Param => {}
-                Kind::Input(_) => return Err(format!("the derivative of the input `{name}` would be needed: drive a state of the network instead")),
-                Kind::Der(_) | Kind::Other => return Err(format!("`der({e})` is not supported: only first derivatives of variables")),
+                Kind::Input(_) => return Err(format!("the derivative of the input `{name}` would be needed (for example a capacitor directly across a driven voltage source): put a resistor in between or drive a state of the network")),
+                Kind::Other => return Err(format!("`{name}` is unknown")),
             }
         }
         Ok(Expr::add(terms))
+    }
+
+    /// The variable and derivative order of a symbol, if it is one.
+    fn order(&self, s: &str) -> Option<(usize, u32)> {
+        match self.kind(s) {
+            Kind::Var(v) => Some((v, 0)),
+            Kind::Der(v, k) => Some((v, k)),
+            _ => None,
+        }
     }
 }
 
@@ -380,7 +461,7 @@ impl Sets {
 }
 
 /// Compile the network of `insts` joined by `links` (`["R1.p", "C1.n"]`).
-pub fn build(insts: &[Instance], links: &[(String, String)]) -> Result<Network, String> {
+pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> Result<Network, String> {
     let members: Vec<String> = insts.iter().map(|i| i.id.to_string()).collect();
     let mut names = Names { vars: vec![], var_index: HashMap::new(), inputs: HashMap::new(), params: HashMap::new() };
     let mut outputs_named = Vec::new();
@@ -422,23 +503,29 @@ pub fn build(insts: &[Instance], links: &[(String, String)]) -> Result<Network, 
             }
             let start = v.start.as_ref().map(|s| number(s, &|n| local.get(n).copied())).transpose().map_err(|e| format!("{id}: the start value of `{}`: {e}", v.name))?;
             names.var_index.insert(name.clone(), names.vars.len());
-            names.vars.push(Var { name, explicit_start: start.is_some(), start, own: true, potential_pin: false });
+            let user_start = v.start.as_ref().is_some_and(|s| uses_any(s, &|n| inst.params.contains_key(n)));
+            names.vars.push(Var { name, explicit_start: start.is_some(), start, fixed: v.fixed, user_start, own: true, potential_pin: false });
         }
         for p in &comp.ports {
             for cv in &p.vars {
                 let name = format!("{id}.{}.{}", p.name, cv.name);
                 names.var_index.insert(name.clone(), names.vars.len());
-                names.vars.push(Var { name, start: None, explicit_start: false, own: false, potential_pin: !cv.flow && p.connector == "Pin" });
+                names.vars.push(Var { name, start: None, explicit_start: false, fixed: false, user_start: false, own: false, potential_pin: !cv.flow && p.connector == "Pin" });
             }
         }
     }
 
     // the components' equations
     let mut eqs: Vec<Equation> = Vec::new();
+    let mut initial: Vec<Equation> = Vec::new();
     for inst in insts {
         for eq in &inst.comp.equations {
             let r = residual(&eq.lhs, &eq.rhs, inst.id, inst.comp, &names).map_err(|e| format!("{} ({}, line {}): {e}", inst.id, inst.comp.name, eq.line))?;
             eqs.push(Equation { r, origin: format!("{} ({}): {} = {}", inst.id, inst.comp.name, eq.lhs, eq.rhs) });
+        }
+        for eq in &inst.comp.initial_equations {
+            let r = residual(&eq.lhs, &eq.rhs, inst.id, inst.comp, &names).map_err(|e| format!("{} ({}, line {}): {e}", inst.id, inst.comp.name, eq.line))?;
+            initial.push(Equation { r, origin: format!("{} ({}), initial equation: {} = {}", inst.id, inst.comp.name, eq.lhs, eq.rhs) });
         }
     }
 
@@ -525,14 +612,9 @@ pub fn build(insts: &[Instance], links: &[(String, String)]) -> Result<Network, 
                 continue;
             }
             if let Some((v, val)) = find_alias(&eqs[k].r, &names) {
-                let der_val = names.der(&val).ok();
                 for (_, existing) in alias.iter_mut() {
                     if !existing.free_of(&Expr::sym(&names.vars[v].name)) {
-                        let mut pairs = vec![(Expr::sym(&names.vars[v].name), val.clone())];
-                        if let Some(d) = &der_val {
-                            pairs.push((Expr::sym(&der_name(&names.vars[v].name)), d.clone()));
-                        }
-                        *existing = subs_many(existing, &pairs);
+                        *existing = subs_many(existing, &[(Expr::sym(&names.vars[v].name), val.clone())]);
                     }
                 }
                 check_starts(v, &val, &names)?;
@@ -555,75 +637,75 @@ pub fn build(insts: &[Instance], links: &[(String, String)]) -> Result<Network, 
         }
     }
 
-    // states and unknowns
-    let mut states: BTreeSet<usize> = BTreeSet::new();
-    for e in &eqs {
+    for e in initial.iter_mut() {
+        substitute(&mut e.r, &alias, &alias_of, &names)?;
+    }
+    for e in eqs.iter().chain(&initial) {
         for s in e.r.symbols() {
-            match names.kind(s.as_sym().unwrap_or_default()) {
-                Kind::Der(v) => {
-                    states.insert(v);
-                }
-                Kind::Other => return Err(format!("{}: `{s}` is unknown", e.origin)),
-                _ => {}
+            if names.kind(s.as_sym().unwrap_or_default()) == Kind::Other {
+                return Err(format!("{}: `{s}` is unknown", e.origin));
             }
         }
     }
-    let states: Vec<usize> = states.into_iter().collect();
     let n_in = names.inputs.len();
-    let mut unknown_syms: Vec<String> = Vec::new();
-    for (v, var) in names.vars.iter().enumerate() {
-        if alias_of.contains_key(&v) {
-            continue;
-        }
-        if states.contains(&v) {
-            unknown_syms.push(der_name(&var.name));
-        } else {
-            unknown_syms.push(var.name.clone());
-        }
+    let live: Vec<usize> = (0..names.vars.len()).filter(|v| !alias_of.contains_key(v)).collect();
+    if eqs.len() != live.len() {
+        return Err(diagnose(&eqs, &names, &live, &members, false));
     }
-    let unknown_index: HashMap<&str, usize> = unknown_syms.iter().enumerate().map(|(k, s)| (s.as_str(), k)).collect();
-    let incidence: Vec<Vec<usize>> = eqs
-        .iter()
-        .map(|e| {
-            let mut v: Vec<usize> = e.r.symbols().iter().filter_map(|s| unknown_index.get(s.as_sym().unwrap_or_default()).copied()).collect();
-            v.sort_unstable();
-            v.dedup();
-            v
-        })
-        .collect();
 
-    // matching
-    let (eq_of, var_of) = matching(&incidence, unknown_syms.len());
-    let unmatched_eqs: Vec<usize> = (0..eqs.len()).filter(|&e| var_of[e].is_none()).collect();
-    let unmatched_vars: Vec<usize> = (0..unknown_syms.len()).filter(|&u| eq_of[u].is_none()).collect();
-    if !unmatched_eqs.is_empty() || !unmatched_vars.is_empty() {
-        let who = members.join(", ");
-        let mut msg = if eqs.len() > unknown_syms.len() {
-            format!("the physical network of {who} is over-determined ({} equations for {} unknowns)", eqs.len(), unknown_syms.len())
-        } else if eqs.len() < unknown_syms.len() {
-            format!("the physical network of {who} is under-determined ({} equations for {} unknowns)", eqs.len(), unknown_syms.len())
-        } else {
-            format!("the physical network of {who} is singular")
-        };
-        let state_only: Vec<&Equation> = unmatched_eqs.iter().map(|&e| &eqs[e]).filter(|e| incidence_is_empty(e, &unknown_index)).collect();
-        if !state_only.is_empty() {
-            let shown: Vec<&str> = state_only.iter().take(3).map(|e| e.origin.as_str()).collect();
-            msg.push_str(&format!(
-                ". These equations fix states directly: {}. That needs index reduction, which is not supported yet (it happens with two capacitors in parallel, a capacitor across a voltage source, a mass fixed to a fixed point, two masses joined rigidly and the like)",
-                shown.join("; ")
-            ));
-        } else if !unmatched_eqs.is_empty() {
-            let shown: Vec<&str> = unmatched_eqs.iter().take(4).map(|&e| eqs[e].origin.as_str()).collect();
-            msg.push_str(&format!(". Equations with nothing left to determine: {}", shown.join("; ")));
+    // index reduction: differentiate equations until every one has a highest derivative of its own
+    let mut pant = Pantelides::new(&eqs, &names);
+    if !pant.run(&mut eqs, &names)? {
+        return Err(diagnose(&eqs[..pant.n_orig], &names, &live, &members, true));
+    }
+
+    // dummy derivatives: in each set of differentiated equations, as many derivatives become
+    // algebraic as there are equations; the rest stay states
+    let guess_of = |s: &str| -> f64 {
+        match names.kind(s) {
+            Kind::Var(v) => names.vars[v].start.unwrap_or(0.0),
+            Kind::Param => names.params[s],
+            _ => 0.0,
         }
-        if !unmatched_vars.is_empty() {
-            let shown: Vec<&str> = unmatched_vars.iter().take(6).map(|&u| unknown_syms[u].as_str()).collect();
-            msg.push_str(&format!(". Not determined: {}", shown.join(", ")));
-            if unmatched_vars.iter().any(|&u| names.var_index.get(&unknown_syms[u]).is_some_and(|&v| names.vars[v].potential_pin)) {
-                msg.push_str(" (is a pin left unconnected or a part of the circuit not grounded?)");
+    };
+    let mut dummies: BTreeSet<(usize, u32)> = BTreeSet::new();
+    let mut g: Vec<usize> = (0..eqs.len()).filter(|&e| pant.child[e].is_none() && pant.level[e] >= 1).collect();
+    let mut allowed: Option<BTreeSet<(usize, u32)>> = None;
+    while !g.is_empty() {
+        let mut cols: Vec<(usize, u32)> = Vec::new();
+        for &e in &g {
+            for &(v, k) in &pant.vars[e] {
+                let ok = match &allowed {
+                    Some(a) => a.contains(&(v, k)),
+                    None => k >= 1 && k == pant.amax[&v],
+                };
+                if ok && !cols.contains(&(v, k)) {
+                    cols.push((v, k));
+                }
             }
         }
-        return Err(msg);
+        let chosen = select_columns(&g, &cols, &eqs, &names, &guess_of).ok_or_else(|| diagnose(&eqs[..pant.n_orig], &names, &live, &members, true))?;
+        dummies.extend(chosen.iter().copied());
+        g = g.iter().filter_map(|&e| pant.parent[e]).filter(|&p| pant.level[p] >= 1).collect();
+        allowed = Some(chosen.iter().filter(|(_, k)| *k >= 2).map(|&(v, k)| (v, k - 1)).collect());
+    }
+
+    // states: derivatives (of order 0 and up) whose next derivative is not a dummy
+    let mut states: Vec<(usize, u32)> = Vec::new();
+    let mut unknowns: Vec<(usize, u32)> = Vec::new();
+    for &v in &live {
+        let a = pant.amax.get(&v).copied().unwrap_or(0);
+        for k in 0..=a {
+            if k < a && !dummies.contains(&(v, k + 1)) {
+                states.push((v, k));
+            } else {
+                unknowns.push((v, k));
+            }
+        }
+    }
+    let sym = |&(v, k): &(usize, u32)| dname(&names.vars[v].name, k);
+    if unknowns.len() != eqs.len() {
+        return Err(diagnose(&eqs[..pant.n_orig], &names, &live, &members, true));
     }
 
     // slots: inputs, states, unknowns
@@ -631,67 +713,26 @@ pub fn build(insts: &[Instance], links: &[(String, String)]) -> Result<Network, 
     for (name, &k) in &names.inputs {
         slot.insert(name.clone(), k);
     }
-    for (k, &v) in states.iter().enumerate() {
-        slot.insert(names.vars[v].name.clone(), n_in + k);
+    for (k, s) in states.iter().enumerate() {
+        slot.insert(sym(s), n_in + k);
     }
     let base = n_in + states.len();
-    for (k, s) in unknown_syms.iter().enumerate() {
-        slot.insert(s.clone(), base + k);
+    for (k, s) in unknowns.iter().enumerate() {
+        slot.insert(sym(s), base + k);
     }
-    let n_slots = base + unknown_syms.len();
+    let n_slots = base + unknowns.len();
     let leaf = |s: &str| -> Result<Leaf, String> {
         if let Some(&k) = slot.get(s) {
             return Ok(Leaf::Slot(k));
         }
         names.params.get(s).map(|&x| Leaf::Value(x)).ok_or_else(|| format!("`{s}` has no value"))
     };
-
-    // sort into blocks and solve them
-    let blocks = tarjan(&incidence, &eq_of, &var_of);
-    let mut steps = Vec::new();
-    for blk in blocks {
-        let vars: Vec<usize> = blk.iter().map(|&e| var_of[e].unwrap()).collect();
-        let syms: Vec<Expr> = vars.iter().map(|&u| Expr::sym(&unknown_syms[u])).collect();
-        let slots: Vec<usize> = vars.iter().map(|&u| base + u).collect();
-        let at = |e: usize| eqs[e].origin.clone();
-        if blk.len() == 1 {
-            let (e, x) = (blk[0], &syms[0]);
-            let r = &eqs[e].r;
-            let d = diff(r, x);
-            if d.free_of(x) {
-                let rest = subs_many(r, &[(x.clone(), Expr::zero())]);
-                let sol = Expr::mul(vec![Expr::int(-1), rest, d.recip()]);
-                steps.push(Step::Assign(slots[0], Tape::new(&sol, &leaf).map_err(|m| format!("{}: {m}", at(e)))?));
-            } else {
-                steps.push(Step::Newton {
-                    slots,
-                    f: vec![Tape::new(r, &leaf).map_err(|m| format!("{}: {m}", at(e)))?],
-                    jac: vec![Tape::new(&d, &leaf).map_err(|m| format!("{}: {m}", at(e)))?],
-                });
-            }
-            continue;
-        }
-        let mut jac = Vec::new();
-        let mut linear = true;
-        for &e in &blk {
-            for x in &syms {
-                let d = diff(&eqs[e].r, x);
-                linear &= syms.iter().all(|y| d.free_of(y));
-                jac.push(d);
-            }
-        }
-        let tape = |x: &Expr, e: usize| Tape::new(x, &leaf).map_err(|m| format!("{}: {m}", at(e)));
-        let n = blk.len();
-        let jac_t = jac.iter().enumerate().map(|(k, d)| tape(d, blk[k / n])).collect::<Result<Vec<_>, _>>()?;
-        if linear {
-            let zero: Vec<(Expr, Expr)> = syms.iter().map(|x| (x.clone(), Expr::zero())).collect();
-            let b = blk.iter().map(|&e| tape(&subs_many(&eqs[e].r, &zero).neg(), e)).collect::<Result<Vec<_>, _>>()?;
-            steps.push(Step::Linear { slots, a: jac_t, b });
-        } else {
-            let f = blk.iter().map(|&e| tape(&eqs[e].r, e)).collect::<Result<Vec<_>, _>>()?;
-            steps.push(Step::Newton { slots, f, jac: jac_t });
-        }
-    }
+    let unknown_slots: Vec<(String, usize)> = unknowns.iter().map(|u| (sym(u), slot[&sym(u)])).collect();
+    let all: Vec<&Equation> = eqs.iter().collect();
+    let steps = match plan(&all, &unknown_slots, &leaf)? {
+        Ok(s) => s,
+        Err(_) => return Err(diagnose(&eqs[..pant.n_orig], &names, &live, &members, true)),
+    };
 
     // outputs, through the aliases
     let mut outputs = Vec::new();
@@ -707,11 +748,7 @@ pub fn build(insts: &[Instance], links: &[(String, String)]) -> Result<Network, 
     // which outputs an input reaches without passing a state
     let mut deps: Vec<BTreeSet<usize>> = (0..n_slots).map(|s| if s < n_in { BTreeSet::from([s]) } else { BTreeSet::new() }).collect();
     for step in &steps {
-        let (targets, tapes): (Vec<usize>, Vec<&Tape>) = match step {
-            Step::Assign(s, t) => (vec![*s], vec![t]),
-            Step::Linear { slots, a, b } => (slots.clone(), a.iter().chain(b).collect()),
-            Step::Newton { slots, f, jac } => (slots.clone(), f.iter().chain(jac).collect()),
-        };
+        let (targets, tapes) = step.parts();
         let mut d = BTreeSet::new();
         for t in tapes {
             for s in t.slots() {
@@ -733,31 +770,422 @@ pub fn build(insts: &[Instance], links: &[(String, String)]) -> Result<Network, 
         }
     }
 
-    let der_slots = states.iter().map(|&v| slot[&der_name(&names.vars[v].name)]).collect();
+    // initialization: the equations, the initial equations, and start values (or a steady
+    // state) for as many of the variables as needed, solved for states and unknowns together
+    let mut init_eqs: Vec<Equation> = eqs.iter().map(|e| Equation { r: e.r.clone(), origin: e.origin.clone() }).collect();
+    init_eqs.extend(initial);
+    if opts.steady {
+        for s in &states {
+            let (v, k) = *s;
+            init_eqs.push(Equation { r: Expr::sym(&dname(&names.vars[v].name, k + 1)), origin: format!("steady start: der({}) = 0", sym(s)) });
+        }
+    }
+    let mut init_unknowns: Vec<(String, usize)> = states.iter().map(|s| (sym(s), slot[&sym(s)])).collect();
+    init_unknowns.extend(unknown_slots.iter().cloned());
+    let mut candidates: Vec<((usize, u32), bool)> = Vec::new(); // (variable, must hold)
+    let push = |c: (usize, u32), must: bool, list: &mut Vec<((usize, u32), bool)>| {
+        if !list.iter().any(|(x, _)| *x == c) {
+            list.push((c, must));
+        }
+    };
+    if !opts.steady {
+        for &v in &live {
+            if names.vars[v].fixed {
+                push((v, 0), true, &mut candidates);
+            }
+        }
+        for user in [true, false] {
+            for s in &states {
+                if s.1 == 0 && names.vars[s.0].explicit_start && names.vars[s.0].user_start >= user {
+                    push(*s, false, &mut candidates);
+                }
+            }
+            for &v in &live {
+                if names.vars[v].explicit_start && names.vars[v].user_start >= user {
+                    push((v, 0), false, &mut candidates);
+                }
+            }
+        }
+        for &v in &live {
+            if names.vars[v].explicit_start {
+                push((v, 0), false, &mut candidates);
+            }
+        }
+        for s in &states {
+            push(*s, false, &mut candidates);
+        }
+    }
+    let index: HashMap<&str, usize> = init_unknowns.iter().enumerate().map(|(k, (s, _))| (s.as_str(), k)).collect();
+    let incid = |e: &Equation| -> Vec<usize> {
+        let mut v: Vec<usize> = e.r.symbols().iter().filter_map(|s| index.get(s.as_sym().unwrap_or_default()).copied()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let mut inc: Vec<Vec<usize>> = init_eqs.iter().map(incid).collect();
+    let (mut eq_of, mut var_of) = matching(&inc, init_unknowns.len());
+    if let Some(e) = (0..init_eqs.len()).find(|&e| var_of[e].is_none()) {
+        return Err(format!("the initial conditions of the network of {} conflict: {} cannot hold as well", members.join(", "), init_eqs[e].origin));
+    }
+    for ((v, k), must) in candidates {
+        if eq_of.iter().all(Option::is_some) {
+            break;
+        }
+        let name = dname(&names.vars[v].name, k);
+        let start = if k == 0 { names.vars[v].start.unwrap_or(0.0) } else { 0.0 };
+        let e = Equation { r: Expr::add(vec![Expr::sym(&name), Expr::float(-start)]), origin: format!("start value {name} = {start}") };
+        inc.push(incid(&e));
+        var_of.push(None);
+        let at = inc.len() - 1;
+        if augment(at, &inc, &mut eq_of, &mut var_of, &mut vec![usize::MAX; init_unknowns.len()]) {
+            init_eqs.push(e);
+        } else {
+            inc.pop();
+            var_of.pop();
+            if must {
+                return Err(format!("{name} has fixed = true, but the other equations already determine it"));
+            }
+        }
+    }
+    if let Some(u) = (0..init_unknowns.len()).find(|&u| eq_of[u].is_none()) {
+        return Err(format!("the network of {} has no initial value for {}: give it a start value", members.join(", "), init_unknowns[u].0));
+    }
+    let init_refs: Vec<&Equation> = init_eqs.iter().collect();
+    let init_steps = match plan(&init_refs, &init_unknowns, &leaf)? {
+        Ok(s) => s,
+        Err(_) => return Err(format!("the initial conditions of the network of {} are singular", members.join(", "))),
+    };
+
+    let der_slots = states.iter().map(|&(v, k)| slot[&dname(&names.vars[v].name, k + 1)]).collect();
     let mut guess = vec![0.0; n_slots];
     for (name, &s) in &slot {
-        if let Some(&v) = names.var_index.get(name) {
+        if let Some((v, 0)) = names.order(name) {
             if let Some(x) = names.vars[v].start {
                 guess[s] = x;
             }
         }
     }
-    Ok(Network {
+    let mut net = Network {
         members,
-        state_names: states.iter().map(|&v| names.vars[v].name.clone()).collect(),
-        x0: states.iter().map(|&v| names.vars[v].start.unwrap_or(0.0)).collect(),
+        state_names: states.iter().map(sym).collect(),
+        x0: vec![0.0; states.len()],
         n_in,
         n_slots,
         steps,
+        init_steps,
         der_slots,
         outputs,
         feedthrough,
         guess: Mutex::new(guess),
-    })
+    };
+    match net.initial(&vec![0.0; n_in]) {
+        Some(x0) => net.x0 = x0,
+        None if n_in > 0 => net.x0 = states.iter().map(|&(v, k)| if k == 0 { names.vars[v].start.unwrap_or(0.0) } else { 0.0 }).collect(),
+        None => return Err(format!("no consistent initial values found for the network of {}: check the start values", net.members.join(", "))),
+    }
+    Ok(net)
 }
 
-fn incidence_is_empty(e: &Equation, unknown_index: &HashMap<&str, usize>) -> bool {
-    e.r.symbols().iter().all(|s| !unknown_index.contains_key(s.as_sym().unwrap_or_default()))
+/// Options of a network.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Start in a steady state (all state derivatives zero) instead of at the start values.
+    pub steady: bool,
+}
+
+/// Index reduction by Pantelides' algorithm: equations are differentiated until a matching
+/// assigns every (highest-version) equation a highest derivative of its own.
+struct Pantelides {
+    n_orig: usize,
+    /// Variable derivatives in each equation.
+    vars: Vec<Vec<(usize, u32)>>,
+    /// The highest derivative order of each variable.
+    amax: HashMap<usize, u32>,
+    parent: Vec<Option<usize>>,
+    child: Vec<Option<usize>>,
+    /// How often each equation was differentiated.
+    level: Vec<u32>,
+    assign: HashMap<(usize, u32), usize>,
+    eq_var: Vec<Option<(usize, u32)>>,
+}
+
+impl Pantelides {
+    fn new(eqs: &[Equation], names: &Names) -> Pantelides {
+        let vars: Vec<Vec<(usize, u32)>> = eqs.iter().map(|e| Self::incidence(&e.r, names)).collect();
+        let mut amax = HashMap::new();
+        for vs in &vars {
+            for &(v, k) in vs {
+                let a = amax.entry(v).or_insert(0);
+                *a = (*a).max(k);
+            }
+        }
+        let n = eqs.len();
+        Pantelides { n_orig: n, vars, amax, parent: vec![None; n], child: vec![None; n], level: vec![0; n], assign: HashMap::new(), eq_var: vec![None; n] }
+    }
+
+    fn incidence(r: &Expr, names: &Names) -> Vec<(usize, u32)> {
+        let mut v: Vec<(usize, u32)> = r.symbols().iter().filter_map(|s| names.order(s.as_sym().unwrap_or_default())).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn highest(&self, j: (usize, u32)) -> bool {
+        self.amax.get(&j.0).copied().unwrap_or(0) == j.1
+    }
+
+    fn augment(&mut self, i: usize, ceq: &mut Vec<usize>, cvar: &mut BTreeSet<(usize, u32)>) -> bool {
+        ceq.push(i);
+        let vs: Vec<(usize, u32)> = self.vars[i].iter().copied().filter(|&j| self.highest(j)).collect();
+        for &j in &vs {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.assign.entry(j) {
+                e.insert(i);
+                self.eq_var[i] = Some(j);
+                return true;
+            }
+        }
+        for &j in &vs {
+            if cvar.insert(j) {
+                let k = self.assign[&j];
+                if self.augment(k, ceq, cvar) {
+                    self.assign.insert(j, i);
+                    self.eq_var[i] = Some(j);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns false when the network is structurally singular.
+    fn run(&mut self, eqs: &mut Vec<Equation>, names: &Names) -> Result<bool, String> {
+        let limit = 8 * self.n_orig + 16;
+        for k0 in 0..self.n_orig {
+            let mut i = k0;
+            while let Some(c) = self.child[i] {
+                i = c;
+            }
+            if self.eq_var[i].is_some() {
+                continue;
+            }
+            loop {
+                let (mut ceq, mut cvar) = (Vec::new(), BTreeSet::new());
+                if self.augment(i, &mut ceq, &mut cvar) {
+                    break;
+                }
+                if eqs.len() > limit || ceq.iter().any(|&e| self.level[e] >= 4) {
+                    return Ok(false);
+                }
+                // differentiate the colored variables and equations
+                for &(v, _) in &cvar {
+                    *self.amax.get_mut(&v).unwrap() += 1;
+                }
+                let mut new_of: HashMap<usize, usize> = HashMap::new();
+                for &l in &ceq {
+                    let r = names.der(&eqs[l].r).map_err(|m| format!("{}: {m}", eqs[l].origin))?;
+                    let n = eqs.len();
+                    eqs.push(Equation { r, origin: format!("d/dt of {}", eqs[l].origin) });
+                    let inc = Self::incidence(&eqs[n].r, names);
+                    for &(v, k) in &inc {
+                        let a = self.amax.entry(v).or_insert(0);
+                        *a = (*a).max(k);
+                    }
+                    self.vars.push(inc);
+                    self.parent.push(Some(l));
+                    self.child.push(None);
+                    self.level.push(self.level[l] + 1);
+                    self.eq_var.push(None);
+                    self.child[l] = Some(n);
+                    new_of.insert(l, n);
+                }
+                for &(v, k) in &cvar {
+                    if let Some(e) = self.assign.remove(&(v, k)) {
+                        self.eq_var[e] = None;
+                        let ne = new_of[&e];
+                        self.assign.insert((v, k + 1), ne);
+                        self.eq_var[ne] = Some((v, k + 1));
+                    }
+                }
+                i = new_of[&i];
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Choose `g.len()` of `cols` so that the Jacobian of the equations `g` with respect to them
+/// is nonsingular: the largest pivots at the start values first, then by structure.
+fn select_columns(g: &[usize], cols: &[(usize, u32)], eqs: &[Equation], names: &Names, guess: &dyn Fn(&str) -> f64) -> Option<Vec<(usize, u32)>> {
+    let (n, m) = (g.len(), cols.len());
+    if m < n {
+        return None;
+    }
+    let syms: Vec<Expr> = cols.iter().map(|&(v, k)| Expr::sym(&dname(&names.vars[v].name, k))).collect();
+    let mut structural = vec![vec![false; m]; n];
+    let mut jac = vec![vec![0.0; m]; n];
+    let mut stack = Vec::new();
+    let value = |s: &str| Ok(Leaf::Value(guess(s)));
+    for (r, &e) in g.iter().enumerate() {
+        for (c, x) in syms.iter().enumerate() {
+            let d = diff(&eqs[e].r, x);
+            if !d.is_zero() {
+                structural[r][c] = true;
+                jac[r][c] = Tape::new(&d, &value).map(|t| t.eval(&[], &mut stack)).unwrap_or(0.0);
+                if !jac[r][c].is_finite() {
+                    jac[r][c] = 0.0;
+                }
+            }
+        }
+    }
+    // numeric: full pivoting
+    let (mut rows, mut free): (Vec<usize>, Vec<usize>) = ((0..n).collect(), (0..m).collect());
+    let mut chosen = Vec::new();
+    let mut a = jac.clone();
+    while !rows.is_empty() {
+        let mut best = (0.0, 0, 0);
+        for &r in &rows {
+            for &c in &free {
+                if a[r][c].abs() > best.0 {
+                    best = (a[r][c].abs(), r, c);
+                }
+            }
+        }
+        if best.0 <= 1e-12 {
+            break;
+        }
+        let (_, pr, pc) = best;
+        for &r in &rows {
+            if r != pr {
+                let f = a[r][pc] / a[pr][pc];
+                for c in 0..m {
+                    a[r][c] -= f * a[pr][c];
+                }
+            }
+        }
+        rows.retain(|&r| r != pr);
+        free.retain(|&c| c != pc);
+        chosen.push(pc);
+    }
+    if !rows.is_empty() {
+        // singular at the start values: by structure, the larger entries first
+        let inc: Vec<Vec<usize>> = (0..n)
+            .map(|r| {
+                let mut cs: Vec<usize> = (0..m).filter(|&c| structural[r][c]).collect();
+                cs.sort_by(|&x, &y| jac[r][y].abs().total_cmp(&jac[r][x].abs()));
+                cs
+            })
+            .collect();
+        let (eq_of, var_of) = matching(&inc, m);
+        if var_of.iter().any(Option::is_none) {
+            return None;
+        }
+        chosen = (0..m).filter(|&c| eq_of[c].is_some()).collect();
+    }
+    Some(chosen.into_iter().map(|c| cols[c]).collect())
+}
+
+/// Match equations to unknowns, sort them into blocks and solve each block (see the module
+/// docs). The inner error lists the unmatched equations and unknowns.
+#[allow(clippy::type_complexity)]
+fn plan(eqs: &[&Equation], unknowns: &[(String, usize)], leaf: &dyn Fn(&str) -> Result<Leaf, String>) -> Result<Result<Vec<Step>, (Vec<usize>, Vec<usize>)>, String> {
+    let index: HashMap<&str, usize> = unknowns.iter().enumerate().map(|(k, (s, _))| (s.as_str(), k)).collect();
+    let incidence: Vec<Vec<usize>> = eqs
+        .iter()
+        .map(|e| {
+            let mut v: Vec<usize> = e.r.symbols().iter().filter_map(|s| index.get(s.as_sym().unwrap_or_default()).copied()).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        })
+        .collect();
+    let (eq_of, var_of) = matching(&incidence, unknowns.len());
+    let ue: Vec<usize> = (0..eqs.len()).filter(|&e| var_of[e].is_none()).collect();
+    let uv: Vec<usize> = (0..unknowns.len()).filter(|&u| eq_of[u].is_none()).collect();
+    if !ue.is_empty() || !uv.is_empty() {
+        return Ok(Err((ue, uv)));
+    }
+    let mut steps = Vec::new();
+    for blk in tarjan(&incidence, &eq_of, &var_of) {
+        let vars: Vec<usize> = blk.iter().map(|&e| var_of[e].unwrap()).collect();
+        let syms: Vec<Expr> = vars.iter().map(|&u| Expr::sym(&unknowns[u].0)).collect();
+        let slots: Vec<usize> = vars.iter().map(|&u| unknowns[u].1).collect();
+        let tape = |x: &Expr, e: usize| Tape::new(x, leaf).map_err(|m| format!("{}: {m}", eqs[e].origin));
+        if blk.len() == 1 {
+            let (e, x) = (blk[0], &syms[0]);
+            let r = &eqs[e].r;
+            let d = diff(r, x);
+            if d.free_of(x) {
+                let rest = subs_many(r, &[(x.clone(), Expr::zero())]);
+                let sol = Expr::mul(vec![Expr::int(-1), rest, d.recip()]);
+                steps.push(Step::Assign(slots[0], tape(&sol, e)?));
+            } else {
+                steps.push(Step::Newton { slots, f: vec![tape(r, e)?], jac: vec![tape(&d, e)?] });
+            }
+            continue;
+        }
+        let n = blk.len();
+        let mut jac = Vec::new();
+        let mut linear = true;
+        for &e in &blk {
+            for x in &syms {
+                let d = diff(&eqs[e].r, x);
+                linear &= syms.iter().all(|y| d.free_of(y));
+                jac.push(d);
+            }
+        }
+        let jac_t = jac.iter().enumerate().map(|(k, d)| tape(d, blk[k / n])).collect::<Result<Vec<_>, _>>()?;
+        if linear {
+            let zero: Vec<(Expr, Expr)> = syms.iter().map(|x| (x.clone(), Expr::zero())).collect();
+            let b = blk.iter().map(|&e| tape(&subs_many(&eqs[e].r, &zero).neg(), e)).collect::<Result<Vec<_>, _>>()?;
+            steps.push(Step::Linear { slots, a: jac_t, b });
+        } else {
+            let f = blk.iter().map(|&e| tape(&eqs[e].r, e)).collect::<Result<Vec<_>, _>>()?;
+            steps.push(Step::Newton { slots, f, jac: jac_t });
+        }
+    }
+    Ok(Ok(steps))
+}
+
+/// Why a network cannot be solved: the equations and unknowns that the matching of the
+/// original (index-1) formulation leaves over.
+fn diagnose(eqs: &[Equation], names: &Names, live: &[usize], members: &[String], reduced: bool) -> String {
+    let mut states = BTreeSet::new();
+    for e in eqs {
+        for s in e.r.symbols() {
+            if let Kind::Der(v, _) = names.kind(s.as_sym().unwrap_or_default()) {
+                states.insert(v);
+            }
+        }
+    }
+    let unknown_syms: Vec<String> = live.iter().map(|&v| if states.contains(&v) { der_name(&names.vars[v].name) } else { names.vars[v].name.clone() }).collect();
+    let unknown_index: HashMap<&str, usize> = unknown_syms.iter().enumerate().map(|(k, s)| (s.as_str(), k)).collect();
+    let incidence: Vec<Vec<usize>> = eqs.iter().map(|e| e.r.symbols().iter().filter_map(|s| unknown_index.get(s.as_sym().unwrap_or_default()).copied()).collect()).collect();
+    let (eq_of, var_of) = matching(&incidence, unknown_syms.len());
+    let unmatched_eqs: Vec<usize> = (0..eqs.len()).filter(|&e| var_of[e].is_none()).collect();
+    let unmatched_vars: Vec<usize> = (0..unknown_syms.len()).filter(|&u| eq_of[u].is_none()).collect();
+    let who = members.join(", ");
+    let mut msg = if eqs.len() > unknown_syms.len() {
+        format!("the physical network of {who} is over-determined ({} equations for {} unknowns)", eqs.len(), unknown_syms.len())
+    } else if eqs.len() < unknown_syms.len() {
+        format!("the physical network of {who} is under-determined ({} equations for {} unknowns)", eqs.len(), unknown_syms.len())
+    } else {
+        format!("the physical network of {who} is singular")
+    };
+    if !unmatched_eqs.is_empty() {
+        let shown: Vec<&str> = unmatched_eqs.iter().take(4).map(|&e| eqs[e].origin.as_str()).collect();
+        msg.push_str(&format!(". Equations with nothing left to determine: {}", shown.join("; ")));
+        if reduced {
+            msg.push_str(" (differentiating them does not help either)");
+        }
+    }
+    if !unmatched_vars.is_empty() {
+        let shown: Vec<&str> = unmatched_vars.iter().take(6).map(|&u| unknown_syms[u].as_str()).collect();
+        msg.push_str(&format!(". Not determined: {}", shown.join(", ")));
+        if unmatched_vars.iter().any(|&u| names.var_index.get(&unknown_syms[u]).is_some_and(|&v| names.vars[v].potential_pin)) {
+            msg.push_str(" (is a pin left unconnected or a part of the circuit not grounded?)");
+        }
+    }
+    msg
 }
 
 pub fn domain_name(connector: &str) -> &str {
@@ -803,6 +1231,9 @@ fn pass_start(gone: usize, val: &Expr, names: &mut Names) {
     let rest = rest.eval(&[], &mut Vec::new());
     if c != 0.0 && rest.is_finite() {
         names.vars[kept].start = Some((sg - rest) / c);
+        names.vars[kept].explicit_start = names.vars[gone].explicit_start;
+        names.vars[kept].fixed |= names.vars[gone].fixed;
+        names.vars[kept].user_start = names.vars[gone].user_start;
     }
 }
 
@@ -817,9 +1248,13 @@ fn substitute(r: &mut Expr, alias: &[(usize, Expr)], alias_of: &HashMap<usize, u
                     pairs.push((s.clone(), alias[a].1.clone()));
                 }
             }
-            Kind::Der(v) => {
+            Kind::Der(v, k) => {
                 if let Some(&a) = alias_of.get(&v) {
-                    pairs.push((s.clone(), names.der(&alias[a].1)?));
+                    let mut d = alias[a].1.clone();
+                    for _ in 0..k {
+                        d = names.der(&d)?;
+                    }
+                    pairs.push((s.clone(), d));
                 }
             }
             _ => {}
@@ -892,44 +1327,46 @@ fn matching(incidence: &[Vec<usize>], n_vars: usize) -> (Vec<Option<usize>>, Vec
     }
     let mut seen = vec![usize::MAX; n_vars];
     for e0 in 0..incidence.len() {
-        if var_of[e0].is_some() {
-            continue;
-        }
-        // iterative DFS for an augmenting path from e0
-        let mut stack: Vec<(usize, usize)> = vec![(e0, 0)];
-        let mut path: Vec<usize> = Vec::new(); // variables taken along the path
-        let mut found = false;
-        while let Some(&mut (e, ref mut next)) = stack.last_mut() {
-            if *next >= incidence[e].len() {
-                stack.pop();
-                path.pop();
-                continue;
-            }
-            let v = incidence[e][*next];
-            *next += 1;
-            if seen[v] == e0 {
-                continue;
-            }
-            seen[v] = e0;
-            path.push(v);
-            match eq_of[v] {
-                None => {
-                    found = true;
-                    break;
-                }
-                Some(e2) => stack.push((e2, 0)),
-            }
-        }
-        if found {
-            // stack[k] is the equation that takes path[k]
-            for (k, &(e, _)) in stack.iter().enumerate() {
-                let v = path[k];
-                eq_of[v] = Some(e);
-                var_of[e] = Some(v);
-            }
+        if var_of[e0].is_none() {
+            augment(e0, incidence, &mut eq_of, &mut var_of, &mut seen);
         }
     }
     (eq_of, var_of)
+}
+
+/// Look for an augmenting path from the unmatched equation `e0` and apply it.
+fn augment(e0: usize, incidence: &[Vec<usize>], eq_of: &mut [Option<usize>], var_of: &mut [Option<usize>], seen: &mut [usize]) -> bool {
+    let mut stack: Vec<(usize, usize)> = vec![(e0, 0)];
+    let mut path: Vec<usize> = Vec::new(); // the variable each frame takes
+    let mut found = false;
+    while let Some(&mut (e, ref mut next)) = stack.last_mut() {
+        if *next >= incidence[e].len() {
+            stack.pop();
+            path.pop();
+            continue;
+        }
+        let v = incidence[e][*next];
+        *next += 1;
+        if seen[v] == e0 {
+            continue;
+        }
+        seen[v] = e0;
+        path.push(v);
+        match eq_of[v] {
+            None => {
+                found = true;
+                break;
+            }
+            Some(e2) => stack.push((e2, 0)),
+        }
+    }
+    if found {
+        for (k, &(e, _)) in stack.iter().enumerate() {
+            eq_of[path[k]] = Some(e);
+            var_of[e] = Some(path[k]);
+        }
+    }
+    found
 }
 
 /// The strongly connected blocks of the matched equations, in evaluation order.

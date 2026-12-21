@@ -1006,6 +1006,29 @@ impl Compiled {
         x
     }
 
+    /// Physical networks driven by signals: solve their initial states again with the values
+    /// their inputs have at the start ([`Compiled::initial_state`] assumes zero inputs).
+    /// Twice, for networks whose inputs depend on other networks.
+    pub fn init_networks(&self, rs: &RunState, x: &mut [f64]) {
+        let nets: Vec<usize> = (0..self.model.blocks.len()).filter(|&i| matches!(&self.model.blocks[i].kind, BlockKind::PhysicalNetwork(n) if n.n_inputs() > 0)).collect();
+        if nets.is_empty() {
+            return;
+        }
+        let mut y = vec![0.0; self.ny];
+        for _ in 0..2 {
+            let mut r = rs.clone();
+            self.outputs(0.0, x, &mut r, Upd::ALL, &mut y);
+            for &i in &nets {
+                let BlockKind::PhysicalNetwork(n) = &self.model.blocks[i].kind else { unreachable!() };
+                let u: Vec<f64> = (0..n.n_inputs()).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                if let Some(x0) = n.initial(&u) {
+                    let o = self.state_offset[i];
+                    x[o..o + x0.len()].copy_from_slice(&x0);
+                }
+            }
+        }
+    }
+
     pub fn initial_discrete_state(&self) -> Vec<f64> {
         let mut xd = vec![0.0; self.n_dstates];
         for (i, b) in self.model.blocks.iter().enumerate() {
@@ -2584,6 +2607,9 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
     let dt = c.model.dt;
     let mut sim = Sim::new(c, Upd::MINOR, observer);
     let mut x = c.initial_state();
+    if carry.is_none() {
+        c.init_networks(&sim.rs, &mut x);
+    }
     // exact charts: their trigger values after the previous step
     let exact = c.zcs.iter().any(|z| matches!(z.kind, ZcKind::Chart(..)));
     let mut gprev = vec![f64::NAN; c.zcs.len()];
@@ -2720,6 +2746,7 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
 
     let mut sim = Sim::new(c, Upd::FROZEN, observer);
     let mut x = c.initial_state();
+    c.init_networks(&sim.rs, &mut x);
     let n = x.len();
     let mut t = 0.0;
     let mut grid_k: u64 = 0;

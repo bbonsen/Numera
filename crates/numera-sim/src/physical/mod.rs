@@ -145,7 +145,7 @@ pub fn lower(model: &Model) -> Result<Model, String> {
         let insts: Vec<network::Instance> = comps.iter().map(|(b, c, p)| network::Instance { id: &b.id, comp: c, params: p }).collect();
         let ids: Vec<&str> = insts.iter().map(|i| i.id).collect();
         let links: Vec<(String, String)> = model.links.iter().filter(|(a, _)| ids.contains(&a.split_once('.').map_or(a.as_str(), |(id, _)| id))).cloned().collect();
-        let net = network::build(&insts, &links)?;
+        let net = network::build(&insts, &links, network::Options { steady: model.steady_start })?;
         let (mut ni, mut no) = (0, 0);
         for (b, c, _) in &comps {
             for p in 0..c.inputs().len() {

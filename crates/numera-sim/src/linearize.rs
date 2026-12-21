@@ -102,7 +102,9 @@ pub fn initial_op(c: &Compiled) -> OpPoint {
             _ => unreachable!(),
         })
         .collect();
-    OpPoint { t: 0.0, x: c.initial_state(), xd: c.initial_discrete_state(), inputs: inport_values(c), delays, residual: f64::NAN }
+    let mut x = c.initial_state();
+    c.init_networks(&c.initial_run_state(), &mut x);
+    OpPoint { t: 0.0, x, xd: c.initial_discrete_state(), inputs: inport_values(c), delays, residual: f64::NAN }
 }
 
 /// The state of a simulation at time t (the model is simulated from 0 to t).
