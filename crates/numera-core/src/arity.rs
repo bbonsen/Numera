@@ -59,6 +59,11 @@ fn max_args(name: &str) -> Option<Option<usize>> {
 }
 
 /// An error if `name` is called with more arguments than it can use.
+/// The argument limit of `name`, if it has one (looked up once per builtin).
+pub(crate) fn limit(name: &str) -> Option<usize> {
+    max_args(name).flatten()
+}
+
 pub(crate) fn check(name: &str, given: usize) -> Result<()> {
     match max_args(name) {
         Some(Some(max)) if given > max => Err(too_many(name, max, given)),

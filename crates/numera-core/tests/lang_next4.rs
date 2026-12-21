@@ -127,3 +127,48 @@ fn character_matrices() {
     assert_eq!(it.eval("x = ['ab'; 'cd']").unwrap(), "x =\n\nab\ncd\n\n");
     assert!(err("['a'; 'bcd']").contains("vertical dimensions mismatch"));
 }
+
+#[test]
+fn in_place_indexing_keeps_matlab_semantics() {
+    let it = run(
+        "x = [5 6 7]; x(x(1) - 3) = 0; a = x;\n\
+         r = []; for k = 1:3, r(end + 1) = k; end; rs = size(r);\n\
+         c = zeros(2, 1); c(3) = 9; cs = size(c);\n\
+         b = true(1, 2); b(2) = false; bc = class(b); b(1) = 2; bc2 = class(b);\n\
+         d = [1 2]; d(2) = true; dc = class(d);\n\
+         global calls\n calls = 0;\n\
+         function k = idx()\n  global calls\n  calls = calls + 1;\n  k = 2;\nend\n\
+         y = [1 2 3]; y(idx()) = 10; once = calls;\n\
+         z = 1:3; z(5) = 1; zs = size(z);\n\
+         M = zeros(2); M(2, 2) = 4; M(3, 1) = 1; ms = size(M); m22 = M(2, 2);\n\
+         s = 0; v = 1:4; for k = 1:4, s = s + v(k) * v(end - k + 1); end\n\
+         e = []; e(1) = 3; es = size(e);\n\
+         w = 1:3; w(2) = 1i; wc = iscomplex(w);",
+    );
+    assert_eq!(num(&it, "a"), [5.0, 0.0, 7.0], "the index may read the variable itself");
+    assert_eq!(num(&it, "rs"), [1.0, 3.0]);
+    assert_eq!(num(&it, "cs"), [3.0, 1.0], "a column grows downwards");
+    assert_eq!((text(&it, "bc"), text(&it, "bc2"), text(&it, "dc")), ("logical".into(), "double".into(), "double".into()));
+    assert_eq!(num(&it, "once"), [1.0], "an index with a function call is evaluated once");
+    assert_eq!(num(&it, "y"), [1.0, 10.0, 3.0]);
+    assert_eq!(num(&it, "zs"), [1.0, 5.0]);
+    assert_eq!((num(&it, "ms"), num(&it, "m22")), (vec![3.0, 2.0], vec![4.0]));
+    assert_eq!(num(&it, "s"), [20.0]);
+    assert_eq!(num(&it, "es"), [1.0, 1.0]);
+    assert_eq!(num(&it, "wc"), [1.0]);
+    assert!(err("x = [1 2]; y = x(3);").contains("out of bounds"));
+    assert!(err("x = [1 2]; x(0) = 1;").contains("invalid"));
+}
+
+/// Reading or writing one element must not copy the array: a guard against the
+/// interpreter going back to copying (the copying version took seconds here).
+#[test]
+fn indexing_in_a_loop_does_not_copy_the_array() {
+    let mut it = Interpreter::new();
+    it.eval("x = zeros(1, 1000000);").unwrap();
+    let t = std::time::Instant::now();
+    it.eval("s = 0; for k = 1:2000, x(k) = k; s = s + x(k); end").unwrap();
+    let took = t.elapsed();
+    assert_eq!(it.get_var("s").unwrap().to_matrix().unwrap().data, [2001000.0]);
+    assert!(took.as_secs_f64() < 3.0, "2000 element reads and writes on a 10^6 array took {took:?}");
+}

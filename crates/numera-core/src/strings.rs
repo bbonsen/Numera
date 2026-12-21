@@ -285,7 +285,7 @@ pub(crate) fn text_args(name: &str, args: Vec<Value>) -> (Vec<Value>, CharArgs) 
         mat: args.iter().any(|v| matches!(v, Value::CharMat(_))),
         string: args.iter().any(|v| matches!(v, Value::Str(_) | Value::Strs(_))),
     };
-    if RAW_CHAR.contains(&name) || !args.iter().any(|v| matches!(v, Value::Char(_) | Value::CharMat(_) | Value::Cell(_))) {
+    if !args.iter().any(|v| matches!(v, Value::Char(_) | Value::CharMat(_) | Value::Cell(_))) || RAW_CHAR.contains(&name) {
         return (args, had_char);
     }
     let keep = RAW_FIRST.contains(&name) as usize;
@@ -295,7 +295,10 @@ pub(crate) fn text_args(name: &str, args: Vec<Value>) -> (Vec<Value>, CharArgs) 
 /// The result of the builtin `name` as MATLAB types it: text from character input comes
 /// back as characters (`upper('ab')` is char), as do the always-char builtins.
 pub(crate) fn char_result(name: &str, mut out: Vec<Value>, had_char: CharArgs) -> Vec<Value> {
-    if let Some(first) = out.first_mut() {
+    if let Some(first @ (Value::Str(_) | Value::Strs(_) | Value::Num(_))) = out.first_mut() {
+        if matches!(first, Value::Num(_)) && !had_char.first {
+            return out;
+        }
         let as_char = CHAR_OUT.contains(&name) || (had_char.any && !had_char.string && !STRING_OUT.contains(&name));
         match first {
             Value::Str(s) if as_char => *first = Value::Char(std::mem::take(s)),
