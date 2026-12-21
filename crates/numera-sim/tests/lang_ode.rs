@@ -211,3 +211,24 @@ fn errors_name_the_problem() {
         assert!(e.contains(needle), "{code}: {e}");
     }
 }
+
+#[test]
+fn ode45_and_ode15s_stop_on_interrupt() {
+    use std::sync::atomic::Ordering;
+    let mut it = numera_core::Interpreter::new();
+    numera_sim::register(&mut it);
+    for solver in ["ode45", "ode15s"] {
+        it.eval("keep = 7;").unwrap();
+        let flag = it.interrupt_flag();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let code = format!("[t, y] = {solver}(@(t, y) [y(2); -y(1)], [0 1e9], [1; 0]);");
+        let (_, err) = it.run(&code);
+        stopper.join().unwrap();
+        let err = err.unwrap_or_else(|| panic!("{solver} must stop"));
+        assert!(numera_core::interrupt::is_interrupt(&err), "{solver}: {err}");
+        assert_eq!(it.get_var("keep").unwrap().as_scalar().unwrap(), 7.0);
+    }
+}

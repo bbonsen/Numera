@@ -141,6 +141,7 @@ fn repl() -> Result<(), String> {
     println!("Numera {} — type help() for functions, exit to quit.", env!("CARGO_PKG_VERSION"));
     let mut it = new_interp();
     it.interactive = true;
+    ctrl_c::stop_runs_of(&it);
     let mut buf = String::new();
     loop {
         let prompt = if buf.is_empty() { ">> " } else { ".. " };
@@ -176,6 +177,66 @@ fn repl() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Ctrl+C at the prompt: while a line runs it stops that line ("Interrupted", the workspace
+/// stays); a second Ctrl+C before the run notices ends the program, for a builtin that does
+/// not look at the flag. While the prompt waits for input, rustyline reads Ctrl+C itself.
+/// No crate for this: the C library's `signal` (Unix) or the console's handler (Windows).
+mod ctrl_c {
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+    static FLAG: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// Set the flag of the running code; true if it was set already (a second Ctrl+C).
+    fn raise() -> bool {
+        let p = FLAG.load(Ordering::SeqCst);
+        // SAFETY: the pointer comes from an Arc that `stop_runs_of` leaks, so it lives forever
+        !p.is_null() && unsafe { &*p }.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn stop_runs_of(it: &numera_core::Interpreter) {
+        let flag = std::sync::Arc::into_raw(it.interrupt_flag()) as *mut AtomicBool;
+        FLAG.store(flag, Ordering::SeqCst);
+        install();
+    }
+
+    #[cfg(unix)]
+    fn install() {
+        extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+            fn _exit(code: i32) -> !;
+        }
+        extern "C" fn on_sigint(_: i32) {
+            if raise() {
+                // SAFETY: _exit is async-signal-safe
+                unsafe { _exit(130) }
+            }
+        }
+        const SIGINT: i32 = 2;
+        // SAFETY: the handler only touches atomics and calls _exit
+        unsafe { signal(SIGINT, on_sigint) };
+    }
+
+    #[cfg(windows)]
+    fn install() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+        }
+        extern "system" fn on_ctrl(kind: u32) -> i32 {
+            // CTRL_C_EVENT; anything else (closing the window) ends the program as usual
+            if kind != 0 || raise() {
+                return 0;
+            }
+            1
+        }
+        // SAFETY: the handler only touches atomics
+        unsafe { SetConsoleCtrlHandler(on_ctrl, 1) };
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn install() {}
 }
 
 /// Absolute form of a path, so it survives a change of the current folder.

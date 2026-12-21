@@ -265,6 +265,28 @@ equation with the derivative computed in a code cell. <code>{{ans}}</code> is th
 <h3>Code cells</h3>
 <p><kbd>Shift</kbd>+<kbd>Enter</kbd> runs a cell and moves on, <kbd>${MOD}</kbd>+<kbd>Enter</kbd> runs it and stays.
 The <b>Run all</b> button runs every cell from the top; <b>Restart</b> clears the workspace.</p>
+<h3>Stopping a long run</h3>
+<p>Code that runs too long, such as a <code>while true</code> loop or an <code>ode45</code> over a very long time span,
+stops with the <b>Stop</b> button, <kbd>${MOD}</kbd>+<kbd>.</kbd>, <kbd>Esc</kbd> in the editor, <kbd>Ctrl</kbd>+<kbd>C</kbd> in the
+console, or a click on the running cell's ■ button. It ends with the error <i>Interrupted</i>; the variables it assigned
+before the stop stay in the workspace, and <b>Run all</b> stops at that cell. <code>try</code>/<code>catch</code> does not catch a
+stop, but <code>unwind_protect_cleanup</code> still runs. Loops, function calls, the ODE solvers, the optimisers and
+<code>sim</code> notice the stop at once; a single long built-in (one huge matrix product) finishes first.
+At the <code>numera</code> prompt <kbd>Ctrl</kbd>+<kbd>C</kbd> stops the line and the session goes on (a second <kbd>Ctrl</kbd>+<kbd>C</kbd> quits, should a long built-in not notice); over MCP each
+<code>eval</code> stops after a time limit (60 s, or its <code>timeout</code>).</p>
+<h3>The code editor</h3>
+<ul>
+  <li>Line numbers (per cell or script section, as in error messages; Settings ▸ Appearance turns them off).</li>
+  <li>The bracket next to the cursor and its partner are marked, an unmatched one in red; on a block keyword
+  (<code>if</code>, <code>else</code>, <code>end</code>…) its whole block's keywords are underlined.</li>
+  <li><kbd>Enter</kbd> keeps the indent and goes one step in after <code>if</code>, <code>for</code>, <code>while</code>,
+  <code>function</code>, <code>switch</code>, <code>try</code>…; typing <code>end</code>, <code>else</code>, <code>case</code> or <code>catch</code> moves it
+  back under its opening line. The step is the one the text uses (2 spaces unless it uses 4 or tabs).</li>
+  <li><kbd>${MOD}</kbd>+<kbd>/</kbd> comments or uncomments the selected lines; <kbd>Tab</kbd> and <kbd>Shift</kbd>+<kbd>Tab</kbd> indent and outdent them.</li>
+  <li><kbd>${MOD}</kbd>+<kbd>F</kbd> finds in all cells of the notebook or script (match case, whole words, regular expressions);
+  ${MOD === "⌘" ? "<kbd>⌘</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd>" : "<kbd>Ctrl</kbd>+<kbd>H</kbd>"} also replaces. <b>All</b> replaces every result, one undo step per cell.</li>
+  <li>Every edit, these included, can be undone step by step with <kbd>${MOD}</kbd>+<kbd>Z</kbd>.</li>
+</ul>
 <h3>From the keyboard</h3>
 <p><kbd>Esc</kbd> leaves a cell's text and keeps the cell selected (command mode). Then <kbd>↑</kbd> <kbd>↓</kbd> move between
 cells, <kbd>Enter</kbd> edits, <kbd>A</kbd> / <kbd>B</kbd> add a cell above / below, <kbd>D</kbd> <kbd>D</kbd> deletes and <kbd>Z</kbd>
@@ -753,13 +775,19 @@ text, results and plots always do. Numera remembers the choice for the next expo
 <tr><td><kbd>${MOD}</kbd>+<kbd>E</kbd></td><td>Switch between the notebook and the simulation</td></tr>
 <tr><td><kbd>${MOD}</kbd>+<kbd>K</kbd></td><td>All commands</td></tr>
 <tr><td><kbd>${MOD}</kbd>+<kbd>,</kbd></td><td>Settings</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>.</kbd></td><td>Stop the running code (also the <b>Stop</b> button)</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>F</kbd> / ${MOD === "⌘" ? "<kbd>⌘</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd>" : "<kbd>Ctrl</kbd>+<kbd>H</kbd>"}</td><td>Find / find and replace in the notebook or script</td></tr>
 <tr><th colspan="2">Editing a cell</th></tr>
 <tr><td><kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>Run and go to the next cell</td></tr>
 <tr><td><kbd>${MOD}</kbd>+<kbd>Enter</kbd></td><td>Run and stay</td></tr>
 <tr><td><kbd>Alt</kbd>+<kbd>Enter</kbd></td><td>Run and insert a cell below</td></tr>
 <tr><td><kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>Run all cells</td></tr>
-<tr><td><kbd>Tab</kbd></td><td>Indent</td></tr>
-<tr><td><kbd>Esc</kbd></td><td>Leave the text; the cell stays selected (command mode)</td></tr>
+<tr><td><kbd>Enter</kbd></td><td>New line, indented like this one (one step more after <code>if</code>, <code>for</code>, <code>function</code>…)</td></tr>
+<tr><td><kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Indent / outdent (the selected lines)</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>]</kbd> / <kbd>${MOD}</kbd>+<kbd>[</kbd></td><td>Indent / outdent the lines</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>/</kbd></td><td>Comment or uncomment the lines</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>Z</kbd> / <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>Undo / redo, step by step</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Stop the running code; otherwise leave the text, the cell stays selected (command mode)</td></tr>
 <tr><th colspan="2">Command mode (a cell selected, not editing)</th></tr>
 <tr><td><kbd>Enter</kbd></td><td>Edit the cell</td></tr>
 <tr><td><kbd>↑</kbd> <kbd>↓</kbd> or <kbd>K</kbd> <kbd>J</kbd>, <kbd>Home</kbd> <kbd>End</kbd></td><td>Previous / next cell, first / last</td></tr>
@@ -772,6 +800,11 @@ text, results and plots always do. Numera remembers the choice for the next expo
 <tr><th colspan="2">Console</th></tr>
 <tr><td><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>Run / new line</td></tr>
 <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>Command history</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd></td><td>Stop the running code</td></tr>
+<tr><th colspan="2">Find bar</th></tr>
+<tr><td><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd>, <kbd>F3</kbd></td><td>Next / previous result</td></tr>
+<tr><td><kbd>Enter</kbd> in Replace / <kbd>${MOD}</kbd>+<kbd>Enter</kbd></td><td>Replace this one and go on / replace all</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Close; the cursor goes to the result</td></tr>
 <tr><th colspan="2">Files</th></tr>
 <tr><td><kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Enter</kbd></td><td>Select, open</td></tr>
 <tr><td><kbd>Backspace</kbd></td><td>Parent folder</td></tr>

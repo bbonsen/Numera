@@ -79,6 +79,11 @@ The app has:
   delete, or switch it between code and text. `Esc` leaves a cell for command mode, where the
   arrow keys move between cells and single keys run, add, move or delete them (Help ▸ Keyboard
   shortcuts).
+- **Code editor** — line numbers, matching brackets and `if`…`end` blocks, auto-indent,
+  `Ctrl/⌘ /` to comment or uncomment lines, `Tab`/`Shift+Tab` to indent or outdent them,
+  find and replace across all cells (`Ctrl/⌘ F`), and step-by-step undo of every edit.
+- **Stop** — a runaway loop or a long `ode45` stops with the Stop button, `Ctrl/⌘ .`, `Esc` in the
+  editor or `Ctrl+C` in the console; it ends with "Interrupted" and the variables stay.
 - **Console** — a command line under the notebook that shares the same variables.
   Plots open in their own windows, or in the notebook and console if you prefer (Settings).
   The editor and the console can each be hidden from the **View** menu or in Settings (File ▸ Settings…, Ctrl/⌘ ,).
@@ -94,7 +99,7 @@ The app has:
   and a searchable reference of every function, grouped by topic.
 - **Toolbar** — new notebook or script, open, save, export (PDF, ODT or HTML; the Export dialog asks
   whether to include the code of code cells), new block diagram,
-  run all and restart. The desktop app has these in the **File** menu too, with recent files. Relative paths in a notebook resolve from its folder.
+  run all, stop and restart. The desktop app has these in the **File** menu too, with recent files. Relative paths in a notebook resolve from its folder.
 
 No desktop install? `numera web` serves the same interface to your browser on
 `127.0.0.1` (with a one-time token in the printed URL).
@@ -384,6 +389,10 @@ Add to your MCP client configuration (Claude Desktop, Claude Code, …):
 ```json
 { "mcpServers": { "numera": { "command": "/path/to/numera", "args": ["mcp"] } } }
 ```
+
+Each `eval` stops after 60 seconds (or its own `timeout`, at most an hour) with an error;
+the variables assigned before the stop are kept. At the `numera` prompt, `Ctrl+C` stops the
+running line without leaving the session (if a long built-in does not notice, a second `Ctrl+C` quits).
 
 ## Workspace
 

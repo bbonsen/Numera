@@ -243,6 +243,55 @@ main.notebook::after { content: ""; display: block; height: 120px; }
 .tok-str { color: #50a14f; }
 .tok-com { color: #8b949e; font-style: italic; }
 .tok-fn { color: #4078f2; }
+.tok-const { color: #b76b01; }
+.tok-op, .tok-br { color: var(--muted); }
+[data-theme="dark"] .tok-kw { color: #d48aff; }
+[data-theme="dark"] .tok-num, [data-theme="dark"] .tok-const { color: #e5a95a; }
+[data-theme="dark"] .tok-str { color: #8fce79; }
+[data-theme="dark"] .tok-fn { color: #7aa7ff; }
+/* line numbers: one block per line in the highlighted copy, numbered by a counter in a
+   gutter on its left; the textarea above gets the same padding, so wrapped lines line up */
+.editor .highlight { counter-reset: ln; }
+.editor .ln { counter-increment: ln; position: relative; }
+[data-line-numbers="on"] .cell.code .editor { --gut: calc(3ch + 14px); }
+[data-line-numbers="on"] .cell.code .editor .highlight, [data-line-numbers="on"] .cell.code .editor .source { padding-left: calc(12px + var(--gut)); }
+[data-line-numbers="on"] .cell.code .editor .ln::before {
+  content: counter(ln); position: absolute; left: calc(-1 * var(--gut)); width: calc(var(--gut) - 12px);
+  text-align: right; color: var(--muted); opacity: .6; font-style: normal; font-weight: normal; user-select: none;
+}
+[data-line-numbers="on"].script-mode .cell.code .editor .highlight, [data-line-numbers="on"].script-mode .cell.code .editor .source,
+[data-line-numbers="on"] .script-mode .cell.code .editor .highlight, [data-line-numbers="on"] .script-mode .cell.code .editor .source { padding-left: var(--gut); }
+/* the bracket or block keyword at the cursor and its partner; find results */
+.br-match { background: rgba(59, 91, 219, .16); outline: 1px solid rgba(59, 91, 219, .45); border-radius: 2px; color: var(--text); }
+.br-bad { background: rgba(224, 49, 49, .18); color: #e03131; border-radius: 2px; }
+.kw-match { text-decoration: underline; text-decoration-color: var(--accent); text-underline-offset: 3px; }
+.find-hit { background: rgba(250, 176, 5, .35); border-radius: 2px; }
+.find-cur { background: rgba(250, 140, 5, .75); border-radius: 2px; outline: 1px solid #e8590c; }
+[data-theme="dark"] .find-hit { background: rgba(250, 176, 5, .25); }
+/* the find bar: over the top right corner of the notebook */
+.findbar {
+  grid-area: main; align-self: start; justify-self: end; z-index: 6; margin: 6px 22px 0 0;
+  display: flex; gap: 4px; align-items: flex-start; padding: 5px 6px; max-width: calc(100% - 40px);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, .12);
+}
+.findbar[hidden], body[data-view="model"] .findbar, [data-editor="off"] .findbar { display: none; }
+.findbar .find-rows { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.findbar .find-row { display: flex; gap: 3px; align-items: center; }
+.findbar .replace-row { display: none; }
+.findbar.replacing .replace-row { display: flex; }
+.findbar input { width: 210px; min-width: 0; height: 26px; padding: 2px 7px; font: 13px var(--mono); border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--text); }
+.findbar.none .find-text { border-color: #e03131; }
+.findbar button { height: 26px; min-width: 26px; padding: 0 6px; border: 1px solid transparent; border-radius: 5px; background: none; color: var(--text); font: 12px var(--sans); cursor: pointer; }
+.findbar button:hover { background: var(--accent-soft); }
+.findbar button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.findbar .find-toggle { transition: transform .1s; font-size: 15px; }
+.findbar.replacing .find-toggle { transform: rotate(90deg); }
+.findbar .find-count { min-width: 74px; font-size: 11.5px; color: var(--muted); text-align: center; white-space: nowrap; }
+/* while a cell runs, its run button stops it */
+.cell.running .gutter .run { font-size: 0; }
+.cell.running .gutter .run::before { content: "■"; font-size: 11px; }
+.script-mode .cell.running .gutter .run::before, .script-mode .cell.running .gutter .run:hover::before { content: "■"; font-size: calc(var(--code-size) - 0.5px); }
+#btnStop:not(:disabled) .icon { color: #e03131; }
 [data-theme="dark"] .tok-kw { color: #d38aea; } [data-theme="dark"] .tok-num { color: #e5c07b; }
 [data-theme="dark"] .tok-str { color: #98c379; } [data-theme="dark"] .tok-fn { color: #82aaff; }
 

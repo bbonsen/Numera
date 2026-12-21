@@ -14,6 +14,7 @@
     rememberConsole: true, // keep the console height between launches
     modelIn: "main", // main | window: where block diagrams open
     plotsIn: "window", // window | console (notebook plots stay in the notebook) | inline
+    lineNumbers: true, // line numbers in code cells and scripts
     showEditor: true, // the notebook/script editor (also in the desktop app's View menu)
     showConsole: true, // the console (likewise)
     showSidebar: true, // Variables, Files and Settings (Ctrl/⌘ B)
@@ -42,6 +43,7 @@
     d.console = values.showConsole ? "on" : "off";
     d.sidebar = values.showSidebar ? "on" : "off";
     d.chat = values.showChat ? "on" : "off";
+    d.lineNumbers = values.lineNumbers ? "on" : "off";
   }
   media?.addEventListener?.("change", () => values.theme === "system" && applyTheme());
   applyTheme();
@@ -81,7 +83,7 @@
     save();
     if (k === "theme") applyTheme();
     if (k === "uiSize" || k === "codeSize") applySizes();
-    if (k === "showEditor" || k === "showConsole" || k === "showSidebar" || k === "showChat") applyPanes();
+    if (k === "showEditor" || k === "showConsole" || k === "showSidebar" || k === "showChat" || k === "lineNumbers") applyPanes();
     (listeners[k] || []).forEach((fn) => fn(v));
   }
   function on(k, fn) {
@@ -111,6 +113,7 @@
           </div>
           <label class="row">Text size <select name="uiSize">${option(SIZES_UI, values.uiSize)}</select></label>
           <label class="row">Code size <select name="codeSize">${option(SIZES_CODE, values.codeSize)}</select></label>
+          <label class="check"><input type="checkbox" name="lineNumbers"${values.lineNumbers ? " checked" : ""}> Line numbers in code</label>
         </fieldset>
         <fieldset>
           <legend>Window</legend>
@@ -148,7 +151,7 @@
       const t = e.target;
       if (t.name === "theme" || t.name === "plotsIn" || t.name === "modelIn") set(t.name, t.value);
       else if (t.name === "uiSize" || t.name === "codeSize") set(t.name, Number(t.value));
-      else if (["rememberConsole", "showEditor", "showConsole", "showSidebar"].includes(t.name)) set(t.name, t.checked);
+      else if (["rememberConsole", "lineNumbers", "showEditor", "showConsole", "showSidebar"].includes(t.name)) set(t.name, t.checked);
       else if (t.name === "startMode") {
         folder.disabled = t.value !== "fixed";
         if (t.value === "fixed") {

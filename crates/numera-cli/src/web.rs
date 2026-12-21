@@ -8,6 +8,8 @@ use serde_json::{json, Value as Json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn content_type(p: &Path) -> &'static str {
     match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
@@ -46,6 +48,38 @@ fn random_token() -> String {
     out
 }
 
+type Request = (String, Json, std::sync::mpsc::Sender<Result<Json, String>>);
+
+/// The kernel on its own thread, like in the desktop app: requests queue up for it, while the
+/// connections are answered on threads of their own, so `interrupt` (the Stop button) gets
+/// through while code runs.
+fn spawn_kernel() -> (std::sync::mpsc::Sender<Request>, Arc<AtomicBool>) {
+    let (tx, rx) = std::sync::mpsc::channel::<Request>();
+    let (flag_tx, flag_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("numera-kernel".into())
+        .stack_size(64 * 1024 * 1024) // deep recursion in user code
+        .spawn(move || {
+            let mut kernel = Kernel::new();
+            let _ = flag_tx.send(kernel.interrupt_handle());
+            for (cmd, args, reply) in rx {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.handle(&cmd, &args)))
+                    .unwrap_or_else(|_| Err("internal error in the kernel (please report this)".into()));
+                let _ = reply.send(r);
+            }
+        })
+        .expect("failed to start kernel thread");
+    (tx, flag_rx.recv().expect("kernel thread did not start"))
+}
+
+struct Server {
+    ui_dir: PathBuf,
+    token: String,
+    allowed_hosts: [String; 2],
+    kernel: Mutex<std::sync::mpsc::Sender<Request>>,
+    interrupt: Arc<AtomicBool>,
+}
+
 pub fn serve(port: u16, ui_dir: PathBuf) -> Result<(), String> {
     if !ui_dir.join("index.html").exists() {
         return Err(format!("UI files not found in {}", ui_dir.display()));
@@ -58,17 +92,31 @@ pub fn serve(port: u16, ui_dir: PathBuf) -> Result<(), String> {
     let token = random_token();
     println!("Numera is running at http://127.0.0.1:{port}/?token={token}");
     println!("Press Ctrl+C to stop.");
-    let mut kernel = Kernel::new();
-    let allowed_hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    let (kernel, interrupt) = spawn_kernel();
+    let server = Arc::new(Server {
+        ui_dir,
+        token,
+        allowed_hosts: [format!("127.0.0.1:{port}"), format!("localhost:{port}")],
+        kernel: Mutex::new(kernel),
+        interrupt,
+    });
     for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
+        let Ok(stream) = stream else { continue };
+        let server = server.clone();
+        std::thread::spawn(move || server.answer(stream));
+    }
+    Ok(())
+}
+
+impl Server {
+    fn answer(&self, mut stream: TcpStream) {
         let mut reader = BufReader::new(match stream.try_clone() {
             Ok(s) => s,
-            Err(_) => continue,
+            Err(_) => return,
         });
         let mut request_line = String::new();
         if reader.read_line(&mut request_line).is_err() {
-            continue;
+            return;
         }
         let mut parts = request_line.split_whitespace();
         let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
@@ -90,43 +138,46 @@ pub fn serve(port: u16, ui_dir: PathBuf) -> Result<(), String> {
                 }
             }
         }
-        if !allowed_hosts.contains(&host) {
-            respond(&mut stream, "403 Forbidden", "text/plain", b"forbidden host");
-            continue;
+        if !self.allowed_hosts.contains(&host) {
+            return respond(&mut stream, "403 Forbidden", "text/plain", b"forbidden host");
         }
         let path = target.split('?').next().unwrap_or("/");
         if let (Some(cmd), "POST") = (path.strip_prefix("/api/"), method) {
-            if tok != token {
-                respond(&mut stream, "403 Forbidden", "application/json", br#"{"error":"missing or wrong token"}"#);
-                continue;
+            if tok != self.token {
+                return respond(&mut stream, "403 Forbidden", "application/json", br#"{"error":"missing or wrong token"}"#);
             }
             let mut body = vec![0u8; len.min(64 * 1024 * 1024)];
             if reader.read_exact(&mut body).is_err() {
-                continue;
+                return;
             }
             let args: Json = serde_json::from_slice(&body).unwrap_or(json!({}));
-            let (status, out) = match kernel.handle(cmd, &args) {
+            let result = if cmd == "interrupt" {
+                // the kernel's thread is busy with the code to stop
+                self.interrupt.store(true, Ordering::Relaxed);
+                Ok(json!({}))
+            } else {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let sent = self.kernel.lock().map_err(|e| e.to_string()).and_then(|k| k.send((cmd.to_string(), args, tx)).map_err(|e| e.to_string()));
+                sent.and_then(|_| rx.recv().map_err(|e| e.to_string())?)
+            };
+            let (status, out) = match result {
                 Ok(v) => ("200 OK", v),
                 Err(e) => ("400 Bad Request", json!({ "error": e })),
             };
-            respond(&mut stream, status, "application/json", out.to_string().as_bytes());
-            continue;
+            return respond(&mut stream, status, "application/json", out.to_string().as_bytes());
         }
         if method != "GET" {
-            respond(&mut stream, "405 Method Not Allowed", "text/plain", b"");
-            continue;
+            return respond(&mut stream, "405 Method Not Allowed", "text/plain", b"");
         }
         let rel = if path == "/" { "index.html" } else { path.trim_start_matches('/') };
         let rel = Path::new(rel);
         if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
-            respond(&mut stream, "400 Bad Request", "text/plain", b"bad path");
-            continue;
+            return respond(&mut stream, "400 Bad Request", "text/plain", b"bad path");
         }
-        let file = ui_dir.join(rel);
+        let file = self.ui_dir.join(rel);
         match std::fs::read(&file) {
             Ok(bytes) => respond(&mut stream, "200 OK", content_type(&file), &bytes),
             Err(_) => respond(&mut stream, "404 Not Found", "text/plain", b"not found"),
         }
     }
-    Ok(())
 }

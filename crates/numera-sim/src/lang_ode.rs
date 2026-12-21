@@ -570,6 +570,7 @@ fn integrate(it: &mut Interpreter, solver: Solver, fun: &Rc<Function>, tspan: &[
     let mut steps = 0usize;
     let mut tmp = vec![0.0; n];
     loop {
+        sys.it.check_interrupt()?;
         let left = dir * (tf - t);
         if left <= 0.0 {
             break;

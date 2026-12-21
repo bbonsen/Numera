@@ -2,28 +2,32 @@
 //!
 //! The interpreter is single-threaded, so it lives on its own thread and the UI talks to
 //! it through one command, `kernel(cmd, args)`, which forwards to
-//! [`numera_kernel::Kernel::handle`]. The UI stays responsive while code runs.
+//! [`numera_kernel::Kernel::handle`]. The UI stays responsive while code runs, and the
+//! `interrupt` command (the Stop button) is answered here, without the kernel's thread.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use numera_kernel::Kernel;
 use serde_json::Value as Json;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID};
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 type Reply = Sender<Result<Json, String>>;
 
-struct KernelHandle(Mutex<Sender<(String, Json, Reply)>>);
+struct KernelHandle(Mutex<Sender<(String, Json, Reply)>>, Arc<AtomicBool>);
 
-fn spawn_kernel() -> Sender<(String, Json, Reply)> {
+fn spawn_kernel() -> KernelHandle {
     let (tx, rx) = channel::<(String, Json, Reply)>();
+    let (flag_tx, flag_rx) = channel();
     std::thread::Builder::new()
         .name("numera-kernel".into())
         .stack_size(64 * 1024 * 1024) // deep recursion in user code
         .spawn(move || {
             let mut kernel = Kernel::new();
+            let _ = flag_tx.send(kernel.interrupt_handle());
             for (cmd, args, reply) in rx {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.handle(&cmd, &args)))
                     .unwrap_or_else(|_| Err("internal error in the kernel (please report this)".into()));
@@ -31,11 +35,16 @@ fn spawn_kernel() -> Sender<(String, Json, Reply)> {
             }
         })
         .expect("failed to start kernel thread");
-    tx
+    KernelHandle(Mutex::new(tx), flag_rx.recv().expect("kernel thread did not start"))
 }
 
 #[tauri::command]
 async fn kernel(cmd: String, args: Json, state: tauri::State<'_, KernelHandle>) -> Result<Json, String> {
+    if cmd == "interrupt" {
+        // the kernel's thread is busy with the code to stop
+        state.1.store(true, Ordering::Relaxed);
+        return Ok(Json::Object(Default::default()));
+    }
     let (tx, rx) = channel();
     state.0.lock().map_err(|e| e.to_string())?.send((cmd, args, tx)).map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || rx.recv().map_err(|e| e.to_string())?)
@@ -370,7 +379,7 @@ fn main() {
                 let _ = app.emit_to("main", "model-window", ());
             }
         })
-        .manage(KernelHandle(Mutex::new(spawn_kernel())))
+        .manage(spawn_kernel())
         .manage(OpenedFiles::default())
         .setup(|app| {
             // Windows and Linux pass the files to open as arguments

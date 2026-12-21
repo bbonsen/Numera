@@ -89,6 +89,8 @@ pub struct Interpreter {
     origins: Vec<Rc<Origin>>,
     /// Where each function defined in running code came from.
     pub(crate) func_origins: HashMap<String, Rc<Origin>>,
+    /// Set from another thread to stop the running code (see [`crate::interrupt`]).
+    interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for Interpreter {
@@ -119,6 +121,7 @@ impl Interpreter {
             local_scopes: Vec::new(),
             origins: Vec::new(),
             func_origins: HashMap::new(),
+            interrupt: Default::default(),
         };
         crate::builtins::register_all(&mut it);
         crate::numeric::register(&mut it);
@@ -170,8 +173,34 @@ impl Interpreter {
         }
     }
 
+    /// The flag that stops the running code: set it from any thread (the Stop button,
+    /// Ctrl+C, a time limit) and the run ends with the error "Interrupted", keeping the
+    /// workspace. [`Interpreter::run`] clears it when it starts.
+    pub fn interrupt_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.interrupt.clone()
+    }
+
+    /// Has the running code been asked to stop?
+    #[inline]
+    pub fn interrupted(&self) -> bool {
+        self.interrupt.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `Err(Interrupted)` once the running code has been asked to stop; long builtins call
+    /// it once per step.
+    #[inline]
+    pub fn check_interrupt(&self) -> Result<()> {
+        if self.interrupted() {
+            Err(crate::interrupt::error())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Run source code; returns the printed output and the error, if any.
     pub fn run(&mut self, src: &str) -> (String, Option<Error>) {
+        self.interrupt.store(false, std::sync::atomic::Ordering::Relaxed);
+        let _installed = crate::interrupt::install(&self.interrupt);
         self.refresh_path();
         let origin = Rc::new(Origin { text: src.into(), file: None });
         let res = parse(src).and_then(|stmts| self.with_origin(origin, |it| it.exec_stmts(&stmts)));
@@ -430,6 +459,8 @@ impl Interpreter {
     // ---------------- statements ----------------
 
     fn exec_block(&mut self, stmts: &[Stmt]) -> Result<Flow> {
+        // every loop iteration enters its body, even an empty one
+        self.check_interrupt()?;
         for s in stmts {
             match self.exec(s).map_err(|e| e.at_line(s.line))? {
                 Flow::Normal => {}
@@ -609,6 +640,8 @@ impl Interpreter {
                 let depth = (self.frames.len(), self.depth, self.end_ctx.len());
                 match self.exec_block(body) {
                     Ok(flow) => return Ok(flow),
+                    // a stop is not an error of the code: `catch` does not get it
+                    Err(e) if self.interrupted() => return Err(e),
                     Err(e) => {
                         // an error deep inside calls has already unwound their frames;
                         // this guards the bookkeeping anyway
@@ -641,8 +674,19 @@ impl Interpreter {
                     self.depth = depth.1;
                     self.end_ctx.truncate(depth.2);
                 }
+                // a stopped body still gets its cleanup, which a second stop can end
+                let stopped = self.interrupted();
+                if stopped {
+                    self.interrupt.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                let c = self.exec_block(cleanup);
+                if stopped {
+                    self.interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
+                    c?;
+                    return r;
+                }
                 // the cleanup's own error or break/return wins; otherwise the body's outcome stands
-                match self.exec_block(cleanup)? {
+                match c? {
                     Flow::Normal => return r,
                     f => return Ok(f),
                 }
@@ -1134,6 +1178,7 @@ impl Interpreter {
     }
 
     fn push_frame(&mut self, frame: Frame) -> Result<()> {
+        self.check_interrupt()?;
         self.depth += 1;
         if self.depth > 256 {
             self.depth -= 1;
