@@ -1346,7 +1346,7 @@ impl Interpreter {
         };
         let idx = self.resolve_index(args, &m.dims())?;
         // 2-D values take the quick path; N-D ones the general one
-        let out = if m.is_nd() { crate::nd::index(&m, &idx)? } else { gather(&m, &idx)? };
+        let out = if m.is_nd() { crate::nd::index(m, &idx)? } else { gather(m, &idx)? };
         Ok(if is_str {
             crate::value::char_value(&out)
         } else if is_bool {

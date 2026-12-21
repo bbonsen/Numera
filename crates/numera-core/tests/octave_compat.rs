@@ -176,9 +176,9 @@ const CASES: &[(&str, &str, Want)] = &[
     ("x = isempty('');", "x", B(&[1.0])),
     // ---- root finding and optimization (MATLAB's documented results, rounded) ----
     ("x = round(fzero(@(x) x.^3 - 2*x - 5, 2) * 1e9) / 1e9;", "x", N(&[2.094551482])),
-    ("x = round(fzero(@cos, [1 2]) * 1e12) / 1e12;", "x", N(&[1.570796326795])),
+    ("x = round(fzero(@cos, [1 2]) * 1e12) / 1e12;", "x", N(&[(std::f64::consts::FRAC_PI_2 * 1e12).round() / 1e12])),
     ("[x, fv, flag] = fzero(@(x) x - 1, 1);", "flag", N(&[1.0])),
-    ("x = round(fminbnd(@cos, 3, 4) * 1e4) / 1e4;", "x", N(&[3.1416])),
+    ("x = round(fminbnd(@cos, 3, 4) * 1e4) / 1e4;", "x", N(&[(std::f64::consts::PI * 1e4).round() / 1e4])),
     ("[x, fv] = fminsearch(@(x) 100*(x(2) - x(1)^2)^2 + (1 - x(1))^2, [-1.2 1]); x = round(x * 1e3) / 1e3;", "x", S((1, 2), &[1.0, 1.0])),
     ("[x, fv, e, o] = fminsearch(@(x) 100*(x(2) - x(1)^2)^2 + (1 - x(1))^2, [-1.2 1]); x = [o.iterations o.funcCount];", "x", N(&[85.0, 159.0])),
     ("x = round(fminunc(@(x) 100*(x(2) - x(1)^2)^2 + (1 - x(1))^2, [-1.2; 1]) * 1e4) / 1e4;", "x", S((2, 1), &[1.0, 1.0])),

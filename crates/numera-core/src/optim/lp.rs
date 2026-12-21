@@ -415,9 +415,9 @@ pub(crate) fn active_set(h: &Matrix, f: &[f64], p: &Problem, x0: Option<&[f64]>,
             }
         }
         for (q, &w) in work.iter().enumerate() {
-            for j in 0..n {
-                kkt.set(n + me + q, j, grows[w].0[j]);
-                kkt.set(j, n + me + q, grows[w].0[j]);
+            for (j, &v) in grows[w].0.iter().enumerate().take(n) {
+                kkt.set(n + me + q, j, v);
+                kkt.set(j, n + me + q, v);
             }
         }
         let mut rhs: Vec<f64> = g.iter().map(|v| -v).collect();

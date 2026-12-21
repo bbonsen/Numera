@@ -321,7 +321,7 @@ fn optimset(a: &[Value]) -> Result<Value> {
         }
         _ => {}
     }
-    if rest.len() % 2 != 0 {
+    if !rest.len().is_multiple_of(2) {
         return Err(Error::msg("options come in name-value pairs, but one value is missing").hint("e.g. optimset(\"TolX\", 1e-8)"));
     }
     for p in rest.chunks(2) {
