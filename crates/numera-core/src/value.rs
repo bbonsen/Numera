@@ -23,6 +23,10 @@ pub enum Value {
     Str(String),
     /// A character row vector (`'abc'`): 1×n, one element per character, as in MATLAB.
     Char(String),
+    /// A character matrix with several rows (`['ab'; 'cd']`, `char('a', 'bcd')`), as
+    /// character codes. One-row character arrays are always [`Value::Char`]; build either
+    /// with [`char_value`].
+    CharMat(Matrix),
     /// String array (`["a" "b"]`, `string(...)`); a 1×1 one is a plain `Str`.
     Strs(Rc<crate::strings::StrArray>),
     Func(Rc<Function>),
@@ -42,6 +46,42 @@ pub enum Value {
     Complex(Rc<crate::complex::ComplexMatrix>),
     /// Datetimes or durations (`datetime("2024-03-01")`, `hours(2)`), in seconds.
     Time(Rc<crate::time::TimeArray>),
+}
+
+/// Text from character codes (codes that are not characters become `?`).
+pub fn codes_text(codes: &[f64]) -> String {
+    codes.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect()
+}
+
+/// The rows of a character matrix as text.
+pub fn char_rows(m: &Matrix) -> Vec<String> {
+    (0..m.rows).map(|r| codes_text(&(0..m.cols).map(|c| m.get(r, c)).collect::<Vec<_>>())).collect()
+}
+
+/// A char value from character codes: one row (or empty) is a [`Value::Char`], anything
+/// else a [`Value::CharMat`].
+pub fn char_value(m: &Matrix) -> Value {
+    if m.rows == 1 || m.is_empty() && m.rows == 0 {
+        Value::Char(codes_text(&m.data))
+    } else {
+        Value::CharMat(m.clone())
+    }
+}
+
+/// Rows of text padded with spaces to one width, as a char value (`char('a', 'bcd')`).
+pub fn char_padded(rows: &[String]) -> Value {
+    let w = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0);
+    let mut m = Matrix::zeros(rows.len(), w);
+    for (r, row) in rows.iter().enumerate() {
+        let codes: Vec<char> = row.chars().chain(std::iter::repeat(' ')).take(w).collect();
+        for (c, ch) in codes.into_iter().enumerate() {
+            m.set(r, c, ch as u32 as f64);
+        }
+    }
+    if rows.is_empty() {
+        return Value::Char(String::new());
+    }
+    char_value(&m)
 }
 
 fn handle_as_number(v: &Value) -> Error {
@@ -75,7 +115,7 @@ impl Value {
             Value::Num(_) | Value::Complex(_) => "double",
             Value::Bool(_) => "logical",
             Value::Str(_) | Value::Strs(_) => "string",
-            Value::Char(_) => "char",
+            Value::Char(_) | Value::CharMat(_) => "char",
             Value::Func(_) => "function_handle",
             Value::Sys(s) => s.type_name(),
             Value::Table(_) => "table",
@@ -91,6 +131,7 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => Ok(m.clone()),
             Value::Str(s) | Value::Char(s) => Ok(char_codes(s)),
+            Value::CharMat(m) => Ok(m.clone()),
             Value::Strs(_) => Err(crate::strings::not_a_number()),
             Value::Handle(_) => Err(handle_as_number(self)),
             Value::Func(_) => Err(Error::msg("Cannot use a function handle as a number").hint("call it with arguments, e.g. f(1)")),
@@ -105,7 +146,7 @@ impl Value {
     pub fn as_matrix(&self) -> Result<&Matrix> {
         match self {
             Value::Num(m) | Value::Bool(m) => Ok(m),
-            Value::Str(_) | Value::Strs(_) | Value::Char(_) => Err(Error::msg(format!("Expected a number or matrix, got a {}", self.type_name()))),
+            Value::Str(_) | Value::Strs(_) | Value::Char(_) | Value::CharMat(_) => Err(Error::msg(format!("Expected a number or matrix, got a {}", self.type_name()))),
             Value::Handle(_) => Err(handle_as_number(self)),
             Value::Func(_) => Err(Error::msg("Expected a number or matrix, got a function handle")),
             Value::Sys(_) => Err(sys_as_number()),
@@ -135,6 +176,7 @@ impl Value {
             Value::Num(m) | Value::Bool(m) => !m.is_empty() && m.data.iter().all(|&x| x != 0.0),
             Value::Str(s) => !s.is_empty(),
             Value::Char(s) => !s.is_empty() && !s.contains('\0'),
+            Value::CharMat(m) => !m.is_empty() && m.data.iter().all(|&c| c != 0.0),
             Value::Handle(_) => true,
             Value::Strs(a) => !a.data.is_empty() && a.data.iter().all(|s| !s.is_empty()),
             Value::Func(_) | Value::Sys(_) | Value::Table(_) | Value::Struct(_) => true,
@@ -155,6 +197,7 @@ impl Value {
             },
             Value::Char(s) if s.is_empty() => (0, 0),
             Value::Char(s) => (1, s.chars().count()),
+            Value::CharMat(m) => (m.rows, m.cols),
             Value::Strs(a) => (a.rows, a.cols),
             Value::Func(_) => (1, 1),
             Value::Sys(s) => s.io(),
@@ -171,6 +214,8 @@ impl Value {
     pub fn display(&self, name: &str) -> String {
         match self {
             Value::Str(s) | Value::Char(s) => format!("{name} = {s}\n"),
+            // Octave's layout: the rows under the name, between blank lines
+            Value::CharMat(m) => format!("{name} =\n\n{}\n", char_rows(m).iter().map(|r| format!("{r}\n")).collect::<String>()),
             Value::Strs(a) => crate::strings::display(a, name),
             Value::Handle(h) => crate::handles::display(&h.borrow(), name),
             Value::Func(f) => format!("{name} = {}\n", f.describe()),

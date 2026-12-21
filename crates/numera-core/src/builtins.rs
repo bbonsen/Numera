@@ -761,6 +761,7 @@ pub fn register_all(it: &mut Interpreter) {
     it.register("disp", "disp(x) — print a value without its name", |it, a, _| {
         let s = match arg(&a, 0)? {
             Value::Str(s) | Value::Char(s) => format!("{s}\n"),
+            Value::CharMat(m) => crate::value::char_rows(m).iter().map(|r| format!("{r}\n")).collect(),
             Value::Strs(a) => crate::strings::grid(a, ""),
             Value::Time(t) => {
                 let texts = crate::time::texts(t);
@@ -879,13 +880,29 @@ pub fn register_all(it: &mut Interpreter) {
         Ok(vec![])
     });
     it.register("whos", "whos — list workspace variables", |it, _, n| it.call_named("who", vec![], n));
-    it.register("clear", "clear — remove all workspace variables; clear x y — only those", |it, a, _| {
+    it.register("clear", "clear — remove all workspace variables; clear x y — only those; clear global — forget global variables;\n  clear functions — reset persistent variables; clear all — all of these", |it, a, _| {
         let names = a.iter().map(Value::as_str).collect::<Result<Vec<_>>>().map_err(|_| Error::msg("clear takes variable names").hint("write clear x, or clear(\"x\")"))?;
         if let Some(n) = names.iter().find(|n| n.contains(['*', '?']) || n.starts_with('-') && **n != "-all") {
             return Err(Error::msg(format!("clear does not support \"{n}\"")).hint("name the variables, e.g. clear x y"));
         }
         if names.is_empty() || names == ["all"] || names == ["-all"] {
             it.clear_vars();
+        }
+        if names == ["all"] || names == ["-all"] {
+            it.clear_globals();
+            it.clear_persistents();
+            return Ok(vec![]);
+        }
+        match names.first().copied() {
+            Some("global" | "-global") => {
+                it.clear_globals();
+                return Ok(vec![]);
+            }
+            Some("functions" | "-functions") => {
+                it.clear_persistents();
+                return Ok(vec![]);
+            }
+            _ => {}
         }
         for n in names {
             it.clear_var(n);

@@ -33,6 +33,7 @@ pub mod symbolic;
 pub mod tex;
 pub mod types;
 pub mod value;
+pub mod workspace;
 
 pub use error::{Error, Result};
 pub use interp::Interpreter;

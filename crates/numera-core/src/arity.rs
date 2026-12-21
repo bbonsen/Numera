@@ -17,7 +17,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "mustBeNumeric" | "mustBeNumericOrLogical" | "mustBePositive" | "mustBeNonnegative" | "mustBeInteger" | "mustBeFinite" | "mustBeNonempty" |
         "mustBeText" => 1,
         "values" | "isKey" | "remove" | "isa" | "mustBeMember" => 2,
-        "addRequired" => 3,
+        "addRequired" | "assignin" | "evalin" => 3,
+        "narginchk" | "nargoutchk" | "eval" => 2,
+        "nargin" | "nargout" | "cellstr" => 1,
         "addOptional" => 4,
         "eps" | "abs" | "sqrt" | "exp" | "log" | "log10" | "log2" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "floor" |
         "ceil" | "fix" | "sign" | "deg2rad" | "rad2deg" | "isnan" | "length" | "numel" | "isempty" | "inv" | "det" | "trace" | "transpose" | "svd" | "cond" |
@@ -51,7 +53,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
         "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
         | "heatmap" | "violin" | "surf" | "mesh" | "quiver" | "figure" | "legend" | "axis" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve"
-        | "char" | "containers.Map" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
+        | "char" | "containers.Map" | "global" | "persistent" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
         _ => return None,
     }))
 }

@@ -29,6 +29,29 @@ enum Flow {
     Return,
 }
 
+/// One workspace: the base workspace, or a running function's.
+#[derive(Default)]
+pub(crate) struct Frame {
+    vars: HashMap<String, Value>,
+    /// Names declared `global` or `persistent` in this workspace; their values live in
+    /// the interpreter's stores, not in `vars`.
+    links: HashMap<String, Link>,
+    /// The user function running in this frame (persistent variables belong to it).
+    func: Option<Rc<str>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Link {
+    Global,
+    Persistent,
+}
+
+impl Frame {
+    fn with_vars(vars: HashMap<String, Value>) -> Frame {
+        Frame { vars, ..Default::default() }
+    }
+}
+
 /// Resolved index along one dimension.
 enum Idx {
     All,
@@ -36,7 +59,11 @@ enum Idx {
 }
 
 pub struct Interpreter {
-    frames: Vec<HashMap<String, Value>>,
+    frames: Vec<Frame>,
+    /// Values of `global` variables, shared by every workspace that declares them.
+    globals: HashMap<String, Value>,
+    /// Values of `persistent` variables, by function name and variable name.
+    persistents: HashMap<(Rc<str>, String), Value>,
     functions: HashMap<String, Rc<FuncDef>>,
     builtins: HashMap<String, Builtin>,
     output: String,
@@ -74,7 +101,9 @@ impl Default for Interpreter {
 impl Interpreter {
     pub fn new() -> Self {
         let mut it = Interpreter {
-            frames: vec![HashMap::new()],
+            frames: vec![Frame::default()],
+            globals: HashMap::new(),
+            persistents: HashMap::new(),
             functions: HashMap::new(),
             builtins: HashMap::new(),
             output: String::new(),
@@ -96,6 +125,7 @@ impl Interpreter {
         crate::containers::register(&mut it);
         crate::handles::register(&mut it);
         crate::types::register(&mut it);
+        crate::workspace::register(&mut it);
         crate::search_path::register(&mut it);
         crate::complex::register(&mut it);
         crate::symbolic::register(&mut it);
@@ -177,6 +207,11 @@ impl Interpreter {
         })
     }
 
+    /// True if `name` is a builtin.
+    pub(crate) fn has_builtin(&self, name: &str) -> bool {
+        self.builtins.contains_key(name)
+    }
+
     /// True if `name` is a function defined in the running code.
     pub fn has_function(&self, name: &str) -> bool {
         self.functions.contains_key(name)
@@ -189,20 +224,112 @@ impl Interpreter {
     // ---------------- variables ----------------
 
     pub fn get_var(&self, name: &str) -> Option<&Value> {
-        self.frames.last().unwrap().get(name)
+        self.lookup(self.frames.last().unwrap(), name)
+    }
+    /// A variable of `frame`, following `global` and `persistent` links.
+    fn lookup<'a>(&'a self, frame: &'a Frame, name: &str) -> Option<&'a Value> {
+        if !frame.links.is_empty() {
+            match frame.links.get(name) {
+                Some(Link::Global) => return self.globals.get(name),
+                Some(Link::Persistent) => return self.persistents.get(&(frame.func.clone().unwrap_or_else(|| "".into()), name.to_string())),
+                None => {}
+            }
+        }
+        frame.vars.get(name)
     }
     pub fn set_var(&mut self, name: &str, v: Value) {
-        self.frames.last_mut().unwrap().insert(name.to_string(), v);
+        let frame = self.frames.last_mut().unwrap();
+        if !frame.links.is_empty() {
+            match frame.links.get(name) {
+                Some(Link::Global) => {
+                    self.globals.insert(name.to_string(), v);
+                    return;
+                }
+                Some(Link::Persistent) => {
+                    let f = frame.func.clone().unwrap_or_else(|| "".into());
+                    self.persistents.insert((f, name.to_string()), v);
+                    return;
+                }
+                None => {}
+            }
+        }
+        // look up before inserting: most assignments replace an existing variable
+        match frame.vars.get_mut(name) {
+            Some(slot) => *slot = v,
+            None => {
+                frame.vars.insert(name.to_string(), v);
+            }
+        }
     }
     pub fn clear_vars(&mut self) {
-        self.frames.last_mut().unwrap().clear();
+        let frame = self.frames.last_mut().unwrap();
+        frame.vars.clear();
+        frame.links.clear();
     }
+    /// `clear x`: removes the variable, or this workspace's link to a global or persistent one.
     pub fn clear_var(&mut self, name: &str) {
-        self.frames.last_mut().unwrap().remove(name);
+        let frame = self.frames.last_mut().unwrap();
+        frame.vars.remove(name);
+        frame.links.remove(name);
+    }
+    /// `clear global`: forget every global value and link.
+    pub(crate) fn clear_globals(&mut self) {
+        self.globals.clear();
+        for f in &mut self.frames {
+            f.links.retain(|_, l| *l != Link::Global);
+        }
+    }
+    /// `clear functions` / `clear all`: forget persistent values.
+    pub(crate) fn clear_persistents(&mut self) {
+        self.persistents.clear();
+    }
+    /// Declare `name` global in the current workspace (`global x`). A global that has no
+    /// value yet starts as []; a local variable of that name is replaced by the global.
+    pub(crate) fn declare_global(&mut self, name: &str) {
+        self.globals.entry(name.to_string()).or_insert_with(crate::containers::empty);
+        let frame = self.frames.last_mut().unwrap();
+        frame.vars.remove(name);
+        frame.links.insert(name.to_string(), Link::Global);
+    }
+    /// Declare `name` persistent in the running function (`persistent n`): it keeps its
+    /// value between calls and starts as [].
+    pub(crate) fn declare_persistent(&mut self, name: &str) -> Result<()> {
+        let frame = self.frames.last_mut().unwrap();
+        let Some(f) = frame.func.clone() else {
+            return Err(Error::msg("persistent variables can only be declared inside a function").hint("use a global variable, or a plain variable in a script"));
+        };
+        if frame.vars.contains_key(name) {
+            return Err(Error::msg(format!("`{name}` already has a value in this function; declare it persistent before using it")));
+        }
+        frame.links.insert(name.to_string(), Link::Persistent);
+        self.persistents.entry((f, name.to_string())).or_insert_with(crate::containers::empty);
+        Ok(())
+    }
+    /// Names declared global in the current workspace.
+    pub(crate) fn global_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.frames.last().unwrap().links.iter().filter(|(_, l)| **l == Link::Global).map(|(n, _)| n.clone()).collect();
+        v.sort();
+        v
+    }
+    /// Run `f` with the workspace `level` frames below the current one as the current
+    /// workspace (`evalin("caller", …)`); `None` for the base workspace.
+    pub(crate) fn in_workspace<T>(&mut self, level: Option<usize>, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let n = self.frames.len();
+        let target = match level {
+            None => 0,
+            Some(k) => n.checked_sub(1 + k).ok_or_else(|| Error::msg("there is no caller workspace here").hint("evalin(\"caller\", …) works inside a function"))?,
+        };
+        let above = self.frames.split_off(target + 1);
+        let r = f(self);
+        self.frames.truncate(target + 1);
+        self.frames.extend(above);
+        r
     }
     /// Workspace variables, sorted by name.
     pub fn variables(&self) -> Vec<(String, Value)> {
-        let mut v: Vec<_> = self.frames.last().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let frame = self.frames.last().unwrap();
+        let mut v: Vec<_> = frame.vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        v.extend(frame.links.keys().filter_map(|k| self.lookup(frame, k).map(|v| (k.clone(), v.clone()))));
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
@@ -290,6 +417,8 @@ impl Interpreter {
                         .map(|c| Value::Num(Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect())))
                         .collect(),
                     Value::Char(s) => s.chars().map(|c| Value::Char(c.to_string())).collect(),
+                    // a character matrix: one column at a time, like a matrix
+                    Value::CharMat(m) => (0..m.cols).map(|c| crate::value::char_value(&Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect()))).collect(),
                     // a string scalar is one element
                     Value::Str(_) => vec![r.clone()],
                     Value::Strs(a) => (0..a.cols)
@@ -353,6 +482,30 @@ impl Interpreter {
                         }
                         return self.exec_block(handler);
                     }
+                }
+            }
+            StmtKind::DoUntil(body, cond) => loop {
+                match self.exec_block(body)? {
+                    Flow::Break => break,
+                    Flow::Return => return Ok(Flow::Return),
+                    _ => {}
+                }
+                if self.eval_expr(cond)?.is_true() {
+                    break;
+                }
+            },
+            StmtKind::Unwind(body, cleanup) => {
+                let depth = (self.frames.len(), self.depth, self.end_ctx.len());
+                let r = self.exec_block(body);
+                if r.is_err() {
+                    self.frames.truncate(depth.0);
+                    self.depth = depth.1;
+                    self.end_ctx.truncate(depth.2);
+                }
+                // the cleanup's own error or break/return wins; otherwise the body's outcome stands
+                match self.exec_block(cleanup)? {
+                    Flow::Normal => return r,
+                    f => return Ok(f),
                 }
             }
             StmtKind::While(cond, body) => {
@@ -450,6 +603,8 @@ impl Interpreter {
                     crate::complex::complex_val(z.re.transpose(), im)
                 }
                 Value::Time(t) => t.with_secs(t.secs.transpose()),
+                // a char stays a char: 'abc'' is a 3×1 column of characters
+                v @ (Value::Char(_) | Value::CharMat(_)) => crate::value::char_value(&v.to_matrix()?.transpose()),
                 v => Value::Num(v.to_matrix()?.transpose()),
             },
             Expr::Call(callee, args) => {
@@ -662,10 +817,10 @@ fn concat_numeric(evaluated: Vec<Vec<Value>>) -> Result<Value> {
     let mut row_vals: Vec<Value> = Vec::new();
     {
         for vals in evaluated {
-            if vals.iter().any(|v| matches!(v, Value::Char(_))) {
+            if vals.iter().any(|v| matches!(v, Value::Char(_) | Value::CharMat(_))) {
                 // characters, with numbers taken as character codes: ['a' 66] is 'aB'
                 let mats: Vec<Matrix> = vals.iter().map(|v| v.to_matrix()).collect::<Result<Vec<_>>>()?.into_iter().filter(|m| !m.is_empty()).collect();
-                row_vals.push(Value::Char(codes_to_text(&hcat(&mats)?)));
+                row_vals.push(crate::value::char_value(&hcat(&mats)?));
                 continue;
             }
             let all_bool = vals.iter().all(|v| matches!(v, Value::Bool(_)));
@@ -677,9 +832,14 @@ fn concat_numeric(evaluated: Vec<Vec<Value>>) -> Result<Value> {
         if row_vals.len() == 1 {
             return Ok(row_vals.pop().unwrap());
         }
-        if row_vals.iter().any(|v| matches!(v, Value::Char(_))) {
-            return Err(Error::msg("Character matrices with several rows are not supported yet")
-                .hint("use a string array [\"ab\"; \"cd\"] or a cell array {'ab'; 'cd'}"));
+        if row_vals.iter().any(|v| matches!(v, Value::Char(_) | Value::CharMat(_))) {
+            // rows of a character matrix must have one length: ['ab'; 'cd']
+            let mats: Vec<Matrix> = row_vals.iter().map(|v| v.to_matrix()).collect::<Result<Vec<_>>>()?.into_iter().filter(|m| !m.is_empty()).collect();
+            if let Some(m) = mats.iter().find(|m| m.cols != mats[0].cols) {
+                return Err(Error::msg(format!("vertical dimensions mismatch ({}×{} vs {}×{})", mats[0].rows, mats[0].cols, m.rows, m.cols))
+                    .hint("rows of a character matrix need the same length: char('a', 'bcd') pads them, or use a cell array {'a'; 'bcd'}"));
+            }
+            return Ok(crate::value::char_value(&vcat(&mats)?));
         }
         let mats: Vec<Matrix> =
             row_vals.iter().map(|v| v.to_matrix()).collect::<Result<Vec<_>>>()?.into_iter().filter(|m| !m.is_empty()).collect();
@@ -725,7 +885,8 @@ impl Interpreter {
                     return Error { col: e.col.or(Some(0)), ..e };
                 }
                 // argument validation reports in MATLAB's words, with the function name inputParser was given
-                if name == "parse" || name.starts_with("mustBe") {
+                // and eval'd code reports its own errors
+                if matches!(name, "parse" | "narginchk" | "nargoutchk" | "eval" | "evalin") || name.starts_with("mustBe") {
                     return e;
                 }
                 if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } }
@@ -743,6 +904,39 @@ impl Interpreter {
         Err(err)
     }
 
+    /// The user function `name` would call (local, defined in the running code, or a
+    /// function file), if any.
+    pub(crate) fn find_user_function(&mut self, name: &str) -> Option<Rc<FuncDef>> {
+        if let Some(Some(scope)) = self.local_scopes.last() {
+            if let Some(f) = scope.get(name) {
+                return Some(f.clone());
+            }
+        }
+        if let Some(f) = self.functions.get(name) {
+            return Some(f.clone());
+        }
+        let path = self.find_file(name)?;
+        match &self.load_file(&path).ok()?.unit {
+            crate::search_path::Unit::Function { main, .. } => Some(main.clone()),
+            crate::search_path::Unit::Script(_) => None,
+        }
+    }
+
+    /// `eval(code)`: run statements in the current workspace (printing as usual), or, when
+    /// values are wanted, evaluate one expression.
+    pub(crate) fn eval_text(&mut self, code: &str, nargout: usize) -> Result<Vec<Value>> {
+        let stmts = parse(code).map_err(|e| e.with_source(code))?;
+        let origin = Rc::new(Origin { text: code.into(), file: None });
+        if nargout > 0 {
+            return match stmts.as_slice() {
+                [Stmt { kind: StmtKind::Expr(e), .. }] => self.with_origin(origin, |it| it.eval_multi(e, nargout)),
+                _ => Err(Error::msg("eval with an output needs a single expression").hint("e.g. x = eval(\"2 + 3\"); put statements in eval without an output")),
+            };
+        }
+        self.with_origin(origin, |it| it.exec_stmts(&stmts))?;
+        Ok(vec![])
+    }
+
     /// Call any function value (used by builtins such as `ode45`).
     pub fn call_function(&mut self, f: &Function, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
         match f {
@@ -753,7 +947,7 @@ impl Interpreter {
                     Error::msg(format!("Too many arguments: expected {n}, got more"))
                         .hint("end the parameter list with `varargin` to accept any number of arguments")
                 })?;
-                self.push_frame(frame)?;
+                self.push_frame(Frame::with_vars(frame))?;
                 let r = self.eval_multi(body, nargout);
                 self.frames.pop();
                 self.depth -= 1;
@@ -768,7 +962,7 @@ impl Interpreter {
         }
     }
 
-    fn push_frame(&mut self, frame: HashMap<String, Value>) -> Result<()> {
+    fn push_frame(&mut self, frame: Frame) -> Result<()> {
         self.depth += 1;
         if self.depth > 256 {
             self.depth -= 1;
@@ -805,7 +999,7 @@ impl Interpreter {
             Error::msg(format!("{}: too many arguments (expected at most {n}, got {given})", f.name))
                 .hint("end the parameter list with `varargin` to accept any number of arguments")
         })?;
-        self.push_frame(frame)?;
+        self.push_frame(Frame { vars: frame, links: HashMap::new(), func: Some(f.name.as_str().into()) })?;
         let r = self.exec_block(&f.body);
         let frame = self.frames.pop().unwrap();
         self.depth -= 1;
@@ -819,7 +1013,7 @@ impl Interpreter {
             _ => (&f.outputs[..], false),
         };
         for (i, o) in fixed.iter().enumerate() {
-            match frame.get(o) {
+            match self.lookup(&frame, o) {
                 Some(v) => out.push(v.clone()),
                 None if i < nargout.max(1) && !(i == 0 && nargout == 0) => {
                     return Err(Error::msg(format!("{}: output `{o}` was never assigned", f.name)))
@@ -829,7 +1023,7 @@ impl Interpreter {
         }
         if var_out {
             let wanted = nargout.max(1);
-            match frame.get("varargout") {
+            match self.lookup(&frame, "varargout") {
                 Some(Value::Cell(c)) => out.extend(c.data.iter().take(wanted.saturating_sub(out.len())).cloned()),
                 Some(v) => {
                     return Err(Error::msg(format!("{}: varargout must be a cell array, got a {}", f.name, v.type_name()))
@@ -855,7 +1049,7 @@ impl Interpreter {
             .builtins
             .keys()
             .chain(self.functions.keys())
-            .chain(self.frames.last().unwrap().keys());
+            .chain(self.frames.last().unwrap().vars.keys());
         for c in cands {
             let d = levenshtein(name, c);
             // ties: prefer the shorter, then alphabetically first, name (deterministic)
@@ -952,7 +1146,7 @@ impl Interpreter {
             return self.index_strings(&crate::strings::StrArray { rows: 1, cols: 1, data: vec![s.clone()] }, args);
         }
         let (m, is_str, is_bool) = match v {
-            Value::Char(_) => (v.to_matrix()?, true, false),
+            Value::Char(_) | Value::CharMat(_) => (v.to_matrix()?, true, false),
             Value::Str(_) => unreachable!(),
             Value::Bool(m) => (m.clone(), false, true),
             Value::Num(m) => (m.clone(), false, false),
@@ -1034,7 +1228,7 @@ impl Interpreter {
             _ => return Err(Error::msg("Only 1-D and 2-D indexing is supported")),
         };
         Ok(if is_str {
-            Value::Char(codes_to_text(&out))
+            crate::value::char_value(&out)
         } else if is_bool {
             Value::Bool(out)
         } else {
@@ -1336,7 +1530,7 @@ impl Interpreter {
             return Ok(crate::symbolic::rebuild(old.as_ref(), &new, &idx));
         }
         // assigning into characters keeps characters: s(1) = 'X', s(2) = 66
-        let was_str = matches!(cur, Some(Value::Char(_))) || (cur.is_none() && matches!(rhs, Value::Char(_)));
+        let was_str = matches!(cur, Some(Value::Char(_) | Value::CharMat(_))) || (cur.is_none() && matches!(rhs, Value::Char(_) | Value::CharMat(_)));
         let mut m = match &cur {
             Some(v) => v.to_matrix()?,
             None => Matrix::empty(),
@@ -1440,7 +1634,7 @@ impl Interpreter {
             _ => return Err(Error::msg("Only 1-D and 2-D indexed assignment is supported")),
         }
         Ok(if was_str {
-            Value::Char(codes_to_text(&m))
+            crate::value::char_value(&m)
         } else {
             Value::Num(m)
         })
@@ -1678,7 +1872,3 @@ fn bind_params(frame: &mut HashMap<String, Value>, params: &[String], mut args: 
     Ok(())
 }
 
-/// Character codes back to text (indexing and assigning into a char row).
-fn codes_to_text(m: &Matrix) -> String {
-    m.data.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect()
-}

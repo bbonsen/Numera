@@ -91,6 +91,7 @@ pub fn preview(v: &Value) -> String {
             let s: String = s.chars().take(40).collect();
             format!("\"{s}\"")
         }
+        Value::CharMat(m) => format!("{}×{} char", m.rows, m.cols),
         Value::Handle(h) => numera_core::handles::describe(&h.borrow()),
         Value::Strs(a) => {
             let s = a.data.iter().take(4).map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(" ");

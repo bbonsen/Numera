@@ -144,7 +144,11 @@ pub fn assigned(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                 out.insert(v.clone());
                 assigned(b, out);
             }
-            StmtKind::While(_, b) => assigned(b, out),
+            StmtKind::While(_, b) | StmtKind::DoUntil(b, _) => assigned(b, out),
+            StmtKind::Unwind(body, cleanup) => {
+                assigned(body, out);
+                assigned(cleanup, out);
+            }
             StmtKind::Switch(_, cases, other) => {
                 for (_, b) in cases {
                     assigned(b, out);
@@ -260,7 +264,14 @@ impl CTranslator<'_> {
                     }
                     let _ = writeln!(out, "{pad}}}");
                 }
+                StmtKind::DoUntil(body, cond) => {
+                    // C's do-while: `continue` goes to the test, as in the interpreter
+                    let _ = writeln!(out, "{pad}do {{");
+                    self.stmts(body, vars, indent + 1, out)?;
+                    let _ = writeln!(out, "{pad}}} while (!({} != 0.0));", self.expr(cond, vars)?);
+                }
                 StmtKind::Try(..) => return self.err("try/catch"),
+                StmtKind::Unwind(..) => return self.err("unwind_protect"),
                 StmtKind::Return => return self.err("return"),
                 StmtKind::Function(_) => return self.err("a function definition"),
             }
