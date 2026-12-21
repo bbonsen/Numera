@@ -9,6 +9,7 @@ pub mod linearize;
 pub mod codegen;
 pub mod engine;
 pub mod firmware;
+mod lang_ode;
 pub mod model;
 pub mod ode;
 pub mod script;
@@ -242,6 +243,7 @@ pub fn value_json(v: &Value, rows: bool) -> Result<serde_json::Value, String> {
 /// `[t, y, names] = simulate("model.nmodel.json")`.
 pub fn register(it: &mut Interpreter) {
     linearize::register(it);
+    lang_ode::register(it);
     it.register(
         "simulate",
         "[t, y] = simulate(\"model.nmodel.json\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.",

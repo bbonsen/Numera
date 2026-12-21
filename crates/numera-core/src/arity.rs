@@ -16,6 +16,10 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "deconv" | "polyder" | "polyint" | "ppval" => 2,
         "polyfit" | "residue" | "spline" | "pchip" | "makima" | "mkpp" | "trapz" | "cumtrapz" => 3,
         "polyval" => 4,
+        // ODE solvers of the language (numera-sim's lang_ode)
+        "odeget" | "deval" => 3,
+        "ode45" | "ode23" | "ode23s" | "ode15s" => 4,
+        "odeset" => return Some(None),
         "interp1" | "interp2" | "griddedInterpolant" | "integral" | "quadgk" | "integral2" | "integral3" => return Some(None),
         "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "toc" | "lasterr" | "path" | "gcf" | "inputParser" => 0,
         // containers.Map, inputParser and type checks (language)
@@ -46,7 +50,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "linspace" | "max" | "min" | "std" | "var" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "innerjoin" | "join" | "matches" | "dateshift" |
         "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "c2d" | "balred" | "loopsens" | "place" |
         "acker" | "sort" | "hinfsyn" | "h2syn" | "ncfsyn" | "colorednoise" | "mvnrnd" => 3,
-        "combine" | "ode45" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" |
+        "combine" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" |
         "kalman" | "arx" | "mixsyn" => 4,
         "pid" | "pidstd" | "tfest" | "simplify" | "uss" => 5,
         "lqe" | "idare" | "ultidyn" | "dlqrfinite" => 6,
