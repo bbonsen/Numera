@@ -231,6 +231,30 @@ pub fn rosenbrock_step(
     Some(Step { x1, f1: f2, err, dense: Dense::Ros { x0: x.to_vec(), h, k1, k2 } })
 }
 
+/// One step of ROS2 (Verwer, Spee, Blom & Hundsdorfer 1999), L-stable and of order 2 for
+/// any `jac` (a W-method), so the Jacobian may be approximate or old: with
+/// γ = 1 + 1/√2 and W = I − γ h J,
+/// W k1 = f(x),  W k2 = f(x + h k1) − 2 k1,  x₁ = x + h (3/2 k1 + 1/2 k2).
+/// Returns `None` if W is singular.
+pub fn ros2_step(f: &mut dyn Rhs, t: f64, x: &[f64], f0: &[f64], jac: &Mat<f64>, h: f64) -> Option<Vec<f64>> {
+    let n = x.len();
+    let g = 1.0 + std::f64::consts::FRAC_1_SQRT_2;
+    let w = Mat::<f64>::from_fn(n, n, |r, c| if r == c { 1.0 } else { 0.0 } - h * g * jac[(r, c)]);
+    let lu = w.partial_piv_lu();
+    let solve = |rhs: Vec<f64>| -> Option<Vec<f64>> {
+        let mut b = Mat::<f64>::from_fn(n, 1, |r, _| rhs[r]);
+        lu.solve_in_place(b.as_mut());
+        let v: Vec<f64> = (0..n).map(|r| b[(r, 0)]).collect();
+        v.iter().all(|v| v.is_finite()).then_some(v)
+    };
+    let k1 = solve(f0.to_vec())?;
+    let xt: Vec<f64> = (0..n).map(|i| x[i] + h * k1[i]).collect();
+    let mut f1 = vec![0.0; n];
+    f.f(t + h, &xt, &mut f1);
+    let k2 = solve((0..n).map(|i| f1[i] - 2.0 * k1[i]).collect())?;
+    Some((0..n).map(|i| x[i] + h * (1.5 * k1[i] + 0.5 * k2[i])).collect())
+}
+
 // Rodas4 coefficients in the transformed form (stage increments k_i already include h).
 const R4_GAMMA: f64 = 0.25;
 const R4_C: [f64; 3] = [0.386, 0.21, 0.63];

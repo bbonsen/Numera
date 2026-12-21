@@ -53,7 +53,14 @@ pub struct Network {
     init_steps: Vec<Step>,
     der_slots: Vec<usize>,
     outputs: Vec<Tape>,
+    /// Per input, whether an output of the network block (`main`) depends on it at once.
     feedthrough: Vec<bool>,
+    /// The outputs that follow an input at once (`tap`) are given by a second block, so
+    /// the others never wait for the inputs (no false algebraic loops); `main` are the rest.
+    /// Without a mix, `main` is every output.
+    main: Vec<usize>,
+    tap: Vec<usize>,
+    tap_feedthrough: Vec<bool>,
     guess: Mutex<Vec<f64>>,
     /// Where the modes are in the values (after the inputs, states and unknowns).
     mode_base: usize,
@@ -65,6 +72,23 @@ pub struct Network {
     rules: Vec<Dx>,
     /// Crossing functions: the relations of real values in the rules, as `a - b`.
     cross: Vec<Tape>,
+    /// Where the unknowns start in the values (after the inputs and states).
+    base: usize,
+    /// The exact Jacobian: per equation (in the unknowns' order) and per output, the partial
+    /// derivatives by the inputs, states and unknowns they read.
+    jac_eqs: Vec<Vec<(usize, Tape)>>,
+    jac_out: Vec<Vec<(usize, Tape)>>,
+    /// Names of the outputs: the components' signal outputs, then the probes.
+    pub output_names: Vec<String>,
+}
+
+/// The linearization of a network at a point: `dx = A x + B u`, `y = C x + D u`, by rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetLin {
+    pub a: Vec<Vec<f64>>,
+    pub b: Vec<Vec<f64>>,
+    pub c: Vec<Vec<f64>>,
+    pub d: Vec<Vec<f64>>,
 }
 
 /// A mode's rule, ready to evaluate.
@@ -168,8 +192,20 @@ impl Network {
     pub fn n_inputs(&self) -> usize {
         self.n_in
     }
+    /// The outputs of the network block (see [`Network::tap_outputs`]).
     pub fn n_outputs(&self) -> usize {
-        self.outputs.len()
+        self.main.len()
+    }
+    /// Which of all outputs the network block gives, and which its tap.
+    pub fn main_outputs(&self) -> &[usize] {
+        &self.main
+    }
+    pub fn tap_outputs(&self) -> &[usize] {
+        &self.tap
+    }
+    /// Whether some output of the tap depends on input `p` at the same instant.
+    pub fn tap_feedthrough(&self, p: usize) -> bool {
+        self.tap_feedthrough.get(p).copied().unwrap_or(false)
     }
     pub fn n_states(&self) -> usize {
         self.x0.len()
@@ -249,6 +285,74 @@ impl Network {
             changed = true;
         }
         Err(format!("the modes of the network of {} do not settle at an event ({})", self.members.join(", "), self.mode_names.iter().zip(m.iter()).map(|(n, v)| format!("{n} = {v}")).collect::<Vec<_>>().join(", ")))
+    }
+
+    /// The exact linearization at inputs `u`, states `x` and modes `m`: the partial
+    /// derivatives of the equations at the solved point, and the unknowns' derivatives from
+    /// them (implicit differentiation). None if the equations are singular there.
+    pub fn linearize(&self, u: &[f64], x: &[f64], m: &[i64]) -> Option<NetLin> {
+        let v = self.values(u, x, m);
+        let (nu, nx, nz) = (self.n_in, self.x0.len(), self.jac_eqs.len());
+        let base = self.base;
+        let (mut jz, mut jxu) = (vec![0.0; nz * nz], vec![vec![0.0; nz]; nx + nu]);
+        STACK.with(|st| {
+            let st = &mut *st.borrow_mut();
+            for (e, parts) in self.jac_eqs.iter().enumerate() {
+                for (s, t) in parts {
+                    let d = t.eval(&v, st);
+                    match *s {
+                        s if s < nu => jxu[nx + s][e] += d,
+                        s if s < base => jxu[s - nu][e] += d,
+                        s => jz[e * nz + (s - base)] += d,
+                    }
+                }
+            }
+        });
+        // dz/d(x, u) = -Jz⁻¹ J(x, u), by columns
+        let mut dz = Vec::with_capacity(nx + nu);
+        for col in jxu {
+            let mut r: Vec<f64> = col.iter().map(|x| -x).collect();
+            let mut m = jz.clone();
+            if !lu_solve(nz, &mut m, &mut r) {
+                return None;
+            }
+            dz.push(r);
+        }
+        // the derivative of slot s by column q
+        let by = |s: usize, q: usize| -> f64 {
+            if s < nu {
+                (q == nx + s) as u8 as f64
+            } else if s < base {
+                (q == s - nu) as u8 as f64
+            } else {
+                dz[q][s - base]
+            }
+        };
+        let rows = |f: &dyn Fn(usize) -> f64, n: usize| (0..n).map(f).collect::<Vec<f64>>();
+        let a = self.der_slots.iter().map(|&s| rows(&|q| by(s, q), nx)).collect();
+        let b = self.der_slots.iter().map(|&s| rows(&|q| by(s, nx + q), nu)).collect();
+        let mut c = Vec::new();
+        let mut d = Vec::new();
+        STACK.with(|st| {
+            let st = &mut *st.borrow_mut();
+            for parts in &self.jac_out {
+                let (mut cr, mut dr) = (vec![0.0; nx], vec![0.0; nu]);
+                for (s, t) in parts {
+                    let g = t.eval(&v, st);
+                    for (q, x) in cr.iter_mut().enumerate() {
+                        *x += g * by(*s, q);
+                    }
+                    for (q, x) in dr.iter_mut().enumerate() {
+                        *x += g * by(*s, nx + q);
+                    }
+                }
+                c.push(cr);
+                d.push(dr);
+            }
+        });
+        let all = |m: &Vec<Vec<f64>>| m.iter().flatten().all(|x| x.is_finite());
+        let lin = NetLin { a, b, c, d };
+        (all(&lin.a) && all(&lin.b) && all(&lin.c) && all(&lin.d)).then_some(lin)
     }
 
     /// The crossing functions at inputs `u`, states `x` and modes `m`.
@@ -350,12 +454,25 @@ impl Network {
         self.derivatives_at(u, x, &self.m0, dx)
     }
 
+    /// The outputs of the network block.
     pub fn outputs_at(&self, u: &[f64], x: &[f64], m: &[i64], y: &mut [f64]) {
+        self.some_outputs(&self.main, u, x, m, y)
+    }
+
+    /// The outputs of the tap.
+    pub fn tap_outputs_at(&self, u: &[f64], x: &[f64], m: &[i64], y: &mut [f64]) {
+        self.some_outputs(&self.tap, u, x, m, y)
+    }
+
+    fn some_outputs(&self, which: &[usize], u: &[f64], x: &[f64], m: &[i64], y: &mut [f64]) {
+        if which.is_empty() {
+            return;
+        }
         let v = self.values(u, x, m);
         STACK.with(|st| {
             let st = &mut *st.borrow_mut();
-            for (k, t) in self.outputs.iter().enumerate() {
-                y[k] = t.eval(&v, st);
+            for (k, &o) in which.iter().enumerate() {
+                y[k] = self.outputs[o].eval(&v, st);
             }
         });
     }
@@ -1021,8 +1138,40 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
         Err(_) => return Err(diagnose(&eqs[..pant.n_orig], &names, &live, &members, true)),
     };
 
-    // outputs, through the aliases
+    // the partial derivatives by the inputs, states and unknowns, for the exact Jacobian
+    let partials = |e: &Expr| -> Result<Vec<(usize, Tape)>, String> {
+        let mut out = Vec::new();
+        for s in e.symbols() {
+            if let Some(&k) = slot.get(s.as_sym().unwrap_or_default()) {
+                if k < mode_base {
+                    out.push((k, Tape::new(&diff(e, &s), &leaf)?));
+                }
+            }
+        }
+        Ok(out)
+    };
+    // the equations in the order of their unknowns
+    let mut jac_eqs: Vec<Vec<(usize, Tape)>> = vec![Vec::new(); eqs.len()];
+    {
+        let index: HashMap<&str, usize> = unknown_slots.iter().enumerate().map(|(k, (s, _))| (s.as_str(), k)).collect();
+        let incidence: Vec<Vec<usize>> = eqs.iter().map(|e| {
+            let mut v: Vec<usize> = e.r.symbols().iter().filter_map(|s| index.get(s.as_sym().unwrap_or_default()).copied()).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        }).collect();
+        // any order works (Jz is solved as a whole), but a matched order keeps the pivots large
+        let (eq_of, _) = matching(&incidence, unknown_slots.len());
+        for (u, e) in eq_of.iter().enumerate() {
+            let e = e.expect("the plan matched every unknown");
+            jac_eqs[u] = partials(&eqs[e].r).map_err(|m| format!("{}: {m}", eqs[e].origin))?;
+        }
+    }
+
+    // outputs, through the aliases; then the probes
     let mut outputs = Vec::new();
+    let mut jac_out = Vec::new();
+    let mut output_names = Vec::new();
     for name in &outputs_named {
         let v = names.var_index[name];
         let e = match alias_of.get(&v) {
@@ -1030,6 +1179,25 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
             None => Expr::sym(name),
         };
         outputs.push(Tape::new(&e, &leaf).map_err(|m| format!("the output {name}: {m}"))?);
+        jac_out.push(partials(&e)?);
+        output_names.push(name.clone());
+    }
+    for name in &opts.probes {
+        let e = match names.var_index.get(name) {
+            Some(&v) => match alias_of.get(&v) {
+                Some(&a) => alias[a].1.clone(),
+                None => Expr::sym(name),
+            },
+            None if names.mode_index.borrow().contains_key(name) => Expr::sym(name),
+            None => {
+                let (id, var) = name.split_once('.').unwrap_or((name, ""));
+                let known: Vec<String> = names.vars.iter().filter_map(|v| v.name.strip_prefix(&format!("{id}.")).map(str::to_string)).chain(names.modes.borrow().iter().filter_map(|m| m.name.strip_prefix(&format!("{id}.")).filter(|n| !n.starts_with('$')).map(str::to_string))).collect();
+                return Err(if known.is_empty() { format!("the probe {name}: there is no component {id} in this network") } else { format!("the probe {name}: {id} has no variable `{var}` (its variables: {})", known.join(", ")) });
+            }
+        };
+        outputs.push(Tape::new(&e, &leaf).map_err(|m| format!("the probe {name}: {m}"))?);
+        jac_out.push(partials(&e)?);
+        output_names.push(name.clone());
     }
 
     // the modes' rules and their crossing functions
@@ -1068,14 +1236,19 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
             deps[s] = d.clone();
         }
     }
-    let mut feedthrough = vec![false; n_in];
-    for t in &outputs {
-        for s in t.slots() {
-            for &p in &deps[s] {
-                feedthrough[p] = true;
+    let out_deps: Vec<BTreeSet<usize>> = outputs.iter().map(|t| t.slots().flat_map(|s| deps[s].iter().copied()).collect()).collect();
+    let (tap, main): (Vec<usize>, Vec<usize>) = (0..outputs.len()).partition(|&k| !out_deps[k].is_empty());
+    let (main, tap) = if main.is_empty() { (tap, vec![]) } else { (main, tap) };
+    let ft = |which: &[usize]| {
+        let mut f = vec![false; n_in];
+        for &k in which {
+            for &p in &out_deps[k] {
+                f[p] = true;
             }
         }
-    }
+        f
+    };
+    let (feedthrough, tap_feedthrough) = (ft(&main), ft(&tap));
 
     // initialization: the equations, the initial equations, and start values (or a steady
     // state) for as many of the variables as needed, solved for states and unknowns together
@@ -1174,6 +1347,10 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
     }
     let m_start: Vec<i64> = names.modes.borrow().iter().map(|m| m.start.round() as i64).collect();
     let mut net = Network {
+        base,
+        jac_eqs,
+        jac_out,
+        output_names,
         mode_base,
         mode_names: mode_list.iter().map(|m| m.0.clone()).collect(),
         m0: m_start.clone(),
@@ -1189,6 +1366,9 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
         der_slots,
         outputs,
         feedthrough,
+        main,
+        tap,
+        tap_feedthrough,
         guess: Mutex::new(guess),
     };
     let mut m = m_start;
@@ -1204,10 +1384,12 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
 }
 
 /// Options of a network.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Start in a steady state (all state derivatives zero) instead of at the start values.
     pub steady: bool,
+    /// Variables given as extra outputs after the components' own (`C1.v`, `R1.p.v`).
+    pub probes: Vec<String>,
 }
 
 /// Index reduction by Pantelides' algorithm: equations are differentiated until a matching

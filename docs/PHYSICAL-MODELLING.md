@@ -1,7 +1,7 @@
 # Phase 9: physical modelling — plan
 
-Status: M1 (the core), M2 (index reduction and initialization), M3 (the editor) and M4 (events)
-are built — see "M1 as built" to "M4 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
+Status: M1 (the core), M2 (index reduction and initialization), M3 (the editor), M4 (events)
+and M5 (analysis) are built — see "M1 as built" to "M5 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
 phase 9.
 
 Decided (2026-12-21): a Modelica-like component language; the first release covers the
@@ -146,7 +146,7 @@ does, with a message naming the variables when it fails.
   solver for models with physical parts becomes Rodas4, with a hint when an explicit solver
   takes very small steps.
 - Scopes can show any network variable (a current, a node voltage) by name, not only sensor
-  outputs.
+  outputs. As built (M5): a `probe` block names the variable and gives it as a signal.
 
 ### 3.6 Events
 
@@ -378,6 +378,50 @@ with a constant and a driven source, `initial equation` and `fixed = true`.
 - Not yet: `when` equations and `reinit` (an ideal bouncing ball with a coefficient of
   restitution; the stiff stop stands in for it), rotational friction and clutches, structural
   mode changes, events in generated C (M6).
+
+### M5 as built
+
+- **Exact linearization** (`Network::linearize`): at build time every residual is
+  differentiated symbolically by each input, state and unknown it reads, and every output by
+  the same; each partial derivative is a tape. At a point the network is solved, the partials
+  evaluated, and the unknowns' derivatives follow from implicit differentiation,
+  `dz/d(x, u) = −J_z⁻¹ J_(x,u)` (one LU of `J_z`, whose rows are the equations in their matched
+  order). That gives A, B, C, D exactly; the `block_lin` arm uses it, and falls back to central
+  differences (with a note) only where `J_z` is singular. Modes are taken from the operating
+  point. The linearized DC motor is `1000 / (s² + 100.1 s + 110)` to 1e-9.
+- **Probes** (`{"type": "probe", "signal": "La.i"}`): any variable of a component (`C1.v`,
+  `rotor.w`) or of its ports (`R1.p.v`, `rotor.flange_a.tau`) as a signal. The lowering makes
+  it an extra output of the network (through the aliases), with a message listing the
+  component's variables when the name is wrong. The catalog lists each component's variables
+  (`variables`) and the editor offers those of the diagram in a list.
+- **Taps**: an output that follows an input at once (a voltage across a driven source, a
+  probe of it) would make the whole network block wait for its inputs and turn every feedback
+  loop through a sensor into an algebraic loop. Such outputs now come from a second block,
+  `PhysicalTap`, which reads the network's states and modes and is ordered after the inputs;
+  the network block itself then has no feedthrough. Linearization covers the tap's outputs in
+  the network's own model (the tap adds nothing).
+- **Names**: linearization points and `trim` outputs may name a component's signal output or
+  a probe (`W`, `vp`); the lowering keeps a table from those names to the network's outputs.
+  `trim`/`findop` fix states by a network state's name (`J.w`), or all states of a component
+  by its id (`J`, so it works as a field name in the language's spec struct).
+- **Trim**: a free network state that nothing reads (the angle of a spinning shaft, whose
+  derivative is the speed) cannot stand still: `trim` leaves it out (it keeps its value and its
+  derivative is not required to be zero). Found by perturbing it: nothing else changes.
+  Limited to network states, so a model's own integrators keep their meaning.
+- **Real time**: a new fixed-step solver, ROS2 (Verwer et al., 1999): two stages, one
+  Jacobian and one LU per step, L-stable, order 2 for any Jacobian. Stiff physical models
+  (a 1 µH inductor at a 1 ms step, where RK4 blows up) run stably at a step fit for real time.
+  Real-time runs take it (`euler`, `rk4` or `ros2`); C code generation still needs `euler` or
+  `rk4`. Retuning a running physical model compares networks by members, states, outputs and
+  modes, so a changed resistance is taken over and a changed probe stops the update.
+- **Tests**: the motor from voltage to speed against its transfer function; the margins of a
+  speed loop around the motor against those of `Kp · 1000 / (s² + 100.1 s + 110)`; the exact
+  Jacobian against central differences; probes against sensors; every offered variable probed
+  inside a closed loop; a tap output's direct gain; `trim` by an output and by a state name;
+  ROS2 on the motor loop and a stiff RL circuit; a real-time run retuned while running.
+  `examples/dc_motor.nsim` now has a probe of the armature current and a loop point at the
+  controller output.
+- Not yet: probes inside subsystems; trimming modes; a Jacobian reused across ROS2 steps.
 
 ## 6. Risks
 

@@ -246,6 +246,8 @@ pub struct Compiled {
     pub mode_offset: Vec<usize>,
     pub modes_per_elem: Vec<usize>,
     pub n_modes: usize,
+    /// For each physical tap, the network block whose states and modes it reads.
+    pub tap_of: HashMap<usize, usize>,
     /// Sample time of each discrete block.
     pub sample_time: Vec<Option<f64>>,
     /// State-space realisation of `transfer_fn` / `state_space` / `discrete_tf` blocks.
@@ -781,8 +783,15 @@ impl Compiled {
             BlockKind::VariableDelay { .. } => p == 1,
             BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::DiscreteTf { .. } => ss[&i].has_feedthrough(),
             BlockKind::PhysicalNetwork(n) => n.feedthrough(p),
+            BlockKind::PhysicalTap { net, .. } => net.tap_feedthrough(p),
             _ => true,
         };
+        let tap_of: HashMap<usize, usize> = (0..nb)
+            .filter_map(|i| match &model.blocks[i].kind {
+                BlockKind::PhysicalTap { of, .. } => model.blocks.iter().position(|b| &b.id == of).map(|j| (i, j)),
+                _ => None,
+            })
+            .collect();
         let mut indeg = vec![0usize; nb];
         let mut succ: Vec<Vec<usize>> = vec![vec![]; nb];
         for d in 0..nb {
@@ -971,6 +980,7 @@ impl Compiled {
             mode_offset,
             modes_per_elem,
             n_modes,
+            tap_of,
             sample_time,
             ss,
             axes,
@@ -1389,11 +1399,23 @@ impl Compiled {
             BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
             BlockKind::SignalBuilder { .. } => unreachable!("signal builders become from_workspace blocks"),
             BlockKind::Physical { .. } => unreachable!("physical components become networks"),
+            BlockKind::Probe { .. } => unreachable!("probes become network outputs"),
             BlockKind::PhysicalNetwork(n) => {
                 let u: Vec<f64> = (0..nin).map(|p| y[self.in_idx(i, p, 0)]).collect();
                 let mut out = vec![0.0; n.n_outputs()];
                 let mo = self.mode_offset[i];
                 n.outputs_at(&u, &x[o..o + n.n_states()], &rs.modes[mo..mo + n.n_modes()], &mut out);
+                for (k, v) in out.into_iter().enumerate() {
+                    y[self.out_idx(i, k)] = v;
+                }
+                return;
+            }
+            BlockKind::PhysicalTap { net: n, .. } => {
+                let j = self.tap_of[&i];
+                let u: Vec<f64> = (0..nin).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                let mut out = vec![0.0; n.tap_outputs().len()];
+                let (o, mo) = (self.state_offset[j], self.mode_offset[j]);
+                n.tap_outputs_at(&u, &x[o..o + n.n_states()], &rs.modes[mo..mo + n.n_modes()], &mut out);
                 for (k, v) in out.into_iter().enumerate() {
                     y[self.out_idx(i, k)] = v;
                 }
@@ -2455,13 +2477,13 @@ fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], i
             Some(vec![1; b.kind.n_outputs()])
         }
         BlockKind::TransferFn { .. } => scalar_in("a transfer function")?,
-        BlockKind::PhysicalNetwork(n) => {
+        BlockKind::PhysicalNetwork(_) | BlockKind::PhysicalTap { .. } => {
             if let Some(k) = &known {
                 if let Some(p) = k.iter().position(|&w| w != 1) {
                     return Err(format!("{id}: the signal inputs of physical components are scalar, but input {} has width {}", p + 1, k[p]));
                 }
             }
-            Some(vec![1; n.n_outputs()])
+            Some(vec![1; b.kind.n_outputs()])
         }
         BlockKind::DiscreteTf { .. } => scalar_in("a discrete transfer function")?,
         BlockKind::StateSpace { .. } => {
@@ -2625,7 +2647,7 @@ pub(crate) type Final = (SimResult, Vec<f64>, RunState);
 
 fn run_full<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Result<Final, String> {
     match c.model.solver {
-        Solver::Euler | Solver::Rk4 => run_fixed(c, observer),
+        Solver::Euler | Solver::Rk4 | Solver::Ros2 => run_fixed(c, observer),
         Solver::Dopri45 | Solver::Rosenbrock | Solver::Rodas4 => run_adaptive(c, observer),
     }
 }
@@ -2712,6 +2734,14 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
                     x[i] += dt * k1[i];
                 }
             }
+            Solver::Ros2 if nx > 0 => {
+                c.derivatives(&x, &sim.y, &sim.rs, &mut k1);
+                let (jac, _) = ode::jacobian(&mut sim, t, &x, &k1, false);
+                sim.out.stats.jacobians += 1;
+                sim.out.stats.rhs_evals += nx + 2;
+                x = ode::ros2_step(&mut sim, t, &x, &k1, &jac, dt).ok_or_else(|| format!("ros2: the step at t = {t} is singular (I − γ h J); try a smaller dt"))?;
+            }
+            Solver::Ros2 => {}
             _ => {
                 c.derivatives(&x, &sim.y, &sim.rs, &mut k1);
                 for i in 0..nx {

@@ -57,6 +57,7 @@
       led: { style: "onoff", threshold: 0.5, colors: ["#3a3f4b", "#2fd15a"] },
       inport: { value: 0 },
       outport: {},
+      probe: { signal: "" },
       to_workspace: { name: "" },
       to_file: { file: "" },
       terminator: {},
@@ -158,7 +159,7 @@
     signal_builder: "Signal builder", random_number: "Random number", xy_scope: "XY scope", terminator: "Terminator",
     to_workspace: "To workspace", to_file: "To file", transfer_fn: "Transfer fn", state_space: "State space", pid: "PID", transport_delay: "Transport delay",
     unit_delay: "Unit delay", discrete_integrator: "Discrete integrator", zoh: "Zero-order hold", discrete_tf: "Discrete tf",
-    scope: "Scope", outport: "Outport", subsystem: "Subsystem", library_block: "Library block", display: "Display", led: "LED",
+    scope: "Scope", outport: "Outport", probe: "Probe", subsystem: "Subsystem", library_block: "Library block", display: "Display", led: "LED",
     multiport_switch: "Multiport switch",
     pulse: "Pulse", min_max: "MinMax", relational: "Relational", logic: "Logic", mux: "Mux", demux: "Demux",
     lookup1d: "1-D lookup", lookup2d: "2-D lookup", dead_zone: "Dead zone", quantizer: "Quantizer",
@@ -193,6 +194,7 @@
     transport_delay: "the input some time ago, dead time",
     variable_delay: "the input some time ago, the time set by a second input",
     scope: "plots its input",
+    probe: "a variable of a physical component as a signal: a current, a voltage, a speed",
     display: "shows the value of its input, number readout",
     led: "a lamp: on/off, or a colour per value, indicator",
     multiport_switch: "passes one of several signals, chosen by number, selector",
@@ -269,6 +271,7 @@
     from_workspace: path("M3 5h12v14H3zM3 9.5h12M3 14.5h12M8 5v14M15 12h6M18.5 9.5 21 12l-2.5 2.5"),
     from_file: path("M14 8.5V8l-4-4H4v16h10v-4.5M10 4v4h4M9 12h12M18 9l3 3-3 3"),
     scope: '<rect x="3" y="4" width="18" height="16" rx="2.5"/>' + path("M6 12.5c2-6.5 4-6.5 6 0s4 6 6 0"),
+    probe: '<circle cx="9" cy="12" r="6.5"/>' + path("M6 14.5l5-5M9.5 9.5H11v1.5M15.5 12H22M19 9l3 3-3 3"),
     inport: path("M11 5h9v14h-9M3 12h11M10.5 8.5 14 12l-3.5 3.5"),
     outport: path("M13 5H4v14h9M10 12h11M17.5 8.5 21 12l-3.5 3.5"),
     subsystem: '<rect x="2.5" y="4" width="19" height="16" rx="1.5"/><rect x="5.5" y="9" width="4.5" height="6"/><rect x="14" y="9" width="4.5" height="6"/>' + path("M10 12h4"),
@@ -491,7 +494,7 @@
   const nInputs = (b) => {
     if (isComp(b)) return comp(b)?.inputs.length ?? 0;
     switch (b.type) {
-      case "constant": case "step": case "sine": case "ramp": case "pulse": case "inport": return 0;
+      case "constant": case "step": case "sine": case "ramp": case "pulse": case "inport": case "probe": return 0;
       case "sum": return (String(b.signs || "").match(/[+-]/g) || []).length;
       case "product": case "relational": case "lookup2d": return 2;
       case "min_max": return b.inputs ?? 1;
@@ -595,6 +598,7 @@
       case "sine": return `${fmt(b.amplitude ?? 1)}·sin ${fmt(b.frequency ?? 1)}Hz`;
       case "ramp": return `slope ${fmt(b.slope ?? 1)}`;
       case "inport": case "outport": return "";
+      case "probe": return b.signal || "?";
       case "gain": return `× ${vfmt(b.k)}`;
       case "sum": return "Σ " + String(b.signs);
       case "product": return "×";
@@ -2187,6 +2191,14 @@
           field(box, k, vecText(val), (s) => { const m = orExpr(parseMat)(s); mutate(() => (b[k] = m)); }, { hint: PARAM_HINT[k] });
         } else if (Array.isArray(def) || Array.isArray(val)) {
           field(box, k, vecText(val), (s) => { const v = orExpr(parseVec)(s); mutate(() => (b[k] = v)); }, { hint: PARAM_HINT[k] });
+        } else if (b.type === "probe" && k === "signal") {
+          // every variable of the components on this level, `C1.v`, `R1.p.v`
+          const opts = [["", "— choose —"]];
+          for (const x of diagram().blocks) {
+            for (const v of (isComp(x) && comp(x)?.variables) || []) opts.push([`${x.id}.${v.name}`, `${x.id}.${v.name}${v.unit ? ` [${PH.showUnit(v.unit)}]` : ""}`]);
+          }
+          if (val && !opts.some((o) => o[0] === val)) opts.push([val, `${val} (not in this diagram)`]);
+          field(box, "Variable", val, (s) => mutate(() => (b.signal = s)), { options: opts, hint: "The probe gives this variable of a physical component as a signal, for a scope or a controller." });
         } else if (typeof def === "string" || (typeof val === "string" && typeof def !== "number")) {
           field(box, k, val, (s) => { if (k === "signs" && !/^[+\-| ]+$/.test(s)) throw new Error("use + and -"); mutate(() => (b[k] = s.trim())); }, { hint: PARAM_HINT[k] });
         } else {
@@ -2286,8 +2298,8 @@
     }
     field(box, "Model name", m.name, (v) => { if (!v.trim()) throw new Error("required"); mutate(() => (m.name = v.trim())); });
     field(box, "Solver", m.solver || "rk4", (v) => mutate(() => (m.solver = v)), {
-      options: [["rk4", "RK4 (fixed step)"], ["euler", "Euler (fixed step)"], ["dopri45", "Dormand–Prince 4(5) (adaptive)"], ["rosenbrock", "Rosenbrock 2(3) (stiff, loose tol.)"], ["rodas4", "Rodas4 (stiff, tight tol.)"]],
-      hint: "Code generation needs a fixed-step solver.",
+      options: [["rk4", "RK4 (fixed step)"], ["euler", "Euler (fixed step)"], ["dopri45", "Dormand–Prince 4(5) (adaptive)"], ["rosenbrock", "Rosenbrock 2(3) (stiff, loose tol.)"], ["rodas4", "Rodas4 (stiff, tight tol.)"], ["ros2", "ROS2 (fixed step, stiff)"]],
+      hint: "Code generation needs RK4 or Euler. Real time needs a fixed step; ROS2 keeps stiff physical models stable at a large step.",
     });
     if (!st.stack.length && m.blocks.some(isComp)) {
       field(box, "Physical start", m.steady_start ? "steady" : "start", (v) => mutate(() => setOrDelete(m, "steady_start", v === "steady" || undefined)), {

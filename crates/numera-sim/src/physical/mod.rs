@@ -64,6 +64,10 @@ pub fn catalog() -> serde_json::Value {
                 "ports": c.ports.iter().map(|p| json!({ "name": p.name, "domain": connector_domain(&p.connector) })).collect::<Vec<_>>(),
                 "inputs": c.inputs().into_iter().map(sig).collect::<Vec<_>>(),
                 "outputs": c.outputs().into_iter().map(sig).collect::<Vec<_>>(),
+                // what a probe can read: the component's own variables and those of its ports
+                "variables": c.vars.iter().filter(|v| v.prefix != lang::Prefix::Input).map(sig)
+                    .chain(c.ports.iter().flat_map(|p| p.vars.iter().map(move |v| json!({ "name": format!("{}.{}", p.name, v.name), "unit": v.unit }))))
+                    .collect::<Vec<_>>(),
                 "params": c.params.iter().map(|p| json!({
                     "name": p.name,
                     "default": p.default.as_ref().map(|d| number(d).map_or_else(|| json!(d.to_string()), |x| json!(x))),
@@ -120,13 +124,24 @@ fn split_port(s: &str) -> (&str, usize) {
 /// Replace every set of linked components by one network block (see the module docs).
 pub fn lower(model: &Model) -> Result<Model, String> {
     let phys: Vec<usize> = (0..model.blocks.len()).filter(|&i| matches!(model.blocks[i].kind, BlockKind::Physical { .. })).collect();
+    // probes: (probe id, signal), by the component they read
+    let probes: Vec<(&str, &str)> = model.blocks.iter().filter_map(|b| if let BlockKind::Probe { signal } = &b.kind { Some((b.id.as_str(), signal.as_str())) } else { None }).collect();
     if phys.is_empty() {
+        if let Some((id, signal)) = probes.first() {
+            return Err(format!("{id}: the probe {signal} needs a physical component {}", signal.split_once('.').map_or(*signal, |(c, _)| c)));
+        }
         if let Some((a, _)) = model.links.first() {
             return Err(format!("the link from {a} joins blocks that are not physical components"));
         }
         return Ok(model.clone());
     }
     let index: HashMap<&str, usize> = phys.iter().enumerate().map(|(k, &i)| (model.blocks[i].id.as_str(), k)).collect();
+    for (id, signal) in &probes {
+        let comp = signal.split_once('.').map(|(c, _)| c).ok_or_else(|| format!("{id}: a probe reads `component.variable` (`L1.i`), not `{signal}`"))?;
+        if !index.contains_key(comp) {
+            return Err(format!("{id}: the probe {signal}: there is no physical component {comp}"));
+        }
+    }
     for &i in &phys {
         if model.blocks[i].id.contains(PATH_SEP) {
             let shown = model.blocks[i].id.replace(PATH_SEP, "/");
@@ -172,6 +187,8 @@ pub fn lower(model: &Model) -> Result<Model, String> {
     let mut out_map: HashMap<(String, usize), (String, usize)> = HashMap::new();
     let taken: std::collections::HashSet<&str> = model.blocks.iter().map(|b| b.id.as_str()).collect();
     let mut n_net = 0;
+    // tap blocks and their networks
+    let mut taps: Vec<(Block, String)> = Vec::new();
     for members in groups.values() {
         let mut net_id;
         loop {
@@ -193,7 +210,27 @@ pub fn lower(model: &Model) -> Result<Model, String> {
         let insts: Vec<network::Instance> = comps.iter().map(|(b, c, p)| network::Instance { id: &b.id, comp: c, params: p }).collect();
         let ids: Vec<&str> = insts.iter().map(|i| i.id).collect();
         let links: Vec<(String, String)> = model.links.iter().filter(|(a, _)| ids.contains(&a.split_once('.').map_or(a.as_str(), |(id, _)| id))).cloned().collect();
-        let net = network::build(&insts, &links, network::Options { steady: model.steady_start })?;
+        let mine: Vec<(&str, &str)> = probes.iter().filter(|(_, s)| ids.contains(&s.split_once('.').map_or(*s, |(c, _)| c))).copied().collect();
+        let net = network::build(&insts, &links, network::Options { steady: model.steady_start, probes: mine.iter().map(|(_, s)| s.to_string()).collect() })?;
+        // outputs that follow an input at once come from a tap block (see Network::tap_outputs)
+        let tap_id = if net.tap_outputs().is_empty() {
+            None
+        } else {
+            let mut k = 0;
+            loop {
+                k += 1;
+                let id = format!("{net_id}_tap{}", if k == 1 { String::new() } else { k.to_string() });
+                if !taken.contains(id.as_str()) {
+                    break Some(id);
+                }
+            }
+        };
+        let place = |o: usize| -> (String, usize) {
+            match net.main_outputs().iter().position(|&m| m == o) {
+                Some(q) => (net_id.clone(), q),
+                None => (tap_id.clone().unwrap(), net.tap_outputs().iter().position(|&m| m == o).unwrap()),
+            }
+        };
         let (mut ni, mut no) = (0, 0);
         for (b, c, _) in &comps {
             for p in 0..c.inputs().len() {
@@ -201,21 +238,36 @@ pub fn lower(model: &Model) -> Result<Model, String> {
                 ni += 1;
             }
             for p in 0..c.outputs().len() {
-                out_map.insert((b.id.clone(), p), (net_id.clone(), no));
+                out_map.insert((b.id.clone(), p), place(no));
                 no += 1;
             }
         }
+        for (id, _) in &mine {
+            out_map.insert((id.to_string(), 0), place(no));
+            no += 1;
+        }
         let first = &model.blocks[phys[members[0]]];
-        let mut nb = Block::new(&net_id, BlockKind::PhysicalNetwork(Arc::new(net)));
+        let net = Arc::new(net);
+        let mut nb = Block::new(&net_id, BlockKind::PhysicalNetwork(net.clone()));
         nb.pos = first.pos;
         replaced.insert(phys[members[0]], nb);
+        if let Some(t) = &tap_id {
+            let mut tb = Block::new(t, BlockKind::PhysicalTap { net, of: net_id.clone() });
+            tb.pos = first.pos;
+            taps.push((tb, net_id.clone()));
+        }
     }
     for (i, b) in model.blocks.iter().enumerate() {
         if let Some(nb) = replaced.remove(&i) {
             blocks.push(nb);
-        } else if !matches!(b.kind, BlockKind::Physical { .. }) {
+        } else if !matches!(b.kind, BlockKind::Physical { .. } | BlockKind::Probe { .. }) {
             blocks.push(b.clone());
         }
+    }
+    // a tap reads the network's inputs too
+    let mut tap_conns = Vec::new();
+    for (tb, _) in &taps {
+        blocks.push(tb.clone());
     }
     let mut connections = Vec::with_capacity(model.connections.len());
     for (src, dst) in &model.connections {
@@ -231,7 +283,30 @@ pub fn lower(model: &Model) -> Result<Model, String> {
             None if index.contains_key(did) => return Err(format!("{did} has no signal input {}", dp + 1)),
             None => dst.clone(),
         };
+        if let Some((n, p)) = in_map.get(&(did.to_string(), dp)) {
+            for (tb, of) in &taps {
+                if of == n {
+                    tap_conns.push((src.clone(), format!("{}:{}", tb.id, p + 1)));
+                }
+            }
+        }
         connections.push((src, dst));
     }
-    Ok(Model { blocks, connections, links: vec![], ..model.clone() })
+    connections.extend(tap_conns);
+    // linearization points on component outputs and probes name the network's outputs
+    let mut linearization = model.linearization.clone();
+    for lp in &mut linearization {
+        let (id, p) = split_port(&lp.signal);
+        if let Some((n, q)) = out_map.get(&(id.to_string(), p)) {
+            lp.signal = format!("{n}:{}", q + 1);
+        }
+    }
+    let mut signal_alias = model.signal_alias.clone();
+    for ((id, p), (n, q)) in &out_map {
+        signal_alias.insert(format!("{id}:{}", p + 1), format!("{n}:{}", q + 1));
+        if *p == 0 {
+            signal_alias.insert(id.clone(), format!("{n}:{}", q + 1));
+        }
+    }
+    Ok(Model { blocks, connections, linearization, signal_alias, links: vec![], ..model.clone() })
 }

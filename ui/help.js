@@ -943,7 +943,8 @@ written beside the symbol: <code>10 µF</code>, <code>c = 2000 N/m</code>.</p>
 <p><b>Rules.</b> Every circuit needs a Ground. Flows are positive into a component (Modelica's sign conventions); mechanical flanges
 carry positions and angles. A Capacitor starts at <code>v0</code>, an Inductor at <code>i0</code>, a Mass at <code>s0</code> and
 <code>v0</code>. In the model's properties, <b>Physical start</b> = steady state starts the components at rest instead (all
-derivatives zero). Physical models are often stiff: Rodas4 suits them. A network that cannot be solved (a voltage source shorted
+derivatives zero). Physical models are often stiff: Rodas4 suits them, and ROS2 is a fixed-step solver that stays stable
+on stiff models, for <b>Real time</b>. A network that cannot be solved (a voltage source shorted
 by another, a capacitor straight across a driven source) is reported with the components involved.</p>
 <p><b>Switching.</b> A diode, a switch, a hard stop and friction change from one mode to another while the simulation runs: a
 diode blocks or conducts, a mass touches the stop or leaves it, a block sticks or slides. Numera finds the moment of each change
@@ -953,8 +954,15 @@ plots. Use Rodas4 or Dormand–Prince; with a fixed-step solver the modes change
 <p>The diode and the switch are ideal: a small resistance <code>Ron</code> when they conduct and a small conductance <code>Goff</code>
 when they block (both 1e-5 by default). The hard stop is a stiff spring <code>c</code> with a damper <code>d</code> while the flange is
 past it: the stiffer it is, the smaller the steps while it touches.</p>
+<p><b>Probes.</b> A <b>Probe</b> block (under Scopes &amp; ports) gives any variable of a component as a signal: the current
+<code>La.i</code> through an inductor, a capacitor's voltage <code>C1.v</code>, a node voltage <code>R1.p.v</code> or a speed
+<code>rotor.w</code>. Choose it from the list in its properties; wire it to a scope or a controller like a sensor's output.</p>
+<p><b>Analysis.</b> <b>Linearize</b> works through physical components with their exact Jacobian: mark a loop point at the
+controller output to get the loop transfer for <code>margin</code>, or an input and an output for the plant. <code>findop</code> holds
+a state by its component: <code>spec.states.rotor = [NaN 50]</code> (the angle is free, the speed 50 rad/s); a shaft angle that
+nothing depends on is left free automatically.</p>
 <p><b>Examples.</b> <code>examples/rc_filter.nsim</code> (RC low-pass filter), <code>examples/dc_motor.nsim</code> (speed control of a
-motor built from R, L, EMF, inertia and friction), <code>examples/quarter_car.nsim</code> (a quarter car over a bump),
+motor built from R, L, EMF, inertia and friction, with a probe of its current), <code>examples/quarter_car.nsim</code> (a quarter car over a bump),
 <code>examples/buck_converter.nsim</code> (a switching converter), <code>examples/hard_stop.nsim</code> (a mass bouncing on a stop)
 and <code>examples/stick_slip.nsim</code> (dry friction).</p>
 <p><b>In the file</b> a component is <code>{"id": "C1", "type": "Capacitor", "C": 1e-5}</code> and the links are a list of port pairs:</p>

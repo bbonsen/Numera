@@ -4,7 +4,8 @@
   "t_end": 3,
   "solver": "rodas4",
   "notes": [
-    { "text": "Speed control of a DC motor built from physical components: armature R and L, EMF, rotor inertia and friction", "pos": [20, -40], "size": "large" }
+    { "text": "Speed control of a DC motor built from physical components: armature R and L, EMF, rotor inertia and friction", "pos": [20, -40], "size": "large" },
+    { "text": "The probe reads the armature current La.i. Linearize gives the loop at the controller output, for margin.", "pos": [20, 300] }
   ],
   "blocks": [
     { "id": "setpoint", "type": "step", "time": 0.1, "before": 0, "after": 100, "pos": [20, 60] },
@@ -21,7 +22,9 @@
     { "id": "friction", "type": "RotationalDamper", "d": 0.001, "pos": [1140, 75] },
     { "id": "housing", "type": "RotationalFixed", "rotation": 180, "pos": [1260, 65] },
     { "id": "tacho", "type": "AngularSpeedSensor", "rotation": 90, "pos": [1105, 170] },
-    { "id": "speed", "type": "scope", "pos": [1180, 250] }
+    { "id": "speed", "type": "scope", "pos": [1180, 250] },
+    { "id": "i_a", "type": "probe", "signal": "La.i", "pos": [820, 250] },
+    { "id": "current", "type": "scope", "pos": [960, 250] }
   ],
   "connections": [
     ["setpoint", "error:1"],
@@ -29,8 +32,10 @@
     ["error", "controller"],
     ["controller", "limit"],
     ["limit", "V1"],
-    ["tacho", "speed"]
+    ["tacho", "speed"],
+    ["i_a", "current"]
   ],
+  "linearization": [{ "signal": "limit", "type": "loop" }],
   "links": [
     ["V1.n", "GND1.p"],
     ["V1.p", "Ra.p"],

@@ -218,6 +218,7 @@ impl LogicOp {
 /// Integration method.
 ///
 /// * `euler`, `rk4` — fixed step `dt`; these are the methods the C code generator supports.
+/// * `ros2` — fixed step `dt`, linearly implicit and L-stable, for stiff models in real time.
 /// * `dopri45` (alias `ode45`) — adaptive Dormand–Prince 4(5) with error control.
 /// * `rosenbrock` (alias `ode23s`) — adaptive, linearly implicit Rosenbrock 2(3) method
 ///   (Shampine–Reichelt) for stiff systems at loose tolerances.
@@ -237,10 +238,17 @@ pub enum Solver {
     Rosenbrock,
     #[serde(alias = "rodas")]
     Rodas4,
+    /// ROS2 (Verwer et al.): a fixed-step, L-stable, 2nd-order Rosenbrock method, for stiff
+    /// models (physical networks with switches, small inductances) in real time.
+    Ros2,
 }
 
 impl Solver {
     pub fn is_fixed_step(self) -> bool {
+        matches!(self, Solver::Euler | Solver::Rk4 | Solver::Ros2)
+    }
+    /// Solvers the generated C code has.
+    pub fn has_c(self) -> bool {
         matches!(self, Solver::Euler | Solver::Rk4)
     }
 }
@@ -289,6 +297,10 @@ pub struct Model {
     /// of at their start values.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steady_start: bool,
+    /// Signals of physical components and probes (`W`, `iL:1`) by the network output that
+    /// carries them after lowering (made before simulation, never in a file).
+    #[serde(skip)]
+    pub signal_alias: BTreeMap<String, String>,
 }
 
 /// Reads connections written as `[source, target]` or `[source, target, {editor data}]`.
@@ -1285,9 +1297,15 @@ pub enum BlockKind {
         #[serde(default)]
         params: BTreeMap<String, f64>,
     },
+    /// A variable of a physical component as a signal: `"signal": "L1.i"` (a current, a
+    /// voltage, a position, a node voltage `R1.p.v`). Made an output of the network.
+    Probe { signal: String },
     /// A set of linked physical components, compiled (made before simulation, never in a file).
     #[serde(skip)]
     PhysicalNetwork(std::sync::Arc<crate::physical::Network>),
+    /// The outputs of network `of` that follow its inputs at once (made before simulation).
+    #[serde(skip)]
+    PhysicalTap { net: std::sync::Arc<crate::physical::Network>, of: String },
 }
 
 impl BlockKind {
@@ -1338,7 +1356,9 @@ impl BlockKind {
             BlockKind::DiscreteTf { .. } => "discrete_tf",
             BlockKind::Subsystem { .. } => "subsystem",
             BlockKind::Physical { .. } => "physical",
+            BlockKind::Probe { .. } => "probe",
             BlockKind::PhysicalNetwork(_) => "physical_network",
+            BlockKind::PhysicalTap { .. } => "physical_tap",
             BlockKind::Condition { .. } => "condition",
             BlockKind::If { .. } => "if",
             BlockKind::SwitchCase { .. } => "switch_case",
@@ -1391,7 +1411,8 @@ impl BlockKind {
             BlockKind::I2cWrite { signals, .. } | BlockKind::SpiWrite { signals, .. } => signals.len(),
             BlockKind::Script { inputs, .. } => inputs.len(),
             BlockKind::Physical { component, .. } => crate::physical::io_counts(component).0,
-            BlockKind::PhysicalNetwork(n) => n.n_inputs(),
+            BlockKind::Probe { .. } => 0,
+            BlockKind::PhysicalNetwork(n) | BlockKind::PhysicalTap { net: n, .. } => n.n_inputs(),
             BlockKind::Chart { inputs, events, .. } => inputs.len() + events.iter().filter(|e| e.scope == EventScope::Input).count(),
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
             BlockKind::Logic { op: LogicOp::Not, .. } => 1,
@@ -1427,7 +1448,9 @@ impl BlockKind {
             }
             BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).count(),
             BlockKind::Physical { component, .. } => crate::physical::io_counts(component).1,
+            BlockKind::Probe { .. } => 1,
             BlockKind::PhysicalNetwork(n) => n.n_outputs(),
+            BlockKind::PhysicalTap { net, .. } => net.tap_outputs().len(),
             BlockKind::If { conditions, has_else, .. } => conditions.len() + *has_else as usize,
             BlockKind::SwitchCase { cases, default } => cases.len() + *default as usize,
             BlockKind::BusSelector { select } => select.len(),

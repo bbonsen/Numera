@@ -212,19 +212,16 @@ pub fn trim(c: &Compiled, spec: &TrimSpec) -> Result<OpPoint, String> {
     let mut vars: Vec<Var> = Vec::new();
     let mut fixed_x = vec![false; c.n_states];
     for (id, vals) in &spec.states {
-        let i = c.model.blocks.iter().position(|b| &b.id == id).ok_or_else(|| format!("trim: no block `{id}`"))?;
-        let n = state_count(c, i);
-        if n == 0 {
-            return Err(format!("trim: `{id}` has no continuous states"));
-        }
+        let at = state_indices(c, id)?;
+        let n = at.len();
         if vals.len() != n && vals.len() != 1 {
             return Err(format!("trim: `{id}` has {n} states, {} values given", vals.len()));
         }
-        for k in 0..n {
+        for (k, &j) in at.iter().enumerate() {
             let v = if vals.len() == 1 { vals[0] } else { vals[k] };
             if !v.is_nan() {
-                op.x[c.state_offset[i] + k] = v;
-                fixed_x[c.state_offset[i] + k] = true;
+                op.x[j] = v;
+                fixed_x[j] = true;
             }
         }
     }
@@ -298,6 +295,35 @@ pub fn trim(c: &Compiled, spec: &TrimSpec) -> Result<OpPoint, String> {
         r.extend(targets.iter().map(|&(at, v)| y[at] - v));
         Ok(r)
     };
+    // A free network state that nothing reads (the angle of a spinning shaft) cannot stand
+    // still: it keeps its value and its derivative is not required to be zero.
+    let r0 = residual(&op)?;
+    let mut drop_rows = vec![false; r0.len()];
+    let mut in_network = vec![false; c.n_states];
+    for (i, b) in c.model.blocks.iter().enumerate() {
+        if let BlockKind::PhysicalNetwork(net) = &b.kind {
+            in_network[c.state_offset[i]..c.state_offset[i] + net.n_states()].fill(true);
+        }
+    }
+    vars.retain(|v| {
+        let Var::X(j) = *v else { return true };
+        if !in_network[j] {
+            return true;
+        }
+        let mut p = op.clone();
+        p.x[j] += 1.0 + p.x[j].abs();
+        let Ok(rp) = residual(&p) else { return true };
+        if rp.len() == r0.len() && rp.iter().zip(&r0).all(|(a, b)| a == b || (a.is_nan() && b.is_nan())) {
+            drop_rows[j] = true;
+            false
+        } else {
+            true
+        }
+    });
+    let residual = |op: &OpPoint| -> Result<Vec<f64>, String> {
+        let r = residual(op)?;
+        Ok(r.into_iter().zip(&drop_rows).filter(|(_, &d)| !d).map(|(v, _)| v).collect())
+    };
     let norm = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>().sqrt();
     let mut r = residual(&op)?;
     let mut lambda = 1e-3;
@@ -356,6 +382,35 @@ pub fn trim(c: &Compiled, spec: &TrimSpec) -> Result<OpPoint, String> {
     Ok(op)
 }
 
+/// The continuous states of a block (by id), of a physical component (`J`: its states in
+/// a network, in order) or one state of a network by name (`J.w`).
+pub fn state_indices(c: &Compiled, id: &str) -> Result<Vec<usize>, String> {
+    if let Some(i) = c.model.blocks.iter().position(|b| b.id == id) {
+        let n = state_count(c, i);
+        if n == 0 {
+            return Err(format!("trim: `{id}` has no continuous states"));
+        }
+        return Ok((0..n).map(|k| c.state_offset[i] + k).collect());
+    }
+    let mut at = Vec::new();
+    let mut members = false;
+    for (i, b) in c.model.blocks.iter().enumerate() {
+        if let BlockKind::PhysicalNetwork(net) = &b.kind {
+            members |= net.members.iter().any(|m| m == id);
+            for (k, name) in net.state_names.iter().enumerate() {
+                if name == id || name.strip_prefix(id).is_some_and(|r| r.starts_with('.')) {
+                    at.push(c.state_offset[i] + k);
+                }
+            }
+        }
+    }
+    match (at.is_empty(), members) {
+        (false, _) => Ok(at),
+        (true, true) => Err(format!("trim: the component `{id}` has no states of its own (they may belong to a component it is joined to)")),
+        (true, false) => Err(format!("trim: no block, component or state `{id}`")),
+    }
+}
+
 fn state_count(c: &Compiled, i: usize) -> usize {
     let next = (i + 1..c.model.blocks.len()).map(|j| c.state_offset[j]).next().unwrap_or(c.n_states);
     next - c.state_offset[i]
@@ -363,6 +418,7 @@ fn state_count(c: &Compiled, i: usize) -> usize {
 
 /// Position in `y` and width of a signal named "id" or "id:port".
 pub fn signal_range(c: &Compiled, sig: &str) -> Result<(usize, usize), String> {
+    let sig = c.model.signal_alias.get(sig).map_or(sig, |s| s.as_str());
     let (id, port) = match sig.rsplit_once(':') {
         Some((id, p)) => (id, p.parse::<usize>().map_err(|_| format!("bad port in signal `{sig}`"))?),
         None => (sig, 1),
@@ -794,21 +850,42 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
             finite_diff(c, i, op, rs, y, n)?
         }
         BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
+        BlockKind::PhysicalTap { .. } => return Ok(None), // its outputs are in its network's model
         BlockKind::PhysicalNetwork(net) => {
-            // central differences of the network's own equations
-            let (ns, no) = (net.n_states(), net.n_outputs());
+            let ns = net.n_states();
             let o = c.state_offset[i];
             let x0: Vec<f64> = op.x[o..o + ns].to_vec();
             let u0: Vec<f64> = (0..nin).map(|p| u(p, 0)).collect();
             let mo = c.mode_offset[i];
             let modes = &rs.modes[mo..mo + net.n_modes()];
+            // the outputs of the network block, then those of its tap: (output, place in y)
+            let tap = c.tap_of.iter().find(|(_, &j)| j == i).map(|(&t, _)| t);
+            let mut rows: Vec<(usize, usize)> = net.main_outputs().iter().enumerate().map(|(q, &k)| (k, out(q))).collect();
+            if let Some(t) = tap {
+                rows.extend(net.tap_outputs().iter().enumerate().map(|(q, &k)| (k, c.out_idx(t, q))));
+            }
+            let no = rows.len();
+            let mut bl = Builder::new(rows.iter().map(|r| r.1).collect(), ns);
+            if let Some(l) = net.linearize(&u0, &x0, modes) {
+                for r in 0..ns {
+                    bl.a.extend((0..ns).map(|q| (r, q, l.a[r][q])));
+                    bl.b.extend((0..nin).map(|q| (r, inp(q, 0), l.b[r][q])));
+                }
+                for (r, &(k, _)) in rows.iter().enumerate() {
+                    bl.c.extend((0..ns).map(|q| (r, q, l.c[k][q])));
+                    bl.d.extend((0..nin).map(|q| (r, inp(q, 0), l.d[k][q])));
+                }
+                return Ok(Some(bl.finish(0.0, net.state_names.clone())));
+            }
+            // central differences of the network's own equations
             let f = |uu: &[f64], xx: &[f64]| {
-                let (mut dx, mut yy) = (vec![0.0; ns], vec![0.0; no]);
+                let (mut dx, mut ym, mut yt) = (vec![0.0; ns], vec![0.0; net.n_outputs()], vec![0.0; net.tap_outputs().len()]);
                 net.derivatives_at(uu, xx, modes, &mut dx);
-                net.outputs_at(uu, xx, modes, &mut yy);
-                (dx, yy)
+                net.outputs_at(uu, xx, modes, &mut ym);
+                net.tap_outputs_at(uu, xx, modes, &mut yt);
+                ym.extend(yt);
+                (dx, ym)
             };
-            let mut bl = Builder::new((0..no).map(out).collect(), ns);
             for q in 0..ns + nin {
                 let (mut up, mut um, mut xp, mut xm) = (u0.clone(), u0.clone(), x0.clone(), x0.clone());
                 let z = if q < ns { x0[q] } else { u0[q - ns] };
@@ -830,7 +907,7 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
                     if q < ns { bl.c.push((r, q, v)) } else { bl.d.push((r, inp(q - ns, 0), v)) }
                 }
             }
-            notes.push(format!("{id}: physical network ({}) linearized by finite differences", net.members.join(", ")));
+            notes.push(format!("{id}: physical network ({}) linearized by finite differences (its equations are singular at this point)", net.members.join(", ")));
             bl.finish(0.0, net.state_names.clone())
         }
         _ => {

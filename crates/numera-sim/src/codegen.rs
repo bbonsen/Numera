@@ -315,9 +315,9 @@ fn fingerprint(parts: &[&str]) -> u32 {
 /// [`generate_c`], and a number that identifies the code apart from the values of its tunable
 /// parameters.
 pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), String> {
-    if !model.solver.is_fixed_step() {
+    if !model.solver.has_c() {
         return Err(format!(
-            "code generation needs a fixed-step solver (euler or rk4), not {:?} — set \"solver\": \"rk4\" and choose dt as the firmware sample time",
+            "code generation needs a fixed-step solver it has in C (euler or rk4), not {:?} — set \"solver\": \"rk4\" and choose dt as the firmware sample time",
             model.solver
         )
         .to_lowercase());

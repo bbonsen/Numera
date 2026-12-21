@@ -451,6 +451,16 @@ fn example_dc_motor_reaches_its_setpoint() {
     let r = example("dc_motor");
     let last = *r.signals["speed"].last().unwrap();
     assert!((last - 100.0).abs() < 1.0, "{last}");
+    // the probe: the current settles near where the torque balances friction, d w / k
+    let i = *r.signals["current"].last().unwrap();
+    assert!((i - 0.001 * last / 0.1).abs() < 0.1, "{i}");
+    // the loop at the controller output: PI · motor, stable with a phase margin
+    use numera_sim::linearize::{initial_op, linearize, LinOptions};
+    let m = load_model(&format!("{}/../../examples/dc_motor.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let c = Compiled::new(&m).unwrap();
+    let l = linearize(&c, &c.model.linearization, &initial_op(&c), &LinOptions::default()).unwrap();
+    let mg = numera_core::control::analysis::margins(&l.sys).unwrap();
+    assert!(mg.pm > 30.0 && mg.pm < 180.0 && mg.wcp > 0.0, "pm {} at {}", mg.pm, mg.wcp);
 }
 
 /// examples/quarter_car.nsim: the body follows the 5 cm bump with some overshoot and comes back.
@@ -646,4 +656,250 @@ fn example_hard_stop_bounces() {
 fn example_stick_slip_sticks_and_slides() {
     let r = example("stick_slip");
     assert!(at(&r, "speed", 0.5).abs() < 1e-9 && at(&r, "speed", 1.1) > 0.05);
+}
+
+// ---- M5: analysis ----
+
+const MOTOR_LOOP: &str = r#"{"name":"motor","dt":0.001,"t_end":1,"solver":"rodas4",
+  "blocks":[{"id":"ref","type":"constant","value":100},{"id":"e","type":"sum","signs":"+-"},{"id":"Kp","type":"gain","k":10},
+    {"id":"V","type":"SignalVoltage"},{"id":"R","type":"Resistor","R":1},{"id":"L","type":"Inductor","L":0.01},
+    {"id":"M","type":"EMF","k":0.1},{"id":"G","type":"Ground"},{"id":"J","type":"Inertia","J":0.01},
+    {"id":"D","type":"RotationalDamper","d":0.001},{"id":"F","type":"RotationalFixed"},{"id":"W","type":"AngularSpeedSensor"},
+    {"id":"w","type":"scope"}],
+  "connections":[["ref","e:1"],["W","e:2"],["e","Kp"],["Kp","V"],["W","w"]],
+  "links":[["V.p","R.p"],["R.n","L.p"],["L.n","M.p"],["M.n","G.p"],["V.n","G.p"],
+    ["M.flange","J.flange_a"],["J.flange_b","D.flange_a"],["D.flange_b","F.flange"],["W.flange","J.flange_b"]],
+  "linearization":LIN}"#;
+
+/// The motor from voltage to speed: k / ((L s + R)(J s + d) + k²) = 1000 / (s² + 100.1 s + 110),
+/// exactly (the network's own Jacobian, no finite differences).
+#[test]
+fn linearized_motor_matches_its_transfer_function() {
+    use numera_sim::linearize::{initial_op, linearize, LinOptions};
+    let m = parse_model(&MOTOR_LOOP.replace("LIN", r#"[{"signal":"Kp","type":"open_input"},{"signal":"W","type":"output"}]"#)).unwrap();
+    let c = Compiled::new(&m).unwrap();
+    let r = linearize(&c, &c.model.linearization, &initial_op(&c), &LinOptions::default()).unwrap();
+    assert!(r.notes.iter().all(|n| !n.contains("finite differences")), "{:?}", r.notes);
+    assert_eq!(r.states.len(), 2, "{:?}", r.states);
+    let (num, den) = r.sys.to_kind(numera_core::control::Kind::Tf).unwrap().tf_data().unwrap();
+    let (a1, a0, k) = (den[1] / den[0], den[2] / den[0], num.last().unwrap() / den[0]);
+    assert!((a1 - 100.1).abs() < 1e-9 && (a0 - 110.0).abs() < 1e-9 && (k - 1000.0).abs() < 1e-8, "{num:?} / {den:?}");
+}
+
+/// The loop transfer at the controller output of a speed loop around the motor, and its
+/// margins against those of Kp · 1000 / (s² + 100.1 s + 110).
+#[test]
+fn margins_of_a_loop_around_a_physical_plant() {
+    use numera_core::control::{analysis::margins, Lti};
+    use numera_sim::linearize::{initial_op, linearize, LinOptions};
+    let m = parse_model(&MOTOR_LOOP.replace("LIN", r#"[{"signal":"Kp","type":"loop"}]"#)).unwrap();
+    let c = Compiled::new(&m).unwrap();
+    let r = linearize(&c, &c.model.linearization, &initial_op(&c), &LinOptions::default()).unwrap();
+    let got = margins(&r.sys).unwrap();
+    let want = margins(&Lti::tf(&[10.0 * 1000.0], &[1.0, 100.1, 110.0], 0.0).unwrap()).unwrap();
+    assert!((got.pm - want.pm).abs() < 1e-6 && (got.wcp - want.wcp).abs() < 1e-6 * want.wcp, "pm {} at {} vs {} at {}", got.pm, got.wcp, want.pm, want.wcp);
+    assert!(got.pm > 30.0 && got.pm < 90.0, "pm {}", got.pm);
+}
+
+/// The exact Jacobian agrees with finite differences away from the start point.
+#[test]
+fn exact_network_jacobian_matches_finite_differences() {
+    let m = parse_model(&MOTOR_LOOP.replace("LIN", "[]")).unwrap();
+    let c = Compiled::new(&m).unwrap();
+    let BlockKind::PhysicalNetwork(net) = &c.model.blocks.iter().find(|b| matches!(b.kind, BlockKind::PhysicalNetwork(_))).unwrap().kind else { unreachable!() };
+    let ns = net.n_states();
+    let u = vec![3.0];
+    let x: Vec<f64> = (0..ns).map(|k| 0.5 + 7.0 * k as f64).collect();
+    let l = net.linearize(&u, &x, &net.m0).unwrap();
+    let f = |u: &[f64], x: &[f64]| {
+        let (mut dx, mut y) = (vec![0.0; ns], vec![0.0; net.n_outputs()]);
+        net.derivatives(u, x, &mut dx);
+        net.outputs(u, x, &mut y);
+        (dx, y)
+    };
+    for q in 0..=ns {
+        let h = 1e-6;
+        let (mut up, mut um, mut xp, mut xm) = (u.clone(), u.clone(), x.clone(), x.clone());
+        if q < ns { xp[q] += h; xm[q] -= h } else { up[0] += h; um[0] -= h }
+        let ((dp, yp), (dm, ym)) = (f(&up, &xp), f(&um, &xm));
+        for r in 0..ns {
+            let fd = (dp[r] - dm[r]) / (2.0 * h);
+            let ex = if q < ns { l.a[r][q] } else { l.b[r][0] };
+            assert!((fd - ex).abs() < 1e-5 * (1.0 + ex.abs()), "A/B[{r}][{q}]: {ex} vs {fd}");
+        }
+        let fd = (yp[0] - ym[0]) / (2.0 * h);
+        let ex = if q < ns { l.c[0][q] } else { l.d[0][0] };
+        assert!((fd - ex).abs() < 1e-5 * (1.0 + ex.abs()), "C/D[{q}]: {ex} vs {fd}");
+    }
+}
+
+/// A probe gives a network variable as a signal: the inductor current equals what a current
+/// sensor measures, and a node voltage equals a voltmeter's.
+#[test]
+fn probes_read_network_variables() {
+    let r = sim(r#"{"name":"rlc","dt":0.01,"t_end":5,"solver":"rodas4",
+      "blocks":[{"id":"u","type":"step","time":0},{"id":"V1","type":"SignalVoltage"},{"id":"R1","type":"Resistor","R":1},
+        {"id":"L1","type":"Inductor","L":1},{"id":"C1","type":"Capacitor","C":1},{"id":"G","type":"Ground"},
+        {"id":"AM","type":"CurrentSensor"},{"id":"VS","type":"VoltageSensor"},
+        {"id":"iL","type":"probe","signal":"L1.i"},{"id":"vn","type":"probe","signal":"C1.p.v"},
+        {"id":"i_sensor","type":"scope"},{"id":"i_probe","type":"scope"},{"id":"v_sensor","type":"scope"},{"id":"v_probe","type":"scope"}],
+      "connections":[["u","V1"],["AM","i_sensor"],["iL","i_probe"],["VS","v_sensor"],["vn","v_probe"]],
+      "links":[["V1.p","AM.p"],["AM.n","R1.p"],["R1.n","L1.p"],["L1.n","C1.p"],["C1.n","G.p"],["V1.n","G.p"],["VS.p","C1.p"],["VS.n","G.p"]]}"#);
+    for (a, b) in [("i_sensor", "i_probe"), ("v_sensor", "v_probe")] {
+        let e = r.signals[a].iter().zip(&r.signals[b]).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+        assert!(e < 1e-12, "{a} vs {b}: {e}");
+    }
+    assert!(r.signals["i_probe"].iter().cloned().fold(0.0, f64::max) > 0.3);
+    let e = sim_err(r#"{"name":"x","dt":0.01,"t_end":1,"solver":"rk4",
+      "blocks":[{"id":"R1","type":"Resistor"},{"id":"G","type":"Ground"},{"id":"p","type":"probe","signal":"R1.q"},{"id":"s","type":"scope"}],
+      "connections":[["p","s"]],"links":[["R1.p","G.p"],["R1.n","G.p"]]}"#);
+    assert!(e.contains("R1 has no variable `q`") && e.contains("its variables"), "{e}");
+    let e = sim_err(r#"{"name":"x","dt":0.01,"t_end":1,"solver":"rk4",
+      "blocks":[{"id":"R1","type":"Resistor"},{"id":"G","type":"Ground"},{"id":"p","type":"probe","signal":"X9.v"},{"id":"s","type":"scope"}],
+      "connections":[["p","s"]],"links":[["R1.p","G.p"],["R1.n","G.p"]]}"#);
+    assert!(e.contains("no physical component X9"), "{e}");
+}
+
+/// `trim` finds the voltage that holds the motor at a speed, naming the speed by the sensor
+/// and fixing the inertia's state by the component: V = (R d / k + k) w.
+#[test]
+fn trim_a_physical_plant() {
+    use numera_sim::linearize::{trim, TrimSpec};
+    let m = parse_model(r#"{"name":"motor","dt":0.001,"t_end":1,"solver":"rodas4",
+      "blocks":[{"id":"u","type":"inport","value":0},
+        {"id":"V","type":"SignalVoltage"},{"id":"R","type":"Resistor","R":1},{"id":"L","type":"Inductor","L":0.01},
+        {"id":"M","type":"EMF","k":0.1},{"id":"G","type":"Ground"},{"id":"J","type":"Inertia","J":0.01},
+        {"id":"D","type":"RotationalDamper","d":0.001},{"id":"F","type":"RotationalFixed"},{"id":"W","type":"AngularSpeedSensor"},
+        {"id":"w","type":"outport"}],
+      "connections":[["u","V"],["W","w"]],
+      "links":[["V.p","R.p"],["R.n","L.p"],["L.n","M.p"],["M.n","G.p"],["V.n","G.p"],
+        ["M.flange","J.flange_a"],["J.flange_b","D.flange_a"],["D.flange_b","F.flange"],["W.flange","J.flange_b"]]}"#).unwrap();
+    let c = Compiled::new(&m).unwrap();
+    let want_v = (1.0 * 0.001 / 0.1 + 0.1) * 50.0;
+    // by the output
+    let mut spec = TrimSpec::default();
+    spec.inputs.insert("u".into(), vec![f64::NAN]);
+    spec.outputs.insert("W".into(), vec![50.0]);
+    let op = trim(&c, &spec).unwrap();
+    assert!(op.residual < 1e-9 && (op.inputs["u"][0] - want_v).abs() < 1e-7, "{op:?}");
+    // by the state, named by the component; its angle stays free
+    let mut spec = TrimSpec::default();
+    spec.inputs.insert("u".into(), vec![f64::NAN]);
+    let j = numera_sim::linearize::state_indices(&c, "J.w").unwrap();
+    assert_eq!(j.len(), 1);
+    spec.states.insert("J.w".into(), vec![50.0]);
+    let op = trim(&c, &spec).unwrap();
+    assert!(op.residual < 1e-9 && (op.inputs["u"][0] - want_v).abs() < 1e-7, "{op:?}");
+    assert!(numera_sim::linearize::state_indices(&c, "X9").unwrap_err().contains("no block, component or state"));
+}
+
+/// ROS2 at a fixed step: the motor in its speed loop settles where rodas4 does, and a stiff
+/// network (a 1 µH inductor) that makes rk4 blow up at this step stays stable.
+#[test]
+fn ros2_runs_stiff_networks_at_a_fixed_step() {
+    let m = MOTOR_LOOP.replace("LIN", "[]").replace("\"rodas4\"", "\"ros2\"").replace("\"t_end\":1", "\"t_end\":5");
+    let r = sim(&m);
+    let want = 1000.0 / (10.0 + 1.0 * 0.001 / 0.1 + 0.1);
+    let last = *r.signals["w"].last().unwrap();
+    assert!((last - want).abs() < 1e-6 * want, "{last} vs {want}");
+    let stiff = |solver: &str| {
+        numera_sim::simulate(&parse_model(&format!(r#"{{"name":"rl","dt":0.001,"t_end":0.1,"solver":"{solver}",
+          "blocks":[{{"id":"u","type":"constant","value":1}},{{"id":"V1","type":"SignalVoltage"}},{{"id":"R1","type":"Resistor","R":10}},
+            {{"id":"L1","type":"Inductor","L":1e-6}},{{"id":"G","type":"Ground"}},{{"id":"i","type":"probe","signal":"L1.i"}},{{"id":"s","type":"scope"}}],
+          "connections":[["u","V1"],["i","s"]],
+          "links":[["V1.p","R1.p"],["R1.n","L1.p"],["L1.n","G.p"],["V1.n","G.p"]]}}"#)).unwrap())
+    };
+    let r = stiff("ros2").unwrap();
+    let last = *r.signals["s"].last().unwrap();
+    assert!((last - 0.1).abs() < 1e-9, "{last}");
+    let rk = stiff("rk4").map(|r| *r.signals["s"].last().unwrap());
+    assert!(rk.as_ref().map_or(true, |v| !v.is_finite() || v.abs() > 1e3), "{rk:?}");
+}
+
+/// A physical model runs in real time, and a changed resistance is taken over while it runs.
+#[test]
+fn physical_models_run_in_real_time_and_retune() {
+    use numera_sim::realtime::{Control, RealTime};
+    let src = |r: f64| format!(r#"{{"name":"rc","dt":0.001,"t_end":0.4,"solver":"ros2",
+      "blocks":[{{"id":"u","type":"constant","value":1}},{{"id":"V1","type":"SignalVoltage"}},{{"id":"R1","type":"Resistor","R":{r}}},
+        {{"id":"C1","type":"Capacitor","C":0.001}},{{"id":"G","type":"Ground"}},{{"id":"v","type":"probe","signal":"C1.v"}},{{"id":"s","type":"scope"}}],
+      "connections":[["u","V1"],["v","s"]],
+      "links":[["V1.p","R1.p"],["R1.n","C1.p"],["C1.n","G.p"],["V1.n","G.p"]]}}"#);
+    let m = parse_model(&src(100.0)).unwrap();
+    let faster = parse_model(&src(10.0)).unwrap();
+    let mut sent = false;
+    let opts = RealTime { speed: 20.0, ..RealTime::default() };
+    let (r, _) = numera_sim::simulate_realtime(&m, &opts, &mut |r, _| {
+        if !sent && *r.t.last().unwrap() >= 0.2 {
+            sent = true;
+            return Control::Update(Box::new(faster.clone()));
+        }
+        Control::Go
+    })
+    .unwrap();
+    assert!(sent);
+    // R C = 0.1 for 0.2 s, then 0.01: fully charged at the end
+    let at = |t: f64| r.signals["s"][r.t.iter().position(|&x| x >= t - 1e-9).unwrap()];
+    assert!((at(0.2) - (1.0 - (-2.0f64).exp())).abs() < 2e-3, "{}", at(0.2));
+    assert!((at(0.4) - 1.0).abs() < 1e-6, "{}", at(0.4));
+    // a change of structure is refused
+    let other = parse_model(&src(10.0).replace(r#"{"id":"v","type":"probe","signal":"C1.v"}"#, r#"{"id":"v","type":"probe","signal":"R1.v"}"#)).unwrap();
+    let mut sent = false;
+    let res = numera_sim::simulate_realtime(&m, &opts, &mut |_, _| {
+        if !sent {
+            sent = true;
+            return Control::Update(Box::new(other.clone()));
+        }
+        Control::Go
+    });
+    let msg = match res { Ok((_, st)) => format!("{st:?}"), Err(e) => e };
+    assert!(msg.contains("structure") || msg.contains("stop and simulate again"), "{msg}");
+}
+
+/// Every variable the editor offers for a probe (the catalog's `variables`) can be probed.
+#[test]
+fn every_offered_variable_can_be_probed() {
+    let cat = numera_sim::physical::catalog();
+    let mut m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/../../examples/dc_motor.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+    let blocks = m["blocks"].as_array().unwrap().clone();
+    let mut n = 0;
+    for b in &blocks {
+        let ty = b["type"].as_str().unwrap();
+        let Some(c) = cat["components"].as_array().unwrap().iter().find(|c| c["name"] == ty) else { continue };
+        for v in c["variables"].as_array().unwrap() {
+            let sig = format!("{}.{}", b["id"].as_str().unwrap(), v["name"].as_str().unwrap());
+            let id = format!("p{n}");
+            m["blocks"].as_array_mut().unwrap().push(serde_json::json!({"id": id, "type": "probe", "signal": sig}));
+            m["blocks"].as_array_mut().unwrap().push(serde_json::json!({"id": format!("s{n}"), "type": "scope"}));
+            m["connections"].as_array_mut().unwrap().push(serde_json::json!([id, format!("s{n}")]));
+            n += 1;
+        }
+    }
+    assert!(n > 40, "{n}");
+    m["t_end"] = serde_json::json!(0.2);
+    let r = sim(&m.to_string());
+    for k in 0..n {
+        assert!(r.signals[&format!("s{k}")].iter().all(|x| x.is_finite()), "probe {k}");
+    }
+}
+
+/// An output that follows an input at once (the source voltage) comes from the network's
+/// tap: it makes no algebraic loop with the speed feedback, and it linearizes to its gain.
+#[test]
+fn outputs_that_follow_inputs_at_once() {
+    use numera_sim::linearize::{initial_op, linearize, LinOptions};
+    let src = MOTOR_LOOP
+        .replace(r#"{"id":"w","type":"scope"}]"#, r#"{"id":"w","type":"scope"},{"id":"vp","type":"probe","signal":"V.p.v"},{"id":"vs","type":"scope"}]"#)
+        .replace(r#"["W","w"]]"#, r#"["W","w"],["vp","vs"]]"#);
+    let m = parse_model(&src.replace("LIN", r#"[{"signal":"Kp","type":"open_input"},{"signal":"vp","type":"output"},{"signal":"W","type":"output"}]"#)).unwrap();
+    let c = Compiled::new(&m).unwrap();
+    assert!(c.model.blocks.iter().any(|b| matches!(b.kind, BlockKind::PhysicalTap { .. })));
+    let l = linearize(&c, &c.model.linearization, &initial_op(&c), &LinOptions::default()).unwrap();
+    let g = l.sys.to_kind(numera_core::control::Kind::Ss).unwrap();
+    let dc = g.dcgain().unwrap();
+    // V.p.v = u; the speed: 1000 / 110
+    assert!((dc.get(0, 0) - 1.0).abs() < 1e-12 && (dc.get(1, 0) - 1000.0 / 110.0).abs() < 1e-9, "{dc:?}");
+    let r = sim(&src.replace("LIN", "[]"));
+    let (v, w) = (*r.signals["vs"].last().unwrap(), *r.signals["w"].last().unwrap());
+    assert!((v - 10.0 * (100.0 - w)).abs() < 1e-9, "{v} {w}");
 }

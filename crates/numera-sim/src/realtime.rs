@@ -64,7 +64,7 @@ const MOST_POINTS: usize = 400_000;
 /// ends with the results so far (not with an error).
 pub fn simulate_realtime(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtStats) -> Control) -> Result<(SimResult, RtStats), String> {
     if !model.solver.is_fixed_step() {
-        return Err(format!("real-time runs need a fixed-step solver (euler or rk4), not {:?}", model.solver).to_lowercase());
+        return Err(format!("real-time runs need a fixed-step solver (euler, rk4 or ros2), not {:?}", model.solver).to_lowercase());
     }
     if !(opts.speed > 0.0 && opts.speed.is_finite()) {
         return Err("the speed of a real-time run must be a number above 0".into());
@@ -193,7 +193,18 @@ fn same_layout(old: &Compiled, new: &Compiled) -> Result<(), String> {
         return restart("the change alters the structure of the model");
     }
     let shape = |c: &Compiled| -> serde_json::Value {
-        let mut v = serde_json::to_value(&c.model.blocks).unwrap_or_default();
+        // a network is not written out: its structure is its members, states, outputs and modes
+        let blocks: Vec<serde_json::Value> = c
+            .model
+            .blocks
+            .iter()
+            .map(|b| match &b.kind {
+                crate::model::BlockKind::PhysicalNetwork(n) => serde_json::json!({"id": b.id, "network": n.members, "states": n.state_names, "outputs": n.output_names, "modes": n.n_modes()}),
+                crate::model::BlockKind::PhysicalTap { of, .. } => serde_json::json!({"id": b.id, "tap": of}),
+                _ => serde_json::to_value(b).unwrap_or_default(),
+            })
+            .collect();
+        let mut v = serde_json::Value::Array(blocks);
         mask_numbers(&mut v);
         serde_json::json!([v, c.model.connections])
     };
