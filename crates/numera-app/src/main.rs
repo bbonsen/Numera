@@ -208,6 +208,7 @@ const HELP_GUIDES: &[(&str, &str)] = &[
     ("notebooks", "Notebooks & Scripts"),
     ("plots", "Plots"),
     ("tables", "Tables & Data"),
+    ("statistics", "Statistics, Sets & Text"),
     ("symbolic", "Symbolic Math"),
     ("control", "Control Systems"),
     ("simulation", "Simulation & C Code"),
