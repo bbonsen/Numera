@@ -1,0 +1,77 @@
+% Tuning a PID controller with optimal control (LQR)
+%
+% The plant is a mass on a spring with a damper, moved by a force u:
+%     m x'' + c x' + k x = u
+% We want the position x to follow a set point r without a steady-state error.
+% Integral action comes from adding the integral of the error as a state:
+%     z' = r - x
+% LQR then finds the state feedback u = -K [z; x; x'] that minimises
+%     J = integral of (q_z z^2 + q_x x^2 + q_v x'^2 + rho u^2) dt
+% Feedback on the integral of the error, the position and the velocity is a PID
+% controller, so the three gains of K are the I, P and D gains.
+
+m = 1.0;      % mass [kg]
+c = 0.4;      % damping [N s/m]
+k = 4.0;      % stiffness [N/m]
+G = tf(1, [m c k])
+
+% The augmented system, states [z; x; v]
+A = [0 -1    0;
+     0  0    1;
+     0 -k/m -c/m];
+B = [0; 0; 1/m];
+
+% Weights: a large weight on the integral state removes the error quickly,
+% rho limits the force.
+Q = diag([200 20 1]);
+rho = 0.5;
+[K, S, poles] = lqr(A, B, Q, rho);
+K
+poles
+
+% u = -K(1) z - K(2) x - K(3) v. With z the integral of r - x this reads
+% u = Ki * integral(e) + Kp * e + Kd * de/dt for e = r - x, up to terms in r.
+Ki = -K(1);
+Kp = K(2);
+Kd = K(3);
+printf("Kp = %.3f, Ki = %.3f, Kd = %.3f\n", Kp, Ki, Kd);
+
+% Put a small filter on the derivative (time constant Tf) so that C is proper.
+Tf = 0.01;
+C = pid(Kp, Ki, Kd, Tf)
+T = feedback(C * G, 1);
+
+% The closed-loop poles lie close to those LQR placed (the filter moves them a
+% little and adds a fast one):
+pole(T)
+
+stepinfo(T)
+
+% For comparison: pidtune, which shapes the loop for a 60 degree phase margin,
+% here at a crossover of 4 rad/s, about as fast as the LQR design. It rises as
+% quickly without overshoot, but its small integral gain makes it creep to the
+% set point; LQR weighs the integral state directly and settles much sooner.
+[Ct, wc, pm] = pidtune(G, "PIDF", 4);
+Tt = feedback(Ct * G, 1);
+[os, tr, ts] = stepinfo(T);
+[os_t, tr_t, ts_t] = stepinfo(Tt);
+printf("               PID from LQR   pidtune\n");
+printf("overshoot      %8.1f %%   %8.1f %%\n", os, os_t);
+printf("rise time      %8.2f s    %8.2f s\n", tr, tr_t);
+printf("settling time  %8.2f s    %8.2f s\n", ts, ts_t);
+
+t = linspace(0, 6, 600);
+y = step(T, t);
+yt = step(Tt, t);
+plot(t, y);
+hold on
+plot(t, yt, "--");
+hold off
+title("Step response of the position");
+xlabel("t [s]");
+ylabel("x [m]");
+legend(["PID from LQR", "pidtune"], "location", "southeast");
+grid on
+
+% Try other weights: a larger rho gives a gentler controller that uses less force,
+% a larger weight on z removes the error faster but overshoots more.

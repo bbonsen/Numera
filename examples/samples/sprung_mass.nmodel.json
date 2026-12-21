@@ -1,0 +1,28 @@
+{
+  "name": "sprung_mass",
+  "dt": 0.001,
+  "t_end": 10.0,
+  "solver": "dopri45",
+  "init": "m = 1.0; c = 0.8; k = 10.0; F0 = 1.0;",
+  "blocks": [
+    { "id": "force", "pos": [40, 100], "type": "step", "time": 0.5, "before": 0.0, "after": "F0" },
+    { "id": "net_force", "pos": [200, 100], "type": "sum", "signs": "+--" },
+    { "id": "inv_mass", "pos": [340, 100], "type": "gain", "k": "1 / m" },
+    { "id": "velocity", "pos": [480, 100], "type": "integrator", "x0": 0.0 },
+    { "id": "position", "pos": [620, 100], "type": "integrator", "x0": 0.0 },
+    { "id": "x", "pos": [800, 100], "type": "scope" },
+    { "id": "damper", "pos": [480, 230], "type": "gain", "k": "c" },
+    { "id": "spring", "pos": [620, 320], "type": "gain", "k": "k" }
+  ],
+  "connections": [
+    ["force", "net_force:1"],
+    ["damper", "net_force:2"],
+    ["spring", "net_force:3"],
+    ["net_force", "inv_mass"],
+    ["inv_mass", "velocity"],
+    ["velocity", "position"],
+    ["position", "x"],
+    ["velocity", "damper"],
+    ["position", "spring"]
+  ]
+}

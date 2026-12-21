@@ -1,0 +1,70 @@
+# Fitting a line to measurements
+
+*Read a CSV file, estimate a regression line by least squares, plot the data with the fit, and export the plot.*
+
+The file `data/spring_test.csv` holds a spring test: weights of 0.5 to 12.5 kg were hung on a spring
+and its extension was measured each time. By Hooke's law the extension grows linearly with the load,
+so a straight line should fit, with a small offset where the spring was not quite at rest.
+
+## Reading the file
+
+`readtable` reads the header line as column names. Paths are relative to this notebook's folder.
+
+```numera
+T = readtable("data/spring_test.csv");
+head(T)
+summary(T)
+```
+
+## The regression line
+
+The model is $e = b_0 + b_1 F$ with the force $F = m g$ in N and the extension $e$ in mm. Put a column of
+ones and the forces in a matrix $X$; then `X \ e` gives the least-squares solution of $X b = e$.
+
+```numera
+F = T.load_kg * 9.81;
+e = T.extension_mm;
+X = [ones(size(F)) F];
+b = X \ e
+stiffness = 1 / b(2)
+```
+
+The slope is in mm per N, so the stiffness of the spring is its inverse, in N/mm.
+
+How good is the fit? The residuals are what the line does not explain, and $R^2$ says which share of the
+spread in the extension the line accounts for.
+
+```numera
+fitted = X * b;
+r = e - fitted;
+R2 = 1 - sum(r.^2) / sum((e - mean(e)).^2)
+rmse = sqrt(mean(r.^2))
+```
+
+## Plot and export
+
+`scatter` draws the measurements and gives the figure's number, `hold on` keeps them while the line is
+added. `saveas` writes the figure to a file: `.png`, `.svg` and `.pdf` are possible.
+
+```numera
+f = scatter(F, e);
+hold on
+plot(F, fitted, "r-");
+hold off
+title("Spring test");
+xlabel("force F [N]");
+ylabel("extension e [mm]");
+legend(["measured", sprintf("fit: e = %.2f + %.3f F", b(1), b(2))], "location", "northwest");
+grid on
+saveas(f, "spring_fit.png");
+```
+
+A plot of the residuals against the force should show no pattern if a straight line is the right model.
+
+```numera
+stem(F, r);
+title("Residuals");
+xlabel("force F [N]");
+ylabel("e - fit [mm]");
+grid on
+```
