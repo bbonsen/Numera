@@ -158,7 +158,7 @@ function setKind(cell, kind) {
   tg.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${kind === "code" ? "i-text" : "i-code"}"/></svg>`;
   tg.title = kind === "code" ? "Make this a text cell" : "Make this a code cell";
   tg.setAttribute("aria-label", tg.title);
-  $(".source", cell.el).placeholder = kind === "code" ? "Write Numera code — Shift+Enter to run" : "Write text: # Heading, *italic*, $x^2$, $$\\int f\\,dx$$";
+  $(".source", cell.el).placeholder = kind === "code" ? "Write Numera code — Shift+Enter to run" : "Write text: # Heading, *italic*, $x^2$, $$\\int f\\,dx$$, {{x}} for the value of x";
   syncEditor(cell);
   if (kind === "markdown") renderMarkdown(cell);
   else renderOutputs(cell);
@@ -172,21 +172,47 @@ function syncEditor(cell) {
   hl.innerHTML = (cell.lang === "c" ? highlightC(text) : cell.kind === "code" ? highlight(text) : esc(text)) + "\n";
 }
 
+// Text cells may show workspace values with {{name}} (typeset, see help "Values in text").
+// They show the values as they are when the cell is rendered: Run all renders each text cell
+// when it is reached, so a text cell shows what the code above it computed, as `numera notebook
+// run` does. `cell.baked` keeps the text with those values in it, for the export.
 async function renderMarkdown(cell) {
   const src = $(".source", cell.el).value;
   const target = $(".rendered", cell.el);
+  cell.baked = null;
+  cell.valueProblems = false;
   if (!src.trim()) { target.innerHTML = ""; return; }
   try {
-    const { html } = await call("render_markdown", { text: src });
+    const { html, text, problems = [] } = await call("render_markdown", { text: src, values: true });
+    if ($(".source", cell.el).value !== src) return; // edited meanwhile
     target.innerHTML = html;
+    cell.baked = text ?? null;
+    cell.valueProblems = problems.length > 0;
     if (window.katex) {
       target.querySelectorAll(".math").forEach((m) => {
         try { katex.render(m.textContent, m, { displayMode: m.classList.contains("math-display"), throwOnError: false }); } catch {}
       });
     }
+    if (problems.length) {
+      const hint = document.createElement("div");
+      hint.className = "md-hints";
+      const seen = new Set();
+      hint.textContent = problems.filter((p) => !seen.has(p.name) && seen.add(p.name)).map((p) => p.message).join(" · ");
+      target.appendChild(hint);
+    }
   } catch (e) {
     target.textContent = src;
   }
+}
+
+const showsValues = (c) => c.kind === "markdown" && !c.el.classList.contains("editing") && $(".source", c.el).value.includes("{{");
+
+// After a cell runs, the text cells below it that show values are typeset again; after a
+// console command, those that still miss a value.
+function refreshValueCells(after) {
+  const doc = docs.find((d) => d.cells.includes(after));
+  if (doc) doc.cells.slice(doc.cells.indexOf(after) + 1).filter(showsValues).forEach(renderMarkdown);
+  else docs.forEach((d) => d.cells.filter((c) => showsValues(c) && c.valueProblems).forEach(renderMarkdown));
 }
 
 function editMarkdown(cell, on) {
@@ -444,7 +470,7 @@ function onCommandKey(e, cell) {
   cellCommands[act](cell);
 }
 
-async function runCell(cell) {
+async function runCell(cell, all = false) {
   if (cell.lang) return true; // C source is not run
   if (cell.kind === "markdown") { editMarkdown(cell, false); return true; }
   const code = $(".source", cell.el).value;
@@ -461,6 +487,7 @@ async function runCell(cell) {
     cell.windowKey = cell.windowKey || `cell-${++figureWindows}`;
     cell.windows = await openFigures(r, "window", (i) => `${cell.windowKey}-${i}`);
     renderOutputs(cell);
+    if (!all) refreshValueCells(cell);
     return !r.error;
   } catch (e) {
     cell.error = String(e);
@@ -477,8 +504,11 @@ async function runAll() {
   if (doc.lang) return toast(`${docName(doc)} is C source: Numera edits it but does not run it`);
   for (const cell of doc.cells) {
     if (nb !== doc) return; // another tab came in view
-    if (cell.kind === "markdown") continue;
-    const ok = await runCell(cell);
+    if (cell.kind === "markdown") {
+      if (showsValues(cell)) await renderMarkdown(cell); // with the values computed above it
+      continue;
+    }
+    const ok = await runCell(cell, true);
     if (!ok) {
       select(cell);
       cell.el.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -816,7 +846,8 @@ async function exportDocument() {
   let path = await pickSavePath(`${stem}.${ext}`, [EXPORT_FORMATS[ext]]);
   if (!path) return;
   if (!/\.(pdf|odt|html?)$/i.test(path)) path += `.${ext}`;
-  const cells = nb.cells.map((c) => ({ kind: c.kind, source: $(".source", c.el).value, output: c.output, error: c.error, figures: c.figures }));
+  // text cells as shown, with their values typeset in (see renderMarkdown)
+  const cells = nb.cells.map((c) => ({ kind: c.kind, source: (c.kind === "markdown" && c.baked) || $(".source", c.el).value, output: c.output, error: c.error, figures: c.figures }));
   const unrun = nb.cells.filter((c) => c.kind === "code" && c.count == null && $(".source", c.el).value.trim()).length;
   try {
     toast(`Exporting ${path.split(/[\\/]/).pop()}…`);
@@ -1053,6 +1084,7 @@ async function consoleRunNow(code) {
     const r = await run(code, true);
     if (r.output) logConsole("out", r.output.replace(/\n+$/, ""));
     if (r.error) logConsole("err", r.error.message);
+    refreshValueCells(); // text cells still waiting for a value
     const windows = await openFigures(r, "console", () => `console-${++figureWindows}`);
     r.figures.forEach((svg, i) => {
       if (windows[i]) return $("#consoleLog").appendChild(figureLink(windows[i]));

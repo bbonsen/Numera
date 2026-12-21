@@ -192,6 +192,20 @@ roots([1 2 5])</pre>`,
   <li>Math in LaTeX: inline <code>$E = mc^2$</code>, or on its own line <code>$$\\int_0^1 x^2\\,dx$$</code>.</li>
   <li>Double-click a text cell to edit it; <kbd>Esc</kbd> shows it rendered again.</li>
 </ul>
+<h3>Values in text</h3>
+<p>Write <code>{{name}}</code> in a text cell to show the value of a variable as typeset math, for example
+<code>The gain is {{K}}.</code> Inside math it inserts the formula, so <code>$$f'(x) = {{df}}$$</code> is a display
+equation with the derivative computed in a code cell. <code>{{ans}}</code> is the last result and
+<code>{{s.field}}</code> a field of a struct.</p>
+<ul>
+  <li>Symbolic expressions are typeset like <code>latex(f)</code>, numbers with four decimals
+  (<code>1.5 × 10<sup>-6</sup></code> for very small or large ones), matrices as a bracketed matrix, transfer functions as a fraction, text as text.</li>
+  <li>A text cell shows the values computed above it: <b>Run all</b> typesets each text cell when it gets there, and
+  running one cell updates the text cells below it. So a later <code>F = …</code> does not change an earlier formula.</li>
+  <li>A name that is not defined yet is marked in red with the reason underneath: run the cell that computes it.</li>
+  <li>Exports (PDF, ODT, HTML) and <code>numera notebook run</code>/<code>export</code> contain the values as formulas.</li>
+  <li>In code (<code>\`{{x}}\`</code>) nothing is replaced; write <code>\\{{x}}</code> to show the braces themselves.</li>
+</ul>
 <h3>Code cells</h3>
 <p><kbd>Shift</kbd>+<kbd>Enter</kbd> runs a cell and moves on, <kbd>${MOD}</kbd>+<kbd>Enter</kbd> runs it and stays.
 The <b>Run all</b> button runs every cell from the top; <b>Restart</b> clears the workspace.</p>

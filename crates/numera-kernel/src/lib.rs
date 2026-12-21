@@ -8,7 +8,7 @@ pub mod figures;
 pub mod serial;
 pub mod tuning;
 
-use numera_core::notebook::{is_script_path, parse_cells, parse_script, serialize_cells, serialize_script, Cell};
+use numera_core::notebook::{is_script_path, values, parse_cells, parse_script, serialize_cells, serialize_script, Cell};
 use numera_core::value::{fmt_num, Value};
 use numera_core::Interpreter;
 use numera_sim::firmware::tuning::TuningInfo;
@@ -150,6 +150,30 @@ pub fn render_markdown(md: &str) -> String {
     let mut out = String::new();
     html::push_html(&mut out, events);
     out
+}
+
+/// [`render_markdown`] with `{{name}}` replaced by the typeset value of `name` in the
+/// workspace. A name that cannot be shown becomes a hint (`<span class="md-missing">`, with the
+/// reason as its title) and is listed in the second result.
+pub fn render_markdown_values(md: &str, it: &Interpreter) -> (String, Vec<values::Problem>) {
+    let (text, problems) = values::substitute(md, it, values::Mode::App);
+    let html = render_markdown(&text);
+    if !html.contains(values::HINT_OPEN) {
+        return (html, problems);
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html.as_str();
+    while let Some(a) = rest.find(values::HINT_OPEN) {
+        out.push_str(&rest[..a]);
+        let after = &rest[a + values::HINT_OPEN.len_utf8()..];
+        let Some(b) = after.find(values::HINT_CLOSE) else { break };
+        let name = &after[..b]; // a plain identifier (checked when substituting)
+        let why = problems.iter().find(|p| p.name == name).map(|p| p.message.as_str()).unwrap_or("not defined");
+        out.push_str(&format!("<span class=\"md-missing\" title=\"{}\">{{{{{name}}}}}</span>", esc(why)));
+        rest = &after[b + values::HINT_CLOSE.len_utf8()..];
+    }
+    out.push_str(rest);
+    (out, problems)
 }
 
 fn absolute(path: &str) -> String {
@@ -525,6 +549,17 @@ impl Kernel {
         Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1, ai: Default::default() }
     }
 
+    /// Export cells with `{{name}}` in their text replaced by the values in the workspace.
+    fn with_values(&self, mut cells: Vec<Json>) -> Vec<Json> {
+        for c in cells.iter_mut().filter(|c| c.get("kind").and_then(Json::as_str) == Some("markdown")) {
+            if let Some(src) = c.get("source").and_then(Json::as_str).filter(|s| values::has_values(s)) {
+                let (text, _) = values::substitute(src, &self.interp, values::Mode::Export);
+                c["source"] = json!(text);
+            }
+        }
+        cells
+    }
+
     pub fn variables(&self) -> Json {
         Json::Array(
             self.interp
@@ -652,7 +687,17 @@ impl Kernel {
                     names.iter().map(|n| json!({ "name": n, "help": self.interp.builtin_help(n).unwrap_or("") })).collect(),
                 ))
             }
-            "render_markdown" => Ok(json!({ "html": render_markdown(str_arg(args, "text")?) })),
+            "render_markdown" => {
+                let text = str_arg(args, "text")?;
+                if !args.get("values").and_then(Json::as_bool).unwrap_or(false) {
+                    return Ok(json!({ "html": render_markdown(text) }));
+                }
+                let (html, problems) = render_markdown_values(text, &self.interp);
+                let problems: Vec<Json> = problems.iter().map(|p| json!({ "name": p.name, "message": p.message })).collect();
+                // the text with the values in it, as exports write it
+                let (baked, _) = values::substitute(text, &self.interp, values::Mode::Export);
+                Ok(json!({ "html": html, "text": baked, "problems": problems }))
+            }
             "list_dir" => list_dir(args.get("path").and_then(Json::as_str), args.get("show_hidden").and_then(Json::as_bool).unwrap_or(false)),
             "open_notebook" => {
                 let path = str_arg(args, "path")?;
@@ -685,14 +730,14 @@ impl Kernel {
             "export_html" => {
                 let path = str_arg(args, "path")?;
                 let title = args.get("title").and_then(Json::as_str).unwrap_or("Numera notebook");
-                let cells = args.get("cells").and_then(Json::as_array).cloned().unwrap_or_default();
+                let cells = self.with_values(args.get("cells").and_then(Json::as_array).cloned().unwrap_or_default());
                 std::fs::write(path, export_html(title, &cells)).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path }))
             }
             "export_document" => {
                 let path = str_arg(args, "path")?;
                 let title = args.get("title").and_then(Json::as_str).unwrap_or("Numera notebook");
-                let cells = args.get("cells").and_then(Json::as_array).cloned().unwrap_or_default();
+                let cells = self.with_values(args.get("cells").and_then(Json::as_array).cloned().unwrap_or_default());
                 let include_code = args.get("include_code").and_then(Json::as_bool).unwrap_or(true);
                 let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
                 let format = args.get("format").and_then(Json::as_str).map(str::to_ascii_lowercase).unwrap_or(ext);
@@ -1022,6 +1067,33 @@ mod tests {
         line("hold on", true);
         assert_eq!(line("plot(3:5)", true)["figure_info"][0]["number"], 1);
         assert_eq!(line("plot(3:5)", false)["figure_info"][0]["number"], 2);
+    }
+
+    #[test]
+    fn text_cells_show_values_as_math() {
+        let mut k = Kernel::new();
+        let md = |k: &mut Kernel, text: &str| k.handle("render_markdown", &json!({ "text": text, "values": true })).unwrap();
+        let r = md(&mut k, "Gain {{K}}.");
+        assert!(r["html"].as_str().unwrap().contains("<span class=\"md-missing\" title=\"K is not defined"), "{r}");
+        assert_eq!(r["problems"][0]["name"], "K");
+        k.handle("eval", &json!({ "code": "syms x; f = diff(sin(x)*x^2, x); K = 0.25; A = [1 2; 3 4];" })).unwrap();
+        let r = md(&mut k, "Gain {{K}}, $$ f'(x) = {{f}} $$ and `{{K}}`, {{A}}");
+        let html = r["html"].as_str().unwrap();
+        assert!(html.contains("<span class=\"math math-inline\">0.25</span>"), "{html}");
+        assert!(html.contains("math-display") && html.contains("\\cos") && html.contains("<code>{{K}}</code>"), "{html}");
+        assert!(html.contains("bmatrix") && r["problems"].as_array().unwrap().is_empty());
+        assert!(r["text"].as_str().unwrap().starts_with("Gain $0.25$, $$ f'(x) = "), "{r}");
+        // without `values` the text stays as written
+        assert!(k.handle("render_markdown", &json!({ "text": "{{K}}" })).unwrap()["html"].as_str().unwrap().contains("{{K}}"));
+        // exports bake the values in
+        let p = std::env::temp_dir().join(format!("numera_values_{}.html", std::process::id()));
+        let cells = json!([{ "kind": "markdown", "source": "K is {{K}}; {{nope}}" }]);
+        k.handle("export_html", &json!({ "path": p.to_str().unwrap(), "cells": cells })).unwrap();
+        let html = std::fs::read_to_string(&p).unwrap();
+        assert!(html.contains("K is <span class=\"math math-inline\">0.25</span>; {{nope}}"), "{html}");
+        let p2 = p.with_extension("pdf");
+        k.handle("export_document", &json!({ "path": p2.to_str().unwrap(), "cells": cells })).unwrap();
+        let _ = (std::fs::remove_file(p), std::fs::remove_file(p2));
     }
 
     #[test]

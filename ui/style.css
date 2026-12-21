@@ -244,6 +244,8 @@ main.notebook::after { content: ""; display: block; height: 120px; }
 .rendered h1, .rendered h2, .rendered h3 { font-family: var(--sans); line-height: 1.25; margin: .6em 0 .35em; }
 .rendered h1 { font-size: 1.8em; } .rendered h2 { font-size: 1.35em; } .rendered h3 { font-size: 1.1em; }
 .rendered p { margin: .45em 0; }
+.rendered .md-missing { font: 0.85em var(--mono); color: var(--error); background: var(--error-bg); padding: 1px 4px; border-radius: 4px; border-bottom: 1px dashed var(--error); cursor: help; }
+.rendered .md-hints { font: 12.5px var(--sans); color: var(--error); margin: .3em 0 .1em; }
 .rendered code { font: 0.85em var(--mono); background: var(--code-bg); padding: 1px 4px; border-radius: 4px; }
 .rendered pre { background: var(--code-bg); padding: 8px 12px; border-radius: 6px; overflow-x: auto; }
 .rendered pre code { background: none; padding: 0; }
