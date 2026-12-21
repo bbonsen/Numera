@@ -20,7 +20,7 @@
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol pinv expm dot cross"],
     ["Polynomials, integrals & ODEs", "poly roots polyval conv trapz ode45"],
-    ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit lsqnonneg linprog quadprog fmincon optimset optimget optimoptions"],
+    ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon optimset optimget optimoptions"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
     ["Typeset math", "latex show"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],

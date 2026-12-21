@@ -1,8 +1,8 @@
 //! Nonlinear systems and least squares: `fsolve` (trust-region dogleg, or
 //! Levenberg–Marquardt), `lsqnonlin` and `lsqcurvefit` (Levenberg–Marquardt with bounds kept
-//! by projection) and `lsqnonneg` (Lawson–Hanson active set).
+//! by projection).
 
-use super::{bounds, col, dot, fmt, func_arg, mtv, mv, norm2, norm_inf, opt_mat, read_opts, scalar, solve_or_pinv, st, text, Ctx};
+use super::{bounds, col, dot, fmt, func_arg, mtv, mv, norm2, norm_inf, read_opts, scalar, solve_or_pinv, st, text, Ctx};
 use crate::error::{Error, Result};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
@@ -23,11 +23,6 @@ pub(super) fn register(it: &mut Interpreter) {
         "lsqcurvefit",
         "x = lsqcurvefit(fun, x0, xdata, ydata, lb, ub, opts) — fit parameters x so fun(x, xdata) matches ydata in least squares.\n  [x, resnorm, residual, exitflag, output, lambda, jacobian] = lsqcurvefit(…); residual = fun(x, xdata) - ydata.\n  Same algorithm, exit flags and options as lsqnonlin.",
         lsqcurvefit,
-    );
-    it.register(
-        "lsqnonneg",
-        "x = lsqnonneg(C, d) — least squares C*x ≈ d subject to x >= 0 (Lawson–Hanson active set).\n  [x, resnorm, residual, exitflag, output, lambda] = lsqnonneg(C, d, opts): residual = d - C*x, lambda = C'*residual\n  (<= 0 where x is 0). Options TolX (10*eps*norm(C,1)*max(size(C))), MaxIter (3*columns), Display.",
-        |it, a, _| lsqnonneg(it, &a),
     );
 }
 
@@ -375,73 +370,4 @@ fn dogleg(c: &mut Ctx, x0: &[f64]) -> Result<LsqResult> {
         r.msg = "No solution found: the trust-region radius became too small".into();
     }
     Ok(r)
-}
-
-fn lsqnonneg(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
-    let cm = a.first().ok_or_else(|| Error::msg("missing the matrix C"))?.to_matrix()?;
-    let d = a.get(1).ok_or_else(|| Error::msg("missing the vector d"))?.to_matrix()?;
-    if d.numel() != cm.rows {
-        return Err(Error::msg(format!("d has {} values but C has {} rows", d.numel(), cm.rows)));
-    }
-    let n = cm.cols;
-    let opts = read_opts(a.get(2), "lsqnonneg", n)?;
-    let norm1 = (0..n).map(|j| (0..cm.rows).map(|i| cm.get(i, j).abs()).sum::<f64>()).fold(0.0, f64::max);
-    let tol = if opt_mat(a, 2)?.is_some() && opts.tol_x > 0.0 { opts.tol_x } else { 10.0 * f64::EPSILON * norm1 * cm.rows.max(n) as f64 };
-    let d = d.data;
-    let mut x = vec![0.0; n];
-    let mut passive = vec![false; n];
-    let resid = |x: &[f64]| -> Vec<f64> { mv(&cm, x).iter().zip(&d).map(|(cx, di)| di - cx).collect() };
-    let mut w = mtv(&cm, &resid(&x));
-    let mut iters = 0usize;
-    let mut flag = 1;
-    // least squares on the passive columns
-    let sub_solve = |passive: &[bool]| -> Result<Vec<f64>> {
-        let idx: Vec<usize> = (0..n).filter(|&j| passive[j]).collect();
-        let mut sub = Matrix::zeros(cm.rows, idx.len());
-        for (k, &j) in idx.iter().enumerate() {
-            for i in 0..cm.rows {
-                sub.set(i, k, cm.get(i, j));
-            }
-        }
-        let zs = if sub.rows >= sub.cols { solve_or_pinv(&sub, &d)? } else { mv(&sub.pinv()?, &d) };
-        let mut z = vec![0.0; n];
-        for (k, &j) in idx.iter().enumerate() {
-            z[j] = zs[k];
-        }
-        Ok(z)
-    };
-    'outer: while (0..n).any(|j| !passive[j] && w[j] > tol) {
-        let t = (0..n).filter(|&j| !passive[j]).max_by(|&i, &j| w[i].total_cmp(&w[j])).unwrap_or(0);
-        passive[t] = true;
-        let mut z = sub_solve(&passive)?;
-        while (0..n).any(|j| passive[j] && z[j] <= tol) {
-            iters += 1;
-            if iters > opts.max_iter {
-                flag = 0;
-                x = z;
-                break 'outer;
-            }
-            let alpha = (0..n).filter(|&j| passive[j] && z[j] <= tol).map(|j| x[j] / (x[j] - z[j])).fold(f64::INFINITY, f64::min);
-            for j in 0..n {
-                x[j] += alpha * (z[j] - x[j]);
-            }
-            for j in 0..n {
-                if passive[j] && x[j].abs() < tol {
-                    passive[j] = false;
-                    x[j] = 0.0;
-                }
-            }
-            z = sub_solve(&passive)?;
-        }
-        x = z;
-        w = mtv(&cm, &resid(&x));
-    }
-    let r = resid(&x);
-    let lambda = mtv(&cm, &r);
-    let msg = if flag == 1 { "Optimization terminated" } else { "Exiting: iteration count exceeded; increase MaxIter" };
-    if matches!(opts.display, super::Display::Final | super::Display::Iter) || (flag <= 0 && opts.display == super::Display::Notify) {
-        it.print(&format!("lsqnonneg: {msg}\n"));
-    }
-    let out = st(vec![("iterations", scalar(iters as f64)), ("algorithm", text("active-set")), ("message", text(msg))]);
-    Ok(vec![col(x), scalar(sumsq(&r)), col(r), scalar(flag as f64), out, col(lambda)])
 }

@@ -47,7 +47,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "icare" | "lqrfinite" => 7,
         "lsim" => 8,
         // root finding and optimization
-        "optimget" | "fzero" | "fminsearch" | "fminunc" | "fsolve" | "lsqnonneg" => 3,
+        "optimget" | "fzero" | "fminsearch" | "fminunc" | "fsolve" => 3,
         "fminbnd" => 4,
         "lsqnonlin" => 5,
         "lsqcurvefit" => 7,

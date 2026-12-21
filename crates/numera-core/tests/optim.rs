@@ -184,19 +184,6 @@ fn lsqcurvefit_recovers_parameters() {
 }
 
 #[test]
-fn lsqnonneg_matlab_example() {
-    let it = run("C = [0.0372 0.2869; 0.6861 0.7071; 0.6233 0.6245; 0.6344 0.6170]; d = [0.8587; 0.1781; 0.0747; 0.8405];\n\
-                  [x, rn, res, flag, out, lam] = lsqnonneg(C, d); plain = C \\ d;");
-    close(&num(&it, "x"), &[0.0, 0.6929], 1e-4);
-    close(&num(&it, "rn"), &[0.8315], 1e-4);
-    assert_eq!(num(&it, "flag"), [1.0]);
-    let lam = num(&it, "lam");
-    assert!(lam[0] < 0.0 && lam[1].abs() < 1e-10);
-    // the unconstrained solution has a negative entry
-    assert!(num(&it, "plain")[0] < 0.0);
-}
-
-#[test]
 fn linprog_known_optima() {
     let it = run("A = [1 1; 1 1/4; 1 -1; -1/4 -1; -1 -1; -1 1]; b = [2 1 2 1 -1 2]; f = [-1 -1/3];\n\
                   [x, fv, flag, out, lam] = linprog(f, A, b); li = lam.ineqlin;\n\

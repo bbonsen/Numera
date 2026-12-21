@@ -3,7 +3,7 @@
 //! * scalar: [`fzero`](scalar) (Brent's method), `fminbnd` (golden section with parabolic steps);
 //! * unconstrained: `fminsearch` (Nelder–Mead), `fminunc` (BFGS with a Wolfe line search);
 //! * systems and least squares: `fsolve` (trust-region dogleg), `lsqnonlin` and
-//!   `lsqcurvefit` (Levenberg–Marquardt with bounds), `lsqnonneg` (Lawson–Hanson);
+//!   `lsqcurvefit` (Levenberg–Marquardt with bounds);
 //! * constrained: `linprog` (two-phase simplex), `quadprog` (active set), `fmincon` (SQP).
 //!
 //! Options come from `optimset` (the classic names: `TolX`, `MaxIter`, …) or `optimoptions`
