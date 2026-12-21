@@ -1,0 +1,240 @@
+# Phase 9: physical modelling — plan
+
+Status: plan, nothing built yet. Roadmap row: ARCHITECTURE.md §11, phase 9.
+
+Decided (2026-12-21): a Modelica-like component language; the first release covers the
+electrical, translational and rotational domains; every component is a block type of its own,
+drawn as its schematic symbol (a capacitor looks like a capacitor, a spring like a spring).
+
+Physical modelling adds components that are joined by **physical connections** instead of signal
+wires: a resistor, a capacitor and a motor are wired as in a schematic, and Numera works out
+the equations. It is acausal: a connection has no direction, and which equation computes which
+variable is decided by the compiler, not the user. Simulink calls this Simscape, Modelica is the
+open standard for it.
+
+## 1. What a user gets
+
+- In the block editor, palette sections per domain (Electrical, Translational, Rotational,
+  later Hydraulic and Thermal). Physical ports are drawn differently from signal ports and
+  coloured by domain; any two ports of one domain can be wired, a wire can branch, and every
+  junction is a node.
+- **Bridges** between the two worlds: sources driven by a signal (voltage source, force,
+  torque, flow) and sensors that give a signal (voltmeter, ammeter, speed, position, pressure).
+  The rest of a model (controllers, scopes, charts, firmware blocks) stays as it is.
+- Simulation, scopes, `findop`/`linearize`, real time and generated C work on models with
+  physical parts as they do now.
+- Users write their own components as equations in a small text language, in a library
+  (`.nblock`-like files), with units checked.
+
+## 2. How it fits the current simulator
+
+Facts from the code (crates/numera-sim):
+
+- The engine is causal and explicit: `Compiled::new` (engine.rs) gives every input one source,
+  sorts blocks by direct feedthrough, rejects algebraic loops, and the solvers integrate
+  x' = f(t, x) (`ode::Rhs`). There is no per-block trait: each block kind is a `match` arm in
+  `block_outputs`, `derivatives`, `zc_values`, linearize.rs's `block_lin` and codegen.rs.
+- `flatten` inlines subsystems and library blocks; `firmware::lower_for_simulation` already
+  shows the pattern of rewriting part of a model before compilation.
+- `ode::rodas4_mass_step` solves M x' = f with a constant diagonal, possibly singular M
+  (index-1 DAEs), only used by `pdepe`; pdepe.rs has a Newton for consistent initial values and
+  a reusable sparse LU on faer.
+- numera-sym (differentiation, simplification, solving) is available: numera-sim can depend on
+  it directly without a cycle.
+- Connections are directed pairs `["src:port", "dst:port"]`; the editor (model-editor.js) only
+  wires an output to an input and keeps one source per input. Block port counts live in Rust
+  (`n_inputs`/`n_outputs`) and again in JS (`nInputs`/`nOutputs`).
+- No units anywhere yet.
+
+**Design choice: lower the physical network to one causal block.** Before `Compiled::new`,
+every connected physical network is turned into equations, reduced, sorted and solved for its
+derivatives, and replaced by a single new block kind, `PhysicalNetwork`, whose inputs are the
+signals into its sources, whose outputs are its sensor signals and whose states are the
+network's chosen states. The engine, solvers, scopes, zero crossings and real time then need
+no change. This is what Modelica tools call "ODE mode": after index reduction and tearing, the
+network is an ODE whose right-hand side solves small algebraic systems by Newton where the
+equations do not give a variable directly.
+
+Alternatives considered:
+
+- **Solve the DAE directly** (residual F(t, x, x', y) = 0 with an implicit solver such as
+  Rodas4 with a mass matrix or BDF/ode15i). Fewer symbolic steps, but it changes every driver
+  (fixed step, adaptive, real time, linearize, codegen) and does not fit microcontroller code.
+  Kept as a later fallback for networks the symbolic path cannot reduce (§5, M8).
+- **Translate components into ordinary blocks** (gains, integrators, sums): only works for
+  networks that happen to be causal, which most are not.
+
+## 3. Pieces
+
+### 3.1 Domains and connections
+
+| Domain | Across | Through |
+|---|---|---|
+| Electrical | voltage `v` [V] | current `i` [A] |
+| Translational | velocity `v` [m/s] | force `f` [N] |
+| Rotational | angular velocity `w` [rad/s] | torque `t` [N·m] |
+| Hydraulic | pressure `p` [Pa] | volume flow `q` [m³/s] |
+| Thermal | temperature `T` [K] | heat flow `Q` [W] |
+
+A node gives: all across variables equal, sum of through variables zero. Each domain has a
+reference block (electrical ground, mechanical reference, …); a network without one is an
+error with a clear message.
+
+### 3.2 Component language
+
+A small text format that follows Modelica's syntax (a subset of it), so that a later
+Modelica import maps onto it:
+
+```
+component Resistor "Linear resistor"
+  port p, n : electrical
+  parameter R = 1 [Ohm] "Resistance"
+  variable v [V], i [A]
+equations
+  v = p.v - n.v
+  p.i = i
+  n.i = -i
+  v = R * i
+end
+```
+
+- `der(x)` for derivatives, `if … then … else …` for piecewise equations (events, §3.6),
+  `initial equations` and `start`/`fixed` values for initialization.
+- Parsed by a parser in numera-sim (like cond.rs), into numera-sym expressions.
+- Units: a dimension check per equation (SI base dimensions as exponent vectors), with
+  parameters given in units (`[mm]`, `[kOhm]`) and scaled to SI. Errors point at the equation.
+- The built-in libraries are written in this language, so the compiler is tested by them.
+- An `annotation` gives the editor what it needs: the symbol, where each port sits on it, and
+  which parameter is shown under it (`annotation(icon = "resistor", ports(p = left, n = right),
+  label = R)`). Built-in symbols are named; a user component can give its own SVG.
+- Files: the built-in components ship with Numera; users' own components live in a library
+  folder (as block libraries do now), one per file or several in one library file. The editor
+  gets the components, their ports and symbols from the kernel (as `list_libraries` does), not
+  from a hard-coded JS list.
+
+### 3.3 From components to equations
+
+1. **Instantiate**: every component's equations with its variables renamed per instance.
+2. **Connect**: node equations from the wiring (across equal, through sum to zero).
+3. **Alias elimination**: drop `a = b` and `a = -b`; this removes most connection equations.
+4. **Structure**: bipartite matching of equations to variables (Hopcroft–Karp); a model with
+   too many or too few equations is reported with the components involved.
+5. **Index reduction**: Pantelides' algorithm finds constraints that must be differentiated
+   (two capacitors in parallel, two inertias on a rigid shaft); numera-sym differentiates them;
+   the dummy-derivative method picks which variables stay states.
+6. **Sorting**: Tarjan's strongly connected components give the order (BLT form); a block of
+   one equation is solved symbolically for its variable when it is linear in it.
+7. **Tearing**: larger blocks (algebraic loops) are torn to few iteration variables, solved by
+   Newton at run time with a symbolic Jacobian.
+8. **Result**: a function from (t, states, inputs) to (derivatives, outputs), plus its
+   Jacobian, kept as numera-sym expressions and evaluated quickly (compiled to a small
+   instruction list, not by walking the expression tree).
+
+### 3.4 Initialization
+
+Start values for states (`fixed`) and guesses for the rest, `initial equations`, and a steady
+state option (all derivatives zero). Solved by Newton on the initialization system, as pdepe
+does, with a message naming the variables when it fails.
+
+### 3.5 In the simulator
+
+- New `BlockKind::PhysicalNetwork` created by a lowering pass next to
+  `lower_for_simulation`; `derivatives` and `block_outputs` call its compiled function.
+- Stiff networks are common (fast electrical next to slow mechanical parts): the default
+  solver for models with physical parts becomes Rodas4, with a hint when an explicit solver
+  takes very small steps.
+- Scopes can show any network variable (a current, a node voltage) by name, not only sensor
+  outputs.
+
+### 3.6 Events
+
+`if` conditions in equations become zero-crossing functions with frozen modes during a step,
+using the existing `Zc` machinery. This covers ideal diodes and switches, hard stops, backlash,
+saturation and Coulomb friction (stick–slip needs a mode change of the structure: done by
+re-solving the reduced system per mode, cached).
+
+### 3.7 Linearize and findop
+
+The network block gives exact A, B, C, D from its symbolic Jacobian (a `block_lin` arm), and
+its states take part in `trim`. Linearizing a physical plant and tuning a controller for it is
+the main use, so this comes early.
+
+### 3.8 Code generation
+
+The reduced ODE becomes C: straight-line code for the explicit parts, a fixed number of Newton
+iterations with a small dense LU for torn loops. For stiff networks on fixed step, a linearly
+implicit (Rosenbrock–Euler) step using the generated Jacobian. Checked by SIL tests against the
+simulation, as the other blocks are.
+
+### 3.9 Editor and file format
+
+- **Every component is a block type of its own**, named after the component: a model has
+  `{"id": "C1", "type": "Capacitor", "C": "10e-6"}`, not a generic block pointing at a
+  library. Built-in and user components are found by name (built-ins first, then the model's
+  and the user's library folders); `BlockKind` gets one arm for all of them that holds the name
+  and the parameters, and the lowering pass (§3.5) looks the definition up.
+- **Drawn as their symbol**, not as a box: zigzag resistor, two plates for a capacitor, coils
+  for an inductor, the ground and source symbols of a schematic; a zigzag spring, a dashpot
+  damper, a hatched reference wall, a mass block, an inertia disk, meshing gears. Electrical
+  symbols follow IEC 60617 (rectangles for resistors as an option in Settings, since US users
+  expect the zigzag). Symbols turn and mirror with the block; the parameter value is shown next
+  to it (`10 µF`, `k = 2000 N/m`).
+- Physical connections are saved apart from signal connections, as undirected links:
+  `"links": [["R1.p", "C1.p"], ["C1.n", "GND.p"]]`, with optional route data as wires have.
+  Older versions refuse such models; the release notes say so.
+- Ports: square, domain colour, any side; wires: domain colour, branch points as dots; no
+  arrows. Dragging from a physical port to a port or onto a wire makes or joins a node.
+- Palette groups per domain; components from libraries appear the same way.
+
+## 4. Libraries (first versions)
+
+- **Electrical:** resistor, capacitor, inductor, ground, voltage and current sources (constant
+  and from a signal), voltmeter, ammeter, ideal switch, diode, op-amp (ideal), DC motor
+  (electrical and rotational ports), potentiometer.
+- **Translational:** mass, spring, damper, spring–damper, reference, force source, position and
+  speed sensors, hard stop, friction.
+- **Rotational:** inertia, spring, damper, reference, torque source, speed and angle sensors,
+  ideal gear, friction, rack and pinion (rotational to translational).
+- Electrical, translational and rotational make up the first release; later **hydraulic** (pump, pipe, orifice, valve, cylinder, accumulator) and **thermal** (mass,
+  conduction, convection, radiation, heater), and converters between domains.
+
+## 5. Milestones
+
+Each one ends usable and tested, with examples; tests compare with analytic solutions or the
+same system built from ordinary blocks.
+
+| | Deliverable | Checked by |
+|---|---|---|
+| **M1 Core** | Component language, instantiation, alias elimination, matching, BLT, symbolic solving and tearing for index-1 networks; `PhysicalNetwork` block; models with `links` run in `simulate` (written by hand, no editor yet); unit checks. | RC, RLC, mass–spring–damper against exact solutions; error messages for over/under-determined networks. |
+| **M2 Index reduction and initialization** | Pantelides + dummy derivatives, consistent initialization, steady-state start. | Capacitors in parallel, rigidly coupled inertias, a Cartesian pendulum (index 3). |
+| **M3 Editor and libraries** | Components as block types drawn as their symbols, physical ports and undirected wiring in the editor, palettes per domain, the electrical, translational and rotational libraries, sources and sensors to signals, scopes on network variables. | Example models: RC filter, DC motor speed control with a physical motor, quarter-car suspension. |
+| **M4 Events** | `if` equations, diode, switch, hard stop, friction; mode changes. | Buck converter, bouncing mass on a hard stop, stick–slip. |
+| **M5 Analysis** | Exact linearization, `findop`/`trim` with network states, real time. | Linearized motor against the transfer function; margin of a loop around a physical plant. |
+| **M6 C code** | Generated C for networks (explicit and linearly implicit steps), desktop and firmware targets. | SIL tests against the simulation. |
+| **M7 More domains** | Hydraulic and thermal libraries, domain converters. | Hydraulic cylinder with valve; heated room with a thermostat. |
+| **M8 Fallback and exchange** | A DAE path (implicit solver on the residual) for networks the symbolic path cannot reduce; it also gives `ode15i` and singular mass matrices in `ode15s` (phase 1b). Optional: Modelica subset import, FMU (FMI 2/3) import and export. | Modelica Standard Library examples of the supported subset; FMU cross-checks. |
+
+M1–M3 is the first release with physical modelling that people can use (0.4.0); M4–M6 make it
+practical for power electronics and controllers on a board.
+
+## 6. Risks
+
+- **Index reduction and tearing correctness** on real models: start with the textbook cases
+  above, add every reported model as a test.
+- **Initialization** is where acausal tools most often fail: clear messages that name variables
+  and equations, a steady-state option, start values in the component dialogs.
+- **Stiffness and speed**: compiled expression evaluation, symbolic Jacobians, Rodas4 by default;
+  measure on a model with a few hundred components before 0.4.0.
+- **Symbolic engine limits**: numera-sym must solve and differentiate quickly on large systems;
+  the hash-consed DAG helps, but simplification may need limits per equation.
+- **Editor complexity**: undirected wires and nodes are a new kind of interaction in
+  model-editor.js; keep it apart from signal wiring code.
+- **File compatibility**: models with physical parts need the version that added them.
+
+## 7. Decisions
+
+1. **Component language:** Modelica-like (a subset of Modelica's syntax), as in §3.2.
+2. **First release:** electrical, translational and rotational; hydraulic and thermal follow
+   (M7).
+3. **In the editor:** each component is its own block type, drawn as its schematic symbol
+   (§3.9), not a generic library block.
