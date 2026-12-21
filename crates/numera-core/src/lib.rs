@@ -27,6 +27,7 @@ mod linalg_cmds;
 pub mod matrix;
 pub mod handles;
 pub mod notebook;
+pub mod numeric;
 pub mod options;
 pub mod optim;
 pub mod parser;

@@ -20,12 +20,15 @@ summary(T)
 
 The model is $e = b_0 + b_1 F$ with the force $F = m g$ in N and the extension $e$ in mm. Put a column of
 ones and the forces in a matrix $X$; then `X \ e` gives the least-squares solution of $X b = e$.
+`polyfit(F, e, 1)` solves the same least-squares problem for a polynomial of degree 1, with the
+coefficients highest power first: $p = [b_1, b_0]$.
 
 ```numera
 F = T.load_kg * 9.81;
 e = T.extension_mm;
-X = [ones(size(F)) F];
-b = X \ e
+p = polyfit(F, e, 1)
+b = [p(2); p(1)];
+difference = norm(b - [ones(size(F)) F] \ e)   % the same line, up to rounding
 stiffness = 1 / b(2)
 ```
 
@@ -35,7 +38,7 @@ How good is the fit? The residuals are what the line does not explain, and $R^2$
 spread in the extension the line accounts for.
 
 ```numera
-fitted = X * b;
+fitted = polyval(p, F);
 r = e - fitted;
 R2 = 1 - sum(r.^2) / sum((e - mean(e)).^2)
 rmse = sqrt(mean(r.^2))

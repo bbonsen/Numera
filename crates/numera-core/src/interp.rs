@@ -93,6 +93,7 @@ impl Interpreter {
             func_origins: HashMap::new(),
         };
         crate::builtins::register_all(&mut it);
+        crate::numeric::register(&mut it);
         crate::containers::register(&mut it);
         crate::handles::register(&mut it);
         crate::types::register(&mut it);
