@@ -1142,7 +1142,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 let j = c.dstate_offset[i] + 3 * k;
                 let _ = writeln!(
                     s,
-                    "    if (!isnan(XD[{t0}]) && t > XD[{t0}]) XD[{d0}] = ({u} - XD[{j}]) / (t - XD[{t0}]); XD[{j}] = {u}; XD[{t0}] = t;  /* {} */",
+                    "    if (!isnan(XD[{t0}]) && t > XD[{t0}]) {{ XD[{d0}] = ({u} - XD[{j}]) / (t - XD[{t0}]); }} XD[{j}] = {u}; XD[{t0}] = t;  /* {} */",
                     b.id,
                     t0 = j + 1,
                     d0 = j + 2,
