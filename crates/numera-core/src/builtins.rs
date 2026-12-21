@@ -639,10 +639,6 @@ pub fn register_all(it: &mut Interpreter) {
     it.register("chol", "R = chol(A) — Cholesky factor: upper triangular R with R' * R = A (A symmetric positive definite)", |_, a, _| {
         num(mat(&a, 0)?.chol()?)
     });
-    it.register("qr", "[Q, R] = qr(A) — thin QR decomposition: A = Q*R, Q has orthonormal columns", |_, a, nargout| {
-        let (q, r) = mat(&a, 0)?.qr()?;
-        if nargout >= 2 { Ok(vec![Value::Num(q), Value::Num(r)]) } else { num(r) }
-    });
     it.register("lu", "[L, U, P] = lu(A) — LU with partial pivoting: P*A = L*U. With two outputs, L is permuted so A = L*U.", |_, a, nargout| {
         let (l, u, p) = mat(&a, 0)?.lu()?;
         match nargout {
@@ -972,6 +968,7 @@ pub fn register_all(it: &mut Interpreter) {
     crate::strings::register(it);
 
     crate::control::register(it);
+    crate::linalg_cmds::register(it);
 }
 
 /// printf-style formatting; the format is reused until all arguments are consumed.
