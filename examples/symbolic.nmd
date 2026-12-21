@@ -43,6 +43,19 @@ Results typeset with `show`, so they read like a textbook:
 show('\int x^2 \sin x \, dx', int(x^2*sin(x), x))
 ```
 
+### Formulas in the text
+
+A text cell can show a value with `{{name}}`: the result appears typeset in the document and
+updates whenever the notebook runs again.
+
+```numera
+F = int(x^2*sin(x), x);
+area = double(int(x^2*sin(x), x, 0, pi));
+```
+
+The antiderivative is $$\int x^2 \sin x \, dx = {{F}}$$
+and the area under the curve from $0$ to $\pi$ is {{area}}.
+
 ## Equations
 
 `solve` returns exact roots where it can (linear, quadratic, up to degree 4 in radicals,

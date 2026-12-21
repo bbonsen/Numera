@@ -5,6 +5,8 @@
 //! to a paper.
 
 use crate::Interpreter;
+
+pub mod values;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -50,11 +52,18 @@ pub fn run(src: &str, interp: &mut Interpreter, fig_dir: &Path, fig_link: &str) 
     let mut cells = 0;
     let mut failed = None;
     let mut fig_n = 0;
+    // text since the last fence: `{{name}}` in it shows the values computed above it
+    let mut text = String::new();
     while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+        let Some(info) = trimmed.strip_prefix("```") else {
+            text.push_str(line);
+            text.push('\n');
+            continue;
+        };
+        flush_text(&mut out, &mut text, interp);
         out.push_str(line);
         out.push('\n');
-        let trimmed = line.trim_start();
-        let Some(info) = trimmed.strip_prefix("```") else { continue };
         let fence_is_code = is_code_fence(info);
         // copy the fenced block verbatim, collecting code if it is a cell
         let mut code = String::new();
@@ -97,7 +106,15 @@ pub fn run(src: &str, interp: &mut Interpreter, fig_dir: &Path, fig_link: &str) 
             let _ = write!(out, "{OUT_START}\n{block}{OUT_END}\n");
         }
     }
+    flush_text(&mut out, &mut text, interp);
     Ok(RunReport { markdown: out, cells, failed })
+}
+
+/// Append the text collected so far to `out`, with the values of `{{name}}` as they are now.
+fn flush_text(out: &mut String, text: &mut String, interp: &Interpreter) {
+    let (t, _) = values::substitute(text, interp, values::Mode::Export);
+    out.push_str(&t);
+    text.clear();
 }
 
 /// One notebook cell, as the desktop app edits it.
@@ -257,6 +274,17 @@ mod tests {
         let mut it2 = Interpreter::new();
         let r2 = run(&r.markdown, &mut it2, &dir, "figs").unwrap();
         assert_eq!(r.markdown, r2.markdown);
+    }
+
+    #[test]
+    fn text_shows_values_computed_above_it() {
+        let src = "Before: {{k}}.\n\n```numera\nk = 0.5;\n```\n\nGain $$K = {{k}}$$\n\n```numera\nk = [1 2];\n```\n\nNow {{k}}, `{{k}}`.\n";
+        let dir = std::env::temp_dir().join(format!("nmd_values_{}", std::process::id()));
+        let r = run(src, &mut Interpreter::new(), &dir, "figs").unwrap();
+        assert!(r.markdown.starts_with("Before: {{k}}.\n"), "{}", r.markdown);
+        assert!(r.markdown.contains("Gain $$K = 0.5$$\n"), "{}", r.markdown);
+        assert!(r.markdown.contains("Now $\\begin{bmatrix} 1 & 2 \\end{bmatrix}$, `{{k}}`."), "{}", r.markdown);
+        assert!(r.markdown.contains("```numera\nk = 0.5;\n```"));
     }
 
     #[test]
