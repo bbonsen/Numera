@@ -75,7 +75,8 @@
 //!
 //! In order, the first library with an id wins:
 //! 1. `blocks/` next to the model file (libraries shipped with a project);
-//! 2. the user library folder (Settings ▸ Block libraries; default `~/Numera/blocks`);
+//! 2. the user library folder (Settings ▸ Block libraries; default `$NUMERA_HOME/blocks`, else
+//!    `~/Numera/blocks`, next to the user's function libraries);
 //! 3. the extra folders added in the settings;
 //! 4. the folders in the `NUMERA_BLOCKS_PATH` environment variable.
 //!
@@ -377,9 +378,12 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
-/// `~/Numera/blocks`.
+/// `blocks` in the user's Numera folder: `$NUMERA_HOME/blocks`, else `~/Numera/blocks`, next to
+/// the user's function libraries (`lib`) and packages. The same rule as
+/// `numera_core::locations::blocks_dir()`; use that once both are on one branch.
 pub fn default_user_folder() -> Option<PathBuf> {
-    home_dir().map(|h| h.join("Numera").join("blocks"))
+    let home = std::env::var_os("NUMERA_HOME").filter(|h| !h.is_empty()).map(PathBuf::from).or_else(|| home_dir().map(|h| h.join("Numera")));
+    home.map(|h| h.join("blocks"))
 }
 
 fn settings_path() -> Option<PathBuf> {
