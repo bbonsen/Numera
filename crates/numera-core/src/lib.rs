@@ -21,6 +21,8 @@ pub mod tz;
 pub mod error;
 pub mod interp;
 pub mod lexer;
+pub mod linalg;
+mod linalg_cmds;
 pub mod matrix;
 pub mod handles;
 pub mod notebook;

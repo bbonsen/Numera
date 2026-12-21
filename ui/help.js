@@ -18,7 +18,8 @@
     ["Complex numbers", "i j complex real imag conj angle isreal iscomplex"],
     ["Elementary math", "abs sign sqrt exp log log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh hypot floor ceil round fix mod rem deg2rad rad2deg isnan xor isequal"],
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
-    ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol pinv expm dot cross"],
+    ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol ldl pinv expm logm sqrtm funm schur hess qz balance null orth rref subspace givens triu tril kron blkdiag sylvester linsolve lsqminnorm lsqnonneg dot cross"],
+    ["Special matrices", "toeplitz hankel vander compan hilb magic circshift"],
     ["Polynomials, integrals & ODEs", "poly roots polyval conv trapz ode45"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
     ["Typeset math", "latex show"],
@@ -228,6 +229,30 @@ m.TimeZone = "America/New_York"   % the same moment: 03:00 EDT
 tzoffset(m)                       % -04:00:00</pre>
 <p>A datetime with a time zone is a moment in time: differences and comparisons are exact across zones and
 daylight saving changes, and <code>hour</code>, <code>day</code> and <code>dateshift</code> use the local clock.</p>`,
+    },
+    {
+      id: "linalg",
+      title: "Linear algebra",
+      html: `
+<p>Solve systems with <code>A\b</code> (least squares when <code>A</code> is tall), or <code>lsqminnorm</code> for the
+minimum-norm solution of a rank-deficient system and <code>lsqnonneg</code> for nonnegative least squares.</p>
+<pre class="ex">A = [4 1 2; 1 3 0; 2 0 5];
+[Q, R, P] = qr(A);      % pivoted QR: A*P = Q*R
+[L, D, p] = ldl(A, "vector");
+[U, T] = schur(A)       % A = U*T*U'
+norm(U*T*U' - A)</pre>
+<h3>Decompositions</h3>
+<p><code>lu</code>, <code>qr</code> (full, <code>qr(A, 0)</code> economy, <code>[Q, R, P]</code> pivoted), <code>chol</code>,
+<code>ldl</code> (symmetric indefinite), <code>svd</code>, <code>eig</code> and <code>eig(A, B)</code>, <code>schur</code>
+(real quasi-triangular, or <code>schur(A, "complex")</code>), <code>hess</code>, <code>qz</code> (generalized Schur form) and
+<code>balance</code>. Spaces: <code>null</code>, <code>orth</code>, <code>rank</code>, <code>rref</code>, <code>subspace</code>.</p>
+<h3>Matrix functions</h3>
+<pre class="ex">A = [2 1; 0 3];
+X = sqrtm(A); norm(X*X - A)
+L = logm(A);  norm(expm(L) - A)
+C = funm(A, @cos)</pre>
+<p><code>sylvester(A, B, C)</code> solves <code>A*X + X*B = C</code>. Test matrices: <code>magic</code>, <code>hilb</code>,
+<code>toeplitz</code>, <code>hankel</code>, <code>vander</code>, <code>compan</code>.</p>`,
     },
     {
       id: "symbolic",
