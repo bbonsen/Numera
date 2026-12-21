@@ -231,6 +231,26 @@ pub fn rosenbrock_step(
     Some(Step { x1, f1: f2, err, dense: Dense::Ros { x0: x.to_vec(), h, k1, k2 } })
 }
 
+// Rodas4 coefficients in the transformed form (stage increments k_i already include h).
+const R4_GAMMA: f64 = 0.25;
+const R4_C: [f64; 3] = [0.386, 0.21, 0.63];
+const R4_D: [f64; 4] = [0.25, -0.1043, 0.1035, -0.0362];
+const R4_A: [&[f64]; 4] = [
+    &[1.544],
+    &[0.946_678_528_081_582_6, 0.255_701_169_898_328_4],
+    &[3.314_825_187_068_521, 2.896_124_015_972_201, 0.998_641_913_997_781_7],
+    &[1.221_224_509_226_641, 6.019_134_481_288_629, 12.537_083_329_320_87, -0.687_886_036_105_895],
+];
+const R4_CC: [&[f64]; 5] = [
+    &[-5.6688],
+    &[-2.430_093_356_833_875, -0.206_359_915_709_191_5],
+    &[-0.107_352_905_815_137_5, -9.594_562_251_023_355, -20.470_286_148_096_16],
+    &[7.496_443_313_967_647, -10.246_804_314_643_52, -33.999_903_528_199_05, 11.708_908_932_061_6],
+    &[8.083_246_795_921_522, -7.981_132_988_064_893, -31.521_594_328_743_71, 16.319_305_431_231_36, -6.058_818_238_834_054],
+];
+const R4_H1: [f64; 5] = [10.126_235_083_445_86, -7.487_995_877_610_167, -34.800_918_615_557_47, -7.992_771_707_568_823, 1.025_137_723_295_662];
+const R4_H2: [f64; 5] = [-0.676_280_339_280_125_3, 6.087_714_651_680_015, 16.430_843_208_924_78, 24.767_225_114_183_86, -6.594_389_125_716_872];
+
 /// One step of Rodas4 (Hairer & Wanner, *Solving ODEs II*, §VI.4): a 6-stage, 4th-order,
 /// stiffly accurate, L-stable Rosenbrock method with a 3rd-order embedded error estimate and
 /// a 3rd-order dense output. `jac` and `ft` are ∂f/∂x and ∂f/∂t at (t, x).
@@ -247,29 +267,9 @@ pub fn rodas4_step(
     rtol: f64,
     atol: f64,
 ) -> Option<Step> {
-    // Coefficients in the transformed form (stage increments k_i already include h).
-    const GAMMA: f64 = 0.25;
-    const C: [f64; 3] = [0.386, 0.21, 0.63];
-    const D: [f64; 4] = [0.25, -0.1043, 0.1035, -0.0362];
-    const A: [&[f64]; 4] = [
-        &[1.544],
-        &[0.946_678_528_081_582_6, 0.255_701_169_898_328_4],
-        &[3.314_825_187_068_521, 2.896_124_015_972_201, 0.998_641_913_997_781_7],
-        &[1.221_224_509_226_641, 6.019_134_481_288_629, 12.537_083_329_320_87, -0.687_886_036_105_895],
-    ];
-    const CC: [&[f64]; 5] = [
-        &[-5.6688],
-        &[-2.430_093_356_833_875, -0.206_359_915_709_191_5],
-        &[-0.107_352_905_815_137_5, -9.594_562_251_023_355, -20.470_286_148_096_16],
-        &[7.496_443_313_967_647, -10.246_804_314_643_52, -33.999_903_528_199_05, 11.708_908_932_061_6],
-        &[8.083_246_795_921_522, -7.981_132_988_064_893, -31.521_594_328_743_71, 16.319_305_431_231_36, -6.058_818_238_834_054],
-    ];
-    const H1: [f64; 5] = [10.126_235_083_445_86, -7.487_995_877_610_167, -34.800_918_615_557_47, -7.992_771_707_568_823, 1.025_137_723_295_662];
-    const H2: [f64; 5] = [-0.676_280_339_280_125_3, 6.087_714_651_680_015, 16.430_843_208_924_78, 24.767_225_114_183_86, -6.594_389_125_716_872];
-
     let n = x.len();
     // (I/(hγ) - J) k_i = f(stage) + d_i h ∂f/∂t + Σ_j (C_ij / h) k_j
-    let w = Mat::<f64>::from_fn(n, n, |r, c| if r == c { 1.0 / (h * GAMMA) } else { 0.0 } - jac[(r, c)]);
+    let w = Mat::<f64>::from_fn(n, n, |r, c| if r == c { 1.0 / (h * R4_GAMMA) } else { 0.0 } - jac[(r, c)]);
     let lu = w.partial_piv_lu();
     let solve = |rhs: Vec<f64>| -> Option<Vec<f64>> {
         let mut b = Mat::<f64>::from_fn(n, 1, |r, _| rhs[r]);
@@ -284,7 +284,7 @@ pub fn rodas4_step(
         if stage > 0 {
             // stage point: x + Σ a_ij k_j (stages 5 and 6 use the previous stage point + k)
             if stage <= 4 {
-                let a = A[stage - 1];
+                let a = R4_A[stage - 1];
                 for i in 0..n {
                     xs[i] = x[i] + a.iter().enumerate().map(|(j, a)| a * k[j][i]).sum::<f64>();
                 }
@@ -293,15 +293,15 @@ pub fn rodas4_step(
                     xs[i] += k[stage - 1][i];
                 }
             }
-            let ts = if stage <= 3 { t + C[stage - 1] * h } else { t + h };
+            let ts = if stage <= 3 { t + R4_C[stage - 1] * h } else { t + h };
             f.f(ts, &xs, &mut fs);
         }
-        let d = if stage < 4 { D[stage] } else { 0.0 };
+        let d = if stage < 4 { R4_D[stage] } else { 0.0 };
         let rhs: Vec<f64> = (0..n)
             .map(|i| {
                 let mut v = fs[i] + d * h * ft[i];
                 if stage > 0 {
-                    v += CC[stage - 1].iter().enumerate().map(|(j, c)| c / h * k[j][i]).sum::<f64>();
+                    v += R4_CC[stage - 1].iter().enumerate().map(|(j, c)| c / h * k[j][i]).sum::<f64>();
                 }
                 v
             })
@@ -314,8 +314,75 @@ pub fn rodas4_step(
     let mut f1 = vec![0.0; n];
     f.f(t + h, &x1, &mut f1);
     let comb = |hc: &[f64; 5]| -> Vec<f64> { (0..n).map(|i| (0..5).map(|j| hc[j] * k[j][i]).sum()).collect() };
-    let dense = Dense::Rodas { x0: x.to_vec(), x1: x1.clone(), q1: comb(&H1), q2: comb(&H2) };
+    let dense = Dense::Rodas { x0: x.to_vec(), x1: x1.clone(), q1: comb(&R4_H1), q2: comb(&R4_H2) };
     Some(Step { x1, f1, err, dense })
+}
+
+/// One Rodas4 step for M x' = f(t, x) with a constant diagonal mass matrix `mass`, which
+/// may have zeros (index-1 differential-algebraic equations: Rodas4 is stiffly accurate,
+/// so algebraic rows hold at the end of each step). `solve` solves
+/// (M/(hγ) - J) k = r for the caller's factorization of that matrix, built with
+/// [`rodas4_gamma`]; `ft` is ∂f/∂t. Returns `None` if a solve failed.
+#[allow(clippy::too_many_arguments)]
+pub fn rodas4_mass_step(
+    f: &mut dyn Rhs,
+    t: f64,
+    x: &[f64],
+    f0: &[f64],
+    mass: &[f64],
+    solve: &dyn Fn(&[f64]) -> Option<Vec<f64>>,
+    ft: &[f64],
+    h: f64,
+    rtol: f64,
+    atol: f64,
+) -> Option<Step> {
+    let n = x.len();
+    let mut k: Vec<Vec<f64>> = Vec::with_capacity(6);
+    let mut fs = f0.to_vec();
+    let mut xs = vec![0.0; n];
+    for stage in 0..6 {
+        if stage > 0 {
+            if stage <= 4 {
+                let a = R4_A[stage - 1];
+                for i in 0..n {
+                    xs[i] = x[i] + a.iter().enumerate().map(|(j, a)| a * k[j][i]).sum::<f64>();
+                }
+            } else {
+                for i in 0..n {
+                    xs[i] += k[stage - 1][i];
+                }
+            }
+            let ts = if stage <= 3 { t + R4_C[stage - 1] * h } else { t + h };
+            f.f(ts, &xs, &mut fs);
+        }
+        let d = if stage < 4 { R4_D[stage] } else { 0.0 };
+        let rhs: Vec<f64> = (0..n)
+            .map(|i| {
+                let mut v = fs[i] + d * h * ft[i];
+                if stage > 0 && mass[i] != 0.0 {
+                    v += mass[i] * R4_CC[stage - 1].iter().enumerate().map(|(j, c)| c / h * k[j][i]).sum::<f64>();
+                }
+                v
+            })
+            .collect();
+        let ki = solve(&rhs)?;
+        if ki.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        k.push(ki);
+    }
+    let x1: Vec<f64> = (0..n).map(|i| xs[i] + k[5][i]).collect();
+    let err = err_norm(&k[5], x, &x1, rtol, atol);
+    let mut f1 = vec![0.0; n];
+    f.f(t + h, &x1, &mut f1);
+    let comb = |hc: &[f64; 5]| -> Vec<f64> { (0..n).map(|i| (0..5).map(|j| hc[j] * k[j][i]).sum()).collect() };
+    let dense = Dense::Rodas { x0: x.to_vec(), x1: x1.clone(), q1: comb(&R4_H1), q2: comb(&R4_H2) };
+    Some(Step { x1, f1, err, dense })
+}
+
+/// Rodas4's γ: the iteration matrix of [`rodas4_mass_step`] is M/(hγ) - J.
+pub fn rodas4_gamma() -> f64 {
+    R4_GAMMA
 }
 
 #[cfg(test)]

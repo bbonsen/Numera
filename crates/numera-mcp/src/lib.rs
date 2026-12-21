@@ -47,6 +47,9 @@ fn value_to_json(v: &Value) -> Json {
         }
         Value::Sym(m) if m.is_scalar() => json!(m.data[0].to_string()),
         Value::Sym(m) => json!((0..m.rows).map(|r| (0..m.cols).map(|c| m.get(r, c).to_string()).collect::<Vec<_>>()).collect::<Vec<_>>()),
+        // sparse: the size and the non-zeros as 1-based (row, col, value) triplets
+        Value::Sparse(sp) => json!({ "sparse": true, "rows": sp.rows, "cols": sp.cols, "nnz": sp.nnz(),
+            "entries": sp.triplets().iter().take(10_000).map(|&(r, c, x)| json!([r + 1, c + 1, x])).collect::<Vec<_>>() }),
         Value::Typed(t) => {
             let mut j = value_to_json(&Value::Num(t.m.clone()));
             if let Some(o) = j.as_object_mut() {

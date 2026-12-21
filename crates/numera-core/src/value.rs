@@ -48,6 +48,8 @@ pub enum Value {
     Time(Rc<crate::time::TimeArray>),
     /// Integer (`int8` … `uint64`) or `single` array.
     Typed(Rc<crate::numtype::TypedArray>),
+    /// Real sparse matrix (`sparse`, `speye`, `spdiags`), compressed sparse columns.
+    Sparse(Rc<crate::sparse::SparseMatrix>),
 }
 
 /// Text from character codes (codes that are not characters become `?`).
@@ -127,6 +129,7 @@ impl Value {
             Value::Cell(_) => "cell",
             Value::Time(t) => t.kind.name(),
             Value::Typed(t) => t.class.name(),
+            Value::Sparse(_) => "double",
         }
     }
     /// Numeric view. Strings convert to their character codes, as in MATLAB.
@@ -134,6 +137,7 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => Ok(m.clone()),
             Value::Typed(t) => Ok(t.m.clone()),
+            Value::Sparse(s) => Ok(s.dense().clone()),
             Value::Str(s) | Value::Char(s) => Ok(char_codes(s)),
             Value::CharMat(m) => Ok(m.clone()),
             Value::Strs(_) => Err(crate::strings::not_a_number()),
@@ -151,6 +155,7 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => Ok(m),
             Value::Typed(t) => Ok(&t.m),
+            Value::Sparse(s) => Ok(s.dense()),
             Value::Str(_) | Value::Strs(_) | Value::Char(_) | Value::CharMat(_) => Err(Error::msg(format!("Expected a number or matrix, got a {}", self.type_name()))),
             Value::Handle(_) => Err(handle_as_number(self)),
             Value::Func(_) => Err(Error::msg("Expected a number or matrix, got a function handle")),
@@ -180,6 +185,7 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => !m.is_empty() && m.data.iter().all(|&x| x != 0.0),
             Value::Typed(t) => !t.m.is_empty() && t.m.data.iter().all(|&x| x != 0.0),
+            Value::Sparse(s) => s.rows * s.cols > 0 && s.nnz() == s.rows * s.cols,
             Value::Str(s) => !s.is_empty(),
             Value::Char(s) => !s.is_empty() && !s.contains('\0'),
             Value::CharMat(m) => !m.is_empty() && m.data.iter().all(|&c| c != 0.0),
@@ -208,6 +214,7 @@ impl Value {
         match self {
             Value::Num(m) | Value::Bool(m) => (m.rows, m.cols),
             Value::Typed(t) => (t.m.rows, t.m.cols),
+            Value::Sparse(s) => (s.rows, s.cols),
             Value::Str(_) => (1, 1),
             // MATLAB: a map is Count×1, so isempty and length count its entries
             Value::Handle(h) => match &*h.borrow() {
@@ -246,6 +253,7 @@ impl Value {
             Value::Complex(z) => crate::complex::display(z, name),
             Value::Time(t) => crate::time::display(t, name),
             Value::Typed(t) => crate::numtype::display(t, name),
+            Value::Sparse(s) => crate::sparse::display(s, name),
             Value::Num(m) | Value::Bool(m) if m.is_nd() && !m.is_empty() => crate::nd::display_pages(m, name, fmt_num),
             Value::Num(m) | Value::Bool(m) if m.is_empty() => format!("{name} = []({})\n", m.dims().iter().map(usize::to_string).collect::<Vec<_>>().join("×")),
             Value::Num(m) | Value::Bool(m) if m.is_scalar() => format!("{name} = {}\n", fmt_num(m.data[0])),

@@ -39,6 +39,7 @@ pub mod parser;
 pub mod plot;
 pub mod search_path;
 pub mod signal;
+pub mod sparse;
 mod plot_cmds;
 pub mod imaging;
 pub mod symbolic;

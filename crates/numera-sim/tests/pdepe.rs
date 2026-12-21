@@ -1,0 +1,173 @@
+//! pdepe and pdeval (roadmap phase 8) against closed-form solutions: the heat equation
+//! with a sine initial condition (Dirichlet and Neumann ends, slab and sphere), a 1-D
+//! Poisson problem as an elliptic equation (c = 0), and MATLAB's output shapes.
+
+use numera_core::{Interpreter, Value};
+
+fn interp() -> Interpreter {
+    let mut it = Interpreter::new();
+    numera_sim::register(&mut it);
+    it
+}
+
+fn run(it: &mut Interpreter, code: &str) {
+    it.eval(code).unwrap_or_else(|e| panic!("{code}: {e}"));
+}
+
+fn num(it: &Interpreter, var: &str) -> Vec<f64> {
+    match it.get_var(var) {
+        Some(Value::Num(m)) | Some(Value::Bool(m)) => m.data.clone(),
+        v => panic!("{var} = {v:?}"),
+    }
+}
+
+fn scalar(it: &Interpreter, var: &str) -> f64 {
+    num(it, var)[0]
+}
+
+const HEAT: &str = r#"
+    heat = @(x, t, u, dudx) deal(1, dudx, 0);
+    dirichlet = @(xl, ul, xr, ur, t) deal(ul, 0, ur, 0);
+    o = odeset("RelTol", 1e-8, "AbsTol", 1e-10);
+    t = linspace(0, 0.5, 6);
+"#;
+
+/// uₜ = uₓₓ, u(0) = u(1) = 0, u(x, 0) = sin(πx): u = exp(−π²t) sin(πx). The error is
+/// O(h²) in space: halving h divides it by about 4.
+#[test]
+fn heat_equation_matches_the_closed_form_at_second_order() {
+    let mut it = interp();
+    run(&mut it, HEAT);
+    let mut errs = Vec::new();
+    for n in [11, 21, 41] {
+        run(
+            &mut it,
+            &format!(
+                "x = linspace(0, 1, {n}); sol = pdepe(0, heat, @(x) sin(pi*x), dirichlet, x, t, o);
+                 ex = exp(-pi^2*t') * sin(pi*x); err = max(abs(sol(:) - ex(:)));"
+            ),
+        );
+        errs.push(scalar(&it, "err"));
+    }
+    assert!(errs[2] < 3e-4, "{errs:?}");
+    for w in errs.windows(2) {
+        let ratio = w[0] / w[1];
+        assert!((3.5..4.5).contains(&ratio), "convergence ratio {ratio} from {errs:?}");
+    }
+}
+
+/// Default tolerances (RelTol 1e-3) still give a few digits, and the shapes are MATLAB's.
+#[test]
+fn default_tolerances_and_output_shapes() {
+    let mut it = interp();
+    run(&mut it, HEAT);
+    run(
+        &mut it,
+        "x = linspace(0, 1, 21); [sol, tsol] = pdepe(0, heat, @(x) sin(pi*x), dirichlet, x, t);
+         [r, c] = size(sol); nt = numel(tsol);
+         ex = exp(-pi^2*t') * sin(pi*x); err = max(abs(sol(:) - ex(:)));
+         [u, du] = pdeval(0, x, sol(end, :), [0.25 0.5]);
+         ue = exp(-pi^2*0.5) * sin(pi*[0.25 0.5]);",
+    );
+    assert_eq!((scalar(&it, "r"), scalar(&it, "c"), scalar(&it, "nt")), (6.0, 21.0, 6.0));
+    assert!(scalar(&it, "err") < 3e-3, "err {}", scalar(&it, "err"));
+    let (u, ue, du) = (num(&it, "u"), num(&it, "ue"), num(&it, "du"));
+    for i in 0..2 {
+        assert!((u[i] - ue[i]).abs() < 3e-3, "{u:?} vs {ue:?}");
+    }
+    // the slope at the peak is ~0 (linear interpolation: within one interval's change)
+    assert!(du[1].abs() < 0.05, "{du:?}");
+}
+
+/// Insulated ends (p = 0, q = 1): u(x, 0) = cos(πx) decays as exp(−π²t) cos(πx).
+#[test]
+fn neumann_ends() {
+    let mut it = interp();
+    run(&mut it, HEAT);
+    run(
+        &mut it,
+        "x = linspace(0, 1, 41);
+         sol = pdepe(0, heat, @(x) cos(pi*x), @(xl, ul, xr, ur, t) deal(0, 1, 0, 1), x, t, o);
+         ex = exp(-pi^2*t') * cos(pi*x); err = max(abs(sol(:) - ex(:)));",
+    );
+    assert!(scalar(&it, "err") < 1e-3, "err {}", scalar(&it, "err"));
+}
+
+/// The sphere (m = 2): u = exp(−π²t) sin(πr)/r with u(1) = 0 and symmetry at r = 0.
+#[test]
+fn sphere_with_symmetry_at_the_origin() {
+    let mut it = interp();
+    run(&mut it, HEAT);
+    let mut errs = Vec::new();
+    for n in [21, 41] {
+        run(
+            &mut it,
+            &format!(
+                "r = linspace(0, 1, {n});
+                 sol = pdepe(2, heat, @(r) pi*(r == 0) + sin(pi*r)./(r + (r == 0)), @(rl, ul, rr, ur, t) deal(0, 1, ur, 0), r, t, o);
+                 ex = exp(-pi^2*t') * [pi, sin(pi*r(2:end))./r(2:end)]; err = max(abs(sol(:) - ex(:)));"
+            ),
+        );
+        errs.push(scalar(&it, "err"));
+    }
+    assert!(errs[1] < 2e-3 && errs[0] / errs[1] > 3.5, "{errs:?}");
+}
+
+/// An elliptic equation (c = 0) gives algebraic equations only: 0 = uₓₓ + π² sin(πx) with
+/// u = 0 at both ends is the 1-D Poisson problem u = sin(πx), at every time.
+#[test]
+fn elliptic_poisson_problem() {
+    let mut it = interp();
+    run(
+        &mut it,
+        "x = linspace(0, 1, 41);
+         sol = pdepe(0, @(x, t, u, dudx) deal(0, dudx, pi^2*sin(pi*x)), @(x) 0, @(xl, ul, xr, ur, t) deal(ul, 0, ur, 0), x, [0 0.5 1]);
+         err = max(max(abs(sol(2:end, :) - sin(pi*x))));",
+    );
+    let h: f64 = 1.0 / 40.0;
+    assert!(scalar(&it, "err") < 2.0 * h * h, "err {}", scalar(&it, "err"));
+}
+
+/// MATLAB's two-equation example: one Dirichlet and one Neumann condition per end,
+/// a stiff coupling term; sol is nt×nx×2 and the Dirichlet values hold.
+#[test]
+fn system_of_two_equations() {
+    let mut it = interp();
+    run(
+        &mut it,
+        r#"
+        function [c, f, s] = pde2(x, t, u, dudx)
+          c = [1; 1]; f = [0.024; 0.17] .* dudx; y = u(1) - u(2);
+          F = exp(5.73*y) - exp(-11.47*y); s = [-F; F];
+        end
+        function [pl, ql, pr, qr] = bc2(xl, ul, xr, ur, t)
+          pl = [0; ul(2)]; ql = [1; 0]; pr = [ur(1) - 1; 0]; qr = [0; 1];
+        end
+        x = linspace(0, 1, 20); t = [0 0.005 0.01 0.05 0.1 0.5 1 1.5 2];
+        sol = pdepe(0, @pde2, @(x) [1; 0], @bc2, x, t);
+        d = size(sol);
+        u2left = max(abs(sol(2:end, 1, 2)));
+        u1right = max(abs(sol(2:end, end, 1) - 1));
+        mid = sol(end, 10, 1);
+    "#,
+    );
+    assert_eq!(num(&it, "d"), vec![9.0, 20.0, 2.0]);
+    assert!(scalar(&it, "u2left") < 1e-8 && scalar(&it, "u1right") < 1e-8);
+    let mid = scalar(&it, "mid");
+    assert!(mid > 0.2 && mid < 0.6, "u1(0.5, 2) = {mid}");
+}
+
+#[test]
+fn argument_errors() {
+    let mut it = interp();
+    run(&mut it, HEAT);
+    for (code, want) in [
+        ("pdepe(3, heat, @(x) 0, dirichlet, linspace(0,1,5), t)", "m must be"),
+        ("pdepe(0, heat, @(x) 0, dirichlet, [0 1], t)", "at least 3"),
+        ("pdepe(0, heat, @(x) 0, dirichlet, linspace(0,1,5), [0 1])", "at least 3"),
+        ("pdepe(0, heat, @(x) 0, dirichlet, [0 0.5 0.4 1], t)", "increasing"),
+    ] {
+        let e = it.eval(code).unwrap_err().to_string();
+        assert!(e.contains(want), "{code}: {e}");
+    }
+}
