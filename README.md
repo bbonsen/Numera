@@ -30,7 +30,7 @@ and an MCP server for AI agents.**
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures |
 | Export | Notebooks to **PDF** (typeset with Typst, built in: no TeX needed) and **ODT** for LibreOffice/Word with editable formulas, from `numera notebook export` or the app's **Export…** button |
 | Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, multiport switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, transport delay, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, display, LED, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (substates, parallel states, history junctions, transitions with events, guards, `after`/`every`, entry/during/exit actions, local and output events between states and charts, exactly located triggers); parameters may be workspace expressions; linearization (`findop`/`trim` operating points, `linearize` to an `ss` between linearization points, exact delays; `frestimate` by simulation) |
-| Block editor | Graphical editor for `.nmodel.json` in the app: searchable block library with icons, drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor (nested and parallel states, the active states animated after a run), undo, pan/zoom, Simulate (plots that update while it runs, with Stop) and Generate C; several diagrams in tabs; blocks turn in quarter turns (R); select several blocks (Shift click or drag) and copy, cut and paste them with their wires; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
+| Block editor | Graphical editor for `.nsim` in the app: searchable block library with icons, drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor (nested and parallel states, the active states animated after a run), undo, pan/zoom, Simulate (plots that update while it runs, with Stop) and Generate C; several diagrams in tabs; blocks turn in quarter turns (R); select several blocks (Shift click or drag) and copy, cut and paste them with their wires; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
 | Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial, I²C, SPI and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
@@ -142,8 +142,8 @@ take complex poles such as `[-1+2i, -1-2i]` (and the older `[re im]` rows).
 
 ```bash
 cd examples
-numera sim motor_speed.nmodel.json --plot speed.svg --csv speed.csv
-numera codegen motor_speed.nmodel.json -o firmware
+numera sim motor_speed.nsim --plot speed.svg --csv speed.csv
+numera codegen motor_speed.nsim -o firmware
 cc -std=c99 -O2 -o firmware/test firmware/main.c firmware/motor_speed.c -lm && ./firmware/test
 ```
 
@@ -155,7 +155,7 @@ On a microcontroller: call `motor_speed_init()` once, then from a timer interrup
 compiles as it is (CMake and `arm-none-eabi-gcc`) and runs the model from a timer interrupt:
 
 ```bash
-numera codegen motor_drive.nmodel.json -o drive
+numera codegen motor_drive.nsim -o drive
 cmake -S drive -B drive/build && cmake --build drive/build --target flash
 ```
 
@@ -180,12 +180,12 @@ they have not been run on real boards yet.
 On the **Raspberry Pi 4** the project is a Linux program (pins are named `GPIO17`): a real-time loop
 that uses the kernel's GPIO, PWM and SocketCAN interfaces, with a `systemd` service that starts it
 with the Pi and restarts it if it hangs. It builds on the Pi or cross-compiled. The Pi has no analog
-inputs, and CAN needs an add-on board. Try `examples/pi_lamp.nmodel.json`.
+inputs, and CAN needs an add-on board. Try `examples/pi_lamp.nsim`.
 
 An `encoder` gives the angle and speed of a motor or wheel. On an STM32 a timer counts every edge; on
 the Pi Linux does, which suits slower encoders. The serial blocks exchange lines of numbers as plain
 text (`1.5,20`), so a serial terminal, a plotter or a short Python script can follow and steer a
-running model. `examples/servo.nmodel.json` is a position control with both.
+running model. `examples/servo.nsim` is a position control with both.
 
 **I²C and SPI** reach sensors and converters outside the chip: the Pi's missing analog inputs, an IMU or a
 DAC. `i2c_read` reads bytes from a device (after a register, if given) every step, and `spi_read` sends a
@@ -193,7 +193,7 @@ command and reads the answer; `i2c_write` and `spi_write` send their inputs. Sig
 a CAN message, in DBC notation, and `setup` lists bytes written once at start-up, such as a converter's
 configuration. A device that does not answer makes the block's `new` output 0 and `timed_out` 1 after its
 time-out, while the rest of the program goes on. Numera refuses transfers that would take more than half
-of a step. `examples/converters.nmodel.json` reads an ADS1115 converter over I²C and drives an MCP4921 DAC
+of a step. `examples/converters.nsim` reads an ADS1115 converter over I²C and drives an MCP4921 DAC
 over SPI.
 
 **Live tuning** changes parameters and shows signals while the program runs on the board. Switch it on
@@ -203,7 +203,7 @@ in the diagram goes to the board at once, and the scopes show what the board com
 command line:
 
 ```bash
-numera tune motor_drive.nmodel.json --set control.kp=0.05 --watch 5 --csv step.csv
+numera tune motor_drive.nsim --set control.kp=0.05 --watch 5 --csv step.csv
 ```
 
 The change lasts until the board restarts; save the diagram and flash again to keep it. Numera checks
@@ -213,12 +213,12 @@ cannot yet. Live tuning needs the serial port for itself, so it does not go toge
 blocks, and it does not work on Windows yet. It has been tested with the generated program running on
 a computer, not on a real board.
 
-From the language: `[t, y, names] = simulate("motor_speed.nmodel.json")`.
+From the language: `[t, y, names] = simulate("motor_speed.nsim")`.
 
-More examples: `digital_control.nmodel.json` (a sampled PI controller in a subsystem, with
-code generation), `bouncing_ball.nmodel.json` (adaptive solver, an integrator reset by a
-zero-crossing event), `cruise_control.nmodel.json` (a 2-D engine map, rate limiter and a
-muxed scope) and `thermostat.nmodel.json` (a state-machine chart with a guard, timers and a
+More examples: `digital_control.nsim` (a sampled PI controller in a subsystem, with
+code generation), `bouncing_ball.nsim` (adaptive solver, an integrator reset by a
+zero-crossing event), `cruise_control.nsim` (a 2-D engine map, rate limiter and a
+muxed scope) and `thermostat.nsim` (a state-machine chart with a guard, timers and a
 reset event, a script block, and parameters from the model's `init` code).
 
 **Parameters from the workspace.** Any parameter can be an expression, such as
@@ -243,26 +243,27 @@ Transitions may also have an `event` (a signal edge on an extra input), `every: 
 `history` junction (`shallow` or `deep`); actions `send(name)` local events to the chart's own
 states or output events to other charts (read there with a `count` input event); `"exact": true`
 runs the chart at the instant an event, guard or timer fires (the solver's zero-crossing
-detection). See `examples/traffic_light.nmodel.json`. Scalar script and chart code is
+detection). See `examples/traffic_light.nsim`. Scalar script and chart code is
 translated to C by `numera codegen`.
 
 **Linearization.** Mark linearization points on signals (`"linearization": [{ "signal": "motor",
 "type": "loop" }]`, or select a wire in the editor), then
 
 ```
->> op = findop("motor_speed.nmodel.json");          % a steady state (or findop(model, t), trim(model, spec))
->> [L, info] = linearize("motor_speed.nmodel.json", op);
+>> op = findop("motor_speed.nsim");          % a steady state (or findop(model, t), trim(model, spec))
+>> [L, info] = linearize("motor_speed.nsim", op);
 >> margin(L), bode(L)
->> P = linearize("pendulum.nmodel.json", "torque", "angle", op);   % or name the inputs and outputs
+>> P = linearize("pendulum.nsim", "torque", "angle", op);   % or name the inputs and outputs
 ```
 
 Each block is linearized exactly where its derivative is known (finite differences for script
 blocks), `transport_delay` blocks stay exact delays, and discrete and continuous parts are brought
 to one sample time. In the editor, **Linearize** shows the Bode diagram, margins and poles.
 
-In the desktop app (or `numera web`), **Open…** a `.nmodel.json` file or press **New model** to
+In the desktop app (or `numera web`), **Open…** a `.nsim` file or press **New model** to
 edit it graphically: drag blocks from the palette, drag from an output port to an input port
 to wire them, double-click a subsystem or a chart to open it, then **▶ Simulate** or **Generate C**.
+Model files are JSON inside; older `.nmodel.json` files still open, and saving one offers `.nsim`.
 
 A model file looks like this (`pos` is only used by the editor):
 
@@ -331,7 +332,7 @@ crates/numera-kernel JSON command API shared by the desktop app and browser mode
 crates/numera-cli    the `numera` binary (REPL, scripts, notebooks, sim, codegen, web, mcp)
 crates/numera-app    the desktop app (Tauri)
 ui/                  the app's interface (plain HTML/CSS/JS, no build step)
-examples/            intro.nm, paper.nmd, motor_speed / digital_control / bouncing_ball / cruise_control / thermostat .nmodel.json
+examples/            intro.nm, paper.nmd, motor_speed / digital_control / bouncing_ball / cruise_control / thermostat .nsim
 ```
 
 ```bash

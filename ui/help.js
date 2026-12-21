@@ -526,7 +526,7 @@ See <code>examples/signals.nmd</code>.</p>`,
       id: "simulation",
       title: "Simulation & C code",
       html: `
-<p>Block diagrams (<code>.nmodel.json</code>) open in the graphical editor: drag blocks from the palette,
+<p>Block diagrams (<code>.nsim</code>; older <code>.nmodel.json</code> files open too) open in the graphical editor: drag blocks from the palette,
 wire ports together, set parameters, then <b>Simulate</b> or <b>Generate C</b>. Double-click a subsystem to open it.</p>
 <p><b>Notebook | Simulation</b> at the top (or <kbd>${MOD}</kbd>+<kbd>E</kbd>) switches between the two; the diagram and a running
 simulation stay open. <b>Separate window</b> moves the diagram to a window of its own, and closing that window brings it back.
@@ -537,24 +537,24 @@ against the diagram; parameters holding code are marked. <b>Apply</b> makes the 
 diagram as it is. Nothing changes without that click.</p>
 <p>Solvers: fixed-step Euler and RK4, adaptive Dormand–Prince, and stiff Rosenbrock and Rodas4, with
 zero-crossing detection for switches, saturation and resets.</p>
-<pre>[t, Y, names] = simulate("motor_speed.nmodel.json");
+<pre>[t, Y, names] = simulate("motor_speed.nsim");
 plot(t, Y(:, 1))</pre>
 <p><b>Linearizing.</b> Select a wire and set its <b>Linearization point</b>: an input, an output, or a loop transfer
 (the loop is opened there, ready for <code>margin</code>). <b>Linearize</b> shows the Bode diagram, margins and poles at the
 initial state, a steady state or a simulated time, and puts the system into the workspace as <code>linsys</code>. In code:</p>
-<pre>op = findop("motor_speed.nmodel.json");      % steady state; findop(model, t) takes a simulated time
-L = linearize("motor_speed.nmodel.json", op);  % between the model's linearization points
+<pre>op = findop("motor_speed.nsim");      % steady state; findop(model, t) takes a simulated time
+L = linearize("motor_speed.nsim", op);  % between the model's linearization points
 margin(L)
-H = frestimate("motor_speed.nmodel.json", logspace(-1, 2, 20));  % by simulation, at the same points</pre>
+H = frestimate("motor_speed.nsim", logspace(-1, 2, 20));  % by simulation, at the same points</pre>
 <p><b>State charts.</b> Double-click a state-machine block to edit it. Drop a state onto another (or drag it there) to make it a
 substate; a state with substates has <b>exclusive</b> substates (one active, starting at the initial one) or <b>parallel</b> ones
 (all active, dashed borders), and a <b>history</b> junction (H: resume the last substate, H*: all of them). Actions can
 <code>send(name)</code> a <b>local</b> event, taken by the other states in the same step, or an <b>output</b> event, an output port that
 another chart reads with a <b>count</b> input event. <b>Exact triggers</b> runs the chart at the instant an event, a guard or a timer
 fires instead of the next sample. After a simulation the chart shows the active states; the bar at its top plays the run.
-See <code>examples/traffic_light.nmodel.json</code>.</p>
-<p>From the command line: <code>numera sim model.nmodel.json --plot out.svg</code> and
-<code>numera codegen model.nmodel.json -o firmware/</code> (plain C99 for microcontrollers).</p>
+See <code>examples/traffic_light.nsim</code>.</p>
+<p>From the command line: <code>numera sim model.nsim --plot out.svg</code> and
+<code>numera codegen model.nsim -o firmware/</code> (plain C99 for microcontrollers).</p>
 <p><b>Programs for a board.</b> Choose a <b>Board</b> in the model's settings (click the background) and use the blocks of
 the <b>Hardware</b> group: digital and analog inputs, digital and PWM outputs, encoders,
 serial lines of numbers, CAN messages, and devices on the I²C and SPI buses such as converters and sensors. <b>Generate C</b> then makes a
@@ -562,15 +562,15 @@ complete project that builds with CMake: firmware for an STM32 board, or a Linux
 build and start it. Clashes between
 pins or timers show in the model's settings. Write your own code in <code>src/user.c</code>, which is never overwritten.</p>
 <p>Set <b>simulation input</b> on a hardware input to feed it from a model of your machine: the loop closes in the simulator,
-and that part of the diagram stays out of the firmware. See <code>examples/motor_drive.nmodel.json</code>.</p>
+and that part of the diagram stays out of the firmware. See <code>examples/motor_drive.nsim</code>.</p>
 <p><b>I²C and SPI.</b> <b>I²C read</b> reads bytes from a device's address (after a register) every step; <b>SPI read</b> sends a command
 while its chip select pin is low and reads the answer; the write blocks send their inputs. Signals are written as in a DBC file, with the
-bytes numbered from the first; <b>Setup</b> holds bytes written once at start-up. See <code>examples/converters.nmodel.json</code>.</p>
+bytes numbered from the first; <b>Setup</b> holds bytes written once at start-up. See <code>examples/converters.nsim</code>.</p>
 <p><b>Live tuning.</b> Set <b>Live tuning</b> to yes in the model's board settings, generate and flash the program, and press
 <b>Live tuning</b> above the diagram. Choose the serial port and connect: from then on each change of a parameter in the diagram
 goes to the board at once, and the plots show what the board computes. <b>Send the diagram's values</b> and <b>Keep the board's values</b>
 appear when the two differ. A restarted board has the values it was flashed with, so flash again to keep changes.
-On the command line: <code>numera tune model.nmodel.json</code>.</p>`,
+On the command line: <code>numera tune model.nsim</code>.</p>`,
     },
     {
       id: "export",

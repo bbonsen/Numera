@@ -27,14 +27,14 @@ plot(t, y, "title", "Open-loop step (1 V)", "xlabel", "time [s]", "ylabel", "spe
 
 ## Closed loop with a PI controller
 
-The block diagram in `motor_speed.nmodel.json` closes the loop with a PI controller and a
+The block diagram in `motor_speed.nsim` closes the loop with a PI controller and a
 ±12 V voltage limit. We simulate it from the notebook:
 
 ```numera
-[t, Y, names] = simulate("motor_speed.nmodel.json");
+[t, Y, names] = simulate("motor_speed.nsim");
 disp(names)
 plot(t, Y(:, 1), "title", "Closed-loop speed", "xlabel", "time [s]", "ylabel", "speed [rpm]")
 fprintf("final speed: %.2f rpm\n", Y(end, 1));
 ```
 
-The same model generates firmware with `numera codegen motor_speed.nmodel.json`.
+The same model generates firmware with `numera codegen motor_speed.nsim`.

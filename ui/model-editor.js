@@ -1,4 +1,5 @@
-// Numera graphical block-diagram editor for .nmodel.json files.
+// Numera graphical block-diagram editor for .nsim model files (JSON inside; older
+// .nmodel.json files open too and are saved under .nsim).
 // Plain JavaScript, no build step. Uses `call`, `toast`, `pickSavePath` and
 // `setWindowTitle` from app.js, and the kernel commands open_model, save_model,
 // check_model, simulate_model_start/_poll/_stop (live plots) and codegen_model.
@@ -9,6 +10,10 @@
 "use strict";
 
 (function () {
+  // Model files: `.nsim`; the older `.nmodel.json` name still opens.
+  const MODEL_EXT = ".nsim";
+  const OLD_MODEL_EXT = /\.nmodel\.json$/i;
+
   // ------------------------------------------------------------ block catalog
   // Defaults for new blocks, grouped as in the palette. Optional parameters (ts, reset)
   // are edited in the properties panel but not created by default.
@@ -274,6 +279,8 @@
     spi_read: label("SPI", 9.5, 8) + path("M3 13h18M3 16.5h18M3 20h18"),
     spi_write: label("SPI", 9.5, 8) + path("M3 13h18M3 16.5h18M3 20h18"),
   };
+  /** The icon drawn inside a rectangular block, if it has one (the LED and the display show their value). */
+  const blockIcon = (b) => (b.type === "led" || b.type === "display" ? "" : ICONS[b.type] || "");
   const iconSvg = (type) => `<svg class="me-icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[type] || ICONS.subsystem}</svg>`;
   // blocks without a value worth reading show their icon in the diagram instead
   const ICON_ONLY = new Set(["scope", "xy_scope", "terminator", "derivative", "inport", "outport", "product", "abs", "sign", "mux", "demux", "zoh", "state_space"]);
@@ -565,7 +572,7 @@
     changed();
   }
   const changed = () => document.dispatchEvent(new CustomEvent("model-changed"));
-  const fileName = () => (st.path ? st.path.split(/[\\/]/).pop() : `${st.model?.name || "model"}.nmodel.json`);
+  const fileName = () => (st.path ? st.path.split(/[\\/]/).pop() : `${st.model?.name || "model"}.nsim`);
 
   // ------------------------------------------------------------ connections
   function parseEnd(s) {
@@ -1035,8 +1042,12 @@
       } else {
         svgEl("rect", { class: "body", width: w, height: h, rx: b.type === "subsystem" ? 3 : 7 }, g);
         if (b.type === "subsystem") svgEl("rect", { class: "body", x: 4, y: 4, width: w - 8, height: h - 8, rx: 2, "fill-opacity": 0 }, g);
-        const kind = svgEl("text", { class: "kind", x: w / 2, y: 13, "text-anchor": "middle" }, g);
-        kind.textContent = clip(LABEL[b.type] || b.type, Math.round(w / 6));
+        // the palette's icon names the block (its type is in the tooltip); blocks without
+        // one, and the LED and the display, keep the name as a title line
+        if (!blockIcon(b)) {
+          const kind = svgEl("text", { class: "kind", x: w / 2, y: 13, "text-anchor": "middle" }, g);
+          kind.textContent = clip(LABEL[b.type] || b.type, Math.round(w / 6));
+        }
       }
       if (b.type === "led") {
         const r = Math.max(6, Math.min(w, h - 14) / 2 - 7), c = ledColor(b);
@@ -1044,14 +1055,39 @@
         lamp.style.fill = c.color;
         if (c.lit) lamp.style.filter = `drop-shadow(0 0 ${Math.round(r / 2)}px ${c.color})`;
       }
-      if (!round && !tri && ICON_ONLY.has(b.type)) {
-        const icon = Math.max(22, Math.min(w - 14, h - 22, 200)); // as large as the block allows
-        const ic = svgEl("svg", { class: "me-icon", viewBox: "0 0 24 24", x: (w - icon) / 2, y: (h + 16 - icon) / 2, width: icon, height: icon }, g);
-        ic.innerHTML = ICONS[b.type];
-      }
-      if (!round && !tri && b.type !== "led") {
+      if (!round && !tri && blockIcon(b)) {
+        const hh = headerH(b);
+        const text = ICON_ONLY.has(b.type) ? "" : summary(b);
+        // a turned block may have ports on its top or bottom edge: keep clear of them
+        const onSide = (side) => [...Array(nInputs(b)).keys()].some((k) => portAt(b, "in", k)[2] === side) || [...Array(nOutputs(b)).keys()].some((k) => portAt(b, "out", k)[2] === side);
+        const top = onSide("top") ? 5 : 0, bottom = onSide("bottom") ? 4 : 0;
+        const foot = text && !hh ? 13 + bottom : bottom;
+        const room = h - foot - top - (hh ? 2 : 8);
+        // named ports keep their labels at the sides; a lone icon may grow with the block
+        const icon = hh ? Math.max(14, Math.min(16, hh - 4)) : Math.max(16, Math.min(ICON_ONLY.has(b.type) ? 200 : 30, w - 14, room - 4));
+        if (hh) {
+          // named ports keep their labels at the sides below the title line: the icon and
+          // the parameters share that line
+          const shown = clip(text, Math.max(0, Math.round((w - icon - 20) / 5.9)));
+          const tw = shown ? 4 + 5.9 * shown.length : 0;
+          const x0 = (w - icon - tw) / 2;
+          const ic = svgEl("svg", { class: "me-icon", viewBox: "0 0 24 24", x: x0, y: (hh - icon) / 2 + 2, width: icon, height: icon }, g);
+          ic.style.width = ic.style.height = `${icon}px`;
+          ic.innerHTML = blockIcon(b);
+          if (shown) svgEl("text", { class: "summary small", x: x0 + icon + 4, y: hh / 2 + 5.5 }, g).textContent = shown;
+        } else {
+          // the icon above, the parameters in small text along the bottom edge
+          const ic = svgEl("svg", { class: "me-icon", viewBox: "0 0 24 24", x: (w - icon) / 2, y: top + 4 + (room - icon) / 2, width: icon, height: icon }, g);
+          ic.style.width = ic.style.height = `${icon}px`;
+          ic.innerHTML = blockIcon(b);
+          if (text) {
+            const sm = svgEl("text", { class: "summary small", x: w / 2, y: h - 5 - bottom, "text-anchor": "middle" }, g);
+            sm.textContent = clip(text, Math.round((w - 8) / 5.9));
+          }
+        }
+      } else if (!round && !tri && b.type !== "led") {
         const sm = svgEl("text", { class: b.type === "display" ? "summary dvalue" : "summary", x: w / 2, y: headerH(b) ? (h + headerH(b)) / 2 + 4 : h / 2 + 10, "text-anchor": "middle" }, g);
-        sm.textContent = ICON_ONLY.has(b.type) ? "" : clip(summary(b), Math.round((w - (headerH(b) ? 50 : 0)) / 6.8));
+        sm.textContent = clip(summary(b), Math.round((w - (headerH(b) ? 50 : 0)) / 6.8));
       }
       const below = [...Array(nInputs(b)).keys()].some((k) => portAt(b, "in", k)[2] === "bottom") || [...Array(nOutputs(b)).keys()].some((k) => portAt(b, "out", k)[2] === "bottom");
       const idt = svgEl("text", below ? { class: "bid", x: w + 2, y: h + 10 } : { class: "bid", x: w / 2, y: h + 15, "text-anchor": "middle" }, g);
@@ -2452,10 +2488,13 @@
 
   async function save(saveAs) {
     let path = st.path;
-    if (!path || saveAs) {
-      path = await pickSavePath(fileName(), [{ name: "Block diagram", extensions: ["json"] }]);
+    // a file of the older .nmodel.json name is saved under the new extension
+    const old = OLD_MODEL_EXT.test(path || "");
+    if (!path || saveAs || old) {
+      path = await pickSavePath(fileName().replace(OLD_MODEL_EXT, MODEL_EXT), [{ name: "Simulation model", extensions: ["nsim"] }]);
       if (!path) return;
-      if (!/\.json$/i.test(path)) path += ".nmodel.json";
+      path = path.replace(OLD_MODEL_EXT, "").replace(/\.json$/i, "");
+      if (!/\.nsim$/i.test(path)) path += MODEL_EXT;
     }
     try {
       const r = await call("save_model", { path, model: st.model });
@@ -2992,7 +3031,7 @@
     loadTab(s);
   }
   const tabState = (i) => (i === cur ? st : tabs[i].s);
-  const tabName = (s) => (s.path ? s.path.split(/[\\/]/).pop() : `${s.model?.name || "model"}.nmodel.json`);
+  const tabName = (s) => (s.path ? s.path.split(/[\\/]/).pop() : `${s.model?.name || "model"}.nsim`);
   function renderTabs() {
     const bar = st.root?.querySelector(".me-tabs");
     if (!bar) return;
@@ -3039,24 +3078,13 @@
   function create() {
     if (st.model) pushTab(); // a new diagram always gets a tab of its own
     blank();
-    setDirty(true);
+    setDirty(false); // nothing to lose until the first block
     return true;
   }
 
-  /** A small model to start from. It counts as unchanged until it is edited. */
+  /** An empty sheet to start from. It counts as unchanged until it is edited. */
   function blank() {
-    show({
-      name: "untitled",
-      dt: 0.01,
-      t_end: 10,
-      solver: "rk4",
-      blocks: [
-        { id: "input", pos: [40, 60], type: "step", time: 1, before: 0, after: 1 },
-        { id: "plant", pos: [240, 60], type: "transfer_fn", num: [1], den: [1, 1] },
-        { id: "output", pos: [440, 60], type: "scope" },
-      ],
-      connections: [["input", "plant:1"], ["plant", "output:1"]],
-    }, null);
+    show({ name: "untitled", dt: 0.01, t_end: 10, solver: "rk4", blocks: [], connections: [] }, null);
   }
 
   /** Stop a running simulation (its polling loop ends when it sees st.job change). */
@@ -3339,6 +3367,7 @@
       others: tabs.map((t, i) => (i === cur || !t.s ? null : { model: t.s.model, path: t.s.path, dirty: t.s.dirty, stack: [], undo: [], redo: [] })).filter(Boolean),
     }),
     info: () => (st.model ? { name: fileName(), path: st.path, dirty: st.dirty || tabs.some((t, i) => i !== cur && t.s?.dirty), tabs: tabs.length } : null),
-    isModelPath: (p) => /\.nmodel\.json$/i.test(p || ""),
+    isModelPath: (p) => /\.(nsim|nmodel\.json)$/i.test(p || ""),
+    MODEL_EXT,
   };
 })();

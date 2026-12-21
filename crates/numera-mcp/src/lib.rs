@@ -105,7 +105,7 @@ impl Server {
             },
             {
                 "name": "simulate",
-                "description": "Simulate a block-diagram model. `model` is the model JSON (object or string) or a path to a .nmodel.json file. Returns recorded signals; `max_points` (default 200) limits the returned samples.",
+                "description": "Simulate a block-diagram model. `model` is the model JSON (object or string) or a path to a .nsim file. Returns recorded signals; `max_points` (default 200) limits the returned samples.",
                 "inputSchema": { "type": "object", "properties": {
                     "model": { "description": "Model JSON object, JSON string, or file path" },
                     "max_points": { "type": "integer" }

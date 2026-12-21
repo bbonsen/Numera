@@ -5,17 +5,18 @@
 const NB_FILTERS = [{ name: "Numera notebook", extensions: ["nmd", "md"] }];
 const SCRIPT_FILTERS = [{ name: "Numera script (code only)", extensions: ["nm", "m"] }];
 const OPEN_FILTERS = [
-  { name: "Notebook, script or block diagram", extensions: ["nmd", "md", "nm", "m", "json"] },
+  { name: "Notebook, script or block diagram", extensions: ["nmd", "md", "nm", "m", "nsim", "json"] },
   ...NB_FILTERS,
   ...SCRIPT_FILTERS,
-  { name: "Block diagram", extensions: ["json"] },
+  { name: "Simulation model", extensions: ["nsim"] },
+  { name: "Older simulation model (.nmodel.json)", extensions: ["json"] },
 ];
 // Code-only scripts (.nm, .m): `%%` lines split them into sections, no text cells.
 const isScriptPath = (p) => /\.(nm|m)$/i.test(p || "");
 
 async function pickOpenPath() {
   if (TAURI) return TAURI.dialog.open({ multiple: false, directory: false, filters: OPEN_FILTERS });
-  return prompt("Path of the notebook (.nmd), script (.nm) or block diagram (.nmodel.json) to open:", "examples/paper.nmd");
+  return prompt("Path of the notebook (.nmd), script (.nm) or simulation model (.nsim) to open:", "examples/paper.nmd");
 }
 
 // ---------------------------------------------------------------- helpers
@@ -798,7 +799,7 @@ async function loadFunctions() {
 // current folder, so relative paths in code (load, run, simulate) resolve from it.
 const files = { path: "", entries: [], selected: null };
 const FILE_ICONS = [
-  [/\.nmodel\.json$/i, "◇", "model"],
+  [/\.(nsim|nmodel\.json)$/i, "◇", "model"],
   [/\.(nmd|md)$/i, "▤", "notebook"],
   [/\.(nm|m)$/i, "ƒ", "script"],
   [/\.(csv|tsv|txt|dat|json)$/i, "▦", "data"],
@@ -1177,6 +1178,12 @@ function fileCommand(cmd) {
   lastCommandAt = performance.now(); // a question to the user may have taken a while
 }
 onAppEvent("file-command", fileCommand);
+// files the system asked the desktop app to open (a double-clicked .nsim model)
+async function openSystemFiles() {
+  for (const path of (await TAURI?.core.invoke("take_opened_files").catch(() => [])) || []) openPath(path);
+}
+onAppEvent("files-opened", openSystemFiles);
+openSystemFiles();
 window.addEventListener("keydown", (e) => {
   // tabs: Ctrl+PageUp/PageDown, Ctrl+(Shift+)Tab, Ctrl/⌘ Shift [ and ]
   const tabStep =

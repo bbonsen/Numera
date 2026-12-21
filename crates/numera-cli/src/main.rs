@@ -19,11 +19,11 @@ Usage:
                                       Execute a notebook; writes <file>.out.md
   numera notebook export <file.nmd> -o <out.pdf|out.odt> [--no-code]
                                       Execute a notebook and export it as a document
-  numera sim <model.nmodel.json> [--csv <out.csv>] [--plot <out.svg>]
-                                      Simulate a block-diagram model
-  numera codegen <model.nmodel.json> [-o <dir>]
+  numera sim <model.nsim> [--csv <out.csv>] [--plot <out.svg>]
+                                      Simulate a block-diagram model (also: numera <model.nsim>)
+  numera codegen <model.nsim> [-o <dir>]
                                       Generate C code for a microcontroller
-  numera tune <model.nmodel.json> [--port <port>] [--set <block.parameter=value>]...
+  numera tune <model.nsim> [--port <port>] [--set <block.parameter=value>]...
               [--watch <seconds>] [--csv <out.csv>]
                                       Show and change the parameters of the program that runs
                                       on the model's board, and record its signals
@@ -86,15 +86,15 @@ fn main() -> ExitCode {
         },
         Some("sim") => match args.get(1) {
             Some(f) => run_sim(f, flag(&args, "--csv"), flag(&args, "--plot")),
-            None => Err("usage: numera sim <model.nmodel.json>".into()),
+            None => Err("usage: numera sim <model.nsim>".into()),
         },
         Some("codegen") => match args.get(1) {
             Some(f) => run_codegen(f, flag(&args, "-o").unwrap_or_else(|| "generated".into())),
-            None => Err("usage: numera codegen <model.nmodel.json> [-o <dir>]".into()),
+            None => Err("usage: numera codegen <model.nsim> [-o <dir>]".into()),
         },
         Some("tune") => match args.get(1).filter(|f| !f.starts_with("--")) {
             Some(f) => run_tune(f, &args),
-            None => Err("usage: numera tune <model.nmodel.json> [--port <port>] [--set <block.parameter=value>]... [--watch <seconds>] [--csv <out.csv>]".into()),
+            None => Err("usage: numera tune <model.nsim> [--port <port>] [--set <block.parameter=value>]... [--watch <seconds>] [--csv <out.csv>]".into()),
         },
         Some("web") => {
             let port = flag(&args, "--port").and_then(|p| p.parse().ok()).unwrap_or(8737);
@@ -105,6 +105,7 @@ fn main() -> ExitCode {
             let stdin = std::io::stdin();
             numera_mcp::Server::new().serve(stdin.lock(), std::io::stdout()).map_err(|e| e.to_string())
         }
+        Some(f) if f.ends_with(".nsim") || f.ends_with(".nmodel.json") => run_sim(f, flag(&args, "--csv"), flag(&args, "--plot")),
         Some(f) if f.ends_with(".nm") || f.ends_with(".m") => {
             std::fs::read_to_string(f).map_err(|e| format!("cannot read {f}: {e}")).and_then(|src| run_code(&src))
         }

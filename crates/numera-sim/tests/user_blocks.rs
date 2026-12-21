@@ -43,7 +43,7 @@ fn parameters_can_be_workspace_expressions() {
     // the language's simulate() sees the workspace
     let dir = std::env::temp_dir().join(format!("numera_ws_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("ws.nmodel.json");
+    let path = dir.join("ws.nsim");
     std::fs::write(&path, r#"{"name":"ws","dt":0.1,"t_end":1,"blocks":[{"id":"c","type":"constant","value":"[a b]"},{"id":"y","type":"outport"}],"connections":[["c","y"]]}"#).unwrap();
     let mut it = Interpreter::new();
     register(&mut it);
@@ -81,7 +81,7 @@ fn from_file_reads_csv_relative_to_the_model() {
     let dir = std::env::temp_dir().join(format!("numera_ff_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("log.csv"), "time,speed\n0,0\n1,10\n2,10\n").unwrap();
-    let path = dir.join("m.nmodel.json");
+    let path = dir.join("m.nsim");
     std::fs::write(&path, r#"{"name":"f","dt":0.1,"t_end":2,"blocks":[{"id":"src","type":"from_file","file":"log.csv"},{"id":"y","type":"outport"}],"connections":[["src","y"]]}"#).unwrap();
     let m = load_model(path.to_str().unwrap()).unwrap();
     let r = simulate(&m).unwrap();

@@ -26,6 +26,15 @@
     "targets": "all",
     "category": "Education",
     "shortDescription": "Math notebooks, simulation and firmware generation",
+    "fileAssociations": [
+      {
+        "ext": ["nsim"],
+        "name": "Numera simulation model",
+        "description": "Numera block-diagram simulation model",
+        "mimeType": "application/x-numera-sim",
+        "role": "Editor"
+      }
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

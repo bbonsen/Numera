@@ -316,13 +316,13 @@ pub fn value_json(v: &Value, rows: bool) -> Result<serde_json::Value, String> {
 }
 
 /// Add `simulate` to the language:
-/// `[t, y, names] = simulate("model.nmodel.json")`.
+/// `[t, y, names] = simulate("model.nsim")`.
 pub fn register(it: &mut Interpreter) {
     linearize::register(it);
     lang_ode::register(it);
     it.register(
         "simulate",
-        "[t, y] = simulate(\"model.nmodel.json\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.",
+        "[t, y] = simulate(\"model.nsim\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.",
         |it, a, nargout| {
             let src = a.first().ok_or_else(|| Error::msg("missing model file"))?.as_str()?.to_string();
             // parameters may name variables of the caller's workspace

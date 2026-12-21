@@ -1,4 +1,4 @@
-//! The block-diagram model, stored as `.nmodel.json`.
+//! The block-diagram model, stored as `.nsim`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};

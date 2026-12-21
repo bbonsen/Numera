@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn example(name: &str) -> Model {
-    load_model(&format!("{}/../../examples/{name}.nmodel.json", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    load_model(&format!("{}/../../examples/{name}.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
 fn file<'a>(code: &'a numera_sim::GeneratedCode, name: &str) -> &'a str {

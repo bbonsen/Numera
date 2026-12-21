@@ -69,6 +69,22 @@ fn set_model_menu(separate: bool, view: tauri::State<'_, ViewMenu>) -> Result<()
 /// Label of the block diagram's own window; `capabilities/model.json` names it too.
 const MODEL_WINDOW: &str = "model";
 
+/// Files the system asked the app to open (a double-clicked `.nsim`, or paths on the command
+/// line), kept until the main window takes them: it may not have loaded yet.
+#[derive(Default)]
+struct OpenedFiles(Mutex<Vec<String>>);
+
+fn queue_opened(app: &tauri::AppHandle, paths: impl IntoIterator<Item = String>) {
+    let state = app.state::<OpenedFiles>();
+    state.0.lock().unwrap_or_else(|e| e.into_inner()).extend(paths);
+    let _ = app.emit_to("main", "files-opened", ());
+}
+
+#[tauri::command]
+fn take_opened_files(state: tauri::State<'_, OpenedFiles>) -> Vec<String> {
+    std::mem::take(&mut *state.0.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Open the block diagram's window, or bring it to the front. It asks the main window for the
 /// diagram itself (`ui/model-window.js`). Async for the same reason as `show_figure`.
 #[tauri::command]
@@ -353,9 +369,23 @@ fn main() {
             }
         })
         .manage(KernelHandle(Mutex::new(spawn_kernel())))
-        .invoke_handler(tauri::generate_handler![kernel, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window])
-        .run(tauri::generate_context!())
-        .expect("error while running Numera");
+        .manage(OpenedFiles::default())
+        .setup(|app| {
+            // Windows and Linux pass the files to open as arguments
+            let files: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-') && std::path::Path::new(a).is_file()).collect();
+            queue_opened(app.handle(), files);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![kernel, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window, take_opened_files])
+        .build(tauri::generate_context!())
+        .expect("error while starting Numera")
+        .run(|_app, _event| {
+            // macOS hands over double-clicked files as an event
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            if let tauri::RunEvent::Opened { urls } = _event {
+                queue_opened(_app, urls.into_iter().filter_map(|u| u.to_file_path().ok()).map(|p| p.to_string_lossy().into_owned()));
+            }
+        });
 }
 
 #[cfg(test)]

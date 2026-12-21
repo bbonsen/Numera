@@ -325,9 +325,9 @@ fn transport_delays_shift_signals_with_every_solver() {
 fn the_language_functions_feed_the_control_toolbox() {
     let dir = std::env::temp_dir().join(format!("numera_lin_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("ms.nmodel.json");
+    let file = dir.join("ms.nsim");
     std::fs::write(&file, MASS_SPRING).unwrap();
-    let pend = dir.join("pend.nmodel.json");
+    let pend = dir.join("pend.nsim");
     std::fs::write(&pend, PENDULUM).unwrap();
     let mut it = Interpreter::new();
     numera_sim::register(&mut it);
@@ -396,7 +396,7 @@ fn frestimate_matches_the_frequency_response_and_sees_saturation() {
     let h = frestimate(&c, "u", &["y".into()], &[1.0], &FreOptions { amplitude: 3.0, ..quick.clone() }).unwrap();
     assert!(h[0][0].abs() < 0.8 * exact(1.0).abs(), "{}", h[0][0].abs());
     // from the language, at the model's linearization points
-    let file = std::env::temp_dir().join(format!("numera_fre_{}.nmodel.json", std::process::id()));
+    let file = std::env::temp_dir().join(format!("numera_fre_{}.nsim", std::process::id()));
     std::fs::write(&file, LAG_DELAY.replace("SOLVER", "rk4")).unwrap();
     let mut it = Interpreter::new();
     numera_sim::register(&mut it);
@@ -411,6 +411,6 @@ fn frestimate_matches_the_frequency_response_and_sees_saturation() {
     let _ = std::fs::remove_file(&file);
     let err = it.get_var("err").unwrap().as_scalar().unwrap();
     assert!(err < 5e-3, "{err}");
-    let e = it.eval(&format!(r#"frestimate("{}", 1000)"#, "nope.nmodel.json")).unwrap_err();
+    let e = it.eval(&format!(r#"frestimate("{}", 1000)"#, "nope.nsim")).unwrap_err();
     assert!(!e.to_string().is_empty());
 }

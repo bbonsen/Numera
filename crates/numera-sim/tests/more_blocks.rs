@@ -116,7 +116,7 @@ fn variable_delay_follows_its_delay_input_and_is_no_algebraic_loop() {
 fn xy_scope_terminator_and_saved_signals() {
     let dir = std::env::temp_dir().join(format!("numera_more_blocks_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("m.nmodel.json");
+    let path = dir.join("m.nsim");
     std::fs::write(&path, r#"{"name":"xy","dt":0.01,"t_end":1,"blocks":[
         {"id":"s","type":"sine","frequency":1},{"id":"c","type":"sine","frequency":1,"phase":1.5707963267948966},
         {"id":"xy","type":"xy_scope"},{"id":"t","type":"terminator"},

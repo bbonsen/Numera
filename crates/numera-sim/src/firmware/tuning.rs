@@ -411,7 +411,7 @@ Live tuning uses the serial port, so nothing else can use it. With the board con
 **Live tuning** in Numera's diagram editor, or run:
 
 ```bash
-numera tune MODEL.nmodel.json
+numera tune MODEL.nsim
 ```
 
 Changed parameters last until the board restarts; generate and flash again to make them permanent.";

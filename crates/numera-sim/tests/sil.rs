@@ -29,7 +29,7 @@ fn first_order_step_matches_analytic() {
 
 #[test]
 fn closed_loop_motor_settles() {
-    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nmodel.json")).unwrap();
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nsim")).unwrap();
     let r = simulate(&parse_model(&text).unwrap()).unwrap();
     let speed = r.signals["speed"].last().copied().unwrap();
     assert!((speed - 100.0).abs() < 1.0, "final speed {speed}");
@@ -97,13 +97,13 @@ fn check_sil(model: &Model, tag: &str) {
 
 #[test]
 fn generated_c_matches_simulation() {
-    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nmodel.json")).unwrap();
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nsim")).unwrap();
     check_sil(&parse_model(&text).unwrap(), "motor");
 }
 
 #[test]
 fn generated_c_matches_simulation_digital_control_example() {
-    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/digital_control.nmodel.json")).unwrap();
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/digital_control.nsim")).unwrap();
     check_sil(&parse_model(&text).unwrap(), "digital");
 }
 
