@@ -17,7 +17,7 @@ use crate::matrix::Matrix;
 use crate::value::{fmt_num, Function, Value};
 use std::rc::Rc;
 
-mod con;
+mod constrained;
 mod lp;
 mod lsq;
 mod scalar;
@@ -43,7 +43,7 @@ pub fn register(it: &mut Interpreter) {
     unc::register(it);
     lsq::register(it);
     lp::register(it);
-    con::register(it);
+    constrained::register(it);
 }
 
 // ---------------------------------------------------------------- options

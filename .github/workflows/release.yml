@@ -394,7 +394,7 @@ jobs:
                 fi
               else
                 report "numera: not signed"
-                [[ "$HAS_APPLE_CERT" == true ]] && { echo "::error::numera should be signed but is not"; exit 1; }
+                if [[ "$HAS_APPLE_CERT" == true ]]; then echo "::error::numera should be signed but is not"; exit 1; fi
               fi
               ;;
             Windows)
