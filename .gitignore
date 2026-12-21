@@ -7,3 +7,4 @@ figure*.svg
 /ui/vendor
 crates/numera-app/gen
 .DS_Store
+/site/

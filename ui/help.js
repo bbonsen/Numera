@@ -964,7 +964,8 @@ text, results and plots always do. Numera remembers the choice for the next expo
     },
   ];
 
-  const st = { functions: [], byName: new Map(), root: null, current: "guide:start", runInConsole: null };
+  // site: the web version of the help (scripts/help-site.mjs), a page of its own with no app behind it
+  const st = { functions: [], byName: new Map(), root: null, current: "guide:start", runInConsole: null, site: false };
   const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   const $ = (s, el = document) => el.querySelector(s);
 
@@ -1041,6 +1042,14 @@ text, results and plots always do. Numera remembers the choice for the next expo
         $(".help-box", st.root).appendChild(z);
         return;
       }
+      const copyBtn = e.target.closest("[data-copy]");
+      if (copyBtn) {
+        navigator.clipboard?.writeText(copyBtn.closest(".ex-wrap").querySelector("pre").textContent).then(() => {
+          copyBtn.textContent = "Copied";
+          setTimeout(() => (copyBtn.textContent = "Copy"), 1500);
+        });
+        return;
+      }
       const runBtn = e.target.closest("[data-run]");
       if (runBtn && st.runInConsole) {
         st.runInConsole(runBtn.closest(".ex-wrap").querySelector("pre").textContent);
@@ -1069,7 +1078,7 @@ text, results and plots always do. Numera remembers the choice for the next expo
         if ($("#helpSearch").value) {
           $("#helpSearch").value = "";
           renderNav();
-        } else close();
+        } else if (!st.site) close();
       }
     });
     $("#helpSearch", root).addEventListener("input", renderNav);
@@ -1141,8 +1150,11 @@ text, results and plots always do. Numera remembers the choice for the next expo
   function exampleBlocks(html) {
     // wrap runnable examples with a button, and show what they draw
     return html.replace(/<pre class="ex"(?: data-fig="([\w-]+)")?>([\s\S]*?)<\/pre>/g, (m, fig, code) =>
-      `<div class="ex-wrap"><pre class="ex">${code}</pre><button class="run-ex" data-run title="Run this example in the console">` +
-      `<svg class="icon" aria-hidden="true"><use href="#i-play"/></svg>Run</button></div>` + figures(fig),
+      `<div class="ex-wrap"><pre class="ex">${code}</pre>` +
+      (st.site
+        ? `<button class="run-ex" data-copy title="Copy this example">Copy</button></div>`
+        : `<button class="run-ex" data-run title="Run this example in the console"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg>Run</button></div>`) +
+      figures(fig),
     );
   }
 
@@ -1167,8 +1179,10 @@ text, results and plots always do. Numera remembers the choice for the next expo
     </section>`;
   }
 
-  function show(target) {
+  function show(target, fromHistory) {
     st.current = target;
+    // on the web the address names the page, so links to it and the back button work
+    if (st.site && !fromHistory && location.hash !== "#" + target) history.pushState(null, "", "#" + target);
     const page = $(".help-page", st.root);
     const [kind, arg] = [target.slice(0, target.indexOf(":")), target.slice(target.indexOf(":") + 1)];
     if (kind === "guide") {
@@ -1189,7 +1203,7 @@ text, results and plots always do. Numera remembers the choice for the next expo
         page.innerHTML = `<div class="crumb"><a href="#" data-goto="group:${esc(g)}">${esc(g)}</a></div>
           <h2><code>${esc(f.name)}</code></h2>${fnCard(f, true).replace(/<h3>[\s\S]*?<\/h3>/, "")}${f.user ? "" : fnExample(f.name)}
           ${f.user ? `<p class="fn-file">${f.script ? "Script" : "Function"} file <code>${esc(f.file)}</code>${f.package ? ` in package <b>${esc(f.package)}</b>` : ""}</p>` : ""}
-          <p><button class="insert" data-insert="${esc(f.name)}${f.script ? "" : "("}">Use in the console</button>${f.user && window.NumeraApp?.openFile ? ` <button class="insert" data-open="${esc(f.file)}">Open the file</button>` : ""}</p>
+          <p${st.site ? " hidden" : ""}><button class="insert" data-insert="${esc(f.name)}${f.script ? "" : "("}">Use in the console</button>${f.user && window.NumeraApp?.openFile ? ` <button class="insert" data-open="${esc(f.file)}">Open the file</button>` : ""}</p>
           ${related.length ? `<h3 class="related">Related</h3><p class="related-list">${related
             .map((x) => `<a href="#" data-goto="fn:${x.name}"><code>${x.name}</code></a>`).join(" ")}</p>` : ""}`;
       }
@@ -1231,11 +1245,30 @@ text, results and plots always do. Numera remembers the choice for the next expo
   }
 
   window.addEventListener("keydown", (e) => {
-    if (e.key === "F1") {
+    if (e.key === "F1" && !st.site) {
       e.preventDefault();
       isOpen() ? close() : open();
     }
   });
 
-  window.NumeraHelp = { open, close, isOpen, setFunctions, onRun: (fn) => (st.runInConsole = fn), groups: GROUPS };
+  // The web version: the help fills the page; `links` ([label, url] pairs) go in its head.
+  function site({ functions, title = "Numera help", links = [] }) {
+    st.site = true;
+    setFunctions(functions);
+    build();
+    st.root.classList.add("help-site");
+    st.root.removeAttribute("aria-modal");
+    st.root.setAttribute("role", "main");
+    $(".help-title", st.root).textContent = title;
+    $(".help-head [data-close]", st.root).remove();
+    $(".help-head", st.root).insertAdjacentHTML("beforeend", `<nav class="help-links">${links
+      .map(([label, url]) => `<a href="${esc(url)}">${esc(label)}</a>`).join("")}</nav>`);
+    renderNav();
+    st.root.classList.remove("hidden");
+    const fromHash = () => decodeURIComponent(location.hash.slice(1)) || "guide:start";
+    show(fromHash(), true);
+    window.addEventListener("popstate", () => show(fromHash(), true));
+  }
+
+  window.NumeraHelp = { open, close, isOpen, setFunctions, site, onRun: (fn) => (st.runInConsole = fn), groups: GROUPS };
 })();

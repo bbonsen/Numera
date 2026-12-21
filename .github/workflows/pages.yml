@@ -1,0 +1,57 @@
+name: Help site
+
+# Publishes the web version of the help (scripts/help-site.mjs) on GitHub Pages:
+# https://bbonsen.github.io/Numera/
+# A version tag publishes the help of that version. Run it by hand (Actions → Help site →
+# Run workflow, on a branch or tag) to publish the help as it is there, for example after
+# fixing a guide between releases.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: Build the help site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # the function reference comes from this build's `numera functions`
+      - name: Build numera
+        run: cargo build --locked -p numera-cli
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the site
+        run: NUMERA=target/debug/numera node scripts/help-site.mjs site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

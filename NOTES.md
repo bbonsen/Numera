@@ -53,6 +53,14 @@ cargo build --release
 
 The command-line binary is `target/release/numera`.
 
+### The help
+
+The guides of the app's help are in `ui/help.js`. An example written `<pre class="ex" data-fig="name">`
+shows the plot it draws: `node scripts/help-figures.mjs` runs those examples and saves the pictures in
+`ui/help/`; run it again after changing one. `node scripts/help-site.mjs` builds the web version of
+the help in `site/` (`numera functions` gives its function reference); the **Help site** workflow
+publishes it at <https://bbonsen.github.io/Numera/> for every version tag.
+
 ### Downloads
 
 Pre-releases with the desktop app (`.dmg`, `.msi`/`.exe`, `.deb`/`.rpm`/`.AppImage`) and the

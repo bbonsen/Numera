@@ -11,6 +11,7 @@
 <p align="center">
   <a href="https://www.bonsenlabs.nl/numera">Website</a> ·
   <a href="#download">Download</a> ·
+  <a href="https://bbonsen.github.io/Numera/">Help</a> ·
   <a href="NOTES.md">Documentation</a> ·
   <a href="examples">Examples</a> ·
   <a href="https://github.com/bbonsen/Numera/releases">Releases</a> ·
@@ -62,7 +63,8 @@ Or build it yourself: see [For developers](#for-developers).
   can propose changes to your diagrams.
 - **Command line:** run scripts, notebooks and simulations, and generate code, without the app.
 
-Every function is in the app's Help (`F1`) and in [NOTES.md](NOTES.md). The [examples](examples)
+Every function is in the app's Help (`F1`), which is also [online](https://bbonsen.github.io/Numera/),
+and in [NOTES.md](NOTES.md). The [examples](examples)
 folder has notebooks, scripts and models to start from.
 
 ## For developers

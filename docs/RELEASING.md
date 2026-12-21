@@ -212,6 +212,9 @@ GitHub secrets cannot be read back. Secrets are not passed to workflows triggere
    replaced, `SHA256SUMS.txt` is recomputed, and the release is published once every platform is
    in. A published release cannot be rebuilt; tag a new version instead.
 5. Edit the generated release notes if needed.
+6. The tag also starts the **Help site** workflow, which publishes the help of the new version
+   at <https://bbonsen.github.io/Numera/> (GitHub Pages). To publish a corrected guide between
+   releases, run *Actions → Help site → Run workflow* on `main`.
 
 ## 4. Verifying a release
 

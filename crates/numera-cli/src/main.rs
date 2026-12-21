@@ -30,6 +30,7 @@ Usage:
   numera web [--port <n>] [--ui <dir>]
                                       Open the notebook app in your browser
   numera mcp                          Serve the Model Context Protocol on stdio
+  numera functions                    Print the built-in functions and their help as JSON
   numera --help | --version
 ";
 
@@ -53,6 +54,16 @@ fn save_figures(it: &mut Interpreter) -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+/// The built-in functions with their help text, as the app's help window lists them (for the
+/// web version of the help, scripts/help-site.mjs). Function files on the path are left out.
+fn print_functions() -> Result<(), String> {
+    let mut k = numera_kernel::Kernel::new();
+    let list = k.handle("functions", &serde_json::json!({}))?;
+    let builtins: Vec<_> = list.as_array().into_iter().flatten().filter(|f| f.get("user").is_none()).collect();
+    println!("{}", serde_json::to_string(&builtins).map_err(|e| e.to_string())?);
+    Ok(())
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {
@@ -105,6 +116,7 @@ fn main() -> ExitCode {
             let ui = std::fs::canonicalize(&ui).unwrap_or(ui);
             web::serve(port, ui)
         }
+        Some("functions") => print_functions(),
         Some("mcp") => {
             let stdin = std::io::stdin();
             numera_mcp::Server::new().serve(stdin.lock(), std::io::stdout()).map_err(|e| e.to_string())
