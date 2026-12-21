@@ -30,7 +30,7 @@ pub struct PlotState {
     /// `figures.len()` right after the last plot command; the last figure is "current"
     /// (and `hold on` adds to it) only while this still matches.
     live: usize,
-    /// The number of the newest figure (they count from 1 for as long as the interpreter lives).
+    /// The highest figure number given out; new figures count on from it (`close all` starts again at 1).
     last_number: usize,
     /// How many plots were made; tells whether a command plotted something.
     pub(crate) plots: usize,
@@ -38,6 +38,15 @@ pub struct PlotState {
     /// one: `title`, `xlim`… in a later cell or console line change it and show it again.
     shown: std::collections::VecDeque<Figure>,
     current: Option<usize>,
+    /// The figure chosen with `figure(n)` / `figure` / `clf`, as in MATLAB: plots draw into it,
+    /// replacing what it shows (or adding to it under `hold on`), until another `figure` or
+    /// `close`. Without it every plot makes a figure of its own.
+    selected: Option<usize>,
+}
+
+/// Is this a figure nothing was drawn into yet (`figure(2)` alone)? It is kept, but not shown.
+fn untouched(f: &Figure) -> bool {
+    f.is_blank() && f.xlabel.is_none() && f.ylabel.is_none()
 }
 
 impl Interpreter {
@@ -45,9 +54,16 @@ impl Interpreter {
         self.plot_state.live > 0 && self.plot_state.live == self.figures.len()
     }
 
-    /// Add a figure made by a plot command, honouring `hold` and `subplot`.
+    /// Add a figure made by a plot command, honouring `figure(n)`, `hold` and `subplot`.
     pub fn push_figure(&mut self, mut fig: Figure) {
         self.plot_state.plots += 1;
+        if let Some(n) = self.plot_state.selected {
+            if self.bring_to_front(n) {
+                self.draw_into_current(fig);
+                return;
+            }
+            self.plot_state.selected = None;
+        }
         if self.interactive && self.figures.is_empty() {
             // typed line by line, `hold` and `subplot` go on with the plot shown before
             let goes_on = self.shown_figure().is_some_and(|f| match self.plot_state.subplot {
@@ -60,19 +76,15 @@ impl Interpreter {
         }
         let live = self.figure_is_live();
         let hold = self.plot_state.hold;
-        if let Some((m, n, k)) = self.plot_state.subplot {
+        if let Some((m, n, _)) = self.plot_state.subplot {
             let reuse = live && self.figures.last().is_some_and(|f| f.grid_layout == Some((m, n)));
             if !reuse {
                 let cont = Figure { grid_layout: Some((m, n)), panels: vec![Figure::default(); m * n], size: self.plot_state.size, ..Default::default() };
                 self.add_numbered(cont);
             }
-            let cell = &mut self.figures.last_mut().expect("container").panels[k - 1];
-            fig.size = None;
-            if hold && !cell.is_blank() && cell.can_merge(&fig) {
-                cell.merge(fig);
-            } else {
-                *cell = fig;
-            }
+            self.plot_state.live = self.figures.len();
+            self.draw_into_current(fig);
+            return;
         } else if hold && live && self.figures.last().is_some_and(|f| f.can_merge(&fig)) {
             self.figures.last_mut().expect("live figure").merge(fig);
         } else {
@@ -84,15 +96,66 @@ impl Interpreter {
         self.plot_state.live = self.figures.len();
     }
 
+    /// Draw `fig` into the current figure (the last of `figures`): into the active
+    /// `subplot` cell, on top of what is there under `hold on`, or in its place.
+    fn draw_into_current(&mut self, mut fig: Figure) {
+        let hold = self.plot_state.hold;
+        let subplot = self.plot_state.subplot;
+        let size = self.plot_state.size;
+        let target = self.figures.last_mut().expect("a current figure");
+        if let Some((m, n, k)) = subplot {
+            if target.grid_layout != Some((m, n)) {
+                *target = Figure {
+                    number: target.number,
+                    name: target.name.take(),
+                    size: target.size.or(size),
+                    grid_layout: Some((m, n)),
+                    panels: vec![Figure::default(); m * n],
+                    ..Default::default()
+                };
+            }
+            let cell = &mut target.panels[k - 1];
+            fig.size = None;
+            if hold && !cell.is_blank() && cell.can_merge(&fig) {
+                cell.merge(fig);
+            } else {
+                *cell = fig;
+            }
+        } else if hold && !untouched(target) && target.can_merge(&fig) {
+            target.merge(fig);
+        } else {
+            // a new plot replaces what the figure showed; the window (number, name, size) stays
+            fig.number = target.number;
+            fig.name = target.name.take();
+            fig.size = fig.size.or(target.size).or(size);
+            *target = fig;
+        }
+        self.plot_state.live = self.figures.len();
+        self.plot_state.current = self.figures.last().map(|f| f.number);
+    }
+
     /// Show a typeset formula (LaTeX math, or text with `$…$`).
     pub(crate) fn push_formula(&mut self, src: String) {
         self.add_numbered(Figure { math: Some(src), ..Default::default() });
     }
 
     fn add_numbered(&mut self, mut fig: Figure) {
-        self.plot_state.last_number += 1;
-        fig.number = self.plot_state.last_number;
+        fig.number = self.next_figure_number();
+        self.plot_state.last_number = fig.number;
         self.figures.push(fig);
+    }
+
+    /// The number a new figure gets: one past the highest given out, skipping any in use.
+    fn next_figure_number(&self) -> usize {
+        let mut n = self.plot_state.last_number + 1;
+        while self.has_figure(n) {
+            n += 1;
+        }
+        n
+    }
+
+    fn has_figure(&self, n: usize) -> bool {
+        self.figures.iter().chain(&self.plot_state.shown).any(|f| f.number == n && f.math.is_none())
     }
 
     /// Start afresh: the next plot makes a new figure.
@@ -102,11 +165,14 @@ impl Interpreter {
     }
 
     /// Take the figures made or changed since the last call, for display. A figure that was
-    /// shown before and then changed comes back with the same `number`.
+    /// shown before and then changed comes back with the same `number`. Figures nothing was
+    /// drawn into yet (`figure(2)` alone) are kept for later but not shown.
     pub fn take_figures(&mut self) -> Vec<Figure> {
         let mut figs = std::mem::take(&mut self.figures);
         let st = &mut self.plot_state;
-        if let Some(last) = figs.iter().rev().find(|f| f.math.is_none()) {
+        if st.selected.is_some() {
+            st.current = st.selected;
+        } else if let Some(last) = figs.iter().rev().find(|f| f.math.is_none()) {
             // `live` is 0 if `figure()` came after the last plot
             st.current = (st.live > 0).then_some(last.number);
         }
@@ -114,8 +180,11 @@ impl Interpreter {
         figs.sort_by_key(|f| f.number);
         st.shown.extend(figs.iter().filter(|f| f.math.is_none()).cloned());
         while st.shown.len() > KEEP_SHOWN {
-            st.shown.pop_front();
+            // the selected figure stays, however old
+            let Some(i) = st.shown.iter().position(|f| Some(f.number) != st.selected) else { break };
+            st.shown.remove(i);
         }
+        figs.retain(|f| !untouched(f));
         figs
     }
 
@@ -127,42 +196,122 @@ impl Interpreter {
 
     /// Bring the shown current figure back, to change it and show it again.
     fn reopen_shown(&mut self) -> bool {
+        match self.plot_state.current {
+            Some(n) => self.bring_to_front(n),
+            None => false,
+        }
+    }
+
+    /// Make figure `n` the last of `figures` (taking it back from the shown ones if need be),
+    /// so that changes go to it. False if there is no figure `n`.
+    fn bring_to_front(&mut self, n: usize) -> bool {
         let st = &mut self.plot_state;
-        let Some(f) = st.shown.iter().position(|f| Some(f.number) == st.current).and_then(|i| st.shown.remove(i)) else { return false };
+        let f = if let Some(i) = self.figures.iter().position(|f| f.number == n && f.math.is_none()) {
+            self.figures.remove(i)
+        } else if let Some(f) = st.shown.iter().position(|f| f.number == n).and_then(|i| st.shown.remove(i)) {
+            f
+        } else {
+            return false;
+        };
         self.figures.push(f);
         st.live = self.figures.len();
+        st.current = Some(n);
         true
     }
 
-    /// The number of the current figure (`gcf`).
+    /// The number of the current figure (`gcf`), if there is one.
     pub(crate) fn current_figure_number(&self) -> Option<usize> {
-        self.figures.last().or_else(|| self.shown_figure()).map(|f| f.number)
+        if let Some(n) = self.plot_state.selected {
+            return Some(n);
+        }
+        self.figures.iter().rev().find(|f| f.math.is_none()).or_else(|| self.shown_figure()).map(|f| f.number)
     }
 
-    /// `figure(n)`: make an existing figure the current one.
-    fn select_figure(&mut self, n: usize) -> Result<()> {
-        if let Some(i) = self.figures.iter().position(|f| f.number == n) {
-            let f = self.figures.remove(i);
-            self.figures.push(f);
-            self.plot_state.live = self.figures.len();
-        } else if self.plot_state.shown.iter().any(|f| f.number == n) {
-            self.plot_state.current = Some(n);
-            if !self.figures.is_empty() {
-                self.reopen_shown();
+    /// `figure(n)`: make figure `n` current, creating it (empty) if there is none; `figure`
+    /// (`n` None) creates the next free number. Later plots draw into it. Returns its number.
+    fn select_figure(&mut self, n: Option<usize>) -> usize {
+        let st = &mut self.plot_state;
+        st.subplot = None;
+        let n = match n {
+            Some(n) if self.bring_to_front(n) => n,
+            n => {
+                let n = n.unwrap_or_else(|| self.next_figure_number());
+                let st = &mut self.plot_state;
+                st.hold = false; // a new figure has new axes
+                st.last_number = st.last_number.max(n);
+                self.figures.push(Figure { number: n, size: st.size, ..Default::default() });
+                st.live = self.figures.len();
+                st.current = Some(n);
+                n
             }
-        } else {
-            return Err(no_figure(n));
+        };
+        self.plot_state.selected = Some(n);
+        n
+    }
+
+    /// `gcf`: the current figure, made (empty) if there is none yet, as in MATLAB.
+    fn current_or_new_figure(&mut self) -> usize {
+        match self.current_figure_number() {
+            Some(n) => n,
+            None => self.select_figure(None),
         }
-        Ok(())
+    }
+
+    /// `close(n)`; false if there is no figure `n`.
+    fn close_figure(&mut self, n: usize) -> bool {
+        let before = self.figures.len() + self.plot_state.shown.len();
+        self.figures.retain(|f| f.number != n || f.math.is_some());
+        self.plot_state.shown.retain(|f| f.number != n);
+        let st = &mut self.plot_state;
+        if st.selected == Some(n) {
+            st.selected = None;
+            st.hold = false;
+            st.subplot = None;
+        }
+        if st.current == Some(n) {
+            st.current = None;
+            st.live = 0;
+        }
+        if st.live > self.figures.len() {
+            st.live = 0;
+        }
+        self.renumber_after_close();
+        before != self.figures.len() + self.plot_state.shown.len()
+    }
+
+    /// `close all`.
+    fn close_all_figures(&mut self) {
+        self.figures.retain(|f| f.math.is_some());
+        let st = &mut self.plot_state;
+        st.shown.clear();
+        st.selected = None;
+        st.current = None;
+        st.live = 0;
+        st.hold = false;
+        st.subplot = None;
+        self.renumber_after_close();
+    }
+
+    /// After a close the numbering goes on from the highest figure left, so that
+    /// `close all; figure` is figure 1 again, as in MATLAB.
+    fn renumber_after_close(&mut self) {
+        let max = self.figures.iter().chain(&self.plot_state.shown).map(|f| f.number).max();
+        self.plot_state.last_number = max.unwrap_or(0);
     }
 
     /// The figure (or subplot cell) that `title`, `xlim`, `legend`… change.
     fn current_axes(&mut self) -> Result<&mut Figure> {
-        if self.figures.is_empty() && !self.reopen_shown() {
-            return Err(Error::msg("there is no figure to change yet").hint("make a plot first, e.g. plot(x, y)"));
+        if let Some(n) = self.plot_state.selected {
+            if !self.bring_to_front(n) {
+                self.plot_state.selected = None;
+            }
+        }
+        if self.figures.iter().all(|f| f.math.is_some()) && !self.reopen_shown() {
+            return Err(Error::msg("there is no figure to change yet").hint("make a plot first, e.g. plot(x, y), or figure(n)"));
         }
         let cell = self.plot_state.subplot.filter(|_| self.figure_is_live());
-        let f = self.figures.last_mut().expect("non-empty");
+        let i = self.figures.iter().rposition(|f| f.math.is_none()).expect("a figure");
+        let f = &mut self.figures[i];
         match cell {
             Some((m, n, k)) if f.grid_layout == Some((m, n)) => Ok(&mut f.panels[k - 1]),
             _ => Ok(f),
@@ -1070,7 +1219,18 @@ fn on_off(a: &[Value], current: bool) -> Result<bool> {
 }
 
 fn no_figure(n: usize) -> Error {
-    Error::msg(format!("there is no figure {n}")).hint(format!("gcf is the current figure; the last {KEEP_SHOWN} are kept"))
+    Error::msg(format!("there is no figure {n}")).hint(format!("figure({n}) makes it; gcf is the current figure; the last {KEEP_SHOWN} plots are kept"))
+}
+
+fn is_text(v: &Value) -> bool {
+    matches!(v, Value::Str(_) | Value::Char(_) | Value::Strs(_))
+}
+
+fn check_size(w: f64, h: f64) -> Result<()> {
+    if !(100.0..=4000.0).contains(&w) || !(80.0..=4000.0).contains(&h) {
+        return Err(Error::msg("the figure size must be between 100×80 and 4000×4000 pixels"));
+    }
+    Ok(())
 }
 
 /// `saveas(fig, file)` / `print -dpng file` / `exportgraphics(fig, file)`: write figure
@@ -1103,8 +1263,8 @@ fn figure_number(v: &Value) -> Result<usize> {
 }
 
 fn register_export(it: &mut Interpreter) {
-    it.register("gcf", "gcf — the number of the current figure, for figure(n), saveas and exportgraphics; f = plot(...) gives it too", |it, _, _| {
-        let n = it.current_figure_number().ok_or_else(|| Error::msg("there is no figure yet").hint("make a plot first"))?;
+    it.register("gcf", "gcf — the number of the current figure, for figure(n), saveas and exportgraphics (made, empty, if there is none);\n  f = plot(...) and f = figure(...) give it too", |it, _, _| {
+        let n = it.current_or_new_figure();
         Ok(vec![Value::scalar(n as f64)])
     });
     it.register(
@@ -1353,27 +1513,111 @@ pub fn register(it: &mut Interpreter) {
             none()
         },
     );
-    it.register("figure", "figure() — start a new figure (ends hold and subplot); figure(w, h) also sets the size in pixels.\n  figure(n) makes figure n current again, e.g. f = plot(x, y); ... figure(f); title(\"A\")", |it, a, _| {
-        it.plot_state.subplot = None;
-        if let [n] = a.as_slice() {
-            it.select_figure(figure_number(n)?)?;
-            return none();
-        }
-        it.plot_state.hold = false;
-        it.reset_current_figure();
-        match a.as_slice() {
-            [] => {}
-            [w, h] => {
-                let (w, h) = (w.as_scalar()?, h.as_scalar()?);
-                if !(100.0..=4000.0).contains(&w) || !(80.0..=4000.0).contains(&h) {
-                    return Err(Error::msg("the figure size must be between 100×80 and 4000×4000 pixels"));
+    it.register(
+        "figure",
+        "figure(n) — make figure n current, creating it if there is none; later plot, title, hold, subplot… draw into it\n  (a plot replaces what it shows, or adds to it under hold on). figure() makes a new figure with the next free number;\n  f = figure(...) gives its number, and figure(f) goes back to it. Options: figure(\"Name\", \"Results\"),\n  figure(n, \"Name\", \"…\"), \"Position\", [x y w h]; figure(w, h) sets the size in pixels of this and later figures.\n  Without figure, each plot makes a figure of its own. See also clf, close, gcf.",
+        |it, a, nargout| {
+            let (number, opts) = match a.first() {
+                Some(v) if is_text(v) => (None, &a[..]),
+                None => (None, &a[..]),
+                Some(v) if a.len() == 2 && !is_text(&a[1]) => {
+                    // figure(w, h): a new figure of that size
+                    let (w, h) = (v.as_scalar()?, a[1].as_scalar()?);
+                    check_size(w, h)?;
+                    it.plot_state.size = Some((w, h));
+                    (None, &a[2..])
                 }
-                it.plot_state.size = Some((w, h));
+                Some(v) => (Some(figure_number(v)?), &a[1..]),
+            };
+            let mut name = None;
+            let mut size = None;
+            if opts.len() % 2 != 0 {
+                return Err(Error::msg("figure options come in pairs, e.g. figure(2, \"Name\", \"Results\")"));
             }
-            _ => return Err(Error::msg("give figure(), figure(n) or figure(width, height)")),
-        }
-        none()
-    });
+            for kv in opts.chunks(2) {
+                let key = str_of(&kv[0], "an option name")?;
+                match key.to_lowercase().as_str() {
+                    "name" => name = Some(str_of(&kv[1], "the name")?),
+                    "position" => {
+                        let p = kv[1].as_matrix().map_err(|_| Error::msg("\"Position\" is [x y width height]"))?;
+                        if p.data.len() != 4 {
+                            return Err(Error::msg("\"Position\" is [x y width height]"));
+                        }
+                        let (w, h) = (p.data[2], p.data[3]);
+                        check_size(w, h)?;
+                        size = Some((w, h));
+                    }
+                    // window settings with no meaning here
+                    "numbertitle" | "visible" | "color" | "units" | "windowstyle" | "menubar" | "toolbar" | "resize" | "windowstate" | "papersize" | "paperposition" | "paperunits" => {}
+                    _ => return Err(Error::msg(format!("unknown figure option \"{key}\"")).hint("figure takes \"Name\" and \"Position\"")),
+                }
+            }
+            let n = it.select_figure(number);
+            if name.is_some() || size.is_some() {
+                let f = it.figures.last_mut().expect("the selected figure");
+                if name.is_some() {
+                    f.name = name;
+                }
+                if size.is_some() {
+                    f.size = size;
+                }
+            }
+            Ok(if nargout > 0 { vec![Value::scalar(n as f64)] } else { Vec::new() })
+        },
+    );
+    it.register(
+        "clf",
+        "clf — clear the current figure (clf(n) for figure n), keeping its number and name; hold goes off. Makes a figure if there is none.",
+        |it, a, _| {
+            let n = match a.first() {
+                Some(v) if is_text(v) => None, // clf reset
+                Some(v) => Some(figure_number(v)?),
+                None => None,
+            };
+            let n = match n {
+                Some(n) => it.select_figure(Some(n)),
+                None => {
+                    let n = it.current_or_new_figure();
+                    it.select_figure(Some(n))
+                }
+            };
+            let f = it.figures.last_mut().expect("the selected figure");
+            *f = Figure { number: n, name: f.name.take(), size: f.size, ..Default::default() };
+            it.plot_state.hold = false;
+            it.plot_state.subplot = None;
+            none()
+        },
+    );
+    it.register(
+        "close",
+        "close — close the current figure; close(n) closes figure n (or several: close([1 3])); close all closes them all.\n  Shown plots stay where they are; the number is free again and later plots make new figures.",
+        |it, a, _| {
+            match a.first() {
+                None => {
+                    if let Some(n) = it.current_figure_number() {
+                        it.close_figure(n);
+                    }
+                }
+                Some(v) if is_text(v) => {
+                    // close all, close all force, close("all", "hidden")
+                    if !str_of(v, "the argument")?.eq_ignore_ascii_case("all") {
+                        return Err(Error::msg("give close, close(n) or close all"));
+                    }
+                    it.close_all_figures();
+                }
+                Some(v) => {
+                    let m = v.as_matrix().map_err(|_| Error::msg("give close, close(n) or close all"))?;
+                    for &x in &m.data {
+                        let n = figure_number(&Value::scalar(x))?;
+                        if !it.close_figure(n) {
+                            return Err(no_figure(n));
+                        }
+                    }
+                }
+            }
+            none()
+        },
+    );
     for (name, help) in [
         ("title", "title(\"text\") — title of the current plot ($…$ for math)"),
         ("xlabel", "xlabel(\"text\") — x-axis label of the current plot"),

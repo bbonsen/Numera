@@ -31,7 +31,7 @@
     ["Integrals & ODEs", "trapz cumtrapz integral quadgk integral2 integral3 ode45 ode23 ode23s ode15s odeset odeget deval"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imshow image imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Typeset math", "latex show"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
@@ -301,6 +301,21 @@ subplot(1, 2, 2); stem(0:10, 0.8.^(0:10)); title("stem")</pre>
 <p><code>title</code>, <code>ylabel</code>, <code>legend</code> and the like change the last plot, also from a later
 cell or console line. <code>f = plot(x, y)</code> gives the figure's number: <code>figure(f)</code> goes back to it, and
 <code>saveas(f, "plot.png")</code> saves it.</p>
+<h3>Numbered figures</h3>
+<p>As in MATLAB, <code>figure(n)</code> makes figure n current, creating it if there is none, and the next
+<code>plot</code>, <code>xlabel</code>, <code>title</code>, <code>subplot</code> or <code>legend</code> draws into it: a new
+plot replaces what the figure shows, or is added under <code>hold on</code>.</p>
+<pre class="ex">x = 0:0.1:10;
+figure(1); plot(x, sin(x)); title("sine")
+figure(2); plot(x, cos(x)); xlabel("x"); ylabel("cos x")
+figure(1); hold on; plot(x, 0.5*sin(2*x)); hold off</pre>
+<p><code>figure</code> alone makes a new figure with the next free number; <code>f = figure</code> gives it and
+<code>figure(f)</code> goes back to it. <code>figure("Name", "Battery")</code> or <code>figure(2, "Name", "…")</code> names
+the window, <code>"Position", [x y w h]</code> sets its size. <code>clf</code> clears the current figure,
+<code>close(n)</code> or <code>close</code> closes one and <code>close all</code> all of them (numbers start again at 1);
+<code>gcf</code> is the current figure's number. Without <code>figure</code>, each plot gets a figure of its own.
+In a script a figure is shown once: drawing into it from a later section updates it where it first appeared.
+The command line saves each as <code>figure&lt;n&gt;.svg</code>.</p>
 <h3>Math in labels</h3>
 <p>Text between <code>$…$</code> is typeset as LaTeX: <code>title("$y = e^{-t/\\tau}$")</code>.</p>
 <h3>Colours and legends</h3>

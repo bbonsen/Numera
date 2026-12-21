@@ -88,6 +88,8 @@ impl LegendLoc {
 pub struct Figure {
     /// The number the interpreter gave it (1, 2, …); 0 for panels and other loose figures.
     pub number: usize,
+    /// `figure("Name", "Results")`: shown in the window title ("Figure 2: Results"), not in the plot.
+    pub name: Option<String>,
     pub title: Option<String>,
     pub xlabel: Option<String>,
     pub ylabel: Option<String>,

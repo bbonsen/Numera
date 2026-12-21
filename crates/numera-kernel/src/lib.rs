@@ -645,7 +645,7 @@ impl Kernel {
                 // typeset formulas stay in the text; plots may open in their own window
                 let info: Vec<Json> = figs
                     .iter()
-                    .map(|f| json!({ "plot": f.math.is_none(), "number": f.number, "title": f.title.as_deref().unwrap_or("") }))
+                    .map(|f| json!({ "plot": f.math.is_none(), "number": f.number, "title": f.title.as_deref().unwrap_or(""), "name": f.name.as_deref().unwrap_or("") }))
                     .collect();
                 let mut ids = Vec::new();
                 for f in figs {
@@ -1173,6 +1173,12 @@ mod tests {
         line("hold on", true);
         assert_eq!(line("plot(3:5)", true)["figure_info"][0]["number"], 1);
         assert_eq!(line("plot(3:5)", false)["figure_info"][0]["number"], 2);
+        // figure(n) draws into figure n, also from later lines, under its name
+        let r = line("figure(7, 'Name', 'Range'); plot(1:3)", false);
+        assert_eq!((r["figure_info"][0]["number"].as_u64(), r["figure_info"][0]["name"].as_str()), (Some(7), Some("Range")));
+        let r = line("xlabel('d')", false);
+        assert_eq!((r["figures"].as_array().unwrap().len(), r["figure_info"][0]["number"].as_u64()), (1, Some(7)));
+        assert!(line("figure(8)", false)["figures"].as_array().unwrap().is_empty());
     }
 
     #[test]
