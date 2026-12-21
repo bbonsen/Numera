@@ -281,10 +281,10 @@ fn later_code_changes_the_shown_figure() {
     assert_eq!(run("xlabel(\"new\")").2[0].number, 3);
     assert_eq!(run("figure(a); xlabel(\"old\")").2[0].number, 1);
     assert!(run("gcf").0.contains("1"));
-    assert!(run("figure(99)").1.unwrap().contains("there is no figure 99"));
-    // figure() ends it
-    run("figure()");
-    assert!(run("title(\"T\")").1.is_some());
+    // figure(n) makes a figure that is not there yet; nothing is shown until it is drawn into
+    let (_, err, figs) = run("figure(99)");
+    assert_eq!((err, figs.len()), (None, 0));
+    assert_eq!(run("title(\"T\")").2[0].number, 99);
     // only plots give a number
     assert!(run("q = hold(\"off\")").1.unwrap().contains("produced no value"));
 }

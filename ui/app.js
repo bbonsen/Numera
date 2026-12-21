@@ -207,7 +207,7 @@ async function openFigures(r, place, keyOf) {
     const w = {
       key: known ? known.key : keyOf(i),
       id,
-      title: `Figure ${info.number}${info.title ? ` — ${info.title}` : ""}`,
+      title: `Figure ${info.number}${info.name ? `: ${info.name}` : ""}${info.title ? ` — ${info.title}` : ""}`,
       width: Math.round(Number(size[1])) + 24,
       height: Math.round(Number(size[2])) + 24,
     };
@@ -432,9 +432,11 @@ async function runCell(cell) {
     cell.error = r.error ? r.error.message : null;
     cell.figures = r.figures;
     cell.figureIds = r.figure_ids || [];
+    cell.figureInfo = r.figure_info || [];
     // running a cell again reuses its windows
     cell.windowKey = cell.windowKey || `cell-${++figureWindows}`;
     cell.windows = await openFigures(r, "window", (i) => `${cell.windowKey}-${i}`);
+    if (doc.script) updateInPlace(doc, cell);
     renderOutputs(cell);
     return !r.error;
   } catch (e) {
@@ -444,6 +446,25 @@ async function runCell(cell) {
   } finally {
     cell.el.classList.remove("running");
   }
+}
+
+// In a script a figure is one plot: drawn into again by a later section (figure(n), hold on,
+// title…), it changes where it first appeared instead of showing a second time.
+function updateInPlace(doc, cell) {
+  const keep = [];
+  const shows = (c, n) => (c.figureInfo || []).findIndex((o) => o.plot && o.number === n);
+  cell.figures.forEach((svg, i) => {
+    const info = cell.figureInfo[i];
+    const owner = info?.plot && doc.cells.find((c) => c !== cell && c.kind === "code" && shows(c, info.number) >= 0);
+    if (!owner) return keep.push(i);
+    const j = shows(owner, info.number);
+    owner.figures[j] = svg;
+    owner.figureIds[j] = cell.figureIds[i];
+    owner.figureInfo[j] = info;
+    owner.windows[j] = cell.windows[i] || owner.windows[j];
+    renderOutputs(owner);
+  });
+  for (const k of ["figures", "figureIds", "figureInfo", "windows"]) cell[k] = keep.map((i) => cell[k][i]);
 }
 
 async function runAll() {
