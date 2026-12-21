@@ -59,6 +59,8 @@ pub enum ZcKind {
     Compare,
     /// Logic operator: input p.
     LogicIn(usize),
+    /// Trigger n of an exact chart, with its rule (an edge direction, or `None` for a time).
+    Chart(usize, Option<Reset>),
 }
 
 /// A zero-crossing function: element `k` of block `block`.
@@ -218,6 +220,17 @@ pub struct SimResult {
     /// Times of located zero-crossing events (adaptive solvers only).
     pub events: Vec<f64>,
     pub stats: SimStats,
+    /// The active states of each chart over time (for animation), by chart id.
+    pub charts: BTreeMap<String, ChartTrace>,
+}
+
+/// The active states of a chart: a new entry at every recorded time they changed.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChartTrace {
+    pub states: Vec<String>,
+    pub t: Vec<f64>,
+    /// Indices in `states` of the active states.
+    pub active: Vec<Vec<usize>>,
 }
 
 /// Run-time state that is not a continuous state.
@@ -240,6 +253,8 @@ pub struct RunState {
     /// Input history of the transport delays, per block and element: (time, value) at major
     /// time points, oldest first.
     pub delay_hist: HashMap<usize, Vec<VecDeque<(f64, f64)>>>,
+    /// Exact charts: the input events located at the current instant, by chart.
+    pub chart_fired: HashMap<usize, Vec<bool>>,
 }
 
 /// User code of a model, defined as functions of a Numera interpreter.
@@ -310,7 +325,8 @@ impl ZcKind {
         match self {
             // time only moves forward; a step that starts exactly at its time is no event
             ZcKind::Time(_) | ZcKind::Pulse => g0 < 0.0 && g >= 0.0,
-            ZcKind::Reset(d) => crossed(g0, g, d),
+            ZcKind::Reset(d) | ZcKind::Chart(_, Some(d)) => crossed(g0, g, d),
+            ZcKind::Chart(_, None) => g0 < 0.0 && g >= 0.0,
             _ => crossed(g0, g, Reset::Either),
         }
     }
@@ -442,8 +458,8 @@ impl Compiled {
                     }
                     script::parse(code, "code").map_err(|e| format!("{id}: {e}"))?;
                 }
-                BlockKind::Chart { inputs, outputs, events, variables, params, states, transitions, initial, state_output, .. } => {
-                    charts.insert(i, ChartInfo::new(id, inputs, outputs, events, variables, params, states, transitions, initial, *state_output)?);
+                BlockKind::Chart { .. } => {
+                    charts.insert(i, ChartInfo::from_block(id, &b.kind)?);
                 }
                 BlockKind::TransferFn { num, den } => {
                     ss.insert(i, tf_to_ss(num, den).map_err(|e| format!("{id}: {e}"))?);
@@ -624,6 +640,10 @@ impl Compiled {
                 BlockKind::Lookup2d { .. } => vec![ZcKind::SegLo(0), ZcKind::SegHi(0), ZcKind::SegLo(1), ZcKind::SegHi(1)],
                 BlockKind::Relational { .. } => vec![ZcKind::Compare],
                 BlockKind::Logic { .. } => (0..b.kind.n_inputs()).map(ZcKind::LogicIn).collect(),
+                BlockKind::Chart { exact: true, .. } => {
+                    let info = &charts[&i];
+                    (0..info.triggers.len()).map(|n| ZcKind::Chart(n, info.trigger_rule(n))).collect()
+                }
                 BlockKind::Backlash { width, .. } if !(*width >= 0.0 && width.is_finite()) => {
                     return Err(format!("{}: the backlash width must be >= 0", b.id));
                 }
@@ -641,7 +661,7 @@ impl Compiled {
                 }
                 _ => vec![],
             };
-            let w = if matches!(b.kind, BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. }) { 1 } else { w };
+            let w = if matches!(b.kind, BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } | BlockKind::Chart { .. }) { 1 } else { w };
             for k in 0..w {
                 for &kind in &kinds {
                     zcs.push(Zc { block: i, kind, k });
@@ -756,6 +776,7 @@ impl Compiled {
                 .filter(|&i| matches!(self.model.blocks[i].kind, BlockKind::TransportDelay { .. }))
                 .map(|i| (i, vec![VecDeque::new(); self.width(i)]))
                 .collect(),
+            chart_fired: HashMap::new(),
         };
         let user = self.model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Script { .. } | BlockKind::Chart { .. }));
         if user {
@@ -876,18 +897,23 @@ impl Compiled {
                 return;
             }
             BlockKind::Chart { .. } => {
+                let info = &self.charts[&i];
+                let n = info.size();
+                let ni = info.inputs.len();
+                let evs: Vec<f64> = (0..info.in_events.len()).map(|p| y[self.in_idx(i, ni + p, 0)]).collect();
+                // an event from another chart executes the chart at once
+                if !rs.hit[i] && upd.relay && self.chart_event_arrived(i, &evs, rs) {
+                    rs.hit[i] = true;
+                }
                 if rs.hit[i] {
-                    let info = &self.charts[&i];
-                    let n = info.size();
                     let mut st = rs.xd[od..od + n].to_vec();
-                    let ni = info.inputs.len();
                     let ins: Vec<f64> = (0..ni).map(|p| y[self.in_idx(i, p, 0)]).collect();
-                    let evs: Vec<f64> = (0..info.events.len()).map(|p| y[self.in_idx(i, ni + p, 0)]).collect();
+                    let fired = rs.chart_fired.get(&i).cloned().unwrap_or_default();
                     let res = match rs.rt.clone() {
                         Some(rt) => {
                             let mut rt = rt.borrow_mut();
                             let Runtime { host, charts, .. } = &mut *rt;
-                            crate::chart::execute(info, &charts[&i], host, &mut st, &ins, &evs, t)
+                            crate::chart::execute(info, &charts[&i], host, &mut st, &ins, &evs, &fired, t)
                         }
                         None => Err("the chart interpreter is not available".into()),
                     };
@@ -895,8 +921,8 @@ impl Compiled {
                         rs.error.get_or_insert_with(|| format!("{}: {e}", b.id));
                     }
                     rs.xd[od + n..od + 2 * n].copy_from_slice(&st);
-                    for (j, &s) in self.outs[i].iter().enumerate() {
-                        rs.held[self.sig_off[s]] = if j < info.outputs.len() { st[info.off_out(j)] } else { st[0] + 1.0 };
+                    for (&s, v) in self.outs[i].iter().zip(info.port_values(&st)) {
+                        rs.held[self.sig_off[s]] = v;
                     }
                 }
                 for &s in &self.outs[i] {
@@ -1206,6 +1232,7 @@ impl Compiled {
             if pending > 0 {
                 rs.xd.copy_within(od + pending..od + 2 * pending, od);
             }
+            rs.chart_fired.remove(&i);
             if matches!(b.kind, BlockKind::Script { .. } | BlockKind::Chart { .. }) {
                 continue;
             }
@@ -1270,9 +1297,59 @@ impl Compiled {
                 }
                 (ZcKind::Compare, _) => u(0) - u(1),
                 (ZcKind::LogicIn(p), _) => u(p),
+                (ZcKind::Chart(n, _), _) => self.chart_trigger(i, n, t, y, rs),
                 _ => unreachable!(),
             });
         }
+    }
+
+    /// Has a `count` input event of chart i changed since its last execution?
+    pub fn chart_event_arrived(&self, i: usize, evs: &[f64], rs: &RunState) -> bool {
+        let info = &self.charts[&i];
+        let od = self.dstate_offset[i];
+        info.in_events.iter().enumerate().any(|(j, &e)| {
+            let prev = rs.xd[od + info.off_prev(j)];
+            info.events[e].trigger == crate::model::ChartTrigger::Count && !prev.is_nan() && evs[j] != prev
+        })
+    }
+
+    /// Value of trigger n of the exact chart i (from its committed state).
+    fn chart_trigger(&self, i: usize, n: usize, t: f64, y: &[f64], rs: &RunState) -> f64 {
+        let info = &self.charts[&i];
+        let od = self.dstate_offset[i];
+        let st = &rs.xd[od..od + info.size()];
+        let ni = info.inputs.len();
+        let ins: Vec<f64> = (0..ni).map(|p| y[self.in_idx(i, p, 0)]).collect();
+        let evs: Vec<f64> = (0..info.in_events.len()).map(|p| y[self.in_idx(i, ni + p, 0)]).collect();
+        match &rs.rt {
+            Some(rt) => match rt.try_borrow_mut() {
+                Ok(mut rt) => {
+                    let Runtime { host, charts, .. } = &mut *rt;
+                    info.trigger_value(n, &charts[&i], host, st, &ins, &evs, t)
+                }
+                Err(_) => -1.0,
+            },
+            None => -1.0,
+        }
+    }
+
+    /// Exact charts whose triggers fired between `g0` and `g` get a sample hit now, with the
+    /// input events that fired. Returns whether any did.
+    pub fn fire_chart_triggers(&self, g0: &[f64], g: &[f64], rs: &mut RunState) -> bool {
+        let mut any = false;
+        for (j, z) in self.zcs.iter().enumerate() {
+            if let ZcKind::Chart(n, _) = z.kind {
+                if z.kind.fired(g0[j], g[j]) {
+                    rs.hit[z.block] = true;
+                    any = true;
+                    if let crate::chart::Trigger::Event { port, .. } = self.charts[&z.block].triggers[n] {
+                        let f = rs.chart_fired.entry(z.block).or_insert_with(|| vec![false; self.charts[&z.block].in_events.len()]);
+                        f[port] = true;
+                    }
+                }
+            }
+        }
+        any
     }
 
     /// Integrators with a reset input whose trigger fired between `g0` and `g` (zero-crossing
@@ -1567,6 +1644,14 @@ impl<'a> Sim<'a> {
             groups: groups.into_iter().map(|(id, v)| (id, v.into_iter().map(|(n, _)| n).collect())).collect(),
             events: Vec::new(),
             stats: SimStats::default(),
+            charts: c
+                .charts
+                .iter()
+                .map(|(&i, info)| {
+                    let states = info.states.iter().map(|s| s.name.clone()).collect();
+                    (c.model.blocks[i].id.clone(), ChartTrace { states, ..Default::default() })
+                })
+                .collect(),
         };
         Sim { c, rs: c.initial_run_state(), y: vec![0.0; c.ny], stage, rec, out, observer, stopped: false }
     }
@@ -1580,6 +1665,16 @@ impl<'a> Sim<'a> {
         self.out.t.push(t);
         for (name, at) in &self.rec {
             self.out.signals.get_mut(name).unwrap().push(self.y[*at]);
+        }
+        for (&i, info) in &self.c.charts {
+            let n = info.size();
+            let od = self.c.dstate_offset[i] + if self.rs.hit[i] { n } else { 0 };
+            let active = info.active_states(&self.rs.xd[od..od + n]);
+            let tr = self.out.charts.get_mut(&self.c.model.blocks[i].id).unwrap();
+            if tr.active.last() != Some(&active) {
+                tr.t.push(t);
+                tr.active.push(active);
+            }
         }
         if let Some(f) = self.observer.as_mut() {
             if !f(&self.out) {
@@ -1642,6 +1737,10 @@ fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult)
     // previous trigger values (NaN: no crossing on the first step)
     let mut zprev = vec![f64::NAN; c.zcs.len()];
     let mut znow = zprev.clone();
+    // exact charts: their trigger values after the previous step
+    let exact = c.zcs.iter().any(|z| matches!(z.kind, ZcKind::Chart(..)));
+    let mut gprev = vec![f64::NAN; c.zcs.len()];
+    let mut gnow = Vec::new();
     let (mut k1, mut k2, mut k3, mut k4, mut xt) = (vec![0.0; nx], vec![0.0; nx], vec![0.0; nx], vec![0.0; nx], vec![0.0; nx]);
     let steps = c.n_steps();
     for step in 0..=steps {
@@ -1659,6 +1758,12 @@ fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult)
             }
             std::mem::swap(&mut zprev, &mut znow);
         }
+        if exact {
+            c.zc_values(t, &sim.y, &sim.rs, &mut gnow);
+            if c.fire_chart_triggers(&gprev, &gnow, &mut sim.rs) {
+                sim.eval(t, &x, Upd::ALL);
+            }
+        }
         c.record_delays(t, &sim.y, &mut sim.rs);
         sim.record(t);
         if let Some(e) = sim.halted() {
@@ -1668,6 +1773,9 @@ fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult)
             break;
         }
         c.discrete_update(&sim.y, &mut sim.rs);
+        if exact {
+            c.zc_values(t, &sim.y, &sim.rs, &mut gprev);
+        }
         sim.out.stats.steps += 1;
         // the first stage reuses the major-step evaluation of the outputs above
         sim.out.stats.rhs_evals += 1;
@@ -1918,9 +2026,14 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             // the value just before the event
             sim.zc(tn, &x, &mut g1);
             sim.record(tn);
+            c.fire_chart_triggers(&g0, &g1, &mut sim.rs);
             sim.eval(tn, &x, Upd::ALL);
             if c.apply_resets(&g0, &g1, &sim.y, &mut x) {
                 sim.eval(tn, &x, Upd::ALL);
+            }
+            // charts executed at the event (exact triggers, events from other charts)
+            if sim.rs.hit.iter().any(|&h| h) {
+                c.discrete_update(&sim.y, &mut sim.rs);
             }
             if (grid_k as f64 * dt - tn).abs() > gtol {
                 sim.record(tn); // just after (a grid point here is recorded below)

@@ -152,8 +152,8 @@ fn op_state(c: &Compiled, op: &OpPoint) -> RunState {
             BlockKind::Chart { .. } => {
                 let info = &c.charts[&i];
                 let od = c.dstate_offset[i];
-                for (j, &s) in c.outs[i].iter().enumerate() {
-                    rs.held[c.sig_off[s]] = if j < info.outputs.len() { op.xd[od + info.off_out(j)] } else { op.xd[od] + 1.0 };
+                for (&s, v) in c.outs[i].iter().zip(info.port_values(&op.xd[od..od + info.size()])) {
+                    rs.held[c.sig_off[s]] = v;
                 }
             }
             _ => rs.hit[i] = c.sample_time[i].is_some(),
@@ -1254,8 +1254,74 @@ fn lin_args(c: &Compiled, args: &[Value]) -> NResult<(Vec<LinPoint>, OpPoint, Li
     Ok((points, op.unwrap_or_else(|| initial_op(c)), opts))
 }
 
-/// Register `findop`, `trim` and `linearize`.
+/// Register `findop`, `trim`, `linearize` and `frestimate`.
 pub fn register(it: &mut Interpreter) {
+    it.register(
+        "frestimate",
+        "H = frestimate(model, w, io) — the frequency response of a block diagram, estimated by simulation.\n  A sine is added to the input signal at each frequency w (rad/s) and the first harmonic of each\n  output is compared with it: H(k, j) for frequency k and output j (complex). io names the input\n  and outputs (frestimate(model, w, input, outputs)) or is a struct with fields inputs, outputs and\n  options amplitude (1), periods (4 measured), settle_periods (4) and settle (seconds before them).\n  Without io the model's input and output linearization points are used.",
+        |it, a, _| {
+            let c = compiled(it, a.first().ok_or_else(|| Error::msg("frestimate: missing model"))?)?;
+            let w = a.get(1).ok_or_else(|| Error::msg("frestimate: missing the frequencies (rad/s)"))?.to_matrix()?.data.clone();
+            let mut opts = crate::frest::FreOptions::default();
+            let mut io: Option<(String, Vec<String>)> = None;
+            let mut names: Vec<Vec<String>> = Vec::new();
+            for v in &a[2..] {
+                match v {
+                    Value::Struct(s) => {
+                        let (mut ins, mut outs) = (Vec::new(), Vec::new());
+                        for (k, x) in s.fields.iter().zip(&s.elems[0]) {
+                            match k.as_str() {
+                                "inputs" | "input" => ins = texts(x, k)?,
+                                "outputs" | "output" => outs = texts(x, k)?,
+                                "amplitude" => opts.amplitude = x.as_scalar()?,
+                                "periods" => opts.periods = x.as_scalar()?.max(0.0) as usize,
+                                "settle_periods" => opts.settle_periods = x.as_scalar()?.max(0.0) as usize,
+                                "settle" => opts.settle = x.as_scalar()?,
+                                other => {
+                                    return Err(Error::msg(format!("frestimate: unknown option `{other}`"))
+                                        .hint("use inputs, outputs, amplitude, periods, settle_periods and settle"))
+                                }
+                            }
+                        }
+                        if !ins.is_empty() || !outs.is_empty() {
+                            let pts: Vec<LinPoint> = ins
+                                .into_iter()
+                                .map(|signal| LinPoint { signal, kind: LinKind::Input })
+                                .chain(outs.into_iter().map(|signal| LinPoint { signal, kind: LinKind::Output }))
+                                .collect();
+                            io = Some(crate::frest::io_from_points(&pts).map_err(Error::msg)?);
+                        }
+                    }
+                    _ => names.push(texts(v, "frestimate")?),
+                }
+            }
+            if let [i, o] = names.as_slice() {
+                let pts: Vec<LinPoint> = i
+                    .iter()
+                    .map(|s| LinPoint { signal: s.clone(), kind: LinKind::Input })
+                    .chain(o.iter().map(|s| LinPoint { signal: s.clone(), kind: LinKind::Output }))
+                    .collect();
+                io = Some(crate::frest::io_from_points(&pts).map_err(Error::msg)?);
+            } else if !names.is_empty() {
+                return Err(Error::msg("frestimate: give the input signal and the output signals as two names or lists"));
+            }
+            let (input, outputs) = match io {
+                Some(io) => io,
+                None => crate::frest::io_from_points(&c.model.linearization).map_err(Error::msg)?,
+            };
+            let h = crate::frest::frestimate(&c, &input, &outputs, &w, &opts).map_err(Error::msg)?;
+            let (n, p) = (h.len(), outputs.len());
+            let mut re = numera_core::Matrix::zeros(n, p);
+            let mut im = numera_core::Matrix::zeros(n, p);
+            for (k, row) in h.iter().enumerate() {
+                for (j, z) in row.iter().enumerate() {
+                    re.set(k, j, z.re);
+                    im.set(k, j, z.im);
+                }
+            }
+            Ok(vec![numera_core::complex::complex_val(re, im)])
+        },
+    );
     it.register(
         "findop",
         "op = findop(model) — a steady state of a block diagram (an operating point).\n  findop(model, t) is the state of a simulation at time t; findop(model, spec) a steady state\n  with spec fields t, inputs (NaN = free), outputs (targets), states (NaN = free) and start.\n  [op, report] = ... returns the closest point instead of failing.",

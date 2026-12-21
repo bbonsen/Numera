@@ -369,6 +369,13 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     if !resets.is_empty() {
         let _ = writeln!(s, "static real_t ZP[{}];  /* previous reset triggers */", resets.len());
     }
+    for (&i, info) in charts_sorted(&c) {
+        let _ = writeln!(s, "static int CX{i};  /* {}: executed in this step */", model.blocks[i].id);
+        if info.exact {
+            let _ = writeln!(s, "static int CHF{i}, CF{i}[{}];  /* {}: triggered now, input events located now */", info.in_events.len().max(1), model.blocks[i].id);
+            let _ = writeln!(s, "static real_t CZ{i}[{}];  /* {}: trigger values after the previous step */", info.triggers.len().max(1), model.blocks[i].id);
+        }
+    }
     let _ = writeln!(s, "static unsigned long long K;  /* step counter; 32 bits would wrap after 50 days at 1 kHz */\n");
     for (i, b) in model.blocks.iter().enumerate() {
         if let BlockKind::TransportDelay { delay, .. } = b.kind {
@@ -437,10 +444,24 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 let info = &c.charts[&i];
                 let ni = info.inputs.len();
                 let ins: Vec<String> = (0..ni).map(|p| u(p, 0)).collect();
-                let evs: Vec<String> = (0..info.events.len()).map(|p| u(ni + p, 0)).collect();
+                let evs: Vec<String> = (0..info.in_events.len()).map(|p| u(ni + p, 0)).collect();
                 let outs: Vec<String> = c.outs[i].iter().map(|&sg| format!("H[{}]", c.sig_off[sg])).collect();
-                let _ = writeln!(s, "    if (major && K % {}UL == 0)  {comment}", div[i]);
-                let _ = write!(s, "{}", crate::chart::emit_c(info, &b.id, od, &ins, &evs, &outs, 1)?);
+                let mut when = vec![format!("K % {}UL == 0", div[i])];
+                if info.exact {
+                    when.push(format!("CHF{i}"));
+                }
+                for (j, &e) in info.in_events.iter().enumerate() {
+                    if info.events[e].trigger == crate::model::ChartTrigger::Count {
+                        let prev = format!("XD[{}]", od + info.off_prev(j));
+                        when.push(format!("(!isnan({prev}) && {} != {prev})", evs[j]));
+                    }
+                }
+                let _ = writeln!(s, "    if (major && ({}))  {comment}", when.join(" || "));
+                let _ = writeln!(s, "    {{
+    CX{i} = 1;");
+                let fired = |j: usize| format!("CF{i}[{j}]");
+                let _ = write!(s, "{}", crate::chart::emit_c(info, &b.id, od, &ins, &evs, &fired, &outs, 1)?);
+                let _ = writeln!(s, "    }}");
                 for &sg in &c.outs[i] {
                     let _ = writeln!(s, "    y[{0}] = H[{0}];", c.sig_off[sg]);
                 }
@@ -716,6 +737,13 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     for j in 0..resets.len() {
         let _ = writeln!(s, "    ZP[{j}] = NAN;");
     }
+    for (&i, info) in charts_sorted(&c) {
+        let _ = writeln!(s, "    CX{i} = 0;");
+        if info.exact {
+            let _ = writeln!(s, "    CHF{i} = 0; memset(CF{i}, 0, sizeof CF{i});");
+            let _ = writeln!(s, "    {{ int j; for (j = 0; j < {}; ++j) CZ{i}[j] = NAN; }}", info.triggers.len().max(1));
+        }
+    }
     for (i, b) in model.blocks.iter().enumerate() {
         if matches!(b.kind, BlockKind::TransportDelay { .. }) {
             let _ = writeln!(s, "    memset(TD{i}, 0, sizeof TD{i});");
@@ -743,6 +771,37 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let _ = writeln!(s, "        ZP[{j}] = z;");
         }
         let _ = writeln!(s, "        if (reset) outputs(t, X, y, 1);\n    }}");
+    }
+    let exact: Vec<usize> = charts_sorted(&c).filter(|(_, info)| info.exact).map(|(&i, _)| i).collect();
+    if !exact.is_empty() {
+        let _ = writeln!(s, "    {{  /* exact charts: execute those whose triggers fired */
+        int any = 0;");
+        for &i in &exact {
+            let info = &c.charts[&i];
+            let (ins, evs) = chart_ins(&c, i);
+            let _ = writeln!(s, "        {{
+            real_t z[{}];", info.triggers.len().max(1));
+            let _ = write!(s, "{}", crate::chart::emit_c_triggers(info, &model.blocks[i].id, c.dstate_offset[i], &ins, &evs, "z", 3)?);
+            for (n, trig) in info.triggers.iter().enumerate() {
+                let prev = format!("CZ{i}[{n}]");
+                let z = format!("z[{n}]");
+                let cond = match info.trigger_rule(n) {
+                    Some(d) => c_fired(d, &prev, &z),
+                    None => format!("({prev} < 0.0 && {z} >= 0.0)"),
+                };
+                let ev = match trig {
+                    crate::chart::Trigger::Event { port, .. } => format!(" CF{i}[{port}] = 1;"),
+                    _ => String::new(),
+                };
+                let _ = writeln!(s, "            if ({cond}) {{ CHF{i} = 1; any = 1;{ev} }}");
+            }
+            let _ = writeln!(s, "        }}");
+        }
+        let _ = writeln!(s, "        if (any) outputs(t, X, y, 1);");
+        for &i in &exact {
+            let _ = writeln!(s, "        CHF{i} = 0; memset(CF{i}, 0, sizeof CF{i});");
+        }
+        let _ = writeln!(s, "    }}");
     }
     for (i, b) in model.blocks.iter().enumerate() {
         if let BlockKind::TransportDelay { delay, .. } = b.kind {
@@ -800,7 +859,17 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             }
             _ => continue,
         };
+        if matches!(b.kind, BlockKind::Chart { .. }) {
+            let _ = writeln!(s, "    if (CX{i}) {{ {body} CX{i} = 0; }}  /* {} */", b.id);
+            continue;
+        }
         let _ = writeln!(s, "    if (K % {}UL == 0) {{ {body} }}  /* {} */", div[i], b.id);
+    }
+    for &i in &exact {
+        let info = &c.charts[&i];
+        let (ins, evs) = chart_ins(&c, i);
+        let _ = writeln!(s, "    /* {}: trigger values after the step */", model.blocks[i].id);
+        let _ = write!(s, "{}", crate::chart::emit_c_triggers(info, &model.blocks[i].id, c.dstate_offset[i], &ins, &evs, &format!("CZ{i}"), 1)?);
     }
     let _ = writeln!(s, "    derivatives(X, y, k1);");
     match model.solver {
@@ -884,6 +953,22 @@ fn insert_helpers(s: String) -> String {
     }
     let helpers: String = all.iter().zip(&used).filter(|(_, u)| **u).map(|((_, f), _)| format!("{f}\n")).collect();
     s.replace(HELPERS_MARK, helpers.trim_end())
+}
+
+/// The charts of a compiled model, in block order.
+fn charts_sorted(c: &Compiled) -> impl Iterator<Item = (&usize, &crate::chart::ChartInfo)> {
+    let mut v: Vec<_> = c.charts.iter().collect();
+    v.sort_by_key(|(i, _)| **i);
+    v.into_iter()
+}
+
+/// C expressions of a chart's data inputs and input event signals.
+fn chart_ins(c: &Compiled, i: usize) -> (Vec<String>, Vec<String>) {
+    let info = &c.charts[&i];
+    let ni = info.inputs.len();
+    let ins = (0..ni).map(|p| format!("y[{}]", c.in_idx(i, p, 0))).collect();
+    let evs = (0..info.in_events.len()).map(|p| format!("y[{}]", c.in_idx(i, ni + p, 0))).collect();
+    (ins, evs)
 }
 
 /// C for a script block in `outputs()`.

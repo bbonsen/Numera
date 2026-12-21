@@ -42,9 +42,6 @@ fn default_in() -> Vec<String> {
 fn default_out() -> Vec<String> {
     vec!["y".into()]
 }
-fn rising() -> Reset {
-    Reset::Rising
-}
 fn minus_one() -> f64 {
     -1.0
 }
@@ -454,13 +451,75 @@ impl Block {
     }
 }
 
-/// An input event of a chart: present at a chart execution when its input signal crossed
-/// zero (in the `trigger` direction) since the previous execution.
+/// An event of a chart.
+///
+/// * `input` (default): an input port. The event is present at a chart execution when the
+///   port's signal crossed zero in the `trigger` direction since the previous execution; with
+///   the trigger `count` the port counts events (an output event of another chart) and each
+///   increase is one event.
+/// * `local`: sent by the chart's own actions with `send(name)` and broadcast to all its
+///   active states.
+/// * `output`: sent with `send(name)`; an output port that counts the events sent, to wire
+///   to a `count` input event of another chart.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ChartEvent {
     pub name: String,
-    #[serde(default = "rising")]
-    pub trigger: Reset,
+    #[serde(default = "rising_trigger", skip_serializing_if = "is_rising_trigger")]
+    pub trigger: ChartTrigger,
+    #[serde(default, skip_serializing_if = "is_input_scope")]
+    pub scope: EventScope,
+}
+
+/// How an input event is detected.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChartTrigger {
+    Rising,
+    Falling,
+    Either,
+    /// The input counts events: each increase by one is one event.
+    Count,
+}
+
+impl ChartTrigger {
+    /// The zero-crossing direction of an edge trigger.
+    pub fn edge(self) -> Option<Reset> {
+        match self {
+            ChartTrigger::Rising => Some(Reset::Rising),
+            ChartTrigger::Falling => Some(Reset::Falling),
+            ChartTrigger::Either => Some(Reset::Either),
+            ChartTrigger::Count => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EventScope {
+    #[default]
+    Input,
+    Local,
+    Output,
+}
+
+fn rising_trigger() -> ChartTrigger {
+    ChartTrigger::Rising
+}
+fn is_rising_trigger(t: &ChartTrigger) -> bool {
+    *t == ChartTrigger::Rising
+}
+fn is_input_scope(s: &EventScope) -> bool {
+    *s == EventScope::Input
+}
+
+/// History junction of a state with substates: entering the state again resumes the
+/// substate that was active when it was left (`shallow`), or the whole active configuration
+/// below it (`deep`), instead of the default substates.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum History {
+    Shallow,
+    Deep,
 }
 
 /// A state of a chart, with its actions (Numera code).
@@ -473,9 +532,24 @@ pub struct ChartState {
     pub during: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub exit: String,
+    /// The state this one is a substate of (none: a top-level state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The substates are parallel (AND) states, all active together, executed in the order
+    /// they are listed; otherwise exactly one substate is active.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parallel: bool,
+    /// The substate entered by default (default: the first one listed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<History>,
     /// Position in the chart editor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<[f64; 2]>,
+    /// Size in the chart editor (states with substates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[f64; 2]>,
 }
 
 /// A transition of a chart. It is taken when its source state is active, its `event` (if
@@ -682,9 +756,18 @@ pub enum BlockKind {
         /// The state entered first (default: the first state).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial: Option<String>,
-        /// Adds an output with the active state's number (1-based, in `states` order).
+        /// Adds an output with the active state's number (1-based, in `states` order; with
+        /// substates the innermost active one, taking the first of parallel states).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         state_output: bool,
+        /// The top-level states are parallel (AND) states.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        parallel: bool,
+        /// Locate the triggers of the transitions exactly: the chart also executes at the
+        /// instant an input event's signal crosses zero, a guard on the inputs becomes true or
+        /// an `after` / `every` time is reached (the solver's zero-crossing detection).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ts: Option<f64>,
     },
@@ -1045,7 +1128,7 @@ impl BlockKind {
             BlockKind::I2cRead { sim_input, signals, .. } | BlockKind::SpiRead { sim_input, signals, .. } => if *sim_input { signals.len() } else { 0 },
             BlockKind::I2cWrite { signals, .. } | BlockKind::SpiWrite { signals, .. } => signals.len(),
             BlockKind::Script { inputs, .. } => inputs.len(),
-            BlockKind::Chart { inputs, events, .. } => inputs.len() + events.len(),
+            BlockKind::Chart { inputs, events, .. } => inputs.len() + events.iter().filter(|e| e.scope == EventScope::Input).count(),
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
             BlockKind::Logic { op: LogicOp::Not, .. } => 1,
             BlockKind::Logic { inputs, .. } => *inputs,
@@ -1070,7 +1153,9 @@ impl BlockKind {
             BlockKind::Encoder { .. } => 2,
             BlockKind::Demux { outputs } => *outputs,
             BlockKind::Script { outputs, .. } => outputs.len(),
-            BlockKind::Chart { outputs, state_output, .. } => outputs.len() + *state_output as usize,
+            BlockKind::Chart { outputs, events, state_output, .. } => {
+                outputs.len() + events.iter().filter(|e| e.scope == EventScope::Output).count() + *state_output as usize
+            }
             BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).count(),
             _ => 1,
         }

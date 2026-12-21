@@ -2,6 +2,9 @@
 //! host C compiler, must reproduce the simulator's outputs.
 
 use numera_sim::*;
+
+mod common;
+use common::charts::*;
 use std::process::Command;
 
 const FIRST_ORDER: &str = r#"{
@@ -316,4 +319,21 @@ fn multiport_switch_picks_the_nearest_input_and_display_blocks_only_record() {
     assert_eq!(parse_model(&serde_json::to_string(&m).unwrap()).unwrap(), m);
     // the generated C ignores the display blocks and switches the same way
     check_sil(&m, "mps");
+}
+
+#[test]
+fn generated_c_matches_simulation_state_charts() {
+    for solver in ["rk4", "euler"] {
+        let fixed = |m: &str| m.replace("\"dt\":0.01,", &format!("\"dt\":0.01,\"solver\":\"{solver}\","));
+        for (tag, json) in [
+            ("hier_deep", fixed(&HIERARCHY.replace("HISTORY", "deep"))),
+            ("hier_shallow", fixed(&HIERARCHY.replace("HISTORY", "shallow"))),
+            ("parallel", fixed(PARALLEL)),
+            ("between", fixed(BETWEEN)),
+            ("exact", EXACT.replace("SOLVER", solver).replace("EXACT", "true")),
+            ("sampled", EXACT.replace("SOLVER", solver).replace("EXACT", "false")),
+        ] {
+            check_sil(&parse_model(&json).unwrap(), &format!("chart_{tag}_{solver}"));
+        }
+    }
 }

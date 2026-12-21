@@ -32,6 +32,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "hankelsv" | "hinfnorm" | "colormap" | "robstab" | "wcgain" => 1,
         "findop" | "trim" => 2,
         "linearize" => 5,
+        "frestimate" => 4,
         "round" | "size" | "diag" | "find" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
         "trapz" | "dot" | "cross" | "norm" | "rank" | "roots" | "polyval" | "conv" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |

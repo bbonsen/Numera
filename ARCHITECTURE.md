@@ -671,6 +671,51 @@ active state is part of the discrete state, so charts are deterministic and iden
 simulation and C. `state_output: true` adds an output with the active state's 1-based number.
 Actions and guards are Numera code; the action functions are compiled once like script blocks.
 
+*Hierarchy* (`chart.rs`). A state may have a `parent`; the substates of a state (and the
+top-level states, with the chart's `parallel`) are exclusive — one active, entered at
+`initial` (default the first) — or `parallel`, all active and executed in list order.
+Executing a state: its outgoing transitions first (in order); if one fires it is taken,
+otherwise the state's `during` action runs and then its active substates. A transition
+leaves the source and enters the target below their closest common parent (the deepest
+proper ancestor of both, so a self-transition exits and re-enters): the states it leaves are
+exited innermost first (parallel ones in reverse order), then its action, then the target's
+ancestors below that parent are entered outermost first (with the other regions of a
+parallel ancestor in their default states), then the target's default substates. A
+`history` junction (`shallow` / `deep`) on a state remembers the substate it left and enters
+it again instead of the default (deep: at every level below). Transitions between parallel
+states are refused. Every state has an active flag and an entry time in the chart state,
+every state with substates a history slot.
+
+*Events.* Input events (ports) trigger on `rising`/`falling`/`either` edges or `count` (an
+input counting events: each increase is one event). `send(name)` in an action (rewritten to
+an increment of a hidden counter variable) sends a `local` event — queued and processed after
+the current pass, in the same execution, as another pass where only that event is present
+(at most 64 per execution; more is an error in the simulator and stops in C) — or an `output`
+event, an output port counting the events sent. A chart whose `count` input changes executes
+at once, outside its sample hits, so an event sent by another chart (earlier in the
+evaluation order) is taken in the same step.
+
+*Exact triggers* (`exact: true`). The chart's edge input events, the guards of transitions
+without an event (as ±1 while the source is active) and their `after`/`every` times
+(`t − (entry + T)`) become zero-crossing functions of the solver. Adaptive solvers locate the
+crossing by bisection and execute the chart at that instant (an extra sample hit, with the
+located events present, committed at once); fixed-step solvers and the generated C execute it
+at the step after the crossing (trigger values kept from the previous step, after its
+update). Executions at sample hits then see no sampled edge events.
+
+*Animation.* `SimResult::charts` records the active states of every chart at each output time
+they change (`{states, t, active}`); the kernel passes it with the results and with each poll
+of a running simulation.
+
+The C of a chart (`emit_c`) unrolls the state tree: the code for executing, exiting and
+entering each state is generated once per place it is needed, with run-time tests only for
+which substate is active and for history; the local-event queue is a fixed array of 64.
+`emit_c_triggers` gives the trigger values of an exact chart, compared in `step()` with those
+of the previous step. Tests: `tests/charts.rs` (entry/exit order, shallow and deep history,
+parallel regions with local events, events between charts with two per step, exact triggers
+with adaptive and fixed-step solvers against the sampled times, the traffic-light example,
+structural errors) and every chart model compared with its generated C in `tests/sil.rs`.
+
 **Numera → C.** Script and chart code is translated to C by a small translator
 (`script.rs`): scalar arithmetic, comparisons and logic, `if`/`elseif`/`else`, `for` over a
 range, `while`, `break`/`continue`, and the elementwise math functions (`sin`, `exp`,
@@ -722,6 +767,14 @@ fixed-step solvers need delay ≥ dt. The generated C keeps a ring buffer of the
   also open the loop there, and `loop` gives the loop transfer with the sign for negative
   feedback, so `margin` applies directly. States that the inputs cannot reach or the outputs
   cannot see are dropped structurally (state names are kept; option `reduce`).
+- **Frequency response by simulation** (`frest.rs`): `H = frestimate(model, w[, io])` adds
+  `A·sin(ωt)` at the input point (a sum block on that signal) and simulates `settle` seconds
+  plus `settle_periods + periods` periods per frequency; the first Fourier coefficient of each
+  output over the last `periods` (trapezoids on the output grid, cut at the window's ends),
+  minus that of the same run with A = 0, divided by that of the injected sine, is H(k, j).
+  It sees what `linearize` approximates: saturation at that amplitude, charts, rate limits.
+  Tested against 2e^{−0.1s}/(0.5s+1) with fixed-step and adaptive solvers, and with a
+  saturating amplitude.
 - Language: `op = findop(model[, t | spec])`, `op = trim(model, spec)`,
   `[sys, info] = linearize(model[, inputs, outputs | io][, op])`; `info` has the state, input
   and output names, the sample time and notes. Tests (`tests/linearize.rs`): a mass-spring
@@ -732,8 +785,8 @@ fixed-step solvers need delay ≥ dt. The generated C keeps a ring buffer of the
   signals with every solver, and `margin`, `lqr` and `pidtune` on the results.
 
 Not yet: Function blocks with vector code in C, bus signals, sample-time offsets; for charts:
-hierarchy, parallel states, history junctions, event broadcasts between charts, triggering a
-chart exactly at a zero crossing (events are sampled at `ts`), and animation.
+junctions with conditions (flow graphs), transitions between parallel states, graphical
+functions, temporal logic beyond `after`/`every`, and vector data in charts.
 
 ### 8.3 Editor (GUI)
 `ui/model-editor.js` / `.css`, opened for `.nmodel.json` files (or **New model**). Palette with
@@ -755,6 +808,13 @@ from the palette; dragging the dot on a state's edge onto another state (or itse
 transition. The properties panel edits a state (name, entry/during/exit, initial) or a
 transition (event menu, guard, timers, action, priority up/down); the chart block's own panel
 edits its inputs, outputs, events, variables and parameters. Esc or the breadcrumb goes back.
+Substates: a state dropped (from the palette) or dragged onto another becomes its substate, and
+dragged out of it a substate of the state it lands in (or top level); a state with substates is
+drawn around them (its actions in its header) and moves with them. Its panel sets the
+substates exclusive or parallel (dashed borders), the initial substate and the history junction
+(an H / H* badge); the initial substate of each exclusive state has the initial arrow. After a
+simulation (and while one runs) the active states are highlighted from `SimResult::charts`; a
+bar above the chart scrubs through the run or plays it in 3–10 s.
 Kernel commands:
 `open_model`, `save_model`, `check_model`, `simulate_model`, `simulate_model_start` /
 `_poll` / `_stop`, `codegen_model`.
@@ -767,8 +827,7 @@ diagram, the margins of a SISO result, poles, notes and the matrices, and puts t
 (`linsys`) and its operating point (`linsys_op`) into the workspace. Kernel command
 `linearize_model`.
 
-Next: copy/paste between subsystems, grouping a selection into a subsystem, highlighting the
-active state while a chart simulates.
+Next: copy/paste between subsystems, grouping a selection into a subsystem.
 
 ---
 
@@ -1007,7 +1066,7 @@ chat answers that edit the diagram, the window layout
 | **4 — Symbolic** | ✅ Part 1: `numera-sym` engine (hash-consed DAG, simplification, `diff`, `int`, `taylor`, `factor`, `solve`, symbolic matrices) and its language bindings, `latex`/`show` of expressions, `tf` ↔ `sym` (§5.1). ✅ Part 2: `limit` (series, one-sided, at ±∞), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of `tf`), `dsolve` (constant-coefficient linear of any order, first-order linear, separable, linear systems; initial conditions), assumptions used by `simplify`/`solve`, symbolic functions `syms y(t)` (§5.2). ✅ Parts 3–4: Cauchy–Euler, reduction of order, reducible and nonlinear first-order ODEs; integration heuristics, `erf`; `vpa` in arbitrary precision; `simplify` options, `rewrite`, `combine`; nested-exponential limits; multivariate `factor`; nonlinear systems in `solve` (struct output); `syms f(x, y)` with partial derivatives, `gradient`/`divergence`/`curl`/`laplacian` (§5.3). Next: boundary-value ODEs, Hensel lifting, Gröbner bases (§5.3) |
 | **4b — Typesetting & export** | ✅ TeX-math typesetter: `$…$` in plot text, `show()`, `latex()` (§4.1). ✅ Notebook export to PDF via Typst and to ODF `.odt` with MathML formulas, from the CLI and the app (§4.2). Next: typeset results for more values, `%tex` in `sprintf`, export templates and bibliographies. |
 | **5 — Control toolbox** | ✅ `numera-core::control`: LTI values (`tf`, `zpk`, `ss`, `pid`/`pidstd`; continuous/discrete) with conversions and `* + - / ^`, `series`/`parallel`/`feedback`/`minreal` (Krylov/Kalman-decomposition reduction for state space), `pole`/`zero`/`dcgain`, `c2d`/`d2c` (ZOH, Tustin), `step`/`impulse`/`lsim`/`stepinfo`, `bode`/`nyquist`/`nichols`/`sigma`/`pzmap`/`margin`/`rlocus`, `lqr`/`dlqr`/`care`/`dare`/`lyap`, `place` (Ackermann; Sylvester method for several inputs), `ctrb`/`obsv`. MIMO transfer-function matrices (`[G11 G12; G21 G22]`, `G(i,j)`, conversion to and from `ss`), transmission zeros (`tzero`, Rosenbrock pencil via QZ). Time delays (`exp(-T*s)`, `InputDelay`/`OutputDelay`/`IODelay`), exact in `step`/`impulse`/`lsim`/`bode`/`margin` (fractional-step ZOH), `pade`; delays inside loops are exact too (`control/delay.rs`: an LFT of a delay-free core and pure delays, closed-form frequency response, delay-differential simulation with first-order hold; discrete delays become z⁻ᵏ states). Kalman filter (`kalman`, `lqe`, with cross-covariance, continuous and discrete). `pidtune` (P…PIDF, continuous and discrete plants, loop shaping toward a crossover and phase margin). `allmargin` (every crossing, delay margins), `loopsens`. Identification: `arx` (least squares), `tfest` (output-error Levenberg–Marquardt from an ARX start). Reduction: `hsvd`, `balred` (square-root balanced truncation, DC matching). Control plots work with the app's interactive zoom/hover. Log axes and stacked panels in the SVG renderer. `allmargin`/`loopsens` also return MATLAB-style structs. **Robust control** ✅: `norm(G, 2)`/`norm(G, Inf)`, `hinfnorm` (Hamiltonian two-step), `hankelsv`, `lft`; `hinfsyn` (Glover–Doyle central controller with γ-iteration, D12/D21 regularization), `h2syn`, `mixsyn`, `ncfsyn`. Uncertain systems (`control/uncertain.rs`): `ureal`, `ultidyn`, `uss` as an LFT of a state-space core and normalized blocks, closed under `* + - /`, `feedback`, `[ ]`, indexing, `tf(num, den)`/`uss(A, B, C, D)` with uncertain entries (improper intermediates such as `s + k` kept as rational forms), `usample`, `usubs`, `.NominalValue`, `c2d`; other functions use the nominal model. μ analysis (`control/mu.rs`): `mussv`, `robstab`, `robgain`, `wcgain` with D- and mixed real/complex G-scaling upper bounds on a frequency grid and lower bounds from perturbations that are closed into the model and verified (dynamic blocks realized as all-pass interpolants); `step`/`bode` of an uncertain system show the nominal model, random samples and the worst case. **Riccati** ✅: `care`/`dare`, generalized/indefinite `icare`/`idare`, Riccati differential equations for finite-horizon LQR (`lqrfinite`, Hamiltonian exponential with restarts; discrete `dlqrfinite`). **Noise** ✅: seeded `rng` (shared with `usample`), `wgn`, `awgn`, `colorednoise` (pink/brown/blue/violet), `mvnrnd`, process and measurement noise in `lsim`. Next: MIMO data in `tfest`/`arx` (and an `iddata`-like value), balanced reduction of unstable systems, `c2d` of systems with internal delays, repeated `ultidyn` blocks in μ (now treated as independent, which is conservative), μ-synthesis (D–K iteration), `wcdiskmargin`, frequency-response data models. |
-| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, 1-D/2-D lookup tables, dead zone, rate limiter, pulse, backlash, quantizer, MinMax, relational and logic operators, vector signals (mux/demux, MIMO state space), live scopes, parameters as workspace expressions (with model `init` code), From Workspace / From File, script blocks in Numera code, orthogonal wire routing, **state-machine charts** (flat states, entry/during/exit, transitions with events, guards, actions, `after`/`every`, a chart editor), codegen for all of them (a scalar subset of Numera translated to C). **Linearizing a diagram** (§8.2a): operating points from the initial state, a simulation snapshot or a steady-state search (`findop`/`trim` with free inputs, output targets and fixed states), `linearize(model, io, op)` between linearization points (input, output, loop transfer, loop openings) giving an `ss` for `bode`, `margin`, `lqr` and `pidtune`; exact derivatives per block, finite differences for script blocks and blocks without a rule, a new transport-delay block kept exact (internal delays), multirate models converted to one sample time; in the block editor linearization points are badges on wires and **Linearize** shows Bode, margins and poles. Next for charts: hierarchy and parallel states, history junctions, events broadcast between charts, exact zero-crossing triggering, animation during simulation (§5). Next for linearization: linearizing across chart transitions (as a set of models), frequency-response estimation by simulation, parameter sweeps. |
+| **6 — Simulator** | ✅ Graphical editor, subsystems, adaptive (Dormand–Prince) & stiff (Rosenbrock 2(3), Rodas4) solvers, zero-crossing events, multirate discrete blocks, 1-D/2-D lookup tables, dead zone, rate limiter, pulse, backlash, quantizer, MinMax, relational and logic operators, vector signals (mux/demux, MIMO state space), live scopes, parameters as workspace expressions (with model `init` code), From Workspace / From File, script blocks in Numera code, orthogonal wire routing, **state-machine charts** (substates, parallel states, shallow/deep history, entry/during/exit, transitions with events, guards, actions, `after`/`every`, local and output events between states and charts, exactly located triggers, a chart editor with nesting and animation of the active states), codegen for all of them (a scalar subset of Numera translated to C). **Linearizing a diagram** (§8.2a): operating points from the initial state, a simulation snapshot or a steady-state search (`findop`/`trim` with free inputs, output targets and fixed states), `linearize(model, io, op)` between linearization points (input, output, loop transfer, loop openings) giving an `ss` for `bode`, `margin`, `lqr` and `pidtune`; exact derivatives per block, finite differences for script blocks and blocks without a rule, a new transport-delay block kept exact (internal delays), multirate models converted to one sample time; in the block editor linearization points are badges on wires and **Linearize** shows Bode, margins and poles. `frestimate`: frequency responses estimated by simulation (a sine at the input point, the first harmonic of the outputs). Next for charts: condition junctions, graphical functions, vector data. Next for linearization: linearizing across chart transitions (as a set of models), parameter sweeps. |
 | **7 — Firmware** | ✅ Target packages for STM32 and Raspberry Pi: a complete project that compiles and runs on the board as it is, with GPIO, PWM, ADC, encoder, CAN (DBC signal packing), serial, I²C and SPI blocks (§9). ✅ Live tuning of parameters on the running board over the serial port. ✅ SIL back-to-back tests (generated C against the simulation). Next: RP2040 and ESP32 packages, CAN FD, ready-made blocks for common I²C/SPI devices, scopes on the running target; desktop target packages (Windows, Linux, macOS: a native executable or shared library with a real-time loop, for rapid prototyping, test benches and soft-real-time control), fixed-point, HIL hooks. |
 | **8 — PDEs** | Partial differential equations: 1-D `pdepe` (parabolic/elliptic, method of lines onto the stiff ODE solvers), finite differences on rectangular grids (heat, wave, Poisson, advection–diffusion), 2-D finite elements on triangular meshes (mesh generation, assembly, Dirichlet/Neumann conditions, static, transient and eigenvalue problems), sparse matrices and sparse solvers in `faer`, iterative solvers and partial decompositions for large problems (`pcg`, `gmres`, `eigs`, `svds`), results as surfaces, contours and animations; PDE blocks in the simulator. |
 
