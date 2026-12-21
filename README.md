@@ -11,8 +11,7 @@
 <p align="center">
   <a href="https://www.bonsenlabs.nl/numera">Website</a> ·
   <a href="#download">Download</a> ·
-  <a href="https://bbonsen.github.io/Numera/">Help</a> ·
-  <a href="NOTES.md">Documentation</a> ·
+  <a href="https://bbonsen.github.io/Numera/">Documentation</a> ·
   <a href="examples">Examples</a> ·
   <a href="https://github.com/bbonsen/Numera/releases">Releases</a> ·
   <a href="https://discord.gg/GsVyBTpZK">Discord</a>
