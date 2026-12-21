@@ -353,3 +353,28 @@ fn violins_and_colormaps() {
     let e = it.run("colormap(\"rainbowish\")").1.unwrap();
     assert!(e.hint.unwrap().contains("cividis"));
 }
+
+#[test]
+fn series_colors_and_display_names() {
+    // [r g b a]: colour and opacity; one display name labels the first series of the call
+    let (fig, svg) = one_svg("t = (0:0.1:2)'; plot(t, [t t.^2 t.^3], \"Color\", [0.2 0.4 0.8 0.3], \"DisplayName\", \"samples\"); hold on; plot(t, t, \"Color\", \"k\", \"DisplayName\", \"nominal\")");
+    assert_eq!(fig.series.len(), 4);
+    assert_eq!(fig.styles[0].color.as_deref(), Some("#3366cc"));
+    assert_eq!(fig.styles[2].opacity, Some(0.3));
+    assert_eq!(fig.series.iter().filter(|s| s.label.is_some()).count(), 2);
+    assert!(svg.contains(r#"<g opacity="0.300">"#) && svg.contains("samples") && svg.contains("nominal"));
+    // one colour per series, 0–255 components, a string array of names
+    let (fig, _) = one_svg("plot([1 2; 3 4], \"Color\", [255 0 0; 0 0 255], \"DisplayName\", [\"a\" \"b\"])");
+    assert_eq!(fig.styles[1].color.as_deref(), Some("#0000ff"));
+    assert_eq!(fig.series[1].label.as_deref(), Some("b"));
+    let (fig, _) = one_svg("plot(1:3, \"Color\", [\"red\" \"blue\"]); hold on; scatter(1:3, 1:3, \"Color\", \"#00aa00\")");
+    let _ = fig;
+    // layers (error bars) take a colour too
+    let (fig, svg) = one_svg("errorbar(1:3, [1 2 3], [0.1 0.1 0.1], \"Color\", [0 0.5 0], \"DisplayName\", \"fit\")");
+    assert_eq!(fig.layer_color(0), "#008000");
+    assert!(svg.contains("#008000") && svg.contains("fit"));
+    let mut it = Interpreter::new();
+    let e = it.eval("plot(1:3, \"Color\", [0.1 0.2])").unwrap_err();
+    assert!(e.hint.unwrap().contains("[r g b]"));
+    assert!(it.eval("plot(1:3, \"Color\", \"mauve\")").is_err());
+}

@@ -194,8 +194,57 @@ fn labels(s: &str) -> Vec<String> {
 
 const OPTION_KEYS: &[&str] = &[
     "title", "xlabel", "ylabel", "legend", "grid", "location", "legendlocation", "xlim", "ylim", "axis", "size", "color", "linestyle", "marker",
-    "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale", "colormap", "bandwidth",
+    "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale", "colormap", "bandwidth", "displayname",
 ];
+
+/// Colours from a `"Color"` value: a name, letter or hex code, a string array (one per
+/// series), or an `[r g b]` / `[r g b a]` row or an N×3 / N×4 matrix with components in
+/// 0–1 (or 0–255). Each comes with its opacity, if given.
+pub(crate) fn colors_of(val: &Value) -> Result<Vec<(String, Option<f64>)>> {
+    let hint = "use a name such as \"red\", a letter such as \"r\", a hex code such as \"#1f77b4\", or [r g b] with values from 0 to 1";
+    let named = |s: &str| parse_color(s).map(|c| (c, None)).ok_or_else(|| Error::msg(format!("unknown color \"{s}\"")).hint(hint));
+    match val {
+        Value::Str(s) | Value::Char(s) => Ok(vec![named(s)?]),
+        Value::Strs(a) => a.data.iter().map(|s| named(s)).collect(),
+        v => {
+            let m = v.to_matrix().map_err(|_| Error::msg(format!("a color cannot be a {}", v.type_name())).hint(hint))?;
+            let (rows, cols) = if m.rows == 1 || m.cols == 1 { (1, m.numel()) } else { (m.rows, m.cols) };
+            if !matches!(cols, 3 | 4) || rows == 0 {
+                return Err(Error::msg(format!("a color needs 3 numbers [r g b] (or 4 with opacity), got {}×{}", m.rows, m.cols)).hint(hint));
+            }
+            let get = |r: usize, c: usize| if m.rows == 1 || m.cols == 1 { m.data[c] } else { m.get(r, c) };
+            let scale = if (0..rows).any(|r| (0..3).any(|c| get(r, c) > 1.0)) { 255.0 } else { 1.0 };
+            (0..rows)
+                .map(|r| {
+                    let comp: Vec<f64> = (0..3).map(|c| get(r, c) / scale).collect();
+                    if comp.iter().any(|x| !(0.0..=1.0).contains(x)) {
+                        return Err(Error::msg("color components must be between 0 and 1 (or 0 and 255)").hint(hint));
+                    }
+                    let hex = format!("#{:02x}{:02x}{:02x}", (comp[0] * 255.0).round() as u8, (comp[1] * 255.0).round() as u8, (comp[2] * 255.0).round() as u8);
+                    let alpha = (cols == 4).then(|| get(r, 3).clamp(0.0, 1.0));
+                    Ok((hex, alpha))
+                })
+                .collect()
+        }
+    }
+}
+
+/// Give the series, then the layers, of a plot call their colours, cycling through the list.
+fn set_colors(fig: &mut Figure, colors: &[(String, Option<f64>)]) {
+    if colors.is_empty() {
+        return;
+    }
+    let n = fig.series.len();
+    fig.styles.resize(n, Style::default());
+    fig.layer_styles.resize(fig.layers.len(), Style::default());
+    for (k, st) in fig.styles.iter_mut().chain(fig.layer_styles.iter_mut()).enumerate() {
+        let (c, a) = &colors[k % colors.len()];
+        st.color = Some(c.clone());
+        if a.is_some() {
+            st.opacity = *a;
+        }
+    }
+}
 
 fn is_option_key(s: &str) -> bool {
     OPTION_KEYS.contains(&s.to_lowercase().as_str())
@@ -238,11 +287,13 @@ fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
             }
             fig.size = Some((w, h));
         }
-        "color" => {
-            let s = str_of(val, "the color")?;
-            let c = parse_color(&s).ok_or_else(|| Error::msg(format!("unknown color \"{s}\"")).hint("use a name such as \"red\", a letter such as \"r\", or a hex code such as \"#1f77b4\""))?;
-            style_all(fig, |st| st.color = Some(c.clone()));
-        }
+        "color" => set_colors(fig, &colors_of(val)?),
+        // one name labels the first series of the call (one legend entry for a group of
+        // lines); a string array labels them one by one
+        "displayname" => match val {
+            Value::Strs(a) => set_legend(fig, &a.data),
+            v => set_legend(fig, &[str_of(v, "the display name")?]),
+        },
         "linestyle" => {
             let s = str_of(val, "the line style")?;
             let d = crate::plot::parse_dash(&s).ok_or_else(|| Error::msg(format!("unknown line style \"{s}\"")).hint("use \"-\", \"--\", \":\", \"-.\" or \"none\""))?;
@@ -332,7 +383,7 @@ fn apply_options(fig: &mut Figure, opts: &[Value], mut extra: impl FnMut(&mut Fi
         let val = opts.get(i + 1).ok_or_else(|| Error::msg(format!("option \"{key}\" needs a value")))?;
         if !extra(fig, &key, val)? && !apply_option(fig, &key, val)? {
             return Err(Error::msg(format!("unknown plot option \"{key}\"")).hint(
-                "options: title, xlabel, ylabel, legend, location, grid, xlim, ylim, axis, size, color, linestyle, marker, linewidth, xscale, yscale",
+                "options: title, xlabel, ylabel, legend, location, grid, xlim, ylim, axis, size, color, displayname, linestyle, marker, linewidth, xscale, yscale, colormap",
             ));
         }
         i += 2;

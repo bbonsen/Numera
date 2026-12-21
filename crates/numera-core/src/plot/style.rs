@@ -51,6 +51,21 @@ pub struct Style {
     pub dash: Option<Dash>,
     pub marker: Option<Marker>,
     pub width: Option<f64>,
+    /// 0 (invisible) to 1 (opaque), from a fourth colour component: `[r g b a]`.
+    pub opacity: Option<f64>,
+}
+
+impl Style {
+    /// `<g opacity="…">` around a series drawn with this style, if it is see-through.
+    pub(crate) fn open_group(&self, s: &mut String) -> bool {
+        match self.opacity {
+            Some(a) if a < 1.0 => {
+                let _ = write!(s, r#"<g opacity="{:.3}">"#, a.max(0.0));
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A colour name (`"red"`), MATLAB letter (`"r"`) or hex code (`"#1f77b4"`) as `#rrggbb`.

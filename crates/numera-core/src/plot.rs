@@ -103,6 +103,9 @@ pub struct Figure {
     pub panels: Vec<Figure>,
     /// Line style, marker and colour of `series[i]`; missing entries use the defaults.
     pub styles: Vec<Style>,
+    /// Colour and opacity of `layers[i]` (the `"Color"` option); missing entries use the
+    /// palette.
+    pub layer_styles: Vec<Style>,
     /// Plot elements other than x/y series (contours, surfaces, pies, …).
     pub layers: Vec<Layer>,
     /// Fixed x range in data units (overrides the automatic range).
@@ -283,9 +286,9 @@ impl Figure {
     }
 
     /// Colour of layer `i`: continues the palette after the series (or before them).
-    pub(crate) fn layer_color(&self, i: usize) -> String {
+    pub fn layer_color(&self, i: usize) -> String {
         let k = if self.layers_first { i } else { self.series.len() + i };
-        PALETTE[k % PALETTE.len()].to_string()
+        self.layer_styles.get(i).and_then(|s| s.color.clone()).unwrap_or_else(|| PALETTE[k % PALETTE.len()].to_string())
     }
 
     /// True when `other` can be drawn on top of this figure: both plain axes, or both
@@ -313,6 +316,10 @@ impl Figure {
         styles.resize(other.series.len(), Style::default());
         self.series.extend(other.series);
         self.styles.extend(styles);
+        self.layer_styles.resize(self.layers.len(), Style::default());
+        let mut lstyles = other.layer_styles;
+        lstyles.resize(other.layers.len(), Style::default());
+        self.layer_styles.extend(lstyles);
         self.layers.extend(other.layers);
         self.title = self.title.take().or(other.title);
         self.xlabel = self.xlabel.take().or(other.xlabel);
@@ -648,10 +655,18 @@ impl Figure {
             }
         }
         for (i, ser) in self.series.iter().enumerate() {
+            let g = self.style(i).open_group(s);
             self.draw_series(s, &ax, i, ser);
+            if g {
+                s.push_str("</g>");
+            }
         }
         for (i, l) in self.layers.iter().enumerate() {
+            let g = self.layer_styles.get(i).is_some_and(|st| st.open_group(s));
             marks::draw(l, &ax, s, &self.layer_color(i));
+            if g {
+                s.push_str("</g>");
+            }
         }
         s.push_str("</g>");
         let _ = write!(s, r##"<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="none" stroke="#9ca3af"/>"##);
