@@ -1293,7 +1293,8 @@ $("#btnNew").addEventListener("click", newNotebook);
 $("#btnNewScript").addEventListener("click", newScript);
 $("#btnNewModel").addEventListener("click", () => ModelView.create());
 $("#btnOpen").addEventListener("click", openNotebook);
-$("#btnSave").addEventListener("click", () => saveNotebook(false));
+// Save saves the side in use, as Ctrl/⌘ S does: the block diagram when it is in view
+$("#btnSave").addEventListener("click", () => fileCommand("save"));
 $("#btnExport").addEventListener("click", exportDocument);
 $("#btnRunAll").addEventListener("click", runAll);
 $("#btnStop").addEventListener("click", stopRun);

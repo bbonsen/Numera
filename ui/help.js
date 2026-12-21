@@ -61,6 +61,10 @@ math and code, plots, symbolic math, control design and a block-diagram simulato
   <li><b>Console</b> (bottom): type a command and press <kbd>Enter</kbd>. All cells and the console share one workspace.</li>
   <li><b>Variables</b> (left): everything in the workspace; click a row to print it.</li>
   <li><b>Files</b> (left): the current folder. Relative paths in your code start here.</li>
+  <li><b>Toolbar</b> (top): one bar for everything. <b>Notebook</b>, <b>Script</b> and <b>Model</b> start a new notebook, script or
+  block model (<code>.nsim</code>); <b>Save</b> saves the document in use. While a block diagram is in view, its own buttons
+  (Undo, Redo, Save as, Simulate, Real time, Generate C, Linearize, Window, Close) join the bar in a group of their own.
+  In a narrow window the buttons show only their icons; the tooltips name them.</li>
 </ul>
 <figure class="help-shot"><img src="help/app-notebook.png" alt="The Numera window" loading="lazy"><figcaption>The window with a notebook open: variables on the left, a code cell with its plot in the middle, the console at the bottom.</figcaption></figure>
 <p>Plots open in their own windows; running a cell again updates its window. To show plots inline, in the
@@ -820,6 +824,11 @@ spectrogram(sin(2*pi*(50 + 50*t).*t), 256, 128, 256, fs)</pre></div>
 <p>Block diagrams (<code>.nsim</code>; older <code>.nmodel.json</code> files open too) open in the graphical editor: drag blocks from the palette,
 wire ports together, set parameters, then <b>Simulate</b> or <b>Generate C</b>. Double-click a subsystem to open it.</p>
 <figure class="help-shot"><img src="help/app-simulation.png" alt="The block-diagram editor with simulation results" loading="lazy"><figcaption>The block-diagram editor: the palette on the left, the properties of the selection on the right, and the plots of the last simulation below.</figcaption></figure>
+<p><b>Model</b> in the toolbar starts a new block model. While a diagram is in view, alone or beside the notebook, the toolbar
+also holds its buttons, after a separator: <b>Undo</b> and <b>Redo</b>, <b>Save as</b>, <b>Simulate</b> (while a simulation runs: <b>Stop</b>),
+<b>Real time</b> with its speed and end, <b>Generate C</b>, <b>Linearize</b>, <b>Live tuning</b> for a board that supports it,
+<b>Window</b> and <b>Close</b>. The toolbar's <b>Save</b> (<kbd>${MOD}</kbd>+<kbd>S</kbd>) saves the diagram; side by side it saves the side
+you used last. Zoom and <b>Fit</b> are at the bottom right of the canvas. A diagram in a window of its own has these buttons at its top.</p>
 <p><b>Notebook | Simulation</b> at the top (or <kbd>${MOD}</kbd>+<kbd>E</kbd>) switches between the two; the diagram and a running
 simulation stay open. <b>Separate window</b> moves the diagram to a window of its own, and closing that window brings it back.
 Settings can make diagrams always open in a separate window.</p>

@@ -126,6 +126,31 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .actions button:disabled { opacity: .35; pointer-events: none; }
 .actions { display: flex; gap: 2px; align-items: center; margin-left: auto; }
 .sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
+/* The block diagram's buttons (model-editor.js moves them here): only while a diagram is in
+   view, alone or beside the notebook. With the diagram alone, the notebook's Run all and
+   Export make room for them. */
+.model-actions { display: none; gap: 2px; align-items: center; }
+.sep.model-only { display: none; }
+body[data-view="model"] .model-actions, body[data-view="both"] .model-actions { display: contents; } /* its buttons wrap one by one */
+body[data-view="model"] .sep.model-only, body[data-view="both"] .sep.model-only { display: block; }
+body[data-view="model"] #btnRunAll, body[data-view="model"] #btnExport { display: none; }
+.model-actions button.tool-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+/* with the diagram's buttons there too, the names go sooner; in a very narrow window the
+   buttons wrap to a second line rather than run off the edge */
+@media (max-width: 1560px) {
+  body[data-view="model"] button.tool-btn .lbl, body[data-view="both"] button.tool-btn .lbl { display: none; }
+  body[data-view="model"] button.tool-btn, body[data-view="both"] button.tool-btn { min-width: 34px; height: 36px; }
+}
+@media (max-width: 1400px) {
+  body:is([data-view="model"], [data-view="both"]) .brand { font-size: 0; gap: 0; }
+  body:is([data-view="model"], [data-view="both"]) .status { min-width: 0; }
+  body:is([data-view="model"], [data-view="both"]) #statusText { display: none; }
+  body:is([data-view="model"], [data-view="both"]) .toolbar { gap: 10px; }
+  body:is([data-view="model"], [data-view="both"]) button.tool-btn { min-width: 30px; padding: 3px 3px; }
+  body:is([data-view="model"], [data-view="both"]) .actions .sep { margin: 0 2px; }
+}
+.actions { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+.toolbar > :not(.actions) { flex-shrink: 0; }
 .status { display: flex; align-items: center; gap: 6px; color: var(--muted); min-width: 92px; }
 @media (max-width: 900px) { .status { min-width: 0; } #statusText { display: none; } .toolbar { gap: 10px; } }
 .status .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }

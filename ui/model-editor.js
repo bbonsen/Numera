@@ -852,6 +852,26 @@
   const barIcon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${BAR_ICONS[name]}</svg>`;
   const barButton = (act, label, title, cls = "") =>
     `<button data-act="${act}" class="tool-btn ${cls}" title="${title}" aria-label="${title}">${barIcon(act)}<span class="lbl">${label}</span></button>`;
+  // In the main window the diagram's buttons go into the window's one toolbar, in a group of
+  // their own that shows while a diagram is in view (style.css); the editor keeps only the
+  // subsystem path and the file name. Its own window keeps the whole bar.
+  let barEl = null; // where the buttons are: the toolbar's group or the editor's bar
+  function placeBar(root) {
+    const group = inOwnWindow ? null : document.getElementById("modelActions");
+    const bar = root.querySelector(".me-bar");
+    if (!group) return (barEl = bar);
+    const grow = bar.querySelector(".grow");
+    while (grow.nextSibling) group.appendChild(grow.nextSibling);
+    grow.remove();
+    bar.classList.add("crumbs-only");
+    // the toolbar's Save saves the side in use, so the diagram's own Save button goes
+    group.querySelector('[data-act="save"]').remove();
+    group.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-act]");
+      if (b) action(b.dataset.act);
+    });
+    barEl = group;
+  }
   function build() {
     const root = el("section", { class: "me hidden", "aria-label": "Block diagram editor" }, document.body);
     root.innerHTML = `
@@ -922,6 +942,7 @@
         <div class="me-results-body"></div>
       </section>`;
     st.root = root;
+    placeBar(root);
 
     // palette: blocks, or the chart tools while a chart is open
     try { if (localStorage.getItem("numera.propsCollapsed") === "1") setPropsCollapsed(true, root); } catch {}
@@ -1026,12 +1047,12 @@
       const t = e.target.closest(".me-results-head .tab");
       if (t) { st.resultTab = t.dataset.tab; renderResults(); }
     });
-    root.querySelector(".me-rt").addEventListener("change", () => {
-      realtime.speed = Number(root.querySelector(".me-rt-speed").value) || 1;
-      realtime.forever = root.querySelector(".me-rt-end").value === "stop";
+    barEl.querySelector(".me-rt").addEventListener("change", () => {
+      realtime.speed = Number(barEl.querySelector(".me-rt-speed").value) || 1;
+      realtime.forever = barEl.querySelector(".me-rt-end").value === "stop";
       saveRealtime();
     });
-    realtimeButton(root);
+    realtimeButton();
 
     const canvas = svg();
     canvas.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("application/x-numera-block")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } });
@@ -3402,7 +3423,7 @@
   }
 
   function simulateButton() {
-    const btn = st.root?.querySelector('[data-act="simulate"]');
+    const btn = barEl?.querySelector('[data-act="simulate"]');
     if (!btn) return;
     btn.innerHTML = `${barIcon(st.job ? "stop" : "simulate")}<span class="lbl">${st.job ? "Stop" : "Simulate"}</span>`;
     btn.title = st.job ? "Stop the simulation" : realtime.on ? "Simulate in real time, with live scopes" : "Simulate and plot the scopes and outports";
@@ -3418,13 +3439,13 @@
     try { localStorage.setItem("numera.realtime", JSON.stringify(realtime)); } catch {}
     simulateButton();
   }
-  function realtimeButton(root = st.root) {
-    const btn = root?.querySelector('[data-act="realtime"]');
+  function realtimeButton() {
+    const btn = barEl?.querySelector('[data-act="realtime"]');
     if (!btn) return;
     btn.setAttribute("aria-pressed", String(realtime.on));
-    root.querySelector(".me-rt").classList.toggle("hidden", !realtime.on);
-    root.querySelector(".me-rt-speed").value = String(realtime.speed);
-    root.querySelector(".me-rt-end").value = realtime.forever ? "stop" : "t_end";
+    barEl.querySelector(".me-rt").classList.toggle("hidden", !realtime.on);
+    barEl.querySelector(".me-rt-speed").value = String(realtime.speed);
+    barEl.querySelector(".me-rt-end").value = realtime.forever ? "stop" : "t_end";
     simulateButton();
   }
   // one call at a time; the last model counts
@@ -3661,7 +3682,7 @@
 
   function tuningButtons() {
     const on = tuning() || !!st.tune;
-    st.root.querySelector('[data-act="tune"]').classList.toggle("hidden", !on);
+    barEl.querySelector('[data-act="tune"]').classList.toggle("hidden", !on);
     st.root.querySelector('.tab[data-tab="live"]').classList.toggle("hidden", !on);
     if (!on && st.resultTab === "live") { st.resultTab = "plots"; renderResults(); }
   }
