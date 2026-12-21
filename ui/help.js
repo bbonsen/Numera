@@ -354,11 +354,24 @@ On the command line: <code>numera tune model.nmodel.json</code>.</p>`,
 <tr><td><kbd>${MOD}</kbd>+<kbd>O</kbd></td><td>Open</td></tr>
 <tr><td><kbd>${MOD}</kbd>+<kbd>S</kbd> / <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd></td><td>Save / save as</td></tr>
 <tr><td><kbd>${MOD}</kbd>+<kbd>E</kbd></td><td>Switch between the notebook and the simulation</td></tr>
-<tr><th colspan="2">In a cell</th></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>K</kbd></td><td>All commands</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>,</kbd></td><td>Settings</td></tr>
+<tr><th colspan="2">Editing a cell</th></tr>
 <tr><td><kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>Run and go to the next cell</td></tr>
 <tr><td><kbd>${MOD}</kbd>+<kbd>Enter</kbd></td><td>Run and stay</td></tr>
+<tr><td><kbd>Alt</kbd>+<kbd>Enter</kbd></td><td>Run and insert a cell below</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>Run all cells</td></tr>
 <tr><td><kbd>Tab</kbd></td><td>Indent</td></tr>
-<tr><td><kbd>Esc</kbd></td><td>Leave the cell (text cells show rendered)</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Leave the text; the cell stays selected (command mode)</td></tr>
+<tr><th colspan="2">Command mode (a cell selected, not editing)</th></tr>
+<tr><td><kbd>Enter</kbd></td><td>Edit the cell</td></tr>
+<tr><td><kbd>↑</kbd> <kbd>↓</kbd> or <kbd>K</kbd> <kbd>J</kbd>, <kbd>Home</kbd> <kbd>End</kbd></td><td>Previous / next cell, first / last</td></tr>
+<tr><td><kbd>Shift</kbd>+<kbd>Enter</kbd> / <kbd>${MOD}</kbd>+<kbd>Enter</kbd></td><td>Run and go to the next cell / run</td></tr>
+<tr><td><kbd>A</kbd> / <kbd>B</kbd></td><td>Insert a code cell above / below</td></tr>
+<tr><td><kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>Alt</kbd>+<kbd>↓</kbd></td><td>Move the cell up / down</td></tr>
+<tr><td><kbd>M</kbd> / <kbd>Y</kbd></td><td>Make it a text / code cell</td></tr>
+<tr><td><kbd>D</kbd> <kbd>D</kbd></td><td>Delete the cell</td></tr>
+<tr><td><kbd>Z</kbd></td><td>Bring back the deleted cell</td></tr>
 <tr><th colspan="2">Console</th></tr>
 <tr><td><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>Run / new line</td></tr>
 <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>Command history</td></tr>
