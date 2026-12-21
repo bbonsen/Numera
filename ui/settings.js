@@ -11,7 +11,6 @@
     uiSize: 14, // px
     codeSize: 13.5, // px
     startFolder: "", // "" = the folder used last time
-    exportCode: true, // include code cells in PDF/ODT/HTML exports
     rememberConsole: true, // keep the console height between launches
     modelIn: "main", // main | window: where block diagrams open
     plotsIn: "window", // window | console (notebook plots stay in the notebook) | inline
@@ -134,7 +133,6 @@
         <fieldset>
           <legend>Notebooks &amp; console</legend>
           <label class="row stacked">Show plots <select name="plotsIn">${option(PLOTS_IN, values.plotsIn)}</select></label>
-          <label class="check"><input type="checkbox" name="exportCode"${values.exportCode ? " checked" : ""}> Include code when exporting to PDF, ODT or HTML</label>
           <label class="check"><input type="checkbox" name="rememberConsole"${values.rememberConsole ? " checked" : ""}> Remember the console height</label>
         </fieldset>
         <fieldset class="ai-settings" id="aiSettings"></fieldset>
@@ -148,7 +146,7 @@
       const t = e.target;
       if (t.name === "theme" || t.name === "plotsIn" || t.name === "modelIn") set(t.name, t.value);
       else if (t.name === "uiSize" || t.name === "codeSize") set(t.name, Number(t.value));
-      else if (["exportCode", "rememberConsole", "showEditor", "showConsole", "showSidebar"].includes(t.name)) set(t.name, t.checked);
+      else if (["rememberConsole", "showEditor", "showConsole", "showSidebar"].includes(t.name)) set(t.name, t.checked);
       else if (t.name === "startMode") {
         folder.disabled = t.value !== "fixed";
         if (t.value === "fixed") {

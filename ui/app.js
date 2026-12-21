@@ -4,18 +4,22 @@
 
 const NB_FILTERS = [{ name: "Numera notebook", extensions: ["nmd", "md"] }];
 const SCRIPT_FILTERS = [{ name: "Numera script (code only)", extensions: ["nm", "m"] }];
+const C_FILTERS = [{ name: "C source", extensions: ["c", "h"] }];
 const OPEN_FILTERS = [
-  { name: "Notebook, script or block diagram", extensions: ["nmd", "md", "nm", "m", "json"] },
+  { name: "Notebook, script, block diagram or C source", extensions: ["nmd", "md", "nm", "m", "json", "c", "h"] },
   ...NB_FILTERS,
   ...SCRIPT_FILTERS,
   { name: "Block diagram", extensions: ["json"] },
+  ...C_FILTERS,
 ];
 // Code-only scripts (.nm, .m): `%%` lines split them into sections, no text cells.
 const isScriptPath = (p) => /\.(nm|m)$/i.test(p || "");
+// C source and headers, such as Generate C writes: edited and saved as text, not run.
+const isCPath = (p) => /\.[ch]$/i.test(p || "");
 
 async function pickOpenPath() {
   if (TAURI) return TAURI.dialog.open({ multiple: false, directory: false, filters: OPEN_FILTERS });
-  return prompt("Path of the notebook (.nmd), script (.nm) or block diagram (.nmodel.json) to open:", "examples/paper.nmd");
+  return prompt("Path of the notebook (.nmd), script (.nm), block diagram (.nmodel.json) or C file (.c, .h) to open:", "examples/paper.nmd");
 }
 
 // ---------------------------------------------------------------- helpers
@@ -72,6 +76,24 @@ function highlight(src) {
   return out;
 }
 
+const C_KEYWORDS = new Set(("auto break case char const continue default do double else enum extern float for goto if inline int long " +
+  "register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Bool bool true false NULL " +
+  "int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t size_t").split(" "));
+
+function highlightC(src) {
+  const re = /(\/\*[\s\S]*?(?:\*\/|(?![\s\S]))|\/\/[^\n]*)|(^[ \t]*#[^\n]*)|("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|((?:\b0[xX][\da-fA-F]+|\b\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[uUlLfF]*)|([A-Za-z_]\w*)|([\s\S])/gm;
+  let out = "";
+  for (const [tok, com, pre, str, num, id] of src.matchAll(re)) {
+    if (com) out += `<span class="tok-com">${esc(com)}</span>`;
+    else if (pre) out += `<span class="tok-kw">${esc(pre)}</span>`;
+    else if (str) out += `<span class="tok-str">${esc(str)}</span>`;
+    else if (num) out += `<span class="tok-num">${esc(num)}</span>`;
+    else if (id) out += C_KEYWORDS.has(id) ? `<span class="tok-kw">${id}</span>` : id;
+    else out += esc(tok);
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- notebook model
 // Each open notebook or script is a document with a tab; `nb` is the one in view. All the
 // documents share the one kernel, so they see the same variables.
@@ -85,6 +107,7 @@ function newDoc() {
     selected: null,
     counter: 0,
     script: false,
+    lang: null, // "c" for C source: one plain text, no cells, no Run
     scroll: 0,
   };
 }
@@ -146,7 +169,7 @@ function syncEditor(cell) {
   const hl = $(".highlight", cell.el);
   const text = ta.value;
   // trailing newline keeps the overlay the same height as the textarea
-  hl.innerHTML = (cell.kind === "code" ? highlight(text) : esc(text)) + "\n";
+  hl.innerHTML = (cell.lang === "c" ? highlightC(text) : cell.kind === "code" ? highlight(text) : esc(text)) + "\n";
 }
 
 async function renderMarkdown(cell) {
@@ -391,6 +414,7 @@ const cellCommands = {
   },
 };
 function onCommandKey(e, cell) {
+  if (cell.lang) { if (e.key === "Enter") { e.preventDefault(); editMode(cell); } return; } // C source: one text, no cells
   if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
     e.preventDefault();
     return cellCommands[e.key === "ArrowUp" ? "up" : "down"](cell);
@@ -421,6 +445,7 @@ function onCommandKey(e, cell) {
 }
 
 async function runCell(cell) {
+  if (cell.lang) return true; // C source is not run
   if (cell.kind === "markdown") { editMarkdown(cell, false); return true; }
   const code = $(".source", cell.el).value;
   const doc = nb; // the tab may change while it runs
@@ -449,6 +474,7 @@ async function runCell(cell) {
 async function runAll() {
   showNotebook(); // the results appear there
   const doc = nb;
+  if (doc.lang) return toast(`${docName(doc)} is C source: Numera edits it but does not run it`);
   for (const cell of doc.cells) {
     if (nb !== doc) return; // another tab came in view
     if (cell.kind === "markdown") continue;
@@ -464,6 +490,8 @@ async function runAll() {
 
 function onCellKey(e, cell) {
   const ta = e.target;
+  if (cell.lang && e.key === "Enter" && (mod(e) || e.altKey)) return e.preventDefault(); // nothing to run
+  if (cell.lang && e.key === "Escape") return ta.blur(); // one text: no cells to move between
   if (e.key === "Enter" && e.shiftKey && mod(e)) {
     e.preventDefault();
     runAll();
@@ -534,9 +562,13 @@ function cellsForSave() {
   return nb.cells.map((c) => ({ kind: c.kind, source: $(".source", c.el).value }));
 }
 
-function setScriptMode(on) {
+function setScriptMode(on, lang = nb.lang) {
   nb.script = on;
+  nb.lang = lang;
   document.body.classList.toggle("script-mode", on);
+  document.body.classList.toggle("c-mode", !!lang);
+  const runAllBtn = $("#btnRunAll");
+  if (runAllBtn) runAllBtn.disabled = !!lang;
 }
 
 // Bring the notebook in view: not the block diagram, and not hidden in the View menu. An open
@@ -550,8 +582,9 @@ let started = false; // the first notebook must not bring back a hidden editor
 // Fill the current tab with these cells.
 function loadCells(cells, path, format = isScriptPath(path) ? "script" : "notebook") {
   if (started) showNotebook();
-  setScriptMode(format === "script");
-  nb.cells = cells.map((c) => createCell(c.kind, c.source));
+  const lang = format === "c" ? "c" : null;
+  setScriptMode(format === "script" || !!lang, lang);
+  nb.cells = cells.map((c) => Object.assign(createCell(c.kind, c.source), lang ? { lang } : {}));
   if (!nb.cells.length) nb.cells.push(createCell("code"));
   nb.path = path;
   nb.counter = 0;
@@ -582,7 +615,7 @@ function switchTo(d, draw = true) {
   if (d === nb) return showNotebook();
   if (docs.includes(nb)) nb.scroll = $("#notebook").scrollTop;
   nb = d;
-  setScriptMode(d.script);
+  setScriptMode(d.script, d.lang);
   if (started) showNotebook();
   if (!draw) return;
   renderNotebook();
@@ -627,7 +660,7 @@ function renderTabs() {
     t.setAttribute("role", "tab");
     t.setAttribute("aria-selected", String(d === nb));
     t.title = d.path || `${docName(d)} (not saved yet)`;
-    t.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${d.script ? "i-script" : "i-notebook"}"/></svg><span class="name"></span><button class="close" title="Close" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>`;
+    t.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${d.lang ? "i-code" : d.script ? "i-script" : "i-notebook"}"/></svg><span class="name"></span><button class="close" title="Close" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>`;
     $(".name", t).textContent = docName(d);
     t.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
     t.addEventListener("auxclick", (e) => { if (e.button === 1) closeDoc(d); });
@@ -708,7 +741,12 @@ setRecent(recent);
 
 async function saveNotebook(saveAs = false) {
   let path = nb.path;
-  if (!path || saveAs) {
+  if (nb.lang && (!path || saveAs)) {
+    // C source stays C source
+    path = await pickSavePath(fileName(), C_FILTERS);
+    if (!path) return;
+    if (!isCPath(path)) path += ".c";
+  } else if (!path || saveAs) {
     path = await pickSavePath(fileName(), nb.script ? [...SCRIPT_FILTERS, ...NB_FILTERS] : [...NB_FILTERS, ...SCRIPT_FILTERS]);
     if (!path) return;
     if (!/\.(nmd|md|nm|m)$/i.test(path)) path += nb.script ? ".nm" : ".nmd";
@@ -719,7 +757,7 @@ async function saveNotebook(saveAs = false) {
   try {
     const saved = await call("save_notebook", { path, cells: cellsForSave() });
     nb.path = path;
-    if (isScriptPath(path) !== !!nb.script) {
+    if (!nb.lang && isScriptPath(path) !== !!nb.script) {
       // switched format: reopen so the cells match what is on disk
       const r = await call("open_notebook", { path });
       loadCells(r.cells, r.path, r.format);
@@ -734,23 +772,55 @@ async function saveNotebook(saveAs = false) {
   }
 }
 
-const EXPORT_FILTERS = [
-  { name: "PDF document", extensions: ["pdf"] },
-  { name: "OpenDocument text (LibreOffice, Word)", extensions: ["odt"] },
-  { name: "Web page", extensions: ["html"] },
-];
+const EXPORT_FORMATS = {
+  pdf: { name: "PDF document", extensions: ["pdf"] },
+  odt: { name: "OpenDocument text (LibreOffice, Word)", extensions: ["odt"] },
+  html: { name: "Web page", extensions: ["html"] },
+};
 
-// Export the notebook with its current results; the file extension picks the format.
+// The Export dialog: the format, and whether the code of code cells goes in. The last choice
+// is remembered. Resolves to { format, includeCode }, or null when cancelled.
+function askExportOptions() {
+  const d = $("#exportDialog");
+  const form = $("form", d);
+  let last = {};
+  try { last = JSON.parse(localStorage.getItem("numera.export") || "{}"); } catch {}
+  form.elements.format.value = EXPORT_FORMATS[last.format] ? last.format : "pdf";
+  // before the dialog had it, this was a setting (exportCode): its value carries over once
+  form.elements.includeCode.checked = last.includeCode ?? window.NumeraSettings?.get("exportCode") ?? true;
+  return new Promise((resolve) => {
+    const done = (ok) => {
+      d.removeEventListener("close", onClose);
+      if (!ok) return resolve(null);
+      const choice = { format: form.elements.format.value, includeCode: form.elements.includeCode.checked };
+      try { localStorage.setItem("numera.export", JSON.stringify(choice)); } catch {}
+      resolve(choice);
+    };
+    const onClose = () => done(d.returnValue === "ok");
+    d.addEventListener("close", onClose);
+    $("[data-act=cancel]", d).onclick = () => d.close("cancel");
+    d.onclick = (e) => { if (e.target === d) d.close("cancel"); }; // outside the box
+    d.returnValue = "";
+    d.showModal();
+    $("button.primary", d).focus();
+  });
+}
+
+// Export the notebook with its current results, after the Export dialog.
 async function exportDocument() {
+  if (nb.lang) return toast(`${fileName()} is C source: only notebooks and scripts can be exported`, true);
+  const opts = await askExportOptions();
+  if (!opts) return;
   const stem = fileName().replace(/\.(nmd|md|nm|m)$/i, "");
-  let path = await pickSavePath(stem + ".pdf", EXPORT_FILTERS);
+  const ext = opts.format;
+  let path = await pickSavePath(`${stem}.${ext}`, [EXPORT_FORMATS[ext]]);
   if (!path) return;
-  if (!/\.(pdf|odt|html?)$/i.test(path)) path += ".pdf";
+  if (!/\.(pdf|odt|html?)$/i.test(path)) path += `.${ext}`;
   const cells = nb.cells.map((c) => ({ kind: c.kind, source: $(".source", c.el).value, output: c.output, error: c.error, figures: c.figures }));
   const unrun = nb.cells.filter((c) => c.kind === "code" && c.count == null && $(".source", c.el).value.trim()).length;
   try {
     toast(`Exporting ${path.split(/[\\/]/).pop()}…`);
-    await call("export_document", { path, title: stem, cells, include_code: window.NumeraSettings?.get("exportCode") ?? true });
+    await call("export_document", { path, title: stem, cells, include_code: opts.includeCode });
     toast(`Exported ${path.split(/[\\/]/).pop()}` + (unrun ? ` (${unrun} cell${unrun > 1 ? "s were" : " was"} not run, so without results)` : ""));
   } catch (e) {
     toast(String(e), true);
@@ -801,6 +871,7 @@ const FILE_ICONS = [
   [/\.nmodel\.json$/i, "◇", "model"],
   [/\.(nmd|md)$/i, "▤", "notebook"],
   [/\.(nm|m)$/i, "ƒ", "script"],
+  [/\.[ch]$/i, "C", "csource"],
   [/\.(csv|tsv|txt|dat|json)$/i, "▦", "data"],
   [/\.(svg|png|jpe?g|gif)$/i, "▨", "image"],
 ];
@@ -869,6 +940,7 @@ function fileAction(f) {
   const kind = fileKind(f.name)[2];
   if (kind === "notebook") return { label: "double-click to open the notebook", run: () => openNotebookAt(joinPath(files.path, f.name)) };
   if (kind === "script") return { label: "double-click to open the script", run: () => openNotebookAt(joinPath(files.path, f.name)) };
+  if (kind === "csource") return { label: "double-click to edit the C source", run: () => openNotebookAt(joinPath(files.path, f.name)) };
   if (kind === "model")
     return { label: "double-click to open it in the block editor", run: () => ModelView.open(joinPath(files.path, f.name)) };
   return { label: "no viewer for this file type yet", run: () => toast(`Numera has no viewer for ${f.name} yet`) };
@@ -1110,6 +1182,14 @@ window.NumeraApp = {
   insertCode(code) {
     if (document.body.dataset.view === "model") ModelView.show("notebook");
     showPane("showEditor");
+    if (nb.lang) {
+      // C source is one text: the code goes in at the cursor
+      const ta = $(".source", nb.cells[0].el);
+      ta.setRangeText(code, ta.selectionStart, ta.selectionEnd, "end");
+      syncEditor(nb.cells[0]);
+      markDirty();
+      return ta.focus();
+    }
     const at = nb.selected ? nb.cells.indexOf(nb.selected) + 1 : nb.cells.length;
     const cell = createCell("code", nb.script && at > 0 && !/^%%/.test(code) ? `%%\n${code}` : code);
     nb.cells.splice(at, 0, cell);
@@ -1130,8 +1210,9 @@ function chatContext(peek) {
     if (peek) return { kind: "block diagram", name: info?.name || "" };
     return { kind: "block diagram", name: info?.name || "diagram", target: { path: info?.path || null, name: info?.name || "" }, text: "```json\n" + JSON.stringify(model.copy().model) + "\n```" };
   }
-  const kind = nb.script ? "script" : "notebook";
+  const kind = nb.lang ? "C source file" : nb.script ? "script" : "notebook";
   if (peek) return { kind, name: docName(nb) };
+  if (nb.lang) return { kind, name: docName(nb), text: "```c\n" + nb.cells.map((c) => $(".source", c.el).value).join("\n") + "\n```" };
   const clip = (s, n) => (s.length > n ? s.slice(0, n) + "\n…" : s);
   const text = nb.cells
     .map((c) => {

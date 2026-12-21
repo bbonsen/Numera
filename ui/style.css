@@ -168,7 +168,7 @@ ul.files .ficon { width: 14px; text-align: center; color: var(--muted); font-fam
 ul.files .fname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 ul.files .fsize { color: var(--muted); font-size: 11px; flex: none; }
 ul.files li.folder .fname { font-weight: 600; }
-ul.files li.notebook .ficon, ul.files li.script .ficon, ul.files li.model .ficon { color: var(--accent); }
+ul.files li.notebook .ficon, ul.files li.script .ficon, ul.files li.model .ficon, ul.files li.csource .ficon { color: var(--accent); }
 ul.files li.empty { color: var(--muted); padding: 8px 6px; }
 .files-hint { color: var(--muted); font-size: 11px; margin: 6px 2px 0; }
 /* ---------- tabs of the open notebooks and scripts ---------- */
@@ -322,6 +322,9 @@ body.figure-window { display: flex; flex-direction: column; height: 100vh; }
 .nm-lines td.name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nm-lines input[type="number"] { width: 64px; }
 .nm-dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+.export-dialog { width: min(400px, 94vw); }
+.export-dialog legend { padding: 0; margin-bottom: 2px; font-weight: 600; }
+.export-dialog .hint { margin: 0; color: var(--muted); font-size: 12.5px; }
 
 .cell-tools {
   position: absolute; top: -12px; right: 24px; display: none; gap: 2px;
@@ -387,6 +390,8 @@ body.figure-window { display: flex; flex-direction: column; height: 100vh; }
 .script-mode .inserter { max-width: none; height: 8px; z-index: 1; }
 .script-mode .inserter.last { height: 20px; margin-top: 10px; }
 .script-mode .cell-tools [data-act="toggle"] { display: none; }
+/* C source (.c, .h): one text that is edited and saved, never run */
+.c-mode .gutter .run, .c-mode .cell-tools, .c-mode .inserter button { display: none; }
 
 /* ---------- icons ---------- */
 /* toolbar buttons: an icon with its name underneath (main window and block editor) */
