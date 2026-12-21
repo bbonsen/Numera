@@ -96,6 +96,7 @@ impl Interpreter {
         crate::complex::register(&mut it);
         crate::symbolic::register(&mut it);
         crate::time::register(&mut it);
+        crate::numtype::register(&mut it);
         it
     }
 
@@ -285,6 +286,9 @@ impl Interpreter {
                     Value::Num(m) | Value::Bool(m) => (0..m.cols)
                         .map(|c| Value::Num(Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect())))
                         .collect(),
+                    Value::Typed(t) => (0..t.m.cols)
+                        .map(|c| crate::numtype::rewrap(t, Matrix::col_vec((0..t.m.rows).map(|r| t.m.get(r, c)).collect())))
+                        .collect(),
                     Value::Char(s) => s.chars().map(|c| Value::Char(c.to_string())).collect(),
                     // a string scalar is one element
                     Value::Str(_) => vec![r.clone()],
@@ -426,6 +430,10 @@ impl Interpreter {
                 let v = self.eval_expr(a)?;
                 match op {
                     UnOp::Plus => v,
+                    op if matches!(v, Value::Typed(_)) => match &v {
+                        Value::Typed(t) => crate::numtype::unary(*op, t),
+                        _ => unreachable!(),
+                    },
                     UnOp::Neg if matches!(v, Value::Sys(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
                     UnOp::Neg if matches!(v, Value::Sym(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
                     UnOp::Neg if matches!(v, Value::Complex(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
@@ -446,6 +454,8 @@ impl Interpreter {
                     crate::complex::complex_val(z.re.transpose(), im)
                 }
                 Value::Time(t) => t.with_secs(t.secs.transpose()),
+                v if v.dims().len() > 2 => return Err(Error::msg("Transpose is not defined for arrays with more than two dimensions").hint("use permute(A, [2 1 3]) to swap the first two dimensions")),
+                Value::Typed(t) => crate::numtype::rewrap(&t, t.m.transpose()),
                 v => Value::Num(v.to_matrix()?.transpose()),
             },
             Expr::Call(callee, args) => {
@@ -635,6 +645,9 @@ impl Interpreter {
             return r;
         }
         if let Some(r) = crate::strings::concat(rows, &evaluated) {
+            return r;
+        }
+        if let Some(r) = crate::numtype::concat(&evaluated, concat_numeric) {
             return r;
         }
         if evaluated.iter().flatten().any(|v| matches!(v, Value::Complex(_))) {
@@ -919,6 +932,10 @@ impl Interpreter {
             let idx = self.index_value(&Value::Num(crate::symbolic::index_matrix(s.rows, s.cols)), args)?;
             return Ok(crate::symbolic::pick(s, idx.as_matrix()?));
         }
+        if let Value::Typed(t) = v {
+            let m = self.index_value(&Value::Num(t.m.clone()), args)?.to_matrix()?;
+            return Ok(crate::numtype::rewrap(t, m));
+        }
         if let Value::Complex(z) = v {
             let re = self.index_value(&Value::Num(z.re.clone()), args)?.to_matrix()?;
             let im = self.index_value(&Value::Num(z.im.clone()), args)?.to_matrix()?;
@@ -945,7 +962,7 @@ impl Interpreter {
             Value::Str(_) => unreachable!(),
             Value::Bool(m) => (m.clone(), false, true),
             Value::Num(m) => (m.clone(), false, false),
-            Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) | Value::Handle(_) => unreachable!(),
+            Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) | Value::Handle(_) | Value::Typed(_) => unreachable!(),
             Value::Sys(g) => {
                 let (p, m) = g.io();
                 let idx = self.resolve_index(args, &[p, m])?;
@@ -1261,6 +1278,15 @@ impl Interpreter {
             let im = self.assign_index(cur_im, args, Value::Num(rhs_im))?.to_matrix()?;
             return Ok(crate::complex::complex_val(re, im));
         }
+        if matches!(cur, Some(Value::Typed(_))) || matches!(rhs, Value::Typed(_)) {
+            // assign as doubles; the variable keeps its class
+            let class = crate::numtype::assign_class(&cur, &rhs);
+            let out = self.assign_index(crate::numtype::plain(cur), args, crate::numtype::plain(Some(rhs)).unwrap())?;
+            return Ok(match class {
+                Some(c) => crate::numtype::typed(c, &out.to_matrix()?),
+                None => out,
+            });
+        }
         if matches!(cur, Some(Value::Sym(_))) || matches!(rhs, Value::Sym(_)) {
             // assign on index placeholders with the numeric code, then map them back
             let old = match &cur {
@@ -1341,6 +1367,9 @@ pub fn hcat(ms: &[Matrix]) -> Result<Matrix> {
     if ms.is_empty() {
         return Ok(Matrix::empty());
     }
+    if ms.iter().any(Matrix::is_nd) {
+        return crate::nd::cat(1, ms);
+    }
     let rows = ms[0].rows;
     if let Some(bad) = ms.iter().find(|m| m.rows != rows) {
         return Err(Error::msg(format!(
@@ -1358,6 +1387,9 @@ pub fn hcat(ms: &[Matrix]) -> Result<Matrix> {
 }
 
 pub fn vcat(ms: &[Matrix]) -> Result<Matrix> {
+    if ms.iter().any(Matrix::is_nd) {
+        return crate::nd::cat(0, ms);
+    }
     let t: Vec<Matrix> = ms.iter().map(|m| m.transpose()).collect();
     hcat(&t)
         .map_err(|_| Error::msg("Vertical concatenation: column counts differ").hint("each row of a matrix must have the same number of elements"))
@@ -1380,6 +1412,9 @@ pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
     // "a" + "b" joins strings ('a' + 'b' adds character codes, as in MATLAB)
     if let (BinOp::Add, Value::Str(x), Value::Str(y) | Value::Char(y)) | (BinOp::Add, Value::Char(x), Value::Str(y)) = (op, a, b) {
         return Ok(Value::Str(format!("{x}{y}")));
+    }
+    if let Some(r) = crate::numtype::binary(op, a, b) {
+        return r;
     }
     if matches!(a, Value::Complex(_)) || matches!(b, Value::Complex(_)) {
         return crate::complex::binary(op, a, b);

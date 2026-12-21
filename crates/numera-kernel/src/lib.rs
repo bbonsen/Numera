@@ -84,6 +84,10 @@ fn str_arg<'a>(args: &'a Json, key: &str) -> Result<&'a str, String> {
     args.get(key).and_then(Json::as_str).ok_or_else(|| format!("missing `{key}`"))
 }
 
+fn dims_text(d: &[usize]) -> String {
+    d.iter().map(usize::to_string).collect::<Vec<_>>().join("×")
+}
+
 /// Short human-readable preview of a value for the variables panel.
 pub fn preview(v: &Value) -> String {
     match v {
@@ -114,6 +118,9 @@ pub fn preview(v: &Value) -> String {
             if s.chars().count() > 60 { format!("{}…", s.chars().take(60).collect::<String>()) } else { s }
         }
         Value::Sym(m) => format!("{}×{} sym", m.rows, m.cols),
+        Value::Typed(t) if t.m.is_scalar() => format!("{} {}", t.class.name(), t.class.format(t.m.data[0])),
+        Value::Typed(t) => format!("{} {}", dims_text(&t.m.dims()), t.class.name()),
+        Value::Num(m) | Value::Bool(m) if m.is_nd() => format!("{} {}", dims_text(&m.dims()), v.type_name()),
         Value::Num(m) | Value::Bool(m) => {
             if m.is_empty() {
                 "[]".into()

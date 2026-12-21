@@ -428,6 +428,52 @@ pub fn cat(dim: usize, ms: &[Matrix]) -> Result<Matrix> {
     Ok(Matrix::nd(&dims, data))
 }
 
+// ---------------- builtins ----------------
+
+fn order_arg(v: &crate::value::Value) -> Result<Vec<usize>> {
+    let m = v.to_matrix()?;
+    m.data
+        .iter()
+        .map(|&x| if x >= 1.0 && x.fract() == 0.0 { Ok(x as usize - 1) } else { Err(Error::msg("the order must list dimensions 1, 2, … each once").hint("e.g. permute(A, [2 1 3])")) })
+        .collect()
+}
+
+pub(crate) fn register(it: &mut crate::Interpreter) {
+    use crate::value::Value;
+    fn arg(a: &[Value], i: usize) -> Result<&Value> {
+        a.get(i).ok_or_else(|| Error::msg(format!("missing argument {}", i + 1)))
+    }
+    it.register("permute", "permute(A, order) — rearrange dimensions: dimension order(k) of A becomes dimension k, e.g. permute(A, [2 1 3])", |_, a, _| {
+        Ok(vec![Value::Num(permute(&arg(&a, 0)?.to_matrix()?, &order_arg(arg(&a, 1)?)?)?)])
+    });
+    it.register("ipermute", "ipermute(B, order) — undo permute: ipermute(permute(A, order), order) is A", |_, a, _| {
+        let order = order_arg(arg(&a, 1)?)?;
+        let m = arg(&a, 0)?.to_matrix()?;
+        // check the order the same way permute does
+        permute(&Matrix::nd(&vec![1; order.len()], vec![0.0]), &order)?;
+        Ok(vec![Value::Num(permute(&m, &inverse_order(&order))?)])
+    });
+    it.register("squeeze", "squeeze(A) — remove dimensions of size 1 (a 1×1×3 array becomes 3×1); matrices are unchanged", |_, a, _| {
+        let v = arg(&a, 0)?;
+        let m = v.to_matrix()?;
+        Ok(vec![if matches!(v, Value::Bool(_)) { Value::Bool(squeeze(&m)) } else { Value::Num(squeeze(&m)) }])
+    });
+    it.register("cat", "cat(dim, A, B, …) — join arrays along dimension dim: cat(1, …) stacks rows, cat(2, …) columns, cat(3, …) pages", |_, a, _| {
+        let d = arg(&a, 0)?.as_scalar()?;
+        if d < 1.0 || d.fract() != 0.0 {
+            return Err(Error::msg("the dimension must be a positive whole number").hint("e.g. cat(3, A, B)"));
+        }
+        let ms: Vec<Matrix> = a[1..].iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
+        let out = cat(d as usize - 1, &ms)?;
+        let all_bool = a.len() > 1 && a[1..].iter().all(|v| matches!(v, Value::Bool(_)));
+        Ok(vec![if all_bool { Value::Bool(out) } else { Value::Num(out) }])
+    });
+    it.register("vertcat", "vertcat(a, b, ...) — same as [a; b; ...]", |_, a, _| {
+        let ms: Vec<Matrix> = a.iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
+        Ok(vec![Value::Num(crate::interp::vcat(&ms)?)])
+    });
+}
+
 // ---------------- display ----------------
 
 /// The pages of an N-D array, `name(:,:,k) = …` each, as Octave shows them. `cell`

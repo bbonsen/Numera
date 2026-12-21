@@ -10,13 +10,25 @@ fn arg(a: &[Value], i: usize) -> Result<&Value> {
 }
 
 fn is_numeric(v: &Value) -> bool {
-    matches!(v, Value::Num(_) | Value::Complex(_))
+    matches!(v, Value::Num(_) | Value::Complex(_) | Value::Typed(_))
+}
+
+fn is_float(v: &Value) -> bool {
+    match v {
+        Value::Typed(t) => !t.class.is_int(),
+        v => matches!(v, Value::Num(_) | Value::Complex(_)),
+    }
+}
+
+fn is_integer(v: &Value) -> bool {
+    matches!(v, Value::Typed(t) if t.class.is_int())
 }
 
 /// The numbers in a numeric or logical value (complex values by magnitude are not used).
 fn numbers(v: &Value) -> Option<Vec<f64>> {
     match v {
         Value::Num(m) | Value::Bool(m) => Some(m.data.clone()),
+        Value::Typed(t) => Some(t.m.data.clone()),
         _ => None,
     }
 }
@@ -25,8 +37,8 @@ fn numbers(v: &Value) -> Option<Vec<f64>> {
 pub fn is_a(v: &Value, class: &str) -> bool {
     match class {
         "numeric" => is_numeric(v),
-        "float" => is_numeric(v),
-        "integer" => false,
+        "float" => is_float(v),
+        "integer" => is_integer(v),
         _ => v.type_name() == class,
     }
 }
@@ -36,16 +48,16 @@ pub fn register(it: &mut Interpreter) {
     let preds: [(&str, &'static str, Pred); 9] = [
         ("isnumeric", "isnumeric(x) — true for numbers (double, complex); false for logical, text and containers", is_numeric),
         ("islogical", "islogical(x) — true for logical values (results of comparisons, true, false)", |v| matches!(v, Value::Bool(_))),
-        ("isfloat", "isfloat(x) — true for floating-point numbers (every number in Numera is a double)", is_numeric),
-        ("isinteger", "isinteger(x) — true for integer types; Numera has none yet, so always false (use x == round(x) for whole numbers)", |_| false),
-        ("isscalar", "isscalar(x) — true if x has exactly one element", |v| v.size() == (1, 1)),
+        ("isfloat", "isfloat(x) — true for floating-point numbers (double and single)", is_float),
+        ("isinteger", "isinteger(x) — true for the integer classes int8 … int64 and uint8 … uint64 (use x == round(x) for whole doubles)", is_integer),
+        ("isscalar", "isscalar(x) — true if x has exactly one element", |v| v.dims().iter().all(|&d| d == 1)),
         ("isvector", "isvector(x) — true for a 1×n or n×1 array", |v| {
-            let (r, c) = v.size();
-            (r == 1 || c == 1) && r * c >= 1
+            let d = v.dims();
+            d.len() == 2 && (d[0] == 1 || d[1] == 1) && d[0] * d[1] >= 1
         }),
-        ("isrow", "isrow(x) — true for a 1×n array", |v| v.size().0 == 1),
-        ("iscolumn", "iscolumn(x) — true for an n×1 array", |v| v.size().1 == 1),
-        ("ismatrix", "ismatrix(x) — true for a two-dimensional array (every array in Numera is)", |_| true),
+        ("isrow", "isrow(x) — true for a 1×n array", |v| matches!(v.dims()[..], [1, _])),
+        ("iscolumn", "iscolumn(x) — true for an n×1 array", |v| matches!(v.dims()[..], [_, 1])),
+        ("ismatrix", "ismatrix(x) — true for a two-dimensional array (false for 3-D and higher)", |v| v.dims().len() == 2),
     ];
     for (name, help, f) in preds {
         it.register(name, help, move |_, a, _| Ok(vec![Value::boolean(f(arg(&a, 0)?))]));

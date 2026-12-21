@@ -17,6 +17,12 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "mustBeNumeric" | "mustBeNumericOrLogical" | "mustBePositive" | "mustBeNonnegative" | "mustBeInteger" | "mustBeFinite" | "mustBeNonempty" |
         "mustBeText" => 1,
         "values" | "isKey" | "remove" | "isa" | "mustBeMember" => 2,
+        // N-D arrays, integer and single classes (ndarray)
+        "ndims" | "squeeze" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64" | "single" | "flintmax" | "realmax" |
+        "realmin" => 1,
+        "permute" | "ipermute" | "cumprod" | "intmax" | "intmin" | "bitand" | "bitor" | "bitxor" | "bitshift" => 2,
+        "cast" | "idivide" => 3,
+        "cat" | "vertcat" => return Some(None),
         "addRequired" => 3,
         "addOptional" => 4,
         "eps" | "abs" | "sqrt" | "exp" | "log" | "log10" | "log2" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "floor" |
