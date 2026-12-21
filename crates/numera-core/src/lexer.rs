@@ -29,8 +29,9 @@ const OPS: &[&str] = &[
     "^", "'", "<", ">", "&", "|", "!", "~", "=", ":", "(", ")", "[", "]", "{", "}", ",", ";", "@", ".",
 ];
 
-/// Commands whose arguments are raw words (`print -dpng plot.png`), not expressions.
-const RAW_COMMANDS: &[&str] = &["print"];
+/// Commands whose arguments are raw words (`print -dpng plot.png`, `pkg install ../tools.zip`),
+/// not expressions: paths may contain `/`, `.` and `-`.
+const RAW_COMMANDS: &[&str] = &["print", "pkg", "addpath", "rmpath", "cd"];
 
 fn ends_value(t: Option<&Token>) -> bool {
     matches!(

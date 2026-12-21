@@ -3626,6 +3626,7 @@ dependencies = [
  "fancy-regex",
  "flate2",
  "numera-sym",
+ "zip",
 ]
 
 [[package]]

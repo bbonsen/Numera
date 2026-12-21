@@ -63,7 +63,7 @@ pub struct Interpreter {
     globals: HashMap<String, Value>,
     /// Values of `persistent` variables, by function name and variable name.
     persistents: HashMap<(Rc<str>, String), Value>,
-    functions: HashMap<String, Rc<FuncDef>>,
+    pub(crate) functions: HashMap<String, Rc<FuncDef>>,
     builtins: FxMap<String, Builtin>,
     output: String,
     /// Figures produced by plot commands since the last `take_figures`.
@@ -88,7 +88,7 @@ pub struct Interpreter {
     /// The code being run, innermost last; errors take their source line from it.
     origins: Vec<Rc<Origin>>,
     /// Where each function defined in running code came from.
-    func_origins: HashMap<String, Rc<Origin>>,
+    pub(crate) func_origins: HashMap<String, Rc<Origin>>,
 }
 
 impl Default for Interpreter {
@@ -1211,7 +1211,7 @@ impl Interpreter {
         Ok(out)
     }
 
-    fn suggest(&self, name: &str) -> Option<String> {
+    pub(crate) fn suggest(&self, name: &str) -> Option<String> {
         let mut best: Option<(usize, String)> = None;
         let cands = self
             .builtins

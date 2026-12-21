@@ -14,7 +14,8 @@ and an MCP server for AI agents.**
 | Language | Matrices, ranges, `A\b`, `'`, `.*`, `end`, logical masks, `if/for/while`, `switch/case/otherwise`, `try/catch err`, functions with multiple outputs and `varargin`/`varargout`, anonymous functions `@(x) ...`, string arrays (`["a" "b"]`, `contains`, `split`, `join`, `upper`, `==`) and `'char'` rows, structs and cell arrays, `do…until`, `unwind_protect`, `global`/`persistent`, `eval`/`evalin`/`assignin`, multi-row char matrices, `containers.Map`, `inputParser` for name-value arguments, type checks and `mustBe*` validators, command syntax (`hold on`, `print -dpng f.png`), about 280 builtins (`help()` lists them) |
 | Structs and cells | `s.a.b = 1`, `s.(name)`, struct arrays (`s(2).x`, `[s.x]`), `struct`, `fieldnames`, `isfield`, `rmfield`; cell arrays `{1, "two"}`, `c{i}`, `c{end+1} = …`, `[a, b] = c{:}`, `cellfun`, `arrayfun`, `cell2mat`, `num2cell` |
 | Complex numbers | `3 + 4i`, `1j`, `complex(a, b)`; arithmetic, `'` (conjugate) and `.'`, `A \ b` with complex values; `abs`, `angle`, `real`, `imag`, `conj`, `isreal`; `sqrt(-4)` and `log(-1)` give complex results; complex values in symbolic expressions and table columns |
-| Function files | `addpath("lib")`, then `area(2)` runs `lib/area.nm` (or `area.m`); other functions in the file stay local; a file without `function` runs as a script |
+| Function files | `addpath("lib")`, then `area(2)` runs `lib/area.nm` (or `area.m`); other functions in the file stay local; a file without `function` runs as a script. Files in `~/Numera/lib` (`userpath`) are always callable by name; `path`, `rmpath`, `genpath`, `savepath`, `which`, `exist`; `help name` / `doc name` show a file's leading comment; edits are picked up on the next call |
+| Packages | `pkg install <folder or zip>` into `~/Numera/packages`, `pkg list`, `pkg load`/`unload`, `pkg describe`, `pkg uninstall`; an optional Octave-style `DESCRIPTION` (name, version, description, dependencies); installed packages load at start |
 | Linear algebra | Backed by [faer](https://github.com/sarah-quinones/faer-rs): `A\b` (LU; least squares via QR for tall systems), `det`, `inv`, `norm` (1, 2, Inf, `"fro"`), `rank`, `cond`, `pinv`, `eig` incl. `[V, D] = eig(A)`, `svd` incl. `[U, S, V]`, `chol`, `qr` (full, economy, pivoted `[Q, R, P]`), `lu`, `ldl`, `expm`, `logm`, `sqrtm`, `funm`, `schur`, `hess`, `qz`, `balance`, `null`, `orth`, `rref`, `subspace`, `givens`, `triu`/`tril`, `kron`, `blkdiag`, `sylvester`, `linsolve`, `lsqminnorm`, `lsqnonneg`, `toeplitz`, `hankel`, `vander`, `compan`, `hilb`, `magic`, `circshift`, `roots`, `poly`. `eig` and `roots` return complex values where needed (`"parts"` gives `[real, imaginary]` columns instead) |
 | Statistics, sets and text | Statistics per column or along a dimension: `mode`, `prctile`, `quantile`, `iqr`, `skewness`, `kurtosis`, `zscore`, `cov`, `corrcoef` (with p-values), `cummax`/`cummin`, moving windows (`movmean`, `movmedian`, `movsum`, `movmax`, `movmin`, `movstd`, `movvar`), `randi` and `randperm` (repeatable with `rng`); linear regression with `regress` (confidence intervals, residual intervals, R², F and p) and `fitlm` (coefficient table with SE, t and p). Special functions `gamma`, `gammaln`, `gammainc`, `beta`, `betaln`, `betainc`, `psi`, `erfinv`, `erfcinv`, `factorial`, `nchoosek`, `besselj`/`bessely`/`besseli`/`besselk` (any real order); distributions `normpdf`/`normcdf`/`norminv`, `tpdf`/`tcdf`/`tinv`, `chi2pdf`/`chi2cdf`/`chi2inv`, `fpdf`/`fcdf`/`finv`, exponential, uniform, Poisson and binomial. Sets on numbers, text and table rows: `unique` (`"stable"`, `"rows"`, `[C, ia, ic]`), `ismember`, `union`, `intersect`, `setdiff`, `setxor`. Regular expressions with MATLAB's syntax: `regexp`/`regexpi` (`match`, `tokens`, `names`, `split`, `once`), `regexprep`; `pad`, `strip`, and the string functions on cell arrays of text |
 | Friendly errors | The failing line with a caret under the failing part, and hints: *"did you mean element-wise `.*`?"*, *"did you mean `sin`?"* |
@@ -111,6 +112,39 @@ x =
 error: Inner matrix dimensions must agree: 1×3 * 1×3 (line 1)
   hint: did you mean element-wise `.*`?
 ```
+
+### Your own functions and packages
+
+Save a function file in your library folder, `~/Numera/lib` (set `NUMERA_HOME` to move
+`~/Numera`), and call it by name from the console, notebooks, scripts, the CLI and the MCP
+server:
+
+```
+% ~/Numera/lib/hypot3.nm
+function d = hypot3(x, y, z)
+% Length of the vector (x, y, z).
+  d = sqrt(x.^2 + y.^2 + z.^2);
+end
+```
+
+```
+>> hypot3(1, 2, 2)
+ans = 3
+>> which hypot3
+/Users/you/Numera/lib/hypot3.nm
+>> help hypot3
+d = hypot3(x, y, z) — Length of the vector (x, y, z).
+>> addpath(genpath("~/work/tools")); savepath    % more folders, kept for later sessions
+>> pkg install geomtools.zip                    % a package: a folder of .nm files
+>> pkg list
+```
+
+A package is a folder of function files with an optional `DESCRIPTION` file (`Name:`,
+`Version:`, `Description:`, `Depends:`, `Autoload:` lines, as in Octave). `pkg install` copies
+it to `~/Numera/packages`; dropping the folder there by hand works too. Function names are
+global (there are no `+namespace` folders). In the app, Settings ▸ Function search path edits
+the saved folders, the Files tab lists **Your functions**, and the help window shows their
+help. `~/Numera/blocks` is reserved for user block libraries of the simulator.
 
 ### Notebooks
 

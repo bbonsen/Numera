@@ -77,7 +77,21 @@ fn new_interp() -> Interpreter {
     numera_sim::register(&mut it);
     numera_data::register(&mut it);
     numera_doc::image::register();
+    // the saved folders, ~/Numera/lib and the installed packages
+    it.use_user_path();
     it
+}
+
+fn user_function_json(f: &numera_core::search_path::UserFunction) -> Json {
+    json!({
+        "name": f.name,
+        "help": f.help,
+        "user": true,
+        "file": f.path.display().to_string(),
+        "package": f.package,
+        "script": f.script,
+        "current_folder": f.in_current_folder,
+    })
 }
 
 fn str_arg<'a>(args: &'a Json, key: &str) -> Result<&'a str, String> {
@@ -518,6 +532,27 @@ impl Kernel {
         Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1, ai: Default::default() }
     }
 
+    /// The search path for the Settings dialog: the saved folders, the library folder,
+    /// the installed packages and the whole path as the session uses it now.
+    pub fn path_settings(&self) -> Json {
+        use numera_core::locations;
+        let path = self.interp.search_path();
+        let packages: Vec<Json> = numera_core::packages::installed()
+            .into_iter()
+            .map(|p| json!({ "name": p.name, "version": p.version, "description": p.description, "depends": p.depends, "loaded": path.contains(&p.dir), "dir": p.dir.display().to_string() }))
+            .collect();
+        let shown = |v: &[std::path::PathBuf]| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
+        json!({
+            "home": locations::home().display().to_string(),
+            "library": locations::lib_dir().display().to_string(),
+            "packages_dir": locations::packages_dir().display().to_string(),
+            "pathdef": locations::pathdef_file().display().to_string(),
+            "folders": shown(&locations::saved_path()),
+            "path": shown(path),
+            "packages": packages,
+        })
+    }
+
     pub fn variables(&self) -> Json {
         Json::Array(
             self.interp
@@ -641,9 +676,36 @@ impl Kernel {
             }
             "functions" => {
                 let names = self.interp.builtin_names();
-                Ok(Json::Array(
-                    names.iter().map(|n| json!({ "name": n, "help": self.interp.builtin_help(n).unwrap_or("") })).collect(),
-                ))
+                let mut list: Vec<Json> = names.iter().map(|n| json!({ "name": n, "help": self.interp.builtin_help(n).unwrap_or("") })).collect();
+                // function files on the path (they shadow built-ins of the same name)
+                for f in self.interp.user_functions() {
+                    list.retain(|j| j["name"] != f.name.as_str());
+                    list.push(user_function_json(&f));
+                }
+                Ok(Json::Array(list))
+            }
+            "user_functions" => Ok(Json::Array(self.interp.user_functions().iter().map(user_function_json).collect())),
+            "path_settings" => Ok(self.path_settings()),
+            "path_settings_set" => {
+                let folders: Vec<std::path::PathBuf> = args
+                    .get("folders")
+                    .and_then(Json::as_array)
+                    .ok_or("missing `folders`")?
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .collect();
+                numera_core::locations::save_path(&folders).map_err(|e| format!("cannot save the search path: {e}"))?;
+                self.interp.use_user_path();
+                Ok(self.path_settings())
+            }
+            "library_folder" => {
+                // made on first use, so the Files tab can open it
+                let d = numera_core::locations::lib_dir();
+                std::fs::create_dir_all(&d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+                Ok(json!({ "path": d.display().to_string() }))
             }
             "render_markdown" => Ok(json!({ "html": render_markdown(str_arg(args, "text")?) })),
             "list_dir" => list_dir(args.get("path").and_then(Json::as_str), args.get("show_hidden").and_then(Json::as_bool).unwrap_or(false)),
@@ -919,6 +981,29 @@ mod tests {
 
     /// Tests that change the process's current folder must not run at the same time.
     static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn user_functions_reach_the_help_window_and_settings() {
+        let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // lists the current folder
+        let dir = std::env::temp_dir().join(format!("numera_kernel_fns_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kfn_twice.nm"), "function y = kfn_twice(x)\n% Double it.\n  y = 2 * x;\nend\n").unwrap();
+        let mut k = Kernel::new();
+        let d = dir.display().to_string().replace('\\', "/");
+        k.handle("eval", &json!({ "code": format!("addpath(\"{d}\")") })).unwrap();
+        let fns = k.handle("functions", &json!({})).unwrap();
+        let f = fns.as_array().unwrap().iter().find(|f| f["name"] == "kfn_twice").expect("listed with the built-ins");
+        assert_eq!(f["user"], true);
+        assert!(f["help"].as_str().unwrap().starts_with("y = kfn_twice(x) — Double it."));
+        assert!(fns.as_array().unwrap().iter().any(|f| f["name"] == "sin" && f.get("user").is_none()));
+        let mine = k.handle("user_functions", &json!({})).unwrap();
+        assert!(mine.as_array().unwrap().iter().any(|f| f["name"] == "kfn_twice" && f["file"].as_str().unwrap().ends_with("kfn_twice.nm")));
+        let p = k.handle("path_settings", &json!({})).unwrap();
+        assert!(p["library"].as_str().unwrap().ends_with("lib"));
+        assert!(p["path"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().ends_with(&format!("numera_kernel_fns_{}", std::process::id()))));
+        assert!(p["packages"].is_array() && p["folders"].is_array());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn figure_tools_edit_save_copy_and_export() {
