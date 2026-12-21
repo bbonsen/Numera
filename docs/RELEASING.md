@@ -18,11 +18,12 @@ configured, `SHA256SUMS.txt.asc`.
 ## Signing: what happens with and without certificates
 
 Signing switches itself on per platform when the matching repository secrets exist. Without
-them the step is skipped and the release is built unsigned, exactly as the alpha releases were.
+them the step is skipped and the release is built unsigned; the macOS app then gets an ad-hoc
+signature, so it opens after *Open Anyway* instead of being reported as damaged.
 
 | Secrets present | What the workflow does | What users see |
 |---|---|---|
-| none | builds unsigned | macOS: "cannot be opened because the developer cannot be verified". Windows: SmartScreen "unrecognized app" |
+| none | builds unsigned (macOS app ad-hoc signed) | macOS: "cannot be opened because the developer cannot be verified". Windows: SmartScreen "unrecognized app" |
 | Apple certificate | signs the `.app`, `.dmg` and CLI with the Developer ID, hardened runtime | still warned by Gatekeeper (not notarized) |
 | Apple certificate + notarization | also notarizes the app, dmg and CLI and staples the tickets to the app and dmg | opens normally |
 | Windows PFX or Azure Trusted Signing | signs `numera-app.exe`, the NSIS installer, the MSI and `numera.exe` with a timestamp | publisher name shown; SmartScreen warnings fade as the certificate gains reputation |

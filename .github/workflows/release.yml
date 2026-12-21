@@ -133,7 +133,13 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [[ "$HAS_APPLE_CERT" != true ]]; then
-            echo "No Apple signing secrets: the app will not be signed or notarized."
+            # Without a certificate the bundle gets an ad-hoc signature. Left alone it keeps
+            # only the linker's signature of the executable, which does not cover the bundle,
+            # and macOS then calls the downloaded app "damaged" instead of offering Open Anyway.
+            cfg="$RUNNER_TEMP/tauri-signing.json"
+            echo '{"bundle":{"macOS":{"signingIdentity":"-"}}}' > "$cfg"
+            echo "NUMERA_TAURI_ARGS=--config $cfg" >> "$GITHUB_ENV"
+            echo "No Apple signing secrets: the app gets an ad-hoc signature and is not notarized."
             exit 0
           fi
           {
@@ -264,6 +270,10 @@ jobs:
             grep -q "Signature=adhoc" <<<"$info" && state="ad-hoc signature only"
             [[ $stapled == true ]] && state="$state, notarized and stapled"
             report "$n: $state"
+            # Every app must pass, ad-hoc signed or not: a broken seal makes macOS call it damaged.
+            if [[ $item == *.app && $signed != true ]] && ! codesign --verify --deep --strict --verbose=2 "$item"; then
+              echo "::error::$n does not pass codesign --verify"; fail=1
+            fi
             if [[ $HAS_APPLE_CERT == true && $item == *.app && $signed != true ]]; then
               echo "::error::$n should be signed but is not"; fail=1
             fi
