@@ -75,10 +75,12 @@ The Jacobian of a pendulum's dynamics, linearised at the bottom:
 
 ```numera
 syms theta omega g L
-F = [omega; -g/L*sin(theta)]
-J = jacobian(F, [theta omega])
+xdot = [omega; -g/L*sin(theta)]
+J = jacobian(xdot, [theta omega])
 A0 = subs(J, [theta omega], [0 0])
 ```
+
+So near the bottom $\dot x \approx A_0 x$ with $$A_0 = {{A0}}$$
 
 ## From paper to a controller
 

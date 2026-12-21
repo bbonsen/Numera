@@ -174,20 +174,26 @@ function syncEditor(cell) {
 }
 
 // Text cells may show workspace values with {{name}} (typeset, see help "Values in text").
-// They show the values as they are when the cell is rendered: Run all renders each text cell
-// when it is reached, so a text cell shows what the code above it computed, as `numera notebook
-// run` does. `cell.baked` keeps the text with those values in it, for the export.
-async function renderMarkdown(cell) {
+// A text cell shows the values as of its place in the notebook: it takes them from the
+// workspace only `inPlace`, that is when Run all reaches it or the code cell just above it has
+// run. It keeps those values (`cell.pinned`, name → LaTeX) through every other render (editing
+// the text, opening, running cells elsewhere or the console), so a later `F = …` never changes
+// an earlier formula; a name it has no value for yet is read from the workspace as it is.
+// `cell.baked` keeps the text with the values in it, for the export, as `numera notebook run`
+// writes it.
+async function renderMarkdown(cell, inPlace = false) {
   const src = $(".source", cell.el).value;
   const target = $(".rendered", cell.el);
   cell.baked = null;
   cell.valueProblems = false;
   if (!src.trim()) { target.innerHTML = ""; return; }
   try {
-    const { html, text, problems = [] } = await call("render_markdown", { text: src, values: true });
+    const pinned = inPlace ? null : cell.pinned;
+    const { html, text, problems = [], values } = await call("render_markdown", { text: src, values: true, pinned });
     if ($(".source", cell.el).value !== src) return; // edited meanwhile
     target.innerHTML = html;
     cell.baked = text ?? null;
+    if (values) cell.pinned = values;
     cell.valueProblems = problems.length > 0;
     if (window.katex) {
       target.querySelectorAll(".math").forEach((m) => {
@@ -208,12 +214,15 @@ async function renderMarkdown(cell) {
 
 const showsValues = (c) => c.kind === "markdown" && !c.el.classList.contains("editing") && $(".source", c.el).value.includes("{{");
 
-// After a cell runs, the text cells below it that show values are typeset again; after a
-// console command, those that still miss a value.
+// After a code cell runs, the text cells that follow it, up to the next code cell, take the new
+// values; after a console command, text cells fill in the values they still miss.
 function refreshValueCells(after) {
   const doc = docs.find((d) => d.cells.includes(after));
-  if (doc) doc.cells.slice(doc.cells.indexOf(after) + 1).filter(showsValues).forEach(renderMarkdown);
-  else docs.forEach((d) => d.cells.filter((c) => showsValues(c) && c.valueProblems).forEach(renderMarkdown));
+  if (!doc) return docs.forEach((d) => d.cells.filter((c) => showsValues(c) && c.valueProblems).forEach((c) => renderMarkdown(c)));
+  for (const c of doc.cells.slice(doc.cells.indexOf(after) + 1)) {
+    if (c.kind !== "markdown") break;
+    if (showsValues(c)) renderMarkdown(c, true);
+  }
 }
 
 function editMarkdown(cell, on) {
@@ -506,7 +515,7 @@ async function runAll() {
   for (const cell of doc.cells) {
     if (nb !== doc) return; // another tab came in view
     if (cell.kind === "markdown") {
-      if (showsValues(cell)) await renderMarkdown(cell); // with the values computed above it
+      if (showsValues(cell)) await renderMarkdown(cell, true); // with the values computed above it
       continue;
     }
     const ok = await runCell(cell, true);

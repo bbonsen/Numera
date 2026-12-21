@@ -234,11 +234,14 @@ source, so every exporter typesets them as real formulas instead of pictures.
   alone; only names are allowed, never expressions, so rendering has no side effects. The
   kernel's `render_markdown` with `values: true` uses the live workspace, marks names that
   cannot be shown (`<span class="md-missing">` plus a list of problems) and returns the text
-  with the values in it. A text cell shows the values computed *above* it: Run all renders each
-  text cell when it reaches it, one cell's run re-renders the text cells below it, a console
-  command those still missing a value; the app exports that baked text. `notebook::run` (CLI
-  `run` and `export`) substitutes each text part after the cells above it ran, so the app and
-  the CLI agree. `export_document`/`export_html` substitute any `{{…}}` left with the current
+  with the values in it. A text cell shows the values as of its place in the notebook: it reads
+  the workspace only *in place* — when Run all reaches it, or right after the code cell above it
+  ran (one run updates the text cells up to the next code cell). The values it got are returned
+  as `values` and sent back as `pinned` on every other render (editing, opening, runs elsewhere,
+  console), so a later reassignment never changes an earlier formula; only names without a
+  pinned value are read from the workspace as it is. The app exports that baked text.
+  `notebook::run` (CLI `run` and `export`) substitutes each text part after the cells above it
+  ran, so the app and the CLI agree. `export_document`/`export_html` substitute any `{{…}}` left with the current
   workspace; unknown names stay as written.
 
 Still planned: templates (article, report, two-column) and bibliographies (BibTeX/CSL)

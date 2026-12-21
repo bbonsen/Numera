@@ -170,7 +170,12 @@ pub fn render_markdown(md: &str) -> String {
 /// workspace. A name that cannot be shown becomes a hint (`<span class="md-missing">`, with the
 /// reason as its title) and is listed in the second result.
 pub fn render_markdown_values(md: &str, it: &Interpreter) -> (String, Vec<values::Problem>) {
-    let (text, problems) = values::substitute(md, it, values::Mode::App);
+    render_markdown_with(md, |name| values::lookup(it, name))
+}
+
+/// [`render_markdown_values`] with any way of finding the LaTeX of a name.
+fn render_markdown_with(md: &str, latex_of: impl FnMut(&str) -> Result<String, String>) -> (String, Vec<values::Problem>) {
+    let (text, problems) = values::substitute_with(md, values::Mode::App, latex_of);
     let html = render_markdown(&text);
     if !html.contains(values::HINT_OPEN) {
         return (html, problems);
@@ -188,6 +193,26 @@ pub fn render_markdown_values(md: &str, it: &Interpreter) -> (String, Vec<values
     }
     out.push_str(rest);
     (out, problems)
+}
+
+/// The `render_markdown` command with `values: true`. `pinned` holds the LaTeX a text cell
+/// got at its place in the notebook (name → LaTeX, as returned in `values` before): those names
+/// keep that value, the others are read from the workspace now.
+fn render_text_cell(text: &str, pinned: Option<&serde_json::Map<String, Json>>, it: &Interpreter) -> Json {
+    let mut used = serde_json::Map::new();
+    let mut latex_of = |name: &str| -> Result<String, String> {
+        let tex = match pinned.and_then(|p| p.get(name)).and_then(Json::as_str) {
+            Some(t) => t.to_string(),
+            None => values::lookup(it, name)?,
+        };
+        used.insert(name.to_string(), json!(tex));
+        Ok(tex)
+    };
+    let (html, problems) = render_markdown_with(text, &mut latex_of);
+    // the text with the values in it, as exports write it
+    let (baked, _) = values::substitute_with(text, values::Mode::Export, &mut latex_of);
+    let problems: Vec<Json> = problems.iter().map(|p| json!({ "name": p.name, "message": p.message })).collect();
+    json!({ "html": html, "text": baked, "problems": problems, "values": used })
 }
 
 fn absolute(path: &str) -> String {
@@ -754,11 +779,7 @@ impl Kernel {
                 if !args.get("values").and_then(Json::as_bool).unwrap_or(false) {
                     return Ok(json!({ "html": render_markdown(text) }));
                 }
-                let (html, problems) = render_markdown_values(text, &self.interp);
-                let problems: Vec<Json> = problems.iter().map(|p| json!({ "name": p.name, "message": p.message })).collect();
-                // the text with the values in it, as exports write it
-                let (baked, _) = values::substitute(text, &self.interp, values::Mode::Export);
-                Ok(json!({ "html": html, "text": baked, "problems": problems }))
+                Ok(render_text_cell(text, args.get("pinned").and_then(Json::as_object), &self.interp))
             }
             "list_dir" => list_dir(args.get("path").and_then(Json::as_str), args.get("show_hidden").and_then(Json::as_bool).unwrap_or(false)),
             "open_notebook" => {
@@ -1168,6 +1189,14 @@ mod tests {
         assert!(html.contains("math-display") && html.contains("\\cos") && html.contains("<code>{{K}}</code>"), "{html}");
         assert!(html.contains("bmatrix") && r["problems"].as_array().unwrap().is_empty());
         assert!(r["text"].as_str().unwrap().starts_with("Gain $0.25$, $$ f'(x) = "), "{r}");
+        // a text cell keeps the values it got at its place when `K` is reassigned later
+        assert_eq!(r["values"]["K"], "0.25");
+        k.handle("eval", &json!({ "code": "K = [1 2];" })).unwrap();
+        let pinned = json!({ "text": "Gain {{K}}", "values": true, "pinned": r["values"] });
+        let again = k.handle("render_markdown", &pinned).unwrap();
+        assert_eq!(again["text"], "Gain $0.25$");
+        assert!(md(&mut k, "Gain {{K}}")["text"].as_str().unwrap().contains("bmatrix"));
+        k.handle("eval", &json!({ "code": "K = 0.25;" })).unwrap();
         // without `values` the text stays as written
         assert!(k.handle("render_markdown", &json!({ "text": "{{K}}" })).unwrap()["html"].as_str().unwrap().contains("{{K}}"));
         // exports bake the values in

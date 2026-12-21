@@ -251,8 +251,10 @@ equation with the derivative computed in a code cell. <code>{{ans}}</code> is th
 <ul>
   <li>Symbolic expressions are typeset like <code>latex(f)</code>, numbers with four decimals
   (<code>1.5 × 10<sup>-6</sup></code> for very small or large ones), matrices as a bracketed matrix, transfer functions as a fraction, text as text.</li>
-  <li>A text cell shows the values computed above it: <b>Run all</b> typesets each text cell when it gets there, and
-  running one cell updates the text cells below it. So a later <code>F = …</code> does not change an earlier formula.</li>
+  <li>A text cell shows the values as of its place in the notebook. <b>Run all</b> typesets each text cell when it
+  gets there; running one code cell updates the text cells right after it, up to the next code cell. At any other time
+  (editing the text, running cells elsewhere, the console) a text cell keeps the values it got there, so a later
+  <code>F = …</code> never changes an earlier formula. Only a name it has no value for yet is taken from the workspace as it is.</li>
   <li>A name that is not defined yet is marked in red with the reason underneath: run the cell that computes it.</li>
   <li>Exports (PDF, ODT, HTML) and <code>numera notebook run</code>/<code>export</code> contain the values as formulas.</li>
   <li>In code (<code>\`{{x}}\`</code>) nothing is replaced; write <code>\\{{x}}</code> to show the braces themselves.</li>
