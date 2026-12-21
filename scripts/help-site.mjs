@@ -16,7 +16,8 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ui = join(root, "ui");
 const out = resolve(process.argv[2] || join(root, "site"));
-const bin = process.env.NUMERA || ["release", "debug"].map((p) => join(root, "target", p, "numera")).filter(existsSync)
+// absolute: the program runs in other folders
+const bin = process.env.NUMERA ? resolve(process.env.NUMERA) : ["release", "debug"].map((p) => join(root, "target", p, "numera")).filter(existsSync)
   .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
 if (!bin) throw new Error("No numera program: build it (cargo build -p numera-cli) or set NUMERA");
 

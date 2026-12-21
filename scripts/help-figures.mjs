@@ -11,13 +11,14 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = join(root, "ui", "help");
 // the newest build, so a stale release build is not used by mistake
-const bin = process.env.NUMERA || ["release", "debug"].map((p) => join(root, "target", p, "numera")).filter(existsSync)
+// absolute: the program runs in other folders
+const bin = process.env.NUMERA ? resolve(process.env.NUMERA) : ["release", "debug"].map((p) => join(root, "target", p, "numera")).filter(existsSync)
   .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
 if (!bin) throw new Error("No numera program: build it (cargo build -p numera-cli) or set NUMERA");
 
