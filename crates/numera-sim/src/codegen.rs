@@ -8,6 +8,7 @@
 
 use crate::engine::{rate_limit, Compiled, ZcKind};
 use crate::model::{BlockKind, LogicOp, MinMaxFn, Model, Precision, Reset, Solver};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 #[derive(Debug)]
@@ -347,9 +348,24 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     let outports = port(false);
     let field = |id: &str, w: usize| if w == 1 { format!("real_t {id};") } else { format!("real_t {id}[{w}];") };
     let elem = |id: &str, w: usize, k: usize| if w == 1 { id.to_string() } else { format!("{id}[{k}]") };
-    let has_discrete = div.iter().any(|d| *d > 0);
+    let has_discrete = div.iter().any(|d| *d > 0) || model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Merge { .. }));
+    let has_cond = !c.members.is_empty();
+    // the C condition of a sample hit of discrete block i: its rate, or the trigger events of
+    // the triggered subsystem it is in
+    let hit = |i: usize| match c.trigger_of(i) {
+        Some(g) => format!("y[{}] != 0.0", c.out_idx(g, 0)),
+        None => format!("K % {}UL == 0", div[i]),
+    };
+    // conditional subsystems whose continuous states are reset when they are enabled
+    let group_resets: Vec<usize> = model
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(g, b)| matches!(b.kind, BlockKind::Condition { reset_states: true, .. }) && c.members[g].iter().any(|&j| c.block_states(j) > 0))
+        .map(|(g, _)| g)
+        .collect();
     let kinds = |f: fn(&BlockKind) -> bool| model.blocks.iter().any(|b| f(&b.kind));
-    let has_relay = kinds(|k| matches!(k, BlockKind::Relay { .. }));
+    let has_relay = kinds(|k| matches!(k, BlockKind::Relay { .. } | BlockKind::Condition { .. }));
     let resets: Vec<(usize, usize, Reset)> = c
         .zcs
         .iter()
@@ -365,8 +381,18 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     let _ = writeln!(h, "#define {up}_DT {}\n", c_num(model.dt));
     for (title, ports) in [("inputs", &inports), ("outputs", &outports)] {
         let _ = writeln!(h, "typedef struct {{");
-        for (_, p, w) in ports.iter() {
-            let _ = writeln!(h, "    {}", field(p, *w));
+        for (i, p, w) in ports.iter() {
+            let s = if title == "inputs" { c.outs[*i][0] } else { c.inputs[*i][0] };
+            match &c.bus[s] {
+                Some(bus) => {
+                    let mut names = Vec::new();
+                    crate::engine::bus_leaves(bus, p, &mut names);
+                    let _ = writeln!(h, "    {}  /* bus: {} */", field(p, *w), names.join(", "));
+                }
+                None => {
+                    let _ = writeln!(h, "    {}", field(p, *w));
+                }
+            }
         }
         if ports.is_empty() {
             let _ = writeln!(h, "    char _unused;");
@@ -415,6 +441,12 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     if !resets.is_empty() {
         let _ = writeln!(s, "static real_t ZP[{}];  /* previous reset triggers */", resets.len());
     }
+    if has_cond {
+        let _ = writeln!(s, "static real_t GH[NY_ALLOC];  /* outputs of conditional subsystems, held while they do not execute */");
+    }
+    for &g in &group_resets {
+        let _ = writeln!(s, "static int GR{g};  /* {}: reset its continuous states */", model.blocks[g].id);
+    }
     for (&i, info) in charts_sorted(&c) {
         let _ = writeln!(s, "static int CX{i};  /* {}: executed in this step */", model.blocks[i].id);
         if info.exact {
@@ -454,8 +486,35 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     let _ = writeln!(s, "/* Block outputs. `major` is 1 once per step: sample hits, relay switching and backlash happen then. */");
     let _ = writeln!(s, "static void outputs(real_t t, const real_t *x, real_t *y, int major)\n{{");
     let _ = writeln!(s, "    (void)t; (void)x; (void)major;");
+    // the end of the condition around the previous block of a conditional subsystem
+    let mut close: Option<(usize, String)> = None;
+    let finish = |s: &mut String, close: &mut Option<(usize, String)>| {
+        if let Some((start, cl)) = close.take() {
+            let inner = s.split_off(start);
+            for l in inner.lines() {
+                let _ = writeln!(s, "    {l}");
+            }
+            s.push_str(&cl);
+        }
+    };
     for &i in &c.order {
+        finish(&mut s, &mut close);
         let b = &model.blocks[i];
+        if let (Some(g), false) = (c.cond[i], matches!(b.kind, BlockKind::Condition { .. })) {
+            let ranges: Vec<(usize, usize)> = c.outs[i].iter().map(|&sg| (c.sig_off[sg], c.sig_w[sg])).collect();
+            if !ranges.is_empty() {
+                let _ = writeln!(s, "    if (y[{}] != 0.0) {{  /* {} runs */", c.out_idx(g, 0), b.id);
+                let mut cl = String::new();
+                let keep: Vec<String> = ranges.iter().flat_map(|&(o, w)| (o..o + w).map(|j| format!("GH[{j}] = y[{j}];"))).collect();
+                let _ = writeln!(cl, "        if (major) {{ {} }}", keep.join(" "));
+                let held: Vec<String> = match c.cond_outs.get(&i) {
+                    Some(&(y0, true)) => ranges.iter().flat_map(|&(o, w)| (o..o + w).map(move |j| format!("y[{j}] = {};", c_num(y0)))).collect(),
+                    _ => ranges.iter().flat_map(|&(o, w)| (o..o + w).map(|j| format!("y[{j}] = GH[{j}];"))).collect(),
+                };
+                let _ = writeln!(cl, "    }} else {{ {} }}", held.join(" "));
+                close = Some((s.len(), cl));
+            }
+        }
         let o = c.state_offset[i];
         let od = c.dstate_offset[i];
         let w = c.width(i);
@@ -477,6 +536,130 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             | BlockKind::Outport => continue,
             BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
             BlockKind::SignalBuilder { .. } => unreachable!("signal builders become from_workspace blocks"),
+            BlockKind::Condition { control, trigger, reset_states, .. } => {
+                let mi = c.mode_offset[i];
+                let parent = c.cond[i].map_or("1".to_string(), |g| format!("y[{}] != 0.0", c.out_idx(g, 0)));
+                let _ = writeln!(s, "    {{  {comment}");
+                let _ = writeln!(s, "        int en, act;");
+                if control.has_enable() {
+                    let _ = writeln!(s, "        if (major) M[{mi}] = {} > 0.0;", u(0, 0));
+                    let _ = writeln!(s, "        en = ({parent}) && M[{mi}];");
+                } else {
+                    let _ = writeln!(s, "        en = {parent};");
+                }
+                let mut on_enable = String::new();
+                if *reset_states {
+                    // the blocks inside start again
+                    let xd0 = c.initial_discrete_state();
+                    let rs0 = c.initial_run_state();
+                    for &j in &c.members[&i] {
+                        let od = c.dstate_offset[j];
+                        let nd = c.dstate_offset.get(j + 1).copied().unwrap_or(c.n_dstates) - od;
+                        for q in od..od + nd {
+                            let _ = write!(on_enable, " XD[{q}] = {};", c_num(xd0[q]));
+                        }
+                        if model.blocks[j].kind.sample_time(model.dt).is_some() || matches!(model.blocks[j].kind, BlockKind::Merge { .. }) {
+                            for &sg in &c.outs[j] {
+                                for q in c.sig_off[sg]..c.sig_off[sg] + c.sig_w[sg] {
+                                    let _ = write!(on_enable, " H[{q}] = {};", c_num(rs0.held[q]));
+                                }
+                            }
+                        }
+                        if matches!(model.blocks[j].kind, BlockKind::Relay { .. } | BlockKind::Condition { .. }) {
+                            let mo = c.mode_offset[j];
+                            let nm = c.mode_offset.get(j + 1).copied().unwrap_or(c.n_modes) - mo;
+                            for q in mo..mo + nm {
+                                let _ = write!(on_enable, " M[{q}] = 0;");
+                            }
+                        }
+                        for &sg in &c.outs[j] {
+                            for q in c.sig_off[sg]..c.sig_off[sg] + c.sig_w[sg] {
+                                let _ = write!(on_enable, " GH[{q}] = {};", c_num(rs0.ghold[q]));
+                            }
+                        }
+                        for (r, (bi, _, _)) in resets.iter().enumerate() {
+                            if *bi == j {
+                                let _ = write!(on_enable, " ZP[{r}] = NAN;");
+                            }
+                        }
+                    }
+                    if group_resets.contains(&i) {
+                        let _ = write!(on_enable, " GR{i} = 1;");
+                    }
+                }
+                let _ = writeln!(s, "        if (major) {{{} M[{}] = en; }}", if on_enable.is_empty() { String::new() } else { format!(" if (en && !M[{}]) {{{on_enable} }}", mi + 1) }, mi + 1);
+                if control.has_trigger() {
+                    let (prev, now) = (format!("XD[{od}]"), u(control.has_enable() as usize, 0));
+                    let fired = match trigger.edge() {
+                        Some(d) => c_fired(d, &prev, &now),
+                        None => format!("(!isnan({prev}) && {now} != {prev})"),
+                    };
+                    let _ = writeln!(s, "        act = major && en && {fired};");
+                } else {
+                    let _ = writeln!(s, "        act = en;");
+                }
+                let _ = writeln!(s, "        y[{}] = act ? 1.0 : 0.0;\n    }}", c.out_idx(i, 0));
+                continue;
+            }
+            BlockKind::If { .. } | BlockKind::SwitchCase { .. } => {
+                let sel = match &b.kind {
+                    BlockKind::If { .. } => {
+                        let es = &c.if_exprs[&i].0;
+                        let uu = |p: usize| u(p, 0);
+                        let mut e = es.len().to_string();
+                        for (n, ex) in es.iter().enumerate().rev() {
+                            e = format!("{} != 0.0 ? {n} : {e}", ex.c(&uu));
+                        }
+                        e
+                    }
+                    BlockKind::SwitchCase { cases, .. } => {
+                        let mut e = cases.len().to_string();
+                        for (n, cs) in cases.iter().enumerate().rev() {
+                            let any: Vec<String> = cs.as_slice().iter().map(|v| format!("v == {}", c_num(*v))).collect();
+                            e = format!("({}) ? {n} : {e}", any.join(" || "));
+                        }
+                        e
+                    }
+                    _ => unreachable!(),
+                };
+                let _ = writeln!(s, "    {{  {comment}");
+                if let BlockKind::SwitchCase { .. } = b.kind {
+                    let _ = writeln!(s, "        const real_t v = trunc({});", u(0, 0));
+                }
+                let _ = writeln!(s, "        const int sel = {sel};");
+                for (p, &sg) in c.outs[i].iter().enumerate() {
+                    let _ = writeln!(s, "        y[{}] = sel == {p} ? 1.0 : 0.0;", c.sig_off[sg]);
+                }
+                let _ = writeln!(s, "    }}");
+                continue;
+            }
+            BlockKind::Merge { .. } => {
+                let src = &c.merge_src[&i];
+                let mut first = true;
+                for p in (0..nin).rev() {
+                    let cond = src[p].map_or("1".to_string(), |g| format!("y[{}] != 0.0", c.out_idx(g, 0)));
+                    let body: Vec<String> = (0..w).map(|k| format!("y[{a}] = {}; if (major) H[{a}] = y[{a}];", u(p, k), a = c.out_idx(i, k))).collect();
+                    let _ = writeln!(s, "    {}if ({cond}) {{ {} }}  {comment}", if first { "" } else { "else " }, body.join(" "));
+                    first = false;
+                    if src[p].is_none() {
+                        break;
+                    }
+                }
+                if src.iter().all(Option::is_some) {
+                    let body: Vec<String> = (0..w).map(|k| format!("y[{a}] = H[{a}];", a = c.out_idx(i, k))).collect();
+                    let _ = writeln!(s, "    else {{ {} }}", body.join(" "));
+                }
+                continue;
+            }
+            BlockKind::BusSelector { .. } => {
+                let from = c.sig_off[c.inputs[i][0]];
+                for (&os, &off) in c.outs[i].iter().zip(&c.bus_sel[&i]) {
+                    for k in 0..c.sig_w[os] {
+                        line(format!("y[{}] = y[{}];", c.sig_off[os] + k, from + off + k));
+                    }
+                }
+                continue;
+            }
             BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } => {
                 let ax = &c.axes[&i][0];
                 for k in 0..w {
@@ -521,7 +704,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 }
                 continue;
             }
-            BlockKind::Mux { .. } => {
+            BlockKind::Mux { .. } | BlockKind::BusCreator { .. } => {
                 let mut at = c.sig_off[c.outs[i][0]];
                 for p in 0..nin {
                     let sg = c.inputs[i][p];
@@ -556,7 +739,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 let at = c.out_idx(i, 0);
                 let xs = ss.c[0].iter().enumerate().map(|(j, v)| (*v, format!("XD[{}]", od + j)));
                 let fresh = lin(xs.chain([(ss.d[0][0], u(0, 0))]));
-                line(format!("if (major && K % {}UL == 0) {{ H[{at}] = {fresh}; }} y[{at}] = H[{at}];", div[i]));
+                line(format!("if (major && {}) {{ H[{at}] = {fresh}; }} y[{at}] = H[{at}];", hit(i)));
                 continue;
             }
             BlockKind::MinMax { function, inputs: 1 } => {
@@ -742,7 +925,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                         }
                         _ => format!("XD[{}]", od + k),
                     };
-                    let _ = writeln!(s, "    if (major && K % {}UL == 0) {{ H[{at}] = {fresh}; }} y[{at}] = H[{at}];  {comment}", div[i]);
+                    let _ = writeln!(s, "    if (major && {}) {{ H[{at}] = {fresh}; }} y[{at}] = H[{at}];  {comment}", hit(i));
                     continue;
                 }
                 _ => unreachable!("{} handled above", b.kind.type_name()),
@@ -750,15 +933,23 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let _ = writeln!(s, "    y[{at}] = {expr};  {comment}");
         }
     }
+    finish(&mut s, &mut close);
     let _ = writeln!(s, "}}\n");
 
     // derivatives()
     let _ = writeln!(s, "static void derivatives(const real_t *x, const real_t *y, real_t *dx)\n{{");
     let _ = writeln!(s, "    (void)x; (void)y; (void)dx;");
+    if (0..model.blocks.len()).any(|i| c.cond[i].is_some() && c.block_states(i) > 0) {
+        let _ = writeln!(s, "    int i;");
+    }
     for (i, b) in model.blocks.iter().enumerate() {
         let o = c.state_offset[i];
         let w = c.width(i);
         let u = |k: usize| format!("y[{}]", c.in_idx(i, 0, k));
+        if let (Some(g), n @ 1..) = (c.cond[i], c.block_states(i)) {
+            // a disabled subsystem holds its states
+            let _ = writeln!(s, "    if (y[{}] == 0.0) {{ for (i = {o}; i < {}; ++i) dx[i] = 0.0; }} else {{  /* {} */", c.out_idx(g, 0), o + n, b.id);
+        }
         match &b.kind {
             BlockKind::Integrator { lower, upper, .. } => {
                 for k in 0..w {
@@ -792,6 +983,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 }
             }
             _ => {}
+        }
+        if c.cond[i].is_some() && c.block_states(i) > 0 {
+            let _ = writeln!(s, "    }}");
         }
     }
     let _ = writeln!(s, "}}\n");
@@ -830,6 +1024,28 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 let _ = writeln!(s, "    M[{}] = 0;", c.mode_offset[i] + k);
             }
         }
+        if matches!(b.kind, BlockKind::Condition { .. }) {
+            let _ = writeln!(s, "    M[{0}] = 0; M[{1}] = 0;", c.mode_offset[i], c.mode_offset[i] + 1);
+        }
+    }
+    if has_cond {
+        let rs0 = c.initial_run_state();
+        let _ = writeln!(s, "    memset(GH, 0, sizeof GH);");
+        for (q, v) in rs0.ghold.iter().enumerate() {
+            if *v != 0.0 {
+                let _ = writeln!(s, "    GH[{q}] = {};", c_num(*v));
+            }
+        }
+    }
+    for &g in &group_resets {
+        let _ = writeln!(s, "    GR{g} = 0;");
+    }
+    for (i, b) in model.blocks.iter().enumerate() {
+        if let BlockKind::Merge { y0, .. } = &b.kind {
+            for k in 0..c.width(i) {
+                let _ = writeln!(s, "    H[{}] = {};", c.out_idx(i, k), c_num(y0.get(k)));
+            }
+        }
     }
     for j in 0..resets.len() {
         let _ = writeln!(s, "    ZP[{j}] = NAN;");
@@ -854,13 +1070,27 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     let _ = writeln!(s, "    const real_t dt = {up}_DT;\n    const real_t t = (real_t)K * dt;");
     let _ = writeln!(s, "    real_t y[NY_ALLOC];\n    real_t k1[NX_ALLOC];\n    int i;\n    (void)i; (void)k1; (void)dt;");
     let _ = writeln!(s, "    outputs(t, X, y, 1);");
-    if !resets.is_empty() {
-        let _ = writeln!(s, "    {{\n        int reset = 0;\n        real_t z;");
+    if !resets.is_empty() || !group_resets.is_empty() {
+        let _ = writeln!(s, "    {{\n        int reset = 0;");
+        if !resets.is_empty() {
+            let _ = writeln!(s, "        real_t z;");
+        }
+        for &g in &group_resets {
+            let x0 = c.initial_state();
+            let mut body = String::new();
+            for &j in &c.members[&g] {
+                for q in c.state_offset[j]..c.state_offset[j] + c.block_states(j) {
+                    let _ = write!(body, " X[{q}] = {};", c_num(x0[q]));
+                }
+            }
+            let _ = writeln!(s, "        if (GR{g}) {{{body} GR{g} = 0; reset = 1; }}  /* {} enabled again */", model.blocks[g].id);
+        }
         for (j, (bi, k, dir)) in resets.iter().enumerate() {
             let _ = writeln!(s, "        z = y[{}];  /* {} reset trigger */", c.in_idx(*bi, 1, *k), model.blocks[*bi].id);
+            let runs = c.cond[*bi].map_or(String::new(), |g| format!(" && y[{}] != 0.0", c.out_idx(g, 0)));
             let _ = writeln!(
                 s,
-                "        if {} {{ X[{}] = y[{}]; reset = 1; }}",
+                "        if ({}{runs}) {{ X[{}] = y[{}]; reset = 1; }}",
                 c_fired(*dir, &format!("ZP[{j}]"), "z"),
                 c.state_offset[*bi] + k,
                 c.in_idx(*bi, 2, *k)
@@ -929,6 +1159,14 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let _ = writeln!(s, "    {name}_Y.{} = y[{}];", elem(id, *w, k), c.in_idx(*i, 0, k));
         }
     }
+    // trigger inputs of triggered subsystems, for the next trigger events
+    for (i, b) in model.blocks.iter().enumerate() {
+        if let BlockKind::Condition { control, .. } = b.kind {
+            if control.has_trigger() {
+                let _ = writeln!(s, "    XD[{}] = y[{}];  /* {} trigger */", c.dstate_offset[i], c.in_idx(i, control.has_enable() as usize, 0), b.id);
+            }
+        }
+    }
     // discrete state updates
     for (i, b) in model.blocks.iter().enumerate() {
         let od = c.dstate_offset[i];
@@ -974,7 +1212,8 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let _ = writeln!(s, "    if (CX{i}) {{ {body} CX{i} = 0; }}  /* {} */", b.id);
             continue;
         }
-        let _ = writeln!(s, "    if (K % {}UL == 0) {{ {body} }}  /* {} */", div[i], b.id);
+        let runs = c.cond[i].map_or(String::new(), |g| format!(" && y[{}] != 0.0", c.out_idx(g, 0)));
+        let _ = writeln!(s, "    if ({}{runs}) {{ {body} }}  /* {} */", hit(i), b.id);
     }
     for &i in &exact {
         let info = &c.charts[&i];
@@ -1013,11 +1252,18 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
 
     // ---------- host harness ----------
     // column names as in the simulator's results: `id`, or `id[k]` (1-based) for vectors
+    // (bus outports: their element names, as the simulator records them)
+    let recorded: HashMap<String, Vec<String>> = c.recorded().into_iter().map(|(id, v)| (id, v.into_iter().map(|p| p.0).collect())).collect();
     let cols: Vec<(String, String)> = outports
         .iter()
         .flat_map(|(_, id, w)| {
+            let names = recorded.get(*id).filter(|n| n.len() == *w).cloned();
             (0..*w).map(move |k| {
-                let label = if *w == 1 { id.to_string() } else { format!("{id}[{}]", k + 1) };
+                let label = match &names {
+                    Some(n) => n[k].clone(),
+                    None if *w == 1 => id.to_string(),
+                    None => format!("{id}[{}]", k + 1),
+                };
                 (label, elem(id, *w, k))
             })
         })

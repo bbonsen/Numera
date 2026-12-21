@@ -443,12 +443,78 @@ pub struct Block {
     pub rotation: Option<i32>,
     #[serde(flatten)]
     pub kind: BlockKind,
+    /// Set by [`flatten`] on the blocks of a conditional subsystem: the id of the hidden
+    /// [`BlockKind::Condition`] block that decides when they execute (never in a file).
+    #[serde(skip)]
+    pub cond: Option<String>,
 }
 
 impl Block {
     pub fn new(id: &str, kind: BlockKind) -> Block {
-        Block { id: id.to_string(), pos: None, size: None, shape: None, second_in: None, rotation: None, kind }
+        Block { id: id.to_string(), pos: None, size: None, shape: None, second_in: None, rotation: None, kind, cond: None }
     }
+}
+
+/// What makes a subsystem conditional, and which control ports it gets (after its data
+/// inputs, in this order).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Control {
+    /// Executes while its enable input is > 0 (one control port).
+    Enabled,
+    /// Executes once at each trigger event of its trigger input (one control port).
+    Triggered,
+    /// Executes at a trigger event while the enable input is > 0 (enable, then trigger).
+    EnabledTriggered,
+    /// An if-action or switch-case-action subsystem: executes while its action input (an
+    /// output of an `if` or `switch_case` block) is 1.
+    Action,
+}
+
+impl Control {
+    pub fn has_enable(self) -> bool {
+        matches!(self, Control::Enabled | Control::EnabledTriggered | Control::Action)
+    }
+    pub fn has_trigger(self) -> bool {
+        matches!(self, Control::Triggered | Control::EnabledTriggered)
+    }
+    /// Number of control ports.
+    pub fn n_ports(self) -> usize {
+        self.has_enable() as usize + self.has_trigger() as usize
+    }
+}
+
+/// The events of a trigger input: zero crossings in a direction, or (function call) every
+/// change of its value, such as the count of a chart's output event.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKind {
+    #[default]
+    Rising,
+    Falling,
+    Either,
+    FunctionCall,
+}
+
+impl TriggerKind {
+    pub fn edge(self) -> Option<Reset> {
+        match self {
+            TriggerKind::Rising => Some(Reset::Rising),
+            TriggerKind::Falling => Some(Reset::Falling),
+            TriggerKind::Either => Some(Reset::Either),
+            TriggerKind::FunctionCall => None,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+fn is_true(b: &bool) -> bool {
+    *b
+}
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// An event of a chart.
@@ -896,11 +962,76 @@ pub enum BlockKind {
     // hierarchy
     /// A nested diagram. Its `inport` blocks are its inputs and its `outport` blocks its
     /// outputs, numbered in the order they appear. Flattened when the model is compiled.
+    ///
+    /// With `control` it is a conditional subsystem (see [`Control`]): its control ports come
+    /// after its data inputs. While it does not execute, its blocks keep their outputs and
+    /// states (with `reset_states`, the states start again from their initial values each
+    /// time it is enabled), and its outputs hold their last value, or with `reset_outputs`
+    /// go to `initial_outputs` (one value per outport; also the value before it first runs).
     Subsystem {
         blocks: Vec<Block>,
         #[serde(default)]
         connections: Vec<(String, String)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control: Option<Control>,
+        /// The events of the trigger input (triggered subsystems).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<TriggerKind>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        reset_states: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        reset_outputs: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        initial_outputs: Vec<f64>,
     },
+    /// Internal (made by [`flatten`] for a conditional subsystem, never in a file): its
+    /// inputs are the subsystem's control signals, its output is 1 while the subsystem
+    /// executes. `outports` are the subsystem's outputs (flattened ids) with their initial
+    /// values.
+    #[serde(skip)]
+    Condition {
+        control: Control,
+        trigger: TriggerKind,
+        reset_states: bool,
+        reset_outputs: bool,
+        outports: Vec<(String, f64)>,
+    },
+    /// Picks one of its action outputs: the first `conditions` entry that is true (an
+    /// expression of the inputs `u1`, `u2`, … such as `u1 > 0 && u2 <= 3`), else the `else`
+    /// output. The chosen output is 1, the others 0; wire them to action subsystems.
+    If {
+        #[serde(default = "one_input")]
+        inputs: usize,
+        conditions: Vec<String>,
+        #[serde(rename = "else", default = "yes", skip_serializing_if = "is_true")]
+        has_else: bool,
+    },
+    /// Picks the action output of the first case whose value (or one of whose values)
+    /// equals the input, truncated to a whole number; else the `default` output.
+    SwitchCase {
+        cases: Vec<Vals>,
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        default: bool,
+    },
+    /// Passes on the input whose conditional subsystem executed last (the last such input
+    /// when several did); holds its output while none did, `y0` at first.
+    Merge {
+        #[serde(default = "two")]
+        inputs: usize,
+        #[serde(default)]
+        y0: Vals,
+    },
+    // buses
+    /// Combines its inputs into a bus: one signal with named elements (`names`, by default
+    /// the ids of the source blocks). An input that is a bus becomes a nested bus.
+    BusCreator {
+        #[serde(default = "two")]
+        inputs: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        names: Vec<String>,
+    },
+    /// Outputs the elements `select` of a bus, one per port; nested elements as `a.b`.
+    BusSelector { select: Vec<String> },
     // hardware I/O (see [`crate::firmware`]). In simulation an input gives its `value`, or with
     // `sim_input` the signal at its input port, typically from a model of the plant; that part
     // of the diagram is left out of the firmware.
@@ -1172,6 +1303,12 @@ impl BlockKind {
             BlockKind::Zoh { .. } => "zoh",
             BlockKind::DiscreteTf { .. } => "discrete_tf",
             BlockKind::Subsystem { .. } => "subsystem",
+            BlockKind::Condition { .. } => "condition",
+            BlockKind::If { .. } => "if",
+            BlockKind::SwitchCase { .. } => "switch_case",
+            BlockKind::Merge { .. } => "merge",
+            BlockKind::BusCreator { .. } => "bus_creator",
+            BlockKind::BusSelector { .. } => "bus_selector",
             BlockKind::FromWorkspace { .. } => "from_workspace",
             BlockKind::FromFile { .. } => "from_file",
             BlockKind::Script { .. } => "script",
@@ -1227,7 +1364,11 @@ impl BlockKind {
             BlockKind::Switch { .. } => 3,
             BlockKind::MultiportSwitch { inputs } => inputs + 1,
             BlockKind::Integrator { reset: Some(_), .. } => 3,
-            BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Inport { .. })).count(),
+            BlockKind::Subsystem { blocks, control, .. } => {
+                blocks.iter().filter(|b| matches!(b.kind, BlockKind::Inport { .. })).count() + control.map_or(0, Control::n_ports)
+            }
+            BlockKind::Condition { control, .. } => control.n_ports(),
+            BlockKind::If { inputs, .. } | BlockKind::Merge { inputs, .. } | BlockKind::BusCreator { inputs, .. } => *inputs,
             _ => 1,
         }
     }
@@ -1247,6 +1388,9 @@ impl BlockKind {
                 outputs.len() + events.iter().filter(|e| e.scope == EventScope::Output).count() + *state_output as usize
             }
             BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).count(),
+            BlockKind::If { conditions, has_else, .. } => conditions.len() + *has_else as usize,
+            BlockKind::SwitchCase { cases, default } => cases.len() + *default as usize,
+            BlockKind::BusSelector { select } => select.len(),
             _ => 1,
         }
     }
@@ -1392,26 +1536,34 @@ pub(crate) fn split_port(s: &str) -> Result<(&str, usize), String> {
     }
 }
 
+/// Id suffix of the hidden [`BlockKind::Condition`] block of a conditional subsystem.
+pub const COND_ID: &str = "nm_cond";
+
 /// Replace every subsystem by its contents, recursively. Inner blocks get ids
 /// `<subsystem>__<block>`; a subsystem's inports and outports become pass-throughs (a mux with
 /// one input), so that signals keep their names. The result has single-output blocks only.
+///
+/// A conditional subsystem also gets a [`BlockKind::Condition`] block `<subsystem>__nm_cond`
+/// fed by its control inputs, and each of its blocks (nested conditions included) names it
+/// in [`Block::cond`].
 pub fn flatten(model: &Model) -> Result<Model, String> {
     if !model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Subsystem { .. })) {
         return Ok(model.clone());
     }
     let mut blocks = Vec::new();
     let mut connections = Vec::new();
-    // subsystem id -> flattened ids of its input / output pass-throughs
+    // subsystem id -> flattened ids of its input / output pass-throughs (and control inputs)
     let mut ins: HashMap<&str, Vec<String>> = HashMap::new();
     let mut outs: HashMap<&str, Vec<String>> = HashMap::new();
     for b in &model.blocks {
-        let BlockKind::Subsystem { blocks: sb, connections: sc, .. } = &b.kind else {
+        let BlockKind::Subsystem { blocks: sb, connections: sc, control, trigger, reset_states, reset_outputs, initial_outputs } = &b.kind else {
             blocks.push(b.clone());
             continue;
         };
         let inner = flatten(&Model { name: b.id.clone(), blocks: sb.clone(), connections: sc.clone(), ..model.clone() })
             .map_err(|e| format!("in subsystem `{}`: {e}", b.id))?;
         let pre = |id: &str| format!("{}{PATH_SEP}{id}", b.id);
+        let cond_id = control.map(|_| pre(COND_ID));
         let (mut i_ids, mut o_ids) = (Vec::new(), Vec::new());
         for ib in inner.blocks {
             let id = pre(&ib.id);
@@ -1426,7 +1578,31 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
                 }
                 k => k,
             };
-            blocks.push(Block { id, pos: None, size: None, shape: None, second_in: None, rotation: None, kind });
+            let cond = match ib.cond {
+                Some(c) => Some(pre(&c)),
+                None => cond_id.clone().or_else(|| b.cond.clone()),
+            };
+            blocks.push(Block { id, pos: None, size: None, shape: None, second_in: None, rotation: None, kind, cond });
+        }
+        if let (Some(control), Some(cid)) = (control, &cond_id) {
+            if let Some(t) = trigger.filter(|_| !control.has_trigger()) {
+                return Err(format!("{}: `trigger` ({t:?}) is only for triggered subsystems", b.id).to_lowercase());
+            }
+            if !initial_outputs.is_empty() && initial_outputs.len() != 1 && initial_outputs.len() != o_ids.len() {
+                return Err(format!("{}: initial_outputs needs one value per outport ({}) or one for all", b.id, o_ids.len()));
+            }
+            let y0 = |k: usize| initial_outputs.get(if initial_outputs.len() == 1 { 0 } else { k }).copied().unwrap_or(0.0);
+            let kind = BlockKind::Condition {
+                control: *control,
+                trigger: trigger.unwrap_or_default(),
+                reset_states: *reset_states,
+                reset_outputs: *reset_outputs,
+                outports: o_ids.iter().enumerate().map(|(k, id)| (id.clone(), y0(k))).collect(),
+            };
+            blocks.push(Block { cond: b.cond.clone(), ..Block::new(cid, kind) });
+            for k in 1..=control.n_ports() {
+                i_ids.push(format!("{cid}:{k}"));
+            }
         }
         for (s, d) in inner.connections {
             connections.push((pre(&s), pre(&d)));

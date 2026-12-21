@@ -993,3 +993,41 @@ fn the_pi_project_builds_on_linux() {
         std::fs::remove_dir_all(d).unwrap();
     }
 }
+
+/// A button enables a subsystem that counts steps and lights the LED (inside it, through a
+/// bus) after 50 of them; releasing the button holds the count and the LED.
+const HELD_COUNT: &str = r#"{"name":"held","dt":0.01,"t_end":2,"target":{"board":"stm32f4discovery"},"blocks":[
+    {"id":"button","type":"digital_in","pin":"PA0","pull":"down"},
+    {"id":"count","type":"subsystem","control":"enabled","blocks":[
+      {"id":"one","type":"constant","value":1},{"id":"s","type":"sum","signs":"++"},{"id":"d","type":"unit_delay"},
+      {"id":"lim","type":"constant","value":50},{"id":"gt","type":"relational","op":">"},
+      {"id":"b","type":"bus_creator","inputs":2,"names":["n","on"]},{"id":"sel","type":"bus_selector","select":["on"]},
+      {"id":"led","type":"digital_out","pin":"PD12"},{"id":"n","type":"outport"}],
+     "connections":[["one","s:1"],["d","s:2"],["s","d"],["s","gt:1"],["lim","gt:2"],["s","b:1"],["gt","b:2"],["b","sel"],["sel","led"],["s","n"]]},
+    {"id":"n","type":"outport"}],
+    "connections":[["button","count"],["count","n"]]}"#;
+
+#[test]
+fn a_conditional_subsystem_runs_on_the_board() {
+    let m = parse_model(HELD_COUNT).unwrap();
+    let r = simulate(&m).unwrap();
+    assert_eq!(*r.signals["n"].last().unwrap(), 0.0, "the button is not pressed in simulation");
+    let body = r#"
+    board_init(); held_init(); board_start();
+    step(100); printf("%04X\n", (unsigned)get(0x40020C14u));   /* not pressed: off */
+    *raw(0x40020010u) = 1u;
+    step(40); printf("%04X\n", (unsigned)get(0x40020C14u));    /* 40 steps: still off */
+    step(20); printf("%04X\n", (unsigned)get(0x40020C14u));    /* 60: on */
+    *raw(0x40020010u) = 0u;
+    step(50); printf("%04X\n", (unsigned)get(0x40020C14u));    /* released: held on */"#;
+    let Some(out) = on_fake_chip(&m, "held", body) else { return };
+    assert_eq!(out, "0000\n0000\n1000\n1000\n");
+    let d = temp("arm_held");
+    generate(&m).unwrap().write_to(&d).unwrap();
+    arm_build(&d, &m.name);
+    std::fs::remove_dir_all(d).unwrap();
+    // the same on a Raspberry Pi
+    let pi = HELD_COUNT.replace("stm32f4discovery", "raspberry_pi_4").replace("PA0", "GPIO17").replace("PD12", "GPIO27");
+    let code = generate(&parse_model(&pi).unwrap()).unwrap();
+    assert!(file(&code, "src/held.c").contains("count__nm_cond"));
+}

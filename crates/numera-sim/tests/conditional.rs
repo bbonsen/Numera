@@ -1,0 +1,202 @@
+//! Conditional subsystems (enabled, triggered, function call, if / switch case actions),
+//! merge, buses, and the integrator reset under the adaptive solvers.
+
+use numera_sim::*;
+
+mod common;
+use common::conditional::*;
+
+fn sim(json: &str) -> SimResult {
+    simulate(&parse_model(json).unwrap()).unwrap()
+}
+
+/// The last recorded value at or before t (the value just after an event at t).
+fn at(r: &SimResult, name: &str, t: f64) -> f64 {
+    let k = r.t.iter().rposition(|&x| x <= t + 1e-9).unwrap();
+    r.signals[name][k]
+}
+
+const SOLVERS: [&str; 4] = ["rk4", "euler", "dopri45", "rodas4"];
+
+#[test]
+fn integrator_reset_by_a_step_works_with_every_solver() {
+    for solver in SOLVERS {
+        let r = sim(&format!(
+            r#"{{"name":"r","dt":0.1,"t_end":2,"solver":"{solver}","blocks":[
+              {{"id":"one","type":"constant","value":1}},{{"id":"st","type":"step","time":1}},
+              {{"id":"z","type":"constant","value":-0.5}},{{"id":"i","type":"integrator","reset":"rising"}},
+              {{"id":"y","type":"outport"}}],
+             "connections":[["one","i:1"],["st","i:2"],["z","i:3"],["i","y"]]}}"#
+        ));
+        let y = *r.signals["y"].last().unwrap();
+        assert!((y - 0.5).abs() < 1e-6, "{solver}: {y}");
+        assert!((at(&r, "y", 0.9) - 0.9).abs() < 1e-6, "{solver}");
+    }
+}
+
+#[test]
+fn enabled_subsystems_hold_or_reset() {
+    for solver in SOLVERS {
+        let r = sim(&with_solver(ENABLED, solver));
+        let tol = if solver == "rk4" || solver == "euler" { 0.011 } else { 1e-6 };
+        let near = |n: &str, t: f64, v: f64| {
+            let got = at(&r, n, t);
+            assert!((got - v).abs() <= tol, "{solver}: {n}({t}) = {got}, expected {v}");
+        };
+        // held: integrates while enabled, keeps its state and output while disabled
+        near("h", 0.5, 0.5);
+        near("h", 1.5, 1.0);
+        near("h", 2.5, 1.5);
+        near("h", 3.4, 2.0);
+        // reset: starts again from x0 = 0.5, outputs -1 while disabled
+        near("r", 0.5, 1.0);
+        assert_eq!(at(&r, "r", 1.5), -1.0, "{solver}");
+        near("r", 2.5, 1.0);
+        assert_eq!(at(&r, "r", 3.4), -1.0, "{solver}");
+        // the unit delay inside samples only while enabled
+        let hd = at(&r, "hd", 1.9);
+        assert!((0.75..=1.0).contains(&hd), "{solver}: {hd}");
+    }
+}
+
+#[test]
+fn triggered_subsystems_run_at_trigger_events() {
+    let first = 1.0 - 0.5 / std::f64::consts::TAU; // rising zero crossings of sin(2πt + 0.5)
+    for solver in SOLVERS {
+        let r = sim(&with_solver(TRIGGERED, solver));
+        let fixed = solver == "rk4" || solver == "euler";
+        assert_eq!(*r.signals["n"].last().unwrap(), 4.0, "{solver}");
+        assert_eq!(at(&r, "n", first - 0.02), 0.0, "{solver}");
+        assert_eq!(at(&r, "n", first + 0.02), 1.0, "{solver}");
+        // the ramp sampled at the last rising edge (fixed step: the first step after it)
+        let s = *r.signals["sample"].last().unwrap();
+        let tol = if fixed { 0.0101 } else { 1e-6 };
+        assert!(s >= 3.0 + first - 1e-9 && s <= 3.0 + first + tol, "{solver}: {s}");
+        // both edges, but only while enabled (after t = 2): 2.42, 2.92, 3.42, 3.92
+        assert_eq!(*r.signals["m"].last().unwrap(), 4.0, "{solver}");
+        assert_eq!(at(&r, "m", 2.3), 0.0, "{solver}");
+    }
+}
+
+#[test]
+fn function_call_subsystem_runs_once_per_event() {
+    for solver in ["rk4", "dopri45"] {
+        let r = sim(&with_solver(FUNCTION_CALL, solver));
+        assert_eq!(r.signals["calls"], r.signals["sent"], "{solver}");
+        assert!(*r.signals["calls"].last().unwrap() >= 4.0, "{solver}");
+    }
+}
+
+#[test]
+fn if_and_switch_case_actions_merge() {
+    for solver in SOLVERS {
+        let r = sim(&with_solver(IF_MERGE, solver));
+        let mut checked = 0;
+        for (k, t) in r.t.iter().enumerate() {
+            let u = 2.0 * (std::f64::consts::PI * t).sin();
+            let y = r.signals["y"][k];
+            if (u.abs() - 0.5).abs() > 0.05 {
+                let want = if u > 0.5 { 2.0 * u } else if u < -0.5 { -u } else { 0.0 };
+                assert!((y - want).abs() < 1e-6, "{solver} t={t}: {y} vs {want}");
+                checked += 1;
+            }
+            let v = (1.5 * u).trunc();
+            let ys = r.signals["ys"][k];
+            if ((1.5 * u).fract().abs() - 0.0).abs() > 0.02 && ((1.5 * u).fract().abs() - 1.0).abs() > 0.02 {
+                match v as i64 {
+                    1 | 2 => assert_eq!(ys, 10.0, "{solver} t={t}"),
+                    -1 => assert_eq!(ys, 20.0, "{solver} t={t}"),
+                    _ => assert!((0.0..1.6).contains(&ys) || ys == -5.0, "{solver} t={t}: {ys}"),
+                }
+            }
+        }
+        assert!(checked > 100, "{solver}");
+        // the default action starts with the merge's y0 (before its first sample) or counts up
+        // from 0 each time it is chosen again (reset_states)
+        assert!(r.signals["ys"].iter().any(|v| *v > 0.2 && *v < 1.0), "{solver}");
+    }
+}
+
+#[test]
+fn buses_carry_named_elements() {
+    for solver in ["rk4", "dopri45"] {
+        let r = sim(&with_solver(BUS, solver));
+        for (k, t) in r.t.iter().enumerate() {
+            assert!((r.signals["y"][k] - 6.0 * t).abs() < 1e-9);
+            assert!((r.signals["sp"][k] - (std::f64::consts::TAU * t).sin()).abs() < 1e-9);
+        }
+        assert_eq!(r.signals["t[2]"][3], 21.0);
+        assert!(r.signals.contains_key("bus.motion.speed") && r.signals.contains_key("bus.temps[2]"), "{:?}", r.signals.keys());
+        assert!(r.signals.contains_key("late.motion.pos") && r.signals.contains_key("scope.motion.pos"));
+        let g = r.groups.iter().find(|(id, _)| id == "bus").unwrap();
+        assert_eq!(g.1, ["bus.motion.speed", "bus.motion.pos", "bus.temps[1]", "bus.temps[2]"]);
+    }
+}
+
+#[test]
+fn bus_errors_are_clear() {
+    let base = |sel: &str| {
+        format!(
+            r#"{{"name":"b","t_end":0.1,"blocks":[{{"id":"a","type":"constant","value":1}},{{"id":"b","type":"constant","value":2}},
+            {{"id":"bc","type":"bus_creator","inputs":2}},{{"id":"s","type":"bus_selector","select":["{sel}"]}},{{"id":"y","type":"outport"}}],
+            "connections":[["a","bc:1"],["b","bc:2"],["bc","s"],["s","y"]]}}"#
+        )
+    };
+    assert!(Compiled::new(&parse_model(&base("b")).unwrap()).is_ok());
+    let e = Compiled::new(&parse_model(&base("c")).unwrap()).unwrap_err();
+    assert!(e.contains("no element `c`") && e.contains("a, b"), "{e}");
+    let e = Compiled::new(&parse_model(&base("a.x")).unwrap()).unwrap_err();
+    assert!(e.contains("not a bus"), "{e}");
+    let e = Compiled::new(&parse_model(&base("b").replace(r#"["bc","s"]"#, r#"["a","s"]"#)).unwrap()).unwrap_err();
+    assert!(e.contains("not a bus"), "{e}");
+}
+
+#[test]
+fn conditional_subsystem_errors_are_clear() {
+    let m = TRIGGERED.replace(r#"{"id":"d","type":"unit_delay"},{"id":"n","type":"outport"},{"id":"sample""#, r#"{"id":"d","type":"integrator"},{"id":"n","type":"outport"},{"id":"sample""#);
+    let e = Compiled::new(&parse_model(&with_solver(&m, "rk4")).unwrap()).unwrap_err();
+    assert!(e.contains("cnt/d") && e.contains("continuous"), "{e}");
+    let e = Compiled::new(&parse_model(&with_solver(&IF_MERGE.replace("u1 < -0.5", "u2 < -0.5"), "rk4")).unwrap()).unwrap_err();
+    assert!(e.contains("condition 2") && e.contains("u1"), "{e}");
+    // the enable input is a port after the data inputs
+    let e = Compiled::new(&parse_model(&with_solver(&ENABLED.replace(r#"["p","held:2"]"#, r#"["p","held:3"]"#), "rk4")).unwrap()).unwrap_err();
+    assert!(e.contains("held") && e.contains("2 input"), "{e}");
+}
+
+#[test]
+fn models_with_new_blocks_round_trip_through_json() {
+    for m in [ENABLED, TRIGGERED, FUNCTION_CALL, IF_MERGE, BUS] {
+        let a = parse_model(&with_solver(m, "rk4")).unwrap();
+        let text = serde_json::to_string(&a).unwrap();
+        let b = parse_model(&text).unwrap();
+        assert_eq!(a, b);
+    }
+}
+
+#[test]
+fn linearization_follows_the_active_actions() {
+    // u → if (u > 0) → gain 2 / gain -3 → merge → y: the slope at the operating point
+    let m = |u: f64| {
+        parse_model(&format!(
+            r#"{{"name":"l","t_end":1,"blocks":[{{"id":"u","type":"inport","value":{u}}},
+            {{"id":"c","type":"if","conditions":["u1 > 0"]}},
+            {{"id":"p","type":"subsystem","control":"action","blocks":[{{"id":"x","type":"inport"}},{{"id":"g","type":"gain","k":2}},{{"id":"y","type":"outport"}}],"connections":[["x","g"],["g","y"]]}},
+            {{"id":"n","type":"subsystem","control":"action","blocks":[{{"id":"x","type":"inport"}},{{"id":"g","type":"gain","k":-3}},{{"id":"y","type":"outport"}}],"connections":[["x","g"],["g","y"]]}},
+            {{"id":"bc","type":"bus_creator","inputs":2,"names":["a","b"]}},{{"id":"bs","type":"bus_selector","select":["b"]}},
+            {{"id":"m","type":"merge"}},{{"id":"y","type":"outport"}}],
+            "connections":[["u","c"],["c:1","p:2"],["c:2","n:2"],["u","p:1"],["u","n:1"],["p","m:1"],["n","m:2"],["u","bc:1"],["m","bc:2"],["bc","bs"],["bs","y"]]}}"#
+        ))
+        .unwrap()
+    };
+    for (u, slope) in [(1.0, 2.0), (-1.0, -3.0)] {
+        let c = Compiled::new(&m(u)).unwrap();
+        let op = linearize::initial_op(&c);
+        let pts = vec![
+            model::LinPoint { signal: "u".into(), kind: model::LinKind::Input },
+            model::LinPoint { signal: "y".into(), kind: model::LinKind::Output },
+        ];
+        let l = linearize::linearize(&c, &pts, &op, &linearize::LinOptions::default()).unwrap();
+        let (_, _, _, d) = l.sys.ss_data().unwrap();
+        assert!((d.get(0, 0) - slope).abs() < 1e-9, "u={u}: {}", d.get(0, 0));
+    }
+}

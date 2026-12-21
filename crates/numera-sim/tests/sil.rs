@@ -5,6 +5,7 @@ use numera_sim::*;
 
 mod common;
 use common::charts::*;
+use common::conditional;
 use std::process::Command;
 
 const FIRST_ORDER: &str = r#"{
@@ -374,4 +375,16 @@ fn generated_c_matches_simulation_library_blocks() {
     // instances of the example library's blocks with different parameters (found next to the model)
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/library_demo.nsim");
     check_sil(&load_model(path).unwrap(), "library");
+}
+
+/// Conditional subsystems (enabled, triggered, function call, if / switch case actions with
+/// merge) and buses: the C matches the simulation at every step.
+#[test]
+fn generated_c_matches_simulation_conditional_subsystems_and_buses() {
+    use conditional::*;
+    for solver in ["rk4", "euler"] {
+        for (tag, m) in [("enabled", ENABLED), ("triggered", TRIGGERED), ("fcall", FUNCTION_CALL), ("ifmerge", IF_MERGE), ("bus", BUS)] {
+            check_sil(&parse_model(&with_solver(m, solver)).unwrap(), &format!("{tag}_{solver}"));
+        }
+    }
 }

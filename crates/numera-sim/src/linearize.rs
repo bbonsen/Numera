@@ -523,7 +523,28 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
         }
         bl.finish(0.0, vec![])
     };
+    // a conditional subsystem that does not execute holds its outputs: constant
+    if !c.runs(i, y) {
+        return Ok(None);
+    }
     let lin = match &b.kind {
+        BlockKind::Condition { .. } | BlockKind::If { .. } | BlockKind::SwitchCase { .. } => return Ok(None),
+        BlockKind::Merge { .. } => match c.merge_pick(i, y) {
+            Some(p) => elementwise(&|bl, k| bl.d.push((k, inp(p, k), 1.0))),
+            None => return Ok(None),
+        },
+        BlockKind::BusSelector { .. } => {
+            let from = c.sig_off[c.inputs[i][0]];
+            let mut bl = Builder::new(all_outs(c, i), 0);
+            let mut r = 0;
+            for (&os, &off) in c.outs[i].iter().zip(&c.bus_sel[&i]) {
+                for k in 0..c.sig_w[os] {
+                    bl.d.push((r, from + off + k, 1.0));
+                    r += 1;
+                }
+            }
+            bl.finish(0.0, vec![])
+        }
         BlockKind::Constant { .. }
         | BlockKind::Step { .. }
         | BlockKind::Pulse { .. }
@@ -639,7 +660,7 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
                 }
             })
         }
-        BlockKind::Mux { .. } => {
+        BlockKind::Mux { .. } | BlockKind::BusCreator { .. } => {
             let mut bl = Builder::new(all_outs(c, i), 0);
             let mut r = 0;
             for &s in &c.inputs[i] {
