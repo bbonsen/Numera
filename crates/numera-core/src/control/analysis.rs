@@ -312,6 +312,14 @@ fn corner_freqs(g: &Lti) -> Result<Vec<f64>> {
 
 /// Log-spaced frequency grid covering every system's dynamics.
 pub fn freq_grid(gs: &[&Lti], per_decade: usize) -> Result<Vec<f64>> {
+    // frequency-response data fixes the grid: its own (positive) frequencies
+    if let Some(f) = gs.iter().find_map(|g| super::frd::data(g)) {
+        let w: Vec<f64> = f.w.iter().copied().filter(|x| *x > 0.0).collect();
+        if w.is_empty() {
+            return Err(Error::msg("the frd model has no positive frequencies to plot"));
+        }
+        return Ok(w);
+    }
     let mut lo = f64::INFINITY;
     let mut hi = 0.0f64;
     let mut nyq = f64::INFINITY;
@@ -350,6 +358,8 @@ pub struct FreqResp {
     delay: f64,
     /// systems with internal delays are evaluated directly
     lft: Option<super::delay::Parts>,
+    /// frequency-response data, interpolated between its points
+    frd: Option<(super::frd::Frd, Vec<f64>)>,
     /// integrators minus differentiators: the low-frequency phase is near -90° times this
     n0: i32,
 }
@@ -363,11 +373,14 @@ impl FreqResp {
         if g.is_lft() {
             let (z, p, _) = lti::pade(g, 1)?.to_kind(super::Kind::Zpk)?.zpk_data()?;
             let n0 = at_origin(&p) - at_origin(&z);
-            return Ok(FreqResp { z: vec![], p: vec![], k: 1.0, ts: g.ts, delay: 0.0, lft: Some(super::delay::parts(g)?), n0 });
+            return Ok(FreqResp { z: vec![], p: vec![], k: 1.0, ts: g.ts, delay: 0.0, lft: Some(super::delay::parts(g)?), frd: None, n0 });
+        }
+        if let Some(f) = super::frd::data(g) {
+            return Ok(FreqResp { z: vec![], p: vec![], k: 1.0, ts: g.ts, delay: 0.0, lft: None, frd: Some((f.clone(), f.phases(0, 0))), n0: 0 });
         }
         let (z, p, k) = g.without_delays().zpk_data()?;
         let n0 = at_origin(&p) - at_origin(&z);
-        Ok(FreqResp { z: z.into_iter().map(C::from).collect(), p: p.into_iter().map(C::from).collect(), k, ts: g.ts, delay: g.siso_delay(), lft: None, n0 })
+        Ok(FreqResp { z: z.into_iter().map(C::from).collect(), p: p.into_iter().map(C::from).collect(), k, ts: g.ts, delay: g.siso_delay(), lft: None, frd: None, n0 })
     }
     fn point(&self, w: f64) -> C {
         if self.ts > 0.0 { C::new(0.0, w * self.ts).exp() } else { C::new(0.0, w) }
@@ -375,6 +388,13 @@ impl FreqResp {
     /// (magnitude, phase in degrees). The phase is the sum of the factor angles,
     /// so it is continuous in w without unwrapping.
     pub fn at(&self, w: f64) -> (f64, f64) {
+        if let Some((f, ph)) = &self.frd {
+            let (m, p) = f.mag_phase(ph, w);
+            if !m.is_finite() {
+                return (f64::NAN, f64::NAN);
+            }
+            return (m, p);
+        }
         let s = self.point(w);
         if let Some(pt) = &self.lft {
             // phase in (-360, 0]: the branch cut stays away from the -180° crossings
@@ -415,7 +435,7 @@ impl FreqResp {
         }
         // start the curve nearest the low-frequency asymptote -90° n0 (a negative gain and a
         // right-half-plane zero each add 180° to the factor sum, which together is 0°)
-        if let Some(&first) = ph.iter().find(|v| v.is_finite()) {
+        if let (Some(&first), None) = (ph.iter().find(|v| v.is_finite()), &self.frd) {
             let shift = 360.0 * ((-90.0 * self.n0 as f64 - first) / 360.0).round();
             if shift != 0.0 {
                 ph.iter_mut().for_each(|v| *v += shift);
@@ -461,6 +481,9 @@ pub type Crossings = (Vec<(f64, f64)>, Vec<(f64, f64)>);
 pub fn all_margins(g: &Lti) -> Result<Crossings> {
     let fr = FreqResp::new(g)?;
     let base = freq_grid(&[g], 50)?;
+    if super::frd::data(g).is_some() {
+        return crossings(&fr, &base, 0.0);
+    }
     let (e0, mut e1) = (base[0].log10() - 2.0, base[base.len() - 1].log10() + 2.0);
     if g.is_discrete() {
         e1 = e1.min((std::f64::consts::PI / g.ts).log10());
@@ -471,7 +494,12 @@ pub fn all_margins(g: &Lti) -> Result<Crossings> {
         e1 = e1.min((50.0 / d).log10()).max(e0 + 1.0);
     }
     let w = logspace(e0, e1, ((e1 - e0) * 200.0) as usize);
-    let (mag, ph) = fr.bode(&w);
+    crossings(&fr, &w, d)
+}
+
+/// Gain and phase crossings of a SISO loop on the grid w, refined by bisection.
+fn crossings(fr: &FreqResp, w: &[f64], d: f64) -> Result<Crossings> {
+    let (mag, ph) = fr.bode(w);
     let lm = |x: f64| fr.at(x).0.ln();
     // gain crossovers: |G| = 1
     let mut pms = Vec::new();
@@ -610,6 +638,9 @@ pub fn rlocus_gains(g: &Lti) -> Result<Vec<f64>> {
 pub fn freq_matrix(g: &Lti, w: f64) -> Result<(Matrix, Matrix)> {
     let (p, m) = g.io();
     let (mut re, mut im) = (Matrix::zeros(p, m), Matrix::zeros(p, m));
+    if let Some(f) = super::frd::data(g) {
+        return Ok(f.matrix_at(w));
+    }
     let pt = if g.is_discrete() { C::new(0.0, w * g.ts).exp() } else { C::new(0.0, w) };
     if g.is_lft() {
         let h = super::delay::freq(&super::delay::parts(g)?, pt);

@@ -35,7 +35,7 @@
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
-    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd"],
+    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
     ["Simulation", "simulate findop trim linearize"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 
@@ -436,7 +436,15 @@ step(T)                        % nominal, random samples and the worst case</pre
 <p>Uncertainty: <code>ureal</code>, <code>ultidyn</code> and <code>uss</code> combine like numbers and systems (<code>tf(k, [1 k])</code>,
 matrices with <code>k</code> in them); <code>usample</code>, <code>usubs</code>, <code>.NominalValue</code>. Analysis: <code>robstab</code>,
 <code>robgain</code>, <code>wcgain</code> (μ upper bounds with mixed real/complex scalings, plus a verified worst perturbation),
-<code>mussv</code> for matrices. Noise: <code>rng</code>, <code>wgn</code>, <code>awgn</code>, <code>colorednoise</code>, <code>mvnrnd</code>, and
+<code>mussv</code> for matrices; disk margins <code>diskmargin</code> (loop at a time and all loops at once) and
+<code>wcdiskmargin</code>; μ-synthesis <code>musyn</code> (D–K iteration). A system used twice keeps one copy of its uncertainty.</p>
+<pre class="ex">w = logspace(-1, 2, 150);
+H = frd(P, w);                 % or frd(measured, w) from a sweep
+bode(H)
+[G, fit] = tfest(H, 2)         % a model from the frequency response
+diskmargin(H)</pre>
+<p>Frequency-response data: <code>frd</code>, <code>frdata</code>, <code>.ResponseData</code>/<code>.Frequency</code>; frd models plot,
+give margins, combine with systems point by point and feed <code>tfest</code>. Noise: <code>rng</code>, <code>wgn</code>, <code>awgn</code>, <code>colorednoise</code>, <code>mvnrnd</code>, and
 <code>lsim(..., "ProcessNoise", Q, "MeasurementNoise", R)</code>.
 See <code>examples/control.nmd</code>.</p>`,
     },

@@ -165,6 +165,17 @@ pub fn lft(p: &Lti, k: &Lti) -> Result<Lti> {
     if p.has_delay() || k.has_delay() {
         return Err(Error::msg("lft of systems with time delays is not supported").hint("use pade first"));
     }
+    if p.is_unc() || k.is_unc() {
+        // close [e; y] -> [d; u] through [0 0; 0 K] with positive feedback, keep d -> e
+        let (mw, pz) = (pm - nu, pp - ny);
+        let ts = if p.is_static() { k.ts } else { p.ts };
+        let kk = lti::concat(&[
+            vec![Lti::gain_matrix(&Matrix::zeros(mw, pz), ts), Lti::gain_matrix(&Matrix::zeros(mw, ny), ts)],
+            vec![Lti::gain_matrix(&Matrix::zeros(nu, pz), ts), k.clone()],
+        ])?;
+        let cl = lti::feedback(p, &kk, 1.0)?;
+        return lti::index(&cl, &(0..pz).collect::<Vec<_>>(), &(0..mw).collect::<Vec<_>>());
+    }
     if p.ts != k.ts && !k.is_static() {
         return Err(Error::msg("lft: the plant and controller have different sample times"));
     }

@@ -159,6 +159,20 @@ pub enum BlockKind {
     Scalar,
     /// a full complex matrix
     Full,
+    /// the same full r×c matrix in k places (I_k ⊗ Δ): a dynamic uncertainty that occurs k times.
+    /// `w` and `z` list the channels occurrence by occurrence.
+    RepFull(usize),
+}
+
+impl Block {
+    /// (k, r, c) for a block made of k copies of an r×c matrix
+    fn repeats(&self) -> (usize, usize, usize) {
+        match self.kind {
+            BlockKind::RepFull(k) => (k, self.w.len() / k, self.z.len() / k),
+            BlockKind::Scalar | BlockKind::Real => (self.w.len(), 1, 1),
+            BlockKind::Full => (1, self.w.len(), self.z.len()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -197,11 +211,11 @@ pub fn blocks_from_spec(spec: &Matrix) -> Result<Vec<Block>> {
     Ok(out)
 }
 
-/// The structure of an uncertain system's Δ: a repeated real block per real atom, a full
-/// block per occurrence of uncertain dynamics (treated independently: conservative).
+/// The structure of an uncertain system's Δ: a repeated real block per real atom, and per
+/// uncertain dynamics a full block (one occurrence) or a repeated full block I_k ⊗ Δ.
 pub fn blocks_of(u: &Unc) -> Vec<Block> {
     let mut by_atom: Vec<Block> = Vec::new();
-    let mut dyns = Vec::new();
+    let mut dyns: Vec<(usize, Block)> = Vec::new();
     let (mut w, mut z) = (0, 0);
     let mut real_of = vec![None; u.atoms.len()];
     for &k in &u.occ {
@@ -215,21 +229,34 @@ pub fn blocks_of(u: &Unc) -> Vec<Block> {
                 by_atom[idx].w.push(w);
                 by_atom[idx].z.push(z);
             }
-            AtomKind::Dyn { .. } => dyns.push(Block { kind: BlockKind::Full, w: (w..w + r).collect(), z: (z..z + c).collect() }),
+            AtomKind::Dyn { .. } => match dyns.iter_mut().find(|(a, _)| *a == k) {
+                Some((_, b)) => {
+                    b.w.extend(w..w + r);
+                    b.z.extend(z..z + c);
+                    b.kind = BlockKind::RepFull(b.w.len() / r);
+                }
+                None => dyns.push((k, Block { kind: BlockKind::Full, w: (w..w + r).collect(), z: (z..z + c).collect() })),
+            },
         }
         w += r;
         z += c;
     }
-    by_atom.extend(dyns);
+    by_atom.extend(dyns.into_iter().map(|(_, b)| b));
     by_atom
 }
 
 /// Scaling parameters: one per channel of a scalar block, one per full block.
-fn params(blocks: &[Block]) -> Vec<(Vec<usize>, Vec<usize>)> {
+pub(crate) fn params(blocks: &[Block]) -> Vec<(Vec<usize>, Vec<usize>)> {
     let mut p = Vec::new();
     for b in blocks {
         match b.kind {
             BlockKind::Full => p.push((b.z.clone(), b.w.clone())),
+            BlockKind::RepFull(k) => {
+                let (_, r, c) = b.repeats();
+                for i in 0..k {
+                    p.push((b.z[i * c..(i + 1) * c].to_vec(), b.w[i * r..(i + 1) * r].to_vec()));
+                }
+            }
             _ => {
                 for (zi, wi) in b.z.iter().zip(&b.w) {
                     p.push((vec![*zi], vec![*wi]));
@@ -240,7 +267,7 @@ fn params(blocks: &[Block]) -> Vec<(Vec<usize>, Vec<usize>)> {
     p
 }
 
-fn apply(prm: &[(Vec<usize>, Vec<usize>)], x: &[f64], nz: usize, nw: usize) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn apply(prm: &[(Vec<usize>, Vec<usize>)], x: &[f64], nz: usize, nw: usize) -> (Vec<f64>, Vec<f64>) {
     let (mut dz, mut dw) = (vec![1.0; nz], vec![1.0; nw]);
     for ((zs, ws), &l) in prm.iter().zip(x) {
         let e = l.exp();
@@ -296,6 +323,13 @@ pub fn mu_upper(m: &CMat, blocks: &[Block], start: Option<&[f64]>) -> Result<(f6
         let (s, _, _) = f(&x)?;
         return Ok((s, x));
     }
+    let refine = |fx: f64, x: &[f64]| -> Result<f64> {
+        if !blocks.iter().any(|b| b.repeats().0 > 1 && b.kind != BlockKind::Real) {
+            return Ok(fx);
+        }
+        let (dz, dw) = apply(&prm, x, nz, nw);
+        Ok(fx.min(refine_repeated(&m.scaled(&dz, &dw), blocks)?))
+    };
     let (mut fx, mut u, mut v) = f(&x)?;
     let mut step = 0.5;
     for _ in 0..80 {
@@ -327,7 +361,81 @@ pub fn mu_upper(m: &CMat, blocks: &[Block], start: Option<&[f64]>) -> Result<(f6
             break;
         }
     }
-    Ok((fx, x))
+    let fr = refine(fx, &x)?;
+    Ok((fr, x))
+}
+
+/// The upper bound with full scalings for repeated blocks: σ̄((T⊗I) M (T⊗I)⁻¹) over
+/// nonsingular complex k×k matrices T (they commute with I_k ⊗ Δ), by finite-difference descent.
+fn refine_repeated(m: &CMat, blocks: &[Block]) -> Result<f64> {
+    let reps: Vec<&Block> = blocks.iter().filter(|b| b.repeats().0 > 1 && b.kind != BlockKind::Real).collect();
+    let sizes: Vec<usize> = reps.iter().map(|b| b.repeats().0).collect();
+    let npar: usize = sizes.iter().map(|k| 2 * k * k).sum();
+    let (nz, nw) = (m.rows(), m.cols());
+    let value = |x: &[f64]| -> Result<f64> {
+        let mut dz = CMat { re: la::eye(nz), im: Matrix::zeros(nz, nz) };
+        let mut dwi = CMat { re: la::eye(nw), im: Matrix::zeros(nw, nw) };
+        let mut off = 0;
+        for (b, &k) in reps.iter().zip(&sizes) {
+            let (_, r, c) = b.repeats();
+            let mut t = CMat { re: la::eye(k), im: Matrix::zeros(k, k) };
+            for i in 0..k {
+                for j in 0..k {
+                    t.re.set(i, j, t.re.get(i, j) + x[off + 2 * (i * k + j)]);
+                    t.im.set(i, j, x[off + 2 * (i * k + j) + 1]);
+                }
+            }
+            off += 2 * k * k;
+            let Ok(inv) = la::inv(&t.embed()) else { return Ok(f64::INFINITY) };
+            let ti = CMat { re: la::part(&inv, 0, k, 0, k), im: la::part(&inv, k, 2 * k, 0, k) };
+            for i in 0..k {
+                for j in 0..k {
+                    for q in 0..c {
+                        dz.re.set(b.z[i * c + q], b.z[j * c + q], t.re.get(i, j));
+                        dz.im.set(b.z[i * c + q], b.z[j * c + q], t.im.get(i, j));
+                    }
+                    for q in 0..r {
+                        dwi.re.set(b.w[i * r + q], b.w[j * r + q], ti.re.get(i, j));
+                        dwi.im.set(b.w[i * r + q], b.w[j * r + q], ti.im.get(i, j));
+                    }
+                }
+            }
+        }
+        Ok(dz.mul(m)?.mul(&dwi)?.top_sv()?.0)
+    };
+    let mut x = vec![0.0; npar];
+    let mut fx = value(&x)?;
+    let mut step = 0.2;
+    for _ in 0..40 {
+        let h = 1e-6;
+        let mut g = vec![0.0; npar];
+        for p in 0..npar {
+            let mut xp = x.clone();
+            xp[p] += h;
+            g[p] = (value(&xp)? - fx) / h;
+        }
+        let gn = g.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if gn < 1e-9 * fx.max(1e-300) {
+            break;
+        }
+        let mut moved = false;
+        while step > 1e-7 {
+            let xn: Vec<f64> = x.iter().zip(&g).map(|(a, b)| a - step * b / gn).collect();
+            let fnew = value(&xn)?;
+            if fnew < fx * (1.0 - 1e-9) {
+                x = xn;
+                fx = fnew;
+                step *= 1.5;
+                moved = true;
+                break;
+            }
+            step *= 0.5;
+        }
+        if !moved {
+            break;
+        }
+    }
+    Ok(fx)
 }
 
 /// Is the mixed real/complex μ bound of M below 1? (Young, Newlin and Doyle: μ < 1 if for
@@ -474,6 +582,21 @@ fn scalar_block(n: usize, re: f64, im: f64) -> CMat {
     b
 }
 
+/// I_k ⊗ Δ₀
+fn repeat_block(k: usize, d: &CMat) -> CMat {
+    let (r, c) = (d.rows(), d.cols());
+    let mut out = CMat::zeros(k * r, k * c);
+    for i in 0..k {
+        for a in 0..r {
+            for b in 0..c {
+                out.re.set(i * r + a, i * c + b, d.re.get(a, b));
+                out.im.set(i * r + a, i * c + b, d.im.get(a, b));
+            }
+        }
+    }
+    out
+}
+
 /// Rank-one full block from vectors: Δ = v u* / (|v| |u|) with v on the w side, u on the z side.
 fn rank_one(v: &[(f64, f64)], u: &[(f64, f64)]) -> CMat {
     let nv = v.iter().map(|x| x.0 * x.0 + x.1 * x.1).sum::<f64>().sqrt().max(1e-300);
@@ -518,6 +641,19 @@ pub fn mu_lower(m: &CMat, blocks: &[Block], scales: &[f64], rnd: &mut Rand) -> R
             let (ip_re, ip_im) = zs.iter().zip(&ws).fold((0.0, 0.0), |acc, (a, c)| (acc.0 + c.0 * a.0 + c.1 * a.1, acc.1 + c.1 * a.0 - c.0 * a.1));
             match b.kind {
                 BlockKind::Full => rank_one(&ws, &zs),
+                BlockKind::RepFull(k) => {
+                    // one Δ₀ for every copy: the top singular pair of Σ_i v_i u_i*
+                    let (_, r, c) = b.repeats();
+                    let mut sum = CMat::zeros(r, c);
+                    for i in 0..k {
+                        let one = rank_one(&ws[i * r..(i + 1) * r], &zs[i * c..(i + 1) * c]);
+                        let wt = ws[i * r..(i + 1) * r].iter().chain(&zs[i * c..(i + 1) * c]).map(|x| x.0 * x.0 + x.1 * x.1).sum::<f64>();
+                        sum.re = la::add(&sum.re, &la::scale(&one.re, wt));
+                        sum.im = la::add(&sum.im, &la::scale(&one.im, wt));
+                    }
+                    let (_, a, bb) = sum.top_sv().unwrap_or((0.0, vec![(1.0, 0.0); r], vec![(1.0, 0.0); c]));
+                    repeat_block(k, &rank_one(&a, &bb))
+                }
                 BlockKind::Scalar => {
                     let r = ip_re.hypot(ip_im).max(1e-300);
                     scalar_block(b.w.len(), ip_re / r, ip_im / r)
@@ -557,6 +693,12 @@ pub fn mu_lower(m: &CMat, blocks: &[Block], scales: &[f64], rnd: &mut Rand) -> R
                 let u: Vec<(f64, f64)> = b.z.iter().map(|_| (rnd.normal(), rnd.normal())).collect();
                 rank_one(&v, &u)
             }
+            BlockKind::RepFull(k) => {
+                let (_, r, c) = b.repeats();
+                let v: Vec<(f64, f64)> = (0..r).map(|_| (rnd.normal(), rnd.normal())).collect();
+                let u: Vec<(f64, f64)> = (0..c).map(|_| (rnd.normal(), rnd.normal())).collect();
+                repeat_block(k, &rank_one(&v, &u))
+            }
         });
         consider(d, &mut best)?;
     }
@@ -579,12 +721,12 @@ pub fn mussv(m: &CMat, blocks: &[Block], rnd: &mut Rand) -> Result<(f64, f64)> {
 
 // ------------------------------------------------------------ systems
 
-fn cmat_at(g: &Lti, w: f64) -> Result<CMat> {
+pub(crate) fn cmat_at(g: &Lti, w: f64) -> Result<CMat> {
     let (re, im) = analysis::freq_matrix(g, w)?;
     Ok(CMat { re, im })
 }
 
-fn grid(g: &Lti) -> Result<Vec<f64>> {
+pub(crate) fn grid(g: &Lti) -> Result<Vec<f64>> {
     let mut w = analysis::freq_grid(&[g], 12)?;
     if w.len() > 80 {
         let step = w.len() as f64 / 80.0;
@@ -759,31 +901,60 @@ fn vals_from_delta(u: &Unc, d: &CMat, w: f64, ts: f64) -> Result<Vec<Val>> {
 }
 
 fn stable(u: &Unc, ts: f64, vals: &[Val], t: f64) -> Result<bool> {
-    let p = if vals.iter().all(|v| matches!(v, Val::Real(_))) {
-        // A + Bw Δ (I - Dzw Δ)⁻¹ Cz for a static Δ
-        let (nw, nz) = u.nwz();
-        let n = u.a.rows;
-        let mut delta = Matrix::zeros(nw, nz);
-        for (i, &k) in u.occ.iter().enumerate() {
-            if let Val::Real(d) = vals[k] {
-                delta.set(i, i, d * t);
+    // the closed loop's A matrix directly: Δ (scaled by t) realized as (Ad, Bd, Cd, Dd),
+    // w = Q (Dd Cz x + Cd xd) with Q = (I - Dd Dzw)⁻¹
+    let (nw, nz) = u.nwz();
+    let n = u.a.rows;
+    let (mut ads, mut bds, mut cds, mut dds) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &k in &u.occ {
+        match &vals[k] {
+            Val::Real(d) => {
+                ads.push(Matrix::zeros(0, 0));
+                bds.push(Matrix::zeros(0, 1));
+                cds.push(Matrix::zeros(1, 0));
+                dds.push(Matrix::scalar(d * t));
+            }
+            Val::Dyn(g) => {
+                let (a, b, c, d) = g.ss_data()?;
+                ads.push(a);
+                bds.push(b);
+                cds.push(la::scale(&c, t));
+                dds.push(la::scale(&d, t));
             }
         }
-        let bw = la::part(&u.b, 0, n, 0, nw);
-        let cz = la::part(&u.c, 0, nz, 0, n);
-        let dzw = la::part(&u.d, 0, nz, 0, nw);
-        let Ok(q) = la::inv(&la::sub(&la::eye(nz), &la::mm(&dzw, &delta)?)) else { return Ok(false) };
-        let acl = la::add(&u.a, &la::mm(&bw, &la::mm(&delta, &la::mm(&q, &cz)?)?)?);
-        if acl.data.iter().any(|v| !v.is_finite()) {
-            return Ok(false); // ill-posed loop
+    }
+    let diag = |ms: &[Matrix]| -> Matrix {
+        let (r, c): (usize, usize) = (ms.iter().map(|m| m.rows).sum(), ms.iter().map(|m| m.cols).sum());
+        let mut out = Matrix::zeros(r, c);
+        let (mut i0, mut j0) = (0, 0);
+        for m in ms {
+            for i in 0..m.rows {
+                for j in 0..m.cols {
+                    out.set(i0 + i, j0 + j, m.get(i, j));
+                }
+            }
+            i0 += m.rows;
+            j0 += m.cols;
         }
-        la::eigs(&acl)?
-    } else {
-        match uncertain::instance(u, ts, vals, t).and_then(|g| g.poles()) {
-            Ok(p) => p,
-            Err(_) => return Ok(false), // ill-posed (I - D Δ singular or non-finite)
-        }
+        out
     };
+    let (ad, bd, cd, dd) = (diag(&ads), diag(&bds), diag(&cds), diag(&dds));
+    let bw = la::part(&u.b, 0, n, 0, nw);
+    let cz = la::part(&u.c, 0, nz, 0, n);
+    let dzw = la::part(&u.d, 0, nz, 0, nw);
+    let Ok(q) = la::inv(&la::sub(&la::eye(nw), &la::mm(&dd, &dzw)?)) else { return Ok(false) };
+    let qddcz = la::mm(&q, &la::mm(&dd, &cz)?)?;
+    let qcd = la::mm(&q, &cd)?;
+    let a11 = la::add(&u.a, &la::mm(&bw, &qddcz)?);
+    let a12 = la::mm(&bw, &qcd)?;
+    let a21 = la::mm(&bd, &la::add(&cz, &la::mm(&dzw, &qddcz)?))?;
+    let a22 = la::add(&ad, &la::mm(&bd, &la::mm(&dzw, &qcd)?)?);
+    let acl = la::blocks(&[&[&a11, &a12], &[&a21, &a22]]);
+    if acl.data.iter().any(|v| !v.is_finite()) {
+        return Ok(false); // ill-posed loop
+    }
+    let p = la::eigs(&acl)?;
+    let _ = ts;
     Ok(if ts > 0.0 { p.iter().all(|r| r.0.hypot(r.1) < 1.0 - 1e-9) } else { p.iter().all(|r| r.0 < -1e-9 * r.0.hypot(r.1).max(1.0)) })
 }
 
@@ -893,7 +1064,7 @@ fn crossing_freq(u: &Unc, ts: f64, v: &[Val], t: f64) -> Result<f64> {
     Ok(pick.unwrap_or(0.0))
 }
 
-fn unc_of(g: &Lti) -> Result<&Unc> {
+pub(crate) fn unc_of(g: &Lti) -> Result<&Unc> {
     match &g.model {
         lti::Model::Unc(u) => Ok(u),
         _ => Err(Error::msg("the system has no uncertain elements").hint("build one with ureal or ultidyn, e.g. k = ureal(\"k\", 2, \"Percentage\", 20)")),
@@ -977,7 +1148,11 @@ pub fn wcgain(g: &Lti, rnd: &mut Rand) -> Result<Margin> {
     }
     cbound.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut upper = lower;
-    let mut wpk = stab.freq;
+    // until the μ bound rises above it, the peak is where the worst instance peaks
+    let mut wpk = match &best.1 {
+        Some(v) => uncertain::instance(u, ts, v, 1.0).and_then(|g| super::robust::hinfnorm(&g)).map(|r| r.1).unwrap_or(stab.freq),
+        None => stab.freq,
+    };
     let mixed = blocks.iter().any(|b| b.kind == BlockKind::Real);
     for (gc, i) in cbound {
         if gc <= upper {

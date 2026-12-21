@@ -47,17 +47,74 @@ fn factor(p: &Matrix) -> Result<Matrix> {
     Ok(f)
 }
 
-fn stable_ss(g: &Lti, what: &str) -> Result<(Matrix, Matrix, Matrix, Matrix)> {
+type Ss3 = (Matrix, Matrix, Matrix);
+
+/// Matrix sign function by the scaled Newton iteration (no eigenvalues on the imaginary axis).
+fn sign(m: &Matrix) -> Result<Matrix> {
+    let n = m.rows;
+    let mut s = m.clone();
+    for _ in 0..100 {
+        let si = la::inv(&s).map_err(|_| Error::msg("could not separate the stable and unstable modes"))?;
+        let det = s.det().unwrap_or(1.0).abs();
+        let c = if det > 0.0 && det.is_finite() { det.powf(-1.0 / n as f64) } else { 1.0 };
+        let next = la::scale(&la::add(&la::scale(&s, c), &la::scale(&si, 1.0 / c)), 0.5);
+        let change = la::fro(&la::sub(&next, &s));
+        s = next;
+        if change <= 1e-13 * la::fro(&s).max(1.0) {
+            break;
+        }
+    }
+    Ok(s)
+}
+
+/// The stable and unstable parts of (A, B, C): G = Gs + Gu. Poles on the stability boundary
+/// count as unstable (they are kept, not reduced).
+fn split_stable(a: &Matrix, b: &Matrix, c: &Matrix, discrete: bool) -> Result<(Ss3, Ss3)> {
+    let n = a.rows;
+    let eig = la::eigs(a)?;
+    let unstable = |&(re, im): &(f64, f64)| if discrete { re.hypot(im) >= 1.0 - 1e-9 } else { re >= -1e-9 * re.hypot(im).max(1.0) };
+    let nu = eig.iter().filter(|e| unstable(e)).count();
+    if nu == 0 {
+        return Ok(((a.clone(), b.clone(), c.clone()), (Matrix::zeros(0, 0), Matrix::zeros(0, b.cols), Matrix::zeros(c.rows, 0))));
+    }
+    if nu == n {
+        return Ok(((Matrix::zeros(0, 0), Matrix::zeros(0, b.cols), Matrix::zeros(c.rows, 0)), (a.clone(), b.clone(), c.clone())));
+    }
+    let eps = 1e-8 * la::fro(a).max(1.0);
+    // continuous: sign(A + εI); discrete: the Cayley transform maps the unit disk to the left half-plane
+    let m = if discrete {
+        let ap = la::scale(a, 1.0 + 1e-8);
+        let num = la::sub(&ap, &la::eye(n));
+        let den = la::add(&ap, &la::eye(n));
+        mm(&num, &la::inv(&den).map_err(|_| Error::msg("the system has a pole at z = -1; reduce it after removing that mode"))?)?
+    } else {
+        la::add(a, &la::scale(&la::eye(n), eps))
+    };
+    let sg = sign(&m)?;
+    let ps = la::scale(&la::sub(&la::eye(n), &sg), 0.5);
+    let pu = la::scale(&la::add(&la::eye(n), &sg), 0.5);
+    let vs = la::orth(&ps, 1e-8)?;
+    let vu = la::orth(&pu, 1e-8)?;
+    if vs.cols + vu.cols != n {
+        return Err(Error::msg("could not separate the stable and unstable modes cleanly"));
+    }
+    let t = la::blocks(&[&[&vs, &vu]]);
+    let ti = la::inv(&t)?;
+    let at = mm(&ti, &mm(a, &t)?)?;
+    let bt = mm(&ti, b)?;
+    let ct = mm(c, &t)?;
+    let k = vs.cols;
+    Ok((
+        (la::part(&at, 0, k, 0, k), la::part(&bt, 0, k, 0, b.cols), la::part(&ct, 0, c.rows, 0, k)),
+        (la::part(&at, k, n, k, n), la::part(&bt, k, n, 0, b.cols), la::part(&ct, 0, c.rows, k, n)),
+    ))
+}
+
+fn delay_free_ss(g: &Lti, what: &str) -> Result<(Matrix, Matrix, Matrix, Matrix)> {
     if g.is_lft() {
         return Err(Error::msg(format!("{what} needs a system without internal time delays")).hint("use pade(sys) first"));
     }
-    let (a, b, c, d) = g.without_delays().ss_data()?;
-    let unstable = la::eigs(&a)?.iter().any(|&(re, im)| if g.is_discrete() { re.hypot(im) >= 1.0 - 1e-12 } else { re >= -1e-12 * re.hypot(im).max(1e-300) });
-    if unstable {
-        return Err(Error::msg(format!("{what} needs a stable system: the Hankel singular values are only defined for stable modes"))
-            .hint("stabilize the plant with feedback first, or reduce only its stable part"));
-    }
-    Ok((a, b, c, d))
+    g.without_delays().ss_data()
 }
 
 /// Square-root balancing: (T, Ti, hsv) where Ti A T is balanced (all states, largest first).
@@ -80,20 +137,47 @@ fn balance(a: &Matrix, b: &Matrix, c: &Matrix, discrete: bool) -> Result<(Matrix
     Ok((t, ti, s))
 }
 
-/// Hankel singular values, largest first.
+/// Hankel singular values, largest first; unstable modes come first as Inf.
 pub fn hsvd(g: &Lti) -> Result<Vec<f64>> {
-    let (a, b, c, _) = stable_ss(g, "hsvd")?;
-    if a.rows == 0 {
-        return Ok(Vec::new());
+    let (a, b, c, _) = delay_free_ss(g, "hsvd")?;
+    let ((a, b, c), (au, _, _)) = split_stable(&a, &b, &c, g.is_discrete())?;
+    let mut out = vec![f64::INFINITY; au.rows];
+    if a.rows > 0 {
+        out.extend(balance(&a, &b, &c, g.is_discrete())?.2);
     }
-    Ok(balance(&a, &b, &c, g.is_discrete())?.2)
+    Ok(out)
 }
 
 /// Reduce to `r` states by balanced truncation; `match_dc` keeps the steady-state gain
 /// (singular perturbation of the discarded states).
 pub fn balred(g: &Lti, r: usize, match_dc: bool) -> Result<Lti> {
-    let (a, b, c, d) = stable_ss(g, "balred")?;
+    let (a, b, c, d) = delay_free_ss(g, "balred")?;
     let disc = g.is_discrete();
+    let ((a, b, c), (au, bu, cu)) = split_stable(&a, &b, &c, disc)?;
+    let nu = au.rows;
+    if nu > 0 {
+        // keep the unstable modes as they are and reduce the stable part
+        if r < nu {
+            return Err(Error::msg(format!("balred: the system has {nu} unstable mode{}, so it needs at least {nu} states", if nu == 1 { "" } else { "s" }))
+                .hint("unstable modes are kept exactly; ask for more states"));
+        }
+        let (a, b, c) = la::ssbal(&a, &b, &c);
+        let stable = Lti::ss(a, b, c, d.clone(), g.ts)?;
+        let rs = if stable.ss_data()?.0.rows == 0 { stable } else { balred(&stable, r - nu, match_dc)? };
+        let (au, bu, cu) = la::ssbal(&au, &bu, &cu);
+        let (ar, br, cr, dr) = rs.without_delays().ss_data()?;
+        let (nr, nu2) = (ar.rows, au.rows);
+        let out = Lti::ss(
+            la::blocks(&[&[&ar, &Matrix::zeros(nr, nu2)], &[&Matrix::zeros(nu2, nr), &au]]),
+            la::blocks(&[&[&br], &[&bu]]),
+            la::blocks(&[&[&cr, &cu]]),
+            dr,
+            g.ts,
+        )?;
+        let kind = if g.kind() == Kind::Pid { Kind::Tf } else { g.kind() };
+        let out = if kind == Kind::Ss { out } else { out.to_kind(kind)? };
+        return out.with_delays(g.in_delays(), g.out_delays());
+    }
     // work on the minimal part: zero Hankel singular values carry no dynamics
     let (a, b, c) = la::minreal_ss(&a, &b, &c, super::lti::MINREAL_TOL)?;
     let n = a.rows;

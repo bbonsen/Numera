@@ -11,7 +11,10 @@ pub mod design;
 pub mod ident;
 pub mod la;
 pub mod lti;
+pub mod frd;
+pub mod disk;
 pub mod mu;
+pub mod musyn;
 pub mod noise;
 pub mod pid;
 pub mod poly;
@@ -220,6 +223,8 @@ pub fn get_field(g: &Lti, name: &str) -> Result<Value> {
         ("td", Some(p)) => Value::scalar(if p.0 == 0.0 { 0.0 } else { p.2 / p.0 }),
         ("n", Some(p)) => Value::scalar(if p.3 == 0.0 { f64::INFINITY } else { p.2 / p.0 / p.3 }),
         ("nominalvalue", _) => sys_val(g.nominal()?),
+        ("frequency", _) if lti::is_frd(g) => col(frd::data(g).unwrap().w.clone()),
+        ("responsedata", _) if lti::is_frd(g) => frd_response(g),
         ("uncertainty", _) => match &uncertain::as_lft(g)?.model {
             Model::Unc(u) => {
                 let mut fields = Vec::new();
@@ -1310,9 +1315,12 @@ fn hsvd_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<V
     if nargout > 0 {
         return Ok(vec![col(h)]);
     }
-    let mut fig = axes("Hankel singular values", "state", "singular value");
-    fig.ylog = h.iter().all(|v| *v > 0.0) && !h.is_empty();
-    fig.series.push(Series { x: (1..=h.len()).map(|k| k as f64).collect(), y: h, label: None, kind: PlotKind::Bar });
+    let nu = h.iter().filter(|v| v.is_infinite()).count();
+    let title = if nu > 0 { format!("Hankel singular values ({nu} unstable mode{} not shown)", if nu == 1 { "" } else { "s" }) } else { "Hankel singular values".into() };
+    let mut fig = axes(&title, "state", "singular value");
+    let fin: Vec<f64> = h.iter().copied().filter(|v| v.is_finite()).collect();
+    fig.ylog = fin.iter().all(|v| *v > 0.0) && !fin.is_empty();
+    fig.series.push(Series { x: (nu + 1..=h.len()).map(|k| k as f64).collect(), y: fin, label: None, kind: PlotKind::Bar });
     it.push_figure(fig);
     Ok(vec![])
 }
@@ -1416,6 +1424,7 @@ fn register_more(it: &mut Interpreter) {
     register_robust(it);
     register_uncertain(it);
     register_noise(it);
+    register_frd(it);
     it.register(
         "arx",
         "[G, fit] = arx(y, u, Ts, [na nb nk]) — ARX model y[k] + a1 y[k-1] + … = b1 u[k-nk] + … fitted by least squares\n  to sampled output y and input u; G is a discrete transfer function, fit the simulation fit in percent.",
@@ -1433,8 +1442,18 @@ fn register_more(it: &mut Interpreter) {
     );
     it.register(
         "tfest",
-        "[G, fit] = tfest(y, u, Ts, np) — continuous transfer function with np poles fitted to output y and input u\n  sampled every Ts (zero-order hold), by output-error least squares; tfest(y, u, Ts, np, nz) sets the zeros\n  (default np - 1). fit is the simulation fit in percent.",
+        "[G, fit] = tfest(y, u, Ts, np) — continuous transfer function with np poles fitted to output y and input u\n  sampled every Ts (zero-order hold), by output-error least squares; tfest(y, u, Ts, np, nz) sets the zeros\n  (default np - 1). fit is the simulation fit in percent.\n  tfest(H, np[, nz]) fits frequency-response data H (an frd model; continuous or discrete as H is), stable poles.",
         |_, a, _| {
+            if let Some(Value::Sys(h)) = a.first() {
+                if !lti::is_frd(h) {
+                    return Err(Error::msg("tfest estimates a model from data: give y, u, Ts or an frd model").hint("tfest(y, u, Ts, np) or tfest(frd(resp, w), np)"));
+                }
+                crate::arity::at_most("tfest", 3, a.len())?;
+                let np = order(&a, 1, "the number of poles")?;
+                let nz = if a.len() > 2 { order(&a, 2, "the number of zeros")? } else { np.saturating_sub(1) };
+                let (g, fit) = frd::tfest(h, np, nz)?;
+                return Ok(vec![sys_val(g), Value::scalar(fit)]);
+            }
             let y = data_vec(&a, 0, "y")?;
             let u = data_vec(&a, 1, "u")?;
             let ts = arg(&a, 2)?.as_scalar()?;
@@ -1451,7 +1470,7 @@ fn register_more(it: &mut Interpreter) {
     );
     it.register(
         "balred",
-        "rsys = balred(sys, r) — reduce a stable system to r states by balanced truncation, keeping the DC gain\n  (singular perturbation); balred(sys, r, \"truncate\") keeps the high-frequency behaviour instead.",
+        "rsys = balred(sys, r) — reduce a system to r states by balanced truncation, keeping the DC gain\n  (singular perturbation); balred(sys, r, \"truncate\") keeps the high-frequency behaviour instead.\n  Unstable modes are kept exactly and only the stable part is reduced (r counts both).",
         |_, a, _| {
             let g = sys_arg(&a, 0)?;
             let r = order(&a, 1, "the reduced order")?;
@@ -2044,6 +2063,274 @@ fn register_noise(it: &mut Interpreter) {
             let n = count_arg(&a, 5, "the number of steps N")?;
             let (ps, ks) = riccati::dre(&am, &bm, &q, &r, &f, n)?;
             Ok(vec![cells(ks.into_iter().map(num).collect()), cells(ps.into_iter().map(num).collect())])
+        },
+    );
+}
+
+// ------------------------------------------------------------ frequency-response data
+
+/// SISO: a complex column; MIMO: a cell column of p×m complex matrices, one per frequency.
+fn frd_response(g: &Lti) -> Value {
+    let f = frd::data(g).expect("frd");
+    let cplx = |re: Matrix, im: Matrix| if im.data.iter().all(|v| *v == 0.0) { num(re) } else { crate::complex::complex_val(re, im) };
+    if f.io() == (1, 1) {
+        let re = Matrix::new(f.w.len(), 1, f.re.iter().map(|m| m.data[0]).collect());
+        let im = Matrix::new(f.w.len(), 1, f.im.iter().map(|m| m.data[0]).collect());
+        return cplx(re, im);
+    }
+    cells(f.re.iter().zip(&f.im).map(|(r, i)| cplx(r.clone(), i.clone())).collect())
+}
+
+fn disk_struct(ds: &[&disk::Disk], extra: Option<Vec<Value>>) -> Value {
+    let mut fields: Vec<String> = ["GainMargin", "PhaseMargin", "DiskMargin", "LowerBound", "UpperBound", "Frequency"].iter().map(|s| s.to_string()).collect();
+    if extra.is_some() {
+        fields.push("WorstPerturbation".into());
+    }
+    let elems = ds
+        .iter()
+        .enumerate()
+        .map(|(k, d)| {
+            let mut v = vec![
+                Value::Num(Matrix::row_vec(vec![d.gm.0, d.gm.1])),
+                Value::Num(Matrix::row_vec(vec![-d.pm, d.pm])),
+                Value::scalar(d.alpha),
+                Value::scalar(d.alpha),
+                Value::scalar(d.upper),
+                Value::scalar(d.freq),
+            ];
+            if let Some(e) = &extra {
+                v.push(e[k].clone());
+            }
+            v
+        })
+        .collect();
+    crate::containers::struct_val(crate::containers::StructArray { rows: ds.len(), cols: 1, fields, elems })
+}
+
+fn disk_report(title: &str, ds: &[&disk::Disk]) -> String {
+    let f = |x: f64| if x.is_infinite() { "Inf".to_string() } else { lti::fmt_c((x * 10000.0).round() / 10000.0) };
+    let db = |x: f64| if x <= 0.0 { "-Inf".to_string() } else { f(20.0 * x.log10()) };
+    let mut s = format!("  {title}\n");
+    for (i, d) in ds.iter().enumerate() {
+        let lead = if ds.len() > 1 { format!("    loop {}: ", i + 1) } else { "    ".to_string() };
+        s.push_str(&format!(
+            "{lead}disk margin α = {}{}: gain {}…{} ({} to {} dB), phase ±{}° (at {} rad/s)\n",
+            f(d.alpha),
+            if (d.upper - d.alpha).abs() > 1e-6 * d.alpha.max(1e-300) { format!(" (≤ {})", f(d.upper)) } else { String::new() },
+            f(d.gm.0),
+            f(d.gm.1),
+            db(d.gm.0),
+            db(d.gm.1),
+            f(d.pm),
+            f(d.freq)
+        ));
+    }
+    s
+}
+
+fn skew_arg(a: &[Value], i: usize) -> Result<f64> {
+    match a.get(i) {
+        Some(v) => v.as_scalar(),
+        None => Ok(0.0),
+    }
+}
+
+fn register_frd(it: &mut Interpreter) {
+    it.register(
+        "diskmargin",
+        "[DM, MM] = diskmargin(L) — disk margins of the negative-feedback loop L: DM per loop (loop at a time), MM for\n  simultaneous variations in all loops (μ). Fields GainMargin [low high], PhaseMargin [-pm pm], DiskMargin α,\n  LowerBound/UpperBound, Frequency. diskmargin(L, σ) skews the disk (σ > 0: more gain increase).\n  [DMI, DMO, MMI, MMO] = diskmargin(P, C) for plant and controller: at the plant inputs and outputs (a static\n  controller can be a matrix; write a scalar one as ss(k), since diskmargin(L, k) reads k as the skew).",
+        |it, a, nargout| {
+            let l = sys_arg(&a, 0)?;
+            let gain_c = match a.get(1) {
+                Some(Value::Num(m)) if m.numel() > 1 => Some(Rc::new(Lti::gain_matrix(m, l.ts))),
+                _ => None,
+            };
+            if let Some(c) = gain_c.as_ref().or(match a.get(1) {
+                Some(Value::Sys(c)) => Some(c),
+                _ => None,
+            }) {
+                let sigma = skew_arg(&a, 2)?;
+                let li = lti::series(&l, c)?; // C·P: loop broken at the plant inputs
+                let lo = lti::series(c, &l)?; // P·C: at the plant outputs
+                let (dmi, mmi) = disk::diskmargin(&li, sigma, &mut rand_of(it))?;
+                let (dmo, mmo) = disk::diskmargin(&lo, sigma, &mut rand_of(it))?;
+                if nargout == 0 {
+                    let mut s = disk_report("At the plant inputs:", &dmi.iter().collect::<Vec<_>>());
+                    s.push_str(&disk_report("At the plant outputs:", &dmo.iter().collect::<Vec<_>>()));
+                    if dmi.len() > 1 {
+                        s.push_str(&disk_report("All inputs at once:", &[&mmi]));
+                    }
+                    if dmo.len() > 1 {
+                        s.push_str(&disk_report("All outputs at once:", &[&mmo]));
+                    }
+                    it.print(&s);
+                    return Ok(vec![]);
+                }
+                return Ok(vec![
+                    disk_struct(&dmi.iter().collect::<Vec<_>>(), None),
+                    disk_struct(&dmo.iter().collect::<Vec<_>>(), None),
+                    disk_struct(&[&mmi], None),
+                    disk_struct(&[&mmo], None),
+                ]);
+            }
+            crate::arity::at_most("diskmargin", 2, a.len())?;
+            let sigma = skew_arg(&a, 1)?;
+            let (dm, mm) = disk::diskmargin(&l, sigma, &mut rand_of(it))?;
+            if nargout == 0 {
+                let mut s = disk_report("Disk margins:", &dm.iter().collect::<Vec<_>>());
+                if dm.len() > 1 {
+                    s.push_str(&disk_report("All loops at once:", &[&mm]));
+                }
+                it.print(&s);
+                return Ok(vec![]);
+            }
+            Ok(vec![disk_struct(&dm.iter().collect::<Vec<_>>(), None), disk_struct(&[&mm], None)])
+        },
+    );
+    it.register(
+        "wcdiskmargin",
+        "wcdm = wcdiskmargin(L) — worst-case disk margins of an uncertain loop L, loop at a time: the smallest disk margin\n  over the modeled uncertainty (LowerBound guaranteed, UpperBound reached by WorstPerturbation, whose gain and phase\n  margins are reported). wcdiskmargin(L, σ) skews the disks.",
+        |it, a, nargout| {
+            let l = unc_arg(&a, 0)?;
+            let sigma = skew_arg(&a, 1)?;
+            let res = disk::wcdiskmargin(&l, sigma, &mut rand_of(it))?;
+            let extra: Vec<Value> = res
+                .iter()
+                .map(|(_, m, x)| match &m.worst {
+                    Some((v, t)) => values_struct(&uncertain::as_lft(x).unwrap_or_else(|_| x.clone()), v, *t),
+                    None => record(vec![]),
+                })
+                .collect();
+            let ds: Vec<&disk::Disk> = res.iter().map(|r| &r.0).collect();
+            if nargout == 0 {
+                it.print(&disk_report("Worst-case disk margins:", &ds));
+                return Ok(vec![]);
+            }
+            Ok(vec![disk_struct(&ds, Some(extra))])
+        },
+    );
+    it.register(
+        "musyn",
+        "[K, CLperf, info] = musyn(P, nmeas, ncont) — μ-synthesis by D–K iteration for an uncertain plant P (inputs [d; u],\n  outputs [e; y]; the last nmeas outputs are measured, the last ncont inputs are controls). CLperf is the robust\n  performance: the closed loop's gain d → e stays below CLperf for all uncertainty up to 1/CLperf of its range\n  (≤ 1: robust performance achieved). info has MuPeak, Gamma and Order per iteration and the uncertain closed loop CL.\n  Options: \"MaxIter\", n (default 10), \"Display\", \"off\".",
+        |it, a, nargout| {
+            let p = sys_arg(&a, 0)?;
+            let ny = order(&a, 1, "the number of measurements")?;
+            let nu = order(&a, 2, "the number of controls")?;
+            let (mut max_iter, mut display) = (10usize, true);
+            let mut i = 3;
+            while i < a.len() {
+                let key = opt_str(&a, i).unwrap_or_default();
+                let v = arg(&a, i + 1).map_err(|_| Error::msg(format!("missing the value of \"{key}\"")))?;
+                match key.as_str() {
+                    "maxiter" => max_iter = order(&a, i + 1, "MaxIter")?,
+                    "display" => display = !matches!(v, Value::Str(s) if s.eq_ignore_ascii_case("off")),
+                    _ => return Err(Error::msg(format!("unknown option \"{key}\"")).hint("musyn options: \"MaxIter\", n and \"Display\", \"off\"")),
+                }
+                i += 2;
+            }
+            let r = musyn::musyn(&p, ny, nu, max_iter, &mut rand_of(it))?;
+            if display {
+                let f = |x: f64| lti::fmt_c((x * 10000.0).round() / 10000.0);
+                let mut t = String::from("  D-K iteration     γ (scaled H∞)   μ peak    K order\n");
+                for (k, h) in r.history.iter().enumerate() {
+                    t.push_str(&format!("  {:<17} {:<15} {:<9} {}\n", k + 1, f(h.gamma), f(h.mu_peak), h.order));
+                }
+                t.push_str(&format!("  Best achieved robust performance: {}{}\n", f(r.perf), if r.perf <= 1.0 { " (robust performance met)" } else { "" }));
+                it.print(&t);
+            }
+            let row = |v: Vec<f64>| Value::Num(Matrix::row_vec(v));
+            let info = record(vec![
+                ("MuPeak", row(r.history.iter().map(|h| h.mu_peak).collect())),
+                ("Gamma", row(r.history.iter().map(|h| h.gamma).collect())),
+                ("Order", row(r.history.iter().map(|h| h.order as f64).collect())),
+                ("Iterations", Value::scalar(r.history.len() as f64)),
+                ("CL", sys_val(r.cl)),
+            ]);
+            let _ = nargout;
+            Ok(vec![sys_val(r.k), Value::scalar(r.perf), info])
+        },
+    );
+    it.register(
+        "logspace",
+        "logspace(a, b) — 50 points from 10^a to 10^b, evenly spaced on a log scale (a row); logspace(a, b, n) gives n.\n  logspace(a, pi) ends at π (for discrete frequency grids up to the Nyquist frequency).",
+        |_, a, _| {
+            let lo = arg(&a, 0)?.as_scalar()?;
+            let mut hi = arg(&a, 1).map_err(|_| Error::msg("logspace needs a start and an end exponent"))?.as_scalar()?;
+            if hi == std::f64::consts::PI {
+                hi = hi.log10();
+            }
+            let n = match a.get(2) {
+                Some(v) => {
+                    let n = v.as_scalar()?;
+                    if n < 0.0 || n.fract() != 0.0 || n > 1e8 {
+                        return Err(Error::msg("the number of points must be a whole number"));
+                    }
+                    n as usize
+                }
+                None => 50,
+            };
+            let v = if n == 1 { vec![10f64.powf(hi)] } else { analysis::logspace(lo, hi, n) };
+            Ok(vec![Value::Num(Matrix::row_vec(v))])
+        },
+    );
+    it.register(
+        "frd",
+        "H = frd(resp, w) — frequency-response data: the complex response resp at frequencies w (rad/s); for a MIMO\n  model resp is a cell array with one p×m matrix per frequency. frd(resp, w, Ts) is discrete; frd(..., \"Hz\")\n  takes w in Hz. H = frd(sys, w) evaluates a system. frd models plot with bode/nyquist/sigma/nichols, give\n  margin/allmargin/diskmargin, combine with systems (* + feedback [ ]), and tfest(H, np) fits a model.",
+        |_, a, _| {
+            let mut a = a;
+            let mut hz = false;
+            if let Some(Value::Str(u)) = a.last() {
+                match u.to_lowercase().as_str() {
+                    "hz" => hz = true,
+                    "rad/s" | "rad/sec" => {}
+                    o => return Err(Error::msg(format!("unknown frequency unit \"{o}\"")).hint("use \"rad/s\" (default) or \"Hz\"")),
+                }
+                a.pop();
+            }
+            crate::arity::at_most("frd", 3, a.len())?;
+            let mut w = arg(&a, 1).map_err(|_| Error::msg("frd needs the frequencies w"))?.to_matrix()?.data;
+            if hz {
+                w.iter_mut().for_each(|x| *x *= 2.0 * std::f64::consts::PI);
+            }
+            if let Some(Value::Sys(g)) = a.first() {
+                if a.len() > 2 {
+                    return Err(Error::msg("frd(sys, w) takes its sample time from sys"));
+                }
+                return Ok(vec![sys_val(frd::from_sys(g, &w)?)]);
+            }
+            let ts = match a.get(2) {
+                Some(v) => v.as_scalar()?.max(0.0),
+                None => 0.0,
+            };
+            let (re, im) = match arg(&a, 0)? {
+                Value::Cell(c) => {
+                    let mut re = Vec::new();
+                    let mut im = Vec::new();
+                    for v in c.data.iter() {
+                        let (r, i) = crate::complex::parts(v)?;
+                        re.push(r);
+                        im.push(i);
+                    }
+                    (re, im)
+                }
+                v => {
+                    let (r, i) = crate::complex::parts(v)?;
+                    if r.rows != 1 && r.cols != 1 && !r.data.is_empty() {
+                        return Err(Error::msg("for a MIMO frd model give the responses as a cell array, one p×m matrix per frequency"));
+                    }
+                    (r.data.iter().map(|x| Matrix::scalar(*x)).collect(), i.data.iter().map(|x| Matrix::scalar(*x)).collect())
+                }
+            };
+            Ok(vec![sys_val(frd::new(w, re, im, ts)?)])
+        },
+    );
+    it.register(
+        "frdata",
+        "[resp, w, Ts] = frdata(H) — the response (a complex column for SISO, a cell of matrices otherwise),\n  the frequencies and the sample time of an frd model.",
+        |_, a, _| {
+            let g = sys_arg(&a, 0)?;
+            let f = frd::data(&g).ok_or_else(|| Error::msg("frdata needs an frd model").hint("make one with frd(sys, w)"))?;
+            Ok(vec![frd_response(&g), col(f.w.clone()), Value::scalar(g.ts)])
         },
     );
 }

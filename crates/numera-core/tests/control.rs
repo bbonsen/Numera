@@ -718,3 +718,100 @@ fn finite_horizon_lqr_and_noise() {
     close(&num(&it, "C"), &[2.0, 0.5, 0.5, 1.0], 0.05);
     close(&[scalar(&it, "sd")], &[0.1], 0.15);
 }
+
+#[test]
+fn frequency_response_data_models() {
+    let mut it = run(
+        "s = tf(\"s\"); G = 10/((s+1)*(s^2 + 0.8*s + 9)); w = logspace(-2, 2, 200);
+         H = frd(G, w); [r, ww] = frdata(H); n = numel(r);
+         [gm, pm, wg, wp] = margin(H); [gm0, pm0, wg0, wp0] = margin(G);
+         T = feedback(2*H, 1); [mt, pt] = bode(T, w(120)); [mg, pg] = bode(feedback(2*G, 1), w(120));
+         [Ge, fit] = tfest(H, 3, 0); pe = sort(abs(pole(Ge)));
+         Gd = c2d(G, 0.1); Hd = frd(Gd, logspace(-2, log10(pi/0.1), 100)); [Gde, fd] = tfest(Hd, 3, 2); pd = sort(abs(pole(Gde))); p0 = sort(abs(pole(Gd)));
+         M = frd([G 2*G; 0 G], w); sz = size(M); sv = sigma(M, w(50)); sv0 = sigma([G 2*G; 0 G], w(50));
+         [a1, b1] = bode(M(1, 2), w(80)); [a2, b2] = bode(2*G, w(80));
+         hz = frd([1 2 3], [1 2 3], \"Hz\"); fq = hz.Frequency';",
+    );
+    assert_eq!(scalar(&it, "n"), 200.0);
+    close(&[scalar(&it, "gm"), scalar(&it, "wg")], &[scalar(&it, "gm0"), scalar(&it, "wg0")], 0.02);
+    close(&[scalar(&it, "pm"), scalar(&it, "wp")], &[scalar(&it, "pm0"), scalar(&it, "wp0")], 0.06);
+    close(&[scalar(&it, "mt"), scalar(&it, "pt")], &[scalar(&it, "mg"), scalar(&it, "pg")], 1e-9);
+    close(&num(&it, "pe"), &[1.0, 3.0, 3.0], 1e-4);
+    assert!(scalar(&it, "fit") > 99.9);
+    close(&num(&it, "pd"), &num(&it, "p0"), 1e-4);
+    assert_eq!(num(&it, "sz"), vec![2.0, 2.0]);
+    close(&num(&it, "sv"), &num(&it, "sv0"), 1e-9);
+    close(&[scalar(&it, "a1"), scalar(&it, "b1")], &[scalar(&it, "a2"), scalar(&it, "b2")], 1e-9);
+    close(&num(&it, "fq"), &[std::f64::consts::TAU, 2.0 * std::f64::consts::TAU, 3.0 * std::f64::consts::TAU], 1e-12);
+    let shown = shown(&mut it, "H");
+    assert!(shown.contains("frequency-response data: 200 frequencies"), "{shown}");
+    let err = it.eval("p = pole(H)").unwrap_err().to_string();
+    assert!(err.contains("frequency-response data"), "{err}");
+    let err = it.eval("x = frd(G, [0.1 1]) * frd(G, [0.2 2])").unwrap_err().to_string();
+    assert!(err.contains("different frequencies"), "{err}");
+}
+
+#[test]
+fn disk_margins() {
+    // L = 25/(s^3 + 10 s^2 + 10 s + 10): balanced disk margin 0.4581, gains [0.6273, 1.5942], phase ±25.8°
+    let it = run(
+        "s = tf(\"s\"); L = 25/(s^3 + 10*s^2 + 10*s + 10);
+         DM = diskmargin(L); a = DM.DiskMargin; g = DM.GainMargin; p = DM.PhaseMargin(2);
+         Df = diskmargin(frd(L, logspace(-2, 2, 400))); af = Df.DiskMargin;
+         P = ss([0 10; -10 0], eye(2), [1 10; -10 1], 0);
+         [DMI, DMO, MMI, MMO] = diskmargin(P, eye(2)); li = DMI(1).DiskMargin; mi = MMI.DiskMargin; mu = MMI.UpperBound;
+         k = ureal(\"k\", 25, \"Percentage\", 20);
+         W = wcdiskmargin(k/(s^3 + 10*s^2 + 10*s + 10)); wl = W.LowerBound; wu = W.UpperBound; wk = W.WorstPerturbation.k;
+         D30 = diskmargin(30/(s^3 + 10*s^2 + 10*s + 10)); a30 = D30.DiskMargin;",
+    );
+    close(&[scalar(&it, "a")], &[0.4581], 1e-3);
+    close(&num(&it, "g"), &[0.6273, 1.5942], 1e-3);
+    close(&[scalar(&it, "p")], &[25.80], 1e-3);
+    close(&[scalar(&it, "af")], &[0.4581], 2e-3);
+    // the spinning body: each loop alone tolerates anything, both together only about 10%
+    close(&[scalar(&it, "li")], &[2.0], 1e-6);
+    close(&[scalar(&it, "mi"), scalar(&it, "mu")], &[0.0998, 0.0998], 0.02);
+    close(&[scalar(&it, "wl"), scalar(&it, "wu")], &[scalar(&it, "a30"), scalar(&it, "a30")], 0.01);
+    close(&[scalar(&it, "wk")], &[30.0], 1e-6);
+}
+
+#[test]
+fn repeated_uncertainty_and_mu_synthesis() {
+    let mut it = run(
+        "s = tf(\"s\"); P = 1/(s+1); F = 10/(s+10); D = ultidyn(\"D\", [1 1]);
+         Trep = feedback(4*P*(1 + 0.4*D)*(1 - 0.4*D)*F, 1); mr = robstab(Trep); rl = mr.LowerBound; ru = mr.UpperBound;
+         Wd = (s + 0.2)/(0.5*s + 2); G = 1/(s + 1)*(1 + Wd*D); Wp = (0.5*s + 1)/(s + 0.01);
+         Pg = [Wp, -Wp*G; 0, 0.1; 1, -G];
+         [K, perf, info] = musyn(Pg, 1, 1, \"MaxIter\", 3, \"Display\", \"off\"); mp = info.MuPeak;
+         ms = robstab(feedback(G*K, 1)); sl = ms.LowerBound;",
+    );
+    // (1 + 0.4tD)(1 - 0.4tD) with D(0) = ±1: 4(1 - 0.16 t²) = -1 at t = 2.7951 (as independent blocks: 1.80)
+    close(&[scalar(&it, "rl"), scalar(&it, "ru")], &[2.7951, 2.7951], 2e-3);
+    let pg = shown(&mut it, "Pg");
+    assert!(pg.contains("D: 1×1 LTI dynamics, gain ≤ 1, 1 occurrence"), "{pg}");
+    let mp = num(&it, "mp");
+    assert!(mp.windows(2).all(|w| w[1] <= w[0] * 1.001), "{mp:?}");
+    let perf = scalar(&it, "perf");
+    assert!(perf < 1.0 && perf > 0.9, "{perf}");
+    assert!(scalar(&it, "sl") > 1.0);
+}
+
+#[test]
+fn discretizing_internal_delays_and_reducing_unstable_systems() {
+    let it = run(
+        "s = tf(\"s\"); T = feedback(2*exp(-0.3*s)/(s + 1), 1); t = 0:0.05:6;
+         e = max(abs(step(T, t) - step(c2d(T, 0.05), t))); dc = dcgain(c2d(T, 0.05));
+         G = (s + 3)/((s - 1)*(s + 2)) * 400/(s^2 + 4*s + 400) * 10/(s + 10);
+         h = hsvd(G); Gr = balred(G, 3); pr = sort(real(pole(Gr))); dg = dcgain(G); dr = dcgain(Gr);
+         Gdr = balred(c2d(G, 0.01), 3); pd = max(abs(pole(Gdr)));",
+    );
+    assert!(scalar(&it, "e") < 0.03);
+    close(&[scalar(&it, "dc")], &[2.0 / 3.0], 1e-9);
+    let h = num(&it, "h");
+    assert!(h[0].is_infinite() && h[1..].iter().all(|v| v.is_finite()), "{h:?}");
+    let pr = num(&it, "pr");
+    assert_eq!(pr.len(), 3);
+    close(&[pr[2]], &[1.0], 1e-6);
+    close(&[scalar(&it, "dr")], &[scalar(&it, "dg")], 1e-6);
+    close(&[scalar(&it, "pd")], &[0.01f64.exp()], 1e-6);
+}
