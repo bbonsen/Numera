@@ -209,3 +209,26 @@ fn models_round_trip_through_json() {
     let back = parse_model(&serde_json::to_string(&m).unwrap()).unwrap();
     assert_eq!(m, back);
 }
+
+#[test]
+fn wire_routes_labels_and_notes_are_editor_data() {
+    // a third element on a wire (its route and label) and free text notes, at the top level
+    // and inside a subsystem, do not change the model
+    let plain = sim(r#"{"name":"m","dt":0.01,"t_end":1,"solver":"rk4","blocks":[
+        {"id":"c","type":"constant","value":2},
+        {"id":"s","type":"subsystem","blocks":[{"id":"in1","type":"inport"},{"id":"g","type":"gain","k":3},{"id":"out1","type":"outport"}],
+         "connections":[["in1","g"],["g","out1"]]},
+        {"id":"y","type":"outport"}],
+      "connections":[["c","s"],["s","y"]]}"#);
+    let drawn = sim(r#"{"name":"m","dt":0.01,"t_end":1,"solver":"rk4",
+      "notes":[{"text":"Plant","pos":[100,40]}],
+      "blocks":[
+        {"id":"c","type":"constant","value":2},
+        {"id":"s","type":"subsystem","notes":[{"text":"inside","pos":[0,0]}],
+         "blocks":[{"id":"in1","type":"inport"},{"id":"g","type":"gain","k":3},{"id":"out1","type":"outport"}],
+         "connections":[["in1","g",{"label":"u"}],["g","out1"]]},
+        {"id":"y","type":"outport"}],
+      "connections":[["c","s",{"points":[[150,30],[150,90]],"label":"setpoint"}],["s","y"]]}"#);
+    assert_eq!(plain.signals, drawn.signals);
+    assert_eq!(*drawn.signals["y"].last().unwrap(), 6.0);
+}

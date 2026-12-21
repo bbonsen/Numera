@@ -102,6 +102,18 @@ body.model-window { display: block; }
 .me-wire.selected { stroke: var(--accent); stroke-opacity: 1; stroke-width: 2.4; }
 .me-wire.temp { stroke: var(--accent); stroke-dasharray: 5 4; stroke-opacity: 1; }
 .me-wire-hit { fill: none; stroke: transparent; stroke-width: 12; cursor: pointer; }
+.me-wire.selected + .me-wire-hit { cursor: move; }
+/* a wire's label, and free text labels (notes) */
+.me-wlabel { cursor: pointer; }
+.me-wlabel rect { fill: var(--panel); stroke: var(--border); stroke-width: 1; }
+.me-wlabel text { font: 11px var(--sans); fill: var(--text); pointer-events: none; }
+.me-wlabel.selected rect { stroke: var(--accent); }
+.me-note { cursor: move; }
+.me-note text { font-family: var(--sans); fill: var(--text); pointer-events: none; white-space: pre; }
+.me-note.title text { font-weight: 600; }
+.me-note-box { fill: transparent; stroke: transparent; stroke-width: 1; }
+.me-note:hover .me-note-box { stroke: var(--border); stroke-dasharray: 3 3; }
+.me-note.selected .me-note-box { stroke: var(--accent); stroke-dasharray: none; }
 /* a bus: one thick wire for several named signals */
 .me-wire.bus { stroke-width: 4; stroke-opacity: .5; stroke-linejoin: round; }
 .me-wire.bus.selected { stroke-opacity: .9; stroke-width: 4.5; }

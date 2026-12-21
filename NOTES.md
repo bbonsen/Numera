@@ -383,6 +383,12 @@ A model file looks like this (`pos` is only used by the editor):
 | `dt` | Fixed step (and firmware sample time); for adaptive solvers the output interval. Also the default sample time `ts` of discrete blocks |
 | `rtol`, `atol`, `max_step` | Error control of the adaptive solvers (defaults 1e-6, 1e-8, `t_end/10`). The stiff solvers also shorten their steps automatically when values between steps (output points, event times) would be less accurate than the tolerance |
 
+Drag a segment of a wire to route it your way (**Automatic route** in its properties undoes
+that), click a wire to give it a label, and double-click the background (or use **Text label** in
+the palette) for free text such as titles and notes. They are kept as editor data, which the
+simulator and the code generator ignore: a wire's optional third element
+`{"points": [[x, y], …], "label": "…"}` and a diagram's `"notes": [{"text": "…", "pos": [x, y]}]`.
+
 Subsystems are blocks of `"type": "subsystem"` with their own `blocks` and `connections`; their
 `inport`/`outport` blocks are the subsystem's ports, in order. Connect to `"ctrl:2"` (input 2)
 and from `"ctrl:2"` (output 2); the same holds for demux outputs.

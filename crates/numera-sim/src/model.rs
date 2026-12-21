@@ -277,8 +277,22 @@ pub struct Model {
     pub linearization: Vec<LinPoint>,
     pub blocks: Vec<Block>,
     /// `["source", "target:port"]`; ports are 1-based and default to 1. A subsystem with
-    /// several outputs is a source as `"sub:2"`.
+    /// several outputs is a source as `"sub:2"`. A third element is editor data (the wire's
+    /// route and label, `{"points": [[x, y], …], "label": "…"}`) and is ignored here.
+    #[serde(deserialize_with = "wires")]
     pub connections: Vec<(String, String)>,
+}
+
+/// Reads connections written as `[source, target]` or `[source, target, {editor data}]`.
+fn wires<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(String, String)>, D::Error> {
+    use serde::de::Error;
+    let raw = Vec::<Vec<serde_json::Value>>::deserialize(d)?;
+    raw.into_iter()
+        .map(|w| match w.as_slice() {
+            [serde_json::Value::String(s), serde_json::Value::String(t)] | [serde_json::Value::String(s), serde_json::Value::String(t), serde_json::Value::Object(_)] => Ok((s.clone(), t.clone())),
+            _ => Err(D::Error::custom(format!("a connection is [\"source\", \"target\"] (with an optional third element of editor data), not {}", serde_json::Value::Array(w)))),
+        })
+        .collect()
 }
 
 /// A linearization point on a signal: `signal` is a block output, `"id"` or `"id:port"`
@@ -970,7 +984,7 @@ pub enum BlockKind {
     /// go to `initial_outputs` (one value per outport; also the value before it first runs).
     Subsystem {
         blocks: Vec<Block>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wires")]
         connections: Vec<(String, String)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         control: Option<Control>,

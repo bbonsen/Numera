@@ -230,7 +230,7 @@ const TEXT_KEYS: &[&str] = &[
     "distribution", "control", "trigger", "conditions", "names", "select",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
-const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation"];
+const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes"];
 
 /// Turn a model as written (JSON) into a [`Model`]:
 ///

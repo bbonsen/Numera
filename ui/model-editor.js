@@ -693,7 +693,7 @@
   }
   function renameBlock(d, oldId, newId) {
     const ren = (s) => (parseEnd(s).id === oldId ? newId + s.slice(oldId.length) : s);
-    d.connections = d.connections.map(([s, t]) => [ren(s), ren(t)]);
+    d.connections = d.connections.map(([s, t, ...m]) => [ren(s), ren(t), ...m]);
     // linearization points name flattened signals: `sub__inner:port`
     const pre = linPrefix();
     for (const p of st.model.linearization || []) {
@@ -966,6 +966,21 @@
         });
       }
     }
+    {
+      const box = el("details", {}, pal);
+      box.open = !folded.includes("Annotation");
+      el("summary", {}, box, "Annotation");
+      const b = el("button", { class: "item", draggable: "true", title: "Text label: a title or a note anywhere in the diagram\nDrag it onto the canvas, click to add it, or double-click the background" }, box);
+      b.innerHTML = `<svg class="me-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6V4.5h14V6M12 4.5v15M9 19.5h6"/></svg><span>Text label</span>`;
+      b.addEventListener("dragstart", (e) => { e.dataTransfer.setData("application/x-numera-block", "@note"); e.dataTransfer.effectAllowed = "copy"; });
+      b.addEventListener("click", () => {
+        if (st.chart) return;
+        const r = svg().getBoundingClientRect();
+        const [x, y] = toDiagram(r.left + r.width / 2, r.top + r.height / 2);
+        addNote(x - 20, y - 10);
+      });
+      groups.push({ group: "Annotation", box, items: [{ b, text: "text label note annotation title comment" }] });
+    }
     el("div", { class: "pal-libs" }, pal);
     const none = el("div", { class: "hint hidden" }, pal, "No block matches.");
     const filter = () => {
@@ -1027,6 +1042,7 @@
       const [x, y] = toDiagram(e.clientX, e.clientY);
       if (type === "@state") { if (st.chart) addState(x - SW / 2, y - SH / 2); return; }
       if (st.chart) return;
+      if (type === "@note") return addNote(x, y);
       addBlock(type, x - W / 2, y - 23);
     });
     canvas.addEventListener("pointerdown", onPointerDown);
@@ -1142,21 +1158,43 @@
     const by = new Map(d.blocks.map((b) => [b.id, b]));
     const usedIn = new Set(), usedOut = new Set();
     const badges = new Map();
-    d.connections.forEach(([s, t], i) => {
+    st.wirePts = [];
+    const labels = [];
+    d.connections.forEach((c, i) => {
+      const [s, t] = c;
       const a = parseEnd(s), b = parseEnd(t);
       const sb = by.get(a.id), tb = by.get(b.id);
       if (!sb || !tb) return;
       usedOut.add(`${a.id}:${a.port}`);
       usedIn.add(`${b.id}:${b.port}`);
-      const obs = d.blocks.filter((x) => x !== sb && x !== tb).map(blockRect);
-      const p = wireBetween(sb, a.port - 1, tb, b.port - 1, obs, [blockRect(sb), blockRect(tb)]);
+      const meta = wireData(c);
+      let p;
+      if (meta?.points?.length) {
+        p = rounded(routedPts(sb, a.port - 1, tb, b.port - 1, meta.points));
+      } else {
+        const obs = d.blocks.filter((x) => x !== sb && x !== tb).map(blockRect);
+        p = wireBetween(sb, a.port - 1, tb, b.port - 1, obs, [blockRect(sb), blockRect(tb)]);
+      }
+      st.wirePts[i] = lastRoute;
       const sel = st.sel && st.sel.kind === "wire" && st.sel.index === i;
       const bus = st.buses?.has(wireSig(sb, a.port));
       svgEl("path", { d: p, class: "me-wire" + (sel ? " selected" : "") + (bus ? " bus" : ""), "marker-end": bus ? "url(#meArrowBus)" : "url(#meArrow)" }, gw);
       svgEl("path", { d: p, class: "me-wire-hit", "data-wire": i }, gw);
+      if (meta?.label) labels.push({ i, text: meta.label, at: labelAt(lastRoute), sel });
       const lp = linPoint(linSignal(s));
       if (lp && !badges.has(normSig(s))) badges.set(normSig(s), { at: outPort(sb, a.port - 1), lp, i });
     });
+    // wire labels: at the middle of the wire's longest segment, on a background so they read
+    for (const { i, text, at, sel } of labels) {
+      const g = svgEl("g", { class: "me-wlabel" + (sel ? " selected" : ""), "data-wire": i }, gw);
+      const lines = String(text).split("\n");
+      const w = 8 + 6.4 * Math.max(...lines.map((l) => l.length)), h = 4 + 13 * lines.length;
+      // below a horizontal segment (linearization badges sit above the wire), right of a vertical one
+      const x = at.horiz ? at.x - w / 2 : at.x + 6, y = at.horiz ? at.y + 4 : at.y - h / 2;
+      svgEl("rect", { x, y, width: w, height: h, rx: 3 }, g);
+      lines.forEach((l, k) => { svgEl("text", { x: x + w / 2, y: y + 13 + 13 * k, "text-anchor": "middle" }, g).textContent = l; });
+    }
+    renderNotes(d, gb);
     for (const { at, lp, i } of badges.values()) {
       const label = LIN_BADGE[lp.type] || lp.type;
       const bw = 8 + 6.2 * label.length;
@@ -1271,6 +1309,32 @@
     }
   }
 
+  // ------------------------------------------------------------ text labels (notes)
+  // `notes: [{ text, pos: [x, y], size? }]` on a diagram: free text anywhere, for titles and
+  // explanations; the simulator ignores them.
+  const NOTE_SIZES = [["", "Normal"], ["small", "Small"], ["large", "Large"], ["title", "Title"]];
+  const NOTE_PX = { small: 11, "": 13, large: 17, title: 24 };
+  function renderNotes(d, layer) {
+    (d.notes || []).forEach((n, i) => {
+      const sel = st.sel?.kind === "note" && st.sel.index === i;
+      const px = NOTE_PX[n.size || ""] ?? 13;
+      const lines = String(n.text || "").split("\n");
+      const w = Math.max(30, 0.58 * px * Math.max(...lines.map((l) => l.length))) + 8, h = lines.length * px * 1.3 + 6;
+      const g = svgEl("g", { class: `me-note ${n.size || ""}` + (sel ? " selected" : ""), "data-note": i, transform: `translate(${n.pos[0]} ${n.pos[1]})` }, layer);
+      svgEl("rect", { class: "me-note-box", x: -4, y: -2, width: w, height: h, rx: 3 }, g);
+      lines.forEach((l, k) => { const t = svgEl("text", { x: 0, y: px * (1 + 1.3 * k) }, g); t.style.fontSize = `${px}px`; t.textContent = l || " "; });
+    });
+  }
+  function addNote(x, y) {
+    const d = diagram();
+    mutate(() => {
+      d.notes = d.notes || [];
+      d.notes.push({ text: "Text", pos: [Math.round(x / 5) * 5, Math.round(y / 5) * 5] });
+      st.sel = { kind: "note", index: d.notes.length - 1 };
+    });
+    setTimeout(() => { const t = st.root.querySelector(".me-props textarea"); if (t) { t.focus(); t.select(); } });
+  }
+
   const DIRS = { left: [-1, 0], right: [1, 0], top: [0, -1], bottom: [0, 1] };
   /** The wire from output `sp` of block `sb` to input `tp` of `tb`, whichever sides they face. */
   function wireBetween(sb, sp, tb, tp, obs, ends) {
@@ -1345,7 +1409,9 @@
   }
 
   /** SVG path through `pts` with rounded corners. */
+  let lastRoute = null; // the corners of the route `rounded` drew last
   function rounded(pts, r = 6) {
+    lastRoute = pts;
     let d = `M${pts[0][0]},${pts[0][1]}`;
     for (let i = 1; i < pts.length - 1; i++) {
       const [ax, ay] = pts[i - 1], [bx, by] = pts[i], [cx, cy] = pts[i + 1];
@@ -1362,6 +1428,104 @@
   /** Rectangle a wire keeps out of (the block and its name below it). */
   const blockRect = (b) => [b.pos[0] - 8, b.pos[1] - 8, b.pos[0] + blockW(b) + 8, b.pos[1] + blockH(b) + 20];
 
+  // ------------------------------------------------------------ wire routes and labels
+  // A connection may carry editor data as a third element: { points: [[x, y], …], label }.
+  // `points` are the corners of a route the user dragged (without the two ends); when a block
+  // moves, the first and last corners slide with its port so the wire stays orthogonal.
+  const wireData = (c) => (c[2] && typeof c[2] === "object" ? c[2] : null);
+  function setWireData(c, key, v) {
+    const m = { ...(wireData(c) || {}) };
+    if (v === undefined || v === "" || (Array.isArray(v) && !v.length)) delete m[key];
+    else m[key] = v;
+    if (Object.keys(m).length) c[2] = m;
+    else c.length = 2;
+  }
+  /** Editor data moved by (dx, dy): its route moves with the blocks. */
+  function shiftWire(m, dx, dy) {
+    if (!m || typeof m !== "object") return m;
+    const o = JSON.parse(JSON.stringify(m));
+    if (Array.isArray(o.points)) o.points = o.points.map(([x, y]) => [x + dx, y + dy]);
+    return o;
+  }
+  const across = (side) => side === "left" || side === "right";
+  /** The ends of a wire: its output port, and the arrow tip just outside its input port. */
+  function wireEnds(sb, sp, tb, tp) {
+    const [ox, oy, oside] = portAt(sb, "out", sp), [ix, iy, iside] = portAt(tb, "in", tp);
+    const [dx, dy] = DIRS[iside];
+    return { from: [sb.pos[0] + ox, sb.pos[1] + oy], oside, tip: [tb.pos[0] + ix + 6 * dx, tb.pos[1] + iy + 6 * dy], iside };
+  }
+  /** The corners of a dragged route, with its ends where the ports are now. */
+  function routedPts(sb, sp, tb, tp, points) {
+    const { from, oside, tip, iside } = wireEnds(sb, sp, tb, tp);
+    const P = points.map((p) => [...p]);
+    if (across(oside)) P[0][1] = from[1]; else P[0][0] = from[0];
+    const L = P.length - 1;
+    if (across(iside)) P[L][1] = tip[1]; else P[L][0] = tip[0];
+    return [from, ...P, tip];
+  }
+  /** Leave out corners that do not turn (and repeated points); the two ends stay. */
+  function simplify(P) {
+    const out = [P[0]];
+    for (let i = 1; i < P.length; i++) {
+      const p = P[i], q = out[out.length - 1];
+      if (Math.abs(p[0] - q[0]) < 0.5 && Math.abs(p[1] - q[1]) < 0.5 && i < P.length - 1) continue;
+      if (out.length >= 2 && i < P.length - 1) {
+        const r = out[out.length - 2];
+        if ((Math.abs(r[0] - q[0]) < 0.5 && Math.abs(q[0] - p[0]) < 0.5) || (Math.abs(r[1] - q[1]) < 0.5 && Math.abs(q[1] - p[1]) < 0.5)) out.pop();
+      }
+      out.push(p);
+    }
+    return out;
+  }
+  /** The nearest segment of polyline `P` to (x, y). */
+  function nearestSeg(P, x, y) {
+    let best = 0, bd = Infinity;
+    for (let i = 0; i < P.length - 1; i++) {
+      const [ax, ay] = P[i], [bx, by] = P[i + 1];
+      const l2 = (bx - ax) ** 2 + (by - ay) ** 2 || 1;
+      const t = Math.max(0, Math.min(1, ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / l2));
+      const dd = Math.hypot(x - ax - t * (bx - ax), y - ay - t * (by - ay));
+      if (dd < bd) { bd = dd; best = i; }
+    }
+    return best;
+  }
+  /**
+   * Route `P` with segment `i` moved sideways to pass through (x, y). A segment at a port
+   * keeps a short stub there, so the wire still leaves and enters its ports straight.
+   */
+  function dragSegment(P0, i, x, y) {
+    const P = P0.map((p) => [...p]);
+    const horiz = Math.abs(P[i][1] - P[i + 1][1]) < 0.5;
+    const k = horiz ? 1 : 0, v = Math.round((horiz ? y : x) / 5) * 5;
+    const stub = (a, b) => {
+      const s = [...a], len = b[1 - k] - a[1 - k];
+      s[1 - k] = a[1 - k] + Math.sign(len || 1) * Math.min(14, Math.abs(len) / 2);
+      return s;
+    };
+    if (i + 1 === P.length - 1) {
+      const t = stub(P[P.length - 1], P[i]);
+      P.splice(P.length - 1, 0, [...t], t);
+    }
+    if (i === 0) {
+      const s = stub(P[0], P[1]);
+      P.splice(1, 0, s, [...s]);
+      i = 2;
+    }
+    P[i][k] = v;
+    P[i + 1][k] = v;
+    return simplify(P);
+  }
+  /** Where a wire's label goes: the middle of its longest segment. */
+  function labelAt(P) {
+    let best = 0, bl = -1;
+    for (let i = 0; i < P.length - 1; i++) {
+      const l = Math.abs(P[i + 1][0] - P[i][0]) + Math.abs(P[i + 1][1] - P[i][1]);
+      if (l > bl) { bl = l; best = i; }
+    }
+    const [a, b] = [P[best], P[best + 1]];
+    return { x: (a[0] + b[0]) / 2, y: (a[1] + b[1]) / 2, horiz: Math.abs(a[1] - b[1]) < 0.5 };
+  }
+
   /**
    * Orthogonal wire from an output port to an input port. Forward wires run right, down or
    * up in a vertical channel chosen to cross as few blocks (`obs`) as possible, then right;
@@ -1376,7 +1540,7 @@
       return c;
     };
     if (x2 - x1 >= 24) {
-      if (Math.abs(y2 - y1) < 1 && !cost([[x1, y1], [tip, y1]])) return `M${x1},${y1} L${tip},${y1}`;
+      if (Math.abs(y2 - y1) < 1 && !cost([[x1, y1], [tip, y1]])) return rounded([[x1, y1], [tip, y1]]);
       let best = null;
       const mid = (x1 + x2) / 2, step = (x2 - x1 - 24) / 16;
       for (let j = 0; j <= 16; j++) {
@@ -1903,8 +2067,25 @@
         options: LIN_TYPES,
         hint: "Marks the signal for Linearize: inputs and outputs of the linear model; a loop point gives the loop transfer for margin.",
       });
-      el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => deleteSelection() }, null, "Delete connection"));
+      field(box, "Label", wireData(c)?.label || "", (v) => mutate(() => setWireData(c, "label", v.trim() ? v : undefined)), {
+        placeholder: "e.g. speed [rad/s]",
+        hint: "Shown on the wire. Drag a segment of the wire to route it your way.",
+      });
+      const row = el("div", { class: "row" }, box);
+      if (wireData(c)?.points) el("button", { onclick: () => mutate(() => setWireData(c, "points", undefined)), title: "Forget the dragged route and route the wire automatically again" }, row, "Automatic route");
+      row.appendChild(el("button", { onclick: () => deleteSelection() }, null, "Delete connection"));
       return;
+    }
+    if (st.sel && st.sel.kind === "note") {
+      const n = d.notes?.[st.sel.index];
+      if (n) {
+        el("h3", {}, box, "Text label");
+        field(box, "Text", n.text || "", (v) => mutate(() => (n.text = v)), { textarea: 3 });
+        field(box, "Size", n.size || "", (v) => mutate(() => setOrDelete(n, "size", v || undefined)), { options: NOTE_SIZES });
+        el("div", { class: "hint" }, box, "Drag the label to move it. Double-click the background to add another one.");
+        el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, null, "Delete label"));
+        return;
+      }
     }
     // model settings
     const m = st.model;
@@ -1944,7 +2125,7 @@
       (e) => { info.className = "err"; info.textContent = String(e); },
     );
     const help = el("div", { class: "help" }, box);
-    help.innerHTML = `<b>How to</b><br>Drag blocks from the palette (or click them). Drag from an output port (right) to an input port (left) to connect. Click a block to edit it, and drag a corner to resize it; double-click a subsystem to open it.<br>
+    help.innerHTML = `<b>How to</b><br>Drag blocks from the palette (or click them). Drag from an output port (right) to an input port (left) to connect. Click a block to edit it, and drag a corner to resize it; double-click a subsystem to open it.<br>Drag a segment of a wire to route it; click a wire to give it a label. Double-click the background to add a text label.<br>
       Scroll or pinch to zoom, drag the background to pan.<br>Shift or Ctrl/⌘ click, or Shift drag on the background, selects several blocks; <kbd>Ctrl/⌘ A</kbd> selects all.<br><kbd>Ctrl/⌘ C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> copy, cut and paste blocks with the wires between them, <kbd>Ctrl/⌘ D</kbd> duplicates, <kbd>R</kbd> turns, <kbd>Del</kbd> deletes, <kbd>Ctrl/⌘ Z</kbd> undoes.`;
   }
 
@@ -2137,9 +2318,10 @@
     const taken = () => ({ blocks: [...blocks, ...ins, ...outs] });
     const sub = { id: uniqueId(d, "subsystem"), pos: [x0, y0], type: "subsystem" };
     const inBy = new Map(), outBy = new Map();
-    for (const [s, t] of d.connections) {
+    for (const c of d.connections) {
+      const [s, t] = c;
       const si = ids.has(parseEnd(s).id), ti = ids.has(parseEnd(t).id);
-      if (si && ti) conns.push([s, t]);
+      if (si && ti) conns.push(c.map((x, i) => (i === 2 ? shiftWire(x, -x0 + 180, -y0 + 40) : x)));
       else if (!si && ti) {
         if (!inBy.has(s)) {
           const id = uniqueId(taken(), "in");
@@ -2157,7 +2339,7 @@
         }
         const k = outBy.get(s);
         keep.push([k === 1 ? sub.id : `${sub.id}:${k}`, t]);
-      } else keep.push([s, t]);
+      } else keep.push(c);
     }
     sub.blocks = [...ins, ...blocks, ...outs];
     sub.connections = conns;
@@ -2364,6 +2546,9 @@
         ids.forEach(dropLinPoints);
         d.blocks = d.blocks.filter((b) => !ids.has(b.id));
         d.connections = d.connections.filter(([s, t]) => !ids.has(parseEnd(s).id) && !ids.has(parseEnd(t).id));
+      } else if (st.sel.kind === "note") {
+        d.notes.splice(st.sel.index, 1);
+        if (!d.notes.length) delete d.notes;
       } else {
         d.connections.splice(st.sel.index, 1);
       }
@@ -2402,7 +2587,7 @@
       return b;
     });
     const ren = (s) => { const e = parseEnd(s); return rename.get(e.id) + s.slice(e.id.length); };
-    const connections = (clip.connections || []).filter(([s, t]) => rename.has(parseEnd(s).id) && rename.has(parseEnd(t).id)).map(([s, t]) => [ren(s), ren(t)]);
+    const connections = (clip.connections || []).filter(([s, t]) => rename.has(parseEnd(s).id) && rename.has(parseEnd(t).id)).map(([s, t, m]) => (m ? [ren(s), ren(t), shiftWire(m, offset, offset)] : [ren(s), ren(t)]));
     mutate(() => {
       d.blocks.push(...blocks);
       d.connections.push(...connections);
@@ -2898,11 +3083,35 @@
       e.preventDefault();
       return;
     }
-    if (e.button === 0 && wire) {
-      st.sel = { kind: "wire", index: +wire.dataset.wire };
-      renderDiagram();
-      renderProps();
+    const note = e.target.closest("[data-note]");
+    if (e.button === 0 && note) {
+      const i = +note.dataset.note, n = diagram().notes[i];
+      if (!(st.sel?.kind === "note" && st.sel.index === i)) { st.sel = { kind: "note", index: i }; renderDiagram(); renderProps(); }
+      st.drag = { kind: "notemove", note: n, x0: n.pos[0], y0: n.pos[1], dx: x - n.pos[0], dy: y - n.pos[1], moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
+      e.preventDefault();
       return;
+    }
+    if (e.button === 0 && wire) {
+      const i = +wire.dataset.wire;
+      const P = st.wirePts?.[i];
+      if (!(st.sel?.kind === "wire" && st.sel.index === i)) { st.sel = { kind: "wire", index: i }; renderDiagram(); renderProps(); }
+      // a drag on the wire (not on its label) moves the segment under the pointer
+      if (P && P.length >= 2 && wire.classList.contains("me-wire-hit")) {
+        st.drag = { kind: "segment", index: i, P, seg: nearestSeg(P, x, y), x0: x, y0: y, moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
+        e.preventDefault();
+      }
+      return;
+    }
+    if (e.button === 0 && !e.shiftKey) {
+      // double-click on the background: a new text label there
+      const now = performance.now();
+      if (st.lastBg && now - st.lastBg.t < 450 && Math.hypot(e.clientX - st.lastBg.x, e.clientY - st.lastBg.y) < 6) {
+        st.lastBg = null;
+        addNote(x, y);
+        e.preventDefault();
+        return;
+      }
+      st.lastBg = { t: now, x: e.clientX, y: e.clientY };
     }
     if (e.button === 0 && e.shiftKey) {
       // a box drawn with Shift held selects the blocks it touches
@@ -2934,6 +3143,22 @@
         dr.moved = true;
         renderDiagram();
       }
+    } else if (dr.kind === "notemove") {
+      const [x, y] = toDiagram(e.clientX, e.clientY);
+      const nx = Math.round((x - dr.dx) / 5) * 5, ny = Math.round((y - dr.dy) / 5) * 5;
+      if (nx !== dr.note.pos[0] || ny !== dr.note.pos[1]) {
+        dr.note.pos = [nx, ny];
+        dr.moved = true;
+        renderDiagram();
+      }
+    } else if (dr.kind === "segment") {
+      const [x, y] = toDiagram(e.clientX, e.clientY);
+      if (!dr.moved && Math.hypot(x - dr.x0, y - dr.y0) < 3) return;
+      const c = diagram().connections[dr.index];
+      const P = dragSegment(dr.P, dr.seg, x, y);
+      setWireData(c, "points", P.length > 2 ? P.slice(1, -1) : undefined);
+      dr.moved = true;
+      renderDiagram();
     } else if (dr.kind === "box") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
       const t = st.root.querySelector(".me-temp");
@@ -3004,11 +3229,11 @@
       st.redo = [];
       setDirty(true);
       render();
-    } else if ((dr.kind === "move" || dr.kind === "size") && dr.moved) {
+    } else if ((dr.kind === "move" || dr.kind === "size" || dr.kind === "notemove" || dr.kind === "segment") && dr.moved) {
       st.undo.push(dr.before);
       st.redo = [];
       setDirty(true);
-      if (dr.kind === "size") renderProps();
+      if (dr.kind === "size" || dr.kind === "segment") renderProps();
     } else if (dr.kind === "newtrans") {
       st.root.querySelector(".me-temp").innerHTML = "";
       const over = document.elementFromPoint(e.clientX, e.clientY);
