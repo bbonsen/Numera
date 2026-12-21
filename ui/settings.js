@@ -19,6 +19,7 @@
     showConsole: true, // the console (likewise)
     showSidebar: true, // Variables, Files and Settings (Ctrl/⌘ B)
     showChat: false, // the AI assistant (Ctrl/⌘ Shift L)
+    aiRun: "ask", // ask | auto: may the assistant run code and simulations without asking
   };
   const listeners = {};
   let values = { ...DEFAULTS };

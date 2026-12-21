@@ -187,6 +187,8 @@ const ModelView = (() => {
     popOut,
     update,
     isSplit: () => split,
+    /** The diagram's name while it is in a window of its own, else null. */
+    awayName: () => (away ? away.name || "the block diagram" : null),
     open: (path) => start(() => ed.open(path), "open", path),
     create: () => start(() => ed.create(), "create"),
     // `from` is the window where the key was pressed

@@ -824,9 +824,10 @@ wire ports together, set parameters, then <b>Simulate</b> or <b>Generate C</b>. 
 simulation stay open. <b>Separate window</b> moves the diagram to a window of its own, and closing that window brings it back.
 Settings can make diagrams always open in a separate window.</p>
 <p><b>Changes by the assistant.</b> Tick <b>Share</b> in the assistant panel with a diagram open and ask for a change
-(“add a PI controller before the plant”). The answer lists each change — blocks added or removed, wires, parameters — checked
+(“add a PI controller before the plant and simulate it”). The assistant lists each change — blocks added or removed, wires, parameters — checked
 against the diagram; parameters holding code are marked. <b>Apply</b> makes the change as one undo step, <b>Reject</b> leaves the
-diagram as it is. Nothing changes without that click.</p>
+diagram as it is. Nothing changes without that click. It can then simulate the diagram and read the result; see
+<a href="#" data-goto="guide:assistant">AI assistant</a>.</p>
 <p>Solvers: fixed-step Euler and RK4, adaptive Dormand–Prince, and stiff Rosenbrock and Rodas4, with
 zero-crossing detection for switches, saturation and resets.</p>
 <pre>[t, Y, names] = simulate("motor_speed.nsim");
@@ -899,6 +900,33 @@ it can log every step to a CSV file, run faster than real time or as fast as it 
 to the stop time or until Stop. The plots scroll while it runs, and each change of a number in the diagram is taken between two
 steps; other changes wait for the next run. The bar above the plots shows the overruns (steps that ended late) and the load of a step.
 In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code>.</p>`,
+    },
+    {
+      id: "assistant",
+      title: "AI assistant",
+      html: `
+<p>The <b>Assistant</b> button (or <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>) opens a chat panel on the right. It talks to a model of
+your choice: a server on this computer such as Ollama or LM Studio, any OpenAI-compatible service, or Anthropic. Choose the provider,
+model and API key in <b>Settings › AI assistant</b>; the key stays in a settings file on this computer.</p>
+<p><b>Sharing.</b> Nothing about your work is sent unless <b>Share</b> is ticked. Then the open notebook, script or block diagram goes
+with your question, and the assistant can also work on your open files itself:</p>
+<ul>
+  <li><b>Look</b>: list the open notebooks, scripts and diagrams and read them, with the output and errors of cells that ran.
+  A line in the chat shows each file it read.</li>
+  <li><b>Change</b>: edit cells of a notebook or sections of a script, insert or delete cells, and add, remove, wire or set
+  blocks of a diagram. Each change shows first as a card: a diff of the cells for notebooks and scripts, a checked list for
+  diagrams. <b>Apply</b> makes it in the editor, where the tab is marked as unsaved; <b>Reject</b> leaves the file as it is, and the
+  assistant is told which you chose. After applying, <b>Undo</b> on the card takes the whole change back, and
+  <kbd>${MOD}</kbd>+<kbd>Z</kbd> works in each changed cell and in the diagram. Saving is up to you.</li>
+  <li><b>Run</b>: run code in the console, run cells of a notebook or script, or simulate a diagram, and read the output, the
+  errors or a summary of the signals, so it can check its work and fix what fails. By default each run asks first
+  (<b>Run</b>, <b>Don't run</b>, or <b>Always run</b>); <b>Settings › AI assistant</b> can let it run without asking.</li>
+</ul>
+<p>The send button turns into <b>Stop</b> while the assistant works; it also answers any card still waiting, as rejected.
+Code blocks in answers have <b>Insert as cell</b>, <b>Run in console</b> and <b>Copy</b>.</p>
+<p>Tools need a model that supports them (most recent cloud models, and local ones such as Qwen 2.5 or Llama 3.1 and later).
+With a model that does not, the assistant says so and answers without reading or changing your files. A block diagram in a
+separate window is out of its reach: bring it back to the main window first.</p>`,
     },
     {
       id: "export",
