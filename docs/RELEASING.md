@@ -1,7 +1,10 @@
 # Releasing Numera
 
-Releases are built by [`.github/workflows/release.yml`](../.github/workflows/release.yml) when a
-`v*` tag is pushed. It builds:
+The macOS builds are made on a Mac with [`scripts/release-local.sh`](../scripts/release-local.sh),
+and Windows and Linux by [`.github/workflows/release.yml`](../.github/workflows/release.yml), which
+runs only by hand. (GitHub bills Actions minutes on a private repository, macOS minutes at ten
+times the Linux rate; on a public repository they are free, and the workflow can build all four
+platforms again.) Together they build:
 
 | Platform | Desktop app | Command-line tool |
 |---|---|---|
@@ -183,13 +186,23 @@ GitHub secrets cannot be read back. Secrets are not passed to workflows triggere
    git push origin v0.2.0
    ```
 
-   A tag with a `-` (`v0.2.0-alpha.3`, `v0.2.0-rc.1`) becomes a pre-release.
-3. Follow the run under *Actions → Release*. The release is created first; each platform adds its
-   assets as it finishes, and the **Checksums** job adds `SHA256SUMS.txt` last. The summary page
-   of the run lists what was signed.
-4. To rebuild an existing tag (after adding secrets, or when one platform failed), run the
-   workflow by hand: *Actions → Release → Run workflow*, with the tag. Assets are replaced, and the
-   checksum file is recomputed.
+   A tag with a `-` (`v0.2.0-alpha.3`, `v0.2.0-rc.1`) becomes a pre-release. Pushing a tag no
+   longer starts a build.
+3. Build the macOS app and CLI on a Mac and upload them (this creates the release):
+
+   ```bash
+   scripts/release-local.sh v0.2.0
+   ```
+
+   It builds from a clean export of the tag, for each macOS target whose Rust standard library is
+   installed (`rustup target add x86_64-apple-darwin` adds Intel), and keeps the checksums of
+   assets it did not build. `--dry-run` builds without uploading. For a signed and notarized
+   build, set `APPLE_SIGNING_IDENTITY` and the notarization variables first (section 2 lists them);
+   without them it signs ad hoc.
+4. Windows and Linux: *Actions → Release → Run workflow*, with the tag and **windows-linux**. The
+   **Checksums** job then recomputes `SHA256SUMS.txt` over every asset, and the summary page lists
+   what was signed. **all** builds every platform on GitHub, **macos** only the Macs. Running it
+   again for a tag replaces that tag's assets.
 5. Edit the generated release notes if needed.
 
 ## 4. Verifying a release
