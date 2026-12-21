@@ -53,7 +53,32 @@
       "in the console with one click. Use only functions you are confident Numera has; if unsure, " +
       "say so and suggest `doc name` to check.";
     if (context) s += `\n\nThe user shares their open ${context.kind} "${context.name}":\n\n${context.text}`;
+    if (context?.kind === "block diagram") s += "\n\n" + diagramEditPrompt();
     return s;
+  }
+
+  // How the model proposes a change to the shared diagram: JSON in a ```numera-diagram block.
+  // The chat shows it as a list of changes with Apply and Reject (renderEdit); nothing in the
+  // diagram changes until the user clicks Apply.
+  function diagramEditPrompt() {
+    const cat = window.NumeraModelEditor?.catalog?.() || {};
+    const types = Object.entries(cat).map(([t, c]) => `${t} (${c.label}; in ${c.inputs ?? "?"}, out ${c.outputs ?? "?"}): ${JSON.stringify(c.params)}`).join("\n");
+    return (
+      "You can propose a change to this block diagram when the user asks for one. Write it as one " +
+      "fenced block marked ```numera-diagram holding JSON: " +
+      '{"summary": "one sentence", "changes": [operations]}. Operations, applied in order: ' +
+      '{"op":"add","type":"gain","id":"k2","params":{"k":3},"near":"sum1"} (params override the ' +
+      "defaults; near is optional, positions are chosen automatically); " +
+      '{"op":"remove","id":"k2"} (its wires go too); {"op":"set","id":"k2","params":{"k":"2*Kp"}} ' +
+      "(null restores the default); " +
+      '{"op":"connect","from":"sum1","to":"k2:1"} (ports are "id:n", counted from 1, the first ' +
+      "when left out; a wire into an input that has one replaces it); " +
+      '{"op":"disconnect","from":"sum1","to":"k2:1"}; {"op":"rename","id":"k2","to":"gain2"}. ' +
+      'Add "in":"sub1/inner" to work inside a subsystem. Parameters may be numbers or Numera ' +
+      "expressions in strings. The user sees every change and accepts or rejects it with one " +
+      "click, so explain briefly what it does and why. Block types (inputs, outputs, default " +
+      "parameters):\n" + types
+    );
   }
 
   function sharedContext() {
@@ -192,7 +217,7 @@
       .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, "$1<em>$2</em>");
   }
-  function renderMarkdown(text) {
+  function renderMarkdown(text, edits) {
     const out = [];
     const parts = text.split(/^```/m);
     parts.forEach((part, i) => {
@@ -200,6 +225,11 @@
         const nl = part.indexOf("\n");
         const lang = (nl < 0 ? part : part.slice(0, nl)).trim().toLowerCase();
         const code = (nl < 0 ? "" : part.slice(nl + 1)).replace(/\n$/, "");
+        if (lang === "numera-diagram" && edits) {
+          edits.push({ code, closed: i < parts.length - 1 });
+          out.push(`<div class="chat-edit" data-i="${edits.length - 1}"><p class="chat-wait">Proposed change to the diagram…</p></div>`);
+          return;
+        }
         const runnable = !lang || /^(numera|matlab|octave|m|nm)$/.test(lang);
         out.push(
           `<div class="chat-code"><pre><code>${esc(code)}</code></pre><div class="chat-code-tools">` +
@@ -333,7 +363,9 @@
     const input = $("#chatInput", root);
     input.value = "";
     input.style.height = "";
-    messages.push({ role: "user", content: text });
+    // what became of proposed changes, so the model knows
+    const told = outcomes.splice(0).map((o) => `(${o})`).join(" ");
+    messages.push({ role: "user", content: told ? `${told}\n\n${text}` : text });
     addMessage("user", `<p>${esc(text).replace(/\n/g, "<br>")}</p>`);
     const context = $("#chatShare", root).checked ? sharedContext() : null;
     if (context) addMessage("note", `Shared: ${esc(context.kind)} “${esc(context.name)}”`);
@@ -344,7 +376,10 @@
       frame = 0;
       const log = $("#chatLog", root);
       const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-      el.innerHTML = renderMarkdown(answer) || `<p class="chat-wait">…</p>`;
+      const edits = [];
+      el.innerHTML = renderMarkdown(answer, edits) || `<p class="chat-wait">…</p>`;
+      // a proposal is shown once its block is complete
+      edits.forEach((e, i) => e.closed && renderEdit(el.querySelector(`.chat-edit[data-i="${i}"]`), e.code, context?.target));
       if (atEnd) log.scrollTop = log.scrollHeight;
     };
     const notes = [];
@@ -388,15 +423,64 @@
     b.classList.toggle("stop", on);
   }
 
+  // ------------------------------------------------------------ proposed diagram changes
+  const proposals = new WeakMap(); // card → { edit, target }
+  const outcomes = []; // told to the model with the next question
+  function renderEdit(card, code, target) {
+    if (!card) return;
+    let edit;
+    try { edit = JSON.parse(code); } catch (e) {
+      card.innerHTML = `<p class="chat-edit-head">Proposed change</p><p class="chat-edit-err">The change could not be read (${esc(e.message)}). Ask the assistant to send it again.</p>`;
+      return;
+    }
+    const ed = window.NumeraModelEditor;
+    const check = target ? ed?.checkProposal?.(edit, target) : null;
+    const lines = check?.lines || [];
+    const blocked = !target ? "Tick Share with the diagram open and ask again to apply a change." : check?.error || null;
+    card.innerHTML =
+      `<p class="chat-edit-head">${icon("i-model")}Proposed change${target ? ` to “${esc(target.name)}”` : ""}</p>` +
+      (edit.summary ? `<p>${esc(String(edit.summary))}</p>` : "") +
+      (lines.length ? `<ul>${lines.map((l) => `<li class="${l.error ? "err" : l.warn ? "warn" : ""}">${esc(l.text)}${l.error ? `<span>${esc(l.error)}</span>` : l.warn ? `<span>${esc(l.warn)}</span>` : ""}</li>`).join("")}</ul>` : "") +
+      (blocked ? `<p class="chat-edit-err">${esc(blocked)}</p>` : "") +
+      `<div class="chat-edit-tools">` +
+      `<button type="button" class="primary" data-act="apply-edit"${blocked ? " disabled" : ""} title="Change the diagram (one undo step)">${icon("i-check")}Apply</button>` +
+      `<button type="button" data-act="reject-edit" title="Leave the diagram as it is">${icon("i-close")}Reject</button>` +
+      `</div><details><summary>JSON</summary><pre><code>${esc(code)}</code></pre></details>`;
+    proposals.set(card, { edit, target });
+  }
+  function decideEdit(card, apply) {
+    const p = proposals.get(card);
+    if (!p || card.classList.contains("decided")) return;
+    const tools = card.querySelector(".chat-edit-tools");
+    const status = (cls, text) => {
+      card.querySelector(".chat-edit-status")?.remove();
+      tools.insertAdjacentHTML("afterend", `<p class="chat-edit-status ${cls}">${esc(text)}</p>`);
+    };
+    if (!apply) {
+      card.classList.add("decided", "rejected");
+      tools.querySelectorAll("button").forEach((b) => (b.disabled = true));
+      outcomes.push("The user rejected the proposed diagram change.");
+      return status("", "Rejected: the diagram was not changed.");
+    }
+    const r = window.NumeraModelEditor?.applyProposal?.(p.edit, p.target) || { error: "the block editor is not available" };
+    if (r.error) return status("err", `Not applied: ${r.error}.`);
+    card.classList.add("decided", "applied");
+    tools.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    outcomes.push("The user applied the proposed diagram change.");
+    status("ok", "Applied. Ctrl/⌘ Z in the diagram takes it back.");
+  }
+
   async function onClick(e) {
     const btn = e.target.closest("[data-act]");
     if (!btn) return;
     const act = btn.dataset.act;
+    if (act === "apply-edit" || act === "reject-edit") return decideEdit(btn.closest(".chat-edit"), act === "apply-edit");
     if (act === "close") return toggle(false);
     if (act === "settings") return openSettings();
     if (act === "new") {
       stop();
       messages.length = 0;
+      outcomes.length = 0;
       $("#chatLog", root).innerHTML = "";
       showEmpty();
       return $("#chatInput", root).focus();

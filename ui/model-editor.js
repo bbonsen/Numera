@@ -2875,7 +2875,180 @@
     else simulateButton();
   }
 
+  // ------------------------------------------------------------ changes proposed by the assistant
+  // The assistant proposes a change as JSON operations (see chat.js); the chat shows each one,
+  // checked against the diagram, and nothing changes until the user clicks Apply. Applying is
+  // one undo step.
+  const ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  const FIXED_KEYS = new Set(["id", "type", "pos", "size", "blocks", "connections"]);
+  // parameters that hold Numera code, run when the diagram is simulated
+  const CODE_KEYS = new Set(["code", "states", "transitions", "init_code"]);
+  const showVal = (v) => (typeof v === "string" ? v : JSON.stringify(v));
+  const showParams = (p) => Object.entries(p || {}).map(([k, v]) => `${k} = ${v === null ? "(default)" : showVal(v)}`).join(", ");
+  const diagramAt = (model, path) => {
+    let d = model;
+    for (const id of path) {
+      d = d?.blocks?.find((b) => b.id === id);
+      if (!d || d.type !== "subsystem") return null;
+    }
+    return d;
+  };
+  /**
+   * Run `edit` = { summary, changes: [op…] } on `model` (changed in place). Returns one line per
+   * operation: { text, error?, warn? }, and the ids of removed blocks by subsystem path.
+   */
+  function runEdit(model, edit) {
+    const lines = [];
+    const removed = [];
+    const placed = []; // [diagram, block, near]
+    const ops = Array.isArray(edit?.changes) ? edit.changes : [];
+    if (!ops.length) lines.push({ text: "No changes listed.", error: "nothing to apply" });
+    for (const op of ops) {
+      const line = { text: "" };
+      lines.push(line);
+      try {
+        if (!op || typeof op !== "object") throw new Error("not an operation");
+        const path = typeof op.in === "string" && op.in ? op.in.split("/") : [];
+        const d = diagramAt(model, path);
+        const where = path.length ? ` in ${path.join("/")}` : "";
+        if (!d) throw new Error(`no subsystem ${path.join("/")}`);
+        const find = (id) => d.blocks.find((b) => b.id === id);
+        const need = (id) => { const b = find(id); if (!b) throw new Error(`no block “${id}”${where}`); return b; };
+        const params = op.params && typeof op.params === "object" ? op.params : {};
+        for (const k of Object.keys(params)) if (FIXED_KEYS.has(k)) throw new Error(`“${k}” cannot be set this way`);
+        if (Object.keys(params).some((k) => CODE_KEYS.has(k))) line.warn = "sets Numera code that runs when the diagram is simulated";
+        switch (op.op) {
+          case "add": {
+            const type = String(op.type || "");
+            line.text = `Add ${LABEL[type] || type}${op.id ? ` “${op.id}”` : ""}${where}${Object.keys(params).length ? ` (${showParams(params)})` : ""}`;
+            if (!DEFAULTS[type]) throw new Error(`unknown block type “${type}”`);
+            const id = op.id ? String(op.id) : uniqueId(d, type);
+            if (!ID_RE.test(id) || id.includes("__")) throw new Error(`“${id}” is not a valid name`);
+            if (find(id)) throw new Error(`a block “${id}” exists already`);
+            const b = Object.assign({ id, type }, JSON.parse(JSON.stringify(DEFAULTS[type])), JSON.parse(JSON.stringify(params)));
+            for (const k of Object.keys(b)) if (b[k] === null) delete b[k];
+            if (type === "script" || type === "chart") line.warn = "runs Numera code when the diagram is simulated";
+            d.blocks.push(b);
+            placed.push([d, b, typeof op.near === "string" ? op.near : null]);
+            break;
+          }
+          case "remove": {
+            const b = need(op.id);
+            const wires = d.connections.filter(([s, t]) => parseEnd(s).id === b.id || parseEnd(t).id === b.id).length;
+            line.text = `Remove ${LABEL[b.type] || b.type} “${b.id}”${where}${wires ? ` and its ${wires} wire${wires > 1 ? "s" : ""}` : ""}`;
+            d.blocks = d.blocks.filter((x) => x !== b);
+            d.connections = d.connections.filter(([s, t]) => parseEnd(s).id !== b.id && parseEnd(t).id !== b.id);
+            removed.push([...path, b.id].join("__"));
+            break;
+          }
+          case "set": {
+            const b = need(op.id);
+            line.text = `Set ${b.id}${where}: ` + Object.entries(params).map(([k, v]) => `${k} = ${b[k] === undefined ? "" : showVal(b[k]) + " → "}${v === null ? "(default)" : showVal(v)}`).join(", ");
+            if (!Object.keys(params).length) throw new Error("no parameters given");
+            for (const [k, v] of Object.entries(params)) { if (v === null) delete b[k]; else b[k] = JSON.parse(JSON.stringify(v)); }
+            break;
+          }
+          case "connect": {
+            const a = parseEnd(String(op.from || "")), t = parseEnd(String(op.to || ""));
+            line.text = `Connect ${op.from} → ${op.to}${where}`;
+            const sb = need(a.id), tb = need(t.id);
+            if (a.port < 1 || a.port > nOutputs(sb)) throw new Error(`“${sb.id}” has ${nOutputs(sb)} output${nOutputs(sb) === 1 ? "" : "s"}`);
+            if (t.port < 1 || t.port > nInputs(tb)) throw new Error(`“${tb.id}” has ${nInputs(tb)} input${nInputs(tb) === 1 ? "" : "s"}`);
+            const old = d.connections.find(([, x]) => { const e = parseEnd(x); return e.id === tb.id && e.port === t.port; });
+            if (old) line.text += ` (instead of ${old[0]})`;
+            d.connections = d.connections.filter((c) => c !== old);
+            d.connections.push([srcString(sb, a.port), `${tb.id}:${t.port}`]);
+            break;
+          }
+          case "disconnect": {
+            const t = parseEnd(String(op.to || ""));
+            line.text = `Disconnect ${op.from ? `${op.from} → ` : "the wire into "}${op.to}${where}`;
+            const hit = d.connections.filter(([s, x]) => {
+              const e = parseEnd(x);
+              return e.id === t.id && e.port === t.port && (!op.from || normSig(s) === normSig(String(op.from)) || parseEnd(s).id === String(op.from));
+            });
+            if (!hit.length) throw new Error("there is no such wire");
+            d.connections = d.connections.filter((c) => !hit.includes(c));
+            break;
+          }
+          case "rename": {
+            const b = need(op.id);
+            const to = String(op.to || "");
+            line.text = `Rename “${b.id}” to “${to}”${where}`;
+            if (!ID_RE.test(to) || to.includes("__")) throw new Error(`“${to}” is not a valid name`);
+            if (find(to)) throw new Error(`a block “${to}” exists already`);
+            renameBlock(d, b.id, to);
+            b.id = to;
+            break;
+          }
+          default:
+            line.text = `${op.op ?? "?"}`;
+            throw new Error("unknown operation (add, remove, set, connect, disconnect, rename)");
+        }
+      } catch (e) {
+        line.error = e.message;
+      }
+    }
+    // new blocks without a place: next to what they are connected to, else to the right
+    for (const [d, b, near] of placed) {
+      if (Array.isArray(b.pos)) continue;
+      const others = d.blocks.filter((x) => x !== b && Array.isArray(x.pos));
+      const into = d.connections.find(([s, t]) => parseEnd(t).id === b.id && others.some((x) => x.id === parseEnd(s).id));
+      const from = d.connections.find(([s, t]) => parseEnd(s).id === b.id && others.some((x) => x.id === parseEnd(t).id));
+      const nb = near && others.find((x) => x.id === near);
+      let x, y;
+      if (nb || into) { const o = nb || others.find((q) => q.id === parseEnd(into[0]).id); x = o.pos[0] + blockW(o) + 70; y = o.pos[1]; }
+      else if (from) { const o = others.find((q) => q.id === parseEnd(from[1]).id); x = o.pos[0] - blockW(b) - 70; y = o.pos[1]; }
+      else { x = others.length ? Math.max(...others.map((q) => q.pos[0] + blockW(q))) + 70 : 40; y = others.length ? Math.min(...others.map((q) => q.pos[1])) : 40; }
+      const hits = (yy) => others.some((q) => x < q.pos[0] + blockW(q) + 20 && x + blockW(b) + 20 > q.pos[0] && yy < q.pos[1] + blockH(q) + 20 && yy + blockH(b) + 20 > q.pos[1]);
+      while (hits(y)) y += 30;
+      b.pos = [Math.round(x / 10) * 10, Math.round(y / 10) * 10];
+    }
+    return { lines, removed };
+  }
+  /** The tab of the diagram a proposal was made for: { path } or, unsaved, { name }. */
+  function tabFor(target) {
+    if (!target) return -1;
+    return tabs.findIndex((t, i) => {
+      const s = tabState(i);
+      return s?.model && (target.path ? s.path === target.path : !s.path && tabName(s) === target.name);
+    });
+  }
+  /** Check a proposal without changing anything. */
+  function checkProposal(edit, target) {
+    const i = tabFor(target);
+    if (i < 0) return { lines: [], error: `“${target?.name || "the diagram"}” is not open any more` };
+    const r = runEdit(JSON.parse(JSON.stringify(tabState(i).model)), edit);
+    return { lines: r.lines, error: r.lines.some((l) => l.error) ? "fix the marked lines first: ask the assistant again" : null };
+  }
+  /** Apply a proposal the user accepted: one undo step. */
+  function applyProposal(edit, target) {
+    const i = tabFor(target);
+    if (i < 0) return { error: `“${target?.name || "the diagram"}” is not open any more` };
+    switchTab(i);
+    const copy = JSON.parse(JSON.stringify(st.model));
+    const r = runEdit(copy, edit);
+    if (r.lines.some((l) => l.error)) return { error: "the diagram has changed since: ask the assistant again", lines: r.lines };
+    reveal();
+    mutate(() => {
+      st.model = copy;
+      // linearization points of removed blocks go too
+      const keep = (st.model.linearization || []).filter((p) => !r.removed.some((id) => p.signal.startsWith(id) && /^(:|__|$)/.test(p.signal.slice(id.length))));
+      if (keep.length) st.model.linearization = keep; else delete st.model.linearization;
+      st.sel = null;
+    });
+    return { ok: true, lines: r.lines };
+  }
+  /** Block types and their default parameters, for the assistant. */
+  const catalog = () => Object.fromEntries(Object.entries(DEFAULTS).map(([t, p]) => {
+    const b = { type: t, ...JSON.parse(JSON.stringify(p)) };
+    let ports = {};
+    try { ports = { inputs: nInputs(b), outputs: nOutputs(b) }; } catch {}
+    return [t, { label: LABEL[t] || t, ...ports, params: p }];
+  }));
+
   window.NumeraModelEditor = {
+    checkProposal, applyProposal, catalog,
     open, create, blank, save, close, isOpen, hasModel, reveal, hide, drop,
     exportState, stateNow, importState, resume,
     /** The diagram alone, without undo steps and results: what a lost window leaves behind. */
@@ -2883,7 +3056,7 @@
       model: st.model, path: st.path, dirty: st.dirty, stack: [], undo: [], redo: [], codeTab: 0, resultTab: "plots", resultsShown: false,
       others: tabs.map((t, i) => (i === cur || !t.s ? null : { model: t.s.model, path: t.s.path, dirty: t.s.dirty, stack: [], undo: [], redo: [] })).filter(Boolean),
     }),
-    info: () => (st.model ? { name: fileName(), dirty: st.dirty || tabs.some((t, i) => i !== cur && t.s?.dirty), tabs: tabs.length } : null),
+    info: () => (st.model ? { name: fileName(), path: st.path, dirty: st.dirty || tabs.some((t, i) => i !== cur && t.s?.dirty), tabs: tabs.length } : null),
     isModelPath: (p) => /\.nmodel\.json$/i.test(p || ""),
   };
 })();

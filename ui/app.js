@@ -1123,7 +1123,7 @@ function chatContext(peek) {
   if (model?.isOpen() && (view === "model" || (view === "both" && lastPane === "model"))) {
     const info = model.info();
     if (peek) return { kind: "block diagram", name: info?.name || "" };
-    return { kind: "block diagram", name: info?.name || "diagram", text: "```json\n" + JSON.stringify(model.copy().model) + "\n```" };
+    return { kind: "block diagram", name: info?.name || "diagram", target: { path: info?.path || null, name: info?.name || "" }, text: "```json\n" + JSON.stringify(model.copy().model) + "\n```" };
   }
   const kind = nb.script ? "script" : "notebook";
   if (peek) return { kind, name: docName(nb) };
