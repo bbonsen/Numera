@@ -697,19 +697,6 @@ pub fn register_all(it: &mut Interpreter) {
         let p = mat(&a, 0)?;
         num(mat(&a, 1)?.map(|x| p.data.iter().fold(0.0, |acc, c| acc * x + c)))
     });
-    it.register("conv", "conv(a, b) — convolution / polynomial multiplication", |_, a, _| {
-        let (x, y) = (mat(&a, 0)?.data, mat(&a, 1)?.data);
-        if x.is_empty() || y.is_empty() {
-            return num(Matrix::zeros(1, 0));
-        }
-        let mut out = vec![0.0; x.len() + y.len() - 1];
-        for (i, p) in x.iter().enumerate() {
-            for (j, q) in y.iter().enumerate() {
-                out[i + j] += p * q;
-            }
-        }
-        num(Matrix::row_vec(out))
-    });
     it.register("horzcat", "horzcat(a, b, ...) — same as [a, b, ...]", |_, a, _| {
         let ms: Vec<Matrix> = a.iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
         num(hcat(&ms)?)
@@ -972,6 +959,7 @@ pub fn register_all(it: &mut Interpreter) {
     crate::strings::register(it);
 
     crate::control::register(it);
+    crate::signal::register(it);
 }
 
 /// printf-style formatting; the format is reused until all arguments are consumed.

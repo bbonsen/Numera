@@ -28,6 +28,7 @@ pub mod options;
 pub mod parser;
 pub mod plot;
 mod search_path;
+pub mod signal;
 mod plot_cmds;
 pub mod symbolic;
 pub mod tex;

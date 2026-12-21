@@ -210,6 +210,7 @@ const HELP_GUIDES: &[(&str, &str)] = &[
     ("tables", "Tables & Data"),
     ("symbolic", "Symbolic Math"),
     ("control", "Control Systems"),
+    ("signals", "Signal Processing"),
     ("simulation", "Simulation & C Code"),
     ("export", "Export"),
     ("keys", "Keyboard Shortcuts"),
