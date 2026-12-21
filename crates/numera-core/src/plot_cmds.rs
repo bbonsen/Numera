@@ -194,8 +194,13 @@ fn labels(s: &str) -> Vec<String> {
 
 const OPTION_KEYS: &[&str] = &[
     "title", "xlabel", "ylabel", "legend", "grid", "location", "legendlocation", "xlim", "ylim", "axis", "size", "color", "linestyle", "marker",
-    "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale", "colormap", "bandwidth", "displayname",
+    "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale", "colormap", "bandwidth", "displayname", "theme",
 ];
+
+fn parse_theme(v: &Value) -> Result<crate::plot::Theme> {
+    let s = str_of(v, "the theme")?;
+    crate::plot::Theme::parse(&s).ok_or_else(|| Error::msg(format!("unknown theme \"{s}\"")).hint("use \"light\" or \"dark\""))
+}
 
 /// Colours from a `"Color"` value: a name, letter or hex code, a string array (one per
 /// series), or an `[r g b]` / `[r g b a]` row or an N×3 / N×4 matrix with components in
@@ -280,6 +285,7 @@ fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
         "ylim" => fig.ylim = Some(pair(val, "ylim")?),
         "axis" => apply_axis(fig, val)?,
         "colormap" => fig.colormap = parse_colormap(val)?,
+        "theme" => fig.theme = Some(parse_theme(val)?),
         "size" => {
             let (w, h) = pair(val, "size")?;
             if !(w >= 100.0 && h >= 80.0 && w <= 4000.0 && h <= 4000.0) {
@@ -559,6 +565,12 @@ fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
         match &a[i] {
             Value::Str(s) if !is_option_key(s) => {
                 let Some(st) = parse_linespec(s) else { break };
+                // a spec styles only the pair just before it: plot(x, y1, x, y2, "k--")
+                if pending.len() >= 4 && pending.len().is_multiple_of(2) {
+                    let last = pending.split_off(pending.len() - 2);
+                    flush(&mut fig, &mut pending, kind)?;
+                    pending = last;
+                }
                 let added = flush(&mut fig, &mut pending, kind)?;
                 if added == 0 {
                     return Err(Error::msg(format!("line style \"{s}\" must follow the data it styles")).hint("e.g. plot(x, y, \"r--\")"));
@@ -1066,7 +1078,7 @@ fn save_figure(it: &mut Interpreter, number: Option<usize>, path: &str, format: 
     if !(0.25..=10.0).contains(&scale) {
         return Err(Error::msg("the resolution must be between 24 and 960 dpi"));
     }
-    let bytes = export::export(&fig.to_svg(), format, scale).map_err(Error::msg)?;
+    let bytes = export::export(&fig.to_svg_export(), format, scale).map_err(Error::msg)?;
     std::fs::write(&path, bytes).map_err(|e| Error::msg(format!("cannot write \"{path}\": {e}")))?;
     Ok(())
 }
@@ -1400,6 +1412,28 @@ pub fn register(it: &mut Interpreter) {
                 }
             }
             none()
+        },
+    );
+    it.register(
+        "theme",
+        "theme(\"dark\") / theme(\"light\") — axes, text and background of the current figure, on screen and in files;\n  theme(\"auto\") follows the app again (files are then light); theme() gives the current one",
+        |it, a, nargout| {
+            let f = it.current_axes()?;
+            match a.first() {
+                None => {
+                    let name = f.theme.map_or("auto", |t| t.name()).to_string();
+                    if nargout > 0 {
+                        return Ok(vec![Value::Str(name)]);
+                    }
+                    it.print(&format!("{name}\n"));
+                    none()
+                }
+                Some(v) => {
+                    let s = str_of(v, "the theme")?;
+                    f.theme = if matches!(s.to_lowercase().as_str(), "auto" | "none" | "default") { None } else { Some(parse_theme(v)?) };
+                    none()
+                }
+            }
         },
     );
     it.register("grid", "grid on / grid off — grid lines of the current plot", |it, a, _| {

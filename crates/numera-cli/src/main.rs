@@ -45,7 +45,7 @@ fn save_figures(it: &mut Interpreter) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for fig in it.take_figures() {
         let p = PathBuf::from(format!("figure{}.svg", fig.number));
-        match std::fs::write(&p, fig.to_svg()) {
+        match std::fs::write(&p, fig.to_svg_export()) {
             Ok(_) => paths.push(p),
             Err(e) => eprintln!("could not save figure: {e}"),
         }
@@ -272,7 +272,7 @@ fn run_sim(path: &str, csv: Option<String>, plot: Option<String>) -> Result<(), 
     }
     if let Some(p) = plot {
         let fig = numera_sim::result_figure(&model.name, &r);
-        std::fs::write(&p, fig.to_svg()).map_err(|e| e.to_string())?;
+        std::fs::write(&p, fig.to_svg_export()).map_err(|e| e.to_string())?;
         println!("Plot written to {p}");
     }
     Ok(())

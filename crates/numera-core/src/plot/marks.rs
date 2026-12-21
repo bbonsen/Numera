@@ -18,7 +18,7 @@ pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str) {
                 let (top, hgt) = if y < base { (y, base - y) } else { (base, y - base) };
                 let _ = write!(
                     s,
-                    r##"<rect class="bin" x="{:.2}" y="{top:.2}" width="{:.2}" height="{hgt:.2}" fill="{col}" fill-opacity="0.8" stroke="#ffffff" stroke-width="0.8"/>"##,
+                    r##"<rect class="bin" x="{:.2}" y="{top:.2}" width="{:.2}" height="{hgt:.2}" fill="{col}" fill-opacity="0.8" stroke="nm:bg" stroke-width="0.8"/>"##,
                     xa.min(xb),
                     (xb - xa).abs()
                 );
@@ -142,7 +142,7 @@ fn draw_violins(b: &Boxes, ax: &Axes, s: &mut String) {
         let bw = (hw * 0.12).max(2.5);
         let (y1, y3) = (ax.sy(q1), ax.sy(q3));
         let _ = write!(s, r#"<rect class="box" x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" fill="{col}" stroke="none"/>"#, x - bw / 2.0, y3.min(y1), bw, (y1 - y3).abs());
-        let _ = write!(s, r##"<circle class="median" cx="{x:.2}" cy="{:.2}" r="3.2" fill="#ffffff" stroke="{col}" stroke-width="1.5"/>"##, ax.sy(med));
+        let _ = write!(s, r##"<circle class="median" cx="{x:.2}" cy="{:.2}" r="3.2" fill="nm:bg" stroke="{col}" stroke-width="1.5"/>"##, ax.sy(med));
     }
 }
 

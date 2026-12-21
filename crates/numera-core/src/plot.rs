@@ -134,6 +134,74 @@ pub struct Figure {
     /// The layers were drawn before the series (`histogram`, `hold on`, `plot`): they come
     /// first in the legend and in the colour order.
     pub layers_first: bool,
+    /// Light or dark axes, text and background, when the figure chose one
+    /// (`theme("dark")`); None follows the display theme on screen and is light in files.
+    pub theme: Option<Theme>,
+}
+
+/// Colours of the axes, grid, text and background.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    Light,
+    Dark,
+}
+
+/// The theme of figures shown on screen that did not choose one (0 light, 1 dark).
+static DISPLAY_THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Set the theme figures are shown in (the app's light or dark mode). Files stay light.
+pub fn set_display_theme(t: Theme) {
+    DISPLAY_THEME.store(t as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn display_theme() -> Theme {
+    if DISPLAY_THEME.load(std::sync::atomic::Ordering::Relaxed) == 1 { Theme::Dark } else { Theme::Light }
+}
+
+impl Theme {
+    pub fn parse(s: &str) -> Option<Theme> {
+        match s.to_lowercase().as_str() {
+            "light" => Some(Theme::Light),
+            "dark" => Some(Theme::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        }
+    }
+
+    /// The renderer writes chrome colours as `nm:` tokens; put this theme's colours in.
+    /// In the dark theme the black and gray data colours turn light so they stay visible.
+    fn apply(self, svg: String) -> String {
+        // token, light, dark
+        const CHROME: &[(&str, &str, &str)] = &[
+            ("nm:ink", "#111827", "#e5e7eb"),
+            ("nm:sub", "#374151", "#d1d5db"),
+            ("nm:faint", "#6b7280", "#9ca3af"),
+            ("nm:frame", "#9ca3af", "#6b7280"),
+            ("nm:grid", "#e5e7eb", "#374151"),
+            ("nm:minor", "#f3f4f6", "#1f2937"),
+            ("nm:bg", "#ffffff", "#111827"),
+            ("nm:paneline", "#d1d5db", "#4b5563"),
+            ("nm:pane", "#f9fafb", "#1f2937"),
+        ];
+        let mut s = svg;
+        if self == Theme::Dark {
+            s = s.replace("\"#111827\"", "\"#e5e7eb\"").replace("\"#4b5563\"", "\"#9ca3af\"");
+        }
+        if !s.contains("nm:") {
+            return s;
+        }
+        for (tok, light, dark) in CHROME {
+            s = s.replace(&format!("\"{tok}\""), &format!("\"{}\"", if self == Theme::Dark { dark } else { light }));
+        }
+        s
+    }
 }
 
 /// Major ticks, minor ticks and the labels of one axis.
@@ -336,6 +404,7 @@ impl Figure {
             self.colormap = other.colormap;
         }
         self.ytime = self.ytime.or(other.ytime);
+        self.theme = self.theme.or(other.theme);
         if self.xticklabels.is_empty() {
             self.xticklabels = other.xticklabels;
         }
@@ -344,7 +413,24 @@ impl Figure {
         }
     }
 
+    /// The figure as SVG for the screen: in its own theme (`theme("dark")`), else in the
+    /// display theme the app set with [`set_display_theme`].
     pub fn to_svg(&self) -> String {
+        self.to_svg_in(self.theme.unwrap_or_else(display_theme))
+    }
+
+    /// The figure as SVG for a file (PNG, PDF, SVG, documents): light unless the figure
+    /// asked for a theme itself.
+    pub fn to_svg_export(&self) -> String {
+        self.to_svg_in(self.theme.unwrap_or_default())
+    }
+
+    /// The figure as SVG in a given theme.
+    pub fn to_svg_in(&self, theme: Theme) -> String {
+        theme.apply(self.render_svg())
+    }
+
+    fn render_svg(&self) -> String {
         if let Some(m) = &self.math {
             return crate::tex::display_svg(m);
         }
@@ -391,7 +477,7 @@ impl Figure {
 
     fn draw_title(&self, s: &mut String, w: f64) {
         if let Some(t) = &self.title {
-            s.push_str(&svg_label(t, &format!("translate({:.1} 22)", w / 2.0), 15.0, Anchor::Middle, "#111827", r#" font-weight="600""#));
+            s.push_str(&svg_label(t, &format!("translate({:.1} 22)", w / 2.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
         }
     }
 
@@ -403,7 +489,7 @@ impl Figure {
         }
         if let Some(m) = &self.math {
             // a formula inside a subplot cell
-            s.push_str(&svg_label(&format!("${m}$"), &format!("translate({:.1} {:.1})", w / 2.0, top + h / 2.0), 18.0, Anchor::Middle, "#111827", ""));
+            s.push_str(&svg_label(&format!("${m}$"), &format!("translate({:.1} {:.1})", w / 2.0, top + h / 2.0), 18.0, Anchor::Middle, "nm:ink", ""));
             return;
         }
         if !self.panels.is_empty() {
@@ -414,7 +500,7 @@ impl Figure {
                 p.draw_panel(s, top + head + ph * i as f64, w, ph, index * 16 + i, &format!("{path}.{i}"));
             }
             if let Some(t) = &self.title {
-                s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 20.0), 14.0, Anchor::Middle, "#111827", r#" font-weight="600""#));
+                s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 20.0), 14.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
             }
             return;
         }
@@ -562,7 +648,7 @@ impl Figure {
             LegendLoc::Outside => (left + pw + 10.0, top),
             _ => (left + pw - lw - 8.0, top + 6.0),
         };
-        let _ = write!(s, r##"<rect x="{x:.1}" y="{y:.1}" width="{lw:.1}" height="{lh:.1}" fill="#ffffff" fill-opacity="0.85" stroke="#e5e7eb" rx="3"/>"##);
+        let _ = write!(s, r##"<rect x="{x:.1}" y="{y:.1}" width="{lw:.1}" height="{lh:.1}" fill="nm:bg" fill-opacity="0.85" stroke="nm:grid" rx="3"/>"##);
         for (k, e) in entries.iter().enumerate() {
             let ly = y + 15.0 + k as f64 * 16.0;
             let (gx, cy) = (x + 6.0, ly - 4.0);
@@ -593,7 +679,7 @@ impl Figure {
                     }
                 }
             }
-            s.push_str(&svg_label(&e.label, &format!("translate({:.1} {ly:.1})", gx + 22.0), 12.0, Anchor::Start, "#111827", ""));
+            s.push_str(&svg_label(&e.label, &format!("translate({:.1} {ly:.1})", gx + 22.0), 12.0, Anchor::Start, "nm:ink", ""));
         }
     }
 
@@ -618,26 +704,26 @@ impl Figure {
         if self.grid {
             for t in xminor {
                 let x = ax.fx(t);
-                let _ = write!(s, r##"<line x1="{x:.1}" y1="{mt}" x2="{x:.1}" y2="{:.1}" stroke="#f3f4f6"/>"##, mt + ph);
+                let _ = write!(s, r##"<line x1="{x:.1}" y1="{mt}" x2="{x:.1}" y2="{:.1}" stroke="nm:minor"/>"##, mt + ph);
             }
             for t in yminor {
                 let y = ax.fy(t);
-                let _ = write!(s, r##"<line x1="{ml}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="#f3f4f6"/>"##, ml + pw);
+                let _ = write!(s, r##"<line x1="{ml}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="nm:minor"/>"##, ml + pw);
             }
         }
         for (t, l) in xt.iter().zip(&xlabels) {
             let x = ax.fx(*t);
             if self.grid {
-                let _ = write!(s, r##"<line x1="{x:.1}" y1="{mt}" x2="{x:.1}" y2="{:.1}" stroke="#e5e7eb"/>"##, mt + ph);
+                let _ = write!(s, r##"<line x1="{x:.1}" y1="{mt}" x2="{x:.1}" y2="{:.1}" stroke="nm:grid"/>"##, mt + ph);
             }
-            let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="#374151">{}</text>"##, mt + ph + 16.0, esc(l));
+            let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="nm:sub">{}</text>"##, mt + ph + 16.0, esc(l));
         }
         for (t, l) in yt.iter().zip(&ylabels) {
             let y = ax.fy(*t);
             if self.grid {
-                let _ = write!(s, r##"<line x1="{ml}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="#e5e7eb"/>"##, ml + pw);
+                let _ = write!(s, r##"<line x1="{ml}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="nm:grid"/>"##, ml + pw);
             }
-            let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="#374151">{}</text>"##, ml - 6.0, y + 4.0, esc(l));
+            let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="nm:sub">{}</text>"##, ml - 6.0, y + 4.0, esc(l));
         }
         let id = fnv(
             self.series
@@ -669,7 +755,7 @@ impl Figure {
             }
         }
         s.push_str("</g>");
-        let _ = write!(s, r##"<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="none" stroke="#9ca3af"/>"##);
+        let _ = write!(s, r##"<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="none" stroke="nm:frame"/>"##);
         if let Some(cb) = &cbar {
             field::colorbar(s, cb, ml + pw + 16.0, mt, ph, id, self.colormap);
         }
@@ -677,13 +763,13 @@ impl Figure {
         let lpw = if outside && cbar.is_some() { pw + 70.0 } else { pw };
         self.draw_legend(s, ml, mt, lpw, ph);
         if let Some(t) = &self.title {
-            s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + 24.0), 15.0, Anchor::Middle, "#111827", r#" font-weight="600""#));
+            s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + 24.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
         }
         if let Some(t) = &self.xlabel {
-            s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + h - 12.0), 12.0, Anchor::Middle, "#111827", ""));
+            s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + h - 12.0), 12.0, Anchor::Middle, "nm:ink", ""));
         }
         if let Some(t) = &self.ylabel {
-            s.push_str(&svg_label(t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, "#111827", ""));
+            s.push_str(&svg_label(t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, "nm:ink", ""));
         }
         interact::axes_marker(s, &ax, path, self.xtime, self.ytime);
     }
@@ -795,12 +881,12 @@ impl Figure {
             }
             PlotKind::Stem => {
                 let base = ax.base();
-                let _ = write!(s, r##"<line x1="{:.1}" y1="{base:.2}" x2="{:.1}" y2="{base:.2}" stroke="#6b7280"/>"##, ax.left, ax.left + ax.pw);
+                let _ = write!(s, r##"<line x1="{:.1}" y1="{base:.2}" x2="{:.1}" y2="{base:.2}" stroke="nm:faint"/>"##, ax.left, ax.left + ax.pw);
                 let m = st.marker.unwrap_or(Marker::Circle);
                 for (x, y) in pts {
                     let _ = write!(s, r#"<line x1="{x:.2}" y1="{base:.2}" x2="{x:.2}" y2="{y:.2}" stroke="{col}" stroke-width="{:.1}"/>"#, width * 0.8);
                     if m == Marker::Circle {
-                        let _ = write!(s, r##"<circle cx="{x:.2}" cy="{y:.2}" r="3.5" fill="#ffffff" stroke="{col}" stroke-width="1.6"/>"##);
+                        let _ = write!(s, r##"<circle cx="{x:.2}" cy="{y:.2}" r="3.5" fill="nm:bg" stroke="{col}" stroke-width="1.6"/>"##);
                     } else {
                         style::marker_svg(s, m, x, y, 3.5, &col);
                     }
@@ -833,7 +919,7 @@ pub(crate) fn header(s: &mut String, w: f64, h: f64) {
         s,
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" font-family="system-ui, sans-serif" font-size="12">"#
     );
-    let _ = write!(s, r##"<rect width="100%" height="100%" fill="#ffffff"/>"##);
+    let _ = write!(s, r##"<rect width="100%" height="100%" fill="nm:bg"/>"##);
 }
 
 #[cfg(test)]

@@ -29,7 +29,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "grid" | "str2sym" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "double" | "sym2poly" | "isAlways" | "assumptions" |
         "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "stepinfo" | "margin" | "piddata" | "pidstddata" |
         "hsvd" | "allmargin" | "simulate" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "ischar" | "isfinite" | "isinf" | "digits" |
-        "hankelsv" | "hinfnorm" | "colormap" | "robstab" | "wcgain" => 1,
+        "hankelsv" | "hinfnorm" | "colormap" | "theme" | "robstab" | "wcgain" => 1,
         "findop" | "trim" => 2,
         "linearize" => 5,
         "round" | "size" | "diag" | "find" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |

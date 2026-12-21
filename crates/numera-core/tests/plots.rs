@@ -378,3 +378,36 @@ fn series_colors_and_display_names() {
     assert!(e.hint.unwrap().contains("[r g b]"));
     assert!(it.eval("plot(1:3, \"Color\", \"mauve\")").is_err());
 }
+
+#[test]
+fn light_and_dark_themes() {
+    use numera_core::plot::Theme;
+    let figs = run("x = 0:0.1:3; plot(x, sin(x), \"k\", \"DisplayName\", \"sine\"); title(\"t\"); grid on; hold on; bar(1:3, [1 2 3])");
+    let f = &figs[0];
+    let light = f.to_svg_in(Theme::Light);
+    let dark = f.to_svg_in(Theme::Dark);
+    for svg in [&light, &dark] {
+        assert_valid_svg(svg);
+        assert!(!svg.contains("nm:"), "no theme tokens left");
+    }
+    assert!(light.contains(r##"<rect width="100%" height="100%" fill="#ffffff"/>"##));
+    assert!(dark.contains(r##"<rect width="100%" height="100%" fill="#111827"/>"##), "dark background");
+    assert!(dark.contains(r##"stroke="#e5e7eb""##), "a black series turns light");
+    // (the process-wide display theme is tested in tests/display_theme.rs)
+    let figs = run("[X, Y] = meshgrid(-2:0.5:2); surf(X, Y, X.*Y); theme(\"dark\")");
+    assert!(figs[0].to_svg_export().contains(r##"height="100%" fill="#111827""##));
+    let figs = run("pie([1 2 3], \"theme\", \"dark\"); figure; polarplot(0:0.1:6, 1:61)");
+    assert!(!figs[0].to_svg().contains("nm:") && !figs[1].to_svg().contains("nm:"));
+    let mut it = Interpreter::new();
+    it.eval("plot(1:3); theme(\"dark\"); t = theme(); theme(\"auto\"); u = theme();").unwrap();
+    assert!(it.eval("theme(\"sepia\")").unwrap_err().hint.unwrap().contains("dark"));
+}
+
+#[test]
+fn a_line_spec_styles_the_pair_before_it() {
+    let (fig, _) = one_svg("x = 0:3; plot(x, x, x, 2*x, \"k--\", x, 3*x, \"ro\")");
+    assert_eq!(fig.series.len(), 3);
+    assert_eq!(fig.style(0).color, None);
+    assert_eq!(fig.style(1).color.as_deref(), Some("#111827"));
+    assert_eq!(fig.style(2).color.as_deref(), Some("#dc2626"));
+}

@@ -316,7 +316,7 @@ mod tests {
     fn compiles_a_notebook_to_pdf() {
         let mut it = numera_core::Interpreter::new();
         it.eval("x = linspace(0, 1, 20); plot(x, x.^2, \"title\", \"$y = x^2$\"); show('\\int_0^1 x^2 dx = \\frac{1}{3}')").unwrap();
-        let figures = it.take_figures().iter().map(|f| f.to_svg()).collect();
+        let figures = it.take_figures().iter().map(|f| f.to_svg_export()).collect();
         let cells = vec![
             ExportCell {
                 markdown: true,

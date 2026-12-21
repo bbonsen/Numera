@@ -17,21 +17,21 @@ pub(crate) fn draw(fig: &Figure, s: &mut String, top: f64, w: f64, h: f64) {
     let px = |th: f64, rr: f64| (cx + rr / rmax * r * th.cos(), cy - rr / rmax * r * th.sin());
 
     // grid: rings and spokes
-    let _ = write!(s, r##"<circle cx="{cx:.1}" cy="{cy:.1}" r="{r:.1}" fill="none" stroke="#9ca3af"/>"##);
+    let _ = write!(s, r##"<circle cx="{cx:.1}" cy="{cy:.1}" r="{r:.1}" fill="none" stroke="nm:frame"/>"##);
     let mut t = step;
     while t < rmax - step * 1e-9 {
         let rr = t / rmax * r;
-        let _ = write!(s, r##"<circle class="ring" cx="{cx:.1}" cy="{cy:.1}" r="{rr:.1}" fill="none" stroke="#e5e7eb"/>"##);
+        let _ = write!(s, r##"<circle class="ring" cx="{cx:.1}" cy="{cy:.1}" r="{rr:.1}" fill="none" stroke="nm:grid"/>"##);
         let (lx, ly) = px(75f64.to_radians(), t);
-        let _ = write!(s, r##"<text x="{:.1}" y="{ly:.1}" fill="#6b7280" font-size="11">{}</text>"##, lx + 3.0, fmt_tick(t));
+        let _ = write!(s, r##"<text x="{:.1}" y="{ly:.1}" fill="nm:faint" font-size="11">{}</text>"##, lx + 3.0, fmt_tick(t));
         t += step;
     }
     for k in 0..12 {
         let th = (k as f64 * 30.0).to_radians();
         let (x, y) = px(th, rmax);
-        let _ = write!(s, r##"<line x1="{cx:.1}" y1="{cy:.1}" x2="{x:.1}" y2="{y:.1}" stroke="#e5e7eb"/>"##);
+        let _ = write!(s, r##"<line x1="{cx:.1}" y1="{cy:.1}" x2="{x:.1}" y2="{y:.1}" stroke="nm:grid"/>"##);
         let (lx, ly) = (cx + (r + 14.0) * th.cos(), cy - (r + 14.0) * th.sin() + 4.0);
-        let _ = write!(s, r##"<text x="{lx:.1}" y="{ly:.1}" text-anchor="middle" fill="#374151">{}°</text>"##, k * 30);
+        let _ = write!(s, r##"<text x="{lx:.1}" y="{ly:.1}" text-anchor="middle" fill="nm:sub">{}°</text>"##, k * 30);
     }
     let id = super::fnv(fig.series.iter().flat_map(|s| s.x.iter().chain(&s.y)).map(|v| v.to_bits()).chain([top.to_bits()]));
     let _ = write!(s, r#"<clipPath id="p{id:x}"><circle cx="{cx:.1}" cy="{cy:.1}" r="{:.1}"/></clipPath><g clip-path="url(#p{id:x})">"#, r + 1.0);
@@ -63,6 +63,6 @@ pub(crate) fn draw(fig: &Figure, s: &mut String, top: f64, w: f64, h: f64) {
     let lw = super::legend_width(&fig.legend_entries());
     fig.draw_legend(s, cx + r + 30.0, top + head, lw + 8.0, h - head);
     if let Some(t) = &fig.title {
-        s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 24.0), 15.0, Anchor::Middle, "#111827", r#" font-weight="600""#));
+        s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 24.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
     }
 }

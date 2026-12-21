@@ -95,7 +95,7 @@ pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String, cmap: Colormap) {
                     let pad = if many { 0.3 } else { 0.0 };
                     let _ = write!(s, r#"<rect x="{x:.2}" y="{y:.2}" width="{:.2}" height="{:.2}" fill="{col}"/>"#, w + pad, h + pad);
                     if f.annotate && v.is_finite() {
-                        let fg = if cmap.is_dark(norm(v)) { "#ffffff" } else { "#111827" };
+                        let fg = if cmap.is_dark(norm(v)) { "#ffffff" } else { "#111111" };
                         let size = (w.min(h) * 0.32).clamp(7.0, 12.0);
                         let _ = write!(
                             s,
@@ -203,12 +203,12 @@ pub(crate) fn colorbar(s: &mut String, cb: &Colorbar, x: f64, top: f64, h: f64, 
             let _ = write!(s, r#"</linearGradient><rect x="{x:.1}" y="{top:.1}" width="{w}" height="{h:.1}" fill="url(#g{id:x})"/>"#);
         }
     }
-    let _ = write!(s, r##"<rect class="colorbar" x="{x:.1}" y="{top:.1}" width="{w}" height="{h:.1}" fill="none" stroke="#9ca3af"/>"##);
+    let _ = write!(s, r##"<rect class="colorbar" x="{x:.1}" y="{top:.1}" width="{w}" height="{h:.1}" fill="none" stroke="nm:frame"/>"##);
     for t in ticks(lo, hi, 6) {
         let y = y_of(t);
         let _ = write!(
             s,
-            r##"<line x1="{:.1}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="#374151"/><text x="{:.1}" y="{:.1}" fill="#374151">{}</text>"##,
+            r##"<line x1="{:.1}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="nm:sub"/><text x="{:.1}" y="{:.1}" fill="nm:sub">{}</text>"##,
             x + w,
             x + w + 3.0,
             x + w + 6.0,

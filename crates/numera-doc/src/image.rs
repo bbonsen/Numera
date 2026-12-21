@@ -122,7 +122,7 @@ mod tests {
         let mut it = numera_core::interp::Interpreter::new();
         let (_, err) = it.run("x = linspace(0, 1, 20); plot(x, x.^2); title(\"$y = x^2$\"); xlabel(\"x\")");
         assert!(err.is_none());
-        it.take_figures()[0].to_svg()
+        it.take_figures()[0].to_svg_export()
     }
 
     #[test]

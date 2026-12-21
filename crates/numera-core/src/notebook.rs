@@ -88,7 +88,7 @@ pub fn run(src: &str, interp: &mut Interpreter, fig_dir: &Path, fig_link: &str) 
             for fig in interp.take_figures() {
                 fig_n += 1;
                 std::fs::create_dir_all(fig_dir)?;
-                std::fs::write(fig_dir.join(format!("fig{fig_n}.svg")), fig.to_svg())?;
+                std::fs::write(fig_dir.join(format!("fig{fig_n}.svg")), fig.to_svg_export())?;
                 let alt = fig.title.clone().or_else(|| fig.math.clone()).unwrap_or_else(|| format!("Figure {fig_n}"));
                 let _ = writeln!(block, "\n![{alt}]({fig_link}/fig{fig_n}.svg)");
             }
