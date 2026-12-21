@@ -74,7 +74,7 @@ pub struct Linearization {
 fn delay_elems(c: &Compiled) -> Vec<(usize, usize, f64)> {
     let mut v = Vec::new();
     for (i, b) in c.model.blocks.iter().enumerate() {
-        if let BlockKind::TransportDelay { delay, .. } = b.kind {
+        if let BlockKind::TransportDelay { delay, .. } | BlockKind::VariableDelay { max_delay: delay, .. } = b.kind {
             for k in 0..c.width(i) {
                 v.push((i, k, delay));
             }
@@ -98,7 +98,7 @@ pub fn initial_op(c: &Compiled) -> OpPoint {
     let delays = delay_elems(c)
         .iter()
         .map(|&(i, k, _)| match &c.model.blocks[i].kind {
-            BlockKind::TransportDelay { initial, .. } => initial.get(k),
+            BlockKind::TransportDelay { initial, .. } | BlockKind::VariableDelay { initial, .. } => initial.get(k),
             _ => unreachable!(),
         })
         .collect();
@@ -117,6 +117,8 @@ pub fn snapshot(model: &Model, t: f64) -> Result<OpPoint, String> {
         .iter()
         .map(|&(i, k, d)| match &c.model.blocks[i].kind {
             BlockKind::TransportDelay { initial, .. } => delayed(&rs.delay_hist[&i][k], t - d, initial.get(k)),
+            // a steady state: the delay holds its latest input
+            BlockKind::VariableDelay { initial, .. } => rs.delay_hist[&i][k].back().map_or(initial.get(k), |p| p.1),
             _ => unreachable!(),
         })
         .collect();
@@ -530,7 +532,15 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
         | BlockKind::Inport { .. }
         | BlockKind::FromWorkspace { .. }
         | BlockKind::FromFile { .. }
+        | BlockKind::RandomNumber { .. }
+        | BlockKind::SignalBuilder { .. }
         | BlockKind::Scope
+        | BlockKind::XyScope
+        | BlockKind::Terminator
+        | BlockKind::ToWorkspace { .. }
+        | BlockKind::ToFile { .. }
+        | BlockKind::Display { .. }
+        | BlockKind::Led { .. }
         | BlockKind::Outport
         | BlockKind::Sign
         | BlockKind::Relay { .. }
@@ -696,6 +706,37 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
             unit_delay: false,
             states: vec![],
         },
+        BlockKind::VariableDelay { max_delay, .. } => {
+            let d = c.variable_delay(u(1, 0), *max_delay);
+            notes.push(format!("{id}: linearized as a fixed delay of {d} (the value of its delay input)"));
+            Lin {
+                ins: (0..w).map(|k| inp(0, k)).collect(),
+                outs: (0..w).map(out).collect(),
+                a: Matrix::zeros(0, 0),
+                b: Matrix::zeros(0, w),
+                c: Matrix::zeros(w, 0),
+                d: Matrix::zeros(w, w),
+                ts: 0.0,
+                delay: Some(d),
+                unit_delay: false,
+                states: vec![],
+            }
+        }
+        BlockKind::Derivative { c: Some(tc) } => {
+            // s / (c s + 1): x' = (u - x)/c, y = (u - x)/c
+            let mut bl = Builder::new((0..w).map(out).collect(), w);
+            for k in 0..w {
+                bl.a.push((k, k, -1.0 / tc));
+                bl.b.push((k, inp(0, k), 1.0 / tc));
+                bl.c.push((k, k, -1.0 / tc));
+                bl.d.push((k, inp(0, k), 1.0 / tc));
+            }
+            bl.finish(0.0, state_names(id, w))
+        }
+        BlockKind::Derivative { c: None } => {
+            notes.push(format!("{id}: a derivative linearizes to zero unless c is set (then s/(c·s + 1))"));
+            return Ok(None);
+        }
         BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } => {
             let g = if let BlockKind::DiscreteIntegrator { k, .. } = b.kind { Some(k * ts) } else { None };
             let mut bl = Builder::new((0..w).map(out).collect(), w);

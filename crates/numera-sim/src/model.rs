@@ -571,6 +571,17 @@ pub struct Transition {
     pub action: Option<String>,
 }
 
+/// Distribution of a `random_number` block.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Distribution {
+    /// Gaussian with `mean` and `variance`.
+    #[default]
+    Normal,
+    /// Uniform between `min` and `max`.
+    Uniform,
+}
+
 /// Which zero crossings of an integrator's reset input reset its state.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -606,6 +617,35 @@ pub enum BlockKind {
     /// the width); in firmware it is `model_U.<id>`. Inside a subsystem it is the subsystem's
     /// next input port.
     Inport { #[serde(default)] value: Vals },
+    /// A new random number every `ts` (default: the model's `dt`), held in between. The
+    /// sequence depends only on `seed`, so a run can be repeated exactly.
+    RandomNumber {
+        #[serde(default)]
+        distribution: Distribution,
+        #[serde(default)]
+        mean: f64,
+        #[serde(default = "one")]
+        variance: f64,
+        #[serde(default = "minus_one")]
+        min: f64,
+        #[serde(default = "one")]
+        max: f64,
+        #[serde(default)]
+        seed: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts: Option<f64>,
+    },
+    /// A signal drawn as points (`time`, `values`), joined by straight lines (`interp`
+    /// "linear") or held (`interp` "previous"); a time written twice makes a jump. `values`
+    /// is a vector for one signal or one row per signal (a vector output).
+    SignalBuilder {
+        time: Vec<f64>,
+        values: MatParam,
+        #[serde(default)]
+        interp: Interp,
+        #[serde(default)]
+        extrap: Extrap,
+    },
     // math; element-wise on vector signals, a scalar input applying to every element
     /// Element-wise gain: a number or one gain per element.
     Gain { k: Vals },
@@ -774,11 +814,25 @@ pub enum BlockKind {
     // continuous dynamics
     /// With `reset`, the integrator has three inputs: the derivative, a reset trigger and the
     /// value the state is set to when the trigger crosses zero in the given direction.
+    ///
+    /// `lower` and `upper` limit the state: at a limit it stops while the input pushes it
+    /// further out (the editor's "limited integrator" is this block with limits).
+    #[serde(alias = "limited_integrator")]
     Integrator {
         #[serde(default)]
         x0: Vals,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reset: Option<Reset>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lower: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upper: Option<f64>,
+    },
+    /// du/dt, estimated from the input at the last time point: (u(t) − u(t₀)) / (t − t₀);
+    /// 0 at the start. Linearized as s/(c·s + 1) when `c` is given.
+    Derivative {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        c: Option<f64>,
     },
     TransferFn { num: Vec<f64>, den: Vec<f64> },
     /// x' = A x + B u, y = C x + D u. MIMO: B is n×m, C is p×n and D is p×m for an input
@@ -797,6 +851,14 @@ pub enum BlockKind {
     /// A pure time delay: y(t) = u(t - delay), `initial` before that.
     TransportDelay {
         delay: f64,
+        #[serde(default)]
+        initial: Vals,
+    },
+    /// A delay set by the second input: y(t) = u(t − d(t)), with d held between 0 (one step
+    /// for fixed-step solvers) and `max_delay`; `initial` before the input has been seen.
+    VariableDelay {
+        #[serde(default = "one")]
+        max_delay: f64,
         #[serde(default)]
         initial: Vals,
     },
@@ -1026,6 +1088,23 @@ pub enum BlockKind {
     },
     // sinks
     Scope,
+    /// Plots its second input against its first.
+    XyScope,
+    /// Ends a signal that is not used, so it needs no other sink.
+    Terminator,
+    /// After a simulation, puts its input into the workspace as the matrix [t, u1, u2, …]
+    /// (a `from_workspace` block plays it back); `name` defaults to the block id.
+    ToWorkspace {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
+    },
+    /// After a simulation, writes its input to a CSV file: a header line `t,id` (or
+    /// `t,id[1],…`), then one line per time point. A relative path is relative to the model
+    /// file; the default is `<id>.csv`.
+    ToFile {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        file: String,
+    },
     /// Shows the input's value in the editor (simulation only, not in generated code).
     Display {
         /// Significant digits shown.
@@ -1066,6 +1145,14 @@ impl BlockKind {
             BlockKind::Backlash { .. } => "backlash",
             BlockKind::RateLimiter { .. } => "rate_limiter",
             BlockKind::Inport { .. } => "inport",
+            BlockKind::RandomNumber { .. } => "random_number",
+            BlockKind::SignalBuilder { .. } => "signal_builder",
+            BlockKind::Derivative { .. } => "derivative",
+            BlockKind::VariableDelay { .. } => "variable_delay",
+            BlockKind::XyScope => "xy_scope",
+            BlockKind::Terminator => "terminator",
+            BlockKind::ToWorkspace { .. } => "to_workspace",
+            BlockKind::ToFile { .. } => "to_file",
             BlockKind::Gain { .. } => "gain",
             BlockKind::Sum { .. } => "sum",
             BlockKind::Product => "product",
@@ -1119,6 +1206,8 @@ impl BlockKind {
             | BlockKind::Pulse { .. }
             | BlockKind::FromWorkspace { .. }
             | BlockKind::FromFile { .. }
+            | BlockKind::RandomNumber { .. }
+            | BlockKind::SignalBuilder { .. }
             | BlockKind::Inport { .. } => 0,
             BlockKind::DigitalIn { sim_input, .. } | BlockKind::AnalogIn { sim_input, .. } | BlockKind::Encoder { sim_input, .. } => *sim_input as usize,
             BlockKind::CanReceive { sim_input, signals, .. } => if *sim_input { signals.len() } else { 0 },
@@ -1132,7 +1221,7 @@ impl BlockKind {
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
             BlockKind::Logic { op: LogicOp::Not, .. } => 1,
             BlockKind::Logic { inputs, .. } => *inputs,
-            BlockKind::Relational { .. } | BlockKind::Lookup2d { .. } => 2,
+            BlockKind::Relational { .. } | BlockKind::Lookup2d { .. } | BlockKind::VariableDelay { .. } | BlockKind::XyScope => 2,
             BlockKind::Sum { signs } => signs.chars().filter(|c| matches!(c, '+' | '-')).count(),
             BlockKind::Product => 2,
             BlockKind::Switch { .. } => 3,
@@ -1146,7 +1235,8 @@ impl BlockKind {
     /// Number of output ports.
     pub fn n_outputs(&self) -> usize {
         match self {
-            BlockKind::Scope | BlockKind::Display { .. } | BlockKind::Led { .. } | BlockKind::Outport | BlockKind::DigitalOut { .. } | BlockKind::PwmOut { .. } | BlockKind::CanTransmit { .. } | BlockKind::SerialTransmit { .. } | BlockKind::I2cWrite { .. } | BlockKind::SpiWrite { .. } => 0,
+            BlockKind::Scope | BlockKind::XyScope | BlockKind::Terminator | BlockKind::ToWorkspace { .. } | BlockKind::ToFile { .. } => 0,
+            BlockKind::Display { .. } | BlockKind::Led { .. } | BlockKind::Outport | BlockKind::DigitalOut { .. } | BlockKind::PwmOut { .. } | BlockKind::CanTransmit { .. } | BlockKind::SerialTransmit { .. } | BlockKind::I2cWrite { .. } | BlockKind::SpiWrite { .. } => 0,
             BlockKind::CanReceive { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
             BlockKind::SerialReceive { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
             BlockKind::I2cRead { signals, status, .. } | BlockKind::SpiRead { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
@@ -1169,7 +1259,8 @@ impl BlockKind {
             | BlockKind::Zoh { ts }
             | BlockKind::RateLimiter { ts, .. }
             | BlockKind::DiscreteTf { ts, .. }
-            | BlockKind::Chart { ts, .. } => Some(ts.unwrap_or(default_dt)),
+            | BlockKind::Chart { ts, .. }
+            | BlockKind::RandomNumber { ts, .. } => Some(ts.unwrap_or(default_dt)),
             BlockKind::Script { ts: Some(ts), .. } => Some(*ts),
             _ => None,
         }

@@ -337,3 +337,34 @@ fn generated_c_matches_simulation_state_charts() {
         }
     }
 }
+
+/// Random numbers, a signal builder, a derivative, a variable delay and a limited
+/// integrator with reset; the sinks that only matter in simulation are left out of the C.
+#[test]
+fn generated_c_matches_simulation_more_blocks() {
+    for solver in ["rk4", "euler"] {
+        let m = parse_model(&r#"{"name":"more","dt":0.005,"t_end":2,"solver":"SOLVER",
+          "blocks":[
+            {"id":"rn","type":"random_number","mean":0.5,"variance":2,"seed":3,"ts":0.02},
+            {"id":"ru","type":"random_number","distribution":"uniform","min":-1,"max":2,"seed":11},
+            {"id":"sb","type":"signal_builder","time":[0,0.5,0.5,1.5],"values":[[0,1,3,-1],[2,2,0,0]]},
+            {"id":"dm","type":"demux","outputs":2},
+            {"id":"s","type":"sine","frequency":1.5},
+            {"id":"der","type":"derivative"},
+            {"id":"dly","type":"ramp","slope":0.2},
+            {"id":"vd","type":"variable_delay","max_delay":0.3,"initial":0.7},
+            {"id":"tr","type":"ramp","slope":1},{"id":"th","type":"constant","value":1.2},
+            {"id":"trig","type":"sum","signs":"+-"},
+            {"id":"li","type":"limited_integrator","lower":-0.3,"upper":0.4,"reset":"rising"},
+            {"id":"term","type":"terminator"},{"id":"xy","type":"xy_scope"},{"id":"ws","type":"to_workspace"},
+            {"id":"o1","type":"outport"},{"id":"o2","type":"outport"},{"id":"o3","type":"outport"},
+            {"id":"o4","type":"outport"},{"id":"o5","type":"outport"},{"id":"o6","type":"outport"}],
+          "connections":[["rn","o1"],["ru","o2"],["sb","dm"],["dm:1","o3"],["dm:2","term"],
+            ["s","der"],["der","o4"],["s","vd"],["dly","vd:2"],["vd","o5"],
+            ["tr","trig"],["th","trig:2"],["s","li"],["trig","li:2"],["dm:2","li:3"],["li","o6"],
+            ["s","xy"],["der","xy:2"],["vd","ws"]]}"#
+            .replace("SOLVER", solver))
+        .unwrap();
+        check_sil(&m, &format!("more_{solver}"));
+    }
+}

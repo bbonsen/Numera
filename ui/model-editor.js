@@ -21,13 +21,19 @@
       pulse: { amplitude: 1, period: 1, duty: 0.5, delay: 0 },
       from_workspace: { data: [[0, 0], [1, 1], [2, 0]], interp: "linear", extrap: "clip" },
       from_file: { file: "data.csv", interp: "linear", extrap: "clip" },
+      signal_builder: { time: [0, 1, 1, 3, 4], values: [0, 0, 1, 1, 0], interp: "linear" },
+      random_number: { distribution: "normal", mean: 0, variance: 1, min: -1, max: 1, seed: 0 },
     }],
     ["Scopes & ports", {
       scope: {},
+      xy_scope: {},
       display: { digits: 4 },
       led: { style: "onoff", threshold: 0.5, colors: ["#3a3f4b", "#2fd15a"] },
       inport: { value: 0 },
       outport: {},
+      to_workspace: { name: "" },
+      to_file: { file: "" },
+      terminator: {},
       subsystem: {
         blocks: [
           { id: "in1", pos: [40, 60], type: "inport", value: 0 },
@@ -54,10 +60,13 @@
     }],
     ["Continuous", {
       integrator: { x0: 0 },
+      limited_integrator: { x0: 0, lower: -1, upper: 1, reset: "rising" },
+      derivative: {},
       transfer_fn: { num: [1], den: [1, 1] },
       state_space: { a: [[-1]], b: [1], c: [1], d: 0 },
       pid: { kp: 1, ki: 0, kd: 0, n: 100 },
       transport_delay: { delay: 0.1, initial: 0 },
+      variable_delay: { max_delay: 1, initial: 0 },
     }],
     ["Discrete", {
       unit_delay: { x0: 0 },
@@ -106,7 +115,9 @@
     constant: "Constant", step: "Step", sine: "Sine", ramp: "Ramp", inport: "Inport",
     gain: "Gain", sum: "Sum", product: "Product", abs: "Abs", sign: "Sign",
     saturation: "Saturation", switch: "Switch", relay: "Relay",
-    integrator: "Integrator", transfer_fn: "Transfer fn", state_space: "State space", pid: "PID", transport_delay: "Transport delay",
+    integrator: "Integrator", limited_integrator: "Limited integrator", derivative: "Derivative", variable_delay: "Variable delay",
+    signal_builder: "Signal builder", random_number: "Random number", xy_scope: "XY scope", terminator: "Terminator",
+    to_workspace: "To workspace", to_file: "To file", transfer_fn: "Transfer fn", state_space: "State space", pid: "PID", transport_delay: "Transport delay",
     unit_delay: "Unit delay", discrete_integrator: "Discrete integrator", zoh: "Zero-order hold", discrete_tf: "Discrete tf",
     scope: "Scope", outport: "Outport", subsystem: "Subsystem", display: "Display", led: "LED",
     multiport_switch: "Multiport switch",
@@ -128,6 +139,16 @@
     pulse: "repeating rectangular pulse, square wave, PWM",
     from_workspace: "signal from a variable or table",
     from_file: "signal from a CSV file",
+    signal_builder: "a signal drawn as points: ramps and jumps, test input, profile",
+    random_number: "new random value every sample: noise, normal or uniform, seed",
+    xy_scope: "plots one input against the other, phase plane, Lissajous",
+    to_workspace: "puts its input into a workspace variable after the run, log",
+    to_file: "writes its input to a CSV file after the run, log",
+    terminator: "ends a signal that is not used",
+    limited_integrator: "1/s held between limits, anti-windup, with reset",
+    derivative: "du/dt, rate of change",
+    transport_delay: "the input some time ago, dead time",
+    variable_delay: "the input some time ago, the time set by a second input",
     scope: "plots its input",
     display: "shows the value of its input, number readout",
     led: "a lamp: on/off, or a colour per value, indicator",
@@ -211,6 +232,16 @@
     mux: path("M3 6h9M3 12h9M3 18h9M14 12h7") + '<rect class="solid" x="11.5" y="3" width="2.5" height="18"/>',
     demux: path("M12 6h9M12 12h9M12 18h9M3 12h7") + '<rect class="solid" x="10" y="3" width="2.5" height="18"/>',
     integrator: path("M16.5 4.5c-2.5-1.5-4 0-4.3 3l-.9 9c-.3 3-1.8 4.5-4.3 3"),
+    limited_integrator: '<path class="ax" d="M3 3.5h18M3 20.5h18"/>' + path("M16.5 6c-2.5-1.3-4 0-4.3 2.6l-.8 7c-.3 2.6-1.8 3.9-4.3 2.6"),
+    derivative: label("d/dt", 15.5, 9),
+    transport_delay: AXES + path("M4 17h7V8h9") + '<path class="ax" d="M4 8h4"/>',
+    variable_delay: AXES + path("M4 17h7V8h9") + path("M5 21h6M9 19.5 11 21l-2 1.5"),
+    signal_builder: AXES + path("M4 16h4l3-8h3v5h6") + '<circle class="solid" cx="8" cy="16" r="1.2"/><circle class="solid" cx="11" cy="8" r="1.2"/><circle class="solid" cx="14" cy="8" r="1.2"/><circle class="solid" cx="14" cy="13" r="1.2"/>',
+    random_number: AXES + path("M4 13l2-4 2 7 2-9 2 6 2-3 2 5 2-8 2 4"),
+    xy_scope: '<rect x="3" y="4" width="18" height="16" rx="2.5"/>' + path("M12 7c4 0 6 2.2 6 5s-2 5-6 5-6-2.2-6-5 2-5 6-5z"),
+    terminator: path("M3 12h9M12 6v12M15.5 8.5v7M19 10.5v3"),
+    to_workspace: path("M2 12h7M6.5 9.5 9 12l-2.5 2.5M10 5h11v14H10zM10 9.5h11M10 14.5h11M15.5 5v14"),
+    to_file: path("M10 4h6l4 4v12H10zM16 4v4h4M2 12h7M6.5 9.5 9 12l-2.5 2.5"),
     transfer_fn: ratio("1", "s+1"),
     state_space: path("M7 4H4v16h3M17 4h3v16h-3") + '<circle class="solid" cx="9" cy="9" r="1"/><circle class="solid" cx="15" cy="9" r="1"/><circle class="solid" cx="9" cy="15" r="1"/><circle class="solid" cx="15" cy="15" r="1"/>',
     pid: '<rect x="1.5" y="5" width="21" height="14" rx="2.5"/>' + label("PID", 15.5, 9.5),
@@ -245,8 +276,9 @@
   };
   const iconSvg = (type) => `<svg class="me-icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[type] || ICONS.subsystem}</svg>`;
   // blocks without a value worth reading show their icon in the diagram instead
-  const ICON_ONLY = new Set(["scope", "inport", "outport", "product", "abs", "sign", "mux", "demux", "zoh", "state_space"]);
-  const DISCRETE = new Set(["unit_delay", "discrete_integrator", "zoh", "discrete_tf", "rate_limiter", "chart"]);
+  const ICON_ONLY = new Set(["scope", "xy_scope", "terminator", "derivative", "inport", "outport", "product", "abs", "sign", "mux", "demux", "zoh", "state_space"]);
+  const DISCRETE = new Set(["unit_delay", "discrete_integrator", "zoh", "discrete_tf", "rate_limiter", "chart", "random_number"]);
+  const isIntegrator = (b) => b.type === "integrator" || b.type === "limited_integrator";
   // parameters chosen from a list
   const OPTIONS = {
     function: [["min", "min"], ["max", "max"]],
@@ -256,6 +288,7 @@
     "relational.op": ["<", "<=", ">", ">=", "==", "!="].map((o) => [o, o]),
     "logic.op": ["and", "or", "xor", "not", "nand", "nor"].map((o) => [o, o]),
     "led.style": [["onoff", "on/off"], ["levels", "a colour per value"]],
+    distribution: [["normal", "normal (Gaussian)"], ["uniform", "uniform"]],
   };
   // a number or a vector (one value per element of a vector signal)
   const isVals = (b, k) => (k === "value" && !b.type.endsWith("_in")) || (k === "x0" && b.type !== "rate_limiter" && b.type !== "state_space") || (k === "k" && b.type === "gain");
@@ -316,6 +349,19 @@
     signals: "one per line as in a DBC file: name : start|length@order sign (scale,offset) — @1 Intel, @0 Motorola; + unsigned, - signed",
     script_ts: "sample time in s; empty: evaluated continuously (no state)",
     expr: "a number, or an expression of workspace variables such as 2*Kp",
+    "signal_builder.time": "the times of the points, increasing; write a time twice for a jump: 0 1 1 3",
+    "signal_builder.values": "one value per time; rows separated by ; for several signals (a vector output)",
+    "signal_builder.interp": "linear joins the points with straight lines, previous holds each value",
+    seed: "the same seed gives the same numbers in every run",
+    variance: "the spread: the square of the standard deviation",
+    "random_number.ts": "a new number every ts seconds (empty: the model's dt)",
+    lower: "the state stops here while the input pushes it further down",
+    upper: "the state stops here while the input pushes it further up",
+    "derivative.c": "for Linearize: the derivative becomes s/(c·s + 1); empty: zero",
+    max_delay: "longest delay in s; the delay input is held between one step and this",
+    "variable_delay.initial": "the output until the input of that long ago is known",
+    "to_workspace.name": "the variable, a matrix [t u1 u2 …]; empty: the block's name",
+    "to_file.file": "CSV with a header line, relative to the model file; empty: the block's name .csv",
   };
   const isName = (s) => /^[A-Za-z][A-Za-z0-9_]*$/.test(s) && !s.includes("__");
   const SS_MATS = new Set(["a", "b", "c", "d"]);
@@ -330,7 +376,9 @@
       case "multiport_switch": return (b.inputs ?? 2) + 1;
       case "logic": return b.op === "not" ? 1 : b.inputs ?? 2;
       case "switch": return 3;
-      case "integrator": return b.reset ? 3 : 1;
+      case "integrator": case "limited_integrator": return b.reset ? 3 : 1;
+      case "variable_delay": case "xy_scope": return 2;
+      case "signal_builder": case "random_number": return 0;
       case "subsystem": return (b.blocks || []).filter((x) => x.type === "inport").length;
       case "from_workspace": case "from_file": return 0;
       case "digital_in": case "analog_in": case "encoder": return b.sim_input ? 1 : 0;
@@ -345,7 +393,7 @@
   const inEvents = (b) => (b.events || []).filter((e) => !e.scope || e.scope === "input");
   const outEvents = (b) => (b.events || []).filter((e) => e.scope === "output");
   const nOutputs = (b) => {
-    if (["scope", "display", "led", "outport", "digital_out", "pwm_out", "can_transmit", "serial_transmit", "i2c_write", "spi_write"].includes(b.type)) return 0;
+    if (["scope", "xy_scope", "terminator", "to_workspace", "to_file", "display", "led", "outport", "digital_out", "pwm_out", "can_transmit", "serial_transmit", "i2c_write", "spi_write"].includes(b.type)) return 0;
     if (["can_receive", "serial_receive", "i2c_read", "spi_read"].includes(b.type)) return (b.signals || []).length + (b.status ? 2 : 0);
     if (b.type === "encoder") return 2;
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
@@ -357,7 +405,9 @@
   const inLabels = (b) => {
     if (b.type === "switch") return ["u1", "ctl", "u3"];
     if (b.type === "multiport_switch") return ["sel", ...Array.from({ length: b.inputs ?? 2 }, (_, i) => String(i + 1))];
-    if (b.type === "integrator" && b.reset) return ["u", "rst", "x0"];
+    if (isIntegrator(b) && b.reset) return ["u", "rst", "x0"];
+    if (b.type === "variable_delay") return ["u", "d"];
+    if (b.type === "xy_scope") return ["x", "y"];
     if (b.type === "lookup2d") return ["row", "col"];
     if (b.type === "script") return b.inputs || [];
     if (b.type === "chart") return [...(b.inputs || []), ...inEvents(b).map((e) => "⚡" + e.name)];
@@ -414,6 +464,13 @@
       case "switch": return `ctl ≥ ${fmt(b.threshold ?? 0)}`;
       case "relay": return `on ≥${fmt(b.on_point ?? 0)} off ≤${fmt(b.off_point ?? 0)}`;
       case "integrator": return b.reset ? "1/s ↺" : "1/s";
+      case "limited_integrator": return `1/s [${fmt(b.lower ?? -1)}, ${fmt(b.upper ?? 1)}]${b.reset ? " ↺" : ""}`;
+      case "derivative": return "du/dt";
+      case "variable_delay": return `delay ≤ ${fmt(b.max_delay ?? 1)} s`;
+      case "signal_builder": return Array.isArray(b.time) ? `${b.time.length} points` : String(b.time ?? "");
+      case "random_number": return b.distribution === "uniform" ? `U[${fmt(b.min ?? -1)}, ${fmt(b.max ?? 1)}]` : `N(${fmt(b.mean ?? 0)}, ${fmt(b.variance ?? 1)})`;
+      case "to_workspace": return `→ ${b.name || b.id}`;
+      case "to_file": return `→ ${String(b.file || b.id + ".csv").split(/[\\/]/).pop()}`;
       case "transfer_fn": return `${poly(b.num, "s")} / ${poly(b.den, "s")}`;
       case "discrete_tf": return `${poly(b.num, "z")} / ${poly(b.den, "z")}`;
       case "state_space": return `ẋ = Ax + Bu`;
@@ -1481,7 +1538,8 @@
       if (b.type.startsWith("can_")) canProps(box, b, d);
       if (b.type.startsWith("i2c_") || b.type.startsWith("spi_")) busProps(box, b, d);
       // edited above
-      const own = new Set([...(b.type === "led" ? ["colors"] : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
+      const own = new Set([...(b.type === "led" ? ["colors"] : []), "reset",
+        ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
         ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
       if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "ts", "reset", "shape", "second_in", "rotation"].includes(k) && !keys.includes(k)) keys.push(k);
@@ -1499,6 +1557,12 @@
             const v = orExpr((x) => { const r = parseVec(x); if (!r.length) throw new Error("not a number"); return r; })(s);
             mutate(() => (b[k] = Array.isArray(v) && v.length === 1 ? v[0] : v));
           }, { hint: PARAM_HINT[k] || PARAM_HINT.expr });
+        } else if (b.type === "signal_builder" && k === "values") {
+          field(box, k, vecText(val), (s) => { const m = orExpr((x) => (x.includes(";") ? parseMat(x) : parseVec(x)))(s); mutate(() => (b[k] = m)); },
+            { hint: PARAM_HINT[`${b.type}.${k}`] });
+        } else if (b.type === "derivative" && k === "c") {
+          field(box, k, val ?? "", (s) => { const v = s.trim() === "" ? undefined : parseNum(s); if (v !== undefined && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "c", v)); },
+            { placeholder: "none", hint: PARAM_HINT["derivative.c"] });
         } else if (b.type === "state_space" && SS_MATS.has(k)) {
           // a number, a vector or rows separated by ;
           field(box, k, vecText(val), (s) => {
@@ -1543,7 +1607,11 @@
             { options: [["bottom", "on the bottom"], ["top", "on the top"]], hint: nInputs(b) === 3 ? "the third input takes the other side" : undefined });
         }
       }
-      if (b.type === "integrator") {
+      if (b.type === "derivative" && !("c" in b)) {
+        field(box, "c", "", (s) => { const v = s.trim() === "" ? undefined : parseNum(s); if (v !== undefined && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "c", v)); },
+          { placeholder: "none", hint: PARAM_HINT["derivative.c"] });
+      }
+      if (isIntegrator(b)) {
         field(box, "reset", b.reset ?? "", (v) => mutate(() => { if (v) b.reset = v; else delete b.reset; }),
           { options: [["", "none"], ["rising", "rising"], ["falling", "falling"], ["either", "either"]], hint: PARAM_HINT.reset });
       }
@@ -2419,7 +2487,7 @@
     // another tab shown while the run starts: the run belongs to the diagram it started from
     const elsewhere = () => (st.model === model ? null : tabs.find((t) => t.s?.model === model)?.s);
     try {
-      job = (await call("simulate_model_start", { model })).job;
+      job = (await call("simulate_model_start", { model, path: st.path || undefined })).job;
     } catch (e) {
       const other = elsewhere();
       if (other) { Object.assign(other, { result: null, live: null, error: String(e), resultsShown: true }); return; }
@@ -2472,6 +2540,7 @@
           st.result = p;
           st.live = null;
           if (st.chart) renderDiagram();
+          if (p.saved?.length) window.NumeraApp?.refreshVariables?.();
           break;
         }
         if (p.figures.length || (st.chart && p.charts && Object.keys(p.charts).length)) {
@@ -2623,7 +2692,8 @@
         const fig = el("figure", { style: "margin:0" }, grid);
         fig.innerHTML = f; // produced by Numera's own SVG renderer
       }
-      if (!r.figures.length) el("div", { class: "empty" }, body, "Add a scope or outport block to see signals here.");
+      if (r.saved?.length) el("div", { class: "info" }, body, `Saved: ${r.saved.join(" · ")}`);
+      if (!r.figures.length && !r.saved?.length) el("div", { class: "empty" }, body, "Add a scope or outport block to see signals here.");
     } else if (st.resultTab === "live") {
       renderTuning(body);
     } else if (st.resultTab === "linear") {
@@ -3087,7 +3157,180 @@
     else simulateButton();
   }
 
+  // ------------------------------------------------------------ changes proposed by the assistant
+  // The assistant proposes a change as JSON operations (see chat.js); the chat shows each one,
+  // checked against the diagram, and nothing changes until the user clicks Apply. Applying is
+  // one undo step.
+  const ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  const FIXED_KEYS = new Set(["id", "type", "pos", "size", "blocks", "connections"]);
+  // parameters that hold Numera code, run when the diagram is simulated
+  const CODE_KEYS = new Set(["code", "states", "transitions", "init_code"]);
+  const showVal = (v) => (typeof v === "string" ? v : JSON.stringify(v));
+  const showParams = (p) => Object.entries(p || {}).map(([k, v]) => `${k} = ${v === null ? "(default)" : showVal(v)}`).join(", ");
+  const diagramAt = (model, path) => {
+    let d = model;
+    for (const id of path) {
+      d = d?.blocks?.find((b) => b.id === id);
+      if (!d || d.type !== "subsystem") return null;
+    }
+    return d;
+  };
+  /**
+   * Run `edit` = { summary, changes: [op…] } on `model` (changed in place). Returns one line per
+   * operation: { text, error?, warn? }, and the ids of removed blocks by subsystem path.
+   */
+  function runEdit(model, edit) {
+    const lines = [];
+    const removed = [];
+    const placed = []; // [diagram, block, near]
+    const ops = Array.isArray(edit?.changes) ? edit.changes : [];
+    if (!ops.length) lines.push({ text: "No changes listed.", error: "nothing to apply" });
+    for (const op of ops) {
+      const line = { text: "" };
+      lines.push(line);
+      try {
+        if (!op || typeof op !== "object") throw new Error("not an operation");
+        const path = typeof op.in === "string" && op.in ? op.in.split("/") : [];
+        const d = diagramAt(model, path);
+        const where = path.length ? ` in ${path.join("/")}` : "";
+        if (!d) throw new Error(`no subsystem ${path.join("/")}`);
+        const find = (id) => d.blocks.find((b) => b.id === id);
+        const need = (id) => { const b = find(id); if (!b) throw new Error(`no block “${id}”${where}`); return b; };
+        const params = op.params && typeof op.params === "object" ? op.params : {};
+        for (const k of Object.keys(params)) if (FIXED_KEYS.has(k)) throw new Error(`“${k}” cannot be set this way`);
+        if (Object.keys(params).some((k) => CODE_KEYS.has(k))) line.warn = "sets Numera code that runs when the diagram is simulated";
+        switch (op.op) {
+          case "add": {
+            const type = String(op.type || "");
+            line.text = `Add ${LABEL[type] || type}${op.id ? ` “${op.id}”` : ""}${where}${Object.keys(params).length ? ` (${showParams(params)})` : ""}`;
+            if (!DEFAULTS[type]) throw new Error(`unknown block type “${type}”`);
+            const id = op.id ? String(op.id) : uniqueId(d, type);
+            if (!ID_RE.test(id) || id.includes("__")) throw new Error(`“${id}” is not a valid name`);
+            if (find(id)) throw new Error(`a block “${id}” exists already`);
+            const b = Object.assign({ id, type }, JSON.parse(JSON.stringify(DEFAULTS[type])), JSON.parse(JSON.stringify(params)));
+            for (const k of Object.keys(b)) if (b[k] === null) delete b[k];
+            if (type === "script" || type === "chart") line.warn = "runs Numera code when the diagram is simulated";
+            d.blocks.push(b);
+            placed.push([d, b, typeof op.near === "string" ? op.near : null]);
+            break;
+          }
+          case "remove": {
+            const b = need(op.id);
+            const wires = d.connections.filter(([s, t]) => parseEnd(s).id === b.id || parseEnd(t).id === b.id).length;
+            line.text = `Remove ${LABEL[b.type] || b.type} “${b.id}”${where}${wires ? ` and its ${wires} wire${wires > 1 ? "s" : ""}` : ""}`;
+            d.blocks = d.blocks.filter((x) => x !== b);
+            d.connections = d.connections.filter(([s, t]) => parseEnd(s).id !== b.id && parseEnd(t).id !== b.id);
+            removed.push([...path, b.id].join("__"));
+            break;
+          }
+          case "set": {
+            const b = need(op.id);
+            line.text = `Set ${b.id}${where}: ` + Object.entries(params).map(([k, v]) => `${k} = ${b[k] === undefined ? "" : showVal(b[k]) + " → "}${v === null ? "(default)" : showVal(v)}`).join(", ");
+            if (!Object.keys(params).length) throw new Error("no parameters given");
+            for (const [k, v] of Object.entries(params)) { if (v === null) delete b[k]; else b[k] = JSON.parse(JSON.stringify(v)); }
+            break;
+          }
+          case "connect": {
+            const a = parseEnd(String(op.from || "")), t = parseEnd(String(op.to || ""));
+            line.text = `Connect ${op.from} → ${op.to}${where}`;
+            const sb = need(a.id), tb = need(t.id);
+            if (a.port < 1 || a.port > nOutputs(sb)) throw new Error(`“${sb.id}” has ${nOutputs(sb)} output${nOutputs(sb) === 1 ? "" : "s"}`);
+            if (t.port < 1 || t.port > nInputs(tb)) throw new Error(`“${tb.id}” has ${nInputs(tb)} input${nInputs(tb) === 1 ? "" : "s"}`);
+            const old = d.connections.find(([, x]) => { const e = parseEnd(x); return e.id === tb.id && e.port === t.port; });
+            if (old) line.text += ` (instead of ${old[0]})`;
+            d.connections = d.connections.filter((c) => c !== old);
+            d.connections.push([srcString(sb, a.port), `${tb.id}:${t.port}`]);
+            break;
+          }
+          case "disconnect": {
+            const t = parseEnd(String(op.to || ""));
+            line.text = `Disconnect ${op.from ? `${op.from} → ` : "the wire into "}${op.to}${where}`;
+            const hit = d.connections.filter(([s, x]) => {
+              const e = parseEnd(x);
+              return e.id === t.id && e.port === t.port && (!op.from || normSig(s) === normSig(String(op.from)) || parseEnd(s).id === String(op.from));
+            });
+            if (!hit.length) throw new Error("there is no such wire");
+            d.connections = d.connections.filter((c) => !hit.includes(c));
+            break;
+          }
+          case "rename": {
+            const b = need(op.id);
+            const to = String(op.to || "");
+            line.text = `Rename “${b.id}” to “${to}”${where}`;
+            if (!ID_RE.test(to) || to.includes("__")) throw new Error(`“${to}” is not a valid name`);
+            if (find(to)) throw new Error(`a block “${to}” exists already`);
+            renameBlock(d, b.id, to);
+            b.id = to;
+            break;
+          }
+          default:
+            line.text = `${op.op ?? "?"}`;
+            throw new Error("unknown operation (add, remove, set, connect, disconnect, rename)");
+        }
+      } catch (e) {
+        line.error = e.message;
+      }
+    }
+    // new blocks without a place: next to what they are connected to, else to the right
+    for (const [d, b, near] of placed) {
+      if (Array.isArray(b.pos)) continue;
+      const others = d.blocks.filter((x) => x !== b && Array.isArray(x.pos));
+      const into = d.connections.find(([s, t]) => parseEnd(t).id === b.id && others.some((x) => x.id === parseEnd(s).id));
+      const from = d.connections.find(([s, t]) => parseEnd(s).id === b.id && others.some((x) => x.id === parseEnd(t).id));
+      const nb = near && others.find((x) => x.id === near);
+      let x, y;
+      if (nb || into) { const o = nb || others.find((q) => q.id === parseEnd(into[0]).id); x = o.pos[0] + blockW(o) + 70; y = o.pos[1]; }
+      else if (from) { const o = others.find((q) => q.id === parseEnd(from[1]).id); x = o.pos[0] - blockW(b) - 70; y = o.pos[1]; }
+      else { x = others.length ? Math.max(...others.map((q) => q.pos[0] + blockW(q))) + 70 : 40; y = others.length ? Math.min(...others.map((q) => q.pos[1])) : 40; }
+      const hits = (yy) => others.some((q) => x < q.pos[0] + blockW(q) + 20 && x + blockW(b) + 20 > q.pos[0] && yy < q.pos[1] + blockH(q) + 20 && yy + blockH(b) + 20 > q.pos[1]);
+      while (hits(y)) y += 30;
+      b.pos = [Math.round(x / 10) * 10, Math.round(y / 10) * 10];
+    }
+    return { lines, removed };
+  }
+  /** The tab of the diagram a proposal was made for: { path } or, unsaved, { name }. */
+  function tabFor(target) {
+    if (!target) return -1;
+    return tabs.findIndex((t, i) => {
+      const s = tabState(i);
+      return s?.model && (target.path ? s.path === target.path : !s.path && tabName(s) === target.name);
+    });
+  }
+  /** Check a proposal without changing anything. */
+  function checkProposal(edit, target) {
+    const i = tabFor(target);
+    if (i < 0) return { lines: [], error: `“${target?.name || "the diagram"}” is not open any more` };
+    const r = runEdit(JSON.parse(JSON.stringify(tabState(i).model)), edit);
+    return { lines: r.lines, error: r.lines.some((l) => l.error) ? "fix the marked lines first: ask the assistant again" : null };
+  }
+  /** Apply a proposal the user accepted: one undo step. */
+  function applyProposal(edit, target) {
+    const i = tabFor(target);
+    if (i < 0) return { error: `“${target?.name || "the diagram"}” is not open any more` };
+    switchTab(i);
+    const copy = JSON.parse(JSON.stringify(st.model));
+    const r = runEdit(copy, edit);
+    if (r.lines.some((l) => l.error)) return { error: "the diagram has changed since: ask the assistant again", lines: r.lines };
+    reveal();
+    mutate(() => {
+      st.model = copy;
+      // linearization points of removed blocks go too
+      const keep = (st.model.linearization || []).filter((p) => !r.removed.some((id) => p.signal.startsWith(id) && /^(:|__|$)/.test(p.signal.slice(id.length))));
+      if (keep.length) st.model.linearization = keep; else delete st.model.linearization;
+      st.sel = null;
+    });
+    return { ok: true, lines: r.lines };
+  }
+  /** Block types and their default parameters, for the assistant. */
+  const catalog = () => Object.fromEntries(Object.entries(DEFAULTS).map(([t, p]) => {
+    const b = { type: t, ...JSON.parse(JSON.stringify(p)) };
+    let ports = {};
+    try { ports = { inputs: nInputs(b), outputs: nOutputs(b) }; } catch {}
+    return [t, { label: LABEL[t] || t, ...ports, params: p }];
+  }));
+
   window.NumeraModelEditor = {
+    checkProposal, applyProposal, catalog,
     open, create, blank, save, close, isOpen, hasModel, reveal, hide, drop,
     exportState, stateNow, importState, resume,
     /** The diagram alone, without undo steps and results: what a lost window leaves behind. */
@@ -3095,7 +3338,7 @@
       model: st.model, path: st.path, dirty: st.dirty, stack: [], undo: [], redo: [], codeTab: 0, resultTab: "plots", resultsShown: false,
       others: tabs.map((t, i) => (i === cur || !t.s ? null : { model: t.s.model, path: t.s.path, dirty: t.s.dirty, stack: [], undo: [], redo: [] })).filter(Boolean),
     }),
-    info: () => (st.model ? { name: fileName(), dirty: st.dirty || tabs.some((t, i) => i !== cur && t.s?.dirty), tabs: tabs.length } : null),
+    info: () => (st.model ? { name: fileName(), path: st.path, dirty: st.dirty || tabs.some((t, i) => i !== cur && t.s?.dirty), tabs: tabs.length } : null),
     isModelPath: (p) => /\.nmodel\.json$/i.test(p || ""),
   };
 })();

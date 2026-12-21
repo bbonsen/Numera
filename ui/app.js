@@ -117,6 +117,9 @@ function createCell(kind, source = "") {
   ta.addEventListener("keydown", (e) => onCellKey(e, cell));
   ta.addEventListener("focus", () => select(cell));
   el.addEventListener("mousedown", () => select(cell));
+  // command mode: the cell itself has the focus, not its text (see onCommandKey)
+  el.tabIndex = -1;
+  el.addEventListener("keydown", (e) => { if (e.target === el) onCommandKey(e, cell); });
   $(".run", el).addEventListener("click", () => runCell(cell));
   $(".rendered", el).addEventListener("dblclick", () => editMarkdown(cell, true));
   el.querySelectorAll(".cell-tools button").forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); cellAction(cell, b.dataset.act); }));
@@ -328,8 +331,93 @@ function cellAction(cell, act) {
     setKind(cell, cell.kind === "code" ? "markdown" : "code");
     if (cell.kind === "markdown") editMarkdown(cell, true);
   }
+  if (act === "delete") lastDeleted = { cell, index: i, doc: nb };
   renderNotebook();
   markDirty();
+}
+
+// ---------------------------------------------------------------- keyboard: command mode
+// Esc leaves a cell's text but keeps the cell selected, as in Jupyter: then single keys move
+// between cells and run, add, move or delete them. Enter edits the cell again.
+let lastDeleted = null; // for Z
+let lastD = 0; // D D deletes
+/** Select `cell` in command mode: the cell has the focus, not its text. */
+function commandMode(cell) {
+  if (!cell) return;
+  select(cell);
+  if (cell.kind === "markdown" && cell.el.classList.contains("editing")) editMarkdown(cell, false);
+  cell.el.focus({ preventScroll: true });
+  cell.el.scrollIntoView({ block: "nearest" });
+}
+function editMode(cell) {
+  select(cell);
+  if (cell.kind === "markdown") editMarkdown(cell, true);
+  else $(".source", cell.el).focus();
+}
+/** The selected cell, or the first: what the command-mode keys and commands act on. */
+const currentCell = () => (nb.cells.includes(nb.selected) ? nb.selected : nb.cells[0]);
+const cellCommands = {
+  next: (c) => commandMode(nb.cells[cellIndex(c) + 1] || c),
+  prev: (c) => commandMode(nb.cells[cellIndex(c) - 1] || c),
+  first: () => commandMode(nb.cells[0]),
+  last: () => commandMode(nb.cells[nb.cells.length - 1]),
+  edit: (c) => editMode(c),
+  run: (c) => { runCell(c); commandMode(c); },
+  runNext: (c) => {
+    runCell(c);
+    const i = cellIndex(c);
+    commandMode(nb.cells[i + 1] || insertCell(i + 1, "code", false));
+  },
+  runInsert: (c) => { runCell(c); commandMode(insertCell(cellIndex(c) + 1, "code", false)); },
+  above: (c) => commandMode(insertCell(cellIndex(c), "code", false)),
+  below: (c) => commandMode(insertCell(cellIndex(c) + 1, "code", false)),
+  up: (c) => { cellAction(c, "up"); commandMode(c); },
+  down: (c) => { cellAction(c, "down"); commandMode(c); },
+  toText: (c) => { if (c.kind === "code" && !nb.script) { setKind(c, "markdown"); markDirty(); } commandMode(c); },
+  toCode: (c) => { if (c.kind === "markdown") { c.el.classList.remove("editing"); setKind(c, "code"); markDirty(); } commandMode(c); },
+  remove: (c) => {
+    const i = cellIndex(c);
+    cellAction(c, "delete");
+    commandMode(nb.cells[Math.min(i, nb.cells.length - 1)]);
+  },
+  undelete: () => {
+    const d = lastDeleted;
+    if (!d || d.doc !== nb) return;
+    lastDeleted = null;
+    nb.cells.splice(Math.min(d.index, nb.cells.length), 0, d.cell);
+    renderNotebook();
+    markDirty();
+    commandMode(d.cell);
+  },
+};
+function onCommandKey(e, cell) {
+  if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+    e.preventDefault();
+    return cellCommands[e.key === "ArrowUp" ? "up" : "down"](cell);
+  }
+  if (mod(e) || e.altKey) {
+    if (mod(e) && e.key === "Enter") { e.preventDefault(); e.shiftKey ? runAll() : cellCommands.run(cell); }
+    return; // the window's own shortcuts
+  }
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  const act =
+    k === "ArrowDown" || k === "j" ? "next" :
+    k === "ArrowUp" || k === "k" ? "prev" :
+    k === "Home" ? "first" : k === "End" ? "last" :
+    k === "Enter" ? (e.shiftKey ? "runNext" : "edit") :
+    k === "a" ? "above" : k === "b" ? "below" :
+    k === "m" ? "toText" : k === "y" ? "toCode" :
+    k === "z" ? "undelete" : null;
+  if (k === "d") {
+    // D twice deletes, so one stray key press does not
+    e.preventDefault();
+    if (performance.now() - lastD < 700) { lastD = 0; cellCommands.remove(cell); }
+    else { lastD = performance.now(); toast("Press D again to delete the cell"); }
+    return;
+  }
+  if (!act) return;
+  e.preventDefault();
+  cellCommands[act](cell);
 }
 
 async function runCell(cell) {
@@ -390,9 +478,13 @@ function onCellKey(e, cell) {
   } else if (e.key === "Enter" && mod(e)) {
     e.preventDefault();
     runCell(cell);
+  } else if (e.key === "Enter" && e.altKey) {
+    e.preventDefault();
+    runCell(cell);
+    editMode(insertCell(cellIndex(cell) + 1, "code", false));
   } else if (e.key === "Escape") {
-    if (cell.kind === "markdown") editMarkdown(cell, false);
-    ta.blur();
+    e.preventDefault();
+    commandMode(cell); // the cell stays selected: arrow keys move on, Enter comes back
   } else if (e.key === "Tab" && !e.shiftKey) {
     e.preventDefault();
     const { selectionStart: s, selectionEnd: en } = ta;
@@ -1006,6 +1098,11 @@ window.NumeraHelp?.onRun((code) => consoleRun(code.trim()));
 window.NumeraApp = {
   currentFolder: async () => files.path || (await call("list_dir", {}).catch(() => ({}))).path || "",
   pickFolder: TAURI ? () => TAURI.dialog.open({ directory: true, multiple: false }) : null,
+  // after a simulation put variables into the workspace (to_workspace blocks, Linearize)
+  refreshVariables() {
+    call("variables", {}).then(renderVariables, () => {});
+    if (filesVisible()) listFiles();
+  },
   // for the AI assistant (chat.js)
   showTab,
   openSettings,
@@ -1031,7 +1128,7 @@ function chatContext(peek) {
   if (model?.isOpen() && (view === "model" || (view === "both" && lastPane === "model"))) {
     const info = model.info();
     if (peek) return { kind: "block diagram", name: info?.name || "" };
-    return { kind: "block diagram", name: info?.name || "diagram", text: "```json\n" + JSON.stringify(model.copy().model) + "\n```" };
+    return { kind: "block diagram", name: info?.name || "diagram", target: { path: info?.path || null, name: info?.name || "" }, text: "```json\n" + JSON.stringify(model.copy().model) + "\n```" };
   }
   const kind = nb.script ? "script" : "notebook";
   if (peek) return { kind, name: docName(nb) };
@@ -1137,6 +1234,22 @@ function paletteCommands() {
     ["Save as…", `${M}⇧S`, () => fileCommand("save-as")],
     ["Export as PDF, ODT or HTML…", "", exportDocument],
     ["Run all cells", `${M}⇧Enter`, runAll],
+    ...[
+      ["Cell: edit", "Enter", "edit"],
+      ["Cell: leave the text (command mode)", "Esc", null],
+      ["Cell: run and go to the next", "⇧Enter", "runNext"],
+      ["Cell: run and insert a cell below", "⌥Enter", "runInsert"],
+      ["Cell: go to the next", "↓ / J", "next"],
+      ["Cell: go to the previous", "↑ / K", "prev"],
+      ["Cell: insert a code cell above", "A", "above"],
+      ["Cell: insert a code cell below", "B", "below"],
+      ["Cell: move up", "⌥↑", "up"],
+      ["Cell: move down", "⌥↓", "down"],
+      ["Cell: make it text", "M", "toText"],
+      ["Cell: make it code", "Y", "toCode"],
+      ["Cell: delete", "D D", "remove"],
+      ["Cell: bring back the deleted cell", "Z", "undelete"],
+    ].map(([label, keys, act]) => [label, keys, () => { showNotebook(); const c = currentCell(); if (c) (act ? cellCommands[act] : commandMode)(c); }]),
     ["Restart: clear all variables", "", restart],
     ["Close tab", "", () => closeDoc(nb)],
     ["View: notebook", "", () => ModelView.choose("notebook")],

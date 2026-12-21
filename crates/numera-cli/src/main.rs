@@ -249,6 +249,9 @@ fn export_notebook(path: &Path, out: Option<String>, include_code: bool) -> Resu
 fn run_sim(path: &str, csv: Option<String>, plot: Option<String>) -> Result<(), String> {
     let model = numera_sim::load_model(path)?;
     let r = numera_sim::simulate(&model)?;
+    for line in numera_sim::save_logged(&model, &r, None)? {
+        println!("{line}");
+    }
     if model.solver.is_fixed_step() {
         println!("Simulated `{}`: {} steps of {} s ({:?})", model.name, r.t.len() - 1, model.dt, model.solver);
     } else {
