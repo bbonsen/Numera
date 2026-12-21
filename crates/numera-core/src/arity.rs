@@ -42,7 +42,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "grid" | "str2sym" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "double" | "sym2poly" | "isAlways" | "assumptions" |
         "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "stepinfo" | "margin" | "piddata" | "pidstddata" |
         "hsvd" | "allmargin" | "simulate" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "ischar" | "isfinite" | "isinf" | "digits" |
-        "hankelsv" | "hinfnorm" | "colormap" | "robstab" | "wcgain" | "frdata" => 1,
+        "hankelsv" | "hinfnorm" | "colormap" | "theme" | "im2double" | "rgb2gray" | "imread" | "viridis" | "plasma" | "inferno" | "magma" | "cividis" | "gray" | "hot" | "cool" | "jet" | "robstab" | "wcgain" | "frdata" => 1,
         "findop" | "trim" => 2,
         // linear algebra (phase 1b)
         "sqrtm" | "logm" | "vander" | "compan" | "hilb" | "magic" => 1,
@@ -53,13 +53,13 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "dot" | "cross" | "norm" | "rank" | "roots" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
         "histcounts" | "meshgrid" | "sym" | "collect" | "solve" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
-        "kroneckerDelta" | "vpa" | "rewrite" | "gradient" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" | "wcdiskmargin" => 2,
+        "imhist" | "kroneckerDelta" | "vpa" | "rewrite" | "gradient" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" | "wcdiskmargin" => 2,
         "linspace" | "max" | "min" | "std" | "var" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "innerjoin" | "join" | "matches" | "dateshift" |
         "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "c2d" | "balred" | "loopsens" | "place" |
-        "acker" | "sort" | "hinfsyn" | "h2syn" | "ncfsyn" | "colorednoise" | "mvnrnd" | "logspace" | "diskmargin" => 3,
+        "acker" | "sort" | "conv2" | "fspecial" | "imresize" | "hinfsyn" | "h2syn" | "ncfsyn" | "colorednoise" | "mvnrnd" | "logspace" | "diskmargin" => 3,
         "combine" | "gbasis" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" |
-        "kalman" | "arx" | "mixsyn" | "frd" => 4,
-        "pid" | "pidstd" | "tfest" | "simplify" | "uss" => 5,
+        "kalman" | "arx" | "mixsyn" | "frd" | "imrotate" => 4,
+        "pid" | "pidstd" | "tfest" | "simplify" | "uss" | "imfilter" => 5,
         "lqe" | "idare" | "ultidyn" | "dlqrfinite" => 6,
         "icare" | "lqrfinite" | "musyn" => 7,
         "lsim" => 8,
@@ -82,7 +82,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "horzcat" | "sprintf" | "fprintf" | "printf" | "error" | "feval" | "clear" | "struct" | "cellfun" | "arrayfun" | "isequal" | "deal" | "strcat" |
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
         "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
-        | "heatmap" | "violin" | "surf" | "mesh" | "quiver" | "figure" | "legend" | "axis" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve"
+        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "quiver" | "figure" | "legend" | "axis" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve"
         | "char" | "containers.Map" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
         "blkdiag" | "kron" => return Some(None),
         _ => return None,

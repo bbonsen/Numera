@@ -76,7 +76,7 @@ fn level_segment(t: &[P; 3], level: f64) -> Option<(P, P)> {
     (pts.len() == 2).then(|| (pts[0], pts[1]))
 }
 
-pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String, cmap: Colormap) {
+pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String, cmap: &Colormap) {
     let (lo, hi) = f.zrange();
     let norm = |v: f64| (v - lo) / (hi - lo);
     match f.kind {
@@ -95,7 +95,7 @@ pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String, cmap: Colormap) {
                     let pad = if many { 0.3 } else { 0.0 };
                     let _ = write!(s, r#"<rect x="{x:.2}" y="{y:.2}" width="{:.2}" height="{:.2}" fill="{col}"/>"#, w + pad, h + pad);
                     if f.annotate && v.is_finite() {
-                        let fg = if cmap.is_dark(norm(v)) { "#ffffff" } else { "#111827" };
+                        let fg = if cmap.is_dark(norm(v)) { "#ffffff" } else { "#111111" };
                         let size = (w.min(h) * 0.32).clamp(7.0, 12.0);
                         let _ = write!(
                             s,
@@ -179,7 +179,7 @@ fn fmt_value(v: f64) -> String {
 }
 
 /// Draw a vertical colorbar at x, from `top` down `h` pixels.
-pub(crate) fn colorbar(s: &mut String, cb: &Colorbar, x: f64, top: f64, h: f64, id: u64, cmap: Colormap) {
+pub(crate) fn colorbar(s: &mut String, cb: &Colorbar, x: f64, top: f64, h: f64, id: u64, cmap: &Colormap) {
     let w = 14.0;
     let (lo, hi) = (cb.lo, cb.hi);
     let y_of = |v: f64| top + h - (v - lo) / (hi - lo) * h;
@@ -203,12 +203,12 @@ pub(crate) fn colorbar(s: &mut String, cb: &Colorbar, x: f64, top: f64, h: f64, 
             let _ = write!(s, r#"</linearGradient><rect x="{x:.1}" y="{top:.1}" width="{w}" height="{h:.1}" fill="url(#g{id:x})"/>"#);
         }
     }
-    let _ = write!(s, r##"<rect class="colorbar" x="{x:.1}" y="{top:.1}" width="{w}" height="{h:.1}" fill="none" stroke="#9ca3af"/>"##);
+    let _ = write!(s, r##"<rect class="colorbar" x="{x:.1}" y="{top:.1}" width="{w}" height="{h:.1}" fill="none" stroke="nm:frame"/>"##);
     for t in ticks(lo, hi, 6) {
         let y = y_of(t);
         let _ = write!(
             s,
-            r##"<line x1="{:.1}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="#374151"/><text x="{:.1}" y="{:.1}" fill="#374151">{}</text>"##,
+            r##"<line x1="{:.1}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="nm:sub"/><text x="{:.1}" y="{:.1}" fill="nm:sub">{}</text>"##,
             x + w,
             x + w + 3.0,
             x + w + 6.0,

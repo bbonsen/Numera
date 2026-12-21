@@ -352,7 +352,7 @@ mod tests {
     fn writes_a_valid_package() {
         let mut it = numera_core::Interpreter::new();
         it.eval("plot(1:3, [1 4 9]); show('\\frac{a}{b}')").unwrap();
-        let figures = it.take_figures().iter().map(|f| f.to_svg()).collect();
+        let figures = it.take_figures().iter().map(|f| f.to_svg_export()).collect();
         let cells = vec![
             ExportCell { markdown: true, source: "# Title & more\n\nText with $x^2$ and **bold**.\n\n- a\n- b".into(), ..Default::default() },
             ExportCell { source: "y = 1;\n  indented".into(), output: "ok".into(), figures, ..Default::default() },

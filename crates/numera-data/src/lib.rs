@@ -19,6 +19,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use numera_core::data::{no_options, register_format, register_var_format, Column, FileFormat, Table, VarFormat};
 
 pub mod hdf5;
+pub mod images;
 pub mod mat;
 pub mod xlsx;
 use numera_core::error::{Error, Result};
@@ -30,7 +31,8 @@ use std::sync::Arc;
 /// Add Parquet and Arrow IPC support to `readtable` and `writetable`. The formats are
 /// registered process-wide; the interpreter argument keeps the `register` convention of
 /// the other Numera crates.
-pub fn register(_it: &mut Interpreter) {
+pub fn register(it: &mut Interpreter) {
+    images::register(it);
     register_format(FileFormat { extensions: &["parquet", "pq"], read: |p, o| no_options(o).and_then(|_| read_parquet(p)), write: write_parquet });
     register_format(FileFormat { extensions: &["arrow", "feather", "ipc", "arrows"], read: |p, o| no_options(o).and_then(|_| read_ipc(p)), write: write_ipc });
     register_format(FileFormat { extensions: &["xlsx"], read: xlsx::read, write: xlsx::write });

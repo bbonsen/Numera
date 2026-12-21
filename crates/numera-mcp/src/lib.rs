@@ -125,7 +125,7 @@ impl Server {
                     self.figure_count += 1;
                     let _ = std::fs::create_dir_all(&self.figure_dir);
                     let p = self.figure_dir.join(format!("figure{}.svg", self.figure_count));
-                    match std::fs::write(&p, fig.to_svg()) {
+                    match std::fs::write(&p, fig.to_svg_export()) {
                         Ok(_) => out.push_str(&format!("[figure saved: {}]\n", p.display())),
                         Err(e) => out.push_str(&format!("[figure could not be saved: {e}]\n")),
                     }

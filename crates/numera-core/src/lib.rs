@@ -35,6 +35,7 @@ pub mod plot;
 mod search_path;
 pub mod signal;
 mod plot_cmds;
+pub mod imaging;
 pub mod symbolic;
 pub mod tex;
 pub mod types;

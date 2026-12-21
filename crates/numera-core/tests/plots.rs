@@ -353,3 +353,61 @@ fn violins_and_colormaps() {
     let e = it.run("colormap(\"rainbowish\")").1.unwrap();
     assert!(e.hint.unwrap().contains("cividis"));
 }
+
+#[test]
+fn series_colors_and_display_names() {
+    // [r g b a]: colour and opacity; one display name labels the first series of the call
+    let (fig, svg) = one_svg("t = (0:0.1:2)'; plot(t, [t t.^2 t.^3], \"Color\", [0.2 0.4 0.8 0.3], \"DisplayName\", \"samples\"); hold on; plot(t, t, \"Color\", \"k\", \"DisplayName\", \"nominal\")");
+    assert_eq!(fig.series.len(), 4);
+    assert_eq!(fig.styles[0].color.as_deref(), Some("#3366cc"));
+    assert_eq!(fig.styles[2].opacity, Some(0.3));
+    assert_eq!(fig.series.iter().filter(|s| s.label.is_some()).count(), 2);
+    assert!(svg.contains(r#"<g opacity="0.300">"#) && svg.contains("samples") && svg.contains("nominal"));
+    // one colour per series, 0–255 components, a string array of names
+    let (fig, _) = one_svg("plot([1 2; 3 4], \"Color\", [255 0 0; 0 0 255], \"DisplayName\", [\"a\" \"b\"])");
+    assert_eq!(fig.styles[1].color.as_deref(), Some("#0000ff"));
+    assert_eq!(fig.series[1].label.as_deref(), Some("b"));
+    let (fig, _) = one_svg("plot(1:3, \"Color\", [\"red\" \"blue\"]); hold on; scatter(1:3, 1:3, \"Color\", \"#00aa00\")");
+    let _ = fig;
+    // layers (error bars) take a colour too
+    let (fig, svg) = one_svg("errorbar(1:3, [1 2 3], [0.1 0.1 0.1], \"Color\", [0 0.5 0], \"DisplayName\", \"fit\")");
+    assert_eq!(fig.layer_color(0), "#008000");
+    assert!(svg.contains("#008000") && svg.contains("fit"));
+    let mut it = Interpreter::new();
+    let e = it.eval("plot(1:3, \"Color\", [0.1 0.2])").unwrap_err();
+    assert!(e.hint.unwrap().contains("[r g b]"));
+    assert!(it.eval("plot(1:3, \"Color\", \"mauve\")").is_err());
+}
+
+#[test]
+fn light_and_dark_themes() {
+    use numera_core::plot::Theme;
+    let figs = run("x = 0:0.1:3; plot(x, sin(x), \"k\", \"DisplayName\", \"sine\"); title(\"t\"); grid on; hold on; bar(1:3, [1 2 3])");
+    let f = &figs[0];
+    let light = f.to_svg_in(Theme::Light);
+    let dark = f.to_svg_in(Theme::Dark);
+    for svg in [&light, &dark] {
+        assert_valid_svg(svg);
+        assert!(!svg.contains("nm:"), "no theme tokens left");
+    }
+    assert!(light.contains(r##"<rect width="100%" height="100%" fill="#ffffff"/>"##));
+    assert!(dark.contains(r##"<rect width="100%" height="100%" fill="#111827"/>"##), "dark background");
+    assert!(dark.contains(r##"stroke="#e5e7eb""##), "a black series turns light");
+    // (the process-wide display theme is tested in tests/display_theme.rs)
+    let figs = run("[X, Y] = meshgrid(-2:0.5:2); surf(X, Y, X.*Y); theme(\"dark\")");
+    assert!(figs[0].to_svg_export().contains(r##"height="100%" fill="#111827""##));
+    let figs = run("pie([1 2 3], \"theme\", \"dark\"); figure; polarplot(0:0.1:6, 1:61)");
+    assert!(!figs[0].to_svg().contains("nm:") && !figs[1].to_svg().contains("nm:"));
+    let mut it = Interpreter::new();
+    it.eval("plot(1:3); theme(\"dark\"); t = theme(); theme(\"auto\"); u = theme();").unwrap();
+    assert!(it.eval("theme(\"sepia\")").unwrap_err().hint.unwrap().contains("dark"));
+}
+
+#[test]
+fn a_line_spec_styles_the_pair_before_it() {
+    let (fig, _) = one_svg("x = 0:3; plot(x, x, x, 2*x, \"k--\", x, 3*x, \"ro\")");
+    assert_eq!(fig.series.len(), 3);
+    assert_eq!(fig.style(0).color, None);
+    assert_eq!(fig.style(1).color.as_deref(), Some("#111827"));
+    assert_eq!(fig.style(2).color.as_deref(), Some("#dc2626"));
+}

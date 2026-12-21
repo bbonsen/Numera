@@ -194,14 +194,71 @@ fn labels(s: &str) -> Vec<String> {
 
 const OPTION_KEYS: &[&str] = &[
     "title", "xlabel", "ylabel", "legend", "grid", "location", "legendlocation", "xlim", "ylim", "axis", "size", "color", "linestyle", "marker",
-    "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale", "colormap", "bandwidth",
+    "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale", "colormap", "bandwidth", "displayname", "theme",
 ];
+
+fn parse_theme(v: &Value) -> Result<crate::plot::Theme> {
+    let s = str_of(v, "the theme")?;
+    crate::plot::Theme::parse(&s).ok_or_else(|| Error::msg(format!("unknown theme \"{s}\"")).hint("use \"light\" or \"dark\""))
+}
+
+/// Colours from a `"Color"` value: a name, letter or hex code, a string array (one per
+/// series), or an `[r g b]` / `[r g b a]` row or an N×3 / N×4 matrix with components in
+/// 0–1 (or 0–255). Each comes with its opacity, if given.
+pub(crate) fn colors_of(val: &Value) -> Result<Vec<(String, Option<f64>)>> {
+    let hint = "use a name such as \"red\", a letter such as \"r\", a hex code such as \"#1f77b4\", or [r g b] with values from 0 to 1";
+    let named = |s: &str| parse_color(s).map(|c| (c, None)).ok_or_else(|| Error::msg(format!("unknown color \"{s}\"")).hint(hint));
+    match val {
+        Value::Str(s) | Value::Char(s) => Ok(vec![named(s)?]),
+        Value::Strs(a) => a.data.iter().map(|s| named(s)).collect(),
+        v => {
+            let m = v.to_matrix().map_err(|_| Error::msg(format!("a color cannot be a {}", v.type_name())).hint(hint))?;
+            let (rows, cols) = if m.rows == 1 || m.cols == 1 { (1, m.numel()) } else { (m.rows, m.cols) };
+            if !matches!(cols, 3 | 4) || rows == 0 {
+                return Err(Error::msg(format!("a color needs 3 numbers [r g b] (or 4 with opacity), got {}×{}", m.rows, m.cols)).hint(hint));
+            }
+            let get = |r: usize, c: usize| if m.rows == 1 || m.cols == 1 { m.data[c] } else { m.get(r, c) };
+            let scale = if (0..rows).any(|r| (0..3).any(|c| get(r, c) > 1.0)) { 255.0 } else { 1.0 };
+            (0..rows)
+                .map(|r| {
+                    let comp: Vec<f64> = (0..3).map(|c| get(r, c) / scale).collect();
+                    if comp.iter().any(|x| !(0.0..=1.0).contains(x)) {
+                        return Err(Error::msg("color components must be between 0 and 1 (or 0 and 255)").hint(hint));
+                    }
+                    let hex = format!("#{:02x}{:02x}{:02x}", (comp[0] * 255.0).round() as u8, (comp[1] * 255.0).round() as u8, (comp[2] * 255.0).round() as u8);
+                    let alpha = (cols == 4).then(|| get(r, 3).clamp(0.0, 1.0));
+                    Ok((hex, alpha))
+                })
+                .collect()
+        }
+    }
+}
+
+/// Give the series, then the layers, of a plot call their colours, cycling through the list.
+fn set_colors(fig: &mut Figure, colors: &[(String, Option<f64>)]) {
+    if colors.is_empty() {
+        return;
+    }
+    let n = fig.series.len();
+    fig.styles.resize(n, Style::default());
+    fig.layer_styles.resize(fig.layers.len(), Style::default());
+    for (k, st) in fig.styles.iter_mut().chain(fig.layer_styles.iter_mut()).enumerate() {
+        let (c, a) = &colors[k % colors.len()];
+        st.color = Some(c.clone());
+        if a.is_some() {
+            st.opacity = *a;
+        }
+    }
+}
 
 fn is_option_key(s: &str) -> bool {
     OPTION_KEYS.contains(&s.to_lowercase().as_str())
 }
 
 fn parse_colormap(v: &Value) -> Result<crate::plot::Colormap> {
+    if let Value::Num(m) = v {
+        return crate::imaging::colormap_of(m);
+    }
     let s = str_of(v, "the colormap")?;
     crate::plot::Colormap::parse(&s).ok_or_else(|| {
         Error::msg(format!("unknown colormap \"{s}\"")).hint(format!("use one of {}; add _r to reverse it, e.g. \"gray_r\"", crate::plot::colormap_names().join(", ")))
@@ -231,6 +288,7 @@ fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
         "ylim" => fig.ylim = Some(pair(val, "ylim")?),
         "axis" => apply_axis(fig, val)?,
         "colormap" => fig.colormap = parse_colormap(val)?,
+        "theme" => fig.theme = Some(parse_theme(val)?),
         "size" => {
             let (w, h) = pair(val, "size")?;
             if !(w >= 100.0 && h >= 80.0 && w <= 4000.0 && h <= 4000.0) {
@@ -238,11 +296,13 @@ fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
             }
             fig.size = Some((w, h));
         }
-        "color" => {
-            let s = str_of(val, "the color")?;
-            let c = parse_color(&s).ok_or_else(|| Error::msg(format!("unknown color \"{s}\"")).hint("use a name such as \"red\", a letter such as \"r\", or a hex code such as \"#1f77b4\""))?;
-            style_all(fig, |st| st.color = Some(c.clone()));
-        }
+        "color" => set_colors(fig, &colors_of(val)?),
+        // one name labels the first series of the call (one legend entry for a group of
+        // lines); a string array labels them one by one
+        "displayname" => match val {
+            Value::Strs(a) => set_legend(fig, &a.data),
+            v => set_legend(fig, &[str_of(v, "the display name")?]),
+        },
         "linestyle" => {
             let s = str_of(val, "the line style")?;
             let d = crate::plot::parse_dash(&s).ok_or_else(|| Error::msg(format!("unknown line style \"{s}\"")).hint("use \"-\", \"--\", \":\", \"-.\" or \"none\""))?;
@@ -301,8 +361,10 @@ fn apply_axis(fig: &mut Figure, val: &Value) -> Result<()> {
                         fig.ylim = None;
                     }
                     "ij" => fig.yreverse = true,
+                    "off" => fig.axes_off = true,
+                    "on" => fig.axes_off = false,
                     "xy" => fig.yreverse = false,
-                    other => return Err(Error::msg(format!("unknown axis mode \"{other}\"")).hint("use equal, normal, tight, ij, xy, or limits [x0 x1 y0 y1]")),
+                    other => return Err(Error::msg(format!("unknown axis mode \"{other}\"")).hint("use equal, normal, tight, ij, xy, off, on, or limits [x0 x1 y0 y1]")),
                 }
             }
         }
@@ -332,12 +394,17 @@ fn apply_options(fig: &mut Figure, opts: &[Value], mut extra: impl FnMut(&mut Fi
         let val = opts.get(i + 1).ok_or_else(|| Error::msg(format!("option \"{key}\" needs a value")))?;
         if !extra(fig, &key, val)? && !apply_option(fig, &key, val)? {
             return Err(Error::msg(format!("unknown plot option \"{key}\"")).hint(
-                "options: title, xlabel, ylabel, legend, location, grid, xlim, ylim, axis, size, color, linestyle, marker, linewidth, xscale, yscale",
+                "options: title, xlabel, ylabel, legend, location, grid, xlim, ylim, axis, size, color, displayname, linestyle, marker, linewidth, xscale, yscale, colormap",
             ));
         }
         i += 2;
     }
     Ok(())
+}
+
+/// Options of `imshow` and `image` (the common plot options).
+pub(crate) fn apply_image_options(fig: &mut Figure, opts: &[Value]) -> Result<()> {
+    apply_options(fig, opts, no_extra)
 }
 
 fn no_extra(_: &mut Figure, _: &str, _: &Value) -> Result<bool> {
@@ -508,6 +575,12 @@ fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
         match &a[i] {
             Value::Str(s) if !is_option_key(s) => {
                 let Some(st) = parse_linespec(s) else { break };
+                // a spec styles only the pair just before it: plot(x, y1, x, y2, "k--")
+                if pending.len() >= 4 && pending.len().is_multiple_of(2) {
+                    let last = pending.split_off(pending.len() - 2);
+                    flush(&mut fig, &mut pending, kind)?;
+                    pending = last;
+                }
                 let added = flush(&mut fig, &mut pending, kind)?;
                 if added == 0 {
                     return Err(Error::msg(format!("line style \"{s}\" must follow the data it styles")).hint("e.g. plot(x, y, \"r--\")"));
@@ -1015,7 +1088,7 @@ fn save_figure(it: &mut Interpreter, number: Option<usize>, path: &str, format: 
     if !(0.25..=10.0).contains(&scale) {
         return Err(Error::msg("the resolution must be between 24 and 960 dpi"));
     }
-    let bytes = export::export(&fig.to_svg(), format, scale).map_err(Error::msg)?;
+    let bytes = export::export(&fig.to_svg_export(), format, scale).map_err(Error::msg)?;
     std::fs::write(&path, bytes).map_err(|e| Error::msg(format!("cannot write \"{path}\": {e}")))?;
     Ok(())
 }
@@ -1176,11 +1249,17 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "colormap",
-        "colormap(name) — colours of the current figure's fields, surfaces and colorbar: viridis (default), plasma, inferno,\n  magma, cividis, RdBu, BrBG (diverging), gray, hot, cool, jet; add _r to reverse (\"gray_r\"). colormap() returns the name.\n  Also an option of every plot: surf(X, Y, Z, \"colormap\", \"plasma\").",
+        "colormap(name) — colours of the current figure's fields, surfaces and colorbar: viridis (default), plasma, inferno,\n  magma, cividis, RdBu, BrBG (diverging), gray, hot, cool, jet; add _r to reverse (\"gray_r\"). colormap() returns the name.\n  colormap(M) uses the rows of an N×3 matrix (0–1) as N colours, e.g. colormap(jet(8)) or colormap([0 0 1; 1 1 1; 1 0 0]);\n  M = colormap() then returns that matrix. Also an option of every plot: surf(X, Y, Z, \"colormap\", \"plasma\").",
         |it, a, nargout| {
             match a.as_slice() {
                 [] => {
-                    let name = it.current_axes().map(|f| f.colormap.name()).unwrap_or_else(|_| "viridis".into());
+                    let map = it.current_axes().map(|f| f.colormap.clone()).unwrap_or_default();
+                    if let (Some(c), true) = (map.colors(), nargout > 0) {
+                        let n = c.len();
+                        let data = (0..3).flat_map(|k| c.iter().map(move |rgb| [rgb.0, rgb.1, rgb.2][k] as f64 / 255.0)).collect();
+                        return Ok(vec![Value::Num(Matrix::new(n, 3, data))]);
+                    }
+                    let name = map.name();
                     if nargout > 0 { Ok(vec![Value::Str(name)]) } else { it.print(&format!("{name}\n")); none() }
                 }
                 [v] => {
@@ -1349,6 +1428,28 @@ pub fn register(it: &mut Interpreter) {
                 }
             }
             none()
+        },
+    );
+    it.register(
+        "theme",
+        "theme(\"dark\") / theme(\"light\") — axes, text and background of the current figure, on screen and in files;\n  theme(\"auto\") follows the app again (files are then light); theme() gives the current one",
+        |it, a, nargout| {
+            let f = it.current_axes()?;
+            match a.first() {
+                None => {
+                    let name = f.theme.map_or("auto", |t| t.name()).to_string();
+                    if nargout > 0 {
+                        return Ok(vec![Value::Str(name)]);
+                    }
+                    it.print(&format!("{name}\n"));
+                    none()
+                }
+                Some(v) => {
+                    let s = str_of(v, "the theme")?;
+                    f.theme = if matches!(s.to_lowercase().as_str(), "auto" | "none" | "default") { None } else { Some(parse_theme(v)?) };
+                    none()
+                }
+            }
         },
     );
     it.register("grid", "grid on / grid off — grid lines of the current plot", |it, a, _| {

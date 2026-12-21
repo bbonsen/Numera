@@ -1,0 +1,629 @@
+//! `imread` and `imwrite`: PNG, JPEG, GIF, BMP and WebP through the `image` crate, TIFF
+//! by hand (the `tiff` crate is not in the dependency tree; `weezl` and `flate2` are, for
+//! LZW and Deflate).
+//!
+//! Pixels come back as doubles in the file's own range, as MATLAB's uint8/uint16 values
+//! would be: 0–255 for 8-bit files, 0–65535 for 16-bit ones, 0–1 for floating point.
+//! A grey image is an H×W matrix, a colour one `{R, G, B}` (see numera_core::imaging).
+
+use numera_core::error::{Error, Result};
+use numera_core::imaging::{channels, image_value, white};
+use numera_core::interp::Interpreter;
+use numera_core::matrix::Matrix;
+use numera_core::value::Value;
+use std::io::Read;
+use std::path::Path;
+
+/// Pixels as read: `samples` per pixel (1 grey, 2 grey+alpha, 3 RGB, 4 RGBA), row-major.
+pub struct Pixels {
+    pub width: usize,
+    pub height: usize,
+    pub samples: usize,
+    pub data: Vec<f64>,
+}
+
+impl Pixels {
+    /// One H×W matrix per sample.
+    fn planes(&self) -> Vec<Matrix> {
+        let (w, h, s) = (self.width, self.height, self.samples);
+        (0..s)
+            .map(|k| {
+                let mut d = vec![0.0; w * h];
+                for r in 0..h {
+                    for c in 0..w {
+                        d[c * h + r] = self.data[(r * w + c) * s + k];
+                    }
+                }
+                Matrix::new(h, w, d)
+            })
+            .collect()
+    }
+}
+
+fn format_of(path: &Path) -> Option<String> {
+    path.extension().map(|e| e.to_string_lossy().to_lowercase())
+}
+
+fn bad_format(ext: &str) -> Error {
+    Error::msg(format!("cannot read or write \".{ext}\" images")).hint("use PNG, JPEG (.jpg), TIFF (.tif), GIF, BMP or WebP")
+}
+
+pub fn read(path: &Path) -> Result<Pixels> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        Error::msg(format!("cannot read \"{}\": {e}", path.display()))
+            .hint(format!("paths are relative to the working directory ({})", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()))
+    })?;
+    if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        return tiff::read(&bytes).map_err(|e| Error::msg(format!("cannot read the TIFF file \"{}\": {e}", path.display())));
+    }
+    let img = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| Error::msg(format!("cannot read \"{}\": {e}", path.display())))?
+        .decode()
+        .map_err(|e| match e {
+            image::ImageError::Unsupported(_) => bad_format(&format_of(path).unwrap_or_default()),
+            e => Error::msg(format!("cannot read the image \"{}\": {e}", path.display())),
+        })?;
+    let ct = img.color();
+    let samples = ct.channel_count() as usize;
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let colour = ct.has_color();
+    let alpha = ct.has_alpha();
+    let s = match (colour, alpha) {
+        (false, false) => 1,
+        (false, true) => 2,
+        (true, false) => 3,
+        (true, true) => 4,
+    };
+    debug_assert_eq!(s, samples);
+    let data: Vec<f64> = match (ct.bytes_per_pixel() as usize / samples, colour, alpha) {
+        (1, false, false) => img.to_luma8().into_raw().into_iter().map(f64::from).collect(),
+        (1, false, true) => img.to_luma_alpha8().into_raw().into_iter().map(f64::from).collect(),
+        (1, true, false) => img.to_rgb8().into_raw().into_iter().map(f64::from).collect(),
+        (1, true, true) => img.to_rgba8().into_raw().into_iter().map(f64::from).collect(),
+        (2, false, false) => img.to_luma16().into_raw().into_iter().map(f64::from).collect(),
+        (2, false, true) => img.to_luma_alpha16().into_raw().into_iter().map(f64::from).collect(),
+        (2, true, false) => img.to_rgb16().into_raw().into_iter().map(f64::from).collect(),
+        (2, true, true) => img.to_rgba16().into_raw().into_iter().map(f64::from).collect(),
+        (_, _, false) => img.to_rgb32f().into_raw().into_iter().map(f64::from).collect(),
+        (_, _, true) => img.to_rgba32f().into_raw().into_iter().map(f64::from).collect(),
+    };
+    let s = if !colour && ct.bytes_per_pixel() as usize / samples > 2 { if alpha { 4 } else { 3 } } else { s };
+    Ok(Pixels { width: w, height: h, samples: s, data })
+}
+
+/// Options of `imwrite`.
+#[derive(Default)]
+pub struct WriteOptions {
+    pub quality: Option<u8>,
+    pub bit_depth: Option<u8>,
+}
+
+/// Write pixels (`samples` per pixel, 8- or 16-bit values) to a file of the format its
+/// extension names (or `fmt`).
+pub fn write(path: &Path, fmt: &str, p: &Pixels, depth: u8, opts: &WriteOptions) -> Result<()> {
+    let (w, h) = (p.width as u32, p.height as u32);
+    let err = |e: &dyn std::fmt::Display| Error::msg(format!("cannot write \"{}\": {e}", path.display()));
+    let bytes: Vec<u8> = match fmt {
+        "tif" | "tiff" => tiff::write(p, depth),
+        "jpg" | "jpeg" => {
+            if p.samples == 2 || p.samples == 4 {
+                return Err(Error::msg("JPEG files have no transparency").hint("save as PNG or TIFF to keep the alpha channel"));
+            }
+            let px: Vec<u8> = p.data.iter().map(|&v| if depth == 16 { (v / 257.0).round() as u8 } else { v as u8 }).collect();
+            let ct = if p.samples == 1 { image::ExtendedColorType::L8 } else { image::ExtendedColorType::Rgb8 };
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, opts.quality.unwrap_or(75)).encode(&px, w, h, ct).map_err(|e| err(&e))?;
+            out
+        }
+        "png" | "gif" | "bmp" | "webp" => {
+            let format = image::ImageFormat::from_extension(fmt).ok_or_else(|| bad_format(fmt))?;
+            let deep = depth == 16 && fmt == "png";
+            let img: image::DynamicImage = if deep {
+                let d: Vec<u16> = p.data.iter().map(|&v| v as u16).collect();
+                match p.samples {
+                    1 => image::ImageBuffer::<image::Luma<u16>, _>::from_raw(w, h, d).map(Into::into),
+                    2 => image::ImageBuffer::<image::LumaA<u16>, _>::from_raw(w, h, d).map(Into::into),
+                    3 => image::ImageBuffer::<image::Rgb<u16>, _>::from_raw(w, h, d).map(Into::into),
+                    _ => image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(w, h, d).map(Into::into),
+                }
+            } else {
+                let d: Vec<u8> = p.data.iter().map(|&v| if depth == 16 { (v / 257.0).round() as u8 } else { v as u8 }).collect();
+                match p.samples {
+                    1 => image::ImageBuffer::<image::Luma<u8>, _>::from_raw(w, h, d).map(Into::into),
+                    2 => image::ImageBuffer::<image::LumaA<u8>, _>::from_raw(w, h, d).map(Into::into),
+                    3 => image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(w, h, d).map(Into::into),
+                    _ => image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, d).map(Into::into),
+                }
+            }
+            .ok_or_else(|| Error::msg("internal error: image buffer size"))?;
+            // GIF, BMP and WebP take 8-bit RGB(A) only
+            let img = match (fmt, p.samples) {
+                ("png", _) => img,
+                (_, 2 | 4) => image::DynamicImage::ImageRgba8(img.to_rgba8()),
+                _ => image::DynamicImage::ImageRgb8(img.to_rgb8()),
+            };
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, format).map_err(|e| err(&e))?;
+            out.into_inner()
+        }
+        other => return Err(bad_format(other)),
+    };
+    std::fs::write(path, bytes).map_err(|e| err(&e))
+}
+
+// ---------------------------------------------------------------- builtins
+
+fn text(v: &Value) -> Option<String> {
+    match v {
+        Value::Str(s) | Value::Char(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Integer sample values for a file of `depth` bits from image values in 0–1, 0–255 or
+/// 0–65535.
+fn quantize(m: &Matrix, from: f64, depth: u8) -> Vec<f64> {
+    let top = if depth == 16 { 65535.0 } else { 255.0 };
+    m.data.iter().map(|&v| if v.is_nan() { 0.0 } else { (v / from * top).round().clamp(0.0, top) }).collect()
+}
+
+pub fn register(it: &mut Interpreter) {
+    it.register(
+        "imread",
+        "imread(\"file\") — read a PNG, JPEG, TIFF, GIF, BMP or WebP image: an H×W matrix for grey images, {R, G, B} for colour,\n  values 0–255 (16-bit files 0–65535); [A, map, alpha] = imread(...) also gives the transparency (map is always [])",
+        |_, a, nargout| {
+            let name = a.first().and_then(text).ok_or_else(|| Error::msg("give the file name: imread(\"photo.png\")"))?;
+            if a.len() > 1 {
+                return Err(Error::msg("imread takes one file name").hint("the format comes from the file itself"));
+            }
+            let p = read(Path::new(&name))?;
+            let mut planes = p.planes();
+            let alpha = if p.samples == 2 || p.samples == 4 { planes.pop() } else { None };
+            let mut out = vec![image_value(planes)];
+            if nargout > 1 {
+                out.push(Value::Num(Matrix::empty()));
+                out.push(Value::Num(alpha.unwrap_or_else(Matrix::empty)));
+            }
+            Ok(out)
+        },
+    );
+    it.register(
+        "imwrite",
+        "imwrite(A, \"file\") — save an image (format from the extension: png, jpg, tif, gif, bmp, webp); values 0–1 or 0–255 give 8 bits,\n  0–65535 gives 16 bits (PNG, TIFF). imwrite(X, map, \"file\") writes an indexed image in colour.\n  Options: \"Alpha\", A (transparency, PNG/TIFF), \"Quality\", 0–100 (JPEG, default 75), \"BitDepth\", 8 | 16",
+        |_, a, _| {
+            let Some(fpos) = a.iter().position(|v| text(v).is_some()) else {
+                return Err(Error::msg("give the image and a file name: imwrite(A, \"out.png\")"));
+            };
+            let name = text(&a[fpos]).expect("checked");
+            let path = Path::new(&name);
+            let mut planes = match &a[..fpos] {
+                [img] => channels(img, "imwrite's image")?,
+                [x, map] => {
+                    let (x, map) = (x.to_matrix()?, map.to_matrix()?);
+                    if map.cols != 3 || map.rows == 0 {
+                        return Err(Error::msg("the colormap of an indexed image is N×3"));
+                    }
+                    (0..3).map(|k| x.map(|v| map.data[k * map.rows + (v.round().clamp(1.0, map.rows as f64) as usize - 1)])).collect()
+                }
+                _ => return Err(Error::msg("give imwrite(A, \"file\") or imwrite(X, map, \"file\")")),
+            };
+            let mut rest = &a[fpos + 1..];
+            let mut fmt = format_of(path).unwrap_or_default();
+            if rest.len() % 2 == 1 {
+                fmt = text(&rest[0]).ok_or_else(|| Error::msg("the format must be a string, e.g. \"png\""))?.to_lowercase();
+                rest = &rest[1..];
+            }
+            let mut opts = WriteOptions::default();
+            let mut alpha: Option<Matrix> = None;
+            for kv in rest.chunks(2) {
+                let key = text(&kv[0]).ok_or_else(|| Error::msg("imwrite options are name/value pairs"))?.to_lowercase();
+                match key.as_str() {
+                    "alpha" => alpha = Some(kv[1].to_matrix()?),
+                    "quality" => {
+                        let q = kv[1].as_scalar()?;
+                        if !(0.0..=100.0).contains(&q) {
+                            return Err(Error::msg("the JPEG quality is 0–100"));
+                        }
+                        opts.quality = Some(q.round().max(1.0) as u8);
+                    }
+                    "bitdepth" => {
+                        let d = kv[1].as_scalar()?;
+                        if d != 8.0 && d != 16.0 {
+                            return Err(Error::msg("the bit depth is 8 or 16"));
+                        }
+                        opts.bit_depth = Some(d as u8);
+                    }
+                    _ => return Err(Error::msg(format!("unknown imwrite option \"{key}\"")).hint("use Alpha, Quality or BitDepth")),
+                }
+            }
+            if !matches!(fmt.as_str(), "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "bmp" | "webp") {
+                return Err(bad_format(&fmt));
+            }
+            let (h, w) = (planes[0].rows, planes[0].cols);
+            if h == 0 || w == 0 {
+                return Err(Error::msg("the image is empty"));
+            }
+            let from = white(&planes);
+            let depth = opts.bit_depth.unwrap_or(if from > 255.0 && matches!(fmt.as_str(), "png" | "tif" | "tiff") { 16 } else { 8 });
+            if let Some(al) = alpha {
+                if al.rows != h || al.cols != w {
+                    return Err(Error::msg(format!("the alpha channel must be {h}×{w} like the image, got {}×{}", al.rows, al.cols)));
+                }
+                planes.push(al);
+            }
+            let alpha_from = if planes.len() == 2 || planes.len() == 4 { white(&planes[planes.len() - 1..]) } else { from };
+            let n = planes.len();
+            let q: Vec<Vec<f64>> = planes.iter().enumerate().map(|(k, m)| quantize(m, if k == n - 1 && (n == 2 || n == 4) { alpha_from } else { from }, depth)).collect();
+            let mut data = Vec::with_capacity(w * h * n);
+            for r in 0..h {
+                for c in 0..w {
+                    data.extend(q.iter().map(|p| p[c * h + r]));
+                }
+            }
+            write(path, &fmt, &Pixels { width: w, height: h, samples: n, data }, depth, &opts)?;
+            Ok(vec![])
+        },
+    );
+}
+
+// ---------------------------------------------------------------- TIFF
+
+mod tiff {
+    use super::*;
+
+    struct Ifd<'a> {
+        b: &'a [u8],
+        le: bool,
+        entries: Vec<(u16, u16, u32, usize)>,
+    }
+
+    impl Ifd<'_> {
+        fn u16(&self, at: usize) -> u16 {
+            let s = [self.b[at], self.b[at + 1]];
+            if self.le { u16::from_le_bytes(s) } else { u16::from_be_bytes(s) }
+        }
+        fn u32(&self, at: usize) -> u32 {
+            let s = [self.b[at], self.b[at + 1], self.b[at + 2], self.b[at + 3]];
+            if self.le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) }
+        }
+        /// The values of a tag (integers of any width).
+        fn get(&self, tag: u16) -> Option<Vec<u64>> {
+            let &(_, ty, count, at) = self.entries.iter().find(|e| e.0 == tag)?;
+            let size = match ty {
+                1 | 2 | 6 | 7 => 1,
+                3 | 8 => 2,
+                4 | 9 | 11 => 4,
+                16 => 8,
+                _ => return None,
+            };
+            let count = count as usize;
+            let start = if size * count <= 4 { at } else { self.u32(at) as usize };
+            if start + size * count > self.b.len() {
+                return None;
+            }
+            Some(
+                (0..count)
+                    .map(|k| match size {
+                        1 => self.b[start + k] as u64,
+                        2 => self.u16(start + 2 * k) as u64,
+                        _ => self.u32(start + 4 * k) as u64,
+                    })
+                    .collect(),
+            )
+        }
+        fn one(&self, tag: u16) -> Option<u64> {
+            self.get(tag).and_then(|v| v.first().copied())
+        }
+    }
+
+    fn inflate(c: u64, data: &[u8], expect: usize) -> std::result::Result<Vec<u8>, String> {
+        match c {
+            1 => Ok(data.to_vec()),
+            5 => {
+                let mut out = Vec::with_capacity(expect);
+                let r = weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).into_vec(&mut out).decode(data);
+                // a strip may end without an end code; what was decoded is kept
+                if out.is_empty() {
+                    r.status.map_err(|e| format!("LZW: {e}"))?;
+                }
+                Ok(out)
+            }
+            8 | 32946 => {
+                let mut out = Vec::with_capacity(expect);
+                flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).map_err(|e| format!("Deflate: {e}"))?;
+                Ok(out)
+            }
+            32773 => {
+                let mut out = Vec::with_capacity(expect);
+                let mut i = 0;
+                while i < data.len() && out.len() < expect {
+                    let n = data[i] as i8;
+                    i += 1;
+                    if n >= 0 {
+                        let end = (i + n as usize + 1).min(data.len());
+                        out.extend_from_slice(&data[i..end]);
+                        i = end;
+                    } else if n != -128 {
+                        if let Some(&b) = data.get(i) {
+                            out.extend(std::iter::repeat_n(b, (1 - n as i32) as usize));
+                        }
+                        i += 1;
+                    }
+                }
+                Ok(out)
+            }
+            7 => Err("JPEG-compressed TIFF is not supported; convert it to PNG or an uncompressed TIFF".into()),
+            other => Err(format!("compression {other} is not supported (none, LZW, Deflate and PackBits are)")),
+        }
+    }
+
+    pub fn read(b: &[u8]) -> std::result::Result<Pixels, String> {
+        let le = b[0] == b'I';
+        let mut ifd = Ifd { b, le, entries: Vec::new() };
+        let off = ifd.u32(4) as usize;
+        if off + 2 > b.len() {
+            return Err("truncated file".into());
+        }
+        let n = ifd.u16(off) as usize;
+        if off + 2 + 12 * n > b.len() {
+            return Err("truncated directory".into());
+        }
+        ifd.entries = (0..n).map(|k| off + 2 + 12 * k).map(|e| (ifd.u16(e), ifd.u16(e + 2), ifd.u32(e + 4), e + 8)).collect();
+        let w = ifd.one(256).ok_or("no width")? as usize;
+        let h = ifd.one(257).ok_or("no height")? as usize;
+        if w == 0 || h == 0 || w * h > 1 << 28 {
+            return Err(format!("unsupported size {w}×{h}"));
+        }
+        let spp = ifd.one(277).unwrap_or(1) as usize;
+        let bits = ifd.one(258).unwrap_or(1) as usize;
+        let comp = ifd.one(259).unwrap_or(1);
+        let photo = ifd.one(262).unwrap_or(1);
+        let planar = ifd.one(284).unwrap_or(1);
+        let predictor = ifd.one(317).unwrap_or(1);
+        let float = ifd.one(339).unwrap_or(1) == 3;
+        if !matches!(bits, 1 | 8 | 16 | 32) || (float && bits != 32) || (bits == 32 && !float) || spp == 0 || spp > 4 {
+            return Err(format!("{bits}-bit {} samples are not supported", if float { "float" } else { "integer" }));
+        }
+        if photo == 3 && (spp != 1 || bits == 32) {
+            return Err("unsupported palette image".into());
+        }
+        // strips or tiles: (offsets, byte counts, block width, block height)
+        let (offsets, counts, bw, bh) = if let Some(to) = ifd.get(324) {
+            let tw = ifd.one(322).ok_or("no tile width")? as usize;
+            let th = ifd.one(323).ok_or("no tile length")? as usize;
+            (to, ifd.get(325).ok_or("no tile byte counts")?, tw, th)
+        } else {
+            let rps = (ifd.one(278).unwrap_or(h as u64) as usize).min(h).max(1);
+            (ifd.get(273).ok_or("no strip offsets")?, ifd.get(279).ok_or("no strip byte counts")?, w, rps)
+        };
+        if bw == 0 || bh == 0 {
+            return Err("zero tile size".into());
+        }
+        let per_plane = if planar == 2 { 1 } else { spp };
+        let row_bytes = (bw * per_plane * bits).div_ceil(8);
+        let (across, down) = (w.div_ceil(bw), h.div_ceil(bh));
+        let blocks_per_plane = across * down;
+        let planes = if planar == 2 { spp } else { 1 };
+        if offsets.len() < blocks_per_plane * planes || counts.len() < offsets.len() {
+            return Err("missing strips or tiles".into());
+        }
+        let mut data = vec![0.0; w * h * spp];
+        for plane in 0..planes {
+            for blk in 0..blocks_per_plane {
+                let k = plane * blocks_per_plane + blk;
+                let (o, c) = (offsets[k] as usize, counts[k] as usize);
+                let raw = b.get(o..o.saturating_add(c).min(b.len())).ok_or("strip outside the file")?;
+                let mut px = inflate(comp, raw, row_bytes * bh)?;
+                let (bx, by) = ((blk % across) * bw, (blk / across) * bh);
+                if predictor == 2 {
+                    let step = per_plane;
+                    for row in px.chunks_mut(row_bytes) {
+                        match bits {
+                            8 => {
+                                for i in step..row.len() {
+                                    row[i] = row[i].wrapping_add(row[i - step]);
+                                }
+                            }
+                            16 => {
+                                let get = |r: &[u8], i: usize| if le { u16::from_le_bytes([r[2 * i], r[2 * i + 1]]) } else { u16::from_be_bytes([r[2 * i], r[2 * i + 1]]) };
+                                for i in step..row.len() / 2 {
+                                    let v = get(row, i).wrapping_add(get(row, i - step));
+                                    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+                                    row[2 * i] = bytes[0];
+                                    row[2 * i + 1] = bytes[1];
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if predictor == 3 {
+                    return Err("the floating-point predictor is not supported".into());
+                }
+                for yy in 0..bh {
+                    let y = by + yy;
+                    if y >= h {
+                        break;
+                    }
+                    let row = match px.get(yy * row_bytes..(yy + 1) * row_bytes) {
+                        Some(r) => r,
+                        None => break,
+                    };
+                    for xx in 0..bw {
+                        let x = bx + xx;
+                        if x >= w {
+                            break;
+                        }
+                        for s in 0..per_plane {
+                            let i = xx * per_plane + s;
+                            let v = match bits {
+                                1 => f64::from((row[i / 8] >> (7 - i % 8)) & 1) * 255.0,
+                                8 => row[i] as f64,
+                                16 => f64::from(if le { u16::from_le_bytes([row[2 * i], row[2 * i + 1]]) } else { u16::from_be_bytes([row[2 * i], row[2 * i + 1]]) }),
+                                _ => {
+                                    let q = [row[4 * i], row[4 * i + 1], row[4 * i + 2], row[4 * i + 3]];
+                                    f64::from(if le { f32::from_le_bytes(q) } else { f32::from_be_bytes(q) })
+                                }
+                            };
+                            let ch = if planar == 2 { plane } else { s };
+                            data[(y * w + x) * spp + ch] = v;
+                        }
+                    }
+                }
+                px.clear();
+            }
+        }
+        let top = match bits {
+            16 => 65535.0,
+            32 => 1.0,
+            _ => 255.0,
+        };
+        if photo == 0 {
+            data.iter_mut().for_each(|v| *v = top - *v);
+        }
+        if photo == 3 {
+            let map = ifd.get(320).ok_or("no colour map")?;
+            let n = 1usize << bits;
+            if map.len() < 3 * n {
+                return Err("short colour map".into());
+            }
+            let idx = |v: f64| if bits == 1 { (v / 255.0) as usize } else { v as usize };
+            let map = &map;
+            let rgb: Vec<f64> = data.iter().flat_map(|&v| (0..3).map(move |k| (map[k * n + idx(v).min(n - 1)] as f64 / 257.0).round())).collect();
+            return Ok(Pixels { width: w, height: h, samples: 3, data: rgb });
+        }
+        // extra samples beyond grey+alpha / RGBA are dropped
+        let samples = match (photo, spp) {
+            (2, 3) | (2, 4) => spp,
+            (2, _) => return Err("an RGB TIFF needs 3 or 4 samples per pixel".into()),
+            (_, 1) | (_, 2) => spp,
+            _ => {
+                let keep: Vec<f64> = data.chunks(spp).map(|c| c[0]).collect();
+                return Ok(Pixels { width: w, height: h, samples: 1, data: keep });
+            }
+        };
+        Ok(Pixels { width: w, height: h, samples, data })
+    }
+
+    /// A little-endian baseline TIFF with LZW strips.
+    pub fn write(p: &Pixels, depth: u8) -> Vec<u8> {
+        let (w, h, s) = (p.width, p.height, p.samples);
+        let bps = depth as usize / 8;
+        let row_bytes = w * s * bps;
+        let rows_per_strip = (65536 / row_bytes.max(1)).clamp(1, h);
+        let mut strips: Vec<Vec<u8>> = Vec::new();
+        for r0 in (0..h).step_by(rows_per_strip) {
+            let mut raw = Vec::with_capacity(rows_per_strip * row_bytes);
+            for v in &p.data[r0 * w * s..((r0 + rows_per_strip).min(h)) * w * s] {
+                if depth == 16 {
+                    raw.extend((*v as u16).to_le_bytes());
+                } else {
+                    raw.push(*v as u8);
+                }
+            }
+            let mut enc = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
+            strips.push(enc.encode(&raw).unwrap_or_default());
+        }
+        let mut out: Vec<u8> = b"II*\0\0\0\0\0".to_vec();
+        let mut offsets = Vec::new();
+        for st in &strips {
+            offsets.push(out.len() as u32);
+            out.extend(st);
+            if out.len() % 2 == 1 {
+                out.push(0);
+            }
+        }
+        // out-of-line values
+        let mut put = |vals: &[u32], short: bool| -> u32 {
+            let at = out.len() as u32;
+            for v in vals {
+                if short {
+                    out.extend((*v as u16).to_le_bytes());
+                } else {
+                    out.extend(v.to_le_bytes());
+                }
+            }
+            at
+        };
+        let n = strips.len() as u32;
+        let counts: Vec<u32> = strips.iter().map(|s| s.len() as u32).collect();
+        let bits_at = if s > 2 { Some(put(&vec![depth as u32; s], true)) } else { None };
+        let off_at = if n > 1 { put(&offsets, false) } else { offsets[0] };
+        let cnt_at = if n > 1 { put(&counts, false) } else { counts[0] };
+        let colour = s >= 3;
+        let alpha = s == 2 || s == 4;
+        // (tag, type, count, value): type 3 SHORT, 4 LONG
+        let mut tags: Vec<(u16, u16, u32, u32)> = vec![
+            (256, 4, 1, w as u32),
+            (257, 4, 1, h as u32),
+            (258, 3, s as u32, bits_at.unwrap_or(if s == 2 { (depth as u32) | (depth as u32) << 16 } else { depth as u32 })),
+            (259, 3, 1, 5),
+            (262, 3, 1, if colour { 2 } else { 1 }),
+            (273, 4, n, off_at),
+            (277, 3, 1, s as u32),
+            (278, 4, 1, rows_per_strip as u32),
+            (279, 4, n, cnt_at),
+            (284, 3, 1, 1),
+        ];
+        if alpha {
+            tags.push((338, 3, 1, 2)); // unassociated alpha
+        }
+        if out.len() % 2 == 1 {
+            out.push(0);
+        }
+        let ifd = out.len() as u32;
+        out[4..8].copy_from_slice(&ifd.to_le_bytes());
+        out.extend((tags.len() as u16).to_le_bytes());
+        for (tag, ty, count, v) in tags {
+            out.extend(tag.to_le_bytes());
+            out.extend(ty.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(v.to_le_bytes());
+        }
+        out.extend(0u32.to_le_bytes());
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiff_round_trip() {
+        for (s, depth) in [(1, 8), (3, 8), (4, 16), (2, 8)] {
+            let (w, h) = (37, 5000 / 37);
+            let top = if depth == 16 { 65535 } else { 255 };
+            let data: Vec<f64> = (0..w * h * s).map(|k| ((k * 7919) % (top + 1)) as f64).collect();
+            let p = Pixels { width: w, height: h, samples: s, data: data.clone() };
+            let bytes = tiff::write(&p, depth);
+            let back = tiff::read(&bytes).unwrap();
+            assert_eq!((back.width, back.height, back.samples), (w, h, s));
+            assert_eq!(back.data, data, "{s} samples, {depth} bits");
+        }
+    }
+
+    #[test]
+    fn packbits() {
+        // the example from the TIFF 6.0 specification
+        let packed = [0xFE, 0xAA, 0x02, 0x80, 0x00, 0x2A, 0xFD, 0xAA, 0x03, 0x80, 0x00, 0x2A, 0x22, 0xF7, 0xAA];
+        let f = packed.to_vec();
+        // via a tiny one-row file: 24 bytes, grey 8-bit
+        let n = 24u32;
+        let mut b: Vec<u8> = b"II*\0".to_vec();
+        b.extend(8u32.to_le_bytes());
+        let tags: [(u16, u16, u32, u32); 7] = [(256, 4, 1, n), (257, 4, 1, 1), (258, 3, 1, 8), (259, 3, 1, 32773), (262, 3, 1, 1), (273, 4, 1, 8 + 2 + 7 * 12 + 4), (279, 4, 1, f.len() as u32)];
+        b.extend((tags.len() as u16).to_le_bytes());
+        for (t, ty, c, v) in tags {
+            b.extend(t.to_le_bytes());
+            b.extend(ty.to_le_bytes());
+            b.extend(c.to_le_bytes());
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(0u32.to_le_bytes());
+        b.extend(&f);
+        let p = tiff::read(&b).unwrap();
+        let want: Vec<f64> = [0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A, 0xAA, 0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A, 0x22, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA].iter().map(|&v| v as f64).collect();
+        assert_eq!(p.data, want);
+    }
+}

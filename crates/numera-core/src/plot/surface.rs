@@ -81,7 +81,7 @@ pub(crate) fn draw(fig: &Figure, sf: &Surface, s: &mut String, top: f64, w: f64,
     let xwall = [pt(xfar, -1.0, -zb), pt(xfar, 1.0, -zb), pt(xfar, 1.0, zb), pt(xfar, -1.0, zb)];
     let ywall = [pt(-1.0, yfar, -zb), pt(1.0, yfar, -zb), pt(1.0, yfar, zb), pt(-1.0, yfar, zb)];
     for p in [&floor, &xwall, &ywall] {
-        let _ = write!(s, r##"<path d="{}" fill="#f9fafb" stroke="#d1d5db"/>"##, poly(p));
+        let _ = write!(s, r##"<path d="{}" fill="nm:pane" stroke="nm:paneline"/>"##, poly(p));
     }
     // grid lines on the back planes
     let mut g = String::new();
@@ -105,7 +105,7 @@ pub(crate) fn draw(fig: &Figure, sf: &Surface, s: &mut String, top: f64, w: f64,
         let d = pt(1.0, yfar, bz(t));
         let _ = write!(g, "M{:.1},{:.1}L{:.1},{:.1}M{:.1},{:.1}L{:.1},{:.1}", a.0, a.1, b.0, b.1, c.0, c.1, d.0, d.1);
     }
-    let _ = write!(s, r##"<path d="{g}" stroke="#e5e7eb" fill="none"/>"##);
+    let _ = write!(s, r##"<path d="{g}" stroke="nm:grid" fill="none"/>"##);
 
     // faces, far to near
     let p3 = |i: usize, j: usize| (bx(sf.x[i]), by(sf.y[j]), sf.z[j * nx + i]);
@@ -127,11 +127,11 @@ pub(crate) fn draw(fig: &Figure, sf: &Surface, s: &mut String, top: f64, w: f64,
     for (_, zm, q) in &quads {
         let col = fig.colormap.hex((zm - z0) / (z1 - z0));
         if sf.mesh {
-            let _ = write!(s, r##"<path class="face" d="{}" fill="#ffffff" stroke="{col}" stroke-width="0.9"/>"##, poly(q));
+            let _ = write!(s, r##"<path class="face" d="{}" fill="nm:bg" stroke="{col}" stroke-width="0.9"/>"##, poly(q));
         } else if dense {
             let _ = write!(s, r#"<path class="face" d="{}" fill="{col}" stroke="{col}" stroke-width="0.4"/>"#, poly(q));
         } else {
-            let _ = write!(s, r##"<path class="face" d="{}" fill="{col}" stroke="#111827" stroke-opacity="0.25" stroke-width="0.5"/>"##, poly(q));
+            let _ = write!(s, r##"<path class="face" d="{}" fill="{col}" stroke="#000000" stroke-opacity="0.25" stroke-width="0.5"/>"##, poly(q));
         }
     }
 
@@ -140,11 +140,11 @@ pub(crate) fn draw(fig: &Figure, sf: &Surface, s: &mut String, top: f64, w: f64,
     let ynear = -yfar;
     for &t in &xt {
         let (x, y) = pt(bx(t), ynear * 1.12, -zb);
-        let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="#374151" font-size="11">{}</text>"##, y + 8.0, fmt_tick(t));
+        let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="nm:sub" font-size="11">{}</text>"##, y + 8.0, fmt_tick(t));
     }
     for &t in &yt {
         let (x, y) = pt(xnear * 1.12, by(t), -zb);
-        let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="#374151" font-size="11">{}</text>"##, y + 8.0, fmt_tick(t));
+        let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="nm:sub" font-size="11">{}</text>"##, y + 8.0, fmt_tick(t));
     }
     let left = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
         .into_iter()
@@ -152,22 +152,22 @@ pub(crate) fn draw(fig: &Figure, sf: &Surface, s: &mut String, top: f64, w: f64,
         .unwrap_or((-1.0, -1.0));
     for &t in &zt {
         let (x, y) = pt(left.0, left.1, bz(t));
-        let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="#374151" font-size="11">{}</text>"##, x - 6.0, y + 4.0, fmt_tick(t));
+        let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="nm:sub" font-size="11">{}</text>"##, x - 6.0, y + 4.0, fmt_tick(t));
     }
     if let Some(l) = &fig.xlabel {
         let (x, y) = pt(0.0, ynear * 1.35, -zb);
-        s.push_str(&svg_label(l, &format!("translate({x:.1} {:.1})", y + 12.0), 12.0, Anchor::Middle, "#111827", ""));
+        s.push_str(&svg_label(l, &format!("translate({x:.1} {:.1})", y + 12.0), 12.0, Anchor::Middle, "nm:ink", ""));
     }
     if let Some(l) = &fig.ylabel {
         let (x, y) = pt(xnear * 1.35, 0.0, -zb);
-        s.push_str(&svg_label(l, &format!("translate({x:.1} {:.1})", y + 12.0), 12.0, Anchor::Middle, "#111827", ""));
+        s.push_str(&svg_label(l, &format!("translate({x:.1} {:.1})", y + 12.0), 12.0, Anchor::Middle, "nm:ink", ""));
     }
     if !sf.mesh {
         let id = super::fnv(sf.z.iter().map(|v| v.to_bits()).chain([index as u64, top.to_bits()]));
-        colorbar(s, &Colorbar { lo: z0, hi: z1, bands: None }, w - 70.0, top + head + 10.0, ah, id, fig.colormap);
+        colorbar(s, &Colorbar { lo: z0, hi: z1, bands: None }, w - 70.0, top + head + 10.0, ah, id, &fig.colormap);
     }
     if let Some(t) = &fig.title {
-        s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 24.0), 15.0, Anchor::Middle, "#111827", r#" font-weight="600""#));
+        s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 24.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
     }
 }
 

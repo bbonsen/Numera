@@ -951,6 +951,7 @@ pub fn register_all(it: &mut Interpreter) {
 
     // ---- plotting and tables ----
     crate::plot_cmds::register(it);
+    crate::imaging::register(it);
     crate::data::builtins::register(it);
     crate::strings::register(it);
 

@@ -161,7 +161,7 @@ pub fn image(f: &Figure, format: &str, scale: f64) -> Result<(Vec<u8>, &'static 
         ImageFormat::Svg => "image/svg+xml",
         ImageFormat::Pdf => "application/pdf",
     };
-    Ok((export(&f.to_svg(), fmt, scale)?, mime))
+    Ok((export(&f.to_svg_export(), fmt, scale)?, mime))
 }
 
 /// Save the figure; the extension picks the format.
