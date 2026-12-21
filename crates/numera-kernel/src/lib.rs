@@ -3,6 +3,8 @@
 //! One JSON command API over a Numera session. The desktop app (Tauri) and the
 //! browser mode (`numera web`) both call [`Kernel::handle`], so they behave the same.
 
+pub mod ai;
+pub mod figures;
 pub mod serial;
 pub mod tuning;
 
@@ -27,6 +29,8 @@ pub struct Kernel {
     /// currently zoomed or turned (`.2`), so the app can zoom, pan, rotate and read values
     /// (`figure_view`, `figure_pick`).
     figures: std::collections::VecDeque<(u64, numera_core::plot::interact::ViewState, numera_core::plot::Figure)>,
+    /// Requests of the chat panel to model servers on this computer.
+    ai: ai::Proxy,
     next_figure: u64,
 }
 
@@ -476,7 +480,7 @@ fn linearize_model(args: &Json, it: &mut Interpreter) -> Result<Json, String> {
 
 impl Kernel {
     pub fn new() -> Self {
-        Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1 }
+        Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1, ai: Default::default() }
     }
 
     pub fn variables(&self) -> Json {
@@ -562,6 +566,39 @@ impl Kernel {
                     None => Json::Null,
                 })
             }
+            "figure_props" | "figure_edit" | "figure_image" | "figure_save" | "figure_data" => {
+                // the plot tools: edit dialog, save, copy, export the data
+                let id = args.get("id").and_then(Json::as_u64).ok_or("missing the figure id")?;
+                let (_, _, cur) = self.figures.iter_mut().find(|f| f.0 == id).ok_or("this figure is no longer available; run the code again")?;
+                let scale = args.get("scale").and_then(Json::as_f64).unwrap_or(2.0).clamp(0.25, 8.0);
+                match cmd {
+                    "figure_props" => Ok(figures::props(cur)),
+                    "figure_edit" => {
+                        figures::edit(cur, args)?;
+                        Ok(json!({ "svg": cur.to_svg() }))
+                    }
+                    "figure_image" => {
+                        let (bytes, mime) = figures::image(cur, args.get("format").and_then(Json::as_str).unwrap_or("png"), scale)?;
+                        Ok(json!({ "mime": mime, "base64": figures::base64(&bytes) }))
+                    }
+                    "figure_save" => Ok(json!({ "path": figures::save(cur, str_arg(args, "path")?, scale)? })),
+                    _ => {
+                        let csv = figures::data_csv(cur)?;
+                        match args.get("path").and_then(Json::as_str) {
+                            Some(path) => {
+                                std::fs::write(path, &csv).map_err(|e| format!("cannot write {path}: {e}"))?;
+                                Ok(json!({ "path": path }))
+                            }
+                            None => Ok(json!({ "csv": csv })),
+                        }
+                    }
+                }
+            }
+            "ai_settings" => Ok(ai::get_settings(args)),
+            "ai_settings_set" => ai::set_settings(args),
+            "ai_request" => self.ai.start(args),
+            "ai_poll" => self.ai.poll(args),
+            "ai_cancel" => Ok(self.ai.cancel(args)),
             "variables" => Ok(self.variables()),
             "reset" => {
                 self.interp = new_interp();
@@ -844,6 +881,44 @@ mod tests {
 
     /// Tests that change the process's current folder must not run at the same time.
     static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn figure_tools_edit_save_copy_and_export() {
+        let mut k = Kernel::new();
+        let r = k.handle("eval", &json!({ "code": "x = 0:2; plot(x, x.^2, x, 2*x); legend(\"sq\", \"lin\"); title(\"T\")" })).unwrap();
+        let id = r["figure_ids"][0].as_u64().unwrap();
+        let p = k.handle("figure_props", &json!({ "id": id })).unwrap();
+        assert_eq!(p["panels"][0]["title"], "T");
+        assert_eq!(p["panels"][0]["series"][1]["label"], "lin");
+        assert!(p["panels"][0]["series"][0]["color"].as_str().unwrap().starts_with('#'));
+        let e = k
+            .handle(
+                "figure_edit",
+                &json!({ "id": id, "panels": [{ "path": "", "title": "New title", "xlabel": "time [s]", "grid": true,
+                         "series": [{ "color": "#ff0000", "dash": "dashed", "marker": "o", "width": 3 }] }] }),
+            )
+            .unwrap();
+        let svg = e["svg"].as_str().unwrap();
+        assert!(svg.contains("New title") && svg.contains("time [s]") && svg.contains("#ff0000"));
+        let p = k.handle("figure_props", &json!({ "id": id })).unwrap();
+        assert_eq!((&p["panels"][0]["series"][0]["dash"], &p["panels"][0]["series"][0]["marker"]), (&json!("dashed"), &json!("o")));
+        assert!(k.handle("figure_edit", &json!({ "id": id, "panels": [{ "path": "", "series": [{ "color": "nope" }] }] })).is_err());
+        // the data: both lines share x
+        let d = k.handle("figure_data", &json!({ "id": id })).unwrap();
+        assert_eq!(d["csv"], "x,sq,lin\n0,0,0\n1,1,2\n2,4,4\n");
+        // copy: PNG bytes
+        let img = k.handle("figure_image", &json!({ "id": id, "format": "png", "scale": 1 })).unwrap();
+        assert_eq!(img["mime"], "image/png");
+        assert!(img["base64"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+        // save as SVG
+        let dir = std::env::temp_dir().join(format!("numera-figsave-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.svg");
+        k.handle("figure_save", &json!({ "id": id, "path": path.to_str().unwrap() })).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("New title"));
+        assert!(k.handle("figure_save", &json!({ "id": id, "path": dir.join("f.gif").to_str().unwrap() })).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn figures_zoom_pan_and_pick() {

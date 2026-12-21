@@ -13,11 +13,43 @@
 //   drag             pan
 //   shift + drag     zoom to a box
 //   ctrl/⌘ + wheel   zoom at the cursor (trackpad pinch too)
-//   double-click     reset (also the ⟲ button)
+//   double-click     reset (also the reset button)
 //   drag on 3-D      turn the view (azimuth, elevation); `view(az, el)` sets it in code
+//
+// An icon bar (on hover inline, always shown in a plot window) zooms in and out, resets the
+// view, switches the grid, edits titles, labels and line styles, copies the plot as an
+// image and saves it (PNG, SVG, PDF) or its data (CSV).
 "use strict";
 
 const Figures = (() => {
+  // line icons in the style of the main toolbar (24 × 24, stroked)
+  const ICONS = {
+    zoomin: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20.5 20.5M10.5 7.5v6M7.5 10.5h6"/>',
+    zoomout: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20.5 20.5M7.5 10.5h6"/>',
+    reset: '<path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.5"/><path d="M3.5 3.5v5h5"/>',
+    grid: '<rect x="3.5" y="3.5" width="17" height="17" rx="2"/><path d="M3.5 9.2h17M3.5 14.8h17M9.2 3.5v17M14.8 3.5v17"/>',
+    edit: '<path d="M4 20h4L19 9a2.1 2.1 0 0 0-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>',
+    copy: '<rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15.5 8.5v-3a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/>',
+    save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-7H7v7M7 3v4h8"/>',
+    data: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M3.5 14.5h17M9.5 9.5v10"/>',
+    help: '<circle cx="12" cy="12" r="9"/><path d="M9.2 9.3a2.9 2.9 0 0 1 5.6.9c0 1.9-2.8 2.6-2.8 4"/><path d="M12 17.3h.01" stroke-width="2.6"/>',
+  };
+  const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+
+  const say = (msg, isError = false) => {
+    if (typeof window.toast === "function") return window.toast(msg, isError);
+    const t = document.createElement("div");
+    t.className = "toast" + (isError ? " error" : "");
+    t.textContent = msg;
+    document.body.appendChild(t);
+    setTimeout(() => t.remove(), isError ? 5000 : 2200);
+  };
+  async function pickPath(name, filters) {
+    const T = window.__TAURI__;
+    if (T?.dialog) return T.dialog.save({ defaultPath: name, filters });
+    return prompt("Save to path:", name);
+  }
+  const fileStem = (s) => (s || "figure").replace(/[\\/:*?"<>|]+/g, "").replace(/\s+/g, " ").trim() || "figure";
   const fmt = (v) => {
     if (!isFinite(v)) return String(v);
     const a = Math.abs(v);
@@ -85,9 +117,15 @@ const Figures = (() => {
 
   // Make `host` (an element whose innerHTML is the figure's SVG) interactive.
   // `onSvg(svg)` hears about every redraw, so the cell can keep the zoomed figure.
-  function attach(host, id, call, onSvg) {
-    if (!id || !host.querySelector("rect.nm-axes, rect.nm-3d")) return;
+  // `opts.inWindow`: the plot has a window of its own, so the icon bar is always shown;
+  // `opts.name`: the file name the save dialogs offer.
+  function attach(host, id, call, onSvg, opts = {}) {
+    if (!id) return;
+    const axes2d = !!host.querySelector("rect.nm-axes");
+    const axes3d = !!host.querySelector("rect.nm-3d");
+    const plot = axes2d || axes3d;
     host.classList.add("nm-figure");
+    if (opts.inWindow) host.classList.add("in-window");
     host.title = "";
     const svgHost = document.createElement("div");
     svgHost.className = "nm-figure-svg";
@@ -98,16 +136,188 @@ const Figures = (() => {
     const dot = el("div", "nm-dot");
     const band = el("div", "nm-band");
     const tools = el("div", "nm-tools");
-    const reset = el("button", "nm-reset");
-    reset.textContent = "⟲";
-    reset.title = "Reset the view (or double-click the plot)";
-    const help = el("span", "nm-help");
-    help.textContent = "?";
-    help.title = host.querySelector("rect.nm-axes")
-      ? "Drag to pan · Shift+drag to zoom to a box · Ctrl/⌘+scroll or pinch to zoom · double-click to reset"
-      : "Drag to turn the 3-D view · double-click to reset";
-    tools.append(help, reset);
+    tools.setAttribute("role", "toolbar");
+    tools.setAttribute("aria-label", "Plot tools");
+    const button = (name, title, fn, cls = "") => {
+      const b = el("button", `nm-tool ${cls}`.trim());
+      b.type = "button";
+      b.title = title;
+      b.setAttribute("aria-label", title.replace(/ \(.*\)$/, ""));
+      b.dataset.tool = name;
+      b.innerHTML = icon(name);
+      b.addEventListener("click", (e) => { e.stopPropagation(); fn(b); });
+      tools.appendChild(b);
+      return b;
+    };
+    const gap = () => tools.appendChild(el("span", "nm-sep"));
+    if (axes2d) {
+      button("zoomin", "Zoom in", () => zoomBy(0.6));
+      button("zoomout", "Zoom out", () => zoomBy(1 / 0.6));
+    }
+    if (plot) button("reset", "Reset the view (or double-click the plot)", () => doReset(), "nm-reset");
+    if (plot) gap();
+    if (axes2d) button("grid", "Grid on or off", () => toggleGrid());
+    if (plot) button("edit", "Edit title, labels, lines and grid", () => editDialog());
+    if (plot) gap();
+    button("copy", "Copy the plot as an image", () => copyImage());
+    button("save", "Save the plot as PNG, SVG or PDF", () => saveImage());
+    if (axes2d) button("data", "Export the plotted data as CSV", () => saveData());
+    if (plot) {
+      const help = el("span", "nm-help");
+      help.innerHTML = icon("help");
+      help.title = axes2d
+        ? "Drag to pan · Shift+drag to zoom to a box · Ctrl/⌘+scroll or pinch to zoom · double-click to reset"
+        : "Drag to turn the 3-D view · double-click to reset";
+      tools.appendChild(help);
+    }
     host.append(tip, dot, band, tools);
+    let lastPath = null; // the axes the pointer was on last: the zoom buttons zoom those
+
+    const redraw = (svg) => {
+      svgHost.innerHTML = svg;
+      onSvg && onSvg(svg);
+    };
+
+    function zoomBy(k) {
+      const rects = [...svgHost.querySelectorAll("rect.nm-axes")];
+      const r = rects.find((x) => x.dataset.path === lastPath) || rects[0];
+      if (!r) return;
+      const ax = readAxes(r);
+      const X = (ax.x0 + ax.x1) / 2;
+      const [ya, yb] = [Math.min(ax.y0, ax.y1), Math.max(ax.y0, ax.y1)];
+      const Y = (ya + yb) / 2;
+      setView(ax, X + (ax.x0 - X) * k, X + (ax.x1 - X) * k, Y + (ya - Y) * k, Y + (yb - Y) * k);
+    }
+
+    async function toggleGrid() {
+      try {
+        const p = await call("figure_props", { id });
+        const on = !p.panels.every((q) => q.grid);
+        redraw((await call("figure_edit", { id, panels: p.panels.map((q) => ({ path: q.path, grid: on })) })).svg);
+      } catch (e) {
+        say(String(e), true);
+      }
+    }
+
+    function imageBlob() {
+      return call("figure_image", { id, format: "png", scale: 2 }).then((r) => {
+        const bin = atob(r.base64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new Blob([bytes], { type: "image/png" });
+      });
+    }
+    async function copyImage() {
+      try {
+        if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") throw "this browser cannot copy images; use Save instead";
+        // the promise keeps the click's permission while the kernel draws the PNG
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": imageBlob() })]);
+        say("Plot copied to the clipboard");
+      } catch (e) {
+        say(`Cannot copy the plot: ${e}`, true);
+      }
+    }
+    async function saveImage() {
+      const filters = [
+        { name: "PNG image", extensions: ["png"] },
+        { name: "SVG drawing", extensions: ["svg"] },
+        { name: "PDF document", extensions: ["pdf"] },
+      ];
+      let path = await pickPath(`${fileStem(opts.name)}.png`, filters);
+      if (!path) return;
+      if (!/\.(png|svg|pdf)$/i.test(path)) path += ".png";
+      try {
+        await call("figure_save", { id, path });
+        say(`Saved ${path.split(/[\\/]/).pop()}`);
+      } catch (e) {
+        say(String(e), true);
+      }
+    }
+    async function saveData() {
+      let path = await pickPath(`${fileStem(opts.name)}.csv`, [{ name: "CSV table", extensions: ["csv"] }]);
+      if (!path) return;
+      if (!/\.(csv|txt)$/i.test(path)) path += ".csv";
+      try {
+        await call("figure_data", { id, path });
+        say(`Saved ${path.split(/[\\/]/).pop()}`);
+      } catch (e) {
+        say(String(e), true);
+      }
+    }
+
+    async function editDialog() {
+      let p;
+      try {
+        p = await call("figure_props", { id });
+      } catch (e) {
+        return say(String(e), true);
+      }
+      if (!p.panels.length) return say("This figure has nothing to edit", true);
+      const d = el("dialog", "nm-dialog");
+      const escAttr = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+      const DASHES = [["solid", "Solid"], ["dashed", "Dashed"], ["dotted", "Dotted"], ["dashdot", "Dash-dot"], ["none", "No line"]];
+      const MARKERS = [["", "None"], ["o", "Circle"], ["s", "Square"], ["d", "Diamond"], ["^", "Triangle"], ["v", "Triangle down"], ["+", "Plus"], ["x", "Cross"], ["*", "Star"], [".", "Point"]];
+      const opt = (list, cur) => list.map(([v, l]) => `<option value="${v}"${v === cur ? " selected" : ""}>${l}</option>`).join("");
+      const panelHtml = (q, i) => `
+        <fieldset data-panel="${i}"${i ? " hidden" : ""}>
+          <label>Title <input name="title" value="${escAttr(q.title)}"></label>
+          <label>x label <input name="xlabel" value="${escAttr(q.xlabel)}"></label>
+          <label>y label <input name="ylabel" value="${escAttr(q.ylabel)}"></label>
+          <label class="check"><input type="checkbox" name="grid"${q.grid ? " checked" : ""}> Grid</label>
+          ${q.series.length ? `<table class="nm-lines"><thead><tr><th>Line</th><th>Colour</th><th>Width</th><th>Style</th><th>Marker</th></tr></thead><tbody>
+            ${q.series.map((s) => `<tr>
+              <td class="name" title="${escAttr(s.label)}">${escAttr(s.label)}</td>
+              <td><input type="color" name="color" value="${escAttr(s.color)}"></td>
+              <td><input type="number" name="width" min="0.25" max="20" step="any" value="${s.width}"></td>
+              <td><select name="dash">${opt(DASHES, s.dash)}</select></td>
+              <td><select name="marker">${opt(MARKERS, s.marker)}</select></td></tr>`).join("")}
+          </tbody></table>` : ""}
+        </fieldset>`;
+      d.innerHTML = `
+        <form method="dialog">
+          <h3>Edit plot</h3>
+          ${p.stacked ? `<label>Figure title <input name="figtitle" value="${escAttr(p.title)}"></label>` : ""}
+          ${p.panels.length > 1 ? `<label>Panel <select name="panel">${p.panels.map((q, i) => `<option value="${i}">${i + 1}${q.title ? `: ${escAttr(q.title)}` : ""}</option>`).join("")}</select></label>` : ""}
+          ${p.panels.map(panelHtml).join("")}
+          <div class="nm-dialog-buttons"><button value="cancel" type="button" data-act="cancel">Cancel</button><button value="ok" class="primary">Apply</button></div>
+        </form>`;
+      document.body.appendChild(d);
+      const form = d.querySelector("form");
+      form.elements.panel?.addEventListener("change", (e) => d.querySelectorAll("fieldset[data-panel]").forEach((f) => (f.hidden = f.dataset.panel !== e.target.value)));
+      d.querySelector('[data-act="cancel"]').addEventListener("click", () => d.close());
+      d.addEventListener("close", async () => {
+        const ok = d.returnValue === "ok";
+        if (ok) {
+          const panels = p.panels.map((q, i) => {
+            const f = d.querySelector(`fieldset[data-panel="${i}"]`);
+            const v = (n) => f.querySelector(`[name="${n}"]`).value;
+            return {
+              path: q.path,
+              title: v("title"),
+              xlabel: v("xlabel"),
+              ylabel: v("ylabel"),
+              grid: f.querySelector('[name="grid"]').checked,
+              series: [...f.querySelectorAll("tbody tr")].map((tr) => ({
+                color: tr.querySelector('[name="color"]').value,
+                width: Number(tr.querySelector('[name="width"]').value) || 1.8,
+                dash: tr.querySelector('[name="dash"]').value,
+                marker: tr.querySelector('[name="marker"]').value,
+              })),
+            };
+          });
+          try {
+            const args = { id, panels };
+            if (p.stacked) args.title = form.elements.figtitle.value;
+            redraw((await call("figure_edit", args)).svg);
+          } catch (e) {
+            say(String(e), true);
+          }
+        }
+        d.remove();
+      });
+      d.showModal();
+      d.querySelector("input")?.focus();
+    }
 
     let zoomed = false;
     let busy = false;
@@ -128,8 +338,7 @@ const Figures = (() => {
       busy = true;
       try {
         const r = await call("figure_view", { id, ...req });
-        svgHost.innerHTML = r.svg;
-        onSvg && onSvg(r.svg);
+        redraw(r.svg);
       } catch (e) {
         showTip(String(e), null, null);
       } finally {
@@ -183,8 +392,10 @@ const Figures = (() => {
     }
 
     async function hover(ev) {
+      if (ev.target.closest(".nm-tools")) return hideTip();
       const ax = axesAt(svgHost, ev.clientX, ev.clientY);
       if (!ax) return hideTip();
+      lastPath = ax.path;
       const { X, Y } = toAxis(ax, ev.clientX, ev.clientY);
       showTip(`x = ${fmtAs(ax.xtime, dataX(ax, X))}   y = ${fmtAs(ax.ytime, dataY(ax, Y))}`, ev.clientX, ev.clientY);
       tip.classList.add("free");
@@ -310,9 +521,9 @@ const Figures = (() => {
     );
 
     host.addEventListener("dblclick", (ev) => {
+      if (ev.target.closest(".nm-tools")) return;
       if ((axesAt(svgHost, ev.clientX, ev.clientY) || rotorAt(svgHost, ev.clientX, ev.clientY)) && zoomed) doReset();
     });
-    reset.addEventListener("click", doReset);
   }
 
   function el(tag, cls) {

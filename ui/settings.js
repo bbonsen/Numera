@@ -17,6 +17,8 @@
     plotsIn: "window", // window | console (notebook plots stay in the notebook) | inline
     showEditor: true, // the notebook/script editor (also in the desktop app's View menu)
     showConsole: true, // the console (likewise)
+    showSidebar: true, // Variables, Files and Settings (Ctrl/⌘ B)
+    showChat: false, // the AI assistant (Ctrl/⌘ Shift L)
   };
   const listeners = {};
   let values = { ...DEFAULTS };
@@ -39,11 +41,19 @@
     const d = document.documentElement.dataset;
     d.editor = values.showEditor ? "on" : "off";
     d.console = values.showConsole ? "on" : "off";
+    d.sidebar = values.showSidebar ? "on" : "off";
+    d.chat = values.showChat ? "on" : "off";
   }
   media?.addEventListener?.("change", () => values.theme === "system" && applyTheme());
   applyTheme();
   applySizes();
   applyPanes();
+  try {
+    const w = localStorage.getItem("numera.sidebarWidth");
+    if (w) document.documentElement.style.setProperty("--side-w", w);
+    const c = localStorage.getItem("numera.chatWidth");
+    if (c) document.documentElement.style.setProperty("--chat-w", c);
+  } catch {}
   if (values.rememberConsole) {
     try {
       const h = localStorage.getItem("numera.consoleHeight");
@@ -72,7 +82,7 @@
     save();
     if (k === "theme") applyTheme();
     if (k === "uiSize" || k === "codeSize") applySizes();
-    if (k === "showEditor" || k === "showConsole") applyPanes();
+    if (k === "showEditor" || k === "showConsole" || k === "showSidebar" || k === "showChat") applyPanes();
     (listeners[k] || []).forEach((fn) => fn(v));
   }
   function on(k, fn) {
@@ -107,6 +117,7 @@
           <legend>Window</legend>
           <label class="check"><input type="checkbox" name="showEditor"${values.showEditor ? " checked" : ""}> Show the editor</label>
           <label class="check"><input type="checkbox" name="showConsole"${values.showConsole ? " checked" : ""}> Show the console</label>
+          <label class="check"><input type="checkbox" name="showSidebar"${values.showSidebar ? " checked" : ""}> Show the sidebar (Ctrl/⌘ B)</label>
           <label class="row stacked">Open block diagrams <select name="modelIn">${option(MODEL_IN, values.modelIn)}</select></label>
         </fieldset>
         <fieldset>
@@ -126,6 +137,7 @@
           <label class="check"><input type="checkbox" name="exportCode"${values.exportCode ? " checked" : ""}> Include code when exporting to PDF, ODT or HTML</label>
           <label class="check"><input type="checkbox" name="rememberConsole"${values.rememberConsole ? " checked" : ""}> Remember the console height</label>
         </fieldset>
+        <fieldset class="ai-settings" id="aiSettings"></fieldset>
         <div class="settings-foot">
           <button type="button" data-act="reset">Reset to defaults</button>
         </div>
@@ -136,7 +148,7 @@
       const t = e.target;
       if (t.name === "theme" || t.name === "plotsIn" || t.name === "modelIn") set(t.name, t.value);
       else if (t.name === "uiSize" || t.name === "codeSize") set(t.name, Number(t.value));
-      else if (["exportCode", "rememberConsole", "showEditor", "showConsole"].includes(t.name)) set(t.name, t.checked);
+      else if (["exportCode", "rememberConsole", "showEditor", "showConsole", "showSidebar"].includes(t.name)) set(t.name, t.checked);
       else if (t.name === "startMode") {
         folder.disabled = t.value !== "fixed";
         if (t.value === "fixed") {
@@ -165,6 +177,8 @@
         render(panel);
       }
     });
+    // the AI assistant fills its own part: its settings live in a file, not here (chat.js)
+    window.NumeraChat?.renderSettings(form.querySelector("#aiSettings"));
   }
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -172,7 +186,7 @@
     if (!panel) return;
     render(panel);
     // changed from the View menu, or shown because something needed them
-    for (const k of ["showEditor", "showConsole"]) {
+    for (const k of ["showEditor", "showConsole", "showSidebar"]) {
       on(k, (v) => (panel.querySelector(`[name="${k}"]`).checked = v));
     }
   });

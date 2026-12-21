@@ -1,0 +1,269 @@
+//! The plot tools of the app: read and change a figure's title, labels, grid and line
+//! styles, save it as a file, give it as image bytes (for the clipboard) or its data as CSV.
+
+use numera_core::plot::export::{export, ImageFormat};
+use numera_core::plot::{parse_color, Dash, Figure, Marker, Style};
+use serde_json::{json, Value as Json};
+
+/// The panel a path names ("" is the figure itself, "1.0" the first panel of the second).
+fn panel_mut<'a>(f: &'a mut Figure, path: &str) -> Option<&'a mut Figure> {
+    let mut f = f;
+    if path.is_empty() {
+        return Some(f);
+    }
+    for k in path.split('.') {
+        f = f.panels.get_mut(k.parse::<usize>().ok()?)?;
+    }
+    Some(f)
+}
+
+/// The panels with axes of their own, depth first, with their paths.
+fn leaves<'a>(f: &'a Figure, path: String, out: &mut Vec<(String, &'a Figure)>) {
+    if f.panels.is_empty() {
+        if f.math.is_none() && !f.is_blank() {
+            out.push((path, f));
+        }
+        return;
+    }
+    for (i, p) in f.panels.iter().enumerate() {
+        leaves(p, if path.is_empty() { i.to_string() } else { format!("{path}.{i}") }, out);
+    }
+}
+
+fn dash_name(d: Dash) -> &'static str {
+    match d {
+        Dash::Solid => "solid",
+        Dash::Dashed => "dashed",
+        Dash::Dotted => "dotted",
+        Dash::DashDot => "dashdot",
+        Dash::None => "none",
+    }
+}
+
+fn parse_dash(s: &str) -> Option<Dash> {
+    Some(match s {
+        "solid" | "-" => Dash::Solid,
+        "dashed" | "--" => Dash::Dashed,
+        "dotted" | ":" => Dash::Dotted,
+        "dashdot" | "-." => Dash::DashDot,
+        "none" => Dash::None,
+        _ => return None,
+    })
+}
+
+fn marker_name(m: Marker) -> &'static str {
+    match m {
+        Marker::Circle => "o",
+        Marker::Square => "s",
+        Marker::Diamond => "d",
+        Marker::Plus => "+",
+        Marker::Cross => "x",
+        Marker::Star => "*",
+        Marker::TriUp => "^",
+        Marker::TriDown => "v",
+        Marker::Point => ".",
+    }
+}
+
+/// What the edit dialog shows: the figure title, and per panel its labels, grid and series.
+pub fn props(f: &Figure) -> Json {
+    let mut list = Vec::new();
+    leaves(f, String::new(), &mut list);
+    let panels: Vec<Json> = list
+        .iter()
+        .map(|(path, p)| {
+            let series: Vec<Json> = p
+                .series
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let st = p.style(i);
+                    json!({
+                        "label": s.label.clone().unwrap_or_else(|| format!("Line {}", i + 1)),
+                        "color": p.series_color(i),
+                        "dash": st.dash.map(dash_name).unwrap_or("solid"),
+                        "marker": st.marker.map(marker_name).unwrap_or(""),
+                        "width": st.width.unwrap_or(1.8),
+                    })
+                })
+                .collect();
+            json!({
+                "path": path,
+                "title": p.title.clone().unwrap_or_default(),
+                "xlabel": p.xlabel.clone().unwrap_or_default(),
+                "ylabel": p.ylabel.clone().unwrap_or_default(),
+                "grid": p.grid,
+                "series": series,
+            })
+        })
+        .collect();
+    json!({ "title": f.title.clone().unwrap_or_default(), "stacked": !f.panels.is_empty(), "panels": panels })
+}
+
+fn text(v: &Json) -> Option<Option<String>> {
+    v.as_str().map(|s| if s.trim().is_empty() { None } else { Some(s.to_string()) })
+}
+
+/// Apply the edit dialog: `{ title?, panels: [{ path, title?, xlabel?, ylabel?, grid?,
+/// series: [{ color?, dash?, marker?, width? }] }] }`.
+pub fn edit(f: &mut Figure, args: &Json) -> Result<(), String> {
+    if let Some(t) = args.get("title").and_then(text) {
+        f.title = t;
+    }
+    for pa in args.get("panels").and_then(Json::as_array).into_iter().flatten() {
+        let path = pa.get("path").and_then(Json::as_str).unwrap_or("");
+        let p = panel_mut(f, path).ok_or_else(|| format!("the figure has no panel \"{path}\""))?;
+        if let Some(t) = pa.get("title").and_then(text) {
+            p.title = t;
+        }
+        if let Some(t) = pa.get("xlabel").and_then(text) {
+            p.xlabel = t;
+        }
+        if let Some(t) = pa.get("ylabel").and_then(text) {
+            p.ylabel = t;
+        }
+        if let Some(g) = pa.get("grid").and_then(Json::as_bool) {
+            p.grid = g;
+        }
+        for (i, s) in pa.get("series").and_then(Json::as_array).into_iter().flatten().enumerate() {
+            if i >= p.series.len() {
+                break;
+            }
+            if p.styles.len() <= i {
+                p.styles.resize(i + 1, Style::default());
+            }
+            let st = &mut p.styles[i];
+            if let Some(c) = s.get("color").and_then(Json::as_str) {
+                st.color = Some(parse_color(c).ok_or_else(|| format!("not a colour: {c}"))?);
+            }
+            if let Some(d) = s.get("dash").and_then(Json::as_str) {
+                st.dash = Some(parse_dash(d).ok_or_else(|| format!("not a line style: {d}"))?);
+            }
+            if let Some(m) = s.get("marker").and_then(Json::as_str) {
+                st.marker = if m.is_empty() { None } else { Some(Marker::parse(m).ok_or_else(|| format!("not a marker: {m}"))?) };
+            }
+            if let Some(w) = s.get("width").and_then(Json::as_f64) {
+                if !(w > 0.0 && w <= 20.0) {
+                    return Err("the line width must be between 0 and 20".into());
+                }
+                st.width = Some(w);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The figure as PNG, SVG or PDF bytes.
+pub fn image(f: &Figure, format: &str, scale: f64) -> Result<(Vec<u8>, &'static str), String> {
+    let fmt = ImageFormat::parse(format).ok_or_else(|| format!("cannot make a {format} image; use png, svg or pdf"))?;
+    let mime = match fmt {
+        ImageFormat::Png => "image/png",
+        ImageFormat::Svg => "image/svg+xml",
+        ImageFormat::Pdf => "application/pdf",
+    };
+    Ok((export(&f.to_svg(), fmt, scale)?, mime))
+}
+
+/// Save the figure; the extension picks the format.
+pub fn save(f: &Figure, path: &str, scale: f64) -> Result<String, String> {
+    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    let (bytes, _) = image(f, ext, scale)?;
+    std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
+    Ok(path.to_string())
+}
+
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn num(v: f64) -> String {
+    if v.is_nan() {
+        String::new()
+    } else {
+        format!("{v}")
+    }
+}
+
+/// The x/y data of every line of the figure as CSV. Lines that share their x values become
+/// columns next to one x column; otherwise one row per point with the line's name.
+pub fn data_csv(f: &Figure) -> Result<String, String> {
+    let mut list = Vec::new();
+    leaves(f, String::new(), &mut list);
+    let mut lines: Vec<(String, &[f64], &[f64])> = Vec::new();
+    let several = list.len() > 1;
+    for (path, p) in &list {
+        for (i, s) in p.series.iter().enumerate() {
+            let mut name = s.label.clone().unwrap_or_else(|| format!("y{}", i + 1));
+            if several {
+                let head = p.title.clone().unwrap_or_else(|| format!("panel {path}"));
+                name = format!("{head}: {name}");
+            }
+            lines.push((name, &s.x, &s.y));
+        }
+    }
+    if lines.is_empty() {
+        return Err("this figure has no lines to export (only x/y plots have data to export)".into());
+    }
+    let mut out = String::new();
+    if lines.iter().all(|l| l.1 == lines[0].1) {
+        out.push('x');
+        for l in &lines {
+            out.push(',');
+            out.push_str(&csv_field(&l.0));
+        }
+        out.push('\n');
+        for (k, x) in lines[0].1.iter().enumerate() {
+            out.push_str(&num(*x));
+            for l in &lines {
+                out.push(',');
+                out.push_str(&l.2.get(k).map_or(String::new(), |v| num(*v)));
+            }
+            out.push('\n');
+        }
+    } else {
+        out.push_str("line,x,y\n");
+        for l in &lines {
+            let name = csv_field(&l.0);
+            for (x, y) in l.1.iter().zip(l.2) {
+                out.push_str(&format!("{name},{},{}\n", num(*x), num(*y)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding, to hand image bytes to the web page.
+pub fn base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            if k <= c.len() {
+                out.push(B64[(n >> (18 - 6 * k) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+}

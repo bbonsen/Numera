@@ -19,13 +19,24 @@ const ModelView = (() => {
   }
   const bus = modelBus("main", session);
 
+  // "both": the notebook and the diagram side by side in this window
+  let split = false;
+  function setSplit(on) {
+    if (split === on) return;
+    split = on;
+    document.body.dataset.split = on ? "on" : "off";
+    window.dispatchEvent(new Event("resize")); // the diagram fits its new width
+  }
+
   function update() {
-    const model = ed.isOpen();
-    document.body.dataset.view = model ? "model" : "notebook";
+    if (split && !ed.isOpen()) setSplit(false); // closed or moved away
+    const model = ed.isOpen() && !split;
+    const view = split ? "both" : model ? "model" : "notebook";
+    document.body.dataset.view = view;
     const info = away || (ed.hasModel() ? ed.info() : null);
     for (const b of document.querySelectorAll(".view-switch button")) {
       const sim = b.dataset.view === "model";
-      b.setAttribute("aria-pressed", String(sim === model));
+      b.setAttribute("aria-pressed", String(b.dataset.view === view));
       if (!sim) continue;
       b.classList.toggle("dirty", !!info?.dirty);
       b.classList.toggle("away", !!away);
@@ -42,6 +53,18 @@ const ModelView = (() => {
   }
 
   function show(view) {
+    if (view === "both") {
+      // in its own window it is beside the notebook already
+      if (away) return windowLives().then((there) => (there ? showWindow() : show("both")));
+      if (!ed.hasModel()) ed.blank();
+      setSplit(true);
+      ed.reveal();
+      update();
+      return;
+    }
+    // showing the notebook keeps the diagram beside it
+    if (view === "notebook" && split) return;
+    setSplit(false);
     if (view === "model") {
       if (away) return windowLives().then((there) => (there ? showWindow() : show("model")));
       if (!ed.hasModel()) ed.blank();
@@ -50,6 +73,17 @@ const ModelView = (() => {
       ed.hide();
       markDirty(nb.dirty); // the window title
     }
+    update();
+  }
+  // The view-switch buttons: "notebook" also leaves the side-by-side view.
+  function choose(view) {
+    if (view === "notebook" && split) {
+      setSplit(false);
+      ed.hide();
+      markDirty(nb.dirty);
+      return update();
+    }
+    show(view);
   }
 
   // Is the diagram's window still there? If not, the diagram comes back here.
@@ -123,7 +157,24 @@ const ModelView = (() => {
   window.addEventListener("beforeunload", (e) => { if ((ed.info()?.dirty || away?.dirty) && !TAURI) e.preventDefault(); });
 
   document.addEventListener("model-changed", update);
-  document.querySelectorAll(".view-switch button").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
+  document.querySelectorAll(".view-switch button").forEach((b) => b.addEventListener("click", () => choose(b.dataset.view)));
+
+  // The divider between the notebook and the diagram.
+  document.getElementById("vsplit")?.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    const side = document.querySelector(".sidebar").getBoundingClientRect().right;
+    const move = (ev) => {
+      const w = Math.min(Math.max(ev.clientX - side, 280), window.innerWidth - side - 420);
+      document.documentElement.style.setProperty("--nb-w", w + "px");
+      window.dispatchEvent(new Event("resize"));
+    };
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  });
   onAppEvent("model-window", () => {
     syncMenu(); // choosing the item flips its check mark, also if the window does not open
     const wasAway = !!away;
@@ -132,8 +183,10 @@ const ModelView = (() => {
 
   return {
     show,
+    choose,
     popOut,
     update,
+    isSplit: () => split,
     open: (path) => start(() => ed.open(path), "open", path),
     create: () => start(() => ed.create(), "create"),
     // `from` is the window where the key was pressed
@@ -141,6 +194,11 @@ const ModelView = (() => {
       if (from === "model") {
         if (TAURI) TAURI.window.getCurrentWindow().setFocus().catch(() => {});
         else window.focus();
+      } else if (split) {
+        // side by side: the focus goes to the other side
+        const inModel = document.activeElement?.closest(".me");
+        if (inModel) (nb.selected ? document.querySelector(".cell.selected .source") : document.querySelector("#notebook .source"))?.focus();
+        else document.querySelector(".me .me-canvas")?.focus();
       } else show(ed.isOpen() ? "notebook" : "model");
     },
   };

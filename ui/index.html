@@ -15,6 +15,7 @@
   <script src="common.js" defer></script>
   <script src="model-editor.js" defer></script>
   <script src="model-view.js" defer></script>
+  <script src="chat.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -34,32 +35,49 @@
     <symbol id="i-settings" viewBox="0 0 24 24"><path d="M10.40 5.08L10.58 2.51L13.42 2.51L13.60 5.08A7.1 7.1 0 0 1 15.76 5.98L17.71 4.28L19.72 6.29L18.02 8.24A7.1 7.1 0 0 1 18.92 10.40L21.49 10.58L21.49 13.42L18.92 13.60A7.1 7.1 0 0 1 18.02 15.76L19.72 17.71L17.71 19.72L15.76 18.02A7.1 7.1 0 0 1 13.60 18.92L13.42 21.49L10.58 21.49L10.40 18.92A7.1 7.1 0 0 1 8.24 18.02L6.29 19.72L4.28 17.71L5.98 15.76A7.1 7.1 0 0 1 5.08 13.60L2.51 13.42L2.51 10.58L5.08 10.40A7.1 7.1 0 0 1 5.98 8.24L4.28 6.29L6.29 4.28L8.24 5.98A7.1 7.1 0 0 1 10.40 5.08z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
     <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></symbol>
+    <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M9 4.5v15M5.5 8.5h1.5M5.5 11.5h1.5"/></symbol>
+    <symbol id="i-split" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M12 4.5v15"/></symbol>
+    <symbol id="i-notebook" viewBox="0 0 24 24"><use href="#i-file"/><path d="M8.5 12.5h7M8.5 16h5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v9a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 4v-4h0A1.5 1.5 0 0 1 4 14.5z"/><path d="M8.5 9h7M8.5 12h4.5"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2"/><path d="M15.5 8.5V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h2.5"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14M5.5 12.5 12 19l6.5-6.5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 12.5a1.5 1.5 0 0 0 1.5 1.5h6a1.5 1.5 0 0 0 1.5-1.5l1-12.5M10 11v6M14 11v6"/></symbol>
+    <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 6.5V5h14v1.5M12 5v14M9 19h6"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="M8.5 7.5 4 12l4.5 4.5M15.5 7.5 20 12l-4.5 4.5M13.5 5l-3 14"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1l2.6 2.6"/><path d="M20.5 3.5v5h-5"/></symbol>
   </svg>
   <header class="toolbar">
+    <button id="btnSidebar" class="icon-btn" title="Show or hide the sidebar (Ctrl/⌘ B)" aria-label="Show or hide the sidebar"><svg class="icon" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
     <div class="brand"><span class="logo" aria-hidden="true"></span>Numera</div>
     <div class="view-switch" role="group" aria-label="View">
-      <button data-view="notebook" aria-pressed="true" title="Notebook and console (Ctrl/⌘ E switches)">Notebook</button>
-      <button data-view="model" aria-pressed="false">Simulation</button>
+      <button data-view="notebook" aria-pressed="true" title="Notebook and console (Ctrl/⌘ E switches)" aria-label="Notebook"><svg class="icon" aria-hidden="true"><use href="#i-notebook"/></svg></button>
+      <button data-view="both" aria-pressed="false" title="Notebook and block diagram side by side" aria-label="Side by side"><svg class="icon" aria-hidden="true"><use href="#i-split"/></svg></button>
+      <button data-view="model" aria-pressed="false" aria-label="Simulation"><svg class="icon" aria-hidden="true"><use href="#i-model"/></svg></button>
     </div>
-    <div class="doc-title" id="docTitle">Untitled.nmd</div>
     <nav class="actions" aria-label="Notebook">
-      <button id="btnNew" class="icon-btn" title="New notebook (Ctrl/⌘ N)" aria-label="New notebook"><svg class="icon" aria-hidden="true"><use href="#i-new"/></svg></button>
-      <button id="btnNewScript" class="icon-btn" title="New script (Ctrl/⌘ Shift N)" aria-label="New script"><svg class="icon" aria-hidden="true"><use href="#i-script"/></svg></button>
-      <button id="btnOpen" class="icon-btn" title="Open a notebook, script or model (Ctrl/⌘ O)" aria-label="Open a notebook, script or model"><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg></button>
-      <button id="btnSave" class="icon-btn" title="Save (Ctrl/⌘ S)" aria-label="Save"><svg class="icon" aria-hidden="true"><use href="#i-save"/></svg></button>
-      <button id="btnExport" class="icon-btn" title="Export as PDF, ODT or HTML" aria-label="Export as PDF, ODT or HTML"><svg class="icon" aria-hidden="true"><use href="#i-export"/></svg></button>
-      <button id="btnNewModel" class="icon-btn" title="New block diagram" aria-label="New block diagram"><svg class="icon" aria-hidden="true"><use href="#i-model"/></svg></button>
+      <button id="btnNew" class="tool-btn" title="New notebook (Ctrl/⌘ N)" aria-label="New notebook"><svg class="icon" aria-hidden="true"><use href="#i-new"/></svg><span class="lbl">Notebook</span></button>
+      <button id="btnNewScript" class="tool-btn" title="New script (Ctrl/⌘ Shift N)" aria-label="New script"><svg class="icon" aria-hidden="true"><use href="#i-script"/></svg><span class="lbl">Script</span></button>
+      <button id="btnOpen" class="tool-btn" title="Open a notebook, script or model (Ctrl/⌘ O)" aria-label="Open a notebook, script or model"><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg><span class="lbl">Open</span></button>
+      <button id="btnSave" class="tool-btn" title="Save (Ctrl/⌘ S)" aria-label="Save"><svg class="icon" aria-hidden="true"><use href="#i-save"/></svg><span class="lbl">Save</span></button>
+      <button id="btnExport" class="tool-btn" title="Export as PDF, ODT or HTML" aria-label="Export as PDF, ODT or HTML"><svg class="icon" aria-hidden="true"><use href="#i-export"/></svg><span class="lbl">Export</span></button>
+      <button id="btnNewModel" class="tool-btn" title="New block diagram" aria-label="New block diagram"><svg class="icon" aria-hidden="true"><use href="#i-model"/></svg><span class="lbl">Diagram</span></button>
       <span class="sep"></span>
-      <button id="btnRunAll" class="icon-btn primary" title="Run all cells" aria-label="Run all cells"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg></button>
-      <button id="btnRestart" class="icon-btn" title="Restart: clear all variables" aria-label="Restart: clear all variables"><svg class="icon" aria-hidden="true"><use href="#i-restart"/></svg></button>
+      <button id="btnRunAll" class="tool-btn primary" title="Run all cells" aria-label="Run all cells"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="lbl">Run all</span></button>
+      <button id="btnRestart" class="tool-btn" title="Restart: clear all variables" aria-label="Restart: clear all variables"><svg class="icon" aria-hidden="true"><use href="#i-restart"/></svg><span class="lbl">Restart</span></button>
       <span class="sep"></span>
-      <button id="btnHelp" class="icon-btn" title="Help and function reference (F1)" aria-label="Help and function reference"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg></button>
+      <button id="btnHelp" class="tool-btn" title="Help and function reference (F1)" aria-label="Help and function reference"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg><span class="lbl">Help</span></button>
+      <button id="btnChat" class="tool-btn" title="AI assistant (Ctrl/⌘ Shift L)" aria-label="AI assistant"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><span class="lbl">Assistant</span></button>
     </nav>
+    <button id="btnPalette" class="icon-btn" title="All commands (Ctrl/⌘ K)" aria-label="All commands"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></button>
     <div class="status" id="status"><span class="dot"></span><span id="statusText">Ready</span></div>
   </header>
 
   <aside class="sidebar">
+    <div class="side-grip" id="sideGrip" title="Drag to resize · Ctrl/⌘ B hides the sidebar"></div>
     <div class="tabs" role="tablist">
       <button role="tab" class="tab active" data-tab="vars" aria-selected="true">Variables</button>
       <button role="tab" class="tab" data-tab="files" aria-selected="false">Files</button>
@@ -84,6 +102,7 @@
     <section class="panel hidden" id="panel-settings" aria-label="Settings"></section>
   </aside>
 
+  <div class="doc-tabs" id="docTabs" role="tablist" aria-label="Open notebooks and scripts"></div>
   <main class="notebook" id="notebook" aria-label="Notebook"></main>
 
   <div class="no-panes">
@@ -92,6 +111,7 @@
   </div>
 
   <div class="splitter" id="splitter" title="Drag to resize the console"></div>
+  <div class="vsplit" id="vsplit" title="Drag to share the width between the notebook and the diagram"></div>
   <section class="console" aria-label="Console">
     <div class="console-head">
       <span>Console</span>
@@ -120,9 +140,9 @@
       </div>
       <div class="cell-tools">
         <button data-act="toggle" title="Switch between code and text"></button>
-        <button data-act="up" title="Move up">↑</button>
-        <button data-act="down" title="Move down">↓</button>
-        <button data-act="delete" title="Delete cell">✕</button>
+        <button data-act="up" title="Move up" aria-label="Move up"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></button>
+        <button data-act="down" title="Move down" aria-label="Move down"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></button>
+        <button data-act="delete" title="Delete cell" aria-label="Delete cell"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg></button>
       </div>
     </div>
   </template>

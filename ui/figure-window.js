@@ -27,7 +27,7 @@
     try {
       host.innerHTML = (await call("figure_svg", { id })).svg; // produced by Numera's own SVG renderer
       document.getElementById("figure").replaceWith(host);
-      Figures.attach(host, id, call);
+      Figures.attach(host, id, call, null, { inWindow: true, name: (params.get("title") || "figure").split(" — ").pop() });
     } catch (e) {
       host.className = "figure-error";
       host.textContent = String(e);

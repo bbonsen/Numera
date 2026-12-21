@@ -73,22 +73,34 @@ function highlight(src) {
 }
 
 // ---------------------------------------------------------------- notebook model
-const nb = {
-  path: null,
-  cells: [], // { id, kind: "code"|"markdown", el, output, error, figures, count }
-  dirty: false,
-  selected: null,
-  counter: 0,
-};
+// Each open notebook or script is a document with a tab; `nb` is the one in view. All the
+// documents share the one kernel, so they see the same variables.
+let nextDocId = 1;
+function newDoc() {
+  return {
+    id: nextDocId++,
+    path: null,
+    cells: [], // { id, kind: "code"|"markdown", el, output, error, figures, count }
+    dirty: false,
+    selected: null,
+    counter: 0,
+    script: false,
+    scroll: 0,
+  };
+}
+let nb = newDoc();
+const docs = [nb];
 let nextId = 1;
 
+function docName(d) {
+  return d.path ? d.path.split(/[\\/]/).pop() : d.script ? "Untitled.nm" : "Untitled.nmd";
+}
 function fileName() {
-  return nb.path ? nb.path.split(/[\\/]/).pop() : nb.script ? "Untitled.nm" : "Untitled.nmd";
+  return docName(nb);
 }
 function markDirty(d = true) {
   nb.dirty = d;
-  $("#docTitle").textContent = fileName();
-  $("#docTitle").classList.toggle("dirty", d);
+  renderTabs();
   setWindowTitle(`${d ? "● " : ""}${fileName()} — Numera`);
 }
 
@@ -116,7 +128,10 @@ function setKind(cell, kind) {
   cell.kind = kind;
   cell.el.classList.toggle("code", kind === "code");
   cell.el.classList.toggle("markdown", kind === "markdown");
-  $('[data-act="toggle"]', cell.el).textContent = kind === "code" ? "→ Text" : "→ Code";
+  const tg = $('[data-act="toggle"]', cell.el);
+  tg.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${kind === "code" ? "i-text" : "i-code"}"/></svg>`;
+  tg.title = kind === "code" ? "Make this a text cell" : "Make this a code cell";
+  tg.setAttribute("aria-label", tg.title);
   $(".source", cell.el).placeholder = kind === "code" ? "Write Numera code — Shift+Enter to run" : "Write text: # Heading, *italic*, $x^2$, $$\\int f\\,dx$$";
   syncEditor(cell);
   if (kind === "markdown") renderMarkdown(cell);
@@ -206,6 +221,12 @@ async function openFigures(r, place, keyOf) {
   return out;
 }
 
+// A file name for a plot: its title, if the SVG has one.
+function figureName(svg) {
+  const t = /font-weight="600">([^<]+)<\/text>/.exec(svg);
+  return t ? t[1].replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">") : "figure";
+}
+
 function figureLink(w) {
   const b = document.createElement("button");
   b.className = "figure-link";
@@ -236,7 +257,7 @@ function renderOutputs(cell) {
     f.innerHTML = svg; // produced by Numera's own SVG renderer
     box.appendChild(f);
     // figures from this session can be zoomed, panned and read (figures.js)
-    Figures.attach(f, cell.figureIds && cell.figureIds[i], call, (s) => { cell.figures[i] = s; });
+    Figures.attach(f, cell.figureIds && cell.figureIds[i], call, (s) => { cell.figures[i] = s; }, { name: figureName(svg) });
   });
   $(".count", cell.el).textContent = cell.count ? `[${cell.count}]` : "";
 }
@@ -314,10 +335,11 @@ function cellAction(cell, act) {
 async function runCell(cell) {
   if (cell.kind === "markdown") { editMarkdown(cell, false); return true; }
   const code = $(".source", cell.el).value;
+  const doc = nb; // the tab may change while it runs
   cell.el.classList.add("running");
   try {
     const r = await run(code);
-    cell.count = ++nb.counter;
+    cell.count = ++doc.counter;
     cell.output = r.output;
     cell.error = r.error ? r.error.message : null;
     cell.figures = r.figures;
@@ -338,7 +360,9 @@ async function runCell(cell) {
 
 async function runAll() {
   showNotebook(); // the results appear there
-  for (const cell of nb.cells) {
+  const doc = nb;
+  for (const cell of doc.cells) {
+    if (nb !== doc) return; // another tab came in view
     if (cell.kind === "markdown") continue;
     const ok = await runCell(cell);
     if (!ok) {
@@ -352,7 +376,10 @@ async function runAll() {
 
 function onCellKey(e, cell) {
   const ta = e.target;
-  if (e.key === "Enter" && e.shiftKey) {
+  if (e.key === "Enter" && e.shiftKey && mod(e)) {
+    e.preventDefault();
+    runAll();
+  } else if (e.key === "Enter" && e.shiftKey) {
     e.preventDefault();
     runCell(cell);
     const i = cellIndex(cell);
@@ -428,6 +455,7 @@ function showNotebook() {
 }
 
 let started = false; // the first notebook must not bring back a hidden editor
+// Fill the current tab with these cells.
 function loadCells(cells, path, format = isScriptPath(path) ? "script" : "notebook") {
   if (started) showNotebook();
   setScriptMode(format === "script");
@@ -436,13 +464,106 @@ function loadCells(cells, path, format = isScriptPath(path) ? "script" : "notebo
   nb.path = path;
   nb.counter = 0;
   nb.selected = null;
+  nb.scroll = 0;
   renderNotebook();
+  $("#notebook").scrollTop = 0;
   markDirty(false);
+  saveTabs();
+}
+
+// A tab nobody has used yet: a new file can take its place.
+const pristine = (d) => !d.path && !d.dirty && d.counter === 0;
+
+// Open these cells in a tab of their own (or in the current one, if it is unused).
+function openDoc(cells, path, format) {
+  if (!pristine(nb)) {
+    const d = newDoc();
+    docs.splice(docs.indexOf(nb) + 1, 0, d);
+    switchTo(d, false);
+  }
+  loadCells(cells, path, format);
+}
+
+// Bring another tab in view; its cells keep their results and the place it was scrolled to.
+function switchTo(d, draw = true) {
+  if (!d) return;
+  if (d === nb) return showNotebook();
+  if (docs.includes(nb)) nb.scroll = $("#notebook").scrollTop;
+  nb = d;
+  setScriptMode(d.script);
+  if (started) showNotebook();
+  if (!draw) return;
+  renderNotebook();
+  $("#notebook").scrollTop = d.scroll;
+  markDirty(d.dirty);
+  saveTabs();
+  const sel = d.selected && $(".source", d.selected.el);
+  if (sel && d.selected.kind === "code") sel.focus({ preventScroll: true });
+}
+
+function closeDoc(d = nb) {
+  if (d.dirty && !confirm(`Close ${docName(d)} without saving?`)) return;
+  const i = docs.indexOf(d);
+  if (i < 0) return;
+  docs.splice(i, 1);
+  for (const c of d.cells) for (const w of c.windows || []) windowOf.forEach((v, k) => v === w && windowOf.delete(k));
+  if (!docs.length) {
+    const blank = newDoc();
+    docs.push(blank);
+    nb = blank;
+    newNotebook();
+    return;
+  }
+  if (d === nb) switchTo(docs[Math.min(i, docs.length - 1)]);
+  else renderTabs();
+  saveTabs();
+}
+
+function cycleTab(step) {
+  const i = docs.indexOf(nb);
+  switchTo(docs[(i + step + docs.length) % docs.length]);
+}
+
+// The tab strip above the editor.
+function renderTabs() {
+  const bar = $("#docTabs");
+  if (!bar) return;
+  bar.innerHTML = "";
+  for (const d of docs) {
+    const t = document.createElement("div");
+    t.className = "doc-tab" + (d === nb ? " active" : "") + (d.dirty ? " dirty" : "");
+    t.setAttribute("role", "tab");
+    t.setAttribute("aria-selected", String(d === nb));
+    t.title = d.path || `${docName(d)} (not saved yet)`;
+    t.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${d.script ? "i-script" : "i-notebook"}"/></svg><span class="name"></span><button class="close" title="Close" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>`;
+    $(".name", t).textContent = docName(d);
+    t.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+    t.addEventListener("auxclick", (e) => { if (e.button === 1) closeDoc(d); });
+    t.addEventListener("click", (e) => {
+      if (e.target.closest(".close")) closeDoc(d);
+      else switchTo(d);
+    });
+    bar.appendChild(t);
+  }
+  const add = document.createElement("button");
+  add.className = "doc-add icon-btn";
+  add.title = "New notebook (Ctrl/⌘ N) · Shift+click: new script";
+  add.setAttribute("aria-label", "New notebook");
+  add.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>';
+  add.addEventListener("click", (e) => (e.shiftKey ? newScript() : newNotebook()));
+  bar.appendChild(add);
+  bar.querySelector(".doc-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+// The files that were open come back at the next start.
+function saveTabs() {
+  if (!started) return;
+  const paths = docs.filter((d) => d.path).map((d) => d.path);
+  try { localStorage.setItem("numera.tabs", JSON.stringify({ paths, active: nb.path })); } catch {}
 }
 
 function newNotebook() {
-  if (nb.dirty && !confirm("Discard unsaved changes?")) return;
-  loadCells(
+  openDoc(
     [
       { kind: "markdown", source: "# Untitled\n\nWrite text and math here — for example $E = mc^2$." },
       { kind: "code", source: "x = linspace(0, 2*pi, 200);\nplot(x, sin(x), \"title\", \"A first plot\")" },
@@ -452,8 +573,7 @@ function newNotebook() {
 }
 
 function newScript() {
-  if (nb.dirty && !confirm("Discard unsaved changes?")) return;
-  loadCells(
+  openDoc(
     [
       { kind: "code", source: "% Untitled script — code only. Lines starting with %% begin a new section.\nx = linspace(0, 2*pi, 200);" },
       { kind: "code", source: "%% Plot\nplot(x, sin(x), \"title\", \"A first plot\")" },
@@ -513,6 +633,7 @@ async function saveNotebook(saveAs = false) {
       loadCells(r.cells, r.path, r.format);
     }
     markDirty(false);
+    saveTabs();
     addRecent(saved.path);
     toast(`Saved ${fileName()}`);
     if (filesVisible()) listFiles();
@@ -547,8 +668,10 @@ async function exportDocument() {
 async function restart() {
   await call("reset");
   windowOf.clear(); // figures are numbered from 1 again
-  nb.counter = 0;
-  nb.cells.forEach((c) => { c.count = null; renderOutputs(c); });
+  for (const d of docs) {
+    d.counter = 0;
+    d.cells.forEach((c) => { c.count = null; renderOutputs(c); });
+  }
   renderVariables([]);
   logConsole("info", "Kernel restarted — all variables cleared.");
 }
@@ -664,16 +787,19 @@ function openEntry(f) {
   else fileAction(f).run();
 }
 
-async function openNotebookAt(path) {
-  if (nb.dirty && !confirm("Discard unsaved changes?")) return;
+async function openNotebookAt(path, quiet = false) {
+  const open = docs.find((d) => d.path && d.path === path);
+  if (open) return switchTo(open);
   try {
     const r = await call("open_notebook", { path });
-    loadCells(r.cells, r.path, r.format);
+    const same = docs.find((d) => d.path === r.path);
+    if (same) return switchTo(same);
+    openDoc(r.cells, r.path, r.format);
     addRecent(r.path);
     if (filesVisible()) listFiles();
   } catch (e) {
     removeRecent(path); // moved or deleted
-    toast(String(e), true);
+    if (!quiet) toast(String(e), true);
   }
 }
 
@@ -754,7 +880,7 @@ async function consoleRunNow(code) {
       const d = document.createElement("div");
       d.innerHTML = svg;
       $("#consoleLog").appendChild(d);
-      Figures.attach(d, r.figure_ids && r.figure_ids[i], call);
+      Figures.attach(d, r.figure_ids && r.figure_ids[i], call, null, { name: figureName(svg) });
     });
     $("#consoleLog").scrollTop = $("#consoleLog").scrollHeight;
   } catch (e) {
@@ -808,6 +934,26 @@ onAppEvent("toggle-pane", (key) => window.NumeraSettings.set(key, !window.Numera
 document.querySelectorAll("[data-show]").forEach((b) => b.addEventListener("click", () => showPane(b.dataset.show)));
 syncViewMenu();
 
+// sidebar: drag its edge to resize; Ctrl/⌘ B hides it
+$("#sideGrip").addEventListener("mousedown", (e) => {
+  e.preventDefault();
+  const grip = e.currentTarget;
+  grip.classList.add("dragging");
+  const move = (ev) => {
+    const w = Math.min(Math.max(ev.clientX, 180), Math.min(560, window.innerWidth - 400));
+    document.documentElement.style.setProperty("--side-w", w + "px");
+  };
+  const up = () => {
+    grip.classList.remove("dragging");
+    window.removeEventListener("mousemove", move);
+    window.removeEventListener("mouseup", up);
+    try { localStorage.setItem("numera.sidebarWidth", getComputedStyle(document.documentElement).getPropertyValue("--side-w").trim()); } catch {}
+    window.dispatchEvent(new Event("resize"));
+  };
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", up);
+});
+
 // console resize
 $("#splitter").addEventListener("mousedown", (e) => {
   e.preventDefault();
@@ -827,6 +973,7 @@ $("#splitter").addEventListener("mousedown", (e) => {
 });
 
 // ---------------------------------------------------------------- toolbar & shortcuts
+$("#btnSidebar").addEventListener("click", () => window.NumeraSettings.set("showSidebar", !window.NumeraSettings.get("showSidebar")));
 $("#btnNew").addEventListener("click", newNotebook);
 $("#btnNewScript").addEventListener("click", newScript);
 $("#btnNewModel").addEventListener("click", () => ModelView.create());
@@ -844,10 +991,54 @@ window.NumeraHelp?.onRun((code) => consoleRun(code.trim()));
 window.NumeraApp = {
   currentFolder: async () => files.path || (await call("list_dir", {}).catch(() => ({}))).path || "",
   pickFolder: TAURI ? () => TAURI.dialog.open({ directory: true, multiple: false }) : null,
+  // for the AI assistant (chat.js)
+  showTab,
+  chatContext,
+  insertCode(code) {
+    if (document.body.dataset.view === "model") ModelView.show("notebook");
+    showPane("showEditor");
+    const at = nb.selected ? nb.cells.indexOf(nb.selected) + 1 : nb.cells.length;
+    const cell = createCell("code", nb.script && at > 0 && !/^%%/.test(code) ? `%%\n${code}` : code);
+    nb.cells.splice(at, 0, cell);
+    renderNotebook();
+    markDirty();
+    select(cell);
+    cell.el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  },
+  runInConsole: (code) => consoleRun(code.trim()),
 };
+
+// What the assistant may see when the user shares: the side used last, as Markdown or JSON.
+function chatContext(peek) {
+  const model = window.NumeraModelEditor;
+  const view = document.body.dataset.view;
+  if (model?.isOpen() && (view === "model" || (view === "both" && lastPane === "model"))) {
+    const info = model.info();
+    if (peek) return { kind: "block diagram", name: info?.name || "" };
+    return { kind: "block diagram", name: info?.name || "diagram", text: "```json\n" + JSON.stringify(model.copy().model) + "\n```" };
+  }
+  const kind = nb.script ? "script" : "notebook";
+  if (peek) return { kind, name: docName(nb) };
+  const clip = (s, n) => (s.length > n ? s.slice(0, n) + "\n…" : s);
+  const text = nb.cells
+    .map((c) => {
+      const src = $(".source", c.el).value;
+      if (c.kind === "markdown") return src;
+      let t = "```numera\n" + src + "\n```";
+      if (c.output) t += "\nOutput:\n```\n" + clip(c.output.replace(/\n+$/, ""), 3000) + "\n```";
+      if (c.error) t += `\nError: ${c.error.message || c.error}`;
+      if (c.figures?.length) t += `\n(${c.figures.length} plot${c.figures.length > 1 ? "s" : ""})`;
+      return t;
+    })
+    .join("\n\n");
+  return { kind, name: docName(nb), text };
+}
 
 // The File menu and the keyboard shortcuts. A key press can arrive twice, from the page and
 // from the menu's own shortcut, depending on the platform: the second one is ignored.
+let lastPane = "notebook";
+document.addEventListener("pointerdown", (e) => (lastPane = e.target.closest?.(".me") ? "model" : e.target.closest?.("#notebook, .doc-tabs, .console") ? "notebook" : lastPane), true);
+document.addEventListener("focusin", (e) => (lastPane = e.target.closest?.(".me") ? "model" : e.target.closest?.("#notebook, .console") ? "notebook" : lastPane));
 let lastCommand = "";
 let lastCommandAt = 0;
 function fileCommand(cmd) {
@@ -856,7 +1047,9 @@ function fileCommand(cmd) {
   lastCommand = cmd;
   lastCommandAt = performance.now();
   const model = window.NumeraModelEditor;
-  const save = (as) => (model.isOpen() ? model.save(as) : saveNotebook(as));
+  // side by side, Save saves the side that was used last
+  const diagram = () => model.isOpen() && (!ModelView.isSplit() || lastPane === "model");
+  const save = (as) => (diagram() ? model.save(as) : saveNotebook(as));
   if (cmd === "new") newNotebook();
   else if (cmd === "new-script") newScript();
   else if (cmd === "new-model") ModelView.create();
@@ -871,22 +1064,152 @@ function fileCommand(cmd) {
 }
 onAppEvent("file-command", fileCommand);
 window.addEventListener("keydown", (e) => {
+  // tabs: Ctrl+PageUp/PageDown, Ctrl+(Shift+)Tab, Ctrl/⌘ Shift [ and ]
+  const tabStep =
+    e.ctrlKey && !e.altKey && e.key === "PageDown" ? 1 :
+    e.ctrlKey && !e.altKey && e.key === "PageUp" ? -1 :
+    e.ctrlKey && !e.metaKey && e.key === "Tab" ? (e.shiftKey ? -1 : 1) :
+    mod(e) && e.shiftKey && e.code === "BracketRight" ? 1 :
+    mod(e) && e.shiftKey && e.code === "BracketLeft" ? -1 : 0;
+  if (tabStep) {
+    e.preventDefault();
+    return cycleTab(tabStep);
+  }
   if (!mod(e)) return;
   const k = e.key.toLowerCase();
+  const S = window.NumeraSettings;
+  if (k === "b" && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    return S.set("showSidebar", !S.get("showSidebar"));
+  }
+  if (k === "j" && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    S.set("showConsole", !S.get("showConsole"));
+    if (S.get("showConsole")) $("#consoleInput").focus();
+    return;
+  }
+  if (k === "k" && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    return openPalette();
+  }
+  if (e.key === "Enter" && e.shiftKey && !e.target.closest?.(".me, .chat, .cell")) {
+    e.preventDefault();
+    return runAll();
+  }
   const cmd = k === "s" ? (e.shiftKey ? "save-as" : "save") : k === "o" ? "open" : k === "n" ? (e.shiftKey ? "new-script" : "new") : k === "e" ? "toggle-view" : null;
   if (!cmd) return;
   e.preventDefault();
   fileCommand(cmd);
 });
-window.addEventListener("beforeunload", (e) => { if (nb.dirty && !TAURI) e.preventDefault(); });
+// ---------------------------------------------------------------- command palette
+// Every toolbar and menu action, the open tabs and the panels, found by typing (Ctrl/⌘ K).
+function paletteCommands() {
+  const S = window.NumeraSettings;
+  const M = isMac ? "⌘" : "Ctrl+";
+  const toggle = (k) => () => S.set(k, !S.get(k));
+  const list = [
+    ["New notebook", `${M}N`, () => fileCommand("new")],
+    ["New script", `${M}⇧N`, () => fileCommand("new-script")],
+    ["New block diagram", "", () => fileCommand("new-model")],
+    ["Open…", `${M}O`, () => fileCommand("open")],
+    ["Save", `${M}S`, () => fileCommand("save")],
+    ["Save as…", `${M}⇧S`, () => fileCommand("save-as")],
+    ["Export as PDF, ODT or HTML…", "", exportDocument],
+    ["Run all cells", `${M}⇧Enter`, runAll],
+    ["Restart: clear all variables", "", restart],
+    ["Close tab", "", () => closeDoc(nb)],
+    ["View: notebook", "", () => ModelView.choose("notebook")],
+    ["View: notebook and diagram side by side", "", () => ModelView.choose("both")],
+    ["View: block diagram", `${M}E`, () => ModelView.choose("model")],
+    ["Show or hide the sidebar", `${M}B`, toggle("showSidebar")],
+    ["Show or hide the console", `${M}J`, toggle("showConsole")],
+    ["Show or hide the editor", "", toggle("showEditor")],
+    ["Show or hide the AI assistant", `${M}⇧L`, () => window.NumeraChat?.toggle()],
+    ["Clear the console", "", () => ($("#consoleLog").innerHTML = "")],
+    ["Variables", "", () => { S.set("showSidebar", true); showTab("vars"); }],
+    ["Files", "", () => { S.set("showSidebar", true); showTab("files"); }],
+    ["Settings", "", () => { S.set("showSidebar", true); showTab("settings"); }],
+    ["Help and function reference", "F1", () => window.NumeraHelp?.open()],
+  ].map(([label, keys, run]) => ({ label, keys, run }));
+  for (const d of docs) if (d !== nb) list.push({ label: `Go to ${docName(d)}`, keys: "", run: () => switchTo(d), tab: true });
+  return list;
+}
+
+function openPalette() {
+  if ($(".palette")) return $(".palette input").focus();
+  const back = document.activeElement;
+  const dlg = document.createElement("div");
+  dlg.className = "palette";
+  dlg.setAttribute("role", "dialog");
+  dlg.setAttribute("aria-label", "Commands");
+  dlg.innerHTML = `<div class="palette-box"><input type="text" placeholder="Type a command or the name of an open file…" spellcheck="false" autocomplete="off" aria-label="Command"><ul role="listbox"></ul></div>`;
+  document.body.appendChild(dlg);
+  const input = $("input", dlg);
+  const ul = $("ul", dlg);
+  const all = paletteCommands();
+  let shown = [];
+  let at = 0;
+  const close = (restore = true) => {
+    dlg.remove();
+    if (restore) back?.focus?.();
+  };
+  const draw = () => {
+    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    shown = all.filter((c) => words.every((w) => c.label.toLowerCase().includes(w)));
+    if (!words.length) shown.sort((a, b) => (b.tab ? 1 : 0) - (a.tab ? 1 : 0));
+    at = Math.min(at, Math.max(0, shown.length - 1));
+    ul.innerHTML = shown.length
+      ? shown.map((c, i) => `<li role="option" data-i="${i}" aria-selected="${i === at}"><span>${esc(c.label)}</span>${c.keys ? `<kbd>${esc(c.keys)}</kbd>` : ""}</li>`).join("")
+      : `<li class="none">No command matches.</li>`;
+    ul.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  };
+  const run = (c) => {
+    if (!c) return;
+    close(false);
+    c.run();
+  };
+  input.addEventListener("input", () => { at = 0; draw(); });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      at = (at + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % Math.max(1, shown.length);
+      draw();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      run(shown[at]);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      close();
+    }
+  });
+  ul.addEventListener("mousedown", (e) => {
+    const li = e.target.closest("li[data-i]");
+    if (!li) return;
+    e.preventDefault();
+    run(shown[+li.dataset.i]);
+  });
+  dlg.addEventListener("mousedown", (e) => { if (e.target === dlg) close(); });
+  draw();
+  input.focus();
+}
+$("#btnPalette").addEventListener("click", openPalette);
+
+window.addEventListener("beforeunload", (e) => { if (docs.some((d) => d.dirty) && !TAURI) e.preventDefault(); });
 
 // ---------------------------------------------------------------- start
 (async function start() {
   newNotebook();
-  started = true;
   markDirty(false);
   try {
     await loadFunctions();
+    // the files that were open last time
+    let tabs = null;
+    try { tabs = JSON.parse(localStorage.getItem("numera.tabs") || "null"); } catch {}
+    for (const p of tabs?.paths || []) await openNotebookAt(p, true);
+    const active = docs.find((d) => d.path && d.path === tabs?.active);
+    if (active) switchTo(active);
+    started = true;
+    saveTabs();
     // Start in the folder used last time; fall back to the kernel's own folder.
     let last = window.NumeraSettings?.get("startFolder") || null;
     if (!last) try { last = localStorage.getItem("numera.folder"); } catch {}
@@ -896,6 +1219,7 @@ window.addEventListener("beforeunload", (e) => { if (nb.dirty && !TAURI) e.preve
     if (tab !== "vars") showTab(tab);
     logConsole("info", "Numera ready. Type commands here, or write a notebook above. Press F1 or type doc for help.");
   } catch (e) {
+    started = true;
     showPane("showConsole");
     logConsole("err", `Cannot reach the Numera kernel: ${e}`);
   }

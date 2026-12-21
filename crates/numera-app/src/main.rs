@@ -82,12 +82,34 @@ async fn show_model_window(app: tauri::AppHandle) -> Result<(), String> {
         }
         let mut w = WebviewWindowBuilder::new(&app, MODEL_WINDOW, WebviewUrl::App("model.html".into()))
             .title("Block diagram — Numera")
-            .inner_size(1180.0, 800.0)
             .min_inner_size(700.0, 450.0);
+        // Beside the main window, so that the notebook stays in view: to its right if the
+        // screen has room, otherwise both windows share the screen, half and half.
+        let mut place = (None, (1180.0, 800.0));
         if let Some(main) = app.get_webview_window("main") {
-            let at = main.outer_position()?.to_logical::<f64>(main.scale_factor()?);
-            w = w.position(at.x + 60.0, at.y + 40.0);
+            let scale = main.scale_factor()?;
+            let at = main.outer_position()?.to_logical::<f64>(scale);
+            let size = main.outer_size()?.to_logical::<f64>(scale);
+            place.0 = Some((at.x + 60.0, at.y + 40.0));
+            if let Some(screen) = main.current_monitor()? {
+                let area = screen.work_area();
+                let (ax, ay) = (area.position.x as f64 / scale, area.position.y as f64 / scale);
+                let (aw, ah) = (area.size.width as f64 / scale, area.size.height as f64 / scale);
+                let room = ax + aw - (at.x + size.width);
+                if room >= 700.0 {
+                    place = (Some((at.x + size.width, at.y)), (room.min(1180.0), size.height.min(ah)));
+                } else if aw >= 1400.0 && !main.is_maximized()? && !main.is_fullscreen()? {
+                    let half = (aw / 2.0).floor();
+                    main.set_position(tauri::LogicalPosition::new(ax, ay))?;
+                    main.set_size(tauri::LogicalSize::new(half, ah))?;
+                    place = (Some((ax + half, ay)), (aw - half, ah));
+                }
+            }
         }
+        if let Some((x, y)) = place.0 {
+            w = w.position(x, y);
+        }
+        w = w.inner_size(place.1 .0, place.1 .1);
         w.build().map(|_| ())
     };
     show().map_err(|e| e.to_string())
