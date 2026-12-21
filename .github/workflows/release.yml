@@ -423,7 +423,7 @@ jobs:
           mkdir "$name"
           exe=target/${{ matrix.target }}/release/numera
           [[ -f "$exe.exe" ]] && exe="$exe.exe"
-          cp "$exe" LICENSE* README.md "$name/"
+          cp "$exe" LICENSE* README.md NOTES.md "$name/"
           cp -R examples "$name/"
           if [[ "${{ matrix.archive }}" == zip ]]; then
             7z a -tzip "$name.zip" "$name" >/dev/null
@@ -444,6 +444,31 @@ jobs:
           mkdir assets && cd assets
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY"
           rm -f SHA256SUMS.txt SHA256SUMS.txt.asc
+          # copies under names without the version, so the README and website can link to
+          # releases/latest/download/<name>
+          stable=()
+          copy() { # <glob> <stable name>
+            local f
+            for f in $1; do
+              [[ -f "$f" && "$f" != "$2" ]] || continue
+              cp -- "$f" "$2" && stable+=("$2")
+              break
+            done
+          }
+          copy "Numera_*_aarch64.dmg" numera-macos-aarch64.dmg
+          copy "Numera_*_x64.dmg" numera-macos-x86_64.dmg
+          copy "Numera_*_x64-setup.exe" numera-windows-x64-setup.exe
+          copy "Numera_*_x64_en-US.msi" numera-windows-x64.msi
+          copy "Numera_*_amd64.AppImage" numera-linux-x86_64.AppImage
+          copy "Numera_*_amd64.deb" numera-linux-amd64.deb
+          copy "Numera-*.x86_64.rpm" numera-linux-x86_64.rpm
+          for t in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+            copy "numera-[0-9]*-$t.tar.gz" "numera-cli-$t.tar.gz"
+          done
+          copy "numera-[0-9]*-x86_64-pc-windows-msvc.zip" numera-cli-x86_64-pc-windows-msvc.zip
+          if (( ${#stable[@]} )); then
+            gh release upload "$TAG" "${stable[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          fi
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           { echo "### SHA-256 checksums"; echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

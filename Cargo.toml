@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-# The desktop app needs platform WebView libraries; build it explicitly (see README).
+# The desktop app needs platform WebView libraries; build it explicitly (see NOTES.md).
 default-members = ["crates/numera-core", "crates/numera-sym", "crates/numera-sim", "crates/numera-data", "crates/numera-mcp", "crates/numera-kernel", "crates/numera-doc", "crates/numera-cli"]
 
 [workspace.package]

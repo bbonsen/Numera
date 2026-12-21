@@ -1,0 +1,22 @@
+Numera
+Copyright (c) 2026 Bram Bonsen
+
+Licensed under the MIT licence or the Apache License, Version 2.0, at your option
+(see LICENSE-MIT and LICENSE-APACHE).
+
+Trademarks
+----------
+Numera is independent software. It is not affiliated with, sponsored by or endorsed by
+The MathWorks, Inc., the GNU Octave project, the Scilab project or any other vendor.
+
+MATLAB, Simulink, Stateflow and Embedded Coder are registered trademarks of The MathWorks, Inc.
+STM32 is a registered trademark of STMicroelectronics. Raspberry Pi is a trademark of
+Raspberry Pi Ltd. Other product and company names are trademarks or registered trademarks of
+their respective owners. They are named only to describe compatibility or interoperability,
+and their use does not imply any affiliation or endorsement.
+
+Third-party software
+--------------------
+Numera is built on open-source Rust crates and JavaScript packages, each under its own licence;
+see Cargo.lock and package-lock.json for the full list. The desktop app bundles KaTeX
+(MIT licence) for typesetting math.

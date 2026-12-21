@@ -1,0 +1,480 @@
+# Numera — detailed notes
+
+The full reference for Numera: what each part does, how to build it and how to use it from the
+command line, the app and AI agents. For a short introduction and the downloads, see the
+[README](README.md).
+
+**Open-source math in Rust: a MATLAB/Octave-style matrix language, notebooks for writing
+papers, block-diagram simulation, and C code generation for microcontrollers — with a CLI
+and an MCP server for AI agents.**
+
+> Early stage. This repository has a working foundation; see [ARCHITECTURE.md](ARCHITECTURE.md)
+> for the full design and roadmap (desktop app, symbolic math, big data, more plots, more targets).
+
+## What works today
+
+| Area | Status |
+|---|---|
+| Language | Matrices, ranges, `A\b`, `'`, `.*`, `end`, logical masks, `if/for/while`, `switch/case/otherwise`, `try/catch err`, functions with multiple outputs and `varargin`/`varargout`, anonymous functions `@(x) ...`, string arrays (`["a" "b"]`, `contains`, `split`, `join`, `upper`, `==`) and `'char'` rows, structs and cell arrays, `do…until`, `unwind_protect`, `global`/`persistent`, `eval`/`evalin`/`assignin`, multi-row char matrices, `containers.Map`, `inputParser` for name-value arguments, type checks and `mustBe*` validators, command syntax (`hold on`, `print -dpng f.png`), about 280 builtins (`help()` lists them) |
+| Structs and cells | `s.a.b = 1`, `s.(name)`, struct arrays (`s(2).x`, `[s.x]`), `struct`, `fieldnames`, `isfield`, `rmfield`; cell arrays `{1, "two"}`, `c{i}`, `c{end+1} = …`, `[a, b] = c{:}`, `cellfun`, `arrayfun`, `cell2mat`, `num2cell` |
+| Complex numbers | `3 + 4i`, `1j`, `complex(a, b)`; arithmetic, `'` (conjugate) and `.'`, `A \ b` with complex values; `abs`, `angle`, `real`, `imag`, `conj`, `isreal`; `sqrt(-4)` and `log(-1)` give complex results; complex values in symbolic expressions and table columns |
+| Function files | `addpath("lib")`, then `area(2)` runs `lib/area.nm` (or `area.m`); other functions in the file stay local; a file without `function` runs as a script. Files in `~/Numera/lib` (`userpath`) are always callable by name; `path`, `rmpath`, `genpath`, `savepath`, `which`, `exist`; `help name` / `doc name` show a file's leading comment; edits are picked up on the next call |
+| Packages | `pkg install <folder or zip>` into `~/Numera/packages`, `pkg list`, `pkg load`/`unload`, `pkg describe`, `pkg uninstall`; an optional Octave-style `DESCRIPTION` (name, version, description, dependencies); installed packages load at start |
+| Linear algebra | Backed by [faer](https://github.com/sarah-quinones/faer-rs): `A\b` (LU; least squares via QR for tall systems), `det`, `inv`, `norm` (1, 2, Inf, `"fro"`), `rank`, `cond`, `pinv`, `eig` incl. `[V, D] = eig(A)`, `svd` incl. `[U, S, V]`, `chol`, `qr` (full, economy, pivoted `[Q, R, P]`), `lu`, `ldl`, `expm`, `logm`, `sqrtm`, `funm`, `schur`, `hess`, `qz`, `balance`, `null`, `orth`, `rref`, `subspace`, `givens`, `triu`/`tril`, `kron`, `blkdiag`, `sylvester`, `linsolve`, `lsqminnorm`, `lsqnonneg`, `toeplitz`, `hankel`, `vander`, `compan`, `hilb`, `magic`, `circshift`, `roots`, `poly`. `eig` and `roots` return complex values where needed (`"parts"` gives `[real, imaginary]` columns instead) |
+| Statistics, sets and text | Statistics per column or along a dimension: `mode`, `prctile`, `quantile`, `iqr`, `skewness`, `kurtosis`, `zscore`, `cov`, `corrcoef` (with p-values), `cummax`/`cummin`, moving windows (`movmean`, `movmedian`, `movsum`, `movmax`, `movmin`, `movstd`, `movvar`), `randi` and `randperm` (repeatable with `rng`); linear regression with `regress` (confidence intervals, residual intervals, R², F and p) and `fitlm` (coefficient table with SE, t and p). Special functions `gamma`, `gammaln`, `gammainc`, `beta`, `betaln`, `betainc`, `psi`, `erfinv`, `erfcinv`, `factorial`, `nchoosek`, `besselj`/`bessely`/`besseli`/`besselk` (any real order); distributions `normpdf`/`normcdf`/`norminv`, `tpdf`/`tcdf`/`tinv`, `chi2pdf`/`chi2cdf`/`chi2inv`, `fpdf`/`fcdf`/`finv`, exponential, uniform, Poisson and binomial. Sets on numbers, text and table rows: `unique` (`"stable"`, `"rows"`, `[C, ia, ic]`), `ismember`, `union`, `intersect`, `setdiff`, `setxor`. Regular expressions with MATLAB's syntax: `regexp`/`regexpi` (`match`, `tokens`, `names`, `split`, `once`), `regexprep`; `pad`, `strip`, and the string functions on cell arrays of text |
+| Friendly errors | The failing line with a caret under the failing part, and hints: *"did you mean element-wise `.*`?"*, *"did you mean `sin`?"* |
+| ODEs | `ode45`, `ode23` (non-stiff), `ode15s`, `ode23s` (stiff, on the simulator's Rodas4 and Rosenbrock solvers) with `odeset` options (`RelTol`, `AbsTol` per component, `MaxStep`, `Events` with `[t, y, te, ye, ie]`, `Mass`, `Jacobian`), `sol = ode45(...)` with `deval` |
+| Sparse matrices | `sparse`, `speye`, `spdiags`, `full`, `issparse`, `nnz`, `nonzeros`, `find` (`[i, j, v]`), `spones`, `spfun`, `sprand`/`sprandn`/`sprandsym`, `numgrid`, `delsq`, `gallery("poisson"/"tridiag")`; `+ - * .* '`, scaling, indexing and assignment, `kron`, `diag`, `tril`/`triu`, `sum` keep the sparse form; `A\b` by faer's sparse Cholesky, LU or QR. Iterative solvers `pcg`, `gmres`, `bicgstab` (MATLAB's arguments and `[x, flag, relres, iter, resvec]`, matrices or function handles, preconditioners from `ichol`/`ilu`); `eigs` (largest/smallest magnitude or real part, nearest a shift) and `svds` by faer's Krylov–Schur method |
+| PDEs | `pdepe` for 1-D parabolic/elliptic systems with MATLAB's interface (slab, cylinder, sphere; Dirichlet and flux boundary conditions), by the method of lines on a second-order finite-volume grid and Rodas4 with a banded sparse Jacobian; `pdeval`. Finite differences on grids with sparse matrices and `ode15s`/`ode45` (heat, wave, Poisson, advection–diffusion). See `examples/pdes.nmd` |
+| Fitting, interpolation and integrals | `polyfit` (with `[p, S, mu]` and `[y, delta] = polyval(p, x, S)`), `deconv`, `residue`, `polyder`, `polyint`; `interp1` (linear, nearest, previous, next, spline, pchip, makima, extrapolation), `spline`, `pchip`, `makima`, `ppval`/`mkpp`/`unmkpp`, `interp2` (linear, nearest, cubic, spline, makima), `griddedInterpolant` (1-D and 2-D); `integral` (adaptive Gauss–Kronrod, infinite limits, `Waypoints`, `ArrayValued`), `quadgk`, `integral2`, `integral3`, `trapz`, `cumtrapz` |
+| Signal processing | `fft`/`ifft` of any length (mixed radix, Bluestein), `fft2`/`ifft2`, `fftshift`/`ifftshift`, `nextpow2`; `filter` (with initial/final conditions), `filtfilt`, `conv` (`"same"`, `"valid"`), `deconv`, `xcorr`; filter design with `butter`, `cheby1`, `cheby2`, `ellip` (low/high/band pass/stop, analog with `"s"`, `[z, p, k]`), `fir1`, `bilinear`; `freqz`, `freqs`; `periodogram`, `pwelch`, `spectrogram`; windows `hann`, `hamming`, `blackman`, `kaiser`, `rectwin`. See `examples/signals.nmd` |
+| Optimization | Roots with `fzero` (Brent) and `fsolve` (trust-region dogleg or Levenberg–Marquardt); minima with `fminbnd`, `fminsearch` (Nelder–Mead), `fminunc` (BFGS); least squares with `lsqnonlin`, `lsqcurvefit` (bounds too); `linprog` (simplex), `quadprog` (active set) and `fmincon` (SQP with bounds, linear and nonlinear constraints). MATLAB's `[x, fval, exitflag, output, lambda]` outputs, options from `optimset`/`optimget` or `optimoptions` (tolerances, limits, `Display`, `OutputFcn`, user gradients). See `examples/optimization.nmd` |
+| Plots | SVG: `plot`, `scatter`, `bar`, `stairs`, `area`, `stem`, `histogram`, `errorbar`, `pie`, `boxplot`, `violin`, `contour`, `contourf`, `imagesc`, `heatmap`, `surf`, `mesh`, `quiver`, `polarplot`, `semilogx`/`semilogy`/`loglog`. Colorbars in eleven colormaps (`colormap("RdBu")`, viridis by default) or your own (`colormap(M)`, `jet(8)`), `subplot(m, n, k)`, `hold on`, `xlim`/`ylim`, `axis equal`, legend location, line specs such as `"r--o"`, per-series `"Color"` (names, `"#rrggbb"`, `[r g b]`, transparency) and `"DisplayName"` for legends, figure size, `view(az, el)`. Plots follow the app's dark theme; files stay light unless `theme("dark")`. **Images:** `imread`/`imwrite` (PNG, JPEG, TIFF, GIF, BMP, WebP; 8 and 16 bits), `imshow`/`image`, `imresize`, `imrotate`, `rgb2gray`, `conv2`, `imfilter`, `fspecial`, `imhist`. **Figures** as in MATLAB: `figure(n)` creates or selects figure n and later `plot`, `xlabel`, `title`, `hold`, `subplot`, `legend` draw into it (replacing or, under `hold on`, adding); `f = figure`, `figure("Name", …)`, `clf`, `close(n)`, `close all`, `gcf`. Save as PNG, PDF or SVG with `saveas(gcf, "plot.png")`, `saveas(2, "fig2.pdf")`, `print -dpdf plot.pdf` or `exportgraphics`. Dates on axes (`plot(t, y)` with datetimes or durations). Plots of a million points stay small and quick (min-max decimation). In the app, plots are interactive: hover for values, drag to pan, Shift+drag or Ctrl/⌘+scroll to zoom, double-click to reset (Bode and step plots too), and drag a `surf`/`mesh` plot to turn it. See `examples/data.nmd` |
+| Data | Tables: `readtable`/`writetable` for CSV, **Excel (.xlsx)**, **MAT**, **Parquet** and **Arrow IPC/Feather**, `save`/`load` of variables in MAT files (v5, v7 and HDF5-based v7.3, `save(f, "-v7.3")`) and HDF5 `.h5` files, dates and durations (`datetime("2024-03-01 14:30")`, `t2 - t1`, `t + hours(2)`, `year(t)`, time zones with `datetime(..., "TimeZone", "Europe/Amsterdam")`, date columns read from CSV, Parquet and Excel), `T.col` (text columns are string arrays), `T.new = …`, `T(T.age > 30, :)`, `T(T.city == "Oslo", :)`, `head`, `summary`, `sortrows`, `groupsummary`, `innerjoin`/`join`, `matches`; plot straight from columns with `plot(T, "x", "y")` |
+| Typeset math | LaTeX math between `$…$` in plot titles, axis labels and legends; `show('\frac{a}{b}')` displays a formula, `show('A', A)` a matrix; `latex(x)` and `latex(p, 's')` give LaTeX for numbers, matrices and polynomials. Typeset by Numera itself, so no LaTeX install is needed |
+| Control | LTI values: `tf`, `zpk`, `ss`, `pid`, `pidstd` (continuous or discrete, `s = tf("s")` for writing models as formulas), conversions, `series`, `parallel`, `feedback`, `minreal`, `*` `+` `-` `/` `^` on systems; MIMO transfer-function matrices `[G11 G12; G21 G22]` with `G(i,j)`, `tzero`; time delays (`exp(-T*s)`, `"InputDelay"`, `pade`), exact inside feedback loops too; `pole`, `zero`, `dcgain`, `isstable`, `c2d`/`d2c` (ZOH, Tustin); `step`, `impulse`, `lsim`, `stepinfo`; `bode`, `nyquist`, `nichols`, `sigma`, `pzmap`, `margin`, `rlocus`; `lqr`, `dlqr`, `care`, `dare`, `lyap`, `place` (multi-input too), `acker`, `ctrb`, `obsv`, `lqe`, `kalman`, `pidtune`; `allmargin`, `loopsens`; models from data with `tfest`, `arx`; reduction with `hsvd`, `balred`, `hankelsv`; robust control: `norm(G, 2)`/`norm(G, Inf)`, `hinfnorm`, `icare`/`idare`, `lft`, `hinfsyn`, `h2syn`, `mixsyn`, `ncfsyn`; uncertain systems (`ureal`, `ultidyn`, `uss`, `usample`, `usubs`) with `robstab`, `robgain`, `wcgain`, `mussv` and sampled/worst-case `step` and `bode`; `diskmargin`, `wcdiskmargin`, μ-synthesis `musyn`; frequency-response data (`frd`, `frdata`, plots, margins, `tfest` from frd); `c2d` of systems with internal delays, `balred` of unstable systems; finite-horizon `lqrfinite`/`dlqrfinite`; noise (`wgn`, `awgn`, `colorednoise`, `mvnrnd`, noise in `lsim`). See `examples/control.nmd` |
+| Symbolic math | Own CAS in pure Rust (`numera-sym`): `syms x y`, exact rationals, automatic simplification; `diff`, `int` (rational functions, parts, substitution), `taylor`, `simplify`, `expand`, `factor` (over ℚ), `collect`, `coeffs`, `subs`, `solve` (exact up to degree 4, numeric beyond, linear systems), `jacobian`/`hessian`/`det`/`inv` on symbolic matrices, `matlabFunction`, `double`, `latex(f)`/`show(f)`, `tf(f)` and `sym(G)`; `limit` (one-sided, at ±Inf), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of transfer functions), `dsolve` with initial conditions (`syms y(t)`), assumptions (`assume(x > 0)`, `syms x positive`) used by `simplify` and `solve`; nonlinear systems, multivariate `factor`, `vpa` to any precision, `rewrite`/`combine`, `syms f(x, y)` with `gradient`/`divergence`/`curl`/`laplacian`, Gröbner bases (`gbasis`), boundary-value problems in `dsolve`. See `examples/symbolic.nmd` |
+| Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures; `{{x}}` in the text shows a variable's value as typeset math (symbolic results, numbers, matrices) as computed above it, refreshed on every run and kept in exports |
+| Export | Notebooks to **PDF** (typeset with Typst, built in: no TeX needed) and **ODT** for LibreOffice/Word with editable formulas, from `numera notebook export` or the app's **Export…** button, which asks for the format and whether to include the code |
+| Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, multiport switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, transport delay, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, display, LED, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (substates, parallel states, history junctions, transitions with events, guards, `after`/`every`, entry/during/exit actions, local and output events between states and charts, exactly located triggers); conditional subsystems (enabled, triggered on edges, enabled-and-triggered, function-call, If and Switch Case action subsystems with Merge; states and outputs held or reset); buses (Bus Creator and Bus Selector, nested, through subsystems, named in scopes and logs); parameters may be workspace expressions; linearization (`findop`/`trim` operating points, `linearize` to an `ss` between linearization points, exact delays; `frestimate` by simulation) |
+| Block editor | Graphical editor for `.nsim` in the app: searchable block library with icons, your own block libraries (each a palette section; save a selection as a library block and edit it), drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor (nested and parallel states, the active states animated after a run), undo, pan/zoom, Simulate (plots that update while it runs, with Stop), **Real time** (runs paced to the clock with a speed factor, live scopes, parameter changes taken while running, overruns counted) and Generate C; several diagrams in tabs; blocks turn in quarter turns (R); select several blocks (Shift click or drag) and copy, cut and paste them with their wires; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
+| Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
+| Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial, I²C, SPI and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs. A **desktop target** for macOS, Linux and Windows: a native program with a real-time loop (high-resolution timers, overrun counting, inports and outports over UDP, serial ports, CAN through SocketCAN or UDP, CSV logs, live tuning over UDP) and a shared library with a `step()` function, for test benches and rapid prototyping |
+| Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen` |
+| Desktop app | Tauri app with notebook, console, variables, file browser, settings and a help window with guides and a function reference; same UI in the browser via `numera web` |
+
+## Build
+
+Needs Rust (stable) — install from <https://rustup.rs>. Works on Windows, macOS and Linux.
+
+```bash
+cargo build --release
+```
+
+The command-line binary is `target/release/numera`.
+
+### Downloads
+
+Pre-releases with the desktop app (`.dmg`, `.msi`/`.exe`, `.deb`/`.rpm`/`.AppImage`) and the
+`numera` CLI for macOS, Windows and Linux are on the
+[Releases](https://github.com/bbonsen/Numera/releases) page. They are built by
+`.github/workflows/release.yml` whenever a `v*` tag is pushed; tags with a `-` (such as
+`v0.2.0-alpha.1`) become pre-releases. The builds are not code-signed yet: on macOS, open the
+app with right-click → Open the first time.
+
+### Desktop app
+
+The desktop app is a [Tauri 2](https://tauri.app) shell around the same kernel. It also needs
+Node.js (for the Tauri CLI and the offline copy of KaTeX); on Linux, install Tauri's
+[WebView prerequisites](https://tauri.app/start/prerequisites/) first.
+
+```bash
+npm install
+npm run dev      # run the app in development mode
+npm run build    # build an installer: .dmg/.app (macOS), .msi/.exe (Windows), .deb/.rpm/.AppImage (Linux)
+```
+
+The app has:
+
+- **Notebook** — code cells and text cells (Markdown with LaTeX math, rendered by KaTeX).
+  `{{name}}` in a text cell shows a value typeset: `The gain is {{K}}` inline, `$$f'(x) = {{df}}$$`
+  as a display equation; it shows the value computed above it and updates when cells run.
+  `Shift+Enter` runs a cell and moves on; double-click text to edit it; hover a cell to move,
+  delete, or switch it between code and text. `Esc` leaves a cell for command mode, where the
+  arrow keys move between cells and single keys run, add, move or delete them (Help ▸ Keyboard
+  shortcuts).
+- **Code editor** — line numbers, matching brackets and `if`…`end` blocks, auto-indent,
+  `Ctrl/⌘ /` to comment or uncomment lines, `Tab`/`Shift+Tab` to indent or outdent them,
+  find and replace across all cells (`Ctrl/⌘ F`), and step-by-step undo of every edit.
+- **Stop** — a runaway loop or a long `ode45` stops with the Stop button, `Ctrl/⌘ .`, `Esc` in the
+  editor or `Ctrl+C` in the console; it ends with "Interrupted" and the variables stay.
+- **Console** — a command line under the notebook that shares the same variables.
+  Plots open in their own windows, or in the notebook and console if you prefer (Settings).
+  The editor and the console can each be hidden from the **View** menu or in Settings (File ▸ Settings…, Ctrl/⌘ ,).
+- **Sidebar** — **Variables** and **Files** (the current folder).
+- **C files** — `.c` and `.h` files, such as the ones **Generate C** writes, open in an editor tab
+  (from Open or the Files sidebar) with C highlighting and save as plain text; they are not run.
+- **Settings** (File ▸ Settings…, Ctrl/⌘ ,) — light, dark or system theme, text and code size,
+  start folder and the AI assistant; remembered between launches.
+- **Assistant** — a chat panel for a cloud or local model. With *Share* ticked it sees the open
+  notebook or diagram; code in answers inserts as a cell or runs in the console with a click,
+  and changes it proposes to a block diagram are listed for you to apply (one undo step) or reject.
+- **Help** (`F1`, the **?** button, the desktop app's **Help** menu, or `doc name` in the console) — guides with runnable examples
+  and a searchable reference of every function, grouped by topic.
+- **Toolbar** — new notebook or script, open, save, export (PDF, ODT or HTML; the Export dialog asks
+  whether to include the code of code cells), new block diagram,
+  run all, stop and restart. The desktop app has these in the **File** menu too, with recent files. Relative paths in a notebook resolve from its folder.
+
+No desktop install? `numera web` serves the same interface to your browser on
+`127.0.0.1` (with a one-time token in the printed URL).
+
+## Quick start
+
+```bash
+numera                                   # interactive console
+numera run examples/intro.nm             # run a script
+numera -e "A = [2 1; 1 3]; eig(A)"       # one-liner
+```
+
+```
+>> A = [4 -2; 1 1];
+>> x = A \ [2; 3]
+x =
+
+   1.3333
+   1.6667
+
+>> [1 2 3] * [4 5 6]
+error: Inner matrix dimensions must agree: 1×3 * 1×3 (line 1)
+  hint: did you mean element-wise `.*`?
+```
+
+### Your own functions and packages
+
+Save a function file in your library folder, `~/Numera/lib` (set `NUMERA_HOME` to move
+`~/Numera`), and call it by name from the console, notebooks, scripts, the CLI and the MCP
+server:
+
+```
+% ~/Numera/lib/hypot3.nm
+function d = hypot3(x, y, z)
+% Length of the vector (x, y, z).
+  d = sqrt(x.^2 + y.^2 + z.^2);
+end
+```
+
+```
+>> hypot3(1, 2, 2)
+ans = 3
+>> which hypot3
+/Users/you/Numera/lib/hypot3.nm
+>> help hypot3
+d = hypot3(x, y, z) — Length of the vector (x, y, z).
+>> addpath(genpath("~/work/tools")); savepath    % more folders, kept for later sessions
+>> pkg install geomtools.zip                    % a package: a folder of .nm files
+>> pkg list
+```
+
+A package is a folder of function files with an optional `DESCRIPTION` file (`Name:`,
+`Version:`, `Description:`, `Depends:`, `Autoload:` lines, as in Octave). `pkg install` copies
+it to `~/Numera/packages`; dropping the folder there by hand works too. Function names are
+global (there are no `+namespace` folders). In the app, Settings ▸ Function search path edits
+the saved folders, the Files tab lists **Your functions**, and the help window shows their
+help. `~/Numera/blocks` is reserved for user block libraries of the simulator.
+
+### Notebooks
+
+```bash
+cd examples
+numera notebook run paper.nmd            # writes paper.out.md + paper_files/*.svg
+numera notebook run control.nmd          # control toolbox tour: margins, LQR, PID, delays, Kalman, MIMO, tfest, balred, robustness
+numera notebook run optimization.nmd     # roots, minima, curve fitting, linear/quadratic programs, fmincon
+numera notebook run pdes.nmd             # sparse matrices, pcg/eigs, pdepe, finite differences (heat, wave, Poisson)
+numera notebook export paper.nmd -o paper.pdf   # a typeset PDF with results and figures
+numera notebook export paper.nmd -o paper.odt   # OpenDocument text with editable formulas
+```
+
+### Control systems
+
+```
+>> s = tf("s");
+>> G = 4 / (s^2 + 2*s + 4)
+G(s) = 4 / (s^2 + 2 s + 4)
+
+>> [Gm, Pm] = margin(2 / (s * (0.5*s + 1)));
+>> step(feedback(G, 1)), bode(G)          % plot when no outputs are requested
+>> [y, t] = step(G);                      % ...or return the data
+```
+
+`pole`, `zero` and `zpkdata` return columns that are complex where needed; `zpk` and `place`
+take complex poles such as `[-1+2i, -1-2i]` (and the older `[re im]` rows).
+
+### Simulation and firmware
+
+```bash
+cd examples
+numera sim motor_speed.nsim --plot speed.svg --csv speed.csv
+numera codegen motor_speed.nsim -o firmware
+cc -std=c99 -O2 -o firmware/test firmware/main.c firmware/motor_speed.c -lm && ./firmware/test
+```
+
+On a microcontroller: call `motor_speed_init()` once, then from a timer interrupt every
+`MOTOR_SPEED_DT` seconds write `motor_speed_U.speed_meas`, call `motor_speed_step()`, and read
+`motor_speed_Y.voltage`.
+
+**A whole program for a board.** A model with a `target` and hardware blocks becomes a project that
+compiles as it is (CMake and `arm-none-eabi-gcc`) and runs the model from a timer interrupt:
+
+```bash
+numera codegen motor_drive.nsim -o drive
+cmake -S drive -B drive/build && cmake --build drive/build --target flash
+```
+
+```json
+"target": { "board": "nucleo_f446re", "can_bitrate": 500000 },
+"blocks": [
+  { "id": "speed", "type": "analog_in", "pin": "PA0", "scale": 40, "sim_input": true },
+  { "id": "bridge", "type": "pwm_out", "pin": "PA8", "frequency": 20000 },
+  { "id": "command", "type": "can_receive", "message": 256,
+    "signals": [ { "name": "speed", "start": 0, "length": 16, "scale": 0.1 } ] } ]
+```
+
+Boards: `nucleo_f446re`, `stm32f4discovery`, `raspberry_pi_4` and `desktop`. Blocks: `digital_in`, `digital_out`, `analog_in`,
+`pwm_out`, `encoder`, `serial_receive`, `serial_transmit`, `can_receive`, `can_transmit`, `i2c_read`, `i2c_write`,
+`spi_read`, `spi_write`. In simulation a hardware input gives its `value`, or with
+`sim_input` the signal wired to it, such as a model of the motor; that part of the diagram is left
+out of the firmware. Outputs have a `safe` value for start-up and faults. `"precision": "single"`
+in the target computes in 32-bit floats, which the chip does in hardware. `src/user.c` holds your
+own code and is never overwritten. The projects are built and tested against simulated registers;
+they have not been run on real boards yet.
+
+On the **Raspberry Pi 4** the project is a Linux program (pins are named `GPIO17`): a real-time loop
+that uses the kernel's GPIO, PWM and SocketCAN interfaces, with a `systemd` service that starts it
+with the Pi and restarts it if it hangs. It builds on the Pi or cross-compiled. The Pi has no analog
+inputs, and CAN needs an add-on board. Try `examples/pi_lamp.nsim`.
+
+An `encoder` gives the angle and speed of a motor or wheel. On an STM32 a timer counts every edge; on
+the Pi Linux does, which suits slower encoders. The serial blocks exchange lines of numbers as plain
+text (`1.5,20`), so a serial terminal, a plotter or a short Python script can follow and steer a
+running model. `examples/servo.nsim` is a position control with both.
+
+**I²C and SPI** reach sensors and converters outside the chip: the Pi's missing analog inputs, an IMU or a
+DAC. `i2c_read` reads bytes from a device (after a register, if given) every step, and `spi_read` sends a
+command and reads the answer; `i2c_write` and `spi_write` send their inputs. Signals sit in the bytes as in
+a CAN message, in DBC notation, and `setup` lists bytes written once at start-up, such as a converter's
+configuration. A device that does not answer makes the block's `new` output 0 and `timed_out` 1 after its
+time-out, while the rest of the program goes on. Numera refuses transfers that would take more than half
+of a step. `examples/converters.nsim` reads an ADS1115 converter over I²C and drives an MCP4921 DAC
+over SPI.
+
+**Live tuning** changes parameters and shows signals while the program runs on the board. Switch it on
+in the model's board settings (`"tuning": true` in the target), generate and flash the program, then
+press **Live tuning** in the editor and choose the serial port. From then on every change of a parameter
+in the diagram goes to the board at once, and the scopes show what the board computes. Or from the
+command line:
+
+```bash
+numera tune motor_drive.nsim --set control.kp=0.05 --watch 5 --csv step.csv
+```
+
+The change lasts until the board restarts; save the diagram and flash again to keep it. Numera checks
+every value before it is sent, and refuses a board that runs another version of the diagram. Gains,
+limits, constants, PID settings and the like can be tuned; transfer functions, lookup tables and charts
+cannot yet. Live tuning needs the serial port for itself, so it does not go together with the serial
+blocks, and it does not work on Windows yet. It has been tested with the generated program running on
+a computer, not on a real board.
+
+**On a desktop computer** (`"board": "desktop"`) the project is a native program for macOS, Linux or
+Windows that runs the model in a real-time loop on the system's high-resolution clock, for test benches,
+rapid prototyping and soft-real-time control. It builds with CMake, or with `make` on macOS and Linux:
+
+```bash
+numera codegen bench.nsim -o bench
+make -C bench && ./bench/bench --duration 10 --log run.csv --in 17726 --out 127.0.0.1:17727
+```
+
+It counts *overruns* (steps that end after their period) and prints them with the latest step when it
+stops; `--speed 2` runs twice as fast, `--fast` does not wait at all. The model's inports and outports
+travel over UDP (8-byte numbers, or text such as `1.5,20` for the inputs), serial blocks use a serial
+port of the computer, and CAN blocks use SocketCAN on Linux or CAN frames in UDP datagrams anywhere.
+Live tuning works as with the boards, over UDP: connect to `udp://127.0.0.1:17725` in the editor, or
+`numera tune bench.nsim --port udp://127.0.0.1:17725`. The same project also builds a shared library
+(`libbench_lib.dylib`, `.so` or `.dll`) whose `bench_lib_step(inputs, outputs)` takes one step, for
+C, C++, Python's `ctypes` or another simulator; it does not wait, so the caller keeps the time. A
+desktop computer has no pins, I²C or SPI. The program and library are built and checked against the
+simulation on macOS in the tests; the Linux and Windows parts of the code have not been compiled yet.
+
+**Real time in the simulator.** Press **Real time** next to Simulate to pace a fixed-step model to the
+clock (×0.1 to ×10, to `t_end` or until Stop). The scopes scroll like an oscilloscope, every change of a
+number in the diagram is taken between two steps while it runs (a change of structure waits for the next
+run), and the results bar shows overruns and the load of a step. The computer's other work can make a
+step late now and then; the run then goes on from the present instead of hurrying to catch up.
+
+From the language: `[t, y, names] = simulate("motor_speed.nsim")`, and in real time
+`[t, y, names, info] = simulate("motor_speed.nsim", "RealTime", 1, "Duration", 5)`, where `info` holds the
+steps, overruns, latest step and load.
+
+More examples: `digital_control.nsim` (a sampled PI controller in a subsystem, with
+code generation), `bouncing_ball.nsim` (adaptive solver, an integrator reset by a
+zero-crossing event), `cruise_control.nsim` (a 2-D engine map, rate limiter and a
+muxed scope) and `thermostat.nsim` (a state-machine chart with a guard, timers and a
+reset event, a script block, and parameters from the model's `init` code).
+
+**Conditional subsystems and buses.** A subsystem with `"control"` runs only some of the time;
+its control ports come after its inports (on the top edge in the editor):
+
+```json
+{ "id": "hold", "type": "subsystem", "control": "triggered", "trigger": "rising",
+  "reset_outputs": false, "blocks": [ ... ], "connections": [ ... ] }
+```
+
+`control` is `enabled` (runs while the input is > 0; `reset_states` and `reset_outputs` choose
+what happens when it is disabled, `initial_outputs` the values before it first runs), `triggered`
+(`trigger`: `rising`, `falling`, `either`, or `function_call` for a chart's output event),
+`enabled_triggered`, or `action`: driven by an output of an `if` block
+(`"conditions": ["u1 > 0", "u1 < -1"]`, an else output unless `"else": false`) or a
+`switch_case` block (`"cases": [1, [2, 3]]`, a default output). A `merge` block passes on the output
+of whichever subsystem ran. `bus_creator` (`names`) bundles signals into one wire and
+`bus_selector` (`"select": ["motion.speed", "temp"]`) picks elements out; scopes and logs name
+each element. Examples: `enabled_subsystem.nsim`, `triggered_subsystem.nsim`,
+`function_call.nsim`, `if_action.nsim`, `switch_case.nsim`, `buses.nsim`; all generate C.
+
+**Parameters from the workspace.** Any parameter can be an expression, such as
+`"k": "2*Kp"` or `"data": "D(:, [1 3])"`; it is evaluated in the workspace (the notebook's,
+when run from the app) after the model's own `init` code, e.g. `"init": "Kp = 2;"`.
+
+**User blocks.** `from_workspace` / `from_file` play a table or CSV file over time. A `script`
+block runs Numera code (`"code": "y = k * u^2;"`, with `inputs`, `outputs`, `params`, and
+`state` when it has a sample time `ts`). A `chart` block is a state machine:
+
+```json
+{ "id": "heater", "type": "chart", "inputs": ["temp"], "outputs": ["power"],
+  "states": [ { "name": "Off", "entry": "power = 0;" }, { "name": "On", "entry": "power = 1;" } ],
+  "transitions": [ { "from": "Off", "to": "On", "guard": "temp < 20" },
+                   { "from": "On", "to": "Off", "guard": "temp > 22" },
+                   { "from": "On", "to": "Off", "after": 600 } ] }
+```
+
+Transitions may also have an `event` (a signal edge on an extra input), `every: T` and an
+`action`; states have `entry`, `during` and `exit` actions. States can have substates
+(`"parent": "On"`), which are exclusive or `parallel`, with an `initial` substate and a
+`history` junction (`shallow` or `deep`); actions `send(name)` local events to the chart's own
+states or output events to other charts (read there with a `count` input event); `"exact": true`
+runs the chart at the instant an event, guard or timer fires (the solver's zero-crossing
+detection). See `examples/traffic_light.nsim`. Scalar script and chart code is
+translated to C by `numera codegen`.
+
+**Linearization.** Mark linearization points on signals (`"linearization": [{ "signal": "motor",
+"type": "loop" }]`, or select a wire in the editor), then
+
+```
+>> op = findop("motor_speed.nsim");          % a steady state (or findop(model, t), trim(model, spec))
+>> [L, info] = linearize("motor_speed.nsim", op);
+>> margin(L), bode(L)
+>> P = linearize("pendulum.nsim", "torque", "angle", op);   % or name the inputs and outputs
+```
+
+Each block is linearized exactly where its derivative is known (finite differences for script
+blocks), `transport_delay` blocks stay exact delays, and discrete and continuous parts are brought
+to one sample time. In the editor, **Linearize** shows the Bode diagram, margins and poles.
+
+In the desktop app (or `numera web`), **Open…** a `.nsim` file or press **New model** to
+edit it graphically: drag blocks from the palette, drag from an output port to an input port
+to wire them, double-click a subsystem or a chart to open it, then **▶ Simulate** or **Generate C**.
+Model files are JSON inside; older `.nmodel.json` files still open, and saving one offers `.nsim`.
+
+A model file looks like this (`pos` is only used by the editor):
+
+```json
+{
+  "name": "lag", "dt": 0.01, "t_end": 2, "solver": "dopri45", "rtol": 1e-6,
+  "blocks": [
+    { "id": "u", "type": "step", "time": 0.5 },
+    { "id": "g", "type": "transfer_fn", "num": [1], "den": [0.2, 1] },
+    { "id": "y", "type": "scope", "pos": [400, 80] }
+  ],
+  "connections": [["u", "g"], ["g", "y"]]
+}
+```
+
+| Setting | Meaning |
+|---|---|
+| `solver` | `rk4` (default), `euler`, `dopri45` (alias `ode45`); for stiff systems `rosenbrock` (alias `ode23s`, order 2, loose tolerances) or `rodas4` (alias `rodas`, order 4, tight tolerances) |
+| `dt` | Fixed step (and firmware sample time); for adaptive solvers the output interval. Also the default sample time `ts` of discrete blocks |
+| `rtol`, `atol`, `max_step` | Error control of the adaptive solvers (defaults 1e-6, 1e-8, `t_end/10`). The stiff solvers also shorten their steps automatically when values between steps (output points, event times) would be less accurate than the tolerance |
+
+Subsystems are blocks of `"type": "subsystem"` with their own `blocks` and `connections`; their
+`inport`/`outport` blocks are the subsystem's ports, in order. Connect to `"ctrl:2"` (input 2)
+and from `"ctrl:2"` (output 2); the same holds for demux outputs.
+
+**Block libraries.** Your own blocks live in libraries, each a section of the editor's palette. A
+library block is a masked subsystem: a small model with inports and outports, an icon, and
+parameters set on each instance. In the editor, select blocks (or a subsystem) and choose **Save as
+library block…**; double-click an instance or press **Edit library block** to change the block, and
+save it to update every model that uses it. A library is a folder of `.nblock` files (with an
+optional `library.json`: name, description, author, version) or a single `.nlib` file, so sharing one
+is copying it into a library folder: `blocks/` next to your model, the user library folder (default
+`~/Numera/blocks`, set in Settings ▸ Block libraries), or another folder added there.
+
+```json
+{ "id": "plant", "type": "library_block", "library": "mechatronics", "block": "msd",
+  "params": { "m": 2, "k": "k_spring" }, "copy": { "…": "the block definition" } }
+```
+
+An instance links to its library and keeps a copy of the block. When the library is found its
+current version is used; when it is missing the model still opens, simulates and generates C from the
+copy, with a warning. Parameters are expressions in the model's workspace; inside the block only its
+own parameters and the values its `init` code defines are visible, which keeps libraries
+self-contained. See `examples/library_demo.nsim` and its library in `examples/blocks/mechatronics`
+(a mass-spring-damper and a PI controller with anti-windup); the file format is described in
+`crates/numera-sim/src/library.rs`.
+
+Signals can be vectors: a constant `"value": [1, 2, 3]`, an integrator with a vector `x0`, a
+mux, or a state space block with several inputs or outputs. Element-wise blocks (gain, sum,
+saturation, lookup, …) work on every element and broadcast scalars; `"k": [1, 2, 3]` is an
+element-wise gain. Sum and MinMax with one input reduce a vector to a scalar.
+
+| Block | Parameters |
+|---|---|
+| `pulse` | `amplitude`, `period`, `duty` (0..1), `delay` |
+| `lookup1d` | `breakpoints`, `table`, `interp` (`linear`, `nearest`, `previous`), `extrap` (`clip`, `linear`) |
+| `lookup2d` | `row_breakpoints` (input 1), `col_breakpoints` (input 2), `table` (rows), `interp`, `extrap` |
+| `dead_zone` | `start`, `end` |
+| `rate_limiter` | `rising`, `falling` (per second), optional `x0`, `ts` (discrete, default `dt`) |
+| `backlash` | `width`, `x0` |
+| `quantizer` | `interval` |
+| `min_max` | `function` (`min`, `max`), `inputs` |
+| `relational` | `op` (`<`, `<=`, `>`, `>=`, `==`, `!=`) |
+| `logic` | `op` (`and`, `or`, `xor`, `not`, `nand`, `nor`), `inputs` |
+| `mux` / `demux` | `inputs` / `outputs` |
+| `multiport_switch` | `inputs` (data inputs); input 1 picks one: 1, 2, … (rounded, held to the range) |
+| `display` | `digits`; shows the latest value on the block (editor only, like a scope) |
+| `led` | `style` (`onoff` with `threshold`, or `levels`: a colour per whole value), `colors` |
+
+Every block may also have `rotation` (90, 180 or 270: the ports turn, editor only); Sum, Gain and Product `shape` (`circle`, and for Gain `triangle`).
+
+### Use from Claude or other agents (MCP)
+
+Add to your MCP client configuration (Claude Desktop, Claude Code, …):
+
+```json
+{ "mcpServers": { "numera": { "command": "/path/to/numera", "args": ["mcp"] } } }
+```
+
+Each `eval` stops after 60 seconds (or its own `timeout`, at most an hour) with an error;
+the variables assigned before the stop are kept. At the `numera` prompt, `Ctrl+C` stops the
+running line without leaving the session (if a long built-in does not notice, a second `Ctrl+C` quits).
+
+## Workspace
+
+```
+crates/numera-core   language: lexer, parser, interpreter, matrices, builtins, SVG plots
+crates/numera-sim    block-diagram models, solvers (fixed-step, adaptive, stiff, events), C code generator
+crates/numera-data   Parquet, Arrow IPC, Excel (.xlsx), MAT and HDF5 files for tables and save/load; imread/imwrite
+crates/numera-mcp    MCP server
+crates/numera-kernel JSON command API shared by the desktop app and browser mode
+crates/numera-cli    the `numera` binary (REPL, scripts, notebooks, sim, codegen, web, mcp)
+crates/numera-app    the desktop app (Tauri)
+ui/                  the app's interface (plain HTML/CSS/JS, no build step)
+examples/            intro.nm, paper.nmd, motor_speed / digital_control / bouncing_ball / cruise_control / thermostat .nsim
+```
+
+```bash
+cargo test        # includes compiling the generated C and comparing it to the simulator
+```
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
+in this project, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
+
+Code generated by Numera (for example C firmware from `numera codegen`) belongs to you and is
+not covered by these licenses.
