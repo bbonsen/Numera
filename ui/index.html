@@ -98,7 +98,7 @@
         <button id="filesRefresh" class="icon-btn" title="Refresh" aria-label="Refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
       </div>
       <ul class="files" id="filesList" role="listbox" tabindex="0" aria-label="Files in the current folder"></ul>
-      <p class="files-hint">Double-click: open a notebook or block diagram, run a <code>.nm</code> script, or enter a folder.</p>
+      <p class="files-hint">Double-click: open a notebook, script, block diagram or C file (<code>.c</code>, <code>.h</code>), or enter a folder.</p>
     </section>
   </aside>
   <!-- File ▸ Settings… (Ctrl/⌘ ,) -->
@@ -106,6 +106,25 @@
     <header><h2 id="settingsTitle"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>Settings</h2>
       <button type="button" class="icon-btn" id="settingsClose" title="Close (Esc)" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
     <section id="panel-settings" aria-label="Settings"></section>
+  </dialog>
+
+  <!-- File ▸ Export… : the format and what goes in, chosen for each export -->
+  <dialog class="nm-dialog export-dialog" id="exportDialog" aria-labelledby="exportTitle">
+    <form method="dialog">
+      <h3 id="exportTitle">Export notebook</h3>
+      <fieldset>
+        <legend class="hint">Format</legend>
+        <label class="check"><input type="radio" name="format" value="pdf" checked> PDF document</label>
+        <label class="check"><input type="radio" name="format" value="odt"> OpenDocument text (LibreOffice, Word)</label>
+        <label class="check"><input type="radio" name="format" value="html"> Web page (HTML)</label>
+      </fieldset>
+      <fieldset>
+        <legend class="hint">Contents</legend>
+        <label class="check"><input type="checkbox" name="includeCode" checked> Include the code of code cells</label>
+        <p class="hint">Text, results and plots are always included.</p>
+      </fieldset>
+      <div class="nm-dialog-buttons"><button type="button" data-act="cancel">Cancel</button><button value="ok" class="primary">Export…</button></div>
+    </form>
   </dialog>
 
   <div class="doc-tabs" id="docTabs" role="tablist" aria-label="Open notebooks and scripts"></div>

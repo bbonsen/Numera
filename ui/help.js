@@ -205,6 +205,10 @@ brings it back. All keys: <a href="#" data-goto="guide:keys">Keyboard shortcuts<
 with <code>%%</code> split it into sections you can run one at a time. It looks like the console, but
 <kbd>Enter</kbd> starts a new line: run a section with <kbd>Shift</kbd>+<kbd>Enter</kbd> or a click on its
 <code>&gt;&gt;</code>.</p>
+<h3>C files</h3>
+<p>C source and header files (<code>.c</code>, <code>.h</code>), such as the ones <b>Generate C</b> writes, open in a tab of
+their own from <b>Open</b> or the <b>Files</b> sidebar. They are highlighted as C and saved as plain text; Numera does not run
+them, so Run is off for them. Build them with your own C compiler.</p>
 <h3>From the command line</h3>
 <pre>numera notebook run paper.nmd                 # writes paper.out.md with results
 numera notebook export paper.nmd -o paper.pdf # or .odt
@@ -576,13 +580,15 @@ On the command line: <code>numera tune model.nmodel.json</code>.</p>`,
       id: "export",
       title: "Export",
       html: `
-<p>The <b>Export</b> button saves the notebook with all its results as:</p>
+<p>The <b>Export</b> button opens the Export dialog, where you pick the format and whether the code of code cells goes in;
+text, results and plots always do. Numera remembers the choice for the next export. The notebook is saved with all its results as:</p>
 <ul>
   <li><b>PDF</b>: typeset with Typst, built in (no TeX needed), with real formulas, highlighted code and vector plots.</li>
   <li><b>ODT</b>: OpenDocument text for LibreOffice or Word; formulas stay editable.</li>
   <li><b>HTML</b>: a single web page.</li>
 </ul>
-<p>The file extension you choose picks the format. Run the notebook first: cells that have not run are exported without results.</p>`,
+<p>Run the notebook first: cells that have not run are exported without results. On the command line,
+<code>numera notebook export</code> picks the format from the file extension; add <code>--no-code</code> to leave the code out.</p>`,
     },
     {
       id: "keys",

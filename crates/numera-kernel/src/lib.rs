@@ -234,6 +234,13 @@ fn cells_to_json(cells: &[Cell]) -> Json {
 }
 
 /// A notebook exported as `pdf`, `odt` or `html`, from the app's cells.
+/// C source and header files (`.c`, `.h`), such as the code generator writes: the editor
+/// opens and saves them as plain text.
+pub fn is_c_path(path: &str) -> bool {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    ext.eq_ignore_ascii_case("c") || ext.eq_ignore_ascii_case("h")
+}
+
 pub fn export_document(title: &str, cells: &[Json], format: &str, include_code: bool) -> Result<Vec<u8>, String> {
     let text = |c: &Json, k: &str| c.get(k).and_then(Json::as_str).unwrap_or("").to_string();
     let cells: Vec<numera_doc::ExportCell> = cells
@@ -652,6 +659,10 @@ impl Kernel {
                 let text = std::fs::read_to_string(path).map_err(|e| format!("cannot open {path}: {e}"))?;
                 let path = absolute(path);
                 enter_folder_of(&path);
+                if is_c_path(&path) {
+                    // C source (e.g. from Generate C): the whole text in one cell, kept as it is
+                    return Ok(json!({ "path": path, "cells": [{ "kind": "code", "source": text }], "format": "c" }));
+                }
                 let script = is_script_path(&path);
                 let cells = if script { parse_script(&text) } else { parse_cells(&text) };
                 Ok(json!({ "path": path, "cells": cells_to_json(&cells), "format": if script { "script" } else { "notebook" } }))
@@ -659,7 +670,13 @@ impl Kernel {
             "save_notebook" => {
                 let path = str_arg(args, "path")?;
                 let cells = cells_from_json(args.get("cells").unwrap_or(&Json::Null))?;
-                let text = if is_script_path(path) { serialize_script(&cells) } else { serialize_cells(&cells) };
+                let text = if is_c_path(path) {
+                    cells.iter().map(|c| match c { Cell::Code(s) | Cell::Markdown(s) => s.as_str() }).collect::<Vec<_>>().join("\n")
+                } else if is_script_path(path) {
+                    serialize_script(&cells)
+                } else {
+                    serialize_cells(&cells)
+                };
                 std::fs::write(path, text).map_err(|e| format!("cannot save {path}: {e}"))?;
                 let path = absolute(path);
                 enter_folder_of(&path);
@@ -1217,6 +1234,24 @@ mod tests {
         assert_eq!(r["format"], "script");
         assert_eq!(r["cells"], json!([{ "kind": "code", "source": "% # Hi" }, { "kind": "code", "source": "%%\na = 1" }]));
         let _ = std::fs::remove_file(&sp);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn c_source_opens_and_saves_as_text() {
+        let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut k = Kernel::new();
+        let p = std::env::temp_dir().join(format!("numera_kernel_{}.c", std::process::id()));
+        let p = p.to_str().unwrap();
+        let text = "#include \"model.h\"\n\n%% not a section\nint main(void) { return 0; }\n";
+        std::fs::write(p, text).unwrap();
+        let r = k.handle("open_notebook", &json!({ "path": p })).unwrap();
+        assert_eq!(r["format"], "c");
+        assert_eq!(r["cells"], json!([{ "kind": "code", "source": text }]));
+        let edited = text.replace("return 0", "return 1");
+        k.handle("save_notebook", &json!({ "path": p, "cells": [{ "kind": "code", "source": edited }] })).unwrap();
+        assert_eq!(std::fs::read_to_string(p).unwrap(), edited);
+        assert!(is_c_path("a/B.H") && is_c_path("x.c") && !is_c_path("x.cpp") && !is_c_path("c"));
         let _ = std::fs::remove_file(p);
     }
 }
