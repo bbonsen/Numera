@@ -24,9 +24,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Pushes test on Linux only (the repository is private, and macOS and Windows minutes
-        # cost more); pull requests and manual runs test all three.
-        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        # Pushes test on Linux and Windows (free on a public repository); pull requests and
+        # manual runs add macOS.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Free disk space
@@ -52,7 +52,8 @@ jobs:
         run: cargo clippy --workspace --exclude numera-app --all-targets -- -D warnings
       - name: UI tests
         if: runner.os == 'Linux'
-        run: node --test ui/tests/
+        # Node 24 takes files or globs, not a folder
+        run: node --test "ui/tests/*.test.mjs"
 
   app:
     name: Desktop app builds

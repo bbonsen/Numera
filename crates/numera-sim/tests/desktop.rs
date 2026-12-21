@@ -97,14 +97,32 @@ fn run(cmd: &mut Command) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// Generate the project and build it with its Makefile and warnings as errors; `None` without a
-/// C compiler or make (not on Windows).
+/// Generate the project and build it: with its Makefile and warnings as errors, or on Windows
+/// with CMake (Visual Studio), its programs and library copied next to the sources. `None`
+/// without a C compiler and make (or CMake on Windows).
 fn build(model: &Model, tag: &str) -> Option<PathBuf> {
-    if cfg!(windows) || host_cc().is_none() || Command::new("make").arg("--version").output().is_err() {
+    let d = std::env::temp_dir().join(format!("numera_desktop_{tag}_{}", std::process::id()));
+    if cfg!(windows) {
+        if Command::new("cmake").arg("--version").output().is_err() {
+            eprintln!("no CMake: skipping the desktop build");
+            return None;
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        generate(model).unwrap().write_to(&d).unwrap();
+        run(Command::new("cmake").arg("-S").arg(&d).arg("-B").arg(d.join("build")));
+        run(Command::new("cmake").arg("--build").arg(d.join("build")).args(["--config", "Release"]));
+        for f in std::fs::read_dir(d.join("build").join("Release")).unwrap() {
+            let p = f.unwrap().path();
+            if matches!(p.extension().and_then(|e| e.to_str()), Some("exe" | "dll")) {
+                std::fs::copy(&p, d.join(p.file_name().unwrap())).unwrap();
+            }
+        }
+        return Some(d);
+    }
+    if host_cc().is_none() || Command::new("make").arg("--version").output().is_err() {
         eprintln!("no C compiler or make: skipping the desktop build");
         return None;
     }
-    let d = std::env::temp_dir().join(format!("numera_desktop_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     generate(model).unwrap().write_to(&d).unwrap();
     run(Command::new("make").arg("-C").arg(&d).env("CC", host_cc().unwrap()).env("CFLAGS", "-O2 -Wall -Wextra -Werror -Wshadow"));
@@ -163,8 +181,18 @@ fn the_desktop_program_matches_simulation_and_keeps_time() {
 fn the_shared_library_steps_like_the_simulation() {
     let m = on_desktop(&example("motor_speed"), true);
     let Some(d) = build(&m, "lib") else { return };
-    let lib = if cfg!(target_os = "macos") { "libmotor_speed_lib.dylib" } else { "libmotor_speed_lib.so" };
+    let lib = if cfg!(windows) {
+        "motor_speed_lib.dll"
+    } else if cfg!(target_os = "macos") {
+        "libmotor_speed_lib.dylib"
+    } else {
+        "libmotor_speed_lib.so"
+    };
     assert!(d.join(lib).exists());
+    if cfg!(windows) {
+        // linking against it needs the import library and MSVC's own options: built is enough
+        return;
+    }
     let steps = simulate(&m).unwrap().t.len() - 1;
     std::fs::write(
         d.join("use.c"),
