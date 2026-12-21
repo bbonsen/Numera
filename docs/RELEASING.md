@@ -1,0 +1,251 @@
+# Releasing Numera
+
+Releases are built by [`.github/workflows/release.yml`](../.github/workflows/release.yml) when a
+`v*` tag is pushed. It builds:
+
+| Platform | Desktop app | Command-line tool |
+|---|---|---|
+| macOS (Apple Silicon and Intel) | `.dmg` (with the `.app` inside) | `numera-<version>-<target>.tar.gz` |
+| Windows (x64) | NSIS `.exe` installer and `.msi` | `numera-<version>-x86_64-pc-windows-msvc.zip` |
+| Linux (x64) | `.AppImage`, `.deb`, `.rpm` | `numera-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+
+Every release also gets `SHA256SUMS.txt` (the SHA-256 of every asset) and, when a GPG key is
+configured, `SHA256SUMS.txt.asc`.
+
+## Signing: what happens with and without certificates
+
+Signing switches itself on per platform when the matching repository secrets exist. Without
+them the step is skipped and the release is built unsigned, exactly as the alpha releases were.
+
+| Secrets present | What the workflow does | What users see |
+|---|---|---|
+| none | builds unsigned | macOS: "cannot be opened because the developer cannot be verified". Windows: SmartScreen "unrecognized app" |
+| Apple certificate | signs the `.app`, `.dmg` and CLI with the Developer ID, hardened runtime | still warned by Gatekeeper (not notarized) |
+| Apple certificate + notarization | also notarizes the app, dmg and CLI and staples the tickets to the app and dmg | opens normally |
+| Windows PFX or Azure Trusted Signing | signs `numera-app.exe`, the NSIS installer, the MSI and `numera.exe` with a timestamp | publisher name shown; SmartScreen warnings fade as the certificate gains reputation |
+| GPG key | signs `SHA256SUMS.txt` | anyone can check checksums against your public key |
+
+Each job ends with a **Check signatures** step that runs `codesign --verify`, `spctl --assess`
+and `stapler validate` on macOS and `signtool verify /pa` plus `Get-AuthenticodeSignature` on
+Windows. It lists every artifact as signed / not signed / notarized in the job log and in the
+run's summary page. When a platform's secrets are set but an artifact comes out unsigned or not
+notarized, that step fails, so a broken certificate never produces a release that looks signed
+but isn't.
+
+## 1. Getting the certificates
+
+### macOS: Apple Developer Program
+
+1. Enrol in the [Apple Developer Program](https://developer.apple.com/programs/) (USD 99 a
+   year), as an individual or as an organization (an organization needs a D-U-N-S number; the
+   certificate then shows the organization's name).
+2. Create a **Developer ID Application** certificate. Only the Account Holder can create one.
+   - With Xcode: *Settings → Accounts → (your team) → Manage Certificates → + → Developer ID
+     Application*.
+   - Or by hand: in Keychain Access, *Certificate Assistant → Request a Certificate From a
+     Certificate Authority* (saved to disk), then upload the CSR at
+     [developer.apple.com → Certificates](https://developer.apple.com/account/resources/certificates/list),
+     choose *Developer ID Application* (G2 Sub-CA), download the `.cer` and double-click it.
+3. Find the identity name, which becomes `APPLE_SIGNING_IDENTITY`:
+
+   ```bash
+   security find-identity -v -p codesigning
+   ```
+
+   It looks like `Developer ID Application: Your Name (ABCDE12345)`. The ten characters in
+   brackets are your Team ID (`APPLE_TEAM_ID`).
+4. Export it with its private key: in Keychain Access, *My Certificates*, right-click the
+   certificate → *Export…* → `.p12`, with a strong password (`APPLE_CERTIFICATE_PASSWORD`).
+
+For notarization, pick **one** of:
+
+- **App Store Connect API key (recommended)**: in
+  [App Store Connect → Users and Access → Integrations → Team Keys](https://appstoreconnect.apple.com/access/integrations/api),
+  create a key with the *Developer* role. Note the **Issuer ID** (`APPLE_API_ISSUER`) and
+  **Key ID** (`APPLE_API_KEY`), and download the `AuthKey_<KEYID>.p8` file (only once possible):
+  its contents are `APPLE_API_PRIVATE_KEY`.
+- **Apple ID**: create an app-specific password at [account.apple.com](https://account.apple.com)
+  → *Sign-In and Security → App-Specific Passwords*. Then `APPLE_ID` is the account's email,
+  `APPLE_PASSWORD` the app-specific password (never the real one), `APPLE_TEAM_ID` the Team ID.
+
+### Windows: code-signing certificate
+
+Since June 2023 certificate authorities issue code-signing keys only on hardware tokens or cloud
+HSMs, so a newly bought certificate usually **cannot** be exported as a `.pfx`. Two routes work
+in GitHub Actions:
+
+- **Azure Trusted Signing (recommended)**: Microsoft's managed signing service, about
+  USD 10 a month. Check the current eligibility rules (organizations, and individual developers in
+  some countries) in the
+  [Trusted Signing documentation](https://learn.microsoft.com/azure/trusted-signing/).
+  1. In an Azure subscription, create a *Trusted Signing account* (note its region endpoint,
+     e.g. `https://weu.codesigning.azure.net`, and the account name).
+  2. Complete *identity validation*, then create a *certificate profile* (public trust).
+  3. Create an app registration (Microsoft Entra ID → App registrations), add a client secret,
+     and give it the role *Trusted Signing Certificate Profile Signer* on the account.
+  4. The secrets are the app's `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID`, plus
+     `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT` and `AZURE_SIGNING_PROFILE`. The workflow
+     installs [`trusted-signing-cli`](https://crates.io/crates/trusted-signing-cli) on the
+     runner and hands it to Tauri as the `signCommand`.
+- **A `.pfx` certificate**: if you have an OV certificate you hold as a `.pfx` file (for example
+  one issued before the HSM rule, or a test certificate), set `WINDOWS_CERTIFICATE` and
+  `WINDOWS_CERTIFICATE_PASSWORD`. The workflow imports it into the runner's certificate store and
+  signs with `signtool` and a DigiCert timestamp (override with the `WINDOWS_TIMESTAMP_URL`
+  variable at the top of the workflow). If both are set, the PFX wins.
+
+A certificate on a USB token (EV or OV) cannot be used from GitHub-hosted runners; it would need
+a self-hosted Windows runner with the token plugged in, which this workflow does not set up.
+
+SmartScreen still warns for a while after the first signed release; the warning goes away as
+downloads build up reputation for the certificate. It does not mean the signing failed.
+
+### Linux: GPG (optional)
+
+Linux packages are not code-signed. To let users check downloads, create a signing key and the
+workflow signs `SHA256SUMS.txt` with it:
+
+```bash
+gpg --quick-generate-key "Numera releases <you@example.org>" ed25519 sign 3y
+gpg --armor --export-secret-keys <KEYID>      # → GPG_PRIVATE_KEY
+gpg --armor --export <KEYID> > numera-release-key.asc   # publish this one
+```
+
+Publish the public key (README, a keyserver, or the release notes). Signing the `.deb`/`.rpm`
+themselves (`dpkg-sig`, `rpm --addsign`) or the AppImage (Tauri's `SIGN`, `SIGN_KEY` and
+`APPIMAGETOOL_SIGN_PASSPHRASE` variables) matters mainly once there is an apt or yum repository;
+it is not wired into the workflow yet.
+
+## 2. Adding the secrets
+
+Add them in GitHub: *repository → Settings → Secrets and variables → Actions → New repository
+secret*, or with the GitHub CLI from the repository folder (`gh secret set NAME` reads the value
+from standard input, so it never lands in your shell history).
+
+Binary files are stored base64-encoded, on one line:
+
+```bash
+# macOS / Linux
+base64 -i DeveloperID.p12 | tr -d '\n' | gh secret set APPLE_CERTIFICATE
+base64 -i codesign.pfx   | tr -d '\n' | gh secret set WINDOWS_CERTIFICATE
+```
+
+```powershell
+# Windows PowerShell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("codesign.pfx")) | gh secret set WINDOWS_CERTIFICATE
+```
+
+Text values are set as they are:
+
+```bash
+gh secret set APPLE_CERTIFICATE_PASSWORD          # prompts for the value
+gh secret set APPLE_SIGNING_IDENTITY --body "Developer ID Application: Your Name (ABCDE12345)"
+gh secret set APPLE_API_PRIVATE_KEY < AuthKey_ABC123DEFG.p8
+gpg --armor --export-secret-keys <KEYID> | gh secret set GPG_PRIVATE_KEY
+```
+
+The `.p8` key and the GPG key may be given as their text (as above) or base64-encoded.
+
+| Secret | Needed for | Value |
+|---|---|---|
+| `APPLE_CERTIFICATE` | macOS signing | base64 of the Developer ID Application `.p12` |
+| `APPLE_CERTIFICATE_PASSWORD` | macOS signing | the `.p12` export password |
+| `APPLE_SIGNING_IDENTITY` | macOS signing | `Developer ID Application: Name (TEAMID)` |
+| `APPLE_API_ISSUER` | notarization (API key) | Issuer ID |
+| `APPLE_API_KEY` | notarization (API key) | Key ID |
+| `APPLE_API_PRIVATE_KEY` | notarization (API key) | contents of `AuthKey_<KEYID>.p8` |
+| `APPLE_ID` | notarization (Apple ID) | Apple ID email |
+| `APPLE_PASSWORD` | notarization (Apple ID) | app-specific password |
+| `APPLE_TEAM_ID` | notarization (Apple ID) | Team ID |
+| `WINDOWS_CERTIFICATE` | Windows signing (PFX) | base64 of the `.pfx` |
+| `WINDOWS_CERTIFICATE_PASSWORD` | Windows signing (PFX) | the `.pfx` password |
+| `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID` | Windows signing (Azure) | the app registration |
+| `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE` | Windows signing (Azure) | the Trusted Signing account |
+| `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` | checksum signature | armored secret key and its passphrase |
+
+A group is used only when all of its secrets are present. If both notarization sets are present,
+the API key is used.
+
+Keep the original `.p12`, `.pfx`, `.p8` and GPG key in a password manager or other safe place;
+GitHub secrets cannot be read back. Secrets are not passed to workflows triggered from forks.
+
+## 3. Cutting a release
+
+1. Set the new version in the three places that carry it: `version` in the root `Cargo.toml`
+   (`[workspace.package]`), `package.json` and `crates/numera-app/tauri.conf.json`. Commit
+   (`cargo build` updates `Cargo.lock`; commit that too).
+2. Tag and push the tag:
+
+   ```bash
+   git tag -a v0.2.0 -m "Numera 0.2.0"
+   ```
+
+   ```bash
+   git push origin v0.2.0
+   ```
+
+   A tag with a `-` (`v0.2.0-alpha.3`, `v0.2.0-rc.1`) becomes a pre-release.
+3. Follow the run under *Actions → Release*. The release is created first; each platform adds its
+   assets as it finishes, and the **Checksums** job adds `SHA256SUMS.txt` last. The summary page
+   of the run lists what was signed.
+4. To rebuild an existing tag (after adding secrets, or when one platform failed), run the
+   workflow by hand: *Actions → Release → Run workflow*, with the tag. Assets are replaced, and the
+   checksum file is recomputed.
+5. Edit the generated release notes if needed.
+
+## 4. Verifying a release
+
+Checksums (any platform), from the folder with the downloads:
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing      # macOS
+```
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing           # Linux
+```
+
+```bash
+gpg --import numera-release-key.asc && gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
+```
+
+macOS:
+
+```bash
+codesign --verify --deep --strict --verbose=2 /Applications/Numera.app
+```
+
+```bash
+spctl --assess --type execute --verbose=4 /Applications/Numera.app   # "source=Notarized Developer ID"
+```
+
+```bash
+xcrun stapler validate Numera_0.2.0_aarch64.dmg
+```
+
+```bash
+spctl --assess --type install -vv ./numera    # the CLI: "source=Notarized Developer ID"
+```
+
+Windows (PowerShell; or *Properties → Digital Signatures* in Explorer):
+
+```powershell
+Get-AuthenticodeSignature .\Numera_0.2.0_x64-setup.exe | Format-List Status, SignerCertificate
+```
+
+```powershell
+signtool verify /pa /v .\numera.exe
+```
+
+`Status` should be `Valid` and the signer your name or organization.
+
+## Troubleshooting
+
+- **"No Apple signing secrets" in the log although they are set**: all three of
+  `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD` and `APPLE_SIGNING_IDENTITY` must exist, and
+  the identity must match the certificate's name exactly.
+- **Notarization "Invalid"**: the job prints the notary log. Common causes are a binary signed
+  without the hardened runtime or without a secure timestamp; Tauri and the CLI step set both.
+- **`spctl` says "rejected" right after notarization**: Apple's ticket service can lag a minute;
+  re-run the job.
+- **Windows "signature UnknownError"**: the certificate chain is not trusted (e.g. a self-signed
+  test certificate). Public releases need a certificate from a public CA or Trusted Signing.

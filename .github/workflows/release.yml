@@ -3,6 +3,12 @@ name: Release
 # Builds the desktop installers and CLI archives for macOS (Apple Silicon and Intel), Windows
 # and Linux, and attaches them to the GitHub release of the tag. Runs when a `v*` tag is pushed,
 # or by hand for an existing tag. Tags with a `-` (v0.2.0-alpha.1) become pre-releases.
+#
+# Signing is optional and switches itself on per platform when its secrets exist (see
+# docs/RELEASING.md): macOS Developer ID signing plus notarization and stapling, Windows
+# Authenticode (a PFX certificate or Azure Trusted Signing), and a GPG signature on the
+# checksum file. Without the secrets every signing step is skipped and the release is built
+# unsigned, as before. Each job writes which artifacts were signed to its log and summary.
 
 on:
   push:
@@ -21,6 +27,14 @@ env:
   TAG: ${{ inputs.tag || github.ref_name }}
   GH_TOKEN: ${{ github.token }}
   GITHUB_TOKEN: ${{ github.token }} # tauri-action uploads with this one
+  # Which kinds of signing are configured ("true"/"false"); the secrets themselves are only
+  # handed to the steps that need them.
+  HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_SIGNING_IDENTITY != '' }}
+  HAS_APPLE_NOTARY: ${{ (secrets.APPLE_API_ISSUER != '' && secrets.APPLE_API_KEY != '' && secrets.APPLE_API_PRIVATE_KEY != '') || (secrets.APPLE_ID != '' && secrets.APPLE_PASSWORD != '' && secrets.APPLE_TEAM_ID != '') }}
+  HAS_WINDOWS_PFX: ${{ secrets.WINDOWS_CERTIFICATE != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+  HAS_AZURE_SIGNING: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_SIGNING_ENDPOINT != '' && secrets.AZURE_SIGNING_ACCOUNT != '' && secrets.AZURE_SIGNING_PROFILE != '' }}
+  HAS_GPG_KEY: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+  WINDOWS_TIMESTAMP_URL: http://timestamp.digicert.com
 
 jobs:
   release:
@@ -51,6 +65,8 @@ jobs:
           - { name: Windows, os: windows-latest, target: x86_64-pc-windows-msvc }
           - { name: Linux, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
+    env:
+      BUNDLE: target/${{ matrix.target }}/release/bundle
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,11 +90,198 @@ jobs:
         run: |
           npm ci
           npm run vendor
+
+      # Tauri signs, notarizes and staples the .app itself when these variables exist, so
+      # they are exported only when the secrets are present (an empty APPLE_CERTIFICATE
+      # would make the build fail instead of skipping signing).
+      - name: macOS signing setup
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [[ "$HAS_APPLE_CERT" != true ]]; then
+            echo "No Apple signing secrets: the app will not be signed or notarized."
+            exit 0
+          fi
+          {
+            echo "APPLE_CERTIFICATE=$APPLE_CERTIFICATE"
+            echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
+            echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
+          } >> "$GITHUB_ENV"
+          echo "Signing with: $APPLE_SIGNING_IDENTITY"
+          if [[ -n "$APPLE_API_ISSUER" && -n "$APPLE_API_KEY" && -n "$APPLE_API_PRIVATE_KEY" ]]; then
+            key="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
+            if grep -q "BEGIN PRIVATE KEY" <<<"$APPLE_API_PRIVATE_KEY"; then
+              printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$key"
+            else
+              echo "$APPLE_API_PRIVATE_KEY" | base64 --decode > "$key"
+            fi
+            {
+              echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
+              echo "APPLE_API_KEY=$APPLE_API_KEY"
+              echo "APPLE_API_KEY_PATH=$key"
+            } >> "$GITHUB_ENV"
+            echo "Notarizing with an App Store Connect API key."
+          elif [[ -n "$APPLE_ID" && -n "$APPLE_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
+            {
+              echo "APPLE_ID=$APPLE_ID"
+              echo "APPLE_PASSWORD=$APPLE_PASSWORD"
+              echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
+            } >> "$GITHUB_ENV"
+            echo "Notarizing with an Apple ID."
+          else
+            echo "::warning::Apple certificate present but no notarization credentials: the app will be signed but not notarized, so Gatekeeper will still warn."
+          fi
+
+      # Tauri signs the app executable, the NSIS installer and the MSI with the settings
+      # merged in from this file.
+      - name: Windows signing setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+        run: |
+          if ($env:HAS_WINDOWS_PFX -eq 'true') {
+            $pfx = Join-Path $env:RUNNER_TEMP 'numera-signing.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $pw = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pw |
+              Where-Object HasPrivateKey | Select-Object -First 1
+            Remove-Item $pfx
+            if (-not $cert) { Write-Error 'The PFX holds no certificate with a private key'; exit 1 }
+            Write-Host "Signing with certificate $($cert.Subject) ($($cert.Thumbprint))"
+            $win = @{ certificateThumbprint = $cert.Thumbprint; digestAlgorithm = 'sha256'; timestampUrl = $env:WINDOWS_TIMESTAMP_URL }
+          } elseif ($env:HAS_AZURE_SIGNING -eq 'true') {
+            cargo install trusted-signing-cli --locked
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            foreach ($v in 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_TENANT_ID') {
+              "$v=$((Get-Item "env:$v").Value)" >> $env:GITHUB_ENV
+            }
+            Write-Host "Signing with Azure Trusted Signing (account $env:AZURE_SIGNING_ACCOUNT)"
+            $win = @{ signCommand = "trusted-signing-cli -e $env:AZURE_SIGNING_ENDPOINT -a $env:AZURE_SIGNING_ACCOUNT -c $env:AZURE_SIGNING_PROFILE -d Numera %1" }
+          } else {
+            Write-Host 'No Windows signing secrets: the installers will not be signed.'
+            exit 0
+          }
+          $path = Join-Path $env:RUNNER_TEMP 'tauri-signing.json'
+          @{ bundle = @{ windows = $win } } | ConvertTo-Json -Depth 5 | Set-Content -Path $path -Encoding utf8
+          "NUMERA_TAURI_ARGS=--config $($path -replace '\\', '/')" >> $env:GITHUB_ENV
+
       - name: Build and upload the installers
         uses: tauri-apps/tauri-action@v0
         with:
           tagName: ${{ env.TAG }}
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }} ${{ env.NUMERA_TAURI_ARGS }}
+
+      # Tauri notarizes and staples the .app inside the disk image; the image itself is
+      # notarized and stapled here so it opens without a network check, then re-uploaded.
+      - name: Notarize and staple the disk image
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true' && env.HAS_APPLE_NOTARY == 'true'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for dmg in "$BUNDLE"/dmg/*.dmg; do
+            if xcrun stapler validate "$dmg" >/dev/null 2>&1; then
+              echo "$(basename "$dmg") already carries a notarization ticket."
+              continue
+            fi
+            bash .github/scripts/apple-notarize.sh "$dmg"
+            xcrun stapler staple "$dmg"
+            gh release upload "$TAG" "$dmg" --clobber
+          done
+
+      - name: Check signatures (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          echo "### Signing: app, ${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
+          report() { echo "$1"; echo "- $1" >> "$GITHUB_STEP_SUMMARY"; }
+          fail=0
+          for item in "$BUNDLE"/macos/*.app "$BUNDLE"/dmg/*.dmg; do
+            n=$(basename "$item")
+            info=$(codesign -dv --verbose=2 "$item" 2>&1 || true)
+            signed=false; stapled=false
+            grep -q "Authority=Developer ID Application" <<<"$info" && signed=true
+            xcrun stapler validate "$item" >/dev/null 2>&1 && stapled=true
+            if [[ $signed == true ]]; then
+              if [[ $item == *.app ]]; then
+                codesign --verify --deep --strict --verbose=2 "$item" || fail=1
+              else
+                codesign --verify --strict --verbose=2 "$item" || fail=1
+              fi
+            fi
+            if [[ $stapled == true ]]; then
+              if [[ $item == *.app ]]; then
+                spctl --assess --type execute --verbose=4 "$item" || fail=1
+              elif [[ $signed == true ]]; then
+                spctl --assess --type open --context context:primary-signature --verbose=4 "$item" || fail=1
+              fi
+            fi
+            state="not signed"
+            [[ $signed == true ]] && state="signed (Developer ID)"
+            grep -q "Signature=adhoc" <<<"$info" && state="ad-hoc signature only"
+            [[ $stapled == true ]] && state="$state, notarized and stapled"
+            report "$n: $state"
+            if [[ $HAS_APPLE_CERT == true && $item == *.app && $signed != true ]]; then
+              echo "::error::$n should be signed but is not"; fail=1
+            fi
+            if [[ $HAS_APPLE_CERT == true && $HAS_APPLE_NOTARY == true && $stapled != true ]]; then
+              echo "::error::$n should be notarized and stapled but is not"; fail=1
+            fi
+          done
+          exit $fail
+
+      - name: Check signatures (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "### Signing: app, ${{ matrix.name }}" >> $env:GITHUB_STEP_SUMMARY
+          $expected = ($env:HAS_WINDOWS_PFX -eq 'true') -or ($env:HAS_AZURE_SIGNING -eq 'true')
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          $files = @(Get-ChildItem "$env:BUNDLE/nsis/*.exe", "$env:BUNDLE/msi/*.msi", "target/${{ matrix.target }}/release/numera-app.exe" -ErrorAction SilentlyContinue)
+          $fail = $false
+          foreach ($f in $files) {
+            $sig = Get-AuthenticodeSignature $f.FullName
+            if ($sig.Status -eq 'Valid') {
+              & $signtool.FullName verify /pa /v $f.FullName
+              if ($LASTEXITCODE -ne 0) { $fail = $true }
+              $line = "$($f.Name): signed by $($sig.SignerCertificate.Subject)"
+            } elseif ($sig.Status -eq 'NotSigned') {
+              $line = "$($f.Name): not signed"
+              if ($expected) { Write-Host "::error::$($f.Name) should be signed but is not"; $fail = $true }
+            } else {
+              $line = "$($f.Name): signature $($sig.Status): $($sig.StatusMessage)"
+              $fail = $true
+            }
+            Write-Host $line
+            "- $line" >> $env:GITHUB_STEP_SUMMARY
+          }
+          if ($fail) { exit 1 }
+
+      - name: Check signatures (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          line="AppImage, deb and rpm: not signed; verify them with SHA256SUMS.txt (GPG-signed when GPG_PRIVATE_KEY is set)"
+          echo "$line"
+          { echo "### Signing: app, ${{ matrix.name }}"; echo "- $line"; } >> "$GITHUB_STEP_SUMMARY"
 
   cli:
     name: CLI (${{ matrix.target }})
@@ -107,6 +310,113 @@ jobs:
           key: cli-${{ matrix.target }}
       - name: Build
         run: cargo build --release --locked -p numera-cli --target ${{ matrix.target }}
+
+      - name: Sign the binary (macOS)
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          exe=target/${{ matrix.target }}/release/numera
+          keychain="$RUNNER_TEMP/numera-signing.keychain-db"
+          kcpw=$(openssl rand -base64 24)
+          security create-keychain -p "$kcpw" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$kcpw" "$keychain"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpw" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          codesign --force --options runtime --timestamp --keychain "$keychain" \
+            --sign "$APPLE_SIGNING_IDENTITY" "$exe"
+          security delete-keychain "$keychain"
+          echo "Signed: numera (${{ matrix.target }})"
+          if [[ "$HAS_APPLE_NOTARY" != true ]]; then
+            echo "::warning::No notarization credentials: the CLI is signed but not notarized."
+            exit 0
+          fi
+          if [[ -n "$APPLE_API_ISSUER" && -n "$APPLE_API_KEY" && -n "$APPLE_API_PRIVATE_KEY" ]]; then
+            export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
+            if grep -q "BEGIN PRIVATE KEY" <<<"$APPLE_API_PRIVATE_KEY"; then
+              printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$APPLE_API_KEY_PATH"
+            else
+              echo "$APPLE_API_PRIVATE_KEY" | base64 --decode > "$APPLE_API_KEY_PATH"
+            fi
+          else
+            unset APPLE_API_ISSUER APPLE_API_KEY
+          fi
+          # A bare binary cannot be stapled; Gatekeeper finds its ticket online.
+          ditto -c -k "$exe" "$RUNNER_TEMP/numera-notarize.zip"
+          bash .github/scripts/apple-notarize.sh "$RUNNER_TEMP/numera-notarize.zip"
+
+      - name: Sign the binary (Windows)
+        if: runner.os == 'Windows' && (env.HAS_WINDOWS_PFX == 'true' || env.HAS_AZURE_SIGNING == 'true')
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+        run: |
+          if [[ "$HAS_WINDOWS_PFX" != true ]]; then
+            cargo install trusted-signing-cli --locked
+          fi
+          bash .github/scripts/windows-sign.sh target/${{ matrix.target }}/release/numera.exe
+
+      - name: Check the signature
+        run: |
+          exe=target/${{ matrix.target }}/release/numera
+          echo "### Signing: CLI, ${{ matrix.target }}" >> "$GITHUB_STEP_SUMMARY"
+          report() { echo "$1"; echo "- $1" >> "$GITHUB_STEP_SUMMARY"; }
+          case "$RUNNER_OS" in
+            macOS)
+              info=$(codesign -dv --verbose=2 "$exe" 2>&1 || true)
+              if grep -q "Authority=Developer ID Application" <<<"$info"; then
+                codesign --verify --strict --verbose=2 "$exe"
+                if [[ "$HAS_APPLE_NOTARY" == true ]]; then
+                  # Command-line tools are assessed as "install"; "execute" only accepts apps.
+                  out=$(spctl --assess --type install -vv "$exe" 2>&1); echo "$out"
+                  grep -q "Notarized Developer ID" <<<"$out" || { echo "::error::numera is not notarized"; exit 1; }
+                  report "numera: signed (Developer ID) and notarized"
+                else
+                  report "numera: signed (Developer ID), not notarized"
+                fi
+              else
+                report "numera: not signed"
+                [[ "$HAS_APPLE_CERT" == true ]] && { echo "::error::numera should be signed but is not"; exit 1; }
+              fi
+              ;;
+            Windows)
+              status=$(pwsh -NoProfile -Command "(Get-AuthenticodeSignature '$exe.exe').Status")
+              if [[ "$status" == Valid ]]; then
+                signtool=$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin/"*/x64/signtool.exe | sort -V | tail -1)
+                "$signtool" verify /pa /v "$(cygpath -w "$exe.exe")"
+                report "numera.exe: signed"
+              elif [[ "$status" == NotSigned ]]; then
+                report "numera.exe: not signed"
+                if [[ "$HAS_WINDOWS_PFX" == true || "$HAS_AZURE_SIGNING" == true ]]; then
+                  echo "::error::numera.exe should be signed but is not"; exit 1
+                fi
+              else
+                report "numera.exe: signature $status"; exit 1
+              fi
+              ;;
+            Linux)
+              report "numera: not signed; verify it with SHA256SUMS.txt"
+              ;;
+          esac
+
       - name: Package and upload
         run: |
           name="numera-${TAG#v}-${{ matrix.target }}"
@@ -121,3 +431,41 @@ jobs:
             tar czf "$name.tar.gz" "$name"
           fi
           gh release upload "$TAG" "$name.${{ matrix.archive }}" --clobber
+
+  checksums:
+    name: Checksums
+    needs: [release, app, cli]
+    # Also after a failed platform, so the assets that did build get checksums.
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: SHA-256 of every asset
+        run: |
+          mkdir assets && cd assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY"
+          rm -f SHA256SUMS.txt SHA256SUMS.txt.asc
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          { echo "### SHA-256 checksums"; echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: GPG-sign the checksum file
+        if: env.HAS_GPG_KEY == 'true'
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          if grep -q "BEGIN PGP PRIVATE KEY BLOCK" <<<"$GPG_PRIVATE_KEY"; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          else
+            echo "$GPG_PRIVATE_KEY" | base64 --decode | gpg --batch --import
+          fi
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
+            --armor --detach-sign --output assets/SHA256SUMS.txt.asc assets/SHA256SUMS.txt
+          gpg --batch --verify assets/SHA256SUMS.txt.asc assets/SHA256SUMS.txt
+          echo "- SHA256SUMS.txt: GPG-signed (SHA256SUMS.txt.asc)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload
+        run: |
+          files=(assets/SHA256SUMS.txt)
+          [[ -f assets/SHA256SUMS.txt.asc ]] && files+=(assets/SHA256SUMS.txt.asc)
+          gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
