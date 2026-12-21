@@ -34,6 +34,62 @@ impl Tape {
         self.ops.iter().filter_map(|o| if let Op::Load(s) = o { Some(*s) } else { None })
     }
 
+    /// The tape as a C expression that gives the same value, operation for operation (sums
+    /// and products left to right, integer powers by `nm_powi` as Rust's `powi`); `slot`
+    /// names a value.
+    pub fn to_c(&self, slot: &dyn Fn(usize) -> String) -> String {
+        let mut st: Vec<String> = Vec::new();
+        for op in &self.ops {
+            match *op {
+                Op::Num(x) => st.push(crate::codegen::c_num(x)),
+                Op::Load(s) => st.push(slot(s)),
+                Op::Add(n) | Op::Mul(n) => {
+                    let at = st.len() - n as usize;
+                    let parts = st.split_off(at);
+                    let sep = if matches!(op, Op::Add(_)) { " + " } else { " * " };
+                    st.push(match parts.len() {
+                        0 => (if matches!(op, Op::Add(_)) { "0.0" } else { "1.0" }).to_string(),
+                        1 => parts.into_iter().next().unwrap(),
+                        _ => format!("({})", parts.join(sep)),
+                    });
+                }
+                Op::Pow => {
+                    let e = st.pop().unwrap();
+                    let b = st.pop().unwrap();
+                    st.push(format!("pow({b}, {e})"));
+                }
+                Op::PowI(k) => {
+                    let b = st.pop().unwrap();
+                    st.push(format!("nm_powi({b}, {k})"));
+                }
+                Op::Exp => {
+                    let a = st.pop().unwrap();
+                    st.push(format!("exp({a})"));
+                }
+                Op::Fun(f) => {
+                    let a = st.pop().unwrap();
+                    let name = match f {
+                        Func::Sin => "sin",
+                        Func::Cos => "cos",
+                        Func::Tan => "tan",
+                        Func::Asin => "asin",
+                        Func::Acos => "acos",
+                        Func::Atan => "atan",
+                        Func::Sinh => "sinh",
+                        Func::Cosh => "cosh",
+                        Func::Tanh => "tanh",
+                        Func::Log => "log",
+                        Func::Abs => "fabs",
+                        Func::Sign => "nm_sign",
+                        _ => "NAN * ",
+                    };
+                    st.push(format!("{name}({a})"));
+                }
+            }
+        }
+        st.pop().unwrap_or_else(|| "0.0".into())
+    }
+
     pub fn eval(&self, v: &[f64], stack: &mut Vec<f64>) -> f64 {
         stack.clear();
         for op in &self.ops {

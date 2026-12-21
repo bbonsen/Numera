@@ -970,7 +970,12 @@ and <code>examples/stick_slip.nsim</code> (dry friction).</p>
 <p><b>Own components</b> are written in a Modelica-like language (see <code>docs/PHYSICAL-MODELLING.md</code>). Modes are
 <code>Boolean</code> and <code>Integer</code> variables with one equation each (<code>off = s &lt; 0;</code>, with <code>pre(x)</code>
 for the value before the event), used in if-expressions (<code>v = s * (if off then 1 else Ron)</code>) and if-equations.</p>
-<p>Not yet: components inside subsystems, C code generation for physical components (planned), and <code>when</code> equations.
+<p><b>C code.</b> <b>Generate C</b> works with physical components: the network becomes C functions with the same steps as the
+simulator (and Newton's method where an own component needs it), the switching of diodes, switches and stops happens at the steps,
+and the result matches the simulation step by step. Use RK4, or ROS2 for stiff models (a diode's tiny on-resistance): it stays
+stable at a step a board can keep. Components that only make up the simulated plant (behind an analog input and a PWM output) stay
+out of the firmware.</p>
+<p>Not yet: components inside subsystems, live tuning of component parameters, and <code>when</code> equations.
 The design is in <code>docs/PHYSICAL-MODELLING.md</code>.</p>`,
     },
     {

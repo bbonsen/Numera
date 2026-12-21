@@ -231,28 +231,73 @@ pub fn rosenbrock_step(
     Some(Step { x1, f1: f2, err, dense: Dense::Ros { x0: x.to_vec(), h, k1, k2 } })
 }
 
+/// γ of ROS2: 1 + 1/√2.
+pub const ROS2_GAMMA: f64 = 1.0 + std::f64::consts::FRAC_1_SQRT_2;
+
 /// One step of ROS2 (Verwer, Spee, Blom & Hundsdorfer 1999), L-stable and of order 2 for
-/// any `jac` (a W-method), so the Jacobian may be approximate or old: with
-/// γ = 1 + 1/√2 and W = I − γ h J,
+/// any Jacobian (a W-method): with W = I − γ h J,
 /// W k1 = f(x),  W k2 = f(x + h k1) − 2 k1,  x₁ = x + h (3/2 k1 + 1/2 k2).
-/// Returns `None` if W is singular.
-pub fn ros2_step(f: &mut dyn Rhs, t: f64, x: &[f64], f0: &[f64], jac: &Mat<f64>, h: f64) -> Option<Vec<f64>> {
+/// J is taken by forward differences at (t, x). Every operation is as in the generated C
+/// (`codegen.rs`), so a fixed-step run and the firmware agree. `None` if W is singular.
+pub fn ros2_step(f: &mut dyn Rhs, t: f64, x: &[f64], f0: &[f64], h: f64) -> Option<Vec<f64>> {
     let n = x.len();
-    let g = 1.0 + std::f64::consts::FRAC_1_SQRT_2;
-    let w = Mat::<f64>::from_fn(n, n, |r, c| if r == c { 1.0 } else { 0.0 } - h * g * jac[(r, c)]);
-    let lu = w.partial_piv_lu();
-    let solve = |rhs: Vec<f64>| -> Option<Vec<f64>> {
-        let mut b = Mat::<f64>::from_fn(n, 1, |r, _| rhs[r]);
-        lu.solve_in_place(b.as_mut());
-        let v: Vec<f64> = (0..n).map(|r| b[(r, 0)]).collect();
-        v.iter().all(|v| v.is_finite()).then_some(v)
+    let eps = f64::EPSILON.sqrt();
+    let mut jac = vec![0.0; n * n];
+    let (mut xt, mut fp) = (x.to_vec(), vec![0.0; n]);
+    for c in 0..n {
+        let d = eps * x[c].abs().max(1e-3);
+        xt.copy_from_slice(x);
+        xt[c] = x[c] + d;
+        let dp = xt[c] - x[c];
+        f.f(t, &xt, &mut fp);
+        for r in 0..n {
+            jac[r * n + c] = (fp[r] - f0[r]) / dp;
+        }
+    }
+    let w: Vec<f64> = (0..n * n).map(|q| if q / n == q % n { 1.0 } else { 0.0 } - h * ROS2_GAMMA * jac[q]).collect();
+    let solve = |mut r: Vec<f64>| -> Option<Vec<f64>> {
+        let mut m = w.clone();
+        lu_solve(n, &mut m, &mut r).then_some(r)
     };
     let k1 = solve(f0.to_vec())?;
-    let xt: Vec<f64> = (0..n).map(|i| x[i] + h * k1[i]).collect();
-    let mut f1 = vec![0.0; n];
-    f.f(t + h, &xt, &mut f1);
-    let k2 = solve((0..n).map(|i| f1[i] - 2.0 * k1[i]).collect())?;
+    for i in 0..n {
+        xt[i] = x[i] + h * k1[i];
+    }
+    f.f(t + h, &xt, &mut fp);
+    let k2 = solve((0..n).map(|i| fp[i] - 2.0 * k1[i]).collect())?;
     Some((0..n).map(|i| x[i] + h * (1.5 * k1[i] + 0.5 * k2[i])).collect())
+}
+
+/// Solve `m x = r` in place (`m` n×n by rows) by Gaussian elimination with partial pivoting
+/// (the last of equal pivots); false if singular. The generated C has the same (`nm_lu`).
+pub fn lu_solve(n: usize, m: &mut [f64], r: &mut [f64]) -> bool {
+    for c in 0..n {
+        let p = (c..n).max_by(|&i, &j| m[i * n + c].abs().total_cmp(&m[j * n + c].abs())).unwrap();
+        let piv = m[p * n + c];
+        if piv == 0.0 || !piv.is_finite() {
+            return false;
+        }
+        if p != c {
+            for k in 0..n {
+                m.swap(p * n + k, c * n + k);
+            }
+            r.swap(p, c);
+        }
+        for i in c + 1..n {
+            let f = m[i * n + c] / piv;
+            if f != 0.0 {
+                for k in c..n {
+                    m[i * n + k] -= f * m[c * n + k];
+                }
+                r[i] -= f * r[c];
+            }
+        }
+    }
+    for c in (0..n).rev() {
+        let s: f64 = (c + 1..n).map(|k| m[c * n + k] * r[k]).sum();
+        r[c] = (r[c] - s) / m[c * n + c];
+    }
+    true
 }
 
 // Rodas4 coefficients in the transformed form (stage increments k_i already include h).

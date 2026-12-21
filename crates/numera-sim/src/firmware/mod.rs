@@ -280,6 +280,19 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
                 feeds.entry(b.id.as_str()).or_default().push(c.as_str());
             }
         }
+        // linked physical components stay or go together
+        let comp = |r: &str| r.split_once('.').map_or(r.to_string(), |(id, _)| id.to_string());
+        let linked: Vec<(String, String)> = model.links.iter().map(|(a, b)| (comp(a), comp(b))).collect();
+        for (a, b) in &linked {
+            feeds.entry(a.as_str()).or_default().push(b.as_str());
+            feeds.entry(b.as_str()).or_default().push(a.as_str());
+        }
+        // a probe reads its component
+        for b in &blocks {
+            if let BlockKind::Probe { signal } = &b.kind {
+                feeds.entry(b.id.as_str()).or_default().push(signal.split_once('.').map_or(signal.as_str(), |(c, _)| c));
+            }
+        }
         let mut todo: Vec<&str> = blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).map(|b| b.id.as_str()).collect();
         let mut keep: HashSet<String> = HashSet::new();
         while let Some(id) = todo.pop() {
@@ -297,6 +310,8 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
             }
         }
         ios.retain(|io| io.ports.iter().any(Option::is_some));
+        let links = model.links.iter().filter(|(a, _)| keep.contains(&comp(a))).cloned().collect();
+        return Ok((Model { blocks, connections, links, ..model.clone() }, ios, scopes));
     }
     Ok((Model { blocks, connections, ..model.clone() }, ios, scopes))
 }

@@ -2299,7 +2299,7 @@
     field(box, "Model name", m.name, (v) => { if (!v.trim()) throw new Error("required"); mutate(() => (m.name = v.trim())); });
     field(box, "Solver", m.solver || "rk4", (v) => mutate(() => (m.solver = v)), {
       options: [["rk4", "RK4 (fixed step)"], ["euler", "Euler (fixed step)"], ["dopri45", "Dormand–Prince 4(5) (adaptive)"], ["rosenbrock", "Rosenbrock 2(3) (stiff, loose tol.)"], ["rodas4", "Rodas4 (stiff, tight tol.)"], ["ros2", "ROS2 (fixed step, stiff)"]],
-      hint: "Code generation needs RK4 or Euler. Real time needs a fixed step; ROS2 keeps stiff physical models stable at a large step.",
+      hint: "Code generation and real time need a fixed step: RK4, Euler or ROS2. ROS2 keeps stiff physical models stable at a large step.",
     });
     if (!st.stack.length && m.blocks.some(isComp)) {
       field(box, "Physical start", m.steady_start ? "steady" : "start", (v) => mutate(() => setOrDelete(m, "steady_start", v === "steady" || undefined)), {

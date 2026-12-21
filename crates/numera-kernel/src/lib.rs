@@ -968,7 +968,7 @@ impl Kernel {
                 numera_sim::Compiled::new(&model)?; // report model errors right away
                 let realtime = realtime_arg(args)?;
                 if realtime.is_some() && !model.solver.is_fixed_step() {
-                    return Err("real-time runs need a fixed-step solver (euler or rk4): change the solver in the model's properties".into());
+                    return Err("real-time runs need a fixed-step solver (euler, rk4 or ros2): change the solver in the model's properties".into());
                 }
                 self.next_job += 1;
                 let id = self.next_job;

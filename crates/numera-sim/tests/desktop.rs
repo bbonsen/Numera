@@ -330,3 +330,24 @@ fn a_desktop_project_with_a_serial_port_builds() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("serial port /dev/numera-no-such-port"), "{out:?}");
     std::fs::remove_dir_all(d).unwrap();
 }
+
+/// A physical model on the desktop: the program reproduces the simulation step by step.
+#[test]
+fn a_physical_model_runs_on_the_desktop() {
+    let text = std::fs::read_to_string(format!("{}/../../examples/dc_motor.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for b in v["blocks"].as_array_mut().unwrap() {
+        if b["type"] == "scope" {
+            b["type"] = "outport".into();
+        }
+    }
+    v["solver"] = "rk4".into();
+    v["t_end"] = 0.3.into();
+    let m = on_desktop(&parse_model(&v.to_string()).unwrap(), true);
+    let Some(d) = build(&m, "physical") else { return };
+    let steps = simulate(&m).unwrap().t.len() - 1;
+    run(Command::new(d.join("dc_motor")).args(["--fast", "--quiet", "--log"]).arg(d.join("run.csv")).args(["--steps", &steps.to_string()]));
+    let (names, rows) = read_csv(&d.join("run.csv"));
+    same_as_simulation(&m, &names, &rows, true);
+    std::fs::remove_dir_all(d).unwrap();
+}

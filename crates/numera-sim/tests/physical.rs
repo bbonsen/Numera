@@ -322,13 +322,17 @@ fn linearized_rlc_matches_its_transfer_function() {
 }
 
 #[test]
-fn physical_networks_are_not_generated_to_c_yet() {
+fn physical_networks_are_generated_to_c() {
     let m = parse_model(r#"{"name":"x","dt":0.01,"t_end":1,"solver":"rk4",
       "blocks":[{"id":"V","type":"ConstantVoltage"},{"id":"R","type":"Resistor"},{"id":"G","type":"Ground"}],
       "connections":[],"links":[["V.p","R.p"],["V.n","G.p"],["R.n","G.p"]]}"#)
     .unwrap();
-    let e = generate_c(&m).unwrap_err();
-    assert!(e.contains("not supported yet"), "{e}");
+    let code = generate_c(&m).unwrap();
+    let c = &code.files.iter().find(|f| f.0 == "x.c").unwrap().1;
+    assert!(c.contains("physical network of V, R, G") && c.contains("N0_values("), "{c}");
+    // adaptive solvers still have no C
+    let e = generate_c(&Model { solver: Solver::Rodas4, ..m }).unwrap_err();
+    assert!(e.contains("fixed-step"), "{e}");
 }
 
 /// The Cartesian pendulum (index 3): x² + y² = L², with the rod force as a multiplier.
@@ -902,4 +906,60 @@ fn outputs_that_follow_inputs_at_once() {
     let r = sim(&src.replace("LIN", "[]"));
     let (v, w) = (*r.signals["vs"].last().unwrap(), *r.signals["w"].last().unwrap());
     assert!((v - 10.0 * (100.0 - w)).abs() < 1e-9, "{v} {w}");
+}
+
+/// The C of a network that needs Newton's method (an own exponential diode, driven by an
+/// input) gives the simulator's values, and its consistent start.
+#[test]
+fn a_newton_network_in_c() {
+    let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| std::process::Command::new(c).arg("--version").output().is_ok()) else { return };
+    let comps = custom(
+        r#"model Diode
+             extends OnePort(v(start = 0.6));
+             parameter Real Is(unit = "A") = 1e-12;
+             parameter Real Vt(unit = "V") = 0.025;
+           equation
+             i = Is * (exp(v / Vt) - 1);
+           end Diode;"#,
+    );
+    let none = BTreeMap::new();
+    let r = BTreeMap::from([("R".to_string(), 1000.0)]);
+    let lib = |n: &str| library::component(n).unwrap();
+    let insts = [
+        network::Instance { id: "V", comp: lib("SignalVoltage"), params: &none },
+        network::Instance { id: "R", comp: lib("Resistor"), params: &r },
+        network::Instance { id: "D", comp: &comps["Diode"], params: &none },
+        network::Instance { id: "G", comp: lib("Ground"), params: &none },
+        network::Instance { id: "S", comp: lib("VoltageSensor"), params: &none },
+    ];
+    let links: Vec<(String, String)> = [("V.p", "R.p"), ("R.n", "D.p"), ("D.n", "G.p"), ("V.n", "G.p"), ("S.p", "D.p"), ("S.n", "G.p")]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    let net = network::build(&insts, &links, Default::default()).unwrap();
+    let funcs = net.c_functions("N0");
+    assert!(funcs.contains("Newton"), "{funcs}");
+    let inputs = [5.0, 2.0, 12.0, 0.3, -1.0];
+    let main = format!(
+        "#include <stdio.h>\n#include <math.h>\n#include <string.h>\ntypedef double real_t;\n{}\n{funcs}\nint main(void)\n{{\n    const real_t us[] = {{ {} }};\n    int k;\n    signed char m[1];\n    real_t x[1];\n    memcpy(N0_G, N0_G0, sizeof N0_G);\n    printf(\"%d\\n\", N0_initial(us, m, x));\n    for (k = 0; k < {}; ++k) {{ N0_values(us + k, x, m); printf(\"%.17g\\n\", {}); }}\n    return 0;\n}}\n",
+        numera_sim::codegen::network_helpers_c(),
+        inputs.map(|u| format!("{u:?}")).join(", "),
+        inputs.len(),
+        net.c_output("N0", 0)
+    );
+    let d = std::env::temp_dir().join(format!("numera_newton_c_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("n.c"), &main).unwrap();
+    let st = std::process::Command::new(cc).args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-O2", "-o"]).arg(d.join("n")).arg(d.join("n.c")).arg("-lm").output().unwrap();
+    assert!(st.status.success(), "{}\n{main}", String::from_utf8_lossy(&st.stderr));
+    let out = String::from_utf8(std::process::Command::new(d.join("n")).output().unwrap().stdout).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    let mut lines = out.lines();
+    assert_eq!(lines.next(), Some("1"));
+    for u in inputs {
+        let c: f64 = lines.next().unwrap().parse().unwrap();
+        let mut y = [0.0];
+        net.outputs(&[u], &[], &mut y);
+        assert!((c - y[0]).abs() < 1e-12, "u = {u}: C {c} vs {}", y[0]);
+    }
 }

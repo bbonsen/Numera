@@ -2736,10 +2736,8 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
             }
             Solver::Ros2 if nx > 0 => {
                 c.derivatives(&x, &sim.y, &sim.rs, &mut k1);
-                let (jac, _) = ode::jacobian(&mut sim, t, &x, &k1, false);
                 sim.out.stats.jacobians += 1;
-                sim.out.stats.rhs_evals += nx + 2;
-                x = ode::ros2_step(&mut sim, t, &x, &k1, &jac, dt).ok_or_else(|| format!("ros2: the step at t = {t} is singular (I − γ h J); try a smaller dt"))?;
+                x = ode::ros2_step(&mut sim, t, &x, &k1, dt).ok_or_else(|| format!("ros2: the step at t = {t} is singular (I − γ h J); try a smaller dt"))?;
             }
             Solver::Ros2 => {}
             _ => {

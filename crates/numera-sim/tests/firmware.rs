@@ -1031,3 +1031,57 @@ fn a_conditional_subsystem_runs_on_the_board() {
     let code = generate(&parse_model(&pi).unwrap()).unwrap();
     assert!(file(&code, "src/held.c").contains("count__nm_cond"));
 }
+
+/// motor_drive with a motor of physical components: the plant (linked components) stays out
+/// of the firmware, with its links; the simulation still runs it.
+#[test]
+fn a_physical_plant_is_not_in_the_firmware() {
+    let text = std::fs::read_to_string(format!("{}/../../examples/motor_drive.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let blocks = v["blocks"].as_array_mut().unwrap();
+    blocks.retain(|b| b["id"] != "motor");
+    for b in [
+        r#"{"id":"V1","type":"SignalVoltage"}"#, r#"{"id":"Ra","type":"Resistor","R":1}"#, r#"{"id":"La","type":"Inductor","L":0.01}"#,
+        r#"{"id":"emf","type":"EMF","k":0.1}"#, r#"{"id":"GND","type":"Ground"}"#, r#"{"id":"rotor","type":"Inertia","J":0.001}"#,
+        r#"{"id":"W","type":"AngularSpeedSensor"}"#,
+    ] {
+        blocks.push(serde_json::from_str(b).unwrap());
+    }
+    let conns = v["connections"].as_array_mut().unwrap();
+    conns.retain(|c| c[0] != "voltage" && c[0] != "motor");
+    conns.push(serde_json::json!(["voltage", "V1"]));
+    conns.push(serde_json::json!(["W", "tacho"]));
+    v["links"] = serde_json::json!([["V1.p", "Ra.p"], ["Ra.n", "La.p"], ["La.n", "emf.p"], ["emf.n", "GND.p"], ["V1.n", "GND.p"], ["emf.flange", "rotor.flange_a"], ["W.flange", "rotor.flange_b"]]);
+    let m = parse_model(&v.to_string()).unwrap();
+    let r = simulate(&m).unwrap();
+    assert!(r.signals["view"].iter().any(|x| *x > 10.0), "the motor turns in simulation");
+    let code = generate(&m).unwrap();
+    let c = file(&code, "src/motor_drive.c");
+    assert!(c.contains("control (pid)") && !c.contains("physical network") && !c.contains("rotor"), "{c}");
+}
+
+/// Physical components that compute something the firmware outputs (an RC filter of the
+/// command) are in the firmware.
+#[test]
+fn a_physical_filter_is_in_the_firmware() {
+    let m = parse_model(
+        r#"{"name":"m","dt":0.001,"t_end":1,"solver":"rk4","target":{"board":"nucleo_f446re"},"blocks":[
+        {"id":"c","type":"constant","value":0.5},{"id":"V1","type":"SignalVoltage"},{"id":"R1","type":"Resistor","R":1000},{"id":"C1","type":"Capacitor","C":1e-4},
+        {"id":"G","type":"Ground"},{"id":"vc","type":"probe","signal":"C1.v"},{"id":"pwm","type":"pwm_out","pin":"PA8","frequency":20000}],
+        "connections":[["c","V1"],["vc","pwm"]],
+        "links":[["V1.p","R1.p"],["R1.n","C1.p"],["C1.n","G.p"],["V1.n","G.p"]]}"#,
+    )
+    .unwrap();
+    let code = generate(&m).unwrap();
+    let c = file(&code, "src/m.c");
+    assert!(c.contains("physical network of V1, R1, C1, G") && c.contains("N1_values("), "{c}");
+    // built for the chip (with simulated registers) and run: after 0.1 s (one RC) the duty
+    // cycle is 0.5 (1 − e⁻¹)
+    let body = r#"
+    board_init(); m_init(); board_start();
+    step(100);
+    printf("%g\n", get(0x40010034u) / (get(0x4001002Cu) + 1.0));"#;
+    let Some(out) = on_fake_chip(&m, "physical_filter", body) else { return };
+    let duty: f64 = out.trim().parse().unwrap();
+    assert!((duty - 0.5 * (1.0 - (-1.0f64).exp())).abs() < 0.01, "{out}");
+}

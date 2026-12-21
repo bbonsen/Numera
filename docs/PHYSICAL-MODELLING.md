@@ -1,7 +1,7 @@
 # Phase 9: physical modelling — plan
 
-Status: M1 (the core), M2 (index reduction and initialization), M3 (the editor), M4 (events)
-and M5 (analysis) are built — see "M1 as built" to "M5 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
+Status: M1 (the core), M2 (index reduction and initialization), M3 (the editor), M4 (events),
+M5 (analysis) and M6 (C code) are built — see "M1 as built" to "M6 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
 phase 9.
 
 Decided (2026-12-21): a Modelica-like component language; the first release covers the
@@ -422,6 +422,47 @@ with a constant and a driven source, `initial equation` and `fixed = true`.
   `examples/dc_motor.nsim` now has a probe of the armature current and a loop point at the
   controller output.
 - Not yet: probes inside subsystems; trimming modes; a Jacobian reused across ROS2 steps.
+
+### M6 as built
+
+- **Networks as C** (`network/c.rs`): each network becomes `N<i>_values(u, x, m)` with its steps
+  as straight-line code (tapes as C expressions: sums and products left to right, integer
+  powers by `nm_powi`, which is the algorithm of Rust's `powi`), linear blocks solved by
+  `nm_lu` (the simulator's `lu_solve`, now `ode::lu_solve`, shared), and Newton blocks as the
+  same damped iteration with their residuals and Jacobian as small functions. `N<i>_G` keeps
+  the guesses Newton starts from, updated as in the simulator, starting from the network's
+  guesses when the code was generated. The network's outputs, its tap's outputs and the state
+  derivatives are read from `N<i>_V`; the code calls `N<i>_values` where the simulator
+  evaluates the network (outputs, tap, derivatives, every stage), so even Newton starts alike.
+- **Modes**: the rules become C expressions (`cur`, `pre`, crossing values `g`) in
+  `N<i>_next`; `N<i>_update` is the event iteration, run in the step after the major
+  evaluation (between the group resets and the integrator resets, as `major_resets`), with
+  one more evaluation when a mode changed. The modes live in `M` with the relays'.
+- **Start**: networks with inputs get `N<i>_initial` (the initial-equation steps and the mode
+  iteration); `init()` runs it twice after evaluating the outputs at t = 0, as
+  `init_networks`.
+- **ROS2 in C**: the fixed-step linearly implicit step — forward-difference Jacobian of the
+  whole model, `W = I − γ dt J`, two solves — written identically in `ode::ros2_step` and the
+  generated step, so a stiff network (the ideal diode's default 1e-5 Ω) runs on a board at a
+  usable step and still matches the simulation. ROS2 now uses that Jacobian and LU in the
+  simulator too (no faer).
+- **Roundings**: generated C turns off floating-point contraction under clang
+  (`#pragma STDC FP_CONTRACT OFF`): fused multiply-adds made the C differ in the last bits,
+  which a finite-difference Jacobian magnifies. The firmware and desktop builds use
+  `-std=c99`, where GCC does not fuse.
+- **Firmware**: when a firmware project leaves out the simulated plant, linked components
+  stay or go together (links count both ways), a probe keeps the component it reads, and the
+  links of dropped components are dropped.
+- **Tests** (`tests/sil.rs`, `tests/firmware.rs`, `tests/desktop.rs`, `tests/physical.rs`):
+  the generated C against the simulator at every step to 1e-9, with and without live tuning —
+  the RC filter, the DC motor (RK4 and Euler), the quarter car, a tap output, the hard stop,
+  stick–slip, a diode rectifier, and ROS2 on the motor, the hard stop and a stiff rectifier;
+  a Newton network against the simulator to 1e-12; the motor drive with a physical motor (the
+  plant stays out of the firmware); an RC filter in firmware built for the chip with
+  simulated registers (the PWM duty after one time constant); the DC motor as a desktop
+  program.
+- Not yet: live tuning of component parameters (they are constants in the C), networks in
+  single precision checked against the simulation, a Jacobian kept across ROS2 steps.
 
 ## 6. Risks
 

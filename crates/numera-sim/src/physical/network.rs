@@ -30,6 +30,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
+mod c;
+
 /// One component of a network: its block id, its class and the parameter values given.
 pub struct Instance<'a> {
     pub id: &'a str,
@@ -485,36 +487,7 @@ impl Network {
     }
 }
 
-/// Solve `m x = r` in place (`m` n×n by rows) with partial pivoting; false if singular.
-fn lu_solve(n: usize, m: &mut [f64], r: &mut [f64]) -> bool {
-    for c in 0..n {
-        let p = (c..n).max_by(|&i, &j| m[i * n + c].abs().total_cmp(&m[j * n + c].abs())).unwrap();
-        let piv = m[p * n + c];
-        if piv == 0.0 || !piv.is_finite() {
-            return false;
-        }
-        if p != c {
-            for k in 0..n {
-                m.swap(p * n + k, c * n + k);
-            }
-            r.swap(p, c);
-        }
-        for i in c + 1..n {
-            let f = m[i * n + c] / piv;
-            if f != 0.0 {
-                for k in c..n {
-                    m[i * n + k] -= f * m[c * n + k];
-                }
-                r[i] -= f * r[c];
-            }
-        }
-    }
-    for c in (0..n).rev() {
-        let s: f64 = (c + 1..n).map(|k| m[c * n + k] * r[k]).sum();
-        r[c] = (r[c] - s) / m[c * n + c];
-    }
-    true
-}
+use crate::ode::lu_solve;
 
 /// Whether `e` names something `pred` accepts.
 fn uses_any(e: &Ex, pred: &dyn Fn(&str) -> bool) -> bool {

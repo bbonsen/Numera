@@ -217,8 +217,9 @@ impl LogicOp {
 
 /// Integration method.
 ///
-/// * `euler`, `rk4` — fixed step `dt`; these are the methods the C code generator supports.
-/// * `ros2` — fixed step `dt`, linearly implicit and L-stable, for stiff models in real time.
+/// * `euler`, `rk4`, `ros2` — fixed step `dt`; these are the methods the C code generator
+///   supports. ROS2 is linearly implicit and L-stable, for stiff models (physical networks)
+///   in real time and on a board.
 /// * `dopri45` (alias `ode45`) — adaptive Dormand–Prince 4(5) with error control.
 /// * `rosenbrock` (alias `ode23s`) — adaptive, linearly implicit Rosenbrock 2(3) method
 ///   (Shampine–Reichelt) for stiff systems at loose tolerances.
@@ -249,7 +250,7 @@ impl Solver {
     }
     /// Solvers the generated C code has.
     pub fn has_c(self) -> bool {
-        matches!(self, Solver::Euler | Solver::Rk4)
+        self.is_fixed_step()
     }
 }
 

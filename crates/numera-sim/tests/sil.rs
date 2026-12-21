@@ -399,3 +399,82 @@ fn generated_c_matches_simulation_conditional_examples() {
         check_sil(&parse_model(&text).unwrap(), &format!("example_{name}"));
     }
 }
+
+// ---- physical networks (M6) ----
+
+/// An example with its scopes as outports, on a fixed-step solver.
+fn physical_example(name: &str, solver: &str, dt: f64, t_end: f64) -> Model {
+    let text = std::fs::read_to_string(format!("{}/../../examples/{name}.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for b in v["blocks"].as_array_mut().unwrap() {
+        if b["type"] == "scope" {
+            b["type"] = "outport".into();
+        }
+    }
+    v["solver"] = solver.into();
+    v["dt"] = dt.into();
+    v["t_end"] = t_end.into();
+    parse_model(&v.to_string()).unwrap()
+}
+
+/// Linear networks (assignments and linear blocks), a driven network that starts
+/// consistently with its inputs, a probe and a tap, on both fixed-step solvers.
+#[test]
+fn generated_c_matches_simulation_physical_networks() {
+    check_sil(&physical_example("rc_filter", "rk4", 0.0005, 0.05), "phys_rc");
+    check_sil(&physical_example("dc_motor", "rk4", 0.001, 1.0), "phys_motor");
+    check_sil(&physical_example("dc_motor", "euler", 0.0005, 0.5), "phys_motor_euler");
+    check_sil(&physical_example("quarter_car", "rk4", 0.001, 2.0), "phys_car");
+    // a voltage that follows the source at once: the network's tap
+    let text = std::fs::read_to_string(format!("{}/../../examples/dc_motor.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut j: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for b in j["blocks"].as_array_mut().unwrap() {
+        if b["type"] == "scope" {
+            b["type"] = "outport".into();
+        }
+    }
+    j["blocks"].as_array_mut().unwrap().push(serde_json::json!({"id": "v_source", "type": "probe", "signal": "V1.p.v"}));
+    j["blocks"].as_array_mut().unwrap().push(serde_json::json!({"id": "vs", "type": "outport"}));
+    j["connections"].as_array_mut().unwrap().push(serde_json::json!(["v_source", "vs"]));
+    j["t_end"] = 0.5.into();
+    j["solver"] = "rk4".into();
+    let m = parse_model(&j.to_string()).unwrap();
+    assert!(Compiled::new(&m).unwrap().model.blocks.iter().any(|b| matches!(b.kind, model::BlockKind::PhysicalTap { .. })));
+    check_sil(&m, "phys_tap");
+}
+
+/// Modes and events at the steps: a hard stop, stick–slip friction (Integer modes with
+/// `pre`) and a half-wave rectifier (a diode).
+#[test]
+fn generated_c_matches_simulation_physical_events() {
+    check_sil(&physical_example("hard_stop", "rk4", 0.0005, 1.5), "phys_stop");
+    check_sil(&physical_example("stick_slip", "rk4", 0.001, 3.0), "phys_slip");
+    let m = parse_model(r#"{"name":"rectifier","dt":0.00005,"t_end":0.04,"solver":"rk4",
+      "blocks":[{"id":"src","type":"sine","amplitude":10,"frequency":50},{"id":"V1","type":"SignalVoltage"},
+        {"id":"D1","type":"Diode","Ron":1,"Goff":1e-5},{"id":"R1","type":"Resistor","R":100},{"id":"C1","type":"Capacitor","C":0.0001},
+        {"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},{"id":"v_out","type":"outport"},
+        {"id":"i_d","type":"probe","signal":"D1.i"},{"id":"id","type":"outport"}],
+      "connections":[["src","V1"],["VS","v_out"],["i_d","id"]],
+      "links":[["V1.p","D1.p"],["D1.n","R1.p"],["R1.n","G.p"],["C1.p","D1.n"],["C1.n","G.p"],["V1.n","G.p"],["VS.p","C1.p"],["VS.n","G.p"]]}"#).unwrap();
+    let r = simulate(&m).unwrap();
+    assert!(r.signals["v_out"].iter().cloned().fold(0.0, f64::max) > 8.0);
+    check_sil(&m, "phys_rectifier");
+}
+
+/// ROS2 in C: the motor, and a stiff rectifier (the ideal diode's default 1e-5 Ω, which no
+/// explicit method survives at this step) give what the simulator gives.
+#[test]
+fn generated_c_matches_simulation_ros2() {
+    check_sil(&physical_example("dc_motor", "ros2", 0.001, 0.5), "ros2_motor");
+    check_sil(&physical_example("hard_stop", "ros2", 0.0005, 1.0), "ros2_stop");
+    let m = parse_model(r#"{"name":"rectifier","dt":0.0001,"t_end":0.06,"solver":"ros2",
+      "blocks":[{"id":"src","type":"sine","amplitude":10,"frequency":50},{"id":"V1","type":"SignalVoltage"},
+        {"id":"D1","type":"Diode"},{"id":"R1","type":"Resistor","R":100},{"id":"C1","type":"Capacitor","C":0.0001},
+        {"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},{"id":"v_out","type":"outport"}],
+      "connections":[["src","V1"],["VS","v_out"]],
+      "links":[["V1.p","D1.p"],["D1.n","R1.p"],["R1.n","G.p"],["C1.p","D1.n"],["C1.n","G.p"],["V1.n","G.p"],["VS.p","C1.p"],["VS.n","G.p"]]}"#).unwrap();
+    let r = simulate(&m).unwrap();
+    let v = &r.signals["v_out"];
+    assert!(v.iter().all(|x| x.is_finite()) && v.iter().cloned().fold(0.0, f64::max) > 9.0, "{:?}", &v[..20]);
+    check_sil(&m, "ros2_rectifier");
+}
