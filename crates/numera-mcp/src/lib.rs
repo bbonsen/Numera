@@ -11,6 +11,11 @@ use std::path::PathBuf;
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
+/// Seconds an `eval` may run before it is stopped, unless the call gives its own `timeout`.
+pub const DEFAULT_TIMEOUT: f64 = 60.0;
+/// The longest `timeout` an `eval` may ask for.
+pub const MAX_TIMEOUT: f64 = 3600.0;
+
 pub struct Server {
     interp: Interpreter,
     figure_dir: PathBuf,
@@ -92,8 +97,11 @@ impl Server {
         json!([
             {
                 "name": "eval",
-                "description": "Run Numera code (MATLAB/Octave-like matrix language) in a persistent session. Variables persist between calls. End a statement with `;` to hide its output. Plots (plot, scatter, bar, stairs) are saved as SVG files whose paths are returned. Call help() to list functions. Function files (name.nm) in the user library folder (userpath), on the search path (path, addpath) and in installed packages (pkg list) are callable by name; help name shows a function's help.",
-                "inputSchema": { "type": "object", "properties": { "code": { "type": "string", "description": "Numera source code" } }, "required": ["code"] }
+                "description": "Run Numera code (MATLAB/Octave-like matrix language) in a persistent session. Variables persist between calls. End a statement with `;` to hide its output. Plots (plot, scatter, bar, stairs) are saved as SVG files whose paths are returned. Call help() to list functions. A call stops with an error after `timeout` seconds (default 60, at most 3600); the variables assigned before the stop are kept. Function files (name.nm) in the user library folder (userpath), on the search path (path, addpath) and in installed packages (pkg list) are callable by name; help name shows a function's help.",
+                "inputSchema": { "type": "object", "properties": {
+                    "code": { "type": "string", "description": "Numera source code" },
+                    "timeout": { "type": "number", "description": "Seconds the code may run before it is stopped (default 60, at most 3600)" }
+                }, "required": ["code"] }
             },
             {
                 "name": "get_variable",
@@ -131,11 +139,35 @@ impl Server {
         }
     }
 
+    /// Run `code`, stopping it after `limit` seconds: a watchdog thread sets the
+    /// interpreter's interrupt flag unless the run ends first.
+    fn run_with_limit(&mut self, code: &str, limit: f64) -> (String, Option<numera_core::Error>) {
+        let flag = self.interp.interrupt_flag();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(std::time::Duration::from_secs_f64(limit)) {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let (out, err) = self.interp.run(code);
+        let _ = done.send(());
+        let _ = watchdog.join();
+        let err = err.map(|mut e| {
+            if numera_core::interrupt::is_interrupt(&e) {
+                e.message = format!("Stopped after the time limit of {limit} s");
+                e.hint = Some("the variables assigned before the stop are kept; give eval a larger `timeout` (at most 3600 s), or make the code faster".into());
+            }
+            e
+        });
+        (out, err)
+    }
+
     fn call_tool(&mut self, name: &str, args: &Json) -> Json {
         match name {
             "eval" => {
                 let code = args.get("code").and_then(Json::as_str).unwrap_or("");
-                let (mut out, err) = self.interp.run(code);
+                let limit = args.get("timeout").and_then(Json::as_f64).filter(|t| *t > 0.0).unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
+                let (mut out, err) = self.run_with_limit(code, limit);
                 for fig in self.interp.take_figures() {
                     self.figure_count += 1;
                     let _ = std::fs::create_dir_all(&self.figure_dir);
@@ -270,5 +302,18 @@ mod tests {
         assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("x ="));
         let x: Json = serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert!((x["data"][0][0].as_f64().unwrap() - 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn eval_stops_at_its_time_limit_and_keeps_variables() {
+        let mut server = Server::new();
+        let start = std::time::Instant::now();
+        let r = server.call_tool("eval", &json!({ "code": "a = 3; while true, end", "timeout": 0.2 }));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("time limit"), "{r}");
+        let r = server.call_tool("eval", &json!({ "code": "b = a * 2" }));
+        assert_eq!(r["isError"], false);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains('6'));
     }
 }

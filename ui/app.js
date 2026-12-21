@@ -31,7 +31,21 @@ let busy = 0;
 function setBusy(delta) {
   busy += delta;
   $("#status").classList.toggle("busy", busy > 0);
-  $("#statusText").textContent = busy > 0 ? "Running…" : "Ready";
+  $("#statusText").textContent = busy > 0 ? (stopping ? "Stopping…" : "Running…") : "Ready";
+  $("#btnStop").disabled = busy === 0;
+  if (!busy) stopping = false;
+}
+
+// The Stop button, ⌘. or Esc while code runs, Ctrl+C in the console: the kernel answers
+// `interrupt` at once (not after the running code), and that code ends with "Interrupted".
+// The variables it assigned stay.
+let stopping = false;
+function stopRun() {
+  if (!busy) return false;
+  stopping = true;
+  $("#statusText").textContent = "Stopping…";
+  call("interrupt").catch((e) => toast(`Could not stop: ${e}`, true));
+  return true;
 }
 
 // One request at a time, in order, so cells and console never interleave.
@@ -53,47 +67,11 @@ function run(code, console = false) {
   return p;
 }
 
-// ---------------------------------------------------------------- syntax highlighting
-const KEYWORDS = new Set(["if", "elseif", "else", "end", "for", "while", "function", "break", "continue", "return", "endif", "endfor", "endwhile", "endfunction"]);
+// ---------------------------------------------------------------- the code editor
+// editor.js: highlighting, line numbers, matching brackets, auto-indent, find/replace.
+const Editor = window.NumeraEditor;
+// functions of the reference and the user's own, shown in their own colour
 let FUNCTIONS = new Set();
-
-function highlight(src) {
-  const re = /(%[^\n]*|#[^\n]*)|("(?:[^"\\\n]|\\.)*"?)|((?:\b\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)|([A-Za-z_]\w*)|('[^'\n]*'?)|([\s\S])/g;
-  let out = "";
-  let prev = "";
-  for (const m of src.matchAll(re)) {
-    const [tok, com, dstr, num, id, sstr] = m;
-    if (com) out += `<span class="tok-com">${esc(com)}</span>`;
-    else if (dstr) out += `<span class="tok-str">${esc(dstr)}</span>`;
-    else if (num) out += `<span class="tok-num">${esc(num)}</span>`;
-    else if (id) out += KEYWORDS.has(id) ? `<span class="tok-kw">${id}</span>` : FUNCTIONS.has(id) ? `<span class="tok-fn">${id}</span>` : id;
-    else if (sstr) {
-      // ' after a value is a transpose, otherwise a string
-      if (/[\w)\]'.]$/.test(prev)) { out += "'"; prev = "'"; const rest = sstr.slice(1); out += highlight(rest); prev = rest.slice(-1) || prev; continue; }
-      out += `<span class="tok-str">${esc(sstr)}</span>`;
-    } else out += esc(tok);
-    if (!/\s/.test(tok)) prev = tok;
-  }
-  return out;
-}
-
-const C_KEYWORDS = new Set(("auto break case char const continue default do double else enum extern float for goto if inline int long " +
-  "register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Bool bool true false NULL " +
-  "int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t size_t").split(" "));
-
-function highlightC(src) {
-  const re = /(\/\*[\s\S]*?(?:\*\/|(?![\s\S]))|\/\/[^\n]*)|(^[ \t]*#[^\n]*)|("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|((?:\b0[xX][\da-fA-F]+|\b\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[uUlLfF]*)|([A-Za-z_]\w*)|([\s\S])/gm;
-  let out = "";
-  for (const [tok, com, pre, str, num, id] of src.matchAll(re)) {
-    if (com) out += `<span class="tok-com">${esc(com)}</span>`;
-    else if (pre) out += `<span class="tok-kw">${esc(pre)}</span>`;
-    else if (str) out += `<span class="tok-str">${esc(str)}</span>`;
-    else if (num) out += `<span class="tok-num">${esc(num)}</span>`;
-    else if (id) out += C_KEYWORDS.has(id) ? `<span class="tok-kw">${id}</span>` : id;
-    else out += esc(tok);
-  }
-  return out;
-}
 
 // ---------------------------------------------------------------- notebook model
 // Each open notebook or script is a document with a tab; `nb` is the one in view. All the
@@ -137,14 +115,23 @@ function createCell(kind, source = "") {
   const cell = { id: nextId++, kind, el, output: "", error: null, figures: [], windows: [], count: null };
   const ta = $(".source", el);
   ta.value = source;
-  ta.addEventListener("input", () => { syncEditor(cell); markDirty(); });
+  ta.addEventListener("input", (e) => {
+    // a line that is now just `end`, `else`…: back to the indent of its `if`, `for`…
+    if (e.inputType === "insertText" && cell.kind === "code" && cell.lang !== "c" && Editor.dedent(ta, Editor.tokens(ta.value, "numera", FUNCTIONS))) return;
+    syncEditor(cell);
+    markDirty();
+    Find.refresh();
+  });
   ta.addEventListener("keydown", (e) => onCellKey(e, cell));
+  // the brackets and block keywords at the cursor
+  for (const ev of ["keyup", "mouseup", "focus", "blur", "select"]) ta.addEventListener(ev, () => cursorMoved(cell));
   ta.addEventListener("focus", () => select(cell));
   el.addEventListener("mousedown", () => select(cell));
   // command mode: the cell itself has the focus, not its text (see onCommandKey)
   el.tabIndex = -1;
   el.addEventListener("keydown", (e) => { if (e.target === el) onCommandKey(e, cell); });
-  $(".run", el).addEventListener("click", () => runCell(cell));
+  // while the cell runs, its button stops it
+  $(".run", el).addEventListener("click", () => (cell.el.classList.contains("running") ? stopRun() : runCell(cell)));
   $(".rendered", el).addEventListener("dblclick", () => editMarkdown(cell, true));
   el.querySelectorAll(".cell-tools button").forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); cellAction(cell, b.dataset.act); }));
   setKind(cell, kind);
@@ -165,13 +152,45 @@ function setKind(cell, kind) {
   else renderOutputs(cell);
 }
 
+const cellLang = (cell) => (cell.lang === "c" ? "c" : cell.kind === "code" ? "numera" : "text");
 function syncEditor(cell) {
   const ta = $(".source", cell.el);
   const hl = $(".highlight", cell.el);
   const text = ta.value;
-  // trailing newline keeps the overlay the same height as the textarea
-  hl.innerHTML = (cell.lang === "c" ? highlightC(text) : cell.kind === "code" ? highlight(text) : esc(text)) + "\n";
+  const toks = Editor.tokens(text, cellLang(cell), FUNCTIONS);
+  const focused = document.activeElement === ta && ta.selectionStart === ta.selectionEnd;
+  const marks = [...Find.marks(ta), ...(focused && cell.kind === "code" ? Editor.cursorMarks(text, toks, ta.selectionStart) : [])];
+  cell.cursorKey = focused ? ta.selectionStart : -1;
+  hl.innerHTML = Editor.render(text, toks, marks);
 }
+// Draw the bracket marks again when the cursor has moved.
+function cursorMoved(cell) {
+  const ta = $(".source", cell.el);
+  const key = document.activeElement === ta && ta.selectionStart === ta.selectionEnd ? ta.selectionStart : -1;
+  if (key !== cell.cursorKey) syncEditor(cell);
+}
+document.addEventListener("selectionchange", () => {
+  const ta = document.activeElement;
+  if (!ta?.matches?.("#notebook textarea.source")) return;
+  const cell = nb.cells.find((c) => c.el.contains(ta));
+  if (cell) cursorMoved(cell);
+});
+
+// Find and replace in the cells of the notebook or script in view (Ctrl/⌘ F, Ctrl+H / ⌘⌥F).
+const Find = Editor.findBar($("#findBar"), {
+  sources: () => nb.cells.map((c) => $(".source", c.el)),
+  reveal(ta) {
+    const cell = nb.cells.find((c) => c.el.contains(ta));
+    if (!cell) return;
+    select(cell);
+    if (cell.kind === "markdown" && !cell.el.classList.contains("editing")) editMarkdown(cell, true);
+    cell.el.scrollIntoView({ block: "nearest" });
+  },
+  redraw(ta) {
+    const cell = nb.cells.find((c) => c.el.contains(ta));
+    if (cell) syncEditor(cell);
+  },
+});
 
 // Text cells may show workspace values with {{name}} (typeset, see help "Values in text").
 // A text cell shows the values as of its place in the notebook: it takes them from the
@@ -336,6 +355,7 @@ function renderNotebook() {
   root.appendChild(last);
   // sizes are only known once attached
   nb.cells.forEach(syncEditor);
+  Find.refresh();
 }
 
 function inserter(index) {
@@ -450,6 +470,7 @@ const cellCommands = {
   },
 };
 function onCommandKey(e, cell) {
+  if (e.key === "Escape" && stopRun()) return e.preventDefault();
   if (cell.lang) { if (e.key === "Enter") { e.preventDefault(); editMode(cell); } return; } // C source: one text, no cells
   if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
     e.preventDefault();
@@ -480,6 +501,7 @@ function onCommandKey(e, cell) {
   cellCommands[act](cell);
 }
 
+let lastInterrupted = false; // did the last cell end with the Stop button?
 async function runCell(cell, all = false) {
   if (cell.lang) return true; // C source is not run
   if (cell.kind === "markdown") { editMarkdown(cell, false); return true; }
@@ -488,6 +510,7 @@ async function runCell(cell, all = false) {
   cell.el.classList.add("running");
   try {
     const r = await run(code);
+    lastInterrupted = !!r.error?.interrupted;
     cell.count = ++doc.counter;
     cell.output = r.output;
     cell.error = r.error ? r.error.message : null;
@@ -543,7 +566,7 @@ async function runAll() {
     if (!ok) {
       select(cell);
       cell.el.scrollIntoView({ block: "center", behavior: "smooth" });
-      toast("Stopped: a cell has an error", true);
+      toast(lastInterrupted ? "Stopped" : "Stopped: a cell has an error", !lastInterrupted);
       return;
     }
   }
@@ -551,6 +574,9 @@ async function runAll() {
 
 function onCellKey(e, cell) {
   const ta = e.target;
+  // Esc stops running code first; the next Esc goes to command mode
+  if (e.key === "Escape" && !e.shiftKey && stopRun()) return e.preventDefault();
+  if (!e.defaultPrevented && !(e.key === "Enter" && (e.shiftKey || mod(e) || e.altKey)) && Editor.onKey(e, ta, cellLang(cell), () => Editor.tokens(ta.value, cellLang(cell), FUNCTIONS))) return;
   if (cell.lang && e.key === "Enter" && (mod(e) || e.altKey)) return e.preventDefault(); // nothing to run
   if (cell.lang && e.key === "Escape") return ta.blur(); // one text: no cells to move between
   if (e.key === "Enter" && e.shiftKey && mod(e)) {
@@ -574,12 +600,6 @@ function onCellKey(e, cell) {
   } else if (e.key === "Escape") {
     e.preventDefault();
     commandMode(cell); // the cell stays selected: arrow keys move on, Enter comes back
-  } else if (e.key === "Tab" && !e.shiftKey) {
-    e.preventDefault();
-    const { selectionStart: s, selectionEnd: en } = ta;
-    ta.setRangeText("  ", s, en, "end");
-    syncEditor(cell);
-    markDirty();
   } else if (nb.script && (e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !mod(e)) {
     // a script reads as one text: the arrow keys move on to the next section
     const up = e.key === "ArrowUp";
@@ -1182,6 +1202,14 @@ function autosizeConsole() {
 }
 cin.addEventListener("input", autosizeConsole);
 cin.addEventListener("keydown", (e) => {
+  // Ctrl+C stops the running code, as in a terminal (with text selected it copies, off a Mac)
+  if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c" && (isMac || cin.selectionStart === cin.selectionEnd) && busy) {
+    e.preventDefault();
+    stopRun();
+    logConsole("info", "^C");
+    return;
+  }
+  if (e.key === "Escape" && stopRun()) return e.preventDefault();
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     const code = cin.value;
@@ -1268,6 +1296,7 @@ $("#btnOpen").addEventListener("click", openNotebook);
 $("#btnSave").addEventListener("click", () => saveNotebook(false));
 $("#btnExport").addEventListener("click", exportDocument);
 $("#btnRunAll").addEventListener("click", runAll);
+$("#btnStop").addEventListener("click", stopRun);
 $("#btnRestart").addEventListener("click", restart);
 $("#btnHelp").addEventListener("click", () => window.NumeraHelp?.open());
 // The desktop app's Help menu sends the page to show ("" for the last one).
@@ -1388,6 +1417,25 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     return cycleTab(tabStep);
   }
+  // ⌘. (Ctrl+. elsewhere) stops the running code anywhere in the window
+  if (mod(e) && e.key === "." && !e.altKey) {
+    e.preventDefault();
+    if (!stopRun()) toast("Nothing is running");
+    return;
+  }
+  // find and replace in the notebook or script: Ctrl/⌘ F, Ctrl+H (⌘⌥F on a Mac)
+  const findKey = mod(e) && !e.shiftKey && (e.code === "KeyF" || e.key.toLowerCase() === "f" || e.key === "ƒ");
+  const replaceKey = (findKey && e.altKey) || (!isMac && e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "h");
+  if ((findKey || replaceKey) && document.body.dataset.view !== "model" && !e.target.closest?.(".me, .chat, .help")) {
+    e.preventDefault();
+    showPane("showEditor");
+    return Find.open(replaceKey);
+  }
+  if (e.key === "F3" || (mod(e) && e.key.toLowerCase() === "g" && Find.visible)) {
+    // next (Shift: previous) result
+    e.preventDefault();
+    return Find.visible ? $(`#findBar [data-find="${e.shiftKey ? "prev" : "next"}"]`).click() : Find.open(false);
+  }
   if (!mod(e)) return;
   const k = e.key.toLowerCase();
   const S = window.NumeraSettings;
@@ -1450,6 +1498,10 @@ function paletteCommands() {
       ["Cell: bring back the deleted cell", "Z", "undelete"],
     ].map(([label, keys, act]) => [label, keys, () => { showNotebook(); const c = currentCell(); if (c) (act ? cellCommands[act] : commandMode)(c); }]),
     ["Restart: clear all variables", "", restart],
+    ["Stop the running code", `${M}.`, () => stopRun() || toast("Nothing is running")],
+    ["Find in the notebook or script", `${M}F`, () => { showNotebook(); Find.open(false); }],
+    ["Find and replace", isMac ? "⌘⌥F" : "Ctrl+H", () => { showNotebook(); Find.open(true); }],
+    ["Comment or uncomment lines", `${M}/`, () => { const ta = currentCell() && $(".source", currentCell().el); if (ta && currentCell().kind === "code") Editor.commentToggle(ta, cellLang(currentCell())); }],
     ["Close tab", "", () => closeDoc(nb)],
     ["View: notebook", "", () => ModelView.choose("notebook")],
     ["View: notebook and diagram side by side", "", () => ModelView.choose("both")],

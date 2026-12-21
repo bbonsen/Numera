@@ -2090,6 +2090,10 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
     let mut h_dense = f64::INFINITY;
 
     loop {
+        // the Stop button or Ctrl+C, when the simulation runs from code (`sim`)
+        if numera_core::interrupt::requested() {
+            return Err("Interrupted".into());
+        }
         // ---- major time point: sample hits and mode updates at t ----
         let mut any_hit = false;
         for (r, ts) in rates.iter().enumerate() {

@@ -16,6 +16,7 @@
   <script src="model-editor.js" defer></script>
   <script src="model-view.js" defer></script>
   <script src="chat.js" defer></script>
+  <script src="editor.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -48,6 +49,7 @@
     <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 6.5V5h14v1.5M12 5v14M9 19h6"/></symbol>
     <symbol id="i-code" viewBox="0 0 24 24"><path d="M8.5 7.5 4 12l4.5 4.5M15.5 7.5 20 12l-4.5 4.5M13.5 5l-3 14"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="1.5"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1l2.6 2.6"/><path d="M20.5 3.5v5h-5"/></symbol>
   </svg>
@@ -68,6 +70,7 @@
       <button id="btnNewModel" class="tool-btn" title="New block diagram" aria-label="New block diagram"><svg class="icon" aria-hidden="true"><use href="#i-model"/></svg><span class="lbl">Diagram</span></button>
       <span class="sep"></span>
       <button id="btnRunAll" class="tool-btn primary" title="Run all cells" aria-label="Run all cells"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="lbl">Run all</span></button>
+      <button id="btnStop" class="tool-btn" disabled title="Stop the running code (⌘. or Ctrl+., Esc in the editor, Ctrl+C in the console)" aria-label="Stop the running code"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span class="lbl">Stop</span></button>
       <button id="btnRestart" class="tool-btn" title="Restart: clear all variables" aria-label="Restart: clear all variables"><svg class="icon" aria-hidden="true"><use href="#i-restart"/></svg><span class="lbl">Restart</span></button>
       <span class="sep"></span>
       <button id="btnHelp" class="tool-btn" title="Help and function reference (F1)" aria-label="Help and function reference"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg><span class="lbl">Help</span></button>
@@ -133,6 +136,26 @@
 
   <div class="doc-tabs" id="docTabs" role="tablist" aria-label="Open notebooks and scripts"></div>
   <main class="notebook" id="notebook" aria-label="Notebook"></main>
+  <div class="findbar" id="findBar" role="search" aria-label="Find and replace" hidden>
+    <button data-find="toggle" class="find-toggle" title="Show or hide Replace (Ctrl+H, ⌘⌥F)" aria-label="Show or hide Replace">›</button>
+    <div class="find-rows">
+      <div class="find-row">
+        <input class="find-text" type="text" spellcheck="false" placeholder="Find" aria-label="Find">
+        <button data-find="case" aria-pressed="false" title="Match case" aria-label="Match case">Aa</button>
+        <button data-find="word" aria-pressed="false" title="Whole words" aria-label="Whole words"><u>ab</u></button>
+        <button data-find="regex" aria-pressed="false" title="Regular expression" aria-label="Regular expression">.*</button>
+        <span class="find-count" aria-live="polite"></span>
+        <button data-find="prev" title="Previous (Shift+Enter)" aria-label="Previous result">↑</button>
+        <button data-find="next" title="Next (Enter)" aria-label="Next result">↓</button>
+        <button data-find="close" title="Close (Esc)" aria-label="Close">✕</button>
+      </div>
+      <div class="find-row replace-row">
+        <input class="find-replace" type="text" spellcheck="false" placeholder="Replace" aria-label="Replace with">
+        <button data-find="replace" title="Replace (Enter)">Replace</button>
+        <button data-find="all" title="Replace all (Ctrl/⌘ Enter)">All</button>
+      </div>
+    </div>
+  </div>
 
   <div class="no-panes">
     <p>The editor and the console are both hidden.</p>

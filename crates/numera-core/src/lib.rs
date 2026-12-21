@@ -21,6 +21,7 @@ pub mod time;
 pub mod tz;
 pub mod error;
 pub mod interp;
+pub mod interrupt;
 pub mod lexer;
 pub mod locations;
 pub mod linalg;

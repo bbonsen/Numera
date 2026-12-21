@@ -671,6 +671,13 @@ impl Kernel {
         })
     }
 
+    /// The flag that stops the code this kernel runs. The front ends keep a copy and set it
+    /// for an `interrupt` request without waiting for the kernel's thread, which is busy
+    /// running that code; the run then ends with the error "Interrupted".
+    pub fn interrupt_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.interp.interrupt_flag()
+    }
+
     pub fn variables(&self) -> Json {
         Json::Array(
             self.interp
@@ -687,6 +694,11 @@ impl Kernel {
     /// Run one command. `cmd` names the operation; `args` is a JSON object.
     pub fn handle(&mut self, cmd: &str, args: &Json) -> Result<Json, String> {
         match cmd {
+            // normally answered by the front end on its own thread (see `interrupt_handle`)
+            "interrupt" => {
+                self.interp.interrupt_flag().store(true, Ordering::Relaxed);
+                Ok(json!({}))
+            }
             "eval" => {
                 let code = str_arg(args, "code")?;
                 self.interp.interactive = args.get("console").and_then(Json::as_bool).unwrap_or(false);
@@ -710,7 +722,7 @@ impl Kernel {
                 }
                 Ok(json!({
                     "output": output,
-                    "error": err.map(|e| json!({ "message": e.to_string(), "line": e.line })),
+                    "error": err.map(|e| json!({ "message": e.to_string(), "line": e.line, "interrupted": numera_core::interrupt::is_interrupt(&e) })),
                     "figures": figures,
                     "figure_ids": ids,
                     "figure_info": info,
@@ -1285,6 +1297,26 @@ mod tests {
         let r = k.handle("export_document", &json!({ "path": p.to_str().unwrap(), "cells": cells })).unwrap();
         assert_eq!(r["format"], "odt");
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn interrupt_stops_an_eval_and_keeps_the_workspace() {
+        let mut k = Kernel::new();
+        k.handle("eval", &json!({ "code": "a = 1;" })).unwrap();
+        let flag = k.interrupt_handle();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let r = k.handle("eval", &json!({ "code": "b = 2; while true, end" })).unwrap();
+        stopper.join().unwrap();
+        assert_eq!(r["error"]["interrupted"], true, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("Interrupted"));
+        let names: Vec<&str> = r["variables"].as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["a", "b"]);
+        // the kernel goes on
+        let r = k.handle("eval", &json!({ "code": "c = a + b" })).unwrap();
+        assert_eq!(r["output"], "c = 3\n");
     }
 
     #[test]
