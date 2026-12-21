@@ -555,13 +555,13 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                     for &j in &c.members[&i] {
                         let od = c.dstate_offset[j];
                         let nd = c.dstate_offset.get(j + 1).copied().unwrap_or(c.n_dstates) - od;
-                        for q in od..od + nd {
-                            let _ = write!(on_enable, " XD[{q}] = {};", c_num(xd0[q]));
+                        for (q, v) in xd0.iter().enumerate().skip(od).take(nd) {
+                            let _ = write!(on_enable, " XD[{q}] = {};", c_num(*v));
                         }
                         if model.blocks[j].kind.sample_time(model.dt).is_some() || matches!(model.blocks[j].kind, BlockKind::Merge { .. }) {
                             for &sg in &c.outs[j] {
-                                for q in c.sig_off[sg]..c.sig_off[sg] + c.sig_w[sg] {
-                                    let _ = write!(on_enable, " H[{q}] = {};", c_num(rs0.held[q]));
+                                for (q, v) in rs0.held.iter().enumerate().skip(c.sig_off[sg]).take(c.sig_w[sg]) {
+                                    let _ = write!(on_enable, " H[{q}] = {};", c_num(*v));
                                 }
                             }
                         }
@@ -573,8 +573,8 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                             }
                         }
                         for &sg in &c.outs[j] {
-                            for q in c.sig_off[sg]..c.sig_off[sg] + c.sig_w[sg] {
-                                let _ = write!(on_enable, " GH[{q}] = {};", c_num(rs0.ghold[q]));
+                            for (q, v) in rs0.ghold.iter().enumerate().skip(c.sig_off[sg]).take(c.sig_w[sg]) {
+                                let _ = write!(on_enable, " GH[{q}] = {};", c_num(*v));
                             }
                         }
                         for (r, (bi, _, _)) in resets.iter().enumerate() {
@@ -1079,8 +1079,8 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let x0 = c.initial_state();
             let mut body = String::new();
             for &j in &c.members[&g] {
-                for q in c.state_offset[j]..c.state_offset[j] + c.block_states(j) {
-                    let _ = write!(body, " X[{q}] = {};", c_num(x0[q]));
+                for (q, v) in x0.iter().enumerate().skip(c.state_offset[j]).take(c.block_states(j)) {
+                    let _ = write!(body, " X[{q}] = {};", c_num(*v));
                 }
             }
             let _ = writeln!(s, "        if (GR{g}) {{{body} GR{g} = 0; reset = 1; }}  /* {} enabled again */", model.blocks[g].id);

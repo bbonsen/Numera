@@ -1,0 +1,41 @@
+{
+  "name": "if_action",
+  "dt": 0.01,
+  "t_end": 4,
+  "solver": "rk4",
+  "blocks": [
+    {"id": "u", "pos": [40, 160], "type": "sine", "frequency": 0.5, "amplitude": 2},
+    {"id": "decide", "pos": [200, 40], "type": "if", "inputs": 1, "conditions": ["u1 > 0.5", "u1 < -0.5"]},
+    {"id": "push", "pos": [380, 40], "type": "subsystem", "control": "action", "blocks": [
+        {"id": "u", "pos": [40, 60], "type": "inport"},
+        {"id": "g", "pos": [160, 60], "type": "gain", "k": 2},
+        {"id": "y", "pos": [300, 60], "type": "outport"}
+      ], "connections": [["u", "g"], ["g", "y"]] },
+    {"id": "pull", "pos": [380, 180], "type": "subsystem", "control": "action", "blocks": [
+        {"id": "u", "pos": [40, 60], "type": "inport"},
+        {"id": "g", "pos": [160, 60], "type": "gain", "k": -1},
+        {"id": "y", "pos": [300, 60], "type": "outport"}
+      ], "connections": [["u", "g"], ["g", "y"]] },
+    {"id": "idle", "pos": [380, 320], "type": "subsystem", "control": "action", "blocks": [
+        {"id": "z", "pos": [40, 60], "type": "constant", "value": 0},
+        {"id": "y", "pos": [200, 60], "type": "outport"}
+      ], "connections": [["z", "y"]] },
+    {"id": "m", "pos": [580, 180], "type": "merge", "inputs": 3},
+    {"id": "mx", "pos": [700, 180], "type": "mux", "inputs": 2},
+    {"id": "view", "pos": [820, 180], "type": "scope"}
+  ],
+  "connections": [
+    ["u", "decide"],
+    ["u", "push:1"],
+    ["u", "pull:1"],
+    ["decide:1", "push:2"],
+    ["decide:2", "pull:2"],
+    ["decide:3", "idle"],
+    ["push", "m:1"],
+    ["pull", "m:2"],
+    ["idle", "m:3"],
+    ["u", "mx:1"],
+    ["m", "mx:2"],
+    ["mx", "view"]
+  ]
+}

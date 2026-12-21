@@ -200,3 +200,14 @@ fn linearization_follows_the_active_actions() {
         assert!((d.get(0, 0) - slope).abs() < 1e-9, "u={u}: {}", d.get(0, 0));
     }
 }
+
+#[test]
+fn a_logged_bus_is_a_struct() {
+    let m = parse_model(&with_solver(&BUS.replace(r#"{"id":"scope","type":"scope"}"#, r#"{"id":"scope","type":"to_workspace","name":"log"}"#), "rk4")).unwrap();
+    let r = simulate(&m).unwrap();
+    let mut it = numera_core::Interpreter::new();
+    save_logged(&m, &r, Some(&mut it)).unwrap();
+    let v = it.eval("[size(log.time, 1), log.motion.pos(end), size(log.temps, 2), log.temps(1, 2)]").unwrap();
+    let s = v.to_string();
+    assert!(s.split_whitespace().collect::<Vec<_>>().ends_with(&["101", "2", "2", "21"]), "{s}");
+}

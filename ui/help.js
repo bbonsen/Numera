@@ -632,6 +632,22 @@ initial state, a steady state or a simulated time, and puts the system into the 
 L = linearize("motor_speed.nsim", op);  % between the model's linearization points
 margin(L)
 H = frestimate("motor_speed.nsim", logspace(-1, 2, 20));  % by simulation, at the same points</pre>
+<p><b>Conditional subsystems.</b> The <b>Conditional &amp; buses</b> palette has subsystems that run only some of the time;
+their control ports sit on the top edge. An <b>enabled</b> subsystem runs while its <code>en</code> input is &gt; 0; a
+<b>triggered</b> one runs once at each rising ↑, falling ↓ or either ↕ edge of its trigger (a sample and hold); <b>enabled &amp;
+triggered</b> needs both; a <b>function-call</b> subsystem runs once each time a chart sends the output event wired to it. In its
+properties choose what happens when it stops: states <b>held</b> or <b>reset</b> when it runs again, outputs held at their last
+value or reset to the <b>initial outputs</b>.</p>
+<p>An <b>If</b> block has one output per condition (<code>u1 &gt; 0.5</code>, <code>u1 &lt; -0.5 &amp;&amp; u2 == 1</code>, one per
+line; the first true one wins) and an else output; a <b>Switch case</b> block picks an output by the whole-number value of its input
+(cases such as <code>1</code> or <code>2 3</code>, then default). Wire each output to the <code>act</code> port of an action
+subsystem, and their outputs into a <b>Merge</b>, which passes on the one that ran. See <code>examples/if_action.nsim</code>,
+<code>switch_case.nsim</code>, <code>enabled_subsystem.nsim</code>, <code>triggered_subsystem.nsim</code> and
+<code>function_call.nsim</code>.</p>
+<p><b>Buses.</b> A <b>Bus creator</b> bundles signals into one thick wire with named elements (by default the source blocks'
+names; a bus into a bus creator nests). A <b>Bus selector</b> picks elements out by name, <code>motion.speed</code> for a nested one.
+Buses pass through subsystems and outports; a scope shows each element by name, and a logged bus becomes a struct.
+See <code>examples/buses.nsim</code>.</p>
 <p><b>Block libraries.</b> Make your own blocks: select some blocks (or a subsystem) and press <b>Save as library block…</b>.
 Give the block a name, a title, an icon text and its <b>parameters</b> (<code>Kp = 1  % gain</code>, one per line); the inner blocks'
 parameters use those names. Each library is a section of the palette, below the built-in blocks: drag its blocks in like any other and

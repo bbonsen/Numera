@@ -105,6 +105,17 @@ pub fn bus_find(bus: &Bus, path: &str) -> Result<(usize, usize, Option<Arc<Bus>>
     Err(format!("the bus has no element `{head}` (it has {})", names.join(", ")))
 }
 
+/// The paths of all elements of a bus, nested ones included: `a`, `b`, `b.c`.
+pub fn bus_paths(bus: &Bus, prefix: &str, out: &mut Vec<String>) {
+    for e in bus {
+        let name = if prefix.is_empty() { e.name.clone() } else { format!("{prefix}.{}", e.name) };
+        out.push(name.clone());
+        if let Some(sub) = &e.bus {
+            bus_paths(sub, &name, out);
+        }
+    }
+}
+
 /// Names of the scalar elements of a bus, `prefix.a`, `prefix.b.c`, `prefix.v[2]`, in order.
 pub fn bus_leaves(bus: &Bus, prefix: &str, out: &mut Vec<String>) {
     for e in bus {

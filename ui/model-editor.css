@@ -86,6 +86,7 @@ body.model-window { display: block; }
 .me-block .glyph.long { font: 11px var(--mono); }
 .me-block .sign { font: 600 11px var(--mono); fill: var(--muted); }
 .me-block .plabel { font: 9.5px var(--mono); fill: var(--muted); }
+.me-block .plabel.ctl { fill: var(--accent); font-weight: 600; }
 .me-block { cursor: move; }
 .me-size { fill: var(--panel); stroke: var(--accent); stroke-width: 1.4; cursor: nwse-resize; }
 .me-size.ne, .me-size.sw { cursor: nesw-resize; }
@@ -96,6 +97,12 @@ body.model-window { display: block; }
 .me-wire.selected { stroke: var(--accent); stroke-opacity: 1; stroke-width: 2.4; }
 .me-wire.temp { stroke: var(--accent); stroke-dasharray: 5 4; stroke-opacity: 1; }
 .me-wire-hit { fill: none; stroke: transparent; stroke-width: 12; cursor: pointer; }
+/* a bus: one thick wire for several named signals */
+.me-wire.bus { stroke-width: 4; stroke-opacity: .5; stroke-linejoin: round; }
+.me-wire.bus.selected { stroke-opacity: .9; stroke-width: 4.5; }
+.me-icon .bus { stroke-width: 3.2; }
+/* the control ports of a conditional subsystem (enable, trigger, action) on its top edge */
+.me-port.ctl { fill: var(--accent); fill-opacity: .25; stroke: var(--accent); }
 .me-arrow { fill: var(--text); fill-opacity: .6; }
 
 /* properties */

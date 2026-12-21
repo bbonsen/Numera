@@ -544,6 +544,12 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
                 Ok(t) => (t, None),
                 Err(e) => (None, Some(e)),
             };
+            let mut bus_elements: Vec<String> = Vec::new();
+            for b in c.bus.iter().flatten() {
+                numera_sim::engine::bus_paths(b, "", &mut bus_elements);
+            }
+            bus_elements.sort();
+            bus_elements.dedup();
             Ok(json!({
                 "target": target,
                 "target_error": target_error,
@@ -551,6 +557,13 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
                 "states": c.n_states,
                 "discrete_states": c.n_dstates,
                 "zero_crossings": c.zcs.len(),
+                // wires that carry a bus, by source: "id" or "id:port" (inside subsystems "sub__id")
+                "buses": (0..c.model.blocks.len())
+                    .flat_map(|i| c.outs[i].iter().enumerate().filter(|(_, &s)| c.bus[s].is_some()).map(move |(p, _)| (i, p)))
+                    .map(|(i, p)| if c.outs[i].len() > 1 { format!("{}:{}", c.model.blocks[i].id, p + 1) } else { c.model.blocks[i].id.clone() })
+                    .collect::<Vec<_>>(),
+                // every element of every bus (nested ones as "a.b"), for bus selectors
+                "bus_elements": bus_elements,
             }))
         }
         "simulate_model" => {

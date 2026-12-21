@@ -1,0 +1,32 @@
+{
+  "name": "enabled_subsystem",
+  "dt": 0.01,
+  "t_end": 6,
+  "solver": "rk4",
+  "blocks": [
+    {"id": "rate", "pos": [40, 60], "type": "constant", "value": 1},
+    {"id": "enable", "pos": [40, 180], "type": "pulse", "period": 2, "duty": 0.5},
+    {"id": "held", "pos": [260, 40], "type": "subsystem", "control": "enabled", "blocks": [
+        {"id": "u", "pos": [40, 60], "type": "inport"},
+        {"id": "i", "pos": [180, 60], "type": "integrator"},
+        {"id": "y", "pos": [340, 60], "type": "outport"}
+      ], "connections": [["u", "i"], ["i", "y"]] },
+    {"id": "reset", "pos": [260, 200], "type": "subsystem", "control": "enabled", "reset_states": true, "reset_outputs": true, "initial_outputs": [0], "blocks": [
+        {"id": "u", "pos": [40, 60], "type": "inport"},
+        {"id": "i", "pos": [180, 60], "type": "integrator"},
+        {"id": "y", "pos": [340, 60], "type": "outport"}
+      ], "connections": [["u", "i"], ["i", "y"]] },
+    {"id": "mx", "pos": [460, 120], "type": "mux", "inputs": 3},
+    {"id": "view", "pos": [580, 120], "type": "scope"}
+  ],
+  "connections": [
+    ["rate", "held:1"],
+    ["enable", "held:2"],
+    ["rate", "reset:1"],
+    ["enable", "reset:2"],
+    ["held", "mx:1"],
+    ["reset", "mx:2"],
+    ["enable", "mx:3"],
+    ["mx", "view"]
+  ]
+}

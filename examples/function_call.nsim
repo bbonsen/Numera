@@ -1,0 +1,23 @@
+{
+  "name": "function_call",
+  "dt": 0.01,
+  "t_end": 3,
+  "solver": "rk4",
+  "blocks": [
+    {"id": "scheduler", "pos": [40, 60], "type": "chart", "outputs": ["phase"], "ts": 0.1, "events": [{"name": "tick", "scope": "output"}], "states": [{"name": "A", "pos": [40, 60], "entry": "phase = 1;"}, {"name": "B", "pos": [260, 60], "entry": "phase = 2;"}], "transitions": [{"from": "A", "to": "B", "after": 0.4, "action": "send(tick);"}, {"from": "B", "to": "A", "after": 0.2}]},
+    {"id": "task", "pos": [300, 60], "type": "subsystem", "control": "triggered", "trigger": "function_call", "blocks": [
+        {"id": "one", "pos": [40, 40], "type": "constant", "value": 1},
+        {"id": "s", "pos": [180, 60], "type": "sum", "signs": "++"},
+        {"id": "d", "pos": [180, 160], "type": "unit_delay"},
+        {"id": "n", "pos": [320, 60], "type": "outport"}
+      ], "connections": [["one", "s:1"], ["d", "s:2"], ["s", "d"], ["s", "n"]] },
+    {"id": "mx", "pos": [480, 60], "type": "mux", "inputs": 2},
+    {"id": "view", "pos": [600, 60], "type": "scope"}
+  ],
+  "connections": [
+    ["scheduler:2", "task"],
+    ["scheduler:1", "mx:1"],
+    ["task", "mx:2"],
+    ["mx", "view"]
+  ]
+}
