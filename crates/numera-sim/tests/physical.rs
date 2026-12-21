@@ -1,0 +1,281 @@
+//! Physical networks (electrical, translational, rotational) against their exact solutions,
+//! and the messages for networks that cannot be solved.
+
+use numera_sim::physical::{lang, library, network};
+use numera_sim::*;
+use std::collections::{BTreeMap, HashMap};
+
+fn sim(json: &str) -> SimResult {
+    simulate(&parse_model(json).unwrap()).unwrap()
+}
+
+fn sim_err(json: &str) -> String {
+    match parse_model(json) {
+        Ok(m) => simulate(&m).unwrap_err(),
+        Err(e) => e,
+    }
+}
+
+/// The largest difference between a recorded signal and `f(t)`.
+fn max_err(r: &SimResult, name: &str, f: impl Fn(f64) -> f64) -> f64 {
+    r.t.iter().zip(&r.signals[name]).map(|(&t, &y)| (y - f(t)).abs()).fold(0.0, f64::max)
+}
+
+/// RC: a 10 V source charges 1 µF through 1 kΩ (τ = 1 ms).
+#[test]
+fn rc_circuit_charges_exponentially() {
+    for solver in ["dopri45", "rodas4", "rk4"] {
+        let r = sim(&r#"{"name":"rc","dt":1e-5,"t_end":5e-3,"solver":"SOLVER",
+          "blocks":[{"id":"V1","type":"ConstantVoltage","V":10},{"id":"R1","type":"Resistor","R":"1e3"},
+            {"id":"C1","type":"Capacitor","C":1e-6},{"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},
+            {"id":"vc","type":"scope"}],
+          "connections":[["VS","vc"]],
+          "links":[["V1.p","R1.p"],["R1.n","C1.p"],["C1.n","G.p"],["V1.n","G.p"],["VS.p","C1.p"],["VS.n","G.p"]]}"#
+            .replace("SOLVER", solver));
+        let e = max_err(&r, "vc", |t| 10.0 * (1.0 - (-t / 1e-3).exp()));
+        assert!(e < 1e-4, "{solver}: error {e}");
+    }
+}
+
+/// Series RLC (R = L = C = 1) driven by a unit step: ωn = 1, ζ = 0.5.
+#[test]
+fn series_rlc_step_response() {
+    let r = sim(r#"{"name":"rlc","dt":0.01,"t_end":12,"solver":"dopri45","rtol":1e-9,"atol":1e-12,
+      "blocks":[{"id":"u","type":"step","time":0},{"id":"V1","type":"SignalVoltage"},{"id":"R1","type":"Resistor","R":1},
+        {"id":"L1","type":"Inductor","L":1},{"id":"C1","type":"Capacitor","C":1},{"id":"G","type":"Ground"},
+        {"id":"VS","type":"VoltageSensor"},{"id":"AM","type":"CurrentSensor"},{"id":"vc","type":"scope"},{"id":"i","type":"scope"}],
+      "connections":[["u","V1"],["VS","vc"],["AM","i"]],
+      "links":[["V1.p","AM.p"],["AM.n","R1.p"],["R1.n","L1.p"],["L1.n","C1.p"],["C1.n","G.p"],["V1.n","G.p"],["VS.p","C1.p"],["VS.n","C1.n"]]}"#);
+    let (z, wd) = (0.5_f64, 0.75_f64.sqrt());
+    let vc = |t: f64| 1.0 - (-z * t).exp() * ((wd * t).cos() + z / wd * (wd * t).sin());
+    let i = |t: f64| (-z * t).exp() * (wd * t).sin() / wd;
+    let (ev, ei) = (max_err(&r, "vc", vc), max_err(&r, "i", i));
+    assert!(ev < 1e-6 && ei < 1e-6, "errors {ev} {ei}");
+}
+
+/// A mass on a spring and a damper to a fixed point, released from s = 1:
+/// s'' + 0.4 s' + 4 s = 0.
+#[test]
+fn mass_spring_damper_oscillates() {
+    let r = sim(r#"{"name":"msd","dt":0.01,"t_end":10,"solver":"dopri45","rtol":1e-9,"atol":1e-12,
+      "blocks":[{"id":"F","type":"Fixed"},{"id":"S","type":"Spring","c":4},{"id":"D","type":"Damper","d":0.4},
+        {"id":"M","type":"Mass","m":1,"s0":1},{"id":"P","type":"PositionSensor"},{"id":"V","type":"SpeedSensor"},
+        {"id":"s","type":"scope"},{"id":"v","type":"scope"}],
+      "connections":[["P","s"],["V","v"]],
+      "links":[["F.flange","S.flange_a"],["S.flange_b","M.flange_a"],["F.flange","D.flange_a"],["D.flange_b","M.flange_a"],
+        ["M.flange_b","P.flange"],["M.flange_b","V.flange"]]}"#);
+    let (a, wd) = (0.2_f64, (4.0_f64 - 0.04).sqrt());
+    let s = |t: f64| (-a * t).exp() * ((wd * t).cos() + a / wd * (wd * t).sin());
+    let v = |t: f64| -(-a * t).exp() * (4.0 / wd) * (wd * t).sin();
+    let (es, ev) = (max_err(&r, "s", s), max_err(&r, "v", v));
+    assert!(es < 1e-6 && ev < 1e-6, "errors {es} {ev}");
+}
+
+/// A constant torque spins up an inertia against a damper: w = τ/d (1 - e^(-d t / J)).
+#[test]
+fn inertia_with_damper_spins_up() {
+    let r = sim(r#"{"name":"rot","dt":0.01,"t_end":10,"solver":"rodas4",
+      "blocks":[{"id":"tau","type":"constant","value":1},{"id":"T","type":"Torque"},{"id":"J","type":"Inertia","J":2},
+        {"id":"D","type":"RotationalDamper","d":0.5},{"id":"F","type":"RotationalFixed"},{"id":"W","type":"AngularSpeedSensor"},
+        {"id":"TS","type":"TorqueSensor"},{"id":"w","type":"scope"},{"id":"td","type":"scope"}],
+      "connections":[["tau","T"],["W","w"],["TS","td"]],
+      "links":[["T.flange","J.flange_a"],["J.flange_b","TS.flange_a"],["TS.flange_b","D.flange_a"],["D.flange_b","F.flange"],["W.flange","J.flange_a"]]}"#);
+    let w = |t: f64| 2.0 * (1.0 - (-0.25 * t).exp());
+    let e = max_err(&r, "w", w);
+    assert!(e < 1e-5, "error {e}");
+    // the torque passed on to the damper is d·w
+    let e = max_err(&r, "td", |t| 0.5 * w(t));
+    assert!(e < 1e-5, "error {e}");
+}
+
+/// A DC motor (EMF) in a speed loop: the sensor output does not depend on the voltage input
+/// at the same instant, so the loop is not algebraic, and the speed settles at
+/// Kp·ref / (Kp + R·d/k + k).
+#[test]
+fn dc_motor_in_a_speed_loop() {
+    let r = sim(r#"{"name":"motor","dt":0.001,"t_end":10,"solver":"rodas4",
+      "blocks":[{"id":"ref","type":"constant","value":100},{"id":"e","type":"sum","signs":"+-"},{"id":"Kp","type":"gain","k":10},
+        {"id":"V","type":"SignalVoltage"},{"id":"R","type":"Resistor","R":1},{"id":"L","type":"Inductor","L":0.01},
+        {"id":"M","type":"EMF","k":0.1},{"id":"G","type":"Ground"},{"id":"J","type":"Inertia","J":0.01},
+        {"id":"D","type":"RotationalDamper","d":0.001},{"id":"F","type":"RotationalFixed"},{"id":"W","type":"AngularSpeedSensor"},
+        {"id":"w","type":"scope"}],
+      "connections":[["ref","e:1"],["W","e:2"],["e","Kp"],["Kp","V"],["W","w"]],
+      "links":[["V.p","R.p"],["R.n","L.p"],["L.n","M.p"],["M.n","G.p"],["V.n","G.p"],
+        ["M.flange","J.flange_a"],["J.flange_b","D.flange_a"],["D.flange_b","F.flange"],["W.flange","J.flange_b"]]}"#);
+    let want = 1000.0 / (10.0 + 1.0 * 0.001 / 0.1 + 0.1);
+    let last = *r.signals["w"].last().unwrap();
+    assert!((last - want).abs() < 1e-6 * want, "{last} vs {want}");
+}
+
+/// Resistors only: the node voltages are a linear system solved at every step.
+#[test]
+fn resistor_bridge_is_a_linear_system() {
+    // a Wheatstone bridge: 10 V over (1k + 2k) and (3k + 1k), 5k between the midpoints
+    let r = sim(r#"{"name":"bridge","dt":0.1,"t_end":0.2,"solver":"rk4",
+      "blocks":[{"id":"V","type":"ConstantVoltage","V":10},{"id":"G","type":"Ground"},
+        {"id":"R1","type":"Resistor","R":1000},{"id":"R2","type":"Resistor","R":2000},{"id":"R3","type":"Resistor","R":3000},
+        {"id":"R4","type":"Resistor","R":1000},{"id":"R5","type":"Resistor","R":5000},{"id":"A","type":"CurrentSensor"},
+        {"id":"i5","type":"scope"}],
+      "connections":[["A","i5"]],
+      "links":[["V.p","R1.p"],["V.p","R3.p"],["R1.n","R2.p"],["R3.n","R4.p"],["R2.n","G.p"],["R4.n","G.p"],["V.n","G.p"],
+        ["R1.n","A.p"],["A.n","R5.p"],["R5.n","R3.n"]]}"#);
+    // nodal analysis: (a, b) the midpoints
+    // (a-10)/1k + a/2k + (a-b)/5k = 0 ; (b-10)/3k + b/1k + (b-a)/5k = 0
+    let m = [[1.0 / 1000.0 + 1.0 / 2000.0 + 1.0 / 5000.0, -1.0 / 5000.0], [-1.0 / 5000.0, 1.0 / 3000.0 + 1.0 / 1000.0 + 1.0 / 5000.0]];
+    let rhs = [10.0 / 1000.0, 10.0 / 3000.0];
+    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let a = (rhs[0] * m[1][1] - m[0][1] * rhs[1]) / det;
+    let b = (m[0][0] * rhs[1] - m[1][0] * rhs[0]) / det;
+    let want = (a - b) / 5000.0;
+    for y in &r.signals["i5"] {
+        assert!((y - want).abs() < 1e-12, "{y} vs {want}");
+    }
+}
+
+#[test]
+fn a_circuit_without_ground_is_an_error() {
+    let e = sim_err(r#"{"name":"x","dt":0.1,"t_end":1,
+      "blocks":[{"id":"V","type":"ConstantVoltage"},{"id":"R","type":"Resistor"}],
+      "connections":[],"links":[["V.p","R.p"],["V.n","R.n"]]}"#);
+    assert!(e.contains("no Ground"), "{e}");
+}
+
+/// Capacitors in parallel are merged by alias elimination (one state) and behave as one
+/// capacitor of C1 + C2, but they must start at the same voltage.
+#[test]
+fn capacitors_in_parallel_act_as_one() {
+    let model = |v2: f64| {
+        format!(
+            r#"{{"name":"x","dt":1e-4,"t_end":3e-3,"solver":"dopri45",
+          "blocks":[{{"id":"C1","type":"Capacitor","C":1e-6,"v0":1}},{{"id":"C2","type":"Capacitor","C":2e-6,"v0":{v2}}},{{"id":"R","type":"Resistor","R":1000}},
+            {{"id":"G","type":"Ground"}},{{"id":"S","type":"VoltageSensor"}},{{"id":"v","type":"scope"}}],
+          "connections":[["S","v"]],"links":[["C1.p","C2.p"],["C1.p","R.p"],["C1.n","G.p"],["C2.n","G.p"],["R.n","G.p"],["S.p","C1.p"],["S.n","G.p"]]}}"#
+        )
+    };
+    let r = sim(&model(1.0));
+    let e = max_err(&r, "v", |t| (-t / 3e-3).exp());
+    assert!(e < 1e-5, "error {e}");
+    let e = sim_err(&model(2.0));
+    assert!(e.contains("start at different values"), "{e}");
+}
+
+/// Three capacitors in a loop: their voltages add up to zero, an equation of states only.
+#[test]
+fn a_loop_of_capacitors_needs_index_reduction() {
+    let e = sim_err(r#"{"name":"x","dt":0.1,"t_end":1,
+      "blocks":[{"id":"C1","type":"Capacitor"},{"id":"C2","type":"Capacitor"},{"id":"C3","type":"Capacitor"},
+        {"id":"R1","type":"Resistor"},{"id":"R2","type":"Resistor"},{"id":"G","type":"Ground"}],
+      "connections":[],"links":[["C1.n","C2.p"],["C2.n","C3.p"],["C3.n","C1.p"],["C3.p","G.p"],["C1.p","R1.p"],["R1.n","G.p"],["C2.p","R2.p"],["R2.n","G.p"]]}"#);
+    assert!(e.contains("index reduction"), "{e}");
+}
+
+#[test]
+fn two_voltage_sources_in_parallel_contradict() {
+    let e = sim_err(r#"{"name":"x","dt":0.1,"t_end":1,
+      "blocks":[{"id":"V1","type":"ConstantVoltage","V":1},{"id":"V2","type":"ConstantVoltage","V":2},{"id":"G","type":"Ground"}],
+      "connections":[],"links":[["V1.p","V2.p"],["V1.n","G.p"],["V2.n","G.p"]]}"#);
+    assert!(e.contains("contradicts"), "{e}");
+}
+
+#[test]
+fn bad_links_and_parameters_are_named() {
+    let base = |links: &str, extra: &str| {
+        format!(
+            r#"{{"name":"x","dt":0.1,"t_end":1,"blocks":[{{"id":"R","type":"Resistor"{extra}}},{{"id":"G","type":"Ground"}},{{"id":"M","type":"Mass"}},{{"id":"k","type":"gain","k":1}}],
+            "connections":[],"links":[{links}]}}"#
+        )
+    };
+    assert!(sim_err(&base(r#"["R.q","G.p"]"#, "")).contains("R has no port `q`"));
+    assert!(sim_err(&base(r#"["R.p","M.flange_a"]"#, "")).contains("cannot be connected"));
+    assert!(sim_err(&base(r#"["R.p","k.x"]"#, "")).contains("not a physical component"));
+    assert!(sim_err(&base(r#"["R.p","G.p"],["R.n","G.p"]"#, r#","Q":3"#)).contains("has no parameter `Q`"));
+}
+
+/// Components written in the component language, compiled directly.
+fn custom(src: &str) -> HashMap<String, library::Component> {
+    let mut lib: HashMap<String, lang::Class> = library::classes().clone();
+    for c in lang::parse(src).unwrap() {
+        lib.insert(c.name.clone(), c);
+    }
+    lang::parse(src).unwrap().iter().filter(|c| c.kind == lang::ClassKind::Model).map(|c| (c.name.clone(), library::resolve(c, &lib).unwrap())).collect()
+}
+
+#[test]
+fn an_unconstrained_variable_is_under_determined() {
+    let comps = custom("model Loose Pin p; Real x(unit = \"V\"); equation p.i = 0; end Loose;");
+    let p = BTreeMap::new();
+    let insts = [network::Instance { id: "L", comp: &comps["Loose"], params: &p }, network::Instance { id: "G", comp: library::component("Ground").unwrap(), params: &p }];
+    let e = network::build(&insts, &[("L.p".into(), "G.p".into())]).unwrap_err();
+    assert!(e.contains("under-determined") && e.contains("L.x"), "{e}");
+}
+
+/// A diode (exponential law) in series with a resistor: one nonlinear equation, solved by
+/// Newton's method.
+#[test]
+fn nonlinear_diode_is_solved_by_newton() {
+    let comps = custom(
+        r#"model Diode
+             extends OnePort(v(start = 0.6));
+             parameter Real Is(unit = "A") = 1e-12;
+             parameter Real Vt(unit = "V") = 0.025;
+           equation
+             i = Is * (exp(v / Vt) - 1);
+           end Diode;"#,
+    );
+    let none = BTreeMap::new();
+    let r = BTreeMap::from([("R".to_string(), 1000.0)]);
+    let v = BTreeMap::from([("V".to_string(), 5.0)]);
+    let lib = |n: &str| library::component(n).unwrap();
+    let insts = [
+        network::Instance { id: "V", comp: lib("ConstantVoltage"), params: &v },
+        network::Instance { id: "R", comp: lib("Resistor"), params: &r },
+        network::Instance { id: "D", comp: &comps["Diode"], params: &none },
+        network::Instance { id: "G", comp: lib("Ground"), params: &none },
+        network::Instance { id: "S", comp: lib("VoltageSensor"), params: &none },
+    ];
+    let links: Vec<(String, String)> = [("V.p", "R.p"), ("R.n", "D.p"), ("D.n", "G.p"), ("V.n", "G.p"), ("S.p", "D.p"), ("S.n", "G.p")]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    let net = network::build(&insts, &links).unwrap();
+    assert_eq!(net.n_states(), 0);
+    let mut y = [0.0];
+    net.outputs(&[], &[], &mut y);
+    let vd = y[0];
+    // the current through R equals the diode current
+    let res = (5.0 - vd) / 1000.0 - 1e-12 * ((vd / 0.025).exp() - 1.0);
+    assert!(vd > 0.4 && vd < 0.7 && res.abs() < 1e-12, "vd = {vd}, residual {res}");
+}
+
+/// Linearizing a series RLC from the source voltage to the capacitor voltage gives
+/// 1 / (L C s² + R C s + 1).
+#[test]
+fn linearized_rlc_matches_its_transfer_function() {
+    use numera_sim::linearize::{initial_op, linearize, LinOptions};
+    let m = parse_model(r#"{"name":"rlc","dt":0.01,"t_end":1,"solver":"rk4",
+      "blocks":[{"id":"u","type":"inport","value":0},{"id":"V1","type":"SignalVoltage"},{"id":"R1","type":"Resistor","R":2},
+        {"id":"L1","type":"Inductor","L":0.5},{"id":"C1","type":"Capacitor","C":0.25},{"id":"G","type":"Ground"},
+        {"id":"VS","type":"VoltageSensor"},{"id":"y","type":"outport"}],
+      "connections":[["u","V1"],["VS","y"]],
+      "links":[["V1.p","R1.p"],["R1.n","L1.p"],["L1.n","C1.p"],["C1.n","G.p"],["V1.n","G.p"],["VS.p","C1.p"],["VS.n","C1.n"]],
+      "linearization":[{"signal":"u","type":"input"},{"signal":"y","type":"output"}]}"#)
+    .unwrap();
+    let c = Compiled::new(&m).unwrap();
+    let r = linearize(&c, &c.model.linearization, &initial_op(&c), &LinOptions::default()).unwrap();
+    assert_eq!(r.states.len(), 2);
+    let (num, den) = r.sys.to_kind(numera_core::control::Kind::Tf).unwrap().tf_data().unwrap();
+    // L C = 0.125, R C = 0.5
+    let (a1, a0) = (den[1] / den[0], den[2] / den[0]);
+    let k = num.last().unwrap() / den[0];
+    assert!((a1 - 4.0).abs() < 1e-6 && (a0 - 8.0).abs() < 1e-6 && (k - 8.0).abs() < 1e-6, "{num:?} / {den:?}");
+}
+
+#[test]
+fn physical_networks_are_not_generated_to_c_yet() {
+    let m = parse_model(r#"{"name":"x","dt":0.01,"t_end":1,"solver":"rk4",
+      "blocks":[{"id":"V","type":"ConstantVoltage"},{"id":"R","type":"Resistor"},{"id":"G","type":"Ground"}],
+      "connections":[],"links":[["V.p","R.p"],["V.n","G.p"],["R.n","G.p"]]}"#)
+    .unwrap();
+    let e = generate_c(&m).unwrap_err();
+    assert!(e.contains("not supported yet"), "{e}");
+}

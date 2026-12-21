@@ -281,6 +281,10 @@ pub struct Model {
     /// route and label, `{"points": [[x, y], …], "label": "…"}`) and is ignored here.
     #[serde(deserialize_with = "wires")]
     pub connections: Vec<(String, String)>,
+    /// Physical links between component ports, `["R1.n", "C1.p"]` (undirected); a third
+    /// element is editor data, as on connections.
+    #[serde(default, deserialize_with = "wires", skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<(String, String)>,
 }
 
 /// Reads connections written as `[source, target]` or `[source, target, {editor data}]`.
@@ -1268,6 +1272,18 @@ pub enum BlockKind {
     },
     /// External output. In firmware it is `model_Y.<id>`.
     Outport,
+
+    // physical modelling (see [`crate::physical`])
+    /// A physical component; written in a file with the component as its type
+    /// (`"type": "Resistor", "R": 100`), which the model loader rewrites to this form.
+    Physical {
+        component: String,
+        #[serde(default)]
+        params: BTreeMap<String, f64>,
+    },
+    /// A set of linked physical components, compiled (made before simulation, never in a file).
+    #[serde(skip)]
+    PhysicalNetwork(std::sync::Arc<crate::physical::Network>),
 }
 
 impl BlockKind {
@@ -1317,6 +1333,8 @@ impl BlockKind {
             BlockKind::Zoh { .. } => "zoh",
             BlockKind::DiscreteTf { .. } => "discrete_tf",
             BlockKind::Subsystem { .. } => "subsystem",
+            BlockKind::Physical { .. } => "physical",
+            BlockKind::PhysicalNetwork(_) => "physical_network",
             BlockKind::Condition { .. } => "condition",
             BlockKind::If { .. } => "if",
             BlockKind::SwitchCase { .. } => "switch_case",
@@ -1368,6 +1386,8 @@ impl BlockKind {
             BlockKind::I2cRead { sim_input, signals, .. } | BlockKind::SpiRead { sim_input, signals, .. } => if *sim_input { signals.len() } else { 0 },
             BlockKind::I2cWrite { signals, .. } | BlockKind::SpiWrite { signals, .. } => signals.len(),
             BlockKind::Script { inputs, .. } => inputs.len(),
+            BlockKind::Physical { component, .. } => crate::physical::io_counts(component).0,
+            BlockKind::PhysicalNetwork(n) => n.n_inputs(),
             BlockKind::Chart { inputs, events, .. } => inputs.len() + events.iter().filter(|e| e.scope == EventScope::Input).count(),
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
             BlockKind::Logic { op: LogicOp::Not, .. } => 1,
@@ -1402,6 +1422,8 @@ impl BlockKind {
                 outputs.len() + events.iter().filter(|e| e.scope == EventScope::Output).count() + *state_output as usize
             }
             BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).count(),
+            BlockKind::Physical { component, .. } => crate::physical::io_counts(component).1,
+            BlockKind::PhysicalNetwork(n) => n.n_outputs(),
             BlockKind::If { conditions, has_else, .. } => conditions.len() + *has_else as usize,
             BlockKind::SwitchCase { cases, default } => cases.len() + *default as usize,
             BlockKind::BusSelector { select } => select.len(),

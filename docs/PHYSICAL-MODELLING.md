@@ -1,6 +1,7 @@
 # Phase 9: physical modelling — plan
 
-Status: plan, nothing built yet. Roadmap row: ARCHITECTURE.md §11, phase 9.
+Status: M1 (the core) is built — see "M1 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
+phase 9.
 
 Decided (2026-12-21): a Modelica-like component language; the first release covers the
 electrical, translational and rotational domains; every component is a block type of its own,
@@ -216,6 +217,49 @@ same system built from ordinary blocks.
 
 M1–M3 is the first release with physical modelling that people can use (0.4.0); M4–M6 make it
 practical for power electronics and controllers on a board.
+
+### M1 as built
+
+Code: `crates/numera-sim/src/physical/`. Tests: `crates/numera-sim/tests/physical.rs`.
+
+- `lang.rs` parses the component language: `model`, `partial model`, `connector`, `extends`
+  with modifiers (`extends OnePort(v(start = v0))`), `parameter`/`flow`/`input`/`output`
+  `Real` declarations with `unit` and `start`, connector instances, `equation` sections with
+  `+ - * / ^`, `der()` and the elementary functions, and `annotation(name = value, …)`.
+  `if`/`when` and `initial equation` are rejected with a message that they come later.
+- `units.rs` checks that both sides of every equation have the same SI dimension (prefixes
+  such as `kOhm` or `uF` scale parameter values).
+- `library.mo` holds the built-in components, written in that language: Ground, Resistor,
+  Capacitor, Inductor, Constant/Signal voltage and current sources, voltage and current
+  sensors, EMF; Fixed, Mass, Spring, Damper, SpringDamper, Force and position, speed and force
+  sensors; RotationalFixed, Inertia, TorsionSpring, RotationalDamper, Torque and angle, speed
+  and torque sensors. Each has an `icon` annotation for the editor (M3).
+- A block whose type is a component (`{"id": "C1", "type": "Capacitor", "C": 1e-6}`) is
+  rewritten by the model loader to `{"type": "physical", "component": …, "params": …}`; the
+  model's `links` join ports (`["R1.n", "C1.p"]`). Signal inputs of sources and outputs of
+  sensors are wired with ordinary connections.
+- `mod.rs` (`physical::lower`, run in `Compiled::new` after flattening) groups linked
+  components and replaces each group by one `PhysicalNetwork` block.
+- `network.rs` builds the equations (component equations, equal potentials and zero flow sums
+  per connection, zero flow on an unconnected port), checks that every circuit has a Ground,
+  eliminates aliases (`a = ±b + c`, `a = c`; start values are passed on and joined states must
+  start equal), takes the differentiated variables as states, matches equations to unknowns,
+  sorts them into blocks (Tarjan) and solves each block: one equation linear in its unknown is
+  solved symbolically (numera-sym), a linear block is solved as a linear system at each
+  evaluation, a nonlinear block by damped Newton with a symbolic Jacobian (no tearing yet:
+  the whole block is the iteration variable).
+- `tape.rs` compiles the solved expressions to a small stack machine, so a network is
+  evaluated without the symbolic engine and can be shared between threads.
+- The engine counts the network's states, gives it real per-input feedthrough (a speed sensor
+  in a control loop is not an algebraic loop), and `linearize` takes central differences of
+  the network. C code generation reports that networks are not supported yet (M6).
+
+Alias elimination already handles the simplest higher-index cases (capacitors in parallel,
+masses joined rigidly, a mass on a fixed point). Others — a loop of capacitors, a capacitor
+across a signal-driven voltage source — give a message that index reduction is needed (M2).
+Not in M1: physical components inside subsystems, `time` in component equations, components
+defined by the user (the language and `library::resolve` support them; loading them from files
+comes with M3).
 
 ## 6. Risks
 

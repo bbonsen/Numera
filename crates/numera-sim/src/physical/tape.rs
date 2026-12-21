@@ -1,0 +1,177 @@
+//! Symbolic expressions compiled to a small stack machine, so a network is evaluated without
+//! the (single-threaded) symbolic engine.
+
+use numera_sym::{Const, Expr, Func, Node};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Op {
+    Num(f64),
+    Load(usize),
+    Add(u32),
+    Mul(u32),
+    Pow,
+    PowI(i32),
+    Exp,
+    Fun(Func),
+}
+
+/// One expression, ready to evaluate on the network's values.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Tape {
+    ops: Vec<Op>,
+}
+
+impl Tape {
+    /// Compile `e`; `leaf` gives each symbol's slot, or its value when it is a parameter.
+    pub fn new(e: &Expr, leaf: &dyn Fn(&str) -> Result<Leaf, String>) -> Result<Tape, String> {
+        let mut ops = Vec::new();
+        emit(e, leaf, &mut ops)?;
+        Ok(Tape { ops })
+    }
+
+    /// The slots this tape reads.
+    pub fn slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.ops.iter().filter_map(|o| if let Op::Load(s) = o { Some(*s) } else { None })
+    }
+
+    pub fn eval(&self, v: &[f64], stack: &mut Vec<f64>) -> f64 {
+        stack.clear();
+        for op in &self.ops {
+            match *op {
+                Op::Num(x) => stack.push(x),
+                Op::Load(s) => stack.push(v[s]),
+                Op::Add(n) => {
+                    let at = stack.len() - n as usize;
+                    let s: f64 = stack[at..].iter().sum();
+                    stack.truncate(at);
+                    stack.push(s);
+                }
+                Op::Mul(n) => {
+                    let at = stack.len() - n as usize;
+                    let p: f64 = stack[at..].iter().product();
+                    stack.truncate(at);
+                    stack.push(p);
+                }
+                Op::Pow => {
+                    let e = stack.pop().unwrap();
+                    let b = stack.pop().unwrap();
+                    stack.push(b.powf(e));
+                }
+                Op::PowI(k) => {
+                    let b = stack.pop().unwrap();
+                    stack.push(b.powi(k));
+                }
+                Op::Exp => {
+                    let a = stack.pop().unwrap();
+                    stack.push(a.exp());
+                }
+                Op::Fun(f) => {
+                    let a = stack.pop().unwrap();
+                    stack.push(match f {
+                        Func::Sin => a.sin(),
+                        Func::Cos => a.cos(),
+                        Func::Tan => a.tan(),
+                        Func::Asin => a.asin(),
+                        Func::Acos => a.acos(),
+                        Func::Atan => a.atan(),
+                        Func::Sinh => a.sinh(),
+                        Func::Cosh => a.cosh(),
+                        Func::Tanh => a.tanh(),
+                        Func::Log => a.ln(),
+                        Func::Abs => a.abs(),
+                        Func::Sign => {
+                            if a > 0.0 {
+                                1.0
+                            } else if a < 0.0 {
+                                -1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => f64::NAN,
+                    });
+                }
+            }
+        }
+        stack.pop().unwrap_or(0.0)
+    }
+}
+
+/// What a symbol is on a tape.
+pub enum Leaf {
+    Slot(usize),
+    Value(f64),
+}
+
+fn emit(e: &Expr, leaf: &dyn Fn(&str) -> Result<Leaf, String>, ops: &mut Vec<Op>) -> Result<(), String> {
+    match e.node() {
+        Node::Num(n) => ops.push(Op::Num(n.to_f64())),
+        Node::Const(Const::Pi) => ops.push(Op::Num(std::f64::consts::PI)),
+        Node::Const(Const::E) => ops.push(Op::Num(std::f64::consts::E)),
+        Node::Sym(s) => ops.push(match leaf(s)? {
+            Leaf::Slot(k) => Op::Load(k),
+            Leaf::Value(x) => Op::Num(x),
+        }),
+        Node::Add(v) => {
+            for t in v {
+                emit(t, leaf, ops)?;
+            }
+            ops.push(Op::Add(v.len() as u32));
+        }
+        Node::Mul(v) => {
+            for t in v {
+                emit(t, leaf, ops)?;
+            }
+            ops.push(Op::Mul(v.len() as u32));
+        }
+        Node::Pow(b, x) => {
+            if matches!(b.node(), Node::Const(Const::E)) {
+                emit(x, leaf, ops)?;
+                ops.push(Op::Exp);
+            } else if let Some(k) = x.as_num().map(|n| n.to_f64()).filter(|k| k.fract() == 0.0 && k.abs() < 1e6) {
+                emit(b, leaf, ops)?;
+                ops.push(Op::PowI(k as i32));
+            } else {
+                emit(b, leaf, ops)?;
+                emit(x, leaf, ops)?;
+                ops.push(Op::Pow);
+            }
+        }
+        Node::Fun(f, a) => {
+            if !matches!(f, Func::Sin | Func::Cos | Func::Tan | Func::Asin | Func::Acos | Func::Atan | Func::Sinh | Func::Cosh | Func::Tanh | Func::Log | Func::Abs | Func::Sign) {
+                return Err(format!("`{e}` cannot be evaluated in a physical network"));
+            }
+            emit(a, leaf, ops)?;
+            ops.push(Op::Fun(*f));
+        }
+        _ => return Err(format!("`{e}` cannot be evaluated in a physical network")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluates_like_the_formula() {
+        let (x, y) = (Expr::sym("x"), Expr::sym("y"));
+        // 3*x^2 + sin(y)/x - exp(y) + sqrt(x) + k   with k = 0.5
+        let e = Expr::add(vec![
+            Expr::mul(vec![Expr::int(3), x.powi(2)]),
+            Expr::mul(vec![Expr::fun(Func::Sin, y.clone()), x.recip()]),
+            y.exp().neg(),
+            x.sqrt(),
+            Expr::sym("k"),
+        ]);
+        let t = Tape::new(&e, &|s| Ok(match s {
+            "x" => Leaf::Slot(0),
+            "y" => Leaf::Slot(1),
+            _ => Leaf::Value(0.5),
+        }))
+        .unwrap();
+        let (xv, yv): (f64, f64) = (1.7, 0.3);
+        let want = 3.0 * xv * xv + yv.sin() / xv - yv.exp() + xv.sqrt() + 0.5;
+        assert!((t.eval(&[xv, yv], &mut vec![]) - want).abs() < 1e-12);
+    }
+}

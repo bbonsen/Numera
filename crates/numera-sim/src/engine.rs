@@ -453,7 +453,7 @@ impl Compiled {
         if !(model.dt > 0.0 && model.dt.is_finite()) || !(model.t_end >= 0.0 && model.t_end.is_finite()) {
             return Err("dt must be > 0 and t_end >= 0".into());
         }
-        let mut model = crate::firmware::lower_for_simulation(&flatten(model)?)?;
+        let mut model = crate::firmware::lower_for_simulation(&crate::physical::lower(&flatten(model)?)?)?;
         load_data_files(&mut model.blocks)?;
         lower_signal_builders(&mut model.blocks)?;
         check_new_blocks(&model)?;
@@ -717,6 +717,7 @@ impl Compiled {
                 BlockKind::Integrator { .. } => w,
                 BlockKind::Pid { .. } => 2 * w,
                 BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => ss[&i].n(),
+                BlockKind::PhysicalNetwork(n) => n.n_states(),
                 _ => 0,
             };
             n_dstates += match &b.kind {
@@ -763,6 +764,7 @@ impl Compiled {
             BlockKind::Integrator { .. } | BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::TransportDelay { .. } => false,
             BlockKind::VariableDelay { .. } => p == 1,
             BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::DiscreteTf { .. } => ss[&i].has_feedthrough(),
+            BlockKind::PhysicalNetwork(n) => n.feedthrough(p),
             _ => true,
         };
         let mut indeg = vec![0usize; nb];
@@ -997,6 +999,7 @@ impl Compiled {
                         x[o + k] = *v;
                     }
                 }
+                BlockKind::PhysicalNetwork(n) => x[o..o + n.n_states()].copy_from_slice(&n.x0),
                 _ => {}
             }
         }
@@ -1320,6 +1323,16 @@ impl Compiled {
             | BlockKind::Outport => return,
             BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
             BlockKind::SignalBuilder { .. } => unreachable!("signal builders become from_workspace blocks"),
+            BlockKind::Physical { .. } => unreachable!("physical components become networks"),
+            BlockKind::PhysicalNetwork(n) => {
+                let u: Vec<f64> = (0..nin).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                let mut out = vec![0.0; n.n_outputs()];
+                n.outputs(&u, &x[o..o + n.n_states()], &mut out);
+                for (k, v) in out.into_iter().enumerate() {
+                    y[self.out_idx(i, k)] = v;
+                }
+                return;
+            }
             BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } => {
                 let ax = &self.axes[&i][0];
                 let mi = self.mode_offset[i];
@@ -1791,6 +1804,11 @@ impl Compiled {
                         dx[o + k] = e;
                         dx[o + w + k] = n * (e - x[o + w + k]);
                     }
+                }
+                BlockKind::PhysicalNetwork(n) => {
+                    let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                    let ns = n.n_states();
+                    n.derivatives(&u, &x[o..o + ns], &mut dx[o..o + ns]);
                 }
                 BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
                     let s = &self.ss[&i];
@@ -2360,6 +2378,14 @@ fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], i
             Some(vec![1; b.kind.n_outputs()])
         }
         BlockKind::TransferFn { .. } => scalar_in("a transfer function")?,
+        BlockKind::PhysicalNetwork(n) => {
+            if let Some(k) = &known {
+                if let Some(p) = k.iter().position(|&w| w != 1) {
+                    return Err(format!("{id}: the signal inputs of physical components are scalar, but input {} has width {}", p + 1, k[p]));
+                }
+            }
+            Some(vec![1; n.n_outputs()])
+        }
         BlockKind::DiscreteTf { .. } => scalar_in("a discrete transfer function")?,
         BlockKind::StateSpace { .. } => {
             let s = ss.unwrap();

@@ -323,6 +323,10 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         .to_lowercase());
     }
     let c = Compiled::new(model)?;
+    if let Some(b) = c.model.blocks.iter().find(|b| matches!(b.kind, BlockKind::PhysicalNetwork(_))) {
+        let BlockKind::PhysicalNetwork(n) = &b.kind else { unreachable!() };
+        return Err(format!("C code for physical components ({}) is not supported yet: it comes in a later version", n.members.join(", ")));
+    }
     // the rate limiter's helper mirrors the simulator's
     debug_assert_eq!(rate_limit(f64::NAN, 1.0, -1.0, 1.0), 1.0);
     let div = c.step_divisors()?;

@@ -1,0 +1,189 @@
+//! Physical modelling: components with equations, joined by undirected links.
+//!
+//! A component (a resistor, a spring, …) is a block whose type is the component's name:
+//! `{"id": "C1", "type": "Capacitor", "C": 10e-6}`. Its physical ports are joined by the
+//! model's `links`, `[["R1.n", "C1.p"], …]`; signal ports (the input of a driven source, the
+//! output of a sensor) are wired with ordinary connections. Before simulation every set of
+//! linked components becomes one [`BlockKind::PhysicalNetwork`] block: its inputs are the
+//! components' signal inputs, its outputs their signal outputs, and its states the variables
+//! that the equations differentiate. See docs/PHYSICAL-MODELLING.md.
+
+pub mod lang;
+pub mod library;
+pub mod network;
+mod tape;
+pub mod units;
+
+pub use network::Network;
+
+use crate::model::{Block, BlockKind, Model, PATH_SEP};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+/// Keys of a block that are not a component's parameters.
+const BLOCK_KEYS: &[&str] = &["id", "type", "pos", "size", "shape", "second_in", "rotation", "notes", "label", "flip"];
+
+/// Whether `ty` is a component type.
+pub fn is_component(ty: &str) -> bool {
+    library::component(ty).is_some()
+}
+
+/// The numbers of signal inputs and outputs of a component.
+pub fn io_counts(component: &str) -> (usize, usize) {
+    library::component(component).map_or((0, 0), |c| (c.inputs().len(), c.outputs().len()))
+}
+
+/// Rewrite a component block as written (`"type": "Capacitor", "C": 1e-5`) into the
+/// simulator's form (`"type": "physical", "component": "Capacitor", "params": {"C": 1e-5}`).
+/// Its parameters must already be numbers.
+pub fn rewrite_block(b: &mut serde_json::Value) -> Result<(), String> {
+    let Some(obj) = b.as_object_mut() else { return Ok(()) };
+    let id = obj.get("id").and_then(|x| x.as_str()).unwrap_or("?").to_string();
+    let ty = obj.get("type").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    let mut params = serde_json::Map::new();
+    let keys: Vec<String> = obj.keys().filter(|k| !BLOCK_KEYS.contains(&k.as_str())).cloned().collect();
+    for k in keys {
+        let v = obj.remove(&k).unwrap();
+        let x = match &v {
+            serde_json::Value::Number(n) => n.as_f64(),
+            serde_json::Value::Array(a) if a.len() == 1 => a[0].as_f64(),
+            _ => None,
+        };
+        let x = x.ok_or_else(|| format!("{id}: the parameter `{k}` of a {ty} must be a number"))?;
+        params.insert(k, serde_json::json!(x));
+    }
+    obj.insert("type".into(), "physical".into());
+    obj.insert("component".into(), ty.into());
+    obj.insert("params".into(), serde_json::Value::Object(params));
+    Ok(())
+}
+
+/// `"id:port"` (1-based, default 1) as the id and the 0-based port.
+fn split_port(s: &str) -> (&str, usize) {
+    match s.rsplit_once(':') {
+        Some((id, p)) => match p.parse::<usize>() {
+            Ok(k) if k >= 1 => (id, k - 1),
+            _ => (s, 0),
+        },
+        None => (s, 0),
+    }
+}
+
+/// Replace every set of linked components by one network block (see the module docs).
+pub fn lower(model: &Model) -> Result<Model, String> {
+    let phys: Vec<usize> = (0..model.blocks.len()).filter(|&i| matches!(model.blocks[i].kind, BlockKind::Physical { .. })).collect();
+    if phys.is_empty() {
+        if let Some((a, _)) = model.links.first() {
+            return Err(format!("the link from {a} joins blocks that are not physical components"));
+        }
+        return Ok(model.clone());
+    }
+    let index: HashMap<&str, usize> = phys.iter().enumerate().map(|(k, &i)| (model.blocks[i].id.as_str(), k)).collect();
+    for &i in &phys {
+        if model.blocks[i].id.contains(PATH_SEP) {
+            let shown = model.blocks[i].id.replace(PATH_SEP, "/");
+            return Err(format!("{shown}: physical components inside subsystems come in a later version"));
+        }
+    }
+    // group the components by links
+    let mut parent: Vec<usize> = (0..phys.len()).collect();
+    fn find(p: &mut [usize], mut a: usize) -> usize {
+        while p[a] != a {
+            p[a] = p[p[a]];
+            a = p[a];
+        }
+        a
+    }
+    for (a, b) in &model.links {
+        let block = |r: &str| -> Result<usize, String> {
+            let id = r.split_once('.').map_or(r, |(id, _)| id);
+            index.get(id).copied().ok_or_else(|| {
+                if model.blocks.iter().any(|b| b.id == id) {
+                    format!("the link {a} — {b}: {id} is not a physical component (wire signals with connections)")
+                } else {
+                    format!("the link {a} — {b}: there is no block {id}")
+                }
+            })
+        };
+        let (ka, kb) = (block(a)?, block(b)?);
+        let (ra, rb) = (find(&mut parent, ka), find(&mut parent, kb));
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for k in 0..phys.len() {
+        let r = find(&mut parent, k);
+        groups.entry(r).or_default().push(k);
+    }
+
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut replaced: HashMap<usize, Block> = HashMap::new(); // first member -> network block
+    // (member id, port) -> (network id, port), for inputs and outputs
+    let mut in_map: HashMap<(String, usize), (String, usize)> = HashMap::new();
+    let mut out_map: HashMap<(String, usize), (String, usize)> = HashMap::new();
+    let taken: std::collections::HashSet<&str> = model.blocks.iter().map(|b| b.id.as_str()).collect();
+    let mut n_net = 0;
+    for members in groups.values() {
+        let mut net_id;
+        loop {
+            n_net += 1;
+            net_id = format!("network{n_net}");
+            if !taken.contains(net_id.as_str()) {
+                break;
+            }
+        }
+        let comps: Vec<(&Block, &library::Component, &BTreeMap<String, f64>)> = members
+            .iter()
+            .map(|&k| {
+                let b = &model.blocks[phys[k]];
+                let BlockKind::Physical { component, params } = &b.kind else { unreachable!() };
+                let c = library::component(component).ok_or_else(|| format!("{}: there is no physical component {component}", b.id))?;
+                Ok((b, c, params))
+            })
+            .collect::<Result<_, String>>()?;
+        let insts: Vec<network::Instance> = comps.iter().map(|(b, c, p)| network::Instance { id: &b.id, comp: c, params: p }).collect();
+        let ids: Vec<&str> = insts.iter().map(|i| i.id).collect();
+        let links: Vec<(String, String)> = model.links.iter().filter(|(a, _)| ids.contains(&a.split_once('.').map_or(a.as_str(), |(id, _)| id))).cloned().collect();
+        let net = network::build(&insts, &links)?;
+        let (mut ni, mut no) = (0, 0);
+        for (b, c, _) in &comps {
+            for p in 0..c.inputs().len() {
+                in_map.insert((b.id.clone(), p), (net_id.clone(), ni));
+                ni += 1;
+            }
+            for p in 0..c.outputs().len() {
+                out_map.insert((b.id.clone(), p), (net_id.clone(), no));
+                no += 1;
+            }
+        }
+        let first = &model.blocks[phys[members[0]]];
+        let mut nb = Block::new(&net_id, BlockKind::PhysicalNetwork(Arc::new(net)));
+        nb.pos = first.pos;
+        replaced.insert(phys[members[0]], nb);
+    }
+    for (i, b) in model.blocks.iter().enumerate() {
+        if let Some(nb) = replaced.remove(&i) {
+            blocks.push(nb);
+        } else if !matches!(b.kind, BlockKind::Physical { .. }) {
+            blocks.push(b.clone());
+        }
+    }
+    let mut connections = Vec::with_capacity(model.connections.len());
+    for (src, dst) in &model.connections {
+        let (sid, sp) = split_port(src);
+        let (did, dp) = split_port(dst);
+        let src = match out_map.get(&(sid.to_string(), sp)) {
+            Some((n, p)) => format!("{n}:{}", p + 1),
+            None if index.contains_key(sid) => return Err(format!("{sid} has no signal output {}", sp + 1)),
+            None => src.clone(),
+        };
+        let dst = match in_map.get(&(did.to_string(), dp)) {
+            Some((n, p)) => format!("{n}:{}", p + 1),
+            None if index.contains_key(did) => return Err(format!("{did} has no signal input {}", dp + 1)),
+            None => dst.clone(),
+        };
+        connections.push((src, dst));
+    }
+    Ok(Model { blocks, connections, links: vec![], ..model.clone() })
+}

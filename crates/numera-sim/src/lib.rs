@@ -14,6 +14,7 @@ pub mod firmware;
 mod lang_ode;
 pub mod library;
 pub mod model;
+pub mod physical;
 pub mod ode;
 mod pdepe;
 pub mod realtime;
@@ -230,7 +231,7 @@ const TEXT_KEYS: &[&str] = &[
     "distribution", "control", "trigger", "conditions", "names", "select",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
-const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes"];
+const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes", "links"];
 
 /// Turn a model as written (JSON) into a [`Model`]:
 ///
@@ -306,6 +307,10 @@ impl Resolver<'_> {
                 }
                 let rows = key == "data" || (key == "a" && ty == "state_space") || (key == "table" && ty == "lookup2d");
                 self.resolve(val, key, &id, rows)?;
+            }
+            if physical::is_component(&ty) {
+                physical::rewrite_block(b)?;
+                continue;
             }
             if ty == "to_file" && obj.get("file").and_then(|f| f.as_str()).is_none_or(|f| f.trim().is_empty()) {
                 obj.insert("file".into(), serde_json::Value::String(format!("{id}.csv")));

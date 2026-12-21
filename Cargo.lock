@@ -3686,6 +3686,7 @@ version = "0.3.2"
 dependencies = [
  "faer",
  "numera-core",
+ "numera-sym",
  "serde",
  "serde_json",
 ]

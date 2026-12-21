@@ -792,6 +792,43 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
             finite_diff(c, i, op, rs, y, n)?
         }
         BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
+        BlockKind::PhysicalNetwork(net) => {
+            // central differences of the network's own equations
+            let (ns, no) = (net.n_states(), net.n_outputs());
+            let o = c.state_offset[i];
+            let x0: Vec<f64> = op.x[o..o + ns].to_vec();
+            let u0: Vec<f64> = (0..nin).map(|p| u(p, 0)).collect();
+            let f = |uu: &[f64], xx: &[f64]| {
+                let (mut dx, mut yy) = (vec![0.0; ns], vec![0.0; no]);
+                net.derivatives(uu, xx, &mut dx);
+                net.outputs(uu, xx, &mut yy);
+                (dx, yy)
+            };
+            let mut bl = Builder::new((0..no).map(out).collect(), ns);
+            for q in 0..ns + nin {
+                let (mut up, mut um, mut xp, mut xm) = (u0.clone(), u0.clone(), x0.clone(), x0.clone());
+                let z = if q < ns { x0[q] } else { u0[q - ns] };
+                let h = 1e-6 * z.abs().max(1.0);
+                if q < ns {
+                    xp[q] += h;
+                    xm[q] -= h;
+                } else {
+                    up[q - ns] += h;
+                    um[q - ns] -= h;
+                }
+                let ((dp, yp), (dm, ym)) = (f(&up, &xp), f(&um, &xm));
+                for r in 0..ns {
+                    let v = (dp[r] - dm[r]) / (2.0 * h);
+                    if q < ns { bl.a.push((r, q, v)) } else { bl.b.push((r, inp(q - ns, 0), v)) }
+                }
+                for r in 0..no {
+                    let v = (yp[r] - ym[r]) / (2.0 * h);
+                    if q < ns { bl.c.push((r, q, v)) } else { bl.d.push((r, inp(q - ns, 0), v)) }
+                }
+            }
+            notes.push(format!("{id}: physical network ({}) linearized by finite differences", net.members.join(", ")));
+            bl.finish(0.0, net.state_names.clone())
+        }
         _ => {
             notes.push(format!("{id}: {} block linearized by finite differences", b.kind.type_name()));
             finite_diff(c, i, op, rs, y, 0)?
