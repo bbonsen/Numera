@@ -1,4 +1,4 @@
-//! Filtering and convolution: `filter`, `filtfilt`, `conv`, `deconv`, `xcorr`.
+//! Filtering and convolution: `filter`, `filtfilt`, `conv`, `xcorr` (`deconv` is with the polynomials).
 
 use super::{arg, dim_arg, first_dim, is_default, real_vec, split_opts, CMat, ZERO};
 use crate::control::poly::C;
@@ -199,33 +199,6 @@ fn conv(a: &[Value]) -> Result<Value> {
     Ok(if column { CMat::from_c(n, 1, out) } else { CMat::from_c(1, n, out) }.into_value())
 }
 
-/// `[q, r] = deconv(y, a)`: polynomial division, `y = conv(a, q) + r`.
-fn deconv(a: &[Value]) -> Result<(Value, Value)> {
-    let y = vector(arg(a, 0)?, "y")?;
-    let d = vector(arg(a, 1)?, "a")?;
-    let (ny, na) = (y.data.len(), d.data.len());
-    if na == 0 || d.data[0].abs() == 0.0 {
-        return Err(Error::msg("deconv: the first coefficient of the divisor must not be zero"));
-    }
-    let shape = |n: usize, col: bool, data: Vec<C>| if col { CMat::from_c(n, 1, data) } else { CMat::from_c(1, n, data) };
-    let col = is_col(&y);
-    if ny < na {
-        return Ok((Value::scalar(0.0), y.into_value()));
-    }
-    let nq = ny - na + 1;
-    let mut rem = y.data.clone();
-    let mut q = vec![ZERO; nq];
-    let d0 = d.data[0];
-    for i in 0..nq {
-        q[i] = rem[i] / d0;
-        for j in 0..na {
-            rem[i + j] = rem[i + j] - q[i] * d.data[j];
-        }
-        rem[i] = ZERO;
-    }
-    Ok((shape(nq, col, q).into_value(), shape(ny, col, rem).into_value()))
-}
-
 /// `[r, lags] = xcorr(x, y, maxlag, scaleopt)`.
 fn xcorr(a: &[Value]) -> Result<(Value, Value)> {
     let (nums, opts) = split_opts(a);
@@ -304,10 +277,6 @@ pub fn register(it: &mut Interpreter) {
         "conv(u, v) — convolution / polynomial multiplication.\n  conv(u, v, \"same\") keeps the central part, as long as u; conv(u, v, \"valid\") only the parts without zero padding.",
         |_, a, _| Ok(vec![conv(&a)?]),
     );
-    it.register("deconv", "[q, r] = deconv(y, a) — polynomial division (deconvolution): y = conv(a, q) + r", |_, a, _| {
-        let (q, r) = deconv(&a)?;
-        Ok(vec![q, r])
-    });
     it.register(
         "xcorr",
         "[r, lags] = xcorr(x, y) — cross-correlation r(m) = Σ x(n+m)·conj(y(n)) at lags -(N-1)…N-1; xcorr(x) autocorrelation.\n  xcorr(x, y, maxlag) limits the lags; a last option \"biased\", \"unbiased\" or \"normalized\" scales r.",

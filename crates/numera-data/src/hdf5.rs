@@ -23,6 +23,7 @@ use numera_core::containers::{CellArray, StructArray};
 use numera_core::data::{Column, Table};
 use numera_core::error::{Error, Result};
 use numera_core::time::{TimeKind, DAY};
+use numera_core::numtype::{self, NumClass};
 use numera_core::value::Value;
 use numera_core::Matrix;
 use std::io::Read;
@@ -866,7 +867,24 @@ fn matlab_shape(dims: &[u64]) -> std::result::Result<(usize, usize), String> {
         0 => Ok((1, 1)),
         1 => Ok((m[0] as usize, 1)),
         _ if m[2..].iter().all(|&x| x == 1) => Ok((m[0] as usize, m[1] as usize)),
-        n => Err(format!("a {n}-D array ({}); Numera matrices are 2-D", m.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("×"))),
+        n => Err(format!("a {n}-D array ({}) of a class that is 2-D only in Numera (N-D works for numbers and logicals)", m.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("×"))),
+    }
+}
+
+/// MATLAB's full shape (at least two sizes) from HDF5 dims.
+fn matlab_dims(dims: &[u64]) -> Vec<usize> {
+    let mut m: Vec<usize> = dims.iter().rev().map(|&x| x as usize).collect();
+    while m.len() < 2 {
+        m.push(1);
+    }
+    m
+}
+
+/// A numeric value of the class named by `MATLAB_class` (double when there is none).
+fn class_value(class: Option<&str>, m: Matrix) -> Value {
+    match class.and_then(NumClass::parse) {
+        Some(c) => numtype::typed(c, &m),
+        None => Value::Num(m),
     }
 }
 
@@ -924,8 +942,13 @@ impl<'a> Reader<'a> {
                 _ => Value::Num(Matrix::new(r, c, vec![])),
             }));
         }
+        // numbers, logicals and complex numbers may have any number of dimensions
+        let mshape = matlab_dims(&dims);
+        let n_all: usize = mshape.iter().product();
+        let numeric = matches!(t, Dtype::Int { .. } | Dtype::Float { .. } | Dtype::Compound { .. }) && class.as_deref() != Some("char");
         let (rows, cols) = match matlab_shape(&dims) {
             Ok(s) => s,
+            Err(_) if numeric => (0, 0),
             Err(why) => return Ok(Read_::Skip(why)),
         };
         let n = rows * cols;
@@ -948,14 +971,14 @@ impl<'a> Reader<'a> {
                 Ok(Read_::Val(if n == 1 { Value::Str(texts[0].clone()) } else { numera_core::strings::value(rows, cols, texts) }))
             }
             (Dtype::Int { .. } | Dtype::Float { .. }, _) => {
-                let m = Matrix::new(rows, cols, numbers(&t, &raw, t.size(), 0, n)?);
-                Ok(Read_::Val(if class.as_deref() == Some("logical") { Value::Bool(m.map(|x| (x != 0.0) as u8 as f64)) } else { Value::Num(m) }))
+                let m = Matrix::nd(&mshape, numbers(&t, &raw, t.size(), 0, n_all)?);
+                Ok(Read_::Val(if class.as_deref() == Some("logical") { Value::Bool(m.map(|x| (x != 0.0) as u8 as f64)) } else { class_value(class.as_deref(), m) }))
             }
             (Dtype::Compound { size, .. }, _) => match t.complex() {
                 Some((mt, ro, io)) => {
-                    let re = numbers(mt, &raw, *size, ro, n)?;
-                    let im = numbers(mt, &raw, *size, io, n)?;
-                    Ok(Read_::Val(numera_core::complex::complex_val(Matrix::new(rows, cols, re), Matrix::new(rows, cols, im))))
+                    let re = numbers(mt, &raw, *size, ro, n_all)?;
+                    let im = numbers(mt, &raw, *size, io, n_all)?;
+                    Ok(Read_::Val(numera_core::complex::complex_val(Matrix::nd(&mshape, re), Matrix::nd(&mshape, im))))
                 }
                 None => Ok(Read_::Skip("a compound type other than complex numbers".into())),
             },
@@ -1136,6 +1159,21 @@ fn dt_double() -> Vec<u8> {
     b
 }
 
+fn dt_single() -> Vec<u8> {
+    let mut b = vec![0x11, 0x20, 0x1f, 0x00];
+    b.extend(4u32.to_le_bytes());
+    b.extend(0u16.to_le_bytes());
+    b.extend(32u16.to_le_bytes());
+    b.extend([23, 8, 0, 23]);
+    b.extend(127u32.to_le_bytes());
+    b
+}
+
+/// HDF5 dims (reversed) of an array's MATLAB shape.
+fn h5_dims(m: &Matrix) -> Vec<u64> {
+    m.dims().iter().rev().map(|&x| x as u64).collect()
+}
+
 fn dt_uint(size: u32, signed: bool) -> Vec<u8> {
     let mut b = vec![0x10, if signed { 0x08 } else { 0 }, 0, 0];
     b.extend(size.to_le_bytes());
@@ -1214,7 +1252,22 @@ fn num_node(m: &Matrix) -> Node {
     if m.is_empty() {
         return empty_node("double", m.rows, m.cols);
     }
-    Node::Data { dims: vec![m.cols as u64, m.rows as u64], t: dt_double(), data: doubles(&m.data), attrs: vec![class_attr("double")] }
+    Node::Data { dims: h5_dims(m), t: dt_double(), data: doubles(&m.data), attrs: vec![class_attr("double")] }
+}
+
+fn typed_node(t: &numtype::TypedArray) -> Node {
+    let m = &t.m;
+    let name = t.class.name();
+    if m.is_empty() {
+        return empty_node(name, m.rows, m.cols);
+    }
+    let size = (t.class.bits() / 8) as usize;
+    let (dt, data): (Vec<u8>, Vec<u8>) = match t.class {
+        NumClass::Single => (dt_single(), m.data.iter().flat_map(|&x| (x as f32).to_le_bytes()).collect()),
+        c if c.is_signed() => (dt_uint(size as u32, true), m.data.iter().flat_map(|&x| (x as i64).to_le_bytes()[..size].to_vec()).collect()),
+        _ => (dt_uint(size as u32, false), m.data.iter().flat_map(|&x| (x as u64).to_le_bytes()[..size].to_vec()).collect()),
+    };
+    Node::Data { dims: h5_dims(m), t: dt, data, attrs: vec![class_attr(name)] }
 }
 
 fn str_node(s: &str) -> Node {
@@ -1238,14 +1291,15 @@ fn column_value(c: &Column) -> Value {
 fn node(v: &Value) -> Option<Node> {
     Some(match v {
         Value::Num(m) => num_node(m),
+        Value::Typed(t) => typed_node(t),
         Value::Bool(m) => {
             if m.is_empty() {
                 return Some(empty_node("logical", m.rows, m.cols));
             }
-            Node::Data { dims: vec![m.cols as u64, m.rows as u64], t: dt_uint(1, false), data: m.data.iter().map(|&x| (x != 0.0) as u8).collect(), attrs: vec![class_attr("logical"), int_attr("MATLAB_int_decode", 1)] }
+            Node::Data { dims: h5_dims(m), t: dt_uint(1, false), data: m.data.iter().map(|&x| (x != 0.0) as u8).collect(), attrs: vec![class_attr("logical"), int_attr("MATLAB_int_decode", 1)] }
         }
         Value::Complex(z) => Node::Data {
-            dims: vec![z.re.cols as u64, z.re.rows as u64],
+            dims: h5_dims(&z.re),
             t: dt_complex(),
             data: z.re.data.iter().zip(&z.im.data).flat_map(|(r, i)| r.to_le_bytes().into_iter().chain(i.to_le_bytes())).collect(),
             attrs: vec![class_attr("double")],
@@ -1583,6 +1637,28 @@ mod tests {
             assert!(matches!(get(&back, "T"), Value::Table(t) if t.names == vec!["x", "name"]), "field order kept");
             assert!(matches!(get(&back, "c"), Value::Cell(c) if c.data.len() == 2 && matches!(&c.data[1], Value::Str(s) if s == "five")));
             assert!(matches!(get(&back, "st"), Value::Struct(s) if s.fields == vec!["a", "b"]));
+        }
+    }
+
+    #[test]
+    fn nd_arrays_and_integer_classes_round_trip() {
+        let nd = Matrix::nd(&[2, 3, 4], (0..24).map(f64::from).collect());
+        let vars = vec![
+            ("N".to_string(), Value::Num(nd.clone())),
+            ("L".into(), Value::Bool(Matrix::nd(&[1, 2, 2], vec![1.0, 0.0, 0.0, 1.0]))),
+            ("i8".into(), numtype::typed(NumClass::Int8, &Matrix::row_vec(vec![-128.0, 5.0, 127.0]))),
+            ("u16".into(), numtype::typed(NumClass::UInt16, &Matrix::nd(&[1, 1, 2], vec![65535.0, 7.0]))),
+            ("i64".into(), numtype::typed(NumClass::Int64, &Matrix::scalar(-9.0))),
+            ("sg".into(), numtype::typed(NumClass::Single, &Matrix::row_vec(vec![0.1, 2.5]))),
+        ];
+        for mat in [true, false] {
+            let (back, skipped) = round_trip(vars.clone(), mat);
+            assert!(skipped.is_empty(), "{skipped:?}");
+            assert_eq!(get(&back, "N"), &Value::Num(nd.clone()));
+            assert!(matches!(get(&back, "L"), Value::Bool(m) if m.dims() == vec![1, 2, 2]));
+            for name in ["i8", "u16", "i64", "sg"] {
+                assert_eq!(get(&back, name), &vars.iter().find(|v| v.0 == name).unwrap().1, "{name} (mat: {mat})");
+            }
         }
     }
 

@@ -4,6 +4,8 @@ use crate::complex::complex_val;
 use crate::error::{Error, Result};
 use crate::interp::{hcat, Interpreter};
 use crate::matrix::Matrix;
+use crate::nd;
+use crate::numtype::{self, NumClass};
 use crate::value::{fmt_num, format_matrix, Value};
 use std::cell::Cell;
 
@@ -29,13 +31,13 @@ fn one(v: Value) -> Result<Vec<Value>> {
 fn num(m: Matrix) -> Result<Vec<Value>> {
     Ok(vec![Value::Num(m)])
 }
-/// (rows, cols) from `f(n)`, `f(r, c)` or `f([r c])`. Further sizes must be 1: there are no
-/// N-d arrays yet, and dropping a size would silently give the wrong shape.
-pub(crate) fn dims(a: &[Value]) -> Result<(usize, usize)> {
-    // zeros(2, 2, "double"): the only numeric class there is
-    let a = match a {
-        [rest @ .., Value::Str(s)] if s == "double" => rest,
-        _ => a,
+/// Sizes from `f(n)`, `f(r, c, …)` or `f([r c …])`, and the class from a trailing
+/// class name (`zeros(2, 3, "int8")`) or `"like", x` (None: double).
+pub(crate) fn dims_class(a: &[Value]) -> Result<(Vec<usize>, Option<NumClass>)> {
+    let (a, class) = match a {
+        [rest @ .., like, p] if like.text() == Some("like") => (rest, numtype::class_of(p)),
+        [rest @ .., c] if c.text().is_some() => (rest, numtype::class_by_name(c.text().unwrap_or_default())?),
+        _ => (a, None),
     };
     let whole = |v: f64, i: usize| {
         if v < 0.0 || v.fract() != 0.0 || !v.is_finite() {
@@ -44,14 +46,14 @@ pub(crate) fn dims(a: &[Value]) -> Result<(usize, usize)> {
         Ok(v as usize)
     };
     let sizes = match a {
-        [] => return Ok((1, 1)),
+        [] => return Ok((vec![1, 1], class)),
         [v] => {
             let m = v.to_matrix()?;
             if m.is_scalar() {
                 let n = whole(m.data[0], 0)?;
-                return Ok((n, n));
+                return Ok((vec![n, n], class));
             }
-            if !m.is_vector() {
+            if !m.is_vector() || m.numel() < 2 {
                 return Err(Error::msg("sizes must be whole numbers or a vector such as [2 3]"));
             }
             m.data
@@ -59,12 +61,45 @@ pub(crate) fn dims(a: &[Value]) -> Result<(usize, usize)> {
         _ => a.iter().map(Value::as_scalar).collect::<Result<Vec<f64>>>()?,
     };
     let sizes = sizes.into_iter().enumerate().map(|(i, v)| whole(v, i)).collect::<Result<Vec<usize>>>()?;
+    Ok((sizes, class))
+}
+
+/// Sizes as [`dims_class`], for a function that makes doubles (or logicals) only.
+pub(crate) fn dims_nd(a: &[Value]) -> Result<Vec<usize>> {
+    match dims_class(a)? {
+        (d, None) => Ok(d),
+        (_, Some(c)) => Err(Error::msg(format!("this function cannot make {} values", c.name())).hint(format!("convert the result, e.g. {}(x)", c.name()))),
+    }
+}
+
+/// (rows, cols) for a function that makes two-dimensional arrays only. Further sizes
+/// must be 1: dropping one would silently give the wrong shape.
+pub(crate) fn dims(a: &[Value]) -> Result<(usize, usize)> {
+    let sizes = dims_nd(a)?;
     if sizes[2..].iter().any(|&n| n != 1) {
         let shape = sizes.iter().map(usize::to_string).collect::<Vec<_>>().join("×");
-        return Err(Error::msg(format!("arrays with more than two dimensions are not supported yet (asked for {shape})"))
-            .hint("use one matrix per page, for example in a cell array: c = cell(1, 3); c{1} = zeros(2, 2)"));
+        return Err(Error::msg(format!("this function makes two-dimensional arrays only (asked for {shape})"))
+            .hint("zeros, ones, rand, randn, NaN, Inf, true and false make N-D arrays"));
     }
     Ok((sizes[0], sizes[1]))
+}
+
+/// Sizes and a floating-point class (double or single) for `rand`, `NaN`, …
+fn dims_float(a: &[Value]) -> Result<(Vec<usize>, Option<NumClass>)> {
+    let (d, c) = dims_class(a)?;
+    if let Some(c) = c.filter(|c| c.is_int()) {
+        return Err(Error::msg(format!("this function makes \"double\" or \"single\" values, not {}", c.name())));
+    }
+    Ok((d, c))
+}
+
+/// The dimension argument (1-based in m-script) as a 0-based index.
+fn dim_arg(v: &Value) -> Result<usize> {
+    let d = v.as_scalar()?;
+    if d < 1.0 || d.fract() != 0.0 || !d.is_finite() {
+        return Err(Error::msg(format!("the dimension must be a positive whole number, got {}", fmt_num(d))));
+    }
+    Ok(d as usize - 1)
 }
 
 /// Apply `f` to each column (or to the whole vector, or `[]`), producing a row vector.
@@ -76,14 +111,17 @@ fn reduce(m: &Matrix, f: impl Fn(&[f64]) -> f64) -> Matrix {
 }
 
 /// `f(A)` or `f(A, dim)`: reduce along dimension 1 (columns) or 2 (rows).
+/// `f(A, dim)` for any dimension, and `f(A, "all")`.
 fn reduce_dim(a: &[Value], f: impl Fn(&[f64]) -> f64) -> Result<Matrix> {
     let m = mat(a, 0)?;
     match a.get(1) {
+        None if m.is_nd() => Ok(nd::reduce_along(&m, nd::default_dim(&m), f)),
         None => Ok(reduce(&m, f)),
-        Some(_) => match scal(a, 1)? {
-            1.0 => Ok(Matrix::row_vec((0..m.cols).map(|c| f(&m.data[c * m.rows..(c + 1) * m.rows])).collect())),
-            2.0 => Ok(Matrix::col_vec((0..m.rows).map(|r| f(&(0..m.cols).map(|c| m.get(r, c)).collect::<Vec<_>>())).collect())),
-            d => Err(Error::msg(format!("dimension must be 1 or 2, got {}", fmt_num(d)))),
+        Some(v) if v.text() == Some("all") => Ok(Matrix::scalar(f(&m.data))),
+        Some(v) => match dim_arg(v)? {
+            0 if !m.is_nd() => Ok(Matrix::row_vec((0..m.cols).map(|c| f(&m.data[c * m.rows..(c + 1) * m.rows])).collect())),
+            1 if !m.is_nd() => Ok(Matrix::col_vec((0..m.rows).map(|r| f(&(0..m.cols).map(|c| m.get(r, c)).collect::<Vec<_>>())).collect())),
+            d => Ok(nd::reduce_along(&m, d, f)),
         },
     }
 }
@@ -98,6 +136,15 @@ fn along_rows(a: &[Value], i: usize, m: &Matrix) -> Result<bool> {
             2.0 => Ok(true),
             d => Err(Error::msg(format!("dimension must be 1 or 2, got {}", fmt_num(d)))),
         },
+    }
+}
+
+/// The dimension (0-based) for a running operation: argument `i`, by default the first
+/// that is not 1.
+fn running_dim(a: &[Value], i: usize, m: &Matrix) -> Result<usize> {
+    match a.get(i) {
+        None => Ok(nd::default_dim(m)),
+        Some(v) => dim_arg(v),
     }
 }
 
@@ -134,14 +181,19 @@ pub fn register_all(it: &mut Interpreter) {
         ("nan", "nan — not-a-number; nan(n) / nan(r, c) — a matrix filled with it", f64::NAN),
     ] {
         it.register(name, help, move |_, a, _| {
-            let (r, c) = dims(&a)?;
-            num(Matrix::filled(r, c, x))
+            let (d, class) = dims_float(&a)?;
+            one(numtype::as_class(class, &Matrix::nd(&d, vec![x; d.iter().product()])))
         });
     }
     it.register("eps", "eps — machine epsilon, the gap between 1 and the next number; eps(x) — the gap at x (element-wise)", |_, a, _| match a.first() {
         None => one(Value::scalar(f64::EPSILON)),
         Some(Value::Str(s)) if s == "double" => one(Value::scalar(f64::EPSILON)),
-        Some(Value::Str(s)) => Err(Error::msg(format!("unknown class \"{s}\"")).hint("numbers are always \"double\"")),
+        Some(Value::Str(s)) if s == "single" => one(numtype::typed(NumClass::Single, &Matrix::scalar(f32::EPSILON as f64))),
+        Some(Value::Str(s)) => Err(Error::msg(format!("unknown class \"{s}\"")).hint("use \"double\" or \"single\"")),
+        Some(Value::Typed(t)) if t.class == NumClass::Single => one(numtype::typed(NumClass::Single, &t.m.map(|x| {
+            let x = (x as f32).abs();
+            if !x.is_finite() { f64::NAN } else { (x.next_up() - x) as f64 }
+        }))),
         Some(_) => num(mat(&a, 0)?.map(|x| {
             let x = x.abs();
             if !x.is_finite() {
@@ -158,39 +210,42 @@ pub fn register_all(it: &mut Interpreter) {
         ("false", "false — logical 0; false(n) / false(r, c) — a logical matrix of zeros", 0.0),
     ] {
         it.register(name, help, move |_, a, _| {
-            let (r, c) = dims(&a)?;
-            one(Value::Bool(Matrix::filled(r, c, x)))
+            let d = dims_nd(&a)?;
+            one(Value::Bool(Matrix::nd(&d, vec![x; d.iter().product()])))
         });
     }
 
     // ---- construction ----
-    it.register("zeros", "zeros(n) / zeros(r, c) — matrix of zeros", |_, a, _| {
-        let (r, c) = dims(&a)?;
-        num(Matrix::zeros(r, c))
+    it.register("zeros", "zeros(n) / zeros(r, c) / zeros(r, c, p, …) — array of zeros; zeros(…, \"int8\") or zeros(…, \"like\", x) — of that class", |_, a, _| {
+        let (d, class) = dims_class(&a)?;
+        one(numtype::as_class(class, &Matrix::nd(&d, vec![0.0; d.iter().product()])))
     });
-    it.register("ones", "ones(n) / ones(r, c) — matrix of ones", |_, a, _| {
-        let (r, c) = dims(&a)?;
-        num(Matrix::filled(r, c, 1.0))
+    it.register("ones", "ones(n) / ones(r, c) / ones(r, c, p, …) — array of ones; ones(…, \"uint8\") or ones(…, \"like\", x) — of that class", |_, a, _| {
+        let (d, class) = dims_class(&a)?;
+        one(numtype::as_class(class, &Matrix::nd(&d, vec![1.0; d.iter().product()])))
     });
-    it.register("eye", "eye(n) / eye(r, c) — identity matrix", |_, a, _| {
-        let (r, c) = dims(&a)?;
-        num(Matrix::eye(r, c))
+    it.register("eye", "eye(n) / eye(r, c) — identity matrix; eye(n, \"int32\") — of that class", |_, a, _| {
+        let (d, class) = dims_class(&a)?;
+        if d[2..].iter().any(|&n| n != 1) {
+            return Err(Error::msg("eye makes two-dimensional arrays only").hint("e.g. eye(3) or eye(2, 4)"));
+        }
+        one(numtype::as_class(class, &Matrix::eye(d[0], d[1])))
     });
-    it.register("rand", "rand(n) / rand(r, c) — uniform random numbers in [0, 1)", |it, a, _| {
-        let (r, c) = dims(&a)?;
-        let d = (0..r * c).map(|_| next_f64(it)).collect();
-        num(Matrix::new(r, c, d))
+    it.register("rand", "rand(n) / rand(r, c) / rand(r, c, p, …) — uniform random numbers in [0, 1); rand(…, \"single\")", |it, a, _| {
+        let (dm, class) = dims_float(&a)?;
+        let d = (0..dm.iter().product::<usize>()).map(|_| next_f64(it)).collect();
+        one(numtype::as_class(class, &Matrix::nd(&dm, d)))
     });
-    it.register("randn", "randn(n) / randn(r, c) — standard normal random numbers", |it, a, _| {
-        let (r, c) = dims(&a)?;
-        let d = (0..r * c)
+    it.register("randn", "randn(n) / randn(r, c) / randn(r, c, p, …) — standard normal random numbers; randn(…, \"single\")", |it, a, _| {
+        let (dm, class) = dims_float(&a)?;
+        let d = (0..dm.iter().product::<usize>())
             .map(|_| {
                 let u1 = next_f64(it).max(1e-300);
                 let u2 = next_f64(it);
                 (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
             })
             .collect();
-        num(Matrix::new(r, c, d))
+        one(numtype::as_class(class, &Matrix::nd(&dm, d)))
     });
     it.register("rng", "rng(seed) — seed the random number generator", |it, a, _| {
         it.rng_state = (scal(&a, 0)? as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -223,48 +278,87 @@ pub fn register_all(it: &mut Interpreter) {
             num(Matrix::col_vec((0..n).map(|i| m.get(i + down, i + right)).collect()))
         }
     });
-    it.register("reshape", "reshape(A, r, c) — same elements, new shape (column-major)", |_, a, _| {
+    it.register("reshape", "reshape(A, r, c, …) / reshape(A, [r c …]) — same elements, new shape (column-major); one size may be [] to fit the rest", |_, a, _| {
         let m = mat(&a, 0)?;
-        let (r, c) = dims(&a[1..])?;
-        if r * c != m.numel() {
-            return Err(Error::msg(format!("cannot reshape {} elements into {r}×{c}", m.numel())));
+        let n = m.numel();
+        // one size may be [] (worked out from the others)
+        let free = a[1..].iter().position(|v| v.to_matrix().is_ok_and(|x| x.is_empty()));
+        let mut d = if a.len() > 2 {
+            a[1..].iter().map(|v| if v.to_matrix().is_ok_and(|x| x.is_empty()) { Ok(1) } else { usize_arg(std::slice::from_ref(v), 0) }).collect::<Result<Vec<usize>>>()?
+        } else {
+            dims_nd(&a[1..])?
+        };
+        if a.len() == 2 && mat(&a, 1)?.is_scalar() {
+            return Err(Error::msg("reshape needs at least two sizes").hint("e.g. reshape(A, 2, 3) or reshape(A, [2 3])"));
         }
-        num(Matrix::new(r, c, m.data))
+        if let Some(k) = free {
+            let rest: usize = d.iter().enumerate().filter(|&(i, _)| i != k).map(|(_, &x)| x).product();
+            if rest == 0 || n % rest != 0 {
+                return Err(Error::msg(format!("cannot reshape {n} elements with the other sizes {}", d.iter().enumerate().filter(|&(i, _)| i != k).map(|(_, x)| x.to_string()).collect::<Vec<_>>().join("×"))));
+            }
+            d[k] = n / rest;
+        }
+        if d.iter().product::<usize>() != n {
+            return Err(Error::msg(format!("cannot reshape {n} elements into {}", d.iter().map(usize::to_string).collect::<Vec<_>>().join("×"))));
+        }
+        num(m.with_dims(&d))
     });
-    it.register("repmat", "repmat(A, m, n) — tile A m times down and n times across", |_, a, _| {
+    it.register("repmat", "repmat(A, m, n, …) / repmat(A, [m n …]) — tile A m times down, n times across, …", |_, a, _| {
         let m = mat(&a, 0)?;
-        let (rr, cc) = dims(&a[1..])?;
-        let mut out = Matrix::zeros(m.rows * rr, m.cols * cc);
-        for bj in 0..cc {
-            for bi in 0..rr {
-                for c in 0..m.cols {
-                    for r in 0..m.rows {
-                        out.set(bi * m.rows + r, bj * m.cols + c, m.get(r, c));
-                    }
+        let reps = dims_nd(&a[1..])?;
+        let n = reps.len().max(m.ndims());
+        let src: Vec<usize> = (0..n).map(|i| m.dim(i)).collect();
+        let out_d: Vec<usize> = (0..n).map(|i| src[i] * reps.get(i).copied().unwrap_or(1)).collect();
+        let total: usize = out_d.iter().product();
+        let mut data = Vec::with_capacity(total);
+        let mut ctr = vec![0usize; n];
+        for _ in 0..total {
+            let mut p = 0;
+            let mut stride = 1;
+            for i in 0..n {
+                p += (ctr[i] % src[i]) * stride;
+                stride *= src[i];
+            }
+            data.push(m.data[p]);
+            for i in 0..n {
+                ctr[i] += 1;
+                if ctr[i] < out_d[i] {
+                    break;
                 }
+                ctr[i] = 0;
             }
         }
-        num(out)
+        num(Matrix::nd(&out_d, data))
     });
 
     // ---- shape ----
-    it.register("size", "size(A) — [rows cols]; [r, c] = size(A); size(A, dim)", |_, a, nargout| {
-        let (r, c) = arg(&a, 0)?.size();
+    it.register("size", "size(A) — the size of each dimension, [rows cols …]; [r, c] = size(A) (the last output takes the remaining dimensions); size(A, dim), size(A, [d1 d2])", |_, a, nargout| {
+        let d = arg(&a, 0)?.dims();
+        let at = |k: usize| d.get(k).copied().unwrap_or(1) as f64;
         if a.len() > 1 {
-            let d = scal(&a, 1)?;
-            if d < 1.0 || d.fract() != 0.0 {
-                return Err(Error::msg("the dimension must be a positive whole number"));
+            let ks = mat(&a, 1)?;
+            let mut out = Vec::new();
+            for &k in &ks.data {
+                if k < 1.0 || k.fract() != 0.0 {
+                    return Err(Error::msg("the dimension must be a positive whole number"));
+                }
+                out.push(at(k as usize - 1));
             }
-            return one(Value::scalar(if d == 1.0 { r } else if d == 2.0 { c } else { 1 } as f64));
+            return num(Matrix::row_vec(out));
         }
         if nargout >= 2 {
-            return Ok(vec![Value::scalar(r as f64), Value::scalar(c as f64)]);
+            let mut out: Vec<Value> = (0..nargout - 1).map(|k| Value::scalar(at(k))).collect();
+            out.push(Value::scalar(d.iter().skip(nargout - 1).product::<usize>() as f64));
+            return Ok(out);
         }
-        num(Matrix::row_vec(vec![r as f64, c as f64]))
+        num(Matrix::row_vec(d.iter().map(|&x| x as f64).collect()))
+    });
+    it.register("ndims", "ndims(A) — number of dimensions (2 for a matrix, 3 for a 2×3×4 array)", |_, a, _| {
+        one(Value::scalar(arg(&a, 0)?.dims().len() as f64))
     });
     it.register("length", "length(A) — largest dimension", |_, a, _| {
-        let (r, c) = arg(&a, 0)?.size();
-        one(Value::scalar(if r == 0 || c == 0 { 0 } else { r.max(c) } as f64))
+        let d = arg(&a, 0)?.dims();
+        one(Value::scalar(if d.contains(&0) { 0 } else { d.into_iter().max().unwrap_or(0) } as f64))
     });
     it.register("numel", "numel(A) — number of elements", |_, a, _| {
         let (r, c) = arg(&a, 0)?.size();
@@ -377,20 +471,22 @@ pub fn register_all(it: &mut Interpreter) {
     it.register("xor", "xor(a, b) — true where exactly one of a and b is non-zero", |_, a, _| {
         one(Value::Bool(mat(&a, 0)?.zip(&mat(&a, 1)?, "xor", |p, q| ((p != 0.0) != (q != 0.0)) as u8 as f64)?))
     });
-    it.register("cumsum", "cumsum(A) — cumulative sum of a vector, or down each column; cumsum(A, 2) — along each row", |_, a, _| {
-        let m = mat(&a, 0)?;
-        let by_row = along_rows(&a, 1, &m)?;
-        let mut out = if by_row { m.transpose() } else { m };
-        let rows = out.rows.max(1);
-        for col in out.data.chunks_mut(rows) {
-            let mut acc = 0.0;
-            for x in col {
-                acc += *x;
-                *x = acc;
-            }
-        }
-        num(if by_row { out.transpose() } else { out })
-    });
+    for (name, help, start, f) in [
+        ("cumsum", "cumsum(A) — cumulative sum of a vector, or down each column; cumsum(A, dim) — along that dimension", 0.0, (|a, x| a + x) as fn(f64, f64) -> f64),
+        ("cumprod", "cumprod(A) — cumulative product of a vector, or down each column; cumprod(A, dim) — along that dimension", 1.0, |a, x| a * x),
+    ] {
+        it.register(name, help, move |_, a, _| {
+            let m = mat(&a, 0)?;
+            let d = running_dim(&a, 1, &m)?;
+            num(nd::along(&m, d, |line| {
+                let mut acc = start;
+                for x in line {
+                    acc = f(acc, *x);
+                    *x = acc;
+                }
+            }))
+        });
+    }
     for (name, is_max) in [("max", true), ("min", false)] {
         let help = if is_max {
             "max(A) — largest element (per column); [m, i] = max(v) also gives its position.\n  max(A, [], 1) per column, max(A, [], 2) per row, max(A, [], \"all\") of the whole matrix; max(a, b) element-wise"
@@ -410,16 +506,13 @@ pub fn register_all(it: &mut Interpreter) {
                 }
                 3 => match &a[2] {
                     Value::Str(s) if s == "all" => Some(0),
-                    Value::Str(s) => return Err(Error::msg(format!("unknown option \"{s}\"")).hint("use 1, 2 or \"all\"")),
-                    d => match d.as_scalar()? {
-                        1.0 => Some(1),
-                        2.0 => Some(2),
-                        d => return Err(Error::msg(format!("dimension must be 1 or 2, got {}", fmt_num(d)))),
-                    },
+                    Value::Str(s) => return Err(Error::msg(format!("unknown option \"{s}\"")).hint("use a dimension (1, 2, …) or \"all\"")),
+                    d => Some(dim_arg(d)? + 1),
                 },
                 _ => return Err(Error::msg("too many arguments").hint(format!("use {name}(A), {name}(a, b) or {name}(A, [], dim)"))),
             };
-            if m.is_empty() {
+            let along = if along.is_none() && m.is_nd() { Some(nd::default_dim(&m) + 1) } else { along };
+            if m.is_empty() && !m.is_nd() && along.is_none_or(|d| d <= 2) {
                 // nothing to choose from: the reduced dimension becomes 0 (or 1 if only the other is 0)
                 let e = match along {
                     Some(1) => Matrix::zeros(m.rows.min(1), m.cols),
@@ -440,8 +533,9 @@ pub fn register_all(it: &mut Interpreter) {
             let per = |m: &Matrix, f: &dyn Fn(&[f64]) -> f64| match along {
                 None => reduce(m, f),
                 Some(0) => Matrix::scalar(f(&m.data)),
-                Some(1) => Matrix::row_vec(m.data.chunks(m.rows).map(f).collect()),
-                _ => Matrix::col_vec(m.transpose().data.chunks(m.cols).map(f).collect()),
+                Some(1) if !m.is_nd() => Matrix::row_vec(m.data.chunks(m.rows).map(f).collect()),
+                Some(2) if !m.is_nd() => Matrix::col_vec(m.transpose().data.chunks(m.cols).map(f).collect()),
+                Some(d) => nd::reduce_along(m, d - 1, |v| if v.is_empty() { f64::NAN } else { f(v) }),
             };
             let vals = per(&m, &|v| pick(v).0);
             if nargout >= 2 { Ok(vec![Value::Num(vals), Value::Num(per(&m, &|v| pick(v).1))]) } else { num(vals) }
@@ -697,6 +791,7 @@ pub fn register_all(it: &mut Interpreter) {
         let ms: Vec<Matrix> = a.iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
         num(hcat(&ms)?)
     });
+    nd::register(it);
 
     // ---- ODE solver ----
     it.register(
@@ -758,9 +853,18 @@ pub fn register_all(it: &mut Interpreter) {
                 let d = v.display("");
                 d.split_once('\n').map_or(d.clone(), |(_, rest)| rest.to_string())
             }
+            Value::Typed(t) if t.m.is_scalar() => format!("{}\n", t.class.format(t.m.data[0])),
+            Value::Typed(t) if t.m.is_nd() => crate::nd::display_pages(&t.m, "", |x| t.class.format(x)).split_once('\n').map_or(String::new(), |(_, r)| r.trim_start_matches('\n').to_string()),
+            Value::Typed(t) => numtype::grid(t),
             v => {
                 let m = v.to_matrix()?;
-                if m.is_scalar() { format!("{}\n", fmt_num(m.data[0])) } else { format_matrix(&m) }
+                if m.is_scalar() {
+                    format!("{}\n", fmt_num(m.data[0]))
+                } else if m.is_nd() {
+                    crate::nd::display_pages(&m, "", fmt_num).split_once('\n').map_or(String::new(), |(_, r)| r.trim_start_matches('\n').to_string())
+                } else {
+                    format_matrix(&m)
+                }
             }
         };
         it.print(&s);

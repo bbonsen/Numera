@@ -345,27 +345,35 @@ fn generalized_eigenvalues_use_b() {
 }
 
 #[test]
-fn more_than_two_dimensions_is_an_error() {
+fn eye_and_cell_stay_two_dimensional() {
     let mut it = Interpreter::new();
-    for f in ["zeros", "ones", "eye", "rand", "randn", "cell"] {
+    for f in ["eye", "cell"] {
         for args in ["2, 2, 3", "[2 2 3]", "2, 2, 1, 4", "2, 2, 0"] {
             let e = it.eval(&format!("{f}({args})")).unwrap_err();
-            assert!(e.message.contains("two dimensions"), "{f}({args}): {}", e.message);
+            assert!(e.message.contains("two-dimensional"), "{f}({args}): {}", e.message);
         }
+    }
+    for f in ["zeros", "ones", "eye", "rand", "randn", "cell"] {
         // trailing sizes of 1 do not add a dimension
         it.eval(&format!("a = size({f}(2, 3, 1)); b = size({f}([2 3])); c = size({f}(2));")).unwrap();
         close(&num(&it, "a"), &[2.0, 3.0]);
         close(&num(&it, "b"), &[2.0, 3.0]);
         close(&num(&it, "c"), &[2.0, 2.0]);
     }
-    assert!(it.eval("repmat(1, 2, 2, 3)").is_err() && it.eval("reshape(1:8, 2, 2, 2)").is_err());
+    for f in ["zeros", "ones", "rand", "randn", "NaN", "Inf", "true", "false"] {
+        it.eval(&format!("a = size({f}(2, 2, 3)); b = size({f}([2 2 1 4])); c = size({f}(2, 2, 0));")).unwrap();
+        close(&num(&it, "a"), &[2.0, 2.0, 3.0]);
+        close(&num(&it, "b"), &[2.0, 2.0, 1.0, 4.0]);
+        close(&num(&it, "c"), &[2.0, 2.0, 0.0]);
+    }
+    assert!(it.eval("reshape(1:8, 2, 2, 3)").is_err());
     assert!(it.eval("zeros(-1, 2)").is_err() && it.eval("zeros([1.5 2])").is_err());
 }
 
 #[test]
 fn max_and_fill_functions_check_their_arguments() {
     let mut it = Interpreter::new();
-    for bad in ["max([1 2], [], 3)", "max([1 2], 1, 1)", "max([1 2], [], \"typo\")", "max(1, [], 1, 2)", "min([1 2; 3 4], [1 2 3])", "NaN(2, 2, 2)", "true(-1)"] {
+    for bad in ["max([1 2], [], 0)", "max([1 2], 1, 1)", "max([1 2], [], \"typo\")", "max(1, [], 1, 2)", "min([1 2; 3 4], [1 2 3])", "NaN(2, 2, \"int8\")", "true(-1)"] {
         assert!(it.eval(bad).is_err(), "{bad} should fail");
     }
 }

@@ -46,6 +46,8 @@ pub enum Value {
     Complex(Rc<crate::complex::ComplexMatrix>),
     /// Datetimes or durations (`datetime("2024-03-01")`, `hours(2)`), in seconds.
     Time(Rc<crate::time::TimeArray>),
+    /// Integer (`int8` … `uint64`) or `single` array.
+    Typed(Rc<crate::numtype::TypedArray>),
 }
 
 /// Text from character codes (codes that are not characters become `?`).
@@ -124,12 +126,14 @@ impl Value {
             Value::Handle(h) => h.borrow().class(),
             Value::Cell(_) => "cell",
             Value::Time(t) => t.kind.name(),
+            Value::Typed(t) => t.class.name(),
         }
     }
     /// Numeric view. Strings convert to their character codes, as in MATLAB.
     pub fn to_matrix(&self) -> Result<Matrix> {
         match self {
             Value::Num(m) | Value::Bool(m) => Ok(m.clone()),
+            Value::Typed(t) => Ok(t.m.clone()),
             Value::Str(s) | Value::Char(s) => Ok(char_codes(s)),
             Value::CharMat(m) => Ok(m.clone()),
             Value::Strs(_) => Err(crate::strings::not_a_number()),
@@ -146,6 +150,7 @@ impl Value {
     pub fn as_matrix(&self) -> Result<&Matrix> {
         match self {
             Value::Num(m) | Value::Bool(m) => Ok(m),
+            Value::Typed(t) => Ok(&t.m),
             Value::Str(_) | Value::Strs(_) | Value::Char(_) | Value::CharMat(_) => Err(Error::msg(format!("Expected a number or matrix, got a {}", self.type_name()))),
             Value::Handle(_) => Err(handle_as_number(self)),
             Value::Func(_) => Err(Error::msg("Expected a number or matrix, got a function handle")),
@@ -174,6 +179,7 @@ impl Value {
     pub fn is_true(&self) -> bool {
         match self {
             Value::Num(m) | Value::Bool(m) => !m.is_empty() && m.data.iter().all(|&x| x != 0.0),
+            Value::Typed(t) => !t.m.is_empty() && t.m.data.iter().all(|&x| x != 0.0),
             Value::Str(s) => !s.is_empty(),
             Value::Char(s) => !s.is_empty() && !s.contains('\0'),
             Value::CharMat(m) => !m.is_empty() && m.data.iter().all(|&c| c != 0.0),
@@ -186,9 +192,22 @@ impl Value {
             Value::Time(t) => !t.secs.is_empty() && t.secs.data.iter().all(|&x| x != 0.0),
         }
     }
+    /// The full shape (at least two sizes); `size` gives the 2-D view.
+    pub fn dims(&self) -> Vec<usize> {
+        match self {
+            Value::Num(m) | Value::Bool(m) => m.dims(),
+            Value::Typed(t) => t.m.dims(),
+            Value::Complex(z) => z.re.dims(),
+            v => {
+                let (r, c) = v.size();
+                vec![r, c]
+            }
+        }
+    }
     pub fn size(&self) -> (usize, usize) {
         match self {
             Value::Num(m) | Value::Bool(m) => (m.rows, m.cols),
+            Value::Typed(t) => (t.m.rows, t.m.cols),
             Value::Str(_) => (1, 1),
             // MATLAB: a map is Count×1, so isempty and length count its entries
             Value::Handle(h) => match &*h.borrow() {
@@ -226,7 +245,9 @@ impl Value {
             Value::Cell(c) => crate::containers::display_cell(c, name),
             Value::Complex(z) => crate::complex::display(z, name),
             Value::Time(t) => crate::time::display(t, name),
-            Value::Num(m) | Value::Bool(m) if m.is_empty() => format!("{name} = [](0×0)\n"),
+            Value::Typed(t) => crate::numtype::display(t, name),
+            Value::Num(m) | Value::Bool(m) if m.is_nd() && !m.is_empty() => crate::nd::display_pages(m, name, fmt_num),
+            Value::Num(m) | Value::Bool(m) if m.is_empty() => format!("{name} = []({})\n", m.dims().iter().map(usize::to_string).collect::<Vec<_>>().join("×")),
             Value::Num(m) | Value::Bool(m) if m.is_scalar() => format!("{name} = {}\n", fmt_num(m.data[0])),
             Value::Num(m) | Value::Bool(m) => format!("{name} =\n\n{}\n", format_matrix(m)),
         }

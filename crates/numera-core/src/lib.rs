@@ -26,6 +26,8 @@ pub mod linalg;
 mod linalg_cmds;
 pub mod matrix;
 mod fxhash;
+pub mod nd;
+pub mod numtype;
 pub mod handles;
 pub mod notebook;
 pub mod numeric;

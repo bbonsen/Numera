@@ -30,6 +30,12 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "mustBeNumeric" | "mustBeNumericOrLogical" | "mustBePositive" | "mustBeNonnegative" | "mustBeInteger" | "mustBeFinite" | "mustBeNonempty" |
         "mustBeText" => 1,
         "values" | "isKey" | "remove" | "isa" | "mustBeMember" => 2,
+        // N-D arrays, integer and single classes (ndarray)
+        "ndims" | "squeeze" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64" | "single" | "flintmax" | "realmax" |
+        "realmin" => 1,
+        "permute" | "ipermute" | "cumprod" | "intmax" | "intmin" | "bitand" | "bitor" | "bitxor" | "bitshift" => 2,
+        "cast" | "idivide" => 3,
+        "cat" | "vertcat" => return Some(None),
         "addRequired" | "assignin" | "evalin" => 3,
         "narginchk" | "nargoutchk" | "eval" => 2,
         "nargin" | "nargout" | "cellstr" => 1,
@@ -68,7 +74,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "lsim" => 8,
         // signal processing
         "nextpow2" | "rectwin" => 1,
-        "fftshift" | "ifftshift" | "deconv" | "hann" | "hamming" | "blackman" | "kaiser" => 2,
+        "fftshift" | "ifftshift" | "hann" | "hamming" | "blackman" | "kaiser" => 2,
         "fft" | "fft2" | "filtfilt" | "conv" | "freqs" => 3,
         "ifft" | "ifft2" | "xcorr" | "butter" | "bilinear" => 4,
         "filter" | "cheby1" | "cheby2" | "fir1" | "freqz" | "periodogram" => 5,

@@ -22,12 +22,16 @@ pub struct Matrix {
     pub cols: usize,
     /// Column-major storage: element (r, c) lives at `c * rows + r`.
     pub data: Vec<f64>,
+    /// The full shape of an array with more than two dimensions (empty for a matrix).
+    /// `cols` is then the product of the sizes after the first, so `rows`/`cols`/`data`
+    /// are the 2-D view MATLAB gives with `[r, c] = size(A)`.
+    nd: Vec<usize>,
 }
 
 impl Matrix {
     pub fn new(rows: usize, cols: usize, data: Vec<f64>) -> Self {
         debug_assert_eq!(rows * cols, data.len());
-        Matrix { rows, cols, data }
+        Matrix { rows, cols, data, nd: Vec::new() }
     }
     pub fn filled(rows: usize, cols: usize, v: f64) -> Self {
         Matrix::new(rows, cols, vec![v; rows * cols])
@@ -100,15 +104,68 @@ impl Matrix {
     }
 
     pub fn map(&self, f: impl Fn(f64) -> f64) -> Matrix {
-        Matrix::new(self.rows, self.cols, self.data.iter().map(|&x| f(x)).collect())
+        self.same_shape(self.data.iter().map(|&x| f(x)).collect())
+    }
+
+    // ---------------- N-D shape ----------------
+
+    /// An array of the given shape; trailing sizes of 1 are dropped, and two or fewer
+    /// dimensions give a plain matrix.
+    pub fn nd(dims: &[usize], data: Vec<f64>) -> Matrix {
+        let mut d: Vec<usize> = dims.to_vec();
+        while d.len() > 2 && d[d.len() - 1] == 1 {
+            d.pop();
+        }
+        match d.len() {
+            0 => Matrix::new(1, 1, data),
+            1 => Matrix::new(d[0], 1, data),
+            2 => Matrix::new(d[0], d[1], data),
+            _ => {
+                let cols = d[1..].iter().product();
+                debug_assert_eq!(d[0] * cols, data.len());
+                Matrix { rows: d[0], cols, data, nd: d }
+            }
+        }
+    }
+    /// The full shape: at least two sizes.
+    pub fn dims(&self) -> Vec<usize> {
+        if self.nd.is_empty() { vec![self.rows, self.cols] } else { self.nd.clone() }
+    }
+    pub fn ndims(&self) -> usize {
+        self.nd.len().max(2)
+    }
+    /// More than two dimensions?
+    pub fn is_nd(&self) -> bool {
+        !self.nd.is_empty()
+    }
+    /// Size along dimension `d` (0-based); 1 past the last dimension.
+    pub fn dim(&self, d: usize) -> usize {
+        match (d, self.nd.is_empty()) {
+            (0, _) => self.rows,
+            (1, true) => self.cols,
+            (_, true) => 1,
+            (_, false) => self.nd.get(d).copied().unwrap_or(1),
+        }
+    }
+    /// The same elements in a new shape (same number of elements).
+    pub fn with_dims(self, dims: &[usize]) -> Matrix {
+        Matrix::nd(dims, self.data)
+    }
+    /// New data in the shape of `self`.
+    pub fn same_shape(&self, data: Vec<f64>) -> Matrix {
+        debug_assert_eq!(data.len(), self.data.len());
+        Matrix { rows: self.rows, cols: self.cols, data, nd: self.nd.clone() }
     }
 
     /// Element-wise binary op with scalar broadcasting (and row/column broadcasting,
     /// like modern MATLAB/Octave).
     pub fn zip(&self, other: &Matrix, op: &str, f: impl Fn(f64, f64) -> f64) -> Result<Matrix> {
-        if self.rows == other.rows && self.cols == other.cols {
+        if self.rows == other.rows && self.cols == other.cols && self.nd == other.nd {
             let data = self.data.iter().zip(&other.data).map(|(&a, &b)| f(a, b)).collect();
-            return Ok(Matrix::new(self.rows, self.cols, data));
+            return Ok(self.same_shape(data));
+        }
+        if self.is_nd() || other.is_nd() {
+            return crate::nd::broadcast(self, other, op, f);
         }
         let bc = |a: usize, b: usize| a == b || a == 1 || b == 1;
         if !bc(self.rows, other.rows) || !bc(self.cols, other.cols) {

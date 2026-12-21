@@ -47,6 +47,18 @@ fn value_to_json(v: &Value) -> Json {
         }
         Value::Sym(m) if m.is_scalar() => json!(m.data[0].to_string()),
         Value::Sym(m) => json!((0..m.rows).map(|r| (0..m.cols).map(|c| m.get(r, c).to_string()).collect::<Vec<_>>()).collect::<Vec<_>>()),
+        Value::Typed(t) => {
+            let mut j = value_to_json(&Value::Num(t.m.clone()));
+            if let Some(o) = j.as_object_mut() {
+                o.insert("class".into(), json!(t.class.name()));
+            }
+            j
+        }
+        Value::Num(m) | Value::Bool(m) if m.is_nd() => {
+            let num = |x: f64| if x.is_finite() { json!(x) } else { json!(numera_core::value::fmt_num(x)) };
+            // N-D arrays: the shape and the elements in column-major order
+            json!({ "dims": m.dims(), "data": m.data.iter().map(|&x| num(x)).collect::<Vec<_>>() })
+        }
         Value::Num(m) | Value::Bool(m) => {
             let num = |x: f64| if x.is_finite() { json!(x) } else { json!(numera_core::value::fmt_num(x)) };
             if m.is_scalar() {
