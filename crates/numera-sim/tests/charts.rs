@@ -1,0 +1,153 @@
+//! State charts: substates, parallel states, history, events between states and charts,
+//! exactly located triggers.
+
+use numera_sim::*;
+
+mod common;
+use common::charts::*;
+
+fn sim(json: &str) -> SimResult {
+    simulate(&parse_model(json).unwrap()).unwrap()
+}
+
+/// Value of a signal at the last output time ≤ t (after both sides of an event).
+fn at(r: &SimResult, name: &str, t: f64) -> f64 {
+    let k = r.t.iter().rposition(|&x| x <= t + 1e-9).unwrap();
+    r.signals[name][k]
+}
+
+
+#[test]
+fn substates_are_entered_and_exited_in_order_and_history_resumes_them() {
+    let r = sim(&HIERARCHY.replace("HISTORY", "deep"));
+    // state numbers: Off 1, On 2, Low 3, High 4 (the innermost active state)
+    for (t, n) in [(0.0, 1.0), (0.45, 1.0), (0.5, 3.0), (0.75, 3.0), (0.8, 4.0), (1.45, 4.0), (1.5, 1.0), (2.0, 4.0), (2.95, 4.0), (3.0, 1.0), (3.5, 4.0)] {
+        assert_eq!(at(&r, "n", t), n, "state at t = {t}");
+    }
+    // entry On(1) Low(2); exit Low(5) entry High(3); exit High(4) and On(6), innermost first;
+    // back into On with history: On(1) High(3)
+    assert_eq!(at(&r, "seq", 0.5), 12.0);
+    assert_eq!(at(&r, "seq", 0.8), 1253.0);
+    assert_eq!(at(&r, "seq", 1.5), 125346.0);
+    assert_eq!(at(&r, "seq", 2.0), 12534613.0);
+    // deep history resumes the whole configuration below On (Y inside Mid) …
+    let y = 5.0;
+    assert_eq!(at(&r, "nd", 0.3), 4.0); // X
+    assert_eq!(at(&r, "nd", 0.5), y);
+    assert_eq!(at(&r, "nd", 0.9), 1.0);
+    assert_eq!(at(&r, "nd", 1.2), y);
+    // … shallow history only On's own substate (Mid), whose default is X
+    let r = sim(&HIERARCHY.replace("HISTORY", "shallow"));
+    assert_eq!(at(&r, "nd", 1.2), 4.0);
+    // the active states over time, for animation
+    let tr = &r.charts["c"];
+    assert_eq!(tr.states, ["Off", "On", "Low", "High"]);
+    assert_eq!(tr.active[0], [0]);
+    let k = tr.t.iter().position(|&t| (t - 0.8).abs() < 1e-9).unwrap();
+    assert_eq!(tr.active[k], [1, 3]);
+}
+
+
+#[test]
+fn parallel_states_run_together_and_local_events_reach_them_in_the_same_hit() {
+    let r = sim(PARALLEL);
+    assert_eq!(at(&r, "b", 0.0), 1.0);
+    assert_eq!(at(&r, "b", 0.15), 1.0);
+    assert_eq!(at(&r, "b", 0.2), 2.0); // A sends go at 0.2; B takes it at once
+    assert_eq!(at(&r, "b", 0.4), 1.0);
+    assert_eq!(at(&r, "b", 0.6), 2.0);
+    assert_eq!(at(&r, "hits", 2.0), 5.0); // 0.2, 0.6, 1.0, 1.4, 1.8
+    let tr = &r.charts["p"];
+    let k = tr.t.iter().position(|&t| (t - 0.2).abs() < 1e-9).unwrap();
+    assert_eq!(tr.active[k], [0, 2, 3, 5]); // A, A2, B, B2
+}
+
+
+#[test]
+fn output_events_reach_other_charts_at_once_one_execution_per_event() {
+    let r = sim(BETWEEN);
+    assert_eq!(at(&r, "ticks", 0.25), 0.0);
+    assert_eq!(at(&r, "ticks", 0.3), 2.0);
+    // the receiver samples every second, but executes when events arrive: two per send
+    assert_eq!(at(&r, "k", 0.25), 0.0);
+    assert_eq!(at(&r, "k", 0.3), 2.0);
+    assert_eq!(at(&r, "m", 0.3), 0.0);
+    assert_eq!(at(&r, "k", 0.6), 4.0);
+    assert_eq!(at(&r, "k", 1.5), 10.0);
+    assert_eq!(at(&r, "k", 1.5), at(&r, "sent", 1.5));
+}
+
+
+#[test]
+fn exact_charts_execute_at_the_located_trigger_times() {
+    let t_down = (std::f64::consts::PI - 0.3) / (2.0 * std::f64::consts::PI);
+    let last = |r: &SimResult, n: &str| *r.signals[n].last().unwrap();
+    // sampled: at the next sample hit
+    let r = sim(&EXACT.replace("SOLVER", "dopri45").replace("EXACT", "false"));
+    assert!((last(&r, "t_on") - 0.3).abs() < 1e-9);
+    assert!((last(&r, "t_ev") - 0.5).abs() < 1e-9);
+    assert!((last(&r, "t_tm") - 0.2).abs() < 1e-9);
+    // exact with an adaptive solver: at the crossing
+    for solver in ["dopri45", "rodas4"] {
+        let r = sim(&EXACT.replace("SOLVER", solver).replace("EXACT", "true"));
+        assert!((last(&r, "t_on") - 0.237).abs() < 1e-9, "{solver}: {}", last(&r, "t_on"));
+        assert!((last(&r, "t_ev") - t_down).abs() < 1e-9, "{solver}: {}", last(&r, "t_ev"));
+        assert!((last(&r, "t_tm") - 0.137).abs() < 1e-9, "{solver}: {}", last(&r, "t_tm"));
+        // 9 sample hits after the first plus the three trigger instants
+        assert_eq!(last(&r, "runs"), 8.0 + 3.0, "{solver}");
+        assert!(r.events.iter().any(|t| (t - 0.237).abs() < 1e-9));
+    }
+    // exact with a fixed-step solver: at the step after the crossing
+    let r = sim(&EXACT.replace("SOLVER", "rk4").replace("EXACT", "true"));
+    assert!((last(&r, "t_on") - 0.24).abs() < 1e-9);
+    assert!((last(&r, "t_ev") - 0.46).abs() < 1e-9);
+    assert!((last(&r, "t_tm") - 0.14).abs() < 1e-9);
+}
+
+#[test]
+fn chart_structure_errors_are_reported() {
+    let chart = |states: &str, trans: &str, extra: &str| {
+        format!(
+            r#"{{"name":"c","t_end":1,"blocks":[{{"id":"sm","type":"chart","outputs":["y"],{extra}"states":{states},"transitions":{trans}}},{{"id":"o","type":"outport"}}],"connections":[["sm","o"]]}}"#
+        )
+    };
+    let err = |json: String| Compiled::new(&parse_model(&json).unwrap()).unwrap_err();
+    let par = r#"[{"name":"A"},{"name":"B"}]"#;
+    let e = err(chart(par, r#"[{"from":"A","to":"B"}]"#, r#""parallel":true,"#));
+    assert!(e.contains("between parallel states"), "{e}");
+    let e = err(chart(r#"[{"name":"A","parent":"B"},{"name":"B","parent":"A"}]"#, "[]", ""));
+    assert!(e.contains("inside itself"), "{e}");
+    let e = err(chart(r#"[{"name":"A","initial":"B"},{"name":"B"}]"#, "[]", ""));
+    assert!(e.contains("not a substate of `A`"), "{e}");
+    let e = err(chart(par, r#"[{"from":"A","to":"B","action":"send(nope);"}]"#, ""));
+    assert!(e.contains("no local or output event named `nope`"), "{e}");
+    let e = err(chart(par, r#"[{"from":"A","to":"B","event":"o"}]"#, r#""events":[{"name":"o","scope":"output"}],"#));
+    assert!(e.contains("output event"), "{e}");
+    // an endless loop of local events
+    let json = chart(
+        r#"[{"name":"A","entry":"send(e);"},{"name":"B"}]"#,
+        r#"[{"from":"A","to":"A","event":"e"}]"#,
+        r#""events":[{"name":"e","scope":"local"}],"#,
+    );
+    let e = simulate(&parse_model(&json).unwrap()).unwrap_err();
+    assert!(e.contains("more than 64 events"), "{e}");
+}
+
+#[test]
+fn the_traffic_light_example_cycles_flashes_at_night_and_resumes() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/traffic_light.nmodel.json")).unwrap();
+    let r = sim(&text);
+    let lights = |t: f64| [at(&r, "red", t), at(&r, "yellow", t), at(&r, "green", t), at(&r, "walk", t)];
+    assert_eq!(lights(1.0), [0.0, 0.0, 1.0, 0.0]);
+    assert_eq!(lights(4.5), [0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(lights(6.0), [1.0, 0.0, 0.0, 1.0]); // red: the walkers cross (a local event)
+    assert_eq!(lights(7.6), [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(lights(9.0), [0.0, 0.0, 1.0, 0.0]);
+    // night from t = 12 (exact: at once, not at the next sample): yellow flashing
+    assert_eq!(lights(12.0), [0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(lights(12.6), [0.0, 0.0, 0.0, 0.0]);
+    // morning at 17: deep history resumes green, whose timer starts again
+    assert_eq!(lights(17.0), [0.0, 0.0, 1.0, 0.0]);
+    assert_eq!(lights(20.9), [0.0, 0.0, 1.0, 0.0]);
+    assert_eq!(lights(21.0), [0.0, 1.0, 0.0, 0.0]);
+}

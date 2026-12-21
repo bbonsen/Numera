@@ -37,7 +37,7 @@
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
-    ["Simulation", "simulate findop trim linearize"],
+    ["Simulation", "simulate findop trim linearize frestimate"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 
   const isMac = navigator.platform.toUpperCase().includes("MAC");
@@ -512,7 +512,15 @@ plot(t, Y(:, 1))</pre>
 initial state, a steady state or a simulated time, and puts the system into the workspace as <code>linsys</code>. In code:</p>
 <pre>op = findop("motor_speed.nmodel.json");      % steady state; findop(model, t) takes a simulated time
 L = linearize("motor_speed.nmodel.json", op);  % between the model's linearization points
-margin(L)</pre>
+margin(L)
+H = frestimate("motor_speed.nmodel.json", logspace(-1, 2, 20));  % by simulation, at the same points</pre>
+<p><b>State charts.</b> Double-click a state-machine block to edit it. Drop a state onto another (or drag it there) to make it a
+substate; a state with substates has <b>exclusive</b> substates (one active, starting at the initial one) or <b>parallel</b> ones
+(all active, dashed borders), and a <b>history</b> junction (H: resume the last substate, H*: all of them). Actions can
+<code>send(name)</code> a <b>local</b> event, taken by the other states in the same step, or an <b>output</b> event, an output port that
+another chart reads with a <b>count</b> input event. <b>Exact triggers</b> runs the chart at the instant an event, a guard or a timer
+fires instead of the next sample. After a simulation the chart shows the active states; the bar at its top plays the run.
+See <code>examples/traffic_light.nmodel.json</code>.</p>
 <p>From the command line: <code>numera sim model.nmodel.json --plot out.svg</code> and
 <code>numera codegen model.nmodel.json -o firmware/</code> (plain C99 for microcontrollers).</p>
 <p><b>Programs for a board.</b> Choose a <b>Board</b> in the model's settings (click the background) and use the blocks of

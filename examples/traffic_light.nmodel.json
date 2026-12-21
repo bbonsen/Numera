@@ -1,0 +1,46 @@
+{
+  "name": "traffic_light",
+  "dt": 0.01,
+  "t_end": 25.0,
+  "solver": "rk4",
+  "blocks": [
+    { "id": "night", "type": "pulse", "period": 20.0, "duty": 0.25, "delay": 12.0, "pos": [40, 140] },
+    {
+      "id": "controller", "type": "chart", "pos": [220, 110], "size": [150, 120],
+      "inputs": ["mode"], "outputs": ["red", "yellow", "green", "walk"], "ts": 0.1, "exact": true,
+      "events": [{ "name": "cross", "scope": "local" }],
+      "states": [
+        { "name": "Normal", "history": "deep", "parallel": true, "pos": [40, 40] },
+        { "name": "Lights", "parent": "Normal", "pos": [70, 110] },
+        { "name": "Green", "parent": "Lights", "entry": "green = 1; red = 0;", "exit": "green = 0;", "pos": [100, 180] },
+        { "name": "Yellow", "parent": "Lights", "entry": "yellow = 1;", "exit": "yellow = 0;", "pos": [100, 300] },
+        { "name": "Red", "parent": "Lights", "entry": "red = 1;\nsend(cross);", "pos": [100, 420] },
+        { "name": "Walkers", "parent": "Normal", "pos": [400, 110] },
+        { "name": "Wait", "parent": "Walkers", "entry": "walk = 0;", "pos": [430, 180] },
+        { "name": "Walk", "parent": "Walkers", "entry": "walk = 1;", "pos": [430, 330] },
+        { "name": "Flashing", "entry": "red = 0; green = 0; walk = 0;", "exit": "yellow = 0;", "pos": [760, 120] },
+        { "name": "On", "parent": "Flashing", "entry": "yellow = 1;", "pos": [790, 190] },
+        { "name": "Off", "parent": "Flashing", "entry": "yellow = 0;", "pos": [790, 320] }
+      ],
+      "transitions": [
+        { "from": "Green", "to": "Yellow", "after": 4.0 },
+        { "from": "Yellow", "to": "Red", "after": 1.0 },
+        { "from": "Red", "to": "Green", "after": 3.0 },
+        { "from": "Wait", "to": "Walk", "event": "cross" },
+        { "from": "Walk", "to": "Wait", "after": 2.5 },
+        { "from": "Normal", "to": "Flashing", "guard": "mode > 0.5" },
+        { "from": "Flashing", "to": "Normal", "guard": "mode < 0.5" },
+        { "from": "On", "to": "Off", "after": 0.5 },
+        { "from": "Off", "to": "On", "after": 0.5 }
+      ]
+    },
+    { "id": "red", "type": "outport", "pos": [460, 60] },
+    { "id": "yellow", "type": "outport", "pos": [460, 120] },
+    { "id": "green", "type": "outport", "pos": [460, 180] },
+    { "id": "walk", "type": "outport", "pos": [460, 240] }
+  ],
+  "connections": [
+    ["night", "controller"],
+    ["controller:1", "red"], ["controller:2", "yellow"], ["controller:3", "green"], ["controller:4", "walk"]
+  ]
+}

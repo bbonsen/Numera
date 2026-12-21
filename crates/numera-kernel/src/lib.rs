@@ -326,6 +326,7 @@ fn result_json(c: &numera_sim::Compiled, r: &numera_sim::SimResult) -> Json {
         "signals": r.signals,
         "groups": r.groups,
         "events": r.events,
+        "charts": charts_json(r),
         "stats": { "steps": r.stats.steps, "rejected": r.stats.rejected, "rhs_evals": r.stats.rhs_evals, "jacobians": r.stats.jacobians, "dense_rejected": r.stats.dense_rejected },
         "figures": figures,
         "values": sink_values(c, r),
@@ -344,6 +345,12 @@ fn sink_values(c: &numera_sim::Compiled, r: &numera_sim::SimResult) -> Json {
         }
     }
     Json::Object(out)
+}
+
+/// The active states of each chart over time: `{ id: { states, t, active } }`, `active`
+/// holding indices in `states`, one entry per change.
+fn charts_json(r: &numera_sim::SimResult) -> Json {
+    r.charts.iter().map(|(id, tr)| (id.clone(), json!({ "states": tr.states, "t": tr.t, "active": tr.active }))).collect::<serde_json::Map<_, _>>().into()
 }
 
 /// Points per trace in the live plots of a running simulation.
@@ -715,7 +722,7 @@ impl Kernel {
                 let Some(r) = snapshot else { return Ok(json!({ "done": false, "time": 0.0, "t_end": t_end, "figures": [] })) };
                 let figures: Vec<String> =
                     numera_sim::scope_figures(&c, &r, Some((0.0, t_end)), LIVE_POINTS).iter().map(|f| f.to_svg()).collect();
-                Ok(json!({ "done": false, "time": r.t.last().copied().unwrap_or(0.0), "t_end": t_end, "points": r.t.len(), "figures": figures, "values": sink_values(&c, &r) }))
+                Ok(json!({ "done": false, "time": r.t.last().copied().unwrap_or(0.0), "t_end": t_end, "points": r.t.len(), "figures": figures, "values": sink_values(&c, &r), "charts": charts_json(&r) }))
             }
             "simulate_model_stop" => {
                 let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;

@@ -290,7 +290,7 @@
     params: "one per line: name = value (a number, a vector or a workspace expression)",
     state: "one per line: name = initial value; kept from one sample to the next (needs ts)",
     variables: "one per line: name = initial value",
-    events: "comma-separated: name or name:rising / name:falling / name:either; each adds an input",
+    events: "comma-separated: name (an input, rising edge), name:falling / name:either / name:count (events counted, from another chart's output event); name:local (sent with send(name) to the chart's own states); name:output (sent with send(name), an output port)",
     invert: "active low: the pin is low when the signal is 1",
     "encoder.invert": "count the other way",
     "encoder.sim_input": "adds an input that stands for the angle in rad in simulation, for example from a model of the motor; that part is left out of the firmware",
@@ -337,10 +337,13 @@
       case "can_receive": case "serial_receive": case "i2c_read": case "spi_read": return b.sim_input ? (b.signals || []).length : 0;
       case "can_transmit": case "serial_transmit": case "i2c_write": case "spi_write": return (b.signals || []).length;
       case "script": return (b.inputs || []).length;
-      case "chart": return (b.inputs || []).length + (b.events || []).length;
+      case "chart": return (b.inputs || []).length + inEvents(b).length;
       default: return 1;
     }
   };
+  // chart events: input events are input ports, output events output ports
+  const inEvents = (b) => (b.events || []).filter((e) => !e.scope || e.scope === "input");
+  const outEvents = (b) => (b.events || []).filter((e) => e.scope === "output");
   const nOutputs = (b) => {
     if (["scope", "display", "led", "outport", "digital_out", "pwm_out", "can_transmit", "serial_transmit", "i2c_write", "spi_write"].includes(b.type)) return 0;
     if (["can_receive", "serial_receive", "i2c_read", "spi_read"].includes(b.type)) return (b.signals || []).length + (b.status ? 2 : 0);
@@ -348,7 +351,7 @@
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
     if (b.type === "demux") return b.outputs ?? 2;
     if (b.type === "script") return (b.outputs || []).length;
-    if (b.type === "chart") return (b.outputs || []).length + (b.state_output ? 1 : 0);
+    if (b.type === "chart") return (b.outputs || []).length + outEvents(b).length + (b.state_output ? 1 : 0);
     return 1;
   };
   const inLabels = (b) => {
@@ -357,7 +360,7 @@
     if (b.type === "integrator" && b.reset) return ["u", "rst", "x0"];
     if (b.type === "lookup2d") return ["row", "col"];
     if (b.type === "script") return b.inputs || [];
-    if (b.type === "chart") return [...(b.inputs || []), ...(b.events || []).map((e) => "⚡" + e.name)];
+    if (b.type === "chart") return [...(b.inputs || []), ...inEvents(b).map((e) => "⚡" + e.name)];
     if (b.type.endsWith("_transmit") || (b.type.endsWith("_receive") && b.sim_input)) return (b.signals || []).map((x) => x.name);
     if (b.type === "sum") return (String(b.signs).match(/[+-]/g) || []);
     if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "inport").map((x) => x.id);
@@ -368,7 +371,7 @@
     if (b.type === "encoder") return ["angle", "speed"];
     if (b.type.endsWith("_receive")) return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
     if (b.type === "script") return b.outputs || [];
-    if (b.type === "chart") return [...(b.outputs || []), ...(b.state_output ? ["state"] : [])];
+    if (b.type === "chart") return [...(b.outputs || []), ...outEvents(b).map((e) => "⚡" + e.name), ...(b.state_output ? ["state"] : [])];
     return [];
   };
   const vfmt = (v) => (Array.isArray(v) ? `[${v.map(fmt).join(" ")}]` : fmt(v));
@@ -716,6 +719,11 @@
             <g class="me-view"><rect class="me-bg" x="-50000" y="-50000" width="100000" height="100000" fill="url(#meGrid)"></rect><g class="me-wires"></g><g class="me-blocks"></g><g class="me-temp"></g></g>
           </svg>
           <div class="me-empty-hint hidden">Drag blocks here from the palette</div>
+          <div class="me-anim hidden" title="The active states during the last simulation">
+            <button data-act="animplay" title="Play the run (again: pause)">▶</button>
+            <input type="range" min="0" step="any" aria-label="Time">
+            <span class="t"></span>
+          </div>
           <div class="me-zoom">
             <button data-act="zoomout" title="Zoom out">−</button>
             <button data-act="fit" class="wide" title="Fit the diagram in view">Fit</button>
@@ -814,6 +822,12 @@
       e.preventDefault();
     });
 
+    root.querySelector(".me-anim input").addEventListener("input", (e) => {
+      if (st.animTimer) { cancelAnimationFrame(st.animTimer); st.animTimer = null; }
+      const v = Number(e.target.value);
+      st.animT = v >= animEnd() ? null : v;
+      renderDiagram();
+    });
     root.addEventListener("click", (e) => {
       const b = e.target.closest("[data-act]");
       if (b) action(b.dataset.act);
@@ -869,8 +883,9 @@
     const c = chartBlock();
     const items = c ? c.states || [] : d.blocks;
     if (!items.length || !r.width) { st.view = { x: 40, y: 30, s: 1 }; renderView(); return; }
-    const xs = c ? items.flatMap((x) => [x.pos[0] - 60, x.pos[0] + SW + 40]) : d.blocks.flatMap((b) => [b.pos[0] - 20, b.pos[0] + blockW(b) + 20]);
-    const ys = c ? items.flatMap((x) => [x.pos[1] - 60, x.pos[1] + SH + 40]) : d.blocks.flatMap((b) => [b.pos[1] - 20, b.pos[1] + blockH(b) + 34]);
+    const boxes = c ? [...chartBoxes(c).values()] : [];
+    const xs = c ? boxes.flatMap((b) => [b.x - 60, b.x + b.w + 40]) : d.blocks.flatMap((b) => [b.pos[0] - 20, b.pos[0] + blockW(b) + 20]);
+    const ys = c ? boxes.flatMap((b) => [b.y - 70, b.y + b.h + 40]) : d.blocks.flatMap((b) => [b.pos[1] - 20, b.pos[1] + blockH(b) + 34]);
     const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
     const s = Math.min(1.5, Math.max(0.2, Math.min(r.width / (x1 - x0), r.height / (y1 - y0))));
     st.view = { s, x: (r.width - (x1 - x0) * s) / 2 - x0 * s, y: (r.height - (y1 - y0) * s) / 2 - y0 * s };
@@ -906,6 +921,7 @@
 
   function renderDiagram() {
     if (st.chart) return renderChart();
+    renderAnim();
     const d = diagram();
     const gw = st.root.querySelector(".me-wires");
     const gb = st.root.querySelector(".me-blocks");
@@ -1181,13 +1197,15 @@
     }
     return o;
   }
-  const eventsText = (ev) => (ev || []).map((e) => (e.trigger && e.trigger !== "rising" ? `${e.name}:${e.trigger}` : e.name)).join(", ");
+  const eventsText = (ev) =>
+    (ev || []).map((e) => (e.scope && e.scope !== "input" ? `${e.name}:${e.scope}` : e.trigger && e.trigger !== "rising" ? `${e.name}:${e.trigger}` : e.name)).join(", ");
   function parseEvents(s) {
     return s.split(/[\s,]+/).filter(Boolean).map((x) => {
-      const [name, trigger = "rising"] = x.split(":");
+      const [name, kind = "rising"] = x.split(":");
       if (!isName(name)) throw new Error(`\`${name}\` is not a valid name`);
-      if (!["rising", "falling", "either"].includes(trigger)) throw new Error("trigger: rising, falling or either");
-      return trigger === "rising" ? { name } : { name, trigger };
+      if (kind === "local" || kind === "output") return { name, scope: kind };
+      if (!["rising", "falling", "either", "count"].includes(kind)) throw new Error("after the colon: rising, falling, either, count, local or output");
+      return kind === "rising" ? { name } : { name, trigger: kind };
     });
   }
   const setOrDelete = (o, k, v) => { if (v === undefined || v === "" || (Array.isArray(v) && !v.length) || (typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length)) delete o[k]; else o[k] = v; };
@@ -1377,10 +1395,20 @@
     field(box, "Events", eventsText(b.events), (s) => { const v = parseEvents(s); mutate(() => { setOrDelete(b, "events", v); prune(d); }); }, { hint: PARAM_HINT.events });
     field(box, "Variables", assignText(b.variables), (s) => { const v = parseAssign(s, true); mutate(() => setOrDelete(b, "variables", v)); }, { textarea: 2, hint: PARAM_HINT.variables });
     field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, true); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
-    const states = (b.states || []).map((x) => [x.name, x.name]);
-    field(box, "Initial state", b.initial || (states[0] || [""])[0], (v) => mutate(() => { if (v === (b.states[0] || {}).name) delete b.initial; else b.initial = v; }), { options: states });
+    chartSettings(box, b, d);
+  }
+  /** Settings of a whole chart: the top-level states, the state output, exact triggers. */
+  function chartSettings(box, b, d) {
+    const top = (b.states || []).filter((x) => !x.parent);
+    const states = top.map((x) => [x.name, x.name]);
+    field(box, "Top-level states", b.parallel ? "parallel" : "exclusive", (v) => mutate(() => setOrDelete(b, "parallel", v === "parallel" ? true : undefined)),
+      { options: [["exclusive", "exclusive: one active at a time"], ["parallel", "parallel: all active together"]] });
+    if (!b.parallel) field(box, "Initial state", b.initial || (states[0] || [""])[0], (v) => mutate(() => { if (v === (top[0] || {}).name) delete b.initial; else b.initial = v; }), { options: states });
     field(box, "State output", b.state_output ? "yes" : "no", (v) => mutate(() => { setOrDelete(b, "state_output", v === "yes" ? true : undefined); prune(d); }),
-      { options: [["no", "no"], ["yes", "yes: an output with the active state's number"]] });
+      { options: [["no", "no"], ["yes", "yes: an output with the innermost active state's number"]] });
+    field(box, "Exact triggers", b.exact ? "yes" : "no", (v) => mutate(() => setOrDelete(b, "exact", v === "yes" ? true : undefined)),
+      { options: [["no", "no: events and guards are sampled every Ts"], ["yes", "yes: also run when an event, a guard or a timer fires"]],
+        hint: "With yes, the solver locates the instant an input event crosses zero, a guard on the inputs becomes true or an after/every time is reached, and the chart runs then (adaptive solvers exactly; fixed-step solvers at the next step)." });
   }
 
   function parseNum(s) {
@@ -1594,9 +1622,12 @@
       mutate(() => {
         if (st.sel.kind === "state") {
           const n = st.sel.name;
+          const gone = stateOf(c, n);
+          // its substates move up to its parent
+          for (const o of c.states) if (o.parent === n) setOrDelete(o, "parent", gone?.parent);
           c.states = c.states.filter((x) => x.name !== n);
           c.transitions = c.transitions.filter((t) => t.from !== n && t.to !== n);
-          if (c.initial === n) delete c.initial;
+          for (const o of [c, ...c.states]) if (o.initial === n) delete o.initial;
         } else if (st.sel.kind === "trans") {
           c.transitions.splice(st.sel.index, 1);
         }
@@ -1730,13 +1761,66 @@
 
   // ------------------------------------------------------------ state-machine charts
   // A chart block is edited in place of the diagram: states are boxes, transitions arrows.
-  const SW = 150, SH = 74;
+  const SW = 150, SH = 74, PAD = 16;
   const chartBlock = () => (st.chart ? blockById(st.chart) : null);
   const stateOf = (c, name) => c.states.find((x) => x.name === name);
+  /** Substates of the state named `name` (the top-level states for none). */
+  const kidsOf = (c, name) => c.states.filter((x) => (x.parent || null) === (name || null));
+  /** Is state x the state named `anc` or inside it? */
+  function isUnder(c, x, anc) {
+    for (let p = x, n = 0; p && n < 100; p = p.parent ? stateOf(c, p.parent) : null, n++) if (p.name === anc) return true;
+    return false;
+  }
+  const depthOf = (c, x) => { let d = 0; for (let p = x; p.parent && stateOf(c, p.parent) && d < 100; p = stateOf(c, p.parent)) d++; return d; };
+  const headH = (x) => 30 + 14 * ["entry", "during", "exit"].filter((k) => x[k]).length;
   function chartLayout(c) {
     c.states = c.states || [];
     c.transitions = c.transitions || [];
     c.states.forEach((x, i) => { if (!Array.isArray(x.pos)) x.pos = [40 + 240 * (i % 3), 60 + 150 * Math.floor(i / 3)]; });
+  }
+  /** Boxes of the states: a state without substates at its position, one with substates
+   *  around them (its header above). `skip`: a state left out, with what is inside it. */
+  function chartBoxes(c, skip) {
+    const boxes = new Map();
+    const box = (x, seen) => {
+      if (boxes.has(x.name)) return boxes.get(x.name);
+      const kids = kidsOf(c, x.name).filter((k) => !(skip && isUnder(c, k, skip)));
+      let b;
+      if (!kids.length || seen.has(x.name)) b = { x: x.pos[0], y: x.pos[1], w: SW, h: SH, kids: 0 };
+      else {
+        seen.add(x.name);
+        const bs = kids.map((k) => box(k, seen));
+        const x0 = Math.min(...bs.map((q) => q.x)) - PAD, y0 = Math.min(...bs.map((q) => q.y)) - headH(x) - 6;
+        const x1 = Math.max(...bs.map((q) => q.x + q.w)) + PAD, y1 = Math.max(...bs.map((q) => q.y + q.h)) + PAD;
+        b = { x: x0, y: y0, w: Math.max(x1 - x0, SW), h: y1 - y0, kids: kids.length };
+      }
+      boxes.set(x.name, b);
+      return b;
+    };
+    c.states.filter((x) => !(skip && isUnder(c, x, skip))).forEach((x) => box(x, new Set()));
+    return boxes;
+  }
+  /** The innermost state whose box holds (px, py), leaving out `skip` and what is inside it. */
+  function stateAt(c, boxes, px, py, skip) {
+    let best = null;
+    for (const x of c.states) {
+      if (skip && isUnder(c, x, skip)) continue;
+      const b = boxes.get(x.name);
+      if (b && px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h && (!best || depthOf(c, x) > depthOf(c, best))) best = x;
+    }
+    return best;
+  }
+  /** The substate entered by default in the state named `name` (or at the top). */
+  function initialOf(c, name) {
+    const kids = kidsOf(c, name);
+    const want = name ? stateOf(c, name)?.initial : c.initial;
+    return kids.find((k) => k.name === want) || kids[0];
+  }
+  /** Move state x into the state named p (none: the top level). */
+  function reparent(c, x, p) {
+    const old = x.parent ? stateOf(c, x.parent) : c;
+    if (old && old.initial === x.name) delete old.initial;
+    setOrDelete(x, "parent", p || undefined);
   }
   function enterChart(id) {
     st.chart = id;
@@ -1750,11 +1834,11 @@
     render();
     fit();
   }
-  /** Where the line from the centre of state s towards (tx, ty) leaves its box. */
-  function boxEdge(x, tx, ty) {
-    const cx = x.pos[0] + SW / 2, cy = x.pos[1] + SH / 2;
+  /** Where the line from the centre of box b towards (tx, ty) leaves it. */
+  function boxEdge(b, tx, ty) {
+    const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
     const dx = tx - cx, dy = ty - cy;
-    const k = Math.min(SW / 2 / Math.max(Math.abs(dx), 1e-9), SH / 2 / Math.max(Math.abs(dy), 1e-9));
+    const k = Math.min(b.w / 2 / Math.max(Math.abs(dx), 1e-9), b.h / 2 / Math.max(Math.abs(dy), 1e-9));
     return [cx + dx * k, cy + dy * k];
   }
   function transLabel(c, t) {
@@ -1769,15 +1853,23 @@
     return parts.join(" ");
   }
   /** Path and label position of transition t. */
-  function transGeom(c, t) {
-    const a = stateOf(c, t.from), b = stateOf(c, t.to);
+  function transGeom(c, t, boxes) {
+    const a = boxes.get(t.from), b = boxes.get(t.to);
     if (!a || !b) return null;
     if (a === b) {
       const n = c.transitions.filter((x) => x.from === t.from && x.to === t.to).indexOf(t);
-      const x = a.pos[0] + SW - 30 - 34 * n, y = a.pos[1];
+      const x = a.x + a.w - 30 - 34 * n, y = a.y;
       return { d: `M${x - 12},${y} C${x - 22},${y - 44} ${x + 22},${y - 44} ${x + 12},${y - 4}`, lx: x, ly: y - 42 };
     }
-    const ca = [a.pos[0] + SW / 2, a.pos[1] + SH / 2], cb = [b.pos[0] + SW / 2, b.pos[1] + SH / 2];
+    // between a state and one inside it: from / to the inner state's left edge
+    const inside = (p, q) => q.x >= p.x && q.y >= p.y && q.x + q.w <= p.x + p.w && q.y + q.h <= p.y + p.h;
+    if (inside(a, b) || inside(b, a)) {
+      const inner = inside(a, b) ? b : a;
+      const p = [inner.x, inner.y + inner.h / 2], q = [inner.x - 40, inner.y + inner.h / 2 - 30];
+      const d = inner === b ? `M${q[0]},${q[1]} Q${q[0]},${p[1]} ${p[0]},${p[1]}` : `M${p[0]},${p[1]} Q${q[0]},${p[1]} ${q[0]},${q[1]}`;
+      return { d, lx: q[0], ly: q[1] - 6 };
+    }
+    const ca = [a.x + a.w / 2, a.y + a.h / 2], cb = [b.x + b.w / 2, b.y + b.h / 2];
     const len = Math.hypot(cb[0] - ca[0], cb[1] - ca[1]) || 1;
     const nx = -(cb[1] - ca[1]) / len, ny = (cb[0] - ca[0]) / len; // left normal
     const twin = c.transitions.some((x) => x.from === t.to && x.to === t.from);
@@ -1787,49 +1879,115 @@
     const mx = (p0[0] + p1[0]) / 2 + nx * bend, my = (p0[1] + p1[1]) / 2 + ny * bend;
     return { d: `M${p0[0]},${p0[1]} Q${mx},${my} ${p1[0]},${p1[1]}`, lx: mx + nx * 6, ly: my + ny * 6 };
   }
+  /** Where a state's transition handle is, in box coordinates. */
+  const handleAt = (b) => [b.w, b.kids ? 15 : b.h / 2];
+
+  // animation: the active states of the open chart from the last (or running) simulation
+  const chartPath = () => [...st.stack, st.chart].join("__");
+  function chartTrace() {
+    const src = st.live?.charts || st.result?.charts;
+    return (st.chart && src && src[chartPath()]) || null;
+  }
+  const animEnd = () => (st.live ? st.live.time : st.model.t_end);
+  function chartActive() {
+    const tr = chartTrace();
+    if (!tr || !tr.t.length) return null;
+    const t = st.animT ?? Infinity;
+    if (tr.t[0] > t + 1e-12) return new Set();
+    let lo = 0, hi = tr.t.length - 1; // the last change at or before t
+    while (lo < hi) { const m = (lo + hi + 1) >> 1; if (tr.t[m] <= t + 1e-12) lo = m; else hi = m - 1; }
+    return new Set(tr.active[lo].map((k) => tr.states[k]));
+  }
+  function renderAnim() {
+    const bar = st.root.querySelector(".me-anim");
+    if (!bar) return;
+    const tr = chartTrace();
+    bar.classList.toggle("hidden", !tr);
+    if (!tr) return;
+    const end = animEnd();
+    const range = bar.querySelector("input");
+    range.max = String(end);
+    range.value = String(st.animT ?? end);
+    bar.querySelector(".t").textContent = `t = ${fmt(Math.min(st.animT ?? end, end))} s${st.live ? " (running)" : ""}`;
+    bar.querySelector("button").textContent = st.animTimer ? "❚❚" : "▶";
+  }
+  function animPlay() {
+    if (st.animTimer) { cancelAnimationFrame(st.animTimer); st.animTimer = null; return renderAnim(); }
+    if (!chartTrace()) return;
+    const end = animEnd();
+    let t = st.animT == null || st.animT >= end ? 0 : st.animT;
+    const speed = end / Math.min(10, Math.max(3, end)); // the whole run in 3 to 10 seconds
+    let last = performance.now();
+    const tick = (now) => {
+      t += ((now - last) / 1000) * speed;
+      last = now;
+      if (t >= end || !st.chart) { t = end; st.animTimer = null; } else st.animTimer = requestAnimationFrame(tick);
+      st.animT = t;
+      if (st.chart) renderDiagram();
+    };
+    st.animTimer = requestAnimationFrame(tick);
+  }
+
   function renderChart() {
     const c = chartBlock();
     chartLayout(c);
+    const boxes = chartBoxes(c);
+    const active = chartActive();
+    renderAnim();
     const gw = st.root.querySelector(".me-wires");
     const gb = st.root.querySelector(".me-blocks");
     gw.innerHTML = "";
     gb.innerHTML = "";
     st.root.querySelector(".me-empty-hint").classList.toggle("hidden", c.states.length > 0);
-    c.transitions.forEach((t, i) => {
-      const g = transGeom(c, t);
-      if (!g) return;
-      const sel = st.sel && st.sel.kind === "trans" && st.sel.index === i;
-      svgEl("path", { d: g.d, class: "me-wire me-trans" + (sel ? " selected" : ""), "marker-end": "url(#meArrow)" }, gw);
-      svgEl("path", { d: g.d, class: "me-wire-hit", "data-trans": i }, gw);
-      const label = transLabel(c, t);
-      if (label) {
-        const tx = svgEl("text", { class: "me-trans-label" + (sel ? " selected" : ""), x: g.lx, y: g.ly, "text-anchor": "middle", "data-trans": i }, gw);
-        tx.textContent = clip(label, 44);
-        svgEl("title", {}, tx).textContent = label;
-      }
-    });
-    const initial = c.initial || c.states[0]?.name;
-    for (const x of c.states) {
+    const order = [...c.states].sort((a, b) => depthOf(c, a) - depthOf(c, b));
+    for (const x of order) {
+      const b = boxes.get(x.name);
+      const kids = b.kids > 0;
+      const up = x.parent ? stateOf(c, x.parent) : c;
       const sel = st.sel && st.sel.kind === "state" && st.sel.name === x.name;
-      const g = svgEl("g", { class: "me-state" + (sel ? " selected" : ""), "data-state": x.name, transform: `translate(${x.pos[0]} ${x.pos[1]})` }, gb);
-      svgEl("title", {}, g).textContent = `${x.name} — drag the dot on the right onto another state to add a transition`;
-      svgEl("rect", { class: "body", width: SW, height: SH, rx: 14 }, g);
+      const cls = ["me-state", kids ? "composite" : "", up?.parallel ? "par" : "", sel ? "selected" : "", active?.has(x.name) ? "active" : ""].filter(Boolean).join(" ");
+      const g = svgEl("g", { class: cls, "data-state": x.name, transform: `translate(${b.x} ${b.y})` }, gb);
+      svgEl("title", {}, g).textContent = `${x.name}${kids ? (x.parallel ? " — parallel substates" : " — substates") : ""} — drag the dot on the right onto another state to add a transition; drag the state into another to nest it`;
+      svgEl("rect", { class: "body", width: b.w, height: b.h, rx: kids ? 10 : 14 }, g);
       const name = svgEl("text", { class: "sname", x: 12, y: 19 }, g);
-      name.textContent = clip(x.name, 18);
-      svgEl("line", { class: "sep", x1: 0, x2: SW, y1: 26, y2: 26 }, g);
+      name.textContent = clip(x.name, Math.round(b.w / 8.5));
+      svgEl("line", { class: "sep", x1: 0, x2: b.w, y1: 26, y2: 26 }, g);
       let y = 40;
       for (const k of ["entry", "during", "exit"]) {
         if (!x[k]) continue;
         const tx = svgEl("text", { class: "saction", x: 10, y }, g);
-        tx.textContent = clip(`${k}: ${x[k].replace(/\s+/g, " ")}`, 24);
+        tx.textContent = clip(`${k}: ${x[k].replace(/\s+/g, " ")}`, Math.round(b.w / 6.3));
         y += 14;
       }
-      svgEl("circle", { class: "me-port out me-handle", cx: SW, cy: SH / 2, r: 6, "data-handle": x.name }, g);
-      if (x.name === initial) {
-        svgEl("circle", { class: "me-initial", cx: -34, cy: SH / 2, r: 5 }, g);
-        svgEl("path", { class: "me-wire", d: `M-29,${SH / 2} L-6,${SH / 2}`, "marker-end": "url(#meArrow)" }, g);
+      if (x.history && kids) {
+        const hb = svgEl("g", { class: "me-history", transform: `translate(${b.w - 18} 13)` }, g);
+        svgEl("circle", { r: 9 }, hb);
+        const ht = svgEl("text", { y: 3.5, "text-anchor": "middle" }, hb);
+        ht.textContent = x.history === "deep" ? "H*" : "H";
+        svgEl("title", {}, hb).textContent = `${x.history} history: entering ${x.name} resumes ${x.history === "deep" ? "all the substates" : "the substate"} active when it was left`;
+      }
+      const [hx, hy] = handleAt(b);
+      svgEl("circle", { class: "me-port out me-handle", cx: hx, cy: hy, r: 6, "data-handle": x.name }, g);
+      if (!up?.parallel && initialOf(c, x.parent) === x) {
+        const iy = kids ? 15 : b.h / 2;
+        svgEl("circle", { class: "me-initial", cx: -30, cy: iy, r: 5 }, g);
+        svgEl("path", { class: "me-wire", d: `M-25,${iy} L-6,${iy}`, "marker-end": "url(#meArrow)" }, g);
       }
     }
+    c.transitions.forEach((t, i) => {
+      const g = transGeom(c, t, boxes);
+      if (!g) return;
+      const sel = st.sel && st.sel.kind === "trans" && st.sel.index === i;
+      // above the states, so arrows into substates stay visible
+      svgEl("path", { d: g.d, class: "me-wire me-trans" + (sel ? " selected" : ""), "marker-end": "url(#meArrow)" }, gb);
+      svgEl("path", { d: g.d, class: "me-wire-hit", "data-trans": i }, gb);
+      const label = transLabel(c, t);
+      if (label) {
+        const tx = svgEl("text", { class: "me-trans-label" + (sel ? " selected" : ""), x: g.lx, y: g.ly, "text-anchor": "middle", "data-trans": i }, gb);
+        tx.textContent = clip(label, 44);
+        svgEl("title", {}, tx).textContent = label;
+      }
+    });
   }
   function addState(x, y) {
     const c = chartBlock();
@@ -1837,7 +1995,13 @@
     let n = 1;
     while (stateOf(c, `S${n}`)) n++;
     const name = `S${n}`;
-    mutate(() => { c.states.push({ name, pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10] }); st.sel = { kind: "state", name }; });
+    const into = stateAt(c, chartBoxes(c), x + SW / 2, y + SH / 2);
+    mutate(() => {
+      const s = { name, pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10] };
+      if (into) s.parent = into.name;
+      c.states.push(s);
+      st.sel = { kind: "state", name };
+    });
   }
   function renderChartProps(box) {
     const c = chartBlock();
@@ -1853,16 +2017,31 @@
         if (v !== x.name && stateOf(c, v)) throw new Error("name already used");
         mutate(() => {
           for (const t of c.transitions) { if (t.from === x.name) t.from = v; if (t.to === x.name) t.to = v; }
-          if (c.initial === x.name) c.initial = v;
+          for (const o of [c, ...c.states]) if (o.initial === x.name) o.initial = v;
+          for (const o of c.states) if (o.parent === x.name) o.parent = v;
           x.name = v;
           st.sel.name = v;
         });
       });
-      for (const [k, hint] of [["entry", "runs when the state is entered"], ["during", "runs at each execution while the state stays active"], ["exit", "runs when the state is left"]]) {
+      for (const [k, hint] of [["entry", "runs when the state is entered"], ["during", "runs at each execution while the state stays active (before its substates)"], ["exit", "runs when the state is left (after its substates)"]]) {
         field(box, `${k[0].toUpperCase()}${k.slice(1)} action`, x[k] || "", (v) => mutate(() => setOrDelete(x, k, v.trim() ? v : undefined)), { textarea: 2, hint });
       }
+      const inside = [["", "the chart (top level)"], ...c.states.filter((o) => !isUnder(c, o, x.name)).map((o) => [o.name, o.name])];
+      field(box, "Inside", x.parent || "", (v) => mutate(() => reparent(c, x, v)), { options: inside, hint: "the state this one is a substate of; dragging a state into another does the same" });
+      const kids = kidsOf(c, x.name);
+      if (kids.length) {
+        field(box, "Substates", x.parallel ? "parallel" : "exclusive", (v) => mutate(() => setOrDelete(x, "parallel", v === "parallel" ? true : undefined)),
+          { options: [["exclusive", "exclusive (OR): one active at a time"], ["parallel", "parallel (AND): all active together"]], hint: "parallel substates run in the order they are listed, drawn with dashed borders" });
+        if (!x.parallel) {
+          field(box, "Initial substate", initialOf(c, x.name).name, (v) => mutate(() => { if (v === kids[0].name) delete x.initial; else x.initial = v; }), { options: kids.map((k) => [k.name, k.name]) });
+        }
+        field(box, "History", x.history || "", (v) => mutate(() => setOrDelete(x, "history", v || undefined)), {
+          options: [["", "none: enter the initial substates"], ["shallow", "shallow (H): resume the last active substate"], ["deep", "deep (H*): resume all substates below"]],
+        });
+      }
       const row = el("div", { class: "row" }, box);
-      if ((c.initial || c.states[0].name) !== x.name) el("button", { onclick: () => mutate(() => (c.initial = x.name)) }, row, "Make initial");
+      const up = x.parent ? stateOf(c, x.parent) : c;
+      if (up && !up.parallel && initialOf(c, x.parent) !== x) el("button", { onclick: () => mutate(() => (up.initial = x.name)) }, row, "Make initial");
       el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete state");
       return;
     }
@@ -1903,10 +2082,12 @@
     }
     const h = el("h3", {}, box, c.id);
     el("span", { class: "type" }, h, "State machine");
-    el("div", { class: "info" }, box, `Inputs: ${(c.inputs || []).join(", ") || "none"} · outputs: ${(c.outputs || []).join(", ") || "none"} · events: ${(c.events || []).map((e) => e.name).join(", ") || "none"}`);
+    el("div", { class: "info" }, box, `Inputs: ${(c.inputs || []).join(", ") || "none"} · outputs: ${(c.outputs || []).join(", ") || "none"} · events: ${eventsText(c.events) || "none"}`);
+    chartSettings(box, c, diagram());
     const help = el("div", { class: "help" }, box);
-    help.innerHTML = `<b>How to</b><br>Add states with the palette. Drag the dot on a state's right edge onto another state (or onto itself) to add a transition. Click a state or a transition to edit its actions, guard and timing.<br>
-      Actions are Numera code over the inputs, outputs, variables and <code>t</code>. The chart runs every Ts: the first enabled transition leaving the active state is taken (exit, action, entry); otherwise the state's during action runs.<br><kbd>Esc</kbd> goes back to the diagram.`;
+    help.innerHTML = `<b>How to</b><br>Add states with the palette; drop one onto a state, or drag it there, to make it a substate. Drag the dot on a state's right edge onto another state (or onto itself) to add a transition. Click a state or a transition to edit its actions, guard and timing.<br>
+      Actions are Numera code over the inputs, outputs, variables and <code>t</code>; <code>send(name)</code> sends a local or output event. The chart runs every Ts: in each active state, the first enabled transition leaving it is taken (exits, action, entries); otherwise its during action runs and then its substates.<br>
+      After a simulation the active states are highlighted; the bar at the top plays the run.<br><kbd>Esc</kbd> goes back to the diagram.`;
     el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => exitChart() }, null, "Back to the diagram"));
   }
 
@@ -1925,7 +2106,13 @@
     if (e.button === 0 && g) {
       const x0 = stateOf(c, g.dataset.state);
       if (!st.sel || st.sel.kind !== "state" || st.sel.name !== x0.name) { st.sel = { kind: "state", name: x0.name }; renderDiagram(); renderProps(); }
-      st.drag = { kind: "move", block: x0, dx: x - x0.pos[0], dy: y - x0.pos[1], moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
+      const before = JSON.stringify({ model: st.model, stack: st.stack });
+      const boxes = chartBoxes(c);
+      // a state with substates keeps where it is drawn, for when it has none left
+      for (const s of c.states) { const b = boxes.get(s.name); if (b.kids) s.pos = [b.x, b.y]; }
+      const b = boxes.get(x0.name);
+      const group = c.states.filter((s) => isUnder(c, s, x0.name)).map((s) => ({ s, x: s.pos[0], y: s.pos[1] }));
+      st.drag = { kind: "statemove", state: x0, x0: b.x, y0: b.y, dx: x - b.x, dy: y - b.y, group, moved: false, before };
       e.preventDefault();
       return;
     }
@@ -2043,12 +2230,23 @@
         dr.moved = true;
         renderDiagram();
       }
+    } else if (dr.kind === "statemove") {
+      const [x, y] = toDiagram(e.clientX, e.clientY);
+      const ox = Math.round((x - dr.dx - dr.x0) / 10) * 10, oy = Math.round((y - dr.dy - dr.y0) / 10) * 10;
+      if (ox !== dr.ox || oy !== dr.oy) {
+        for (const m of dr.group) m.s.pos = [m.x + ox, m.y + oy];
+        dr.ox = ox;
+        dr.oy = oy;
+        dr.moved = true;
+        renderDiagram();
+      }
     } else if (dr.kind === "newtrans") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
-      const a = stateOf(chartBlock(), dr.from);
+      const a = chartBoxes(chartBlock()).get(dr.from);
+      const [hx, hy] = handleAt(a);
       const t = st.root.querySelector(".me-temp");
       t.innerHTML = "";
-      svgEl("path", { class: "me-wire temp", d: `M${a.pos[0] + SW},${a.pos[1] + SH / 2} L${x},${y}`, "marker-end": "url(#meArrow)" }, t);
+      svgEl("path", { class: "me-wire temp", d: `M${a.x + hx},${a.y + hy} L${x},${y}`, "marker-end": "url(#meArrow)" }, t);
     } else if (dr.kind === "wire") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
       const b = dr.block;
@@ -2072,6 +2270,16 @@
       st.root.querySelector(".me-temp").innerHTML = "";
       renderDiagram();
       renderProps();
+    } else if (dr.kind === "statemove" && dr.moved) {
+      // dropped into another state: it becomes a substate there (or a top-level state)
+      const c = chartBlock();
+      const b = chartBoxes(c).get(dr.state.name);
+      const into = stateAt(c, chartBoxes(c, dr.state.name), b.x + b.w / 2, b.y + Math.min(b.h / 2, 20), dr.state.name);
+      if ((into?.name || undefined) !== (dr.state.parent || undefined)) reparent(c, dr.state, into?.name);
+      st.undo.push(dr.before);
+      st.redo = [];
+      setDirty(true);
+      render();
     } else if ((dr.kind === "move" || dr.kind === "size") && dr.moved) {
       st.undo.push(dr.before);
       st.redo = [];
@@ -2168,6 +2376,7 @@
       case "zoomin": { const r = svg().getBoundingClientRect(); return zoomAt(1.25, r.left + r.width / 2, r.top + r.height / 2); }
       case "zoomout": { const r = svg().getBoundingClientRect(); return zoomAt(0.8, r.left + r.width / 2, r.top + r.height / 2); }
       case "fit": return fit();
+      case "animplay": return animPlay();
       case "hideresults": st.root.querySelector(".me-results").classList.add("hidden"); return;
       case "savecode": return saveCode();
     }
@@ -2226,6 +2435,7 @@
     if (st.model !== model) { call("simulate_model_stop", { job }).catch(() => {}); return; } // closed meanwhile
     st.result = null;
     st.values = null;
+    st.animT = null;
     st.live = { time: 0, t_end: st.model.t_end, figures: [] };
     st.error = null;
     showResults("plots");
@@ -2261,11 +2471,13 @@
         if (p.done) {
           st.result = p;
           st.live = null;
+          if (st.chart) renderDiagram();
           break;
         }
-        if (p.figures.length) {
+        if (p.figures.length || (st.chart && p.charts && Object.keys(p.charts).length)) {
           st.live = p;
           if (st.resultTab === "plots") renderResults();
+          if (st.chart) renderDiagram();
         }
       }
     } catch (e) {
@@ -2854,7 +3066,7 @@
   }
   /** A result without its signals: the plots are drawn already, and of the signals only the number of points is shown. */
   function light(r) {
-    return r && { figures: r.figures, stats: r.stats, solver: r.solver, values: r.values, events: { length: r.events?.length ?? 0 }, t: { length: r.t?.length ?? 0 } };
+    return r && { figures: r.figures, stats: r.stats, solver: r.solver, values: r.values, charts: r.charts, events: { length: r.events?.length ?? 0 }, t: { length: r.t?.length ?? 0 } };
   }
   function importState(s) {
     if (!st.root) build();

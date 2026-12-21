@@ -5,6 +5,7 @@
 //! blocks, and a C99 code generator ([`generate_c`]) for model-based firmware design.
 
 pub mod chart;
+pub mod frest;
 pub mod linearize;
 pub mod codegen;
 pub mod engine;

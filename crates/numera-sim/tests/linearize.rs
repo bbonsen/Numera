@@ -361,3 +361,56 @@ fn the_language_functions_feed_the_control_toolbox() {
     let e = it.eval(&format!(r#"linearize("{}")"#, PENDULUM.replace('"', "\\\"").replace('\n', " "))).unwrap_err().message;
     assert!(e.contains("linearization points"), "{e}");
 }
+
+const LAG_DELAY: &str = r#"{
+  "name": "lagdelay", "dt": 0.002, "t_end": 1, "solver": "SOLVER",
+  "linearization": [{ "signal": "u", "type": "input" }, { "signal": "y", "type": "output" }],
+  "blocks": [
+    { "id": "u", "type": "constant", "value": 0.5 },
+    { "id": "g", "type": "transfer_fn", "num": [2], "den": [0.5, 1] },
+    { "id": "d", "type": "transport_delay", "delay": 0.1 },
+    { "id": "s", "type": "saturation", "lower": -100, "upper": 100 },
+    { "id": "y", "type": "outport" }
+  ],
+  "connections": [["u", "g"], ["g", "d"], ["d", "s"], ["s", "y"]]
+}"#;
+
+#[test]
+fn frestimate_matches_the_frequency_response_and_sees_saturation() {
+    use numera_core::control::poly::C;
+    use numera_sim::frest::{frestimate, FreOptions};
+    let w = [1.0, 3.0, 8.0];
+    let quick = FreOptions { periods: 2, settle_periods: 2, settle: 3.0, ..Default::default() };
+    let exact = |w: f64| C::new(2.0, 0.0) / C::new(1.0, 0.5 * w) * C::new(0.0, -0.1 * w).exp();
+    for solver in ["rk4", "dopri45"] {
+        let c = Compiled::new(&parse_model(&LAG_DELAY.replace("SOLVER", solver)).unwrap()).unwrap();
+        let h = frestimate(&c, "u", &["y".into()], &w, &quick).unwrap();
+        for (k, &wk) in w.iter().enumerate() {
+            let e = exact(wk);
+            let d = h[k][0] - e;
+            assert!(d.abs() < 2e-3 * e.abs(), "{solver} w={wk}: {:?} vs {:?}", (h[k][0].re, h[k][0].im), (e.re, e.im));
+        }
+    }
+    // a large sine saturates: the first harmonic is smaller than the linear response
+    let c = Compiled::new(&parse_model(&LAG_DELAY.replace("SOLVER", "rk4").replace("-100, \"upper\": 100", "-1, \"upper\": 1")).unwrap()).unwrap();
+    let h = frestimate(&c, "u", &["y".into()], &[1.0], &FreOptions { amplitude: 3.0, ..quick.clone() }).unwrap();
+    assert!(h[0][0].abs() < 0.8 * exact(1.0).abs(), "{}", h[0][0].abs());
+    // from the language, at the model's linearization points
+    let file = std::env::temp_dir().join(format!("numera_fre_{}.nmodel.json", std::process::id()));
+    std::fs::write(&file, LAG_DELAY.replace("SOLVER", "rk4")).unwrap();
+    let mut it = Interpreter::new();
+    numera_sim::register(&mut it);
+    it.eval(&format!(
+        r#"w = [1 3];
+           H = frestimate("{f}", w, struct("periods", 2, "settle_periods", 2, "settle", 3));
+           err = max(abs(H - (2 ./ (1 + 0.5i * w') .* exp(-0.1i * w'))));
+           H2 = frestimate("{f}", 2, "u", "y");"#,
+        f = file.display()
+    ))
+    .unwrap();
+    let _ = std::fs::remove_file(&file);
+    let err = it.get_var("err").unwrap().as_scalar().unwrap();
+    assert!(err < 5e-3, "{err}");
+    let e = it.eval(&format!(r#"frestimate("{}", 1000)"#, "nope.nmodel.json")).unwrap_err();
+    assert!(!e.to_string().is_empty());
+}
