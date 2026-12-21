@@ -67,12 +67,18 @@ The app has:
 
 - **Notebook** — code cells and text cells (Markdown with LaTeX math, rendered by KaTeX).
   `Shift+Enter` runs a cell and moves on; double-click text to edit it; hover a cell to move,
-  delete, or switch it between code and text.
+  delete, or switch it between code and text. `Esc` leaves a cell for command mode, where the
+  arrow keys move between cells and single keys run, add, move or delete them (Help ▸ Keyboard
+  shortcuts).
 - **Console** — a command line under the notebook that shares the same variables.
   Plots open in their own windows, or in the notebook and console if you prefer (Settings).
   The editor and the console can each be hidden from the **View** menu or in Settings (File ▸ Settings…, Ctrl/⌘ ,).
-- **Sidebar** — **Variables**, **Files** (the current folder) and **Settings** (light, dark or
-  system theme, text and code size, start folder, export options; remembered between launches).
+- **Sidebar** — **Variables** and **Files** (the current folder).
+- **Settings** (File ▸ Settings…, Ctrl/⌘ ,) — light, dark or system theme, text and code size,
+  start folder, export options and the AI assistant; remembered between launches.
+- **Assistant** — a chat panel for a cloud or local model. With *Share* ticked it sees the open
+  notebook or diagram; code in answers inserts as a cell or runs in the console with a click,
+  and changes it proposes to a block diagram are listed for you to apply (one undo step) or reject.
 - **Help** (`F1`, the **?** button, the desktop app's **Help** menu, or `doc name` in the console) — guides with runnable examples
   and a searchable reference of every function, grouped by topic.
 - **Toolbar** — new notebook or script, open, save, export (PDF, ODT or HTML), new block diagram,

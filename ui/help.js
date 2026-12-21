@@ -161,6 +161,11 @@ roots([1 2 5])</pre>`,
 <h3>Code cells</h3>
 <p><kbd>Shift</kbd>+<kbd>Enter</kbd> runs a cell and moves on, <kbd>${MOD}</kbd>+<kbd>Enter</kbd> runs it and stays.
 The <b>Run all</b> button runs every cell from the top; <b>Restart</b> clears the workspace.</p>
+<h3>From the keyboard</h3>
+<p><kbd>Esc</kbd> leaves a cell's text and keeps the cell selected (command mode). Then <kbd>↑</kbd> <kbd>↓</kbd> move between
+cells, <kbd>Enter</kbd> edits, <kbd>A</kbd> / <kbd>B</kbd> add a cell above / below, <kbd>D</kbd> <kbd>D</kbd> deletes and <kbd>Z</kbd>
+brings it back. All keys: <a href="#" data-goto="guide:keys">Keyboard shortcuts</a>; they are in the command palette
+(<kbd>${MOD}</kbd>+<kbd>K</kbd>) too.</p>
 <h3>Scripts</h3>
 <p>Plain scripts (<code>.nm</code>, <code>.m</code>) open in script mode: one code file, where lines starting
 with <code>%%</code> split it into sections you can run one at a time. It looks like the console, but
@@ -302,6 +307,10 @@ wire ports together, set parameters, then <b>Simulate</b> or <b>Generate C</b>. 
 <p><b>Notebook | Simulation</b> at the top (or <kbd>${MOD}</kbd>+<kbd>E</kbd>) switches between the two; the diagram and a running
 simulation stay open. <b>Separate window</b> moves the diagram to a window of its own, and closing that window brings it back.
 Settings can make diagrams always open in a separate window.</p>
+<p><b>Changes by the assistant.</b> Tick <b>Share</b> in the assistant panel with a diagram open and ask for a change
+(“add a PI controller before the plant”). The answer lists each change — blocks added or removed, wires, parameters — checked
+against the diagram; parameters holding code are marked. <b>Apply</b> makes the change as one undo step, <b>Reject</b> leaves the
+diagram as it is. Nothing changes without that click.</p>
 <p>Solvers: fixed-step Euler and RK4, adaptive Dormand–Prince, and stiff Rosenbrock and Rodas4, with
 zero-crossing detection for switches, saturation and resets.</p>
 <pre>[t, Y, names] = simulate("motor_speed.nmodel.json");
