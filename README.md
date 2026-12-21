@@ -13,12 +13,14 @@
   <a href="#download">Download</a> ·
   <a href="NOTES.md">Documentation</a> ·
   <a href="examples">Examples</a> ·
-  <a href="https://github.com/bbonsen/Numera/releases">Releases</a>
+  <a href="https://github.com/bbonsen/Numera/releases">Releases</a> ·
+  <a href="https://discord.gg/GsVyBTpZK">Discord</a>
 </p>
 
 <p align="center">
   <a href="https://github.com/bbonsen/Numera/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/bbonsen/Numera/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
   <a href="https://github.com/bbonsen/Numera/releases"><img src="https://img.shields.io/github/v/release/bbonsen/Numera?include_prereleases&label=release" alt="Latest release" /></a>
+  <a href="https://discord.gg/GsVyBTpZK"><img src="https://img.shields.io/badge/chat-Discord-5865F2?logo=discord&logoColor=white" alt="Chat on Discord" /></a>
   <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-67ac09" alt="Licence: MIT OR Apache-2.0" /></a>
 </p>
 
@@ -71,6 +73,8 @@ folder has notebooks, scripts and models to start from.
 - **Try it without installing:** `numera web` opens the same app in your browser.
 - **Design and roadmap:** [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Releases:** [docs/RELEASING.md](docs/RELEASING.md).
+- **Questions, ideas and help:** join the [Numera Discord](https://discord.gg/GsVyBTpZK), or open an
+  [issue](https://github.com/bbonsen/Numera/issues).
 - **Tests:** `cargo test` (this also compiles the generated C and compares it with the simulation).
 
 ## Disclaimer
