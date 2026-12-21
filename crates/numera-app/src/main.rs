@@ -211,6 +211,7 @@ const HELP_GUIDES: &[(&str, &str)] = &[
     ("linalg", "Linear Algebra"),
     ("symbolic", "Symbolic Math"),
     ("control", "Control Systems"),
+    ("signals", "Signal Processing"),
     ("simulation", "Simulation & C Code"),
     ("export", "Export"),
     ("keys", "Keyboard Shortcuts"),

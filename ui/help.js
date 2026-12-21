@@ -21,6 +21,7 @@
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol ldl pinv expm logm sqrtm funm schur hess qz balance null orth rref subspace givens triu tril kron blkdiag sylvester linsolve lsqminnorm lsqnonneg dot cross"],
     ["Special matrices", "toeplitz hankel vander compan hilb magic circshift"],
     ["Polynomials, integrals & ODEs", "poly roots polyval conv trapz ode45"],
+    ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap semilogx semilogy loglog figure subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
     ["Typeset math", "latex show"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
@@ -317,6 +318,30 @@ matrices with <code>k</code> in them); <code>usample</code>, <code>usubs</code>,
 <code>mussv</code> for matrices. Noise: <code>rng</code>, <code>wgn</code>, <code>awgn</code>, <code>colorednoise</code>, <code>mvnrnd</code>, and
 <code>lsim(..., "ProcessNoise", Q, "MeasurementNoise", R)</code>.
 See <code>examples/control.nmd</code>.</p>`,
+    },
+    {
+      id: "signals",
+      title: "Signal processing",
+      html: `
+<pre class="ex">fs = 1000; t = (0:999) / fs;
+x = sin(2*pi*50*t) + 0.5*sin(2*pi*120*t) + 0.5*randn(size(t));
+pwelch(x, 256, 128, 512, fs)          % power spectral density in dB/Hz</pre>
+<pre class="ex">[b, a] = butter(4, 0.2);             % cutoff as a fraction of Nyquist (fs/2)
+freqz(b, a)                           % magnitude and phase
+x = randn(1, 500);
+y = filtfilt(b, a, x);                % zero-phase filtering
+plot(1:500, x, 1:500, y)</pre>
+<p>Transforms: <code>fft</code>/<code>ifft</code> of any length (fast for every length, not only powers of two),
+<code>fft(x, n)</code> pads or truncates, <code>fft(x, n, dim)</code>; <code>fft2</code>/<code>ifft2</code>, <code>fftshift</code>/<code>ifftshift</code>, <code>nextpow2</code>.
+Filtering: <code>filter</code> (direct form II transposed, <code>[y, zf] = filter(b, a, x, zi)</code>), <code>filtfilt</code>,
+<code>conv(u, v, "same")</code>/<code>"valid"</code>, <code>deconv</code>, <code>xcorr</code>.</p>
+<p>Design: <code>butter</code>, <code>cheby1</code>, <code>cheby2</code>, <code>ellip</code> (low pass by default; <code>"high"</code>, <code>[w1 w2]</code> for
+band pass, <code>"stop"</code>; <code>"s"</code> for analog filters in rad/s; <code>[z, p, k]</code> outputs), <code>fir1</code> (windowed sinc),
+<code>bilinear</code>; responses with <code>freqz</code> (digital) and <code>freqs</code> (analog). Use <code>tf(b, a, Ts)</code> to bring a design
+into the control toolbox.</p>
+<p>Spectra: <code>periodogram</code>, <code>pwelch</code>, <code>spectrogram</code> (each plots when called without outputs);
+windows <code>hann</code>, <code>hamming</code>, <code>blackman</code>, <code>kaiser</code>, <code>rectwin</code>.
+See <code>examples/signals.nmd</code>.</p>`,
     },
     {
       id: "simulation",

@@ -37,7 +37,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "qr" | "qz" | "sylvester" | "linsolve" | "lsqminnorm" | "circshift" => 3,
         "linearize" => 5,
         "round" | "size" | "diag" | "find" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
-        "trapz" | "dot" | "cross" | "norm" | "rank" | "roots" | "polyval" | "conv" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
+        "trapz" | "dot" | "cross" | "norm" | "rank" | "roots" | "polyval" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
         "histcounts" | "meshgrid" | "sym" | "collect" | "solve" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
         "kroneckerDelta" | "vpa" | "rewrite" | "gradient" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" => 2,
@@ -50,6 +50,13 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "lqe" | "idare" | "ultidyn" | "dlqrfinite" => 6,
         "icare" | "lqrfinite" => 7,
         "lsim" => 8,
+        // signal processing
+        "nextpow2" | "rectwin" => 1,
+        "fftshift" | "ifftshift" | "deconv" | "hann" | "hamming" | "blackman" | "kaiser" => 2,
+        "fft" | "fft2" | "filtfilt" | "conv" | "freqs" => 3,
+        "ifft" | "ifft2" | "xcorr" | "butter" | "bilinear" => 4,
+        "filter" | "cheby1" | "cheby2" | "fir1" | "freqz" | "periodogram" => 5,
+        "ellip" | "pwelch" | "spectrogram" => 6,
         "Inf" | "inf" | "NaN" | "nan" | "true" | "false" | "zeros" | "ones" | "eye" | "rand" | "randn" | "cell" | "strings" | "NaT" | "reshape" | "repmat" |
         "horzcat" | "sprintf" | "fprintf" | "printf" | "error" | "feval" | "clear" | "struct" | "cellfun" | "arrayfun" | "isequal" | "deal" | "strcat" |
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |

@@ -1,0 +1,83 @@
+# Signals: spectra and filters
+
+*A short tour of Numera's signal processing: the FFT, filter design, filtering and spectral estimates.*
+
+## A noisy signal
+
+One second of a 50 Hz and a 120 Hz tone, sampled at 1 kHz, buried in noise.
+
+```numera
+rng(0);
+fs = 1000;
+t = (0:fs-1) / fs;
+x = sin(2*pi*50*t) + 0.5*sin(2*pi*120*t) + 0.8*randn(size(t));
+plot(t(1:200), x(1:200), "title", "The first 200 ms", "xlabel", "time [s]")
+```
+
+## The spectrum
+
+`fft` works for any length, not only powers of two. The one-sided amplitude spectrum shows
+both tones above the noise.
+
+```numera
+N = numel(x);
+X = fft(x);
+A = abs(X(1:N/2+1)) / N;
+A(2:end-1) = 2 * A(2:end-1);
+f = fs * (0:N/2) / N;
+plot(f, A, "title", "Amplitude spectrum", "xlabel", "frequency [Hz]")
+[~, k] = max(A);
+fprintf("strongest tone at %g Hz\n", f(k));
+```
+
+Welch's method averages the periodograms of overlapping segments: a smoother estimate of the
+power spectral density.
+
+```numera
+pwelch(x, 256, 128, 512, fs)
+```
+
+## Designing a filter
+
+A 6th-order Butterworth low-pass with its cutoff at 80 Hz keeps the 50 Hz tone and removes
+the 120 Hz one. `freqz` without outputs plots the response; cutoffs are given as a fraction
+of the Nyquist frequency fs/2.
+
+```numera
+[b, a] = butter(6, 80 / (fs/2));
+freqz(b, a, 512, fs)
+```
+
+An elliptic filter of the same order is far steeper, at the price of ripple in both bands.
+
+```numera
+[be, ae] = ellip(6, 0.5, 60, 80 / (fs/2));
+[h1, w] = freqz(b, a, 512, fs);
+h2 = freqz(be, ae, 512, fs);
+plot(w, 20*log10(abs(h1)), w, 20*log10(abs(h2)), "title", "Butterworth vs elliptic", "xlabel", "frequency [Hz]")
+legend("butter", "ellip")
+ylim([-100 5])
+```
+
+## Filtering
+
+`filter` runs the filter forwards and delays the signal; `filtfilt` runs it forwards and
+backwards, which cancels the delay (zero phase).
+
+```numera
+y1 = filter(b, a, x);
+y2 = filtfilt(b, a, x);
+clean = sin(2*pi*50*t);
+plot(t(1:150), clean(1:150), t(1:150), y1(1:150), t(1:150), y2(1:150), "title", "Filtered", "xlabel", "time [s]")
+legend("50 Hz tone", "filter", "filtfilt")
+fprintf("rms error: filter %.3f, filtfilt %.3f\n", sqrt(mean((y1 - clean).^2)), sqrt(mean((y2 - clean).^2)));
+```
+
+## A chirp in time and frequency
+
+A spectrogram shows how the spectrum changes over time: here a tone sweeping from 50 to 400 Hz.
+
+```numera
+c = sin(2*pi*(50*t + 175*t.^2));
+spectrogram(c, 128, 96, 256, fs)
+```
