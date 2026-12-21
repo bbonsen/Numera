@@ -284,7 +284,7 @@ pub fn register_all(it: &mut Interpreter) {
         // one size may be [] (worked out from the others)
         let free = a[1..].iter().position(|v| v.to_matrix().is_ok_and(|x| x.is_empty()));
         let mut d = if a.len() > 2 {
-            a[1..].iter().map(|v| if v.to_matrix().is_ok_and(|x| x.is_empty()) { Ok(1) } else { usize_arg(&[v.clone()], 0) }).collect::<Result<Vec<usize>>>()?
+            a[1..].iter().map(|v| if v.to_matrix().is_ok_and(|x| x.is_empty()) { Ok(1) } else { usize_arg(std::slice::from_ref(v), 0) }).collect::<Result<Vec<usize>>>()?
         } else {
             dims_nd(&a[1..])?
         };

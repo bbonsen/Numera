@@ -1,13 +1,15 @@
 //! MATLAB MAT files, version 5 (the default up to v7; v7 adds compression), for `save`,
 //! `load`, `readtable` and `writetable`.
 //!
-//! Read: numeric arrays of every class, complex arrays, and logicals, char arrays (one row is a string, more rows a string array), cell arrays
+//! Read: numeric arrays of every class (integer classes and single keep their class), N-D
+//! numeric and logical arrays, complex arrays, and logicals, char arrays (one row is a string, more rows a string array), cell arrays
 //! of text (string arrays), and 1×1 structs whose fields are columns of one length
 //! (tables). Sparse matrices, objects (MATLAB `string`, `datetime`, `table`), function
 //! handles and other structs and cells are skipped with a note. v7.3 files are HDF5 and
 //! are read by [`crate::hdf5`].
 //!
-//! Write: compressed v5 elements. Numbers are double, logicals logical, text char, string
+//! Write: compressed v5 elements. Numbers are double (integer and single arrays keep
+//! their class; N-D arrays their shape), logicals logical, text char, string
 //! arrays cell arrays of char, complex arrays complex, datetimes MATLAB datenums (`datetime(x, "ConvertFrom",
 //! "datenum")` turns them back), durations seconds, tables a struct of columns.
 //! `save(file, "-v7.3")` writes HDF5 instead (see [`crate::hdf5`]).
@@ -17,6 +19,7 @@ use flate2::write::ZlibEncoder;
 use numera_core::data::{Column, Table};
 use numera_core::error::{Error, Result};
 use numera_core::time::{TimeKind, DAY};
+use numera_core::numtype::{self, NumClass};
 use numera_core::value::Value;
 use numera_core::Matrix;
 use std::io::{Read, Write};
@@ -125,6 +128,55 @@ fn chars(ty: u32, d: &[u8], le: bool) -> Result<Vec<char>> {
     })
 }
 
+/// The numeric class of an mx class code (None: double).
+fn class_of_mx(class: u8) -> Option<NumClass> {
+    Some(match class {
+        7 => NumClass::Single,
+        8 => NumClass::Int8,
+        9 => NumClass::UInt8,
+        10 => NumClass::Int16,
+        11 => NumClass::UInt16,
+        12 => NumClass::Int32,
+        13 => NumClass::UInt32,
+        14 => NumClass::Int64,
+        15 => NumClass::UInt64,
+        _ => return None,
+    })
+}
+
+/// The mx class code and the data element type of a numeric class.
+fn mx_of_class(c: NumClass) -> (u8, u32) {
+    match c {
+        NumClass::Single => (7, MI_SINGLE),
+        NumClass::Int8 => (8, MI_INT8),
+        NumClass::UInt8 => (9, MI_UINT8),
+        NumClass::Int16 => (10, MI_INT16),
+        NumClass::UInt16 => (11, MI_UINT16),
+        NumClass::Int32 => (12, MI_INT32),
+        NumClass::UInt32 => (13, MI_UINT32),
+        NumClass::Int64 => (14, MI_INT64),
+        NumClass::UInt64 => (15, MI_UINT64),
+    }
+}
+
+/// The bytes of numbers as an element type (little-endian).
+fn typed_bytes(c: NumClass, m: &Matrix) -> Vec<u8> {
+    m.data
+        .iter()
+        .flat_map(|&x| match c {
+            NumClass::Single => (x as f32).to_le_bytes().to_vec(),
+            NumClass::Int8 => (x as i8).to_le_bytes().to_vec(),
+            NumClass::UInt8 => (x as u8).to_le_bytes().to_vec(),
+            NumClass::Int16 => (x as i16).to_le_bytes().to_vec(),
+            NumClass::UInt16 => (x as u16).to_le_bytes().to_vec(),
+            NumClass::Int32 => (x as i32).to_le_bytes().to_vec(),
+            NumClass::UInt32 => (x as u32).to_le_bytes().to_vec(),
+            NumClass::Int64 => (x as i64).to_le_bytes().to_vec(),
+            NumClass::UInt64 => (x as u64).to_le_bytes().to_vec(),
+        })
+        .collect()
+}
+
 /// A variable as read: a value, or why it was skipped.
 enum Read_ {
     Val(Value),
@@ -143,25 +195,31 @@ fn matrix(d: &[u8], le: bool) -> Result<(String, Read_)> {
     let dims: Vec<usize> = numbers(dty, dims, le)?.into_iter().map(|x| x as usize).collect();
     let (_, name) = c.element()?.ok_or_else(|| bad("a matrix has no name"))?;
     let name = String::from_utf8_lossy(name).trim_end_matches('\0').to_string();
-    if dims.len() > 2 && dims[2..].iter().any(|&n| n != 1) {
-        return Ok((name, Read_::Skip(format!("a {}-D array", dims.len()))));
+    let nd = dims.len() > 2 && dims[2..].iter().any(|&n| n != 1);
+    if nd && !(MX_DOUBLE..=MX_UINT64).contains(&class) {
+        return Ok((name, Read_::Skip(format!("a {}-D array of class {class}", dims.len()))));
     }
     let (rows, cols) = (dims.first().copied().unwrap_or(0), dims.get(1).copied().unwrap_or(1));
-    let n = rows * cols;
+    let n = if nd { dims.iter().product() } else { rows * cols };
+    let shape = if nd { dims.clone() } else { vec![rows, cols] };
     let out = match class {
         MX_DOUBLE..=MX_UINT64 => {
             let (ty, re) = c.element()?.ok_or_else(|| bad("a matrix has no data"))?;
             let mut re = numbers(ty, re, le)?;
             re.resize(n, 0.0);
-            let m = Matrix::new(rows, cols, re);
+            let m = Matrix::nd(&shape, re);
             if f0 & FLAG_COMPLEX != 0 {
                 // the imaginary parts follow the real parts
                 let (ty, im) = c.element()?.ok_or_else(|| bad("a complex matrix has no imaginary part"))?;
                 let mut im = numbers(ty, im, le)?;
                 im.resize(n, 0.0);
-                return Ok((name, Read_::Val(numera_core::complex::complex_val(m, Matrix::new(rows, cols, im)))));
+                return Ok((name, Read_::Val(numera_core::complex::complex_val(m, Matrix::nd(&shape, im)))));
             }
-            let v = if f0 & FLAG_LOGICAL != 0 { Value::Bool(m) } else { Value::Num(m) };
+            let v = match class_of_mx(class) {
+                _ if f0 & FLAG_LOGICAL != 0 => Value::Bool(m),
+                Some(c) => numtype::typed(c, &m),
+                None => Value::Num(m),
+            };
             Read_::Val(v)
         }
         MX_CHAR => {
@@ -325,30 +383,37 @@ fn element(out: &mut Vec<u8>, ty: u32, data: &[u8]) {
 /// The miMATRIX element of one array.
 fn array(name: &str, v: &Value) -> Option<Vec<u8>> {
     let mut b = Vec::new();
-    let head = |b: &mut Vec<u8>, class: u8, flags: u32, rows: usize, cols: usize| {
+    let head_nd = |b: &mut Vec<u8>, class: u8, flags: u32, dims: &[usize]| {
         let mut f = Vec::new();
         put_u32(&mut f, class as u32 | flags);
         put_u32(&mut f, 0);
         element(b, MI_UINT32, &f);
         let mut d = Vec::new();
-        d.extend_from_slice(&(rows as i32).to_le_bytes());
-        d.extend_from_slice(&(cols as i32).to_le_bytes());
+        for &n in dims {
+            d.extend_from_slice(&(n as i32).to_le_bytes());
+        }
         element(b, MI_INT32, &d);
         element(b, MI_INT8, name.as_bytes());
     };
+    let head = |b: &mut Vec<u8>, class: u8, flags: u32, rows: usize, cols: usize| head_nd(b, class, flags, &[rows, cols]);
     let doubles = |m: &Matrix| m.data.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     match v {
         Value::Num(m) => {
-            head(&mut b, MX_DOUBLE, 0, m.rows, m.cols);
+            head_nd(&mut b, MX_DOUBLE, 0, &m.dims());
             element(&mut b, MI_DOUBLE, &doubles(m));
         }
+        Value::Typed(t) => {
+            let (mx, mi) = mx_of_class(t.class);
+            head_nd(&mut b, mx, 0, &t.m.dims());
+            element(&mut b, mi, &typed_bytes(t.class, &t.m));
+        }
         Value::Complex(z) => {
-            head(&mut b, MX_DOUBLE, FLAG_COMPLEX, z.re.rows, z.re.cols);
+            head_nd(&mut b, MX_DOUBLE, FLAG_COMPLEX, &z.re.dims());
             element(&mut b, MI_DOUBLE, &doubles(&z.re));
             element(&mut b, MI_DOUBLE, &doubles(&z.im));
         }
         Value::Bool(m) => {
-            head(&mut b, MX_UINT8, FLAG_LOGICAL, m.rows, m.cols);
+            head_nd(&mut b, MX_UINT8, FLAG_LOGICAL, &m.dims());
             element(&mut b, MI_UINT8, &m.data.iter().map(|&x| (x != 0.0) as u8).collect::<Vec<_>>());
         }
         Value::Time(t) => {
@@ -499,6 +564,24 @@ mod tests {
         assert!(matches!(&back[1].1, Value::Bool(m) if m.data == vec![1.0, 0.0]));
         assert!(matches!(&back[2].1, Value::Str(s) if s == "héllo"));
         assert!(matches!(&back[3].1, Value::Strs(s) if s.data == vec!["a", ""] && s.cols == 2));
+    }
+
+    #[test]
+    fn nd_arrays_and_integer_classes_round_trip() {
+        let p = tmp("nd.mat");
+        let vars = vec![
+            ("N".to_string(), Value::Num(Matrix::nd(&[2, 3, 4], (0..24).map(f64::from).collect()))),
+            ("L".to_string(), Value::Bool(Matrix::nd(&[1, 2, 2], vec![1.0, 0.0, 0.0, 1.0]))),
+            ("i8".to_string(), numtype::typed(NumClass::Int8, &Matrix::row_vec(vec![-128.0, 5.0, 127.0]))),
+            ("u32".to_string(), numtype::typed(NumClass::UInt32, &Matrix::nd(&[1, 1, 2], vec![4e9, 7.0]))),
+            ("u64".to_string(), numtype::typed(NumClass::UInt64, &Matrix::scalar(12.0))),
+            ("sg".to_string(), numtype::typed(NumClass::Single, &Matrix::row_vec(vec![0.1, 2.5]))),
+        ];
+        assert!(write_vars(&p, &vars, &[]).unwrap().is_empty());
+        let (back, skipped) = read_vars(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(back, vars);
     }
 
     #[test]
