@@ -997,21 +997,44 @@ pub fn register_all(it: &mut Interpreter) {
         Ok(vec![])
     });
     it.register("clc", "clc — clear the console (no-op outside the GUI)", |_, _, _| Ok(vec![]));
-    it.register("exist", "exist(\"name\") — 1 if a variable, 2 if a function (built in, defined, or a file on the path), else 0;\n  exist(\"name\", \"var\") looks at variables only", |it, a, _| {
-        let n = arg(&a, 0)?.as_str()?;
-        match a.get(1) {
-            None => {}
-            Some(Value::Str(s)) if s == "var" => return one(Value::scalar(it.get_var(n).is_some() as u8 as f64)),
-            Some(_) => return Err(Error::msg("the only kind to ask for is \"var\"").hint("or leave it out: exist(\"name\")")),
-        }
-        let r = if it.get_var(n).is_some() {
-            1.0
-        } else if it.builtin_help(n).is_some() || it.has_function(n) || it.find_file(n).is_some() {
-            2.0
-        } else {
-            0.0
+    it.register("exist", "exist(\"name\") — what a name is: 1 a variable, 2 a function file or file, 5 a built-in function,\n  7 a folder, 0 nothing (a function defined in the running code also gives 2)\n  exist(\"name\", kind) looks only for that kind: \"var\", \"builtin\", \"file\" or \"dir\"", |it, a, _| {
+        let n = arg(&a, 0)?.as_str()?.to_string();
+        let kind = match a.get(1) {
+            None => None,
+            Some(v) => Some(v.as_str()?.to_string()),
         };
-        one(Value::scalar(r))
+        let var = || it.get_var(&n).is_some();
+        let r = match kind.as_deref() {
+            Some("var") => if var() { 1 } else { 0 },
+            Some("builtin") => if it.builtin_help(&n).is_some() { 5 } else { 0 },
+            Some("dir") => if std::path::Path::new(&n).is_dir() { 7 } else { 0 },
+            Some("file") => {
+                if std::path::Path::new(&n).is_dir() {
+                    7
+                } else if it.find_file(&n).is_some() || std::path::Path::new(&n).is_file() {
+                    2
+                } else {
+                    0
+                }
+            }
+            Some(_) => return Err(Error::msg("the kinds to ask for are \"var\", \"builtin\", \"file\" and \"dir\"").hint("or leave it out: exist(\"name\")")),
+            None => {
+                if var() {
+                    1
+                } else if it.has_function(&n) || it.find_file(&n).is_some() {
+                    2
+                } else if it.builtin_help(&n).is_some() {
+                    5
+                } else if std::path::Path::new(&n).is_dir() {
+                    7
+                } else if std::path::Path::new(&n).is_file() {
+                    2
+                } else {
+                    0
+                }
+            }
+        };
+        one(Value::scalar(r as f64))
     });
     it.register("run", "run(\"script.nm\") — run a script file in the current workspace", |it, a, _| {
         let path = arg(&a, 0)?.as_str()?.to_string();
@@ -1046,29 +1069,8 @@ pub fn register_all(it: &mut Interpreter) {
         }
         one(Value::scalar(s))
     });
-    it.register("help", "help name — show help for a function; help — list all functions", |it, a, _| {
-        let s = match a.first() {
-            Some(v) => {
-                let n = v.as_str()?;
-                match it.builtin_help(n) {
-                    Some(h) => format!("{h}\n"),
-                    None => format!("No help for `{n}`.\n"),
-                }
-            }
-            None => {
-                let names = it.builtin_names();
-                let mut s = String::from("Available functions (type `help(\"name\")` for details):\n");
-                for chunk in names.chunks(8) {
-                    s.push_str("  ");
-                    s.push_str(&chunk.iter().map(|n| format!("{n:<10}")).collect::<String>());
-                    s.push('\n');
-                }
-                s
-            }
-        };
-        it.print(&s);
-        Ok(vec![])
-    });
+    it.register("help", "help name — show help for a function; help — list all functions\n  For your own function files, the help is the comment right after the `function` line\n  (or the comment block at the top of the file).", help);
+    it.register("doc", "doc name — open the help for a function (in the app, the help window; elsewhere the same as help)", help);
 
     // ---- plotting and tables ----
     crate::plot_cmds::register(it);
@@ -1079,6 +1081,48 @@ pub fn register_all(it: &mut Interpreter) {
     crate::control::register(it);
     crate::linalg_cmds::register(it);
     crate::signal::register(it);
+}
+
+fn help(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let s = match a.first() {
+        Some(v) => {
+            let n = v.as_str()?.to_string();
+            // a function file shadows the built-in of the same name, so its help comes first
+            match (it.user_help(&n), it.builtin_help(&n)) {
+                (Some(u), Some(_)) => format!("{u}\n  (this shadows the built-in {n}; `which {n}` shows where it is)\n"),
+                (Some(u), None) => format!("{u}\n"),
+                (None, Some(h)) => format!("{h}\n"),
+                (None, None) => {
+                    let mut s = format!("No help for `{n}`: it is not a function, and no {n}.nm is on the path.\n");
+                    if let Some(sug) = it.suggest(&n) {
+                        s.push_str(&format!("Did you mean `{sug}`?\n"));
+                    }
+                    s
+                }
+            }
+        }
+        None => {
+            let names = it.builtin_names();
+            let mut s = String::from("Available functions (type `help(\"name\")` for details):\n");
+            for chunk in names.chunks(8) {
+                s.push_str("  ");
+                s.push_str(&chunk.iter().map(|n| format!("{n:<10}")).collect::<String>());
+                s.push('\n');
+            }
+            let mine: Vec<String> = it.user_functions().into_iter().map(|f| f.name).collect();
+            if !mine.is_empty() {
+                s.push_str("\nYour functions (on the path and in the current folder):\n");
+                for chunk in mine.chunks(8) {
+                    s.push_str("  ");
+                    s.push_str(&chunk.iter().map(|n| format!("{n:<10}")).collect::<String>());
+                    s.push('\n');
+                }
+            }
+            s
+        }
+    };
+    it.print(&s);
+    Ok(vec![])
 }
 
 /// printf-style formatting; the format is reused until all arguments are consumed.

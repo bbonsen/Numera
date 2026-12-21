@@ -926,6 +926,7 @@ async function listFiles(path) {
     if (changed) files.selected = null;
     try { localStorage.setItem("numera.folder", r.path); } catch {}
     renderFiles(r.truncated);
+    listUserFunctions();
   } catch (e) {
     toast(String(e), true);
     $("#filesPath").value = files.path;
@@ -956,6 +957,47 @@ function renderFiles(truncated = false) {
   if (!files.entries.length) list.innerHTML = '<li class="empty">This folder is empty.</li>';
   if (truncated) list.insertAdjacentHTML("beforeend", '<li class="empty">Showing the first 2000 items.</li>');
 }
+
+// "Your functions": the function files on the search path (library folder, packages,
+// addpath folders). Click for the help, double-click to open the file.
+async function listUserFunctions() {
+  let list;
+  try {
+    list = (await call("user_functions")).filter((f) => !f.current_folder);
+  } catch {
+    return;
+  }
+  const ul = $("#userFnList");
+  ul.innerHTML = "";
+  $("#userFnCount").textContent = list.length ? `(${list.length})` : "";
+  for (const f of list) {
+    const li = document.createElement("li");
+    li.className = "file script";
+    li.innerHTML = `<span class="ficon">ƒ</span><span class="fname"></span><span class="fsize"></span>`;
+    $(".fname", li).textContent = f.name;
+    $(".fsize", li).textContent = f.package || "";
+    li.title = `${f.help.split("\n")[0]}\n${f.file}\nClick for help, double-click to open the file`;
+    li.addEventListener("click", () => window.NumeraHelp?.open(f.name));
+    li.addEventListener("dblclick", () => { window.NumeraHelp?.close(); openNotebookAt(f.file); });
+    ul.appendChild(li);
+  }
+  if (!list.length) ul.innerHTML = '<li class="empty">None yet. Save <code>name.nm</code> files in your library folder to call them by name from anywhere.</li>';
+}
+async function openLibrary() {
+  try {
+    const r = await call("library_folder");
+    showTab("files");
+    await listFiles(r.path);
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+// after the path or the files on it may have changed
+function refreshFunctions() {
+  loadFunctions().catch(() => {});
+  if (filesVisible()) listUserFunctions();
+}
+$("#libOpen").addEventListener("click", (e) => { e.preventDefault(); openLibrary(); });
 
 function selectFile(name) {
   files.selected = name;
@@ -1069,7 +1111,8 @@ function consoleRun(code) {
   if (doc && window.NumeraHelp) {
     history.push(code);
     histPos = history.length;
-    window.NumeraHelp.open(doc[1] ? doc[1] : undefined);
+    // reload the list first, so a function file saved a moment ago has its help
+    loadFunctions().catch(() => {}).finally(() => window.NumeraHelp.open(doc[1] ? doc[1] : undefined));
     return;
   }
   ModelView.show("notebook");
@@ -1095,6 +1138,7 @@ async function consoleRunNow(code) {
       Figures.attach(d, r.figure_ids && r.figure_ids[i], call, null, { name: figureName(svg) });
     });
     $("#consoleLog").scrollTop = $("#consoleLog").scrollHeight;
+    if (/\b(pkg|addpath|rmpath|savepath|cd)\b/.test(code)) refreshFunctions();
   } catch (e) {
     logConsole("err", String(e));
   }
@@ -1232,6 +1276,10 @@ window.NumeraApp = {
     cell.el.scrollIntoView({ block: "nearest", behavior: "smooth" });
   },
   runInConsole: (code) => consoleRun(code.trim()),
+  // search path (settings.js, help.js)
+  refreshFunctions,
+  openLibrary,
+  openFile: (path) => openNotebookAt(path),
 };
 
 // What the assistant may see when the user shares: the side used last, as Markdown or JSON.

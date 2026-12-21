@@ -135,6 +135,7 @@
           <label class="row stacked">Show plots <select name="plotsIn">${option(PLOTS_IN, values.plotsIn)}</select></label>
           <label class="check"><input type="checkbox" name="rememberConsole"${values.rememberConsole ? " checked" : ""}> Remember the console height</label>
         </fieldset>
+        <fieldset class="path-settings" id="pathSettings"></fieldset>
         <fieldset class="ai-settings" id="aiSettings"></fieldset>
         <div class="settings-foot">
           <button type="button" data-act="reset">Reset to defaults</button>
@@ -175,8 +176,82 @@
         render(panel);
       }
     });
+    renderPath(form.querySelector("#pathSettings"));
     // the AI assistant fills its own part: its settings live in a file, not here (chat.js)
     window.NumeraChat?.renderSettings(form.querySelector("#aiSettings"));
+  }
+
+  // ------------------------------------------------------------ function search path
+  // Kept by the kernel in ~/Numera/pathdef.txt (the file `savepath` writes), not in
+  // localStorage, so the CLI and the MCP server use the same folders.
+  async function renderPath(fs) {
+    if (!fs || typeof call !== "function") return;
+    let p;
+    try {
+      p = await call("path_settings", {});
+    } catch {
+      fs.remove();
+      return;
+    }
+    const app = window.NumeraApp || {};
+    const pkgs = p.packages.length
+      ? `<ul class="path-list">${p.packages
+          .map((k) => `<li title="${esc(k.description || "")}"><span class="path-name">${esc(k.name)}${k.version ? ` <span class="muted">${esc(k.version)}</span>` : ""}</span><span class="muted">${k.loaded ? "loaded" : "not loaded"}</span></li>`)
+          .join("")}</ul>`
+      : `<p class="hint">None installed. Run <code>pkg install folder</code> (or a .zip), or drop a package folder into <code>${esc(p.packages_dir)}</code>.</p>`;
+    fs.innerHTML = `
+      <legend>Function search path</legend>
+      <p class="hint">Calling a name that is not a variable looks for <code>name.nm</code> in the current folder, then in these folders from the top, then in your library folder and packages. Changes apply at once and to the console, scripts, the CLI and the MCP server.</p>
+      <ul class="path-list" aria-label="Folders on the search path">${p.folders
+        .map((f, i) => `<li><code class="path-name" title="${esc(f)}">${esc(f)}</code>
+          <button type="button" class="icon-btn" data-path="up" data-i="${i}" title="Search it earlier"${i ? "" : " disabled"}>↑</button>
+          <button type="button" class="icon-btn" data-path="remove" data-i="${i}" title="Remove from the path">✕</button></li>`)
+        .join("") || `<li class="muted">No folders of your own yet.</li>`}</ul>
+      <div class="folder-row">
+        <input name="pathAdd" placeholder="/path/to/functions" spellcheck="false" autocomplete="off" aria-label="Folder to add">
+        ${app.pickFolder ? `<button type="button" data-path="browse" title="Choose a folder">Browse…</button>` : ""}
+        <button type="button" data-path="add">Add</button>
+      </div>
+      <label class="row stacked">Your library folder (always searched)
+        <div class="folder-row"><input value="${esc(p.library)}" readonly spellcheck="false" aria-label="Library folder"></div>
+      </label>
+      <button type="button" class="link" data-path="open-lib">Show the library folder in Files</button>
+      <div class="row stacked">Packages ${pkgs}</div>`;
+    const save = async (folders) => {
+      try {
+        await call("path_settings_set", { folders });
+        app.refreshFunctions?.();
+      } catch (e) {
+        alert(String(e));
+      }
+      renderPath(fs);
+    };
+    const add = async (path) => {
+      path = (path || "").trim();
+      if (path && !p.folders.includes(path)) await save([...p.folders, path]);
+    };
+    fs.onkeydown = (e) => {
+      if (e.key === "Enter" && e.target.name === "pathAdd") {
+        e.preventDefault();
+        add(e.target.value);
+      }
+    };
+    fs.onclick = async (e) => {
+      const b = e.target.closest("[data-path]");
+      if (!b) return;
+      const i = Number(b.dataset.i);
+      const f = [...p.folders];
+      if (b.dataset.path === "remove") save(f.filter((_, j) => j !== i));
+      else if (b.dataset.path === "up" && i > 0) {
+        [f[i - 1], f[i]] = [f[i], f[i - 1]];
+        save(f);
+      } else if (b.dataset.path === "add") add(fs.querySelector('[name="pathAdd"]').value);
+      else if (b.dataset.path === "browse") add(await app.pickFolder());
+      else if (b.dataset.path === "open-lib") {
+        document.getElementById("settingsDialog")?.close();
+        app.openLibrary?.();
+      }
+    };
   }
 
   document.addEventListener("DOMContentLoaded", () => {

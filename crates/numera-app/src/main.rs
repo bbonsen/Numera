@@ -221,6 +221,7 @@ fn menu_item(app: &tauri::AppHandle, prefix: &str, id: &str, title: &str, key: O
 const HELP_GUIDES: &[(&str, &str)] = &[
     ("start", "Getting Started"),
     ("language", "Language Basics"),
+    ("path", "Your Functions and Packages"),
     ("notebooks", "Notebooks & Scripts"),
     ("plots", "Plots"),
     ("tables", "Tables & Data"),

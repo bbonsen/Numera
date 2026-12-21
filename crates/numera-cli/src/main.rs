@@ -37,6 +37,8 @@ fn new_interp() -> Interpreter {
     let mut it = Interpreter::new();
     numera_sim::register(&mut it);
     numera_data::register(&mut it);
+    // the saved folders, ~/Numera/lib and the installed packages
+    it.use_user_path();
     it
 }
 

@@ -83,6 +83,8 @@ impl Server {
         let mut interp = Interpreter::new();
         numera_sim::register(&mut interp);
         numera_data::register(&mut interp);
+        // the saved folders, ~/Numera/lib and the installed packages
+        interp.use_user_path();
         Server { interp, figure_dir: std::env::temp_dir().join("numera-figures"), figure_count: 0 }
     }
 
@@ -90,7 +92,7 @@ impl Server {
         json!([
             {
                 "name": "eval",
-                "description": "Run Numera code (MATLAB/Octave-like matrix language) in a persistent session. Variables persist between calls. End a statement with `;` to hide its output. Plots (plot, scatter, bar, stairs) are saved as SVG files whose paths are returned. Call help() to list functions.",
+                "description": "Run Numera code (MATLAB/Octave-like matrix language) in a persistent session. Variables persist between calls. End a statement with `;` to hide its output. Plots (plot, scatter, bar, stairs) are saved as SVG files whose paths are returned. Call help() to list functions. Function files (name.nm) in the user library folder (userpath), on the search path (path, addpath) and in installed packages (pkg list) are callable by name; help name shows a function's help.",
                 "inputSchema": { "type": "object", "properties": { "code": { "type": "string", "description": "Numera source code" } }, "required": ["code"] }
             },
             {

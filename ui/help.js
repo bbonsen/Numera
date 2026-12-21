@@ -111,7 +111,8 @@ g = @sin;             % handle to a built-in
 g(pi/2)</pre>
 <p>Scripts and notebooks can define named functions. A file <code>square.nm</code> (or
 <code>.m</code>) in the current folder, or in a folder added with <code>addpath</code>, defines the
-function <code>square</code>; other functions in that file stay private to it.</p>
+function <code>square</code>; other functions in that file stay private to it. Save it in your
+library folder to call it from anywhere: see <a href="#" data-goto="guide:path">Your functions and packages</a>.</p>
 <pre>function y = square(x)
   y = x^2;
 end
@@ -179,6 +180,56 @@ area_of(2, 'units', 'cm')</pre>
 <pre class="ex">z = 3 + 4i;
 [abs(z), angle(z)]
 roots([1 2 5])</pre>`,
+    },
+    {
+      id: "path",
+      title: "Your functions and packages",
+      html: `
+<p>A call to a name that is not a variable looks for a file <code>name.nm</code> (or <code>name.m</code>):
+first in the current folder, then in each folder on the <em>search path</em>. A file that starts with
+<code>function</code> is a function; any other file is a script that runs in your workspace. Files are
+read again when they change, so edit and call again.</p>
+<h3>Your library folder</h3>
+<p><code>~/Numera/lib</code> (or <code>$NUMERA_HOME/lib</code>) is always on the path, in the app, the
+<code>numera</code> command and the MCP server alike. Save a file there and call it by name from the
+console, notebooks and scripts. The Files tab lists these under <b>Your functions</b>, and its
+<b>Library folder</b> button opens the folder.</p>
+<pre>% ~/Numera/lib/hypot3.nm
+function d = hypot3(x, y, z)
+% Length of the vector (x, y, z).
+%   d = hypot3(x, y, z) works elementwise on arrays.
+  d = sqrt(x.^2 + y.^2 + z.^2);
+end</pre>
+<p>The comment right after the <code>function</code> line is the function's help:
+<code>help hypot3</code> prints it and <code>doc hypot3</code> shows it here.</p>
+<h3>The search path</h3>
+<table class="keys">
+<tr><td><code>addpath("folder")</code></td><td>Search that folder too (first); <code>addpath(genpath("folder"))</code> adds its subfolders</td></tr>
+<tr><td><code>rmpath("folder")</code></td><td>Stop searching it</td></tr>
+<tr><td><code>path</code></td><td>List the folders, in search order</td></tr>
+<tr><td><code>savepath</code></td><td>Keep the added folders for later sessions (also in Settings ▸ Function search path)</td></tr>
+<tr><td><code>which name</code></td><td>Where a name comes from: variable, file, package or built-in</td></tr>
+<tr><td><code>exist("name")</code></td><td>1 variable, 2 file, 5 built-in, 7 folder, 0 nothing</td></tr>
+<tr><td><code>userpath</code></td><td>Your library folder</td></tr>
+</table>
+<p>A function file with the name of a built-in replaces it (as in MATLAB); <code>which</code> says so.</p>
+<h3>Packages</h3>
+<p>A package is a folder of function files that you can pass on, with an optional
+<code>DESCRIPTION</code> file:</p>
+<pre>Name: geomtools
+Version: 1.0.0
+Description: Small geometry helpers
+Depends: othertools</pre>
+<table class="keys">
+<tr><td><code>pkg install folder</code></td><td>Install from a folder or a <code>.zip</code> into <code>~/Numera/packages</code></td></tr>
+<tr><td><code>pkg list</code></td><td>The installed packages</td></tr>
+<tr><td><code>pkg load name</code>, <code>pkg unload name</code></td><td>Put a package on the path or take it off</td></tr>
+<tr><td><code>pkg describe name</code></td><td>Its description and functions</td></tr>
+<tr><td><code>pkg uninstall name</code></td><td>Remove it</td></tr>
+</table>
+<p>Installed packages load when Numera starts (unless <code>Autoload: no</code>); copying a package
+folder into <code>~/Numera/packages</code> by hand works too. Function names are global (there are no
+<code>+namespace</code> folders), so give a package's functions distinctive names.</p>`,
     },
     {
       id: "notebooks",
@@ -647,9 +698,17 @@ text, results and plots always do. Numera remembers the choice for the next expo
   const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   const $ = (s, el = document) => el.querySelector(s);
 
+  // Function files on the search path come first, grouped by package.
+  const MINE = "Your functions";
   function groupOf(name) {
+    const f = st.byName.get(name);
+    if (f && f.user) return f.package ? `Package ${f.package}` : MINE;
     for (const g of GROUPS) if (g.names.includes(name)) return g.name;
     return "Other";
+  }
+  function allGroups() {
+    const pk = [...new Set(st.functions.filter((f) => f.user && f.package).map((f) => `Package ${f.package}`))].sort();
+    return [MINE, ...pk, ...GROUPS.map((g) => g.name), "Other"];
   }
 
   // "sig — description\n  more lines" → parts
@@ -704,6 +763,12 @@ text, results and plots always do. Numera remembers the choice for the next expo
       if (runBtn && st.runInConsole) {
         st.runInConsole(runBtn.closest(".ex-wrap").querySelector("pre").textContent);
         close();
+      }
+      const opener = e.target.closest("[data-open]");
+      if (opener) {
+        close();
+        window.NumeraApp?.openFile?.(opener.dataset.open);
+        return;
       }
       const ins = e.target.closest("[data-insert]");
       if (ins) {
@@ -764,7 +829,7 @@ text, results and plots always do. Numera remembers the choice for the next expo
       html += guideHtml;
     } else {
       html += guideHtml + `<div class="help-group">Function reference</div><a href="#" data-goto="fn:">All functions by topic</a>`;
-      for (const g of [...GROUPS.map((g) => g.name), "Other"]) {
+      for (const g of allGroups()) {
         if (st.functions.some((f) => groupOf(f.name) === g)) html += `<a href="#" class="sub" data-goto="group:${esc(g)}">${esc(g)}</a>`;
       }
     }
@@ -809,24 +874,27 @@ text, results and plots always do. Numera remembers the choice for the next expo
       page.innerHTML = `<h2>${esc(g.title)}</h2>${exampleBlocks(g.html)}`;
     } else if (kind === "group") {
       const fns = st.functions.filter((f) => groupOf(f.name) === arg);
-      page.innerHTML = `<h2>${esc(arg)}</h2>` + fns.map((f) => fnCard(f, false)).join("");
+      const intro = arg === MINE ? `<p>Function files on your search path: your library folder, your <code>addpath</code> folders and the current folder. Their help is the comment right after the <code>function</code> line.</p>` : "";
+      page.innerHTML = `<h2>${esc(arg)}</h2>${intro}` + fns.map((f) => fnCard(f, false)).join("");
     } else if (kind === "fn" && arg) {
       const f = st.byName.get(arg);
       if (!f) {
-        page.innerHTML = `<h2>${esc(arg)}</h2><p>There is no built-in function called <code>${esc(arg)}</code>.
-          Try searching, or see <a href="#" data-goto="fn:">all functions</a>.</p>`;
+        page.innerHTML = `<h2>${esc(arg)}</h2><p>There is no function called <code>${esc(arg)}</code>, built in or as <code>${esc(arg)}.nm</code> on the search path.
+          Try searching, or see <a href="#" data-goto="fn:">all functions</a>. To add your own, save <code>${esc(arg)}.nm</code> in your library folder (<code>userpath</code>); see <a href="#" data-goto="guide:path">Your functions and packages</a>.</p>`;
       } else {
         const g = groupOf(f.name);
         const related = st.functions.filter((x) => x.name !== f.name && groupOf(x.name) === g).slice(0, 40);
         page.innerHTML = `<div class="crumb"><a href="#" data-goto="group:${esc(g)}">${esc(g)}</a></div>
           <h2><code>${esc(f.name)}</code></h2>${fnCard(f, true).replace(/<h3>[\s\S]*?<\/h3>/, "")}
-          <p><button class="insert" data-insert="${esc(f.name)}(">Use in the console</button></p>
+          ${f.user ? `<p class="fn-file">${f.script ? "Script" : "Function"} file <code>${esc(f.file)}</code>${f.package ? ` in package <b>${esc(f.package)}</b>` : ""}</p>` : ""}
+          <p><button class="insert" data-insert="${esc(f.name)}${f.script ? "" : "("}">Use in the console</button>${f.user && window.NumeraApp?.openFile ? ` <button class="insert" data-open="${esc(f.file)}">Open the file</button>` : ""}</p>
           ${related.length ? `<h3 class="related">Related</h3><p class="related-list">${related
             .map((x) => `<a href="#" data-goto="fn:${x.name}"><code>${x.name}</code></a>`).join(" ")}</p>` : ""}`;
       }
     } else {
-      let html = `<h2>Function reference</h2><p>${st.functions.length} built-in functions. Click a name for details.</p>`;
-      for (const g of [...GROUPS.map((g) => g.name), "Other"]) {
+      const mine = st.functions.filter((f) => f.user).length;
+      let html = `<h2>Function reference</h2><p>${st.functions.length - mine} built-in functions${mine ? ` and ${mine} of your own` : ""}. Click a name for details.</p>`;
+      for (const g of allGroups()) {
         const fns = st.functions.filter((f) => groupOf(f.name) === g);
         if (!fns.length) continue;
         html += `<h3><a href="#" data-goto="group:${esc(g)}">${esc(g)}</a></h3><dl class="fn-index">` +

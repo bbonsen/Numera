@@ -99,6 +99,10 @@
       </div>
       <ul class="files" id="filesList" role="listbox" tabindex="0" aria-label="Files in the current folder"></ul>
       <p class="files-hint">Double-click: open a notebook, script, block diagram or C file (<code>.c</code>, <code>.h</code>), or enter a folder.</p>
+      <details class="user-fns" id="userFns">
+        <summary>Your functions <span class="count" id="userFnCount"></span><button type="button" class="link" id="libOpen" title="Show your library folder: function files there can be called by name from anywhere">Library folder</button></summary>
+        <ul class="files" id="userFnList" aria-label="Function files on the search path"></ul>
+      </details>
     </section>
   </aside>
   <!-- File ▸ Settings… (Ctrl/⌘ ,) -->

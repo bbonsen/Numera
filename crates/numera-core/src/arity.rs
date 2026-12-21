@@ -23,6 +23,10 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "odeget" | "deval" => 3,
         "ode45" | "ode23" | "ode23s" | "ode15s" => 4,
         "odeset" => return Some(None),
+        // search path and packages (search_path.rs): pkg checks its own words
+        "userpath" => 0,
+        "genpath" | "savepath" | "doc" => 1,
+        "pkg" => return Some(None),
         "interp1" | "interp2" | "griddedInterpolant" | "integral" | "quadgk" | "integral2" | "integral3" => return Some(None),
         "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "toc" | "lasterr" | "path" | "gcf" | "inputParser" => 0,
         // containers.Map, inputParser and type checks (language)

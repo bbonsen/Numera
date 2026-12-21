@@ -171,6 +171,13 @@ ul.files li.folder .fname { font-weight: 600; }
 ul.files li.notebook .ficon, ul.files li.script .ficon, ul.files li.model .ficon, ul.files li.csource .ficon { color: var(--accent); }
 ul.files li.empty { color: var(--muted); padding: 8px 6px; }
 .files-hint { color: var(--muted); font-size: 11px; margin: 6px 2px 0; }
+/* function files on the search path, below the folder listing */
+.user-fns { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; font-size: 13px; }
+.user-fns summary { cursor: pointer; font-weight: 600; user-select: none; display: flex; align-items: center; gap: 6px; }
+.user-fns summary .count { color: var(--muted); font-weight: 400; }
+.user-fns summary button.link { margin-left: auto; font-weight: 400; font-size: 12px; color: var(--accent); padding: 0; background: none; border: none; }
+.user-fns ul.files { max-height: 30vh; margin-top: 4px; }
+.user-fns ul.files li.file .fsize { font-size: 11px; }
 /* ---------- tabs of the open notebooks and scripts ---------- */
 .doc-tabs {
   grid-area: tabs; display: flex; align-items: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none;
@@ -437,6 +444,11 @@ button.icon-btn.primary:hover { background: var(--accent); color: #fff; filter: 
 .settings .seg span { display: block; text-align: center; padding: 4px 0; border-radius: 5px; cursor: pointer; font-size: 13px; color: var(--muted); }
 .settings .seg input:checked + span { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.12); font-weight: 600; }
 .settings .seg input:focus-visible + span { outline: 2px solid var(--accent); }
+.settings .path-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
+.settings .path-list li { display: flex; align-items: center; gap: 6px; justify-content: space-between; }
+.settings .path-list .path-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.settings .path-list button.icon-btn { width: 22px; height: 22px; min-width: 0; padding: 0; font-size: 12px; }
+.settings .muted { color: var(--muted); }
 .settings-foot { border-top: 1px solid var(--line); padding-top: 12px; }
 .settings .row.stacked { display: block; }
 .settings .row.stacked select { display: block; width: 100%; max-width: none; margin-top: 4px; }

@@ -10,3 +10,4 @@ faer = "0.24.4"
 fancy-regex = "0.16"
 flate2 = "1"
 numera-sym.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }
