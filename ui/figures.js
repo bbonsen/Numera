@@ -12,10 +12,12 @@
 //   hover            value under the cursor, snapped to the nearest data point
 //   drag             pan
 //   shift + drag     zoom to a box
-//   ctrl/⌘ + wheel   zoom at the cursor (trackpad pinch too)
+//   ctrl/⌘ + wheel   zoom at the cursor (trackpad pinch too); with alt only x, with shift only y
 //   double-click     reset (also the reset button)
 //   drag on 3-D      turn the view (azimuth, elevation); `view(az, el)` sets it in code
 //
+// The zoom-direction button cycles both axes → x only → y only (remembered); it applies to the
+// zoom buttons, the wheel and the zoom box.
 // An icon bar (on hover inline, always shown in a plot window) zooms in and out, resets the
 // view, switches the grid, edits titles, labels and line styles, copies the plot as an
 // image and saves it (PNG, SVG, PDF) or its data (CSV).
@@ -26,6 +28,9 @@ const Figures = (() => {
   const ICONS = {
     zoomin: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20.5 20.5M10.5 7.5v6M7.5 10.5h6"/>',
     zoomout: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20.5 20.5M7.5 10.5h6"/>',
+    zoomxy: '<path d="M12 3.5v17M3.5 12h17M9 6.5l3-3 3 3M9 17.5l3 3 3-3M6.5 9l-3 3 3 3M17.5 9l3 3-3 3"/>',
+    zoomx: '<path d="M3.5 12h17M6.5 9l-3 3 3 3M17.5 9l3 3-3 3M3.5 5v14M20.5 5v14" />',
+    zoomy: '<path d="M12 3.5v17M9 6.5l3-3 3 3M9 17.5l3 3 3-3M5 3.5h14M5 20.5h14" />',
     reset: '<path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.5"/><path d="M3.5 3.5v5h5"/>',
     grid: '<rect x="3.5" y="3.5" width="17" height="17" rx="2"/><path d="M3.5 9.2h17M3.5 14.8h17M9.2 3.5v17M14.8 3.5v17"/>',
     edit: '<path d="M4 20h4L19 9a2.1 2.1 0 0 0-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>',
@@ -34,6 +39,10 @@ const Figures = (() => {
     data: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M3.5 14.5h17M9.5 9.5v10"/>',
     help: '<circle cx="12" cy="12" r="9"/><path d="M9.2 9.3a2.9 2.9 0 0 1 5.6.9c0 1.9-2.8 2.6-2.8 4"/><path d="M12 17.3h.01" stroke-width="2.6"/>',
   };
+  const AXIS_NAME = { xy: "Zoom both axes", x: "Zoom the x axis only", y: "Zoom the y axis only" };
+  const NEXT_AXIS = { xy: "x", x: "y", y: "xy" };
+  let zoomAxis = "xy";
+  try { zoomAxis = AXIS_NAME[localStorage.getItem("numera.plotZoomAxis")] ? localStorage.getItem("numera.plotZoomAxis") : "xy"; } catch {}
   const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 
   const say = (msg, isError = false) => {
@@ -150,9 +159,18 @@ const Figures = (() => {
       return b;
     };
     const gap = () => tools.appendChild(el("span", "nm-sep"));
+    let showZoomAxis = () => {}; // set when the zoom-direction button exists
     if (axes2d) {
       button("zoomin", "Zoom in", () => zoomBy(0.6));
       button("zoomout", "Zoom out", () => zoomBy(1 / 0.6));
+      const ab = button("zoomxy", "", () => setZoomAxis(NEXT_AXIS[zoomAxis]));
+      showZoomAxis = () => {
+        ab.innerHTML = icon(`zoom${zoomAxis}`);
+        ab.title = `${AXIS_NAME[zoomAxis]} (click to change)`;
+        ab.setAttribute("aria-label", AXIS_NAME[zoomAxis]);
+        ab.classList.toggle("on", zoomAxis !== "xy");
+      };
+      showZoomAxis();
     }
     if (plot) button("reset", "Reset the view (or double-click the plot)", () => doReset(), "nm-reset");
     if (plot) gap();
@@ -166,7 +184,7 @@ const Figures = (() => {
       const help = el("span", "nm-help");
       help.innerHTML = icon("help");
       help.title = axes2d
-        ? "Drag to pan · Shift+drag to zoom to a box · Ctrl/⌘+scroll or pinch to zoom · double-click to reset"
+        ? "Drag to pan · Shift+drag to zoom to a box · Ctrl/⌘+scroll or pinch to zoom (add Alt for x only, Shift for y only) · double-click to reset"
         : "Drag to turn the 3-D view · double-click to reset";
       tools.appendChild(help);
     }
@@ -178,15 +196,30 @@ const Figures = (() => {
       onSvg && onSvg(svg);
     };
 
+    // which axes zooming changes: "xy", "x" or "y" (shared by every plot, remembered)
+    function setZoomAxis(a) {
+      zoomAxis = a;
+      try { localStorage.setItem("numera.plotZoomAxis", a); } catch {}
+      document.dispatchEvent(new CustomEvent("numera-zoom-axis"));
+    }
+    document.addEventListener("numera-zoom-axis", function update() {
+      if (!host.isConnected) return document.removeEventListener("numera-zoom-axis", update);
+      showZoomAxis();
+    });
+
+    // zoom by `k` around (X, Y) in axis units, on the axes `along` allows
+    function zoomAt(ax, k, X, Y, along) {
+      const kx = along === "y" ? 1 : k, ky = along === "x" ? 1 : k;
+      const [ya, yb] = [Math.min(ax.y0, ax.y1), Math.max(ax.y0, ax.y1)];
+      setView(ax, X + (ax.x0 - X) * kx, X + (ax.x1 - X) * kx, Y + (ya - Y) * ky, Y + (yb - Y) * ky);
+    }
+
     function zoomBy(k) {
       const rects = [...svgHost.querySelectorAll("rect.nm-axes")];
       const r = rects.find((x) => x.dataset.path === lastPath) || rects[0];
       if (!r) return;
       const ax = readAxes(r);
-      const X = (ax.x0 + ax.x1) / 2;
-      const [ya, yb] = [Math.min(ax.y0, ax.y1), Math.max(ax.y0, ax.y1)];
-      const Y = (ya + yb) / 2;
-      setView(ax, X + (ax.x0 - X) * k, X + (ax.x1 - X) * k, Y + (ya - Y) * k, Y + (yb - Y) * k);
+      zoomAt(ax, k, (ax.x0 + ax.x1) / 2, (ax.y0 + ax.y1) / 2, zoomAxis);
     }
 
     async function toggleGrid() {
@@ -471,12 +504,15 @@ const Figures = (() => {
         const hb = host.getBoundingClientRect();
         const x = Math.max(ax.box.left, Math.min(ev.clientX, ax.box.right));
         const y = Math.max(ax.box.top, Math.min(ev.clientY, ax.box.bottom));
+        // x only: the box spans the full height; y only: the full width
+        const [l, r] = zoomAxis === "y" ? [ax.box.left, ax.box.right] : [Math.min(x, drag.cx), Math.max(x, drag.cx)];
+        const [t, b] = zoomAxis === "x" ? [ax.box.top, ax.box.bottom] : [Math.min(y, drag.cy), Math.max(y, drag.cy)];
         Object.assign(band.style, {
           display: "block",
-          left: `${Math.min(x, drag.cx) - hb.left}px`,
-          top: `${Math.min(y, drag.cy) - hb.top}px`,
-          width: `${Math.abs(x - drag.cx)}px`,
-          height: `${Math.abs(y - drag.cy)}px`,
+          left: `${l - hb.left}px`,
+          top: `${t - hb.top}px`,
+          width: `${r - l}px`,
+          height: `${b - t}px`,
         });
         return;
       }
@@ -500,8 +536,9 @@ const Figures = (() => {
       const [X0, X1] = [clampX(d.start.X), clampX(end.X)].sort((a, b) => a - b);
       const [Y0, Y1] = [clampY(d.start.Y), clampY(end.Y)].sort((a, b) => a - b);
       // a thin box zooms one axis only
-      const wide = Math.abs(ev.clientX - d.cx) > 8;
-      const tall = Math.abs(ev.clientY - d.cy) > 8;
+      const wide = zoomAxis !== "y" && Math.abs(ev.clientX - d.cx) > 8;
+      const tall = zoomAxis !== "x" && Math.abs(ev.clientY - d.cy) > 8;
+      if (!wide && !tall) return;
       setView(d.ax, wide ? X0 : d.ax.x0, wide ? X1 : d.ax.x1, tall ? Y0 : Math.min(d.ax.y0, d.ax.y1), tall ? Y1 : Math.max(d.ax.y0, d.ax.y1));
     }
 
@@ -512,10 +549,11 @@ const Figures = (() => {
         const ax = axesAt(svgHost, ev.clientX, ev.clientY);
         if (!ax) return;
         ev.preventDefault();
-        const k = Math.exp(Math.max(-1, Math.min(1, ev.deltaY * 0.01)));
+        // shift turns a mouse wheel into horizontal scrolling on some systems: use either delta
+        const delta = ev.deltaY || ev.deltaX;
+        const k = Math.exp(Math.max(-1, Math.min(1, delta * 0.01)));
         const { X, Y } = toAxis(ax, ev.clientX, ev.clientY);
-        const [ya, yb] = [Math.min(ax.y0, ax.y1), Math.max(ax.y0, ax.y1)];
-        setView(ax, X + (ax.x0 - X) * k, X + (ax.x1 - X) * k, Y + (ya - Y) * k, Y + (yb - Y) * k);
+        zoomAt(ax, k, X, Y, ev.altKey ? "x" : ev.shiftKey ? "y" : zoomAxis);
       },
       { passive: false },
     );

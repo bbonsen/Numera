@@ -316,6 +316,8 @@ plot(x, sin(x), "b-", x, cos(x), "r--", "title", "Waves", "xlabel", "t [s]", "le
 <code>"legend"</code>, <code>"grid"</code>, <code>"xlim"</code>, <code>"ylim"</code>, <code>"size"</code>, …
 Line specs combine a colour (<code>r g b c m y k</code>), a line (<code>- -- : -.</code>) and a marker (<code>o s d + x * ^ v .</code>).</p>
 <p>In the app, hover over a plot to read values, drag to pan, Shift+drag to zoom to a box, and double-click to reset.
+To zoom only along x or only along y, click the zoom-direction button in the plot's toolbar (it cycles both axes,
+x only and y only), or hold Alt (x) or Shift (y) with Ctrl/⌘+scroll.
 Drag a <code>surf</code> or <code>mesh</code> plot to turn it. Plots of millions of points stay quick: only the points that
 change the picture are drawn, and zooming in brings the detail back.</p>
 <h3>Several plots</h3>

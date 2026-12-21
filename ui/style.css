@@ -354,6 +354,7 @@ body.figure-window { padding: 10px 12px 12px; }
   border: none; border-radius: 5px; background: none; color: var(--muted);
 }
 .nm-tools .nm-tool:hover { background: var(--accent-soft); color: var(--accent); }
+.nm-tools .nm-tool.on { color: var(--accent); }
 .nm-tools .icon { width: 16px; height: 16px; }
 .nm-tools .nm-help { cursor: help; }
 .nm-tools .nm-sep { width: 1px; height: 16px; background: var(--line); margin: 0 3px; }
