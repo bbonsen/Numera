@@ -4,9 +4,9 @@
 //! Each case is `(code, variable, expected)`. A failing case names the code, so the
 //! table doubles as a list of the semantics Numera promises to share with m-script.
 //!
-//! Known, deliberate differences (not tested here): text in '…' and "…" is one string
-//! type, so `class('a')` is "string" rather than "char"; there are no integer types or
-//! N-d arrays; `disp` and matrix display use Numera's own number format.
+//! Known, deliberate differences (not tested here): there are no integer types or N-d
+//! arrays; `disp` and matrix display use Numera's own number format; `k++` and `+=`
+//! (Octave-only syntax) are not supported.
 
 use numera_core::{Interpreter, Value};
 
@@ -263,6 +263,40 @@ const CASES: &[(&str, &str, Want)] = &[
     // ---- name-value options of builtins ----
     ("x = class(cellfun(@(v) v, {1, 2}, 'UniformOutput', false));", "x", T("cell")),
     ("x = class(arrayfun(@(v) v, [1 2], 'uniformoutput', false));", "x", T("cell")),
+    // ---- do…until and unwind_protect (Octave) ----
+    ("k = 0; do k = k + 1; until k == 3", "k", N(&[3.0])),
+    ("k = 10; do k = k + 1; until true", "k", N(&[11.0])), // the body runs at least once
+    ("k = 0; c = 0; do k = k + 1; if mod(k, 2), continue, end, c = c + 1; until k >= 6", "c", N(&[3.0])),
+    ("x = 0; unwind_protect, x = 1; unwind_protect_cleanup, x = x + 10; end_unwind_protect", "x", N(&[11.0])),
+    ("x = 0; try, unwind_protect, error('e'); unwind_protect_cleanup, x = 5; end_unwind_protect, catch, x = x * 2; end", "x", N(&[10.0])),
+    ("x = 0; for k = 1:5, unwind_protect, if k == 3, break; end, unwind_protect_cleanup, x = x + 1; end_unwind_protect, end", "x", N(&[3.0])),
+    // ---- global and persistent ----
+    ("global g; g = 4; x = g;", "x", N(&[4.0])),
+    ("global h; x = isempty(h);", "x", B(&[1.0])), // a new global is []
+    ("function r = cnt()\n persistent n\n if isempty(n), n = 0; end\n n = n + 1; r = n;\nend\ncnt(); cnt(); x = cnt();", "x", N(&[3.0])),
+    ("function setg()\n global q\n q = 9;\nend\nglobal q; setg(); x = q;", "x", N(&[9.0])),
+    // ---- eval, evalin, assignin, narginchk ----
+    ("x = eval('1 + 2');", "x", N(&[3.0])),
+    ("eval('x = 7;');", "x", N(&[7.0])),
+    ("eval('error(\"no\")', 'x = 1;');", "x", N(&[1.0])),
+    ("function f()\n assignin('base', 'x', 5);\nend\nf();", "x", N(&[5.0])),
+    ("function r = f()\n r = evalin('caller', 'v') * 2;\nend\nv = 4; x = f();", "x", N(&[8.0])),
+    ("function f(a, b)\n narginchk(2, 2);\nend\ntry, f(1), x = 0; catch e, x = e.message; end", "x", T("Not enough input arguments.")),
+    ("function varargout = f(varargin)\n varargout = varargin;\nend\nx = [nargin('f'), nargout('f')];", "x", N(&[-1.0, -1.0])),
+    ("x = nargin(@(a, b, c) a);", "x", N(&[3.0])),
+    // ---- character matrices ----
+    ("x = size(['ab'; 'cd']);", "x", N(&[2.0, 2.0])),
+    ("x = size(char('a', 'bcd'));", "x", N(&[2.0, 3.0])), // padded with spaces
+    ("c = char('a', 'bcd'); x = double(c(1, :));", "x", N(&[97.0, 32.0, 32.0])),
+    ("s = ['ab'; 'cd']; x = s(2, :);", "x", T("cd")),
+    ("s = ['ab'; 'cd']; x = s(:)';", "x", T("acbd")), // column-major
+    ("s = ['ab'; 'cd']; x = class(s');", "x", T("char")),
+    ("c = cellstr(char('a', 'bcd')); x = c{1};", "x", T("a")), // trailing blanks removed
+    ("x = size(char({'one', 'three'}));", "x", N(&[2.0, 5.0])),
+    ("x = ischar(['ab'; 'cd']);", "x", B(&[1.0])),
+    ("s = ['ab'; 'cd']; s(1, 2) = 'X'; x = s(1, :);", "x", T("aX")),
+    ("u = upper(['ab'; 'cd']); x = u(2, :);", "x", T("CD")),
+    ("x = numel(['abc'; 'def']);", "x", N(&[6.0])),
     // ---- complex values in symbolic expressions ----
     ("syms t; x = double(subs(t^2, t, 1i));", "x", N(&[-1.0])),
     ("syms t; x = double(subs(t + 2i, t, 1));", "x", C(&[1.0], &[2.0])),
