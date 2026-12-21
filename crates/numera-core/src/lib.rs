@@ -22,6 +22,7 @@ pub mod error;
 pub mod interp;
 pub mod lexer;
 pub mod matrix;
+pub mod nd;
 pub mod handles;
 pub mod notebook;
 pub mod options;

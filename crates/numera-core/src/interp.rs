@@ -29,11 +29,7 @@ enum Flow {
     Return,
 }
 
-/// Resolved index along one dimension.
-enum Idx {
-    All,
-    List(Vec<usize>, (usize, usize)), // 0-based indices and the shape of the index value
-}
+use crate::nd::Idx;
 
 pub struct Interpreter {
     frames: Vec<HashMap<String, Value>>,
@@ -868,19 +864,12 @@ impl Interpreter {
 
     // ---------------- indexing ----------------
 
-    fn resolve_index(&mut self, args: &[Expr], shape: (usize, usize)) -> Result<Vec<Idx>> {
+    fn resolve_index(&mut self, args: &[Expr], dims: &[usize]) -> Result<Vec<Idx>> {
         let n = args.len();
+        let extents = if n == 0 { vec![] } else { crate::nd::folded(dims, n) };
         let mut out = Vec::new();
         for (k, a) in args.iter().enumerate() {
-            let extent = if n == 1 {
-                shape.0 * shape.1
-            } else if k == 0 {
-                shape.0
-            } else if k == 1 {
-                shape.1
-            } else {
-                1
-            };
+            let extent = extents[k];
             if matches!(a, Expr::Colon) {
                 out.push(Idx::All);
                 continue;
@@ -892,7 +881,7 @@ impl Interpreter {
             out.push(match &v {
                 Value::Bool(m) => Idx::List(
                     m.data.iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(i, _)| i).collect(),
-                    (m.rows, m.cols),
+                    m.dims(),
                 ),
                 Value::Num(m) => {
                     let mut idx = Vec::with_capacity(m.numel());
@@ -903,7 +892,7 @@ impl Interpreter {
                         }
                         idx.push(x as usize - 1);
                     }
-                    Idx::List(idx, (m.rows, m.cols))
+                    Idx::List(idx, m.dims())
                 }
                 _ => return Err(Error::msg("Indices must be numbers or logical masks")),
             });
@@ -959,7 +948,7 @@ impl Interpreter {
             Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) | Value::Handle(_) => unreachable!(),
             Value::Sys(g) => {
                 let (p, m) = g.io();
-                let idx = self.resolve_index(args, (p, m))?;
+                let idx = self.resolve_index(args, &[p, m])?;
                 let list = |i: &Idx, n: usize| -> Result<Vec<usize>> {
                     let l = match i {
                         Idx::All => (0..n).collect(),
@@ -980,59 +969,8 @@ impl Interpreter {
             }
             Value::Table(_) | Value::Strs(_) | Value::Time(_) => unreachable!(),
         };
-        let idx = self.resolve_index(args, (m.rows, m.cols))?;
-        let out = match idx.as_slice() {
-            [] => m.clone(),
-            [one] => {
-                let n = m.numel();
-                let (list, ishape) = match one {
-                    Idx::All => ((0..n).collect::<Vec<_>>(), (n, 1)),
-                    Idx::List(l, s) => (l.clone(), *s),
-                };
-                for &i in &list {
-                    if i >= n {
-                        return Err(Error::msg(format!("Index {} out of bounds; value has {n} elements", i + 1)));
-                    }
-                }
-                let data: Vec<f64> = list.iter().map(|&i| m.data[i]).collect();
-                let len = data.len();
-                if matches!(one, Idx::All) {
-                    Matrix::col_vec(data)
-                } else if m.rows == 1 && (ishape.0 == 1 || ishape.1 == 1) {
-                    Matrix::row_vec(data)
-                } else if m.cols == 1 && (ishape.0 == 1 || ishape.1 == 1) {
-                    Matrix::col_vec(data)
-                } else if ishape.0 * ishape.1 == len {
-                    Matrix::new(ishape.0, ishape.1, data)
-                } else {
-                    Matrix::col_vec(data)
-                }
-            }
-            [ri, ci] => {
-                let rows: Vec<usize> = match ri {
-                    Idx::All => (0..m.rows).collect(),
-                    Idx::List(l, _) => l.clone(),
-                };
-                let cols: Vec<usize> = match ci {
-                    Idx::All => (0..m.cols).collect(),
-                    Idx::List(l, _) => l.clone(),
-                };
-                if let Some(&r) = rows.iter().find(|&&r| r >= m.rows) {
-                    return Err(Error::msg(format!("Row index {} out of bounds; value has {} rows", r + 1, m.rows)));
-                }
-                if let Some(&c) = cols.iter().find(|&&c| c >= m.cols) {
-                    return Err(Error::msg(format!("Column index {} out of bounds; value has {} columns", c + 1, m.cols)));
-                }
-                let mut out = Matrix::zeros(rows.len(), cols.len());
-                for (j, &c) in cols.iter().enumerate() {
-                    for (i, &r) in rows.iter().enumerate() {
-                        out.set(i, j, m.get(r, c));
-                    }
-                }
-                out
-            }
-            _ => return Err(Error::msg("Only 1-D and 2-D indexing is supported")),
-        };
+        let idx = self.resolve_index(args, &m.dims())?;
+        let out = crate::nd::index(&m, &idx)?;
         Ok(if is_str {
             Value::Char(codes_to_text(&out))
         } else if is_bool {
@@ -1047,7 +985,7 @@ impl Interpreter {
         if args.is_empty() || args.len() > 2 {
             return Err(Error::msg("Index a table as T(rows, columns)").hint("e.g. T(1:5, :), T(T.age > 30, :) or T(:, \"name\")"));
         }
-        let rows = match self.resolve_index(&args[..1], (t.nrows(), 1))?.pop() {
+        let rows = match self.resolve_index(&args[..1], &[t.nrows(), 1])?.pop() {
             Some(Idx::List(l, _)) => {
                 if let Some(&r) = l.iter().find(|&&r| r >= t.nrows()) {
                     return Err(Error::msg(format!("Row {} out of bounds; the table has {} rows", r + 1, t.nrows())));
@@ -1337,108 +1275,13 @@ impl Interpreter {
         }
         // assigning into characters keeps characters: s(1) = 'X', s(2) = 66
         let was_str = matches!(cur, Some(Value::Char(_))) || (cur.is_none() && matches!(rhs, Value::Char(_)));
-        let mut m = match &cur {
+        let m = match &cur {
             Some(v) => v.to_matrix()?,
             None => Matrix::empty(),
         };
         let r = rhs.to_matrix()?;
-        let idx = self.resolve_index(args, (m.rows, m.cols))?;
-        match idx.as_slice() {
-            [one] => {
-                let list: Vec<usize> = match one {
-                    Idx::All => (0..m.numel()).collect(),
-                    Idx::List(l, _) => l.clone(),
-                };
-                if deleting {
-                    if !m.is_vector() && !m.is_empty() {
-                        return Err(Error::msg("Deleting elements with one index requires a vector"));
-                    }
-                    let keep: Vec<f64> =
-                        m.data.iter().enumerate().filter(|(i, _)| !list.contains(i)).map(|(_, &x)| x).collect();
-                    m = if m.cols == 1 && m.rows > 1 { Matrix::col_vec(keep) } else { Matrix::row_vec(keep) };
-                } else {
-                    check_rhs(&r, list.len())?;
-                    let need = list.iter().max().map_or(0, |&x| x + 1);
-                    if need > m.numel() {
-                        if m.is_empty() || m.rows == 1 {
-                            let mut d = m.data.clone();
-                            d.resize(need, 0.0);
-                            m = Matrix::row_vec(d);
-                        } else if m.cols == 1 {
-                            let mut d = m.data.clone();
-                            d.resize(need, 0.0);
-                            m = Matrix::col_vec(d);
-                        } else {
-                            return Err(Error::msg(format!(
-                                "Index {need} out of bounds for a {}×{} matrix",
-                                m.rows, m.cols
-                            ))
-                            .hint("use two indices, A(row, col), to grow a matrix"));
-                        }
-                    }
-                    for (k, &i) in list.iter().enumerate() {
-                        m.data[i] = if r.is_scalar() { r.data[0] } else { r.data[k] };
-                    }
-                }
-            }
-            [ri, ci] => {
-                if deleting {
-                    match (ri, ci) {
-                        (Idx::All, Idx::List(cols, _)) => {
-                            let keep: Vec<usize> = (0..m.cols).filter(|c| !cols.contains(c)).collect();
-                            let mut out = Matrix::zeros(m.rows, keep.len());
-                            for (j, &c) in keep.iter().enumerate() {
-                                for r0 in 0..m.rows {
-                                    out.set(r0, j, m.get(r0, c));
-                                }
-                            }
-                            m = out;
-                        }
-                        (Idx::List(rows, _), Idx::All) => {
-                            m = m.transpose();
-                            let keep: Vec<usize> = (0..m.cols).filter(|c| !rows.contains(c)).collect();
-                            let mut out = Matrix::zeros(m.rows, keep.len());
-                            for (j, &c) in keep.iter().enumerate() {
-                                for r0 in 0..m.rows {
-                                    out.set(r0, j, m.get(r0, c));
-                                }
-                            }
-                            m = out.transpose();
-                        }
-                        _ => return Err(Error::msg("Deletion needs `:` in one of the two indices, e.g. A(2, :) = []")),
-                    }
-                } else {
-                    let rows: Vec<usize> = match ri {
-                        Idx::All => (0..m.rows.max(if m.is_empty() { r.rows } else { 0 })).collect(),
-                        Idx::List(l, _) => l.clone(),
-                    };
-                    let cols: Vec<usize> = match ci {
-                        Idx::All => (0..m.cols.max(if m.is_empty() { r.cols } else { 0 })).collect(),
-                        Idx::List(l, _) => l.clone(),
-                    };
-                    check_rhs(&r, rows.len() * cols.len())?;
-                    let nr = m.rows.max(rows.iter().max().map_or(0, |x| x + 1));
-                    let nc = m.cols.max(cols.iter().max().map_or(0, |x| x + 1));
-                    if nr != m.rows || nc != m.cols {
-                        let mut g = Matrix::zeros(nr, nc);
-                        for c in 0..m.cols {
-                            for r0 in 0..m.rows {
-                                g.set(r0, c, m.get(r0, c));
-                            }
-                        }
-                        m = g;
-                    }
-                    let mut k = 0;
-                    for &c in &cols {
-                        for &r0 in &rows {
-                            m.set(r0, c, if r.is_scalar() { r.data[0] } else { r.data[k] });
-                            k += 1;
-                        }
-                    }
-                }
-            }
-            _ => return Err(Error::msg("Only 1-D and 2-D indexed assignment is supported")),
-        }
+        let idx = self.resolve_index(args, &m.dims())?;
+        let m = crate::nd::assign(m, &idx, &r, deleting)?;
         Ok(if was_str {
             Value::Char(codes_to_text(&m))
         } else {
@@ -1480,17 +1323,6 @@ fn field_values(v: &Value, name: &str) -> Result<Vec<Value>> {
             Ok((0..s.numel()).map(|k| s.get(k, name).unwrap().clone()).collect())
         }
         _ => Ok(vec![crate::data::builtins::get_column(v, name)?]),
-    }
-}
-
-fn check_rhs(r: &Matrix, n: usize) -> Result<()> {
-    if r.is_scalar() || r.numel() == n {
-        Ok(())
-    } else {
-        Err(Error::msg(format!(
-            "Cannot assign {} values to {n} positions",
-            r.numel()
-        )))
     }
 }
 
