@@ -1098,6 +1098,11 @@ window.NumeraHelp?.onRun((code) => consoleRun(code.trim()));
 window.NumeraApp = {
   currentFolder: async () => files.path || (await call("list_dir", {}).catch(() => ({}))).path || "",
   pickFolder: TAURI ? () => TAURI.dialog.open({ directory: true, multiple: false }) : null,
+  // after a simulation put variables into the workspace (to_workspace blocks, Linearize)
+  refreshVariables() {
+    call("variables", {}).then(renderVariables, () => {});
+    if (filesVisible()) listFiles();
+  },
   // for the AI assistant (chat.js)
   showTab,
   openSettings,

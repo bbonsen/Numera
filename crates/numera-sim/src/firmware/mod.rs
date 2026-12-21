@@ -124,7 +124,11 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
     let mut hw: HashMap<&str, (usize, bool)> = HashMap::new();
     for b in &model.blocks {
         if !is_hw(&b.kind) {
-            if !(firmware && matches!(b.kind, BlockKind::Scope | BlockKind::Display { .. } | BlockKind::Led { .. })) {
+            let sink = matches!(
+                b.kind,
+                BlockKind::Scope | BlockKind::XyScope | BlockKind::Terminator | BlockKind::ToWorkspace { .. } | BlockKind::ToFile { .. } | BlockKind::Display { .. } | BlockKind::Led { .. }
+            );
+            if !(firmware && sink) {
                 blocks.push(b.clone());
             }
             continue;

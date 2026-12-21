@@ -344,6 +344,8 @@ impl Compiled {
         }
         let mut model = crate::firmware::lower_for_simulation(&flatten(model)?)?;
         load_data_files(&mut model.blocks)?;
+        lower_signal_builders(&mut model.blocks)?;
+        check_new_blocks(&model)?;
         let mut index = HashMap::new();
         for (i, b) in model.blocks.iter().enumerate() {
             if b.id.is_empty()
@@ -520,6 +522,8 @@ impl Compiled {
             n_dstates += match &b.kind {
                 BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::RateLimiter { .. } | BlockKind::Backlash { .. } => w,
                 BlockKind::DiscreteTf { .. } => ss[&i].n(),
+                // the input and time at the last time point, and the derivative there
+                BlockKind::Derivative { .. } => 3 * w,
                 // committed and pending copies
                 BlockKind::Script { state, .. } => 2 * state.values().map(|v| v.len()).sum::<usize>(),
                 BlockKind::Chart { .. } => 2 * charts[&i].size(),
@@ -548,16 +552,18 @@ impl Compiled {
         }
 
         // Evaluation order: a block must come after its sources only if it has direct feedthrough.
-        let feedthrough = |i: usize| match &model.blocks[i].kind {
+        // (per input port: a variable delay passes its delay input straight through, not its signal)
+        let feedthrough = |i: usize, p: usize| match &model.blocks[i].kind {
             BlockKind::Integrator { .. } | BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::TransportDelay { .. } => false,
+            BlockKind::VariableDelay { .. } => p == 1,
             BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::DiscreteTf { .. } => ss[&i].has_feedthrough(),
             _ => true,
         };
         let mut indeg = vec![0usize; nb];
         let mut succ: Vec<Vec<usize>> = vec![vec![]; nb];
         for d in 0..nb {
-            if feedthrough(d) {
-                for &s in &inputs_ok[d] {
+            for (p, &s) in inputs_ok[d].iter().enumerate() {
+                if feedthrough(d, p) {
                     succ[sig_block[s]].push(d);
                     indeg[d] += 1;
                 }
@@ -698,9 +704,9 @@ impl Compiled {
         for (i, b) in self.model.blocks.iter().enumerate() {
             let o = self.state_offset[i];
             match &b.kind {
-                BlockKind::Integrator { x0, .. } => {
+                BlockKind::Integrator { x0, lower, upper, .. } => {
                     for k in 0..self.width(i) {
-                        x[o + k] = x0.get(k);
+                        x[o + k] = limit(x0.get(k), *lower, *upper);
                     }
                 }
                 BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
@@ -724,6 +730,8 @@ impl Compiled {
                         xd[od + k] = x0.get(k)
                     }
                     BlockKind::RateLimiter { x0, .. } => xd[od + k] = x0.unwrap_or(f64::NAN),
+                    // no time point yet
+                    BlockKind::Derivative { .. } => xd[od + 3 * k + 1] = f64::NAN,
                     _ => {}
                 }
             }
@@ -753,7 +761,7 @@ impl Compiled {
             rt: None,
             error: None,
             delay_hist: (0..self.model.blocks.len())
-                .filter(|&i| matches!(self.model.blocks[i].kind, BlockKind::TransportDelay { .. }))
+                .filter(|&i| matches!(self.model.blocks[i].kind, BlockKind::TransportDelay { .. } | BlockKind::VariableDelay { .. }))
                 .map(|i| (i, vec![VecDeque::new(); self.width(i)]))
                 .collect(),
         };
@@ -847,8 +855,16 @@ impl Compiled {
         let w = self.width(i);
         let nin = self.inputs[i].len();
         match &b.kind {
-            BlockKind::Scope | BlockKind::Display { .. } | BlockKind::Led { .. } | BlockKind::Outport => return,
+            BlockKind::Scope
+            | BlockKind::XyScope
+            | BlockKind::Terminator
+            | BlockKind::ToWorkspace { .. }
+            | BlockKind::ToFile { .. }
+            | BlockKind::Display { .. }
+            | BlockKind::Led { .. }
+            | BlockKind::Outport => return,
             BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
+            BlockKind::SignalBuilder { .. } => unreachable!("signal builders become from_workspace blocks"),
             BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } => {
                 let ax = &self.axes[&i][0];
                 let mi = self.mode_offset[i];
@@ -1105,16 +1121,39 @@ impl Compiled {
                     }
                     clamp(rs.xd[od + k])
                 }
-                BlockKind::Integrator { .. } => x[o + k],
+                BlockKind::Integrator { lower, upper, .. } => limit(x[o + k], *lower, *upper),
                 BlockKind::TransportDelay { delay, initial } => delayed(&rs.delay_hist[&i][k], t - delay, initial.get(k)),
+                BlockKind::VariableDelay { max_delay, initial } => {
+                    let d = self.variable_delay(u(1), *max_delay);
+                    delayed(&rs.delay_hist[&i][k], t - d, initial.get(k))
+                }
+                BlockKind::Derivative { .. } => {
+                    let j = od + 3 * k;
+                    let (u0, t0, d0) = (rs.xd[j], rs.xd[j + 1], rs.xd[j + 2]);
+                    if t0.is_nan() {
+                        0.0
+                    } else if t > t0 {
+                        (u(0) - u0) / (t - t0)
+                    } else {
+                        d0
+                    }
+                }
                 BlockKind::Pid { kp, ki, kd, n } => {
                     let e = u(0);
                     kp * e + ki * x[o + k] + kd * n * (e - x[o + w + k])
                 }
-                BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::Zoh { .. } | BlockKind::RateLimiter { .. } => {
+                BlockKind::UnitDelay { .. }
+                | BlockKind::DiscreteIntegrator { .. }
+                | BlockKind::Zoh { .. }
+                | BlockKind::RateLimiter { .. }
+                | BlockKind::RandomNumber { .. } => {
                     if rs.hit[i] {
                         rs.held[at] = match &b.kind {
                             BlockKind::Zoh { .. } => u(0),
+                            BlockKind::RandomNumber { distribution, mean, variance, min, max, seed, .. } => {
+                                let n = (t / self.sample_time[i].unwrap_or(1.0)).round() as u64;
+                                random_value(*distribution, *mean, *variance, *min, *max, *seed, n)
+                            }
                             BlockKind::RateLimiter { rising, falling, .. } => {
                                 let prev = rs.xd[od + k];
                                 let ts = self.sample_time[i].unwrap_or(0.0);
@@ -1131,10 +1170,37 @@ impl Compiled {
         }
     }
 
-    /// Remember the inputs of the transport delays at a major time point t.
+    /// The delay of a variable delay block for the value `d` of its delay input: held
+    /// between 0 (one step `dt` for fixed-step solvers, which know the input only at steps)
+    /// and `max_delay`.
+    pub fn variable_delay(&self, d: f64, max_delay: f64) -> f64 {
+        let lo = if self.model.solver.is_fixed_step() { self.model.dt } else { 0.0 };
+        if d.is_nan() { max_delay } else { d.clamp(lo.min(max_delay), max_delay) }
+    }
+
+    /// Remember the inputs of the transport and variable delays, and of the derivative
+    /// blocks, at a major time point t.
     pub fn record_delays(&self, t: f64, y: &[f64], rs: &mut RunState) {
+        for (i, b) in self.model.blocks.iter().enumerate() {
+            if let BlockKind::Derivative { .. } = b.kind {
+                let od = self.dstate_offset[i];
+                for k in 0..self.width(i) {
+                    let (u, j) = (y[self.in_idx(i, 0, k)], od + 3 * k);
+                    let (u0, t0) = (rs.xd[j], rs.xd[j + 1]);
+                    if !t0.is_nan() && t > t0 {
+                        rs.xd[j + 2] = (u - u0) / (t - t0);
+                    }
+                    rs.xd[j] = u;
+                    rs.xd[j + 1] = t;
+                }
+            }
+        }
         for (&i, hist) in rs.delay_hist.iter_mut() {
-            let BlockKind::TransportDelay { delay, .. } = self.model.blocks[i].kind else { continue };
+            let delay = match self.model.blocks[i].kind {
+                BlockKind::TransportDelay { delay, .. } => delay,
+                BlockKind::VariableDelay { max_delay, .. } => max_delay,
+                _ => continue,
+            };
             for (k, h) in hist.iter_mut().enumerate() {
                 let u = y[self.in_idx(i, 0, k)];
                 match h.back_mut() {
@@ -1164,9 +1230,12 @@ impl Compiled {
         for (i, b) in self.model.blocks.iter().enumerate() {
             let o = self.state_offset[i];
             match &b.kind {
-                BlockKind::Integrator { .. } => {
+                BlockKind::Integrator { lower, upper, .. } => {
                     for k in 0..self.width(i) {
-                        dx[o + k] = y[self.in_idx(i, 0, k)];
+                        let (u, xk) = (y[self.in_idx(i, 0, k)], x[o + k]);
+                        // at a limit, the state stops while the input pushes it further out
+                        let held = (upper.is_some_and(|h| xk >= h) && u > 0.0) || (lower.is_some_and(|l| xk <= l) && u < 0.0);
+                        dx[o + k] = if held { 0.0 } else { u };
                     }
                 }
                 BlockKind::Pid { n, .. } => {
@@ -1206,7 +1275,7 @@ impl Compiled {
             if pending > 0 {
                 rs.xd.copy_within(od + pending..od + 2 * pending, od);
             }
-            if matches!(b.kind, BlockKind::Script { .. } | BlockKind::Chart { .. }) {
+            if matches!(b.kind, BlockKind::Script { .. } | BlockKind::Chart { .. } | BlockKind::RandomNumber { .. }) {
                 continue;
             }
             for k in 0..self.width(i) {
@@ -1287,7 +1356,32 @@ impl Compiled {
                 }
             }
         }
+        if any {
+            self.clamp_states(x);
+        }
         any
+    }
+
+    /// Hold the states of limited integrators within their limits (a step can overshoot
+    /// them). Returns whether any state changed.
+    pub fn clamp_states(&self, x: &mut [f64]) -> bool {
+        let mut changed = false;
+        for (i, b) in self.model.blocks.iter().enumerate() {
+            if let BlockKind::Integrator { lower, upper, .. } = b.kind {
+                if lower.is_none() && upper.is_none() {
+                    continue;
+                }
+                let o = self.state_offset[i];
+                for v in &mut x[o..o + self.width(i)] {
+                    let l = limit(*v, lower, upper);
+                    if l != *v {
+                        *v = l;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// The recorded signals: per recorded block, its id and its (name, position in `y`) pairs.
@@ -1300,8 +1394,26 @@ impl Compiled {
         let sinks: Vec<_> = blocks
             .iter()
             .enumerate()
-            .filter(|(_, b)| matches!(b.kind, BlockKind::Scope | BlockKind::Display { .. } | BlockKind::Led { .. } | BlockKind::Outport))
-            .map(|(i, b)| (b.id.clone(), named(&b.id, self.inputs[i][0])))
+            .filter(|(_, b)| {
+                matches!(
+                    b.kind,
+                    BlockKind::Scope
+                        | BlockKind::XyScope
+                        | BlockKind::ToWorkspace { .. }
+                        | BlockKind::ToFile { .. }
+                        | BlockKind::Display { .. }
+                        | BlockKind::Led { .. }
+                        | BlockKind::Outport
+                )
+            })
+            .map(|(i, b)| match b.kind {
+                BlockKind::XyScope => {
+                    let mut v = named(&format!("{}:x", b.id), self.inputs[i][0]);
+                    v.extend(named(&format!("{}:y", b.id), self.inputs[i][1]));
+                    (b.id.clone(), v)
+                }
+                _ => (b.id.clone(), named(&b.id, self.inputs[i][0])),
+            })
             .collect();
         if !sinks.is_empty() {
             return sinks;
@@ -1349,6 +1461,98 @@ impl Compiled {
             })
             .collect()
     }
+}
+
+/// `v` held within the optional limits.
+pub fn limit(v: f64, lower: Option<f64>, upper: Option<f64>) -> f64 {
+    let v = match upper {
+        Some(h) if v > h => h,
+        _ => v,
+    };
+    match lower {
+        Some(l) if v < l => l,
+        _ => v,
+    }
+}
+
+/// Mixes the bits of z (SplitMix64); the generated C code uses the same function.
+pub fn mix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Sample `n` of a `random_number` block: a uniform number in (0, 1) from the seed and the
+/// sample number, turned into the distribution (Box–Muller for the normal one).
+pub fn random_value(dist: crate::model::Distribution, mean: f64, variance: f64, min: f64, max: f64, seed: f64, n: u64) -> f64 {
+    let s = mix64(seed.round() as i64 as u64);
+    let unif = |j: u64| ((mix64(s ^ (2 * n + j)) >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+    match dist {
+        crate::model::Distribution::Uniform => min + (max - min) * unif(0),
+        crate::model::Distribution::Normal => {
+            mean + variance.sqrt() * (-2.0 * unif(0).ln()).sqrt() * (2.0 * std::f64::consts::PI * unif(1)).cos()
+        }
+    }
+}
+
+/// The signals of a signal builder, one row each.
+fn signal_rows(values: &crate::model::MatParam) -> Vec<Vec<f64>> {
+    values.rows(false)
+}
+
+/// Turn signal builders into `from_workspace` blocks. A time written twice (a jump) moves
+/// the first of the two points a little earlier, as the data times must increase.
+fn lower_signal_builders(blocks: &mut [crate::model::Block]) -> Result<(), String> {
+    for b in blocks.iter_mut() {
+        let BlockKind::SignalBuilder { time, values, interp, extrap } = &b.kind else { continue };
+        let rows = signal_rows(values);
+        let n = time.len();
+        if n == 0 || rows.iter().any(|r| r.len() != n) {
+            return Err(format!("{}: give one value per time point ({n}) in every signal", b.id));
+        }
+        let mut t = time.clone();
+        for j in (1..n).rev() {
+            if t[j] == t[j - 1] {
+                t[j - 1] = t[j] - 1e-9 * t[j].abs().max(1.0);
+            }
+        }
+        if t.windows(2).any(|w| w[1] <= w[0]) {
+            return Err(format!("{}: the times must increase (write a time twice for a jump)", b.id));
+        }
+        let data = (0..n).map(|j| std::iter::once(t[j]).chain(rows.iter().map(|r| r[j])).collect()).collect();
+        let (interp, extrap) = (*interp, *extrap);
+        b.kind = BlockKind::FromWorkspace { data, interp, extrap };
+    }
+    Ok(())
+}
+
+/// Parameter checks of the random number, integrator limits, derivative and variable delay.
+fn check_new_blocks(model: &Model) -> Result<(), String> {
+    for b in &model.blocks {
+        let id = &b.id;
+        match &b.kind {
+            BlockKind::RandomNumber { variance, min, max, .. } => {
+                if !(*variance >= 0.0 && variance.is_finite()) {
+                    return Err(format!("{id}: the variance must be >= 0"));
+                }
+                if min.is_nan() || max.is_nan() || min > max {
+                    return Err(format!("{id}: min must not be above max"));
+                }
+            }
+            BlockKind::Integrator { lower: Some(l), upper: Some(h), .. } if l > h => {
+                return Err(format!("{id}: the lower limit is above the upper limit"));
+            }
+            BlockKind::Derivative { c: Some(c) } if !(*c > 0.0 && c.is_finite()) => {
+                return Err(format!("{id}: c must be > 0"));
+            }
+            BlockKind::VariableDelay { max_delay, .. } if !(*max_delay > 0.0 && max_delay.is_finite()) => {
+                return Err(format!("{id}: the maximum delay must be > 0"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The value of a recorded signal at time s (linear interpolation; `initial` before the
@@ -1418,6 +1622,7 @@ fn infer_widths(model: &Model, inputs: &[Vec<usize>], outs: &[Vec<usize>], nsig:
                                 | BlockKind::DiscreteIntegrator { .. }
                                 | BlockKind::Pid { .. }
                                 | BlockKind::TransportDelay { .. }
+                                | BlockKind::VariableDelay { .. }
                         )
                 })
                 .or_else(|| (0..nb).find(|&i| !done[i]))
@@ -1490,7 +1695,8 @@ fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], f
             }
             Some(vec![value.len()])
         }
-        BlockKind::Step { .. } | BlockKind::Sine { .. } | BlockKind::Ramp { .. } | BlockKind::Pulse { .. } => Some(vec![1]),
+        BlockKind::Step { .. } | BlockKind::Sine { .. } | BlockKind::Ramp { .. } | BlockKind::Pulse { .. } | BlockKind::RandomNumber { .. } => Some(vec![1]),
+        BlockKind::SignalBuilder { values, .. } => Some(vec![signal_rows(values).len()]),
         BlockKind::FromWorkspace { data, .. } | BlockKind::FromFile { data, .. } => Some(vec![data.first().map_or(1, |r| r.len().max(2) - 1)]),
         BlockKind::Script { outputs, output_widths, .. } => {
             Some(if output_widths.is_empty() { vec![1; outputs.len()] } else { output_widths.clone() })
@@ -1514,7 +1720,14 @@ fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], f
             }
             Some(vec![s.p()])
         }
-        BlockKind::Scope | BlockKind::Display { .. } | BlockKind::Led { .. } | BlockKind::Outport => Some(vec![]),
+        BlockKind::Scope
+        | BlockKind::XyScope
+        | BlockKind::Terminator
+        | BlockKind::ToWorkspace { .. }
+        | BlockKind::ToFile { .. }
+        | BlockKind::Display { .. }
+        | BlockKind::Led { .. }
+        | BlockKind::Outport => Some(vec![]),
         BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
         BlockKind::Mux { .. } => known.map(|k| vec![k.iter().sum()]),
         BlockKind::Demux { outputs } => match &known {
@@ -1529,6 +1742,12 @@ fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], f
         BlockKind::Integrator { x0, .. } | BlockKind::UnitDelay { x0, .. } | BlockKind::DiscreteIntegrator { x0, .. } => stateful(x0.len())?,
         BlockKind::Backlash { x0, .. } => bc(&[x0.len()])?,
         BlockKind::TransportDelay { initial, .. } => stateful(initial.len())?,
+        BlockKind::VariableDelay { initial, .. } => match &known {
+            Some(k) if k[1] != 1 => return Err(format!("{id}: the delay input must be scalar (got width {})", k[1])),
+            Some(k) => Some(vec![broadcast(&[k[0], initial.len()]).ok_or_else(|| format!("{id}: initial has {} elements but the input has width {}", initial.len(), k[0]))?]),
+            None if initial.len() > 1 || force => Some(vec![initial.len()]),
+            None => None,
+        },
         BlockKind::Pid { .. } => stateful(1)?,
         _ => bc(&[])?,
     })
@@ -1697,6 +1916,7 @@ fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult)
                 }
             }
         }
+        c.clamp_states(&mut x);
     }
     Ok((sim.out, x, sim.rs))
 }
@@ -1915,6 +2135,7 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
         }
         if event {
             if tn == t1 { x.copy_from_slice(&step.x1) } else { step.dense.eval((tn - t) / hh, &mut x) };
+            c.clamp_states(&mut x);
             // the value just before the event
             sim.zc(tn, &x, &mut g1);
             sim.record(tn);
@@ -1932,10 +2153,11 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             }
         } else {
             x.copy_from_slice(&step.x1);
+            let clamped = c.clamp_states(&mut x);
             // refresh the modes (corrects any crossing too fast to be seen)
             let before = sim.rs.modes.clone();
             sim.eval(tn, &x, Upd::ALL);
-            if sim.rs.modes == before {
+            if sim.rs.modes == before && !clamped {
                 fsal = Some(step.f1);
             }
         }

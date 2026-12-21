@@ -352,7 +352,9 @@ const LIVE_POINTS: usize = 1500;
 /// The model of a command, with its parameter expressions evaluated in the workspace.
 fn model_arg(args: &Json, it: &mut Interpreter) -> Result<numera_sim::Model, String> {
     let m = raw_model(args)?;
-    numera_sim::prepare_model(m, Some(it), None)
+    // relative data files are relative to the model file, when it has one
+    let base = args.get("path").and_then(Json::as_str).filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent());
+    numera_sim::prepare_model(m, Some(it), base)
 }
 
 /// The model of a command as written (parameters may be expressions).
@@ -419,7 +421,10 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             let model = model_arg(args, it)?;
             let c = numera_sim::Compiled::new(&model)?;
             let r = numera_sim::simulate(&model)?;
-            Ok(result_json(&c, &r))
+            let saved = numera_sim::save_logged(&model, &r, Some(it))?;
+            let mut out = result_json(&c, &r);
+            out["saved"] = json!(saved);
+            Ok(out)
         }
         "codegen_model" => {
             let code = numera_sim::generate(&model_arg(args, it)?)?;
@@ -707,7 +712,10 @@ impl Kernel {
                 };
                 if let Some(r) = done {
                     self.sim_jobs.remove(&id);
-                    let mut out = result_json(&c, &r?);
+                    let r = r?;
+                    let saved = numera_sim::save_logged(&job.model, &r, Some(&mut self.interp))?;
+                    let mut out = result_json(&c, &r);
+                    out["saved"] = json!(saved);
                     out["done"] = json!(true);
                     return Ok(out);
                 }

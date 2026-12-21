@@ -164,6 +164,52 @@ const HELPER_DELAY: &str = r#"static real_t nm_delay(real_t s, const real_t *buf
 }
 "#;
 
+const HELPER_RANDOM: &str = r#"static unsigned long long nm_mix64(unsigned long long z)
+{
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static double nm_unif(unsigned long long s, unsigned long long j)
+{
+    return ((double)(nm_mix64(s ^ j) >> 11) + 0.5) / 9007199254740992.0;
+}
+
+static real_t nm_random(int normal, double a, double b, unsigned long long seed, unsigned long long n)
+{
+    unsigned long long s = nm_mix64(seed);
+    if (!normal) return (real_t)(a + (b - a) * nm_unif(s, 2ULL * n));
+    return (real_t)(a + sqrt(b) * sqrt(-2.0 * log(nm_unif(s, 2ULL * n))) * cos(6.283185307179586 * nm_unif(s, 2ULL * n + 1ULL)));
+}
+
+static real_t nm_vdelay(real_t d, real_t lo, real_t hi)
+{
+    if (isnan(d) || d > hi) return hi;
+    return d < lo ? lo : d;
+}
+"#;
+
+/// C statements that hold the states of limited integrators within their limits.
+fn clamp_c(c: &Compiled, indent: &str) -> String {
+    let mut s = String::new();
+    for (i, b) in c.model.blocks.iter().enumerate() {
+        if let BlockKind::Integrator { lower, upper, .. } = b.kind {
+            for k in 0..c.width(i) {
+                let x = format!("X[{}]", c.state_offset[i] + k);
+                if let Some(h) = upper {
+                    let _ = writeln!(s, "{indent}if ({x} > {h}) {x} = {h};  /* {} upper limit */", b.id, h = c_num(h));
+                }
+                if let Some(l) = lower {
+                    let _ = writeln!(s, "{indent}if ({x} < {l}) {x} = {l};  /* {} lower limit */", b.id, l = c_num(l));
+                }
+            }
+        }
+    }
+    s
+}
+
 /// Ring-buffer length of a transport delay: the samples from t - delay to t.
 fn delay_len(delay: f64, dt: f64) -> usize {
     (delay / dt - 1e-9).ceil().max(0.0) as usize + 2
@@ -371,7 +417,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     }
     let _ = writeln!(s, "static unsigned long long K;  /* step counter; 32 bits would wrap after 50 days at 1 kHz */\n");
     for (i, b) in model.blocks.iter().enumerate() {
-        if let BlockKind::TransportDelay { delay, .. } = b.kind {
+        if let BlockKind::TransportDelay { delay, .. } | BlockKind::VariableDelay { max_delay: delay, .. } = b.kind {
             let _ = writeln!(s, "static real_t TD{i}[{}][{}];  /* {}: input samples */", c.width(i), delay_len(delay, model.dt), b.id);
         }
     }
@@ -414,8 +460,16 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let _ = writeln!(s, "    {text}  {comment}");
         };
         match &b.kind {
-            BlockKind::Scope | BlockKind::Display { .. } | BlockKind::Led { .. } | BlockKind::Outport => continue,
+            BlockKind::Scope
+            | BlockKind::XyScope
+            | BlockKind::Terminator
+            | BlockKind::ToWorkspace { .. }
+            | BlockKind::ToFile { .. }
+            | BlockKind::Display { .. }
+            | BlockKind::Led { .. }
+            | BlockKind::Outport => continue,
             BlockKind::Subsystem { .. } => unreachable!("subsystems are flattened"),
+            BlockKind::SignalBuilder { .. } => unreachable!("signal builders become from_workspace blocks"),
             BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } => {
                 let ax = &c.axes[&i][0];
                 for k in 0..w {
@@ -614,7 +668,28 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                     );
                     continue;
                 }
-                BlockKind::Integrator { .. } => format!("x[{}]", o + k),
+                BlockKind::Integrator { lower, upper, .. } => {
+                    let mut e = format!("x[{}]", o + k);
+                    if let Some(h) = upper {
+                        e = format!("({e} > {h} ? {h} : {e})", h = c_num(*h));
+                    }
+                    if let Some(l) = lower {
+                        e = format!("({e} < {l} ? {l} : {e})", l = c_num(*l));
+                    }
+                    e
+                }
+                BlockKind::VariableDelay { max_delay, initial } => format!(
+                    "nm_delay(t - nm_vdelay({}, {}, {}), TD{i}[{k}], {}, {up}_DT, {})",
+                    u(1, k),
+                    c_num(model.dt.min(*max_delay)),
+                    c_num(*max_delay),
+                    delay_len(*max_delay, model.dt),
+                    c_num(initial.get(k))
+                ),
+                BlockKind::Derivative { .. } => {
+                    let j = od + 3 * k;
+                    format!("(isnan(XD[{t0}]) ? 0.0 : (t > XD[{t0}] ? ({u} - XD[{j}]) / (t - XD[{t0}]) : XD[{d0}]))", t0 = j + 1, d0 = j + 2, u = u(0, k))
+                }
                 BlockKind::TransportDelay { delay, initial } => format!(
                     "nm_delay(t - {}, TD{i}[{k}], {}, {up}_DT, {})",
                     c_num(*delay),
@@ -625,9 +700,20 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                     "{} * {e} + {} * x[{}] + {} * {} * ({e} - x[{}])",
                     par.one("kp", *kp), par.one("ki", *ki), o + k, par.one("kd", *kd), par.one("n", *n), o + w + k, e = u(0, k)
                 ),
-                BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::Zoh { .. } | BlockKind::RateLimiter { .. } => {
+                BlockKind::UnitDelay { .. }
+                | BlockKind::DiscreteIntegrator { .. }
+                | BlockKind::Zoh { .. }
+                | BlockKind::RateLimiter { .. }
+                | BlockKind::RandomNumber { .. } => {
                     let fresh = match &b.kind {
                         BlockKind::Zoh { .. } => u(0, k),
+                        BlockKind::RandomNumber { distribution, mean, variance, min, max, seed, .. } => {
+                            let (normal, a, bb) = match distribution {
+                                crate::model::Distribution::Normal => (1, *mean, *variance),
+                                crate::model::Distribution::Uniform => (0, *min, *max),
+                            };
+                            format!("nm_random({normal}, {}, {}, {}ULL, K / {}UL)", c_num(a), c_num(bb), seed.round() as i64 as u64, div[i])
+                        }
                         BlockKind::RateLimiter { rising, falling, .. } => {
                             let ts = c.sample_time[i].unwrap_or(0.0);
                             let rate = |key: &str, v: f64| if tuning.is_some() { format!("{} * {}", par.one(key, v), c_num(ts)) } else { c_num(v * ts) };
@@ -653,9 +739,20 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         let w = c.width(i);
         let u = |k: usize| format!("y[{}]", c.in_idx(i, 0, k));
         match &b.kind {
-            BlockKind::Integrator { .. } => {
+            BlockKind::Integrator { lower, upper, .. } => {
                 for k in 0..w {
-                    let _ = writeln!(s, "    dx[{}] = {};  /* {} */", o + k, u(k), b.id);
+                    let mut held = Vec::new();
+                    if let Some(h) = upper {
+                        held.push(format!("(x[{}] >= {} && {} > 0.0)", o + k, c_num(*h), u(k)));
+                    }
+                    if let Some(l) = lower {
+                        held.push(format!("(x[{}] <= {} && {} < 0.0)", o + k, c_num(*l), u(k)));
+                    }
+                    if held.is_empty() {
+                        let _ = writeln!(s, "    dx[{}] = {};  /* {} */", o + k, u(k), b.id);
+                    } else {
+                        let _ = writeln!(s, "    dx[{}] = {} ? 0.0 : {};  /* {} (limited) */", o + k, held.join(" || "), u(k), b.id);
+                    }
                 }
             }
             BlockKind::Pid { n, .. } => {
@@ -717,7 +814,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         let _ = writeln!(s, "    ZP[{j}] = NAN;");
     }
     for (i, b) in model.blocks.iter().enumerate() {
-        if matches!(b.kind, BlockKind::TransportDelay { .. }) {
+        if matches!(b.kind, BlockKind::TransportDelay { .. } | BlockKind::VariableDelay { .. }) {
             let _ = writeln!(s, "    memset(TD{i}, 0, sizeof TD{i});");
         }
     }
@@ -742,12 +839,26 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             );
             let _ = writeln!(s, "        ZP[{j}] = z;");
         }
+        let _ = write!(s, "{}", clamp_c(&c, "        "));
         let _ = writeln!(s, "        if (reset) outputs(t, X, y, 1);\n    }}");
     }
     for (i, b) in model.blocks.iter().enumerate() {
-        if let BlockKind::TransportDelay { delay, .. } = b.kind {
+        if let BlockKind::TransportDelay { delay, .. } | BlockKind::VariableDelay { max_delay: delay, .. } = b.kind {
             for k in 0..c.width(i) {
                 let _ = writeln!(s, "    TD{i}[{k}][K % {}ULL] = y[{}];  /* {} */", delay_len(delay, model.dt), c.in_idx(i, 0, k), b.id);
+            }
+        }
+        if let BlockKind::Derivative { .. } = b.kind {
+            for k in 0..c.width(i) {
+                let j = c.dstate_offset[i] + 3 * k;
+                let _ = writeln!(
+                    s,
+                    "    if (!isnan(XD[{t0}]) && t > XD[{t0}]) XD[{d0}] = ({u} - XD[{j}]) / (t - XD[{t0}]); XD[{j}] = {u}; XD[{t0}] = t;  /* {} */",
+                    b.id,
+                    t0 = j + 1,
+                    d0 = j + 2,
+                    u = format!("y[{}]", c.in_idx(i, 0, k))
+                );
             }
         }
     }
@@ -818,6 +929,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let _ = writeln!(s, "        for (i = 0; i < NX; ++i) X[i] += dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);\n    }}");
         }
     }
+    let _ = write!(s, "{}", clamp_c(&c, "    "));
     let _ = writeln!(s, "    ++K;\n}}");
     let mut s = insert_helpers(s);
     // the same for other values of the parameters
@@ -864,7 +976,7 @@ const HELPERS_MARK: &str = "/* @helpers@ */";
 /// about unused static functions).
 fn insert_helpers(s: String) -> String {
     let mut all: Vec<(String, String)> = Vec::new();
-    for part in [HELPERS_LOOKUP, HELPER_PULSE, HELPER_RATE, HELPER_DELAY, crate::script::C_HELPERS] {
+    for part in [HELPERS_LOOKUP, HELPER_PULSE, HELPER_RATE, HELPER_DELAY, HELPER_RANDOM, crate::script::C_HELPERS] {
         // one entry per function, named by what precedes its parameter list
         for f in part.split("\nstatic ").map(|f| if f.starts_with("static ") { f.to_string() } else { format!("static {f}") }) {
             let Some(name) = f.split('(').next().and_then(|h| h.split_whitespace().last()) else { continue };

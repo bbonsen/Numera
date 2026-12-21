@@ -60,8 +60,12 @@ pub fn scope_figures(c: &Compiled, r: &SimResult, xlim: Option<(f64, f64)>, max_
     let mut outs: Vec<&str> = Vec::new();
     for (id, names) in &r.groups {
         let kind = c.model.blocks.iter().find(|b| &b.id == id).map(|b| &b.kind);
-        if matches!(kind, Some(BlockKind::Display { .. } | BlockKind::Led { .. })) {
-            continue; // shown on the block itself
+        if matches!(kind, Some(BlockKind::Display { .. } | BlockKind::Led { .. } | BlockKind::ToWorkspace { .. } | BlockKind::ToFile { .. })) {
+            continue; // shown on the block itself, or saved
+        }
+        if matches!(kind, Some(BlockKind::XyScope)) {
+            figs.push(xy_figure(id, r, names, stride));
+            continue;
         }
         if matches!(kind, Some(BlockKind::Outport)) {
             outs.extend(names.iter().map(String::as_str));
@@ -74,6 +78,73 @@ pub fn scope_figures(c: &Compiled, r: &SimResult, xlim: Option<(f64, f64)>, max_
         figs.push(signals_figure("outports", r, &outs, xlim, stride));
     }
     figs
+}
+
+/// An XY scope's plot: each element of its y input against the same element of x.
+fn xy_figure(id: &str, r: &SimResult, names: &[String], stride: usize) -> numera_core::plot::Figure {
+    use numera_core::plot::{Figure, PlotKind, Series};
+    let half = names.len() / 2;
+    let pick = |n: &String| r.signals.get(n).map(|v| v.iter().step_by(stride.max(1)).copied().collect::<Vec<f64>>()).unwrap_or_default();
+    Figure {
+        title: Some(id.to_string()),
+        xlabel: Some(names.first().cloned().unwrap_or_default()),
+        ylabel: Some(names.get(half).cloned().unwrap_or_default()),
+        grid: true,
+        series: (0..half)
+            .map(|k| Series { x: pick(&names[k]), y: pick(&names[half + k]), label: (half > 1).then(|| names[half + k].clone()), kind: PlotKind::Line })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// What the `to_workspace` and `to_file` blocks of `model` keep of a result `r`: each
+/// `to_workspace` block's matrix [t, u1, u2, …] goes into `it` (when given), each `to_file`
+/// block's CSV is written. Returns one line per block saying what was done.
+pub fn save_logged(model: &Model, r: &SimResult, mut it: Option<&mut Interpreter>) -> Result<Vec<String>, String> {
+    let flat = flatten(model)?;
+    let mut done = Vec::new();
+    for (id, names) in &r.groups {
+        let Some(b) = flat.blocks.iter().find(|b| &b.id == id) else { continue };
+        let cols: Vec<&Vec<f64>> = names.iter().filter_map(|n| r.signals.get(n)).collect();
+        match &b.kind {
+            BlockKind::ToWorkspace { name } => {
+                let name = if name.is_empty() { id.as_str() } else { name.as_str() };
+                if !(name.starts_with(|c: char| c.is_ascii_alphabetic()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+                    return Err(format!("{id}: `{name}` is not a valid variable name"));
+                }
+                let Some(it) = it.as_deref_mut() else { continue };
+                let mut m = Matrix::zeros(r.t.len(), 1 + cols.len());
+                for (row, t) in r.t.iter().enumerate() {
+                    m.set(row, 0, *t);
+                    for (c, v) in cols.iter().enumerate() {
+                        m.set(row, c + 1, v[row]);
+                    }
+                }
+                it.set_var(name, Value::Num(m));
+                done.push(format!("{name} ({}×{}) in the workspace", r.t.len(), 1 + cols.len()));
+            }
+            BlockKind::ToFile { file } => {
+                let mut s = String::from("t");
+                for n in names {
+                    s.push(',');
+                    s.push_str(n);
+                }
+                s.push('\n');
+                for (row, t) in r.t.iter().enumerate() {
+                    s.push_str(&t.to_string());
+                    for v in &cols {
+                        s.push(',');
+                        s.push_str(&v[row].to_string());
+                    }
+                    s.push('\n');
+                }
+                std::fs::write(file, s).map_err(|e| format!("{id}: cannot write {file}: {e}"))?;
+                done.push(format!("{file} written"));
+            }
+            _ => {}
+        }
+    }
+    Ok(done)
 }
 
 /// Parse a model from JSON text. Parameters written as expressions (see [`prepare_model`])
@@ -104,6 +175,7 @@ pub fn load_model_with(path_or_json: &str, it: Option<&mut Interpreter>) -> Resu
 /// Keys whose text values are names or code, not expressions.
 const TEXT_KEYS: &[&str] = &[
     "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pin_b", "pull", "cs", "style", "colors",
+    "distribution",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
 const SKIP_KEYS: &[&str] = &["blocks", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation"];
@@ -162,7 +234,10 @@ impl Resolver<'_> {
                 let rows = key == "data" || (key == "a" && ty == "state_space") || (key == "table" && ty == "lookup2d");
                 self.resolve(val, key, &id, rows)?;
             }
-            if ty == "from_file" {
+            if ty == "to_file" && obj.get("file").and_then(|f| f.as_str()).is_none_or(|f| f.trim().is_empty()) {
+                obj.insert("file".into(), serde_json::Value::String(format!("{id}.csv")));
+            }
+            if ty == "from_file" || ty == "to_file" {
                 if let (Some(base), Some(serde_json::Value::String(f))) = (base, obj.get_mut("file")) {
                     if std::path::Path::new(f.as_str()).is_relative() {
                         *f = base.join(&*f).to_string_lossy().into_owned();
@@ -250,6 +325,7 @@ pub fn register(it: &mut Interpreter) {
             // parameters may name variables of the caller's workspace
             let model = load_model_with(&src, Some(it)).map_err(Error::msg)?;
             let r = simulate(&model).map_err(Error::msg)?;
+            save_logged(&model, &r, Some(it)).map_err(Error::msg)?;
             let n = r.t.len();
             let mut y = Matrix::zeros(n, r.signals.len());
             for (c, v) in r.signals.values().enumerate() {
