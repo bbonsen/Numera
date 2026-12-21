@@ -465,7 +465,8 @@
   const PHYS_ID = { Ground: "GND", Resistor: "R", Capacitor: "C", Inductor: "L", ConstantVoltage: "V", SignalVoltage: "V", ConstantCurrent: "I", SignalCurrent: "I",
     VoltageSensor: "Vm", CurrentSensor: "Am", EMF: "EMF", Fixed: "fixed", Mass: "mass", Spring: "spring", Damper: "damper", SpringDamper: "suspension",
     Force: "force", Position: "shaker", PositionSensor: "pos", SpeedSensor: "speed", ForceSensor: "fsensor", RotationalFixed: "fixed", Inertia: "J", TorsionSpring: "shaft",
-    RotationalDamper: "friction", Torque: "torque", AngleSensor: "angle", AngularSpeedSensor: "speed", TorqueSensor: "tsensor" };
+    RotationalDamper: "friction", Torque: "torque", AngleSensor: "angle", AngularSpeedSensor: "speed", TorqueSensor: "tsensor",
+    Diode: "D", IdealSwitch: "S", HardStop: "stop", Friction: "friction" };
   async function loadPhysical() {
     if (phys) return;
     try {

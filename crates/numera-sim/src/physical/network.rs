@@ -13,11 +13,20 @@
 //! The initial values solve the equations, the components' initial equations and enough start
 //! values (those with `fixed = true` first, then start values set on the blocks, then
 //! defaults), or a steady state, all together.
+//!
+//! Events (M4): `Boolean` and `Integer` variables and the conditions of if-expressions are
+//! modes. A mode is a value held between events, like a parameter: an if-expression becomes
+//! `m * a + (1 - m) * b`, so the equations keep one structure in every mode (components are
+//! written in the parametric form of the Modelica library: an ideal diode is `v = s * (if off
+//! then 1 else Ron)`, `i = s * (if off then Goff else 1)`). Each relation of real values in a
+//! mode's equation is a crossing function `a - b`; the engine locates its zero crossings, and
+//! at an event the modes are evaluated again until they settle (event iteration).
 
 use super::lang::{Ex, Prefix};
 use super::library::Component;
 use super::tape::{Leaf, Tape};
 use numera_sym::{diff, subs_many, Expr, Func};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
@@ -46,6 +55,82 @@ pub struct Network {
     outputs: Vec<Tape>,
     feedthrough: Vec<bool>,
     guess: Mutex<Vec<f64>>,
+    /// Where the modes are in the values (after the inputs, states and unknowns).
+    mode_base: usize,
+    /// Names of the modes (`D1.off`, `S1.$c0` for a condition).
+    pub mode_names: Vec<String>,
+    /// The modes at the start (settled with zero inputs).
+    pub m0: Vec<i64>,
+    /// How each mode follows from the values, the crossing functions and the other modes.
+    rules: Vec<Dx>,
+    /// Crossing functions: the relations of real values in the rules, as `a - b`.
+    cross: Vec<Tape>,
+}
+
+/// A mode's rule, ready to evaluate.
+#[derive(Debug)]
+enum Dx {
+    Num(f64),
+    /// The mode's value in this round of the event iteration.
+    Mode(usize),
+    /// The value before this round: `pre(x)`.
+    Pre(usize),
+    Neg(Box<Dx>),
+    Bin(char, Box<Dx>, Box<Dx>),
+    /// A relation of discrete values.
+    Rel(&'static str, Box<Dx>, Box<Dx>),
+    /// A relation of real values: crossing function k compared with zero.
+    Cross(&'static str, usize),
+    If(Box<Dx>, Box<Dx>, Box<Dx>),
+    And(Box<Dx>, Box<Dx>),
+    Or(Box<Dx>, Box<Dx>),
+    Not(Box<Dx>),
+}
+
+fn compare(op: &str, a: f64, b: f64) -> bool {
+    match op {
+        "<" => a < b,
+        "<=" => a <= b,
+        ">" => a > b,
+        ">=" => a >= b,
+        "==" => a == b,
+        _ => a != b,
+    }
+}
+
+impl Dx {
+    fn eval(&self, cur: &[f64], pre: &[f64], g: &[f64]) -> f64 {
+        let b = |x: bool| x as u8 as f64;
+        let t = |d: &Dx| d.eval(cur, pre, g) != 0.0;
+        match self {
+            Dx::Num(x) => *x,
+            Dx::Mode(k) => cur[*k],
+            Dx::Pre(k) => pre[*k],
+            Dx::Neg(a) => -a.eval(cur, pre, g),
+            Dx::Bin(op, x, y) => {
+                let (x, y) = (x.eval(cur, pre, g), y.eval(cur, pre, g));
+                match op {
+                    '+' => x + y,
+                    '-' => x - y,
+                    '*' => x * y,
+                    '/' => x / y,
+                    _ => x.powf(y),
+                }
+            }
+            Dx::Rel(op, x, y) => b(compare(op, x.eval(cur, pre, g), y.eval(cur, pre, g))),
+            Dx::Cross(op, k) => b(compare(op, g[*k], 0.0)),
+            Dx::If(c, x, y) => {
+                if t(c) {
+                    x.eval(cur, pre, g)
+                } else {
+                    y.eval(cur, pre, g)
+                }
+            }
+            Dx::And(x, y) => b(t(x) && t(y)),
+            Dx::Or(x, y) => b(t(x) || t(y)),
+            Dx::Not(x) => b(!t(x)),
+        }
+    }
 }
 
 impl PartialEq for Network {
@@ -94,26 +179,96 @@ impl Network {
         self.feedthrough.get(p).copied().unwrap_or(false)
     }
 
-    /// Consistent initial states for inputs `u` (None if they cannot be found); also sets the
-    /// guesses of the unknowns.
-    pub fn initial(&self, u: &[f64]) -> Option<Vec<f64>> {
-        let mut v = self.guess.lock().map(|g| g.clone()).unwrap_or_else(|_| vec![0.0; self.n_slots]);
-        v[..self.n_in].copy_from_slice(&u[..self.n_in]);
-        Self::run(&self.init_steps, &mut v);
-        if !v.iter().all(|x| x.is_finite()) {
-            return None;
-        }
-        if let Ok(mut g) = self.guess.lock() {
-            g.clone_from(&v);
-        }
-        Some(v[self.n_in..self.n_in + self.x0.len()].to_vec())
+    pub fn n_modes(&self) -> usize {
+        self.rules.len()
+    }
+    pub fn n_crossings(&self) -> usize {
+        self.cross.len()
     }
 
-    /// All values of the network at inputs `u` and states `x`.
-    fn values(&self, u: &[f64], x: &[f64]) -> Vec<f64> {
+    /// Consistent initial states for inputs `u`, with the modes `m` settled at them (None if
+    /// they cannot be found); also sets the guesses of the unknowns.
+    pub fn initial(&self, u: &[f64], m: &mut [i64]) -> Option<Vec<f64>> {
+        for _ in 0..=4 * self.rules.len() {
+            let mut v = self.guess.lock().map(|g| g.clone()).unwrap_or_else(|_| vec![0.0; self.n_slots]);
+            v[..self.n_in].copy_from_slice(&u[..self.n_in]);
+            self.put_modes(&mut v, m);
+            Self::run(&self.init_steps, &mut v);
+            if !v.iter().all(|x| x.is_finite()) {
+                return None;
+            }
+            if let Ok(mut g) = self.guess.lock() {
+                g.clone_from(&v);
+            }
+            let next = self.next_modes(&v, m);
+            if next == m {
+                return Some(v[self.n_in..self.n_in + self.x0.len()].to_vec());
+            }
+            m.copy_from_slice(&next);
+        }
+        None
+    }
+
+    fn put_modes(&self, v: &mut [f64], m: &[i64]) {
+        for (k, &x) in m.iter().enumerate() {
+            v[self.mode_base + k] = x as f64;
+        }
+    }
+
+    /// One round of the event iteration: the modes that the values `v` (computed with the
+    /// modes `m`) give.
+    fn next_modes(&self, v: &[f64], m: &[i64]) -> Vec<i64> {
+        if self.rules.is_empty() {
+            return Vec::new();
+        }
+        let g = STACK.with(|st| {
+            let st = &mut *st.borrow_mut();
+            self.cross.iter().map(|t| t.eval(v, st)).collect::<Vec<f64>>()
+        });
+        let pre: Vec<f64> = m.iter().map(|&x| x as f64).collect();
+        let mut cur = pre.clone();
+        for (k, r) in self.rules.iter().enumerate() {
+            let x = r.eval(&cur, &pre, &g);
+            if x.is_finite() {
+                cur[k] = x.round();
+            }
+        }
+        cur.iter().map(|&x| x as i64).collect()
+    }
+
+    /// At an event: evaluate the modes again until they settle. Returns whether one changed.
+    pub fn update_modes(&self, u: &[f64], x: &[f64], m: &mut [i64]) -> Result<bool, String> {
+        let mut changed = false;
+        for _ in 0..=4 * self.rules.len() + 2 {
+            let v = self.values(u, x, m);
+            let next = self.next_modes(&v, m);
+            if next == m {
+                return Ok(changed);
+            }
+            m.copy_from_slice(&next);
+            changed = true;
+        }
+        Err(format!("the modes of the network of {} do not settle at an event ({})", self.members.join(", "), self.mode_names.iter().zip(m.iter()).map(|(n, v)| format!("{n} = {v}")).collect::<Vec<_>>().join(", ")))
+    }
+
+    /// The crossing functions at inputs `u`, states `x` and modes `m`.
+    pub fn crossings(&self, u: &[f64], x: &[f64], m: &[i64]) -> Vec<f64> {
+        if self.cross.is_empty() {
+            return Vec::new();
+        }
+        let v = self.values(u, x, m);
+        STACK.with(|st| {
+            let st = &mut *st.borrow_mut();
+            self.cross.iter().map(|t| t.eval(&v, st)).collect()
+        })
+    }
+
+    /// All values of the network at inputs `u`, states `x` and modes `m`.
+    fn values(&self, u: &[f64], x: &[f64], m: &[i64]) -> Vec<f64> {
         let mut v = self.guess.lock().map(|g| g.clone()).unwrap_or_else(|_| vec![0.0; self.n_slots]);
         v[..self.n_in].copy_from_slice(&u[..self.n_in]);
         v[self.n_in..self.n_in + x.len()].copy_from_slice(x);
+        self.put_modes(&mut v, m);
         let newton = Self::run(&self.steps, &mut v);
         if newton && v.iter().all(|x| x.is_finite()) {
             if let Ok(mut g) = self.guess.lock() {
@@ -185,8 +340,18 @@ impl Network {
         newton
     }
 
+    /// The outputs in the start modes.
     pub fn outputs(&self, u: &[f64], x: &[f64], y: &mut [f64]) {
-        let v = self.values(u, x);
+        self.outputs_at(u, x, &self.m0, y)
+    }
+
+    /// The state derivatives in the start modes.
+    pub fn derivatives(&self, u: &[f64], x: &[f64], dx: &mut [f64]) {
+        self.derivatives_at(u, x, &self.m0, dx)
+    }
+
+    pub fn outputs_at(&self, u: &[f64], x: &[f64], m: &[i64], y: &mut [f64]) {
+        let v = self.values(u, x, m);
         STACK.with(|st| {
             let st = &mut *st.borrow_mut();
             for (k, t) in self.outputs.iter().enumerate() {
@@ -195,8 +360,8 @@ impl Network {
         });
     }
 
-    pub fn derivatives(&self, u: &[f64], x: &[f64], dx: &mut [f64]) {
-        let v = self.values(u, x);
+    pub fn derivatives_at(&self, u: &[f64], x: &[f64], m: &[i64], dx: &mut [f64]) {
+        let v = self.values(u, x, m);
         for (k, s) in self.der_slots.iter().enumerate() {
             dx[k] = v[*s];
         }
@@ -236,20 +401,16 @@ fn lu_solve(n: usize, m: &mut [f64], r: &mut [f64]) -> bool {
 
 /// Whether `e` names something `pred` accepts.
 fn uses_any(e: &Ex, pred: &dyn Fn(&str) -> bool) -> bool {
-    match e {
-        Ex::Num(_) => false,
-        Ex::Name(n) => pred(n),
-        Ex::Neg(a) => uses_any(a, pred),
-        Ex::Bin(_, a, b) => uses_any(a, pred) || uses_any(b, pred),
-        Ex::Call(_, args) => args.iter().any(|a| uses_any(a, pred)),
-    }
+    e.uses(pred)
 }
 
 /// A number from an expression of the parameters (defaults and start values).
 fn number(e: &Ex, env: &dyn Fn(&str) -> Option<f64>) -> Result<f64, String> {
     Ok(match e {
         Ex::Num(x) => *x,
+        Ex::Bool(b) => *b as u8 as f64,
         Ex::Name(n) => env(n).ok_or_else(|| format!("`{n}` is not a parameter"))?,
+        Ex::If(..) | Ex::Rel(..) | Ex::And(..) | Ex::Or(..) | Ex::Not(_) => return Err(format!("`{e}`: conditions are not used for parameters")),
         Ex::Neg(a) => -number(a, env)?,
         Ex::Bin(op, a, b) => {
             let (a, b) = (number(a, env)?, number(b, env)?);
@@ -283,7 +444,17 @@ enum Kind {
     Param,
     /// A derivative of a variable: the variable and the order (1 or more).
     Der(usize, u32),
+    /// A mode: a value held between events.
+    Mode(usize),
     Other,
+}
+
+/// A mode: a `Boolean` or `Integer` variable, or the condition of an if-expression.
+struct ModeVar {
+    name: String,
+    start: f64,
+    /// The component (its id) and the expression that gives the mode.
+    rule: Option<(String, Ex)>,
 }
 
 struct Var {
@@ -323,12 +494,17 @@ struct Names {
     var_index: HashMap<String, usize>,
     inputs: HashMap<String, usize>,
     params: HashMap<String, f64>,
+    modes: RefCell<Vec<ModeVar>>,
+    mode_index: RefCell<HashMap<String, usize>>,
 }
 
 impl Names {
     fn kind(&self, s: &str) -> Kind {
         if let Some(&k) = self.var_index.get(s) {
             return Kind::Var(k);
+        }
+        if let Some(&k) = self.mode_index.borrow().get(s) {
+            return Kind::Mode(k);
         }
         if let Some(&k) = self.inputs.get(s) {
             return Kind::Input(k);
@@ -356,7 +532,8 @@ impl Names {
             match self.kind(&name) {
                 Kind::Var(_) => terms.push(Expr::mul(vec![diff(e, &s), Expr::sym(&der_name(&name))])),
                 Kind::Der(v, k) => terms.push(Expr::mul(vec![diff(e, &s), Expr::sym(&dname(&self.vars[v].name, k + 1))])),
-                Kind::Param => {}
+                // modes are constant between events
+                Kind::Param | Kind::Mode(_) => {}
                 Kind::Input(_) => return Err(format!("the derivative of the input `{name}` would be needed (for example a capacitor directly across a driven voltage source): put a resistor in between or drive a state of the network")),
                 Kind::Other => return Err(format!("`{name}` is unknown")),
             }
@@ -409,6 +586,15 @@ fn to_expr(e: &Ex, id: &str, comp: &Component, names: &Names) -> Result<Expr, St
                 _ => Expr::pow(a, b),
             }
         }
+        Ex::If(c, a, b) => {
+            let m = condition(c, id, comp, names)?;
+            let (a, b) = (go(a)?, go(b)?);
+            Expr::add(vec![Expr::mul(vec![m.clone(), a]), Expr::mul(vec![Expr::add(vec![Expr::int(1), m.neg()]), b])])
+        }
+        Ex::Rel(..) | Ex::And(..) | Ex::Or(..) | Ex::Not(_) | Ex::Bool(_) => {
+            return Err(format!("`{e}` is a condition: use it in `if … then … else …`, or give it to a Boolean variable"));
+        }
+        Ex::Call(f, _) if f == "pre" => return Err("`pre(…)` belongs in the equation of a Boolean or Integer variable".into()),
         Ex::Call(f, args) => {
             let [a] = args.as_slice() else {
                 return Err(format!("`{f}` takes one argument"));
@@ -431,6 +617,74 @@ fn to_expr(e: &Ex, id: &str, comp: &Component, names: &Names) -> Result<Expr, St
                 "abs" => Expr::fun(Func::Abs, a),
                 "sign" => Expr::fun(Func::Sign, a),
                 _ => return Err(format!("there is no function `{f}`")),
+            }
+        }
+    })
+}
+
+/// The mode for the condition of an if-expression: a Boolean variable, a constant, or a new
+/// mode with the condition as its rule (the same condition of a component shares one).
+fn condition(c: &Ex, id: &str, comp: &Component, names: &Names) -> Result<Expr, String> {
+    match c {
+        Ex::Bool(b) => return Ok(Expr::int(*b as i128)),
+        Ex::Name(n) if comp.vars.iter().any(|v| v.name == *n && v.discrete) => return Ok(Expr::sym(&format!("{id}.{n}"))),
+        Ex::Name(n) if comp.knows(n) => return Err(format!("`{n}` is a real variable or a parameter, not a condition: compare it (`{n} > 0`)")),
+        _ => {}
+    }
+    let text = c.to_string();
+    let mut modes = names.modes.borrow_mut();
+    if let Some(m) = modes.iter().find(|m| matches!(&m.rule, Some((i, e)) if i == id && e.to_string() == text)) {
+        return Ok(Expr::sym(&m.name));
+    }
+    let k = modes.iter().filter(|m| m.name.starts_with(&format!("{id}.$c"))).count();
+    let name = format!("{id}.$c{k}");
+    names.mode_index.borrow_mut().insert(name.clone(), modes.len());
+    modes.push(ModeVar { name: name.clone(), start: 0.0, rule: Some((id.to_string(), c.clone())) });
+    Ok(Expr::sym(&name))
+}
+
+/// Compile the rule of a mode. Relations of real values become crossing functions (`a - b`,
+/// through `real`, which gives them in the network's names and slots).
+fn rule(e: &Ex, id: &str, comp: &Component, names: &Names, real: &mut dyn FnMut(&Ex, &Ex) -> Result<usize, String>) -> Result<Dx, String> {
+    let discrete = |n: &str| comp.vars.iter().any(|v| v.name == n && v.discrete) || comp.params.iter().any(|p| p.name == n);
+    let mode = |n: &str| names.mode_index.borrow().get(&format!("{id}.{n}")).copied();
+    let go = |x: &Ex, real: &mut dyn FnMut(&Ex, &Ex) -> Result<usize, String>| rule(x, id, comp, names, real);
+    let bx = Box::new;
+    Ok(match e {
+        Ex::Num(x) => Dx::Num(*x),
+        Ex::Bool(b) => Dx::Num(*b as u8 as f64),
+        Ex::Name(n) => match mode(n) {
+            Some(k) => Dx::Mode(k),
+            None => match names.params.get(&format!("{id}.{n}")) {
+                Some(&x) => Dx::Num(x),
+                None if comp.knows(n) => return Err(format!("`{n}` is a real variable: compare it (`{n} > 0`) to make a condition")),
+                None => return Err(format!("`{n}` is not declared")),
+            },
+        },
+        Ex::Call(f, args) if f == "pre" => match args.as_slice() {
+            [Ex::Name(n)] => Dx::Pre(mode(n).ok_or_else(|| format!("`pre({n})`: {n} is not a Boolean or Integer variable"))?),
+            _ => return Err("`pre` takes the name of a Boolean or Integer variable".into()),
+        },
+        Ex::Call(f, _) => return Err(format!("`{f}(…)` of discrete values is not supported")),
+        Ex::Neg(a) => Dx::Neg(bx(go(a, real)?)),
+        Ex::Bin(op, a, b) => Dx::Bin(*op, bx(go(a, real)?), bx(go(b, real)?)),
+        Ex::If(c, a, b) => Dx::If(bx(go(c, real)?), bx(go(a, real)?), bx(go(b, real)?)),
+        Ex::And(a, b) => Dx::And(bx(go(a, real)?), bx(go(b, real)?)),
+        Ex::Or(a, b) => Dx::Or(bx(go(a, real)?), bx(go(b, real)?)),
+        Ex::Not(a) => Dx::Not(bx(go(a, real)?)),
+        Ex::Rel(op, a, b) => {
+            let is_real = |x: &Ex| x.uses(&|n| !discrete(n)) || x.uses(&|n| n == "time");
+            if !is_real(a) && !is_real(b) {
+                Dx::Rel(op, bx(go(a, real)?), bx(go(b, real)?))
+            } else {
+                if *op == "==" || *op == "<>" {
+                    return Err(format!("`{e}`: real values are compared with <, <=, > or >=, not with {op}"));
+                }
+                let conditional = |x: &Ex| matches!(x, Ex::If(..) | Ex::Rel(..) | Ex::And(..) | Ex::Or(..) | Ex::Not(_)) || x.to_string().contains("if ");
+                if conditional(a) || conditional(b) {
+                    return Err(format!("`{e}`: the sides of a comparison of real values cannot hold conditions"));
+                }
+                Dx::Cross(op, real(a, b)?)
             }
         }
     })
@@ -463,7 +717,7 @@ impl Sets {
 /// Compile the network of `insts` joined by `links` (`["R1.p", "C1.n"]`).
 pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> Result<Network, String> {
     let members: Vec<String> = insts.iter().map(|i| i.id.to_string()).collect();
-    let mut names = Names { vars: vec![], var_index: HashMap::new(), inputs: HashMap::new(), params: HashMap::new() };
+    let mut names = Names { vars: vec![], var_index: HashMap::new(), inputs: HashMap::new(), params: HashMap::new(), modes: RefCell::new(vec![]), mode_index: RefCell::new(HashMap::new()) };
     let mut outputs_named = Vec::new();
 
     // parameters, variables, inputs and outputs
@@ -502,6 +756,11 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
                 outputs_named.push(name.clone());
             }
             let start = v.start.as_ref().map(|s| number(s, &|n| local.get(n).copied())).transpose().map_err(|e| format!("{id}: the start value of `{}`: {e}", v.name))?;
+            if v.discrete {
+                names.mode_index.borrow_mut().insert(name.clone(), names.modes.borrow().len());
+                names.modes.borrow_mut().push(ModeVar { name, start: start.unwrap_or(0.0), rule: None });
+                continue;
+            }
             names.var_index.insert(name.clone(), names.vars.len());
             let user_start = v.start.as_ref().is_some_and(|s| uses_any(s, &|n| inst.params.contains_key(n)));
             names.vars.push(Var { name, explicit_start: start.is_some(), start, fixed: v.fixed, user_start, own: true, potential_pin: false });
@@ -520,6 +779,17 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
     let mut initial: Vec<Equation> = Vec::new();
     for inst in insts {
         for eq in &inst.comp.equations {
+            if let Ex::Name(n) = &eq.lhs {
+                if inst.comp.vars.iter().any(|v| v.name == *n && v.discrete) {
+                    let k = names.mode_index.borrow()[&format!("{}.{n}", inst.id)];
+                    let m = &mut names.modes.borrow_mut()[k];
+                    if m.rule.is_some() {
+                        return Err(format!("{} ({}, line {}): `{n}` is given by two equations", inst.id, inst.comp.name, eq.line));
+                    }
+                    m.rule = Some((inst.id.to_string(), eq.rhs.clone()));
+                    continue;
+                }
+            }
             let r = residual(&eq.lhs, &eq.rhs, inst.id, inst.comp, &names).map_err(|e| format!("{} ({}, line {}): {e}", inst.id, inst.comp.name, eq.line))?;
             eqs.push(Equation { r, origin: format!("{} ({}): {} = {}", inst.id, inst.comp.name, eq.lhs, eq.rhs) });
         }
@@ -527,6 +797,16 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
             let r = residual(&eq.lhs, &eq.rhs, inst.id, inst.comp, &names).map_err(|e| format!("{} ({}, line {}): {e}", inst.id, inst.comp.name, eq.line))?;
             initial.push(Equation { r, origin: format!("{} ({}), initial equation: {} = {}", inst.id, inst.comp.name, eq.lhs, eq.rhs) });
         }
+    }
+
+    if let Some(m) = names.modes.borrow().iter().find(|m| m.rule.is_none()) {
+        return Err(format!("{}: the Boolean or Integer variable needs an equation (`{} = …;`)", m.name, m.name.rsplit('.').next().unwrap_or_default()));
+    }
+    // the rules' mistakes first (they are compiled for real once the slots are known)
+    let rule_list: Vec<(String, String, Ex)> = names.modes.borrow().iter().filter_map(|m| m.rule.clone().map(|(id, e)| (m.name.clone(), id, e))).collect();
+    for (name, id, e) in &rule_list {
+        let inst = insts.iter().find(|i| i.id == id).expect("a member");
+        rule(e, id, inst.comp, &names, &mut |_, _| Ok(0)).map_err(|m| format!("{id} ({}): the condition `{e}` of {name}: {m}", inst.comp.name))?;
     }
 
     // connections
@@ -665,6 +945,7 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
         match names.kind(s) {
             Kind::Var(v) => names.vars[v].start.unwrap_or(0.0),
             Kind::Param => names.params[s],
+            Kind::Mode(k) => names.modes.borrow()[k].start,
             _ => 0.0,
         }
     };
@@ -720,7 +1001,13 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
     for (k, s) in unknowns.iter().enumerate() {
         slot.insert(sym(s), base + k);
     }
-    let n_slots = base + unknowns.len();
+    let mode_base = base + unknowns.len();
+    let n_modes = names.modes.borrow().len();
+    for (k, m) in names.modes.borrow().iter().enumerate() {
+        slot.insert(m.name.clone(), mode_base + k);
+    }
+    let n_slots = mode_base + n_modes;
+    let is_mode = |s: &str| matches!(names.kind(s), Kind::Mode(_));
     let leaf = |s: &str| -> Result<Leaf, String> {
         if let Some(&k) = slot.get(s) {
             return Ok(Leaf::Slot(k));
@@ -729,7 +1016,7 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
     };
     let unknown_slots: Vec<(String, usize)> = unknowns.iter().map(|u| (sym(u), slot[&sym(u)])).collect();
     let all: Vec<&Equation> = eqs.iter().collect();
-    let steps = match plan(&all, &unknown_slots, &leaf)? {
+    let steps = match plan(&all, &unknown_slots, &leaf, &is_mode)? {
         Ok(s) => s,
         Err(_) => return Err(diagnose(&eqs[..pant.n_orig], &names, &live, &members, true)),
     };
@@ -743,6 +1030,26 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
             None => Expr::sym(name),
         };
         outputs.push(Tape::new(&e, &leaf).map_err(|m| format!("the output {name}: {m}"))?);
+    }
+
+    // the modes' rules and their crossing functions
+    let mut cross: Vec<Tape> = Vec::new();
+    let mut rules = Vec::new();
+    let mode_list: Vec<(String, Option<(String, Ex)>)> = names.modes.borrow().iter().map(|m| (m.name.clone(), m.rule.clone())).collect();
+    for (name, r) in &mode_list {
+        let (id, e) = r.as_ref().expect("checked above");
+        let inst = insts.iter().find(|i| i.id == id).expect("a member");
+        let mut real = |a: &Ex, b: &Ex| -> Result<usize, String> {
+            let mut g = residual(a, b, id, inst.comp, &names)?;
+            substitute(&mut g, &alias, &alias_of, &names)?;
+            cross.push(Tape::new(&g, &leaf)?);
+            Ok(cross.len() - 1)
+        };
+        let d = rule(e, id, inst.comp, &names, &mut real).map_err(|m| format!("{id} ({}): the condition `{e}` of {name}: {m}", inst.comp.name))?;
+        rules.push(d);
+    }
+    if names.modes.borrow().len() != n_modes {
+        return Err("a condition inside the condition of a Boolean variable is not supported".into());
     }
 
     // which outputs an input reaches without passing a state
@@ -851,7 +1158,7 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
         return Err(format!("the network of {} has no initial value for {}: give it a start value", members.join(", "), init_unknowns[u].0));
     }
     let init_refs: Vec<&Equation> = init_eqs.iter().collect();
-    let init_steps = match plan(&init_refs, &init_unknowns, &leaf)? {
+    let init_steps = match plan(&init_refs, &init_unknowns, &leaf, &is_mode)? {
         Ok(s) => s,
         Err(_) => return Err(format!("the initial conditions of the network of {} are singular", members.join(", "))),
     };
@@ -865,7 +1172,13 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
             }
         }
     }
+    let m_start: Vec<i64> = names.modes.borrow().iter().map(|m| m.start.round() as i64).collect();
     let mut net = Network {
+        mode_base,
+        mode_names: mode_list.iter().map(|m| m.0.clone()).collect(),
+        m0: m_start.clone(),
+        rules,
+        cross,
         members,
         state_names: states.iter().map(sym).collect(),
         x0: vec![0.0; states.len()],
@@ -878,8 +1191,12 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
         feedthrough,
         guess: Mutex::new(guess),
     };
-    match net.initial(&vec![0.0; n_in]) {
-        Some(x0) => net.x0 = x0,
+    let mut m = m_start;
+    match net.initial(&vec![0.0; n_in], &mut m) {
+        Some(x0) => {
+            net.x0 = x0;
+            net.m0 = m;
+        }
         None if n_in > 0 => net.x0 = states.iter().map(|&(v, k)| if k == 0 { names.vars[v].start.unwrap_or(0.0) } else { 0.0 }).collect(),
         None => return Err(format!("no consistent initial values found for the network of {}: check the start values", net.members.join(", "))),
     }
@@ -1087,7 +1404,7 @@ fn select_columns(g: &[usize], cols: &[(usize, u32)], eqs: &[Equation], names: &
 /// Match equations to unknowns, sort them into blocks and solve each block (see the module
 /// docs). The inner error lists the unmatched equations and unknowns.
 #[allow(clippy::type_complexity)]
-fn plan(eqs: &[&Equation], unknowns: &[(String, usize)], leaf: &dyn Fn(&str) -> Result<Leaf, String>) -> Result<Result<Vec<Step>, (Vec<usize>, Vec<usize>)>, String> {
+fn plan(eqs: &[&Equation], unknowns: &[(String, usize)], leaf: &dyn Fn(&str) -> Result<Leaf, String>, is_mode: &dyn Fn(&str) -> bool) -> Result<Result<Vec<Step>, (Vec<usize>, Vec<usize>)>, String> {
     let index: HashMap<&str, usize> = unknowns.iter().enumerate().map(|(k, (s, _))| (s.as_str(), k)).collect();
     let incidence: Vec<Vec<usize>> = eqs
         .iter()
@@ -1114,7 +1431,13 @@ fn plan(eqs: &[&Equation], unknowns: &[(String, usize)], leaf: &dyn Fn(&str) -> 
             let (e, x) = (blk[0], &syms[0]);
             let r = &eqs[e].r;
             let d = diff(r, x);
-            if d.free_of(x) {
+            let moded = d.symbols().iter().any(|s| is_mode(s.as_sym().unwrap_or_default()));
+            if d.free_of(x) && moded {
+                // the coefficient changes with the modes: solved as it is evaluated (an error,
+                // not a division by zero, if it vanishes in some mode)
+                let rest = subs_many(r, &[(x.clone(), Expr::zero())]);
+                steps.push(Step::Linear { slots, a: vec![tape(&d, e)?], b: vec![tape(&rest.neg(), e)?] });
+            } else if d.free_of(x) {
                 let rest = subs_many(r, &[(x.clone(), Expr::zero())]);
                 let sol = Expr::mul(vec![Expr::int(-1), rest, d.recip()]);
                 steps.push(Step::Assign(slots[0], tape(&sol, e)?));

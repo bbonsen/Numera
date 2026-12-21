@@ -50,6 +50,8 @@ pub struct Var {
     pub start: Option<Ex>,
     /// `fixed = true`: the start value must hold at the initial time.
     pub fixed: bool,
+    /// A `Boolean` or `Integer`: it changes only at events.
+    pub discrete: bool,
 }
 
 /// A component class ready to instantiate.
@@ -165,9 +167,25 @@ pub fn resolve(c: &Class, lib: &HashMap<String, Class>) -> Result<Component, Str
                         return Err(at(&format!("`{}` has a value in its declaration: write it as an equation", e.name)));
                     }
                     let fixed = matches!(e.modifier("fixed"), Some(ModVal::Bool(true)));
-                    comp.vars.push(Var { name: e.name.clone(), prefix: p, unit: e.unit().map(str::to_string), start, fixed })
+                    comp.vars.push(Var { name: e.name.clone(), prefix: p, unit: e.unit().map(str::to_string), start, fixed, discrete: false })
                 }
             }
+            continue;
+        }
+        if e.ty == "Boolean" || e.ty == "Integer" {
+            if e.prefix != Prefix::None {
+                return Err(at(&format!("a {} variable cannot be a parameter, flow, input or output yet", e.ty)));
+            }
+            if e.value.is_some() {
+                return Err(at(&format!("`{}` has a value in its declaration: write it as an equation", e.name)));
+            }
+            let start = match e.modifier("start") {
+                Some(ModVal::Bool(b)) => Some(Ex::Num(*b as u8 as f64)),
+                Some(ModVal::Expr(x)) => Some(x.clone()),
+                Some(_) => return Err(at(&format!("the start value of `{}` must be a number, true or false", e.name))),
+                None => None,
+            };
+            comp.vars.push(Var { name: e.name.clone(), prefix: Prefix::None, unit: None, start, fixed: false, discrete: true });
             continue;
         }
         let conn = lib.get(&e.ty).ok_or_else(|| at(&format!("there is no type `{}`", e.ty)))?;
@@ -215,6 +233,19 @@ fn check_units(c: &Component) -> Result<(), String> {
     let dim = |n: &str| c.dim(n);
     for eq in c.equations.iter().chain(&c.initial_equations) {
         let at = |m: String| format!("{}, line {}: {m}", c.name, eq.line);
+        // an if-equation (`if c then a1 - b1 else a2 - b2 = 0`): each branch on its own
+        if let (Ex::If(..), Ex::Num(z)) = (&eq.lhs, &eq.rhs) {
+            if *z == 0.0 {
+                let mut e = &eq.lhs;
+                while let Ex::If(cond, a, b) = e {
+                    units::infer(cond, &dim).map_err(at)?;
+                    units::infer(a, &dim).map_err(at)?;
+                    e = b;
+                }
+                units::infer(e, &dim).map_err(at)?;
+                continue;
+            }
+        }
         let l = units::infer(&eq.lhs, &dim).map_err(at)?;
         let r = units::infer(&eq.rhs, &dim).map_err(at)?;
         if let (Some(l), Some(r)) = (l, r) {

@@ -1,0 +1,46 @@
+{
+  "name": "buck_converter",
+  "dt": 1e-5,
+  "t_end": 0.03,
+  "solver": "rodas4",
+  "notes": [
+    { "text": "Buck converter: a 10 kHz PWM opens and closes the switch; the diode carries the inductor current while it is open. Output ≈ duty × 12 V", "pos": [20, 0], "size": "large" }
+  ],
+  "blocks": [
+    { "id": "pwm", "type": "pulse", "amplitude": 1, "period": 1e-4, "duty": 0.5, "delay": 0, "pos": [150, 40] },
+    { "id": "V1", "type": "ConstantVoltage", "V": 12, "pos": [100, 140] },
+    { "id": "GND1", "type": "Ground", "pos": [102, 250] },
+    { "id": "S1", "type": "IdealSwitch", "pos": [200, 110] },
+    { "id": "D1", "type": "Diode", "rotation": 270, "pos": [300, 170] },
+    { "id": "GND2", "type": "Ground", "pos": [297, 260] },
+    { "id": "Am1", "type": "CurrentSensor", "pos": [340, 118] },
+    { "id": "i_L", "type": "scope", "pos": [420, 205] },
+    { "id": "L1", "type": "Inductor", "L": 0.001, "pos": [440, 125] },
+    { "id": "C1", "type": "Capacitor", "C": 0.0001, "rotation": 90, "pos": [553, 170] },
+    { "id": "GND3", "type": "Ground", "pos": [552, 260] },
+    { "id": "R1", "type": "Resistor", "R": 10, "rotation": 90, "pos": [665, 160] },
+    { "id": "GND4", "type": "Ground", "pos": [662, 260] },
+    { "id": "Vm1", "type": "VoltageSensor", "pos": [780, 160] },
+    { "id": "GND5", "type": "Ground", "pos": [782, 260] },
+    { "id": "v_out", "type": "scope", "pos": [880, 172] }
+  ],
+  "connections": [
+    ["pwm", "S1"],
+    ["Am1", "i_L"],
+    ["Vm1", "v_out"]
+  ],
+  "links": [
+    ["V1.n", "GND1.p"],
+    ["V1.p", "S1.p"],
+    ["S1.n", "D1.n"],
+    ["D1.p", "GND2.p"],
+    ["S1.n", "Am1.p"],
+    ["Am1.n", "L1.p"],
+    ["L1.n", "C1.p"],
+    ["C1.n", "GND3.p"],
+    ["R1.p", "C1.p"],
+    ["R1.n", "GND4.p"],
+    ["Vm1.p", "R1.p"],
+    ["Vm1.n", "GND5.p"]
+  ]
+}

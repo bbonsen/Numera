@@ -1,0 +1,30 @@
+{
+  "name": "stick_slip",
+  "dt": 0.001,
+  "t_end": 6,
+  "solver": "dopri45",
+  "notes": [
+    { "text": "Stick–slip: a spring pulls a mass at 0.1 m/s; dry friction holds it until the spring force reaches 10 N, then it slides against 6 N and sticks again", "pos": [20, 0], "size": "large" }
+  ],
+  "blocks": [
+    { "id": "fixed1", "type": "Fixed", "pos": [20, 80] },
+    { "id": "friction1", "type": "Friction", "F_s": 10, "F_c": 6, "pos": [80, 85] },
+    { "id": "mass1", "type": "Mass", "m": 1, "pos": [190, 85] },
+    { "id": "spring1", "type": "Spring", "c": 100, "pos": [300, 88] },
+    { "id": "shaker1", "type": "Position", "rotation": 180, "pos": [410, 90] },
+    { "id": "pull", "type": "ramp", "slope": 0.1, "pos": [510, 85] },
+    { "id": "speed1", "type": "SpeedSensor", "pos": [300, 170] },
+    { "id": "speed", "type": "scope", "pos": [400, 165] }
+  ],
+  "connections": [
+    ["pull", "shaker1"],
+    ["speed1", "speed"]
+  ],
+  "links": [
+    ["fixed1.flange", "friction1.flange_a"],
+    ["friction1.flange_b", "mass1.flange_a"],
+    ["mass1.flange_b", "spring1.flange_a"],
+    ["spring1.flange_b", "shaker1.flange"],
+    ["speed1.flange", "mass1.flange_b"]
+  ]
+}

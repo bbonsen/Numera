@@ -94,6 +94,34 @@ fn pulse_edges_are_located_exactly() {
     }
 }
 
+/// At (and just after) the time of an edge, the pulse has passed that edge, also where
+/// `t / period` rounds into the previous period.
+#[test]
+fn pulse_edges_agree_with_their_times() {
+    use numera_sim::engine::{pulse_edge_time, pulse_edges};
+    for (period, duty, delay) in [(1e-4, 0.5, 0.0), (0.1, 0.3, 0.05), (3e-3, 0.25, 1e-3)] {
+        for m in 0..2000 {
+            let t = pulse_edge_time(m, period, duty, delay);
+            assert!(pulse_edges(t, period, duty, delay) > m, "edge {m} at {t}");
+            assert!(pulse_edges(t.next_up(), period, duty, delay) > m, "edge {m} just after {t}");
+            assert!(pulse_edges(t.next_down(), period, duty, delay) <= m, "edge {m} just before {t}");
+        }
+    }
+}
+
+/// A 10 kHz PWM integrated over 30 ms: no edge may be skipped (they used to be at times
+/// where `t / period` rounds down).
+#[test]
+fn fast_pulses_keep_every_edge() {
+    let r = sim(r#"{"name":"p","dt":1e-5,"t_end":0.03,"solver":"dopri45",
+      "blocks":[{"id":"p","type":"pulse","period":1e-4,"duty":0.5},{"id":"i","type":"integrator"},{"id":"y","type":"scope"}],
+      "connections":[["p","i"],["i","y"]]}"#);
+    let end = *r.signals["y"].last().unwrap();
+    assert!((end - 0.015).abs() < 1e-9, "{end}");
+    // the edges in (0, t_end): the one at t_end ends the run
+    assert_eq!(r.events.len(), 599, "events");
+}
+
 #[test]
 fn rate_limiter_and_backlash() {
     for solver in SOLVERS {

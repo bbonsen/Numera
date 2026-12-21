@@ -20,6 +20,13 @@
 //! and `extends`. Modifiers give `unit`, `start` and `fixed`. Equations are `expr = expr;`
 //! with `+ - * / ^`, `der(x)`, `time` and the elementary functions. `annotation(...)` items
 //! are kept for the editor.
+//!
+//! Events (M4): `Boolean` and `Integer` variables hold their value between events and are
+//! given by one equation each (`off = s < 0;`), which may use relations (`< <= > >= == <>`),
+//! `and`, `or`, `not`, `if … then … elseif … else …` and `pre(x)` (the value before the
+//! event). Equations use if-expressions (`v = s * (if off then 1 else Ron)`) and
+//! if-equations (`if c then a = b; else c = d; end if;`, the same number of equations in
+//! each branch).
 
 use std::fmt;
 
@@ -32,6 +39,14 @@ pub enum Ex {
     Neg(Box<Ex>),
     Bin(char, Box<Ex>, Box<Ex>),
     Call(String, Vec<Ex>),
+    /// `if c then a else b` (`elseif` nests in the else branch).
+    If(Box<Ex>, Box<Ex>, Box<Ex>),
+    /// A relation: `<`, `<=`, `>`, `>=`, `==` or `<>`.
+    Rel(&'static str, Box<Ex>, Box<Ex>),
+    And(Box<Ex>, Box<Ex>),
+    Or(Box<Ex>, Box<Ex>),
+    Not(Box<Ex>),
+    Bool(bool),
 }
 
 impl fmt::Display for Ex {
@@ -51,6 +66,26 @@ impl fmt::Display for Ex {
                 }
                 f.write_str(")")
             }
+            Ex::If(c, a, b) => write!(f, "(if {c} then {a} else {b})"),
+            Ex::Rel(op, a, b) => write!(f, "({a} {op} {b})"),
+            Ex::And(a, b) => write!(f, "({a} and {b})"),
+            Ex::Or(a, b) => write!(f, "({a} or {b})"),
+            Ex::Not(a) => write!(f, "(not {a})"),
+            Ex::Bool(b) => write!(f, "{b}"),
+        }
+    }
+}
+
+impl Ex {
+    /// Whether any name in it satisfies `pred`.
+    pub fn uses(&self, pred: &dyn Fn(&str) -> bool) -> bool {
+        match self {
+            Ex::Num(_) | Ex::Bool(_) => false,
+            Ex::Name(n) => pred(n),
+            Ex::Neg(a) | Ex::Not(a) => a.uses(pred),
+            Ex::Bin(_, a, b) | Ex::Rel(_, a, b) | Ex::And(a, b) | Ex::Or(a, b) => a.uses(pred) || b.uses(pred),
+            Ex::If(c, a, b) => c.uses(pred) || a.uses(pred) || b.uses(pred),
+            Ex::Call(_, args) => args.iter().any(|a| a.uses(pred)),
         }
     }
 }
@@ -348,15 +383,8 @@ impl Parser {
                     c.annotation = self.annotation()?;
                     continue;
                 }
-                let line = self.line();
-                let lhs = self.expr()?;
-                if !self.eat_sym("=") {
-                    return self.err(format!("expected `=` in the equation{}", self.found()));
-                }
-                let rhs = self.expr()?;
-                self.expect_sym(";")?;
-                let eq = Equation { lhs, rhs, line };
-                if initial { c.initial_equations.push(eq) } else { c.equations.push(eq) }
+                let eqs = self.equation()?;
+                if initial { c.initial_equations.extend(eqs) } else { c.equations.extend(eqs) }
             }
         }
         if !self.eat_word("end") {
@@ -368,6 +396,75 @@ impl Parser {
         }
         self.expect_sym(";")?;
         Ok(c)
+    }
+
+    /// One equation, or the equations of an if-equation as `if c then a1 - b1 else a2 - b2 = 0`.
+    fn equation(&mut self) -> Result<Vec<Equation>, String> {
+        let line = self.line();
+        if self.is_word("when") {
+            return self.err("`when` is not supported yet: use a Boolean variable and an if-expression");
+        }
+        if self.eat_word("if") {
+            let mut branches: Vec<(Option<Ex>, Vec<Equation>)> = Vec::new();
+            let mut cond = Some(self.expr()?);
+            loop {
+                if !self.eat_word("then") && cond.is_some() {
+                    return self.err(format!("expected `then`{}", self.found()));
+                }
+                let mut body = Vec::new();
+                while !(self.is_word("elseif") || self.is_word("else") || self.is_word("end") || self.peek().is_none()) {
+                    body.extend(self.equation()?);
+                }
+                branches.push((cond.take(), body));
+                if self.eat_word("elseif") {
+                    cond = Some(self.expr()?);
+                } else if self.eat_word("else") {
+                    if branches.last().is_some_and(|b| b.0.is_none()) {
+                        return self.err("an if-equation has one `else`");
+                    }
+                    cond = None;
+                    let mut body = Vec::new();
+                    while !(self.is_word("end") || self.peek().is_none()) {
+                        body.extend(self.equation()?);
+                    }
+                    branches.push((None, body));
+                } else {
+                    break;
+                }
+                if branches.last().is_some_and(|b| b.0.is_none()) {
+                    break;
+                }
+            }
+            if !(self.eat_word("end") && self.eat_word("if")) {
+                return self.err(format!("expected `end if`{}", self.found()));
+            }
+            self.expect_sym(";")?;
+            let Some((None, _)) = branches.last() else {
+                return Err(format!("line {line}: an if-equation needs an `else` branch with the same number of equations"));
+            };
+            let n = branches[0].1.len();
+            if branches.iter().any(|b| b.1.len() != n) {
+                return Err(format!("line {line}: every branch of an if-equation needs the same number of equations"));
+            }
+            let res = |e: &Equation| Ex::Bin('-', Box::new(e.lhs.clone()), Box::new(e.rhs.clone()));
+            let mut out = Vec::new();
+            for k in 0..n {
+                let (_, last) = branches.last().unwrap();
+                let mut acc = res(&last[k]);
+                for (c, body) in branches.iter().rev().skip(1) {
+                    acc = Ex::If(Box::new(c.clone().unwrap()), Box::new(res(&body[k])), Box::new(acc));
+                }
+                out.push(Equation { lhs: acc, rhs: Ex::Num(0.0), line });
+            }
+            return Ok(out);
+        }
+        let lhs = self.expr()?;
+        if !self.eat_sym("=") {
+            return self.err(format!("expected `=` in the equation{}", self.found()));
+        }
+        let rhs = self.expr()?;
+        self.expect_sym(";")?;
+        Ok(vec![Equation { lhs, rhs, line }])
     }
 
     /// `annotation(name = value, ...)`; nested parentheses are kept in the value's text.
@@ -480,7 +577,52 @@ impl Parser {
         Ok(out)
     }
 
+    /// An expression: an if-expression or a logical expression.
     fn expr(&mut self) -> Result<Ex, String> {
+        if self.eat_word("if") {
+            let c = self.expr()?;
+            if !self.eat_word("then") {
+                return self.err(format!("expected `then`{}", self.found()));
+            }
+            let a = self.expr()?;
+            let b = if self.eat_word("elseif") {
+                self.at -= 1;
+                // `elseif` is `else if`
+                self.toks[self.at].0 = Tok::Ident("if".into());
+                self.expr()?
+            } else if self.eat_word("else") {
+                self.expr()?
+            } else {
+                return self.err(format!("an if-expression needs `else`{}", self.found()));
+            };
+            return Ok(Ex::If(Box::new(c), Box::new(a), Box::new(b)));
+        }
+        let mut a = self.and_expr()?;
+        while self.eat_word("or") {
+            a = Ex::Or(Box::new(a), Box::new(self.and_expr()?));
+        }
+        Ok(a)
+    }
+    fn and_expr(&mut self) -> Result<Ex, String> {
+        let mut a = self.not_expr()?;
+        while self.eat_word("and") {
+            a = Ex::And(Box::new(a), Box::new(self.not_expr()?));
+        }
+        Ok(a)
+    }
+    fn not_expr(&mut self) -> Result<Ex, String> {
+        if self.eat_word("not") {
+            return Ok(Ex::Not(Box::new(self.not_expr()?)));
+        }
+        let a = self.arith()?;
+        for op in ["<=", ">=", "<>", "==", "<", ">"] {
+            if self.eat_sym(op) {
+                return Ok(Ex::Rel(op, Box::new(a), Box::new(self.arith()?)));
+            }
+        }
+        Ok(a)
+    }
+    fn arith(&mut self) -> Result<Ex, String> {
         let mut a = self.term()?;
         loop {
             let op = if self.eat_sym("+") {
@@ -538,8 +680,15 @@ impl Parser {
                 Ok(e)
             }
             Some(Tok::Ident(w)) => {
-                if matches!(w.as_str(), "if" | "then" | "else" | "when") {
-                    return self.err(format!("`{w}` is not supported yet: equations with conditions come in a later version"));
+                if w == "if" {
+                    return self.expr();
+                }
+                if w == "true" || w == "false" {
+                    self.at += 1;
+                    return Ok(Ex::Bool(w == "true"));
+                }
+                if matches!(w.as_str(), "then" | "else" | "elseif" | "and" | "or" | "not" | "end" | "when") {
+                    return self.err(format!("expected a value, found `{w}`"));
                 }
                 self.at += 1;
                 if self.eat_sym("(") {
@@ -617,11 +766,30 @@ mod tests {
     }
 
     #[test]
+    fn parses_conditions_and_if_equations() {
+        let c = &parse(
+            "model D Boolean off(start = true); Integer m; equation off = s < 0 and not (x >= 1 or y == 2);
+             m = if pre(m) == 0 then 1 elseif s > 1 then -1 else 0;
+             v = s * (if off then 1 else Ron);
+             if off then i = 0; else v = 0; end if; end D;",
+        )
+        .unwrap()[0];
+        assert_eq!(c.elems[0].ty, "Boolean");
+        assert_eq!(c.equations[0].rhs.to_string(), "((s < 0) and (not ((x >= 1) or (y == 2))))");
+        assert_eq!(c.equations[1].rhs.to_string(), "(if (pre(m) == 0) then 1 else (if (s > 1) then -(1) else 0))");
+        assert_eq!(c.equations[2].rhs.to_string(), "(s * (if off then 1 else Ron))");
+        assert_eq!(c.equations[3].lhs.to_string(), "(if off then (i - 0) else (v - 0))");
+        assert_eq!(c.equations[3].rhs, Ex::Num(0.0));
+    }
+
+    #[test]
     fn reports_errors_with_lines() {
         let e = parse("model A\n Real x;\nequation\n x = ;\nend A;").unwrap_err();
         assert!(e.starts_with("line 4:"), "{e}");
-        let e = parse("model A equation x = if y then 1 else 2; end A;").unwrap_err();
+        let e = parse("model A equation when x > 0 then y = 1; end when; end A;").unwrap_err();
         assert!(e.contains("not supported yet"), "{e}");
+        let e = parse("model A equation if c then x = 1; y = 2; else x = 0; end if; end A;").unwrap_err();
+        assert!(e.contains("same number"), "{e}");
         assert!(parse("model A end B;").unwrap_err().contains("closes"));
     }
 }

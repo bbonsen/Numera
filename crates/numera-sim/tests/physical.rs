@@ -481,3 +481,169 @@ fn catalog_lists_the_components_for_the_editor() {
         assert!(x["icon"].is_string() && x["domain"].is_string(), "{x}");
     }
 }
+
+// ---- M4: events ----
+
+/// The mean and the spread (max - min) of a signal over `[t0, t1]`.
+fn window(r: &SimResult, name: &str, t0: f64, t1: f64) -> (f64, f64) {
+    let v: Vec<f64> = r.t.iter().zip(&r.signals[name]).filter(|(t, _)| **t >= t0 && **t <= t1).map(|(_, y)| *y).collect();
+    let mean = v.iter().sum::<f64>() / v.len() as f64;
+    let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &y| (a.min(y), b.max(y)));
+    (mean, hi - lo)
+}
+
+const BUCK: &str = r#"{"name":"buck","dt":1e-5,"t_end":0.03,"solver":"SOLVER",
+  "blocks":[{"id":"V1","type":"ConstantVoltage","V":12},{"id":"S1","type":"IdealSwitch"},{"id":"D1","type":"Diode"},
+    {"id":"L1","type":"Inductor","L":1e-3},{"id":"C1","type":"Capacitor","C":1e-4},{"id":"R1","type":"Resistor","R":10},
+    {"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},{"id":"AM","type":"CurrentSensor"},
+    {"id":"pwm","type":"pulse","period":1e-4,"duty":DUTY},{"id":"vo","type":"scope"},{"id":"iL","type":"scope"}],
+  "connections":[["pwm","S1"],["VS","vo"],["AM","iL"]],
+  "links":[["V1.p","S1.p"],["S1.n","D1.n"],["D1.p","G.p"],["S1.n","AM.p"],["AM.n","L1.p"],["L1.n","C1.p"],["C1.n","G.p"],
+    ["R1.p","C1.p"],["R1.n","G.p"],["V1.n","G.p"],["VS.p","C1.p"],["VS.n","G.p"]]}"#;
+
+/// A buck converter: an ideal switch driven by a 10 kHz PWM, a freewheeling diode and an LC
+/// filter. In continuous conduction the output is the duty cycle times the input.
+#[test]
+fn buck_converter_steps_the_voltage_down() {
+    for (solver, duty) in [("dopri45", 0.5), ("rodas4", 0.5), ("dopri45", 0.25)] {
+        let r = sim(&BUCK.replace("SOLVER", solver).replace("DUTY", &duty.to_string()));
+        let (v, ripple) = window(&r, "vo", 0.025, 0.03);
+        assert!((v - 12.0 * duty).abs() < 0.05, "{solver} D = {duty}: output {v}");
+        assert!(ripple < 0.05, "{solver} D = {duty}: ripple {ripple}");
+        // the inductor current never goes negative: the diode blocks
+        let (lo, _) = r.signals["iL"].iter().fold((f64::INFINITY, 0.0), |(a, b), &y| (a.min(y), b));
+        assert!(lo > -1e-3, "{solver} D = {duty}: inductor current {lo}");
+        assert!(r.events.len() > 500, "{solver}: only {} events", r.events.len());
+    }
+}
+
+/// A mass dropped from 1 m onto a hard stop at 0 bounces back, a little lower each time.
+#[test]
+fn a_mass_bounces_on_a_hard_stop() {
+    let r = sim(r#"{"name":"bounce","dt":1e-3,"t_end":2,"solver":"dopri45","rtol":1e-8,"atol":1e-10,
+      "blocks":[{"id":"M","type":"Mass","m":1,"s0":1},{"id":"H","type":"HardStop","s_min":0,"s_max":100,"c":1e5,"d":20},
+        {"id":"F","type":"Force"},{"id":"g","type":"constant","value":-9.81},{"id":"PS","type":"PositionSensor"},{"id":"s","type":"scope"}],
+      "connections":[["g","F"],["PS","s"]],
+      "links":[["M.flange_a","H.flange"],["M.flange_b","F.flange"],["PS.flange","M.flange_b"]]}"#);
+    let s = &r.signals["s"];
+    // free fall until the impact at sqrt(2/g)
+    let t_hit = r.t.iter().zip(s).find(|(_, &y)| y < 0.0).map(|(t, _)| *t).unwrap();
+    assert!((t_hit - (2.0 / 9.81_f64).sqrt()).abs() < 2e-3, "impact at {t_hit}");
+    // it goes in about v/ω = 4.43 / 316 m
+    let lowest = s.iter().cloned().fold(f64::INFINITY, f64::min);
+    assert!(lowest < -0.01 && lowest > -0.02, "lowest {lowest}");
+    // rebound: restitution e ≈ exp(-πζ) with ζ = 0.0316, so the next apex is e² ≈ 0.82 m
+    let (_, apex) = r.t.iter().zip(s).filter(|(t, _)| **t > t_hit + 0.05 && **t < t_hit + 1.0).fold((0.0, f64::NEG_INFINITY), |(_, m), (_, &y)| (0.0, m.max(y)));
+    assert!(apex > 0.75 && apex < 0.9, "apex {apex}");
+    // each contact begins and ends with an event
+    assert!(r.events.len() >= 4, "events {:?}", r.events);
+}
+
+/// Stick–slip: a mass with dry friction pulled through a spring by a point moving at constant
+/// speed sticks until the spring force reaches the static friction, slides, and sticks again.
+#[test]
+fn stick_slip_alternates() {
+    let r = sim(r#"{"name":"stickslip","dt":1e-3,"t_end":5,"solver":"dopri45","rtol":1e-8,"atol":1e-10,
+      "blocks":[{"id":"M","type":"Mass","m":1},{"id":"Fr","type":"Friction","F_s":10,"F_c":6},{"id":"Fx","type":"Fixed"},
+        {"id":"K","type":"Spring","c":100},{"id":"P","type":"Position"},{"id":"pull","type":"ramp","slope":0.1},
+        {"id":"SS","type":"SpeedSensor"},{"id":"v","type":"scope"}],
+      "connections":[["pull","P"],["SS","v"]],
+      "links":[["Fx.flange","Fr.flange_a"],["Fr.flange_b","M.flange_a"],["M.flange_b","K.flange_a"],["K.flange_b","P.flange"],["SS.flange","M.flange_b"]]}"#);
+    let v = &r.signals["v"];
+    // stuck until the spring holds 10 N: 0.1 m of stretch at t = 1 s
+    assert!(at(&r, "v", 0.5).abs() < 1e-9 && at(&r, "v", 0.99).abs() < 1e-9, "moved before breaking loose");
+    assert!(at(&r, "v", 1.1) > 0.05, "does not slide at 1.1 s");
+    // never slides backwards
+    let lo = v.iter().cloned().fold(f64::INFINITY, f64::min);
+    assert!(lo > -1e-6, "slides back: {lo}");
+    // slides and sticks again, several times
+    let mut slips = 0;
+    let mut moving = false;
+    for &y in v {
+        if !moving && y > 0.05 {
+            slips += 1;
+            moving = true;
+        } else if moving && y.abs() < 1e-9 {
+            moving = false;
+        }
+    }
+    assert!(slips >= 3, "{slips} slips");
+}
+
+/// A component of the user's with an if-equation: a conductance that rises above 1 V. The
+/// modes settle at the start (event iteration) for each source voltage.
+#[test]
+fn an_if_equation_in_a_component() {
+    let comps = custom(
+        r#"model Knee "Conductance G1 below V1, G2 above"
+             extends OnePort;
+             parameter Real G1(unit = "S") = 1;
+             parameter Real G2(unit = "S") = 2;
+             parameter Real V1(unit = "V") = 1;
+           equation
+             if v > V1 then
+               i = G2 * (v - V1) + G1 * V1;
+             else
+               i = G1 * v;
+             end if;
+           end Knee;"#,
+    );
+    let none = BTreeMap::new();
+    let lib = |n: &str| library::component(n).unwrap();
+    for (vs, want) in [(0.5, 0.5), (2.0, 3.0), (-1.0, -1.0)] {
+        let v = BTreeMap::from([("V".to_string(), vs)]);
+        let insts = [
+            network::Instance { id: "V", comp: lib("ConstantVoltage"), params: &v },
+            network::Instance { id: "K", comp: &comps["Knee"], params: &none },
+            network::Instance { id: "A", comp: lib("CurrentSensor"), params: &none },
+            network::Instance { id: "G", comp: lib("Ground"), params: &none },
+        ];
+        let links: Vec<(String, String)> = [("V.p", "A.p"), ("A.n", "K.p"), ("K.n", "G.p"), ("V.n", "G.p")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let net = network::build(&insts, &links, Default::default()).unwrap();
+        assert_eq!((net.n_modes(), net.n_crossings()), (1, 1));
+        let mut y = [0.0];
+        net.outputs(&[], &[], &mut y);
+        assert!((y[0] - want).abs() < 1e-9, "V = {vs}: i = {}", y[0]);
+    }
+}
+
+#[test]
+fn mistakes_with_conditions_are_explained() {
+    let lib = |n: &str| library::component(n).unwrap();
+    let none = BTreeMap::new();
+    let build = |src: &str| {
+        let comps = custom(src);
+        let c = comps.values().next().unwrap();
+        let insts = [network::Instance { id: "X", comp: c, params: &none }, network::Instance { id: "G", comp: lib("Ground"), params: &none }];
+        network::build(&insts, &[("X.p".into(), "G.p".into()), ("X.n".into(), "G.p".into())], Default::default()).unwrap_err()
+    };
+    let e = build("model A extends OnePort; Boolean on; equation v = 0; end A;");
+    assert!(e.contains("X.on") && e.contains("needs an equation"), "{e}");
+    let e = build("model A extends OnePort; Boolean on; equation on = v == 0; v = if on then 0 else 1; end A;");
+    assert!(e.contains("not with =="), "{e}");
+    let e = build("model A extends OnePort; equation v = (i > 0) * 2; end A;");
+    assert!(e.contains("is a condition"), "{e}");
+    let e = build("model A extends OnePort; equation v = if i then 0 else 1; end A;");
+    assert!(e.contains("not a condition"), "{e}");
+}
+
+#[test]
+fn example_buck_converter_gives_six_volts() {
+    let r = example("buck_converter");
+    let (v, ripple) = window(&r, "v_out", 0.025, 0.03);
+    assert!((v - 6.0).abs() < 0.05 && ripple < 0.05, "{v} ± {ripple}");
+}
+
+#[test]
+fn example_hard_stop_bounces() {
+    let r = example("hard_stop");
+    let lowest = r.signals["height"].iter().cloned().fold(f64::INFINITY, f64::min);
+    assert!(lowest < -0.005 && lowest > -0.02, "lowest {lowest}");
+    assert!(r.events.len() >= 6, "events {:?}", r.events);
+}
+
+#[test]
+fn example_stick_slip_sticks_and_slides() {
+    let r = example("stick_slip");
+    assert!(at(&r, "speed", 0.5).abs() < 1e-9 && at(&r, "speed", 1.1) > 0.05);
+}

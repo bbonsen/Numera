@@ -1,0 +1,26 @@
+{
+  "name": "hard_stop",
+  "dt": 0.001,
+  "t_end": 3,
+  "solver": "dopri45",
+  "notes": [
+    { "text": "A 1 kg mass falls from 1 m onto a hard stop at 0 and bounces: the stop is a stiff spring and damper while the mass is past it", "pos": [20, 0], "size": "large" }
+  ],
+  "blocks": [
+    { "id": "stop1", "type": "HardStop", "s_min": 0, "s_max": 10, "c": 100000, "d": 20, "rotation": 180, "pos": [40, 90] },
+    { "id": "mass1", "type": "Mass", "m": 1, "s0": 1, "pos": [130, 95] },
+    { "id": "force1", "type": "Force", "rotation": 180, "pos": [240, 100] },
+    { "id": "gravity", "type": "constant", "value": -9.81, "pos": [340, 95] },
+    { "id": "pos1", "type": "PositionSensor", "pos": [240, 180] },
+    { "id": "height", "type": "scope", "pos": [340, 175] }
+  ],
+  "connections": [
+    ["gravity", "force1"],
+    ["pos1", "height"]
+  ],
+  "links": [
+    ["stop1.flange", "mass1.flange_a"],
+    ["mass1.flange_b", "force1.flange"],
+    ["pos1.flange", "mass1.flange_b"]
+  ]
+}

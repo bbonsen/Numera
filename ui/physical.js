@@ -75,6 +75,12 @@
     signal_current: { w: 44, h: 70, ports: upright(44, 70), ins: [[0, 35, L]], body: path(`M0,35 H8`) + roundUpright(44, 70) + path(`M22,25 V44 M17,39 L22,45 L27,39`) },
     voltmeter: { w: 44, h: 70, ports: upright(44, 70), outs: [[44, 35, R]], body: roundUpright(44, 70, 13) + path(`M35,35 H44`), texts: [[22, 35, "V"]] },
     ammeter: { w: 70, h: 44, ports: pins(70, 44), outs: [[35, 44, B]], body: roundOnLine(70, 44, 13) + path(`M35,35 V44`), texts: [[35, 22, "A"]] },
+    diode: { w: 70, h: 30, ports: pins(70, 30), body: path(`M0,15 H25 M45,15 H70`) + `<path class="sym solid" d="M25,5 L45,15 L25,25 Z"/>` + path(`M45,4 V26`, "thick") },
+    // the control signal comes in from above
+    switch: {
+      w: 80, h: 40, ports: { p: [0, 30, L], n: [80, 30, R] }, ins: [[40, 0, T]],
+      body: path(`M0,30 H24 M56,30 H80`) + circle(26, 30, 2.5, "fill") + circle(54, 30, 2.5, "fill") + path(`M28,29 L52,16`) + path(`M40,0 V12 M37,12 H43`),
+    },
     emf: {
       w: 64, h: 60, ports: { p: [26, 0, T], n: [26, 60, B], flange: [64, 30, R] },
       body: path(`M26,0 V16 M26,44 V60`) + circle(26, 30, 14, "fill") + path(`M40,30 H64`, "thick"), texts: [[26, 30, "M"]],
@@ -89,6 +95,13 @@
       body: path(`M0,28 H14 M66,28 H80 M14,10 V46 M66,10 V46`) + path(`M14,14 H22`) + path(coil(22, 58, 14, 4, 6)) + path(`M58,14 H66`) + path(dashpot(14, 66, 42, 7)),
     },
     force: { w: 60, h: 30, ports: { flange: [60, 15, R] }, ins: [[0, 15, L]], body: path(`M0,15 H44`, "thick") + `<path class="sym solid" d="M40,7 L56,15 L40,23 Z"/>` + path(`M56,15 H60`) },
+    // a rod that stops against a wall
+    hard_stop: { w: 50, h: 50, ports: { flange: [0, 25, L] }, body: path(`M0,25 H22`) + path(`M22,13 V37`, "thick") + path(`M36,5 V45 M36,9 l7,7 M36,16 l7,7 M36,23 l7,7 M36,30 l7,7 M36,37 l7,7`) },
+    // a block that slides on a surface
+    friction: {
+      w: 80, h: 40, ports: flanges(80, 40),
+      body: path(`M0,16 H22 M58,16 H80`) + `<rect class="sym fill" x="22" y="4" width="36" height="24" rx="2"/>` + path(`M12,30 H68`) + path(`M18,30 l-6,8 M30,30 l-6,8 M42,30 l-6,8 M54,30 l-6,8 M66,30 l-6,8`),
+    },
     position_source: { w: 60, h: 30, ports: { flange: [60, 15, R] }, ins: [[0, 15, L]], body: path(`M0,15 H14 M46,15 H60`) + `<rect class="sym fill" x="14" y="4" width="32" height="22" rx="2"/>` + path(`M20,21 H40 M36,17 L40,21 L36,25`), texts: [[30, 11, "s"]] },
     position_sensor: { w: 60, h: 30, ports: { flange: [0, 15, L] }, outs: [[60, 15, R]], body: sensorBody(60, 30), texts: [[30, 15, "s"]] },
     speed_sensor: { w: 60, h: 30, ports: { flange: [0, 15, L] }, outs: [[60, 15, R]], body: sensorBody(60, 30), texts: [[30, 15, "v"]] },

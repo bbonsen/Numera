@@ -176,8 +176,35 @@ pub fn infer(e: &Ex, dim_of: &dyn Fn(&str) -> Option<Dim>) -> Result<Option<Dim>
                 },
             }
         }
+        Ex::If(c, a, b) => {
+            infer(c, dim_of)?;
+            match (infer(a, dim_of)?, infer(b, dim_of)?) {
+                (Some(x), Some(y)) if x != y => return Err(format!("the branches of `{e}` are in {x} and in {y}")),
+                (Some(x), _) | (_, Some(x)) => Some(x),
+                _ => None,
+            }
+        }
+        Ex::Rel(_, a, b) => {
+            if let (Some(x), Some(y)) = (infer(a, dim_of)?, infer(b, dim_of)?) {
+                if x != y {
+                    return Err(format!("`{a}` is in {x} but `{b}` is in {y}"));
+                }
+            }
+            None
+        }
+        Ex::And(a, b) | Ex::Or(a, b) => {
+            infer(a, dim_of)?;
+            infer(b, dim_of)?;
+            None
+        }
+        Ex::Not(a) => {
+            infer(a, dim_of)?;
+            None
+        }
+        Ex::Bool(_) => None,
         Ex::Call(f, args) => match (f.as_str(), args.as_slice()) {
             ("der", [x]) => infer(x, dim_of)?.map(|d| d.div(SECOND)),
+            ("pre", [x]) => infer(x, dim_of)?,
             ("abs", [x]) => infer(x, dim_of)?,
             ("sqrt", [x]) => match infer(x, dim_of)? {
                 Some(d) if d.0.iter().all(|e| e % 2 == 0) => Some(Dim(d.0.map(|e| e / 2))),

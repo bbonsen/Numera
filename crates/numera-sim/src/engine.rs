@@ -71,6 +71,8 @@ pub enum ZcKind {
     IfCmp(usize),
     /// `switch_case`: the input minus a bound where its truncated value changes.
     CaseBound(f64),
+    /// Crossing function n of a physical network (a relation in a mode's rule).
+    Network(usize),
 }
 
 /// One element of a bus: a named signal of some width, or a nested bus.
@@ -434,7 +436,16 @@ pub fn pulse_edges(t: f64, period: f64, duty: f64, delay: f64) -> i64 {
     }
     let q = ((t - delay) / period).floor();
     let r = (t - delay) - q * period;
-    2 * q as i64 + 1 + (r >= duty * period) as i64
+    let mut m = 2 * q as i64 + 1 + (r >= duty * period) as i64;
+    // agree with `pulse_edge_time` (the zero-crossing function) at the edges themselves,
+    // where rounding in the division can put t in the previous period
+    while pulse_edge_time(m, period, duty, delay) <= t {
+        m += 1;
+    }
+    while m > 1 && pulse_edge_time(m - 1, period, duty, delay) > t {
+        m -= 1;
+    }
+    m
 }
 
 /// Time of pulse edge number m (0-based).
@@ -755,7 +766,12 @@ impl Compiled {
                 _ => 0,
             };
             // data blocks: one time region for all elements
-            n_modes += if matches!(b.kind, BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. }) { 1 } else { modes_per_elem[i] * w };
+            n_modes += match &b.kind {
+                BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } => 1,
+                // the network's modes, all together
+                BlockKind::PhysicalNetwork(n) => n.n_modes(),
+                _ => modes_per_elem[i] * w,
+            };
         }
 
         // Evaluation order: a block must come after its sources only if it has direct feedthrough.
@@ -828,6 +844,7 @@ impl Compiled {
                     vec![ZcKind::Relay]
                 }
                 BlockKind::Step { time, .. } => vec![ZcKind::Time(*time)],
+                BlockKind::PhysicalNetwork(n) => (0..n.n_crossings()).map(ZcKind::Network).collect(),
                 BlockKind::Pulse { period, duty, .. } => {
                     if !(*period > 0.0 && period.is_finite()) || !(0.0..=1.0).contains(duty) {
                         return Err(format!("{}: the period must be > 0 and the duty cycle between 0 and 1", b.id));
@@ -889,7 +906,7 @@ impl Compiled {
             };
             let w = if matches!(
                 b.kind,
-                BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } | BlockKind::Chart { .. } | BlockKind::Condition { .. } | BlockKind::If { .. } | BlockKind::SwitchCase { .. }
+                BlockKind::FromWorkspace { .. } | BlockKind::FromFile { .. } | BlockKind::Chart { .. } | BlockKind::Condition { .. } | BlockKind::If { .. } | BlockKind::SwitchCase { .. } | BlockKind::PhysicalNetwork(_)
             ) {
                 1
             } else {
@@ -1009,7 +1026,7 @@ impl Compiled {
     /// Physical networks driven by signals: solve their initial states again with the values
     /// their inputs have at the start ([`Compiled::initial_state`] assumes zero inputs).
     /// Twice, for networks whose inputs depend on other networks.
-    pub fn init_networks(&self, rs: &RunState, x: &mut [f64]) {
+    pub fn init_networks(&self, rs: &mut RunState, x: &mut [f64]) {
         let nets: Vec<usize> = (0..self.model.blocks.len()).filter(|&i| matches!(&self.model.blocks[i].kind, BlockKind::PhysicalNetwork(n) if n.n_inputs() > 0)).collect();
         if nets.is_empty() {
             return;
@@ -1021,9 +1038,12 @@ impl Compiled {
             for &i in &nets {
                 let BlockKind::PhysicalNetwork(n) = &self.model.blocks[i].kind else { unreachable!() };
                 let u: Vec<f64> = (0..n.n_inputs()).map(|p| y[self.in_idx(i, p, 0)]).collect();
-                if let Some(x0) = n.initial(&u) {
+                let mo = self.mode_offset[i];
+                let mut m = rs.modes[mo..mo + n.n_modes()].to_vec();
+                if let Some(x0) = n.initial(&u, &mut m) {
                     let o = self.state_offset[i];
                     x[o..o + x0.len()].copy_from_slice(&x0);
+                    rs.modes[mo..mo + m.len()].copy_from_slice(&m);
                 }
             }
         }
@@ -1081,6 +1101,12 @@ impl Compiled {
             zprev: vec![f64::NAN; self.zcs.len()],
             executed: false,
         };
+        for (i, b) in self.model.blocks.iter().enumerate() {
+            if let BlockKind::PhysicalNetwork(n) = &b.kind {
+                let o = self.mode_offset[i];
+                rs.modes[o..o + n.n_modes()].copy_from_slice(&n.m0);
+            }
+        }
         for (&i, &(y0, _)) in &self.cond_outs {
             let s = self.outs[i][0];
             rs.ghold[self.sig_off[s]..self.sig_off[s] + self.sig_w[s]].fill(y0);
@@ -1300,6 +1326,22 @@ impl Compiled {
                 }
             }
         }
+        // physical networks: their modes at this point (event iteration)
+        for (i, b) in self.model.blocks.iter().enumerate() {
+            if let BlockKind::PhysicalNetwork(n) = &b.kind {
+                if n.n_modes() == 0 {
+                    continue;
+                }
+                let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                let (o, mo) = (self.state_offset[i], self.mode_offset[i]);
+                match n.update_modes(&u, &x[o..o + n.n_states()], &mut rs.modes[mo..mo + n.n_modes()]) {
+                    Ok(changed) => any |= changed,
+                    Err(e) => {
+                        rs.error.get_or_insert(format!("{}: {e}", b.id));
+                    }
+                }
+            }
+        }
         for (j, z) in self.zcs.iter().enumerate() {
             if let ZcKind::Reset(_) = z.kind {
                 let now = y[self.in_idx(z.block, 1, z.k)];
@@ -1350,7 +1392,8 @@ impl Compiled {
             BlockKind::PhysicalNetwork(n) => {
                 let u: Vec<f64> = (0..nin).map(|p| y[self.in_idx(i, p, 0)]).collect();
                 let mut out = vec![0.0; n.n_outputs()];
-                n.outputs(&u, &x[o..o + n.n_states()], &mut out);
+                let mo = self.mode_offset[i];
+                n.outputs_at(&u, &x[o..o + n.n_states()], &rs.modes[mo..mo + n.n_modes()], &mut out);
                 for (k, v) in out.into_iter().enumerate() {
                     y[self.out_idx(i, k)] = v;
                 }
@@ -1802,7 +1845,7 @@ impl Compiled {
     }
 
     /// Continuous state derivatives given outputs y.
-    pub fn derivatives(&self, x: &[f64], y: &[f64], dx: &mut [f64]) {
+    pub fn derivatives(&self, x: &[f64], y: &[f64], rs: &RunState, dx: &mut [f64]) {
         for (i, b) in self.model.blocks.iter().enumerate() {
             let o = self.state_offset[i];
             if !self.runs(i, y) {
@@ -1831,7 +1874,8 @@ impl Compiled {
                 BlockKind::PhysicalNetwork(n) => {
                     let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
                     let ns = n.n_states();
-                    n.derivatives(&u, &x[o..o + ns], &mut dx[o..o + ns]);
+                    let mo = self.mode_offset[i];
+                    n.derivatives_at(&u, &x[o..o + ns], &rs.modes[mo..mo + n.n_modes()], &mut dx[o..o + ns]);
                 }
                 BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
                     let s = &self.ss[&i];
@@ -1889,8 +1933,10 @@ impl Compiled {
     }
 
     /// Values of the zero-crossing functions for outputs y.
-    pub fn zc_values(&self, t: f64, y: &[f64], rs: &RunState, g: &mut Vec<f64>) {
+    pub fn zc_values(&self, t: f64, x: &[f64], y: &[f64], rs: &RunState, g: &mut Vec<f64>) {
         g.clear();
+        // the crossing functions of the network last asked for
+        let mut net: Option<(usize, Vec<f64>)> = None;
         for z in &self.zcs {
             let (i, k) = (z.block, z.k);
             let u = |p: usize| y[self.in_idx(i, p, k)];
@@ -1935,6 +1981,14 @@ impl Compiled {
                 (ZcKind::Trigger(_), BlockKind::Condition { control, .. }) => u(control.has_enable() as usize),
                 (ZcKind::IfCmp(n), _) => self.if_exprs[&i].1[n].eval(&|p| y[self.in_idx(i, p, 0)]),
                 (ZcKind::CaseBound(b), _) => u(0) - b,
+                (ZcKind::Network(r), BlockKind::PhysicalNetwork(n)) => {
+                    if net.as_ref().is_none_or(|(b, _)| *b != i) {
+                        let uu: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                        let (o, mo) = (self.state_offset[i], self.mode_offset[i]);
+                        net = Some((i, n.crossings(&uu, &x[o..o + n.n_states()], &rs.modes[mo..mo + n.n_modes()])));
+                    }
+                    net.as_ref().unwrap().1[r]
+                }
                 _ => unreachable!(),
             });
         }
@@ -2479,7 +2533,7 @@ impl Rhs for Sim<'_> {
     fn f(&mut self, t: f64, x: &[f64], dx: &mut [f64]) {
         self.out.stats.rhs_evals += 1;
         self.c.outputs(t, x, &mut self.rs, self.stage, &mut self.y);
-        self.c.derivatives(x, &self.y, dx);
+        self.c.derivatives(x, &self.y, &self.rs, dx);
     }
 }
 
@@ -2539,7 +2593,7 @@ impl<'a> Sim<'a> {
 
     fn zc(&mut self, t: f64, x: &[f64], g: &mut Vec<f64>) {
         self.eval(t, x, Upd::FROZEN);
-        self.c.zc_values(t, &self.y, &self.rs, g);
+        self.c.zc_values(t, x, &self.y, &self.rs, g);
     }
 }
 
@@ -2608,7 +2662,7 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
     let mut sim = Sim::new(c, Upd::MINOR, observer);
     let mut x = c.initial_state();
     if carry.is_none() {
-        c.init_networks(&sim.rs, &mut x);
+        c.init_networks(&mut sim.rs, &mut x);
     }
     // exact charts: their trigger values after the previous step
     let exact = c.zcs.iter().any(|z| matches!(z.kind, ZcKind::Chart(..)));
@@ -2630,7 +2684,7 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
             sim.eval(t, &x, Upd::ALL);
         }
         if exact {
-            c.zc_values(t, &sim.y, &sim.rs, &mut gnow);
+            c.zc_values(t, &x, &sim.y, &sim.rs, &mut gnow);
             if c.fire_chart_triggers(&gprev, &gnow, &mut sim.rs) {
                 sim.eval(t, &x, Upd::ALL);
             }
@@ -2646,20 +2700,20 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
         c.commit_triggers(&sim.y, &mut sim.rs);
         c.discrete_update(&sim.y, &mut sim.rs);
         if exact {
-            c.zc_values(t, &sim.y, &sim.rs, &mut gprev);
+            c.zc_values(t, &x, &sim.y, &sim.rs, &mut gprev);
         }
         sim.out.stats.steps += 1;
         // the first stage reuses the major-step evaluation of the outputs above
         sim.out.stats.rhs_evals += 1;
         match c.model.solver {
             Solver::Euler => {
-                c.derivatives(&x, &sim.y, &mut k1);
+                c.derivatives(&x, &sim.y, &sim.rs, &mut k1);
                 for i in 0..nx {
                     x[i] += dt * k1[i];
                 }
             }
             _ => {
-                c.derivatives(&x, &sim.y, &mut k1);
+                c.derivatives(&x, &sim.y, &sim.rs, &mut k1);
                 for i in 0..nx {
                     xt[i] = x[i] + 0.5 * dt * k1[i];
                 }
@@ -2746,7 +2800,7 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
 
     let mut sim = Sim::new(c, Upd::FROZEN, observer);
     let mut x = c.initial_state();
-    c.init_networks(&sim.rs, &mut x);
+    c.init_networks(&mut sim.rs, &mut x);
     let n = x.len();
     let mut t = 0.0;
     let mut grid_k: u64 = 0;

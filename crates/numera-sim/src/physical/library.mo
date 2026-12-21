@@ -123,6 +123,34 @@ equation
   annotation(icon = "ammeter", domain = "electrical");
 end CurrentSensor;
 
+model Diode "Ideal diode: conducts from p to n, blocks the other way"
+  extends OnePort;
+  parameter Real Ron(unit = "Ohm") = 1e-5 "Forward resistance";
+  parameter Real Goff(unit = "S") = 1e-5 "Backward conductance";
+  parameter Real Vf(unit = "V") = 0 "Forward voltage";
+  Boolean off(start = true) "Blocking";
+  Real s "Curve parameter: the voltage while blocking, the current while conducting";
+equation
+  off = s < 0;
+  v = s * (if off then 1 else Ron) + Vf;
+  i = s * (if off then Goff else 1) + Goff * Vf;
+  annotation(icon = "diode", domain = "electrical");
+end Diode;
+
+model IdealSwitch "Ideal switch, closed while its control signal is above 0.5 (a transistor in a converter)"
+  extends OnePort;
+  input Real control "Closed when above 0.5";
+  parameter Real Ron(unit = "Ohm") = 1e-5 "Closed resistance";
+  parameter Real Goff(unit = "S") = 1e-5 "Open conductance";
+  Boolean closed(start = false) "Closed";
+  Real s "Curve parameter: the current while closed, the voltage while open";
+equation
+  closed = control > 0.5;
+  v = s * (if closed then Ron else 1);
+  i = s * (if closed then 1 else Goff);
+  annotation(icon = "switch", domain = "electrical");
+end IdealSwitch;
+
 model EMF "Electromotive force: an ideal DC machine between a circuit and a shaft"
   Pin p, n;
   RotFlange flange;
@@ -215,6 +243,43 @@ equation
   flange.s = s_ref;
   annotation(icon = "position_source", domain = "translational");
 end Position;
+
+model HardStop "End stops: a stiff spring and damper push back while the flange is beyond them"
+  Flange flange;
+  parameter Real s_min(unit = "m") = 0 "Lower stop";
+  parameter Real s_max(unit = "m") = 1 "Upper stop";
+  parameter Real c(unit = "N/m") = 1e6 "Contact stiffness";
+  parameter Real d(unit = "N.s/m") = 100 "Contact damping";
+  Boolean low "Against the lower stop";
+  Boolean high "Against the upper stop";
+equation
+  low = flange.s < s_min;
+  high = flange.s > s_max;
+  flange.f = if low then c * (flange.s - s_min) + d * der(flange.s) elseif high then c * (flange.s - s_max) + d * der(flange.s) else 0;
+  annotation(icon = "hard_stop", domain = "translational");
+end HardStop;
+
+model Friction "Dry friction between two flanges: they stick until the force exceeds F_s, then slide against F_c"
+  extends PartialCompliant;
+  parameter Real F_s(unit = "N") = 10 "Static friction (break-away force)";
+  parameter Real F_c(unit = "N") = 8 "Sliding (Coulomb) friction";
+  parameter Real d(unit = "N.s/m") = 0 "Viscous friction";
+  Real v_rel(unit = "m/s") "Sliding speed";
+  Real a_rel(unit = "m/s2") "Sliding acceleration";
+  Real sa "Curve parameter: f / F_s while stuck, a_rel + 1 or a_rel - 1 while sliding";
+  Integer mode(start = 0) "0 stuck, 1 forward, -1 backward, 2 and -2 starting";
+equation
+  v_rel = der(s_rel);
+  a_rel = der(v_rel);
+  mode = if pre(mode) == 0 then (if sa > 1 then 2 elseif sa < -1 then -2 else 0)
+    elseif pre(mode) == 2 then (if v_rel > 0 then 1 elseif sa < 1 then 0 else 2)
+    elseif pre(mode) == -2 then (if v_rel < 0 then -1 elseif sa > -1 then 0 else -2)
+    elseif pre(mode) == 1 then (if v_rel < 0 then 0 else 1)
+    else (if v_rel > 0 then 0 else -1);
+  a_rel = if mode == 0 then 0 elseif mode > 0 then sa - 1 else sa + 1;
+  f = if mode == 0 then F_s * sa elseif mode > 0 then F_c + d * v_rel else -F_c + d * v_rel;
+  annotation(icon = "friction", label = F_s, domain = "translational");
+end Friction;
 
 model PositionSensor "Measures the position of a flange"
   Flange flange;

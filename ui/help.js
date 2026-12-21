@@ -923,8 +923,11 @@ reduces them and solves them while the simulation runs, next to the ordinary blo
 <p><b>Components.</b> The palette has a group per domain:</p>
 <ul>
 <li><b>Electrical</b>: Ground, Resistor, Capacitor, Inductor, ConstantVoltage, ConstantCurrent, SignalVoltage, SignalCurrent,
-VoltageSensor, CurrentSensor, and EMF (an ideal DC machine between a circuit and a shaft).</li>
-<li><b>Translational</b>: Fixed, Mass, Spring, Damper, SpringDamper, Force, Position, PositionSensor, SpeedSensor, ForceSensor.</li>
+VoltageSensor, CurrentSensor, EMF (an ideal DC machine between a circuit and a shaft), Diode, and IdealSwitch (closed while its
+control signal is above 0.5).</li>
+<li><b>Translational</b>: Fixed, Mass, Spring, Damper, SpringDamper, Force, Position, PositionSensor, SpeedSensor, ForceSensor,
+HardStop (end stops between <code>s_min</code> and <code>s_max</code>) and Friction (sticks until the force reaches <code>F_s</code>,
+then slides against <code>F_c</code>).</li>
 <li><b>Rotational</b>: RotationalFixed, Inertia, TorsionSpring, RotationalDamper, Torque, AngleSensor, AngularSpeedSensor, TorqueSensor.</li>
 </ul>
 <p><b>Linking.</b> Physical ports are small squares in the colour of their domain: blue for electrical, green for translational, orange for
@@ -942,11 +945,24 @@ carry positions and angles. A Capacitor starts at <code>v0</code>, an Inductor a
 <code>v0</code>. In the model's properties, <b>Physical start</b> = steady state starts the components at rest instead (all
 derivatives zero). Physical models are often stiff: Rodas4 suits them. A network that cannot be solved (a voltage source shorted
 by another, a capacitor straight across a driven source) is reported with the components involved.</p>
+<p><b>Switching.</b> A diode, a switch, a hard stop and friction change from one mode to another while the simulation runs: a
+diode blocks or conducts, a mass touches the stop or leaves it, a block sticks or slides. Numera finds the moment of each change
+(an event) with the variable-step solvers and goes on from there in the new mode; the number of events is in the statistics above the
+plots. Use Rodas4 or Dormand–Prince; with a fixed-step solver the modes change at the steps.</p>
+<figure class="help-shot"><img src="help/app-physical-events.jpg" alt="A buck converter with an ideal switch and a diode, and its output settling at 6 V" loading="lazy"><figcaption>examples/buck_converter.nsim: a 10 kHz PWM drives the switch; the output settles at the duty cycle times 12 V.</figcaption></figure>
+<p>The diode and the switch are ideal: a small resistance <code>Ron</code> when they conduct and a small conductance <code>Goff</code>
+when they block (both 1e-5 by default). The hard stop is a stiff spring <code>c</code> with a damper <code>d</code> while the flange is
+past it: the stiffer it is, the smaller the steps while it touches.</p>
 <p><b>Examples.</b> <code>examples/rc_filter.nsim</code> (RC low-pass filter), <code>examples/dc_motor.nsim</code> (speed control of a
-motor built from R, L, EMF, inertia and friction) and <code>examples/quarter_car.nsim</code> (a quarter car over a bump).</p>
+motor built from R, L, EMF, inertia and friction), <code>examples/quarter_car.nsim</code> (a quarter car over a bump),
+<code>examples/buck_converter.nsim</code> (a switching converter), <code>examples/hard_stop.nsim</code> (a mass bouncing on a stop)
+and <code>examples/stick_slip.nsim</code> (dry friction).</p>
 <p><b>In the file</b> a component is <code>{"id": "C1", "type": "Capacitor", "C": 1e-5}</code> and the links are a list of port pairs:</p>
 <pre>"links": [["R1.n", "C1.p"], ["C1.n", "GND1.p"]]</pre>
-<p>Not yet: components inside subsystems, C code generation for physical components (planned), and diodes and switches (events).
+<p><b>Own components</b> are written in a Modelica-like language (see <code>docs/PHYSICAL-MODELLING.md</code>). Modes are
+<code>Boolean</code> and <code>Integer</code> variables with one equation each (<code>off = s &lt; 0;</code>, with <code>pre(x)</code>
+for the value before the event), used in if-expressions (<code>v = s * (if off then 1 else Ron)</code>) and if-equations.</p>
+<p>Not yet: components inside subsystems, C code generation for physical components (planned), and <code>when</code> equations.
 The design is in <code>docs/PHYSICAL-MODELLING.md</code>.</p>`,
     },
     {

@@ -1,7 +1,7 @@
 # Phase 9: physical modelling — plan
 
-Status: M1 (the core), M2 (index reduction and initialization) and M3 (the editor) are built —
-see "M1 as built", "M2 as built" and "M3 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
+Status: M1 (the core), M2 (index reduction and initialization), M3 (the editor) and M4 (events)
+are built — see "M1 as built" to "M4 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
 phase 9.
 
 Decided (2026-12-21): a Modelica-like component language; the first release covers the
@@ -153,7 +153,8 @@ does, with a message naming the variables when it fails.
 `if` conditions in equations become zero-crossing functions with frozen modes during a step,
 using the existing `Zc` machinery. This covers ideal diodes and switches, hard stops, backlash,
 saturation and Coulomb friction (stick–slip needs a mode change of the structure: done by
-re-solving the reduced system per mode, cached).
+re-solving the reduced system per mode, cached). As built (M4), components keep one structure in
+every mode instead, in the parametric form of the Modelica library; see "M4 as built".
 
 ### 3.7 Linearize and findop
 
@@ -326,6 +327,57 @@ with a constant and a driven source, `initial equation` and `fixed = true`.
 - Not yet: scopes on network variables by name (a sensor gives any voltage, current, position
   or speed as a signal meanwhile; moved to M5), dragging link routes by hand, components inside
   subsystems, the IEC rectangle for resistors as a setting.
+
+### M4 as built
+
+- **Language** (`lang.rs`): `Boolean` and `Integer` variables (`Boolean off(start = true)`),
+  relations `< <= > >= == <>`, `and`, `or`, `not`, `true`/`false`, if-expressions
+  (`if … then … elseif … else …`), `pre(x)`, and if-equations (`if c then …; elseif …; else …;
+  end if;`, the same number of equations in every branch; each pair of equations becomes one
+  residual `if c then a1 - b1 else a2 - b2 = 0`). Units: both branches of an if-expression and
+  both sides of a relation in the same unit; the branches of an if-equation are checked one by
+  one. `when` is still refused.
+- **Modes** (`network.rs`): a `Boolean`/`Integer` variable is a mode, given by its one equation
+  (`off = s < 0;`); the condition of an if-expression that is not a mode by name becomes a mode
+  of its own (`D1.$c0`, shared by equal conditions in a component). In the equations a mode is a
+  symbol like a parameter (its derivative is zero), and `if m then a else b` is `m·a + (1 − m)·b`,
+  so the equations have one structure in every mode and go through alias elimination, index
+  reduction, matching and BLT once. A block of one equation whose coefficient depends on a mode
+  is solved as a 1×1 linear system (an error when it vanishes, not a division by zero).
+  Components must therefore be written in parametric form (Modelica's ideal diode:
+  `v = s·(if off then 1 else Ron)`, `i = s·(if off then Goff else 1)`); a structure that really
+  changes (`if c then a = 0 else f = 0`) gives a singular system in one of the modes.
+- **Rules and crossings**: a mode's rule is compiled to a small expression tree. Relations of
+  discrete values (`pre(mode) == 0`) are evaluated directly; a relation of real values becomes
+  a crossing function `a − b` (a tape over the network's values, through the aliases).
+  `Network::update_modes` is the event iteration: evaluate the values with the modes, the
+  rules in order (each sees the modes already updated in this round, `pre` the round's start),
+  until nothing changes (an error if it does not settle). The initial values are solved the
+  same way, with the modes settled at them.
+- **Engine**: a network's modes are the block's modes in the run state (start values from the
+  settled initial modes); its crossing functions are zero crossings (`ZcKind::Network`) of the
+  block, located like those of the other blocks; `major_resets` runs the event iteration after
+  every major evaluation (at an event, after a step and at the fixed-step points) and asks for
+  another evaluation if a mode changed. During a step the modes are frozen; outputs and
+  derivatives take them from the run state. A relation's input does not count as
+  feedthrough: the modes update after the evaluation, when every input is known.
+- **Library**: `Diode` (ideal: `Ron`, `Goff`, `Vf`), `IdealSwitch` (closed while its control
+  signal is above 0.5), `HardStop` (a stiff spring and damper beyond `s_min` or `s_max`) and
+  `Friction` (stuck, starting, sliding forward or backward; static force `F_s`, sliding force
+  `F_c`, viscous `d`; the starting modes keep it from going back to stuck while the speed is
+  still on the wrong side of zero). Symbols for the editor in `ui/physical.js`.
+- **Fixed on the way**: the pulse block could skip an edge when the event was located a hair
+  after it and `t / period` rounded into the previous period; `pulse_edges` now agrees with the
+  zero-crossing function at the edges (a 10 kHz PWM dropped about one edge in thirty).
+- **Tests**: a buck converter (12 V, 10 kHz, duty 0.5 and 0.25: output within 50 mV of
+  D·12 V, ripple below 50 mV, inductor current never negative; Dormand–Prince and Rodas4), a
+  mass dropped on a hard stop (impact time, depth, rebound height from the damping ratio),
+  stick–slip (stuck until the spring holds `F_s`, never sliding back, several slips), an
+  if-equation in a user component, the error messages, and the three examples
+  (`examples/buck_converter.nsim`, `examples/hard_stop.nsim`, `examples/stick_slip.nsim`).
+- Not yet: `when` equations and `reinit` (an ideal bouncing ball with a coefficient of
+  restitution; the stiff stop stands in for it), rotational friction and clutches, structural
+  mode changes, events in generated C (M6).
 
 ## 6. Risks
 

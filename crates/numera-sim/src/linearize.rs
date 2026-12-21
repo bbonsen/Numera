@@ -103,7 +103,7 @@ pub fn initial_op(c: &Compiled) -> OpPoint {
         })
         .collect();
     let mut x = c.initial_state();
-    c.init_networks(&c.initial_run_state(), &mut x);
+    c.init_networks(&mut c.initial_run_state(), &mut x);
     OpPoint { t: 0.0, x, xd: c.initial_discrete_state(), inputs: inport_values(c), delays, residual: f64::NAN }
 }
 
@@ -285,7 +285,7 @@ pub fn trim(c: &Compiled, spec: &TrimSpec) -> Result<OpPoint, String> {
         let mut rs = op_state(c, op);
         let y = op_outputs(c, op, &mut rs)?;
         let mut dx = vec![0.0; c.n_states];
-        c.derivatives(&op.x, &y, &mut dx);
+        c.derivatives(&op.x, &y, &rs, &mut dx);
         let mut r = dx;
         if !xd_vars.is_empty() {
             let before = rs.xd.clone();
@@ -800,10 +800,12 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
             let o = c.state_offset[i];
             let x0: Vec<f64> = op.x[o..o + ns].to_vec();
             let u0: Vec<f64> = (0..nin).map(|p| u(p, 0)).collect();
+            let mo = c.mode_offset[i];
+            let modes = &rs.modes[mo..mo + net.n_modes()];
             let f = |uu: &[f64], xx: &[f64]| {
                 let (mut dx, mut yy) = (vec![0.0; ns], vec![0.0; no]);
-                net.derivatives(uu, xx, &mut dx);
-                net.outputs(uu, xx, &mut yy);
+                net.derivatives_at(uu, xx, modes, &mut dx);
+                net.outputs_at(uu, xx, modes, &mut yy);
                 (dx, yy)
             };
             let mut bl = Builder::new((0..no).map(out).collect(), ns);

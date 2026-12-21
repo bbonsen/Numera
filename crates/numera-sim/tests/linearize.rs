@@ -121,7 +121,7 @@ fn numeric_ss(c: &Compiled, op: &OpPoint, input: &str, output: &str) -> (Matrix,
         let mut y = vec![0.0; c.ny];
         c.outputs(op.t, x, &mut rs, Upd::FROZEN, &mut y);
         let mut dx = vec![0.0; n];
-        c.derivatives(x, &y, &mut dx);
+        c.derivatives(x, &y, &rs, &mut dx);
         dx.push(y[out_at]);
         dx
     };
