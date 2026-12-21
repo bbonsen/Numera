@@ -1,7 +1,7 @@
 {
   "name": "numera-ui",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Front-end tooling for the Numera desktop app (Tauri CLI and vendored KaTeX)",
   "scripts": {
     "vendor": "node scripts/vendor.mjs",
