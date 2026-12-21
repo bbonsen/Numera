@@ -2080,6 +2080,7 @@
     if (!e) return toast(`Library block ${lib}/${name} was not found`, true);
     const d = diagram();
     const b = { id: uniqueId(d, name), pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10], type: "library_block", library: lib, block: name, params: {}, copy: JSON.parse(JSON.stringify(e.definition)) };
+    placeFree(d, b);
     mutate(() => { d.blocks.push(b); st.sel = { kind: "block", id: b.id }; });
   }
 
@@ -2306,12 +2307,34 @@
   }
 
   // ------------------------------------------------------------ editing
+  // Moves a new block `b` (its `pos` is where it was asked for) to the nearest spot, on the
+  // 10-unit grid, where it overlaps no other block or block name (the name is drawn under the
+  // block). Rings of growing size are tried around the asked-for spot, nearest first.
+  function placeFree(d, b) {
+    const GAP = 20, LABEL = 22;
+    const rects = d.blocks.filter((o) => o !== b && o.pos).map((o) => [o.pos[0], o.pos[1], o.pos[0] + blockW(o), o.pos[1] + blockH(o) + LABEL]);
+    const w = blockW(b), h = blockH(b) + LABEL;
+    const free = (x, y) => rects.every(([x0, y0, x1, y1]) => x + w + GAP <= x0 || x >= x1 + GAP || y + h + GAP <= y0 || y >= y1 + GAP);
+    const [x0, y0] = b.pos;
+    if (free(x0, y0)) return;
+    for (let r = 1; r <= 60; r++) {
+      const ring = [];
+      for (let i = -r; i <= r; i++) for (let j = -r; j <= r; j++) {
+        if (Math.max(Math.abs(i), Math.abs(j)) !== r) continue;
+        ring.push([x0 + i * 20, y0 + j * 20]);
+      }
+      ring.sort((a, c) => Math.hypot(a[0] - x0, a[1] - y0) - Math.hypot(c[0] - x0, c[1] - y0));
+      const hit = ring.find(([x, y]) => free(x, y));
+      if (hit) { b.pos = hit; return; }
+    }
+  }
   function addBlock(type, x, y) {
     if (type.startsWith("lib:")) return addLibraryBlock(type.slice(4), x, y);
     const d = diagram();
     const def = JSON.parse(JSON.stringify(DEFAULTS[type] || {}));
     const base = type === "inport" ? "in" : type === "outport" ? "out" : PALETTE_ID[type] || type;
     const b = Object.assign({ id: uniqueId(d, base), pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10], type: PALETTE_TYPE[type] || type }, def);
+    placeFree(d, b);
     mutate(() => { d.blocks.push(b); st.sel = { kind: "block", id: b.id }; });
   }
   function deleteSelection() {
