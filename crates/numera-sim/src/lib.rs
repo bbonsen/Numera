@@ -11,12 +11,14 @@ pub mod codegen;
 pub mod engine;
 pub mod firmware;
 mod lang_ode;
+pub mod library;
 pub mod model;
 pub mod ode;
 pub mod script;
 
 pub use codegen::{generate, generate_c, GeneratedCode};
 pub use engine::{simulate, simulate_observed, Compiled, SimResult, SimStats, STOPPED};
+pub use library::Libraries;
 pub use model::{flatten, Block, BlockKind, Model, Reset, Solver};
 
 use numera_core::{Error, Interpreter, Matrix, Value};
@@ -180,7 +182,7 @@ const TEXT_KEYS: &[&str] = &[
     "distribution",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
-const SKIP_KEYS: &[&str] = &["blocks", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation"];
+const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation"];
 
 /// Turn a model as written (JSON) into a [`Model`]:
 ///
@@ -189,8 +191,25 @@ const SKIP_KEYS: &[&str] = &["blocks", "linearization", "connections", "pos", "s
 ///   `"k": "Kp"`, `"den": "[tau 1]"`, `"data": "measured"` (a matrix or a table);
 /// * relative `from_file` paths are made relative to `base` (the model's folder).
 pub fn prepare_model(json: &serde_json::Value, it: Option<&mut Interpreter>, base: Option<&std::path::Path>) -> Result<Model, String> {
+    let libs = if library::uses_libraries(json) { library::Libraries::for_model(base) } else { library::Libraries::default() };
+    prepare_model_with(json, it, base, &libs)
+}
+
+/// [`prepare_model`] with the block libraries given: every `library_block` instance is
+/// linked to `libs` (falling back to the copy saved in the model) and expanded into a
+/// subsystem (see [`library`]).
+pub fn prepare_model_with(json: &serde_json::Value, it: Option<&mut Interpreter>, base: Option<&std::path::Path>, libs: &library::Libraries) -> Result<Model, String> {
     let mut v = json.clone();
-    let mut ctx = Resolver { it, own: None };
+    if library::uses_libraries(&v) {
+        library::link(&mut v, libs);
+    }
+    // a block file simulated on its own: its own workspace, parameters at their defaults
+    let is_block = v.get("mask").is_some_and(serde_json::Value::is_object);
+    let mut ctx = if is_block { Resolver { it: None, own: None } } else { Resolver { it, own: None } };
+    if is_block {
+        let defaults = library::mask_params(&v);
+        ctx.set_params(&defaults, &serde_json::Map::new(), None, "block")?;
+    }
     if let Some(code) = v.get("init").and_then(|c| c.as_str()).filter(|c| !c.trim().is_empty()) {
         let code = code.to_string();
         ctx.interp().eval(&code).map_err(|e| format!("init code: {}", e.message))?;
@@ -226,6 +245,10 @@ impl Resolver<'_> {
         for b in blocks {
             let id = b.get("id").and_then(|i| i.as_str()).unwrap_or("?").to_string();
             let ty = b.get("type").and_then(|i| i.as_str()).unwrap_or("").to_string();
+            if ty == library::INSTANCE_TYPE {
+                *b = self.library_block(b, &id, base)?;
+                continue;
+            }
             let Some(obj) = b.as_object_mut() else { continue };
             for (k, val) in obj.iter_mut() {
                 let key = k.as_str();
@@ -251,6 +274,52 @@ impl Resolver<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Define the mask parameters `defs` in this resolver's workspace: the value given in
+    /// `given` (an expression evaluated by `outer`, or a number) or else the default (an
+    /// expression of the parameters before it).
+    fn set_params(&mut self, defs: &[(String, serde_json::Value)], given: &serde_json::Map<String, serde_json::Value>, mut outer: Option<&mut Resolver>, block: &str) -> Result<(), String> {
+        for k in given.keys() {
+            if !defs.iter().any(|(n, _)| n == k) {
+                let names: Vec<&str> = defs.iter().map(|(n, _)| n.as_str()).collect();
+                return Err(format!("{block}: the block has no parameter `{k}` (its parameters: {})", if names.is_empty() { "none".into() } else { names.join(", ") }));
+            }
+        }
+        for (name, default) in defs {
+            let value = match (given.get(name), outer.as_deref_mut()) {
+                (Some(serde_json::Value::String(src)), Some(o)) => eval_expr(o.interp(), src).map_err(|e| format!("{block}: parameter `{name}` = \"{src}\": {e}"))?,
+                (Some(serde_json::Value::String(src)), None) => eval_expr(self.interp(), src).map_err(|e| format!("{block}: parameter `{name}` = \"{src}\": {e}"))?,
+                (Some(v), _) => library::json_value(v).map_err(|e| format!("{block}: parameter `{name}`: {e}"))?,
+                (None, _) => match default {
+                    serde_json::Value::String(src) => eval_expr(self.interp(), src).map_err(|e| format!("{block}: default of parameter `{name}` = \"{src}\": {e}"))?,
+                    v => library::json_value(v).map_err(|e| format!("{block}: default of parameter `{name}`: {e}"))?,
+                },
+            };
+            self.interp().set_var(name, value);
+        }
+        Ok(())
+    }
+
+    /// Expand a library block instance into a subsystem. Its inner parameters are evaluated
+    /// in a workspace of its own that holds the mask parameters and what its `init` defines.
+    fn library_block(&mut self, b: &serde_json::Value, id: &str, base: Option<&std::path::Path>) -> Result<serde_json::Value, String> {
+        let obj = b.as_object().ok_or("a block is a JSON object")?;
+        let lib = obj.get("library").and_then(|x| x.as_str()).unwrap_or("");
+        let name = obj.get("block").and_then(|x| x.as_str()).unwrap_or("");
+        let Some(copy) = obj.get("copy").filter(|c| c.is_object()) else {
+            return Err(format!("{id}: library block {lib}/{name} is not available: the library was not found and the model holds no copy of the block. Add the library folder in Settings ▸ Block libraries."));
+        };
+        let copy = library::normalize(copy.clone(), name).map_err(|e| format!("{id} ({lib}/{name}): {e}"))?;
+        let given = obj.get("params").and_then(|p| p.as_object()).cloned().unwrap_or_default();
+        let mut inner = Resolver { it: None, own: None };
+        inner.set_params(&library::mask_params(&copy), &given, Some(self), id)?;
+        if let Some(code) = copy.get("init").and_then(|c| c.as_str()).filter(|c| !c.trim().is_empty()) {
+            inner.interp().eval(code).map_err(|e| format!("{id} ({lib}/{name}): init code: {}", e.message))?;
+        }
+        let mut blocks = copy.get("blocks").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+        inner.blocks(&mut blocks, base).map_err(|e| format!("in {id} ({lib}/{name}): {e}"))?;
+        Ok(library::expanded(obj, blocks, copy.get("connections").cloned().unwrap_or_else(|| serde_json::json!([]))))
     }
 
     /// Replace text in `v` (recursively) by the value of the expression.

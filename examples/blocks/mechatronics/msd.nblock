@@ -1,0 +1,42 @@
+{
+  "format": 1,
+  "name": "msd",
+  "mask": {
+    "title": "Mass-spring-damper",
+    "description": "m·x'' + c·x' + k·x = F. Input: force F [N]. Outputs: position x [m] and velocity v [m/s].",
+    "icon": "m·k·c",
+    "image": "M1 12h3l1.5-4 3 8 3-8 3 8 1.5-4H18M18 7h5v10h-5z",
+    "params": [
+      { "name": "m", "label": "mass [kg]", "default": 1 },
+      { "name": "c", "label": "damping [N·s/m]", "default": 0.5 },
+      { "name": "k", "label": "stiffness [N/m]", "default": 4 },
+      { "name": "x0", "label": "initial position [m]", "default": 0 },
+      { "name": "v0", "label": "initial velocity [m/s]", "default": 0 }
+    ]
+  },
+  "dt": 0.01,
+  "t_end": 10,
+  "blocks": [
+    { "id": "F", "pos": [40, 100], "type": "inport", "value": 1 },
+    { "id": "net", "pos": [180, 100], "type": "sum", "signs": "+--" },
+    { "id": "inv_m", "pos": [320, 100], "type": "gain", "k": "1/m" },
+    { "id": "vel", "pos": [460, 100], "type": "integrator", "x0": "v0" },
+    { "id": "pos", "pos": [600, 100], "type": "integrator", "x0": "x0" },
+    { "id": "damper", "pos": [460, 220], "type": "gain", "k": "c", "rotation": 180 },
+    { "id": "spring", "pos": [460, 320], "type": "gain", "k": "k", "rotation": 180 },
+    { "id": "x", "pos": [760, 100], "type": "outport" },
+    { "id": "v", "pos": [760, 200], "type": "outport" }
+  ],
+  "connections": [
+    ["F", "net:1"],
+    ["damper", "net:2"],
+    ["spring", "net:3"],
+    ["net", "inv_m:1"],
+    ["inv_m", "vel:1"],
+    ["vel", "pos:1"],
+    ["vel", "damper:1"],
+    ["pos", "spring:1"],
+    ["pos", "x:1"],
+    ["vel", "v:1"]
+  ]
+}

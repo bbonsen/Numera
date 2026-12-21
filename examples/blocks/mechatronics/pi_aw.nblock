@@ -1,0 +1,46 @@
+{
+  "format": 1,
+  "name": "pi_aw",
+  "mask": {
+    "title": "PI controller (anti-windup)",
+    "description": "u = sat(Kp·e + ∫(Ki·e + Kaw·(u − v)) dt): a PI controller whose integrator is held back by back-calculation while the output saturates.",
+    "icon": "PI",
+    "image": "M2 20h5l4-14h11",
+    "params": [
+      { "name": "Kp", "label": "proportional gain", "default": 1 },
+      { "name": "Ki", "label": "integral gain [1/s]", "default": 1 },
+      { "name": "umin", "label": "lower output limit", "default": -1 },
+      { "name": "umax", "label": "upper output limit", "default": 1 },
+      { "name": "Kaw", "label": "anti-windup gain (default Ki/Kp)", "default": "Ki/Kp" },
+      { "name": "I0", "label": "initial integrator value", "default": 0 }
+    ]
+  },
+  "dt": 0.01,
+  "t_end": 10,
+  "blocks": [
+    { "id": "e", "pos": [40, 60], "type": "inport", "value": 1 },
+    { "id": "kp", "pos": [200, 40], "type": "gain", "k": "Kp" },
+    { "id": "ki", "pos": [200, 160], "type": "gain", "k": "Ki" },
+    { "id": "isum", "pos": [340, 160], "type": "sum", "signs": "++" },
+    { "id": "integ", "pos": [480, 160], "type": "integrator", "x0": "I0" },
+    { "id": "v", "pos": [620, 60], "type": "sum", "signs": "++" },
+    { "id": "sat", "pos": [760, 60], "type": "saturation", "lower": "umin", "upper": "umax" },
+    { "id": "diff", "pos": [760, 260], "type": "sum", "signs": "+-", "rotation": 180 },
+    { "id": "kaw", "pos": [480, 260], "type": "gain", "k": "Kaw", "rotation": 180 },
+    { "id": "u", "pos": [920, 60], "type": "outport" }
+  ],
+  "connections": [
+    ["e", "kp:1"],
+    ["e", "ki:1"],
+    ["ki", "isum:1"],
+    ["kaw", "isum:2"],
+    ["isum", "integ:1"],
+    ["kp", "v:1"],
+    ["integ", "v:2"],
+    ["v", "sat:1"],
+    ["sat", "diff:1"],
+    ["v", "diff:2"],
+    ["diff", "kaw:1"],
+    ["sat", "u:1"]
+  ]
+}

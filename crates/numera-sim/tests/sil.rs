@@ -368,3 +368,10 @@ fn generated_c_matches_simulation_more_blocks() {
         check_sil(&m, &format!("more_{solver}"));
     }
 }
+
+#[test]
+fn generated_c_matches_simulation_library_blocks() {
+    // instances of the example library's blocks with different parameters (found next to the model)
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/library_demo.nmodel.json");
+    check_sil(&load_model(path).unwrap(), "library");
+}

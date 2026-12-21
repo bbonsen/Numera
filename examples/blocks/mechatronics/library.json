@@ -1,0 +1,7 @@
+{
+  "format": 1,
+  "name": "Mechatronics",
+  "description": "Example library: a mass-spring-damper plant and a PI controller with anti-windup.",
+  "author": "Numera examples",
+  "version": "1.0"
+}
