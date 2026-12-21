@@ -242,7 +242,86 @@ fn needs_rat(g1: &Lti, g2: &Lti) -> bool {
 }
 
 fn unc_lti(u: Unc, ts: f64) -> Lti {
-    Lti { model: Model::Unc(Box::new(u)), ts, in_delay: Vec::new(), out_delay: Vec::new() }
+    Lti { model: Model::Unc(Box::new(merge_occurrences(u))), ts, in_delay: Vec::new(), out_delay: Vec::new() }
+}
+
+/// Two occurrences of one atom whose z channels are identical signals (equal rows of [C D])
+/// receive identical w = Δz, so they can be one occurrence feeding both places. This undoes the
+/// copies made when a system is used twice (as in [Wp, -Wp*G; 1, -G]): fewer, unrepeated blocks
+/// make μ cheaper and less conservative, and μ-synthesis scalings exact.
+fn merge_occurrences(mut u: Unc) -> Unc {
+    let mut merged = false;
+    loop {
+        let offs = |u: &Unc| {
+            let (mut w, mut z) = (vec![], vec![]);
+            let (mut wi, mut zi) = (0, 0);
+            for &k in &u.occ {
+                let (r, c) = u.atoms[k].size();
+                w.push(wi);
+                z.push(zi);
+                wi += r;
+                zi += c;
+            }
+            (w, z)
+        };
+        let (wo, zo) = offs(&u);
+        let n = u.a.rows;
+        let row = |u: &Unc, i: usize| -> Vec<f64> { (0..n).map(|j| u.c.get(i, j)).chain((0..u.d.cols).map(|j| u.d.get(i, j))).collect() };
+        let same = |a: &[f64], b: &[f64]| {
+            let scale = a.iter().chain(b).fold(0.0f64, |m, v| m.max(v.abs())).max(1e-300);
+            a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-10 * scale)
+        };
+        let mut pair = None;
+        'search: for i in 0..u.occ.len() {
+            for j in i + 1..u.occ.len() {
+                if u.occ[i] != u.occ[j] {
+                    continue;
+                }
+                let (_, c) = u.atoms[u.occ[i]].size();
+                if (0..c).all(|q| same(&row(&u, zo[i] + q), &row(&u, zo[j] + q))) {
+                    pair = Some((i, j));
+                    break 'search;
+                }
+            }
+        }
+        let Some((i, j)) = pair else { break };
+        let (r, c) = u.atoms[u.occ[i]].size();
+        // w_j's columns join w_i's
+        for q in 0..r {
+            let (ci, cj) = (wo[i] + q, wo[j] + q);
+            for row_i in 0..u.b.rows {
+                u.b.set(row_i, ci, u.b.get(row_i, ci) + u.b.get(row_i, cj));
+            }
+            for row_i in 0..u.d.rows {
+                u.d.set(row_i, ci, u.d.get(row_i, ci) + u.d.get(row_i, cj));
+            }
+        }
+        let keep_cols: Vec<usize> = (0..u.d.cols).filter(|&k| k < wo[j] || k >= wo[j] + r).collect();
+        let keep_rows: Vec<usize> = (0..u.d.rows).filter(|&k| k < zo[j] || k >= zo[j] + c).collect();
+        let pick = |m: &Matrix, rows: &[usize], cols: &[usize]| {
+            let mut out = Matrix::zeros(rows.len(), cols.len());
+            for (a, &ri) in rows.iter().enumerate() {
+                for (b, &cj) in cols.iter().enumerate() {
+                    out.set(a, b, m.get(ri, cj));
+                }
+            }
+            out
+        };
+        let all_n: Vec<usize> = (0..n).collect();
+        u.b = pick(&u.b, &all_n, &keep_cols);
+        u.c = pick(&u.c, &keep_rows, &all_n);
+        u.d = pick(&u.d, &keep_rows, &keep_cols);
+        u.occ.remove(j);
+        merged = true;
+    }
+    if merged {
+        if let Ok((a, b, c)) = la::minreal_ss(&u.a, &u.b, &u.c, lti::MINREAL_TOL) {
+            u.a = a;
+            u.b = b;
+            u.c = c;
+        }
+    }
+    u
 }
 
 // ------------------------------------------------------------ atoms

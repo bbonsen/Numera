@@ -411,3 +411,59 @@ pub fn simulate(g: &Lti, u: &Matrix, t: &[f64], x0: Option<&[f64]>) -> Result<Ma
     }
     Ok(y)
 }
+
+/// Discretize a system with internal delays: the delay-free core is discretized on all its
+/// inputs with `method`, and each delay τ becomes z^-k for τ = k·Ts, or the interpolation
+/// (1-f) z^-k + f z^-(k+1) for τ = (k + f)·Ts. The result is a rational discrete system
+/// (the delays are shift-register states), exact for delays that are whole samples apart
+/// from the hold assumption on the delay channels.
+pub fn c2d(g: &Lti, ts: f64, method: &str) -> Result<Lti> {
+    let pt = parts(g)?;
+    let (n, m, p, q) = (pt.a.rows, pt.m, pt.p, pt.q());
+    let core = Lti::ss(pt.a.clone(), pt.b.clone(), pt.c.clone(), pt.d.clone(), 0.0)?;
+    let cd = lti::c2d(&core, ts, method)?;
+    let (ad, bd, ccd, dd) = cd.ss_data()?;
+    // the delays, as one discrete q×q diagonal system
+    let mut dels = Vec::new();
+    for &tau in &pt.tau {
+        let x = tau / ts;
+        let k = (x + 1e-9).floor();
+        let f = x - k;
+        let k = k as usize;
+        let g1 = if f < 1e-9 {
+            let mut den = vec![0.0; k + 1];
+            den[0] = 1.0;
+            Lti::tf(&[1.0], &den, ts)?
+        } else {
+            let mut den = vec![0.0; k + 2];
+            den[0] = 1.0;
+            Lti::tf(&[1.0 - f, f], &den, ts)?
+        };
+        dels.push(g1.to_kind(lti::Kind::Ss)?);
+    }
+    let delay = lti::append(&dels)?;
+    let (a2, b2, c2, d2) = delay.ss_data()?;
+    let n2 = a2.rows;
+    // appended system: inputs [u; w; ζ], outputs [y; z; ω] with ω = delay(ζ)
+    let a = block_diag(&ad, &a2);
+    let b = block_diag(&bd, &b2);
+    let c = block_diag(&ccd, &c2);
+    let d = block_diag(&dd, &d2);
+    let _ = n + n2;
+    // close: u_core = r, w = ω, ζ = z; out = y
+    let mut mm_ = Matrix::zeros(m + q + q, m);
+    for i in 0..m {
+        mm_.set(i, i, 1.0);
+    }
+    let mut nn = Matrix::zeros(m + q + q, p + q + q);
+    for i in 0..q {
+        nn.set(m + i, p + q + i, 1.0); // w_i = ω_i
+        nn.set(m + q + i, p + i, 1.0); // ζ_i = z_i
+    }
+    let mut s = Matrix::zeros(p, p + q + q);
+    for i in 0..p {
+        s.set(i, i, 1.0);
+    }
+    let (a, b, c, d) = close(&a, &b, &c, &d, &mm_, &nn, &s)?;
+    Lti::ss(a, b, c, d, ts)
+}
