@@ -15,6 +15,27 @@
   const OLD_MODEL_EXT = /\.nmodel\.json$/i;
 
   // ------------------------------------------------------------ block catalog
+  /** A conditional subsystem's defaults: `control` enabled | triggered | enabled_triggered | action. */
+  function condSub(control, extra = {}) {
+    return {
+      control, ...extra,
+      blocks: [
+        { id: "in1", pos: [40, 60], type: "inport", value: 0 },
+        { id: "out1", pos: [260, 60], type: "outport" },
+      ],
+      connections: [["in1", "out1"]],
+    };
+  }
+  // palette entries that add a block of another type (conditional subsystems)
+  const PALETTE_TYPE = {
+    enabled_subsystem: "subsystem", triggered_subsystem: "subsystem", enabled_triggered_subsystem: "subsystem",
+    function_call_subsystem: "subsystem", if_action_subsystem: "subsystem", switch_case_action_subsystem: "subsystem",
+  };
+  const PALETTE_ID = {
+    enabled_subsystem: "enabled", triggered_subsystem: "triggered", enabled_triggered_subsystem: "enabled_triggered",
+    function_call_subsystem: "function", if_action_subsystem: "action", switch_case_action_subsystem: "case_action",
+    bus_creator: "bus", bus_selector: "select",
+  };
   // Defaults for new blocks, grouped as in the palette. Optional parameters (ts, reset)
   // are edited in the properties panel but not created by default.
   const CATALOG = [
@@ -46,6 +67,19 @@
         ],
         connections: [["in1", "out1"]],
       },
+    }],
+    ["Conditional & buses", {
+      enabled_subsystem: condSub("enabled"),
+      triggered_subsystem: condSub("triggered", { trigger: "rising" }),
+      enabled_triggered_subsystem: condSub("enabled_triggered", { trigger: "rising" }),
+      function_call_subsystem: condSub("triggered", { trigger: "function_call" }),
+      if: { inputs: 1, conditions: ["u1 > 0"], else: true },
+      if_action_subsystem: condSub("action"),
+      switch_case: { cases: [1, 2], default: true },
+      switch_case_action_subsystem: condSub("action"),
+      merge: { inputs: 2, y0: 0 },
+      bus_creator: { inputs: 2, names: [] },
+      bus_selector: { select: ["signal1"] },
     }],
     ["Math", {
       gain: { k: 1 },
@@ -134,6 +168,10 @@
     can_receive: "CAN receive", can_transmit: "CAN transmit",
     encoder: "Encoder", serial_receive: "Serial receive", serial_transmit: "Serial transmit",
     i2c_read: "I²C read", i2c_write: "I²C write", spi_read: "SPI read", spi_write: "SPI write",
+    enabled_subsystem: "Enabled subsystem", triggered_subsystem: "Triggered subsystem", enabled_triggered_subsystem: "Enabled & triggered",
+    function_call_subsystem: "Function-call subsystem", if: "If", if_action_subsystem: "If action subsystem",
+    switch_case: "Switch case", switch_case_action_subsystem: "Switch case action", merge: "Merge",
+    bus_creator: "Bus creator", bus_selector: "Bus selector",
   };
   // One line per block, for the palette's tooltips and search.
   const ABOUT = {
@@ -204,6 +242,17 @@
     i2c_write: "writes to a device on the I²C bus, DAC, display",
     spi_read: "reads a sensor or converter on the SPI bus, ADC",
     spi_write: "writes to a device on the SPI bus, DAC",
+    enabled_subsystem: "a subsystem that runs while its enable input is > 0; holds or resets its states and outputs otherwise",
+    triggered_subsystem: "a subsystem that runs once at each rising, falling or either edge of its trigger input, sample and hold",
+    enabled_triggered_subsystem: "runs at trigger edges while the enable input is > 0",
+    function_call_subsystem: "runs once each time a state machine sends its output event, function call",
+    if: "if / elseif / else on expressions of its inputs, picks an action subsystem",
+    if_action_subsystem: "runs while its if block's branch is chosen, then / else",
+    switch_case: "picks an action subsystem by the value of its input, case / default",
+    switch_case_action_subsystem: "runs while its switch case block's case is chosen",
+    merge: "passes on the output of the conditional subsystem that ran last",
+    bus_creator: "bundles signals into one bus with named elements, struct",
+    bus_selector: "picks named elements out of a bus",
   };
 
   // Block icons on a 24 × 24 grid; class "ax" is for axes and other faint lines.
@@ -279,12 +328,29 @@
     i2c_write: label("I²C", 9.5, 8) + path("M3 14h18M3 18.5h18M12 21.5v-2"),
     spi_read: label("SPI", 9.5, 8) + path("M3 13h18M3 16.5h18M3 20h18"),
     spi_write: label("SPI", 9.5, 8) + path("M3 13h18M3 16.5h18M3 20h18"),
+    enabled_subsystem: '<rect x="2.5" y="7" width="19" height="14" rx="1.5"/>' + path("M8 5.5h2.5V1.5h3v4H16"),
+    triggered_subsystem: '<rect x="2.5" y="7" width="19" height="14" rx="1.5"/>' + path("M7 5.5h5V1.5h5M10 3.5l2-2 2 2"),
+    enabled_triggered_subsystem: '<rect x="2.5" y="7" width="19" height="14" rx="1.5"/>' + path("M3.5 5.5h2V2h2.5v3.5h2M13 5.5h4V2h4M17 3.7l2-1.7 1.8 1.7"),
+    function_call_subsystem: '<rect x="2.5" y="7" width="19" height="14" rx="1.5"/>' + label("f()", 18, 9) + path("M12 1.5v4M10 3.5l2 2 2-2"),
+    if: path("M12 2.5 21.5 12 12 21.5 2.5 12z") + label("if", 15, 8.5),
+    if_action_subsystem: '<rect x="2.5" y="7" width="19" height="14" rx="1.5"/>' + label("if", 17.5, 8) + path("M12 1.5v4"),
+    switch_case: path("M2 12h5M7 12l5-7h9M7 12h14M7 12l5 7h9"),
+    switch_case_action_subsystem: '<rect x="2.5" y="7" width="19" height="14" rx="1.5"/>' + label("case", 17.5, 7) + path("M12 1.5v4"),
+    merge: path("M2 5h6l5 7M2 19h6l5-7M2 12h19M17.5 9 21 12l-3.5 3"),
+    bus_creator: path("M2 5h6l5 6M2 12h10M2 19h6l5-6") + '<path class="bus" d="M13 12h8"/>' + path("M18 9l3 3-3 3"),
+    bus_selector: '<path class="bus" d="M2 12h8"/>' + path("M10 12l5-6h7M10 12h12M10 12l5 6h7"),
+  };
+  // the palette's icon for each kind of conditional subsystem
+  const condKey = (b) => {
+    if (b.type !== "subsystem" || !b.control) return null;
+    if (b.control === "triggered") return b.trigger === "function_call" ? "function_call_subsystem" : "triggered_subsystem";
+    return b.control === "action" ? "if_action_subsystem" : `${b.control}_subsystem`;
   };
   /** The icon drawn inside a rectangular block, if it has one (the LED and the display show their value). */
-  const blockIcon = (b) => (b.type === "led" || b.type === "display" ? "" : ICONS[b.type] || "");
+  const blockIcon = (b) => (b.type === "led" || b.type === "display" ? "" : ICONS[condKey(b) || b.type] || "");
   const iconSvg = (type) => `<svg class="me-icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[type] || ICONS.subsystem}</svg>`;
   // blocks without a value worth reading show their icon in the diagram instead
-  const ICON_ONLY = new Set(["scope", "xy_scope", "terminator", "derivative", "inport", "outport", "product", "abs", "sign", "mux", "demux", "zoh", "state_space"]);
+  const ICON_ONLY = new Set(["scope", "xy_scope", "terminator", "derivative", "inport", "outport", "product", "abs", "sign", "mux", "demux", "zoh", "state_space", "merge"]);
   const DISCRETE = new Set(["unit_delay", "discrete_integrator", "zoh", "discrete_tf", "rate_limiter", "chart", "random_number"]);
   const isIntegrator = (b) => b.type === "integrator" || b.type === "limited_integrator";
   // parameters chosen from a list
@@ -298,8 +364,16 @@
     "led.style": [["onoff", "on/off"], ["levels", "a colour per value"]],
     distribution: [["normal", "normal (Gaussian)"], ["uniform", "uniform"]],
   };
+  // control ports of a conditional subsystem, on its top edge (after the data inputs)
+  const CTL_PORTS = { enabled: ["en"], triggered: ["trig"], enabled_triggered: ["en", "trig"], action: ["act"] };
+  const ctlPorts = (b) => (b.type === "subsystem" && b.control ? CTL_PORTS[b.control] || [] : []);
+  const TRIGGER_MARK = { rising: "↑", falling: "↓", either: "↕", function_call: "f()" };
+  // blocks whose output names are conditions or element names: as long as the block is wide
+  const ROUTE_LABELS = new Set(["if", "switch_case", "bus_selector"]);
+  const ifOuts = (b) => [...(b.conditions || []), ...(b.else !== false ? ["else"] : [])];
+  const caseOuts = (b) => [...(b.cases || []).map((c) => (Array.isArray(c) ? c.join(",") : String(c))), ...(b.default !== false ? ["default"] : [])];
   // a number or a vector (one value per element of a vector signal)
-  const isVals = (b, k) => (k === "value" && !b.type.endsWith("_in")) || (k === "x0" && b.type !== "rate_limiter" && b.type !== "state_space") || (k === "k" && b.type === "gain");
+  const isVals = (b, k) => (k === "value" && !b.type.endsWith("_in")) || (k === "y0" && b.type === "merge") || (k === "x0" && b.type !== "rate_limiter" && b.type !== "state_space") || (k === "k" && b.type === "gain");
   const PARAM_HINT = {
     signs: "one + or − per input, e.g. +-+",
     num: "coefficients, highest power first: 1 2",
@@ -324,6 +398,9 @@
     falling: "largest rate of decrease per second (negative)",
     width: "total play: the output moves once the input is width/2 away",
     inputs: "number of inputs",
+    "merge.y0": "the output before any of its subsystems has run",
+    "if.else": "add an else output, chosen when no condition is true",
+    "switch_case.default": "add a default output, chosen when no case matches",
     outputs: "number of equal parts the input vector is split into",
     data: "rows t u1 u2 …, e.g. 0 0; 1 2 — or a workspace variable (matrix or table)",
     file: "CSV file: time in the first column, a header line is allowed; relative to the model file",
@@ -387,7 +464,9 @@
       case "integrator": case "limited_integrator": return b.reset ? 3 : 1;
       case "variable_delay": case "xy_scope": return 2;
       case "signal_builder": case "random_number": return 0;
-      case "subsystem": return (b.blocks || []).filter((x) => x.type === "inport").length;
+      case "subsystem": return (b.blocks || []).filter((x) => x.type === "inport").length + ctlPorts(b).length;
+      case "if": return b.inputs ?? 1;
+      case "merge": case "bus_creator": return b.inputs ?? 2;
       case "library_block": return libPorts(b, "inport").length;
       case "from_workspace": case "from_file": return 0;
       case "digital_in": case "analog_in": case "encoder": return b.sim_input ? 1 : 0;
@@ -408,6 +487,9 @@
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
     if (b.type === "library_block") return libPorts(b, "outport").length;
     if (b.type === "demux") return b.outputs ?? 2;
+    if (b.type === "if") return ifOuts(b).length;
+    if (b.type === "switch_case") return caseOuts(b).length;
+    if (b.type === "bus_selector") return (b.select || []).length;
     if (b.type === "script") return (b.outputs || []).length;
     if (b.type === "chart") return (b.outputs || []).length + outEvents(b).length + (b.state_output ? 1 : 0);
     return 1;
@@ -423,8 +505,10 @@
     if (b.type === "chart") return [...(b.inputs || []), ...inEvents(b).map((e) => "⚡" + e.name)];
     if (b.type.endsWith("_transmit") || (b.type.endsWith("_receive") && b.sim_input)) return (b.signals || []).map((x) => x.name);
     if (b.type === "sum") return (String(b.signs).match(/[+-]/g) || []);
-    if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "inport").map((x) => x.id);
+    if (b.type === "subsystem") return [...b.blocks.filter((x) => x.type === "inport").map((x) => x.id), ...ctlPorts(b).map((p) => (p === "trig" ? TRIGGER_MARK[b.trigger || "rising"] : p))];
     if (b.type === "library_block") return libPorts(b, "inport");
+    if (b.type === "if") return Array.from({ length: b.inputs ?? 1 }, (_, i) => `u${i + 1}`);
+    if (b.type === "bus_creator") return Array.from({ length: b.inputs ?? 2 }, (_, i) => b.names?.[i] || "");
     return [];
   };
   const outLabels = (b) => {
@@ -434,6 +518,9 @@
     if (b.type.endsWith("_receive")) return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
     if (b.type === "script") return b.outputs || [];
     if (b.type === "chart") return [...(b.outputs || []), ...outEvents(b).map((e) => "⚡" + e.name), ...(b.state_output ? ["state"] : [])];
+    if (b.type === "if") return ifOuts(b);
+    if (b.type === "switch_case") return caseOuts(b);
+    if (b.type === "bus_selector") return b.select || [];
     return [];
   };
   const vfmt = (v) => (Array.isArray(v) ? `[${v.map(fmt).join(" ")}]` : fmt(v));
@@ -511,7 +598,12 @@
       case "quantizer": return `q = ${fmt(b.interval)}`;
       case "backlash": return `play ${fmt(b.width)}`;
       case "rate_limiter": return `+${fmt(b.rising ?? 1)}/${fmt(b.falling ?? -1)} /s`;
-      case "subsystem": return `${b.blocks.length} blocks`;
+      case "subsystem": return b.control ? `${b.control === "triggered" && b.trigger === "function_call" ? "function call" : b.control.replace("_", " & ")}${b.control.includes("trig") && b.trigger !== "function_call" ? " " + TRIGGER_MARK[b.trigger || "rising"] : ""}` : `${b.blocks.length} blocks`;
+      case "if": return "";
+      case "switch_case": return "";
+      case "merge": return "";
+      case "bus_creator": return "→ bus";
+      case "bus_selector": return "bus →";
       case "library_block": return libSummary(b);
       case "digital_in": case "digital_out": case "analog_in": return b.pin || "no pin";
       case "pwm_out": return `${b.pin || "no pin"} ${b.frequency >= 1000 ? fmt(b.frequency / 1000) + "k" : fmt(b.frequency ?? 20000)}Hz`;
@@ -650,16 +742,17 @@
   // ------------------------------------------------------------ layout
   const W = 110, MIN_W = 60; // automatic and smallest width
   // blocks with named ports keep the ports below the title line
-  const headerH = (b) => (inLabels(b).length > 1 || outLabels(b).length > 1 ? 20 : 0);
+  // (the control ports of a conditional subsystem are on its top edge: not counted)
+  const headerH = (b) => (inLabels(b).length - ctlPorts(b).length > 1 || outLabels(b).length > 1 ? 20 : 0);
   // `size: [width, height]` is set by dragging a corner; the ports always fit
   // `rotation` (90, 180, 270) turns the ports a quarter turn at a time, clockwise; names
   // and icons stay upright
   const rotOf = (b) => ((((b.rotation || 0) % 360) + 360) % 360) - ((((b.rotation || 0) % 360) + 360) % 90);
   const vertical = (b) => rotOf(b) % 180 !== 0;
   const isTri = (b) => b.type === "gain" && b.shape === "triangle";
-  const DEFAULT_W = { led: 60, library_block: 140 };
-  const portsLen = (b) => 20 * Math.max(nInputs(b), nOutputs(b)) + 14;
-  const minH = (b) => Math.max(b.type === "library_block" ? 64 : 46, (vertical(b) ? 0 : portsLen(b)) + headerH(b));
+  const DEFAULT_W = { led: 60, library_block: 140, if: 110, bus_selector: 110 };
+  const portsLen = (b) => 20 * Math.max(nInputs(b) - ctlPorts(b).length, nOutputs(b)) + 14;
+  const minH = (b) => Math.max(b.type === "library_block" ? 64 : ctlPorts(b).length ? 56 : 46, (vertical(b) ? 0 : portsLen(b)) + headerH(b));
   const minW = (b) => Math.max(MIN_W, vertical(b) ? portsLen(b) : 0);
   // Sum, Gain and Product can be drawn round (`shape: "circle"`): a round block takes its
   // second and third inputs on its bottom and top (`second_in: "top"` swaps them)
@@ -674,10 +767,12 @@
   const ROT_SIDE = { left: ["left", "top", "right", "bottom"], top: ["top", "right", "bottom", "left"], right: ["right", "bottom", "left", "top"], bottom: ["bottom", "left", "top", "right"] };
   /** Where port k (`dir` "in" or "out") sits on the block: [x, y, side], the side the wire meets. */
   function portAt(b, dir, k) {
-    const w = blockW(b), h = blockH(b), n = dir === "in" ? nInputs(b) : nOutputs(b);
+    const w = blockW(b), h = blockH(b), nc = dir === "in" ? ctlPorts(b).length : 0, n = (dir === "in" ? nInputs(b) : nOutputs(b)) - nc;
     // the side before turning, and the place along it (0 … 1: top to bottom, left to right)
     let side = dir === "in" ? "left" : "right";
     let f = vertical(b) ? (k + 0.5) / Math.max(1, n) : portY(b, k, n) / h;
+    // the control ports of a conditional subsystem sit on its top edge
+    if (k >= n) { side = "top"; f = (k - n + 1) / (nc + 1); }
     if (isRound(b) || isTri(b)) f = 0.5;
     if (dir === "in" && isRound(b)) side = roundSide(b, k);
     side = ROT_SIDE[side][rotOf(b) / 90];
@@ -793,6 +888,7 @@
             <defs>
               <pattern id="meGrid" width="20" height="20" patternUnits="userSpaceOnUse"><circle class="me-grid-dot" cx="1" cy="1" r="1"></circle></pattern>
               <marker id="meArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="me-arrow" d="M0,0 L10,5 L0,10 z"></path></marker>
+              <marker id="meArrowBus" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="3.2" markerHeight="3.2" orient="auto-start-reverse"><path class="me-arrow" d="M0,0 L10,5 L0,10 z"></path></marker>
             </defs>
             <g class="me-view"><rect class="me-bg" x="-50000" y="-50000" width="100000" height="100000" fill="url(#meGrid)"></rect><g class="me-wires"></g><g class="me-blocks"></g><g class="me-temp"></g></g>
           </svg>
@@ -994,6 +1090,33 @@
     tuningButtons();
     tuneSync();
     rtSync();
+    checkBuses();
+  }
+
+  // Which wires carry buses (drawn thick): asked of the kernel after each change.
+  let busTimer = null;
+  function checkBuses() {
+    clearTimeout(busTimer);
+    const model = st.model;
+    busTimer = setTimeout(() => {
+      if (st.model !== model || !JSON.stringify(model).includes('"bus_')) {
+        if (st.buses?.size) { st.buses = new Set(); st.busNames = []; renderDiagram(); }
+        return;
+      }
+      call("check_model", { model }).then((r) => {
+        const next = new Set(r.buses || []);
+        const same = st.buses && next.size === st.buses.size && [...next].every((x) => st.buses.has(x));
+        st.busNames = r.bus_elements || [];
+        if (!same && st.model === model) { st.buses = next; renderDiagram(); }
+      }, () => {});
+    }, 250);
+  }
+  /** The flattened name of the signal at output `port` of block `sb` in the open diagram. */
+  function wireSig(sb, port) {
+    const pre = st.stack.length ? st.stack.join("__") + "__" : "";
+    const inner = sb.type === "subsystem" ? sb.blocks.filter((x) => x.type === "outport").map((x) => x.id) : sb.type === "library_block" ? libPorts(sb, "outport") : null;
+    if (inner) return inner[port - 1] ? `${pre}${sb.id}__${inner[port - 1]}` : null;
+    return pre + sb.id + (nOutputs(sb) > 1 ? `:${port}` : "");
   }
 
   function renderCrumbs() {
@@ -1028,7 +1151,8 @@
       const obs = d.blocks.filter((x) => x !== sb && x !== tb).map(blockRect);
       const p = wireBetween(sb, a.port - 1, tb, b.port - 1, obs, [blockRect(sb), blockRect(tb)]);
       const sel = st.sel && st.sel.kind === "wire" && st.sel.index === i;
-      svgEl("path", { d: p, class: "me-wire" + (sel ? " selected" : ""), "marker-end": "url(#meArrow)" }, gw);
+      const bus = st.buses?.has(wireSig(sb, a.port));
+      svgEl("path", { d: p, class: "me-wire" + (sel ? " selected" : "") + (bus ? " bus" : ""), "marker-end": bus ? "url(#meArrowBus)" : "url(#meArrow)" }, gw);
       svgEl("path", { d: p, class: "me-wire-hit", "data-wire": i }, gw);
       const lp = linPoint(linSignal(s));
       if (lp && !badges.has(normSig(s))) badges.set(normSig(s), { at: outPort(sb, a.port - 1), lp, i });
@@ -1120,19 +1244,24 @@
       const il = inLabels(b), ol = outLabels(b);
       for (let k = 0; k < nInputs(b); k++) {
         const [x, y, side] = inXY(b, k);
-        svgEl("circle", { class: "me-port in" + (usedIn.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: x, cy: y, r: 5, "data-port": "in", "data-k": k }, g);
+        const ctl = k >= nInputs(b) - ctlPorts(b).length;
+        svgEl("circle", { class: "me-port in" + (ctl ? " ctl" : "") + (usedIn.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: x, cy: y, r: 5, "data-port": "in", "data-k": k }, g);
         if (round) {
           // the signs of a round sum sit just outside, next to their inputs
           if (b.type !== "sum") continue;
           const at = side === "top" ? { x: x + 8, y: -4 } : side === "bottom" ? { x: x + 8, y: y + 12 } : side === "right" ? { x: x + 6, y: y - 7 } : { x: -6, y: y - 7, "text-anchor": "end" };
           const t = svgEl("text", { class: "sign", ...at }, g);
           t.textContent = il[k] === "-" ? "−" : "+";
+        } else if (ctl) {
+          // a control port's name sits outside, beside the wire that comes in from above
+          const at = side === "top" ? { x: x + 7, y: y - 5 } : side === "bottom" ? { x: x + 7, y: y + 13 } : side === "left" ? { x: x - 7, y: y - 6, "text-anchor": "end" } : { x: x + 7, y: y - 6 };
+          svgEl("text", { class: "plabel ctl", ...at }, g).textContent = il[k];
         } else if (il[k] && nInputs(b) > 1) portLabel(g, x, y, side, il[k]);
       }
       for (let k = 0; k < nOutputs(b); k++) {
         const [x, y, side] = portAt(b, "out", k);
         svgEl("circle", { class: "me-port out" + (usedOut.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: x, cy: y, r: 5, "data-port": "out", "data-k": k }, g);
-        if (ol[k] && nOutputs(b) > 1) portLabel(g, x, y, side, ol[k]);
+        if (ol[k] && nOutputs(b) > 1) portLabel(g, x, y, side, ol[k], ROUTE_LABELS.has(b.type) ? Math.max(6, Math.round((blockW(b) - 30) / 5.7)) : 6);
       }
       if (sel) {
         for (const c of ["nw", "ne", "sw", "se"]) {
@@ -1193,9 +1322,9 @@
   }
 
   /** A port's name, just inside the block next to the port. */
-  function portLabel(g, x, y, side, text) {
+  function portLabel(g, x, y, side, text, max = 6) {
     const at = side === "left" ? { x: x + 8, y: y + 3 } : side === "right" ? { x: x - 8, y: y + 3, "text-anchor": "end" } : side === "top" ? { x, y: y + 13, "text-anchor": "middle" } : { x, y: y - 5, "text-anchor": "middle" };
-    svgEl("text", { class: "plabel", ...at }, g).textContent = clip(text, 6);
+    svgEl("text", { class: "plabel", ...at }, g).textContent = clip(text, max);
   }
   /** The latest values of a display or LED block from the running or finished simulation. */
   const sinkValues = (b) => st.values?.[[...st.stack, b.id].join("__")] || null;
@@ -1573,6 +1702,73 @@
     render();
   }
 
+  // ------------------------------------------------------------ conditional subsystems, buses
+  const COND_KEYS = ["control", "trigger", "reset_states", "reset_outputs", "initial_outputs", "conditions", "cases", "names", "select"];
+  /** The kind of a (conditional) subsystem, its trigger and what it does while it does not run. */
+  function condProps(box, b, d) {
+    field(box, "Runs", b.control || "", (v) => mutate(() => {
+      setOrDelete(b, "control", v || undefined);
+      if (v === "triggered" || v === "enabled_triggered") b.trigger = b.trigger || "rising";
+      else delete b.trigger;
+      if (!v || v === "triggered") delete b.reset_states;
+      if (!v) { delete b.reset_outputs; delete b.initial_outputs; }
+      prune(d);
+    }), {
+      options: [["", "always (plain subsystem)"], ["enabled", "while enabled (en > 0)"], ["triggered", "at trigger events"], ["enabled_triggered", "at trigger events while enabled"], ["action", "when chosen by an if or switch case block"]],
+      hint: b.control ? "The control ports are on the top edge." : undefined,
+    });
+    if (!b.control) return;
+    if (b.control.includes("trig")) {
+      field(box, "Trigger", b.trigger || "rising", (v) => mutate(() => (b.trigger = v)), {
+        options: [["rising", "rising edge ↑"], ["falling", "falling edge ↓"], ["either", "either edge ↕"], ["function_call", "function call: each change (a chart's output event)"]],
+        hint: "An edge is a zero crossing of the trigger signal; a function call runs once each time the signal changes, such as the count of a state machine's output event.",
+      });
+    }
+    if (b.control !== "triggered") {
+      field(box, "States when it runs again", b.reset_states ? "reset" : "held", (v) => mutate(() => setOrDelete(b, "reset_states", v === "reset" || undefined)), {
+        options: [["held", "held (continue)"], ["reset", "reset to their initial values"]],
+      });
+    }
+    field(box, "Outputs when not running", b.reset_outputs ? "reset" : "held", (v) => mutate(() => setOrDelete(b, "reset_outputs", v === "reset" || undefined)), {
+      options: [["held", "held at their last value"], ["reset", "reset to the initial outputs"]],
+    });
+    field(box, "Initial outputs", vecText(b.initial_outputs ?? []), (s) => {
+      const v = s.trim() ? parseVec(s) : [];
+      mutate(() => setOrDelete(b, "initial_outputs", v));
+    }, { placeholder: "0", hint: "one value per outport, or one for all: the outputs before the first run (and while not running, if reset)" });
+  }
+  /** The lists of the if, switch case and bus blocks: one entry per line. */
+  function routeProps(box, b, d) {
+    const lines = (s) => s.split(/\n/).map((x) => x.trim()).filter(Boolean);
+    if (b.type === "if") {
+      field(box, "Conditions", (b.conditions || []).join("\n"), (s) => {
+        const v = lines(s);
+        if (!v.length) throw new Error("at least one condition");
+        mutate(() => { b.conditions = v; prune(d); });
+      }, { textarea: 3, hint: "one per line: if, elseif, … — expressions of u1, u2, … such as u1 > 0 && u2 <= 3 (also ~= ! || abs min max floor round). Each has an output; else is the last." });
+    } else if (b.type === "switch_case") {
+      field(box, "Cases", (b.cases || []).map((c) => (Array.isArray(c) ? c.join(" ") : String(c))).join("\n"), (s) => {
+        const v = lines(s).map((l) => { const r = parseVec(l); if (!r.length || r.some((x) => !Number.isInteger(x))) throw new Error("whole numbers"); return r.length === 1 ? r[0] : r; });
+        if (!v.length) throw new Error("at least one case");
+        mutate(() => { b.cases = v; prune(d); });
+      }, { textarea: 3, hint: "one case per line: a whole number, or several such as 1 2; the input is truncated to a whole number. Each case has an output; default is the last." });
+    } else if (b.type === "bus_creator") {
+      field(box, "Element names", (b.names || []).join(", "), (s) => {
+        const v = s.split(/[\s,]+/).filter(Boolean);
+        if (v.some((x) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(x))) throw new Error("names: letters, digits and _");
+        if (new Set(v).size !== v.length) throw new Error("the names must differ");
+        mutate(() => setOrDelete(b, "names", v));
+      }, { placeholder: "the source blocks' names", hint: "one per input, in order; an empty list names each element after the block it comes from. A bus as input becomes a nested bus." });
+    } else if (b.type === "bus_selector") {
+      field(box, "Elements", (b.select || []).join("\n"), (s) => {
+        const v = lines(s);
+        if (!v.length) throw new Error("at least one element");
+        if (v.some((x) => !/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(x))) throw new Error("names such as speed or motion.pos");
+        mutate(() => { b.select = v; prune(d); });
+      }, { textarea: 3, hint: "one per line, an output each; an element of a nested bus as motion.pos" + (st.busNames?.length ? ". This model's bus elements: " + st.busNames.join(", ") : "") });
+    }
+  }
+
   function renderProps() {
     const box = st.root.querySelector(".me-props");
     box.innerHTML = "";
@@ -1606,8 +1802,10 @@
       if (b.type.startsWith("serial_")) serialProps(box, b, d);
       if (b.type.startsWith("can_")) canProps(box, b, d);
       if (b.type.startsWith("i2c_") || b.type.startsWith("spi_")) busProps(box, b, d);
+      if (b.type === "subsystem") condProps(box, b, d);
+      if (["if", "switch_case", "bus_creator", "bus_selector"].includes(b.type)) routeProps(box, b, d);
       // edited above
-      const own = new Set([...(b.type === "led" ? ["colors"] : []), "reset",
+      const own = new Set([...(b.type === "led" ? ["colors"] : []), "reset", ...COND_KEYS,
         ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
         ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
@@ -2112,8 +2310,8 @@
     if (type.startsWith("lib:")) return addLibraryBlock(type.slice(4), x, y);
     const d = diagram();
     const def = JSON.parse(JSON.stringify(DEFAULTS[type] || {}));
-    const base = type === "inport" ? "in" : type === "outport" ? "out" : type;
-    const b = Object.assign({ id: uniqueId(d, base), pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10], type }, def);
+    const base = type === "inport" ? "in" : type === "outport" ? "out" : PALETTE_ID[type] || type;
+    const b = Object.assign({ id: uniqueId(d, base), pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10], type: PALETTE_TYPE[type] || type }, def);
     mutate(() => { d.blocks.push(b); st.sel = { kind: "block", id: b.id }; });
   }
   function deleteSelection() {
@@ -3696,10 +3894,10 @@
             const type = String(op.type || "");
             line.text = `Add ${LABEL[type] || type}${op.id ? ` “${op.id}”` : ""}${where}${Object.keys(params).length ? ` (${showParams(params)})` : ""}`;
             if (!DEFAULTS[type]) throw new Error(`unknown block type “${type}”`);
-            const id = op.id ? String(op.id) : uniqueId(d, type);
+            const id = op.id ? String(op.id) : uniqueId(d, PALETTE_ID[type] || type);
             if (!ID_RE.test(id) || id.includes("__")) throw new Error(`“${id}” is not a valid name`);
             if (find(id)) throw new Error(`a block “${id}” exists already`);
-            const b = Object.assign({ id, type }, JSON.parse(JSON.stringify(DEFAULTS[type])), JSON.parse(JSON.stringify(params)));
+            const b = Object.assign({ id, type: PALETTE_TYPE[type] || type }, JSON.parse(JSON.stringify(DEFAULTS[type])), JSON.parse(JSON.stringify(params)));
             for (const k of Object.keys(b)) if (b[k] === null) delete b[k];
             if (type === "script" || type === "chart") line.warn = "runs Numera code when the diagram is simulated";
             d.blocks.push(b);

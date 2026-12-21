@@ -121,6 +121,16 @@ pub fn save_logged(model: &Model, r: &SimResult, mut it: Option<&mut Interpreter
                     return Err(format!("{id}: `{name}` is not a valid variable name"));
                 }
                 let Some(it) = it.as_deref_mut() else { continue };
+                let prefix = format!("{id}.");
+                if !names.is_empty() && names.iter().all(|n| n.starts_with(&prefix)) {
+                    // a bus: a struct with the time and one field per element
+                    let paths: Vec<&str> = names.iter().map(|n| &n[prefix.len()..]).collect();
+                    let mut v = bus_struct(&paths, &cols);
+                    v.insert(0, ("time".to_string(), Value::Num(Matrix::col_vec(r.t.clone()))));
+                    it.set_var(name, numera_core::containers::struct_val(numera_core::containers::StructArray::scalar(v)));
+                    done.push(format!("{name} (a struct with the bus elements) in the workspace"));
+                    continue;
+                }
                 let mut m = Matrix::zeros(r.t.len(), 1 + cols.len());
                 for (row, t) in r.t.iter().enumerate() {
                     m.set(row, 0, *t);
@@ -153,6 +163,40 @@ pub fn save_logged(model: &Model, r: &SimResult, mut it: Option<&mut Interpreter
         }
     }
     Ok(done)
+}
+
+/// The fields of a logged bus: element paths `a`, `b.c`, `v[2]` with their columns; a
+/// vector element is a matrix with one column per element, a nested bus a struct.
+fn bus_struct(paths: &[&str], cols: &[&Vec<f64>]) -> Vec<(String, Value)> {
+    let mut fields: Vec<(String, Vec<usize>)> = Vec::new();
+    for (k, p) in paths.iter().enumerate() {
+        let head = p.split(['.', '[']).next().unwrap_or(p);
+        match fields.iter_mut().find(|f| f.0 == head) {
+            Some(f) => f.1.push(k),
+            None => fields.push((head.to_string(), vec![k])),
+        }
+    }
+    fields
+        .into_iter()
+        .map(|(head, ks)| {
+            let rest: Vec<&str> = ks.iter().map(|&k| &paths[k][head.len()..]).collect();
+            let value = if rest.iter().all(|r| r.starts_with('.')) {
+                let sub: Vec<&str> = rest.iter().map(|r| &r[1..]).collect();
+                let sub_cols: Vec<&Vec<f64>> = ks.iter().map(|&k| cols[k]).collect();
+                numera_core::containers::struct_val(numera_core::containers::StructArray::scalar(bus_struct(&sub, &sub_cols)))
+            } else {
+                let n = cols.first().map_or(0, |c| c.len());
+                let mut m = Matrix::zeros(n, ks.len());
+                for (c, &k) in ks.iter().enumerate() {
+                    for (row, &v) in cols[k].iter().enumerate().take(n) {
+                        m.set(row, c, v);
+                    }
+                }
+                Value::Num(m)
+            };
+            (head, value)
+        })
+        .collect()
 }
 
 /// Parse a model from JSON text. Parameters written as expressions (see [`prepare_model`])

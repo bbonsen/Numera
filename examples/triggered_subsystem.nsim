@@ -1,0 +1,44 @@
+{
+  "name": "triggered_subsystem",
+  "dt": 0.01,
+  "t_end": 5,
+  "solver": "rk4",
+  "blocks": [
+    {"id": "signal", "pos": [40, 40], "type": "sine", "frequency": 0.3, "amplitude": 2},
+    {"id": "clock", "pos": [40, 180], "type": "pulse", "period": 0.5, "duty": 0.5, "amplitude": 1},
+    {"id": "hold", "pos": [260, 40], "type": "subsystem", "control": "triggered", "trigger": "rising", "blocks": [
+        {"id": "u", "pos": [40, 60], "type": "inport"},
+        {"id": "y", "pos": [200, 60], "type": "outport"}
+      ], "connections": [["u", "y"]] },
+    {"id": "edges", "pos": [260, 200], "type": "subsystem", "control": "triggered", "trigger": "either", "blocks": [
+        {"id": "one", "pos": [40, 40], "type": "constant", "value": 1},
+        {"id": "s", "pos": [180, 60], "type": "sum", "signs": "++"},
+        {"id": "d", "pos": [180, 160], "type": "unit_delay"},
+        {"id": "n", "pos": [320, 60], "type": "outport"}
+      ], "connections": [["one", "s:1"], ["d", "s:2"], ["s", "d"], ["s", "n"]] },
+    {"id": "gate", "pos": [40, 320], "type": "step", "time": 2.5, "before": 0, "after": 1},
+    {"id": "gated", "pos": [260, 340], "type": "subsystem", "control": "enabled_triggered", "trigger": "rising", "blocks": [
+        {"id": "one", "pos": [40, 40], "type": "constant", "value": 1},
+        {"id": "s", "pos": [180, 60], "type": "sum", "signs": "++"},
+        {"id": "d", "pos": [180, 160], "type": "unit_delay"},
+        {"id": "n", "pos": [320, 60], "type": "outport"}
+      ], "connections": [["one", "s:1"], ["d", "s:2"], ["s", "d"], ["s", "n"]] },
+    {"id": "mx", "pos": [460, 60], "type": "mux", "inputs": 2},
+    {"id": "samples", "pos": [580, 60], "type": "scope"},
+    {"id": "mx2", "pos": [460, 260], "type": "mux", "inputs": 2},
+    {"id": "counts", "pos": [580, 260], "type": "scope"}
+  ],
+  "connections": [
+    ["signal", "hold:1"],
+    ["clock", "hold:2"],
+    ["clock", "edges:1"],
+    ["gate", "gated:1"],
+    ["clock", "gated:2"],
+    ["signal", "mx:1"],
+    ["hold", "mx:2"],
+    ["mx", "samples"],
+    ["edges", "mx2:1"],
+    ["gated", "mx2:2"],
+    ["mx2", "counts"]
+  ]
+}

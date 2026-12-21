@@ -1,0 +1,35 @@
+{
+  "name": "switch_case",
+  "dt": 0.01,
+  "t_end": 6,
+  "solver": "rk4",
+  "blocks": [
+    {"id": "mode", "pos": [40, 160], "type": "ramp", "slope": 1},
+    {"id": "select", "pos": [200, 140], "type": "switch_case", "cases": [1, [2, 3]], "default": true},
+    {"id": "slow", "pos": [400, 40], "type": "subsystem", "control": "action", "blocks": [
+        {"id": "c", "pos": [40, 60], "type": "constant", "value": 10},
+        {"id": "y", "pos": [200, 60], "type": "outport"}
+      ], "connections": [["c", "y"]] },
+    {"id": "fast", "pos": [400, 180], "type": "subsystem", "control": "action", "blocks": [
+        {"id": "c", "pos": [40, 60], "type": "constant", "value": 20},
+        {"id": "y", "pos": [200, 60], "type": "outport"}
+      ], "connections": [["c", "y"]] },
+    {"id": "other", "pos": [400, 320], "type": "subsystem", "control": "action", "reset_states": true, "blocks": [
+        {"id": "one", "pos": [40, 60], "type": "constant", "value": 1},
+        {"id": "i", "pos": [180, 60], "type": "discrete_integrator", "k": 1, "ts": 0.01},
+        {"id": "y", "pos": [320, 60], "type": "outport"}
+      ], "connections": [["one", "i"], ["i", "y"]] },
+    {"id": "m", "pos": [600, 180], "type": "merge", "inputs": 3, "y0": 0},
+    {"id": "view", "pos": [720, 180], "type": "scope"}
+  ],
+  "connections": [
+    ["mode", "select"],
+    ["select:1", "slow"],
+    ["select:2", "fast"],
+    ["select:3", "other"],
+    ["slow", "m:1"],
+    ["fast", "m:2"],
+    ["other", "m:3"],
+    ["m", "view"]
+  ]
+}

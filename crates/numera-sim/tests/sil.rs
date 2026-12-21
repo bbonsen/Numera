@@ -388,3 +388,14 @@ fn generated_c_matches_simulation_conditional_subsystems_and_buses() {
         }
     }
 }
+
+/// The phase 6 example models: their generated C matches the simulator.
+#[test]
+fn generated_c_matches_simulation_conditional_examples() {
+    for name in ["enabled_subsystem", "triggered_subsystem", "function_call", "if_action", "switch_case", "buses"] {
+        let text = std::fs::read_to_string(format!("{}/../../examples/{name}.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        // the C harness prints outports: watch what the scopes show
+        let text = text.replace(r#""type": "scope""#, r#""type": "outport""#);
+        check_sil(&parse_model(&text).unwrap(), &format!("example_{name}"));
+    }
+}

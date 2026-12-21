@@ -1,0 +1,38 @@
+{
+  "name": "buses",
+  "dt": 0.01,
+  "t_end": 5,
+  "solver": "rk4",
+  "blocks": [
+    {"id": "accel", "pos": [40, 40], "type": "step", "time": 1, "before": 0, "after": 1},
+    {"id": "speed", "pos": [200, 40], "type": "integrator"},
+    {"id": "pos", "pos": [340, 40], "type": "integrator"},
+    {"id": "motion", "pos": [480, 60], "type": "bus_creator", "inputs": 2, "names": ["speed", "pos"]},
+    {"id": "temp", "pos": [340, 180], "type": "sine", "frequency": 0.2, "amplitude": 5, "bias": 20},
+    {"id": "vehicle", "pos": [620, 120], "type": "bus_creator", "inputs": 2, "names": ["motion", "temp"]},
+    {"id": "controller", "pos": [780, 100], "type": "subsystem", "blocks": [
+        {"id": "bus", "pos": [40, 60], "type": "inport"},
+        {"id": "pick", "pos": [180, 60], "type": "bus_selector", "select": ["motion.speed", "temp"]},
+        {"id": "k", "pos": [340, 40], "type": "gain", "k": 0.5},
+        {"id": "hot", "pos": [340, 120], "type": "relational", "op": ">"},
+        {"id": "limit", "pos": [200, 180], "type": "constant", "value": 24},
+        {"id": "cmd", "pos": [480, 40], "type": "outport"},
+        {"id": "alarm", "pos": [480, 120], "type": "outport"}
+      ], "connections": [["bus", "pick"], ["pick:1", "k"], ["k", "cmd"], ["pick:2", "hot:1"], ["limit", "hot:2"], ["hot", "alarm"]] },
+    {"id": "all", "pos": [780, 280], "type": "scope"},
+    {"id": "cmd", "pos": [1000, 80], "type": "scope"},
+    {"id": "alarm", "pos": [1000, 180], "type": "scope"}
+  ],
+  "connections": [
+    ["accel", "speed"],
+    ["speed", "pos"],
+    ["speed", "motion:1"],
+    ["pos", "motion:2"],
+    ["motion", "vehicle:1"],
+    ["temp", "vehicle:2"],
+    ["vehicle", "controller"],
+    ["vehicle", "all"],
+    ["controller:1", "cmd"],
+    ["controller:2", "alarm"]
+  ]
+}
