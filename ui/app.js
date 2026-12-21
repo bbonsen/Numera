@@ -825,8 +825,23 @@ $("#filesList").addEventListener("keydown", (e) => {
   }
 });
 
+/** Settings live in their own dialog (File ▸ Settings…); `section` scrolls to a part of it. */
+function openSettings(section) {
+  const d = $("#settingsDialog");
+  if (!d.open) d.showModal();
+  const part = section && document.getElementById(section);
+  if (part) {
+    part.scrollIntoView({ block: "start" });
+    setTimeout(() => part.querySelector("select, input")?.focus(), 50);
+  }
+}
+$("#settingsClose").addEventListener("click", () => $("#settingsDialog").close());
+$("#settingsDialog").addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); }); // outside the box
+$("#btnSettings").addEventListener("click", () => openSettings());
+
 function showTab(name) {
-  if (!document.getElementById(`panel-${name}`)) name = "vars";
+  if (name === "settings") return openSettings();
+  if (!document.querySelector(`.sidebar #panel-${name}`)) name = "vars";
   document.querySelectorAll(".tab").forEach((x) => { x.classList.toggle("active", x.dataset.tab === name); x.setAttribute("aria-selected", x.dataset.tab === name); });
   document.querySelectorAll(".sidebar .panel").forEach((p) => p.classList.toggle("hidden", p.id !== `panel-${name}`));
   try { localStorage.setItem("numera.tab", name); } catch {}
@@ -918,7 +933,7 @@ $("#btnClearConsole").addEventListener("click", () => ($("#consoleLog").innerHTM
 
 // ---------------------------------------------------------------- editor & console visibility
 // The settings `showEditor` / `showConsole` hold the state; the View menu and the Settings
-// tab change it, and opening a file or running a command brings back what it needs.
+// dialog change it, and opening a file or running a command brings back what it needs.
 function showPane(key) {
   if (!window.NumeraSettings.get(key)) window.NumeraSettings.set(key, true);
 }
@@ -987,12 +1002,13 @@ $("#btnHelp").addEventListener("click", () => window.NumeraHelp?.open());
 onAppEvent("open-help", (page) => window.NumeraHelp?.open(page));
 window.NumeraHelp?.onRun((code) => consoleRun(code.trim()));
 
-// for the Settings tab (settings.js)
+// for the Settings dialog (settings.js)
 window.NumeraApp = {
   currentFolder: async () => files.path || (await call("list_dir", {}).catch(() => ({}))).path || "",
   pickFolder: TAURI ? () => TAURI.dialog.open({ directory: true, multiple: false }) : null,
   // for the AI assistant (chat.js)
   showTab,
+  openSettings,
   chatContext,
   insertCode(code) {
     if (document.body.dataset.view === "model") ModelView.show("notebook");
@@ -1058,6 +1074,7 @@ function fileCommand(cmd) {
   else if (cmd === "save") save(false);
   else if (cmd === "save-as") save(true);
   else if (cmd === "export") exportDocument();
+  else if (cmd === "settings") openSettings();
   else if (cmd === "clear-recent") setRecent([]);
   else if (cmd.startsWith("recent:")) openPath(cmd.slice("recent:".length));
   lastCommandAt = performance.now(); // a question to the user may have taken a while
@@ -1096,6 +1113,10 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     return runAll();
   }
+  if (e.key === "," && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    return fileCommand("settings");
+  }
   const cmd = k === "s" ? (e.shiftKey ? "save-as" : "save") : k === "o" ? "open" : k === "n" ? (e.shiftKey ? "new-script" : "new") : k === "e" ? "toggle-view" : null;
   if (!cmd) return;
   e.preventDefault();
@@ -1128,7 +1149,7 @@ function paletteCommands() {
     ["Clear the console", "", () => ($("#consoleLog").innerHTML = "")],
     ["Variables", "", () => { S.set("showSidebar", true); showTab("vars"); }],
     ["Files", "", () => { S.set("showSidebar", true); showTab("files"); }],
-    ["Settings", "", () => { S.set("showSidebar", true); showTab("settings"); }],
+    ["Settings", "Ctrl/⌘ ,", () => openSettings()],
     ["Help and function reference", "F1", () => window.NumeraHelp?.open()],
   ].map(([label, keys, run]) => ({ label, keys, run }));
   for (const d of docs) if (d !== nb) list.push({ label: `Go to ${docName(d)}`, keys: "", run: () => switchTo(d), tab: true });
@@ -1216,7 +1237,7 @@ window.addEventListener("beforeunload", (e) => { if (docs.some((d) => d.dirty) &
     if (last) await call("list_dir", { path: last }).then((r) => (files.path = r.path), () => {});
     let tab = "vars";
     try { tab = localStorage.getItem("numera.tab") || "vars"; } catch {}
-    if (tab !== "vars") showTab(tab);
+    if (tab !== "vars" && tab !== "settings") showTab(tab);
     logConsole("info", "Numera ready. Type commands here, or write a notebook above. Press F1 or type doc for help.");
   } catch (e) {
     started = true;

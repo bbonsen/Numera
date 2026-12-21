@@ -492,3 +492,12 @@ button.icon-btn.primary:hover { background: var(--accent); color: #fff; filter: 
 .palette li[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); }
 .palette li.none { color: var(--muted); cursor: default; }
 .palette kbd { font: 11.5px var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; background: var(--bg); }
+
+/* File ▸ Settings…: a dialog of its own */
+.settings-dialog { border: 1px solid var(--line); border-radius: 12px; padding: 0; width: min(520px, 94vw); max-height: min(720px, 88vh); background: var(--panel); color: var(--text); box-shadow: 0 16px 48px rgba(0,0,0,.35); }
+.settings-dialog[open] { display: flex; flex-direction: column; }
+.settings-dialog::backdrop { background: rgba(0,0,0,.3); }
+.settings-dialog header { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px 10px 18px; border-bottom: 1px solid var(--line); }
+.settings-dialog h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; font-weight: 650; }
+.settings-dialog h2 .icon { width: 18px; height: 18px; color: var(--muted); }
+.settings-dialog #panel-settings { overflow: auto; padding: 14px 18px 16px; min-height: 0; }

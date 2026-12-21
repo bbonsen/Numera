@@ -422,11 +422,7 @@
   }
 
   function openSettings() {
-    window.NumeraSettings?.set("showSidebar", true);
-    window.NumeraApp?.showTab?.("settings");
-    const fs = document.getElementById("aiSettings");
-    fs?.scrollIntoView({ block: "start", behavior: "smooth" });
-    setTimeout(() => fs?.querySelector("select, input")?.focus(), 250);
+    window.NumeraApp?.openSettings?.("aiSettings");
   }
 
   function toggle(on) {

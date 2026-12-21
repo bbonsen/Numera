@@ -1,4 +1,4 @@
-// Numera settings: stored in localStorage, applied at once, shown in the sidebar's Settings tab.
+// Numera settings: stored in localStorage, applied at once, shown in the Settings dialog (File ▸ Settings…).
 //
 // Loaded without `defer` in <head>, so the theme and font sizes are set before the page is
 // drawn (no flash of the wrong theme). The panel itself is built once the DOM is ready.
