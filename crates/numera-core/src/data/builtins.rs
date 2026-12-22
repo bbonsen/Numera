@@ -270,7 +270,7 @@ fn var_format(path: &str) -> Result<super::VarFormat> {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "save",
-        "save(\"file.mat\") — save every variable in a MATLAB MAT file (v5, compressed); save(\"file.mat\", \"x\", \"y\") only those;\n  save(\"file.mat\", \"-v7.3\") an HDF5-based v7.3 file; save(\"file.h5\") a plain HDF5 file.\n  Numbers, logicals, text, string arrays, datetimes (as datenum) and durations (as seconds) are saved;\n  tables become a struct of columns (v7.3 and HDF5 also keep complex numbers, cells and structs). Other values are skipped.",
+        "save(\"file.mat\") — save every variable in a MATLAB MAT file (v5, compressed); save(\"file.mat\", \"x\", \"y\") only those;\n  save(\"file.mat\", \"-v7.3\") an HDF5-based v7.3 file; save(\"file.h5\") a plain HDF5 file.\n  Numbers, logicals, text, string arrays, datetimes (as datenum) and durations (as seconds) are saved;\n  tables become a struct of columns, with their units in a struct T_units beside them (load puts them back);\n  v7.3 and HDF5 also keep complex numbers, cells and structs. Other values are skipped.",
         |it, a, _| {
             let path = str_arg(&a, 0, "the file name")?.to_string();
             let f = var_format(&path)?;
@@ -334,7 +334,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "readtable",
-        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), dates and hh:mm:ss datetimes and durations, the rest text.\n  Option: \"delimiter\", \";\" (auto-detected by default).\n  Units: a header \"v (km/h)\" or a row of units under the header gives a column a unit (T.v is then a quantity);\n  or say them: \"VariableUnits\", [\"s\" \"km/h\" \"\"] (\"\" for none).\n  Also reads Excel (.xlsx; option \"Sheet\", name or number), MAT (.mat: equal-length vectors become columns),\n  Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files.",
+        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), dates and hh:mm:ss datetimes and durations, the rest text.\n  Option: \"delimiter\", \";\" (auto-detected by default).\n  Units: a header \"v (km/h)\" or a row of units under the header gives a column a unit (T.v is then a quantity);\n  or say them: \"VariableUnits\", [\"s\" \"km/h\" \"\"] (\"\" for none).\n  Also reads Excel (.xlsx; option \"Sheet\", name or number), MAT (.mat: equal-length vectors become columns),\n  Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files; they keep units too\n  (a units row under an Excel header, a VariableUnits struct in a MAT file, field metadata in Parquet and Arrow).",
         |_, a, _| {
             let path = str_arg(&a, 0, "the file name")?;
             let (rest, units) = take_units(&a[1..])?;
@@ -363,7 +363,7 @@ pub fn register(it: &mut Interpreter) {
             with_units(csv::parse(&text, delim).map_err(|e| Error { message: format!("{path}: {}", e.message), ..e })?)
         },
     );
-    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\"; a column's unit goes in its header, \"v (km/h)\"), or by extension as Excel (.xlsx),\n  MAT (.mat, one variable per column), Parquet or Arrow IPC (.parquet, .arrow, .feather)", |_, a, _| {
+    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\"; a column's unit goes in its header, \"v (km/h)\"), or by extension as Excel (.xlsx),\n  MAT (.mat, one variable per column), Parquet or Arrow IPC (.parquet, .arrow, .feather).\n  Units are kept: a row of units under the Excel header, a VariableUnits struct in MAT, field metadata (\"unit\") in Parquet and Arrow", |_, a, _| {
         let t = table_arg(&a, 0, "writetable")?;
         let path = str_arg(&a, 1, "the file name")?;
         if let Some(f) = super::format_for(path) {
@@ -498,7 +498,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "groupsummary",
-        "groupsummary(T, \"groupcol\") — one row per group with its GroupCount.\n  groupsummary(T, \"g\", \"mean\") adds mean_<col> for every other numeric column; groupsummary(T, \"g\", \"mean, max\", \"a, b\") picks methods and columns.\n  Methods: mean, sum, min, max, median, std, var, range, count.",
+        "groupsummary(T, \"groupcol\") — one row per group with its GroupCount.\n  groupsummary(T, \"g\", \"mean\") adds mean_<col> for every other numeric column; groupsummary(T, \"g\", \"mean, max\", \"a, b\") picks methods and columns.\n  Methods: mean, sum, min, max, median, std, var, range, count.\n  Units are kept: a key keeps its unit, mean_v the unit of v (std and range a difference, °C → Δ°C; var its square).",
         |_, a, _| {
             let t = table_arg(&a, 0, "groupsummary")?;
             let by = t.col_list(str_arg(&a, 1, "the grouping column")?)?;

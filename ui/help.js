@@ -285,6 +285,11 @@ T.v(end)                         % a quantity again</pre>
   <li>CSV files: <code>writetable</code> puts the unit in the heading, <code>v (km/h)</code>, and <code>readtable</code> reads it
   back from there, from <code>v [km/h]</code>, or from a row of units under the headings. Or say them:
   <code>readtable("run.csv", "VariableUnits", ["s" "km/h" ""])</code>, with <code>""</code> for a column without a unit.</li>
+  <li>Other files keep units too: Excel (<code>.xlsx</code>) has a row of units under the headings, Parquet and Arrow a
+  <code>unit</code> in each column's metadata, and a MAT file a struct of units: <code>VariableUnits</code> from
+  <code>writetable</code>, or <code>T_units</code> beside a table <code>T</code> saved with <code>save</code>.</li>
+  <li><code>groupsummary</code> keeps units: <code>mean_v</code> is in the unit of <code>v</code>; <code>std</code> and
+  <code>range</code> of a temperature are differences (Δ°C), and <code>var</code> is in the square of the unit.</li>
 </ul>`,
     },
     {
@@ -461,7 +466,8 @@ them, so Run is off for them. Build them with your own C compiler.</p>
 <h3>From the command line</h3>
 <pre>numera notebook run paper.nmd                 # writes paper.out.md with results
 numera notebook export paper.nmd -o paper.pdf # or .odt, .zip
-numera notebook export paper.nmd -o paper.tex # LaTeX, with paper-fig1.pdf … beside it
+numera notebook export paper.nmd -o paper.tex # LaTeX, with paper-fig1.pdf and paper.bib beside it
+                                              # (--no-bibtex: citations as text, no .bib)
 numera run script.nm</pre>`,
     },
     {
@@ -1576,8 +1582,10 @@ text, results and plots always do. Numera remembers the choice for the next expo
   <li><b>ODT</b>: OpenDocument text for LibreOffice or Word; formulas stay editable.</li>
   <li><b>HTML</b>: a single web page.</li>
   <li><b>LaTeX</b>: a <code>.zip</code> with a <code>.tex</code> file and its figures (plots as PDF), to upload to Overleaf or
-  compile with pdflatex or lualatex. Figure, table and equation numbers, references and citations are the same as in the
-  other formats, and the reference list is written out, so no BibTeX run is needed.</li>
+  compile with pdflatex or lualatex. Figure, table and equation numbers and references are the same as in the
+  other formats. Citations are <code>\\citep</code> and <code>\\citet</code> commands (natbib), and the zip holds the
+  notebook's <code>.bib</code> file: Overleaf runs BibTeX by itself; on your own computer run pdflatex, bibtex, then
+  pdflatex twice.</li>
 </ul>
 <p>Run the notebook first: cells that have not run are exported without results. On the command line,
 <code>numera notebook export</code> picks the format from the file extension; add <code>--no-code</code> to leave the code out
