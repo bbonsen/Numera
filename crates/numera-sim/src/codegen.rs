@@ -1168,7 +1168,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         let driven: Vec<&(usize, &crate::physical::Network)> = nets.iter().filter(|(_, n)| n.n_inputs() > 0).collect();
         if !driven.is_empty() {
             let _ = writeln!(s, "    {{  /* physical networks: consistent initial states for the inputs at t = 0 */");
-            let _ = writeln!(s, "        real_t y[NY_ALLOC];\n        int pass;\n        for (pass = 0; pass < 2; ++pass) {{\n            outputs(0.0, X, y, 0);");
+            let _ = writeln!(s, "        real_t y[NY_ALLOC] = {{0}};\n        int pass;\n        for (pass = 0; pass < 2; ++pass) {{\n            outputs(0.0, X, y, 0);");
             for (i, n) in driven {
                 let _ = writeln!(s, "            {{ {} N{i}_initial(u, {}, X + {}); }}", net_u(*i), net_m(*i, n), c.state_offset[*i]);
             }
@@ -1181,7 +1181,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     let _ = writeln!(s, "/* Computes outputs at the current time, then advances the states by one step. */");
     let _ = writeln!(s, "void {name}_step(void)\n{{");
     let _ = writeln!(s, "    const real_t dt = {up}_DT;\n    const real_t t = (real_t)K * dt;");
-    let _ = writeln!(s, "    real_t y[NY_ALLOC];\n    real_t k1[NX_ALLOC];\n    int i;\n    (void)i; (void)k1; (void)dt;");
+    let _ = writeln!(s, "    real_t y[NY_ALLOC] = {{0}};\n    real_t k1[NX_ALLOC];\n    int i;\n    (void)i; (void)k1; (void)dt;");
     let _ = writeln!(s, "    outputs(t, X, y, 1);");
     let updates: Vec<&(usize, &crate::physical::Network)> = nets.iter().filter(|(_, n)| n.c_has_update()).collect();
     if !resets.is_empty() || !group_resets.is_empty() || !updates.is_empty() {

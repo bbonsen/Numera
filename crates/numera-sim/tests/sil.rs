@@ -88,10 +88,14 @@ fn check_sil(model: &Model, tag: &str) {
     let Some((outs, rows)) = run_generated_c(model, tag) else { return };
     assert!(!outs.is_empty());
     assert_eq!(rows.len(), sim.t.len() - 1);
+    // the same arithmetic gives the same bits; another C library (Windows' against Rust's)
+    // may round a function differently in the last bit, which a stiff model can grow: allow
+    // 1e-9 of the signal's size
+    let size: Vec<f64> = outs.iter().map(|name| sim.signals[name].iter().fold(1.0f64, |a, v| a.max(v.abs()))).collect();
     for (k, row) in rows.iter().enumerate() {
         for (c, name) in outs.iter().enumerate() {
             let v = sim.signals[name][k];
-            assert!((row[c + 1] - v).abs() < 1e-9, "{tag} step {k} `{name}`: C {} vs sim {v}", row[c + 1]);
+            assert!((row[c + 1] - v).abs() < 1e-9 * size[c], "{tag} step {k} `{name}`: C {} vs sim {v}", row[c + 1]);
         }
     }
 }
