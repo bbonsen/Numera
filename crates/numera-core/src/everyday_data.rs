@@ -97,6 +97,10 @@ const SPECS: &[Spec] = &[
 ];
 
 pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
+    if name == "gradient" {
+        // F and a spacing per dimension
+        return Some(None);
+    }
     SPECS.iter().find(|s| s.name == name).map(|s| s.max)
 }
 
@@ -104,6 +108,78 @@ pub(crate) fn register(it: &mut Interpreter) {
     for s in SPECS {
         it.register(s.name, s.help, s.f);
     }
+    // the numeric gradient; symbolic arguments go to the symbolic one
+    let sym = it.builtin_fn("gradient");
+    let help: &'static str = Box::leak(
+        format!(
+            "{GRADIENT_HELP}{}",
+            it.builtin_help("gradient").map(|h| format!("\n  Symbolic: {h}")).unwrap_or_default()
+        )
+        .into_boxed_str(),
+    );
+    it.register("gradient", help, move |it, a, nargout| {
+        if a.iter().any(|v| matches!(v, Value::Sym(_))) {
+            if let Some(f) = &sym {
+                return f(it, a, nargout);
+            }
+        }
+        gradient(&a, nargout)
+    });
+}
+
+const GRADIENT_HELP: &str = "FX = gradient(F) — the numerical gradient of a vector: central differences (F(i+1) − F(i−1))/2 inside, one-sided\n  differences F(2) − F(1) and F(end) − F(end−1) at the ends (one element gives 0). [FX, FY] = gradient(F) of a matrix: FX along the\n  columns (dimension 2, x), FY along the rows (dimension 1, y), as MATLAB; [FX, FY, FZ, …] for N-D arrays (then dimensions 3, 4, …).\n  gradient(F, h) uses spacing h in every direction; gradient(F, hx, hy, …) one spacing per dimension, each a scalar or the coordinates\n  along it (uneven spacing: (F(i+1) − F(i−1))/(x(i+1) − x(i−1)) inside). Example: gradient([1 4 9 16]) gives [3 4 6 7].";
+
+/// MATLAB's numeric gradient.
+fn gradient(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
+    let f = mat(a, 0).map_err(|e| if a.is_empty() { Error::msg("gradient(F) needs an array") } else { e })?;
+    let dims = f.dims();
+    // the directions in output order: x = dimension 2, y = dimension 1, then 3, 4, …
+    let vector = f.is_vector() && dims.len() == 2;
+    let order: Vec<usize> = if vector {
+        vec![if f.rows == 1 { 1 } else { 0 }]
+    } else {
+        let mut o = vec![1, 0];
+        o.extend(2..dims.len());
+        o
+    };
+    let spacing = &a[1..];
+    if !spacing.is_empty() && spacing.len() != 1 && spacing.len() != order.len() {
+        return Err(Error::msg(format!("gradient: give one spacing for all directions or one per direction ({})", order.len())));
+    }
+    let nout = nargout.max(1);
+    if nout > order.len() {
+        return Err(Error::msg(format!("gradient: an array with {} direction{} gives at most {} output{}", order.len(), if order.len() == 1 { "" } else { "s" }, order.len(), if order.len() == 1 { "" } else { "s" })));
+    }
+    let mut out = Vec::with_capacity(nout);
+    for (k, &dim) in order.iter().enumerate().take(nout) {
+        let n = dims.get(dim).copied().unwrap_or(1);
+        let h = match spacing.len() {
+            0 => Matrix::scalar(1.0),
+            1 => spacing[0].to_matrix()?,
+            _ => spacing[k].to_matrix()?,
+        };
+        // coordinates along this direction
+        let x: Vec<f64> = if h.numel() == 1 {
+            (0..n).map(|i| i as f64 * h.data[0]).collect()
+        } else if h.numel() == n && (spacing.len() > 1 || vector) {
+            h.data.clone()
+        } else {
+            return Err(Error::msg(format!("gradient: the spacing for direction {} must be a scalar or {n} coordinates", k + 1)));
+        };
+        out.push(num(map_lines(&f, dim, n, |v| {
+            let n = v.len();
+            if n < 2 {
+                return vec![0.0; n];
+            }
+            (0..n)
+                .map(|i| {
+                    let (lo, hi) = (i.saturating_sub(1), (i + 1).min(n - 1));
+                    (v[hi] - v[lo]) / (x[hi] - x[lo])
+                })
+                .collect()
+        })));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- helpers
