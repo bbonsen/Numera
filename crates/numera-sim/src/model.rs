@@ -807,6 +807,9 @@ pub struct Transition {
     pub guard: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<f64>,
+    /// Enabled only while its state has been active for less than this many seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub every: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

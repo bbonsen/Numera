@@ -335,3 +335,20 @@ fn junction_function_and_vector_errors_are_reported() {
     let e = simulate(&parse_model(json).unwrap()).unwrap_err();
     assert!(e.contains("more than 100000 junctions"), "{e}");
 }
+
+#[test]
+fn before_limits_a_transition_to_the_first_seconds_in_its_state() {
+    for solver in ["rk4", "dopri45"] {
+        for (slope, end) in [("1", 1.0), ("0.4", 1.0), ("0.25", 2.0)] {
+            let m = parse_model(&BEFORE.replace("SOLVER", solver).replace("SLOPE", slope)).unwrap();
+            let r = simulate(&m).unwrap();
+            // slope 1 passes 0.5 at 0.5 s (within 1 s: Fast), 0.4 at 1.25 s and 0.25 at 2 s (Slow)
+            let want = if slope == "1" { 1.0 } else { 2.0 };
+            assert_eq!(*r.signals["y"].last().unwrap(), want, "{solver} slope {slope}");
+            let _ = end;
+        }
+    }
+    // a zero `before` is refused, and it is not on a junction's segment
+    let e = Compiled::new(&parse_model(&BEFORE.replace("SOLVER", "rk4").replace("SLOPE", "1").replace(r#""before":1"#, r#""before":0"#)).unwrap()).err().unwrap();
+    assert!(e.contains("`before` must be a positive time"), "{e}");
+}

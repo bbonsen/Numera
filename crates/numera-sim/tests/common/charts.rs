@@ -193,3 +193,13 @@ pub const STATE_TABLE_EVENTS: &str = r#"{"name":"stevents","dt":0.01,"t_end":3.5
   "transitions":[{"from":"Run","event":"stop","to":"Halt"},{"from":"Halt","after":0.3,"to":"Run"}]},
  {"id":"y","type":"outport"},{"id":"done","type":"outport"}],
  "connections":[["u","tab:1"],["b","tab:2"],["tab:1","y"],["tab:2","done"]]}"#;
+
+/// `before`: from Wait (entered at 0) to Fast if u passes 0.5 within 1 s, else to Slow; the
+/// ramp's slope is SLOPE.
+pub const BEFORE: &str = r#"{"name":"before","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
+ {"id":"u","type":"ramp","slope":SLOPE},
+ {"id":"c","type":"chart","inputs":["u"],"outputs":["y"],"ts":0.1,
+  "states":[{"name":"Wait","entry":"y = 0;"},{"name":"Fast","entry":"y = 1;"},{"name":"Slow","entry":"y = 2;"}],
+  "transitions":[{"from":"Wait","to":"Fast","guard":"u > 0.5","before":1},{"from":"Wait","to":"Slow","guard":"u > 0.5"}]},
+ {"id":"y","type":"outport"}],
+ "connections":[["u","c"],["c","y"]]}"#;
