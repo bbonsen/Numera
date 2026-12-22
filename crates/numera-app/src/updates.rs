@@ -192,6 +192,84 @@ mod tests {
         assert!(!can && note.contains("development build"));
     }
 
+    /// The platform file merged over tauri.conf.json, as the Tauri CLI does (JSON merge patch).
+    fn merged(platform: &str) -> Json {
+        fn patch(base: &mut Json, p: &Json) {
+            match (base, p) {
+                (Json::Object(b), Json::Object(p)) => {
+                    for (k, v) in p {
+                        patch(b.entry(k.clone()).or_insert(Json::Null), v);
+                    }
+                }
+                (b, p) => *b = p.clone(),
+            }
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let p: Json = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("tauri.{platform}.conf.json"))).unwrap()).unwrap();
+        let mut c = conf();
+        patch(&mut c, &p);
+        c
+    }
+
+    #[test]
+    fn every_document_type_has_its_icon_on_every_system() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let assoc = |c: &Json| c["bundle"]["fileAssociations"].as_array().unwrap().clone();
+        let ext = |a: &Json| a["ext"][0].as_str().unwrap().to_string();
+        for platform in ["macos", "windows", "linux"] {
+            let c = merged(platform);
+            // Tauri reads it (unknown keys are refused)
+            serde_json::from_value::<tauri::utils::config::Config>(c.clone()).unwrap_or_else(|e| panic!("tauri.{platform}.conf.json: {e}"));
+            // every file the bundle takes exists
+            let b = &c["bundle"];
+            let mut sources: Vec<String> = b["resources"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+            for k in ["deb", "rpm"] {
+                sources.extend(b["linux"][k]["files"].as_object().map(|m| m.values().map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>()).unwrap_or_default());
+                sources.extend(b["linux"][k]["postInstallScript"].as_str().map(str::to_string));
+            }
+            sources.extend(b["windows"]["nsis"]["installerHooks"].as_str().map(str::to_string));
+            for s in &sources {
+                assert!(dir.join(s).is_file(), "tauri.{platform}.conf.json: {s} is missing");
+            }
+            for a in assoc(&c) {
+                let e = ext(&a);
+                match platform {
+                    "macos" => assert!(sources.contains(&format!("icons/documents/{e}.icns")), "{e}.icns"),
+                    "windows" => assert!(sources.contains(&format!("icons/documents/{e}.ico")), "{e}.ico"),
+                    _ => assert!(sources.contains(&format!("icons/documents/{e}.png")), "{e}.png"),
+                }
+            }
+        }
+        // macOS: Info.plist replaces the document and exported types Tauri writes, to add their
+        // icons, so it must list the same types
+        let plist = std::fs::read_to_string(dir.join("Info.plist")).unwrap();
+        let types = assoc(&conf());
+        assert_eq!(plist.matches("<key>CFBundleTypeIconFile</key>").count(), types.len());
+        assert_eq!(plist.matches("<key>UTTypeIconFile</key>").count(), types.iter().filter(|a| a["exportedType"].is_object()).count());
+        for a in &types {
+            let e = ext(a);
+            for needle in [format!("<string>{e}</string>"), format!("<string>{e}.icns</string>"), format!("<string>{}</string>", a["name"].as_str().unwrap())] {
+                assert!(plist.contains(&needle), "Info.plist lacks {needle}");
+            }
+            if let Some(id) = a["exportedType"]["identifier"].as_str() {
+                assert!(plist.contains(&format!("<string>{id}</string>")), "Info.plist lacks {id}");
+            }
+        }
+        // Windows: the installer hook gives each type's class (named after the type) its icon
+        let hooks = std::fs::read_to_string(dir.join("bundle/windows-hooks.nsh")).unwrap();
+        for a in assoc(&merged("windows")) {
+            let line = format!("Software\\Classes\\{}\\DefaultIcon\" \"\" \"$INSTDIR\\documents\\{}.ico\"", a["name"].as_str().unwrap(), ext(&a));
+            assert!(hooks.contains(&line), "windows-hooks.nsh lacks {line}");
+        }
+        // Linux: one MIME type per association, with its icon name
+        let mime = std::fs::read_to_string(dir.join("bundle/numera-mime.xml")).unwrap();
+        for a in &types {
+            let mt = a["mimeType"].as_str().unwrap();
+            assert!(mime.contains(&format!("<mime-type type=\"{mt}\">")) && mime.contains(&format!("<icon name=\"{}\"/>", mt.replace('/', "-"))), "{mt}");
+            assert!(mime.contains(&format!("<glob pattern=\"*.{}\"", ext(a))));
+        }
+    }
+
     #[test]
     fn documents_open_in_numera_and_mo_is_left_alone_on_windows() {
         let exts = |c: &Json| -> Vec<String> {

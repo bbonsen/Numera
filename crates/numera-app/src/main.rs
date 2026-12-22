@@ -320,6 +320,10 @@ const CHECK_UPDATES: &str = "update:check";
 const WHATS_NEW: &str = "update:whats-new";
 
 /// View menu items for the block diagram.
+/// Quit on macOS: the standard item ends the app at once (tao has no
+/// applicationShouldTerminate), past the unsaved-work question and the session that
+/// ui/app.js keeps when the main window closes; this one closes the main window instead.
+const QUIT: &str = "app:quit";
 const TOGGLE_VIEW: &str = "view:toggle";
 const SEPARATE_MODEL: &str = "view:model-window";
 
@@ -346,6 +350,16 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         add(&menu_item(app, "", CHECK_UPDATES, "Check for Updates…", None)?)?;
         if has_items {
             add(&PredefinedMenuItem::separator(app)?)?;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(m) = menu.items()?.first().and_then(|m| m.as_submenu().cloned()) {
+        let items = m.items()?;
+        let is_quit = |i: &tauri::menu::MenuItemKind<tauri::Wry>| i.as_predefined_menuitem().is_some_and(|p| p.text().is_ok_and(|t| t.starts_with("Quit")));
+        if let Some(at) = items.iter().position(is_quit) {
+            m.remove_at(at)?;
+            m.insert(&menu_item(app, "", QUIT, &format!("Quit {}", app.package_info().name), Some("CmdOrCtrl+Q"))?, at)?;
         }
     }
 
@@ -464,6 +478,11 @@ fn main() {
                 let _ = app.emit_to("main", "check-updates", ());
             } else if id == WHATS_NEW {
                 let _ = app.emit_to("main", "whats-new", ());
+            } else if id == QUIT {
+                match app.get_webview_window("main") {
+                    Some(main) => drop(main.close()),
+                    None => app.exit(0),
+                }
             }
         })
         .manage(spawn_kernel())
@@ -479,7 +498,7 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while starting Numera")
         .run(|_app, _event| {
-            // Quit (⌘Q) goes through the main window's close request, which asks about
+            // Quit (⌘Q; on macOS the QUIT menu item) goes through the main window's close request, which asks about
             // unsaved work (ui/app.js); the window, once closed, ends the app with a code
             // one arm and the catch-all outside macOS
             #[allow(clippy::single_match)]

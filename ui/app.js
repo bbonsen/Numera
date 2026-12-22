@@ -905,8 +905,6 @@ async function openNotebook() {
 }
 
 function openPath(path) {
-  // Modelica models and FMUs (open-files.js)
-  if (window.NumeraOpenFiles?.handles(path)) return window.NumeraOpenFiles.open(path);
   // block diagrams open in the model editor (model-editor.js)
   if (window.NumeraModelEditor.isModelPath(path)) return ModelView.open(path);
   return openNotebookAt(path);

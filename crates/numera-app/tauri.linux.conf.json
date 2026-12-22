@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/mime/packages/numera.xml": "bundle/numera-mime.xml",
+          "/usr/share/icons/hicolor/256x256/mimetypes/text-x-numera-notebook.png": "icons/documents/nmd.png",
+          "/usr/share/icons/hicolor/256x256/mimetypes/text-x-numera-script.png": "icons/documents/nm.png",
+          "/usr/share/icons/hicolor/256x256/mimetypes/application-x-numera-sim.png": "icons/documents/nsim.png",
+          "/usr/share/icons/hicolor/256x256/mimetypes/application-x-numera-block.png": "icons/documents/nblock.png",
+          "/usr/share/icons/hicolor/256x256/mimetypes/text-x-modelica.png": "icons/documents/mo.png",
+          "/usr/share/icons/hicolor/256x256/mimetypes/application-x-fmu.png": "icons/documents/fmu.png"
+        },
+        "postInstallScript": "bundle/linux-postinst.sh",
+        "postRemoveScript": "bundle/linux-postinst.sh"
+      },
+      "rpm": {
+        "files": {
+          "/usr/share/mime/packages/numera.xml": "bundle/numera-mime.xml",
+          "/usr/share/icons/hicolor/256x256/mimetypes/text-x-numera-notebook.png": "icons/documents/nmd.png",
+          "/usr/share/icons/hicolor/256x256/mimetypes/text-x-numera-script.png": "icons/documents/nm.png",
+          "/usr/share/icons/hicolor/256x256/mimetypes/application-x-numera-sim.png": "icons/documents/nsim.png",
+          "/usr/share/icons/hicolor/256x256/mimetypes/application-x-numera-block.png": "icons/documents/nblock.png",
+          "/usr/share/icons/hicolor/256x256/mimetypes/text-x-modelica.png": "icons/documents/mo.png",
+          "/usr/share/icons/hicolor/256x256/mimetypes/application-x-fmu.png": "icons/documents/fmu.png"
+        },
+        "postInstallScript": "bundle/linux-postinst.sh",
+        "postRemoveScript": "bundle/linux-postinst.sh"
+      }
+    }
+  }
+}

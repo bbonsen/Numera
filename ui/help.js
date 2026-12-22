@@ -90,10 +90,10 @@ eig(A)</pre>
 <p>The desktop app opens notebooks (<code>.nmd</code>), scripts (<code>.nm</code>), block diagrams (<code>.nsim</code>)
 and library blocks (<code>.nblock</code>) when you double-click them, and offers itself in <b>Open With</b> for
 Modelica models (<code>.mo</code>, not on Windows, where <code>.mo</code> is also a translation file) and FMUs
-(<code>.fmu</code>). A Modelica model is imported (<code>importmodelica</code>) into a new block diagram beside it, such
-as <code>motor.nsim</code>; an existing file is never overwritten. An FMU shows what it is (inputs, outputs,
-parameters), and <b>New Block Diagram with It</b> makes a diagram beside it with an FMU block to connect. The
-documents, block diagrams and windows that were open come back when Numera starts again.</p>
+(<code>.fmu</code>). Either opens as a new, unsaved block diagram, also from the Files tab and <b>Open</b>: a Modelica
+model as its blocks, an FMU as an FMU block with a constant at each input and a scope at each output, ready to
+simulate (the block's properties show what the FMU is). Nothing is written until you save it. The documents,
+block diagrams and windows that were open come back when Numera starts again.</p>
 <h3>Updates</h3>
 <p>The desktop app looks for a new version a few seconds after it starts (turn that off in <b>Settings</b> &rsaquo;
 Updates) and when you choose <b>Help</b> &rsaquo; Check for Updates…. It shows what is new; <b>Install and Restart</b>
