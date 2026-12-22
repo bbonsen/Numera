@@ -43,7 +43,7 @@ const SPECS: &[Spec] = &[
     spec(
         "findpeaks",
         None,
-        "[pks, locs, w, p] = findpeaks(y) — the local maxima of a vector (higher than both neighbours; a flat top counts once, at its first point;\n  never the ends), their indices, widths and prominences. findpeaks(y, x) gives locations and widths in units of x.\n  Options: \"MinPeakHeight\", \"MinPeakProminence\", \"Threshold\" (above both neighbours by at least this), \"MinPeakDistance\" (taller peaks win),\n  \"MinPeakWidth\", \"MaxPeakWidth\", \"WidthReference\" (\"halfprom\" default, or \"halfheight\"), \"SortStr\" (\"none\", \"ascend\", \"descend\"), \"NPeaks\".\n  The prominence is the height above the higher of the two lowest points on either side before a higher point (or the end).\n  Example: [pks, locs] = findpeaks([1 3 2 5 4]) gives pks = [3 5], locs = [2 4].",
+        "[pks, locs, w, p] = findpeaks(y) — the local maxima of a vector (higher than both neighbours; a flat top counts once, at its first point;\n  never the ends), their indices, widths and prominences. findpeaks(y, x) gives locations and widths in units of x;\n  findpeaks(y, Fs) with a sample rate, in time units (x = (0:n−1)/Fs).\n  Options: \"MinPeakHeight\", \"MinPeakProminence\", \"Threshold\" (above both neighbours by at least this), \"MinPeakDistance\" (taller peaks win),\n  \"MinPeakWidth\", \"MaxPeakWidth\", \"WidthReference\" (\"halfprom\" default, or \"halfheight\"), \"SortStr\" (\"none\", \"ascend\", \"descend\"), \"NPeaks\".\n  The prominence is the height above the higher of the two lowest points on either side before a higher point (or the end).\n  Example: [pks, locs] = findpeaks([1 3 2 5 4]) gives pks = [3 5], locs = [2 4].",
         findpeaks,
     ),
     spec(
@@ -320,9 +320,17 @@ fn findpeaks(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<V
     let x: Vec<f64> = match a.get(1) {
         Some(v) if v.text().is_none() => {
             from = 2;
-            let x = v.to_matrix()?.data;
+            let mut x = v.to_matrix()?.data;
+            if x.len() == 1 && n != 1 {
+                // findpeaks(y, Fs): a sample rate, so x = (0:n-1)/Fs
+                let fs = x[0];
+                if !(fs > 0.0 && fs.is_finite()) {
+                    return Err(Error::msg("findpeaks(y, Fs): the sample rate must be a positive number"));
+                }
+                x = (0..n).map(|i| i as f64 / fs).collect();
+            }
             if x.len() != n {
-                return Err(Error::msg("findpeaks(y, x) needs x as long as y"));
+                return Err(Error::msg("findpeaks(y, x) needs x as long as y, or a sample rate Fs"));
             }
             x
         }
@@ -410,7 +418,13 @@ fn findpeaks(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<V
                 }
                 x[to]
             };
-            let width = cross(p, rat) - cross(p, lat);
+            let width = if h.is_infinite() {
+                // an infinite peak reaches from halfway to its left neighbour to halfway to its right one, as MATLAB
+                let (lo, hi) = (p.saturating_sub(1), (p + 1).min(n - 1));
+                (x[hi] - x[lo]) / 2.0
+            } else {
+                cross(p, rat) - cross(p, lat)
+            };
             Peak { at: p, prom, width: width.abs() }
         })
         .collect();

@@ -25,6 +25,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
     if let Some(n) = crate::everyday_more::max_args(name) {
         return Some(n);
     }
+    if let Some(n) = crate::deltri::max_args(name) {
+        return Some(n);
+    }
     if let Some(n) = crate::scattered::max_args(name) {
         return Some(n);
     }

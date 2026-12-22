@@ -24,7 +24,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-const NONE: usize = usize::MAX;
+pub(crate) const NONE: usize = usize::MAX;
 
 /// A Delaunay triangulation with the neighbour across each edge.
 #[derive(Debug)]
@@ -42,6 +42,11 @@ impl Tri2 {
     pub fn new(x: Vec<f64>, y: Vec<f64>) -> Tri2 {
         let pts: Vec<(f64, f64)> = x.iter().zip(&y).map(|(&a, &b)| (a, b)).collect();
         let t = crate::pde::mesh::triangulate(&pts);
+        Tri2::from_triangles(x, y, t)
+    }
+
+    /// A triangulation from counter-clockwise triangles, with their neighbours.
+    pub fn from_triangles(x: Vec<f64>, y: Vec<f64>, t: Vec<[usize; 3]>) -> Tri2 {
         let mut edges: HashMap<(usize, usize), (usize, usize)> = HashMap::with_capacity(3 * t.len());
         let mut nb = vec![[NONE; 3]; t.len()];
         for (k, tri) in t.iter().enumerate() {
@@ -425,11 +430,8 @@ pub(crate) fn interpolate(tri: &Tri2, v: &[f64], grads: Option<&[(f64, f64)]>, m
 /// The most arguments each builtin takes (see `arity.rs`).
 pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
     match name {
-        "delaunay" => Some(Some(2)),
-        "delaunayTriangulation" => Some(Some(2)),
-        "pointLocation" | "nearestNeighbor" => Some(Some(3)),
-        "convexHull" | "edges" | "circumcenter" => Some(Some(1)),
-        "neighbors" | "vertexAttachments" => Some(Some(2)),
+        "delaunay" => Some(Some(3)),
+
         "scatteredInterpolant" => Some(Some(5)),
         _ => None,
     }
@@ -438,7 +440,7 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "delaunay",
-        "T = delaunay(x, y) — the Delaunay triangulation of the points (x(k), y(k)): one triangle per row of T, three point indices, counter-clockwise.\n  delaunay(P) with an n×2 matrix of points. Repeated points are used once (their first index). Collinear points give no triangles.\n  The order of the triangles and where each row starts can differ from MATLAB; sortrows(sort(T, 2)) compares them.\n  Example: delaunay([0 1 0 1], [0 0 1 1]) gives two triangles.",
+        "T = delaunay(x, y) — the Delaunay triangulation of the points (x(k), y(k)): one triangle per row of T, three point indices, counter-clockwise.\n  delaunay(P) with an n×2 matrix of points. Repeated points are used once (their first index). Collinear points give no triangles.\n  delaunay(x, y, z) or delaunay(P) with an n×3 matrix gives tetrahedra, one per row of four point indices (positive volume).\n  The order of the triangles and where each row starts can differ from MATLAB; sortrows(sort(T, 2)) compares them.\n  Example: delaunay([0 1 0 1], [0 0 1 1]) gives two triangles.",
         delaunay,
     );
     it.register(
@@ -446,215 +448,6 @@ pub fn register(it: &mut Interpreter) {
         "F = scatteredInterpolant(x, y, v) — an interpolant of values v at scattered points (x, y); F(xq, yq) gives values.\n  scatteredInterpolant(P, v) with an n×2 matrix of points; scatteredInterpolant(..., method, extrapolation):\n  method \"linear\" (default), \"natural\" (natural neighbours) or \"nearest\"; extrapolation outside the convex hull \"linear\"\n  (default for linear and natural: the plane of the triangle on the nearest hull edge), \"nearest\" or \"none\" (NaN).\n  F(xq, yq) with arrays of the same size, F(Pq) with an m×2 matrix, F({xg, yg}) on the grid ndgrid(xg, yg).\n  F.Points, F.Values, F.Method and F.ExtrapolationMethod can be read and set (setting Values keeps the triangulation).\n  Repeated points are merged and their values averaged. Two dimensions only. Copies of F share one object.",
         scattered_interpolant,
     );
-    it.register(
-        "delaunayTriangulation",
-        "DT = delaunayTriangulation(x, y) or delaunayTriangulation(P) — a Delaunay triangulation object of 2-D points (repeated points used once).\n  DT.Points (the distinct points), DT.ConnectivityList (one triangle per row, counter-clockwise), DT.Constraints (empty).\n  Functions: pointLocation(DT, x, y) (the triangle holding each point, NaN outside; [ti, bc] also gives barycentric coordinates),\n  nearestNeighbor(DT, x, y) (the nearest vertex; [vi, d] also gives the distance), convexHull(DT) (the hull as a closed loop of vertex\n  indices, counter-clockwise), edges(DT), neighbors(DT) / neighbors(DT, ti) (the triangle across the edge opposite each vertex, NaN on the hull),\n  vertexAttachments(DT, vi) (the triangles at each vertex, a cell array), [C, r] = circumcenter(DT). Two dimensions only;\n  no constrained edges. The order of the triangles can differ from MATLAB.",
-        delaunay_triangulation,
-    );
-    it.register("pointLocation", "[ti, bc] = pointLocation(DT, x, y) or pointLocation(DT, Q) — see delaunayTriangulation", |_, a, nargout| {
-        let dt = dt_arg(&a, "pointLocation")?;
-        let (qx, qy) = query_points(&a[1..], "pointLocation")?;
-        let mut hint = 0;
-        let (mut ti, mut bc) = (Vec::new(), Vec::new());
-        for (x, y) in qx.iter().zip(&qy) {
-            match dt.tri.locate(*x, *y, &mut hint) {
-                Some((k, b)) => {
-                    ti.push((k + 1) as f64);
-                    bc.push(b);
-                }
-                None => {
-                    ti.push(f64::NAN);
-                    bc.push([f64::NAN; 3]);
-                }
-            }
-        }
-        let m = ti.len();
-        let mut out = vec![num(Matrix::col_vec(ti))];
-        if nargout > 1 {
-            out.push(num(Matrix::new(m, 3, (0..3).flat_map(|c| bc.iter().map(move |b| b[c])).collect())));
-        }
-        Ok(out)
-    });
-    it.register("nearestNeighbor", "[vi, d] = nearestNeighbor(DT, x, y) or nearestNeighbor(DT, Q) — see delaunayTriangulation", |_, a, nargout| {
-        let dt = dt_arg(&a, "nearestNeighbor")?;
-        let (qx, qy) = query_points(&a[1..], "nearestNeighbor")?;
-        let t = &dt.tri;
-        let (mut vi, mut d) = (Vec::new(), Vec::new());
-        for (x, y) in qx.iter().zip(&qy) {
-            match t.nearest(*x, *y) {
-                Some(i) => {
-                    vi.push((i + 1) as f64);
-                    d.push(((t.x[i] - x).powi(2) + (t.y[i] - y).powi(2)).sqrt());
-                }
-                None => {
-                    vi.push(f64::NAN);
-                    d.push(f64::NAN);
-                }
-            }
-        }
-        let mut out = vec![num(Matrix::col_vec(vi))];
-        if nargout > 1 {
-            out.push(num(Matrix::col_vec(d)));
-        }
-        Ok(out)
-    });
-    it.register("convexHull", "C = convexHull(DT) — the convex hull as a closed loop of vertex indices (counter-clockwise; the first repeated at the end)", |_, a, _| {
-        let dt = dt_arg(&a, "convexHull")?;
-        let t = &dt.tri;
-        let mut next: HashMap<usize, usize> = HashMap::new();
-        for (k, nb) in t.nb.iter().enumerate() {
-            for i in 0..3 {
-                if nb[i] == NONE {
-                    next.insert(t.t[k][(i + 1) % 3], t.t[k][(i + 2) % 3]);
-                }
-            }
-        }
-        let Some(&start) = next.keys().min() else { return Ok(vec![num(Matrix::zeros(0, 1))]) };
-        let mut loop_ = vec![start];
-        let mut at = start;
-        for _ in 0..next.len() {
-            at = next[&at];
-            loop_.push(at);
-            if at == start {
-                break;
-            }
-        }
-        Ok(vec![num(Matrix::col_vec(loop_.iter().map(|&v| (v + 1) as f64).collect()))])
-    });
-    it.register("edges", "E = edges(DT) — the edges of a triangulation, one per row [i j] with i < j, sorted", |_, a, _| {
-        let dt = dt_arg(&a, "edges")?;
-        let mut e: Vec<(usize, usize)> = dt.tri.t.iter().flat_map(|t| (0..3).map(move |i| (t[i].min(t[(i + 1) % 3]), t[i].max(t[(i + 1) % 3])))).collect();
-        e.sort_unstable();
-        e.dedup();
-        let m = e.len();
-        Ok(vec![num(Matrix::new(m, 2, e.iter().map(|p| (p.0 + 1) as f64).chain(e.iter().map(|p| (p.1 + 1) as f64)).collect()))])
-    });
-    it.register("neighbors", "N = neighbors(DT) or neighbors(DT, ti) — the triangles across the edges opposite each vertex (NaN on the hull)", |_, a, _| {
-        let dt = dt_arg(&a, "neighbors")?;
-        let t = &dt.tri;
-        let rows: Vec<usize> = match a.get(1) {
-            None => (0..t.t.len()).collect(),
-            Some(v) => v.to_matrix()?.data.iter().map(|&k| if k >= 1.0 && k.fract() == 0.0 && (k as usize) <= t.t.len() { Ok(k as usize - 1) } else { Err(Error::msg(format!("neighbors: {k} is not a triangle index"))) }).collect::<Result<_>>()?,
-        };
-        let m = rows.len();
-        let data = (0..3).flat_map(|c| rows.iter().map(move |&r| if t.nb[r][c] == NONE { f64::NAN } else { (t.nb[r][c] + 1) as f64 })).collect();
-        Ok(vec![num(Matrix::new(m, 3, data))])
-    });
-    it.register("vertexAttachments", "A = vertexAttachments(DT) or vertexAttachments(DT, vi) — the triangles attached to each vertex, as a cell array of row vectors", |_, a, _| {
-        let dt = dt_arg(&a, "vertexAttachments")?;
-        let t = &dt.tri;
-        let n = t.x.len();
-        let verts: Vec<usize> = match a.get(1) {
-            None => (0..n).collect(),
-            Some(v) => v.to_matrix()?.data.iter().map(|&k| if k >= 1.0 && k.fract() == 0.0 && (k as usize) <= n { Ok(k as usize - 1) } else { Err(Error::msg(format!("vertexAttachments: {k} is not a vertex index"))) }).collect::<Result<_>>()?,
-        };
-        let mut at: Vec<Vec<f64>> = vec![Vec::new(); n];
-        for (k, tr) in t.t.iter().enumerate() {
-            for &v in tr {
-                at[v].push((k + 1) as f64);
-            }
-        }
-        let cells: Vec<Value> = verts.iter().map(|&v| num(Matrix::row_vec(at[v].clone()))).collect();
-        let m = cells.len();
-        Ok(vec![crate::containers::cell_val(crate::containers::CellArray::new(m, 1, cells))])
-    });
-    it.register("circumcenter", "[C, r] = circumcenter(DT) — the centre of each triangle's circumscribed circle (one row per triangle) and its radius", |_, a, nargout| {
-        let dt = dt_arg(&a, "circumcenter")?;
-        let t = &dt.tri;
-        let (mut cx, mut cy, mut r) = (Vec::new(), Vec::new(), Vec::new());
-        for tr in &t.t {
-            let (ax, ay) = (t.x[tr[0]], t.y[tr[0]]);
-            let (bx, by, qx, qy) = (t.x[tr[1]] - ax, t.y[tr[1]] - ay, t.x[tr[2]] - ax, t.y[tr[2]] - ay);
-            let d = 2.0 * (bx * qy - by * qx);
-            let (b2, q2) = (bx * bx + by * by, qx * qx + qy * qy);
-            let (ux, uy) = ((qy * b2 - by * q2) / d, (bx * q2 - qx * b2) / d);
-            cx.push(ax + ux);
-            cy.push(ay + uy);
-            r.push((ux * ux + uy * uy).sqrt());
-        }
-        let m = r.len();
-        let mut out = vec![num(Matrix::new(m, 2, [cx, cy].concat()))];
-        if nargout > 1 {
-            out.push(num(Matrix::col_vec(r)));
-        }
-        Ok(out)
-    });
-}
-
-// ---------------------------------------------------------------- delaunayTriangulation
-
-#[derive(Clone, Debug)]
-struct DelTri {
-    tri: Rc<Tri2>,
-}
-
-fn delaunay_triangulation(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
-    if a.is_empty() {
-        return Ok(vec![object_val(DelTri { tri: Rc::new(Tri2::new(vec![], vec![])) })]);
-    }
-    if a.len() > 2 {
-        return Err(Error::msg("delaunayTriangulation: only two dimensions are supported (x, y or P); constrained edges are not supported"));
-    }
-    let (x, y, _) = xy_args(&a, "delaunayTriangulation")?;
-    let (ux, uy, _) = unique_points(&x, &y, &vec![0.0; x.len()]);
-    Ok(vec![object_val(DelTri { tri: Rc::new(Tri2::new(ux, uy)) })])
-}
-
-fn dt_arg(a: &[Value], name: &str) -> Result<DelTri> {
-    a.first().and_then(crate::handles::object_ref::<DelTri>).ok_or_else(|| Error::msg(format!("{name} needs a delaunayTriangulation first")).hint("DT = delaunayTriangulation(x, y)"))
-}
-
-/// Query points as (x, y) or an m×2 matrix.
-fn query_points(a: &[Value], name: &str) -> Result<(Vec<f64>, Vec<f64>)> {
-    match a {
-        [p] => {
-            let p = p.to_matrix()?;
-            if p.cols != 2 {
-                return Err(Error::msg(format!("{name}(DT, Q) needs an m×2 matrix of points, or use {name}(DT, x, y)")));
-            }
-            let n = p.rows;
-            Ok((p.data[..n].to_vec(), p.data[n..].to_vec()))
-        }
-        [x, y] => {
-            let (x, y) = (x.to_matrix()?, y.to_matrix()?);
-            if x.numel() != y.numel() {
-                return Err(Error::msg(format!("{name}: x and y must have the same number of elements")));
-            }
-            Ok((x.data, y.data))
-        }
-        _ => Err(Error::msg(format!("{name} needs query points: {name}(DT, x, y) or {name}(DT, Q)"))),
-    }
-}
-
-impl Object for DelTri {
-    fn class(&self) -> &'static str {
-        "delaunayTriangulation"
-    }
-    fn display(&self, name: &str) -> String {
-        format!(
-            "{name} =\n  delaunayTriangulation with properties:\n\n              Points: [{}×2 double]\n    ConnectivityList: [{}×3 double]\n         Constraints: []\n",
-            self.tri.x.len(),
-            self.tri.t.len()
-        )
-    }
-    fn describe(&self) -> String {
-        format!("delaunayTriangulation, {} points, {} triangles", self.tri.x.len(), self.tri.t.len())
-    }
-    fn property(&self, name: &str) -> Option<Value> {
-        let t = &self.tri;
-        Some(match name {
-            "Points" => num(Matrix::new(t.x.len(), 2, [t.x.clone(), t.y.clone()].concat())),
-            "ConnectivityList" => {
-                let m = t.t.len();
-                num(Matrix::new(m, 3, (0..3).flat_map(|c| t.t.iter().map(move |r| (r[c] + 1) as f64)).collect()))
-            }
-            "Constraints" => num(Matrix::zeros(0, 2)),
-            _ => return None,
-        })
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 fn xy_args(a: &[Value], name: &str) -> Result<(Vec<f64>, Vec<f64>, usize)> {
@@ -675,8 +468,9 @@ fn xy_args(a: &[Value], name: &str) -> Result<(Vec<f64>, Vec<f64>, usize)> {
 }
 
 fn delaunay(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
-    if a.len() > 2 && a[2].text().is_none() {
-        return Err(Error::msg("delaunay: only two dimensions are supported (x, y)"));
+    let three = (a.len() > 2 && a[2].text().is_none()) || (a.len() == 1 && a[0].to_matrix().is_ok_and(|m| m.cols == 3 && m.rows > 1));
+    if three {
+        return crate::deltri::delaunay3_call(&a, "delaunay");
     }
     let (x, y, _) = xy_args(&a, "delaunay")?;
     // the first index of each distinct point

@@ -290,6 +290,17 @@ impl Dist {
 
 // ---------------------------------------------------------------- fitting
 
+/// The trigamma function ψ′(x) for x > 0 (recurrence, then the asymptotic series).
+fn trigamma(mut x: f64) -> f64 {
+    let mut r = 0.0;
+    while x < 8.0 {
+        r += 1.0 / (x * x);
+        x += 1.0;
+    }
+    let (x2, inv) = (x * x, 1.0 / x);
+    r + inv + inv * inv / 2.0 + inv / x2 * (1.0 / 6.0 - 1.0 / x2 * (1.0 / 30.0 - 1.0 / x2 * (1.0 / 42.0 - 1.0 / (30.0 * x2))))
+}
+
 /// The root of an increasing function on (0, ∞), by bisection on the logarithm.
 fn root_log(f: impl Fn(f64) -> f64, start: f64) -> f64 {
     let (mut lo, mut hi) = (start, start);
@@ -435,6 +446,33 @@ fn covariance(d: &Dist, x: &[f64]) -> Matrix {
         Fam::Poisson => Matrix::new(1, 1, vec![p[0] / n]),
         Fam::Rayleigh => Matrix::new(1, 1, vec![p[0] * p[0] / (4.0 * n)]),
         Fam::Binomial => Matrix::new(2, 2, vec![0.0, 0.0, 0.0, p[1] * (1.0 - p[1]) / (n * p[0])]),
+        Fam::Gamma | Fam::Weibull | Fam::Beta => {
+            // the observed information: the exact Hessian of the negative log-likelihood
+            let (a, b) = (p[0], p[1]);
+            let (h11, h12, h22) = match d.fam {
+                Fam::Gamma => {
+                    let sx: f64 = x.iter().sum();
+                    (n * trigamma(a), n / b, -n * a / (b * b) + 2.0 * sx / b.powi(3))
+                }
+                Fam::Weibull => {
+                    let (mut s0, mut s1, mut s2) = (0.0, 0.0, 0.0);
+                    for &v in x {
+                        let lz = (v / a).ln();
+                        let w = (b * lz).exp();
+                        s0 += w;
+                        s1 += w * lz;
+                        s2 += w * lz * lz;
+                    }
+                    (-n * b / (a * a) + b * (b + 1.0) / (a * a) * s0, n / a - s0 / a - b / a * s1, n / (b * b) + s2)
+                }
+                _ => {
+                    let t = trigamma(a + b);
+                    (n * (trigamma(a) - t), -n * t, n * (trigamma(b) - t))
+                }
+            };
+            let det = h11 * h22 - h12 * h12;
+            Matrix::new(2, 2, vec![h22 / det, -h12 / det, -h12 / det, h11 / det])
+        }
         _ => {
             // the numerical Hessian of the negative log-likelihood
             let f = |q: &[f64]| Dist { fam: d.fam, p: q.to_vec() }.nll(x);
@@ -769,7 +807,171 @@ fn extend(it: &mut Interpreter, name: &'static str, f: fn(&Dist) -> f64) {
     });
 }
 
+
+// ---------------------------------------------------------------- normfit, gamfit, … (the older fit functions)
+
+/// The alpha argument of the fit functions (default 0.05; [] keeps it).
+fn alpha_at(a: &[Value], i: usize, fname: &str) -> Result<f64> {
+    let alpha = match a.get(i) {
+        Some(v) if !v.to_matrix().is_ok_and(|m| m.is_empty()) => v.as_scalar()?,
+        _ => 0.05,
+    };
+    if !(alpha > 0.0 && alpha < 1.0) {
+        return Err(Error::msg(format!("{fname}: alpha must be between 0 and 1")));
+    }
+    Ok(alpha)
+}
+
+/// The data of a fit function: a vector, or the columns of a matrix where `columns`; NaN left out.
+fn fit_data(a: &[Value], fname: &str, columns: bool) -> Result<Vec<Vec<f64>>> {
+    let x = a.first().ok_or_else(|| Error::msg(format!("{fname}(x) needs the data")))?.to_matrix()?;
+    let clean = |v: &[f64]| v.iter().copied().filter(|v| !v.is_nan()).collect::<Vec<f64>>();
+    if x.is_vector() || x.is_empty() {
+        return Ok(vec![clean(&x.data)]);
+    }
+    if !columns || x.dims().len() > 2 {
+        return Err(Error::msg(format!("{fname}: the data must be a vector")));
+    }
+    Ok((0..x.cols).map(|c| clean(&x.data[c * x.rows..(c + 1) * x.rows])).collect())
+}
+
+/// Fit each data set: the estimates (one row per set) and the intervals (2 rows, one column per estimate).
+fn fit_sets(fam: Fam, sets: &[Vec<f64>], alpha: f64) -> Result<Vec<(Vec<f64>, Matrix)>> {
+    sets.iter()
+        .map(|x| {
+            let p = fit(fam, x, f64::NAN)?;
+            let d = Dist { fam, p: p.clone() };
+            Ok((p, intervals(&d, x, alpha)))
+        })
+        .collect()
+}
+
+/// One parameter per data set (expfit, poissfit, raylfit): a row of estimates and a 2×k interval.
+fn one_param(fam: Fam, a: &[Value], fname: &str, nargout: usize) -> Result<Vec<Value>> {
+    let sets = fit_data(a, fname, true)?;
+    let alpha = alpha_at(a, 1, fname)?;
+    if a.len() > 2 {
+        return Err(Error::msg(format!("{fname}: censoring and frequencies are not supported (only {fname}(x, alpha))")));
+    }
+    let fits = fit_sets(fam, &sets, alpha)?;
+    let k = fits.len();
+    let mut out = vec![num(Matrix::new(1, k, fits.iter().map(|f| f.0[0]).collect()))];
+    if nargout > 1 {
+        let ci = if fam == Fam::Rayleigh {
+            // raylfit's exact chi-square interval
+            sets.iter().zip(&fits).flat_map(|(x, f)| {
+                let n = x.len() as f64;
+                let s = 2.0 * n * f.0[0] * f.0[0];
+                [(s / chi2inv(1.0 - alpha / 2.0, 2.0 * n)).sqrt(), (s / chi2inv(alpha / 2.0, 2.0 * n)).sqrt()]
+            }).collect()
+        } else {
+            fits.iter().flat_map(|f| f.1.data.clone()).collect()
+        };
+        out.push(num(Matrix::new(2, k, ci)));
+    }
+    Ok(out)
+}
+
+/// Two parameters from one vector (lognfit, gamfit, wblfit, betafit): [phat, pci].
+fn two_params(fam: Fam, a: &[Value], fname: &str, nargout: usize) -> Result<Vec<Value>> {
+    let sets = fit_data(a, fname, false)?;
+    let alpha = alpha_at(a, 1, fname)?;
+    if a.len() > 2 {
+        return Err(Error::msg(format!("{fname}: censoring, frequencies and options are not supported (only {fname}(x, alpha))")));
+    }
+    let (p, ci) = fit_sets(fam, &sets, alpha)?.remove(0);
+    let mut out = vec![num(Matrix::row_vec(p))];
+    if nargout > 1 {
+        out.push(num(ci));
+    }
+    Ok(out)
+}
+
+fn normfit(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let sets = fit_data(&a, "normfit", true)?;
+    let alpha = alpha_at(&a, 1, "normfit")?;
+    if a.len() > 2 {
+        return Err(Error::msg("normfit: censoring and frequencies are not supported (only normfit(x, alpha))"));
+    }
+    let fits = fit_sets(Fam::Normal, &sets, alpha)?;
+    let k = fits.len();
+    let row = |i: usize| num(Matrix::new(1, k, fits.iter().map(|f| f.0[i]).collect()));
+    let ci = |i: usize| num(Matrix::new(2, k, fits.iter().flat_map(|f| [f.1.get(0, i), f.1.get(1, i)]).collect()));
+    Ok(vec![row(0), row(1), ci(0), ci(1)].into_iter().take(nargout.max(1)).collect())
+}
+
+fn binofit(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let x = a.first().ok_or_else(|| Error::msg("binofit(x, n) needs the successes and the trials"))?.to_matrix()?;
+    let n = a.get(1).ok_or_else(|| Error::msg("binofit(x, n) needs the number of trials"))?.to_matrix()?;
+    let alpha = alpha_at(&a, 2, "binofit")?;
+    let m = x.numel().max(n.numel());
+    if (x.numel() != 1 && x.numel() != m) || (n.numel() != 1 && n.numel() != m) {
+        return Err(Error::msg("binofit: x and n must be scalars or have the same number of elements"));
+    }
+    let beta_inv = |q: f64, a: f64, b: f64| Dist { fam: Fam::Beta, p: vec![a, b] }.icdf(q);
+    let (mut ph, mut lo, mut hi) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..m {
+        let k = if x.numel() == 1 { x.data[0] } else { x.data[i] };
+        let t = if n.numel() == 1 { n.data[0] } else { n.data[i] };
+        if !(t >= 1.0 && t.fract() == 0.0 && k >= 0.0 && k <= t && k.fract() == 0.0) {
+            return Err(Error::msg("binofit: x must be whole numbers from 0 to n, and n positive whole numbers"));
+        }
+        ph.push(k / t);
+        lo.push(if k == 0.0 { 0.0 } else { beta_inv(alpha / 2.0, k, t - k + 1.0) });
+        hi.push(if k == t { 1.0 } else { beta_inv(1.0 - alpha / 2.0, k + 1.0, t - k) });
+    }
+    let mut out = vec![num(Matrix::col_vec(ph))];
+    if nargout > 1 {
+        out.push(num(Matrix::new(m, 2, [lo, hi].concat())));
+    }
+    Ok(out)
+}
+
+fn mle(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let sets = fit_data(&a, "mle", false)?;
+    let (mut fam, mut alpha, mut ntrials) = (Fam::Normal, 0.05, f64::NAN);
+    let mut i = 1;
+    while i < a.len() {
+        let opt = a[i].text().ok_or_else(|| Error::msg(format!("mle: argument {} should be an option name", i + 1)))?.to_lowercase();
+        let val = a.get(i + 1).ok_or_else(|| Error::msg(format!("mle: option \"{opt}\" needs a value")))?;
+        match opt.as_str() {
+            "distribution" => fam = Fam::parse(val.text().ok_or_else(|| Error::msg("mle: \"Distribution\" needs a name"))?)?,
+            "alpha" => alpha = val.as_scalar()?,
+            "ntrials" => ntrials = val.as_scalar()?,
+            other => return Err(Error::msg(format!("mle: unknown option \"{other}\"")).hint("options: \"Distribution\", \"Alpha\", \"NTrials\"; custom pdfs and censoring are not supported")),
+        }
+        i += 2;
+    }
+    if !(alpha > 0.0 && alpha < 1.0) {
+        return Err(Error::msg("mle: \"Alpha\" must be between 0 and 1"));
+    }
+    let x = &sets[0];
+    let mut p = fit(fam, x, ntrials)?;
+    let ci = intervals(&Dist { fam, p: p.clone() }, x, alpha);
+    let n = x.len() as f64;
+    if matches!(fam, Fam::Normal | Fam::Lognormal) {
+        // mle gives the maximum-likelihood sigma (n, not n − 1), with normfit's intervals
+        p[1] *= ((n - 1.0) / n).sqrt();
+    }
+    let (p, ci) = if fam == Fam::Binomial { (vec![p[1]], Matrix::col_vec(vec![ci.get(0, 1), ci.get(1, 1)])) } else { (p, ci) };
+    let mut out = vec![num(Matrix::row_vec(p))];
+    if nargout > 1 {
+        out.push(num(ci));
+    }
+    Ok(out)
+}
+
 pub fn register(it: &mut Interpreter) {
+    it.register("normfit", "[muhat, sigmahat, muci, sigmaci] = normfit(x) — the normal fit of the data x (each column of a matrix; NaN left out):\n  the mean, the standard deviation (n − 1) and their 95% intervals (t and chi-square, exact). normfit(x, alpha) for 100(1 − alpha)%.", normfit);
+    it.register("lognfit", "[parmhat, parmci] = lognfit(x) — the lognormal fit: parmhat = [mu sigma] of log(x) (sigma with n − 1), parmci a 2×2 interval.\n  lognfit(x, alpha) for 100(1 − alpha)%.", |_, a, n| two_params(Fam::Lognormal, &a, "lognfit", n));
+    it.register("expfit", "[muhat, muci] = expfit(x) — the exponential fit: the mean and its exact 95% interval (chi-square); each column of a matrix.\n  expfit(x, alpha) for 100(1 − alpha)%.", |_, a, n| one_param(Fam::Exponential, &a, "expfit", n));
+    it.register("poissfit", "[lambdahat, lambdaci] = poissfit(x) — the Poisson fit: the mean and its exact 95% interval; each column of a matrix.\n  poissfit(x, alpha) for 100(1 − alpha)%.", |_, a, n| one_param(Fam::Poisson, &a, "poissfit", n));
+    it.register("raylfit", "[phat, pci] = raylfit(x) — the Rayleigh fit: B = sqrt(sum(x.^2)/(2n)) and its exact 95% interval (chi-square).\n  raylfit(x, alpha) for 100(1 − alpha)%.", |_, a, n| one_param(Fam::Rayleigh, &a, "raylfit", n));
+    it.register("gamfit", "[phat, pci] = gamfit(x) — the gamma fit by maximum likelihood: phat = [a b] (shape, scale), pci 95% intervals from the\n  observed information on the log scale, as MATLAB. gamfit(x, alpha) for 100(1 − alpha)%.", |_, a, n| two_params(Fam::Gamma, &a, "gamfit", n));
+    it.register("wblfit", "[parmhat, parmci] = wblfit(x) — the Weibull fit by maximum likelihood: parmhat = [A B] (scale, shape), parmci 95% intervals\n  on the log scale, as MATLAB. wblfit(x, alpha) for 100(1 − alpha)%.", |_, a, n| two_params(Fam::Weibull, &a, "wblfit", n));
+    it.register("betafit", "[phat, pci] = betafit(x) — the beta fit by maximum likelihood (data between 0 and 1): phat = [a b], pci 95% intervals\n  on the log scale. betafit(x, alpha) for 100(1 − alpha)%.", |_, a, n| two_params(Fam::Beta, &a, "betafit", n));
+    it.register("binofit", "[phat, pci] = binofit(x, n) — the binomial probability x/n for each count x of n trials and its exact (Clopper–Pearson) 95%\n  interval, one row [lower upper] per count. binofit(x, n, alpha) for 100(1 − alpha)%. Example: binofit(7, 20).", binofit);
+    it.register("mle", "[phat, pci] = mle(x) — maximum-likelihood estimates of the normal distribution (sigma with n, not n − 1) and 95% intervals;\n  mle(x, \"Distribution\", name) for the distributions of fitdist (\"Binomial\" with \"NTrials\"), mle(..., \"Alpha\", a).\n  Custom pdfs and censored data are not supported.", mle);
     it.register(
         "fitdist",
         "pd = fitdist(x, name) — fit a probability distribution to the data x (NaN left out) by maximum likelihood:\n  \"Normal\" (mu, sigma), \"Lognormal\" (mu, sigma), \"Exponential\" (mu), \"Gamma\" (a, b), \"Weibull\" (A, B), \"Beta\" (a, b),\n  \"Rayleigh\" (B), \"Poisson\" (lambda), \"Binomial\" (N, p; with \"NTrials\", N). The normal and lognormal sigma use n − 1, as MATLAB.\n  pd.mu etc. give the parameters; pd.ParameterValues, ParameterNames, ParameterCovariance, DistributionName, InputData.\n  Use pdf(pd, x), cdf, icdf, random(pd, m, n), mean, median, std, var, iqr, paramci(pd) and negloglik(pd).\n  Gamma, Weibull and beta fits solve the likelihood equations exactly; MATLAB's iterations agree to about 6 digits.\n  Example: pd = fitdist([4.1 5.2 6.3 5.0], \"Normal\"); pd.mu gives 5.15.",
