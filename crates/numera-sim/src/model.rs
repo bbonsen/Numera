@@ -876,6 +876,23 @@ pub enum BlockKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ts: Option<f64>,
     },
+    /// A truth table (see [`crate::truth_table`]): `conditions` of the inputs, `decisions`
+    /// (one column of T / F / - per decision, with the actions it runs) and `actions` that
+    /// set the outputs. Executed at its sample time `ts` (default `dt`) as a chart.
+    TruthTable {
+        #[serde(default)]
+        inputs: Vec<String>,
+        #[serde(default)]
+        outputs: Vec<String>,
+        conditions: Vec<String>,
+        #[serde(default)]
+        actions: Vec<String>,
+        decisions: Vec<crate::truth_table::Decision>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts: Option<f64>,
+    },
     /// An event-based state machine (see [`crate::chart`]).
     Chart {
         /// Data inputs (scalar), by variable name.
@@ -1384,6 +1401,7 @@ impl BlockKind {
             BlockKind::FromFile { .. } => "from_file",
             BlockKind::Script { .. } => "script",
             BlockKind::Chart { .. } => "chart",
+            BlockKind::TruthTable { .. } => "truth_table",
             BlockKind::DigitalIn { .. } => "digital_in",
             BlockKind::DigitalOut { .. } => "digital_out",
             BlockKind::AnalogIn { .. } => "analog_in",
@@ -1429,6 +1447,7 @@ impl BlockKind {
             BlockKind::Probe { .. } | BlockKind::ConnectionPort => 0,
             BlockKind::PhysicalNetwork(n) | BlockKind::PhysicalTap { net: n, .. } => n.n_inputs(),
             BlockKind::Chart { inputs, events, .. } => inputs.len() + events.iter().filter(|e| e.scope == EventScope::Input).count(),
+            BlockKind::TruthTable { inputs, .. } => inputs.len(),
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
             BlockKind::Logic { op: LogicOp::Not, .. } => 1,
             BlockKind::Logic { inputs, .. } => *inputs,
@@ -1461,6 +1480,7 @@ impl BlockKind {
             BlockKind::Chart { outputs, events, state_output, .. } => {
                 outputs.len() + events.iter().filter(|e| e.scope == EventScope::Output).count() + *state_output as usize
             }
+            BlockKind::TruthTable { outputs, .. } => outputs.len(),
             BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).count(),
             BlockKind::Physical { component, .. } => crate::physical::io_counts(component).1,
             BlockKind::Probe { .. } => 1,
@@ -1483,6 +1503,7 @@ impl BlockKind {
             | BlockKind::RateLimiter { ts, .. }
             | BlockKind::DiscreteTf { ts, .. }
             | BlockKind::Chart { ts, .. }
+            | BlockKind::TruthTable { ts, .. }
             | BlockKind::RandomNumber { ts, .. } => Some(ts.unwrap_or(default_dt)),
             BlockKind::Script { ts: Some(ts), .. } => Some(*ts),
             _ => None,

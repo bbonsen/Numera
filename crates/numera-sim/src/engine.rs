@@ -368,6 +368,7 @@ impl Compiled {
         let mut model = crate::firmware::lower_for_simulation(&crate::physical::lower(&flatten(model)?)?)?;
         load_data_files(&mut model.blocks)?;
         lower_signal_builders(&mut model.blocks)?;
+        crate::truth_table::lower(&mut model.blocks)?;
         check_new_blocks(&model)?;
         let mut index = HashMap::new();
         for (i, b) in model.blocks.iter().enumerate() {

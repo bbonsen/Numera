@@ -22,6 +22,7 @@ pub mod realtime;
 pub mod script;
 pub mod lookup;
 pub mod sources;
+pub mod truth_table;
 
 pub use codegen::{generate, generate_c, GeneratedCode};
 pub use engine::{simulate, simulate_observed, Compiled, SimResult, SimStats, STOPPED};
@@ -333,7 +334,7 @@ pub fn load_model_with(path_or_json: &str, it: Option<&mut Interpreter>) -> Resu
 /// Keys whose text values are names or code, not expressions.
 const TEXT_KEYS: &[&str] = &[
     "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pin_b", "pull", "cs", "style", "colors",
-    "distribution", "control", "trigger", "conditions", "names", "select", "signal", "side",
+    "distribution", "control", "trigger", "conditions", "names", "select", "signal", "side", "actions", "decisions",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
 const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes", "links", "format_version"];
