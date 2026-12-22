@@ -23,6 +23,12 @@ window.NUMERA_HELP_FIGURES = {
   "plots-maps.svg",
   "plots-maps-2.svg"
  ],
+ "plots-geobubbles": [
+  "plots-geobubbles.svg"
+ ],
+ "plots-geoshow": [
+  "plots-geoshow.svg"
+ ],
  "fn-plot": [
   "fn-plot.svg"
  ],
@@ -76,6 +82,12 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-geodensityplot": [
   "fn-geodensityplot.svg"
+ ],
+ "fn-geoshow": [
+  "fn-geoshow.svg"
+ ],
+ "fn-fill": [
+  "fn-fill.svg"
  ],
  "fn-image": [
   "fn-image.svg"
