@@ -3,6 +3,9 @@
 
 use numera_sim::*;
 
+mod common;
+use common::charts::STATE_TABLE_EVENTS;
+
 fn example() -> String {
     std::fs::read_to_string(format!("{}/../../examples/state_table.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
@@ -71,13 +74,35 @@ fn tables_are_checked() {
     let e = errors(&base.replace(r#"{ "name": "Cooldown", "entry": "on = 0;" }"#, r#"{ "name": "Idle", "entry": "on = 0;" }"#));
     assert!(e.contains("two states named Idle"), "{e}");
     let e = errors(&base.replace(r#""after": 2, "to": "Idle""#, r#""event": "go", "to": "Idle""#));
-    assert!(e.contains("has no events"), "{e}");
+    assert!(e.contains("transition 4 (from Cooldown to Idle): there is no event go"), "{e}");
+    let ev = STATE_TABLE_EVENTS.replace("SOLVER", "rk4");
+    let e = errors(&ev.replace(r#""event":"stop""#, r#""event":"done""#));
+    assert!(e.contains("done is an output event"), "{e}");
+    let e = errors(&ev.replace(r#"{"name":"done","scope":"output"}"#, r#"{"name":"stop","scope":"output"}"#));
+    assert!(e.contains("two events named stop"), "{e}");
     let e = errors(&base.replace(r#"{ "name": "Cooldown", "entry": "on = 0;" }"#, r#"{ "name": "Cooldown", "entry": "on = 0;", "parent": "Idle" }"#));
     assert!(e.contains("no substates"), "{e}");
     // states never reached are notes
     let m = parse_model(&base).unwrap();
     let BlockKind::StateTable { states, transitions, .. } = &m.blocks[1].kind else { panic!() };
-    assert!(state_table::check("pump", states, transitions).unwrap().is_empty());
-    let notes = state_table::check("pump", states, &transitions[..1]).unwrap();
+    assert!(state_table::check("pump", states, transitions, &[]).unwrap().is_empty());
+    let notes = state_table::check("pump", states, &transitions[..1], &[]).unwrap();
     assert_eq!(notes, vec!["state Cooldown is never reached: no transition leads to it from Idle".to_string()]);
+}
+
+#[test]
+fn tables_take_and_send_events() {
+    for solver in ["rk4", "euler", "dopri45"] {
+        let text = STATE_TABLE_EVENTS.replace("SOLVER", solver);
+        let r = simulate(&parse_model(&text).unwrap()).unwrap();
+        let at = |n: &str, t: f64| r.signals[n][r.t.iter().position(|&x| (x - t).abs() < 1e-9).unwrap()];
+        for (t, y, done) in [(0.95, 1.0, 0.0), (1.15, 0.0, 1.0), (1.65, 1.0, 1.0), (2.15, 0.0, 2.0), (2.65, 1.0, 2.0), (3.15, 0.0, 3.0), (3.45, 1.0, 3.0)] {
+            assert_eq!((at("y", t), at("done", t)), (y, done), "{solver}: t = {t}");
+        }
+        // the same as the chart it stands for
+        let chart = text.replace(r#""type":"state_table""#, r#""type":"chart""#).replace(r#""ts":0.1,"#, r#""ts":0.1,"initial":"Run","#);
+        let c = simulate(&parse_model(&chart).unwrap()).unwrap();
+        assert_eq!(r.signals["y"], c.signals["y"]);
+        assert_eq!(r.signals["done"], c.signals["done"]);
+    }
 }

@@ -267,10 +267,10 @@
   // as numera-sim's state_table.rs: states (rows) with entry / during / exit, transitions
   // { from, guard, after, every, action, to } tried in the order listed
 
-  const always = (t) => !String(t.guard || "").trim() && t.after == null && t.every == null;
+  const always = (t) => !String(t.guard || "").trim() && t.after == null && t.every == null && !t.event;
 
   /** { errors, notes } of a state transition table, as the simulator checks it. */
-  function stateTableCheck(states, transitions) {
+  function stateTableCheck(states, transitions, events = []) {
     const errors = [], notes = [];
     if (!states.length) return { errors: ["a state transition table needs at least one state"], notes };
     const names = states.map((s) => s.name);
@@ -278,13 +278,22 @@
       if (!String(s.name || "").trim()) errors.push(`state ${k + 1} has no name`);
       else if (names.indexOf(s.name) < k) errors.push(`there are two states named ${s.name}`);
     });
+    events.forEach((e, k) => {
+      if (!String(e.name || "").trim()) errors.push(`event ${k + 1} has no name`);
+      else if (events.findIndex((o) => o.name === e.name) < k) errors.push(`there are two events named ${e.name}`);
+    });
     transitions.forEach((t, k) => {
       const which = `transition ${k + 1} (from ${t.from} to ${t.to})`;
       if (!names.includes(t.from)) errors.push(`${which}: there is no state ${t.from}`);
       else if (!names.includes(t.to)) errors.push(`${which}: there is no state ${t.to}`);
+      if (t.event) {
+        const e = events.find((x) => x.name === t.event);
+        if (!e) errors.push(`${which}: there is no event ${t.event}`);
+        else if (e.scope === "output") errors.push(`${which}: ${t.event} is an output event: it is sent, not received`);
+      }
       if (always(t)) {
         const later = transitions.findIndex((o, j) => j > k && o.from === t.from);
-        if (later >= 0) errors.push(`${which} has no condition, so it is always taken and transition ${later + 1} after it never is; give it a condition or move it last`);
+        if (later >= 0) errors.push(`${which} has no condition, so it is always taken and transition ${later + 1} after it never is; give it a condition or an event, or move it last`);
       }
     });
     if (!errors.length) {
@@ -344,6 +353,15 @@
       trs.forEach((t, j) => {
         if (t.from !== st.name) return;
         const line = el("div", { class: "row st-tr" }, card);
+        const heard = (b.events || []).filter((e) => e.scope !== "output");
+        if (heard.length || t.event) {
+          const ev = el("select", { class: "st-ev", title: "the event it waits for (with the condition, if any)" }, line);
+          el("option", { value: "" }, ev, "—");
+          for (const e of heard) el("option", { value: e.name }, ev, "⚡" + e.name);
+          if (t.event && !heard.some((e) => e.name === t.event)) el("option", { value: t.event }, ev, "⚡" + t.event + "?");
+          ev.value = t.event || "";
+          ev.onchange = () => mutate(() => { if (ev.value) t.event = ev.value; else delete t.event; });
+        }
         const g = text(line, t.guard, { placeholder: "condition", title: "taken when this holds (a Numera expression of the inputs, outputs and parameters)" }, (v) => { if (v.trim()) t.guard = v.trim(); else delete t.guard; });
         g.classList.add("st-guard");
         text(line, t.after ?? "", { size: "3", placeholder: "after", title: "or: after this many seconds in the state" }, (v) => { const x = Number(v); if (v.trim() && Number.isFinite(x)) t.after = x; else delete t.after; });
@@ -360,8 +378,8 @@
       el("button", { title: `A transition from ${st.name}`, onclick: () => mutate(() => trs.push({ from: st.name, guard: "", to: states[(k + 1) % states.length].name })) }, el("div", { class: "row" }, card), "+ Transition");
     });
     el("button", { onclick: () => mutate(() => { let n = states.length + 1; while (states.some((s) => s.name === `S${n}`)) n++; states.push({ name: `S${n}` }); }) }, el("div", { class: "row" }, box), "+ State");
-    el("div", { class: "hint" }, box, "It starts in the first state (▶). Each run, the transitions of the active state are tried in order and the first whose condition holds (or whose time is up) is taken: exit, action, then the next state's entry; otherwise its during action runs.");
-    const { errors, notes } = stateTableCheck(states, trs);
+    el("div", { class: "hint" }, box, "It starts in the first state (▶). Each run, the transitions of the active state are tried in order and the first whose event is present, condition holds (or time is up) is taken: exit, action, then the next state's entry; otherwise its during action runs. send(name) in an action sends a local or output event.");
+    const { errors, notes } = stateTableCheck(states, trs, b.events || []);
     for (const e of errors) el("div", { class: "err" }, box, e);
     for (const n of notes) el("div", { class: "muted" }, box, n);
   }

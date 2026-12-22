@@ -338,6 +338,7 @@ fn generated_c_matches_simulation_state_charts() {
             ("between", fixed(BETWEEN)),
             ("exact", EXACT.replace("SOLVER", solver).replace("EXACT", "true")),
             ("sampled", EXACT.replace("SOLVER", solver).replace("EXACT", "false")),
+            ("table_events", STATE_TABLE_EVENTS.replace("SOLVER", solver)),
         ] {
             check_sil(&parse_model(&json).unwrap(), &format!("chart_{tag}_{solver}"));
         }

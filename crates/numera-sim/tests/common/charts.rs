@@ -144,3 +144,15 @@ pub const VECTORS: &str = r#"{"name":"vecs","dt":0.01,"t_end":2,"solver":"SOLVER
                  {"from":"Hold","to":"Fill","after":0.3}]},
  {"id":"y","type":"outport"},{"id":"s","type":"outport"},{"id":"hi","type":"outport"},{"id":"st","type":"outport"}],
  "connections":[["a","mx:1"],["b","mx:2"],["c0","mx:3"],["mx","c"],["c:1","y"],["c:2","s"],["c:3","hi"],["c:4","st"]]}"#;
+
+/// A state transition table with events: `stop` (an input event, from a pulse rising at 1,
+/// 2, 3) halts it for 0.3 s, and each halt sends the output event `done`.
+pub const STATE_TABLE_EVENTS: &str = r#"{"name":"stevents","dt":0.01,"t_end":3.5,"solver":"SOLVER","blocks":[
+ {"id":"u","type":"ramp","slope":1},
+ {"id":"b","type":"pulse","period":1,"duty":0.5},
+ {"id":"tab","type":"state_table","inputs":["u"],"outputs":["y"],"ts":0.1,
+  "events":[{"name":"stop"},{"name":"done","scope":"output"}],
+  "states":[{"name":"Run","entry":"y = 1;"},{"name":"Halt","entry":"y = 0; send(done);"}],
+  "transitions":[{"from":"Run","event":"stop","to":"Halt"},{"from":"Halt","after":0.3,"to":"Run"}]},
+ {"id":"y","type":"outport"},{"id":"done","type":"outport"}],
+ "connections":[["u","tab:1"],["b","tab:2"],["tab:1","y"],["tab:2","done"]]}"#;

@@ -365,3 +365,4 @@ body.model-window { display: block; }
 .me-st .st-tr input.st-guard { flex: 1.6; }
 .me-st .st-tr input[size="3"] { flex: 0 0 3.2em; }
 .me-st select { font-size: 12px; max-width: 6em; }
+.me-st select.st-ev { max-width: 6em; }

@@ -593,8 +593,8 @@
       case "can_transmit": case "serial_transmit": case "i2c_write": case "spi_write": return (b.signals || []).length;
       case "script": return (b.inputs || []).length;
       case "fmu": return fmuOf(b)?.inputs?.length ?? 1;
-      case "chart": return (b.inputs || []).length + inEvents(b).length;
-      case "truth_table": case "state_table": return (b.inputs || []).length;
+      case "chart": case "state_table": return (b.inputs || []).length + inEvents(b).length;
+      case "truth_table": return (b.inputs || []).length;
       default: return 1;
     }
   };
@@ -612,9 +612,9 @@
     if (b.type === "if") return ifOuts(b).length;
     if (b.type === "switch_case") return caseOuts(b).length;
     if (b.type === "bus_selector") return (b.select || []).length;
-    if (b.type === "script" || b.type === "truth_table" || b.type === "state_table") return (b.outputs || []).length;
+    if (b.type === "script" || b.type === "truth_table") return (b.outputs || []).length;
     if (b.type === "fmu") return fmuOf(b)?.outputs?.length ?? 1;
-    if (b.type === "chart") return (b.outputs || []).length + outEvents(b).length + (b.state_output ? 1 : 0);
+    if (b.type === "chart" || b.type === "state_table") return (b.outputs || []).length + outEvents(b).length + (b.state_output ? 1 : 0);
     return 1;
   };
   const inLabels = (b) => {
@@ -625,9 +625,9 @@
     if (b.type === "variable_delay") return ["u", "d"];
     if (b.type === "xy_scope") return ["x", "y"];
     if (b.type === "lookup2d") return ["row", "col"];
-    if (b.type === "script" || b.type === "truth_table" || b.type === "state_table") return b.inputs || [];
+    if (b.type === "script" || b.type === "truth_table") return b.inputs || [];
     if (b.type === "fmu") return fmuOf(b)?.inputs || [];
-    if (b.type === "chart") return [...(b.inputs || []), ...inEvents(b).map((e) => "⚡" + e.name)];
+    if (b.type === "chart" || b.type === "state_table") return [...(b.inputs || []), ...inEvents(b).map((e) => "⚡" + e.name)];
     if (b.type.endsWith("_transmit") || (b.type.endsWith("_receive") && b.sim_input)) return (b.signals || []).map((x) => x.name);
     if (b.type === "sum") return (String(b.signs).match(/[+-]/g) || []);
     if (b.type === "subsystem") return [...b.blocks.filter((x) => x.type === "inport").map((x) => x.id), ...ctlPorts(b).map((p) => (p === "trig" ? TRIGGER_MARK[b.trigger || "rising"] : p))];
@@ -642,9 +642,9 @@
     if (b.type === "library_block") return libPorts(b, "outport");
     if (b.type === "encoder") return ["angle", "speed"];
     if (b.type.endsWith("_receive")) return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
-    if (b.type === "script" || b.type === "truth_table" || b.type === "state_table") return b.outputs || [];
+    if (b.type === "script" || b.type === "truth_table") return b.outputs || [];
     if (b.type === "fmu") return fmuOf(b)?.outputs || [];
-    if (b.type === "chart") return [...(b.outputs || []), ...outEvents(b).map((e) => "⚡" + e.name), ...(b.state_output ? ["state"] : [])];
+    if (b.type === "chart" || b.type === "state_table") return [...(b.outputs || []), ...outEvents(b).map((e) => "⚡" + e.name), ...(b.state_output ? ["state"] : [])];
     if (b.type === "if") return ifOuts(b);
     if (b.type === "switch_case") return caseOuts(b);
     if (b.type === "bus_selector") return b.select || [];
@@ -2254,6 +2254,9 @@
     const nm = (k, label) => field(box, label, (b[k] || []).join(", "), (s) => { const v = names(s); mutate(() => { b[k] = v; prune(d); }); });
     nm("inputs", "Inputs (names)");
     nm("outputs", "Outputs (names)");
+    if (b.type === "state_table") {
+      field(box, "Events", eventsText(b.events), (s) => { const v = parseEvents(s); mutate(() => { setOrDelete(b, "events", v); prune(d); }); }, { hint: PARAM_HINT.events });
+    }
     grid(box, b, { el, mutate });
     field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, true); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
     field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : orExpr(parseNum)(s); if (typeof v === "number" && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "ts", v)); },
