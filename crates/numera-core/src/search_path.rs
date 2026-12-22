@@ -313,7 +313,7 @@ impl Interpreter {
         let packages = crate::packages::installed();
         let package = packages.iter().find(|p| path.parent() == Some(p.dir.as_path())).map(|p| p.name.clone());
         let relative = path.parent().is_some_and(|d| d == Path::new("."));
-        let path = if relative { std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()) } else { path.to_path_buf() };
+        let path = if relative { canonical(path).unwrap_or_else(|_| path.to_path_buf()) } else { path.to_path_buf() };
         // a file in the current folder that is also on the path (cd into the library) counts as on the path
         let in_current_folder = relative && !path.parent().is_some_and(|d| self.search_path.iter().any(|p| p == d));
         let (help, script) = match self.load_file(&path) {
@@ -565,7 +565,7 @@ pub fn register(it: &mut Interpreter) {
                     if !d.is_dir() {
                         return Err(Error::msg(format!("`{}` is not a folder", d.display())).hint(format!("relative folders start at the current folder, {}", std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default())));
                     }
-                    let d = std::fs::canonicalize(&d).unwrap_or(d);
+                    let d = canonical(&d).unwrap_or(d);
                     dirs.push(d);
                 }
             }
@@ -585,7 +585,7 @@ pub fn register(it: &mut Interpreter) {
         it.refresh_path();
         for v in &a {
             for d in std::env::split_paths(v.as_str()?) {
-                let d = std::fs::canonicalize(&d).unwrap_or(d);
+                let d = canonical(&d).unwrap_or(d);
                 it.search_path.retain(|p| *p != d);
             }
         }
@@ -606,7 +606,7 @@ pub fn register(it: &mut Interpreter) {
             return Ok(vec![Value::Str(String::new())]);
         }
         let mut out = Vec::new();
-        genpath(&std::fs::canonicalize(&d).unwrap_or(d), &mut out);
+        genpath(&canonical(&d).unwrap_or(d), &mut out);
         Ok(vec![Value::Str(joined(&out))])
     });
     it.register("userpath", "userpath — your library folder: function files there can be called by name from anywhere\n  It is ~/Numera/lib (or $NUMERA_HOME/lib) and is always on the path.", |it, _, nargout| {
@@ -641,7 +641,7 @@ pub fn register(it: &mut Interpreter) {
         } else if it.has_function(&n) {
             format!("{n} is a function defined in the running code")
         } else if let Some(p) = it.find_file(&n) {
-            let p = std::fs::canonicalize(&p).unwrap_or(p);
+            let p = canonical(&p).unwrap_or(p);
             let mut s = p.display().to_string();
             if let Some(k) = crate::packages::installed().into_iter().find(|k| p.parent() == Some(k.dir.as_path())) {
                 s.push_str(&format!(" (package {})", k.name));
@@ -661,4 +661,14 @@ pub fn register(it: &mut Interpreter) {
         }
         Ok(vec![Value::Str(r)])
     });
+}
+
+/// `std::fs::canonicalize` without the `\\?\` prefix it gives on Windows (`\\?\C:\…`), so
+/// paths are shown as one would type them. UNC paths (`\\?\UNC\…`) keep it.
+fn canonical(p: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let c = std::fs::canonicalize(p)?;
+    Ok(match c.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => c,
+    })
 }
