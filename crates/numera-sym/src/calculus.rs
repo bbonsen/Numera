@@ -243,12 +243,27 @@ pub fn integrate(e: &Expr, x: &Expr) -> Option<Expr> {
     if outer.is_none() {
         crate::mpoly::set_deadline(None);
     }
-    let f = h.or_else(|| match crate::risch::risch(e, x) {
+    let risch = || match crate::risch::risch(e, x) {
         crate::risch::Verdict::Found(f) => Some(f),
         _ => None,
-    })?;
+    };
+    // exact first: an answer with floats (numeric roots) for an exact integrand gives way
+    // to an exact one from the Risch algorithm (a `rootsum` over the roots), if it has one
+    let h = match h {
+        Some(f) if has_float(&f) && !has_float(e) => risch().filter(|g| !has_float(g)).or(Some(f)),
+        h => h,
+    };
+    let f = h.or_else(risch)?;
     // a numeric guard: the derivative must give the integrand back
     (crate::check::antiderivative(e, &f, x) != Some(false)).then_some(f)
+}
+
+/// Whether `e` has a floating-point number in it.
+fn has_float(e: &Expr) -> bool {
+    match e.node() {
+        Node::Num(n) => !n.is_exact(),
+        _ => e.args().iter().any(has_float),
+    }
 }
 
 pub(crate) fn integrate_depth(e: &Expr, x: &Expr, depth: usize) -> Option<Expr> {

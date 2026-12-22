@@ -960,8 +960,11 @@ and <code>tan</code> are part of it too (<code>int(x^2*exp(x)*cos(x))</code>; <c
 elementary), with symbolic parameters a proof holds for generic values and names its conditions
 (<code>int(exp(a*x^3))</code>: "the proof assumes a ≠ 0"), and a residue polynomial of degree three or
 more that the other methods cannot split gives a <code>rootsum(p, z, g)</code>, the sum of <code>g</code> over
-the roots <code>z</code> of <code>p</code> (<code>double</code> evaluates it). Square roots and other algebraic
-functions are outside it.</p>
+the roots <code>z</code> of <code>p</code> (<code>double</code> evaluates it; it also takes the place of numeric
+roots, as in <code>int(x/(x^4 + x + 1))</code>). <code>asin</code>, <code>acos</code> and <code>sqrt(1 - u^2)</code> of a
+linear <code>u</code> are handled through <code>u = sin(θ)</code> (<code>int(asin(x)^2)</code>; <code>asin(x)/x</code> and
+<code>atan(x)/x</code> are proved not elementary). Other square roots, such as <code>sqrt(x^2 + 1)</code>, and other
+algebraic functions are outside it.</p>
 <pre class="ex">syms x
 int(x^x*(log(x) + 1), x), int((exp(x) + 1)/(exp(x) + x), x)
 int(log(log(x))/x, x), int(exp(x)/(1 + exp(2*x)), x)</pre>

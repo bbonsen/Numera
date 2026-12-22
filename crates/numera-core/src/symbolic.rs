@@ -1147,7 +1147,7 @@ pub fn register(it: &mut Interpreter) {
     }
     it.register(
         "int",
-        "int(f) or int(f, x) — antiderivative; int(f, x, a, b) — definite integral.\n  Handles polynomials, rational functions (partial fractions), exp/sin/cos/log of linear arguments,\n  integration by parts for polynomial × exp/sin/cos/log, and substitution; then the Risch algorithm\n  for towers of exp, log, atan, sin, cos and tan, which also proves when there is no elementary\n  antiderivative (exp(x^2), 1/log(x), x^x, sin(x^2); with parameters for generic values).\n  Residues of degree three or more give rootsum(p, z, g): g summed over the roots z of p.",
+        "int(f) or int(f, x) — antiderivative; int(f, x, a, b) — definite integral.\n  Handles polynomials, rational functions (partial fractions), exp/sin/cos/log of linear arguments,\n  integration by parts for polynomial × exp/sin/cos/log, and substitution; then the Risch algorithm\n  for towers of exp, log, atan, sin, cos and tan (asin, acos and sqrt(1 - u^2) of a linear u through\n  u = sin(t)), which also proves when there is no elementary antiderivative (exp(x^2), 1/log(x),\n  x^x, sin(x^2), asin(x)/x, atan(x)/x; with parameters for generic values). Residues of degree\n  three or more give rootsum(p, z, g): g summed over the roots z of p (also in place of floats).",
         |_, a, _| int_builtin(&a),
     );
     it.register(
