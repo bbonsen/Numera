@@ -1,0 +1,269 @@
+// Editors for the model editor that are tables: the truth table block (conditions × decisions,
+// actions) and the model's bus types. Kept apart from model-editor.js so the checks run in the
+// tests (ui/tests/sim-tables.test.mjs) without a page.
+//
+//   check(conditions, actions, decisions)   the truth table's errors (missing cases, decisions
+//                                           never taken, bad cells) and notes (overlaps), as
+//                                           the simulator reports them (numera-sim truth_table.rs)
+//   busTypeErrors(types)                    what is wrong with bus types: names, unknown
+//                                           nested types, a type that contains itself
+//   busWidth(types, name)                   the number of values of a bus type
+//   truthTableEditor(box, b, ui)            the grid in the properties panel
+//   busTypesEditor(box, m, ui)              the bus types of a model
+//
+// `ui` is `{ el, mutate }`: the editor's element helper and its undoable change.
+(function (root) {
+  "use strict";
+
+  const MAX_CONDITIONS = 16;
+  /** A cell of a decision: "T", "F", "-", or null when it is none of them. */
+  function cell(s) {
+    s = String(s ?? "").trim();
+    if (["T", "t", "1", "true"].includes(s)) return "T";
+    if (["F", "f", "0", "false"].includes(s)) return "F";
+    if (["-", "", "x", "X", "*"].includes(s)) return "-";
+    return null;
+  }
+  const matches = (col, c) => col.every((v, k) => v === "-" || (v === "T") === (((c >> k) & 1) === 1));
+  const caseText = (n, c) => Array.from({ length: n }, (_, k) => ((c >> k) & 1 ? "T" : "F")).join(" ");
+
+  /** The truth table's errors and notes. */
+  function check(conditions, actions, decisions) {
+    conditions = conditions || []; actions = actions || []; decisions = decisions || [];
+    const n = conditions.length, errors = [], notes = [];
+    if (n > MAX_CONDITIONS) return { errors: [`at most ${MAX_CONDITIONS} conditions, not ${n}`], notes };
+    if (!decisions.length) return { errors: ["no decisions"], notes };
+    conditions.forEach((c, k) => { if (!String(c).trim()) errors.push(`condition ${k + 1} is empty`); });
+    const cols = [];
+    decisions.forEach((d, j) => {
+      const vals = d.values || [];
+      if (vals.length !== n) errors.push(`decision ${j + 1} has ${vals.length} value(s); give one (T, F or -) per condition (${n})`);
+      const col = vals.map(cell);
+      col.forEach((v, k) => { if (v === null) errors.push(`decision ${j + 1}, condition ${k + 1}: \`${vals[k]}\` is not T, F or -`); });
+      (d.actions || []).forEach((a) => { if (!(a >= 1 && a <= actions.length)) errors.push(`decision ${j + 1} runs action ${a}, but there are ${actions.length} action(s)`); });
+      cols.push(col);
+    });
+    if (errors.length) return { errors, notes };
+    const all = 1 << n;
+    const takenBy = [];
+    const missing = [];
+    for (let c = 0; c < all; c++) {
+      const t = cols.findIndex((col) => matches(col, c));
+      takenBy.push(t);
+      if (t < 0) missing.push(c);
+    }
+    if (missing.length) {
+      const shown = missing.slice(0, 4).map((c) => `[${caseText(n, c)}]`).join(", ");
+      errors.push(`misses ${missing.length} case(s) of its conditions: ${shown}${missing.length > 4 ? ` and ${missing.length - 4} more` : ""} (add decisions, or a last decision of - as the default)`);
+      return { errors, notes };
+    }
+    cols.forEach((col, j) => {
+      const mine = [];
+      for (let c = 0; c < all; c++) if (matches(col, c)) mine.push(c);
+      const earlier = [...new Set(mine.map((c) => takenBy[c]).filter((t) => t !== j))].sort((a, b) => a - b).map((e) => e + 1);
+      if (mine.every((c) => takenBy[c] !== j)) {
+        errors.push(`decision ${j + 1} is never taken: decision${earlier.length === 1 ? "" : "s"} ${earlier.join(", ")} cover${earlier.length === 1 ? "s" : ""} every case it matches`);
+      } else if (earlier.length && !col.every((v) => v === "-")) {
+        notes.push(`decision ${j + 1} shares cases with decision ${earlier.join(", ")} (the earlier one is taken)`);
+      }
+    });
+    return { errors, notes };
+  }
+
+  /** A new truth table block's parameters. */
+  function newTable() {
+    return {
+      inputs: ["u"], outputs: ["y"],
+      conditions: ["u > 0"],
+      actions: ["y = 1;", "y = 0;"],
+      decisions: [{ values: ["T"], actions: [1] }, { values: ["-"], actions: [2] }],
+    };
+  }
+
+  // ---------------------------------------------------------------- bus types
+  const DTYPES = ["double", "single", "boolean", "int8", "uint8", "int16", "uint16", "int32", "uint32"];
+  const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+  function busTypeErrors(types) {
+    types = types || {};
+    const errors = [];
+    for (const [name, elems] of Object.entries(types)) {
+      if (!IDENT.test(name)) errors.push(`\`${name}\` is not a valid bus type name (letters, digits, _)`);
+      if (!Array.isArray(elems) || !elems.length) { errors.push(`bus type ${name} has no elements`); continue; }
+      const seen = new Set();
+      for (const e of elems) {
+        if (!IDENT.test(e.name || "")) errors.push(`bus type ${name}: \`${e.name ?? ""}\` is not a valid element name`);
+        if (seen.has(e.name)) errors.push(`bus type ${name}: two elements are named \`${e.name}\``);
+        seen.add(e.name);
+        if (e.bus && !(e.bus in types)) errors.push(`bus type ${name}, element ${e.name}: there is no bus type \`${e.bus}\``);
+        if (!e.bus && e.width !== undefined && !(Number.isInteger(e.width) && e.width >= 1)) errors.push(`bus type ${name}: element ${e.name} needs a width of at least 1`);
+        if (e.type && !DTYPES.includes(e.type)) errors.push(`bus type ${name}: element ${e.name} has the unknown data type ${e.type}`);
+      }
+    }
+    // a type that contains itself
+    const visit = (name, path) => {
+      if (path.includes(name)) return [...path, name];
+      for (const e of types[name] || []) {
+        if (e.bus && e.bus in types) { const c = visit(e.bus, [...path, name]); if (c) return c; }
+      }
+      return null;
+    };
+    for (const name of Object.keys(types)) {
+      const c = visit(name, []);
+      if (c) { errors.push(`bus type ${c[c.length - 1]} contains itself (${c.join(" → ")})`); break; }
+    }
+    return errors;
+  }
+
+  /** The number of values of bus type `name` (NaN when it cannot be worked out). */
+  function busWidth(types, name, depth = 0) {
+    const elems = (types || {})[name];
+    if (!elems || depth > 32) return NaN;
+    return elems.reduce((s, e) => s + (e.bus ? busWidth(types, e.bus, depth + 1) : e.width ?? 1), 0);
+  }
+
+  // ---------------------------------------------------------------- the editors
+  const NEXT = { T: "F", F: "-", "-": "T" };
+
+  /** The grid of a truth table block: conditions as rows, decisions as columns, then actions. */
+  function truthTableEditor(box, b, { el, mutate }) {
+    const conds = b.conditions || (b.conditions = []);
+    const acts = b.actions || (b.actions = []);
+    const decs = b.decisions || (b.decisions = []);
+    el("label", {}, box, "Conditions and decisions");
+    const wrap = el("div", { class: "me-tt" }, box);
+    const table = el("table", {}, wrap);
+    const head = el("tr", {}, table);
+    el("th", {}, head, "");
+    el("th", {}, head, "Condition");
+    decs.forEach((d, j) => {
+      const th = el("th", { title: `Decision ${j + 1}` }, head, `D${j + 1}`);
+      el("button", { class: "tt-x", title: `Remove decision ${j + 1}`, onclick: () => mutate(() => decs.splice(j, 1)) }, th, "×");
+    });
+    conds.forEach((c, k) => {
+      const tr = el("tr", {}, table);
+      const td0 = el("td", { class: "tt-n" }, tr, String(k + 1));
+      el("button", { class: "tt-x", title: `Remove condition ${k + 1}`, onclick: () => mutate(() => { conds.splice(k, 1); decs.forEach((d) => d.values?.splice(k, 1)); }) }, td0, "×");
+      const tdc = el("td", {}, tr);
+      const inp = el("input", { type: "text", spellcheck: "false", value: c }, tdc);
+      inp.addEventListener("change", () => mutate(() => (conds[k] = inp.value.trim())));
+      decs.forEach((d, j) => {
+        const v = cell(d.values?.[k]) ?? "?";
+        const td = el("td", {}, tr);
+        el("button", { class: "tt-cell tt-" + (v === "-" ? "any" : v), title: "T (true), F (false) or - (either): click to change", onclick: () => mutate(() => {
+          d.values = d.values || [];
+          while (d.values.length < conds.length) d.values.push("-");
+          d.values[k] = NEXT[v] || "-";
+        }) }, td, v);
+      });
+    });
+    const ar = el("tr", { class: "tt-acts" }, table);
+    el("td", {}, ar, "");
+    el("td", {}, ar, "Actions");
+    decs.forEach((d) => {
+      const td = el("td", {}, ar);
+      const inp = el("input", { type: "text", spellcheck: "false", value: (d.actions || []).join(","), title: "the actions it runs, by number, in order: 1,3" }, td);
+      inp.addEventListener("change", () => {
+        const v = inp.value.split(/[\s,]+/).filter(Boolean).map(Number);
+        if (v.some((x) => !Number.isInteger(x) || x < 1)) { inp.classList.add("bad"); inp.title = "action numbers: 1, 2, …"; return; }
+        mutate(() => (d.actions = v));
+      });
+    });
+    const row = el("div", { class: "row" }, box);
+    el("button", { onclick: () => mutate(() => { conds.push(""); decs.forEach((d) => (d.values = [...(d.values || []), "-"])); }) }, row, "+ Condition");
+    el("button", { onclick: () => mutate(() => decs.push({ values: conds.map(() => "-"), actions: [] })) }, row, "+ Decision");
+    el("label", {}, box, "Actions");
+    acts.forEach((a, k) => {
+      const line = el("div", { class: "tt-action" }, box);
+      el("span", { class: "tt-n" }, line, String(k + 1));
+      const ta = el("textarea", { spellcheck: "false", rows: "1" }, line);
+      ta.value = a;
+      ta.addEventListener("change", () => mutate(() => (acts[k] = ta.value)));
+      el("button", { class: "tt-x", title: `Remove action ${k + 1} (later numbers move up)`, onclick: () => mutate(() => {
+        acts.splice(k, 1);
+        for (const d of decs) d.actions = (d.actions || []).filter((x) => x !== k + 1).map((x) => (x > k + 1 ? x - 1 : x));
+      }) }, line, "×");
+    });
+    el("button", { onclick: () => mutate(() => acts.push("")) }, el("div", { class: "row" }, box), "+ Action");
+    el("div", { class: "hint" }, box, "Each run, the conditions are evaluated and the first decision whose column matches (T true, F false, - either) runs its actions, in order. Outputs that no action sets keep their value. Every combination of the conditions must be covered: a last decision of - is the default.");
+    const { errors, notes } = check(conds, acts, decs);
+    for (const e of errors) el("div", { class: "err" }, box, e);
+    for (const n of notes) el("div", { class: "muted" }, box, n);
+  }
+
+  /** The model's bus types: one table per type, an element per row. */
+  function busTypesEditor(box, m, { el, mutate }) {
+    const types = m.bus_types || {};
+    const names = Object.keys(types);
+    el("label", {}, box, "Bus types");
+    const done = (fn) => mutate(() => { if (!m.bus_types) m.bus_types = {}; fn(m.bus_types); if (!Object.keys(m.bus_types).length) delete m.bus_types; });
+    for (const name of names) {
+      const t = el("div", { class: "me-bt" }, box);
+      const top = el("div", { class: "row" }, t);
+      const nm = el("input", { type: "text", spellcheck: "false", value: name, title: "the bus type's name" }, top);
+      nm.addEventListener("change", () => {
+        const v = nm.value.trim();
+        if (!IDENT.test(v) || (v !== name && v in types)) { nm.classList.add("bad"); nm.title = "a new name: letters, digits, _"; return; }
+        done((bt) => {
+          const next = {};
+          for (const [k, x] of Object.entries(bt)) next[k === name ? v : k] = x;
+          for (const x of Object.values(next)) for (const e of x) if (e.bus === name) e.bus = v;
+          Object.keys(bt).forEach((k) => delete bt[k]);
+          Object.assign(bt, next);
+          renameUses(m, name, v);
+        });
+      });
+      el("span", { class: "muted" }, top, `${busWidth(types, name) || "?"} values`);
+      el("button", { class: "tt-x", title: `Remove bus type ${name}`, onclick: () => done((bt) => delete bt[name]) }, top, "×");
+      const table = el("table", {}, t);
+      const hr = el("tr", {}, table);
+      for (const h of ["Element", "Width", "Type", "Unit", ""]) el("th", {}, hr, h);
+      types[name].forEach((e, k) => {
+        const tr = el("tr", {}, table);
+        const text = (key, w, title) => {
+          const i = el("input", { type: "text", spellcheck: "false", value: e[key] ?? "", size: String(w), title }, el("td", {}, tr));
+          return i;
+        };
+        const en = text("name", 8, "element name");
+        en.addEventListener("change", () => done((bt) => (bt[name][k].name = en.value.trim())));
+        const ew = text("width", 2, "number of values (a nested bus: its type's)");
+        if (e.bus) { ew.value = String(busWidth(types, e.bus) || ""); ew.disabled = true; }
+        ew.addEventListener("change", () => {
+          const v = Number(ew.value);
+          if (!(Number.isInteger(v) && v >= 1)) { ew.classList.add("bad"); return; }
+          done((bt) => { if (v === 1) delete bt[name][k].width; else bt[name][k].width = v; });
+        });
+        const sel = el("select", { title: "the data type, or a nested bus of another type" }, el("td", {}, tr));
+        for (const d of DTYPES) { const o = el("option", { value: d }, sel, d); if (!e.bus && (e.type || "double") === d) o.selected = true; }
+        for (const other of names.filter((x) => x !== name)) { const o = el("option", { value: "bus:" + other }, sel, "bus " + other); if (e.bus === other) o.selected = true; }
+        sel.addEventListener("change", () => done((bt) => {
+          const x = bt[name][k];
+          delete x.type; delete x.bus;
+          if (sel.value.startsWith("bus:")) { x.bus = sel.value.slice(4); delete x.width; } else if (sel.value !== "double") x.type = sel.value;
+        }));
+        const eu = text("unit", 4, "unit (for documentation)");
+        eu.addEventListener("change", () => done((bt) => { const v = eu.value.trim(); if (v) bt[name][k].unit = v; else delete bt[name][k].unit; }));
+        el("button", { class: "tt-x", title: "Remove the element", onclick: () => done((bt) => bt[name].splice(k, 1)) }, el("td", {}, tr), "×");
+      });
+      el("button", { onclick: () => done((bt) => { let n = bt[name].length + 1; while (bt[name].some((e) => e.name === `e${n}`)) n++; bt[name].push({ name: `e${n}` }); }) }, el("div", { class: "row" }, t), "+ Element");
+    }
+    el("button", { onclick: () => done((bt) => { let n = Object.keys(bt).length + 1; while (`Bus${n}` in bt) n++; bt[`Bus${n}`] = [{ name: "a" }, { name: "b" }]; }) }, el("div", { class: "row" }, box), "+ Bus type");
+    el("div", { class: "hint" }, box, "Typed buses: give a bus creator, an inport or an outport a bus type. A bus creator makes a bus of that type (its inputs in the type's order, converted to the data types), a top-level inport receives one, and subsystem ports and outports check their bus is of that type. A nonvirtual bus (bus creator) is a C struct of the type at the model's inports and outports.");
+    for (const e of busTypeErrors(types)) el("div", { class: "err" }, box, e);
+  }
+
+  /** A bus type renamed: the blocks (at every level) that name it follow. */
+  function renameUses(m, from, to) {
+    const walk = (blocks) => {
+      for (const b of blocks || []) {
+        if (b.bus_type === from) b.bus_type = to;
+        if (b.blocks) walk(b.blocks);
+      }
+    };
+    walk(m.blocks);
+  }
+
+  const api = { check, cell, newTable, DTYPES, busTypeErrors, busWidth, renameUses, truthTableEditor, busTypesEditor, MAX_CONDITIONS };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  else root.NumeraSimTables = api;
+})(typeof window !== "undefined" ? window : globalThis);

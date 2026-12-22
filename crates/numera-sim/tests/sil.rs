@@ -436,8 +436,30 @@ fn generated_c_matches_simulation_library_blocks() {
 fn generated_c_matches_simulation_conditional_subsystems_and_buses() {
     use conditional::*;
     for solver in ["rk4", "euler"] {
-        for (tag, m) in [("enabled", ENABLED), ("triggered", TRIGGERED), ("fcall", FUNCTION_CALL), ("ifmerge", IF_MERGE), ("bus", BUS)] {
+        for (tag, m) in [
+            ("enabled", ENABLED),
+            ("triggered", TRIGGERED),
+            ("fcall", FUNCTION_CALL),
+            ("ifmerge", IF_MERGE),
+            ("bus", BUS),
+            ("trigcont", TRIGGERED_CONTINUOUS),
+            ("conddelay", DELAYS_IN_CONDITIONAL),
+            ("typedbus", TYPED_BUS),
+        ] {
             check_sil(&parse_model(&with_solver(m, solver)).unwrap(), &format!("{tag}_{solver}"));
+        }
+    }
+}
+
+/// The truth table (a chart in C) and bus types (nonvirtual: C structs) examples.
+#[test]
+fn generated_c_matches_simulation_truth_table_and_bus_types_examples() {
+    for name in ["truth_table", "bus_types"] {
+        let text = std::fs::read_to_string(format!("{}/../../examples/{name}.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let text = text.replace(r#""type": "scope""#, r#""type": "outport""#);
+        for solver in ["rk4", "euler"] {
+            let text = text.replace(r#""solver": "rk4""#, &format!(r#""solver": "{solver}""#));
+            check_sil(&parse_model(&text).unwrap(), &format!("{name}_{solver}"));
         }
     }
 }

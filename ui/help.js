@@ -1265,14 +1265,21 @@ initial state, a steady state or a simulated time, and puts the system into the 
 <pre>op = findop("motor_speed.nsim");      % steady state; findop(model, t) takes a simulated time
 L = linearize("motor_speed.nsim", op);  % between the model's linearization points
 margin(L)
-H = frestimate("motor_speed.nsim", logspace(-1, 2, 20));  % by simulation, at the same points</pre>
+H = frestimate("motor_speed.nsim", logspace(-1, 2, 20));  % by simulation, at the same points
+[Ls, grid] = linearize(model, 0, "params", struct("Kp", [1 2 4], "tau", [0.1 0.2]));  % one model per grid point
+Lc = linearize(model, "charts");  % one model per chart-state combination the run visits</pre>
+<p>A parameter sweep gives a cell array of systems, one per point of the grid of the struct's values (the first parameter
+varies fastest), and the grid as the second output. With <code>"charts"</code>, a model with charts is simulated once and
+linearized at the first moment each combination of active chart states is reached, with the charts held in those states.</p>
 <figure class="help-shot"><img src="help/app-linearize.png" alt="The Linear tab after linearizing a model" loading="lazy"><figcaption>The <b>Linear</b> tab: the Bode diagram, the margins, the poles and the state-space matrices of the linearized model.</figcaption></figure>
 <p><b>Conditional subsystems.</b> The <b>Conditional &amp; buses</b> palette has subsystems that run only some of the time;
 their control ports sit on the top edge. An <b>enabled</b> subsystem runs while its <code>en</code> input is &gt; 0; a
 <b>triggered</b> one runs once at each rising ↑, falling ↓ or either ↕ edge of its trigger (a sample and hold); <b>enabled &amp;
 triggered</b> needs both; a <b>function-call</b> subsystem runs once each time a chart sends the output event wired to it. In its
 properties choose what happens when it stops: states <b>held</b> or <b>reset</b> when it runs again, outputs held at their last
-value or reset to the <b>initial outputs</b>.</p>
+value or reset to the <b>initial outputs</b>. Integrators and other continuous states in a triggered subsystem keep integrating between
+triggers, with the inputs held from the last trigger; transport and variable delays work in enabled and triggered subsystems (a reset
+also clears their history). Charts, script blocks and derivative blocks cannot go in a conditional subsystem yet.</p>
 <p>An <b>If</b> block has one output per condition (<code>u1 &gt; 0.5</code>, <code>u1 &lt; -0.5 &amp;&amp; u2 == 1</code>, one per
 line; the first true one wins) and an else output; a <b>Switch case</b> block picks an output by the whole-number value of its input
 (cases such as <code>1</code> or <code>2 3</code>, then default). Wire each output to the <code>act</code> port of an action
@@ -1283,6 +1290,12 @@ subsystem, and their outputs into a <b>Merge</b>, which passes on the one that r
 names; a bus into a bus creator nests). A <b>Bus selector</b> picks elements out by name, <code>motion.speed</code> for a nested one.
 Buses pass through subsystems and outports; a scope shows each element by name, and a logged bus becomes a struct.
 See <code>examples/buses.nsim</code>.</p>
+<p><b>Bus types.</b> In the model's settings, <b>Bus types</b> defines named buses: each element has a name, a width, a data type
+(double, single, boolean, int8 … uint32) or another bus type, a unit and a description. Give a bus creator a <b>Bus type</b> and
+it makes a bus of that type: its inputs in the type's order, each converted to its data type (integers are truncated and
+saturated). A top-level inport or outport with a bus type takes or gives such a bus; subsystem ports check their bus is of the type.
+Tick <b>Nonvirtual</b> on a typed bus creator to make the bus a real struct: the generated C then passes the model's inports and
+outports of that type as C structs (a <code>typedef</code> per bus type). See <code>examples/bus_types.nsim</code>.</p>
 <p><b>Block libraries.</b> Make your own blocks: select some blocks (or a subsystem) and press <b>Save as library block…</b>.
 Give the block a name, a title, an icon text and its <b>parameters</b> (<code>Kp = 1  % gain</code>, one per line); the inner blocks'
 parameters use those names. Each library is a section of the palette, below the built-in blocks: drag its blocks in like any other and
@@ -1310,6 +1323,12 @@ and the path is taken only when it reaches a state. A <b>function</b> (palette) 
 actions and guards call by name, such as <code>y = sat(u, -1, 1)</code>; double-click it to draw it. Write a chart's inputs and outputs as
 <code>u, pos[3]</code> to make <code>pos</code> a vector of 3, and give a variable a vector value such as <code>[0 0 0]</code>; the code
 indexes them as <code>pos(k)</code>.</p>
+<p><b>Truth tables.</b> A <b>Truth table</b> block (in <b>Custom</b>) decides by a grid: conditions in rows (expressions of its
+inputs and parameters, such as <code>temp &gt; hot</code>), decisions in columns with T, F or – (either) per condition (click a cell
+to change it), and per decision the numbered actions it runs (<code>speed = 2;</code>). Each run the first decision whose column
+matches is taken. The table is checked as you edit: cases no decision covers and decisions that can never be taken are errors,
+decisions that share cases are noted (the first wins). Make the last decision all – as a default. It simulates and generates C like
+a chart. See <code>examples/truth_table.nsim</code>.</p>
 <figure class="help-shot"><img src="help/app-codegen.png" alt="The C code tab" loading="lazy"><figcaption><b>Generate C</b> shows the generated files in the <b>C code</b> tab; <b>Save files…</b> writes them to a folder.</figcaption></figure>
 <p>From the command line: <code>numera sim model.nsim --plot out.svg</code> and
 <code>numera codegen model.nsim -o firmware/</code> (plain C99 for microcontrollers).</p>

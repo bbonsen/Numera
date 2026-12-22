@@ -134,6 +134,10 @@
         states: [{ name: "Off", entry: "y = 0;", pos: [40, 60] }, { name: "On", entry: "y = 1;", pos: [320, 60] }],
         transitions: [{ from: "Off", to: "On", guard: "u > 0.5" }, { from: "On", to: "Off", guard: "u < 0.5" }],
       },
+      truth_table: {
+        inputs: ["u"], outputs: ["y"], conditions: ["u > 0"], actions: ["y = 1;", "y = 0;"],
+        decisions: [{ values: ["T"], actions: [1] }, { values: ["-"], actions: [2] }],
+      },
     }],
     ["Hardware", {
       digital_in: { pin: "", pull: "none", invert: false, value: 0, sim_input: false },
@@ -165,7 +169,7 @@
     pulse: "Pulse", min_max: "MinMax", relational: "Relational", logic: "Logic", mux: "Mux", demux: "Demux",
     lookup1d: "1-D lookup", lookup2d: "2-D lookup", dead_zone: "Dead zone", quantizer: "Quantizer",
     backlash: "Backlash", rate_limiter: "Rate limiter",
-    from_workspace: "From workspace", from_file: "From file", script: "Script", chart: "State machine",
+    from_workspace: "From workspace", from_file: "From file", script: "Script", chart: "State machine", truth_table: "Truth table",
     digital_in: "Digital in", digital_out: "Digital out", analog_in: "Analog in", pwm_out: "PWM out",
     can_receive: "CAN receive", can_transmit: "CAN transmit",
     encoder: "Encoder", serial_receive: "Serial receive", serial_transmit: "Serial transmit",
@@ -233,6 +237,7 @@
     lookup2d: "interpolates in a table of two inputs, map",
     script: "your own Numera code",
     chart: "states and transitions, statechart",
+    truth_table: "conditions, decisions and actions in a grid, decision table",
     digital_in: "reads a pin: button, switch, GPIO",
     digital_out: "sets a pin: LED, relay, GPIO",
     analog_in: "measures a voltage: sensor, ADC",
@@ -320,6 +325,7 @@
     lookup2d: path("M4 4h16v16H4zM4 9.3h16M4 14.7h16M9.3 4v16M14.7 4v16"),
     script: path("M7 7l-5 5 5 5M17 7l5 5-5 5M14 5l-4 14"),
     chart: '<rect x="2.5" y="4" width="8" height="6" rx="2"/><rect x="13.5" y="14" width="8" height="6" rx="2"/>' + path("M10.5 7h5a2 2 0 0 1 2 2v5M13.5 17h-5a2 2 0 0 1-2-2v-5"),
+    truth_table: path("M3 4h18v16H3zM3 9h18M3 14h18M9 4v16M15 4v16"),
     digital_in: path("M3 16h3V8h5v8h3M14 12h7M18 9l3 3-3 3"),
     digital_out: path("M3 12h7M7 9l3 3-3 3M10 16h3V8h5v8h3"),
     analog_in: path("M2.5 13c2-7 4-7 6 0s3.5 4 4.5 0M14 12h7M18 9l3 3-3 3"),
@@ -468,6 +474,7 @@
   // physical.js its symbol. Its physical ports are joined by the diagram's `links`.
   const PH = window.NumeraPhysical;
   const SUBS = window.NumeraSubsystems;
+  const TT = window.NumeraSimTables;
   let phys = null; // name -> catalog entry, once loaded
   const isComp = (b) => /^[A-Z]/.test(b?.type || "");
   const comp = (b) => phys?.get(b.type);
@@ -574,6 +581,7 @@
       case "can_transmit": case "serial_transmit": case "i2c_write": case "spi_write": return (b.signals || []).length;
       case "script": return (b.inputs || []).length;
       case "chart": return (b.inputs || []).length + inEvents(b).length;
+      case "truth_table": return (b.inputs || []).length;
       default: return 1;
     }
   };
@@ -591,7 +599,7 @@
     if (b.type === "if") return ifOuts(b).length;
     if (b.type === "switch_case") return caseOuts(b).length;
     if (b.type === "bus_selector") return (b.select || []).length;
-    if (b.type === "script") return (b.outputs || []).length;
+    if (b.type === "script" || b.type === "truth_table") return (b.outputs || []).length;
     if (b.type === "chart") return (b.outputs || []).length + outEvents(b).length + (b.state_output ? 1 : 0);
     return 1;
   };
@@ -603,7 +611,7 @@
     if (b.type === "variable_delay") return ["u", "d"];
     if (b.type === "xy_scope") return ["x", "y"];
     if (b.type === "lookup2d") return ["row", "col"];
-    if (b.type === "script") return b.inputs || [];
+    if (b.type === "script" || b.type === "truth_table") return b.inputs || [];
     if (b.type === "chart") return [...(b.inputs || []), ...inEvents(b).map((e) => "⚡" + e.name)];
     if (b.type.endsWith("_transmit") || (b.type.endsWith("_receive") && b.sim_input)) return (b.signals || []).map((x) => x.name);
     if (b.type === "sum") return (String(b.signs).match(/[+-]/g) || []);
@@ -619,7 +627,7 @@
     if (b.type === "library_block") return libPorts(b, "outport");
     if (b.type === "encoder") return ["angle", "speed"];
     if (b.type.endsWith("_receive")) return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
-    if (b.type === "script") return b.outputs || [];
+    if (b.type === "script" || b.type === "truth_table") return b.outputs || [];
     if (b.type === "chart") return [...(b.outputs || []), ...outEvents(b).map((e) => "⚡" + e.name), ...(b.state_output ? ["state"] : [])];
     if (b.type === "if") return ifOuts(b);
     if (b.type === "switch_case") return caseOuts(b);
@@ -656,7 +664,8 @@
       case "step": return `${fmt(b.before ?? 0)}→${fmt(b.after ?? 1)} @${fmt(b.time ?? 0)}`;
       case "sine": return `${fmt(b.amplitude ?? 1)}·sin ${fmt(b.frequency ?? 1)}Hz`;
       case "ramp": return `slope ${fmt(b.slope ?? 1)}`;
-      case "inport": case "outport": case "connection_port": return "";
+      case "inport": case "outport": return b.bus_type || "";
+      case "connection_port": return "";
       case "probe": return b.signal || "?";
       case "gain": return `× ${vfmt(b.k)}`;
       case "sum": return "Σ " + String(b.signs);
@@ -687,6 +696,7 @@
       case "from_file": return String(b.file || "").split(/[\\/]/).pop();
       case "script": return String(b.code || "").split("\n")[0];
       case "chart": return `${(b.states || []).length} states`;
+      case "truth_table": return `${(b.conditions || []).length} × ${(b.decisions || []).length}`;
       case "pulse": return `⊓ ${fmt(b.period ?? 1)}s ${Math.round(100 * (b.duty ?? 0.5))}%`;
       case "min_max": return b.function === "max" ? "max" : "min";
       case "relational": return `a ${b.op} b`;
@@ -706,7 +716,7 @@
       case "if": return "";
       case "switch_case": return "";
       case "merge": return "";
-      case "bus_creator": return "→ bus";
+      case "bus_creator": return b.bus_type ? `→ ${b.bus_type}${b.nonvirtual ? " ▣" : ""}` : "→ bus";
       case "bus_selector": return "bus →";
       case "library_block": return libSummary(b);
       case "digital_in": case "digital_out": case "analog_in": return b.pin || "no pin";
@@ -1345,7 +1355,10 @@
         const next = new Set(r.buses || []);
         const same = st.buses && next.size === st.buses.size && [...next].every((x) => st.buses.has(x));
         st.busNames = r.bus_elements || [];
-        if (!same && st.model === model) { st.buses = next; renderDiagram(); }
+        // the bus type of each bus wire, and whether it is nonvirtual
+        const kinds = new Map((r.buses || []).map((s, k) => [s, r.bus_kinds?.[k] || {}]));
+        const kindsSame = st.busKinds && JSON.stringify([...kinds]) === JSON.stringify([...st.busKinds]);
+        if ((!same || !kindsSame) && st.model === model) { st.buses = next; st.busKinds = kinds; renderDiagram(); }
       }, () => {});
     }, 250);
   }
@@ -1403,7 +1416,9 @@
       st.wirePts[i] = lastRoute;
       const sel = st.sel && st.sel.kind === "wire" && st.sel.index === i;
       const bus = st.buses?.has(wireSig(sb, a.port));
-      svgEl("path", { d: p, class: "me-wire" + (sel ? " selected" : "") + (bus ? " bus" : ""), "marker-end": bus ? "url(#meArrowBus)" : "url(#meArrow)" }, gw);
+      const kind = bus ? st.busKinds?.get(wireSig(sb, a.port)) : null;
+      const wire = svgEl("path", { d: p, class: "me-wire" + (sel ? " selected" : "") + (bus ? " bus" : "") + (kind?.nonvirtual ? " nv" : ""), "marker-end": bus ? "url(#meArrowBus)" : "url(#meArrow)" }, gw);
+      if (kind?.type) svgEl("title", {}, wire).textContent = `bus of type ${kind.type}${kind.nonvirtual ? " (nonvirtual)" : ""}`;
       svgEl("path", { d: p, class: "me-wire-hit", "data-wire": i }, gw);
       if (meta?.label) labels.push({ i, text: meta.label, at: labelAt(lastRoute), sel });
       const lp = linPoint(linSignal(s));
@@ -2184,6 +2199,16 @@
       });
     }, { hint: "comma-separated; name[3] makes a vector of 3, indexed as name(k) in the code" });
   }
+  /** A truth table: its inputs and outputs, then the grid of conditions, decisions and actions. */
+  function truthTableProps(box, b, d) {
+    const nm = (k, label) => field(box, label, (b[k] || []).join(", "), (s) => { const v = names(s); mutate(() => { b[k] = v; prune(d); }); });
+    nm("inputs", "Inputs (names)");
+    nm("outputs", "Outputs (names)");
+    TT.truthTableEditor(box, b, { el, mutate });
+    field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, true); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
+    field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : orExpr(parseNum)(s); if (typeof v === "number" && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "ts", v)); },
+      { placeholder: "dt", hint: "how often it runs (s); its outputs hold in between" });
+  }
   /** Settings of a whole chart: the top-level states, the state output, exact triggers. */
   function chartSettings(box, b, d) {
     const top = (b.states || []).filter((x) => !x.parent);
@@ -2239,7 +2264,23 @@
   }
 
   // ------------------------------------------------------------ conditional subsystems, buses
-  const COND_KEYS = ["control", "trigger", "reset_states", "reset_outputs", "initial_outputs", "conditions", "cases", "names", "select"];
+  const COND_KEYS = ["control", "trigger", "reset_states", "reset_outputs", "initial_outputs", "conditions", "cases", "names", "select", "bus_type", "nonvirtual"];
+  /** The bus type of a bus creator, an inport or an outport (and whether a bus creator's bus is nonvirtual). */
+  function busTypeProps(box, b, d) {
+    const types = Object.keys(st.model.bus_types || {});
+    if (!types.length && !b.bus_type) return;
+    const what = b.type === "bus_creator" ? "makes a bus of this type: its inputs in the type's order" : b.type === "inport" && !st.stack.length ? "receives a (nonvirtual) bus of this type: a C struct in the generated code" : "checks that its bus is of this type";
+    field(box, "Bus type", b.bus_type || "", (v) => mutate(() => {
+      setOrDelete(b, "bus_type", v || undefined);
+      if (b.type === "bus_creator" && v) { b.inputs = (st.model.bus_types[v] || []).length || b.inputs; delete b.names; prune(d); }
+      if (!v) delete b.nonvirtual;
+    }), { options: [["", "none"], ...[...new Set([...types, ...(b.bus_type ? [b.bus_type] : [])])].map((t) => [t, t])], hint: b.bus_type ? `It ${what}. Edit the types in the model's settings.` : "Define bus types in the model's settings (click the background)." });
+    if (b.type === "bus_creator" && b.bus_type) {
+      field(box, "Bus", b.nonvirtual ? "nonvirtual" : "virtual", (v) => mutate(() => setOrDelete(b, "nonvirtual", v === "nonvirtual" || undefined)), {
+        options: [["virtual", "virtual: a bundle of wires"], ["nonvirtual", "nonvirtual: one value of the type, a C struct at the model's ports"]],
+      });
+    }
+  }
   /** The kind of a (conditional) subsystem, its trigger and what it does while it does not run. */
   function condProps(box, b, d) {
     field(box, "Runs", b.control || "", (v) => mutate(() => {
@@ -2333,6 +2374,7 @@
       });
       if (b.type === "library_block") return libraryProps(box, b, d);
       if (isComp(b)) return componentProps(box, b);
+      if (b.type === "truth_table") return truthTableProps(box, b, d);
       if (b.type === "script" || b.type === "chart") userProps(box, b, d);
       if (b.type in PIN_USE) { if (!boards) loadBoards(); pinField(box, b, "pin", b.type === "encoder" ? "Pin A" : "Pin"); }
       if (b.type === "encoder") pinField(box, b, "pin_b", "Pin B");
@@ -2341,6 +2383,7 @@
       if (b.type.startsWith("i2c_") || b.type.startsWith("spi_")) busProps(box, b, d);
       if (b.type === "subsystem") condProps(box, b, d);
       if (["if", "switch_case", "bus_creator", "bus_selector"].includes(b.type)) routeProps(box, b, d);
+      if (["bus_creator", "inport", "outport"].includes(b.type)) busTypeProps(box, b, d);
       // edited above
       const own = new Set([...(b.type === "led" ? ["colors"] : []), "reset", ...COND_KEYS,
         ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
@@ -2518,6 +2561,7 @@
         textarea: 3, placeholder: "Kp = 2; tau = 0.5;",
         hint: "Runs in the workspace before each simulation: define the variables that parameters refer to.",
       });
+      TT.busTypesEditor(box, m, { el, mutate });
     }
     const info = el("div", { class: "info" }, box, "");
     call("check_model", { model: st.model }).then(

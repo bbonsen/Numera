@@ -285,6 +285,10 @@ pub struct Model {
     /// inputs and outputs are given; the editor marks them on the wires.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linearization: Vec<LinPoint>,
+    /// Bus types by name: the elements of a bus, in order (see [`BusTypeElem`]). A block's
+    /// `bus_type` names one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bus_types: BTreeMap<String, Vec<BusTypeElem>>,
     pub blocks: Vec<Block>,
     /// `["source", "target:port"]`; ports are 1-based and default to 1. A subsystem with
     /// several outputs is a source as `"sub:2"`. A third element is editor data (the wire's
@@ -459,6 +463,109 @@ pub struct SerialSignal {
     pub value: f64,
 }
 
+/// One element of a bus type: a signal of `width` elements of data type `type`, or a nested
+/// bus of type `bus`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BusTypeElem {
+    pub name: String,
+    #[serde(default = "one_usize", skip_serializing_if = "is_one_usize")]
+    pub width: usize,
+    /// A nested bus: the name of its type (then `width` and `type` do not apply).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus: Option<String>,
+    #[serde(rename = "type", default, skip_serializing_if = "DataType::is_double")]
+    pub dtype: DataType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+fn one_usize() -> usize {
+    1
+}
+fn is_one_usize(n: &usize) -> bool {
+    *n == 1
+}
+
+/// The data type of a bus element. Signals are numbers (`double`) everywhere; where a bus of a
+/// type is made, each element is converted to its type: `single` rounds to the nearest
+/// single-precision number, `boolean` is 1 for any value other than 0, the integer types
+/// round toward zero and saturate at their range (NaN becomes 0). Nonvirtual buses carry the
+/// types into the generated C structs.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DataType {
+    #[default]
+    Double,
+    Single,
+    Boolean,
+    Int8,
+    Uint8,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+}
+
+impl DataType {
+    pub fn is_double(&self) -> bool {
+        *self == DataType::Double
+    }
+    /// The range of an integer type.
+    pub fn int_range(self) -> Option<(f64, f64)> {
+        Some(match self {
+            DataType::Int8 => (i8::MIN as f64, i8::MAX as f64),
+            DataType::Uint8 => (0.0, u8::MAX as f64),
+            DataType::Int16 => (i16::MIN as f64, i16::MAX as f64),
+            DataType::Uint16 => (0.0, u16::MAX as f64),
+            DataType::Int32 => (i32::MIN as f64, i32::MAX as f64),
+            DataType::Uint32 => (0.0, u32::MAX as f64),
+            _ => return None,
+        })
+    }
+    /// A value converted to this type (as a number).
+    pub fn cast(self, v: f64) -> f64 {
+        match self {
+            DataType::Double => v,
+            DataType::Single => v as f32 as f64,
+            DataType::Boolean => (v != 0.0) as u8 as f64,
+            _ => {
+                let (lo, hi) = self.int_range().unwrap();
+                // + 0.0: no negative zero
+                if v.is_nan() { 0.0 } else { v.trunc().clamp(lo, hi) + 0.0 }
+            }
+        }
+    }
+    /// The C type of a struct field.
+    pub fn c_type(self) -> &'static str {
+        match self {
+            DataType::Double => "real_t",
+            DataType::Single => "float",
+            DataType::Boolean => "unsigned char",
+            DataType::Int8 => "int8_t",
+            DataType::Uint8 => "uint8_t",
+            DataType::Int16 => "int16_t",
+            DataType::Uint16 => "uint16_t",
+            DataType::Int32 => "int32_t",
+            DataType::Uint32 => "uint32_t",
+        }
+    }
+    /// A C expression of `e` converted to this type (still a number), as [`DataType::cast`].
+    pub fn c_cast(self, e: &str) -> String {
+        match self {
+            DataType::Double => e.to_string(),
+            DataType::Single => format!("(real_t)(float)({e})"),
+            DataType::Boolean => format!("(({e}) != 0.0 ? 1.0 : 0.0)"),
+            _ => {
+                let (lo, hi) = self.int_range().unwrap();
+                format!("nm_to_int({e}, {lo:.1}, {hi:.1})")
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Block {
     pub id: String,
@@ -479,6 +586,12 @@ pub struct Block {
     pub rotation: Option<i32>,
     #[serde(flatten)]
     pub kind: BlockKind,
+    /// The bus type (a name in the model's `bus_types`) of the bus this block makes or passes
+    /// on: a bus creator makes a bus of that type, a top-level inport receives one, and the
+    /// inports and outports of a subsystem (and top-level outports) check that their bus is
+    /// of that type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus_type: Option<String>,
     /// Set by [`flatten`] on the blocks of a conditional subsystem: the id of the hidden
     /// [`BlockKind::Condition`] block that decides when they execute (never in a file).
     #[serde(skip)]
@@ -487,7 +600,7 @@ pub struct Block {
 
 impl Block {
     pub fn new(id: &str, kind: BlockKind) -> Block {
-        Block { id: id.to_string(), pos: None, size: None, shape: None, second_in: None, rotation: None, kind, cond: None }
+        Block { id: id.to_string(), pos: None, size: None, shape: None, second_in: None, rotation: None, kind, bus_type: None, cond: None }
     }
 }
 
@@ -914,6 +1027,23 @@ pub enum BlockKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ts: Option<f64>,
     },
+    /// A truth table (see [`crate::truth_table`]): `conditions` of the inputs, `decisions`
+    /// (one column of T / F / - per decision, with the actions it runs) and `actions` that
+    /// set the outputs. Executed at its sample time `ts` (default `dt`) as a chart.
+    TruthTable {
+        #[serde(default)]
+        inputs: Vec<String>,
+        #[serde(default)]
+        outputs: Vec<String>,
+        conditions: Vec<String>,
+        #[serde(default)]
+        actions: Vec<String>,
+        decisions: Vec<crate::truth_table::Decision>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts: Option<f64>,
+    },
     /// An event-based state machine (see [`crate::chart`]).
     Chart {
         /// Data inputs, by variable name (scalar unless `sizes` gives a width).
@@ -1119,6 +1249,10 @@ pub enum BlockKind {
         inputs: usize,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         names: Vec<String>,
+        /// A nonvirtual bus (needs a `bus_type`): its elements have their data types, and a
+        /// top-level inport or outport that carries it is a C struct of that type.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        nonvirtual: bool,
     },
     /// Outputs the elements `select` of a bus, one per port; nested elements as `a.b`.
     BusSelector { select: Vec<String> },
@@ -1434,6 +1568,7 @@ impl BlockKind {
             BlockKind::FromFile { .. } => "from_file",
             BlockKind::Script { .. } => "script",
             BlockKind::Chart { .. } => "chart",
+            BlockKind::TruthTable { .. } => "truth_table",
             BlockKind::DigitalIn { .. } => "digital_in",
             BlockKind::DigitalOut { .. } => "digital_out",
             BlockKind::AnalogIn { .. } => "analog_in",
@@ -1479,6 +1614,7 @@ impl BlockKind {
             BlockKind::Probe { .. } | BlockKind::ConnectionPort => 0,
             BlockKind::PhysicalNetwork(n) | BlockKind::PhysicalTap { net: n, .. } => n.n_inputs(),
             BlockKind::Chart { inputs, events, .. } => inputs.len() + events.iter().filter(|e| e.scope == EventScope::Input).count(),
+            BlockKind::TruthTable { inputs, .. } => inputs.len(),
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
             BlockKind::Logic { op: LogicOp::Not, .. } => 1,
             BlockKind::Logic { inputs, .. } => *inputs,
@@ -1511,6 +1647,7 @@ impl BlockKind {
             BlockKind::Chart { outputs, events, state_output, .. } => {
                 outputs.len() + events.iter().filter(|e| e.scope == EventScope::Output).count() + *state_output as usize
             }
+            BlockKind::TruthTable { outputs, .. } => outputs.len(),
             BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).count(),
             BlockKind::Physical { component, .. } => crate::physical::io_counts(component).1,
             BlockKind::Probe { .. } => 1,
@@ -1533,6 +1670,7 @@ impl BlockKind {
             | BlockKind::RateLimiter { ts, .. }
             | BlockKind::DiscreteTf { ts, .. }
             | BlockKind::Chart { ts, .. }
+            | BlockKind::TruthTable { ts, .. }
             | BlockKind::RandomNumber { ts, .. } => Some(ts.unwrap_or(default_dt)),
             BlockKind::Script { ts: Some(ts), .. } => Some(*ts),
             _ => None,
@@ -1722,7 +1860,7 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
                 Some(c) => Some(pre(&c)),
                 None => cond_id.clone().or_else(|| b.cond.clone()),
             };
-            blocks.push(Block { id, pos: None, size: None, shape: None, second_in: None, rotation: None, kind, cond });
+            blocks.push(Block { id, pos: None, size: None, shape: None, second_in: None, rotation: None, kind, bus_type: ib.bus_type, cond });
         }
         if let (Some(control), Some(cid)) = (control, &cond_id) {
             if let Some(t) = trigger.filter(|_| !control.has_trigger()) {

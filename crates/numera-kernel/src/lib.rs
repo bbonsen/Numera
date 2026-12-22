@@ -1012,6 +1012,12 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
                     .flat_map(|i| c.outs[i].iter().enumerate().filter(|(_, &s)| c.bus[s].is_some()).map(move |(p, _)| (i, p)))
                     .map(|(i, p)| if c.outs[i].len() > 1 { format!("{}:{}", c.model.blocks[i].id, p + 1) } else { c.model.blocks[i].id.clone() })
                     .collect::<Vec<_>>(),
+                // the type of each bus wire (in the order of "buses"): its bus type, if any,
+                // and whether it is nonvirtual
+                "bus_kinds": (0..c.model.blocks.len())
+                    .flat_map(|i| c.outs[i].iter().filter_map(|&s| c.bus[s].as_ref()))
+                    .map(|b| json!({ "type": b.type_name, "nonvirtual": b.nonvirtual }))
+                    .collect::<Vec<_>>(),
                 // every element of every bus (nested ones as "a.b"), for bus selectors
                 "bus_elements": bus_elements,
                 // parameters not evaluated (taken as 1): the counts above are estimates

@@ -415,3 +415,92 @@ fn frestimate_matches_the_frequency_response_and_sees_saturation() {
     let e = it.eval(&format!(r#"frestimate("{}", 1000)"#, "nope.nsim")).unwrap_err();
     assert!(!e.to_string().is_empty());
 }
+
+const SWEPT: &str = r#"{
+  "name": "swept", "dt": 0.01, "t_end": 1, "init": "K = 2; tau = 0.5;",
+  "linearization": [{ "signal": "u", "type": "input" }, { "signal": "y", "type": "output" }],
+  "blocks": [
+    { "id": "u", "type": "inport", "value": 1 },
+    { "id": "g", "type": "transfer_fn", "num": ["K"], "den": "[tau 1]" },
+    { "id": "y", "type": "outport" }
+  ],
+  "connections": [["u", "g"], ["g", "y"]]
+}"#;
+
+/// A chart switches a gain between 1 (state A, 0–1 s) and 3 (state B, 1–2 s) and back.
+const CHART_GAIN: &str = r#"{
+  "name": "chartgain", "dt": 0.01, "t_end": 3.5,
+  "linearization": [{ "signal": "u", "type": "input" }, { "signal": "y", "type": "output" }],
+  "blocks": [
+    { "id": "u", "type": "inport", "value": 1 },
+    { "id": "sw", "type": "chart", "outputs": ["g"], "ts": 0.01,
+      "states": [{ "name": "A", "entry": "g = 1;" }, { "name": "B", "entry": "g = 3;" }],
+      "transitions": [{ "from": "A", "to": "B", "after": 1 }, { "from": "B", "to": "A", "after": 1 }] },
+    { "id": "p", "type": "product" },
+    { "id": "lag", "type": "transfer_fn", "num": [1], "den": [0.2, 1] },
+    { "id": "y", "type": "outport" }
+  ],
+  "connections": [["u", "p:1"], ["sw", "p:2"], ["p", "lag"], ["lag", "y"]]
+}"#;
+
+#[test]
+fn parameter_sweeps_give_one_model_per_grid_point() {
+    // the grid: the first parameter changes fastest
+    let g = numera_sim::linearize::param_grid(&[("a".into(), vec![1.0, 2.0]), ("b".into(), vec![5.0, 6.0, 7.0])]);
+    assert_eq!(g.len(), 6);
+    assert_eq!(g[1], vec![("a".into(), 2.0), ("b".into(), 5.0)]);
+    assert_eq!(g[2], vec![("a".into(), 1.0), ("b".into(), 6.0)]);
+    let mut it = Interpreter::new();
+    numera_sim::register(&mut it);
+    let m = SWEPT.replace('"', "\\\"").replace('\n', " ");
+    it.eval(&format!(
+        r#"K = 99;
+           [S, info] = linearize("{m}", "params", struct("K", [1 2 4], "tau", [0.1 0.25]));
+           n = numel(S);
+           dc = zeros(n, 1); p = zeros(n, 1);
+           for k = 1:n, dc(k) = dcgain(S{{k}}); p(k) = pole(S{{k}}); end
+        "#
+    ))
+    .unwrap();
+    let col = |it: &Interpreter, n: &str| it.get_var(n).unwrap().to_matrix().unwrap().data.clone();
+    assert_eq!(col(&it, "n"), vec![6.0]);
+    let (dc, p) = (col(&it, "dc"), col(&it, "p"));
+    for (k, (kk, tau)) in [(1.0, 0.1), (2.0, 0.1), (4.0, 0.1), (1.0, 0.25), (2.0, 0.25), (4.0, 0.25)].iter().enumerate() {
+        assert!(close(dc[k], *kk, 1e-9), "{k}: {}", dc[k]);
+        assert!(close(p[k], -1.0 / tau, 1e-9), "{k}: {}", p[k]);
+    }
+    // the values in the info, and the workspace as it was (K kept, tau not left behind)
+    let v = it.eval("disp(info.values(5, :))").unwrap();
+    assert!(v.contains('2') && v.contains("0.25"), "{v}");
+    assert_eq!(col(&it, "K"), vec![99.0]);
+    assert!(it.get_var("tau").is_none());
+    // without a sweep: the init code's values
+    it.eval(&format!(r#"S1 = linearize("{m}");"#)).unwrap();
+    let dc1 = it.eval("disp(dcgain(S1))").unwrap();
+    assert!(close(dc1.trim().parse().unwrap(), 2.0, 1e-9), "{dc1}");
+    // errors
+    let e = it.eval(&format!(r#"linearize("{m}", "params", 3)"#)).unwrap_err().message;
+    assert!(e.contains("struct of parameter values"), "{e}");
+    let e = it.eval(&format!(r#"linearize("{m}", "params", struct("K", [1 2]), "charts")"#)).unwrap_err().message;
+    assert!(e.contains("not both"), "{e}");
+}
+
+#[test]
+fn chart_states_give_one_model_per_combination_visited() {
+    let cfg = numera_sim::linearize::chart_configs(&parse_model(CHART_GAIN).unwrap()).unwrap();
+    assert_eq!(cfg.len(), 2, "{cfg:?}");
+    assert_eq!(cfg[0].active, vec!["sw.A".to_string()]);
+    assert_eq!(cfg[1].active, vec!["sw.B".to_string()]);
+    assert!(close(cfg[1].entered, 1.0, 0.011) && close(cfg[1].at, 1.5, 0.011), "{cfg:?}");
+    let mut it = Interpreter::new();
+    numera_sim::register(&mut it);
+    let m = CHART_GAIN.replace('"', "\\\"").replace('\n', " ");
+    it.eval(&format!(r#"[S, info] = linearize("{m}", "charts"); a = dcgain(S{{1}}); b = dcgain(S{{2}}); n = numel(S);"#)).unwrap();
+    let get = |n: &str| it.get_var(n).unwrap().to_matrix().unwrap().data[0];
+    assert_eq!(get("n"), 2.0);
+    assert!(close(get("a"), 1.0, 1e-9) && close(get("b"), 3.0, 1e-9), "{} {}", get("a"), get("b"));
+    let act = it.eval("disp(info.active{2})").unwrap();
+    assert!(act.contains("sw.B"), "{act}");
+    let e = it.eval(&format!(r#"linearize("{}", "charts")"#, SWEPT.replace('"', "\\\"").replace('\n', " "))).unwrap_err().message;
+    assert!(e.contains("no charts"), "{e}");
+}

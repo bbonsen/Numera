@@ -1,0 +1,25 @@
+{
+  "format_version": 1,
+  "name": "truth_table",
+  "dt": 0.01,
+  "t_end": 10,
+  "solver": "rk4",
+  "blocks": [
+    { "id": "temp", "pos": [40, 60], "type": "sine", "frequency": 0.1, "amplitude": 12, "bias": 28 },
+    { "id": "door", "pos": [40, 180], "type": "pulse", "period": 4, "duty": 0.25, "delay": 1 },
+    { "id": "fan", "pos": [240, 100], "type": "truth_table",
+      "inputs": ["temp", "door"], "outputs": ["speed", "alarm"],
+      "params": { "hot": 30, "cold": 20 },
+      "conditions": ["temp > hot", "temp < cold", "door > 0"],
+      "actions": ["speed = 2;", "speed = 1;", "speed = 0;", "alarm = 1;", "alarm = 0;"],
+      "decisions": [
+        { "values": ["T", "-", "F"], "actions": [1, 5] },
+        { "values": ["T", "-", "T"], "actions": [2, 4] },
+        { "values": ["F", "T", "-"], "actions": [3, 4] },
+        { "values": ["-", "-", "-"], "actions": [3, 5] }
+      ] },
+    { "id": "mx", "pos": [440, 100], "type": "mux", "inputs": 3 },
+    { "id": "view", "pos": [560, 100], "type": "scope" }
+  ],
+  "connections": [["temp", "fan:1"], ["door", "fan:2"], ["fan:1", "mx:1"], ["fan:2", "mx:2"], ["door", "mx:3"], ["mx", "view"]]
+}

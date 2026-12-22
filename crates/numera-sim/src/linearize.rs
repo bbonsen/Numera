@@ -717,7 +717,11 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
             let mut r = 0;
             for &s in &c.inputs[i] {
                 for e in 0..c.sig_w[s] {
-                    bl.d.push((r, c.sig_off[s] + e, 1.0));
+                    // integer and boolean elements of a bus type are piecewise constant
+                    let cast = c.bus_cast.get(&i).map(|d| d[r]);
+                    if cast.is_none_or(|d| matches!(d, crate::model::DataType::Double | crate::model::DataType::Single)) {
+                        bl.d.push((r, c.sig_off[s] + e, 1.0));
+                    }
                     r += 1;
                 }
             }
@@ -1365,6 +1369,61 @@ fn findop_impl(it: &mut Interpreter, a: Vec<Value>, nargout: usize, name: &str) 
     Ok(out)
 }
 
+/// What `linearize` returns a set of models for.
+enum Sweep {
+    None,
+    /// A grid of workspace parameters.
+    Params(Vec<(String, Vec<f64>)>),
+    /// Each combination of active chart states of a simulation.
+    Charts,
+}
+
+/// Take the sweep options out of `linearize`'s arguments: `"params", struct("Kp", [1 2 3])`
+/// or `"charts"`.
+fn sweep_args(args: &[Value]) -> NResult<(Sweep, Vec<Value>)> {
+    let mut sweep = Sweep::None;
+    let mut rest = Vec::new();
+    let mut k = 0;
+    while k < args.len() {
+        let word = args[k].as_str().ok().map(str::to_ascii_lowercase);
+        match word.as_deref() {
+            Some("params" | "parameters") => {
+                let Some(Value::Struct(s)) = args.get(k + 1) else {
+                    return Err(Error::msg("linearize: \"params\" is followed by a struct of parameter values").hint("e.g. linearize(model, io, \"params\", struct(\"Kp\", [1 2 4]))"));
+                };
+                let mut params = Vec::new();
+                for (name, v) in s.fields.iter().zip(&s.elems[0]) {
+                    let vals = v.to_matrix().map_err(|_| Error::msg(format!("linearize: the values of parameter `{name}` must be numbers")))?.data.clone();
+                    if vals.is_empty() {
+                        return Err(Error::msg(format!("linearize: parameter `{name}` has no values")));
+                    }
+                    params.push((name.clone(), vals));
+                }
+                if params.is_empty() {
+                    return Err(Error::msg("linearize: the struct of parameter values has no fields"));
+                }
+                if matches!(sweep, Sweep::Charts) {
+                    return Err(Error::msg("linearize: sweep either parameters or chart states, not both"));
+                }
+                sweep = Sweep::Params(params);
+                k += 2;
+            }
+            Some("charts" | "chart_states") => {
+                if matches!(sweep, Sweep::Params(_)) {
+                    return Err(Error::msg("linearize: sweep either parameters or chart states, not both"));
+                }
+                sweep = Sweep::Charts;
+                k += 1;
+            }
+            _ => {
+                rest.push(args[k].clone());
+                k += 1;
+            }
+        }
+    }
+    Ok((sweep, rest))
+}
+
 /// Read the optional arguments of `linearize` after the model.
 fn lin_args(c: &Compiled, args: &[Value]) -> NResult<(Vec<LinPoint>, OpPoint, LinOptions)> {
     let mut points: Option<Vec<LinPoint>> = None;
@@ -1374,6 +1433,8 @@ fn lin_args(c: &Compiled, args: &[Value]) -> NResult<(Vec<LinPoint>, OpPoint, Li
     for v in args {
         match v {
             Value::Struct(s) if s.field_index("x").is_some() || s.field_index("xd").is_some() => op = Some(op_from_value(c, v)?),
+            // the state of a simulation at time t
+            Value::Num(m) if m.is_scalar() => op = Some(snapshot(&c.model, m.data[0]).map_err(Error::msg)?),
             Value::Struct(s) => {
                 let mut pts = Vec::new();
                 for (k, x) in s.fields.iter().zip(&s.elems[0]) {
@@ -1426,6 +1487,84 @@ fn lin_args(c: &Compiled, args: &[Value]) -> NResult<(Vec<LinPoint>, OpPoint, Li
     }
     let points = points.unwrap_or_else(|| c.model.linearization.clone());
     Ok((points, op.unwrap_or_else(|| initial_op(c)), opts))
+}
+
+/// Every combination of the values of the parameters (a full grid, the first parameter
+/// changing fastest).
+pub fn param_grid(params: &[(String, Vec<f64>)]) -> Vec<Vec<(String, f64)>> {
+    let n: usize = params.iter().map(|p| p.1.len()).product();
+    (0..n)
+        .map(|mut k| {
+            params
+                .iter()
+                .map(|(name, vals)| {
+                    let v = vals[k % vals.len()];
+                    k /= vals.len();
+                    (name.clone(), v)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A combination of active chart states that a simulation went through: when it was first
+/// entered, the time halfway through that first stay (where its model is linearized), and the
+/// active states (`chart.state`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartConfig {
+    pub entered: f64,
+    pub at: f64,
+    pub active: Vec<String>,
+}
+
+/// The combinations of active chart states of a simulation of the model, in the order they
+/// were first entered.
+pub fn chart_configs(model: &Model) -> Result<Vec<ChartConfig>, String> {
+    let r = crate::engine::simulate(model)?;
+    if r.charts.is_empty() {
+        return Err("the model has no charts".into());
+    }
+    // the times any chart changed, and the combination after each
+    let mut times: Vec<f64> = r.charts.values().flat_map(|c| c.t.iter().copied()).collect();
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    let at = |t: f64| -> Vec<String> {
+        let mut v = Vec::new();
+        for (id, c) in &r.charts {
+            if let Some(k) = c.t.iter().rposition(|&x| x <= t) {
+                v.extend(c.active[k].iter().map(|&j| format!("{}.{}", id.replace(crate::model::PATH_SEP, "/"), c.states[j])));
+            }
+        }
+        v
+    };
+    let mut out: Vec<ChartConfig> = Vec::new();
+    let mut open: Option<usize> = None;
+    for &t in &times {
+        let active = at(t);
+        if open.is_some_and(|o| out[o].active == active) {
+            continue;
+        }
+        // the stay just ended: halfway through it
+        if let Some(o) = open.take() {
+            if out[o].at.is_nan() {
+                out[o].at = 0.5 * (out[o].entered + t);
+            }
+        }
+        match out.iter().position(|c| c.active == active) {
+            Some(o) => open = Some(o),
+            None => {
+                out.push(ChartConfig { entered: t, at: f64::NAN, active });
+                open = Some(out.len() - 1);
+            }
+        }
+    }
+    let t_end = r.t.last().copied().unwrap_or(model.t_end);
+    for c in &mut out {
+        if c.at.is_nan() {
+            c.at = 0.5 * (c.entered + t_end);
+        }
+    }
+    Ok(out)
 }
 
 /// Register `findop`, `trim`, `linearize` and `frestimate`.
@@ -1508,23 +1647,90 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "linearize",
-        "sys = linearize(model, io, op) — the linear model of a block diagram around an operating point.\n  io names the input and output signals (\"block\" or \"block:port\"): linearize(model, inputs, outputs)\n  or a struct with fields inputs, outputs, loops, open_inputs, open_outputs, and options ts, method\n  (\"zoh\" or \"tustin\") and reduce. Without io the model's linearization points are used; without op\n  the initial conditions. [sys, info] = ... also gives the state, input and output names and notes.",
+        "sys = linearize(model, io, op) — the linear model of a block diagram around an operating point.\n  io names the input and output signals (\"block\" or \"block:port\"): linearize(model, inputs, outputs)\n  or a struct with fields inputs, outputs, loops, open_inputs, open_outputs, and options ts, method\n  (\"zoh\" or \"tustin\") and reduce. Without io the model's linearization points are used; without op\n  the initial conditions; a number t as op is the state of a simulation at time t.\n  [sys, info] = ... also gives the state, input and output names and notes.\n  Sets of models (a cell array, info.models has one info per model):\n  linearize(model, io, op, \"params\", struct(\"Kp\", [1 2 4], \"tau\", [0.1 0.2])) — one model per\n  combination of workspace values (set after the model's init code; the first parameter changes\n  fastest; info.names and info.values give them); linearize(model, io, \"charts\") — one model per\n  combination of active chart states that a simulation goes through, at the middle of its first\n  stay (info.active, info.entered, info.t).",
         |it, a, nargout| {
-            let c = compiled(it, a.first().ok_or_else(|| Error::msg("linearize: missing model"))?)?;
-            let (points, op, opts) = lin_args(&c, &a[1..])?;
-            let r = linearize(&c, &points, &op, &opts).map_err(Error::msg)?;
-            let mut out = vec![Value::Sys(Rc::new(r.sys.clone()))];
-            if nargout >= 2 {
-                out.push(Value::Struct(Rc::new(StructArray::scalar(vec![
+            let model = a.first().ok_or_else(|| Error::msg("linearize: missing model"))?;
+            let (sweep, rest) = sweep_args(&a[1..])?;
+            let info = |r: Linearization, op: &OpPoint| {
+                Value::Struct(Rc::new(StructArray::scalar(vec![
                     ("states".into(), strs(r.states)),
                     ("inputs".into(), strs(r.inputs)),
                     ("outputs".into(), strs(r.outputs)),
                     ("ts".into(), Value::scalar(r.sys.ts)),
                     ("notes".into(), strs(r.notes)),
-                    ("op".into(), op_value(&op)),
-                ]))));
+                    ("op".into(), op_value(op)),
+                ])))
+            };
+            let one = |c: &Compiled, rest: &[Value]| -> NResult<(Linearization, OpPoint)> {
+                let (points, op, opts) = lin_args(c, rest)?;
+                let r = linearize(c, &points, &op, &opts).map_err(Error::msg)?;
+                Ok((r, op))
+            };
+            use numera_core::containers::{cell_val, CellArray};
+            match sweep {
+                Sweep::None => {
+                    let c = compiled(it, model)?;
+                    let (r, op) = one(&c, &rest)?;
+                    let mut out = vec![Value::Sys(Rc::new(r.sys.clone()))];
+                    if nargout >= 2 {
+                        out.push(info(r, &op));
+                    }
+                    Ok(out)
+                }
+                Sweep::Params(params) => {
+                    let src = model.as_str().map_err(|_| Error::msg("the first argument is the model: a file name or its JSON text"))?.to_string();
+                    let grid = param_grid(&params);
+                    let (mut systems, mut infos) = (Vec::new(), Vec::new());
+                    let mut values = Matrix::zeros(grid.len(), params.len());
+                    for (k, point) in grid.iter().enumerate() {
+                        let shown: Vec<String> = point.iter().map(|(n, v)| format!("{n} = {v}")).collect();
+                        let m = crate::load_model_setting(&src, it, point).map_err(|e| Error::msg(format!("linearize at {}: {e}", shown.join(", "))))?;
+                        let c = Compiled::new(&m).map_err(|e| Error::msg(format!("linearize at {}: {e}", shown.join(", "))))?;
+                        let (r, op) = one(&c, &rest).map_err(|e| Error::msg(format!("linearize at {}: {}", shown.join(", "), e.message)))?;
+                        systems.push(Value::Sys(Rc::new(r.sys.clone())));
+                        infos.push(info(r, &op));
+                        for (j, (_, v)) in point.iter().enumerate() {
+                            values.set(k, j, *v);
+                        }
+                    }
+                    let mut out = vec![cell_val(CellArray::column(systems))];
+                    if nargout >= 2 {
+                        out.push(Value::Struct(Rc::new(StructArray::scalar(vec![
+                            ("names".into(), strs(params.iter().map(|p| p.0.clone()).collect())),
+                            ("values".into(), Value::Num(values)),
+                            ("models".into(), cell_val(CellArray::column(infos))),
+                        ]))));
+                    }
+                    Ok(out)
+                }
+                Sweep::Charts => {
+                    let c = compiled(it, model)?;
+                    let configs = chart_configs(&c.model).map_err(|e| Error::msg(format!("linearize: {e}")))?;
+                    let (mut systems, mut infos, mut actives) = (Vec::new(), Vec::new(), Vec::new());
+                    let (mut entered, mut at) = (Vec::new(), Vec::new());
+                    for cfg in &configs {
+                        let op = snapshot(&c.model, cfg.at).map_err(Error::msg)?;
+                        let mut rest = rest.clone();
+                        rest.push(op_value(&op));
+                        let (r, op) = one(&c, &rest).map_err(|e| Error::msg(format!("linearize in {}: {}", cfg.active.join(", "), e.message)))?;
+                        systems.push(Value::Sys(Rc::new(r.sys.clone())));
+                        infos.push(info(r, &op));
+                        actives.push(strs(cfg.active.clone()));
+                        entered.push(cfg.entered);
+                        at.push(cfg.at);
+                    }
+                    let mut out = vec![cell_val(CellArray::column(systems))];
+                    if nargout >= 2 {
+                        out.push(Value::Struct(Rc::new(StructArray::scalar(vec![
+                            ("active".into(), cell_val(CellArray::column(actives))),
+                            ("entered".into(), col(&entered)),
+                            ("t".into(), col(&at)),
+                            ("models".into(), cell_val(CellArray::column(infos))),
+                        ]))));
+                    }
+                    Ok(out)
+                }
             }
-            Ok(out)
         },
     );
 }
