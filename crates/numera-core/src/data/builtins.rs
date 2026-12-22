@@ -559,6 +559,7 @@ pub fn register(it: &mut Interpreter) {
         },
     );
     super::reshape::register(it);
+    super::timetable::register(it);
     it.register("removevars", "removevars(T, \"a, b\") — the table without these columns (their units and descriptions go too)", |_, a, _| {
         let t = table_arg(&a, 0, "removevars")?;
         let cols = t.col_list(str_arg(&a, 1, "the column names")?)?;

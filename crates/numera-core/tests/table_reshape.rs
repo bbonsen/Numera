@@ -92,7 +92,7 @@ fn table_properties() {
     // mistakes
     assert!(err(&format!("{T} T.Properties.VariableUnits = [\"s\" \"m\"]")).contains("one text per column (3), got 2"));
     assert!(err(&format!("{T} T.Properties.VariableUnits = [\"s\" \"m\" \"kg\"]")).contains("column `name` holds text values, which cannot have a unit"));
-    assert!(err(&format!("{T} T.Properties.UserData = 1")).contains("a table has no property `UserData`"));
+    assert!(err(&format!("{T} T.Properties.Owner = 1")).contains("a table has no property `Owner`"));
     assert!(err(&format!("{T} T.Properties.VariableUnits = [\"s\" \"furlong\" \"\"]")).contains("unknown unit"));
 }
 
@@ -102,4 +102,45 @@ fn groupsummary_time_bins_keep_units() {
         run("T = table(\"when\", datetime(2024, 1, 1, [1; 1; 2], 0, 0), \"P\", [1; 3; 5] * unit(\"kW\")); S = groupsummary(T, \"when\", \"hour\", \"mean\"); disp(colnames(S)); disp(unitof(S.mean_P))"),
         "hour_when, GroupCount, mean_P\nkW\n"
     );
+}
+
+#[test]
+fn unstack_with_an_aggregation_function() {
+    let l = "L = table(\"k\", [1; 1; 1; 2], \"what\", [\"x\"; \"x\"; \"y\"; \"x\"], \"n\", [1; 2; 5; 7] * unit(\"kg\"));";
+    // the function gets the cell's values as a quantity, so the unit carries through
+    assert_eq!(run(&format!("{l} U = unstack(L, \"n\", \"what\", \"AggregationFunction\", @mean); disp(U.x')")), "   1.5000        7  (kg)\n");
+    assert_eq!(run(&format!("{l} U = unstack(L, \"n\", \"what\", \"AggregationFunction\", @numel); disp(U.x'); disp(class(U.x))")), "   2   1\ndouble\n");
+    assert_eq!(run(&format!("{l} U = unstack(L, \"n\", \"what\", \"AggregationFunction\", @(v) max(v) - min(v)); disp(U.x')")), "   1   0  (kg)\n");
+    assert_eq!(run(&format!("{l} U = unstack(L, \"n\", \"what\", \"AggregationFunction\", \"max\"); disp(U.y')")), "     5   NaN  (kg)\n");
+    // text: a function that gives one text
+    assert_eq!(
+        run("L = table(\"k\", [1; 1], \"what\", [\"x\"; \"x\"], \"s\", [\"p\"; \"q\"]); U = unstack(L, \"s\", \"what\", \"AggregationFunction\", @(s) strjoin(s, \"+\")); disp(U.x)"),
+        "p+q\n"
+    );
+    assert!(err(&format!("{l} unstack(L, \"n\", \"what\", \"AggregationFunction\", @(v) v)")).contains("one value per cell"));
+    assert!(err(&format!("{l} unstack(L, \"n\", \"what\", \"Aggregation\", @sum)")).contains("expected an option name"));
+}
+
+#[test]
+fn row_names_dimension_names_and_user_data() {
+    let t = "T = table(\"pop\", [0.7; 2.8], \"area\", [454; 1285] * unit(\"km^2\")); T.Properties.RowNames = [\"Oslo\" \"Rome\"];";
+    assert_eq!(run(&format!("{t} disp(T.Properties.RowNames)")), "\"Oslo\"\n\"Rome\"\n");
+    // shown as a first column, kept by row selections and sorting, used as an index
+    assert!(run(&format!("{t} T")).contains("    Oslo    0.7            454\n    Rome    2.8           1285"), "{}", run(&format!("{t} T")));
+    assert_eq!(run(&format!("{t} R = T(\"Rome\", :); disp(R.pop); disp(R.Properties.RowNames)")), "2.8000\nRome\n");
+    assert_eq!(run(&format!("{t} S = sortrows(T, \"pop\", \"descend\"); disp(S.Properties.RowNames(1))")), "Rome\n");
+    assert_eq!(run(&format!("{t} R = T([\"Rome\" \"Oslo\"], \"area\"); disp(R.area')")), "   1285    454  (km^2)\n");
+    assert_eq!(run(&format!("{t} R = T(2, :); disp(R.Properties.RowNames)")), "Rome\n");
+    assert!(err(&format!("{t} T(\"Paris\", :)")).contains("no row named \"Paris\""));
+    assert!(err("T = table(\"a\", [1; 2]); T.Properties.RowNames = [\"x\" \"x\"]").contains("row name \"x\" is used twice"));
+    assert!(err("T = table(\"a\", [1; 2]); T.Properties.RowNames = \"x\"").contains("one name per row (2), got 1"));
+    assert_eq!(run(&format!("{t} T.Properties.RowNames = []; disp(isempty(T.Properties.RowNames))")), "1\n");
+    // dimension names
+    assert_eq!(run("T = table(\"a\", 1); disp(T.Properties.DimensionNames)"), "\"Row\"    \"Variables\"\n");
+    assert_eq!(run("T = table(\"a\", 1); T.Properties.DimensionNames = [\"City\" \"Data\"]; disp(T.Properties.DimensionNames(1))"), "City\n");
+    assert!(err("T = table(\"a\", 1); T.Properties.DimensionNames = [\"a\" \"Data\"]").contains("also a column name"));
+    assert!(err("T = table(\"a\", 1); T.Properties.DimensionNames = \"x\"").contains("two names"));
+    // user data: anything, kept through selections
+    assert_eq!(run("T = table(\"a\", [1; 2]); T.Properties.UserData = struct(\"source\", \"lab\"); U = T(1, :); disp(U.Properties.UserData.source)"), "lab\n");
+    assert_eq!(run("T = table(\"a\", 1); disp(isempty(T.Properties.UserData))"), "1\n");
 }

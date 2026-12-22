@@ -10,6 +10,7 @@ pub mod builtins;
 pub mod combine;
 pub mod csv;
 pub mod reshape;
+pub mod timetable;
 
 use crate::error::{Error, Result};
 use std::cmp::Ordering;
@@ -121,6 +122,16 @@ impl Column {
             Column::Complex(re, im) => Column::Complex(idx.iter().map(|&i| re[i]).collect(), idx.iter().map(|&i| im[i]).collect()),
         }
     }
+    /// Rows by position, missing (NaN, NaT or "") where there is none.
+    pub(crate) fn take_opt(&self, idx: &[Option<usize>]) -> Column {
+        let num = |v: &[f64], miss: f64| idx.iter().map(|p| p.map_or(miss, |i| v[i])).collect::<Vec<f64>>();
+        match self {
+            Column::Num(v) => Column::Num(num(v, f64::NAN)),
+            Column::Str(v) => Column::Str(idx.iter().map(|p| p.map(|i| v[i].clone()).unwrap_or_default()).collect()),
+            Column::Time(k, v) => Column::Time(*k, num(v, f64::NAN)),
+            Column::Complex(re, im) => Column::Complex(num(re, f64::NAN), num(im, 0.0)),
+        }
+    }
     pub fn cell(&self, r: usize) -> String {
         match self {
             Column::Num(v) => fmt_short(v[r]),
@@ -218,6 +229,12 @@ pub struct Table {
     pub descriptions: BTreeMap<String, String>,
     /// The table's description (`T.Properties.Description`).
     pub description: String,
+    /// Row names (`T.Properties.RowNames`), one per row, or none.
+    pub row_names: Vec<String>,
+    /// `T.Properties.DimensionNames`; empty for the default, `Row` and `Variables`.
+    pub dim_names: Vec<String>,
+    /// `T.Properties.UserData`: anything the user keeps with the table.
+    pub user_data: Option<Box<crate::value::Value>>,
 }
 
 
@@ -311,6 +328,19 @@ impl Table {
         Ok(Table { names, cols, ..Default::default() })
     }
 
+    /// An empty table with this one's properties (units, descriptions, names of dimensions,
+    /// user data); for building a table from this one.
+    fn meta(&self) -> Table {
+        Table {
+            units: self.units.clone(),
+            descriptions: self.descriptions.clone(),
+            description: self.description.clone(),
+            dim_names: self.dim_names.clone(),
+            user_data: self.user_data.clone(),
+            ..Default::default()
+        }
+    }
+
     /// The unit of a numeric column, if it has one.
     pub fn unit(&self, name: &str) -> Option<&crate::units::Unit> {
         self.units.get(name).filter(|_| matches!(self.column(name), Ok(Column::Num(_))))
@@ -365,12 +395,13 @@ impl Table {
     }
 
     pub fn take_rows(&self, idx: &[usize]) -> Table {
-        Table { names: self.names.clone(), cols: self.cols.iter().map(|c| c.take(idx)).collect(), units: self.units.clone(), descriptions: self.descriptions.clone(), description: self.description.clone() }
+        let row_names = if self.row_names.is_empty() { Vec::new() } else { idx.iter().map(|&i| self.row_names[i].clone()).collect() };
+        Table { names: self.names.clone(), cols: self.cols.iter().map(|c| c.take(idx)).collect(), row_names, ..self.meta() }
     }
     pub fn select_cols(&self, idx: &[usize]) -> Table {
         let names: Vec<String> = idx.iter().map(|&i| self.names[i].clone()).collect();
         let descriptions = self.descriptions.iter().filter(|(n, _)| names.contains(n)).map(|(n, d)| (n.clone(), d.clone())).collect();
-        Table { units: self.units_for(&names), descriptions, description: self.description.clone(), names, cols: idx.iter().map(|&i| self.cols[i].clone()).collect() }
+        Table { units: self.units_for(&names), descriptions, row_names: self.row_names.clone(), names, cols: idx.iter().map(|&i| self.cols[i].clone()).collect(), ..self.meta() }
     }
     pub fn head(&self, n: usize) -> Table {
         self.take_rows(&(0..n.min(self.nrows())).collect::<Vec<_>>())
@@ -619,15 +650,23 @@ impl Table {
             return s;
         }
         let shown = if r > MAX { 10 } else { r };
-        let cells: Vec<Vec<String>> = self.cols.iter().map(|col| (0..shown).map(|i| col.cell(i)).collect()).collect();
-        let heads: Vec<String> = (0..c).map(|i| self.heading(i)).collect();
+        let mut cells: Vec<Vec<String>> = self.cols.iter().map(|col| (0..shown).map(|i| col.cell(i)).collect()).collect();
+        let mut heads: Vec<String> = (0..c).map(|i| self.heading(i)).collect();
+        // row names: a first column without a heading
+        let mut cols: Vec<&Column> = self.cols.iter().collect();
+        let names_col = Column::Str(self.row_names.iter().take(shown).cloned().collect());
+        if !self.row_names.is_empty() {
+            cells.insert(0, self.row_names[..shown].to_vec());
+            heads.insert(0, String::new());
+            cols.insert(0, &names_col);
+        }
         let widths: Vec<usize> = heads.iter().zip(&cells).map(|(n, cs)| cs.iter().map(|x| x.chars().count()).chain([n.chars().count()]).max().unwrap_or(1)).collect();
         let line = |parts: Vec<String>| format!("    {}\n", parts.join("    ").trim_end());
         s.push_str(&line(heads.iter().zip(&widths).map(|(n, w)| format!("{n:^w$}")).collect()));
         s.push_str(&line(widths.iter().map(|w| "─".repeat(*w)).collect()));
         for i in 0..shown {
             s.push_str(&line(
-                self.cols
+                cols
                     .iter()
                     .zip(&cells)
                     .zip(&widths)
