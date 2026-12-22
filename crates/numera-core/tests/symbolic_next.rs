@@ -70,3 +70,33 @@ fn parametric_solutions_with_conditions() {
     assert_eq!(ans(&mut it, "solve(sin(x) == 1/2, x, 'PrincipalValue', true)"), "pi/6");
     assert!(it.eval("solve(x == 1, x, 'Bogus', true)").unwrap_err().to_string().contains("unknown option"));
 }
+
+#[test]
+fn inverse_laplace_of_non_rational_functions() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms s t tau");
+    let cases = [
+        // F' rational: L{t f(t)} = -F'(s)
+        ("ilaplace(atan(1/s))", "sin(t)/t"),
+        ("ilaplace(atan(2/(s + 1)))", "exp(-t)*sin(2*t)/t"),
+        ("ilaplace(log((s + 1)/(s + 2)))", "(exp(-2*t) - exp(-t))/t"),
+        // shifted fractional powers
+        ("ilaplace(1/sqrt(s + 1))", "exp(-t)/(sqrt(pi)*sqrt(t))"),
+        ("ilaplace(1/(s + 2)^(3/2))", "2*sqrt(t)*exp(-2*t)/sqrt(pi)"),
+        ("ilaplace(exp(-3*s)/sqrt(s + 1))", "exp(3 - t)*heaviside(t - 3)/(sqrt(pi)*sqrt(t - 3))"),
+        // F(s)/s is an integral
+        ("ilaplace(1/(s*sqrt(s + 1)))", "erf(sqrt(t))"),
+        // e^(-a sqrt(s))
+        ("ilaplace(exp(-sqrt(s)))", "exp(-1/(4*t))/(2*sqrt(pi)*t^(3/2))"),
+        ("ilaplace(exp(-2*sqrt(s))/s)", "1 - erf(1/sqrt(t))"),
+        ("ilaplace(exp(-sqrt(s))/sqrt(s))", "exp(-1/(4*t))/sqrt(pi*t)"),
+        // the integrals these need: x = u^2
+        ("int(exp(-tau)/sqrt(tau), tau)", "sqrt(pi)*erf(sqrt(tau))"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(ans(&mut it, src), want, "{src}");
+    }
+    // a check of one result against its forward transform
+    assert_eq!(ans(&mut it, "simplify(laplace(sin(t)/t) - (pi/2 - atan(s)))"), "0");
+    assert!(it.eval("ilaplace(log(s)/s)").unwrap_err().to_string().contains("no inverse Laplace transform"));
+}

@@ -487,10 +487,12 @@ fn split_delays(f: &Expr, s: &Expr) -> Result<Vec<(Expr, Expr)>, String> {
         for fac in t.factors() {
             if let Node::Pow(b, e) = fac.node() {
                 if matches!(b.node(), Node::Const(Const::E)) && !e.free_of(s) {
-                    let (a, b0) = linear(e, s).ok_or_else(|| format!("no inverse transform found for {t}"))?;
-                    tau = tau - a;
-                    rest.push(b0.exp());
-                    continue;
+                    // a delay e^(−τs); any other exponential (e^(−a√s)) stays in the part
+                    if let Some((a, b0)) = linear(e, s) {
+                        tau = tau - a;
+                        rest.push(b0.exp());
+                        continue;
+                    }
                 }
             }
             rest.push(fac);
@@ -557,13 +559,17 @@ fn ilaplace_part(f: &Expr, s: &Expr, t: &Expr) -> Result<Expr, String> {
     }
     let (num, den) = numden(&cancel(&f));
     let (Some(nc), Some(dc)) = (coeffs(&num, s), coeffs(&den, s)) else {
-        // F not rational but F' is (atan(1/s), log((s + a)/(s + b))): L{t f(t)} = -F'(s)
-        let d = simplify(&diff(&f, s));
-        let (dn, dd) = numden(&cancel(&d));
-        let decays = crate::limit::limit(&f, s, &Expr::float(f64::INFINITY), crate::limit::Dir::Both).is_ok_and(|l| l.is_zero());
-        if coeffs(&dn, s).is_some() && coeffs(&dd, s).is_some() && decays {
-            let g = ilaplace_part(&d, s, t)?;
-            out.push(simplify(&(g.neg() / t.clone())));
+        let r = NONRATIONAL_DEPTH.with(|d| {
+            if d.get() >= 2 {
+                return None;
+            }
+            d.set(d.get() + 1);
+            let r = nonrational(&f, s, t);
+            d.set(d.get() - 1);
+            r
+        });
+        if let Some(r) = r {
+            out.push(r);
             return Ok(Expr::add(out));
         }
         return Err(format!("no inverse Laplace transform found for {f}"));
@@ -587,6 +593,109 @@ fn ilaplace_part(f: &Expr, s: &Expr, t: &Expr) -> Result<Expr, String> {
         out.push(tidy(&realify(&r)));
     }
     Ok(Expr::add(out))
+}
+
+thread_local! {
+    /// Nesting of [`nonrational`] (its rules call `ilaplace` again).
+    static NONRATIONAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The inverse transform of an `F(s)` that is not rational, by these rules in turn:
+/// * a shift `F(s + a) ↔ e^(−at)·f(t)` that turns `(s + a)^ν` into a power of `s`
+///   (`1/√(s + 1) → e^(−t)/√(πt)`);
+/// * the table of `e^(−a√s)`, `e^(−a√s)/s` and `e^(−a√s)/√s`;
+/// * `L{∫₀ᵗ f} = F(s)/s` (`1/(s√(s + 1)) → erf(√t)`);
+/// * `L{t·f(t)} = −F'(s)` when `F` vanishes at infinity (`atan(1/s) → sin(t)/t`,
+///   `log((s + a)/(s + b))`, `√(s + 1) − √s`).
+fn nonrational(f: &Expr, s: &Expr, t: &Expr) -> Option<Expr> {
+    // shifts: the roots of linear factors under fractional powers
+    let mut shifts: Vec<Expr> = Vec::new();
+    f.map(&mut |n| {
+        if let Node::Pow(b, r) = n.node() {
+            if r.as_num().is_some_and(|k| !k.is_integer()) {
+                if let Some(c) = coeffs(b, s).filter(|c| c.len() == 2 && c[1].free_of(s)) {
+                    let a = cancel(&(&c[0] / &c[1]));
+                    if !a.is_zero() && !shifts.contains(&a) {
+                        shifts.push(a);
+                    }
+                }
+            }
+        }
+        n.clone()
+    });
+    for a in &shifts {
+        let g = cancel(&subs(f, s, &(s - a)));
+        if let Ok(r) = ilaplace_part(&g, s, t) {
+            return Some(simplify(&(r * (a.neg() * t.clone()).exp())));
+        }
+    }
+    if let Some(r) = exp_sqrt(f, s, t) {
+        return Some(r);
+    }
+    // F(s)/s: the integral of the inverse transform of F
+    let over_s = f.factors().iter().any(|x| matches!(x.node(), Node::Pow(b, k) if b == s && k.as_num().is_some_and(|k| k.is_minus_one())));
+    if over_s {
+        let g = cancel(&(f * s));
+        if let Ok(h) = ilaplace_part(&g, s, t) {
+            let tau = Expr::sym("\u{1}tau");
+            if let Ok(r) = crate::calculus::definite(&subs(&h, t, &tau), &tau, &Expr::zero(), t) {
+                return Some(simplify(&r));
+            }
+        }
+    }
+    // L{t·f(t)} = −F'(s), when F' is not much larger than F
+    let decays = crate::limit::limit(f, s, &Expr::float(f64::INFINITY), crate::limit::Dir::Both).is_ok_and(|l| l.is_zero());
+    if decays {
+        let d = simplify(&diff(f, s));
+        if d.size() <= 2 * f.size() + 4 {
+            if let Ok(g) = ilaplace_part(&d, s, t) {
+                return Some(simplify(&(g.neg() / t.clone())));
+            }
+        }
+    }
+    None
+}
+
+/// `c·e^(−a√s)·s^m` for `m` = 0, −1 or −1/2, with `a` free of `s` (and positive).
+fn exp_sqrt(f: &Expr, s: &Expr, t: &Expr) -> Option<Expr> {
+    let mut out = Vec::new();
+    for term in expand_poly(f).terms() {
+        let mut c = Vec::new();
+        let mut a: Option<Expr> = None;
+        let mut m = Num::ZERO;
+        for x in term.factors() {
+            if x.free_of(s) {
+                c.push(x);
+                continue;
+            }
+            match x.node() {
+                Node::Pow(b, u) if matches!(b.node(), Node::Const(Const::E)) && a.is_none() => {
+                    let k = cancel(&(u / &s.sqrt()));
+                    if !k.free_of(s) {
+                        return None;
+                    }
+                    a = Some(k.neg());
+                }
+                Node::Pow(b, k) if b == s => m = m.add(k.as_num()?),
+                _ if x == *s => m = m.add(Num::ONE),
+                _ => return None,
+            }
+        }
+        let a = a?;
+        let c = Expr::mul(c);
+        let e = (a.powi(2).neg() / (Expr::int(4) * t.clone())).exp();
+        let r = if m.is_zero() {
+            a / (Expr::int(2) * Expr::pi().sqrt() * Expr::pow(t.clone(), Expr::rat(3, 2))) * e
+        } else if m == Num::MINUS_ONE {
+            Expr::one() - Expr::fun(Func::Erf, a / (Expr::int(2) * t.sqrt()))
+        } else if m == Num::rat(-1, 2) {
+            e / (Expr::pi() * t.clone()).sqrt()
+        } else {
+            return None;
+        };
+        out.push(c * r);
+    }
+    Some(simplify(&Expr::add(out)))
 }
 
 /// `b^(n + k) → b^k·b^n` for a number `k`, so `3·3^(n-1)` becomes `3^n`.

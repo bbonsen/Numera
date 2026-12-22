@@ -26,6 +26,54 @@ pub(crate) fn heuristics(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
         .or_else(|| parts(g, x, depth))
         .or_else(|| quadratic_root(g, x))
         .or_else(|| rational_roots(g, x))
+        .or_else(|| sqrt_substitution(g, x, depth))
+}
+
+/// `x = u²` when `x` appears with half-integer powers: `∫ e^(−x)/√x dx = √π·erf(√x)`.
+fn sqrt_substitution(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
+    let half = |r: &Expr| r.as_num().is_some_and(|n| !n.is_integer() && n.mul(Num::int(2)).is_integer());
+    // c·x with c free of x
+    let scaled = |b: &Expr| -> Option<Expr> {
+        if b == x {
+            return Some(Expr::one());
+        }
+        let c = cancel(&(b / x));
+        c.free_of(x).then_some(c)
+    };
+    let mut found = false;
+    g.map(&mut |n| {
+        if matches!(n.node(), Node::Pow(b, r) if half(r) && scaled(b).is_some()) {
+            found = true;
+        }
+        n.clone()
+    });
+    if !found {
+        return None;
+    }
+    let u = Expr::sym("\u{1}u");
+    // top down, so that x^(1/2) is seen before its x
+    fn rep(e: &Expr, x: &Expr, u: &Expr, half: &dyn Fn(&Expr) -> bool, scaled: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+        match e.node() {
+            Node::Pow(b, r) if half(r) && scaled(b).is_some() => {
+                Expr::pow(scaled(b).unwrap(), r.clone()) * Expr::pow(u.clone(), Expr::num(r.as_num().unwrap().mul(Num::int(2))))
+            }
+            _ if e == x => u.powi(2),
+            _ => {
+                let a = e.args();
+                if a.is_empty() {
+                    e.clone()
+                } else {
+                    e.with_args(a.iter().map(|c| rep(c, x, u, half, scaled)).collect())
+                }
+            }
+        }
+    }
+    let h = rep(g, x, &u, &half, &scaled);
+    if !h.free_of(x) {
+        return None;
+    }
+    let r = integrate_depth(&(Expr::int(2) * u.clone() * h), &u, depth + 1)?;
+    Some(subs(&r, &u, &x.sqrt()))
 }
 
 /// Methods that must run before substitution (which would find worse forms).
