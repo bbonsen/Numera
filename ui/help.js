@@ -776,6 +776,14 @@ pdsolve(diff(u, t) == k*diff(u, x, 2))
 <code>sinint</code>/<code>cosint</code> work on symbols as well as numbers. <code>pdsolve</code> separates the
 variables of heat, wave and Laplace equations; with zero boundary values at both ends it gives
 the <code>n</code>-th mode.</p>
+<pre class="ex">syms u(x, t) k
+w = pdsolve(diff(u, t) == diff(u, x, 2), u(0, t) == 0, u(1, t) == 0, u(x, 0) == x*(1 - x))
+double(subs(w, [x t], [0.3 0.01])), symsum(1/k^2, k, 1, Inf), double(ans)
+int(exp(x)*log(x) + exp(x)/x, x), int(1/(2 + cos(x)), x, 0, 2*pi)</pre>
+<p>With an initial condition (and a velocity for the wave equation) <code>pdsolve</code> gives the
+whole solution: a finite sum when the data are modes, otherwise a Fourier series written with
+<code>symsum</code>, which <code>double</code> adds up. <code>int</code> says when an integral such as
+<code>exp(x)/x</code> has no elementary antiderivative.</p>
 <pre class="ex">syms x
 assume(x > 3); solve(x^2 == 16, x), simplify(abs(x - 3))
 assume(x, "clear"); int(1/(1 + tan(x)^2), x, 0, pi)

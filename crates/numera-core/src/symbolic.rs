@@ -1660,6 +1660,19 @@ fn register_phase2(it: &mut Interpreter) {
         |_, a, _| limit_builtin(&a),
     );
     it.register(
+        "symsum",
+        "symsum(f, n, a, b) — the sum of f for n = a, a+1, …, b: exact for integer bounds up to 10000 terms apart;\n  otherwise (b = Inf, or symbolic bounds) an unevaluated sum that differentiates term by term and that double adds up numerically.\n  symsum(f, a, b) sums over the default variable.",
+        |_, a, _| {
+            let f = sym_arg(&a, 0)?;
+            let (n, lo, hi) = match a.len() {
+                3 => (default_var(&f)?, expr_arg(&a, 1)?, expr_arg(&a, 2)?),
+                4 => (var_of(&a[1], 1)?, expr_arg(&a, 2)?, expr_arg(&a, 3)?),
+                _ => return Err(Error::msg("use symsum(f, n, a, b)")),
+            };
+            one(map_result(&f, |e| cas::sum::symsum(e, &n, &lo, &hi))?)
+        },
+    );
+    it.register(
         "laplace",
         "laplace(f) — Laplace transform of f(t) as a function of s; laplace(f, s) or laplace(f, t, s) name the variables.\n  Polynomials, exp, sin, cos, sinh, cosh and their products, heaviside(t - a), dirac(t - a), and derivatives of y(t).",
         |_, a, _| {
@@ -1706,7 +1719,7 @@ fn register_phase2(it: &mut Interpreter) {
     );
     it.register(
         "pdsolve",
-        "pdsolve(eq) — separate the variables of a linear PDE for u(x, t) with constant coefficients, second order in x\n  and without mixed derivatives (heat, wave, Laplace equations): syms u(x, t) k; pdsolve(diff(u, t) == k*diff(u, x, 2))\n  gives X(x)·T(t) with the separation constant lambda and constants C1, C2, …\n  [u, params, conds] = pdsolve(eq, u(0, t) == 0, u(L, t) == 0) — with zero values (or zero x-derivatives,\n  subs(diff(u, x), x, 0) == 0) at both ends: the n-th mode, its parameter n and the conditions on n",
+        "pdsolve(eq) — separate the variables of a linear PDE for u(x, t) with constant coefficients, second order in x\n  and without mixed derivatives (heat, wave, Laplace equations): syms u(x, t) k; pdsolve(diff(u, t) == k*diff(u, x, 2))\n  gives X(x)·T(t) with the separation constant lambda and constants C1, C2, …\n  [u, params, conds] = pdsolve(eq, u(0, t) == 0, u(L, t) == 0) — with zero values (or zero x-derivatives,\n  subs(diff(u, x), x, 0) == 0) at both ends: the n-th mode, its parameter n and the conditions on n\n  pdsolve(eq, u(0, t) == 0, u(L, t) == 0, u(x, 0) == f(x)) — also an initial condition (for the wave equation a second one,\n  subs(diff(u, t), t, 0) == g(x)): the whole solution, a finite sum of modes or a Fourier series symsum(…, n, 1, Inf)",
         |_, a, n| {
             let mut eqs = Vec::new();
             for v in &a {

@@ -16,6 +16,7 @@ use crate::algebra::{cancel, coeffs, expand_poly, numden, simplify, subs};
 use crate::calculus::{diff, diff_n, integrate_depth};
 use crate::expr::{Const, Expr, Func, Node};
 use crate::num::Num;
+use crate::poly::UPoly;
 
 /// Try each method in turn.
 pub(crate) fn heuristics(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
@@ -23,10 +24,15 @@ pub(crate) fn heuristics(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
         .or_else(|| trig_products(g, x, depth))
         .or_else(|| exp_substitution(g, x, depth))
         .or_else(|| exp_polynomial(g, x))
+        .or_else(|| exp_rational(g, x))
         .or_else(|| parts(g, x, depth))
         .or_else(|| quadratic_root(g, x))
         .or_else(|| rational_roots(g, x))
         .or_else(|| sqrt_substitution(g, x, depth))
+        .or_else(|| log_substitution(g, x, depth))
+        .or_else(|| polynomial_parts(g, x, depth))
+        .or_else(|| hyperbolic_to_exp(g, x, depth))
+        .or_else(|| weierstrass(g, x, depth))
 }
 
 /// `x = u²` when `x` appears with half-integer powers: `∫ e^(−x)/√x dx = √π·erf(√x)`.
@@ -137,6 +143,8 @@ fn trig_special(g: &Expr, x: &Expr) -> Option<Expr> {
         (Func::Cos, -2) => Some(tan / a),
         (Func::Sin, -2) => Some((Expr::fun(Func::Cos, u.clone()) / Expr::fun(Func::Sin, u.clone())).neg() / a),
         (Func::Cosh, -2) => Some(Expr::fun(Func::Tanh, u.clone()) / a),
+        (Func::Sinh, -2) => Some((Expr::fun(Func::Cosh, u.clone()) / Expr::fun(Func::Sinh, u.clone())).neg() / a),
+        (Func::Tanh, 2) => Some(x.clone() - Expr::fun(Func::Tanh, u.clone()) / a),
         _ => None,
     }
 }
@@ -312,20 +320,193 @@ fn gaussian_integral(qc: &[Expr], x: &Expr) -> Option<Expr> {
     Some(Expr::pi().sqrt() / (Expr::int(2) * s.clone()) * k.exp() * Expr::fun(Func::Erf, s * (x + &shift)))
 }
 
-// ------------------------------------------------------------------ by parts
+/// `∫ R(x)·e^(q(x))` for a rational function `R` (with a nonconstant denominator) and a
+/// polynomial `q`: the rational Risch differential equation `y' + q'·y = R`.
+fn exp_rational(g: &Expr, x: &Expr) -> Option<Expr> {
+    let (h, r) = split(g, |h| matches!(h.node(), Node::Pow(b, q) if matches!(b.node(), Node::Const(Const::E)) && coeffs(q, x).is_some_and(|c| c.len() >= 2)))?;
+    let Node::Pow(_, q) = h.node() else { unreachable!() };
+    if !r.factors().iter().all(|f| f.free_of(x) || coeffs(f, x).is_some() || matches!(f.node(), Node::Pow(b, k) if coeffs(b, x).is_some() && k.is_integer())) {
+        return None;
+    }
+    rde_rational(&r, q, x)?.map(|y| y * h)
+}
 
-/// `∫ p·h = P·h − ∫ P·h'` for `h` a power of `log(u)` or an inverse trigonometric function,
-/// and `p` anything that integrates (including 1).
-fn parts(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
-    let kernel = |h: &Expr| match h.node() {
+/// The rational solution `y` of `y' + q'·y = R` for a polynomial `q` (degree ≥ 1) and a
+/// rational function `R` with exact coefficients in its denominator. `Some(None)` when there
+/// is none, which proves `∫ R·e^q` is not elementary (Risch); `None` when this cannot tell.
+///
+/// A pole of order `m` of `R` is a pole of order `m − 1` of `y`, so `y = N/E` with
+/// `E = gcd(D, D')`; `q'·y` dominates at infinity, which fixes `deg N`.
+pub(crate) fn rde_rational(r: &Expr, q: &Expr, x: &Expr) -> Option<Option<Expr>> {
+    let (a, d) = numden(&cancel(r));
+    let ac = coeffs(&expand_poly(&a), x)?;
+    let pd = UPoly::from_expr(&expand_poly(&d), x)?;
+    if !pd.is_exact() || pd.deg() == 0 {
+        return None;
+    }
+    let dq = coeffs(q, x)?.len() - 1;
+    if dq == 0 || ac.iter().all(|c| c.is_zero()) {
+        return None;
+    }
+    let pe = pd.gcd(&pd.deriv());
+    let deg_n = (ac.len() - 1) as i64 - pd.deg() as i64 + pe.deg() as i64 - (dq as i64 - 1);
+    if deg_n < 0 {
+        return Some(None);
+    }
+    let (de, ee) = (pd.to_expr(x), pe.to_expr(x));
+    let d_over_e = pd.divrem(&pe).0.to_expr(x);
+    let ns: Vec<Expr> = (0..=deg_n).map(|j| Expr::sym(&format!("\u{1}y{j}"))).collect();
+    let nn = Expr::add(ns.iter().enumerate().map(|(j, c)| c * &x.powi(j as i128)).collect());
+    // (N'E − NE')·D/E + q'·N·D = A·E, with A/D scaled to the monic D
+    let scale = d.clone() / de.clone();
+    let a = cancel(&(a / scale));
+    let resid = (diff(&nn, x) * ee.clone() - &nn * &diff(&ee, x)) * d_over_e + diff(q, x) * nn.clone() * de - a * ee.clone();
+    let eqs: Vec<Expr> = coeffs(&expand_poly(&resid), x)?.into_iter().map(|c| Expr::equation(c, Expr::zero())).collect();
+    let Ok(sol) = crate::solve::solve_linear_system(&eqs, &ns) else { return Some(None) };
+    let fill = |e: &Expr| ns.iter().zip(&sol).fold(e.clone(), |acc, (v, s)| subs(&acc, v, s));
+    if !simplify(&expand_poly(&fill(&resid))).is_zero() {
+        return Some(None);
+    }
+    Some(Some(simplify(&cancel(&(fill(&nn) / ee)))))
+}
+
+// ------------------------------------------------------------------ substitutions
+
+/// A function of `log(x)` and powers of `x`: `x = e^u`, `dx = e^u du`
+/// (`∫ sin(log x) dx = x·(sin(log x) − cos(log x))/2`).
+fn log_substitution(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
+    let lx = x.log();
+    let mut has_log = false;
+    g.map(&mut |n: &Expr| {
+        has_log |= *n == lx;
+        n.clone()
+    });
+    if !has_log {
+        return None;
+    }
+    let u = Expr::sym("\u{1}lu");
+    let gu = subs(&subs(g, &lx, &u), x, &u.exp()) * u.exp();
+    let gu = simplify(&gu);
+    if !gu.free_of(x) || gu.factors().iter().any(|f| matches!(f.node(), Node::Fun(Func::Log, _))) {
+        return None;
+    }
+    let r = integrate_depth(&gu, &u, depth + 1)?;
+    Some(simplify(&subs(&r, &u, &lx)))
+}
+
+/// A rational function of `sin(u)` and `cos(u)` for one linear `u = a·x + b`: `t = tan(u/2)`,
+/// `sin u = 2t/(1 + t²)`, `cos u = (1 − t²)/(1 + t²)`, `dx = 2 dt/(a(1 + t²))`. The result
+/// jumps where `tan(u/2)` has poles; definite integrals add those jumps back.
+fn weierstrass(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
+    let mut arg: Option<Expr> = None;
+    let mut ok = true;
+    g.map(&mut |n: &Expr| {
+        if let Node::Fun(Func::Sin | Func::Cos | Func::Tan, u) = n.node() {
+            if !u.free_of(x) {
+                match &arg {
+                    None => arg = Some(u.clone()),
+                    Some(v) if v == u => {}
+                    _ => ok = false,
+                }
+            }
+        }
+        n.clone()
+    });
+    let u = arg.filter(|_| ok)?;
+    let (a, _) = linear(&u, x)?;
+    let t = Expr::sym("\u{1}wt");
+    let den = Expr::one() + t.powi(2);
+    let (sn, cs) = (Expr::int(2) * t.clone() / den.clone(), (Expr::one() - t.powi(2)) / den.clone());
+    let gt = g.map(&mut |n: &Expr| match n.node() {
+        Node::Fun(Func::Sin, v) if *v == u => sn.clone(),
+        Node::Fun(Func::Cos, v) if *v == u => cs.clone(),
+        Node::Fun(Func::Tan, v) if *v == u => sn.clone() / cs.clone(),
+        _ => n.clone(),
+    });
+    if !gt.free_of(x) {
+        return None;
+    }
+    let gt = cancel(&(gt * Expr::int(2) / (a * den)));
+    let r = integrate_depth(&gt, &t, depth + 1)?;
+    // atan(t) = u/2 up to a constant on each piece
+    let half = &u / &Expr::int(2);
+    let r = r.map(&mut |n: &Expr| match n.node() {
+        Node::Fun(Func::Atan, v) if *v == t => half.clone(),
+        _ => n.clone(),
+    });
+    Some(simplify(&subs(&r, &t, &Expr::fun(Func::Tan, half.clone()))))
+}
+
+/// `sinh`, `cosh` and `tanh` written with exponentials.
+fn hyperbolic_to_exp(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
+    let mut found = false;
+    let h = g.map(&mut |n: &Expr| match n.node() {
+        Node::Fun(f @ (Func::Sinh | Func::Cosh | Func::Tanh), u) if !u.free_of(x) => {
+            found = true;
+            let (p, m) = (u.exp(), u.neg().exp());
+            match f {
+                Func::Sinh => (p - m) / Expr::int(2),
+                Func::Cosh => (p + m) / Expr::int(2),
+                _ => (p.clone() - m.clone()) / (p + m),
+            }
+        }
+        _ => n.clone(),
+    });
+    if !found {
+        return None;
+    }
+    let r = integrate_depth(&cancel(&h), x, depth + 1)?;
+    Some(simplify(&r))
+}
+
+/// `∫ p·h = p·H − ∫ p'·H` for a polynomial `p` and a factor `h` with a known integral `H`
+/// (`∫ x/cosh(x)² = x·tanh(x) − log(cosh(x))`). The degree of `p` drops each time.
+fn polynomial_parts(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
+    let (mut p, mut h) = (Vec::new(), Vec::new());
+    for f in g.factors() {
+        if coeffs(&f, x).is_some_and(|c| c.len() >= 2) {
+            p.push(f)
+        } else {
+            h.push(f)
+        }
+    }
+    if p.is_empty() || h.is_empty() || depth > 4 {
+        return None;
+    }
+    let (p, h) = (Expr::mul(p), Expr::mul(h));
+    let big_h = integrate_depth(&h, x, depth + 1)?;
+    let rest = integrate_depth(&(diff(&p, x) * big_h.clone()), x, depth + 1)?;
+    Some(p * big_h - rest)
+}
+
+/// `(P·h, P·h')` for `∫ p·h = P·h − ∫ P·h'` with `h` a log or inverse trigonometric
+/// kernel: the integral split by parts, its remainder left for the caller to combine with
+/// other terms (`∫ e^x·log(x) + e^x/x = e^x·log(x)`).
+pub(crate) fn parts_split(g: &Expr, x: &Expr, depth: usize) -> Option<(Expr, Expr)> {
+    let (h, p) = split(g, parts_kernel(x))?;
+    let big_p = integrate_depth(&p, x, depth + 1)?;
+    let rest = cancel(&(big_p.clone() * diff(&h, x)));
+    Some((big_p * h, rest))
+}
+
+fn parts_kernel(x: &Expr) -> impl Fn(&Expr) -> bool + '_ {
+    move |h: &Expr| match h.node() {
         Node::Fun(Func::Log | Func::Atan | Func::Asin | Func::Acos | Func::Erf, u) => !u.free_of(x),
         Node::Pow(b, k) => {
             matches!(b.node(), Node::Fun(Func::Log, u) if !u.free_of(x)) && k.as_num().is_some_and(|k| k.is_integer() && k.is_positive())
         }
         _ => false,
-    };
-    let (h, p) = split(g, kernel)?;
-    if p.factors().iter().any(kernel) {
+    }
+}
+
+// ------------------------------------------------------------------ by parts
+
+/// `∫ p·h = P·h − ∫ P·h'` for `h` a power of `log(u)` or an inverse trigonometric function,
+/// and `p` anything that integrates (including 1).
+fn parts(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
+    let kernel = parts_kernel(x);
+    let (h, p) = split(g, &kernel)?;
+    if p.factors().iter().any(&kernel) {
         return None;
     }
     let big_p = integrate_depth(&p, x, depth + 1)?;
@@ -345,7 +526,7 @@ fn quadratic_root(g: &Expr, x: &Expr) -> Option<Expr> {
     let k = k.as_num()?;
     let lc = coeffs(&lin, x)?;
     if lc.len() > 2 {
-        return None;
+        return polynomial_root(q, k, &lin, x);
     }
     let (beta, alpha) = (lc[0].clone(), lc.get(1).cloned().unwrap_or_else(Expr::zero));
     let qc = coeffs(q, x)?;
@@ -361,6 +542,38 @@ fn quadratic_root(g: &Expr, x: &Expr) -> Option<Expr> {
         out.push(rest * plain_root(q, a, b, c, k, x)?);
     }
     Some(Expr::add(out))
+}
+
+/// `∫ p(x)·Q^k dx` for a polynomial `p` and `k = ±1/2`: the ansatz `r(x)·√Q + λ∫dx/√Q`
+/// with `deg r = deg p − 1` (for `k = 1/2`, `p·√Q = p·Q/√Q`): `r'·Q + r·Q'/2 + λ = p`.
+fn polynomial_root(q: &Expr, k: Num, p: &Expr, x: &Expr) -> Option<Expr> {
+    let p = if k == Num::rat(1, 2) {
+        expand_poly(&(p * q))
+    } else if k == Num::rat(-1, 2) {
+        p.clone()
+    } else {
+        return None;
+    };
+    let n = coeffs(&p, x)?.len() - 1;
+    let rs: Vec<Expr> = (0..n).map(|j| Expr::sym(&format!("\u{1}q{j}"))).collect();
+    let lam = Expr::sym("\u{1}q_l");
+    let r = Expr::add(rs.iter().enumerate().map(|(j, c)| c * &x.powi(j as i128)).collect());
+    let resid = diff(&r, x) * q.clone() + &r * &diff(q, x) / Expr::int(2) + lam.clone() - p;
+    let eqs: Vec<Expr> = coeffs(&expand_poly(&resid), x)?.into_iter().map(|c| Expr::equation(c, Expr::zero())).collect();
+    let mut vars = rs.clone();
+    vars.push(lam.clone());
+    let sol = crate::solve::solve_linear_system(&eqs, &vars).ok()?;
+    let fill = |e: &Expr| vars.iter().zip(&sol).fold(e.clone(), |acc, (v, s)| subs(&acc, v, s));
+    if !simplify(&fill(&resid)).is_zero() {
+        return None;
+    }
+    let qc = coeffs(q, x)?;
+    let mut out = simplify(&fill(&r)) * q.sqrt();
+    let l = simplify(&fill(&lam));
+    if !l.is_zero() {
+        out = out + l * plain_root(q, &qc[2], &qc[1], &qc[0], Num::rat(-1, 2), x)?;
+    }
+    Some(out)
 }
 
 /// `∫ Q^k dx` for `Q = a(x + h)² + D`.

@@ -71,6 +71,10 @@ pub fn diff(e: &Expr, x: &Expr) -> Expr {
         Node::Rel(o, a, b) => Expr::relation(*o, diff(a, x), diff(b, x)),
         // chain rule: d/dx y^(k)(u) = y^(k+1)(u)·u'
         Node::Ufun(f, u, k) => Expr::ufun(f, u.clone(), k + 1) * diff(u, x),
+        // a sum term by term
+        Node::Pfun(f, us, ks) if crate::sum::is_symsum(f, us, ks) => {
+            crate::sum::unevaluated(&diff(&us[0], x), &us[1], &us[2], &us[3])
+        }
         // chain rule over every argument: Σ ∂f/∂u_i · u_i'
         Node::Pfun(f, us, ks) if crate::special::is_bessel(f) && us.len() == 2 && ks.iter().all(|&k| k == 0) => {
             let dx = crate::special::bessel_diff(f, &us[0], &us[1]) * diff(&us[1], x);
@@ -138,6 +142,68 @@ fn kink_at(e: &Expr, x: &Expr, a: &Expr) -> Option<Expr> {
     e.args().iter().find_map(|c| kink_at(c, x, a))
 }
 
+/// The arguments of `abs`, `sign` and `heaviside` in `e` that depend on `x`.
+fn kink_args(e: &Expr, x: &Expr, out: &mut Vec<Expr>) {
+    if let Node::Fun(Func::Abs | Func::Sign | Func::Heaviside, u) = e.node() {
+        if !u.free_of(x) && !out.contains(u) {
+            out.push(u.clone());
+        }
+    }
+    for c in e.args() {
+        kink_args(&c, x, out);
+    }
+}
+
+/// `∫ₐᵇ e dx` for `e` with `abs`, `sign` or `heaviside` of `x`: split `[a, b]` where their
+/// arguments change sign, and on each piece replace them by their value there (`abs(u)` by
+/// `±u`). `None` when there is nothing to split or a sign cannot be found.
+fn split_at_kinks(e: &Expr, x: &Expr, a: &Expr, b: &Expr, lo: f64, hi: f64) -> Option<Result<Expr, String>> {
+    let mut args = Vec::new();
+    kink_args(e, x, &mut args);
+    if args.is_empty() {
+        return None;
+    }
+    let mut cuts: Vec<(f64, Expr)> = Vec::new();
+    for u in &args {
+        for r in crate::solve::solve(&Expr::equation(u.clone(), Expr::zero()), x).ok()? {
+            let Ok(z) = crate::eval::eval_const(&r) else { continue };
+            if z.im == 0.0 && z.re > lo && z.re < hi && !cuts.iter().any(|(v, _)| (v - z.re).abs() < 1e-12) {
+                cuts.push((z.re, r));
+            }
+        }
+    }
+    cuts.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let mut pts = vec![(lo, a.clone())];
+    pts.extend(cuts);
+    pts.push((hi, b.clone()));
+    let mut total = Vec::new();
+    for w in pts.windows(2) {
+        let mid = Expr::float((w[0].0 + w[1].0) / 2.0);
+        let piece = e.map(&mut |n: &Expr| match n.node() {
+            Node::Fun(f @ (Func::Abs | Func::Sign | Func::Heaviside), u) if !u.free_of(x) => {
+                let s = crate::eval::eval_const(&subs(u, x, &mid)).ok().filter(|z| z.im == 0.0 && z.re != 0.0).map(|z| z.re.signum());
+                match (f, s) {
+                    (Func::Abs, Some(s)) => u * &Expr::int(s as i128),
+                    (Func::Sign, Some(s)) => Expr::int(s as i128),
+                    (Func::Heaviside, Some(s)) => Expr::int(if s > 0.0 { 1 } else { 0 }),
+                    _ => n.clone(),
+                }
+            }
+            _ => n.clone(),
+        });
+        let mut left = Vec::new();
+        kink_args(&piece, x, &mut left);
+        if !left.is_empty() {
+            return None;
+        }
+        match definite(&piece, x, &w[0].1, &w[1].1) {
+            Ok(v) => total.push(v),
+            Err(m) => return Some(Err(m)),
+        }
+    }
+    Some(Ok(crate::algebra::simplify(&Expr::add(total))))
+}
+
 fn has_nan(e: &Expr) -> bool {
     match e.node() {
         Node::Num(n) => n.to_f64().is_nan(),
@@ -172,11 +238,17 @@ pub(crate) fn integrate_depth(e: &Expr, x: &Expr, depth: usize) -> Option<Expr> 
         return Some(e * x);
     }
     if let Node::Add(v) = e.node() {
-        let mut out = Vec::new();
+        let (mut out, mut failed) = (Vec::new(), Vec::new());
         for t in v {
-            out.push(integrate_depth(t, x, depth + 1)?);
+            match integrate_depth(t, x, depth + 1) {
+                Some(r) => out.push(r),
+                None => failed.push(t.clone()),
+            }
         }
-        return Some(Expr::add(out));
+        if failed.is_empty() {
+            return Some(Expr::add(out));
+        }
+        return integrate_together(failed, x, depth).map(|r| Expr::add(out) + r);
     }
     // constant factors
     let (mut c, mut g) = (Vec::new(), Vec::new());
@@ -200,6 +272,34 @@ pub(crate) fn integrate_depth(e: &Expr, x: &Expr, depth: usize) -> Option<Expr> 
             (ex != g && matches!(ex.node(), Node::Add(_))).then(|| integrate_depth(&ex, x, depth + 1)).flatten()
         })?;
     Some(c * r)
+}
+
+/// Terms that do not integrate one by one may together: split those with a log or inverse
+/// trigonometric factor by parts and add up the remainders (`e^x·log(x) + e^x/x`), or put
+/// them over one denominator (`e^x/x − e^x/x²`).
+fn integrate_together(terms: Vec<Expr>, x: &Expr, depth: usize) -> Option<Expr> {
+    if depth > 3 || terms.len() < 2 && !terms.iter().any(|t| crate::integrate::parts_split(t, x, depth).is_some()) {
+        return None;
+    }
+    let (mut done, mut rest) = (Vec::new(), Vec::new());
+    for t in &terms {
+        match crate::integrate::parts_split(t, x, depth) {
+            Some((a, r)) => {
+                done.push(a);
+                rest.push(r.neg());
+            }
+            None => rest.push(t.clone()),
+        }
+    }
+    let rest = crate::algebra::simplify(&cancel(&Expr::add(rest)));
+    if rest.is_zero() {
+        return Some(Expr::add(done));
+    }
+    if done.is_empty() && matches!(rest.node(), Node::Add(_)) {
+        return None; // nothing combined
+    }
+    let r = integrate_depth(&rest, x, depth + 1)?;
+    Some(Expr::add(done) + r)
 }
 
 /// `u = a·x + b` with `a`, `b` free of `x`: returns `a`.
@@ -343,6 +443,10 @@ fn substitution(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
             Node::Pow(b, p) => {
                 out.push(b.clone());
                 out.push(p.clone());
+                // e^(a + b): try e^a and e^b too (e^(x + e^x) = e^(e^x)·e^x)
+                if matches!(b.node(), Node::Const(Const::E)) && matches!(p.node(), Node::Add(_)) {
+                    out.extend(p.terms().iter().map(|t| t.exp()));
+                }
             }
             _ => {}
         }
@@ -557,7 +661,14 @@ pub fn definite(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Result<Expr, String> 
             return Ok(Expr::zero());
         }
     }
-    let f = integrate(e, x).ok_or_else(|| format!("could not find an antiderivative of {e}"))?;
+    let Some(f) = integrate(e, x) else {
+        if let (Some(lo), Some(hi)) = (av, bv) {
+            if let Some(r) = split_at_kinks(e, x, a, b, lo, hi) {
+                return r;
+            }
+        }
+        return Err(format!("could not find an antiderivative of {e}"));
+    };
     let breaks = match (av, bv) {
         (Some(lo), Some(hi)) => breakpoints(e, &f, x, lo, hi)?,
         _ => Vec::new(),
@@ -685,6 +796,19 @@ fn breakpoints(e: &Expr, f: &Expr, x: &Expr, lo: f64, hi: f64) -> Result<Vec<Exp
 /// polynomials `p`, `q` (deg q ≥ 2) for which the Risch equation `r' + q'r = p` has no
 /// polynomial solution (`e^(x²)`, `e^(x³)`), and `sin(x)/x`-type quotients.
 pub fn non_elementary(e: &Expr, x: &Expr) -> bool {
+    // R(x)·e^(q(x)) whose Risch equation y' + q'y = R has no rational solution
+    for f in e.factors() {
+        if let Node::Pow(b, q) = f.node() {
+            if matches!(b.node(), Node::Const(Const::E)) && coeffs(q, x).is_some_and(|c| c.len() >= 2) {
+                let r = cancel(&(e / &f));
+                if r.free_of(x) || !numden(&r).1.free_of(x) {
+                    if let Some(None) = crate::integrate::rde_rational(&r, q, x) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     let fs = e.factors();
     let rest_poly = |skip: usize| coeffs(&Expr::mul(fs.iter().enumerate().filter(|(j, _)| *j != skip).map(|(_, f)| f.clone()).collect()), x).is_some();
     for (i, f) in fs.iter().enumerate() {

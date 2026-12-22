@@ -1094,6 +1094,24 @@ fn fun_rules(f: Func, a: &Expr) -> Option<Expr> {
             }
         }
         (Tan, Node::Fun(Atan, u)) | (Sin, Node::Fun(Asin, u)) | (Cos, Node::Fun(Acos, u)) => return Some(u.clone()),
+        // atan(tan(c)) for a real constant c: c shifted into the principal range, c − kπ
+        (Atan, Node::Fun(Tan, c)) | (Asin, Node::Fun(Sin, c)) | (Acos, Node::Fun(Cos, c)) if c.is_constant() => {
+            if let Ok(z) = crate::eval::eval_const(c) {
+                if z.im == 0.0 && z.re.is_finite() {
+                    let pi = std::f64::consts::PI;
+                    let period = if f == Acos { 2.0 * pi } else { pi };
+                    let k = (z.re / period).round();
+                    if k.abs() < 1e15 {
+                        let shifted = c - &(Expr::int(k as i128) * Expr::num(Num::int(if f == Acos { 2 } else { 1 })) * Expr::pi());
+                        return Some(match f {
+                            Asin if k as i128 % 2 != 0 => shifted.neg(),
+                            Acos if z.re - k * period < 0.0 => shifted.neg(),
+                            _ => shifted,
+                        });
+                    }
+                }
+            }
+        }
         (Asin | Acos | Atan, _) if a.is_constant() => {
             // exact inverse values at the angles trig_at knows: asin(1/2) = π/6
             let (base, lo, hi) = match f {
