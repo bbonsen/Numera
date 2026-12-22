@@ -1003,6 +1003,7 @@ impl Interpreter {
                         .map(|c| crate::numtype::restructure(t, |m| Ok(Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect()))))
                         .collect::<Result<_>>()?,
                     Value::Sparse(sp) => (0..sp.cols).map(|c| crate::sparse::cmds::index(sp, &[Idx::All, Idx::List(vec![c], vec![1, 1])])).collect::<Result<_>>()?,
+                    Value::SparseComplex(z) => (0..z.cols()).map(|c| crate::sparse::complex::index(z, &[Idx::All, Idx::List(vec![c], vec![1, 1])])).collect::<Result<_>>()?,
                     Value::Char(s) => s.chars().map(|c| Value::Char(c.to_string())).collect(),
                     // a character matrix: one column at a time, like a matrix
                     Value::CharMat(m) => (0..m.cols).map(|c| crate::value::char_value(&Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect()))).collect(),
@@ -1380,6 +1381,7 @@ impl Interpreter {
                 v if v.dims().len() > 2 => return Err(Error::msg("Transpose is not defined for arrays with more than two dimensions").hint("use permute(A, [2 1 3]) to swap the first two dimensions")),
                 Value::Typed(t) => crate::numtype::restructure(&t, |m| Ok(m.transpose()))?,
                 Value::Sparse(sp) => crate::sparse::value(sp.transpose()),
+                Value::SparseComplex(z) => z.transpose(matches!(e, Expr::Transpose(_))),
                 v => Value::Num(v.to_matrix()?.transpose()),
             },
             Expr::Call(callee, args) => {
@@ -1624,8 +1626,8 @@ impl Interpreter {
         if let Some(r) = crate::numtype::concat(&evaluated, concat_numeric) {
             return r;
         }
-        if evaluated.iter().flatten().any(|v| matches!(v, Value::Complex(_))) {
-            // concatenate real and imaginary parts separately
+        if evaluated.iter().flatten().any(|v| matches!(v, Value::Complex(_) | Value::SparseComplex(_))) {
+            // concatenate real and imaginary parts separately (sparse if a part was complex sparse)
             let split = |want_im: bool| -> Result<Vec<Vec<Value>>> {
                 evaluated
                     .iter()
@@ -1634,6 +1636,9 @@ impl Interpreter {
             };
             let re = concat_numeric(split(false)?)?.to_matrix()?;
             let im = concat_numeric(split(true)?)?.to_matrix()?;
+            if evaluated.iter().flatten().any(|v| matches!(v, Value::SparseComplex(_))) && !re.is_nd() {
+                return Ok(crate::sparse::complex::make(crate::sparse::SparseMatrix::from_dense(&re), crate::sparse::SparseMatrix::from_dense(&im)));
+            }
             return Ok(crate::complex::complex_val(re, im));
         }
         concat_numeric(evaluated)
@@ -1709,6 +1714,10 @@ impl Interpreter {
             None => crate::arity::check(name, args.len())?,
         }
         let (args, had_char) = crate::strings::text_args(name, args);
+        let args = match crate::sparse::complex::overload(self, name, args, nargout) {
+            Ok(r) => return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } }),
+            Err(args) => args,
+        };
         if let Some(r) = crate::symbolic::overload(self, name, &args, nargout) {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
@@ -2047,6 +2056,10 @@ impl Interpreter {
             let idx = self.resolve_index(args, &[sp.rows, sp.cols])?;
             return crate::sparse::cmds::index(sp, &idx);
         }
+        if let Value::SparseComplex(z) = v {
+            let idx = self.resolve_index(args, &[z.rows(), z.cols()])?;
+            return crate::sparse::complex::index(z, &idx);
+        }
         if let Value::Typed(t) = v {
             return crate::numtype::restructure(t, |m| self.index_value(&Value::Num(m), args)?.to_matrix());
         }
@@ -2081,7 +2094,7 @@ impl Interpreter {
             // borrowed, not copied: x(k) in a loop must not copy x
             Value::Bool(m) => (m, false, true),
             Value::Num(m) => (m, false, false),
-            Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) | Value::Handle(_) | Value::Typed(_) | Value::Sparse(_) | Value::Quantity(_) => unreachable!(),
+            Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) | Value::Handle(_) | Value::Typed(_) | Value::Sparse(_) | Value::SparseComplex(_) | Value::Quantity(_) => unreachable!(),
             Value::Sys(g) => {
                 let (p, m) = g.io();
                 let idx = self.resolve_index(args, &[p, m])?;
@@ -2403,6 +2416,20 @@ impl Interpreter {
             }
             _ => {}
         }
+        // complex sparse: the parts are assigned separately and stay sparse
+        let sparse_cur = matches!(cur, Some(Value::Sparse(_) | Value::SparseComplex(_)));
+        if (matches!(cur, Some(Value::SparseComplex(_))) || (sparse_cur && matches!(rhs, Value::Complex(_) | Value::SparseComplex(_)))) && !args.is_empty() && args.len() <= 2 {
+            let c = cur.as_ref().expect("a sparse value");
+            let (r, k) = c.size();
+            let idx = self.resolve_index(args, &[r, k])?;
+            return crate::sparse::complex::assign(c, &idx, &rhs);
+        }
+        if let Value::SparseComplex(z) = &rhs {
+            return self.assign_index(cur, args, crate::sparse::complex::full(z));
+        }
+        if let Some(Value::SparseComplex(z)) = &cur {
+            return self.assign_index(Some(crate::sparse::complex::full(z)), args, rhs);
+        }
         if matches!(cur, Some(Value::Complex(_))) || matches!(rhs, Value::Complex(_)) {
             // real and imaginary parts are assigned separately
             let (cur_re, cur_im) = match &cur {
@@ -2710,6 +2737,11 @@ fn unary(op: UnOp, v: Value) -> Result<Value> {
             Value::Sparse(sp) => crate::sparse::negate(sp),
             _ => unreachable!(),
         },
+        UnOp::Neg if matches!(v, Value::SparseComplex(_)) => match &v {
+            Value::SparseComplex(z) => crate::sparse::complex::negate(z),
+            _ => unreachable!(),
+        },
+        UnOp::Not if matches!(v, Value::SparseComplex(_)) => binary(BinOp::Eq, &v, &Value::scalar(0.0))?,
         UnOp::Neg if matches!(v, Value::Sys(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
         UnOp::Neg if matches!(v, Value::Sym(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
         UnOp::Neg if matches!(v, Value::Complex(_) | Value::Quantity(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
