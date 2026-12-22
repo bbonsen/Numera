@@ -55,6 +55,7 @@ pub mod search_path;
 pub mod signal;
 pub mod sparse;
 mod plot_cmds;
+mod plot_handles;
 pub mod imaging;
 pub mod geo_cmds;
 pub mod symbolic;

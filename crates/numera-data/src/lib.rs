@@ -113,6 +113,69 @@ pub fn write_parquet(t: &Table, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A table file written a chunk at a time (`writetable` of a lazy table): CSV (or TSV),
+/// Parquet or Arrow IPC. The first chunk sets the columns; later chunks add rows.
+pub enum ChunkWriter {
+    Csv { out: std::io::BufWriter<File>, delim: char, started: bool },
+    Parquet(Option<Box<parquet::arrow::ArrowWriter<File>>>, std::path::PathBuf),
+    Ipc(Option<Box<arrow::ipc::writer::FileWriter<File>>>, std::path::PathBuf),
+}
+
+impl ChunkWriter {
+    /// A writer for `path`, by its extension; None for formats that are written whole.
+    pub fn for_path(path: &Path, delim: Option<char>) -> Result<Option<ChunkWriter>> {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        Ok(Some(match ext.as_str() {
+            "parquet" => ChunkWriter::Parquet(None, path.to_path_buf()),
+            "arrow" | "feather" | "ipc" => ChunkWriter::Ipc(None, path.to_path_buf()),
+            "xlsx" | "mat" => return Ok(None),
+            e => ChunkWriter::Csv { out: std::io::BufWriter::new(create(path)?), delim: delim.unwrap_or(if e == "tsv" { '\t' } else { ',' }), started: false },
+        }))
+    }
+
+    pub fn write(&mut self, t: &Table) -> Result<()> {
+        use std::io::Write;
+        match self {
+            ChunkWriter::Csv { out, delim, started } => {
+                let text = numera_core::data::csv::write(t, *delim);
+                // the header once, from the first chunk
+                let body = if *started { text.split_once('\n').map_or("", |(_, b)| b) } else { &text };
+                *started = true;
+                out.write_all(body.as_bytes()).map_err(|e| io_err("cannot write the file", e))?;
+                if !body.is_empty() && !body.ends_with('\n') {
+                    out.write_all(b"\n").map_err(|e| io_err("cannot write the file", e))?;
+                }
+            }
+            ChunkWriter::Parquet(w, path) => {
+                let batch = to_batch(t)?;
+                if w.is_none() {
+                    let props = parquet::file::properties::WriterProperties::builder().set_compression(parquet::basic::Compression::ZSTD(Default::default())).build();
+                    *w = Some(Box::new(parquet::arrow::ArrowWriter::try_new(create(path)?, batch.schema(), Some(props)).map_err(|e| io_err("cannot write Parquet", e))?));
+                }
+                w.as_mut().expect("just made").write(&batch).map_err(|e| io_err("cannot write Parquet (do all chunks have the same column types?)", e))?;
+            }
+            ChunkWriter::Ipc(w, path) => {
+                let batch = to_batch(t)?;
+                if w.is_none() {
+                    *w = Some(Box::new(arrow::ipc::writer::FileWriter::try_new(create(path)?, &batch.schema()).map_err(|e| io_err("cannot write Arrow", e))?));
+                }
+                w.as_mut().expect("just made").write(&batch).map_err(|e| io_err("cannot write Arrow (do all chunks have the same column types?)", e))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<()> {
+        use std::io::Write;
+        match self {
+            ChunkWriter::Csv { mut out, .. } => out.flush().map_err(|e| io_err("cannot write the file", e)),
+            ChunkWriter::Parquet(Some(w), _) => w.close().map(|_| ()).map_err(|e| io_err("cannot write Parquet", e)),
+            ChunkWriter::Ipc(Some(mut w), _) => w.finish().map_err(|e| io_err("cannot write Arrow", e)),
+            _ => Ok(()),
+        }
+    }
+}
+
 pub fn write_ipc(t: &Table, path: &Path) -> Result<()> {
     let batch = to_batch(t)?;
     let mut w = arrow::ipc::writer::FileWriter::try_new(create(path)?, &batch.schema()).map_err(|e| io_err("cannot write Arrow", e))?;

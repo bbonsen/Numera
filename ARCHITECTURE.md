@@ -771,16 +771,25 @@ functions in `imaging.rs`.
 
 - Plot types: `plot`, `scatter`, `bar`, `stairs`, `area`, `stem`, `semilogx/y`, `loglog`,
   `histogram` (+ `histcounts`), `errorbar`, `pie`, `boxplot`, `contour`, `contourf`, `imagesc`,
-  `heatmap`, `surf`, `mesh`, `quiver`, `polarplot`, and `bode`/`nyquist`/`rlocus`/`step` from the
+  `heatmap`, `surf`, `mesh`, `plot3`, `scatter3`, `quiver`, `polarplot`, and `bode`/`nyquist`/`rlocus`/`step` from the
   control toolbox.
 - Figure options as name/value pairs or commands: `title`, `xlabel`, `ylabel`, `legend` (+
   `"location"`), `grid`, `xlim`, `ylim`, `zlim` (`[lo hi]` or `"auto"`; on `surf`/`mesh` they
-  fix the box and faces reaching outside it are left out), `axis equal|tight|ij|[x0 x1 y0 y1]`
+  fix the box; faces and lines are cut at it, Sutherland–Hodgman and Liang–Barsky in
+  `plot/surface.rs`), `zlabel`, `axis equal|tight|ij|[x0 x1 y0 y1]`
   or six values with z, `"size"` / `figure(w, h)`, MATLAB line specs (`"r--o"`) and
   `color`/`linestyle`/`marker`/`linewidth`/`markersize` (points, default 6; `Style::marker_size`
   scales each plot type's default marker radius), `view(az, el)`. `set(f, Name, Value, …)`
-  applies these options to the current plot of figure `f` (`gcf`, `gca` or `f = plot(…)`);
-  there are no line handles.
+  applies these options to the current plot of figure `f` (`gcf`, `gca`).
+- 3-D: `Layer::Surface` is a 3-D scene: an optional grid (`surf`/`mesh`) and `curves`
+  (`Curve3`: `plot3` lines, `scatter3` points with sizes and values). Every 3-D layer of a
+  figure (under `hold on`) is drawn in one box; faces, line pieces and markers are sorted far
+  to near together.
+- Line handles (`plot_handles.rs`): `h = plot(…)` gives one number per line, the figure's number
+  + k/10000, so `figure(h)`/`saveas(h, …)` still work. `PlotState::handles` maps each to its
+  figure, subplot cell and series, layer or 3-D curve, with a fingerprint of the line's data:
+  a handle to a line a later plot replaced is refused. `set(h, …)` changes that line's style
+  (plot properties go to its plot), `get(h, …)` reads them.
 - `hold on` adds plots to the current figure and `subplot(m, n, k)` fills an m × n grid,
   within one script or notebook cell; at a prompt (`Interpreter::interactive`) they go on with
   the plot shown before. Figures leave the interpreter after each cell, but it keeps the last

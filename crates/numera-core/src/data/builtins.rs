@@ -498,10 +498,14 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "groupsummary",
-        "groupsummary(T, \"groupcol\") — one row per group with its GroupCount.\n  groupsummary(T, \"g\", \"mean\") adds mean_<col> for every other numeric column; groupsummary(T, \"g\", \"mean, max\", \"a, b\") picks methods and columns.\n  Methods: mean, sum, min, max, median, std, var, range, count.\n  Units are kept: a key keeps its unit, mean_v the unit of v (std and range a difference, °C → Δ°C; var its square).",
+        "groupsummary(T, \"groupcol\") — one row per group with its GroupCount.\n  groupsummary(T, \"g\", \"mean\") adds mean_<col> for every other numeric column; groupsummary(T, \"g\", \"mean, max\", \"a, b\") picks methods and columns.\n  Methods: mean, sum, min, max, median, std, var, range, count.\n  Time bins: groupsummary(T, \"time\", \"hour\", \"mean\", \"x\") groups a datetime or duration column by the hour (or year, quarter,\n  month, week, day, minute, second) it falls in; the group column hour_time holds the start of each hour.\n  Units are kept: a key keeps its unit, mean_v the unit of v (std and range a difference, °C → Δ°C; var its square).",
         |_, a, _| {
-            let t = table_arg(&a, 0, "groupsummary")?;
-            let by = t.col_list(str_arg(&a, 1, "the grouping column")?)?;
+            let t0 = table_arg(&a, 0, "groupsummary")?;
+            let by_names: Vec<String> = t0.col_list(str_arg(&a, 1, "the grouping column")?)?.into_iter().map(|c| t0.names[c].clone()).collect();
+            let (bins, a) = split_time_bins(a);
+            let (t, by_names) = t0.with_time_bins(&by_names, &bins)?;
+            let t = &t;
+            let by: Vec<usize> = by_names.iter().map(|n| t.col_index(n)).collect::<Result<_>>()?;
             let methods: Vec<String> = match a.get(2) {
                 Some(Value::Str(s)) => split_list(s),
                 Some(_) => return Err(Error::msg("the method must be a string such as \"mean\"")),
@@ -554,6 +558,25 @@ pub fn register(it: &mut Interpreter) {
         let cols = t.col_list(str_arg(&a, 1, "the column names")?)?;
         table_val(t.remove_cols(&cols))
     });
+}
+
+/// `groupsummary(T, by, bins, …)`: the time bins (a unit such as "hour", or one per grouping
+/// column) when the third argument names them, and the arguments without them.
+pub fn split_time_bins(mut a: Vec<Value>) -> (Vec<String>, Vec<Value>) {
+    let units = match a.get(2) {
+        Some(Value::Str(s)) | Some(Value::Char(s)) => split_list(s),
+        Some(Value::Strs(s)) => s.data.clone(),
+        _ => return (vec![], a),
+    };
+    let is_bin = |u: &String| {
+        let u = u.trim().to_lowercase();
+        u == "none" || crate::time::BIN_UNITS.contains(&u.trim_end_matches('s'))
+    };
+    if units.is_empty() || !units.iter().all(is_bin) {
+        return (vec![], a);
+    }
+    a.remove(2);
+    (units, a)
 }
 
 /// sortrows(x), sortrows(x, cols), sortrows(x, direction) or sortrows(x, cols, direction).

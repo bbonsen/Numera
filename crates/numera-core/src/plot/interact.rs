@@ -113,7 +113,7 @@ impl Figure {
         }
     }
 
-    fn set_surface_view(&mut self, az: f64, el: f64) -> bool {
+    pub(crate) fn set_surface_view(&mut self, az: f64, el: f64) -> bool {
         let mut found = false;
         for l in &mut self.layers {
             if let Layer::Surface(s) = l {
@@ -288,7 +288,7 @@ mod tests {
 
     #[test]
     fn rotate_and_reset_a_surface() {
-        let sf = super::super::layer::Surface { x: vec![0.0, 1.0], y: vec![0.0, 1.0], z: vec![0.0, 1.0, 1.0, 2.0], mesh: false, az: -37.5, el: 30.0 };
+        let sf = super::super::layer::Surface { x: vec![0.0, 1.0], y: vec![0.0, 1.0], z: vec![0.0, 1.0, 1.0, 2.0], mesh: false, az: -37.5, el: 30.0, curves: vec![] };
         let mut f = Figure { layers: vec![Layer::Surface(sf)], ..Default::default() };
         let svg = f.to_svg();
         assert!(svg.contains(r#"class="nm-3d" data-path="" data-view="-37.5 30""#), "{svg}");

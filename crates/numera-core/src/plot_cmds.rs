@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
 use crate::plot::{
-    parse_color, parse_linespec, Boxes, ErrorBar, Field, FieldKind, Figure, Hist, Layer, LegendLoc, Marker, Pie, PlotKind, Quiver, Series,
+    parse_color, parse_linespec, Boxes, Curve3, ErrorBar, Field, FieldKind, Figure, Hist, Layer, LegendLoc, Marker, Pie, PlotKind, Quiver, Series,
     Style, Surface,
 };
 use crate::plot::export::{self, ImageFormat};
@@ -42,10 +42,20 @@ pub struct PlotState {
     /// The figure chosen with `figure(n)` / `figure` / `clf`, as in MATLAB: plots draw into it,
     /// replacing what it shows (or adding to it under `hold on`), until another `figure` or
     /// `close`. Without it every plot makes a figure of its own.
-    selected: Option<usize>,
+    pub(crate) selected: Option<usize>,
     /// The last formula made by `show()` and already taken for display: with no plot,
     /// `saveas(gcf, …)` in a later cell or console line saves it.
     last_formula: Option<Figure>,
+    /// Line handles given out by `h = plot(…)`, by (figure, k) of the value n + k/10000.
+    pub(crate) handles: std::collections::HashMap<(usize, u32), crate::plot_handles::LineHandle>,
+    pub(crate) next_handle: u32,
+}
+
+impl PlotState {
+    /// The figures already shown that later code can still change, newest first.
+    pub(crate) fn shown_figures(&self) -> impl Iterator<Item = &Figure> {
+        self.shown.iter().rev()
+    }
 }
 
 /// Is this a figure nothing was drawn into yet (`figure(2)` alone)? It is kept, but not shown.
@@ -360,6 +370,24 @@ impl Interpreter {
 
 // ---------------------------------------------------------------- argument helpers
 
+/// A `"MarkerSize"` value: points, above 0 and at most 100.
+pub(crate) fn marker_size_of(val: &Value) -> Result<f64> {
+    let m = val.as_scalar().map_err(|_| Error::msg("the marker size is a number of points, e.g. 10 (the default is 6)"))?;
+    if !(m > 0.0 && m <= 100.0) {
+        return Err(Error::msg(format!("the marker size must be between 0 and 100 points, got {}", crate::value::fmt_num(m))));
+    }
+    Ok(m)
+}
+
+/// Add the figure of a plot command; with an output, give one handle per line it drew.
+fn push_lines(it: &mut Interpreter, fig: Figure, nargout: usize) -> Result<Vec<Value>> {
+    let series = fig.series.len();
+    let layers: Vec<usize> = fig.layers.iter().map(|l| if let Layer::Surface(s) = l { s.curves.len() } else { 1 }).collect();
+    it.check_hold_units(&fig)?;
+    it.push_figure(fig);
+    Ok(if nargout > 0 { vec![it.line_handles(series, &layers)] } else { vec![] })
+}
+
 pub(crate) fn str_of(v: &Value, what: &str) -> Result<String> {
     match v {
         Value::Str(s) => Ok(s.clone()),
@@ -406,7 +434,7 @@ fn labels(s: &str) -> Vec<String> {
 }
 
 const OPTION_KEYS: &[&str] = &[
-    "title", "xlabel", "ylabel", "legend", "grid", "location", "legendlocation", "xlim", "ylim", "zlim", "axis", "size", "color", "linestyle", "marker", "markersize",
+    "title", "xlabel", "ylabel", "zlabel", "legend", "grid", "location", "legendlocation", "xlim", "ylim", "zlim", "axis", "size", "color", "linestyle", "marker", "markersize",
     "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale", "colormap", "bandwidth", "displayname", "theme",
 ];
 
@@ -455,7 +483,11 @@ fn set_colors(fig: &mut Figure, colors: &[(String, Option<f64>)]) {
     let n = fig.series.len();
     fig.styles.resize(n, Style::default());
     fig.layer_styles.resize(fig.layers.len(), Style::default());
-    for (k, st) in fig.styles.iter_mut().chain(fig.layer_styles.iter_mut()).enumerate() {
+    let curves = fig.layers.iter_mut().flat_map(|l| match l {
+        Layer::Surface(sf) => sf.curves.iter_mut().map(|c| &mut c.style).collect(),
+        _ => vec![],
+    });
+    for (k, st) in fig.styles.iter_mut().chain(fig.layer_styles.iter_mut()).chain(curves).enumerate() {
         let (c, a) = &colors[k % colors.len()];
         st.color = Some(c.clone());
         if a.is_some() {
@@ -481,15 +513,22 @@ fn parse_colormap(v: &Value) -> Result<crate::plot::Colormap> {
 /// Make sure every series has a style entry, then change them all.
 fn style_all(fig: &mut Figure, f: impl Fn(&mut Style)) {
     fig.styles.resize(fig.series.len(), Style::default());
-    fig.styles.iter_mut().for_each(f);
+    fig.styles.iter_mut().for_each(&f);
+    // and the lines and points of 3-D plots
+    for l in &mut fig.layers {
+        if let Layer::Surface(sf) = l {
+            sf.curves.iter_mut().for_each(|c| f(&mut c.style));
+        }
+    }
 }
 
 /// Options every plot accepts. Returns false for an unknown key.
-fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
+pub(crate) fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
     match key {
         "title" => fig.title = Some(str_of(val, "the title")?),
         "xlabel" => fig.xlabel = Some(str_of(val, "the x label")?),
         "ylabel" => fig.ylabel = Some(str_of(val, "the y label")?),
+        "zlabel" => fig.zlabel = Some(str_of(val, "the z label")?),
         "grid" => fig.grid = str_of(val, "grid")? != "off",
         "legend" => set_legend(fig, &crate::strings::label_list(val)?),
         "location" | "legendlocation" => {
@@ -501,10 +540,7 @@ fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
         "ylim" => fig.ylim = limits_of(&in_axis_unit(val, &fig.yunit, "y")?, "ylim")?,
         "zlim" => fig.zlim = limits_of(val, "zlim")?,
         "markersize" => {
-            let m = val.as_scalar().map_err(|_| Error::msg("the marker size is a number of points, e.g. 10 (the default is 6)"))?;
-            if !(m > 0.0 && m <= 100.0) {
-                return Err(Error::msg(format!("the marker size must be between 0 and 100 points, got {}", crate::value::fmt_num(m))));
-            }
+            let m = marker_size_of(val)?;
             style_all(fig, |st| st.marker_size = Some(m));
             fig.layer_styles.resize(fig.layers.len(), Style::default());
             fig.layer_styles.iter_mut().for_each(|st| st.marker_size = Some(m));
@@ -554,13 +590,14 @@ fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
 /// Label the series and labelled layers in legend order.
 fn set_legend(fig: &mut Figure, names: &[String]) {
     let mut slots: Vec<&mut Option<String>> = fig.series.iter_mut().map(|s| &mut s.label).collect();
-    let layer_slots = fig.layers.iter_mut().filter_map(|l| match l {
-        Layer::Hist(h) => Some(&mut h.label),
-        Layer::ErrorBar(e) => Some(&mut e.label),
-        Layer::Quiver(q) => Some(&mut q.label),
-        Layer::Bubbles(b) => Some(&mut b.label),
-        Layer::Polygons(p) => Some(&mut p.label),
-        _ => None,
+    let layer_slots = fig.layers.iter_mut().flat_map(|l| match l {
+        Layer::Hist(h) => vec![&mut h.label],
+        Layer::ErrorBar(e) => vec![&mut e.label],
+        Layer::Quiver(q) => vec![&mut q.label],
+        Layer::Bubbles(b) => vec![&mut b.label],
+        Layer::Polygons(p) => vec![&mut p.label],
+        Layer::Surface(sf) => sf.curves.iter_mut().map(|c| &mut c.label).collect(),
+        _ => vec![],
     });
     if fig.layers_first {
         let mut v: Vec<&mut Option<String>> = layer_slots.collect();
@@ -1431,11 +1468,155 @@ fn uniq_sorted(v: &[String]) -> Vec<String> {
     u
 }
 
+/// `plot3(x, y, z, spec, x2, y2, z2, …, options)`: lines in space, one per triple (or per
+/// column of matrices), each styled by the line spec after it.
+fn plot3_figure(a: Vec<Value>) -> Result<Figure> {
+    let mut fig = Figure { grid: true, ..Default::default() };
+    let mut zs: Vec<Vec<f64>> = Vec::new();
+    let mut nums: Vec<Matrix> = Vec::new();
+    let mut i = 0;
+    let flush = |fig: &mut Figure, zs: &mut Vec<Vec<f64>>, nums: &mut Vec<Matrix>| -> Result<usize> {
+        if nums.is_empty() {
+            return Ok(0);
+        }
+        let [x, y, z] = <[Matrix; 3]>::try_from(std::mem::take(nums)).map_err(|v| Error::msg(format!("plot3 takes x, y and z together; got {} data argument(s) here", v.len())).hint("e.g. plot3(x, y, z) or plot3(x, y, z, \"r--\")"))?;
+        let cols = |m: &Matrix| -> Vec<Vec<f64>> {
+            if m.rows == 1 || m.cols == 1 { vec![m.data.clone()] } else { (0..m.cols).map(|c| m.data[c * m.rows..(c + 1) * m.rows].to_vec()).collect() }
+        };
+        let (cx, cy, cz) = (cols(&x), cols(&y), cols(&z));
+        let n = cx.len().max(cy.len()).max(cz.len());
+        for k in 0..n {
+            let (xk, yk, zk) = (&cx[k.min(cx.len() - 1)], &cy[k.min(cy.len() - 1)], &cz[k.min(cz.len() - 1)]);
+            if xk.len() != yk.len() || xk.len() != zk.len() {
+                return Err(Error::msg(format!("x, y and z must have the same number of points ({}, {} and {})", xk.len(), yk.len(), zk.len())));
+            }
+            fig.series.push(Series { x: xk.clone(), y: yk.clone(), label: None, kind: PlotKind::Line });
+            zs.push(zk.clone());
+        }
+        fig.styles.resize(fig.series.len(), Style::default());
+        Ok(n)
+    };
+    while i < a.len() {
+        match &a[i] {
+            Value::Str(s) | Value::Char(s) if !is_option_key(s) && !s.eq_ignore_ascii_case("view") => {
+                let Some(st) = parse_linespec(s) else { break };
+                let added = flush(&mut fig, &mut zs, &mut nums)?;
+                if added == 0 {
+                    return Err(Error::msg(format!("line style \"{s}\" must follow the data it styles")).hint("e.g. plot3(x, y, z, \"r--\")"));
+                }
+                let n = fig.styles.len();
+                fig.styles[n - added..].iter_mut().for_each(|s2| *s2 = st.clone());
+            }
+            Value::Str(_) | Value::Char(_) => break,
+            v => {
+                if nums.len() == 3 {
+                    flush(&mut fig, &mut zs, &mut nums)?;
+                }
+                nums.push(v.to_matrix()?);
+            }
+        }
+        i += 1;
+    }
+    flush(&mut fig, &mut zs, &mut nums)?;
+    if fig.series.is_empty() {
+        return Err(Error::msg("no data to plot").hint("e.g. t = linspace(0, 10, 200); plot3(sin(t), cos(t), t)"));
+    }
+    curves_from_series(fig, zs, &a[i..], true)
+}
+
+/// Turn the x/y series of a figure built by `plot3`/`scatter3` (styled by the usual
+/// options) into 3-D curves with heights `zs`.
+fn curves_from_series(mut fig: Figure, zs: Vec<Vec<f64>>, opts: &[Value], line: bool) -> Result<Figure> {
+    let mut sf = Surface { az: -37.5, el: 30.0, ..Default::default() };
+    apply_options(&mut fig, opts, |_, key, val| {
+        if key == "view" {
+            (sf.az, sf.el) = pair(val, "view")?;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    fig.styles.resize(fig.series.len(), Style::default());
+    for ((s, st), z) in std::mem::take(&mut fig.series).into_iter().zip(std::mem::take(&mut fig.styles)).zip(zs) {
+        sf.curves.push(Curve3 { x: s.x, y: s.y, z, style: st, line, label: s.label, ..Default::default() });
+    }
+    fig.layers.push(Layer::Surface(sf));
+    fig.layer_styles.push(Style::default());
+    Ok(fig)
+}
+
+/// `scatter3(x, y, z, s, c, marker, "filled", options)`: points in space. `s` is the marker
+/// area in points² (one or one per point), `c` one colour or one value per point (colormap).
+fn scatter3_figure(a: Vec<Value>) -> Result<Figure> {
+    let mut nums: Vec<&Value> = Vec::new();
+    let mut i = 0;
+    let mut spec = Style::default();
+    let mut filled = false;
+    let mut color: Option<String> = None;
+    while i < a.len() {
+        match &a[i] {
+            Value::Str(s) | Value::Char(s) if s.eq_ignore_ascii_case("filled") => filled = true,
+            Value::Str(s) | Value::Char(s) if !is_option_key(s) && !s.eq_ignore_ascii_case("view") => {
+                if nums.len() == 4 && color.is_none() && parse_color(s).is_some() && s.len() > 1 {
+                    color = parse_color(s);
+                } else {
+                    spec = parse_linespec(s).ok_or_else(|| Error::msg(format!("unknown marker or colour \"{s}\"")).hint("e.g. scatter3(x, y, z, 36, \"r\", \"^\", \"filled\")"))?;
+                }
+            }
+            Value::Str(_) | Value::Char(_) => break,
+            v => nums.push(v),
+        }
+        i += 1;
+    }
+    if nums.len() < 3 {
+        return Err(Error::msg("scatter3 needs x, y and z").hint("e.g. scatter3(randn(50, 1), randn(50, 1), randn(50, 1))"));
+    }
+    let (x, y, z) = (nums[0].to_matrix()?.data, nums[1].to_matrix()?.data, nums[2].to_matrix()?.data);
+    if x.len() != y.len() || x.len() != z.len() {
+        return Err(Error::msg(format!("x, y and z must have the same number of points ({}, {} and {})", x.len(), y.len(), z.len())));
+    }
+    let n = x.len();
+    let sizes = match nums.get(3) {
+        Some(v) => {
+            let m = v.to_matrix()?;
+            if !(m.numel() == 1 || m.numel() == n || m.numel() == 0) {
+                return Err(Error::msg(format!("give one marker size or one per point ({n}), got {}", m.numel())));
+            }
+            m.data
+        }
+        None => vec![],
+    };
+    let mut values = vec![];
+    if let Some(c) = nums.get(4) {
+        let m = c.to_matrix()?;
+        if m.numel() == n && !(m.rows == 1 && m.cols == 3 && n != 3) {
+            values = m.data;
+        } else {
+            color = Some(colors_of(c)?.into_iter().next().map(|c| c.0).ok_or_else(|| Error::msg("give one colour or one value per point"))?);
+        }
+    }
+    if nums.len() > 5 {
+        return Err(Error::msg("scatter3 takes x, y, z, sizes and colours, then options"));
+    }
+    if spec.color.is_none() {
+        spec.color = color;
+    }
+    spec.dash = None;
+    let mut fig = Figure { grid: true, ..Default::default() };
+    fig.series.push(Series { x, y, label: None, kind: PlotKind::Scatter });
+    fig.styles.push(spec);
+    let mut out = curves_from_series(fig, vec![z], &a[i..], false)?;
+    if let Some(Layer::Surface(sf)) = out.layers.last_mut() {
+        let c = &mut sf.curves[0];
+        (c.sizes, c.values, c.filled) = (sizes, values, filled);
+    }
+    Ok(out)
+}
+
 fn surface(a: Vec<Value>, mesh: bool) -> Result<Figure> {
     let split = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
     let data: Vec<Matrix> = a[..split].iter().map(Value::to_matrix).collect::<Result<_>>()?;
     let (x, y, z) = grid_args(&data)?;
-    let mut sf = Surface { x, y, z, mesh, az: -37.5, el: 30.0 };
+    let mut sf = Surface { x, y, z, mesh, az: -37.5, el: 30.0, curves: vec![] };
     let mut fig = Figure::default();
     apply_options(&mut fig, &a[split..], |_, key, val| {
         if key == "view" {
@@ -1528,6 +1709,14 @@ fn save_figure(it: &mut Interpreter, number: Option<usize>, path: &str, format: 
 
 /// A figure number argument (from `gcf` or `f = plot(…)`).
 fn figure_number(v: &Value) -> Result<usize> {
+    // line handles (h = plot(…)) stand for their figure
+    if let Value::Num(m) = v {
+        if let Some(n) = m.data.first().and_then(|&h| crate::plot_handles::handle_figure(h)) {
+            if m.data.iter().all(|&h| crate::plot_handles::handle_figure(h) == Some(n)) {
+                return Ok(n);
+            }
+        }
+    }
     let n = v.as_scalar().map_err(|_| Error::msg("the first argument must be a figure number, e.g. gcf"))?;
     if n < 1.0 || n.fract() != 0.0 {
         return Err(Error::msg("figure numbers are 1, 2, …").hint("use gcf for the current figure"));
@@ -1623,11 +1812,9 @@ pub fn register(it: &mut Interpreter) {
         ("area", PlotKind::Area, "area(x, y, ...) — line plot with the area down to zero filled; same options as plot"),
         ("stem", PlotKind::Stem, "stem(x, y, ...) — stems from zero with a marker at each value (discrete signals); same options as plot"),
     ] {
-        it.register(name, help, move |it, a, _| {
+        it.register(name, help, move |it, a, nargout| {
             let fig = if kind == PlotKind::Scatter && is_bubble_call(&a) { bubbles_figure(a)? } else { xy_figure(strip_filled(a, kind), kind)? };
-            it.check_hold_units(&fig)?;
-            it.push_figure(fig);
-            none()
+            push_lines(it, fig, nargout)
         });
     }
     for (name, xlog, ylog, help) in [
@@ -1635,11 +1822,9 @@ pub fn register(it: &mut Interpreter) {
         ("semilogy", false, true, "semilogy(x, y, ...) — line plot with a logarithmic y axis; same options as plot"),
         ("loglog", true, true, "loglog(x, y, ...) — line plot with logarithmic x and y axes; same options as plot"),
     ] {
-        it.register(name, help, move |it, a, _| {
+        it.register(name, help, move |it, a, nargout| {
             let fig = Figure { xlog, ylog, ..xy_figure(a, PlotKind::Line)? };
-            it.check_hold_units(&fig)?;
-            it.push_figure(fig);
-            none()
+            push_lines(it, fig, nargout)
         });
     }
     it.register(
@@ -1679,13 +1864,22 @@ pub fn register(it: &mut Interpreter) {
             none()
         },
     );
-    it.register("polarplot", "polarplot(theta, rho, ...) — line in polar axes; theta in radians. Same line specs and options as plot", |it, a, _| {
+    it.register("polarplot", "polarplot(theta, rho, ...) — line in polar axes; theta in radians. Same line specs and options as plot", |it, a, nargout| {
         let mut fig = xy_figure(a, PlotKind::Line)?;
         fig.polar = true;
         fig.grid = false;
-        it.push_figure(fig);
-        none()
+        push_lines(it, fig, nargout)
     });
+    it.register(
+        "plot3",
+        "plot3(x, y, z, ...) — lines in 3-D: plot3(x, y, z, \"r--o\"), several as plot3(x1, y1, z1, \"b\", x2, y2, z2, \"r\"), or one per column\n  of matrices. Same options as plot (\"Color\", \"LineWidth\", \"MarkerSize\", \"DisplayName\", …) and \"view\", [az el]; zlim and zlabel\n  set the z axis; hold on adds to a surf or mesh plot. Drag the plot in the app to turn it. h = plot3(...) gives one handle per line",
+        |it, a, nargout| push_lines(it, plot3_figure(a)?, nargout),
+    );
+    it.register(
+        "scatter3",
+        "scatter3(x, y, z) / scatter3(x, y, z, s, c) — points in 3-D: s is the marker area in points² (36 by default; one or one per\n  point), c one colour (\"r\", [1 0 0]) or one value per point (coloured through the colormap, with a colour scale). Then a marker\n  (\"^\", \"s\") and \"filled\" for solid markers; options as plot. \"MarkerSize\" scales the sizes (6 is 1×)",
+        |it, a, nargout| push_lines(it, scatter3_figure(a)?, nargout),
+    );
     it.register(
         "histogram",
         "histogram(x) / histogram(x, nbins) / histogram(x, edges) — histogram with automatic bins; histogram(T, \"col\").\n  Options: \"bins\", \"normalization\" (\"count\", \"probability\", \"pdf\"), and the plot options.",
@@ -1701,10 +1895,9 @@ pub fn register(it: &mut Interpreter) {
         let counts = bin_counts(&data, &edges);
         Ok(vec![Value::Num(Matrix::row_vec(counts)), Value::Num(Matrix::row_vec(edges))])
     });
-    it.register("errorbar", "errorbar(x, y, err) / errorbar(y, err) — points with symmetric error bars; same options as plot", |it, a, _| {
+    it.register("errorbar", "errorbar(x, y, err) / errorbar(y, err) — points with symmetric error bars; same options as plot", |it, a, nargout| {
         let fig = errorbar(a)?;
-        it.push_figure(fig);
-        none()
+        push_lines(it, fig, nargout)
     });
     it.register("pie", "pie(values) / pie(values, \"a, b, c\") — pie chart with percentages; pie(T, \"valuecol\", \"labelcol\")", |it, a, _| {
         let fig = pie(a)?;
@@ -1954,6 +2147,7 @@ pub fn register(it: &mut Interpreter) {
         ("title", "title(\"text\") — title of the current plot ($…$ for math)"),
         ("xlabel", "xlabel(\"text\") — x-axis label of the current plot"),
         ("ylabel", "ylabel(\"text\") — y-axis label of the current plot"),
+        ("zlabel", "zlabel(\"text\") — z-axis label of the current 3-D plot (surf, mesh, plot3, scatter3)"),
     ] {
         it.register(name, help, move |it, a, _| {
             let s = str_of(a.first().ok_or_else(|| Error::msg("missing the text"))?, "the text")?;
@@ -1961,6 +2155,7 @@ pub fn register(it: &mut Interpreter) {
             match name {
                 "title" => f.title = Some(s),
                 "xlabel" => f.xlabel = Some(s),
+                "zlabel" => f.zlabel = Some(s),
                 _ => f.ylabel = Some(s),
             }
             none()
@@ -2062,8 +2257,12 @@ pub fn register(it: &mut Interpreter) {
     }
     it.register(
         "set",
-        "set(f, \"MarkerSize\", 10, \"XLim\", [0 5], …) — change the current plot of figure f (gcf, gca, or f = plot(…)), which becomes the current\n  figure. Properties: MarkerSize, LineWidth, Color, LineStyle, Marker apply to all its lines; XLim, YLim, ZLim ([lo hi] or \"auto\"),\n  Title, XLabel, YLabel, XScale, YScale, Colormap. Lines have no handles of their own in Numera",
+        "set(h, \"Color\", \"r\", \"LineWidth\", 2, …) — change the lines h = plot(…) gave (h(2) for the second line): Color, LineWidth, LineStyle, Marker,\n  MarkerSize, DisplayName. set(gcf, \"MarkerSize\", 10, \"XLim\", [0 5], …) or set(gca, …) — change the current plot of a figure,\n  which becomes the current figure: the line properties then apply to all its lines; XLim, YLim, ZLim ([lo hi] or \"auto\"),\n  Title, XLabel, YLabel, ZLabel, XScale, YScale, Colormap",
         |it, a, _| {
+            if let Some(hs) = a.first().and_then(|h| it.handles_in(h)) {
+                crate::plot_handles::set(it, hs, &a[1..])?;
+                return none();
+            }
             let n = figure_number(a.first().ok_or_else(|| Error::msg("give set(gcf, \"MarkerSize\", 10)"))?)?;
             if a.len() < 3 || a.len() % 2 == 0 {
                 return Err(Error::msg("set takes a figure, then property/value pairs").hint("e.g. set(gcf, \"MarkerSize\", 10, \"YLim\", [0 1])"));
@@ -2080,6 +2279,16 @@ pub fn register(it: &mut Interpreter) {
                 }
             }
             none()
+        },
+    );
+    it.register(
+        "get",
+        "get(h, \"Color\") — a property of the line h = plot(…) gave: Color ([r g b]), LineWidth, LineStyle, Marker, MarkerSize,\n  DisplayName, XData, YData, ZData (plot3, scatter3), Type; get(h) gives them all as a struct. Several handles give a cell, one per line",
+        |it, a, _| {
+            let Some(h) = a.first() else { return Err(Error::msg("give get(h) or get(h, \"Color\")")) };
+            let hs = it.handles_in(h).ok_or_else(|| Error::msg("get works on line handles").hint("h = plot(x, y); get(h, \"Color\"); for the plot itself use xlim, ylim, …"))?;
+            let prop = a.get(1).map(|p| str_of(p, "the property name")).transpose()?;
+            Ok(vec![crate::plot_handles::get(it, &hs, prop.as_deref())?])
         },
     );
     it.register("axis", "axis equal / axis normal / axis tight / axis ij / axis([x0 x1 y0 y1]) — scaling and limits of the current plot", |it, a, _| {

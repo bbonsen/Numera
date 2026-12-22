@@ -2,7 +2,7 @@
 //! box plots and quiver arrows.
 
 use super::layer::{BubbleColors, Bubbles, Boxes, Layer, Polygons, Quiver};
-use super::style::{marker_svg, Marker};
+use super::style::{marker_svg, Marker, MARKER_SIZE};
 use super::Axes;
 use std::fmt::Write;
 
@@ -57,7 +57,7 @@ pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super
         }
         Layer::Boxes(b) => draw_boxes(b, ax, s),
         Layer::Quiver(q) => draw_quiver(q, ax, s, col),
-        Layer::Bubbles(b) => draw_bubbles(b, ax, s, col, cmap),
+        Layer::Bubbles(b) => draw_bubbles(b, ax, s, col, cmap, msize),
         Layer::Polygons(p) => draw_polygons(p, ax, s, col, cmap),
         Layer::Field(_) | Layer::Raster(_) | Layer::Surface(_) | Layer::Pie(_) => {}
     }
@@ -105,7 +105,9 @@ fn draw_polygons(p: &Polygons, ax: &Axes, s: &mut String, col: &str, cmap: &supe
 }
 
 /// Markers sized by area (points², as MATLAB's `S`) and coloured per point.
-fn draw_bubbles(b: &Bubbles, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap) {
+/// `"MarkerSize"` scales the sizes (6, the default, leaves them as given).
+fn draw_bubbles(b: &Bubbles, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap, msize: Option<f64>) {
+    let scale = msize.map_or(1.0, |m| m / MARKER_SIZE);
     let (lo, hi) = b.crange();
     for (k, (&x, &y)) in b.x.iter().zip(&b.y).enumerate() {
         let (px, py) = (ax.sx(x), ax.sy(y));
@@ -125,7 +127,7 @@ fn draw_bubbles(b: &Bubbles, ax: &Axes, s: &mut String, col: &str, cmap: &super:
             }
             BubbleColors::Rgb(v) => v.get(k).or(if v.len() == 1 { v.first() } else { None }).cloned().unwrap_or_else(|| col.to_string()),
         };
-        let r = area.sqrt() / 2.0;
+        let r = area.sqrt() / 2.0 * scale;
         match (b.marker, b.filled) {
             (Marker::Circle, true) => {
                 let _ = write!(s, r#"<circle cx="{px:.2}" cy="{py:.2}" r="{r:.2}" fill="{c}" fill-opacity="0.75"/>"#);
