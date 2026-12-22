@@ -403,6 +403,10 @@ fn run_codegen(path: &str, dir: String) -> Result<(), String> {
         println!("\nBuild and run on the Raspberry Pi (see {dir}/README.md):\n  cmake -S {dir} -B {dir}/build && cmake --build {dir}/build\n  sudo {dir}/build/{}", numera_sim::codegen::c_name(&model));
         return Ok(());
     }
+    if code.files.iter().any(|(n, _)| n == "sdkconfig.defaults") {
+        println!("\nBuild and flash the board with ESP-IDF 5.2 or later (see {dir}/README.md):\n  idf.py -C {dir} build && idf.py -C {dir} -p PORT flash");
+        return Ok(());
+    }
     if model.target.is_some() {
         println!("\nBuild and flash the board (see {dir}/README.md):\n  cmake -S {dir} -B {dir}/build && cmake --build {dir}/build --target flash");
         return Ok(());

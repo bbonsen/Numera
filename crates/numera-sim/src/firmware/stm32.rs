@@ -1297,7 +1297,7 @@ void board_start(void)
 }
 "#;
 
-const CAN_H: &str = r#"#ifndef CAN_H
+pub(super) const CAN_H: &str = r#"#ifndef CAN_H
 #define CAN_H
 
 #include <stdint.h>

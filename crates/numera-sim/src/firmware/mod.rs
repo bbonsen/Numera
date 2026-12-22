@@ -7,6 +7,7 @@
 //! the ports to the pins.
 
 pub mod desktop;
+mod esp32;
 mod rp2040;
 mod rpi;
 mod stm32;
@@ -61,13 +62,14 @@ pub fn boards() -> Vec<BoardInfo> {
         spi_pins: b.spi_pins,
         single: true,
     });
-    stm.chain([rp2040::info(), rpi::info(), desktop::info()]).collect()
+    stm.chain([rp2040::info(), esp32::info(), rpi::info(), desktop::info()]).collect()
 }
 
 /// The checked settings of a project, by kind of board.
 enum Plan<'a> {
     Stm32(stm32::Plan<'a>),
     Rp2040(rp2040::Plan<'a>),
+    Esp32(esp32::Plan<'a>),
     Rpi(rpi::Plan<'a>),
     Desktop(desktop::Plan<'a>),
 }
@@ -78,6 +80,8 @@ fn plan<'a>(model: &'a Model, ios: &'a [Io]) -> Result<Plan<'a>, String> {
         Ok(Plan::Stm32(stm32::Plan::new(model, b, ios)?))
     } else if id == rp2040::ID {
         Ok(Plan::Rp2040(rp2040::Plan::new(model, ios)?))
+    } else if id == esp32::ID {
+        Ok(Plan::Esp32(esp32::Plan::new(model, ios)?))
     } else if id == rpi::ID {
         Ok(Plan::Rpi(rpi::Plan::new(model, ios)?))
     } else if id == desktop::ID {
@@ -105,6 +109,9 @@ const SERIAL_BAUDS: [u32; 8] = [9600, 19200, 38400, 57600, 115_200, 230_400, 460
 
 /// The voltage at which a board's converter reads its largest number.
 fn analog_full_scale(board: &str) -> f64 {
+    if board == esp32::ID {
+        return esp32::FULL_SCALE;
+    }
     stm32::board(board).map_or(rp2040::VREF, |b| b.vdda)
 }
 
@@ -567,10 +574,13 @@ pub fn generate_project(model: &Model) -> Result<GeneratedCode, String> {
     match &plan {
         Plan::Stm32(p) => stm32::project(&m, &name, p, &mut files),
         Plan::Rp2040(p) => rp2040::project(&m, &name, p, &mut files),
+        Plan::Esp32(p) => esp32::project(&m, &name, p, &mut files),
         Plan::Rpi(p) => rpi::project(&m, &name, p, &mut files),
         Plan::Desktop(p) => desktop::project(&m, &name, p, &mut files)?,
     }
-    Ok(GeneratedCode { files, keep: vec!["src/user.c".into()] })
+    // an ESP-IDF project keeps its program in the `main` component
+    let own = if matches!(plan, Plan::Esp32(_)) { "main/user.c" } else { "src/user.c" };
+    Ok(GeneratedCode { files, keep: vec![own.into()] })
 }
 
 /// Portable C that packs and unpacks CAN signals.

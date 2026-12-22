@@ -1,0 +1,22 @@
+{
+  "name": "esp32_fan",
+  "dt": 0.01,
+  "t_end": 5,
+  "target": { "board": "esp32_devkitc", "can_bitrate": 500000 },
+  "blocks": [
+    { "id": "room", "pos": [40, 40], "type": "sine", "amplitude": 0.05, "frequency": 0.2, "bias": 0.36 },
+    { "id": "sensor", "pos": [200, 40], "type": "analog_in", "pin": "GPIO34", "scale": 100, "sim_input": true, "adc": true },
+    { "id": "setpoint", "pos": [200, 160], "type": "can_receive", "message": 512, "status": true, "timeout": 1,
+      "signals": [ { "name": "temp", "start": 0, "length": 8, "value": 35 } ] },
+    { "id": "error", "pos": [360, 40], "type": "sum", "signs": "+-" },
+    { "id": "gain", "pos": [480, 40], "type": "gain", "k": 0.1 },
+    { "id": "limit", "pos": [600, 40], "type": "saturation", "lower": 0, "upper": 1 },
+    { "id": "fan", "pos": [740, 40], "type": "pwm_out", "pin": "GPIO25", "frequency": 25000 },
+    { "id": "report", "pos": [360, 280], "type": "can_transmit", "message": 513, "period": 0.1,
+      "signals": [ { "name": "temp", "start": 0, "length": 16, "scale": 0.1 } ] },
+    { "id": "alarm", "pos": [480, 160], "type": "digital_out", "pin": "GPIO2" },
+    { "id": "view", "pos": [600, 280], "type": "scope" }
+  ],
+  "connections": [ ["room", "sensor"], ["sensor", "error:1"], ["setpoint:1", "error:2"], ["error", "gain"], ["gain", "limit"],
+    ["limit", "fan"], ["sensor", "report"], ["setpoint:3", "alarm"], ["sensor", "view"] ]
+}
