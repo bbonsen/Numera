@@ -245,7 +245,7 @@ fn norm1(s: &SparseMatrix) -> f64 {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "eigs",
-        "d = eigs(A) — the 6 eigenvalues of largest magnitude of a (sparse) square matrix; eigs(A, k) — k of them.\n  eigs(A, k, sigma): sigma \"largestabs\" (default), \"smallestabs\", \"largestreal\", \"smallestreal\", or a number (eigenvalues nearest it, by shift-invert).\n  [V, D] = eigs(…) gives eigenvectors, A*V = V*D; [V, D, flag] with flag 0 when all k converged. Options: eigs(…, \"Tolerance\", 1e-10, \"MaxIterations\", 300, \"SubspaceDimension\", p) or an opts struct.\n  Krylov–Schur (faer); matrices up to 64×64 use the full eig.",
+        "d = eigs(A) — the 6 eigenvalues of largest magnitude of a (sparse) square matrix; eigs(A, k) — k of them.\n  eigs(A, k, sigma): sigma \"largestabs\" (default), \"smallestabs\", \"largestreal\", \"smallestreal\", or a number (eigenvalues nearest it, by shift-invert).\n  [V, D] = eigs(…) gives eigenvectors, A*V = V*D; [V, D, flag] with flag 0 when all k converged. Options: eigs(…, \"Tolerance\", 1e-10, \"MaxIterations\", 300, \"SubspaceDimension\", p) or an opts struct.\n  Krylov–Schur (faer); matrices up to 64×64 use the full eig.\n  Complex A (sparse or full, a complex sigma too) works through its real form [Re −Im; Im Re].",
         eigs,
     );
     it.register(

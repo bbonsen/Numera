@@ -81,3 +81,31 @@ fn eigenvalues_with_the_m_term() {
     }
     assert_eq!(scalar(&it, "both"), 1.0);
 }
+
+/// A nonlinear problem with the corner singularity: −∇·((1 + u²)∇u) = f on the L-shape with
+/// u = r^(2/3) sin(2θ/3), so f = −2u|∇u|² = −(8/9)·sin(2θ/3) (bounded). adaptmesh carries
+/// each solution to the refined mesh as the next initial guess.
+#[test]
+fn adaptmesh_on_a_nonlinear_problem() {
+    let it = run(r#"
+        gd = [2; 6; -1; 0; 0; 1; 1; -1; -1; -1; 0; 0; 1; 1];
+        dl = decsg(gd, "L", 'L');
+        th = @(x, y) mod(atan2(y, x), 2*pi);
+        ex = @(x, y) hypot(x, y).^(2/3) .* sin(2/3*th(x, y));
+        model = createpde(); geometryFromEdges(model, dl);
+        applyBoundaryCondition(model, "dirichlet", "Edge", 1:model.Geometry.NumEdges, "u", @(loc, st) ex(loc.x, loc.y));
+        specifyCoefficients(model, "m", 0, "d", 0, "c", @(loc, st) 1 + st.u.^2, "a", 0, "f", @(loc, st) -8/9*sin(2/3*th(loc.x, loc.y)));
+        generateMesh(model, "Hmax", 0.5, "GeometricOrder", "linear", "Refine", 3);
+        ru = solvepde(model); pu = ru.Mesh.Nodes;
+        eu = max(abs(ru.NodalSolution - ex(pu(1,:), pu(2,:))')); nu = size(pu, 2);
+        generateMesh(model, "Hmax", 0.5, "GeometricOrder", "linear");
+        r = adaptmesh(model, "Ngen", 15, "Nonlin", "on", "Toln", 1e-9, "Init", 0.5);
+        p = r.Mesh.Nodes; ea = max(abs(r.NodalSolution - ex(p(1,:), p(2,:))')); na = size(p, 2);
+        generateMesh(model, "Hmax", 0.5);
+        r2 = adaptmesh(model, "Ngen", 6);
+        p2 = r2.Mesh.Nodes; e2 = max(abs(r2.NodalSolution - ex(p2(1,:), p2(2,:))'));
+    "#);
+    let (ea, eu) = (scalar(&it, "ea"), scalar(&it, "eu"));
+    assert!(ea * 4.0 < eu && scalar(&it, "na") < scalar(&it, "nu"), "adaptive {ea} ({} nodes), uniform {eu} ({})", scalar(&it, "na"), scalar(&it, "nu"));
+    assert!(scalar(&it, "e2") < 0.01, "{}", scalar(&it, "e2"));
+}

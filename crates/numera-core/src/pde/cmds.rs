@@ -507,10 +507,14 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "adaptmesh",
-        "results = adaptmesh(model) — solve a static problem while refining the mesh where a residual error indicator is large\n  (interior residual h·‖f − a·u‖ plus jumps of the normal flux n·c∇u across edges, on linear elements; marked triangles\n  are split by longest-edge bisection, which keeps the mesh conforming and its angles). model.Mesh becomes the final mesh\n  (made quadratic again if it was) and results are those of solvepde on it, with results.ErrorIndicator per triangle.\n  Options: \"Ngen\", k (most refinement rounds, 10), \"Maxt\", n (stop beyond n triangles, 50000), \"Tripick\" \"pdeadworst\"\n  (refine η ≥ Par·max η, the default) or \"pdeadgsc\" (η ≥ Par·rms η), \"Par\", p (0.5), \"Toler\", t (stop once\n  √Σηₖ² ≤ t·max|u|; 0 by default).",
+        "results = adaptmesh(model) — solve a static problem while refining the mesh where a residual error indicator is large\n  (interior residual h·‖f − a·u‖ plus jumps of the normal flux n·c∇u across edges, on linear elements; marked triangles\n  are split by longest-edge bisection, which keeps the mesh conforming and its angles). model.Mesh becomes the final mesh\n  (made quadratic again if it was) and results are those of solvepde on it, with results.ErrorIndicator per triangle.\n  Options: \"Ngen\", k (most refinement rounds, 10), \"Maxt\", n (stop beyond n triangles, 50000), \"Tripick\" \"pdeadworst\"\n  (refine η ≥ Par·max η, the default) or \"pdeadgsc\" (η ≥ Par·rms η), \"Par\", p (0.5), \"Toler\", t (stop once\n  √Σηₖ² ≤ t·max|u|; 0 by default).\n  Nonlinear problems (coefficients that depend on u) are found by themselves; each solution starts the next round on the refined\n  mesh. \"Toln\" (1e-10) and \"MaxIter\" (50) control that fixed-point iteration, \"Init\" its first guess (a value or one per node).",
         |it, a, _| {
             let m = model_of(a.first(), "adaptmesh")?;
-            let o = name_values(&a[1..], &["Ngen", "Maxt", "Tripick", "Par", "Toler", "Nonlin"])?;
+            let o = name_values(&a[1..], &["Ngen", "Maxt", "Tripick", "Par", "Toler", "Nonlin", "Toln", "MaxIter", "Init"])?;
+            // nonlinear problems (coefficients depending on u) are found by themselves; "Nonlin" is accepted
+            let toln = o.get("Toln").map(|v| v.as_scalar()).transpose()?.unwrap_or(1e-10);
+            let maxiter = o.get("MaxIter").map(|v| v.as_scalar()).transpose()?.unwrap_or(50.0).clamp(1.0, 10_000.0) as usize;
+            let init_v = o.get("Init").map(|v| v.to_matrix()).transpose()?;
             let ngen = o.get("Ngen").map(|v| v.as_scalar()).transpose()?.unwrap_or(10.0).clamp(0.0, 1000.0) as usize;
             let maxt = o.get("Maxt").map(|v| v.as_scalar()).transpose()?.unwrap_or(50_000.0).max(1.0);
             let par = o.get("Par").map(|v| v.as_scalar()).transpose()?.unwrap_or(0.5);
@@ -536,11 +540,22 @@ pub fn register(it: &mut Interpreter) {
             let quadratic = mesh0.order == 2;
             let mut mesh = mesh::linear(&mesh0);
             let mut eta;
+            let mut u_last: Vec<f64>;
             let mut gen = 0;
+            // the initial guess: "Init" (a constant per equation or one value per node), then each
+            // solution carried to the refined mesh (new vertices are edge midpoints: their mean)
+            let np0 = mesh.p.len();
+            let mut guess: Option<Vec<f64>> = match &init_v {
+                None => None,
+                Some(m) if m.numel() == 1 || m.numel() == neq => Some((0..neq).flat_map(|k| std::iter::repeat_n(m.data[k.min(m.numel() - 1)], np0)).collect()),
+                Some(m) if m.numel() == np0 * neq => Some(m.data.clone()),
+                Some(m) => return Err(Error::msg(format!("adaptmesh: Init has {} values; give 1, {neq} or one per node ({})", m.numel(), np0 * neq))),
+            };
             loop {
                 let pb = Problem { mesh: &mesh, n: neq, coefs: &coefs, bcs: &bcs, edge_faces: &ef };
-                let u = fem::solve_static(it, &pb)?;
+                let u = fem::solve_static_from(it, &pb, guess.take(), toln, maxiter)?;
                 eta = fem::indicators(it, &pb, &u)?;
+                u_last = u.clone();
                 if gen >= ngen || mesh.t.len() as f64 >= maxt {
                     break;
                 }
@@ -558,7 +573,9 @@ pub fn register(it: &mut Interpreter) {
                 if !marked.iter().any(|&b| b) {
                     break;
                 }
-                mesh = mesh::refine_marked(&mesh, &g, &marked);
+                let finer = mesh::refine_marked(&mesh, &g, &marked);
+                guess = Some(carry(&mesh, &finer, &u, neq));
+                mesh = finer;
                 gen += 1;
                 crate::interrupt::check()?;
             }
@@ -566,7 +583,13 @@ pub fn register(it: &mut Interpreter) {
                 mesh::make_quadratic(&mut mesh, &g);
             }
             let pb = Problem { mesh: &mesh, n: neq, coefs: &coefs, bcs: &bcs, edge_faces: &ef };
-            let u = fem::solve_static(it, &pb)?;
+            let u = if quadratic {
+                // start from the linear solution, with midside values the means of their corners
+                let lin = mesh::linear(&mesh);
+                fem::solve_static_from(it, &pb, Some(carry(&lin, &mesh, &u_last, neq)), toln, maxiter)?
+            } else {
+                u_last.clone()
+            };
             let (gx, gy) = gradients(&mesh, &u, neq);
             let np = mesh.p.len();
             let mv = mesh_value(&mesh);
@@ -890,6 +913,38 @@ fn eig_range(k: &crate::sparse::SparseMatrix, m: &crate::sparse::SparseMatrix, l
         }
         want = (want * 2).min(n);
     }
+}
+
+/// Nodal values on `fine` from those on `coarse` (by position): a node of both keeps its
+/// value, an edge midpoint gets the mean of the edge's ends (exact for linear elements),
+/// and anything else (a boundary midpoint moved onto a curve) its nearest coarse node.
+fn carry(coarse: &Mesh, fine: &Mesh, u: &[f64], neq: usize) -> Vec<f64> {
+    use std::collections::HashMap;
+    let (nc, nf) = (coarse.p.len(), fine.p.len());
+    let key = |p: (f64, f64)| (p.0.to_bits(), p.1.to_bits());
+    let mut at: HashMap<(u64, u64), (usize, usize)> = HashMap::new();
+    for t in &coarse.t {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            at.insert(key(((coarse.p[a].0 + coarse.p[b].0) / 2.0, (coarse.p[a].1 + coarse.p[b].1) / 2.0)), (a, b));
+        }
+    }
+    for (i, &p) in coarse.p.iter().enumerate() {
+        at.insert(key(p), (i, i));
+    }
+    let nearest = |p: (f64, f64)| -> usize {
+        (0..nc)
+            .min_by(|&a, &b| (coarse.p[a].0 - p.0).hypot(coarse.p[a].1 - p.1).total_cmp(&(coarse.p[b].0 - p.0).hypot(coarse.p[b].1 - p.1)))
+            .unwrap_or(0)
+    };
+    let from: Vec<(usize, usize)> = fine.p.iter().map(|&p| at.get(&key(p)).copied().unwrap_or_else(|| (nearest(p), nearest(p)))).collect();
+    let mut out = vec![0.0; nf * neq];
+    for k in 0..neq {
+        for (i, &(a, b)) in from.iter().enumerate() {
+            out[k * nf + i] = (u[k * nc + a] + u[k * nc + b]) / 2.0;
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- legacy [p, e, t]

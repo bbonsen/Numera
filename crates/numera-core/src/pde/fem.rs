@@ -767,20 +767,28 @@ pub struct Problem<'a> {
 
 /// Static solution; coefficients that depend on u are handled by fixed-point iteration.
 pub fn solve_static(it: &mut Interpreter, pb: &Problem) -> Result<Vec<f64>> {
+    solve_static_from(it, pb, None, 1e-10, 50)
+}
+
+/// Static solution; coefficients that depend on u are handled by fixed-point (Picard)
+/// iteration from `init` (zero when None) until the largest change is under
+/// tol·max|u|, in at most maxit steps.
+pub fn solve_static_from(it: &mut Interpreter, pb: &Problem, init: Option<Vec<f64>>, tol: f64, maxit: usize) -> Result<Vec<f64>> {
     let np = pb.mesh.p.len() * pb.n;
     let nonlinear = has_func(pb.coefs, pb.bcs);
-    let mut u: Option<Vec<f64>> = None;
-    for iter in 0..if nonlinear { 50 } else { 1 } {
+    let maxit = maxit.max(2);
+    let mut u: Option<Vec<f64>> = init.filter(|v| v.len() == np);
+    for iter in 0..if nonlinear { maxit } else { 1 } {
         let sys = assemble(it, pb.mesh, pb.coefs, pb.bcs, pb.edge_faces, u.as_deref(), f64::NAN, pb.n)?;
         let dir = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, u.as_deref(), f64::NAN, pb.n)?;
         let new = solve_reduced(&sys, &dir)?;
         if let Some(old) = &u {
             let diff = old.iter().zip(&new).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
             let size = new.iter().map(|x| x.abs()).fold(0.0, f64::max);
-            if diff <= 1e-10 * size.max(1e-300) || diff == 0.0 {
+            if diff <= tol * size.max(1e-300) || diff == 0.0 {
                 return Ok(new);
             }
-            if iter == 49 {
+            if iter + 1 == maxit {
                 return Err(Error::msg(format!("solvepde: the nonlinear iteration did not converge (change {diff:.3e})")));
             }
         }

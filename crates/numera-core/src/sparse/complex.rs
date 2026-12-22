@@ -330,8 +330,28 @@ pub fn solve(r: &SparseMatrix, i: &SparseMatrix, br: &Matrix, bi: &Matrix) -> Re
 /// arguments made full for builtins that do not know them.
 pub fn overload(it: &mut Interpreter, name: &str, args: Vec<Value>, nargout: usize) -> std::result::Result<Result<Vec<Value>>, Vec<Value>> {
     let any_cs = args.iter().any(|v| matches!(v, Value::SparseComplex(_)));
-    if name == "sparse" && args.iter().any(|v| matches!(v, Value::Complex(_) | Value::SparseComplex(_))) {
+    let cx = |v: &Value| matches!(v, Value::Complex(_) | Value::SparseComplex(_));
+    if name == "sparse" && args.iter().any(cx) {
         return Ok(sparse_complex(it, &args, nargout));
+    }
+    if matches!(name, "pcg" | "bicgstab" | "gmres" | "minres" | "lsqr") && args.iter().any(cx) {
+        return Ok(iterative(it, name, &args, nargout));
+    }
+    if name == "eigs" && (args.first().is_some_and(cx) || args.get(2).is_some_and(|v| matches!(v, Value::Complex(_)))) {
+        return Ok(eigs(it, &args, nargout));
+    }
+    if name == "spdiags" && args.len() >= 3 && matches!(args[0], Value::Complex(_) | Value::SparseComplex(_)) {
+        // spdiags(B, d, m, n) is linear in B
+        return Ok((|| {
+            let f = it.builtin_fn(name).ok_or_else(|| Error::msg("`spdiags` is not defined"))?;
+            let (re, im) = crate::complex::parts(&args[0])?;
+            let mut a = args.clone();
+            a[0] = Value::Num(re);
+            let r = f(it, a.clone(), 1)?.into_iter().next().ok_or_else(|| Error::msg("spdiags returned nothing"))?;
+            a[0] = Value::Num(im);
+            let i = f(it, a, 1)?.into_iter().next().ok_or_else(|| Error::msg("spdiags returned nothing"))?;
+            Ok(vec![combine(r, i)?])
+        })());
     }
     if !any_cs {
         return Err(args);
@@ -403,6 +423,236 @@ pub(crate) fn find(z: &ComplexSparse, nargout: usize) -> Result<Vec<Value>> {
         out.push(if z.rows() == 1 { complex_val(re.transpose(), im.transpose()) } else { complex_val(re, im) });
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------- solvers on the real form
+
+/// The real form [R −I; I R] of a complex matrix (sparse).
+pub fn real_form(v: &Value) -> Result<SparseMatrix> {
+    let (r, i) = sparse_parts(v)?;
+    let (m, n) = (r.rows, r.cols);
+    let mut trip = Vec::with_capacity(2 * (r.nnz() + i.nnz()));
+    for (p, q, x) in r.triplets() {
+        trip.push((p, q, x));
+        trip.push((p + m, q + n, x));
+    }
+    for (p, q, x) in i.triplets() {
+        trip.push((p, q + n, -x));
+        trip.push((p + m, q, x));
+    }
+    Ok(SparseMatrix::from_triplets(2 * m, 2 * n, &trip))
+}
+
+/// [Re b; Im b] for each column of b.
+fn stack(v: &Value) -> Result<Matrix> {
+    let (re, im) = match v {
+        Value::SparseComplex(z) => (z.re.dense().clone(), z.im.dense().clone()),
+        v => crate::complex::parts(v)?,
+    };
+    let (m, k) = (re.rows, re.cols);
+    let mut out = Matrix::zeros(2 * m, k);
+    for c in 0..k {
+        for p in 0..m {
+            out.data[c * 2 * m + p] = re.get(p, c);
+            out.data[c * 2 * m + m + p] = im.get(p, c);
+        }
+    }
+    Ok(out)
+}
+
+/// The complex matrix whose real form is stacked as [Re; Im] (rows halved).
+fn unstack(v: &Value) -> Result<Value> {
+    let (re, im) = crate::complex::parts(v)?;
+    let n = re.rows / 2;
+    let k = re.cols;
+    let (mut xr, mut xi) = (Matrix::zeros(n, k), Matrix::zeros(n, k));
+    for c in 0..k {
+        for p in 0..n {
+            // a complex stacked vector [p; q] stands for p + i·q
+            let (pr, pi) = (re.get(p, c), im.get(p, c));
+            let (qr, qi) = (re.get(p + n, c), im.get(p + n, c));
+            xr.data[c * n + p] = pr - qi;
+            xi.data[c * n + p] = pi + qr;
+        }
+    }
+    Ok(complex_val(xr, xi))
+}
+
+/// pcg, bicgstab, gmres, minres and lsqr with complex A, b, preconditioners or x0: the
+/// same method on the real form (Hermitian A gives a symmetric real form, positive
+/// definite when A is, so pcg and minres apply; norms and residuals are the same).
+fn iterative(it: &mut Interpreter, name: &str, args: &[Value], nargout: usize) -> Result<Vec<Value>> {
+    let f = it.builtin_fn(name).ok_or_else(|| Error::msg(format!("`{name}` is not defined")))?;
+    let pre_at = if name == "gmres" { 5 } else { 4 };
+    let mut a = args.to_vec();
+    for (k, v) in args.iter().enumerate() {
+        let empty = v.size() == (0, 0) || v.text().is_some();
+        if matches!(v, Value::Func(_)) {
+            if k == 0 || k == pre_at || k == pre_at + 1 {
+                return Err(Error::msg(format!("{name}: complex systems with function handles are not supported")).hint("give A (and M) as matrices"));
+            }
+            continue;
+        }
+        if empty {
+            continue;
+        }
+        if k == 0 || k == pre_at || k == pre_at + 1 {
+            a[k] = value(real_form(v)?);
+        } else if k == 1 || k == pre_at + 2 {
+            a[k] = Value::Num(stack(v)?);
+        }
+    }
+    if matches!(args.first(), Some(v) if !matches!(v, Value::Complex(_) | Value::SparseComplex(_) | Value::Func(_))) {
+        a[0] = value(real_form(&args[0])?);
+    }
+    let mut out = f(it, a, nargout)?;
+    if let Some(x) = out.first_mut() {
+        *x = unstack(x)?;
+    }
+    Ok(out)
+}
+
+/// eigs of a complex matrix (or with a complex sigma): eigs of the real form, whose
+/// eigenvalues are those of A and their conjugates. An eigenvector [p; q] of the real
+/// form gives p + i·q, an eigenvector of A for the same value or zero (then the value
+/// belongs to conj(A) only); repeated vectors of one eigenvalue are reduced by
+/// Gram–Schmidt.
+fn eigs(it: &mut Interpreter, args: &[Value], nargout: usize) -> Result<Vec<Value>> {
+    let f = it.builtin_fn("eigs").ok_or_else(|| Error::msg("`eigs` is not defined"))?;
+    let av = &args[0];
+    if matches!(av, Value::Func(_)) {
+        return Err(Error::msg("eigs: complex function handles are not supported"));
+    }
+    if args.get(1).is_some_and(|v| v.text().is_none() && !matches!(v, Value::Struct(_)) && matches!(v.size(), (r, c) if r * c > 1)) {
+        return Err(Error::msg("eigs(A, B) with complex matrices is not supported yet"));
+    }
+    let (n, nc) = av.size();
+    if n != nc {
+        return Err(Error::msg(format!("eigs needs a square matrix, got {n}×{nc}")));
+    }
+    let k = match args.get(1) {
+        Some(v) if v.text().is_none() && v.size() != (0, 0) => v.as_scalar()? as usize,
+        _ => 6,
+    }
+    .min(n);
+    // the selection: text, or a (complex) shift σ
+    enum Sel {
+        Abs(bool),
+        Real(bool),
+        Near(f64, f64),
+    }
+    let sel = match args.get(2) {
+        Some(v) if v.text().is_some() => match v.text().unwrap_or_default().to_ascii_lowercase().as_str() {
+            "largestabs" | "lm" => Sel::Abs(true),
+            "smallestabs" | "sm" => Sel::Abs(false),
+            "largestreal" | "lr" | "la" | "largestalgebraic" => Sel::Real(true),
+            "smallestreal" | "sr" | "sa" | "smallestalgebraic" => Sel::Real(false),
+            other => return Err(Error::msg(format!("eigs: sigma \"{other}\" is not supported for complex matrices")).hint("use \"largestabs\", \"smallestabs\", \"largestreal\", \"smallestreal\" or a number")),
+        },
+        Some(v) if v.size() != (0, 0) => {
+            let p = crate::complex::to_pairs(v)?;
+            if p.len() != 1 {
+                return Err(Error::msg("eigs: sigma must be a scalar"));
+            }
+            Sel::Near(p[0].0, p[0].1)
+        }
+        _ => Sel::Abs(true),
+    };
+    let (sr, si) = if let Sel::Near(a, b) = sel { (a, b) } else { (0.0, 0.0) };
+    // the shifted matrix A − σI, so that "smallestabs" finds the values nearest σ
+    let shifted = if sr != 0.0 || si != 0.0 {
+        let (r, i) = sparse_parts(av)?;
+        let e = SparseMatrix::eye(n, n);
+        value_of_parts(r.add(&e, 1.0, -sr), i.add(&e, 1.0, -si))
+    } else {
+        av.clone()
+    };
+    let big = value(real_form(&shifted)?);
+    let how = match sel {
+        Sel::Abs(true) => "largestabs",
+        Sel::Abs(false) | Sel::Near(..) => "smallestabs",
+        Sel::Real(true) => "largestreal",
+        Sel::Real(false) => "smallestreal",
+    };
+    let mut a = vec![big, Value::scalar((2 * k).min(2 * n) as f64), Value::Str(how.into())];
+    a.extend(args.iter().skip(3).cloned());
+    let out = f(it, a, 2)?;
+    let (vr, vi) = crate::complex::parts(&out[0])?;
+    let (dr, di) = crate::complex::parts(&out[1])?;
+    let m = vr.cols;
+    // candidates: (λ, x)
+    // (λ, x) with x an n-vector of (re, im)
+    type Pair = ((f64, f64), Vec<(f64, f64)>);
+    let mut found: Vec<Pair> = Vec::new();
+    for c in 0..m {
+        let lam = (dr.get(c, c) + sr, di.get(c, c) + si);
+        let mut x: Vec<(f64, f64)> = (0..n)
+            .map(|p| {
+                let (pr, pi) = (vr.get(p, c), vi.get(p, c));
+                let (qr, qi) = (vr.get(p + n, c), vi.get(p + n, c));
+                (pr - qi, pi + qr)
+            })
+            .collect();
+        let scale = (0..2 * n).map(|p| vr.get(p, c).powi(2) + vi.get(p, c).powi(2)).sum::<f64>().sqrt().max(f64::MIN_POSITIVE);
+        // remove the parts along vectors already found for the same eigenvalue
+        for (l, y) in &found {
+            if (l.0 - lam.0).hypot(l.1 - lam.1) <= 1e-6 * lam.0.hypot(lam.1).max(1.0) {
+                // ⟨y, x⟩ = Σ conj(y)·x
+                let (mut cr, mut ci) = (0.0, 0.0);
+                for (a, b) in y.iter().zip(&x) {
+                    cr += a.0 * b.0 + a.1 * b.1;
+                    ci += a.0 * b.1 - a.1 * b.0;
+                }
+                for (a, b) in y.iter().zip(x.iter_mut()) {
+                    b.0 -= cr * a.0 - ci * a.1;
+                    b.1 -= cr * a.1 + ci * a.0;
+                }
+            }
+        }
+        let nx = x.iter().map(|z| z.0 * z.0 + z.1 * z.1).sum::<f64>().sqrt();
+        if nx <= 1e-6 * scale {
+            continue;
+        }
+        for z in x.iter_mut() {
+            z.0 /= nx;
+            z.1 /= nx;
+        }
+        found.push((lam, x));
+    }
+    let key = |l: &(f64, f64)| match sel {
+        Sel::Abs(true) => -l.0.hypot(l.1),
+        Sel::Abs(false) => l.0.hypot(l.1),
+        Sel::Real(true) => -l.0,
+        Sel::Real(false) => l.0,
+        Sel::Near(a, b) => (l.0 - a).hypot(l.1 - b),
+    };
+    found.sort_by(|a, b| key(&a.0).total_cmp(&key(&b.0)));
+    found.truncate(k);
+    let got = found.len();
+    let d = complex_val(Matrix::col_vec(found.iter().map(|f| f.0 .0).collect()), Matrix::col_vec(found.iter().map(|f| f.0 .1).collect()));
+    if nargout <= 1 {
+        if got < k {
+            return Err(Error::msg(format!("eigs: only {got} of the {k} requested eigenvalues converged")));
+        }
+        return Ok(vec![d]);
+    }
+    let mut v_re = Matrix::zeros(n, got);
+    let mut v_im = Matrix::zeros(n, got);
+    let mut d_re = Matrix::zeros(got, got);
+    let mut d_im = Matrix::zeros(got, got);
+    for (c, (l, x)) in found.iter().enumerate() {
+        for (p, z) in x.iter().enumerate() {
+            v_re.data[c * n + p] = z.0;
+            v_im.data[c * n + p] = z.1;
+        }
+        d_re.set(c, c, l.0);
+        d_im.set(c, c, l.1);
+    }
+    Ok(vec![complex_val(v_re, v_im), complex_val(d_re, d_im), Value::scalar(if got < k { 1.0 } else { 0.0 })])
+}
+
+fn value_of_parts(re: SparseMatrix, im: SparseMatrix) -> Value {
+    make(re, im)
 }
 
 /// `sparse(Z)` and `sparse(i, j, v, …)` with complex values.

@@ -91,3 +91,66 @@ fn solve_index_and_assign() {
         assert!(scalar(&it, k) < 1e-10, "{k} {}", scalar(&it, k));
     }
 }
+
+/// pcg on a Hermitian positive definite system, gmres/bicgstab on a general one,
+/// minres on a Hermitian indefinite one and lsqr on a tall one, each checked by its
+/// residual and against `\`.
+#[test]
+fn iterative_solvers_on_complex_systems() {
+    let it = run(&format!(
+        r#"{SETUP}
+        % Hermitian positive definite: a 1-D Laplacian with a complex coupling
+        m = 200; e = ones(m, 1);
+        H = spdiags([-(1+0.5i)*e 4*e -(1-0.5i)*e], -1:1, m, m);
+        c = (1:m)' + 1i*cos(1:m)';
+        [x1, f1, r1] = pcg(H, c, 1e-10, 500); e1 = nv(H*x1 - c)/nv(c) + nv(x1 - H\c)/nv(H\c);
+        [x2, f2] = gmres(Z, b(:,1), [], 1e-10, 100); e2 = nv(x2 - Z\b(:,1))/nv(Z\b(:,1));
+        [x3, f3] = bicgstab(Z, b(:,1), 1e-10, 200); e3 = nv(x3 - Z\b(:,1))/nv(Z\b(:,1));
+        K = H - 3*speye(m);   % Hermitian, indefinite
+        [x4, f4] = minres(K, c, 1e-10, 1000); e4 = nv(x4 - K\c)/nv(K\c);
+        T = [Z; 1i*I + speye(n)]; bb = [b(:,1); b(:,2)];
+        [x5, f5] = lsqr(T, bb, 1e-12, 500); e5 = nv(x5 - T\bb)/nv(T\bb);
+        D = spdiags(diag(Z), 0, n, n);   % a Jacobi preconditioner, complex too
+        [x6, f6, ~, it6] = gmres(Z, b(:,1), [], 1e-10, 100, D); e6 = nv(x6 - Z\b(:,1))/nv(Z\b(:,1));
+        flags = [f1 f2 f3 f4 f5 f6];
+        try, pcg(@(x) Z*x, b(:,1)); msg = ""; catch err, msg = err.message; end
+        handles = contains(msg, "function handles");
+    "#
+    ));
+    assert_eq!(it.get_var("flags").unwrap().to_matrix().unwrap().data, vec![0.0; 6]);
+    for k in ["e1", "e2", "e3", "e4", "e5", "e6"] {
+        assert!(scalar(&it, k) < 1e-7, "{k} {}", scalar(&it, k));
+    }
+    assert_eq!(scalar(&it, "handles"), 1.0);
+}
+
+/// eigs of complex matrices: a Hermitian one (real eigenvalues, known exactly), a
+/// non-normal triangular one (eigenvalues on its diagonal), and a complex shift.
+#[test]
+fn eigs_of_complex_matrices() {
+    let it = run(&format!(
+        r#"{SETUP}
+        % Hermitian tridiagonal with constant diagonals 2 and −e^(iφ): eigenvalues 2 − 2cos(kπ/(m+1))
+        m = 300; e = ones(m, 1); w = exp(0.7i);
+        H = spdiags([-conj(w)*e 2*e -w*e], -1:1, m, m);
+        exact = 2 - 2*cos((1:m)'*pi/(m+1));
+        d1 = eigs(H, 4, "smallestabs"); e1 = max(abs(sort(d1) - exact(1:4)));
+        [V, D, fl] = eigs(H, 3, "largestabs"); e2 = max(abs(sort(diag(D)) - exact(end-2:end))) + max(max(abs(H*V - V*D)));
+        hr = isreal(d1);
+        % a general complex matrix (dense eig for reference)
+        % upper triangular, so the eigenvalues are its diagonal (and it is far from normal)
+        ev = (1:150)'/10 + 1i*sin(1:150)';
+        G = triu(sprandn(150, 150, 0.05) + 1i*sprandn(150, 150, 0.05), 1) + spdiags(ev, 0, 150, 150);
+        [~, o] = sort(abs(ev), "descend");
+        d3 = eigs(G, 5); e3 = max(abs(sort(abs(d3), "descend") - abs(ev(o(1:5)))));
+        [V4, D4] = eigs(G, 4, 3 + 0.2i); [~, o4] = sort(abs(ev - (3 + 0.2i)));
+        e4 = max(abs(sort(abs(diag(D4) - (3+0.2i))) - abs(ev(o4(1:4)) - (3+0.2i)))) + max(max(abs(G*V4 - V4*D4)));
+        fl4 = fl;
+    "#
+    ));
+    for k in ["e1", "e2", "e3", "e4"] {
+        assert!(scalar(&it, k) < 1e-8, "{k} {}", scalar(&it, k));
+    }
+    assert_eq!(scalar(&it, "hr"), 1.0);
+    assert_eq!(scalar(&it, "fl4"), 0.0);
+}

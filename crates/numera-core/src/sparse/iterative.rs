@@ -258,7 +258,7 @@ fn residual(it: &mut Interpreter, op: &Op, b: &[f64], x: &[f64]) -> Result<Vec<f
 pub fn register(it: &mut Interpreter) {
     it.register(
         "pcg",
-        "x = pcg(A, b, tol, maxit, M1, M2, x0) — preconditioned conjugate gradients for symmetric positive definite A (sparse, full or a function handle afun(x) = A*x).\n  Defaults: tol 1e-6, maxit min(n, 20), no preconditioner (M = M1*M2, or a function mfun(x) = M\\x), x0 zeros. Use [] to skip an argument.\n  [x, flag, relres, iter, resvec] = pcg(…): flag 0 converged, 1 too many iterations, 3 stagnated, 4 breakdown (A not positive definite?).\n  e.g. L = ichol(A); x = pcg(A, b, 1e-8, 200, L, L')",
+        "x = pcg(A, b, tol, maxit, M1, M2, x0) — preconditioned conjugate gradients for symmetric positive definite A (sparse, full or a function handle afun(x) = A*x).\n  Defaults: tol 1e-6, maxit min(n, 20), no preconditioner (M = M1*M2, or a function mfun(x) = M\\x), x0 zeros. Use [] to skip an argument.\n  [x, flag, relres, iter, resvec] = pcg(…): flag 0 converged, 1 too many iterations, 3 stagnated, 4 breakdown (A not positive definite?).\n  e.g. L = ichol(A); x = pcg(A, b, 1e-8, 200, L, L')\n  Complex systems (A Hermitian positive definite for pcg) are solved through the real form [Re −Im; Im Re]; so are those of gmres, bicgstab, minres and lsqr.",
         |it, a, nargout| pcg(it, &a, nargout),
     );
     it.register(
