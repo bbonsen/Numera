@@ -580,8 +580,16 @@ impl BigFloat {
         let g = prec + 10 + (mag.max(1.0).log10() as u32);
         let x = self.with_prec(g);
         let two_pi = BigFloat::pi(g).mul_int(2);
-        let k = (x.to_f64() / two_pi.to_f64()).round();
-        let r = x.sub(&two_pi.mul(&BigFloat::from_f64(k, g)));
+        // the quotient from f64 is only near the true one for large arguments (1e20 / 2π is
+        // off by thousands), so reduce again until |r| ≤ π
+        let mut r = x;
+        for _ in 0..8 {
+            let k = (r.to_f64() / two_pi.to_f64()).round();
+            if k == 0.0 {
+                break;
+            }
+            r = r.sub(&two_pi.mul(&BigFloat::from_f64(k, g)));
+        }
         let r2 = r.mul(&r);
         let s = BigFloat::series(r.clone(), |t, n| t.mul(&r2).neg().div_int(2 * n * (2 * n + 1)));
         let c = BigFloat::series(BigFloat::from_int(1, g), |t, n| t.mul(&r2).neg().div_int((2 * n - 1) * 2 * n));

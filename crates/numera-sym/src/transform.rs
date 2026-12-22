@@ -909,12 +909,13 @@ fn ztrans_term(term: &Expr, n: &Expr, z: &Expr) -> Result<Expr, String> {
             }
             return Ok(c * subs(&g, n, &m) * z.powi(-(mi as i128)));
         }
-        if mi <= 0 {
+        if mi < 0 {
             return Ok(c * ztrans(&g, n, z)?);
         }
-        // Σ_{n≥m} g(n) z^-n = z^-m Z{g(n + m)}
+        // Σ_{n≥m} g(n) z^-n = z^-m Z{g(n + m)}, less half the n = m term: heaviside(0) = 1/2
         let shifted = ztrans(&subs(&g, n, &(n + &m)), n, z)?;
-        return Ok(c * z.powi(-(mi as i128)) * shifted);
+        let half = subs(&g, n, &m) / Expr::int(2);
+        return Ok(c * crate::poly::factor(&cancel(&(z.powi(-(mi as i128)) * (shifted - half)))));
     }
     let base = match &kernel {
         None => z / &(z - &Expr::one()),

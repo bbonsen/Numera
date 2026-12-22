@@ -92,6 +92,11 @@ pub fn dsolve(eqs: &[Expr], conds: &[Expr]) -> Result<Vec<OdeSolution>, String> 
         for g in general {
             values.extend(apply_conditions(&[(name.clone(), g)], &consts, conds, &t)?.into_iter().map(|mut v| v.remove(0)));
         }
+        // a branch fitted to the conditions must also satisfy the equation next to them
+        // (y' = sqrt(y), y(0) = 1 has (t + 2)^2/4, not (t − 2)^2/4)
+        if let Some(t0) = condition_point(conds, name, &t) {
+            values.retain(|v| satisfies_near(&f, name, &t, v, t0));
+        }
         if values.is_empty() {
             return Err("no solution satisfies the conditions".into());
         }
@@ -101,6 +106,42 @@ pub fn dsolve(eqs: &[Expr], conds: &[Expr]) -> Result<Vec<OdeSolution>, String> 
     let fixed = apply_conditions(&sols, &consts, conds, &t)?;
     let first = fixed.into_iter().next().ok_or("no solution satisfies the conditions")?;
     Ok(names.iter().cloned().zip(first).map(|(name, v)| OdeSolution { name, values: vec![v] }).collect())
+}
+
+/// The numeric point `t0` of the first condition on `name` (`y(0) == 1` → 0).
+fn condition_point(conds: &[Expr], name: &str, t: &Expr) -> Option<f64> {
+    let mut found = Vec::new();
+    for c in conds {
+        ufuns(c, &mut found);
+    }
+    found.into_iter().filter(|(n, a, _)| n == name && a.free_of(t)).find_map(|(_, a, _)| {
+        let z = crate::eval::eval_const(&a).ok()?;
+        (z.im == 0.0 && z.re.is_finite()).then_some(z.re)
+    })
+}
+
+/// Whether `v` satisfies `f = 0` (the equation with `name` and its derivatives) on at least
+/// one side of `t0`, at the points where the residual can be evaluated. Undecided → true.
+fn satisfies_near(f: &Expr, name: &str, t: &Expr, v: &Expr, t0: f64) -> bool {
+    let mut found = Vec::new();
+    ufuns(f, &mut found);
+    let order = found.iter().map(|n| n.2).max().unwrap_or(0);
+    let pairs: Vec<(Expr, Expr)> = (0..=order).map(|k| (Expr::ufun(name, t.clone(), k), diff_n(v, t, k as usize))).collect();
+    let residual = subs_many(f, &pairs);
+    let side = |s: f64| -> Option<bool> {
+        let mut seen = false;
+        for h in [0.05, 0.1, 0.2] {
+            let p = crate::eval::Complex::real(t0 + s * h);
+            let Some(r) = crate::check::value_at(&residual, t, p) else { continue };
+            let scale = residual.terms().iter().filter_map(|u| crate::check::value_at(u, t, p)).map(|z| z.abs()).fold(1.0, f64::max);
+            if r.abs() > 1e-8 * scale {
+                return Some(false);
+            }
+            seen = true;
+        }
+        seen.then_some(true)
+    };
+    !matches!((side(1.0), side(-1.0)), (Some(false), Some(false)) | (Some(false), None) | (None, Some(false)))
 }
 
 /// One equation: the general solution(s) and their constants.

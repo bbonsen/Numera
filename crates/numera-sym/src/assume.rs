@@ -361,11 +361,7 @@ pub fn range(e: &Expr) -> Option<Range> {
                 if rb.is_nonneg() {
                     return Some(Range { neg: false, zero: rb.zero && !n.is_negative(), pos: rb.pos });
                 }
-                if n.denom().is_odd() {
-                    let odd_num = n.numer().is_odd();
-                    let r = if odd_num { rb } else { Range { neg: false, zero: rb.zero, pos: true } };
-                    return Some(if n.is_negative() { Range { zero: false, ..r } } else { r });
-                }
+                // the principal root of a negative number is complex: (-8)^(1/3) = 1 + √3·i
                 return None;
             }
             // b^x for b > 0 and real x is positive

@@ -48,20 +48,13 @@ impl Complex {
     pub fn is_real(self) -> bool {
         self.im == 0.0
     }
-    /// `self^o`; real powers of real numbers stay real where possible (odd roots of
-    /// negative numbers are real, matching how the engine simplifies them).
+    /// `self^o` on the principal branch, as numeric code computes it: `(-8)^(1/3)` is
+    /// `1 + 1.732i`; real powers of nonnegative numbers and integer powers stay real.
     pub fn pow(self, o: Complex) -> Complex {
         if o.is_real() && self.is_real() {
             let (a, b) = (self.re, o.re);
             if a >= 0.0 || b.fract() == 0.0 {
                 return Complex::real(a.powf(b));
-            }
-            // odd denominators: real root
-            if let Some((p, q)) = crate::num::approx_rational(b, 1000) {
-                if q % 2 == 1 && (p as f64 / q as f64 - b).abs() < 1e-15 {
-                    let r = (-a).powf(b);
-                    return Complex::real(if p % 2 == 0 { r } else { -r });
-                }
             }
         }
         if self.re == 0.0 && self.im == 0.0 {

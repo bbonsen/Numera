@@ -187,6 +187,51 @@ pub fn cosint(x: f64) -> f64 {
     }
 }
 
+/// `n!` exactly for a whole number `n ≥ 0` (kept as `factorial(n)` when it would pass the
+/// exact-number size limit, or for a symbolic `n`).
+pub fn factorial(n: &Expr) -> Result<Expr, String> {
+    let Some(v) = n.as_num() else { return Ok(Expr::pfun("factorial", vec![n.clone()], vec![0])) };
+    let k = v.as_integer().filter(|k| *k >= 0).ok_or_else(|| format!("factorial needs a whole number n >= 0, not {n}"))?;
+    Ok(product(1, k).unwrap_or_else(|| Expr::pfun("factorial", vec![n.clone()], vec![0])))
+}
+
+/// The binomial coefficient `n choose k` exactly for whole numbers `0 ≤ k ≤ n`.
+pub fn nchoosek(n: &Expr, k: &Expr) -> Result<Expr, String> {
+    let keep = || Expr::pfun("nchoosek", vec![n.clone(), k.clone()], vec![0, 0]);
+    let (Some(nv), Some(kv)) = (n.as_num(), k.as_num()) else { return Ok(keep()) };
+    let (Some(nn), Some(kk)) = (nv.as_integer(), kv.as_integer()) else {
+        return Err("nchoosek needs whole numbers".into());
+    };
+    if nn < 0 || kk < 0 {
+        return Err("nchoosek needs whole numbers n, k >= 0".into());
+    }
+    if kk > nn {
+        return Ok(Expr::zero());
+    }
+    let kk = kk.min(nn - kk);
+    // n·(n−1)···(n−k+1) / k!, each partial quotient a whole number
+    let mut acc = Num::ONE;
+    for i in 0..kk {
+        acc = acc.mul(Num::int(nn - i)).div(Num::int(i + 1));
+        if !acc.is_exact() {
+            return Ok(keep());
+        }
+    }
+    Ok(Expr::num(acc))
+}
+
+/// `lo·(lo+1)···hi` exactly, `None` past the exact-number size limit.
+fn product(lo: i128, hi: i128) -> Option<Expr> {
+    let mut acc = Num::ONE;
+    for i in lo..=hi {
+        acc = acc.mul(Num::int(i));
+        if !acc.is_exact() {
+            return None;
+        }
+    }
+    Some(Expr::num(acc))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

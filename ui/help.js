@@ -738,7 +738,15 @@ pdsolve(diff(u, t) == k*diff(u, x, 2))
 <p>Bessel functions (<code>besselj</code>, <code>bessely</code>, <code>besseli</code>, <code>besselk</code>) and
 <code>sinint</code>/<code>cosint</code> work on symbols as well as numbers. <code>pdsolve</code> separates the
 variables of heat, wave and Laplace equations; with zero boundary values at both ends it gives
-the <code>n</code>-th mode.</p>`,
+the <code>n</code>-th mode.</p>
+<pre class="ex">syms x
+assume(x > 3); solve(x^2 == 16, x), simplify(abs(x - 3))
+assume(x, "clear"); int(1/(1 + tan(x)^2), x, 0, pi)
+factorial(sym(30)), limit((1 + x)^(1/x), x, 0)</pre>
+<p>Assumptions can bound a symbol (<code>assume(x &gt; 3)</code>, <code>assumeAlso(x &lt; 10)</code>);
+<code>solve</code> drops roots outside the bounds. Results of <code>int</code>, <code>solve</code> and
+<code>limit</code> are checked numerically (by quadrature, by substituting the roots, by values near
+the point) before they are returned, and a definite integral across a pole reports the pole.</p>`,
     },
     {
       id: "optimization",

@@ -104,7 +104,8 @@ impl Num {
         if !x.is_finite() {
             return Num::Float(x);
         }
-        if x.fract() == 0.0 && x.abs() < 1e18 {
+        if x.fract() == 0.0 && x.abs() < 1.7e38 {
+            // every whole double below 2^127 is an exact i128 (1e20 stays 100000000000000000000)
             return Num::int(x as i128);
         }
         match approx_rational(x, 1_000_000) {

@@ -104,6 +104,10 @@ pub fn diff_n(e: &Expr, x: &Expr, n: usize) -> Expr {
 /// Taylor polynomial of `f` around `x = a` with terms up to `(x - a)^(order - 1)`
 /// (MATLAB's convention: the default order 6 gives terms through the fifth power).
 pub fn taylor(f: &Expr, x: &Expr, a: &Expr, order: usize) -> Result<Expr, String> {
+    // abs, sign and heaviside have no derivative where their argument vanishes
+    if let Some(g) = kink_at(f, x, a) {
+        return Err(format!("{g} is not differentiable at {x} = {a}, so it has no Taylor series there"));
+    }
     let mut d = f.clone();
     let mut terms = Vec::new();
     let mut fact = Num::ONE;
@@ -122,6 +126,16 @@ pub fn taylor(f: &Expr, x: &Expr, a: &Expr, order: usize) -> Result<Expr, String
         terms.push(Expr::num(fact.recip()) * c * h.powi(k as i128));
     }
     Ok(Expr::add(terms))
+}
+
+/// A sub-expression `abs(u)`, `sign(u)` or `heaviside(u)` with `u = 0` at `x = a`.
+fn kink_at(e: &Expr, x: &Expr, a: &Expr) -> Option<Expr> {
+    if let Node::Fun(Func::Abs | Func::Sign | Func::Heaviside, u) = e.node() {
+        if !u.free_of(x) && crate::algebra::is_zero(&subs(u, x, a)) {
+            return Some(e.clone());
+        }
+    }
+    e.args().iter().find_map(|c| kink_at(c, x, a))
 }
 
 fn has_nan(e: &Expr) -> bool {
