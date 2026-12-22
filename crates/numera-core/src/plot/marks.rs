@@ -7,7 +7,7 @@ use super::Axes;
 use std::fmt::Write;
 
 /// `msize`: the `"MarkerSize"` of error bars' points (default 6 points).
-pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap, msize: Option<f64>) {
+pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap, msize: Option<f64>, clim: Option<(f64, f64)>) {
     match l {
         Layer::Hist(h) => {
             let base = ax.base();
@@ -57,15 +57,15 @@ pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super
         }
         Layer::Boxes(b) => draw_boxes(b, ax, s),
         Layer::Quiver(q) => draw_quiver(q, ax, s, col),
-        Layer::Bubbles(b) => draw_bubbles(b, ax, s, col, cmap, msize),
-        Layer::Polygons(p) => draw_polygons(p, ax, s, col, cmap),
+        Layer::Bubbles(b) => draw_bubbles(b, ax, s, col, cmap, msize, clim),
+        Layer::Polygons(p) => draw_polygons(p, ax, s, col, cmap, clim),
         Layer::Field(_) | Layer::Raster(_) | Layer::Surface(_) | Layer::Pie(_) => {}
     }
 }
 
 /// Filled shapes, rings closed, holes left open (even-odd).
-fn draw_polygons(p: &Polygons, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap) {
-    let (lo, hi) = p.crange();
+fn draw_polygons(p: &Polygons, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap, clim: Option<(f64, f64)>) {
+    let (lo, hi) = clim.unwrap_or_else(|| p.crange());
     let edge = match p.edge.as_deref() {
         Some("none") => String::from(r#" stroke="none""#),
         e => format!(r#" stroke="{}" stroke-width="0.8" stroke-linejoin="round""#, e.unwrap_or(col)),
@@ -106,9 +106,9 @@ fn draw_polygons(p: &Polygons, ax: &Axes, s: &mut String, col: &str, cmap: &supe
 
 /// Markers sized by area (points², as MATLAB's `S`) and coloured per point.
 /// `"MarkerSize"` scales the sizes (6, the default, leaves them as given).
-fn draw_bubbles(b: &Bubbles, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap, msize: Option<f64>) {
+fn draw_bubbles(b: &Bubbles, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap, msize: Option<f64>, clim: Option<(f64, f64)>) {
     let scale = msize.map_or(1.0, |m| m / MARKER_SIZE);
-    let (lo, hi) = b.crange();
+    let (lo, hi) = clim.unwrap_or_else(|| b.crange());
     for (k, (&x, &y)) in b.x.iter().zip(&b.y).enumerate() {
         let (px, py) = (ax.sx(x), ax.sy(y));
         let area = b.sizes.get(k).or(b.sizes.first()).copied().unwrap_or(36.0);

@@ -32,6 +32,7 @@ pub use marks::{box_stats, quantile};
 pub use layer::{BubbleColors, Bubbles, Curve3, Polygons, Boxes, ErrorBar, Field, FieldKind, Hist, Layer, Pie, Pixels, Quiver, Raster, Surface};
 pub use style::{parse_color, parse_linespec, Dash, Marker, Style, MARKER_SIZE};
 pub(crate) use style::parse_dash;
+pub(crate) use field::level_lines;
 
 use crate::tex::{svg_label, Anchor};
 use std::fmt::Write;
@@ -124,6 +125,12 @@ pub struct Figure {
     pub zlim: Option<(f64, f64)>,
     /// The z axis label of a 3-D plot (`zlabel`).
     pub zlabel: Option<String>,
+    /// Colour limits (`clim`, `caxis`): values below and above take the ends of the colormap.
+    pub clim: Option<(f64, f64)>,
+    /// The colorbar's label (`colorbar("label")`, `"ColorbarLabel"`).
+    pub clabel: Option<String>,
+    /// `colorbar off` on a 3-D plot.
+    pub colorbar_off: bool,
     /// Equal scaling: one unit is as long on the x axis as on the y axis.
     pub axis_equal: bool,
     pub legend_loc: LegendLoc,
@@ -388,7 +395,17 @@ impl Figure {
 
     /// Colour of 3-D curve `k` (counted as by [`Figure::curves`]).
     pub fn curve_color(&self, k: usize) -> String {
-        self.curves().get(k).and_then(|c| c.style.color.clone()).unwrap_or_else(|| PALETTE[k % PALETTE.len()].to_string())
+        let curves = self.curves();
+        match curves.get(k) {
+            Some(c) if c.style.color.is_some() => c.style.color.clone().unwrap_or_default(),
+            // a contour3 level: its colour on the scale
+            Some(c) if c.line && c.values.len() == 1 => {
+                let layers: Vec<&Surface> = self.layers.iter().filter_map(|l| if let Layer::Surface(s) = l { Some(s) } else { None }).collect();
+                let (lo, hi) = surface::colour_range(self, &layers);
+                self.colormap.hex(((c.values[0] - lo) / (hi - lo)).clamp(0.0, 1.0))
+            }
+            _ => PALETTE[k % PALETTE.len()].to_string(),
+        }
     }
 
     /// Colour of layer `i`: continues the palette after the series (or before them).
@@ -475,6 +492,8 @@ impl Figure {
         self.xlim = self.xlim.or(other.xlim);
         self.ylim = self.ylim.or(other.ylim);
         self.zlim = self.zlim.or(other.zlim);
+        self.clim = self.clim.or(other.clim);
+        self.clabel = self.clabel.take().or(other.clabel);
         self.zlabel = self.zlabel.take().or(other.zlabel);
         self.xtime = self.xtime.or(other.xtime);
         if self.colormap == Colormap::default() {
@@ -793,14 +812,19 @@ impl Figure {
         if self.geo.is_some_and(|g| !g.projected) {
             return self.projected().draw_axes(s, top, w, h, index, path);
         }
-        let cbar = self.layers.iter().find_map(|l| l.colorbar(&self.colormap));
+        let cbar = self.layers.iter().find_map(|l| l.colorbar(&self.colormap)).map(|mut c| {
+            if let Some((lo, hi)) = self.clim {
+                (c.lo, c.hi) = (lo, hi);
+            }
+            c
+        });
         let entries = self.legend_entries();
         let outside = self.legend_loc == LegendLoc::Outside && !entries.is_empty();
         // left margin: room for the widest y tick label and the y-axis label
         let probe = self.make_axes(64.0, top, 100.0, 100.0);
         let ylab_chars = self.axis_ticks(false, probe.y0, probe.y1).2.iter().map(|l| l.chars().count()).max().unwrap_or(0);
         let ml = if self.axes_off { 12.0 } else { 64f64.max(36.0 + 6.8 * ylab_chars as f64) };
-        let mr = if self.axes_off { 12.0 } else { 20.0 } + if cbar.is_some() { 70.0 } else { 0.0 } + if outside { legend_width(&entries) + 14.0 } else { 0.0 };
+        let mr = if self.axes_off { 12.0 } else { 20.0 } + if cbar.is_some() { 70.0 } else { 0.0 } + if cbar.is_some() && self.clabel.is_some() { 18.0 } else { 0.0 } + if outside { legend_width(&entries) + 14.0 } else { 0.0 };
         let (mt, mb) = (top + if self.title.is_some() { 40.0 } else if self.axes_off { 12.0 } else { 20.0 }, if self.axes_off { 12.0 } else { 52.0 });
         let pw = (w - ml - mr).max(10.0);
         let ph = (h - (mt - top) - mb).max(10.0);
@@ -851,10 +875,10 @@ impl Figure {
         // filled fields, images and polygons sit under everything else
         for (i, l) in self.layers.iter().enumerate() {
             match l {
-                Layer::Field(f) => field::draw(f, &ax, s, &self.colormap),
+                Layer::Field(f) => field::draw(f, &ax, s, &self.colormap, self.clim),
                 Layer::Polygons(_) => {
                     let g = self.layer_styles.get(i).is_some_and(|st| st.open_group(s));
-                    marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap, self.layer_styles.get(i).and_then(|st| st.marker_size));
+                    marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap, self.layer_styles.get(i).and_then(|st| st.marker_size), self.clim);
                     if g {
                         s.push_str("</g>");
                     }
@@ -862,7 +886,7 @@ impl Figure {
                 Layer::Raster(r) => {
                     // a see-through raster (a map's density) shows the land under it
                     let g = self.layer_styles.get(i).is_some_and(|st| st.open_group(s));
-                    raster::draw(r, &ax, s, &self.colormap);
+                    raster::draw(r, &ax, s, &self.colormap, self.clim);
                     if g {
                         s.push_str("</g>");
                     }
@@ -879,7 +903,7 @@ impl Figure {
         }
         for (i, l) in self.layers.iter().enumerate().filter(|(_, l)| !matches!(l, Layer::Polygons(_))) {
             let g = self.layer_styles.get(i).is_some_and(|st| st.open_group(s));
-            marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap, self.layer_styles.get(i).and_then(|st| st.marker_size));
+            marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap, self.layer_styles.get(i).and_then(|st| st.marker_size), self.clim);
             if g {
                 s.push_str("</g>");
             }
@@ -896,9 +920,12 @@ impl Figure {
         }
         if let Some(cb) = &cbar {
             field::colorbar(s, cb, ml + pw + 16.0, mt, ph, id, &self.colormap);
+            if let Some(l) = &self.clabel {
+                field::colorbar_label(s, l, ml + pw + 16.0, mt, ph);
+            }
         }
         // an outside legend goes to the right of the colorbar
-        let lpw = if outside && cbar.is_some() { pw + 70.0 } else { pw };
+        let lpw = if outside && cbar.is_some() { pw + 70.0 + if self.clabel.is_some() { 18.0 } else { 0.0 } } else { pw };
         self.draw_legend(s, ml, mt, lpw, ph);
         if let Some(t) = &self.title {
             s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + 24.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
