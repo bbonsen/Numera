@@ -677,3 +677,9 @@ button.icon-btn.primary:hover { background: var(--accent); color: #fff; filter: 
 .update-dialog .update-notes { max-height: 45vh; overflow: auto; white-space: pre-wrap; font: 12.5px/1.45 var(--sans); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
 .update-dialog .update-status { min-height: 1.4em; margin: 0; }
 .update-dialog .muted { color: var(--muted); margin: 0; }
+/* an FMU opened from the system (open-files.js) */
+.fmu-dialog { width: min(560px, 94vw); }
+.fmu-dialog p { margin: 0; }
+.fmu-dialog .muted { color: var(--muted); }
+.fmu-dialog .fmu-params { max-height: 30vh; overflow: auto; }
+.fmu-dialog .fmu-params ul { margin: 4px 0 0; padding-left: 18px; }

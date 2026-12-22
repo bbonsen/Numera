@@ -87,7 +87,22 @@ that off; Help ▸ Check for Updates… asks at any time), shows the release not
 *Install and Restart* downloads the signed update, checks its signature, asks to save open work,
 installs it and restarts. This needs the update-signing key described in
 [docs/RELEASING.md](docs/RELEASING.md); a build without its public key says it cannot update
-itself.
+itself. After an update, the first start shows the release notes of every version since the one
+that ran before (Help ▸ What's New in Numera shows this version's). On Linux the AppImage
+updates itself; a `.deb` or `.rpm` install needs an administrator's password (pkexec), and
+Settings ▸ Updates says so. Development builds and copies installed another way do not update
+themselves.
+
+The installers register `.nmd`, `.nm`, `.nsim` and `.nblock` (Numera opens them on a
+double-click) and `.mo` and `.fmu` (Numera is offered in Open With; on macOS it never claims to
+own them). On Windows the installer makes the app the default program of every type it lists,
+so `.mo`, which is also gettext's compiled translations, is left out there
+(`crates/numera-app/tauri.windows.conf.json`, the same list without it). A `.mo` is imported
+with `importmodelica` into a new block diagram next to it (`motor.nsim`, or `motor-2.nsim`; never
+overwritten); an `.fmu` shows its description and offers a new block diagram with an FMU block
+that uses it. Documents show the app's icon: Tauri has no setting for an icon per file type.
+The open notebooks and scripts, the open block diagrams and the simulation view, and the main
+window's place, size and maximized state come back at the next start (`ui/session.js`).
 
 ### Desktop app
 
