@@ -212,6 +212,7 @@ pub fn preview(v: &Value) -> String {
         }
         Value::Sym(m) => format!("{}×{} sym", m.rows, m.cols),
         Value::Sparse(sp) => format!("{}×{} sparse ({} non-zeros)", sp.rows, sp.cols, sp.nnz()),
+        Value::SparseComplex(z) => format!("{}×{} complex sparse ({} non-zeros)", z.rows(), z.cols(), z.nnz()),
         Value::Quantity(q) => numera_core::units::summary(q),
         Value::Typed(t) if t.m.is_scalar() => format!("{} {}", t.class.name(), t.format_at(0)),
         Value::Typed(t) => format!("{} {}", dims_text(&t.m.dims()), t.class.name()),

@@ -125,8 +125,20 @@ window.NUMERA_HELP_FIGURES = {
  "ode": [
   "ode.svg"
  ],
+ "sparse-poisson": [
+  "sparse-poisson.svg"
+ ],
  "pdepe": [
   "pdepe.svg"
+ ],
+ "fem-hole": [
+  "fem-hole.svg"
+ ],
+ "fem-adapt": [
+  "fem-adapt.svg"
+ ],
+ "fem-system": [
+  "fem-system.svg"
  ],
  "heat": [
   "heat.svg"

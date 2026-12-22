@@ -21,6 +21,9 @@ use crate::value::Value;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+/// A stored entry: (row, col, re, im).
+type Entry = (usize, usize, f64, f64);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComplexSparse {
     pub re: SparseMatrix,
@@ -388,7 +391,7 @@ fn linear(it: &mut Interpreter, name: &str, z: &ComplexSparse, args: &[Value], n
 /// `find(Z)`, `[i, j] = find(Z)`, `[i, j, v] = find(Z)`.
 pub(crate) fn find(z: &ComplexSparse, nargout: usize) -> Result<Vec<Value>> {
     let t = z.triplets();
-    let col = |f: &dyn Fn(&(usize, usize, f64, f64)) -> f64| Matrix::col_vec(t.iter().map(f).collect());
+    let col = |f: &dyn Fn(&Entry) -> f64| Matrix::col_vec(t.iter().map(f).collect());
     let shape = |m: Matrix| if z.rows() == 1 { Value::Num(m.transpose()) } else { Value::Num(m) };
     if nargout < 2 {
         let rows = z.rows();
