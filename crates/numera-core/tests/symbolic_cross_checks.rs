@@ -1,0 +1,168 @@
+//! Numeric cross-checks of symbolic results over lists of expressions (review gap GT-2):
+//! every antiderivative is differentiated back, every `solve` root is substituted into its
+//! equation, and every definite integral and limit is compared with quadrature or with
+//! values of the function near the point. The same checks guard `int`, `solve` and
+//! `limit` at run time (`numera_sym::check`).
+
+use numera_core::symbolic::str2sym;
+use numera_sym::{calculus, check, limit, solve, Dir, Expr};
+
+fn e(s: &str) -> Expr {
+    str2sym(s).unwrap_or_else(|err| panic!("{s}: {err}")).get(0, 0).clone()
+}
+
+fn x() -> Expr {
+    Expr::sym("x")
+}
+
+#[test]
+fn antiderivatives_differentiate_back() {
+    let integrands = [
+        "x^3 - 2*x + 1",
+        "1/(x^2 + 1)",
+        "1/(x^2 - 4)",
+        "x/(x^2 + 2*x + 5)",
+        "(x^2 + 1)/(x^3 - x)",
+        "exp(2*x)*sin(3*x)",
+        "x^2*exp(-x)",
+        "x*cos(x)",
+        "log(x)",
+        "x*log(x)^2",
+        "sin(x)^2",
+        "sin(x)^3*cos(x)",
+        "tan(x)",
+        "tan(x)^2",
+        "1/cos(x)^2",
+        "1/(1 + tan(x)^2)",
+        "atan(x)",
+        "asin(x)",
+        "sqrt(x)",
+        "1/sqrt(1 - x^2)",
+        "x/sqrt(x^2 + 1)",
+        "sinh(x)*cosh(x)",
+        "exp(x)/(1 + exp(2*x))",
+        "exp(-x^2)",
+        "sin(x)/x",
+        "cos(2*x)/x",
+        "x^(-1/3)",
+        "1/(x*log(x))",
+        "exp(sqrt(x))",
+        "abs(x)",
+    ];
+    let mut failed = Vec::new();
+    for s in integrands {
+        let f = e(s);
+        let big_f = calculus::integrate(&f, &x()).unwrap_or_else(|| panic!("no antiderivative of {s}"));
+        match check::antiderivative(&f, &big_f, &x()) {
+            Some(true) => {}
+            verdict => failed.push(format!("{s} → {big_f}: {verdict:?}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn solve_roots_satisfy_their_equations() {
+    let equations = [
+        "x^2 - 5*x + 6",
+        "x^3 - 2",
+        "x^4 - 10*x^2 + 1",
+        "x^5 - 3*x + 1",
+        "sqrt(x) - 3",
+        "abs(x) - 2",
+        "exp(2*x) - 3",
+        "log(x) + 2",
+        "sin(x) - 1/2",
+        "cos(x) + 1",
+        "tan(x) - 1",
+        "asin(x) - 1/2",
+        "atan(x) - 1",
+        "x^(1/3) - 2",
+        "(x - 1)/(x + 1) - 3",
+        "1/x + 1/(x - 1) - 1",
+    ];
+    let mut failed = Vec::new();
+    for s in equations {
+        let eq = e(s);
+        let roots = solve(&eq, &x()).unwrap_or_else(|err| panic!("{s}: {err}"));
+        assert!(!roots.is_empty(), "{s}: no roots");
+        for r in roots {
+            if check::root(&eq, &x(), &r) != Some(true) {
+                failed.push(format!("{s} at {r}"));
+            }
+        }
+    }
+    // equations without any solution give none
+    for s in ["sqrt(x) + 1", "abs(x) + 2", "asin(x) - 5", "exp(x)", "exp(x) + 0*x"] {
+        let roots = solve(&e(s), &x()).unwrap_or_default();
+        assert!(roots.is_empty(), "{s}: {roots:?}");
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn definite_integrals_agree_with_quadrature() {
+    // integrand, lower and upper limit
+    let cases = [
+        ("x^2", "0", "3"),
+        ("sin(x)", "0", "pi"),
+        ("exp(-x)", "0", "Inf"),
+        ("exp(-x^2)", "-Inf", "Inf"),
+        ("1/(x^2 + 1)", "-Inf", "Inf"),
+        ("1/(1 + tan(x)^2)", "0", "pi"),
+        ("1/(1 + tan(x)^2)", "-2", "7"),
+        ("exp(x)/(1 + exp(2*x))", "-Inf", "Inf"),
+        ("x*exp(-x)", "0", "Inf"),
+        ("log(x)", "1", "3"),
+        ("abs(x)", "-1", "2"),
+        ("sin(x)^2", "0", "2*pi"),
+        ("1/sqrt(1 - x^2)", "-1/2", "1/2"),
+        ("x/(x^2 + 2*x + 5)", "-3", "4"),
+        ("cos(x)^3", "1", "5"),
+    ];
+    let mut failed = Vec::new();
+    for (f, a, b) in cases {
+        let (f, a, b) = (e(f), e(a), e(b));
+        let v = calculus::definite(&f, &x(), &a, &b).unwrap_or_else(|err| panic!("int({f}, {a}, {b}): {err}"));
+        if check::definite(&f, &x(), &a, &b, &v) != Some(true) {
+            failed.push(format!("int({f}, {a}, {b}) = {v}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    // divergent integrals across poles are reported, not given a finite value
+    for (f, a, b) in [("tan(x)^2", "0", "pi"), ("1/sin(x)^2", "4", "8"), ("1/cos(x)^2", "4", "5"), ("tan(x)", "0", "pi"), ("1/x", "-1", "1")] {
+        assert!(calculus::definite(&e(f), &x(), &e(a), &e(b)).is_err(), "int({f}, {a}, {b})");
+    }
+}
+
+#[test]
+fn limits_agree_with_nearby_values() {
+    // function, point, side
+    let cases = [
+        ("(1 + x)^(1/x)", "0", Dir::Both),
+        ("cos(x)^(1/x^2)", "0", Dir::Both),
+        ("(1 + 2*x)^(1/x)", "0", Dir::Both),
+        ("x^(1/(x - 1))", "1", Dir::Both),
+        ("sin(x)/x", "0", Dir::Both),
+        ("(1 - cos(x))/x^2", "0", Dir::Both),
+        ("x*log(x)", "0", Dir::Right),
+        ("atan(exp(x))", "Inf", Dir::Both),
+        ("atan(exp(x))", "-Inf", Dir::Both),
+        ("cos(exp(-x))", "Inf", Dir::Both),
+        ("atan(sinh(x))", "Inf", Dir::Both),
+        ("(1 + 1/x)^x", "Inf", Dir::Both),
+        ("x*sin(1/x)", "Inf", Dir::Both),
+        ("(x^2 + 1)/(3*x^2 - x)", "Inf", Dir::Both),
+        ("exp(-x)*x^5", "Inf", Dir::Both),
+        ("1/x", "0", Dir::Right),
+    ];
+    let mut failed = Vec::new();
+    for (f, a, dir) in cases {
+        let (f, a) = (e(f), e(a));
+        let v = limit(&f, &x(), &a, dir).unwrap_or_else(|err| panic!("limit({f}, {a}): {err}"));
+        if check::limit(&f, &x(), &a, dir, &v) != Some(true) {
+            failed.push(format!("limit({f}, {a}) = {v}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}

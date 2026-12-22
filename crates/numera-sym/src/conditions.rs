@@ -156,9 +156,20 @@ fn inverse_ranges(side: &Expr, w: &Expr, x: &Expr, out: &mut Vec<Expr>) -> Optio
             condition(Expr::relation(Cmp::Le, Expr::zero(), re), out)?;
             return inverse_ranges(u, &simplify(&w.powi(2)), x, out);
         }
-        Node::Pow(b, u) if matches!(b.node(), Node::Const(Const::E)) => {
-            // exp is periodic: the logarithm is one of many inverses, so nothing more to say
-            let _ = u;
+        Node::Pow(b, _) if matches!(b.node(), Node::Const(Const::E)) => {
+            // exp never vanishes; it is periodic, so the logarithm is one of many inverses
+            // and nothing more can be said about the argument
+            condition(Expr::relation(Cmp::Ne, w.clone(), Expr::zero()), out)?;
+        }
+        Node::Fun(Func::Abs, _) => {
+            // |u| is real and nonnegative (u itself can be either sign: no recursion)
+            if let Ok(z) = crate::eval::eval_const(w) {
+                if z.im.abs() > 1e-12 * (1.0 + z.re.abs()) || z.re < 0.0 {
+                    return None;
+                }
+            } else {
+                condition(Expr::relation(Cmp::Le, Expr::zero(), real_part(w)), out)?;
+            }
         }
         Node::Fun(Func::Log, u) => {
             if !crate::assume::is_real(w) {
@@ -235,7 +246,12 @@ fn condition(c: Expr, out: &mut Vec<Expr>) -> Option<()> {
     let diff = simplify(&(b - a));
     // decide by the value when there are no symbols, or by the sign from the assumptions
     let known = if let Ok(z) = crate::eval::eval_const(&diff) {
-        (z.im == 0.0).then_some(if *op == Cmp::Lt { z.re > 0.0 } else { z.re >= 0.0 })
+        match op {
+            Cmp::Ne => Some(z.re != 0.0 || z.im != 0.0),
+            _ => (z.im == 0.0).then_some(if *op == Cmp::Lt { z.re > 0.0 } else { z.re >= 0.0 }),
+        }
+    } else if *op == Cmp::Ne {
+        crate::assume::range(&diff).and_then(|r| r.nonzero().then_some(true))
     } else {
         crate::assume::range(&diff).and_then(|r| {
             if r.is_pos() || (*op == Cmp::Le && r.is_nonneg()) {

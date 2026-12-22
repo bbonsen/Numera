@@ -145,7 +145,9 @@ fn has_infinity(e: &Expr) -> bool {
 /// elementary functions of linear arguments, products of polynomials with `exp`, `sin`,
 /// `cos` and `log` (by parts), and substitution `∫ g(u(x))·u'(x) dx`.
 pub fn integrate(e: &Expr, x: &Expr) -> Option<Expr> {
-    integrate_depth(e, x, 0)
+    let f = integrate_depth(e, x, 0)?;
+    // a numeric guard: the derivative must give the integrand back
+    (crate::check::antiderivative(e, &f, x) != Some(false)).then_some(f)
 }
 
 pub(crate) fn integrate_depth(e: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
@@ -523,22 +525,41 @@ pub fn integrate_definite(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Option<Expr
 
 /// `∫_a^b e dx` by the antiderivative, with limits at infinite or singular endpoints
 /// (improper integrals); an error says why there is no value (divergent, a pole inside).
+///
+/// With numeric limits the interval is split at every point inside it where the integrand
+/// or the antiderivative may be singular or jump (the zeros of denominators and of the
+/// arguments of `log` and `tan`, periodic families included), and the pieces are summed
+/// from one-sided limits. A numeric value is checked against quadrature before it is
+/// returned.
 pub fn definite(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Result<Expr, String> {
     use crate::limit::{limit, Dir};
-    let f = integrate(e, x).ok_or_else(|| format!("could not find an antiderivative of {e}"))?;
-    if let (Ok(av), Ok(bv)) = (crate::eval::eval_const(a), crate::eval::eval_const(b)) {
-        if av.re.is_finite() && bv.re.is_finite() {
-            let (lo, hi) = if av.re <= bv.re { (av.re, bv.re) } else { (bv.re, av.re) };
-            if let Some(p) = interior_singularity(e, x, lo, hi) {
-                return Err(format!("the integrand is singular at {x} = {p} inside the interval, so the integral does not converge"));
-            }
+    let num = |v: &Expr| crate::eval::eval_const(v).ok().filter(|z| z.im == 0.0 && !z.re.is_nan()).map(|z| z.re);
+    let (av, bv) = (num(a), num(b));
+    if let (Some(p), Some(q)) = (av, bv) {
+        if p > q {
+            return definite(e, x, b, a).map(|r| r.neg());
+        }
+        if p == q {
+            return Ok(Expr::zero());
         }
     }
+    let f = integrate(e, x).ok_or_else(|| format!("could not find an antiderivative of {e}"))?;
+    let breaks = match (av, bv) {
+        (Some(lo), Some(hi)) => breakpoints(e, &f, x, lo, hi)?,
+        _ => Vec::new(),
+    };
+    let side = |v: &Expr, dir: Dir| -> Result<Expr, String> {
+        let r = limit(&f, x, v, dir)?;
+        if has_infinity(&r) || has_nan(&r) {
+            return Err(format!("the integrand is singular at {x} = {v} inside the interval, so the integral does not converge"));
+        }
+        Ok(r)
+    };
     let end = |v: &Expr, dir: Dir| -> Result<Expr, String> {
         if has_infinity(v) {
             return limit(&f, x, v, Dir::Both);
         }
-        let direct = cancel(&subs(&f, x, v));
+        let direct = subs(&f, x, v);
         if !has_infinity(&direct) && !has_nan(&direct) {
             return Ok(direct);
         }
@@ -546,14 +567,104 @@ pub fn definite(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Result<Expr, String> 
     };
     let upper_left = !matches!(crate::eval::eval_const(&(b - a)), Ok(z) if z.re < 0.0);
     let (db, da) = if upper_left { (Dir::Left, Dir::Right) } else { (Dir::Right, Dir::Left) };
-    let r = cancel(&(end(b, db)? - end(a, da)?));
+    // F(b−) − F(p_m+) + Σ (F(p_k−) − F(p_(k−1)+)) + … − F(a+)
+    let mut parts = vec![end(b, db)?, end(a, da)?.neg()];
+    for p in &breaks {
+        parts.push(side(p, Dir::Left)?);
+        parts.push(side(p, Dir::Right)?.neg());
+    }
+    let r = Expr::add(parts);
     if has_nan(&r) {
         return Err("the integral has no limit at an endpoint (it oscillates)".into());
     }
     if has_infinity(&r) {
         return Err(format!("the integral diverges (it is {})", crate::algebra::simplify(&r)));
     }
-    Ok(crate::algebra::simplify(&r))
+    let r = crate::algebra::simplify(&r);
+    if crate::check::definite(e, x, a, b, &r) == Some(false) {
+        return Err(format!("the result {r} from the antiderivative {f} disagrees with numeric quadrature"));
+    }
+    Ok(r)
+}
+
+/// The points strictly inside `(lo, hi)` where the integrand `e` or its antiderivative `f`
+/// may be singular or jump: zeros of denominators and of the arguments of `log`, and the
+/// poles of `tan` (`cos(u) = 0`), with periodic families enumerated. Sorted, exact.
+fn breakpoints(e: &Expr, f: &Expr, x: &Expr, lo: f64, hi: f64) -> Result<Vec<Expr>, String> {
+    fn walk(e: &Expr, x: &Expr, out: &mut Vec<Expr>) {
+        if e.free_of(x) {
+            return;
+        }
+        match e.node() {
+            Node::Pow(b, p) if p.as_num().is_some_and(|n| n.is_negative()) => out.push(b.clone()),
+            Node::Fun(Func::Log, u) => out.push(u.clone()),
+            Node::Fun(Func::Tan, u) => out.push(Expr::fun(Func::Cos, u.clone())),
+            _ => {}
+        }
+        for c in e.args() {
+            walk(&c, x, out);
+        }
+    }
+    let mut zero_sets = Vec::new();
+    walk(e, x, &mut zero_sets);
+    walk(f, x, &mut zero_sets);
+    let mut pts: Vec<(f64, Expr)> = Vec::new();
+    let add = |v: f64, p: Expr, pts: &mut Vec<(f64, Expr)>| {
+        let tol = 1e-12 * (1.0 + v.abs());
+        if v > lo + tol && v < hi - tol && !pts.iter().any(|(w, _)| (w - v).abs() <= tol) {
+            pts.push((v, p));
+        }
+    };
+    let mut seen = Vec::new();
+    for d in zero_sets {
+        if seen.contains(&d) {
+            continue;
+        }
+        seen.push(d.clone());
+        let Ok(c) = crate::conditions::solve_conditions(std::slice::from_ref(&d), std::slice::from_ref(x)) else { continue };
+        for sol in c.solutions {
+            let s = &sol[0];
+            let params: Vec<&Expr> = c.parameters.iter().filter(|k| !s.free_of(k)).collect();
+            match params.as_slice() {
+                [] => {
+                    if let Ok(z) = crate::eval::eval_const(s) {
+                        if z.im.abs() < 1e-12 {
+                            add(z.re, s.clone(), &mut pts);
+                        }
+                    }
+                }
+                [k] => {
+                    // s(k) = s0 + c·k for integers k
+                    let at = |n: i128| crate::eval::eval_const(&subs(s, k, &Expr::int(n))).ok();
+                    let (Some(z0), Some(z1), Some(z2)) = (at(0), at(1), at(2)) else { continue };
+                    let c = z1.re - z0.re;
+                    if z0.im.abs() > 1e-12 || z1.im.abs() > 1e-12 || c == 0.0 || (z2.re - z0.re - 2.0 * c).abs() > 1e-9 * (1.0 + c.abs()) {
+                        continue;
+                    }
+                    let (k1, k2) = ((lo - z0.re) / c, (hi - z0.re) / c);
+                    let (k1, k2) = if k1 <= k2 { (k1, k2) } else { (k2, k1) };
+                    if !(k1.is_finite() && k2.is_finite()) {
+                        if k2 >= k1.ceil() {
+                            return Err(format!("the integrand has infinitely many singular points {s} in the interval"));
+                        }
+                        continue;
+                    }
+                    if k2 - k1 > 500.0 {
+                        return Err(format!("the integrand has too many singular points {s} in the interval"));
+                    }
+                    for n in (k1.ceil() as i128)..=(k2.floor() as i128) {
+                        let p = crate::algebra::simplify(&subs(s, k, &Expr::int(n)));
+                        if let Ok(z) = crate::eval::eval_const(&p) {
+                            add(z.re, p, &mut pts);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(pts.into_iter().map(|(_, p)| p).collect())
 }
 
 /// Whether `e` is known to have no elementary antiderivative: `p(x)·e^(q(x))` with
@@ -582,39 +693,6 @@ pub fn non_elementary(e: &Expr, x: &Expr) -> bool {
         }
     }
     matches!(e.node(), Node::Pow(b, k) if matches!(b.node(), Node::Fun(Func::Log, u) if u == x) && k.as_num() == Some(Num::int(-1)))
-}
-
-/// A real zero of a denominator of `e` strictly between `lo` and `hi`.
-fn interior_singularity(e: &Expr, x: &Expr, lo: f64, hi: f64) -> Option<Expr> {
-    let mut dens = Vec::new();
-    fn walk(e: &Expr, out: &mut Vec<Expr>) {
-        if let Node::Pow(b, p) = e.node() {
-            if p.as_num().is_some_and(|n| n.is_negative()) {
-                out.push(b.clone());
-            }
-        }
-        if let Node::Fun(Func::Log | Func::Tan, u) = e.node() {
-            out.push(u.clone()); // log(u) at u = 0 and tan only loosely
-        }
-        for c in e.args() {
-            walk(&c, out);
-        }
-    }
-    walk(e, &mut dens);
-    for d in dens {
-        if d.free_of(x) {
-            continue;
-        }
-        let Ok(roots) = crate::solve::solve(&d, x) else { continue };
-        for r in roots {
-            if let Ok(z) = crate::eval::eval_const(&r) {
-                if z.im.abs() < 1e-12 && z.re > lo + 1e-12 && z.re < hi - 1e-12 {
-                    return Some(r);
-                }
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]

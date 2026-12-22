@@ -678,6 +678,10 @@ impl Expr {
             }
         }
         if b.is_one() {
+            // 1^±Inf and 1^NaN are undefined (the 1^∞ indeterminate form)
+            if e.as_num().is_some_and(|n| !n.to_f64().is_finite()) {
+                return Expr::float(f64::NAN);
+            }
             return Expr::one();
         }
         match (b.node(), e.node()) {

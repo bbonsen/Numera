@@ -93,6 +93,9 @@ pub struct Interpreter {
     interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// `typeset on`: results are shown as typeset formulas (see [`crate::notebook::values`]).
     pub(crate) typeset_results: bool,
+    /// Assumptions on symbols (`assume(x > 0)`), installed while this interpreter runs so
+    /// that two interpreters on one thread do not share them.
+    assumptions: numera_sym::assume::Table,
 }
 
 impl Default for Interpreter {
@@ -125,6 +128,7 @@ impl Interpreter {
             func_origins: HashMap::new(),
             interrupt: Default::default(),
             typeset_results: false,
+            assumptions: Default::default(),
         };
         crate::builtins::register_all(&mut it);
         crate::numeric::register(&mut it);
@@ -207,7 +211,9 @@ impl Interpreter {
         let _installed = crate::interrupt::install(&self.interrupt);
         self.refresh_path();
         let origin = Rc::new(Origin { text: src.into(), file: None });
+        let outer = numera_sym::assume::swap_table(std::mem::take(&mut self.assumptions));
         let res = parse(src).and_then(|stmts| self.with_origin(origin, |it| it.exec_stmts(&stmts)));
+        self.assumptions = numera_sym::assume::swap_table(outer);
         self.frames.truncate(1);
         self.depth = 0;
         self.end_ctx.clear();
