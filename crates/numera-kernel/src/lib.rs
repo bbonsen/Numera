@@ -35,6 +35,30 @@ pub struct Kernel {
     /// Requests of the chat panel to model servers on this computer.
     ai: ai::Proxy,
     next_figure: u64,
+    /// Output of the `eval` that is running, for `eval_progress`.
+    live: LiveHandle,
+}
+
+/// Text printed by the `eval` that is running, so far. The front ends keep a copy of the
+/// handle and answer `eval_progress` with [`eval_progress`] on their own threads, while
+/// the kernel's thread runs the code (like `interrupt`).
+#[derive(Default)]
+pub struct LiveOutput {
+    text: String,
+    /// How much of `text` an `eval_progress` has given already.
+    sent: usize,
+    running: bool,
+}
+
+pub type LiveHandle = Arc<Mutex<LiveOutput>>;
+
+/// `eval_progress`: the text the running `eval` printed since the last call, and whether
+/// it is still running. The reply of `eval` itself still has all of its output.
+pub fn eval_progress(live: &LiveHandle) -> Json {
+    let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
+    let new = l.text.get(l.sent..).unwrap_or("").to_string();
+    l.sent = l.text.len();
+    json!({ "output": new, "running": l.running })
 }
 
 /// A simulation running on its own thread; `simulate_model_poll` reads its progress.
@@ -1008,7 +1032,7 @@ fn linearize_model(args: &Json, it: &mut Interpreter) -> Result<Json, String> {
 
 impl Kernel {
     pub fn new() -> Self {
-        Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1, ai: Default::default() }
+        Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1, ai: Default::default(), live: Default::default() }
     }
 
     /// Export cells with `{{name}}` in their text replaced by the values in the workspace.
@@ -1064,6 +1088,11 @@ impl Kernel {
         self.interp.interrupt_flag()
     }
 
+    /// The output of the running `eval` as it is printed, for [`eval_progress`].
+    pub fn live_output(&self) -> LiveHandle {
+        self.live.clone()
+    }
+
     pub fn variables(&self) -> Json {
         Json::Array(
             self.interp
@@ -1085,10 +1114,26 @@ impl Kernel {
                 self.interp.interrupt_flag().store(true, Ordering::Relaxed);
                 Ok(json!({}))
             }
+            // normally answered by the front end on its own thread (see `live_output`)
+            "eval_progress" => Ok(eval_progress(&self.live)),
             "eval" => {
                 let code = str_arg(args, "code")?;
                 self.interp.interactive = args.get("console").and_then(Json::as_bool).unwrap_or(false);
-                let (output, err) = self.interp.run(code);
+                // printed text is readable with eval_progress while the code runs
+                {
+                    let mut l = self.live.lock().unwrap_or_else(|e| e.into_inner());
+                    *l = LiveOutput { running: true, ..Default::default() };
+                }
+                let live = self.live.clone();
+                self.interp.set_output_sink(move |s| live.lock().unwrap_or_else(|e| e.into_inner()).text.push_str(s));
+                let (rest, err) = self.interp.run(code);
+                self.interp.clear_output_sink();
+                let output = {
+                    let mut l = self.live.lock().unwrap_or_else(|e| e.into_inner());
+                    l.running = false;
+                    l.sent = 0;
+                    std::mem::take(&mut l.text) + &rest
+                };
                 let figs = self.interp.take_figures();
                 let figures: Vec<String> = figs.iter().map(figures::screen_svg).collect();
                 // typeset formulas stay in the text; plots may open in their own window

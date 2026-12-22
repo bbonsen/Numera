@@ -1020,6 +1020,20 @@ impl<'a> Reader<'a> {
                 let texts = (0..n).map(|k| self.f.text(&t, raw.get(k * 16..).ok_or_else(|| bad("a text dataset is short"))?)).collect::<Result<Vec<_>>>()?;
                 Ok(Read_::Val(if n == 1 { Value::Str(texts[0].clone()) } else { numera_core::strings::value(rows, cols, texts) }))
             }
+            // int64/uint64 read exactly (beyond 2^53 a double is not)
+            (Dtype::Int { size: 8, signed, be }, _) if class.as_deref().and_then(NumClass::parse).is_some_and(NumClass::is_wide) => {
+                let c = class.as_deref().and_then(NumClass::parse).expect("a class");
+                let vals = (0..n_all)
+                    .map(|k| {
+                        let mut b: [u8; 8] = raw.get(k * 8..k * 8 + 8).ok_or_else(|| bad("a dataset is shorter than its size"))?.try_into().expect("8 bytes");
+                        if *be {
+                            b.reverse();
+                        }
+                        Ok(if *signed { i64::from_le_bytes(b) as i128 } else { u64::from_le_bytes(b) as i128 })
+                    })
+                    .collect::<Result<Vec<i128>>>()?;
+                Ok(Read_::Val(Value::Typed(Rc::new(numtype::TypedArray::from_exact(c, &mshape, vals)))))
+            }
             (Dtype::Int { .. } | Dtype::Float { .. }, _) => {
                 let m = Matrix::nd(&mshape, numbers(&t, &raw, t.size(), 0, n_all)?);
                 Ok(Read_::Val(if class.as_deref() == Some("logical") { Value::Bool(m.map(|x| (x != 0.0) as u8 as f64)) } else { class_value(class.as_deref(), m) }))
@@ -1314,6 +1328,11 @@ fn typed_node(t: &numtype::TypedArray) -> Node {
     let size = (t.class.bits() / 8) as usize;
     let (dt, data): (Vec<u8>, Vec<u8>) = match t.class {
         NumClass::Single => (dt_single(), m.data.iter().flat_map(|&x| (x as f32).to_le_bytes()).collect()),
+        // int64/uint64 exactly
+        c if c.is_wide() => (
+            dt_uint(8, c.is_signed()),
+            (0..m.data.len()).flat_map(|k| if c.is_signed() { (t.exact_at(k) as i64).to_le_bytes() } else { (t.exact_at(k) as u64).to_le_bytes() }).collect(),
+        ),
         c if c.is_signed() => (dt_uint(size as u32, true), m.data.iter().flat_map(|&x| (x as i64).to_le_bytes()[..size].to_vec()).collect()),
         _ => (dt_uint(size as u32, false), m.data.iter().flat_map(|&x| (x as u64).to_le_bytes()[..size].to_vec()).collect()),
     };

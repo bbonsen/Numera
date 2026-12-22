@@ -159,8 +159,14 @@ fn mx_of_class(c: NumClass) -> (u8, u32) {
     }
 }
 
-/// The bytes of numbers as an element type (little-endian).
-fn typed_bytes(c: NumClass, m: &Matrix) -> Vec<u8> {
+/// The bytes of numbers as an element type (little-endian); int64/uint64 exactly.
+fn typed_bytes(t: &numtype::TypedArray) -> Vec<u8> {
+    let (c, m) = (t.class, &t.m);
+    if c.is_wide() {
+        return (0..m.data.len())
+            .flat_map(|k| if c.is_signed() { (t.exact_at(k) as i64).to_le_bytes() } else { (t.exact_at(k) as u64).to_le_bytes() })
+            .collect();
+    }
     m.data
         .iter()
         .flat_map(|&x| match c {
@@ -204,8 +210,8 @@ fn matrix(d: &[u8], le: bool) -> Result<(String, Read_)> {
     let shape = if nd { dims.clone() } else { vec![rows, cols] };
     let out = match class {
         MX_DOUBLE..=MX_UINT64 => {
-            let (ty, re) = c.element()?.ok_or_else(|| bad("a matrix has no data"))?;
-            let mut re = numbers(ty, re, le)?;
+            let (ty, re_bytes) = c.element()?.ok_or_else(|| bad("a matrix has no data"))?;
+            let mut re = numbers(ty, re_bytes, le)?;
             re.resize(n, 0.0);
             let m = Matrix::nd(&shape, re);
             if f0 & FLAG_COMPLEX != 0 {
@@ -217,6 +223,24 @@ fn matrix(d: &[u8], le: bool) -> Result<(String, Read_)> {
             }
             let v = match class_of_mx(class) {
                 _ if f0 & FLAG_LOGICAL != 0 => Value::Bool(m),
+                // int64/uint64 data read exactly (beyond 2^53 a double is not)
+                Some(c) if c.is_wide() && matches!(ty, MI_INT64 | MI_UINT64) => {
+                    let mut vals: Vec<i128> = re_bytes
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|&a| {
+                            match (ty == MI_INT64, le) {
+                                (true, true) => i64::from_le_bytes(a) as i128,
+                                (true, false) => i64::from_be_bytes(a) as i128,
+                                (false, true) => u64::from_le_bytes(a) as i128,
+                                (false, false) => u64::from_be_bytes(a) as i128,
+                            }
+                        })
+                        .collect();
+                    vals.resize(n, 0);
+                    Value::Typed(Rc::new(numtype::TypedArray::from_exact(c, &shape, vals)))
+                }
                 Some(c) => numtype::typed(c, &m),
                 None => Value::Num(m),
             };
@@ -405,7 +429,7 @@ fn array(name: &str, v: &Value) -> Option<Vec<u8>> {
         Value::Typed(t) => {
             let (mx, mi) = mx_of_class(t.class);
             head_nd(&mut b, mx, 0, &t.m.dims());
-            element(&mut b, mi, &typed_bytes(t.class, &t.m));
+            element(&mut b, mi, &typed_bytes(t));
         }
         Value::Complex(z) => {
             head_nd(&mut b, MX_DOUBLE, FLAG_COMPLEX, &z.re.dims());

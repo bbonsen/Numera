@@ -56,3 +56,19 @@ fn simplify_fixed_expression() {
         2.0,
     );
 }
+
+#[test]
+fn user_function_calls() {
+    // 50,000 calls of a one-line function; about 0.15 s in a debug build
+    bench(
+        "user function calls",
+        "function y = sq(v)\n  y = v * v;\nend\ns = 0; for k = 1:50000, s = s + sq(k); end; if s ~= 50000 * 50001 * 100001 / 6, error(\"wrong sum\"); end",
+        3.0,
+    );
+}
+
+#[test]
+fn anonymous_function_calls() {
+    // 50,000 calls of an anonymous function with a captured value; about 0.1 s in a debug build
+    bench("anonymous function calls", "a = 1; f = @(v) v + a; s = 0; for k = 1:50000, s = f(s); end; if s ~= 50000, error(\"wrong sum\"); end", 2.0);
+}

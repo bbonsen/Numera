@@ -796,6 +796,9 @@ fn wrap_class_preserving(it: &mut Interpreter) {
                 if !a.iter().any(|v| matches!(v, Value::Typed(_))) {
                     return orig(it, a, nargout);
                 }
+                if let Some(out) = crate::int64::call(name, &a, nargout) {
+                    return out;
+                }
                 if let Some(out) = exact_builtin(it, name, &a, nargout, &orig) {
                     return out;
                 }

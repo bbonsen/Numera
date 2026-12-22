@@ -51,15 +51,27 @@ function stopRun() {
 // One request at a time, in order, so cells and console never interleave.
 let queue = Promise.resolve();
 // `console`: typed at the prompt, so `hold` and `subplot` go on with the last plot.
-function run(code, console = false) {
+// `onOutput(text)`: the text printed so far, a few times a second while the code runs
+// (`eval_progress` is answered at once, like `interrupt`); the reply has all of it.
+function run(code, console = false, onOutput = null) {
   const p = queue.then(async () => {
     setBusy(1);
+    let polling = !!onOutput;
+    let live = "";
+    (async () => {
+      while (polling) {
+        await new Promise((ok) => setTimeout(ok, 250));
+        const r = polling ? await call("eval_progress").catch(() => null) : null;
+        if (polling && r && r.output) onOutput((live += r.output));
+      }
+    })();
     try {
       const r = await call("eval", { code, console });
       renderVariables(r.variables);
       if (filesVisible()) listFiles();
       return r;
     } finally {
+      polling = false;
       setBusy(-1);
     }
   });
@@ -573,8 +585,14 @@ async function runCell(cell, all = false) {
   const doc = nb; // the tab may change while it runs
   if (!(await allowRun(doc))) return false;
   cell.el.classList.add("running");
+  // what the cell prints shows while it runs; its outputs are drawn again at the end
+  const showLive = (text) => {
+    const pre = document.createElement("pre");
+    pre.textContent = text.replace(/\n+$/, "");
+    $(".outputs", cell.el).replaceChildren(pre);
+  };
   try {
-    const r = await run(code);
+    const r = await run(code, false, showLive);
     lastInterrupted = !!r.error?.interrupted;
     cell.count = ++doc.counter;
     cell.output = r.output;
@@ -1256,9 +1274,17 @@ function consoleRun(code) {
 
 async function consoleRunNow(code) {
   logConsole("in", code);
+  // what the code prints shows while it runs, in one entry that the reply completes
+  let live = null;
+  const showLive = (text) => {
+    live = live || logConsole("out", "");
+    live.textContent = text.replace(/\n+$/, "");
+    $("#consoleLog").scrollTop = $("#consoleLog").scrollHeight;
+  };
   try {
-    const r = await run(code, true);
+    const r = await run(code, true, showLive);
     consoleRunNow.last = r;
+    if (live) live.remove();
     if (r.output) logConsole("out", r.output.replace(/\n+$/, ""));
     if (r.error) logConsole("err", r.error.message);
     refreshValueCells(); // text cells still waiting for a value

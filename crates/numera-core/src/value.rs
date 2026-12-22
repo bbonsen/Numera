@@ -9,7 +9,7 @@ use std::rc::Rc;
 #[derive(Debug, PartialEq)]
 pub enum Function {
     Named(String),
-    Anon { params: Vec<String>, body: Rc<Expr>, captured: HashMap<String, Value> },
+    Anon { params: Vec<String>, body: Rc<Expr>, captured: Rc<HashMap<String, Value>> },
 }
 
 /// A runtime value. Numeric and logical data are both `Num` (logical = 0/1),

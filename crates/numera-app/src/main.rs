@@ -17,7 +17,7 @@ use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 type Reply = Sender<Result<Json, String>>;
 
-struct KernelHandle(Mutex<Sender<(String, Json, Reply)>>, Arc<AtomicBool>);
+struct KernelHandle(Mutex<Sender<(String, Json, Reply)>>, Arc<AtomicBool>, numera_kernel::LiveHandle);
 
 fn spawn_kernel() -> KernelHandle {
     let (tx, rx) = channel::<(String, Json, Reply)>();
@@ -27,7 +27,7 @@ fn spawn_kernel() -> KernelHandle {
         .stack_size(64 * 1024 * 1024) // deep recursion in user code
         .spawn(move || {
             let mut kernel = Kernel::new();
-            let _ = flag_tx.send(kernel.interrupt_handle());
+            let _ = flag_tx.send((kernel.interrupt_handle(), kernel.live_output()));
             for (cmd, args, reply) in rx {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.handle(&cmd, &args)))
                     .unwrap_or_else(|_| Err("internal error in the kernel (please report this)".into()));
@@ -35,7 +35,8 @@ fn spawn_kernel() -> KernelHandle {
             }
         })
         .expect("failed to start kernel thread");
-    KernelHandle(Mutex::new(tx), flag_rx.recv().expect("kernel thread did not start"))
+    let (flag, live) = flag_rx.recv().expect("kernel thread did not start");
+    KernelHandle(Mutex::new(tx), flag, live)
 }
 
 #[tauri::command]
@@ -44,6 +45,10 @@ async fn kernel(cmd: String, args: Json, state: tauri::State<'_, KernelHandle>) 
         // the kernel's thread is busy with the code to stop
         state.1.store(true, Ordering::Relaxed);
         return Ok(Json::Object(Default::default()));
+    }
+    if cmd == "eval_progress" {
+        // the output of the running eval so far, read while the kernel's thread runs it
+        return Ok(numera_kernel::eval_progress(&state.2));
     }
     let (tx, rx) = channel();
     state.0.lock().map_err(|e| e.to_string())?.send((cmd, args, tx)).map_err(|e| e.to_string())?;

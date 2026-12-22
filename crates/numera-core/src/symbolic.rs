@@ -11,7 +11,6 @@ use crate::interp::Interpreter;
 use crate::matrix::Matrix;
 use crate::value::{Function, Value};
 use numera_sym::{self as cas, calculus, eval, Cmp, Expr, Func, Node, SymMatrix};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 // ------------------------------------------------------------------ value helpers
@@ -1037,7 +1036,7 @@ fn matlab_function(a: &[Value]) -> Result<Vec<Value>> {
     }
     let body = sym_matrix_to_ast(&f)?;
     let params = vars.iter().map(|v| v.as_sym().unwrap().to_string()).collect();
-    one(Value::Func(Rc::new(Function::Anon { params, body: Rc::new(body), captured: HashMap::new() })))
+    one(Value::Func(Rc::new(Function::Anon { params, body: Rc::new(body), captured: Default::default() })))
 }
 
 fn sym_builtin(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {

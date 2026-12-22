@@ -973,6 +973,12 @@ pub fn register_all(it: &mut Interpreter) {
     });
     it.register("sprintf", "sprintf(fmt, args...) — formatted string.\n  %tex puts a whole value in as LaTeX math ($…$ unless already inside math), e.g. sprintf('G(s) = %tex', G); %.3tex with three decimals.", |_, a, _| one(Value::Str(sprintf(&a)?)));
     it.register("num2str", "num2str(x) — number to string; num2str(x, n) — n significant digits; num2str(x, \"%.2f\") — with a format", |_, a, _| {
+        // int64/uint64 with every digit
+        if let (Some(Value::Typed(t)), None) = (a.first(), a.get(1)) {
+            if t.class.is_wide() {
+                return one(Value::Str((0..t.m.data.len()).map(|k| t.format_at(k)).collect::<Vec<_>>().join("  ")));
+            }
+        }
         let m = mat(&a, 0)?;
         if let Some(how) = a.get(1) {
             let fmt = match how {
@@ -1253,6 +1259,10 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
             // conversion (`sprintf('%d', 'a')` is 97): see below
             Value::Str(_) | Value::Char(_) => vals.push(v.clone()),
             Value::CharMat(_) => vals.push(Value::Char(v.to_matrix()?.data.iter().map(|&x| char::from_u32(x as u32).unwrap_or('?')).collect())),
+            // int64/uint64 elements stay exact for the integer conversions
+            Value::Typed(t) if t.class.is_wide() => {
+                vals.extend((0..t.m.data.len()).map(|k| Value::Typed(std::rc::Rc::new(crate::numtype::TypedArray::from_exact(t.class, &[1, 1], vec![t.exact_at(k)])))))
+            }
             Value::Num(_) | Value::Bool(_) | Value::Typed(_) | Value::Sparse(_) => vals.extend(v.to_matrix()?.data.into_iter().map(Value::scalar)),
             // the numbers in their own unit (%tex writes the unit too)
             Value::Quantity(q) => vals.extend(q.value.data.iter().map(|&x| Value::scalar(x))),
@@ -1377,6 +1387,15 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
                     v => char::from_u32(v.as_scalar()? as u32).map(String::from).unwrap_or_default(),
                 },
                 (_, Some(Value::Str(s))) => s.clone(),
+                ('d' | 'i' | 'u', Some(Value::Typed(t))) if t.class.is_wide() => t.exact_at(0).to_string(),
+                ('x' | 'X' | 'o', Some(Value::Typed(t))) if t.class.is_wide() && t.exact_at(0) >= 0 => {
+                    let n = t.exact_at(0);
+                    match conv {
+                        'x' => format!("{n:x}"),
+                        'X' => format!("{n:X}"),
+                        _ => format!("{n:o}"),
+                    }
+                }
                 ('d' | 'i' | 'u', Some(v)) => {
                     let x = v.as_scalar()?;
                     if x.fract() == 0.0 && x.is_finite() { format!("{}", x as i64) } else { sprintf_non_integer(x) }
