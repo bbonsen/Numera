@@ -4592,8 +4592,11 @@
     st.lin = { busy: true };
     renderResults();
     try {
-      const args = { model: st.model, op: ls.op, t: ls.t, name: ls.name || "linsys" };
+      const args = { model: st.model, op: ls.op, t: ls.t, name: ls.name || "linsys", path: st.path || "" };
       if (String(ls.ts).trim() !== "") args.ts = parseNum(String(ls.ts));
+      const sweep = TT.sweepArg(ls.sweep);
+      if (sweep?.error) throw new Error(sweep.error);
+      if (sweep) args.sweep = sweep;
       st.lin = await call("linearize_model", args);
     } catch (e) {
       st.lin = null;
@@ -4614,8 +4617,9 @@
     }
     const ts = el("input", { type: "text", value: String(ls.ts), size: "6", placeholder: "auto", title: "sample time of the result: empty = continuous for a continuous model, else the slowest rate; 0 = continuous" }, el("label", {}, form, "Ts [s] "));
     ts.onchange = () => { ls.ts = ts.value; };
-    const nm = el("input", { type: "text", value: ls.name, size: "8", title: "workspace variable for the system" }, el("label", {}, form, "Save as "));
+    const nm = el("input", { type: "text", value: ls.name, size: "8", title: "workspace variable for the system (a cell array of systems for a sweep)" }, el("label", {}, form, "Save as "));
     nm.onchange = () => { ls.name = nm.value.trim() || "linsys"; };
+    TT.sweepEditor(form, ls, { el, onchange: () => renderResults() });
     el("button", { class: "primary", onclick: () => linearizeModel() }, form, "Linearize");
     if (st.linError) { el("div", { class: "me-error" }, body, st.linError); return; }
     const r = st.lin;
@@ -4624,6 +4628,7 @@
       return;
     }
     if (r.busy) { el("div", { class: "empty" }, body, "Linearizing…"); return; }
+    if (r.sweep) return renderSweep(body, meta, r);
     const kind = r.ts > 0 ? `discrete, Ts = ${fmt(r.ts)} s` : "continuous";
     meta.title = meta.textContent = `${r.states.length} states · ${r.inputs.length} input${r.inputs.length === 1 ? "" : "s"} · ${r.outputs.length} output${r.outputs.length === 1 ? "" : "s"} · ${kind} · in the workspace as ${r.name}`;
     const grid = el("div", { class: "me-lin" }, body);
@@ -4647,6 +4652,32 @@
       el("pre", { class: "me-code" }, side, ["A", "B", "C", "D"].map((k) => `${k} =\n${mat(r.matrices[k.toLowerCase()]) || "  []"}`).join("\n\n"));
     }
     el("div", { class: "help" }, side, `Use it in the console, e.g. bode(${r.name}), margin(${r.name}), step(feedback(${r.name}, 1)).`);
+  }
+
+  /** The models of a sweep: one Bode diagram with a curve each, and a row each. */
+  function renderSweep(body, meta, r) {
+    const sw = r.sweep;
+    const kind = r.ts > 0 ? `discrete, Ts = ${fmt(r.ts)} s` : "continuous";
+    meta.title = meta.textContent = `${sw.points.length} models (${sw.kind === "charts" ? "one per combination of chart states" : `a grid of ${sw.names.join(", ")}`}) · ${kind} · in the workspace as ${r.name}{1…${sw.points.length}}`;
+    const grid = el("div", { class: "me-lin" }, body);
+    el("figure", { style: "margin:0" }, grid).innerHTML = r.figure; // Numera's own SVG renderer
+    const side = el("div", { class: "me-lin-info" }, grid);
+    const tbl = el("table", { class: "me-sweep-table" }, side);
+    const head = el("tr", {}, tbl);
+    for (const h of ["", sw.kind === "charts" ? "Active states" : "Point", "Gain margin", "Phase margin", "Poles"]) el("th", {}, head, h);
+    sw.points.forEach((p, k) => {
+      const tr = el("tr", {}, tbl);
+      el("td", {}, tr, String(k + 1));
+      el("td", { title: sw.kind === "charts" ? `${p.active.join(", ")}: first entered at t = ${fmt(p.entered)} s, linearized at ${fmt(p.t)} s` : p.label }, tr, p.label);
+      const m = p.margins;
+      el("td", {}, tr, !m ? "—" : m.gm_db === null ? "∞" : `${fmt(m.gm_db)} dB`);
+      el("td", {}, tr, !m ? "—" : m.pm === null ? "∞" : `${fmt(m.pm)}°`);
+      const ok = TT.stable(p.poles, r.ts);
+      el("td", { class: ok === "unstable" ? "unstable" : "", title: TT.polesText(p.poles, fmt) || "with internal delays" }, tr, ok || "—");
+    });
+    const notes = [...new Set(sw.points.flatMap((p) => p.notes))];
+    for (const n of notes) el("div", { class: "note" }, side, n);
+    el("div", { class: "help" }, side, `Use them in the console, e.g. bode(${r.name}{1}, ${r.name}{2}) or cellfun(@(s) max(real(pole(s))), ${r.name}).`);
   }
 
   /** How a real-time run kept up with the clock. */

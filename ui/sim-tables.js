@@ -263,7 +263,63 @@
     walk(m.blocks);
   }
 
-  const api = { check, cell, newTable, DTYPES, busTypeErrors, busWidth, renameUses, truthTableEditor, busTypesEditor, MAX_CONDITIONS };
+  // ------------------------------------------------------------ linearization sweeps
+  // ls.sweep: { kind: "none" | "params" | "charts", params: [{ name, values }] } (values: a
+  // Numera expression such as "[1 2 4]" or "linspace(1, 4, 5)", evaluated in the workspace)
+
+  /** The `sweep` argument of linearize_model, or { error }. Null for no sweep. */
+  function sweepArg(sw) {
+    if (!sw || sw.kind === "none" || !sw.kind) return null;
+    if (sw.kind === "charts") return "charts";
+    const params = {};
+    const rows = (sw.params || []).filter((p) => p.name.trim() || String(p.values).trim());
+    if (!rows.length) return { error: "Add a parameter to sweep: a workspace variable the model uses, and its values." };
+    for (const p of rows) {
+      const n = p.name.trim();
+      if (!IDENT.test(n)) return { error: `\`${n}\` is not a variable name.` };
+      if (n in params) return { error: `${n} is listed twice.` };
+      if (!String(p.values).trim()) return { error: `Give the values of ${n}, e.g. [1 2 4] or linspace(1, 4, 5).` };
+      params[n] = String(p.values).trim();
+    }
+    return { params };
+  }
+
+  /** The sweep settings in the Linear tab's form: none, a parameter grid or the chart states. */
+  function sweepEditor(box, ls, { el, onchange }) {
+    const sw = (ls.sweep ||= { kind: "none", params: [{ name: "", values: "" }] });
+    const sel = el("select", { title: "A set of linear models: one per point of a parameter grid, or per combination of active chart states" }, el("label", {}, box, "Sweep "));
+    for (const [v, t] of [["none", "none"], ["params", "parameters"], ["charts", "chart states"]]) el("option", { value: v }, sel, t);
+    sel.value = sw.kind;
+    sel.onchange = () => { sw.kind = sel.value; onchange(); };
+    if (sw.kind !== "params") return;
+    const grid = el("div", { class: "me-sweep" }, box);
+    sw.params.forEach((p, k) => {
+      const row = el("div", { class: "row" }, grid);
+      const n = el("input", { type: "text", value: p.name, size: "6", placeholder: "Kp", title: "a workspace variable the model's parameters use" }, row);
+      n.onchange = () => { p.name = n.value.trim(); };
+      el("span", {}, row, "=");
+      const v = el("input", { type: "text", value: p.values, size: "14", placeholder: "[1 2 4]", title: "its values: an expression such as [1 2 4] or linspace(1, 4, 5)" }, row);
+      v.onchange = () => { p.values = v.value; };
+      el("button", { class: "tt-x", title: "Remove this parameter", onclick: () => { sw.params.splice(k, 1); if (!sw.params.length) sw.params.push({ name: "", values: "" }); onchange(); } }, row, "×");
+    });
+    el("button", { title: "Sweep another parameter too (every combination)", onclick: () => { sw.params.push({ name: "", values: "" }); onchange(); } }, grid, "+ Parameter");
+  }
+
+  /** "-1.5 ± 2i" style text of poles [[re, im], …]; the largest real part decides stability. */
+  function polesText(poles, fmt) {
+    if (!poles) return "";
+    return poles.map(([re, im]) => (im ? `${fmt(re)} ${im < 0 ? "−" : "+"} ${fmt(Math.abs(im))}i` : fmt(re))).join(", ");
+  }
+  /** "stable", "marginal" (poles on the stability boundary, such as an integrator) or "unstable"; null without poles. */
+  function stable(poles, ts) {
+    if (!poles) return null;
+    const tol = 1e-9;
+    const d = poles.map(([re, im]) => (ts > 0 ? Math.hypot(re, im) - 1 : re));
+    const worst = d.reduce((a, b) => Math.max(a, b), -Infinity);
+    return worst > tol ? "unstable" : worst >= -tol ? "marginal" : "stable";
+  }
+
+  const api = { check, cell, newTable, DTYPES, busTypeErrors, busWidth, renameUses, truthTableEditor, busTypesEditor, MAX_CONDITIONS, sweepArg, sweepEditor, polesText, stable };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.NumeraSimTables = api;
 })(typeof window !== "undefined" ? window : globalThis);

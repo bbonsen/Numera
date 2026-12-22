@@ -50,3 +50,21 @@ test("bus types: widths, errors and renames", () => {
   assert.equal(m.blocks[0].bus_type, "Move");
   assert.equal(m.blocks[1].blocks[0].bus_type, "Move");
 });
+
+test("linearization sweeps: the argument for the kernel", () => {
+  assert.equal(T.sweepArg(undefined), null);
+  assert.equal(T.sweepArg({ kind: "none" }), null);
+  assert.equal(T.sweepArg({ kind: "charts" }), "charts");
+  assert.deepEqual(T.sweepArg({ kind: "params", params: [{ name: "Kp", values: " [1 2] " }, { name: "", values: "" }, { name: "tau", values: "linspace(0.1, 1, 3)" }] }), {
+    params: { Kp: "[1 2]", tau: "linspace(0.1, 1, 3)" },
+  });
+  assert.match(T.sweepArg({ kind: "params", params: [{ name: "", values: "" }] }).error, /Add a parameter/);
+  assert.match(T.sweepArg({ kind: "params", params: [{ name: "2k", values: "1" }] }).error, /not a variable name/);
+  assert.match(T.sweepArg({ kind: "params", params: [{ name: "k", values: "1" }, { name: "k", values: "2" }] }).error, /twice/);
+  assert.match(T.sweepArg({ kind: "params", params: [{ name: "k", values: "" }] }).error, /values of k/);
+  assert.equal(T.stable([[-1, 0], [-2, 3]], 0), "stable");
+  assert.equal(T.stable([[0, 0], [-10, 0]], 0), "marginal");
+  assert.equal(T.stable([[0.5, 0.9]], 0.1), "unstable");
+  assert.equal(T.stable(null, 0), null);
+  assert.equal(T.polesText([[-1, 2]], String), "-1 + 2i");
+});

@@ -342,6 +342,14 @@ pub fn load_model_setting(path_or_json: &str, it: &mut Interpreter, vars: &[(Str
         let text = std::fs::read_to_string(path_or_json).map_err(|e| format!("cannot read `{path_or_json}`: {e}"))?;
         (serde_json::from_str(&text).map_err(|e| format!("invalid model: {e}"))?, std::path::Path::new(path_or_json).parent().map(|p| p.to_path_buf()))
     };
+    prepare_model_setting(&mut v, it, base.as_deref(), vars)
+}
+
+/// [`prepare_model`] with workspace variables set after the model's `init` code (one point
+/// of a parameter sweep); `base` is the folder relative data files are in. The variables of
+/// `it` with those names are restored afterwards.
+pub fn prepare_model_setting(v: &serde_json::Value, it: &mut Interpreter, base: Option<&std::path::Path>, vars: &[(String, f64)]) -> Result<Model, String> {
+    let mut v = v.clone();
     let mut assign = String::new();
     for (name, x) in vars {
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.starts_with(|c: char| c.is_ascii_digit()) {
@@ -354,7 +362,7 @@ pub fn load_model_setting(path_or_json: &str, it: &mut Interpreter, vars: &[(Str
         obj.insert("init".into(), serde_json::Value::String(format!("{init}\n{assign}")));
     }
     let saved: Vec<(String, Option<Value>)> = vars.iter().map(|(n, _)| (n.clone(), it.get_var(n).cloned())).collect();
-    let r = prepare_model(&v, Some(&mut *it), base.as_deref());
+    let r = prepare_model(&v, Some(&mut *it), base);
     for (n, old) in saved {
         match old {
             Some(val) => it.set_var(&n, val),

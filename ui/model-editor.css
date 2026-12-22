@@ -347,3 +347,8 @@ body.model-window { display: block; }
 .me-bt th:nth-child(3) { width: 33%; }
 .me-bt th:nth-child(5) { width: 1.4em; }
 .me-bt td input, .me-bt td select { width: 100%; max-width: none; min-width: 0; box-sizing: border-box; padding-left: 3px; padding-right: 2px; }
+.me-sweep { display: flex; flex-direction: column; gap: 2px; }
+.me-sweep .row { display: flex; align-items: center; gap: 4px; }
+.me-sweep-table { border-collapse: collapse; font-size: 12px; margin-bottom: 6px; }
+.me-sweep-table th, .me-sweep-table td { padding: 1px 6px; text-align: left; white-space: nowrap; }
+.me-sweep-table td.unstable { color: #d9480f; font-weight: 600; }
