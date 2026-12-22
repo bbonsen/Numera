@@ -162,6 +162,13 @@ impl TypstWriter {
                     let _ = write!(o, "#link({})[{}];", typst_string(url), self.inlines(children));
                 }
                 Inline::Break => o.push_str(" \\\n"),
+                Inline::Ref { id, text, known: true } => {
+                    let _ = write!(o, "#link(label({}))[{}];", typst_string(id), markup(text));
+                }
+                Inline::Ref { text, .. } if !text.ends_with("??") => o.push_str(&markup(text)),
+                Inline::Ref { text, .. } => {
+                    let _ = write!(o, "#text(fill: rgb(\"#b00020\"))[{}];", markup(text));
+                }
                 Inline::Cite { cites, .. } => {
                     for c in cites {
                         let mut args = format!("label({})", typst_string(&c.key));
@@ -251,7 +258,15 @@ impl TypstWriter {
             Some((w, _)) if w < 500.0 => format!("{:.0}%", (w / 640.0 * 85.0).max(30.0)),
             _ => "85%".to_string(),
         };
-        format!("#figure(image({}, width: {width}, alt: {}))\n\n", typst_string(&name), typst_string(&f.alt))
+        let img = format!("image({}, width: {width}, alt: {})", typst_string(&name), typst_string(&f.alt));
+        match &f.caption {
+            // our own number, so that it matches the app and the other exports
+            Some(c) => {
+                let label = c.id.as_ref().map(|id| format!(" <{id}>")).unwrap_or_default();
+                format!("#figure({img}, caption: [{}], supplement: [Figure], numbering: (..n) => \"{}\"){label}\n\n", self.inlines(&c.text), c.number)
+            }
+            None => format!("#figure({img})\n\n"),
+        }
     }
 
     fn block(&mut self, b: &Block) {
@@ -266,6 +281,13 @@ impl TypstWriter {
                 let m = math(src, true);
                 if !m.is_empty() {
                     let _ = writeln!(self.out, "{m}\n");
+                }
+            }
+            Block::Equation { tex, number, id } => {
+                let m = math(tex, true);
+                if !m.is_empty() {
+                    let label = id.as_ref().map(|id| format!(" <{id}>")).unwrap_or_default();
+                    let _ = writeln!(self.out, "#[#set math.equation(numbering: (..n) => \"({number})\")\n{m}{label}]\n");
                 }
             }
             Block::Code(c) => {
@@ -423,12 +445,56 @@ pub(crate) mod tests {
     pub(crate) const BIB: &str = "@article{kalman1960, author = {Kalman, Rudolf E.}, title = {A New Approach to Linear Filtering and Prediction Problems}, journal = {Journal of Basic Engineering}, volume = 82, number = 1, pages = {35--45}, year = 1960}\n@book{astrom2008, author = {{\\AA}str{\\\"o}m, Karl Johan and Murray, Richard M.}, title = {Feedback Systems}, publisher = {Princeton University Press}, year = 2008}\n@inproceedings{doe:2020, author = {Jane Doe and John Roe}, title = {On {PID} Tuning}, booktitle = {Proc. Control Workshop}, year = 2020, pages = {1--8}}\n@misc{unused, title = {Never cited}, year = 2000}\n";
 
     pub(crate) fn paper(template: Option<crate::Template>) -> Document {
+        paper_in(template, PAPER)
+    }
+
+    /// The paper in an author-year citation style.
+    pub(crate) fn paper_apa() -> Document {
+        paper_in(None, &PAPER.replace("bibliography:", "citation-style: apa\nbibliography:"))
+    }
+
+    fn paper_in(template: Option<crate::Template>, source: &str) -> Document {
         let dir = std::env::temp_dir().join(format!("numera-doc-bib-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("refs.bib"), BIB).unwrap();
-        let mut doc = Document::from_markdown("paper", PAPER, &dir).with_options(crate::ExportOptions { include_code: true, template });
+        let mut doc = Document::from_markdown("paper", source, &dir).with_options(crate::ExportOptions { include_code: true, template });
         doc.load_bibliography(&[&dir]).unwrap();
         doc
+    }
+
+    /// A notebook with labelled figures and equations, as the app sends it.
+    pub(crate) fn xref_doc() -> Document {
+        use crate::ExportCell;
+        let plot = r##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect x="10" y="10" width="300" height="180" fill="none" stroke="#2563eb"/><path d="M10 190 L160 40 L310 120" fill="none" stroke="#dc2626"/></svg>"##.to_string();
+        let md = |s: &str| ExportCell { markdown: true, source: s.into(), ..Default::default() };
+        let cells = vec![
+            md("# Cross-references\n\nNewton's law @eq:newton and the energy [-@eq:energy] lead to @fig:step; see also @fig:bode and @eq:nope.\n\n$$F = m a$$ {#eq:newton}\n\n$$E = \\frac{1}{2} m v^2$$ {#eq:energy}"),
+            ExportCell { source: "%| label: fig:step\n%| caption: Step response of $G$\nstep(G)".into(), figures: vec![plot.clone()], ..Default::default() },
+            ExportCell { source: "%| label: eq:law\nshow('P = U I')".into(), figures: vec![numera_core::tex::display_svg("P = U I")], ..Default::default() },
+            ExportCell { source: "%| caption: A Bode plot\nbode(G)".into(), figures: vec![plot.clone(), plot], ..Default::default() },
+            md("The power law [@eq:law] holds; @fig:step is Figure 1 and the Bode plot is Figure 2.\n\n![Bode plot again](missing.svg){#fig:bode}"),
+        ];
+        Document::from_cells("xref", &cells)
+    }
+
+    #[test]
+    fn figures_equations_and_references() {
+        let doc = xref_doc();
+        assert!(doc.meta.problems.is_empty(), "{:?}", doc.meta.problems);
+        let (src, _) = to_typst(&doc);
+        assert!(src.contains("#link(label(\"eq:newton\"))[Equation (1)];"), "{src}");
+        assert!(src.contains("energy #link(label(\"eq:energy\"))[(2)];"), "{src}");
+        assert!(src.contains("#link(label(\"fig:step\"))[Figure 1];"), "{src}");
+        assert!(src.contains("\\@fig:nope??") || src.contains("\\@eq:nope??"), "{src}");
+        assert!(src.contains("#set math.equation(numbering: (..n) => \"(1)\")\n$ F = m a $ <eq:newton>]"), "{src}");
+        assert!(src.contains("numbering: (..n) => \"(3)\")\n$ P = U I $ <eq:law>]"), "{src}");
+        assert!(src.contains("caption: [Step response of $G$], supplement: [Figure], numbering: (..n) => \"1\") <fig:step>"), "{src}");
+        assert!(src.contains("caption: [A Bode plot], supplement: [Figure], numbering: (..n) => \"2\")\n"), "{src}");
+        assert!(!src.contains("%|"), "options are not printed");
+        let pdf = to_pdf(&doc).unwrap_or_else(|e| panic!("{e}\n\n{src}"));
+        if let Some(dir) = std::env::var_os("NUMERA_DOC_OUT") {
+            std::fs::write(std::path::Path::new(&dir).join("xref.pdf"), &pdf).unwrap();
+        }
     }
 
     #[test]
@@ -454,8 +520,7 @@ pub(crate) mod tests {
             }
         }
         // another citation style
-        let mut doc = paper(None);
-        doc.bib.as_mut().unwrap().style = Some("apa".into());
+        let doc = paper_apa();
         let pdf = to_pdf(&doc).unwrap_or_else(|e| panic!("apa: {e}"));
         if let Some(dir) = &out {
             std::fs::write(std::path::Path::new(dir).join("paper-apa.pdf"), &pdf).unwrap();

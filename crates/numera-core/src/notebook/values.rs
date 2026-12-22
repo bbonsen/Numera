@@ -284,6 +284,8 @@ impl NumFmt {
             "eng" => Style::Eng(prec),
             "si" => Style::Si(prec),
             "d" | "i" | "u" if prec.is_none() => Style::Int,
+            // a unit alone: `{{v:km/h}}` converts a quantity, keeps the number short
+            _ if crate::units::Unit::parse(spec).is_ok() => return Ok(NumFmt { style: Style::Short, unit: Some(spec.to_string()) }),
             _ => return Err(format!("`{token}` is not a number format: {FORMAT_HELP}")),
         };
         Ok(NumFmt { style, unit })
@@ -419,6 +421,9 @@ pub fn value_latex(v: &Value) -> Result<String, String> {
 /// matrices, text and string arrays, structs, cell arrays, tables, dates and durations, and
 /// linear systems (transfer functions, zero-pole-gain, state space, PID). Numbers follow `fmt`.
 pub fn value_latex_fmt(v: &Value, fmt: &NumFmt) -> Result<String, String> {
+    if let Value::Quantity(q) = v {
+        return crate::units::latex(q, fmt, |m, num| number_matrix(m, num));
+    }
     let tex = inner_latex(v, fmt, 0)?;
     Ok(match v {
         // a unit belongs after numbers, not after text or a whole struct
@@ -466,6 +471,7 @@ fn inner_latex(v: &Value, fmt: &NumFmt, depth: usize) -> Result<String, String> 
             Ok(crate::symbolic::latex(m))
         }
         Value::Num(m) | Value::Bool(m) => number_matrix(m, num),
+        Value::Quantity(q) => crate::units::latex(q, fmt, |m, num| number_matrix(m, num)),
         Value::Typed(t) => {
             let int = t.class.is_int() && fmt.style == Style::Short;
             number_matrix(&t.m, |x| if int { t.class.format(x) } else { num(x) })

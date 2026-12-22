@@ -18,6 +18,7 @@ pub mod data;
 pub mod stats;
 pub mod strings;
 pub mod time;
+pub mod units;
 pub mod tz;
 pub mod error;
 pub mod interp;

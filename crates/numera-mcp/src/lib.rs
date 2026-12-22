@@ -37,6 +37,8 @@ fn value_to_json(v: &Value) -> Json {
             if t.secs.is_scalar() { json!(texts[0]) } else { json!((0..t.secs.rows).map(|r| (0..t.secs.cols).map(|c| texts[c * t.secs.rows + r].clone()).collect::<Vec<_>>()).collect::<Vec<_>>()) }
         }
         Value::Func(f) => json!(f.describe()),
+        // the numbers in their unit, and the unit
+        Value::Quantity(q) => json!({ "value": value_to_json(&Value::Num(q.value.clone())), "unit": q.unit.text() }),
         Value::CharMat(m) => json!(numera_core::value::char_rows(m)),
         Value::Handle(h) => json!(numera_core::handles::describe(&h.borrow())),
         Value::Sys(s) => json!(s.display("").trim_end()),

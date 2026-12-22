@@ -166,6 +166,28 @@ fn saveas_and_exportgraphics_by_number() {
 }
 
 #[test]
+fn saveas_gcf_saves_a_formula_from_show() {
+    let dir = std::env::temp_dir().join(format!("numera-formula-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("a.svg"), dir.join("b.svg"));
+    let mut it = Interpreter::new();
+    let (_, err) = it.run(&format!("show('E = mc^2'); saveas(gcf, '{}')", a.display()));
+    assert!(err.is_none(), "{err:?}");
+    assert!(std::fs::read_to_string(&a).unwrap().contains("aria-label=\"E = mc^2\""), "the formula, not an empty figure");
+    assert_eq!(numbers(&it.take_figures()), [1], "gcf made no new figure");
+    // in the next cell too (the formula was taken for display)
+    let (_, err) = it.run(&format!("saveas(gcf, '{}')", b.display()));
+    assert!(err.is_none(), "{err:?}");
+    assert!(std::fs::read_to_string(&b).unwrap().contains("aria-label=\"E = mc^2\""));
+    assert!(it.take_figures().is_empty());
+    // with a plot, gcf is the plot
+    let (_, err) = it.run(&format!("plot(1:3); title('p'); show('x'); saveas(gcf, '{}')", b.display()));
+    assert!(err.is_none(), "{err:?}");
+    assert!(std::fs::read_to_string(&b).unwrap().contains(">p<"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn console_lines_draw_into_the_figure() {
     let mut it = Interpreter::new();
     it.interactive = true;

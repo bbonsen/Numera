@@ -136,6 +136,7 @@ impl Interpreter {
         crate::complex::register(&mut it);
         crate::symbolic::register(&mut it);
         crate::time::register(&mut it);
+        crate::units::register(&mut it);
         crate::stats::register_all(&mut it);
         crate::optim::register(&mut it);
         crate::numtype::register(&mut it);
@@ -770,6 +771,9 @@ impl Interpreter {
                     Value::Time(t) => (0..t.secs.cols)
                         .map(|c| t.with_secs(Matrix::col_vec((0..t.secs.rows).map(|r| t.secs.get(r, c)).collect())))
                         .collect(),
+                    Value::Quantity(q) => (0..q.value.cols)
+                        .map(|c| crate::units::quantity(Matrix::col_vec((0..q.value.rows).map(|r| q.value.get(r, c)).collect()), q.unit.clone()))
+                        .collect(),
                 };
                 for it in items {
                     self.set_var(var, it);
@@ -1011,6 +1015,7 @@ impl Interpreter {
                     crate::complex::complex_val(z.re.transpose(), im)
                 }
                 Value::Time(t) => t.with_secs(t.secs.transpose()),
+                Value::Quantity(q) => Value::Quantity(Rc::new(crate::units::Quantity { value: q.value.transpose(), unit: q.unit.clone() })),
                 // a char stays a char: 'abc'' is a 3×1 column of characters
                 v @ (Value::Char(_) | Value::CharMat(_)) => crate::value::char_value(&v.to_matrix()?.transpose()),
                 v if v.dims().len() > 2 => return Err(Error::msg("Transpose is not defined for arrays with more than two dimensions").hint("use permute(A, [2 1 3]) to swap the first two dimensions")),
@@ -1205,6 +1210,9 @@ impl Interpreter {
         if evaluated.iter().flatten().any(|v| matches!(v, Value::Sys(_))) {
             return crate::control::concat_values(&evaluated);
         }
+        if let Some(r) = crate::units::concat(&evaluated) {
+            return r;
+        }
         if let Some(r) = crate::time::concat(&evaluated) {
             return r;
         }
@@ -1294,6 +1302,9 @@ impl Interpreter {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
         if let Some(r) = crate::time::overload(self, name, &args, nargout) {
+            return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
+        }
+        if let Some(r) = crate::units::overload(self, name, &args, nargout) {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
         if let Some(r) = crate::control::overload(name, &args) {
@@ -1562,6 +1573,9 @@ impl Interpreter {
         if let Value::Time(t) = v {
             return self.index_time(t, args);
         }
+        if let Value::Quantity(q) = v {
+            return self.index_quantity(q, args);
+        }
         if let Value::Sym(s) = v {
             if !s.args.is_empty() {
                 // a symbolic function: f(2), y(0)
@@ -1610,7 +1624,7 @@ impl Interpreter {
             // borrowed, not copied: x(k) in a loop must not copy x
             Value::Bool(m) => (m, false, true),
             Value::Num(m) => (m, false, false),
-            Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) | Value::Handle(_) | Value::Typed(_) | Value::Sparse(_) => unreachable!(),
+            Value::Func(_) | Value::Sym(_) | Value::Cell(_) | Value::Struct(_) | Value::Complex(_) | Value::Handle(_) | Value::Typed(_) | Value::Sparse(_) | Value::Quantity(_) => unreachable!(),
             Value::Sys(g) => {
                 let (p, m) = g.io();
                 let idx = self.resolve_index(args, &[p, m])?;
@@ -1827,6 +1841,8 @@ impl Interpreter {
         match (&cur, &rhs) {
             (Some(Value::Strs(a)), _) => return self.assign_strings(Some(a), args, &rhs),
             (Some(Value::Time(t)), _) => return self.assign_time(Some(t), args, &rhs),
+            (Some(Value::Quantity(q)), _) => return self.assign_quantity(Some(q), args, &rhs),
+            (None, Value::Quantity(_)) => return self.assign_quantity(None, args, &rhs),
             (None, Value::Time(_)) => return self.assign_time(None, args, &rhs),
             (None, Value::Strs(_)) | (Some(Value::Str(_)), Value::Strs(_) | Value::Str(_)) => {
                 // new variable, or a string growing into a string array: `s(2) = "b"`
@@ -2093,6 +2109,9 @@ pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
     if let Some(r) = crate::time::binary(op, a, b) {
         return r;
     }
+    if let Some(r) = crate::units::binary(op, a, b) {
+        return r;
+    }
     if let Some(r) = crate::strings::binary(op, a, b) {
         return r;
     }
@@ -2182,7 +2201,7 @@ fn unary(op: UnOp, v: Value) -> Result<Value> {
         },
         UnOp::Neg if matches!(v, Value::Sys(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
         UnOp::Neg if matches!(v, Value::Sym(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
-        UnOp::Neg if matches!(v, Value::Complex(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
+        UnOp::Neg if matches!(v, Value::Complex(_) | Value::Quantity(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
         UnOp::Not if matches!(v, Value::Complex(_)) => binary(BinOp::Eq, &v, &Value::scalar(0.0))?,
         UnOp::Neg if matches!(&v, Value::Time(t) if t.kind == crate::time::TimeKind::Duration) => binary(BinOp::ElMul, &Value::scalar(-1.0), &v)?,
         // a number is negated where it is, without a copy

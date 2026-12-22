@@ -186,6 +186,7 @@ pub fn preview(v: &Value) -> String {
         }
         Value::Sym(m) => format!("{}×{} sym", m.rows, m.cols),
         Value::Sparse(sp) => format!("{}×{} sparse ({} non-zeros)", sp.rows, sp.cols, sp.nnz()),
+        Value::Quantity(q) => numera_core::units::summary(q),
         Value::Typed(t) if t.m.is_scalar() => format!("{} {}", t.class.name(), t.class.format(t.m.data[0])),
         Value::Typed(t) => format!("{} {}", dims_text(&t.m.dims()), t.class.name()),
         Value::Num(m) | Value::Bool(m) if m.is_nd() => format!("{} {}", dims_text(&m.dims()), v.type_name()),
@@ -209,6 +210,12 @@ pub fn preview(v: &Value) -> String {
 /// Markdown → HTML. Math is emitted as `<span class="math math-inline|math-display">`
 /// for KaTeX to typeset. Raw HTML in the source is shown as text, never executed.
 pub fn render_markdown(md: &str) -> String {
+    render_markdown_refs(md, None)
+}
+
+/// [`render_markdown`] with figure and equation labels numbered and `@fig:…`/`@eq:…` turned
+/// into links, by the notebook's numbering (`numera_doc::xref`).
+pub fn render_markdown_refs(md: &str, refs: Option<&numera_doc::xref::Refs>) -> String {
     // front matter at the top of a text cell: shown as the title block it becomes in exports
     if let (Some(meta), rest) = numera_doc::front::split(md) {
         let mut head = numera_doc::html::title_block(&meta, None, &mut Default::default());
@@ -227,7 +234,7 @@ pub fn render_markdown(md: &str) -> String {
         if !notes.is_empty() {
             head = head.replacen("</header>", &format!("<p class=\"front-notes\">{}</p>\n</header>", esc(&notes.join(" · "))), 1);
         }
-        return head + &render_markdown(rest);
+        return head + &render_markdown_refs(rest, refs);
     }
     let opts = Options::ENABLE_MATH | Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_TASKLISTS;
     let events = Parser::new_ext(md, opts).map(|e| match e {
@@ -235,21 +242,164 @@ pub fn render_markdown(md: &str) -> String {
         e => e,
     });
     let mut out = String::new();
-    html::push_html(&mut out, events);
+    match refs {
+        Some(r) => html::push_html(&mut out, xref_events(events.collect(), r).into_iter()),
+        None => html::push_html(&mut out, events),
+    }
     out
+}
+
+/// Labelled images become numbered figures with a caption, labelled display math gets its
+/// number, and references become links (`numera_doc::xref`).
+fn xref_events<'a>(events: Vec<Event<'a>>, refs: &numera_doc::xref::Refs) -> Vec<Event<'a>> {
+    use numera_doc::xref;
+    use pulldown_cmark::{CowStr, Tag, TagEnd};
+    // adjacent text as one event, so a reference or label is never split
+    let mut merged: Vec<Event> = Vec::with_capacity(events.len());
+    for e in events {
+        if let (Event::Text(t), Some(Event::Text(prev))) = (&e, merged.last_mut()) {
+            *prev = CowStr::from(format!("{prev}{t}"));
+            continue;
+        }
+        merged.push(e);
+    }
+    // a label at the start of the text after position `i`: the id and the text left after it
+    let label_after = |ev: &[Event], i: usize| -> Option<(String, String)> {
+        let Some(Event::Text(t)) = ev.get(i) else { return None };
+        let lead = t.len() - t.trim_start().len();
+        let (id, len) = xref::label_at(&t[lead..])?;
+        Some((id.to_string(), t[lead + len..].to_string()))
+    };
+    let mut out = Vec::with_capacity(merged.len());
+    let mut in_code = false;
+    let mut i = 0;
+    while i < merged.len() {
+        match &merged[i] {
+            Event::Start(Tag::CodeBlock(_)) => in_code = true,
+            Event::End(TagEnd::CodeBlock) => in_code = false,
+            Event::Start(Tag::Image { .. }) => {
+                let end = (i..merged.len()).find(|&k| matches!(merged[k], Event::End(TagEnd::Image))).unwrap_or(merged.len() - 1);
+                if let Some((id, rest)) = label_after(&merged, end + 1) {
+                    let mut img = String::new();
+                    html::push_html(&mut img, merged[i..=end].iter().cloned());
+                    let mut cap = String::new();
+                    html::push_html(&mut cap, merged[i + 1..end].iter().cloned());
+                    let caption = match refs.get(&id) {
+                        Some(t) if cap.is_empty() => t.text(),
+                        Some(t) => format!("{}: {cap}", t.text()),
+                        None => cap,
+                    };
+                    out.push(Event::Html(CowStr::from(format!(
+                        "<span class=\"figure\" id=\"{}\">{img}<span class=\"caption\">{caption}</span></span>",
+                        esc(&id)
+                    ))));
+                    if !rest.is_empty() {
+                        out.push(Event::Text(CowStr::from(rest)));
+                    }
+                    i = end + 2;
+                    continue;
+                }
+            }
+            Event::DisplayMath(m) => {
+                if let Some((id, rest)) = label_after(&merged, i + 1) {
+                    let number = refs.get(&id).map(|t| t.short()).unwrap_or_default();
+                    out.push(Event::Html(CowStr::from(format!(
+                        "<span class=\"equation\" id=\"{}\"><span class=\"math math-display\">{}</span><span class=\"eq-number\">{number}</span></span>",
+                        esc(&id),
+                        esc(m)
+                    ))));
+                    if !rest.is_empty() {
+                        out.push(Event::Text(CowStr::from(rest)));
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            Event::Text(t) if !in_code => {
+                if let Some(pieces) = xref::split_refs(t, refs) {
+                    for p in pieces {
+                        out.push(match &p {
+                            xref::Piece::Text(t) => Event::Text(CowStr::from(t.clone())),
+                            xref::Piece::Ref { id, target: Some(_), .. } => {
+                                Event::Html(CowStr::from(format!("<a class=\"xref\" href=\"#{}\">{}</a>", esc(id), esc(&p.shown()))))
+                            }
+                            xref::Piece::Ref { id, .. } => Event::Html(CowStr::from(format!(
+                                "<span class=\"md-missing\" title=\"no figure or equation has the label {}\">{}</span>",
+                                esc(id),
+                                esc(&p.shown())
+                            ))),
+                        });
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(merged[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// A notebook's figure and equation numbers as the app gets them from `cross_refs`: the
+/// labels (id → kind and number), the captions of code cells (by cell index), and problems.
+fn refs_json(refs: &numera_doc::xref::Refs) -> Json {
+    let targets: serde_json::Map<String, Json> =
+        refs.targets.iter().map(|(id, t)| (id.clone(), json!({ "kind": t.kind.name(), "number": t.number }))).collect();
+    let code: Vec<Json> = refs
+        .code
+        .iter()
+        .map(|c| {
+            let caption = render_markdown_refs(&c.caption, Some(refs));
+            let caption = caption.trim().trim_start_matches("<p>").trim_end_matches("</p>").to_string();
+            let target = numera_doc::xref::Target { kind: c.kind, number: c.number };
+            json!({ "cell": c.part, "kind": c.kind.name(), "number": c.number, "id": c.id, "label": target.text(), "tag": target.short(), "caption": caption })
+        })
+        .collect();
+    json!({ "targets": targets, "code": code, "problems": refs.problems })
+}
+
+/// The labels the app sends back with `render_markdown` (`targets` of [`refs_json`]).
+fn refs_from_json(v: &Json) -> numera_doc::xref::Refs {
+    use numera_doc::xref::{Kind, Refs, Target};
+    let mut r = Refs::default();
+    for (id, t) in v.as_object().into_iter().flatten() {
+        let kind = if t["kind"] == "equation" { Kind::Equation } else { Kind::Figure };
+        if let Some(n) = t["number"].as_u64() {
+            r.targets.insert(id.clone(), Target { kind, number: n as usize });
+        }
+    }
+    r
+}
+
+/// The figure and equation labels of a notebook given as cells (`kind`, `source`).
+fn scan_cells(cells: &[Json]) -> numera_doc::xref::Refs {
+    use numera_doc::xref::Part;
+    let mut sources: Vec<(bool, &str)> =
+        cells.iter().map(|c| (c.get("kind").and_then(Json::as_str) == Some("markdown"), c.get("source").and_then(Json::as_str).unwrap_or(""))).collect();
+    if let Some((true, first)) = sources.first_mut() {
+        *first = numera_doc::front::split(first).1;
+    }
+    let parts: Vec<Part> = sources.iter().map(|&(md, s)| if md { Part::Markdown(s) } else { Part::Code(s) }).collect();
+    numera_doc::xref::Refs::scan(&parts)
 }
 
 /// [`render_markdown`] with `{{name}}` replaced by the typeset value of `name` in the
 /// workspace. A name that cannot be shown becomes a hint (`<span class="md-missing">`, with the
 /// reason as its title) and is listed in the second result.
 pub fn render_markdown_values(md: &str, it: &Interpreter) -> (String, Vec<values::Problem>) {
-    render_markdown_with(md, |name| values::lookup(it, name))
+    render_markdown_with(md, None, |name| values::lookup(it, name))
 }
 
 /// [`render_markdown_values`] with any way of finding the LaTeX of a name.
-fn render_markdown_with(md: &str, latex_of: impl FnMut(&str) -> Result<String, String>) -> (String, Vec<values::Problem>) {
+fn render_markdown_with(
+    md: &str,
+    refs: Option<&numera_doc::xref::Refs>,
+    latex_of: impl FnMut(&str) -> Result<String, String>,
+) -> (String, Vec<values::Problem>) {
     let (text, problems) = values::substitute_with(md, values::Mode::App, latex_of);
-    let html = render_markdown(&text);
+    let html = render_markdown_refs(&text, refs);
     if !html.contains(values::HINT_OPEN) {
         return (html, problems);
     }
@@ -271,7 +421,7 @@ fn render_markdown_with(md: &str, latex_of: impl FnMut(&str) -> Result<String, S
 /// The `render_markdown` command with `values: true`. `pinned` holds the LaTeX a text cell
 /// got at its place in the notebook (name → LaTeX, as returned in `values` before): those names
 /// keep that value, the others are read from the workspace now.
-fn render_text_cell(text: &str, pinned: Option<&serde_json::Map<String, Json>>, it: &Interpreter) -> Json {
+fn render_text_cell(text: &str, pinned: Option<&serde_json::Map<String, Json>>, refs: Option<&numera_doc::xref::Refs>, it: &Interpreter) -> Json {
     let mut used = serde_json::Map::new();
     let mut latex_of = |name: &str| -> Result<String, String> {
         let tex = match pinned.and_then(|p| p.get(name)).and_then(Json::as_str) {
@@ -281,7 +431,7 @@ fn render_text_cell(text: &str, pinned: Option<&serde_json::Map<String, Json>>, 
         used.insert(name.to_string(), json!(tex));
         Ok(tex)
     };
-    let (html, problems) = render_markdown_with(text, &mut latex_of);
+    let (html, problems) = render_markdown_with(text, refs, &mut latex_of);
     // the text with the values in it, as exports write it
     let (baked, _) = values::substitute_with(text, values::Mode::Export, &mut latex_of);
     let problems: Vec<Json> = problems.iter().map(|p| json!({ "name": p.name, "message": p.message })).collect();
@@ -427,6 +577,23 @@ pub fn export_document_with(title: &str, cells: &[Json], format: &str, opts: num
     }
 }
 
+/// The keys a notebook cites (abstract and text cells), in order: an author-year style needs
+/// them all before the first citation is written (for 2020a, 2020b).
+fn cited_keys(meta: &numera_doc::Meta, cells: &[Json], bib: &numera_doc::Bibliography) -> Vec<String> {
+    let texts = meta.abstract_text.iter().map(String::as_str).chain(
+        cells.iter().filter(|c| c.get("kind").and_then(Json::as_str) == Some("markdown")).filter_map(|c| c.get("source").and_then(Json::as_str)),
+    );
+    let mut keys = Vec::new();
+    for t in texts {
+        for part in numera_doc::bib::split_citations(t, &|k| bib.has(k)) {
+            if let numera_doc::bib::Part::Cite(cites) = part {
+                keys.extend(cites.into_iter().map(|c| c.key));
+            }
+        }
+    }
+    keys
+}
+
 /// A standalone HTML document of a notebook, including outputs and figures.
 pub fn export_html(title: &str, cells: &[Json]) -> String {
     export_html_with(title, cells).unwrap_or_else(|e| format!("<!DOCTYPE html>\n<p>{}</p>", esc(&e)))
@@ -438,6 +605,7 @@ pub fn export_html_with(title: &str, cells: &[Json]) -> Result<String, String> {
     let mut body = String::new();
     let mut numbering = numera_doc::bib::Numbering::default();
     let mut bib = None;
+    let refs = scan_cells(cells);
     for (k, c) in cells.iter().enumerate() {
         let mut src = c.get("source").and_then(Json::as_str).unwrap_or("");
         match c.get("kind").and_then(Json::as_str) {
@@ -445,20 +613,25 @@ pub fn export_html_with(title: &str, cells: &[Json]) -> Result<String, String> {
                 if k == 0 {
                     if let (Some(meta), rest) = numera_doc::front::split(src) {
                         bib = numera_doc::load_bibliography(&meta, &[])?;
+                        if let Some(b) = &bib {
+                            numbering = numera_doc::bib::Numbering::new(b, &cited_keys(&meta, cells, b));
+                        }
                         body.push_str(&numera_doc::html::title_block(&meta, bib.as_ref(), &mut numbering));
                         src = rest;
                     }
                 }
-                let mut html = render_markdown(src);
+                let mut html = render_markdown_refs(src, Some(&refs));
                 if let Some(b) = &bib {
                     html = numera_doc::html::cite(&html, b, &mut numbering);
                 }
                 body.push_str(&format!("<section class=\"md\">{html}</section>\n"));
             }
             Some("code") => {
-                if !src.trim().is_empty() {
-                    body.push_str(&format!("<pre class=\"code\"><code>{}</code></pre>\n", esc(src)));
+                let code = numera_doc::xref::strip_options(src);
+                if !code.trim().is_empty() {
+                    body.push_str(&format!("<pre class=\"code\"><code>{}</code></pre>\n", esc(&code)));
                 }
+                let mut caption = refs.code_of(k).into_iter().next();
                 if let Some(o) = c.get("output").and_then(Json::as_str).filter(|o| !o.trim().is_empty()) {
                     body.push_str(&format!("<pre class=\"out\">{}</pre>\n", esc(o.trim_end())));
                 }
@@ -468,7 +641,21 @@ pub fn export_html_with(title: &str, cells: &[Json]) -> Result<String, String> {
                 for f in c.get("figures").and_then(Json::as_array).into_iter().flatten() {
                     // figures come from Numera's own SVG renderer (text is escaped there)
                     if let Some(svg) = f.as_str().filter(|s| s.starts_with("<svg")) {
-                        body.push_str(&format!("<figure>{svg}</figure>\n"));
+                        match caption.take() {
+                            Some(c) => {
+                                let target = numera_doc::xref::Target { kind: c.kind, number: c.number };
+                                let id = c.id.as_ref().map(|id| format!(" id=\"{}\"", esc(id))).unwrap_or_default();
+                                if c.kind == numera_doc::xref::Kind::Equation {
+                                    body.push_str(&format!("<figure class=\"equation\"{id}>{svg}<span class=\"eq-number\">{}</span></figure>\n", target.short()));
+                                } else {
+                                    let text = render_markdown_refs(&c.caption, Some(&refs));
+                                    let text = text.trim().trim_start_matches("<p>").trim_end_matches("</p>");
+                                    let sep = if text.is_empty() { "" } else { ": " };
+                                    body.push_str(&format!("<figure{id}>{svg}<figcaption>{}{sep}{text}</figcaption></figure>\n", target.text()));
+                                }
+                            }
+                            None => body.push_str(&format!("<figure>{svg}</figure>\n")),
+                        }
                     }
                 }
             }
@@ -492,6 +679,8 @@ pre.code {{ background: #f6f8fa; border: 1px solid #e5e7eb; }}
 pre.out {{ background: #fff; border-left: 3px solid #93c5fd; margin-top: -.5rem; }}
 pre.err {{ border-left-color: #f87171; color: #b91c1c; }}
 figure {{ margin: 1rem 0; text-align: center; }} figure svg {{ max-width: 100%; height: auto; }}
+figcaption, .figure .caption {{ display: block; font-size: .92rem; margin-top: .3rem; }} .figure {{ display: block; text-align: center; margin: 1rem 0; }} .figure img {{ max-width: 100%; }}
+.equation {{ display: flex; align-items: center; }} .equation > :first-child {{ flex: 1; }} .eq-number {{ margin-left: 1rem; }} a.xref {{ color: inherit; }}
 table {{ border-collapse: collapse; }} td, th {{ border: 1px solid #d1d5db; padding: .3rem .6rem; }}
 .title-block {{ text-align: center; margin-bottom: 2rem; }} .title-block .subtitle {{ font-size: 1.2rem; margin: -.5rem 0 .5rem; }}
 .title-block .abstract {{ text-align: left; font-size: .92rem; margin: 1rem 2rem 0; }} .references .reference {{ padding-left: 2em; text-indent: -2em; }}
@@ -984,10 +1173,16 @@ impl Kernel {
             }
             "render_markdown" => {
                 let text = str_arg(args, "text")?;
+                // `refs`: the labels from `cross_refs`, to number figures and equations
+                let refs = args.get("refs").filter(|r| r.is_object()).map(refs_from_json);
                 if !args.get("values").and_then(Json::as_bool).unwrap_or(false) {
-                    return Ok(json!({ "html": render_markdown(text) }));
+                    return Ok(json!({ "html": render_markdown_refs(text, refs.as_ref()) }));
                 }
-                Ok(render_text_cell(text, args.get("pinned").and_then(Json::as_object), &self.interp))
+                Ok(render_text_cell(text, args.get("pinned").and_then(Json::as_object), refs.as_ref(), &self.interp))
+            }
+            "cross_refs" => {
+                let cells = args.get("cells").and_then(Json::as_array).ok_or("`cells` must be an array")?;
+                Ok(refs_json(&scan_cells(cells)))
             }
             "list_dir" => list_dir(args.get("path").and_then(Json::as_str), args.get("show_hidden").and_then(Json::as_bool).unwrap_or(false)),
             "open_notebook" => {
@@ -1523,6 +1718,35 @@ mod tests {
     }
 
     #[test]
+    fn figure_and_equation_references() {
+        let mut k = Kernel::new();
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"></svg>";
+        let cells = json!([
+            { "kind": "markdown", "source": "See @fig:step, [@eq:e] and [-@eq:e], not @fig:none or `@fig:step`.\n\n$$E = mc^2$$ {#eq:e}\n\n![A *photo*](p.png){#fig:photo}" },
+            { "kind": "code", "source": "%| label: fig:step\n%| caption: Step of $G$\nplot(1)", "output": "", "figures": [svg] },
+        ]);
+        let refs = k.handle("cross_refs", &json!({ "cells": cells })).unwrap();
+        assert_eq!(refs["targets"]["eq:e"], json!({ "kind": "equation", "number": 1 }));
+        assert_eq!(refs["targets"]["fig:photo"]["number"], 1);
+        assert_eq!(refs["targets"]["fig:step"]["number"], 2);
+        let code = &refs["code"][0];
+        assert_eq!((code["cell"].as_u64(), code["label"].as_str()), (Some(1), Some("Figure 2")));
+        assert!(code["caption"].as_str().unwrap().starts_with("Step of <span class=\"math math-inline\">G</span>"), "{code}");
+        let text = cells[0]["source"].as_str().unwrap();
+        let html = k.handle("render_markdown", &json!({ "text": text, "values": true, "refs": refs["targets"] })).unwrap()["html"].as_str().unwrap().to_string();
+        assert!(html.contains(r##"See <a class="xref" href="#fig:step">Figure 2</a>, <a class="xref" href="#eq:e">Equation (1)</a> and <a class="xref" href="#eq:e">(1)</a>"##), "{html}");
+        assert!(html.contains(r#"<span class="md-missing" title="no figure or equation has the label fig:none">@fig:none??</span>"#), "{html}");
+        assert!(html.contains("<code>@fig:step</code>"), "{html}");
+        assert!(html.contains(r#"<span class="equation" id="eq:e"><span class="math math-display">E = mc^2</span><span class="eq-number">(1)</span></span>"#), "{html}");
+        assert!(html.contains(r#"<span class="figure" id="fig:photo"><img src="p.png" alt="A photo" /><span class="caption">Figure 1: A <em>photo</em></span></span>"#), "{html}");
+        let page = export_html_with("x", cells.as_array().unwrap()).unwrap();
+        assert!(page.contains("<figure id=\"fig:step\"><svg") && page.contains("<figcaption>Figure 2: Step of <span class=\"math math-inline\">G</span></figcaption>"), "{page}");
+        assert!(page.contains("<code>plot(1)</code>") && !page.contains("%|"), "{page}");
+        // without labels the old output stays
+        assert_eq!(render_markdown_refs("x @fig:a", Some(&Default::default())), "<p>x <span class=\"md-missing\" title=\"no figure or equation has the label fig:a\">@fig:a??</span></p>\n");
+    }
+
+    #[test]
     fn export_with_front_matter_template_and_bibliography() {
         let dir = std::env::temp_dir().join(format!("numera_bib_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1533,9 +1757,14 @@ mod tests {
         let cells = cells.as_array().unwrap();
         let html = export_html_with("N", cells).unwrap();
         assert!(html.contains("<h1 class=\"title\">Notes on <span class=\"math math-inline\">\\zeta</span></h1>"), "{html}");
-        assert!(html.contains("As in <a class=\"cite\" href=\"#ref-1\">[1, p. 3]</a>"), "{html}");
+        assert!(html.contains("As in <a class=\"cite\" href=\"#ref-ogata\">[1, p. 3]</a>"), "{html}");
         assert!(html.contains("[1] K. Ogata, <em>Modern Control Engineering</em>. Prentice Hall, 2010."), "{html}");
         assert!(!html.contains("bibliography:"));
+        // an author-year style
+        let apa = json!([{ "kind": "markdown", "source": cells[0]["source"].as_str().unwrap().replace("template:", "citation-style: apa\ntemplate:") }]);
+        let html = export_html_with("N", apa.as_array().unwrap()).unwrap();
+        assert!(html.contains("As in <a class=\"cite\" href=\"#ref-ogata\">(Ogata, 2010, p. 3)</a>"), "{html}");
+        assert!(html.contains("class=\"reference\">Ogata, K. (2010). <em>Modern Control Engineering</em>. Prentice Hall.</p>"), "{html}");
         let pdf = export_document_with("N", cells, "pdf", numera_doc::ExportOptions { include_code: true, template: None }).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
         let odt = export_document_with("N", cells, "odt", numera_doc::ExportOptions { include_code: true, template: Some(numera_doc::Template::Report) }).unwrap();

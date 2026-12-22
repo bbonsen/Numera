@@ -812,7 +812,7 @@ pub fn register_all(it: &mut Interpreter) {
             }
             crate::arity::at_most("latex", 2, a.len())?;
             let fmt = match a.get(1) {
-                Some(f) if is_format_arg(f.as_str()?) => NumFmt::parse(f.as_str()?).map_err(Error::msg)?,
+                Some(f) if matches!(v, Value::Quantity(_)) || is_format_arg(f.as_str()?) => NumFmt::parse(f.as_str()?).map_err(Error::msg)?,
                 Some(var) => return one(Value::Str(crate::tex::latex_poly(&v.to_matrix()?.data, var.as_str()?))),
                 None => NumFmt::default(),
             };
@@ -872,6 +872,7 @@ pub fn register_all(it: &mut Interpreter) {
             Value::Sys(s) => s.display(""),
             Value::Table(t) => t.display(""),
             Value::Complex(z) => crate::complex::plain(z),
+            Value::Quantity(q) => crate::units::disp(q),
             v @ (Value::Struct(_) | Value::Cell(_)) => {
                 let d = v.display("");
                 d.split_once('\n').map_or(d.clone(), |(_, rest)| rest.to_string())
@@ -1169,6 +1170,8 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
         match v {
             Value::Str(_) => vals.push(v.clone()),
             Value::Num(_) | Value::Bool(_) | Value::Typed(_) | Value::Char(_) | Value::CharMat(_) | Value::Sparse(_) => vals.extend(v.to_matrix()?.data.into_iter().map(Value::scalar)),
+            // the numbers in their own unit (%tex writes the unit too)
+            Value::Quantity(q) => vals.extend(q.value.data.iter().map(|&x| Value::scalar(x))),
             // only %tex can use these (and %s gives a clear error)
             other => match other.to_matrix() {
                 Ok(m) if !matches!(other, Value::Complex(_)) => vals.extend(m.data.into_iter().map(Value::scalar)),

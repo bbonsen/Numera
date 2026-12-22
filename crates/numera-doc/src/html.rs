@@ -88,10 +88,8 @@ pub fn cite(html: &str, bib: &Bibliography, n: &mut Numbering) -> String {
                 match part {
                     bib::Part::Text(t) => out.push_str(&t),
                     bib::Part::Cite(cites) => {
-                        let first = cites[0].key.clone();
                         let label = n.text(&cites, bib);
-                        let num = n.number(&first);
-                        let _ = write!(out, "<a class=\"cite\" href=\"#ref-{num}\">{}</a>", esc(&label));
+                        let _ = write!(out, "<a class=\"cite\" href=\"#ref-{}\">{}</a>", esc(&cites[0].key), esc(&label));
                     }
                 }
             }
@@ -109,9 +107,9 @@ pub fn references(bib: &Bibliography, n: &Numbering) -> String {
         return String::new();
     }
     let mut o = format!("<section class=\"references\">\n<h2>{}</h2>\n", esc(&bib.title));
-    for (i, key) in n.order.iter().enumerate() {
-        let Some(e) = bib.entry(key) else { continue };
-        let body: String = bib::format_entry(e)
+    for key in n.reference_order(bib) {
+        let Some((before, runs)) = n.reference(&key, bib) else { continue };
+        let body: String = runs
             .into_iter()
             .map(|r| match r {
                 bib::Run::Plain(t) => esc(&t),
@@ -119,7 +117,7 @@ pub fn references(bib: &Bibliography, n: &Numbering) -> String {
                 bib::Run::Link(u) => format!("<a href=\"{0}\">{0}</a>", esc(&u)),
             })
             .collect();
-        let _ = writeln!(o, "<p id=\"ref-{}\" class=\"reference\">[{}] {body}</p>", i + 1, i + 1);
+        let _ = writeln!(o, "<p id=\"ref-{}\" class=\"reference\">{}{body}</p>", esc(&key), esc(&before));
     }
     o.push_str("</section>\n");
     o
@@ -136,14 +134,38 @@ mod tests {
         let (meta, _) = crate::front::split(crate::pdf::tests::PAPER);
         let head = title_block(&meta.unwrap(), Some(&bib), &mut n);
         assert!(head.contains("<h1 class=\"title\">Damping of a <span class=\"math math-inline\">2</span>-mass system</h1>"), "{head}");
-        assert!(head.contains("results <a class=\"cite\" href=\"#ref-1\">[1]</a>."), "{head}");
+        assert!(head.contains("results <a class=\"cite\" href=\"#ref-kalman1960\">[1]</a>."), "{head}");
         let html = "<p>See [@astrom2008, p. 3] and @kalman1960, not <code>[@astrom2008]</code> or <span class=\"math math-inline\">@x</span>.</p>";
         let out = cite(html, &bib, &mut n);
         assert_eq!(
             out,
-            "<p>See <a class=\"cite\" href=\"#ref-2\">[2, p. 3]</a> and <a class=\"cite\" href=\"#ref-1\">R. E. Kalman [1]</a>, not <code>[@astrom2008]</code> or <span class=\"math math-inline\">@x</span>.</p>"
+            "<p>See <a class=\"cite\" href=\"#ref-astrom2008\">[2, p. 3]</a> and <a class=\"cite\" href=\"#ref-kalman1960\">R. E. Kalman [1]</a>, not <code>[@astrom2008]</code> or <span class=\"math math-inline\">@x</span>.</p>"
         );
         let refs = references(&bib, &n);
-        assert!(refs.contains("<p id=\"ref-2\" class=\"reference\">[2] K. J. Åström and R. M. Murray, <em>Feedback Systems</em>."), "{refs}");
+        assert!(refs.contains("<p id=\"ref-astrom2008\" class=\"reference\">[2] K. J. Åström and R. M. Murray, <em>Feedback Systems</em>."), "{refs}");
+    }
+
+    #[test]
+    fn author_year_citations() {
+        let src = format!("{}@article{{kalman1960b, author = {{Kalman, R. E.}}, title = {{Contributions to the theory of optimal control}}, journal = {{Bol. Soc. Mat. Mexicana}}, volume = 5, pages = {{102--119}}, year = 1960}}\n@techreport{{nasa, title = {{Apollo Guidance}}, institution = {{NASA}}, number = {{TR-1}}, year = 1969}}\n", crate::pdf::tests::BIB);
+        let mut bib = Bibliography::parse("refs.bib", &src);
+        bib.style = Some("apa".into());
+        let cited: Vec<String> = ["kalman1960", "astrom2008", "doe:2020", "kalman1960b", "nasa"].map(String::from).to_vec();
+        let mut n = Numbering::new(&bib, &cited);
+        assert!(n.is_author_year());
+        let html = "<p>As @kalman1960 showed [@astrom2008, p. 3; @doe:2020], and [@kalman1960b; @nasa].</p>";
+        let out = cite(html, &bib, &mut n);
+        assert_eq!(
+            out,
+            "<p>As <a class=\"cite\" href=\"#ref-kalman1960\">Kalman (1960a)</a> showed <a class=\"cite\" href=\"#ref-astrom2008\">(Åström &amp; Murray, 2008, p. 3; Doe &amp; Roe, 2020)</a>, and <a class=\"cite\" href=\"#ref-kalman1960b\">(Kalman, 1960b; Apollo Guidance, 1969)</a>.</p>"
+        );
+        let refs = references(&bib, &n);
+        let order: Vec<&str> = refs.lines().filter_map(|l| l.strip_prefix("<p id=\"ref-")).map(|l| &l[..l.find('"').unwrap()]).collect();
+        assert_eq!(order, ["nasa", "astrom2008", "doe:2020", "kalman1960", "kalman1960b"]);
+        assert!(refs.contains("class=\"reference\">Kalman, R. E. (1960a). A New Approach to Linear Filtering and Prediction Problems. <em>Journal of Basic Engineering</em>, <em>82</em>(1), 35–45.</p>"), "{refs}");
+        assert!(refs.contains("class=\"reference\">Åström, K. J., &amp; Murray, R. M. (2008). <em>Feedback Systems</em>. Princeton University Press.</p>"), "{refs}");
+        assert!(refs.contains("class=\"reference\">Doe, J., &amp; Roe, J. (2020). On PID Tuning. In <em>Proc. Control Workshop</em> (pp. 1–8).</p>"), "{refs}");
+        assert!(refs.contains("class=\"reference\"><em>Apollo Guidance</em> (Report No. TR-1). (1969). NASA.</p>"), "{refs}");
+        assert!(!crate::bib::is_author_year(Some("ieee")) && crate::bib::is_author_year(Some("chicago-author-date")));
     }
 }

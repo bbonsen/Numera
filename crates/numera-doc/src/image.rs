@@ -106,7 +106,7 @@ pub(crate) fn document_figure(f: &crate::Figure) -> Vec<u8> {
 /// outlines with the same fonts as the PNG, so both look like the figure in the app
 /// (Typst would otherwise set it in its own bundled serif fonts).
 pub fn figure_pdf(svg: &str) -> Result<Vec<u8>, String> {
-    let fig = crate::Figure { data: svg.as_bytes().to_vec(), format: crate::ImageFormat::Svg, alt: String::new() };
+    let fig = crate::Figure { data: svg.as_bytes().to_vec(), format: crate::ImageFormat::Svg, alt: String::new(), caption: None };
     let (w, h) = fig.pixel_size().unwrap_or((640.0, 400.0));
     let svg = outline_text(svg)?;
     // CSS pixels are 3/4 of a point
@@ -129,10 +129,10 @@ mod tests {
     fn document_figures_have_outlined_text() {
         let svg = figure_svg();
         assert!(svg.contains("<text"));
-        let f = crate::Figure { data: svg.into_bytes(), format: crate::ImageFormat::Svg, alt: String::new() };
+        let f = crate::Figure { data: svg.into_bytes(), format: crate::ImageFormat::Svg, alt: String::new(), caption: None };
         let out = String::from_utf8(document_figure(&f)).unwrap();
         assert!(!out.contains("<text") && out.contains("<path"), "text became outlines");
-        let png = crate::Figure { data: vec![1, 2, 3], format: crate::ImageFormat::Png, alt: String::new() };
+        let png = crate::Figure { data: vec![1, 2, 3], format: crate::ImageFormat::Png, alt: String::new(), caption: None };
         assert_eq!(document_figure(&png), vec![1, 2, 3]);
     }
 

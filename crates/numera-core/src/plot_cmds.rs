@@ -42,6 +42,9 @@ pub struct PlotState {
     /// replacing what it shows (or adding to it under `hold on`), until another `figure` or
     /// `close`. Without it every plot makes a figure of its own.
     selected: Option<usize>,
+    /// The last formula made by `show()` and already taken for display: with no plot,
+    /// `saveas(gcf, …)` in a later cell or console line saves it.
+    last_formula: Option<Figure>,
 }
 
 /// Is this a figure nothing was drawn into yet (`figure(2)` alone)? It is kept, but not shown.
@@ -179,6 +182,9 @@ impl Interpreter {
         st.live = 0;
         figs.sort_by_key(|f| f.number);
         st.shown.extend(figs.iter().filter(|f| f.math.is_none()).cloned());
+        if let Some(f) = figs.iter().rev().find(|f| f.math.is_some()) {
+            st.last_formula = Some(f.clone());
+        }
         while st.shown.len() > KEEP_SHOWN {
             // the selected figure stays, however old
             let Some(i) = st.shown.iter().position(|f| Some(f.number) != st.selected) else { break };
@@ -225,6 +231,13 @@ impl Interpreter {
             return Some(n);
         }
         self.figures.iter().rev().find(|f| f.math.is_none()).or_else(|| self.shown_figure()).map(|f| f.number)
+    }
+
+    /// The figure `gcf` and `saveas` mean: the current plot, or with no plot the last formula
+    /// made by `show()`, so that `show(…); saveas(gcf, "f.png")` saves the formula.
+    fn current_figure_or_formula(&self) -> Option<usize> {
+        self.current_figure_number()
+            .or_else(|| self.figures.iter().rev().find(|f| f.math.is_some()).or(self.plot_state.last_formula.as_ref()).map(|f| f.number))
     }
 
     /// `figure(n)`: make figure `n` current, creating it (empty) if there is none; `figure`
@@ -284,6 +297,7 @@ impl Interpreter {
         self.figures.retain(|f| f.math.is_some());
         let st = &mut self.plot_state;
         st.shown.clear();
+        st.last_formula = None;
         st.selected = None;
         st.current = None;
         st.live = 0;
@@ -1237,9 +1251,9 @@ fn check_size(w: f64, h: f64) -> Result<()> {
 /// `number`, or the current one.
 fn save_figure(it: &mut Interpreter, number: Option<usize>, path: &str, format: Option<ImageFormat>, dpi: Option<f64>) -> Result<()> {
     let n = number
-        .or_else(|| it.current_figure_number())
+        .or_else(|| it.current_figure_or_formula())
         .ok_or_else(|| Error::msg("there is no figure to save yet").hint("make a plot first, e.g. plot(x, y)"))?;
-    let fig = it.figures.iter().chain(&it.plot_state.shown).find(|f| f.number == n).ok_or_else(|| no_figure(n))?;
+    let fig = it.figures.iter().chain(&it.plot_state.shown).chain(&it.plot_state.last_formula).find(|f| f.number == n).ok_or_else(|| no_figure(n))?;
     let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).and_then(ImageFormat::parse);
     let format = format.or(ext).unwrap_or(ImageFormat::Png);
     // a file name without an extension gets the format's
@@ -1264,7 +1278,10 @@ fn figure_number(v: &Value) -> Result<usize> {
 
 fn register_export(it: &mut Interpreter) {
     it.register("gcf", "gcf — the number of the current figure, for figure(n), saveas and exportgraphics (made, empty, if there is none);\n  f = plot(...) and f = figure(...) give it too", |it, _, _| {
-        let n = it.current_or_new_figure();
+        let n = match it.current_figure_or_formula() {
+            Some(n) => n,
+            None => it.current_or_new_figure(),
+        };
         Ok(vec![Value::scalar(n as f64)])
     });
     it.register(
