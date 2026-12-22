@@ -154,7 +154,8 @@ pub fn reads(solver: &str) -> String {
 }
 
 /// Graphical functions with vector inputs and outputs that read the time: `mix` returns a
-/// vector and a scalar; in Hold it is called in place (`q = mix(q, -1)`).
+/// vector and a scalar; in Hold it is called in place inside a vector expression
+/// (`q = 0.5 * mix(q, -1) + 1`).
 pub fn fnvec(solver: &str) -> String {
     VECTORS
         .replace("SOLVER", solver)
@@ -162,7 +163,7 @@ pub fn fnvec(solver: &str) -> String {
   "functions":[{"name":"mix","inputs":["x","k"],"outputs":["v","m"],"sizes":{"x":3,"v":3},"junctions":[{"name":"a"},{"name":"b"}],
     "transitions":[{"from":"a","to":"b","action":"v = x * k + t;\nm = sum(x) + t;"}]}]"#)
         .replace("seen = seen + 1;", "seen = seen + 1;\\n[q, r] = mix(u, 2);")
-        .replace(r#""during":"y(end) = y(end) + min(buf);""#, r#""during":"y(end) = y(end) + min(buf);\nq = mix(q, -1);""#)
+        .replace(r#""during":"y(end) = y(end) + min(buf);""#, r#""during":"y(end) = y(end) + min(buf);\nq = 0.5 * mix(q, -1) + 1;""#)
         .replace(r#"{"id":"st","type":"outport"}"#, r#"{"id":"st","type":"outport"},{"id":"q","type":"outport"},{"id":"r","type":"outport"}"#)
         .replace(r#"["c:4","st"]"#, r#"["c:6","st"],["c:4","q"],["c:5","r"]"#)
 }

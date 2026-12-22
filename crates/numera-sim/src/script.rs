@@ -261,6 +261,8 @@ impl CTranslator<'_> {
             Expr::Unary(_, a) | Expr::Transpose(a) | Expr::DotTranspose(a) => self.has_vec(a),
             Expr::Matrix(rows) => rows.iter().flatten().any(|x| self.has_vec(x)),
             Expr::Call(f, args) => match f.strip() {
+                // a graphical function whose first output is a vector
+                Expr::Ident(f) if self.funcs.get(f).is_some_and(|cf| cf.out_w.first().is_some_and(|&w| w > 1)) => true,
                 Expr::Ident(f) if self.vectors.contains_key(f) || self.funcs.contains_key(f) => false,
                 Expr::Ident(f) if matches!(f.as_str(), "sum" | "numel" | "length") || (matches!(f.as_str(), "min" | "max") && args.len() == 1) => false,
                 _ => args.iter().any(|x| self.has_vec(x)),
@@ -588,8 +590,17 @@ impl CTranslator<'_> {
                     return self.err(format!("indexing `{f}(…)`"));
                 }
                 if let Some(cf) = self.funcs.get(f) {
-                    if cf.out_w.first().is_some_and(|&w| w > 1) {
-                        return Err(format!("{}: the first output of `{f}` is a vector: call it as an assignment, `y = {f}(…)`, with y a vector of the same width", self.what));
+                    if let Some(&w) = cf.out_w.first().filter(|&&w| w > 1) {
+                        // element k of the vector it returns (`<name>_e`, see chart.rs)
+                        return match lane {
+                            Some((k, lw)) if lw == w => {
+                                let mut a = self.call_args(f, cf, args, vars)?;
+                                a.push(k.to_string());
+                                Ok(format!("{}_e({})", cf.c_name, a.join(", ")))
+                            }
+                            Some((_, lw)) => Err(format!("{}: `{f}` returns a vector of {w}, but the vector computed here has {lw}", self.what)),
+                            None => self.err(format!("using the vector that `{f}` returns as a whole here (assign it to a vector, or use it in a vector expression)")),
+                        };
                     }
                     let mut a = self.call_args(f, cf, args, vars)?;
                     a.extend((1..cf.n_out).map(|_| "NULL".to_string()));

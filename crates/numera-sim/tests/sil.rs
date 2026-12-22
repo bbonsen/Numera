@@ -297,6 +297,34 @@ fn generated_c_matches_simulation_transport_delays() {
     }
 }
 
+/// Delays of one step or less (a variable delay whose maximum is shorter than the step, and a
+/// transport delay of exactly one step, whose read may land a rounding past the newest
+/// sample): at a major step the current sample is not stored yet, so the C reads the newest
+/// stored one, as the simulator's history does (it read an old sample from the buffer
+/// before); the integrator sees the delays at the solver's stages.
+#[test]
+fn generated_c_matches_simulation_delays_shorter_than_a_step() {
+    for solver in ["rk4", "euler"] {
+        let m = parse_model(&format!(
+            r#"{{"name":"short","dt":0.01,"t_end":1,"solver":"{solver}","blocks":[
+            {{"id":"w","type":"sine","frequency":3}},
+            {{"id":"d","type":"transport_delay","delay":0.01,"initial":0.5}},
+            {{"id":"dc","type":"constant","value":0.003}},
+            {{"id":"vd","type":"variable_delay","max_delay":0.006}},
+            {{"id":"i","type":"integrator"}},
+            {{"id":"y","type":"outport"}},{{"id":"yv","type":"outport"}},{{"id":"yi","type":"outport"}}],
+            "connections":[["w","d"],["d","y"],["w","vd:1"],["dc","vd:2"],["vd","yv"],["vd","i"],["i","yi"]]}}"#
+        ))
+        .unwrap();
+        check_sil(&m, &format!("short_delays_{solver}"));
+        // the variable delay (0.003 < dt) at a major step is the newest sample: one step back
+        let r = simulate(&m).unwrap();
+        let k = r.t.iter().position(|&t| (t - 0.5).abs() < 1e-9).unwrap();
+        let want = (6.0 * std::f64::consts::PI * 0.49).sin();
+        assert!((r.signals["yv"][k] - want).abs() < 1e-12, "{} against {want}", r.signals["yv"][k]);
+    }
+}
+
 #[test]
 fn multiport_switch_picks_the_nearest_input_and_display_blocks_only_record() {
     let src = r##"{"name":"mps","dt":0.01,"t_end":4.0,"solver":"rk4","blocks":[
@@ -370,6 +398,10 @@ fn generated_c_matches_simulation_junctions_functions_vectors() {
     assert!(!code.files[1].1.contains("nm_cf1_twice") && code.files[1].1.contains("nm_cf1_sat("));
     let code = generate_c(&parse_model(&VECTORS.replace("SOLVER", "rk4")).unwrap()).unwrap();
     assert!(code.files[1].1.contains("v_buf[4]"));
+    // a function whose first output is a vector, inside a vector expression: one element each
+    let code = generate_c(&parse_model(&fnvec("rk4")).unwrap()).unwrap();
+    let src = &code.files[1].1;
+    assert!(src.contains("static inline real_t nm_cf") && src.matches("_mix_e(").count() >= 4, "{src}");
     // functions get the chart data they read as their first arguments
     let code = generate_c(&parse_model(&reads("rk4")).unwrap()).unwrap();
     assert!(code.files[1].1.contains("static real_t nm_cf4_scaled(const real_t *v_u, const real_t *v_buf, const real_t v_seen, real_t v_x)"), "{}", code.files[1].1);
@@ -1150,27 +1182,33 @@ fn ga1_sample_hits_and_delays_agree_bit_for_bit() {
         calls += &format!("    printf(\"%a\\n\", (double)nm_vdelay({}, {}, {}));\n", lit(d), lit(lo), lit(hi));
         want.push(variable_delay(d, lo, hi));
     }
-    // ring buffers: a signal sampled every dt, read at times before, on and between samples
+    // ring buffers: a signal sampled every dt, read at times before, on and between samples,
+    // and past the newest stored (a delay shorter than a step: at a major step the current
+    // sample is not stored yet, at the solver's stages it is)
     for case in 0..40 {
         let dt = [0.001, 0.01, 0.1, 0.37][case % 4];
         let delay = next() * 0.5 + dt;
         let n = delay_len(delay, dt);
         let steps = 3 * n + case; // the buffer has wrapped round
+        let m = steps - case % 2; // the newest sample stored
         let u = |k: usize| (0.7 * k as f64 * dt).sin() + 0.1 * k as f64;
         let mut buf = vec![0.0; n];
-        for k in 0..=steps {
+        for k in 0..=m {
             buf[k % n] = u(k);
         }
         let vals: Vec<String> = buf.iter().map(|x| lit(*x)).collect();
         let _ = std::fmt::Write::write_fmt(&mut calls, format_args!("    {{ static const real_t b[{n}] = {{ {} }};\n", vals.join(", ")));
         let t = steps as f64 * dt;
         let mut hist = std::collections::VecDeque::new();
-        for k in 0..=steps {
+        for k in 0..=m {
             hist.push_back((k as f64 * dt, u(k)));
         }
-        for s in [t - delay, t - (n as f64 - 2.0) * dt, t - dt * 0.5, -dt, t - delay * next()] {
-            calls += &format!("      printf(\"%a\\n\", (double)nm_delay({}, b, {n}, {}, 0.0));\n", lit(s), lit(dt));
-            let r = ring_delay(s, &buf, dt, 0.0);
+        for s in [t - delay, t - (n as f64 - 2.0) * dt, t - dt * 0.5, -dt, t - delay * next(), t - 0.3 * dt, t, t + 0.4 * dt] {
+            calls += &format!("      printf(\"%a\\n\", (double)nm_delay({}, b, {n}, {}, 0.0, {m}LL));\n", lit(s), lit(dt));
+            let r = ring_delay(s, &buf, dt, 0.0, m as i64);
+            if s >= m as f64 * dt {
+                assert_eq!(r, u(m), "past the newest sample: the newest");
+            }
             want.push(r);
             // where the buffer still holds the samples, the simulator of a fixed-step run reads
             // its history bit for bit as the C reads the buffer (an adaptive run, to rounding)
@@ -1182,6 +1220,12 @@ fn ga1_sample_hits_and_delays_agree_bit_for_bit() {
             }
         }
         calls += "    }\n";
+    }
+    // a variable-step history (times off any grid) keeps the same rules
+    let h: std::collections::VecDeque<(f64, f64)> = [(0.0, 1.0), (0.03, 2.0), (0.1, 4.0)].into();
+    for (s, want) in [(-0.01, 9.0), (0.0, 1.0), (0.015, 1.5), (0.065, 3.0), (0.1, 4.0), (0.2, 4.0)] {
+        assert_eq!(numera_sim::timing::read_history(&h, s, 9.0, None), want, "s = {s}");
+        assert_eq!(numera_sim::timing::read_history(&h, s, 9.0, Some(0.01)), want, "s = {s} (not on the grid of 0.01)");
     }
     let program = format!(
         "#include <stdio.h>\n#include <math.h>\n#ifdef __clang__\n#pragma STDC FP_CONTRACT OFF\n#endif\ntypedef double real_t;\n{C_VDELAY}{C_DELAY}int main(void)\n{{\n{calls}    (void)nm_delay_from;\n    return 0;\n}}\n"

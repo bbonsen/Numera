@@ -263,13 +263,14 @@ fn graphical_functions_take_and_return_vectors_and_read_the_time() {
         assert!((r.signals[&format!("q[{}]", k + 1)][j] - want).abs() < 1e-12, "q[{}]", k + 1);
     }
     assert!((r.signals["r"][j] - (u.iter().sum::<f64>() + 0.3)).abs() < 1e-12);
-    // in Hold, called in place: q = -q + t at each execution
+    // in Hold, called in place in an expression: q = 0.5 * (-q + t) + 1 at each execution
     let h = r.signals["st"].iter().position(|&s| s == 2.0).expect("Hold is reached");
     // (at the hit Hold is entered, q keeps its value; at the next hit, 0.1 later, it flips)
     let next = r.t.iter().position(|&t| (t - (r.t[h] + 0.1)).abs() < 1e-9).unwrap();
     assert_eq!(r.signals["st"][next], 2.0);
     let (q0, q1) = (r.signals["q[1]"][h], r.signals["q[1]"][next]);
-    assert!((q1 - (-q0 + r.t[next])).abs() < 1e-12, "q = {q1}, want {}", -q0 + r.t[next]);
+    let want = 0.5 * (-q0 + r.t[next]) + 1.0;
+    assert!((q1 - want).abs() < 1e-12, "q = {q1}, want {want}");
     // a scalar where the function wants a vector is refused, naming the input
     let bad = fnvec("rk4").replace("[q, r] = mix(u, 2);", "[q, r] = mix(s, 2);");
     let err = parse_model(&bad).and_then(|m| numera_sim::simulate(&m)).unwrap_err();

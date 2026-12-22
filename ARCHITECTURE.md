@@ -1460,7 +1460,9 @@ and the chart's parameters, and reads (never changes) the chart's inputs, output
 variables, vectors too, and the time `t`; its inputs and outputs are vectors where its
 `sizes` give a width (checked when called; in C a vector input is a `const real_t *`, a
 vector output, the first too, is written through a pointer at the end, so `q = f(q)` is
-safe); it calls only the functions listed before it. Calls in the chart's
+safe; inside a vector expression, such as `q = 0.5 * f(q) + 1`, element k is
+`<name>_e(…, k)`, a `static inline` wrapper that calls the function and returns that element,
+which gives the simulator's values because functions do not change the chart's data); it calls only the functions listed before it. Calls in the chart's
 code are rewritten to hidden names unique per chart (`nm__fn<k>_<name>`), so two charts may
 both have a `clamp`, and get the chart data the function reads (itself or through the
 functions it calls) as hidden first arguments (`GFn::reads`; in C `const` scalars and
@@ -1518,8 +1520,11 @@ counts (1 to 10000) and pulse periods. The generated C keeps time in `double` al
 `REAL_T=float` (also the breakpoints of lookup tables and the derivative's memory), counts pulse edges with the simulator's rule (`sources.rs` holds the step, ramp,
 sine and pulse computations and their C side by side, `lookup.rs` the lookup tables and
 `rate.rs` the rate limiter, `timing.rs` the sample hits (fixed and variable step), the delay
-reads and the bounds of variable delays, each checked bit for bit against its C; a fixed-step
-run's delays read their history with the C's arithmetic, `engine::history_delay`), and has one **fault state**: a state or
+reads and the bounds of variable delays, each checked bit for bit against its C; the
+simulator's delays read their history with `timing::read_history`, the C's arithmetic on a
+fixed-step run and the same rules on a variable-step one; the C keeps the index of the newest
+sample stored, `TDN`, so a delay of a step or less reads that sample, as the simulator does,
+and not an old one from the buffer), and has one **fault state**: a state or
 output that is not finite, a singular ROS2 solve or a failed Newton solve sets `<model>_fault` and
 stops the steps; board programs then call `board_safe_outputs()` (weak, so user code can replace
 it) and report the code over live tuning (`f` message). Live tuning refuses a value that would put
@@ -1592,9 +1597,9 @@ are those of the plant around each mode. A triggered subsystem's continuous stat
 linearized as held (their inputs come from the held sample).
 
 Not yet: Function blocks with vector code in C, bus signals, sample-time offsets; for charts:
-temporal logic beyond `after`/`every`, a graphical function whose first output is a vector
-used inside an expression in C (it must be assigned, `y = f(…)`), junction-only flow charts
-inside a state's actions, and default transitions into a junction.
+temporal logic beyond `after`/`every`, the vector that a graphical function returns used as a
+whole in C outside an assignment or vector expression (`sum(f(u))`), junction-only flow
+charts inside a state's actions, and default transitions into a junction.
 
 ### 8.3 Editor (GUI)
 `ui/model-editor.js` / `.css`, opened for `.nsim` files (or **New model**). Palette with

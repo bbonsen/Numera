@@ -1402,8 +1402,8 @@ pub fn emit_c_functions(info: &ChartInfo, id: &str, fprefix: &str) -> Result<Str
         }).collect();
         args.extend(f.inputs.iter().zip(&f.in_w).map(|(n, &w)| if w > 1 { format!("const real_t *v_{n}") } else { format!("real_t v_{n}") }));
         args.extend((0..f.outputs.len()).filter(|&k| k > 0 || f.out_w[0] > 1).map(|k| format!("real_t *nm_o{k}")));
-        let args = if args.is_empty() { "void".to_string() } else { args.join(", ") };
-        let _ = writeln!(s, "/* {id}: graphical function {} */\nstatic real_t {fprefix}{}({args})\n{{", f.name, f.name);
+        let sig = if args.is_empty() { "void".to_string() } else { args.join(", ") };
+        let _ = writeln!(s, "/* {id}: graphical function {} */\nstatic real_t {fprefix}{}({sig})\n{{", f.name, f.name);
         for (n, w) in f.outputs.iter().zip(&f.out_w).chain(locals.iter().zip(std::iter::repeat(&1))) {
             if *w > 1 {
                 let _ = writeln!(s, "    real_t v_{n}[{w}] = {{0.0}}; (void)v_{n};");
@@ -1449,6 +1449,19 @@ pub fn emit_c_functions(info: &ChartInfo, id: &str, fprefix: &str) -> Result<Str
         }
         if f.out_w[0] > 1 {
             let _ = writeln!(s, "    return 0.0;\n}}\n");
+            // element k of its first output, for vector expressions (unused ones draw no warning)
+            let ins: Vec<&str> = args.iter().take(f.reads.len() + f.inputs.len()).map(String::as_str).collect();
+            let names: Vec<String> = ins.iter().map(|a| a.rsplit([' ', '*']).next().unwrap().to_string()).collect();
+            let rest: Vec<&str> = std::iter::once("nm_r").chain((1..f.outputs.len()).map(|_| "NULL")).collect();
+            let all: Vec<String> = names.into_iter().chain(rest.iter().map(|x| x.to_string())).collect();
+            let _ = writeln!(
+                s,
+                "static inline real_t {fprefix}{n}_e({}int nm_k)\n{{\n    real_t nm_r[{w}];\n    {fprefix}{n}({});\n    return nm_r[nm_k];\n}}\n",
+                ins.iter().map(|a| format!("{a}, ")).collect::<String>(),
+                all.join(", "),
+                n = f.name,
+                w = f.out_w[0]
+            );
         } else {
             let _ = writeln!(s, "    return v_{};\n}}\n", f.outputs[0]);
         }
