@@ -1,0 +1,314 @@
+//! A general tetrahedral mesher for a solid bounded by a closed triangulated surface.
+//!
+//! 1. Sample the surface about h apart ([`TriSurface::sample`]: vertices, edges, a lattice
+//!    inside each triangle) and fill the inside with a body-centred cubic lattice of
+//!    spacing h, keeping only lattice points at least 0.5·h inside. (The BCC lattice has a
+//!    unique Delaunay triangulation of well-shaped tetrahedra.)
+//! 2. Delaunay-tetrahedralize all points ([`delaunay3::tetrahedralize`]) and keep the
+//!    tetrahedra whose centroids are inside.
+//! 3. Check the boundary: every boundary triangle of the kept set must join surface
+//!    points and lie on the surface (within 2% of h); if not, sample the surface twice as
+//!    densely and start again (at most twice).
+//! 4. Quality refinement: tetrahedra whose radius–edge ratio exceeds 2 get their
+//!    circumcentre inserted, when it is inside and at least 0.5·h from the surface and
+//!    0.35·h from every other point; then step 2 and 3 again (at most three rounds).
+//! 5. Slivers (quality under 0.05) with a vertex inside: that vertex moves by up to
+//!    0.125·h at random and the points are triangulated again, for as long as the worst
+//!    tetrahedron improves (at most twelve rounds). A sliver whose four vertices are all
+//!    on the surface (cocircular points across the inside, such as STL vertices on one
+//!    plane) gets a new point near its centroid instead.
+//!
+//! Boundary triangles get the face of the nearest surface triangle.
+
+use super::delaunay3::{circumcenter, tetrahedralize};
+use super::solid::{finish_with, TetMesh, P3};
+use super::surface::TriSurface;
+use crate::error::{Error, Result};
+use std::collections::HashMap;
+
+fn dist2(a: P3, b: P3) -> f64 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+/// A spatial hash for "is there a point within r".
+struct Hash {
+    cell: f64,
+    map: HashMap<[i64; 3], Vec<P3>>,
+}
+
+impl Hash {
+    fn new(cell: f64) -> Hash {
+        Hash { cell, map: HashMap::new() }
+    }
+    fn key(&self, p: P3) -> [i64; 3] {
+        p.map(|x| (x / self.cell).floor() as i64)
+    }
+    fn insert(&mut self, p: P3) {
+        let k = self.key(p);
+        self.map.entry(k).or_default().push(p);
+    }
+    fn near(&self, p: P3, r: f64) -> bool {
+        let k = self.key(p);
+        let reach = (r / self.cell).ceil() as i64;
+        for x in -reach..=reach {
+            for y in -reach..=reach {
+                for z in -reach..=reach {
+                    if let Some(v) = self.map.get(&[k[0] + x, k[1] + y, k[2] + z]) {
+                        if v.iter().any(|&q| dist2(p, q) < r * r) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Tetrahedra of all points with centroids inside the surface.
+fn inside_tets(s: &TriSurface, pts: &[P3], h: f64) -> Result<Vec<[usize; 4]>> {
+    let all = tetrahedralize(pts)?;
+    Ok(all
+        .into_iter()
+        .filter(|t| {
+            let c = [0, 1, 2].map(|k| t.iter().map(|&v| pts[v][k]).sum::<f64>() / 4.0);
+            s.distance(c).0 < -1e-9 * h
+        })
+        .collect())
+}
+
+/// The boundary triangles of a set of tetrahedra.
+fn boundary(t: &[[usize; 4]]) -> Vec<[usize; 3]> {
+    let mut count: HashMap<[usize; 3], ([usize; 3], usize)> = HashMap::new();
+    for tet in t {
+        let [a, b, c, d] = *tet;
+        for f in [[b, c, d], [a, d, c], [a, b, d], [a, c, b]] {
+            let mut k = f;
+            k.sort_unstable();
+            count.entry(k).and_modify(|e| e.1 += 1).or_insert((f, 1));
+        }
+    }
+    count.into_values().filter(|e| e.1 == 1).map(|e| e.0).collect()
+}
+
+/// Whether the boundary of the tetrahedra is the surface: every boundary triangle joins
+/// surface points (indices below `nsurf`) and its centroid lies within 0.02·h of the surface.
+fn conforms(s: &TriSurface, pts: &[P3], t: &[[usize; 4]], nsurf: usize, h: f64) -> bool {
+    boundary(t).iter().all(|f| {
+        if f.iter().any(|&v| v >= nsurf) {
+            return false;
+        }
+        let c = [0, 1, 2].map(|k| f.iter().map(|&v| pts[v][k]).sum::<f64>() / 3.0);
+        s.distance(c).0.abs() <= 0.02 * h
+    })
+}
+
+/// Radius–edge ratio: circumradius over the shortest edge (√6/4 ≈ 0.61 at best).
+fn radius_edge(p: [P3; 4]) -> (f64, Option<P3>) {
+    let Some(c) = circumcenter(p[0], p[1], p[2], p[3]) else { return (f64::INFINITY, None) };
+    let mut lmin = f64::INFINITY;
+    for i in 0..4 {
+        for j in i + 1..4 {
+            lmin = lmin.min(dist2(p[i], p[j]));
+        }
+    }
+    (dist2(c, p[0]).sqrt() / lmin.sqrt(), Some(c))
+}
+
+/// Tetrahedra below this quality (12V/(√2·Lmax³), 1 for the regular one) count as slivers.
+const SLIVER: f64 = 0.05;
+
+fn quality(p: [P3; 4]) -> f64 {
+    let mut l: f64 = 0.0;
+    for i in 0..4 {
+        for j in i + 1..4 {
+            l = l.max(dist2(p[i], p[j]));
+        }
+    }
+    12.0 * super::solid::volume(p[0], p[1], p[2], p[3]) / (std::f64::consts::SQRT_2 * l.powf(1.5))
+}
+
+/// A tetrahedral mesh of the inside of a closed surface with edges of about h.
+pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
+    if h.is_nan() || h <= 0.0 || h.is_infinite() {
+        return Err(Error::msg("generateMesh: Hmax must be a positive number"));
+    }
+    let (lo, hi) = s.extent();
+    let size = (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
+    let est = s.volume() / (h * h * h) * 6.0;
+    if est > 3.0e6 {
+        return Err(Error::msg(format!("generateMesh: Hmax {h} would make about {est:.0} tetrahedra")).hint("a 3-D mesh grows with (size/Hmax)³: give a larger Hmax"));
+    }
+    // the interior lattice, shared by every attempt
+    let mut lattice = Vec::new();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    };
+    let n: [usize; 3] = std::array::from_fn(|k| ((hi[k] - lo[k]) / h).ceil() as usize + 1);
+    for k in 0..=n[2] {
+        for j in 0..=n[1] {
+            for i in 0..=n[0] {
+                for off in [0.0, 0.5] {
+                    let q = [lo[0] + (i as f64 + off) * h, lo[1] + (j as f64 + off) * h, lo[2] + (k as f64 + off) * h];
+                    let q = q.map(|x| x + 1e-3 * h * rnd());
+                    if s.distance(q).0 < -0.5 * h {
+                        lattice.push(q);
+                    }
+                }
+            }
+        }
+    }
+    let mut hs = h;
+    for attempt in 0..3 {
+        let surf = s.sample(hs);
+        let nsurf = surf.len();
+        let mut pts = surf;
+        pts.extend_from_slice(&lattice);
+        let mut t = inside_tets(s, &pts, h)?;
+        if !conforms(s, &pts, &t, nsurf, h) {
+            if attempt == 2 {
+                break;
+            }
+            hs /= 2.0;
+            continue;
+        }
+        // quality refinement by circumcentres
+        for _ in 0..3 {
+            let mut near = Hash::new(0.35 * h);
+            for &q in &pts {
+                near.insert(q);
+            }
+            let mut added = 0;
+            let mut bad: Vec<(f64, P3)> = t
+                .iter()
+                .filter_map(|tet| {
+                    let (r, c) = radius_edge(tet.map(|v| pts[v]));
+                    if r > 2.0 { c.map(|c| (r, c)) } else { None }
+                })
+                .collect();
+            bad.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, c) in bad {
+                if s.distance(c).0 < -0.5 * h && !near.near(c, 0.35 * h) {
+                    near.insert(c);
+                    pts.push(c);
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                break;
+            }
+            let t2 = inside_tets(s, &pts, h)?;
+            if !conforms(s, &pts, &t2, nsurf, h) {
+                // keep the last conforming mesh
+                pts.truncate(pts.len() - added);
+                break;
+            }
+            t = t2;
+        }
+        // slivers: move their inside vertices a little at random and triangulate again,
+        // keeping a round only when the worst slivers get better
+        let score = |pts: &[P3], t: &[[usize; 4]]| -> (usize, f64) {
+            let qs: Vec<f64> = t.iter().map(|tet| quality(tet.map(|v| pts[v]))).collect();
+            (qs.iter().filter(|&&q| q < SLIVER).count(), qs.iter().copied().fold(f64::INFINITY, f64::min))
+        };
+        let mut best = score(&pts, &t);
+        for _ in 0..12 {
+            if best.0 == 0 {
+                break;
+            }
+            let slivers: Vec<[usize; 4]> = t.iter().copied().filter(|tet| quality(tet.map(|v| pts[v])) < SLIVER).collect();
+            let mut movable: Vec<usize> = slivers.iter().flat_map(|tet| tet.iter().copied().filter(|&v| v >= nsurf)).collect();
+            movable.sort_unstable();
+            movable.dedup();
+            let mut trial = pts.clone();
+            // slivers of surface points only (four cocircular points across the inside):
+            // a point near the centroid breaks the tie
+            for tet in slivers.iter().filter(|tet| tet.iter().all(|&v| v < nsurf)) {
+                let c = [0, 1, 2].map(|k| tet.iter().map(|&v| pts[v][k]).sum::<f64>() / 4.0 + 0.02 * h * rnd());
+                if s.distance(c).0 < -0.05 * h {
+                    trial.push(c);
+                }
+            }
+            if movable.is_empty() && trial.len() == pts.len() {
+                break;
+            }
+            for &v in &movable {
+                for _ in 0..4 {
+                    let q = [0, 1, 2].map(|k| pts[v][k] + 0.25 * h * rnd());
+                    if s.distance(q).0 < -0.3 * h {
+                        trial[v] = q;
+                        break;
+                    }
+                }
+            }
+            let t2 = inside_tets(s, &trial, h)?;
+            if !conforms(s, &trial, &t2, nsurf, h) {
+                continue;
+            }
+            let sc = score(&trial, &t2);
+            if sc.1 > best.1 || (sc.0 < best.0 && sc.1 >= best.1) {
+                best = sc;
+                pts = trial;
+                t = t2;
+            }
+        }
+        // drop unused points and renumber
+        let mut map = vec![usize::MAX; pts.len()];
+        let mut p = Vec::new();
+        for tet in &t {
+            for &v in tet {
+                if map[v] == usize::MAX {
+                    map[v] = p.len();
+                    p.push(pts[v]);
+                }
+            }
+        }
+        let t: Vec<[usize; 4]> = t.iter().map(|tet| tet.map(|v| map[v])).collect();
+        let _ = size;
+        return finish_with(p, t, h, |c| s.face_at(c));
+    }
+    Err(Error::msg("generateMesh: could not recover the surface in the tetrahedral mesh").hint("try a smaller Hmax, or check the STL for thin features and self-intersections"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::solid::min_quality;
+    use super::super::surface::tests::{box_tris, icosphere, l_prism};
+    use super::*;
+
+    fn total(m: &TetMesh) -> f64 {
+        (0..m.t.len()).map(|e| m.volume(e)).sum()
+    }
+
+    #[test]
+    fn a_box_is_meshed_exactly() {
+        let s = TriSurface::new(&box_tris(2.0, 1.0, 0.5)).unwrap();
+        let m = mesh_surface(&s, 0.2).unwrap();
+        assert!((total(&m) - 1.0).abs() < 1e-9, "{}", total(&m));
+        let mut faces: Vec<usize> = m.tri.iter().map(|t| t.1).collect();
+        faces.sort_unstable();
+        faces.dedup();
+        assert_eq!(faces.len(), 6);
+        assert!(min_quality(&m) > 0.01, "{}", min_quality(&m));
+    }
+
+    #[test]
+    fn a_nonconvex_prism_and_a_ball() {
+        let s = TriSurface::new(&l_prism()).unwrap();
+        let m = mesh_surface(&s, 0.25).unwrap();
+        assert!((total(&m) - 3.0).abs() < 1e-9, "{}", total(&m));
+        let mut faces: Vec<usize> = m.tri.iter().map(|t| t.1).collect();
+        faces.sort_unstable();
+        faces.dedup();
+        assert_eq!(faces, (1..=8).collect::<Vec<_>>());
+        assert!(min_quality(&m) > 0.01, "{}", min_quality(&m));
+        let b = TriSurface::new(&icosphere(2)).unwrap();
+        let m = mesh_surface(&b, 0.3).unwrap();
+        assert!((total(&m) - b.volume()).abs() < 0.02 * b.volume(), "{} {}", total(&m), b.volume());
+        assert!(min_quality(&m) > 0.01, "{}", min_quality(&m));
+    }
+}

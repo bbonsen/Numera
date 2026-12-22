@@ -70,7 +70,7 @@ pub struct Bc {
 }
 
 impl Bc {
-    fn comps(&self, n: usize) -> Vec<usize> {
+    pub fn comps(&self, n: usize) -> Vec<usize> {
         self.comps.clone().unwrap_or_else(|| (0..n).collect())
     }
 }
@@ -236,7 +236,7 @@ pub fn mat_coef(rows: usize, v: &[f64], n: usize, what: &str) -> Result<Vec<Vec<
 }
 
 /// An N-vector coefficient (f, g, r): 1 value (for every component) or N per point.
-fn vec_coef(rows: usize, v: &[f64], n: usize, what: &str) -> Result<Vec<f64>> {
+pub fn vec_coef(rows: usize, v: &[f64], n: usize, what: &str) -> Result<Vec<f64>> {
     let pts = v.len().checked_div(rows).unwrap_or(0);
     if rows == n {
         return Ok(v.to_vec());
@@ -747,7 +747,7 @@ pub fn reduce(a: &SparseMatrix, s: &Split, ud: &[f64]) -> (SparseMatrix, Vec<f64
     (SparseMatrix::from_triplets(n, n, &trip), lift)
 }
 
-fn has_func(coefs: &[CoefSet], bcs: &[Bc]) -> bool {
+pub fn has_func(coefs: &[CoefSet], bcs: &[Bc]) -> bool {
     coefs.iter().any(|s| [&s.m, &s.d, &s.c, &s.a, &s.f].iter().any(|c| c.is_func()))
         || bcs.iter().any(|b| match &b.kind {
             BcKind::Dirichlet { r, h } => r.is_func() || h.is_func(),
@@ -765,6 +765,32 @@ pub struct Problem<'a> {
     pub edge_faces: &'a [(usize, usize)],
 }
 
+/// A discretized problem: what the static, transient and eigenvalue solvers need from a
+/// mesh and its coefficients (the 2-D [`Problem`] and the 3-D `fem3::Problem3`).
+pub trait Disc {
+    /// unknowns: nodes × equations, component-major
+    fn dofs(&self) -> usize;
+    fn assemble(&self, it: &mut Interpreter, u: Option<&[f64]>, time: f64) -> Result<System>;
+    fn dirichlet(&self, it: &mut Interpreter, u: Option<&[f64]>, time: f64) -> Result<Vec<Option<f64>>>;
+    /// whether anything is a function (of location, state or time)
+    fn dynamic(&self) -> bool;
+}
+
+impl Disc for Problem<'_> {
+    fn dofs(&self) -> usize {
+        self.mesh.p.len() * self.n
+    }
+    fn assemble(&self, it: &mut Interpreter, u: Option<&[f64]>, time: f64) -> Result<System> {
+        assemble(it, self.mesh, self.coefs, self.bcs, self.edge_faces, u, time, self.n)
+    }
+    fn dirichlet(&self, it: &mut Interpreter, u: Option<&[f64]>, time: f64) -> Result<Vec<Option<f64>>> {
+        dirichlet(it, self.mesh, self.bcs, self.edge_faces, u, time, self.n)
+    }
+    fn dynamic(&self) -> bool {
+        has_func(self.coefs, self.bcs)
+    }
+}
+
 /// Static solution; coefficients that depend on u are handled by fixed-point iteration.
 pub fn solve_static(it: &mut Interpreter, pb: &Problem) -> Result<Vec<f64>> {
     solve_static_from(it, pb, None, 1e-10, 50)
@@ -773,14 +799,14 @@ pub fn solve_static(it: &mut Interpreter, pb: &Problem) -> Result<Vec<f64>> {
 /// Static solution; coefficients that depend on u are handled by fixed-point (Picard)
 /// iteration from `init` (zero when None) until the largest change is under
 /// tol·max|u|, in at most maxit steps.
-pub fn solve_static_from(it: &mut Interpreter, pb: &Problem, init: Option<Vec<f64>>, tol: f64, maxit: usize) -> Result<Vec<f64>> {
-    let np = pb.mesh.p.len() * pb.n;
-    let nonlinear = has_func(pb.coefs, pb.bcs);
+pub fn solve_static_from<P: Disc + ?Sized>(it: &mut Interpreter, pb: &P, init: Option<Vec<f64>>, tol: f64, maxit: usize) -> Result<Vec<f64>> {
+    let np = pb.dofs();
+    let nonlinear = pb.dynamic();
     let maxit = maxit.max(2);
     let mut u: Option<Vec<f64>> = init.filter(|v| v.len() == np);
     for iter in 0..if nonlinear { maxit } else { 1 } {
-        let sys = assemble(it, pb.mesh, pb.coefs, pb.bcs, pb.edge_faces, u.as_deref(), f64::NAN, pb.n)?;
-        let dir = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, u.as_deref(), f64::NAN, pb.n)?;
+        let sys = pb.assemble(it, u.as_deref(), f64::NAN)?;
+        let dir = pb.dirichlet(it, u.as_deref(), f64::NAN)?;
         let new = solve_reduced(&sys, &dir)?;
         if let Some(old) = &u {
             let diff = old.iter().zip(&new).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
@@ -853,19 +879,19 @@ struct Reduced {
     ud: Vec<f64>,
 }
 
-fn reduced_at(it: &mut Interpreter, pb: &Problem, s: &Split, u: &[f64], t: f64, time_dep_bc: bool) -> Result<Reduced> {
-    let sys = assemble(it, pb.mesh, pb.coefs, pb.bcs, pb.edge_faces, Some(u), t, pb.n)?;
-    let dir = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, Some(u), t, pb.n)?;
+fn reduced_at<P: Disc + ?Sized>(it: &mut Interpreter, pb: &P, s: &Split, u: &[f64], t: f64, time_dep_bc: bool) -> Result<Reduced> {
+    let sys = pb.assemble(it, Some(u), t)?;
+    let dir = pb.dirichlet(it, Some(u), t)?;
     let ud: Vec<f64> = dir.iter().map(|d| d.unwrap_or(0.0)).collect();
     let (k, lk) = reduce(&sys.k, s, &ud);
     let mut f: Vec<f64> = s.free.iter().enumerate().map(|(i, &n)| sys.f[n] - lk[i]).collect();
-    let n = pb.mesh.p.len() * pb.n;
+    let n = pb.dofs();
     let dsys = sys.d.clone().unwrap_or_else(|| SparseMatrix::zeros(n, n));
     // rates of the Dirichlet values by central differences
     let (udot, uddot) = if time_dep_bc {
         let dt = 1e-6 * t.abs().max(1.0);
-        let a = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, Some(u), t - dt, pb.n)?;
-        let b = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, Some(u), t + dt, pb.n)?;
+        let a = pb.dirichlet(it, Some(u), t - dt)?;
+        let b = pb.dirichlet(it, Some(u), t + dt)?;
         let v = |d: &[Option<f64>]| d.iter().map(|x| x.unwrap_or(0.0)).collect::<Vec<f64>>();
         let (va, vb) = (v(&a), v(&b));
         let udot: Vec<f64> = (0..n).map(|i| (vb[i] - va[i]) / (2.0 * dt)).collect();
@@ -894,12 +920,12 @@ fn reduced_at(it: &mut Interpreter, pb: &Problem, s: &Split, u: &[f64], t: f64, 
 /// Transient solution at the times in `tlist` (columns of the result), from `u0` (and `v0`
 /// for second order in time). L-stable SDIRK2 (Alexander) with step-size control; each
 /// stage solves one sparse system with the same matrix.
-pub fn solve_transient(it: &mut Interpreter, pb: &Problem, tlist: &[f64], u0: &[f64], v0: Option<&[f64]>, o: &TimeOpts) -> Result<Vec<Vec<f64>>> {
-    let np = pb.mesh.p.len() * pb.n;
+pub fn solve_transient<P: Disc + ?Sized>(it: &mut Interpreter, pb: &P, tlist: &[f64], u0: &[f64], v0: Option<&[f64]>, o: &TimeOpts) -> Result<Vec<Vec<f64>>> {
+    let np = pb.dofs();
     let t0 = tlist[0];
-    let dynamic = has_func(pb.coefs, pb.bcs);
+    let dynamic = pb.dynamic();
     // the free nodes are fixed: those not on a Dirichlet edge
-    let dir0 = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, Some(u0), t0, pb.n)?;
+    let dir0 = pb.dirichlet(it, Some(u0), t0)?;
     let s = split(&dir0);
     let nf = s.free.len();
     let mut full = u0.to_vec();
@@ -1280,16 +1306,16 @@ pub fn l2_error(mesh: &Mesh, u: &[f64], exact: impl Fn(f64, f64) -> f64) -> f64 
 
 /// K and the right-side matrix of an eigenvalue problem over the free unknowns:
 /// −∇·(c∇u) + a·u = λ·d·u, or = λ²·m·u when m ≠ 0 (then the flag is true).
-pub fn matrices_for_eigen(it: &mut Interpreter, pb: &Problem) -> Result<(SparseMatrix, SparseMatrix, Split, bool)> {
-    let sys = assemble(it, pb.mesh, pb.coefs, pb.bcs, pb.edge_faces, None, f64::NAN, pb.n)?;
-    let np = pb.mesh.p.len() * pb.n;
+pub fn matrices_for_eigen<P: Disc + ?Sized>(it: &mut Interpreter, pb: &P) -> Result<(SparseMatrix, SparseMatrix, Split, bool)> {
+    let sys = pb.assemble(it, None, f64::NAN)?;
+    let np = pb.dofs();
     let (d, squared) = match (sys.d, sys.m) {
         (Some(_), Some(_)) => return Err(Error::msg("solvepdeeig: give d or m, not both").hint("−∇·(c∇u) + a u = λ d u, or = λ² m u")),
         (Some(d), None) => (d, false),
         (None, Some(m)) => (m, true),
         (None, None) => return Err(Error::msg("solvepdeeig needs d ≠ 0 (−∇·(c∇u) + a u = λ d u) or m ≠ 0 (= λ² m u)")),
     };
-    let dir: Vec<Option<f64>> = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, None, f64::NAN, pb.n)?.into_iter().map(|d| d.map(|_| 0.0)).collect();
+    let dir: Vec<Option<f64>> = pb.dirichlet(it, None, f64::NAN)?.into_iter().map(|d| d.map(|_| 0.0)).collect();
     let s = split(&dir);
     let zeros = vec![0.0; np];
     let (k, _) = reduce(&sys.k, &s, &zeros);

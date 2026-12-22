@@ -37,7 +37,7 @@
     ["Integrals & ODEs", "gradient del2 trapz cumtrapz integral quadgk integral2 integral3 quad quadl dblquad triplequad ode45 ode23 ode113 ode23s ode15s ode15i decic odeset odeget deval"],
     ["Sparse matrices", "sparse full issparse nnz nzmax nonzeros spones spfun speye spalloc spdiags sprand sprandn sprandsym numgrid delsq gallery ichol ilu"],
     ["Iterative solvers & eigs", "pcg gmres bicgstab minres lsqr eigs svds"],
-    ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh multicuboid multicylinder multisphere interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot initmesh refinemesh assema"],
+    ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh multicuboid multicylinder multisphere importGeometry interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 hilbert interpft unwrap rms peak2peak peak2rms mag2db db2mag pow2db db2pow filter filtfilt deconv xcorr resample butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh polarplot fill colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel zlabel legend grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
@@ -1226,20 +1226,28 @@ result = solvepde(model);
 pdeplot(model, "XYData", result.NodalSolution(:, 2), "Contour", "on")</pre>
 <p>The legacy functions <code>initmesh</code>, <code>refinemesh</code> and <code>assema</code> work on <code>[p, e, t]</code> arrays (scalar
 equations).</p>
-<p><b>3-D.</b> <code>model.Geometry = multicuboid(W, D, H)</code>, <code>multicylinder(R, H)</code> or <code>multisphere(R)</code> make a
-3-D model (one cell, scalar equations). <code>generateMesh</code> fills it with linear tetrahedra (structured: boxes cut into six,
-a cylinder as an extruded disk, a ball as a cube mapped onto it); boundary conditions name faces
-(<code>"Face", ids</code>: block 1 bottom, 2 top, 3 y = −D/2, 4 x = W/2, 5 y = D/2, 6 x = −W/2; cylinder 1 bottom, 2 top, 3 side;
-sphere 1). <code>solvepde</code> (static, nonlinear, transient with d), <code>solvepdeeig</code>, <code>interpolateSolution(result, x, y, z)</code>
-and <code>evaluateGradient</code> (three outputs, and <code>ZGradients</code> in the result) work as in 2-D; c is a scalar per point and
-m must be 0. There are no 3-D plots yet.</p>
+<p><b>3-D.</b> <code>model.Geometry = multicuboid(W, D, H)</code>, <code>multicylinder(R, H)</code>, <code>multisphere(R)</code> or
+<code>importGeometry(model, "part.stl")</code> (any closed, connected triangle surface, ASCII or binary STL) make a 3-D model with one cell.
+<code>generateMesh</code> fills it with tetrahedra, quadratic (10-node, midside nodes on curved faces) unless <code>"GeometricOrder", "linear"</code>:
+the three solids get structured meshes, imported ones a Delaunay mesh with quality refinement. Faces of an STL geometry are split where
+neighbouring triangles meet at more than 30°, numbered in file order. Boundary conditions name faces (<code>"Face", ids</code>: block 1 bottom,
+2 top, 3 y = −D/2, 4 x = W/2, 5 y = D/2, 6 x = −W/2; cylinder 1 bottom, 2 top, 3 side; sphere 1). Everything else works as in 2-D:
+systems (<code>createpde(N)</code>, <code>EquationIndex</code>), m ≠ 0 and the λ² eigenproblem, coefficients as functions of location
+(<code>.x</code>, <code>.y</code>, <code>.z</code>) and state (<code>.u</code>, <code>.ux</code>, <code>.uy</code>, <code>.uz</code>). c takes 1, 3 (diagonal),
+6 (symmetric: c11 c12 c22 c13 c23 c33) or 9 values per equation, or N², 9N² for coupling. <code>interpolateSolution(result, x, y, z[, iU][, iT])</code>
+and <code>evaluateGradient</code> (three outputs; <code>ZGradients</code> in the result). There are no 3-D plots yet.</p>
 <pre class="ex">model = createpde();
 model.Geometry = multicuboid(1, 1, 1);
-generateMesh(model, "Hmax", 0.1, "GeometricOrder", "linear");
+generateMesh(model, "Hmax", 0.15);
 applyBoundaryCondition(model, "dirichlet", "Face", 1:6, "u", 0);
 specifyCoefficients(model, "m", 0, "d", 1, "c", 1, "a", 0, "f", 0);
 r = solvepdeeig(model, [0 70]);
-r.Eigenvalues' / pi^2      % ≈ 3 6 6 6 (exact: j² + k² + l²)</pre>
+r.Eigenvalues' / pi^2      % ≈ 3 6 6 6 (exact: j² + k² + l²)
+
+model = createpde();
+importGeometry(model, "bracket.stl");   % a closed surface from CAD
+generateMesh(model, "Hmax", 2);
+model.Geometry.NumFaces                 % faces split at 30° edges</pre>
 <h3>Finite differences on grids</h3>
 <p>For the heat, wave and advection–diffusion equations on rectangular grids, write the spatial derivatives as sparse
 matrices (the method of lines) and integrate in time with <code>ode15s</code> (stiff) or <code>ode45</code>; give a constant

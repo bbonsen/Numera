@@ -138,7 +138,7 @@ fn errors_and_display() {
     let shown = it.get_var("model").unwrap().display("model");
     assert!(shown.contains("3-D sphere"), "{shown}");
     for (code, want) in [
-        ("generateMesh(model, \"GeometricOrder\", \"quadratic\")", "linear tetrahedra"),
+        ("generateMesh(model, \"GeometricOrder\", \"cubic\")", "linear\" or \"quadratic"),
         ("applyBoundaryCondition(model, \"dirichlet\", \"Edge\", 1, \"u\", 0)", "faces"),
         ("applyBoundaryCondition(model, \"dirichlet\", \"Face\", 2, \"u\", 0)", "face 2"),
         ("multicuboid(1, -2, 3)", "positive"),
@@ -149,4 +149,275 @@ fn errors_and_display() {
     }
     it.eval("generateMesh(model, \"Hmax\", 1); nf = g.NumFaces;").unwrap();
     assert_eq!(it.get_var("nf").unwrap().to_matrix().unwrap().data, vec![6.0]);
+}
+
+/// The surfaces of the mesher's unit tests, written as STL files for importGeometry.
+mod stl {
+    pub type P3 = [f64; 3];
+    pub fn l_prism() -> Vec<[P3; 3]> {
+        let ring: [(f64, f64); 8] = [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0), (0.0, 1.0)];
+        let squares = [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], [(1.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0)], [(0.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)]];
+        let mut t = vec![];
+        for z in [0.0, 1.0] {
+            for q in &squares {
+                let v = q.map(|(x, y)| [x, y, z]);
+                t.push([v[0], v[1], v[2]]);
+                t.push([v[0], v[2], v[3]]);
+            }
+        }
+        for k in 0..8 {
+            let (a, b) = (ring[k], ring[(k + 1) % 8]);
+            let (p0, p1, p2, p3) = ([a.0, a.1, 0.0], [b.0, b.1, 0.0], [b.0, b.1, 1.0], [a.0, a.1, 1.0]);
+            t.push([p0, p1, p2]);
+            t.push([p0, p2, p3]);
+        }
+        t
+    }
+    pub fn icosphere(levels: usize) -> Vec<[P3; 3]> {
+        let g = (1.0 + 5f64.sqrt()) / 2.0;
+        let mut v: Vec<P3> = vec![[-1.0, g, 0.0], [1.0, g, 0.0], [-1.0, -g, 0.0], [1.0, -g, 0.0], [0.0, -1.0, g], [0.0, 1.0, g], [0.0, -1.0, -g], [0.0, 1.0, -g], [g, 0.0, -1.0], [g, 0.0, 1.0], [-g, 0.0, -1.0], [-g, 0.0, 1.0]];
+        let mut f: Vec<[usize; 3]> = vec![[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]];
+        for _ in 0..levels {
+            let mut mid = std::collections::HashMap::new();
+            let mut nf = vec![];
+            for tri in &f {
+                let mut m = [0usize; 3];
+                for k in 0..3 {
+                    let (a, b) = (tri[k].min(tri[(k + 1) % 3]), tri[k].max(tri[(k + 1) % 3]));
+                    m[k] = *mid.entry((a, b)).or_insert_with(|| {
+                        v.push([0, 1, 2].map(|c| (v[a][c] + v[b][c]) / 2.0));
+                        v.len() - 1
+                    });
+                }
+                nf.extend([[tri[0], m[0], m[2]], [tri[1], m[1], m[0]], [tri[2], m[2], m[1]], [m[0], m[1], m[2]]]);
+            }
+            f = nf;
+        }
+        let v: Vec<P3> = v.iter().map(|q| { let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt(); q.map(|x| x / l) }).collect();
+        f.iter().map(|t| t.map(|i| v[i])).collect()
+    }
+    /// Writes a binary STL into a fresh temporary file and returns its path.
+    pub fn file(name: &str, tris: &[[P3; 3]]) -> String {
+        let dir = std::env::temp_dir().join(format!("numera-fem3d-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.stl"));
+        std::fs::write(&path, numera_core::pde::surface::write_stl(tris)).unwrap();
+        path.to_string_lossy().replace('\\', "/")
+    }
+}
+
+/// An imported non-convex L-shaped prism: u = z between the bottom (face 1, u = 0) and the
+/// top (face 2, u = 1) with insulated walls, and a linear u with Dirichlet faces all round,
+/// both exact on the Delaunay mesh.
+#[test]
+fn imported_l_prism_reproduces_linear_solutions() {
+    let f = stl::file("lprism", &stl::l_prism());
+    let it = run(&format!(r#"
+        model = createpde();
+        gm = importGeometry(model, "{f}");
+        nf = gm.NumFaces; ne = gm.NumEdges; nv = gm.NumVertices;
+        generateMesh(model, "Hmax", 0.3);
+        applyBoundaryCondition(model, "dirichlet", "Face", 1, "u", 0);
+        applyBoundaryCondition(model, "dirichlet", "Face", 2, "u", 1);
+        specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 0);
+        r = solvepde(model); p = r.Mesh.Nodes;
+        e1 = max(abs(r.NodalSolution - p(3, :)'));
+        ex = @(x, y, z) 2 - x + 3*y - 0.5*z;
+        applyBoundaryCondition(model, "dirichlet", "Face", 1:8, "u", @(loc, st) ex(loc.x, loc.y, loc.z));
+        r = solvepde(model);
+        e2 = max(abs(r.NodalSolution - ex(p(1,:), p(2,:), p(3,:))'));
+        out = interpolateSolution(r, 1.5, 1.5, 0.5);
+        m2 = createpde(); m2.Geometry = importGeometry("{f}"); n2 = m2.Geometry.NumFaces;
+    "#));
+    assert_eq!((scalar(&it, "nf"), scalar(&it, "ne"), scalar(&it, "nv"), scalar(&it, "n2")), (8.0, 18.0, 12.0, 8.0));
+    assert!(scalar(&it, "e1") < 1e-10, "{}", scalar(&it, "e1"));
+    assert!(scalar(&it, "e2") < 1e-10, "{}", scalar(&it, "e2"));
+    assert!(scalar(&it, "out").is_nan(), "the notch is outside");
+}
+
+/// −Δu = 1 in an imported ball (an icosphere STL, one face), u = 0 on the surface:
+/// u = (1 − r²)/6 up to the faceting (about 1e-3 here, which is all quadratic elements
+/// show) and O(h²) for linear ones.
+#[test]
+fn imported_ball_poisson() {
+    let f = stl::file("ball", &stl::icosphere(3));
+    let it = run(&format!(r#"
+        e = zeros(1, 2); hs = [0.4 0.2];
+        for k = 1:2
+            model = createpde(); importGeometry(model, "{f}");
+            generateMesh(model, "Hmax", hs(k), "GeometricOrder", "linear");
+            applyBoundaryCondition(model, "dirichlet", "Face", 1, "u", 0);
+            specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
+            r = solvepde(model); p = r.Mesh.Nodes;
+            e(k) = max(abs(r.NodalSolution - ((1 - sum(p.^2, 1))/6)'));
+        end
+    "#));
+    let e = num(&it, "e");
+    assert!(e[1] < 0.006 && e[1] < 0.6 * e[0], "{e:?}");
+}
+
+#[test]
+fn import_errors() {
+    let open: Vec<[[f64; 3]; 3]> = stl::l_prism()[..27].to_vec();
+    let f = stl::file("open", &open);
+    let mut it = Interpreter::new();
+    let e = it.eval(&format!("importGeometry(\"{f}\")")).unwrap_err().to_string();
+    assert!(e.contains("not closed"), "{e}");
+    let e = it.eval("importGeometry(\"nothing-here.stl\")").unwrap_err().to_string();
+    assert!(e.contains("cannot read"), "{e}");
+    let e = it.eval("importGeometry(\"part.step\")").unwrap_err().to_string();
+    assert!(e.contains("STL"), "{e}");
+}
+
+/// Quadratic tetrahedra reproduce quadratic solutions: a harmonic one with Dirichlet faces,
+/// and x² + y² + z² for an anisotropic c = diag(1, 2, 3) (f = −12) with a Neumann face.
+#[test]
+fn quadratic_tetrahedra_are_exact_for_quadratics() {
+    let it = run(r#"
+        model = createpde(); model.Geometry = multicuboid(1, 0.8, 0.6);
+        mesh = generateMesh(model, "Hmax", 0.3);
+        rows = size(mesh.Elements, 1);
+        ex = @(x, y, z) x.^2 + y.^2 - 2*z.^2 + x.*y - 3*y.*z + 1;
+        applyBoundaryCondition(model, "dirichlet", "Face", 1:6, "u", @(loc, st) ex(loc.x, loc.y, loc.z));
+        specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 0);
+        r = solvepde(model); p = r.Mesh.Nodes;
+        e1 = max(abs(r.NodalSolution - ex(p(1,:), p(2,:), p(3,:))'));
+        q = [0.11 -0.2 0.37; 0.05 0.3 -0.1; 0.2 0.5 0.01];
+        e2 = max(abs(interpolateSolution(r, q) - ex(q(1,:), q(2,:), q(3,:))'));
+        [gx, gy, gz] = evaluateGradient(r, q(1,:), q(2,:), q(3,:));
+        e3 = max(abs([gx - (2*q(1,:) + q(2,:))', gy - (2*q(2,:) + q(1,:) - 3*q(3,:))', gz - (-4*q(3,:) - 3*q(2,:))']), [], "all");
+        % anisotropic: −∇·(diag(1,2,3)∇u) = −12 for u = x² + y² + z²; the top (face 2, z = 0.6)
+        % is a Neumann face with n·(c∇u) = 3·2z = 3.6
+        ex2 = @(x, y, z) x.^2 + y.^2 + z.^2;
+        applyBoundaryCondition(model, "dirichlet", "Face", [1 3:6], "u", @(loc, st) ex2(loc.x, loc.y, loc.z));
+        applyBoundaryCondition(model, "neumann", "Face", 2, "g", 3.6);
+        specifyCoefficients(model, "m", 0, "d", 0, "c", [1; 2; 3], "a", 0, "f", -12);
+        r = solvepde(model);
+        e4 = max(abs(r.NodalSolution - ex2(p(1,:), p(2,:), p(3,:))'));
+    "#);
+    assert_eq!(scalar(&it, "rows"), 10.0);
+    for k in ["e1", "e2", "e3", "e4"] {
+        assert!(scalar(&it, k) < 1e-9, "{k} {}", scalar(&it, k));
+    }
+}
+
+/// Two coupled equations, −Δu₁ + u₂ = f₁ and −2Δu₂ + u₁ = f₂, with u₁ = x², u₂ = yz (exact
+/// for quadratic elements); u₂ has an insulated face through EquationIndex.
+#[test]
+fn a_system_of_two_equations() {
+    let it = run(r#"
+        model = createpde(2); model.Geometry = multicuboid(1, 1, 1);
+        generateMesh(model, "Hmax", 0.35);
+        ex = @(loc) [loc.x.^2; loc.y.*loc.z];
+        applyBoundaryCondition(model, "dirichlet", "Face", 1:6, "u", @(loc, st) ex(loc));
+        % face 6 is x = −1/2: n·(2∇u₂) = 0 there
+        applyBoundaryCondition(model, "neumann", "Face", 6, "g", [0; 0], "q", zeros(2), "EquationIndex", 2);
+        specifyCoefficients(model, "m", 0, "d", 0, "c", [1; 2], "a", [0; 1; 1; 0], "f", @(loc, st) [-2 + loc.y.*loc.z; loc.x.^2]);
+        r = solvepde(model); p = r.Mesh.Nodes;
+        sz = size(r.NodalSolution);
+        e = max(abs(r.NodalSolution - ex(struct("x", p(1,:), "y", p(2,:), "z", p(3,:)))'), [], "all");
+        u2 = interpolateSolution(r, 0.1, 0.2, 0.3, 2);
+        both = interpolateSolution(r, [0.1 0.2], [0.2 0.1], [0.3 0.4], 1:2);
+        eb = max(abs(both - [0.01 0.06; 0.04 0.04]), [], "all");
+    "#);
+    assert_eq!(num(&it, "sz")[1], 2.0);
+    assert!(scalar(&it, "e") < 1e-9, "{}", scalar(&it, "e"));
+    assert!((scalar(&it, "u2") - 0.06).abs() < 1e-9);
+    assert!(scalar(&it, "eb") < 1e-9, "{}", scalar(&it, "eb"));
+}
+
+/// The wave equation (m = 1) in the unit block from its first mode: u = cos(√3·π·t)·u₀,
+/// and the natural frequency from solvepdeeig with m.
+#[test]
+fn waves_and_natural_frequencies_with_m() {
+    let it = run(r#"
+        model = createpde(); model.Geometry = multicuboid(1, 1, 1);
+        generateMesh(model, "Hmax", 0.25);
+        applyBoundaryCondition(model, "dirichlet", "Face", 1:6, "u", 0);
+        specifyCoefficients(model, "m", 1, "d", 0, "c", 1, "a", 0, "f", 0);
+        setInitialConditions(model, @(loc) cos(pi*loc.x).*cos(pi*loc.y).*sin(pi*loc.z), 0);
+        T = 0.3; r = solvepde(model, [0 T]);
+        uc = interpolateSolution(r, 0, 0, 0.5, 2);
+        err = abs(uc - cos(sqrt(3)*pi*T));
+        e = solvepdeeig(model, [0 7]);
+        w = e.Eigenvalues(1) / (sqrt(3)*pi);
+        ne = numel(e.Eigenvalues);
+    "#);
+    assert!(scalar(&it, "err") < 0.01, "{}", scalar(&it, "err"));
+    assert!((scalar(&it, "w") - 1.0).abs() < 0.005, "{}", scalar(&it, "w"));
+    assert_eq!(scalar(&it, "ne"), 1.0);
+}
+
+/// Quadratic elements on the ball (isoparametric: midside nodes on the sphere) converge at
+/// about third order to u = (1 − r²)/6; the cube's eigenvalues converge at fourth order.
+#[test]
+fn quadratic_ball_and_cube_eigenvalues() {
+    let it = run(r#"
+        e = zeros(1, 2);
+        for k = 1:2
+            model = createpde(); model.Geometry = multisphere(1);
+            generateMesh(model, "Hmax", 0.8 / k);
+            applyBoundaryCondition(model, "dirichlet", "Face", 1, "u", 0);
+            specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
+            r = solvepde(model); p = r.Mesh.Nodes;
+            e(k) = max(abs(r.NodalSolution - ((1 - sum(p.^2, 1))/6)'));
+        end
+        model = createpde(); model.Geometry = multicuboid(1, 1, 1);
+        applyBoundaryCondition(model, "dirichlet", "Face", 1:6, "u", 0);
+        specifyCoefficients(model, "m", 0, "d", 1, "c", 1, "a", 0, "f", 0);
+        generateMesh(model, "Hmax", 0.5);
+        l1 = solvepdeeig(model, [0 40]).Eigenvalues(1) / pi^2;
+        generateMesh(model, "Hmax", 0.25);
+        lam = solvepdeeig(model, [0 70]).Eigenvalues' / pi^2;
+        rate = log2((l1 - 3) / (lam(1) - 3));
+    "#);
+    // P2 eigenvalues converge at O(h⁴)
+    assert!(scalar(&it, "rate") > 3.3, "{}", scalar(&it, "rate"));
+    let e = num(&it, "e");
+    // Hmax 0.8 → 0.4 gives 4 → 6 cells across (h ratio 1.5): about third order
+    assert!(e[1] < 1e-3 && (e[0] / e[1]).ln() / 1.5f64.ln() > 2.2, "{e:?}");
+    let lam = num(&it, "lam");
+    assert_eq!(lam.len(), 4, "{lam:?}");
+    for (a, b) in lam.iter().zip([3.0, 6.0, 6.0, 6.0]) {
+        assert!(*a > b && *a < 1.04 * b, "{lam:?}");
+    }
+}
+
+/// The boundary surface handed to plots: triangles over Mesh.Nodes with their faces.
+#[test]
+fn boundary_surface_for_plots() {
+    use numera_core::pde::boundary_surface;
+    let area = |s: &numera_core::pde::Surface3, f: usize| -> f64 {
+        s.tris
+            .iter()
+            .zip(&s.face)
+            .filter(|(_, &g)| f == 0 || g == f)
+            .map(|(t, _)| {
+                let (a, b, c) = (s.nodes[t[0]], s.nodes[t[1]], s.nodes[t[2]]);
+                let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() / 2.0
+            })
+            .sum()
+    };
+    for order in ["linear", "quadratic"] {
+        let it = run(&format!(r#"
+            model = createpde(); model.Geometry = multicuboid(2, 1, 0.5);
+            generateMesh(model, "Hmax", 0.3, "GeometricOrder", "{order}");
+            applyBoundaryCondition(model, "dirichlet", "Face", 1:6, "u", 0);
+            specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
+            r = solvepde(model);
+        "#));
+        let s = boundary_surface(it.get_var("model").unwrap()).unwrap().unwrap();
+        assert!((area(&s, 0) - 7.0).abs() < 1e-12, "{order} {}", area(&s, 0));
+        assert!((area(&s, 2) - 2.0).abs() < 1e-12);
+        let r = boundary_surface(it.get_var("r").unwrap()).unwrap().unwrap();
+        assert_eq!(r.tris.len(), s.tris.len());
+        assert!((area(&r, 0) - 7.0).abs() < 1e-12);
+        assert!(r.face.iter().all(|&f| f == 0));
+    }
+    let it = run("x = 1; m2 = createpde();");
+    assert!(boundary_surface(it.get_var("x").unwrap()).is_none());
+    assert!(boundary_surface(it.get_var("m2").unwrap()).is_none());
 }
