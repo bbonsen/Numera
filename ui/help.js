@@ -102,7 +102,9 @@ v(v > 25)             % logical mask</pre>
 <p><code>+ - * / ^</code> are matrix operations; <code>.* ./ .^</code> work element by element.
 <code>A'</code> transposes, <code>A \\ b</code> solves <i>Ax = b</i>.
 Comparisons <code>== != ~= &lt; &lt;= &gt; &gt;=</code>; logic <code>&amp;&amp; || ! ~</code>.
-<code>+</code> joins strings.</p>
+<code>+</code> joins strings.
+As in Octave, <code>x += 2</code> means <code>x = x + 2</code> (also <code>-= *= /= ^=</code>, and on
+<code>v(i)</code> or <code>s.f</code>), and the statements <code>k++</code> and <code>k--</code> add or subtract 1.</p>
 <h3>Control flow</h3>
 <pre class="ex">for k = 1:3
   if mod(k, 2) == 0

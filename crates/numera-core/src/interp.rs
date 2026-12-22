@@ -312,51 +312,211 @@ impl Interpreter {
         }
     }
 
+    /// `target = rhs` with one target. A real scalar value is stored without allocating
+    /// where possible: into the variable's own storage, `x(i)` or `s.f`.
+    fn assign_single(&mut self, lv: &LValue, rhs: &Expr, print: bool) -> Result<()> {
+        let (LValue::Var(n) | LValue::Path(n, _)) = lv else {
+            // `[~] = f()` still runs f
+            self.eval_expr(rhs)?;
+            return Ok(());
+        };
+        let path = match lv {
+            LValue::Path(_, p) => p.as_slice(),
+            _ => &[],
+        };
+        let v = match (self.eval_operand(rhs)?, path) {
+            (Operand::Real(x, is_bool), []) => {
+                self.store_scalar(n, x, is_bool);
+                None
+            }
+            (Operand::Real(x, is_bool), [Access::Paren(args)]) => {
+                if self.assign_in_place(n, args, x, is_bool)? { None } else { Some(Operand::Real(x, is_bool).into_value()) }
+            }
+            (op, [Access::Field(f)]) => self.set_field_in_place(n, f, op).err().map(Operand::into_value),
+            (op, _) => Some(op.into_value()),
+        };
+        match v {
+            Some(v) => self.assign_one(lv, v, print),
+            None => {
+                if print {
+                    let d = self.get_var(n).unwrap().display(n);
+                    self.print(&d);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `target op= e`: `value` is `target op (e)`. When every subscript of the target can
+    /// be evaluated twice unnoticed (variables, numbers, `end`, arithmetic) this is the plain
+    /// assignment; otherwise each such subscript (`x(randi(3)) += 1`) is evaluated once
+    /// first, into a hidden variable, so the element read is the element written.
+    fn op_assign(&mut self, lv: &LValue, value: &Expr, print: bool) -> Result<()> {
+        let LValue::Path(n, path) = lv else { return self.assign_single(lv, value, print) };
+        let pure = |it: &mut Self, a: &Access| match a {
+            Access::Paren(args) | Access::Brace(args) => args.iter().all(|e| matches!(e, Expr::Colon) || it.pure_index(e)),
+            Access::Field(_) => true,
+            Access::DynField(e) => it.pure_index(e),
+        };
+        let Expr::Binary(op, _, rhs) = value.strip() else { return self.assign_single(lv, value, print) };
+        if path.iter().all(|a| pure(self, a)) {
+            if let [Access::Paren(args)] = path.as_slice() {
+                return self.op_assign_element(n, args, *op, rhs, print);
+            }
+            return self.assign_single(lv, value, print);
+        }
+        let mut temps: Vec<String> = Vec::new();
+        let r = (|| {
+            let mut new_path: Vec<Access> = Vec::new();
+            for a in path {
+                let read = path_expr(n, &new_path);
+                let mut hold = |it: &mut Self, e: &Expr, extent: Option<usize>| -> Result<Expr> {
+                    if matches!(e, Expr::Colon) || it.pure_index(e) {
+                        return Ok(e.clone());
+                    }
+                    if let Some(x) = extent {
+                        it.end_ctx.push(x);
+                    }
+                    let v = it.eval_expr(e);
+                    if extent.is_some() {
+                        it.end_ctx.pop();
+                    }
+                    let t = format!("#subscript{}", temps.len());
+                    it.set_var(&t, v?);
+                    temps.push(t.clone());
+                    Ok(Expr::Ident(t))
+                };
+                new_path.push(match a {
+                    Access::Field(f) => Access::Field(f.clone()),
+                    Access::DynField(e) => Access::DynField(hold(self, e, None)?),
+                    Access::Paren(args) | Access::Brace(args) => {
+                        let dims = self.eval_expr(&read)?.dims();
+                        let ext = crate::nd::folded(&dims, args.len().max(1));
+                        let args = args.iter().enumerate().map(|(k, e)| hold(self, e, ext.get(k).copied())).collect::<Result<Vec<_>>>()?;
+                        if matches!(a, Access::Paren(_)) { Access::Paren(args) } else { Access::Brace(args) }
+                    }
+                });
+            }
+            if let [Access::Paren(args)] = new_path.as_slice() {
+                return self.op_assign_element(n, args, *op, rhs, print);
+            }
+            let value = Expr::Binary(*op, Box::new(path_expr(n, &new_path)), rhs.clone());
+            self.assign_single(&LValue::Path(n.clone(), new_path), &value, print)
+        })();
+        for t in temps {
+            self.clear_var(&t);
+        }
+        r
+    }
+
+    /// `x(args) op= rhs` with subscripts that can be evaluated twice unnoticed: one element
+    /// of a numeric array is updated where it is, with its subscripts evaluated once;
+    /// anything else is `x(args) = x(args) op rhs`, with `rhs` evaluated once.
+    fn op_assign_element(&mut self, n: &str, args: &[Expr], op: BinOp, rhs: &Expr, print: bool) -> Result<()> {
+        let r = self.eval_operand(rhs)?;
+        if let (Operand::Real(q, _), Some(Value::Num(m))) = (&r, self.get_var(n)) {
+            if !m.is_nd() {
+                let (rows, cols) = (m.rows, m.cols);
+                if let Subs::One(sub, k) = self.eval_subscripts(args, rows, cols)? {
+                    let pos = if k == 1 { sub[0] } else if sub[0] < rows && sub[1] < cols { sub[0] + sub[1] * rows } else { usize::MAX };
+                    if let Some(Value::Num(m)) = self.var_mut(n) {
+                        if let Some((x, _)) = m.data.get(pos).and_then(|&p| scalar_op(op, p, *q)) {
+                            m.data[pos] = x;
+                            if print {
+                                let d = self.get_var(n).unwrap().display(n);
+                                self.print(&d);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        let target = Expr::Call(Box::new(Expr::Ident(n.to_string())), args.to_vec());
+        let old = self.eval_expr(&target)?;
+        let v = binary(op, &old, &r.into_value())?;
+        self.assign_one(&LValue::Path(n.to_string(), vec![Access::Paren(args.to_vec())]), v, print)
+    }
+
+    /// Store `v` into one assignment target, printing it when asked.
+    fn assign_one(&mut self, lv: &LValue, v: Value, print: bool) -> Result<()> {
+        match lv {
+            LValue::Ignore => {}
+            LValue::Var(n) => {
+                if print {
+                    let d = v.display(n);
+                    self.print(&d);
+                }
+                self.set_var(n, v);
+            }
+            LValue::Path(n, path) => {
+                let scalar = match &v {
+                    Value::Num(m) if m.is_scalar() => Some((m.data[0], false)),
+                    Value::Bool(m) if m.is_scalar() => Some((m.data[0], true)),
+                    _ => None,
+                };
+                let in_place = match (path.as_slice(), scalar) {
+                    ([Access::Paren(args)], Some((x, b))) => self.assign_in_place(n, args, x, b)?,
+                    _ => false,
+                };
+                if !in_place {
+                    let cur = self.get_var(n).cloned();
+                    let new = self.assign_path(cur, path, v)?;
+                    self.set_var(n, new);
+                }
+                if print {
+                    let d = self.get_var(n).unwrap().display(n);
+                    self.print(&d);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `s.f = v` on a 1×1 struct variable that already has the field `f`, changed where
+    /// it is (copied first only when another variable shares the struct). Gives the value
+    /// back when the general path must handle it.
+    fn set_field_in_place(&mut self, name: &str, f: &str, v: Operand) -> std::result::Result<(), Operand> {
+        let Some(Value::Struct(st)) = self.var_mut(name) else { return Err(v) };
+        let Some(k) = st.field_index(f).filter(|_| st.numel() == 1) else { return Err(v) };
+        let slot = &mut Rc::make_mut(st).elems[0][k];
+        match (slot, v) {
+            (Value::Num(m), Operand::Real(x, false)) | (Value::Bool(m), Operand::Real(x, true)) if m.rows == 1 && m.cols == 1 => m.data[0] = x,
+            (slot, v) => *slot = v.into_value(),
+        }
+        Ok(())
+    }
+
     /// `x(i) = v` and `x(r, c) = v` for a real scalar v into a numeric variable, done in
     /// place: within bounds, or appending one element to a vector (`x(end + 1) = v`).
     /// Returns false (having changed nothing and run nothing with side effects) when the
     /// general path must handle it.
-    fn assign_in_place(&mut self, name: &str, args: &[Expr], rhs: &Value) -> Result<bool> {
-        let (x, rhs_bool) = match rhs {
-            Value::Num(m) if m.is_scalar() => (m.data[0], false),
-            Value::Bool(m) if m.is_scalar() => (m.data[0], true),
-            _ => return Ok(false),
-        };
-        let shape = match self.get_var(name) {
+    fn assign_in_place(&mut self, name: &str, args: &[Expr], x: f64, rhs_bool: bool) -> Result<bool> {
+        let (rows, cols) = match self.get_var(name) {
             // a logical stays logical only when a logical is stored
-            Some(Value::Num(m)) if !m.is_nd() => [m.rows, m.cols],
-            Some(Value::Bool(m)) if rhs_bool && !m.is_nd() => [m.rows, m.cols],
+            Some(Value::Num(m)) if !m.is_nd() => (m.rows, m.cols),
+            Some(Value::Bool(m)) if rhs_bool && !m.is_nd() => (m.rows, m.cols),
             _ => return Ok(false),
         };
         // the index is evaluated here and must not be evaluated again by the general path
         if !args.iter().all(|a| self.pure_index(a)) {
             return Ok(false);
         }
-        let idx = self.resolve_index(args, &shape)?;
-        let one = |i: &Idx| match i {
-            Idx::List(l, _) if l.len() == 1 => Some(l[0]),
-            _ => None,
-        };
+        let Subs::One(sub, n) = self.eval_subscripts(args, rows, cols)? else { return Ok(false) };
         let Some(Value::Num(m) | Value::Bool(m)) = self.var_mut(name) else { return Ok(false) };
-        match idx.as_slice() {
-            [i] => match one(i) {
-                Some(k) if k < m.data.len() => m.data[k] = x,
-                // growing a vector by one element
-                Some(k) if k == m.data.len() && (m.rows == 1 || m.data.is_empty() && m.rows == 0) => {
-                    m.data.push(x);
-                    m.rows = 1;
-                    m.cols = m.data.len();
-                }
-                Some(k) if k == m.data.len() && m.cols == 1 => {
-                    m.data.push(x);
-                    m.rows = m.data.len();
-                }
-                _ => return Ok(false),
-            },
-            [r, c] => match (one(r), one(c)) {
-                (Some(r), Some(c)) if r < m.rows && c < m.cols => m.set(r, c, x),
-                _ => return Ok(false),
-            },
+        match (n, sub) {
+            (1, [k, _]) if k < m.data.len() => m.data[k] = x,
+            // growing a vector by one element
+            (1, [k, _]) if k == m.data.len() && (m.rows == 1 || m.data.is_empty() && m.rows == 0) => {
+                m.data.push(x);
+                m.rows = 1;
+                m.cols = m.data.len();
+            }
+            (1, [k, _]) if k == m.data.len() && m.cols == 1 => {
+                m.data.push(x);
+                m.rows = m.data.len();
+            }
+            (2, [r, c]) if r < m.rows && c < m.cols => m.set(r, c, x),
             _ => return Ok(false),
         }
         Ok(true)
@@ -493,6 +653,10 @@ impl Interpreter {
                 }
             }
             StmtKind::Assign(lvs, rhs) => {
+                if let [lv @ (LValue::Var(_) | LValue::Path(..))] = lvs.as_slice() {
+                    self.assign_single(lv, rhs, s.print)?;
+                    return Ok(Flow::Normal);
+                }
                 let vals = if lvs.len() == 1 {
                     vec![self.eval_expr(rhs)?]
                 } else {
@@ -503,39 +667,13 @@ impl Interpreter {
                     v
                 };
                 for (lv, v) in lvs.iter().zip(vals) {
-                    match lv {
-                        LValue::Ignore => {}
-                        LValue::Var(n) => {
-                            if s.print {
-                                let d = v.display(n);
-                                self.print(&d);
-                            }
-                            self.set_var(n, v);
-                        }
-                        LValue::Path(n, path) => {
-                            if let [Access::Paren(args)] = path.as_slice() {
-                                if self.assign_in_place(n, args, &v)? {
-                                    if s.print {
-                                        let d = self.get_var(n).unwrap().display(n);
-                                        self.print(&d);
-                                    }
-                                    continue;
-                                }
-                            }
-                            let cur = self.get_var(n).cloned();
-                            let new = self.assign_path(cur, path, v)?;
-                            self.set_var(n, new);
-                            if s.print {
-                                let d = self.get_var(n).unwrap().display(n);
-                                self.print(&d);
-                            }
-                        }
-                    }
+                    self.assign_one(lv, v, s.print)?;
                 }
             }
+            StmtKind::OpAssign(lv, value) => self.op_assign(lv, value, s.print)?,
             StmtKind::If(arms, els) => {
                 for (cond, body) in arms {
-                    if self.eval_expr(cond)?.is_true() {
+                    if self.eval_cond(cond)? {
                         return self.exec_block(body);
                     }
                 }
@@ -544,21 +682,36 @@ impl Interpreter {
                 }
             }
             StmtKind::For(var, range, body) => {
-                // `for k = a:s:b` counts without building the range
+                // `for k = a:s:b` counts without building the range (integer ranges
+                // are built, so the loop variable keeps their class)
                 if let Expr::Range(a, st, b) = range.strip() {
-                    let a = self.eval_expr(a)?.as_scalar()?;
+                    let a = self.eval_expr(a)?;
                     let st = match st {
-                        Some(e) => self.eval_expr(e)?.as_scalar()?,
-                        None => 1.0,
+                        Some(e) => Some(self.eval_expr(e)?),
+                        None => None,
                     };
-                    let b = self.eval_expr(b)?.as_scalar()?;
+                    let b = self.eval_expr(b)?;
+                    if let Some(c) = range_class(&a, st.as_ref(), &b)? {
+                        let r = make_range(a.as_scalar()?, st.as_ref().map_or(Ok(1.0), Value::as_scalar)?, b.as_scalar()?)?;
+                        let Value::Typed(t) = crate::numtype::typed(c, &r) else { unreachable!() };
+                        for k in 0..t.m.data.len() {
+                            self.set_var(var, crate::numtype::rewrap(&t, Matrix::scalar(t.m.data[k])));
+                            match self.exec_block(body)? {
+                                Flow::Break => break,
+                                Flow::Return => return Ok(Flow::Return),
+                                _ => {}
+                            }
+                        }
+                        return Ok(Flow::Normal);
+                    }
+                    let (a, st, b) = (a.as_scalar()?, st.as_ref().map_or(Ok(1.0), Value::as_scalar)?, b.as_scalar()?);
                     let n = range_len(a, st, b)?;
                     if n == 0 {
                         // MATLAB leaves an empty loop variable
                         self.set_var(var, Value::Num(Matrix::zeros(1, 0)));
                     }
                     for i in 0..n {
-                        self.set_var(var, Value::scalar(a + st * i as f64));
+                        self.store_scalar(var, a + st * i as f64, false);
                         match self.exec_block(body)? {
                             Flow::Break => break,
                             Flow::Return => return Ok(Flow::Return),
@@ -662,7 +815,7 @@ impl Interpreter {
                     Flow::Return => return Ok(Flow::Return),
                     _ => {}
                 }
-                if self.eval_expr(cond)?.is_true() {
+                if self.eval_cond(cond)? {
                     break;
                 }
             },
@@ -692,7 +845,7 @@ impl Interpreter {
                 }
             }
             StmtKind::While(cond, body) => {
-                while self.eval_expr(cond)?.is_true() {
+                while self.eval_cond(cond)? {
                     match self.exec_block(body)? {
                         Flow::Break => break,
                         Flow::Return => return Ok(Flow::Return),
@@ -725,21 +878,89 @@ impl Interpreter {
                     return Ok(v.clone());
                 }
             }
-            Expr::Binary(op, a, b) if !matches!(op, BinOp::AndAnd | BinOp::OrOr) => {
-                let a = self.eval_expr(a)?;
-                let b = self.eval_expr(b)?;
-                return binary(*op, &a, &b);
-            }
-            Expr::Unary(op, a) => {
-                let v = self.eval_expr(a)?;
-                return unary(*op, v);
-            }
+            Expr::Binary(..) | Expr::Unary(..) => return Ok(self.eval_operand(e)?.into_value()),
             _ => {}
         }
         self.eval_multi(e, 1)?
             .into_iter()
             .next()
             .ok_or_else(|| Error::msg("Expression produced no value").hint("this function does not return anything"))
+    }
+
+    /// Evaluate `e`, keeping a real scalar result as a plain number: arithmetic,
+    /// comparisons and element reads on scalars then allocate nothing along the way.
+    /// Every node is evaluated exactly once, as [`Self::eval_expr`] would.
+    pub(crate) fn eval_operand(&mut self, e: &Expr) -> Result<Operand> {
+        Ok(match e {
+            Expr::At(col, inner) => return self.eval_operand(inner).map_err(|err| err.at_col(*col)),
+            Expr::Num(v) => Operand::Real(*v, false),
+            Expr::End => match self.end_ctx.last() {
+                Some(&n) => Operand::Real(n as f64, false),
+                None => Operand::from(self.eval_expr(e)?),
+            },
+            Expr::Ident(n) => match self.get_var(n) {
+                Some(Value::Num(m)) if m.rows == 1 && m.cols == 1 => Operand::Real(m.data[0], false),
+                Some(Value::Bool(m)) if m.rows == 1 && m.cols == 1 => Operand::Real(m.data[0], true),
+                Some(v) => Operand::Val(v.clone()),
+                None => Operand::from(self.eval_expr(e)?),
+            },
+            Expr::Binary(BinOp::AndAnd, a, b) => Operand::Real((self.eval_cond(a)? && self.eval_cond(b)?) as u8 as f64, true),
+            Expr::Binary(BinOp::OrOr, a, b) => Operand::Real((self.eval_cond(a)? || self.eval_cond(b)?) as u8 as f64, true),
+            Expr::Binary(op, a, b) => {
+                let x = self.eval_operand(a)?;
+                let y = self.eval_operand(b)?;
+                if let (Operand::Real(p, _), Operand::Real(q, _)) = (&x, &y) {
+                    if let Some((r, is_bool)) = scalar_op(*op, *p, *q) {
+                        return Ok(Operand::Real(r, is_bool));
+                    }
+                }
+                Operand::from(binary(*op, &x.into_value(), &y.into_value())?)
+            }
+            Expr::Unary(op, a) => match (op, self.eval_operand(a)?) {
+                (UnOp::Neg, Operand::Real(p, _)) => Operand::Real(-p, false),
+                (UnOp::Not, Operand::Real(p, _)) if !p.is_nan() => Operand::Real((p == 0.0) as u8 as f64, true),
+                (UnOp::Plus, r @ Operand::Real(..)) => r,
+                (op, v) => Operand::from(unary(*op, v.into_value())?),
+            },
+            // `s.f` of a 1×1 struct variable, read where it is
+            Expr::Field(base, f) if matches!(base.strip(), Expr::Ident(n) if matches!(self.get_var(n), Some(Value::Struct(st)) if st.numel() == 1 && st.field_index(f).is_some())) => {
+                let Expr::Ident(n) = base.strip() else { unreachable!() };
+                let Some(Value::Struct(st)) = self.get_var(n) else { unreachable!() };
+                match st.get(0, f) {
+                    Some(Value::Num(m)) if m.rows == 1 && m.cols == 1 => Operand::Real(m.data[0], false),
+                    Some(Value::Bool(m)) if m.rows == 1 && m.cols == 1 => Operand::Real(m.data[0], true),
+                    Some(v) => Operand::Val(v.clone()),
+                    None => unreachable!(),
+                }
+            }
+            Expr::Call(callee, args) => match callee.strip() {
+                Expr::Ident(name) => match self.index_var(name, args)? {
+                    Some(op) => op,
+                    None => Operand::from(self.eval_expr(e)?),
+                },
+                _ => Operand::from(self.eval_expr(e)?),
+            },
+            _ => Operand::from(self.eval_expr(e)?),
+        })
+    }
+
+    /// The truth of a condition (`if`, `while`, `until`, `&&`, `||`): non-empty and all
+    /// non-zero.
+    fn eval_cond(&mut self, e: &Expr) -> Result<bool> {
+        Ok(match self.eval_operand(e)? {
+            Operand::Real(x, _) => x != 0.0,
+            Operand::Val(v) => v.is_true(),
+        })
+    }
+
+    /// `name = x` for a real scalar: written into the variable's own storage when it
+    /// already holds a scalar of the same kind, so no allocation is needed.
+    fn store_scalar(&mut self, name: &str, x: f64, is_bool: bool) {
+        match self.var_mut(name) {
+            Some(Value::Num(m)) if !is_bool && m.rows == 1 && m.cols == 1 => m.data[0] = x,
+            Some(Value::Bool(m)) if is_bool && m.rows == 1 && m.cols == 1 => m.data[0] = x,
+            _ => self.set_var(name, Operand::Real(x, is_bool).into_value()),
+        }
     }
 
     fn eval_multi(&mut self, e: &Expr, nargout: usize) -> Result<Vec<Value>> {
@@ -762,30 +983,20 @@ impl Interpreter {
             ),
             Expr::Matrix(rows) => self.build_matrix(rows)?,
             Expr::Range(a, step, b) => {
-                let a = self.eval_expr(a)?.as_scalar()?;
-                let s = match step {
-                    Some(s) => self.eval_expr(s)?.as_scalar()?,
-                    None => 1.0,
-                };
-                let b = self.eval_expr(b)?.as_scalar()?;
-                Value::Num(make_range(a, s, b)?)
-            }
-            Expr::Binary(op, a, b) => {
-                match op {
-                    BinOp::AndAnd => {
-                        return Ok(vec![Value::boolean(self.eval_expr(a)?.is_true() && self.eval_expr(b)?.is_true())])
-                    }
-                    BinOp::OrOr => return Ok(vec![Value::boolean(self.eval_expr(a)?.is_true() || self.eval_expr(b)?.is_true())]),
-                    _ => {}
-                }
                 let a = self.eval_expr(a)?;
+                let s = match step {
+                    Some(s) => Some(self.eval_expr(s)?),
+                    None => None,
+                };
                 let b = self.eval_expr(b)?;
-                binary(*op, &a, &b)?
+                let class = range_class(&a, s.as_ref(), &b)?;
+                let r = make_range(a.as_scalar()?, s.as_ref().map_or(Ok(1.0), Value::as_scalar)?, b.as_scalar()?)?;
+                match class {
+                    Some(c) => crate::numtype::typed(c, &r),
+                    None => Value::Num(r),
+                }
             }
-            Expr::Unary(op, a) => {
-                let v = self.eval_expr(a)?;
-                unary(*op, v)?
-            }
+            Expr::Binary(..) | Expr::Unary(..) => self.eval_operand(e)?.into_value(),
             Expr::Transpose(a) | Expr::DotTranspose(a) => match self.eval_expr(a)? {
                 Value::Bool(m) => Value::Bool(m.transpose()),
                 Value::Sym(m) => crate::symbolic::transpose(&m),
@@ -807,14 +1018,8 @@ impl Interpreter {
             Expr::Call(callee, args) => {
                 if let Expr::Ident(name) = callee.strip() {
                     // x(k) on a numeric variable: index it where it is, without copying x
-                    if let Some(Value::Num(m) | Value::Bool(m)) = self.get_var(name).filter(|v| !matches!(v, Value::Num(m) | Value::Bool(m) if m.is_nd())) {
-                        let shape = [m.rows, m.cols];
-                        let idx = self.resolve_index(args, &shape)?;
-                        return match self.get_var(name) {
-                            Some(Value::Num(m)) => Ok(vec![Value::Num(gather(m, &idx)?)]),
-                            Some(Value::Bool(m)) => Ok(vec![Value::Bool(gather(m, &idx)?)]),
-                            _ => Err(Error::msg(format!("`{name}` changed while its index was evaluated"))),
-                        };
+                    if let Some(op) = self.index_var(name, args)? {
+                        return Ok(vec![op.into_value()]);
                     }
                     if let Some(v) = self.get_var(name).cloned() {
                         if let Value::Func(f) = &v {
@@ -1291,27 +1496,57 @@ impl Interpreter {
             self.end_ctx.push(extent);
             let v = self.eval_expr(a);
             self.end_ctx.pop();
-            let v = v?;
-            out.push(match &v {
-                Value::Bool(m) => Idx::List(
-                    m.data.iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(i, _)| i).collect(),
-                    m.dims(),
-                ),
-                Value::Num(m) => {
-                    let mut idx = Vec::with_capacity(m.numel());
-                    for &x in &m.data {
-                        if x < 1.0 || x.fract() != 0.0 {
-                            return Err(Error::msg(format!("Index {} is invalid", crate::value::fmt_num(x)))
-                                .hint("indices start at 1 and must be whole numbers"));
-                        }
-                        idx.push(x as usize - 1);
-                    }
-                    Idx::List(idx, m.dims())
-                }
-                _ => return Err(Error::msg("Indices must be numbers or logical masks")),
-            });
+            out.push(value_to_idx(&v?)?);
         }
         Ok(out)
+    }
+
+    /// The subscripts of `x(i)` or `x(r, c)` into a `rows`×`cols` matrix: plain positions
+    /// when every subscript is one whole number (no allocation), else the general [`Idx`]
+    /// list. Each subscript is evaluated once, with `end` standing for its extent.
+    fn eval_subscripts(&mut self, args: &[Expr], rows: usize, cols: usize) -> Result<Subs> {
+        let n = args.len();
+        if !(1..=2).contains(&n) || args.iter().any(|a| matches!(a, Expr::Colon)) {
+            return Ok(Subs::General(self.resolve_index(args, &[rows, cols])?));
+        }
+        let extents = if n == 1 { [rows * cols, 0] } else { [rows, cols] };
+        let mut ops = [None, None];
+        for k in 0..n {
+            self.end_ctx.push(extents[k]);
+            let v = self.eval_operand(&args[k]);
+            self.end_ctx.pop();
+            ops[k] = Some(v?);
+        }
+        let whole = |o: &Option<Operand>| match o {
+            Some(Operand::Real(x, false)) if *x >= 1.0 && x.fract() == 0.0 && x.is_finite() => Some(*x as usize - 1),
+            _ => None,
+        };
+        match (whole(&ops[0]), n == 1 || whole(&ops[1]).is_some()) {
+            (Some(a), true) => Ok(Subs::One([a, whole(&ops[1]).unwrap_or(0)], n)),
+            _ => Ok(Subs::General(ops.into_iter().flatten().map(|o| value_to_idx(&o.into_value())).collect::<Result<_>>()?)),
+        }
+    }
+
+    /// `x(i)` or `x(r, c)` read from a numeric variable where it is, without copying it.
+    /// One element comes back as a plain number; None when `name` is not a numeric matrix.
+    fn index_var(&mut self, name: &str, args: &[Expr]) -> Result<Option<Operand>> {
+        let (rows, cols) = match self.get_var(name) {
+            Some(Value::Num(m) | Value::Bool(m)) if !m.is_nd() => (m.rows, m.cols),
+            _ => return Ok(None),
+        };
+        let subs = self.eval_subscripts(args, rows, cols)?;
+        let Some(Value::Num(m) | Value::Bool(m)) = self.get_var(name) else {
+            return Err(Error::msg(format!("`{name}` changed while its index was evaluated")));
+        };
+        let is_bool = matches!(self.get_var(name), Some(Value::Bool(_)));
+        let idx = match subs {
+            Subs::One([k, _], 1) if k < m.data.len() => return Ok(Some(Operand::Real(m.data[k], is_bool))),
+            Subs::One([r, c], 2) if r < m.rows && c < m.cols => return Ok(Some(Operand::Real(m.get(r, c), is_bool))),
+            Subs::One(s, n) => s[..n].iter().map(|&k| Idx::List(vec![k], vec![1, 1])).collect(),
+            Subs::General(idx) => idx,
+        };
+        let out = gather(m, &idx)?;
+        Ok(Some(Operand::from(if is_bool { Value::Bool(out) } else { Value::Num(out) })))
     }
 
     pub(crate) fn index_value(&mut self, v: &Value, args: &[Expr]) -> Result<Value> {
@@ -1772,6 +2007,24 @@ fn field_values(v: &Value, name: &str) -> Result<Vec<Value>> {
     }
 }
 
+/// The class of `a:s:b`: an integer (or single) class when an end point or the step has
+/// one, as in MATLAB (`int8(1):int8(3)` is int8, `1:int8(3)` too); None for doubles.
+fn range_class(a: &Value, s: Option<&Value>, b: &Value) -> Result<Option<crate::numtype::NumClass>> {
+    let vals: Vec<&Value> = [Some(a), s, Some(b)].into_iter().flatten().collect();
+    if !vals.iter().any(|v| matches!(v, Value::Typed(_))) {
+        return Ok(None);
+    }
+    let ints: Vec<_> = vals.iter().filter_map(|v| crate::numtype::class_of(v)).filter(|c| c.is_int()).collect();
+    if let Some(c) = ints.iter().find(|c| **c != ints[0]) {
+        return Err(Error::msg(format!("Colon operands must all be the same integer class, or doubles ({} and {})", ints[0].name(), c.name())));
+    }
+    let class = crate::numtype::concat_class(&vals);
+    if class.is_some_and(|c| c.is_int()) && vals.iter().any(|v| v.as_scalar().is_ok_and(|x| x.fract() != 0.0)) {
+        return Err(Error::msg("An integer range needs whole numbers for its ends and step").hint("use double(a):s:double(b) for a fractional step"));
+    }
+    Ok(class)
+}
+
 pub fn make_range(a: f64, s: f64, b: f64) -> Result<Matrix> {
     let n = range_len(a, s, b)?;
     if n == 0 {
@@ -1944,8 +2197,13 @@ fn unary(op: UnOp, v: Value) -> Result<Value> {
 /// `p op q` for two real scalars, as [`binary`] computes it; None where the result is not
 /// a real number (a negative base to a fractional power is complex).
 fn scalar_binary(op: BinOp, p: f64, q: f64) -> Option<Value> {
-    let num = Value::scalar;
-    let bool = |b: bool| Value::boolean(b);
+    scalar_op(op, p, q).map(|(x, b)| Operand::Real(x, b).into_value())
+}
+
+/// [`scalar_binary`] as a plain number and whether it is logical.
+fn scalar_op(op: BinOp, p: f64, q: f64) -> Option<(f64, bool)> {
+    let num = |x: f64| (x, false);
+    let bool = |b: bool| (b as u8 as f64, true);
     Some(match op {
         BinOp::Add => num(p + q),
         BinOp::Sub => num(p - q),
@@ -2099,4 +2357,73 @@ let out = match idx {
         _ => return Err(Error::msg("Only 1-D and 2-D indexing is supported")),
     };
     Ok(out)
+}
+
+/// The expression that reads `name` followed by `path` (`s.a{2}(3)`).
+fn path_expr(name: &str, path: &[Access]) -> Expr {
+    path.iter().fold(Expr::Ident(name.to_string()), |e, a| match a {
+        Access::Paren(args) => Expr::Call(Box::new(e), args.clone()),
+        Access::Brace(args) => Expr::CellIndex(Box::new(e), args.clone()),
+        Access::Field(f) => Expr::Field(Box::new(e), f.clone()),
+        Access::DynField(x) => Expr::DynField(Box::new(e), Box::new(x.clone())),
+    })
+}
+
+/// One index value as positions: a logical mask, or whole numbers from 1.
+fn value_to_idx(v: &Value) -> Result<Idx> {
+    Ok(match v {
+        // integer and single indices count like doubles: v(int8(2))
+        Value::Typed(t) => return value_to_idx(&Value::Num(t.m.clone())),
+        Value::Bool(m) => Idx::List(m.data.iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(i, _)| i).collect(), m.dims()),
+        Value::Num(m) => {
+            let mut idx = Vec::with_capacity(m.numel());
+            for &x in &m.data {
+                if x < 1.0 || x.fract() != 0.0 {
+                    return Err(Error::msg(format!("Index {} is invalid", crate::value::fmt_num(x)))
+                        .hint("indices start at 1 and must be whole numbers"));
+                }
+                idx.push(x as usize - 1);
+            }
+            Idx::List(idx, m.dims())
+        }
+        _ => return Err(Error::msg("Indices must be numbers or logical masks")),
+    })
+}
+
+/// A value on its way through an expression. Real scalars stay plain numbers, so scalar
+/// code (`s = s + k * k`) allocates nothing until a value is stored, and often not even
+/// then (see [`Interpreter::store_scalar`]).
+pub(crate) enum Operand {
+    /// A real double scalar, or a logical one (`true`).
+    Real(f64, bool),
+    Val(Value),
+}
+
+impl From<Value> for Operand {
+    /// A real scalar becomes a plain number; anything else stays a value.
+    fn from(v: Value) -> Operand {
+        match &v {
+            Value::Num(m) if m.rows == 1 && m.cols == 1 => Operand::Real(m.data[0], false),
+            Value::Bool(m) if m.rows == 1 && m.cols == 1 => Operand::Real(m.data[0], true),
+            _ => Operand::Val(v),
+        }
+    }
+}
+
+impl Operand {
+    fn into_value(self) -> Value {
+        match self {
+            Operand::Real(x, false) => Value::scalar(x),
+            Operand::Real(x, true) => Value::Bool(Matrix::scalar(x)),
+            Operand::Val(v) => v,
+        }
+    }
+}
+
+/// Subscripts from [`Interpreter::eval_subscripts`]: `One(positions, count)` for one or
+/// two whole-number subscripts (0-based, not yet checked against the size), else the
+/// general index list.
+enum Subs {
+    One([usize; 2], usize),
+    General(Vec<Idx>),
 }

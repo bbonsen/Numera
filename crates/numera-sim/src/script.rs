@@ -132,6 +132,9 @@ pub fn assigned(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                     }
                 }
             }
+            StmtKind::OpAssign(LValue::Var(n) | LValue::Path(n, _), _) => {
+                out.insert(n.clone());
+            }
             StmtKind::If(arms, other) => {
                 for (_, b) in arms {
                     assigned(b, out);
@@ -190,6 +193,13 @@ impl CTranslator<'_> {
                 StmtKind::Assign(lv, e) => {
                     let [LValue::Var(n)] = lv.as_slice() else {
                         return self.err("assigning to an element, a field or several outputs");
+                    };
+                    let _ = writeln!(out, "{pad}v_{n} = {};", self.expr(e, vars)?);
+                }
+                // `x += e`, `k++`: the value is already `x + (e)`
+                StmtKind::OpAssign(lv, e) => {
+                    let LValue::Var(n) = lv else {
+                        return self.err("assigning to an element or a field");
                     };
                     let _ = writeln!(out, "{pad}v_{n} = {};", self.expr(e, vars)?);
                 }
@@ -393,3 +403,21 @@ static inline real_t nm_rem(real_t a, real_t b) { return b == 0.0 ? a : a - trun
 static inline real_t nm_min(real_t a, real_t b) { return isnan(a) ? b : (isnan(b) ? a : (b < a ? b : a)); }
 static inline real_t nm_max(real_t a, real_t b) { return isnan(a) ? b : (isnan(b) ? a : (b > a ? b : a)); }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compound_assignment_in_c() {
+        let known: HashSet<String> = ["y".to_string()].into();
+        let tr = CTranslator { known: &known, what: "test" };
+        let mut out = String::new();
+        tr.block(&parse("k = 1; k += 2; k++; y = k;", "test").unwrap(), 0, &mut out).unwrap();
+        assert!(out.contains("v_k = (v_k + 2.0);") || out.contains("v_k = v_k + 2"), "{out}");
+        assert!(out.contains("v_y = v_k;"), "{out}");
+        let mut out = String::new();
+        let err = tr.block(&parse("y(2) += 1;", "test").unwrap(), 0, &mut out).unwrap_err();
+        assert!(err.contains("element"), "{err}");
+    }
+}

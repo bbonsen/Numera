@@ -172,3 +172,90 @@ fn indexing_in_a_loop_does_not_copy_the_array() {
     assert_eq!(it.get_var("s").unwrap().to_matrix().unwrap().data, [2001000.0]);
     assert!(took.as_secs_f64() < 3.0, "2000 element reads and writes on a 10^6 array took {took:?}");
 }
+
+#[test]
+fn compound_assignment() {
+    let it = run(
+        "x = 1; x += 4; x -= 1; x *= 3; x /= 2; x ^= 2;\n\
+         k = 0; for i = 1:5, k++; end, k--;\n\
+         v = zeros(1, 3); for i = 1:3, v(i) += i; v(end) += 1; end\n\
+         s.count = 0; for i = 1:4, s.count += i; end\n\
+         t.inner.list = [1 2]; t.inner.list(2) *= 10;\n\
+         c = {1, 'a'}; c{1} -= 3;\n\
+         m.(\"dyn\") = 2; m.(\"dyn\") ^= 3;\n\
+         n = int16(30000); n += 10000;",
+    );
+    assert_eq!(num(&it, "x"), [36.0]);
+    assert_eq!(num(&it, "k"), [4.0]);
+    assert_eq!(num(&it, "v"), [1.0, 2.0, 6.0]);
+    assert_eq!(num(&it, "n"), [32767.0], "an integer saturates");
+    let it2 = run("function r = t_()\n r = 1; r += 1;\nend\ns.count = 0; for i = 1:4, s.count += i; end, a = s.count; b = t_();");
+    assert_eq!(num(&it2, "a"), [10.0]);
+    assert_eq!(num(&it2, "b"), [2.0]);
+    // printing: without `;` the new value is shown
+    let mut it3 = Interpreter::new();
+    assert!(it3.eval("y = 1; y += 1").unwrap().contains("y = 2"));
+    assert!(it3.eval("y++").unwrap().contains("y = 3"));
+    // an undefined target is an error, as in Octave
+    assert!(err("zz += 1").contains("zz"));
+    // `++`/`--` with a space inside, or inside an expression, are not increments
+    assert!(Interpreter::new().eval("q = 1; q + + 1").is_ok());
+    assert!(Interpreter::new().eval("q = 1; w = q++;").is_err());
+}
+
+#[test]
+fn scalar_fast_paths_keep_semantics() {
+    // the scalar paths must give the same classes and errors as the general ones
+    let it = run(
+        "b = true; b2 = b; b2 = false; nb = -true; lt = 1 < 2; nn = ~5; pl = +true;\n\
+         s = 0; for k = 1:10, s = s + k * k - 1; end\n\
+         x = 1:5; r = 0; for k = 1:5, r = r + x(k) * x(end - k + 1); end\n\
+         A = zeros(3); for k = 1:9, A(mod(k - 1, 3) + 1, ceil(k / 3)) = k; end\n\
+         g = []; for k = 1:4, g(end + 1) = k; end\n\
+         p.v = 1; q = p; q.v = 5;\n\
+         L = [true false]; L(2) = true; e = L(2);",
+    );
+    let class = |n: &str| it.get_var(n).unwrap().type_name();
+    assert_eq!(class("b2"), "logical");
+    assert_eq!(class("nb"), "double");
+    assert_eq!(class("lt"), "logical");
+    assert_eq!(class("nn"), "logical");
+    assert_eq!(class("pl"), "logical");
+    assert_eq!(class("L"), "logical");
+    assert_eq!(class("e"), "logical");
+    assert_eq!(num(&it, "s"), [375.0]);
+    assert_eq!(num(&it, "r"), [35.0]);
+    assert_eq!(num(&it, "A"), (1..=9).map(f64::from).collect::<Vec<_>>());
+    assert_eq!(num(&it, "g"), [1.0, 2.0, 3.0, 4.0]);
+    let mut it = it;
+    assert_eq!(it.eval("disp(p.v)").unwrap().trim(), "1", "a struct copy is changed on its own");
+    assert!(err("x = [1 2]; y = x(3);").contains("out of bounds"));
+    assert!(err("x = [1 2]; y = x(0);").contains("Index 0 is invalid"));
+    assert!(err("x = [1 2]; y = x(1.5);").contains("is invalid"));
+    assert!(err("x = [1 2; 3 4]; y = x(3, 1);").contains("out of bounds") || err("x = [1 2; 3 4]; y = x(3, 1);").contains("Index"));
+    assert!(err("x = int8(1):0.5:int8(3);").contains("whole numbers"));
+}
+
+#[test]
+fn compound_assignment_evaluates_subscripts_once() {
+    let it = run(
+        "function i = nxt()\n  global cnt\n  cnt = cnt + 1;\n  i = cnt;\nend\n\
+         global cnt\n cnt = 0;\n\
+         x = [10 20 30 40]; x(nxt()) += 1;\n\
+         a = cnt;\n\
+         x(end - nxt()) += 100;\n\
+         b = cnt;\n\
+         c = {1, 2, 3}; c{nxt()} *= 5;\n\
+         s.v = [0 0 0 0]; s.v(nxt()) -= 1;\n\
+         d = cnt; c3 = c{3}; sv = s.v;\n\
+         y = [1 2 3]; y(nxt() - 4)++;\n",
+    );
+    assert_eq!(num(&it, "a"), [1.0], "x(nxt()) += 1 calls nxt once");
+    assert_eq!(num(&it, "b"), [2.0]);
+    assert_eq!(num(&it, "x"), [11.0, 120.0, 30.0, 40.0], "end - 2 is element 2");
+    assert_eq!(num(&it, "d"), [4.0]);
+    assert_eq!(num(&it, "c3"), [15.0]);
+    assert_eq!(num(&it, "sv"), [0.0, 0.0, 0.0, -1.0]);
+    assert_eq!(num(&it, "y"), [2.0, 2.0, 3.0]);
+    assert!(it.variables().iter().all(|(n, _)| !n.starts_with('#')), "no hidden variables are left");
+}
