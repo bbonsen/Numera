@@ -513,6 +513,9 @@ fn element(v: &[Tok], k: usize) -> Vec<Tok> {
 enum Equation {
     Connect(String, String, usize),
     Plain(Vec<Tok>, Vec<Tok>, usize),
+    /// `when a < b then reinit(x, e); … end when;`: the condition's two sides, whether it
+    /// fires as `a - b` rises (`>`, `>=`) or falls, and the reinits.
+    When { lhs: Vec<Tok>, rhs: Vec<Tok>, rising: bool, reinits: Vec<(String, Vec<Tok>)>, line: usize },
 }
 
 /// A `model` of the file, before its `extends` are resolved.
@@ -526,6 +529,9 @@ struct Class {
     eqs: Vec<Equation>,
     /// `initial equation` section: `x = value;` for a variable or a component's start value.
     init_eqs: Vec<(Vec<Tok>, Vec<Tok>, usize)>,
+    /// `der(C.v) = 0` initial equations: the physical networks start in a steady state (the
+    /// line of the first).
+    steady: Option<usize>,
     t_end: Option<f64>,
     dt: Option<f64>,
 }
@@ -693,12 +699,17 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
             let mut count = None;
             if lx.is_sym('[') {
                 lx.pos += 1;
-                match (lx.next(), lx.peek()) {
-                    (Some(Tok::Num(n, _)), Some(Tok::Sym(']'))) if n >= 1.0 && n.fract() == 0.0 && n <= 1000.0 => {
+                let size = match lx.next() {
+                    Some(Tok::Num(n, _)) => Some(n),
+                    Some(Tok::Name(p)) => const_of(&c, &p),
+                    _ => None,
+                };
+                match (size, lx.peek()) {
+                    (Some(n), Some(Tok::Sym(']'))) if n >= 1.0 && n.fract() == 0.0 && n <= 1000.0 => {
                         lx.pos += 1;
                         count = Some(n as usize);
                     }
-                    _ => return Err(format!("line {line}: `{id}`: an array of components needs a fixed size (`{id}[3]`); other arrays are not in the subset")),
+                    _ => return Err(format!("line {line}: `{id}`: an array needs a fixed size (`{id}[3]`, or a parameter of the model with a number as its value); other arrays are not in the subset")),
                 }
             }
             let mods = if lx.is_sym('(') { lx.group()? } else { vec![] };
@@ -721,10 +732,31 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
                 ann = lx.group()?;
             }
             let numeric = matches!(class.as_str(), "Real" | "Integer" | "Boolean") || class.starts_with("Modelica.SIunits.") || class.starts_with("Modelica.Units.SI.") || class.starts_with("SI.");
-            if let Some(n) = count {
-                if numeric || connector_class(&class).is_some() {
-                    return Err(format!("line {line}: `{id}`: arrays of variables and connectors are not in the subset (arrays of components are)"));
+            if let (Some(n), true) = (count, numeric) {
+                // `Real x[3](start = {1, 2, 3})`, `parameter Real k[2] = {1, 2}`: x_1 … x_3
+                let mut ms = Vec::new();
+                modifiers(&mods, "", &mut ms).map_err(|e| format!("line {line}: {e}"))?;
+                let start = ms.into_iter().find(|(p, _)| p == "start").map(|(_, v)| v);
+                for k in 0..n {
+                    let el = format!("{id}_{}", k + 1);
+                    if parameter {
+                        let v = val.as_ref().ok_or_else(|| format!("line {line}: the parameter `{id}` needs a value"))?;
+                        c.items.push(Item::Param { id: el, val: element(v, k) });
+                    } else {
+                        if class != "Real" && !class.contains('.') {
+                            return Err(format!("line {line}: `{id}`: only Real variables are in the subset"));
+                        }
+                        if val.is_some() {
+                            return Err(format!("line {line}: `{id}`: give the variable its value by equations (under `equation`)"));
+                        }
+                        c.items.push(Item::Var { id: el, start: start.as_ref().map(|v| element(v, k)), line });
+                    }
                 }
+            } else if let (Some(n), Some(signal)) = (count, connector_class(&class)) {
+                for k in 0..n {
+                    c.items.push(Item::Port { id: format!("{id}_{}", k + 1), signal, line });
+                }
+            } else if let Some(n) = count {
                 let mut ms = Vec::new();
                 modifiers(&mods, "", &mut ms).map_err(|e| format!("line {line}: {e}"))?;
                 for k in 0..n {
@@ -762,71 +794,306 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
     while lx.is_name("equation") || (lx.is_name("initial") && matches!(lx.toks.get(lx.pos + 1), Some((Tok::Name(n), _)) if n == "equation")) {
         let initial = lx.is_name("initial");
         lx.pos += 1 + initial as usize;
-        while !lx.is_name("end") && !lx.is_name("equation") && !lx.is_name("initial") && lx.peek().is_some() {
-            if lx.is_name("annotation") {
-                lx.pos += 1;
-                let a = lx.group()?;
-                c.t_end = number_of(&a, "StopTime").or(c.t_end);
-                c.dt = number_of(&a, "Interval").or(c.dt);
-                lx.sym(';')?;
-                continue;
-            }
-            let line = lx.line();
-            for word in ["when", "if", "for", "algorithm"] {
-                if lx.is_name(word) {
-                    return lx.err(format!("`{word}` is not in the subset (equations are `connect(…)` and `lhs = rhs`)"));
-                }
-            }
-            if lx.is_name("connect") {
-                lx.pos += 1;
-                let g = lx.group()?;
-                let ends: Vec<String> = text(&g).split(',').map(unbracket).collect();
-                if ends.len() != 2 {
-                    return Err(format!("line {line}: connect needs two connectors"));
-                }
-                if initial {
-                    return Err(format!("line {line}: `connect` in an initial equation"));
-                }
-                if lx.is_name("annotation") {
-                    lx.pos += 1;
-                    lx.group()?;
-                }
-                lx.sym(';')?;
-                c.eqs.push(Equation::Connect(ends[0].clone(), ends[1].clone(), line));
-                continue;
-            }
-            // lhs = rhs;
-            let (mut lhs, mut rhs, mut seen, mut depth) = (Vec::new(), Vec::new(), false, 0i32);
-            while let Some(t) = lx.peek().cloned() {
-                match t {
-                    Tok::Sym(';') if depth == 0 => break,
-                    Tok::Sym('(' | '[' | '{') => depth += 1,
-                    Tok::Sym(')' | ']' | '}') => depth -= 1,
-                    _ => {}
-                }
-                lx.pos += 1;
-                if t == Tok::Sym('=') && depth == 0 && !seen {
-                    seen = true;
-                    continue;
-                }
-                if matches!(t, Tok::Str(_)) {
-                    continue;
-                }
-                if seen { rhs.push(t) } else { lhs.push(t) }
-            }
-            lx.sym(';')?;
-            if !seen || lhs.is_empty() || rhs.is_empty() {
-                return Err(format!("line {line}: an equation is `lhs = rhs;`"));
-            }
-            if initial {
-                c.init_eqs.push((lhs, rhs, line));
-            } else {
-                c.eqs.push(Equation::Plain(lhs, rhs, line));
-            }
-        }
+        equations(lx, &mut c, initial)?;
     }
     end_of(lx, &c.name)?;
     Ok(c)
+}
+
+/// A parameter of the class whose value is a number.
+fn const_of(c: &Class, name: &str) -> Option<f64> {
+    c.items.iter().rev().find_map(|i| match i {
+        Item::Param { id, val } if id == name => match val.as_slice() {
+            [Tok::Num(v, _)] => Some(*v),
+            [Tok::Sym('-'), Tok::Num(v, _)] => Some(-*v),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// The value of a constant integer expression (numbers, + - * and parentheses).
+fn const_int(toks: &[Tok]) -> Option<i64> {
+    fn sum(t: &[Tok], i: &mut usize) -> Option<f64> {
+        let mut v = prod(t, i)?;
+        while let Some(Tok::Sym(c @ ('+' | '-'))) = t.get(*i) {
+            *i += 1;
+            let r = prod(t, i)?;
+            v = if *c == '+' { v + r } else { v - r };
+        }
+        Some(v)
+    }
+    fn prod(t: &[Tok], i: &mut usize) -> Option<f64> {
+        let mut v = atom(t, i)?;
+        while let Some(Tok::Sym('*')) = t.get(*i) {
+            *i += 1;
+            v *= atom(t, i)?;
+        }
+        Some(v)
+    }
+    fn atom(t: &[Tok], i: &mut usize) -> Option<f64> {
+        match t.get(*i)? {
+            Tok::Num(v, _) => {
+                *i += 1;
+                Some(*v)
+            }
+            Tok::Sym('-') => {
+                *i += 1;
+                atom(t, i).map(|v| -v)
+            }
+            Tok::Sym('(') => {
+                *i += 1;
+                let v = sum(t, i)?;
+                (t.get(*i) == Some(&Tok::Sym(')'))).then(|| *i += 1)?;
+                Some(v)
+            }
+            _ => None,
+        }
+    }
+    let mut i = 0;
+    let v = sum(toks, &mut i)?;
+    (i == toks.len() && v.fract() == 0.0).then_some(v as i64)
+}
+
+/// `x[2]`, `R[1 + 1].p`, `T[i, j]` with constant indices: the flattened names `x_2`, `R_2.p`,
+/// `T_1_2`. An index that is not constant is left as it is.
+fn collapse(toks: &[Tok], consts: &dyn Fn(&str) -> Option<f64>) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if let (Some(Tok::Name(n)), Some(Tok::Sym('['))) = (toks.get(i), toks.get(i + 1)) {
+            // the index list up to the matching `]`
+            let (mut j, mut depth) = (i + 1, 0);
+            while j < toks.len() {
+                match toks[j] {
+                    Tok::Sym('[') => depth += 1,
+                    Tok::Sym(']') => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            // parameters of the model that are numbers count as constants
+            let inner: Vec<Tok> = toks[i + 2..j.min(toks.len())].iter().map(|t| match t {
+                Tok::Name(p) => consts(p).map_or_else(|| t.clone(), |v| Tok::Num(v, v.to_string())),
+                t => t.clone(),
+            }).collect();
+            let idx: Option<Vec<i64>> = inner.split(|t| *t == Tok::Sym(',')).map(const_int).collect();
+            if let (Some(idx), true) = (idx, j < toks.len()) {
+                let mut name = n.clone();
+                for k in idx {
+                    name.push_str(&format!("_{k}"));
+                }
+                i = j + 1;
+                // `R[1].p`: the connector of the element
+                while let (Some(Tok::Sym('.')), Some(Tok::Name(m))) = (toks.get(i), toks.get(i + 1)) {
+                    name.push('.');
+                    name.push_str(m);
+                    i += 2;
+                }
+                out.push(Tok::Name(name));
+                continue;
+            }
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// An equation section (or a `for` loop's body), up to `end`, `equation`, `initial equation`
+/// or the end of the tokens: connects, `lhs = rhs`, `for` loops (unrolled) and `when` with
+/// `reinit`s.
+fn equations(lx: &mut Lexer, c: &mut Class, initial: bool) -> Result<(), String> {
+    while !lx.is_name("end") && !lx.is_name("equation") && !lx.is_name("initial") && lx.peek().is_some() {
+        if lx.is_name("annotation") {
+            lx.pos += 1;
+            let a = lx.group()?;
+            c.t_end = number_of(&a, "StopTime").or(c.t_end);
+            c.dt = number_of(&a, "Interval").or(c.dt);
+            lx.sym(';')?;
+            continue;
+        }
+        let line = lx.line();
+        for word in ["if", "algorithm"] {
+            if lx.is_name(word) {
+                return lx.err(format!("`{word}` is not in the subset (equations are `connect(…)`, `lhs = rhs`, `for` loops and `when … then reinit(…)`)"));
+            }
+        }
+        if lx.is_name("for") {
+            lx.pos += 1;
+            let var = lx.name()?;
+            if !lx.is_name("in") {
+                return lx.err("a `for` loop is `for i in 1:n loop … end for;`");
+            }
+            lx.pos += 1;
+            let mut range = Vec::new();
+            while !lx.is_name("loop") && lx.peek().is_some() {
+                range.push(lx.next().unwrap());
+            }
+            lx.pos += 1;
+            // numbers, and parameters of the model whose values are numbers (`n - 1`)
+            let bound = |t: &[Tok]| -> Option<i64> {
+                let t: Option<Vec<Tok>> = t.iter().map(|x| match x {
+                    Tok::Name(p) => const_of(c, p).map(|v| Tok::Num(v, v.to_string())),
+                    x => Some(x.clone()),
+                }).collect();
+                const_int(&t?)
+            };
+            let parts: Vec<&[Tok]> = range.split(|t| *t == Tok::Sym(':')).collect();
+            let (from, to) = match parts.as_slice() {
+                [a, b] => (bound(a), bound(b)),
+                _ => (None, None),
+            };
+            let (Some(from), Some(to)) = (from, to) else {
+                return Err(format!("line {line}: `for {var} in {}`: the range is `a:b` with numbers or parameters of the model that are numbers", text(&range)));
+            };
+            // the body, up to the matching `end for;`
+            let (st, mut depth) = (lx.pos, 1);
+            loop {
+                match (lx.peek(), lx.toks.get(lx.pos + 1).map(|t| &t.0)) {
+                    (None, _) => return Err(format!("line {line}: the `for` loop has no `end for;`")),
+                    (Some(Tok::Name(e)), Some(Tok::Name(f))) if e == "end" && f == "for" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        lx.pos += 2;
+                    }
+                    (Some(Tok::Name(f)), _) if f == "for" => {
+                        depth += 1;
+                        lx.pos += 1;
+                    }
+                    _ => lx.pos += 1,
+                }
+            }
+            let body: Vec<(Tok, usize)> = lx.toks[st..lx.pos].to_vec();
+            lx.pos += 2;
+            lx.sym(';')?;
+            if to - from > 10_000 {
+                return Err(format!("line {line}: the `for` loop is too long"));
+            }
+            for k in from..=to {
+                let toks = body.iter().map(|(t, l)| (if *t == Tok::Name(var.clone()) { Tok::Num(k as f64, k.to_string()) } else { t.clone() }, *l)).collect();
+                let mut sub = Lexer { toks, pos: 0 };
+                equations(&mut sub, c, initial)?;
+                if sub.peek().is_some() {
+                    return sub.err("unexpected in the `for` loop");
+                }
+            }
+            continue;
+        }
+        if lx.is_name("when") {
+            if initial {
+                return lx.err("`when` in an initial equation");
+            }
+            lx.pos += 1;
+            let mut cond = Vec::new();
+            while !lx.is_name("then") && lx.peek().is_some() {
+                cond.push(lx.next().unwrap());
+            }
+            lx.pos += 1;
+            let cond = collapse(&cond, &|n| const_of(c, n));
+            let at = cond.iter().position(|t| matches!(t, Tok::Sym('<' | '>')));
+            let simple = at.is_some() && !cond.iter().any(|t| matches!(t, Tok::Name(n) if matches!(n.as_str(), "and" | "or" | "not" | "sample" | "initial" | "terminal" | "change" | "edge")) || matches!(t, Tok::Sym('{')));
+            let Some(at) = at.filter(|_| simple) else {
+                return Err(format!("line {line}: `when {}`: the condition is one comparison, `a < b`, `a <= b`, `a > b` or `a >= b`", text(&cond)));
+            };
+            let rising = cond[at] == Tok::Sym('>');
+            let skip = at + 1 + (cond.get(at + 1) == Some(&Tok::Sym('='))) as usize;
+            let (l, r) = (cond[..at].to_vec(), cond[skip..].to_vec());
+            if l.is_empty() || r.is_empty() {
+                return Err(format!("line {line}: `when {}`: the condition is one comparison", text(&cond)));
+            }
+            let mut reinits = Vec::new();
+            while !lx.is_name("end") && lx.peek().is_some() {
+                let l2 = lx.line();
+                if lx.is_name("elsewhen") {
+                    return lx.err("`elsewhen` is not in the subset");
+                }
+                if !lx.is_name("reinit") {
+                    return Err(format!("line {l2}: inside `when` only `reinit(x, value);` is in the subset"));
+                }
+                lx.pos += 1;
+                let g = collapse(&lx.group()?, &|n| const_of(c, n));
+                lx.sym(';')?;
+                let (x, next) = until_comma(&g, 0);
+                let v = g.get(next + 1..).map(<[Tok]>::to_vec).unwrap_or_default();
+                match x.as_slice() {
+                    [Tok::Name(x)] if !v.is_empty() => reinits.push((x.clone(), v)),
+                    _ => return Err(format!("line {l2}: `reinit` takes a state and its new value: `reinit(v, -e*pre(v));`")),
+                }
+            }
+            if !(lx.is_name("end") && matches!(lx.toks.get(lx.pos + 1), Some((Tok::Name(w), _)) if w == "when")) {
+                return lx.err("the `when` has no `end when;`");
+            }
+            if reinits.is_empty() {
+                return Err(format!("line {line}: a `when` with nothing to do: inside `when` only `reinit(x, value);` is in the subset"));
+            }
+            lx.pos += 2;
+            lx.sym(';')?;
+            c.eqs.push(Equation::When { lhs: l, rhs: r, rising, reinits, line });
+            continue;
+        }
+        if lx.is_name("connect") {
+            lx.pos += 1;
+            let g = collapse(&lx.group()?, &|n| const_of(c, n));
+            if g.contains(&Tok::Sym('[')) {
+                return Err(format!("line {line}: `connect({})`: an index must be a number or a `for` loop's variable", text(&g)));
+            }
+            let ends: Vec<String> = text(&g).split(',').map(unbracket).collect();
+            if ends.len() != 2 {
+                return Err(format!("line {line}: connect needs two connectors"));
+            }
+            if initial {
+                return Err(format!("line {line}: `connect` in an initial equation"));
+            }
+            if lx.is_name("annotation") {
+                lx.pos += 1;
+                lx.group()?;
+            }
+            lx.sym(';')?;
+            c.eqs.push(Equation::Connect(ends[0].clone(), ends[1].clone(), line));
+            continue;
+        }
+        // lhs = rhs;
+        let (mut lhs, mut rhs, mut seen, mut depth) = (Vec::new(), Vec::new(), false, 0i32);
+        while let Some(t) = lx.peek().cloned() {
+            match t {
+                Tok::Sym(';') if depth == 0 => break,
+                Tok::Sym('(' | '[' | '{') => depth += 1,
+                Tok::Sym(')' | ']' | '}') => depth -= 1,
+                _ => {}
+            }
+            lx.pos += 1;
+            if t == Tok::Sym('=') && depth == 0 && !seen {
+                seen = true;
+                continue;
+            }
+            if matches!(t, Tok::Str(_)) {
+                continue;
+            }
+            if seen { rhs.push(t) } else { lhs.push(t) }
+        }
+        lx.sym(';')?;
+        if !seen || lhs.is_empty() || rhs.is_empty() {
+            return Err(format!("line {line}: an equation is `lhs = rhs;`"));
+        }
+        let (lhs, rhs) = (collapse(&lhs, &|n| const_of(c, n)), collapse(&rhs, &|n| const_of(c, n)));
+        if lhs.iter().chain(&rhs).any(|t| *t == Tok::Sym('[')) {
+            return Err(format!("line {line}: `{} = …`: arrays are used element by element (`x[2]`, or `x[i]` in a `for` loop)", text(&lhs)));
+        }
+        if initial {
+            c.init_eqs.push((lhs, rhs, line));
+        } else {
+            c.eqs.push(Equation::Plain(lhs, rhs, line));
+        }
+    }
+    Ok(())
 }
 
 /// Apply modifiers `(path, value)` to a flattened class: parameters, start values and the
@@ -921,6 +1188,7 @@ fn flatten(name: &str, classes: &[Class], imports: &[(String, String)], depth: u
         apply_mods(&mut b, ms, *line, &format!("`extends {base}(…)`"))?;
         out.items.extend(b.items);
         out.eqs.extend(b.eqs);
+        out.steady = out.steady.or(b.steady);
         out.t_end = b.t_end.or(out.t_end);
         out.dt = b.dt.or(out.dt);
     }
@@ -972,8 +1240,16 @@ fn flatten(name: &str, classes: &[Class], imports: &[(String, String)], depth: u
             out.eqs.push(match e {
                 Equation::Connect(a, b, line) => Equation::Connect(prefixed(&a, id, &own), prefixed(&b, id, &own), line),
                 Equation::Plain(l, r, line) => Equation::Plain(prefix_toks(&l, id, &own), prefix_toks(&r, id, &own), line),
+                Equation::When { lhs, rhs, rising, reinits, line } => Equation::When {
+                    lhs: prefix_toks(&lhs, id, &own),
+                    rhs: prefix_toks(&rhs, id, &own),
+                    rising,
+                    reinits: reinits.into_iter().map(|(x, v)| (prefixed(&x, id, &own), prefix_toks(&v, id, &own))).collect(),
+                    line,
+                },
             });
         }
+        out.steady = out.steady.or(sub.steady);
         subs.push(id.clone());
     }
     out.items = items;
@@ -993,11 +1269,32 @@ fn flatten(name: &str, classes: &[Class], imports: &[(String, String)], depth: u
                         }
                     }
                 }
+                Equation::When { lhs, rhs, reinits, .. } => {
+                    for t in lhs.iter_mut().chain(rhs.iter_mut()).chain(reinits.iter_mut().flat_map(|r| r.1.iter_mut())) {
+                        if let Tok::Name(n) = t {
+                            *n = into_sub(n, &subs);
+                        }
+                    }
+                    for r in reinits.iter_mut() {
+                        r.0 = into_sub(&r.0, &subs);
+                    }
+                }
             }
         }
     }
     // initial equations: `x = v` or `C1.v = v` (also `sub.C1.v = v`) as start values
     for (lhs, rhs, line) in &c.init_eqs {
+        // `der(C1.v) = 0`: a steady start
+        if let ([Tok::Name(d), Tok::Sym('('), Tok::Name(x), Tok::Sym(')')], [Tok::Num(z, _)]) = (lhs.as_slice(), rhs.as_slice()) {
+            if d == "der" && *z == 0.0 {
+                let x = into_sub(&into_sub(x, &subs), &subs);
+                if !x.contains('.') {
+                    return Err(format!("line {line}: `der({x}) = 0`: a steady start of the model's own equations is not in the subset (it is for the states of components, `der(C1.v) = 0`)"));
+                }
+                out.steady.get_or_insert(*line);
+                continue;
+            }
+        }
         let target = match lhs.as_slice() {
             [Tok::Name(n)] => into_sub(&into_sub(n, &subs), &subs),
             _ => return Err(format!("line {line}: an initial equation is `x = value;` for a variable or a component's start value (`C1.v = 0;`)")),
@@ -1007,7 +1304,7 @@ fn flatten(name: &str, classes: &[Class], imports: &[(String, String)], depth: u
             None => format!("{target}.start"),
         };
         if rhs.iter().any(|t| matches!(t, Tok::Name(n) if n == "der" || n == "time")) {
-            return Err(format!("line {line}: initial equations with `der` or `time` (steady state) are not in the subset"));
+            return Err(format!("line {line}: initial equations with `der` or `time` on the right are not in the subset (a steady start is `der(C1.v) = 0;`)"));
         }
         apply_mods(&mut out, vec![(path, rhs.clone())], *line, "initial equation")?;
     }
@@ -1042,23 +1339,29 @@ pub fn import_model(src: &str, name: Option<&str>) -> Result<J, String> {
 /// used and missing is an error.
 pub fn import_file(path: &std::path::Path, name: Option<&str>) -> Result<J, String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let (mut lib, mut lib_imports) = (Vec::new(), Vec::new());
+    let (mut lib, mut lib_imports, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()).or(Some(std::path::Path::new("."))) {
         let me = path.canonicalize().ok();
-        library_files(dir, me.as_deref(), &mut lib, &mut lib_imports, 0);
+        library_files(dir, me.as_deref(), &mut lib, &mut lib_imports, &mut skipped, 0);
     }
-    import_with(&src, name, lib, lib_imports)
+    // a model that is not found may be in a file that did not parse: say which
+    import_with(&src, name, lib, lib_imports).map_err(|e| {
+        if skipped.is_empty() || !(e.contains("no counterpart") || e.contains("no model")) {
+            return e;
+        }
+        format!("{e} (not read, as they do not parse: {})", skipped.join("; "))
+    })
 }
 
 /// The models of the `.mo` files in `dir` (not `skip`), and of its package folders.
-fn library_files(dir: &std::path::Path, skip: Option<&std::path::Path>, classes: &mut Vec<Class>, imports: &mut Imports, depth: usize) {
+fn library_files(dir: &std::path::Path, skip: Option<&std::path::Path>, classes: &mut Vec<Class>, imports: &mut Imports, skipped: &mut Vec<String>, depth: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut paths: Vec<std::path::PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
     paths.sort();
     for p in paths {
         if p.is_dir() {
             if depth < 4 && p.join("package.mo").is_file() {
-                library_files(&p, skip, classes, imports, depth + 1);
+                library_files(&p, skip, classes, imports, skipped, depth + 1);
             }
             continue;
         }
@@ -1066,11 +1369,13 @@ fn library_files(dir: &std::path::Path, skip: Option<&std::path::Path>, classes:
             continue;
         }
         let Ok(src) = std::fs::read_to_string(&p) else { continue };
-        let Ok(toks) = lex(&src) else { continue };
-        let mut lx = Lexer { toks, pos: 0 };
-        if let Ok((cs, im)) = parse_file(&mut lx) {
-            classes.extend(cs);
-            imports.extend(im);
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match lex(&src).and_then(|toks| parse_file(&mut Lexer { toks, pos: 0 })) {
+            Ok((cs, im)) => {
+                classes.extend(cs);
+                imports.extend(im);
+            }
+            Err(e) => skipped.push(format!("{name}: {e}")),
         }
     }
 }
@@ -1166,6 +1471,7 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
     // wire from its one output to each input
     let (mut links, mut wires) = (Vec::<J>::new(), Vec::<J>::new());
     let mut plain = Vec::new();
+    let mut whens: Vec<When> = Vec::new();
     let mut ends: Vec<String> = Vec::new();
     let mut parent: Vec<usize> = Vec::new();
     let mut first_line: Vec<usize> = Vec::new();
@@ -1181,6 +1487,10 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
             Equation::Connect(a, b, line) => (a, b, *line),
             Equation::Plain(l, r, line) => {
                 plain.push((l.clone(), r.clone(), *line));
+                continue;
+            }
+            Equation::When { lhs, rhs, rising, reinits, line } => {
+                whens.push(When { lhs: lhs.clone(), rhs: rhs.clone(), rising: *rising, reinits: reinits.clone(), line: *line });
                 continue;
             }
         };
@@ -1276,8 +1586,11 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
             }
         }
     }
+    if !whens.is_empty() && vars.is_empty() {
+        return Err(format!("line {}: `when … reinit(…)` resets a state of the model's own equations (`der(x) = …`)", whens[0].line));
+    }
     if !vars.is_empty() || !plain.is_empty() {
-        equations_block(&vars, &plain, &params, &comps, &mut blocks, &mut wires)?;
+        equations_block(&vars, &plain, &whens, &params, &comps, &mut blocks, &mut wires)?;
         // an equation for a junction that drives several inputs: a wire to each
         for (rep, driven) in extra_targets {
             let end_of = |e: &str| -> Option<String> {
@@ -1314,6 +1627,13 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
     if !init.is_empty() {
         model["init"] = J::String(init.join("\n"));
     }
+    if let Some(line) = c.steady {
+        if model.get("links").is_none() {
+            return Err(format!("line {line}: `der(…) = 0`: a steady start is for physical components, and the model has none joined"));
+        }
+        // Numera's steady start is for all the physical states together
+        model["steady_start"] = json!(true);
+    }
     Ok(model)
 }
 
@@ -1330,7 +1650,34 @@ const FUNCTIONS: &[&str] = &["sin", "cos", "tan", "asin", "acos", "atan", "atan2
 /// `component.u = …` drives a component's signal input. One script block (`equations`)
 /// computes them all from the states, the components' signal outputs (`sensor.v`), the
 /// parameters and `time`; the algebraic variables are its outputs as well, to be plotted.
-fn equations_block(vars: &[(String, Option<Vec<Tok>>, usize)], eqs: &[(Vec<Tok>, Vec<Tok>, usize)], params: &[String], comps: &[Comp], blocks: &mut Vec<J>, wires: &mut Vec<J>) -> Result<(), String> {
+/// A `when` equation of the flattened model.
+struct When {
+    lhs: Vec<Tok>,
+    rhs: Vec<Tok>,
+    rising: bool,
+    reinits: Vec<(String, Vec<Tok>)>,
+    line: usize,
+}
+
+/// `pre(x)` → `x`: at an event the reset value is computed from the values just before it.
+fn strip_pre(toks: &[Tok]) -> Vec<Tok> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if let [Tok::Name(p), Tok::Sym('('), Tok::Name(x), Tok::Sym(')'), ..] = &toks[i..] {
+            if p == "pre" {
+                out.push(Tok::Name(x.clone()));
+                i += 4;
+                continue;
+            }
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn equations_block(vars: &[(String, Option<Vec<Tok>>, usize)], eqs: &[(Vec<Tok>, Vec<Tok>, usize)], whens: &[When], params: &[String], comps: &[Comp], blocks: &mut Vec<J>, wires: &mut Vec<J>) -> Result<(), String> {
     enum Lhs {
         Der(String),
         Alg(String),
@@ -1448,6 +1795,31 @@ fn equations_block(vars: &[(String, Option<Vec<Tok>>, usize)], eqs: &[(Vec<Tok>,
             }
         }
     }
+    // `when`: the trigger `lhs - rhs` and each reset value are outputs; the state's integrator
+    // resets when the trigger crosses zero (falling for `<`, rising for `>`)
+    let mut resets: Vec<(String, bool, usize, usize, usize)> = Vec::new();
+    for (k, w) in whens.iter().enumerate() {
+        let mut deps = Vec::new();
+        let l = code_of(&strip_pre(&w.lhs), w.line, &mut deps)?;
+        let r = code_of(&strip_pre(&w.rhs), w.line, &mut deps)?;
+        let trig = format!("when_{}", k + 1);
+        code.push(format!("{trig} = ({l}) - ({r});"));
+        outputs.push(trig);
+        let t_out = outputs.len();
+        for (x, v) in &w.reinits {
+            if !states.contains(&x.as_str()) {
+                return Err(format!("line {}: `reinit({x}, …)`: `{x}` is not a state of the model's equations (`der({x}) = …`)", w.line));
+            }
+            if resets.iter().any(|r| r.0 == *x) {
+                return Err(format!("line {}: `{x}` is reinitialized by two `when`s; one is in the subset", w.line));
+            }
+            let e = code_of(&strip_pre(v), w.line, &mut deps)?;
+            let name = format!("reinit_{x}");
+            code.push(format!("{name} = {e};"));
+            outputs.push(name);
+            resets.push((x.clone(), w.rising, t_out, outputs.len(), w.line));
+        }
+    }
     // the algebraic variables first, each after those it uses
     let mut ordered: Vec<String> = Vec::new();
     while ordered.len() < alg_code.len() {
@@ -1480,11 +1852,22 @@ fn equations_block(vars: &[(String, Option<Vec<Tok>>, usize)], eqs: &[(Vec<Tok>,
     let n_in = inputs.len();
     let end = |k: usize, n: usize| if n > 1 { format!("{id}:{k}") } else { id.to_string() };
     for (k, to) in out_wires {
+        // an integrator with a reset takes the derivative at its first input
+        let to = match to.as_str() {
+            Some(x) if resets.iter().any(|r| r.0 == x) => json!(format!("{x}:1")),
+            _ => to,
+        };
         wires.push(json!([end(k, n_out), to]));
     }
     for (k, s) in states.iter().enumerate() {
         let start = vars.iter().find(|v| v.0 == *s).and_then(|v| v.1.clone());
-        blocks.push(json!({ "id": s, "type": "integrator", "x0": start.map_or(json!(0.0), |v| value(&v)) }));
+        let mut b = json!({ "id": s, "type": "integrator", "x0": start.map_or(json!(0.0), |v| value(&v)) });
+        if let Some((_, rising, t, v, _)) = resets.iter().find(|r| r.0 == *s) {
+            b["reset"] = json!(if *rising { "rising" } else { "falling" });
+            wires.push(json!([end(*t, n_out), format!("{s}:2")]));
+            wires.push(json!([end(*v, n_out), format!("{s}:3")]));
+        }
+        blocks.push(b);
         wires.push(json!([s, end(k + 1, n_in)]));
     }
     for (j, &(c, o)) in sources.iter().enumerate() {
