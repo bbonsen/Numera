@@ -927,6 +927,37 @@ pub fn register(it: &mut Interpreter) {
     it.register("dcgain", "dcgain(sys) — steady-state gain G(0) (G(1) in discrete time)", |_, a, _| {
         Ok(vec![num(sys_arg(&a, 0)?.dcgain()?)])
     });
+    it.register(
+        "evalfr",
+        "H = evalfr(sys, s) — the response of sys at one complex point s (z for a discrete system): G(s), a matrix for MIMO.\n  Example: evalfr(tf(1, [1 1]), 1i) gives 0.5 - 0.5i.",
+        |_, a, _| {
+            let g = sys_arg(&a, 0)?;
+            let (re, im) = crate::complex::parts(arg(&a, 1)?)?;
+            if re.numel() != 1 {
+                return Err(Error::msg("evalfr: s must be one (complex) number"));
+            }
+            let h = response(&g, &[poly::C::new(re.data[0], im.data[0])])?;
+            Ok(vec![h])
+        },
+    );
+    it.register(
+        "freqresp",
+        "H = freqresp(sys, w) — the frequency response at the frequencies w (rad/s): G(jw), or G(exp(jw Ts)) for a discrete system.\n  H is ny × nu × numel(w), complex. [H, w] = freqresp(sys, w) also returns w as a column.\n  Example: freqresp(tf(1, [1 1]), [0 1]) gives a 1 × 1 × 2 array with 1 and 0.5 - 0.5i.",
+        |_, a, nargout| {
+            let g = sys_arg(&a, 0)?;
+            let w = arg(&a, 1).map_err(|_| Error::msg("freqresp: give the frequencies, freqresp(sys, w)"))?.to_matrix()?;
+            let pts: Vec<poly::C> = w
+                .data
+                .iter()
+                .map(|&w| if g.is_discrete() { poly::C::new(0.0, w * g.ts).exp() } else { poly::C::new(0.0, w) })
+                .collect();
+            let mut out = vec![response(&g, &pts)?];
+            if nargout > 1 {
+                out.push(num(Matrix::col_vec(w.data.clone())));
+            }
+            Ok(out)
+        },
+    );
     it.register("isstable", "isstable(sys) — true if every pole is in the open left half plane (inside the unit circle if discrete)", |_, a, _| {
         Ok(vec![Value::boolean(analysis::is_stable(&sys_arg(&a, 0)?)?)])
     });
@@ -2383,4 +2414,23 @@ fn register_frd(it: &mut Interpreter) {
             Ok(vec![frd_response(&g), col(f.w.clone()), Value::scalar(g.ts)])
         },
     );
+}
+
+/// G at each point (ny × nu × points, complex), one SISO channel at a time.
+fn response(g: &Lti, pts: &[poly::C]) -> Result<Value> {
+    let (ny, nu) = g.io();
+    let n = pts.len();
+    let (mut re, mut im) = (vec![0.0; ny * nu * n], vec![0.0; ny * nu * n]);
+    for i in 0..ny {
+        for j in 0..nu {
+            let gij = if g.is_siso() { g.clone() } else { lti::index(g, &[i], &[j])? };
+            for (k, &s) in pts.iter().enumerate() {
+                let h = gij.eval(s)?;
+                re[i + ny * (j + nu * k)] = h.re;
+                im[i + ny * (j + nu * k)] = h.im;
+            }
+        }
+    }
+    let dims = [ny, nu, n];
+    Ok(crate::complex::complex_val(Matrix::nd(&dims, re), Matrix::nd(&dims, im)))
 }

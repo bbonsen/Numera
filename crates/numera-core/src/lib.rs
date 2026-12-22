@@ -23,6 +23,7 @@ pub mod units;
 pub mod tz;
 pub mod error;
 mod everyday;
+mod everyday_numeric;
 pub mod unparse;
 pub mod fileio;
 pub mod interp;

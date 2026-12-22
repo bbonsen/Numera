@@ -2,7 +2,8 @@
 """Run the shared corpus of .m snippets through Numera and through GNU Octave, and compare.
 
 Each snippet in crates/numera-core/tests/oracle/ names the variables to compare on a line
-`% check: a b c`. A line `% matlab: f` names variables where Octave is known to differ from
+`% check: a b c`. A line `% octave-pkg: control statistics` names Octave packages to load
+first (Numera has those functions built in). A line `% matlab: f` names variables where Octave is known to differ from
 MATLAB, and Numera follows MATLAB: their differences are shown but do not fail the run. The script appends code that prints each of them as one line,
 `name|class|size|values` (numbers with 15 significant digits), runs the result in both
 programs and compares the lines: name, class and size exactly, numbers to a relative
@@ -58,17 +59,22 @@ def printer(name):
     )
 
 
-def wrapped(src):
+def wrapped(src, prelude=""):
     body = src.rstrip() + "\n" + "".join(printer(n) for n in checked_names(src))
-    return "try\n" + body + "catch oracle_err__\n  fprintf('error|\\n');\nend\n"
+    return prelude + "try\n" + body + "catch oracle_err__\n  fprintf('error|\\n');\nend\n"
 
 
-def run(cmd, src, stem):
+def octave_prelude(src):
+    """`pkg load` lines for the packages a snippet names (Octave only)."""
+    return "".join(f"pkg load {p}\n" for p in names_on(src, "octave-pkg"))
+
+
+def run(cmd, src, stem, prelude=""):
     with tempfile.TemporaryDirectory() as tmp:
         # an Octave script's file name must be a valid identifier
         path = os.path.join(tmp, f"oracle_{stem}.m")
         with open(path, "w") as f:
-            f.write(wrapped(src))
+            f.write(wrapped(src, prelude))
         try:
             p = subprocess.run(cmd + [path], cwd=tmp, capture_output=True, text=True, timeout=120)
         except subprocess.TimeoutExpired:
@@ -147,7 +153,7 @@ def main():
             src = f.read()
         if args.record:
             os.makedirs(EXPECTED, exist_ok=True)
-            lines = run(octave, src, stem)
+            lines = run(octave, src, stem, octave_prelude(src))
             with open(os.path.join(EXPECTED, stem + ".out"), "w") as f:
                 f.write("".join(l + "\n" for l in lines))
             print(f"recorded {stem}")
@@ -160,7 +166,7 @@ def main():
             with open(path) as f:
                 want = [l.rstrip("\n") for l in f]
         else:
-            want = run(octave, src, stem)
+            want = run(octave, src, stem, octave_prelude(src))
         ok &= compare(stem, run(numera, src, stem), want, set(names_on(src, "matlab")))
     sys.exit(0 if ok else 1)
 

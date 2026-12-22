@@ -44,6 +44,11 @@ pub fn register(it: &mut Interpreter) {
         anova1,
     );
     it.register(
+        "kruskalwallis",
+        "[p, tbl, stats] = kruskalwallis(y) — Kruskal–Wallis rank test: do the columns of y come from the same distribution?\n  The rank-based form of anova1, for data that are not normal. kruskalwallis(y, group) with a label per value, as in anova1.\n  p comes from a chi-square distribution with k − 1 degrees of freedom (ties averaged and corrected).\n  tbl is the table as a cell array (Source, SS, df, MS, Chi-sq, Prob>Chi-sq), on the ranks; stats has gnames, n, source and meanranks.\n  The table is printed unless kruskalwallis(..., \"off\").\n  Example: kruskalwallis([1 2 3 4 5 6], [1 1 2 2 3 3], \"off\") gives p = 0.1017.",
+        kruskalwallis,
+    );
+    it.register(
         "grpstats",
         "means = grpstats(X, group) — the mean of each column of X per group (one row per group; numeric groups sorted, text groups in order of appearance).\n  [s1, s2, ...] = grpstats(X, group, whichstats) — the statistics named in whichstats (a name or a cell array of names or function handles):\n  \"mean\", \"sem\", \"numel\", \"gname\", \"std\", \"var\", \"min\", \"max\", \"range\", \"median\", \"meanci\", \"predci\" (95 % intervals; vector X).\n  [means, sem, counts, gname] = grpstats(X, group) gives the default four. grpstats(X) treats all rows as one group.\n  Example: grpstats([1 2 3 4]', [1 1 2 2]') gives [1.5; 3.5].",
         grpstats,
@@ -494,8 +499,11 @@ fn ttest(a: &[Value], two: bool, nargout: usize) -> Result<Vec<Value>> {
 
 // ---------------------------------------------------------------- anova1
 
-fn anova1(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-    let y = mat(&a, 0)?;
+/// The samples of a one-way layout (anova1, kruskalwallis): the columns of y, or y split by
+/// the labels in a[1]; NaN and empty groups dropped. Also the display flag a[2] and whether
+/// the groups are columns.
+#[allow(clippy::type_complexity)]
+fn one_way(a: &[Value], y: &Matrix) -> Result<(Vec<Vec<f64>>, Vec<String>, bool, bool)> {
     let display = match a.get(2) {
         None => true,
         Some(v) => match v.text().map(str::to_ascii_lowercase).as_deref() {
@@ -524,6 +532,12 @@ fn anova1(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
     };
     // drop NaN and empty groups
     let (data, names): (Vec<Vec<f64>>, Vec<String>) = data.into_iter().map(|v| v.into_iter().filter(|x| !x.is_nan()).collect::<Vec<f64>>()).zip(names).filter(|(v, _)| !v.is_empty()).unzip();
+    Ok((data, names, columns, display))
+}
+
+fn anova1(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let y = mat(&a, 0)?;
+    let (data, names, columns, display) = one_way(&a, &y)?;
     let ns: Vec<f64> = data.iter().map(|v| v.len() as f64).collect();
     let means: Vec<f64> = data.iter().map(|v| v.iter().sum::<f64>() / v.len() as f64).collect();
     let n: f64 = ns.iter().sum();
@@ -569,6 +583,69 @@ fn anova1(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
             ("means".into(), num(Matrix::row_vec(means))),
             ("df".into(), Value::scalar(dfe)),
             ("s".into(), Value::scalar(mse.sqrt())),
+        ])));
+    }
+    Ok(out)
+}
+
+/// Kruskal–Wallis test: one-way analysis of variance on the ranks (ties averaged, with the
+/// tie correction), compared to a chi-square distribution with k − 1 degrees of freedom.
+fn kruskalwallis(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let y = mat(&a, 0)?;
+    let (data, names, columns, display) = one_way(&a, &y)?;
+    let all: Vec<f64> = data.iter().flatten().copied().collect();
+    let (ranks, _) = super::rank::tied_ranks(&all);
+    let n = all.len() as f64;
+    let grand = (n + 1.0) / 2.0;
+    let mut start = 0;
+    let (mut ssb, mut ns, mut mean_ranks) = (0.0, Vec::new(), Vec::new());
+    for v in &data {
+        let r = &ranks[start..start + v.len()];
+        start += v.len();
+        let m = r.iter().sum::<f64>() / r.len() as f64;
+        ssb += r.len() as f64 * (m - grand).powi(2);
+        ns.push(r.len() as f64);
+        mean_ranks.push(m);
+    }
+    let sst: f64 = ranks.iter().map(|r| (r - grand).powi(2)).sum();
+    let k = data.len() as f64;
+    let (dfb, dfe) = (k - 1.0, n - k);
+    // the statistic, tie-corrected: SS between over the variance of all ranks
+    let chi = if sst > 0.0 { ssb / (sst / (n - 1.0)) } else { 0.0 };
+    let p = super::special::gammainc_pq(chi / 2.0, dfb / 2.0).1;
+    let sse = sst - ssb;
+    let source = if columns { "Columns" } else { "Groups" };
+    if display {
+        let row = |s: &str, ss: f64, df: f64, ms: Option<f64>, c: Option<f64>, pp: Option<f64>| {
+            let o = |v: Option<f64>| v.map(|v| format!("{:>12}", fmt_g(v))).unwrap_or_else(|| " ".repeat(12));
+            format!("{s:<8}{:>12}{:>6}{}{}{}\n", fmt_g(ss), fmt_num(df), o(ms), o(c), o(pp))
+        };
+        let mut t = format!("{:<8}{:>12}{:>6}{:>12}{:>12}{:>12}\n", "Source", "SS", "df", "MS", "Chi-sq", "Prob>Chi-sq");
+        t += &row(source, ssb, dfb, Some(ssb / dfb), Some(chi), Some(p));
+        t += &row("Error", sse, dfe, Some(sse / dfe), None, None);
+        t += &row("Total", sst, n - 1.0, None, None, None);
+        it.print(&t);
+    }
+    let mut out = vec![Value::scalar(p)];
+    if nargout > 1 {
+        let s = |t: &str| Value::Char(t.to_string());
+        let e = || Value::Num(Matrix::empty());
+        let cells = vec![
+            s("Source"), s(source), s("Error"), s("Total"),
+            s("SS"), Value::scalar(ssb), Value::scalar(sse), Value::scalar(sst),
+            s("df"), Value::scalar(dfb), Value::scalar(dfe), Value::scalar(n - 1.0),
+            s("MS"), Value::scalar(ssb / dfb), Value::scalar(sse / dfe), e(),
+            s("Chi-sq"), Value::scalar(chi), e(), e(),
+            s("Prob>Chi-sq"), Value::scalar(p), e(), e(),
+        ];
+        out.push(cell_val(CellArray::new(4, 6, cells)));
+    }
+    if nargout > 2 {
+        out.push(struct_val(StructArray::scalar(vec![
+            ("gnames".into(), text_cell(&names)),
+            ("n".into(), num(Matrix::row_vec(ns))),
+            ("source".into(), Value::Char("kruskalwallis".into())),
+            ("meanranks".into(), num(Matrix::row_vec(mean_ranks))),
         ])));
     }
     Ok(out)

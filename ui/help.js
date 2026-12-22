@@ -22,7 +22,9 @@
     ["Elementary math", "abs sign sqrt exp log log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh hypot floor ceil round fix mod rem deg2rad rad2deg isnan xor isequal"],
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
     ["Statistics & regression", "mode prctile quantile iqr skewness kurtosis zscore cov corrcoef cummax cummin movmean movmedian movsum movmax movmin movstd movvar randi randperm regress fitlm"],
-    ["Grouped data & tests", "accumarray histc grpstats ttest ttest2 anova1 anovan ranksum signrank"],
+    ["Grouped data & tests", "accumarray histc grpstats ttest ttest2 anova1 anovan ranksum signrank kruskalwallis"],
+    ["Spread, scaling & missing data", "range bounds mad rescale normalize vecnorm maxk mink issorted perms ismissing rmmissing fillmissing islocalmax islocalmin detrend discretize pdist pdist2 squareform pagemtimes pagetranspose cbrt sinc polyvalm"],
+    ["Random samples", "normrnd unifrnd exprnd binornd poissrnd randsample"],
     ["Special functions", "gamma gammaln gammainc beta betaln betainc psi erfinv erfcinv factorial nchoosek besselj bessely besseli besselk"],
     ["Probability distributions", "normpdf normcdf norminv tpdf tcdf tinv chi2pdf chi2cdf chi2inv fpdf fcdf finv exppdf expcdf expinv unifpdf unifcdf poisspdf poisscdf binopdf binocdf"],
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol ldl pinv expm logm sqrtm funm schur hess qz ordqz balance ordschur rcond null orth rref subspace givens triu tril kron blkdiag sylvester linsolve lsqminnorm lsqnonneg dot cross"],
@@ -43,7 +45,7 @@
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars parquetread parquetinfo scantable save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
-    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
+    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain evalfr freqresp isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
     ["Simulation", "simulate findop trim linearize frestimate"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 

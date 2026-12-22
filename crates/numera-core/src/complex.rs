@@ -240,7 +240,7 @@ pub fn parts(v: &Value) -> Result<(Matrix, Matrix)> {
         Value::Complex(z) => Ok((z.re.clone(), z.im.clone())),
         v => {
             let m = v.to_matrix()?;
-            let z = Matrix::zeros(m.rows, m.cols);
+            let z = m.map(|_| 0.0); // the same shape, N-D too
             Ok((m, z))
         }
     }
@@ -287,11 +287,14 @@ fn rows_text(z: &ComplexMatrix) -> String {
 }
 
 /// Builtins that act on the real and imaginary parts of a complex value separately.
-pub(crate) const PARTWISE: &[&str] = &["sum", "mean", "cumsum", "diff", "reshape", "circshift", "repmat", "diag", "trace", "transpose", "round", "fix", "floor", "ceil", "trapz"];
+pub(crate) const PARTWISE: &[&str] = &["sum", "mean", "cumsum", "diff", "reshape", "circshift", "repmat", "diag", "trace", "transpose", "round", "fix", "floor", "ceil", "trapz", "permute", "ipermute", "squeeze", "flip", "fliplr", "flipud", "rot90"];
 
 pub fn display(z: &ComplexMatrix, name: &str) -> String {
     if z.numel() == 1 {
         return format!("{name} = {}\n", display_complex(z.re.data[0], z.im.data[0]));
+    }
+    if z.re.is_nd() && z.numel() > 0 {
+        return crate::nd::display_page_cells(&z.re.dims(), &cells(z), name);
     }
     format!("{name} =\n\n{}\n", rows_text(z))
 }
@@ -301,6 +304,10 @@ pub fn plain(z: &ComplexMatrix) -> String {
     if z.numel() == 1 {
         return format!("{}\n", display_complex(z.re.data[0], z.im.data[0]));
     }
+    if z.re.is_nd() && z.numel() > 0 {
+        let text = crate::nd::display_page_cells(&z.re.dims(), &cells(z), "ans");
+        return text.strip_prefix("ans =\n\n").unwrap_or(&text).to_string();
+    }
     rows_text(z)
 }
 
@@ -308,18 +315,20 @@ pub fn plain(z: &ComplexMatrix) -> String {
 
 /// Element-wise op with MATLAB broadcasting on complex operands.
 fn zip(a: &(Matrix, Matrix), b: &(Matrix, Matrix), op: &str, f: impl Fn(C, C) -> C) -> Result<Value> {
-    let shape = a.0.zip(&b.0, op, |_, _| 0.0)?; // checks sizes, gives the result shape
-    let pick = |m: &Matrix, r: usize, c: usize| m.get(if m.rows == 1 { 0 } else { r }, if m.cols == 1 { 0 } else { c });
-    let mut re = Matrix::zeros(shape.rows, shape.cols);
-    let mut im = Matrix::zeros(shape.rows, shape.cols);
-    for c in 0..shape.cols {
-        for r in 0..shape.rows {
-            let z = f(C::new(pick(&a.0, r, c), pick(&a.1, r, c)), C::new(pick(&b.0, r, c), pick(&b.1, r, c)));
-            re.set(r, c, z.re);
-            im.set(r, c, z.im);
-        }
+    // broadcast element positions with the real rules (N-D too), then combine the elements
+    let ia = a.0.map(|_| 0.0).same_shape((0..a.0.numel()).map(|k| k as f64).collect());
+    let ib = b.0.map(|_| 0.0).same_shape((0..b.0.numel()).map(|k| k as f64).collect());
+    let from_a = ia.zip(&ib, op, |x, _| x)?; // checks sizes, gives the result shape
+    let from_b = ia.zip(&ib, op, |_, y| y)?;
+    let n = from_a.numel();
+    let (mut re, mut im) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for (&ka, &kb) in from_a.data.iter().zip(&from_b.data) {
+        let (ka, kb) = (ka as usize, kb as usize);
+        let z = f(C::new(a.0.data[ka], a.1.data[ka]), C::new(b.0.data[kb], b.1.data[kb]));
+        re.push(z.re);
+        im.push(z.im);
     }
-    Ok(complex_val(re, im))
+    Ok(complex_val(from_a.same_shape(re), from_a.same_shape(im)))
 }
 
 /// Element-wise comparison or logic on complex operands.
@@ -455,9 +464,8 @@ pub fn real_pow_is_complex(x: &Matrix, y: &Matrix) -> bool {
 
 /// Element-wise function of a complex value.
 fn map(z: &(Matrix, Matrix), f: impl Fn(C) -> C) -> Value {
-    let (rows, cols) = (z.0.rows, z.0.cols);
-    let mut re = Matrix::zeros(rows, cols);
-    let mut im = Matrix::zeros(rows, cols);
+    let mut re = z.0.clone();
+    let mut im = z.0.clone();
     for k in 0..z.0.numel() {
         let w = f(C::new(z.0.data[k], z.1.data[k]));
         re.data[k] = w.re;
@@ -467,7 +475,7 @@ fn map(z: &(Matrix, Matrix), f: impl Fn(C) -> C) -> Value {
 }
 
 fn real_map(z: &(Matrix, Matrix), f: impl Fn(C) -> f64) -> Matrix {
-    Matrix::new(z.0.rows, z.0.cols, z.0.data.iter().zip(&z.1.data).map(|(&r, &i)| f(C::new(r, i))).collect())
+    z.0.same_shape(z.0.data.iter().zip(&z.1.data).map(|(&r, &i)| f(C::new(r, i))).collect())
 }
 
 fn arg(a: &[Value], i: usize) -> Result<&Value> {
@@ -512,11 +520,11 @@ pub fn register(it: &mut Interpreter) {
         let re = arg(&a, 0)?.to_matrix()?;
         let im = match a.get(1) {
             Some(v) => v.to_matrix()?,
-            None => Matrix::zeros(re.rows, re.cols),
+            None => re.map(|_| 0.0),
         };
-        let im = if im.is_scalar() && !re.is_scalar() { Matrix::filled(re.rows, re.cols, im.data[0]) } else { im };
-        let re = if re.is_scalar() && !im.is_scalar() { Matrix::filled(im.rows, im.cols, re.data[0]) } else { re };
-        if (re.rows, re.cols) != (im.rows, im.cols) {
+        let im = if im.is_scalar() && !re.is_scalar() { re.map(|_| im.data[0]) } else { im };
+        let re = if re.is_scalar() && !im.is_scalar() { im.map(|_| re.data[0]) } else { re };
+        if re.dims() != im.dims() {
             return Err(Error::msg("the real and imaginary parts must have the same size"));
         }
         Ok(vec![complex_val(re, im)])
@@ -711,6 +719,21 @@ pub fn register(it: &mut Interpreter) {
         _ => None,
     });
     // functions that act on real and imaginary parts separately
+    extend(it, "cat", "cat(dim, A, B, …) — join arrays along dimension dim (complex too)", |it, a, nargout, old| {
+        if !a.iter().skip(1).any(|v| matches!(v, Value::Complex(_))) {
+            return None;
+        }
+        // join the real parts and the imaginary parts separately
+        let mut half = |imag: bool| -> Result<Matrix> {
+            let mut args = vec![a[0].clone()];
+            for v in &a[1..] {
+                let (re, im) = parts(v)?;
+                args.push(Value::Num(if imag { im } else { re }));
+            }
+            old(it, args, nargout.max(1))?.into_iter().next().ok_or_else(|| Error::msg("no result"))?.to_matrix()
+        };
+        Some((|| Ok(vec![complex_val(half(false)?, half(true)?)]))())
+    });
     for &name in PARTWISE {
         if let Some(help) = it.builtin_help(name) {
             extend(it, name, help, partwise);

@@ -67,7 +67,7 @@ fn options(rest: &[Value]) -> Result<Opts> {
 }
 
 /// Ranks of v (1-based, ties get the mean rank) and the tie sum Σ(t³ − t).
-fn tied_ranks(v: &[f64]) -> (Vec<f64>, f64) {
+pub(super) fn tied_ranks(v: &[f64]) -> (Vec<f64>, f64) {
     let mut idx: Vec<usize> = (0..v.len()).collect();
     idx.sort_by(|&a, &b| v[a].total_cmp(&v[b]));
     let mut r = vec![0.0; v.len()];

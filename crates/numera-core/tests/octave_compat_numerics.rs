@@ -146,6 +146,60 @@ const CASES: &[(&str, &str, Want)] = &[
     ("x = mean([NaN NaN], 'omitnan');", "x", N(&[NAN])),
     ("x = double(sum(int8([100 100]), 'omitnan'));", "x", N(&[127.0])),
     ("x = 1 / sum([]);", "x", N(&[f64::INFINITY])), // +0, not -0
+    // ---- N-D complex arrays keep their shape ----
+    ("w = reshape(1:8, 2, 2, 2) * 1i + 1; x = size(w);", "x", N(&[2.0, 2.0, 2.0])),
+    ("w = reshape(1:8, 2, 2, 2) * 1i + 1; x = imag(w(:, :, 2));", "x", S(&[2, 2], &[5.0, 6.0, 7.0, 8.0])),
+    ("w = complex(ones(2, 1, 2), reshape(1:4, 2, 1, 2)); x = imag(w + [10 20]);", "x", S(&[2, 2, 2], &[1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0])), // N-D broadcasting
+    ("w = exp(1i * pi * reshape(0:3, 1, 2, 2) / 2); x = round(real(w));", "x", S(&[1, 2, 2], &[1.0, 0.0, -1.0, 0.0])),
+    ("w = reshape(1:8, 2, 2, 2) * 1i; x = imag(sum(w, 3));", "x", S(&[2, 2], &[6.0, 8.0, 10.0, 12.0])),
+    ("w = reshape(1:8, 2, 2, 2) * 1i; x = imag(permute(w, [3 1 2]));", "x", S(&[2, 2, 2], &[1.0, 5.0, 2.0, 6.0, 3.0, 7.0, 4.0, 8.0])),
+    ("x = imag(cat(3, [1i 2], [3 4i]));", "x", S(&[1, 2, 2], &[1.0, 0.0, 0.0, 4.0])),
+    ("w = reshape(1:8, 2, 2, 2) * 1i; w(:, :, 3) = 1; x = size(w);", "x", N(&[2.0, 2.0, 3.0])),
+    ("w = reshape(1:8, 2, 2, 2) * 1i; x = imag(squeeze(w(1, 2, :)));", "x", S(&[2, 1], &[3.0, 7.0])),
+    ("w = reshape(1:8, 2, 2, 2) * 1i; x = abs(flip(w, 3));", "x", S(&[2, 2, 2], &[5.0, 6.0, 7.0, 8.0, 1.0, 2.0, 3.0, 4.0])),
+    // ---- everyday 1b functions (round 4); values from MATLAB's documentation or by hand ----
+    ("x = range([4 1 7]);", "x", N(&[6.0])),
+    ("[s, l] = bounds([4 NaN 1 7]); x = [s l];", "x", N(&[1.0, 7.0])),
+    ("x = [mad([1 2 3 4 100], 1) mad([1 2 3 4])];", "x", N(&[1.0, 1.0])),
+    ("x = rescale([2 4 6], -1, 1);", "x", N(&[-1.0, 0.0, 1.0])),
+    ("x = normalize([1 2 3]);", "x", N(&[-1.0, 0.0, 1.0])),
+    ("x = normalize([1 2; 3 6], 'range');", "x", S(&[2, 2], &[0.0, 1.0, 0.0, 1.0])),
+    ("x = normalize([3 4], 'norm');", "x", N(&[0.6, 0.8])),
+    ("x = normalize([1 2 3], 'center', 'median');", "x", N(&[-1.0, 0.0, 1.0])),
+    ("x = vecnorm([3 1; 4 1]);", "x", N(&[5.0, std::f64::consts::SQRT_2])),
+    ("x = vecnorm([1 2; 3 4], 1, 2);", "x", S(&[2, 1], &[3.0, 7.0])),
+    ("[b, i] = maxk([3 9 1 7], 2); x = [b i];", "x", N(&[9.0, 7.0, 2.0, 4.0])),
+    ("x = mink([3 NaN 1 7]', 3);", "x", S(&[3, 1], &[1.0, 3.0, 7.0])),
+    ("x = maxk([1 5; 4 2; 3 9], 2);", "x", S(&[2, 2], &[4.0, 3.0, 9.0, 5.0])),
+    ("x = [issorted([1 2 2 5]) issorted([3 2 1], 'descend') issorted([1 2; 0 3]) issorted([1 2; 1 3; 2 0], 'rows')];", "x", B(&[1.0, 1.0, 0.0, 1.0])),
+    ("x = perms([1 2 3]);", "x", S(&[6, 3], &[3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 2.0, 1.0, 3.0, 1.0, 3.0, 2.0, 1.0, 2.0, 1.0, 3.0, 2.0, 3.0])),
+    ("x = ismissing([1 NaN 3]);", "x", B(&[0.0, 1.0, 0.0])),
+    ("[r, tf] = rmmissing([1 2; NaN 3; 4 5]); x = [r(:); tf(:)];", "x", N(&[1.0, 4.0, 2.0, 5.0, 0.0, 1.0, 0.0])),
+    ("x = fillmissing([NaN 1 NaN NaN 4 NaN], 'linear');", "x", N(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0])),
+    ("x = fillmissing([NaN 1 NaN 4 NaN], 'previous');", "x", N(&[NAN, 1.0, 1.0, 4.0, 4.0])),
+    ("x = fillmissing([1 NaN; NaN 2], 'constant', [7 8]);", "x", S(&[2, 2], &[1.0, 7.0, 8.0, 2.0])),
+    ("x = islocalmax([1 3 2 5 4]);", "x", B(&[0.0, 1.0, 0.0, 1.0, 0.0])),
+    ("x = islocalmax([1 2 2 2 1]);", "x", B(&[0.0, 0.0, 1.0, 0.0, 0.0])), // a flat top counts at its middle
+    ("x = islocalmin([3 1 2 0 4]);", "x", B(&[0.0, 1.0, 0.0, 1.0, 0.0])),
+    ("x = detrend([1 2 4]);", "x", N(&[1.0 / 6.0, -1.0 / 3.0, 1.0 / 6.0])),
+    ("x = detrend([1 2 4], 0);", "x", N(&[-4.0 / 3.0, -1.0 / 3.0, 5.0 / 3.0])),
+    ("x = max(abs(detrend((1:5)'.^2, 2)));", "x", N(&[0.0])),
+    ("x = discretize([1 2.5 4 5 -1], [0 2 4]);", "x", N(&[1.0, 2.0, 2.0, NAN, NAN])),
+    ("x = discretize([0.5 3], [0 2 4], [10 20]);", "x", N(&[10.0, 20.0])),
+    ("x = pdist([0 0; 3 4; 6 8]);", "x", N(&[5.0, 10.0, 5.0])),
+    ("x = squareform([5 10 5]);", "x", S(&[3, 3], &[0.0, 5.0, 10.0, 5.0, 0.0, 5.0, 10.0, 5.0, 0.0])),
+    ("x = squareform(squareform([1 2 3 4 5 6]));", "x", N(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])),
+    ("x = pdist([1 0; 0 1; 1 1], 'cityblock');", "x", N(&[2.0, 1.0, 1.0])),
+    ("x = pdist2([0 0], [3 4; 6 8]);", "x", N(&[5.0, 10.0])),
+    ("x = pagemtimes(reshape(1:8, 2, 2, 2), [1; 1]);", "x", S(&[2, 1, 2], &[4.0, 6.0, 12.0, 14.0])),
+    ("x = size(pagemtimes(ones(2, 3, 4), ones(3, 5)));", "x", N(&[2.0, 5.0, 4.0])),
+    ("x = pagetranspose(reshape(1:12, 2, 3, 2));", "x", S(&[3, 2, 2], &[1.0, 3.0, 5.0, 2.0, 4.0, 6.0, 7.0, 9.0, 11.0, 8.0, 10.0, 12.0])),
+    ("x = [cbrt(-27) sinc(0) sinc(0.5)];", "x", N(&[-3.0, 1.0, 2.0 / std::f64::consts::PI])),
+    ("x = polyvalm([1 0 -1], [1 2; 0 3]);", "x", S(&[2, 2], &[0.0, 0.0, 8.0, 8.0])),
+    ("x = kruskalwallis([1 2 3 4 5 6], [1 1 2 2 3 3], 'off');", "x", N(&[0.10170139230422684])), // exp(-16/7)
+    ("[p, t] = kruskalwallis([1 2 3; 2 4 6; 3 5 9], [], 'off'); x = [t{2, 2} t{2, 5}];", "x", N(&[30.5, 30.5 / (59.0 / 8.0)])),
+    ("x = imag(evalfr(tf(1, [1 1]), 1i));", "x", N(&[-0.5])),
+    ("H = freqresp([tf(1, [1 1]) tf(2, [1 2])], [0 1]); x = [size(H) real(H(1, 2, 2)) imag(H(1, 2, 2))];", "x", N(&[1.0, 2.0, 2.0, 0.8, -0.4])),
 ];
 
 fn check(code: &str, var: &str, want: &Want) -> Result<(), String> {
@@ -175,4 +229,31 @@ fn octave_compatibility_of_nd_interpolation_arrays_and_linear_algebra() {
         .filter_map(|(code, var, want)| check(code, var, want).err().map(|e| format!("  {code:?}\n    {e}")))
         .collect();
     assert!(failures.is_empty(), "{} of {} cases differ from Octave:\n{}", failures.len(), CASES.len(), failures.join("\n"));
+}
+
+#[test]
+fn nd_complex_arrays_display_page_by_page() {
+    let mut it = Interpreter::new();
+    let out = it.eval("w = cat(3, [1+2i 3], [4 5-6i])").unwrap();
+    assert_eq!(out, "w =\n\nans(:,:,1) =\n\n   1 + 2i   3 + 0i\n\nans(:,:,2) =\n\n   4 + 0i   5 - 6i\n\n");
+}
+
+#[test]
+fn random_numbers_from_distributions_have_the_right_moments() {
+    let mut it = Interpreter::new();
+    let code = "rng(7); n = 200000;
+        a = normrnd(5, 2, 1, n); b = unifrnd(2, 4, [1 n]); e = exprnd(3, n, 1);
+        k = binornd(20, 0.3, 1, n); k9 = binornd(10, 0.9, 1, n); p = poissrnd(4, 1, n); q = poissrnd(100, 1, n);
+        m = [mean(a) std(a) mean(b) mean(e) mean(k) var(k) mean(k9) mean(p) var(p) mean(q) var(q)];
+        ok = all(b >= 2 & b <= 4) && all(k == round(k)) && all(p >= 0);
+        s = sort(randsample(6, 6))'; w = unique(randsample(3, 1000, true, [0 0 1]));";
+    it.eval(code).unwrap();
+    let m = it.get_var("m").unwrap().to_matrix().unwrap();
+    let want = [5.0, 2.0, 3.0, 3.0, 6.0, 4.2, 9.0, 4.0, 4.0, 100.0, 100.0];
+    for (k, (&got, &w)) in m.data.iter().zip(&want).enumerate() {
+        assert!((got - w).abs() < 0.03 * w, "moment {k}: got {got}, want about {w}");
+    }
+    assert!(it.get_var("ok").unwrap().is_true());
+    assert_eq!(it.get_var("s").unwrap().to_matrix().unwrap().data, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    assert_eq!(it.get_var("w").unwrap().to_matrix().unwrap().data, vec![3.0]);
 }
