@@ -43,7 +43,8 @@ Or build it yourself: see [For developers](#for-developers).
   and friendly errors that point at the problem. Your own function folders and installable packages.
 - **Numerics:** linear algebra on [faer](https://github.com/sarah-quinones/faer-rs), ODE solvers
   (stiff and DAEs too), integration, interpolation and fitting, optimisation (`fzero` to `fmincon`,
-  `linprog`, `quadprog`), signal processing and filter design, statistics, and PDEs (`pdepe`).
+  `linprog`, `quadprog`), signal processing and filter design, statistics, and PDEs (`pdepe` in 1-D, finite elements
+  on 2-D triangular meshes with a `createpde` model).
 - **Symbolic math:** its own engine for simplification, calculus, solving equations and ODEs,
   Laplace and Z-transforms, matrices and exact arithmetic.
 - **Notebooks:** code and text with LaTeX math. Results appear typeset in the text and update

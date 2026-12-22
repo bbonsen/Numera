@@ -11,6 +11,8 @@
 
 pub mod cmds;
 pub mod eigs;
+pub mod eigs_gen;
+pub mod geneig;
 pub mod iterative;
 
 use crate::ast::BinOp;

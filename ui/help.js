@@ -35,8 +35,8 @@
     ["Interpolation", "interp1 interp2 interp3 interpn spline pchip makima ppval mkpp unmkpp griddedInterpolant"],
     ["Integrals & ODEs", "trapz cumtrapz integral quadgk integral2 integral3 ode45 ode23 ode113 ode23s ode15s ode15i decic odeset odeget deval"],
     ["Sparse matrices", "sparse full issparse nnz nzmax nonzeros spones spfun speye spalloc spdiags sprand sprandn sprandsym numgrid delsq gallery ichol ilu"],
-    ["Iterative solvers & eigs", "pcg gmres bicgstab eigs svds"],
-    ["PDEs", "pdepe pdeval"],
+    ["Iterative solvers & eigs", "pcg gmres bicgstab minres lsqr eigs svds"],
+    ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot fill colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim zlim view set gca gcf saveas print exportgraphics"],
@@ -1017,15 +1017,26 @@ contourf(X, Y, reshape(u, n, n))</pre>
 <h3>Iterative solvers and a few eigenvalues</h3>
 <p><code>pcg</code> (symmetric positive definite), <code>gmres</code> and <code>bicgstab</code> take MATLAB's arguments
 <code>(A, b, tol, maxit, M1, M2, x0)</code> (<code>gmres</code> has <code>restart</code> third) and return
-<code>[x, flag, relres, iter, resvec]</code>. A and the preconditioner may be function handles. Incomplete factorizations make
-good preconditioners: <code>L = ichol(A)</code>, <code>[L, U] = ilu(A)</code>.</p>
+<code>[x, flag, relres, iter, resvec]</code>. A and the preconditioner may be function handles. <code>minres</code> solves
+symmetric indefinite systems (saddle points) and <code>lsqr</code> least-squares problems with any m×n A (a function handle takes
+<code>afun(x, "notransp")</code> and <code>afun(x, "transp")</code>). Incomplete factorizations make good preconditioners:
+<code>L = ichol(A)</code>, <code>[L, U] = ilu(A)</code> without fill-in, or with threshold dropping:
+<code>ichol(A, struct("type", "ict", "droptol", 1e-3))</code>, <code>ilu(A, struct("type", "crout", "droptol", 1e-3))</code>
+(smaller droptol: more fill-in, fewer iterations).</p>
 <pre class="ex">b = ones(n^2, 1);
 L = ichol(A);
 [x, flag, relres, iter] = pcg(A, b, 1e-8, 500, L, L')
 d = eigs(A, 4, "smallestabs")   % ≈ π²·[2 5 5 8]
 s = svds(A, 3)</pre>
 <p><code>eigs(A, k, sigma)</code>: sigma <code>"largestabs"</code> (default), <code>"smallestabs"</code>, <code>"largestreal"</code>,
-<code>"smallestreal"</code> or a number (eigenvalues nearest it, by shift-invert with a sparse LU).</p>
+<code>"smallestreal"</code> or a number (eigenvalues nearest it, by shift-invert with a sparse LU).
+<code>eigs(K, M, k, sigma)</code> solves the generalized problem K·x = λ·M·x (Lanczos in the M inner product when K is
+symmetric and M positive definite), and <code>eigs(afun, n, k, sigma)</code> takes a function: <code>afun(x)</code> = A·x, or
+(A − σI)\\x when sigma is a number or <code>"smallestabs"</code>; add <code>"IsFunctionSymmetric", true</code> for a symmetric A.</p>
+<pre class="ex">n = 200; h = 1/(n+1); e = ones(n, 1);
+K = spdiags([-e 2*e -e], -1:1, n, n)/h;      % stiffness of linear elements
+M = spdiags([e 4*e e], -1:1, n, n)*h/6;      % mass
+sqrt(eigs(K, M, 3, "smallestabs"))/pi        % ≈ 1, 2, 3</pre>
 <h3>1-D PDEs with pdepe</h3>
 <p><code>sol = pdepe(m, pdefun, icfun, bcfun, xmesh, tspan)</code> solves
 c·u<sub>t</sub> = x<sup>−m</sup>(x<sup>m</sup>f)<sub>x</sub> + s for x in [a, b] (m = 0 slab, 1 cylinder, 2 sphere), with
@@ -1038,11 +1049,50 @@ sol = pdepe(0, @(x,t,u,dudx) deal(1, dudx, 0), @(x) sin(pi*x), ...
 max(max(abs(sol - exp(-pi^2*t') * sin(pi*x))))   % exact: exp(-π²t) sin(πx)
 surf(x, t, sol)</pre>
 <p><code>pdeval(m, xmesh, sol(i, :, k), xout)</code> interpolates a solution. Options from <code>odeset</code>: RelTol, AbsTol,
-MaxStep, InitialStep.</p>
+MaxStep, InitialStep and Events. For m &gt; 0 pdefun is evaluated at MATLAB's ξ-points, so steady solutions such as ln r
+(m = 1) and 1/r (m = 2) are exact on any mesh. An events function <code>[value, isterminal, direction] = ev(m, t, xmesh, umesh)</code>
+sees the solution at the mesh points; <code>[sol, tsol, sole, te, ie] = pdepe(…)</code> returns what it found.</p>
+<pre class="ex">ev = @(m, t, xmesh, u) deal(u(21) - 0.5, 1, -1);      % centre cools to 0.5: stop
+[sol, tsol, sole, te] = pdepe(0, @(x,t,u,dudx) deal(1, dudx, 0), @(x) sin(pi*x), ...
+    @(xl,ul,xr,ur,t) deal(ul, 0, ur, 0), linspace(0, 1, 41), linspace(0, 1, 21), odeset("Events", ev));
+te                                                   % ≈ log(2)/π²</pre>
+<h3>2-D finite elements</h3>
+<p>Equations m·u<sub>tt</sub> + d·u<sub>t</sub> − ∇·(c∇u) + a·u = f on 2-D regions, in the style of MATLAB's PDE Toolbox:
+a model from <code>createpde()</code> holds the geometry, mesh, coefficients and boundary conditions (it is a handle: copies
+share it). Geometry comes from <code>decsg(gd, sf, ns)</code> (circles, polygons, rectangles and ellipses joined by a set
+formula such as <code>"R1-C1"</code>; shapes may be nested or apart, not crossing) and <code>geometryFromEdges</code>.
+<code>generateMesh(model, "Hmax", h)</code> makes a Delaunay mesh of quadratic (default) or <code>"GeometricOrder", "linear"</code>
+triangles, curved edges followed exactly.</p>
+<ul>
+<li><code>specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1)</code> — numbers, or functions
+<code>@(location, state)</code> of <code>location.x</code>, <code>.y</code>, <code>.subdomain</code> and <code>state.u</code>,
+<code>.ux</code>, <code>.uy</code>, <code>.time</code> (vectors); c may be 2×2 (<code>[c11 c21 c12 c22]</code>); <code>"Face", k</code> for one face.</li>
+<li><code>applyBoundaryCondition(model, "dirichlet", "Edge", 1:4, "u", 0)</code>; Neumann/Robin n·(c∇u) + q·u = g with
+<code>"neumann", "Edge", k, "g", g, "q", q</code>. Edges without a condition are insulated.</li>
+<li><code>result = solvepde(model)</code> for static problems; with <code>setInitialConditions(model, u0)</code> (and u'(0) for
+m ≠ 0) <code>solvepde(model, tlist)</code> integrates in time (L-stable SDIRK2 with error control; <code>model.SolverOptions</code>).
+<code>result.NodalSolution</code>, <code>XGradients</code>, <code>YGradients</code>; <code>interpolateSolution</code>,
+<code>evaluateGradient</code>.</li>
+<li><code>solvepdeeig(model, [lo hi])</code> finds the eigenvalues of −∇·(c∇u) + a·u = λ·d·u in a range.</li>
+<li><code>pdegplot(model, "EdgeLabels", "on")</code>, <code>pdemesh(model)</code>, <code>pdeplot(model, "XYData", u)</code> (also
+<code>"ZData"</code>, <code>"Contour", "on"</code>, <code>"Mesh", "on"</code>).</li>
+</ul>
+<pre class="ex">model = createpde();
+gd = [3 4 -1 1 1 -1 -1 -1 1 1; 1 0 0 0.4 0 0 0 0 0 0]';   % a square with a round hole
+geometryFromEdges(model, decsg(gd, "R1-C1", ["R1"; "C1"]'));
+generateMesh(model, "Hmax", 0.1);
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:model.Geometry.NumEdges, "u", 0);
+result = solvepde(model);
+pdeplot(model, "XYData", result.NodalSolution, "Contour", "on")</pre>
+<p>The legacy functions <code>initmesh</code>, <code>refinemesh</code> and <code>assema</code> work on <code>[p, e, t]</code> arrays. Scalar
+equations only (<code>createpde(1)</code>).</p>
 <h3>Finite differences on grids</h3>
 <p>For the heat, wave and advection–diffusion equations on rectangular grids, write the spatial derivatives as sparse
 matrices (the method of lines) and integrate in time with <code>ode15s</code> (stiff) or <code>ode45</code>; give a constant
-Jacobian with <code>odeset("Jacobian", J)</code>. Poisson's equation is one sparse solve (above).</p>
+Jacobian with <code>odeset("Jacobian", J)</code>. Poisson's equation is one sparse solve (above). For large systems give
+<code>ode15s</code> a sparse Jacobian, or its sparsity with <code>odeset("JPattern", S)</code> (columns that share no row are
+differenced together), and a sparse <code>"Mass"</code>: it then factors a sparse iteration matrix.</p>
 <pre class="ex" data-fig="heat">n = 200; x = linspace(0, 1, n+2)'; xi = x(2:end-1); h = x(2) - x(1);
 e = ones(n, 1); D = 2e-3; a = 1;
 J = D*spdiags([e -2*e e], -1:1, n, n)/h^2 - a*spdiags([-e e], [-1 1], n, n)/(2*h);

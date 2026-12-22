@@ -182,27 +182,64 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "ichol",
-        "L = ichol(A) — incomplete Cholesky factor (no fill-in, IC(0)) of a sparse symmetric positive definite A: L*L' ≈ A on A's pattern.\n  A preconditioner for pcg: x = pcg(A, b, tol, maxit, L, L').",
+        "L = ichol(A) — incomplete Cholesky factor (no fill-in, IC(0)) of a sparse symmetric positive definite A: L*L' ≈ A on A's pattern.\n  L = ichol(A, opts) with a struct: type \"nofill\" (default) or \"ict\" (threshold dropping: entries of L with |L(i,j)| < droptol·‖A(j:end,j)‖₁ are dropped; droptol default 0), diagcomp α (factor A + α·diag(diag(A)), for matrices where IC breaks down).\n  A preconditioner for pcg: x = pcg(A, b, tol, maxit, L, L').\n  e.g. L = ichol(A, struct(\"type\", \"ict\", \"droptol\", 1e-3))",
         |_, a, _| {
-            let s = of_value(arg(&a, 0)?)?;
-            if let Some(Value::Struct(_)) = a.get(1) {
-                // only the default (type "nofill") is supported
-                if let Some(t) = super::field(a.get(1), "type").and_then(|v| v.text().map(str::to_lowercase)) {
-                    if t != "nofill" {
-                        return Err(Error::msg(format!("ichol: type \"{t}\" is not supported yet")).hint("use the default (\"nofill\")"));
+            let mut s = of_value(arg(&a, 0)?)?;
+            let o = a.get(1);
+            let mut ict = None;
+            if let Some(Value::Struct(_)) = o {
+                if let Some(t) = super::field(o, "type").and_then(|v| v.text().map(str::to_lowercase)) {
+                    match t.as_str() {
+                        "nofill" => {}
+                        "ict" => ict = Some(super::field(o, "droptol").map(|v| v.as_scalar()).transpose()?.unwrap_or(0.0)),
+                        _ => return Err(Error::msg(format!("ichol: unknown type \"{t}\"")).hint("types: \"nofill\", \"ict\"")),
+                    }
+                }
+                if super::field(o, "michol").and_then(|v| v.text().map(str::to_lowercase)).is_some_and(|m| m == "on") {
+                    return Err(Error::msg("ichol: the modified factorization (michol \"on\") is not supported yet"));
+                }
+                if let Some(al) = super::field(o, "diagcomp") {
+                    let al = al.as_scalar()?;
+                    if al != 0.0 {
+                        let d: Vec<_> = (0..s.rows.min(s.cols)).map(|i| (i, i, al * s.get(i, i))).collect();
+                        s = std::rc::Rc::new(s.add(&SparseMatrix::from_triplets(s.rows, s.cols, &d), 1.0, 1.0));
                     }
                 }
             }
-            one(value(ichol(&s)?))
+            one(value(match ict {
+                Some(tol) => ichol_t(&s, tol)?,
+                None => ichol(&s)?,
+            }))
         },
     );
     it.register(
         "ilu",
-        "[L, U] = ilu(A) — incomplete LU factors (no fill-in, ILU(0)) of a sparse square A: L*U ≈ A on A's pattern, L unit lower triangular.\n  W = ilu(A) gives L + U - I. A preconditioner for gmres and bicgstab: gmres(A, b, [], tol, maxit, L, U).",
+        "[L, U] = ilu(A) — incomplete LU factors (no fill-in, ILU(0)) of a sparse square A: L*U ≈ A on A's pattern, L unit lower triangular.\n  [L, U] = ilu(A, opts) with a struct: type \"nofill\" (default), \"crout\" or \"ilutp\" (threshold dropping: entries of U with |U(i,j)| < droptol·‖A(:,j)‖ and of L with |L(i,j)·U(j,j)| < droptol·‖A(:,j)‖ are dropped; droptol default 0 gives the complete LU), udiag 1 (replace zero pivots by the local drop tolerance).\n  \"ilutp\" does not pivot here (thresh is ignored, [L, U, P] gives P = I).\n  W = ilu(A) gives L + U - I. A preconditioner for gmres and bicgstab: gmres(A, b, [], tol, maxit, L, U).\n  e.g. [L, U] = ilu(A, struct(\"type\", \"crout\", \"droptol\", 1e-3))",
         |_, a, nargout| {
             let s = of_value(arg(&a, 0)?)?;
-            let (l, u) = ilu0(&s)?;
-            if nargout >= 2 {
+            let o = a.get(1);
+            let mut drop = None;
+            let mut udiag = false;
+            if let Some(Value::Struct(_)) = o {
+                if let Some(t) = super::field(o, "type").and_then(|v| v.text().map(str::to_lowercase)) {
+                    match t.as_str() {
+                        "nofill" => {}
+                        "crout" | "ilutp" => drop = Some(super::field(o, "droptol").map(|v| v.as_scalar()).transpose()?.unwrap_or(0.0)),
+                        _ => return Err(Error::msg(format!("ilu: unknown type \"{t}\"")).hint("types: \"nofill\", \"crout\", \"ilutp\"")),
+                    }
+                }
+                if super::field(o, "milu").and_then(|v| v.text().map(str::to_lowercase)).is_some_and(|m| m != "off") {
+                    return Err(Error::msg("ilu: the modified factorizations (milu \"row\"/\"col\") are not supported yet"));
+                }
+                udiag = super::field(o, "udiag").is_some_and(|v| v.is_true());
+            }
+            let (l, u) = match drop {
+                Some(t) => ilu_t(&s, t, udiag)?,
+                None => ilu0(&s)?,
+            };
+            if nargout >= 3 {
+                Ok(vec![value(l), value(u), value(SparseMatrix::eye(s.rows, s.cols))])
+            } else if nargout >= 2 {
                 Ok(vec![value(l), value(u)])
             } else {
                 one(value(l.add(&u, 1.0, 1.0).add(&SparseMatrix::eye(s.rows, s.cols), 1.0, -1.0)))
@@ -626,6 +663,157 @@ pub fn ichol(a: &SparseMatrix) -> Result<SparseMatrix> {
     }
     let trip: Vec<_> = l.iter().enumerate().flat_map(|(r, row)| row.iter().map(move |&(c, v)| (r, c, v))).collect();
     Ok(SparseMatrix::from_triplets(n, n, &trip))
+}
+
+/// IC with threshold dropping (left-looking by columns): |L(i,j)| < droptol·‖A(j:end,j)‖₁
+/// is dropped; the diagonal is always kept.
+pub fn ichol_t(a: &SparseMatrix, droptol: f64) -> Result<SparseMatrix> {
+    if a.rows != a.cols {
+        return Err(Error::msg("ichol needs a square matrix"));
+    }
+    let n = a.rows;
+    // columns of L: (row, value) sorted by row; for each row the columns that have an entry
+    let mut lcols: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n);
+    let mut lrows: Vec<Vec<usize>> = vec![Vec::new(); n];
+    // where the next unused entry of column k is (entries above the current column are spent)
+    let mut next: Vec<usize> = Vec::with_capacity(n);
+    let mut w = vec![0.0; n];
+    let mut mark = vec![usize::MAX; n];
+    let mut nz: Vec<usize> = Vec::new();
+    for j in 0..n {
+        nz.clear();
+        let mut cnorm = 0.0;
+        for k in a.colptr[j]..a.colptr[j + 1] {
+            let r = a.rowind[k];
+            if r >= j {
+                w[r] = a.vals[k];
+                mark[r] = j;
+                nz.push(r);
+                cnorm += a.vals[k].abs();
+            }
+        }
+        for &k in &lrows[j] {
+            // L(j:n, k) · L(j, k)
+            let col = &lcols[k];
+            let mut p = next[k];
+            while p < col.len() && col[p].0 < j {
+                p += 1;
+            }
+            next[k] = p;
+            let ljk = col[p].1;
+            for &(r, v) in &col[p..] {
+                if mark[r] != j {
+                    mark[r] = j;
+                    w[r] = 0.0;
+                    nz.push(r);
+                }
+                w[r] -= v * ljk;
+            }
+        }
+        if mark[j] != j {
+            mark[j] = j;
+            w[j] = 0.0;
+        }
+        let d = w[j];
+        if d <= 0.0 || !d.is_finite() {
+            return Err(Error::msg(format!("ichol: non-positive pivot at row {} (the matrix is not positive definite, or the factorization breaks down)", j + 1)).hint("lower droptol, or use opts.diagcomp, e.g. struct(\"type\", \"ict\", \"droptol\", 1e-3, \"diagcomp\", 0.1)"));
+        }
+        let ljj = d.sqrt();
+        nz.sort_unstable();
+        let mut col = vec![(j, ljj)];
+        for &r in &nz {
+            if r > j {
+                let v = w[r] / ljj;
+                if v != 0.0 && v.abs() >= droptol * cnorm {
+                    col.push((r, v));
+                    lrows[r].push(j);
+                }
+            }
+        }
+        lcols.push(col);
+        next.push(0);
+    }
+    let trip: Vec<_> = lcols.iter().enumerate().flat_map(|(c, col)| col.iter().map(move |&(r, v)| (r, c, v))).collect();
+    Ok(SparseMatrix::from_triplets(n, n, &trip))
+}
+
+/// ILUT by rows (IKJ) with MATLAB's dropping rules: U(i,j) dropped below droptol·‖A(:,j)‖,
+/// L(i,j) dropped when |L(i,j)·U(j,j)| is below it; L is unit lower triangular.
+pub fn ilu_t(a: &SparseMatrix, droptol: f64, udiag: bool) -> Result<(SparseMatrix, SparseMatrix)> {
+    if a.rows != a.cols {
+        return Err(Error::msg("ilu needs a square matrix"));
+    }
+    let n = a.rows;
+    let cn: Vec<f64> = (0..n).map(|c| (a.colptr[c]..a.colptr[c + 1]).map(|k| a.vals[k] * a.vals[k]).sum::<f64>().sqrt()).collect();
+    let arows = rows_of(a);
+    let mut urows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n); // diagonal first
+    let mut ltrip = Vec::new();
+    let mut utrip = Vec::new();
+    let mut w = vec![0.0; n];
+    let mut mark = vec![usize::MAX; n];
+    for (i, arow) in arows.iter().enumerate() {
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut cols: Vec<usize> = Vec::new();
+        for &(c, v) in arow {
+            w[c] = v;
+            mark[c] = i;
+            cols.push(c);
+            if c < i {
+                heap.push(std::cmp::Reverse(c));
+            }
+        }
+        while let Some(std::cmp::Reverse(k)) = heap.pop() {
+            let ukk = urows[k][0].1;
+            let lik = w[k] / ukk;
+            if lik == 0.0 || (lik * ukk).abs() < droptol * cn[k] {
+                w[k] = 0.0;
+                continue;
+            }
+            w[k] = lik;
+            for &(j, ukj) in &urows[k][1..] {
+                if mark[j] != i {
+                    mark[j] = i;
+                    w[j] = 0.0;
+                    cols.push(j);
+                    if j < i {
+                        heap.push(std::cmp::Reverse(j));
+                    }
+                }
+                w[j] -= lik * ukj;
+            }
+        }
+        if mark[i] != i {
+            mark[i] = i;
+            w[i] = 0.0;
+            cols.push(i);
+        }
+        cols.sort_unstable();
+        let mut urow = Vec::new();
+        let mut d = w[i];
+        if d == 0.0 {
+            if udiag {
+                d = (droptol * cn[i]).max(f64::MIN_POSITIVE);
+            } else {
+                return Err(Error::msg(format!("ilu: zero pivot at row {}", i + 1)).hint("lower droptol, set opts.udiag = 1, or add a diagonal shift"));
+            }
+        }
+        urow.push((i, d));
+        utrip.push((i, i, d));
+        for &c in &cols {
+            let v = w[c];
+            if c < i {
+                if v != 0.0 {
+                    ltrip.push((i, c, v));
+                }
+            } else if c > i && v != 0.0 && v.abs() >= droptol * cn[c] {
+                urow.push((c, v));
+                utrip.push((i, c, v));
+            }
+        }
+        ltrip.push((i, i, 1.0));
+        urows.push(urow);
+    }
+    Ok((SparseMatrix::from_triplets(n, n, &ltrip), SparseMatrix::from_triplets(n, n, &utrip)))
 }
 
 /// ILU(0): unit lower L and upper U on A's pattern.

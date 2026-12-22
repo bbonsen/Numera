@@ -235,6 +235,7 @@ fn display_and_errors() {
     assert!(out.contains("(1,1)") && out.contains("(2,2)"), "{out}");
     assert!(it.eval("x = sparse(2, 2) \\ [1; 2];").is_err());
     assert!(it.eval("ichol(sparse([1 2; 2 1]))").is_err());
-    let e = it.eval("eigs(speye(3), speye(3))").unwrap_err().to_string();
-    assert!(e.contains("not supported"), "{e}");
+    // generalized problems are supported since the "Next" round
+    it.eval("d = eigs(speye(3), 2*speye(3));").unwrap();
+    assert!(it.get_var("d").unwrap().to_matrix().unwrap().data.iter().all(|&x| (x - 0.5).abs() < 1e-12));
 }

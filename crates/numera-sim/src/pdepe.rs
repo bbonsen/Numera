@@ -9,10 +9,21 @@
 //! ```
 //!
 //! Space: a second-order finite-volume discretization in the spirit of Skeel & Berzins
-//! (1990), which MATLAB's pdepe also uses. c, f and s are evaluated at the interval
-//! midpoints with u = (uᵢ + uᵢ₊₁)/2 and uₓ = (uᵢ₊₁ - uᵢ)/hᵢ; each node balances the
-//! fluxes xᵐf at the neighbouring midpoints against c·uₜ - s integrated (with weight xᵐ)
-//! over its half intervals. A boundary with q = 0 (Dirichlet) and a component with c = 0
+//! (1990), which MATLAB's pdepe also uses. c, f and s are evaluated at a point ξ of each
+//! interval, with u and uₓ there from the interval's steady profile: linear for m = 0,
+//! a + b·ln x for m = 1, a + b/x for m = 2, and a + b·x² on an interval that starts at the
+//! origin. ξ is the midpoint for m = 0, (xᵢ₊₁ − xᵢ)/ln(xᵢ₊₁/xᵢ) for m = 1,
+//! xᵢxᵢ₊₁·ln(xᵢ₊₁/xᵢ)/(xᵢ₊₁ − xᵢ) for m = 2 and (m+1)/(m+2)·xᵢ₊₁ at the origin. The flux
+//! ξᵐf is then exact for the steady radial solutions ln x and 1/x, which are reproduced on
+//! any mesh. Each node balances the fluxes at its two intervals against c·uₜ − s
+//! integrated (with weight xᵐ) between split points sᵢ, chosen so that the scheme is also
+//! exact for u = x² (smooth radial solutions are even near the origin): sᵢᵐ⁺¹ =
+//! (xᵢ₊₁² − xᵢ²)·W/2 with W the flux per unit uᵢ₊₁ − uᵢ (sᵢ = ξ at the origin, the midpoint
+//! for m = 0).
+//!
+//! Events: `options.Events = @(m, t, xmesh, umesh) [value, isterminal, direction]` is
+//! checked after each step; zeros are located on the step's dense output (Illinois
+//! method) and returned by `[sol, tsol, sole, te, ie] = pdepe(…)`. A boundary with q = 0 (Dirichlet) and a component with c = 0
 //! (elliptic) give algebraic equations; for m > 0 and a = 0 the boundary condition at the
 //! origin is replaced by symmetry (zero flux), as in MATLAB.
 //!
@@ -33,7 +44,7 @@ use std::rc::Rc;
 pub fn register(it: &mut Interpreter) {
     it.register(
         "pdepe",
-        "sol = pdepe(m, pdefun, icfun, bcfun, xmesh, tspan) — solve 1-D parabolic/elliptic PDE systems (method of lines, Rodas4 in time).\n  c(x,t,u,uₓ)·uₜ = x⁻ᵐ·(xᵐ·f(x,t,u,uₓ))ₓ + s(x,t,u,uₓ); m = 0 slab, 1 cylinder, 2 sphere.\n  [c, f, s] = pdefun(x, t, u, dudx) (u, dudx are npde×1); u0 = icfun(x); [pl, ql, pr, qr] = bcfun(xl, ul, xr, ur, t) with p + q·f = 0 at each end (q = 0: Dirichlet).\n  sol(i, j, k) is component k at tspan(i), xmesh(j); for one equation sol is a numel(tspan)×numel(xmesh) matrix.\n  pdepe(…, options) reads RelTol (1e-3), AbsTol (1e-6), MaxStep, InitialStep from odeset; [sol, tsol] = pdepe(…) also returns the times.\n  e.g. sol = pdepe(0, @(x,t,u,dudx) deal(1, dudx, 0), @(x) sin(pi*x), @(xl,ul,xr,ur,t) deal(ul, 0, ur, 0), linspace(0,1,21), linspace(0,0.5,11));",
+        "sol = pdepe(m, pdefun, icfun, bcfun, xmesh, tspan) — solve 1-D parabolic/elliptic PDE systems (method of lines, Rodas4 in time).\n  c(x,t,u,uₓ)·uₜ = x⁻ᵐ·(xᵐ·f(x,t,u,uₓ))ₓ + s(x,t,u,uₓ); m = 0 slab, 1 cylinder, 2 sphere.\n  [c, f, s] = pdefun(x, t, u, dudx) (u, dudx are npde×1); u0 = icfun(x); [pl, ql, pr, qr] = bcfun(xl, ul, xr, ur, t) with p + q·f = 0 at each end (q = 0: Dirichlet).\n  sol(i, j, k) is component k at tspan(i), xmesh(j); for one equation sol is a numel(tspan)×numel(xmesh) matrix.\n  pdepe(…, options) reads RelTol (1e-3), AbsTol (1e-6), MaxStep, InitialStep and Events from odeset; [sol, tsol] = pdepe(…) also returns the times.\n  For m > 0, pdefun is evaluated at MATLAB's ξ-points (Skeel–Berzins), so steady solutions like ln r (m = 1) and 1/r (m = 2) are exact on any mesh.\n  Events: [value, isterminal, direction] = events(m, t, xmesh, umesh) with umesh the solution at the mesh points (npde values per point); [sol, tsol, sole, te, ie] = pdepe(…) returns the event solutions, times and indices; a terminal event ends sol and tsol before it.\n  e.g. sol = pdepe(0, @(x,t,u,dudx) deal(1, dudx, 0), @(x) sin(pi*x), @(xl,ul,xr,ur,t) deal(ul, 0, ur, 0), linspace(0,1,21), linspace(0,0.5,11));",
         pdepe,
     );
     it.register(
@@ -61,10 +72,11 @@ struct Opts {
     atol: f64,
     max_step: Option<f64>,
     initial_step: Option<f64>,
+    events: Option<Rc<Function>>,
 }
 
 fn read_opts(v: Option<&Value>) -> Result<Opts> {
-    let mut o = Opts { rtol: 1e-3, atol: 1e-6, max_step: None, initial_step: None };
+    let mut o = Opts { rtol: 1e-3, atol: 1e-6, max_step: None, initial_step: None, events: None };
     let Some(Value::Struct(s)) = v else {
         return match v {
             None => Ok(o),
@@ -85,7 +97,7 @@ fn read_opts(v: Option<&Value>) -> Result<Opts> {
             "AbsTol" => o.atol = v.to_matrix()?.data.iter().cloned().fold(f64::INFINITY, f64::min),
             "MaxStep" => o.max_step = Some(v.as_scalar()?),
             "InitialStep" => o.initial_step = Some(v.as_scalar()?),
-            "Events" => return Err(Error::msg("pdepe: Events are not supported yet")),
+            "Events" => o.events = Some(func_of(v, "the Events function")?),
             "Stats" | "Refine" | "NormControl" | "OutputFcn" => {}
             other => return Err(Error::msg(format!("pdepe: the option {other} does not apply to pdepe")).hint("pdepe reads RelTol, AbsTol, MaxStep and InitialStep")),
         }
@@ -102,6 +114,9 @@ struct Mol<'a> {
     bcfun: Rc<Function>,
     extra: Vec<Value>,
     x: Vec<f64>,
+    /// the evaluation point of each interval, and where its two nodes' volumes meet
+    xi: Vec<f64>,
+    split: Vec<f64>,
     npde: usize,
     /// q = 0 at the left / right end, per component (decided at t0)
     alg_left: Vec<bool>,
@@ -119,6 +134,41 @@ fn col(v: &[f64]) -> Value {
 /// ∫_a^b x^m dx
 fn wint(a: f64, b: f64, m: i32) -> f64 {
     (b.powi(m + 1) - a.powi(m + 1)) / (m + 1) as f64
+}
+
+/// The ξ-point of [a, b] (Skeel & Berzins).
+pub fn xi_point(a: f64, b: f64, m: i32) -> f64 {
+    match m {
+        0 => 0.5 * (a + b),
+        _ if a <= 0.0 => (m + 1) as f64 / (m + 2) as f64 * b,
+        1 => (b - a) / (b / a).ln(),
+        _ => a * b * (b / a).ln() / (b - a),
+    }
+}
+
+/// Where the volumes of the nodes a and b meet (see the module notes).
+pub fn split_point(a: f64, b: f64, m: i32) -> f64 {
+    let w = match m {
+        0 => return 0.5 * (a + b),
+        _ if a <= 0.0 => return xi_point(a, b, m),
+        1 => 1.0 / (b / a).ln(),
+        _ => a * b / (b - a),
+    };
+    ((b * b - a * a) * w / 2.0).powf(1.0 / (m + 1) as f64)
+}
+
+/// u and uₓ at p in [a, b] from the steady profile through (a, ua) and (b, ub).
+fn profile(m: i32, a: f64, b: f64, ua: f64, ub: f64, p: f64) -> (f64, f64) {
+    let d = ub - ua;
+    match m {
+        0 => (ua + d * (p - a) / (b - a), d / (b - a)),
+        _ if a <= 0.0 => (ua + d * (p / b).powi(2), 2.0 * p * d / (b * b)),
+        1 => {
+            let l = (b / a).ln();
+            (ua + d * (p / a).ln() / l, d / (p * l))
+        }
+        _ => (ua + d * (b / p) * (p - a) / (b - a), d * a * b / ((b - a) * p * p)),
+    }
 }
 
 impl Mol<'_> {
@@ -141,10 +191,9 @@ impl Mol<'_> {
     fn cfs(&mut self, i: usize, t: f64, y: &[f64]) -> Result<[Vec<f64>; 3]> {
         let n = self.npde;
         let (xa, xb) = (self.x[i], self.x[i + 1]);
-        let h = xb - xa;
-        let um: Vec<f64> = (0..n).map(|k| 0.5 * (y[i * n + k] + y[(i + 1) * n + k])).collect();
-        let du: Vec<f64> = (0..n).map(|k| (y[(i + 1) * n + k] - y[i * n + k]) / h).collect();
-        let mut args = vec![Value::scalar(0.5 * (xa + xb)), Value::scalar(t), col(&um), col(&du)];
+        let p = self.xi[i];
+        let (um, du): (Vec<f64>, Vec<f64>) = (0..n).map(|k| profile(self.m, xa, xb, y[i * n + k], y[(i + 1) * n + k], p)).unzip();
+        let mut args = vec![Value::scalar(self.xi[i]), Value::scalar(t), col(&um), col(&du)];
         args.extend(self.extra.iter().cloned());
         let out = self.it.call_function(&self.pdefun, args, 3)?;
         let mut it = out.into_iter();
@@ -183,9 +232,9 @@ impl Mol<'_> {
         for i in 0..nn - 1 {
             let [c, f, s] = self.cfs(i, t, y)?;
             let (xa, xb) = (self.x[i], self.x[i + 1]);
-            let xm = 0.5 * (xa + xb);
-            let (wl, wr) = (wint(xa, xm, m), wint(xm, xb, m));
-            let xmm = xm.powi(m);
+            let sp = self.split[i];
+            let (wl, wr) = (wint(xa, sp, m), wint(sp, xb, m));
+            let xmm = self.xi[i].powi(m);
             for k in 0..n {
                 // node i (left end of the interval) gains the flux at xm, node i+1 loses it
                 g[i * n + k] += xmm * f[k] + s[k] * wl;
@@ -352,7 +401,9 @@ fn pdepe(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Valu
     }
     let n = npde;
     let origin = m > 0 && x[0] == 0.0;
-    let mut sys = Mol { it, m, pdefun, bcfun, extra, x: x.clone(), npde: n, alg_left: vec![false; n], alg_right: vec![false; n], origin, err: None, evals: 0 };
+    let xi: Vec<f64> = x.windows(2).map(|w| xi_point(w[0], w[1], m)).collect();
+    let split: Vec<f64> = x.windows(2).map(|w| split_point(w[0], w[1], m)).collect();
+    let mut sys = Mol { it, m, pdefun, bcfun, extra, x: x.clone(), xi, split, npde: n, alg_left: vec![false; n], alg_right: vec![false; n], origin, err: None, evals: 0 };
     let t0 = tspan[0];
     let [_, ql, _, qr] = sys.bc(t0, &y0)?;
     sys.alg_left = ql.iter().map(|&q| q == 0.0).collect();
@@ -412,6 +463,12 @@ fn pdepe(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Valu
     let gamma = ode::rodas4_gamma();
     let mut steps = 0usize;
     let mut stopped = false;
+    // events: the values at the start of the step, and what was found
+    let mut ev = opts.events.as_ref().map(|f| Events { f: f.clone(), m, xmesh: Value::Num(Matrix::row_vec(x.clone())), last: Vec::new(), te: Vec::new(), ye: Vec::new(), ie: Vec::new() });
+    if let Some(e) = ev.as_mut() {
+        e.last = e.call(sys.it, t, &y)?.0;
+    }
+    let mut terminal_at: Option<f64> = None;
     while next < tspan.len() {
         let hmin = 16.0 * f64::EPSILON * t.abs().max(span);
         let left = tf - t;
@@ -456,9 +513,23 @@ fn pdepe(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Valu
                 continue;
             }
             let step = step.expect("accepted step");
-            let tnew = t + h;
+            let mut tnew = t + h;
+            if let Some(e) = ev.as_mut() {
+                let at = |s: f64| -> Vec<f64> {
+                    let mut o = vec![0.0; dim];
+                    match &step.dense {
+                        Dense::Rodas { .. } => step.dense.eval(s, &mut o),
+                        _ => o.iter_mut().enumerate().for_each(|(i, v)| *v = y[i] + s * (step.x1[i] - y[i])),
+                    }
+                    o
+                };
+                if let Some(te) = e.check(sys.it, t, h, &step.x1, &at)? {
+                    terminal_at = Some(te);
+                    tnew = te;
+                }
+            }
             // outputs inside this step
-            while next < tspan.len() && tspan[next] <= tnew + 1e-12 * span.abs() {
+            while next < tspan.len() && tspan[next] <= tnew + 1e-12 * span.abs() && !(terminal_at.is_some() && tspan[next] > tnew) {
                 let s = ((tspan[next] - t) / h).clamp(0.0, 1.0);
                 let mut o = vec![0.0; dim];
                 match &step.dense {
@@ -470,6 +541,10 @@ fn pdepe(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Valu
                 }
                 out.push(o);
                 next += 1;
+            }
+            if terminal_at.is_some() {
+                stopped = true;
+                break;
             }
             t = tnew;
             y = step.x1;
@@ -484,6 +559,22 @@ fn pdepe(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Valu
     }
 
     let nt = out.len();
+    let mut res = vec![layout(&out, nn, n)];
+    if nargout >= 2 {
+        res.push(Value::Num(Matrix::col_vec(tspan[..nt].to_vec())));
+    }
+    if nargout >= 3 {
+        let e = ev.ok_or_else(|| Error::msg("pdepe: [sol, tsol, sole, te, ie] needs an Events function in the options").hint("options = odeset(\"Events\", @(m, t, xmesh, umesh) …)"))?;
+        res.push(if e.ye.is_empty() { Value::Num(Matrix::zeros(0, 0)) } else { layout(&e.ye, nn, n) });
+        res.push(Value::Num(Matrix::col_vec(e.te)));
+        res.push(Value::Num(Matrix::col_vec(e.ie)));
+    }
+    Ok(res)
+}
+
+/// sol(i, j, k): time i, node j, component k (a matrix for one component).
+fn layout(out: &[Vec<f64>], nn: usize, n: usize) -> Value {
+    let nt = out.len();
     let mut data = vec![0.0; nt * nn * n];
     for (i, yi) in out.iter().enumerate() {
         for j in 0..nn {
@@ -492,12 +583,97 @@ fn pdepe(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Valu
             }
         }
     }
-    let sol = Value::Num(Matrix::nd(&[nt, nn, n], data));
-    let mut res = vec![sol];
-    if nargout >= 2 {
-        res.push(Value::Num(Matrix::col_vec(tspan[..nt].to_vec())));
+    Value::Num(Matrix::nd(&[nt, nn, n], data))
+}
+
+/// The Events function and what it found.
+struct Events {
+    f: Rc<Function>,
+    m: i32,
+    xmesh: Value,
+    last: Vec<f64>,
+    te: Vec<f64>,
+    ye: Vec<Vec<f64>>,
+    ie: Vec<f64>,
+}
+
+impl Events {
+    /// [value, isterminal, direction] at (t, y).
+    fn call(&self, it: &mut Interpreter, t: f64, y: &[f64]) -> Result<(Vec<f64>, Vec<bool>, Vec<f64>)> {
+        let out = it.call_function(&self.f, vec![Value::scalar(self.m as f64), Value::scalar(t), self.xmesh.clone(), col(y)], 3)?;
+        let mut o = out.into_iter();
+        let v = o.next().ok_or_else(|| Error::msg("pdepe: the Events function returned nothing")).and_then(|v| v.to_matrix())?.data;
+        let k = v.len();
+        let get = |x: Option<Value>, what: &str| -> Result<Vec<f64>> {
+            let d = match x {
+                Some(x) => x.to_matrix()?.data,
+                None => vec![0.0; k],
+            };
+            match d.len() {
+                l if l == k => Ok(d),
+                1 => Ok(vec![d[0]; k]),
+                l => Err(Error::msg(format!("pdepe: the Events function returned {l} values of {what} for {k} events"))),
+            }
+        };
+        let term = get(o.next(), "isterminal")?.into_iter().map(|x| x != 0.0).collect();
+        let dir = get(o.next(), "direction")?;
+        Ok((v, term, dir))
     }
-    Ok(res)
+
+    /// Check the step [t, t + h]; record the events in it and return the time of a
+    /// terminal one.
+    fn check(&mut self, it: &mut Interpreter, t: f64, h: f64, y1: &[f64], at: &dyn Fn(f64) -> Vec<f64>) -> Result<Option<f64>> {
+        let (v1, term, dir) = self.call(it, t + h, y1)?;
+        let v0 = std::mem::replace(&mut self.last, v1.clone());
+        let mut found: Vec<(f64, usize)> = Vec::new();
+        for (i, (&a, &b)) in v0.iter().zip(&v1).enumerate() {
+            let crosses = (a < 0.0 && b >= 0.0 && dir[i] >= 0.0) || (a > 0.0 && b <= 0.0 && dir[i] <= 0.0);
+            if !crosses {
+                continue;
+            }
+            // Illinois on s ∈ [0, 1]
+            let (mut sa, mut sb, mut fa, mut fb) = (0.0f64, 1.0f64, a, b);
+            let mut side = 0;
+            for _ in 0..60 {
+                if (sb - sa) * h.abs() <= 4.0 * f64::EPSILON * (t.abs() + h.abs()) {
+                    break;
+                }
+                let sm = (sa * fb - sb * fa) / (fb - fa);
+                let sm = if sm.is_finite() && sm > sa && sm < sb { sm } else { 0.5 * (sa + sb) };
+                let fm = self.call(it, t + sm * h, &at(sm))?.0[i];
+                if fm == 0.0 {
+                    sb = sm;
+                    break;
+                }
+                if (fm < 0.0) == (fa < 0.0) {
+                    sa = sm;
+                    fa = fm;
+                    if side == -1 {
+                        fb *= 0.5;
+                    }
+                    side = -1;
+                } else {
+                    sb = sm;
+                    fb = fm;
+                    if side == 1 {
+                        fa *= 0.5;
+                    }
+                    side = 1;
+                }
+            }
+            found.push((sb, i));
+        }
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (s, i) in found {
+            self.te.push(t + s * h);
+            self.ye.push(at(s));
+            self.ie.push((i + 1) as f64);
+            if term[i] {
+                return Ok(Some(t + s * h));
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn pdeval(_: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<Vec<Value>> {

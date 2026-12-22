@@ -171,3 +171,79 @@ fn argument_errors() {
         assert!(e.contains(want), "{code}: {e}");
     }
 }
+
+/// With the ξ-points the steady radial solutions ln r (m = 1) and 1 − 1/r (m = 2) are
+/// reproduced at the nodes of a coarse mesh; midpoint fluxes would leave an O(h²) error.
+#[test]
+fn xi_points_reproduce_steady_radial_solutions() {
+    let mut it = interp();
+    run(
+        &mut it,
+        r#"
+        heat = @(x, t, u, dudx) deal(1, dudx, 0);
+        r = [1 1.1 1.3 1.6 2]; t = linspace(0, 20, 5); o = odeset("RelTol", 1e-8, "AbsTol", 1e-10);
+        s1 = pdepe(1, heat, @(x) 0, @(rl, ul, rr, ur, t) deal(ul, 0, ur - log(2), 0), r, t, o);
+        e1 = max(abs(s1(end, :) - log(r)));
+        s2 = pdepe(2, heat, @(x) 0, @(rl, ul, rr, ur, t) deal(ul, 0, ur - 0.5, 0), r, t, o);
+        e2 = max(abs(s2(end, :) - (1 - 1./r)));
+        % a flux condition: u_r = 1/r at r = 2 (q·f = -p gives f = 1/2), u(1) = 0
+        s3 = pdepe(1, heat, @(x) 0, @(rl, ul, rr, ur, t) deal(ul, 0, -0.5, 1), r, t, o);
+        e3 = max(abs(s3(end, :) - log(r)));
+    "#,
+    );
+    for e in ["e1", "e2", "e3"] {
+        assert!(scalar(&it, e) < 1e-6, "{e} = {}", scalar(&it, e));
+    }
+}
+
+/// Events: the temperature at the centre of a cooling slab falls through 0.5 at
+/// t = ln(2)/π² (u = sin(πx)·exp(−π²t)); a terminal event stops the solution there.
+#[test]
+fn events_locate_and_stop() {
+    let mut it = interp();
+    run(&mut it, HEAT);
+    run(
+        &mut it,
+        r#"
+        x = linspace(0, 1, 41); tt = linspace(0, 0.2, 21);
+        ev = @(m, t, xmesh, umesh) deal([umesh(21) - 0.5; umesh(21) - 0.2], [0; 1], [-1; -1]);
+        oe = odeset("RelTol", 1e-6, "AbsTol", 1e-8, "Events", ev);
+        [sol, tsol, sole, te, ie] = pdepe(0, heat, @(x) sin(pi*x), dirichlet, x, tt, oe);
+        exact = log([2; 5])/pi^2;
+        nt = numel(tsol); lastt = tsol(end); sz = size(sole);
+        [s2, t2] = pdepe(0, heat, @(x) sin(pi*x), dirichlet, x, tt, odeset("Events", @(m, t, xm, u) deal(u(21) - 2, 1, 0)));
+        n2 = numel(t2);
+    "#,
+    );
+    let te = num(&it, "te");
+    let ex = num(&it, "exact");
+    assert_eq!(num(&it, "ie"), vec![1.0, 2.0]);
+    // the space discretization shifts the decay rate slightly (h = 1/40)
+    for (a, b) in te.iter().zip(&ex) {
+        assert!((a - b).abs() < 2e-3 * b, "{te:?} vs {ex:?}");
+    }
+    assert!(scalar(&it, "lastt") <= te[1] && scalar(&it, "nt") < 21.0);
+    assert_eq!(num(&it, "sz"), vec![2.0, 41.0]);
+    assert_eq!(scalar(&it, "n2"), 21.0);
+}
+
+/// A cylinder (m = 1) with symmetry at the origin: u = J₀(j₀₁r)·exp(−j₀₁²t) converges at
+/// second order with the ξ-points and split volumes.
+#[test]
+fn cylinder_bessel_mode_converges_at_second_order() {
+    let mut it = interp();
+    run(&mut it, HEAT);
+    let mut errs = Vec::new();
+    for n in [21, 41] {
+        run(
+            &mut it,
+            &format!(
+                "j = fzero(@(z) besselj(0, z), 2.4); r = linspace(0, 1, {n}); tt = linspace(0, 0.1, 6);
+                 sol = pdepe(1, heat, @(r) besselj(0, j*r), @(rl, ul, rr, ur, t) deal(0, 1, ur, 0), r, tt, o);
+                 ex = exp(-j^2*tt') * besselj(0, j*r); err = max(abs(sol(:) - ex(:)));"
+            ),
+        );
+        errs.push(scalar(&it, "err"));
+    }
+    assert!(errs[1] < 2e-4 && errs[0] / errs[1] > 3.6, "{errs:?}");
+}

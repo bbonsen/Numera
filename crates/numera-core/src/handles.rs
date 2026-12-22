@@ -53,6 +53,10 @@ pub trait Object: std::fmt::Debug {
     fn index(&self, _it: &mut crate::interp::Interpreter, _args: Vec<Value>) -> Option<Result<Value>> {
         None
     }
+    /// `x.Name = v`, for objects with settable properties (None: not settable).
+    fn set_property(&self, _name: &str, _v: &Value) -> Option<Result<()>> {
+        None
+    }
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
@@ -490,6 +494,11 @@ pub fn property(h: &Handle, name: &str) -> Option<Value> {
 /// `h.name = v` for a settable property.
 pub fn set_property(h: &Rc<RefCell<Handle>>, name: &str, v: &Value) -> Result<()> {
     let mut b = h.borrow_mut();
+    if let Handle::Object(o) = &*b {
+        if let Some(r) = o.0.set_property(name, v) {
+            return r;
+        }
+    }
     match (&mut *b, name) {
         (Handle::Parser(p), "FunctionName") => p.function_name = v.text().ok_or_else(|| Error::msg("FunctionName must be text"))?.to_string(),
         (Handle::Parser(p), "CaseSensitive") => p.case_sensitive = v.is_true(),

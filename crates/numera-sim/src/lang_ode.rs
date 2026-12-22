@@ -18,6 +18,7 @@
 
 mod adams;
 mod dae;
+mod sparse;
 
 use crate::ode::{self, Dense, Rhs, Step};
 use faer::Mat;
@@ -212,10 +213,12 @@ struct Opts {
     max_order: Option<usize>,
     /// MassSingular: Some(true) "yes", Some(false) "no", None "maybe".
     mass_singular: Option<bool>,
+    /// JPattern, a sparse Jacobian or a sparse mass matrix: ode15s's sparse path.
+    sparse: sparse::SparseOpts,
 }
 
 fn read_opts(v: Option<&Value>, n: usize) -> Result<Opts> {
-    let mut o = Opts { rtol: 1e-3, atol: vec![1e-6], max_step: None, initial_step: None, refine: None, events: None, mass: Mass::None, jac: Jac::None, max_order: None, mass_singular: None };
+    let mut o = Opts { rtol: 1e-3, atol: vec![1e-6], max_step: None, initial_step: None, refine: None, events: None, mass: Mass::None, jac: Jac::None, max_order: None, mass_singular: None, sparse: sparse::SparseOpts::default() };
     let s = match v {
         None => return Ok(o),
         Some(v) if is_empty(v) => return Ok(o),
@@ -259,7 +262,10 @@ fn read_opts(v: Option<&Value>, n: usize) -> Result<Opts> {
         Some(_) => Some(true),
         None => None,
     };
-    if let Some(m) = get("Mass") {
+    if let Some(Value::Sparse(m)) = get("Mass") {
+        // kept sparse for ode15s (the other solvers get the full matrix in `run`)
+        o.sparse.mass = Some(m.clone());
+    } else if let Some(m) = get("Mass") {
         o.mass = match m {
             Value::Func(f) => {
                 let dep = state_dependent.unwrap_or(param_count(f) != Some(1));
@@ -285,7 +291,15 @@ fn read_opts(v: Option<&Value>, n: usize) -> Result<Opts> {
         Some(s) if s == "no" => Some(false),
         _ => None,
     };
-    if let Some(j) = get("Jacobian") {
+    if let Some(p) = get("JPattern") {
+        o.sparse.pattern = Some(match p {
+            Value::Sparse(s) => s.clone(),
+            v => Rc::new(numera_core::sparse::SparseMatrix::from_dense(&v.to_matrix()?)),
+        });
+    }
+    if let Some(Value::Sparse(j)) = get("Jacobian") {
+        o.sparse.jac = Some(j.clone());
+    } else if let Some(j) = get("Jacobian") {
         o.jac = match j {
             Value::Func(f) => Jac::Func(f.clone()),
             Value::Cell(c) => {
@@ -520,7 +534,17 @@ fn run(it: &mut Interpreter, solver: Solver, a: Vec<Value>, nargout: usize) -> R
     if n == 0 {
         return Err(Error::msg("y0 is empty"));
     }
-    let o = read_opts(a.get(3), n)?;
+    let mut o = read_opts(a.get(3), n)?;
+    if solver != Solver::Ode15s {
+        // only ode15s keeps sparse matrices sparse
+        if let Some(m) = o.sparse.mass.take() {
+            o.mass = Mass::Const(m.dense().clone());
+        }
+        if let Some(j) = o.sparse.jac.take() {
+            o.jac = Jac::Const(j.dense().clone());
+        }
+        o.sparse.pattern = None;
+    }
     if solver == Solver::Ode15s && dae::mass_is_singular(it, &o, tspan[0], &y0)? {
         let r = dae::mass_dae(it, &fun, &tspan, &y0, &o)?;
         return finish(it, name, r, n, o.events.is_some(), nargout);
@@ -596,6 +620,12 @@ fn integrate(it: &mut Interpreter, solver: Solver, fun: &Rc<Function>, tspan: &[
     let mut z: Vec<f64> = y0.iter().zip(&sys.scale).map(|(y, s)| y / s).collect();
     let mut t = t0;
     let mut f0 = sys.eval(t, &z)?;
+    // ode15s with a sparse iteration matrix (JPattern, sparse Jacobian or mass matrix)
+    let sp = if solver == Solver::Ode15s && o.sparse.active() { Some(sparse::setup(&o.sparse, &sys.scale)?) } else { None };
+    if let Some(c) = sp.as_ref().filter(|c| c.has_mass()) {
+        f0 = c.rate(&f0);
+    }
+    let mut sjac: Option<(numera_core::sparse::SparseMatrix, Vec<f64>)> = None;
     let max_step = o.max_step.unwrap_or(0.1 * span).abs().min(span);
     let mut h = match o.initial_step {
         Some(h) => h.abs(),
@@ -634,7 +664,11 @@ fn integrate(it: &mut Interpreter, solver: Solver, fun: &Rc<Function>, tspan: &[
         if 1.1 * h >= left {
             h = left;
         }
-        if solver.stiff() && jac.is_none() {
+        if let Some(c) = &sp {
+            if sjac.is_none() {
+                sjac = Some(sparse::jacobian(&mut sys, c, &o.jac, t, &z, &f0)?);
+            }
+        } else if solver.stiff() && jac.is_none() {
             jac = Some(jacobian(&mut sys, &o.jac, solver, t, &z, &f0)?);
         }
         let hs = dir * h;
@@ -651,6 +685,10 @@ fn integrate(it: &mut Interpreter, solver: Solver, fun: &Rc<Function>, tspan: &[
             Solver::Ode23s => {
                 let (j, ft) = jac.as_ref().expect("jacobian");
                 ode::rosenbrock_step(&mut sys, t, &z, &f0, j, ft, hs, rtol, 1.0)
+            }
+            Solver::Ode15s if sp.is_some() => {
+                let (j, ft) = sjac.as_ref().expect("sparse jacobian");
+                sparse::rodas4_step(&mut sys, sp.as_ref().expect("sparse"), t, &z, &f0, j, ft, hs, rtol)?
             }
             Solver::Ode15s => {
                 let (j, ft) = jac.as_ref().expect("jacobian");
@@ -820,6 +858,7 @@ fn integrate(it: &mut Interpreter, solver: Solver, fun: &Rc<Function>, tspan: &[
         run.ys.push(to_y(&sys, &z));
         run.yps.push(to_yp(&sys, &f0));
         jac = None;
+        sjac = None;
         let fac = match &ab {
             Some(s) => {
                 hist.t.push(t);

@@ -100,9 +100,17 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "sparse" => 6,
         "ichol" => 2,
         "gallery" => 5,
-        "pcg" | "bicgstab" => 7,
+        "pcg" | "bicgstab" | "minres" | "lsqr" => 7,
         "gmres" => 8,
         "eigs" | "svds" => return Some(None),
+        // 2-D finite elements (pde/)
+        "createpde" | "pdegplot" => return Some(None),
+        "decsg" | "initmesh" | "refinemesh" => return Some(None),
+        "geometryFromEdges" | "setInitialConditions" => 3,
+        "generateMesh" | "applyBoundaryCondition" | "specifyCoefficients" | "pdeplot" | "pdemesh" => return Some(None),
+        "solvepde" | "solvepdeeig" => 2,
+        "interpolateSolution" | "evaluateGradient" | "findNodes" => 4,
+        "assema" => 5,
         // the model, then the options "RealTime" and "Duration" with their values
         "simulate" => 5,
         // show(x), show(x, format), show(name, x, format)

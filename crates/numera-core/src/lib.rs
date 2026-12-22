@@ -47,6 +47,7 @@ pub mod options;
 pub mod packages;
 pub mod optim;
 pub mod parser;
+pub mod pde;
 pub mod plot;
 pub mod search_path;
 pub mod signal;
