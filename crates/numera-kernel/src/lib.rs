@@ -1078,6 +1078,24 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             Ok(json!({ "files": code.files.iter().map(|(n, c)| json!({ "name": n, "content": c })).collect::<Vec<_>>() }))
         }
         "linearize_model" => linearize_model(args, it),
+        // the formats of the subsystems that run in fixed point, from a simulation
+        "fixed_formats" => {
+            use numera_sim::firmware::fixed::{plan_fixed, FixedOptions};
+            let model = model_arg(args, it)?;
+            let mut out = Vec::new();
+            for b in &model.blocks {
+                if let numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } = &b.kind {
+                    let p = plan_fixed(&model, &b.id, &FixedOptions { word: fx.word, margin: fx.margin }).map_err(|e| format!("{}: {e}", b.id))?;
+                    let signals: Vec<Json> = p
+                        .signals
+                        .iter()
+                        .map(|s| json!({ "name": s.name, "q": s.format.q(), "frac": s.format.frac, "width": s.width, "range": [s.range.0, s.range.1] }))
+                        .collect();
+                    out.push(json!({ "subsystem": b.id, "word": p.word, "signals": signals }));
+                }
+            }
+            Ok(json!({ "subsystems": out }))
+        }
         _ => unreachable!(),
     }
 }
@@ -1592,7 +1610,7 @@ impl Kernel {
                 std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path, "format": format }))
             }
-            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "boards" | "physical_components" | "linearize_model" | "link_model" | "list_libraries" | "library_settings"
+            "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "fixed_formats" | "boards" | "physical_components" | "linearize_model" | "link_model" | "list_libraries" | "library_settings"
             | "library_settings_set" | "save_library_block" | "fmu_info" | "import_model" => {
                 model_command(cmd, args, &mut self.interp)
             }
@@ -2569,6 +2587,24 @@ mod tests {
         k.handle("check_model", &json!({ "model": trusted, "evaluate": true })).unwrap();
         assert!(out.exists());
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn fixed_formats_come_from_a_simulation() {
+        let mut k = Kernel::new();
+        let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/pico_fixed.nsim");
+        let model = k.handle("open_model", &json!({ "path": ex })).unwrap()["model"].clone();
+        let r = k.handle("fixed_formats", &json!({ "model": model })).unwrap();
+        let sub = &r["subsystems"][0];
+        assert_eq!(sub["subsystem"], "control");
+        assert_eq!(sub["word"], 16);
+        let error = sub["signals"].as_array().unwrap().iter().find(|s| s["name"] == "error").unwrap();
+        assert!(error["q"].as_str().unwrap().starts_with('Q') && error["range"][0].as_f64().unwrap() < 0.0, "{error}");
+        // a block without fixed-point code is named
+        let mut bad = model.clone();
+        bad["blocks"][2]["blocks"][2] = json!({ "id": "curve", "type": "integrator" });
+        let e = k.handle("fixed_formats", &json!({ "model": bad })).unwrap_err();
+        assert!(e.contains("control") && e.contains("`integrator`"), "{e}");
     }
 
     #[test]

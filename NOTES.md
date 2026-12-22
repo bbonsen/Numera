@@ -369,12 +369,25 @@ prints them as `Q2.13` and so on. The C (`ctrl_fx.c`, `ctrl_fx.h`) has `ctrl_fx_
 bits are in the header). It computes in integers only, rounds to the nearest and saturates instead of
 wrapping. `ctrl_fx_test.c` replays the simulated inputs and fails when an output differs from the
 simulation by more than its tolerance: one step of its format for every rounding before it, plus a small
-part of its range; a comparison may land on the other side of its threshold at 1 step in 200. With 16 bits
-a PI controller stays within a few tenths of a percent of its range; with 32 bits within 1e-4. The
-subsystem may hold inports, outports, constant, gain, sum, product (two inputs), abs, sign, saturation,
-switch, relational, min_max, unit_delay and discrete_integrator blocks and subsystems of them, scalar,
-at the model's step; other blocks are refused by name. It is not yet in the editor or in the board
-projects: add the files to your project yourself.
+part of its range; a comparison, a sign or a staircase lookup may land on the other side of a threshold
+at 1 step in 200. With 16 bits a PI controller stays within a few tenths of a percent of its range; with
+32 bits within 1e-4. The subsystem may hold inports, outports, constant, gain (also a vector of gains),
+sum and min_max (also over the elements of one vector), product (two inputs), abs, sign, saturation,
+switch, relational, mux, lookup1d (all its interpolation and end modes), unit_delay, zero-order hold,
+discrete_integrator and discrete_tf (scalar) blocks and subsystems of them, on vectors too; discrete
+blocks may run at any sample time that is a whole multiple of `dt`. Other blocks (integrators,
+lookup2d, script blocks, …) are refused by name.
+
+**Fixed point in the editor and on the board.** Select a subsystem at the top level of the model and set
+*Arithmetic in C* to *fixed point* with 8-, 16-, 24- or 32-bit words; the model file keeps it as
+`"fixed_point": { "word": 16 }` on the subsystem (`"margin"`, default 1.25, is the room left above the
+simulated range). *Show the formats* simulates the model and lists the Q format and simulated range of
+every signal in the subsystem; inside the subsystem the formats appear on the wires. Then Generate C and
+the board projects compute that subsystem in integers, inside the code of the whole model: its inputs
+are converted to raw values once per step, its outputs back to `real_t`, and the rest of the model stays
+in floating point. `examples/pico_fixed.nsim` is a PI heater controller for the Pico done this way.
+Live tuning does not reach a fixed-point subsystem yet, so a model with both is refused; so is a
+`fixed_point` subsystem inside another subsystem.
 
 **On a desktop computer** (`"board": "desktop"`) the project is a native program for macOS, Linux or
 Windows that runs the model in a real-time loop on the system's high-resolution clock, for test benches,

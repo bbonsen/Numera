@@ -1,0 +1,27 @@
+{
+  "name": "pico_fixed",
+  "dt": 0.001,
+  "t_end": 3,
+  "solver": "rk4",
+  "target": { "board": "raspberry_pi_pico" },
+  "blocks": [
+    { "id": "setpoint", "pos": [40, 40], "type": "step", "time": 0.5, "before": 0.8, "after": 1.6 },
+    { "id": "sensor", "pos": [40, 200], "type": "analog_in", "pin": "GP26", "scale": 1, "sim_input": true, "adc": true },
+    { "id": "control", "pos": [240, 100], "type": "subsystem", "fixed_point": { "word": 16 }, "blocks": [
+        { "id": "sp", "pos": [40, 40], "type": "inport" },
+        { "id": "volts", "pos": [40, 220], "type": "inport" },
+        { "id": "curve", "pos": [240, 220], "type": "lookup1d", "breakpoints": [0, 1, 2, 3.3], "table": [0, 1.1, 2.05, 3.3] },
+        { "id": "error", "pos": [460, 120], "type": "sum", "signs": "+-" },
+        { "id": "kp", "pos": [680, 40], "type": "gain", "k": 0.8 },
+        { "id": "ki", "pos": [680, 200], "type": "discrete_integrator", "k": 2.5, "ts": 0.01 },
+        { "id": "pi", "pos": [900, 120], "type": "sum", "signs": "++" },
+        { "id": "limit", "pos": [1100, 120], "type": "saturation", "lower": 0, "upper": 1 },
+        { "id": "duty", "pos": [1300, 120], "type": "outport" }
+      ],
+      "connections": [ ["sp", "error:1"], ["volts", "curve"], ["curve", "error:2"], ["error", "kp"], ["error", "ki"], ["kp", "pi:1"], ["ki", "pi:2"], ["pi", "limit"], ["limit", "duty"] ] },
+    { "id": "heater", "pos": [480, 100], "type": "pwm_out", "pin": "GP25", "frequency": 1000 },
+    { "id": "plant", "pos": [480, 260], "type": "discrete_tf", "num": [0.006], "den": [1, -0.997] },
+    { "id": "view", "pos": [680, 260], "type": "scope" }
+  ],
+  "connections": [ ["setpoint", "control:1"], ["sensor", "control:2"], ["control", "heater"], ["control", "plant"], ["plant", "sensor"], ["plant", "view"] ]
+}
