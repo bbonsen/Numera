@@ -336,6 +336,14 @@ impl OdtWriter {
                 }
             }
             Block::Rule => out.push_str(r#"<text:p text:style-name="Horizontal_20_Line"/>"#),
+            Block::Captioned { caption: c, body } => {
+                // above the table, in the Table caption style (LibreOffice lists them as tables)
+                let mark = c.id.as_ref().map(|id| format!(r#"<text:bookmark text:name="{}"/>"#, xml_esc(id))).unwrap_or_default();
+                let text = self.inlines(&c.text);
+                let sep = if text.is_empty() { "" } else { ": " };
+                let _ = write!(out, r#"<text:p text:style-name="Table">{mark}{}{sep}{text}</text:p>"#, xml_esc(&c.prefix()));
+                self.block(body, out, para_style);
+            }
             Block::Table { head, rows } => {
                 self.tables += 1;
                 let cols = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
@@ -394,6 +402,7 @@ fn styles() -> String {
 <style:style style:name="Numera_20_Figure" style:display-name="Numera Figure" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center" fo:margin-top="0.2cm" fo:margin-bottom="0.3cm" fo:keep-with-next="always"/></style:style>
 <style:style style:name="Caption" style:family="paragraph" style:parent-style-name="Standard" style:class="extra"><style:paragraph-properties fo:text-align="center" fo:margin-top="0cm" fo:margin-bottom="0.35cm"/><style:text-properties fo:font-size="10pt"/></style:style>
 <style:style style:name="Figure" style:family="paragraph" style:parent-style-name="Caption" style:class="extra"/>
+<style:style style:name="Table" style:family="paragraph" style:parent-style-name="Caption" style:class="extra"><style:paragraph-properties fo:margin-top="0.3cm" fo:margin-bottom="0.15cm" fo:keep-with-next="always"/></style:style>
 <style:style style:name="Numera_20_Equation" style:display-name="Numera Equation" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:margin-top="0.15cm" fo:margin-bottom="0.25cm"><style:tab-stops><style:tab-stop style:position="8.5cm" style:type="center"/><style:tab-stop style:position="17cm" style:type="right"/></style:tab-stops></style:paragraph-properties></style:style>
 <style:style style:name="Numera_20_Equation_20_Narrow" style:display-name="Numera Equation Narrow" style:family="paragraph" style:parent-style-name="Numera_20_Equation"><style:paragraph-properties><style:tab-stops><style:tab-stop style:position="4.07cm" style:type="center"/><style:tab-stop style:position="8.15cm" style:type="right"/></style:tab-stops></style:paragraph-properties></style:style>
 <style:style style:name="Numera_20_Formula" style:display-name="Numera Formula" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center" fo:margin-top="0.15cm" fo:margin-bottom="0.25cm"/></style:style>
@@ -485,6 +494,10 @@ mod tests {
         assert!(content.contains("<text:tab/>(3)</text:p>"), "{content}");
         assert!(content.contains(r#"<text:p text:style-name="Figure"><text:bookmark text:name="fig:step"/>Figure 1: Step response of "#), "{content}");
         assert!(content.contains(r#"<text:p text:style-name="Figure">Figure 2: A Bode plot</text:p>"#), "{content}");
+        assert!(content.contains(r#"<text:p text:style-name="Table"><text:bookmark text:name="tbl:gains"/>Table 2: Controller <text:span"#), "{content}");
+        let cap = content.find(r#"<text:bookmark text:name="tbl:last"/>Table 3: Measured</text:p>"#).expect("caption");
+        assert!(content[cap..].starts_with(r#"<text:bookmark text:name="tbl:last"/>Table 3: Measured</text:p><table:table"#), "caption above its table");
+        assert!(content.contains(r#"<text:p text:style-name="Table"><text:bookmark text:name="tbl:out"/>Table 1: The table as printed</text:p>"#), "{content}");
         assert!(content.contains("@fig:nope??") || content.contains("@eq:nope??"));
         if let Some(dir) = std::env::var_os("NUMERA_DOC_OUT") {
             std::fs::write(std::path::Path::new(&dir).join("xref.odt"), to_odt(&doc).unwrap()).unwrap();

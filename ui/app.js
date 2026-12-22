@@ -220,8 +220,12 @@ async function renderMarkdown(cell, inPlace = false) {
   if (!src.trim()) { target.innerHTML = ""; return; }
   try {
     const pinned = inPlace ? null : cell.pinned;
-    const refs = (await crossRefs(docs.find((d) => d.cells.includes(cell)), cell))?.targets;
-    const { html, text, problems = [], values } = await call("render_markdown", { text: src, values: true, pinned, refs });
+    const doc = docs.find((d) => d.cells.includes(cell));
+    const all = await crossRefs(doc, cell);
+    const refs = all?.targets;
+    // this cell's captioned tables, numbered for the whole notebook
+    const tables = all?.tables?.filter((t) => t.cell === doc.cells.indexOf(cell)).map((t) => t.number);
+    const { html, text, problems = [], values } = await call("render_markdown", { text: src, values: true, pinned, refs, tables });
     if ($(".source", cell.el).value !== src) return; // edited meanwhile
     target.innerHTML = html;
     cell.baked = text ?? null;
@@ -244,11 +248,11 @@ async function renderMarkdown(cell, inPlace = false) {
   }
 }
 
-// Figure and equation numbers (help "Figures, equations and references"): labels such as
-// {#fig:step} after an image or $$…$$, or `%| label:` / `%| caption:` lines at the top of a code
-// cell. The kernel numbers them for the whole notebook (`cross_refs`); a change re-renders the
-// cells that show a number.
-const hasLabels = (src) => /\{#[a-z]+:|^\s*[%#]\|/m.test(src);
+// Figure, table and equation numbers (help "Figures, equations and references"): labels such as
+// {#fig:step} after an image or $$…$$, a `Table: …` paragraph next to a table, or `%| label:` /
+// `%| caption:` lines at the top of a code cell. The kernel numbers them for the whole notebook
+// (`cross_refs`); a change re-renders the cells that show a number.
+const hasLabels = (src) => /\{#[a-z]+:|^\s*[%#]\||^Table:/m.test(src);
 async function crossRefs(doc, from = null) {
   if (!doc) return null;
   const cells = doc.cells.map((c) => ({ kind: c.kind, source: $(".source", c.el).value }));
@@ -262,8 +266,8 @@ async function crossRefs(doc, from = null) {
     for (const c of doc.cells) {
       if (c === from) continue;
       const src = $(".source", c.el).value;
-      if (c.kind === "markdown" && !c.el.classList.contains("editing") && /@(fig|eq):|\{#/.test(src)) renderMarkdown(c);
-      else if (c.kind === "code" && c.figures.length) renderOutputs(c);
+      if (c.kind === "markdown" && !c.el.classList.contains("editing") && /@(fig|eq|tbl):|\{#|^Table:/m.test(src)) renderMarkdown(c);
+      else if (c.kind === "code" && (c.figures.length || c.output.trim())) renderOutputs(c);
     }
   }
   return doc.refs;
@@ -273,7 +277,7 @@ async function crossRefs(doc, from = null) {
 function addCaption(cell, f) {
   const doc = docs.find((d) => d.cells.includes(cell));
   const c = doc?.refs?.code?.find((x) => x.cell === doc.cells.indexOf(cell));
-  if (!c) return;
+  if (!c || c.kind === "table") return; // a table caption goes on the text output
   if (c.id) f.id = c.id;
   if (c.kind === "equation") {
     f.classList.add("equation");
@@ -287,6 +291,22 @@ function addCaption(cell, f) {
   cap.innerHTML = c.caption ? `${c.label}: ${c.caption}` : c.label; // from the kernel's Markdown renderer (escaped)
   if (window.katex) cap.querySelectorAll(".math").forEach((m) => { try { katex.render(m.textContent, m, { throwOnError: false }); } catch {} });
   f.appendChild(cap);
+}
+
+// A code cell labelled `tbl:`: its text output under a numbered caption.
+function tableCaption(cell, pre) {
+  const doc = docs.find((d) => d.cells.includes(cell));
+  const c = doc?.refs?.code?.find((x) => x.cell === doc.cells.indexOf(cell));
+  if (c?.kind !== "table") return pre;
+  const wrap = document.createElement("div");
+  wrap.className = "table-figure";
+  if (c.id) wrap.id = c.id;
+  const cap = document.createElement("p");
+  cap.className = "table-caption";
+  cap.innerHTML = `<span class="caption-label">${c.label}</span>${c.caption ? ": " + c.caption : ""}`; // from the kernel's Markdown renderer (escaped)
+  if (window.katex) cap.querySelectorAll(".math").forEach((m) => { try { katex.render(m.textContent, m, { throwOnError: false }); } catch {} });
+  wrap.append(cap, pre);
+  return wrap;
 }
 
 const showsValues = (c) => c.kind === "markdown" && !c.el.classList.contains("editing") && $(".source", c.el).value.includes("{{");
@@ -399,7 +419,7 @@ function renderOutputs(cell) {
   if (cell.output.trim()) {
     const pre = document.createElement("pre");
     pre.textContent = cell.output.replace(/\n+$/, "");
-    box.appendChild(pre);
+    box.appendChild(tableCaption(cell, pre));
   }
   if (cell.error) {
     const pre = document.createElement("pre");

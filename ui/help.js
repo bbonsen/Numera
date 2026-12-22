@@ -220,7 +220,35 @@ sin(30 * unit("deg"))            % angles go in as radians</pre>
   <li><code>sum</code>, <code>min</code>, <code>max</code>, <code>mean</code>, <code>abs</code>, <code>sort</code>, <code>diff</code>, indexing and
   <code>[a, b]</code> keep the unit; <code>sqrt</code> halves it. Other functions only take quantities without a dimension (angles).</li>
   <li>In text cells <code>{{v}}</code> shows the value with its unit; <code>{{v:.1f m/s}}</code> converts first, <code>{{R:si}}</code> picks a prefix (4.7 kΩ).</li>
-  <li>Not yet: °C and °F (use K), units on plot axes and in tables.</li>
+</ul>
+<h3>Temperatures</h3>
+<pre class="ex">T1 = 20 * unit("°C");            % or "degC"; "°F" or "degF" for Fahrenheit
+convert(T1, "°F")                % 68 °F
+convert(T1, "K")                 % 293.15 K
+dT = 30 * unit("°C") - T1        % 10 Δ°C: a difference
+T2 = T1 + 5 * unit("K")          % 25 °C
+Q = 4186 * unit("J/(kg*K)") * 2 * unit("kg") * dT    % 83720 J</pre>
+<ul>
+  <li>°C and °F are temperatures on a scale with an offset: converting them adds it. The difference of two temperatures is in
+  <code>Δ°C</code> (or <code>Δ°F</code>), which converts by the scale alone (10 Δ°C is 10 K and 18 Δ°F).</li>
+  <li>A difference, or K, can be added to a temperature; two temperatures cannot be added, and a temperature cannot be
+  multiplied by another unit or squared: use a difference or K there, as in <code>J/(kg*K)</code>. Comparisons work across
+  °C, °F and K.</li>
+  <li><code>mean</code>, <code>min</code>, <code>max</code> and <code>sort</code> keep °C; <code>diff</code> and <code>std</code> give Δ°C; <code>sum</code> refuses.</li>
+</ul>
+<h3>Units in plots and tables</h3>
+<pre class="ex">t = (0:10) * unit("s");
+v = 3 * t.^2 / unit("s^2") * unit("m/s");
+plot(t, v); xlabel("Time")       % axes read "Time (s)" and "(m/s)"
+T = table("t", t', "v", v')      % headings "t (s)" and "v (m/s)"
+T.v(end)                         % a quantity again</pre>
+<ul>
+  <li>The unit of the first quantity on an axis goes after its label. Later data of the same kind, in the same call or after
+  <code>hold on</code>, is converted to that unit (m/s on a km/h axis); another kind is an error. <code>xlim</code> and
+  <code>ylim</code> take limits in any unit of the axis.</li>
+  <li>A table column made from a quantity keeps its unit: <code>T.v</code> reads it back as one, <code>plot(T, "t", "v")</code>
+  labels the axes, and the typeset table shows it. Assigning plain numbers to the column drops the unit. Joins and
+  <code>writetable</code> do not keep units yet.</li>
 </ul>`,
     },
     {
@@ -319,7 +347,7 @@ ten that is a multiple of three, <code>{{R:si}}</code> an SI prefix (k, M, µ, �
 C-style formats work too (<code>{{g:%.2f}}</code>). A unit may follow after a space: <code>{{v:.1f m/s}}</code>,
 <code>{{R:si Ω}}</code> (4.7 kΩ). The format applies to every number in a matrix, a complex number, a transfer function or a struct.
 The same formats work in <code>show(x, ".3f")</code>, <code>latex(x, ".3f")</code> and <code>%.3tex</code>.</p>
-<h3>Figures, equations and references</h3>
+<h3>Figures, tables, equations and references</h3>
 <p>Give a figure or an equation a label to number it, then refer to it in the text:</p>
 <pre>![Step response of the plant](step.png){#fig:step}
 
@@ -334,6 +362,18 @@ bode(G)</pre>
 equation. Figures and equations are numbered on their own, in the order of the notebook, the same in the notebook and in
 every export. <code>@fig:step</code> reads "Figure 1", <code>@eq:motion</code> "Equation (1)", and links to it. The <code>%|</code> lines
 are left out of exported code. A label nothing has is shown in red as <code>@fig:name??</code>.</p>
+<p>A table gets a caption from a paragraph that starts with <code>Table:</code>, right before the table (or right after it), with
+an empty line between:</p>
+<pre>Table: Controller gains {#tbl:gains}
+
+| K | Ti  |
+|---|-----|
+| 2 | 0.5 |
+
+The gains in @tbl:gains were tuned by hand.</pre>
+<p>The caption goes above the table, as "Table 1: Controller gains"; the label is optional. For a table a code cell prints,
+use <code>%| label: tbl:name</code> and <code>%| caption:</code>: the caption goes above the cell's output. Tables are numbered on
+their own, and <code>@tbl:gains</code> reads "Table 1".</p>
 <h3>Typeset results</h3>
 <p><code>typeset on</code> shows results (<code>A = …</code> without a semicolon) as typeset formulas instead of text: matrices,
 complex and integer arrays, structs, cell arrays, tables, transfer functions, zero-pole-gain and state-space models, PID
@@ -1350,7 +1390,7 @@ citation-style: ieee
   order of citation; author-year styles (<code>apa</code>, <code>chicago-author-date</code>, <code>harvard-cite-them-right</code>, …)
   give "(Kalman, 1960)" or "Kalman (1960)" and an alphabetical list.
   <code>reference-section-title</code> renames the <i>References</i> heading.</li>
-  <li><b>Figure and equation numbers</b> work in every format: see <i>Figures, equations and references</i> under Notebooks.</li>
+  <li><b>Figure, table and equation numbers</b> work in every format: see <i>Figures, tables, equations and references</i> under Notebooks.</li>
 </ul>`,
     },
     {

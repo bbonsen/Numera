@@ -94,6 +94,10 @@ pub struct Figure {
     pub title: Option<String>,
     pub xlabel: Option<String>,
     pub ylabel: Option<String>,
+    /// The unit of the x (y) values, from plotting quantities (`plot(t, v)` with `v` in km/h):
+    /// shown after the axis label, "Speed (km/h)"; later data under `hold on` is converted to it.
+    pub xunit: Option<crate::units::Unit>,
+    pub yunit: Option<crate::units::Unit>,
     pub grid: bool,
     pub series: Vec<Series>,
     /// A typeset formula instead of a plot (made by `show()`): LaTeX math, or text with `$…$`.
@@ -374,13 +378,42 @@ impl Figure {
 
     /// True when `other` can be drawn on top of this figure: both plain axes, or both
     /// stacked panels of the same count (two Bode diagrams).
+    /// The x (or y) axis label as drawn: the label with the axis's unit after it,
+    /// "Speed (km/h)", or the unit alone. A label that already names the unit is left as it is.
+    pub fn axis_label(&self, x: bool) -> Option<String> {
+        let (label, unit) = if x { (&self.xlabel, &self.xunit) } else { (&self.ylabel, &self.yunit) };
+        let unit = unit.as_ref().map(|u| u.text());
+        match (label, unit) {
+            (Some(l), Some(u)) if !l.contains(&format!("({u})")) && !l.contains(&format!("[{u}]")) => Some(format!("{l} ({u})")),
+            (Some(l), _) => Some(l.clone()),
+            (None, Some(u)) => Some(format!("({u})")),
+            (None, None) => None,
+        }
+    }
+
     pub fn can_merge(&self, other: &Figure) -> bool {
         self.math.is_none() && other.math.is_none() && self.grid_layout.is_none() && other.grid_layout.is_none() && self.panels.len() == other.panels.len()
     }
 
     /// Add another figure's content on top of this one (`hold on`). Stacked panels are
     /// merged panel by panel.
-    pub fn merge(&mut self, other: Figure) {
+    pub fn merge(&mut self, mut other: Figure) {
+        // data in another unit of the same kind is converted to this figure's (km/h → m/s)
+        for (mine, theirs, is_x) in [(&self.xunit, &mut other.xunit, true), (&self.yunit, &mut other.yunit, false)] {
+            let (Some(to), Some(from)) = (mine, theirs.as_ref()) else { continue };
+            if to == from {
+                continue;
+            }
+            let q = crate::units::Quantity { value: crate::Matrix::row_vec(vec![0.0, 1.0]), unit: from.clone() };
+            let Ok(m) = q.in_unit(to) else { continue }; // another kind: refused before (`check_hold_units`)
+            let (a, b) = (m.data[0], m.data[1] - m.data[0]);
+            for s in &mut other.series {
+                for v in if is_x { &mut s.x } else { &mut s.y } {
+                    *v = a + b * *v;
+                }
+            }
+            *theirs = Some(to.clone());
+        }
         if !other.panels.is_empty() && self.panels.len() == other.panels.len() {
             for (a, b) in self.panels.iter_mut().zip(other.panels) {
                 a.merge(b);
@@ -403,6 +436,8 @@ impl Figure {
         self.layer_styles.extend(lstyles);
         self.layers.extend(other.layers);
         self.title = self.title.take().or(other.title);
+        self.xunit = self.xunit.take().or(other.xunit);
+        self.yunit = self.yunit.take().or(other.yunit);
         self.xlabel = self.xlabel.take().or(other.xlabel);
         self.ylabel = self.ylabel.take().or(other.ylabel);
         self.xlog |= other.xlog;
@@ -827,11 +862,11 @@ impl Figure {
         if let Some(t) = &self.title {
             s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + 24.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
         }
-        if let Some(t) = self.xlabel.as_ref().filter(|_| !self.axes_off) {
-            s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + h - 12.0), 12.0, Anchor::Middle, "nm:ink", ""));
+        if let Some(t) = self.axis_label(true).filter(|_| !self.axes_off) {
+            s.push_str(&svg_label(&t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + h - 12.0), 12.0, Anchor::Middle, "nm:ink", ""));
         }
-        if let Some(t) = self.ylabel.as_ref().filter(|_| !self.axes_off) {
-            s.push_str(&svg_label(t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, "nm:ink", ""));
+        if let Some(t) = self.axis_label(false).filter(|_| !self.axes_off) {
+            s.push_str(&svg_label(&t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, "nm:ink", ""));
         }
         let kinds = self.geo.as_ref().map(geo::axis_kinds);
         interact::axes_marker(s, &ax, path, self.xtime, self.ytime, kinds);

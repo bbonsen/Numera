@@ -525,7 +525,12 @@ fn inner_latex(v: &Value, fmt: &NumFmt, depth: usize) -> Result<String, String> 
         Value::Table(t) => {
             let rows = t.cols.first().map_or(0, |c| c.len());
             too_big((rows + 1) * t.cols.len())?;
-            let mut lines = vec![t.names.iter().map(|n| format!("\\mathbf{{\\text{{{}}}}}", tex_text(n))).collect::<Vec<_>>().join(" & ")];
+            // a column with a unit: the unit under the name's heading, "v (km/h)"
+            let head = |n: &String| match t.unit(n) {
+                Some(u) => format!("\\mathbf{{\\text{{{}}}}}\\;({})", tex_text(n), u.latex()),
+                None => format!("\\mathbf{{\\text{{{}}}}}", tex_text(n)),
+            };
+            let mut lines = vec![t.names.iter().map(head).collect::<Vec<_>>().join(" & ")];
             for r in 0..rows {
                 let cells: Vec<String> = t
                     .cols

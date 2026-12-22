@@ -105,19 +105,22 @@ pub struct Figure {
     pub caption: Option<Caption>,
 }
 
-/// The caption of a numbered figure.
+/// The caption of a numbered figure or table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Caption {
     pub number: usize,
-    /// The label (`fig:step`), the target of references.
+    /// The label (`fig:step`, `tbl:data`), the target of references.
     pub id: Option<String>,
     pub text: Vec<Inline>,
+    /// A table's caption (above it) rather than a figure's (below it).
+    pub table: bool,
 }
 
 impl Caption {
-    /// "Figure 2"; the writers put the caption text after it, as "Figure 2: Step response".
+    /// "Figure 2" or "Table 2"; the writers put the caption text after it, as
+    /// "Figure 2: Step response".
     pub fn prefix(&self) -> String {
-        format!("Figure {}", self.number)
+        format!("{} {}", if self.table { "Table" } else { "Figure" }, self.number)
     }
 }
 
@@ -167,6 +170,9 @@ pub enum Block {
     Quote(Vec<Block>),
     Rule,
     Table { head: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>> },
+    /// A numbered table: a [`Block::Table`] from the text, or the text output of a code cell
+    /// labelled `tbl:`, with its caption above it.
+    Captioned { caption: Caption, body: Box<Block> },
 }
 
 /// Options for what an export includes.
@@ -219,7 +225,8 @@ impl Document {
         let refs = xref::Refs::scan(&[xref::Part::Markdown(markdown)]);
         let mut b = Builder::new(image_dirs.to_vec(), &refs, 0);
         let mut events = Parser::new_ext(markdown, md_options()).peekable();
-        let blocks = b.blocks(&mut events, None);
+        let mut blocks = b.blocks(&mut events, None);
+        caption_tables(&mut blocks, &mut refs.tables_of(0).into());
         let mut d = Document { title: title.to_string(), blocks, meta: meta.unwrap_or_default(), bib: None };
         d.resolve_refs(&refs);
         d
@@ -243,20 +250,24 @@ impl Document {
             if c.markdown {
                 let mut b = Builder::new(Vec::new(), &refs, k);
                 let mut events = Parser::new_ext(sources[k], md_options()).peekable();
-                blocks.extend(b.blocks(&mut events, None));
+                let mut part = b.blocks(&mut events, None);
+                caption_tables(&mut part, &mut refs.tables_of(k).into());
+                blocks.extend(part);
                 continue;
             }
             let code = xref::strip_options(&c.source);
             if !code.trim().is_empty() {
                 blocks.push(Block::Code(code.trim_end().to_string()));
             }
+            let mut caption = refs.code_of(k).into_iter().next();
             if !c.output.trim().is_empty() {
-                blocks.push(Block::Output(c.output.trim_end().to_string()));
+                // a `tbl:` caption goes on the text output
+                let out = Block::Output(c.output.trim_end().to_string());
+                blocks.push(if caption.as_ref().is_some_and(|c| c.kind == xref::Kind::Table) { with_code_caption(out, &mut caption) } else { out });
             }
             if let Some(e) = c.error.as_ref().filter(|e| !e.trim().is_empty()) {
                 blocks.push(Block::Error(e.trim_end().to_string()));
             }
-            let mut caption = refs.code_of(k).into_iter().next();
             for (i, svg) in c.figures.iter().enumerate() {
                 let b = figure_block(svg.as_bytes().to_vec(), ImageFormat::Svg, format!("Figure {}", i + 1));
                 blocks.push(with_code_caption(b, &mut caption));
@@ -432,6 +443,10 @@ fn cite_block(b: &mut Block, bib: &Bibliography, n: &mut bib::Numbering) {
                 *c = cite_inlines(std::mem::take(c), bib, n);
             }
         }
+        Block::Captioned { caption, body } => {
+            caption.text = cite_inlines(std::mem::take(&mut caption.text), bib, n);
+            cite_block(body, bib, n);
+        }
         _ => {}
     }
 }
@@ -448,6 +463,10 @@ fn ref_block(b: &mut Block, refs: &xref::Refs, placed: &Placed) {
                 *c = ref_inlines(std::mem::take(c), refs, placed);
             }
         }
+        Block::Captioned { caption, body } => {
+            caption.text = ref_inlines(std::mem::take(&mut caption.text), refs, placed);
+            ref_block(body, refs, placed);
+        }
         _ => {}
     }
 }
@@ -458,7 +477,9 @@ type Placed = std::collections::HashSet<String>;
 fn placed_ids(blocks: &[Block], out: &mut Placed) {
     for b in blocks {
         match b {
-            Block::Figure(Figure { caption: Some(Caption { id: Some(id), .. }), .. }) | Block::Equation { id: Some(id), .. } => {
+            Block::Figure(Figure { caption: Some(Caption { id: Some(id), .. }), .. })
+            | Block::Equation { id: Some(id), .. }
+            | Block::Captioned { caption: Caption { id: Some(id), .. }, .. } => {
                 out.insert(id.clone());
             }
             Block::List { items, .. } => items.iter().for_each(|i| placed_ids(i, out)),
@@ -492,13 +513,77 @@ fn ref_inlines(inl: Vec<Inline>, refs: &xref::Refs, placed: &Placed) -> Vec<Inli
     out
 }
 
+/// Pair `Table: …` paragraphs with the table next to them, as [`xref::table_captions`] does
+/// on the Markdown, taking the numbers from `numbers` in order. Nested blocks are visited
+/// where they stand, so the order is the document's.
+fn caption_tables(blocks: &mut Vec<Block>, numbers: &mut std::collections::VecDeque<xref::TableCaption>) {
+    let is_caption = |b: &Block| matches!(b, Block::Para(inl) if matches!(inl.first(), Some(Inline::Text(t)) if xref::is_table_caption(t)));
+    let mut i = 0;
+    while i < blocks.len() {
+        match &mut blocks[i] {
+            Block::List { items, .. } => items.iter_mut().for_each(|it| caption_tables(it, numbers)),
+            Block::Quote(inner) => caption_tables(inner, numbers),
+            _ => {}
+        }
+        if !is_caption(&blocks[i]) {
+            i += 1;
+            continue;
+        }
+        let table_at = if matches!(blocks.get(i + 1), Some(Block::Table { .. })) {
+            Some(i + 1)
+        } else if i > 0 && matches!(blocks[i - 1], Block::Table { .. }) {
+            Some(i - 1)
+        } else {
+            None
+        };
+        let Some(t) = table_at else {
+            i += 1;
+            continue;
+        };
+        let Block::Para(mut inl) = blocks.remove(i) else { unreachable!() };
+        let t = if t > i { t - 1 } else { t };
+        // the text after `Table:`, without the label at its end
+        let mut merged: Vec<Inline> = Vec::new();
+        for x in inl.drain(..) {
+            match (x, merged.last_mut()) {
+                (Inline::Text(s), Some(Inline::Text(prev))) => prev.push_str(&s),
+                (x, _) => merged.push(x),
+            }
+        }
+        if let Some(Inline::Text(s)) = merged.first_mut() {
+            *s = xref::strip_caption_prefix(s).to_string();
+        }
+        let mut label = None;
+        if let Some(Inline::Text(s)) = merged.last_mut() {
+            if let Some((id, at)) = xref::trailing_label(s) {
+                label = Some(id.to_string());
+                *s = s[..at].trim_end().to_string();
+            }
+        }
+        merged.retain(|x| !matches!(x, Inline::Text(s) if s.is_empty()));
+        let n = numbers.pop_front();
+        let caption = Caption {
+            number: n.as_ref().map_or(0, |n| n.number),
+            id: n.and_then(|n| n.id).or(label.filter(|l| l.starts_with("tbl:"))),
+            text: merged,
+            table: true,
+        };
+        let body = Box::new(std::mem::replace(&mut blocks[t], Block::Rule));
+        blocks[t] = Block::Captioned { caption, body };
+        i = t + 1;
+    }
+}
+
 /// Give a code cell's first figure (or `show()` formula) its caption and number.
 fn with_code_caption(b: Block, caption: &mut Option<xref::CodeCaption>) -> Block {
     let Some(c) = caption.take() else { return b };
     match (b, c.kind) {
         (Block::Figure(mut f), xref::Kind::Figure) => {
-            f.caption = Some(Caption { number: c.number, id: c.id, text: markdown_inlines(&c.caption) });
+            f.caption = Some(Caption { number: c.number, id: c.id, text: markdown_inlines(&c.caption), table: false });
             Block::Figure(f)
+        }
+        (b @ Block::Output(_), xref::Kind::Table) => {
+            Block::Captioned { caption: Caption { number: c.number, id: c.id, text: markdown_inlines(&c.caption), table: true }, body: Box::new(b) }
         }
         (Block::Math(tex), xref::Kind::Equation) => Block::Equation { tex, number: c.number, id: c.id },
         (b, _) => b,
@@ -668,7 +753,13 @@ impl<'p> Builder<'p> {
                     };
                     let text = text.trim_end_matches('\n').to_string();
                     let block = if self.in_output {
-                        if lang == "error" || text.starts_with("error: ") { Block::Error(text) } else { Block::Output(text) }
+                        if lang == "error" || text.starts_with("error: ") {
+                            Block::Error(text)
+                        } else if self.pending.as_ref().is_some_and(|c| c.kind == xref::Kind::Table) {
+                            with_code_caption(Block::Output(text), &mut self.pending)
+                        } else {
+                            Block::Output(text)
+                        }
                     } else if matches!(lang.as_str(), "numera" | "nm" | "{numera}") {
                         self.pending = if xref::cell_options(&text).label.is_some() || xref::cell_options(&text).caption.is_some() {
                             self.captions.pop_front()
@@ -837,7 +928,7 @@ impl<'p> Builder<'p> {
                     flush(&mut run, &mut out);
                     let mut b = self.load_image(&url, alt);
                     match (&mut b, target) {
-                        (Block::Figure(f), Some((id, number))) => f.caption = Some(Caption { number, id: Some(id), text: inl }),
+                        (Block::Figure(f), Some((id, number))) => f.caption = Some(Caption { number, id: Some(id), text: inl, table: false }),
                         (Block::Math(_), Some((id, number))) => {
                             let Block::Math(tex) = std::mem::replace(&mut b, Block::Rule) else { unreachable!() };
                             b = Block::Equation { tex, number, id: Some(id) };
@@ -917,6 +1008,23 @@ disp(K)
 | 1 | $x^2$ |
 "#;
 
+    /// A run `.nmd`: a `tbl:` code fence's output gets the caption; a Markdown table its own.
+    #[test]
+    fn table_captions_in_a_run_notebook() {
+        let md = "Table: Gains {#tbl:g}\n\n| K |\n|---|\n| 2 |\n\n```numera\n%| label: tbl:t\n%| caption: Printed\nt = table('K', 2)\n```\n\n<!-- numera:output -->\n```text\nt =\n  K\n```\n<!-- /numera:output -->\n\nSee @tbl:t.";
+        let d = Document::from_markdown("t", md, Path::new("."));
+        let caps: Vec<(String, usize, Option<String>, &str)> = d
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Captioned { caption: c, body } => Some((c.prefix(), c.number, c.id.clone(), if matches!(**body, Block::Table { .. }) { "table" } else { "output" })),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(caps, vec![("Table 1".into(), 1, Some("tbl:g".into()), "table"), ("Table 2".into(), 2, Some("tbl:t".into()), "output")]);
+        assert!(d.meta.problems.is_empty(), "{:?}", d.meta.problems);
+    }
+
     #[test]
     fn markdown_with_outputs_becomes_blocks() {
         let dir = std::env::temp_dir().join(format!("numera_doc_md_{}", std::process::id()));
@@ -964,7 +1072,7 @@ disp(K)
         let d = Document::from_markdown("t", md, &dir);
         assert_eq!(d.blocks[1], Block::Code("plot(1)".into()));
         match &d.blocks[2] {
-            Block::Figure(f) => assert_eq!(f.caption, Some(Caption { number: 1, id: Some("fig:plot".into()), text: vec![Inline::Text("The ".into()), Inline::Emph(vec![Inline::Text("plot".into())])] })),
+            Block::Figure(f) => assert_eq!(f.caption, Some(Caption { number: 1, id: Some("fig:plot".into()), text: vec![Inline::Text("The ".into()), Inline::Emph(vec![Inline::Text("plot".into())])], table: false })),
             b => panic!("{b:?}"),
         }
         assert_eq!(d.blocks[4], Block::Equation { tex: "a^2 + b^2 = c^2".into(), number: 1, id: Some("eq:pyth".into()) });

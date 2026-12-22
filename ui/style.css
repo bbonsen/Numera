@@ -334,6 +334,10 @@ main.notebook::after { content: ""; display: block; height: 120px; }
 .rendered .equation > .math, .outputs figure.equation > svg, .outputs figure.equation > .nm-figure-svg { flex: 1; }
 .outputs figure.equation.nm-figure { width: auto; }
 .rendered .eq-number, .outputs .eq-number { margin-left: 12px; color: var(--muted); }
+.rendered .table-figure, .outputs .table-figure { margin: 10px 0; }
+.rendered .table-caption, .outputs .table-caption { font-size: 0.92em; color: var(--muted); text-align: center; margin: 0 0 4px; }
+.outputs .table-caption { text-align: left; }
+.rendered .table-figure table { margin-left: auto; margin-right: auto; }
 .rendered a.xref { color: inherit; text-decoration: underline dotted; }
 .rendered .title-block { text-align: center; padding-bottom: 6px; border-bottom: 1px solid var(--line); margin-bottom: 10px; }
 .rendered .title-block .title { margin: 4px 0; }
