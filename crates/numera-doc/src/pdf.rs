@@ -472,7 +472,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("numera-doc-bib-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("refs.bib"), BIB).unwrap();
-        let mut doc = Document::from_markdown("paper", source, &dir).with_options(crate::ExportOptions { include_code: true, template });
+        let mut doc = Document::from_markdown("paper", source, &dir).with_options(crate::ExportOptions { include_code: true, template, ..Default::default() });
         doc.load_bibliography(&[&dir]).unwrap();
         doc
     }

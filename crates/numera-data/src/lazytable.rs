@@ -486,7 +486,7 @@ impl LazyTable {
             Sink::Group(a) => a.finish()?,
             _ => out.unwrap_or_else(|| {
                 let s = self.schema_at(g);
-                Table { names: s.names.clone(), cols: s.names.iter().map(|_| Column::Num(vec![])).collect(), units: Default::default() }
+                Table { names: s.names.clone(), cols: s.names.iter().map(|_| Column::Num(vec![])).collect(), ..Default::default() }
             }),
         };
         // the steps after the first that needs every row: on what was kept, in memory
@@ -1007,7 +1007,7 @@ impl Agg {
 
     fn finish(self) -> Result<Table> {
         let names = binned_names(&self.by, &self.bins);
-        let keys = self.keys.unwrap_or_else(|| Table { cols: names.iter().map(|_| Column::Num(vec![])).collect(), names, units: Default::default() });
+        let keys = self.keys.unwrap_or_else(|| Table { cols: names.iter().map(|_| Column::Num(vec![])).collect(), names, ..Default::default() });
         let mut names = keys.names.clone();
         let mut cols = keys.cols.clone();
         names.push("GroupCount".into());

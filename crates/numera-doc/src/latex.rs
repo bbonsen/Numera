@@ -7,13 +7,17 @@
 //! are set before each caption, and equations get `\tag`), so a reference reads the same as
 //! in the app; labels are LaTeX labels, so `\ref` works too when the text is edited later.
 //!
-//! Citations ([`LatexOptions::bibtex`], the default) are natbib `\citep`/`\citet` commands,
-//! and the document's `.bib` file is written beside the `.tex` as `{stem}.bib`: numbered
-//! styles use `unsrtnat` (numbers in order of first citation, as Numera numbers them),
-//! author-year styles `plainnat`. Compile with pdflatex, bibtex, pdflatex, pdflatex (Overleaf
-//! and latexmk do this by themselves). Without it, citations are written as the text the
-//! document's citation style gives ("[1, p. 4]") and the reference list is typeset in the
-//! file, so one engine run needs no BibTeX.
+//! Citations ([`Citations`]) and the document's `.bib` file, written beside the `.tex` as
+//! `{stem}.bib`:
+//! - BibTeX (the default): natbib `\citep`/`\citet`; numbered styles use `unsrtnat` (numbers in
+//!   order of first citation, as Numera numbers them), author-year styles `plainnat`. Compile
+//!   with pdflatex, bibtex, pdflatex, pdflatex.
+//! - biblatex: `\parencite`/`\textcite` with `\addbibresource` and `\printbibliography`
+//!   (`numeric-comp` unsorted, or `authoryear`). Compile with pdflatex, biber, pdflatex.
+//! - text: citations are the text the document's citation style gives ("[1, p. 4]") and the
+//!   reference list is typeset in the file, so one engine run is enough and no `.bib` is needed.
+//!
+//! Overleaf and latexmk run BibTeX or Biber by themselves.
 
 use crate::{bib, mixed_inlines, Block, Document, Figure, ImageFormat, Inline, Template};
 use std::collections::BTreeSet;
@@ -114,18 +118,34 @@ const UNICODE: &[(char, &str)] = &[
     ('Ω', r"\ensuremath{\Omega}"),
 ];
 
-/// How the LaTeX export writes citations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LatexOptions {
-    /// `\cite` commands and a `.bib` file for BibTeX (true, the default), or the citations
-    /// and the reference list as text in the `.tex` file.
-    pub bibtex: bool,
+/// How the LaTeX export writes citations and the reference list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Citations {
+    /// natbib commands and a `.bib` file for BibTeX.
+    #[default]
+    Bibtex,
+    /// biblatex commands and a `.bib` file for Biber.
+    Biblatex,
+    /// The style's text, with the reference list typeset in the `.tex` file.
+    Text,
 }
 
-impl Default for LatexOptions {
-    fn default() -> Self {
-        LatexOptions { bibtex: true }
+impl Citations {
+    /// `bibtex`, `biblatex` (or `biber`), `text` (or `none`).
+    pub fn parse(s: &str) -> Option<Citations> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bibtex" | "natbib" => Some(Citations::Bibtex),
+            "biblatex" | "biber" => Some(Citations::Biblatex),
+            "text" | "none" => Some(Citations::Text),
+            _ => None,
+        }
     }
+}
+
+/// Options of the LaTeX export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LatexOptions {
+    pub citations: Citations,
 }
 
 /// The `.tex` source for the document, named `{stem}.tex`, followed by the files it refers to
@@ -136,10 +156,11 @@ pub fn to_latex(doc: &Document, stem: &str) -> Result<Vec<(String, Vec<u8>)>, St
 
 /// [`to_latex`] with options.
 pub fn to_latex_with(doc: &Document, stem: &str, opts: LatexOptions) -> Result<Vec<(String, Vec<u8>)>, String> {
-    // BibTeX only when there is something to cite
-    let bib = doc.bib.as_ref().filter(|b| opts.bibtex && !b.cited.is_empty());
+    // a .bib file only when there is something to cite
+    let bib = doc.bib.as_ref().filter(|b| opts.citations != Citations::Text && !b.cited.is_empty());
     let author_year = bib.is_some_and(|b| bib::Numbering::new(b, &b.cited).is_author_year());
-    let mut w = LatexWriter { stem: stem.to_string(), files: Vec::new(), out: String::new(), template: doc.template(), bibtex: bib.is_some() };
+    let citations = if bib.is_some() { opts.citations } else { Citations::Text };
+    let mut w = LatexWriter { stem: stem.to_string(), files: Vec::new(), out: String::new(), template: doc.template(), citations };
     let mut body = String::new();
     std::mem::swap(&mut w.out, &mut body);
     w.title_block(doc);
@@ -158,12 +179,22 @@ pub fn to_latex_with(doc: &Document, stem: &str, opts: LatexOptions) -> Result<V
         Template::TwoColumn => r"\usepackage[a4paper,hmargin=1.7cm,vmargin=2.2cm,columnsep=0.7cm]{geometry}",
         _ => r"\usepackage[a4paper,hmargin=2.3cm,vmargin=2.5cm]{geometry}",
     };
-    let how = if bib.is_some() { "compile with pdflatex (or lualatex), bibtex, then pdflatex twice" } else { "compile with pdflatex or lualatex" };
+    let how = match citations {
+        Citations::Bibtex => "compile with pdflatex (or lualatex), bibtex, then pdflatex twice",
+        Citations::Biblatex => "compile with pdflatex (or lualatex), biber, then pdflatex",
+        Citations::Text => "compile with pdflatex or lualatex",
+    };
     let mut tex = format!("% Exported from Numera {}; {how}.\n{class}\n{PREAMBLE}{margins}\n", env!("CARGO_PKG_VERSION"));
     if let Some(b) = bib {
-        // natbib before hyperref; numbers in square brackets, or (Author, year)
-        let opts = if author_year { "round,authoryear" } else { "numbers,square" };
-        let _ = writeln!(tex, "\\usepackage[{opts}]{{natbib}}");
+        // before hyperref: natbib with numbers in square brackets or (Author, year); biblatex
+        // numbered in order of citation, or author-year
+        if citations == Citations::Bibtex {
+            let opts = if author_year { "round,authoryear" } else { "numbers,square" };
+            let _ = writeln!(tex, "\\usepackage[{opts}]{{natbib}}");
+        } else {
+            let style = if author_year { "authoryear" } else { "numeric-comp,sorting=none" };
+            let _ = writeln!(tex, "\\usepackage[backend=biber,style={style}]{{biblatex}}\n\\addbibresource{{{stem}.bib}}");
+        }
         w.files.push((format!("{stem}.bib"), b.source.clone().into_bytes()));
     }
     // characters of the reference list (from the .bib file) too
@@ -216,23 +247,25 @@ struct LatexWriter {
     files: Vec<(String, Vec<u8>)>,
     out: String,
     template: Template,
-    /// Citations as natbib commands and the reference list from BibTeX.
-    bibtex: bool,
+    /// How citations and the reference list are written.
+    citations: Citations,
 }
 
 /// natbib commands for one citation: `\citep{a,b}`, `\citep[p.~4]{a}`, `\citet{a}` in the
-/// sentence. Keys with a locator get a command of their own.
-fn cite_commands(cites: &[bib::Citation]) -> String {
+/// sentence. Keys with a locator get a command of their own. With `biblatex`, `\parencite`
+/// and `\textcite`.
+fn cite_commands(cites: &[bib::Citation], biblatex: bool) -> String {
+    let (paren, text) = if biblatex { ("parencite", "textcite") } else { ("citep", "citet") };
     let mut parts: Vec<String> = Vec::new();
     let mut plain: Vec<&str> = Vec::new();
     let flush = |plain: &mut Vec<&str>, parts: &mut Vec<String>| {
         if !plain.is_empty() {
-            parts.push(format!("\\citep{{{}}}", plain.join(",")));
+            parts.push(format!("\\{paren}{{{}}}", plain.join(",")));
             plain.clear();
         }
     };
     for c in cites {
-        let cmd = if c.prose { "citet" } else { "citep" };
+        let cmd = if c.prose { text } else { paren };
         match &c.supplement {
             None if !c.prose => plain.push(&c.key),
             None => {
@@ -338,7 +371,7 @@ impl LatexWriter {
                 Inline::Ref { text, .. } => {
                     let _ = write!(o, r"\textcolor[HTML]{{B00020}}{{{}}}", escape(text));
                 }
-                Inline::Cite { cites, .. } if self.bibtex && !cites.is_empty() => o.push_str(&cite_commands(cites)),
+                Inline::Cite { cites, .. } if self.citations != Citations::Text && !cites.is_empty() => o.push_str(&cite_commands(cites, self.citations == Citations::Biblatex)),
                 Inline::Cite { cites, text } => match cites.first() {
                     Some(c) => {
                         let _ = write!(o, r"\hyperlink{{{}}}{{{}}}", anchor(&c.key), escape(text));
@@ -521,7 +554,11 @@ impl LatexWriter {
     /// citation style, each entry a link target for its citations.
     fn references(&mut self, doc: &Document) {
         let Some(bibl) = doc.bib.as_ref().filter(|b| !b.cited.is_empty()) else { return };
-        if self.bibtex {
+        if self.citations == Citations::Biblatex {
+            let _ = writeln!(self.out, "\\printbibliography[title={{{}}}]\n", escape(&bibl.title));
+            return;
+        }
+        if self.citations == Citations::Bibtex {
             // natbib's heading is \refname (article) or \bibname (report)
             let name = if self.template == Template::Report { "bibname" } else { "refname" };
             let style = if bib::Numbering::new(bibl, &bibl.cited).is_author_year() { "plainnat" } else { "unsrtnat" };
@@ -621,7 +658,7 @@ mod tests {
     fn templates_citations_and_the_reference_list() {
         for t in [Template::Article, Template::Report, Template::TwoColumn] {
             let doc = paper(Some(t));
-            let (tex, files) = tex_with(&doc, LatexOptions { bibtex: false });
+            let (tex, files) = tex_with(&doc, LatexOptions { citations: Citations::Text });
             assert!(!tex.contains("natbib") && !files.iter().any(|(n, _)| n.ends_with(".bib")));
             assert!(tex.contains("{\\LARGE\\bfseries Damping of a $2$-mass system\\par}"), "{t:?}: {tex}");
             assert!(tex.contains("Ada Lovelace\\quad Charles Babbage"), "{tex}");
@@ -666,10 +703,32 @@ mod tests {
         assert!(tex.contains("\\usepackage[round,authoryear]{natbib}") && tex.contains("\\bibliographystyle{plainnat}"), "{tex}");
         // several keys without locators share one command
         let cites = |keys: &[&str]| keys.iter().map(|k| bib::Citation { key: k.to_string(), supplement: None, prose: false }).collect::<Vec<_>>();
-        assert_eq!(cite_commands(&cites(&["a", "b"])), "\\citep{a,b}");
+        assert_eq!(cite_commands(&cites(&["a", "b"]), false), "\\citep{a,b}");
+        assert_eq!(cite_commands(&cites(&["a", "b"]), true), "\\parencite{a,b}");
         // a document without citations has no natbib and no .bib
         let (tex, files) = tex_of(&xref_doc());
         assert!(!tex.contains("natbib") && !files.iter().any(|(n, _)| n.ends_with(".bib")));
+    }
+
+    #[test]
+    fn citations_with_biblatex() {
+        let doc = paper(Some(Template::Article));
+        let (tex, files) = tex_with(&doc, LatexOptions { citations: Citations::Biblatex });
+        assert!(tex.contains("\\usepackage[backend=biber,style=numeric-comp,sorting=none]{biblatex}\n\\addbibresource{paper.bib}\n"), "{tex}");
+        assert!(tex.find("{biblatex}").unwrap() < tex.find("{hyperref}").unwrap());
+        assert!(tex.contains("\\textcite{kalman1960}") && tex.contains("\\parencite[ch.~5]{astrom2008}, \\parencite{doe:2020}"), "{tex}");
+        assert!(tex.contains("\\printbibliography[title={References}]"), "{tex}");
+        assert!(!tex.contains("natbib") && !tex.contains("\\bibliography{"), "{tex}");
+        assert!(tex.starts_with("% Exported from Numera") && tex.contains("biber, then pdflatex"));
+        assert!(files.iter().any(|(n, _)| n == "paper.bib"));
+        compile_if_possible(&tex, &files, "biblatex");
+        let mut apa = paper(None);
+        apa.bib.as_mut().unwrap().style = Some("apa".into());
+        let (tex, _) = tex_with(&apa, LatexOptions { citations: Citations::Biblatex });
+        assert!(tex.contains("style=authoryear]{biblatex}"), "{tex}");
+        assert_eq!(Citations::parse("Biber"), Some(Citations::Biblatex));
+        assert_eq!(Citations::parse("none"), Some(Citations::Text));
+        assert_eq!(Citations::parse("cite"), None);
     }
 
     #[test]
@@ -702,11 +761,12 @@ mod tests {
                 assert!(out.status.success(), "{engine} failed on {name}:\n{}", String::from_utf8_lossy(&out.stdout));
             };
             run();
-            // with a .bib file: bibtex, then twice more for the citations
-            if tex.contains("\\bibliography{") {
-                match std::process::Command::new("bibtex").arg("paper").current_dir(&dir).output() {
-                    Ok(out) => assert!(out.status.success(), "bibtex failed on {name}:\n{}", String::from_utf8_lossy(&out.stdout)),
-                    Err(_) => eprintln!("bibtex is not installed: the citations of {name} were not resolved"),
+            // with a .bib file: bibtex or biber, then twice more for the citations
+            let tool = if tex.contains("\\bibliography{") { Some("bibtex") } else if tex.contains("\\addbibresource{") { Some("biber") } else { None };
+            if let Some(tool) = tool {
+                match std::process::Command::new(tool).arg("paper").current_dir(&dir).output() {
+                    Ok(out) => assert!(out.status.success(), "{tool} failed on {name}:\n{}", String::from_utf8_lossy(&out.stdout)),
+                    Err(_) => eprintln!("{tool} is not installed: the citations of {name} were not resolved"),
                 }
                 run();
             }

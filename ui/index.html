@@ -155,6 +155,12 @@
         <label class="check"><input type="radio" name="template" value="two-column"> Two columns</label>
         <p class="hint">Title, authors, abstract and bibliography come from front matter at the top of the first text cell; see Help ▸ Export.</p>
       </fieldset>
+      <fieldset>
+        <legend class="hint">Citations (LaTeX)</legend>
+        <label class="check"><input type="radio" name="citations" value="bibtex" checked> BibTeX: <code>\cite</code> commands (natbib) and the .bib file</label>
+        <label class="check"><input type="radio" name="citations" value="biblatex"> biblatex and Biber, with the .bib file</label>
+        <label class="check"><input type="radio" name="citations" value="text"> Self-contained: citations and reference list written out in the .tex</label>
+      </fieldset>
       <div class="nm-dialog-buttons"><button type="button" data-act="cancel">Cancel</button><button value="ok" class="primary">Export…</button></div>
     </form>
   </dialog>

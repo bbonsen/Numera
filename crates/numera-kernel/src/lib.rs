@@ -654,13 +654,14 @@ pub fn is_c_path(path: &str) -> bool {
 }
 
 pub fn export_document(title: &str, cells: &[Json], format: &str, include_code: bool) -> Result<Vec<u8>, String> {
-    export_document_with(title, cells, format, numera_doc::ExportOptions { include_code, template: None })
+    export_document_with(title, cells, format, numera_doc::ExportOptions { include_code, ..Default::default() })
 }
 
 /// [`export_document`] with all export options (the template too). A bibliography named in
 /// the front matter is read relative to the current folder, which is the notebook's.
 pub fn export_document_with(title: &str, cells: &[Json], format: &str, opts: numera_doc::ExportOptions) -> Result<Vec<u8>, String> {
     let include_code = opts.include_code;
+    let latex = numera_doc::latex::LatexOptions { citations: opts.citations };
     let text = |c: &Json, k: &str| c.get(k).and_then(Json::as_str).unwrap_or("").to_string();
     let cells: Vec<numera_doc::ExportCell> = cells
         .iter()
@@ -680,7 +681,7 @@ pub fn export_document_with(title: &str, cells: &[Json], format: &str, opts: num
         "pdf" => numera_doc::pdf::to_pdf(&doc),
         "odt" => numera_doc::odt::to_odt(&doc),
         // LaTeX: the .tex file and its figures in a zip
-        "zip" => numera_doc::latex::to_latex_zip(&doc, &numera_doc::latex::file_stem(title)),
+        "zip" => numera_doc::latex::to_latex_zip_with(&doc, &numera_doc::latex::file_stem(title), latex),
         "html" | "htm" => {
             let mut raw: Vec<Json> = cells
                 .iter()
@@ -1580,9 +1581,14 @@ impl Kernel {
                     Some(t) => Some(numera_doc::Template::parse(t).ok_or_else(|| format!("unknown template `{t}`: use article, report or two-column"))?),
                     None => None,
                 };
+                // LaTeX citations: "bibtex" (the default), "biblatex" or "text"
+                let citations = match args.get("citations").and_then(Json::as_str).filter(|c| !c.is_empty()) {
+                    Some(c) => numera_doc::latex::Citations::parse(c).ok_or_else(|| format!("unknown citations `{c}`: use bibtex, biblatex or text"))?,
+                    None => Default::default(),
+                };
                 let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
                 let format = args.get("format").and_then(Json::as_str).map(str::to_ascii_lowercase).unwrap_or(ext);
-                let bytes = export_document_with(title, &cells, &format, numera_doc::ExportOptions { include_code, template })?;
+                let bytes = export_document_with(title, &cells, &format, numera_doc::ExportOptions { include_code, template, citations })?;
                 std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path, "format": format }))
             }
@@ -2305,9 +2311,9 @@ mod tests {
         let html = export_html_with("N", apa.as_array().unwrap()).unwrap();
         assert!(html.contains("As in <a class=\"cite\" href=\"#ref-ogata\">(Ogata, 2010, p. 3)</a>"), "{html}");
         assert!(html.contains("class=\"reference\">Ogata, K. (2010). <em>Modern Control Engineering</em>. Prentice Hall.</p>"), "{html}");
-        let pdf = export_document_with("N", cells, "pdf", numera_doc::ExportOptions { include_code: true, template: None }).unwrap();
+        let pdf = export_document_with("N", cells, "pdf", numera_doc::ExportOptions { include_code: true, ..Default::default() }).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
-        let odt = export_document_with("N", cells, "odt", numera_doc::ExportOptions { include_code: true, template: Some(numera_doc::Template::Report) }).unwrap();
+        let odt = export_document_with("N", cells, "odt", numera_doc::ExportOptions { include_code: true, template: Some(numera_doc::Template::Report), ..Default::default() }).unwrap();
         assert!(odt.starts_with(b"PK"));
         // the kernel command takes the template by name and substitutes {{K:.2f}}
         let mut k = Kernel::new();
@@ -2316,6 +2322,17 @@ mod tests {
         k.handle("export_document", &json!({ "path": p.to_str().unwrap(), "cells": cells, "template": "report" })).unwrap();
         assert!(std::fs::read_to_string(&p).unwrap().contains("K is <span class=\"math math-inline\">2.00</span>"));
         assert!(k.handle("export_document", &json!({ "path": p.to_str().unwrap(), "cells": cells, "template": "poster" })).unwrap_err().contains("unknown template"));
+        // LaTeX: the .bib file goes in the zip for BibTeX and biblatex, not for text citations
+        let has_bib = |c: numera_doc::latex::Citations| {
+            let zip = export_document_with("N", cells, "zip", numera_doc::ExportOptions { citations: c, ..Default::default() }).unwrap();
+            zip.windows(5).any(|w| w == b"N.bib")
+        };
+        assert!(has_bib(numera_doc::latex::Citations::Bibtex) && has_bib(numera_doc::latex::Citations::Biblatex));
+        assert!(!has_bib(numera_doc::latex::Citations::Text));
+        let z = dir.join("n.zip");
+        k.handle("export_document", &json!({ "path": z.to_str().unwrap(), "cells": cells, "citations": "text" })).unwrap();
+        assert!(!std::fs::read(&z).unwrap().windows(5).any(|w| w == b"N.bib"));
+        assert!(k.handle("export_document", &json!({ "path": z.to_str().unwrap(), "cells": cells, "citations": "cite" })).unwrap_err().contains("unknown citations"));
         // the app shows front matter as a title block
         let shown = render_markdown("---\ntitle: T\ntemplate: report\n---\nBody");
         assert!(shown.starts_with("<header class=\"title-block\">\n<h1 class=\"title\">T</h1>") && shown.contains("template: report") && shown.contains("<p>Body</p>"), "{shown}");

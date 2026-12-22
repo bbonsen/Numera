@@ -31,6 +31,7 @@ fn table_val(t: Table) -> Result<Vec<Value>> {
 /// text column as a string array.
 pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
     match v {
+        Value::Table(t) if name == "Properties" && !t.names.iter().any(|n| n == name) => Ok(super::reshape::properties(t)),
         Value::Table(t) => match t.column(name)? {
             Column::Num(c) => Ok(match t.unit(name) {
                 Some(u) => crate::units::quantity(Matrix::col_vec(c.clone()), u.clone()),
@@ -47,6 +48,10 @@ pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
 /// `t` with column `name` added or replaced (a scalar fills every row). A quantity keeps its
 /// unit in the table.
 pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
+    // T.Properties = s, T.Properties.VariableUnits = …
+    if name == "Properties" && !t.names.iter().any(|n| n == name) && matches!(v, Value::Struct(_)) {
+        return super::reshape::set_properties(t, &v);
+    }
     let unit = match &v {
         Value::Quantity(q) => Some(q.unit.clone()),
         _ => None,
@@ -209,7 +214,7 @@ fn take_units(a: &[Value]) -> Result<(Vec<Value>, Option<Vec<String>>)> {
 }
 
 /// Give the columns of `t` the units in `units` (one per column, "" for none).
-fn set_units(t: &mut Table, units: &[String]) -> Result<()> {
+pub(crate) fn set_units(t: &mut Table, units: &[String]) -> Result<()> {
     if units.len() != t.ncols() {
         return Err(Error::msg(format!("{} units for {} columns", units.len(), t.ncols())).hint("give \"\" for a column without a unit"));
     }
@@ -553,7 +558,8 @@ pub fn register(it: &mut Interpreter) {
             Ok(vec![Value::Bool(Matrix::col_vec(mask.into_iter().map(|b| b as u8 as f64).collect()))])
         },
     );
-    it.register("removevars", "removevars(T, \"a, b\") — the table without these columns", |_, a, _| {
+    super::reshape::register(it);
+    it.register("removevars", "removevars(T, \"a, b\") — the table without these columns (their units and descriptions go too)", |_, a, _| {
         let t = table_arg(&a, 0, "removevars")?;
         let cols = t.col_list(str_arg(&a, 1, "the column names")?)?;
         table_val(t.remove_cols(&cols))

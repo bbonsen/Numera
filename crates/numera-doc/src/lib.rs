@@ -183,11 +183,13 @@ pub struct ExportOptions {
     pub include_code: bool,
     /// The page layout; `None` keeps the notebook's own choice (its front matter), else article.
     pub template: Option<Template>,
+    /// How the LaTeX export writes citations.
+    pub citations: latex::Citations,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        ExportOptions { include_code: true, template: None }
+        ExportOptions { include_code: true, template: None, citations: latex::Citations::Bibtex }
     }
 }
 
