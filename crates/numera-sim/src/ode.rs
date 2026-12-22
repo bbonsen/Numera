@@ -405,6 +405,26 @@ pub fn rodas4_mass_step(
     rtol: f64,
     atol: f64,
 ) -> Option<Step> {
+    let mul = |v: &[f64]| -> Vec<f64> { v.iter().zip(mass).map(|(v, m)| if *m != 0.0 { m * v } else { 0.0 }).collect() };
+    rodas4_matrix_mass_step(f, t, x, f0, &mul, solve, ft, h, rtol, atol)
+}
+
+/// One Rodas4 step for M x' = f(t, x) with a constant mass matrix given by its product
+/// `mass(v)` = M v (sparse or full); `solve` solves (M/(hγ) - J) k = r. `f0` is f(t, x).
+/// The returned `f1` is f(t + h, x1) (not x').
+#[allow(clippy::too_many_arguments)]
+pub fn rodas4_matrix_mass_step(
+    f: &mut dyn Rhs,
+    t: f64,
+    x: &[f64],
+    f0: &[f64],
+    mass: &dyn Fn(&[f64]) -> Vec<f64>,
+    solve: &dyn Fn(&[f64]) -> Option<Vec<f64>>,
+    ft: &[f64],
+    h: f64,
+    rtol: f64,
+    atol: f64,
+) -> Option<Step> {
     let n = x.len();
     let mut k: Vec<Vec<f64>> = Vec::with_capacity(6);
     let mut fs = f0.to_vec();
@@ -425,15 +445,13 @@ pub fn rodas4_mass_step(
             f.f(ts, &xs, &mut fs);
         }
         let d = if stage < 4 { R4_D[stage] } else { 0.0 };
-        let rhs: Vec<f64> = (0..n)
-            .map(|i| {
-                let mut v = fs[i] + d * h * ft[i];
-                if stage > 0 && mass[i] != 0.0 {
-                    v += mass[i] * R4_CC[stage - 1].iter().enumerate().map(|(j, c)| c / h * k[j][i]).sum::<f64>();
-                }
-                v
-            })
-            .collect();
+        let mk = if stage > 0 {
+            let comb: Vec<f64> = (0..n).map(|i| R4_CC[stage - 1].iter().enumerate().map(|(j, c)| c / h * k[j][i]).sum::<f64>()).collect();
+            mass(&comb)
+        } else {
+            vec![0.0; n]
+        };
+        let rhs: Vec<f64> = (0..n).map(|i| fs[i] + d * h * ft[i] + mk[i]).collect();
         let ki = solve(&rhs)?;
         if ki.iter().any(|v| !v.is_finite()) {
             return None;
