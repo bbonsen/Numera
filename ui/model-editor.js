@@ -139,6 +139,11 @@
         inputs: ["u"], outputs: ["y"], conditions: ["u > 0"], actions: ["y = 1;", "y = 0;"],
         decisions: [{ values: ["T"], actions: [1] }, { values: ["-"], actions: [2] }],
       },
+      state_table: {
+        inputs: ["u"], outputs: ["y"],
+        states: [{ name: "Off", entry: "y = 0;" }, { name: "On", entry: "y = 1;" }],
+        transitions: [{ from: "Off", guard: "u > 0.5", to: "On" }, { from: "On", guard: "u < 0.4", to: "Off" }],
+      },
     }],
     ["Hardware", {
       digital_in: { pin: "", pull: "none", invert: false, value: 0, sim_input: false },
@@ -170,7 +175,7 @@
     pulse: "Pulse", min_max: "MinMax", relational: "Relational", logic: "Logic", mux: "Mux", demux: "Demux",
     lookup1d: "1-D lookup", lookup2d: "2-D lookup", dead_zone: "Dead zone", quantizer: "Quantizer",
     backlash: "Backlash", rate_limiter: "Rate limiter",
-    from_workspace: "From workspace", from_file: "From file", script: "Script", fmu: "FMU", chart: "State machine", truth_table: "Truth table",
+    from_workspace: "From workspace", from_file: "From file", script: "Script", fmu: "FMU", chart: "State machine", truth_table: "Truth table", state_table: "State table",
     digital_in: "Digital in", digital_out: "Digital out", analog_in: "Analog in", pwm_out: "PWM out",
     can_receive: "CAN receive", can_transmit: "CAN transmit",
     encoder: "Encoder", serial_receive: "Serial receive", serial_transmit: "Serial transmit",
@@ -240,6 +245,7 @@
     fmu: "a model from another tool (Functional Mock-up Unit, FMI 2.0 or 3.0), co-simulation",
     chart: "states and transitions, statechart",
     truth_table: "conditions, decisions and actions in a grid, decision table",
+    state_table: "state transition table: states as rows, each with its transitions (condition, action, next state), state machine",
     digital_in: "reads a pin: button, switch, GPIO",
     digital_out: "sets a pin: LED, relay, GPIO",
     analog_in: "measures a voltage: sensor, ADC",
@@ -329,6 +335,7 @@
     fmu: path("M4 7l8-4 8 4v10l-8 4-8-4zM4 7l8 4 8-4M12 11v10"),
     chart: '<rect x="2.5" y="4" width="8" height="6" rx="2"/><rect x="13.5" y="14" width="8" height="6" rx="2"/>' + path("M10.5 7h5a2 2 0 0 1 2 2v5M13.5 17h-5a2 2 0 0 1-2-2v-5"),
     truth_table: path("M3 4h18v16H3zM3 9h18M3 14h18M9 4v16M15 4v16"),
+    state_table: path("M3 4h18v16H3zM3 9h18M3 14h18M8 4v16") + path("M12 11.5h6M16 10l2 1.5-2 1.5"),
     digital_in: path("M3 16h3V8h5v8h3M14 12h7M18 9l3 3-3 3"),
     digital_out: path("M3 12h7M7 9l3 3-3 3M10 16h3V8h5v8h3"),
     analog_in: path("M2.5 13c2-7 4-7 6 0s3.5 4 4.5 0M14 12h7M18 9l3 3-3 3"),
@@ -587,7 +594,7 @@
       case "script": return (b.inputs || []).length;
       case "fmu": return fmuOf(b)?.inputs?.length ?? 1;
       case "chart": return (b.inputs || []).length + inEvents(b).length;
-      case "truth_table": return (b.inputs || []).length;
+      case "truth_table": case "state_table": return (b.inputs || []).length;
       default: return 1;
     }
   };
@@ -605,7 +612,7 @@
     if (b.type === "if") return ifOuts(b).length;
     if (b.type === "switch_case") return caseOuts(b).length;
     if (b.type === "bus_selector") return (b.select || []).length;
-    if (b.type === "script" || b.type === "truth_table") return (b.outputs || []).length;
+    if (b.type === "script" || b.type === "truth_table" || b.type === "state_table") return (b.outputs || []).length;
     if (b.type === "fmu") return fmuOf(b)?.outputs?.length ?? 1;
     if (b.type === "chart") return (b.outputs || []).length + outEvents(b).length + (b.state_output ? 1 : 0);
     return 1;
@@ -618,7 +625,7 @@
     if (b.type === "variable_delay") return ["u", "d"];
     if (b.type === "xy_scope") return ["x", "y"];
     if (b.type === "lookup2d") return ["row", "col"];
-    if (b.type === "script" || b.type === "truth_table") return b.inputs || [];
+    if (b.type === "script" || b.type === "truth_table" || b.type === "state_table") return b.inputs || [];
     if (b.type === "fmu") return fmuOf(b)?.inputs || [];
     if (b.type === "chart") return [...(b.inputs || []), ...inEvents(b).map((e) => "⚡" + e.name)];
     if (b.type.endsWith("_transmit") || (b.type.endsWith("_receive") && b.sim_input)) return (b.signals || []).map((x) => x.name);
@@ -635,7 +642,7 @@
     if (b.type === "library_block") return libPorts(b, "outport");
     if (b.type === "encoder") return ["angle", "speed"];
     if (b.type.endsWith("_receive")) return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
-    if (b.type === "script" || b.type === "truth_table") return b.outputs || [];
+    if (b.type === "script" || b.type === "truth_table" || b.type === "state_table") return b.outputs || [];
     if (b.type === "fmu") return fmuOf(b)?.outputs || [];
     if (b.type === "chart") return [...(b.outputs || []), ...outEvents(b).map((e) => "⚡" + e.name), ...(b.state_output ? ["state"] : [])];
     if (b.type === "if") return ifOuts(b);
@@ -707,6 +714,7 @@
       case "fmu": return fmuOf(b)?.error ? "⚠ " + String(b.file || "").split(/[\\/]/).pop() : String(b.file || "").split(/[\\/]/).pop();
       case "chart": return `${(b.states || []).length} states`;
       case "truth_table": return `${(b.conditions || []).length} × ${(b.decisions || []).length}`;
+      case "state_table": return `${(b.states || []).length} states`;
       case "pulse": return `⊓ ${fmt(b.period ?? 1)}s ${Math.round(100 * (b.duty ?? 0.5))}%`;
       case "min_max": return b.function === "max" ? "max" : "min";
       case "relational": return `a ${b.op} b`;
@@ -2239,11 +2247,12 @@
     }, { hint: "comma-separated; name[3] makes a vector of 3, indexed as name(k) in the code" });
   }
   /** A truth table: its inputs and outputs, then the grid of conditions, decisions and actions. */
-  function truthTableProps(box, b, d) {
+  /** The same for a state transition table, with its own grid (`grid`). */
+  function truthTableProps(box, b, d, grid = TT.truthTableEditor) {
     const nm = (k, label) => field(box, label, (b[k] || []).join(", "), (s) => { const v = names(s); mutate(() => { b[k] = v; prune(d); }); });
     nm("inputs", "Inputs (names)");
     nm("outputs", "Outputs (names)");
-    TT.truthTableEditor(box, b, { el, mutate });
+    grid(box, b, { el, mutate });
     field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, true); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
     field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : orExpr(parseNum)(s); if (typeof v === "number" && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "ts", v)); },
       { placeholder: "dt", hint: "how often it runs (s); its outputs hold in between" });
@@ -2425,6 +2434,7 @@
       if (b.type === "library_block") return libraryProps(box, b, d);
       if (isComp(b)) return componentProps(box, b);
       if (b.type === "truth_table") return truthTableProps(box, b, d);
+      if (b.type === "state_table") return truthTableProps(box, b, d, TT.stateTableEditor);
       if (b.type === "script" || b.type === "chart") userProps(box, b, d);
       if (b.type === "fmu") return fmuProps(box, b);
       if (b.type in PIN_USE) { if (!boards) loadBoards(); pinField(box, b, "pin", b.type === "encoder" ? "Pin A" : "Pin"); }
@@ -4634,8 +4644,11 @@
     st.lin = { busy: true };
     renderResults();
     try {
-      const args = { model: st.model, op: ls.op, t: ls.t, name: ls.name || "linsys" };
+      const args = { model: st.model, op: ls.op, t: ls.t, name: ls.name || "linsys", path: st.path || "" };
       if (String(ls.ts).trim() !== "") args.ts = parseNum(String(ls.ts));
+      const sweep = TT.sweepArg(ls.sweep);
+      if (sweep?.error) throw new Error(sweep.error);
+      if (sweep) args.sweep = sweep;
       st.lin = await call("linearize_model", args);
     } catch (e) {
       st.lin = null;
@@ -4656,8 +4669,9 @@
     }
     const ts = el("input", { type: "text", value: String(ls.ts), size: "6", placeholder: "auto", title: "sample time of the result: empty = continuous for a continuous model, else the slowest rate; 0 = continuous" }, el("label", {}, form, "Ts [s] "));
     ts.onchange = () => { ls.ts = ts.value; };
-    const nm = el("input", { type: "text", value: ls.name, size: "8", title: "workspace variable for the system" }, el("label", {}, form, "Save as "));
+    const nm = el("input", { type: "text", value: ls.name, size: "8", title: "workspace variable for the system (a cell array of systems for a sweep)" }, el("label", {}, form, "Save as "));
     nm.onchange = () => { ls.name = nm.value.trim() || "linsys"; };
+    TT.sweepEditor(form, ls, { el, onchange: () => renderResults() });
     el("button", { class: "primary", onclick: () => linearizeModel() }, form, "Linearize");
     if (st.linError) { el("div", { class: "me-error" }, body, st.linError); return; }
     const r = st.lin;
@@ -4666,6 +4680,7 @@
       return;
     }
     if (r.busy) { el("div", { class: "empty" }, body, "Linearizing…"); return; }
+    if (r.sweep) return renderSweep(body, meta, r);
     const kind = r.ts > 0 ? `discrete, Ts = ${fmt(r.ts)} s` : "continuous";
     meta.title = meta.textContent = `${r.states.length} states · ${r.inputs.length} input${r.inputs.length === 1 ? "" : "s"} · ${r.outputs.length} output${r.outputs.length === 1 ? "" : "s"} · ${kind} · in the workspace as ${r.name}`;
     const grid = el("div", { class: "me-lin" }, body);
@@ -4689,6 +4704,32 @@
       el("pre", { class: "me-code" }, side, ["A", "B", "C", "D"].map((k) => `${k} =\n${mat(r.matrices[k.toLowerCase()]) || "  []"}`).join("\n\n"));
     }
     el("div", { class: "help" }, side, `Use it in the console, e.g. bode(${r.name}), margin(${r.name}), step(feedback(${r.name}, 1)).`);
+  }
+
+  /** The models of a sweep: one Bode diagram with a curve each, and a row each. */
+  function renderSweep(body, meta, r) {
+    const sw = r.sweep;
+    const kind = r.ts > 0 ? `discrete, Ts = ${fmt(r.ts)} s` : "continuous";
+    meta.title = meta.textContent = `${sw.points.length} models (${sw.kind === "charts" ? "one per combination of chart states" : `a grid of ${sw.names.join(", ")}`}) · ${kind} · in the workspace as ${r.name}{1…${sw.points.length}}`;
+    const grid = el("div", { class: "me-lin" }, body);
+    el("figure", { style: "margin:0" }, grid).innerHTML = r.figure; // Numera's own SVG renderer
+    const side = el("div", { class: "me-lin-info" }, grid);
+    const tbl = el("table", { class: "me-sweep-table" }, side);
+    const head = el("tr", {}, tbl);
+    for (const h of ["", sw.kind === "charts" ? "Active states" : "Point", "Gain margin", "Phase margin", "Poles"]) el("th", {}, head, h);
+    sw.points.forEach((p, k) => {
+      const tr = el("tr", {}, tbl);
+      el("td", {}, tr, String(k + 1));
+      el("td", { title: sw.kind === "charts" ? `${p.active.join(", ")}: first entered at t = ${fmt(p.entered)} s, linearized at ${fmt(p.t)} s` : p.label }, tr, p.label);
+      const m = p.margins;
+      el("td", {}, tr, !m ? "—" : m.gm_db === null ? "∞" : `${fmt(m.gm_db)} dB`);
+      el("td", {}, tr, !m ? "—" : m.pm === null ? "∞" : `${fmt(m.pm)}°`);
+      const ok = TT.stable(p.poles, r.ts);
+      el("td", { class: ok === "unstable" ? "unstable" : "", title: TT.polesText(p.poles, fmt) || "with internal delays" }, tr, ok || "—");
+    });
+    const notes = [...new Set(sw.points.flatMap((p) => p.notes))];
+    for (const n of notes) el("div", { class: "note" }, side, n);
+    el("div", { class: "help" }, side, `Use them in the console, e.g. bode(${r.name}{1}, ${r.name}{2}) or cellfun(@(s) max(real(pole(s))), ${r.name}).`);
   }
 
   /** How a real-time run kept up with the clock. */

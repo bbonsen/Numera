@@ -348,3 +348,18 @@ body.model-window { display: block; }
 .me-bt th:nth-child(3) { width: 33%; }
 .me-bt th:nth-child(5) { width: 1.4em; }
 .me-bt td input, .me-bt td select { width: 100%; max-width: none; min-width: 0; box-sizing: border-box; padding-left: 3px; padding-right: 2px; }
+.me-sweep { display: flex; flex-direction: column; gap: 2px; }
+.me-sweep .row { display: flex; align-items: center; gap: 4px; }
+.me-sweep-table { border-collapse: collapse; font-size: 12px; margin-bottom: 6px; }
+.me-sweep-table th, .me-sweep-table td { padding: 1px 6px; text-align: left; white-space: nowrap; }
+.me-sweep-table td.unstable { color: #d9480f; font-weight: 600; }
+.me-st { border: 1px solid var(--border); border-radius: 4px; padding: 4px; margin: 4px 0; display: flex; flex-direction: column; gap: 2px; }
+.me-st .row { display: flex; align-items: center; gap: 4px; }
+.me-st input { font-size: 12px; min-width: 0; }
+.me-st .st-name { font-weight: 600; flex: 1; }
+.me-st .st-act input { flex: 1; font-family: var(--mono, monospace); }
+.me-st .st-k { color: var(--muted); font-size: 11px; width: 3.2em; }
+.me-st .st-tr input { flex: 1; font-family: var(--mono, monospace); }
+.me-st .st-tr input.st-guard { flex: 1.6; }
+.me-st .st-tr input[size="3"] { flex: 0 0 3.2em; }
+.me-st select { font-size: 12px; max-width: 6em; }

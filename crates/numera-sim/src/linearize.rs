@@ -1736,6 +1736,32 @@ pub fn register(it: &mut Interpreter) {
     );
 }
 
+/// The Bode plots of several systems in one figure (a parameter sweep): each curve named by
+/// its system's label.
+pub fn bode_overlay(systems: &[(String, &Lti)], inputs: &[String], outputs: &[String]) -> numera_core::plot::Figure {
+    let mut fig = numera_core::plot::Figure::default();
+    for (label, sys) in systems {
+        let f = bode_figure(sys, inputs, outputs);
+        if fig.panels.is_empty() {
+            fig = f.clone();
+            for p in &mut fig.panels {
+                p.series.clear();
+            }
+        }
+        // the same colours in both panels (series order); the legend in the first one
+        for (pi, p) in f.panels.into_iter().enumerate() {
+            for mut sr in p.series {
+                sr.label = (pi == 0).then(|| match sr.label {
+                    Some(pair) => format!("{label}: {pair}"),
+                    None => label.clone(),
+                });
+                fig.panels[pi].series.push(sr);
+            }
+        }
+    }
+    fig
+}
+
 /// A Bode plot of every input-output pair: magnitude in dB and phase in degrees, over the
 /// decades around the poles (up to the Nyquist frequency for a discrete system).
 pub fn bode_figure(sys: &Lti, inputs: &[String], outputs: &[String]) -> numera_core::plot::Figure {

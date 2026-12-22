@@ -1076,27 +1076,141 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
 
 /// Linearize the editor's model at its linearization points; the system goes into the
 /// workspace (default name `linsys`, its operating point `linsys_op`).
-fn linearize_model(args: &Json, it: &mut Interpreter) -> Result<Json, String> {
+/// The operating point a `linearize_model` command asks for.
+fn lin_op(args: &Json, c: &numera_sim::Compiled) -> Result<numera_sim::linearize::OpPoint, String> {
     use numera_sim::linearize as lz;
-    let model = model_arg(args, it)?;
-    let c = numera_sim::Compiled::new(&model)?;
     let t = args.get("t").and_then(Json::as_f64).unwrap_or(0.0);
-    let op = match args.get("op").and_then(Json::as_str).unwrap_or("initial") {
+    Ok(match args.get("op").and_then(Json::as_str).unwrap_or("initial") {
         "trim" | "steady" => {
-            let op = lz::trim(&c, &lz::TrimSpec { t, ..Default::default() })?;
+            let op = lz::trim(c, &lz::TrimSpec { t, ..Default::default() })?;
             if op.residual.is_nan() || op.residual > 1e-6 {
                 return Err(format!("no steady state found (the equations are left at {:.3e}); try the initial state or a time", op.residual));
             }
             op
         }
-        "snapshot" | "time" => lz::snapshot(&model, t)?,
-        _ => lz::initial_op(&c),
-    };
-    let opts = lz::LinOptions {
+        "snapshot" | "time" => lz::snapshot(&c.model, t)?,
+        _ => lz::initial_op(c),
+    })
+}
+
+fn lin_options(args: &Json) -> numera_sim::linearize::LinOptions {
+    use numera_sim::linearize as lz;
+    lz::LinOptions {
         ts: args.get("ts").and_then(Json::as_f64),
         method: if args.get("method").and_then(Json::as_str) == Some("tustin") { lz::Method::Tustin } else { lz::Method::Zoh },
         reduce: args.get("reduce").and_then(Json::as_bool).unwrap_or(true),
+    }
+}
+
+/// Gain and phase margins of a SISO system (null where infinite), and its poles.
+fn lin_summary(sys: &numera_core::control::lti::Lti) -> (Json, Json) {
+    let finite = |v: f64| if v.is_finite() { json!(v) } else { Json::Null };
+    let margins = if sys.is_siso() {
+        numera_core::control::analysis::margins(sys).ok().map(|m| json!({ "gm_db": finite(20.0 * m.gm.log10()), "pm": finite(m.pm), "wcg": finite(m.wcg), "wcp": finite(m.wcp) }))
+    } else {
+        None
     };
+    let poles = if sys.is_lft() { Json::Null } else { sys.poles().map(|p| json!(p.into_iter().map(|(re, im)| [re, im]).collect::<Vec<_>>())).unwrap_or(Json::Null) };
+    (json!(margins), poles)
+}
+
+/// `linearize_model` with a `sweep`: `{"params": {"Kp": "[1 2 4]", …}}` (values: expressions
+/// in the workspace; one model per point of the grid, the first parameter fastest) or
+/// `"charts"` (one model per combination of active chart states a simulation visits). The
+/// systems go into the workspace as a cell array; one Bode diagram shows them all.
+fn linearize_sweep(args: &Json, it: &mut Interpreter, sweep: &Json) -> Result<Json, String> {
+    use numera_sim::linearize as lz;
+    let name = args.get("name").and_then(Json::as_str).filter(|n| !n.is_empty()).unwrap_or("linsys").to_string();
+    let opts = lin_options(args);
+    let mut results: Vec<(String, Json, lz::Linearization)> = Vec::new();
+    let kind;
+    let mut names: Vec<String> = Vec::new();
+    if sweep.as_str() == Some("charts") {
+        kind = "charts";
+        let model = model_arg(args, it)?;
+        let c = numera_sim::Compiled::new(&model)?;
+        for cfg in lz::chart_configs(&model)? {
+            let op = lz::snapshot(&model, cfg.at)?;
+            let r = lz::linearize(&c, &c.model.linearization, &op, &opts).map_err(|e| format!("in {}: {e}", cfg.active.join(", ")))?;
+            let label = cfg.active.iter().map(|a| a.rsplit('/').next().unwrap_or(a).to_string()).collect::<Vec<_>>().join(" · ");
+            results.push((label, json!({ "active": cfg.active, "entered": cfg.entered, "t": cfg.at }), r));
+        }
+    } else {
+        kind = "params";
+        let params = sweep.get("params").and_then(Json::as_object).filter(|p| !p.is_empty()).ok_or("a sweep needs `params` (names and values) or \"charts\"")?;
+        let raw = raw_model(args)?.clone();
+        // the values: after the model's init code, which may define what they use
+        numera_sim::prepare_model(&raw, Some(&mut *it), None).ok();
+        let mut grid_in: Vec<(String, Vec<f64>)> = Vec::new();
+        for (n, v) in params {
+            let vals: Vec<f64> = match v {
+                Json::String(src) => {
+                    let val = numera_sim::eval_expr(it, src).map_err(|e| format!("values of {n}: {e}"))?;
+                    match numera_sim::value_json(&val, false).map_err(|e| format!("values of {n}: {e}"))? {
+                        Json::Array(a) => a.iter().filter_map(Json::as_f64).collect(),
+                        x => x.as_f64().into_iter().collect(),
+                    }
+                }
+                Json::Array(a) => a.iter().filter_map(Json::as_f64).collect(),
+                x => x.as_f64().into_iter().collect(),
+            };
+            if vals.is_empty() {
+                return Err(format!("values of {n}: give one or more numbers, e.g. [1 2 4] or linspace(1, 4, 5)"));
+            }
+            names.push(n.clone());
+            grid_in.push((n.clone(), vals));
+        }
+        let grid = lz::param_grid(&grid_in);
+        if grid.len() > 100 {
+            return Err(format!("the grid has {} points; at most 100 are linearized here (use linearize in code for more)", grid.len()));
+        }
+        let base = args.get("path").and_then(Json::as_str).filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
+        for point in grid {
+            let label = point.iter().map(|(n, v)| format!("{n} = {v}")).collect::<Vec<_>>().join(", ");
+            let at = |e: String| format!("at {label}: {e}");
+            let m = numera_sim::prepare_model_setting(&raw, it, base.as_deref(), &point).map_err(at)?;
+            let c = numera_sim::Compiled::new(&m).map_err(at)?;
+            let op = lin_op(args, &c).map_err(at)?;
+            let r = lz::linearize(&c, &c.model.linearization, &op, &opts).map_err(at)?;
+            results.push((label, json!({ "values": point.iter().map(|p| p.1).collect::<Vec<_>>() }), r));
+        }
+    }
+    let first = &results.first().ok_or("nothing to linearize")?.2;
+    let systems: Vec<numera_core::value::Value> = results.iter().map(|(_, _, r)| numera_core::value::Value::Sys(std::rc::Rc::new(r.sys.clone()))).collect();
+    use numera_core::containers::{cell_val, CellArray};
+    it.set_var(&name, cell_val(CellArray::column(systems)));
+    let labelled: Vec<(String, &numera_core::control::lti::Lti)> = results.iter().map(|(l, _, r)| (l.clone(), &r.sys)).collect();
+    let figure = figures::screen_svg(&lz::bode_overlay(&labelled, &first.inputs, &first.outputs));
+    let points: Vec<Json> = results
+        .iter()
+        .map(|(label, extra, r)| {
+            let (margins, poles) = lin_summary(&r.sys);
+            let mut p = json!({ "label": label, "margins": margins, "poles": poles, "states": r.states.len(), "notes": r.notes });
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        })
+        .collect();
+    Ok(json!({
+        "name": name,
+        "sweep": { "kind": kind, "names": names, "points": points },
+        "ts": first.sys.ts,
+        "inputs": first.inputs,
+        "outputs": first.outputs,
+        "figure": figure,
+    }))
+}
+
+fn linearize_model(args: &Json, it: &mut Interpreter) -> Result<Json, String> {
+    use numera_sim::linearize as lz;
+    if let Some(sweep) = args.get("sweep").filter(|s| !s.is_null()) {
+        return linearize_sweep(args, it, sweep);
+    }
+    let model = model_arg(args, it)?;
+    let c = numera_sim::Compiled::new(&model)?;
+    let op = lin_op(args, &c)?;
+    let opts = lin_options(args);
     let r = lz::linearize(&c, &c.model.linearization, &op, &opts)?;
     let name = args.get("name").and_then(Json::as_str).filter(|n| !n.is_empty()).unwrap_or("linsys");
     it.set_var(name, numera_core::value::Value::Sys(std::rc::Rc::new(r.sys.clone())));
@@ -2321,6 +2435,39 @@ mod tests {
         let mut none = model.clone();
         none.as_object_mut().unwrap().remove("linearization");
         assert!(k.handle("linearize_model", &json!({ "model": none })).unwrap_err().contains("linearization point"));
+    }
+
+    #[test]
+    fn linearize_model_sweeps_parameters_and_chart_states() {
+        let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // opening enters the folder
+        let mut k = Kernel::new();
+        let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nsim");
+        let mut model = k.handle("open_model", &json!({ "path": ex })).unwrap()["model"].clone();
+        for b in model["blocks"].as_array_mut().unwrap() {
+            if b["id"] == "controller" {
+                b["kp"] = json!("Kp");
+            }
+        }
+        model["init"] = json!("Kp = 0.08; gains = [0.02 0.08];");
+        let sweep = json!({ "params": { "Kp": "gains", "dummy": [1, 2] } });
+        let r = k.handle("linearize_model", &json!({ "model": model, "op": "trim", "name": "Ls", "sweep": sweep })).unwrap();
+        let pts = r["sweep"]["points"].as_array().unwrap();
+        assert_eq!(pts.len(), 4);
+        assert_eq!(pts[1]["label"], json!("Kp = 0.08, dummy = 1"));
+        assert_eq!(pts[1]["values"], json!([0.08, 1.0]));
+        assert_eq!(r["sweep"]["names"], json!(["Kp", "dummy"]));
+        // the margins of the plain linearization at the same Kp
+        let pm = pts[1]["margins"]["pm"].as_f64().unwrap();
+        assert!((pm - 96.2).abs() < 0.5, "{pm}");
+        assert_ne!(pts[0]["margins"]["pm"], pts[1]["margins"]["pm"]);
+        let svg = r["figure"].as_str().unwrap();
+        assert!(svg.starts_with("<svg") && svg.contains("Kp = 0.02, dummy = 2"), "{svg}");
+        let v = k.handle("eval", &json!({ "code": "disp(numel(Ls))" })).unwrap();
+        assert!(v.to_string().contains('4'), "{v}");
+        // errors: no values, no charts
+        let bad = json!({ "params": { "Kp": "[]" } });
+        assert!(k.handle("linearize_model", &json!({ "model": model, "sweep": bad })).unwrap_err().contains("values of Kp"));
+        assert!(k.handle("linearize_model", &json!({ "model": model, "sweep": "charts" })).unwrap_err().contains("no charts"));
     }
 
     #[test]
