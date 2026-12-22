@@ -17,4 +17,4 @@ numera-data.workspace = true
 numera-mcp.workspace = true
 numera-kernel.workspace = true
 serde_json.workspace = true
-rustyline = "15"
+rustyline = "19"
