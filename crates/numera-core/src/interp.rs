@@ -1518,6 +1518,9 @@ impl Interpreter {
         if evaluated.iter().flatten().any(|v| matches!(v, Value::Sys(_))) {
             return crate::control::concat_values(&evaluated);
         }
+        if let Some(r) = crate::data::combine::concat(&evaluated) {
+            return r;
+        }
         if let Some(r) = crate::units::concat(&evaluated) {
             return r;
         }

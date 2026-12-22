@@ -672,12 +672,14 @@ pub fn export_document_with(title: &str, cells: &[Json], format: &str, opts: num
         })
         .collect();
     let mut doc = numera_doc::Document::from_cells(title, &cells).with_options(opts);
-    if format == "pdf" || format == "odt" {
+    if matches!(format, "pdf" | "odt" | "zip" | "tex") {
         doc.load_bibliography(&[])?;
     }
     match format {
         "pdf" => numera_doc::pdf::to_pdf(&doc),
         "odt" => numera_doc::odt::to_odt(&doc),
+        // LaTeX: the .tex file and its figures in a zip
+        "zip" => numera_doc::latex::to_latex_zip(&doc, &numera_doc::latex::file_stem(title)),
         "html" | "htm" => {
             let mut raw: Vec<Json> = cells
                 .iter()
@@ -690,7 +692,8 @@ pub fn export_document_with(title: &str, cells: &[Json], format: &str, opts: num
             }
             Ok(export_html_with(title, &raw)?.into_bytes())
         }
-        other => Err(format!("cannot export as `{other}`: choose .pdf, .odt or .html")),
+        "tex" => Err("a .tex export is several files: export as .zip, or with `numera notebook export -o paper.tex`".into()),
+        other => Err(format!("cannot export as `{other}`: choose .pdf, .odt, .html or .zip (LaTeX)")),
     }
 }
 
@@ -2014,7 +2017,10 @@ mod tests {
         assert!(export_document("R", cells, "odt", true).unwrap().starts_with(b"PK"));
         let html = String::from_utf8(export_document("R", cells, "html", false).unwrap()).unwrap();
         assert!(html.contains("y = 2") && !html.contains("class=\"code\""));
-        assert!(export_document("R", cells, "docx", true).unwrap_err().contains(".pdf, .odt or .html"));
+        assert!(export_document("R", cells, "docx", true).unwrap_err().contains(".pdf, .odt, .html or .zip (LaTeX)"));
+        let zip = export_document("R: a test", cells, "zip", true).unwrap();
+        assert!(zip.starts_with(b"PK"));
+        assert!(zip.windows(8).any(|w| w == b"R-a-test"), "the .tex is named after the title");
         let p = std::env::temp_dir().join(format!("numera_export_{}.odt", std::process::id()));
         let mut k = Kernel::new();
         let r = k.handle("export_document", &json!({ "path": p.to_str().unwrap(), "cells": cells })).unwrap();

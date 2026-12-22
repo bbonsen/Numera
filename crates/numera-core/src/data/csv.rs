@@ -2,6 +2,7 @@
 
 use super::{Column, Table};
 use crate::error::{Error, Result};
+use crate::units::Unit;
 
 /// Split CSV text into records of fields.
 fn records(text: &str, delim: char) -> Result<Vec<Vec<String>>> {
@@ -110,17 +111,71 @@ pub(crate) fn parse_number(s: &str) -> Option<f64> {
     }
 }
 
+/// A header with a unit after the name, `v (km/h)` or `v [km/h]`: the name and the unit.
+/// Text in brackets that is not a unit (`price (EUR)`) stays part of the name.
+pub fn split_unit(h: &str) -> (&str, Option<Unit>) {
+    let h = h.trim();
+    let (open, close) = match h.chars().last() {
+        Some(')') => ('(', ')'),
+        Some(']') => ('[', ']'),
+        _ => return (h, None),
+    };
+    let Some(i) = h.rfind(open) else { return (h, None) };
+    let inner = &h[i + 1..h.len() - close.len_utf8()];
+    match Unit::parse(inner.trim()) {
+        Ok(u) if !u.is_none() && !h[..i].trim().is_empty() => (h[..i].trim(), Some(u)),
+        _ => (h, None),
+    }
+}
+
+/// A row of units under the header: every field empty or a unit (not a number), at least one
+/// unit, and the columns with a unit numeric below it.
+fn units_row(row: &[String], rest: &[Vec<String>]) -> Option<Vec<Option<Unit>>> {
+    if rest.is_empty() {
+        return None;
+    }
+    let units: Vec<Option<Unit>> = row
+        .iter()
+        .map(|f| {
+            let f = f.trim();
+            if f.is_empty() {
+                return Some(None);
+            }
+            if parse_number(f).is_some() {
+                return None;
+            }
+            Unit::parse(f).ok().filter(|u| !u.is_none()).map(Some)
+        })
+        .collect::<Option<_>>()?;
+    let numeric = |c: usize| rest.iter().all(|r| r.get(c).is_some_and(|f| parse_number(f).is_some()));
+    (units.iter().any(Option::is_some) && units.iter().enumerate().all(|(c, u)| u.is_none() || numeric(c))).then_some(units)
+}
+
 /// Parse CSV text with a header row. Columns whose fields all read as numbers (empty
-/// fields become NaN) are numeric; the rest are text.
+/// fields become NaN) are numeric; the rest are text. Units come from the header
+/// (`v (km/h)`) or from a row of units under it.
 pub fn parse(text: &str, delim: Option<char>) -> Result<Table> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let delim = delim.unwrap_or_else(|| detect_delimiter(text));
     let recs = records(text, delim)?;
-    let Some((head, rows)) = recs.split_first() else {
+    let Some((head, mut rows)) = recs.split_first() else {
         return Err(Error::msg("the file is empty").hint("a CSV file needs a header row with the column names"));
     };
+    let mut units: Vec<Option<Unit>> = vec![None; head.len()];
+    if let Some((first, rest)) = rows.split_first() {
+        if first.len() == head.len() {
+            if let Some(u) = units_row(first, rest) {
+                units = u;
+                rows = rest;
+            }
+        }
+    }
     let mut names: Vec<String> = Vec::new();
     for (k, h) in head.iter().enumerate() {
+        let (h, u) = split_unit(h);
+        if units[k].is_none() {
+            units[k] = u;
+        }
         let mut n = clean_name(h, k);
         while names.contains(&n) {
             n = format!("{n}_{}", k + 1);
@@ -172,7 +227,13 @@ pub fn parse(text: &str, delim: Option<char>) -> Result<Table> {
             }
         })
         .collect();
-    Table::new(names, cols)
+    let mut t = Table::new(names, cols)?;
+    for (k, u) in units.into_iter().enumerate() {
+        if let (Some(u), Column::Num(_)) = (u, &t.cols[k]) {
+            t.units.insert(t.names[k].clone(), u);
+        }
+    }
+    Ok(t)
 }
 
 fn quote(s: &str, delim: char) -> String {
@@ -254,7 +315,8 @@ pub fn parse_complex(s: &str) -> Option<(f64, f64)> {
 }
 
 pub fn write(t: &Table, delim: char) -> String {
-    let mut s = t.names.iter().map(|n| quote(n, delim)).collect::<Vec<_>>().join(&delim.to_string());
+    // a unit goes in the header, "v (km/h)", which reading back understands
+    let mut s = (0..t.ncols()).map(|i| quote(&t.heading(i), delim)).collect::<Vec<_>>().join(&delim.to_string());
     // dates and durations are written in ISO form (empty when missing), each column in one format
     let times: Vec<Option<Vec<String>>> = t
         .cols

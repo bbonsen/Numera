@@ -7,6 +7,7 @@
 //! into [`register_format`]; see ARCHITECTURE.md §7.
 
 pub mod builtins;
+pub mod combine;
 pub mod csv;
 
 use crate::error::{Error, Result};
@@ -427,6 +428,20 @@ impl Table {
     pub fn join(&self, other: &Table, keys: &[String], left: bool) -> Result<Table> {
         let ka: Vec<usize> = keys.iter().map(|k| self.col_index(k)).collect::<Result<_>>()?;
         let kb: Vec<usize> = keys.iter().map(|k| other.col_index(k)).collect::<Result<_>>()?;
+        // keys with units are matched in this table's unit (100 cm finds 1 m)
+        let mut owned: Option<Table> = None;
+        for (k, &c) in keys.iter().zip(&kb) {
+            combine::agree(k, self.unit(k), other.unit(k))?;
+            if let (Some(to), Some(from), Column::Num(v)) = (self.unit(k), other.unit(k), &other.cols[c]) {
+                if to != from {
+                    let v = combine::convert(v, from, to, k)?;
+                    let t = owned.get_or_insert_with(|| other.clone());
+                    t.cols[c] = Column::Num(v);
+                    t.units.insert(k.clone(), to.clone());
+                }
+            }
+        }
+        let other = owned.as_ref().unwrap_or(other);
         let mut index: HashMap<Vec<Key>, Vec<usize>> = HashMap::new();
         for r in 0..other.nrows() {
             index.entry(kb.iter().map(|&c| other.cols[c].key(r)).collect()).or_default().push(r);
@@ -465,6 +480,9 @@ impl Table {
             let mut n = name.clone();
             if out.names.contains(&n) {
                 n = format!("{name}_right");
+            }
+            if let Some(u) = other.unit(name) {
+                out.units.insert(n.clone(), u.clone());
             }
             out.names.push(n);
             out.cols.push(col);
