@@ -7,6 +7,7 @@
 //! the ports to the pins.
 
 pub mod desktop;
+mod rp2040;
 mod rpi;
 mod stm32;
 pub mod tuning;
@@ -60,12 +61,13 @@ pub fn boards() -> Vec<BoardInfo> {
         spi_pins: b.spi_pins,
         single: true,
     });
-    stm.chain([rpi::info(), desktop::info()]).collect()
+    stm.chain([rp2040::info(), rpi::info(), desktop::info()]).collect()
 }
 
 /// The checked settings of a project, by kind of board.
 enum Plan<'a> {
     Stm32(stm32::Plan<'a>),
+    Rp2040(rp2040::Plan<'a>),
     Rpi(rpi::Plan<'a>),
     Desktop(desktop::Plan<'a>),
 }
@@ -74,6 +76,8 @@ fn plan<'a>(model: &'a Model, ios: &'a [Io]) -> Result<Plan<'a>, String> {
     let id = &model.target.as_ref().ok_or("the model has no target board")?.board;
     if let Some(b) = stm32::board(id) {
         Ok(Plan::Stm32(stm32::Plan::new(model, b, ios)?))
+    } else if id == rp2040::ID {
+        Ok(Plan::Rp2040(rp2040::Plan::new(model, ios)?))
     } else if id == rpi::ID {
         Ok(Plan::Rpi(rpi::Plan::new(model, ios)?))
     } else if id == desktop::ID {
@@ -98,6 +102,11 @@ const ENCODER_PORTS: [&str; 2] = ["angle", "speed"];
 /// Numbers in a line on the serial port, at most.
 const SERIAL_SIGNALS: usize = 16;
 const SERIAL_BAUDS: [u32; 8] = [9600, 19200, 38400, 57600, 115_200, 230_400, 460_800, 921_600];
+
+/// The voltage at which a board's converter reads its largest number.
+fn analog_full_scale(board: &str) -> f64 {
+    stm32::board(board).map_or(rp2040::VREF, |b| b.vdda)
+}
 
 /// Replace the hardware blocks of a flattened model by what stands for them in simulation.
 pub fn lower_for_simulation(model: &Model) -> Result<Model, String> {
@@ -178,7 +187,7 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
                 if *adc && *sim_input && !firmware {
                     // the converter: 0 to the analog supply, in steps of 1/4095 of it (as the
                     // board's code turns counts into volts)
-                    let full = model.target.as_ref().and_then(|t| stm32::board(&t.board)).map_or(3.3, |b| b.vdda);
+                    let full = model.target.as_ref().map_or(3.3, |t| analog_full_scale(&t.board));
                     let (pin, steps) = (format!("{}{PATH_SEP}pin", b.id), format!("{}{PATH_SEP}adc", b.id));
                     blocks.push(Block { cond: b.cond.clone(), ..Block::new(&pin, BlockKind::Saturation { lower: 0.0, upper: full }) });
                     blocks.push(Block { cond: b.cond.clone(), ..Block::new(&steps, BlockKind::Quantizer { interval: full / 4095.0 }) });
@@ -557,6 +566,7 @@ pub fn generate_project(model: &Model) -> Result<GeneratedCode, String> {
     }
     match &plan {
         Plan::Stm32(p) => stm32::project(&m, &name, p, &mut files),
+        Plan::Rp2040(p) => rp2040::project(&m, &name, p, &mut files),
         Plan::Rpi(p) => rpi::project(&m, &name, p, &mut files),
         Plan::Desktop(p) => desktop::project(&m, &name, p, &mut files)?,
     }
@@ -1064,6 +1074,67 @@ fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
         let _ = writeln!(tables, "\n/* Sets up the devices on the buses, once. */\nvoid devices_init(void)\n{{\n{init}}}");
     }
     IoCode { tables, reads, writes, n_receive: n_rx, init }
+}
+
+/// The `main.c` of a bare-metal board: a step of the model in the timer interrupt `handler`, and
+/// a main loop that feeds the watchdog while the steps go on.
+fn mcu_main_c(model: &Model, name: &str, io: &IoCode, handler: &str, headers: &[&str], tuning: bool) -> String {
+    let up = name.to_uppercase();
+    let IoCode { tables, reads, writes, n_receive, init } = io;
+    let mut s = String::new();
+    let _ = writeln!(s, "#include \"{name}.h\"\n#include \"board.h\"\n#include \"user.h\"");
+    for h in headers {
+        let _ = writeln!(s, "#include \"{h}\"");
+    }
+    if !tables.is_empty() {
+        let _ = writeln!(s, "#include <math.h>\n{tables}");
+    }
+    let (tune, show) = if tuning { ("    tuning_receive();\n", "    tuning_send();\n") } else { ("", "") };
+    let data = if *n_receive > 0 { "    uint8_t data[8];\n" } else { "" };
+    let _ = writeln!(s, "\nvolatile uint32_t steps;     /* steps done */\nvolatile uint32_t overruns;  /* steps that took longer than {up}_DT */\n");
+    let _ = writeln!(s, "static void read_inputs(void)\n{{\n{data}{reads}}}\n");
+    let _ = writeln!(s, "static void write_outputs(void)\n{{\n{writes}}}\n");
+    let _ = write!(
+        s,
+        "/* One step of the model, every {up}_DT = {dt} s. */
+void {handler}(void)
+{{
+    board_step_begin();
+{tune}    if (!{name}_fault) {{
+        read_inputs();
+        user_before_step();
+        {name}_step();
+        user_after_step();
+        /* the fault state: safe outputs, no more steps */
+        if ({name}_fault) board_safe_outputs();
+        else write_outputs();
+    }}
+{show}    ++steps;  /* (also in the fault state, which keeps the watchdog fed) */
+    if (board_step_late()) ++overruns;
+}}
+
+int main(void)
+{{
+    uint32_t seen = 0;
+    board_init();  /* the outputs have their safe values from here */
+{devices}    {name}_init();
+    user_init();
+    board_start();
+    for (;;) {{
+        /* no more steps, no more watchdog: the board restarts */
+        if (steps != seen) {{
+            seen = steps;
+            board_watchdog();
+        }}
+        user_idle();
+        board_sleep();
+    }}
+}}
+",
+        dt = c_num(model.dt),
+        devices = if init.is_empty() { "" } else { "    devices_init();\n" }
+    );
+    s
 }
 
 const USER_H: &str = r#"/* Places for your own code; write it in user.c, or in more files named src/user*.c. */

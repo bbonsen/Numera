@@ -1,7 +1,7 @@
 //! STM32F4 boards: pin and timer planning, and a project with its own register-level drivers,
 //! so that it needs nothing but the compiler.
 
-use super::{check_bus, check_can, check_serial, io_code, message_bytes, Access, BusUse, Io, IoCode, BUS_H, SERIAL_H, USER_C, USER_H};
+use super::{check_bus, check_can, check_serial, io_code, mcu_main_c, message_bytes, Access, BusUse, Io, BUS_H, SERIAL_H, USER_C, USER_H};
 use crate::codegen::c_num;
 use super::line_of;
 use crate::model::{BlockKind, Model, Precision, Pull, Target};
@@ -524,8 +524,7 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
 }
 
 fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
-    let up = name.to_uppercase();
-    let IoCode { tables, reads, writes, n_receive, init } = io_code(
+    let io = io_code(
         model,
         name,
         plan.ios,
@@ -546,69 +545,20 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
             read_counts: &|id| format!("board_read_counts({}u)", plan.encoders.iter().position(|e| e.0 == id).unwrap_or(0)),
         },
     );
-    let mut s = String::new();
-    let _ = writeln!(s, "#include \"{name}.h\"\n#include \"board.h\"\n#include \"user.h\"");
+    let mut headers = Vec::new();
     if plan.can.is_some() {
-        let _ = writeln!(s, "#include \"can.h\"");
+        headers.push("can.h");
     }
     if plan.serial.is_some() {
-        let _ = writeln!(s, "#include \"serial.h\"");
+        headers.push("serial.h");
     }
     if plan.target.tuning {
-        let _ = writeln!(s, "#include \"tuning.h\"");
+        headers.push("tuning.h");
     }
     if plan.i2c.is_some() || plan.spi.is_some() {
-        let _ = writeln!(s, "#include \"bus.h\"");
+        headers.push("bus.h");
     }
-    if !tables.is_empty() {
-        let _ = writeln!(s, "#include <math.h>\n{tables}");
-    }
-    let (tune, show) = if plan.target.tuning { ("    tuning_receive();\n", "    tuning_send();\n") } else { ("", "") };
-    let data = if n_receive > 0 { "    uint8_t data[8];\n" } else { "" };
-    let _ = writeln!(s, "\nvolatile uint32_t steps;     /* steps done */\nvolatile uint32_t overruns;  /* steps that took longer than {up}_DT */\n");
-    let _ = writeln!(s, "static void read_inputs(void)\n{{\n{data}{reads}}}\n");
-    let _ = writeln!(s, "static void write_outputs(void)\n{{\n{writes}}}\n");
-    let _ = write!(
-        s,
-        "/* One step of the model, every {up}_DT = {dt} s. */
-void TIM6_DAC_IRQHandler(void)
-{{
-    board_step_begin();
-{tune}    if (!{name}_fault) {{
-        read_inputs();
-        user_before_step();
-        {name}_step();
-        user_after_step();
-        /* the fault state: safe outputs, no more steps */
-        if ({name}_fault) board_safe_outputs();
-        else write_outputs();
-    }}
-{show}    ++steps;  /* (also in the fault state, which keeps the watchdog fed) */
-    if (board_step_late()) ++overruns;
-}}
-
-int main(void)
-{{
-    uint32_t seen = 0;
-    board_init();  /* the outputs have their safe values from here */
-{devices}    {name}_init();
-    user_init();
-    board_start();
-    for (;;) {{
-        /* no more steps, no more watchdog: the board restarts */
-        if (steps != seen) {{
-            seen = steps;
-            board_watchdog();
-        }}
-        user_idle();
-        board_sleep();
-    }}
-}}
-",
-        dt = c_num(model.dt),
-        devices = if init.is_empty() { "" } else { "    devices_init();\n" }
-    );
-    s
+    mcu_main_c(model, name, &io, "TIM6_DAC_IRQHandler", &headers, plan.target.tuning)
 }
 
 fn pull_bits(pull: Pull) -> u32 {
@@ -1680,7 +1630,7 @@ have their safe values from the start. `steps` and `overruns` can be watched in 
 `overruns` counts the steps that took longer than the sample time.
 "#;
 
-const BUS_C_HEAD: &str = r#"#include "bus.h"
+pub(super) const BUS_C_HEAD: &str = r#"#include "bus.h"
 #include "board.h"
 
 #define WAIT 20000u  /* polls of a flag, well over a byte at 100 kHz */
@@ -1688,7 +1638,7 @@ const BUS_C_HEAD: &str = r#"#include "bus.h"
 volatile uint32_t bus_errors;
 "#;
 
-const I2C_NONE: &str = r#"
+pub(super) const I2C_NONE: &str = r#"
 int i2c_transfer(uint8_t address, const uint8_t *out, unsigned n_out, uint8_t *in, unsigned n_in)
 {
     (void)address; (void)out; (void)n_out; (void)in; (void)n_in;
@@ -1696,7 +1646,7 @@ int i2c_transfer(uint8_t address, const uint8_t *out, unsigned n_out, uint8_t *i
 }
 "#;
 
-const SPI_NONE: &str = r#"
+pub(super) const SPI_NONE: &str = r#"
 int spi_transfer(unsigned k, const uint8_t *out, uint8_t *in, unsigned n)
 {
     (void)k; (void)out; (void)in; (void)n;
