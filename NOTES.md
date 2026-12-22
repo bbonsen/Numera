@@ -52,7 +52,10 @@ Needs Rust (stable) — install from <https://rustup.rs>. Works on Windows, macO
 cargo build --release
 ```
 
-The command-line binary is `target/release/numera`.
+The command-line binary is `target/release/numera`. It carries the app's pages, so
+`numera web` works from the release archive; `numera web --ui ui` serves the `ui/` folder from
+disk instead, for working on the pages. Run `npm ci && npm run vendor` before building to
+include KaTeX too (otherwise `numera web` and exported pages load it from a CDN).
 
 ### The help
 
@@ -462,7 +465,10 @@ Add to your MCP client configuration (Claude Desktop, Claude Code, …):
 ```
 
 Each `eval` stops after 60 seconds (or its own `timeout`, at most an hour) with an error;
-the variables assigned before the stop are kept. At the `numera` prompt, `Ctrl+C` stops the
+the variables assigned before the stop are kept. `simulate` and `codegen` have the same time
+limit; output longer than 200,000 characters is cut with a note, and `get_variable` refuses a
+value that large and suggests getting a part of it. A bug in one call answers with an error and
+the session goes on. At the `numera` prompt, `Ctrl+C` stops the
 running line without leaving the session (if a long built-in does not notice, a second `Ctrl+C` quits).
 
 ## Workspace

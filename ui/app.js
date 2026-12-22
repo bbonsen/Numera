@@ -571,6 +571,7 @@ async function runCell(cell, all = false) {
   if (cell.kind === "markdown") { editMarkdown(cell, false); return true; }
   const code = $(".source", cell.el).value;
   const doc = nb; // the tab may change while it runs
+  if (!(await allowRun(doc))) return false;
   cell.el.classList.add("running");
   try {
     const r = await run(code);
@@ -628,6 +629,7 @@ async function runAll() {
       continue;
     }
     const ok = await runCell(cell, true);
+    if (!ok && doc.trust?.trusted === false) return; // not trusted: nothing ran
     if (!ok) {
       select(cell);
       cell.el.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -733,6 +735,7 @@ function loadCells(cells, path, format = isScriptPath(path) ? "script" : "notebo
   nb.cells = cells.map((c) => Object.assign(createCell(c.kind, c.source), lang ? { lang } : {}));
   if (!nb.cells.length) nb.cells.push(createCell("code"));
   nb.path = path;
+  nb.trust = null;
   nb.counter = 0;
   nb.selected = null;
   nb.scroll = 0;
@@ -1153,6 +1156,7 @@ async function openNotebookAt(path, quiet = false) {
     const same = docs.find((d) => d.path === r.path);
     if (same) return switchTo(same);
     openDoc(r.cells, r.path, r.format);
+    nb.trust = r.trust; // a file from elsewhere runs nothing until trusted (allowRun)
     addRecent(r.path);
     if (filesVisible()) listFiles();
   } catch (e) {
@@ -1904,6 +1908,145 @@ $("#btnPalette").addEventListener("click", openPalette);
 
 window.addEventListener("beforeunload", (e) => { if (docs.some((d) => d.dirty) && !TAURI) e.preventDefault(); });
 
+// Closing the desktop app with unsaved work: list it and offer Save, Discard or Cancel.
+// (The browser's own question covers `numera web`.)
+function unsavedWork() {
+  const out = docs.filter((d) => d.dirty).map((d) => ({ name: docName(d), doc: d }));
+  const away = ModelView.awayName?.();
+  const info = window.NumeraModelEditor.info();
+  if (info?.dirty) out.push({ name: `${info.name} (block diagram${info.tabs > 1 ? "s" : ""})`, model: true });
+  else if (away && ModelView.awayDirty()) out.push({ name: `${away} (block diagram, in its own window)`, model: true, away: true });
+  return out;
+}
+function askUnsaved(list) {
+  return new Promise((resolve) => {
+    const d = document.createElement("dialog");
+    d.className = "nm-dialog";
+    d.innerHTML = `<form method="dialog"><h3>Save your changes before closing?</h3><p>These have changes that are not saved:</p><ul class="unsaved-list"></ul>
+      <div class="nm-dialog-buttons"><button value="cancel">Cancel</button><button value="discard">Don’t save</button><button value="save" class="primary">Save</button></div></form>`;
+    for (const u of list) d.querySelector("ul").appendChild(Object.assign(document.createElement("li"), { textContent: u.name }));
+    d.addEventListener("close", () => { d.remove(); resolve(d.returnValue || "cancel"); });
+    document.body.appendChild(d);
+    d.showModal();
+    d.querySelector("button.primary").focus();
+  });
+}
+// Copies of unsaved work (kernel recovery.rs), every 45 s and when the window loses focus;
+// a copy goes once its document is saved or closed. Ids start with this run's own prefix.
+const RECOVERY = `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+const recoveryKept = new Map(); // id -> the text last written
+async function autosave() {
+  const want = new Map();
+  for (const d of docs) {
+    if (!d.dirty) continue;
+    const cells = d.cells.map((c) => ({ kind: c.kind, source: $(".source", c.el).value }));
+    want.set(`${RECOVERY}-nb${d.id}`, { kind: "notebook", name: docName(d), path: d.path || null, format: d.lang ? "c" : d.script ? "script" : "notebook", data: { cells } });
+  }
+  const ed = window.NumeraModelEditor;
+  const copy = ed.hasModel() ? ed.copy() : ModelView.awayCopy();
+  if (copy?.model && (copy.dirty || copy.others?.some((o) => o.dirty))) {
+    want.set(`${RECOVERY}-models`, { kind: "models", name: copy.path ? copy.path.split(/[\\/]/).pop() : "unsaved block diagram", path: copy.path || null, data: copy });
+  }
+  for (const [id, entry] of want) {
+    const text = JSON.stringify(entry);
+    if (recoveryKept.get(id) === text) continue;
+    try { await call("recovery_save", { id, ...entry }); recoveryKept.set(id, text); } catch { /* try again next time */ }
+  }
+  const gone = [...recoveryKept.keys()].filter((id) => !want.has(id));
+  if (gone.length) {
+    await call("recovery_drop", { ids: gone }).catch(() => {});
+    gone.forEach((id) => recoveryKept.delete(id));
+  }
+}
+setInterval(autosave, 45000);
+window.addEventListener("blur", () => autosave());
+async function dropRecovery() {
+  await call("recovery_drop", { ids: [...recoveryKept.keys()] }).catch(() => {});
+  recoveryKept.clear();
+}
+// numera web: a page closed without unsaved work leaves no copies
+if (!TAURI) window.addEventListener("pagehide", () => { if (!unsavedWork().length) dropRecovery(); });
+
+// What an earlier run left unsaved: offered once at start.
+async function offerRecovery() {
+  const r = await call("recovery_list").catch(() => null);
+  const old = (r?.entries || []).filter((e) => !e.id.startsWith(RECOVERY));
+  if (!old.length) return;
+  const d = document.createElement("dialog");
+  d.className = "nm-dialog";
+  d.innerHTML = `<form method="dialog"><h3>Recover unsaved work?</h3><p>Numera closed last time before these were saved:</p><ul class="unsaved-list"></ul>
+    <div class="nm-dialog-buttons"><button value="discard">Discard</button><button value="later">Later</button><button value="restore" class="primary">Restore</button></div></form>`;
+  for (const e of old) {
+    const when = new Date((e.saved || 0) * 1000).toLocaleString();
+    d.querySelector("ul").appendChild(Object.assign(document.createElement("li"), { textContent: `${e.name}${e.kind === "models" ? " (block diagram)" : ""} — ${when}` }));
+  }
+  document.body.appendChild(d);
+  const choice = await new Promise((resolve) => { d.addEventListener("close", () => resolve(d.returnValue || "later")); d.showModal(); });
+  d.remove();
+  if (choice === "later") return;
+  if (choice === "restore") {
+    for (const e of old) {
+      try {
+        if (e.kind === "models") {
+          window.NumeraModelEditor.importState({ ...e.data, dirty: true });
+          ModelView.show("model");
+          continue;
+        }
+        const open = e.path && docs.find((x) => x.path === e.path);
+        if (open && !open.dirty) { switchTo(open); loadCells(e.data.cells, e.path, e.format); }
+        else openDoc(e.data.cells, e.path, e.format);
+        if (e.path) nb.trust = await call("file_trust", { path: e.path }).catch(() => null);
+        markDirty(true);
+      } catch (err) {
+        toast(`Could not restore ${e.name}: ${err}`, true);
+      }
+    }
+  }
+  await call("recovery_drop", { ids: old.map((e) => e.id) }).catch(() => {});
+  autosave(); // the restored work is unsaved again: keep a copy under this run
+}
+
+let closing = false;
+async function saveAllForClose(list) {
+  for (const u of list.filter((x) => x.doc)) {
+    switchTo(u.doc);
+    await saveNotebook();
+    if (u.doc.dirty) return false; // the save was cancelled or failed
+  }
+  if (list.some((x) => x.away)) {
+    toast("Save the block diagram in its own window, then close Numera again", true);
+    return false;
+  }
+  if (list.some((x) => x.model)) {
+    ModelView.show("model");
+    await window.NumeraModelEditor.save(false);
+    if (window.NumeraModelEditor.info()?.dirty) {
+      toast("Some block diagrams are not saved yet: save them, then close Numera again", true);
+      return false;
+    }
+  }
+  return true;
+}
+if (TAURI) {
+  TAURI.window.getCurrentWindow().onCloseRequested(async (e) => {
+    if (closing) return;
+    const list = unsavedWork();
+    if (!list.length && !recoveryKept.size) return;
+    e.preventDefault();
+    if (!list.length) {
+      // all saved since the last copy: leave none behind
+      closing = true;
+      await dropRecovery();
+      return TAURI.window.getCurrentWindow().destroy();
+    }
+    const choice = await askUnsaved(list);
+    if (choice === "cancel" || (choice === "save" && !(await saveAllForClose(list)))) return;
+    closing = true;
+    await dropRecovery(); // saved, or the user chose not to keep it
+    TAURI.window.getCurrentWindow().destroy();
+  });
+}
+
 // ---------------------------------------------------------------- start
 (async function start() {
   newNotebook();
@@ -1918,6 +2061,7 @@ window.addEventListener("beforeunload", (e) => { if (docs.some((d) => d.dirty) &
     if (active) switchTo(active);
     started = true;
     saveTabs();
+    offerRecovery(); // unsaved work an earlier run left behind
     // Start in the folder used last time; fall back to the kernel's own folder.
     let last = window.NumeraSettings?.get("startFolder") || null;
     if (!last) try { last = localStorage.getItem("numera.folder"); } catch {}

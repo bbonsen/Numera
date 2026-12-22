@@ -249,20 +249,34 @@ pub fn prepare_model(json: &serde_json::Value, it: Option<&mut Interpreter>, bas
 /// linked to `libs` (falling back to the copy saved in the model) and expanded into a
 /// subsystem (see [`library`]).
 pub fn prepare_model_with(json: &serde_json::Value, it: Option<&mut Interpreter>, base: Option<&std::path::Path>, libs: &library::Libraries) -> Result<Model, String> {
+    prepare(json, it, base, libs, false).map(|(m, _)| m)
+}
+
+/// A model prepared without running anything from it, for a check of its structure when a
+/// file is opened (it may come from anywhere): no `init` code runs, and only parameters that
+/// are plain numbers (`2`, `[1 2; 3 4]`, `-1e-3 * 4`) are evaluated. Every other expression is
+/// taken as 1; their places (`block: parameter`) are returned, so sizes and state counts that
+/// depend on them are only estimates.
+pub fn prepare_model_structure(json: &serde_json::Value, base: Option<&std::path::Path>) -> Result<(Model, Vec<String>), String> {
+    let libs = if library::uses_libraries(json) { library::Libraries::for_model(base) } else { library::Libraries::default() };
+    prepare(json, None, base, &libs, true)
+}
+
+fn prepare(json: &serde_json::Value, it: Option<&mut Interpreter>, base: Option<&std::path::Path>, libs: &library::Libraries, structural: bool) -> Result<(Model, Vec<String>), String> {
     let mut v = json.clone();
     if library::uses_libraries(&v) {
         library::link(&mut v, libs);
     }
     // a block file simulated on its own: its own workspace, parameters at their defaults
     let is_block = v.get("mask").is_some_and(serde_json::Value::is_object);
-    let mut ctx = if is_block { Resolver { it: None, own: None } } else { Resolver { it, own: None } };
+    let mut ctx = Resolver { it: if is_block || structural { None } else { it }, own: None, structural, guessed: Vec::new() };
     if is_block {
         let defaults = library::mask_params(&v);
         ctx.set_params(&defaults, &serde_json::Map::new(), None, "block")?;
     }
     if let Some(code) = v.get("init").and_then(|c| c.as_str()).filter(|c| !c.trim().is_empty()) {
         let code = code.to_string();
-        ctx.interp().eval(&code).map_err(|e| format!("init code: {}", e.message))?;
+        ctx.run_init(&code).map_err(|e| format!("init code: {e}"))?;
     }
     if let Some(obj) = v.as_object_mut() {
         for (k, val) in obj.iter_mut() {
@@ -274,16 +288,61 @@ pub fn prepare_model_with(json: &serde_json::Value, it: Option<&mut Interpreter>
     if let Some(blocks) = v.get_mut("blocks").and_then(|b| b.as_array_mut()) {
         ctx.blocks(blocks, base)?;
     }
-    serde_json::from_value(v).map_err(|e| format!("invalid model: {e}"))
+    let model = serde_json::from_value(v).map_err(|e| format!("invalid model: {e}"))?;
+    Ok((model, ctx.guessed))
 }
 
 /// Evaluates parameter expressions, creating an interpreter only when one is needed.
 struct Resolver<'a> {
     it: Option<&'a mut Interpreter>,
     own: Option<Box<Interpreter>>,
+    /// Run nothing from the model: see [`prepare_model_structure`].
+    structural: bool,
+    /// With `structural`: the parameters taken as 1.
+    guessed: Vec<String>,
+}
+
+/// Whether an expression is made of number literals only: numbers, matrices of them,
+/// arithmetic and ranges. Such an expression can be evaluated without calling anything.
+fn is_literal(e: &numera_core::ast::Expr) -> bool {
+    use numera_core::ast::Expr as E;
+    match e.strip() {
+        E::Num(_) | E::Imag(_) => true,
+        E::Matrix(rows) => rows.iter().flatten().all(is_literal),
+        E::Range(a, b, c) => is_literal(a) && b.as_deref().is_none_or(is_literal) && is_literal(c),
+        E::Binary(_, a, b) => is_literal(a) && is_literal(b),
+        E::Unary(_, a) | E::Transpose(a) | E::DotTranspose(a) => is_literal(a),
+        _ => false,
+    }
 }
 
 impl Resolver<'_> {
+    /// Evaluate a parameter expression (structurally: only number literals; others give 1).
+    fn eval(&mut self, src: &str, place: &str) -> Result<Value, String> {
+        if !self.structural {
+            return eval_expr(self.interp(), src);
+        }
+        // long text is not parsed here: deep nesting could exhaust the stack
+        let literal = src.len() <= 2000
+            && matches!(numera_core::parser::parse(src).as_deref(), Ok([s]) if matches!(&s.kind, numera_core::ast::StmtKind::Expr(e) if is_literal(e)));
+        if literal {
+            if let Ok(v) = eval_expr(self.interp(), src) {
+                return Ok(v);
+            }
+        }
+        self.guessed.push(place.to_string());
+        Ok(Value::scalar(1.0))
+    }
+
+    /// Run a model's (or library block's) `init` code; structurally, nothing runs.
+    fn run_init(&mut self, code: &str) -> Result<(), String> {
+        if self.structural {
+            self.guessed.push("init".into());
+            return Ok(());
+        }
+        self.interp().eval(code).map(|_| ()).map_err(|e| e.message)
+    }
+
     fn interp(&mut self) -> &mut Interpreter {
         match &mut self.it {
             Some(i) => i,
@@ -341,12 +400,13 @@ impl Resolver<'_> {
             }
         }
         for (name, default) in defs {
+            let place = format!("{block}: {name}");
             let value = match (given.get(name), outer.as_deref_mut()) {
-                (Some(serde_json::Value::String(src)), Some(o)) => eval_expr(o.interp(), src).map_err(|e| format!("{block}: parameter `{name}` = \"{src}\": {e}"))?,
-                (Some(serde_json::Value::String(src)), None) => eval_expr(self.interp(), src).map_err(|e| format!("{block}: parameter `{name}` = \"{src}\": {e}"))?,
+                (Some(serde_json::Value::String(src)), Some(o)) => o.eval(src, &place).map_err(|e| format!("{block}: parameter `{name}` = \"{src}\": {e}"))?,
+                (Some(serde_json::Value::String(src)), None) => self.eval(src, &place).map_err(|e| format!("{block}: parameter `{name}` = \"{src}\": {e}"))?,
                 (Some(v), _) => library::json_value(v).map_err(|e| format!("{block}: parameter `{name}`: {e}"))?,
                 (None, _) => match default {
-                    serde_json::Value::String(src) => eval_expr(self.interp(), src).map_err(|e| format!("{block}: default of parameter `{name}` = \"{src}\": {e}"))?,
+                    serde_json::Value::String(src) => self.eval(src, &place).map_err(|e| format!("{block}: default of parameter `{name}` = \"{src}\": {e}"))?,
                     v => library::json_value(v).map_err(|e| format!("{block}: default of parameter `{name}`: {e}"))?,
                 },
             };
@@ -366,13 +426,14 @@ impl Resolver<'_> {
         };
         let copy = library::normalize(copy.clone(), name).map_err(|e| format!("{id} ({lib}/{name}): {e}"))?;
         let given = obj.get("params").and_then(|p| p.as_object()).cloned().unwrap_or_default();
-        let mut inner = Resolver { it: None, own: None };
+        let mut inner = Resolver { it: None, own: None, structural: self.structural, guessed: Vec::new() };
         inner.set_params(&library::mask_params(&copy), &given, Some(self), id)?;
         if let Some(code) = copy.get("init").and_then(|c| c.as_str()).filter(|c| !c.trim().is_empty()) {
-            inner.interp().eval(code).map_err(|e| format!("{id} ({lib}/{name}): init code: {}", e.message))?;
+            inner.run_init(code).map_err(|e| format!("{id} ({lib}/{name}): init code: {e}"))?;
         }
         let mut blocks = copy.get("blocks").and_then(|x| x.as_array()).cloned().unwrap_or_default();
         inner.blocks(&mut blocks, base).map_err(|e| format!("in {id} ({lib}/{name}): {e}"))?;
+        self.guessed.extend(inner.guessed.into_iter().map(|g| format!("{id}/{g}")));
         Ok(library::expanded(obj, blocks, copy.get("connections").cloned().unwrap_or_else(|| serde_json::json!([])), copy.get("links").cloned()))
     }
 
@@ -381,7 +442,7 @@ impl Resolver<'_> {
         match v {
             serde_json::Value::String(src) => {
                 let src = src.clone();
-                let value = eval_expr(self.interp(), &src).map_err(|e| format!("{block}: parameter `{key}` = \"{src}\": {e}"))?;
+                let value = self.eval(&src, &format!("{block}: {key}")).map_err(|e| format!("{block}: parameter `{key}` = \"{src}\": {e}"))?;
                 *v = value_json(&value, rows).map_err(|e| format!("{block}: parameter `{key}` = \"{src}\": {e}"))?;
             }
             serde_json::Value::Array(items) => {

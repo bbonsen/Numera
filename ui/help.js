@@ -282,7 +282,18 @@ folder into <code>~/Numera/packages</code> by hand works too. Function names are
   <li><code># Heading</code>, <code>*italic*</code>, <code>**bold**</code>, lists, tables and links.</li>
   <li>Math in LaTeX: inline <code>$E = mc^2$</code>, or on its own line <code>$$\\int_0^1 x^2\\,dx$$</code>.</li>
   <li>Double-click a text cell to edit it; <kbd>Esc</kbd> shows it rendered again.</li>
+  <li>Links open in your web browser. Only <code>http</code>, <code>https</code>, <code>mailto</code> and relative links work;
+  others show as plain text.</li>
 </ul>
+<h3>Files from elsewhere</h3>
+<p>Opening a notebook, script or model never runs it. A file from outside your own folders (Downloads, a mail attachment,
+a temporary folder, a USB drive or network share) shows its content, but the first time you run a cell, simulate or
+generate code, Numera asks whether you trust it; once you confirm, it does not ask again for that file. A model
+from such a file shows the values of its parameters only where they are plain numbers.</p>
+<h3>Unsaved work</h3>
+<p>Every 45 seconds, and when you switch to another window, unsaved notebooks, scripts and models are copied to a
+recovery folder. If Numera closes without saving them, it offers to restore them the next time it starts. Closing the
+window with unsaved files lists them, with <b>Save</b>, <b>Don't save</b> and <b>Cancel</b>.</p>
 <h3>Values in text</h3>
 <p>Write <code>{{name}}</code> in a text cell to show the value of a variable as typeset math, for example
 <code>The gain is {{K}}.</code> Inside math it inserts the formula, so <code>$$f'(x) = {{df}}$$</code> is a display
@@ -1252,7 +1263,8 @@ The design is in <code>docs/PHYSICAL-MODELLING.md</code>.</p>`,
       html: `
 <p>The <b>Assistant</b> button (or <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>) opens a chat panel on the right. It talks to a model of
 your choice: a server on this computer such as Ollama or LM Studio, any OpenAI-compatible service, or Anthropic. Choose the provider,
-model and API key in <b>Settings › AI assistant</b>; the key stays in a settings file on this computer.</p>
+model and API key in <b>Settings › AI assistant</b>; the key stays in a settings file on this computer, is sent only to that
+address, and is forgotten when you change the address. Plain <code>http</code> is allowed only to a server on this computer.</p>
 <p><b>Sharing.</b> Nothing about your work is sent unless <b>Share</b> is ticked. Then the open notebook, script or block diagram goes
 with your question, and the assistant can also work on your open files itself:</p>
 <ul>
@@ -1264,8 +1276,9 @@ with your question, and the assistant can also work on your open files itself:</
   assistant is told which you chose. After applying, <b>Undo</b> on the card takes the whole change back, and
   <kbd>${MOD}</kbd>+<kbd>Z</kbd> works in each changed cell and in the diagram. Saving is up to you.</li>
   <li><b>Run</b>: run code in the console, run cells of a notebook or script, or simulate a diagram, and read the output, the
-  errors or a summary of the signals, so it can check its work and fix what fails. By default each run asks first
-  (<b>Run</b>, <b>Don't run</b>, or <b>Always run</b>); <b>Settings › AI assistant</b> can let it run without asking.</li>
+  errors or a summary of the signals, so it can check its work and fix what fails. By default each run asks first and
+  shows the code it wants to run (<b>Run</b>, <b>Don't run</b>, or <b>Run all in this chat</b>, which stops asking until you
+  start a new chat); <b>Settings › AI assistant</b> can let it run without asking.</li>
 </ul>
 <p>The send button turns into <b>Stop</b> while the assistant works; it also answers any card still waiting, as rejected.
 Code blocks in answers have <b>Insert as cell</b>, <b>Run in console</b> and <b>Copy</b>.</p>

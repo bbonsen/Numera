@@ -11,6 +11,13 @@ name: Release
 # Authenticode (a PFX certificate or Azure Trusted Signing), and a GPG signature on the
 # checksum file. Without the secrets every signing step is skipped and the release is built
 # unsigned, as before. Each job writes which artifacts were signed to its log and summary.
+# Once the repository variable SIGNING_REQUIRED is "true", a release from a pushed tag stops
+# before building when any platform's signing secrets are missing; a manual run may still
+# build unsigned (review GR-3).
+#
+# Hardening (review GR-1): actions are pinned by commit, the token is handed only to the steps
+# that create or upload the release, and no build cache is restored, so nothing a pull request
+# wrote to a cache can end up in a release.
 
 on:
   push:
@@ -32,8 +39,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   TAG: ${{ inputs.tag || github.ref_name }}
-  GH_TOKEN: ${{ github.token }}
-  GITHUB_TOKEN: ${{ github.token }} # tauri-action uploads with this one
+  SIGNING_REQUIRED: ${{ vars.SIGNING_REQUIRED == 'true' && github.event_name == 'push' }}
   # Which kinds of signing are configured ("true"/"false"); the secrets themselves are only
   # handed to the steps that need them.
   HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_SIGNING_IDENTITY != '' }}
@@ -54,11 +60,25 @@ jobs:
     outputs:
       id: ${{ steps.create.outputs.id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.TAG }}
+      - name: Signing is set up where it is required
+        if: env.SIGNING_REQUIRED == 'true'
+        run: |
+          missing=()
+          [[ "$HAS_APPLE_CERT" == true && "$HAS_APPLE_NOTARY" == true ]] || missing+=("macOS (certificate and notarization)")
+          [[ "$HAS_WINDOWS_PFX" == true || "$HAS_AZURE_SIGNING" == true ]] || missing+=("Windows")
+          [[ "$HAS_GPG_KEY" == true ]] || missing+=("GPG for the checksums")
+          if (( ${#missing[@]} )); then
+            echo "::error::SIGNING_REQUIRED is true but signing secrets are missing for: ${missing[*]}. Add them (docs/RELEASING.md), or build unsigned with a manual run of this workflow."
+            exit 1
+          fi
+          echo "Signing secrets are present for every platform."
       - name: Create it as a draft unless it exists
         id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if draft=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
             if [[ "$draft" != true ]]; then
@@ -92,7 +112,7 @@ jobs:
     env:
       BUNDLE: target/${{ matrix.target }}/release/bundle
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.TAG }}
       - name: Tauri system libraries
@@ -100,16 +120,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
       - name: Front-end assets
         run: |
           npm ci
@@ -214,17 +231,21 @@ jobs:
           "NUMERA_TAURI_ARGS=--config $($path -replace '\\', '/')" >> $env:GITHUB_ENV
 
       - name: Build and upload the installers
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           tagName: ${{ env.TAG }}
           releaseId: ${{ needs.release.outputs.id }}
-          args: --target ${{ matrix.target }} ${{ env.NUMERA_TAURI_ARGS }}
+          args: --target ${{ matrix.target }} ${{ env.NUMERA_TAURI_ARGS }} -- --locked
 
       # Tauri notarizes and staples the .app inside the disk image; the image itself is
       # notarized and stapled here so it opens without a network check, then re-uploaded.
       - name: Notarize and staple the disk image
         if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true' && env.HAS_APPLE_NOTARY == 'true'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
           for dmg in "$BUNDLE"/dmg/*.dmg; do
@@ -330,17 +351,22 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.TAG }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          key: cli-${{ matrix.target }}
+          node-version: 20
       - name: Build
-        run: cargo build --release --locked -p numera-cli --target ${{ matrix.target }}
+        # KaTeX first: the binary carries the web UI and KaTeX for `numera web` and exports
+        run: |
+          npm ci
+          npm run vendor
+          cargo build --release --locked -p numera-cli --target ${{ matrix.target }}
 
       - name: Sign the binary (macOS)
         if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
@@ -449,6 +475,8 @@ jobs:
           esac
 
       - name: Package and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           name="numera-${TAG#v}-${{ matrix.target }}"
           mkdir "$name"
@@ -471,6 +499,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: SHA-256 of every asset
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir assets && cd assets
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY"
@@ -521,12 +551,16 @@ jobs:
           gpg --batch --verify assets/SHA256SUMS.txt.asc assets/SHA256SUMS.txt
           echo "- SHA256SUMS.txt: GPG-signed (SHA256SUMS.txt.asc)" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           files=(assets/SHA256SUMS.txt)
           [[ -f assets/SHA256SUMS.txt.asc ]] && files+=(assets/SHA256SUMS.txt.asc)
           gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
       - name: Publish
         if: needs.app.result == 'success' && needs.cli.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           latest=(); [[ "$TAG" != *-* ]] && latest=(--latest)
           gh release edit "$TAG" --draft=false "${latest[@]}" --repo "$GITHUB_REPOSITORY"

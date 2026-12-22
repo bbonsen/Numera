@@ -122,9 +122,10 @@ fn main() -> ExitCode {
         },
         Some("web") => {
             let port = flag(&args, "--port").and_then(|p| p.parse().ok()).unwrap_or(8737);
-            let ui = flag(&args, "--ui").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui")));
+            // the page is built into the program; `--ui <dir>` serves a folder instead (to work on it)
+            let ui = flag(&args, "--ui").map(PathBuf::from);
             // absolute, so it still resolves after opening a file changes the working folder
-            let ui = std::fs::canonicalize(&ui).unwrap_or(ui);
+            let ui = ui.map(|u| std::fs::canonicalize(&u).unwrap_or(u));
             web::serve(port, ui)
         }
         Some("functions") => print_functions(),

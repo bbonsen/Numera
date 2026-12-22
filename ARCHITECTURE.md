@@ -1514,7 +1514,12 @@ blocks' symbols.
 - **License:** Apache-2.0 OR MIT (Rust norm, friendly to companies shipping generated firmware;
   state explicitly that generated code belongs to the user).
 - **CI:** GitHub Actions matrix (windows-latest, macos-latest, ubuntu-latest); `cargo test`,
-  `clippy -D warnings`, `fmt --check`; release builds with `cargo-dist` + Tauri bundler.
+  `clippy -D warnings`, `--locked`; the desktop app built with `tauri build --no-bundle` on all
+  three systems for pull requests; releases with the Tauri bundler. Actions are pinned by
+  commit, Dependabot keeps cargo, npm and the actions current, and release jobs restore no
+  build cache. The code is not formatted with rustfmt, and CI does not check formatting.
+- **Security:** reports go through GitHub's private vulnerability reporting
+  ([SECURITY.md](SECURITY.md)); how to build and test is in [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Testing:** unit tests per crate; golden tests comparing script outputs with checked-in
   expectations; SIL tests compiling generated C with the host compiler. A small benchmark set
   (`numera-core/tests/benchmarks.rs`: scalar loop, element assignment, cell growth, a 1,000-step

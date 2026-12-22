@@ -99,7 +99,7 @@
   function render(panel) {
     const app = window.NumeraApp || {};
     panel.innerHTML = `
-      <form class="settings" onsubmit="return false">
+      <form class="settings">
         <fieldset>
           <legend>Appearance</legend>
           <div class="seg" role="radiogroup" aria-label="Theme">
@@ -140,6 +140,8 @@
         </div>
       </form>`;
     const form = panel.querySelector("form");
+    // Enter in a field does not submit (no inline handler: the content security policy forbids it)
+    form.addEventListener("submit", (e) => e.preventDefault());
     const folder = form.elements.startFolder;
     form.addEventListener("change", (e) => {
       const t = e.target;

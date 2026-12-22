@@ -226,6 +226,11 @@
 
   // Sends one request and streams the text to onText. Returns { stop }; resolves `done`.
   function send(req, onText, onNote, calls) {
+    // an API key and notebook text never go over plain http to another computer (review SE-4)
+    if (/^http:/i.test(req.url) && !isLocal(req.url)) {
+      const msg = `Not sending to ${req.url}: plain http is only for servers on this computer. Use an https address in Settings › AI assistant.`;
+      return { stop() {}, done: Promise.reject(new Error(msg)) };
+    }
     let stopped = false;
     let job = null;
     const ctrl = new AbortController();
@@ -598,7 +603,10 @@
   const waiting = new Set(); // resolvers of cards waiting for the user (Stop resolves them)
   const app = () => window.NumeraApp?.assistant;
   const diagrams = () => window.NumeraModelEditor?.assistant;
-  const askBeforeRun = () => window.NumeraSettings?.get("aiRun") !== "auto";
+  // "Always run" on a card holds for this conversation only (review SE-4): a new chat asks
+  // again. Running without asking everywhere is a choice in Settings › AI assistant.
+  let runThisChat = false;
+  const askBeforeRun = () => !runThisChat && window.NumeraSettings?.get("aiRun") !== "auto";
 
   function toolCard(cls, html) {
     const el = addMessage(`tool ${cls}`, html);
@@ -813,18 +821,25 @@
       what = `<p class="chat-edit-head">${icon("i-play")}Run ${cells ? `cell${cells.length > 1 ? "s" : ""} ${esc(cells.join(", "))} of` : "all cells of"} “${esc(info.name)}”</p>`;
       f.info = info;
       f.cells = cells;
+      // what will run, cell by cell (review SE-4)
+      const all = app().cells(info.id);
+      const shown = (cells || all.map((_, i) => i + 1)).map((n) => [n, all[n - 1]]).filter(([, x]) => x && x.kind === "code" && x.source.trim());
+      what += shown.map(([n, x]) => `<p class="chat-run-label">Cell ${n}</p><pre class="chat-run-code"><code>${esc(x.source.trim())}</code></pre>`).join("");
     } else {
       f = resolveFile(a.file, "diagram");
       what = `<p class="chat-edit-head">${icon("i-play")}Simulate “${esc(f.target.name)}”</p>`;
+      // the code a simulation runs: the diagram's init code
+      const init = String(diagrams().read(f.target)?.init || "").trim();
+      if (init) what += `<p class="chat-run-label">Init code</p><pre class="chat-run-code"><code>${esc(init)}</code></pre>`;
     }
     const card = toolCard("run", `<div class="chat-edit">${what}</div>`);
     if (askBeforeRun()) {
       const choice = await decide(card, [
         { act: "run", label: c.name === "simulate" ? "Simulate" : "Run", icon: "i-play", primary: true },
         { act: "skip", label: "Don't run", icon: "i-close" },
-        { act: "always", label: "Always run", title: "Run what the assistant asks without asking first (Settings › AI assistant)" },
+        { act: "always", label: "Run all in this chat", title: "Run what the assistant asks in this conversation without asking first; a new chat asks again" },
       ]);
-      if (choice === "always") window.NumeraSettings?.set("aiRun", "auto");
+      if (choice === "always") runThisChat = true;
       if (choice !== "run" && choice !== "always") {
         card.querySelector(".chat-edit").classList.add("rejected");
         cardStatus(card, "", choice ? "Not run." : "Stopped: not run.");
@@ -876,6 +891,7 @@
       messages.length = 0;
       outcomes.length = 0;
       noTools = false;
+      runThisChat = false;
       $("#chatLog", root).innerHTML = "";
       showEmpty();
       return $("#chatInput", root).focus();
@@ -959,7 +975,13 @@
         // another provider: its own defaults, the key forgotten (it belongs to the old one)
         await save({ provider: t.value, base_url: "", model: "", api_key: "" });
         renderSettings(fs);
-      } else if (t.name === "aiBase") save({ provider: provider(), base_url: t.value.trim() });
+      } else if (t.name === "aiBase") {
+        // the key belongs to the old address: never send it to a new one (review SE-4)
+        const url = t.value.trim();
+        if (/^http:\/\//i.test(url) && !isLocal(url)) say("Plain http is only for servers on this computer: use https for other addresses.", true);
+        await save({ provider: provider(), base_url: url, ...(settings?.has_key ? { api_key: "" } : {}) });
+        renderSettings(fs);
+      }
       else if (t.name === "aiModel") save({ provider: provider(), model: t.value.trim() });
       else if (t.name === "aiKey" && t.value) {
         await save({ provider: provider(), api_key: t.value.trim() });
@@ -988,6 +1010,7 @@
     const { api_key: key } = await call("ai_settings", { with_key: true });
     const anthropic = provider() === "anthropic";
     const url = anthropic ? `${baseUrl().replace(/\/v1$/, "")}/v1/models?limit=100` : `${baseUrl()}/models`;
+    if (/^http:/i.test(url) && !isLocal(url)) throw new Error("Plain http is only for servers on this computer: use an https address.");
     const headers = anthropic
       ? { "anthropic-version": "2026-10-21", "anthropic-dangerous-direct-browser-access": "true", ...(key ? { "x-api-key": key } : {}) }
       : key ? { authorization: `Bearer ${key}` } : {};

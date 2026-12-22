@@ -32,6 +32,30 @@ function onAppEvent(name, fn) {
   TAURI?.webviewWindow.getCurrentWebviewWindow().listen(name, (e) => fn(e.payload));
 }
 
+// Links to other sites open in the system browser (desktop) or a new tab (numera web), never
+// in place of the app; other kinds of links in a notebook were removed by the kernel.
+document.addEventListener("click", (e) => {
+  const a = e.target.closest?.("a[href]");
+  if (!a || e.defaultPrevented || !/^(https?:|mailto:)/i.test(a.getAttribute("href"))) return;
+  e.preventDefault();
+  if (TAURI) TAURI.core.invoke("open_external", { url: a.href }).catch((err) => console.error(err));
+  else window.open(a.href, "_blank", "noopener,noreferrer");
+});
+
+// Files from outside the user's own folders (Downloads, a temporary folder, another disk) run
+// nothing until the user trusts them once (kernel trust.rs). `doc` has the `path` and the
+// `trust` the kernel gave when it was opened; true when it may run.
+async function allowRun(doc) {
+  if (!doc?.path || doc.trust?.trusted !== false) return true;
+  const name = doc.path.split(/[\\/]/).pop();
+  const ok = confirm(`${name} comes from outside your own folders: ${doc.trust.reason || "it was not made here"}.\n\n`
+    + "Running it can read and write files on this computer. Run files only from people you trust.\n\nTrust this file and run it?");
+  if (!ok) return false;
+  try { await call("trust_file", { path: doc.path }); } catch (e) { /* trusted for this session only */ }
+  doc.trust = { trusted: true };
+  return true;
+}
+
 async function pickSavePath(defaultPath, filters) {
   if (TAURI) return TAURI.dialog.save({ defaultPath, filters });
   return prompt("Save to path:", defaultPath);

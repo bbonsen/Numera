@@ -15,6 +15,27 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 pub const DEFAULT_TIMEOUT: f64 = 60.0;
 /// The longest `timeout` an `eval` may ask for.
 pub const MAX_TIMEOUT: f64 = 3600.0;
+/// The most characters a tool returns (output, a variable); longer text is cut with a note.
+pub const MAX_TEXT: usize = 200_000;
+
+/// `text` cut to [`MAX_TEXT`] characters, with a note on how to get the rest.
+fn clip(mut text: String, how: &str) -> String {
+    if text.len() > MAX_TEXT {
+        let mut end = MAX_TEXT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let total = text.len();
+        text.truncate(end);
+        text.push_str(&format!("\n… cut: {total} characters in all. {how}"));
+    }
+    text
+}
+
+/// The `timeout` of a call (seconds), its default and largest value as for `eval`.
+fn limit_arg(args: &Json) -> f64 {
+    args.get("timeout").and_then(Json::as_f64).filter(|t| *t > 0.0).unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT)
+}
 
 pub struct Server {
     interp: Interpreter,
@@ -120,17 +141,19 @@ impl Server {
             },
             {
                 "name": "simulate",
-                "description": "Simulate a block-diagram model. `model` is the model JSON (object or string) or a path to a .nsim file. Returns recorded signals; `max_points` (default 200) limits the returned samples.",
+                "description": "Simulate a block-diagram model. `model` is the model JSON (object or string) or a path to a .nsim file. Returns recorded signals; `max_points` (default 200) limits the returned samples. Stops with an error after `timeout` seconds (default 60, at most 3600).",
                 "inputSchema": { "type": "object", "properties": {
                     "model": { "description": "Model JSON object, JSON string, or file path" },
-                    "max_points": { "type": "integer" }
+                    "max_points": { "type": "integer" },
+                    "timeout": { "type": "number", "description": "Seconds the simulation may run (default 60, at most 3600)" }
                 }, "required": ["model"] }
             },
             {
                 "name": "codegen",
                 "description": "Generate allocation-free C99 code (model.h, model.c and a host test main.c) from a block-diagram model. If the model has a `target` board, e.g. {\"board\": \"nucleo_f446re\"} (or stm32f4discovery, raspberry_pi_4), generate a complete firmware project with drivers for its hardware blocks.",
                 "inputSchema": { "type": "object", "properties": {
-                    "model": { "description": "Model JSON object, JSON string, or file path" }
+                    "model": { "description": "Model JSON object, JSON string, or file path" },
+                    "timeout": { "type": "number", "description": "Seconds code generation may take (default 60, at most 3600)" }
                 }, "required": ["model"] }
             }
         ])
@@ -171,7 +194,7 @@ impl Server {
         match name {
             "eval" => {
                 let code = args.get("code").and_then(Json::as_str).unwrap_or("");
-                let limit = args.get("timeout").and_then(Json::as_f64).filter(|t| *t > 0.0).unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
+                let limit = limit_arg(args);
                 let (mut out, err) = self.run_with_limit(code, limit);
                 for fig in self.interp.take_figures() {
                     self.figure_count += 1;
@@ -182,15 +205,24 @@ impl Server {
                         Err(e) => out.push_str(&format!("[figure could not be saved: {e}]\n")),
                     }
                 }
+                let how = "End statements with `;` and show a part of a large value, e.g. disp(x(1:10)).";
                 match err {
-                    None => text_result(if out.is_empty() { "(no output)".into() } else { out }, false),
-                    Some(e) => text_result(format!("{out}{e}"), true),
+                    None => text_result(if out.is_empty() { "(no output)".into() } else { clip(out, how) }, false),
+                    Some(e) => text_result(format!("{}{e}", clip(out, how)), true),
                 }
             }
             "get_variable" => {
                 let n = args.get("name").and_then(Json::as_str).unwrap_or("");
                 match self.interp.get_var(n) {
-                    Some(v) => text_result(value_to_json(v).to_string(), false),
+                    Some(v) => {
+                        let text = value_to_json(v).to_string();
+                        if text.len() > MAX_TEXT {
+                            let (r, c) = v.size();
+                            text_result(format!("`{n}` ({r}×{c} {}) is too large to return whole ({} characters); get a part with eval, e.g. {n}(1:100), or a summary such as size({n}), mean({n})", v.type_name(), text.len()), true)
+                        } else {
+                            text_result(text, false)
+                        }
+                    }
                     None => text_result(format!("no variable named `{n}`"), true),
                 }
             }
@@ -208,18 +240,33 @@ impl Server {
             }
             "simulate" => {
                 let max = args.get("max_points").and_then(Json::as_u64).unwrap_or(200).max(2) as usize;
-                match Self::model_arg(args).and_then(|m| numera_sim::simulate(&m)) {
+                let limit = limit_arg(args);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(limit);
+                let mut in_time = |_: &numera_sim::SimResult| std::time::Instant::now() < deadline;
+                let run = Self::model_arg(args).and_then(|m| numera_sim::simulate_observed(&m, &mut in_time)).map_err(|e| {
+                    if e == numera_sim::STOPPED { format!("Stopped after the time limit of {limit} s: give simulate a larger `timeout` (at most 3600 s), a shorter t_end or a larger dt") } else { e }
+                });
+                match run {
                     Ok(r) => {
                         let stride = r.t.len().div_ceil(max).max(1);
                         let pick = |v: &Vec<f64>| v.iter().step_by(stride).copied().collect::<Vec<_>>();
                         let signals: serde_json::Map<String, Json> = r.signals.iter().map(|(k, v)| (k.clone(), json!(pick(v)))).collect();
                         let finals: serde_json::Map<String, Json> = r.signals.iter().map(|(k, v)| (k.clone(), json!(v.last()))).collect();
-                        text_result(json!({ "t": pick(&r.t), "signals": signals, "final": finals, "samples_total": r.t.len() }).to_string(), false)
+                        let text = json!({ "t": pick(&r.t), "signals": signals, "final": finals, "samples_total": r.t.len() }).to_string();
+                        text_result(clip(text, "Ask for fewer `max_points`."), false)
                     }
                     Err(e) => text_result(e, true),
                 }
             }
-            "codegen" => match Self::model_arg(args).and_then(|m| numera_sim::generate(&m)) {
+            "codegen" => match Self::model_arg(args).and_then(|m| {
+                // on a thread of its own, so a model that makes it run too long cannot hang the server
+                let limit = limit_arg(args);
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(std::panic::catch_unwind(|| numera_sim::generate(&m)).unwrap_or_else(|_| Err("internal error in code generation (please report this)".into())));
+                });
+                rx.recv_timeout(std::time::Duration::from_secs_f64(limit)).unwrap_or_else(|_| Err(format!("code generation took longer than {limit} s and was abandoned")))
+            }) {
                 Ok(code) => {
                     let mut s = String::new();
                     for (n, body) in code.files {
@@ -251,7 +298,12 @@ impl Server {
                 let params = msg.get("params").cloned().unwrap_or(Json::Null);
                 let name = params.get("name").and_then(Json::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                Ok(self.call_tool(name, &args))
+                // a bug in one tool call answers with an error instead of ending the server (review AP-2)
+                Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.call_tool(name, &args)))
+                    .unwrap_or_else(|p| {
+                        let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+                        text_result(format!("internal error in Numera while running `{name}` (please report this): {why}. The session goes on."), true)
+                    }))
             }
             _ => Err(json!({ "code": -32601, "message": format!("method not found: {method}") })),
         };
@@ -307,6 +359,33 @@ mod tests {
         assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("x ="));
         let x: Json = serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert!((x["data"][0][0].as_f64().unwrap() - 0.8).abs() < 1e-12);
+    }
+
+    /// Review AP-2: a panic, a long simulation or a large value do not end or block the session.
+    #[test]
+    fn robust_against_panics_long_runs_and_large_values() {
+        let mut server = Server::new();
+        let call = |s: &mut Server, name: &str, args: Json| {
+            let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+            s.handle(&msg).expect("a reply")["result"].clone()
+        };
+        // interp3([]) panicked in 0.5.0; whether or not it still does, the session goes on
+        let _ = call(&mut server, "eval", json!({ "code": "interp3([])" }));
+        assert!(call(&mut server, "eval", json!({ "code": "y = 1 + 1" }))["content"][0]["text"].as_str().unwrap().contains('2'));
+        let model = json!({ "name": "slow", "t_end": 1e9, "dt": 1e-3, "solver": "euler", "blocks": [
+            { "id": "c", "type": "constant", "value": 1 }, { "id": "i", "type": "integrator" } ], "connections": [["c", "i"]] });
+        let start = std::time::Instant::now();
+        let r = call(&mut server, "simulate", json!({ "model": model, "timeout": 0.3 }));
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("time limit"), "{r}");
+        let _ = call(&mut server, "eval", json!({ "code": "big = rand(600);" }));
+        let r = call(&mut server, "get_variable", json!({ "name": "big" }));
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("too large"), "{r}");
+        let r = call(&mut server, "eval", json!({ "code": "disp(rand(600))" }));
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() < MAX_TEXT + 500 && text.contains("cut:"));
     }
 
     #[test]

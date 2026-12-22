@@ -52,6 +52,38 @@ async fn kernel(cmd: String, args: Json, state: tauri::State<'_, KernelHandle>) 
         .map_err(|e| e.to_string())?
 }
 
+/// Open an http(s) or mailto link in the system's browser or mail program (review SE-3).
+/// Other kinds of links are refused: notebooks come from anywhere.
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) || url.chars().any(char::is_control) {
+        return Err(format!("not opening {url}: only http, https and mailto links open outside Numera"));
+    }
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(windows)]
+    let mut cmd = {
+        // no shell in between, so nothing in the link is run as a command
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(&url).spawn().map(|_| ()).map_err(|e| format!("cannot open {url}: {e}"))
+}
+
+/// Whether a window may show this address: the app's own pages only. Anything else (a link
+/// in a notebook) opens in the system browser instead of replacing the app (review SE-3).
+fn own_page(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" | "asset" | "about" | "data" | "blob" => true,
+        "http" | "https" => matches!(url.host_str(), Some("tauri.localhost" | "ipc.localhost" | "localhost" | "127.0.0.1")),
+        _ => false,
+    }
+}
+
 /// Menu item ids starting with this show or hide a part of the window; the rest of the id
 /// is the setting in `ui/settings.js` that holds its state.
 const PANE_PREFIX: &str = "pane:";
@@ -372,6 +404,17 @@ fn main() {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("links")
+                .on_navigation(|_, url| {
+                    if own_page(url) {
+                        return true;
+                    }
+                    let _ = open_external(url.to_string());
+                    false
+                })
+                .build(),
+        )
         .menu(build_menu)
         // Plot windows do not outlive the main window.
         .on_window_event(|window, event| {
@@ -411,10 +454,19 @@ fn main() {
             queue_opened(app.handle(), files);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![kernel, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window, take_opened_files])
+        .invoke_handler(tauri::generate_handler![kernel, open_external, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window, take_opened_files])
         .build(tauri::generate_context!())
         .expect("error while starting Numera")
         .run(|_app, _event| {
+            // Quit (⌘Q) goes through the main window's close request, which asks about
+            // unsaved work (ui/app.js); the window, once closed, ends the app with a code
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &_event {
+                if let Some(main) = _app.get_webview_window("main") {
+                    api.prevent_exit();
+                    let _ = main.close();
+                    return;
+                }
+            }
             // macOS hands over double-clicked files as an event
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             if let tauri::RunEvent::Opened { urls } = _event {

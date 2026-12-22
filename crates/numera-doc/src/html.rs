@@ -114,7 +114,8 @@ pub fn references(bib: &Bibliography, n: &Numbering) -> String {
             .map(|r| match r {
                 bib::Run::Plain(t) => esc(&t),
                 bib::Run::Italic(t) => format!("<em>{}</em>", esc(&t)),
-                bib::Run::Link(u) => format!("<a href=\"{0}\">{0}</a>", esc(&u)),
+                bib::Run::Link(u) if crate::safe_url(&u).is_some() => format!("<a href=\"{0}\">{0}</a>", esc(&u)),
+                bib::Run::Link(u) => esc(&u),
             })
             .collect();
         let _ = writeln!(o, "<p id=\"ref-{}\" class=\"reference\">{}{body}</p>", esc(&key), esc(&before));
