@@ -1,15 +1,17 @@
 # World outline for maps
 
-`world.txt` is the land under `geoplot`, `geoscatter` and `geodensityplot` (read by
-`plot/geo.rs`). It is written by `scripts/world-outline.py`:
+`world.txt` is the land, coastlines and country borders under `geoplot`, `geoscatter` and
+`geodensityplot` (read by `plot/geo.rs`).
 
-- With no arguments, the script writes a coarse outline of the continents and large
-  islands, drawn by hand for Numera (about 1000 points, no country borders). It is
-  released under the project's licence. It is meant for maps of the world or of a
-  continent; coastlines are rough at the scale of a single country.
-- Given Natural Earth's 1:110m `ne_110m_land.geojson` and
-  `ne_110m_admin_0_boundary_lines_land.geojson` (public domain,
-  https://www.naturalearthdata.com), it converts those instead, with country borders.
+It is made with Natural Earth (https://www.naturalearthdata.com), which is in the public
+domain: the 1:110m `ne_110m_land.geojson` and `ne_110m_admin_0_boundary_lines_land.geojson`
+from https://github.com/nvkelso/natural-earth-vector (folder `geojson`), converted with
+
+    python3 scripts/world-outline.py ne_110m_land.geojson ne_110m_admin_0_boundary_lines_land.geojson
+
+(points rounded to 0.01°, simplified at 0.05°). Run without arguments, the script writes a
+coarse hand-drawn land outline instead, which needs no download.
 
 Format: one shape per line, `L` (land ring) or `B` (border line), then `lon lat` pairs in
 hundredths of a degree, each relative to the previous point (the first relative to 0 0).
+Lines starting with `#` are comments.

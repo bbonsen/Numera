@@ -170,7 +170,7 @@ fn range(v: &Value, what: &str, limit: f64) -> Result<(f64, f64)> {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "geoplot",
-        "geoplot(lat, lon) — a line on a map (latitude first, degrees), over a coarse outline of the land;\n  line specs and options as plot: geoplot(lat, lon, \"r-o\", \"LineWidth\", 2); several lines: geoplot(lat1, lon1, lat2, lon2).\n  Map options: \"Projection\", \"equirectangular\" (default) | \"mercator\"; \"Basemap\", \"countries\" (default) | \"coastlines\" | \"none\".\n  geoplot(S) draws the shapes of readgeojson(\"file.geojson\").",
+        "geoplot(lat, lon) — a line on a map (latitude first, degrees), over land, coastlines and country borders (Natural Earth 1:110m);\n  line specs and options as plot: geoplot(lat, lon, \"r-o\", \"LineWidth\", 2); several lines: geoplot(lat1, lon1, lat2, lon2).\n  Map options: \"Projection\", \"equirectangular\" (default) | \"mercator\"; \"Basemap\", \"countries\" (default) | \"coastlines\" | \"none\".\n  geoplot(S) draws the shapes of readgeojson(\"file.geojson\").",
         |it, a, _| {
             let (a, o) = take_map_options(a)?;
             let fig = match a.first() {
@@ -254,7 +254,7 @@ pub fn register(it: &mut Interpreter) {
     }
     it.register(
         "geobasemap",
-        "geobasemap name — what the current map shows under its data: \"countries\" (land and coastlines, with borders when the outline has them),\n  \"coastlines\" or \"none\";\n  geobasemap() returns the current one",
+        "geobasemap name — what the current map shows under its data: \"countries\" (land, coastlines and borders),\n  \"coastlines\" or \"none\";\n  geobasemap() returns the current one",
         |it, a, _| {
             let f = it.current_axes()?;
             let Some(g) = &mut f.geo else {

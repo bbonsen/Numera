@@ -20,3 +20,8 @@ Third-party software
 Numera is built on open-source Rust crates and JavaScript packages, each under its own licence;
 see Cargo.lock and package-lock.json for the full list. The desktop app bundles KaTeX
 (MIT licence) for typesetting math.
+
+Map data
+--------
+The land, coastlines and country borders under maps (crates/numera-core/src/plot/geodata/world.txt)
+are made with Natural Earth (https://www.naturalearthdata.com), which is in the public domain.

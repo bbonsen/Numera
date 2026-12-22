@@ -8,10 +8,9 @@
 //! under the data. The interactive readout gets the projection through the axes marker
 //! (`data-time="lon lat"` or `"lon mercator"`).
 //!
-//! The outline (`geodata/world.txt`) is written by `scripts/world-outline.py`: a coarse
-//! outline of the land drawn by hand for Numera, without country borders; the script
-//! can also convert Natural Earth's 1:110m land and border files (public domain) into
-//! the same format, which then gives borders too.
+//! The outline (`geodata/world.txt`) is made with Natural Earth's 1:110m land and
+//! country boundary lines (public domain, naturalearthdata.com), simplified by
+//! `scripts/world-outline.py`.
 
 use super::layer::{Layer, Pixels, Raster};
 use super::{Axes, Figure};
@@ -73,7 +72,7 @@ impl Projection {
 /// What is drawn under the data.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Basemap {
-    /// Land, coastlines and country borders (when the outline has borders).
+    /// Land, coastlines and country borders.
     #[default]
     Countries,
     /// Land and coastlines only.
@@ -119,7 +118,7 @@ pub struct World {
 
 /// The bundled outline: one shape per line, `L` (land ring) or `B` (border line), then
 /// points as `lon lat` pairs in hundredths of a degree, each relative to the one before
-/// (the first relative to 0 0).
+/// (the first relative to 0 0). Other lines (`#` comments) are skipped.
 static WORLD_TXT: &str = include_str!("geodata/world.txt");
 
 pub fn world() -> &'static World {
@@ -416,7 +415,7 @@ mod tests {
     #[test]
     fn world_outline_parses() {
         let w = world();
-        assert!(w.land.len() >= 40, "{} land rings", w.land.len());
+        assert!(w.land.len() > 100 && w.borders.len() > 300, "{} land rings, {} borders", w.land.len(), w.borders.len());
         assert!(w.land.iter().flatten().all(|&(x, y)| (-180.0..=180.0).contains(&x) && (-90.0..=90.0).contains(&y)));
     }
 }

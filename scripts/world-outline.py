@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """Writes crates/numera-core/src/plot/geodata/world.txt, the world outline under maps.
 
+    python3 scripts/world-outline.py ne_110m_land.geojson ne_110m_admin_0_boundary_lines_land.geojson
     python3 scripts/world-outline.py                      # the coarse outline below
-    python3 scripts/world-outline.py LAND.geojson [BORDERS.geojson]
 
-With no arguments it writes the coarse outline in this file: land drawn by hand for
-Numera (continents and large islands, a few hundred points; no country borders). It is
-released under the project's licence.
+The bundled outline is made the first way, from Natural Earth's 1:110m land and country
+boundary lines (public domain, https://www.naturalearthdata.com; the GeoJSON files are in
+https://github.com/nvkelso/natural-earth-vector, folder geojson). Points are rounded to
+0.01 degrees and simplified (Douglas-Peucker, 0.05 degrees).
 
-With GeoJSON files it converts them instead: Natural Earth's 1:110m `ne_110m_land` and
-`ne_110m_admin_0_boundary_lines_land` (public domain, naturalearthdata.com) are the
-intended input. Points are rounded to 0.01 degrees and simplified (Douglas-Peucker,
-0.05 degrees).
+With no arguments it writes the coarse outline in this file instead: land drawn by hand
+for Numera (continents and large islands, about 1000 points; no country borders), released
+under the project's licence. It is a fallback that needs no download.
 
 Format: one shape per line, "L" (a land ring) or "B" (a border line), then the points as
 "lon lat" pairs in hundredths of a degree, each relative to the one before (the first
-relative to 0 0). Read by plot/geo.rs.
+relative to 0 0); lines starting with "#" are comments. Read by plot/geo.rs.
 """
 import json
 import os
@@ -249,9 +249,11 @@ def main():
     if len(sys.argv) > 1:
         land = from_geojson(sys.argv[1])
         borders = from_geojson(sys.argv[2]) if len(sys.argv) > 2 else []
+        source = "# Made with Natural Earth (public domain, naturalearthdata.com): 1:110m land and country boundary lines, simplified by scripts/world-outline.py."
     else:
         land, borders = list(COARSE.values()), []
-    lines = [encode("L", p) for p in land] + [encode("B", p) for p in borders]
+        source = "# A coarse outline of the land drawn by hand for Numera (scripts/world-outline.py)."
+    lines = [source] + [encode("L", p) for p in land] + [encode("B", p) for p in borders]
     with open(OUT, "w") as f:
         f.write("\n".join(lines) + "\n")
     print(f"{OUT}: {len(land)} land rings, {len(borders)} border lines, {sum(map(len, land + borders))} points")
