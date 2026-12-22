@@ -155,6 +155,7 @@ impl Interpreter {
         crate::units::register(&mut it);
         crate::stats::register_all(&mut it);
         crate::everyday::register(&mut it);
+        crate::everyday_numeric::register(&mut it);
         crate::optim::register(&mut it);
         crate::numtype::register(&mut it);
         crate::sparse::cmds::register(&mut it);

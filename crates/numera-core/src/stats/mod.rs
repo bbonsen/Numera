@@ -47,7 +47,7 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
         // grouped data and tests (groups.rs)
         "histc" => 3,
         "grpstats" => 5,
-        "anova1" => 3,
+        "anova1" | "kruskalwallis" => 3,
         "accumarray" => 6,
         "ttest" | "ttest2" | "ranksum" | "signrank" | "anovan" => return Some(None),
         // sets

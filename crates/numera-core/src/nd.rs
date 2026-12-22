@@ -508,10 +508,16 @@ pub(crate) fn register(it: &mut crate::Interpreter) {
 /// The pages of an N-D array, `name(:,:,k) = …` each, as Octave shows them. `cell`
 /// formats one number; all pages share one column width.
 pub fn display_pages(m: &Matrix, name: &str, cell: impl Fn(f64) -> String) -> String {
-    use std::fmt::Write;
     let cells: Vec<String> = m.data.iter().map(|&x| cell(x)).collect();
+    display_page_cells(&m.dims(), &cells, name)
+}
+
+/// Page display of an N-D array whose elements are already text (complex values too),
+/// in column-major order.
+pub fn display_page_cells(dims: &[usize], cells: &[String], name: &str) -> String {
+    use std::fmt::Write;
     let width = cells.iter().map(|s| s.chars().count()).max().unwrap_or(1);
-    let dims = m.dims();
+    let dims = dims.to_vec();
     let (r, c) = (dims[0], dims[1]);
     let page = r * c;
     let npages: usize = dims[2..].iter().product();
