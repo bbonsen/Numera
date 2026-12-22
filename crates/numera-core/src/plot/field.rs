@@ -40,6 +40,12 @@ fn triangles(f: &Field) -> Vec<[P; 3]> {
     out
 }
 
+/// The level lines of a contour plot as pieces, per level (`contour3`).
+pub(crate) fn level_lines(f: &Field) -> Vec<(f64, Vec<(P, P)>)> {
+    let tris = triangles(f);
+    f.levels().into_iter().map(|l| (l, tris.iter().filter_map(|t| level_segment(t, l)).collect())).collect()
+}
+
 fn lerp(a: P, b: P, level: f64) -> P {
     let t = (level - a.2) / (b.2 - a.2);
     (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1), level)
@@ -76,8 +82,8 @@ fn level_segment(t: &[P; 3], level: f64) -> Option<(P, P)> {
     (pts.len() == 2).then(|| (pts[0], pts[1]))
 }
 
-pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String, cmap: &Colormap) {
-    let (lo, hi) = f.zrange();
+pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String, cmap: &Colormap, clim: Option<(f64, f64)>) {
+    let (lo, hi) = clim.unwrap_or_else(|| f.zrange());
     let norm = |v: f64| (v - lo) / (hi - lo);
     match f.kind {
         FieldKind::Image => {
@@ -216,6 +222,12 @@ pub(crate) fn colorbar(s: &mut String, cb: &Colorbar, x: f64, top: f64, h: f64, 
             fmt_tick(t)
         );
     }
+}
+
+/// The colorbar's label, turned to run upwards along its right side.
+pub(crate) fn colorbar_label(s: &mut String, label: &str, x: f64, top: f64, h: f64) {
+    let t = format!("translate({:.1} {:.1}) rotate(-90)", x + 62.0, top + h / 2.0);
+    s.push_str(&crate::tex::svg_label(label, &t, 12.0, crate::tex::Anchor::Middle, "nm:ink", ""));
 }
 
 #[cfg(test)]

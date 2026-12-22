@@ -175,6 +175,9 @@ pub fn edit(f: &mut Figure, args: &Json) -> Result<bool, String> {
             }
         }
         let n = p.series.len();
+        // the colours the dialog showed: one left as it was keeps following the palette,
+        // the colormap or the values
+        let shown: Vec<String> = (0..n).map(|i| p.series_color(i)).chain((0..p.curves().len()).map(|k| p.curve_color(k))).collect();
         p.styles.resize(p.styles.len().max(n), Style::default());
         let mut styles: Vec<&mut Style> = p.styles.iter_mut().take(n).chain(p.layers.iter_mut().flat_map(|l| match l {
             Layer::Surface(sf) => sf.curves.iter_mut().map(|c| &mut c.style).collect(),
@@ -184,7 +187,10 @@ pub fn edit(f: &mut Figure, args: &Json) -> Result<bool, String> {
             let Some(st) = styles.get_mut(i) else { break };
             let st: &mut Style = st;
             if let Some(c) = s.get("color").and_then(Json::as_str) {
-                st.color = Some(parse_color(c).ok_or_else(|| format!("not a colour: {c}"))?);
+                let c = parse_color(c).ok_or_else(|| format!("not a colour: {c}"))?;
+                if shown.get(i).and_then(|s| parse_color(s)).as_ref() != Some(&c) {
+                    st.color = Some(c);
+                }
             }
             if let Some(d) = s.get("dash").and_then(Json::as_str) {
                 st.dash = Some(parse_dash(d).ok_or_else(|| format!("not a line style: {d}"))?);
@@ -381,6 +387,25 @@ pub fn light_svg(svg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Apply in the Edit dialog with the colours it showed leaves them as they were: contour3
+    /// levels keep their colours from the colormap; a changed colour is set.
+    #[test]
+    fn edit_keeps_colours_that_were_not_changed() {
+        let mut it = numera_core::Interpreter::new();
+        it.eval("[X, Y] = meshgrid(linspace(-1, 1, 20)); contour3(X, Y, X.^2 + Y.^2, [0.5 1])").unwrap();
+        let mut f = it.figures.last().unwrap().clone();
+        let mut args = props(&f);
+        let shown: Vec<String> = f.curves().iter().enumerate().map(|(k, _)| f.curve_color(k)).collect();
+        assert_ne!(shown[0], shown[1], "two levels, two colours");
+        let panel = &mut args["panels"][0];
+        panel["zlim"] = json!([0.0, 1.0]);
+        panel["series"][1]["color"] = json!("#ff0000");
+        edit(&mut f, &json!({"panels": args["panels"]})).unwrap();
+        let curves = f.curves();
+        assert_eq!(curves[0].style.color, None);
+        assert_eq!(curves[1].style.color.as_deref(), Some("#ff0000"));
+    }
 
     #[test]
     fn base64_matches_the_standard() {

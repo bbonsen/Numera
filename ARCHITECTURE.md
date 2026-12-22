@@ -771,7 +771,7 @@ functions in `imaging.rs`.
 
 - Plot types: `plot`, `scatter`, `bar`, `stairs`, `area`, `stem`, `semilogx/y`, `loglog`,
   `histogram` (+ `histcounts`), `errorbar`, `pie`, `boxplot`, `contour`, `contourf`, `imagesc`,
-  `heatmap`, `surf`, `mesh`, `plot3`, `scatter3`, `quiver`, `polarplot`, and `bode`/`nyquist`/`rlocus`/`step` from the
+  `heatmap`, `surf`, `mesh`, `plot3`, `scatter3`, `quiver`, `quiver3`, `contour3`, `triplot`, `trisurf`, `trimesh`, `polarplot`, and `bode`/`nyquist`/`rlocus`/`step` from the
   control toolbox.
 - Figure options as name/value pairs or commands: `title`, `xlabel`, `ylabel`, `legend` (+
   `"location"`), `grid`, `xlim`, `ylim`, `zlim` (`[lo hi]` or `"auto"`; on `surf`/`mesh` they
@@ -784,7 +784,11 @@ functions in `imaging.rs`.
 - 3-D: `Layer::Surface` is a 3-D scene: an optional grid (`surf`/`mesh`) and `curves`
   (`Curve3`: `plot3` lines, `scatter3` points with sizes and values). Every 3-D layer of a
   figure (under `hold on`) is drawn in one box; faces, line pieces and markers are sorted far
-  to near together.
+  to near together. With `tri` set (`trisurf`, `trimesh`), x/y/z are points and the faces are
+  those triangles. `quiver3` and `contour3` are curves: arrows and level lines as pieces split
+  by NaN, a contour level's colour coming from its one value. `Figure::clim` fixes the colour
+  scale of every layer (passed to the 2-D draw functions and used in 3-D); `clabel` labels
+  the colorbar.
 - Line handles (`plot_handles.rs`): `h = plot(…)` gives one number per line, the figure's number
   + k/10000, so `figure(h)`/`saveas(h, …)` still work. `PlotState::handles` maps each to its
   figure, subplot cell and series, layer or 3-D curve, with a fingerprint of the line's data:

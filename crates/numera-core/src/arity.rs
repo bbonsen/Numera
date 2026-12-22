@@ -42,8 +42,8 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "genpath" | "savepath" | "doc" => 1,
         "pkg" => return Some(None),
         // image colour scales and files, maps (imaging.rs, geo_cmds.rs, numera-data)
-        "colorbar" | "imfinfo" | "readgeojson" | "geobasemap" => 1,
-        "geolimits" => 2,
+        "imfinfo" | "readgeojson" | "geobasemap" => 1,
+        "geolimits" | "colorbar" => 2,
         "georasterinfo" => 1,
         "geotiffwrite" => 3,
         "fill" | "addCustomBasemap" => return Some(None),
@@ -89,7 +89,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         | "angle" | "isreal" | "iscomplex" | "fieldnames" | "isstruct" | "struct2cell" | "iscell" | "iscellstr" | "num2cell" | "cell2mat" | "rethrow" |
         "string" | "isstring" | "upper" | "lower" | "strtrim" | "strlength" | "str2double" | "which" | "milliseconds" | "seconds" | "minutes" | "hours" |
         "days" | "years" | "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday" | "posixtime" | "tzoffset" | "timezones" | "datenum" | "exceltime" | "isdatetime" |
-        "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "title" | "xlabel" | "ylabel" | "zlabel" | "xlim" | "ylim" | "zlim" | "hold" |
+        "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "title" | "xlabel" | "ylabel" | "zlabel" | "xlim" | "ylim" | "zlim" | "clim" | "caxis" | "hold" |
         "grid" | "str2sym" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "double" | "sym2poly" | "isAlways" | "assumptions" |
         "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "stepinfo" | "margin" | "piddata" | "pidstddata" |
         "hsvd" | "allmargin" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "sinint" | "cosint" | "ischar" | "isfinite" | "isinf" | "digits" |
@@ -175,7 +175,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "horzcat" | "sprintf" | "fprintf" | "printf" | "error" | "feval" | "clear" | "struct" | "cellfun" | "arrayfun" | "isequal" | "deal" | "strcat" |
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
         "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
-        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "plot3" | "scatter3" | "quiver" | "figure" | "close" | "legend" | "axis" | "set" | "get" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
+        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "plot3" | "scatter3" | "quiver" | "quiver3" | "contour3" | "triplot" | "trisurf" | "trimesh" | "figure" | "close" | "legend" | "axis" | "set" | "get" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
         | "char" | "containers.Map" | "global" | "persistent" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
         "blkdiag" | "kron" => return Some(None),
         "compose" | "textscan" => return Some(None),

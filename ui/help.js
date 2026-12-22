@@ -40,7 +40,7 @@
     ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr resample butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver polarplot fill colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel zlabel legend grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh polarplot fill colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel zlabel legend grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
@@ -542,6 +542,20 @@ zlabel("turns"); zlim([0 2.5])</pre>
 with sizes (areas in points²) and one colour or a value per point. They share the box with <code>surf</code> and
 <code>mesh</code> under <code>hold on</code>; drag the plot in the app to turn it, and set its limits with <code>xlim</code>,
 <code>ylim</code>, <code>zlim</code> or in the Edit plot dialog, which lists its lines too.</p>
+<h3>Triangles, arrows and level lines in 3-D</h3>
+<pre class="ex" data-fig="plots-trisurf">rng(4); x = 2*rand(200, 1) - 1; y = 2*rand(200, 1) - 1;
+T = delaunay(x, y);
+trisurf(T, x, y, exp(-3*(x.^2 + y.^2)))
+colorbar("Label", "height"); clim([0 0.8])</pre>
+<p><code>T = delaunay(x, y)</code> gives triangles as rows of point numbers. <code>triplot(T, x, y)</code> draws their edges
+in the plane, <code>trisurf(T, x, y, z)</code> a surface of them coloured by height, and <code>trimesh(T, x, y, z)</code> a
+wire frame. <code>quiver3(x, y, z, u, v, w)</code> draws arrows in space, scaled so the longest is about the spacing
+of the points (a 7th argument multiplies that; 0 keeps the lengths as given). <code>contour3(X, Y, Z, n)</code> draws
+the level lines at their heights, each in its level's colour.</p>
+<p>Colour scales: <code>clim([lo hi])</code> (or <code>caxis</code>) fixes the range the colormap spans, for images,
+contours, surfaces and points coloured by value; values outside take the end colours, and
+<code>clim("auto")</code> goes back. <code>colorbar("Label", "T (°C)")</code> labels the scale and <code>colorbar off</code>
+hides it, in 3-D too.</p>
 <h3>Numbered figures</h3>
 <p>As in MATLAB, <code>figure(n)</code> makes figure n current, creating it if there is none, and the next
 <code>plot</code>, <code>xlabel</code>, <code>title</code>, <code>subplot</code> or <code>legend</code> draws into it: a new

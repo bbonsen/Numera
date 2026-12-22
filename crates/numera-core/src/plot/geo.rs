@@ -541,7 +541,7 @@ pub mod tiles {
         if let Some(rgba) = compose(&t, proj, (x0, x1), (y0, y1), w, h) {
             let (dx, dy) = ((x1 - x0) / w as f64, (y1 - y0) / h as f64);
             let r = Raster { width: w, height: h, pixels: Pixels::Rgba(rgba), x: (x0 + dx / 2.0, x1 - dx / 2.0), y: (y1 - dy / 2.0, y0 + dy / 2.0), colorbar: false };
-            crate::plot::raster::draw(&r, ax, s, &crate::plot::Colormap::default());
+            crate::plot::raster::draw(&r, ax, s, &crate::plot::Colormap::default(), None);
         }
         if !t.attribution.is_empty() {
             let _ = write!(

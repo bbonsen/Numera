@@ -58,7 +58,7 @@ pub fn base64(data: &[u8]) -> String {
 }
 
 /// Draw the image over its cells: pixel (r, c) covers the cell around (x[c], y[r]).
-pub(crate) fn draw(r: &Raster, ax: &Axes, s: &mut String, cmap: &Colormap) {
+pub(crate) fn draw(r: &Raster, ax: &Axes, s: &mut String, cmap: &Colormap, clim: Option<(f64, f64)>) {
     if r.width == 0 || r.height == 0 {
         return;
     }
@@ -88,6 +88,7 @@ pub(crate) fn draw(r: &Raster, ax: &Axes, s: &mut String, cmap: &Colormap) {
             &scaled
         }
         Pixels::Scaled { values, lo, hi } => {
+            let (lo, hi) = clim.unwrap_or((*lo, *hi));
             let span = if hi > lo { hi - lo } else { 1.0 };
             scaled = values
                 .iter()

@@ -435,7 +435,8 @@ fn labels(s: &str) -> Vec<String> {
 
 const OPTION_KEYS: &[&str] = &[
     "title", "xlabel", "ylabel", "zlabel", "legend", "grid", "location", "legendlocation", "xlim", "ylim", "zlim", "axis", "size", "color", "linestyle", "marker", "markersize",
-    "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale", "colormap", "bandwidth", "displayname", "theme",
+    "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale", "colormap", "bandwidth", "displayname", "theme", "clim",
+    "colorbarlabel",
 ];
 
 fn parse_theme(v: &Value) -> Result<crate::plot::Theme> {
@@ -539,6 +540,8 @@ pub(crate) fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<b
         "xlim" => fig.xlim = limits_of(&in_axis_unit(val, &fig.xunit, "x")?, "xlim")?,
         "ylim" => fig.ylim = limits_of(&in_axis_unit(val, &fig.yunit, "y")?, "ylim")?,
         "zlim" => fig.zlim = limits_of(val, "zlim")?,
+        "clim" => fig.clim = limits_of(val, "clim")?,
+        "colorbarlabel" => fig.clabel = Some(str_of(val, "the colorbar label")?),
         "markersize" => {
             let m = marker_size_of(val)?;
             style_all(fig, |st| st.marker_size = Some(m));
@@ -1586,9 +1589,18 @@ fn scatter3_figure(a: Vec<Value>) -> Result<Figure> {
         None => vec![],
     };
     let mut values = vec![];
+    let mut rgb = vec![];
     if let Some(c) = nums.get(4) {
         let m = c.to_matrix()?;
-        if m.numel() == n && !(m.rows == 1 && m.cols == 3 && n != 3) {
+        if m.rows == n && m.cols == 3 && n > 1 && !is_text(c) {
+            // one RGB row per point, 0–1
+            rgb = (0..n)
+                .map(|r| {
+                    let ch = |k: usize| (m.get(r, k).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    format!("#{:02x}{:02x}{:02x}", ch(0), ch(1), ch(2))
+                })
+                .collect();
+        } else if m.numel() == n && !(m.rows == 1 && m.cols == 3 && n != 3) {
             values = m.data;
         } else {
             color = Some(colors_of(c)?.into_iter().next().map(|c| c.0).ok_or_else(|| Error::msg("give one colour or one value per point"))?);
@@ -1607,7 +1619,7 @@ fn scatter3_figure(a: Vec<Value>) -> Result<Figure> {
     let mut out = curves_from_series(fig, vec![z], &a[i..], false)?;
     if let Some(Layer::Surface(sf)) = out.layers.last_mut() {
         let c = &mut sf.curves[0];
-        (c.sizes, c.values, c.filled) = (sizes, values, filled);
+        (c.sizes, c.values, c.rgb, c.filled) = (sizes, values, rgb, filled);
     }
     Ok(out)
 }
@@ -1616,7 +1628,7 @@ fn surface(a: Vec<Value>, mesh: bool) -> Result<Figure> {
     let split = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
     let data: Vec<Matrix> = a[..split].iter().map(Value::to_matrix).collect::<Result<_>>()?;
     let (x, y, z) = grid_args(&data)?;
-    let mut sf = Surface { x, y, z, mesh, az: -37.5, el: 30.0, curves: vec![] };
+    let mut sf = Surface { x, y, z, mesh, az: -37.5, el: 30.0, ..Default::default() };
     let mut fig = Figure::default();
     apply_options(&mut fig, &a[split..], |_, key, val| {
         if key == "view" {
@@ -1626,6 +1638,191 @@ fn surface(a: Vec<Value>, mesh: bool) -> Result<Figure> {
         Ok(false)
     })?;
     fig.layers.push(Layer::Surface(sf));
+    Ok(fig)
+}
+
+/// Triangles `T` (m×3, rows of 1-based point numbers, as `delaunay` gives them) for `n` points.
+fn triangles_of(v: &Value, n: usize) -> Result<Vec<[usize; 3]>> {
+    let t = v.to_matrix()?;
+    if t.cols != 3 {
+        return Err(Error::msg(format!("the triangles must be an m×3 matrix of point numbers, got {}×{}", t.rows, t.cols)).hint("T = delaunay(x, y) gives them"));
+    }
+    (0..t.rows)
+        .map(|r| {
+            let k = |c: usize| -> Result<usize> {
+                let v = t.get(r, c);
+                if v.fract() != 0.0 || v < 1.0 || v > n as f64 {
+                    return Err(Error::msg(format!("triangle {} names point {}, but there are {n} points", r + 1, crate::value::fmt_num(v))));
+                }
+                Ok(v as usize - 1)
+            };
+            Ok([k(0)?, k(1)?, k(2)?])
+        })
+        .collect()
+}
+
+/// The numbers before the first text argument, and where the text starts.
+fn leading_numbers(a: &[Value]) -> Result<(Vec<Matrix>, usize)> {
+    let split = a.iter().position(is_text).unwrap_or(a.len());
+    Ok((a[..split].iter().map(Value::to_matrix).collect::<Result<_>>()?, split))
+}
+
+/// A line spec right after the data (`triplot(T, x, y, "r-")`), then options.
+fn spec_then_options(a: &[Value], at: usize) -> (Option<Style>, usize) {
+    match a.get(at) {
+        Some(Value::Str(s) | Value::Char(s)) if !is_option_key(s) && !s.eq_ignore_ascii_case("view") => match parse_linespec(s) {
+            Some(st) => (Some(st), at + 1),
+            None => (None, at),
+        },
+        _ => (None, at),
+    }
+}
+
+/// `triplot(T, x, y, spec, options)`: the edges of the triangles, as one line.
+fn triplot(a: Vec<Value>) -> Result<Figure> {
+    let (d, split) = leading_numbers(&a)?;
+    let [t, x, y] = d.as_slice() else {
+        return Err(Error::msg("give triplot(T, x, y)").hint("x = rand(20, 1); y = rand(20, 1); triplot(delaunay(x, y), x, y)"));
+    };
+    if x.numel() != y.numel() {
+        return Err(Error::msg(format!("x and y must have the same number of points ({} and {})", x.numel(), y.numel())));
+    }
+    let tri = triangles_of(&Value::Num(t.clone()), x.numel())?;
+    // each edge once, pieces apart (NaN breaks the line)
+    let mut edges: Vec<(usize, usize)> = tri.iter().flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]).map(|(a, b)| (a.min(b), a.max(b))).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let (mut ex, mut ey) = (Vec::with_capacity(3 * edges.len()), Vec::with_capacity(3 * edges.len()));
+    for (p, q) in edges {
+        ex.extend([x.data[p], x.data[q], f64::NAN]);
+        ey.extend([y.data[p], y.data[q], f64::NAN]);
+    }
+    let (spec, at) = spec_then_options(&a, split);
+    let mut fig = Figure { axis_equal: true, ..Default::default() };
+    fig.series.push(Series { x: ex, y: ey, label: None, kind: PlotKind::Line });
+    fig.styles.push(spec.unwrap_or_default());
+    apply_options(&mut fig, &a[at..], no_extra)?;
+    Ok(fig)
+}
+
+/// `trisurf(T, x, y, z)` / `trimesh(T, x, y[, z])`: a surface of triangles.
+fn trisurf(a: Vec<Value>, mesh: bool) -> Result<Figure> {
+    let name = if mesh { "trimesh" } else { "trisurf" };
+    let (d, split) = leading_numbers(&a)?;
+    let (t, x, y, z) = match d.as_slice() {
+        [t, x, y, z] => (t, x, y, z.data.clone()),
+        [t, x, y] if mesh => (t, x, y, vec![0.0; x.numel()]),
+        _ => return Err(Error::msg(format!("give {name}(T, x, y, z)")).hint(format!("x = rand(30, 1); y = rand(30, 1); {name}(delaunay(x, y), x, y, x .* y)"))),
+    };
+    let n = x.numel();
+    if y.numel() != n || z.len() != n {
+        return Err(Error::msg(format!("x, y and z must have the same number of points ({n}, {} and {})", y.numel(), z.len())));
+    }
+    let tri = triangles_of(&Value::Num(t.clone()), n)?;
+    let mut sf = Surface { x: x.data.clone(), y: y.data.clone(), z, mesh, az: -37.5, el: 30.0, tri, ..Default::default() };
+    let mut fig = Figure::default();
+    apply_options(&mut fig, &a[split..], |_, key, val| {
+        if key == "view" {
+            (sf.az, sf.el) = pair(val, "view")?;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    fig.layers.push(Layer::Surface(sf));
+    Ok(fig)
+}
+
+/// `quiver3(x, y, z, u, v, w[, scale], spec, options)`: arrows in space, as one line of
+/// pieces (shaft and two barbs each).
+fn quiver3(a: Vec<Value>) -> Result<Figure> {
+    let (d, split) = leading_numbers(&a)?;
+    let (m, scale) = match d.len() {
+        6 => (&d[..], 1.0),
+        7 => (&d[..6], d[6].as_scalar().ok_or_else(|| Error::msg("the scale must be a number"))?),
+        _ => return Err(Error::msg("give quiver3(x, y, z, u, v, w) or quiver3(x, y, z, u, v, w, scale)").hint("[X, Y] = meshgrid(-1:0.5:1); quiver3(X, Y, 0*X, -Y, X, 0.5 + 0*X)")),
+    };
+    let n = m[0].numel();
+    if m.iter().any(|v| v.numel() != n) {
+        let sizes: Vec<String> = m.iter().map(|v| v.numel().to_string()).collect();
+        return Err(Error::msg(format!("x, y, z, u, v and w must have the same number of elements (got {})", sizes.join(", "))));
+    }
+    let at = |k: usize, i: usize| m[k].data[i];
+    // automatic scale: the longest arrow about as long as the spacing between points
+    let span = |k: usize| {
+        let (lo, hi) = m[k].data.iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+        if hi > lo { hi - lo } else { 0.0 }
+    };
+    let diag = (span(0).powi(2) + span(1).powi(2) + span(2).powi(2)).sqrt();
+    let longest = (0..n).map(|i| (at(3, i).powi(2) + at(4, i).powi(2) + at(5, i).powi(2)).sqrt()).filter(|v| v.is_finite()).fold(0.0, f64::max);
+    let factor = if scale <= 0.0 || longest == 0.0 || diag == 0.0 {
+        1.0
+    } else {
+        scale * 0.9 * diag / (n as f64).cbrt().max(1.0) / longest
+    };
+    let (mut xs, mut ys, mut zs) = (Vec::with_capacity(8 * n), Vec::with_capacity(8 * n), Vec::with_capacity(8 * n));
+    for i in 0..n {
+        let p = [at(0, i), at(1, i), at(2, i)];
+        let d = [at(3, i) * factor, at(4, i) * factor, at(5, i) * factor];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !(len.is_finite() && p.iter().all(|v| v.is_finite())) || len == 0.0 {
+            continue;
+        }
+        let tip = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+        // barbs in the plane of the arrow and the vertical (or the x axis for an upright arrow)
+        let u = [d[0] / len, d[1] / len, d[2] / len];
+        let up = if u[2].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        let c = [u[1] * up[2] - u[2] * up[1], u[2] * up[0] - u[0] * up[2], u[0] * up[1] - u[1] * up[0]];
+        let cl = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        let side = [c[0] / cl, c[1] / cl, c[2] / cl];
+        let (h, wd) = (0.25 * len, 0.1 * len);
+        let barb = |s: f64| [0, 1, 2].map(|k| tip[k] - h * u[k] + s * wd * side[k]);
+        let (l, r) = (barb(1.0), barb(-1.0));
+        for q in [p, tip, [f64::NAN; 3], l, tip, r, [f64::NAN; 3]] {
+            xs.push(q[0]);
+            ys.push(q[1]);
+            zs.push(q[2]);
+        }
+    }
+    let (spec, at) = spec_then_options(&a, split);
+    let mut fig = Figure { grid: true, ..Default::default() };
+    fig.series.push(Series { x: xs, y: ys, label: None, kind: PlotKind::Line });
+    fig.styles.push(spec.unwrap_or_default());
+    curves_from_series(fig, vec![zs], &a[at..], true)
+}
+
+/// `contour3(Z)` / `contour3(X, Y, Z[, n or levels])`: the level lines drawn at their heights,
+/// each coloured by its level.
+fn contour3(a: Vec<Value>) -> Result<Figure> {
+    let view = a.iter().position(|v| v.text().is_some_and(|s| s.eq_ignore_ascii_case("view")));
+    let (rest, view) = match view {
+        Some(k) if k + 1 < a.len() => {
+            let v = pair(&a[k + 1], "view")?;
+            ([&a[..k], &a[k + 2..]].concat(), Some(v))
+        }
+        _ => (a, None),
+    };
+    let mut fig = field_figure(rest, FieldKind::Contour)?;
+    fig.yreverse = false;
+    let Some(pos) = fig.layers.iter().position(|l| matches!(l, Layer::Field(_))) else { return Err(Error::msg("no data to plot")) };
+    let Layer::Field(f) = fig.layers.remove(pos) else { unreachable!() };
+    let (az, el) = view.unwrap_or((-37.5, 30.0));
+    let mut sf = Surface { az, el, ..Default::default() };
+    for (level, segs) in crate::plot::level_lines(&f) {
+        if segs.is_empty() {
+            continue;
+        }
+        let mut c = Curve3 { line: true, values: vec![level], ..Default::default() };
+        for (p, q) in segs {
+            c.x.extend([p.0, q.0, f64::NAN]);
+            c.y.extend([p.1, q.1, f64::NAN]);
+            c.z.extend([p.2, q.2, f64::NAN]);
+        }
+        c.style.width = Some(1.4);
+        sf.curves.push(c);
+    }
+    fig.grid = true;
+    fig.layers.insert(pos, Layer::Surface(sf));
+    fig.layer_styles.resize(fig.layers.len(), Style::default());
     Ok(fig)
 }
 
@@ -1879,6 +2076,32 @@ pub fn register(it: &mut Interpreter) {
         "scatter3",
         "scatter3(x, y, z) / scatter3(x, y, z, s, c) — points in 3-D: s is the marker area in points² (36 by default; one or one per\n  point), c one colour (\"r\", [1 0 0]) or one value per point (coloured through the colormap, with a colour scale). Then a marker\n  (\"^\", \"s\") and \"filled\" for solid markers; options as plot. \"MarkerSize\" scales the sizes (6 is 1×)",
         |it, a, nargout| push_lines(it, scatter3_figure(a)?, nargout),
+    );
+    it.register(
+        "triplot",
+        "triplot(T, x, y) / triplot(T, x, y, \"r-\") — the edges of triangles: T is m×3, rows of point numbers (T = delaunay(x, y)).\n  Options as plot; h = triplot(...) gives a line handle",
+        |it, a, nargout| push_lines(it, triplot(a)?, nargout),
+    );
+    for (name, mesh, help) in [
+        ("trisurf", false, "trisurf(T, x, y, z) — a 3-D surface of triangles (T = delaunay(x, y), m×3 point numbers), coloured by height; option \"view\", [az el]"),
+        ("trimesh", true, "trimesh(T, x, y, z) / trimesh(T, x, y) — the triangles as a 3-D wire frame (z = 0 when left out); option \"view\", [az el]"),
+    ] {
+        it.register(name, help, move |it, a, _| {
+            let fig = trisurf(a, mesh)?;
+            it.check_hold_units(&fig)?;
+            it.push_figure(fig);
+            none()
+        });
+    }
+    it.register(
+        "quiver3",
+        "quiver3(x, y, z, u, v, w) / quiver3(x, y, z, u, v, w, scale) — arrows (u, v, w) at (x, y, z), scaled so the longest is\n  about the spacing of the points (scale multiplies that; 0 draws them as given). A line spec (\"r\") and the plot options follow",
+        |it, a, nargout| push_lines(it, quiver3(a)?, nargout),
+    );
+    it.register(
+        "contour3",
+        "contour3(Z) / contour3(X, Y, Z) / contour3(X, Y, Z, n or levels) — level lines drawn at their heights in 3-D, coloured by level,\n  with a colour scale; option \"view\", [az el]",
+        |it, a, nargout| push_lines(it, contour3(a)?, nargout),
     );
     it.register(
         "histogram",
@@ -2231,7 +2454,9 @@ pub fn register(it: &mut Interpreter) {
     for (name, help) in [
         ("xlim", "xlim([x0 x1]) — x range of the current plot; xlim(\"auto\") goes back to the range of the data; L = xlim gives the fixed range ([] when automatic)"),
         ("ylim", "ylim([y0 y1]) — y range of the current plot; ylim(\"auto\") goes back to the range of the data; L = ylim gives the fixed range ([] when automatic)"),
-        ("zlim", "zlim([z0 z1]) — z range of the current 3-D plot (surf, mesh); faces outside it are left out; zlim(\"auto\") goes back"),
+        ("zlim", "zlim([z0 z1]) — z range of the current 3-D plot (surf, mesh, plot3); faces and lines are cut at it; zlim(\"auto\") goes back"),
+        ("clim", "clim([c0 c1]) — colour limits of the current plot: c0 takes the first colour of the colormap, c1 the last, and the colour\n  scale shows that range (images, contours, surfaces, points coloured by value); clim(\"auto\") goes back; L = clim gives them"),
+        ("caxis", "caxis([c0 c1]) — the same as clim([c0 c1]): colour limits of the current plot; caxis(\"auto\") goes back"),
     ] {
         it.register(name, help, move |it, a, nargout| {
             let Some(v) = a.first().cloned() else {
@@ -2239,6 +2464,7 @@ pub fn register(it: &mut Interpreter) {
                 let l = match name {
                     "xlim" => f.xlim,
                     "ylim" => f.ylim,
+                    "clim" | "caxis" => f.clim,
                     _ => f.zlim,
                 };
                 if nargout == 0 && l.is_none() {
@@ -2250,6 +2476,7 @@ pub fn register(it: &mut Interpreter) {
             match name {
                 "xlim" => f.xlim = limits_of(&in_axis_unit(&v, &f.xunit, "x")?, name)?,
                 "ylim" => f.ylim = limits_of(&in_axis_unit(&v, &f.yunit, "y")?, name)?,
+                "clim" | "caxis" => f.clim = limits_of(&v, name)?,
                 _ => f.zlim = limits_of(&v, name)?,
             }
             none()
@@ -2300,7 +2527,14 @@ pub fn register(it: &mut Interpreter) {
         apply_axis(it.current_axes()?, &v)
             .map(|_| vec![])
     });
-    it.register("colorbar", "colorbar / colorbar off — show or hide the colour scale of the current plot's image (imshow, image, imagesc, geodensity),\n  contours, or markers coloured by value (scatter(x, y, s, c))", |it, a, _| {
+    it.register("colorbar", "colorbar / colorbar off — show or hide the colour scale of the current plot's image (imshow, image, imagesc, geodensity),\n  contours, surfaces, or markers coloured by value (scatter(x, y, s, c), scatter3). colorbar(\"Label\", \"T (°C)\") shows it with a label\n  beside it; clim([lo hi]) sets its range", |it, a, _| {
+        let mut a = a;
+        if a.first().and_then(Value::text).is_some_and(|s| s.eq_ignore_ascii_case("label")) {
+            let Some(l) = a.get(1) else { return Err(Error::msg("give colorbar(\"Label\", \"text\")")) };
+            let l = str_of(l, "the colorbar label")?;
+            it.current_axes()?.clabel = Some(l);
+            a.drain(..2);
+        }
         let on = match a.first() {
             None => true,
             Some(v) => match str_of(v, "the colorbar mode")?.to_lowercase().as_str() {
@@ -2329,9 +2563,11 @@ pub fn register(it: &mut Interpreter) {
                     p.colorbar = on;
                     found = true;
                 }
+                Layer::Surface(sf) if sf.has_grid() || !sf.tri.is_empty() || sf.curves.iter().any(|c| !c.values.is_empty()) => found = true,
                 _ => {}
             }
         }
+        f.colorbar_off = !on;
         if !found && on {
             return Err(Error::msg("the current plot has nothing to show a colour scale for").hint("colorbar goes with grey or indexed images (imshow, image), imagesc, contour and geodensity; a true-colour image has no colour scale"));
         }

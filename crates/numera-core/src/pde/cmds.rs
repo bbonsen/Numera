@@ -1128,7 +1128,7 @@ fn register_plots(it: &mut Interpreter) {
                     None => (-37.5, 30.0),
                 };
                 fig.axis_equal = false;
-                fig.layers.push(Layer::Surface(Surface { x: xs, y: ys, z: zs, mesh: false, az, el, curves: vec![] }));
+                fig.layers.push(Layer::Surface(Surface { x: xs, y: ys, z: zs, mesh: false, az, el, ..Default::default() }));
                 it.push_figure(fig);
                 return Ok(vec![]);
             }

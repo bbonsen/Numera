@@ -109,9 +109,25 @@ pub(crate) fn clip_segment(p: [f64; 3], q: [f64; 3], b: &Bounds) -> Option<([f64
     Some((at(t0), at(t1)))
 }
 
+/// The range the colour scale of a 3-D scene spans: `clim`; else the heights (the z limits)
+/// when there are filled faces; else the values of points and contour lines.
+pub(crate) fn colour_range(fig: &Figure, layers: &[&Surface]) -> (f64, f64) {
+    if let Some(c) = fig.clim.filter(|(a, b)| b > a) {
+        return c;
+    }
+    let grids = layers.iter().filter(|l| l.has_grid() || !l.tri.is_empty());
+    let curves = || layers.iter().flat_map(|l| l.curves.iter());
+    if grids.clone().any(|g| !g.mesh) {
+        let zs = grids.flat_map(|g| g.z.iter()).chain(curves().flat_map(|c| c.z.iter()));
+        fig.zlim.filter(|(a, b)| b > a).unwrap_or_else(|| range(zs))
+    } else {
+        range(curves().flat_map(|c| c.values.iter()))
+    }
+}
+
 pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, w: f64, h: f64, index: usize) {
     let Some(first) = layers.first() else { return };
-    let grids: Vec<&Surface> = layers.iter().copied().filter(|l| l.has_grid()).collect();
+    let grids: Vec<&Surface> = layers.iter().copied().filter(|l| l.has_grid() || !l.tri.is_empty()).collect();
     let curves: Vec<&Curve3> = layers.iter().flat_map(|l| l.curves.iter()).collect();
     if grids.is_empty() && curves.iter().all(|c| c.x.is_empty()) {
         return;
@@ -129,18 +145,15 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     let bz = |z: f64| zb * (2.0 * (z - z0) / (z1 - z0) - 1.0);
     let view = View::new(first.az, first.el);
     // a colour scale for filled surfaces, or for scatter3 points coloured by value
-    let values = curves.iter().flat_map(|c| c.values.iter());
-    let scale = if grids.iter().any(|g| !g.mesh) {
-        Some((z0, z1))
-    } else if curves.iter().any(|c| !c.values.is_empty()) {
-        Some(range(values))
-    } else {
-        None
-    };
+    // (faces take their colour from their height, `clim` fixes the ends of the scale)
+    let (vlo, vhi) = colour_range(fig, layers);
+    let fscale = fig.clim.filter(|(a, b)| b > a).unwrap_or((z0, z1));
+    let shows_scale = grids.iter().any(|g| !g.mesh) || curves.iter().any(|c| !c.values.is_empty());
+    let scale = (shows_scale && !fig.colorbar_off).then_some((vlo, vhi));
 
     // fit the projected box into the drawing area
     let head = if fig.title.is_some() { 36.0 } else { 10.0 };
-    let right = if scale.is_some() { 90.0 } else { 20.0 };
+    let right = if scale.is_some() { 90.0 + if fig.clabel.is_some() { 18.0 } else { 0.0 } } else { 20.0 };
     let (aw, ah) = (w - 50.0 - right, h - head - 40.0);
     let corners: Vec<(f64, f64, f64)> = [-1.0, 1.0]
         .iter()
@@ -197,7 +210,23 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
 
     // faces of every surface, cut to the box
     let mut prims: Vec<(f64, Prim)> = Vec::new();
-    for sf in &grids {
+    for sf in grids.iter().filter(|g| !g.tri.is_empty()) {
+        for t in &sf.tri {
+            let Some(c) = t.iter().map(|&k| Some([*sf.x.get(k)?, *sf.y.get(k)?, *sf.z.get(k)?])).collect::<Option<Vec<[f64; 3]>>>() else { continue };
+            if c.iter().any(|q| !q.iter().all(|v| v.is_finite())) {
+                continue;
+            }
+            let c = clip_polygon(c, &bounds);
+            if c.len() < 3 || area(&c, &bounds) < 1e-9 {
+                continue;
+            }
+            let zmean = c.iter().map(|q| q[2]).sum::<f64>() / c.len() as f64;
+            let placed: Vec<((f64, f64), f64)> = c.iter().map(|&q| place(q)).collect();
+            let close = placed.iter().map(|p| p.1).sum::<f64>() / placed.len() as f64;
+            prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), zmean, mesh: sf.mesh }));
+        }
+    }
+    for sf in grids.iter().filter(|g| g.tri.is_empty()) {
         let nx = sf.x.len();
         let p3 = |i: usize, j: usize| [sf.x[i], sf.y[j], sf.z[j * nx + i]];
         for j in 0..sf.y.len() - 1 {
@@ -249,8 +278,14 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     prims.sort_by(|a, b| a.0.total_cmp(&b.0));
     let faces = prims.iter().filter(|p| matches!(p.1, Prim::Face { .. })).count();
     let dense = faces > 3600;
-    let color = |ci: usize| curves[ci].style.color.clone().unwrap_or_else(|| PALETTE[ci % PALETTE.len()].to_string());
-    let (vlo, vhi) = scale.unwrap_or((0.0, 1.0));
+    // a line with one value (a contour3 level) takes that value's colour
+    let color = |ci: usize| {
+        let c = curves[ci];
+        match (c.line, c.values.as_slice()) {
+            (true, [v]) if c.style.color.is_none() => fig.colormap.hex(((v - vlo) / (vhi - vlo)).clamp(0.0, 1.0)),
+            _ => c.style.color.clone().unwrap_or_else(|| PALETTE[ci % PALETTE.len()].to_string()),
+        }
+    };
     let mut path = String::new();
     // a line of a plot with no faces is one path; between faces it goes piece by piece
     let whole_lines = faces == 0;
@@ -282,7 +317,7 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     for (_, p) in &prims {
         match p {
             Prim::Face { pts, zmean, mesh } => {
-                let col = fig.colormap.hex(((zmean - z0) / (z1 - z0)).clamp(0.0, 1.0));
+                let col = fig.colormap.hex(((zmean - fscale.0) / (fscale.1 - fscale.0)).clamp(0.0, 1.0));
                 if *mesh {
                     let _ = write!(s, r##"<path class="face" d="{}" fill="nm:bg" stroke="{col}" stroke-width="0.9"/>"##, poly(pts));
                 } else if dense {
@@ -302,8 +337,10 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
             Prim::Seg { .. } => {}
             Prim::Mark { curve, k, p } => {
                 let c = curves[*curve];
-                let col = match c.values.get(*k).or(if c.values.len() == 1 { c.values.first() } else { None }) {
-                    Some(v) if !c.values.is_empty() => fig.colormap.hex(((v - vlo) / (vhi - vlo)).clamp(0.0, 1.0)),
+                let v = if c.values.len() == 1 { c.values.first() } else { c.values.get(*k) };
+                let col = match (v, c.rgb.get(*k)) {
+                    (_, Some(rgb)) => rgb.clone(),
+                    (Some(v), _) => fig.colormap.hex(((v - vlo) / (vhi - vlo)).clamp(0.0, 1.0)),
                     _ => color(*curve),
                 };
                 let r = point_radius(c, *k);
@@ -350,7 +387,11 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     if let Some((lo, hi)) = scale {
         let data = grids.iter().flat_map(|g| g.z.iter()).chain(curves.iter().flat_map(|c| c.values.iter()));
         let id = super::fnv(data.map(|v| v.to_bits()).chain([index as u64, top.to_bits()]));
-        colorbar(s, &Colorbar { lo, hi, bands: None }, w - 70.0, top + head + 10.0, ah, id, &fig.colormap);
+        let x = w - 70.0 - if fig.clabel.is_some() { 18.0 } else { 0.0 };
+        colorbar(s, &Colorbar { lo, hi, bands: None }, x, top + head + 10.0, ah, id, &fig.colormap);
+        if let Some(l) = &fig.clabel {
+            super::field::colorbar_label(s, l, x, top + head + 10.0, ah);
+        }
     }
     // a legend for named lines and points, in the top left corner
     let named: Vec<(usize, &Curve3)> = curves.iter().copied().enumerate().filter(|(_, c)| c.label.is_some()).collect();

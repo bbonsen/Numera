@@ -42,12 +42,15 @@ pub struct Surface {
     pub el: f64,
     /// Lines and points in space (`plot3`, `scatter3`).
     pub curves: Vec<Curve3>,
+    /// Triangles (`trisurf`, `trimesh`): corners as indices into `x`, `y`, `z`, which then
+    /// hold one point each instead of a grid.
+    pub tri: Vec<[usize; 3]>,
 }
 
 impl Surface {
     /// Does the layer have a grid to draw faces from?
     pub fn has_grid(&self) -> bool {
-        self.x.len() >= 2 && self.y.len() >= 2 && self.z.len() >= self.x.len() * self.y.len()
+        self.tri.is_empty() && self.x.len() >= 2 && self.y.len() >= 2 && self.z.len() >= self.x.len() * self.y.len()
     }
 }
 
@@ -63,8 +66,11 @@ pub struct Curve3 {
     pub line: bool,
     /// `scatter3(x, y, z, s)`: marker areas in points² (one, or one per point); empty: the style's size.
     pub sizes: Vec<f64>,
-    /// `scatter3(x, y, z, s, c)` with one value per point: coloured through the colormap.
+    /// `scatter3(x, y, z, s, c)` with one value per point: coloured through the colormap;
+    /// a line with one value (`contour3`) takes that value's colour.
     pub values: Vec<f64>,
+    /// One colour per point (`scatter3(x, y, z, s, C)` with C an n×3 matrix of RGB rows).
+    pub rgb: Vec<String>,
     /// Filled markers (`scatter3(…, "filled")`); outlines otherwise.
     pub filled: bool,
     pub label: Option<String>,

@@ -12,6 +12,9 @@ window.NUMERA_HELP_FIGURES = {
  "plots-plot3": [
   "plots-plot3.svg"
  ],
+ "plots-trisurf": [
+  "plots-trisurf.svg"
+ ],
  "plots-figures": [
   "plots-figures.svg",
   "plots-figures-2.svg"
