@@ -412,6 +412,36 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         }
     }
     let pelem = |i: usize, id: &str, w: usize, k: usize| leaves.get(&i).map_or_else(|| elem(id, w, k), |l| l[k].clone());
+    // nonvirtual buses inside the model are C structs too: the struct of each such signal (a
+    // bus creator's, kept beside the numbers in y, or a top-level inport's), which bus
+    // selectors read; with the C path and data type of each value
+    let mut bus_vars: HashMap<usize, (String, Vec<(String, crate::model::DataType)>)> = HashMap::new();
+    let mut inner_types: Vec<std::sync::Arc<crate::engine::Bus>> = Vec::new();
+    for (i, b) in model.blocks.iter().enumerate() {
+        let (sg, var) = match b.kind {
+            // in a conditional subsystem its output may be reset to the initial output: numbers only
+            BlockKind::BusCreator { .. } if c.cond[i].is_none() => (c.outs[i][0], format!("B{}", c.outs[i][0])),
+            BlockKind::Inport { .. } if leaves.contains_key(&i) => (c.outs[i][0], format!("{name}_U.{}", b.id)),
+            _ => continue,
+        };
+        let Some(bus) = c.bus[sg].as_ref().filter(|b| b.nonvirtual && b.type_name.is_some()) else { continue };
+        let mut paths = Vec::new();
+        struct_leaves(bus, "", &mut paths)?;
+        let mut types = Vec::new();
+        bus.dtypes(&mut types);
+        if matches!(b.kind, BlockKind::BusCreator { .. }) {
+            inner_types.push(bus.clone());
+        }
+        bus_vars.insert(sg, (var, paths.into_iter().zip(types).collect()));
+    }
+    // the ports of subsystems pass the struct on
+    for &i in &c.order {
+        if let (BlockKind::Mux { inputs: 1 }, None) = (&model.blocks[i].kind, c.cond[i]) {
+            if let Some(v) = bus_vars.get(&c.inputs[i][0]).cloned() {
+                bus_vars.insert(c.outs[i][0], v);
+            }
+        }
+    }
     let has_discrete = div.iter().any(|d| *d > 0) || model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Merge { .. }));
     let has_cond = !c.members.is_empty();
     // the C condition of a sample hit of discrete block i: its rate, or the trigger events of
@@ -454,7 +484,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     let _ = writeln!(h, "#define {up}_DT {}\n", c_num(model.dt));
     // the bus types of nonvirtual buses at the interface, nested ones first
     let mut typedefs: Vec<String> = Vec::new();
-    if !leaves.is_empty() {
+    if !leaves.is_empty() || !inner_types.is_empty() {
         let _ = writeln!(h, "#include <stdint.h>\n");
     }
     for (want_in, ports) in [(true, &inports), (false, &outports)] {
@@ -463,6 +493,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 bus_typedefs(b, &mut typedefs, &mut h);
             }
         }
+    }
+    for b in &inner_types {
+        bus_typedefs(b, &mut typedefs, &mut h);
     }
     for (title, ports) in [("inputs", &inports), ("outputs", &outports)] {
         let _ = writeln!(h, "typedef struct {{");
@@ -542,6 +575,12 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     }
     if !resets.is_empty() {
         let _ = writeln!(s, "static real_t ZP[{}];  /* previous reset triggers */", resets.len());
+    }
+    let mut vars: Vec<(&usize, &(String, _))> = bus_vars.iter().filter(|(sg, (v, _))| *v == format!("B{sg}")).collect();
+    vars.sort_by_key(|(sg, _)| **sg);
+    for (&sg, _) in vars {
+        let bus = c.bus[sg].as_ref().unwrap();
+        let _ = writeln!(s, "static {} B{sg};  /* {}: nonvirtual bus */", bus.type_name.as_deref().unwrap_or_default(), c.outs.iter().position(|o| o.contains(&sg)).map_or("", |i| model.blocks[i].id.as_str()));
     }
     if has_cond {
         let _ = writeln!(s, "static real_t GH[NY_ALLOC];  /* outputs of conditional subsystems, held while they do not execute */");
@@ -788,9 +827,14 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             }
             BlockKind::BusSelector { .. } => {
                 let from = c.sig_off[c.inputs[i][0]];
+                // from the struct of a nonvirtual bus
+                let st = bus_vars.get(&c.inputs[i][0]);
                 for (&os, &off) in c.outs[i].iter().zip(&c.bus_sel[&i]) {
                     for k in 0..c.sig_w[os] {
-                        line(format!("y[{}] = y[{}];", c.sig_off[os] + k, from + off + k));
+                        match st {
+                            Some((var, vals)) => line(format!("y[{}] = (real_t){var}{};", c.sig_off[os] + k, vals[off + k].0)),
+                            None => line(format!("y[{}] = y[{}];", c.sig_off[os] + k, from + off + k)),
+                        }
                     }
                 }
                 continue;
@@ -849,6 +893,12 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                         // a bus type's data types
                         line(format!("y[{at}] = {};", c.bus_cast.get(&i).map_or(v.clone(), |d| d[at - start].c_cast(&v))));
                         at += 1;
+                    }
+                }
+                // the struct of a nonvirtual bus
+                if let Some((var, vals)) = bus_vars.get(&c.outs[i][0]) {
+                    for (k, (path, dt)) in vals.iter().enumerate() {
+                        line(format!("{var}{path} = ({})y[{}];", dt.c_type(), start + k));
                     }
                 }
                 continue;
@@ -1574,20 +1624,31 @@ fn insert_helpers(s: String) -> String {
     s.replace(HELPERS_MARK, helpers.trim_end())
 }
 
-/// Top-level inports and outports that carry a nonvirtual bus (C structs of its type).
-pub(crate) fn nonvirtual_ports(c: &Compiled) -> Vec<String> {
-    c.model
-        .blocks
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| match b.kind {
-            BlockKind::Inport { .. } => Some((b, c.outs[i][0])),
-            BlockKind::Outport => Some((b, c.inputs[i][0])),
-            _ => None,
-        })
-        .filter(|(_, s)| c.bus[*s].as_ref().is_some_and(|b| b.nonvirtual && b.type_name.is_some()))
-        .map(|(b, _)| b.id.clone())
-        .collect()
+/// The values of top-level port i when it carries a nonvirtual bus (a C struct): each one's C
+/// path below the port's field (`.motion.pos[0]`), its name in logs (`motion.pos[1]`) and its
+/// data type, in signal order.
+pub(crate) fn port_struct(c: &Compiled, i: usize) -> Result<Option<Vec<(String, String, crate::model::DataType)>>, String> {
+    let s = match c.model.blocks[i].kind {
+        BlockKind::Inport { .. } => c.outs[i][0],
+        BlockKind::Outport => c.inputs[i][0],
+        _ => return Ok(None),
+    };
+    let Some(bus) = c.bus[s].as_ref().filter(|b| b.nonvirtual && b.type_name.is_some()) else { return Ok(None) };
+    let mut paths = Vec::new();
+    struct_leaves(bus, "", &mut paths)?;
+    let mut types = Vec::new();
+    bus.dtypes(&mut types);
+    let label = |p: &str| -> String {
+        // `[k]` counts from 1 in names, as the simulation's signal names do
+        match p.rfind('[') {
+            Some(at) => {
+                let k: usize = p[at + 1..p.len() - 1].parse().unwrap_or(0);
+                format!("{}[{}]", &p[1..at], k + 1)
+            }
+            None => p[1..].to_string(),
+        }
+    };
+    Ok(Some(paths.iter().zip(types).map(|(p, d)| (p.clone(), label(p), d)).collect()))
 }
 
 /// The C paths of the values of a nonvirtual bus in a struct field `prefix`, in signal order.

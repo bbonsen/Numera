@@ -1168,3 +1168,19 @@ fn generated_c_matches_simulation_planar_mechanics() {
     check_sil(&m, "planar_double");
     check_sil(&physical_example("slider_crank", "rk4", 0.001, 1.0), "planar_crank");
 }
+
+/// A nonvirtual bus is a C struct inside the model too: its bus creator fills a struct of the
+/// bus type (values in their data types) and bus selectors read it, also through subsystem
+/// ports; a typed top-level inport's selectors read the input struct.
+#[test]
+fn nonvirtual_buses_are_structs_inside_the_generated_c() {
+    let code = generate_c(&parse_model(&conditional::with_solver(conditional::TYPED_BUS, "rk4")).unwrap()).unwrap();
+    let c = &code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").unwrap().1;
+    assert!(c.contains("static Status B"), "{c}");
+    assert!(c.contains(".mode = (int8_t)y["), "{c}");
+    assert!(c.contains(".on = (unsigned char)y["), "{c}");
+    // the selector in the subsystem
+    assert!(c.lines().any(|l| l.contains("(real_t)B") && l.contains(".motion.speed;") && l.contains("sub__sel")), "{c}");
+    // the selector of the typed inport `cmd`
+    assert!(c.lines().any(|l| l.contains("_U.cmd.pos[0];") && l.contains("pick")), "{c}");
+}
