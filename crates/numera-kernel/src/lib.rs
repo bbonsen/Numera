@@ -209,6 +209,26 @@ pub fn preview(v: &Value) -> String {
 /// Markdown → HTML. Math is emitted as `<span class="math math-inline|math-display">`
 /// for KaTeX to typeset. Raw HTML in the source is shown as text, never executed.
 pub fn render_markdown(md: &str) -> String {
+    // front matter at the top of a text cell: shown as the title block it becomes in exports
+    if let (Some(meta), rest) = numera_doc::front::split(md) {
+        let mut head = numera_doc::html::title_block(&meta, None, &mut Default::default());
+        if head.is_empty() {
+            head = "<header class=\"title-block\"></header>\n".into();
+        }
+        let notes: Vec<String> = [
+            meta.template.map(|t| format!("template: {}", t.name())),
+            meta.bibliography.as_ref().map(|b| format!("bibliography: {b}")),
+            meta.citation_style.as_ref().map(|c| format!("citation style: {c}")),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(meta.problems.iter().cloned())
+        .collect();
+        if !notes.is_empty() {
+            head = head.replacen("</header>", &format!("<p class=\"front-notes\">{}</p>\n</header>", esc(&notes.join(" · "))), 1);
+        }
+        return head + &render_markdown(rest);
+    }
     let opts = Options::ENABLE_MATH | Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_TASKLISTS;
     let events = Parser::new_ext(md, opts).map(|e| match e {
         Event::Html(t) | Event::InlineHtml(t) => Event::Text(t),
@@ -366,6 +386,13 @@ pub fn is_c_path(path: &str) -> bool {
 }
 
 pub fn export_document(title: &str, cells: &[Json], format: &str, include_code: bool) -> Result<Vec<u8>, String> {
+    export_document_with(title, cells, format, numera_doc::ExportOptions { include_code, template: None })
+}
+
+/// [`export_document`] with all export options (the template too). A bibliography named in
+/// the front matter is read relative to the current folder, which is the notebook's.
+pub fn export_document_with(title: &str, cells: &[Json], format: &str, opts: numera_doc::ExportOptions) -> Result<Vec<u8>, String> {
+    let include_code = opts.include_code;
     let text = |c: &Json, k: &str| c.get(k).and_then(Json::as_str).unwrap_or("").to_string();
     let cells: Vec<numera_doc::ExportCell> = cells
         .iter()
@@ -377,7 +404,10 @@ pub fn export_document(title: &str, cells: &[Json], format: &str, include_code: 
             figures: c.get("figures").and_then(Json::as_array).into_iter().flatten().filter_map(|f| f.as_str().map(str::to_string)).collect(),
         })
         .collect();
-    let doc = numera_doc::Document::from_cells(title, &cells).with_options(numera_doc::ExportOptions { include_code });
+    let mut doc = numera_doc::Document::from_cells(title, &cells).with_options(opts);
+    if format == "pdf" || format == "odt" {
+        doc.load_bibliography(&[])?;
+    }
     match format {
         "pdf" => numera_doc::pdf::to_pdf(&doc),
         "odt" => numera_doc::odt::to_odt(&doc),
@@ -391,7 +421,7 @@ pub fn export_document(title: &str, cells: &[Json], format: &str, include_code: 
             if !include_code {
                 raw.iter_mut().filter(|c| c["kind"] == "code").for_each(|c| c["source"] = json!(""));
             }
-            Ok(export_html(title, &raw).into_bytes())
+            Ok(export_html_with(title, &raw)?.into_bytes())
         }
         other => Err(format!("cannot export as `{other}`: choose .pdf, .odt or .html")),
     }
@@ -399,11 +429,32 @@ pub fn export_document(title: &str, cells: &[Json], format: &str, include_code: 
 
 /// A standalone HTML document of a notebook, including outputs and figures.
 pub fn export_html(title: &str, cells: &[Json]) -> String {
+    export_html_with(title, cells).unwrap_or_else(|e| format!("<!DOCTYPE html>\n<p>{}</p>", esc(&e)))
+}
+
+/// [`export_html`], failing when the bibliography the front matter names cannot be read.
+/// Front matter becomes the title block; citations become numbered links to a reference list.
+pub fn export_html_with(title: &str, cells: &[Json]) -> Result<String, String> {
     let mut body = String::new();
-    for c in cells {
-        let src = c.get("source").and_then(Json::as_str).unwrap_or("");
+    let mut numbering = numera_doc::bib::Numbering::default();
+    let mut bib = None;
+    for (k, c) in cells.iter().enumerate() {
+        let mut src = c.get("source").and_then(Json::as_str).unwrap_or("");
         match c.get("kind").and_then(Json::as_str) {
-            Some("markdown") => body.push_str(&format!("<section class=\"md\">{}</section>\n", render_markdown(src))),
+            Some("markdown") => {
+                if k == 0 {
+                    if let (Some(meta), rest) = numera_doc::front::split(src) {
+                        bib = numera_doc::load_bibliography(&meta, &[])?;
+                        body.push_str(&numera_doc::html::title_block(&meta, bib.as_ref(), &mut numbering));
+                        src = rest;
+                    }
+                }
+                let mut html = render_markdown(src);
+                if let Some(b) = &bib {
+                    html = numera_doc::html::cite(&html, b, &mut numbering);
+                }
+                body.push_str(&format!("<section class=\"md\">{html}</section>\n"));
+            }
             Some("code") => {
                 if !src.trim().is_empty() {
                     body.push_str(&format!("<pre class=\"code\"><code>{}</code></pre>\n", esc(src)));
@@ -424,7 +475,10 @@ pub fn export_html(title: &str, cells: &[Json]) -> String {
             _ => {}
         }
     }
-    format!(
+    if let Some(b) = &bib {
+        body.push_str(&numera_doc::html::references(b, &numbering));
+    }
+    Ok(format!(
         r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>{title}</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -439,6 +493,8 @@ pre.out {{ background: #fff; border-left: 3px solid #93c5fd; margin-top: -.5rem;
 pre.err {{ border-left-color: #f87171; color: #b91c1c; }}
 figure {{ margin: 1rem 0; text-align: center; }} figure svg {{ max-width: 100%; height: auto; }}
 table {{ border-collapse: collapse; }} td, th {{ border: 1px solid #d1d5db; padding: .3rem .6rem; }}
+.title-block {{ text-align: center; margin-bottom: 2rem; }} .title-block .subtitle {{ font-size: 1.2rem; margin: -.5rem 0 .5rem; }}
+.title-block .abstract {{ text-align: left; font-size: .92rem; margin: 1rem 2rem 0; }} .references .reference {{ padding-left: 2em; text-indent: -2em; }}
 </style></head><body>
 {body}
 <script>
@@ -451,7 +507,7 @@ document.addEventListener("DOMContentLoaded", () => {{
 </body></html>
 "#,
         title = esc(title)
-    )
+    ))
 }
 
 // ---------------------------------------------------------------- block diagrams
@@ -944,7 +1000,7 @@ impl Kernel {
                 let path = str_arg(args, "path")?;
                 let title = args.get("title").and_then(Json::as_str).unwrap_or("Numera notebook");
                 let cells = self.with_values(args.get("cells").and_then(Json::as_array).cloned().unwrap_or_default());
-                std::fs::write(path, export_html(title, &cells)).map_err(|e| format!("cannot write {path}: {e}"))?;
+                std::fs::write(path, export_html_with(title, &cells)?).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path }))
             }
             "export_document" => {
@@ -952,9 +1008,14 @@ impl Kernel {
                 let title = args.get("title").and_then(Json::as_str).unwrap_or("Numera notebook");
                 let cells = self.with_values(args.get("cells").and_then(Json::as_array).cloned().unwrap_or_default());
                 let include_code = args.get("include_code").and_then(Json::as_bool).unwrap_or(true);
+                // "auto" (or none) keeps the notebook's own choice from its front matter
+                let template = match args.get("template").and_then(Json::as_str).filter(|t| !t.is_empty() && *t != "auto") {
+                    Some(t) => Some(numera_doc::Template::parse(t).ok_or_else(|| format!("unknown template `{t}`: use article, report or two-column"))?),
+                    None => None,
+                };
                 let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
                 let format = args.get("format").and_then(Json::as_str).map(str::to_ascii_lowercase).unwrap_or(ext);
-                let bytes = export_document(title, &cells, &format, include_code)?;
+                let bytes = export_document_with(title, &cells, &format, numera_doc::ExportOptions { include_code, template })?;
                 std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path, "format": format }))
             }
@@ -1400,6 +1461,40 @@ mod tests {
         let p2 = p.with_extension("pdf");
         k.handle("export_document", &json!({ "path": p2.to_str().unwrap(), "cells": cells })).unwrap();
         let _ = (std::fs::remove_file(p), std::fs::remove_file(p2));
+    }
+
+    #[test]
+    fn export_with_front_matter_template_and_bibliography() {
+        let dir = std::env::temp_dir().join(format!("numera_bib_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bib = dir.join("refs.bib");
+        std::fs::write(&bib, "@book{ogata, author = {Ogata, Katsuhiko}, title = {Modern Control Engineering}, publisher = {Prentice Hall}, year = 2010}\n").unwrap();
+        let front = format!("---\ntitle: Notes on $\\zeta$\nauthor: Ann Lee\nbibliography: {}\ntemplate: two-column\n---\nAs in [@ogata, p. 3], K is {{{{K:.2f}}}}.", bib.display());
+        let cells = json!([{ "kind": "markdown", "source": front }, { "kind": "code", "source": "K = 2", "output": "K = 2\n" }]);
+        let cells = cells.as_array().unwrap();
+        let html = export_html_with("N", cells).unwrap();
+        assert!(html.contains("<h1 class=\"title\">Notes on <span class=\"math math-inline\">\\zeta</span></h1>"), "{html}");
+        assert!(html.contains("As in <a class=\"cite\" href=\"#ref-1\">[1, p. 3]</a>"), "{html}");
+        assert!(html.contains("[1] K. Ogata, <em>Modern Control Engineering</em>. Prentice Hall, 2010."), "{html}");
+        assert!(!html.contains("bibliography:"));
+        let pdf = export_document_with("N", cells, "pdf", numera_doc::ExportOptions { include_code: true, template: None }).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        let odt = export_document_with("N", cells, "odt", numera_doc::ExportOptions { include_code: true, template: Some(numera_doc::Template::Report) }).unwrap();
+        assert!(odt.starts_with(b"PK"));
+        // the kernel command takes the template by name and substitutes {{K:.2f}}
+        let mut k = Kernel::new();
+        k.handle("eval", &json!({ "code": "K = 2;" })).unwrap();
+        let p = dir.join("n.html");
+        k.handle("export_document", &json!({ "path": p.to_str().unwrap(), "cells": cells, "template": "report" })).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap().contains("K is <span class=\"math math-inline\">2.00</span>"));
+        assert!(k.handle("export_document", &json!({ "path": p.to_str().unwrap(), "cells": cells, "template": "poster" })).unwrap_err().contains("unknown template"));
+        // the app shows front matter as a title block
+        let shown = render_markdown("---\ntitle: T\ntemplate: report\n---\nBody");
+        assert!(shown.starts_with("<header class=\"title-block\">\n<h1 class=\"title\">T</h1>") && shown.contains("template: report") && shown.contains("<p>Body</p>"), "{shown}");
+        // a missing bibliography is reported
+        let bad = json!([{ "kind": "markdown", "source": "---\nbibliography: /no/such.bib\n---\nx" }]);
+        assert!(export_document("N", bad.as_array().unwrap(), "pdf", true).unwrap_err().contains("such.bib"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

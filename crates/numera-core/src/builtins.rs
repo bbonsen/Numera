@@ -803,36 +803,60 @@ pub fn register_all(it: &mut Interpreter) {
     // ---- output & strings ----
     it.register(
         "latex",
-        "latex(x) — LaTeX source for a number or matrix; latex(p, \"s\") — the polynomial p (highest power first) in s.\n  Use it in labels and formulas: show(sprintf('A = %s', latex(A)))",
+        "latex(x) — LaTeX source for a value: numbers, matrices, structs, cells, tables, systems.\n  latex(x, \".3f\") with a number format (.3f, .4g, .2e, eng, si, d; a unit may follow: \".1f mm\").\n  latex(p, \"s\") — the polynomial p (highest power first) in s.\n  Use it in labels and formulas: show(sprintf('A = %s', latex(A)))",
         |_, a, _| {
+            use crate::notebook::values::{value_latex_fmt, NumFmt};
             let v = arg(&a, 0)?;
             if let Value::Str(s) = v {
                 crate::arity::at_most("latex of text", 1, a.len())?;
                 return one(Value::Str(s.clone()));
             }
-            let m = v.to_matrix()?;
-            if let Some(var) = a.get(1) {
-                return one(Value::Str(crate::tex::latex_poly(&m.data, var.as_str()?)));
-            }
-            one(Value::Str(crate::tex::latex_matrix(&m)))
+            crate::arity::at_most("latex", 2, a.len())?;
+            let fmt = match a.get(1) {
+                Some(f) if is_format_arg(f.as_str()?) => NumFmt::parse(f.as_str()?).map_err(Error::msg)?,
+                Some(var) => return one(Value::Str(crate::tex::latex_poly(&v.to_matrix()?.data, var.as_str()?))),
+                None => NumFmt::default(),
+            };
+            one(Value::Str(value_latex_fmt(v, &fmt).map_err(Error::msg)?))
         },
     );
     it.register(
         "show",
-        "show(f) — display a typeset formula, written in LaTeX math: show('\\frac{d}{dt} x = A x + B u').\n  show('text with $math$') mixes text and math; show(A) shows a matrix; show('A', A) shows A = [...].\n  Tip: use single quotes, or keep LaTeX inside $…$ in double quotes, so backslashes stay as written.",
+        "show(f) — display a typeset formula, written in LaTeX math: show('\\frac{d}{dt} x = A x + B u').\n  show('text with $math$') mixes text and math; show(x) typesets a value (matrix, struct, cell, table, system, …);\n  show('A', A) shows A = [...]; a number format may follow: show('g', g, \".3f m/s^2\").\n  Tip: use single quotes, or keep LaTeX inside $…$ in double quotes, so backslashes stay as written.",
         |it, a, _| {
-            let as_tex = |v: &Value| -> Result<String> {
+            use crate::notebook::values::{value_latex_fmt, NumFmt};
+            let as_tex = |v: &Value, fmt: &NumFmt| -> Result<String> {
                 match v {
                     Value::Str(s) => Ok(s.clone()),
-                    other => Ok(crate::tex::latex_matrix(&other.to_matrix()?)),
+                    other => value_latex_fmt(other, fmt).map_err(Error::msg),
                 }
             };
+            let fmt_at = |k: usize| -> Result<NumFmt> { a.get(k).map_or(Ok(NumFmt::default()), |f| NumFmt::parse(f.as_str()?).map_err(Error::msg)) };
+            let named = a.len() >= 2 && matches!(a[0], Value::Str(_) | Value::Char(_)) && !(a.len() == 2 && matches!(&a[1], Value::Str(f) if is_format_arg(f)));
             let src = match a.len() {
                 0 => return Err(Error::msg("show needs a formula or a value").hint("for example show('e^{i\\pi} + 1 = 0')")),
-                1 => as_tex(&a[0])?,
-                _ => format!("{} = {}", a[0].as_str()?, as_tex(&a[1])?),
+                1 => as_tex(&a[0], &NumFmt::default())?,
+                2 | 3 if named => format!("{} = {}", a[0].as_str()?, as_tex(&a[1], &fmt_at(2)?)?),
+                2 => as_tex(&a[0], &fmt_at(1)?)?,
+                _ => return Err(Error::msg("use show(x), show(x, format), show('name', x) or show('name', x, format)")),
             };
             it.push_formula(src);
+            Ok(vec![])
+        },
+    );
+    it.register(
+        "typeset",
+        "typeset on — show results as typeset formulas (matrices, structs, systems, …) instead of text; typeset off — back to text.\n  typeset alone tells which is on. Values that cannot be typeset are still shown as text.",
+        |it, a, _| {
+            match a.first().map(Value::as_str).transpose()?.map(str::to_ascii_lowercase).as_deref() {
+                Some("on") => it.set_typeset_results(true),
+                Some("off") => it.set_typeset_results(false),
+                None => {
+                    let on = it.typeset_results();
+                    it.print(&format!("typeset {}\n", if on { "on" } else { "off" }));
+                }
+                Some(o) => return Err(Error::msg(format!("typeset {o}: use typeset on or typeset off"))),
+            }
             Ok(vec![])
         },
     );
@@ -871,7 +895,7 @@ pub fn register_all(it: &mut Interpreter) {
         it.print(&s);
         Ok(vec![])
     });
-    it.register("fprintf", "fprintf(fmt, args...) — formatted print, e.g. fprintf(\"x = %.3f\\n\", x)", |it, a, _| {
+    it.register("fprintf", "fprintf(fmt, args...) — formatted print, e.g. fprintf(\"x = %.3f\\n\", x); %tex prints a value as LaTeX", |it, a, _| {
         let s = sprintf(&a)?;
         it.print(&s);
         Ok(vec![])
@@ -881,7 +905,7 @@ pub fn register_all(it: &mut Interpreter) {
         it.print(&s);
         Ok(vec![])
     });
-    it.register("sprintf", "sprintf(fmt, args...) — formatted string", |_, a, _| one(Value::Str(sprintf(&a)?)));
+    it.register("sprintf", "sprintf(fmt, args...) — formatted string.\n  %tex puts a whole value in as LaTeX math ($…$ unless already inside math), e.g. sprintf('G(s) = %tex', G); %.3tex with three decimals.", |_, a, _| one(Value::Str(sprintf(&a)?)));
     it.register("num2str", "num2str(x) — number to string; num2str(x, n) — n significant digits; num2str(x, \"%.2f\") — with a format", |_, a, _| {
         let m = mat(&a, 0)?;
         if let Some(how) = a.get(1) {
@@ -1126,15 +1150,31 @@ fn help(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     Ok(vec![])
 }
 
+/// Whether the text is a number format (`.3f`, `%g`, `eng`, `si Hz`) rather than a variable name.
+fn is_format_arg(s: &str) -> bool {
+    let t = s.trim_start();
+    t.starts_with(['%', '.']) || ["eng", "si", "d"].iter().any(|k| t == *k || t.starts_with(&format!("{k} ")))
+        || t.split_whitespace().next().is_some_and(|w| w.len() > 1 && w.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// printf-style formatting; the format is reused until all arguments are consumed.
 pub fn sprintf(a: &[Value]) -> Result<String> {
     let fmt = arg(a, 0)?.as_str()?.to_string();
     let mut vals: Vec<Value> = Vec::new();
+    // `%tex` takes a whole argument: the argument that starts at an element, and how many elements it has
+    let mut whole: std::collections::HashMap<usize, (&Value, usize)> = std::collections::HashMap::new();
     for v in &a[1..] {
+        let start = vals.len();
         match v {
             Value::Str(_) => vals.push(v.clone()),
-            other => vals.extend(other.to_matrix()?.data.into_iter().map(Value::scalar)),
+            Value::Num(_) | Value::Bool(_) | Value::Typed(_) | Value::Char(_) | Value::CharMat(_) | Value::Sparse(_) => vals.extend(v.to_matrix()?.data.into_iter().map(Value::scalar)),
+            // only %tex can use these (and %s gives a clear error)
+            other => match other.to_matrix() {
+                Ok(m) if !matches!(other, Value::Complex(_)) => vals.extend(m.data.into_iter().map(Value::scalar)),
+                _ => vals.push(other.clone()),
+            },
         }
+        whole.insert(start, (v, vals.len() - start));
     }
     let chars: Vec<char> = fmt.chars().collect();
     // Inside $…$ (LaTeX math) backslashes are kept as written, so '$\theta$' stays LaTeX.
@@ -1190,6 +1230,33 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
             i = j + 1;
             if k >= vals.len() && !vals.is_empty() {
                 return Ok(out);
+            }
+            if conv == 't' && chars.get(j + 1) == Some(&'e') && chars.get(j + 2) == Some(&'x') {
+                // %tex: the value as LaTeX, in $…$ unless the format is already in math there
+                i = j + 3;
+                used_any = true;
+                let v = match whole.get(&k) {
+                    Some(&(v, n)) => {
+                        k += n.max(1);
+                        Some(v)
+                    }
+                    None => {
+                        k += 1;
+                        vals.get(k - 1)
+                    }
+                };
+                let Some(v) = v else { continue };
+                let prec = spec.rsplit_once('.').and_then(|(_, p)| p.parse::<usize>().ok());
+                let nf = crate::notebook::values::NumFmt { style: prec.map_or(Default::default(), crate::notebook::values::Style::Fixed), unit: None };
+                let tex = crate::notebook::values::value_latex_fmt(v, &nf).map_err(|e| Error::msg(format!("%tex: {e}")))?;
+                if in_math(start) {
+                    out.push_str(&tex);
+                } else {
+                    out.push('$');
+                    out.push_str(&tex);
+                    out.push('$');
+                }
+                continue;
             }
             let v = vals.get(k);
             k += 1;

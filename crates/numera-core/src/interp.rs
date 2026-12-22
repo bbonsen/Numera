@@ -91,6 +91,8 @@ pub struct Interpreter {
     pub(crate) func_origins: HashMap<String, Rc<Origin>>,
     /// Set from another thread to stop the running code (see [`crate::interrupt`]).
     interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// `typeset on`: results are shown as typeset formulas (see [`crate::notebook::values`]).
+    pub(crate) typeset_results: bool,
 }
 
 impl Default for Interpreter {
@@ -122,6 +124,7 @@ impl Interpreter {
             origins: Vec::new(),
             func_origins: HashMap::new(),
             interrupt: Default::default(),
+            typeset_results: false,
         };
         crate::builtins::register_all(&mut it);
         crate::numeric::register(&mut it);
@@ -487,7 +490,7 @@ impl Interpreter {
                         self.set_var("ans", v.clone());
                     }
                     if s.print {
-                        let d = v.display(&name);
+                        let d = self.display_result(&name, &v);
                         self.print(&d);
                     }
                 }
@@ -507,7 +510,7 @@ impl Interpreter {
                         LValue::Ignore => {}
                         LValue::Var(n) => {
                             if s.print {
-                                let d = v.display(n);
+                                let d = self.display_result(n, &v);
                                 self.print(&d);
                             }
                             self.set_var(n, v);
@@ -516,7 +519,7 @@ impl Interpreter {
                             if let [Access::Paren(args)] = path.as_slice() {
                                 if self.assign_in_place(n, args, &v)? {
                                     if s.print {
-                                        let d = self.get_var(n).unwrap().display(n);
+                                        let d = self.display_result(n, &self.get_var(n).unwrap().clone());
                                         self.print(&d);
                                     }
                                     continue;
@@ -526,7 +529,7 @@ impl Interpreter {
                             let new = self.assign_path(cur, path, v)?;
                             self.set_var(n, new);
                             if s.print {
-                                let d = self.get_var(n).unwrap().display(n);
+                                let d = self.display_result(n, &self.get_var(n).unwrap().clone());
                                 self.print(&d);
                             }
                         }

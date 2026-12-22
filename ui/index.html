@@ -139,6 +139,14 @@
         <label class="check"><input type="checkbox" name="includeCode" checked> Include the code of code cells</label>
         <p class="hint">Text, results and plots are always included.</p>
       </fieldset>
+      <fieldset>
+        <legend class="hint">Layout (PDF and ODT)</legend>
+        <label class="check"><input type="radio" name="template" value="auto" checked> As the notebook says (article if it says nothing)</label>
+        <label class="check"><input type="radio" name="template" value="article"> Article: title block above the text</label>
+        <label class="check"><input type="radio" name="template" value="report"> Report: title page, contents, numbered sections</label>
+        <label class="check"><input type="radio" name="template" value="two-column"> Two columns</label>
+        <p class="hint">Title, authors, abstract and bibliography come from front matter at the top of the first text cell; see Help ▸ Export.</p>
+      </fieldset>
       <div class="nm-dialog-buttons"><button type="button" data-act="cancel">Cancel</button><button value="ok" class="primary">Export…</button></div>
     </form>
   </dialog>

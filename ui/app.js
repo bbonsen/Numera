@@ -859,8 +859,8 @@ const EXPORT_FORMATS = {
   html: { name: "Web page", extensions: ["html"] },
 };
 
-// The Export dialog: the format, and whether the code of code cells goes in. The last choice
-// is remembered. Resolves to { format, includeCode }, or null when cancelled.
+// The Export dialog: the format, whether the code of code cells goes in, and the layout. The
+// last choice is remembered. Resolves to { format, includeCode, template }, or null when cancelled.
 function askExportOptions() {
   const d = $("#exportDialog");
   const form = $("form", d);
@@ -869,11 +869,12 @@ function askExportOptions() {
   form.elements.format.value = EXPORT_FORMATS[last.format] ? last.format : "pdf";
   // before the dialog had it, this was a setting (exportCode): its value carries over once
   form.elements.includeCode.checked = last.includeCode ?? window.NumeraSettings?.get("exportCode") ?? true;
+  form.elements.template.value = ["article", "report", "two-column"].includes(last.template) ? last.template : "auto";
   return new Promise((resolve) => {
     const done = (ok) => {
       d.removeEventListener("close", onClose);
       if (!ok) return resolve(null);
-      const choice = { format: form.elements.format.value, includeCode: form.elements.includeCode.checked };
+      const choice = { format: form.elements.format.value, includeCode: form.elements.includeCode.checked, template: form.elements.template.value };
       try { localStorage.setItem("numera.export", JSON.stringify(choice)); } catch {}
       resolve(choice);
     };
@@ -902,7 +903,7 @@ async function exportDocument() {
   const unrun = nb.cells.filter((c) => c.kind === "code" && c.count == null && $(".source", c.el).value.trim()).length;
   try {
     toast(`Exporting ${path.split(/[\\/]/).pop()}…`);
-    await call("export_document", { path, title: stem, cells, include_code: opts.includeCode });
+    await call("export_document", { path, title: stem, cells, include_code: opts.includeCode, template: opts.template });
     toast(`Exported ${path.split(/[\\/]/).pop()}` + (unrun ? ` (${unrun} cell${unrun > 1 ? "s were" : " was"} not run, so without results)` : ""));
   } catch (e) {
     toast(String(e), true);

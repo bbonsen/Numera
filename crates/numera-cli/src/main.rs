@@ -17,7 +17,7 @@ Usage:
   numera -e <code>                    Evaluate code and print the result
   numera notebook run <file.nmd> [-o <out.md>]
                                       Execute a notebook; writes <file>.out.md
-  numera notebook export <file.nmd> -o <out.pdf|out.odt> [--no-code]
+  numera notebook export <file.nmd> -o <out.pdf|out.odt> [--no-code] [--template article|report|two-column]
                                       Execute a notebook and export it as a document
   numera sim <model.nsim> [--csv <out.csv>] [--plot <out.svg>]
                                       Simulate a block-diagram model (also: numera <model.nsim>)
@@ -94,8 +94,8 @@ fn main() -> ExitCode {
         },
         Some("notebook") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("run"), Some(f)) => run_notebook(Path::new(f), flag(&args, "-o")),
-            (Some("export"), Some(f)) => export_notebook(Path::new(f), flag(&args, "-o"), !args.iter().any(|a| a == "--no-code")),
-            _ => Err("usage: numera notebook run <file.nmd> [-o <out.md>]\n       numera notebook export <file.nmd> -o <out.pdf|out.odt> [--no-code]".into()),
+            (Some("export"), Some(f)) => export_notebook(Path::new(f), flag(&args, "-o"), !args.iter().any(|a| a == "--no-code"), flag(&args, "--template")),
+            _ => Err("usage: numera notebook run <file.nmd> [-o <out.md>]\n       numera notebook export <file.nmd> -o <out.pdf|out.odt> [--no-code] [--template article|report|two-column]".into()),
         },
         Some("sim") => match args.get(1) {
             Some(f) => run_sim(f, flag(&args, "--csv"), flag(&args, "--plot")),
@@ -290,7 +290,11 @@ fn run_notebook(path: &Path, out: Option<String>) -> Result<(), String> {
     }
 }
 
-fn export_notebook(path: &Path, out: Option<String>, include_code: bool) -> Result<(), String> {
+fn export_notebook(path: &Path, out: Option<String>, include_code: bool, template: Option<String>) -> Result<(), String> {
+    let template = match template {
+        Some(t) => Some(numera_doc::Template::parse(&t).ok_or_else(|| format!("unknown template `{t}`: use article, report or two-column"))?),
+        None => None,
+    };
     let path = &absolute(path);
     let out = out.map(PathBuf::from).map(|p| absolute(&p)).ok_or("say where to write the export with -o, e.g. -o paper.pdf (.pdf or .odt)")?;
     let format = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -316,7 +320,11 @@ fn export_notebook(path: &Path, out: Option<String>, include_code: bool) -> Resu
     if let Some(t) = doc.first_heading() {
         doc.title = t;
     }
-    let doc = doc.with_options(numera_doc::ExportOptions { include_code });
+    for p in &doc.meta.problems {
+        eprintln!("warning: front matter: {p}");
+    }
+    let mut doc = doc.with_options(numera_doc::ExportOptions { include_code, template });
+    doc.load_bibliography(&[&here])?;
     let bytes = if format == "pdf" { numera_doc::pdf::to_pdf(&doc)? } else { numera_doc::odt::to_odt(&doc)? };
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
