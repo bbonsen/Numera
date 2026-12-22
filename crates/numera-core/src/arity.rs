@@ -107,7 +107,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "gmres" => 8,
         "eigs" | "svds" => return Some(None),
         // 2-D finite elements (pde/)
-        "createpde" | "adaptmesh" | "pdegplot" => return Some(None),
+        "createpde" | "adaptmesh" | "multicuboid" | "multicylinder" | "multisphere" | "pdegplot" => return Some(None),
         "decsg" | "initmesh" | "refinemesh" => return Some(None),
         "geometryFromEdges" | "setInitialConditions" => 3,
         "generateMesh" | "applyBoundaryCondition" | "specifyCoefficients" | "pdeplot" | "pdemesh" => return Some(None),

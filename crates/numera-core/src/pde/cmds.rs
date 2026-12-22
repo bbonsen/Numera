@@ -29,7 +29,13 @@ pub struct ModelData {
     pub max_steps: usize,
     /// the number of equations (PDESystemSize)
     pub n: usize,
+    /// a 3-D geometry and its tetrahedral mesh (then geom and mesh are None)
+    pub solid: Option<super::solid::Solid>,
+    pub tets: Option<super::solid::TetMesh>,
 }
+
+#[path = "cmds3.rs"]
+mod three;
 
 impl ModelData {
     fn neq(&self) -> usize {
@@ -46,13 +52,15 @@ impl Object for PdeModel {
     }
     fn display(&self, name: &str) -> String {
         let d = self.0.borrow();
-        let geo = match &d.geom {
-            Some(g) => format!("{} edges, {} face{}", g.edges.len(), g.faces, if g.faces == 1 { "" } else { "s" }),
-            None => "[] (geometryFromEdges(model, decsg(…)))".into(),
+        let geo = match (&d.geom, &d.solid) {
+            (Some(g), _) => format!("{} edges, {} face{}", g.edges.len(), g.faces, if g.faces == 1 { "" } else { "s" }),
+            (None, Some(s)) => format!("3-D {}, {} face{}", s.name(), s.faces(), if s.faces() == 1 { "" } else { "s" }),
+            (None, None) => "[] (geometryFromEdges(model, decsg(…)))".into(),
         };
-        let mesh = match &d.mesh {
-            Some(m) => format!("{} nodes, {} triangles, {}", m.p.len(), m.t.len(), if m.order == 2 { "quadratic" } else { "linear" }),
-            None => "[] (generateMesh(model))".into(),
+        let mesh = match (&d.mesh, &d.tets) {
+            (Some(m), _) => format!("{} nodes, {} triangles, {}", m.p.len(), m.t.len(), if m.order == 2 { "quadratic" } else { "linear" }),
+            (None, Some(m)) => format!("{} nodes, {} tetrahedra, linear", m.p.len(), m.t.len()),
+            (None, None) => "[] (generateMesh(model))".into(),
         };
         format!(
             "{name} =\n  PDEModel with properties:\n\n    PDESystemSize: {}\n         Geometry: {geo}\n             Mesh: {mesh}\n     Coefficients: {}\n       Boundaries: {} condition{}\n          Initial: {}\n    SolverOptions: RelativeTolerance {}, AbsoluteTolerance {}\n",
@@ -75,7 +83,9 @@ impl Object for PdeModel {
     fn property(&self, name: &str) -> Option<Value> {
         let d = self.0.borrow();
         Some(match name {
+            "Mesh" if d.tets.is_some() => three::mesh_value(d.tets.as_ref().expect("checked")),
             "Mesh" => d.mesh.as_ref().map_or_else(|| Value::Num(Matrix::empty()), mesh_value),
+            "Geometry" if d.solid.is_some() => three::geometry_value(d.solid.as_ref().expect("checked")),
             "Geometry" => match &d.geom {
                 Some(g) => struct_val(StructArray::scalar(vec![
                     ("NumFaces".into(), Value::scalar(g.faces as f64)),
@@ -94,6 +104,11 @@ impl Object for PdeModel {
         })
     }
     fn set_property(&self, name: &str, v: &Value) -> Option<Result<()>> {
+        if name == "Geometry" {
+            return Some(three::set_geometry(&mut self.0.borrow_mut(), v).unwrap_or_else(|| {
+                Err(Error::msg("model.Geometry takes a 3-D geometry (multicuboid, multicylinder, multisphere)").hint("2-D: geometryFromEdges(model, decsg(…))"))
+            }));
+        }
         if name != "SolverOptions" {
             return None;
         }
@@ -249,9 +264,10 @@ fn ids(v: &Value, what: &str, max: usize) -> Result<Vec<usize>> {
 }
 
 pub fn register(it: &mut Interpreter) {
+    three::register(it);
     it.register(
         "createpde",
-        "model = createpde() — a PDE model for one equation  m u'' + d u' − ∇·(c∇u) + a u = f  on a 2-D region;\n  createpde(N) for a system of N equations (u has N components; m, d, a N×N, c N×N blocks of 2×2, f N×1).\n  Then geometryFromEdges(model, decsg(…)), generateMesh(model, \"Hmax\", h), applyBoundaryCondition, specifyCoefficients,\n  setInitialConditions and solvepde / solvepdeeig. The model is a handle: functions change it in place.\n  model.Mesh, model.Geometry, model.SolverOptions (RelativeTolerance, AbsoluteTolerance, MaxSteps; settable).",
+        "model = createpde() — a PDE model for one equation  m u'' + d u' − ∇·(c∇u) + a u = f  on a 2-D region (or a 3-D solid:\n  model.Geometry = multicuboid(…), multicylinder(…) or multisphere(…), with linear tetrahedra);\n  createpde(N) for a system of N equations (u has N components; m, d, a N×N, c N×N blocks of 2×2, f N×1).\n  Then geometryFromEdges(model, decsg(…)), generateMesh(model, \"Hmax\", h), applyBoundaryCondition, specifyCoefficients,\n  setInitialConditions and solvepde / solvepdeeig. The model is a handle: functions change it in place.\n  model.Mesh, model.Geometry, model.SolverOptions (RelativeTolerance, AbsoluteTolerance, MaxSteps; settable).",
         |_, a, _| {
             let mut neq = 1;
             if let Some(n) = a.first() {
@@ -306,6 +322,8 @@ pub fn register(it: &mut Interpreter) {
             let mut d = m.0.borrow_mut();
             d.geom = Some(g);
             d.mesh = None;
+            d.solid = None;
+            d.tets = None;
             drop(d);
             if nargout > 0 {
                 return one(m.property("Geometry").unwrap_or_else(crate::containers::empty));
@@ -319,6 +337,12 @@ pub fn register(it: &mut Interpreter) {
         |_, a, nargout| {
             let m = model_of(a.first(), "generateMesh")?;
             let o = name_values(&a[1..], &["Hmax", "Hmin", "Hgrad", "GeometricOrder", "Refine"])?;
+            if m.0.borrow().solid.is_some() {
+                let hmax = o.get("Hmax").map(|v| v.as_scalar()).transpose()?;
+                let order = o.text("GeometricOrder")?;
+                let v = three::generate(&mut m.0.borrow_mut(), hmax, order.as_deref())?;
+                return if nargout > 0 { one(v) } else { none() };
+            }
             let g = m.0.borrow().geom.clone().ok_or_else(|| Error::msg("the model has no geometry yet").hint("geometryFromEdges(model, decsg(gd, sf, ns))"))?;
             let (x0, x1, y0, y1) = g.extent();
             let hmax = match o.get("Hmax") {
@@ -354,11 +378,20 @@ pub fn register(it: &mut Interpreter) {
             let m = model_of(a.first(), "applyBoundaryCondition")?;
             let kind = a.get(1).and_then(|v| v.text()).map(str::to_ascii_lowercase).ok_or_else(|| Error::msg("applyBoundaryCondition: give \"dirichlet\" or \"neumann\""))?;
             let o = name_values(&a[2..], &["Edge", "Face", "u", "r", "h", "g", "q", "EquationIndex", "Vectorized"])?;
-            if o.has("Face") {
-                return Err(Error::msg("applyBoundaryCondition on faces is for 3-D geometries; give \"Edge\", ids"));
-            }
-            let nedges = m.0.borrow().geom.as_ref().map(|g| g.edges.len()).ok_or_else(|| Error::msg("the model has no geometry yet").hint("geometryFromEdges(model, …)"))?;
-            let edges = ids(o.get("Edge").ok_or_else(|| Error::msg("applyBoundaryCondition needs \"Edge\", ids"))?, "edge", nedges)?;
+            let solid_faces = m.0.borrow().solid.as_ref().map(|s| s.faces());
+            let edges = if let Some(nf) = solid_faces {
+                // 3-D: conditions on faces (stored like edges)
+                if o.has("Edge") {
+                    return Err(Error::msg("3-D models take boundary conditions on faces: \"Face\", ids"));
+                }
+                ids(o.get("Face").ok_or_else(|| Error::msg("applyBoundaryCondition needs \"Face\", ids for a 3-D model"))?, "face", nf)?
+            } else {
+                if o.has("Face") {
+                    return Err(Error::msg("applyBoundaryCondition on faces is for 3-D geometries; give \"Edge\", ids"));
+                }
+                let nedges = m.0.borrow().geom.as_ref().map(|g| g.edges.len()).ok_or_else(|| Error::msg("the model has no geometry yet").hint("geometryFromEdges(model, …)"))?;
+                ids(o.get("Edge").ok_or_else(|| Error::msg("applyBoundaryCondition needs \"Edge\", ids"))?, "edge", nedges)?
+            };
             let edges: Vec<usize> = edges.into_iter().map(|e| e - 1).collect();
             let get = |n: &str, dflt: f64| -> Result<Coef> { o.get(n).map_or(Ok(Coef::Const(vec![dflt])), |v| coef_of(v, n)) };
             let neq = m.0.borrow().neq();
@@ -413,7 +446,11 @@ pub fn register(it: &mut Interpreter) {
         "specifyCoefficients(model, \"m\", m, \"d\", d, \"c\", c, \"a\", a, \"f\", f) — the equation  m u'' + d u' − ∇·(c∇u) + a u = f.\n  All five are needed; each a number or a function @(location, state) returning one value per point (location.x, .y,\n  .subdomain; state.u, .ux, .uy, .time). c may be 2 values (c11, c22), 3 (c11, c12, c22) or 4 (c11, c21, c12, c22).\n  \"Face\", ids sets them for some faces only (subdomains with different materials).\n  Systems (createpde(N)): f is N×1; m, d, a are 1, N (diagonal), N(N+1)/2 (symmetric) or N² (full, column-major) values;\n  c is 1, N, 2N, 3N, 4N (blocks on the diagonal), N(N+1)/2, N² (isotropic coupling) or 4N² values (all 2×2 blocks,\n  [c11 c21 c12 c22] of block (i, j), blocks column-major). Functions get state.u, .ux, .uy as N×M and return a column per point.",
         |_, a, _| {
             let m = model_of(a.first(), "specifyCoefficients")?;
-            let o = name_values(&a[1..], &["m", "d", "c", "a", "f", "Face"])?;
+            let o = name_values(&a[1..], &["m", "d", "c", "a", "f", "Face", "Cell"])?;
+            if let Some(v) = o.get("Cell") {
+                // 3-D geometries have one cell so far
+                ids(v, "cell", 1)?;
+            }
             for n in ["m", "d", "c", "a", "f"] {
                 if !o.has(n) {
                     return Err(Error::msg(format!("specifyCoefficients needs all of m, d, c, a, f; \"{n}\" is missing")).hint("give 0 for the terms you do not need"));
@@ -456,6 +493,9 @@ pub fn register(it: &mut Interpreter) {
         "solvepde",
         "results = solvepde(model) — the static solution; results.NodalSolution (one value per node of model.Mesh), XGradients,\n  YGradients, Mesh. Coefficients that depend on state.u are handled by fixed-point iteration.\n  results = solvepde(model, tlist) — the solution at the times in tlist (one column each; SolutionTimes), for d ≠ 0 (parabolic)\n  or m ≠ 0 (hyperbolic), from setInitialConditions. L-stable SDIRK2 with step-size control (model.SolverOptions).",
         |it, a, _| {
+            if let Some(m) = three::solid_model(&a, "solvepde") {
+                return three::solvepde(it, &m?, &a);
+            }
             let m = model_of(a.first(), "solvepde")?;
             let (g, mesh, coefs, bcs, ic, opts, neq) = {
                 let d = m.0.borrow();
@@ -507,10 +547,14 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "adaptmesh",
-        "results = adaptmesh(model) — solve a static problem while refining the mesh where a residual error indicator is large\n  (interior residual h·‖f − a·u‖ plus jumps of the normal flux n·c∇u across edges, on linear elements; marked triangles\n  are split by longest-edge bisection, which keeps the mesh conforming and its angles). model.Mesh becomes the final mesh\n  (made quadratic again if it was) and results are those of solvepde on it, with results.ErrorIndicator per triangle.\n  Options: \"Ngen\", k (most refinement rounds, 10), \"Maxt\", n (stop beyond n triangles, 50000), \"Tripick\" \"pdeadworst\"\n  (refine η ≥ Par·max η, the default) or \"pdeadgsc\" (η ≥ Par·rms η), \"Par\", p (0.5), \"Toler\", t (stop once\n  √Σηₖ² ≤ t·max|u|; 0 by default).",
+        "results = adaptmesh(model) — solve a static problem while refining the mesh where a residual error indicator is large\n  (interior residual h·‖f − a·u‖ plus jumps of the normal flux n·c∇u across edges, on linear elements; marked triangles\n  are split by longest-edge bisection, which keeps the mesh conforming and its angles). model.Mesh becomes the final mesh\n  (made quadratic again if it was) and results are those of solvepde on it, with results.ErrorIndicator per triangle.\n  Options: \"Ngen\", k (most refinement rounds, 10), \"Maxt\", n (stop beyond n triangles, 50000), \"Tripick\" \"pdeadworst\"\n  (refine η ≥ Par·max η, the default) or \"pdeadgsc\" (η ≥ Par·rms η), \"Par\", p (0.5), \"Toler\", t (stop once\n  √Σηₖ² ≤ t·max|u|; 0 by default).\n  Nonlinear problems (coefficients that depend on u) are found by themselves; each solution starts the next round on the refined\n  mesh. \"Toln\" (1e-10) and \"MaxIter\" (50) control that fixed-point iteration, \"Init\" its first guess (a value or one per node).",
         |it, a, _| {
             let m = model_of(a.first(), "adaptmesh")?;
-            let o = name_values(&a[1..], &["Ngen", "Maxt", "Tripick", "Par", "Toler", "Nonlin"])?;
+            let o = name_values(&a[1..], &["Ngen", "Maxt", "Tripick", "Par", "Toler", "Nonlin", "Toln", "MaxIter", "Init"])?;
+            // nonlinear problems (coefficients depending on u) are found by themselves; "Nonlin" is accepted
+            let toln = o.get("Toln").map(|v| v.as_scalar()).transpose()?.unwrap_or(1e-10);
+            let maxiter = o.get("MaxIter").map(|v| v.as_scalar()).transpose()?.unwrap_or(50.0).clamp(1.0, 10_000.0) as usize;
+            let init_v = o.get("Init").map(|v| v.to_matrix()).transpose()?;
             let ngen = o.get("Ngen").map(|v| v.as_scalar()).transpose()?.unwrap_or(10.0).clamp(0.0, 1000.0) as usize;
             let maxt = o.get("Maxt").map(|v| v.as_scalar()).transpose()?.unwrap_or(50_000.0).max(1.0);
             let par = o.get("Par").map(|v| v.as_scalar()).transpose()?.unwrap_or(0.5);
@@ -536,11 +580,22 @@ pub fn register(it: &mut Interpreter) {
             let quadratic = mesh0.order == 2;
             let mut mesh = mesh::linear(&mesh0);
             let mut eta;
+            let mut u_last: Vec<f64>;
             let mut gen = 0;
+            // the initial guess: "Init" (a constant per equation or one value per node), then each
+            // solution carried to the refined mesh (new vertices are edge midpoints: their mean)
+            let np0 = mesh.p.len();
+            let mut guess: Option<Vec<f64>> = match &init_v {
+                None => None,
+                Some(m) if m.numel() == 1 || m.numel() == neq => Some((0..neq).flat_map(|k| std::iter::repeat_n(m.data[k.min(m.numel() - 1)], np0)).collect()),
+                Some(m) if m.numel() == np0 * neq => Some(m.data.clone()),
+                Some(m) => return Err(Error::msg(format!("adaptmesh: Init has {} values; give 1, {neq} or one per node ({})", m.numel(), np0 * neq))),
+            };
             loop {
                 let pb = Problem { mesh: &mesh, n: neq, coefs: &coefs, bcs: &bcs, edge_faces: &ef };
-                let u = fem::solve_static(it, &pb)?;
+                let u = fem::solve_static_from(it, &pb, guess.take(), toln, maxiter)?;
                 eta = fem::indicators(it, &pb, &u)?;
+                u_last = u.clone();
                 if gen >= ngen || mesh.t.len() as f64 >= maxt {
                     break;
                 }
@@ -558,7 +613,9 @@ pub fn register(it: &mut Interpreter) {
                 if !marked.iter().any(|&b| b) {
                     break;
                 }
-                mesh = mesh::refine_marked(&mesh, &g, &marked);
+                let finer = mesh::refine_marked(&mesh, &g, &marked);
+                guess = Some(carry(&mesh, &finer, &u, neq));
+                mesh = finer;
                 gen += 1;
                 crate::interrupt::check()?;
             }
@@ -566,7 +623,13 @@ pub fn register(it: &mut Interpreter) {
                 mesh::make_quadratic(&mut mesh, &g);
             }
             let pb = Problem { mesh: &mesh, n: neq, coefs: &coefs, bcs: &bcs, edge_faces: &ef };
-            let u = fem::solve_static(it, &pb)?;
+            let u = if quadratic {
+                // start from the linear solution, with midside values the means of their corners
+                let lin = mesh::linear(&mesh);
+                fem::solve_static_from(it, &pb, Some(carry(&lin, &mesh, &u_last, neq)), toln, maxiter)?
+            } else {
+                u_last.clone()
+            };
             let (gx, gy) = gradients(&mesh, &u, neq);
             let np = mesh.p.len();
             let mv = mesh_value(&mesh);
@@ -590,6 +653,9 @@ pub fn register(it: &mut Interpreter) {
                 return Err(Error::msg("solvepdeeig: the range is [lo hi] with lo < hi (lo may be -Inf)"));
             }
             let (lo, hi) = (range.data[0], range.data[1]);
+            if let Some(m3) = three::solid_model(&a, "solvepdeeig") {
+                return three::solvepdeeig(it, &m3?, lo, hi);
+            }
             let (g, mesh, coefs, bcs, neq) = {
                 let d = m.0.borrow();
                 (
@@ -636,6 +702,9 @@ pub fn register(it: &mut Interpreter) {
         "interpolateSolution",
         "uq = interpolateSolution(results, xq, yq) — the solution at points (xq, yq) (NaN outside the mesh), as a column;\n  interpolateSolution(results, [xq; yq]); interpolateSolution(results, xq, yq, iT) at the times with indices iT (one column each),\n  or for eigenvector numbers iT of solvepdeeig results. Systems: interpolateSolution(results, xq, yq, iU) for equations iU,\n  and (results, xq, yq, iU, iT) with times (or eigenvectors): an M×numel(iU)×numel(iT) array.",
         |_, a, _| {
+            if let Some(r) = three::query(&a, "interpolateSolution", false) {
+                return r;
+            }
             let q = query_args(&a, "interpolateSolution")?;
             let mesh = mesh_from(q.res)?;
             let loc = Locator::new(&mesh);
@@ -651,6 +720,9 @@ pub fn register(it: &mut Interpreter) {
         "evaluateGradient",
         "[gx, gy] = evaluateGradient(results, xq, yq) — the gradient of the solution at points (NaN outside the mesh);\n  evaluateGradient(results, xq, yq, iT) at the times with indices iT; systems as in interpolateSolution (iU, iT).",
         |_, a, _| {
+            if let Some(r) = three::query(&a, "evaluateGradient", true) {
+                return r;
+            }
             let q = query_args(&a, "evaluateGradient")?;
             let mesh = mesh_from(q.res)?;
             let loc = Locator::new(&mesh);
@@ -890,6 +962,38 @@ fn eig_range(k: &crate::sparse::SparseMatrix, m: &crate::sparse::SparseMatrix, l
         }
         want = (want * 2).min(n);
     }
+}
+
+/// Nodal values on `fine` from those on `coarse` (by position): a node of both keeps its
+/// value, an edge midpoint gets the mean of the edge's ends (exact for linear elements),
+/// and anything else (a boundary midpoint moved onto a curve) its nearest coarse node.
+fn carry(coarse: &Mesh, fine: &Mesh, u: &[f64], neq: usize) -> Vec<f64> {
+    use std::collections::HashMap;
+    let (nc, nf) = (coarse.p.len(), fine.p.len());
+    let key = |p: (f64, f64)| (p.0.to_bits(), p.1.to_bits());
+    let mut at: HashMap<(u64, u64), (usize, usize)> = HashMap::new();
+    for t in &coarse.t {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            at.insert(key(((coarse.p[a].0 + coarse.p[b].0) / 2.0, (coarse.p[a].1 + coarse.p[b].1) / 2.0)), (a, b));
+        }
+    }
+    for (i, &p) in coarse.p.iter().enumerate() {
+        at.insert(key(p), (i, i));
+    }
+    let nearest = |p: (f64, f64)| -> usize {
+        (0..nc)
+            .min_by(|&a, &b| (coarse.p[a].0 - p.0).hypot(coarse.p[a].1 - p.1).total_cmp(&(coarse.p[b].0 - p.0).hypot(coarse.p[b].1 - p.1)))
+            .unwrap_or(0)
+    };
+    let from: Vec<(usize, usize)> = fine.p.iter().map(|&p| at.get(&key(p)).copied().unwrap_or_else(|| (nearest(p), nearest(p)))).collect();
+    let mut out = vec![0.0; nf * neq];
+    for k in 0..neq {
+        for (i, &(a, b)) in from.iter().enumerate() {
+            out[k * nf + i] = (u[k * nc + a] + u[k * nc + b]) / 2.0;
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- legacy [p, e, t]
