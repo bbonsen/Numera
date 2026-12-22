@@ -44,6 +44,7 @@ pub mod signal;
 pub mod sparse;
 mod plot_cmds;
 pub mod imaging;
+pub mod geo_cmds;
 pub mod symbolic;
 pub mod tex;
 pub mod types;

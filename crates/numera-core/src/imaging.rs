@@ -1,80 +1,138 @@
 //! Images: showing them (`imshow`, `image`) and basic processing (`imresize`, `rgb2gray`,
 //! `conv2`, `imfilter`, `fspecial`, `imrotate`, `imhist`, `im2double`).
 //!
-//! A grey image is an H×W matrix. Until N-D arrays land, a colour image is a 1×3 cell
-//! `{R, G, B}` of H×W matrices; [`image_value`] and [`channels`] are the only places that
-//! know this, so the switch to H×W×3 arrays is local. Values are doubles: 0–1 for double
-//! images, 0–255 (or 0–65535) for what `imread` reads from 8-bit (16-bit) files. Functions
-//! that compute new pixel values round and clip them back to whole numbers when the input
-//! was whole numbers in 0–255 or 0–65535, as MATLAB does for uint8/uint16 images.
+//! As in MATLAB, a grey image is an H×W array and a colour image an H×W×3 array, of
+//! class `uint8` or `uint16` as `imread` gives them (0–255 / 0–65535), or `double`/`single`
+//! with values 0–1, or `logical`. The class decides what full white is, and functions that
+//! compute new pixel values give the input's class back (rounded and saturated for
+//! integers). Old notebooks may still hold a colour image as a 1×3 cell `{R, G, B}`: it is
+//! read as uint8 (uint16) when its values are whole numbers up to 255 (65535), as double
+//! otherwise. [`channels`] and [`image_value`] are the only places that know the layout.
 
-use crate::containers::CellArray;
 use crate::error::{Error, Result};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
+use crate::numtype::{as_class, NumClass};
 use crate::plot::{Colormap, Figure, Hist, Layer, Pixels, Raster};
 use crate::value::Value;
-use std::rc::Rc;
 
-/// A grey (one channel) or colour (three channels) image as a value.
-pub fn image_value(mut ch: Vec<Matrix>) -> Value {
-    if ch.len() == 1 {
-        Value::Num(ch.remove(0))
-    } else {
-        Value::Cell(Rc::new(CellArray::row(ch.into_iter().map(Value::Num).collect())))
+/// An image split into channels (one for grey, three for colour), with its class.
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub ch: Vec<Matrix>,
+    /// `None` for double (and logical, see `logical`).
+    pub class: Option<NumClass>,
+    pub logical: bool,
+}
+
+impl Image {
+    pub fn new(ch: Vec<Matrix>, class: Option<NumClass>) -> Image {
+        Image { ch, class, logical: false }
+    }
+    pub fn rows(&self) -> usize {
+        self.ch[0].rows
+    }
+    pub fn cols(&self) -> usize {
+        self.ch[0].cols
+    }
+    /// The value of black and of full white: 0 and 1 for double, single and logical
+    /// images, the class range for integers.
+    pub fn range(&self) -> (f64, f64) {
+        match self.class {
+            Some(c) if c.is_int() => c.range(),
+            _ => (0.0, 1.0),
+        }
+    }
+    pub fn white(&self) -> f64 {
+        self.range().1
+    }
+    /// The same kind of image with new channels: rounded and saturated into an integer
+    /// class, as MATLAB's functions do for uint8/uint16 images.
+    pub fn with(&self, ch: Vec<Matrix>) -> Image {
+        let ch = match self.class {
+            Some(c) => ch.into_iter().map(|m| m.map(|v| c.convert(v))).collect(),
+            None => ch,
+        };
+        Image { ch, class: self.class, logical: false }
+    }
+    pub fn value(self) -> Value {
+        image_value(self.ch, self.class)
     }
 }
 
-/// The channels of an image: one matrix for grey, three for a `{R, G, B}` colour image.
-pub fn channels(v: &Value, what: &str) -> Result<Vec<Matrix>> {
-    match v {
+/// A grey (one channel) or colour (three channels: an H×W×3 array) image as a value of
+/// `class` (None: double).
+pub fn image_value(mut ch: Vec<Matrix>, class: Option<NumClass>) -> Value {
+    let m = if ch.len() == 1 {
+        ch.remove(0)
+    } else {
+        let (h, w) = (ch[0].rows, ch[0].cols);
+        let mut data = Vec::with_capacity(h * w * ch.len());
+        for m in &ch {
+            data.extend_from_slice(&m.data);
+        }
+        Matrix::nd(&[h, w, ch.len()], data)
+    };
+    as_class(class, &m)
+}
+
+/// The channels of an image: an H×W (grey) or H×W×3 (colour) array, or an old-style
+/// `{R, G, B}` cell.
+pub fn channels(v: &Value, what: &str) -> Result<Image> {
+    let (m, class, logical) = match v {
         Value::Cell(c) => {
             let ch: Vec<Matrix> = c.data.iter().map(Value::to_matrix).collect::<Result<_>>().map_err(|_| colour_error(what))?;
-            if ch.len() != 3 || ch.iter().any(|m| m.rows != ch[0].rows || m.cols != ch[0].cols) {
+            if ch.len() != 3 || ch.iter().any(|m| m.rows != ch[0].rows || m.cols != ch[0].cols || m.is_nd()) {
                 return Err(colour_error(what));
             }
-            Ok(ch)
+            let class = legacy_class(&ch);
+            return Ok(Image::new(ch, class));
         }
-        Value::Str(_) | Value::Char(_) => Err(Error::msg(format!("{what} must be an image, got text")).hint("read a file first: I = imread(\"photo.png\")")),
-        v => Ok(vec![v.to_matrix()?]),
+        Value::Str(_) | Value::Char(_) => return Err(Error::msg(format!("{what} must be an image, got text")).hint("read a file first: I = imread(\"photo.png\")")),
+        Value::Typed(t) => (t.m.clone(), Some(t.class), false),
+        Value::Bool(m) => (m.clone(), None, true),
+        v => (v.to_matrix()?, None, false),
+    };
+    let dims = m.dims();
+    let ch = match dims.as_slice() {
+        [_, _] => vec![m],
+        [h, w, 3] => {
+            let n = h * w;
+            (0..3).map(|k| Matrix::new(*h, *w, m.data[k * n..(k + 1) * n].to_vec())).collect()
+        }
+        _ => return Err(colour_error(what)),
+    };
+    Ok(Image { ch, class, logical })
+}
+
+/// The class an old `{R, G, B}` image stands for: whole numbers up to 255 were uint8,
+/// up to 65535 uint16.
+fn legacy_class(ch: &[Matrix]) -> Option<NumClass> {
+    let vals = || ch.iter().flat_map(|m| m.data.iter());
+    if !vals().all(|v| *v >= 0.0 && v.fract() == 0.0) {
+        return None;
+    }
+    let max = vals().fold(0.0f64, |a, &b| a.max(b));
+    if max <= 1.0 {
+        None
+    } else if max <= 255.0 {
+        Some(NumClass::UInt8)
+    } else if max <= 65535.0 {
+        Some(NumClass::UInt16)
+    } else {
+        None
     }
 }
 
 fn colour_error(what: &str) -> Error {
-    Error::msg(format!("{what} must be a matrix or a colour image {{R, G, B}}")).hint("a colour image is a 1×3 cell of equal-size matrices, as imread gives it")
+    let dims = "an H×W (grey) or H×W×3 (colour) array";
+    Error::msg(format!("{what} must be {dims}")).hint("as imread gives it; build one with cat(3, R, G, B)")
 }
 
 fn text(v: &Value) -> Option<String> {
     match v {
         Value::Str(s) | Value::Char(s) => Some(s.to_lowercase()),
         _ => None,
-    }
-}
-
-/// The value of full white: 1 for images in 0–1, else 255 or 65535.
-pub fn white(ch: &[Matrix]) -> f64 {
-    let max = ch.iter().flat_map(|m| m.data.iter()).filter(|v| v.is_finite()).fold(0.0f64, |a, &b| a.max(b));
-    if max <= 1.0 {
-        1.0
-    } else if max <= 255.0 {
-        255.0
-    } else {
-        65535.0
-    }
-}
-
-/// Whole numbers in 0–255 or 0–65535: an image read from an 8- or 16-bit file.
-fn integer_range(ch: &[Matrix]) -> Option<f64> {
-    let w = white(ch);
-    let whole = ch.iter().flat_map(|m| m.data.iter()).all(|v| *v >= 0.0 && v.fract() == 0.0);
-    (w > 1.0 && whole).then_some(w)
-}
-
-/// Round and clip new pixels like the input's integer type, if it had one.
-fn requantize(like: &[Matrix], out: Vec<Matrix>) -> Vec<Matrix> {
-    match integer_range(like) {
-        Some(w) => out.into_iter().map(|m| m.map(|v| if v.is_nan() { 0.0 } else { v.round().clamp(0.0, w) })).collect(),
-        None => out,
     }
 }
 
@@ -451,7 +509,7 @@ fn raster(ch: &[Matrix], lo: f64, hi: f64, x: (f64, f64), y: (f64, f64)) -> Rast
         }
         Pixels::Rgba(rgba)
     };
-    Raster { width: w, height: h, pixels, x, y }
+    Raster { width: w, height: h, pixels, x, y, colorbar: false }
 }
 
 /// Map an N×3 colormap (0–1) to a figure colormap.
@@ -484,7 +542,8 @@ fn imshow(a: &[Value]) -> Result<Figure> {
     let Some(first) = a.first() else {
         return Err(Error::msg("give an image: imshow(I)").hint("e.g. I = imread(\"photo.png\"); imshow(I)"));
     };
-    let mut ch = channels(first, "imshow's image")?;
+    let img = channels(first, "imshow's image")?;
+    let mut ch = img.ch.clone();
     let mut fig = image_figure();
     let mut rest = &a[1..];
     let mut range: Option<(f64, f64)> = None;
@@ -508,7 +567,7 @@ fn imshow(a: &[Value]) -> Result<Figure> {
         }
         rest = &rest[1..];
     }
-    let (lo, hi) = range.unwrap_or((0.0, white(&ch)));
+    let (lo, hi) = range.unwrap_or(img.range());
     if ch.len() == 1 && fig.colormap.colors().is_none() {
         fig.colormap = Colormap::parse("gray").expect("gray is a colormap");
     }
@@ -532,7 +591,8 @@ fn image(a: &[Value]) -> Result<Figure> {
         [x, y, c] => (Some((x.to_matrix()?, y.to_matrix()?)), c),
         _ => return Err(Error::msg("give image(C) or image(x, y, C)")),
     };
-    let ch = channels(c, "image's colours")?;
+    let img = channels(c, "image's colours")?;
+    let ch = &img.ch;
     let (h, w) = (ch[0].rows as f64, ch[0].cols as f64);
     let ends = |m: &Matrix, n: f64| -> (f64, f64) {
         match m.data.as_slice() {
@@ -546,7 +606,8 @@ fn image(a: &[Value]) -> Result<Figure> {
         None => ((1.0, w), (1.0, h)),
     };
     let mut fig = Figure { yreverse: true, ..Default::default() };
-    let mut r = raster(&ch, 0.0, white(&ch), x, y);
+    let (lo, hi) = img.range();
+    let mut r = raster(ch, lo, hi, x, y);
     if let Pixels::Scaled { values, .. } = r.pixels {
         r.pixels = Pixels::Indexed(values);
     }
@@ -555,31 +616,32 @@ fn image(a: &[Value]) -> Result<Figure> {
     Ok(fig)
 }
 
-/// Histogram counts of an image's values over `n` bins centred from 0 to full white.
-fn imhist(ch: &Matrix, n: usize, top: f64) -> (Vec<f64>, Vec<f64>) {
+/// Histogram counts of an image's values over `n` bins centred from black (`lo`) to full
+/// white (`top`).
+fn imhist(ch: &Matrix, n: usize, lo: f64, top: f64) -> (Vec<f64>, Vec<f64>) {
     let mut counts = vec![0.0; n];
     for &v in &ch.data {
         if v.is_finite() {
-            let k = ((v / top).clamp(0.0, 1.0) * (n - 1) as f64).round() as usize;
+            let k = (((v - lo) / (top - lo)).clamp(0.0, 1.0) * (n - 1) as f64).round() as usize;
             counts[k] += 1.0;
         }
     }
-    let x = (0..n).map(|k| if n > 1 { top * k as f64 / (n - 1) as f64 } else { 0.0 }).collect();
+    let x = (0..n).map(|k| if n > 1 { lo + (top - lo) * k as f64 / (n - 1) as f64 } else { lo }).collect();
     (counts, x)
 }
 
 // ---------------------------------------------------------------- builtins
 
 fn per_channel(v: &Value, what: &str, f: impl Fn(&Matrix) -> Matrix) -> Result<Value> {
-    let ch = channels(v, what)?;
-    let out = ch.iter().map(f).collect();
-    Ok(image_value(requantize(&ch, out)))
+    let img = channels(v, what)?;
+    let out = img.ch.iter().map(f).collect();
+    Ok(img.with(out).value())
 }
 
 pub fn register(it: &mut Interpreter) {
     it.register(
         "imshow",
-        "imshow(I) — show an image: a grey matrix or a colour image {R, G, B} (values 0–1, or 0–255 as imread gives them)\n  imshow(I, [lo hi]) — grey from lo (black) to hi (white); imshow(I, []) uses I's own range\n  imshow(X, map) — indexed image: values 1..N pick rows of an N×3 colormap",
+        "imshow(I) — show an image: H×W grey or H×W×3 colour, uint8 (0–255) or uint16 as imread gives them, or double 0–1\n  imshow(I, [lo hi]) — grey from lo (black) to hi (white); imshow(I, []) uses I's own range\n  imshow(X, map) — indexed image: values 1..N pick rows of an N×3 colormap",
         |it, a, _| {
             let fig = imshow(&a)?;
             it.push_figure(fig);
@@ -588,7 +650,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "image",
-        "image(C) / image(x, y, C) — matrix values pick colours of the colormap (1 is the first; colormap(M) sets them); a colour image {R, G, B} shows in true colour",
+        "image(C) / image(x, y, C) — matrix values pick colours of the colormap (1 is the first; colormap(M) sets them); an H×W×3 colour image shows in true colour",
         |it, a, _| {
             let fig = image(&a)?;
             it.push_figure(fig);
@@ -600,13 +662,13 @@ pub fn register(it: &mut Interpreter) {
         "imresize(I, scale) / imresize(I, [rows cols]) — resize an image (bicubic, antialiased when shrinking);\n  imresize(..., \"nearest\" | \"bilinear\" | \"bicubic\"); NaN in [rows cols] keeps the aspect ratio",
         |_, a, _| {
             let Some(first) = a.first() else { return Err(Error::msg("give imresize(I, scale) or imresize(I, [rows cols])")) };
-            let ch = channels(first, "imresize's image")?;
+            let img = channels(first, "imresize's image")?;
             let size = a.get(1).ok_or_else(|| Error::msg("give a scale or a size: imresize(I, 0.5) or imresize(I, [100 200])"))?.to_matrix()?;
             let meth = match a.get(2) {
                 Some(v) => method(&text(v).ok_or_else(|| Error::msg("the method must be a string"))?, "imresize")?,
                 None => Method::Bicubic,
             };
-            let (r, c) = (ch[0].rows as f64, ch[0].cols as f64);
+            let (r, c) = (img.rows() as f64, img.cols() as f64);
             let (nr, nc) = match size.data.as_slice() {
                 [s] if *s > 0.0 => ((r * s).ceil(), (c * s).ceil()),
                 [a, b] if a.is_nan() && *b > 0.0 => ((r * b / c).ceil(), *b),
@@ -617,12 +679,13 @@ pub fn register(it: &mut Interpreter) {
             if nr * nc > 1e8 {
                 return Err(Error::msg(format!("{nr}×{nc} pixels is too large an image")));
             }
-            Ok(vec![per_channel(first, "imresize's image", |m| resize(m, nr as usize, nc as usize, meth))?])
+            let out = img.ch.iter().map(|m| resize(m, nr as usize, nc as usize, meth)).collect();
+            Ok(vec![img.with(out).value()])
         },
     );
     it.register(
         "rgb2gray",
-        "rgb2gray(RGB) — grey image from a colour image {R, G, B}: 0.2989 R + 0.5870 G + 0.1140 B; rgb2gray(map) turns an N×3 colormap grey",
+        "rgb2gray(RGB) — grey image from an H×W×3 colour image: 0.2989 R + 0.5870 G + 0.1140 B, same class; rgb2gray(map) turns an N×3 colormap grey",
         |_, a, _| {
             let Some(first) = a.first() else { return Err(Error::msg("give rgb2gray(RGB)")) };
             const W: [f64; 3] = [0.298936021293775, 0.587043074451121, 0.114020904255103];
@@ -633,21 +696,22 @@ pub fn register(it: &mut Interpreter) {
                     return Ok(vec![Value::Num(from_fn(m.rows, 3, |i, _| g[i]))]);
                 }
             }
-            let ch = channels(first, "rgb2gray's image")?;
+            let img = channels(first, "rgb2gray's image")?;
+            let ch = &img.ch;
             if ch.len() != 3 {
-                return Err(Error::msg("rgb2gray needs a colour image {R, G, B}").hint("this image is already grey"));
+                return Err(Error::msg("rgb2gray needs an H×W×3 colour image").hint("this image is already grey"));
             }
             let g = Matrix::new(ch[0].rows, ch[0].cols, (0..ch[0].data.len()).map(|k| (0..3).map(|c| W[c] * ch[c].data[k]).sum()).collect());
-            Ok(vec![image_value(requantize(&ch, vec![g]))])
+            Ok(vec![img.with(vec![g]).value()])
         },
     );
     it.register(
         "im2double",
-        "im2double(I) — image values as 0–1: divides 0–255 (8-bit) or 0–65535 (16-bit) images; a 0–1 image is unchanged",
+        "im2double(I) — image values as doubles 0–1: uint8 divides by 255, uint16 by 65535 (int16 shifts first); a double image is unchanged",
         |_, a, _| {
-            let ch = channels(a.first().ok_or_else(|| Error::msg("give im2double(I)"))?, "im2double's image")?;
-            let w = white(&ch);
-            Ok(vec![image_value(ch.into_iter().map(|m| m.map(|v| v / w)).collect())])
+            let img = channels(a.first().ok_or_else(|| Error::msg("give im2double(I)"))?, "im2double's image")?;
+            let (lo, hi) = img.range();
+            Ok(vec![image_value(img.ch.into_iter().map(|m| m.map(|v| (v - lo) / (hi - lo))).collect(), None)])
         },
     );
     it.register(
@@ -673,7 +737,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "imfilter",
-        "imfilter(I, h) — filter an image with kernel h (correlation, zero outside, same size; colour images per channel);\n  options: \"symmetric\" | \"replicate\" | \"circular\" or a number for outside values, \"full\", \"conv\"",
+        "imfilter(I, h) — filter an image with kernel h (correlation, zero outside, same size and class; colour images per channel);\n  options: \"symmetric\" | \"replicate\" | \"circular\" or a number for outside values, \"full\", \"conv\"",
         |_, a, _| {
             let (Some(img), Some(h)) = (a.first(), a.get(1)) else {
                 return Err(Error::msg("give imfilter(I, h)").hint("e.g. imfilter(I, fspecial(\"gaussian\", 5, 1), \"replicate\")"));
@@ -732,9 +796,9 @@ pub fn register(it: &mut Interpreter) {
         "imhist(I) — histogram of a grey image's values in 256 bins (2 for a logical image);\n  imhist(I, n) uses n bins; [counts, x] = imhist(I) gives the counts and bin centres instead of a plot",
         |it, a, nargout| {
             let Some(img) = a.first() else { return Err(Error::msg("give imhist(I)")) };
-            let ch = channels(img, "imhist's image")?;
-            if ch.len() != 1 {
-                return Err(Error::msg("imhist needs a grey image").hint("use imhist(rgb2gray(RGB)), or one channel: imhist(RGB{1})"));
+            let im = channels(img, "imhist's image")?;
+            if im.ch.len() != 1 {
+                return Err(Error::msg("imhist needs a grey image").hint("use imhist(rgb2gray(RGB)), or one channel: imhist(RGB(:, :, 1))"));
             }
             let n = match a.get(1) {
                 Some(v) => {
@@ -747,12 +811,12 @@ pub fn register(it: &mut Interpreter) {
                 None if matches!(img, Value::Bool(_)) => 2,
                 None => 256,
             };
-            let top = white(&ch);
-            let (counts, x) = imhist(&ch[0], n, top);
+            let (lo, top) = im.range();
+            let (counts, x) = imhist(&im.ch[0], n, lo, top);
             if nargout > 0 {
                 return Ok(vec![Value::Num(Matrix::new(n, 1, counts)), Value::Num(Matrix::new(n, 1, x.clone()))]);
             }
-            let half = if n > 1 { top / (n - 1) as f64 / 2.0 } else { 0.5 };
+            let half = if n > 1 { (top - lo) / (n - 1) as f64 / 2.0 } else { 0.5 };
             let mut edges: Vec<f64> = x.iter().map(|c| c - half).collect();
             edges.push(x[n - 1] + half);
             let mut fig = Figure { grid: true, ..Default::default() };

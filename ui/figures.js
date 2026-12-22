@@ -3,7 +3,8 @@
 // Numera's renderer ends every cartesian plot area with an invisible
 // <rect class="nm-axes" data-path data-time="xkind ykind" data-axes="x0 x1 y0 y1 xlog ylog yrev">,
 // its data mapping in axis units (log10 on a log axis). From it the mouse maps to data
-// values; on a datetime or duration axis (seconds) the readout shows dates or hh:mm:ss.
+// values; on a datetime or duration axis (seconds) the readout shows dates or hh:mm:ss,
+// on a map (kinds "lon" and "lat" or "mercator") latitude and longitude in degrees.
 // Zooming and panning ask the kernel to draw the figure again with new limits
 // (`figure_view`), so ticks, labels and clipping stay right; stacked panels such as a
 // Bode diagram share their x axis there. The readout asks for the nearest data point
@@ -74,8 +75,13 @@ const Figures = (() => {
 
   // a value on an axis of the given kind: seconds as a date or hh:mm:ss, else a number
   const pad = (n, w = 2) => String(n).padStart(w, "0");
+  // maps: x is the longitude, y the latitude or its Mercator projection (degrees)
+  const degrees = (v, hemis) => `${Math.abs(v).toFixed(3).replace(/\.?0+$/, "")}°${v > 0 ? hemis[0] : v < 0 ? hemis[1] : ""}`;
   const fmtAs = (kind, v) => {
     if (!isFinite(v) || kind === "-" || !kind) return fmt(v);
+    if (kind === "lon") return degrees(v, "EW");
+    if (kind === "lat") return degrees(v, "NS");
+    if (kind === "mercator") return degrees((Math.atan(Math.sinh((v * Math.PI) / 180)) * 180) / Math.PI, "NS");
     if (kind === "datetime") {
       const d = new Date(Math.round(v * 1000));
       const date = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
@@ -86,6 +92,10 @@ const Figures = (() => {
     const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
     return `${v < 0 ? "-" : ""}${pad(h)}:${pad(m)}:${r % 1 ? r.toFixed(1).padStart(4, "0") : pad(r)}`;
   };
+
+  // "x = …   y = …", or "lat, lon" on a map
+  const readout = (ax, x, y) =>
+    ax.xtime === "lon" ? `${fmtAs(ax.ytime, y)}, ${fmtAs("lon", x)}` : `x = ${fmtAs(ax.xtime, x)}   y = ${fmtAs(ax.ytime, y)}`;
 
   // the axes under a client point, if any
   function axesAt(root, cx, cy) {
@@ -437,7 +447,7 @@ const Figures = (() => {
       if (!ax) return hideTip();
       lastPath = ax.path;
       const { X, Y } = toAxis(ax, ev.clientX, ev.clientY);
-      showTip(`x = ${fmtAs(ax.xtime, dataX(ax, X))}   y = ${fmtAs(ax.ytime, dataY(ax, Y))}`, ev.clientX, ev.clientY);
+      showTip(readout(ax, dataX(ax, X), dataY(ax, Y)), ev.clientX, ev.clientY);
       tip.classList.add("free");
       if (pickBusy) return;
       pickBusy = true;
@@ -445,7 +455,7 @@ const Figures = (() => {
         const p = await call("figure_pick", { id, path: ax.path, x: dataX(ax, X), y: dataY(ax, Y), xspan: ax.x1 - ax.x0, yspan: ax.y1 - ax.y0 });
         if (p && !drag && host.matches(":hover")) {
           const at = toClient(ax, axisX(ax, p.x), axisY(ax, p.y));
-          showTip(`${p.label ? p.label + ":  " : ""}x = ${fmtAs(ax.xtime, p.x)}   y = ${fmtAs(ax.ytime, p.y)}`, at.cx, at.cy, p.color);
+          showTip(`${p.label ? p.label + ":  " : ""}${readout(ax, p.x, p.y)}`, at.cx, at.cy, p.color);
           tip.classList.remove("free");
         }
       } catch (_) {

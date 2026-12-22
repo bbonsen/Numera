@@ -1,0 +1,114 @@
+//! Maps: geoplot, geoscatter, geodensityplot, geobasemap, geolimits (geo_cmds.rs, plot/geo.rs).
+
+use numera_core::plot::geo::{Basemap, Projection};
+use numera_core::plot::{Layer, PlotKind};
+use numera_core::value::Value;
+use numera_core::Interpreter;
+
+fn eval(it: &mut Interpreter, src: &str) {
+    it.eval(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+}
+
+fn nums(it: &Interpreter, name: &str) -> Vec<f64> {
+    it.get_var(name).unwrap_or_else(|| panic!("no {name}")).to_matrix().unwrap().data
+}
+
+#[test]
+fn geoplot_keeps_degrees_and_draws_a_map() {
+    let mut it = Interpreter::new();
+    eval(&mut it, "geoplot([52.37 48.86], [4.90 362.5], \"r-o\", \"LineWidth\", 2)");
+    let figs = it.take_figures();
+    let f = &figs[0];
+    let g = f.geo.expect("a map");
+    assert_eq!((g.projection, g.basemap), (Projection::Equirectangular, Basemap::Countries));
+    // latitude first in, stored as x = lon (wrapped into -180..180), y = lat
+    assert_eq!(f.series[0].x, vec![4.90, 2.5]);
+    assert_eq!(f.series[0].y, vec![52.37, 48.86]);
+    assert_eq!(f.styles[0].color.as_deref(), Some("#dc2626"));
+    let svg = f.to_svg();
+    assert!(svg.contains(r##"fill="#eef4fa""##), "sea colour");
+    assert!(svg.contains("°N</text>") && svg.contains("°E</text>"), "degree ticks");
+    assert!(svg.contains(r#"data-time="lon lat""#), "readout kinds for the app");
+    assert!(!svg.contains("nm:"));
+    // Mercator: the projected copy holds map y; the readout gets "mercator"
+    eval(&mut it, "geoscatter([0 60], [0 10], \"Projection\", \"mercator\", \"Basemap\", \"none\")");
+    let f = &it.take_figures()[0];
+    assert_eq!(f.series[0].kind, PlotKind::Scatter);
+    let p = f.projected();
+    assert!((p.series[0].y[1] - (75f64.to_radians().tan().ln().to_degrees())).abs() < 1e-9, "y = ln(tan(45° + 30°))");
+    let svg = f.to_svg();
+    assert!(svg.contains(r#"data-time="lon mercator""#));
+    assert!(!svg.contains("geo-land"), "no basemap");
+}
+
+#[test]
+fn limits_basemap_and_hold() {
+    let mut it = Interpreter::new();
+    eval(&mut it, "geoplot([40 50], [0 10]); geolimits([35 60], [-12 30]); [la, lo] = geolimits(); b = geobasemap(); geobasemap coastlines; hold on; geoplot([45 46], [5 6], \"k\"); hold off");
+    assert_eq!(nums(&it, "la"), vec![35.0, 60.0]);
+    assert_eq!(nums(&it, "lo"), vec![-12.0, 30.0]);
+    assert!(matches!(it.get_var("b"), Some(Value::Str(s)) if s == "countries"));
+    let figs = it.take_figures();
+    assert_eq!(figs.len(), 1, "hold on draws on the same map");
+    let f = &figs[0];
+    assert_eq!(f.series.len(), 2);
+    assert_eq!(f.geo.unwrap().basemap, Basemap::Coastlines);
+    assert_eq!((f.xlim, f.ylim), (Some((-12.0, 30.0)), Some((35.0, 60.0))));
+    // automatic limits: the data with room around it
+    eval(&mut it, "geoplot([10 20], [30 50]); [la, lo] = geolimits();");
+    assert_eq!(nums(&it, "la"), vec![9.0, 21.0]);
+    assert_eq!(nums(&it, "lo"), vec![28.0, 52.0]);
+    // zooming in the app sends map units; a map keeps latitude
+    let mut f = it.take_figures().remove(0);
+    eval(&mut it, "geoscatter(0, 0, \"Projection\", \"mercator\")");
+    let mut m = it.take_figures().remove(0);
+    let y = Projection::Mercator.y(45.0);
+    let v = m.view_state();
+    assert!(m.set_view(&v, "", Some((-5.0, 5.0)), Some((0.0, y))));
+    let (a, b) = m.ylim.unwrap();
+    assert!(a.abs() < 1e-12 && (b - 45.0).abs() < 1e-9);
+    let v = f.view_state();
+    assert!(f.set_view(&v, "", None, Some((10.0, 12.0))));
+    assert_eq!(f.ylim, Some((10.0, 12.0)));
+}
+
+#[test]
+fn density_and_errors() {
+    let mut it = Interpreter::new();
+    eval(&mut it, "lat = [50 50.1 50.2 51 52]; lon = [5 5.1 5 6 7]; geodensityplot(lat, lon, \"Radius\", 50); colorbar");
+    let f = &it.take_figures()[0];
+    let Layer::Raster(r) = &f.layers[0] else { panic!("a raster") };
+    assert!(r.colorbar);
+    // the surface covers the points with the reach of the kernel (1.5 × radius) around them
+    let [x0, x1, y0, y1] = r.edges();
+    assert!(x0 < 5.0 - 1.0 && x1 > 7.0 + 1.0 && y0 < 50.0 - 0.6 && y1 > 52.0 + 0.6);
+    let svg = f.to_svg();
+    assert!(svg.contains(r#"class="colorbar""#) && svg.contains(r#"<image class="raster""#));
+    // Mercator resamples the rows
+    eval(&mut it, "geodensity(lat, lon, [1 1 1 1 5], \"Projection\", \"mercator\")");
+    let f = &it.take_figures()[0];
+    let Layer::Raster(r) = &f.projected().layers[0] else { panic!() };
+    assert!(r.height > 2 && (r.y.1 - Projection::Mercator.y(52.0)).abs() > 0.1);
+    for (src, hint) in [
+        ("geoplot([1 2], [3 4], [5 6])", "pairs"),
+        ("geoplot([100 0], [0 0])", "latitude first"),
+        ("geoscatter([1 2], [3 4], 10, [1 2])", "not supported yet"),
+        ("geoplot([1 2], [3 4], \"Projection\", \"robinson\")", "mercator"),
+        ("geoplot([1 2], [3 4], \"Basemap\", \"satellite\")", "coastlines"),
+        ("plot(1:3); geobasemap none", "not a map"),
+        ("geodensityplot([1 2], [3 4], \"Radius\", -1)", ""),
+    ] {
+        let e = it.eval(src).unwrap_err();
+        let text = format!("{} {}", e.message, e.hint.clone().unwrap_or_default());
+        assert!(text.contains(hint), "{src}: {e:?}");
+    }
+}
+
+#[test]
+fn nan_breaks_lines() {
+    let mut it = Interpreter::new();
+    eval(&mut it, "plot([1 2 NaN 3 4], [1 2 NaN 3 1])");
+    let svg = it.take_figures()[0].to_svg();
+    let d = svg.split(r#"<path d=""#).nth(1).unwrap().split('"').next().unwrap();
+    assert_eq!(d.matches('M').count(), 2, "two pieces: {d}");
+}

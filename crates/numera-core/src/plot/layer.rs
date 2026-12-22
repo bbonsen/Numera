@@ -106,6 +106,8 @@ pub struct Raster {
     pub pixels: Pixels,
     pub x: (f64, f64),
     pub y: (f64, f64),
+    /// Show the colormap beside the plot (`colorbar`); grey and indexed pixels only.
+    pub colorbar: bool,
 }
 
 impl Raster {
@@ -232,13 +234,22 @@ impl Layer {
     }
 
     /// The colorbar this layer wants: value range and, for filled contours, the band edges.
-    pub(crate) fn colorbar(&self) -> Option<super::field::Colorbar> {
+    pub(crate) fn colorbar(&self, cmap: &super::Colormap) -> Option<super::field::Colorbar> {
         match self {
             Layer::Field(f) if f.colorbar => {
                 let (lo, hi) = f.zrange();
                 let bands = if f.kind == FieldKind::Filled { Some(f.levels()) } else { None };
                 Some(super::field::Colorbar { lo, hi, bands })
             }
+            Layer::Raster(r) if r.colorbar => match &r.pixels {
+                Pixels::Scaled { lo, hi, .. } => Some(super::field::Colorbar { lo: *lo, hi: if hi > lo { *hi } else { lo + 1.0 }, bands: None }),
+                // values 1..n pick colours: one band per colour of a custom map
+                Pixels::Indexed(_) => Some(match cmap.colors() {
+                    Some(c) => super::field::Colorbar { lo: 0.5, hi: c.len() as f64 + 0.5, bands: Some((1..c.len()).map(|k| k as f64 + 0.5).collect()) },
+                    None => super::field::Colorbar { lo: 1.0, hi: 256.0, bands: None },
+                }),
+                Pixels::Rgba(_) => None,
+            },
             _ => None,
         }
     }

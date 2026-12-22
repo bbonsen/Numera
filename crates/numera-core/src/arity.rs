@@ -29,6 +29,10 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "userpath" => 0,
         "genpath" | "savepath" | "doc" => 1,
         "pkg" => return Some(None),
+        // image colour scales and files, maps (imaging.rs, geo_cmds.rs, numera-data)
+        "colorbar" | "imfinfo" | "readgeojson" | "geobasemap" => 1,
+        "geolimits" => 2,
+        "geoplot" | "geoscatter" | "geodensityplot" | "geodensity" => return Some(None),
         // 1-D PDEs (numera-sim's pdepe)
         "pdeval" => 4,
         "pdepe" => return Some(None),

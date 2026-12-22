@@ -300,7 +300,7 @@ impl Interpreter {
     }
 
     /// The figure (or subplot cell) that `title`, `xlim`, `legend`… change.
-    fn current_axes(&mut self) -> Result<&mut Figure> {
+    pub(crate) fn current_axes(&mut self) -> Result<&mut Figure> {
         if let Some(n) = self.plot_state.selected {
             if !self.bring_to_front(n) {
                 self.plot_state.selected = None;
@@ -321,7 +321,7 @@ impl Interpreter {
 
 // ---------------------------------------------------------------- argument helpers
 
-fn str_of(v: &Value, what: &str) -> Result<String> {
+pub(crate) fn str_of(v: &Value, what: &str) -> Result<String> {
     match v {
         Value::Str(s) => Ok(s.clone()),
         other => Err(Error::msg(format!("{what} must be a string, got a {}", other.type_name()))),
@@ -400,7 +400,7 @@ fn set_colors(fig: &mut Figure, colors: &[(String, Option<f64>)]) {
     }
 }
 
-fn is_option_key(s: &str) -> bool {
+pub(crate) fn is_option_key(s: &str) -> bool {
     OPTION_KEYS.contains(&s.to_lowercase().as_str())
 }
 
@@ -709,7 +709,7 @@ fn flush(fig: &mut Figure, pending: &mut Vec<(Matrix, Option<TimeKind>)>, kind: 
 
 /// `plot`-style arguments: data groups, optional line specs such as `"r--"` after each
 /// group, then name/value options.
-fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
+pub(crate) fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
     let ex = expand_table(a)?;
     let a = ex.args;
     let mut fig = Figure { grid: true, ..Default::default() };
@@ -1741,6 +1741,35 @@ pub fn register(it: &mut Interpreter) {
         };
         apply_axis(it.current_axes()?, &v)
             .map(|_| vec![])
+    });
+    it.register("colorbar", "colorbar / colorbar off — show or hide the colour scale of the current plot's image (imshow, image, imagesc, geodensity) or contours", |it, a, _| {
+        let on = match a.first() {
+            None => true,
+            Some(v) => match str_of(v, "the colorbar mode")?.to_lowercase().as_str() {
+                "on" | "show" | "eastoutside" | "east" => true,
+                "off" | "hide" => false,
+                m => return Err(Error::msg(format!("unknown colorbar mode \"{m}\"")).hint("use colorbar, colorbar on or colorbar off")),
+            },
+        };
+        let f = it.current_axes()?;
+        let mut found = false;
+        for l in f.layers.iter_mut() {
+            match l {
+                Layer::Field(fl) => {
+                    fl.colorbar = on;
+                    found = true;
+                }
+                Layer::Raster(r) if !matches!(r.pixels, crate::plot::Pixels::Rgba(_)) => {
+                    r.colorbar = on;
+                    found = true;
+                }
+                _ => {}
+            }
+        }
+        if !found && on {
+            return Err(Error::msg("the current plot has nothing to show a colour scale for").hint("colorbar goes with grey or indexed images (imshow, image), imagesc, contour and geodensity; a true-colour image has no colour scale"));
+        }
+        none()
     });
     it.register("view", "view(az, el) — viewing angles in degrees of the current surf/mesh plot (default -37.5, 30); view(2) looks from above", |it, a, _| {
         let (az, el) = match a.as_slice() {
