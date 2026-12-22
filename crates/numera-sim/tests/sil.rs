@@ -1033,3 +1033,14 @@ fn generated_c_matches_simulation_dynamic_state_selection() {
     check_sil(&cartesian_pendulum(2.5, "rk4", 0.002, 5.0, true), "pend_driven");
     check_sil(&cartesian_pendulum(2.0, "ros2", 0.002, 3.0, false), "pend_ros2");
 }
+
+/// Planar mechanics in C: the double pendulum (joint coordinates, explicit) and the
+/// slider-crank (a closed loop: its constraints solved by Newton inside every step).
+#[test]
+fn generated_c_matches_simulation_planar_mechanics() {
+    let mut m = physical_example("double_pendulum", "rk4", 0.002, 3.0);
+    m.blocks.retain(|b| b.id != "path");
+    m.connections.retain(|(_, d)| !d.starts_with("path"));
+    check_sil(&m, "planar_double");
+    check_sil(&physical_example("slider_crank", "rk4", 0.001, 1.0), "planar_crank");
+}

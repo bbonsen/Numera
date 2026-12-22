@@ -684,3 +684,179 @@ equation
   port_b.Q = -Q;
   annotation(icon = "heat_flow_sensor", domain = "thermal");
 end HeatFlowSensor;
+
+// ---------------------------------------------------------------- planar mechanics
+// Rigid bodies moving in the x-y plane (gravity along -y). A frame carries the position (x, y)
+// and the angle phi of a point of a body, and the force (fx, fy, in the world's axes) and the
+// torque tau on the component there. The joints keep their angle and travel as states
+// (StateSelect.prefer), so a chain of bodies runs in joint coordinates.
+
+connector Frame "Planar frame"
+  Real x(unit = "m") "Position along x";
+  Real y(unit = "m") "Position along y";
+  Real phi(unit = "rad") "Angle";
+  flow Real fx(unit = "N") "Force on the component along x";
+  flow Real fy(unit = "N") "Force on the component along y";
+  flow Real tau(unit = "N.m") "Torque on the component";
+end Frame;
+
+model PlanarFixed "Fixed frame (planar reference): the world"
+  Frame frame;
+  parameter Real x0(unit = "m") = 0 "Position along x";
+  parameter Real y0(unit = "m") = 0 "Position along y";
+  parameter Real phi0(unit = "rad") = 0 "Angle";
+equation
+  frame.x = x0;
+  frame.y = y0;
+  frame.phi = phi0;
+  annotation(icon = "planar_fixed", domain = "planar");
+end PlanarFixed;
+
+model Body "Rigid body: mass and moment of inertia at its frame (the centre of mass), under gravity"
+  Frame frame;
+  parameter Real m(unit = "kg") = 1 "Mass";
+  parameter Real J(unit = "kg.m2") = 0.1 "Moment of inertia about the centre of mass";
+  parameter Real g(unit = "m/s2") = 9.81 "Gravity (along -y)";
+  parameter Real x0(unit = "m") = 0 "Initial position along x";
+  parameter Real y0(unit = "m") = 0 "Initial position along y";
+  parameter Real phi0(unit = "rad") = 0 "Initial angle";
+  parameter Real vx0(unit = "m/s") = 0 "Initial speed along x";
+  parameter Real vy0(unit = "m/s") = 0 "Initial speed along y";
+  parameter Real w0(unit = "rad/s") = 0 "Initial angular speed";
+  Real x(unit = "m", start = x0) "Position along x";
+  Real y(unit = "m", start = y0) "Position along y";
+  Real phi(unit = "rad", start = phi0) "Angle";
+  Real vx(unit = "m/s", start = vx0) "Speed along x";
+  Real vy(unit = "m/s", start = vy0) "Speed along y";
+  Real w(unit = "rad/s", start = w0) "Angular speed";
+equation
+  x = frame.x;
+  y = frame.y;
+  phi = frame.phi;
+  vx = der(x);
+  vy = der(y);
+  w = der(phi);
+  m * der(vx) = frame.fx;
+  m * der(vy) = frame.fy - m * g;
+  J * der(w) = frame.tau;
+  annotation(icon = "body", label = m, domain = "planar");
+end Body;
+
+model FixedTranslation "Rigid bar without mass: frame_b at (rx, ry) from frame_a, in frame_a's axes"
+  Frame frame_a, frame_b;
+  parameter Real rx(unit = "m") = 1 "Offset along frame_a's x axis";
+  parameter Real ry(unit = "m") = 0 "Offset along frame_a's y axis";
+equation
+  frame_b.x = frame_a.x + rx * cos(frame_a.phi) - ry * sin(frame_a.phi);
+  frame_b.y = frame_a.y + rx * sin(frame_a.phi) + ry * cos(frame_a.phi);
+  frame_b.phi = frame_a.phi;
+  frame_a.fx + frame_b.fx = 0;
+  frame_a.fy + frame_b.fy = 0;
+  frame_a.tau + frame_b.tau + (frame_b.x - frame_a.x) * frame_b.fy - (frame_b.y - frame_a.y) * frame_b.fx = 0;
+  annotation(icon = "bar", label = rx, domain = "planar");
+end FixedTranslation;
+
+model Revolute "Revolute joint: frame_b turns about frame_a's point by the angle phi"
+  Frame frame_a, frame_b;
+  parameter Real phi0(unit = "rad") = 0 "Initial angle";
+  parameter Real w0(unit = "rad/s") = 0 "Initial angular speed";
+  parameter Real d(unit = "N.m.s/rad") = 0 "Damping in the joint";
+  Real phi(unit = "rad", start = phi0, stateSelect = StateSelect.prefer) "Angle frame_b.phi - frame_a.phi";
+  Real w(unit = "rad/s", start = w0, stateSelect = StateSelect.prefer) "Angular speed";
+  Real a(unit = "rad/s2") "Angular acceleration";
+equation
+  frame_b.x = frame_a.x;
+  frame_b.y = frame_a.y;
+  frame_b.phi = frame_a.phi + phi;
+  w = der(phi);
+  a = der(w);
+  frame_a.fx + frame_b.fx = 0;
+  frame_a.fy + frame_b.fy = 0;
+  frame_a.tau + frame_b.tau = 0;
+  frame_b.tau = d * w;
+  annotation(icon = "revolute", domain = "planar");
+end Revolute;
+
+model Prismatic "Prismatic joint: frame_b slides by s along the direction (ex, ey) of frame_a"
+  Frame frame_a, frame_b;
+  parameter Real ex = 1 "Direction in frame_a's axes: x";
+  parameter Real ey = 0 "Direction in frame_a's axes: y";
+  parameter Real s0(unit = "m") = 0 "Initial travel";
+  parameter Real v0(unit = "m/s") = 0 "Initial speed";
+  parameter Real d(unit = "N.s/m") = 0 "Damping in the joint";
+  Real s(unit = "m", start = s0, stateSelect = StateSelect.prefer) "Travel";
+  Real v(unit = "m/s", start = v0, stateSelect = StateSelect.prefer) "Speed";
+  Real a(unit = "m/s2") "Acceleration";
+equation
+  frame_b.x = frame_a.x + s * (ex * cos(frame_a.phi) - ey * sin(frame_a.phi)) / sqrt(ex^2 + ey^2);
+  frame_b.y = frame_a.y + s * (ex * sin(frame_a.phi) + ey * cos(frame_a.phi)) / sqrt(ex^2 + ey^2);
+  frame_b.phi = frame_a.phi;
+  v = der(s);
+  a = der(v);
+  frame_a.fx + frame_b.fx = 0;
+  frame_a.fy + frame_b.fy = 0;
+  frame_a.tau + frame_b.tau + (frame_b.x - frame_a.x) * frame_b.fy - (frame_b.y - frame_a.y) * frame_b.fx = 0;
+  (frame_b.fx * (ex * cos(frame_a.phi) - ey * sin(frame_a.phi)) + frame_b.fy * (ex * sin(frame_a.phi) + ey * cos(frame_a.phi))) / sqrt(ex^2 + ey^2) = d * v;
+  annotation(icon = "prismatic", domain = "planar");
+end Prismatic;
+
+model PlanarSpringDamper "Spring and damper between the points of two frames, acting along the line between them"
+  Frame frame_a, frame_b;
+  parameter Real c(unit = "N/m") = 100 "Stiffness";
+  parameter Real d(unit = "N.s/m") = 0 "Damping";
+  parameter Real L0(unit = "m") = 0 "Unstretched length";
+  Real len(unit = "m", start = 1) "Distance between the points";
+  Real f(unit = "N") "Tension";
+equation
+  len = sqrt((frame_b.x - frame_a.x)^2 + (frame_b.y - frame_a.y)^2);
+  f = c * (len - L0) + d * der(len);
+  frame_b.fx = f * (frame_b.x - frame_a.x) / len;
+  frame_b.fy = f * (frame_b.y - frame_a.y) / len;
+  frame_a.fx = -frame_b.fx;
+  frame_a.fy = -frame_b.fy;
+  frame_a.tau = 0;
+  frame_b.tau = 0;
+  annotation(icon = "planar_spring", label = c, domain = "planar");
+end PlanarSpringDamper;
+
+model WorldForce "Force and torque on a frame, from signals (in the world's axes)"
+  Frame frame;
+  input Real fx(unit = "N") "Force along x";
+  input Real fy(unit = "N") "Force along y";
+  input Real tau(unit = "N.m") "Torque";
+equation
+  frame.fx = -fx;
+  frame.fy = -fy;
+  frame.tau = -tau;
+  annotation(icon = "world_force", domain = "planar");
+end WorldForce;
+
+model FrameSensor "Measures the position and angle of a frame"
+  Frame frame;
+  output Real x(unit = "m") "Position along x";
+  output Real y(unit = "m") "Position along y";
+  output Real phi(unit = "rad") "Angle";
+equation
+  frame.fx = 0;
+  frame.fy = 0;
+  frame.tau = 0;
+  x = frame.x;
+  y = frame.y;
+  phi = frame.phi;
+  annotation(icon = "frame_sensor", domain = "planar");
+end FrameSensor;
+
+model FrameSpeedSensor "Measures the velocity and angular speed of a frame"
+  Frame frame;
+  output Real vx(unit = "m/s") "Speed along x";
+  output Real vy(unit = "m/s") "Speed along y";
+  output Real w(unit = "rad/s") "Angular speed";
+equation
+  frame.fx = 0;
+  frame.fy = 0;
+  frame.tau = 0;
+  vx = der(frame.x);
+  vy = der(frame.y);
+  w = der(frame.phi);
+  annotation(icon = "frame_speed_sensor", domain = "planar");
+end FrameSpeedSensor;

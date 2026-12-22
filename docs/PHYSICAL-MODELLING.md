@@ -2,7 +2,8 @@
 
 Status: M1 (the core), M2 (index reduction and initialization), M3 (the editor), M4 (events),
 M5 (analysis), M6 (C code), M7 (hydraulic and thermal) and M8's DAE path (without the optional
-exchange formats) are built — see "M1 as built" to "M8 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
+exchange formats) are built — see "M1 as built" to "M8 as built" under §5 — and since then
+switching states in C and planar mechanics. Roadmap row: ARCHITECTURE.md §11,
 phase 9.
 
 Decided (2026-12-21): a Modelica-like component language; the first release covers the
@@ -543,10 +544,53 @@ being good ones, which is where a residual solver was meant to step in. M8 does 
   2 rad, through the horizontal and the bottom, by hand (4 switches, error 4e-13) and in the
   engine with Rodas4 and Dormand–Prince. Without the switch the same pendulum loses its
   solution at the bottom.
-- Not yet: generated C for networks that switch their states (refused with a message); a
-  library component that needs it (planar mechanics); `ode15i` for index 2 and up. The
-  optional exchange part, Modelica subset import and FMU (FMI 2/3) import and export, is not
-  started.
+- Not yet (then): generated C for networks that switch their states and planar mechanics —
+  both built since, below; `ode15i` for index 2 and up. The optional exchange part moved to M9.
+
+### Switching states in C as built
+
+- `network/c.rs`: a network with variants gets the functions of each variant (`N<i>_0_…`,
+  `N<i>_1_…`) and dispatchers under `N<i>` that pass each call to the variant the selection mode
+  names (`N<i>_values`, `N<i>_initial`); outputs and derivatives are read through `N<i>_y(k)`
+  and `N<i>_dx(k)`. `N<i>_update` runs the variant's event iteration (or, without modes, the one
+  evaluation the simulator's does), evaluates every choice's pivot determinant with the same
+  partial pivoting as `det`, and when the current one loses (below half the best) moves the
+  values by name into the better variant's guesses and states, as `Network::update_modes`.
+  `codegen.rs` only lost its refusal and resets the guesses through `Network::c_reset`.
+- Tests (`tests/sil.rs`): the Cartesian pendulum released at 2 rad, through the horizontal and
+  the bottom, against the simulator at every step to 1e-9 — RK4, Euler, ROS2, and driven by a
+  signal (a network with inputs, so with `N<i>_initial`), each with and without live tuning.
+
+### Planar mechanics as built
+
+- **Connector** `Frame`: `x`, `y` (m), `phi` (rad), and the flows `fx`, `fy` (N, world axes)
+  and `tau` (N·m); the domain `planar`, purple in the editor.
+- **Library** (`library.mo`): PlanarFixed, Body (mass and inertia at its frame, the centre of
+  mass; gravity `g` along −y), FixedTranslation (a massless rigid bar, offset `(rx, ry)` in
+  frame_a's axes), Revolute (angle, speed, acceleration, damping `d`), Prismatic (travel along
+  `(ex, ey)`, damping), PlanarSpringDamper (along the line between two points, length `L0`),
+  WorldForce (three signals), FrameSensor and FrameSpeedSensor.
+- **State preference**: `Real phi(stateSelect = StateSelect.prefer)` (also `always`; `default`,
+  `avoid` and `never` are accepted and change nothing). The dummy derivatives are chosen by full
+  pivoting among the variables not preferred first, and a preferred one only where nothing else
+  can be; alias elimination keeps a preferred variable. The joints prefer their coordinates, so
+  a chain runs in joint angles (the double pendulum's states are `j1.phi`, `j1.w`, `j2.phi`,
+  `j2.w`), and a closed loop keeps one joint and solves the loop by Newton.
+- **Dynamic selection only where it matters**: a network now gets variants only when the
+  pivot block of the *chosen* dummies depends on the variables (before: of any candidate). A
+  choice whose block is constant (joint coordinates, capacitor loops) never turns bad.
+- **Editor**: symbols for every component (a pin joint, a slide in a sleeve, a bar, a body with
+  its centre of mass), palette group *Planar mechanics*.
+- **Examples and tests** (`tests/planar.rs`, `tests/sil.rs`): a pendulum against
+  `(m L² + J) φ'' = −m g L cos φ` to 1e-6 and its position against the angle;
+  `examples/double_pendulum.nsim` (energy at the start equal to the start angles' potential
+  energy to 1e-9, drifting less than 1e-5 J over 5 s; the tip, on an XY scope, where the angles
+  place it); `examples/slider_crank.nsim` (a motor torque, a flywheel, crank, rod and slider on
+  a guide against a spring; the slider's travel `r cos θ + √(l² − r² sin² θ)` to 1e-7); both in
+  C against the simulation (the slider-crank's loop by Newton in every step).
+- Not yet: bodies with their frame away from the centre of mass (use a FixedTranslation), a
+  joint driven by a rotational flange (use WorldForce's torque), contact and friction between
+  bodies, 3-D mechanics.
 
 ### Networks across subsystems as built
 

@@ -471,8 +471,9 @@
   const comp = (b) => phys?.get(b.type);
   const symOf = (b) => PH.symbolOf(comp(b));
   const LINK_RULE = { electrical: "voltages are equal and the currents add up to zero", translational: "positions are equal and the forces add up to zero",
-    rotational: "angles are equal and the torques add up to zero", hydraulic: "pressures are equal and the flows add up to zero", thermal: "temperatures are equal and the heat flows add up to zero" };
-  const PHYS_GROUPS = [["electrical", "Electrical"], ["translational", "Translational (mechanics)"], ["rotational", "Rotational (mechanics)"], ["hydraulic", "Hydraulic"], ["thermal", "Thermal"]];
+    rotational: "angles are equal and the torques add up to zero", hydraulic: "pressures are equal and the flows add up to zero", thermal: "temperatures are equal and the heat flows add up to zero",
+    planar: "positions and angles are equal and the forces and torques add up to zero" };
+  const PHYS_GROUPS = [["electrical", "Electrical"], ["translational", "Translational (mechanics)"], ["rotational", "Rotational (mechanics)"], ["hydraulic", "Hydraulic"], ["thermal", "Thermal"], ["planar", "Planar mechanics"]];
   // the first letters of new components' names, as on a schematic
   const PHYS_ID = { Ground: "GND", Resistor: "R", Capacitor: "C", Inductor: "L", ConstantVoltage: "V", SignalVoltage: "V", ConstantCurrent: "I", SignalCurrent: "I",
     VoltageSensor: "Vm", CurrentSensor: "Am", EMF: "EMF", Fixed: "fixed", Mass: "mass", Spring: "spring", Damper: "damper", SpringDamper: "suspension",
@@ -482,7 +483,8 @@
     Tank: "tank", SignalPressure: "supply", SignalFlow: "flow", Pump: "pump", Pipe: "pipe", Orifice: "orifice", Valve: "valve", ProportionalValve: "valve",
     Cylinder: "cylinder", Accumulator: "acc", PressureSensor: "pressure", FlowSensor: "flow", HeatCapacitor: "mass", ThermalConductor: "wall",
     Convection: "conv", Radiation: "rad", FixedTemperature: "outside", PrescribedTemperature: "temp", Heater: "heater", HeatingResistor: "Rh",
-    TemperatureSensor: "T", HeatFlowSensor: "heatflow" };
+    TemperatureSensor: "T", HeatFlowSensor: "heatflow", PlanarFixed: "world", Body: "body", FixedTranslation: "bar", Revolute: "joint", Prismatic: "slide",
+    PlanarSpringDamper: "spring", WorldForce: "force", FrameSensor: "frame", FrameSpeedSensor: "velocity" };
   async function loadPhysical() {
     if (phys) return;
     try {

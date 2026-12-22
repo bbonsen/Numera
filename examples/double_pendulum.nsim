@@ -1,0 +1,42 @@
+{
+  "name": "double_pendulum",
+  "dt": 0.01,
+  "t_end": 10,
+  "solver": "rodas4",
+  "rtol": 1e-8,
+  "atol": 1e-10,
+  "notes": [
+    { "text": "Double pendulum (planar mechanics):\ntwo bars with bodies at their ends,\nhung from revolute joints.\nIts motion is chaotic; its energy stays.", "pos": [470, 380], "size": "large" }
+  ],
+  "blocks": [
+    { "id": "world", "type": "PlanarFixed", "pos": [60, 90] },
+    { "id": "j1", "type": "Revolute", "phi0": 0.5, "pos": [130, 92] },
+    { "id": "bar1", "type": "FixedTranslation", "rx": 1, "pos": [240, 102] },
+    { "id": "b1", "type": "Body", "m": 1, "J": 0.1, "rotation": 90, "pos": [360, 160] },
+    { "id": "j2", "type": "Revolute", "phi0": 1, "pos": [130, 240] },
+    { "id": "bar2", "type": "FixedTranslation", "rx": 0.7, "pos": [240, 250] },
+    { "id": "b2", "type": "Body", "m": 0.5, "J": 0.02, "rotation": 90, "pos": [360, 300] },
+    { "id": "tip", "type": "FrameSensor", "pos": [460, 230] },
+    { "id": "angle1", "type": "probe", "signal": "j1.phi", "pos": [460, 60] },
+    { "id": "angle2", "type": "probe", "signal": "j2.phi", "pos": [460, 120] },
+    { "id": "angles", "type": "mux", "inputs": 2, "pos": [600, 80] },
+    { "id": "joint_angles", "type": "scope", "pos": [730, 84] },
+    { "id": "path", "type": "xy_scope", "pos": [700, 220] }
+  ],
+  "connections": [
+    ["angle1", "angles:1"],
+    ["angle2", "angles:2"],
+    ["angles", "joint_angles"],
+    ["tip:1", "path:1"],
+    ["tip:2", "path:2"]
+  ],
+  "links": [
+    ["world.frame", "j1.frame_a"],
+    ["j1.frame_b", "bar1.frame_a"],
+    ["bar1.frame_b", "b1.frame"],
+    ["b1.frame", "j2.frame_a"],
+    ["j2.frame_b", "bar2.frame_a"],
+    ["bar2.frame_b", "b2.frame"],
+    ["b2.frame", "tip.frame"]
+  ]
+}
