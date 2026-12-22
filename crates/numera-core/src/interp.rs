@@ -709,13 +709,14 @@ impl Interpreter {
                         return Ok(Flow::Normal);
                     }
                     let (a, st, b) = (a.as_scalar()?, st.as_ref().map_or(Ok(1.0), Value::as_scalar)?, b.as_scalar()?);
-                    let n = range_len(a, st, b)?;
-                    if n == 0 {
+                    // the values are made one at a time: `for k = 1:1e12 … break` needs no memory
+                    let c = Colon::new(a, st, b);
+                    if c.len() == 0 {
                         // MATLAB leaves an empty loop variable
                         self.set_var(var, Value::Num(Matrix::zeros(1, 0)));
                     }
-                    for i in 0..n {
-                        self.store_scalar(var, a + st * i as f64, false);
+                    for i in 0..c.len() {
+                        self.store_scalar(var, c.at(i), false);
                         match self.exec_block(body)? {
                             Flow::Break => break,
                             Flow::Return => return Ok(Flow::Return),
@@ -2137,23 +2138,49 @@ fn range_class(a: &Value, s: Option<&Value>, b: &Value) -> Result<Option<crate::
 }
 
 pub fn make_range(a: f64, s: f64, b: f64) -> Result<Matrix> {
-    let n = range_len(a, s, b)?;
-    if n == 0 {
-        return Ok(Matrix::zeros(1, 0));
+    let c = Colon::new(a, s, b);
+    if c.len() > 100_000_000 {
+        return Err(Error::msg("Range is too large").hint("a for loop over a range makes its values one at a time and has no limit"));
     }
-    Ok(Matrix::row_vec((0..n).map(|i| a + s * i as f64).collect()))
+    Ok(Matrix::row_vec((0..c.len()).map(|k| c.at(k)).collect()))
 }
 
-/// How many elements `a:s:b` has; element i is `a + s * i`.
-fn range_len(a: f64, s: f64, b: f64) -> Result<usize> {
-    if s == 0.0 || (s > 0.0 && a > b) || (s < 0.0 && a < b) || a.is_nan() || s.is_nan() || b.is_nan() {
-        return Ok(0);
+/// The values of `a:s:b`, made as MATLAB's colon does: from both ends, so the last one is
+/// `b` itself when the step reaches it (`0:0.1:0.3` ends at exactly 0.3).
+struct Colon {
+    a: f64,
+    s: f64,
+    /// The last value.
+    hi: f64,
+    /// Number of steps (one less than the number of values); None for no values.
+    m: Option<usize>,
+}
+
+impl Colon {
+    fn new(a: f64, s: f64, b: f64) -> Colon {
+        if s == 0.0 || (s > 0.0 && a > b) || (s < 0.0 && a < b) || a.is_nan() || s.is_nan() || b.is_nan() {
+            return Colon { a, s, hi: a, m: None };
+        }
+        let m = ((b - a) / s + 1e-10).floor();
+        let hi = a + m * s;
+        // the end value counts as reached within the same tolerance as the count
+        let hi = if (hi - b).abs() <= 1e-10 * s.abs() { b } else { hi };
+        Colon { a, s, hi, m: Some(m as usize) }
     }
-    let n = ((b - a) / s + 1e-10).floor() as usize + 1;
-    if n > 100_000_000 {
-        return Err(Error::msg("Range is too large"));
+    fn len(&self) -> usize {
+        self.m.map_or(0, |m| m.saturating_add(1))
     }
-    Ok(n)
+    fn at(&self, k: usize) -> f64 {
+        let m = self.m.unwrap_or(0);
+        if 2 * k < m {
+            self.a + k as f64 * self.s
+        } else if 2 * k == m {
+            // the middle of an even number of steps: halfway between the ends
+            if m == 0 { self.a } else { (self.a + self.hi) / 2.0 }
+        } else {
+            self.hi - (m - k) as f64 * self.s
+        }
+    }
 }
 
 pub fn hcat(ms: &[Matrix]) -> Result<Matrix> {
@@ -2552,7 +2579,12 @@ fn value_to_idx(v: &Value) -> Result<Idx> {
     Ok(match v {
         // integer and single indices count like doubles: v(int8(2))
         Value::Typed(t) => return value_to_idx(&Value::Num(t.m.clone())),
-        Value::Bool(m) => Idx::List(m.data.iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(i, _)| i).collect(), m.dims()),
+        // a mask stands for find(mask): a row for a row mask, else a column
+        Value::Bool(m) => {
+            let list: Vec<usize> = m.data.iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(i, _)| i).collect();
+            let shape = if m.rows == 1 && !m.is_nd() { vec![1, list.len()] } else { vec![list.len(), 1] };
+            Idx::List(list, shape)
+        }
         Value::Num(m) => {
             let mut idx = Vec::with_capacity(m.numel());
             for &x in &m.data {

@@ -307,6 +307,10 @@ pub fn default_dim(m: &Matrix) -> usize {
 
 /// `f` over each line along dimension `dim` (0-based); that dimension becomes 1.
 pub fn reduce_along(m: &Matrix, dim: usize, f: impl Fn(&[f64]) -> f64) -> Matrix {
+    // along a dimension beyond the last (`sum(x, 1e308)`) every line is one element
+    if dim >= m.ndims() {
+        return m.map(|x| f(&[x]));
+    }
     let mut dims = m.dims();
     while dims.len() <= dim {
         dims.push(1);

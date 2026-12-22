@@ -110,3 +110,56 @@ fn cr3_deep_input_is_an_error_not_a_crash() {
         assert!(e.contains("too deeply") || e.contains("too long"), "{e}");
     }
 }
+
+#[test]
+fn la6_smaller_differences() {
+    let it = run(
+        "s = 0; for i = 1:1e12, s = s + 1; if i == 3, break; end, end\n\
+         q = 0:0.1:0.3; t1 = q(end) == 0.3; t2 = q(2) == 0.1; r = 1:-0.1:0.5; t3 = r(end) == 0.5; n = numel(0:0.1:1);\n\
+         m = 0:0.25:1;\n\
+         A = magic(3); sr = size(A([1 0 1] == 1)); sc = size(A([1; 0; 1] == 1)); sm = size(A(A > 4)); v = 1:3; sv = size(v([1 0 1] == 1));\n\
+         d = sprintf('%d', 'a'); d3 = sprintf('%d,', 'abc'); ds = sprintf('%s', 'abc');\n\
+         z = sum([1 2 3], 1e308); z2 = max([4 5], [], 1e300);\n\
+         t0 = tic; el = toc(t0);",
+    );
+    assert_eq!(num(&it, "s"), [3.0]);
+    assert_eq!(num(&it, "t1"), [1.0], "0:0.1:0.3 ends at 0.3");
+    assert_eq!(num(&it, "t2"), [1.0]);
+    assert_eq!(num(&it, "t3"), [1.0]);
+    assert_eq!(num(&it, "n"), [11.0]);
+    assert_eq!(num(&it, "m"), [0.0, 0.25, 0.5, 0.75, 1.0]);
+    assert_eq!(num(&it, "sr"), [1.0, 2.0], "a row mask gives a row");
+    assert_eq!(num(&it, "sc"), [2.0, 1.0]);
+    assert_eq!(num(&it, "sm"), [5.0, 1.0]);
+    assert_eq!(num(&it, "sv"), [1.0, 2.0]);
+    assert_eq!(text(&it, "d"), "97");
+    assert_eq!(text(&it, "d3"), "97,98,99,");
+    assert_eq!(text(&it, "ds"), "abc");
+    assert_eq!(num(&it, "z"), [1.0, 2.0, 3.0]);
+    assert_eq!(num(&it, "z2"), [4.0, 5.0]);
+    assert!(num(&it, "el")[0] >= 0.0);
+    // a range that is materialised still has a limit
+    assert!(err("x = 1:1e12;").contains("too large"));
+}
+
+#[test]
+fn gl3_printf_conversions() {
+    let it = run(
+        "a = sprintf('%x %X %o', 255, 255, 8); b = sprintf('%*d|', 5, 42); c = sprintf('%-*d|', 4, 7);\n\
+         d = sprintf('%.*f', 2, pi); e = sprintf('%+d %+.1f', 5, 2); f = sprintf('%5s|%-5s|', 'ab', 'cd');\n\
+         g = sprintf('%d', 1.5); h = sprintf('%s', 65); k = sprintf('%08.3f', -pi); l = sprintf('%.2s', 'abc');\n\
+         m = sprintf('%x', -1); n = sprintf('%ld', 12);",
+    );
+    assert_eq!(text(&it, "a"), "ff FF 10");
+    assert_eq!(text(&it, "b"), "   42|");
+    assert_eq!(text(&it, "c"), "7   |");
+    assert_eq!(text(&it, "d"), "3.14");
+    assert_eq!(text(&it, "e"), "+5 +2.0");
+    assert_eq!(text(&it, "f"), "   ab|cd   |");
+    assert_eq!(text(&it, "g"), "1.500000e+00");
+    assert_eq!(text(&it, "h"), "A");
+    assert_eq!(text(&it, "k"), "-003.142");
+    assert_eq!(text(&it, "l"), "ab");
+    assert_eq!(text(&it, "m"), "-1.000000e+00");
+    assert_eq!(text(&it, "n"), "12");
+}

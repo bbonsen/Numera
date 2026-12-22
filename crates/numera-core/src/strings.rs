@@ -240,6 +240,8 @@ const RAW_CHAR: &[&str] = &[
     "disp", "display", "whos",
     "containers.Map", "isKey", "keys", "values", "remove", "addRequired", "addOptional", "addParameter", "addParamValue", "parse",
     "assignin", "evalin", "eval", "feval", "inputParser", "cellstr", "global", "persistent", "transpose", "ctranspose",
+    // printf conversions tell characters (codes for %d) from strings themselves
+    "sprintf", "fprintf", "printf",
     // sets and regular expressions tell characters from strings themselves
     "ismember", "union", "intersect", "setdiff", "setxor", "regexp", "regexpi", "regexprep",
 ];
