@@ -391,8 +391,8 @@ fn rational(g: &Expr, x: &Expr) -> Option<Expr> {
     // linear system: Σ c_u basis_u = r, coefficient by coefficient
     let mut a: Vec<Vec<Num>> = (0..n_unk)
         .map(|row| {
-            let mut v: Vec<Num> = basis.iter().map(|(_, _, _, b)| b.0.get(row).copied().unwrap_or(Num::ZERO)).collect();
-            v.push(r.0.get(row).copied().unwrap_or(Num::ZERO));
+            let mut v: Vec<Num> = basis.iter().map(|(_, _, _, b)| b.0.get(row).cloned().unwrap_or(Num::ZERO)).collect();
+            v.push(r.0.get(row).cloned().unwrap_or(Num::ZERO));
             v
         })
         .collect();
@@ -404,7 +404,7 @@ fn rational(g: &Expr, x: &Expr) -> Option<Expr> {
         for j in 1..=*m {
             let fe = f.to_expr(x);
             if f.deg() == 1 {
-                let a_ = Expr::num(sol[idx]);
+                let a_ = Expr::num(<Num as Clone>::clone(&sol[idx]));
                 idx += 1;
                 if a_.is_zero() {
                     continue;
@@ -416,7 +416,7 @@ fn rational(g: &Expr, x: &Expr) -> Option<Expr> {
                     out.push(a_ * fe.powi(p) / Expr::int(p));
                 }
             } else {
-                let (cc, bb) = (sol[idx], sol[idx + 1]); // constant term, x coefficient
+                let (cc, bb) = (<Num as Clone>::clone(&sol[idx]), <Num as Clone>::clone(&sol[idx + 1])); // constant term, x coefficient
                 idx += 2;
                 out.push(quadratic_term(bb, cc, f, j, x));
             }
@@ -431,20 +431,20 @@ fn poly_integral(p: &UPoly, x: &Expr) -> Expr {
 
 /// `∫ (B x + C) / (x² + p x + q)^j dx` for an irreducible quadratic.
 fn quadratic_term(b: Num, c: Num, f: &UPoly, j: usize, x: &Expr) -> Expr {
-    let (q, p) = (f.0[0], f.0[1]);
+    let (q, p) = (f.0[0].clone(), f.0[1].clone());
     let fe = f.to_expr(x);
     let mut out = Vec::new();
     // B x + C = B/2 (2x + p) + (C - B p/2)
     let half_b = b.div(Num::int(2));
     if !b.is_zero() {
         if j == 1 {
-            out.push(Expr::num(half_b) * fe.log());
+            out.push(Expr::num(half_b.clone()) * fe.log());
         } else {
             let e = 1 - j as i128;
-            out.push(Expr::num(half_b) * fe.powi(e) / Expr::int(e));
+            out.push(Expr::num(half_b.clone()) * fe.powi(e) / Expr::int(e));
         }
     }
-    let rest = c.sub(half_b.mul(p));
+    let rest = c.sub(half_b.mul(&p));
     if !rest.is_zero() {
         out.push(Expr::num(rest) * inv_quadratic_power(p, q, j, x));
     }
@@ -453,10 +453,10 @@ fn quadratic_term(b: Num, c: Num, f: &UPoly, j: usize, x: &Expr) -> Expr {
 
 /// `∫ dx / (x² + p x + q)^j` by the reduction formula.
 fn inv_quadratic_power(p: Num, q: Num, j: usize, x: &Expr) -> Expr {
-    let dn = Num::int(4).mul(q).sub(p.mul(p));
-    let disc = Expr::num(dn);
-    let fe = x.powi(2) + Expr::num(p) * x.clone() + Expr::num(q);
-    let lin = Expr::int(2) * x.clone() + Expr::num(p);
+    let dn = Num::int(4).mul(&q).sub(p.clone().mul(&p));
+    let disc = Expr::num(dn.clone());
+    let fe = x.powi(2) + Expr::num(p.clone()) * x.clone() + Expr::num(q.clone());
+    let lin = Expr::int(2) * x.clone() + Expr::num(p.clone());
     if j == 1 && dn.is_negative() {
         // irrational real roots: log((2x + p − s)/(2x + p + s))/s with s = √(p² − 4q)
         let s = disc.neg().sqrt();
@@ -478,13 +478,13 @@ pub fn solve_rational_system(a: &mut [Vec<Num>]) -> Option<Vec<Num>> {
     for col in 0..n {
         let piv = (col..n).find(|&r| !a[r][col].is_zero())?;
         a.swap(col, piv);
-        let pv = a[col][col];
+        let pv = a[col][col].clone();
         for v in a[col].iter_mut() {
-            *v = v.div(pv);
+            *v = v.div(&pv);
         }
         for r in 0..n {
             if r != col && !a[r][col].is_zero() {
-                let f = a[r][col];
+                let f = a[r][col].clone();
                 let pivot_row = a[col].clone();
                 for (v, p) in a[r].iter_mut().zip(pivot_row) {
                     *v = v.sub(f.mul(p));
@@ -492,7 +492,7 @@ pub fn solve_rational_system(a: &mut [Vec<Num>]) -> Option<Vec<Num>> {
             }
         }
     }
-    Some(a.iter().map(|row| row[n]).collect())
+    Some(a.iter().map(|row| row[n].clone()).collect())
 }
 
 /// Definite integral `∫_a^b e dx` via an antiderivative.

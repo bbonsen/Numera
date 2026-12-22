@@ -85,7 +85,7 @@ fn coef_zero(c: &Expr) -> bool {
 fn min_order(a: Option<Num>, b: Option<Num>) -> Option<Num> {
     match (a, b) {
         (None, x) | (x, None) => x,
-        (Some(x), Some(y)) => Some(if x.cmp_value(y).is_lt() { x } else { y }),
+        (Some(x), Some(y)) => Some(if x.cmp_value(&y).is_lt() { x } else { y }),
     }
 }
 
@@ -96,14 +96,14 @@ fn lt(a: Num, b: Num) -> bool {
 /// Merge (exponent, coefficient) lists, summing equal exponents and dropping zeros and
 /// terms at or beyond `order`.
 fn merge(mut v: Vec<(Num, Expr)>, order: Option<Num>) -> Vec<(Num, Expr)> {
-    v.sort_by(|a, b| a.0.cmp_value(b.0));
+    v.sort_by(|a, b| a.0.cmp_value(b.0.clone()));
     let mut out: Vec<(Num, Expr)> = Vec::new();
     for (e, c) in v {
-        if order.is_some_and(|o| !lt(e, o)) {
+        if order.clone().is_some_and(|o| !lt(e.clone(), o)) {
             continue;
         }
         if let Some(last) = out.last_mut() {
-            if last.0.cmp_value(e).is_eq() {
+            if last.0.cmp_value(&e).is_eq() {
                 last.1 = &last.1 + &c;
                 continue;
             }
@@ -126,7 +126,7 @@ impl Ser {
     }
     fn lead(&self) -> R<(Num, Expr)> {
         match self.terms.first() {
-            Some((e, c)) => Ok((*e, c.clone())),
+            Some((e, c)) => Ok((e.clone(), c.clone())),
             None if self.order.is_none() => unknown("division by zero"),
             None => Err(Fail::Prec),
         }
@@ -135,12 +135,12 @@ impl Ser {
         if k.is_zero() {
             return Ser::exact(vec![]);
         }
-        Ser { terms: self.terms.iter().map(|(e, c)| (*e, c * k)).collect(), order: self.order, phi: self.phi.clone() }
+        Ser { terms: self.terms.iter().map(|(e, c)| (e.clone(), c * k)).collect(), order: self.order.clone(), phi: self.phi.clone() }
     }
     fn shift(&self, a: Num) -> Ser {
         Ser {
-            terms: self.terms.iter().map(|(e, c)| (e.add(a), c.clone())).collect(),
-            order: self.order.map(|o| o.add(a)),
+            terms: self.terms.iter().map(|(e, c)| (e.add(&a), c.clone())).collect(),
+            order: self.order.clone().map(|o| o.add(a)),
             phi: self.phi.clone(),
         }
     }
@@ -148,7 +148,7 @@ impl Ser {
 
 fn phi_equal(a: &[(Num, Expr)], b: &[(Num, Expr)]) -> bool {
     let mut d: Vec<(Num, Expr)> = a.to_vec();
-    d.extend(b.iter().map(|(e, c)| (*e, c.neg())));
+    d.extend(b.iter().map(|(e, c)| (e.clone(), c.neg())));
     merge(d, None).is_empty()
 }
 
@@ -163,7 +163,7 @@ impl Ctx {
         if !phi_equal(&a.phi, &b.phi) {
             // the larger exponential scale wins
             let mut d: Vec<(Num, Expr)> = a.phi.clone();
-            d.extend(b.phi.iter().map(|(e, c)| (*e, c.neg())));
+            d.extend(b.phi.iter().map(|(e, c)| (e.clone(), c.neg())));
             let d = merge(d, None);
             let (_, c) = d[0].clone();
             return match self.sign(&c)? {
@@ -171,32 +171,32 @@ impl Ctx {
                 _ => Ok(b.clone()),
             };
         }
-        let order = min_order(a.order, b.order);
+        let order = min_order(a.order.clone(), b.order.clone());
         let mut v = a.terms.clone();
         v.extend(b.terms.iter().cloned());
-        Ok(Ser { terms: merge(v, order), order, phi: a.phi.clone() })
+        Ok(Ser { terms: merge(v, order.clone()), order, phi: a.phi.clone() })
     }
 
     fn mul(&self, a: &Ser, b: &Ser) -> R<Ser> {
         if a.is_exact_zero() || b.is_exact_zero() {
             return Ok(Ser::exact(vec![]));
         }
-        let lead_exp = |s: &Ser| -> Option<Num> { s.terms.first().map(|t| t.0) };
-        let order = match (a.order, b.order) {
+        let lead_exp = |s: &Ser| -> Option<Num> { s.terms.first().map(|t| t.0.clone()) };
+        let order = match (a.order.clone(), b.order.clone()) {
             (None, None) => None,
             _ => {
                 let la = lead_exp(a);
                 let lb = lead_exp(b);
-                let oa = a.order.map(|o| o.add(lb.unwrap_or(b.order.unwrap_or(Num::ZERO))));
-                let ob = b.order.map(|o| o.add(la.unwrap_or(a.order.unwrap_or(Num::ZERO))));
+                let oa = a.order.clone().map(|o| o.add(lb.unwrap_or(b.order.clone().unwrap_or(Num::ZERO))));
+                let ob = b.order.clone().map(|o| o.add(la.unwrap_or(a.order.clone().unwrap_or(Num::ZERO))));
                 min_order(oa, ob)
             }
         };
         let mut v = Vec::new();
         for (ea, ca) in &a.terms {
             for (eb, cb) in &b.terms {
-                let e = ea.add(*eb);
-                if order.is_some_and(|o| !lt(e, o)) {
+                let e = ea.add(eb.clone());
+                if order.clone().is_some_and(|o| !lt(e.clone(), o)) {
                     continue;
                 }
                 v.push((e, ca * cb));
@@ -204,23 +204,23 @@ impl Ctx {
         }
         let mut phi = a.phi.clone();
         phi.extend(b.phi.iter().cloned());
-        Ok(Ser { terms: merge(v, order), order, phi: merge(phi, None) })
+        Ok(Ser { terms: merge(v, order.clone()), order, phi: merge(phi, None) })
     }
 
     /// `a = c·t^α·(1 + u)`: returns (α, c, u).
     fn normalise(&self, a: &Ser) -> R<(Num, Expr, Ser)> {
         let (al, c) = a.lead()?;
         let inv_c = c.recip();
-        let terms = a.terms[1..].iter().map(|(e, k)| (e.sub(al), k * &inv_c)).collect();
-        let order = a.order.map(|o| o.sub(al));
+        let terms = a.terms[1..].iter().map(|(e, k)| (e.sub(&al), k * &inv_c)).collect();
+        let order = a.order.clone().map(|o| o.sub(&al));
         Ok((al, c, Ser { terms, order, phi: vec![] }))
     }
 
     /// Truncate `u` (all exponents > 0) so that `u^k` sums stay within the precision.
     fn cap(&self, u: &Ser) -> Option<Num> {
-        Some(match u.order {
-            Some(o) => min_order(Some(o), Some(self.rel)).unwrap(),
-            None => self.rel,
+        Some(match &u.order {
+            Some(o) => min_order(Some(o.clone()), Some(self.rel.clone())).unwrap(),
+            None => self.rel.clone(),
         })
     }
 
@@ -229,15 +229,15 @@ impl Ctx {
         let cap = self.cap(u);
         let mut acc = Ser::constant(coef(0));
         if u.terms.is_empty() {
-            return Ok(Ser { order: u.order.map(|o| min_order(Some(o), cap).unwrap()), ..acc });
+            return Ok(Ser { order: u.order.clone().map(|o| min_order(Some(o), cap).unwrap()), ..acc });
         }
-        let beta = u.terms[0].0;
-        let kmax = (cap.unwrap().to_f64() / beta.to_f64()).ceil() as usize;
+        let beta = &u.terms[0].0;
+        let kmax = (cap.clone().unwrap().to_f64() / beta.to_f64()).ceil() as usize;
         let mut uk = Ser::constant(Expr::one());
         for k in 1..=kmax.max(1) {
             uk = self.mul(&uk, u)?;
-            uk.terms.retain(|(e, _)| cap.is_none_or(|c| lt(*e, c)));
-            uk.order = min_order(uk.order, cap);
+            uk.terms.retain(|(e, _)| cap.clone().is_none_or(|c| lt(e.clone(), c)));
+            uk.order = min_order(uk.order, cap.clone());
             let ck = coef(k);
             if !ck.is_zero() {
                 acc = self.add(&acc, &uk.scale(&ck))?;
@@ -245,7 +245,7 @@ impl Ctx {
         }
         let trunc = Num::int(kmax as i128 + 1).mul(beta);
         acc.order = min_order(min_order(acc.order, Some(trunc)), cap);
-        acc.terms.retain(|(e, _)| acc.order.is_none_or(|o| lt(*e, o)));
+        acc.terms.retain(|(e, _)| acc.order.clone().is_none_or(|o| lt(e.clone(), o)));
         Ok(acc)
     }
 
@@ -283,7 +283,7 @@ impl Ctx {
         };
         let s = if u.terms.is_empty() && u.order.is_none() { Ser::constant(Expr::one()) } else { self.power_series(&u, &bin)? };
         let mut r = s.shift(alpha_n).scale(&Expr::pow(c, n.clone()));
-        r.phi = a.phi.iter().map(|(e, k)| (*e, k * n)).collect();
+        r.phi = a.phi.iter().map(|(e, k)| (e.clone(), k * n)).collect();
         Ok(r)
     }
 
@@ -299,11 +299,11 @@ impl Ctx {
                 if c.contains(&self.logt) {
                     return unknown("an exponential of a logarithmic singularity");
                 }
-                sing.push((*e, c.clone()));
+                sing.push((e.clone(), c.clone()));
             } else if e.is_zero() {
                 c0 = c.clone();
             } else {
-                rest.push((*e, c.clone()));
+                rest.push((e.clone(), c.clone()));
             }
         }
         // exp(p + q·log t) = e^p · t^q
@@ -333,10 +333,10 @@ impl Ctx {
             }
             c0 = Expr::add(keep);
         }
-        if a.order.is_some_and(|o| !o.is_positive()) {
+        if a.order.clone().is_some_and(|o| !o.is_positive()) {
             return Err(Fail::Prec);
         }
-        let u = Ser { terms: rest, order: a.order, phi: vec![] };
+        let u = Ser { terms: rest, order: a.order.clone(), phi: vec![] };
         let fact = std::cell::RefCell::new(Num::ONE);
         let s = self.power_series(&u, &|k| {
             if k > 0 {
@@ -375,7 +375,7 @@ impl Ctx {
             // sign as log t → -∞
             let s = self.sub_ctx(c)?;
             let (_, k) = s.lead()?;
-            let inner = Ctx { t: Expr::sym(&format!("\u{1}t{}", self.depth + 1)), logt: self.next_logt(), rel: self.rel, depth: self.depth + 1 };
+            let inner = Ctx { t: Expr::sym(&format!("\u{1}t{}", self.depth + 1)), logt: self.next_logt(), rel: self.rel.clone(), depth: self.depth + 1 };
             return inner.sign(&k);
         }
         if let Ok(z) = crate::eval::eval_const(c) {
@@ -401,7 +401,7 @@ impl Ctx {
             return unknown("too many nested logarithms");
         }
         let s = Expr::sym(&format!("\u{1}t{}", self.depth + 1));
-        let inner = Ctx { t: s.clone(), logt: self.next_logt(), rel: self.rel, depth: self.depth + 1 };
+        let inner = Ctx { t: s.clone(), logt: self.next_logt(), rel: self.rel.clone(), depth: self.depth + 1 };
         let g = subs(c, &self.logt, &(Expr::int(-1) / s));
         match inner.ser(&g)? {
             Asy::S(x) => Ok(x),
@@ -481,7 +481,7 @@ impl Ctx {
         }
         if !phi_equal(&a.phi, &b.phi) {
             let mut d: Vec<(Num, Expr)> = a.phi.clone();
-            d.extend(b.phi.iter().map(|(e, c)| (*e, c.neg())));
+            d.extend(b.phi.iter().map(|(e, c)| (e.clone(), c.neg())));
             let d = merge(d, None);
             return Ok(if self.sign(&d[0].1)? > 0 { Greater } else { Less });
         }
@@ -516,8 +516,8 @@ impl Ctx {
                     // the series dominates; it is only known up to the oscillation's size
                     if phi_equal(&x.phi, &m.phi) {
                         let (em, _) = m.lead()?;
-                        x.order = min_order(x.order, Some(em));
-                        x.terms.retain(|(e, _)| lt(*e, em));
+                        x.order = min_order(x.order, Some(em.clone()));
+                        x.terms.retain(|(e, _)| lt(e.clone(), em.clone()));
                     }
                     Asy::S(x)
                 } else {
@@ -624,16 +624,16 @@ impl Ctx {
             if e.is_zero() {
                 a0 = c.clone();
             } else {
-                rest.push((*e, c.clone()));
+                rest.push((e.clone(), c.clone()));
             }
         }
-        if sa.order.is_some_and(|o| !o.is_positive()) {
+        if sa.order.clone().is_some_and(|o| !o.is_positive()) {
             return Err(Fail::Prec);
         }
         if a0.contains(&self.logt) {
             return unknown(format!("{}(...) of a logarithmic term", f.name()));
         }
-        let u = Ser { terms: rest, order: sa.order, phi: vec![] };
+        let u = Ser { terms: rest, order: sa.order.clone(), phi: vec![] };
         let z = Expr::sym("\u{1}z");
         let derivs = std::cell::RefCell::new(vec![Expr::fun(f, z.clone())]);
         let fact = std::cell::RefCell::new(vec![Num::ONE]);
@@ -652,7 +652,7 @@ impl Ctx {
             if has_inf(&v) {
                 bad.set(true);
             }
-            v / Expr::num(fa[k])
+            v / Expr::num(fa[k].clone())
         };
         let s = self.power_series(&u, &coef)?;
         if bad.get() {
@@ -717,7 +717,7 @@ impl Ctx {
             };
         }
         if c.contains(&self.logt) {
-            let inner = Ctx { t: Expr::sym(&format!("\u{1}t{}", self.depth + 1)), logt: self.next_logt(), rel: self.rel, depth: self.depth + 1 };
+            let inner = Ctx { t: Expr::sym(&format!("\u{1}t{}", self.depth + 1)), logt: self.next_logt(), rel: self.rel.clone(), depth: self.depth + 1 };
             let sc = self.sub_ctx(&c)?;
             return inner.value(&Asy::S(sc));
         }
@@ -872,10 +872,10 @@ pub fn power_series(f: &Expr, x: &Expr, a: &Expr, order: usize) -> Result<Expr, 
         let h = x - a;
         let mut out = Vec::new();
         for (e, c) in &s.terms {
-            if !lt(*e, Num::int(order as i128)) {
+            if !lt(e.clone(), Num::int(order as i128)) {
                 break;
             }
-            let k = e.as_integer().filter(|k| *k >= 0).ok_or_else(|| format!("the expansion at {x} = {a} has a term (x - a)^({}), so it is not a Taylor series", Expr::num(*e)))?;
+            let k = e.as_integer().filter(|k| *k >= 0).ok_or_else(|| format!("the expansion at {x} = {a} has a term (x - a)^({}), so it is not a Taylor series", Expr::num(e.clone())))?;
             if c.contains(&ctx.logt) {
                 return Err(format!("the expansion at {x} = {a} has a logarithmic term"));
             }

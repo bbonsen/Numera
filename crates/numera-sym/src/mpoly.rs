@@ -6,7 +6,7 @@
 //! in `v_l` whose coefficients `cs` (lowest power first) only use variables after `v_l`.
 
 use crate::expr::{Expr, Node};
-use crate::num::{gcd as igcd, Num};
+use crate::num::Num;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum P {
@@ -76,7 +76,7 @@ impl P {
     /// Leading number, following leading coefficients down.
     pub fn lc_num(&self) -> Num {
         match self {
-            P::C(n) => *n,
+            P::C(n) => n.clone(),
             P::V(_, cs) => cs.last().unwrap().lc_num(),
         }
     }
@@ -96,12 +96,12 @@ impl P {
         }
         match self {
             P::C(n) => P::C(n.mul(k)),
-            P::V(l, cs) => P::V(*l, cs.iter().map(|c| c.scale(k)).collect()),
+            P::V(l, cs) => P::V(*l, cs.iter().map(|c| c.scale(k.clone())).collect()),
         }
     }
     pub fn add(&self, o: &P) -> P {
         match (self, o) {
-            (P::C(a), P::C(b)) => P::C(a.add(*b)),
+            (P::C(a), P::C(b)) => P::C(a.add(b.clone())),
             _ => {
                 let (la, lb) = (self.level(), o.level());
                 let l = la.min(lb);
@@ -127,8 +127,8 @@ impl P {
             return P::zero();
         }
         match (self, o) {
-            (P::C(a), _) => o.scale(*a),
-            (_, P::C(b)) => self.scale(*b),
+            (P::C(a), _) => o.scale(a.clone()),
+            (_, P::C(b)) => self.scale(b.clone()),
             _ => {
                 let l = self.level().min(o.level());
                 let a = self.coeffs_at(l);
@@ -236,7 +236,7 @@ impl P {
     pub fn num_content(&self) -> Num {
         fn walk(p: &P, g: Num) -> Num {
             match p {
-                P::C(n) => rat_gcd(g, *n),
+                P::C(n) => rat_gcd(g, n.clone()),
                 P::V(_, cs) => cs.iter().fold(g, |g, c| walk(c, g)),
             }
         }
@@ -270,13 +270,7 @@ pub fn rat_gcd(a: Num, b: Num) -> Num {
     if !a.is_exact() || !b.is_exact() {
         return Num::ONE;
     }
-    let n = igcd(a.numer(), b.numer());
-    let (da, db) = (a.denom(), b.denom());
-    let g = igcd(da, db);
-    match (da / g).checked_mul(db) {
-        Some(l) => Num::rat(n, l),
-        None => Num::ONE,
-    }
+    a.gcd(b)
 }
 
 /// Greatest common divisor, normalised to a positive leading number.
@@ -300,7 +294,7 @@ fn gcd_raw(a: &P, b: &P) -> P {
         return P::one();
     }
     if let (P::C(x), P::C(y)) = (a, b) {
-        return P::C(rat_gcd(*x, *y));
+        return P::C(rat_gcd(x.clone(), y.clone()));
     }
     let (la, lb) = (a.level(), b.level());
     if la != lb {
@@ -399,7 +393,7 @@ pub fn from_expr(e: &Expr, vars: &[Expr]) -> Option<P> {
 
 pub fn to_expr(p: &P, vars: &[Expr]) -> Expr {
     match p {
-        P::C(n) => Expr::num(*n),
+        P::C(n) => Expr::num(n.clone()),
         P::V(l, cs) => Expr::add(
             cs.iter()
                 .enumerate()

@@ -26,6 +26,54 @@ pub(crate) fn heuristics(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
         .or_else(|| parts(g, x, depth))
         .or_else(|| quadratic_root(g, x))
         .or_else(|| rational_roots(g, x))
+        .or_else(|| sqrt_substitution(g, x, depth))
+}
+
+/// `x = u²` when `x` appears with half-integer powers: `∫ e^(−x)/√x dx = √π·erf(√x)`.
+fn sqrt_substitution(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
+    let half = |r: &Expr| r.as_num().is_some_and(|n| !n.is_integer() && n.mul(Num::int(2)).is_integer());
+    // c·x with c free of x
+    let scaled = |b: &Expr| -> Option<Expr> {
+        if b == x {
+            return Some(Expr::one());
+        }
+        let c = cancel(&(b / x));
+        c.free_of(x).then_some(c)
+    };
+    let mut found = false;
+    g.map(&mut |n| {
+        if matches!(n.node(), Node::Pow(b, r) if half(r) && scaled(b).is_some()) {
+            found = true;
+        }
+        n.clone()
+    });
+    if !found {
+        return None;
+    }
+    let u = Expr::sym("\u{1}u");
+    // top down, so that x^(1/2) is seen before its x
+    fn rep(e: &Expr, x: &Expr, u: &Expr, half: &dyn Fn(&Expr) -> bool, scaled: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+        match e.node() {
+            Node::Pow(b, r) if half(r) && scaled(b).is_some() => {
+                Expr::pow(scaled(b).unwrap(), r.clone()) * Expr::pow(u.clone(), Expr::num(r.as_num().unwrap().mul(Num::int(2))))
+            }
+            _ if e == x => u.powi(2),
+            _ => {
+                let a = e.args();
+                if a.is_empty() {
+                    e.clone()
+                } else {
+                    e.with_args(a.iter().map(|c| rep(c, x, u, half, scaled)).collect())
+                }
+            }
+        }
+    }
+    let h = rep(g, x, &u, &half, &scaled);
+    if !h.free_of(x) {
+        return None;
+    }
+    let r = integrate_depth(&(Expr::int(2) * u.clone() * h), &u, depth + 1)?;
+    Some(subs(&r, &u, &x.sqrt()))
 }
 
 /// Methods that must run before substitution (which would find worse forms).
@@ -163,18 +211,13 @@ fn exp_substitution(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
     if !ok || ks.is_empty() {
         return None;
     }
-    let (mut num, mut den) = (0i128, 1i128);
-    for k in &ks {
-        num = crate::num::gcd(num, k.numer());
-        den = den / crate::num::gcd(den, k.denom()) * k.denom();
-    }
-    let g0 = Num::rat(num, den);
+    let g0 = if ks.iter().all(|k| k.is_zero()) { Num::ZERO } else { crate::num::content(&ks) };
     let u = Expr::sym("\u{1}U");
-    let h = replace_exp(g, x, &u, g0)?;
+    let h = replace_exp(g, x, &u, g0.clone())?;
     if !h.free_of(x) {
         return None;
     }
-    let h = cancel(&(h / (Expr::num(g0) * u.clone())));
+    let h = cancel(&(h / (Expr::num(g0.clone()) * u.clone())));
     let r = integrate_depth(&h, &u, depth + 1)?;
     Some(simplify(&subs(&r, &u, &(Expr::num(g0) * x.clone()).exp())))
 }
@@ -210,7 +253,7 @@ fn replace_exp(e: &Expr, x: &Expr, u: &Expr, g0: Num) -> Option<Expr> {
     }
     let mut out = Vec::new();
     for c in a {
-        out.push(replace_exp(&c, x, u, g0)?);
+        out.push(replace_exp(&c, x, u, g0.clone())?);
     }
     Some(e.with_args(out))
 }
@@ -296,7 +339,7 @@ fn parts(g: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
 /// `(αx + β)·Q^k` with `Q = ax² + bx + c` and `k ∈ {−1/2, 1/2, −3/2}`.
 fn quadratic_root(g: &Expr, x: &Expr) -> Option<Expr> {
     let (h, lin) = split(g, |h| {
-        matches!(h.node(), Node::Pow(q, k) if k.as_num().is_some_and(|k| k.denom() == 2) && coeffs(q, x).is_some_and(|c| c.len() == 3))
+        matches!(h.node(), Node::Pow(q, k) if k.as_num().is_some_and(|k| k.denom() == Num::int(2)) && coeffs(q, x).is_some_and(|c| c.len() == 3))
     })?;
     let Node::Pow(q, k) = h.node() else { unreachable!() };
     let k = k.as_num()?;
@@ -311,7 +354,7 @@ fn quadratic_root(g: &Expr, x: &Expr) -> Option<Expr> {
     let k1 = k.add(Num::ONE);
     let mut out = Vec::new();
     if !alpha.is_zero() {
-        out.push(&alpha / &(Expr::int(2) * a.clone()) * Expr::pow(q.clone(), Expr::num(k1)) / Expr::num(k1));
+        out.push(&alpha / &(Expr::int(2) * a.clone()) * Expr::pow(q.clone(), Expr::num(k1.clone())) / Expr::num(k1));
     }
     let rest = simplify(&(beta - &alpha * b / (Expr::int(2) * a.clone())));
     if !rest.is_zero() {

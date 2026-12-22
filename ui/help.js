@@ -558,7 +558,16 @@ limit(exp(x + exp(-x)) - exp(x), x, Inf)
 gradient(x^2*a, [x a])</pre>
 <p>Systems return a struct (<code>S.x</code>), or one column per unknown with
 <code>[xs, as] = solve(...)</code>. <code>syms f(x, y)</code> declares an unknown function of
-several variables.</p>`,
+several variables.</p>
+<pre class="ex">syms x a s
+S = solve(sin(x) == 0, x, "ReturnConditions", true)
+[xs, as, params, conds] = solve(x^2 + a^2 == 1, [x a], "ReturnConditions", true)
+ilaplace(atan(1/s)), ilaplace(1/sqrt(s + 1))
+sym("123456789012345678901234567890")^2</pre>
+<p><code>"ReturnConditions", true</code> gives every solution: periodic equations get an integer
+parameter (<code>pi*k</code> with the condition <code>in(k, 'integer')</code>), and a system with
+infinitely many solutions is solved in terms of parameters <code>z</code>, <code>z1</code>, ….
+<code>"PrincipalValue", true</code> keeps one solution. Exact numbers have no size limit.</p>`,
     },
     {
       id: "optimization",

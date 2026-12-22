@@ -84,7 +84,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "round" | "size" | "diag" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
         "dot" | "cross" | "norm" | "rank" | "roots" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
-        "histcounts" | "meshgrid" | "sym" | "collect" | "solve" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
+        "histcounts" | "meshgrid" | "sym" | "collect" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
         "imhist" | "kroneckerDelta" | "vpa" | "rewrite" | "gradient" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" | "wcdiskmargin" => 2,
         "linspace" | "max" | "min" | "std" | "var" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "innerjoin" | "join" | "matches" | "dateshift" |
         "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "c2d" | "balred" | "loopsens" | "place" |
@@ -92,7 +92,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "combine" | "gbasis" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" |
         "kalman" | "arx" | "mixsyn" | "frd" | "imrotate" => 4,
         "pid" | "pidstd" | "tfest" | "simplify" | "uss" | "imfilter" => 5,
-        "lqe" | "idare" | "ultidyn" | "dlqrfinite" => 6,
+        "lqe" | "idare" | "ultidyn" | "dlqrfinite" | "solve" => 6,
         "icare" | "lqrfinite" | "musyn" => 7,
         "lsim" => 8,
         // signal processing

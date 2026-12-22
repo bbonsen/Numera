@@ -242,7 +242,7 @@ pub fn range(e: &Expr) -> Option<Range> {
             if n.to_f64().is_nan() {
                 return None;
             }
-            Some(num_range(*n))
+            Some(num_range(n.clone()))
         }
         Node::Const(Const::Pi | Const::E) => Some(Range::POS),
         Node::Const(Const::I) => None,
@@ -283,8 +283,8 @@ pub fn range(e: &Expr) -> Option<Range> {
                 if rb.is_nonneg() {
                     return Some(Range { neg: false, zero: rb.zero && !n.is_negative(), pos: rb.pos });
                 }
-                if n.denom() % 2 == 1 {
-                    let odd_num = n.numer() % 2 != 0;
+                if n.denom().is_odd() {
+                    let odd_num = n.numer().is_odd();
                     let r = if odd_num { rb } else { Range { neg: false, zero: rb.zero, pos: true } };
                     return Some(if n.is_negative() { Range { zero: false, ..r } } else { r });
                 }
