@@ -110,13 +110,6 @@ pub fn trim(p: &[f64]) -> Vec<f64> {
     if v.is_empty() { vec![0.0] } else { v }
 }
 
-/// Drop leading coefficients that are round-off relative to `scale`.
-pub fn trim_tol(p: &[f64], scale: f64) -> Vec<f64> {
-    let tol = 1e-10 * scale.max(f64::MIN_POSITIVE);
-    let v: Vec<f64> = p.iter().copied().skip_while(|&c| c.abs() <= tol).collect();
-    if v.is_empty() { vec![0.0] } else { v }
-}
-
 pub fn degree(p: &[f64]) -> usize {
     trim(p).len() - 1
 }
@@ -143,7 +136,7 @@ pub fn roots(p: &[f64]) -> Result<Vec<(f64, f64)>> {
         for i in 1..n {
             comp.set(i, i - 1, 1.0);
         }
-        vals = comp.eigenvalues()?;
+        vals = super::la::balance(&comp).eigenvalues()?;
     }
     vals.extend(std::iter::repeat_n((0.0, 0.0), nz));
     Ok(clean(vals))

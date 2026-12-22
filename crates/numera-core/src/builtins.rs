@@ -102,6 +102,26 @@ fn dim_arg(v: &Value) -> Result<usize> {
     Ok(d as usize - 1)
 }
 
+/// The NaN flag of a reduction ("omitnan"/"omitmissing" or "includenan"/"includemissing"),
+/// taken out of the arguments: Some(true) to skip NaN values, Some(false) to keep them.
+fn split_nan_flag(a: &[Value]) -> Result<(Vec<Value>, Option<bool>)> {
+    let mut rest = Vec::with_capacity(a.len());
+    let mut flag = None;
+    for (i, v) in a.iter().enumerate() {
+        match v.text().map(|t| t.to_ascii_lowercase()) {
+            Some(t) if i > 0 && (t == "omitnan" || t == "omitmissing") => flag = Some(true),
+            Some(t) if i > 0 && (t == "includenan" || t == "includemissing") => flag = Some(false),
+            _ => rest.push(v.clone()),
+        }
+    }
+    Ok((rest, flag))
+}
+
+/// The values of `v` without NaN when `omit`, else all of them.
+fn kept(v: &[f64], omit: bool) -> std::borrow::Cow<'_, [f64]> {
+    if omit && v.iter().any(|x| x.is_nan()) { std::borrow::Cow::Owned(v.iter().copied().filter(|x| !x.is_nan()).collect()) } else { std::borrow::Cow::Borrowed(v) }
+}
+
 /// Apply `f` to each column (or to the whole vector, or `[]`), producing a row vector.
 fn reduce(m: &Matrix, f: impl Fn(&[f64]) -> f64) -> Matrix {
     if m.rows == 1 || m.cols == 1 || (m.rows == 0 && m.cols == 0) {
@@ -415,16 +435,28 @@ pub fn register_all(it: &mut Interpreter) {
     });
 
     // ---- reductions ----
-    it.register("sum", "sum(A) — sum of a vector, or of each column; sum(A, 2) — of each row", |_, a, _| num(reduce_dim(&a, |v| v.iter().sum())?));
+    it.register("sum", "sum(A) — sum of a vector, or of each column; sum(A, 2) — of each row; sum(A, \"all\").\n  sum(..., \"omitnan\") skips NaN values (\"includenan\", the default, keeps them)", |_, a, _| {
+        let (a, flag) = split_nan_flag(&a)?;
+        let omit = flag.unwrap_or(false);
+        // from +0, so that sum([]) is 0 and 1/sum([]) is Inf
+        num(reduce_dim(&a, |v| kept(v, omit).iter().fold(0.0, |s, x| s + x))?)
+    });
     it.register("prod", "prod(A) — product of a vector, or of each column; prod(A, 2) — of each row", |_, a, _| num(reduce_dim(&a, |v| v.iter().product())?));
-    it.register("mean", "mean(A) — average of a vector, or of each column; mean(A, 2) — of each row", |_, a, _| {
-        num(reduce_dim(&a, |v| v.iter().sum::<f64>() / v.len() as f64)?)
+    it.register("mean", "mean(A) — average of a vector, or of each column; mean(A, 2) — of each row; mean(A, \"all\").\n  mean(..., \"omitnan\") averages the values that are not NaN", |_, a, _| {
+        let (a, flag) = split_nan_flag(&a)?;
+        let omit = flag.unwrap_or(false);
+        num(reduce_dim(&a, |v| {
+            let v = kept(v, omit);
+            v.iter().fold(0.0, |s, x| s + x) / v.len() as f64
+        })?)
     });
     for (name, help) in [
-        ("std", "std(A) — sample standard deviation (n−1), per column; std(A, 1) divides by n; std(A, 0, 2) — of each row"),
-        ("var", "var(A) — sample variance (n−1), per column; var(A, 1) divides by n; var(A, 0, 2) — of each row"),
+        ("std", "std(A) — sample standard deviation (n−1), per column; std(A, 1) divides by n; std(A, 0, 2) — of each row;\n  std(..., \"omitnan\") leaves NaN values out"),
+        ("var", "var(A) — sample variance (n−1), per column; var(A, 1) divides by n; var(A, 0, 2) — of each row;\n  var(..., \"omitnan\") leaves NaN values out"),
     ] {
         it.register(name, help, move |_, a, _| {
+            let (a, flag) = split_nan_flag(&a)?;
+            let omit = flag.unwrap_or(false);
             let w = match a.get(1) {
                 None => 0.0,
                 Some(v) if v.to_matrix()?.is_empty() => 0.0,
@@ -436,6 +468,7 @@ pub fn register_all(it: &mut Interpreter) {
             let mut args = vec![arg(&a, 0)?.clone()];
             args.extend(a.get(2).cloned());
             num(reduce_dim(&args, |v| {
+                let v = kept(v, omit);
                 let n = v.len() as f64;
                 let mu = v.iter().sum::<f64>() / n;
                 let var = v.iter().map(|x| (x - mu).powi(2)).sum::<f64>() / if w == 1.0 { n } else { (n - 1.0).max(1.0) };
@@ -443,9 +476,14 @@ pub fn register_all(it: &mut Interpreter) {
             })?)
         });
     }
-    it.register("median", "median(A) — median of a vector, or of each column; median(A, 2) — of each row", |_, a, _| {
+    it.register("median", "median(A) — median of a vector, or of each column; median(A, 2) — of each row; median(A, \"all\").\n  A NaN value makes the median NaN, unless median(..., \"omitnan\")", |_, a, _| {
+        let (a, flag) = split_nan_flag(&a)?;
+        let omit = flag.unwrap_or(false);
         num(reduce_dim(&a, |v| {
-            let mut s = v.to_vec();
+            if !omit && v.iter().any(|x| x.is_nan()) {
+                return f64::NAN;
+            }
+            let mut s = kept(v, omit).into_owned();
             s.sort_by(|a, b| a.total_cmp(b));
             let n = s.len();
             if n == 0 { f64::NAN } else if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
@@ -478,17 +516,30 @@ pub fn register_all(it: &mut Interpreter) {
     }
     for (name, is_max) in [("max", true), ("min", false)] {
         let help = if is_max {
-            "max(A) — largest element (per column); [m, i] = max(v) also gives its position.\n  max(A, [], 1) per column, max(A, [], 2) per row, max(A, [], \"all\") of the whole matrix; max(a, b) element-wise"
+            "max(A) — largest element (per column); [m, i] = max(v) also gives its position.\n  max(A, [], 1) per column, max(A, [], 2) per row, max(A, [], \"all\") of the whole matrix; max(a, b) element-wise.\n  NaN values are skipped; max(..., \"includenan\") returns NaN where there is one"
         } else {
-            "min(A) — smallest element (per column); [m, i] = min(v) also gives its position.\n  min(A, [], 1) per column, min(A, [], 2) per row, min(A, [], \"all\") of the whole matrix; min(a, b) element-wise"
+            "min(A) — smallest element (per column); [m, i] = min(v) also gives its position.\n  min(A, [], 1) per column, min(A, [], 2) per row, min(A, [], \"all\") of the whole matrix; min(a, b) element-wise.\n  NaN values are skipped; min(..., \"includenan\") returns NaN where there is one"
         };
         it.register(name, help, move |_, a, nargout| {
+            // NaN is skipped by default; "includenan" makes it win
+            let (a, flag) = split_nan_flag(&a)?;
+            let include = flag == Some(false);
             let better = move |x: f64, y: f64| if is_max { x > y } else { x < y };
             let m = mat(&a, 0)?;
             let along = match a.len() {
                 0 | 1 => None,
+                // max(A, [], "includenan"): the flag took the place of the dimension
+                2 if flag.is_some() && mat(&a, 1)?.is_empty() => None,
                 2 => {
-                    return num(m.zip(&mat(&a, 1)?, name, move |x, y| if better(y, x) || x.is_nan() { y } else { x })?);
+                    return num(m.zip(&mat(&a, 1)?, name, move |x, y| {
+                        if include && (x.is_nan() || y.is_nan()) {
+                            f64::NAN
+                        } else if better(y, x) || x.is_nan() {
+                            y
+                        } else {
+                            x
+                        }
+                    })?);
                 }
                 3 if !mat(&a, 1)?.is_empty() => {
                     return Err(Error::msg("the second argument must be [] when a dimension is given").hint(format!("write {name}(A, [], 2)")));
@@ -511,6 +562,11 @@ pub fn register_all(it: &mut Interpreter) {
                 return Ok(if nargout >= 2 { vec![Value::Num(e.clone()), Value::Num(e)] } else { vec![Value::Num(e)] });
             }
             let pick = |v: &[f64]| {
+                if include {
+                    if let Some(i) = v.iter().position(|x| x.is_nan()) {
+                        return (f64::NAN, i as f64 + 1.0);
+                    }
+                }
                 let mut bi = 0;
                 for (i, &x) in v.iter().enumerate() {
                     if v[bi].is_nan() || better(x, v[bi]) {
@@ -619,23 +675,21 @@ pub fn register_all(it: &mut Interpreter) {
         |_, a, _| {
             let m = mat(&a, 0)?;
             let p = match a.get(1) {
-                Some(Value::Str(s)) if s.eq_ignore_ascii_case("fro") => -1.0,
-                Some(Value::Str(s)) if s.eq_ignore_ascii_case("inf") => f64::INFINITY,
+                Some(v) if v.text().is_some_and(|s| s.eq_ignore_ascii_case("fro")) => -1.0,
+                Some(v) if v.text().is_some_and(|s| s.eq_ignore_ascii_case("inf")) => f64::INFINITY,
                 Some(_) => scal(&a, 1)?,
                 None => 2.0,
             };
             let abs = |x: &f64| x.abs();
             let r = if p == -1.0 {
-                m.data.iter().map(|x| x * x).sum::<f64>().sqrt()
+                scaled_pnorm(&m.data, 2.0)
             } else if m.is_vector() || m.is_empty() {
                 if p.is_infinite() {
                     m.data.iter().map(abs).fold(0.0, f64::max)
                 } else if p == 1.0 {
                     m.data.iter().map(abs).sum()
-                } else if p == 2.0 {
-                    m.data.iter().map(|x| x * x).sum::<f64>().sqrt()
                 } else if p > 0.0 {
-                    m.data.iter().map(|x| x.abs().powf(p)).sum::<f64>().powf(1.0 / p)
+                    scaled_pnorm(&m.data, p)
                 } else {
                     return Err(Error::msg("p must be positive, Inf or \"fro\""));
                 }
@@ -1500,4 +1554,20 @@ pub(crate) fn expm(a: &Matrix) -> Result<Matrix> {
         e = e.matmul(&e)?;
     }
     Ok(e)
+}
+
+/// (Σ |x|^p)^(1/p) computed as m (Σ |x/m|^p)^(1/p) with m = max |x|, so that neither
+/// [1e200 1e200] overflows nor [1e-200 1e-200] underflows. NaN anywhere gives NaN.
+fn scaled_pnorm(x: &[f64], p: f64) -> f64 {
+    if x.iter().any(|v| v.is_nan()) {
+        return f64::NAN;
+    }
+    let m = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if m == 0.0 || m.is_infinite() {
+        return m;
+    }
+    if p == 2.0 {
+        return m * x.iter().map(|v| (v / m) * (v / m)).sum::<f64>().sqrt();
+    }
+    m * x.iter().map(|v| (v.abs() / m).powf(p)).sum::<f64>().powf(1.0 / p)
 }
