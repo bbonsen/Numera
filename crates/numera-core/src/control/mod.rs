@@ -72,6 +72,31 @@ fn method_str(a: &[Value], i: usize) -> Result<Option<String>> {
         Some(_) => Err(Error::msg(format!("argument {} must be a name in quotes", i + 1))),
     }
 }
+/// The method and prewarp frequency of c2d: a name, "prewarp" and a frequency, or c2dOptions.
+fn c2d_method(a: &[Value]) -> Result<(String, f64)> {
+    match a.get(2) {
+        None => Ok(("zoh".into(), 0.0)),
+        Some(Value::Struct(st)) => {
+            let method = st.get(0, "Method").and_then(|v| v.text().map(|t| t.to_lowercase())).unwrap_or_else(|| "zoh".into());
+            let prewarp = match st.get(0, "PrewarpFrequency") {
+                Some(v) => v.as_scalar()?,
+                None => 0.0,
+            };
+            Ok((method, prewarp))
+        }
+        Some(v) => {
+            let name = v.text().ok_or_else(|| Error::msg("argument 3 must be a method name in quotes or c2dOptions(...)"))?.to_lowercase();
+            if name == "prewarp" {
+                let wc = arg(a, 3).map_err(|_| Error::msg("give the prewarp frequency: c2d(sys, Ts, \"prewarp\", wc)"))?.as_scalar()?;
+                if wc <= 0.0 {
+                    return Err(Error::msg("the prewarp frequency must be positive (rad/s)"));
+                }
+                return Ok(("tustin".into(), wc));
+            }
+            Ok((name, 0.0))
+        }
+    }
+}
 fn opt_str(a: &[Value], i: usize) -> Option<String> {
     match a.get(i) {
         Some(Value::Str(s)) => Some(s.to_lowercase()),
@@ -603,7 +628,12 @@ fn clip_nyquist(g: &Lti, w: &[f64]) -> Vec<f64> {
 fn margin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
     let g = sys_arg(&a, 0)?;
     let m = analysis::margins(&g)?;
+    // margins only describe a loop that is stable when closed: say so when it is not
+    let stable = frd::data(&g).is_some() || analysis::closed_loop_stable(&g);
     if nargout > 0 {
+        if !stable {
+            it.print("Warning: margin: the closed loop is unstable\n");
+        }
         return Ok(vec![Value::scalar(m.gm), Value::scalar(m.pm), Value::scalar(m.wcg), Value::scalar(m.wcp)]);
     }
     let w = analysis::freq_grid(&[&g], 80)?;
@@ -628,7 +658,8 @@ fn margin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
     let r = |x: f64| f((x * 1000.0).round() / 1000.0);
     let gm = if m.gm.is_finite() { format!("Gm = {} dB (at {} rad/s)", r(20.0 * m.gm.log10()), r(m.wcg)) } else { "Gm = Inf".into() };
     let pm = if m.pm.is_finite() { format!("Pm = {} deg (at {} rad/s)", r(m.pm), r(m.wcp)) } else { "Pm = Inf".into() };
-    it.push_figure(Figure { title: Some(format!("{gm}, {pm}")), panels: vec![mp, pp], ..Default::default() });
+    let cl = if stable { "" } else { " (closed loop unstable)" };
+    it.push_figure(Figure { title: Some(format!("{gm}, {pm}{cl}")), panels: vec![mp, pp], ..Default::default() });
     Ok(vec![])
 }
 
@@ -901,12 +932,32 @@ pub fn register(it: &mut Interpreter) {
     });
     it.register(
         "c2d",
-        "c2d(sys, Ts) — discretize with a zero-order hold; c2d(sys, Ts, \"tustin\") — bilinear (Tustin) transform",
+        "c2d(sys, Ts) — discretize with a zero-order hold; c2d(sys, Ts, method) with method \"zoh\", \"foh\" (triangle hold),\n  \"tustin\" (bilinear) or \"matched\" (poles and zeros mapped by z = exp(s Ts), SISO).\n  c2d(sys, Ts, \"prewarp\", wc) or c2d(sys, Ts, c2dOptions(\"Method\", \"tustin\", \"PrewarpFrequency\", wc)) — Tustin that\n  matches the response exactly at wc rad/s. Input delays that are not whole samples are exact under \"zoh\".",
         |_, a, _| {
             let g = sys_arg(&a, 0)?;
             let ts = arg(&a, 1)?.as_scalar()?;
-            let method = method_str(&a, 2)?.unwrap_or_else(|| "zoh".into());
-            Ok(vec![sys_val(lti::c2d(&g, ts, &method)?)])
+            let (method, prewarp) = c2d_method(&a)?;
+            Ok(vec![sys_val(lti::c2d_with(&g, ts, &method, prewarp)?)])
+        },
+    );
+    it.register(
+        "c2dOptions",
+        "opts = c2dOptions(\"Method\", m, \"PrewarpFrequency\", wc) — options for c2d (Method \"zoh\", \"foh\", \"tustin\" or \"matched\";\n  PrewarpFrequency in rad/s, 0 for none)",
+        |_, a, _| {
+            let (mut method, mut prewarp) = ("zoh".to_string(), 0.0);
+            let mut i = 0;
+            while i < a.len() {
+                let name = a[i].text().ok_or_else(|| Error::msg("c2dOptions takes name, value pairs").hint("e.g. c2dOptions(\"Method\", \"tustin\", \"PrewarpFrequency\", 10)"))?;
+                let v = arg(&a, i + 1).map_err(|_| Error::msg(format!("missing the value for \"{name}\"")))?;
+                match name.to_lowercase().as_str() {
+                    "method" => method = v.text().ok_or_else(|| Error::msg("Method must be a name in quotes"))?.to_lowercase(),
+                    "prewarpfrequency" => prewarp = v.as_scalar()?,
+                    "fractdelayapproxorder" => {}
+                    _ => return Err(Error::msg(format!("unknown c2dOptions option \"{name}\"")).hint("the options are Method and PrewarpFrequency")),
+                }
+                i += 2;
+            }
+            Ok(vec![record(vec![("Method", Value::Str(method)), ("PrewarpFrequency", Value::scalar(prewarp)), ("FractDelayApproxOrder", Value::scalar(0.0))])])
         },
     );
     it.register("d2c", "d2c(sys) — continuous equivalent of a discrete system (zero-order hold); d2c(sys, \"tustin\")", |_, a, _| {
@@ -947,7 +998,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "margin",
-        "margin(sys) — Bode diagram with the stability margins; [Gm, Pm, Wcg, Wcp] = margin(sys) returns\n  the gain margin (absolute; 20*log10(Gm) in dB), phase margin (deg) and their crossover frequencies (rad/s)",
+        "margin(sys) — Bode diagram with the stability margins; [Gm, Pm, Wcg, Wcp] = margin(sys) returns\n  the gain margin (absolute; 20*log10(Gm) in dB), phase margin (deg) and their crossover frequencies (rad/s).\n  A crossover at 0 rad/s (or at the Nyquist frequency) counts. When the closed loop is unstable, margin warns\n  and the plot title says so.",
         margin,
     );
     it.register(
@@ -1384,8 +1435,7 @@ fn allmargin_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Res
     let g = sys_arg(&a, 0)?;
     let (gms, pms) = analysis::all_margins(&g)?;
     let dms: Vec<(f64, f64)> = pms.iter().map(|&(pm, w)| (analysis::delay_margin(pm, w, g.ts), w)).collect();
-    let rational = lti::pade(&g, 6)?;
-    let stable = lti::feedback(&rational, &Lti::gain_matrix(&Matrix::eye(g.io().1, g.io().0), g.ts), -1.0).and_then(|cl| analysis::is_stable(&cl)).unwrap_or(false);
+    let stable = analysis::closed_loop_stable(&g);
     let row = |v: &[(f64, f64)], k: usize| Value::Num(Matrix::row_vec(v.iter().map(|x| if k == 0 { x.0 } else { x.1 }).collect()));
     if nargout == 1 {
         return Ok(vec![record(vec![

@@ -42,7 +42,7 @@
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars parquetread parquetinfo scantable save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
-    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
+    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
     ["Simulation", "simulate findop trim linearize frestimate"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 
@@ -639,7 +639,9 @@ C = funm(A, @cos)</pre>
       title: "Statistics, sets & text",
       html: `
 <p>Statistics work down the columns of a matrix (or along a vector); give a dimension to work along rows.
-Percentiles, <code>mode</code>, <code>skewness</code> and <code>kurtosis</code> skip NaN.</p>
+Percentiles, <code>mode</code>, <code>skewness</code> and <code>kurtosis</code> skip NaN; <code>sum</code>, <code>mean</code>, <code>median</code>,
+<code>std</code> and <code>var</code> give NaN when there is one, unless you add <code>"omitnan"</code> (<code>mean(x, "omitnan")</code>);
+<code>min</code> and <code>max</code> skip NaN unless you add <code>"includenan"</code>.</p>
 <pre class="ex">rng(1);                          % repeatable random numbers
 x = randn(200, 1) * 2 + 10;
 [mean(x) median(x) mode(round(x))]
@@ -923,7 +925,8 @@ P = exp(-0.2*s) / (s + 1)^2;   % plant with a dead time
 C = pidtune(P, "PID");         % loop shaping: 60° phase margin
 step(feedback(C * P, 1))       % exact delay inside the loop
 allmargin(C * P)</pre>
-<p>Models: <code>tf</code>, <code>zpk</code>, <code>ss</code>, <code>pid</code>/<code>pidstd</code> (continuous or discrete, <code>c2d</code>/<code>d2c</code>);
+<p>Models: <code>tf</code>, <code>zpk</code>, <code>ss</code>, <code>pid</code>/<code>pidstd</code> (continuous or discrete, <code>c2d</code>/<code>d2c</code>;
+<code>c2d(G, Ts, "foh")</code>, <code>"tustin"</code>, <code>"matched"</code>, <code>c2d(G, Ts, "prewarp", wc)</code>);
 MIMO as <code>[G11 G12; G21 G22]</code> with <code>G(i, j)</code>; time delays with <code>exp(-T*s)</code> or <code>"InputDelay"</code>, exact
 in loops too (<code>pade</code> approximates them).
 Analysis: <code>pole</code>, <code>zero</code>, <code>tzero</code>, <code>dcgain</code>, <code>step</code>, <code>impulse</code>, <code>lsim</code>,

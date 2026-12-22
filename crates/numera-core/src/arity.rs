@@ -24,7 +24,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "ode45" | "ode23" | "ode113" | "ode23s" | "ode15s" => 4,
         "ode15i" => 5,
         "decic" => 7,
-        "odeset" => return Some(None),
+        "odeset" | "c2dOptions" => return Some(None),
         // search path and packages (search_path.rs): pkg checks its own words
         "userpath" => 0,
         "genpath" | "savepath" | "doc" => 1,
@@ -102,15 +102,15 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "qr" | "qz" | "sylvester" | "linsolve" | "lsqminnorm" | "circshift" => 3,
         "linearize" => 5,
         "frestimate" => 4,
-        "round" | "size" | "diag" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
+        "round" | "size" | "diag" | "cumsum" | "prod" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
         "dot" | "cross" | "norm" | "rank" | "roots" | "latex" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
         "histcounts" | "sym" | "collect" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
         "imhist" | "kroneckerDelta" | "vpa" | "rewrite" | "gradient" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" | "wcdiskmargin" => 2,
-        "linspace" | "max" | "min" | "std" | "var" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "innerjoin" | "join" | "matches" | "dateshift" |
-        "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "c2d" | "balred" | "loopsens" | "place" |
+        "linspace" | "sum" | "mean" | "median" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "innerjoin" | "join" | "matches" | "dateshift" |
+        "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "balred" | "loopsens" | "place" |
         "acker" | "sort" | "conv2" | "fspecial" | "imresize" | "hinfsyn" | "h2syn" | "ncfsyn" | "colorednoise" | "mvnrnd" | "logspace" | "diskmargin" => 3,
-        "combine" | "gbasis" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" |
+        "combine" | "gbasis" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" | "c2d" | "max" | "min" | "std" | "var" |
         "kalman" | "arx" | "mixsyn" | "frd" | "imrotate" => 4,
         "pid" | "pidstd" | "tfest" | "simplify" | "uss" | "imfilter" => 5,
         "lqe" | "idare" | "ultidyn" | "dlqrfinite" | "solve" => 6,

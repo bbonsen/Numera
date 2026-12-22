@@ -135,7 +135,7 @@ fn delay_columns(y: &mut Matrix, t: &[f64], d: &[f64]) {
 }
 
 /// `(e^{Ah}, ∫₀ʰ e^{Aσ} dσ · b)` for one input column.
-fn zoh_parts(a: &Matrix, b: &Matrix, h: f64) -> Result<(Matrix, Matrix)> {
+pub(crate) fn zoh_parts(a: &Matrix, b: &Matrix, h: f64) -> Result<(Matrix, Matrix)> {
     let (n, m) = (a.rows, b.cols);
     if h == 0.0 {
         return Ok((la::eye(n), Matrix::zeros(n, m)));
@@ -423,20 +423,37 @@ impl FreqResp {
         let (m, ph) = self.at(w);
         C::new(m * ph.to_radians().cos(), m * ph.to_radians().sin())
     }
-    /// Magnitudes and phases over a grid; the phase is unwrapped across poles on the axis.
+    /// Magnitudes and phases over a grid. The factor sum of [`FreqResp::at`] is already
+    /// continuous in w, delay included, so only a system with internal delays (whose
+    /// phase is an angle in (-360°, 0°]) is unwrapped along the grid.
     pub fn bode(&self, w: &[f64]) -> (Vec<f64>, Vec<f64>) {
         let (mut mag, mut ph): (Vec<f64>, Vec<f64>) = w.iter().map(|&x| self.at(x)).unzip();
-        for i in 1..ph.len() {
-            let d = ph[i] - ph[i - 1];
-            if d.abs() > 180.0 {
-                let shift = (d / 360.0).round() * 360.0;
-                ph[i] -= shift;
+        if self.lft.is_some() {
+            for i in 1..ph.len() {
+                let d = ph[i] - ph[i - 1];
+                if d.abs() > 180.0 {
+                    let shift = (d / 360.0).round() * 360.0;
+                    ph[i] -= shift;
+                }
             }
         }
-        // start the curve nearest the low-frequency asymptote -90° n0 (a negative gain and a
-        // right-half-plane zero each add 180° to the factor sum, which together is 0°)
+        // put the curve on the branch whose low-frequency end is the asymptote -90° n0 (a
+        // negative gain and a right-half-plane zero each add 180° to the factor sum, which
+        // together is 0°). The reference is a frequency far below every pole and zero, not the
+        // first grid point, so a grid that starts high (bode(G, 10)) gets the same phase.
         if let (Some(&first), None) = (ph.iter().find(|v| v.is_finite()), &self.frd) {
-            let shift = 360.0 * ((-90.0 * self.n0 as f64 - first) / 360.0).round();
+            let reference = match (&self.lft, w.iter().copied().find(|v| *v > 0.0)) {
+                (None, Some(w0)) => {
+                    let low = self.z.iter().chain(&self.p).map(|r| r.abs()).filter(|m| *m > 0.0).fold(w0, f64::min);
+                    let wl = (low * 1e-6).min(w0);
+                    let at_low = self.at(wl).1;
+                    let at_first = self.at(w0).1;
+                    // keep the grid's offset (from the unwrapping) relative to the factor sum
+                    at_low + (first - at_first)
+                }
+                _ => first,
+            };
+            let shift = 360.0 * ((-90.0 * self.n0 as f64 - reference) / 360.0).round();
             if shift != 0.0 {
                 ph.iter_mut().for_each(|v| *v += shift);
             }
@@ -494,7 +511,31 @@ pub fn all_margins(g: &Lti) -> Result<Crossings> {
         e1 = e1.min((50.0 / d).log10()).max(e0 + 1.0);
     }
     let w = logspace(e0, e1, ((e1 - e0) * 200.0) as usize);
-    crossings(&fr, &w, d)
+    let (mut gms, pms) = crossings(&fr, &w, d)?;
+    // the ends of the frequency axis, where G is real: a negative value at 0 rad/s (an
+    // unstable pole or a negative gain) or at the Nyquist frequency is a phase crossover
+    // that no grid interval brackets
+    let mut ends = vec![0.0];
+    if g.is_discrete() {
+        ends.push(std::f64::consts::PI / g.ts);
+    }
+    for wc in ends {
+        let (m, ph) = fr.at(wc);
+        let off = (ph + 180.0) / 360.0;
+        if m > 0.0 && m.is_finite() && (off - off.round()).abs() < 1e-9 && !gms.iter().any(|x| (x.1 - wc).abs() <= 1e-9 * wc.max(1e-300)) {
+            gms.push((1.0 / m, wc));
+        }
+    }
+    gms.sort_by(|a, b| a.1.total_cmp(&b.1));
+    Ok((gms, pms))
+}
+
+/// Whether the unity negative-feedback loop around `g` is stable (delays through a
+/// 6th-order Padé approximation), from the closed-loop poles.
+pub fn closed_loop_stable(g: &Lti) -> bool {
+    let Ok(rational) = lti::pade(g, 6) else { return false };
+    let eye = Lti::gain_matrix(&Matrix::eye(g.io().1, g.io().0), g.ts);
+    lti::feedback(&rational, &eye, -1.0).and_then(|cl| is_stable(&cl)).unwrap_or(false)
 }
 
 /// Gain and phase crossings of a SISO loop on the grid w, refined by bisection.

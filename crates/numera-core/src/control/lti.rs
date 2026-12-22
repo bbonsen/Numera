@@ -380,6 +380,10 @@ impl Lti {
     pub fn zpk_data(&self) -> Result<ZpkData> {
         match &self.model {
             Model::Zpk { z, p, k } => Ok((z.clone(), p.clone(), *k)),
+            Model::Ss { a, b, c, d } => {
+                self.require_siso("a zero-pole-gain model")?;
+                ss_siso_zpk(a, b, c, d)
+            }
             _ => {
                 self.require_siso("a zero-pole-gain model")?;
                 let (num, den) = self.tf_data()?;
@@ -539,6 +543,15 @@ impl Lti {
         if self.is_lft() {
             return super::delay::zero_delay(self)?.dcgain();
         }
+        if let (Model::Ss { a, b, c, d }, true) = (&self.model, self.is_siso()) {
+            // straight from the realization: G(0) = D - C A⁻¹ B (G(1) when discrete)
+            let (a, b, c) = la::minreal_ss(a, b, c, MINREAL_TOL)?;
+            let pt = if self.is_discrete() { poly::C::new(1.0, 0.0) } else { poly::C::new(0.0, 0.0) };
+            let g = ss_eval(&a, &b, &c, d.data[0], pt);
+            if g.re.is_finite() {
+                return Ok(Matrix::scalar(g.re));
+            }
+        }
         if !self.is_siso() {
             let (a, b, c, d) = self.ss_data()?;
             // G(0) = D - C A^-1 B, or G(1) = D + C (I - A)^-1 B
@@ -549,10 +562,19 @@ impl Lti {
             };
         }
         let pt = if self.is_discrete() { poly::C::new(1.0, 0.0) } else { poly::C::new(0.0, 0.0) };
-        let (num, den) = self.tf_data()?;
-        let (n, d) = (poly::polyval(&num, pt).re, poly::polyval(&den, pt).re);
-        let scale = den.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-        Ok(Matrix::scalar(if d.abs() <= 1e-12 * scale { if n == 0.0 { f64::NAN } else { f64::INFINITY * n.signum() } } else { n / d }))
+        let (n, d) = match &self.model {
+            // the product of the factors: no polynomial whose constant term is 1e-24 next to 1
+            Model::Zpk { z, p, k } => {
+                let f = |v: &[(f64, f64)]| v.iter().fold(poly::C::new(1.0, 0.0), |acc, &r| acc * (pt - r.into())).re;
+                (k * f(z), f(p))
+            }
+            _ => {
+                let (num, den) = self.tf_data()?;
+                (poly::polyval(&num, pt).re, poly::polyval(&den, pt).re)
+            }
+        };
+        // only an exact zero is a pole at s = 0 (z = 1): a slow pole is not one
+        Ok(Matrix::scalar(if d == 0.0 { if n == 0.0 { f64::NAN } else { f64::INFINITY * n.signum() } } else { n / d }))
     }
 
     // ------------------------------------------------------------ display
@@ -730,15 +752,81 @@ fn norm_tf(num: &[f64], den: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
 
 /// Transfer function of a SISO realization, after removing redundant states.
 fn ss_siso_tf(a: &Matrix, b: &Matrix, c: &Matrix, d: &Matrix) -> Result<(Vec<f64>, Vec<f64>)> {
+    let (z, p, k) = ss_siso_zpk(a, b, c, d)?;
+    let num = if k == 0.0 { vec![0.0] } else { poly::scale(&poly::from_roots(&z), k) };
+    Ok((num, poly::from_roots(&p)))
+}
+
+/// G(s) = D + C (sI - A)⁻¹ B at one complex point (infinite at a pole).
+pub(crate) fn ss_eval(a: &Matrix, b: &Matrix, c: &Matrix, d: f64, s: poly::C) -> poly::C {
+    let n = a.rows;
+    if n == 0 {
+        return poly::C::new(d, 0.0);
+    }
+    // (s I - A) x = b in real form: [[σ - A, -ω], [ω, σ - A]] [xr; xi] = [b; 0]
+    let sig = la::sub(&la::scale(&la::eye(n), s.re), a);
+    let om = la::scale(&la::eye(n), s.im);
+    let big = la::blocks(&[&[&sig, &la::scale(&om, -1.0)], &[&om, &sig]]);
+    let rhs = la::blocks(&[&[b], &[&Matrix::zeros(n, 1)]]);
+    let Ok(x) = la::solve(&big, &rhs) else { return poly::C::new(f64::INFINITY, 0.0) };
+    let (mut re, mut im) = (d, 0.0);
+    for i in 0..n {
+        re += c.data[i] * x.data[i];
+        im += c.data[i] * x.data[n + i];
+    }
+    poly::C::new(re, im)
+}
+
+/// Zeros, poles and gain of a SISO realization, computed without forming polynomials:
+/// the redundant states are removed and the rest balanced; the poles are the
+/// eigenvalues of A, the zeros those of the system pencil (with A, B, C and D scaled
+/// to unit size, which does not move them), and the gain comes from G evaluated
+/// directly at a point away from both. Nothing depends on the time scale or units.
+pub(crate) fn ss_siso_zpk(a: &Matrix, b: &Matrix, c: &Matrix, d: &Matrix) -> Result<ZpkData> {
+    let d0 = d.data[0];
     let (a, b, c) = la::minreal_ss(a, b, c, MINREAL_TOL)?;
-    let den = poly::from_roots(&la::eigs(&a)?);
-    // det(sI - A + BC) = det(sI - A) (1 + C (sI - A)^-1 B)
-    let abc = la::sub(&a, &mm(&b, &c)?);
-    let pbc = poly::from_roots(&la::eigs(&abc)?);
-    let num = poly::add(&poly::add(&pbc, &poly::scale(&den, -1.0)), &poly::scale(&den, d.data[0]));
-    let scale = num.iter().chain(&den).fold(0.0f64, |m, v| m.max(v.abs()));
-    let num: Vec<f64> = poly::trim_tol(&num, scale).into_iter().map(|v| if v.abs() <= 1e-13 * scale { 0.0 } else { v }).collect();
-    Ok((num, den))
+    let n = a.rows;
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new(), d0));
+    }
+    let (a, b, c) = la::balance_abc(&a, &b, &c);
+    let p = la::eigs(&a)?;
+    let alpha = la::fro(&a).max(p.iter().fold(0.0f64, |m, r| m.max(r.0.hypot(r.1))));
+    let alpha = if alpha > 0.0 { alpha } else { 1.0 };
+    let (nb, nc) = (la::fro(&b), la::fro(&c));
+    // [A - sI, B; C, D] with the first block row divided by alpha, then B's column and
+    // C's row scaled to unit size, has the zeros s/alpha
+    let z: Vec<(f64, f64)> = la::tzero(&la::scale(&a, 1.0 / alpha), &la::scale(&b, 1.0 / nb), &la::scale(&c, 1.0 / nc), &Matrix::scalar(d0 * alpha / (nb * nc)))?
+        .into_iter()
+        .map(|(re, im)| (re * alpha, im * alpha))
+        .collect();
+    // the gain: G(s0) Π(s0 - p) / Π(s0 - z), at points off the real axis and beyond
+    // the poles and zeros; the most trustworthy (largest |G|) wins
+    let rho = p.iter().chain(&z).fold(0.0f64, |m, r| m.max(r.0.hypot(r.1)));
+    let rho = if rho > 0.0 { rho } else { alpha };
+    let mut best: Option<(f64, f64)> = None;
+    for (fr, fi) in [(0.6, 1.7), (-0.3, 2.9), (1.9, 0.8)] {
+        let s0 = poly::C::new(fr * rho, fi * rho);
+        let g = ss_eval(&a, &b, &c, d0, s0);
+        if !(g.re.is_finite() && g.im.is_finite()) {
+            continue;
+        }
+        let mut k = g;
+        for r in &p {
+            k = k * (s0 - poly::C::from(*r));
+        }
+        for r in &z {
+            k = k / (s0 - poly::C::from(*r));
+        }
+        if k.re.is_finite() && best.is_none_or(|(m, _)| g.abs() > m) {
+            best = Some((g.abs(), k.re));
+        }
+    }
+    let k = best.map_or(0.0, |(_, k)| k);
+    if k == 0.0 {
+        return Ok((Vec::new(), Vec::new(), 0.0));
+    }
+    Ok((z, p, k))
 }
 
 /// Controllable canonical realization of a SISO transfer function (den monic).
@@ -1029,8 +1117,15 @@ pub fn feedback(g: &Lti, h: &Lti, sign: f64) -> Result<Lti> {
     let (ng, dg) = g.tf_data()?;
     let (nh, dh) = h.tf_data()?;
     let num = poly::mul(&ng, &dh);
-    let den = poly::add(&poly::mul(&dg, &dh), &poly::scale(&poly::mul(&ng, &nh), -sign));
-    let den = poly::trim_tol(&den, den.iter().fold(0.0f64, |m, v| m.max(v.abs())));
+    let (open, loop_) = (poly::mul(&dg, &dh), poly::scale(&poly::mul(&ng, &nh), -sign));
+    let den = poly::add(&open, &loop_);
+    // a leading coefficient is dropped only when the two terms cancel there (relative to
+    // their own size: a loop gain of 1e10 must not make the s^n term look like round-off)
+    let (lo, ll) = (open.len(), loop_.len());
+    let width = den.len();
+    let term = |p: &[f64], len: usize, k: usize| if k + len >= width { p[k + len - width] } else { 0.0 };
+    let cut = (0..width.saturating_sub(1)).take_while(|&k| den[k].abs() <= 1e-10 * (term(&open, lo, k).abs() + term(&loop_, ll, k).abs())).count();
+    let den = den[cut..].to_vec();
     if poly::is_zero(&den) {
         return Err(Error::msg("feedback: the closed loop is ill-posed (1 - sign·G·H is identically zero)"));
     }
@@ -1335,18 +1430,15 @@ pub fn pade(g: &Lti, n: usize) -> Result<Lti> {
 
 // ------------------------------------------------------------ discretization
 
-fn check_delay_samples(g: &Lti, ts: f64) -> Result<()> {
-    for d in g.in_delays().iter().chain(&g.out_delays()) {
-        let k = d / ts;
-        if (k - k.round()).abs() > 1e-9 * k.max(1.0) {
-            return Err(Error::msg(format!("the delay {} is not a whole number of samples of {}", fmt_c(*d), fmt_c(ts)))
-                .hint("pick a sample time that divides the delay, or approximate it with pade(sys) first"));
-        }
-    }
-    Ok(())
+pub fn c2d(g: &Lti, ts: f64, method: &str) -> Result<Lti> {
+    c2d_with(g, ts, method, 0.0)
 }
 
-pub fn c2d(g: &Lti, ts: f64, method: &str) -> Result<Lti> {
+/// Discretize with `method`: "zoh", "foh" (triangle hold), "tustin" (bilinear; with
+/// `prewarp` > 0 the response matches exactly at that frequency, rad/s) or "matched"
+/// (poles and zeros mapped by z = e^(sTs), SISO). Input delays that are not whole samples
+/// are exact under "zoh": the fraction adds one state per input.
+pub fn c2d_with(g: &Lti, ts: f64, method: &str, prewarp: f64) -> Result<Lti> {
     if g.is_discrete() {
         return Err(Error::msg("the system is already discrete").hint("use d2c(sys) to go back to continuous time"));
     }
@@ -1360,33 +1452,123 @@ pub fn c2d(g: &Lti, ts: f64, method: &str) -> Result<Lti> {
         return super::delay::c2d(g, ts, method);
     }
     if g.is_unc() {
-        return super::uncertain::map_plant(g, |p| c2d(p, ts, method));
+        return super::uncertain::map_plant(g, |p| c2d_with(p, ts, method, prewarp));
     }
     if ts <= 0.0 || !ts.is_finite() {
         return Err(Error::msg("the sample time must be a positive number"));
     }
-    check_delay_samples(g, ts)?;
+    if !(prewarp >= 0.0 && prewarp.is_finite()) || (prewarp > 0.0 && prewarp >= std::f64::consts::PI / ts) {
+        return Err(Error::msg("the prewarp frequency must be positive and below the Nyquist frequency π/Ts"));
+    }
     let kind = if g.kind() == Kind::Pid { Kind::Tf } else { g.kind() };
+    // delays: whole samples stay delays; under zoh an input delay may have a fraction
+    let whole = |d: f64| {
+        let k = d / ts;
+        (k - k.round()).abs() <= 1e-9 * k.max(1.0)
+    };
+    let (in_d, out_d) = (g.in_delays(), g.out_delays());
+    let fractional = in_d.iter().any(|d| !whole(*d));
+    if fractional && method != "zoh" {
+        return Err(Error::msg(format!("the delay is not a whole number of samples of {}; only \"zoh\" handles a fraction exactly", fmt_c(ts)))
+            .hint("use c2d(sys, Ts, \"zoh\"), pick a sample time that divides the delay, or approximate it with pade(sys) first"));
+    }
+    if out_d.iter().any(|d| !whole(*d)) {
+        return Err(Error::msg(format!("the output delay is not a whole number of samples of {}", fmt_c(ts)))
+            .hint("pick a sample time that divides the delay, or move the delay to the inputs"));
+    }
     let (a, b, c, d) = g.without_delays().ss_data()?;
     let (n, m) = (a.rows, b.cols);
     let out = match method {
+        "zoh" if fractional => {
+            // input j delayed by (l + f) Ts: x[k+1] = Φ x[k] + Γ0 u[k-l] + Γ1 u[k-l-1], with
+            // Γ0 = ∫₀^(Ts-τ) e^(Aσ)dσ B and Γ1 = e^(A(Ts-τ)) ∫₀^τ e^(Aσ)dσ B, τ = f Ts. The
+            // older input u[k-l-1] is one extra state; the l whole samples stay a delay.
+            let phi = super::analysis::zoh_parts(&a, &Matrix::zeros(n, 0), ts)?.0;
+            let frac: Vec<usize> = (0..m).filter(|&j| !whole(in_d[j])).collect();
+            let nf = frac.len();
+            let mut ad = la::blocks(&[&[&phi, &Matrix::zeros(n, nf)], &[&Matrix::zeros(nf, n), &Matrix::zeros(nf, nf)]]);
+            let mut bd = Matrix::zeros(n + nf, m);
+            for (j, &dj) in in_d.iter().enumerate() {
+                let bj = la::part(&b, 0, n, j, j + 1);
+                let lj = (dj / ts + 1e-9).floor();
+                let tau = dj - lj * ts;
+                let g0 = match frac.iter().position(|&x| x == j) {
+                    Some(pos) => {
+                        let rest = super::analysis::zoh_parts(&a, &Matrix::zeros(n, 0), ts - tau)?.0;
+                        let g1 = mm(&rest, &super::analysis::zoh_parts(&a, &bj, tau)?.1)?;
+                        bd.set(n + pos, j, 1.0);
+                        for r in 0..n {
+                            ad.set(r, n + pos, g1.get(r, 0));
+                        }
+                        super::analysis::zoh_parts(&a, &bj, ts - tau)?.1
+                    }
+                    None => super::analysis::zoh_parts(&a, &bj, ts)?.1,
+                };
+                for r in 0..n {
+                    bd.set(r, j, g0.get(r, 0));
+                }
+            }
+            let cd = la::blocks(&[&[&c, &Matrix::zeros(c.rows, nf)]]);
+            let shifted: Vec<f64> = in_d.iter().map(|&dj| (dj / ts + 1e-9).floor() * ts).collect();
+            let sys = Lti::ss(ad, bd, cd, d, ts)?;
+            return sys.to_kind(kind)?.with_delays(shifted, out_d);
+        }
         "zoh" => {
             let big = la::blocks(&[&[&a, &b], &[&Matrix::zeros(m, n), &Matrix::zeros(m, m)]]);
             let e = if n + m == 0 { big } else { crate::builtins::expm(&la::scale(&big, ts))? };
             Lti::ss(la::part(&e, 0, n, 0, n), la::part(&e, 0, n, n, n + m), c, d, ts)?
         }
+        "foh" => {
+            // triangle hold: expm([A B 0; 0 0 I/Ts; 0 0 0] Ts) gives Φ, Γ1 and Γ2 with
+            // x[k+1] = Φ x[k] + Γ1 u[k] + Γ2 (u[k+1] - u[k]); the state ξ = x - Γ2 u is proper
+            let big = la::blocks(&[
+                &[&la::scale(&a, ts), &la::scale(&b, ts), &Matrix::zeros(n, m)],
+                &[&Matrix::zeros(m, n), &Matrix::zeros(m, m), &la::eye(m)],
+                &[&Matrix::zeros(m, n), &Matrix::zeros(m, m), &Matrix::zeros(m, m)],
+            ]);
+            let e = crate::builtins::expm(&big)?;
+            let phi = la::part(&e, 0, n, 0, n);
+            let g1 = la::part(&e, 0, n, n, n + m);
+            let g2 = la::part(&e, 0, n, n + m, n + 2 * m);
+            let bd = la::add(&la::sub(&g1, &g2), &mm(&phi, &g2)?);
+            let dd = la::add(&d, &mm(&c, &g2)?);
+            Lti::ss(phi, bd, c, dd, ts)?
+        }
         "tustin" | "bilinear" => {
-            let half = la::scale(&a, ts / 2.0);
+            // s = (2/T')(z - 1)/(z + 1); prewarping picks T' = 2 tan(wc Ts/2)/wc
+            let t = if prewarp > 0.0 { 2.0 * (prewarp * ts / 2.0).tan() / prewarp } else { ts };
+            let half = la::scale(&a, t / 2.0);
             let e = la::inv(&la::sub(&la::eye(n), &half)).map_err(|_| Error::msg("Tustin discretization fails: the system has a pole at s = 2/Ts"))?;
             let ad = mm(&e, &la::add(&la::eye(n), &half))?;
-            let bd = la::scale(&mm(&e, &b)?, ts);
+            let bd = la::scale(&mm(&e, &b)?, t);
             let cd = mm(&c, &e)?;
-            let dd = la::add(&d, &la::scale(&mm(&cd, &b)?, ts / 2.0));
+            let dd = la::add(&d, &la::scale(&mm(&cd, &b)?, t / 2.0));
             Lti::ss(ad, bd, cd, dd, ts)?
         }
-        other => return Err(Error::msg(format!("unknown discretization method \"{other}\"")).hint("use \"zoh\" or \"tustin\"")),
+        "matched" => {
+            g.require_siso("the matched discretization")?;
+            let (z, p, k) = g.without_delays().zpk_data()?;
+            let map = |r: &(f64, f64)| {
+                let e = (r.0 * ts).exp();
+                (e * (r.1 * ts).cos(), e * (r.1 * ts).sin())
+            };
+            let zd: Vec<(f64, f64)> = z.iter().map(map).collect();
+            let pd: Vec<(f64, f64)> = p.iter().map(map).collect();
+            // the same gain at low frequency: G(s) ≈ K s^r there and Gd(z) ≈ Kd (z - 1)^r,
+            // with z - 1 ≈ s Ts, where r counts zeros minus poles at the origin
+            let at0 = |r: &&(f64, f64)| r.0.hypot(r.1) == 0.0;
+            let r = z.iter().filter(at0).count() as i32 - p.iter().filter(at0).count() as i32;
+            let prod = |v: &[(f64, f64)], pt: f64| {
+                v.iter().filter(|q| q.0.hypot(q.1) > 0.0 && (q.0 - pt).hypot(q.1) > 0.0).fold(poly::C::new(1.0, 0.0), |acc, q| acc * (poly::C::new(pt, 0.0) - poly::C::from(*q)))
+            };
+            let kc = k * (prod(&z, 0.0) / prod(&p, 0.0)).re;
+            let nonunit = |v: &[(f64, f64)]| v.iter().filter(|q| (q.0 - 1.0).hypot(q.1) > 0.0).copied().collect::<Vec<_>>();
+            let kd = kc * ts.powi(-r) / (prod(&nonunit(&zd), 1.0) / prod(&nonunit(&pd), 1.0)).re;
+            Lti::zpk(zd, pd, kd, ts)?.to_kind(Kind::Ss)?
+        }
+        other => return Err(Error::msg(format!("unknown discretization method \"{other}\"")).hint("use \"zoh\", \"foh\", \"tustin\" or \"matched\"")),
     };
-    out.to_kind(kind)?.with_delays(g.in_delays(), g.out_delays())
+    out.to_kind(kind)?.with_delays(in_d, out_d)
 }
 
 pub fn d2c(g: &Lti, method: &str) -> Result<Lti> {

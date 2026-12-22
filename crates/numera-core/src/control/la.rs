@@ -178,11 +178,69 @@ pub fn logm(a: &Matrix) -> Result<Matrix> {
 }
 
 /// Eigenvalues as (re, im), empty for a 0×0 matrix.
+/// The matrix is balanced first (see [`balance`]), as LAPACK's `xGEEV` does.
 pub fn eigs(a: &Matrix) -> Result<Vec<(f64, f64)>> {
     if a.rows == 0 {
         return Ok(Vec::new());
     }
-    Ok(super::poly::clean(a.eigenvalues()?))
+    Ok(super::poly::clean(balance(a).eigenvalues()?))
+}
+
+/// Similarity scaling D⁻¹ A D, with D diagonal powers of 2, that makes each row and
+/// column of the off-diagonal part about equally large (Osborne's iteration, as in
+/// LAPACK's `xGEBAL`). Eigenvalues are unchanged and computed more accurately: a
+/// companion matrix with coefficients up to 10⁶ loses three digits without it.
+pub fn balance(a: &Matrix) -> Matrix {
+    balance_scaling(a).0
+}
+
+/// A realization (D⁻¹AD, D⁻¹B, CD) with D from balancing A alone. Unlike [`ssbal`], whose
+/// B and C pin the scale of the states they touch, this also evens out the decades of a
+/// companion form at a time scale far from 1 (poles near 1e-6 rad/s put 1e-24 next to 1).
+pub fn balance_abc(a: &Matrix, b: &Matrix, c: &Matrix) -> (Matrix, Matrix, Matrix) {
+    let (ab, d) = balance_scaling(a);
+    let mut bb = b.clone();
+    let mut cb = c.clone();
+    for (i, di) in d.iter().enumerate() {
+        for j in 0..bb.cols {
+            bb.set(i, j, bb.get(i, j) / di);
+        }
+        for j in 0..cb.rows {
+            cb.set(j, i, cb.get(j, i) * di);
+        }
+    }
+    (ab, bb, cb)
+}
+
+/// [`balance`], with the diagonal of D.
+fn balance_scaling(a: &Matrix) -> (Matrix, Vec<f64>) {
+    let mut a = a.clone();
+    let n = a.rows;
+    let mut scale = vec![1.0; n];
+    for _ in 0..100 {
+        let mut changed = false;
+        for (i, si) in scale.iter_mut().enumerate() {
+            let r = (0..n).filter(|&j| j != i).map(|j| a.get(i, j).abs()).sum::<f64>();
+            let c = (0..n).filter(|&j| j != i).map(|j| a.get(j, i).abs()).sum::<f64>();
+            if r == 0.0 || c == 0.0 || !(r + c).is_finite() {
+                continue;
+            }
+            let d = (r / c).sqrt().log2().round().exp2();
+            if d == 1.0 || c * d + r / d >= 0.95 * (c + r) {
+                continue;
+            }
+            changed = true;
+            *si *= d;
+            for j in 0..n {
+                a.set(i, j, a.get(i, j) / d);
+                a.set(j, i, a.get(j, i) * d);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (a, scale)
 }
 
 /// Orthonormal basis of the column space of `m` (singular values above `tol`).
@@ -195,20 +253,31 @@ pub fn orth(m: &Matrix, tol: f64) -> Result<Matrix> {
     Ok(part(&u, 0, m.rows, 0, r))
 }
 
-/// Project (A, B, C) onto the controllable subspace (orthogonal Krylov basis).
+/// Project (A, B, C) onto the controllable subspace: a staircase (block Arnoldi)
+/// reduction with orthonormal blocks. Each rank decision is relative: the first
+/// block against the size of B, every later one against the size of A, so the
+/// result does not depend on the units of the states, inputs or time.
 /// Returns `None` when the realization is already controllable.
 fn controllable_part(a: &Matrix, b: &Matrix, c: &Matrix, tol: f64) -> Result<Option<(Matrix, Matrix, Matrix)>> {
     let n = a.rows;
-    let scale = norm1(a).max(norm1(b)).max(1.0);
-    let t = tol * scale;
-    let mut v = orth(b, t)?;
-    while v.cols < n {
-        let av = mm(a, &v)?;
-        let w = orth(&blocks(&[&[&v, &av]]), t)?;
-        if w.cols == v.cols {
+    let nb = fro(b);
+    let na = fro(a);
+    let mut v = if nb > 0.0 { orth(b, tol * nb)? } else { Matrix::zeros(n, 0) };
+    let mut last = v.clone();
+    while v.cols < n && last.cols > 0 {
+        let mut w = mm(a, &last)?;
+        // classical Gram–Schmidt against the basis so far, done twice
+        for _ in 0..2 {
+            let proj = mm(&v, &mm(&v.transpose(), &w)?)?;
+            w = sub(&w, &proj);
+        }
+        let fresh = orth(&w, tol * na)?;
+        if fresh.cols == 0 {
             break;
         }
-        v = w;
+        let k = fresh.cols.min(n - v.cols);
+        last = part(&fresh, 0, n, 0, k);
+        v = blocks(&[&[&v, &last]]);
     }
     if v.cols == n {
         return Ok(None);
@@ -219,16 +288,30 @@ fn controllable_part(a: &Matrix, b: &Matrix, c: &Matrix, tol: f64) -> Result<Opt
 
 /// Minimal realization of a state-space model: removes uncontrollable and
 /// unobservable states (Kalman decomposition with orthogonal transformations).
+/// The rank decisions are made twice, on two scalings of the states, and a state goes only
+/// when both find it redundant: [`ssbal`] (rows and columns of [A B; C 0]) keeps round-off
+/// entries small, and [`balance_abc`] (A alone) evens out a companion form at a time scale
+/// far from 1, where poles near 1e-6 rad/s put 1e-24 next to 1. A realization that is
+/// already minimal is returned unchanged.
 pub fn minreal_ss(a: &Matrix, b: &Matrix, c: &Matrix, tol: f64) -> Result<(Matrix, Matrix, Matrix)> {
     let (mut a, mut b, mut c) = (a.clone(), b.clone(), c.clone());
-    if let Some((a1, b1, c1)) = controllable_part(&a, &b, &c, tol)? {
+    if let Some((a1, b1, c1)) = cautious_part(&a, &b, &c, tol)? {
         (a, b, c) = (a1, b1, c1);
     }
     // observability is controllability of the dual (A', C', B')
-    if let Some((a1, c1, b1)) = controllable_part(&a.transpose(), &c.transpose(), &b.transpose(), tol)? {
+    if let Some((a1, c1, b1)) = cautious_part(&a.transpose(), &c.transpose(), &b.transpose(), tol)? {
         (a, b, c) = (a1.transpose(), b1.transpose(), c1.transpose());
     }
     Ok((a, b, c))
+}
+
+/// [`controllable_part`] under both scalings; the larger part wins.
+fn cautious_part(a: &Matrix, b: &Matrix, c: &Matrix, tol: f64) -> Result<Option<(Matrix, Matrix, Matrix)>> {
+    let (a1, b1, c1) = ssbal(a, b, c);
+    let Some(first) = controllable_part(&a1, &b1, &c1, tol)? else { return Ok(None) };
+    let (a2, b2, c2) = balance_abc(a, b, c);
+    let Some(second) = controllable_part(&a2, &b2, &c2, tol)? else { return Ok(None) };
+    Ok(Some(if second.0.rows > first.0.rows { second } else { first }))
 }
 
 /// Diagonal state scaling that balances the rows and columns of [A B; C 0]
@@ -325,3 +408,4 @@ pub fn tzero(a: &Matrix, b: &Matrix, c: &Matrix, d: &Matrix) -> Result<Vec<(f64,
     let close = |x: &(f64, f64), y: &(f64, f64)| (x.0 - y.0).hypot(x.1 - y.1) <= 1e-6 * x.0.hypot(x.1).max(1.0);
     Ok(sets[0].iter().filter(|z| sets[1].iter().any(|w| close(z, w))).copied().collect())
 }
+

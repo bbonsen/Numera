@@ -165,10 +165,35 @@ pub fn pidtune(g: &Lti, kind: PidType, wc: Option<f64>, pm: f64) -> Result<(Lti,
     if ts > 0.0 {
         hi = hi.min((0.9 * std::f64::consts::PI / ts).log10());
     }
+    // a plant whose gain margin never limits the crossover (a first-order lag, an
+    // integrator chain, an unstable first-order pole) would get the top of the grid and
+    // huge gains: stay within a decade of its fastest pole or zero (1 rad/s when all are
+    // at the origin)
+    let (z, p, _) = g.without_delays().zpk_data().unwrap_or_default();
+    let corner = z.iter().chain(&p).map(|r| r.0.hypot(r.1)).filter(|m| *m > 0.0).fold(0.0f64, f64::max);
+    let cap = if g.is_discrete() { hi } else if corner > 0.0 { (10.0 * corner).log10() } else { 0.0 };
+    let hi = hi.min(cap).max(lo + 0.5);
     let grid = analysis::logspace(lo, hi, ((hi - lo) * 40.0) as usize);
+    let search = |grid: &[f64], max_lead: f64| search_grid(grid, max_lead, g, pm, &lead, &build);
+    // first only crossovers that need modest phase lead; when none works (a double
+    // integrator needs the full phase margin as lead), any lead the structure can give
+    for max_lead in [AUTO_MAX_LEAD, 89.0] {
+        if let Some(found) = search(&grid, max_lead) {
+            return Ok(found);
+        }
+    }
+    Err(Error::msg(format!("no {kind:?} controller reaches a {pm}° phase margin with a stable loop"))
+        .hint("try another controller type, a smaller phase margin, or give the crossover frequency: pidtune(G, \"PID\", wc)"))
+}
+
+/// The fastest crossover on `grid` whose controller gives a stable loop with the phase margin
+/// asked for and at least 6 dB of gain margin either way (an unstable plant has a lower
+/// gain limit: its gain margin is below 1).
+#[allow(clippy::too_many_arguments)]
+fn search_grid(grid: &[f64], max_lead: f64, g: &Lti, pm: f64, lead: &dyn Fn(f64) -> f64, build: &dyn Fn(f64) -> Option<Lti>) -> Option<(Lti, f64, f64)> {
     let mut best: Option<(Lti, f64, f64)> = None;
-    for &w in &grid {
-        if lead(w) > AUTO_MAX_LEAD {
+    for &w in grid {
+        if lead(w) > max_lead {
             continue;
         }
         let Some(c) = build(w) else { continue };
@@ -179,13 +204,10 @@ pub fn pidtune(g: &Lti, kind: PidType, wc: Option<f64>, pm: f64) -> Result<(Lti,
             }
         }
         let Ok((stable, m)) = check(&c, g) else { continue };
-        let ok = stable && (m.pm - pm).abs() < 1.0 && (m.wcp / w - 1.0).abs() < 0.02 && (m.gm >= 2.0 || m.gm.is_infinite());
+        let ok = stable && (m.pm - pm).abs() < 1.0 && (m.wcp / w - 1.0).abs() < 0.02 && (m.gm.ln().abs() >= 2f64.ln() || m.gm.is_infinite());
         if ok {
             best = Some((c, w, m.pm));
         }
     }
-    best.ok_or_else(|| {
-        Error::msg(format!("no {kind:?} controller reaches a {pm}° phase margin with a stable loop"))
-            .hint("try another controller type, a smaller phase margin, or give the crossover frequency: pidtune(G, \"PID\", wc)")
-    })
+    best
 }

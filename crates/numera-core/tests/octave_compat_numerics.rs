@@ -126,6 +126,26 @@ const CASES: &[(&str, &str, Want)] = &[
     ("x = round(1e6*fgoalattain(@(x) [x(1)^2 + x(2)^2; (x(1) - 2)^2 + x(2)^2], [0; 0.5], [0; 0], [1; 2]))/1e6;", "x", N(&[0.828427, 0.0])), // x(1) = 2*sqrt(2) - 2
     ("[x, f, x] = fgoalattain(@(x) [x(1)^2 + x(2)^2; (x(1) - 2)^2 + x(2)^2], [0; 0.5], [0; 0], [1; 2]); x = round(1e6*x)/1e6;", "x", N(&[0.686292])), // (2*sqrt(2) - 2)^2
     ("[x, f, x] = fgoalattain(@(x) [x(1)^2 + x(2)^2; (x(1) - 2)^2 + x(2)^2], [0; 0], [2; 2], [1; 1]); x = round(1e6*x)/1e6;", "x", N(&[-1.0])), // goals overachieved
+    // ---- norm without overflow or underflow (review LA-5) ----
+    ("x = norm([1e200 1e200]) / 1e200;", "x", N(&[std::f64::consts::SQRT_2])),
+    ("x = norm([1e-200 1e-200]) / 1e-200;", "x", N(&[std::f64::consts::SQRT_2])),
+    ("x = norm([1e200; 1e200], 'fro') / 1e200;", "x", N(&[std::f64::consts::SQRT_2])),
+    ("x = norm([3e300 4e300], 3) / 1e300;", "x", N(&[4.497_941_445_275_415])), // (27 + 64)^(1/3)
+    ("x = norm([1 NaN]);", "x", N(&[NAN])),
+    ("x = norm([Inf 1]);", "x", N(&[f64::INFINITY])),
+    // ---- "omitnan" and "includenan" on reductions (review GL-4, LA-6) ----
+    ("x = [sum([1 NaN 3]) sum([1 NaN 3], 'omitnan') sum([1 NaN 3], \"includenan\")];", "x", N(&[NAN, 4.0, NAN])),
+    ("x = [mean([1 NaN 3], 'omitnan') median([1 NaN 3], 'omitnan') median([3 1 2 NaN])];", "x", N(&[2.0, 2.0, NAN])), // MATLAB's median keeps NaN
+    ("x = [std([1 NaN 3], 'omitnan') var([1 NaN 3], 0, 'omitnan') var([1 NaN 3], 1, 'omitnan')];", "x", N(&[std::f64::consts::SQRT_2, 2.0, 1.0])),
+    ("x = [max([1 NaN 3]) max([1 NaN 3], [], 'includenan') min([1 NaN 3], [], 2, 'omitnan')];", "x", N(&[3.0, NAN, 1.0])),
+    ("[m, x] = max([1 NaN 3], [], 'includenan');", "x", N(&[2.0])),
+    ("x = max([1 5], [NaN 2], 'includenan');", "x", N(&[NAN, 5.0])),
+    ("x = sum([1 NaN; 3 4], 'omitnan');", "x", N(&[4.0, 4.0])),
+    ("x = mean([1 NaN; 3 4], 2, 'omitnan');", "x", S(&[2, 1], &[1.0, 3.5])),
+    ("x = sum([1 NaN; 3 4], 'all', 'omitmissing');", "x", N(&[8.0])),
+    ("x = mean([NaN NaN], 'omitnan');", "x", N(&[NAN])),
+    ("x = double(sum(int8([100 100]), 'omitnan'));", "x", N(&[127.0])),
+    ("x = 1 / sum([]);", "x", N(&[f64::INFINITY])), // +0, not -0
 ];
 
 fn check(code: &str, var: &str, want: &Want) -> Result<(), String> {
