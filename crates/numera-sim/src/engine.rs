@@ -563,8 +563,14 @@ impl Compiled {
                 continue;
             }
             let shown = b.id.replace(crate::model::PATH_SEP, "/");
-            if matches!(b.kind, BlockKind::Chart { .. } | BlockKind::Script { .. } | BlockKind::Fmu { .. } | BlockKind::Derivative { .. }) {
+            if matches!(b.kind, BlockKind::Fmu { .. }) {
                 return Err(format!("{shown}: a {} block cannot be inside a conditional subsystem", b.kind.type_name()));
+            }
+            if matches!(b.kind, BlockKind::Chart { exact: true, .. }) {
+                return Err(format!(
+                    "{shown}: a chart with exact triggers cannot be inside a conditional subsystem; \
+                     turn off exact triggers (it then runs at its sample time while the subsystem runs)"
+                ));
             }
             if triggered(i) && matches!(b.kind, BlockKind::RandomNumber { .. }) {
                 return Err(format!("{shown}: a random number block cannot be inside a triggered subsystem"));
@@ -1997,8 +2003,19 @@ impl Compiled {
     /// Remember the inputs of the transport and variable delays, and of the derivative
     /// blocks, at a major time point t.
     pub fn record_delays(&self, t: f64, y: &[f64], rs: &mut RunState) {
+        self.record_derivatives(t, y, rs, false);
+        self.record_histories(t, y, rs);
+    }
+
+    /// Remember the inputs of the derivative blocks that run now (in a conditional
+    /// subsystem: the input when it last ran); with `triggered`, only those in triggered
+    /// subsystems (the adaptive solvers' events, where they run).
+    pub fn record_derivatives(&self, t: f64, y: &[f64], rs: &mut RunState, triggered: bool) {
         for (i, b) in self.model.blocks.iter().enumerate() {
-            if let BlockKind::Derivative { .. } = b.kind {
+            if triggered && self.trigger_of(i).is_none() {
+                continue;
+            }
+            if let (BlockKind::Derivative { .. }, true) = (&b.kind, self.runs(i, y)) {
                 let od = self.dstate_offset[i];
                 for k in 0..self.width(i) {
                     let (u, j) = (y[self.in_idx(i, 0, k)], od + 3 * k);
@@ -2011,6 +2028,9 @@ impl Compiled {
                 }
             }
         }
+    }
+
+    fn record_histories(&self, t: f64, y: &[f64], rs: &mut RunState) {
         for (&i, hist) in rs.delay_hist.iter_mut() {
             let delay = match self.model.blocks[i].kind {
                 BlockKind::TransportDelay { delay, .. } => delay,
@@ -3352,6 +3372,9 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             if sim.rs.hit.iter().any(|&h| h) {
                 c.discrete_update(&sim.y, &mut sim.rs);
             }
+            if sim.rs.executed {
+                c.record_derivatives(tn, &sim.y, &mut sim.rs, true);
+            }
             c.commit_triggers(&sim.y, &mut sim.rs);
             sim.rs.executed = false;
             if (grid_k as f64 * dt - tn).abs() > gtol {
@@ -3374,6 +3397,9 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             }
             if sim.rs.hit.iter().any(|&h| h) {
                 c.discrete_update(&sim.y, &mut sim.rs);
+            }
+            if sim.rs.executed {
+                c.record_derivatives(tn, &sim.y, &mut sim.rs, true);
             }
             c.commit_triggers(&sim.y, &mut sim.rs);
             if sim.rs.modes == before && !clamped && !reset && !sim.rs.executed {

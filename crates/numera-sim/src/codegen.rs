@@ -712,6 +712,11 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                         if delay_resets.contains(&j) {
                             let _ = write!(on_enable, " TDS{j} = t;");
                         }
+                        if let BlockKind::Derivative { .. } = model.blocks[j].kind {
+                            for k in 0..c.width(j) {
+                                let _ = write!(on_enable, " DTM{j}[{k}] = NAN;");
+                            }
+                        }
                     }
                     if group_resets.contains(&i) {
                         let _ = write!(on_enable, " GR{i} = 1;");
@@ -804,14 +809,14 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 continue;
             }
             BlockKind::Script { .. } => {
-                let _ = write!(s, "{}", script_c(&c, i, &div, &par)?);
+                let _ = write!(s, "{}", script_c(&c, i, &hit(i), &par)?);
                 continue;
             }
             BlockKind::Chart { .. } => {
                 let info = &c.charts[&i];
                 let (ins, evs) = chart_ins(&c, i);
                 let outs: Vec<usize> = c.outs[i].iter().map(|&sg| c.sig_off[sg]).collect();
-                let mut when = vec![format!("K % {}UL == 0", div[i])];
+                let mut when = vec![hit(i)];
                 if info.exact {
                     when.push(format!("CHF{i}"));
                 }
@@ -1351,10 +1356,12 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             }
         }
         if let BlockKind::Derivative { .. } = b.kind {
+            // in a conditional subsystem: only while it runs
+            let runs = c.cond[i].map_or("if (1) ".to_string(), |g| format!("if (y[{}] != 0.0) ", c.out_idx(g, 0)));
             for k in 0..c.width(i) {
                 let _ = writeln!(
                     s,
-                    "    if (!isnan(DTM{i}[{k}]) && t > DTM{i}[{k}]) {{ DMD{i}[{k}] = ((double){u} - DMU{i}[{k}]) / (t - DTM{i}[{k}]); }} DMU{i}[{k}] = (double){u}; DTM{i}[{k}] = t;  /* {} */",
+                    "    {runs}{{ if (!isnan(DTM{i}[{k}]) && t > DTM{i}[{k}]) {{ DMD{i}[{k}] = ((double){u} - DMU{i}[{k}]) / (t - DTM{i}[{k}]); }} DMU{i}[{k}] = (double){u}; DTM{i}[{k}] = t; }}  /* {} */",
                     b.id,
                     u = format!("y[{}]", c.in_idx(i, 0, k))
                 );
@@ -1645,7 +1652,7 @@ fn chart_ins(c: &Compiled, i: usize) -> (Vec<String>, Vec<String>) {
 }
 
 /// C for a script block in `outputs()`.
-fn script_c(c: &Compiled, i: usize, div: &[u64], par: &Params) -> Result<String, String> {
+fn script_c(c: &Compiled, i: usize, when: &str, par: &Params) -> Result<String, String> {
     let b = &c.model.blocks[i];
     let BlockKind::Script { inputs, outputs, code, params, state, .. } = &b.kind else { unreachable!() };
     let id = &b.id;
@@ -1675,7 +1682,7 @@ fn script_c(c: &Compiled, i: usize, div: &[u64], par: &Params) -> Result<String,
     let ind = if sampled { 2 } else { 1 };
     let pad = "    ".repeat(ind);
     if sampled {
-        let _ = writeln!(s, "    if (major && K % {}UL == 0) {{  /* {id} (script) */", div[i]);
+        let _ = writeln!(s, "    if (major && {when}) {{  /* {id} (script) */");
     }
     let _ = writeln!(s, "{pad}{{  /* {id} (script) */");
     let mut known = std::collections::HashSet::new();

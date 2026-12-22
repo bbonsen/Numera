@@ -1279,7 +1279,9 @@ triggered</b> needs both; a <b>function-call</b> subsystem runs once each time a
 properties choose what happens when it stops: states <b>held</b> or <b>reset</b> when it runs again, outputs held at their last
 value or reset to the <b>initial outputs</b>. Integrators and other continuous states in a triggered subsystem keep integrating between
 triggers, with the inputs held from the last trigger; transport and variable delays work in enabled and triggered subsystems (a reset
-also clears their history). Charts, script blocks and derivative blocks cannot go in a conditional subsystem yet.</p>
+also clears their history). Charts, script blocks and derivative blocks run while their subsystem runs (in a triggered one once
+per trigger, the derivative then the slope since the last trigger), keep their state while it does not and start again on a reset;
+a chart with exact triggers and an FMU block cannot go in a conditional subsystem.</p>
 <p>An <b>If</b> block has one output per condition (<code>u1 &gt; 0.5</code>, <code>u1 &lt; -0.5 &amp;&amp; u2 == 1</code>, one per
 line; the first true one wins) and an else output; a <b>Switch case</b> block picks an output by the whole-number value of its input
 (cases such as <code>1</code> or <code>2 3</code>, then default). Wire each output to the <code>act</code> port of an action
