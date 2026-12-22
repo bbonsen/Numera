@@ -819,6 +819,41 @@ equation
   annotation(icon = "planar_spring", label = c, domain = "planar");
 end PlanarSpringDamper;
 
+model PlanarDamper "Damper between two frames: a force against their relative velocity and a torque against their relative angular speed"
+  Frame frame_a, frame_b;
+  parameter Real d(unit = "N.s/m") = 1 "Damping of the relative velocity";
+  parameter Real dr(unit = "N.m.s/rad") = 0 "Damping of the relative angular speed";
+equation
+  frame_b.fx = d * (der(frame_b.x) - der(frame_a.x));
+  frame_b.fy = d * (der(frame_b.y) - der(frame_a.y));
+  frame_b.tau = dr * (der(frame_b.phi) - der(frame_a.phi));
+  frame_a.fx = -frame_b.fx;
+  frame_a.fy = -frame_b.fy;
+  frame_a.tau + frame_b.tau + (frame_b.x - frame_a.x) * frame_b.fy - (frame_b.y - frame_a.y) * frame_b.fx = 0;
+  annotation(icon = "planar_damper", label = d, domain = "planar");
+end PlanarDamper;
+
+model RollingWheel "Wheel of radius R rolling without slipping on a straight ground at the angle alpha; its frame is the wheel's centre"
+  Frame frame;
+  parameter Real R(unit = "m") = 0.3 "Radius";
+  parameter Real alpha(unit = "rad") = 0 "Angle of the ground (positive: rising along x)";
+  parameter Real s0(unit = "m") = 0 "Initial travel along the ground";
+  parameter Real v0(unit = "m/s") = 0 "Initial speed along the ground";
+  Real s(unit = "m", start = s0, stateSelect = StateSelect.prefer) "Travel along the ground";
+  Real v(unit = "m/s", start = v0, stateSelect = StateSelect.prefer) "Speed along the ground";
+  Real ft(unit = "N") "Friction force of the ground on the wheel, along the ground";
+  Real fn(unit = "N") "Normal force of the ground on the wheel (negative: the wheel would lift off)";
+equation
+  frame.x = s * cos(alpha) - R * sin(alpha);
+  frame.y = s * sin(alpha) + R * cos(alpha);
+  v = der(s);
+  v = -R * der(frame.phi);
+  frame.fx = -(ft * cos(alpha) - fn * sin(alpha));
+  frame.fy = -(ft * sin(alpha) + fn * cos(alpha));
+  frame.tau = -R * ft;
+  annotation(icon = "rolling_wheel", label = R, domain = "planar");
+end RollingWheel;
+
 model WorldForce "Force and torque on a frame, from signals (in the world's axes)"
   Frame frame;
   input Real fx(unit = "N") "Force along x";

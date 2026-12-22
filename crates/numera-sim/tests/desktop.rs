@@ -477,3 +477,72 @@ fn a_physical_model_runs_on_the_desktop() {
     same_as_simulation(&m, &names, &rows, true);
     std::fs::remove_dir_all(d).unwrap();
 }
+
+/// Nonvirtual buses at the ports: C structs of the bus type behind the program's and the
+/// library's tables of numbers.
+const TYPED_PORTS: &str = r#"{"name":"typed","dt":0.01,"t_end":0.5,"solver":"rk4",
+ "bus_types":{"Cmd":[{"name":"mode","type":"int8"},{"name":"on","type":"boolean"},{"name":"gain","type":"single"},{"name":"pos","width":2}]},
+ "blocks":[
+ {"id":"cmd","type":"inport","bus_type":"Cmd","value":[3,1,0.5,1,2]},
+ {"id":"sel","type":"bus_selector","select":["mode","gain","pos"]},
+ {"id":"r","type":"ramp","slope":100},
+ {"id":"p","type":"product"},
+ {"id":"st","type":"bus_creator","inputs":4,"bus_type":"Cmd","nonvirtual":true},
+ {"id":"state","type":"outport","bus_type":"Cmd"},
+ {"id":"y","type":"outport"},{"id":"pos","type":"outport"}],
+ "connections":[["cmd","sel"],["sel:1","p:1"],["r","p:2"],["sel:2","y"],["sel:3","pos"],
+  ["p","st:1"],["r","st:2"],["r","st:3"],["sel:3","st:4"],["st","state"]]}"#;
+
+#[test]
+fn nonvirtual_bus_ports_on_the_desktop() {
+    let m = on_desktop(&parse_model(TYPED_PORTS).unwrap(), false);
+    let Some(d) = build(&m, "typed") else { return };
+    // the program, with the inport's initial value
+    let steps = simulate(&m).unwrap().t.len() - 1;
+    run(Command::new(d.join("typed")).args(["--fast", "--quiet", "--log"]).arg(d.join("run.csv")).args(["--steps", &steps.to_string()]));
+    let (names, rows) = read_csv(&d.join("run.csv"));
+    assert!(names.contains(&"state.mode".to_string()) && names.contains(&"state.pos[2]".to_string()), "{names:?}");
+    same_as_simulation(&m, &names, &rows, true);
+    if cfg!(windows) {
+        return;
+    }
+    // the library, with inputs converted to the bus type's data types
+    let lib = if cfg!(target_os = "macos") { "libtyped_lib.dylib" } else { "libtyped_lib.so" };
+    assert!(d.join(lib).exists());
+    std::fs::write(
+        d.join("use.c"),
+        r#"#include "typed_lib.h"
+#include <stdio.h>
+int main(void)
+{
+    const double in[5] = { 300.7, 0.25, 0.1, -1.0, 7.0 };
+    double out[16];
+    unsigned k;
+    if (typed_lib_inputs() != 5u) return 1;
+    for (k = 0; k < typed_lib_inputs(); ++k) printf("%s%s", k ? "," : "", typed_lib_input_name(k));
+    printf("\n");
+    typed_lib_step(in, out);
+    typed_lib_step(in, out);
+    for (k = 0; k < typed_lib_outputs(); ++k) printf("%s=%.17g\n", typed_lib_output_name(k), out[k]);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let mut cmd = Command::new(host_cc().unwrap());
+    cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror"]).arg(d.join("use.c")).arg("-I").arg(d.join("src")).arg("-L").arg(&d);
+    cmd.arg("-ltyped_lib").arg(format!("-Wl,-rpath,{}", d.display())).arg("-o").arg(d.join("use"));
+    run(&mut cmd);
+    let out = run(&mut Command::new(d.join("use")));
+    let mut lines = out.lines();
+    assert_eq!(lines.next().unwrap(), "cmd.mode,cmd.on,cmd.gain,cmd.pos[1],cmd.pos[2]");
+    let val = |n: &str| -> f64 { out.lines().find_map(|l| l.strip_prefix(&format!("{n}="))).unwrap_or_else(|| panic!("{n} in {out}")).parse().unwrap() };
+    // 300.7 held at 127; 0.1 as a float; at t = 0.01 the ramp is 1: mode 127 * 1
+    assert_eq!(val("y"), 0.1f32 as f64);
+    assert_eq!(val("pos[1]"), -1.0);
+    assert_eq!(val("state.mode"), 127.0);
+    assert_eq!(val("state.on"), 1.0);
+    assert_eq!(val("state.gain"), 1.0);
+    assert_eq!(val("state.pos[2]"), 7.0);
+    std::fs::remove_dir_all(d).unwrap();
+}

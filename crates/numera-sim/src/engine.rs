@@ -73,6 +73,8 @@ pub enum ZcKind {
     CaseBound(f64),
     /// Crossing function n of a physical network (a relation in a mode's rule).
     Network(usize),
+    /// Event indicator n of an FMU (Model Exchange), or its next time event (`None`).
+    Fmu(Option<usize>),
 }
 
 /// One element of a bus: a named signal of some width, or a nested bus.
@@ -407,9 +409,7 @@ pub fn load_data_files(blocks: &mut [crate::model::Block]) -> Result<(), String>
             BlockKind::Fmu { file, interface, params, .. } => {
                 let f = crate::fmu::get(std::path::Path::new(file.as_str())).map_err(|e| format!("{}: {e}", b.id))?;
                 let me = f.model_exchange(interface.as_deref()).map_err(|e| format!("{}: {e}", b.id))?;
-                if me && f.desc.n_event_indicators > 0 {
-                    return Err(format!("{}: the FMU has event indicators, which Model Exchange in Numera does not handle yet: use its Co-Simulation interface", b.id));
-                }
+                let _ = me;
                 for n in params.keys() {
                     f.param_vr(n).map_err(|e| format!("{}: {e}", b.id))?;
                 }
@@ -469,7 +469,7 @@ impl ZcKind {
     fn fired(self, g0: f64, g: f64) -> bool {
         match self {
             // time only moves forward; a step that starts exactly at its time is no event
-            ZcKind::Time(_) | ZcKind::Pulse => g0 < 0.0 && g >= 0.0,
+            ZcKind::Time(_) | ZcKind::Pulse | ZcKind::Fmu(None) => g0 < 0.0 && g >= 0.0,
             ZcKind::Reset(d) | ZcKind::Chart(_, Some(d)) | ZcKind::Trigger(d) => crossed(g0, g, d),
             ZcKind::Chart(_, None) => g0 < 0.0 && g >= 0.0,
             _ => crossed(g0, g, Reset::Either),
@@ -494,6 +494,7 @@ impl Compiled {
         load_data_files(&mut model.blocks)?;
         lower_signal_builders(&mut model.blocks)?;
         crate::truth_table::lower(&mut model.blocks)?;
+        crate::state_table::lower(&mut model.blocks)?;
         check_new_blocks(&model)?;
         // bus types: a typed top-level inport gets one value per element, converted to its type
         let types = bus_types(&model)?;
@@ -563,8 +564,14 @@ impl Compiled {
                 continue;
             }
             let shown = b.id.replace(crate::model::PATH_SEP, "/");
-            if matches!(b.kind, BlockKind::Chart { .. } | BlockKind::Script { .. } | BlockKind::Fmu { .. } | BlockKind::Derivative { .. }) {
+            if matches!(b.kind, BlockKind::Fmu { .. }) {
                 return Err(format!("{shown}: a {} block cannot be inside a conditional subsystem", b.kind.type_name()));
+            }
+            if matches!(b.kind, BlockKind::Chart { exact: true, .. }) {
+                return Err(format!(
+                    "{shown}: a chart with exact triggers cannot be inside a conditional subsystem; \
+                     turn off exact triggers (it then runs at its sample time while the subsystem runs)"
+                ));
             }
             if triggered(i) && matches!(b.kind, BlockKind::RandomNumber { .. }) {
                 return Err(format!("{shown}: a random number block cannot be inside a triggered subsystem"));
@@ -911,6 +918,11 @@ impl Compiled {
                 }
                 BlockKind::Step { time, .. } => vec![ZcKind::Time(*time)],
                 BlockKind::PhysicalNetwork(n) => (0..n.n_crossings()).map(ZcKind::Network).collect(),
+                // a Model Exchange FMU: its event indicators and its time events
+                BlockKind::Fmu { .. } => match fmu_of(&b.kind) {
+                    Some((f, true)) => (0..f.desc.n_event_indicators).map(Some).chain([None]).map(ZcKind::Fmu).collect(),
+                    _ => vec![],
+                },
                 BlockKind::Pulse { period, duty, .. } => {
                     if !(*period > 0.0 && period.is_finite()) || !(0.0..=1.0).contains(duty) {
                         return Err(format!("{}: the period must be > 0 and the duty cycle between 0 and 1", b.id));
@@ -1228,7 +1240,7 @@ impl Compiled {
                 }
                 BlockKind::Fmu { params, .. } => {
                     let (f, me) = fmu_of(&b.kind).ok_or_else(|| format!("{}: the FMU is not available", b.id))?;
-                    let ps = params.iter().map(|(n, v)| f.param_vr(n).map(|vr| (vr, *v))).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{}: {e}", b.id))?;
+                    let ps = params.iter().map(|(n, v)| f.param_vr(n).map(|(k, vr)| (k, vr, *v))).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{}: {e}", b.id))?;
                     let inst = crate::fmu::Instance::new(&f, me, 0.0, &ps, &vec![0.0; f.inputs.len()]).map_err(|e| format!("{}: {e}", b.id))?;
                     rt.fmus.insert(i, inst);
                 }
@@ -1499,6 +1511,22 @@ impl Compiled {
                     Ok(changed) => any |= changed,
                     Err(e) => {
                         rs.error.get_or_insert(format!("{}: {e}", b.id));
+                    }
+                }
+            }
+        }
+        // FMUs for Model Exchange: their events (indicators, time events, discrete inputs)
+        if let Some(rt) = rs.rt.clone() {
+            for (&i, inst) in rt.borrow_mut().fmus.iter_mut() {
+                if !inst.me {
+                    continue;
+                }
+                let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                let (o, n) = (self.state_offset[i], self.block_states(i));
+                match inst.major_point(&mut x[o..o + n], &u) {
+                    Ok(changed) => any |= changed,
+                    Err(e) => {
+                        rs.error.get_or_insert(format!("{}: {e}", self.model.blocks[i].id));
                     }
                 }
             }
@@ -1991,14 +2019,25 @@ impl Compiled {
     /// and `max_delay`.
     pub fn variable_delay(&self, d: f64, max_delay: f64) -> f64 {
         let lo = if self.model.solver.is_fixed_step() { self.model.dt } else { 0.0 };
-        if d.is_nan() { max_delay } else { d.clamp(lo.min(max_delay), max_delay) }
+        crate::timing::variable_delay(d, lo.min(max_delay), max_delay)
     }
 
     /// Remember the inputs of the transport and variable delays, and of the derivative
     /// blocks, at a major time point t.
     pub fn record_delays(&self, t: f64, y: &[f64], rs: &mut RunState) {
+        self.record_derivatives(t, y, rs, false);
+        self.record_histories(t, y, rs);
+    }
+
+    /// Remember the inputs of the derivative blocks that run now (in a conditional
+    /// subsystem: the input when it last ran); with `triggered`, only those in triggered
+    /// subsystems (the adaptive solvers' events, where they run).
+    pub fn record_derivatives(&self, t: f64, y: &[f64], rs: &mut RunState, triggered: bool) {
         for (i, b) in self.model.blocks.iter().enumerate() {
-            if let BlockKind::Derivative { .. } = b.kind {
+            if triggered && self.trigger_of(i).is_none() {
+                continue;
+            }
+            if let (BlockKind::Derivative { .. }, true) = (&b.kind, self.runs(i, y)) {
                 let od = self.dstate_offset[i];
                 for k in 0..self.width(i) {
                     let (u, j) = (y[self.in_idx(i, 0, k)], od + 3 * k);
@@ -2011,6 +2050,9 @@ impl Compiled {
                 }
             }
         }
+    }
+
+    fn record_histories(&self, t: f64, y: &[f64], rs: &mut RunState) {
         for (&i, hist) in rs.delay_hist.iter_mut() {
             let delay = match self.model.blocks[i].kind {
                 BlockKind::TransportDelay { delay, .. } => delay,
@@ -2178,6 +2220,7 @@ impl Compiled {
         g.clear();
         // the crossing functions of the network last asked for
         let mut net: Option<(usize, Vec<f64>)> = None;
+        let mut fmu: Option<(usize, Vec<f64>)> = None;
         for z in &self.zcs {
             let (i, k) = (z.block, z.k);
             let u = |p: usize| y[self.in_idx(i, p, k)];
@@ -2229,6 +2272,15 @@ impl Compiled {
                         net = Some((i, n.crossings(&uu, &x[o..o + n.n_states()], &rs.modes[mo..mo + n.n_modes()])));
                     }
                     net.as_ref().unwrap().1[r]
+                }
+                (ZcKind::Fmu(r), _) => {
+                    if fmu.as_ref().is_none_or(|(b, _)| *b != i) {
+                        let g = rs.rt.as_ref().and_then(|rt| rt.borrow_mut().fmus.get_mut(&i).and_then(|inst| inst.crossing_values(t).ok()));
+                        fmu = Some((i, g.unwrap_or_default()));
+                    }
+                    let g = &fmu.as_ref().unwrap().1;
+                    // the time event is the last one
+                    g.get(r.unwrap_or(g.len().wrapping_sub(1))).copied().unwrap_or(-1.0)
                 }
                 _ => unreachable!(),
             });
@@ -2375,17 +2427,9 @@ impl Compiled {
             .enumerate()
             .map(|(i, ts)| match ts {
                 None => Ok(0),
-                Some(ts) => {
-                    let n = (ts / dt).round();
-                    if n < 1.0 || (n * dt - ts).abs() > 1e-9 * ts {
-                        Err(format!(
-                            "{}: sample time {ts} must be a whole multiple of the step dt = {dt} for fixed-step solvers and code generation",
-                            self.model.blocks[i].id
-                        ))
-                    } else {
-                        Ok(n as u64)
-                    }
-                }
+                Some(ts) => crate::timing::step_divisor(*ts, dt).ok_or_else(|| {
+                    format!("{}: sample time {ts} must be a whole multiple of the step dt = {dt} for fixed-step solvers and code generation", self.model.blocks[i].id)
+                }),
             })
             .collect()
     }
@@ -3013,7 +3057,7 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
         }
         let t = step as f64 * dt;
         for (i, d) in div.iter().enumerate() {
-            sim.rs.hit[i] = *d > 0 && (step as u64).is_multiple_of(*d);
+            sim.rs.hit[i] = crate::timing::is_hit(step as u64, *d);
         }
         sim.eval(t, &x, Upd::ALL);
         if c.major_resets(&sim.y, &mut sim.rs, &mut x) {
@@ -3352,6 +3396,9 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             if sim.rs.hit.iter().any(|&h| h) {
                 c.discrete_update(&sim.y, &mut sim.rs);
             }
+            if sim.rs.executed {
+                c.record_derivatives(tn, &sim.y, &mut sim.rs, true);
+            }
             c.commit_triggers(&sim.y, &mut sim.rs);
             sim.rs.executed = false;
             if (grid_k as f64 * dt - tn).abs() > gtol {
@@ -3374,6 +3421,9 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             }
             if sim.rs.hit.iter().any(|&h| h) {
                 c.discrete_update(&sim.y, &mut sim.rs);
+            }
+            if sim.rs.executed {
+                c.record_derivatives(tn, &sim.y, &mut sim.rs, true);
             }
             c.commit_triggers(&sim.y, &mut sim.rs);
             if sim.rs.modes == before && !clamped && !reset && !sim.rs.executed {

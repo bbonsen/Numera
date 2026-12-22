@@ -31,6 +31,50 @@ pub fn describe(version: &str, current: &str, notes: Option<&str>, date: Option<
     json!({ "available": true, "version": version, "current": current, "notes": notes.unwrap_or(""), "date": date, "page": RELEASES_PAGE })
 }
 
+/// How this copy was installed, as Tauri's bundler marked it (`None`: a development build or
+/// a copy installed some other way).
+pub fn install_kind() -> Option<&'static str> {
+    use tauri::utils::{config::BundleType, platform::bundle_type};
+    // macOS reports every unmarked copy as an .app, `cargo run` included
+    if cfg!(debug_assertions) {
+        return None;
+    }
+    Some(match bundle_type()? {
+        BundleType::App | BundleType::Dmg => "app",
+        BundleType::Nsis => "nsis",
+        BundleType::Msi => "msi",
+        BundleType::AppImage => "appimage",
+        BundleType::Deb => "deb",
+        BundleType::Rpm => "rpm",
+        _ => "other",
+    })
+}
+
+/// Whether a copy installed as `kind` can update itself, and what to tell the user about it.
+pub fn support(kind: Option<&str>) -> (bool, String) {
+    match kind {
+        Some("app" | "nsis" | "msi" | "appimage") => (true, String::new()),
+        Some(k @ ("deb" | "rpm")) => (
+            true,
+            format!(
+                "Numera was installed from a .{k} package, so installing an update needs an administrator's password: the system asks for it (pkexec). \
+                 If no password prompt appears, download the new .{k} from {RELEASES_PAGE} and install it with your package manager, or use the AppImage, which updates without a password."
+            ),
+        ),
+        Some(_) => (false, format!("This copy of Numera was installed in a way it cannot update itself (only the AppImage, .deb and .rpm from {RELEASES_PAGE} can). Update it the way you installed it.")),
+        None => (false, format!("This copy of Numera is a development build or was not installed from a Numera installer, so it cannot update itself. Download new versions from {RELEASES_PAGE}.")),
+    }
+}
+
+/// For Settings and the Help: whether this copy can update itself, and how.
+#[tauri::command]
+pub fn update_support(app: tauri::AppHandle) -> Json {
+    let kind = install_kind();
+    let (can, note) = support(kind);
+    let keyed = configured_pubkey(&app.config().plugins.0).is_some();
+    json!({ "can": can && keyed, "kind": kind, "note": if keyed { note } else { "This copy of Numera was built without an update key, so it cannot update itself.".to_string() }, "version": app.package_info().version.to_string() })
+}
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -43,11 +87,21 @@ pub async fn update_check(app: tauri::AppHandle, pending: tauri::State<'_, Pendi
         return Ok(json!({ "available": false, "current": current, "page": RELEASES_PAGE,
             "disabled": "This copy of Numera was built without an update key, so it cannot update itself." }));
     }
+    let (can, note) = support(install_kind());
     let update = app.updater().map_err(err)?.check().await.map_err(err)?;
     let reply = match &update {
-        Some(u) => describe(&u.version, &current, u.body.as_deref(), u.date.map(|d| d.to_string())),
+        // a copy that cannot install it still hears of the new version, with how to get it
+        Some(u) if !can => json!({ "available": false, "current": current, "page": RELEASES_PAGE, "newer": u.version, "disabled": note }),
+        Some(u) => {
+            let mut d = describe(&u.version, &current, u.body.as_deref(), u.date.map(|d| d.to_string()));
+            d["note"] = json!(note);
+            d
+        }
         None => json!({ "available": false, "current": current, "page": RELEASES_PAGE }),
     };
+    if !can {
+        return Ok(reply);
+    }
     *pending.0.lock().map_err(err)? = update.map(|u| (u, None));
     Ok(reply)
 }
@@ -121,6 +175,42 @@ mod tests {
         assert_eq!(configured_pubkey(&p), None);
         p.insert("updater".to_string(), json!({ "pubkey": "dW50cnVzdGVk" }));
         assert_eq!(configured_pubkey(&p).as_deref(), Some("dW50cnVzdGVk"));
+    }
+
+    #[test]
+    fn installers_that_can_update_themselves() {
+        for k in ["app", "nsis", "msi", "appimage"] {
+            assert_eq!(support(Some(k)), (true, String::new()), "{k}");
+        }
+        // packages need a password, and the note says what to do without one
+        let (can, note) = support(Some("deb"));
+        assert!(can && note.contains(".deb package") && note.contains("password") && note.contains("AppImage"));
+        assert!(support(Some("rpm")).1.contains(".rpm"));
+        let (can, note) = support(Some("other"));
+        assert!(!can && note.contains("the way you installed it"));
+        let (can, note) = support(None);
+        assert!(!can && note.contains("development build"));
+    }
+
+    #[test]
+    fn documents_open_in_numera_and_mo_is_left_alone_on_windows() {
+        let exts = |c: &Json| -> Vec<String> {
+            c["bundle"]["fileAssociations"].as_array().unwrap().iter().flat_map(|a| a["ext"].as_array().unwrap().iter().map(|e| e.as_str().unwrap().to_string())).collect()
+        };
+        let all = exts(&conf());
+        assert_eq!(all, ["nmd", "nm", "nsim", "nblock", "mo", "fmu"]);
+        // other programs' formats: offered in Open With, never claimed as their owner (macOS)
+        for a in conf()["bundle"]["fileAssociations"].as_array().unwrap() {
+            let ours = a["exportedType"].is_object();
+            assert_eq!(a["rank"], json!(if ours { "Owner" } else { "Alternate" }), "{a}");
+        }
+        // The Windows installer makes Numera the default program of every type it lists, and
+        // .mo is also gettext's compiled translations: the Windows list is the same without it.
+        let win: Json = serde_json::from_str(include_str!("../tauri.windows.conf.json")).unwrap();
+        let mut expected = conf()["bundle"]["fileAssociations"].as_array().unwrap().clone();
+        expected.retain(|a| a["ext"] != json!(["mo"]));
+        assert_eq!(win["bundle"]["fileAssociations"], json!(expected));
+        assert_eq!(exts(&win), ["nmd", "nm", "nsim", "nblock", "fmu"]);
     }
 
     #[test]

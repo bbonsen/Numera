@@ -6,11 +6,12 @@ const NB_FILTERS = [{ name: "Numera notebook", extensions: ["nmd", "md"] }];
 const SCRIPT_FILTERS = [{ name: "Numera script (code only)", extensions: ["nm", "m"] }];
 const C_FILTERS = [{ name: "C source", extensions: ["c", "h"] }];
 const OPEN_FILTERS = [
-  { name: "Notebook, script, block diagram or C source", extensions: ["nmd", "md", "nm", "m", "nsim", "json", "c", "h"] },
+  { name: "Notebook, script, block diagram or C source", extensions: ["nmd", "md", "nm", "m", "nsim", "json", "c", "h", "mo", "fmu"] },
   ...NB_FILTERS,
   ...SCRIPT_FILTERS,
   { name: "Simulation model", extensions: ["nsim"] },
   { name: "Older simulation model (.nmodel.json)", extensions: ["json"] },
+  { name: "Modelica model or FMU (opened as a new block diagram)", extensions: ["mo", "fmu"] },
   ...C_FILTERS,
 ];
 // Code-only scripts (.nm, .m): `%%` lines split them into sections, no text cells.
@@ -904,6 +905,8 @@ async function openNotebook() {
 }
 
 function openPath(path) {
+  // Modelica models and FMUs (open-files.js)
+  if (window.NumeraOpenFiles?.handles(path)) return window.NumeraOpenFiles.open(path);
   // block diagrams open in the model editor (model-editor.js)
   if (window.NumeraModelEditor.isModelPath(path)) return ModelView.open(path);
   return openNotebookAt(path);
@@ -1063,6 +1066,7 @@ const files = { path: "", entries: [], selected: null };
 const FILE_ICONS = [
   [/\.(nsim|nmodel\.json)$/i, "◇", "model"],
   [/\.nblock$/i, "◇", "model"], // a block of a block library
+  [/\.(mo|fmu)$/i, "◇", "model"], // a Modelica model or an FMU: opens as a new block diagram
   [/\.(nmd|md)$/i, "▤", "notebook"],
   [/\.(nm|m)$/i, "ƒ", "script"],
   [/\.[ch]$/i, "C", "csource"],
@@ -2083,6 +2087,7 @@ async function saveAllForClose(list) {
 if (TAURI) {
   TAURI.window.getCurrentWindow().onCloseRequested(async (e) => {
     if (closing) return;
+    window.NumeraSession?.remember(); // the diagrams to reopen next time (session.js)
     const list = unsavedWork();
     if (!list.length && !recoveryKept.size) return;
     e.preventDefault();
@@ -2102,6 +2107,7 @@ if (TAURI) {
 
 // Before an update restarts the app (updates.js): the same question as closing.
 window.NumeraApp.prepareForRestart = async () => {
+  window.NumeraSession?.remember();
   const list = unsavedWork();
   if (list.length) {
     const choice = await askUnsaved(list);
@@ -2124,6 +2130,7 @@ window.NumeraApp.prepareForRestart = async () => {
     for (const p of tabs?.paths || []) await openNotebookAt(p, true);
     const active = docs.find((d) => d.path && d.path === tabs?.active);
     if (active) switchTo(active);
+    await window.NumeraSession?.restore(); // the block diagrams that were open (session.js)
     started = true;
     saveTabs();
     offerRecovery(); // unsaved work an earlier run left behind

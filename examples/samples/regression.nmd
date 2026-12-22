@@ -46,7 +46,7 @@ rmse = sqrt(mean(r.^2))
 
 ## Plot and export
 
-`scatter` draws the measurements and gives the figure's number, `hold on` keeps them while the line is
+`scatter` draws the measurements and gives a handle to them (`set(f, "MarkerSize", 8)` would change them), `hold on` keeps them while the line is
 added. `saveas` writes the figure to a file: `.png`, `.svg` and `.pdf` are possible.
 
 ```numera

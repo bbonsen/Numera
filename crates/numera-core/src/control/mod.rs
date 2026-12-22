@@ -2185,7 +2185,7 @@ fn disk_struct(ds: &[&disk::Disk], extra: Option<Vec<Value>>) -> Value {
             v
         })
         .collect();
-    crate::containers::struct_val(crate::containers::StructArray { rows: ds.len(), cols: 1, fields, elems })
+    crate::containers::struct_val(crate::containers::StructArray { nd: Vec::new(), class: None, rows: ds.len(), cols: 1, fields, elems })
 }
 
 fn disk_report(title: &str, ds: &[&disk::Disk]) -> String {

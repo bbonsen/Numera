@@ -71,6 +71,7 @@ body.model-window { display: block; }
 .me-zoom { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 4px; }
 .me-zoom button { width: 30px; padding: 2px 0; }
 .me-zoom button.wide { width: auto; padding: 2px 8px; }
+.me-zoom button.snap[aria-pressed="false"] { opacity: 0.55; text-decoration: line-through; }
 .me-empty-hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); pointer-events: none; font-size: 13px; }
 
 .me-block rect.body { fill: var(--panel); stroke: var(--text); stroke-opacity: .55; stroke-width: 1.2; }
@@ -214,6 +215,8 @@ body.model-window { display: block; }
 .me-live .board.bad { color: var(--error); }
 .me-live details { margin-top: 10px; font-size: 12.5px; }
 .me-live summary { cursor: pointer; color: var(--muted); }
+.me-capture .row { display: flex; align-items: center; gap: 6px; margin: 5px 0; }
+.me-capture label.row > input, .me-capture label.row > select { margin-left: auto; width: 55%; box-sizing: border-box; font: 12.5px var(--mono); }
 .me-live details label { display: block; margin: 3px 0; font-family: var(--mono); }
 @media (max-width: 760px) { .me-live { grid-template-columns: minmax(0, 1fr); } }
 
@@ -347,3 +350,18 @@ body.model-window { display: block; }
 .me-bt th:nth-child(3) { width: 33%; }
 .me-bt th:nth-child(5) { width: 1.4em; }
 .me-bt td input, .me-bt td select { width: 100%; max-width: none; min-width: 0; box-sizing: border-box; padding-left: 3px; padding-right: 2px; }
+.me-sweep { display: flex; flex-direction: column; gap: 2px; }
+.me-sweep .row { display: flex; align-items: center; gap: 4px; }
+.me-sweep-table { border-collapse: collapse; font-size: 12px; margin-bottom: 6px; }
+.me-sweep-table th, .me-sweep-table td { padding: 1px 6px; text-align: left; white-space: nowrap; }
+.me-sweep-table td.unstable { color: #d9480f; font-weight: 600; }
+.me-st { border: 1px solid var(--border); border-radius: 4px; padding: 4px; margin: 4px 0; display: flex; flex-direction: column; gap: 2px; }
+.me-st .row { display: flex; align-items: center; gap: 4px; }
+.me-st input { font-size: 12px; min-width: 0; }
+.me-st .st-name { font-weight: 600; flex: 1; }
+.me-st .st-act input { flex: 1; font-family: var(--mono, monospace); }
+.me-st .st-k { color: var(--muted); font-size: 11px; width: 3.2em; }
+.me-st .st-tr input { flex: 1; font-family: var(--mono, monospace); }
+.me-st .st-tr input.st-guard { flex: 1.6; }
+.me-st .st-tr input[size="3"] { flex: 0 0 3.2em; }
+.me-st select { font-size: 12px; max-width: 6em; }

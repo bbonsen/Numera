@@ -238,6 +238,7 @@ pub fn complex_val(re: Matrix, im: Matrix) -> Value {
 pub fn parts(v: &Value) -> Result<(Matrix, Matrix)> {
     match v {
         Value::Complex(z) => Ok((z.re.clone(), z.im.clone())),
+        Value::SparseComplex(z) => Ok((z.re.dense().clone(), z.im.dense().clone())),
         v => {
             let m = v.to_matrix()?;
             let z = m.map(|_| 0.0); // the same shape, N-D too

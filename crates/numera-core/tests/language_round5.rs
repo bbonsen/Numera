@@ -106,8 +106,9 @@ fn shape_builtins_take_cells_and_structs() {
     assert!(e.contains("different fields"), "{e}");
     let e = err("x = horzcat({1}, 5);");
     assert!(e.contains("cannot join a cell array and a double"), "{e}");
-    let e = err("x = cat(3, {1}, {2});");
-    assert!(e.contains("two dimensions"), "{e}");
+    // N-D cell arrays since round 6
+    let it3 = run("x = cat(3, {1}, {2}); r = size(x);");
+    assert_eq!(num(&it3, "r"), [1.0, 1.0, 2.0]);
     let e = err("x = arrayfun(@(k) struct(\"a\", k), 1:2, \"UniformOutput\", true); y = arrayfun(@(k) struct(sprintf(\"f%d\", k), k), 1:2);");
     assert!(e.contains("other fields"), "{e}");
 }

@@ -257,7 +257,7 @@ pub fn to_value(j: &Json) -> Value {
                 if same {
                     let fields = keys.iter().map(|k| valid_name(k)).collect();
                     let elems = a.iter().map(|x| if let Json::Obj(kv) = x { kv.iter().map(|(_, v)| to_value(v)).collect() } else { vec![] }).collect();
-                    return struct_val(StructArray { rows: a.len(), cols: 1, fields, elems });
+                    return struct_val(StructArray { nd: Vec::new(), class: None, rows: a.len(), cols: 1, fields, elems });
                 }
             }
             cell_val(CellArray::new(a.len(), 1, a.iter().map(to_value).collect()))

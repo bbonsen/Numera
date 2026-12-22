@@ -465,7 +465,11 @@ pub(crate) mod tests {
     }
 
     fn paper_in(template: Option<crate::Template>, source: &str) -> Document {
-        let dir = std::env::temp_dir().join(format!("numera-doc-bib-{}", std::process::id()));
+        // a folder per call: tests run in parallel, and one rewriting refs.bib while another
+        // reads it would leave the other without citations
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("numera-doc-bib-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("refs.bib"), BIB).unwrap();
         let mut doc = Document::from_markdown("paper", source, &dir).with_options(crate::ExportOptions { include_code: true, template });

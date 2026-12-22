@@ -13,6 +13,9 @@
 //! | `r` index:4 | read a parameter |
 //! | `w` version:8 index:4 value:16 | change a parameter |
 //! | `s` number:2 every:8 (index:4)… | send these signals every so many steps (0: stop) |
+//! | `t` number:2 depth:4 pre:4 every:4 edge:1 trigger:4 level:16 (index:4)… | capture (below); depth 0 cancels |
+//! | `q` number:2 | how far is the capture? |
+//! | `g` number:2 sample:4 | send this sample of the finished capture |
 //!
 //! | From the board | Meaning |
 //! |---|---|
@@ -22,6 +25,16 @@
 //! | `s` number:2 | request `number` for signals is accepted |
 //! | `d` step:8 (value:8)… | the signals of a step |
 //! | `f` code:2 step:8 | the model has stopped in its fault state (see `<model>_fault`), at this step |
+//! | `t` number:2 ok:1 | the capture request is taken (1) or refused (0) |
+//! | `T` number:2 state:1 step:8 | the capture's state (0 none, 1 waiting for the trigger, 2 triggered, 3 complete) and the trigger's step |
+//! | `b` number:2 sample:4 (value:8)… | a sample of the capture |
+//!
+//! A **capture** is a scope on the board: up to [`CAPTURE_SIGNALS`] signals, every `every` steps
+//! (1: every step, which the stream of `d` lines cannot do over a serial port), kept in a ring
+//! of `depth` samples until the trigger signal crosses `level` (edge 1 rising, 2 falling, 3
+//! either; 0: at once) with `pre` samples before it, then `depth − pre − 1` after it. The
+//! computer then fetches the samples one by one at its own pace and asks again for what got
+//! lost, so a slow serial port costs time but no data.
 //!
 //! The version identifies the generated code apart from the values of the parameters. So the
 //! names of parameters and signals need not be on the board, and a program that does not
@@ -33,6 +46,8 @@ use crate::model::{flatten, BlockKind, Model, Precision, PATH_SEP};
 
 /// Signals that can be watched at the same time.
 pub const MAX_WATCHED: usize = 16;
+/// Signals in one capture.
+pub const CAPTURE_SIGNALS: usize = 8;
 
 /// What the computer knows about the program on the board.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +62,8 @@ pub struct TuningInfo {
     pub signals: Vec<Signal>,
     /// The scopes of the model with their signals (indices in `signals`), and the outputs.
     pub views: Vec<(String, Vec<usize>)>,
+    /// Values the board keeps for a capture: samples times signals.
+    pub capture_values: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,7 +104,7 @@ impl TuningInfo {
             return Err("live tuning is off: switch it on in the model's board settings, then generate and flash the program".into());
         }
         let (m, ios, scopes) = lower(&flatten(model)?, true)?;
-        super::plan(&m, &ios)?;
+        let capture_values = super::capture_values(&super::plan(&m, &ios)?);
         let (_, version) = generate_versioned(&m)?;
         let c = crate::Compiled::new(&m)?;
         let parameters = tunables(&c.model)
@@ -139,7 +156,7 @@ impl TuningInfo {
             views.push(("outputs".into(), outputs));
         }
         let baud = if target.board == super::desktop::ID { 0 } else { target.serial_baud };
-        Ok(TuningInfo { version, dt: model.dt, baud, single: target.precision == Precision::Single, parameters, signals, views })
+        Ok(TuningInfo { version, dt: model.dt, baud, single: target.precision == Precision::Single, parameters, signals, views, capture_values })
     }
 
     /// The signals to show at first: those on scopes, then the outputs.
@@ -193,7 +210,7 @@ void tuning_send(void);     /* after a step: sends the signals that the computer
 "#;
 
 /// The board's side of the protocol, for a lowered model.
-pub(super) fn tuning_c(model: &Model, name: &str, version: u32) -> String {
+pub(super) fn tuning_c(model: &Model, name: &str, version: u32, capture_values: usize) -> String {
     let mut table = String::new();
     let mut n = 0;
     let all = tunables(model);
@@ -242,6 +259,8 @@ pub(super) fn tuning_c(model: &Model, name: &str, version: u32) -> String {
         .replace("@version@", &format!("0x{version:08X}u"))
         .replace("@parameters@", &n.to_string())
         .replace("@most@", &MAX_WATCHED.to_string())
+        .replace("@capture@", &capture_values.to_string())
+        .replace("@capture_most@", &CAPTURE_SIGNALS.to_string())
         .replace("@table@", &table)
         .replace("@n_orders@", &n_orders.to_string())
         .replace("@orders@", &orders)
@@ -275,6 +294,17 @@ static uint16_t connection;     /* 0 after a restart, so the computer notices on
 static uint32_t every, wait;    /* steps between two messages with signals; 0: none */
 static uint16_t watched[MOST];
 static unsigned n_watched;
+
+#define CAPTURE_VALUES @capture@  /* samples times signals that a capture can keep */
+#define CAPTURE_MOST @capture_most@  /* signals in a capture */
+static struct {
+    uint8_t number, state, edge;  /* state: 0 none, 1 waiting for the trigger, 2 triggered, 3 complete */
+    uint16_t signals[CAPTURE_MOST], trigger;
+    uint32_t n, depth, pre, every, wait, at, count, left, step;
+    double level, last;
+    int have_last;
+} capture;
+static float captured[CAPTURE_VALUES];
 
 static uint16_t crc16(const char *s, unsigned n)
 {
@@ -404,6 +434,125 @@ static void watch(const char *s, unsigned n, uint64_t number, uint64_t steps)
     send_line(line, 3u);
 }
 
+static void send_capture_state(void)
+{
+    char line[20];
+    line[1] = 'T';
+    put_hex(line + 2, capture.number, 2u);
+    put_hex(line + 4, capture.state, 1u);
+    put_hex(line + 5, capture.step, 8u);
+    send_line(line, 12u);
+}
+
+/* s: the request after its `t`, n characters. */
+static void arm(const char *s, unsigned n)
+{
+    uint64_t number, depth, pre, thin, edge, trigger, level, x;
+    uint16_t wanted[CAPTURE_MOST];
+    unsigned k, count;
+    int ok;
+    char line[12];
+    if (n < 35u || (n - 35u) % 4u != 0u || !get_hex(s, 2u, &number) || !get_hex(s + 2, 4u, &depth) || !get_hex(s + 6, 4u, &pre)
+        || !get_hex(s + 10, 4u, &thin) || !get_hex(s + 14, 1u, &edge) || !get_hex(s + 15, 4u, &trigger) || !get_hex(s + 19, 16u, &level)) {
+        return;
+    }
+    count = (n - 35u) / 4u;
+    if (number == capture.number && capture.state != 0u && depth != 0u) {
+        ok = 1;  /* asked again: the answer got lost */
+    } else if (depth == 0u) {
+        capture.state = 0;
+        capture.number = (uint8_t)number;
+        ok = 1;
+    } else {
+        ok = count >= 1u && count <= CAPTURE_MOST && depth * count <= CAPTURE_VALUES && pre < depth && thin >= 1u && edge <= 3u
+            && trigger < @NAME@_SIGNALS;
+        for (k = 0; ok && k < count; ++k) {
+            ok = get_hex(s + 35u + 4u * k, 4u, &x) && x < @NAME@_SIGNALS;
+            wanted[k] = (uint16_t)x;
+        }
+        if (ok) {
+            for (k = 0; k < count; ++k) capture.signals[k] = wanted[k];
+            capture.number = (uint8_t)number;
+            capture.n = count;
+            capture.depth = (uint32_t)depth;
+            capture.pre = (uint32_t)pre;
+            capture.every = (uint32_t)thin;
+            capture.edge = (uint8_t)edge;
+            capture.trigger = (uint16_t)trigger;
+            memcpy(&capture.level, &level, sizeof capture.level);
+            capture.wait = 0;
+            capture.at = 0;
+            capture.count = 0;
+            capture.step = 0;
+            capture.have_last = 0;
+            capture.state = 1;
+        }
+    }
+    line[1] = 't';
+    put_hex(line + 2, number, 2u);
+    line[4] = ok ? '1' : '0';
+    send_line(line, 4u);
+}
+
+/* Keeps the values of this step if they are due, and watches the trigger. */
+static void record(void)
+{
+    uint32_t k;
+    double x;
+    int fire = 0;
+    if (capture.state != 1u && capture.state != 2u) return;
+    if (capture.wait > 0u) {
+        --capture.wait;
+        return;
+    }
+    capture.wait = capture.every - 1u;
+    for (k = 0; k < capture.n; ++k) captured[capture.at * capture.n + k] = (float)@name@_S[capture.signals[k]];
+    capture.at = capture.at + 1u == capture.depth ? 0u : capture.at + 1u;
+    if (capture.count < capture.depth) ++capture.count;
+    x = (double)@name@_S[capture.trigger];
+    if (capture.state == 1u) {
+        /* the sample just kept is the trigger's, with `pre` before it */
+        if (capture.count > capture.pre) {
+            const int up = capture.have_last && capture.last < capture.level && x >= capture.level;
+            const int down = capture.have_last && capture.last > capture.level && x <= capture.level;
+            fire = capture.edge == 0u || (capture.edge == 1u && up) || (capture.edge == 2u && down) || (capture.edge == 3u && (up || down));
+        }
+        if (fire) {
+            capture.state = 2;
+            capture.step = step;
+            capture.left = capture.depth - capture.pre - 1u;
+            send_capture_state();
+        }
+    } else {
+        --capture.left;
+    }
+    if (capture.state == 2u && capture.left == 0u) {
+        capture.state = 3;
+        send_capture_state();
+    }
+    capture.last = x;
+    capture.have_last = 1;
+}
+
+/* Sample k of the finished capture, the oldest first. */
+static void send_sample(uint64_t number, uint64_t k)
+{
+    char line[16 + 8 * CAPTURE_MOST];
+    unsigned n = 2, j;
+    uint32_t at;
+    if (number != capture.number || capture.state != 3u || k >= capture.depth) return;
+    at = (uint32_t)((capture.at + k) % capture.depth);
+    line[1] = 'b';
+    n += put_hex(line + n, number, 2u);
+    n += put_hex(line + n, k, 4u);
+    for (j = 0; j < capture.n; ++j) {
+        uint32_t bits;
+        memcpy(&bits, &captured[at * capture.n + j], sizeof bits);
+        n += put_hex(line + n, bits, 8u);
+    }
+    send_line(line, n - 1u);
+}
+
 static void obey(const char *s, unsigned n)
 {
     uint64_t a, b, c;
@@ -421,6 +570,12 @@ static void obey(const char *s, unsigned n)
         else send_version();  /* meant for another program */
     } else if (n >= 11u && s[0] == 's' && get_hex(s + 1, 2u, &a) && get_hex(s + 3, 8u, &b)) {
         watch(s + 11, n - 11u, a, b);
+    } else if (s[0] == 't') {
+        arm(s + 1, n - 1u);
+    } else if (n == 3u && s[0] == 'q' && get_hex(s + 1, 2u, &a)) {
+        send_capture_state();
+    } else if (n == 7u && s[0] == 'g' && get_hex(s + 1, 2u, &a) && get_hex(s + 3, 4u, &b)) {
+        send_sample(a, b);
     }
 }
 
@@ -456,6 +611,7 @@ void tuning_send(void)
         faulted = 1;
         send_fault();
     }
+    if (!@name@_fault) record();
     if (every > 0u && !@name@_fault) {
         if (wait == 0u) {
             char line[16 + 8 * MOST];

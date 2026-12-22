@@ -13,6 +13,12 @@
 //! arrays cell arrays of char, complex arrays complex, datetimes MATLAB datenums (`datetime(x, "ConvertFrom",
 //! "datenum")` turns them back), durations seconds, tables a struct of columns.
 //! `save(file, "-v7.3")` writes HDF5 instead (see [`crate::hdf5`]).
+//!
+//! Units: a table `T` whose columns have units is saved with a struct `T_units` beside it,
+//! one text field per column with a unit (`T_units.v = 'km/h'`); `load` puts them back
+//! into `T`. `writetable` (one variable per column) writes them as the struct
+//! `VariableUnits`, which `readtable` reads. In MATLAB, `T.Properties.VariableUnits`
+//! can be filled from that struct.
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -322,7 +328,14 @@ fn column_of(v: &Value) -> Option<Column> {
     }
 }
 
+/// `load`: the variables of a MAT (v5 or v7.3) or HDF5 file. A table's units, saved
+/// beside it as the struct `<name>_units`, go back into the table.
 pub fn read_vars(path: &Path) -> Result<numera_core::data::Loaded> {
+    let (vars, skipped) = read_vars_raw(path)?;
+    Ok((merge_units(vars), skipped))
+}
+
+fn read_vars_raw(path: &Path) -> Result<numera_core::data::Loaded> {
     let bytes = std::fs::read(path).map_err(|e| {
         Error::msg(format!("cannot read \"{}\": {e}", path.display())).hint(format!(
             "paths are relative to the working directory ({})",
@@ -374,7 +387,9 @@ pub fn read_vars(path: &Path) -> Result<numera_core::data::Loaded> {
 /// A table from a MAT file: a table (struct) variable if there is exactly one, else every
 /// vector variable of the most common length, in file order.
 pub fn read_table(path: &Path) -> Result<Table> {
-    let (vars, _) = read_vars(path)?;
+    let (mut vars, _) = read_vars(path)?;
+    // the units `writetable` wrote beside the columns
+    let units = vars.iter().position(|(n, v)| n == UNITS_VAR && unit_fields(v).is_some()).map(|i| vars.remove(i).1);
     let tables: Vec<&Value> = vars.iter().map(|(_, v)| v).filter(|v| matches!(v, Value::Table(_))).collect();
     if let [Value::Table(t)] = tables.as_slice() {
         return Ok((**t).clone());
@@ -387,7 +402,95 @@ pub fn read_table(path: &Path) -> Result<Table> {
         return Err(Error::msg("the MAT file has no vectors to use as table columns").hint("load(file) puts its variables in the workspace"));
     };
     let (names, cols): (Vec<String>, Vec<Column>) = cols.into_iter().filter(|c| c.1.len() == len).unzip();
-    Table::new(names, cols)
+    let mut t = Table::new(names, cols)?;
+    if let Some(fields) = units.as_ref().and_then(unit_fields) {
+        // units for columns that were not read are left out
+        let fields: Vec<(String, String)> = fields.into_iter().filter(|(f, _)| t.names.contains(f)).collect();
+        apply_units(&mut t, &fields);
+    }
+    Ok(t)
+}
+
+// ---------------------------------------------------------------- units
+
+/// The suffix of the struct that holds a saved table's units: `T` and `T_units`.
+const UNITS_SUFFIX: &str = "_units";
+/// The struct of units `writetable` writes beside the columns of a table.
+const UNITS_VAR: &str = "VariableUnits";
+
+/// A scalar struct with a text field per column that has a unit, named as the columns are
+/// in the file; `None` when no column has a unit.
+fn units_struct(t: &Table) -> Option<Value> {
+    let fields: Vec<(String, Value)> = t.names.iter().filter_map(|n| t.unit(n).map(|u| (identifier(n), Value::Str(u.text())))).collect();
+    (!fields.is_empty()).then(|| numera_core::containers::struct_val(numera_core::containers::StructArray::scalar(fields)))
+}
+
+/// After each table with units, its `<name>_units` struct (unless a variable has that name).
+fn with_units(vars: &[numera_core::data::Var]) -> Vec<numera_core::data::Var> {
+    let mut out = Vec::new();
+    for (n, v) in vars {
+        out.push((n.clone(), v.clone()));
+        let companion = format!("{n}{UNITS_SUFFIX}");
+        if let Value::Table(t) = v {
+            if let Some(u) = units_struct(t) {
+                if !vars.iter().any(|(m, _)| *m == companion) {
+                    out.push((companion, u));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The field names and texts of a struct of units: a scalar struct of text, or the one-row
+/// table of text a v5 struct reads as. `None` for anything else.
+fn unit_fields(v: &Value) -> Option<Vec<(String, String)>> {
+    match v {
+        Value::Struct(s) if s.rows * s.cols == 1 => s.fields.iter().zip(&s.elems[0]).map(|(f, v)| Some((f.clone(), v.as_str().ok()?.to_string()))).collect(),
+        Value::Table(t) if t.nrows() == 1 => t
+            .names
+            .iter()
+            .zip(&t.cols)
+            .map(|(n, c)| match c {
+                Column::Str(v) => Some((n.clone(), v[0].clone())),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// Give `t` the units in `fields` (column names as written in the file). `false`, and `t`
+/// unchanged, when a field names no numeric column or holds no unit.
+fn apply_units(t: &mut Table, fields: &[(String, String)]) -> bool {
+    let mut units = Vec::new();
+    for (f, text) in fields {
+        let Some(k) = t.names.iter().position(|n| identifier(n) == *f) else { return false };
+        let Ok(u) = numera_core::units::Unit::parse(text.trim()) else { return false };
+        if u.is_none() || !matches!(t.cols[k], Column::Num(_)) {
+            return false;
+        }
+        units.push((t.names[k].clone(), u));
+    }
+    t.units.extend(units);
+    true
+}
+
+/// Put each `<name>_units` struct back into table `<name>`.
+fn merge_units(mut vars: Vec<numera_core::data::Var>) -> Vec<numera_core::data::Var> {
+    let mut used = Vec::new();
+    for i in 0..vars.len() {
+        let Some(base) = vars[i].0.strip_suffix(UNITS_SUFFIX) else { continue };
+        let Some(fields) = unit_fields(&vars[i].1) else { continue };
+        let Some(j) = vars.iter().position(|(n, v)| n == base && matches!(v, Value::Table(_))) else { continue };
+        let Value::Table(t) = &vars[j].1 else { continue };
+        let mut t = (**t).clone();
+        if apply_units(&mut t, &fields) {
+            vars[j].1 = Value::Table(Rc::new(t));
+            used.push(i);
+        }
+    }
+    vars.into_iter().enumerate().filter(|(i, _)| !used.contains(i)).map(|(_, v)| v).collect()
 }
 
 // ---------------------------------------------------------------- writing
@@ -481,6 +584,24 @@ fn array(name: &str, v: &Value) -> Option<Vec<u8>> {
                 element(&mut b, MI_MATRIX, &array("", &v)?);
             }
         }
+        // a scalar struct of text (a table's units)
+        Value::Struct(st) if st.rows * st.cols == 1 && st.elems[0].iter().all(|v| matches!(v, Value::Str(_))) => {
+            let bodies: Vec<Vec<u8>> = st.elems[0].iter().map(|v| array("", v)).collect::<Option<_>>()?;
+            head(&mut b, MX_STRUCT, 0, 1, 1);
+            let fields: Vec<String> = st.fields.iter().map(|n| identifier(n)).collect();
+            let len = fields.iter().map(|f| f.len() + 1).max().unwrap_or(1).min(64);
+            element(&mut b, MI_INT32, &(len as i32).to_le_bytes());
+            let mut names = Vec::new();
+            for f in &fields {
+                let mut x = f.as_bytes().to_vec();
+                x.resize(len, 0);
+                names.extend(x);
+            }
+            element(&mut b, MI_INT8, &names);
+            for body in bodies {
+                element(&mut b, MI_MATRIX, &body);
+            }
+        }
         _ => return None,
     }
     Some(b)
@@ -505,7 +626,7 @@ pub fn write_vars(path: &Path, vars: &[numera_core::data::Var], flags: &[String]
 
 /// An HDF5 file, after the MAT v7.3 header with `mat`.
 pub fn write_hdf5(path: &Path, vars: &[numera_core::data::Var], mat: bool) -> Result<Vec<String>> {
-    let (bytes, skipped) = crate::hdf5::write(vars, mat);
+    let (bytes, skipped) = crate::hdf5::write(&with_units(vars), mat);
     std::fs::write(path, bytes).map_err(|e| Error::msg(format!("cannot write \"{}\": {e}", path.display())))?;
     Ok(skipped)
 }
@@ -520,7 +641,7 @@ fn write_v5(path: &Path, vars: &[numera_core::data::Var]) -> Result<Vec<String>>
     out.extend(0x0100u16.to_le_bytes());
     out.extend(b"IM");
     let mut skipped = Vec::new();
-    for (name, v) in vars {
+    for (name, v) in &with_units(vars) {
         let Some(body) = array(name, v) else {
             skipped.push(format!("{name} ({})", v.type_name()));
             continue;
@@ -555,6 +676,10 @@ pub fn write_table(t: &Table, path: &Path) -> Result<()> {
             (identifier(n), v)
         })
         .collect();
+    let mut vars = vars;
+    if let Some(u) = units_struct(t) {
+        vars.push((UNITS_VAR.to_string(), u));
+    }
     write_v5(path, &vars).map(|_| ())
 }
 

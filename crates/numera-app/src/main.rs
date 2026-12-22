@@ -316,6 +316,8 @@ const HELP_PREFIX: &str = "help:";
 
 /// Help ▸ Check for Updates… (ui/updates.js).
 const CHECK_UPDATES: &str = "update:check";
+/// Help ▸ What's New in Numera (the release notes of this version and the ones skipped).
+const WHATS_NEW: &str = "update:whats-new";
 
 /// View menu items for the block diagram.
 const TOGGLE_VIEW: &str = "view:toggle";
@@ -340,6 +342,7 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             add(&item(&format!("guide:{id}"), title)?)?;
         }
         add(&PredefinedMenuItem::separator(app)?)?;
+        add(&menu_item(app, "", WHATS_NEW, "What’s New in Numera", None)?)?;
         add(&menu_item(app, "", CHECK_UPDATES, "Check for Updates…", None)?)?;
         if has_items {
             add(&PredefinedMenuItem::separator(app)?)?;
@@ -459,6 +462,8 @@ fn main() {
                 let _ = app.emit_to("main", "model-window", ());
             } else if id == CHECK_UPDATES {
                 let _ = app.emit_to("main", "check-updates", ());
+            } else if id == WHATS_NEW {
+                let _ = app.emit_to("main", "whats-new", ());
             }
         })
         .manage(spawn_kernel())
@@ -470,7 +475,7 @@ fn main() {
             queue_opened(app.handle(), files);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![kernel, open_external, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window, take_opened_files, updates::update_check, updates::update_download, updates::update_install])
+        .invoke_handler(tauri::generate_handler![kernel, open_external, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window, take_opened_files, updates::update_check, updates::update_download, updates::update_install, updates::update_support])
         .build(tauri::generate_context!())
         .expect("error while starting Numera")
         .run(|_app, _event| {

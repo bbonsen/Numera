@@ -143,3 +143,48 @@ fn example_slider_crank() {
     assert!(worst < 1e-6, "{worst}");
     assert!(*r.signals["crank_angle"].last().unwrap() > 15.0);
 }
+
+/// A wheel rolling down a slope without slipping: s'' = -g sin α / (1 + J / (m R²)), and the
+/// ground holds it with the normal force m g cos α.
+#[test]
+fn rolling_wheel_rolls_down_a_slope() {
+    let (m, j, r, alpha, g) = (2.0, 0.05, 0.25, -0.3f64, 9.81);
+    let res = run(&format!(
+        r#"{{"name":"wheel","dt":0.01,"t_end":2,"solver":"rodas4","rtol":1e-9,"atol":1e-11,
+      "blocks":[{{"id":"wheel","type":"RollingWheel","R":{r},"alpha":{alpha},"s0":0.5}},{{"id":"disc","type":"Body","m":{m},"J":{j}}},
+        {{"id":"ps","type":"probe","signal":"wheel.s"}},{{"id":"pn","type":"probe","signal":"wheel.fn"}},{{"id":"S","type":"FrameSensor"}},
+        {{"id":"s","type":"scope"}},{{"id":"fn","type":"scope"}},{{"id":"phi","type":"scope"}}],
+      "connections":[["ps","s"],["pn","fn"],["S:3","phi"]],
+      "links":[["wheel.frame","disc.frame"],["S.frame","disc.frame"]]}}"#
+    ));
+    let a = -g * alpha.sin() / (1.0 + j / (m * r * r));
+    for (k, &t) in res.t.iter().enumerate() {
+        let s = 0.5 + 0.5 * a * t * t;
+        assert!((res.signals["s"][k] - s).abs() < 1e-6, "t = {t}: s {} vs {s}", res.signals["s"][k]);
+        assert!((res.signals["fn"][k] - m * g * alpha.cos()).abs() < 1e-6, "t = {t}: fn {}", res.signals["fn"][k]);
+        // rolling: the angle turns back as the wheel travels
+        assert!((res.signals["phi"][k] + (s - 0.5) / r).abs() < 1e-6, "t = {t}: phi");
+    }
+}
+
+/// A body tied to the world by a damper alone (no gravity): its speed and angular speed
+/// decay as e^(-d t / m) and e^(-dr t / J).
+#[test]
+fn planar_damper_slows_a_body() {
+    let (m, j, d, dr) = (2.0, 0.1, 4.0, 0.3);
+    let res = run(&format!(
+        r#"{{"name":"damper","dt":0.01,"t_end":2,"solver":"rodas4","rtol":1e-9,"atol":1e-11,
+      "blocks":[{{"id":"world","type":"PlanarFixed"}},{{"id":"damp","type":"PlanarDamper","d":{d},"dr":{dr}}},
+        {{"id":"b","type":"Body","m":{m},"J":{j},"g":0,"vx0":1,"vy0":-0.5,"w0":2}},
+        {{"id":"V","type":"FrameSpeedSensor"}},{{"id":"P","type":"FrameSensor"}},{{"id":"vx","type":"scope"}},{{"id":"vy","type":"scope"}},{{"id":"w","type":"scope"}},{{"id":"x","type":"scope"}}],
+      "connections":[["V:1","vx"],["V:2","vy"],["V:3","w"],["P:1","x"]],
+      "links":[["world.frame","damp.frame_a"],["damp.frame_b","b.frame"],["V.frame","b.frame"],["P.frame","b.frame"]]}}"#
+    ));
+    for (k, &t) in res.t.iter().enumerate() {
+        let e = (-d * t / m).exp();
+        assert!((res.signals["vx"][k] - e).abs() < 1e-6, "t = {t}: vx");
+        assert!((res.signals["vy"][k] + 0.5 * e).abs() < 1e-6, "t = {t}: vy");
+        assert!((res.signals["x"][k] - m / d * (1.0 - e)).abs() < 1e-6, "t = {t}: x");
+        assert!((res.signals["w"][k] - 2.0 * (-dr * t / j).exp()).abs() < 1e-6, "t = {t}: w");
+    }
+}

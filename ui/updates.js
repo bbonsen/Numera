@@ -3,6 +3,9 @@
 // and from Help ▸ Check for Updates…, it asks for a newer version; if there is one it shows
 // the release notes, and "Install and Restart" downloads it (the signature is checked), saves
 // or discards open work as closing the window would, installs it and restarts.
+// After an update, the first start shows "What's New": the release notes of every version
+// since the one that ran last (Help ▸ What's New in Numera shows this version's). They come
+// from GitHub's list of releases; offline, the notes the update dialog showed are used.
 // Nothing happens in `numera web`. The plain functions at the top are tested in ui/tests.
 (function (root) {
   "use strict";
@@ -23,12 +26,56 @@
 
   /** What a check found, as one sentence (null: there is an update to show). */
   function resultText(r) {
-    if (r.disabled) return `${r.disabled} Download new versions from ${r.page}.`;
+    if (r.disabled) {
+      const where = r.page && !r.disabled.includes(r.page) ? ` Download new versions from ${r.page}.` : "";
+      return `${r.newer ? `Numera ${r.newer} is available. ` : ""}${r.disabled}${where}`;
+    }
     if (!r.available) return `Numera ${r.current} is the newest version.`;
     return null;
   }
 
-  const api = { checkAtStart, progressText, resultText };
+  /** Semantic version order: negative when a < b (`v` prefixes and `+build` are ignored). */
+  function compareVersions(a, b) {
+    const parse = (v) => {
+      const [core, ...pre] = String(v).trim().replace(/^v/, "").split("+")[0].split("-");
+      return { n: core.split(".").map((x) => parseInt(x, 10) || 0), pre: pre.join("-") ? pre.join("-").split(".") : [] };
+    };
+    const x = parse(a), y = parse(b);
+    for (let i = 0; i < 3; i++) if (x.n[i] !== y.n[i]) return (x.n[i] || 0) - (y.n[i] || 0);
+    if (!x.pre.length || !y.pre.length) return y.pre.length - x.pre.length; // 1.0.0 > 1.0.0-rc.1
+    for (let i = 0; i < Math.min(x.pre.length, y.pre.length); i++) {
+      const p = x.pre[i], q = y.pre[i];
+      const np = /^\d+$/.test(p), nq = /^\d+$/.test(q);
+      if (p === q) continue;
+      if (np && nq) return Number(p) - Number(q);
+      if (np !== nq) return np ? -1 : 1;
+      return p < q ? -1 : 1;
+    }
+    return x.pre.length - y.pre.length;
+  }
+
+  /**
+   * The releases whose notes "What's New" shows, newest first: published ones after `from` up
+   * to and including `to` (`from` null: `to` alone). Pre-releases only when `to` is one.
+   * `releases`: GitHub's list ({ tag_name, name, body, draft, prerelease, html_url }).
+   */
+  function releasesBetween(releases, from, to) {
+    const pre = String(to).includes("-");
+    return (releases || [])
+      .filter((r) => r && !r.draft && r.tag_name && (pre || !r.prerelease))
+      .filter((r) => {
+        const v = r.tag_name.replace(/^v/, "");
+        return compareVersions(v, to) <= 0 && (from ? compareVersions(v, from) > 0 : compareVersions(v, to) === 0);
+      })
+      .sort((a, b) => compareVersions(b.tag_name, a.tag_name));
+  }
+
+  /** Whether this start follows an update (`last`: the version that ran before, if known). */
+  function updatedSince(last, current) {
+    return !!last && compareVersions(current, last) > 0;
+  }
+
+  const api = { checkAtStart, progressText, resultText, compareVersions, releasesBetween, updatedSince };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
     return;
@@ -48,6 +95,7 @@
     d.querySelector("p.muted").textContent = `You have ${r.current}. What is new:`;
     // the notes are shown as text, never as HTML
     d.querySelector(".update-notes").textContent = (r.notes || "").trim() || "No release notes.";
+    if (r.note) d.querySelector(".update-status").insertAdjacentElement("beforebegin", Object.assign(document.createElement("p"), { className: "hint", textContent: r.note }));
     const status = d.querySelector(".update-status");
     const install = d.querySelector("button.primary");
     const later = d.querySelector('button[value="later"]');
@@ -63,6 +111,8 @@
           return;
         }
         status.textContent = "Installing… Numera restarts in a moment.";
+        // for What's New after the restart, should GitHub be out of reach then
+        try { localStorage.setItem(NOTES_KEY, JSON.stringify({ version: r.version, notes: r.notes || "" })); } catch {}
         await invoke("update_install");
       } catch (e) {
         status.textContent = `The update failed: ${e}. You can download it from ${r.page}.`;
@@ -87,13 +137,64 @@
       const text = resultText(r);
       if (text === null) show(r);
       else if (manual) alert(text);
+      else if (r.newer) root.toast?.(`Numera ${r.newer} is available: see Help ▸ Check for Updates…`);
     } catch (e) {
       if (manual) alert(`Could not check for updates: ${e}`);
       else console.warn("update check failed:", e);
     }
   }
 
+  // ---- What's New
+  const LAST_KEY = "numera.lastVersion";
+  const NOTES_KEY = "numera.updateNotes";
+  const RELEASES = "https://api.github.com/repos/bbonsen/Numera/releases?per_page=50";
+  const RELEASES_PAGE = "https://github.com/bbonsen/Numera/releases";
+
+  async function whatsNew(from, to) {
+    let list = null;
+    try {
+      const r = await fetch(RELEASES, { headers: { Accept: "application/vnd.github+json" } });
+      if (r.ok) list = releasesBetween(await r.json(), from, to);
+    } catch {}
+    if (!list || !list.length) {
+      let kept = null;
+      try { kept = JSON.parse(localStorage.getItem(NOTES_KEY) || "null"); } catch {}
+      list = kept && kept.version === to ? [{ tag_name: `v${to}`, body: kept.notes }] : [];
+    }
+    const d = document.createElement("dialog");
+    d.className = "nm-dialog update-dialog";
+    d.innerHTML = `<form method="dialog"><h3></h3><p class="muted"></p><div class="update-notes"></div>
+      <div class="nm-dialog-buttons"><button value="ok" class="primary">OK</button></div></form>`;
+    d.querySelector("h3").textContent = from ? `Numera is now ${to}` : `What’s new in Numera ${to}`;
+    d.querySelector("p.muted").textContent = from
+      ? list.length > 1 ? `Updated from ${from}. What changed in the ${list.length} versions since:` : `Updated from ${from}. What is new:`
+      : "";
+    // plain text, newest version first
+    d.querySelector(".update-notes").textContent = list.length
+      ? list.map((r) => `${r.name || "Numera " + r.tag_name.replace(/^v/, "")}\n\n${(r.body || "No release notes.").trim()}`).join("\n\n────────\n\n")
+      : `The release notes could not be loaded. They are at ${RELEASES_PAGE}.`;
+    d.addEventListener("close", () => d.remove());
+    document.body.appendChild(d);
+    d.showModal();
+  }
+
+  async function afterStart() {
+    let current;
+    try { current = await TAURI.app.getVersion(); } catch { return; }
+    let last = null;
+    try {
+      last = localStorage.getItem(LAST_KEY);
+      localStorage.setItem(LAST_KEY, current);
+    } catch {}
+    if (updatedSince(last, current)) {
+      await whatsNew(last, current);
+      try { localStorage.removeItem(NOTES_KEY); } catch {}
+    }
+  }
+
   if (TAURI) {
+    onAppEvent("whats-new", async () => whatsNew(null, await TAURI.app.getVersion()));
+    afterStart();
     onAppEvent("check-updates", () => check(true));
     onAppEvent("update-progress", (p) => {
       const s = open?.querySelector(".update-status");
@@ -101,5 +202,5 @@
     });
     if (checkAtStart(root.NumeraSettings?.get("checkUpdates"), true)) setTimeout(() => check(false), 8000);
   }
-  root.NumeraUpdates = { check };
+  root.NumeraUpdates = { check, whatsNew: async () => TAURI && whatsNew(null, await TAURI.app.getVersion()) };
 })(typeof window !== "undefined" ? window : globalThis);

@@ -180,9 +180,9 @@ fn regexp_one(re: &Regex, s: &str, f: &Flags, kind: Txt) -> Result<Vec<Value>> {
     if f.once {
         let found = !caps.is_empty();
         let names_v = if fields.is_empty() || found {
-            StructArray { rows: 1, cols: 1, fields: fields.clone(), elems: vec![name_vals.pop().unwrap_or_else(|| fields.iter().map(|_| kind.one(String::new())).collect())] }
+            StructArray { nd: Vec::new(), class: None, rows: 1, cols: 1, fields: fields.clone(), elems: vec![name_vals.pop().unwrap_or_else(|| fields.iter().map(|_| kind.one(String::new())).collect())] }
         } else {
-            StructArray { rows: 0, cols: 0, fields: fields.clone(), elems: vec![] }
+            StructArray { nd: Vec::new(), class: None, rows: 0, cols: 0, fields: fields.clone(), elems: vec![] }
         };
         return Ok(vec![
             if found { Value::scalar(starts[0]) } else { Value::Num(Matrix::empty()) },
@@ -196,11 +196,11 @@ fn regexp_one(re: &Regex, s: &str, f: &Flags, kind: Txt) -> Result<Vec<Value>> {
     }
     let n = caps.len();
     let names_v = if fields.is_empty() {
-        StructArray { rows: 1, cols: 1, fields: vec![], elems: vec![vec![]] }
+        StructArray { nd: Vec::new(), class: None, rows: 1, cols: 1, fields: vec![], elems: vec![vec![]] }
     } else if n == 0 {
-        StructArray { rows: 0, cols: 0, fields, elems: vec![] }
+        StructArray { nd: Vec::new(), class: None, rows: 0, cols: 0, fields, elems: vec![] }
     } else {
-        StructArray { rows: 1, cols: n, fields, elems: name_vals }
+        StructArray { nd: Vec::new(), class: None, rows: 1, cols: n, fields, elems: name_vals }
     };
     Ok(vec![row(starts), row(ends), cells(extents), kind.list(matches), cells(tokens), Value::Struct(Rc::new(names_v)), kind.list(split)])
 }

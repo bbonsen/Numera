@@ -16,7 +16,7 @@ and an MCP server for AI agents.**
 | Area | Status |
 |---|---|
 | Language | Matrices, ranges, `A\b`, `'`, `.*`, `end`, logical masks, `if/for/while`, `switch/case/otherwise`, `try/catch err`, functions with multiple outputs and `varargin`/`varargout`, anonymous functions `@(x) ...`, string arrays (`["a" "b"]`, `contains`, `split`, `join`, `upper`, `==`) and `'char'` rows, structs and cell arrays, `do…until`, `unwind_protect`, Octave's `x += 1` (also `-= *= /= ^=`) and `k++`/`k--`, `global`/`persistent`, `eval`/`evalin`/`assignin`, multi-row char matrices, integer classes `int8`…`uint64` (int64/uint64 exact over their whole range), `containers.Map`, `inputParser` for name-value arguments, type checks and `mustBe*` validators, command syntax (`hold on`, `print -dpng f.png`), `%{ … %}` block comments, `format long` (also `short`, `shortG`, `longG`, `shortE`, `longE`), the everyday builtins (`flip`, `rot90`, `sub2ind`, `strfind`, `strtok`, `sscanf`, `dec2bin`, `gcd`, `primes`, `sind`, `func2str`, `assert`, `input`, `pause`, …), `help()` lists them all |
-| Structs and cells | `s.a.b = 1`, `s.(name)`, struct arrays (`s(2).x`, `[s.x]`), `struct`, `fieldnames`, `isfield`, `rmfield`, `cell2struct`, `repmat`/`reshape`/`cat` of struct arrays; cell arrays `{1, "two"}`, `c{i}`, `c{end+1} = …`, `[a, b] = c{:}`, `cellfun`, `arrayfun`, `cell2mat`, `num2cell` |
+| Structs and cells | `s.a.b = 1`, `s.(name)`, struct arrays (`s(2).x`, `[s.x]`), `struct`, `fieldnames`, `isfield`, `rmfield`, `cell2struct`, `repmat`/`reshape`/`cat` of struct arrays, N-D cell and struct arrays (`cell(2,3,4)`), `classdef` value and handle classes (properties, constructor, methods, static methods, operator methods, `disp`); cell arrays `{1, "two"}`, `c{i}`, `c{end+1} = …`, `[a, b] = c{:}`, `cellfun`, `arrayfun`, `cell2mat`, `num2cell` |
 | Complex numbers | `3 + 4i`, `1j`, `complex(a, b)`; arithmetic, `'` (conjugate) and `.'`, `A \ b` with complex values; `abs`, `angle`, `real`, `imag`, `conj`, `isreal`; `sqrt(-4)` and `log(-1)` give complex results; complex values in symbolic expressions and table columns |
 | Function files | `addpath("lib")`, then `area(2)` runs `lib/area.nm` (or `area.m`); other functions in the file stay local; a file without `function` runs as a script. Files in `~/Numera/lib` (`userpath`) are always callable by name; `path`, `rmpath`, `genpath`, `savepath`, `which`, `exist`; `help name` / `doc name` show a file's leading comment; edits are picked up on the next call |
 | Packages | `pkg install <folder or zip>` into `~/Numera/packages`, `pkg list`, `pkg load`/`unload`, `pkg describe`, `pkg uninstall`; an optional Octave-style `DESCRIPTION` (name, version, description, dependencies); installed packages load at start |
@@ -25,12 +25,12 @@ and an MCP server for AI agents.**
 | Friendly errors | The failing line with a caret under the failing part, and hints: *"did you mean element-wise `.*`?"*, *"did you mean `sin`?"* |
 | ODEs | `ode45`, `ode23`, `ode113` (non-stiff; `ode113` variable-order Adams–Bashforth–Moulton), `ode15s`, `ode23s` (stiff, on the simulator's Rodas4 and Rosenbrock solvers) with `odeset` options (`RelTol`, `AbsTol` per component, `MaxStep`, `Events` with `[t, y, te, ye, ie]`, `Mass` (singular for `ode15s`: index-1 DAEs), `Jacobian`), `sol = ode45(...)` with `deval`; `ode15i` (implicit DAEs F(t, y, y') = 0, variable-order BDF) and `decic` |
 | Sparse matrices | `sparse`, `speye`, `spdiags`, `full`, `issparse`, `nnz`, `nonzeros`, `find` (`[i, j, v]`), `spones`, `spfun`, `sprand`/`sprandn`/`sprandsym`, `numgrid`, `delsq`, `gallery("poisson"/"tridiag")`; `+ - * .* '`, scaling, indexing and assignment, `kron`, `diag`, `tril`/`triu`, `sum` keep the sparse form; `A\b` by faer's sparse Cholesky, LU or QR. Iterative solvers `pcg`, `gmres`, `bicgstab`, `minres` (symmetric indefinite), `lsqr` (least squares) (MATLAB's arguments and `[x, flag, relres, iter, resvec]`, matrices or function handles, preconditioners from `ichol`/`ilu`, also with threshold dropping: `"ict"`, `"crout"`, `"ilutp"`, `droptol`); `eigs` (largest/smallest magnitude or real part, nearest a shift) and `svds` by faer's Krylov–Schur method; generalized `eigs(A, B, …)` and `eigs(afun, n, …)` by thick-restart Lanczos (B inner product) and Krylov–Schur Arnoldi |
-| PDEs | `pdepe` for 1-D parabolic/elliptic systems with MATLAB's interface (slab, cylinder, sphere with Skeel–Berzins ξ-points; Dirichlet and flux boundary conditions; events), by the method of lines on a second-order finite-volume grid and Rodas4 with a banded sparse Jacobian; `pdeval`. 2-D finite elements in the style of MATLAB's PDE Toolbox: `createpde`, `decsg`/`geometryFromEdges` (polygons, circles, ellipses, holes), `generateMesh` (Delaunay with refinement, linear or quadratic triangles, curved edges), `specifyCoefficients` (numbers or functions of location and state), Dirichlet/Neumann/Robin `applyBoundaryCondition`, `solvepde` (static, nonlinear, transient incl. hyperbolic), `solvepdeeig`, `interpolateSolution`, `evaluateGradient`, `findNodes`, `pdeplot`/`pdemesh`/`pdegplot`; legacy `initmesh`, `refinemesh`, `assema`. `ode15s` factors a sparse iteration matrix for sparse Jacobians, `JPattern` (coloured finite differences) and sparse mass matrices. Finite differences on grids with sparse matrices and `ode15s`/`ode45` (heat, wave, Poisson, advection–diffusion). See `examples/pdes.nmd` |
+| PDEs | `pdepe` for 1-D parabolic/elliptic systems with MATLAB's interface (slab, cylinder, sphere with Skeel–Berzins ξ-points; Dirichlet and flux boundary conditions; events), by the method of lines on a second-order finite-volume grid and Rodas4 with a banded sparse Jacobian; `pdeval`. 2-D finite elements in the style of MATLAB's PDE Toolbox: `createpde`, `decsg`/`geometryFromEdges` (polygons, circles, ellipses, holes), `generateMesh` (Delaunay with refinement, linear or quadratic triangles, curved edges), `specifyCoefficients` (numbers or functions of location and state; systems with `createpde(N)` and coefficient matrices), Dirichlet/Neumann/Robin/mixed `applyBoundaryCondition` (with `EquationIndex`), `solvepde` (static, nonlinear, transient incl. hyperbolic), `solvepdeeig` (also λ² with m), `adaptmesh`, `interpolateSolution`, `evaluateGradient`, `findNodes`, `pdeplot`/`pdemesh`/`pdegplot`; legacy `initmesh`, `refinemesh`, `assema`. Complex sparse matrices. `ode15s` factors a sparse iteration matrix for sparse Jacobians, `JPattern` (coloured finite differences) and sparse mass matrices. Finite differences on grids with sparse matrices and `ode15s`/`ode45` (heat, wave, Poisson, advection–diffusion). See `examples/pdes.nmd` |
 | Fitting, interpolation and integrals | `polyfit` (with `[p, S, mu]` and `[y, delta] = polyval(p, x, S)`), `deconv`, `residue`, `polyder`, `polyint`; `interp1` (linear, nearest, previous, next, spline, pchip, makima, extrapolation), `spline`, `pchip`, `makima`, `ppval`/`mkpp`/`unmkpp`, `interp2` (linear, nearest, cubic, spline, makima), `interp3` and `interpn` (any number of dimensions; also pchip), `ndgrid`, `griddedInterpolant` (any number of dimensions); `integral` (adaptive Gauss–Kronrod, infinite limits, `Waypoints`, `ArrayValued`), `quadgk`, `integral2`, `integral3`, `trapz`, `cumtrapz` |
 | Signal processing | `fft`/`ifft` of any length (mixed radix, Bluestein), `fft2`/`ifft2`, `fftshift`/`ifftshift`, `nextpow2`; `filter` (with initial/final conditions), `filtfilt`, `conv` (`"same"`, `"valid"`), `deconv`, `xcorr`; filter design with `butter`, `cheby1`, `cheby2`, `ellip` (low/high/band pass/stop, analog with `"s"`, `[z, p, k]`), `fir1`, `bilinear`; `freqz`, `freqs`; `periodogram`, `pwelch`, `spectrogram`; windows `hann`, `hamming`, `blackman`, `kaiser`, `rectwin`. See `examples/signals.nmd` |
 | Optimization | Roots with `fzero` (Brent) and `fsolve` (trust-region dogleg or Levenberg–Marquardt); minima with `fminbnd`, `fminsearch` (Nelder–Mead), `fminunc` (BFGS); least squares with `lsqnonlin`, `lsqcurvefit` (bounds too); `linprog` (simplex), `quadprog` (active set) and `fmincon` (SQP with bounds, linear and nonlinear constraints); `intlinprog` (branch and bound), `fminimax` and `fgoalattain` (goal attainment). MATLAB's `[x, fval, exitflag, output, lambda]` outputs, options from `optimset`/`optimget` or `optimoptions` (tolerances, limits, `Display`, `OutputFcn`, user gradients). See `examples/optimization.nmd` |
-| Plots | SVG: `plot`, `scatter`, `bar`, `stairs`, `area`, `stem`, `histogram`, `errorbar`, `pie`, `boxplot`, `violin`, `contour`, `contourf`, `imagesc`, `heatmap`, `surf`, `mesh`, `quiver`, `polarplot`, `semilogx`/`semilogy`/`loglog`. Colorbars in eleven colormaps (`colormap("RdBu")`, viridis by default) or your own (`colormap(M)`, `jet(8)`), `subplot(m, n, k)`, `hold on`, `xlim`/`ylim`/`zlim` (also `"auto"`, and `axis` with 4 or 6 values), `"MarkerSize"` and `set(gcf, "MarkerSize", 10, "XLim", [0 5])`, `axis equal`, legend location, line specs such as `"r--o"`, per-series `"Color"` (names, `"#rrggbb"`, `[r g b]`, transparency) and `"DisplayName"` for legends, figure size, `view(az, el)`. Plots follow the app's dark theme; files stay light unless `theme("dark")`. **Images:** `imread`/`imwrite` (PNG, JPEG, TIFF, GIF, BMP, WebP; H×W×3 `uint8`/`uint16` arrays as in MATLAB), `imfinfo`, `imshow`/`image` with `colorbar`, `imresize`, `imrotate`, `rgb2gray`, `conv2`, `imfilter`, `fspecial`, `imhist`. **Maps:** `geoplot`, `geoscatter`, `geodensityplot` (latitude first) with lat/lon axes, equirectangular or Mercator (`"Projection"`), land, coastlines and borders from Natural Earth 1:50m (`geobasemap`), `geolimits`, GeoJSON with `readgeojson` and `geoplot(S)` (polygons filled; `"ColorData"` for choropleths), sizes and colours per point (`scatter(x, y, s, c)`, `geoscatter(lat, lon, s, c, "filled")`), `fill`, GeoTIFF (`readgeoraster`/`geotiffread`, `georasterinfo`, `geotiffwrite`, `georefcells`) shown with `geoshow(A, R)` or `mapshow(A, R)`, tile backgrounds from a folder on this computer (`addCustomBasemap`, never downloaded). **Figures** as in MATLAB: `figure(n)` creates or selects figure n and later `plot`, `xlabel`, `title`, `hold`, `subplot`, `legend` draw into it (replacing or, under `hold on`, adding); `f = figure`, `figure("Name", …)`, `clf`, `close(n)`, `close all`, `gcf`. Save as PNG, PDF or SVG with `saveas(gcf, "plot.png")`, `saveas(2, "fig2.pdf")`, `print -dpdf plot.pdf` or `exportgraphics`. Dates on axes (`plot(t, y)` with datetimes or durations). Plots of a million points stay small and quick (min-max decimation). In the app, plots are interactive: hover for values, Ctrl/⌘+scroll to zoom, drag a box to zoom to it with double-click stepping back one zoom at a time and the reset button going back to the start (Bode and step plots too; Shift+drag or the box-zoom button pans), drag a `surf`/`mesh` plot to turn it, and set marker sizes and x/y/z limits per subplot in the plot's Edit dialog. See `examples/data.nmd` |
-| Data | Tables: `readtable`/`writetable` for CSV, **Excel (.xlsx)**, **MAT**, **Parquet** and **Arrow IPC/Feather**, `save`/`load` of variables in MAT files (v5, v7 and HDF5-based v7.3, `save(f, "-v7.3")`) and HDF5 `.h5` files, dates and durations (`datetime("2024-03-01 14:30")`, `t2 - t1`, `t + hours(2)`, `year(t)`, time zones with `datetime(..., "TimeZone", "Europe/Amsterdam")`, date columns read from CSV, Parquet and Excel), `T.col` (text columns are string arrays), `T.new = …`, `T(T.age > 30, :)`, `T(T.city == "Oslo", :)`, `head`, `summary`, `sortrows`, `groupsummary`, `innerjoin`/`join`, `matches`; plot straight from columns with `plot(T, "x", "y")`. Files line by line as in MATLAB (`fopen`, `fgetl`, `fgets`, `fprintf(fid, …)`, `textscan(fid, …)`, `fseek`/`ftell`/`frewind`/`feof`, `fclose`), paths (`fullfile`, `fileparts`) and JSON (`jsondecode`, `jsonencode`). Files larger than memory: `parquetinfo`, `parquetread` with `"SelectedVariableNames"` and `"RowFilter", @(T) …`, and `scantable(file, fn)`, which reads a CSV or Parquet file a chunk at a time; lazy tables (`lazytable`, `where`, `select`, `head`, `tail`, `sortrows`, `groupsummary`, `join`/`innerjoin` with a table, indexing `L(L.x > 1, :)`, `gather`, `explain`) plan a query first, then read only the columns it uses, skip Parquet row groups a filter rules out, stop at `head`, keep only top or last rows, and join and group while reading |
+| Plots | SVG: `plot`, `scatter`, `bar`, `stairs`, `area`, `stem`, `histogram`, `errorbar`, `pie`, `boxplot`, `violin`, `contour`, `contourf`, `imagesc`, `heatmap`, `surf`, `mesh`, `plot3`, `scatter3`, `quiver`, `polarplot`, `semilogx`/`semilogy`/`loglog`. Colorbars in eleven colormaps (`colormap("RdBu")`, viridis by default) or your own (`colormap(M)`, `jet(8)`), `subplot(m, n, k)`, `hold on`, `xlim`/`ylim`/`zlim` (also `"auto"`, and `axis` with 4 or 6 values), `"MarkerSize"`, line handles (`h = plot(…); set(h(2), "Color", "r", "MarkerSize", 8); get(h, "LineWidth")`) and `set(gcf, "MarkerSize", 10, "XLim", [0 5])`, `zlabel`, 3-D limits that cut faces and lines at the box, `axis equal`, legend location, line specs such as `"r--o"`, per-series `"Color"` (names, `"#rrggbb"`, `[r g b]`, transparency) and `"DisplayName"` for legends, figure size, `view(az, el)`. Plots follow the app's dark theme; files stay light unless `theme("dark")`. **Images:** `imread`/`imwrite` (PNG, JPEG, TIFF, GIF, BMP, WebP; H×W×3 `uint8`/`uint16` arrays as in MATLAB), `imfinfo`, `imshow`/`image` with `colorbar`, `imresize`, `imrotate`, `rgb2gray`, `conv2`, `imfilter`, `fspecial`, `imhist`. **Maps:** `geoplot`, `geoscatter`, `geodensityplot` (latitude first) with lat/lon axes, equirectangular or Mercator (`"Projection"`), land, coastlines and borders from Natural Earth 1:50m (`geobasemap`), `geolimits`, GeoJSON with `readgeojson` and `geoplot(S)` (polygons filled; `"ColorData"` for choropleths), sizes and colours per point (`scatter(x, y, s, c)`, `geoscatter(lat, lon, s, c, "filled")`), `fill`, GeoTIFF (`readgeoraster`/`geotiffread`, `georasterinfo`, `geotiffwrite`, `georefcells`) shown with `geoshow(A, R)` or `mapshow(A, R)`, tile backgrounds from a folder on this computer (`addCustomBasemap`, never downloaded). **Figures** as in MATLAB: `figure(n)` creates or selects figure n and later `plot`, `xlabel`, `title`, `hold`, `subplot`, `legend` draw into it (replacing or, under `hold on`, adding); `f = figure`, `figure("Name", …)`, `clf`, `close(n)`, `close all`, `gcf`. Save as PNG, PDF or SVG with `saveas(gcf, "plot.png")`, `saveas(2, "fig2.pdf")`, `print -dpdf plot.pdf` or `exportgraphics`. Dates on axes (`plot(t, y)` with datetimes or durations). Plots of a million points stay small and quick (min-max decimation). In the app, plots are interactive: hover for values, Ctrl/⌘+scroll to zoom, drag a box to zoom to it with double-click stepping back one zoom at a time and the reset button going back to the start (Bode and step plots too; Shift+drag or the box-zoom button pans), drag a `surf`/`mesh` plot to turn it, and set marker sizes and x/y/z limits per subplot in the plot's Edit dialog. See `examples/data.nmd` |
+| Data | Tables: `readtable`/`writetable` for CSV, **Excel (.xlsx)**, **MAT**, **Parquet** and **Arrow IPC/Feather**, `save`/`load` of variables in MAT files (v5, v7 and HDF5-based v7.3, `save(f, "-v7.3")`) and HDF5 `.h5` files, dates and durations (`datetime("2024-03-01 14:30")`, `t2 - t1`, `t + hours(2)`, `year(t)`, time zones with `datetime(..., "TimeZone", "Europe/Amsterdam")`, date columns read from CSV, Parquet and Excel), `T.col` (text columns are string arrays), `T.new = …`, `T(T.age > 30, :)`, `T(T.city == "Oslo", :)`, `head`, `summary`, `sortrows`, `groupsummary`, `innerjoin`/`join`, `matches`; plot straight from columns with `plot(T, "x", "y")`. Files line by line as in MATLAB (`fopen`, `fgetl`, `fgets`, `fprintf(fid, …)`, `textscan(fid, …)`, `fseek`/`ftell`/`frewind`/`feof`, `fclose`), paths (`fullfile`, `fileparts`) and JSON (`jsondecode`, `jsonencode`). Files larger than memory: `parquetinfo`, `parquetread` with `"SelectedVariableNames"` and `"RowFilter", @(T) …`, and `scantable(file, fn)`, which reads a CSV or Parquet file a chunk at a time; lazy tables (`lazytable`, `where`, `select`, `head`, `tail`, `sortrows`, `groupsummary`, `join`/`innerjoin` with a table, indexing `L(L.x > 1, :)`, `gather`, `explain`) plan a query first, then read only the columns it uses, skip Parquet row groups a filter rules out, stop at `head`, keep only top or last rows, and join and group while reading, group by time bins (`groupsummary(L, "t", "hour", "mean", "x")`, also in memory), and `writetable(L, file)` writes CSV, Parquet or Arrow a chunk at a time |
 | Units | `v = 90 * unit("km/h")`, `convert(v, "m/s")`: values with physical units, checked in arithmetic (a length plus a time is an error), SI prefixes and common non-SI units, `sum`/`max`/indexing keep the unit, typeset as `25\,\mathrm{m/s}` and in `{{v:.1f km/h}}` |
 | Typeset math | LaTeX math between `$…$` in plot titles, axis labels and legends; `show('\frac{a}{b}')` displays a formula, `show(x)` typesets any value (matrices, complex and integer arrays, structs, cell arrays, tables, transfer functions, zero-pole-gain and state-space models, PID controllers), `show('A', A, '.2f')` with a name and a number format; `latex(x)`, `latex(x, '.3g')` and `latex(p, 's')` give the LaTeX; `sprintf('G = %tex', G)` puts a value in a string as math; `typeset on` shows every result typeset. Typeset by Numera itself, so no LaTeX install is needed |
 | Control | LTI values: `tf`, `zpk`, `ss`, `pid`, `pidstd` (continuous or discrete, `s = tf("s")` for writing models as formulas), conversions, `series`, `parallel`, `feedback`, `minreal`, `*` `+` `-` `/` `^` on systems; MIMO transfer-function matrices `[G11 G12; G21 G22]` with `G(i,j)`, `tzero`; time delays (`exp(-T*s)`, `"InputDelay"`, `pade`), exact inside feedback loops too; `pole`, `zero`, `dcgain`, `isstable`, `c2d` (ZOH, FOH, Tustin with prewarping, matched; fractional delays)/`d2c` (ZOH, Tustin); `step`, `impulse`, `lsim`, `stepinfo`; `bode`, `nyquist`, `nichols`, `sigma`, `pzmap`, `margin`, `rlocus`; `lqr`, `dlqr`, `care`, `dare`, `lyap`, `place` (multi-input too), `acker`, `ctrb`, `obsv`, `lqe`, `kalman`, `pidtune`; `allmargin`, `loopsens`; models from data with `tfest`, `arx`; reduction with `hsvd`, `balred`, `hankelsv`; robust control: `norm(G, 2)`/`norm(G, Inf)`, `hinfnorm`, `icare`/`idare`, `lft`, `hinfsyn`, `h2syn`, `mixsyn`, `ncfsyn`; uncertain systems (`ureal`, `ultidyn`, `uss`, `usample`, `usubs`) with `robstab`, `robgain`, `wcgain`, `mussv` and sampled/worst-case `step` and `bode`; `diskmargin`, `wcdiskmargin`, μ-synthesis `musyn`; frequency-response data (`frd`, `frdata`, plots, margins, `tfest` from frd); `c2d` of systems with internal delays, `balred` of unstable systems; finite-horizon `lqrfinite`/`dlqrfinite`; noise (`wgn`, `awgn`, `colorednoise`, `mvnrnd`, noise in `lsim`). See `examples/control.nmd` |
@@ -87,7 +87,22 @@ that off; Help ▸ Check for Updates… asks at any time), shows the release not
 *Install and Restart* downloads the signed update, checks its signature, asks to save open work,
 installs it and restarts. This needs the update-signing key described in
 [docs/RELEASING.md](docs/RELEASING.md); a build without its public key says it cannot update
-itself.
+itself. After an update, the first start shows the release notes of every version since the one
+that ran before (Help ▸ What's New in Numera shows this version's). On Linux the AppImage
+updates itself; a `.deb` or `.rpm` install needs an administrator's password (pkexec), and
+Settings ▸ Updates says so. Development builds and copies installed another way do not update
+themselves.
+
+The installers register `.nmd`, `.nm`, `.nsim` and `.nblock` (Numera opens them on a
+double-click) and `.mo` and `.fmu` (Numera is offered in Open With; on macOS it never claims to
+own them). On Windows the installer makes the app the default program of every type it lists,
+so `.mo`, which is also gettext's compiled translations, is left out there
+(`crates/numera-app/tauri.windows.conf.json`, the same list without it). A `.mo` is imported
+with `importmodelica` into a new block diagram next to it (`motor.nsim`, or `motor-2.nsim`; never
+overwritten); an `.fmu` shows its description and offers a new block diagram with an FMU block
+that uses it. Documents show the app's icon: Tauri has no setting for an icon per file type.
+The open notebooks and scripts, the open block diagrams and the simulation view, and the main
+window's place, size and maximized state come back at the next start (`ui/session.js`).
 
 ### Desktop app
 
@@ -330,6 +345,37 @@ cannot yet. Live tuning needs the serial port for itself, so it does not go toge
 blocks, and it does not work on Windows yet. It has been tested with the generated program running on
 a computer, not on a real board.
 
+**Capture on the board.** The signals that come over live tuning are thinned out to what the line
+carries. For a fast event, open **Capture on the board** in the Live tab: the board records the shown
+signals (up to 8) at every step into a ring buffer, waits for the trigger signal to cross the level
+(rising, falling or either edge, or no trigger at all), keeps the chosen number of samples before the
+trigger, and sends the whole capture once it is complete. It appears as a plot with the time from the
+trigger, like a scope of a simulation. *Every N steps* records every N-th step for longer captures. The
+board keeps 4096 values for a capture on the STM32, 8192 on the Pico and the ESP32 and 65536 on a
+computer: samples × signals must fit. A restart of the board arms the capture again.
+
+**Fixed-point code** for a chip without a floating-point unit (the Pico's Cortex-M0+): put the part to
+run in integers in a subsystem, and let the rest of the model drive it like a test bench.
+
+```bash
+numera codegen loop.nsim --fixed ctrl --word 16 -o ctrl_fx
+cc -std=c99 -O2 -o ctrl_fx/ctrl_fx_test ctrl_fx/ctrl_fx.c ctrl_fx/ctrl_fx_test.c -lm && ctrl_fx/ctrl_fx_test
+```
+
+Numera simulates the model, logs the range of every signal in the subsystem and gives each one a format
+of `--word` bits (8 to 32, default 16) with as many fraction bits as its range (plus 25 %) leaves; it
+prints them as `Q2.13` and so on. The C (`ctrl_fx.c`, `ctrl_fx.h`) has `ctrl_fx_init()`,
+`ctrl_fx_step()` and the raw values in `ctrl_fx_U` and `ctrl_fx_Y` (value = raw / 2^frac, the fraction
+bits are in the header). It computes in integers only, rounds to the nearest and saturates instead of
+wrapping. `ctrl_fx_test.c` replays the simulated inputs and fails when an output differs from the
+simulation by more than its tolerance: one step of its format for every rounding before it, plus a small
+part of its range; a comparison may land on the other side of its threshold at 1 step in 200. With 16 bits
+a PI controller stays within a few tenths of a percent of its range; with 32 bits within 1e-4. The
+subsystem may hold inports, outports, constant, gain, sum, product (two inputs), abs, sign, saturation,
+switch, relational, min_max, unit_delay and discrete_integrator blocks and subsystems of them, scalar,
+at the model's step; other blocks are refused by name. It is not yet in the editor or in the board
+projects: add the files to your project yourself.
+
 **On a desktop computer** (`"board": "desktop"`) the project is a native program for macOS, Linux or
 Windows that runs the model in a real-time loop on the system's high-resolution clock, for test benches,
 rapid prototyping and soft-real-time control. It builds with CMake, or with `make` on macOS and Linux:
@@ -386,7 +432,9 @@ each element. Examples: `enabled_subsystem.nsim`, `triggered_subsystem.nsim`,
 `function_call.nsim`, `if_action.nsim`, `switch_case.nsim`, `buses.nsim`; all generate C.
 Continuous states in a triggered subsystem integrate between triggers with the inputs held from
 the last one; transport and variable delays work in enabled and triggered subsystems (a reset
-clears their history). Charts, scripts and derivatives are still refused in conditional subsystems.
+clears their history). Charts, script blocks and derivative blocks run while their subsystem
+runs (once per trigger in a triggered one) and keep their state otherwise; charts with exact
+triggers and FMU blocks are refused in conditional subsystems.
 
 Typed buses: `"bus_types"` in the model defines them,
 
@@ -397,8 +445,10 @@ Typed buses: `"bus_types"` in the model defines them,
 
 (`type`: double, single, boolean, int8 … uint32; integers are truncated and saturated, NaN gives 0).
 A `bus_creator` with `"bus_type": "Status"` makes such a bus (inputs in the type's order, names and
-widths checked), `"nonvirtual": true` makes it a struct in the generated C at the model's
-inports and outports (`typedef struct { ... } Status;`). Inports and outports take `bus_type`
+widths checked), `"nonvirtual": true` makes it a struct in the generated C (`typedef struct
+{ ... } Status;`): at the model's inports and outports, and inside, where the bus creator fills a
+struct that bus selectors read. The desktop program and library take such ports too (their
+tables of numbers convert into and out of the structs). Inports and outports take `bus_type`
 too: a top-level inport receives that bus, other ports check theirs. See `bus_types.nsim`.
 
 **Parameters from the workspace.** Any parameter can be an expression, such as
@@ -430,7 +480,8 @@ Charts can also have **junctions** (`"junctions": [{"name": "j1"}]`): a transiti
 to `j1` and segments from `j1` to states, each with a guard and an action, make an if / elseif /
 else, taken only when a whole path reaches a state. **Graphical functions**
 (`"functions": [{"name": "sat", "inputs": ["x"], "outputs": ["y"], "junctions": […],
-"transitions": […]}]`) are flows of junctions that actions and guards call as `y = sat(u)`.
+"transitions": […]}]`) are flows of junctions that actions and guards call as `y = sat(u)`; they
+also read the chart's inputs, outputs and variables (without changing them).
 **Vector data**: `"sizes": {"u": 3}` makes input or output `u` a vector, and a variable or
 parameter with a vector value is one; the code indexes them as `u(k)`.
 
@@ -439,6 +490,11 @@ A `truth_table` block decides by a grid: `conditions` (expressions of its `input
 the actions it runs, by number: `{ "values": ["T", "-", "F"], "actions": [1, 5] }`. The first
 matching decision is taken; missing cases and decisions that are never taken are errors, overlaps
 are noted. It becomes a one-state chart, so it simulates and generates C. See `truth_table.nsim`.
+
+A `state_table` block is a state machine as a table: `states` (rows with `entry`, `during`,
+`exit`) and `transitions` (`from`, a `guard` or `after`/`every`, an `action`, `to`) tried in the
+order listed, starting in the first state. Unknown states, transitions after one without a
+condition, substates and events are errors. It becomes a flat chart. See `state_table.nsim`.
 
 **Linearization.** Mark linearization points on signals (`"linearization": [{ "signal": "motor",
 "type": "loop" }]`, or select a wire in the editor), then
@@ -461,7 +517,9 @@ to one sample time. In the editor, **Linearize** shows the Bode diagram, margins
 
 A sweep returns a cell array of systems and the grid in `info.values` (first parameter fastest);
 `"charts"` simulates once and linearizes at the first moment each chart-state combination is
-active, with the charts held in it.
+active, with the charts held in it. In the editor, the Linear tab's **Sweep** setting does
+either (a grid of workspace variables, or the chart states) and shows one Bode diagram with a
+curve per model and a table of their margins and stability.
 
 In the desktop app (or `numera web`), **Open…** a `.nsim` file or press **New model** to
 edit it graphically: drag blocks from the palette, drag from an output port to an input port

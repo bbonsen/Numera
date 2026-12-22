@@ -92,7 +92,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         | "angle" | "isreal" | "iscomplex" | "fieldnames" | "isstruct" | "struct2cell" | "iscell" | "iscellstr" | "num2cell" | "cell2mat" | "rethrow" |
         "string" | "isstring" | "upper" | "lower" | "strtrim" | "strlength" | "str2double" | "which" | "milliseconds" | "seconds" | "minutes" | "hours" |
         "days" | "years" | "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday" | "posixtime" | "tzoffset" | "timezones" | "datenum" | "exceltime" | "isdatetime" |
-        "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "title" | "xlabel" | "ylabel" | "xlim" | "ylim" | "zlim" | "hold" |
+        "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "title" | "xlabel" | "ylabel" | "zlabel" | "xlim" | "ylim" | "zlim" | "hold" |
         "grid" | "str2sym" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "double" | "sym2poly" | "isAlways" | "assumptions" |
         "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "stepinfo" | "margin" | "piddata" | "pidstddata" |
         "hsvd" | "allmargin" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "sinint" | "cosint" | "ischar" | "isfinite" | "isinf" | "digits" |
@@ -110,12 +110,13 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "gmres" => 8,
         "eigs" | "svds" => return Some(None),
         // 2-D finite elements (pde/)
-        "createpde" | "pdegplot" => return Some(None),
+        "createpde" | "adaptmesh" | "pdegplot" => return Some(None),
         "decsg" | "initmesh" | "refinemesh" => return Some(None),
         "geometryFromEdges" | "setInitialConditions" => 3,
         "generateMesh" | "applyBoundaryCondition" | "specifyCoefficients" | "pdeplot" | "pdemesh" => return Some(None),
         "solvepde" | "solvepdeeig" => 2,
-        "interpolateSolution" | "evaluateGradient" | "findNodes" => 4,
+        "findNodes" => 4,
+        "interpolateSolution" | "evaluateGradient" => 5,
         "assema" => 5,
         // the model, then the options "RealTime" and "Duration" with their values
         "simulate" => 5,
@@ -124,6 +125,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "typeset" => 1,
         // cell2struct(c, fields, dim)
         "cell2struct" => 3,
+        // classdef: properties(obj), methods(obj), ismethod(obj, name), isprop(obj, name)
+        "properties" | "methods" => 1,
+        "ismethod" | "isprop" => 2,
         // units: unit("km/h"), convert(x, "m/s"), unitof(x), isquantity(x)
         "unit" | "unitof" | "isquantity" => 1,
         "convert" => 2,
@@ -145,9 +149,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "linspace" | "sum" | "mean" | "median" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "innerjoin" | "join" | "matches" | "dateshift" |
         "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "balred" | "loopsens" | "place" |
         "acker" | "sort" | "conv2" | "fspecial" | "imresize" | "hinfsyn" | "h2syn" | "ncfsyn" | "colorednoise" | "mvnrnd" | "logspace" | "diskmargin" => 3,
-        "combine" | "symsum" | "gbasis" | "contains" | "groupsummary" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" | "c2d" | "max" | "min" | "std" | "var" |
+        "combine" | "symsum" | "gbasis" | "contains" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" | "c2d" | "max" | "min" | "std" | "var" |
         "kalman" | "arx" | "mixsyn" | "frd" | "imrotate" => 4,
-        "pid" | "pidstd" | "tfest" | "simplify" | "uss" | "imfilter" => 5,
+        "pid" | "pidstd" | "tfest" | "simplify" | "uss" | "imfilter" | "groupsummary" => 5,
         "lqe" | "idare" | "ultidyn" | "dlqrfinite" | "solve" => 6,
         "icare" | "lqrfinite" | "musyn" => 7,
         "lsim" => 8,
@@ -174,7 +178,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "horzcat" | "sprintf" | "fprintf" | "printf" | "error" | "feval" | "clear" | "struct" | "cellfun" | "arrayfun" | "isequal" | "deal" | "strcat" |
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
         "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
-        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "quiver" | "figure" | "close" | "legend" | "axis" | "set" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
+        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "plot3" | "scatter3" | "quiver" | "figure" | "close" | "legend" | "axis" | "set" | "get" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
         | "char" | "containers.Map" | "global" | "persistent" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
         "blkdiag" | "kron" => return Some(None),
         "compose" | "textscan" => return Some(None),
