@@ -252,6 +252,75 @@ const CASES: &[(&str, &str, Want)] = &[
     ("x = grpstats([1 2 3 4 5 6]', [1 1 1 2 2 2], 'meanci');", "x", S((2, 2), &[2.0 - 2.484_137_711_750_329_4, 5.0 - 2.484_137_711_750_329_4, 2.0 + 2.484_137_711_750_329_4, 5.0 + 2.484_137_711_750_329_4])),
     ("x = grpstats([1 2 NaN 4]', [1 1 2 2]', 'numel');", "x", N(&[2.0, 1.0])),
     ("x = grpstats([1 2 3]');", "x", N(&[2.0])),
+    // ---- ranksum, signrank: exact counts over all arrangements, or the normal approximation ----
+    ("x = ranksum([1 2 3], [4 5 6]);", "x", N(&[0.1])), // 1 of the 20 ways is as extreme, two-sided
+    ("x = ranksum([4 5 6], [1 2 3], 'tail', 'right');", "x", N(&[0.05])),
+    ("x = ranksum([1 2 2 3], [2 4 5]);", "x", N(&[0.228_571_428_571_428_56])), // 8/35, ties in the counts
+    ("[p, h, s] = ranksum([1 2 2 3], [2 4 5]); x = s.ranksum;", "x", N(&[16.0])), // the smaller sample's
+    ("[p, h] = ranksum([1 2 3], [4 5 6]); x = h;", "x", B(&[0.0])),
+    ("x = ranksum([1 2 3 7 9 11 2.5 8 4 6 13], [4 5 6 10 12 14 15 16 17 18 3]);", "x", N(&[0.038_433_432_026_433_64])),
+    ("[p, h, s] = ranksum([1 2 3 7 9 11 2.5 8 4 6 13], [4 5 6 10 12 14 15 16 17 18 3]); x = [s.zval s.ranksum];", "x", N(&[-2.070_202_000_409_87, 94.5])),
+    ("x = signrank([1 2 3 4 5]);", "x", N(&[0.0625])), // 2/32
+    ("x = signrank([1 2 3 4 5], 0, 'tail', 'right');", "x", N(&[0.03125])),
+    ("x = signrank([5 7 3 9 6 8], [4 5 3 6 7 5]);", "x", N(&[0.1875])), // paired, a zero difference left out, ties
+    ("[p, h, s] = signrank([5 7 3 9 6 8], [4 5 3 6 7 5]); x = s.signedrank;", "x", N(&[13.5])),
+    ("x = signrank([1 2 3 4 5], 3);", "x", N(&[1.0])),
+    ("[p, h, s] = signrank([1 -2 3 4 5 6 7 8 -9 10 11 12 13 14 15 16 17]); x = [p s.zval s.signedrank];", "x", N(&[0.001_930_989_935_757_909, 3.100_645_997_569_038, 142.0])),
+    // ---- anovan: a balanced 2×2 design with two replicates (SS 50, 32, 2; error 8 on 4 df) ----
+    ("y = [1 3 4 6 5 7 10 12]'; A = [1 1 1 1 2 2 2 2]'; B = [1 1 2 2 1 1 2 2]'; x = anovan(y, {A, B}, 'model', 'interaction', 'display', 'off');", "x", N(&[0.007_490_433_881_274_525, 0.016_130_089_900_092_546, 0.373_900_966_300_058_87])),
+    ("y = [1 3 4 6 5 7 10 12]'; A = [1 1 1 1 2 2 2 2]'; B = [1 1 2 2 1 1 2 2]'; [p, t] = anovan(y, {A, B}, 'model', 2, 'display', 'off'); x = [t{2:6, 2}];", "x", N(&[50.0, 32.0, 2.0, 8.0, 92.0])),
+    ("y = [1 3 4 6 5 7 10 12]'; A = [1 1 1 1 2 2 2 2]'; B = [1 1 2 2 1 1 2 2]'; [p, t] = anovan(y, {A, B}, 'model', 2, 'varnames', {'A', 'B'}, 'display', 'off'); x = t(2:4, 1);", "x", L(&["A", "B", "A*B"])),
+    ("y = [1 3 4 6 5 7 10 12]'; A = [1 1 1 1 2 2 2 2]'; B = [1 1 2 2 1 1 2 2]'; x = anovan(y, {A, B}, 'display', 'off');", "x", S((2, 1), &[0.004_104_715_980_053_322, 0.010_323_415_480_831_445])),
+    // unbalanced (one value dropped): the three types differ
+    ("y = [1 3 4 6 5 7 10]'; A = [1 1 1 1 2 2 2]'; B = [1 1 2 2 1 1 2]'; x = anovan(y, {A, B}, 'model', 'interaction', 'display', 'off');", "x", N(&[0.027_556_463_711_438_83, 0.052_045_548_743_758_8, 0.685_037_642_474_292_3])),
+    ("y = [1 3 4 6 5 7 10]'; A = [1 1 1 1 2 2 2]'; B = [1 1 2 2 1 1 2]'; x = anovan(y, {A, B}, 'model', 'interaction', 'sstype', 1, 'display', 'off');", "x", N(&[0.038_118_510_109_031_334, 0.053_139_344_683_574_51, 0.685_037_642_474_292_3])),
+    ("y = [1 3 4 6 5 7 10]'; A = [1 1 1 1 2 2 2]'; B = [1 1 2 2 1 1 2]'; x = anovan(y, {A, B}, 'model', 'interaction', 'sstype', 2, 'display', 'off'); x = x(1);", "x", N(&[0.027_705_767_004_792_627])),
+    ("y = [1 3 4 6 5 7 10 12]'; A = {'a';'a';'a';'a';'b';'b';'b';'b'}; [p, t, st, x] = anovan(y, {A, [1 1 2 2 1 1 2 2]'}, 'model', 'full', 'display', 'off');", "x", S((3, 2), &[1.0, 0.0, 1.0, 0.0, 1.0, 1.0])),
+    // ---- grpstats: several grouping variables and tables ----
+    ("x = grpstats((1:8)', {[1 1 2 2 1 1 2 2]', {'a';'b';'a';'b';'b';'a';'a';'b'}});", "x", N(&[3.5, 3.5, 5.0, 6.0])),
+    ("[m, x] = grpstats((1:8)', {[1 1 2 2 1 1 2 2]', {'a';'b';'a';'b';'b';'a';'a';'b'}}, {'mean', 'gname'});", "x", L(&["1", "1", "2", "2", "a", "b", "a", "b"])),
+    ("x = grpstats((1:4)', [1 1 2 2]', 'meanci');", "x", S((2, 2), &[-4.853_102_368_087_347, -2.853_102_368_087_347, 7.853_102_368_087_347, 9.853_102_368_087_347])),
+    ("T = table('A', [1;2;3;4;5], 'G', [\"u\";\"v\";\"u\";\"v\";\"u\"], 'B', [10;20;30;40;50]); s = grpstats(T, 'G'); x = [s.GroupCount s.mean_A s.mean_B];", "x", N(&[3.0, 2.0, 3.0, 3.0, 30.0, 30.0])),
+    ("T = table('A', [1;2;3;4;5], 'G', [\"u\";\"v\";\"u\";\"v\";\"u\"], 'B', [10;20;30;40;50]); s = grpstats(T, 'G'); x = s.G;", "x", L(&["u", "v"])),
+    ("T = table('A', [1;2;3;4;5], 'G', [\"u\";\"v\";\"u\";\"v\";\"u\"], 'B', [10;20;30;40;50]); s = grpstats(T, 'G', {'mean', 'max'}, 'DataVars', 'B'); x = [s.GroupCount s.mean_B s.max_B];", "x", N(&[3.0, 2.0, 30.0, 30.0, 50.0, 40.0])),
+    ("T = table('A', [1;2;3;4;5], 'B', [10;20;30;40;50]); s = grpstats(T, [], 'min'); x = [s.GroupCount s.min_A s.min_B];", "x", N(&[5.0, 1.0, 10.0])),
+    // ---- fitlm: formulas and categorical predictors ----
+    ("x1 = (1:8)'; x2 = [2 1 4 3 6 5 8 10]'; y = [3.1 5.2 8.9 9.1 12.8 15.2 16.9 21.5]'; T = table('x1', x1, 'x2', x2, 'y', y); m = fitlm(T, 'y ~ x1*x2'); x = m.Coefficients.Estimate;", "x", N(&[0.816_236_965_165_405_3, 1.909_221_285_853_612_8, 0.340_311_085_548_525_5, 0.018_598_239_515_866_74])),
+    ("x1 = (1:8)'; x2 = [2 1 4 3 6 5 8 10]'; y = [3.1 5.2 8.9 9.1 12.8 15.2 16.9 21.5]'; T = table('x1', x1, 'x2', x2, 'y', y); m = fitlm(T, 'y ~ x1*x2'); x = m.CoefficientNames;", "x", L(&["(Intercept)", "x1", "x2", "x1:x2"])),
+    ("x1 = (1:8)'; g = [\"a\";\"b\";\"c\";\"a\";\"b\";\"c\";\"a\";\"b\"]; y = [3.1 5.2 8.9 9.1 12.8 15.2 16.9 21.5]'; T = table('x1', x1, 'g', g, 'y', y); m = fitlm(T, 'y ~ x1 + g'); x = m.Coefficients.Estimate;", "x", N(&[-0.151_851_851_851_847_8, 2.462_962_962_962_963_2, 1.003_703_703_703_705, 1.118_518_518_518_518_5])),
+    ("x1 = (1:8)'; g = [\"a\";\"b\";\"c\";\"a\";\"b\";\"c\";\"a\";\"b\"]; y = [3.1 5.2 8.9 9.1 12.8 15.2 16.9 21.5]'; T = table('x1', x1, 'g', g, 'y', y); m = fitlm(T, 'y ~ x1 + g'); x = [m.Rsquared.Ordinary m.pValue];", "x", N(&[0.988_882_600_531_859_8, 0.000_230_882_977_042_516_62])),
+    ("x1 = (1:8)'; g = [\"a\";\"b\";\"c\";\"a\";\"b\";\"c\";\"a\";\"b\"]; y = [3.1 5.2 8.9 9.1 12.8 15.2 16.9 21.5]'; T = table('x1', x1, 'g', g, 'y', y); m = fitlm(T, 'y ~ x1 + g'); x = m.CoefficientNames;", "x", L(&["(Intercept)", "x1", "g_b", "g_c"])),
+    ("x1 = (1:8)'; g = [\"a\";\"b\";\"c\";\"a\";\"b\";\"c\";\"a\";\"b\"]; y = [3.1 5.2 8.9 9.1 12.8 15.2 16.9 21.5]'; T = table('x1', x1, 'g', g, 'y', y); m = fitlm(T, 'y ~ x1:g - 1'); x = m.Coefficients.Estimate;", "x", N(&[2.390_909_090_909_091_5, 2.649_462_365_591_398_2, 2.62])), // x1:g_a too: no x1 term
+    ("g = [\"a\";\"b\";\"c\";\"a\";\"b\";\"c\";\"a\";\"b\"]; y = [3.1 5.2 8.9 9.1 12.8 15.2 16.9 21.5]'; T = table('g', g, 'y', y); m = fitlm(T, 'y ~ g - 1'); x = m.Coefficients.Estimate;", "x", N(&[9.7, 13.166_666_666_666_666, 12.049_999_999_999_997])), // the group means
+    ("x1 = (1:8)'; x2 = [2 1 4 3 6 5 8 10]'; y = [3.1 5.2 8.9 9.1 12.8 15.2 16.9 21.5]'; m = fitlm([x1 x2], y, 'quadratic'); x = m.Coefficients.Estimate;", "x", N(&[-0.930_357_142_857_111_9, 1.970_535_714_285_716_3, 0.826_249_999_999_992_6, -1.916_428_571_428_568_3, 0.965_178_571_428_568_8, 0.899_464_285_714_284_6])),
+    ("m = fitlm([1 2 3 4 5 6]', [1 3 2 5 4 6]', 'y ~ x1^2'); x = m.CoefficientNames;", "x", L(&["(Intercept)", "x1", "x1^2"])),
+    ("m = fitlm([1 2 3 4 5 6]', [2 4 6 8 10 12]', 'y ~ x1 - 1'); x = m.Coefficients.Estimate;", "x", N(&[2.0])),
+    ("m = fitlm([1 1 2 2 3 3]', [1 2 3 4 5 7]', 'linear', 'CategoricalVars', 1); x = m.Coefficients.Estimate;", "x", N(&[1.5, 2.0, 4.5])),
+    // ---- compose ----
+    ("x = compose(\"%.2f\", [pi exp(1)]);", "x", L(&["3.14", "2.72"])),
+    ("x = compose(\"%d: %s\", [1; 2], [\"a\"; \"b\"]);", "x", L(&["1: a", "2: b"])),
+    ("x = compose('%d %d', [1 2; 3 4]);", "x", L(&["1 2", "3 4"])),
+    ("x = compose(\"%d-%d\", [1 2 3]);", "x", L(&["1-2", "3-"])),
+    ("x = size(compose(\"%d\", [1 2; 3 4]));", "x", N(&[2.0, 2.0])),
+    ("x = compose(\"a\\tb\");", "x", T("a\tb")),
+    // ---- textscan ----
+    ("C = textscan(\"a,1\\nb,2\", \"%s %f\", \"Delimiter\", \",\"); x = C{1};", "x", L(&["a", "b"])),
+    ("C = textscan(\"a,1\\nb,2\", \"%s %f\", \"Delimiter\", \",\"); x = C{2};", "x", S((2, 1), &[1.0, 2.0])),
+    ("C = textscan(sprintf('1 2 3\\n4 5 6\\n'), '%f %f %f'); x = [C{:}];", "x", S((2, 3), &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0])),
+    ("C = textscan(sprintf('x;y\\n1;;3\\n4;5;6'), '%f %f %f', 'Delimiter', ';', 'HeaderLines', 1); x = [C{:}];", "x", N(&[1.0, 4.0, NAN, 5.0, 3.0, 6.0])),
+    ("C = textscan('1,,3', '%f %f %f', 'Delimiter', ',', 'EmptyValue', -1); x = [C{:}];", "x", N(&[1.0, -1.0, 3.0])),
+    ("C = textscan('10 20 30 40', '%d %*d'); x = double(C{1});", "x", N(&[10.0, 30.0])),
+    ("C = textscan('10 20', '%d'); x = class(C{1});", "x", T("int32")),
+    ("C = textscan('1 2', '%f32'); x = class(C{1});", "x", T("single")),
+    ("C = textscan('val=3.5 val=7', 'val=%f'); x = C{1};", "x", N(&[3.5, 7.0])),
+    ("C = textscan(sprintf('\"New York\",5\\nParis,6'), '%q %f', 'Delimiter', ','); x = C{1};", "x", L(&["New York", "Paris"])),
+    ("C = textscan('1 2 3 4 5', '%f', 3); x = C{1};", "x", N(&[1.0, 2.0, 3.0])),
+    ("C = textscan('1,2,NA,4', '%f', 'Delimiter', ',', 'TreatAsEmpty', 'NA'); x = C{1};", "x", N(&[1.0, 2.0, NAN, 4.0])),
+    ("C = textscan(sprintf('1 2 %% note\\n3 4'), '%f %f', 'CommentStyle', '%', 'CollectOutput', true); x = C{1};", "x", S((2, 2), &[1.0, 3.0, 2.0, 4.0])),
+    ("[C, x] = textscan('abc123', '%[a-c]%f');", "x", N(&[6.0])),
+    ("C = textscan('abc123', '%[a-c]%f'); x = C{1};", "x", L(&["abc"])),
+    ("C = textscan('1.5e3 -2 Inf nan', '%f'); x = C{1};", "x", N(&[1500.0, -2.0, f64::INFINITY, NAN])),
+    ("C = textscan(sprintf('1,2\\n3'), '%f %f', 'Delimiter', ','); x = [numel(C{1}) numel(C{2})];", "x", N(&[2.0, 1.0])), // the unfinished last row
 ];
 
 fn check(code: &str, var: &str, want: &Want) -> Result<(), String> {

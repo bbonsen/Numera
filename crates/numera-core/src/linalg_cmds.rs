@@ -296,10 +296,10 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "qz",
-        "[AA, BB, Q, Z] = qz(A, B) — generalized Schur (QZ) form: Q*A*Z = AA, Q*B*Z = BB, both upper triangular (complex);\n  the generalized eigenvalues are diag(AA) ./ diag(BB). qz(A, B, \"real\") keeps real A and B real: AA quasi-triangular.",
+        "[AA, BB, Q, Z] = qz(A, B) — generalized Schur (QZ) form: Q*A*Z = AA, Q*B*Z = BB, both upper triangular (complex);\n  the generalized eigenvalues are diag(AA) ./ diag(BB). qz(A, B, \"real\") keeps real A and B real: AA quasi-triangular.\n  [AA, BB, Q, Z, V, W] = qz(A, B) also gives the right and left generalized eigenvectors, in the order of the diagonal: A*V*diag(diag(BB)) = B*V*diag(diag(AA)) and diag(diag(BB))*W'*A = diag(diag(AA))*W'*B; each column is scaled so its largest component has |real| + |imag| = 1.",
         |_, a, nargout| {
-            if nargout > 4 {
-                return Err(Error::msg("qz gives at most four outputs here").hint("use [V, D] = eig(A, B) for the generalized eigenvectors"));
+            if nargout > 6 {
+                return Err(Error::msg("qz gives at most six outputs"));
             }
             let complex = match text(a.get(2)).as_deref() {
                 None | Some("complex") => true,
@@ -307,7 +307,14 @@ pub fn register(it: &mut Interpreter) {
                 Some(o) => return Err(Error::msg(format!("unknown option \"{o}\"")).hint("use \"complex\" or \"real\"")),
             };
             let (aa, bb, q, z) = linalg::qz(&cm(&a, 0)?, &cm(&a, 1)?, complex, true)?;
-            vals(vec![aa.to_value(), bb.to_value(), q.to_value(), z.to_value()], nargout)
+            let mut out = vec![aa.to_value(), bb.to_value(), q.to_value(), z.to_value()];
+            if nargout > 4 {
+                let f = crate::linalg_qz::Form { aa, bb, q, z };
+                let (v, w) = crate::linalg_qz::eigenvectors(&f);
+                out.push(v.to_value());
+                out.push(w.to_value());
+            }
+            vals(out, nargout)
         },
     );
     it.register(

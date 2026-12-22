@@ -98,6 +98,34 @@ const CASES: &[(&str, &str, Want)] = &[
     ("E = expm([0 1i; 1i 0]); D = E - [cos(1) 1i*sin(1); 1i*sin(1) cos(1)]; x = max(abs(D(:))) < 1e-14;", "x", B(&[1.0])),
     ("E = expm([1i*pi 0; 0 2]); x = [real(E(1, 1)) imag(E(1, 1)) E(2, 2)];", "x", N(&[-1.0, 0.0, 7.389_056_098_930_65])),
     ("A = [1+2i 3; -1i 2]; D = expm(A) * expm(-A) - eye(2); x = max(abs(D(:))) < 1e-12;", "x", B(&[1.0])),
+    // ---- qz eigenvectors: A*V*diag(BB) = B*V*diag(AA), diag(BB)*W'*A = diag(AA)*W'*B ----
+    ("A = [1 2 3; 4 5 6; 7 8 10]; B = [2 0 1; 1 3 0; 0 1 4]; [AA, BB, Q, Z, V, W] = qz(A, B); x = max(max(abs(A*V*diag(diag(BB)) - B*V*diag(diag(AA))))) < 1e-12;", "x", B(&[1.0])),
+    ("A = [1 2 3; 4 5 6; 7 8 10]; B = [2 0 1; 1 3 0; 0 1 4]; [AA, BB, Q, Z, V, W] = qz(A, B); x = max(max(abs(diag(diag(BB))*W'*A - diag(diag(AA))*W'*B))) < 1e-12;", "x", B(&[1.0])),
+    ("[AA, BB, Q, Z, V] = qz([2 0; 0 3], eye(2)); x = abs(V);", "x", N(&[1.0, 0.0, 0.0, 1.0])), // largest component 1
+    ("A = [0 1 0; -1 0 0; 0 0 2]; B = [1 0 0; 0 2 0; 1 0 1]; [AA, BB, Q, Z, V, W] = qz(A, B, 'real'); D = [eig(AA(1:2, 1:2), BB(1:2, 1:2)); AA(3, 3)/BB(3, 3)]; x = [max(max(abs(A*V - B*V*diag(D)))) max(max(abs(W'*A - diag(D)*W'*B)))] < 1e-12;", "x", B(&[1.0, 1.0])),
+    // ---- ordqz ----
+    ("[AA, BB, Q, Z] = qz([1 2; 0 3], eye(2)); [AAS, BBS] = ordqz(AA, BB, Q, Z, [0 1]); x = diag(AAS) ./ diag(BBS);", "x", N(&[3.0, 1.0])),
+    ("A = [1 2 3; 4 5 6; 7 8 10]; B = [2 0 1; 1 3 0; 0 1 4]; [AA, BB, Q, Z] = qz(A, B); [AAS, BBS, QS, ZS] = ordqz(AA, BB, Q, Z, 'udi'); x = [abs(diag(AAS) ./ diag(BBS)) < 1; max(max(abs(QS*A*ZS - AAS))) < 1e-12; max(max(abs(QS*B*ZS - BBS))) < 1e-12];", "x", N(&[1.0, 1.0, 0.0, 1.0, 1.0])),
+    // a real form: the 2×2 block (|λ| = 1.4036) moves ahead of 0.5085 and stays real
+    ("A = [3 1 0 0; 0 0 1 0; 0 -2 0 0; 1 0 0 0.5]; B = eye(4) + 0.1*diag([1 1 1], 1); [AA, BB, Q, Z] = qz(A, B, 'real'); [AAS, BBS, QS, ZS] = ordqz(AA, BB, Q, Z, 'udo'); x = [isreal(AAS); AAS(2, 1) == 0; AAS(3, 2) ~= 0; AAS(4, 3) == 0; BBS(3, 2) == 0; max(max(abs(QS*A*ZS - AAS))) < 1e-12; max(max(abs(QS*B*ZS - BBS))) < 1e-12; max(max(abs(QS*QS' - eye(4)))) < 1e-12];", "x", N(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])),
+    ("A = [3 1 0 0; 0 0 1 0; 0 -2 0 0; 1 0 0 0.5]; B = eye(4) + 0.1*diag([1 1 1], 1); [AA, BB, Q, Z] = qz(A, B, 'real'); [AAS, BBS] = ordqz(AA, BB, Q, Z, [1 2 3 3]); e = eig(AAS(1:2, 1:2), BBS(1:2, 1:2)); x = round(1e4*[abs(e); AAS(3, 3)/BBS(3, 3); AAS(4, 4)/BBS(4, 4)])/1e4;", "x", N(&[1.4036, 1.4036, 0.5085, 2.9943])),
+    // ---- intlinprog ----
+    ("x = intlinprog([-1; -2], [1 2], [2 1; 1 2], [4; 4], [], [], [0; 0], []);", "x", N(&[0.0, 2.0])),
+    ("[x, f] = intlinprog(-[10; 13; 7; 8; 9], 1:5, [5 6 3 4 4], 12, [], [], zeros(5, 1), ones(5, 1));", "x", N(&[1.0, 0.0, 1.0, 0.0, 1.0])), // knapsack
+    ("[x, x] = intlinprog(-[10; 13; 7; 8; 9], 1:5, [5 6 3 4 4], 12, [], [], zeros(5, 1), ones(5, 1));", "x", N(&[-26.0])),
+    ("[x, f] = intlinprog([-3; -2; -1], 3, [1 1 1], 7, [4 2 1], 12, zeros(3, 1), [Inf; Inf; 1]); x = f;", "x", N(&[-12.0])), // MATLAB's example
+    ("[x, f, x] = intlinprog([1; 1], [1 2], [-1 0; 0 -1], [-0.5; -0.5], [1 1], 1.5, [], [], [], optimoptions('intlinprog', 'Display', 'off'));", "x", N(&[-2.0])),
+    ("[x, f, e, o] = intlinprog([-1; -2], [1 2], [2 1; 1 2], [4; 4], [], [], [0; 0], []); x = [e o.absolutegap];", "x", N(&[1.0, 0.0])),
+    // ---- fminimax, fgoalattain (SQP: compared after rounding) ----
+    ("fun = @(x) [2*x(1)^2+x(2)^2-48*x(1)-40*x(2)+304; -x(1)^2-3*x(2)^2; x(1)+3*x(2)-18; -x(1)-x(2); x(1)+x(2)-8]; x = round(1e6*fminimax(fun, [0.1; 0.1]))/1e6;", "x", N(&[4.0, 4.0])), // MATLAB's example
+    ("fun = @(x) [2*x(1)^2+x(2)^2-48*x(1)-40*x(2)+304; -x(1)^2-3*x(2)^2; x(1)+3*x(2)-18; -x(1)-x(2); x(1)+x(2)-8]; [x, f, m] = fminimax(fun, [0.1; 0.1]); x = round(1e4*[f; m])/1e4;", "x", N(&[0.0, -64.0, -2.0, -8.0, 0.0, 0.0])),
+    ("x = round(1e8*fminimax(@(x) [x^2; (x - 2)^2], 0))/1e8;", "x", N(&[1.0])),
+    ("o = optimoptions('fminimax', 'AbsoluteMaxObjectiveCount', 2); x = round(1e6*fminimax(@(x) [x - 3; 1 - x], 0, [], [], [], [], [], [], [], o))/1e6;", "x", N(&[2.0])),
+    ("x = round(1e6*fminimax(@(x) [x^2; (x - 2)^2], 0, [], [], [], [], 1.5, []))/1e6;", "x", N(&[1.5])), // a bound
+    ("[x, f, x] = fgoalattain(@(x) [x(1)^2 + x(2)^2; (x(1) - 2)^2 + x(2)^2], [0; 0], [0; 0], [1; 1]); x = round(1e6*x)/1e6;", "x", N(&[1.0])),
+    ("x = round(1e6*fgoalattain(@(x) [x(1)^2 + x(2)^2; (x(1) - 2)^2 + x(2)^2], [0; 0.5], [0; 0], [1; 2]))/1e6;", "x", N(&[0.828427, 0.0])), // x(1) = 2*sqrt(2) - 2
+    ("[x, f, x] = fgoalattain(@(x) [x(1)^2 + x(2)^2; (x(1) - 2)^2 + x(2)^2], [0; 0.5], [0; 0], [1; 2]); x = round(1e6*x)/1e6;", "x", N(&[0.686292])), // (2*sqrt(2) - 2)^2
+    ("[x, f, x] = fgoalattain(@(x) [x(1)^2 + x(2)^2; (x(1) - 2)^2 + x(2)^2], [0; 0], [2; 2], [1; 1]); x = round(1e6*x)/1e6;", "x", N(&[-1.0])), // goals overachieved
 ];
 
 fn check(code: &str, var: &str, want: &Want) -> Result<(), String> {

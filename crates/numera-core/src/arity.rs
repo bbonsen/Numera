@@ -88,6 +88,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "sqrtm" | "logm" | "vander" | "compan" | "hilb" | "magic" => 1,
         "rcond" => 1,
         "ordschur" => 3,
+        "ordqz" => 5,
         "triu" | "tril" | "null" | "orth" | "rref" | "schur" | "hess" | "ldl" | "balance" | "funm" | "givens" | "subspace" | "lsqnonneg" | "toeplitz" | "hankel" => 2,
         "qr" | "qz" | "sylvester" | "linsolve" | "lsqminnorm" | "circshift" => 3,
         "linearize" => 5,
@@ -119,6 +120,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "lsqnonlin" => 5,
         "lsqcurvefit" => 7,
         "linprog" => 8,
+        "intlinprog" => 10,
+        "fminimax" => 10,
+        "fgoalattain" => 12,
         "quadprog" | "fmincon" => 10,
         "optimset" | "optimoptions" => return Some(None),
         "Inf" | "inf" | "NaN" | "nan" | "true" | "false" | "zeros" | "ones" | "eye" | "rand" | "randn" | "cell" | "strings" | "NaT" | "reshape" | "repmat" |
@@ -128,6 +132,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "quiver" | "figure" | "close" | "legend" | "axis" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
         | "char" | "containers.Map" | "global" | "persistent" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
         "blkdiag" | "kron" => return Some(None),
+        "compose" | "textscan" => return Some(None),
         _ => return None,
     }))
 }

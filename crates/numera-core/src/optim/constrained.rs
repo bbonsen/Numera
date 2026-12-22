@@ -4,7 +4,7 @@
 //! Bounds hold at every iterate, as with MATLAB's "sqp" algorithm.
 
 use super::lp::{active_set, Problem};
-use super::{col, dot, fd_jacobian, fmt, func_arg, mtv, mv, norm2, norm_inf, read_opts, scalar, st, text, to_matrix, Ctx};
+use super::{col, dot, fd_jacobian, fmt, func_arg, mtv, mv, norm2, norm_inf, read_opts, scalar, st, text, to_matrix, Attain, Ctx, Opts};
 use crate::error::{Error, Result};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
@@ -40,12 +40,72 @@ fn call_nonlcon(c: &mut Ctx, g: &Rc<Function>, x: &[f64], nargout: usize) -> Res
 }
 
 fn nonlin_values(c: &mut Ctx, g: Option<&Rc<Function>>, x: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
+    if let Some(at) = c.attain.take() {
+        let r = attain_values(c, &at, g, x);
+        c.attain = Some(at);
+        return r;
+    }
     let Some(g) = g else { return Ok((vec![], vec![])) };
     let r = call_nonlcon(c, g, x, 2)?;
     Ok((flat(r.first(), "c from nonlcon")?, flat(r.get(1), "ceq from nonlcon")?))
 }
 
+/// Goal attainment: the user's constraints on x, then F(x) − wγ − goal (and −F(x) − γ for
+/// the absolute values) on z = [x; γ].
+fn attain_values(c: &mut Ctx, at: &Attain, g: Option<&Rc<Function>>, z: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
+    let n = z.len() - 1;
+    let (mut ci, ce) = nonlin_values(c, g, &z[..n])?;
+    let f = c.vector(&z[..n])?;
+    ci.extend(attain_rows(at, &f, z[n])?);
+    Ok((ci, ce))
+}
+
+fn attain_rows(at: &Attain, f: &[f64], gamma: f64) -> Result<Vec<f64>> {
+    if f.len() != at.goal.len() {
+        return Err(Error::msg(format!("the function returned {} values but there are {} goals", f.len(), at.goal.len())));
+    }
+    let mut r: Vec<f64> = (0..f.len()).map(|i| f[i] - at.weight[i] * gamma - at.goal[i]).collect();
+    r.extend((0..at.abs.min(f.len())).map(|i| -f[i] - at.weight[i] * gamma + at.goal[i]));
+    Ok(r)
+}
+
+fn attain_nonlin(c: &mut Ctx, at: &Attain, g: Option<&Rc<Function>>, z: &[f64], lb: &[f64], ub: &[f64]) -> Result<Nonlin> {
+    let n = z.len() - 1;
+    let user = nonlin(c, g, &z[..n], &lb[..n], &ub[..n])?;
+    let (f, jf) = c.vector_jac(&z[..n], Some(&lb[..n]), Some(&ub[..n]))?;
+    let rows = attain_rows(at, &f, z[n])?;
+    let m = f.len();
+    let mi = user.ci.len();
+    let mut ji = Matrix::zeros(mi + rows.len(), n + 1);
+    for i in 0..mi {
+        for k in 0..n {
+            ji.set(i, k, user.ji.get(i, k));
+        }
+    }
+    for (r, i) in (0..m).chain(0..at.abs.min(m)).enumerate() {
+        let sign = if r < m { 1.0 } else { -1.0 };
+        for k in 0..n {
+            ji.set(mi + r, k, sign * jf.get(i, k));
+        }
+        ji.set(mi + r, n, -at.weight[i]);
+    }
+    let mut je = Matrix::zeros(user.ce.len(), n + 1);
+    for i in 0..user.ce.len() {
+        for k in 0..n {
+            je.set(i, k, user.je.get(i, k));
+        }
+    }
+    let mut ci = user.ci;
+    ci.extend(rows);
+    Ok(Nonlin { ci, ce: user.ce, ji, je })
+}
+
 fn nonlin(c: &mut Ctx, g: Option<&Rc<Function>>, x: &[f64], lb: &[f64], ub: &[f64]) -> Result<Nonlin> {
+    if let Some(at) = c.attain.take() {
+        let r = attain_nonlin(c, &at, g, x, lb, ub);
+        c.attain = Some(at);
+        return r;
+    }
     let n = x.len();
     let Some(gf) = g else {
         return Ok(Nonlin { ci: vec![], ce: vec![], ji: Matrix::zeros(0, n), je: Matrix::zeros(0, n) });
@@ -173,7 +233,25 @@ fn fmincon(it: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<Vec<V
         Some(_) => Some(func_arg(&a, 8, "nonlcon")?),
     };
     let opts = read_opts(a.get(9), "fmincon", n)?;
-    let mut c = Ctx::new(it, f, (x0.rows, x0.cols), opts, "fmincon");
+    sqp(it, f, (x0.rows, x0.cols), x0.data, p, nonlcon, opts, "fmincon", None)
+}
+
+/// The SQP iterations from x0; gives fmincon's outputs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sqp(
+    it: &mut Interpreter,
+    f: Rc<Function>,
+    shape: (usize, usize),
+    x0: Vec<f64>,
+    p: Problem,
+    nonlcon: Option<Rc<Function>>,
+    opts: Opts,
+    solver: &'static str,
+    attain: Option<Rc<Attain>>,
+) -> Result<Vec<Value>> {
+    let n = x0.len();
+    let mut c = Ctx::new(it, f, shape, opts, solver);
+    c.attain = attain;
     let (lb, ub) = (p.lb.clone(), p.ub.clone());
     if let Some(i) = (0..n).find(|&i| lb[i] > ub[i]) {
         let msg = format!("Exiting: the bounds are inconsistent: lb({}) > ub({})", i + 1, i + 1);
@@ -181,7 +259,7 @@ fn fmincon(it: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<Vec<V
         let e = crate::containers::empty();
         return Ok(vec![e.clone(), e.clone(), scalar(-2.0), st(vec![("message", text(&msg))]), e.clone(), e.clone(), e]);
     }
-    let mut x: Vec<f64> = (0..n).map(|i| x0.data[i].max(lb[i]).min(ub[i])).collect();
+    let mut x: Vec<f64> = (0..n).map(|i| x0[i].max(lb[i]).min(ub[i])).collect();
     let (mut fx, mut g) = c.scalar_grad(&x, Some(&lb), Some(&ub))?;
     if !fx.is_finite() {
         return Err(Error::msg("the objective at x0 must be finite and real"));

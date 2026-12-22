@@ -5,14 +5,11 @@
 //! a dimension is given; percentiles, `mode`, `skewness` and `kurtosis` skip NaN.
 
 use super::dist::{f_upper, tcdf, tinv};
-use super::{arg, mat, scal};
-use crate::containers::StructArray;
-use crate::data::{Column, Table};
+use super::{mat, scal};
 use crate::error::{Error, Result};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
 use crate::value::{fmt_num, Value};
-use std::rc::Rc;
 
 /// The default dimension: the first that is not 1.
 fn default_dim(m: &Matrix) -> usize {
@@ -157,19 +154,19 @@ fn variables(a: &[Value], name: &str) -> Result<(Matrix, Vec<Value>)> {
 }
 
 /// Least squares fit y ≈ X b with its statistics.
-struct Fit {
-    b: Vec<f64>,
-    se: Vec<f64>,
-    resid: Vec<f64>,
-    fitted: Vec<f64>,
-    h: Vec<f64>,
-    sse: f64,
-    sst: f64,
-    n: usize,
-    p: usize,
+pub(super) struct Fit {
+    pub b: Vec<f64>,
+    pub se: Vec<f64>,
+    pub resid: Vec<f64>,
+    pub fitted: Vec<f64>,
+    pub h: Vec<f64>,
+    pub sse: f64,
+    pub sst: f64,
+    pub n: usize,
+    pub p: usize,
 }
 
-fn least_squares(x: &Matrix, y: &[f64]) -> Result<Fit> {
+pub(super) fn least_squares(x: &Matrix, y: &[f64]) -> Result<Fit> {
     let (n, p) = (x.rows, x.cols);
     if y.len() != n {
         return Err(Error::msg(format!("y has {} values but X has {n} rows", y.len())));
@@ -199,17 +196,6 @@ fn least_squares(x: &Matrix, y: &[f64]) -> Result<Fit> {
         })
         .collect();
     Ok(Fit { b, se, resid, fitted, h, sse, sst, n, p })
-}
-
-fn with_intercept(x: &Matrix) -> Matrix {
-    let mut m = Matrix::zeros(x.rows, x.cols + 1);
-    for r in 0..x.rows {
-        m.set(r, 0, 1.0);
-        for c in 0..x.cols {
-            m.set(r, c + 1, x.get(r, c));
-        }
-    }
-    m
 }
 
 fn moving(name: &'static str, a: &[Value]) -> Result<Matrix> {
@@ -579,90 +565,5 @@ pub fn register(it: &mut Interpreter) {
             ])
         },
     );
-    it.register(
-        "fitlm",
-        "mdl = fitlm(X, y) — linear regression with an intercept; mdl = fitlm(T) uses the last table variable as the response.\n  Gives a struct: Coefficients (a table of Estimate, SE, tStat, pValue), Rsquared, RMSE, DFE, Fstat, pValue, Fitted, Residuals.\n  Add \"Intercept\", false to fit without the intercept",
-        |_, a, _| {
-            let mut intercept = true;
-            let mut data: Vec<Value> = Vec::new();
-            let mut i = 0;
-            while i < a.len() {
-                if let Some(s) = a[i].text() {
-                    if s.eq_ignore_ascii_case("intercept") {
-                        intercept = arg(&a, i + 1)?.is_true();
-                        i += 2;
-                        continue;
-                    }
-                    return Err(Error::msg(format!("unknown option \"{s}\"")).hint("the only option is \"Intercept\", true/false"));
-                }
-                data.push(a[i].clone());
-                i += 1;
-            }
-            let (x, y, mut names, yname) = match data.as_slice() {
-                [Value::Table(t)] => {
-                    let k = t.ncols();
-                    if k < 2 {
-                        return Err(Error::msg("the table needs predictor variables and a response (the last variable)"));
-                    }
-                    let mut x = Matrix::zeros(t.nrows(), k - 1);
-                    for c in 0..k - 1 {
-                        let v = t.numeric(&t.names[c])?;
-                        for (r, &val) in v.iter().enumerate() {
-                            x.set(r, c, val);
-                        }
-                    }
-                    (x, t.numeric(&t.names[k - 1])?.to_vec(), t.names[..k - 1].to_vec(), t.names[k - 1].clone())
-                }
-                [xv, yv] => {
-                    let x = xv.to_matrix()?;
-                    let x = if x.rows == 1 && x.cols > 1 { x.transpose() } else { x };
-                    let names = (1..=x.cols).map(|k| format!("x{k}")).collect();
-                    (x, yv.to_matrix()?.data, names, "y".to_string())
-                }
-                _ => return Err(Error::msg("use fitlm(X, y) or fitlm(T)")),
-            };
-            let design = if intercept {
-                names.insert(0, "(Intercept)".into());
-                with_intercept(&x)
-            } else {
-                x
-            };
-            let f = least_squares(&design, &y)?;
-            let (n, p) = (f.n as f64, f.p as f64);
-            let dfe = n - p;
-            let t: Vec<f64> = f.b.iter().zip(&f.se).map(|(b, s)| b / s).collect();
-            let pv: Vec<f64> = t.iter().map(|t| 2.0 * tcdf(-t.abs(), dfe)).collect();
-            let coef = Table::new(
-                vec!["Name".into(), "Estimate".into(), "SE".into(), "tStat".into(), "pValue".into()],
-                vec![Column::Str(names), Column::Num(f.b.clone()), Column::Num(f.se.clone()), Column::Num(t), Column::Num(pv)],
-            )?;
-            let sst = if intercept { f.sst } else { y.iter().map(|v| v * v).sum() };
-            let r2 = 1.0 - f.sse / sst;
-            let dfm = if intercept { p - 1.0 } else { p };
-            let adj = 1.0 - (1.0 - r2) * (n - if intercept { 1.0 } else { 0.0 }) / dfe;
-            let fstat = ((sst - f.sse) / dfm) / (f.sse / dfe);
-            let rsq = StructArray::scalar(vec![("Ordinary".into(), Value::scalar(r2)), ("Adjusted".into(), Value::scalar(adj))]);
-            let s = StructArray::scalar(vec![
-                ("Formula".into(), Value::Str(format!("{yname} ~ {}", if intercept { "1 + " } else { "" }.to_string() + &coef_names(&coef, intercept)))),
-                ("Coefficients".into(), Value::Table(Rc::new(coef))),
-                ("NumObservations".into(), Value::scalar(n)),
-                ("DFE".into(), Value::scalar(dfe)),
-                ("RMSE".into(), Value::scalar((f.sse / dfe).sqrt())),
-                ("Rsquared".into(), Value::Struct(Rc::new(rsq))),
-                ("SSE".into(), Value::scalar(f.sse)),
-                ("Fstat".into(), Value::scalar(fstat)),
-                ("pValue".into(), Value::scalar(f_upper(fstat, dfm, dfe))),
-                ("Fitted".into(), Value::Num(Matrix::col_vec(f.fitted))),
-                ("Residuals".into(), Value::Num(Matrix::col_vec(f.resid))),
-            ]);
-            Ok(vec![Value::Struct(Rc::new(s))])
-        },
-    );
 }
 
-fn coef_names(t: &Table, intercept: bool) -> String {
-    match &t.cols[0] {
-        Column::Str(v) => v.iter().skip(intercept as usize).cloned().collect::<Vec<_>>().join(" + "),
-        _ => String::new(),
-    }
-}
