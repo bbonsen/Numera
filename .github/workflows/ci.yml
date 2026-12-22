@@ -123,16 +123,13 @@ jobs:
   octave:
     name: Compare with GNU Octave
     runs-on: ubuntu-latest
-    # Reports only until the corpus is adjusted to Octave 8: in its first run 15 of 19 snippets
-    # matched; in the other four Octave stops at a function it lacks, or prints NA for NaN.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: GNU Octave
         run: |
           sudo apt-get update
-          # control and statistics: snippets name them on a `% octave-pkg:` line
-          sudo apt-get install -y --no-install-recommends octave octave-control octave-statistics
+          # control, signal and statistics: snippets name them on a `% octave-pkg:` line
+          sudo apt-get install -y --no-install-recommends octave octave-control octave-signal octave-statistics
           octave-cli --version | head -1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:

@@ -68,6 +68,11 @@ const SPECS: &[Spec] = &[
     spec("exprnd", None, "exprnd(mu) — exponential random numbers with mean mu; exprnd(mu, m, n, …) or exprnd(mu, [m n …]) give that size.", |it, a, _| random(it, &a, 1, Dist::Exponential)),
     spec("binornd", None, "binornd(n, p) — binomial random numbers: successes in n trials with probability p; binornd(n, p, m, k, …) or binornd(n, p, [m k …]) give that size.", |it, a, _| random(it, &a, 2, Dist::Binomial)),
     spec("poissrnd", None, "poissrnd(lambda) — Poisson random numbers with mean lambda; poissrnd(lambda, m, n, …) or poissrnd(lambda, [m n …]) give that size.", |it, a, _| random(it, &a, 1, Dist::Poisson)),
+    spec("gamrnd", None, "gamrnd(a, b) — gamma random numbers with shape a and scale b (mean a·b); gamrnd(a, b, m, n, …) or gamrnd(a, b, [m n …]) give that size.", |it, a, _| random(it, &a, 2, Dist::Gamma)),
+    spec("betarnd", None, "betarnd(a, b) — beta random numbers on [0, 1] (mean a/(a+b)); betarnd(a, b, m, n, …) or betarnd(a, b, [m n …]) give that size.", |it, a, _| random(it, &a, 2, Dist::Beta)),
+    spec("chi2rnd", None, "chi2rnd(nu) — chi-square random numbers with nu degrees of freedom; chi2rnd(nu, m, n, …) or chi2rnd(nu, [m n …]) give that size.", |it, a, _| random(it, &a, 1, Dist::ChiSquare)),
+    spec("trnd", None, "trnd(nu) — Student's t random numbers with nu degrees of freedom; trnd(nu, m, n, …) or trnd(nu, [m n …]) give that size.", |it, a, _| random(it, &a, 1, Dist::StudentT)),
+    spec("lognrnd", None, "lognrnd(mu, sigma) — lognormal random numbers: exp of normal numbers with mean mu and standard deviation sigma;\n  lognrnd(mu, sigma, m, n, …) or lognrnd(mu, sigma, [m n …]) give that size.", |it, a, _| random(it, &a, 2, Dist::LogNormal)),
     spec(
         "randsample",
         Some(4),
@@ -104,22 +109,22 @@ pub(crate) fn register(it: &mut Interpreter) {
 
 // ---------------------------------------------------------------- helpers
 
-fn arg(a: &[Value], i: usize) -> Result<&Value> {
+pub(crate) fn arg(a: &[Value], i: usize) -> Result<&Value> {
     a.get(i).ok_or_else(|| Error::msg(format!("missing argument {}", i + 1)))
 }
-fn mat(a: &[Value], i: usize) -> Result<Matrix> {
+pub(crate) fn mat(a: &[Value], i: usize) -> Result<Matrix> {
     arg(a, i)?.to_matrix()
 }
-fn num(m: Matrix) -> Value {
+pub(crate) fn num(m: Matrix) -> Value {
     Value::Num(m)
 }
-fn boolean(m: Matrix) -> Value {
+pub(crate) fn boolean(m: Matrix) -> Value {
     Value::Bool(m)
 }
 
 /// A dimension argument at `i` (1-based in the call, 0-based here), or the first dimension of
 /// `m` that is not 1.
-fn dim_at(a: &[Value], i: usize, m: &Matrix) -> Result<usize> {
+pub(crate) fn dim_at(a: &[Value], i: usize, m: &Matrix) -> Result<usize> {
     match a.get(i) {
         Some(v) if v.text().is_none() && !v.to_matrix().is_ok_and(|d| d.is_empty()) => {
             let d = v.as_scalar()?;
@@ -142,7 +147,7 @@ fn lines(dims: &[usize], dim: usize) -> (usize, usize, usize) {
 
 /// Each line along `dim` replaced by `f(line)`, which has `len` elements (the size of that
 /// dimension becomes `len`).
-fn map_lines(m: &Matrix, dim: usize, len: usize, mut f: impl FnMut(&[f64]) -> Vec<f64>) -> Matrix {
+pub(crate) fn map_lines(m: &Matrix, dim: usize, len: usize, mut f: impl FnMut(&[f64]) -> Vec<f64>) -> Matrix {
     let mut dims = m.dims();
     while dims.len() <= dim {
         dims.push(1);
@@ -163,13 +168,13 @@ fn map_lines(m: &Matrix, dim: usize, len: usize, mut f: impl FnMut(&[f64]) -> Ve
     Matrix::nd(&dims, out)
 }
 
-fn not_nan(v: &[f64]) -> Vec<f64> {
+pub(crate) fn not_nan(v: &[f64]) -> Vec<f64> {
     v.iter().copied().filter(|x| !x.is_nan()).collect()
 }
-fn mean(v: &[f64]) -> f64 {
+pub(crate) fn mean(v: &[f64]) -> f64 {
     v.iter().sum::<f64>() / v.len() as f64
 }
-fn median(v: &[f64]) -> f64 {
+pub(crate) fn median(v: &[f64]) -> f64 {
     if v.is_empty() {
         return f64::NAN;
     }
@@ -178,7 +183,7 @@ fn median(v: &[f64]) -> f64 {
     let n = s.len();
     if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
 }
-fn std_dev(v: &[f64]) -> f64 {
+pub(crate) fn std_dev(v: &[f64]) -> f64 {
     if v.len() < 2 {
         return 0.0;
     }
@@ -583,7 +588,7 @@ fn fillmissing(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
     Ok(out)
 }
 
-fn fill_line(v: &[f64], method: &str) -> Vec<f64> {
+pub(crate) fn fill_line(v: &[f64], method: &str) -> Vec<f64> {
     let known: Vec<usize> = (0..v.len()).filter(|&i| !v[i].is_nan()).collect();
     if known.is_empty() {
         return v.to_vec();
@@ -705,9 +710,14 @@ enum Dist {
     Exponential,
     Binomial,
     Poisson,
+    Gamma,
+    Beta,
+    ChiSquare,
+    StudentT,
+    LogNormal,
 }
 
-fn uniform(it: &mut Interpreter) -> f64 {
+pub(crate) fn uniform(it: &mut Interpreter) -> f64 {
     // the generator rand uses, so rng(seed) repeats these too
     let mut x = it.rng_state;
     x ^= x >> 12;
@@ -716,7 +726,7 @@ fn uniform(it: &mut Interpreter) -> f64 {
     it.rng_state = x;
     (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
 }
-fn std_normal(it: &mut Interpreter) -> f64 {
+pub(crate) fn std_normal(it: &mut Interpreter) -> f64 {
     let u1 = uniform(it).max(1e-300);
     let u2 = uniform(it);
     (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
@@ -724,7 +734,7 @@ fn std_normal(it: &mut Interpreter) -> f64 {
 
 /// The output size from the arguments after the parameters: none (the parameters' size),
 /// one vector, one n (n × n) or several sizes.
-fn size_args(a: &[Value]) -> Result<Option<Vec<usize>>> {
+pub(crate) fn size_args(a: &[Value]) -> Result<Option<Vec<usize>>> {
     let as_size = |x: f64| -> Result<usize> {
         if x < 0.0 || x.fract() != 0.0 || !x.is_finite() {
             return Err(Error::msg("sizes must be non-negative whole numbers"));
@@ -771,9 +781,59 @@ fn random(it: &mut Interpreter, a: &[Value], nparams: usize, dist: Dist) -> Resu
             }
             Dist::Binomial => binomial(it, p0, p1),
             Dist::Poisson => poisson(it, p0),
+            Dist::Gamma => {
+                if p0 <= 0.0 || p1 <= 0.0 || p0.is_nan() || p1.is_nan() { f64::NAN } else { p1 * gamma_unit(it, p0) }
+            }
+            Dist::Beta => {
+                if p0 <= 0.0 || p1 <= 0.0 || p0.is_nan() || p1.is_nan() {
+                    f64::NAN
+                } else {
+                    let x = gamma_unit(it, p0);
+                    x / (x + gamma_unit(it, p1))
+                }
+            }
+            Dist::ChiSquare => {
+                if p0 <= 0.0 || p0.is_nan() { f64::NAN } else { 2.0 * gamma_unit(it, p0 / 2.0) }
+            }
+            Dist::StudentT => {
+                if p0 <= 0.0 || p0.is_nan() {
+                    f64::NAN
+                } else {
+                    std_normal(it) / (2.0 * gamma_unit(it, p0 / 2.0) / p0).sqrt()
+                }
+            }
+            Dist::LogNormal => {
+                if p1 < 0.0 || p1.is_nan() { f64::NAN } else { (p0 + p1 * std_normal(it)).exp() }
+            }
         });
     }
     Ok(vec![num(Matrix::nd(&dims, out))])
+}
+
+/// A gamma random number with shape `a` and scale 1: Marsaglia and Tsang's method, with
+/// `gamma(a + 1) · u^(1/a)` for a shape below 1.
+pub(crate) fn gamma_unit(it: &mut Interpreter, a: f64) -> f64 {
+    if a < 1.0 {
+        let u = uniform(it).max(1e-300);
+        return gamma_unit(it, a + 1.0) * u.powf(1.0 / a);
+    }
+    let d = a - 1.0 / 3.0;
+    let c = 1.0 / (9.0 * d).sqrt();
+    loop {
+        let (mut x, mut v);
+        loop {
+            x = std_normal(it);
+            v = 1.0 + c * x;
+            if v > 0.0 {
+                break;
+            }
+        }
+        v = v * v * v;
+        let u = uniform(it);
+        if u < 1.0 - 0.0331 * x.powi(4) || u.max(1e-300).ln() < 0.5 * x * x + d * (1.0 - v + v.ln()) {
+            return d * v;
+        }
+    }
 }
 
 /// Successes in n trials: geometric waiting times between successes (n·p steps on average).
@@ -967,7 +1027,7 @@ fn metric_of(a: &[Value], at: usize) -> Result<impl Fn(&[f64], &[f64]) -> f64> {
     })
 }
 
-fn rows_of(m: &Matrix) -> Vec<Vec<f64>> {
+pub(crate) fn rows_of(m: &Matrix) -> Vec<Vec<f64>> {
     (0..m.rows).map(|r| (0..m.cols).map(|c| m.get(r, c)).collect()).collect()
 }
 

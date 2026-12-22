@@ -2,6 +2,7 @@
 % octave-pkg: control
 % check: dc pl zr dcs pls fb wg gm pm wp ys K dd pd pt dt big small fr ev
 % matlab: gm wg   (a gain margin at 0 rad/s: MATLAB reports Gm = 2 there, review CT-2)
+% matlab: ev   (the control package has freqresp but no evalfr)
 G = tf(1, [1 3 2]);
 dc = dcgain(G);
 pl = sort(pole(G));

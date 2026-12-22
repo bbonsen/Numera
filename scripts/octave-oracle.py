@@ -3,11 +3,17 @@
 
 Each snippet in crates/numera-core/tests/oracle/ names the variables to compare on a line
 `% check: a b c`. A line `% octave-pkg: control statistics` names Octave packages to load
-first (Numera has those functions built in). A line `% matlab: f` names variables where Octave is known to differ from
-MATLAB, and Numera follows MATLAB: their differences are shown but do not fail the run. The script appends code that prints each of them as one line,
-`name|class|size|values` (numbers with 15 significant digits), runs the result in both
-programs and compares the lines: name, class and size exactly, numbers to a relative
-1e-9. A snippet that stops with an error prints `error|` instead, in either program.
+first (Numera has those functions built in). A line `% matlab: f` names variables where Octave
+is known to differ from MATLAB, and Numera follows MATLAB: their differences are shown but do
+not fail the run.
+
+Each line of a snippet runs in its own `try`, so a function one program lacks costs only the
+variables that line sets. (A snippet with a multi-line block, such as `for`, `if` or `%{`, runs
+in one `try` as a whole.) A failing line prints `error|LINE|message`; the messages are shown,
+and the variables it would have set print as `name|missing`. The script then prints each
+checked variable as one line, `name|class|size|values` (numbers with 15 significant digits),
+and compares the two programs variable by variable: class and size exactly, numbers to a
+relative 1e-9. Octave's NA counts as NaN.
 
     scripts/octave-oracle.py                 compare Numera with Octave (both must be installed)
     scripts/octave-oracle.py --record        write Octave's lines to tests/oracle/expected/
@@ -46,27 +52,43 @@ def checked_names(src):
 
 
 def printer(name):
-    """Code that prints one variable as `name|class|size|values`."""
+    """Code that prints one variable as `name|class|size|values`, or `name|missing`."""
     v = name
     return (
+        f"if ~exist('{name}', 'var'), fprintf('{name}|missing\\n'); else\n"
         f"fprintf('%s|%s|%s|', '{name}', class({v}), mat2str(size({v})));\n"
         f"if ischar({v}), fprintf('%s', {v}(:)');\n"
         f"elseif isnumeric({v}) || islogical({v})\n"
         f"  fprintf('%.15g ', real(double({v}(:))));\n"
         f"  if ~isreal({v}), fprintf('i '); fprintf('%.15g ', imag(double({v}(:)))); end\n"
         f"end\n"
-        f"fprintf('\\n');\n"
+        f"fprintf('\\n'); end\n"
     )
 
 
+BLOCK = re.compile(r"^\s*(for|parfor|if|while|do|switch|try|function|unwind_protect)\b|%\{|\.\.\.\s*(%.*)?$")
+
+
+def catcher(line_no):
+    return (f"catch oracle_err__, fprintf('error|{line_no}|%s\\n', "
+            f"strrep(oracle_err__.message, char(10), ' ')); end\n")
+
+
 def wrapped(src, prelude=""):
-    body = src.rstrip() + "\n" + "".join(printer(n) for n in checked_names(src))
-    return prelude + "try\n" + body + "catch oracle_err__\n  fprintf('error|\\n');\nend\n"
+    lines = src.rstrip().splitlines()
+    if any(BLOCK.search(l) for l in lines):
+        body = "try\n" + "\n".join(lines) + "\n" + catcher(0)
+    else:
+        body = ""
+        for k, l in enumerate(lines, 1):
+            if l.strip() and not l.strip().startswith("%"):
+                body += f"try, {l}\n{catcher(k)}"
+    return prelude + body + "".join(printer(n) for n in checked_names(src))
 
 
 def octave_prelude(src):
     """`pkg load` lines for the packages a snippet names (Octave only)."""
-    return "".join(f"pkg load {p}\n" for p in names_on(src, "octave-pkg"))
+    return "".join(f"try, pkg('load', '{p}');\n{catcher(0)}" for p in names_on(src, "octave-pkg"))
 
 
 def run(cmd, src, stem, prelude=""):
@@ -84,11 +106,15 @@ def run(cmd, src, stem, prelude=""):
     return [l for l in lines if "|" in l]
 
 
+def as_number(t):
+    return math.nan if t == "NA" else float(t)
+
+
 def same_number(a, b):
     if a == b:
         return True
     try:
-        x, y = float(a), float(b)
+        x, y = as_number(a), as_number(b)
     except ValueError:
         return False
     if math.isnan(x) and math.isnan(y):
@@ -108,19 +134,33 @@ def same_line(a, b):
     return len(ta) == len(tb) and all(same_number(x, y) for x, y in zip(ta, tb))
 
 
-def compare(name, got, want, matlab):
+def by_name(lines):
+    """The variable lines by name, and the error lines."""
+    values, errors = {}, []
+    for l in lines:
+        name = l.split("|", 1)[0]
+        if name == "error":
+            errors.append(l)
+        else:
+            values[name] = l
+    return values, errors
+
+
+def compare(name, names, got, want, matlab):
+    (gv, ge), (wv, we) = by_name(got), by_name(want)
     diffs, known = [], []
-    for k in range(max(len(got), len(want))):
-        g = got[k] if k < len(got) else "(nothing)"
-        w = want[k] if k < len(want) else "(nothing)"
+    for n in names:
+        g, w = gv.get(n, "(nothing)"), wv.get(n, "(nothing)")
         if not same_line(g, w):
-            text = f"    Numera: {g}\n    Octave: {w}"
-            (known if g.split("|")[0] in matlab else diffs).append(text)
+            (known if n in matlab else diffs).append(f"    Numera: {g}\n    Octave: {w}")
+    print(f"{'DIFFERS' if diffs else 'same   '} {name}")
     if diffs:
-        print(f"DIFFERS {name}")
         print("\n".join(diffs))
-    else:
-        print(f"same    {name}")
+    for who, errors in (("Numera", ge), ("Octave", we)):
+        for e in errors:
+            _, line, msg = (e.split("|", 2) + ["", ""])[:3]
+            where = f"line {line}" if line != "0" else "the snippet"
+            print(f"  {who} error in {where}: {msg}")
     if known:
         print("  where Octave differs from MATLAB (not a failure):")
         print("\n".join(known))
@@ -167,7 +207,7 @@ def main():
                 want = [l.rstrip("\n") for l in f]
         else:
             want = run(octave, src, stem, octave_prelude(src))
-        ok &= compare(stem, run(numera, src, stem), want, set(names_on(src, "matlab")))
+        ok &= compare(stem, checked_names(src), run(numera, src, stem), want, set(names_on(src, "matlab")))
     sys.exit(0 if ok else 1)
 
 
