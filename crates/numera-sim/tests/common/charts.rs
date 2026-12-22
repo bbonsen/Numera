@@ -40,6 +40,29 @@ pub const PARALLEL: &str = r#"{"name":"par","dt":0.01,"t_end":2,"blocks":[
  {"id":"hits","type":"outport"},{"id":"b","type":"outport"}],
  "connections":[["p:1","hits"],["p:2","b"]]}"#;
 
+/// Transitions between parallel states: `A1 → B2` inside the parallel state P (which is
+/// exited and entered again; `log` records the order, the first exit resets it), and
+/// `X1 → Y2` between parallel top-level states (chart `q`).
+pub const CROSS: &str = r#"{"name":"cross","dt":0.01,"t_end":1,"blocks":[
+ {"id":"c","type":"chart","outputs":["log","nc"],"ts":0.1,
+  "states":[
+   {"name":"P","parallel":true,"entry":"log = log*16 + 8;","exit":"log = log*16 + 6;"},
+   {"name":"A","parent":"P","entry":"log = log*16 + 9;","exit":"log = log*16 + 2;"},
+   {"name":"A1","parent":"A","entry":"log = log*16 + 10;","exit":"log = log*16 + 1;"},
+   {"name":"A2","parent":"A"},
+   {"name":"B","parent":"P","entry":"log = log*16 + 11;","exit":"log = log*16 + 4;"},
+   {"name":"B1","parent":"B","exit":"log = log*16 + 3;"},
+   {"name":"B2","parent":"B","entry":"log = log*16 + 12;"},
+   {"name":"C","parent":"P","entry":"log = log*16 + 13;","exit":"log = 5;","during":"nc = nc + 1;"}],
+  "transitions":[{"from":"A1","to":"B2","after":0.2,"action":"log = log*16 + 7;"}]},
+ {"id":"q","type":"chart","outputs":["x","w"],"ts":0.1,"parallel":true,
+  "states":[
+   {"name":"X"},{"name":"X1","parent":"X","entry":"x = x + 1;"},{"name":"X2","parent":"X"},
+   {"name":"Y"},{"name":"Y1","parent":"Y"},{"name":"Y2","parent":"Y","entry":"w = w + 1;"}],
+  "transitions":[{"from":"X1","to":"Y2","after":0.3}]},
+ {"id":"log","type":"outport"},{"id":"nc","type":"outport"},{"id":"x","type":"outport"},{"id":"w","type":"outport"}],
+ "connections":[["c:1","log"],["c:2","nc"],["q:1","x"],["q:2","w"]]}"#;
+
 pub const BETWEEN: &str = r#"{"name":"send","dt":0.01,"t_end":1.5,"blocks":[
  {"id":"s","type":"chart","outputs":["sent"],"ts":0.1,"events":[{"name":"tick","scope":"output"}],
   "states":[{"name":"S"}],
@@ -128,6 +151,20 @@ pub fn reads(solver: &str) -> String {
         .replace("seen = seen + 1;", "seen = seen + 1;\\nz = scaled(2);")
         .replace(r#"{"id":"st","type":"outport"}"#, r#"{"id":"st","type":"outport"},{"id":"z","type":"outport"}"#)
         .replace(r#"["c:4","st"]"#, r#"["c:5","st"],["c:4","z"]"#)
+}
+
+/// Graphical functions with vector inputs and outputs that read the time: `mix` returns a
+/// vector and a scalar; in Hold it is called in place (`q = mix(q, -1)`).
+pub fn fnvec(solver: &str) -> String {
+    VECTORS
+        .replace("SOLVER", solver)
+        .replace(r#""outputs":["y","s","hi"],"sizes":{"u":3,"y":3}"#, r#""outputs":["y","s","hi","q","r"],"sizes":{"u":3,"y":3,"q":3},
+  "functions":[{"name":"mix","inputs":["x","k"],"outputs":["v","m"],"sizes":{"x":3,"v":3},"junctions":[{"name":"a"},{"name":"b"}],
+    "transitions":[{"from":"a","to":"b","action":"v = x * k + t;\nm = sum(x) + t;"}]}]"#)
+        .replace("seen = seen + 1;", "seen = seen + 1;\\n[q, r] = mix(u, 2);")
+        .replace(r#""during":"y(end) = y(end) + min(buf);""#, r#""during":"y(end) = y(end) + min(buf);\nq = mix(q, -1);""#)
+        .replace(r#"{"id":"st","type":"outport"}"#, r#"{"id":"st","type":"outport"},{"id":"q","type":"outport"},{"id":"r","type":"outport"}"#)
+        .replace(r#"["c:4","st"]"#, r#"["c:6","st"],["c:4","q"],["c:5","r"]"#)
 }
 
 /// Vector data: a 3-element input and output, a 4-element moving window, a vector

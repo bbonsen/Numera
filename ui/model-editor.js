@@ -2227,8 +2227,9 @@
     field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, false); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
     chartSettings(box, b, d);
   }
-  /** A chart's inputs or outputs: names, `name[3]` for a vector of 3 (kept in `sizes`). */
-  function sizedNames(box, b, d, k, label) {
+  /** A chart's (or a graphical function's: no diagram `d`) inputs or outputs: names,
+   *  `name[3]` for a vector of 3 (kept in `sizes`). */
+  function sizedNames(box, b, d, k, label, need = false) {
     const text = (b[k] || []).map((n) => (b.sizes?.[n] > 1 ? `${n}[${b.sizes[n]}]` : n)).join(", ");
     field(box, label, text, (s) => {
       const list = s.split(/[\s,]+/).filter(Boolean).map((x) => {
@@ -2238,13 +2239,14 @@
         return [m[1], m[2] ? +m[2] : 1];
       });
       if (new Set(list.map((x) => x[0])).size !== list.length) throw new Error("names must be distinct");
+      if (need && !list.length) throw new Error("at least one output");
       mutate(() => {
         b[k] = list.map((x) => x[0]);
         const other = k === "inputs" ? b.outputs || [] : b.inputs || [];
         const sizes = Object.fromEntries(Object.entries(b.sizes || {}).filter(([n]) => other.includes(n)));
         for (const [n, w] of list) if (w > 1) sizes[n] = w;
         setOrDelete(b, "sizes", Object.keys(sizes).length ? sizes : undefined);
-        prune(d);
+        if (d) prune(d);
       });
     }, { hint: "comma-separated; name[3] makes a vector of 3, indexed as name(k) in the code" });
   }
@@ -3541,7 +3543,11 @@
     return boxes;
   }
   const fnBox = (f) => ({ x: f.pos[0], y: f.pos[1], w: (f.size || [])[0] || FW, h: (f.size || [])[1] || FH });
-  const fnSignature = (f) => `${(f.outputs || []).length === 1 ? f.outputs[0] : `[${(f.outputs || []).join(", ")}]`} = ${f.name}(${(f.inputs || []).join(", ")})`;
+  const fnSignature = (f) => {
+    const sz = (n) => (f.sizes?.[n] > 1 ? `${n}[${f.sizes[n]}]` : n);
+    const outs = (f.outputs || []).map(sz);
+    return `${outs.length === 1 ? outs[0] : `[${outs.join(", ")}]`} = ${f.name}(${(f.inputs || []).map(sz).join(", ")})`;
+  };
   const stateOf = (c, name) => c.states.find((x) => x.name === name);
   /** Substates of the state named `name` (the top-level states for none). */
   const kidsOf = (c, name) => c.states.filter((x) => (x.parent || null) === (name || null));
@@ -3903,14 +3909,13 @@
         if (v !== f.name && fnOf(chart, v)) throw new Error("name already used");
         mutate(() => { renameCalls(chart, f.name, v); if (st.chartFn === f.name) st.chartFn = v; if (st.sel?.kind === "fn") st.sel.name = v; f.name = v; });
       }, { hint: "its calls in the chart's actions and guards are renamed too" });
-      const list = (k, label) => field(box, label, (f[k] || []).join(", "), (s) => { const v = names(s); if (k === "outputs" && !v.length) throw new Error("at least one output"); mutate(() => (f[k] = v)); });
-      list("inputs", "Inputs (names)");
-      list("outputs", "Outputs (names)");
+      sizedNames(box, f, null, "inputs", "Inputs (names)");
+      sizedNames(box, f, null, "outputs", "Outputs (names)", true);
       const js = (f.junctions || []).map((j) => [j.name, j.name]);
       if (js.length) field(box, "Start junction", f.start || js[0][0], (v) => mutate(() => { if (v === js[0][0]) delete f.start; else f.start = v; }), { options: js });
       const help = el("div", { class: "help" }, box);
-      help.innerHTML = `A flow of junctions: it starts at the start junction and at each junction takes the first segment whose guard holds, running its action; it returns at a junction where none does. Loops are allowed. The code sees the function's inputs, outputs and own variables, and reads (but does not change) the chart's inputs, outputs, variables and parameters; its own inputs and outputs are scalars. Call it from actions and guards as <code></code>.`;
-      help.querySelector("code").textContent = fnSignature(f);
+      help.innerHTML = `A flow of junctions: it starts at the start junction and at each junction takes the first segment whose guard holds, running its action; it returns at a junction where none does. Loops are allowed. The code sees the function's inputs, outputs and own variables, and reads (but does not change) the chart's inputs, outputs, variables and parameters and the time <code>t</code>. Its own inputs and outputs written as <code>x[3]</code> are vectors. Call it from actions and guards as <code></code>.`;
+      [...help.querySelectorAll("code")].pop().textContent = fnSignature(f);
       const row = el("div", { class: "row" }, box);
       if (!c.fn) el("button", { onclick: () => enterFn(f.name) }, row, "Open function");
       else el("button", { onclick: () => enterFn(null) }, row, "Back to the chart");

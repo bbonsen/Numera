@@ -806,7 +806,8 @@ pub struct ChartJunction {
 }
 
 /// A graphical function of a chart: a flow graph of junctions and transitions that computes
-/// `outputs` from `inputs` (scalars). It starts at the `start` junction (default: the first
+/// `outputs` from `inputs` (scalars, or vectors with a width in `sizes`), and reads the
+/// chart's inputs, outputs, variables and parameters and the time `t`. It starts at the `start` junction (default: the first
 /// one); at each junction the first segment whose `guard` holds is taken and its `action`
 /// runs; the function returns at a junction where no segment is taken. Actions and guards of
 /// the chart call it as `y = name(a, b)` (or `[y, z] = name(a, b)`).
@@ -817,6 +818,9 @@ pub struct ChartFunction {
     pub inputs: Vec<String>,
     #[serde(default)]
     pub outputs: Vec<String>,
+    /// Widths of the vector inputs and outputs, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sizes: BTreeMap<String, usize>,
     #[serde(default)]
     pub junctions: Vec<ChartJunction>,
     #[serde(default)]

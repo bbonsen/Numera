@@ -64,6 +64,28 @@ fn parallel_states_run_together_and_local_events_reach_them_in_the_same_hit() {
 
 
 #[test]
+fn transitions_between_parallel_states_leave_and_enter_their_parallel_parent() {
+    let r = sim(CROSS);
+    // exits C, B1, B, A1, A, P; the action; enters P, A, A1 (default), B, B2 (target), C
+    let want = [5, 3, 4, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13].iter().fold(0.0, |a, &k| a * 16.0 + k as f64);
+    assert_eq!(at(&r, "log", 0.2), want);
+    // later B2 (no exit action) is the active substate of B
+    let again = [5, 4, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13].iter().fold(0.0, |a, &k| a * 16.0 + k as f64);
+    assert_eq!(at(&r, "log", 1.0), again);
+    // A1 → B2 fires at 0.2, 0.4, … ; C, left at those hits, executes only at the others
+    assert_eq!(at(&r, "nc", 1.0), 5.0);
+    let tr = &r.charts["c"];
+    let k = tr.t.iter().rposition(|&t| t <= 0.4 + 1e-9).unwrap(); // the trace records changes
+    assert_eq!(tr.active[k], [0, 1, 2, 4, 6, 7]); // P, A, A1, B, B2, C
+    // between parallel top-level states: all are left and entered again
+    assert_eq!(at(&r, "x", 1.0), 4.0); // at the start, 0.3, 0.6, 0.9
+    assert_eq!(at(&r, "w", 1.0), 3.0);
+    let tr = &r.charts["q"];
+    let k = tr.t.iter().rposition(|&t| t <= 0.3 + 1e-9).unwrap(); // the trace records changes
+    assert_eq!(tr.active[k], [0, 1, 3, 5]); // X, X1, Y, Y2
+}
+
+#[test]
 fn output_events_reach_other_charts_at_once_one_execution_per_event() {
     let r = sim(BETWEEN);
     assert_eq!(at(&r, "ticks", 0.25), 0.0);
@@ -113,8 +135,6 @@ fn chart_structure_errors_are_reported() {
     };
     let err = |json: String| Compiled::new(&parse_model(&json).unwrap()).unwrap_err();
     let par = r#"[{"name":"A"},{"name":"B"}]"#;
-    let e = err(chart(par, r#"[{"from":"A","to":"B"}]"#, r#""parallel":true,"#));
-    assert!(e.contains("between parallel states"), "{e}");
     let e = err(chart(r#"[{"name":"A","parent":"B"},{"name":"B","parent":"A"}]"#, "[]", ""));
     assert!(e.contains("inside itself"), "{e}");
     let e = err(chart(r#"[{"name":"A","initial":"B"},{"name":"B"}]"#, "[]", ""));
@@ -228,6 +248,34 @@ fn graphical_functions_read_the_charts_inputs_and_variables() {
     let bad = reads("rk4").replace("v = buf(1) + seen;", "v = buf(1); seen = 0;");
     let err = parse_model(&bad).and_then(|m| numera_sim::simulate(&m)).unwrap_err();
     assert!(err.contains("assigns to `seen`") && err.contains("only reads the chart's"), "{err}");
+}
+
+#[test]
+fn graphical_functions_take_and_return_vectors_and_read_the_time() {
+    let r = sim(&fnvec("rk4"));
+    let a = |t: f64| (std::f64::consts::PI * t).sin();
+    // at t = 0.3 (Fill): q = u * 2 + t, r = sum(u) + t, u = [a(t), t / 2, -0.25]
+    let j = r.t.iter().position(|&t| (t - 0.3).abs() < 1e-9).unwrap();
+    assert_eq!(r.signals["st"][j], 1.0);
+    let u = [a(0.3), 0.15, -0.25];
+    for k in 0..3 {
+        let want = u[k] * 2.0 + 0.3;
+        assert!((r.signals[&format!("q[{}]", k + 1)][j] - want).abs() < 1e-12, "q[{}]", k + 1);
+    }
+    assert!((r.signals["r"][j] - (u.iter().sum::<f64>() + 0.3)).abs() < 1e-12);
+    // in Hold, called in place: q = -q + t at each execution
+    let h = r.signals["st"].iter().position(|&s| s == 2.0).expect("Hold is reached");
+    // (at the hit Hold is entered, q keeps its value; at the next hit, 0.1 later, it flips)
+    let next = r.t.iter().position(|&t| (t - (r.t[h] + 0.1)).abs() < 1e-9).unwrap();
+    assert_eq!(r.signals["st"][next], 2.0);
+    let (q0, q1) = (r.signals["q[1]"][h], r.signals["q[1]"][next]);
+    assert!((q1 - (-q0 + r.t[next])).abs() < 1e-12, "q = {q1}, want {}", -q0 + r.t[next]);
+    // a scalar where the function wants a vector is refused, naming the input
+    let bad = fnvec("rk4").replace("[q, r] = mix(u, 2);", "[q, r] = mix(s, 2);");
+    let err = parse_model(&bad).and_then(|m| numera_sim::simulate(&m)).unwrap_err();
+    assert!(err.contains("input `x`") && err.contains("3 element"), "{err}");
+    let err = numera_sim::generate_c(&parse_model(&bad).unwrap()).map(|_| ()).unwrap_err();
+    assert!(err.contains("vector of 3"), "{err}");
 }
 
 #[test]

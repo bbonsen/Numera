@@ -335,6 +335,7 @@ fn generated_c_matches_simulation_state_charts() {
             ("hier_deep", fixed(&HIERARCHY.replace("HISTORY", "deep"))),
             ("hier_shallow", fixed(&HIERARCHY.replace("HISTORY", "shallow"))),
             ("parallel", fixed(PARALLEL)),
+            ("cross", fixed(CROSS)),
             ("between", fixed(BETWEEN)),
             ("exact", EXACT.replace("SOLVER", solver).replace("EXACT", "true")),
             ("sampled", EXACT.replace("SOLVER", solver).replace("EXACT", "false")),
@@ -354,6 +355,7 @@ fn generated_c_matches_simulation_junctions_functions_vectors() {
             ("functions", FUNCTIONS.replace("SOLVER", solver)),
             ("vectors", VECTORS.replace("SOLVER", solver)),
             ("reads", reads(solver)),
+            ("fnvec", fnvec(solver)),
         ] {
             check_sil(&parse_model(&json).unwrap(), &format!("chart_{tag}_{solver}"));
         }
@@ -1121,6 +1123,16 @@ fn ga1_sample_hits_and_delays_agree_bit_for_bit() {
         }
     }
     assert_eq!(step_divisor(0.15, 0.1), None);
+    // a variable-step run that lands on the grid takes the same hits as a fixed-step one
+    for (ts, dt) in [(0.1, 0.01), (0.05, 0.001), (0.3, 0.1), (1.0, 0.25), (0.07, 0.01)] {
+        let d = step_divisor(ts, dt).unwrap();
+        let mut k = 0;
+        for step in 0..5000u64 {
+            let due = numera_sim::timing::is_due(k, ts, step as f64 * dt);
+            k += due as u64;
+            assert_eq!(due, is_hit(step, d), "ts = {ts}, dt = {dt}, step {step}");
+        }
+    }
     assert!(!is_hit(0, 0), "a continuous block has no sample hits");
     // variable delays: inside, at and beyond their bounds, NaN
     for case in 0..300 {
@@ -1157,8 +1169,11 @@ fn ga1_sample_hits_and_delays_agree_bit_for_bit() {
             calls += &format!("      printf(\"%a\\n\", (double)nm_delay({}, b, {n}, {}, 0.0));\n", lit(s), lit(dt));
             let r = ring_delay(s, &buf, dt, 0.0);
             want.push(r);
-            // the simulator's history read agrees to rounding (where the buffer still holds the samples)
+            // where the buffer still holds the samples, the simulator of a fixed-step run reads
+            // its history bit for bit as the C reads the buffer (an adaptive run, to rounding)
             if s >= t - (n as f64 - 2.0) * dt || s < 0.0 {
+                let h = numera_sim::engine::history_delay(&hist, s, 0.0, Some(dt));
+                assert_eq!(h.to_bits(), r.to_bits(), "s = {s}: history {h} against buffer {r}");
                 let h = numera_sim::engine::delayed(&hist, s, 0.0);
                 assert!((h - r).abs() <= 1e-12 * (1.0 + h.abs()), "s = {s}: history {h} against buffer {r}");
             }

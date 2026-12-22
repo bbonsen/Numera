@@ -22,7 +22,13 @@
 //!      running `entry` actions, then down to the default substates, or to the remembered ones
 //!      with a history junction). A transition leaves the source and enters the target below
 //!      their closest common parent, so a self-transition exits and re-enters its state. A
-//!      self-transition with `every` is internal: only its action runs.
+//!      self-transition with `every` is internal: only its action runs. A transition between
+//!      two parallel states (or states inside them) leaves their parallel parent and enters
+//!      it again, as in SCXML: all its substates are exited (the last listed first), the
+//!      action runs, and the parent is entered with the target's region on the way to the
+//!      target and the other regions in their default states; between parallel top-level
+//!      states, all top-level states are exited and entered so. The parallel substates not
+//!      yet executed in this pass then do not execute.
 //!    * If none fires, the state's `during` action runs and its active substates are executed
 //!      (parallel ones in the order listed).
 //! 3. Events sent with `send(name)`: a local event is processed after the current execution,
@@ -86,6 +92,9 @@ pub struct Tr {
     pub path: Vec<usize>,
     /// An internal `every` self-transition (only its action runs).
     pub internal: bool,
+    /// The transition goes between parallel top-level states: it exits all top-level states
+    /// and enters them again (`exit` and `path` then start below the top).
+    pub whole: bool,
 }
 
 /// What makes an `exact` chart execute between its sample hits.
@@ -111,6 +120,9 @@ pub struct GFn {
     pub name: String,
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
+    /// Widths of the inputs and of the outputs (1: a scalar).
+    pub in_w: Vec<usize>,
+    pub out_w: Vec<usize>,
     pub junctions: Vec<String>,
     pub start: usize,
     pub segs: Vec<Vec<(Option<String>, String, usize)>>,
@@ -453,7 +465,8 @@ impl ChartInfo {
         let send_names: HashSet<&str> = sendable.iter().map(|&j| events[j].name.as_str()).collect();
         // what each graphical function reads of the chart's data, itself or through the
         // functions it calls (those before it)
-        let data: Vec<&String> = inputs.iter().chain(outputs.iter()).chain(d.variables.keys()).collect();
+        let time = "t".to_string();
+        let data: Vec<&String> = std::iter::once(&time).chain(inputs.iter()).chain(outputs.iter()).chain(d.variables.keys()).collect();
         let mut reads: Vec<Vec<String>> = Vec::new();
         for (fi, f) in d.functions.iter().enumerate() {
             let code: Vec<&str> = f.transitions.iter().flat_map(|t| [t.guard.as_deref().unwrap_or(""), t.action.as_deref().unwrap_or("")]).collect();
@@ -502,6 +515,15 @@ impl ChartInfo {
             if f.junctions.is_empty() {
                 return Err(fe("it needs at least one junction".into()));
             }
+            for (n, &w) in &f.sizes {
+                if !f.inputs.contains(n) && !f.outputs.contains(n) {
+                    return Err(fe(format!("`sizes` gives a width for `{n}`, which is not an input or an output")));
+                }
+                if w == 0 {
+                    return Err(fe(format!("the width of `{n}` must be at least 1")));
+                }
+            }
+            let fw = |n: &String| f.sizes.get(n).copied().unwrap_or(1);
             let jn: Vec<String> = f.junctions.iter().map(|j| j.name.clone()).collect();
             let mut seen = HashSet::new();
             if let Some(dup) = jn.iter().find(|n| n.trim().is_empty() || !seen.insert(n.as_str())) {
@@ -549,7 +571,7 @@ impl ChartInfo {
                 }
                 segs[jix(&t.from)?].push((guard, action, jix(&t.to)?));
             }
-            funcs.push(GFn { name: f.name.clone(), inputs: f.inputs.clone(), outputs: f.outputs.clone(), junctions: jn, start, segs, reads: reads[fi].clone() });
+            funcs.push(GFn { name: f.name.clone(), inputs: f.inputs.clone(), outputs: f.outputs.clone(), in_w: f.inputs.iter().map(fw).collect(), out_w: f.outputs.iter().map(fw).collect(), junctions: jn, start, segs, reads: reads[fi].clone() });
         }
         // nodes: the states, then the junctions (index n + 1 + j)
         let jn: Vec<&str> = d.junctions.iter().map(|j| j.name.as_str()).collect();
@@ -647,17 +669,28 @@ impl ChartInfo {
             // closest common parent: the deepest proper ancestor of both
             let af = ancestors(from);
             let at = ancestors(to);
-            let lca = *af[1..].iter().find(|a| at[1..].contains(a)).expect("the top is a common ancestor");
-            let exit = af[af.iter().position(|&a| parent_of(&parent, a, root) == lca).unwrap()];
-            let ti = at.iter().position(|&a| parent_of(&parent, a, root) == lca).unwrap();
-            let path: Vec<usize> = at[..=ti].iter().rev().copied().collect();
+            let mut lca = *af[1..].iter().find(|a| at[1..].contains(a)).expect("the top is a common ancestor");
+            let below = |lca: usize| {
+                let exit = af[af.iter().position(|&a| parent_of(&parent, a, root) == lca).unwrap()];
+                let ti = at.iter().position(|&a| parent_of(&parent, a, root) == lca).unwrap();
+                (exit, at[..=ti].iter().rev().copied().collect::<Vec<usize>>())
+            };
+            let (mut exit, mut path) = below(lca);
+            // between parallel states: leave their parallel parent and enter it again (the
+            // other regions enter their default states), or all top-level states
+            let mut whole = false;
             if par[lca] && exit != path[0] {
-                return Err(e(format!("{label} goes between parallel states, which are active together")));
+                if lca == root {
+                    whole = true;
+                } else {
+                    lca = parent_of(&parent, lca, root);
+                    (exit, path) = below(lca);
+                }
             }
             let internal = first.slot.is_some() && from == to && p.len() == 1;
             let guards = p.iter().filter_map(|&k| segs[k].guard.clone()).collect();
             let action = p.iter().map(|&k| segs[k].action.as_str()).filter(|a| !a.trim().is_empty()).collect::<Vec<_>>().join("\n");
-            trans.push(Tr { from, to, event: first.event, after: transitions[p[0]].after, every: transitions[p[0]].every, slot: first.slot, guards, action, label, exit, path, internal });
+            trans.push(Tr { from, to, event: first.event, after: transitions[p[0]].after, every: transitions[p[0]].every, slot: first.slot, guards, action, label, exit, path, internal, whole });
         }
         let in_events: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope == EventScope::Input).collect();
         let out_events: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope == EventScope::Output).collect();
@@ -910,8 +943,11 @@ fn guard_code(guards: &[String]) -> String {
 /// The body of graphical function f in Numera: a loop over its junctions.
 fn function_code(f: &GFn, params: &[(String, Vec<f64>)]) -> String {
     let mut c = String::new();
-    for o in &f.outputs {
-        let _ = writeln!(c, "{o} = 0;");
+    for (i, w) in f.inputs.iter().zip(&f.in_w) {
+        let _ = writeln!(c, "if numel({i}) ~= {w}\n  error('the input `{i}` of the graphical function `{}` must have {w} element(s)');\nend", f.name);
+    }
+    for (o, w) in f.outputs.iter().zip(&f.out_w) {
+        let _ = writeln!(c, "{o} = {};", if *w == 1 { "0".to_string() } else { format!("zeros({w}, 1)") });
     }
     for (p, v) in params {
         let vals: Vec<String> = v.iter().map(|x| format!("{x:?}")).collect();
@@ -999,6 +1035,9 @@ struct Exec<'a> {
     present: Vec<bool>,
     /// Events sent during this pass, by event index.
     sent: Vec<f64>,
+    /// Parallel states (and the top) left during this pass: their remaining substates do not
+    /// execute, even when a transition entered them again.
+    left: Vec<bool>,
 }
 
 impl Exec<'_> {
@@ -1028,6 +1067,7 @@ impl Exec<'_> {
     }
     fn step(&mut self) -> Result<(), String> {
         let root = self.info.root();
+        self.left.iter_mut().for_each(|l| *l = false);
         if self.st[0] == 0.0 {
             self.st[0] = 1.0;
             return self.enter_children(root, false);
@@ -1038,7 +1078,7 @@ impl Exec<'_> {
         let info = self.info;
         if info.parallel[c] {
             for &k in &info.children[c] {
-                if !self.active(c) {
+                if !self.active(c) || self.left[c] {
                     break;
                 }
                 if self.active(k) {
@@ -1092,6 +1132,18 @@ impl Exec<'_> {
             self.st[info.off_counter(tr.slot.unwrap())] += 1.0;
             return self.act(&self.fns.action[j]);
         }
+        if tr.whole {
+            let root = info.root();
+            self.left[root] = true;
+            for &k in info.children[root].iter().rev() {
+                self.exit_state(k)?;
+            }
+            self.act(&self.fns.action[j])?;
+            for &k in &info.children[root] {
+                if k == tr.path[0] { self.enter_path(&tr.path, 0)? } else { self.enter_default(k, false)? }
+            }
+            return Ok(());
+        }
         self.exit_state(tr.exit)?;
         self.act(&self.fns.action[j])?;
         self.enter_path(&tr.path, 0)
@@ -1102,6 +1154,7 @@ impl Exec<'_> {
             return Ok(());
         }
         if info.parallel[s] {
+            self.left[s] = true;
             for &k in info.children[s].iter().rev() {
                 self.exit_state(k)?;
             }
@@ -1191,7 +1244,7 @@ pub fn execute(info: &ChartInfo, fns: &ChartFns, host: &mut Host, st: &mut [f64]
         }
         st[info.off_prev(j)] = evs[j];
     }
-    let mut x = Exec { info, fns, host, st, ins, t, present, sent: vec![0.0; info.events.len()] };
+    let mut x = Exec { info, fns, host, st, ins, t, present, sent: vec![0.0; info.events.len()], left: vec![false; info.root() + 1] };
     let mut passes = 0;
     loop {
         x.sent.iter_mut().for_each(|v| *v = 0.0);
@@ -1242,8 +1295,9 @@ fn c_env(info: &ChartInfo, fprefix: &str) -> (HashSet<String>, HashMap<String, u
         .funcs
         .iter()
         .map(|f| {
-            let vec_in = f.reads.iter().map(|n| vectors.contains_key(n)).chain(f.inputs.iter().map(|_| false)).collect();
-            (fn_var(&f.name), CFunc { c_name: format!("{fprefix}{}", f.name), n_in: f.reads.len() + f.inputs.len(), n_out: f.outputs.len(), vec_in })
+            let vec_in = f.reads.iter().map(|n| vectors.contains_key(n)).chain(f.in_w.iter().map(|&w| w > 1)).collect();
+            let in_w = f.reads.iter().map(|_| 0).chain(f.in_w.iter().map(|&w| if w > 1 { w } else { 0 })).collect();
+            (fn_var(&f.name), CFunc { c_name: format!("{fprefix}{}", f.name), n_in: f.reads.len() + f.inputs.len(), n_out: f.outputs.len(), vec_in, in_w, out_w: f.out_w.clone() })
         })
         .collect();
     (known, vectors, funcs)
@@ -1310,8 +1364,14 @@ pub fn emit_c_functions(info: &ChartInfo, id: &str, fprefix: &str) -> Result<Str
     }
     for f in info.funcs.iter().zip(&used).filter(|(_, u)| **u).map(|(f, _)| f) {
         let what = format!("{id}: graphical function `{}`", f.name);
-        let mut known: HashSet<String> = f.reads.iter().chain(&f.inputs).chain(&f.outputs).cloned().collect();
+        // the time is `t` in C, not a variable
+        let mut known: HashSet<String> = f.reads.iter().filter(|n| *n != "t").chain(&f.inputs).chain(&f.outputs).cloned().collect();
         let mut vectors: HashMap<String, usize> = f.reads.iter().filter_map(|n| all_vectors.get(n).map(|&w| (n.clone(), w))).collect();
+        for (n, &w) in f.inputs.iter().zip(&f.in_w).chain(f.outputs.iter().zip(&f.out_w)) {
+            if w > 1 {
+                vectors.insert(n.clone(), w);
+            }
+        }
         for (p, v) in &info.params {
             known.insert(p.clone());
             if v.len() > 1 {
@@ -1335,13 +1395,21 @@ pub fn emit_c_functions(info: &ChartInfo, id: &str, fprefix: &str) -> Result<Str
         }
         known.extend(locals.iter().cloned());
         let tr = CTranslator { known: &known, what: &what, vectors: &vectors, funcs: &funcs };
-        let mut args: Vec<String> = f.reads.iter().map(|n| if vectors.contains_key(n) { format!("const real_t *v_{n}") } else { format!("const real_t v_{n}") }).collect();
-        args.extend(f.inputs.iter().map(|n| format!("real_t v_{n}")));
-        args.extend((1..f.outputs.len()).map(|k| format!("real_t *nm_o{k}")));
+        let mut args: Vec<String> = f.reads.iter().map(|n| match n.as_str() {
+            "t" => "const real_t t".to_string(),
+            _ if vectors.contains_key(n) => format!("const real_t *v_{n}"),
+            _ => format!("const real_t v_{n}"),
+        }).collect();
+        args.extend(f.inputs.iter().zip(&f.in_w).map(|(n, &w)| if w > 1 { format!("const real_t *v_{n}") } else { format!("real_t v_{n}") }));
+        args.extend((0..f.outputs.len()).filter(|&k| k > 0 || f.out_w[0] > 1).map(|k| format!("real_t *nm_o{k}")));
         let args = if args.is_empty() { "void".to_string() } else { args.join(", ") };
         let _ = writeln!(s, "/* {id}: graphical function {} */\nstatic real_t {fprefix}{}({args})\n{{", f.name, f.name);
-        for n in f.outputs.iter().chain(&locals) {
-            let _ = writeln!(s, "    real_t v_{n} = 0.0; (void)v_{n};");
+        for (n, w) in f.outputs.iter().zip(&f.out_w).chain(locals.iter().zip(std::iter::repeat(&1))) {
+            if *w > 1 {
+                let _ = writeln!(s, "    real_t v_{n}[{w}] = {{0.0}}; (void)v_{n};");
+            } else {
+                let _ = writeln!(s, "    real_t v_{n} = 0.0; (void)v_{n};");
+            }
         }
         for (name, v) in &info.params {
             if v.len() == 1 {
@@ -1371,10 +1439,19 @@ pub fn emit_c_functions(info: &ChartInfo, id: &str, fprefix: &str) -> Result<Str
             let _ = writeln!(s, "        }}");
         }
         let _ = writeln!(s, "        nm_j = nm_k;\n    }}");
-        for (k, o) in f.outputs.iter().enumerate().skip(1) {
-            let _ = writeln!(s, "    if (nm_o{k}) *nm_o{k} = v_{o};");
+        for (k, o) in f.outputs.iter().enumerate() {
+            let w = f.out_w[k];
+            if w > 1 {
+                let _ = writeln!(s, "    if (nm_o{k}) {{ int i; for (i = 0; i < {w}; ++i) nm_o{k}[i] = v_{o}[i]; }}");
+            } else if k > 0 {
+                let _ = writeln!(s, "    if (nm_o{k}) *nm_o{k} = v_{o};");
+            }
         }
-        let _ = writeln!(s, "    return v_{};\n}}\n", f.outputs[0]);
+        if f.out_w[0] > 1 {
+            let _ = writeln!(s, "    return 0.0;\n}}\n");
+        } else {
+            let _ = writeln!(s, "    return v_{};\n}}\n", f.outputs[0]);
+        }
     }
     Ok(s)
 }
@@ -1406,7 +1483,7 @@ impl Emit<'_> {
         }
         if info.parallel[c] {
             for &k in kids {
-                let cond = if c == info.root() { format!("{} != 0.0", self.active(k)) } else { format!("{} != 0.0 && {} != 0.0", self.active(c), self.active(k)) };
+                let cond = if c == info.root() { format!("!nm_l{c} && {} != 0.0", self.active(k)) } else { format!("{} != 0.0 && !nm_l{c} && {} != 0.0", self.active(c), self.active(k)) };
                 let _ = writeln!(s, "{pad}if ({cond}) {{  /* {} */", self.name(k));
                 self.exec_state(k, ind + 1, s)?;
                 let _ = writeln!(s, "{pad}}}");
@@ -1455,6 +1532,16 @@ impl Emit<'_> {
             if t.internal {
                 let _ = writeln!(s, "{pad2}XD[{}] += 1.0;", p + info.off_counter(t.slot.unwrap()));
                 self.action(&t.action, &format!("action of {what}"), ind + 1, s)?;
+            } else if t.whole {
+                let root = info.root();
+                let _ = writeln!(s, "{pad2}nm_l{root} = 1;");
+                for &k in info.children[root].iter().rev() {
+                    self.exit_state(k, ind + 1, s)?;
+                }
+                self.action(&t.action, &format!("action of {what}"), ind + 1, s)?;
+                for &k in &info.children[root] {
+                    if k == t.path[0] { self.enter_path(&t.path, 0, ind + 1, s)? } else { self.enter_default(k, false, ind + 1, s)? }
+                }
             } else {
                 self.exit_state(t.exit, ind + 1, s)?;
                 self.action(&t.action, &format!("action of {what}"), ind + 1, s)?;
@@ -1472,6 +1559,9 @@ impl Emit<'_> {
         let info = self.info;
         let pad = "    ".repeat(ind);
         let _ = writeln!(s, "{pad}if ({} != 0.0) {{  /* exit {} */", self.active(st), self.name(st));
+        if info.parallel[st] && !info.children[st].is_empty() {
+            let _ = writeln!(s, "{pad}    nm_l{st} = 1;");
+        }
         let kids: Vec<usize> = if info.parallel[st] { info.children[st].iter().rev().copied().collect() } else { info.children[st].clone() };
         for k in kids {
             self.exit_state(k, ind + 1, s)?;
@@ -1612,9 +1702,16 @@ pub fn emit_c(info: &ChartInfo, id: &str, base: usize, ins: &[String], evs: &[St
         .chain(info.events.iter().map(|e| format!("(void)e_{}; ", e.name)))
         .collect();
     let _ = writeln!(s, "{pad}    (void)eps; (void)nm_g; (void)nm_sn; (void)nm_q; (void)nm_qh; {voids}");
+    let pars: Vec<usize> = (0..=info.root()).filter(|&c| info.parallel[c] && !info.children[c].is_empty()).collect();
+    for &c in &pars {
+        let _ = writeln!(s, "{pad}    int nm_l{c} = 0;\n{pad}    (void)nm_l{c};");
+    }
     let _ = writeln!(s, "{pad}    for (nm_pass = 0; ; ++nm_pass) {{");
     let ind = indent + 2;
     let pad2 = "    ".repeat(ind);
+    for &c in &pars {
+        let _ = writeln!(s, "{pad2}nm_l{c} = 0;");
+    }
     let _ = writeln!(s, "{pad2}if (XD[{p}] == 0.0) {{");
     let _ = writeln!(s, "{pad2}    XD[{p}] = 1.0;");
     em.enter_children(info.root(), false, ind + 1, &mut s)?;

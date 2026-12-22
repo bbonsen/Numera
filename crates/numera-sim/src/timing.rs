@@ -3,12 +3,14 @@
 //!
 //! * A discrete block with sample time `ts` runs every [`step_divisor`] steps of a
 //!   fixed-step run: [`is_hit`] in the simulator, [`c_hit`] in C (the step counter `K`).
+//!   A variable-step run lands on its sample hits: hit k is at [`hit_time`] and is taken
+//!   when [`is_due`] at the step's time; on a fixed grid this agrees with [`is_hit`].
 //! * A transport or variable delay keeps [`delay_len`] samples in C; a variable delay is
 //!   held within its bounds by [`variable_delay`] and by [`C_VDELAY`] in C.
-//! * [`ring_delay`] reads such a buffer as [`C_DELAY`] does, with the same operations in the
-//!   same order. The simulator itself reads its delays from a time-stamped history
-//!   ([`crate::engine::delayed`]), which also serves the adaptive solvers; on a fixed-step
-//!   run the two agree to rounding.
+//! * [`grid_delay`] reads a signal sampled every `dt` at a past time as [`C_DELAY`] does,
+//!   with the same operations in the same order: from a ring buffer ([`ring_delay`]), and in
+//!   the simulator of a fixed-step run from its time-stamped history (the adaptive solvers,
+//!   whose samples are not on a grid, use [`crate::engine::delayed`]).
 //!
 //! `tests/sil.rs` compiles the C on random arguments and compares it bit for bit.
 
@@ -23,6 +25,17 @@ pub fn step_divisor(ts: f64, dt: f64) -> Option<u64> {
 /// (0: a continuous block, never)?
 pub fn is_hit(step: u64, div: u64) -> bool {
     div > 0 && step.is_multiple_of(div)
+}
+
+/// The time of sample hit `k` (counted from 0) of a block with sample time `ts`.
+pub fn hit_time(k: u64, ts: f64) -> f64 {
+    k as f64 * ts
+}
+
+/// Is sample hit `k` of a block with sample time `ts` due at time `t` (to a relative 1e-9 of
+/// `ts`)? A variable-step run, which lands on [`hit_time`], counts `k` up when it is.
+pub fn is_due(k: u64, ts: f64, t: f64) -> bool {
+    (hit_time(k, ts) - t).abs() <= 1e-9 * ts
 }
 
 /// [`is_hit`] in C, for the step counter `K`.
@@ -53,18 +66,23 @@ pub const C_VDELAY: &str = r#"static real_t nm_vdelay(real_t d, real_t lo, real_
 }
 "#;
 
-/// The value at time `s` of a signal sampled every `dt` from 0 into the ring buffer `buf`
-/// (sample k at `buf[k % n]`), interpolated linearly; `initial` before 0.
-pub fn ring_delay(s: f64, buf: &[f64], dt: f64, initial: f64) -> f64 {
+/// The value at time `s` of a signal sampled every `dt` from 0, interpolated linearly
+/// between samples j and j + 1 (`sample(j)`, `None` when not kept); `initial` before 0.
+pub fn grid_delay(s: f64, dt: f64, initial: f64, sample: impl Fn(i64) -> Option<f64>) -> Option<f64> {
     if s < 0.0 {
-        return initial;
+        return Some(initial);
     }
-    let n = buf.len() as i64;
     let p = s / dt;
     let j = p.floor() as i64;
     let f = p - j as f64;
-    let a = buf[(j % n) as usize];
-    a + f * (buf[((j + 1) % n) as usize] - a)
+    let a = sample(j)?;
+    Some(a + f * (sample(j + 1)? - a))
+}
+
+/// [`grid_delay`] from the ring buffer `buf` (sample k at `buf[k % n]`), as in C.
+pub fn ring_delay(s: f64, buf: &[f64], dt: f64, initial: f64) -> f64 {
+    let n = buf.len() as i64;
+    grid_delay(s, dt, initial, |j| Some(buf[(j % n) as usize])).expect("a ring buffer keeps every sample")
 }
 
 /// [`ring_delay`] in C, and the same after a restart at `from` (a delay in a subsystem that
