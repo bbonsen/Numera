@@ -5,7 +5,7 @@ members = ["crates/*"]
 default-members = ["crates/numera-core", "crates/numera-sym", "crates/numera-sim", "crates/numera-data", "crates/numera-mcp", "crates/numera-kernel", "crates/numera-doc", "crates/numera-cli"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
