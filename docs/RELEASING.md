@@ -13,7 +13,9 @@ build:
 | Linux (x64) | `.AppImage`, `.deb`, `.rpm` | `numera-<version>-x86_64-unknown-linux-gnu.tar.gz` |
 
 Every release also gets `SHA256SUMS.txt` (the SHA-256 of every asset) and, when a GPG key is
-configured, `SHA256SUMS.txt.asc`.
+configured, `SHA256SUMS.txt.asc`. With the update-signing key configured it also gets the
+desktop app's updater artifacts with their `.sig` files and `latest.json`, the update manifest
+(see *Automatic updates* below).
 
 ## Signing: what happens with and without certificates
 
@@ -28,6 +30,7 @@ signature, so it opens after *Open Anyway* instead of being reported as damaged.
 | Apple certificate + notarization | also notarizes the app, dmg and CLI and staples the tickets to the app and dmg | opens normally |
 | Windows PFX or Azure Trusted Signing | signs `numera-app.exe`, the NSIS installer, the MSI and `numera.exe` with a timestamp | publisher name shown; SmartScreen warnings fade as the certificate gains reputation |
 | GPG key | signs `SHA256SUMS.txt` | anyone can check checksums against your public key |
+| update-signing key (+ its public key in `tauri.conf.json`) | signs the updater artifacts and publishes `latest.json` | the desktop app offers and installs new versions itself |
 
 Each job ends with a **Check signatures** step that runs `codesign --verify`, `spctl --assess`
 and `stapler validate` on macOS and `signtool verify /pa` plus `Get-AuthenticodeSignature` on
@@ -39,8 +42,8 @@ but isn't.
 **Requiring signing.** Once every certificate is in place, set the repository variable
 `SIGNING_REQUIRED` to `true` (Settings → Secrets and variables → Actions → Variables, or
 `gh variable set SIGNING_REQUIRED --body true`). From then on a release started by pushing a
-tag stops before building anything when the macOS (certificate and notarization), Windows or GPG
-secrets are missing, so a release can no longer come out unsigned by accident. A manual run of
+tag stops before building anything when the macOS (certificate and notarization), Windows, GPG
+or update-signing secrets are missing, so a release can no longer come out unsigned by accident. A manual run of
 the workflow may still build unsigned, as a dry run.
 
 **Hardening.** The workflow's actions are pinned by commit (Dependabot proposes updates), the
@@ -130,6 +133,43 @@ themselves (`dpkg-sig`, `rpm --addsign`) or the AppImage (Tauri's `SIGN`, `SIGN_
 `APPIMAGETOOL_SIGN_PASSPHRASE` variables) matters mainly once there is an apt or yum repository;
 it is not wired into the workflow yet.
 
+### Automatic updates: the update-signing key
+
+The desktop app's automatic updates (Tauri's updater plugin) install only files signed with a
+**minisign key of their own**. It is not the Apple, Windows or GPG key, and no certificate
+authority is involved: you create it once, keep the private half as two CI secrets, and the
+public half is built into the app. Create it on your own machine, in the repository folder
+(`npm ci` first, for the Tauri CLI):
+
+```bash
+npx tauri signer generate -w ~/.tauri/numera-updater.key
+```
+
+It asks for a password (use a strong one) and writes `~/.tauri/numera-updater.key` (private)
+and `~/.tauri/numera-updater.key.pub` (public). Then:
+
+```bash
+gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/numera-updater.key
+```
+
+```bash
+gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD          # prompts for the password
+```
+
+The public key (the one line in the `.pub` file) goes into the app: paste it as
+`plugins.updater.pubkey` in `crates/numera-app/tauri.conf.json` (it is empty there now) and
+commit it; it is not secret. An app built with an empty key cannot update itself and says so
+when asked; the workflow warns when the secret is set but the key in the file is empty. The
+public key must belong to the private key in the secret, or every update is refused.
+**Releases made before the key was in the app cannot update themselves**: their users install
+the first release with the key by hand once.
+
+Keep the private key and its password in a password manager. **If they are lost, apps already
+installed can never update themselves again**: they only accept updates signed by the key they
+carry, so users would have to download a new version by hand. If the key leaks, an attacker who
+can also serve a manifest could push an "update"; make a new key, ship it in a release, and
+remove the old secret.
+
 ## 2. Adding the secrets
 
 Add them in GitHub: *repository → Settings → Secrets and variables → Actions → New repository
@@ -176,6 +216,8 @@ The `.p8` key and the GPG key may be given as their text (as above) or base64-en
 | `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID` | Windows signing (Azure) | the app registration |
 | `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE` | Windows signing (Azure) | the Trusted Signing account |
 | `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` | checksum signature | armored secret key and its passphrase |
+| `TAURI_SIGNING_PRIVATE_KEY` | update signing | contents of `numera-updater.key` (from `tauri signer generate`) |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | update signing | that key's password |
 
 A group is used only when all of its secrets are present. If both notarization sets are present,
 the API key is used.
@@ -227,6 +269,58 @@ GitHub secrets cannot be read back. Secrets are not passed to workflows triggere
    at <https://bbonsen.github.io/Numera/> (GitHub Pages). To publish a corrected guide between
    releases, run *Actions → Help site → Run workflow* on `main`.
 
+## Automatic updates
+
+**Desktop app.** With `TAURI_SIGNING_PRIVATE_KEY` set, every app job turns on Tauri's
+`bundle.createUpdaterArtifacts`: the macOS jobs upload `Numera_<arch>.app.tar.gz`, Windows and
+Linux sign the NSIS installer, the MSI, the AppImage and the `.deb` themselves; each gets a
+`<file>.sig`, and a *Check the updater signatures* step fails the job if none was made. Once
+every platform has uploaded, the Checksums job runs
+[`.github/scripts/updater-manifest.mjs`](../.github/scripts/updater-manifest.mjs) (tested by
+`node --test .github/scripts/`, which that job also runs) and uploads `latest.json`:
+
+```json
+{ "version": "0.7.0", "notes": "<the release notes>", "pub_date": "…",
+  "platforms": { "darwin-aarch64": { "signature": "…", "url": "…/Numera_aarch64.app.tar.gz" },
+                 "darwin-x86_64": …, "windows-x86_64": …, "windows-x86_64-msi": …,
+                 "linux-x86_64": …, "linux-x86_64-deb": … } }
+```
+
+It is hashed into `SHA256SUMS.txt` with everything else. The app is to read it from
+`https://github.com/bbonsen/Numera/releases/latest/download/latest.json`, which always points at
+the newest published non-pre-release. If a platform's signed artifact is missing although every
+app job succeeded, the job fails instead of publishing a manifest that leaves those users
+behind.
+
+Without the secret, the *Update signing setup* step and the Checksums job log a notice
+("No TAURI_SIGNING_PRIVATE_KEY secret: update signing skipped …"), no updater artifacts or
+`latest.json` are made, and the release is otherwise the same.
+
+**In the app** (`crates/numera-app/src/updates.rs`, `ui/updates.js`): Tauri's updater plugin
+reads that endpoint (`plugins.updater` in `tauri.conf.json`, with `requireSignedVersion`, so a
+manifest cannot pair a new version number with an older release's signed file). Eight seconds
+after start, unless *Settings ▸ Updates ▸ Check for updates when Numera starts* is off, and from
+*Help ▸ Check for Updates…* or *Check Now* in Settings, the app asks for a newer version and shows
+its release notes. *Install and Restart* downloads it (with progress), checks the minisign
+signature against the built-in public key, asks to save open work as closing the window does,
+installs it and restarts; on Windows the installer runs in passive mode and starts the new
+version. Only the app's own commands are exposed to the page; the plugin's JavaScript commands
+are not granted to any window. A Linux `.deb` or `.rpm` install may need the user's password to
+update, or may not update itself at all; the AppImage does.
+
+`scripts/release-local.sh` does not make updater artifacts: if the macOS part of a release is
+built that way, the CI's `latest.json` would lack macOS, so set the key and build the macOS
+part in CI, or accept that Mac users update by hand for that release.
+
+**Command-line tool.** `numera update` needs nothing from the workflow beyond what it already
+publishes: it reads the latest release from the GitHub API, downloads
+`numera-<version>-<target>.tar.gz` (`.zip` on Windows) and `SHA256SUMS.txt` with the system's
+`curl`, refuses the archive unless its SHA-256 matches, unpacks it with `tar`, runs the new
+binary once (`--version` must name the release) and then swaps it in. `numera update --check`
+only reports. Binaries from Homebrew, Nix, a system package or a source build, and folders
+the user cannot write to, are left alone with a hint. The checksum file is fetched over HTTPS
+from the same release; it is not yet checked against the GPG signature.
+
 ## 4. Verifying a release
 
 Checksums (any platform), from the folder with the downloads:
@@ -273,7 +367,23 @@ signtool verify /pa /v .\numera.exe
 
 `Status` should be `Valid` and the signer your name or organization.
 
+Update manifest:
+
+```bash
+curl -sL https://github.com/bbonsen/Numera/releases/latest/download/latest.json
+```
+
+Each `signature` is the base64 of a minisign signature (the `.sig` file), whose trusted comment
+names the version; the app checks it against its built-in public key before installing.
+
 ## Troubleshooting
+
+- **"latest.json lacks a platform"**: that platform's job built without making a `.sig`
+  (check its *Update signing setup* log), or its updater artifact is named in a way
+  `updater-manifest.mjs` does not know; its log lists the files it used.
+- **"failed to decode secret key" in the build**: the secret is not the whole contents of the
+  `.key` file, or the password secret does not match. Keys made by Tauri CLI 2.9.3 to 2.10.0
+  without a password are broken; make a new one.
 
 - **"No Apple signing secrets" in the log although they are set**: all three of
   `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD` and `APPLE_SIGNING_IDENTITY` must exist, and
@@ -284,3 +394,15 @@ signtool verify /pa /v .\numera.exe
   re-run the job.
 - **Windows "signature UnknownError"**: the certificate chain is not trusted (e.g. a self-signed
   test certificate). Public releases need a certificate from a public CA or Trusted Signing.
+
+## Known gaps
+
+- Automatic updates have not been tried end to end: that needs the key, a signed release and
+  a newer signed release. Try it with two pre-release tags before relying on it.
+
+- With Azure Trusted Signing the Windows jobs run `cargo install trusted-signing-cli --locked`
+  without a version, so they take whatever version is newest. Pin it (`--version x.y.z`) once
+  you have chosen one, since that job holds the Azure credentials.
+- `scripts/release-local.sh` signs the macOS CLI with the Developer ID but does not notarize
+  it (the CI does), and it makes no updater artifacts.
+- Linux packages and the AppImage are not signed themselves; `SHA256SUMS.txt.asc` covers them.

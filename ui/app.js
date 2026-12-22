@@ -2100,6 +2100,18 @@ if (TAURI) {
   });
 }
 
+// Before an update restarts the app (updates.js): the same question as closing.
+window.NumeraApp.prepareForRestart = async () => {
+  const list = unsavedWork();
+  if (list.length) {
+    const choice = await askUnsaved(list);
+    if (choice === "cancel" || (choice === "save" && !(await saveAllForClose(list)))) return false;
+  }
+  closing = true;
+  await dropRecovery();
+  return true;
+};
+
 // ---------------------------------------------------------------- start
 (async function start() {
   newNotebook();

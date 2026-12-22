@@ -72,7 +72,22 @@ Pre-releases with the desktop app (`.dmg`, `.msi`/`.exe`, `.deb`/`.rpm`/`.AppIma
 [Releases](https://github.com/bbonsen/Numera/releases) page. They are built by
 `.github/workflows/release.yml` whenever a `v*` tag is pushed; tags with a `-` (such as
 `v0.2.0-alpha.1`) become pre-releases. The builds are not code-signed yet: on macOS, open the
-app with right-click → Open the first time.
+app with right-click → Open the first time. Code signing, notarization and the update-signing
+key switch on as soon as their secrets are added to the repository
+([docs/RELEASING.md](docs/RELEASING.md)).
+
+`numera update` replaces the CLI with the newest release: it shows the release notes, checks the
+download's SHA-256 against the release's `SHA256SUMS.txt` and asks before installing
+(`--yes` skips the question, `--check` only reports). It uses the system's `curl` and `tar`.
+Copies installed by Homebrew, Nix or a system package, and source builds, are left alone with a
+hint.
+
+The desktop app looks for a new version a few seconds after it starts (Settings ▸ Updates turns
+that off; Help ▸ Check for Updates… asks at any time), shows the release notes, and
+*Install and Restart* downloads the signed update, checks its signature, asks to save open work,
+installs it and restarts. This needs the update-signing key described in
+[docs/RELEASING.md](docs/RELEASING.md); a build without its public key says it cannot update
+itself.
 
 ### Desktop app
 
