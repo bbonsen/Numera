@@ -222,3 +222,65 @@ fn reference_fmus_model_exchange_matches_exact_solutions() {
         assert!(n > 250);
     }
 }
+
+/// Roberts (a stiff chemical reaction over 1e-5 … 1e8, log-spaced output): Model Exchange with
+/// a stiff solver, recorded at the reference's times (`output_times`), against the shipped
+/// result.
+#[test]
+fn roberts_at_log_spaced_times() {
+    let Some(dir) = folder() else {
+        eprintln!("NUMERA_REFERENCE_FMUS is not set: the Reference FMUs are not checked");
+        return;
+    };
+    let fmu = dir.join("3.0").join("Roberts.fmu");
+    let (head, rows) = reference(&fmu, "Roberts").unwrap();
+    // the reference starts at t0 = 1e-5, Numera at 0; the system has no time in it, so the
+    // reference at t is Numera at t - t0. The times, once each (an event time is listed twice)
+    let t0 = rows[0][0];
+    let mut times: Vec<f64> = rows.iter().skip(1).map(|r| r[0] - t0).collect();
+    times.dedup();
+    let mut json = fmu::host_model(&fmu).unwrap();
+    json["blocks"][0]["interface"] = serde_json::json!("me");
+    json["solver"] = serde_json::json!("rodas4");
+    json["rtol"] = serde_json::json!(1e-8);
+    json["atol"] = serde_json::json!(1e-14);
+    json["t_end"] = serde_json::json!(*times.last().unwrap());
+    json["dt"] = serde_json::json!(*times.last().unwrap());
+    json["output_times"] = serde_json::json!(times);
+    let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    for t in &times {
+        assert!(r.t.iter().any(|tk| (tk - t).abs() <= 1e-12 * t), "no output at {t}");
+    }
+    for (c, name) in head.iter().enumerate().skip(1) {
+        let sig = &r.signals[name.as_str()];
+        // the first row is the reference's start (its initial values at 1e-5)
+        for row in &rows[1..] {
+            let tr = row[0] - t0;
+            let k = r.t.iter().position(|tk| (tk - tr).abs() <= 1e-12 * tr).unwrap();
+            // the reference was run at the experiment's tolerance, 1e-4: during the fast start
+            // (t < 0.01) its y2 and its tiny y3 are percents off (Numera agrees there with a fine
+            // RK4 to 9 digits, checked below); after it, within half a percent
+            if row[0] < 0.01 {
+                continue;
+            }
+            let tol = 5e-3 * row[c].abs() + 1e-12;
+            if std::env::var_os("NUMERA_REFERENCE_DEBUG").is_some() {
+                eprintln!("{name} t = {}: {} vs {}", row[0], sig[k], row[c]);
+            }
+            assert!((sig[k] - row[c]).abs() <= tol, "{name} at t = {}: {} vs {}", row[0], sig[k], row[c]);
+        }
+    }
+    // accurately: y2(3.1e-4) by RK4 with steps of 2e-9, and the solution at t = 40 (Hairer
+    // and Wanner, Solving ODEs II)
+    let k = r.t.iter().position(|t| (t - 3.1e-4).abs() < 1e-15).unwrap();
+    assert!((r.signals["y2"][k] - 1.19442746e-5).abs() < 1e-13, "y2(3.1e-4) = {}", r.signals["y2"][k]);
+    json["output_times"] = serde_json::json!([40.0]);
+    json["t_end"] = serde_json::json!(40.0);
+    json["dt"] = serde_json::json!(40.0);
+    let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    let k = r.t.iter().position(|t| (t - 40.0).abs() < 1e-9).unwrap();
+    for (name, exact) in [("y1", 0.7158270687), ("y2", 9.185535e-6), ("y3", 0.2841637457)] {
+        let v = r.signals[name][k];
+        assert!((v - exact).abs() <= 2e-6 * exact.max(1e-3), "{name}(40) = {v}, accurately {exact}");
+    }
+}

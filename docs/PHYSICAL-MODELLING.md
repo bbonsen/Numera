@@ -794,7 +794,7 @@ in the repository.
   bouncing ball against its flights (h to 1e-6, v to 1e-5, the ball coming to rest); Stair,
   Feedthrough and Resource equal the shipped results.
 - **Refused by name**: StateSpace (FMI 3 array variables) and Clocks (Scheduled Execution only).
-  Roberts (a DAE over 1e-5 … 1e8 with log-spaced output) is not compared.
+  Roberts is compared since round 4 (see below).
 - **Fixed**: an FMI 2 FMU for Apple silicon keeps its binary in `binaries/aarch64-darwin`, not
   FMI 2's `darwin64`: both are looked in. An FMU that asks to end the simulation
   (terminateSimulation; FMI 2 co-simulation: `fmi2Discard`, then `fmi2GetBooleanStatus(
@@ -805,6 +805,41 @@ in the repository.
 - **Not done**: the FMU Compliance Checker (modelica-tools, 2.0.4, FMI 1 and 2 only) publishes
   binaries for Linux and Windows only; its source needs the FMI Library's sources and cmake,
   which were outside what was approved, so Numera's exported FMUs have not been run through it.
+
+### Modelica import, round 4, and output at given times as built
+
+- **Arrays of variables, parameters and connectors.** `Real x[3](start = {1, 2, 3})`,
+  `Real x[n](each start = 0)`, `parameter Real k[2] = {1, 2}` and `Pin p[2]` become
+  elements `x_1 …`, `k_1 …`, `p_1 …`; a size is a number or a parameter of the model whose
+  value is a number. Arrays are used element by element: `x[2]`, `R[i + 1].p` with constant
+  indices become those names; a whole-array equation (`der(x) = -x`) is refused.
+- **`for` loops** in equation sections (also around `connect`) are unrolled: `for i in a:b
+  loop … end for;` with bounds made of numbers and the model's numeric parameters (`2:n`,
+  `1:n - 1`), nested loops included.
+- **`when` and `reinit`.** `when a < b then reinit(x, e); … end when;` (also `<=`, `>`, `>=`)
+  resets states of the model's own equations: the equations block gets an output
+  `when_k = a - b` and `reinit_x = e` (with `pre(y)` read as `y`, the value just before the
+  event), and the integrator of `x` gets Numera's reset (falling for `<`, rising for `>`) on
+  those two inputs, so the adaptive solvers locate the event. One `when` per state; compound
+  conditions, `elsewhen`, `sample`, discrete assignments in a `when` are refused by line.
+- **Steady start.** `initial equation der(C.v) = 0;` for a component's state sets the model's
+  steady start, which puts all physical states in a steady state together (Numera has no
+  per-state steady start). For a state of the model's own equations it is refused.
+- **Sibling files that do not parse** are named in the error when a model is not found, with
+  their own error.
+- **`output_times`** (engine, agreed with the simulator session): a model may list the times to
+  record at; the adaptive solvers record there instead of every `dt` (events still recorded),
+  fixed-step solvers refuse it, the times must increase within [0, t_end]. The block editor's
+  model panel has an "Output times" field (numbers, `logspace(a, b, n)`, `linspace`).
+- **Roberts** (Reference FMU, stiff, 1e-5 … 1e8) now runs through Model Exchange with Rodas4 at
+  the shipped result's times. The shipped result was computed at tolerance 1e-4 from t = 1e-5:
+  after t = 0.01 Numera is within 0.5 % of it; before, its y2 and y3 are percents off where
+  Numera agrees with a fine RK4 to 9 digits, and at t = 40 Numera matches the accurate
+  solution (Hairer and Wanner) to 2e-6.
+- **Tests**: a bouncing ball written with `when … reinit` against its flights, a chain of lags
+  (`x[n]`, `for`) against the exact solution, a series of resistors built by a `for` loop of
+  `connect`s through an array of connectors, a steady start (constant output), output at
+  log-spaced times (e^(−t)), and Roberts.
 
 ### Networks across subsystems as built
 

@@ -93,3 +93,17 @@ test("links: renaming a block and finding the nodes", () => {
   assert.notEqual(n.get("R1.n"), n.get("G.p"));
   assert.deepEqual(P.linkEnd("motor.flange"), { id: "motor", port: "flange" });
 });
+
+test("output times: numbers and logspace, sorted, each once; a long list is summed up", () => {
+  assert.deepEqual(P.parseOutputTimes(""), []);
+  assert.deepEqual(P.parseOutputTimes("2, 1; 1 0.5"), [0.5, 1, 2]);
+  const ts = P.parseOutputTimes("logspace(-5, 8, 14) 0");
+  assert.equal(ts.length, 15);
+  assert.equal(ts[0], 0);
+  assert.ok(Math.abs(ts[1] - 1e-5) < 1e-20 && Math.abs(ts[14] - 1e8) < 1e-4);
+  assert.deepEqual(P.parseOutputTimes("linspace(0, 1, 3)"), [0, 0.5, 1]);
+  assert.throws(() => P.parseOutputTimes("1 x"), /not a time/);
+  assert.throws(() => P.parseOutputTimes("-1"), /≥ 0/);
+  assert.equal(P.outputTimesText([1, 2]), "1 2");
+  assert.match(P.outputTimesText(ts), /^15 times, 0 … /);
+});

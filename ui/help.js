@@ -1452,7 +1452,8 @@ against the diagram; parameters holding code are marked. <b>Apply</b> makes the 
 diagram as it is. Nothing changes without that click. It can then simulate the diagram and read the result; see
 <a href="#" data-goto="guide:assistant">AI assistant</a>.</p>
 <p>Solvers: fixed-step Euler and RK4, adaptive Dormand–Prince, and stiff Rosenbrock and Rodas4, with
-zero-crossing detection for switches, saturation and resets.</p>
+zero-crossing detection for switches, saturation and resets. The adaptive ones record every <b>dt</b>, or only at the model's
+<b>Output times</b> (for example <code>logspace(-5, 8, 40)</code>, for a run over many decades); events are recorded too.</p>
 <pre>[t, Y, names] = simulate("motor_speed.nsim");
 plot(t, Y(:, 1))</pre>
 <p><b>Linearizing.</b> Select a wire and set its <b>Linearization point</b>: an input, an output, or a loop transfer
@@ -1700,7 +1701,10 @@ into the components, the placement and the experiment's stop time along. <code>i
 <code>C1.v = 0.5</code> give start values; arrays of components such as <code>Resistor R[3](R = {1, 2, 3})</code> become
 R_1, R_2, R_3. A model can use other models as components or extend them, from the same file or the other <code>.mo</code> files
 of its folder (and package folders there, with <code>within</code> and <code>import</code>): their contents are joined in, named
-<code>sub_R1</code>, through their connectors (pins, flanges, heat ports, <code>RealInput</code>, <code>input Real</code>). What is not
+<code>sub_R1</code>, through their connectors (pins, flanges, heat ports, <code>RealInput</code>, <code>input Real</code>). Arrays of
+variables, parameters and connectors (<code>Real x[3]</code>) are used element by element, also in <code>for</code> loops
+(<code>for i in 1:n - 1 loop connect(R[i].n, R[i + 1].p); end for;</code>); <code>when h &lt;= 0 then reinit(v, -e*pre(v)); end when;</code>
+resets a state at the event; <code>initial equation der(C.v) = 0;</code> starts the physical components in a steady state. What is not
 in this subset is refused with its line. FMUs from other tools run in the <b>FMU</b> block (see Simulation &amp; C code).</p>
 <p>Not yet: live tuning of component parameters, and <code>when</code> equations.
 The design is in <code>docs/PHYSICAL-MODELLING.md</code>.</p>`,

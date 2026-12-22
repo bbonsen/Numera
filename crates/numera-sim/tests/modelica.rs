@@ -428,12 +428,12 @@ end Series;
     let n = r.t.len() - 1;
     assert!((r.signals["i"][n] - 3.0 / 600.0).abs() < 1e-9);
     assert!((r.signals["v"][n] - 1.0).abs() < 1e-9);
-    let e = modelica::import("model M\n Real x[2];\nend M;").unwrap_err();
-    assert!(e.contains("line 2") && e.contains("arrays"), "{e}");
+    let e = modelica::import("model M\n Real x[k];\nend M;").unwrap_err();
+    assert!(e.contains("line 2") && e.contains("fixed size"), "{e}");
     let e = modelica::import("model M\n Modelica.Electrical.Analog.Basic.Resistor R[n];\nend M;").unwrap_err();
     assert!(e.contains("fixed size"), "{e}");
     let e = modelica::import("model M\n Real x;\ninitial equation\n der(x) = 0;\nequation\n der(x) = -x;\nend M;").unwrap_err();
-    assert!(e.contains("line 4") && e.contains("initial equation"), "{e}");
+    assert!(e.contains("line 4") && e.contains("steady start"), "{e}");
 }
 
 /// The ideal op-amp and transformer of the Standard Library: an inverting amplifier of gain
@@ -472,4 +472,182 @@ end AmpTransformer;
     add_scope(&mut json, "v", "vm");
     let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
     assert!((r.signals["v"].last().unwrap() - (-2.0 / 2.0)).abs() < 1e-9, "{:?}", r.signals["v"].last());
+}
+
+/// A bouncing ball written in Modelica: `when h <= 0 then reinit(v, -e*pre(v))`, against its
+/// flights; and an array of states with a `for` loop: a chain of first-order lags.
+#[test]
+fn when_reinit_and_arrays_of_variables() {
+    let mo = r#"
+model Ball
+  parameter Real g = 9.81;
+  parameter Real e = 0.8;
+  Real h(start = 1);
+  Real v(start = 0);
+equation
+  der(h) = v;
+  der(v) = -g;
+  when h <= 0 then
+    reinit(v, -e*pre(v));
+  end when;
+  annotation(experiment(StopTime = 1.5, Interval = 1e-3));
+end Ball;
+"#;
+    let mut json = modelica::import(mo).unwrap();
+    json["rtol"] = serde_json::json!(1e-10);
+    json["atol"] = serde_json::json!(1e-12);
+    add_scope(&mut json, "hs", "h");
+    let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    let (g, e) = (9.81f64, 0.8);
+    let t1 = (2.0 / g).sqrt();
+    let v1 = e * g * t1;
+    let t2 = t1 + 2.0 * v1 / g;
+    for (k, &t) in r.t.iter().enumerate() {
+        let h = if t < t1 {
+            1.0 - g * t * t / 2.0
+        } else if t < t2 {
+            let s = t - t1;
+            v1 * s - g * s * s / 2.0
+        } else {
+            continue;
+        };
+        if (t - t1).abs() > 1e-6 {
+            assert!((r.signals["hs"][k] - h).abs() < 1e-6, "t = {t}: {} vs {h}", r.signals["hs"][k]);
+        }
+    }
+
+    // x_1' = (u - x_1)/T, x_i' = (x_{i-1} - x_i)/T: x_3 = 1 - e^(-t/T)(1 + t/T + (t/T)^2/2)
+    let mo = r#"
+model Lags
+  parameter Integer n = 3;
+  parameter Real T = 0.5;
+  Real x[n](each start = 0);
+equation
+  der(x[1]) = (1 - x[1]) / T;
+  for i in 2:n loop
+    der(x[i]) = (x[i - 1] - x[i]) / T;
+  end for;
+  annotation(experiment(StopTime = 3, Interval = 0.01));
+end Lags;
+"#;
+    let mut json = modelica::import(mo).unwrap();
+    json["rtol"] = serde_json::json!(1e-10);
+    json["atol"] = serde_json::json!(1e-12);
+    add_scope(&mut json, "y", "x_3");
+    let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    for (k, &t) in r.t.iter().enumerate() {
+        let s = t / 0.5;
+        let exact = 1.0 - (-s).exp() * (1.0 + s + s * s / 2.0);
+        assert!((r.signals["y"][k] - exact).abs() < 1e-8, "t = {t}");
+    }
+}
+
+/// Arrays of connectors and `for` loops in `connect`: a ladder of n resistors in series built
+/// in a loop, its connectors an array.
+#[test]
+fn for_loops_in_connect_and_arrays_of_connectors() {
+    let dir = temp_dir("chain");
+    std::fs::write(
+        dir.join("Chain.mo"),
+        r#"model Chain
+  parameter Integer n = 4;
+  Modelica.Electrical.Analog.Interfaces.Pin p[2];
+  Modelica.Electrical.Analog.Basic.Resistor R[n](R = {10, 20, 30, 40});
+equation
+  connect(p[1], R[1].p);
+  for i in 1:n - 1 loop
+    connect(R[i].n, R[i + 1].p);
+  end for;
+  connect(R[n].n, p[2]);
+end Chain;
+"#,
+    )
+    .unwrap();
+    let main = dir.join("Top.mo");
+    std::fs::write(
+        &main,
+        r#"model Top
+  Modelica.Electrical.Analog.Sources.ConstantVoltage V(V = 10);
+  Modelica.Electrical.Analog.Basic.Ground G;
+  Chain c;
+  Modelica.Electrical.Analog.Sensors.CurrentSensor am;
+equation
+  connect(V.p, am.p);
+  connect(am.n, c.p[1]);
+  connect(c.p[2], G.p);
+  connect(V.n, G.p);
+end Top;
+"#,
+    )
+    .unwrap();
+    let mut json = modelica::import_file(&main, None).unwrap();
+    add_scope(&mut json, "i", "am");
+    let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    assert!((r.signals["i"].last().unwrap() - 0.1).abs() < 1e-9);
+    let _ = std::fs::remove_dir_all(&dir);
+    let e = modelica::import("model M\n Real x;\nequation\n der(x) = 1;\n when x > 1 and x < 2 then\n reinit(x, 0);\n end when;\nend M;").unwrap_err();
+    assert!(e.contains("line 5") && e.contains("one comparison"), "{e}");
+    let e = modelica::import("model M\n Real x;\n Real y;\nequation\n der(x) = 1;\n y = x;\n when x > 1 then\n reinit(y, 0);\n end when;\nend M;").unwrap_err();
+    assert!(e.contains("not a state"), "{e}");
+}
+
+/// `initial equation der(C.v) = 0`: the circuit starts in its steady state (the capacitor at
+/// the divider's voltage), so its output is constant.
+#[test]
+fn steady_state_initial_equations() {
+    let mo = r#"
+model Steady
+  Modelica.Electrical.Analog.Sources.ConstantVoltage V(V = 9);
+  Modelica.Electrical.Analog.Basic.Resistor R1(R = 100);
+  Modelica.Electrical.Analog.Basic.Resistor R2(R = 200);
+  Modelica.Electrical.Analog.Basic.Capacitor C(C = 1e-3);
+  Modelica.Electrical.Analog.Basic.Ground G;
+  Modelica.Electrical.Analog.Sensors.VoltageSensor vm;
+initial equation
+  der(C.v) = 0;
+equation
+  connect(V.p, R1.p);
+  connect(R1.n, R2.p);
+  connect(R2.n, G.p);
+  connect(V.n, G.p);
+  connect(C.p, R1.n);
+  connect(C.n, G.p);
+  connect(vm.p, C.p);
+  connect(vm.n, G.p);
+  annotation(experiment(StopTime = 1));
+end Steady;
+"#;
+    let mut json = modelica::import(mo).unwrap();
+    assert_eq!(json["steady_start"], true);
+    add_scope(&mut json, "v", "vm");
+    let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    for &v in &r.signals["v"] {
+        assert!((v - 6.0).abs() < 1e-9, "{v}");
+    }
+}
+
+/// `output_times`: an adaptive run recorded at given, log-spaced times; refused for a
+/// fixed-step solver and for times that do not increase.
+#[test]
+fn output_at_given_times() {
+    let mo = "model D\n Real x(start = 1);\nequation\n der(x) = -x;\n annotation(experiment(StopTime = 10));\nend D;";
+    let mut json = modelica::import(mo).unwrap();
+    json["rtol"] = serde_json::json!(1e-10);
+    json["atol"] = serde_json::json!(1e-12);
+    let times: Vec<f64> = (0..=8).map(|k| 1e-3 * 10f64.powf(k as f64 / 2.0)).collect();
+    json["output_times"] = serde_json::json!(times);
+    add_scope(&mut json, "y", "x");
+    let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    assert_eq!(r.t.len(), times.len());
+    for (k, &t) in times.iter().enumerate() {
+        assert!((r.t[k] - t).abs() < 1e-15 * t.max(1.0));
+        assert!((r.signals["y"][k] - (-t).exp()).abs() < 1e-8, "t = {t}");
+    }
+    json["solver"] = serde_json::json!("rk4");
+    let e = simulate(&prepare_model(&json, None, None).unwrap()).unwrap_err();
+    assert!(e.contains("output_times") && e.contains("variable-step"), "{e}");
+    json["solver"] = serde_json::json!("dopri45");
+    json["output_times"] = serde_json::json!([1.0, 0.5]);
+    let e = simulate(&prepare_model(&json, None, None).unwrap()).unwrap_err();
+    assert!(e.contains("increase"), "{e}");
 }

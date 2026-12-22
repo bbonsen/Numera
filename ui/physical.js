@@ -347,6 +347,34 @@
     return out;
   }
 
+  // ------------------------------------------------------------ output times
+  /**
+   * The model's output times from what was typed: numbers (separated by spaces, commas or
+   * semicolons) and `logspace(a, b, n)` (n times from 10^a to 10^b) or `linspace(a, b, n)`,
+   * sorted, each once. Empty: none. Throws on anything else.
+   */
+  function parseOutputTimes(text) {
+    const out = [];
+    const rest = String(text).replace(/\b(log|lin)space\s*\(([^)]*)\)/g, (_, kind, args) => {
+      const [a, b, n] = args.split(",").map((x) => Number(x.trim()));
+      if (![a, b, n].every(Number.isFinite) || !(n >= 2) || n > 100000 || n % 1) throw new Error(`${kind}space(a, b, n): numbers, n ≥ 2`);
+      for (let k = 0; k < n; k++) {
+        const v = a + ((b - a) * k) / (n - 1);
+        out.push(kind === "log" ? 10 ** v : v);
+      }
+      return " ";
+    });
+    for (const w of rest.split(/[\s,;]+/).filter(Boolean)) {
+      const v = Number(w);
+      if (!Number.isFinite(v)) throw new Error(`\`${w}\` is not a time`);
+      out.push(v);
+    }
+    if (out.some((v) => v < 0)) throw new Error("times must be ≥ 0");
+    return [...new Set(out)].sort((x, y) => x - y);
+  }
+  /** Output times as text: a short list in full, a long one by its count and range. */
+  const outputTimesText = (ts) => (!ts?.length ? "" : ts.length <= 8 ? ts.join(" ") : `${ts.length} times, ${ts[0]} … ${ts[ts.length - 1]}`);
+
   /** A small palette icon (24 × 24) of a symbol. */
   function iconSvg(c) {
     const s = symbolOf(c);
@@ -354,7 +382,7 @@
     return `<svg class="me-icon phys-icon" viewBox="0 0 24 24" aria-hidden="true"><g transform="translate(${f((24 - w) / 2)} ${f((24 - h) / 2)}) scale(${f(k * 1000) / 1000})">${s.body}${(s.texts || []).map(([x, y, t]) => `<text class="sym-text" x="${x}" y="${y}" text-anchor="middle" dominant-baseline="central">${t}</text>`).join("")}</g></svg>`;
   }
 
-  const api = { DOMAIN_COLOR, SYMBOLS, GRID, symbolPorts, gridOffset, symbolOf, rotOf, turnedSize, turnPoint, turnPort, turnSide, transform, valueText, blockValue, showUnit, linkEnd, renameLinks, nodes, iconSvg };
+  const api = { DOMAIN_COLOR, SYMBOLS, GRID, symbolPorts, gridOffset, symbolOf, rotOf, turnedSize, turnPoint, turnPort, turnSide, transform, valueText, blockValue, showUnit, linkEnd, renameLinks, nodes, iconSvg, parseOutputTimes, outputTimesText };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.NumeraPhysical = api;
 })(typeof window !== "undefined" ? window : globalThis);

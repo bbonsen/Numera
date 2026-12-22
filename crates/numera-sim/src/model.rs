@@ -308,6 +308,10 @@ pub struct Model {
     /// most 1/8 of the period of every sine source).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_step: Option<f64>,
+    /// Adaptive solvers: record at these times (increasing, from 0 to `t_end`) instead of every
+    /// `dt`, events still included; for log-spaced output over many decades.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_times: Vec<f64>,
     /// Numera code run before the model's parameters are evaluated (like a preload
     /// callback): it typically defines the workspace variables that parameters refer to.
     #[serde(default, skip_serializing_if = "Option::is_none")]

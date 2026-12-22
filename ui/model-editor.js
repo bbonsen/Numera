@@ -2719,6 +2719,13 @@
       opt("rtol", "Relative tolerance rtol", "1e-6");
       opt("atol", "Absolute tolerance atol", "1e-8");
       opt("max_step", "Max step [s]", "t_end / 50");
+      // record at given times instead of every dt (log-spaced output over many decades)
+      field(box, "Output times [s]", PH.outputTimesText(m.output_times), (s) => {
+        if (s.includes("…")) return; // the summary of a long list, unchanged
+        const ts = PH.parseOutputTimes(s);
+        if (ts.some((t) => t > m.t_end)) throw new Error("after the stop time");
+        mutate(() => setOrDelete(m, "output_times", ts.length ? ts : undefined));
+      }, { placeholder: "every dt", hint: "Record only at these times: numbers, or logspace(-5, 8, 40) for 40 times from 1e-5 to 1e8. Events are recorded too." });
     }
     if (!st.stack.length && m.mask) maskProps(box, m);
     if (!st.stack.length) {

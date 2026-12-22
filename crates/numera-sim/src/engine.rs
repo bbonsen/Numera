@@ -3006,6 +3006,15 @@ pub fn simulate_final(c: &Compiled) -> Result<(SimResult, Vec<f64>, RunState), S
 pub(crate) type Final = (SimResult, Vec<f64>, RunState);
 
 fn run_full<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Result<Final, String> {
+    let ot = &c.model.output_times;
+    if !ot.is_empty() {
+        if c.model.solver.is_fixed_step() {
+            return Err("output_times needs a variable-step solver (dopri45, rosenbrock or rodas4)".into());
+        }
+        if ot.iter().any(|t| !t.is_finite() || *t < 0.0 || *t > c.model.t_end * (1.0 + 1e-12)) || ot.windows(2).any(|w| w[1] <= w[0]) {
+            return Err("output_times must increase, from 0 to t_end".into());
+        }
+    }
     match c.model.solver {
         Solver::Euler | Solver::Rk4 | Solver::Ros2 => run_fixed(c, observer),
         Solver::Dopri45 | Solver::Rosenbrock | Solver::Rodas4 => run_adaptive(c, observer),
@@ -3185,7 +3194,21 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
     let hmax = if c.n_states == 0 { hmax.min(dt) } else { hmax };
     // a delayed input must be known over a whole step
     let hmax = c.min_delay().map_or(hmax, |d| hmax.min(d));
-    let gtol = 1e-9 * dt; // grid matching tolerance
+    // the output times: every dt, or the given ones
+    let given = &m.output_times;
+    let grid = |k: u64| -> f64 {
+        if given.is_empty() {
+            k as f64 * dt
+        } else {
+            given.get(k as usize).copied().unwrap_or(f64::INFINITY)
+        }
+    };
+    let gtol = if given.is_empty() {
+        1e-9 * dt // grid matching tolerance
+    } else {
+        let gap = given.windows(2).map(|w| w[1] - w[0]).fold(given.first().copied().filter(|t| *t > 0.0).unwrap_or(f64::INFINITY), f64::min);
+        1e-9 * gap.min(t_end)
+    };
 
     // distinct sample rates and, per rate, the index of its next hit
     let mut rates: Vec<f64> = Vec::new();
@@ -3267,7 +3290,7 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             h = ode::initial_step(&x, &f0, rtol, atol).min(hmax).min(dt);
             first = false;
         }
-        if (grid_k as f64 * dt - t).abs() <= gtol {
+        if (grid(grid_k) - t).abs() <= gtol {
             sim.record(t);
             grid_k += 1;
         }
@@ -3388,8 +3411,8 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             (hi, true)
         };
         // grid points inside the step
-        while (grid_k as f64) * dt < tn - gtol {
-            let tg = grid_k as f64 * dt;
+        while grid(grid_k) < tn - gtol {
+            let tg = grid(grid_k);
             step.dense.eval((tg - t) / hh, &mut xm);
             sim.eval(tg, &xm, Upd::FROZEN);
             c.record_delays(tg, &sim.y, &mut sim.rs);
@@ -3419,7 +3442,7 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             }
             c.commit_triggers(&sim.y, &mut sim.rs);
             sim.rs.executed = false;
-            if (grid_k as f64 * dt - tn).abs() > gtol {
+            if (grid(grid_k) - tn).abs() > gtol {
                 sim.record(tn); // just after (a grid point here is recorded below)
             }
             sim.out.events.push(tn);
@@ -3451,7 +3474,7 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
         }
         t = tn;
     }
-    if sim.out.t.last().is_none_or(|&tl| tl < t_end - gtol) {
+    if given.is_empty() && sim.out.t.last().is_none_or(|&tl| tl < t_end - gtol) {
         sim.eval(t, &x, Upd::FROZEN);
         sim.record(t);
     }
