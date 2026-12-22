@@ -592,7 +592,11 @@ pub fn register_all(it: &mut Interpreter) {
         let m = mat(&a, 0)?;
         one(Value::scalar((0..m.rows.min(m.cols)).map(|i| m.get(i, i)).sum()))
     });
-    it.register("transpose", "transpose(A) — same as A'", |_, a, _| num(mat(&a, 0)?.transpose()));
+    it.register("transpose", "transpose(A) — same as A'", |_, a, _| match a.first() {
+        Some(Value::Cell(c)) => one(Value::Cell(std::rc::Rc::new(c.transpose()))),
+        Some(Value::Struct(s)) => one(Value::Struct(std::rc::Rc::new(s.transpose()))),
+        _ => num(mat(&a, 0)?.transpose()),
+    });
     it.register("dot", "dot(a, b) — dot product of two vectors", |_, a, _| {
         let (x, y) = (mat(&a, 0)?, mat(&a, 1)?);
         if x.numel() != y.numel() {
@@ -876,7 +880,7 @@ pub fn register_all(it: &mut Interpreter) {
                 let d = v.display("");
                 d.split_once('\n').map_or(d.clone(), |(_, rest)| rest.to_string())
             }
-            Value::Typed(t) if t.m.is_scalar() => format!("{}\n", t.class.format(t.m.data[0])),
+            Value::Typed(t) if t.m.is_scalar() => format!("{}\n", t.format_at(0)),
             Value::Typed(t) if t.m.is_nd() => crate::nd::display_pages(&t.m, "", |x| t.class.format(x)).split_once('\n').map_or(String::new(), |(_, r)| r.trim_start_matches('\n').to_string()),
             Value::Typed(t) => numtype::grid(t),
             Value::Sparse(sp) => crate::sparse::grid(sp),

@@ -259,3 +259,108 @@ fn compound_assignment_evaluates_subscripts_once() {
     assert_eq!(num(&it, "y"), [2.0, 2.0, 3.0]);
     assert!(it.variables().iter().all(|(n, _)| !n.starts_with('#')), "no hidden variables are left");
 }
+
+#[test]
+fn scalar_builtins_match_the_matrix_builtins() {
+    // the direct scalar path must give exactly what the builtin gives on a matrix
+    let ones = ["abs", "sqrt", "exp", "log", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "floor", "ceil", "fix", "round", "sign", "deg2rad", "rad2deg", "max", "min"];
+    let twos = ["max", "min", "mod", "rem", "atan2", "hypot"];
+    let xs = "[-3.5, -1, -0.5, 0, 0.5, 1, 2.5, 7, -7, Inf, -Inf, NaN, 1e300, -2.5]";
+    let mut src = format!("xs = {xs}; bad = {{}};\n");
+    for f in ones {
+        src += &format!("for x = xs, a = {f}(x); b = {f}([x, x]); if ~(isequal(a, b(1)) || (isnan(a) && isnan(b(1)))) || ~strcmp(class(a), class(b)), bad{{end+1}} = sprintf('{f}(%g)', x); end, end\n");
+    }
+    for f in twos {
+        src += &format!("for x = xs, for y = xs, a = {f}(x, y); b = {f}([x, x], [y, y]); if ~(isequal(a, b(1)) || (isnan(a) && isnan(b(1)))), bad{{end+1}} = sprintf('{f}(%g, %g)', x, y); end, end, end\n");
+    }
+    src += "n = numel(bad);";
+    let it = run(&src);
+    if num(&it, "n") != [0.0] {
+        panic!("{}", it.get_var("bad").unwrap().display("bad"));
+    }
+}
+
+#[test]
+fn scalar_builtins_respect_shadowing_and_odd_arguments() {
+    let it = run(
+        "function y = mymax(a, b)\n  y = -1;\nend\n\
+         a1 = sqrt(-4); a2 = abs(true); a3 = max(int8(3), 2); a4 = abs([-1 2]);\n\
+         c = {-5}; a5 = abs(c{:}); s.v = -2; a6 = abs(s.v); a7 = mod(-7, 3) + rem(-7, 3);\n\
+         abs = [10 20]; a8 = abs(2);",
+    );
+    assert!(matches!(it.get_var("a1"), Some(Value::Complex(_))), "sqrt(-4) is complex");
+    assert_eq!(num(&it, "a2"), [1.0]);
+    assert!(matches!(it.get_var("a2"), Some(Value::Num(_))), "abs(true) is a double");
+    assert!(matches!(it.get_var("a3"), Some(Value::Typed(_))), "max(int8(3), 2) stays int8");
+    assert_eq!(num(&it, "a4"), [1.0, 2.0]);
+    assert_eq!(num(&it, "a5"), [5.0]);
+    assert_eq!(num(&it, "a6"), [2.0]);
+    assert_eq!(num(&it, "a7"), [1.0]);
+    assert_eq!(num(&it, "a8"), [20.0], "a variable named abs is indexed");
+    let it = run("function y = abs(x)\n  y = 42;\nend\nr = abs(-1) + 0;");
+    assert_eq!(num(&it, "r"), [42.0], "a user function named abs wins over the builtin");
+    assert!(err("x = max(1, 2, 3, 4);").contains("max"));
+}
+
+#[test]
+fn int64_and_uint64_are_exact_beyond_2_to_53() {
+    let shown = |src: &str, var: &str| {
+        let it = run(src);
+        it.get_var(var).unwrap().display(var).trim().to_string()
+    };
+    let cases: &[(&str, &str)] = &[
+        ("x = intmax('int64');", "x = 9223372036854775807"),
+        ("x = intmin('int64');", "x = -9223372036854775808"),
+        ("x = intmax('uint64');", "x = 18446744073709551615"),
+        ("x = intmax('int64') - 1;", "x = 9223372036854775806"),
+        ("x = intmax('uint64') - 1;", "x = 18446744073709551614"),
+        ("x = int64(2)^53 + 1;", "x = 9007199254740993"),
+        ("x = int64(9007199254740992) + int64(3);", "x = 9007199254740995"),
+        ("x = int64(2)^62 * 2;", "x = 9223372036854775807"),
+        ("x = -intmin('int64');", "x = 9223372036854775807"),
+        ("x = -(intmax('int64') - 5);", "x = -9223372036854775802"),
+        ("x = (intmax('uint64') - 1) / 2;", "x = 9223372036854775807"),
+        ("x = idivide(intmax('uint64') - 1, uint64(2));", "x = 9223372036854775807"),
+        ("x = idivide(int64(-7), int64(2), 'floor');", "x = -4"),
+        ("x = idivide(int64(-7), int64(2), 'ceil');", "x = -3"),
+        ("x = idivide(int64(7), int64(2), 'round');", "x = 4"),
+        ("x = int64(5) / int64(2);", "x = 3"),
+        ("x = int64(-5) / int64(2);", "x = -3"),
+        ("x = int64(7) / 0;", "x = 9223372036854775807"),
+        ("x = int64(2)^0.5;", "x = 1"),
+        ("v = [intmax('int64') - 1, 5]; x = v(1);", "x = 9223372036854775806"),
+        ("v = [intmax('int64') - 1; 5]'; x = v(1);", "x = 9223372036854775806"),
+        ("v = int64([1 2 3]); v(2) = intmax('int64') - 2; x = v(2);", "x = 9223372036854775805"),
+        ("v = zeros(1, 2, 'int64'); v(4) = intmax('int64'); x = v(4) - 1;", "x = 9223372036854775806"),
+        ("v = reshape([intmax('int64') - 1, 1, 2, 3], 2, 2); x = v(1, 1);", "x = 9223372036854775806"),
+        ("v = repmat(intmax('uint64') - 1, 2, 2); x = v(2, 2);", "x = 18446744073709551614"),
+        ("x = abs(intmin('int64') + 1);", "x = 9223372036854775807"),
+        ("x = mod(intmax('int64'), int64(10));", "x = 7"),
+        ("x = rem(-intmax('int64'), int64(10));", "x = -7"),
+        ("x = bitand(intmax('uint64'), uint64(255));", "x = 255"),
+        ("x = bitshift(uint64(1), 63);", "x = 9223372036854775808"),
+        ("x = bitxor(intmax('uint64'), uint64(1));", "x = 18446744073709551614"),
+        ("x = uint64(intmax('int64')) + 1;", "x = 9223372036854775808"),
+        ("x = int64(intmax('uint64'));", "x = 9223372036854775807"),
+        ("x = cast(intmax('int64') - 1, 'uint64');", "x = 9223372036854775806"),
+        ("x = int8(intmax('int64'));", "x = 127"),
+    ];
+    let mut bad = Vec::new();
+    for (src, want) in cases {
+        let got = shown(src, "x");
+        if got != *want {
+            bad.push(format!("{src}  →  {got}  (want {want})"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    let it = run(
+        "a = intmax('int64'); b = a - 1;\n\
+         t1 = a > b; t2 = a == b; t3 = isequal(a, b); t4 = isequal(a, a); t5 = b < a;\n\
+         t6 = intmax('uint64') > intmax('int64'); t7 = (intmax('uint64') - 1) ~= intmax('uint64');",
+    );
+    for (v, want) in [("t1", 1.0), ("t2", 0.0), ("t3", 0.0), ("t4", 1.0), ("t5", 1.0), ("t6", 1.0), ("t7", 1.0)] {
+        assert_eq!(num(&it, v), [want], "{v}");
+    }
+    let it = run("v = [intmax('int64') - 1, intmax('int64')];");
+    assert!(it.get_var("v").unwrap().display("v").contains("9223372036854775806  9223372036854775807"));
+}

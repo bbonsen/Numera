@@ -739,8 +739,8 @@ impl Interpreter {
                 let items: Vec<Value> = match &r {
                     Value::Num(_) | Value::Bool(_) => unreachable!(),
                     Value::Typed(t) => (0..t.m.cols)
-                        .map(|c| crate::numtype::rewrap(t, Matrix::col_vec((0..t.m.rows).map(|r| t.m.get(r, c)).collect())))
-                        .collect(),
+                        .map(|c| crate::numtype::restructure(t, |m| Ok(Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect()))))
+                        .collect::<Result<_>>()?,
                     Value::Sparse(sp) => (0..sp.cols).map(|c| crate::sparse::cmds::index(sp, &[Idx::All, Idx::List(vec![c], vec![1, 1])])).collect::<Result<_>>()?,
                     Value::Char(s) => s.chars().map(|c| Value::Char(c.to_string())).collect(),
                     // a character matrix: one column at a time, like a matrix
@@ -939,12 +939,52 @@ impl Interpreter {
             Expr::Call(callee, args) => match callee.strip() {
                 Expr::Ident(name) => match self.index_var(name, args)? {
                     Some(op) => op,
-                    None => Operand::from(self.eval_expr(e)?),
+                    None => match self.scalar_builtin(name, args)? {
+                        Some(op) => op,
+                        None => Operand::from(self.eval_expr(e)?),
+                    },
                 },
                 _ => Operand::from(self.eval_expr(e)?),
             },
             _ => Operand::from(self.eval_expr(e)?),
         })
+    }
+
+    /// `abs(x)`, `max(a, b)`, `mod(a, b)`, … on real scalars, computed directly instead of
+    /// through the builtin's matrix code. `None` (nothing evaluated) when `name` is not such
+    /// a builtin here: a variable, a user function or a function file of that name wins, as
+    /// in [`Self::call_named`]. Once the arguments are evaluated, any that is not a real
+    /// scalar, or a result outside the reals (`sqrt(-1)`), goes to the builtin itself.
+    fn scalar_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Option<Operand>> {
+        let Some(f) = scalar_fn(name, args.len()) else { return Ok(None) };
+        // arguments that may stand for several values (`c{:}`, `s.f`) take the general path
+        if args.iter().any(|a| matches!(a.strip(), Expr::Colon | Expr::CellIndex(..) | Expr::Field(..) | Expr::DynField(..))) {
+            return Ok(None);
+        }
+        let shadowed = self.get_var(name).is_some()
+            || matches!(self.local_scopes.last(), Some(Some(scope)) if scope.contains_key(name))
+            || self.functions.contains_key(name)
+            || self.find_file(name).is_some();
+        if shadowed {
+            return Ok(None);
+        }
+        let p = self.eval_operand(&args[0])?;
+        let q = match args.get(1) {
+            Some(a) => Some(self.eval_operand(a)?),
+            None => None,
+        };
+        let direct = match (&f, &p, &q) {
+            (ScalarFn::One(f), Operand::Real(x, _), None) => f(*x),
+            (ScalarFn::Two(f), Operand::Real(x, _), Some(Operand::Real(y, _))) => f(*x, *y),
+            _ => None,
+        };
+        if let Some(r) = direct {
+            return Ok(Some(Operand::Real(r, false)));
+        }
+        let vals: Vec<Value> = std::iter::once(p).chain(q).map(Operand::into_value).collect();
+        let out = self.call_named(name, vals, 1)?;
+        let v = out.into_iter().next().ok_or_else(|| Error::msg("Expression produced no value").hint("this function does not return anything"))?;
+        Ok(Some(Operand::from(v)))
     }
 
     /// The truth of a condition (`if`, `while`, `until`, `&&`, `||`): non-empty and all
@@ -1011,10 +1051,12 @@ impl Interpreter {
                     crate::complex::complex_val(z.re.transpose(), im)
                 }
                 Value::Time(t) => t.with_secs(t.secs.transpose()),
+                Value::Cell(c) => Value::Cell(Rc::new(c.transpose())),
+                Value::Struct(s) => Value::Struct(Rc::new(s.transpose())),
                 // a char stays a char: 'abc'' is a 3×1 column of characters
                 v @ (Value::Char(_) | Value::CharMat(_)) => crate::value::char_value(&v.to_matrix()?.transpose()),
                 v if v.dims().len() > 2 => return Err(Error::msg("Transpose is not defined for arrays with more than two dimensions").hint("use permute(A, [2 1 3]) to swap the first two dimensions")),
-                Value::Typed(t) => crate::numtype::rewrap(&t, t.m.transpose()),
+                Value::Typed(t) => crate::numtype::restructure(&t, |m| Ok(m.transpose()))?,
                 Value::Sparse(sp) => crate::sparse::value(sp.transpose()),
                 v => Value::Num(v.to_matrix()?.transpose()),
             },
@@ -1576,8 +1618,7 @@ impl Interpreter {
             return crate::sparse::cmds::index(sp, &idx);
         }
         if let Value::Typed(t) = v {
-            let m = self.index_value(&Value::Num(t.m.clone()), args)?.to_matrix()?;
-            return Ok(crate::numtype::rewrap(t, m));
+            return crate::numtype::restructure(t, |m| self.index_value(&Value::Num(m), args)?.to_matrix());
         }
         if let Value::Complex(z) = v {
             let re = self.index_value(&Value::Num(z.re.clone()), args)?.to_matrix()?;
@@ -1937,6 +1978,17 @@ impl Interpreter {
             return self.assign_index(cur, args, crate::sparse::full_value(&rhs));
         }
         if matches!(cur, Some(Value::Typed(_))) || matches!(rhs, Value::Typed(_)) {
+            // int64/uint64 values beyond 2^53: assign their positions, then read them back
+            if let Some(class) = crate::numtype::exact_class(&cur.iter().chain([&rhs]).collect::<Vec<_>>()) {
+                if crate::numtype::assign_class(&cur, &rhs) == Some(class) {
+                    let mut pool = crate::numtype::Pool::new(class);
+                    let old = cur.as_ref().map(|v| pool.add(v));
+                    if let (Some(new), Some(old)) = (pool.add(&rhs), old.map_or(Some(None), |o| o.map(Some))) {
+                        let out = self.assign_index(old, args, new)?;
+                        return Ok(pool.finish(&out.to_matrix()?));
+                    }
+                }
+            }
             // assign as doubles; the variable keeps its class
             let class = crate::numtype::assign_class(&cur, &rhs);
             let out = self.assign_index(crate::numtype::plain(cur), args, crate::numtype::plain(Some(rhs)).unwrap())?;
@@ -2204,6 +2256,54 @@ fn scalar_binary(op: BinOp, p: f64, q: f64) -> Option<Value> {
 }
 
 /// [`scalar_binary`] as a plain number and whether it is logical.
+/// A builtin's arithmetic on real scalars, for [`Interpreter::scalar_builtin`]: `None`
+/// where the result is not real, so the builtin itself decides.
+enum ScalarFn {
+    One(fn(f64) -> Option<f64>),
+    Two(fn(f64, f64) -> Option<f64>),
+}
+
+/// The scalar form of builtin `name` called with `n` arguments, if it has one. Each must
+/// give exactly what the builtin gives (see builtins.rs).
+fn scalar_fn(name: &str, n: usize) -> Option<ScalarFn> {
+    use ScalarFn::{One, Two};
+    fn nonneg(x: f64) -> bool {
+        x >= 0.0 || x.is_nan()
+    }
+    Some(match (name, n) {
+        ("abs", 1) => One(|x| Some(x.abs())),
+        ("sqrt", 1) => One(|x| nonneg(x).then(|| x.sqrt())),
+        ("exp", 1) => One(|x| Some(x.exp())),
+        ("log", 1) => One(|x| nonneg(x).then(|| x.ln())),
+        ("log10", 1) => One(|x| nonneg(x).then(|| x.log10())),
+        ("log2", 1) => One(|x| nonneg(x).then(|| x.log2())),
+        ("sin", 1) => One(|x| Some(x.sin())),
+        ("cos", 1) => One(|x| Some(x.cos())),
+        ("tan", 1) => One(|x| Some(x.tan())),
+        ("asin", 1) => One(|x| (x.abs() <= 1.0 || x.is_nan()).then(|| x.asin())),
+        ("acos", 1) => One(|x| (x.abs() <= 1.0 || x.is_nan()).then(|| x.acos())),
+        ("atan", 1) => One(|x| Some(x.atan())),
+        ("sinh", 1) => One(|x| Some(x.sinh())),
+        ("cosh", 1) => One(|x| Some(x.cosh())),
+        ("tanh", 1) => One(|x| Some(x.tanh())),
+        ("floor", 1) => One(|x| Some(x.floor())),
+        ("ceil", 1) => One(|x| Some(x.ceil())),
+        ("fix", 1) => One(|x| Some(x.trunc())),
+        ("round", 1) => One(|x| Some(x.round())),
+        ("sign", 1) => One(|x| Some(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 })),
+        ("deg2rad", 1) => One(|x| Some(x.to_radians())),
+        ("rad2deg", 1) => One(|x| Some(x.to_degrees())),
+        ("max" | "min", 1) => One(Some),
+        ("max", 2) => Two(|x, y| Some(if y > x || x.is_nan() { y } else { x })),
+        ("min", 2) => Two(|x, y| Some(if y < x || x.is_nan() { y } else { x })),
+        ("mod", 2) => Two(|x, y| Some(if y == 0.0 { x } else { x - (x / y).floor() * y })),
+        ("rem", 2) => Two(|x, y| Some(if y == 0.0 { x } else { x - (x / y).trunc() * y })),
+        ("atan2", 2) => Two(|y, x| Some(y.atan2(x))),
+        ("hypot", 2) => Two(|x, y| Some(x.hypot(y))),
+        _ => return None,
+    })
+}
+
 fn scalar_op(op: BinOp, p: f64, q: f64) -> Option<(f64, bool)> {
     let num = |x: f64| (x, false);
     let bool = |b: bool| (b as u8 as f64, true);

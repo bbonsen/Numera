@@ -106,7 +106,9 @@ v(v > 25)             % logical mask</pre>
 Comparisons <code>== != ~= &lt; &lt;= &gt; &gt;=</code>; logic <code>&amp;&amp; || ! ~</code>.
 <code>+</code> joins strings.
 As in Octave, <code>x += 2</code> means <code>x = x + 2</code> (also <code>-= *= /= ^=</code>, and on
-<code>v(i)</code> or <code>s.f</code>), and the statements <code>k++</code> and <code>k--</code> add or subtract 1.</p>
+<code>v(i)</code> or <code>s.f</code>), and the statements <code>k++</code> and <code>k--</code> add or subtract 1.
+Integer classes (<code>int8</code> … <code>uint64</code>) round and saturate; <code>int64</code> and <code>uint64</code>
+are exact over their whole range, e.g. <code>intmax("int64") - 1</code>.</p>
 <h3>Control flow</h3>
 <pre class="ex">for k = 1:3
   if mod(k, 2) == 0
