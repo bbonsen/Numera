@@ -1,5 +1,6 @@
 % OD: integration, ODE solvers and root finding (accuracy checked against closed forms)
 % check: a b c d e f g h k l m
+% matlab: h   (Octave's ode15s needs SUNDIALS, which the CI's Octave build lacks; the stiff solvers are checked in crates/numera-sim/tests/lang_ode.rs)
 a = integral(@(x) exp(-x.^2), -Inf, Inf) - sqrt(pi);
 a = abs(a) < 1e-9;
 b = abs(quadgk(@(x) 1 ./ sqrt(x), 0, 1) - 2) < 1e-9;

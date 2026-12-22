@@ -29,6 +29,12 @@ const fn spec(name: &'static str, max: Option<usize>, help: &'static str, f: Bui
 
 const SPECS: &[Spec] = &[
     spec(
+        "del2",
+        None,
+        "L = del2(U) — the discrete Laplacian, as MATLAB: for a matrix (∂²U/∂x² + ∂²U/∂y²)/4, for a vector ∂²U/∂x²/4, for an N-D array\n  the sum of the second derivatives over 2N. Central second differences inside, linearly extrapolated at the edges\n  (directions shorter than 3 points add 0). del2(U, h), del2(U, hx, hy, …) set the spacing as gradient does (scalars or coordinates).\n  Example: del2([1 4 9 16 25]) gives [0.5 0.5 0.5 0.5 0.5].",
+        del2,
+    ),
+    spec(
         "resample",
         Some(5),
         "y = resample(x, p, q) — x resampled at p/q times the sample rate (each column of a matrix), as MATLAB: an ideal lowpass filter\n  cut off at 1/(2·max(p, q)), 2·10·max(p, q) + 1 taps under a Kaiser window (beta 5), applied by upsampling by p and downsampling by q,\n  delay compensated; the output has ceil(n·p/q) samples. resample(x, p, q, n) uses 2·n·max(p, q) + 1 taps, resample(x, p, q, n, beta)\n  another Kaiser beta, resample(x, p, q, b) the filter b. [y, b] = resample(...) also gives the filter. p and q are whole numbers.\n  Octave's signal package designs its filter differently, so its results differ slightly. Example: resample(1:4, 2, 1) has 8 samples.",
@@ -91,12 +97,16 @@ const SPECS: &[Spec] = &[
     spec(
         "multcompare",
         None,
-        "c = multcompare(stats) — which pairs of group means differ, after [p, tbl, stats] = anova1(...), or which mean ranks after kruskalwallis(...)\n  (rank variance corrected for ties, normal quantiles, as MATLAB). Each row of c is one pair:\n  [group i, group j, lower bound, difference of means, upper bound, p-value]. [c, m, h, gnames] = multcompare(...) also gives the means\n  and their standard errors (m), no figure (h = []), and the group names. Options: \"Alpha\" (0.05), \"CriticalValueType\" (\"tukey-kramer\"\n  default, \"bonferroni\", \"dunn-sidak\", \"scheffe\", \"lsd\"), \"Display\" (ignored: Numera draws no figure).\n  Example: c = multcompare(stats) after [~, ~, stats] = anova1([1 2 3; 2 3 4; 3 4 5], [], \"off\").",
+        "c = multcompare(stats) — which pairs of group means differ, after [p, tbl, stats] = anova1(...), which mean ranks after kruskalwallis(...)\n  (rank variance corrected for ties, normal quantiles, as MATLAB), or which population marginal means after anovan(...) (\"Dimension\",\n  the grouping factors to compare, default 1; the other factors weighted equally, continuous ones at their means). Each row of c is one pair:\n  [group i, group j, lower bound, difference of means, upper bound, p-value]. [c, m, h, gnames] = multcompare(...) also gives the means\n  and their standard errors (m), no figure (h = []), and the group names. Options: \"Alpha\" (0.05), \"CriticalValueType\" (\"tukey-kramer\"\n  default, \"bonferroni\", \"dunn-sidak\", \"scheffe\", \"lsd\"), \"Display\" (ignored: Numera draws no figure).\n  Example: c = multcompare(stats) after [~, ~, stats] = anova1([1 2 3; 2 3 4; 3 4 5], [], \"off\").",
         multcompare,
     ),
 ];
 
 pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
+    if name == "gradient" {
+        // F and a spacing per dimension
+        return Some(None);
+    }
     SPECS.iter().find(|s| s.name == name).map(|s| s.max)
 }
 
@@ -104,6 +114,127 @@ pub(crate) fn register(it: &mut Interpreter) {
     for s in SPECS {
         it.register(s.name, s.help, s.f);
     }
+    // the numeric gradient; symbolic arguments go to the symbolic one
+    let sym = it.builtin_fn("gradient");
+    let help: &'static str = Box::leak(
+        format!(
+            "{GRADIENT_HELP}{}",
+            it.builtin_help("gradient").map(|h| format!("\n  Symbolic: {h}")).unwrap_or_default()
+        )
+        .into_boxed_str(),
+    );
+    it.register("gradient", help, move |it, a, nargout| {
+        if a.iter().any(|v| matches!(v, Value::Sym(_))) {
+            if let Some(f) = &sym {
+                return f(it, a, nargout);
+            }
+        }
+        gradient(&a, nargout)
+    });
+}
+
+const GRADIENT_HELP: &str = "FX = gradient(F) — the numerical gradient of a vector: central differences (F(i+1) − F(i−1))/2 inside, one-sided\n  differences F(2) − F(1) and F(end) − F(end−1) at the ends (one element gives 0). [FX, FY] = gradient(F) of a matrix: FX along the\n  columns (dimension 2, x), FY along the rows (dimension 1, y), as MATLAB; [FX, FY, FZ, …] for N-D arrays (then dimensions 3, 4, …).\n  gradient(F, h) uses spacing h in every direction; gradient(F, hx, hy, …) one spacing per dimension, each a scalar or the coordinates\n  along it (uneven spacing: (F(i+1) − F(i−1))/(x(i+1) − x(i−1)) inside). Example: gradient([1 4 9 16]) gives [3 4 6 7].";
+
+/// The directions of gradient and del2 in MATLAB's order (x = dimension 2, y = dimension 1,
+/// then 3, 4, …; a vector has one) and the coordinates along each from the spacing arguments.
+fn directions(f: &Matrix, spacing: &[Value], name: &str) -> Result<Vec<(usize, Vec<f64>)>> {
+    let dims = f.dims();
+    let vector = f.is_vector() && dims.len() == 2;
+    let order: Vec<usize> = if vector {
+        vec![if f.rows == 1 { 1 } else { 0 }]
+    } else {
+        let mut o = vec![1, 0];
+        o.extend(2..dims.len());
+        o
+    };
+    if !spacing.is_empty() && spacing.len() != 1 && spacing.len() != order.len() {
+        return Err(Error::msg(format!("{name}: give one spacing for all directions or one per direction ({})", order.len())));
+    }
+    order
+        .iter()
+        .enumerate()
+        .map(|(k, &dim)| {
+            let n = dims.get(dim).copied().unwrap_or(1);
+            let h = match spacing.len() {
+                0 => Matrix::scalar(1.0),
+                1 => spacing[0].to_matrix()?,
+                _ => spacing[k].to_matrix()?,
+            };
+            let x: Vec<f64> = if h.numel() == 1 {
+                (0..n).map(|i| i as f64 * h.data[0]).collect()
+            } else if h.numel() == n && (spacing.len() > 1 || vector) {
+                h.data.clone()
+            } else {
+                return Err(Error::msg(format!("{name}: the spacing for direction {} must be a scalar or {n} coordinates", k + 1)));
+            };
+            Ok((dim, x))
+        })
+        .collect()
+}
+
+/// MATLAB's numeric gradient.
+fn gradient(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
+    let f = mat(a, 0).map_err(|e| if a.is_empty() { Error::msg("gradient(F) needs an array") } else { e })?;
+    let dirs = directions(&f, &a[1..], "gradient")?;
+    let nout = nargout.max(1);
+    if nout > dirs.len() {
+        let d = dirs.len();
+        return Err(Error::msg(format!("gradient: an array with {d} direction{} gives at most {d} output{}", if d == 1 { "" } else { "s" }, if d == 1 { "" } else { "s" })));
+    }
+    Ok(dirs
+        .iter()
+        .take(nout)
+        .map(|(dim, x)| {
+            num(map_lines(&f, *dim, x.len(), |v| {
+                let n = v.len();
+                if n < 2 {
+                    return vec![0.0; n];
+                }
+                (0..n)
+                    .map(|i| {
+                        let (lo, hi) = (i.saturating_sub(1), (i + 1).min(n - 1));
+                        (v[hi] - v[lo]) / (x[hi] - x[lo])
+                    })
+                    .collect()
+            }))
+        })
+        .collect())
+}
+
+/// MATLAB's del2: half the second difference along each direction (linearly extrapolated
+/// at the ends), summed and divided by the number of dimensions, so a matrix gives ∇²U/4.
+fn del2(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let f = mat(&a, 0).map_err(|e| if a.is_empty() { Error::msg("del2(U) needs an array") } else { e })?;
+    let dirs = directions(&f, &a[1..], "del2")?;
+    let nd = f.dims().len().max(2) as f64;
+    let mut out = f.clone();
+    out.data.iter_mut().for_each(|v| *v = 0.0);
+    for (dim, x) in &dirs {
+        let g = map_lines(&f, *dim, x.len(), |v| {
+            let n = v.len();
+            let mut g = vec![0.0; n];
+            if n < 3 {
+                return g;
+            }
+            let h: Vec<f64> = x.windows(2).map(|w| w[1] - w[0]).collect();
+            for i in 1..n - 1 {
+                g[i] = ((v[i + 1] - v[i]) / h[i] - (v[i] - v[i - 1]) / h[i - 1]) / (h[i] + h[i - 1]);
+            }
+            if n == 3 {
+                g[0] = g[1];
+                g[2] = g[1];
+            } else {
+                g[0] = g[1] * (h[0] + h[1]) / h[1] - g[2] * h[0] / h[1];
+                g[n - 1] = -g[n - 3] * h[n - 2] / h[n - 3] + g[n - 2] * (h[n - 2] + h[n - 3]) / h[n - 3];
+            }
+            g
+        });
+        for (o, v) in out.data.iter_mut().zip(&g.data) {
+            *o += v;
+        }
+    }
+    out.data.iter_mut().for_each(|v| *v /= nd);
+    Ok(vec![num(out)])
 }
 
 // ---------------------------------------------------------------- helpers
@@ -1297,21 +1428,40 @@ fn multcompare(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
     };
     let field = |name: &str| st.get(0, name).cloned().ok_or_else(|| Error::msg(format!("multcompare: stats has no field \"{name}\"")));
     let source = field("source")?.text().unwrap_or("").to_string();
-    // group estimates, their counts, the error variance and its degrees of freedom
-    let (means, ns, s, df) = match source.as_str() {
-        "anova1" => (field("means")?.to_matrix()?.data, field("n")?.to_matrix()?.data, field("s")?.as_scalar()?, field("df")?.as_scalar()?),
+    let opts = options(&a, 1, &["Alpha", "CriticalValueType", "Display", "Ctype", "Dimension", "Estimate"])?;
+    // group estimates, their covariance, the degrees of freedom and the group names
+    let diag = |v: Vec<f64>| {
+        let k = v.len();
+        let mut m = Matrix::zeros(k, k);
+        for (i, x) in v.into_iter().enumerate() {
+            m.set(i, i, x);
+        }
+        m
+    };
+    let (means, cov, df, gnames) = match source.as_str() {
+        "anova1" => {
+            let ns = field("n")?.to_matrix()?.data;
+            let s = field("s")?.as_scalar()?;
+            (field("means")?.to_matrix()?.data, diag(ns.iter().map(|n| s * s / n).collect()), field("df")?.as_scalar()?, field("gnames")?)
+        }
         "kruskalwallis" => {
             // mean ranks, with the variance of the ranks (corrected for ties) and normal quantiles
             let ns = field("n")?.to_matrix()?.data;
             let sumt = st.get(0, "sumt").map_or(Ok(0.0), |v| v.as_scalar())?;
             let nn: f64 = ns.iter().sum();
             let mse = nn * (nn + 1.0) / 12.0 - sumt / (12.0 * (nn - 1.0));
-            (field("meanranks")?.to_matrix()?.data, ns, mse.sqrt(), f64::INFINITY)
+            (field("meanranks")?.to_matrix()?.data, diag(ns.iter().map(|n| mse / n).collect()), f64::INFINITY, field("gnames")?)
         }
-        _ => return Err(Error::msg(format!("multcompare: stats from \"{source}\" is not supported yet")).hint("use the stats of anova1 or kruskalwallis")),
+        "anovan" => {
+            let dims: Vec<usize> = match find_opt(&opts, "dimension") {
+                Some(v) => v.to_matrix()?.data.iter().map(|&d| d as usize).collect(),
+                None => vec![1],
+            };
+            let (m, c, g) = marginal_means(&field, &dims)?;
+            (m, c, field("dfe")?.as_scalar()?, g)
+        }
+        _ => return Err(Error::msg(format!("multcompare: stats from \"{source}\" is not supported yet")).hint("use the stats of anova1, kruskalwallis or anovan")),
     };
-    let gnames = field("gnames")?;
-    let opts = options(&a, 1, &["Alpha", "CriticalValueType", "Display", "Ctype", "Dimension", "Estimate"])?;
     let alpha = find_opt(&opts, "alpha").map_or(Ok(0.05), |v| v.as_scalar())?;
     if !(alpha > 0.0 && alpha < 1.0) {
         return Err(Error::msg("multcompare: \"Alpha\" must be between 0 and 1"));
@@ -1333,7 +1483,7 @@ fn multcompare(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
     for i in 0..k {
         for j in i + 1..k {
             let d = means[i] - means[j];
-            let se = s * (1.0 / ns[i] + 1.0 / ns[j]).sqrt();
+            let se = (cov.get(i, i) + cov.get(j, j) - 2.0 * cov.get(i, j)).sqrt();
             let t = (d / se).abs();
             let p_two = 2.0 * (1.0 - tcdf(t, df));
             let p = match ctype.as_str() {
@@ -1349,12 +1499,96 @@ fn multcompare(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
     let c = if rows.is_empty() { Matrix::zeros(0, 6) } else { Matrix::from_rows(&rows) };
     let mut out = vec![num(c)];
     if nargout > 1 {
-        let m: Vec<Vec<f64>> = means.iter().zip(&ns).map(|(mu, n)| vec![*mu, s / n.sqrt()]).collect();
+        let m: Vec<Vec<f64>> = means.iter().enumerate().map(|(i, mu)| vec![*mu, cov.get(i, i).sqrt()]).collect();
         out.push(num(Matrix::from_rows(&m)));
         out.push(num(Matrix::empty()));
         out.push(gnames);
     }
     Ok(out)
+}
+
+/// Population marginal means of anovan's grouping factors `dims` (1-based): the fitted model
+/// with equal weight on the levels of the other factors (their effect-coded columns average
+/// to zero) and continuous factors at their means; with their covariance and the group names.
+fn marginal_means(field: &dyn Fn(&str) -> Result<Value>, dims: &[usize]) -> Result<(Vec<f64>, Matrix, Value)> {
+    let coeffs = field("coeffs").map_err(|_| Error::msg("multcompare: these anovan stats have no coefficients").hint("get them from [p, tbl, stats] = anovan(...)"))?.to_matrix()?.data;
+    let cov = field("coeffcov")?.to_matrix()?;
+    let terms = field("terms")?.to_matrix()?;
+    let nlevels: Vec<usize> = field("nlevels")?.to_matrix()?.data.iter().map(|&v| v as usize).collect();
+    let continuous: Vec<bool> = field("continuous")?.to_matrix()?.data.iter().map(|&v| v != 0.0).collect();
+    let vmeans = field("vmeans")?.to_matrix()?.data;
+    let varnames: Vec<String> = match field("varnames")? {
+        Value::Cell(c) => c.data.iter().map(|v| v.text().unwrap_or("").to_string()).collect(),
+        _ => vec![],
+    };
+    let Value::Cell(grp) = field("grpnames")? else { return Err(Error::msg("multcompare: anovan stats without grpnames")) };
+    let nf = nlevels.len();
+    if dims.is_empty() || dims.iter().any(|&d| d < 1 || d > nf) {
+        return Err(Error::msg(format!("multcompare: \"Dimension\" must list grouping factors from 1 to {nf}")));
+    }
+    if dims.iter().any(|&d| continuous[d - 1]) {
+        return Err(Error::msg("multcompare: \"Dimension\" cannot name a continuous factor"));
+    }
+    let level_names = |f: usize| -> Vec<String> {
+        match &grp.data[f] {
+            Value::Cell(c) => c.data.iter().map(|v| v.text().unwrap_or("").to_string()).collect(),
+            _ => vec![],
+        }
+    };
+    // the groups: every combination of levels, the first factor varying fastest
+    let count: usize = dims.iter().map(|&d| nlevels[d - 1]).product();
+    let p = coeffs.len();
+    let mut ls: Vec<Vec<f64>> = Vec::with_capacity(count);
+    let mut names = Vec::with_capacity(count);
+    for g in 0..count {
+        let mut level = vec![usize::MAX; nf];
+        let mut rest = g;
+        for &d in dims {
+            level[d - 1] = rest % nlevels[d - 1];
+            rest /= nlevels[d - 1];
+        }
+        names.push(dims.iter().map(|&d| format!("{}={}", varnames.get(d - 1).cloned().unwrap_or_default(), level_names(d - 1).get(level[d - 1]).cloned().unwrap_or_default())).collect::<Vec<_>>().join(","));
+        // the row of the design for this group, term by term as anovan built it
+        let mut l = vec![1.0];
+        for t in 0..terms.rows {
+            let mut cols = vec![1.0];
+            for j in 0..nf {
+                if terms.get(t, j) == 0.0 {
+                    continue;
+                }
+                let vals: Vec<f64> = if continuous[j] {
+                    vec![vmeans[j]]
+                } else if level[j] == usize::MAX {
+                    // averaged over this factor's levels: effect columns sum to zero
+                    vec![0.0; nlevels[j].saturating_sub(1)]
+                } else {
+                    let nl = nlevels[j];
+                    (0..nl.saturating_sub(1)).map(|k| if level[j] == k { 1.0 } else if level[j] == nl - 1 { -1.0 } else { 0.0 }).collect()
+                };
+                cols = cols.iter().flat_map(|c| vals.iter().map(move |v| c * v)).collect();
+            }
+            l.extend(cols);
+        }
+        if l.len() != p {
+            return Err(Error::msg("multcompare: the anovan stats do not fit together (coefficients and terms)"));
+        }
+        ls.push(l);
+    }
+    let means: Vec<f64> = ls.iter().map(|l| l.iter().zip(&coeffs).map(|(a, b)| a * b).sum()).collect();
+    let mut c = Matrix::zeros(count, count);
+    for (i, li) in ls.iter().enumerate() {
+        for (j, lj) in ls.iter().enumerate() {
+            let mut v = 0.0;
+            for (a, la) in li.iter().enumerate() {
+                for (b, lb) in lj.iter().enumerate() {
+                    v += la * cov.get(a, b) * lb;
+                }
+            }
+            c.set(i, j, v);
+        }
+    }
+    let gn = crate::containers::cell_val(crate::containers::CellArray::new(count, 1, names.into_iter().map(Value::Char).collect()));
+    Ok((means, c, gn))
 }
 
 #[cfg(test)]

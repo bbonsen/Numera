@@ -25,6 +25,7 @@ pub mod error;
 mod everyday;
 mod everyday_numeric;
 mod everyday_data;
+mod everyday_more;
 mod scattered;
 mod int64;
 mod classes;

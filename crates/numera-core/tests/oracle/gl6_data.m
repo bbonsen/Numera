@@ -12,4 +12,5 @@ g = griddata([0 1 0 1], [0 0 1 1], [1 2 3 4], [0.2 0.9], [0.1 0.8], 'nearest');
 h = griddata([0 1 0 1 0.5], [0 0 1 1 0.5], [0 1 1 2 1], [0.25 0.7], [0.75 0.1], 'v4');
 [~, ~, st] = anova1([1 2 3; 2 3 4; 3 4 6], [], 'off');
 k = multcompare(st, 'CriticalValueType', 'bonferroni', 'Display', 'off');
+k = k(:, 1:6);   % newer Octave statistics packages add two columns (t statistic, df); MATLAB has six
 l = multcompare(st, 'Display', 'off');
