@@ -270,7 +270,7 @@ fn var_format(path: &str) -> Result<super::VarFormat> {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "save",
-        "save(\"file.mat\") — save every variable in a MATLAB MAT file (v5, compressed); save(\"file.mat\", \"x\", \"y\") only those;\n  save(\"file.mat\", \"-v7.3\") an HDF5-based v7.3 file; save(\"file.h5\") a plain HDF5 file.\n  Numbers, logicals, text, string arrays, datetimes (as datenum) and durations (as seconds) are saved;\n  tables become a struct of columns, with their units in a struct T_units beside them (load puts them back);\n  v7.3 and HDF5 also keep complex numbers, cells and structs. Other values are skipped.",
+        "save(\"file.mat\") — save every variable in a MATLAB MAT file (v5, compressed); save(\"file.mat\", \"x\", \"y\") only those;\n  save(\"file.mat\", \"-v7.3\") an HDF5-based v7.3 file; save(\"file.h5\") a plain HDF5 file.\n  Numbers, logicals, text, string arrays, datetimes (as datenum) and durations (as seconds) are saved;\n  tables become a struct of columns, with their units in a struct T_units beside them (load puts them back);\n  cell arrays and struct arrays of these are saved with all their dimensions; v7.3 and HDF5 also keep complex numbers. Other values (objects, function handles) are skipped.",
         |it, a, _| {
             let path = str_arg(&a, 0, "the file name")?.to_string();
             let f = var_format(&path)?;
@@ -293,7 +293,7 @@ pub fn register(it: &mut Interpreter) {
             let skipped = (f.write)(std::path::Path::new(&path), &vars, &flags).map_err(|e| with_path(&path, e))?;
             if !skipped.is_empty() {
                 if !names.is_empty() {
-                    return Err(Error::msg(format!("cannot save {}", skipped.join("; "))).hint("MAT files hold numbers, logicals, text, datetimes, durations and tables"));
+                    return Err(Error::msg(format!("cannot save {}", skipped.join("; "))).hint("MAT files hold numbers, logicals, text, datetimes, durations, tables, cell arrays and structs (not objects or function handles)"));
                 }
                 it.print(&format!("not saved: {}\n", skipped.join("; ")));
             }

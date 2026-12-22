@@ -60,6 +60,17 @@ impl Interpreter {
                 let mut found: Vec<(String, usize, PathBuf)> = Vec::new();
                 for e in entries.flatten() {
                     let p = e.path();
+                    // a class folder @Name holds Name.m (the classdef) and its methods' files
+                    if let Some(class) = p.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix('@')) {
+                        for (rank, ext) in EXTENSIONS.iter().enumerate() {
+                            let f = p.join(format!("{class}.{ext}"));
+                            if f.is_file() {
+                                found.push((class.to_string(), rank, f));
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     let (Some(stem), Some(ext)) = (p.file_stem().and_then(|s| s.to_str()), p.extension().and_then(|s| s.to_str())) else { continue };
                     if let Some(rank) = EXTENSIONS.iter().position(|x| *x == ext) {
                         if p.is_file() {
@@ -145,8 +156,8 @@ impl Interpreter {
         let loaded = self.load_file(path)?;
         match &loaded.unit {
             Unit::Function { main, locals } => self.call_user_in(main, Some(loaded.origin.clone()), Some(locals.clone()), args, nargout),
-            Unit::Class { def, locals } => {
-                let info = self.define_class(def, Some(loaded.origin.clone()), Some(locals), true)?;
+            Unit::Class { .. } => {
+                let info = self.class_from_file(path)?.ok_or_else(|| Error::msg(format!("`{}` is not a class file", path.display())))?;
                 self.construct(&info, args, nargout)
             }
             Unit::Script(stmts) => {

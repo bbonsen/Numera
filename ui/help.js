@@ -212,10 +212,14 @@ numbers; a class that starts <code>classdef Name &lt; handle</code> gives shared
 method can change them. Methods are called as <code>p.norm()</code> or <code>norm(p)</code>;
 methods named <code>plus</code>, <code>minus</code>, <code>mtimes</code>, <code>eq</code>, … define
 the operators, and a <code>disp</code> method how the object is shown. Also supported:
-<code>methods (Static)</code> (<code>Point.origin()</code>), <code>properties (Constant)</code>, and
-properties and methods inherited from another class (<code>classdef Point3 &lt; Point</code>). Not
-yet: calling the superclass constructor, property attributes and validation, <code>get.</code>/<code>set.</code>
-methods, events, enumerations and arrays of objects.</p>
+<code>methods (Static)</code> (<code>Point.origin()</code>), <code>properties (Constant)</code>,
+<code>(Dependent)</code> with <code>get.x</code>/<code>set.x</code> methods, validation
+(<code>x (1,1) double {mustBePositive}</code>), <code>SetAccess</code>/<code>GetAccess</code>/<code>Access</code>
+(<code>private</code>, <code>protected</code>, <code>immutable</code>), inheritance
+(<code>classdef Point3 &lt; Point</code>, with <code>obj = obj@Point(x, y)</code> in the constructor and
+<code>norm@Point(obj)</code> in a method), arrays of objects (<code>p(3) = Point(1, 2)</code>,
+<code>[p.x]</code>), a class folder <code>@Point</code> with methods in their own files, and
+<code>enumeration</code> blocks (<code>Color.Red</code>). Not yet: events, arrays of handle objects.</p>
 <pre>classdef Point
   properties
     x = 0

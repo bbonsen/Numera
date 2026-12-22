@@ -996,6 +996,10 @@ impl<'a> Reader<'a> {
         let mshape = matlab_dims(&dims);
         let n_all = numera_core::alloc::numel(&mshape)?;
         let numeric = matches!(t, Dtype::Int { .. } | Dtype::Float { .. } | Dtype::Compound { .. }) && class.as_deref() != Some("char");
+        // a cell array may have any number of dimensions
+        if t == Dtype::Ref && matches!(class.as_deref(), Some("cell") | None) {
+            return self.cell(&raw, &mshape);
+        }
         let (rows, cols) = match matlab_shape(&dims) {
             Ok(s) => s,
             Err(_) if numeric => (0, 0),
@@ -1003,8 +1007,7 @@ impl<'a> Reader<'a> {
         };
         let n = rows * cols;
         match (&t, class.as_deref()) {
-            (Dtype::Ref, Some("cell") | None) => self.cell(&raw, rows, cols),
-            (Dtype::Ref, Some(c)) => Ok(Read_::Skip(format!("references of class {c}"))),
+            (Dtype::Ref, c) => Ok(Read_::Skip(format!("references of class {}", c.unwrap_or("none")))),
             (_, Some("function_handle")) => Ok(Read_::Skip("a function handle".into())),
             (Dtype::Int { .. }, Some("char")) => {
                 let units = numbers(&t, &raw, t.size(), 0, n)?;
@@ -1051,8 +1054,9 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn cell(&mut self, raw: &[u8], rows: usize, cols: usize) -> Result<Read_> {
-        let n = rows * cols;
+    fn cell(&mut self, raw: &[u8], shape: &[usize]) -> Result<Read_> {
+        let n: usize = shape.iter().product();
+        let (rows, cols) = (shape[0], n / shape[0].max(1));
         let mut vals = Vec::with_capacity(n);
         for k in 0..n {
             let addr = le(raw.get(k * 8..k * 8 + 8).ok_or_else(|| bad("a cell array is short"))?);
@@ -1066,11 +1070,11 @@ impl<'a> Reader<'a> {
             }
         }
         // text only: a string array, like the v5 reader
-        if vals.iter().all(|v| matches!(v, Value::Str(_)) || matches!(v, Value::Num(m) if m.is_empty())) {
+        if shape.len() == 2 && vals.iter().all(|v| matches!(v, Value::Str(_)) || matches!(v, Value::Num(m) if m.is_empty())) {
             let texts = vals.into_iter().map(|v| if let Value::Str(s) = v { s } else { String::new() }).collect();
             return Ok(Read_::Val(numera_core::strings::value(rows, cols, texts)));
         }
-        Ok(Read_::Val(Value::Cell(Rc::new(CellArray { nd: Vec::new(), rows, cols, data: vals }))))
+        Ok(Read_::Val(Value::Cell(Rc::new(CellArray::nd(shape, vals)))))
     }
 
     fn sparse(&mut self, members: &[(String, u64)], nrows: usize, logical: bool) -> Result<Read_> {
@@ -1112,7 +1116,7 @@ impl<'a> Reader<'a> {
     /// (how tables are saved). Struct arrays (fields of references) become struct arrays.
     fn group(&mut self, members: Vec<(String, u64)>, matlab: bool) -> Result<Read_> {
         let mut fields = Vec::new();
-        let mut arrays: Vec<(String, Vec<Value>, (usize, usize))> = Vec::new();
+        let mut arrays: Vec<(String, Vec<Value>, Vec<usize>)> = Vec::new();
         for (name, addr) in members {
             if name.starts_with('#') {
                 continue;
@@ -1124,15 +1128,15 @@ impl<'a> Reader<'a> {
                 if !attrs.iter().any(|a| a.name == "MATLAB_class") {
                     let (dims, t, raw) = self.f.dataset(&msgs)?;
                     if t == Dtype::Ref {
-                        let Ok((r, c)) = matlab_shape(&dims) else { return Ok(Read_::Skip("an N-D struct array".into())) };
+                        let shape = matlab_dims(&dims);
                         let mut vals = Vec::new();
-                        for k in 0..r * c {
+                        for k in 0..shape.iter().product::<usize>() {
                             match self.object(le(raw.get(k * 8..k * 8 + 8).ok_or_else(|| bad("a struct array is short"))?))? {
                                 Read_::Val(v) => vals.push(v),
                                 Read_::Skip(why) => return Ok(Read_::Skip(format!("a struct array whose field `{name}` holds {why}"))),
                             }
                         }
-                        arrays.push((name, vals, (r, c)));
+                        arrays.push((name, vals, shape));
                         continue;
                     }
                 }
@@ -1143,13 +1147,15 @@ impl<'a> Reader<'a> {
             }
         }
         if !arrays.is_empty() {
-            let (r, c) = arrays[0].2;
-            if !fields.is_empty() || arrays.iter().any(|a| a.2 != (r, c)) {
+            let shape = arrays[0].2.clone();
+            if !fields.is_empty() || arrays.iter().any(|a| a.2 != shape) {
                 return Ok(Read_::Skip("a struct array with fields of different sizes".into()));
             }
             let names: Vec<String> = arrays.iter().map(|a| identifier(&a.0)).collect();
-            let elems = (0..r * c).map(|k| arrays.iter().map(|a| a.1[k].clone()).collect()).collect();
-            return Ok(Read_::Val(numera_core::containers::struct_val(StructArray { nd: Vec::new(), class: None, rows: r, cols: c, fields: names, elems })));
+            let n: usize = shape.iter().product();
+            let elems = (0..n).map(|k| arrays.iter().map(|a| a.1[k].clone()).collect()).collect();
+            let st = StructArray { nd: Vec::new(), class: None, rows: shape[0], cols: n / shape[0].max(1), fields: names, elems };
+            return Ok(Read_::Val(numera_core::containers::struct_val(st.with_dims(&shape))));
         }
         if matlab && !fields.is_empty() {
             let cols: Option<Vec<Column>> = fields.iter().map(|(_, v)| column_of(v)).collect();
@@ -1381,7 +1387,7 @@ fn node(v: &Value) -> Option<Node> {
             };
             num_node(&m)
         }
-        Value::Str(s) => str_node(s),
+        Value::Str(s) | Value::Char(s) => str_node(s),
         Value::Strs(a) => {
             if a.data.is_empty() {
                 return Some(empty_node("cell", a.rows, a.cols));
@@ -1392,7 +1398,7 @@ fn node(v: &Value) -> Option<Node> {
             if c.data.is_empty() {
                 return Some(empty_node("cell", c.rows, c.cols));
             }
-            Node::Refs { dims: vec![c.cols as u64, c.rows as u64], items: c.data.iter().map(node).collect::<Option<_>>()?, attrs: vec![class_attr("cell")] }
+            Node::Refs { dims: c.dims().iter().rev().map(|&d| d as u64).collect(), items: c.data.iter().map(node).collect::<Option<_>>()?, attrs: vec![class_attr("cell")] }
         }
         Value::Table(t) => Node::Group {
             members: t.names.iter().zip(&t.cols).map(|(n, c)| node(&column_value(c)).map(|x| (identifier(n), x))).collect::<Option<_>>()?,
@@ -1402,6 +1408,16 @@ fn node(v: &Value) -> Option<Node> {
             members: s.fields.iter().zip(&s.elems[0]).map(|(n, v)| node(v).map(|x| (identifier(n), x))).collect::<Option<_>>()?,
             attrs: vec![class_attr("struct")],
         },
+        // a struct array: each field a dataset of references, one per element, as MATLAB writes it
+        Value::Struct(s) if s.class.is_none() && s.numel() > 1 => {
+            let dims: Vec<u64> = s.dims().iter().rev().map(|&d| d as u64).collect();
+            Node::Group {
+                members: (0..s.fields.len())
+                    .map(|k| Some((identifier(&s.fields[k]), Node::Refs { dims: dims.clone(), items: s.elems.iter().map(|e| node(&e[k])).collect::<Option<_>>()?, attrs: vec![] })))
+                    .collect::<Option<_>>()?,
+                attrs: vec![class_attr("struct")],
+            }
+        }
         _ => return None,
     })
 }
