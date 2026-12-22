@@ -1210,8 +1210,14 @@ function showTab(name) {
   if (name === "files") listFiles(files.path || undefined);
 }
 document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
+/** The sidebar tab remembered for this screen. "settings" was a tab in older versions and is
+ *  now a dialog, so a layout saved back then must not open it when the window changes screen. */
+function rememberedTab() {
+  const tab = window.NumeraLayout?.get("tab");
+  return tab && tab !== "settings" ? tab : "vars";
+}
 // the window moved to another screen: its sidebar tab (the sizes are set by layout.js)
-window.addEventListener("numera-layout", () => showTab(window.NumeraLayout.get("tab") || "vars"));
+window.addEventListener("numera-layout", () => showTab(rememberedTab()));
 
 // ---------------------------------------------------------------- console
 const history = [];
@@ -2066,8 +2072,8 @@ if (TAURI) {
     let last = window.NumeraSettings?.get("startFolder") || null;
     if (!last) try { last = localStorage.getItem("numera.folder"); } catch {}
     if (last) await call("list_dir", { path: last }).then((r) => (files.path = r.path), () => {});
-    const tab = window.NumeraLayout?.get("tab") || "vars";
-    if (tab !== "vars" && tab !== "settings") showTab(tab);
+    const tab = rememberedTab();
+    if (tab !== "vars") showTab(tab);
     logConsole("info", "Numera ready. Type commands here, or write a notebook above. Press F1 or type doc for help.");
   } catch (e) {
     started = true;

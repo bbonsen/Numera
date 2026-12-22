@@ -35,9 +35,12 @@
   /** The layout of screen `key`: its own, else the one used last, else an empty one. */
   function pick(all, key) {
     const own = all && all.screens && all.screens[key];
-    if (own) return { ...own };
     const last = all && all.screens && all.last && all.screens[all.last];
-    return last ? { ...last } : {};
+    const l = own ? { ...own } : last ? { ...last } : {};
+    // Settings was a sidebar tab in older versions and is a dialog now: a layout saved then
+    // would open the dialog each time the window changed screen
+    if (l.tab === "settings") delete l.tab;
+    return l;
   }
 
   /** `all` with `name` set to `value` for screen `key` (which becomes the one used last). */

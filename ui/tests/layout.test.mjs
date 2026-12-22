@@ -56,3 +56,11 @@ test("a remembered window is fitted to the screen it opens on", () => {
   const all = L.store(L.store({}, "1512x982", "side", 300), "1512x982", "windows", { figure: { x: 1, y: 2, w: 3, h: 4 } });
   assert.deepEqual(L.pick(all, "1512x982"), { side: 300, windows: { figure: { x: 1, y: 2, w: 3, h: 4 } } });
 });
+
+test("a Settings tab saved by an older version is not restored", () => {
+  // Settings became a dialog; restoring the old tab opened it whenever the window changed screen
+  const all = { screens: { a: { side: 250, tab: "settings" }, b: { tab: "files" } }, last: "a" };
+  assert.deepEqual(L.pick(all, "a"), { side: 250 });
+  assert.deepEqual(L.pick(all, "c"), { side: 250 }); // a new screen starting from the last one
+  assert.equal(L.pick(all, "b").tab, "files");
+});
