@@ -26,6 +26,7 @@ pub mod lexer;
 pub mod locations;
 pub mod linalg;
 mod linalg_cmds;
+mod linalg_more;
 pub mod matrix;
 mod fxhash;
 pub mod nd;

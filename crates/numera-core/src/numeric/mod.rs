@@ -5,6 +5,7 @@
 //! and before the complex-number extensions, which wrap some of these (`polyval`).
 
 mod interp1d;
+mod interpn;
 mod poly;
 mod quad;
 
@@ -17,6 +18,7 @@ use std::rc::Rc;
 pub fn register(it: &mut Interpreter) {
     poly::register(it);
     interp1d::register(it);
+    interpn::register(it);
     quad::register(it);
 }
 

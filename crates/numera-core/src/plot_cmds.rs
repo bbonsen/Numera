@@ -1466,12 +1466,22 @@ pub fn register(it: &mut Interpreter) {
         it.push_figure(fig);
         none()
     });
-    it.register("meshgrid", "[X, Y] = meshgrid(x, y) — grid matrices: X repeats x along rows, Y repeats y down columns (y defaults to x)", |_, a, _| {
+    it.register("meshgrid", "[X, Y] = meshgrid(x, y) — grid matrices: X repeats x along rows, Y repeats y down columns (y defaults to x)\n  [X, Y, Z] = meshgrid(x, y, z) — 3-D grid arrays of size numel(y)×numel(x)×numel(z) (z defaults to x)", |_, a, nargout| {
         let x = a.first().ok_or_else(|| Error::msg("missing x"))?.to_matrix()?;
         let y = match a.get(1) {
             Some(v) => v.to_matrix()?,
             None => x.clone(),
         };
+        if a.len() == 3 || nargout == 3 {
+            let z = match a.get(2) {
+                Some(v) => v.to_matrix()?,
+                None => x.clone(),
+            };
+            let dims = [y.numel(), x.numel(), z.numel()];
+            let total: usize = dims.iter().product();
+            let make = |g: &Matrix, k: usize, stride: usize| Value::Num(Matrix::nd(&dims, (0..total).map(|p| g.data[(p / stride) % dims[k]]).collect()));
+            return Ok(vec![make(&x, 1, dims[0]), make(&y, 0, 1), make(&z, 2, dims[0] * dims[1])]);
+        }
         let (nx, ny) = (x.numel(), y.numel());
         let mut xm = Matrix::zeros(ny, nx);
         let mut ym = Matrix::zeros(ny, nx);

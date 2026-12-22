@@ -288,7 +288,7 @@ pub fn hess(a: &CM) -> (CM, CM) {
 /// R = [cs -sn; sn cs]. Returns (aa, bb, cc, dd, cs, sn); cc = 0 for real eigenvalues, else
 /// aa = dd and bb·cc < 0.
 #[allow(clippy::many_single_char_names)]
-fn lanv2(a: f64, b: f64, c: f64, d: f64) -> (f64, f64, f64, f64, f64, f64) {
+pub(crate) fn lanv2(a: f64, b: f64, c: f64, d: f64) -> (f64, f64, f64, f64, f64, f64) {
     let sign = |x: f64, y: f64| x.abs().copysign(y);
     let (mut a, mut b, mut c, mut d) = (a, b, c, d);
     let (mut cs, mut sn);
@@ -807,7 +807,7 @@ impl MatFun<'_> {
 }
 
 /// Swap the adjacent diagonal entries k, k+1 of the upper triangular T, keeping A = U T U^H.
-fn swap_diag(u: &mut CM, t: &mut CM, k: usize) {
+pub(crate) fn swap_diag(u: &mut CM, t: &mut CM, k: usize) {
     let n = t.rows;
     let (a, d) = (t.at(k, k), t.at(k + 1, k + 1));
     let (c, s) = cgivens(t.at(k, k + 1), d - a);
