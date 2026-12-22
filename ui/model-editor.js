@@ -883,17 +883,28 @@
   const vertical = (b) => rotOf(b) % 180 !== 0;
   const isTri = (b) => b.type === "gain" && b.shape === "triangle";
   const DEFAULT_W = { led: 60, library_block: 140, if: 110, bus_selector: 110 };
+  // Ports sit on the grid (GRID, 10): blocks are placed so that their first port is on a grid
+  // point (snapPos), every port of a block is a whole number of grid steps from it, and sizes
+  // are whole grid steps; sizes not set by hand are whole steps of 20 so that ports are centred.
+  const GRID = PH.GRID;
+  const up20 = (v) => Math.ceil(v / 20) * 20, upGrid = (v) => Math.ceil(v / GRID) * GRID;
   const portsLen = (b) => 20 * Math.max(nInputs(b) - ctlPorts(b).length + cportsOn(b, "left").length, nOutputs(b) + cportsOn(b, "right").length) + 14;
-  const minH = (b) => Math.max(b.type === "library_block" ? 64 : ctlPorts(b).length ? 56 : 46, (vertical(b) ? 0 : portsLen(b)) + headerH(b));
-  const minW = (b) => Math.max(MIN_W, vertical(b) ? portsLen(b) : 0);
+  const minH = (b) => up20(Math.max(b.type === "library_block" ? 64 : ctlPorts(b).length ? 56 : 40, (vertical(b) ? 0 : portsLen(b)) + headerH(b)));
+  const minW = (b) => up20(Math.max(MIN_W, vertical(b) ? portsLen(b) : 0));
+  /** Where the k-th of n ports goes along an edge of length `len` that starts at `from`: 20 or a
+   * multiple of 20 apart, centred, on a whole grid step from the corner. */
+  function gridAlong(len, from, k, n) {
+    const room = len - from, pitch = 20 * Math.max(1, Math.floor(room / (Math.max(1, n) * 20)));
+    return Math.round((from + (room - pitch * (n - 1)) / 2) / GRID) * GRID + pitch * k;
+  }
   // Sum, Gain and Product can be drawn round (`shape: "circle"`): a round block takes its
   // second and third inputs on its bottom and top (`second_in: "top"` swaps them)
   const ROUNDABLE = new Set(["sum", "gain", "product"]);
   const isRound = (b) => ROUNDABLE.has(b.type) && b.shape === "circle" && nInputs(b) <= 3;
-  const roundD = (b) => Math.max(32, Math.min(b.size?.[0] ?? 44, b.size?.[1] ?? 44));
-  const blockW = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[0] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(36, b.size?.[0] ?? 56) : Math.max(minW(b), b.size?.[0] ?? DEFAULT_W[b.type] ?? W));
-  const blockH = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[1] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(36, b.size?.[1] ?? 50) : Math.max(minH(b), b.size?.[1] ?? 0));
-  const portY = (b, k, n) => headerH(b) + ((blockH(b) - headerH(b)) * (k + 0.5)) / Math.max(1, n);
+  // (round blocks and triangles: whole steps of 20, so that their middle is on the grid)
+  const roundD = (b) => Math.max(40, Math.round(Math.min(b.size?.[0] ?? 40, b.size?.[1] ?? 40) / 20) * 20);
+  const blockW = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[0] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(40, up20(b.size?.[0] ?? 60)) : Math.max(minW(b), b.size?.[0] ? upGrid(b.size[0]) : up20(DEFAULT_W[b.type] ?? W)));
+  const blockH = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[1] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(40, up20(b.size?.[1] ?? 40)) : Math.max(minH(b), b.size?.[1] ? upGrid(b.size[1]) : 0));
   const roundSide = (b, k) => (k === 0 ? "left" : (k === 1) === (b.second_in !== "top") ? "bottom" : "top");
   // a quarter turn clockwise: left → top → right → bottom → left
   const ROT_SIDE = { left: ["left", "top", "right", "bottom"], top: ["top", "right", "bottom", "left"], right: ["right", "bottom", "left", "top"], bottom: ["bottom", "left", "top", "right"] };
@@ -909,15 +920,45 @@
     const n = nd + cportsOn(b, dir === "in" ? "left" : "right").length, slot = phys ? nd + k : k;
     // the side before turning, and the place along it (0 … 1: top to bottom, left to right)
     let side = dir === "in" ? "left" : "right";
-    let f = vertical(b) ? (slot + 0.5) / Math.max(1, n) : portY(b, slot, n) / h;
+    let f = vertical(b) ? gridAlong(w, 0, slot, n) / w : gridAlong(h, headerH(b), slot, n) / h;
     // the control ports of a conditional subsystem sit on its top edge
-    if (!phys && k >= nd) { side = "top"; f = (k - nd + 1) / (nc + 1); }
+    if (!phys && k >= nd) { side = "top"; f = gridAlong(w, 0, k - nd, nc) / w; }
     if (isRound(b) || isTri(b)) f = 0.5;
     if (dir === "in" && isRound(b)) side = roundSide(b, k);
     side = ROT_SIDE[side][rotOf(b) / 90];
     return [side === "left" ? 0 : side === "right" ? w : f * w, side === "top" ? 0 : side === "bottom" ? h : f * h, side];
   }
   const inXY = (b, k) => portAt(b, "in", k);
+  /** A block's first port in its own frame (signal or physical), or null. */
+  function firstPort(b) {
+    if (isComp(b)) {
+      if (!comp(b)) return null;
+      const s = symOf(b), p = PH.symbolPorts(s)[0];
+      return p ? PH.turnPort(s, PH.rotOf(b), p) : null;
+    }
+    if (nInputs(b)) return portAt(b, "in", 0);
+    if (nOutputs(b)) return portAt(b, "out", 0);
+    const pp = pportsOf(b, diagram())[0];
+    return pp ? pportAt(b, pp.name) : null;
+  }
+  /** The place nearest (x, y) for block b where its ports are on grid points. */
+  function snapPos(b, x, y) {
+    const p = firstPort(b), m = (v) => ((v % GRID) + GRID) % GRID;
+    const [ox, oy] = p ? [m(p[0]), m(p[1])] : [0, 0];
+    return [Math.round((x + ox) / GRID) * GRID - ox, Math.round((y + oy) / GRID) * GRID - oy];
+  }
+  /**
+   * Put the blocks of a diagram with their ports on the grid. Blocks placed before the ports
+   * were (a model from 0.6 or older) move by a few units once, when the diagram is shown;
+   * components wait for the catalog (their ports come from it).
+   */
+  function snapBlocks(d) {
+    for (const b of d.blocks) {
+      if (!Array.isArray(b.pos) || (isComp(b) && !comp(b))) continue;
+      const p = snapPos(b, b.pos[0], b.pos[1]);
+      if (p[0] !== b.pos[0] || p[1] !== b.pos[1]) b.pos = p;
+    }
+  }
   const inPort = (b, k) => { const [x, y] = portAt(b, "in", k); return [b.pos[0] + x, b.pos[1] + y]; };
   const outPort = (b, k) => { const [x, y] = portAt(b, "out", k); return [b.pos[0] + x, b.pos[1] + y]; };
 
@@ -1333,6 +1374,7 @@
     if (st.chart) return renderChart();
     renderAnim();
     const d = diagram();
+    snapBlocks(d);
     const gw = st.root.querySelector(".me-wires");
     const gb = st.root.querySelector(".me-blocks");
     gw.innerHTML = "";
@@ -1516,6 +1558,13 @@
     for (const r of routes) { const c = cost(r) * 1000 + simplify(r).length; if (c < bc) { best = r; bc = c; } }
     return simplify(best);
   }
+  /** The corners of a dragged link route ({ points } as on a wire), with its ends where the ports are now. */
+  function routedLink(a, b, points) {
+    const P = points.map((p) => [...p]), L = P.length - 1;
+    if (across(a[2])) P[0][1] = a[1]; else P[0][0] = a[0];
+    if (across(b[2])) P[L][1] = b[1]; else P[L][0] = b[0];
+    return [[a[0], a[1]], ...P, [b[0], b[1]]];
+  }
   /** Draw the links; returns how many links meet at each port ("R1.p" -> n). */
   function renderLinks(d, gw, by) {
     const count = new Map();
@@ -1526,7 +1575,8 @@
       for (const e of l.slice(0, 2)) count.set(e, (count.get(e) || 0) + 1);
       const body = (b) => [b.pos[0], b.pos[1], b.pos[0] + blockW(b), b.pos[1] + blockH(b)];
       const obs = [...d.blocks.filter((x) => x !== ends[0].b && x !== ends[1].b).map(blockRect), body(ends[0].b), body(ends[1].b)];
-      const P = linkRoute(ends[0].at, ends[1].at, obs);
+      const pts = wireData(l)?.points;
+      const P = pts?.length ? routedLink(ends[0].at, ends[1].at, pts) : linkRoute(ends[0].at, ends[1].at, obs);
       st.linkPts[i] = P;
       const domain = ends.map((e) => pportsOf(e.b, d).find((p) => p.name === e.port)?.domain).find(Boolean);
       const sel = st.sel?.kind === "link" && st.sel.index === i;
@@ -2412,8 +2462,11 @@
       const [a, b] = d.links[st.sel.index];
       el("h3", {}, box, "Physical link");
       el("div", { class: "info" }, box, `${a} — ${b}`);
-      el("div", { class: "hint" }, box, `Joins the two ports into one node: their ${LINK_RULE[portDomain(a)] || LINK_RULE.translational}. Drag from a port onto a link to join that node too.`);
-      el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, null, "Delete link"));
+      const l = d.links[st.sel.index];
+      el("div", { class: "hint" }, box, `Joins the two ports into one node: their ${LINK_RULE[portDomain(a)] || LINK_RULE.translational}. Drag from a port onto a link to join that node too. Drag a segment of the link to route it your way.`);
+      const row = el("div", { class: "row" }, box);
+      if (wireData(l)?.points) el("button", { onclick: () => mutate(() => setWireData(l, "points", undefined)), title: "Forget the dragged route and route the link automatically again" }, row, "Automatic route");
+      row.appendChild(el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, null, "Delete link"));
       return;
     }
     if (st.sel && st.sel.kind === "note") {
@@ -3222,7 +3275,7 @@
     const ren = (s) => { const e = parseEnd(s); return rename.get(e.id) + s.slice(e.id.length); };
     const connections = (clip.connections || []).filter(([s, t]) => rename.has(parseEnd(s).id) && rename.has(parseEnd(t).id)).map(([s, t, m]) => (m ? [ren(s), ren(t), shiftWire(m, dx, dy)] : [ren(s), ren(t)]));
     const links = (clip.links || []).filter(([a, b]) => rename.has(PH.linkEnd(a).id) && rename.has(PH.linkEnd(b).id))
-      .map(([a, b]) => [a, b].map((e) => { const { id, port } = PH.linkEnd(e); return `${rename.get(id)}.${port}`; }));
+      .map(([a, b, m]) => [a, b].map((e) => { const { id, port } = PH.linkEnd(e); return `${rename.get(id)}.${port}`; }).concat(m ? [shiftWire(m, dx, dy)] : []));
     mutate(() => {
       d.blocks.push(...blocks);
       d.connections.push(...connections);
@@ -3879,7 +3932,10 @@
     const link = e.target.closest("[data-link]");
     if (e.button === 0 && link) {
       const i = +link.dataset.link;
+      const P = st.linkPts?.[i];
       if (!(st.sel?.kind === "link" && st.sel.index === i)) { st.sel = { kind: "link", index: i }; renderDiagram(); renderProps(); }
+      // a drag on the link moves the segment under the pointer, as on a wire
+      if (P && P.length >= 2) st.drag = { kind: "segment", link: true, index: i, P, seg: nearestSeg(P, x, y), x0: x, y0: y, moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
       e.preventDefault();
       return;
     }
@@ -3905,7 +3961,11 @@
       } else if (!ids.includes(b.id)) { st.sel = { kind: "block", id: b.id }; renderDiagram(); renderProps(); }
       // all selected blocks move together
       const group = selIds().map(blockById).filter(Boolean).map((m) => ({ b: m, x: m.pos[0], y: m.pos[1] }));
-      st.drag = { kind: "move", block: b, group, x0: b.pos[0], y0: b.pos[1], dx: x - b.pos[0], dy: y - b.pos[1], moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
+      // dragged routes of wires and links between two moving blocks move with them
+      const moving = new Set(group.map((m) => m.b.id)), dd = diagram();
+      const routes = [...dd.connections.map((c) => [c, parseEnd(c[0]).id, parseEnd(c[1]).id]), ...(dd.links || []).map((l) => [l, PH.linkEnd(l[0]).id, PH.linkEnd(l[1]).id])]
+        .filter(([c, a, z]) => wireData(c)?.points && moving.has(a) && moving.has(z)).map(([c]) => ({ c, points: wireData(c).points.map((p) => [...p]) }));
+      st.drag = { kind: "move", block: b, group, routes, x0: b.pos[0], y0: b.pos[1], dx: x - b.pos[0], dy: y - b.pos[1], moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
       e.preventDefault();
       return;
     }
@@ -3963,9 +4023,10 @@
       renderView();
     } else if (dr.kind === "move") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
-      const nx = Math.round((x - dr.dx) / 10) * 10, ny = Math.round((y - dr.dy) / 10) * 10;
+      const [nx, ny] = snapPos(dr.block, x - dr.dx, y - dr.dy);
       if (nx !== dr.block.pos[0] || ny !== dr.block.pos[1]) {
         for (const m of dr.group) m.b.pos = [m.x + nx - dr.x0, m.y + ny - dr.y0];
+        for (const r of dr.routes) setWireData(r.c, "points", r.points.map(([px, py]) => [px + nx - dr.x0, py + ny - dr.y0]));
         dr.moved = true;
         renderDiagram();
       }
@@ -3980,7 +4041,7 @@
     } else if (dr.kind === "segment") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
       if (!dr.moved && Math.hypot(x - dr.x0, y - dr.y0) < 3) return;
-      const c = diagram().connections[dr.index];
+      const c = dr.link ? diagram().links[dr.index] : diagram().connections[dr.index];
       const P = dragSegment(dr.P, dr.seg, x, y);
       setWireData(c, "points", P.length > 2 ? P.slice(1, -1) : undefined);
       dr.moved = true;

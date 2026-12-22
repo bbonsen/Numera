@@ -423,8 +423,8 @@ A model file looks like this (`pos` is only used by the editor):
 | `dt` | Fixed step (and firmware sample time); for adaptive solvers the output interval. Also the default sample time `ts` of discrete blocks |
 | `rtol`, `atol`, `max_step` | Error control of the adaptive solvers (defaults 1e-6, 1e-8, `t_end/50`, and with zero crossings to watch at most 1/8 of the period of every sine source, so that no crossing is stepped over). The stiff solvers also shorten their steps automatically when values between steps (output points, event times) would be less accurate than the tolerance |
 
-Drag a segment of a wire to route it your way (**Automatic route** in its properties undoes
-that), click a wire to give it a label, and double-click the background (or use **Text label** in
+Drag a segment of a wire or of a physical link to route it your way (**Automatic route** in its
+properties undoes that; the route moves along when both blocks move), click a wire to give it a label, and double-click the background (or use **Text label** in
 the palette) for free text such as titles and notes. They are kept as editor data, which the
 simulator and the code generator ignore: a wire's optional third element
 `{"points": [[x, y], …], "label": "…"}` and a diagram's `"notes": [{"text": "…", "pos": [x, y]}]`.

@@ -70,12 +70,13 @@
     capacitor: { w: 60, h: 34, ports: pins(60, 34), body: path(`M0,17 H26 M34,17 H60`) + path(`M26,4 V30 M34,4 V30`, "thick") },
     inductor: { w: 80, h: 30, ports: pins(80, 30), body: path(`M0,18 H16 a6,6 0 0 1 12,0 a6,6 0 0 1 12,0 a6,6 0 0 1 12,0 a6,6 0 0 1 12,0 H80`) },
     // sources and the voltmeter stand upright, as on a schematic: p on top, n below
-    voltage_source: { w: 40, h: 70, ports: upright(40, 70), body: roundUpright(40, 70) + path(`M17,27 h6 M20,24 v6 M17,44 h6`) },
-    signal_voltage: { w: 44, h: 70, ports: upright(44, 70), ins: [[0, 35, L]], body: path(`M0,35 H8`) + roundUpright(44, 70) + path(`M19,27 h6 M22,24 v6 M19,44 h6`) },
-    current_source: { w: 40, h: 70, ports: upright(40, 70), body: roundUpright(40, 70) + path(`M20,25 V44 M15,39 L20,45 L25,39`) },
-    signal_current: { w: 44, h: 70, ports: upright(44, 70), ins: [[0, 35, L]], body: path(`M0,35 H8`) + roundUpright(44, 70) + path(`M22,25 V44 M17,39 L22,45 L27,39`) },
-    voltmeter: { w: 44, h: 70, ports: upright(44, 70), outs: [[44, 35, R]], body: roundUpright(44, 70, 13) + path(`M35,35 H44`), texts: [[22, 35, "V"]] },
-    ammeter: { w: 70, h: 44, ports: pins(70, 44), outs: [[35, 44, B]], body: roundOnLine(70, 44, 13) + path(`M35,35 V44`), texts: [[35, 22, "A"]] },
+    // (60 high, so that a signal input at the middle is on the editor's grid with the pins)
+    voltage_source: { w: 40, h: 60, ports: upright(40, 60), body: roundUpright(40, 60) + path(`M17,22 h6 M20,19 v6 M17,39 h6`) },
+    signal_voltage: { w: 40, h: 60, ports: upright(40, 60), ins: [[0, 30, L]], body: path(`M0,30 H6`) + roundUpright(40, 60) + path(`M17,22 h6 M20,19 v6 M17,39 h6`) },
+    current_source: { w: 40, h: 60, ports: upright(40, 60), body: roundUpright(40, 60) + path(`M20,20 V39 M15,34 L20,40 L25,34`) },
+    signal_current: { w: 40, h: 60, ports: upright(40, 60), ins: [[0, 30, L]], body: path(`M0,30 H6`) + roundUpright(40, 60) + path(`M20,20 V39 M15,34 L20,40 L25,34`) },
+    voltmeter: { w: 40, h: 60, ports: upright(40, 60), outs: [[40, 30, R]], body: roundUpright(40, 60, 13) + path(`M33,30 H40`), texts: [[20, 30, "V"]] },
+    ammeter: { w: 80, h: 40, ports: pins(80, 40), outs: [[40, 40, B]], body: roundOnLine(80, 40, 13) + path(`M40,33 V40`), texts: [[40, 20, "A"]] },
     diode: { w: 70, h: 30, ports: pins(70, 30), body: path(`M0,15 H25 M45,15 H70`) + `<path class="sym solid" d="M25,5 L45,15 L25,25 Z"/>` + path(`M45,4 V26`, "thick") },
     // the control signal comes in from above
     switch: {
@@ -83,8 +84,8 @@
       body: path(`M0,30 H24 M56,30 H80`) + circle(26, 30, 2.5, "fill") + circle(54, 30, 2.5, "fill") + path(`M28,29 L52,16`) + path(`M40,0 V12 M37,12 H43`),
     },
     emf: {
-      w: 64, h: 60, ports: { p: [26, 0, T], n: [26, 60, B], flange: [64, 30, R] },
-      body: path(`M26,0 V16 M26,44 V60`) + circle(26, 30, 14, "fill") + path(`M40,30 H64`, "thick"), texts: [[26, 30, "M"]],
+      w: 66, h: 60, ports: { p: [26, 0, T], n: [26, 60, B], flange: [66, 30, R] },
+      body: path(`M26,0 V16 M26,44 V60`) + circle(26, 30, 14, "fill") + path(`M40,30 H66`, "thick"), texts: [[26, 30, "M"]],
     },
     // ---- translational
     fixed: { w: 30, h: 50, ports: { flange: [30, 25, R] }, body: path(wall(16, 5, 45)) + path(`M16,25 H30`) },
@@ -126,17 +127,17 @@
     },
     // a pinion on the shaft (left) driving a toothed rack (right)
     rack_pinion: {
-      w: 70, h: 44, ports: { flange_a: [0, 15, L], flange_b: [70, 34, R] },
-      body: path(`M0,15 H17`, "thick") + circle(28, 15, 11, "fill") + path(`M12,34 H70 M18,34 v-5 M26,34 v-5 M34,34 v-5 M42,34 v-5 M50,34 v-5`),
+      w: 70, h: 44, ports: { flange_a: [0, 15, L], flange_b: [70, 35, R] },
+      body: path(`M0,15 H17`, "thick") + circle(28, 15, 11, "fill") + path(`M12,35 H70 M18,35 v-5 M26,35 v-5 M34,35 v-5 M42,35 v-5 M50,35 v-5`),
     },
     // ---- hydraulic
     tank: { w: 50, h: 44, ports: { port: [25, 0, T] }, body: path(`M25,0 V24 M8,12 V40 H42 V12`) + path(`M12,24 H38`, "thin") },
-    pressure_source: { w: 70, h: 40, ports: fports(70, 40), ins: [[35, 0, T]], body: roundOnLine(70, 40, 13) + path(`M35,0 V7`), texts: [[35, 20, "p"]] },
-    flow_source: { w: 70, h: 40, ports: fports(70, 40), ins: [[35, 0, T]], body: roundOnLine(70, 40, 13) + path(`M35,0 V7 M26,20 H42`) + `<path class="sym solid" d="M40,16 L46,20 L40,24 Z"/>` },
+    pressure_source: { w: 80, h: 40, ports: fports(80, 40), ins: [[40, 0, T]], body: roundOnLine(80, 40, 13) + path(`M40,0 V7`), texts: [[40, 20, "p"]] },
+    flow_source: { w: 80, h: 40, ports: fports(80, 40), ins: [[40, 0, T]], body: roundOnLine(80, 40, 13) + path(`M40,0 V7 M31,20 H47`) + `<path class="sym solid" d="M45,16 L51,20 L45,24 Z"/>` },
     // the pump symbol: a circle with a triangle at its outlet, the shaft below
     pump: {
-      w: 70, h: 60, ports: { port_a: [0, 25, L], port_b: [70, 25, R], flange: [35, 60, B] },
-      body: path(`M0,25 H21 M49,25 H70`) + circle(35, 25, 14, "fill") + `<path class="sym solid" d="M38,17 L48,25 L38,33 Z"/>` + path(`M35,39 V60`, "thick"),
+      w: 80, h: 55, ports: { port_a: [0, 25, L], port_b: [80, 25, R], flange: [40, 55, B] },
+      body: path(`M0,25 H26 M54,25 H80`) + circle(40, 25, 14, "fill") + `<path class="sym solid" d="M43,17 L53,25 L43,33 Z"/>` + path(`M40,39 V55`, "thick"),
     },
     pipe: { w: 80, h: 24, ports: fports(80, 24), body: path(`M0,12 H12 M68,12 H80 M12,5 H68 M12,19 H68 M12,5 V19 M68,5 V19`) },
     orifice: { w: 60, h: 30, ports: fports(60, 30), body: path(`M0,15 H60`) + path(`M23,3 Q31,15 23,27 M37,3 Q29,15 37,27`) },
@@ -146,17 +147,17 @@
     },
     // two cells of a spool: P to A on the left, A to T on the right; the signal moves it
     proportional_valve: {
-      w: 80, h: 60, ports: { A: [40, 0, T], P: [25, 60, B], T: [55, 60, B] }, ins: [[0, 30, L]],
-      body: path(`M0,30 H10`) + `<rect class="sym fill" x="10" y="14" width="60" height="32"/>` + path(`M40,0 V14 M40,14 V46 M25,46 V60 M55,46 V60`) +
-        path(`M25,44 L37,17 M48,17 L55,44`) + `<path class="sym solid" d="M33,18 L38,15 L38,21 Z"/><path class="sym solid" d="M52,40 L55,45 L58,40 Z"/>`,
+      w: 80, h: 60, ports: { A: [40, 0, T], P: [20, 60, B], T: [60, 60, B] }, ins: [[0, 30, L]],
+      body: path(`M0,30 H10`) + `<rect class="sym fill" x="10" y="14" width="60" height="32"/>` + path(`M40,0 V14 M40,14 V46 M20,46 V60 M60,46 V60`) +
+        path(`M20,44 L37,17 M48,17 L60,44`) + `<path class="sym solid" d="M33,18 L38,15 L38,21 Z"/><path class="sym solid" d="M57,40 L60,45 L63,40 Z"/>`,
     },
     // a barrel with the piston and its rod; the oil comes in below
     cylinder: {
-      w: 90, h: 44, ports: { port: [18, 44, B], flange: [90, 20, R] },
-      body: `<rect class="sym fill" x="4" y="6" width="56" height="28"/>` + path(`M38,6 V34`, "thick") + path(`M38,20 H90`, "thick") + path(`M18,34 V44`),
+      w: 90, h: 40, ports: { port: [20, 40, B], flange: [90, 20, R] },
+      body: `<rect class="sym fill" x="4" y="6" width="56" height="28"/>` + path(`M38,6 V34`, "thick") + path(`M38,20 H90`, "thick") + path(`M20,34 V40`),
     },
     accumulator: { w: 40, h: 60, ports: { port: [20, 60, B] }, body: `<rect class="sym fill" x="6" y="4" width="28" height="44" rx="14"/>` + path(`M6,26 H34 M20,48 V60`) },
-    pressure_sensor: { w: 50, h: 50, ports: { port: [22, 50, B] }, outs: [[50, 20, R]], body: circle(22, 20, 12, "fill") + path(`M22,32 V50 M34,20 H50`), texts: [[22, 20, "p"]] },
+    pressure_sensor: { w: 50, h: 50, ports: { port: [20, 50, B] }, outs: [[50, 20, R]], body: circle(20, 20, 12, "fill") + path(`M20,32 V50 M32,20 H50`), texts: [[20, 20, "p"]] },
     flow_sensor: { w: 60, h: 40, ports: fports(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "q"]] },
     // ---- thermal
     heat_capacitor: { w: 50, h: 50, ports: { port: [25, 50, B] }, body: `<rect class="sym fill" x="5" y="4" width="40" height="32" rx="3"/>` + path(`M25,36 V50`), texts: [[25, 20, "C"]] },
@@ -177,8 +178,8 @@
     prescribed_temperature: { w: 60, h: 40, ports: { port: [60, 20, R] }, ins: [[0, 20, L]], body: path(`M0,20 H12`) + `<rect class="sym fill" x="12" y="6" width="30" height="28"/>` + path(`M42,20 H60`), texts: [[27, 20, "T"]] },
     heater: { w: 60, h: 40, ports: { port: [60, 20, R] }, ins: [[0, 20, L]], body: path(`M0,20 H10`) + `<rect class="sym fill" x="10" y="6" width="32" height="28"/>` + path(zigzag(14, 38, 20, 3, 6)) + path(`M42,20 H60`) },
     heating_resistor: {
-      w: 80, h: 44, ports: { p: [0, 15, L], n: [80, 15, R], heat: [40, 44, B] },
-      body: path(`M0,15 H18`) + path(zigzag(18, 62, 15, 3, 8)) + path(`M62,15 H80`) + path(`M40,27 V44 M34,30 q3,3 0,6 M46,30 q3,3 0,6`),
+      w: 80, h: 45, ports: { p: [0, 15, L], n: [80, 15, R], heat: [40, 45, B] },
+      body: path(`M0,15 H18`) + path(zigzag(18, 62, 15, 3, 8)) + path(`M62,15 H80`) + path(`M40,27 V45 M34,30 q3,3 0,6 M46,30 q3,3 0,6`),
     },
     temperature_sensor: { w: 60, h: 30, ports: { port: [0, 15, L] }, outs: [[60, 15, R]], body: sensorBody(60, 30), texts: [[30, 15, "T"]] },
     heat_flow_sensor: { w: 60, h: 40, ports: fports(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "Q"]] },
@@ -186,12 +187,14 @@
   /** A component whose symbol is unknown (a user component, later): a box with its ports. */
   function boxSymbol(c) {
     const left = c.ports.filter((_, k) => k % 2 === 0), right = c.ports.filter((_, k) => k % 2 === 1);
-    const h = Math.max(40, 24 * Math.max(left.length, right.length, c.inputs.length, c.outputs.length) + 12), w = 80;
+    // ports 20 apart, centred, so that they sit on the editor's grid
+    const h = Math.max(40, 20 * Math.max(left.length, right.length) + 20), w = Math.max(80, 20 * Math.max(c.inputs.length, c.outputs.length) + 20);
+    const at = (len, n, k) => (len - 20 * (n - 1)) / 2 + 20 * k;
     const ports = {};
-    left.forEach((p, k) => { ports[p.name] = [0, (h * (k + 0.5)) / left.length, L]; });
-    right.forEach((p, k) => { ports[p.name] = [w, (h * (k + 0.5)) / right.length, R]; });
-    const ins = c.inputs.map((_, k) => [(w * (k + 1)) / (c.inputs.length + 1), 0, T]);
-    const outs = c.outputs.map((_, k) => [(w * (k + 1)) / (c.outputs.length + 1), h, B]);
+    left.forEach((p, k) => { ports[p.name] = [0, at(h, left.length, k), L]; });
+    right.forEach((p, k) => { ports[p.name] = [w, at(h, right.length, k), R]; });
+    const ins = c.inputs.map((_, k) => [at(w, c.inputs.length, k), 0, T]);
+    const outs = c.outputs.map((_, k) => [at(w, c.outputs.length, k), h, B]);
     return { w, h, ports, ins, outs, body: `<rect class="sym fill" x="6" y="6" width="${w - 12}" height="${h - 12}" rx="3"/>`, texts: [[w / 2, h / 2, c.name.slice(0, 10)]] };
   }
   /** The symbol of a component (its catalog entry). */
@@ -211,6 +214,22 @@
     return [x, y];
   }
   const turnPort = (s, r, [x, y, side]) => [...turnPoint(s, r, x, y), turnSide(side, r)];
+  /** The editor's grid: block sizes and port spacings are multiples of it. */
+  const GRID = 10;
+  /** All the ports of a symbol, physical and signal, [x, y, side] in its own frame. */
+  const symbolPorts = (s) => [...Object.values(s.ports), ...(s.ins || []), ...(s.outs || [])];
+  /**
+   * Where a turned symbol's ports sit off the grid, [dx, dy] in 0 … GRID: a block placed at a
+   * grid point minus this has all its ports on grid points (every symbol keeps its ports a
+   * whole number of grid steps apart, which the tests check).
+   */
+  function gridOffset(s, r) {
+    const p = symbolPorts(s)[0];
+    if (!p) return [0, 0];
+    const [x, y] = turnPoint(s, r, p[0], p[1]);
+    const m = (v) => ((v % GRID) + GRID) % GRID;
+    return [m(x), m(y)];
+  }
 
   /** The SVG transform that draws the symbol's frame turned by r into the block's frame. */
   function transform(s, r) {
@@ -271,7 +290,7 @@
     return `<svg class="me-icon phys-icon" viewBox="0 0 24 24" aria-hidden="true"><g transform="translate(${f((24 - w) / 2)} ${f((24 - h) / 2)}) scale(${f(k * 1000) / 1000})">${s.body}${(s.texts || []).map(([x, y, t]) => `<text class="sym-text" x="${x}" y="${y}" text-anchor="middle" dominant-baseline="central">${t}</text>`).join("")}</g></svg>`;
   }
 
-  const api = { DOMAIN_COLOR, SYMBOLS, symbolOf, rotOf, turnedSize, turnPoint, turnPort, turnSide, transform, valueText, blockValue, showUnit, linkEnd, renameLinks, nodes, iconSvg };
+  const api = { DOMAIN_COLOR, SYMBOLS, GRID, symbolPorts, gridOffset, symbolOf, rotOf, turnedSize, turnPoint, turnPort, turnSide, transform, valueText, blockValue, showUnit, linkEnd, renameLinks, nodes, iconSvg };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.NumeraPhysical = api;
 })(typeof window !== "undefined" ? window : globalThis);

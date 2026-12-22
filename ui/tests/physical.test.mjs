@@ -59,6 +59,19 @@ test("ports sit on the edge they face, turned or not", () => {
   assert.deepEqual(P.turnPort(s, 270, s.ports.p), [s.h / 2, s.w, "bottom"]);
 });
 
+test("every symbol keeps its ports a whole number of grid steps apart, turned or not", () => {
+  const box = P.symbolOf({ name: "Box", ports: [{ name: "a" }, { name: "b" }, { name: "c" }], inputs: [1, 2], outputs: [1] });
+  for (const [name, s] of [...Object.entries(P.SYMBOLS), ["box", box]]) {
+    for (const r of [0, 90, 180, 270]) {
+      const [dx, dy] = P.gridOffset(s, r);
+      for (const p of P.symbolPorts(s)) {
+        const [x, y] = P.turnPoint(s, r, p[0], p[1]);
+        assert.ok(Number.isInteger((x - dx) / P.GRID) && Number.isInteger((y - dy) / P.GRID), `${name} turned ${r}: port at ${x}, ${y} is off the grid (${dx}, ${dy})`);
+      }
+    }
+  }
+});
+
 test("values read as on a schematic", () => {
   assert.equal(P.valueText("C", 1e-5, "F"), "10 µF");
   assert.equal(P.valueText("R", 4700, "Ohm"), "4.7 kΩ");

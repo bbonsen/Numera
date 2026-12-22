@@ -1137,6 +1137,8 @@ spectrogram(sin(2*pi*(50 + 50*t).*t), 256, 128, 256, fs)</pre></div>
       html: `
 <p>Block diagrams (<code>.nsim</code>; older <code>.nmodel.json</code> files open too) open in the graphical editor: drag blocks from the palette,
 wire ports together, set parameters, then <b>Simulate</b> or <b>Generate C</b>. Double-click a subsystem to open it.
+Blocks snap so that their ports sit on the grid, so that ports of blocks next to each other line up and wires and links run straight.
+Drag a segment of a wire or a physical link to route it your way; <b>Automatic route</b> in its properties undoes that.
 Resistors, capacitors, springs, masses and motors drawn as their symbols are in <a href="#" data-goto="guide:physical">Physical modelling</a>.</p>
 <figure class="help-shot"><img src="help/app-simulation.png" alt="The block-diagram editor with simulation results" loading="lazy"><figcaption>The block-diagram editor: the palette on the left, the properties of the selection on the right, and the plots of the last simulation below.</figcaption></figure>
 <p><b>Model</b> in the toolbar starts a new block model. While you work on a diagram (side by side: after a click in it), the

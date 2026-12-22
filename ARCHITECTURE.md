@@ -1341,7 +1341,18 @@ together; the plots update while the simulation runs and the button becomes **St
 text and evaluated when the model runs; the model panel has the `init` code. Script blocks get
 a code editor, and parameters and state as `name = value` lines. Wires are routed
 orthogonally with rounded corners: a forward wire picks the vertical channel between its ends
-that crosses the fewest blocks, a feedback wire runs above or below the blocks it spans.
+that crosses the fewest blocks, a feedback wire runs above or below the blocks it spans. A
+dragged segment stores the route's corners (`{"points": …}`, the connection's third element);
+physical links keep theirs the same way, and a route moves along when both its blocks move.
+
+*Grid.* Blocks are placed with their ports, not their corner, on the 10-unit grid (`snapPos`):
+every port of a block is a whole number of grid steps from its first port. Ordinary blocks
+have sizes in whole grid steps (20 when not set by hand) and their ports 20 (or a multiple of
+20) apart, centred and rounded to the grid; round and triangular blocks are whole steps of
+20; component symbols (`physical.js`) keep all their ports, physical and signal, a whole
+number of grid steps apart, which `tests/physical.test.mjs` checks for every symbol and
+turn (`PH.gridOffset` gives a symbol's offset). Diagrams drawn before this move each block by
+a few units once, when shown; the file changes when it is next saved.
 
 **Chart editor.** Double-click a state-machine block (or **Open chart**) to edit it in place of
 the diagram: states are rounded boxes showing their actions and transitions are arrows labelled
