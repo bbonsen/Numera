@@ -264,9 +264,9 @@ impl Value {
             Value::Quantity(q) => crate::units::display(q, name),
             Value::Typed(t) => crate::numtype::display(t, name),
             Value::Sparse(s) => crate::sparse::display(s, name),
-            Value::Num(m) | Value::Bool(m) if m.is_nd() && !m.is_empty() => crate::nd::display_pages(m, name, fmt_num),
+            Value::Num(m) | Value::Bool(m) if m.is_nd() && !m.is_empty() => crate::nd::display_pages(m, name, display_num),
             Value::Num(m) | Value::Bool(m) if m.is_empty() => format!("{name} = []({})\n", m.dims().iter().map(usize::to_string).collect::<Vec<_>>().join("×")),
-            Value::Num(m) | Value::Bool(m) if m.is_scalar() => format!("{name} = {}\n", fmt_num(m.data[0])),
+            Value::Num(m) | Value::Bool(m) if m.is_scalar() => format!("{name} = {}\n", display_num(m.data[0])),
             Value::Num(m) | Value::Bool(m) => format!("{name} =\n\n{}\n", format_matrix(m)),
         }
     }
@@ -307,8 +307,103 @@ pub fn fmt_num(x: f64) -> String {
     }
 }
 
+/// How numbers are shown (`format long`, `format shortG`, …): see [`display_num`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NumFormat {
+    /// 5 significant digits (the default)
+    #[default]
+    Short,
+    /// 16 significant digits
+    Long,
+    /// up to 5 significant digits, fixed or exponent, whichever is shorter
+    ShortG,
+    /// up to 15 significant digits, fixed or exponent, whichever is shorter
+    LongG,
+    /// 5 significant digits as an exponent
+    ShortE,
+    /// 16 significant digits as an exponent
+    LongE,
+}
+
+impl NumFormat {
+    pub fn parse(s: &str) -> Option<NumFormat> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "short" => NumFormat::Short,
+            "long" => NumFormat::Long,
+            "shortg" => NumFormat::ShortG,
+            "longg" => NumFormat::LongG,
+            "shorte" => NumFormat::ShortE,
+            "longe" => NumFormat::LongE,
+            _ => return None,
+        })
+    }
+}
+
+thread_local! {
+    static FORMAT: std::cell::Cell<NumFormat> = const { std::cell::Cell::new(NumFormat::Short) };
+}
+
+/// Set how displayed numbers look (the `format` command).
+pub fn set_num_format(f: NumFormat) {
+    FORMAT.with(|c| c.set(f));
+}
+
+pub fn num_format() -> NumFormat {
+    FORMAT.with(|c| c.get())
+}
+
+/// A number as `1.5e+03`: C's exponent with a sign and two digits at least.
+fn c_exp(x: f64, decimals: usize) -> String {
+    let s = format!("{x:.decimals$e}");
+    match s.split_once('e') {
+        Some((m, e)) => {
+            let (sign, digits) = if let Some(d) = e.strip_prefix('-') { ('-', d) } else { ('+', e) };
+            format!("{m}e{sign}{digits:0>2}")
+        }
+        None => s,
+    }
+}
+
+/// C's `%g` with `p` significant digits: fixed or exponent by the exponent of the rounded
+/// value (fixed when it is from -4 to p - 1), trailing zeros removed.
+pub(crate) fn g_format(x: f64, p: usize) -> String {
+    if !x.is_finite() {
+        return if x.is_nan() { "NaN".into() } else if x > 0.0 { "Inf".into() } else { "-Inf".into() };
+    }
+    let p = p.max(1);
+    let trim = |m: &str| if m.contains('.') { m.trim_end_matches('0').trim_end_matches('.').to_string() } else { m.to_string() };
+    let e = c_exp(x, p - 1);
+    let (m, exp) = e.split_once('e').unwrap_or((&e, "0"));
+    let x_exp: i32 = exp.parse().unwrap_or(0);
+    if x_exp < -4 || x_exp >= p as i32 {
+        format!("{}e{exp}", trim(m))
+    } else {
+        trim(&format!("{x:.*}", (p as i32 - 1 - x_exp) as usize))
+    }
+}
+
+/// A number as values are displayed, in the current [`NumFormat`]. Whole numbers show
+/// as they are in every format.
+pub fn display_num(x: f64) -> String {
+    let f = num_format();
+    if f == NumFormat::Short || !x.is_finite() || (x == x.trunc() && x.abs() < 1e15) {
+        return fmt_num(x);
+    }
+    match f {
+        NumFormat::Long if (1e-4..1e5).contains(&x.abs()) => {
+            let exp = x.abs().log10().floor() as i32;
+            format!("{x:.*}", (15 - exp).max(0) as usize)
+        }
+        NumFormat::Long | NumFormat::LongE => c_exp(x, 15),
+        NumFormat::ShortE => c_exp(x, 4),
+        NumFormat::ShortG => g_format(x, 5),
+        NumFormat::LongG => g_format(x, 15),
+        NumFormat::Short => unreachable!(),
+    }
+}
+
 pub fn format_matrix(m: &Matrix) -> String {
-    let cells: Vec<String> = m.data.iter().map(|&x| fmt_num(x)).collect();
+    let cells: Vec<String> = m.data.iter().map(|&x| display_num(x)).collect();
     let width = cells.iter().map(|s| s.len()).max().unwrap_or(1);
     let mut out = String::new();
     for r in 0..m.rows {

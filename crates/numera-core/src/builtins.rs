@@ -888,9 +888,9 @@ pub fn register_all(it: &mut Interpreter) {
             v => {
                 let m = v.to_matrix()?;
                 if m.is_scalar() {
-                    format!("{}\n", fmt_num(m.data[0]))
+                    format!("{}\n", crate::value::display_num(m.data[0]))
                 } else if m.is_nd() {
-                    crate::nd::display_pages(&m, "", fmt_num).split_once('\n').map_or(String::new(), |(_, r)| r.trim_start_matches('\n').to_string())
+                    crate::nd::display_pages(&m, "", crate::value::display_num).split_once('\n').map_or(String::new(), |(_, r)| r.trim_start_matches('\n').to_string())
                 } else {
                     format_matrix(&m)
                 }
@@ -1346,14 +1346,8 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
                     if conv == 'E' { s.to_uppercase() } else { s }
                 }
                 ('g' | 'G', Some(v)) => {
-                    let x = v.as_scalar()?;
-                    let p = p.unwrap_or(6).max(1);
-                    if x != 0.0 && (x.abs() < 1e-4 || x.abs() >= 10f64.powi(p as i32)) {
-                        format!("{:.*e}", p - 1, x)
-                    } else {
-                        let s = format!("{:.*}", p.saturating_sub(1 + x.abs().log10().floor().max(0.0) as usize), x);
-                        if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
-                    }
+                    let s = crate::value::g_format(v.as_scalar()?, p.unwrap_or(6));
+                    if conv == 'G' { s.to_uppercase() } else { s }
                 }
                 (o, _) => return Err(Error::msg(format!("unsupported format `%{o}`"))),
             };

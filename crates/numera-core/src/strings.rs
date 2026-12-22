@@ -233,7 +233,7 @@ impl Interpreter {
 /// Builtins that see character rows as they are (they report types and shapes, or keep
 /// values unchanged). All other builtins get character rows as strings, so each one
 /// handles text once; see [`text_args`].
-const RAW_CHAR: &[&str] = &[
+pub(crate) const RAW_CHAR: &[&str] = &[
     "class", "ischar", "isstring", "iscellstr", "iscell", "isstruct", "isnumeric", "islogical", "isa", "isreal", "isfloat",
     "size", "numel", "length", "isempty", "ndims", "isrow", "iscolumn", "isvector", "isscalar", "double", "char",
     "cellfun", "arrayfun", "cell", "num2cell", "cell2mat", "struct", "setfield", "getfield", "deal", "isequal", "struct2cell",
@@ -242,24 +242,26 @@ const RAW_CHAR: &[&str] = &[
     "assignin", "evalin", "eval", "feval", "inputParser", "cellstr", "global", "persistent", "transpose", "ctranspose",
     // printf conversions tell characters (codes for %d) from strings themselves
     "sprintf", "fprintf", "printf",
+    // both outputs follow the input: characters or strings
+    "strtok",
     // sets and regular expressions tell characters from strings themselves
     "ismember", "union", "intersect", "setdiff", "setxor", "regexp", "regexpi", "regexprep",
 ];
 
 /// Builtins that keep their first argument raw (so `fliplr('abc')` stays characters) but
 /// get text options as strings (`sort(s, 'descend')`).
-const RAW_FIRST: &[&str] = &["fliplr", "flipud", "flip", "circshift", "repmat", "reshape", "sort", "unique"];
+pub(crate) const RAW_FIRST: &[&str] = &["fliplr", "flipud", "flip", "circshift", "repmat", "reshape", "sort", "unique"];
 
 /// Builtins that return a string whatever their input (MATLAB's `string`).
-const STRING_OUT: &[&str] = &["string", "strings", "compose"];
+pub(crate) const STRING_OUT: &[&str] = &["string", "strings", "compose"];
 
 /// Builtins whose text result is a character row whatever their input, as in MATLAB.
-const CHAR_OUT: &[&str] = &[
+pub(crate) const CHAR_OUT: &[&str] = &[
     "num2str", "mat2str", "int2str", "class", "pwd", "lasterr", "which", "path", "blanks", "func2str", "datestr", "fileread", "tempdir",
 ];
 
 /// Builtins that keep the characters of a character row in a new order (`fliplr('abc')`).
-const CHAR_SHAPE: &[&str] = &["fliplr", "flipud", "flip", "circshift", "repmat", "sort", "unique"];
+pub(crate) const CHAR_SHAPE: &[&str] = &["fliplr", "flipud", "flip", "circshift", "repmat", "sort", "unique"];
 
 fn char_to_string(v: &Value) -> Option<Value> {
     match v {

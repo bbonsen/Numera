@@ -101,6 +101,7 @@ const SPECS: &[Spec] = &[
     spec("warning", None, "warning(msg, values…) — print a warning (formatted like sprintf) and go on; warning('off', id) and warning('on', id) are accepted", warning),
     spec("input", Some(2), "x = input(prompt) — ask for a value in the console and evaluate it; input(prompt, 's') gives the text", input),
     spec("pause", Some(1), "pause(n) — wait n seconds (Stop interrupts it); pause with no argument does not wait", pause),
+    spec("format", Some(1), "format long — show 16 significant digits; format short (the default), shortG, longG, shortE, longE; format alone goes back to short", format),
     spec("display", Some(2), "display(x) — show a value with its name, as a statement without a semicolon does", display),
     spec("fileread", Some(1), "fileread(name) — the whole text of a file", fileread),
     spec("tempdir", Some(0), "tempdir — the folder for temporary files", tempdir),
@@ -135,6 +136,7 @@ fn mat(a: &[Value], i: usize) -> Result<Matrix> {
 fn text(a: &[Value], i: usize) -> Result<String> {
     match arg(a, i)? {
         Value::Str(s) | Value::Char(s) => Ok(s.clone()),
+        Value::CharMat(m) if m.rows <= 1 => Ok(m.data.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect()),
         v => Err(Error::msg(format!("argument {} must be text, got {}", i + 1, v.type_name()))),
     }
 }
@@ -443,7 +445,11 @@ fn strtok(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     let end = s[start..].iter().position(is_d).map_or(s.len(), |k| start + k);
     let tok: String = s[start..end].iter().collect();
     let rest: String = s[end..].iter().collect();
-    Ok(vec![Value::Str(tok), Value::Str(rest)])
+    // a string gives strings, a character vector character vectors
+    if matches!(a[0], Value::Str(_)) {
+        return Ok(vec![Value::Str(tok), Value::Str(rest)]);
+    }
+    Ok(vec![Value::Char(tok), Value::Char(rest)])
 }
 
 fn sscanf(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
@@ -1109,6 +1115,28 @@ fn pause(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     Ok(vec![])
 }
 
+fn format(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let current = crate::value::num_format();
+    let Some(_) = a.first() else {
+        crate::value::set_num_format(crate::value::NumFormat::Short);
+        return Ok(vec![]);
+    };
+    let word = text(&a, 0)?;
+    match crate::value::NumFormat::parse(&word) {
+        Some(f) => crate::value::set_num_format(f),
+        // the layout of the output: Numera's is always compact
+        None if matches!(word.to_ascii_lowercase().as_str(), "compact" | "loose") => {}
+        None => {
+            return Err(Error::msg(format!("format: unknown style \"{word}\"")).hint("use short, long, shortG, longG, shortE or longE"));
+        }
+    }
+    // f = format('long') gives the style before
+    if nargout > 0 {
+        return one(Value::Char(format!("{current:?}")));
+    }
+    Ok(vec![])
+}
+
 fn display(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     let v = arg(&a, 0)?;
     let name = match a.get(1) {
@@ -1132,4 +1160,36 @@ fn tempdir(_: &mut Interpreter, _: Vec<Value>, _: usize) -> Result<Vec<Value>> {
         d.push(std::path::MAIN_SEPARATOR);
     }
     one(Value::Char(d))
+}
+
+#[cfg(test)]
+mod tests {
+    /// Names that the side lists mention for the interpreter or a handle's methods, not
+    /// as builtins.
+    const NOT_BUILTINS: &[&str] = &[];
+
+    #[test]
+    fn every_name_in_the_side_lists_is_a_builtin() {
+        let it = crate::Interpreter::new();
+        let names = it.builtin_names();
+        let lists: &[(&str, &[&str])] = &[
+            ("strings::RAW_CHAR", crate::strings::RAW_CHAR),
+            ("strings::RAW_FIRST", crate::strings::RAW_FIRST),
+            ("strings::STRING_OUT", crate::strings::STRING_OUT),
+            ("strings::CHAR_OUT", crate::strings::CHAR_OUT),
+            ("strings::CHAR_SHAPE", crate::strings::CHAR_SHAPE),
+            ("time::SAME", crate::time::SAME),
+            ("time::DURATION_ONLY", crate::time::DURATION_ONLY),
+            ("complex::PARTWISE", crate::complex::PARTWISE),
+            ("interp::PURE", crate::interp::PURE),
+            ("numtype::KEEP_CLASS", crate::numtype::KEEP_CLASS),
+            ("numtype::KEEP_SINGLE", crate::numtype::KEEP_SINGLE),
+            ("numtype::STRUCTURAL", crate::numtype::STRUCTURAL),
+        ];
+        let missing: Vec<String> = lists
+            .iter()
+            .flat_map(|(list, ns)| ns.iter().filter(|n| !names.iter().any(|b| b == *n) && !NOT_BUILTINS.contains(n)).map(move |n| format!("{n} ({list})")))
+            .collect();
+        assert!(missing.is_empty(), "named in a list but not registered: {missing:?}");
+    }
 }

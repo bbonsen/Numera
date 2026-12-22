@@ -222,6 +222,7 @@ fn gl1_text() {
     assert_eq!(num(&it, "d3"), [1.0]);
     assert_eq!(text(&it, "t"), "hello");
     assert_eq!(text(&it, "rest"), " world");
+    assert!(matches!(it.get_var("rest"), Some(Value::Char(_))), "characters in, characters out");
     assert_eq!(text(&it, "t2"), "a");
     assert_eq!(text(&it, "r2"), ",b,c");
     assert_eq!(num(&it, "x"), [3.0, 4.0, 5.0]);
@@ -240,6 +241,12 @@ fn gl1_text() {
     assert_eq!(text(&it, "dh"), "FF");
     assert_eq!(num(&it, "hd"), [255.0]);
     assert_eq!(text(&it, "bl"), "[   ]");
+}
+
+#[test]
+fn gl3_g_conversion_follows_c() {
+    let it = run("a = sprintf('%g|%g|%g|%.15g|%.3g|%g|%g|%G|%g|%g', 0.5, 1e-11, 123456789, 1e-10, 2, 100000, 1e6, 1e-20, 9.9999995, 0.0001);");
+    assert_eq!(text(&it, "a"), "0.5|1e-11|1.23457e+08|1e-10|2|100000|1e+06|1E-20|10|0.0001");
 }
 
 #[test]
@@ -317,4 +324,78 @@ fn gp3_output_reaches_the_sink_as_it_is_printed() {
     it.clear_output_sink();
     let (out, _) = it.run("disp(6)");
     assert_eq!(out, "6\n");
+}
+
+#[test]
+fn gl2_format() {
+    let shown = |src: &str| {
+        let mut it = Interpreter::new();
+        let (out, e) = it.run(src);
+        assert!(e.is_none(), "{src}: {e:?}");
+        out
+    };
+    assert_eq!(shown("x = pi"), "x = 3.1416\n");
+    assert_eq!(shown("format long\nx = pi"), "x = 3.141592653589793\n");
+    assert_eq!(shown("format('long'); disp(pi)"), "3.141592653589793\n");
+    assert_eq!(shown("format shortG\nx = pi, y = 123456.789"), "x = 3.1416\ny = 1.2346e+05\n");
+    assert_eq!(shown("format longG\nx = pi"), "x = 3.14159265358979\n");
+    assert_eq!(shown("format shortE\nx = pi"), "x = 3.1416e+00\n");
+    assert_eq!(shown("format longE\nx = pi"), "x = 3.141592653589793e+00\n");
+    assert_eq!(shown("format long\nx = 3"), "x = 3\n", "whole numbers stay whole");
+    assert_eq!(shown("format long\nformat\nx = pi"), "x = 3.1416\n");
+    assert_eq!(shown("format long\nformat short\nx = pi"), "x = 3.1416\n");
+    assert_eq!(shown("format compact\nx = pi"), "x = 3.1416\n");
+    assert!(shown("format long\nz = 1/3 + 2i/3").contains("0.3333333333333333 + 0.6666666666666666i"));
+    assert!(err("format bogus").contains("unknown style"));
+    // a new interpreter starts in the default format
+    shown("format long");
+    assert_eq!(shown("x = pi"), "x = 3.1416\n");
+}
+
+#[test]
+fn gp1_element_assignment_keeps_value_semantics() {
+    let it = run(
+        "c = {1, 2, 3}; d = c; c{2} = 20; c(3) = {30}; c{4} = 40; c{1}(2) = 5; e = c; c{end + 1} = 50;\n\
+         s = struct('a', {1, 2}); t = s; s(2).a = 22; s(1).a(3) = 9; q.p = s; q.p(2).a = 7;\n\
+         x = int8([1 2 3]); y = x; x(2) = 300; x(3) = -2.5; z = x(2);\n\
+         m = {1, 2; 3, 4}; m{2, 1} = 'x'; m2 = m{2, 1};\n\
+         g = {1, 2}; try, g{1}(0) = 5; catch, end; g1 = g{1};",
+    );
+    let cs = |name: &str| match it.get_var(name).unwrap() {
+        Value::Cell(c) => c.data.iter().map(|v| v.to_matrix().unwrap().data).collect::<Vec<_>>(),
+        v => panic!("{name} is {v:?}"),
+    };
+    assert_eq!(cs("d"), [vec![1.0], vec![2.0], vec![3.0]]);
+    assert_eq!(cs("c"), [vec![1.0, 5.0], vec![20.0], vec![30.0], vec![40.0], vec![50.0]]);
+    assert_eq!(cs("e").len(), 4);
+    assert_eq!(it.get_var("c").unwrap().size(), (1, 5));
+    assert_eq!(num(&run("s = struct('a', {1, 2}); t = s; s(2).a = 22; v = t(2).a;"), "v"), [2.0]);
+    let it2 = run("s = struct('a', {1, 2}); s(1).a(3) = 9; s(2).a = 22; a1 = s(1).a; a2 = s(2).a; q.p = s; q.p(2).a = 7; b = q.p(2).a; c = s(2).a;");
+    assert_eq!(num(&it2, "a1"), [1.0, 0.0, 9.0]);
+    assert_eq!(num(&it2, "a2"), [22.0]);
+    assert_eq!(num(&it2, "b"), [7.0]);
+    assert_eq!(num(&it2, "c"), [22.0]);
+    assert_eq!(num(&it, "y"), [1.0, 2.0, 3.0]);
+    assert_eq!(num(&it, "x"), [1.0, 127.0, -3.0], "int8 saturates and rounds half away from zero");
+    assert!(matches!(it.get_var("z"), Some(Value::Typed(_))));
+    assert_eq!(text(&it, "m2"), "x");
+    assert_eq!(num(&it, "g1"), [1.0], "a failed assignment leaves the element as it was");
+    // a new field still reaches every element
+    let it3 = run("s = struct('a', {1, 2}); s(2).b = 5; n = numel(fieldnames(s)); e = isempty(s(1).b);");
+    assert_eq!(num(&it3, "n"), [2.0]);
+    assert_eq!(num(&it3, "e"), [1.0]);
+}
+
+#[test]
+fn gp1_filling_large_arrays_in_a_loop_takes_linear_time() {
+    let t = std::time::Instant::now();
+    let it = run(
+        "n = 100000; c = cell(1, n); s = struct('a', cell(1, n)); x = zeros(1, n, 'int32'); d = {};\n\
+         for k = 1:n\n  c{k} = k; s(k).a = k; x(k) = k; d{end + 1} = k;\nend\n\
+         y = 1:n; y(mod(y, 2) == 0) = []; c(mod(1:n, 2) == 0) = [];\n\
+         r = [c{end}, s(end).a, double(x(end)), d{end}, numel(y), numel(c)];",
+    );
+    assert_eq!(num(&it, "r"), [99999.0, 100000.0, 100000.0, 100000.0, 50000.0, 50000.0]);
+    // copying the array on every assignment took minutes here
+    assert!(t.elapsed().as_secs() < 20, "took {:?}", t.elapsed());
 }

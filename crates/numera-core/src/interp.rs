@@ -133,6 +133,8 @@ impl Interpreter {
             interrupt: Default::default(),
             typeset_results: false,
         };
+        // a new session shows numbers in the default format again
+        crate::value::set_num_format(crate::value::NumFormat::Short);
         crate::builtins::register_all(&mut it);
         crate::numeric::register(&mut it);
         crate::containers::register(&mut it);
@@ -499,9 +501,11 @@ impl Interpreter {
                     _ => false,
                 };
                 if !in_place {
-                    let cur = self.get_var(n).cloned();
-                    let new = self.assign_path(cur, path, v)?;
-                    self.set_var(n, new);
+                    if let Err(v) = self.assign_element_in_place(n, path, v)? {
+                        let cur = self.get_var(n).cloned();
+                        let new = self.assign_path(cur, path, v)?;
+                        self.set_var(n, new);
+                    }
                 }
                 if print {
                     let d = self.display_result(n, &self.get_var(n).unwrap().clone());
@@ -561,13 +565,103 @@ impl Interpreter {
         Ok(true)
     }
 
+    /// One element of a cell, struct or integer array variable set where it is: `c{k} = v`,
+    /// `c{k}(j) = v`, `c(k) = {v}`, `s(k).f = v`, `s(k).f.g(j) = v`, `x(k) = v`, and `c{end + 1} = v`
+    /// on a cell vector. Without this every such assignment copied the whole array, so a
+    /// loop filling one took time growing with the square of its length. The value comes
+    /// back (with nothing changed) when the general path must handle it.
+    fn assign_element_in_place(&mut self, name: &str, path: &[Access], v: Value) -> Result<std::result::Result<(), Value>> {
+        let (Some(Access::Paren(args) | Access::Brace(args)), rest) = (path.first(), &path[1..]) else { return Ok(Err(v)) };
+        let brace = matches!(path[0], Access::Brace(_));
+        let (rows, cols, len) = match self.get_var(name) {
+            Some(Value::Cell(c)) if !c.data.is_empty() => (c.rows, c.cols, c.data.len()),
+            Some(Value::Struct(st)) if !brace && st.numel() > 0 => (st.rows, st.cols, st.numel()),
+            Some(Value::Typed(t)) if !brace && rest.is_empty() && t.exact.is_none() && !t.m.is_nd() && t.m.numel() > 0 => (t.m.rows, t.m.cols, t.m.numel()),
+            _ => return Ok(Err(v)),
+        };
+        // a cell or struct value that is itself an array has dims beyond rows × cols
+        if rows * cols != len {
+            return Ok(Err(v));
+        }
+        // the index is evaluated here and must not be evaluated again by the general path
+        if !args.iter().all(|a| self.pure_index(a)) {
+            return Ok(Err(v));
+        }
+        let k = match self.eval_subscripts(args, rows, cols)? {
+            Subs::One([k, _], 1) => k,
+            Subs::One([r, c], 2) if r < rows && c < cols => r + c * rows,
+            _ => return Ok(Err(v)),
+        };
+        // growing a cell vector by one: c{end + 1} = v
+        let grow = k == len && brace && rest.is_empty() && (rows == 1 || cols == 1);
+        if k >= len && !grow {
+            return Ok(Err(v));
+        }
+        match self.var_mut(name) {
+            Some(Value::Cell(c)) => {
+                let item = match (brace, v) {
+                    (true, v) => v,
+                    (false, Value::Cell(n)) if n.data.len() == 1 && rest.is_empty() => n.data[0].clone(),
+                    (false, v) => return Ok(Err(v)),
+                };
+                let c = Rc::make_mut(c);
+                if grow {
+                    c.data.push(item);
+                    if c.rows == 1 {
+                        c.cols += 1;
+                    } else {
+                        c.rows += 1;
+                    }
+                    return Ok(Ok(()));
+                }
+                if rest.is_empty() {
+                    c.data[k] = item;
+                    return Ok(Ok(()));
+                }
+                // c{k}<rest> = v: the element comes out, is changed, and goes back
+                let old = std::mem::replace(&mut c.data[k], containers::empty());
+                let keep = old.clone();
+                let (new, res) = match self.assign_path(Some(old), rest, item) {
+                    Ok(new) => (new, Ok(Ok(()))),
+                    Err(e) => (keep, Err(e)),
+                };
+                if let Some(Value::Cell(c)) = self.var_mut(name) {
+                    Rc::make_mut(c).data[k] = new;
+                }
+                res
+            }
+            Some(Value::Struct(st)) => {
+                // s(k).f<rest> = v on a field every element already has
+                let [Access::Field(f), rest @ ..] = rest else { return Ok(Err(v)) };
+                let Some(fi) = st.field_index(f) else { return Ok(Err(v)) };
+                let old = std::mem::replace(&mut Rc::make_mut(st).elems[k][fi], containers::empty());
+                let keep = old.clone();
+                let (new, res) = match self.assign_path(Some(old), rest, v) {
+                    Ok(new) => (new, Ok(Ok(()))),
+                    Err(e) => (keep, Err(e)),
+                };
+                if let Some(Value::Struct(st)) = self.var_mut(name) {
+                    Rc::make_mut(st).elems[k][fi] = new;
+                }
+                res
+            }
+            Some(Value::Typed(t)) => {
+                let x = match &v {
+                    Value::Num(m) | Value::Bool(m) if m.is_scalar() => m.data[0],
+                    Value::Typed(n) if n.m.is_scalar() && n.class == t.class && n.exact.is_none() => n.m.data[0],
+                    _ => return Ok(Err(v)),
+                };
+                let t = Rc::make_mut(t);
+                t.m.data[k] = t.class.convert(x);
+                Ok(Ok(()))
+            }
+            _ => Ok(Err(v)),
+        }
+    }
+
     /// Can `e` be evaluated twice without anyone noticing? Numbers, variables, `end`, `:`,
     /// arithmetic and indexing into variables are; function calls are not.
     fn pure_index(&mut self, e: &Expr) -> bool {
-        /// Builtins that only compute: calling them twice changes nothing.
-        const PURE: &[&str] = &[
-            "mod", "rem", "abs", "floor", "ceil", "round", "fix", "min", "max", "numel", "length", "size", "sqrt", "sign",
-        ];
         match e {
             Expr::At(_, a) | Expr::Unary(_, a) | Expr::Transpose(a) | Expr::DotTranspose(a) => self.pure_index(a),
             Expr::Num(_) | Expr::End | Expr::Colon => true,
@@ -2377,6 +2471,9 @@ fn scalar_binary(op: BinOp, p: f64, q: f64) -> Option<Value> {
 }
 
 /// [`scalar_binary`] as a plain number and whether it is logical.
+/// Builtins that only compute: calling them twice changes nothing.
+pub(crate) const PURE: &[&str] = &["mod", "rem", "abs", "floor", "ceil", "round", "fix", "min", "max", "numel", "length", "size", "sqrt", "sign"];
+
 /// How many binary operations hang off the left of `e`, counted up to 32.
 fn left_spine(mut e: &Expr) -> usize {
     let mut n = 0;

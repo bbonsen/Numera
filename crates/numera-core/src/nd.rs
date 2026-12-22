@@ -188,7 +188,8 @@ pub(crate) fn assign(mut m: Matrix, idx: &[Idx], r: &Matrix, deleting: bool) -> 
                     }
                     return Err(Error::msg("Deleting elements with one index requires a vector"));
                 }
-                let keep: Vec<f64> = m.data.iter().enumerate().filter(|(i, _)| !list.contains(i)).map(|(_, &x)| x).collect();
+                let gone = marks(&list, m.data.len());
+                let keep: Vec<f64> = m.data.iter().zip(&gone).filter(|(_, g)| !**g).map(|(&x, _)| x).collect();
                 return Ok(if m.cols == 1 && m.rows > 1 { Matrix::col_vec(keep) } else { Matrix::row_vec(keep) });
             }
             check_rhs(r, list.len())?;
@@ -263,6 +264,18 @@ pub(crate) fn assign(mut m: Matrix, idx: &[Idx], r: &Matrix, deleting: bool) -> 
     }
 }
 
+/// Which of `n` positions `list` names: one mark per position, so deleting by a long
+/// mask does not search the list once per element.
+fn marks(list: &[usize], n: usize) -> Vec<bool> {
+    let mut gone = vec![false; n];
+    for &i in list {
+        if let Some(g) = gone.get_mut(i) {
+            *g = true;
+        }
+    }
+    gone
+}
+
 /// `m(idx...) = []` with two or more indices: all but one must be `:` (or cover the
 /// whole dimension).
 fn delete(m: Matrix, idx: &[Idx]) -> Result<Matrix> {
@@ -271,7 +284,7 @@ fn delete(m: Matrix, idx: &[Idx]) -> Result<Matrix> {
     let fd = folded(&dims, k);
     let full = |i: usize| match &idx[i] {
         Idx::All => true,
-        Idx::List(l, _) => (0..fd[i]).all(|x| l.contains(&x)),
+        Idx::List(l, _) => marks(l, fd[i]).iter().all(|&g| g),
     };
     let partial: Vec<usize> = (0..k).filter(|&i| !full(i)).collect();
     let d = match partial.as_slice() {
@@ -284,8 +297,8 @@ fn delete(m: Matrix, idx: &[Idx]) -> Result<Matrix> {
         _ if k == 2 => return Err(Error::msg("Deletion needs `:` in one of the two indices, e.g. A(2, :) = []")),
         _ => return Err(Error::msg("Deletion needs `:` in all but one index, e.g. A(:, :, 2) = []")),
     };
-    let gone = idx[d].list(fd[d]);
-    let lists: Vec<Vec<usize>> = (0..k).map(|i| if i == d { (0..fd[i]).filter(|x| !gone.contains(x)).collect() } else { (0..fd[i]).collect() }).collect();
+    let gone = marks(&idx[d].list(fd[d]), fd[d]);
+    let lists: Vec<Vec<usize>> = (0..k).map(|i| if i == d { (0..fd[i]).filter(|&x| !gone[x]).collect() } else { (0..fd[i]).collect() }).collect();
     let st = strides(&fd);
     let mut data = Vec::new();
     for_each_pos(&lists, &st, |p| data.push(m.data[p]));

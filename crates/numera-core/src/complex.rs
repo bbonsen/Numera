@@ -7,7 +7,7 @@ use crate::ast::BinOp;
 use crate::error::{Error, Result};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
-use crate::value::{fmt_num, Value};
+use crate::value::Value;
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -259,11 +259,17 @@ pub fn to_pairs(v: &Value) -> Result<Vec<(f64, f64)>> {
 
 pub fn fmt_complex(re: f64, im: f64) -> String {
     let sign = if im < 0.0 { '-' } else { '+' };
-    format!("{} {sign} {}i", fmt_num(re), fmt_num(im.abs()))
+    format!("{} {sign} {}i", crate::value::fmt_num(re), crate::value::fmt_num(im.abs()))
+}
+
+/// A complex number as values are displayed, in the current `format`.
+fn display_complex(re: f64, im: f64) -> String {
+    let sign = if im < 0.0 { '-' } else { '+' };
+    format!("{} {sign} {}i", crate::value::display_num(re), crate::value::display_num(im.abs()))
 }
 
 fn cells(z: &ComplexMatrix) -> Vec<String> {
-    z.re.data.iter().zip(&z.im.data).map(|(&r, &i)| fmt_complex(r, i)).collect()
+    z.re.data.iter().zip(&z.im.data).map(|(&r, &i)| display_complex(r, i)).collect()
 }
 
 fn rows_text(z: &ComplexMatrix) -> String {
@@ -280,9 +286,12 @@ fn rows_text(z: &ComplexMatrix) -> String {
     out
 }
 
+/// Builtins that act on the real and imaginary parts of a complex value separately.
+pub(crate) const PARTWISE: &[&str] = &["sum", "mean", "cumsum", "diff", "reshape", "circshift", "repmat", "diag", "trace", "transpose", "round", "fix", "floor", "ceil", "trapz"];
+
 pub fn display(z: &ComplexMatrix, name: &str) -> String {
     if z.numel() == 1 {
-        return format!("{name} = {}\n", fmt_complex(z.re.data[0], z.im.data[0]));
+        return format!("{name} = {}\n", display_complex(z.re.data[0], z.im.data[0]));
     }
     format!("{name} =\n\n{}\n", rows_text(z))
 }
@@ -290,7 +299,7 @@ pub fn display(z: &ComplexMatrix, name: &str) -> String {
 /// `disp(z)`: the value without its name.
 pub fn plain(z: &ComplexMatrix) -> String {
     if z.numel() == 1 {
-        return format!("{}\n", fmt_complex(z.re.data[0], z.im.data[0]));
+        return format!("{}\n", display_complex(z.re.data[0], z.im.data[0]));
     }
     rows_text(z)
 }
@@ -702,7 +711,7 @@ pub fn register(it: &mut Interpreter) {
         _ => None,
     });
     // functions that act on real and imaginary parts separately
-    for name in ["sum", "mean", "cumsum", "diff", "reshape", "flip", "circshift", "repmat", "diag", "trace", "transpose", "round", "fix", "floor", "ceil", "fliplr", "flipud", "trapz"] {
+    for &name in PARTWISE {
         if let Some(help) = it.builtin_help(name) {
             extend(it, name, help, partwise);
         }
