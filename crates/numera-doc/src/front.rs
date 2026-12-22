@@ -11,7 +11,7 @@
 //!   We compute the step response and compare it with measurements.
 //! template: two-column        # article (default), report or two-column
 //! bibliography: refs.bib
-//! citation-style: ieee        # for the PDF: any style Typst knows, e.g. apa
+//! citation-style: ieee        # any style Typst knows, e.g. apa (ODT and HTML: numbered or author-year)
 //! ---
 //! ```
 //!

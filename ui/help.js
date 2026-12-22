@@ -193,7 +193,32 @@ area_of(2, 'units', 'cm')</pre>
 <h3>Complex numbers</h3>
 <pre class="ex">z = 3 + 4i;
 [abs(z), angle(z)]
-roots([1 2 5])</pre>`,
+roots([1 2 5])</pre>
+<h3>Units</h3>
+<p>Numbers can carry a physical unit. <code>unit("km/h")</code> is one km/h; multiply to make a quantity:</p>
+<pre class="ex">v = 90 * unit("km/h")
+t = 20 * unit("min");
+d = v * t                        % 30 km: minutes become hours
+convert(d, "mi")                 % 18.64 mi
+F = 2 * unit("kN"); x = 15 * unit("cm");
+W = convert(F * x, "J")          % 300 J
+R = 4.7 * unit("kΩ");
+I = convert(12 * unit("V") / R, "mA")
+sin(30 * unit("deg"))            % angles go in as radians</pre>
+<ul>
+  <li><code>+</code>, <code>-</code> and comparisons need the same kind of quantity (adding a length to a time is an error); the
+  right side is converted to the unit of the left one. <code>*</code>, <code>/</code> and <code>^</code> combine the units; when they cancel
+  the result is a plain number.</li>
+  <li><code>convert(x, "m/s")</code> changes the unit, <code>convert(x, "SI")</code> gives SI base units, <code>double(x)</code> the number
+  in its unit and <code>unitof(x)</code> the unit as text.</li>
+  <li>Units: SI units with prefixes (<code>mm</code>, <code>kN</code>, <code>µs</code> or <code>us</code>, <code>MΩ</code> or <code>MOhm</code>),
+  <code>g L min h d bar atm eV Wh deg rpm in ft mi lb lbf psi</code>; combine them with <code>*</code>, <code>/</code> and <code>^</code>:
+  <code>"kg*m^2/s^2"</code>, <code>"1/s"</code>.</li>
+  <li><code>sum</code>, <code>min</code>, <code>max</code>, <code>mean</code>, <code>abs</code>, <code>sort</code>, <code>diff</code>, indexing and
+  <code>[a, b]</code> keep the unit; <code>sqrt</code> halves it. Other functions only take quantities without a dimension (angles).</li>
+  <li>In text cells <code>{{v}}</code> shows the value with its unit; <code>{{v:.1f m/s}}</code> converts first, <code>{{R:si}}</code> picks a prefix (4.7 kΩ).</li>
+  <li>Not yet: °C and °F (use K), units on plot axes and in tables.</li>
+</ul>`,
     },
     {
       id: "path",
@@ -280,6 +305,21 @@ ten that is a multiple of three, <code>{{R:si}}</code> an SI prefix (k, M, µ, �
 C-style formats work too (<code>{{g:%.2f}}</code>). A unit may follow after a space: <code>{{v:.1f m/s}}</code>,
 <code>{{R:si Ω}}</code> (4.7 kΩ). The format applies to every number in a matrix, a complex number, a transfer function or a struct.
 The same formats work in <code>show(x, ".3f")</code>, <code>latex(x, ".3f")</code> and <code>%.3tex</code>.</p>
+<h3>Figures, equations and references</h3>
+<p>Give a figure or an equation a label to number it, then refer to it in the text:</p>
+<pre>![Step response of the plant](step.png){#fig:step}
+
+$$m \ddot{x} + c \dot{x} + k x = F$$ {#eq:motion}
+
+As @fig:step shows, the solution of @eq:motion settles; [-@eq:motion] alone is the number.</pre>
+<p>For a plot or a <code>show()</code> formula made by a code cell, put options in comment lines at the top of the cell:</p>
+<pre class="ex">%| label: fig:bode
+%| caption: Bode plot of $G$
+bode(G)</pre>
+<p>The label and caption go to the cell's first figure; a <code>show()</code> formula with an <code>eq:</code> label becomes a numbered
+equation. Figures and equations are numbered on their own, in the order of the notebook, the same in the notebook and in
+every export. <code>@fig:step</code> reads "Figure 1", <code>@eq:motion</code> "Equation (1)", and links to it. The <code>%|</code> lines
+are left out of exported code. A label nothing has is shown in red as <code>@fig:name??</code>.</p>
 <h3>Typeset results</h3>
 <p><code>typeset on</code> shows results (<code>A = …</code> without a semicolon) as typeset formulas instead of text: matrices,
 complex and integer arrays, structs, cell arrays, tables, transfer functions, zero-pole-gain and state-space models, PID
@@ -1177,11 +1217,14 @@ citation-style: ieee
   under a title block across the page. HTML always has one column.</li>
   <li><b>Bibliography</b>: a BibTeX file (<code>.bib</code>) next to the notebook. Cite with <code>[@key]</code>,
   <code>[@key, p. 12]</code> or <code>[@a; @b]</code>, or in the sentence with <code>@key</code> ("as @ogata2010 shows").
-  The cited entries are listed under <i>References</i> at the end, numbered in order of first citation. A key that is not
-  in the file stays as written with a question mark.</li>
+  The cited entries are listed under <i>References</i> at the end. A key that is not in the file stays as written with a
+  question mark.</li>
   <li><b>Citation style</b>: the PDF accepts any style Typst knows, such as <code>ieee</code> (the default), <code>apa</code>,
-  <code>chicago-author-date</code> or <code>nature</code>. ODT and HTML always use numbered references like <code>ieee</code>.
+  <code>chicago-author-date</code> or <code>nature</code>. ODT and HTML follow it: numbered styles give <code>[1]</code> and a list in
+  order of citation; author-year styles (<code>apa</code>, <code>chicago-author-date</code>, <code>harvard-cite-them-right</code>, …)
+  give "(Kalman, 1960)" or "Kalman (1960)" and an alphabetical list.
   <code>reference-section-title</code> renames the <i>References</i> heading.</li>
+  <li><b>Figure and equation numbers</b> work in every format: see <i>Figures, equations and references</i> under Notebooks.</li>
 </ul>`,
     },
     {

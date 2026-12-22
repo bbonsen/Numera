@@ -50,6 +50,8 @@ pub enum Value {
     Typed(Rc<crate::numtype::TypedArray>),
     /// Real sparse matrix (`sparse`, `speye`, `spdiags`), compressed sparse columns.
     Sparse(Rc<crate::sparse::SparseMatrix>),
+    /// Real array with a physical unit (`90 * unit("km/h")`), see [`crate::units`].
+    Quantity(Rc<crate::units::Quantity>),
 }
 
 /// Text from character codes (codes that are not characters become `?`).
@@ -130,6 +132,7 @@ impl Value {
             Value::Time(t) => t.kind.name(),
             Value::Typed(t) => t.class.name(),
             Value::Sparse(_) => "double",
+            Value::Quantity(_) => "quantity",
         }
     }
     /// Numeric view. Strings convert to their character codes, as in MATLAB.
@@ -149,6 +152,9 @@ impl Value {
             Value::Struct(_) | Value::Cell(_) => Err(container_as_number(self)),
             Value::Complex(_) => Err(complex_as_real()),
             Value::Time(t) => Err(crate::time::not_a_number(t.kind)),
+            // a dimensionless quantity (an angle) is its SI value
+            Value::Quantity(q) if q.unit.dims() == [0; 7] => Ok(q.si_value()),
+            Value::Quantity(q) => Err(crate::units::not_a_number(q)),
         }
     }
     pub fn as_matrix(&self) -> Result<&Matrix> {
@@ -166,6 +172,7 @@ impl Value {
             Value::Struct(_) | Value::Cell(_) => Err(container_as_number(self)),
             Value::Complex(_) => Err(complex_as_real()),
             Value::Time(t) => Err(crate::time::not_a_number(t.kind)),
+            Value::Quantity(q) => Err(crate::units::not_a_number(q)),
         }
     }
     pub fn as_scalar(&self) -> Result<f64> {
@@ -196,6 +203,7 @@ impl Value {
             Value::Complex(z) => z.numel() > 0 && z.re.data.iter().zip(&z.im.data).all(|(&r, &i)| r != 0.0 || i != 0.0),
             Value::Sym(m) => crate::symbolic::is_true(m),
             Value::Time(t) => !t.secs.is_empty() && t.secs.data.iter().all(|&x| x != 0.0),
+            Value::Quantity(q) => !q.value.is_empty() && q.value.data.iter().all(|&x| x != 0.0),
         }
     }
     /// The full shape (at least two sizes); `size` gives the 2-D view.
@@ -233,6 +241,7 @@ impl Value {
             Value::Cell(c) => (c.rows, c.cols),
             Value::Complex(z) => z.size(),
             Value::Time(t) => (t.secs.rows, t.secs.cols),
+            Value::Quantity(q) => (q.value.rows, q.value.cols),
         }
     }
 
@@ -252,6 +261,7 @@ impl Value {
             Value::Cell(c) => crate::containers::display_cell(c, name),
             Value::Complex(z) => crate::complex::display(z, name),
             Value::Time(t) => crate::time::display(t, name),
+            Value::Quantity(q) => crate::units::display(q, name),
             Value::Typed(t) => crate::numtype::display(t, name),
             Value::Sparse(s) => crate::sparse::display(s, name),
             Value::Num(m) | Value::Bool(m) if m.is_nd() && !m.is_empty() => crate::nd::display_pages(m, name, fmt_num),

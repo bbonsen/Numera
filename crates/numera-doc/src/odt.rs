@@ -26,6 +26,7 @@ pub fn to_odt(doc: &Document) -> Result<Vec<u8>, String> {
     let mut w = OdtWriter::default();
     let mut body = String::new();
     let template = doc.template();
+    w.narrow = template == Template::TwoColumn;
     w.title_block(doc, template, &mut body);
     let mut text = String::new();
     for b in doc.blocks.iter().chain(&doc.reference_blocks()) {
@@ -104,6 +105,8 @@ struct OdtWriter {
     formulas: usize,
     figures: usize,
     tables: usize,
+    /// Two columns: numbered equations use the narrower tab stops.
+    narrow: bool,
 }
 
 const AUTO_STYLES: &str = r#"<style:style style:name="Sect_columns" style:family="section"><style:section-properties text:dont-balance-text-columns="false"><style:columns fo:column-count="2" fo:column-gap="0.7cm"/></style:section-properties></style:style><style:style style:name="P_title_page_end" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:break-after="page"/></style:style><style:style style:name="T_strike" style:family="text"><style:text-properties style:text-line-through-style="solid" style:text-line-through-type="single"/></style:style><style:style style:name="fr_formula" style:family="graphic" style:parent-style-name="Formula"><style:graphic-properties style:vertical-pos="from-top" style:vertical-rel="baseline" fo:padding="0cm" fo:border="none"/></style:style><style:style style:name="fr_figure" style:family="graphic" style:parent-style-name="Graphics"><style:graphic-properties style:vertical-pos="top" style:vertical-rel="baseline" fo:padding="0cm" fo:border="none"/></style:style><text:list-style style:name="L_bullet"><text:list-level-style-bullet text:level="1" text:bullet-char="•"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.635cm" fo:text-indent="-0.635cm" fo:margin-left="0.635cm"/></style:list-level-properties></text:list-level-style-bullet><text:list-level-style-bullet text:level="2" text:bullet-char="◦"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-bullet></text:list-style><text:list-style style:name="L_number"><text:list-level-style-number text:level="1" style:num-suffix="." style:num-format="1"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.635cm" fo:text-indent="-0.635cm" fo:margin-left="0.635cm"/></style:list-level-properties></text:list-level-style-number><text:list-level-style-number text:level="2" style:num-suffix="." style:num-format="a"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-number></text:list-style>"#;
@@ -179,8 +182,17 @@ impl OdtWriter {
         let (wpx, hpx) = f.pixel_size().unwrap_or((640.0, 400.0));
         let scale = (MAX_FIG_CM / cm(wpx)).min(1.0);
         let (wcm, hcm) = (cm(wpx) * scale, cm(hpx) * scale);
+        let caption = match &f.caption {
+            Some(c) => {
+                let mark = c.id.as_ref().map(|id| format!(r#"<text:bookmark text:name="{}"/>"#, xml_esc(id))).unwrap_or_default();
+                let text = self.inlines(&c.text);
+                let sep = if text.is_empty() { "" } else { ": " };
+                format!(r#"<text:p text:style-name="Figure">{mark}{}{sep}{text}</text:p>"#, xml_esc(&c.prefix()))
+            }
+            None => String::new(),
+        };
         format!(
-            r#"<text:p text:style-name="Numera_20_Figure"><draw:frame draw:style-name="fr_figure" draw:name="Figure {n}" text:anchor-type="as-char" svg:width="{wcm:.3}cm" svg:height="{hcm:.3}cm" draw:z-index="0"><draw:image xlink:href="{path}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad" draw:mime-type="{}"/><svg:title>{}</svg:title></draw:frame></text:p>"#,
+            r#"<text:p text:style-name="Numera_20_Figure"><draw:frame draw:style-name="fr_figure" draw:name="Figure {n}" text:anchor-type="as-char" svg:width="{wcm:.3}cm" svg:height="{hcm:.3}cm" draw:z-index="0"><draw:image xlink:href="{path}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad" draw:mime-type="{}"/><svg:title>{}</svg:title></draw:frame></text:p>{caption}"#,
             f.format.mime(),
             xml_esc(&f.alt)
         )
@@ -213,6 +225,10 @@ impl OdtWriter {
                 }
                 Inline::Break => o.push_str("<text:line-break/>"),
                 Inline::Cite { text, .. } => o.push_str(&xml_esc(text)),
+                Inline::Ref { id, text, known: true } => {
+                    let _ = write!(o, r##"<text:a xlink:type="simple" xlink:href="#{}">{}</text:a>"##, xml_esc(id), xml_esc(text));
+                }
+                Inline::Ref { text, .. } => o.push_str(&xml_esc(text)),
             }
         }
         o
@@ -281,6 +297,12 @@ impl OdtWriter {
             Block::Math(src) => {
                 let f = self.formula(src, true);
                 let _ = write!(out, r#"<text:p text:style-name="Numera_20_Formula">{f}</text:p>"#);
+            }
+            Block::Equation { tex, number, id } => {
+                let f = self.formula(tex, true);
+                let mark = id.as_ref().map(|id| format!(r#"<text:bookmark text:name="{}"/>"#, xml_esc(id))).unwrap_or_default();
+                let style = if self.narrow { "Numera_20_Equation_20_Narrow" } else { "Numera_20_Equation" };
+                let _ = write!(out, r#"<text:p text:style-name="{style}">{mark}<text:tab/>{f}<text:tab/>({number})</text:p>"#);
             }
             Block::Code(c) | Block::Listing(c) => preformatted(c, "Numera_20_Code", out),
             Block::Output(c) => preformatted(c, "Numera_20_Output", out),
@@ -369,7 +391,11 @@ fn styles() -> String {
 <style:style style:name="Numera_20_Code" style:display-name="Numera Code" style:family="paragraph" style:parent-style-name="Standard" style:class="html"><style:paragraph-properties fo:margin-top="0.1cm" fo:margin-bottom="0.25cm" style:contextual-spacing="true" fo:background-color="#f3f4f6" fo:padding-left="0.2cm" fo:padding-right="0.2cm" style:join-border="true"/><style:text-properties style:font-name="Liberation Mono" fo:font-size="9pt"/></style:style>
 <style:style style:name="Numera_20_Output" style:display-name="Numera Output" style:family="paragraph" style:parent-style-name="Standard" style:class="html"><style:paragraph-properties fo:margin-top="0.1cm" fo:margin-bottom="0.25cm" style:contextual-spacing="true" fo:padding-left="0.25cm" fo:border-left="0.06cm solid #2563eb" style:join-border="true"/><style:text-properties style:font-name="Liberation Mono" fo:font-size="9pt"/></style:style>
 <style:style style:name="Numera_20_Error" style:display-name="Numera Error" style:family="paragraph" style:parent-style-name="Numera_20_Output"><style:paragraph-properties fo:border-left="0.06cm solid #dc2626"/><style:text-properties fo:color="#b91c1c"/></style:style>
-<style:style style:name="Numera_20_Figure" style:display-name="Numera Figure" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center" fo:margin-top="0.2cm" fo:margin-bottom="0.3cm"/></style:style>
+<style:style style:name="Numera_20_Figure" style:display-name="Numera Figure" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center" fo:margin-top="0.2cm" fo:margin-bottom="0.3cm" fo:keep-with-next="always"/></style:style>
+<style:style style:name="Caption" style:family="paragraph" style:parent-style-name="Standard" style:class="extra"><style:paragraph-properties fo:text-align="center" fo:margin-top="0cm" fo:margin-bottom="0.35cm"/><style:text-properties fo:font-size="10pt"/></style:style>
+<style:style style:name="Figure" style:family="paragraph" style:parent-style-name="Caption" style:class="extra"/>
+<style:style style:name="Numera_20_Equation" style:display-name="Numera Equation" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:margin-top="0.15cm" fo:margin-bottom="0.25cm"><style:tab-stops><style:tab-stop style:position="8.5cm" style:type="center"/><style:tab-stop style:position="17cm" style:type="right"/></style:tab-stops></style:paragraph-properties></style:style>
+<style:style style:name="Numera_20_Equation_20_Narrow" style:display-name="Numera Equation Narrow" style:family="paragraph" style:parent-style-name="Numera_20_Equation"><style:paragraph-properties><style:tab-stops><style:tab-stop style:position="4.07cm" style:type="center"/><style:tab-stop style:position="8.15cm" style:type="right"/></style:tab-stops></style:paragraph-properties></style:style>
 <style:style style:name="Numera_20_Formula" style:display-name="Numera Formula" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center" fo:margin-top="0.15cm" fo:margin-bottom="0.25cm"/></style:style>
 <style:style style:name="Table_20_Contents" style:display-name="Table Contents" style:family="paragraph" style:parent-style-name="Standard" style:class="extra"/>
 <style:style style:name="Table_20_Heading" style:display-name="Table Heading" style:family="paragraph" style:parent-style-name="Table_20_Contents" style:class="extra"><style:text-properties fo:font-weight="bold"/></style:style>
@@ -450,6 +476,22 @@ mod tests {
         }
     }
     #[test]
+    fn figures_equations_and_references() {
+        let doc = crate::pdf::tests::xref_doc();
+        let files = unzip(&to_odt(&doc).unwrap());
+        let content = &files.iter().find(|(p, _)| p == "content.xml").unwrap().1;
+        assert!(content.contains(r##"<text:a xlink:type="simple" xlink:href="#eq:newton">Equation (1)</text:a>"##), "{content}");
+        assert!(content.contains(r#"<text:p text:style-name="Numera_20_Equation"><text:bookmark text:name="eq:newton"/><text:tab/>"#), "{content}");
+        assert!(content.contains("<text:tab/>(3)</text:p>"), "{content}");
+        assert!(content.contains(r#"<text:p text:style-name="Figure"><text:bookmark text:name="fig:step"/>Figure 1: Step response of "#), "{content}");
+        assert!(content.contains(r#"<text:p text:style-name="Figure">Figure 2: A Bode plot</text:p>"#), "{content}");
+        assert!(content.contains("@fig:nope??") || content.contains("@eq:nope??"));
+        if let Some(dir) = std::env::var_os("NUMERA_DOC_OUT") {
+            std::fs::write(std::path::Path::new(&dir).join("xref.odt"), to_odt(&doc).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
     fn title_block_templates_and_references() {
         use crate::Template;
         let get = |files: &[(String, String)], n: &str| files.iter().find(|(p, _)| p == n).map(|(_, c)| c.clone()).unwrap();
@@ -468,7 +510,14 @@ mod tests {
         assert!(content.contains(r#"<text:section text:style-name="Sect_columns""#));
         let content = get(&unzip(&to_odt(&crate::pdf::tests::paper(Some(Template::Report))).unwrap()), "content.xml");
         assert!(content.contains("<text:table-of-content ") && content.contains(r#"<text:p text:style-name="Contents_20_1">Introduction</text:p>"#));
+        // an author-year style, as the PDF's
+        let apa = crate::pdf::tests::paper_apa();
+        let content = get(&unzip(&to_odt(&apa).unwrap()), "content.xml");
+        assert!(content.contains("State-space methods go back to Kalman (1960); feedback is treated in (Åström &amp; Murray, 2008, ch. 5; Doe &amp; Roe, 2020)."), "{content}");
+        assert!(content.contains("<text:p text:style-name=\"Text_20_body\">Åström, K. J., &amp; Murray, R. M. (2008). <text:span text:style-name=\"Emphasis\">Feedback Systems</text:span>. Princeton University Press.</text:p>"), "{content}");
+        assert!(content.find(">Åström, K. J.").unwrap() < content.find(">Kalman, R. E.").unwrap(), "alphabetical");
         if let Some(dir) = std::env::var_os("NUMERA_DOC_OUT") {
+            std::fs::write(std::path::Path::new(&dir).join("paper-apa.odt"), to_odt(&apa).unwrap()).unwrap();
             for t in [Template::Article, Template::Report, Template::TwoColumn] {
                 std::fs::write(std::path::Path::new(&dir).join(format!("paper-{}.odt", t.name())), to_odt(&crate::pdf::tests::paper(Some(t))).unwrap()).unwrap();
             }

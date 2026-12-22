@@ -15,6 +15,7 @@ pub mod html;
 pub mod image;
 pub mod odt;
 pub mod pdf;
+pub mod xref;
 
 pub use bib::Bibliography;
 pub use front::{Meta, Template};
@@ -37,6 +38,10 @@ pub enum Inline {
     /// Citations of bibliography entries; `text` is how they read in a numbered style
     /// (`[1, p. 4]`, `Smith [2]`), used where the writer does not format citations itself.
     Cite { cites: Vec<bib::Citation>, text: String },
+    /// A reference to a figure or equation (`@fig:step`); `text` is how it reads ("Figure 2",
+    /// or `@fig:step??` for an unknown label). `known` is true when the labelled figure or
+    /// equation is in the document, so a writer can link to it.
+    Ref { id: String, text: String, known: bool },
 }
 
 /// Image data for a figure.
@@ -81,6 +86,24 @@ pub struct Figure {
     pub data: Vec<u8>,
     pub format: ImageFormat,
     pub alt: String,
+    /// The caption and number, for a labelled or captioned figure.
+    pub caption: Option<Caption>,
+}
+
+/// The caption of a numbered figure.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Caption {
+    pub number: usize,
+    /// The label (`fig:step`), the target of references.
+    pub id: Option<String>,
+    pub text: Vec<Inline>,
+}
+
+impl Caption {
+    /// "Figure 2"; the writers put the caption text after it, as "Figure 2: Step response".
+    pub fn prefix(&self) -> String {
+        format!("Figure {}", self.number)
+    }
 }
 
 impl Figure {
@@ -114,6 +137,8 @@ pub enum Block {
     Para(Vec<Inline>),
     /// LaTeX math on its own line.
     Math(String),
+    /// A numbered equation: LaTeX math on its own line with its number, `(n)`.
+    Equation { tex: String, number: usize, id: Option<String> },
     /// Numera code from a notebook cell.
     Code(String),
     /// A code listing in another language (a fenced block in the text).
@@ -176,32 +201,39 @@ impl Document {
     /// Like [`Document::from_markdown`], looking for images in each folder in turn.
     pub fn from_markdown_in(title: &str, markdown: &str, image_dirs: &[&Path]) -> Document {
         let (meta, markdown) = front::split(markdown);
-        let mut b = Builder { dirs: image_dirs.to_vec(), in_output: false };
+        let refs = xref::Refs::scan(&[xref::Part::Markdown(markdown)]);
+        let mut b = Builder::new(image_dirs.to_vec(), &refs, 0);
         let mut events = Parser::new_ext(markdown, md_options()).peekable();
         let blocks = b.blocks(&mut events, None);
-        Document { title: title.to_string(), blocks, meta: meta.unwrap_or_default(), bib: None }
+        let mut d = Document { title: title.to_string(), blocks, meta: meta.unwrap_or_default(), bib: None };
+        d.resolve_refs(&refs);
+        d
     }
 
     /// Build a document from the desktop app's cells.
     pub fn from_cells(title: &str, cells: &[ExportCell]) -> Document {
         let mut blocks = Vec::new();
         let mut meta = Meta::default();
+        // front matter at the top of the first cell
+        let mut sources: Vec<&str> = cells.iter().map(|c| c.source.as_str()).collect();
+        if let Some(first) = cells.first().filter(|c| c.markdown) {
+            let (m, rest) = front::split(&first.source);
+            meta = m.unwrap_or_default();
+            sources[0] = rest;
+        }
+        let parts: Vec<xref::Part> =
+            cells.iter().zip(&sources).map(|(c, s)| if c.markdown { xref::Part::Markdown(s) } else { xref::Part::Code(s) }).collect();
+        let refs = xref::Refs::scan(&parts);
         for (k, c) in cells.iter().enumerate() {
             if c.markdown {
-                let mut source = c.source.as_str();
-                if k == 0 {
-                    // front matter at the top of the first cell
-                    let (m, rest) = front::split(source);
-                    meta = m.unwrap_or_default();
-                    source = rest;
-                }
-                let mut b = Builder { dirs: Vec::new(), in_output: false };
-                let mut events = Parser::new_ext(source, md_options()).peekable();
+                let mut b = Builder::new(Vec::new(), &refs, k);
+                let mut events = Parser::new_ext(sources[k], md_options()).peekable();
                 blocks.extend(b.blocks(&mut events, None));
                 continue;
             }
-            if !c.source.trim().is_empty() {
-                blocks.push(Block::Code(c.source.trim_end().to_string()));
+            let code = xref::strip_options(&c.source);
+            if !code.trim().is_empty() {
+                blocks.push(Block::Code(code.trim_end().to_string()));
             }
             if !c.output.trim().is_empty() {
                 blocks.push(Block::Output(c.output.trim_end().to_string()));
@@ -209,11 +241,26 @@ impl Document {
             if let Some(e) = c.error.as_ref().filter(|e| !e.trim().is_empty()) {
                 blocks.push(Block::Error(e.trim_end().to_string()));
             }
+            let mut caption = refs.code_of(k).into_iter().next();
             for (i, svg) in c.figures.iter().enumerate() {
-                blocks.push(figure_block(svg.as_bytes().to_vec(), ImageFormat::Svg, format!("Figure {}", i + 1)));
+                let b = figure_block(svg.as_bytes().to_vec(), ImageFormat::Svg, format!("Figure {}", i + 1));
+                blocks.push(with_code_caption(b, &mut caption));
             }
         }
-        Document { title: title.to_string(), blocks, meta, bib: None }
+        let mut d = Document { title: title.to_string(), blocks, meta, bib: None };
+        d.resolve_refs(&refs);
+        d
+    }
+
+    /// Turn `@fig:…` and `@eq:…` in the text into [`Inline::Ref`]; label problems join the
+    /// front matter's.
+    fn resolve_refs(&mut self, refs: &xref::Refs) {
+        self.meta.problems.extend(refs.problems.iter().cloned());
+        let mut placed = std::collections::HashSet::new();
+        placed_ids(&self.blocks, &mut placed);
+        for b in &mut self.blocks {
+            ref_block(b, refs, &placed);
+        }
     }
 
     /// Apply export options, such as leaving out the code or choosing the template.
@@ -252,7 +299,7 @@ impl Document {
     pub fn abstract_inlines(&self) -> Option<Vec<Vec<Inline>>> {
         let text = self.meta.abstract_text.as_ref()?;
         // the abstract comes first, so its citations are numbered first (as in set_bibliography)
-        let mut numbering = bib::Numbering::default();
+        let mut numbering = self.bib.as_ref().map(|b| bib::Numbering::new(b, &b.cited)).unwrap_or_default();
         Some(
             text.split("\n\n")
                 .map(|p| {
@@ -268,16 +315,22 @@ impl Document {
 
     /// Use `bib` for the citations in the text.
     pub fn set_bibliography(&mut self, mut bib: Bibliography) {
-        let mut numbering = bib::Numbering::default();
-        if let Some(a) = &self.meta.abstract_text {
-            for p in a.split("\n\n") {
-                cite_inlines(mixed_inlines(p.trim()), &bib, &mut numbering);
+        // first find what is cited (an author-year style needs it for 2020a, 2020b), then cite
+        let cite_all = |numbering: &mut bib::Numbering, blocks: &mut [Block], bib: &Bibliography| {
+            if let Some(a) = &self.meta.abstract_text {
+                for p in a.split("\n\n") {
+                    cite_inlines(mixed_inlines(p.trim()), bib, numbering);
+                }
             }
-        }
+            for b in blocks.iter_mut() {
+                cite_block(b, bib, numbering);
+            }
+        };
+        let mut first = bib::Numbering::default();
+        cite_all(&mut first, &mut self.blocks.clone(), &bib);
+        let mut numbering = bib::Numbering::new(&bib, &first.order);
         let mut blocks = std::mem::take(&mut self.blocks);
-        for b in &mut blocks {
-            cite_block(b, &bib, &mut numbering);
-        }
+        cite_all(&mut numbering, &mut blocks, &bib);
         self.blocks = blocks;
         bib.cited = numbering.order;
         self.bib = Some(bib);
@@ -291,10 +344,13 @@ impl Document {
             return Vec::new();
         }
         let mut out = vec![Block::Heading(1, vec![Inline::Text(bib.title.clone())])];
-        for (n, key) in bib.cited.iter().enumerate() {
-            let Some(e) = bib.entry(key) else { continue };
-            let mut inl = vec![Inline::Text(format!("[{}] ", n + 1))];
-            for r in bib::format_entry(e) {
+        let mut numbering = bib::Numbering::new(bib, &bib.cited);
+        numbering.order = bib.cited.clone();
+        for key in numbering.reference_order(bib) {
+            let Some((before, runs)) = numbering.reference(&key, bib) else { continue };
+            let mut inl = vec![Inline::Text(before)];
+            inl.retain(|i| !matches!(i, Inline::Text(t) if t.is_empty()));
+            for r in runs {
                 inl.push(match r {
                     bib::Run::Plain(t) => Inline::Text(t),
                     bib::Run::Italic(t) => Inline::Emph(vec![Inline::Text(t)]),
@@ -323,7 +379,7 @@ pub fn plain_text(inl: &[Inline]) -> String {
             Inline::Text(t) | Inline::Code(t) | Inline::Math(t) => s.push_str(t),
             Inline::Emph(v) | Inline::Strong(v) | Inline::Strike(v) | Inline::Link { children: v, .. } => s.push_str(&plain_text(v)),
             Inline::Break => s.push(' '),
-            Inline::Cite { text, .. } => s.push_str(text),
+            Inline::Cite { text, .. } | Inline::Ref { text, .. } => s.push_str(text),
         }
     }
     s
@@ -361,6 +417,75 @@ fn cite_block(b: &mut Block, bib: &Bibliography, n: &mut bib::Numbering) {
             }
         }
         _ => {}
+    }
+}
+
+/// Turn references in the text of a block into [`Inline::Ref`].
+fn ref_block(b: &mut Block, refs: &xref::Refs, placed: &Placed) {
+    match b {
+        Block::Heading(_, inl) | Block::Para(inl) => *inl = ref_inlines(std::mem::take(inl), refs, placed),
+        Block::Figure(Figure { caption: Some(c), .. }) => c.text = ref_inlines(std::mem::take(&mut c.text), refs, placed),
+        Block::List { items, .. } => items.iter_mut().flatten().for_each(|b| ref_block(b, refs, placed)),
+        Block::Quote(inner) => inner.iter_mut().for_each(|b| ref_block(b, refs, placed)),
+        Block::Table { head, rows } => {
+            for c in head.iter_mut().chain(rows.iter_mut().flatten()) {
+                *c = ref_inlines(std::mem::take(c), refs, placed);
+            }
+        }
+        _ => {}
+    }
+}
+
+type Placed = std::collections::HashSet<String>;
+
+/// The labels of the figures and equations in `blocks`.
+fn placed_ids(blocks: &[Block], out: &mut Placed) {
+    for b in blocks {
+        match b {
+            Block::Figure(Figure { caption: Some(Caption { id: Some(id), .. }), .. }) | Block::Equation { id: Some(id), .. } => {
+                out.insert(id.clone());
+            }
+            Block::List { items, .. } => items.iter().for_each(|i| placed_ids(i, out)),
+            Block::Quote(inner) => placed_ids(inner, out),
+            _ => {}
+        }
+    }
+}
+
+fn ref_inlines(inl: Vec<Inline>, refs: &xref::Refs, placed: &Placed) -> Vec<Inline> {
+    let mut out = Vec::new();
+    for i in inl {
+        match i {
+            Inline::Text(t) => match xref::split_refs(&t, refs) {
+                None => out.push(Inline::Text(t)),
+                Some(pieces) => {
+                    for p in pieces {
+                        out.push(match &p {
+                            xref::Piece::Text(t) => Inline::Text(t.clone()),
+                            xref::Piece::Ref { id, .. } => Inline::Ref { id: id.clone(), text: p.shown(), known: placed.contains(id) },
+                        });
+                    }
+                }
+            },
+            Inline::Emph(v) => out.push(Inline::Emph(ref_inlines(v, refs, placed))),
+            Inline::Strong(v) => out.push(Inline::Strong(ref_inlines(v, refs, placed))),
+            Inline::Strike(v) => out.push(Inline::Strike(ref_inlines(v, refs, placed))),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Give a code cell's first figure (or `show()` formula) its caption and number.
+fn with_code_caption(b: Block, caption: &mut Option<xref::CodeCaption>) -> Block {
+    let Some(c) = caption.take() else { return b };
+    match (b, c.kind) {
+        (Block::Figure(mut f), xref::Kind::Figure) => {
+            f.caption = Some(Caption { number: c.number, id: c.id, text: markdown_inlines(&c.caption) });
+            Block::Figure(f)
+        }
+        (Block::Math(tex), xref::Kind::Equation) => Block::Equation { tex, number: c.number, id: c.id },
+        (b, _) => b,
     }
 }
 
@@ -403,7 +528,7 @@ fn figure_block(data: Vec<u8>, format: ImageFormat, alt: String) -> Block {
             return Block::Math(src);
         }
     }
-    Block::Figure(Figure { data, format, alt })
+    Block::Figure(Figure { data, format, alt, caption: None })
 }
 
 /// The LaTeX source of a `show()` SVG (its `aria-label`).
@@ -419,6 +544,23 @@ fn math_source(svg: &str) -> Option<String> {
     Some(raw.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
 }
 
+/// One line of Markdown (a caption) as inline content.
+fn markdown_inlines(src: &str) -> Vec<Inline> {
+    let refs = xref::Refs::default();
+    let mut b = Builder::new(Vec::new(), &refs, usize::MAX);
+    let mut events = Parser::new_ext(src, md_options()).peekable();
+    let mut out = Vec::new();
+    for block in b.blocks(&mut events, None) {
+        if let Block::Para(inl) = block {
+            if !out.is_empty() {
+                out.push(Inline::Text(" ".into()));
+            }
+            out.extend(inl);
+        }
+    }
+    out
+}
+
 /// Text with `$…$` spans as inline content.
 fn mixed_inlines(src: &str) -> Vec<Inline> {
     numera_core::tex::split_math(src)
@@ -431,13 +573,18 @@ type Events<'a> = std::iter::Peekable<Parser<'a>>;
 
 enum Piece {
     Inline(Inline),
-    Image { url: String, alt: String },
+    Image { url: String, alt: String, inl: Vec<Inline> },
     DisplayMath(String),
 }
 
 struct Builder<'p> {
     dirs: Vec<&'p Path>,
     in_output: bool,
+    refs: &'p xref::Refs,
+    /// Captions of the `numera` code fences of this part, in order.
+    captions: std::collections::VecDeque<xref::CodeCaption>,
+    /// The caption for the next figure in the output of the code fence just read.
+    pending: Option<xref::CodeCaption>,
 }
 
 fn is_inline(ev: &Event) -> bool {
@@ -456,7 +603,11 @@ fn is_inline(ev: &Event) -> bool {
     )
 }
 
-impl Builder<'_> {
+impl<'p> Builder<'p> {
+    fn new(dirs: Vec<&'p Path>, refs: &'p xref::Refs, part: usize) -> Self {
+        Builder { dirs, in_output: false, refs, captions: refs.code_of(part).into(), pending: None }
+    }
+
     fn blocks(&mut self, it: &mut Events, end: Option<TagEnd>) -> Vec<Block> {
         let mut out = Vec::new();
         while let Some(ev) = it.next() {
@@ -503,7 +654,12 @@ impl Builder<'_> {
                     let block = if self.in_output {
                         if lang == "error" || text.starts_with("error: ") { Block::Error(text) } else { Block::Output(text) }
                     } else if matches!(lang.as_str(), "numera" | "nm" | "{numera}") {
-                        Block::Code(text)
+                        self.pending = if xref::cell_options(&text).label.is_some() || xref::cell_options(&text).caption.is_some() {
+                            self.captions.pop_front()
+                        } else {
+                            None
+                        };
+                        Block::Code(xref::strip_options(&text))
                     } else {
                         Block::Listing(text)
                     };
@@ -532,6 +688,7 @@ impl Builder<'_> {
     fn marker(&mut self, html: &str) {
         if html.contains("/numera:output") {
             self.in_output = false;
+            self.pending = None;
         } else if html.contains("numera:output") {
             self.in_output = true;
         }
@@ -598,8 +755,8 @@ impl Builder<'_> {
             Event::Start(Tag::Strikethrough) => Inline::Strike(self.inlines(it, TagEnd::Strikethrough)),
             Event::Start(Tag::Link { dest_url, .. }) => Inline::Link { url: dest_url.to_string(), children: self.inlines(it, TagEnd::Link) },
             Event::Start(Tag::Image { dest_url, .. }) => {
-                let alt = plain_text(&self.inlines(it, TagEnd::Image));
-                out.push(Piece::Image { url: dest_url.to_string(), alt });
+                let inl = self.inlines(it, TagEnd::Image);
+                out.push(Piece::Image { url: dest_url.to_string(), alt: plain_text(&inl), inl });
                 return;
             }
             Event::TaskListMarker(done) => Inline::Text(if done { "☑ ".into() } else { "☐ ".into() }),
@@ -631,16 +788,42 @@ impl Builder<'_> {
             }
             run.clear();
         };
-        for p in pieces {
+        let mut pieces = pieces.into_iter().peekable();
+        while let Some(p) = pieces.next() {
+            // a label right after the image or formula: `{#fig:id}`, `{#eq:id}`
+            let mut label = None;
+            if matches!(p, Piece::Image { .. } | Piece::DisplayMath(_)) {
+                if let Some(Piece::Inline(Inline::Text(t))) = pieces.peek_mut() {
+                    let lead = t.len() - t.trim_start().len();
+                    if let Some((id, len)) = xref::label_at(&t[lead..]) {
+                        label = Some(id.to_string());
+                        *t = t[lead + len..].to_string();
+                    }
+                }
+            }
+            let target = label.as_ref().and_then(|id| self.refs.get(id).map(|t| (id.clone(), t.number)));
             match p {
                 Piece::Inline(i) => run.push(i),
                 Piece::DisplayMath(m) => {
                     flush(&mut run, &mut out);
-                    out.push(Block::Math(m));
+                    out.push(match target {
+                        Some((id, number)) => Block::Equation { tex: m, number, id: Some(id) },
+                        None => Block::Math(m),
+                    });
                 }
-                Piece::Image { url, alt } => {
+                Piece::Image { url, alt, inl } => {
                     flush(&mut run, &mut out);
-                    out.push(self.load_image(&url, alt));
+                    let mut b = self.load_image(&url, alt);
+                    match (&mut b, target) {
+                        (Block::Figure(f), Some((id, number))) => f.caption = Some(Caption { number, id: Some(id), text: inl }),
+                        (Block::Math(_), Some((id, number))) => {
+                            let Block::Math(tex) = std::mem::replace(&mut b, Block::Rule) else { unreachable!() };
+                            b = Block::Equation { tex, number, id: Some(id) };
+                        }
+                        _ if self.in_output => b = with_code_caption(b, &mut self.pending),
+                        _ => {}
+                    }
+                    out.push(b);
                 }
             }
         }
@@ -746,6 +929,25 @@ disp(K)
             }
             _ => unreachable!(),
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn captions_in_executed_notebooks() {
+        let dir = std::env::temp_dir().join(format!("numera_doc_xref_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f1.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"></svg>"#).unwrap();
+        std::fs::write(dir.join("f2.svg"), numera_core::tex::display_svg("a^2 + b^2 = c^2")).unwrap();
+        let md = "As @fig:plot and @eq:pyth show.\n\n```numera\n%| label: fig:plot\n%| caption: The *plot*\nplot(1)\n```\n\n<!-- numera:output -->\n![](f1.svg)\n<!-- /numera:output -->\n\n```numera\n%| label: eq:pyth\nshow('a^2 + b^2 = c^2')\n```\n\n<!-- numera:output -->\n![](f2.svg)\n<!-- /numera:output -->\n\n```numera\nplot(2)\n```\n\n<!-- numera:output -->\n![](f1.svg)\n<!-- /numera:output -->\n";
+        let d = Document::from_markdown("t", md, &dir);
+        assert_eq!(d.blocks[1], Block::Code("plot(1)".into()));
+        match &d.blocks[2] {
+            Block::Figure(f) => assert_eq!(f.caption, Some(Caption { number: 1, id: Some("fig:plot".into()), text: vec![Inline::Text("The ".into()), Inline::Emph(vec![Inline::Text("plot".into())])] })),
+            b => panic!("{b:?}"),
+        }
+        assert_eq!(d.blocks[4], Block::Equation { tex: "a^2 + b^2 = c^2".into(), number: 1, id: Some("eq:pyth".into()) });
+        assert!(matches!(&d.blocks[6], Block::Figure(f) if f.caption.is_none()));
+        assert!(matches!(&d.blocks[0], Block::Para(i) if i[1] == Inline::Ref { id: "fig:plot".into(), text: "Figure 1".into(), known: true }));
         let _ = std::fs::remove_dir_all(dir);
     }
 

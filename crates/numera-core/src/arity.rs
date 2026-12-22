@@ -84,6 +84,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         // show(x), show(x, format), show(name, x, format)
         "show" => 3,
         "typeset" => 1,
+        // units: unit("km/h"), convert(x, "m/s"), unitof(x), isquantity(x)
+        "unit" | "unitof" | "isquantity" => 1,
+        "convert" => 2,
         // linear algebra (phase 1b)
         "sqrtm" | "logm" | "vander" | "compan" | "hilb" | "magic" => 1,
         "rcond" => 1,

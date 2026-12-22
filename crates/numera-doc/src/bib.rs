@@ -8,8 +8,9 @@
 //!
 //! The PDF export hands the `.bib` file to Typst, which formats citations and the reference
 //! list in a citation style (IEEE by default, or any style Typst knows, such as `apa`). The
-//! ODT and HTML exports number the references in order of first citation and format them
-//! here, IEEE-like, so all formats agree in the default style.
+//! ODT and HTML exports format them here, close to the PDF: numbered in order of first
+//! citation, IEEE-like, for numbered styles; "(Kalman, 1960)" with an alphabetical, APA-like
+//! reference list for author-year styles ([`is_author_year`]).
 
 use std::collections::HashMap;
 
@@ -524,13 +525,112 @@ pub fn format_entry(e: &Entry) -> Vec<Run> {
     runs
 }
 
-/// Numbers for cited keys, in order of first citation.
+/// Whether a Typst citation style cites by author and year (`apa`, `chicago-author-date`,
+/// `harvard-cite-them-right`, …) rather than by number.
+pub fn is_author_year(style: Option<&str>) -> bool {
+    let Some(s) = style else { return false };
+    let s = s.trim().to_ascii_lowercase();
+    let s = s.trim_end_matches(".csl");
+    matches!(
+        s,
+        "apa" | "american-psychological-association" | "elsevier-harvard" | "american-sociological-association" | "american-anthropological-association" | "copernicus"
+    ) || s.contains("author-date")
+        || s.contains("harvard")
+}
+
+/// How a citation shows an entry in an author-year style.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuthorYear {
+    /// "Åström & Murray", "Doe et al." (in brackets)
+    names: String,
+    /// "Åström and Murray" (in the sentence)
+    prose: String,
+    /// "2008", "2020a", "n.d."
+    year: String,
+}
+
+/// Citations as text, and the order of the reference list: numbers for cited keys in order of
+/// first citation, or authors and years in an author-year style.
 #[derive(Clone, Debug, Default)]
 pub struct Numbering {
+    /// Keys in order of first citation.
     pub order: Vec<String>,
+    /// Author-year labels by key; empty for a numbered style.
+    author_year: HashMap<String, AuthorYear>,
 }
 
 impl Numbering {
+    /// A numbering for `bib`'s style. For an author-year style, `cited` (every key the
+    /// document cites) decides which entries of the same authors and year get 2020a, 2020b.
+    pub fn new(bib: &Bibliography, cited: &[String]) -> Numbering {
+        let mut n = Numbering::default();
+        if !is_author_year(bib.style.as_deref()) {
+            return n;
+        }
+        let mut labels: Vec<(String, AuthorYear, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for key in cited {
+            let Some(e) = bib.entry(key).filter(|_| seen.insert(key.clone())) else { continue };
+            let surnames = surnames(e);
+            let (names, prose) = match surnames.len() {
+                0 => {
+                    let t = e.get("title").unwrap_or(&e.key).to_string();
+                    (t.clone(), t)
+                }
+                1 => (surnames[0].clone(), surnames[0].clone()),
+                2 => (format!("{} & {}", surnames[0], surnames[1]), format!("{} and {}", surnames[0], surnames[1])),
+                _ => (format!("{} et al.", surnames[0]), format!("{} et al.", surnames[0])),
+            };
+            let year = year_of(e).unwrap_or_else(|| "n.d.".into());
+            labels.push((key.clone(), AuthorYear { names, prose, year }, e.get("title").unwrap_or("").to_lowercase()));
+        }
+        // the same authors and year: 2020a, 2020b, … in the order of their titles
+        let mut groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        for (i, (_, l, _)) in labels.iter().enumerate() {
+            groups.entry((l.names.clone(), l.year.clone())).or_default().push(i);
+        }
+        for mut idx in groups.into_values().filter(|g| g.len() > 1) {
+            idx.sort_by(|&a, &b| labels[a].2.cmp(&labels[b].2));
+            for (k, i) in idx.into_iter().enumerate() {
+                labels[i].1.year.push((b'a' + (k as u8).min(25)) as char);
+            }
+        }
+        n.author_year = labels.into_iter().map(|(k, l, _)| (k, l)).collect();
+        n
+    }
+
+    /// Whether citations show authors and years.
+    pub fn is_author_year(&self) -> bool {
+        !self.author_year.is_empty()
+    }
+
+    /// The cited keys in the order of the reference list: as first cited, or for an
+    /// author-year style by author, year and title.
+    pub fn reference_order(&self, bib: &Bibliography) -> Vec<String> {
+        let mut keys = self.order.clone();
+        if self.is_author_year() {
+            keys.sort_by_cached_key(|k| {
+                let e = bib.entry(k);
+                let who = e.map(|e| surnames(e).join(" ")).filter(|s| !s.is_empty()).unwrap_or_else(|| e.and_then(|e| e.get("title")).unwrap_or(k).to_string());
+                let year = self.author_year.get(k).map(|l| l.year.clone()).unwrap_or_default();
+                (fold(&who), year)
+            });
+        }
+        keys
+    }
+
+    /// An entry as the reference list shows it, with the text before it: `[n] ` in a
+    /// numbered style, nothing in an author-year style.
+    pub fn reference(&self, key: &str, bib: &Bibliography) -> Option<(String, Vec<Run>)> {
+        let e = bib.entry(key)?;
+        if self.is_author_year() {
+            let year = self.author_year.get(key).map(|l| l.year.clone()).or_else(|| year_of(e)).unwrap_or_else(|| "n.d.".into());
+            return Some((String::new(), format_entry_author_year(e, &year)));
+        }
+        let n = self.order.iter().position(|k| k == key)? + 1;
+        Some((format!("[{n}] "), format_entry(e)))
+    }
+
     pub fn number(&mut self, key: &str) -> usize {
         match self.order.iter().position(|k| k == key) {
             Some(i) => i + 1,
@@ -541,8 +641,13 @@ impl Numbering {
         }
     }
 
-    /// The citation as text: `[1]`, `[1, p. 4]`, `[1], [3]`, or `Smith [1]` in prose.
+    /// The citation as text: `[1]`, `[1, p. 4]`, `[1], [3]`, or `Smith [1]` in prose; in an
+    /// author-year style `(Smith, 2020, p. 4)`, `(Smith, 2020; Lee & Park, 2019)` or
+    /// `Smith (2020)` in prose.
     pub fn text(&mut self, cites: &[Citation], bib: &Bibliography) -> String {
+        if self.is_author_year() {
+            return self.author_year_text(cites, bib);
+        }
         let items: Vec<String> = cites
             .iter()
             .map(|ct| {
@@ -562,6 +667,222 @@ impl Numbering {
             .collect();
         items.join(", ")
     }
+
+    fn author_year_text(&mut self, cites: &[Citation], bib: &Bibliography) -> String {
+        let mut bracket = Vec::new();
+        let mut prose = Vec::new();
+        for ct in cites {
+            self.number(&ct.key);
+            let l = self.author_year.get(&ct.key).cloned().unwrap_or_else(|| {
+                let e = bib.entry(&ct.key);
+                let names = e.map(first_surname).unwrap_or_else(|| ct.key.clone());
+                AuthorYear { prose: names.clone(), names, year: e.and_then(year_of).unwrap_or_else(|| "n.d.".into()) }
+            });
+            let sup = ct.supplement.as_ref().map(|s| format!(", {s}")).unwrap_or_default();
+            if ct.prose {
+                prose.push(format!("{} ({}{sup})", l.prose, l.year));
+            } else {
+                bracket.push(format!("{}, {}{sup}", l.names, l.year));
+            }
+        }
+        let mut parts = prose;
+        if !bracket.is_empty() {
+            parts.push(format!("({})", bracket.join("; ")));
+        }
+        parts.join(", ")
+    }
+}
+
+/// The year of an entry (its `year`, or the start of its `date`).
+fn year_of(e: &Entry) -> Option<String> {
+    e.get("year").or_else(|| e.get("date").map(|d| d.get(..4).unwrap_or(d))).map(str::to_string)
+}
+
+/// The surnames of the authors (or editors).
+fn surnames(e: &Entry) -> Vec<String> {
+    let list = e.get("author").or_else(|| e.get("editor")).unwrap_or("");
+    list.split(" and ").map(str::trim).filter(|s| !s.is_empty()).map(|n| split_name(n).1).collect()
+}
+
+/// A name as (given names, surname): "Smith, Alice" or "Alice Smith".
+fn split_name(name: &str) -> (String, String) {
+    match name.split_once(',') {
+        Some((last, first)) => (first.trim().to_string(), last.trim().to_string()),
+        None => {
+            let words: Vec<&str> = name.split_whitespace().collect();
+            match words.split_last() {
+                Some((last, first)) => (first.join(" "), last.to_string()),
+                None => (String::new(), String::new()),
+            }
+        }
+    }
+}
+
+/// Lower case without accents, for sorting names.
+fn fold(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'à'..='å' | 'À'..='Å' => 'a',
+            'è'..='ë' | 'È'..='Ë' => 'e',
+            'ì'..='ï' | 'Ì'..='Ï' => 'i',
+            'ò'..='ö' | 'ø' | 'Ò'..='Ö' | 'Ø' => 'o',
+            'ù'..='ü' | 'Ù'..='Ü' => 'u',
+            'ç' | 'Ç' => 'c',
+            'ñ' | 'Ñ' => 'n',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// Initials of given names: "K. J." from "Karl Johan".
+fn initials(first: &str) -> String {
+    first
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|w| !w.is_empty())
+        .map(|w| if w.ends_with('.') && w.chars().count() <= 3 { w.to_string() } else { format!("{}.", w.chars().next().unwrap()) })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The authors as an APA-like reference list writes them: "Åström, K. J., & Murray, R. M.".
+fn authors_apa(e: &Entry) -> String {
+    let Some(list) = e.get("author").or_else(|| e.get("editor")) else { return String::new() };
+    let names: Vec<String> = list
+        .split(" and ")
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| {
+            let (first, last) = split_name(n);
+            let i = initials(&first);
+            if i.is_empty() { last } else { format!("{last}, {i}") }
+        })
+        .collect();
+    let mut s = match names.len() {
+        0 => String::new(),
+        1 => names[0].clone(),
+        2 => format!("{}, & {}", names[0], names[1]),
+        n if n > 20 => format!("{}, … {}", names[..19].join(", "), names[n - 1]),
+        n => format!("{}, & {}", names[..n - 1].join(", "), names[n - 1]),
+    };
+    if e.get("author").is_none() && !s.is_empty() {
+        s.push_str(if names.len() > 1 { " (Eds.)" } else { " (Ed.)" });
+    }
+    s
+}
+
+/// An entry formatted APA-like: "Authors (year). Title. *Journal*, *volume*(number), pages."
+/// `year` is the citation label's year, so that 2020a matches the citations.
+pub fn format_entry_author_year(e: &Entry, year: &str) -> Vec<Run> {
+    let mut runs = Vec::new();
+    let mut plain = String::new();
+    let flush = |plain: &mut String, runs: &mut Vec<Run>| {
+        if !plain.is_empty() {
+            runs.push(Run::Plain(std::mem::take(plain)));
+        }
+    };
+    let stop = |t: &str| if t.ends_with(['.', '?', '!']) { "" } else { "." };
+    let title = e.get("title").unwrap_or("").to_string();
+    let who = authors_apa(e);
+    let container = e.get("journal").or_else(|| e.get("journaltitle")).or_else(|| e.get("booktitle"));
+    let italic_title = container.is_none();
+    let mut detail = String::new();
+    match e.kind.as_str() {
+        "phdthesis" | "mastersthesis" | "thesis" => {
+            let what = if e.kind == "mastersthesis" { "Master's thesis" } else { "Doctoral dissertation" };
+            detail = match e.get("school").or_else(|| e.get("institution")) {
+                Some(s) => format!(" [{what}, {s}]"),
+                None => format!(" [{what}]"),
+            };
+        }
+        "techreport" | "report" => {
+            if let Some(n) = e.get("number") {
+                detail = format!(" (Report No. {n})");
+            }
+        }
+        _ => {
+            if let Some(ed) = e.get("edition") {
+                detail = format!(" ({ed} ed.)");
+            }
+        }
+    }
+    let push_title = |plain: &mut String, runs: &mut Vec<Run>| {
+        if italic_title {
+            flush(plain, runs);
+            runs.push(Run::Italic(title.clone()));
+        } else {
+            plain.push_str(&title);
+        }
+        plain.push_str(&detail);
+        plain.push_str(if detail.is_empty() { stop(&title) } else { "." });
+    };
+    if who.is_empty() {
+        // the title takes the authors' place
+        push_title(&mut plain, &mut runs);
+        plain.push_str(&format!(" ({year})."));
+    } else {
+        plain.push_str(&format!("{who} ({year})."));
+        if !title.is_empty() {
+            plain.push(' ');
+            push_title(&mut plain, &mut runs);
+        }
+    }
+    match (e.kind.as_str(), container) {
+        ("inproceedings" | "incollection" | "conference" | "inbook", Some(cn)) => {
+            plain.push_str(" In ");
+            if let Some(ed) = e.get("editor").filter(|_| e.get("author").is_some()) {
+                let eds: Vec<String> = ed.split(" and ").map(short_name).collect();
+                plain.push_str(&format!("{} ({}), ", eds.join(", "), if eds.len() > 1 { "Eds." } else { "Ed." }));
+            }
+            flush(&mut plain, &mut runs);
+            runs.push(Run::Italic(cn.to_string()));
+            if let Some(p) = e.get("pages") {
+                plain.push_str(&format!(" ({} {p})", if p.contains(['–', '-', ',']) { "pp." } else { "p." }));
+            }
+            plain.push('.');
+            if let Some(p) = e.get("publisher") {
+                plain.push_str(&format!(" {p}{}", stop(p)));
+            }
+        }
+        (_, Some(cn)) => {
+            plain.push(' ');
+            flush(&mut plain, &mut runs);
+            runs.push(Run::Italic(cn.to_string()));
+            if let Some(v) = e.get("volume") {
+                plain.push_str(", ");
+                flush(&mut plain, &mut runs);
+                runs.push(Run::Italic(v.to_string()));
+            }
+            if let Some(n) = e.get("number").or_else(|| e.get("issue")) {
+                plain.push_str(&format!("({n})"));
+            }
+            if let Some(p) = e.get("pages") {
+                plain.push_str(&format!(", {p}"));
+            }
+            plain.push('.');
+        }
+        _ => {
+            let school = e.get("school");
+            for f in ["howpublished", "institution", "organization", "publisher"] {
+                if let Some(v) = e.get(f) {
+                    if detail.contains(v) || school == Some(v) {
+                        continue;
+                    }
+                    plain.push_str(&format!(" {v}{}", stop(v)));
+                }
+            }
+        }
+    }
+    if let Some(doi) = e.get("doi") {
+        plain.push(' ');
+        flush(&mut plain, &mut runs);
+        runs.push(Run::Link(if doi.starts_with("http") { doi.to_string() } else { format!("https://doi.org/{doi}") }));
+    } else if let Some(url) = e.get("url") {
+        plain.push(' ');
+        flush(&mut plain, &mut runs);
+        runs.push(Run::Link(url.to_string()));
+    }
+    flush(&mut plain, &mut runs);
+    runs
 }
 
 #[cfg(test)]

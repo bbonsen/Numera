@@ -208,7 +208,8 @@ async function renderMarkdown(cell, inPlace = false) {
   if (!src.trim()) { target.innerHTML = ""; return; }
   try {
     const pinned = inPlace ? null : cell.pinned;
-    const { html, text, problems = [], values } = await call("render_markdown", { text: src, values: true, pinned });
+    const refs = (await crossRefs(docs.find((d) => d.cells.includes(cell)), cell))?.targets;
+    const { html, text, problems = [], values } = await call("render_markdown", { text: src, values: true, pinned, refs });
     if ($(".source", cell.el).value !== src) return; // edited meanwhile
     target.innerHTML = html;
     cell.baked = text ?? null;
@@ -229,6 +230,51 @@ async function renderMarkdown(cell, inPlace = false) {
   } catch (e) {
     target.textContent = src;
   }
+}
+
+// Figure and equation numbers (help "Figures, equations and references"): labels such as
+// {#fig:step} after an image or $$…$$, or `%| label:` / `%| caption:` lines at the top of a code
+// cell. The kernel numbers them for the whole notebook (`cross_refs`); a change re-renders the
+// cells that show a number.
+const hasLabels = (src) => /\{#[a-z]+:|^\s*[%#]\|/m.test(src);
+async function crossRefs(doc, from = null) {
+  if (!doc) return null;
+  const cells = doc.cells.map((c) => ({ kind: c.kind, source: $(".source", c.el).value }));
+  const key = JSON.stringify(cells);
+  if (key === doc.refsKey) return doc.refs;
+  doc.refsKey = key;
+  const before = JSON.stringify(doc.refs ?? null);
+  doc.refs = cells.some((c) => hasLabels(c.source)) ? await call("cross_refs", { cells }).catch(() => null) : null;
+  if (JSON.stringify(doc.refs ?? null) !== before) {
+    // numbers changed: draw again what shows them
+    for (const c of doc.cells) {
+      if (c === from) continue;
+      const src = $(".source", c.el).value;
+      if (c.kind === "markdown" && !c.el.classList.contains("editing") && /@(fig|eq):|\{#/.test(src)) renderMarkdown(c);
+      else if (c.kind === "code" && c.figures.length) renderOutputs(c);
+    }
+  }
+  return doc.refs;
+}
+
+// The caption (or equation number) of a code cell's first figure, from its `%|` lines.
+function addCaption(cell, f) {
+  const doc = docs.find((d) => d.cells.includes(cell));
+  const c = doc?.refs?.code?.find((x) => x.cell === doc.cells.indexOf(cell));
+  if (!c) return;
+  if (c.id) f.id = c.id;
+  if (c.kind === "equation") {
+    f.classList.add("equation");
+    const n = document.createElement("span");
+    n.className = "eq-number";
+    n.textContent = c.tag;
+    f.appendChild(n);
+    return;
+  }
+  const cap = document.createElement("figcaption");
+  cap.innerHTML = c.caption ? `${c.label}: ${c.caption}` : c.label; // from the kernel's Markdown renderer (escaped)
+  if (window.katex) cap.querySelectorAll(".math").forEach((m) => { try { katex.render(m.textContent, m, { throwOnError: false }); } catch {} });
+  f.appendChild(cap);
 }
 
 const showsValues = (c) => c.kind === "markdown" && !c.el.classList.contains("editing") && $(".source", c.el).value.includes("{{");
@@ -352,6 +398,7 @@ function renderOutputs(cell) {
     box.appendChild(f);
     // figures from this session can be zoomed, panned and read (figures.js)
     Figures.attach(f, cell.figureIds && cell.figureIds[i], call, (s) => { cell.figures[i] = s; }, { name: figureName(svg) });
+    if (i === 0) addCaption(cell, f); // after attach, which moves the figure's content into a box of its own
   });
   $(".count", cell.el).textContent = cell.count ? `[${cell.count}]` : "";
 }
@@ -534,6 +581,7 @@ async function runCell(cell, all = false) {
     cell.windowKey = cell.windowKey || `cell-${++figureWindows}`;
     cell.windows = await openFigures(r, "window", (i) => `${cell.windowKey}-${i}`);
     if (doc.script) updateInPlace(doc, cell);
+    await crossRefs(doc, cell);
     renderOutputs(cell);
     if (!all) refreshValueCells(cell);
     return !r.error;
@@ -688,6 +736,9 @@ function loadCells(cells, path, format = isScriptPath(path) ? "script" : "notebo
   $("#notebook").scrollTop = 0;
   markDirty(false);
   saveTabs();
+  // text cells were drawn before they belonged to the tab: number figures and equations now
+  // (this draws again the cells that show a number)
+  crossRefs(nb);
 }
 
 // A tab nobody has used yet: a new file can take its place.
