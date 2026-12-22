@@ -271,6 +271,34 @@ impl Dt {
     }
 }
 
+/// The Delaunay triangulation of scattered points (for `delaunay`, `griddata` and
+/// `scatteredInterpolant`): counter-clockwise index triples into `pts`. The points must not
+/// repeat; collinear points give no triangles.
+pub fn triangulate(pts: &[Pt]) -> Vec<[usize; 3]> {
+    if pts.len() < 3 {
+        return Vec::new();
+    }
+    let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for p in pts {
+        x0 = x0.min(p.0);
+        x1 = x1.max(p.0);
+        y0 = y0.min(p.1);
+        y1 = y1.max(p.1);
+    }
+    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let scale = ((x1 - x0).max(y1 - y0) / 2.0).max(1e-300);
+    let mut dt = Dt::new();
+    for p in pts {
+        dt.insert(((p.0 - cx) / scale, (p.1 - cy) / scale));
+    }
+    dt.tris
+        .iter()
+        .filter(|t| t.alive && t.v.iter().all(|&v| v >= 3))
+        .filter(|t| orient(dt.p[t.v[0]], dt.p[t.v[1]], dt.p[t.v[2]]) > 1e-13)
+        .map(|t| [t.v[0] - 3, t.v[1] - 3, t.v[2] - 3])
+        .collect()
+}
+
 /// Generate a mesh with edges no longer than `hmax` (order 1).
 pub fn generate(g: &Geometry, hmax: f64) -> Result<Mesh> {
     if !(hmax > 0.0 && hmax.is_finite()) {
@@ -521,6 +549,116 @@ pub fn refine_uniform(m: &Mesh, g: &Geometry) -> Mesh {
     Mesh { p, nv, t, tface, segs, mid: vec![], seg_mid: vec![], order: 1, hmax: m.hmax / 2.0 }
 }
 
+/// Refine the marked triangles of a linear mesh by bisection: each marked triangle has its
+/// longest edge split, and every triangle with a split edge also has its longest edge split
+/// (repeated until consistent), so the mesh stays conforming and the angles do not degrade
+/// (longest-edge bisection, as in Rivara's method). A triangle is then cut into 2, 3 or 4.
+/// New boundary vertices lie on the curves.
+pub fn refine_marked(m: &Mesh, g: &Geometry, marked: &[bool]) -> Mesh {
+    let lin = linear(m);
+    let key = |a: usize, b: usize| (a.min(b), a.max(b));
+    let len2 = |a: usize, b: usize| {
+        let (p, q) = (lin.p[a], lin.p[b]);
+        (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)
+    };
+    // the longest edge of each triangle, as its local index i (edge i → i+1); ties by node numbers
+    let longest: Vec<usize> = lin
+        .t
+        .iter()
+        .map(|t| {
+            (0..3)
+                .max_by(|&i, &j| {
+                    let (a, b) = (t[i], t[(i + 1) % 3]);
+                    let (c, d) = (t[j], t[(j + 1) % 3]);
+                    len2(a, b).total_cmp(&len2(c, d)).then(key(c, d).cmp(&key(a, b)))
+                })
+                .expect("three edges")
+        })
+        .collect();
+    let mut split: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    for (e, t) in lin.t.iter().enumerate() {
+        if marked.get(e).copied().unwrap_or(false) {
+            let i = longest[e];
+            split.insert(key(t[i], t[(i + 1) % 3]));
+        }
+    }
+    loop {
+        let mut more = false;
+        for (e, t) in lin.t.iter().enumerate() {
+            let i = longest[e];
+            let lk = key(t[i], t[(i + 1) % 3]);
+            if !split.contains(&lk) && (0..3).any(|j| split.contains(&key(t[j], t[(j + 1) % 3]))) {
+                split.insert(lk);
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    // new vertices
+    let mut p = lin.p.clone();
+    let mut mid: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut segs = Vec::with_capacity(lin.segs.len() + 16);
+    for s in &lin.segs {
+        let k = key(s.a, s.b);
+        if split.contains(&k) {
+            let sm = (s.sa + s.sb) / 2.0;
+            let v = p.len();
+            p.push(g.edges[s.edge].at(sm));
+            mid.insert(k, v);
+            segs.push(Seg { b: v, sb: sm, ..*s });
+            segs.push(Seg { a: v, sa: sm, ..*s });
+        } else {
+            segs.push(*s);
+        }
+    }
+    let mut keys: Vec<(usize, usize)> = split.iter().copied().filter(|k| !mid.contains_key(k)).collect();
+    keys.sort_unstable();
+    for k in keys {
+        let v = p.len();
+        p.push(((lin.p[k.0].0 + lin.p[k.1].0) / 2.0, (lin.p[k.0].1 + lin.p[k.1].1) / 2.0));
+        mid.insert(k, v);
+    }
+    let mut t = Vec::with_capacity(lin.t.len() + 2 * split.len());
+    let mut tface = Vec::with_capacity(t.capacity());
+    for (e, tri) in lin.t.iter().enumerate() {
+        let i = longest[e];
+        // rotate so that the longest edge is a–b
+        let (a, b, c) = (tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]);
+        let face = lin.tface[e];
+        let Some(&mab) = mid.get(&key(a, b)) else {
+            t.push(*tri);
+            tface.push(face);
+            continue;
+        };
+        // the two halves a–mab–c and mab–b–c; each may have its other edge split too
+        for (x, y) in [(c, a), (b, c)] {
+            // half (mab, …): triangle [a, mab, c] has edges a–mab, mab–c, c–a; [mab, b, c] has b–c
+            let half = if (x, y) == (c, a) { [a, mab, c] } else { [mab, b, c] };
+            match mid.get(&key(x, y)) {
+                Some(&mxy) => {
+                    if (x, y) == (c, a) {
+                        t.push([a, mab, mxy]);
+                        t.push([mxy, mab, c]);
+                    } else {
+                        t.push([mab, b, mxy]);
+                        t.push([mab, mxy, c]);
+                    }
+                    tface.push(face);
+                    tface.push(face);
+                }
+                None => {
+                    t.push(half);
+                    tface.push(face);
+                }
+            }
+        }
+    }
+    let nv = p.len();
+    Mesh { p, nv, t, tface, segs, mid: vec![], seg_mid: vec![], order: 1, hmax: lin.hmax }
+}
+
 /// Add midside nodes (on the curve for boundary pieces): quadratic elements.
 pub fn make_quadratic(m: &mut Mesh, g: &Geometry) {
     if m.order == 2 {
@@ -594,6 +732,32 @@ mod tests {
         assert!(min_angle(&m) > 19.0, "min angle {}", min_angle(&m));
         let lmax = m.t.iter().flat_map(|t| (0..3).map(move |i| (t[i], t[(i + 1) % 3]))).map(|(a, b)| (m.p[a].0 - m.p[b].0).hypot(m.p[a].1 - m.p[b].1)).fold(0.0, f64::max);
         assert!(lmax <= 0.1 * 1.001, "longest edge {lmax}");
+    }
+
+    #[test]
+    fn marked_refinement_stays_conforming() {
+        let g = square();
+        let mut m = generate(&g, 0.3).unwrap();
+        let area0: f64 = (0..m.t.len()).map(|e| m.area(e)).sum();
+        for _ in 0..6 {
+            // refine near the corner (0, 0)
+            let marked: Vec<bool> = (0..m.t.len()).map(|e| m.t[e].iter().any(|&v| m.p[v].0.hypot(m.p[v].1) < 0.2)).collect();
+            m = refine_marked(&m, &g, &marked);
+        }
+        let area: f64 = (0..m.t.len()).map(|e| m.area(e)).sum();
+        assert!((area - area0).abs() < 1e-12 && (0..m.t.len()).all(|e| m.area(e) > 0.0));
+        // conforming: every interior edge is shared by exactly two triangles
+        let mut count: HashMap<(usize, usize), usize> = HashMap::new();
+        for t in &m.t {
+            for i in 0..3 {
+                let (a, b) = (t[i], t[(i + 1) % 3]);
+                *count.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        let boundary = count.values().filter(|&&c| c == 1).count();
+        assert_eq!(boundary, m.segs.len());
+        assert!(count.values().all(|&c| c <= 2));
+        assert!(min_angle(&m) > 10.0, "{}", min_angle(&m));
     }
 
     #[test]

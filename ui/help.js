@@ -24,11 +24,12 @@
     ["Statistics & regression", "mode prctile quantile iqr skewness kurtosis zscore cov corrcoef cummax cummin movmean movmedian movsum movmax movmin movstd movvar randi randperm regress fitlm"],
     ["Grouped data & tests", "accumarray histc histcounts2 grpstats ttest ttest2 anova1 anovan ranksum signrank kruskalwallis multcompare"],
     ["Peaks, smoothing & outliers", "findpeaks smoothdata isoutlier filloutliers"],
-    ["Clusters & components", "kmeans pca mvnpdf griddata"],
+    ["Clusters & components", "kmeans pca mvnpdf"],
+    ["Scattered data", "delaunay griddata scatteredInterpolant"],
     ["Spread, scaling & missing data", "range bounds mad rescale normalize vecnorm maxk mink issorted perms ismissing rmmissing fillmissing islocalmax islocalmin detrend discretize pdist pdist2 squareform pagemtimes pagetranspose cbrt sinc polyvalm"],
     ["Random samples", "normrnd unifrnd exprnd binornd poissrnd gamrnd betarnd chi2rnd trnd lognrnd randsample"],
     ["Special functions", "gamma gammaln gammainc beta betaln betainc psi erfinv erfcinv factorial nchoosek besselj bessely besseli besselk"],
-    ["Probability distributions", "normpdf normcdf norminv tpdf tcdf tinv chi2pdf chi2cdf chi2inv fpdf fcdf finv exppdf expcdf expinv unifpdf unifcdf poisspdf poisscdf binopdf binocdf"],
+    ["Probability distributions", "fitdist makedist pdf cdf icdf random paramci negloglik normpdf normcdf norminv tpdf tcdf tinv chi2pdf chi2cdf chi2inv fpdf fcdf finv exppdf expcdf expinv unifpdf unifcdf poisspdf poisscdf binopdf binocdf"],
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol ldl pinv expm logm sqrtm funm schur hess qz ordqz balance ordschur rcond null orth rref subspace givens triu tril kron blkdiag sylvester linsolve lsqminnorm lsqnonneg dot cross"],
     ["Special matrices", "toeplitz hankel vander compan hilb magic pascal circshift"],
     ["Polynomials & fitting", "poly roots polyval polyfit polyder polyint conv deconv residue"],
@@ -36,10 +37,10 @@
     ["Integrals & ODEs", "trapz cumtrapz integral quadgk integral2 integral3 ode45 ode23 ode113 ode23s ode15s ode15i decic odeset odeget deval"],
     ["Sparse matrices", "sparse full issparse nnz nzmax nonzeros spones spfun speye spalloc spdiags sprand sprandn sprandsym numgrid delsq gallery ichol ilu"],
     ["Iterative solvers & eigs", "pcg gmres bicgstab minres lsqr eigs svds"],
-    ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot initmesh refinemesh assema"],
-    ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
+    ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot initmesh refinemesh assema"],
+    ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr resample butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot fill colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim zlim view set gca gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver polarplot fill colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel zlabel legend grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
@@ -84,7 +85,25 @@ plot(x, sin(x), "title", "A first plot")</pre>
 eig(A)</pre>
 <h3>Finding a function</h3>
 <p>Search above, browse the <a href="#" data-goto="fn:">function reference</a>, or type
-<code>doc name</code> in the console. <code>help("name")</code> prints the same text in the console.</p>`,
+<code>doc name</code> in the console. <code>help("name")</code> prints the same text in the console.</p>
+<h3>Opening files</h3>
+<p>The desktop app opens notebooks (<code>.nmd</code>), scripts (<code>.nm</code>), block diagrams (<code>.nsim</code>)
+and library blocks (<code>.nblock</code>) when you double-click them, and offers itself in <b>Open With</b> for
+Modelica models (<code>.mo</code>, not on Windows, where <code>.mo</code> is also a translation file) and FMUs
+(<code>.fmu</code>). A Modelica model is imported (<code>importmodelica</code>) into a new block diagram beside it, such
+as <code>motor.nsim</code>; an existing file is never overwritten. An FMU shows what it is (inputs, outputs,
+parameters), and <b>New Block Diagram with It</b> makes a diagram beside it with an FMU block to connect. The
+documents, block diagrams and windows that were open come back when Numera starts again.</p>
+<h3>Updates</h3>
+<p>The desktop app looks for a new version a few seconds after it starts (turn that off in <b>Settings</b> &rsaquo;
+Updates) and when you choose <b>Help</b> &rsaquo; Check for Updates…. It shows what is new; <b>Install and Restart</b>
+downloads the update, checks its signature, asks to save your work and restarts. After an update, Numera shows the
+release notes of every version since the one you had; <b>Help</b> &rsaquo; What’s New in Numera shows them again.</p>
+<p>On Linux, the AppImage updates itself. A copy installed from the <code>.deb</code> or <code>.rpm</code> package
+needs an administrator's password to update (the system asks for it); if no password prompt appears, download the
+new package and install it with your package manager. A copy built from source, or installed some other way, cannot
+update itself; <b>Settings</b> &rsaquo; Updates says which kind you have. The command-line tool updates with
+<code>numera update</code>.</p>`,
     },
     {
       id: "language",
@@ -186,6 +205,34 @@ m('pump') = 12;
 m('fan') = 3;
 keys(m)                 % sorted: {'fan', 'pump'}
 isKey(m, 'valve')</pre>
+<h3>Classes</h3>
+<p>A file <code>Point.m</code> that starts with <code>classdef</code> defines the class
+<code>Point</code> (code you run can define one too). Objects of a value class are copied like
+numbers; a class that starts <code>classdef Name &lt; handle</code> gives shared objects, so a
+method can change them. Methods are called as <code>p.norm()</code> or <code>norm(p)</code>;
+methods named <code>plus</code>, <code>minus</code>, <code>mtimes</code>, <code>eq</code>, … define
+the operators, and a <code>disp</code> method how the object is shown. Also supported:
+<code>methods (Static)</code> (<code>Point.origin()</code>), <code>properties (Constant)</code>, and
+properties and methods inherited from another class (<code>classdef Point3 &lt; Point</code>). Not
+yet: calling the superclass constructor, property attributes and validation, <code>get.</code>/<code>set.</code>
+methods, events, enumerations and arrays of objects.</p>
+<pre>classdef Point
+  properties
+    x = 0
+    y = 0
+  end
+  methods
+    function obj = Point(x, y)
+      if nargin > 0, obj.x = x; obj.y = y; end
+    end
+    function d = norm(obj)
+      d = hypot(obj.x, obj.y);
+    end
+    function r = plus(a, b)
+      r = Point(a.x + b.x, a.y + b.y);
+    end
+  end
+end</pre>
 <h3>Name-value arguments</h3>
 <pre class="ex">function r = area_of(w, varargin)
   p = inputParser;
@@ -256,6 +303,11 @@ T.v(end)                         % a quantity again</pre>
   <li>CSV files: <code>writetable</code> puts the unit in the heading, <code>v (km/h)</code>, and <code>readtable</code> reads it
   back from there, from <code>v [km/h]</code>, or from a row of units under the headings. Or say them:
   <code>readtable("run.csv", "VariableUnits", ["s" "km/h" ""])</code>, with <code>""</code> for a column without a unit.</li>
+  <li>Other files keep units too: Excel (<code>.xlsx</code>) has a row of units under the headings, Parquet and Arrow a
+  <code>unit</code> in each column's metadata, and a MAT file a struct of units: <code>VariableUnits</code> from
+  <code>writetable</code>, or <code>T_units</code> beside a table <code>T</code> saved with <code>save</code>.</li>
+  <li><code>groupsummary</code> keeps units: <code>mean_v</code> is in the unit of <code>v</code>; <code>std</code> and
+  <code>range</code> of a temperature are differences (Δ°C), and <code>var</code> is in the square of the unit.</li>
 </ul>`,
     },
     {
@@ -432,7 +484,8 @@ them, so Run is off for them. Build them with your own C compiler.</p>
 <h3>From the command line</h3>
 <pre>numera notebook run paper.nmd                 # writes paper.out.md with results
 numera notebook export paper.nmd -o paper.pdf # or .odt, .zip
-numera notebook export paper.nmd -o paper.tex # LaTeX, with paper-fig1.pdf … beside it
+numera notebook export paper.nmd -o paper.tex # LaTeX, with paper-fig1.pdf and paper.bib beside it
+                                              # (--no-bibtex: citations as text, no .bib)
 numera run script.nm</pre>`,
     },
     {
@@ -445,16 +498,21 @@ plot(x, sin(x), "b-", x, cos(x), "r--", "title", "Waves", "xlabel", "t [s]", "le
 <code>"legend"</code>, <code>"grid"</code>, <code>"xlim"</code>, <code>"ylim"</code>, <code>"MarkerSize"</code>, <code>"size"</code>, …
 Line specs combine a colour (<code>r g b c m y k</code>), a line (<code>- -- : -.</code>) and a marker (<code>o s d + x * ^ v .</code>).</p>
 <pre class="ex">x = 1:8;
-f = plot(x, sqrt(x), "o-", "MarkerSize", 10);   % marker size in points (6 is the default)
+h = plot(x, sqrt(x), "o-", x, x/2, "s-", "MarkerSize", 10);   % marker size in points (6 is the default)
 ylim([0 4])                                      % fixed y range; ylim("auto") goes back
-set(f, "MarkerSize", 4, "XLim", [0 9])           % change the plot of figure f later</pre>
+set(h(2), "Color", "r", "LineWidth", 2)          % h holds one handle per line: change the second only
+get(h(1), "MarkerSize")</pre>
 <p><code>xlim</code>, <code>ylim</code> and <code>zlim</code> take <code>[lo hi]</code> or <code>"auto"</code>; without an argument they
 give the fixed range (empty when it follows the data). <code>axis([x0 x1 y0 y1])</code> sets x and y,
 <code>axis([x0 x1 y0 y1 z0 z1])</code> z too, and <code>axis auto</code> clears all three. On a <code>surf</code> or
-<code>mesh</code> plot the limits fix the box, and faces that reach outside it are left out.
-<code>set(gcf, …)</code> (or <code>gca</code>, or the number <code>f = plot(…)</code> gives) changes <code>MarkerSize</code>,
-<code>LineWidth</code>, <code>Color</code>, <code>LineStyle</code>, <code>Marker</code>, <code>XLim</code>, <code>YLim</code>, <code>ZLim</code>,
-<code>Title</code> and the labels of that figure's current plot; lines have no handles of their own.</p>
+<code>mesh</code> plot the limits fix the box, and faces and lines are cut where they leave it.
+<code>h = plot(…)</code> (and <code>scatter</code>, <code>stem</code>, <code>errorbar</code>, <code>plot3</code>, <code>scatter3</code>, …) gives one
+handle per line. <code>set(h(2), …)</code> changes that line's <code>Color</code>, <code>LineWidth</code>, <code>LineStyle</code>,
+<code>Marker</code>, <code>MarkerSize</code> and <code>DisplayName</code>; plot properties such as <code>XLim</code> or <code>Title</code>
+change the plot the line is in. <code>get(h, "Color")</code> reads them back (also <code>XData</code>, <code>YData</code>,
+<code>ZData</code>), and <code>get(h(1))</code> gives them all. <code>set(gcf, …)</code> or <code>set(gca, …)</code> changes every line
+of the current plot at once. With sizes per point, <code>scatter(x, y, s, …, "MarkerSize", 12)</code> scales them (6 leaves
+them as given); the legend shows markers at the size they are drawn.</p>
 <p>In the plot's toolbar, the pencil opens <b>Edit plot</b>: title, labels, grid, and for each line its colour, width,
 style, marker and marker size (or one size for all lines), and the x and y limits (z too on a 3-D plot) with
 <b>Auto</b> to follow the data again. With several subplots, pick the panel to change.</p>
@@ -471,8 +529,19 @@ subplot(1, 2, 1); plot(x, sin(x)); title("line")
 subplot(1, 2, 2); stem(0:10, 0.8.^(0:10)); title("stem")</pre>
 <p><code>hold on</code> adds the next plot to the current one; <code>hold off</code> starts fresh.</p>
 <p><code>title</code>, <code>ylabel</code>, <code>legend</code> and the like change the last plot, also from a later
-cell or console line. <code>f = plot(x, y)</code> gives the figure's number: <code>figure(f)</code> goes back to it, and
-<code>saveas(f, "plot.png")</code> saves it.</p>
+cell or console line. The handles <code>h = plot(x, y)</code> gives also stand for the figure: <code>figure(h)</code> goes
+back to it, and <code>saveas(h, "plot.png")</code> saves it.</p>
+<h3>Lines and points in 3-D</h3>
+<pre class="ex" data-fig="plots-plot3">t = linspace(0, 6*pi, 300);
+plot3(sin(t), cos(t), t / (2*pi), "LineWidth", 2, "DisplayName", "helix")
+hold on
+scatter3(randn(40, 1) / 2, randn(40, 1) / 2, 3 * rand(40, 1), 30, rand(40, 1), "filled")
+hold off
+zlabel("turns"); zlim([0 2.5])</pre>
+<p><code>plot3(x, y, z, spec)</code> draws lines in space (one per column of matrices), <code>scatter3(x, y, z, s, c)</code> points
+with sizes (areas in points²) and one colour or a value per point. They share the box with <code>surf</code> and
+<code>mesh</code> under <code>hold on</code>; drag the plot in the app to turn it, and set its limits with <code>xlim</code>,
+<code>ylim</code>, <code>zlim</code> or in the Edit plot dialog, which lists its lines too.</p>
 <h3>Numbered figures</h3>
 <p>As in MATLAB, <code>figure(n)</code> makes figure n current, creating it if there is none, and the next
 <code>plot</code>, <code>xlabel</code>, <code>title</code>, <code>subplot</code> or <code>legend</code> draws into it: a new
@@ -690,6 +759,13 @@ written as <code>T.column</code> comparisons shows which; in a CSV file the othe
 unparsed), skips Parquet row groups whose minimum and maximum rule out a comparison with a constant, stops at
 <code>head</code>'s rows, and groups while reading, keeping one row per group. <code>height(L)</code> counts rows;
 <code>width(L)</code> and <code>colnames(L)</code> need no reading.</p>
+<pre>H = gather(groupsummary(L, "pickup", "hour", "mean", "fare"))   % one row per hour (hour_pickup)
+writetable(where(L, @(T) T.fare > 50), "big_fares.parquet")    % written a chunk at a time</pre>
+<p>A datetime or duration column can be grouped by the <code>year</code>, <code>quarter</code>, <code>month</code>, <code>week</code>,
+<code>day</code>, <code>hour</code>, <code>minute</code> or <code>second</code> it falls in, on a lazy table or one in memory; the group
+column holds the start of each bin. <code>writetable(L, file)</code> runs the plan and writes CSV, TSV, Parquet or Arrow
+files a chunk at a time, so the result never has to fit in memory (a plan with a <code>groupsummary</code>,
+<code>sortrows</code> or <code>tail</code> writes what it kept at the end).</p>
 <pre>L = lazytable("trips.parquet");
 A = L(L.fare > 50, ["zone" "fare"]);            % indexing like a table adds steps too
 top = gather(head(sortrows(A, "fare", "descend"), 10))   % keeps only 10 rows while reading
@@ -1008,14 +1084,17 @@ plot(t, y)</pre>`,
 <p>A sparse matrix stores only its non-zeros. Build one with <code>sparse(i, j, v, m, n)</code> (duplicates are summed),
 <code>speye</code>, <code>spdiags</code> or <code>sparse(A)</code>; <code>full</code> converts back. Sparse matrices keep their form through
 <code>+ - * .* '</code>, scaling, indexing, <code>kron</code>, <code>diag</code>, <code>tril</code>/<code>triu</code> and <code>sum</code>;
-a sparse times a full matrix is full. <code>A\b</code> factors a sparse <code>A</code> with a sparse Cholesky (symmetric, positive
-diagonal), LU (square) or QR (tall, least squares). Other functions see the full matrix.</p>
-<pre class="ex">n = 100; h = 1/(n+1); e = ones(n, 1);
+a sparse times a full matrix is full. <code>A\\b</code> factors a sparse <code>A</code> with a sparse Cholesky (symmetric, positive
+diagonal), LU (square) or QR (tall, least squares). Other functions see the full matrix.
+Complex sparse matrices (<code>A + 1i*B</code>, <code>sparse(Z)</code>, <code>sparse(i, j, v)</code> with complex v) keep their form through the same
+operations and <code>real</code>, <code>imag</code>, <code>conj</code>, <code>abs</code>, <code>find</code>; <code>A\\b</code> solves the equivalent real system
+[Re −Im; Im Re]. The iterative solvers and <code>eigs</code> take real matrices.</p>
+<pre class="ex" data-fig="sparse-poisson">n = 60; h = 1/(n+1); e = ones(n, 1);
 T = spdiags([-e 2*e -e], -1:1, n, n) / h^2;   % -d²/dx²
 A = kron(speye(n), T) + kron(T, speye(n));    % -∇² on an n×n grid
 nnz(A)
 [X, Y] = meshgrid((1:n)*h);
-u = A \ (2*pi^2*sin(pi*X(:)).*sin(pi*Y(:)));   % exact: sin(πx) sin(πy)
+u = A \\ (2*pi^2*sin(pi*X(:)).*sin(pi*Y(:)));   % exact: sin(πx) sin(πy)
 contourf(X, Y, reshape(u, n, n))</pre>
 <p><code>numgrid("S", n)</code> numbers the points of a square (also <code>"L"</code>, <code>"D"</code>, <code>"C"</code>) and <code>delsq(G)</code> gives the
 5-point Laplacian on them; <code>gallery("poisson", n)</code> and <code>gallery("tridiag", n)</code> are shortcuts.</p>
@@ -1078,20 +1157,45 @@ triangles, curved edges followed exactly.</p>
 m ≠ 0) <code>solvepde(model, tlist)</code> integrates in time (L-stable SDIRK2 with error control; <code>model.SolverOptions</code>).
 <code>result.NodalSolution</code>, <code>XGradients</code>, <code>YGradients</code>; <code>interpolateSolution</code>,
 <code>evaluateGradient</code>.</li>
-<li><code>solvepdeeig(model, [lo hi])</code> finds the eigenvalues of −∇·(c∇u) + a·u = λ·d·u in a range.</li>
+<li><code>solvepdeeig(model, [lo hi])</code> finds the eigenvalues of −∇·(c∇u) + a·u = λ·d·u in a range, or with m ≠ 0
+(and d = 0) the λ ≥ 0 of −∇·(c∇u) + a·u = λ²·m·u: natural frequencies.</li>
+<li><code>result = adaptmesh(model)</code> solves a static problem while refining the mesh where a residual error indicator
+is large (longest-edge bisection; <code>"Ngen"</code>, <code>"Maxt"</code>, <code>"Tripick"</code>, <code>"Par"</code>, <code>"Toler"</code>); the refined mesh
+becomes <code>model.Mesh</code>.</li>
 <li><code>pdegplot(model, "EdgeLabels", "on")</code>, <code>pdemesh(model)</code>, <code>pdeplot(model, "XYData", u)</code> (also
 <code>"ZData"</code>, <code>"Contour", "on"</code>, <code>"Mesh", "on"</code>).</li>
 </ul>
-<pre class="ex">model = createpde();
+<pre class="ex" data-fig="fem-hole">model = createpde();
 gd = [3 4 -1 1 1 -1 -1 -1 1 1; 1 0 0 0.4 0 0 0 0 0 0]';   % a square with a round hole
 geometryFromEdges(model, decsg(gd, "R1-C1", ["R1"; "C1"]'));
-generateMesh(model, "Hmax", 0.1);
+generateMesh(model, "Hmax", 0.15);
 specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
 applyBoundaryCondition(model, "dirichlet", "Edge", 1:model.Geometry.NumEdges, "u", 0);
 result = solvepde(model);
 pdeplot(model, "XYData", result.NodalSolution, "Contour", "on")</pre>
-<p>The legacy functions <code>initmesh</code>, <code>refinemesh</code> and <code>assema</code> work on <code>[p, e, t]</code> arrays. Scalar
-equations only (<code>createpde(1)</code>).</p>
+<pre class="ex" data-fig="fem-adapt">model = createpde();
+geometryFromEdges(model, decsg([2 6 -1 0 0 1 1 -1 -1 -1 0 0 1 1]', "L", 'L'));   % an L-shape
+generateMesh(model, "Hmax", 0.5, "GeometricOrder", "linear");
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:model.Geometry.NumEdges, "u", 0);
+result = adaptmesh(model, "Ngen", 8);    % refines towards the reentrant corner
+pdemesh(model)</pre>
+<p><b>Systems.</b> <code>createpde(N)</code> solves N coupled equations. Coefficients are then matrices: c as 1, N, 2N, 3N, 4N,
+N(N+1)/2, N² or 4N² values per point (MATLAB's forms; block (i, j) couples ∇u<sub>j</sub> into equation i), a, d, m (and q, h)
+as 1, N, N(N+1)/2 (symmetric, upper triangle by columns) or N² values, f and g as N-vectors; functions return them as
+rows. Boundary conditions take <code>"EquationIndex", k</code> to apply to some equations only, and <code>"mixed"</code>
+gives a Dirichlet condition on the EquationIndex equations and a Neumann one on the rest. Results are Np×N
+(<code>NodalSolution(:, k)</code>), Np×N×Nt in time; <code>interpolateSolution(result, x, y, iU[, iT])</code>.</p>
+<pre class="ex" data-fig="fem-system">model = createpde(2);
+geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]', "R1", 'R1'));
+generateMesh(model, "Hmax", 0.1);
+% −Δu₁ + u₂ = 10,  −0.1·Δu₂ − u₁ + u₂ = 0  (a = [0 1; −1 1], column by column)
+specifyCoefficients(model, "m", 0, "d", 0, "c", [1; 0.1], "a", [0; -1; 1; 1], "f", [10; 0]);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:4, "u", [0; 0]);
+result = solvepde(model);
+pdeplot(model, "XYData", result.NodalSolution(:, 2), "Contour", "on")</pre>
+<p>The legacy functions <code>initmesh</code>, <code>refinemesh</code> and <code>assema</code> work on <code>[p, e, t]</code> arrays (scalar
+equations).</p>
 <h3>Finite differences on grids</h3>
 <p>For the heat, wave and advection–diffusion equations on rectangular grids, write the spatial derivatives as sparse
 matrices (the method of lines) and integrate in time with <code>ode15s</code> (stiff) or <code>ode45</code>; give a constant
@@ -1237,7 +1341,8 @@ spectrogram(sin(2*pi*(50 + 50*t).*t), 256, 128, 256, fs)</pre></div>
       html: `
 <p>Block diagrams (<code>.nsim</code>; older <code>.nmodel.json</code> files open too) open in the graphical editor: drag blocks from the palette,
 wire ports together, set parameters, then <b>Simulate</b> or <b>Generate C</b>. Double-click a subsystem to open it.
-Blocks snap so that their ports sit on the grid, so that ports of blocks next to each other line up and wires and links run straight.
+Blocks snap so that their ports sit on the grid, so that ports of blocks next to each other line up and wires and links run straight;
+<b>Grid</b> (by the zoom buttons) turns snapping off and on, and holding <kbd>Alt</kbd> while dragging places a block freely.
 Drag a segment of a wire or a physical link to route it your way; <b>Automatic route</b> in its properties undoes that.
 Resistors, capacitors, springs, masses and motors drawn as their symbols are in <a href="#" data-goto="guide:physical">Physical modelling</a>.</p>
 <figure class="help-shot"><img src="help/app-simulation.png" alt="The block-diagram editor with simulation results" loading="lazy"><figcaption>The block-diagram editor: the palette on the left, the properties of the selection on the right, and the plots of the last simulation below.</figcaption></figure>
@@ -1284,7 +1389,9 @@ triggered</b> needs both; a <b>function-call</b> subsystem runs once each time a
 properties choose what happens when it stops: states <b>held</b> or <b>reset</b> when it runs again, outputs held at their last
 value or reset to the <b>initial outputs</b>. Integrators and other continuous states in a triggered subsystem keep integrating between
 triggers, with the inputs held from the last trigger; transport and variable delays work in enabled and triggered subsystems (a reset
-also clears their history). Charts, script blocks and derivative blocks cannot go in a conditional subsystem yet.</p>
+also clears their history). Charts, script blocks and derivative blocks run while their subsystem runs (in a triggered one once
+per trigger, the derivative then the slope since the last trigger), keep their state while it does not and start again on a reset;
+a chart with exact triggers and an FMU block cannot go in a conditional subsystem.</p>
 <p>An <b>If</b> block has one output per condition (<code>u1 &gt; 0.5</code>, <code>u1 &lt; -0.5 &amp;&amp; u2 == 1</code>, one per
 line; the first true one wins) and an else output; a <b>Switch case</b> block picks an output by the whole-number value of its input
 (cases such as <code>1</code> or <code>2 3</code>, then default). Wire each output to the <code>act</code> port of an action
@@ -1325,7 +1432,8 @@ fires instead of the next sample. After a simulation the chart shows the active 
 See <code>examples/traffic_light.nsim</code>.</p>
 <p>A <b>junction</b> (palette) branches a transition: the segments leaving it are tried in order, each with its own guard and action,
 and the path is taken only when it reaches a state. A <b>function</b> (palette) is a flow of junctions with inputs and outputs that
-actions and guards call by name, such as <code>y = sat(u, -1, 1)</code>; double-click it to draw it. Write a chart's inputs and outputs as
+actions and guards call by name, such as <code>y = sat(u, -1, 1)</code>; double-click it to draw it. Its code can read (not change) the
+chart's inputs, outputs and variables, and renaming it renames its calls. Write a chart's inputs and outputs as
 <code>u, pos[3]</code> to make <code>pos</code> a vector of 3, and give a variable a vector value such as <code>[0 0 0]</code>; the code
 indexes them as <code>pos(k)</code>.</p>
 <p><b>Truth tables.</b> A <b>Truth table</b> block (in <b>Custom</b>) decides by a grid: conditions in rows (expressions of its
@@ -1334,6 +1442,11 @@ to change it), and per decision the numbered actions it runs (<code>speed = 2;</
 matches is taken. The table is checked as you edit: cases no decision covers and decisions that can never be taken are errors,
 decisions that share cases are noted (the first wins). Make the last decision all – as a default. It simulates and generates C like
 a chart. See <code>examples/truth_table.nsim</code>.</p>
+<p><b>State tables.</b> A <b>State table</b> block (in <b>Custom</b>) is a state machine written as a table: a row per state with its
+<b>entry</b>, <b>during</b> and <b>exit</b> code, and under it the transitions that leave it, each with a condition (or <b>after</b>
+seconds in the state), an action and the next state. It starts in the first state (▶); each run, the active state's transitions are
+tried in order (↑ moves one earlier) and the first that holds is taken. Unknown states and transitions that can never be taken are
+errors; states nothing leads to are noted. It simulates and generates C as a chart. See <code>examples/state_table.nsim</code>.</p>
 <figure class="help-shot"><img src="help/app-codegen.png" alt="The C code tab" loading="lazy"><figcaption><b>Generate C</b> shows the generated files in the <b>C code</b> tab; <b>Save files…</b> writes them to a folder.</figcaption></figure>
 <p>From the command line: <code>numera sim model.nsim --plot out.svg</code> and
 <code>numera codegen model.nsim -o firmware/</code> (plain C99 for microcontrollers).</p>
@@ -1363,10 +1476,10 @@ to the stop time or until Stop. The plots scroll while it runs, and each change 
 steps; other changes wait for the next run. The bar above the plots shows the overruns (steps that ended late) and the load of a step.
 In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code>.</p>
 <p><b>FMUs.</b> A Functional Mock-up Unit (<code>.fmu</code>, FMI 2.0 or 3.0) is a model from another tool. The <b>FMU</b> block
-(under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real inputs and outputs become the block's ports.
+(under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real, Integer and Boolean inputs and outputs become the block's ports (a Boolean is 0 or 1).
 As a <b>co-simulation</b> the FMU takes a step every <b>ts</b> (by default its own step size) with the inputs held over the step,
 and its outputs are those of its last step; with <b>Model Exchange</b> the model's solver integrates the FMU's states, so it
-matches the FMU's model as closely as the solver allows (FMUs with event indicators run as co-simulation only). Set its parameters by
+matches the FMU's model as closely as the solver allows (its state and time events included). Set its parameters by
 name under <b>parameters</b>. The FMU's binary for this computer is used, or its C sources are compiled (cc, gcc or clang). An FMU runs
 its own code: open FMUs only from people you trust. An FMU block has no generated C and cannot be linearized.</p>
 <p><b>Exporting an FMU.</b> <code>numera fmu model.nsim -o model.fmu</code> (or <code>fmuexport("model.nsim", "model.fmu")</code> in code)
@@ -1412,7 +1525,10 @@ TemperatureSensor and HeatFlowSensor. For °C, subtract 273.15 from a sensor's o
 <code>g = 0</code> switches gravity off), FixedTranslation (a rigid bar without mass: frame_b at <code>(rx, ry)</code> from frame_a, in
 frame_a's axes), Revolute (a pin: angle <code>phi</code> from <code>phi0</code>, speed <code>w0</code>, damping <code>d</code>), Prismatic
 (a slide along <code>(ex, ey)</code>: travel <code>s</code> from <code>s0</code>), PlanarSpringDamper (along the line between two
-points, unstretched length <code>L0</code>), WorldForce (forces and a torque from three signals), FrameSensor (<code>x</code>,
+points, unstretched length <code>L0</code>), PlanarDamper (a force <code>d</code> times the relative velocity of two frames and a
+torque <code>dr</code> times their relative angular speed), RollingWheel (a wheel of radius <code>R</code> on its Body's frame, rolling
+without slipping on straight ground at the angle <code>alpha</code>: travel <code>s</code> from <code>s0</code>; probe
+<code>wheel.fn</code> for the normal force), WorldForce (forces and a torque from three signals), FrameSensor (<code>x</code>,
 <code>y</code>, <code>phi</code>) and FrameSpeedSensor. The joints' angles and travels are the states, so a chain runs in joint
 coordinates and closed loops (a slider-crank) are solved at every step; probe <code>joint.phi</code> for an angle. A body hangs where
 its joints put it: set the joints' start values, not the body's.</li>
@@ -1524,8 +1640,10 @@ text, results and plots always do. Numera remembers the choice for the next expo
   <li><b>ODT</b>: OpenDocument text for LibreOffice or Word; formulas stay editable.</li>
   <li><b>HTML</b>: a single web page.</li>
   <li><b>LaTeX</b>: a <code>.zip</code> with a <code>.tex</code> file and its figures (plots as PDF), to upload to Overleaf or
-  compile with pdflatex or lualatex. Figure, table and equation numbers, references and citations are the same as in the
-  other formats, and the reference list is written out, so no BibTeX run is needed.</li>
+  compile with pdflatex or lualatex. Figure, table and equation numbers and references are the same as in the
+  other formats. Citations are <code>\\citep</code> and <code>\\citet</code> commands (natbib), and the zip holds the
+  notebook's <code>.bib</code> file: Overleaf runs BibTeX by itself; on your own computer run pdflatex, bibtex, then
+  pdflatex twice.</li>
 </ul>
 <p>Run the notebook first: cells that have not run are exported without results. On the command line,
 <code>numera notebook export</code> picks the format from the file extension; add <code>--no-code</code> to leave the code out

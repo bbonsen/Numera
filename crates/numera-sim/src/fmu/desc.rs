@@ -18,14 +18,28 @@ pub enum Causality {
     Other,
 }
 
-/// One variable: a Real (FMI 2) or Float64 (FMI 3) one, or another type that the block
-/// cannot connect (`real` false).
+/// The type of a variable, as far as the FMU block can use it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// FMI 2 Real, FMI 3 Float64.
+    Real,
+    /// FMI 2 Integer, FMI 3 Int32.
+    Integer,
+    Boolean,
+    /// Strings, other integer sizes, enumerations, clocks…: not connected.
+    Other,
+}
+
+/// One variable: a Real (FMI 2) or Float64 (FMI 3) one (`real`), an Integer or Boolean one
+/// (`kind`), or another type that the block cannot connect.
 #[derive(Clone, Debug)]
 pub struct Var {
     pub name: String,
     pub vr: u32,
     pub causality: Causality,
     pub real: bool,
+    pub kind: Kind,
+    /// The start value (a Boolean's is 0 or 1).
     pub start: Option<f64>,
     pub description: String,
     /// For a derivative: the state it is the derivative of (FMI 2: an index, 1-based; FMI 3:
@@ -60,6 +74,23 @@ pub struct Desc {
     pub output_deps: Vec<(usize, Option<Vec<usize>>)>,
     pub step_size: Option<f64>,
     pub stop_time: Option<f64>,
+}
+
+fn kind_of(element: &str) -> Kind {
+    match element {
+        "Real" | "Float64" => Kind::Real,
+        "Integer" | "Int32" => Kind::Integer,
+        "Boolean" => Kind::Boolean,
+        _ => Kind::Other,
+    }
+}
+
+fn start_value(s: &str) -> Option<f64> {
+    match s.trim() {
+        "true" => Some(1.0),
+        "false" => Some(0.0),
+        s => s.parse().ok(),
+    }
 }
 
 fn attr(e: &BytesStart, name: &str) -> Option<String> {
@@ -159,7 +190,8 @@ impl Desc {
                 "Real" | "Integer" | "Boolean" | "String" | "Enumeration" if in_var => {
                     let v = d.vars.last_mut().expect("in a variable");
                     v.real = name == "Real";
-                    v.start = attr(&e, "start").and_then(|s| s.parse().ok());
+                    v.kind = kind_of(&name);
+                    v.start = attr(&e, "start").and_then(|s| start_value(&s));
                     v.derivative = attr(&e, "derivative").and_then(|s| s.parse().ok());
                 }
                 "Float64" | "Float32" | "Int8" | "UInt8" | "Int16" | "UInt16" | "Int32" | "UInt32" | "Int64" | "UInt64" | "Boolean" | "String" | "Binary" | "Enumeration" | "Clock"
@@ -167,7 +199,8 @@ impl Desc {
                 {
                     let mut v = var_of(&e, true)?;
                     v.real = name == "Float64";
-                    v.start = attr(&e, "start").and_then(|s| s.parse().ok());
+                    v.kind = kind_of(&name);
+                    v.start = attr(&e, "start").and_then(|s| start_value(&s));
                     v.derivative = attr(&e, "derivative").and_then(|s| s.parse().ok());
                     d.vars.push(v);
                 }
@@ -245,7 +278,7 @@ fn var_of(e: &BytesStart, _v3: bool) -> Result<Var, String> {
         _ => Causality::Other,
     };
     let fixed = matches!(attr(e, "variability").as_deref(), Some("fixed" | "constant"));
-    Ok(Var { name, vr, causality, real: false, start: None, description: attr(e, "description").unwrap_or_default(), derivative: None, fixed })
+    Ok(Var { name, vr, causality, real: false, kind: Kind::Other, start: None, description: attr(e, "description").unwrap_or_default(), derivative: None, fixed })
 }
 
 #[cfg(test)]

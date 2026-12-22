@@ -137,7 +137,8 @@
           <legend>Updates</legend>
           <label class="check"><input type="checkbox" name="checkUpdates"${values.checkUpdates ? " checked" : ""}> Check for updates when Numera starts</label>
           <p class="hint">Numera asks GitHub for a newer version and shows what is new before anything is installed. Updates are signed; Numera checks the signature before installing.</p>
-          <button type="button" data-act="check-updates">Check Now</button>
+          <p class="hint update-support" hidden></p>
+          <div class="folder-row"><button type="button" data-act="check-updates">Check Now</button><button type="button" data-act="whats-new">What’s New</button></div>
         </fieldset>` : ""}
         <fieldset class="path-settings" id="pathSettings"></fieldset>
         <fieldset class="lib-settings" id="libSettings"></fieldset>
@@ -170,6 +171,7 @@
       const act = e.target.closest("[data-act]")?.dataset.act;
       if (!act) return;
       if (act === "check-updates") window.NumeraUpdates?.check(true);
+      else if (act === "whats-new") window.NumeraUpdates?.whatsNew();
       else if (act === "current" || act === "browse") {
         const p = act === "current" ? await app.currentFolder?.() : await app.pickFolder();
         if (!p) return;
@@ -184,6 +186,11 @@
         render(panel);
       }
     });
+    // how this copy updates: a .deb or .rpm needs a password, a development build cannot (updates.rs)
+    const support = form.querySelector(".update-support");
+    window.__TAURI__?.core.invoke("update_support").then((s) => {
+      if (s.note) Object.assign(support, { textContent: s.note, hidden: false });
+    }, () => {});
     renderPath(form.querySelector("#pathSettings"));
     // the AI assistant fills its own part: its settings live in a file, not here (chat.js)
     window.NumeraChat?.renderSettings(form.querySelector("#aiSettings"));

@@ -270,7 +270,7 @@ fn var_format(path: &str) -> Result<super::VarFormat> {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "save",
-        "save(\"file.mat\") — save every variable in a MATLAB MAT file (v5, compressed); save(\"file.mat\", \"x\", \"y\") only those;\n  save(\"file.mat\", \"-v7.3\") an HDF5-based v7.3 file; save(\"file.h5\") a plain HDF5 file.\n  Numbers, logicals, text, string arrays, datetimes (as datenum) and durations (as seconds) are saved;\n  tables become a struct of columns (v7.3 and HDF5 also keep complex numbers, cells and structs). Other values are skipped.",
+        "save(\"file.mat\") — save every variable in a MATLAB MAT file (v5, compressed); save(\"file.mat\", \"x\", \"y\") only those;\n  save(\"file.mat\", \"-v7.3\") an HDF5-based v7.3 file; save(\"file.h5\") a plain HDF5 file.\n  Numbers, logicals, text, string arrays, datetimes (as datenum) and durations (as seconds) are saved;\n  tables become a struct of columns, with their units in a struct T_units beside them (load puts them back);\n  v7.3 and HDF5 also keep complex numbers, cells and structs. Other values are skipped.",
         |it, a, _| {
             let path = str_arg(&a, 0, "the file name")?.to_string();
             let f = var_format(&path)?;
@@ -334,7 +334,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "readtable",
-        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), dates and hh:mm:ss datetimes and durations, the rest text.\n  Option: \"delimiter\", \";\" (auto-detected by default).\n  Units: a header \"v (km/h)\" or a row of units under the header gives a column a unit (T.v is then a quantity);\n  or say them: \"VariableUnits\", [\"s\" \"km/h\" \"\"] (\"\" for none).\n  Also reads Excel (.xlsx; option \"Sheet\", name or number), MAT (.mat: equal-length vectors become columns),\n  Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files.",
+        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), dates and hh:mm:ss datetimes and durations, the rest text.\n  Option: \"delimiter\", \";\" (auto-detected by default).\n  Units: a header \"v (km/h)\" or a row of units under the header gives a column a unit (T.v is then a quantity);\n  or say them: \"VariableUnits\", [\"s\" \"km/h\" \"\"] (\"\" for none).\n  Also reads Excel (.xlsx; option \"Sheet\", name or number), MAT (.mat: equal-length vectors become columns),\n  Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files; they keep units too\n  (a units row under an Excel header, a VariableUnits struct in a MAT file, field metadata in Parquet and Arrow).",
         |_, a, _| {
             let path = str_arg(&a, 0, "the file name")?;
             let (rest, units) = take_units(&a[1..])?;
@@ -363,7 +363,7 @@ pub fn register(it: &mut Interpreter) {
             with_units(csv::parse(&text, delim).map_err(|e| Error { message: format!("{path}: {}", e.message), ..e })?)
         },
     );
-    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\"; a column's unit goes in its header, \"v (km/h)\"), or by extension as Excel (.xlsx),\n  MAT (.mat, one variable per column), Parquet or Arrow IPC (.parquet, .arrow, .feather)", |_, a, _| {
+    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\"; a column's unit goes in its header, \"v (km/h)\"), or by extension as Excel (.xlsx),\n  MAT (.mat, one variable per column), Parquet or Arrow IPC (.parquet, .arrow, .feather).\n  Units are kept: a row of units under the Excel header, a VariableUnits struct in MAT, field metadata (\"unit\") in Parquet and Arrow", |_, a, _| {
         let t = table_arg(&a, 0, "writetable")?;
         let path = str_arg(&a, 1, "the file name")?;
         if let Some(f) = super::format_for(path) {
@@ -498,10 +498,14 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "groupsummary",
-        "groupsummary(T, \"groupcol\") — one row per group with its GroupCount.\n  groupsummary(T, \"g\", \"mean\") adds mean_<col> for every other numeric column; groupsummary(T, \"g\", \"mean, max\", \"a, b\") picks methods and columns.\n  Methods: mean, sum, min, max, median, std, var, range, count.",
+        "groupsummary(T, \"groupcol\") — one row per group with its GroupCount.\n  groupsummary(T, \"g\", \"mean\") adds mean_<col> for every other numeric column; groupsummary(T, \"g\", \"mean, max\", \"a, b\") picks methods and columns.\n  Methods: mean, sum, min, max, median, std, var, range, count.\n  Time bins: groupsummary(T, \"time\", \"hour\", \"mean\", \"x\") groups a datetime or duration column by the hour (or year, quarter,\n  month, week, day, minute, second) it falls in; the group column hour_time holds the start of each hour.\n  Units are kept: a key keeps its unit, mean_v the unit of v (std and range a difference, °C → Δ°C; var its square).",
         |_, a, _| {
-            let t = table_arg(&a, 0, "groupsummary")?;
-            let by = t.col_list(str_arg(&a, 1, "the grouping column")?)?;
+            let t0 = table_arg(&a, 0, "groupsummary")?;
+            let by_names: Vec<String> = t0.col_list(str_arg(&a, 1, "the grouping column")?)?.into_iter().map(|c| t0.names[c].clone()).collect();
+            let (bins, a) = split_time_bins(a);
+            let (t, by_names) = t0.with_time_bins(&by_names, &bins)?;
+            let t = &t;
+            let by: Vec<usize> = by_names.iter().map(|n| t.col_index(n)).collect::<Result<_>>()?;
             let methods: Vec<String> = match a.get(2) {
                 Some(Value::Str(s)) => split_list(s),
                 Some(_) => return Err(Error::msg("the method must be a string such as \"mean\"")),
@@ -554,6 +558,25 @@ pub fn register(it: &mut Interpreter) {
         let cols = t.col_list(str_arg(&a, 1, "the column names")?)?;
         table_val(t.remove_cols(&cols))
     });
+}
+
+/// `groupsummary(T, by, bins, …)`: the time bins (a unit such as "hour", or one per grouping
+/// column) when the third argument names them, and the arguments without them.
+pub fn split_time_bins(mut a: Vec<Value>) -> (Vec<String>, Vec<Value>) {
+    let units = match a.get(2) {
+        Some(Value::Str(s)) | Some(Value::Char(s)) => split_list(s),
+        Some(Value::Strs(s)) => s.data.clone(),
+        _ => return (vec![], a),
+    };
+    let is_bin = |u: &String| {
+        let u = u.trim().to_lowercase();
+        u == "none" || crate::time::BIN_UNITS.contains(&u.trim_end_matches('s'))
+    };
+    if units.is_empty() || !units.iter().all(is_bin) {
+        return (vec![], a);
+    }
+    a.remove(2);
+    (units, a)
 }
 
 /// sortrows(x), sortrows(x, cols), sortrows(x, direction) or sortrows(x, cols, direction).

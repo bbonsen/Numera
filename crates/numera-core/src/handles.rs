@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
+// an inputParser is large (its results are structs) but rare and long-lived
+#[allow(clippy::large_enum_variant)]
 pub enum Handle {
     Map(MapObj),
     Parser(ParserObj),

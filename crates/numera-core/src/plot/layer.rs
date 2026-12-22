@@ -25,9 +25,12 @@ pub struct Field {
     pub colorbar: bool,
 }
 
-/// A surface `z(x, y)` drawn in a fixed 3-D projection (`surf`, `mesh`).
-#[derive(Clone, Debug, PartialEq)]
+/// A 3-D plot: a surface `z(x, y)` (`surf`, `mesh`) and/or lines and points in space
+/// (`plot3`, `scatter3`), drawn in one box in an orthographic projection. All the 3-D
+/// layers of a figure (made under `hold on`) share that box.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Surface {
+    /// The grid; empty when the layer has only curves.
     pub x: Vec<f64>,
     pub y: Vec<f64>,
     /// `z[j * x.len() + i]` at `(x[i], y[j])`.
@@ -37,6 +40,34 @@ pub struct Surface {
     /// View azimuth and elevation in degrees, as in MATLAB's `view(az, el)`.
     pub az: f64,
     pub el: f64,
+    /// Lines and points in space (`plot3`, `scatter3`).
+    pub curves: Vec<Curve3>,
+}
+
+impl Surface {
+    /// Does the layer have a grid to draw faces from?
+    pub fn has_grid(&self) -> bool {
+        self.x.len() >= 2 && self.y.len() >= 2 && self.z.len() >= self.x.len() * self.y.len()
+    }
+}
+
+/// A line or a set of points in space.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Curve3 {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    pub z: Vec<f64>,
+    /// Colour, line style (`dash: None` with a marker draws points only), marker and sizes.
+    pub style: super::Style,
+    /// Draw the line between the points (`plot3`); `scatter3` draws markers only.
+    pub line: bool,
+    /// `scatter3(x, y, z, s)`: marker areas in points² (one, or one per point); empty: the style's size.
+    pub sizes: Vec<f64>,
+    /// `scatter3(x, y, z, s, c)` with one value per point: coloured through the colormap.
+    pub values: Vec<f64>,
+    /// Filled markers (`scatter3(…, "filled")`); outlines otherwise.
+    pub filled: bool,
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -357,7 +388,13 @@ impl Layer {
     pub(crate) fn hash(&self) -> u64 {
         let v: Vec<&[f64]> = match self {
             Layer::Field(f) => vec![&f.x, &f.y, &f.z],
-            Layer::Surface(s) => vec![&s.x, &s.y, &s.z],
+            Layer::Surface(s) => {
+                let mut v: Vec<&[f64]> = vec![&s.x, &s.y, &s.z];
+                for c in &s.curves {
+                    v.extend([c.x.as_slice(), &c.y, &c.z]);
+                }
+                v
+            }
             Layer::Pie(p) => vec![&p.values],
             Layer::Boxes(b) => b.groups.iter().map(|g| g.as_slice()).collect(),
             Layer::Quiver(q) => vec![&q.x, &q.y, &q.u, &q.v],

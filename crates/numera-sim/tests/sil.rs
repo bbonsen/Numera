@@ -353,6 +353,7 @@ fn generated_c_matches_simulation_junctions_functions_vectors() {
             ("junctions_exact", JUNCTIONS.replace("SOLVER", solver).replace("EXACT", "true")),
             ("functions", FUNCTIONS.replace("SOLVER", solver)),
             ("vectors", VECTORS.replace("SOLVER", solver)),
+            ("reads", reads(solver)),
         ] {
             check_sil(&parse_model(&json).unwrap(), &format!("chart_{tag}_{solver}"));
         }
@@ -366,6 +367,9 @@ fn generated_c_matches_simulation_junctions_functions_vectors() {
     assert!(!code.files[1].1.contains("nm_cf1_twice") && code.files[1].1.contains("nm_cf1_sat("));
     let code = generate_c(&parse_model(&VECTORS.replace("SOLVER", "rk4")).unwrap()).unwrap();
     assert!(code.files[1].1.contains("v_buf[4]"));
+    // functions get the chart data they read as their first arguments
+    let code = generate_c(&parse_model(&reads("rk4")).unwrap()).unwrap();
+    assert!(code.files[1].1.contains("static real_t nm_cf4_scaled(const real_t *v_u, const real_t *v_buf, const real_t v_seen, real_t v_x)"), "{}", code.files[1].1);
 }
 
 /// Vector chart code that C cannot express is refused at code generation, naming it.
@@ -445,16 +449,17 @@ fn generated_c_matches_simulation_conditional_subsystems_and_buses() {
             ("trigcont", TRIGGERED_CONTINUOUS),
             ("conddelay", DELAYS_IN_CONDITIONAL),
             ("typedbus", TYPED_BUS),
+            ("condusr", &user_in_conditional()),
         ] {
             check_sil(&parse_model(&with_solver(m, solver)).unwrap(), &format!("{tag}_{solver}"));
         }
     }
 }
 
-/// The truth table (a chart in C) and bus types (nonvirtual: C structs) examples.
+/// The truth table and state table (charts in C) and bus types (nonvirtual: C structs) examples.
 #[test]
 fn generated_c_matches_simulation_truth_table_and_bus_types_examples() {
-    for name in ["truth_table", "bus_types"] {
+    for name in ["truth_table", "bus_types", "state_table"] {
         let text = std::fs::read_to_string(format!("{}/../../examples/{name}.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
         let text = text.replace(r#""type": "scope""#, r#""type": "outport""#);
         for solver in ["rk4", "euler"] {
@@ -1091,6 +1096,91 @@ fn ga1_rate_limiter_agrees_bit_for_bit() {
     }
 }
 
+/// GA-1, sample hits and delays: `timing.rs` and its C give the same numbers bit for bit, and
+/// the C's ring buffer reads a fixed-step history as the simulator's time-stamped one does.
+#[test]
+fn ga1_sample_hits_and_delays_agree_bit_for_bit() {
+    use numera_sim::timing::{c_hit, delay_len, is_hit, ring_delay, step_divisor, variable_delay, C_DELAY, C_VDELAY};
+    let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok()) else {
+        assert!(std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler");
+        return;
+    };
+    let mut seed = 41u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let lit = |x: f64| if x.is_nan() { "NAN".to_string() } else { format!("{x:?}") };
+    let (mut calls, mut want) = (String::new(), Vec::new());
+    // sample hits: the step counter against the divisor of a sample time
+    for (ts, dt) in [(0.1, 0.01), (0.05, 0.001), (0.3, 0.1), (1.0, 0.25), (0.02, 0.02)] {
+        let d = step_divisor(ts, dt).unwrap();
+        for k in [0u64, 1, d - 1, d, d + 1, 2 * d, 7 * d + 3, 1000 * d] {
+            calls += &format!("    {{ unsigned long K = {k}UL; printf(\"%a\\n\", (double)({})); }}\n", c_hit(d));
+            want.push(if is_hit(k, d) { 1.0 } else { 0.0 });
+        }
+    }
+    assert_eq!(step_divisor(0.15, 0.1), None);
+    assert!(!is_hit(0, 0), "a continuous block has no sample hits");
+    // variable delays: inside, at and beyond their bounds, NaN
+    for case in 0..300 {
+        let (lo, hi) = (next() * 0.01, 0.01 + next());
+        let d = match case % 5 {
+            0 => f64::NAN,
+            1 => lo,
+            2 => hi,
+            3 => lo + next() * (hi - lo),
+            _ => next() * 4.0 - 2.0,
+        };
+        calls += &format!("    printf(\"%a\\n\", (double)nm_vdelay({}, {}, {}));\n", lit(d), lit(lo), lit(hi));
+        want.push(variable_delay(d, lo, hi));
+    }
+    // ring buffers: a signal sampled every dt, read at times before, on and between samples
+    for case in 0..40 {
+        let dt = [0.001, 0.01, 0.1, 0.37][case % 4];
+        let delay = next() * 0.5 + dt;
+        let n = delay_len(delay, dt);
+        let steps = 3 * n + case; // the buffer has wrapped round
+        let u = |k: usize| (0.7 * k as f64 * dt).sin() + 0.1 * k as f64;
+        let mut buf = vec![0.0; n];
+        for k in 0..=steps {
+            buf[k % n] = u(k);
+        }
+        let vals: Vec<String> = buf.iter().map(|x| lit(*x)).collect();
+        let _ = std::fmt::Write::write_fmt(&mut calls, format_args!("    {{ static const real_t b[{n}] = {{ {} }};\n", vals.join(", ")));
+        let t = steps as f64 * dt;
+        let mut hist = std::collections::VecDeque::new();
+        for k in 0..=steps {
+            hist.push_back((k as f64 * dt, u(k)));
+        }
+        for s in [t - delay, t - (n as f64 - 2.0) * dt, t - dt * 0.5, -dt, t - delay * next()] {
+            calls += &format!("      printf(\"%a\\n\", (double)nm_delay({}, b, {n}, {}, 0.0));\n", lit(s), lit(dt));
+            let r = ring_delay(s, &buf, dt, 0.0);
+            want.push(r);
+            // the simulator's history read agrees to rounding (where the buffer still holds the samples)
+            if s >= t - (n as f64 - 2.0) * dt || s < 0.0 {
+                let h = numera_sim::engine::delayed(&hist, s, 0.0);
+                assert!((h - r).abs() <= 1e-12 * (1.0 + h.abs()), "s = {s}: history {h} against buffer {r}");
+            }
+        }
+        calls += "    }\n";
+    }
+    let program = format!(
+        "#include <stdio.h>\n#include <math.h>\n#ifdef __clang__\n#pragma STDC FP_CONTRACT OFF\n#endif\ntypedef double real_t;\n{C_VDELAY}{C_DELAY}int main(void)\n{{\n{calls}    (void)nm_delay_from;\n    return 0;\n}}\n"
+    );
+    let dir = std::env::temp_dir().join(format!("numera_ga1_timing_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("t.c"), program).unwrap();
+    let st = Command::new(cc).args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2", "-o"]).arg(dir.join("t")).arg(dir.join("t.c")).arg("-lm").output().unwrap();
+    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    let out = String::from_utf8(Command::new(dir.join("t")).output().unwrap().stdout).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.lines().count(), want.len());
+    for (line, w) in out.lines().zip(&want) {
+        assert_eq!(hex(line).to_bits(), w.to_bits(), "{line} against {w:?}");
+    }
+}
+
 // ---- networks that switch their states (dynamic state selection) in C ----
 
 /// The Cartesian pendulum of M8 as one network block: released from `theta0` it passes the
@@ -1166,4 +1256,20 @@ fn generated_c_matches_simulation_planar_mechanics() {
     m.connections.retain(|(_, d)| !d.starts_with("path"));
     check_sil(&m, "planar_double");
     check_sil(&physical_example("slider_crank", "rk4", 0.001, 1.0), "planar_crank");
+}
+
+/// A nonvirtual bus is a C struct inside the model too: its bus creator fills a struct of the
+/// bus type (values in their data types) and bus selectors read it, also through subsystem
+/// ports; a typed top-level inport's selectors read the input struct.
+#[test]
+fn nonvirtual_buses_are_structs_inside_the_generated_c() {
+    let code = generate_c(&parse_model(&conditional::with_solver(conditional::TYPED_BUS, "rk4")).unwrap()).unwrap();
+    let c = &code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").unwrap().1;
+    assert!(c.contains("static Status B"), "{c}");
+    assert!(c.contains(".mode = (int8_t)y["), "{c}");
+    assert!(c.contains(".on = (unsigned char)y["), "{c}");
+    // the selector in the subsystem
+    assert!(c.lines().any(|l| l.contains("(real_t)B") && l.contains(".motion.speed;") && l.contains("sub__sel")), "{c}");
+    // the selector of the typed inport `cmd`
+    assert!(c.lines().any(|l| l.contains("_U.cmd.pos[0];") && l.contains("pick")), "{c}");
 }

@@ -212,6 +212,25 @@ fn graphical_functions_branch_loop_return_two_outputs_and_call_each_other() {
 }
 
 #[test]
+fn graphical_functions_read_the_charts_inputs_and_variables() {
+    // (the editor's `"grid": "ports"` mark is a known key the simulator ignores)
+    let mut v: serde_json::Value = serde_json::from_str(&reads("rk4")).unwrap();
+    v["grid"] = "ports".into();
+    assert_eq!(unknown_keys(&v), Vec::<String>::new());
+    let r = sim(&v.to_string());
+    let a = |t: f64| (std::f64::consts::PI * t).sin();
+    // at t = 0.3 (Fill; during ran at 0.1, 0.2, 0.3): buf(1) = a(0.3), seen = 3, u(2) = 0.15
+    let j = r.t.iter().position(|&t| (t - 0.3).abs() < 1e-9).unwrap();
+    assert_eq!(r.signals["st"][j], 1.0);
+    let want = 2.0 * (a(0.3) + 3.0) + 0.15;
+    assert!((r.signals["z"][j] - want).abs() < 1e-12, "z = {} (want {want})", r.signals["z"][j]);
+    // a function still cannot change the chart's data
+    let bad = reads("rk4").replace("v = buf(1) + seen;", "v = buf(1); seen = 0;");
+    let err = parse_model(&bad).and_then(|m| numera_sim::simulate(&m)).unwrap_err();
+    assert!(err.contains("assigns to `seen`") && err.contains("only reads the chart's"), "{err}");
+}
+
+#[test]
 fn vector_chart_data_keeps_its_elements() {
     let r = sim(&VECTORS.replace("SOLVER", "rk4"));
     for name in ["y[1]", "y[2]", "y[3]", "s", "hi", "st"] {
@@ -259,7 +278,7 @@ fn junction_function_and_vector_errors_are_reported() {
     let f = |name: &str, body: &str| format!(r#","functions":[{{"name":"{name}","inputs":["x"],"outputs":["z"],"junctions":[{{"name":"a"}},{{"name":"b"}}],"transitions":[{{"from":"a","to":"b","action":"{body}"}}]}},{{"name":"g2","inputs":[],"outputs":["w"],"junctions":[{{"name":"a"}}]}}]"#);
     check(&f("g", "z = g2();"), "[]", "calls only the functions listed before it");
     check(&f("g", "x = 1;"), "[]", "assigns to `x`, which is an input of the function");
-    check(&f("g", "y = 1;"), "[]", "sees only its own inputs, outputs and local variables");
+    check(&f("g", "y = 1;"), "[]", "only reads the chart's inputs, outputs and variables");
     check(&f("u", "z = 1;"), "[]", "is used twice");
     // a function that loops forever stops the simulation
     let json = r#"{"name":"c","t_end":1,"blocks":[{"id":"sm","type":"chart","outputs":["y"],

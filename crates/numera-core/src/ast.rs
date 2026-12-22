@@ -107,6 +107,27 @@ pub struct FuncDef {
     pub body: Vec<Stmt>,
 }
 
+/// A `classdef` block: a value class, or a handle class (`classdef Name < handle`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassDef {
+    pub name: String,
+    /// The classes after `<` (`handle` included).
+    pub supers: Vec<String>,
+    pub props: Vec<PropDef>,
+    /// Ordinary methods, the constructor (named like the class) among them.
+    pub methods: Vec<Rc<FuncDef>>,
+    /// Methods in a `methods (Static)` block: `Name.method(args)`.
+    pub statics: Vec<Rc<FuncDef>>,
+}
+
+/// One property: its name, its default value, and whether it is `Constant`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PropDef {
+    pub name: String,
+    pub default: Option<Expr>,
+    pub constant: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum StmtKind {
     Expr(Expr),
@@ -131,6 +152,7 @@ pub enum StmtKind {
     Continue,
     Return,
     Function(Rc<FuncDef>),
+    Classdef(Rc<ClassDef>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

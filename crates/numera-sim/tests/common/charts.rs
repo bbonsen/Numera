@@ -116,6 +116,20 @@ pub const FUNCTIONS: &str = r#"{"name":"gfun","dt":0.01,"t_end":2,"solver":"SOLV
  {"id":"y1","type":"outport"},{"id":"y2","type":"outport"},{"id":"q","type":"outport"},{"id":"r","type":"outport"},{"id":"y3","type":"outport"},{"id":"s","type":"outport"}],
  "connections":[["u","c"],["c:1","y1"],["c:2","y2"],["c:3","q"],["c:4","r"],["c:5","y3"],["c:6","s"]]}"#;
 
+/// Graphical functions that read the chart's data: `lead` reads a vector variable and a
+/// scalar one, `scaled` reads a vector input and calls `lead` (so it reads those too); `lead`
+/// is called without parentheses. Built on [`VECTORS`], with an output `z`.
+pub fn reads(solver: &str) -> String {
+    VECTORS
+        .replace("SOLVER", solver)
+        .replace(r#""outputs":["y","s","hi"]"#, r#""outputs":["y","s","hi","z"],
+  "functions":[{"name":"lead","outputs":["v"],"junctions":[{"name":"a"},{"name":"b"}],"transitions":[{"from":"a","to":"b","action":"v = buf(1) + seen;"}]},
+   {"name":"scaled","inputs":["x"],"outputs":["v"],"junctions":[{"name":"a"},{"name":"b"}],"transitions":[{"from":"a","to":"b","guard":"u(2) >= 0","action":"v = x * lead + u(2);"}]}]"#)
+        .replace("seen = seen + 1;", "seen = seen + 1;\\nz = scaled(2);")
+        .replace(r#"{"id":"st","type":"outport"}"#, r#"{"id":"st","type":"outport"},{"id":"z","type":"outport"}"#)
+        .replace(r#"["c:4","st"]"#, r#"["c:5","st"],["c:4","z"]"#)
+}
+
 /// Vector data: a 3-element input and output, a 4-element moving window, a vector
 /// parameter, element and whole-vector assignments, reductions.
 pub const VECTORS: &str = r#"{"name":"vecs","dt":0.01,"t_end":2,"solver":"SOLVER","blocks":[

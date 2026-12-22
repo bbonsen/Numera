@@ -1070,7 +1070,7 @@ impl<'a> Reader<'a> {
             let texts = vals.into_iter().map(|v| if let Value::Str(s) = v { s } else { String::new() }).collect();
             return Ok(Read_::Val(numera_core::strings::value(rows, cols, texts)));
         }
-        Ok(Read_::Val(Value::Cell(Rc::new(CellArray { rows, cols, data: vals }))))
+        Ok(Read_::Val(Value::Cell(Rc::new(CellArray { nd: Vec::new(), rows, cols, data: vals }))))
     }
 
     fn sparse(&mut self, members: &[(String, u64)], nrows: usize, logical: bool) -> Result<Read_> {
@@ -1149,7 +1149,7 @@ impl<'a> Reader<'a> {
             }
             let names: Vec<String> = arrays.iter().map(|a| identifier(&a.0)).collect();
             let elems = (0..r * c).map(|k| arrays.iter().map(|a| a.1[k].clone()).collect()).collect();
-            return Ok(Read_::Val(numera_core::containers::struct_val(StructArray { rows: r, cols: c, fields: names, elems })));
+            return Ok(Read_::Val(numera_core::containers::struct_val(StructArray { nd: Vec::new(), class: None, rows: r, cols: c, fields: names, elems })));
         }
         if matlab && !fields.is_empty() {
             let cols: Option<Vec<Column>> = fields.iter().map(|(_, v)| column_of(v)).collect();
@@ -1735,7 +1735,7 @@ mod tests {
     fn values_round_trip() {
         let mut t = Table::new(vec!["x".into(), "name".into()], vec![Column::Num(vec![1.0, 2.0, 3.0]), Column::Str(vec!["a".into(), "b".into(), "c".into()])]).unwrap();
         t.names[1] = "name".into();
-        let cell = Value::Cell(Rc::new(CellArray { rows: 1, cols: 2, data: vec![Value::scalar(5.0), Value::Str("five".into())] }));
+        let cell = Value::Cell(Rc::new(CellArray { nd: Vec::new(), rows: 1, cols: 2, data: vec![Value::scalar(5.0), Value::Str("five".into())] }));
         let s = numera_core::containers::struct_val(StructArray::scalar(vec![("a".into(), Value::scalar(1.0)), ("b".into(), Value::Str("text".into()))]));
         let vars = vec![
             ("A".to_string(), Value::Num(Matrix::new(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, f64::NAN]))),

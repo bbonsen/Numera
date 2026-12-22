@@ -138,6 +138,8 @@ pub struct CFunc {
     pub c_name: String,
     pub n_in: usize,
     pub n_out: usize,
+    /// Which inputs are vectors (C arrays): a vector variable is passed by name there.
+    pub vec_in: Vec<bool>,
 }
 
 static NO_VECTORS: std::sync::LazyLock<HashMap<String, usize>> = std::sync::LazyLock::new(HashMap::new);
@@ -360,7 +362,13 @@ impl CTranslator<'_> {
         if args.len() != cf.n_in {
             return Err(format!("{}: `{f}` takes {} input(s), not {}", self.what, cf.n_in, args.len()));
         }
-        args.iter().map(|x| self.expr(x, vars)).collect()
+        args.iter()
+            .enumerate()
+            .map(|(k, x)| match x.strip() {
+                Expr::Ident(n) if cf.vec_in.get(k).copied().unwrap_or(false) && self.vectors.contains_key(n) => Ok(format!("v_{n}")),
+                _ => self.expr(x, vars),
+            })
+            .collect()
     }
 
     fn err<T>(&self, msg: impl std::fmt::Display) -> Result<T, String> {
@@ -473,6 +481,7 @@ impl CTranslator<'_> {
                 StmtKind::Unwind(..) => return self.err("unwind_protect"),
                 StmtKind::Return => return self.err("return"),
                 StmtKind::Function(_) => return self.err("a function definition"),
+                StmtKind::Classdef(_) => return self.err("a classdef"),
             }
         }
         Ok(())

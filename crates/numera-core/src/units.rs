@@ -292,7 +292,7 @@ impl Unit {
     }
 
     /// This unit to a power; the powers must stay whole numbers.
-    fn pow(&self, p: f64) -> std::result::Result<Unit, String> {
+    pub fn pow(&self, p: f64) -> std::result::Result<Unit, String> {
         if self.is_absolute() && p != 1.0 {
             return Err(format!("a temperature in {} cannot be raised to a power; convert it to K first", self.text()));
         }

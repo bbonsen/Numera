@@ -207,3 +207,17 @@ fn units_in_csv_files() {
     assert!(err(&format!("readtable(\"{r}\", \"VariableUnits\", [\"\" \"\" \"\" \"m\"])")).contains("column `name` holds text values, which cannot have a unit"));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn groupsummary_keeps_units() {
+    let t = "T = table(\"g\", [1; 1; 2], \"T\", [20; 22; 30] * unit(\"°C\"), \"d\", [1; 3; 5] * unit(\"m\"));";
+    // the key keeps its unit; mean, min, max and sum keep the column's; std and range of a
+    // temperature are differences; var is squared; GroupCount has none
+    assert_eq!(
+        run(&format!("{t} S = groupsummary(T, \"g\", \"mean, sum, std, var, range\", \"T, d\"); disp(unitof(S.mean_T)); disp(unitof(S.mean_d)); disp(unitof(S.sum_d)); disp(unitof(S.std_T)); disp(unitof(S.var_d)); disp(unitof(S.range_T)); disp(class(S.GroupCount)); disp(class(S.sum_T))")),
+        "°C\nm\nm\nΔ°C\nm^2\nΔ°C\ndouble\ndouble\n"
+    );
+    assert_eq!(run(&format!("{t} S = groupsummary(T, \"g\", \"max\"); disp(S.max_d')")), "   3   5  (m)\n");
+    // a key with a unit keeps it
+    assert_eq!(run("T = table(\"k\", [1; 1; 2] * unit(\"kg\"), \"x\", [1; 2; 3]); S = groupsummary(T, \"k\"); disp(unitof(S.k))"), "kg\n");
+}

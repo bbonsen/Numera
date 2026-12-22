@@ -139,6 +139,11 @@
         inputs: ["u"], outputs: ["y"], conditions: ["u > 0"], actions: ["y = 1;", "y = 0;"],
         decisions: [{ values: ["T"], actions: [1] }, { values: ["-"], actions: [2] }],
       },
+      state_table: {
+        inputs: ["u"], outputs: ["y"],
+        states: [{ name: "Off", entry: "y = 0;" }, { name: "On", entry: "y = 1;" }],
+        transitions: [{ from: "Off", guard: "u > 0.5", to: "On" }, { from: "On", guard: "u < 0.4", to: "Off" }],
+      },
     }],
     ["Hardware", {
       digital_in: { pin: "", pull: "none", invert: false, value: 0, sim_input: false },
@@ -170,7 +175,7 @@
     pulse: "Pulse", min_max: "MinMax", relational: "Relational", logic: "Logic", mux: "Mux", demux: "Demux",
     lookup1d: "1-D lookup", lookup2d: "2-D lookup", dead_zone: "Dead zone", quantizer: "Quantizer",
     backlash: "Backlash", rate_limiter: "Rate limiter",
-    from_workspace: "From workspace", from_file: "From file", script: "Script", fmu: "FMU", chart: "State machine", truth_table: "Truth table",
+    from_workspace: "From workspace", from_file: "From file", script: "Script", fmu: "FMU", chart: "State machine", truth_table: "Truth table", state_table: "State table",
     digital_in: "Digital in", digital_out: "Digital out", analog_in: "Analog in", pwm_out: "PWM out",
     can_receive: "CAN receive", can_transmit: "CAN transmit",
     encoder: "Encoder", serial_receive: "Serial receive", serial_transmit: "Serial transmit",
@@ -240,6 +245,7 @@
     fmu: "a model from another tool (Functional Mock-up Unit, FMI 2.0 or 3.0), co-simulation",
     chart: "states and transitions, statechart",
     truth_table: "conditions, decisions and actions in a grid, decision table",
+    state_table: "state transition table: states as rows, each with its transitions (condition, action, next state), state machine",
     digital_in: "reads a pin: button, switch, GPIO",
     digital_out: "sets a pin: LED, relay, GPIO",
     analog_in: "measures a voltage: sensor, ADC",
@@ -329,6 +335,7 @@
     fmu: path("M4 7l8-4 8 4v10l-8 4-8-4zM4 7l8 4 8-4M12 11v10"),
     chart: '<rect x="2.5" y="4" width="8" height="6" rx="2"/><rect x="13.5" y="14" width="8" height="6" rx="2"/>' + path("M10.5 7h5a2 2 0 0 1 2 2v5M13.5 17h-5a2 2 0 0 1-2-2v-5"),
     truth_table: path("M3 4h18v16H3zM3 9h18M3 14h18M9 4v16M15 4v16"),
+    state_table: path("M3 4h18v16H3zM3 9h18M3 14h18M8 4v16") + path("M12 11.5h6M16 10l2 1.5-2 1.5"),
     digital_in: path("M3 16h3V8h5v8h3M14 12h7M18 9l3 3-3 3"),
     digital_out: path("M3 12h7M7 9l3 3-3 3M10 16h3V8h5v8h3"),
     analog_in: path("M2.5 13c2-7 4-7 6 0s3.5 4 4.5 0M14 12h7M18 9l3 3-3 3"),
@@ -496,7 +503,7 @@
     Cylinder: "cylinder", Accumulator: "acc", PressureSensor: "pressure", FlowSensor: "flow", HeatCapacitor: "mass", ThermalConductor: "wall",
     Convection: "conv", Radiation: "rad", FixedTemperature: "outside", PrescribedTemperature: "temp", Heater: "heater", HeatingResistor: "Rh",
     TemperatureSensor: "T", HeatFlowSensor: "heatflow", PlanarFixed: "world", Body: "body", FixedTranslation: "bar", Revolute: "joint", Prismatic: "slide",
-    PlanarSpringDamper: "spring", WorldForce: "force", FrameSensor: "frame", FrameSpeedSensor: "velocity" };
+    PlanarSpringDamper: "spring", PlanarDamper: "damper", RollingWheel: "wheel", WorldForce: "force", FrameSensor: "frame", FrameSpeedSensor: "velocity" };
   async function loadPhysical() {
     if (phys) return;
     try {
@@ -587,7 +594,7 @@
       case "script": return (b.inputs || []).length;
       case "fmu": return fmuOf(b)?.inputs?.length ?? 1;
       case "chart": return (b.inputs || []).length + inEvents(b).length;
-      case "truth_table": return (b.inputs || []).length;
+      case "truth_table": case "state_table": return (b.inputs || []).length;
       default: return 1;
     }
   };
@@ -605,7 +612,7 @@
     if (b.type === "if") return ifOuts(b).length;
     if (b.type === "switch_case") return caseOuts(b).length;
     if (b.type === "bus_selector") return (b.select || []).length;
-    if (b.type === "script" || b.type === "truth_table") return (b.outputs || []).length;
+    if (b.type === "script" || b.type === "truth_table" || b.type === "state_table") return (b.outputs || []).length;
     if (b.type === "fmu") return fmuOf(b)?.outputs?.length ?? 1;
     if (b.type === "chart") return (b.outputs || []).length + outEvents(b).length + (b.state_output ? 1 : 0);
     return 1;
@@ -618,7 +625,7 @@
     if (b.type === "variable_delay") return ["u", "d"];
     if (b.type === "xy_scope") return ["x", "y"];
     if (b.type === "lookup2d") return ["row", "col"];
-    if (b.type === "script" || b.type === "truth_table") return b.inputs || [];
+    if (b.type === "script" || b.type === "truth_table" || b.type === "state_table") return b.inputs || [];
     if (b.type === "fmu") return fmuOf(b)?.inputs || [];
     if (b.type === "chart") return [...(b.inputs || []), ...inEvents(b).map((e) => "⚡" + e.name)];
     if (b.type.endsWith("_transmit") || (b.type.endsWith("_receive") && b.sim_input)) return (b.signals || []).map((x) => x.name);
@@ -635,7 +642,7 @@
     if (b.type === "library_block") return libPorts(b, "outport");
     if (b.type === "encoder") return ["angle", "speed"];
     if (b.type.endsWith("_receive")) return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
-    if (b.type === "script" || b.type === "truth_table") return b.outputs || [];
+    if (b.type === "script" || b.type === "truth_table" || b.type === "state_table") return b.outputs || [];
     if (b.type === "fmu") return fmuOf(b)?.outputs || [];
     if (b.type === "chart") return [...(b.outputs || []), ...outEvents(b).map((e) => "⚡" + e.name), ...(b.state_output ? ["state"] : [])];
     if (b.type === "if") return ifOuts(b);
@@ -707,6 +714,7 @@
       case "fmu": return fmuOf(b)?.error ? "⚠ " + String(b.file || "").split(/[\\/]/).pop() : String(b.file || "").split(/[\\/]/).pop();
       case "chart": return `${(b.states || []).length} states`;
       case "truth_table": return `${(b.conditions || []).length} × ${(b.decisions || []).length}`;
+      case "state_table": return `${(b.states || []).length} states`;
       case "pulse": return `⊓ ${fmt(b.period ?? 1)}s ${Math.round(100 * (b.duty ?? 0.5))}%`;
       case "min_max": return b.function === "max" ? "max" : "min";
       case "relational": return `a ${b.op} b`;
@@ -797,8 +805,10 @@
   }
   const changed = () => document.dispatchEvent(new CustomEvent("model-changed"));
   // model documents: models, library block files and blocks of single-file libraries (x.nlib#block)
-  const MODEL_PATH = /(\.nsim|\.nmodel\.json|\.nblock|\.nlib#[A-Za-z_][A-Za-z0-9_]*)$/i;
-  const fileName = () => (st.path ? st.path.split(/[\\/]/).pop() : `${st.model?.name || "model"}.nsim`);
+  // .mo (Modelica) and .fmu files open as a new, unsaved diagram (the kernel's import_model)
+  const MODEL_PATH = /(\.nsim|\.nmodel\.json|\.nblock|\.nlib#[A-Za-z_][A-Za-z0-9_]*|\.mo|\.fmu)$/i;
+  // an imported diagram (from .mo or .fmu) offers the .nsim beside its source
+  const fileName = () => (st.path ? st.path.split(/[\\/]/).pop() : (st.suggested ? st.suggested.split(/[\\/]/).pop() : `${st.model?.name || "model"}.nsim`));
 
   // ------------------------------------------------------------ connections
   function parseEnd(s) {
@@ -926,8 +936,11 @@
   const isRound = (b) => ROUNDABLE.has(b.type) && b.shape === "circle" && nInputs(b) <= 3;
   // (round blocks and triangles: whole steps of 20, so that their middle is on the grid)
   const roundD = (b) => Math.max(40, Math.round(Math.min(b.size?.[0] ?? 40, b.size?.[1] ?? 40) / 20) * 20);
-  const blockW = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[0] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(40, up20(b.size?.[0] ?? 60)) : Math.max(minW(b), b.size?.[0] ? upGrid(b.size[0]) : up20(DEFAULT_W[b.type] ?? W)));
-  const blockH = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[1] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(40, up20(b.size?.[1] ?? 40)) : Math.max(minH(b), b.size?.[1] ? upGrid(b.size[1]) : 0));
+  // the edge the ports are spread along is whole steps of 20 also when sized by hand, so that
+  // they are centred; the other way whole grid steps
+  const alongW = (b) => vertical(b) || ctlPorts(b).length > 0;
+  const blockW = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[0] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(40, up20(b.size?.[0] ?? 60)) : Math.max(minW(b), b.size?.[0] ? (alongW(b) ? up20 : upGrid)(b.size[0]) : up20(DEFAULT_W[b.type] ?? W)));
+  const blockH = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[1] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(40, up20(b.size?.[1] ?? 40)) : Math.max(minH(b), b.size?.[1] ? (vertical(b) ? upGrid : up20)(b.size[1]) : 0));
   const roundSide = (b, k) => (k === 0 ? "left" : (k === 1) === (b.second_in !== "top") ? "bottom" : "top");
   // a quarter turn clockwise: left → top → right → bottom → left
   const ROT_SIDE = { left: ["left", "top", "right", "bottom"], top: ["top", "right", "bottom", "left"], right: ["right", "bottom", "left", "top"], bottom: ["bottom", "left", "top", "right"] };
@@ -970,17 +983,30 @@
     const [ox, oy] = p ? [m(p[0]), m(p[1])] : [0, 0];
     return [Math.round((x + ox) / GRID) * GRID - ox, Math.round((y + oy) / GRID) * GRID - oy];
   }
-  /**
-   * Put the blocks of a diagram with their ports on the grid. Blocks placed before the ports
-   * were (a model from 0.6 or older) move by a few units once, when the diagram is shown;
-   * components wait for the catalog (their ports come from it).
-   */
-  function snapBlocks(d) {
+  /** Put blocks (all of `d`, or those `only` picks) with their ports on the grid. */
+  function snapBlocks(d, only = () => true) {
     for (const b of d.blocks) {
-      if (!Array.isArray(b.pos) || (isComp(b) && !comp(b))) continue;
+      if (!Array.isArray(b.pos) || (isComp(b) && !comp(b)) || !only(b)) continue;
       const p = snapPos(b, b.pos[0], b.pos[1]);
       if (p[0] !== b.pos[0] || p[1] !== b.pos[1]) b.pos = p;
     }
+  }
+  /**
+   * Grid snapping (a preference; the Grid button): blocks move and land with their ports on
+   * grid points, unless Alt is held while dragging. A model laid out before that (0.6 or older)
+   * has its blocks moved by a few units once, when it is shown, and then carries
+   * `"grid": "ports"`, so that blocks placed freely afterwards stay where they are.
+   */
+  let snapOn = true;
+  try { snapOn = localStorage.getItem("numera.snapToGrid") !== "0"; } catch {}
+  const blocksIn = (d) => (d.blocks || []).flatMap((b) => [b, ...(b.type === "subsystem" ? blocksIn(b) : [])]);
+  function snapModel() {
+    const m = st.model;
+    if (!snapOn || !m || m.grid === "ports") return;
+    if (blocksIn(m).some((b) => isComp(b) && !comp(b))) return; // the catalog is still loading
+    const walk = (d) => { snapBlocks(d); for (const b of d.blocks || []) if (b.type === "subsystem") walk(b); };
+    walk(m);
+    m.grid = "ports";
   }
   const inPort = (b, k) => { const [x, y] = portAt(b, "in", k); return [b.pos[0] + x, b.pos[1] + y]; };
   const outPort = (b, k) => { const [x, y] = portAt(b, "out", k); return [b.pos[0] + x, b.pos[1] + y]; };
@@ -1123,6 +1149,7 @@
           </div>
           <div class="me-zoom">
             <button data-act="zoomout" title="Zoom out">−</button>
+            <button data-act="snap" class="wide snap" title="Snap blocks so that their ports sit on the grid (hold Alt while dragging to place one freely)" aria-pressed="${snapOn}">Grid</button>
             <button data-act="fit" class="wide" title="Fit the diagram in view">Fit</button>
             <button data-act="zoomin" title="Zoom in">+</button>
           </div>
@@ -1400,7 +1427,7 @@
     if (st.chart) return renderChart();
     renderAnim();
     const d = diagram();
-    snapBlocks(d);
+    snapModel();
     const gw = st.root.querySelector(".me-wires");
     const gb = st.root.querySelector(".me-blocks");
     gw.innerHTML = "";
@@ -2222,11 +2249,12 @@
     }, { hint: "comma-separated; name[3] makes a vector of 3, indexed as name(k) in the code" });
   }
   /** A truth table: its inputs and outputs, then the grid of conditions, decisions and actions. */
-  function truthTableProps(box, b, d) {
+  /** The same for a state transition table, with its own grid (`grid`). */
+  function truthTableProps(box, b, d, grid = TT.truthTableEditor) {
     const nm = (k, label) => field(box, label, (b[k] || []).join(", "), (s) => { const v = names(s); mutate(() => { b[k] = v; prune(d); }); });
     nm("inputs", "Inputs (names)");
     nm("outputs", "Outputs (names)");
-    TT.truthTableEditor(box, b, { el, mutate });
+    grid(box, b, { el, mutate });
     field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, true); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
     field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : orExpr(parseNum)(s); if (typeof v === "number" && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "ts", v)); },
       { placeholder: "dt", hint: "how often it runs (s); its outputs hold in between" });
@@ -2278,9 +2306,20 @@
     return input;
   }
 
+  function setSnap(on) {
+    snapOn = on;
+    try { localStorage.setItem("numera.snapToGrid", on ? "1" : "0"); } catch {}
+    const btn = st.root?.querySelector('[data-act="snap"]');
+    if (btn) { btn.setAttribute("aria-pressed", String(on)); btn.classList.toggle("on", on); }
+    if (on && st.model && isOpen()) renderDiagram();
+  }
   function mutate(fn) {
     snapshot();
+    // blocks added or turned land with their ports on the grid
+    const shape = (b) => `${b.rotation || 0}|${b.size || ""}|${b.shape || ""}|${b.type}`;
+    const was = new Map((st.chart ? [] : diagram().blocks).map((b) => [b, shape(b)]));
     fn();
+    if (snapOn && !st.chart && isOpen()) snapBlocks(diagram(), (b) => was.get(b) !== shape(b));
     setDirty(true);
     render();
   }
@@ -2397,6 +2436,7 @@
       if (b.type === "library_block") return libraryProps(box, b, d);
       if (isComp(b)) return componentProps(box, b);
       if (b.type === "truth_table") return truthTableProps(box, b, d);
+      if (b.type === "state_table") return truthTableProps(box, b, d, TT.stateTableEditor);
       if (b.type === "script" || b.type === "chart") userProps(box, b, d);
       if (b.type === "fmu") return fmuProps(box, b);
       if (b.type in PIN_USE) { if (!boards) loadBoards(); pinField(box, b, "pin", b.type === "encoder" ? "Pin A" : "Pin"); }
@@ -3807,6 +3847,18 @@
     });
   }
   /** Rename node `from` (a state or junction) to `to` in the transitions of c. */
+  /** Code with the name `from` (a whole word, not a field after a dot, outside strings and comments) renamed `to`. */
+  function renameWord(code, from, to) {
+    if (!code) return code;
+    // strings ("…", and '…' where a quote cannot be a transpose) and comments stay as they are
+    return code.replace(/%[^\n]*|"[^"\n]*"|(?<![\w)\]}'.])'[^'\n]*'|(?<![\w.])[A-Za-z_]\w*/g, (m) => (m === from ? to : m));
+  }
+  /** Rename graphical function `from` to `to` in every action and guard of chart `chart` and of its functions. */
+  function renameCalls(chart, from, to) {
+    for (const x of chart.states || []) for (const k of ["entry", "during", "exit"]) if (x[k]) x[k] = renameWord(x[k], from, to);
+    const segs = [...(chart.transitions || []), ...(chart.functions || []).flatMap((f) => f.transitions || [])];
+    for (const t of segs) for (const k of ["guard", "action"]) if (t[k]) t[k] = renameWord(t[k], from, to);
+  }
   function renameNode(c, from, to) {
     for (const t of c.transitions) { if (t.from === from) t.from = to; if (t.to === from) t.to = to; }
   }
@@ -3849,15 +3901,15 @@
         v = v.trim();
         if (!isName(v)) throw new Error("not a valid name");
         if (v !== f.name && fnOf(chart, v)) throw new Error("name already used");
-        mutate(() => { if (st.chartFn === f.name) st.chartFn = v; if (st.sel?.kind === "fn") st.sel.name = v; f.name = v; });
-      }, { hint: "calls in actions and guards are not renamed" });
+        mutate(() => { renameCalls(chart, f.name, v); if (st.chartFn === f.name) st.chartFn = v; if (st.sel?.kind === "fn") st.sel.name = v; f.name = v; });
+      }, { hint: "its calls in the chart's actions and guards are renamed too" });
       const list = (k, label) => field(box, label, (f[k] || []).join(", "), (s) => { const v = names(s); if (k === "outputs" && !v.length) throw new Error("at least one output"); mutate(() => (f[k] = v)); });
       list("inputs", "Inputs (names)");
       list("outputs", "Outputs (names)");
       const js = (f.junctions || []).map((j) => [j.name, j.name]);
       if (js.length) field(box, "Start junction", f.start || js[0][0], (v) => mutate(() => { if (v === js[0][0]) delete f.start; else f.start = v; }), { options: js });
       const help = el("div", { class: "help" }, box);
-      help.innerHTML = `A flow of junctions: it starts at the start junction and at each junction takes the first segment whose guard holds, running its action; it returns at a junction where none does. Loops are allowed. The code sees the function's inputs, outputs and own variables, and the chart's parameters; scalars only. Call it from actions and guards as <code></code>.`;
+      help.innerHTML = `A flow of junctions: it starts at the start junction and at each junction takes the first segment whose guard holds, running its action; it returns at a junction where none does. Loops are allowed. The code sees the function's inputs, outputs and own variables, and reads (but does not change) the chart's inputs, outputs, variables and parameters; its own inputs and outputs are scalars. Call it from actions and guards as <code></code>.`;
       help.querySelector("code").textContent = fnSignature(f);
       const row = el("div", { class: "row" }, box);
       if (!c.fn) el("button", { onclick: () => enterFn(f.name) }, row, "Open function");
@@ -4137,7 +4189,7 @@
       renderView();
     } else if (dr.kind === "move") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
-      const [nx, ny] = snapPos(dr.block, x - dr.dx, y - dr.dy);
+      const [nx, ny] = snapOn && !e.altKey ? snapPos(dr.block, x - dr.dx, y - dr.dy) : [Math.round(x - dr.dx), Math.round(y - dr.dy)];
       if (nx !== dr.block.pos[0] || ny !== dr.block.pos[1]) {
         for (const m of dr.group) m.b.pos = [m.x + nx - dr.x0, m.y + ny - dr.y0];
         for (const r of dr.routes) setWireData(r.c, "points", r.points.map(([px, py]) => [px + nx - dr.x0, py + ny - dr.y0]));
@@ -4169,7 +4221,8 @@
       st.root.querySelectorAll(".me-block").forEach((g) => g.classList.toggle("selected", selIds().includes(g.dataset.block)));
     } else if (dr.kind === "size") {
       // the opposite corner stays where it is
-      const [x, y] = toDiagram(e.clientX, e.clientY).map((v) => Math.round(v / 10) * 10);
+      const step = snapOn && !e.altKey ? GRID : 1;
+      const [x, y] = toDiagram(e.clientX, e.clientY).map((v) => Math.round(v / step) * step);
       const b = dr.block;
       let [x0, y0, x1, y1] = dr.box;
       if (dr.corner[1] === "e") x1 = Math.max(x, x0 + MIN_W); else x0 = Math.min(x, x1 - MIN_W);
@@ -4379,6 +4432,7 @@
       case "zoomin": { const r = svg().getBoundingClientRect(); return zoomAt(1.25, r.left + r.width / 2, r.top + r.height / 2); }
       case "zoomout": { const r = svg().getBoundingClientRect(); return zoomAt(0.8, r.left + r.width / 2, r.top + r.height / 2); }
       case "fit": return fit();
+      case "snap": return setSnap(!snapOn);
       case "animplay": return animPlay();
       case "hideresults": st.root.querySelector(".me-results").classList.add("hidden"); return;
       case "savecode": return saveCode();
@@ -4390,7 +4444,7 @@
     // a file of the older .nmodel.json name is saved under the new extension
     const old = OLD_MODEL_EXT.test(path || "");
     if (!path || saveAs || old) {
-      path = await pickSavePath(fileName().replace(OLD_MODEL_EXT, MODEL_EXT), [{ name: "Simulation model", extensions: ["nsim"] }]);
+      path = await pickSavePath((!st.path && st.suggested) || fileName().replace(OLD_MODEL_EXT, MODEL_EXT), [{ name: "Simulation model", extensions: ["nsim"] }]);
       if (!path) return;
       path = path.replace(OLD_MODEL_EXT, "").replace(/\.json$/i, "");
       if (!/\.nsim$/i.test(path)) path += MODEL_EXT;
@@ -4592,8 +4646,11 @@
     st.lin = { busy: true };
     renderResults();
     try {
-      const args = { model: st.model, op: ls.op, t: ls.t, name: ls.name || "linsys" };
+      const args = { model: st.model, op: ls.op, t: ls.t, name: ls.name || "linsys", path: st.path || "" };
       if (String(ls.ts).trim() !== "") args.ts = parseNum(String(ls.ts));
+      const sweep = TT.sweepArg(ls.sweep);
+      if (sweep?.error) throw new Error(sweep.error);
+      if (sweep) args.sweep = sweep;
       st.lin = await call("linearize_model", args);
     } catch (e) {
       st.lin = null;
@@ -4614,8 +4671,9 @@
     }
     const ts = el("input", { type: "text", value: String(ls.ts), size: "6", placeholder: "auto", title: "sample time of the result: empty = continuous for a continuous model, else the slowest rate; 0 = continuous" }, el("label", {}, form, "Ts [s] "));
     ts.onchange = () => { ls.ts = ts.value; };
-    const nm = el("input", { type: "text", value: ls.name, size: "8", title: "workspace variable for the system" }, el("label", {}, form, "Save as "));
+    const nm = el("input", { type: "text", value: ls.name, size: "8", title: "workspace variable for the system (a cell array of systems for a sweep)" }, el("label", {}, form, "Save as "));
     nm.onchange = () => { ls.name = nm.value.trim() || "linsys"; };
+    TT.sweepEditor(form, ls, { el, onchange: () => renderResults() });
     el("button", { class: "primary", onclick: () => linearizeModel() }, form, "Linearize");
     if (st.linError) { el("div", { class: "me-error" }, body, st.linError); return; }
     const r = st.lin;
@@ -4624,6 +4682,7 @@
       return;
     }
     if (r.busy) { el("div", { class: "empty" }, body, "Linearizing…"); return; }
+    if (r.sweep) return renderSweep(body, meta, r);
     const kind = r.ts > 0 ? `discrete, Ts = ${fmt(r.ts)} s` : "continuous";
     meta.title = meta.textContent = `${r.states.length} states · ${r.inputs.length} input${r.inputs.length === 1 ? "" : "s"} · ${r.outputs.length} output${r.outputs.length === 1 ? "" : "s"} · ${kind} · in the workspace as ${r.name}`;
     const grid = el("div", { class: "me-lin" }, body);
@@ -4647,6 +4706,32 @@
       el("pre", { class: "me-code" }, side, ["A", "B", "C", "D"].map((k) => `${k} =\n${mat(r.matrices[k.toLowerCase()]) || "  []"}`).join("\n\n"));
     }
     el("div", { class: "help" }, side, `Use it in the console, e.g. bode(${r.name}), margin(${r.name}), step(feedback(${r.name}, 1)).`);
+  }
+
+  /** The models of a sweep: one Bode diagram with a curve each, and a row each. */
+  function renderSweep(body, meta, r) {
+    const sw = r.sweep;
+    const kind = r.ts > 0 ? `discrete, Ts = ${fmt(r.ts)} s` : "continuous";
+    meta.title = meta.textContent = `${sw.points.length} models (${sw.kind === "charts" ? "one per combination of chart states" : `a grid of ${sw.names.join(", ")}`}) · ${kind} · in the workspace as ${r.name}{1…${sw.points.length}}`;
+    const grid = el("div", { class: "me-lin" }, body);
+    el("figure", { style: "margin:0" }, grid).innerHTML = r.figure; // Numera's own SVG renderer
+    const side = el("div", { class: "me-lin-info" }, grid);
+    const tbl = el("table", { class: "me-sweep-table" }, side);
+    const head = el("tr", {}, tbl);
+    for (const h of ["", sw.kind === "charts" ? "Active states" : "Point", "Gain margin", "Phase margin", "Poles"]) el("th", {}, head, h);
+    sw.points.forEach((p, k) => {
+      const tr = el("tr", {}, tbl);
+      el("td", {}, tr, String(k + 1));
+      el("td", { title: sw.kind === "charts" ? `${p.active.join(", ")}: first entered at t = ${fmt(p.entered)} s, linearized at ${fmt(p.t)} s` : p.label }, tr, p.label);
+      const m = p.margins;
+      el("td", {}, tr, !m ? "—" : m.gm_db === null ? "∞" : `${fmt(m.gm_db)} dB`);
+      el("td", {}, tr, !m ? "—" : m.pm === null ? "∞" : `${fmt(m.pm)}°`);
+      const ok = TT.stable(p.poles, r.ts);
+      el("td", { class: ok === "unstable" ? "unstable" : "", title: TT.polesText(p.poles, fmt) || "with internal delays" }, tr, ok || "—");
+    });
+    const notes = [...new Set(sw.points.flatMap((p) => p.notes))];
+    for (const n of notes) el("div", { class: "note" }, side, n);
+    el("div", { class: "help" }, side, `Use them in the console, e.g. bode(${r.name}{1}, ${r.name}{2}) or cellfun(@(s) max(real(pole(s))), ${r.name}).`);
   }
 
   /** How a real-time run kept up with the clock. */
@@ -4886,9 +4971,48 @@
         catch (e) { box.checked = !box.checked; toast(String(e), true); }
       });
     });
+    captureForm(side, t);
     el("div", { class: "me-plots" }, cols);
     updateTuning();
   }
+
+  /** A scope on the board: the shown signals at up to every step, after a trigger. */
+  function captureForm(side, t) {
+    const box = el("details", { class: "me-capture" }, side);
+    el("summary", {}, box, "Capture on the board");
+    el("div", { class: "hint" }, box, `Records the signals shown (up to ${t.capture_signals}) at up to every step on the board, around a trigger, then fetches them.`);
+    const c = (t.captureSettings ||= { depth: 1000, pre: 100, every: 1, edge: "rising", trigger: t.watched[0] ?? 0, level: 0 });
+    const num = (label, key, title) => {
+      const row = el("label", { class: "row" }, box, label);
+      const input = el("input", { type: "text", spellcheck: "false", value: String(c[key]), title }, row);
+      input.addEventListener("change", () => { const v = Number(input.value.trim().replace(",", ".")); if (Number.isFinite(v)) c[key] = v; else input.value = String(c[key]); });
+    };
+    num("Samples", "depth", "samples in all");
+    num("Before the trigger", "pre", "samples kept from before the trigger");
+    num("Every … steps", "every", "1: every step of the board");
+    const trig = el("select", { "aria-label": "Trigger signal" }, el("label", { class: "row" }, box, "Trigger"));
+    t.signals.forEach((name, k) => { const o = el("option", { value: k }, trig, name); o.selected = k === c.trigger; });
+    trig.addEventListener("change", () => { c.trigger = +trig.value; });
+    const edge = el("select", { "aria-label": "Trigger edge" }, el("label", { class: "row" }, box, "Edge"));
+    for (const [v, text] of [["rising", "rising through the level"], ["falling", "falling through the level"], ["either", "either way"], ["none", "none: at once"]]) {
+      const o = el("option", { value: v }, edge, text); o.selected = v === c.edge;
+    }
+    edge.addEventListener("change", () => { c.edge = edge.value; });
+    num("Level", "level", "the value the trigger signal crosses");
+    const go = el("div", { class: "row" }, box);
+    el("button", { class: "primary", onclick: async () => {
+      const signals = t.watched.slice(0, t.capture_signals);
+      if (!signals.length) { toast("Choose signals to show first: the capture records them.", true); return; }
+      try { await call("tune_capture", { job: t.job, signals, ...c }); } catch (e) { toast(String(e), true); }
+    } }, go, "Capture");
+    el("button", { onclick: () => call("tune_capture", { job: t.job, depth: 0 }).catch((e) => toast(String(e), true)) }, go, "Clear");
+    el("div", { class: "hint me-capture-status" }, box);
+  }
+
+  const CAPTURE_STATUS = {
+    arming: "Sending the capture to the board…", armed: "Waiting for the trigger…", triggered: "Triggered; recording…",
+    fetching: "Fetching the samples", done: "Captured", refused: "The board refused the capture.",
+  };
 
   /** Without the last digits, where rounding errors show. */
   const plain = (x) => String(+x.toPrecision(12));
@@ -4921,8 +5045,11 @@
       cell.title = q.error || "";
       cell.className = `board${q.error ? " bad" : q.board !== null && !q.same && !q.pending ? " differs" : ""}`;
     });
+    const cap = p.capture, capStatus = body.querySelector(".me-capture-status");
+    if (capStatus) capStatus.textContent = cap ? `${CAPTURE_STATUS[cap.status]}${cap.status === "fetching" ? `: ${cap.received} of ${cap.depth}` : ""}` : "";
     const plots = body.querySelector(".me-plots");
     plots.innerHTML = "";
+    for (const f of p.capture_figures || []) el("figure", { style: "margin:0" }, plots).innerHTML = f; // Numera's own SVG renderer
     for (const f of p.figures) el("figure", { style: "margin:0" }, plots).innerHTML = f; // Numera's own SVG renderer
     if (!p.figures.length) el("div", { class: "empty" }, plots, t.watched.length ? "Waiting for signals…" : "Choose signals to show.");
   }
@@ -4933,6 +5060,7 @@
     stopJob();
     st.model = model;
     st.path = path;
+    st.suggested = null;
     st.trust = trust; // { trusted: false, reason } for a file from elsewhere: it runs nothing until trusted
     st.locked = false; // a block of a locked (read-only) library
     st.stack = [];
@@ -5024,7 +5152,7 @@
     try {
       const r = await call("open_model", { path });
       // open already: show its tab
-      const at = tabs.findIndex((t, i) => tabState(i)?.path === r.path);
+      const at = r.path ? tabs.findIndex((t, i) => tabState(i)?.path === r.path) : -1;
       if (at >= 0) {
         switchTab(at);
         reveal();
@@ -5034,6 +5162,16 @@
       if (st.model && !pristine()) pushTab();
       show(r.model, r.path, r.trust);
       st.locked = !!r.locked;
+      if (r.imported) {
+        // a Modelica model or an FMU, read into a new diagram: unsaved until saved as .nsim
+        st.suggested = r.suggested_path;
+        setDirty(true);
+        addRecent(r.source);
+        const more = r.models?.length > 1 ? ` (the file has ${r.models.length} models: ${r.models.join(", ")}; the last one is shown)` : "";
+        toast(`Imported ${r.source.split(/[\\/]/).pop()} as a new block diagram${more}. Save it to keep it as a .nsim model.`);
+        if (r.warnings?.length) toast(r.warnings.join("\n"), true);
+        return true;
+      }
       addRecent(r.path);
       if (r.trust?.trusted === false) toast(`Opened a model from outside your folders (${r.trust.reason}). Nothing in it runs until you simulate it and trust it.`);
       // a library that is missing: the model still opens, from the copies it holds

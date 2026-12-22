@@ -269,7 +269,8 @@ fn later_code_changes_the_shown_figure() {
     assert!(run("ylabel(\"hi\")").1.unwrap().contains("no figure to change yet"));
     let (out, err, figs) = run("x = 0:3;\na = plot(x, sin(x), \"r-\", x, cos(x), \"b.\")");
     assert_eq!((err, figs[0].number), (None, 1));
-    assert!(out.contains("a = 1"), "{out}");
+    // one line handle per line; figure(a) below still finds the figure
+    assert!(out.contains("1.0001   1.0002"), "{out}");
     // the same figure comes back, changed
     let figs = run("ylabel(\"hi\");").2;
     assert_eq!((figs.len(), figs[0].number, figs[0].ylabel.as_deref(), figs[0].series.len()), (1, 1, Some("hi"), 2));

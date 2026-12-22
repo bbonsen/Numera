@@ -212,6 +212,7 @@ pub fn preview(v: &Value) -> String {
         }
         Value::Sym(m) => format!("{}×{} sym", m.rows, m.cols),
         Value::Sparse(sp) => format!("{}×{} sparse ({} non-zeros)", sp.rows, sp.cols, sp.nnz()),
+        Value::SparseComplex(z) => format!("{}×{} complex sparse ({} non-zeros)", z.rows(), z.cols(), z.nnz()),
         Value::Quantity(q) => numera_core::units::summary(q),
         Value::Typed(t) if t.m.is_scalar() => format!("{} {}", t.class.name(), t.format_at(0)),
         Value::Typed(t) => format!("{} {}", dims_text(&t.m.dims()), t.class.name()),
@@ -899,6 +900,9 @@ fn check_shape(m: &Json) -> Result<(), String> {
 /// Commands of the graphical block editor (`.nsim` files).
 fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, String> {
     match cmd {
+        // a Modelica model or an FMU, opened as a new (unsaved) block diagram: see `import_model`
+        "open_model" if is_import_path(str_arg(args, "path")?) => import_model(args),
+        "import_model" => import_model(args),
         "open_model" => {
             let path = str_arg(args, "path")?;
             // kept as written: parameters may be expressions of workspace variables
@@ -1038,14 +1042,18 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
                 .desc
                 .vars
                 .iter()
-                .filter(|v| v.causality == numera_sim::fmu::desc::Causality::Parameter && v.real)
-                .map(|v| json!({ "name": v.name, "start": v.start, "description": v.description }))
+                .filter(|v| v.causality == numera_sim::fmu::desc::Causality::Parameter && v.kind != numera_sim::fmu::desc::Kind::Other)
+                .map(|v| json!({ "name": v.name, "start": v.start, "description": v.description, "type": kind_name(v.kind) }))
                 .collect();
+            let kinds = |ix: &[usize]| ix.iter().map(|&i| kind_name(f.desc.vars[i].kind)).collect::<Vec<_>>();
             Ok(json!({
                 "model_name": f.desc.model_name,
                 "fmi": if f.desc.version == numera_sim::fmu::Version::V2 { "2.0" } else { "3.0" },
                 "inputs": names(&f.inputs),
                 "outputs": names(&f.outputs),
+                "input_types": kinds(&f.inputs),
+                "output_types": kinds(&f.outputs),
+                "events": f.desc.n_event_indicators,
                 "params": params,
                 "cs": f.has(false),
                 "me": f.has(true),
@@ -1075,27 +1083,141 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
 
 /// Linearize the editor's model at its linearization points; the system goes into the
 /// workspace (default name `linsys`, its operating point `linsys_op`).
-fn linearize_model(args: &Json, it: &mut Interpreter) -> Result<Json, String> {
+/// The operating point a `linearize_model` command asks for.
+fn lin_op(args: &Json, c: &numera_sim::Compiled) -> Result<numera_sim::linearize::OpPoint, String> {
     use numera_sim::linearize as lz;
-    let model = model_arg(args, it)?;
-    let c = numera_sim::Compiled::new(&model)?;
     let t = args.get("t").and_then(Json::as_f64).unwrap_or(0.0);
-    let op = match args.get("op").and_then(Json::as_str).unwrap_or("initial") {
+    Ok(match args.get("op").and_then(Json::as_str).unwrap_or("initial") {
         "trim" | "steady" => {
-            let op = lz::trim(&c, &lz::TrimSpec { t, ..Default::default() })?;
+            let op = lz::trim(c, &lz::TrimSpec { t, ..Default::default() })?;
             if op.residual.is_nan() || op.residual > 1e-6 {
                 return Err(format!("no steady state found (the equations are left at {:.3e}); try the initial state or a time", op.residual));
             }
             op
         }
-        "snapshot" | "time" => lz::snapshot(&model, t)?,
-        _ => lz::initial_op(&c),
-    };
-    let opts = lz::LinOptions {
+        "snapshot" | "time" => lz::snapshot(&c.model, t)?,
+        _ => lz::initial_op(c),
+    })
+}
+
+fn lin_options(args: &Json) -> numera_sim::linearize::LinOptions {
+    use numera_sim::linearize as lz;
+    lz::LinOptions {
         ts: args.get("ts").and_then(Json::as_f64),
         method: if args.get("method").and_then(Json::as_str) == Some("tustin") { lz::Method::Tustin } else { lz::Method::Zoh },
         reduce: args.get("reduce").and_then(Json::as_bool).unwrap_or(true),
+    }
+}
+
+/// Gain and phase margins of a SISO system (null where infinite), and its poles.
+fn lin_summary(sys: &numera_core::control::lti::Lti) -> (Json, Json) {
+    let finite = |v: f64| if v.is_finite() { json!(v) } else { Json::Null };
+    let margins = if sys.is_siso() {
+        numera_core::control::analysis::margins(sys).ok().map(|m| json!({ "gm_db": finite(20.0 * m.gm.log10()), "pm": finite(m.pm), "wcg": finite(m.wcg), "wcp": finite(m.wcp) }))
+    } else {
+        None
     };
+    let poles = if sys.is_lft() { Json::Null } else { sys.poles().map(|p| json!(p.into_iter().map(|(re, im)| [re, im]).collect::<Vec<_>>())).unwrap_or(Json::Null) };
+    (json!(margins), poles)
+}
+
+/// `linearize_model` with a `sweep`: `{"params": {"Kp": "[1 2 4]", …}}` (values: expressions
+/// in the workspace; one model per point of the grid, the first parameter fastest) or
+/// `"charts"` (one model per combination of active chart states a simulation visits). The
+/// systems go into the workspace as a cell array; one Bode diagram shows them all.
+fn linearize_sweep(args: &Json, it: &mut Interpreter, sweep: &Json) -> Result<Json, String> {
+    use numera_sim::linearize as lz;
+    let name = args.get("name").and_then(Json::as_str).filter(|n| !n.is_empty()).unwrap_or("linsys").to_string();
+    let opts = lin_options(args);
+    let mut results: Vec<(String, Json, lz::Linearization)> = Vec::new();
+    let kind;
+    let mut names: Vec<String> = Vec::new();
+    if sweep.as_str() == Some("charts") {
+        kind = "charts";
+        let model = model_arg(args, it)?;
+        let c = numera_sim::Compiled::new(&model)?;
+        for cfg in lz::chart_configs(&model)? {
+            let op = lz::snapshot(&model, cfg.at)?;
+            let r = lz::linearize(&c, &c.model.linearization, &op, &opts).map_err(|e| format!("in {}: {e}", cfg.active.join(", ")))?;
+            let label = cfg.active.iter().map(|a| a.rsplit('/').next().unwrap_or(a).to_string()).collect::<Vec<_>>().join(" · ");
+            results.push((label, json!({ "active": cfg.active, "entered": cfg.entered, "t": cfg.at }), r));
+        }
+    } else {
+        kind = "params";
+        let params = sweep.get("params").and_then(Json::as_object).filter(|p| !p.is_empty()).ok_or("a sweep needs `params` (names and values) or \"charts\"")?;
+        let raw = raw_model(args)?.clone();
+        // the values: after the model's init code, which may define what they use
+        numera_sim::prepare_model(&raw, Some(&mut *it), None).ok();
+        let mut grid_in: Vec<(String, Vec<f64>)> = Vec::new();
+        for (n, v) in params {
+            let vals: Vec<f64> = match v {
+                Json::String(src) => {
+                    let val = numera_sim::eval_expr(it, src).map_err(|e| format!("values of {n}: {e}"))?;
+                    match numera_sim::value_json(&val, false).map_err(|e| format!("values of {n}: {e}"))? {
+                        Json::Array(a) => a.iter().filter_map(Json::as_f64).collect(),
+                        x => x.as_f64().into_iter().collect(),
+                    }
+                }
+                Json::Array(a) => a.iter().filter_map(Json::as_f64).collect(),
+                x => x.as_f64().into_iter().collect(),
+            };
+            if vals.is_empty() {
+                return Err(format!("values of {n}: give one or more numbers, e.g. [1 2 4] or linspace(1, 4, 5)"));
+            }
+            names.push(n.clone());
+            grid_in.push((n.clone(), vals));
+        }
+        let grid = lz::param_grid(&grid_in);
+        if grid.len() > 100 {
+            return Err(format!("the grid has {} points; at most 100 are linearized here (use linearize in code for more)", grid.len()));
+        }
+        let base = args.get("path").and_then(Json::as_str).filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
+        for point in grid {
+            let label = point.iter().map(|(n, v)| format!("{n} = {v}")).collect::<Vec<_>>().join(", ");
+            let at = |e: String| format!("at {label}: {e}");
+            let m = numera_sim::prepare_model_setting(&raw, it, base.as_deref(), &point).map_err(at)?;
+            let c = numera_sim::Compiled::new(&m).map_err(at)?;
+            let op = lin_op(args, &c).map_err(at)?;
+            let r = lz::linearize(&c, &c.model.linearization, &op, &opts).map_err(at)?;
+            results.push((label, json!({ "values": point.iter().map(|p| p.1).collect::<Vec<_>>() }), r));
+        }
+    }
+    let first = &results.first().ok_or("nothing to linearize")?.2;
+    let systems: Vec<numera_core::value::Value> = results.iter().map(|(_, _, r)| numera_core::value::Value::Sys(std::rc::Rc::new(r.sys.clone()))).collect();
+    use numera_core::containers::{cell_val, CellArray};
+    it.set_var(&name, cell_val(CellArray::column(systems)));
+    let labelled: Vec<(String, &numera_core::control::lti::Lti)> = results.iter().map(|(l, _, r)| (l.clone(), &r.sys)).collect();
+    let figure = figures::screen_svg(&lz::bode_overlay(&labelled, &first.inputs, &first.outputs));
+    let points: Vec<Json> = results
+        .iter()
+        .map(|(label, extra, r)| {
+            let (margins, poles) = lin_summary(&r.sys);
+            let mut p = json!({ "label": label, "margins": margins, "poles": poles, "states": r.states.len(), "notes": r.notes });
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        })
+        .collect();
+    Ok(json!({
+        "name": name,
+        "sweep": { "kind": kind, "names": names, "points": points },
+        "ts": first.sys.ts,
+        "inputs": first.inputs,
+        "outputs": first.outputs,
+        "figure": figure,
+    }))
+}
+
+fn linearize_model(args: &Json, it: &mut Interpreter) -> Result<Json, String> {
+    use numera_sim::linearize as lz;
+    if let Some(sweep) = args.get("sweep").filter(|s| !s.is_null()) {
+        return linearize_sweep(args, it, sweep);
+    }
+    let model = model_arg(args, it)?;
+    let c = numera_sim::Compiled::new(&model)?;
+    let op = lin_op(args, &c)?;
+    let opts = lin_options(args);
     let r = lz::linearize(&c, &c.model.linearization, &op, &opts)?;
     let name = args.get("name").and_then(Json::as_str).filter(|n| !n.is_empty()).unwrap_or("linsys");
     it.set_var(name, numera_core::value::Value::Sys(std::rc::Rc::new(r.sys.clone())));
@@ -1465,7 +1587,7 @@ impl Kernel {
                 Ok(json!({ "path": path, "format": format }))
             }
             "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "boards" | "physical_components" | "linearize_model" | "link_model" | "list_libraries" | "library_settings"
-            | "library_settings_set" | "save_library_block" | "fmu_info" => {
+            | "library_settings_set" | "save_library_block" | "fmu_info" | "import_model" => {
                 model_command(cmd, args, &mut self.interp)
             }
             // live scopes: start a simulation in the background, then poll it
@@ -1598,6 +1720,8 @@ impl Kernel {
                     "signals": info.signals.iter().map(|s| &s.name).collect::<Vec<_>>(),
                     "watched": session.state().watched,
                     "most": numera_sim::firmware::tuning::MAX_WATCHED,
+                    "capture_signals": numera_sim::firmware::tuning::CAPTURE_SIGNALS,
+                    "capture_values": info.capture_values,
                 });
                 self.tuning = Some((self.next_job, session, info));
                 Ok(out)
@@ -1607,6 +1731,7 @@ impl Kernel {
                 let window = args.get("window").and_then(Json::as_f64).filter(|w| *w > 0.0).unwrap_or(10.0);
                 let mut out = tuning_json(session, model);
                 out["figures"] = tuning_figures(session, window).iter().map(figures::screen_svg).collect();
+                out["capture_figures"] = capture_figures(session).iter().map(figures::screen_svg).collect();
                 Ok(out)
             }
             // the model was edited: pass changed parameters on to the board
@@ -1646,6 +1771,36 @@ impl Kernel {
                 let list = args.get("signals").and_then(Json::as_array).ok_or("missing `signals`")?;
                 let signals: Option<Vec<usize>> = list.iter().map(|s| s.as_u64().map(|s| s as usize)).collect();
                 self.tuning(args)?.1.watch(&signals.ok_or("`signals` must be numbers")?)?;
+                Ok(json!({}))
+            }
+            // a scope on the board: `signals`, `depth` samples (0: end the capture), `pre` of
+            // them before the trigger, one every `every` steps; `edge` none, rising, falling or
+            // either; `trigger` (a signal) and `level`
+            "tune_capture" => {
+                let session = &self.tuning(args)?.1;
+                let depth = args.get("depth").and_then(Json::as_u64).unwrap_or(0) as usize;
+                if depth == 0 {
+                    session.capture(None)?;
+                    return Ok(json!({}));
+                }
+                let list = args.get("signals").and_then(Json::as_array).ok_or("missing `signals`")?;
+                let signals: Option<Vec<usize>> = list.iter().map(|s| s.as_u64().map(|s| s as usize)).collect();
+                let edge = match args.get("edge").and_then(Json::as_str).unwrap_or("none") {
+                    "none" => tuning::Edge::None,
+                    "rising" => tuning::Edge::Rising,
+                    "falling" => tuning::Edge::Falling,
+                    "either" => tuning::Edge::Either,
+                    other => return Err(format!("`edge` is none, rising, falling or either, not `{other}`")),
+                };
+                session.capture(Some(tuning::CaptureSettings {
+                    signals: signals.ok_or("`signals` must be numbers")?,
+                    depth,
+                    pre: args.get("pre").and_then(Json::as_u64).unwrap_or(0) as usize,
+                    every: args.get("every").and_then(Json::as_u64).unwrap_or(1) as u32,
+                    edge,
+                    trigger: args.get("trigger").and_then(Json::as_u64).unwrap_or(0) as usize,
+                    level: args.get("level").and_then(Json::as_f64).unwrap_or(0.0),
+                }))?;
                 Ok(json!({}))
             }
             "tune_stop" => {
@@ -1696,7 +1851,51 @@ fn tuning_json(session: &tuning::Session, model: &TuningInfo) -> Json {
         tuning::Status::Ended => "ended",
     };
     let fault = s.fault.map(|(code, step)| numera_sim::firmware::fault_text(code, step as f64 * model.dt));
-    json!({ "status": status, "error": s.error, "restarts": s.restarts, "fault": fault, "period": s.period, "time": s.t.back(), "parameters": parameters })
+    let capture = s.capture.as_ref().map(|c| {
+        let status = match c.status {
+            tuning::CaptureStatus::Arming => "arming",
+            tuning::CaptureStatus::Armed => "armed",
+            tuning::CaptureStatus::Triggered => "triggered",
+            tuning::CaptureStatus::Fetching => "fetching",
+            tuning::CaptureStatus::Done => "done",
+            tuning::CaptureStatus::Refused => "refused",
+        };
+        json!({ "status": status, "received": c.received(), "depth": c.settings.depth, "trigger_time": c.trigger_time })
+    });
+    json!({ "status": status, "error": s.error, "restarts": s.restarts, "fault": fault, "period": s.period, "time": s.t.back(), "parameters": parameters, "capture": capture })
+}
+
+/// The capture as far as it arrived: its signals against the time from the trigger.
+pub fn capture_figures(session: &tuning::Session) -> Vec<numera_core::plot::Figure> {
+    use numera_core::plot::{Figure, PlotKind, Series};
+    let info = session.info();
+    let s = session.state();
+    let Some(c) = s.capture.as_ref().filter(|c| c.received() > 0) else { return Vec::new() };
+    let rows: Vec<usize> = (0..c.samples.len()).filter(|k| c.samples[*k].is_some()).collect();
+    let x: Vec<f64> = rows.iter().map(|k| c.time(*k, info.dt)).collect();
+    let title = match c.trigger_time {
+        Some(t) => format!("capture: {} samples, trigger at {} s on the board", c.samples.len(), numera_core::strings::short_num(t)),
+        None => format!("capture: {} samples", c.samples.len()),
+    };
+    vec![Figure {
+        title: Some(title),
+        xlabel: Some("time from the trigger [s]".into()),
+        grid: true,
+        xlim: Some((c.time(0, info.dt), c.time(c.samples.len() - 1, info.dt))),
+        series: c
+            .settings
+            .signals
+            .iter()
+            .enumerate()
+            .map(|(j, k)| Series {
+                x: x.clone(),
+                y: rows.iter().map(|r| c.samples[*r].as_ref().map_or(f64::NAN, |v| v[j] as f64)).collect(),
+                label: Some(info.signals[*k].name.clone()),
+                kind: PlotKind::Line,
+            })
+            .collect(),
+        ..Default::default()
+    }]
 }
 
 /// The watched signals of the last `window` seconds: a plot for every scope and for all
@@ -1749,6 +1948,57 @@ pub fn tuning_figures(session: &tuning::Session, window: f64) -> Vec<numera_core
             ..Default::default()
         })
         .collect()
+}
+
+/// The FMI type of a variable, for the editor.
+fn kind_name(k: numera_sim::fmu::desc::Kind) -> &'static str {
+    use numera_sim::fmu::desc::Kind;
+    match k {
+        Kind::Real => "Real",
+        Kind::Integer => "Integer",
+        Kind::Boolean => "Boolean",
+        Kind::Other => "other",
+    }
+}
+
+/// Files that open in the model editor as a new block diagram, not as a model file.
+fn is_import_path(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.ends_with(".mo") || p.ends_with(".fmu")
+}
+
+/// `import_model {path, model?}`: a Modelica file (`.mo`, its last model that is not partial,
+/// or the one named by `model`) or an FMU (`.fmu`: the FMU block with a constant on each input
+/// and a scope on each output) as a new block diagram. Nothing is written: the result is
+/// `{model, path: null, imported: true, source, suggested_path, models, trust, warnings}`, to be
+/// shown unsaved; `suggested_path` is the `.nsim` beside the source (to offer on Save).
+fn import_model(args: &Json) -> Result<Json, String> {
+    let path = str_arg(args, "path")?;
+    let src = Path::new(path);
+    let lower = path.to_ascii_lowercase();
+    let (model, models) = if lower.ends_with(".mo") {
+        let text = std::fs::read_to_string(src).map_err(|e| format!("cannot open {path}: {e}"))?;
+        let name = args.get("model").and_then(Json::as_str).filter(|m| !m.is_empty());
+        let models = numera_sim::physical::modelica::models(&text).map_err(|e| format!("{path}: {e}"))?;
+        (numera_sim::physical::modelica::import_model(&text, name).map_err(|e| format!("{path}: {e}"))?, models)
+    } else if lower.ends_with(".fmu") {
+        (numera_sim::fmu::host_model(src)?, Vec::new())
+    } else {
+        return Err(format!("{path}: only Modelica (.mo) and FMU (.fmu) files are imported as block diagrams"));
+    };
+    let suggested = src.with_extension("nsim");
+    let source = document_path(path);
+    Ok(json!({
+        "model": model,
+        "path": Json::Null,
+        "imported": true,
+        "source": source,
+        "suggested_path": suggested.to_string_lossy(),
+        "models": models,
+        "trust": trust::status(&source),
+        "warnings": numera_sim::unknown_keys(&model),
+        "locked": false,
+    }))
 }
 
 #[cfg(test)]
@@ -2194,6 +2444,38 @@ mod tests {
     }
 
     #[test]
+    fn modelica_and_fmu_files_open_as_new_diagrams() {
+        let mut k = Kernel::new();
+        // a Modelica model: imported, not written, with the .nsim to save it as
+        let mo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/modelica_motor.mo");
+        let r = k.handle("open_model", &json!({ "path": mo })).unwrap();
+        assert_eq!(r["imported"], true);
+        assert_eq!(r["path"], Json::Null);
+        assert!(r["suggested_path"].as_str().unwrap().ends_with("modelica_motor.nsim"));
+        assert!(!Path::new(r["suggested_path"].as_str().unwrap()).exists());
+        assert_eq!(r["warnings"], json!([]));
+        let s = k.handle("simulate_model", &json!({ "model": r["model"] })).unwrap();
+        assert!(s["t"].as_array().is_some_and(|t| !t.is_empty()));
+        // an FMU: a host model with its ports wired to constants and scopes
+        let dir = std::env::temp_dir().join(format!("numera_kernel_fmu_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lag = numera_sim::parse_model(r#"{"name":"lag","dt":0.01,"t_end":2,"solver":"rk4",
+            "blocks":[{"id":"u","type":"inport","value":1},{"id":"G","type":"transfer_fn","num":[1],"den":[0.5,1]},{"id":"y","type":"outport"}],
+            "connections":[["u","G"],["G","y"]]}"#).unwrap();
+        let ex = numera_sim::fmu::export(&lag, &numera_sim::fmu::ExportOptions { binary: false, ..Default::default() }).unwrap();
+        let fmu = dir.join("lag.fmu");
+        std::fs::write(&fmu, ex.bytes).unwrap();
+        let r = k.handle("import_model", &json!({ "path": fmu.to_string_lossy() })).unwrap();
+        let m = &r["model"];
+        assert_eq!(m["blocks"][0]["type"], "fmu");
+        assert_eq!(m["connections"], json!([["u", "fmu"], ["fmu", "y"]]));
+        assert_eq!(m["dt"], 0.01);
+        let e = k.handle("import_model", &json!({ "path": "notes.txt" })).unwrap_err();
+        assert!(e.contains(".mo") && e.contains(".fmu"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn library_blocks_open_simulate_and_save() {
         let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // opening enters the folder
         let mut k = Kernel::new();
@@ -2320,6 +2602,39 @@ mod tests {
         let mut none = model.clone();
         none.as_object_mut().unwrap().remove("linearization");
         assert!(k.handle("linearize_model", &json!({ "model": none })).unwrap_err().contains("linearization point"));
+    }
+
+    #[test]
+    fn linearize_model_sweeps_parameters_and_chart_states() {
+        let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // opening enters the folder
+        let mut k = Kernel::new();
+        let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nsim");
+        let mut model = k.handle("open_model", &json!({ "path": ex })).unwrap()["model"].clone();
+        for b in model["blocks"].as_array_mut().unwrap() {
+            if b["id"] == "controller" {
+                b["kp"] = json!("Kp");
+            }
+        }
+        model["init"] = json!("Kp = 0.08; gains = [0.02 0.08];");
+        let sweep = json!({ "params": { "Kp": "gains", "dummy": [1, 2] } });
+        let r = k.handle("linearize_model", &json!({ "model": model, "op": "trim", "name": "Ls", "sweep": sweep })).unwrap();
+        let pts = r["sweep"]["points"].as_array().unwrap();
+        assert_eq!(pts.len(), 4);
+        assert_eq!(pts[1]["label"], json!("Kp = 0.08, dummy = 1"));
+        assert_eq!(pts[1]["values"], json!([0.08, 1.0]));
+        assert_eq!(r["sweep"]["names"], json!(["Kp", "dummy"]));
+        // the margins of the plain linearization at the same Kp
+        let pm = pts[1]["margins"]["pm"].as_f64().unwrap();
+        assert!((pm - 96.2).abs() < 0.5, "{pm}");
+        assert_ne!(pts[0]["margins"]["pm"], pts[1]["margins"]["pm"]);
+        let svg = r["figure"].as_str().unwrap();
+        assert!(svg.starts_with("<svg") && svg.contains("Kp = 0.02, dummy = 2"), "{svg}");
+        let v = k.handle("eval", &json!({ "code": "disp(numel(Ls))" })).unwrap();
+        assert!(v.to_string().contains('4'), "{v}");
+        // errors: no values, no charts
+        let bad = json!({ "params": { "Kp": "[]" } });
+        assert!(k.handle("linearize_model", &json!({ "model": model, "sweep": bad })).unwrap_err().contains("values of Kp"));
+        assert!(k.handle("linearize_model", &json!({ "model": model, "sweep": "charts" })).unwrap_err().contains("no charts"));
     }
 
     #[test]

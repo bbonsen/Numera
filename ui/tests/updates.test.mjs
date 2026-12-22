@@ -24,3 +24,48 @@ test("what a check reports", () => {
   assert.equal(U.resultText({ available: true, version: "0.8.0", current: "0.7.0" }), null);
   assert.match(U.resultText({ available: false, disabled: "No key.", page: "https://x" }), /^No key\. Download new versions from https:\/\/x\.$/);
 });
+
+test("a copy that cannot install an update still hears of it", () => {
+  const t = U.resultText({ available: false, newer: "0.8.0", disabled: "Installed from a .deb …", page: "https://x" });
+  assert.equal(t, "Numera 0.8.0 is available. Installed from a .deb … Download new versions from https://x.");
+  // the page is not named twice
+  assert.equal(U.resultText({ available: false, disabled: "Get it from https://x.", page: "https://x" }), "Get it from https://x.");
+});
+
+test("versions compare as semver", () => {
+  const c = U.compareVersions;
+  assert.ok(c("0.7.0", "0.6.0") > 0);
+  assert.ok(c("v0.10.0", "0.9.9") > 0);
+  assert.ok(c("1.0.0", "1.0.0-rc.1") > 0);
+  assert.ok(c("1.0.0-rc.10", "1.0.0-rc.9") > 0);
+  assert.ok(c("1.0.0-beta", "1.0.0-alpha.3") > 0);
+  assert.ok(c("1.0.0-alpha.1", "1.0.0-alpha") > 0);
+  assert.equal(c("0.6.0+build.5", "v0.6.0"), 0);
+});
+
+const RELEASES = [
+  { tag_name: "v0.9.0-rc.1", prerelease: true, body: "rc" },
+  { tag_name: "v0.8.0", body: "eight" },
+  { tag_name: "v0.7.1", body: "seven-one" },
+  { tag_name: "v0.8.0-rc.1", prerelease: true, body: "eight rc" },
+  { tag_name: "v0.7.0", body: "seven" },
+  { tag_name: "v0.8.1", draft: true, body: "draft" },
+  { tag_name: "v0.6.0", body: "six" },
+];
+
+test("What's New lists the versions skipped, newest first", () => {
+  const tags = (from, to) => U.releasesBetween(RELEASES, from, to).map((r) => r.tag_name);
+  assert.deepEqual(tags("0.6.0", "0.8.0"), ["v0.8.0", "v0.7.1", "v0.7.0"]); // no pre-releases, no drafts
+  assert.deepEqual(tags("0.7.1", "0.8.0"), ["v0.8.0"]);
+  assert.deepEqual(tags(null, "0.7.1"), ["v0.7.1"]); // Help ▸ What's New: this version only
+  // a pre-release user sees pre-releases too
+  assert.deepEqual(tags("0.8.0", "0.9.0-rc.1"), ["v0.9.0-rc.1"]);
+  assert.deepEqual(U.releasesBetween(undefined, "0.6.0", "0.8.0"), []);
+});
+
+test("What's New follows an update only", () => {
+  assert.equal(U.updatedSince(null, "0.8.0"), false); // first start, or before this existed
+  assert.equal(U.updatedSince("0.8.0", "0.8.0"), false);
+  assert.equal(U.updatedSince("0.7.0", "0.8.0"), true);
+  assert.equal(U.updatedSince("0.9.0", "0.8.0"), false); // went back by hand
+});

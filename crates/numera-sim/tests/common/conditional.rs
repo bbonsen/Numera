@@ -132,6 +132,33 @@ pub const DELAYS_IN_CONDITIONAL: &str = r#"{"name":"conddelay","dt":0.01,"t_end"
  {"id":"h","type":"outport"},{"id":"f","type":"outport"},{"id":"tr","type":"outport"}],
  "connections":[["r","held:1"],["p","held:2"],["r","fresh:1"],["p","fresh:2"],["r","trig:1"],["q","trig:2"],["held","h"],["fresh","f"],["trig","tr"]]}"#;
 
+/// A chart (counting its executions), a script with state (summing its input) and a
+/// derivative block in an enabled subsystem that resets its states, and the same in a
+/// triggered subsystem.
+pub const USER_IN_CONDITIONAL: &str = r#"{"name":"condusr","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
+ {"id":"r","type":"ramp","slope":1},
+ {"id":"p","type":"pulse","period":2,"duty":0.5},
+ {"id":"q","type":"pulse","period":0.25,"duty":0.5},
+ {"id":"en","type":"subsystem","control":"enabled","reset_states":true,"blocks":[INNER]},
+ {"id":"tg","type":"subsystem","control":"triggered","blocks":[INNER]},
+ {"id":"ne","type":"outport"},{"id":"se","type":"outport"},{"id":"de","type":"outport"},
+ {"id":"nt","type":"outport"},{"id":"st","type":"outport"},{"id":"dt","type":"outport"}],
+ "connections":[["r","en:1"],["p","en:2"],["r","tg:1"],["q","tg:2"],
+  ["en:1","ne"],["en:2","se"],["en:3","de"],["tg:1","nt"],["tg:2","st"],["tg:3","dt"]]}"#;
+
+/// The blocks inside the subsystems of [`USER_IN_CONDITIONAL`].
+pub const USER_INNER: &str = r#"{"id":"u","type":"inport"},
+   {"id":"c","type":"chart","outputs":["n"],"ts":0.1,"states":[{"name":"A","entry":"n = 0;","during":"n = n + 1;"}]},
+   {"id":"s","type":"script","inputs":["u"],"outputs":["y"],"state":{"acc":0},"ts":0.1,"code":"acc = acc + u; y = acc;"},
+   {"id":"d","type":"derivative"},
+   {"id":"n","type":"outport"},{"id":"y","type":"outport"},{"id":"dy","type":"outport"}],
+  "connections":[["u","s"],["u","d"],["c","n"],["s","y"],["d","dy"]"#;
+
+/// [`USER_IN_CONDITIONAL`] with its subsystems filled in.
+pub fn user_in_conditional() -> String {
+    USER_IN_CONDITIONAL.replace("INNER]}", &format!("{USER_INNER}]}}"))
+}
+
 /// Bus types: `Motion` (speed, pos of width 2) nested in `Status` with an int8, a boolean and
 /// a single element; a nonvirtual Status bus into a subsystem with a typed inport and out of
 /// a typed top-level outport (a C struct); a typed top-level inport of type Motion.

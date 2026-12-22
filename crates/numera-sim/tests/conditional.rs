@@ -228,6 +228,41 @@ fn transport_delays_in_conditional_subsystems() {
 }
 
 #[test]
+fn charts_scripts_and_derivatives_in_conditional_subsystems() {
+    for solver in SOLVERS {
+        let r = sim(&with_solver(&user_in_conditional(), solver));
+        let tol = if solver == "rk4" || solver == "euler" { 1e-9 } else { 0.02 };
+        let near = |n: &str, t: f64, v: f64| {
+            let got = at(&r, n, t);
+            assert!((got - v).abs() <= tol, "{solver}: {n}({t}) = {got}, expected {v}");
+        };
+        // enabled on [0, 1) and [2, 3), its states reset at t = 2: the chart is entered at
+        // t = 0 and counts every 0.1 s, held while disabled, entered again at t = 2
+        near("ne", 0.95, 9.0);
+        near("ne", 1.5, 9.0);
+        near("ne", 2.0, 0.0);
+        near("ne", 2.55, 5.0);
+        // the script sums the ramp at 0, 0.1, …: 4.5 at 0.9; from 2.0 again: 13.5 at 2.5
+        near("se", 0.95, 4.5);
+        near("se", 1.5, 4.5);
+        near("se", 2.55, 13.5);
+        // the derivative: 0 at the first point, then 1; held; 0 again at the reset
+        near("de", 0.5, 1.0);
+        near("de", 1.5, 1.0);
+        near("de", 2.5, 1.0);
+        // triggered at 0.25, 0.5, …: the chart runs once per event (entered at the first)
+        near("nt", 0.3, 0.0);
+        near("nt", 1.1, 3.0);
+        // the script sums the ramp at the events: 0.25 + 0.5 + 0.75 + 1
+        near("st", 1.1, 2.5);
+        // the derivative between events: (u − u_prev) / (t − t_prev)
+        near("dt", 0.3, 0.0);
+        near("dt", 1.1, 1.0);
+    }
+    assert_eq!(at(&sim(&with_solver(&user_in_conditional(), "rk4")), "de", 2.0), 0.0);
+}
+
+#[test]
 fn typed_buses_convert_their_elements_and_check_their_ports() {
     let r = sim(&with_solver(TYPED_BUS, "rk4"));
     for (k, &t) in r.t.iter().enumerate() {
@@ -283,9 +318,9 @@ fn bus_type_errors_are_clear() {
 
 #[test]
 fn conditional_subsystem_errors_are_clear() {
-    let m = TRIGGERED.replace(r#"{"id":"d","type":"unit_delay"},{"id":"n","type":"outport"},{"id":"sample""#, r#"{"id":"d","type":"derivative"},{"id":"n","type":"outport"},{"id":"sample""#);
+    let m = user_in_conditional().replace(r#""ts":0.1,"states""#, r#""exact":true,"ts":0.1,"states""#);
     let e = Compiled::new(&parse_model(&with_solver(&m, "rk4")).unwrap()).unwrap_err();
-    assert!(e.contains("cnt/d") && e.contains("derivative"), "{e}");
+    assert!(e.contains("en/c") && e.contains("exact triggers"), "{e}");
     let e = Compiled::new(&parse_model(&with_solver(&IF_MERGE.replace("u1 < -0.5", "u2 < -0.5"), "rk4")).unwrap()).unwrap_err();
     assert!(e.contains("condition 2") && e.contains("u1"), "{e}");
     // the enable input is a port after the data inputs
@@ -295,7 +330,7 @@ fn conditional_subsystem_errors_are_clear() {
 
 #[test]
 fn models_with_new_blocks_round_trip_through_json() {
-    for m in [ENABLED, TRIGGERED, FUNCTION_CALL, IF_MERGE, BUS, TYPED_BUS, TRIGGERED_CONTINUOUS, DELAYS_IN_CONDITIONAL] {
+    for m in [ENABLED, TRIGGERED, FUNCTION_CALL, IF_MERGE, BUS, TYPED_BUS, TRIGGERED_CONTINUOUS, DELAYS_IN_CONDITIONAL, &user_in_conditional()] {
         let a = parse_model(&with_solver(m, "rk4")).unwrap();
         let text = serde_json::to_string(&a).unwrap();
         let b = parse_model(&text).unwrap();

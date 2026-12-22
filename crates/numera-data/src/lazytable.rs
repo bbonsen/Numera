@@ -103,7 +103,8 @@ enum Step {
     Where { f: Rc<Function>, uses: Option<Vec<String>>, preds: Vec<Pred> },
     Select(Vec<String>),
     Head(usize),
-    Group { by: Vec<String>, methods: Vec<String>, data: Vec<String> },
+    /// `bins`: time bins of the grouping columns (empty: none; see `Table::with_time_bins`).
+    Group { by: Vec<String>, bins: Vec<String>, methods: Vec<String>, data: Vec<String> },
     /// `sortrows`: (column, descending) keys.
     Sort(Vec<(String, bool)>),
     Tail(usize),
@@ -143,6 +144,9 @@ pub struct LazyTable {
     file: Schema,
     steps: Vec<Step>,
 }
+
+/// Where `writetable(L, file)` sends each finished chunk.
+type ChunkSink<'a> = &'a mut dyn FnMut(&Table) -> Result<()>;
 
 /// What the planner decided: what to read, and how much of it.
 struct Plan {
@@ -220,8 +224,8 @@ impl LazyTable {
                     let idx: Vec<usize> = cols.iter().filter_map(|c| s.index(c).ok()).collect();
                     Schema { names: idx.iter().map(|&i| s.names[i].clone()).collect(), numeric: idx.iter().map(|&i| s.numeric[i]).collect() }
                 }
-                Step::Group { by, methods, data } => {
-                    let mut names = by.clone();
+                Step::Group { by, bins, methods, data } => {
+                    let mut names = binned_names(by, bins);
                     let mut numeric: Vec<bool> = by.iter().map(|b| s.index(b).map(|i| s.numeric[i]).unwrap_or(true)).collect();
                     names.push("GroupCount".into());
                     numeric.push(true);
@@ -254,7 +258,7 @@ impl LazyTable {
         let g = self.split();
         match (self.steps.get(g), self.steps.get(g + 1)) {
             (None, _) => (Sink::All, 0),
-            (Some(Step::Group { by, methods, data }), _) => (Sink::Group(Box::new(Agg::new(by, methods, data))), 1),
+            (Some(Step::Group { by, bins, methods, data }), _) => (Sink::Group(Box::new(Agg::new(by, bins, methods, data))), 1),
             (Some(Step::Sort(keys)), Some(Step::Head(n))) => (Sink::Top(keys.clone(), *n), 2),
             (Some(Step::Sort(_)), _) => (Sink::All, 0),
             (Some(Step::Tail(n)), _) => (Sink::Last(*n), 1),
@@ -410,11 +414,19 @@ impl LazyTable {
 
     /// Run the plan: the result table, or only its number of rows.
     fn run(&self, it: &mut Interpreter, count_only: bool) -> Result<(Option<Table>, usize)> {
+        self.run_each(it, count_only, None)
+    }
+
+    /// Run the plan; with `each`, rows that need no later step go to it a chunk at a time
+    /// instead of being kept (`writetable(L, file)`), and the result is None.
+    fn run_each(&self, it: &mut Interpreter, count_only: bool, mut each: Option<ChunkSink>) -> Result<(Option<Table>, usize)> {
         let plan = self.plan()?;
         let g = self.split();
         let (stream, rest) = self.steps.split_at(g);
         let (mut sink, used) = self.sink();
         let count_only = count_only && rest.is_empty();
+        // chunks can go straight out when nothing after the streamed steps needs them all
+        let streaming = each.is_some() && rest.is_empty() && matches!(sink, Sink::All);
         let select = if self.parquet { None } else { plan.read.clone() };
         let mut chunks = crate::lazy::Chunks::open_groups(&self.path, self.size, plan.read.as_deref(), select, plan.groups.map(|(k, _)| k))?;
         let mut seen = vec![0usize; stream.len()];
@@ -437,6 +449,12 @@ impl LazyTable {
             match &mut sink {
                 Sink::Group(a) => a.add(&t)?,
                 Sink::All if count_only => count += t.nrows(),
+                Sink::All if streaming => {
+                    count += t.nrows();
+                    if t.nrows() > 0 || count == 0 {
+                        (each.as_mut().expect("streaming"))(&t)?;
+                    }
+                }
                 sink => {
                     match &mut out {
                         None => out = Some(t),
@@ -461,7 +479,7 @@ impl LazyTable {
                 break;
             }
         }
-        if count_only {
+        if count_only || streaming {
             return Ok((None, count));
         }
         let mut t = match sink {
@@ -480,6 +498,11 @@ impl LazyTable {
             t.units = self.units();
         }
         let n = t.nrows();
+        // a plan that needed every row: what was kept goes out at once
+        if let Some(f) = each {
+            f(&t)?;
+            return Ok((None, n));
+        }
         Ok((Some(t), n))
     }
 
@@ -508,12 +531,13 @@ impl LazyTable {
             Step::Join { right, keys, left } => {
                 format!("{} with a {}×{} table on {}", if *left { "join" } else { "innerjoin" }, right.nrows(), right.ncols(), keys.join(", "))
             }
-            Step::Group { by, methods, data } => {
+            Step::Group { by, bins, methods, data } => {
                 let m: Vec<&str> = methods.iter().map(String::as_str).filter(|m| *m != "count").collect();
+                let by = binned_names(by, bins).join(", ");
                 if m.is_empty() || data.is_empty() {
-                    format!("groupsummary by {}: counts", by.join(", "))
+                    format!("groupsummary by {by}: counts")
                 } else {
-                    format!("groupsummary by {}: {} of {}", by.join(", "), m.join(", "), data.join(", "))
+                    format!("groupsummary by {by}: {} of {}", m.join(", "), data.join(", "))
                 }
             }
         }
@@ -793,7 +817,8 @@ fn apply(it: &mut Interpreter, step: &Step, t: Table) -> Result<Table> {
         Step::Tail(n) => t.tail(*n),
         Step::Sort(keys) => sort_rows(&t, keys)?,
         Step::Join { right, keys, left } => t.join(right, keys, *left)?,
-        Step::Group { by, methods, data } => {
+        Step::Group { by, bins, methods, data } => {
+            let (t, by) = t.with_time_bins(by, bins)?;
             let b: Vec<usize> = by.iter().map(|c| t.col_index(c)).collect::<Result<_>>()?;
             let d: Vec<usize> = data.iter().map(|c| t.col_index(c)).collect::<Result<_>>()?;
             t.group_summary(&b, methods, &d)?
@@ -903,6 +928,7 @@ impl Acc {
 /// `groupsummary` a chunk at a time.
 struct Agg {
     by: Vec<String>,
+    bins: Vec<String>,
     methods: Vec<String>,
     data: Vec<String>,
     index: HashMap<Vec<KeyPart>, usize>,
@@ -910,24 +936,31 @@ struct Agg {
     count: Vec<f64>,
     acc: Vec<Vec<Acc>>,
     median: bool,
+    /// The units of the columns read, for the result's units.
+    units: std::collections::BTreeMap<String, numera_core::units::Unit>,
 }
 
 impl Agg {
-    fn new(by: &[String], methods: &[String], data: &[String]) -> Agg {
+    fn new(by: &[String], bins: &[String], methods: &[String], data: &[String]) -> Agg {
         Agg {
             by: by.to_vec(),
+            bins: bins.to_vec(),
             methods: methods.to_vec(),
             data: data.to_vec(),
             index: HashMap::new(),
             keys: None,
             count: vec![],
             acc: vec![],
+            units: Default::default(),
             median: methods.iter().any(|m| m == "median"),
         }
     }
 
     fn add(&mut self, t: &Table) -> Result<()> {
-        let by: Vec<usize> = self.by.iter().map(|c| t.col_index(c)).collect::<Result<_>>()?;
+        // time bins first: a chunk's times become the start of their hour, day, …
+        let (binned, names) = t.with_time_bins(&self.by, &self.bins)?;
+        let t = &binned;
+        let by: Vec<usize> = names.iter().map(|c| t.col_index(c)).collect::<Result<_>>()?;
         let mut data: Vec<&[f64]> = Vec::new();
         for name in &self.data {
             match &t.cols[t.col_index(name)?] {
@@ -937,6 +970,9 @@ impl Agg {
                         .hint("leave it out of the data columns, or group by it"))
                 }
             }
+        }
+        for (k, u) in &t.units {
+            self.units.entry(k.clone()).or_insert_with(|| u.clone());
         }
         let mut new_rows = Vec::new();
         for r in 0..t.nrows() {
@@ -970,7 +1006,8 @@ impl Agg {
     }
 
     fn finish(self) -> Result<Table> {
-        let keys = self.keys.unwrap_or_else(|| Table { names: self.by.clone(), cols: self.by.iter().map(|_| Column::Num(vec![])).collect(), units: Default::default() });
+        let names = binned_names(&self.by, &self.bins);
+        let keys = self.keys.unwrap_or_else(|| Table { cols: names.iter().map(|_| Column::Num(vec![])).collect(), names, units: Default::default() });
         let mut names = keys.names.clone();
         let mut cols = keys.cols.clone();
         names.push("GroupCount".into());
@@ -982,10 +1019,22 @@ impl Agg {
             }
         }
         // in the order groupsummary gives: by the group keys
-        let t = Table::new(names, cols)?;
+        let mut t = Table::new(names, cols)?;
+        t.units = numera_core::data::summary_units(&self.units, &self.by, &self.methods, &self.data);
         let order: Vec<(usize, bool)> = (0..self.by.len()).map(|c| (c, false)).collect();
         Ok(t.sort_by(&order))
     }
+}
+
+/// The grouping column names after time bins (`hour_time` for `time` binned by hour).
+fn binned_names(by: &[String], bins: &[String]) -> Vec<String> {
+    by.iter()
+        .enumerate()
+        .map(|(k, c)| match bins.get(if bins.len() == 1 { 0 } else { k }).map(|u| u.trim().to_lowercase()) {
+            Some(u) if u != "none" => format!("{}_{c}", u.trim_end_matches('s')),
+            _ => c.clone(),
+        })
+        .collect()
 }
 
 /// The n of head(L, n) and tail(L, n) (5 when left out).
@@ -1167,9 +1216,42 @@ pub fn register(it: &mut Interpreter) {
     extend(it, "colnames", "colnames(L) of a lazy table, without reading", |_, l, _, _| Ok(vec![Value::Str(l.schema().names.join(", "))]));
     extend(
         it,
+        "writetable",
+        "writetable(L, \"out.csv\") on a lazy table runs its plan and writes the rows a chunk at a time (CSV, TSV, Parquet, Arrow), so the\n  result never has to fit in memory; .xlsx and .mat files are written whole",
+        |it, l, a, _| {
+            let path = a.get(1).and_then(Value::text).ok_or_else(|| Error::msg("give writetable(L, \"file.csv\")"))?.to_string();
+            let delim = match (a.get(2).and_then(Value::text), a.get(3).and_then(Value::text)) {
+                (Some(k), Some(d)) if k.eq_ignore_ascii_case("delimiter") => Some(match d {
+                    "tab" | "\\t" | "\t" => '\t',
+                    d if d.chars().count() == 1 => d.chars().next().expect("one char"),
+                    d => return Err(Error::msg(format!("the delimiter is one character, got \"{d}\""))),
+                }),
+                (None, _) => None,
+                _ => return Err(Error::msg("the only option is \"Delimiter\"")),
+            };
+            match crate::ChunkWriter::for_path(Path::new(&path), delim)? {
+                Some(mut w) => {
+                    l.run_each(it, false, Some(&mut |t: &Table| w.write(t)))?;
+                    w.finish()?;
+                }
+                None => {
+                    // formats written whole: gather, then the usual writetable
+                    let t = l.run(it, false)?.0.unwrap_or_default();
+                    let mut args = a;
+                    args[0] = Value::Table(Rc::new(t));
+                    let f = it.builtin_fn("writetable").ok_or_else(|| Error::msg("writetable is not available"))?;
+                    return f(it, args, 0);
+                }
+            }
+            Ok(vec![])
+        },
+    );
+    extend(
+        it,
         "groupsummary",
-        "groupsummary(L, …) on a lazy table adds a step: the file is grouped as it is read, keeping one row per group",
+        "groupsummary(L, …) on a lazy table adds a step: the file is grouped as it is read, keeping one row per group;\n  groupsummary(L, \"time\", \"hour\", \"mean\", \"x\") bins a time column by year, quarter, month, week, day, hour, minute or second",
         |_, l, a, _| {
+            let (bins, a) = numera_core::data::builtins::split_time_bins(a);
             let s = l.schema();
             let by = names_of(a.get(1).ok_or_else(|| Error::msg("give the grouping column"))?)?;
             let mut by_idx = Vec::new();
@@ -1196,7 +1278,10 @@ pub fn register(it: &mut Interpreter) {
                 }
                 None => (0..s.names.len()).filter(|c| !by_idx.contains(c) && s.numeric[*c]).map(|c| s.names[c].clone()).collect(),
             };
-            Ok(vec![object_val(l.with(Step::Group { by, methods, data }))])
+            if !bins.is_empty() && bins.len() != 1 && bins.len() != by.len() {
+                return Err(Error::msg(format!("give one time bin for all {} grouping columns or one each, got {}", by.len(), bins.len())));
+            }
+            Ok(vec![object_val(l.with(Step::Group { by, bins, methods, data }))])
         },
     );
 }

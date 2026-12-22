@@ -1,4 +1,5 @@
-//! Sparse matrices (roadmap phase 8): `Value::Sparse` holds a real matrix in compressed
+//! Sparse matrices (roadmap phase 8): `Value::Sparse` holds a real matrix (complex ones
+//! are `Value::SparseComplex`, see [`complex`]) in compressed
 //! sparse column (CSC) form, as MATLAB does.
 //!
 //! The variant is kept contained: [`SparseMatrix::dense`] builds the full matrix on first
@@ -10,6 +11,7 @@
 //! iterative solvers in [`iterative`] and the partial decompositions in [`eigs`].
 
 pub mod cmds;
+pub mod complex;
 pub mod eigs;
 pub mod eigs_gen;
 pub mod geneig;
@@ -348,7 +350,8 @@ pub fn value(s: SparseMatrix) -> Value {
 pub fn of_value(v: &Value) -> Result<Rc<SparseMatrix>> {
     match v {
         Value::Sparse(s) => Ok(s.clone()),
-        Value::Complex(_) => Err(Error::msg("sparse matrices are real in Numera; complex sparse matrices are not supported yet").hint("work with real and imaginary parts separately, or use a full matrix")),
+        Value::Complex(_) | Value::SparseComplex(_) => Err(Error::msg("this works on real matrices; complex sparse matrices are supported by + - * .* \\ ' indexing and the basic builtins")
+            .hint("split into real and imaginary parts, or use full(A)")),
         v => {
             let m = v.to_matrix()?;
             if m.is_nd() {
@@ -395,12 +398,12 @@ fn dims_error(op: &str, a: &SparseMatrix, b: (usize, usize)) -> Error {
 /// Binary operations with a sparse operand; None hands the operation to the full code
 /// (both operands are then read as full matrices).
 pub fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
+    if let Some(r) = complex::binary(op, a, b) {
+        return Some(r);
+    }
     let (sa, sb) = (matches!(a, Value::Sparse(_)), matches!(b, Value::Sparse(_)));
     if !sa && !sb {
         return None;
-    }
-    if matches!(a, Value::Complex(_)) || matches!(b, Value::Complex(_)) {
-        return Some(Err(Error::msg("sparse matrices are real in Numera; complex sparse arithmetic is not supported yet").hint("convert with full(A) first")));
     }
     // only plain numbers mix with sparse here; anything else is read as full
     let plain = |v: &Value| matches!(v, Value::Num(_) | Value::Bool(_) | Value::Sparse(_));
