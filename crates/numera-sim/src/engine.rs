@@ -1384,7 +1384,7 @@ impl Compiled {
                 }
                 if rs.hit[i] {
                     let mut st = rs.xd[od..od + n].to_vec();
-                    let ins: Vec<f64> = (0..ni).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                    let ins: Vec<f64> = (0..ni).flat_map(|p| (0..info.in_w[p]).map(move |k| (p, k))).map(|(p, k)| y[self.in_idx(i, p, k)]).collect();
                     let fired = rs.chart_fired.get(&i).cloned().unwrap_or_default();
                     let res = match rs.rt.clone() {
                         Some(rt) => {
@@ -1398,12 +1398,17 @@ impl Compiled {
                         rs.error.get_or_insert_with(|| format!("{}: {e}", b.id));
                     }
                     rs.xd[od + n..od + 2 * n].copy_from_slice(&st);
-                    for (&s, v) in self.outs[i].iter().zip(info.port_values(&st)) {
-                        rs.held[self.sig_off[s]] = v;
+                    let v = info.port_values(&st);
+                    let mut at = 0;
+                    for &s in &self.outs[i] {
+                        let r = self.sig_off[s]..self.sig_off[s] + self.sig_w[s];
+                        rs.held[r].copy_from_slice(&v[at..at + self.sig_w[s]]);
+                        at += self.sig_w[s];
                     }
                 }
                 for &s in &self.outs[i] {
-                    y[self.sig_off[s]] = rs.held[self.sig_off[s]];
+                    let r = self.sig_off[s]..self.sig_off[s] + self.sig_w[s];
+                    y[r.clone()].copy_from_slice(&rs.held[r]);
                 }
                 return;
             }
@@ -1716,8 +1721,8 @@ impl Compiled {
                             }
                             BlockKind::RateLimiter { rising, falling, .. } => {
                                 let prev = rs.xd[od + k];
-                                let ts = self.sample_time[i].unwrap_or(0.0);
-                                rate_limit(prev, u(0), falling * ts, rising * ts)
+                                let (lo, hi) = crate::rate::step_bounds(*rising, *falling, self.sample_time[i].unwrap_or(0.0));
+                                rate_limit(prev, u(0), lo, hi)
                             }
                             _ => rs.xd[od + k],
                         };
@@ -1964,7 +1969,7 @@ impl Compiled {
         let od = self.dstate_offset[i];
         let st = &rs.xd[od..od + info.size()];
         let ni = info.inputs.len();
-        let ins: Vec<f64> = (0..ni).map(|p| y[self.in_idx(i, p, 0)]).collect();
+        let ins: Vec<f64> = (0..ni).flat_map(|p| (0..info.in_w[p]).map(move |k| (p, k))).map(|(p, k)| y[self.in_idx(i, p, k)]).collect();
         let evs: Vec<f64> = (0..info.in_events.len()).map(|p| y[self.in_idx(i, ni + p, 0)]).collect();
         match &rs.rt {
             Some(rt) => match rt.try_borrow_mut() {
@@ -2236,15 +2241,7 @@ fn minmax(f: MinMaxFn, a: f64, b: f64) -> f64 {
     }
 }
 
-/// One rate-limiter sample: `prev` moved towards `u` by at most `lo..hi` (NaN `prev`: the
-/// first sample, which passes `u` through).
-pub fn rate_limit(prev: f64, u: f64, lo: f64, hi: f64) -> f64 {
-    if prev.is_nan() {
-        return u;
-    }
-    let d = u - prev;
-    prev + if d < lo { lo } else if d > hi { hi } else { d }
-}
+pub use crate::rate::rate_limit;
 
 /// Width of every signal. Propagates from sources through element-wise blocks; in a loop
 /// whose width cannot be decided, an integrator or delay without a vector `x0` is scalar.
@@ -2419,13 +2416,16 @@ fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], i
         BlockKind::Script { outputs, output_widths, .. } => {
             Some(if output_widths.is_empty() { vec![1; outputs.len()] } else { output_widths.clone() })
         }
-        BlockKind::Chart { .. } => {
+        BlockKind::Chart { inputs, sizes, .. } => {
+            let want = |p: usize| inputs.get(p).and_then(|n| sizes.get(n)).copied().unwrap_or(1);
             if let Some(k) = &known {
-                if let Some(p) = k.iter().position(|&w| w != 1) {
-                    return Err(format!("{id}: chart inputs are scalar, but input {} has width {}", p + 1, k[p]));
+                if let Some(p) = (0..k.len()).find(|&p| k[p] != 1 && k[p] != want(p)) {
+                    let what = inputs.get(p).map_or_else(|| format!("input event {}", p + 1 - inputs.len()), |n| format!("input `{n}`"));
+                    return Err(format!("{id}: {what} has {} element(s), but the chart takes {} (set its size in the chart's inputs)", k[p], want(p)));
                 }
             }
-            Some(vec![1; b.kind.n_outputs()])
+            let info = crate::chart::ChartInfo::from_block(id, &b.kind)?;
+            Some(info.port_widths())
         }
         BlockKind::TransferFn { .. } => scalar_in("a transfer function")?,
         BlockKind::PhysicalNetwork(_) | BlockKind::PhysicalTap { .. } => {

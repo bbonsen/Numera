@@ -66,3 +66,67 @@ pub const EXACT: &str = r#"{"name":"exact","dt":0.01,"t_end":0.8,"solver":"SOLVE
    {"from":"T0","to":"T1","after":0.137}]},
  {"id":"t_on","type":"outport"},{"id":"t_ev","type":"outport"},{"id":"t_tm","type":"outport"},{"id":"runs","type":"outport"}],
  "connections":[["u","e:1"],["w","e:2"],["e:1","t_on"],["e:2","t_ev"],["e:3","t_tm"],["e:4","runs"]]}"#;
+
+/// Condition junctions: leaving Idle, a path through junctions picks Pos, Neg or Small from
+/// the input (if / elseif / else, with backtracking from j2 to the last segment of j1).
+pub const JUNCTIONS: &str = r#"{"name":"junc","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
+ {"id":"u","type":"sine","frequency":0.7,"phase":0.4},
+ {"id":"c","type":"chart","inputs":["u"],"outputs":["k","n"],"ts":0.1,"state_output":true,"exact":EXACT,
+  "states":[{"name":"Idle"},{"name":"Pos"},{"name":"Neg"},{"name":"Small"}],
+  "junctions":[{"name":"j1"},{"name":"j2"}],
+  "transitions":[
+   {"from":"Idle","to":"j1","after":0.2,"action":"n = n + 1;"},
+   {"from":"j1","to":"Pos","guard":"u > 0.5","action":"k = 1;"},
+   {"from":"j1","to":"j2","guard":"u < 0","action":"k = k + 100;"},
+   {"from":"j2","to":"Neg","guard":"u < -0.5","action":"k = k - 100; k = -1;"},
+   {"from":"j1","to":"Small","action":"k = 0;"},
+   {"from":"Pos","to":"Idle","after":0.3},
+   {"from":"Neg","to":"Idle","after":0.3},
+   {"from":"Small","to":"Idle","after":0.3}]},
+ {"id":"k","type":"outport"},{"id":"n","type":"outport"},{"id":"s","type":"outport"},{"id":"uo","type":"outport"}],
+ "connections":[["u","c"],["u","uo"],["c:1","k"],["c:2","n"],["c:3","s"]]}"#;
+
+/// Graphical functions: a saturation (branches), a factorial (a loop), two outputs, one
+/// function calling another, and a guard calling one.
+pub const FUNCTIONS: &str = r#"{"name":"gfun","dt":0.01,"t_end":2,"solver":"SOLVER","blocks":[
+ {"id":"u","type":"sine","frequency":0.5},
+ {"id":"c","type":"chart","inputs":["u"],"outputs":["y1","y2","q","r","y3"],"variables":{"m":0},"params":{"gain":3},"ts":0.1,"state_output":true,
+  "functions":[
+   {"name":"sat","inputs":["x","lo","hi"],"outputs":["y"],
+    "junctions":[{"name":"a"},{"name":"b"}],
+    "transitions":[{"from":"a","to":"b","guard":"x > hi","action":"y = hi;"},
+                   {"from":"a","to":"b","guard":"x < lo","action":"y = lo;"},
+                   {"from":"a","to":"b","action":"y = x;"}]},
+   {"name":"fact","inputs":["n"],"outputs":["f"],
+    "junctions":[{"name":"s"},{"name":"loop"}],
+    "transitions":[{"from":"s","to":"loop","action":"f = 1; k = 1;"},
+                   {"from":"loop","to":"loop","guard":"k <= n","action":"f = f * k; k = k + 1;"}]},
+   {"name":"divmod","inputs":["a","b"],"outputs":["q","r"],"start":"init",
+    "junctions":[{"name":"done"},{"name":"go"},{"name":"init"}],
+    "transitions":[{"from":"init","to":"go","action":"rest = a;"},
+                   {"from":"go","to":"go","guard":"rest >= b","action":"rest = rest - b; q = q + 1;"},
+                   {"from":"go","to":"done","action":"r = rest;"}]},
+   {"name":"twice","inputs":["x"],"outputs":["y"],
+    "junctions":[{"name":"a"},{"name":"b"}],
+    "transitions":[{"from":"a","to":"b","action":"y = 2 * sat(x * gain, -0.5, 0.5);"}]}],
+  "states":[{"name":"A","during":"m = m + 1;\ny1 = sat(u * gain, -1, 1);\ny2 = fact(mod(m, 6));\n[q, r] = divmod(m + 7, 3);\ny3 = twice(u);"},
+            {"name":"B","during":"m = m + 1; y1 = -sat(u * gain, -1, 1);"}],
+  "transitions":[{"from":"A","to":"B","guard":"sat(u * gain, -1, 1) >= 1 && m > 3"},
+                 {"from":"B","to":"A","guard":"u < 0"}]},
+ {"id":"y1","type":"outport"},{"id":"y2","type":"outport"},{"id":"q","type":"outport"},{"id":"r","type":"outport"},{"id":"y3","type":"outport"},{"id":"s","type":"outport"}],
+ "connections":[["u","c"],["c:1","y1"],["c:2","y2"],["c:3","q"],["c:4","r"],["c:5","y3"],["c:6","s"]]}"#;
+
+/// Vector data: a 3-element input and output, a 4-element moving window, a vector
+/// parameter, element and whole-vector assignments, reductions.
+pub const VECTORS: &str = r#"{"name":"vecs","dt":0.01,"t_end":2,"solver":"SOLVER","blocks":[
+ {"id":"a","type":"sine","frequency":0.5},{"id":"b","type":"ramp","slope":0.5},{"id":"c0","type":"constant","value":-0.25},
+ {"id":"mx","type":"mux","inputs":3},
+ {"id":"c","type":"chart","inputs":["u"],"outputs":["y","s","hi"],"sizes":{"u":3,"y":3},
+  "variables":{"buf":[0,0,0,0],"seen":0},"params":{"w":[1,2,3]},"ts":0.1,"state_output":true,
+  "states":[{"name":"Fill","entry":"y(:) = -1;",
+             "during":"for k = numel(buf):-1:2\n  buf(k) = buf(k - 1);\nend\nbuf(1) = u(1);\ny = u .* w + buf(end);\ns = sum(buf);\nhi = max(u);\nseen = seen + 1;"},
+            {"name":"Hold","entry":"y = [s, -s, seen];","during":"y(end) = y(end) + min(buf);"}],
+  "transitions":[{"from":"Fill","to":"Hold","guard":"sum(u) > 0.8 && numel(buf) == 4"},
+                 {"from":"Hold","to":"Fill","after":0.3}]},
+ {"id":"y","type":"outport"},{"id":"s","type":"outport"},{"id":"hi","type":"outport"},{"id":"st","type":"outport"}],
+ "connections":[["a","mx:1"],["b","mx:2"],["c0","mx:3"],["mx","c"],["c:1","y"],["c:2","s"],["c:3","hi"],["c:4","st"]]}"#;

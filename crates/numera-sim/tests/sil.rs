@@ -344,6 +344,54 @@ fn generated_c_matches_simulation_state_charts() {
     }
 }
 
+/// Charts with condition junctions, graphical functions and vector data.
+#[test]
+fn generated_c_matches_simulation_junctions_functions_vectors() {
+    for solver in ["rk4", "euler"] {
+        for (tag, json) in [
+            ("junctions", JUNCTIONS.replace("SOLVER", solver).replace("EXACT", "false")),
+            ("junctions_exact", JUNCTIONS.replace("SOLVER", solver).replace("EXACT", "true")),
+            ("functions", FUNCTIONS.replace("SOLVER", solver)),
+            ("vectors", VECTORS.replace("SOLVER", solver)),
+        ] {
+            check_sil(&parse_model(&json).unwrap(), &format!("chart_{tag}_{solver}"));
+        }
+    }
+    // the C of the graphical functions and the vectors
+    let code = generate_c(&parse_model(&FUNCTIONS.replace("SOLVER", "rk4")).unwrap()).unwrap();
+    let src = &code.files[1].1;
+    assert!(src.contains("static real_t nm_cf1_divmod(real_t v_a, real_t v_b, real_t *nm_o1)"), "{src}");
+    // a function nothing calls is left out (no unused static function)
+    let code = generate_c(&parse_model(&FUNCTIONS.replace("SOLVER", "rk4").replace("y3 = twice(u);", "y3 = 0;")).unwrap()).unwrap();
+    assert!(!code.files[1].1.contains("nm_cf1_twice") && code.files[1].1.contains("nm_cf1_sat("));
+    let code = generate_c(&parse_model(&VECTORS.replace("SOLVER", "rk4")).unwrap()).unwrap();
+    assert!(code.files[1].1.contains("v_buf[4]"));
+}
+
+/// Vector chart code that C cannot express is refused at code generation, naming it.
+#[test]
+fn vector_chart_code_outside_the_c_subset_is_refused() {
+    let model = |during: &str| {
+        format!(
+            r#"{{"name":"v","dt":0.1,"t_end":1,"blocks":[{{"id":"c","type":"chart","outputs":["y"],"variables":{{"b":[1,2,3]}},"ts":0.1,
+            "states":[{{"name":"A","during":"{during}"}}]}},{{"id":"y","type":"outport"}}],"connections":[["c","y"]]}}"#
+        )
+    };
+    for (code, want) in [
+        ("b = 2; y = b(1);", "assigning a scalar to the vector `b`"),
+        ("y = b;", "using the vector `b` as a whole"),
+        ("y = b * b; ", "a matrix product"),
+        ("b = [1 2]; y = 1;", "`b` has 3 elements, but the value given has 2"),
+        ("y = b(1, 2);", "more than one index"),
+    ] {
+        let m = parse_model(&model(code)).unwrap();
+        let e = generate_c(&m).map(|_| ()).unwrap_err();
+        assert!(e.contains(want), "{code}: {e}");
+    }
+    // in range, the same code is fine
+    assert!(generate_c(&parse_model(&model("b(end) = b(1) + 1; b(:) = b .* 2; y = sum(b) + numel(b);")).unwrap()).is_ok());
+}
+
 /// Random numbers, a signal builder, a derivative, a variable delay and a limited
 /// integrator with reset; the sinks that only matter in simulation are left out of the C.
 #[test]
@@ -948,22 +996,75 @@ fn ga1_lookup_helpers_agree_bit_for_bit() {
     assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
     let out = String::from_utf8(Command::new(dir.join("l")).output().unwrap().stdout).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    let hex = |s: &str| -> f64 {
-        // %a: [-]0x1.hhhp±d
-        let (neg, s) = s.strip_prefix('-').map_or((false, s), |r| (true, r));
-        let s = s.strip_prefix("0x").unwrap();
-        let (mant, exp) = s.split_once('p').unwrap();
-        let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
-        let mut m = u64::from_str_radix(int, 16).unwrap() as f64;
-        for (k, c) in frac.chars().enumerate() {
-            m += c.to_digit(16).unwrap() as f64 / 16f64.powi(k as i32 + 1);
-        }
-        let v = m * 2f64.powi(exp.parse().unwrap());
-        if neg { -v } else { v }
-    };
     assert_eq!(out.lines().count(), want.len());
     for (line, (w1, w2)) in out.lines().zip(&want) {
         let (g1, g2) = line.split_once(' ').unwrap();
         assert_eq!((hex(g1).to_bits(), hex(g2).to_bits()), (w1.to_bits(), w2.to_bits()), "{line} against {w1:?} {w2:?}");
+    }
+}
+
+/// A number printed by C's `%a` (`[-]0x1.hhhp±d`, `nan`, `inf`).
+fn hex(s: &str) -> f64 {
+    match s {
+        "nan" | "-nan" => return f64::NAN,
+        "inf" => return f64::INFINITY,
+        "-inf" => return f64::NEG_INFINITY,
+        _ => {}
+    }
+    let (neg, s) = s.strip_prefix('-').map_or((false, s), |r| (true, r));
+    let s = s.strip_prefix("0x").unwrap();
+    let (mant, exp) = s.split_once('p').unwrap();
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    let mut m = u64::from_str_radix(int, 16).unwrap() as f64;
+    for (k, c) in frac.chars().enumerate() {
+        m += c.to_digit(16).unwrap() as f64 / 16f64.powi(k as i32 + 1);
+    }
+    let v = m * 2f64.powi(exp.parse().unwrap());
+    if neg { -v } else { v }
+}
+
+/// GA-1, third group: the rate limiter's Rust and C give the same bits, on random rates,
+/// sample times and inputs (and the first sample, with no previous output).
+#[test]
+fn ga1_rate_limiter_agrees_bit_for_bit() {
+    use numera_sim::rate::{c_rate, rate_limit, step_bounds, C_RATE};
+    let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok()) else {
+        assert!(std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler");
+        return;
+    };
+    let mut seed = 23u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let (mut calls, mut want) = (String::new(), Vec::new());
+    for case in 0..600 {
+        let (rising, falling, ts) = (next() * 20.0, -next() * 20.0, [0.001, 0.01, 0.1, 0.37][case % 4]);
+        let (lo, hi) = step_bounds(rising, falling, ts);
+        let prev = if case % 10 == 0 { f64::NAN } else { next() * 10.0 - 5.0 };
+        // inside the bounds, at them, and outside
+        let u = match case % 3 {
+            0 => prev + lo + next() * (hi - lo),
+            1 => prev + if next() < 0.5 { lo } else { hi },
+            _ => next() * 40.0 - 20.0,
+        };
+        let u = if u.is_nan() { next() } else { u };
+        let lit = |x: f64| if x.is_nan() { "NAN".to_string() } else { format!("{x:?}") };
+        calls += &format!("    printf(\"%a\\n\", (double){});\n", c_rate(&lit(prev), &lit(u), &lit(lo), &lit(hi)));
+        want.push(rate_limit(prev, u, lo, hi));
+    }
+    let program = format!(
+        "#include <stdio.h>\n#include <math.h>\n#ifdef __clang__\n#pragma STDC FP_CONTRACT OFF\n#endif\ntypedef double real_t;\n{C_RATE}\nint main(void)\n{{\n{calls}    return 0;\n}}\n"
+    );
+    let dir = std::env::temp_dir().join(format!("numera_ga1_rate_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("r.c"), program).unwrap();
+    let st = Command::new(cc).args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2", "-o"]).arg(dir.join("r")).arg(dir.join("r.c")).arg("-lm").output().unwrap();
+    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    let out = String::from_utf8(Command::new(dir.join("r")).output().unwrap().stdout).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.lines().count(), want.len());
+    for (line, w) in out.lines().zip(&want) {
+        assert_eq!(hex(line).to_bits(), w.to_bits(), "{line} against {w:?}");
     }
 }

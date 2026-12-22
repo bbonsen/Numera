@@ -4,8 +4,8 @@
 //! generated C gives the simulator's numbers bit for bit (`tests/sil.rs` compiles both on
 //! random arguments and compares them).
 //!
-//! This is the first step towards one definition per block: the other blocks' C still
-//! lives in [`crate::codegen`].
+//! This was the first step towards one definition per block ([`crate::lookup`] and
+//! [`crate::rate`] followed); the other blocks' C still lives in [`crate::codegen`].
 
 use std::f64::consts::PI;
 

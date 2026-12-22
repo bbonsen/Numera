@@ -6,7 +6,8 @@
 //! laid out in one array `y` exactly as in the simulator; vector inports and outports are
 //! arrays in the input and output structs.
 
-use crate::engine::{rate_limit, Compiled, ZcKind};
+use crate::engine::{Compiled, ZcKind};
+use crate::rate::rate_limit;
 use crate::model::{BlockKind, LogicOp, MinMaxFn, Model, Precision, Reset, Solver};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -177,14 +178,7 @@ pub fn network_helpers_c() -> &'static str {
     HELPERS_NET
 }
 
-const HELPER_RATE: &str = r#"static real_t nm_rate(real_t prev, real_t u, real_t lo, real_t hi)
-{
-    real_t d;
-    if (isnan(prev)) return u;
-    d = u - prev;
-    return prev + (d < lo ? lo : (d > hi ? hi : d));
-}
-"#;
+const HELPER_RATE: &str = crate::rate::C_RATE;
 
 const HELPER_DELAY: &str = r#"static real_t nm_delay(double s, const real_t *buf, int n, double dt, real_t initial)
 {
@@ -548,6 +542,11 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     }
     // replaced by the helper functions the code uses
     let _ = writeln!(s, "{HELPERS_MARK}");
+    for (&i, info) in charts_sorted(&c) {
+        if !info.funcs.is_empty() {
+            let _ = writeln!(s, "{}", crate::chart::emit_c_functions(info, &model.blocks[i].id, &format!("nm_cf{i}_"))?);
+        }
+    }
     for (i, n) in &nets {
         let _ = write!(s, "\n{}", n.c_functions(&format!("N{i}")));
     }
@@ -749,10 +748,8 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             }
             BlockKind::Chart { .. } => {
                 let info = &c.charts[&i];
-                let ni = info.inputs.len();
-                let ins: Vec<String> = (0..ni).map(|p| u(p, 0)).collect();
-                let evs: Vec<String> = (0..info.in_events.len()).map(|p| u(ni + p, 0)).collect();
-                let outs: Vec<String> = c.outs[i].iter().map(|&sg| format!("H[{}]", c.sig_off[sg])).collect();
+                let (ins, evs) = chart_ins(&c, i);
+                let outs: Vec<usize> = c.outs[i].iter().map(|&sg| c.sig_off[sg]).collect();
                 let mut when = vec![format!("K % {}UL == 0", div[i])];
                 if info.exact {
                     when.push(format!("CHF{i}"));
@@ -767,10 +764,12 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 let _ = writeln!(s, "    {{
     CX{i} = 1;");
                 let fired = |j: usize| format!("CF{i}[{j}]");
-                let _ = write!(s, "{}", crate::chart::emit_c(info, &b.id, od, &ins, &evs, &fired, &outs, 1)?);
+                let _ = write!(s, "{}", crate::chart::emit_c(info, &b.id, od, &ins, &evs, &fired, &outs, &format!("nm_cf{i}_"), 1)?);
                 let _ = writeln!(s, "    }}");
                 for &sg in &c.outs[i] {
-                    let _ = writeln!(s, "    y[{0}] = H[{0}];", c.sig_off[sg]);
+                    for k in 0..c.sig_w[sg] {
+                        let _ = writeln!(s, "    y[{0}] = H[{0}];", c.sig_off[sg] + k);
+                    }
                 }
                 continue;
             }
@@ -995,8 +994,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                         }
                         BlockKind::RateLimiter { rising, falling, .. } => {
                             let ts = c.sample_time[i].unwrap_or(0.0);
-                            let rate = |key: &str, v: f64| if tuning.is_some() { format!("{} * {}", par.one(key, v), c_num(ts)) } else { c_num(v * ts) };
-                            format!("nm_rate(XD[{}], {}, {}, {})", od + k, u(0, k), rate("falling", *falling), rate("rising", *rising))
+                            let (lo, hi) = crate::rate::step_bounds(*rising, *falling, ts);
+                            let rate = |key: &str, v: f64, folded: f64| if tuning.is_some() { format!("{} * {}", par.one(key, v), c_num(ts)) } else { c_num(folded) };
+                            crate::rate::c_rate(&format!("XD[{}]", od + k), &u(0, k), &rate("falling", *falling, lo), &rate("rising", *rising, hi))
                         }
                         _ => format!("XD[{}]", od + k),
                     };
@@ -1220,7 +1220,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let (ins, evs) = chart_ins(&c, i);
             let _ = writeln!(s, "        {{
             real_t z[{}];", info.triggers.len().max(1));
-            let _ = write!(s, "{}", crate::chart::emit_c_triggers(info, &model.blocks[i].id, c.dstate_offset[i], &ins, &evs, "z", 3)?);
+            let _ = write!(s, "{}", crate::chart::emit_c_triggers(info, &model.blocks[i].id, c.dstate_offset[i], &ins, &evs, "z", &format!("nm_cf{i}_"), 3)?);
             for (n, trig) in info.triggers.iter().enumerate() {
                 let prev = format!("CZ{i}[{n}]");
                 let z = format!("z[{n}]");
@@ -1327,7 +1327,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         let info = &c.charts[&i];
         let (ins, evs) = chart_ins(&c, i);
         let _ = writeln!(s, "    /* {}: trigger values after the step */", model.blocks[i].id);
-        let _ = write!(s, "{}", crate::chart::emit_c_triggers(info, &model.blocks[i].id, c.dstate_offset[i], &ins, &evs, &format!("CZ{i}"), 1)?);
+        let _ = write!(s, "{}", crate::chart::emit_c_triggers(info, &model.blocks[i].id, c.dstate_offset[i], &ins, &evs, &format!("CZ{i}"), &format!("nm_cf{i}_"), 1)?);
     }
     let _ = writeln!(s, "    derivatives(X, y, k1);");
     match model.solver {
@@ -1466,7 +1466,7 @@ fn charts_sorted(c: &Compiled) -> impl Iterator<Item = (&usize, &crate::chart::C
 fn chart_ins(c: &Compiled, i: usize) -> (Vec<String>, Vec<String>) {
     let info = &c.charts[&i];
     let ni = info.inputs.len();
-    let ins = (0..ni).map(|p| format!("y[{}]", c.in_idx(i, p, 0))).collect();
+    let ins = (0..ni).flat_map(|p| (0..info.in_w[p]).map(move |k| format!("y[{}]", c.in_idx(i, p, k)))).collect();
     let evs = (0..info.in_events.len()).map(|p| format!("y[{}]", c.in_idx(i, ni + p, 0))).collect();
     (ins, evs)
 }
@@ -1525,7 +1525,7 @@ fn script_c(c: &Compiled, i: usize, div: &[u64], par: &Params) -> Result<String,
     let voids: String = known.iter().map(|n| format!("(void)v_{n}; ")).collect();
     let _ = writeln!(s, "{pad}    {}", voids.trim_end());
     let stmts = crate::script::parse(code, &format!("{id}: code"))?;
-    crate::script::CTranslator { known: &known, what: id }.block(&stmts, ind + 1, &mut s)?;
+    crate::script::CTranslator::scalar(&known, id).block(&stmts, ind + 1, &mut s)?;
     for (p, n) in outputs.iter().enumerate() {
         let at = c.sig_off[c.outs[i][p]];
         if sampled {

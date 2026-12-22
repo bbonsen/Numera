@@ -151,3 +151,120 @@ fn the_traffic_light_example_cycles_flashes_at_night_and_resumes() {
     assert_eq!(lights(20.9), [0.0, 0.0, 1.0, 0.0]);
     assert_eq!(lights(21.0), [0.0, 1.0, 0.0, 0.0]);
 }
+
+#[test]
+fn junction_paths_branch_on_guards_backtrack_and_run_their_actions_once() {
+    for (solver, exact) in [("rk4", "false"), ("dopri45", "true")] {
+        let r = sim(&JUNCTIONS.replace("SOLVER", solver).replace("EXACT", exact));
+        let (s, k, n, u) = (&r.signals["s"], &r.signals["k"], &r.signals["n"], &r.signals["uo"]);
+        let mut left = 0;
+        for j in 1..r.t.len() {
+            if s[j - 1] == 1.0 && s[j] != 1.0 {
+                left += 1;
+                // the state and k follow the input when Idle was left
+                let (want_s, want_k) = if u[j] > 0.5 {
+                    (2.0, 1.0)
+                } else if u[j] < -0.5 {
+                    (3.0, -1.0)
+                } else {
+                    (4.0, 0.0)
+                };
+                assert_eq!((s[j], k[j]), (want_s, want_k), "{solver} t = {}: u = {}", r.t[j], u[j]);
+                // the action of the first segment ran once per path taken, not per path tried
+                assert_eq!(n[j], left as f64, "{solver} t = {}", r.t[j]);
+            }
+        }
+        assert!(left >= 5, "{solver}: Idle left {left} times");
+        // all three branches were taken
+        for st in [2.0, 3.0, 4.0] {
+            assert!(s.contains(&st), "{solver}: state {st} never active");
+        }
+    }
+}
+
+#[test]
+fn graphical_functions_branch_loop_return_two_outputs_and_call_each_other() {
+    let json = FUNCTIONS.replace("SOLVER", "rk4");
+    assert_eq!(unknown_keys(&serde_json::from_str(&json).unwrap()), Vec::<String>::new());
+    let r = sim(&json);
+    let sat = |x: f64, lo: f64, hi: f64| if x > hi { hi } else if x < lo { lo } else { x };
+    let fact = |n: f64| (1..=n as u64).product::<u64>() as f64;
+    let mut seen_b = false;
+    for j in 1..r.t.len() {
+        let t = r.t[j];
+        // outputs are held from the last hit: check right after the hits
+        if ((t * 10.0).round() - t * 10.0).abs() > 1e-9 || r.signals["s"][j] != 1.0 {
+            seen_b |= r.signals["s"][j] == 2.0;
+            continue;
+        }
+        let u = (std::f64::consts::PI * t).sin();
+        let m = (t * 10.0).round() + 1.0; // during runs at every hit after the first
+        if seen_b {
+            continue; // m no longer follows the time once B has run
+        }
+        assert!((r.signals["y1"][j] - sat(3.0 * u, -1.0, 1.0)).abs() < 1e-12, "t = {t}");
+        assert_eq!(r.signals["y2"][j], fact((m - 1.0) % 6.0), "t = {t}");
+        assert_eq!((r.signals["q"][j], r.signals["r"][j]), (((m - 1.0 + 7.0) / 3.0).floor(), (m - 1.0 + 7.0) % 3.0), "t = {t}");
+        assert!((r.signals["y3"][j] - 2.0 * sat(3.0 * u, -0.5, 0.5)).abs() < 1e-12, "t = {t}");
+    }
+    // the guard calling sat moved the chart to B
+    assert!(seen_b);
+}
+
+#[test]
+fn vector_chart_data_keeps_its_elements() {
+    let r = sim(&VECTORS.replace("SOLVER", "rk4"));
+    for name in ["y[1]", "y[2]", "y[3]", "s", "hi", "st"] {
+        assert_eq!(r.signals[name].len(), r.t.len(), "{name}");
+    }
+    // at t = 0.3 (still Fill; during ran at 0.1, 0.2, 0.3): buf holds a at 0.3, 0.2, 0.1 and 0
+    let a = |t: f64| (std::f64::consts::PI * t).sin();
+    let j = r.t.iter().position(|&t| (t - 0.3).abs() < 1e-9).unwrap();
+    assert_eq!(r.signals["st"][j], 1.0);
+    let s: f64 = [0.3, 0.2, 0.1].iter().map(|&t| a(t)).sum();
+    assert!((r.signals["s"][j] - s).abs() < 1e-12, "s = {} (want {s})", r.signals["s"][j]);
+    assert!((r.signals["y[1]"][j] - a(0.3)).abs() < 1e-12);
+    assert!((r.signals["y[2]"][j] - 2.0 * 0.15).abs() < 1e-12);
+    assert!((r.signals["y[3]"][j] + 0.75).abs() < 1e-12);
+    assert!((r.signals["hi"][j] - a(0.3)).abs() < 1e-12);
+    // before the first during: the entry filled y with -1
+    assert_eq!((r.signals["y[1]"][0], r.signals["y[3]"][0]), (-1.0, -1.0));
+    // Hold is reached once sum(u) > 0.8
+    assert!(r.signals["st"].contains(&2.0));
+}
+
+#[test]
+fn junction_function_and_vector_errors_are_reported() {
+    let check = |extra: &str, trans: &str, want: &str| {
+        let json = format!(
+            r#"{{"name":"c","t_end":1,"blocks":[{{"id":"u","type":"constant","value":1}},{{"id":"sm","type":"chart","inputs":["u"],"outputs":["y"],
+            "states":[{{"name":"A"}},{{"name":"B"}}],"transitions":{trans}{extra}}}],"connections":[["u","sm"]]}}"#
+        );
+        let e = parse_model(&json).and_then(|m| Compiled::new(&m).map(|_| ())).expect_err(want);
+        assert!(e.contains(want), "{e} (wanted {want})");
+    };
+    let js = r#","junctions":[{"name":"j"},{"name":"k"}]"#;
+    check(js, r#"[{"from":"A","to":"j"}]"#, "no transition leaves the junction `j`");
+    check(js, r#"[{"from":"A","to":"j"},{"from":"j","to":"k"},{"from":"k","to":"j"}]"#, "loop through the junction");
+    check(js, r#"[{"from":"A","to":"j"},{"from":"j","to":"B","after":1}]"#, "a segment leaving a junction has only a guard and an action");
+    check(js, r#"[{"from":"A","to":"x"}]"#, "no state or junction named `x`");
+    check(r#","junctions":[{"name":"A"}]"#, "[]", "junction names must be unique");
+    check(r#","sizes":{"q":2}"#, "[]", "not an input or an output");
+    // a scalar applies to every element; another width is an error
+    let wide = |w: &str| format!(r#"{{"name":"c","t_end":1,"blocks":[{{"id":"u","type":"constant","value":[1,2]}},{{"id":"sm","type":"chart","inputs":["u"],"outputs":["y"],"sizes":{{"u":{w}}},
+        "states":[{{"name":"A","during":"y = sum(u);"}}]}},{{"id":"y","type":"outport"}}],"connections":[["u","sm"],["sm","y"]]}}"#);
+    let e = parse_model(&wide("3")).and_then(|m| Compiled::new(&m).map(|_| ())).unwrap_err();
+    assert!(e.contains("input `u` has 2 element(s), but the chart takes 3"), "{e}");
+    assert_eq!(*simulate(&parse_model(&wide("2")).unwrap()).unwrap().signals["y"].last().unwrap(), 3.0);
+    let f = |name: &str, body: &str| format!(r#","functions":[{{"name":"{name}","inputs":["x"],"outputs":["z"],"junctions":[{{"name":"a"}},{{"name":"b"}}],"transitions":[{{"from":"a","to":"b","action":"{body}"}}]}},{{"name":"g2","inputs":[],"outputs":["w"],"junctions":[{{"name":"a"}}]}}]"#);
+    check(&f("g", "z = g2();"), "[]", "calls only the functions listed before it");
+    check(&f("g", "x = 1;"), "[]", "assigns to `x`, which is an input of the function");
+    check(&f("g", "y = 1;"), "[]", "sees only its own inputs, outputs and local variables");
+    check(&f("u", "z = 1;"), "[]", "is used twice");
+    // a function that loops forever stops the simulation
+    let json = r#"{"name":"c","t_end":1,"blocks":[{"id":"sm","type":"chart","outputs":["y"],
+        "functions":[{"name":"spin","inputs":[],"outputs":["z"],"junctions":[{"name":"a"}],"transitions":[{"from":"a","to":"a"}]}],
+        "states":[{"name":"A","entry":"y = spin();"}]}],"connections":[]}"#;
+    let e = simulate(&parse_model(json).unwrap()).unwrap_err();
+    assert!(e.contains("more than 100000 junctions"), "{e}");
+}

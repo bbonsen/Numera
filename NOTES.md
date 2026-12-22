@@ -373,6 +373,14 @@ runs the chart at the instant an event, guard or timer fires (the solver's zero-
 detection). See `examples/traffic_light.nsim`. Scalar script and chart code is
 translated to C by `numera codegen`.
 
+Charts can also have **junctions** (`"junctions": [{"name": "j1"}]`): a transition from a state
+to `j1` and segments from `j1` to states, each with a guard and an action, make an if / elseif /
+else, taken only when a whole path reaches a state. **Graphical functions**
+(`"functions": [{"name": "sat", "inputs": ["x"], "outputs": ["y"], "junctions": […],
+"transitions": […]}]`) are flows of junctions that actions and guards call as `y = sat(u)`.
+**Vector data**: `"sizes": {"u": 3}` makes input or output `u` a vector, and a variable or
+parameter with a vector value is one; the code indexes them as `u(k)`.
+
 **Linearization.** Mark linearization points on signals (`"linearization": [{ "signal": "motor",
 "type": "loop" }]`, or select a wire in the editor), then
 
