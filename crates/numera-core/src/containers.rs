@@ -220,7 +220,7 @@ pub fn summary(v: &Value) -> String {
 }
 
 pub fn display_struct(s: &StructArray, name: &str) -> String {
-    if let (Some(class), 1) = (&s.class, s.numel()) {
+    if let Some(class) = &s.class {
         return crate::classes::object_text(name, class, s);
     }
     let mut out = format!("{name} =\n");
@@ -346,9 +346,19 @@ pub fn concat(rows: Vec<Vec<Value>>) -> Result<Value> {
         return Ok(cell_val(CellArray::new(r, c, data)));
     }
     let mut fields: Vec<String> = Vec::new();
+    // objects of a value class join only objects of the same class: [p1, p2]
+    let class = rows.iter().flatten().find_map(|v| match v {
+        Value::Struct(s) => Some(s.class.clone()),
+        _ => None,
+    });
+    let class = class.flatten();
     for v in rows.iter().flatten() {
         match v {
             Value::Struct(s) => {
+                if s.class != class {
+                    let name = |c: &Option<Rc<str>>| c.as_deref().map_or("struct".to_string(), |c| format!("{c} object"));
+                    return Err(Error::msg(format!("Cannot concatenate a {} with a {}", name(&class), name(&s.class))));
+                }
                 for f in &s.fields {
                     if !fields.contains(f) {
                         fields.push(f.clone());
@@ -374,7 +384,7 @@ pub fn concat(rows: Vec<Vec<Value>>) -> Result<Value> {
         })
         .collect();
     let (r, c, elems) = cat2d::<Vec<Value>>(blocks)?;
-    Ok(struct_val(StructArray { nd: Vec::new(), class: None, rows: r, cols: c, fields, elems }))
+    Ok(struct_val(StructArray { nd: Vec::new(), class, rows: r, cols: c, fields, elems }))
 }
 
 /// Structural equality for `isequal`: numbers compare by value (so `true` equals 1),
@@ -741,6 +751,8 @@ const SHAPES: &[&str] = &["reshape", "repmat", "permute", "ipermute", "squeeze",
 struct Elems {
     cells: Option<Vec<Value>>,
     structs: Option<(Vec<String>, Vec<Vec<Value>>)>,
+    /// The class of the objects joined (all the same), or None for plain structs.
+    class: Option<Rc<str>>,
 }
 
 impl Elems {
@@ -755,6 +767,13 @@ impl Elems {
                 cells.extend(c.data.iter().cloned());
             }
             Value::Struct(s) if self.cells.is_none() => {
+                let first = self.structs.is_none();
+                if first {
+                    self.class = s.class.clone();
+                } else if self.class != s.class {
+                    let kind = |c: &Option<Rc<str>>| c.as_deref().map_or("struct".to_string(), |c| format!("{c} object"));
+                    return Err(Error::msg(format!("{name}: cannot join a {} and a {}", kind(&self.class), kind(&s.class))));
+                }
                 let (fields, elems) = self.structs.get_or_insert_with(|| (s.fields.clone(), Vec::new()));
                 if elems.is_empty() && fields.is_empty() {
                     *fields = s.fields.clone();
@@ -782,7 +801,7 @@ impl Elems {
         let pick = |p: f64| p as usize - 1;
         if let Some((fields, elems)) = self.structs {
             let elems = pos.data.iter().map(|&p| elems[pick(p)].clone()).collect();
-            return Ok(struct_val(StructArray { nd: Vec::new(), class: None, rows: pos.rows, cols: pos.cols, fields, elems }.with_dims(&d)));
+            return Ok(struct_val(StructArray { nd: Vec::new(), class: self.class, rows: pos.rows, cols: pos.cols, fields, elems }.with_dims(&d)));
         }
         let cells = self.cells.unwrap_or_default();
         Ok(cell_val(CellArray::nd(&d, pos.data.iter().map(|&p| cells[pick(p)].clone()).collect())))

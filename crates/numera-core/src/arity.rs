@@ -125,6 +125,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         // classdef: properties(obj), methods(obj), ismethod(obj, name), isprop(obj, name)
         "properties" | "methods" => 1,
         "ismethod" | "isprop" => 2,
+        "enumeration" => 1,
         // units: unit("km/h"), convert(x, "m/s"), unitof(x), isquantity(x)
         "unit" | "unitof" | "isquantity" => 1,
         "convert" => 2,

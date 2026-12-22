@@ -22,6 +22,7 @@
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
+use numera_core::containers::{CellArray, StructArray};
 use numera_core::data::{Column, Table};
 use numera_core::error::{Error, Result};
 use numera_core::time::{TimeKind, DAY};
@@ -208,7 +209,7 @@ fn matrix(d: &[u8], le: bool) -> Result<(String, Read_)> {
     let (_, name) = c.element()?.ok_or_else(|| bad("a matrix has no name"))?;
     let name = String::from_utf8_lossy(name).trim_end_matches('\0').to_string();
     let nd = dims.len() > 2 && dims[2..].iter().any(|&n| n != 1);
-    if nd && !(MX_DOUBLE..=MX_UINT64).contains(&class) {
+    if nd && !(MX_DOUBLE..=MX_UINT64).contains(&class) && class != MX_CELL && class != MX_STRUCT {
         return Ok((name, Read_::Skip(format!("a {}-D array of class {class}", dims.len()))));
     }
     let (rows, cols) = (dims.first().copied().unwrap_or(0), dims.get(1).copied().unwrap_or(1));
@@ -265,48 +266,55 @@ fn matrix(d: &[u8], le: bool) -> Result<(String, Read_)> {
             }
         }
         MX_CELL => {
-            let mut texts = Vec::with_capacity(n);
+            let mut vals = Vec::with_capacity(n);
             for _ in 0..n {
                 let (ty, d) = c.element()?.ok_or_else(|| bad("a cell array ends early"))?;
                 if ty != MI_MATRIX {
                     return Err(bad("a cell holds something other than an array"));
                 }
                 match matrix(d, le)?.1 {
-                    Read_::Val(Value::Str(s)) => texts.push(s),
-                    Read_::Val(Value::Num(m)) if m.is_empty() => texts.push(String::new()),
-                    _ => return Ok((name, Read_::Skip("a cell array that holds more than text".into()))),
+                    Read_::Val(v) => vals.push(v),
+                    Read_::Skip(why) => return Ok((name, Read_::Skip(format!("a cell array that holds {why}")))),
                 }
             }
-            Read_::Val(numera_core::strings::value(rows, cols, texts))
+            // text only: a string array
+            if !nd && vals.iter().all(|v| matches!(v, Value::Str(_)) || matches!(v, Value::Num(m) if m.is_empty())) {
+                let texts = vals.into_iter().map(|v| if let Value::Str(s) = v { s } else { String::new() }).collect();
+                Read_::Val(numera_core::strings::value(rows, cols, texts))
+            } else {
+                Read_::Val(Value::Cell(Rc::new(CellArray::nd(&shape, vals))))
+            }
         }
         MX_STRUCT => {
             let (_, len) = c.element()?.ok_or_else(|| bad("a struct has no field name length"))?;
             let len = Cursor { b: len, pos: 0, le }.u32_at(0)? as usize;
             let (_, names) = c.element()?.ok_or_else(|| bad("a struct has no field names"))?;
             let fields: Vec<String> = names.chunks(len.max(1)).map(|f| String::from_utf8_lossy(f).trim_end_matches('\0').to_string()).collect();
-            if n != 1 {
-                return Ok((name, Read_::Skip(format!("a {rows}×{cols} struct array"))));
-            }
-            let mut cols_ = Vec::new();
-            for f in &fields {
-                let (ty, d) = c.element()?.ok_or_else(|| bad("a struct ends early"))?;
-                if ty != MI_MATRIX {
-                    return Err(bad("a struct field is not an array"));
+            // the elements in order, each with every field
+            let mut elems = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut e = Vec::with_capacity(fields.len());
+                for f in &fields {
+                    let (ty, d) = c.element()?.ok_or_else(|| bad("a struct ends early"))?;
+                    if ty != MI_MATRIX {
+                        return Err(bad("a struct field is not an array"));
+                    }
+                    match matrix(d, le)?.1 {
+                        Read_::Val(v) => e.push(v),
+                        Read_::Skip(why) => return Ok((name, Read_::Skip(format!("a struct whose field `{f}` is {why}")))),
+                    }
                 }
-                match matrix(d, le)?.1 {
-                    Read_::Val(v) => match column_of(&v) {
-                        Some(col) => cols_.push((f.clone(), col)),
-                        None => return Ok((name, Read_::Skip(format!("a struct whose field `{f}` is not a column")))),
-                    },
-                    Read_::Skip(why) => return Ok((name, Read_::Skip(format!("a struct whose field `{f}` is {why}")))),
+                elems.push(e);
+            }
+            // a 1×1 struct of columns of one length is a table (how tables are saved)
+            let cols_: Option<Vec<Column>> = if n == 1 && !fields.is_empty() { elems[0].iter().map(column_of).collect() } else { None };
+            match cols_ {
+                Some(cols_) if cols_.iter().all(|c| c.len() == cols_[0].len()) => Read_::Val(Value::Table(Rc::new(Table::new(fields, cols_)?))),
+                _ => {
+                    let st = StructArray { nd: Vec::new(), class: None, rows, cols: n / rows.max(1), fields, elems };
+                    Read_::Val(numera_core::containers::struct_val(st.with_dims(&shape)))
                 }
             }
-            let len0 = cols_.first().map_or(0, |c| c.1.len());
-            if cols_.iter().any(|c| c.1.len() != len0) {
-                return Ok((name, Read_::Skip("a struct with fields of different lengths".into())));
-            }
-            let (names, cols_): (Vec<String>, Vec<Column>) = cols_.into_iter().unzip();
-            Read_::Val(Value::Table(Rc::new(Table::new(names, cols_)?)))
         }
         MX_SPARSE => Read_::Skip("a sparse matrix".into()),
         MX_OBJECT | 16.. => Read_::Skip("a MATLAB object (string, datetime, table, …); save it as plain arrays or cellstr".into()),
@@ -551,7 +559,7 @@ fn array(name: &str, v: &Value) -> Option<Vec<u8>> {
             head(&mut b, MX_DOUBLE, 0, m.rows, m.cols);
             element(&mut b, MI_DOUBLE, &doubles(&m));
         }
-        Value::Str(s) => {
+        Value::Str(s) | Value::Char(s) => {
             let units: Vec<u16> = s.encode_utf16().collect();
             head(&mut b, MX_CHAR, 0, if units.is_empty() { 0 } else { 1 }, units.len());
             element(&mut b, MI_UINT16, &units.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<_>>());
@@ -600,6 +608,31 @@ fn array(name: &str, v: &Value) -> Option<Vec<u8>> {
             element(&mut b, MI_INT8, &names);
             for body in bodies {
                 element(&mut b, MI_MATRIX, &body);
+            }
+        }
+        Value::Cell(cv) => {
+            head_nd(&mut b, MX_CELL, 0, &cv.dims());
+            for x in &cv.data {
+                element(&mut b, MI_MATRIX, &array("", x)?);
+            }
+        }
+        // a struct array (not an object): the elements in order, each with every field
+        Value::Struct(st) if st.class.is_none() => {
+            head_nd(&mut b, MX_STRUCT, 0, &st.dims());
+            let fields: Vec<String> = st.fields.iter().map(|n| identifier(n)).collect();
+            let len = fields.iter().map(|f| f.len() + 1).max().unwrap_or(1).min(64);
+            element(&mut b, MI_INT32, &(len as i32).to_le_bytes());
+            let mut names = Vec::new();
+            for f in &fields {
+                let mut x = f.as_bytes().to_vec();
+                x.resize(len, 0);
+                names.extend(x);
+            }
+            element(&mut b, MI_INT8, &names);
+            for e in &st.elems {
+                for x in e {
+                    element(&mut b, MI_MATRIX, &array("", x)?);
+                }
             }
         }
         _ => return None,

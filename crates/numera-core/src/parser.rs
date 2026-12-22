@@ -411,6 +411,13 @@ impl Parser {
                 name = first;
             }
         }
+        // a property's get or set method: get.x, set.x
+        let name = if matches!(name.as_str(), "get" | "set") && self.is_op(".") && matches!(self.peek_at(1), Tok::Ident(_)) {
+            self.next();
+            format!("{name}.{}", self.ident()?)
+        } else {
+            name
+        };
         let mut params = Vec::new();
         if self.eat_op("(") {
             while !self.eat_op(")") {
@@ -457,7 +464,7 @@ impl Parser {
                 }
             }
         }
-        let mut class = ClassDef { name, supers, props: Vec::new(), methods: Vec::new(), statics: Vec::new() };
+        let mut class = ClassDef { name, supers, props: Vec::new(), methods: Vec::new(), statics: Vec::new(), method_access: Vec::new(), enums: Vec::new(), declared_static: Vec::new() };
         // functions inside a class always end with `end`
         let open = std::mem::replace(&mut self.open_functions, false);
         let r = self.class_body(&mut class);
@@ -476,7 +483,11 @@ impl Parser {
                 }
                 Some("properties") => {
                     self.next();
-                    let constant = self.attributes()?.iter().any(|a| a == "Constant");
+                    let attrs = self.attributes()?;
+                    let on = |n: &str| attrs.iter().any(|(a, v)| a == n && v == "true");
+                    let access = |n: &str| attrs.iter().filter(|(a, _)| a == n || a == "Access").map(|(_, v)| access_of(v)).next_back().unwrap_or_default();
+                    let (constant, dependent) = (on("Constant"), on("Dependent"));
+                    let (get_access, set_access) = (access("GetAccess"), access("SetAccess"));
                     loop {
                         self.skip_separators();
                         if self.peek_ident() == Some("end") {
@@ -487,25 +498,48 @@ impl Parser {
                             return Err(self.err("Missing `end` to close the properties block"));
                         }
                         let name = self.ident()?;
-                        // a size, class or validator list (`(1,1) double {mustBePositive}`) is skipped
-                        let mut depth = 0usize;
-                        loop {
-                            match self.peek() {
-                                Tok::Op("(" | "{" | "[") => depth += 1,
-                                Tok::Op(")" | "}" | "]") => depth = depth.saturating_sub(1),
-                                Tok::Op("=") if depth == 0 => break,
-                                Tok::Op(";" | ",") | Tok::Newline | Tok::Eof if depth == 0 => break,
-                                _ => {}
+                        // validation: `(1,3) double {mustBePositive, mustBeLessThan(x, 10)}`
+                        let mut size = None;
+                        if self.eat_op("(") {
+                            let mut dims = Vec::new();
+                            loop {
+                                match self.next() {
+                                    Tok::Num(n) if n >= 0.0 && n.fract() == 0.0 => dims.push(Some(n as usize)),
+                                    Tok::Op(":") => dims.push(None),
+                                    Tok::Op(",") => {}
+                                    Tok::Op(")") => break,
+                                    _ => return Err(self.err("A property size is a list of whole numbers and `:`, e.g. (1,:)")),
+                                }
                             }
+                            size = Some(dims);
+                        }
+                        let mut prop_class = None;
+                        if let Tok::Ident(c) = self.peek().clone() {
                             self.next();
+                            let mut c = c;
+                            while self.is_op(".") && matches!(self.peek_at(1), Tok::Ident(_)) {
+                                self.next();
+                                c.push('.');
+                                c.push_str(&self.ident()?);
+                            }
+                            prop_class = Some(c);
+                        }
+                        let mut validators = Vec::new();
+                        if self.eat_op("{") {
+                            while !self.eat_op("}") {
+                                validators.push(self.expr()?);
+                                self.eat_op(",");
+                            }
                         }
                         let default = if self.eat_op("=") { Some(self.expr()?) } else { None };
-                        class.props.push(PropDef { name, default, constant });
+                        class.props.push(PropDef { name, default, constant, dependent, get_access, set_access, size, class: prop_class, validators });
                     }
                 }
                 Some("methods") => {
                     self.next();
-                    let is_static = self.attributes()?.iter().any(|a| a == "Static");
+                    let attrs = self.attributes()?;
+                    let is_static = attrs.iter().any(|(a, v)| a == "Static" && v == "true");
+                    let access = attrs.iter().filter(|(a, _)| a == "Access").map(|(_, v)| access_of(v)).next_back().unwrap_or_default();
                     loop {
                         self.skip_separators();
                         match self.peek_ident() {
@@ -516,14 +550,50 @@ impl Parser {
                             Some("function") => {
                                 self.next();
                                 let f = Rc::new(self.function()?);
+                                if access != Visibility::Public {
+                                    class.method_access.push((f.name.clone(), access));
+                                }
                                 if is_static { class.statics.push(f) } else { class.methods.push(f) }
                             }
                             _ if self.peek() == &Tok::Eof => return Err(self.err("Missing `end` to close the methods block")),
-                            _ => return Err(self.err("A methods block holds functions only").hint("a method defined in its own file is not supported yet")),
+                            // a signature (`r = area(obj)`) of a method in its own file in an @Name folder
+                            _ => {
+                                let mut name = None;
+                                while !matches!(self.peek(), Tok::Newline | Tok::Eof | Tok::Op(";")) {
+                                    if let (Tok::Ident(n), Tok::Op("(") | Tok::Newline | Tok::Eof | Tok::Op(";")) = (self.peek().clone(), self.peek_at(1).clone()) {
+                                        name.get_or_insert(n);
+                                    }
+                                    self.next();
+                                }
+                                if let Some(n) = name {
+                                    if is_static {
+                                        class.declared_static.push(n.clone());
+                                    }
+                                    if access != Visibility::Public {
+                                        class.method_access.push((n, access));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                Some(w @ ("events" | "enumeration")) => {
+                Some("enumeration") => {
+                    self.next();
+                    loop {
+                        self.skip_separators();
+                        if self.peek_ident() == Some("end") {
+                            self.next();
+                            break;
+                        }
+                        if self.peek() == &Tok::Eof {
+                            return Err(self.err("Missing `end` to close the enumeration block"));
+                        }
+                        let name = self.ident()?;
+                        let args = if self.eat_op("(") { self.index_args(")")? } else { Vec::new() };
+                        class.enums.push((name, args));
+                    }
+                }
+                Some(w @ "events") => {
                     let w = w.to_string();
                     return Err(self.err(&format!("`{w}` blocks in a classdef are not supported yet")));
                 }
@@ -533,25 +603,31 @@ impl Parser {
         }
     }
 
-    /// `(Static)`, `(Access = private, Constant)`: the attributes that are on (a name
-    /// alone, or `= true`).
-    fn attributes(&mut self) -> Result<Vec<String>> {
-        let mut on = Vec::new();
+    /// `(Static)`, `(Access = private, Constant)`: each attribute with its value (`true`
+    /// for a name alone; a list such as `{?A}` gives "list").
+    fn attributes(&mut self) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
         if !self.eat_op("(") {
-            return Ok(on);
+            return Ok(out);
         }
         loop {
             match self.next() {
-                Tok::Op(")") => return Ok(on),
+                Tok::Op(")") => return Ok(out),
                 Tok::Ident(a) => {
-                    if self.eat_op("=") {
-                        let v = self.next();
-                        if v == Tok::Ident("true".into()) {
-                            on.push(a);
+                    let v = if self.eat_op("=") {
+                        match self.next() {
+                            Tok::Ident(v) => v,
+                            Tok::Str(v) | Tok::DStr(v) => v,
+                            Tok::Op("{") => {
+                                while !matches!(self.next(), Tok::Op("}") | Tok::Eof) {}
+                                "list".into()
+                            }
+                            _ => String::new(),
                         }
                     } else {
-                        on.push(a);
-                    }
+                        "true".into()
+                    };
+                    out.push((a, v));
                 }
                 Tok::Eof | Tok::Newline => return Err(self.err("Missing `)` after the attributes")),
                 _ => {}
@@ -836,6 +912,18 @@ impl Parser {
     fn postfix(&mut self) -> Result<Expr> {
         let col = self.col();
         let mut e = self.primary()?;
+        // obj@Super(args) (the superclass constructor) and method@Super(obj, args)
+        if let (Expr::Ident(a), Tok::Op("@"), Tok::Ident(_)) = (e.strip(), self.peek(), self.peek_at(1)) {
+            let mut name = format!("{a}@");
+            self.next();
+            name.push_str(&self.ident()?);
+            while self.is_op(".") && matches!(self.peek_at(1), Tok::Ident(_)) {
+                self.next();
+                name.push('.');
+                name.push_str(&self.ident()?);
+            }
+            e = self.at(col, Expr::Ident(name));
+        }
         loop {
             if self.is_op("(") {
                 self.next();
@@ -996,6 +1084,17 @@ fn describe(t: &Tok) -> String {
         Tok::Op(o) => format!("`{o}`"),
         Tok::Newline => "end of line".into(),
         Tok::Eof => "end of input".into(),
+    }
+}
+
+/// `public`, `protected`, `private`, `immutable` as a [`Visibility`] (a class list counts as
+/// protected).
+fn access_of(v: &str) -> Visibility {
+    match v {
+        "private" => Visibility::Private,
+        "protected" | "list" => Visibility::Protected,
+        "immutable" => Visibility::Immutable,
+        _ => Visibility::Public,
     }
 }
 

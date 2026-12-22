@@ -92,6 +92,10 @@ pub struct Interpreter {
     pub(crate) classes: FxMap<String, Rc<crate::classes::ClassInfo>>,
     /// A variable the next user call starts with: a constructor's output, holding the new object.
     pub(crate) preset: Option<(String, Value)>,
+    /// The class method running now (for private access, `get.`/`set.` methods and
+    /// `obj@Super`), and the one the next user call runs as.
+    pub(crate) method_ctx: Option<Rc<crate::classes::MethodCtx>>,
+    pub(crate) next_ctx: Option<Rc<crate::classes::MethodCtx>>,
     builtins: FxMap<String, Builtin>,
     output: String,
     /// Where printed text goes as it is printed (see [`Interpreter::set_output_sink`]);
@@ -155,6 +159,8 @@ impl Interpreter {
             functions: FxMap::default(),
             classes: FxMap::default(),
             preset: None,
+            method_ctx: None,
+            next_ctx: None,
             builtins: FxMap::default(),
             output: String::new(),
             sink: None,
@@ -598,7 +604,8 @@ impl Interpreter {
     /// back when the general path must handle it.
     fn set_field_in_place(&mut self, name: &str, f: &str, v: Operand) -> std::result::Result<(), Operand> {
         let Some(Value::Struct(st)) = self.var_mut(name) else { return Err(v) };
-        let Some(k) = st.field_index(f).filter(|_| st.numel() == 1) else { return Err(v) };
+        // an object's property may have a set method, validation or restricted access
+        let Some(k) = st.field_index(f).filter(|_| st.numel() == 1 && st.class.is_none()) else { return Err(v) };
         let slot = &mut Rc::make_mut(st).elems[0][k];
         match (slot, v) {
             (Value::Num(m), Operand::Real(x, false)) | (Value::Bool(m), Operand::Real(x, true)) if m.rows == 1 && m.cols == 1 => m.data[0] = x,
@@ -653,7 +660,8 @@ impl Interpreter {
         let mut is_struct = false;
         let (rows, cols, len) = match self.get_var(name) {
             Some(Value::Cell(c)) if !c.data.is_empty() => (c.rows, c.cols, c.data.len()),
-            Some(Value::Struct(st)) if !brace && st.numel() > 0 => {
+            // object arrays take the general path, which checks the class of what goes in
+            Some(Value::Struct(st)) if !brace && st.numel() > 0 && st.class.is_none() => {
                 is_struct = true;
                 (st.rows, st.cols, st.numel())
             }
@@ -737,7 +745,7 @@ impl Interpreter {
                 // s(k).f<rest> = v; a new field is added to every element first, and a new
                 // element (s(end + 1).f = v) is added at the end with every field empty
                 let [Access::Field(f), rest @ ..] = rest else { return Ok(Err(v)) };
-                if st.class.is_some() && st.field_index(f).is_none() {
+                if st.class.is_some() {
                     return Ok(Err(v));
                 }
                 let st = Rc::make_mut(st);
@@ -1209,7 +1217,10 @@ impl Interpreter {
                 (op, v) => Operand::from(crate::alloc::guard(|| unary(*op, v.into_value()))?),
             },
             // `s.f` of a 1×1 struct variable, read where it is
-            Expr::Field(base, f) if matches!(base.strip(), Expr::Ident(n) if matches!(self.get_var(n), Some(Value::Struct(st)) if st.numel() == 1 && st.field_index(f).is_some())) => {
+            Expr::Field(base, f)
+                if matches!(base.strip(), Expr::Ident(n) if matches!(self.get_var(n), Some(Value::Struct(st)) if st.numel() == 1 && st.field_index(f).is_some()
+                    && st.class.as_deref().is_none_or(|c| !self.guarded_class(c)))) =>
+            {
                 let Expr::Ident(n) = base.strip() else { unreachable!() };
                 let Some(Value::Struct(st)) = self.get_var(n) else { unreachable!() };
                 match st.get(0, f) {
@@ -1455,6 +1466,14 @@ impl Interpreter {
                         }
                     }
                     let b = self.eval_expr(base)?;
+                    if crate::classes::is_object(&b) {
+                        if let Some(mut out) = self.object_get(&b, name)? {
+                            if out.len() != 1 {
+                                return Err(Error::msg(format!("`.{name}(…)` needs one object, not an array of {}", out.len())));
+                            }
+                            return Ok(vec![self.index_value(&out.swap_remove(0), args)?]);
+                        }
+                    }
                     if matches!(&b, Value::Struct(st) if st.class.is_some() && st.field_index(name).is_none()) {
                         let a = self.eval_args(args)?;
                         return self.object_member(&b, name, a, nargout);
@@ -1506,6 +1525,11 @@ impl Interpreter {
                     }
                 }
                 let v = self.eval_expr(base)?;
+                if crate::classes::is_object(&v) {
+                    if let Some(out) = self.object_get(&v, name)? {
+                        return Ok(out);
+                    }
+                }
                 if matches!(&v, Value::Struct(st) if st.class.is_some() && st.field_index(name).is_none()) {
                     return self.object_member(&v, name, vec![], nargout);
                 }
@@ -1748,6 +1772,10 @@ impl Interpreter {
                 return self.call_user_in(&f, origin, Some(scope), args, nargout);
             }
         }
+        // obj@Super(args) and method@Super(obj, args) inside a method
+        if name.contains('@') {
+            return self.call_super(name, args, nargout);
+        }
         // a method of an object argument's class, then a class defined in the running code
         let args = if args.iter().any(crate::classes::is_object) {
             match self.call_method(name, args, nargout)? {
@@ -1928,10 +1956,17 @@ impl Interpreter {
         nargout: usize,
     ) -> Result<Vec<Value>> {
         self.local_scopes.push(locals);
+        // a method runs as a member of its class; another function called from it does not
+        let ctx = match self.next_ctx.take() {
+            Some(c) => Some(c),
+            None => self.method_ctx.as_ref().and_then(|c| c.for_call(f)),
+        };
+        let saved = std::mem::replace(&mut self.method_ctx, ctx);
         let r = match origin {
             Some(o) => self.with_origin(o, |it| it.call_user(f, args, nargout)),
             None => self.call_user(f, args, nargout),
         };
+        self.method_ctx = saved;
         self.local_scopes.pop();
         r
     }
@@ -2258,7 +2293,7 @@ impl Interpreter {
     // ---------------- assignment ----------------
 
     /// The new value of `cur` after `cur<path> = rhs`; `cur` is None for a new variable.
-    fn assign_path(&mut self, cur: Option<Value>, path: &[Access], rhs: Value) -> Result<Value> {
+    pub(crate) fn assign_path(&mut self, cur: Option<Value>, path: &[Access], rhs: Value) -> Result<Value> {
         let Some((first, rest)) = path.split_first() else { return Ok(rhs) };
         match first {
             Access::Field(f) => self.assign_field(cur, f, rest, rhs),
@@ -2279,7 +2314,11 @@ impl Interpreter {
                     }
                 };
                 let old = self.positions(&st.dims(), args).ok().and_then(|p| p.as_scalar()).map(|k| st.element(k as usize - 1));
-                let new = self.assign_path(Some(struct_val(old.unwrap_or_else(|| StructArray { nd: Vec::new(), class: st.class.clone(), elems: vec![st.blank()], rows: 1, cols: 1, fields: st.fields.clone() }))), rest, rhs)?;
+                let blank = match (&old, st.class.clone()) {
+                    (None, Some(c)) => self.default_element(&c, &st.fields).unwrap_or_else(|| st.blank()),
+                    _ => st.blank(),
+                };
+                let new = self.assign_path(Some(struct_val(old.unwrap_or_else(|| StructArray { nd: Vec::new(), class: st.class.clone(), elems: vec![blank], rows: 1, cols: 1, fields: st.fields.clone() }))), rest, rhs)?;
                 // a field the element gained (s(k).new = v) is added to every element
                 let mut st = st;
                 if let Value::Struct(n) = &new {
@@ -2315,6 +2354,13 @@ impl Interpreter {
 
     /// `cur.f<rest> = rhs` for structs and tables.
     fn assign_field(&mut self, cur: Option<Value>, f: &str, rest: &[Access], rhs: Value) -> Result<Value> {
+        let (cur, rhs) = match cur {
+            Some(obj) if crate::classes::is_object(&obj) => match self.object_set(obj, f, rest, rhs)? {
+                Ok(v) => return Ok(v),
+                Err(back) => (Some(back.0), back.1),
+            },
+            cur => (cur, rhs),
+        };
         let mut st = match cur {
             None => StructArray::scalar(vec![]),
             Some(Value::Num(m)) if m.is_empty() => StructArray::scalar(vec![]),
@@ -2492,7 +2538,12 @@ impl Interpreter {
                 };
                 // elements travel as cells of field values
                 let base: Vec<Value> = st.elems.iter().map(|e| Value::Cell(Rc::new(CellArray::row(e.clone())))).collect();
-                let blank = Value::Cell(Rc::new(CellArray::row(st.blank())));
+                // a new element of an object array is the object Name() makes
+                let blank = match st.class.clone().filter(|_| !deleting) {
+                    Some(c) => self.default_element(&c, &st.fields).unwrap_or_else(|| st.blank()),
+                    None => st.blank(),
+                };
+                let blank = Value::Cell(Rc::new(CellArray::row(blank)));
                 let (d, data) = self.assign_elements((st.dims(), base), args, new, blank)?;
                 let elems = data.into_iter().map(|v| if let Value::Cell(c) = v { c.data.clone() } else { unreachable!() }).collect();
                 return Ok(struct_val(StructArray { nd: Vec::new(), class: st.class, rows: 0, cols: 0, fields: st.fields, elems }.with_dims(&d)));
@@ -2598,6 +2649,8 @@ fn case_matches(v: &Value, c: &Value) -> bool {
         (_, Value::Cell(cs)) => cs.data.iter().any(|x| case_matches(v, x)),
         (Value::Str(a) | Value::Char(a), Value::Str(b) | Value::Char(b)) => a == b,
         (Value::Str(_) | Value::Char(_), _) | (_, Value::Str(_) | Value::Char(_)) => false,
+        // objects of a value class, such as enumeration members: equal when every property is
+        (Value::Struct(a), Value::Struct(b)) if a.class.is_some() => a.class == b.class && containers::values_equal(v, c),
         (Value::Time(a), Value::Time(b)) => a.kind == b.kind && a.secs.is_scalar() && b.secs.is_scalar() && a.secs.data[0] == b.secs.data[0],
         _ => match (v.to_matrix(), c.to_matrix()) {
             (Ok(a), Ok(b)) => !b.is_empty() && a.is_scalar() && b.data.contains(&a.data[0]) && b.is_scalar(),

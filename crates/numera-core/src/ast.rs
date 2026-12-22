@@ -118,14 +118,43 @@ pub struct ClassDef {
     pub methods: Vec<Rc<FuncDef>>,
     /// Methods in a `methods (Static)` block: `Name.method(args)`.
     pub statics: Vec<Rc<FuncDef>>,
+    /// Methods that are not public, with their `Access`.
+    pub method_access: Vec<(String, Visibility)>,
+    /// The members of an `enumeration` block, with their constructor arguments.
+    pub enums: Vec<(String, Vec<Expr>)>,
+    /// Static methods declared by signature, defined in their own files (`@Name` folder).
+    pub declared_static: Vec<String>,
 }
 
-/// One property: its name, its default value, and whether it is `Constant`.
-#[derive(Clone, Debug, PartialEq)]
+/// Who may get or set a property, or call a method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Visibility {
+    #[default]
+    Public,
+    /// The class and its subclasses.
+    Protected,
+    /// The class itself.
+    Private,
+    /// Set only in a constructor (`SetAccess = immutable`).
+    Immutable,
+}
+
+/// One property: its name, default value, attributes and validation.
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct PropDef {
     pub name: String,
     pub default: Option<Expr>,
     pub constant: bool,
+    /// No stored value: its `get.` method computes it.
+    pub dependent: bool,
+    pub get_access: Visibility,
+    pub set_access: Visibility,
+    /// `(1,3)`: each size, None for `:`.
+    pub size: Option<Vec<Option<usize>>>,
+    /// `double`, `char`, a class name …
+    pub class: Option<String>,
+    /// `{mustBePositive, mustBeLessThan(x, 10)}`
+    pub validators: Vec<Expr>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
