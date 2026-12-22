@@ -664,3 +664,9 @@ button.icon-btn.primary:hover { background: var(--accent); color: #fff; filter: 
 .chat-edit-status .hint { color: var(--muted); }
 .chat-edit-status button.link { color: var(--accent); padding: 0; font-size: inherit; text-decoration: underline; }
 .chat-edit.decided .chat-edit-tools button { opacity: .45; background: none; color: inherit; border-color: var(--line); }
+
+/* the update dialog (updates.js) */
+.update-dialog { width: min(520px, 94vw); }
+.update-dialog .update-notes { max-height: 45vh; overflow: auto; white-space: pre-wrap; font: 12.5px/1.45 var(--sans); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+.update-dialog .update-status { min-height: 1.4em; margin: 0; }
+.update-dialog .muted { color: var(--muted); margin: 0; }

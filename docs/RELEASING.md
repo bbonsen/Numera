@@ -30,7 +30,7 @@ signature, so it opens after *Open Anyway* instead of being reported as damaged.
 | Apple certificate + notarization | also notarizes the app, dmg and CLI and staples the tickets to the app and dmg | opens normally |
 | Windows PFX or Azure Trusted Signing | signs `numera-app.exe`, the NSIS installer, the MSI and `numera.exe` with a timestamp | publisher name shown; SmartScreen warnings fade as the certificate gains reputation |
 | GPG key | signs `SHA256SUMS.txt` | anyone can check checksums against your public key |
-| update-signing key | signs the updater artifacts and publishes `latest.json` | the desktop app can update itself (once it has the updater plugin, below) |
+| update-signing key (+ its public key in `tauri.conf.json`) | signs the updater artifacts and publishes `latest.json` | the desktop app offers and installs new versions itself |
 
 Each job ends with a **Check signatures** step that runs `codesign --verify`, `spctl --assess`
 and `stapler validate` on macOS and `signtool verify /pa` plus `Get-AuthenticodeSignature` on
@@ -156,9 +156,13 @@ gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/numera-updater.key
 gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD          # prompts for the password
 ```
 
-The public key (the one line in the `.pub` file) goes into the app as `plugins.updater.pubkey`
-in `crates/numera-app/tauri.conf.json`. That happens when the updater plugin is added to the app
-(it is not in the app yet, see *Automatic updates* below); it is not secret.
+The public key (the one line in the `.pub` file) goes into the app: paste it as
+`plugins.updater.pubkey` in `crates/numera-app/tauri.conf.json` (it is empty there now) and
+commit it; it is not secret. An app built with an empty key cannot update itself and says so
+when asked; the workflow warns when the secret is set but the key in the file is empty. The
+public key must belong to the private key in the secret, or every update is refused.
+**Releases made before the key was in the app cannot update themselves**: their users install
+the first release with the key by hand once.
 
 Keep the private key and its password in a password manager. **If they are lost, apps already
 installed can never update themselves again**: they only accept updates signed by the key they
@@ -292,13 +296,17 @@ Without the secret, the *Update signing setup* step and the Checksums job log a 
 ("No TAURI_SIGNING_PRIVATE_KEY secret: update signing skipped …"), no updater artifacts or
 `latest.json` are made, and the release is otherwise the same.
 
-**Not done yet:** the app itself does not contain the updater plugin (`tauri-plugin-updater`),
-because it was not in the offline crate cache when this was built and adding a dependency needs
-the maintainer's OK. Until it is added, `latest.json` is published but nothing reads it. Adding
-it means: the crate and the `updater:default` and `process:allow-restart` capabilities,
-`plugins.updater` in `tauri.conf.json` with the public key above, the endpoint above and
-`requireSignedVersion: true`, a startup check that a Settings switch turns off, and
-*Help ▸ Check for Updates*.
+**In the app** (`crates/numera-app/src/updates.rs`, `ui/updates.js`): Tauri's updater plugin
+reads that endpoint (`plugins.updater` in `tauri.conf.json`, with `requireSignedVersion`, so a
+manifest cannot pair a new version number with an older release's signed file). Eight seconds
+after start, unless *Settings ▸ Updates ▸ Check for updates when Numera starts* is off, and from
+*Help ▸ Check for Updates…* or *Check Now* in Settings, the app asks for a newer version and shows
+its release notes. *Install and Restart* downloads it (with progress), checks the minisign
+signature against the built-in public key, asks to save open work as closing the window does,
+installs it and restarts; on Windows the installer runs in passive mode and starts the new
+version. Only the app's own commands are exposed to the page; the plugin's JavaScript commands
+are not granted to any window. A Linux `.deb` or `.rpm` install may need the user's password to
+update, or may not update itself at all; the AppImage does.
 
 `scripts/release-local.sh` does not make updater artifacts: if the macOS part of a release is
 built that way, the CI's `latest.json` would lack macOS, so set the key and build the macOS
@@ -388,6 +396,9 @@ names the version; the app checks it against its built-in public key before inst
   test certificate). Public releases need a certificate from a public CA or Trusted Signing.
 
 ## Known gaps
+
+- Automatic updates have not been tried end to end: that needs the key, a signed release and
+  a newer signed release. Try it with two pre-release tags before relying on it.
 
 - With Azure Trusted Signing the Windows jobs run `cargo install trusted-signing-cli --locked`
   without a version, so they take whatever version is newest. Pin it (`--version x.y.z`) once

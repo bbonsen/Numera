@@ -20,6 +20,7 @@
     showSidebar: true, // Variables, Files and Settings (Ctrl/⌘ B)
     showChat: false, // the AI assistant (Ctrl/⌘ Shift L)
     aiRun: "ask", // ask | auto: may the assistant run code and simulations without asking
+    checkUpdates: true, // look for a new version when the desktop app starts (updates.js)
   };
   const listeners = {};
   let values = { ...DEFAULTS };
@@ -132,6 +133,12 @@
           <label class="row stacked">Show plots <select name="plotsIn">${option(PLOTS_IN, values.plotsIn)}</select></label>
           <label class="check"><input type="checkbox" name="rememberConsole"${values.rememberConsole ? " checked" : ""}> Remember the console height</label>
         </fieldset>
+        ${window.__TAURI__ ? `<fieldset>
+          <legend>Updates</legend>
+          <label class="check"><input type="checkbox" name="checkUpdates"${values.checkUpdates ? " checked" : ""}> Check for updates when Numera starts</label>
+          <p class="hint">Numera asks GitHub for a newer version and shows what is new before anything is installed. Updates are signed; Numera checks the signature before installing.</p>
+          <button type="button" data-act="check-updates">Check Now</button>
+        </fieldset>` : ""}
         <fieldset class="path-settings" id="pathSettings"></fieldset>
         <fieldset class="lib-settings" id="libSettings"></fieldset>
         <fieldset class="ai-settings" id="aiSettings"></fieldset>
@@ -147,7 +154,7 @@
       const t = e.target;
       if (t.name === "theme" || t.name === "plotsIn" || t.name === "modelIn") set(t.name, t.value);
       else if (t.name === "uiSize" || t.name === "codeSize") set(t.name, Number(t.value));
-      else if (["rememberConsole", "lineNumbers", "showEditor", "showConsole", "showSidebar"].includes(t.name)) set(t.name, t.checked);
+      else if (["rememberConsole", "lineNumbers", "showEditor", "showConsole", "showSidebar", "checkUpdates"].includes(t.name)) set(t.name, t.checked);
       else if (t.name === "startMode") {
         folder.disabled = t.value !== "fixed";
         if (t.value === "fixed") {
@@ -162,7 +169,8 @@
     form.addEventListener("click", async (e) => {
       const act = e.target.closest("[data-act]")?.dataset.act;
       if (!act) return;
-      if (act === "current" || act === "browse") {
+      if (act === "check-updates") window.NumeraUpdates?.check(true);
+      else if (act === "current" || act === "browse") {
         const p = act === "current" ? await app.currentFolder?.() : await app.pickFolder();
         if (!p) return;
         form.elements.startMode.value = "fixed";
