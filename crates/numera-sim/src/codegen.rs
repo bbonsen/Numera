@@ -335,6 +335,12 @@ fn fingerprint(parts: &[&str]) -> u32 {
 /// [`generate_c`], and a number that identifies the code apart from the values of its tunable
 /// parameters.
 pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), String> {
+    generate_versioned_with(model, &crate::firmware::fixed::FixedCodegen::new(model)?)
+}
+
+/// [`generate_versioned`] with the fixed-point subsystems planned from the model before it was
+/// flattened (the board projects generate the flattened model).
+pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fixed::FixedCodegen) -> Result<(GeneratedCode, u32), String> {
     if !model.solver.has_c() {
         return Err(format!(
             "code generation needs a fixed-step solver (euler, rk4 or ros2), not {:?} — set \"solver\": \"rk4\" and choose dt as the firmware sample time",
@@ -598,7 +604,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     }
     // lookup-table data
     for (i, b) in model.blocks.iter().enumerate() {
-        let Some(axes) = c.axes.get(&i) else { continue };
+        let Some(axes) = c.axes.get(&i).filter(|_| !fixed.contains(&b.id)) else { continue };
         for (d, ax) in axes.iter().enumerate() {
             // breakpoints in double, also on single-precision boards: they are compared with time
             let _ = writeln!(s, "static const double L{i}_bp{d}[] = {};  /* {} */", c_array(&ax.bp), b.id);
@@ -615,6 +621,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             }
         };
         let _ = writeln!(s, "static const real_t L{i}_T[] = {};", c_array(&flat));
+    }
+    if !fixed.is_empty() {
+        let _ = writeln!(s, "#include <stdint.h>\n{}", fixed.data_c());
     }
     // replaced by the helper functions the code uses
     let _ = writeln!(s, "{HELPERS_MARK}");
@@ -667,6 +676,18 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         let comment = format!("/* {} ({}) */", b.id, b.kind.type_name());
         let u = |p: usize, k: usize| format!("y[{}]", c.in_idx(i, p, k));
         let par = Params { model: tuning, block: &b.id };
+        // a block of a fixed-point subsystem: its integer code, once per step
+        if let Some((once, always)) = fixed.output(&b.id, &hit(i), &|k| u(0, k), &|k| format!("y[{}]", c.out_idx(i, k))) {
+            let _ = writeln!(s, "    if (major) {{  {comment}");
+            for l in once.lines() {
+                let _ = writeln!(s, "        {l}");
+            }
+            let _ = writeln!(s, "    }}");
+            for l in always.lines() {
+                let _ = writeln!(s, "    {l}");
+            }
+            continue;
+        }
         let mut line = |text: String| {
             let _ = writeln!(s, "    {text}  {comment}");
         };
@@ -1211,6 +1232,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     let xd0 = c.initial_discrete_state();
     let _ = writeln!(s, "void {name}_init(void)\n{{");
     let _ = writeln!(s, "    K = 0;\n    {name}_fault = 0;");
+    let _ = write!(s, "{}", fixed.init_c());
     // inputs start at the model's inport values
     for (i, id, w) in &inports {
         if let BlockKind::Inport { value } = &model.blocks[*i].kind {
@@ -1418,6 +1440,12 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         let od = c.dstate_offset[i];
         let w = c.width(i);
         let u = |k: usize| format!("y[{}]", c.in_idx(i, 0, k));
+        if let Some(up) = fixed.update(&b.id) {
+            if !up.is_empty() {
+                let _ = writeln!(s, "    if ({}) {{ {} }}  /* {} */", hit(i), up.trim_end().replace('\n', " "), b.id);
+            }
+            continue;
+        }
         let body = match &b.kind {
             BlockKind::UnitDelay { .. } => (0..w).map(|k| format!("XD[{}] = {};", od + k, u(k))).collect::<Vec<_>>().join(" "),
             BlockKind::DiscreteIntegrator { k: g, .. } => (0..w)
@@ -1581,7 +1609,7 @@ const HELPERS_MARK: &str = "/* @helpers@ */";
 /// about unused static functions).
 fn insert_helpers(s: String) -> String {
     let mut all: Vec<(String, String)> = Vec::new();
-    for part in [HELPERS_LOOKUP, HELPER_PULSE, HELPER_RATE, HELPER_DELAY, HELPER_VDELAY, HELPER_BUS, HELPER_RANDOM, HELPERS_NET, crate::script::C_HELPERS] {
+    for part in [crate::firmware::fixed::C_HELPERS, HELPERS_LOOKUP, HELPER_PULSE, HELPER_RATE, HELPER_DELAY, HELPER_VDELAY, HELPER_BUS, HELPER_RANDOM, HELPERS_NET, crate::script::C_HELPERS] {
         // one entry per function, named by what precedes its parameter list
         for f in part.split("\nstatic ").map(|f| if f.starts_with("static ") { f.to_string() } else { format!("static {f}") }) {
             let Some(name) = f.split('(').next().and_then(|h| h.split_whitespace().last()) else { continue };

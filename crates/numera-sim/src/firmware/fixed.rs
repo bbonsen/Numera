@@ -1,29 +1,38 @@
 //! Fixed-point (Q-format) C for a subsystem, for chips without a floating-point unit (the
 //! Cortex-M0+ of the Raspberry Pi Pico, many small controllers).
 //!
-//! The rest of the model is the subsystem's test bench: [`generate_fixed`] simulates the whole
+//! The rest of the model is the subsystem's test bench: [`plan_fixed`] simulates the whole
 //! model, logs the smallest and largest value of every signal in the subsystem, and gives each
 //! signal a signed format of `word` bits with as many fraction bits as its range (times a
 //! margin) leaves. The C then computes in integers only: products in 64 bits, results rounded to
 //! the nearest step of their format and saturated to its range, never wrapped around.
 //!
-//! * A value is `raw / 2^frac`; `frac` may be negative (large values) or above `word` (small ones).
+//! * A value is `raw / 2^frac`; `frac` may be negative (large values) or above `word` (small
+//!   ones). A vector has one format for all its elements.
 //! * Blocks: inports and outports, `constant`, `gain`, `sum`, `product` (two inputs), `abs`,
-//!   `sign`, `saturation`, `switch`, `relational`, `min_max`, `unit_delay` and
-//!   `discrete_integrator` (its state keeps 16 more fraction bits, so that small increments
-//!   add up), with nested (unconditional) subsystems. Scalar signals; every discrete block at
-//!   the model's step `dt`. Anything else is refused with its name.
+//!   `sign`, `saturation`, `switch`, `relational`, `min_max`, `mux`, `lookup1d`, `unit_delay`,
+//!   `zoh`, `discrete_integrator` and `discrete_tf` (their states keep 16 more fraction bits, so
+//!   that small increments add up), with nested (unconditional) subsystems. Discrete blocks run
+//!   at their own sample times (whole multiples of `dt`), with counters instead of a division.
+//!   Anything else is refused with its name.
+//! * Coefficients are 32-bit numbers with as many fraction bits as they allow; a lookup table's
+//!   breakpoints are in its input's format, its values in its output's, and each segment has its
+//!   slope as a coefficient. A discrete transfer function is its difference equation (direct
+//!   form I): past inputs in the input's format, past outputs with 16 more fraction bits.
 //! * Arithmetic right shifts of negative numbers are assumed (as every C compiler for these
 //!   chips does them).
 //!
-//! The files: `<prefix>.h` and `<prefix>.c` with `<prefix>_init()`, `<prefix>_step()` and the
-//! structs `<prefix>_U` (inputs) and `<prefix>_Y` (outputs) of raw values, and
-//! `<prefix>_test.c`, a program that replays the simulated inputs and checks every output
-//! against the simulation within the stated tolerance.
+//! Two uses: [`generate_fixed`] writes `<prefix>.h` and `<prefix>.c` with `<prefix>_init()`,
+//! `<prefix>_step()` and the structs `<prefix>_U` (inputs) and `<prefix>_Y` (outputs) of raw
+//! values, and `<prefix>_test.c`, a program that replays the simulated inputs and checks every
+//! output against the simulation within the stated tolerance. A subsystem with `fixed_point`
+//! set in the model runs in integers inside the generated C of the whole model and its board
+//! projects ([`FixedCodegen`], used by `crate::codegen`).
 
 use super::super::engine::Compiled;
-use crate::model::{flatten, Block, BlockKind, MinMaxFn, Model, PATH_SEP};
-use std::collections::HashMap;
+use crate::lookup::{Axis, AxisKind};
+use crate::model::{flatten, tf_to_ss, Block, BlockKind, MinMaxFn, Model, PATH_SEP};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +70,10 @@ impl Format {
     pub fn raw(&self, x: f64) -> i64 {
         ((x * (self.frac as f64).exp2()).round() as i64).clamp(self.raw_min(), self.raw_max())
     }
+    /// The nearest raw value of `x`, not saturated (in 62 bits).
+    fn wide(&self, x: f64) -> i64 {
+        ((x * (self.frac as f64).exp2()).round()).clamp(-(2f64.powi(62)), 2f64.powi(62)) as i64
+    }
     pub fn value(&self, raw: i64) -> f64 {
         raw as f64 * self.lsb()
     }
@@ -73,27 +86,76 @@ impl Format {
 /// A signal of the subsystem with its logged range and its format.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FixedSignal {
+    /// The block that makes it, inside the subsystem (`inner/block` for nested subsystems).
     pub name: String,
+    pub width: usize,
     pub range: (f64, f64),
     pub format: Format,
 }
 
-/// An input or output of the fixed-point code with its simulated values (one per step).
+/// An input or output of the fixed-point code with its simulated values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FixedPort {
     pub name: String,
+    pub width: usize,
     pub format: Format,
+    /// One value per step and element, step after step.
     pub values: Vec<f64>,
     /// For an output: the largest difference from the simulation that the test accepts.
     pub tolerance: f64,
-    /// For an output that is 0 or 1 (a comparison) or −1, 0, 1 (a sign): the steps at which
-    /// it may differ from the simulation, as an input near the threshold can round to its other
-    /// side. `None` for other outputs.
+    /// For an output that jumps (a comparison, a sign, a staircase or nearest lookup): the
+    /// steps at which it may differ from the simulation by more than the tolerance, as an input
+    /// near a threshold can round to its other side. `None` for other outputs.
     pub flips: Option<usize>,
 }
 
-pub struct FixedCode {
+/// An input of a block: the slot of its signal, its width and format.
+#[derive(Clone, Copy, Debug)]
+struct Inp {
+    slot: usize,
+    width: usize,
+    format: Format,
+}
+
+#[derive(Clone, Debug)]
+struct FxBlock {
+    /// Its id in the flattened model.
+    id: String,
+    name: String,
+    width: usize,
+    slot: usize,
+    format: Format,
+    /// Steps between its samples (discrete blocks), else 0.
+    div: u64,
+    /// Inport or outport of the subsystem: its number.
+    port_in: Option<usize>,
+    port_out: Option<usize>,
+    /// The C that computes its raw output (with `@HIT@` for its sample hit), that updates its
+    /// states at a sample hit, and their initial values.
+    out: String,
+    update: String,
+    init: Vec<(usize, i64)>,
+}
+
+/// The fixed-point code of a subsystem: its formats and the C of each block.
+pub struct FixedPlan {
+    pub subsystem: String,
     /// Prefix of the files and the C names.
+    pub prefix: String,
+    pub word: u32,
+    pub signals: Vec<FixedSignal>,
+    pub inputs: Vec<FixedPort>,
+    pub outputs: Vec<FixedPort>,
+    /// The number of simulated steps.
+    pub steps: usize,
+    blocks: Vec<FxBlock>,
+    slots: usize,
+    states: usize,
+    /// Tables of lookups (static const arrays).
+    data: String,
+}
+
+pub struct FixedCode {
     pub prefix: String,
     pub files: Vec<(String, String)>,
     pub signals: Vec<FixedSignal>,
@@ -114,7 +176,7 @@ fn format_for(range: (f64, f64), word: u32, margin: f64) -> Format {
 
 /// A coefficient as a 32-bit raw number with as many fraction bits as it allows.
 fn coefficient(x: f64) -> (i64, i32) {
-    if x == 0.0 {
+    if x == 0.0 || !x.is_finite() {
         return (0, 0);
     }
     let f = Format { word: 32, frac: 31 - (x.abs().log2().floor() as i32 + 1) };
@@ -129,15 +191,102 @@ fn c_ident(s: &str) -> String {
     out
 }
 
-/// Fixed-point C for the subsystem `subsystem` (a block at the top of the model), with ranges
-/// from a simulation of the whole model.
-pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Result<FixedCode, String> {
+/// The helpers of the fixed-point C, each a `static` function named `nm_fx_…`, in the order of
+/// their dependencies (a helper uses only those before it).
+pub const C_HELPERS: &str = r#"/* x * 2^s, rounded to the nearest (halves up) when s < 0, saturated to 64 bits when s > 0 */
+static int64_t nm_fx_shift(int64_t x, int s)
+{
+    if (s >= 0) {
+        if (s >= 62) return x == 0 ? 0 : (x > 0 ? INT64_MAX : INT64_MIN);
+        if (x > (INT64_MAX >> s)) return INT64_MAX;
+        if (x < (INT64_MIN >> s)) return INT64_MIN;
+        return x * ((int64_t)1 << s);
+    }
+    if (s <= -63) return 0;
+    return (x + ((int64_t)1 << (-s - 1))) >> -s;
+}
+static int64_t nm_fx_clamp(int64_t x, int64_t lo, int64_t hi)
+{
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+static int32_t nm_fx_sat(int64_t x, int64_t lo, int64_t hi)
+{
+    return (int32_t)nm_fx_clamp(x, lo, hi);
+}
+static int64_t nm_fx_add(int64_t a, int64_t b)
+{
+    if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
+    if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
+    return a + b;
+}
+/* x * c * 2^s, rounded: x of up to 48 bits, c of up to 32 */
+static int64_t nm_fx_mul(int64_t x, int64_t c, int s)
+{
+    if (x >= -2147483647 - 1 && x <= 2147483647) return nm_fx_shift(x * c, s);
+    return nm_fx_add(nm_fx_shift((x >> 16) * c, s + 16), nm_fx_shift((x & 0xFFFF) * c, s));
+}
+static int64_t nm_fx_min(int64_t a, int64_t b)
+{
+    return a < b ? a : b;
+}
+static int64_t nm_fx_max(int64_t a, int64_t b)
+{
+    return a > b ? a : b;
+}
+/* a scaled value, rounded to the nearest and saturated */
+static int32_t nm_fx_from(double v, int64_t lo, int64_t hi)
+{
+    if (!(v == v)) return 0;
+    if (v >= (double)hi) return (int32_t)hi;
+    if (v <= (double)lo) return (int32_t)lo;
+    return (int32_t)(v < 0.0 ? -(int64_t)(0.5 - v) : (int64_t)(v + 0.5));
+}
+"#;
+
+/// The helpers that `code` uses, with what they use.
+fn used_helpers(code: &str) -> String {
+    let all: Vec<(String, String)> = C_HELPERS
+        .split("\nstatic ")
+        .map(|f| if f.starts_with("/*") || f.starts_with("static ") { f.to_string() } else { format!("static {f}") })
+        .filter_map(|f| {
+            let head = f.lines().find(|l| l.starts_with("static "))?.to_string();
+            let name = head.split('(').next()?.split_whitespace().last()?.to_string();
+            Some((name, f.trim_end().to_string() + "\n"))
+        })
+        .collect();
+    let mut used = vec![false; all.len()];
+    let mut text = code.to_string();
+    for j in (0..all.len()).rev() {
+        if text.contains(&format!("{}(", all[j].0)) {
+            used[j] = true;
+            text.push_str(&all[j].1);
+        }
+    }
+    all.iter().zip(&used).filter(|(_, u)| **u).map(|((_, f), _)| format!("{f}\n")).collect()
+}
+
+/// Blocks that only show or keep a signal: not part of the fixed-point code.
+fn sink(k: &BlockKind) -> bool {
+    matches!(
+        k,
+        BlockKind::Scope | BlockKind::XyScope | BlockKind::Terminator | BlockKind::ToWorkspace { .. } | BlockKind::ToFile { .. } | BlockKind::Display { .. } | BlockKind::Led { .. }
+    )
+}
+
+const BLOCKS: &str = "inports, outports, constant, gain, sum, product (two inputs), abs, sign, saturation, switch, relational, min_max, mux, lookup1d, unit_delay, zoh, discrete_integrator and discrete_tf";
+
+/// The fixed-point plan of the subsystem `subsystem` (a block at the top of the model), with
+/// ranges from a simulation of the whole model.
+pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Result<FixedPlan, String> {
     let word = options.word;
     if !(8..=32).contains(&word) {
         return Err("a fixed-point word has 8 to 32 bits".into());
     }
     if !(options.margin >= 1.0 && options.margin.is_finite()) {
         return Err("the margin of the ranges is 1 or more".into());
+    }
+    if !model.solver.has_c() {
+        return Err("fixed-point code needs a fixed-step solver (euler, rk4 or ros2)".into());
     }
     let sub = model.blocks.iter().find(|b| b.id == subsystem).ok_or_else(|| format!("no block `{subsystem}` at the top of the model"))?;
     let BlockKind::Subsystem { blocks: inner, control, trigger, .. } = &sub.kind else {
@@ -154,24 +303,27 @@ pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) ->
     if out_ids.is_empty() {
         return Err(format!("`{subsystem}` has no outport"));
     }
+    let shown = |id: &str| id.replace(PATH_SEP, "/");
 
     // the whole model, with a scope on every signal of the subsystem
     let mut flat = flatten(model)?;
-    let members: Vec<String> = flat.blocks.iter().filter(|b| b.id.starts_with(&pre)).map(|b| b.id.clone()).collect();
+    let members: Vec<String> = flat.blocks.iter().filter(|b| b.id.starts_with(&pre) && !sink(&b.kind)).map(|b| b.id.clone()).collect();
     for (k, id) in members.iter().enumerate() {
         let scope = format!("nm_range{k}");
         flat.blocks.push(Block::new(&scope, BlockKind::Scope));
         flat.connections.push((id.clone(), scope));
     }
     let c = Compiled::new(&flat)?;
+    let div = c.step_divisors()?;
     let index: HashMap<&str, usize> = c.model.blocks.iter().enumerate().map(|(i, b)| (b.id.as_str(), i)).collect();
     // check the blocks before simulating
     for id in &members {
         let i = index[id.as_str()];
         let b = &c.model.blocks[i];
         let what = b.kind.type_name();
+        let nin = c.inputs[i].len();
         let fine = match &b.kind {
-            BlockKind::Mux { inputs: 1 }
+            BlockKind::Mux { .. }
             | BlockKind::Constant { .. }
             | BlockKind::Gain { .. }
             | BlockKind::Sum { .. }
@@ -181,49 +333,63 @@ pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) ->
             | BlockKind::Switch { .. }
             | BlockKind::Relational { .. }
             | BlockKind::MinMax { .. }
+            | BlockKind::Lookup1d { .. }
             | BlockKind::UnitDelay { .. }
-            | BlockKind::DiscreteIntegrator { .. } => true,
-            BlockKind::Product => c.inputs[i].len() == 2,
+            | BlockKind::Zoh { .. }
+            | BlockKind::DiscreteIntegrator { .. }
+            | BlockKind::DiscreteTf { .. } => true,
+            BlockKind::Product => nin == 2,
             _ => false,
         };
         if !fine {
-            return Err(format!(
-                "{}: a `{what}` block has no fixed-point code yet; there are inports, outports, constant, gain, sum, product (two inputs), abs, sign, saturation, switch, relational, min_max, unit_delay and discrete_integrator",
-                id.replace(PATH_SEP, "/")
-            ));
+            return Err(format!("{}: a `{what}` block has no fixed-point code yet; there are {BLOCKS}", shown(id)));
         }
-        if c.width(i) != 1 {
-            return Err(format!("{}: fixed-point code takes scalar signals only", id.replace(PATH_SEP, "/")));
+        if c.outs[i].len() != 1 {
+            return Err(format!("{}: fixed-point code takes blocks with one output", shown(id)));
         }
         if c.cond[i].is_some() {
-            return Err(format!("{}: conditional subsystems have no fixed-point code yet", id.replace(PATH_SEP, "/")));
+            return Err(format!("{}: conditional subsystems have no fixed-point code yet", shown(id)));
         }
-        if let Some(ts) = c.sample_time[i] {
-            if (ts - model.dt).abs() > 1e-12 * model.dt {
-                return Err(format!("{}: every discrete block runs at the model's step dt = {} s in fixed-point code", id.replace(PATH_SEP, "/"), model.dt));
-            }
+        if c.trigger_of(i).is_some() {
+            return Err(format!("{}: triggered subsystems have no fixed-point code yet", shown(id)));
+        }
+        if matches!(b.kind, BlockKind::DiscreteTf { .. }) && c.width(i) != 1 {
+            return Err(format!("{}: a discrete transfer function takes a scalar signal in fixed-point code", shown(id)));
+        }
+        if matches!(b.kind, BlockKind::UnitDelay { .. } | BlockKind::Zoh { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::DiscreteTf { .. }) && div[i] == 0 {
+            return Err(format!("{}: its sample time is not a whole number of steps dt", shown(id)));
         }
     }
     let r = super::super::engine::simulate(&flat)?;
-    let n_steps = r.t.len();
+    let steps = r.t.len();
     let mut signals = Vec::new();
     let mut format_of: HashMap<usize, Format> = HashMap::new(); // by block
-    let mut series: HashMap<usize, &Vec<f64>> = HashMap::new();
+    let mut series: HashMap<usize, Vec<f64>> = HashMap::new(); // step after step, all elements
     for (k, id) in members.iter().enumerate() {
         let i = index[id.as_str()];
-        let v = r.signals.get(&format!("nm_range{k}")).ok_or("the simulation did not log a signal")?;
+        let w = c.width(i);
+        let name = format!("nm_range{k}");
+        let columns: Vec<&Vec<f64>> = if w == 1 {
+            vec![r.signals.get(&name).ok_or("the simulation did not log a signal")?]
+        } else {
+            (1..=w).map(|j| r.signals.get(&format!("{name}[{j}]")).ok_or("the simulation did not log a signal")).collect::<Result<_, _>>()?
+        };
+        let v: Vec<f64> = (0..steps).flat_map(|t| columns.iter().map(move |col| col[t])).collect();
         if v.iter().any(|x| !x.is_finite()) {
-            return Err(format!("{}: the simulation gives a value that is not a finite number", id.replace(PATH_SEP, "/")));
+            return Err(format!("{}: the simulation gives a value that is not a finite number", shown(id)));
         }
         let range = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
         let b = &c.model.blocks[i];
         let format = match &b.kind {
             // 0 or 1, -1 or 1: whole numbers
             BlockKind::Relational { .. } | BlockKind::Sign => Format { word, frac: 0 },
-            BlockKind::Constant { value } => format_for((value.as_slice()[0], value.as_slice()[0]), word, 1.0),
+            BlockKind::Constant { value } => {
+                let vals = value.as_slice();
+                format_for((vals.iter().copied().fold(f64::INFINITY, f64::min), vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)), word, 1.0)
+            }
             _ => format_for(range, word, options.margin),
         };
-        signals.push(FixedSignal { name: id[pre.len()..].replace(PATH_SEP, "/"), range, format });
+        signals.push(FixedSignal { name: shown(&id[pre.len()..]), width: w, range, format });
         format_of.insert(i, format);
         series.insert(i, v);
     }
@@ -234,165 +400,371 @@ pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) ->
             maker.insert(*s, i);
         }
     }
-    let input_of = |i: usize, p: usize| -> Result<(usize, Format), String> {
-        let m = maker[&c.inputs[i][p]];
-        format_of.get(&m).map(|f| (m, *f)).ok_or_else(|| format!("{}: its input comes from outside the subsystem", c.model.blocks[i].id.replace(PATH_SEP, "/")))
+    let slot_of: HashMap<usize, usize> = {
+        let mut at = 0;
+        members
+            .iter()
+            .map(|id| {
+                let i = index[id.as_str()];
+                let s = at;
+                at += c.width(i);
+                (i, s)
+            })
+            .collect()
+    };
+    let slots: usize = members.iter().map(|id| c.width(index[id.as_str()])).sum();
+    let input_of = |i: usize, p: usize| -> Result<Inp, String> {
+        let s = c.inputs[i][p];
+        let m = maker[&s];
+        match format_of.get(&m) {
+            Some(f) => Ok(Inp { slot: slot_of[&m], width: c.sig_w[s], format: *f }),
+            None => Err(format!("{}: its input comes from outside the subsystem", shown(&c.model.blocks[i].id))),
+        }
     };
     let inport_blocks: Vec<usize> = in_ids.iter().map(|id| index[format!("{pre}{id}").as_str()]).collect();
     let outport_blocks: Vec<usize> = out_ids.iter().map(|id| index[format!("{pre}{id}").as_str()]).collect();
 
-    // the code: S[k] is the raw value of signal k, X the states
-    let slot: HashMap<usize, usize> = members.iter().enumerate().map(|(k, id)| (index[id.as_str()], k)).collect();
-    let mut step = String::new();
-    let mut update = String::new();
-    let mut init = String::new();
-    let mut states = 0;
-    let sat = |e: &str, f: Format| format!("nm_sat({e}, {}, {})", f.raw_min(), f.raw_max());
-    let conv = |s: usize, from: Format, to: Format| -> String { format!("nm_shift((int64_t)S[{s}], {})", to.frac - from.frac) };
-    for &i in c.order.iter().filter(|i| slot.contains_key(i)) {
+    // the code: S[k] is the raw value of element k of the signals, X the states
+    let sv = format!("{prefix}_S");
+    let xv = format!("{prefix}_X");
+    let el = |a: &Inp, k: usize| format!("{sv}[{}]", a.slot + if a.width == 1 { 0 } else { k });
+    let conv = |e: String, from: Format, to: Format| -> String {
+        if from.frac == to.frac {
+            format!("(int64_t){e}")
+        } else {
+            format!("nm_fx_shift((int64_t){e}, {})", to.frac - from.frac)
+        }
+    };
+    let sat = |e: &str, f: Format| format!("nm_fx_sat({e}, {}, {})", f.raw_min(), f.raw_max());
+    let mut blocks = Vec::new();
+    let mut data = String::new();
+    let mut states = 0usize;
+    for &i in c.order.iter().filter(|i| slot_of.contains_key(i)) {
         let b = &c.model.blocks[i];
-        let o = slot[&i];
+        let o = slot_of[&i];
         let fo = format_of[&i];
-        let name = b.id[pre.len()..].replace(PATH_SEP, "/");
-        let _ = write!(step, "    /* {name}: {} */\n    ", fo.q());
+        let w = c.width(i);
+        let nin = c.inputs[i].len();
+        let port_in = inport_blocks.iter().position(|&j| j == i);
+        let port_out = outport_blocks.iter().position(|&j| j == i);
+        let ins: Vec<Inp> = if port_in.is_some() { Vec::new() } else { (0..nin).map(|p| input_of(i, p)).collect::<Result<_, _>>()? };
+        let name = shown(&b.id[pre.len()..]);
+        let mut out = format!("/* {name}: {}{} */\n", fo.q(), if w > 1 { format!(" x{w}") } else { String::new() });
+        let mut update = String::new();
+        let mut init = Vec::new();
+        let s = |k: usize| format!("{sv}[{}]", o + k);
+        let mut line = |text: String| {
+            out.push_str(&text);
+            out.push('\n');
+        };
         match &b.kind {
-            BlockKind::Mux { .. } if inport_blocks.contains(&i) => {
-                let _ = writeln!(step, "S[{o}] = {prefix}_U.{};", c_ident(&b.id[pre.len()..]));
-            }
+            _ if port_in.is_some() => {}
             BlockKind::Mux { .. } => {
-                let (m, f) = input_of(i, 0)?;
-                let _ = writeln!(step, "S[{o}] = {};", sat(&conv(slot[&m], f, fo), fo));
+                // the elements of its inputs one after the other
+                let mut k = 0;
+                for a in &ins {
+                    for j in 0..a.width {
+                        line(format!("{} = {};", s(k), sat(&conv(el(a, j), a.format, fo), fo)));
+                        k += 1;
+                    }
+                }
             }
             BlockKind::Constant { value } => {
-                let _ = writeln!(step, "S[{o}] = {};", fo.raw(value.as_slice()[0]));
+                for k in 0..w {
+                    line(format!("{} = {};", s(k), fo.raw(value.get(k))));
+                }
             }
-            BlockKind::Gain { k } => {
-                let (m, f) = input_of(i, 0)?;
-                let (kq, fk) = coefficient(k.as_slice()[0]);
-                let _ = writeln!(step, "S[{o}] = {};  /* k = {kq} / 2^{fk} */", sat(&format!("nm_shift((int64_t)S[{}] * {kq}, {})", slot[&m], fo.frac - f.frac - fk), fo));
+            BlockKind::Gain { k: g } => {
+                let a = &ins[0];
+                for k in 0..w {
+                    let (kq, fk) = coefficient(g.get(k));
+                    line(format!("{} = {};  /* k = {kq} / 2^{fk} */", s(k), sat(&format!("nm_fx_mul({}, {kq}, {})", el(a, k), fo.frac - a.format.frac - fk), fo)));
+                }
             }
             BlockKind::Sum { signs } => {
                 let signs: Vec<char> = signs.chars().filter(|ch| matches!(ch, '+' | '-')).collect();
-                let ins: Vec<(usize, Format)> = (0..c.inputs[i].len()).map(|p| input_of(i, p)).collect::<Result<_, _>>()?;
                 // 8 guard bits, as long as no input can overflow 64 bits
-                let fa = (fo.frac + 8).min(ins.iter().map(|(_, f)| f.frac).min().unwrap_or(fo.frac) + 30);
-                let fa_format = Format { word: 64, frac: fa };
-                let terms: Vec<String> = ins
-                    .iter()
-                    .enumerate()
-                    .map(|(p, (m, f))| format!("{} {}", if signs.get(p) == Some(&'-') { "-" } else { "+" }, conv(slot[m], *f, fa_format)))
-                    .collect();
-                let _ = writeln!(step, "S[{o}] = {};", sat(&format!("nm_shift({}, {})", terms.join(" "), fo.frac - fa), fo));
+                let fa = (fo.frac + 8).min(ins.iter().map(|a| a.format.frac).min().unwrap_or(fo.frac) + 30);
+                let acc = Format { word: 64, frac: fa };
+                if nin == 1 && ins[0].width > 1 && w == 1 {
+                    let a = &ins[0];
+                    let terms: Vec<String> = (0..a.width).map(|j| conv(el(a, j), a.format, acc)).collect();
+                    let neg = if signs.contains(&'-') { "-" } else { "" };
+                    line(format!("{} = {};", s(0), sat(&format!("nm_fx_shift({neg}({}), {})", terms.join(" + "), fo.frac - fa), fo)));
+                } else {
+                    for k in 0..w {
+                        let terms: Vec<String> =
+                            ins.iter().enumerate().map(|(p, a)| format!("{} {}", if signs.get(p) == Some(&'-') { "-" } else { "+" }, conv(el(a, k), a.format, acc))).collect();
+                        line(format!("{} = {};", s(k), sat(&format!("nm_fx_shift({}, {})", terms.join(" "), fo.frac - fa), fo)));
+                    }
+                }
             }
             BlockKind::Product => {
-                let (a, fa) = input_of(i, 0)?;
-                let (bb, fb) = input_of(i, 1)?;
-                let _ = writeln!(step, "S[{o}] = {};", sat(&format!("nm_shift((int64_t)S[{}] * S[{}], {})", slot[&a], slot[&bb], fo.frac - fa.frac - fb.frac), fo));
+                let (a, bb) = (&ins[0], &ins[1]);
+                for k in 0..w {
+                    line(format!("{} = {};", s(k), sat(&format!("nm_fx_mul({}, {}, {})", el(a, k), el(bb, k), fo.frac - a.format.frac - bb.format.frac), fo)));
+                }
             }
             BlockKind::Abs => {
-                let (m, f) = input_of(i, 0)?;
-                let _ = writeln!(step, "{{ const int64_t x = {}; S[{o}] = {}; }}", conv(slot[&m], f, fo), sat("x < 0 ? -x : x", fo));
+                let a = &ins[0];
+                for k in 0..w {
+                    line(format!("{{ const int64_t fv = {}; {} = {}; }}", conv(el(a, k), a.format, fo), s(k), sat("fv < 0 ? -fv : fv", fo)));
+                }
             }
             BlockKind::Sign => {
-                let (m, _) = input_of(i, 0)?;
-                let _ = writeln!(step, "S[{o}] = S[{m}] > 0 ? 1 : (S[{m}] < 0 ? -1 : 0);", m = slot[&m]);
+                let a = &ins[0];
+                for k in 0..w {
+                    line(format!("{} = {x} > 0 ? 1 : ({x} < 0 ? -1 : 0);", s(k), x = el(a, k)));
+                }
             }
             BlockKind::Saturation { lower, upper } => {
-                let (m, f) = input_of(i, 0)?;
+                let a = &ins[0];
                 let (lo, hi) = (fo.raw(*lower), fo.raw(*upper));
-                let _ = writeln!(step, "{{ const int64_t x = {}; S[{o}] = {}; }}", conv(slot[&m], f, fo), sat(&format!("x < {lo} ? {lo} : (x > {hi} ? {hi} : x)"), fo));
+                for k in 0..w {
+                    line(format!("{{ const int64_t fv = {}; {} = {}; }}", conv(el(a, k), a.format, fo), s(k), sat(&format!("fv < {lo} ? {lo} : (fv > {hi} ? {hi} : fv)"), fo)));
+                }
             }
             BlockKind::Switch { threshold } => {
-                let (a, fa) = input_of(i, 0)?;
-                let (ctl, fc) = input_of(i, 1)?;
-                let (bb, fb) = input_of(i, 2)?;
+                let (a, ctl, bb) = (&ins[0], &ins[1], &ins[2]);
                 // the threshold in the control's format, rounded up: x >= threshold exactly as far as raw values go
-                let th = (threshold * (fc.frac as f64).exp2()).ceil() as i64;
-                let _ = writeln!(step, "S[{o}] = S[{}] >= {th} ? {} : {};", slot[&ctl], sat(&conv(slot[&a], fa, fo), fo), sat(&conv(slot[&bb], fb, fo), fo));
+                let th = (threshold * (ctl.format.frac as f64).exp2()).ceil() as i64;
+                for k in 0..w {
+                    line(format!(
+                        "{} = {} >= {th} ? {} : {};",
+                        s(k),
+                        el(ctl, k),
+                        sat(&conv(el(a, k), a.format, fo), fo),
+                        sat(&conv(el(bb, k), bb.format, fo), fo)
+                    ));
+                }
             }
             BlockKind::Relational { op } => {
-                let (a, fa) = input_of(i, 0)?;
-                let (bb, fb) = input_of(i, 1)?;
-                let common = Format { word: 64, frac: fa.frac.max(fb.frac).min(fa.frac.min(fb.frac) + 31) };
-                let _ = writeln!(step, "S[{o}] = {} {} {} ? 1 : 0;", conv(slot[&a], fa, common), op.c_op(), conv(slot[&bb], fb, common));
+                let (a, bb) = (&ins[0], &ins[1]);
+                let common = Format { word: 64, frac: a.format.frac.max(bb.format.frac).min(a.format.frac.min(bb.format.frac) + 31) };
+                for k in 0..w {
+                    line(format!("{} = {} {} {} ? 1 : 0;", s(k), conv(el(a, k), a.format, common), op.c_op(), conv(el(bb, k), bb.format, common)));
+                }
             }
             BlockKind::MinMax { function, .. } => {
-                let ins: Vec<(usize, Format)> = (0..c.inputs[i].len()).map(|p| input_of(i, p)).collect::<Result<_, _>>()?;
-                let pick = if *function == MinMaxFn::Min { "<" } else { ">" };
-                let mut e = conv(slot[&ins[0].0], ins[0].1, fo);
-                for (m, f) in &ins[1..] {
-                    let x = conv(slot[m], *f, fo);
-                    e = format!("nm_pick{}({e}, {x})", if pick == "<" { "min" } else { "max" });
+                let f = if *function == MinMaxFn::Min { "nm_fx_min" } else { "nm_fx_max" };
+                // one vector input: over its elements; else element by element
+                let terms: Vec<Vec<String>> = if nin == 1 && ins[0].width > 1 && w == 1 {
+                    vec![(0..ins[0].width).map(|j| conv(el(&ins[0], j), ins[0].format, fo)).collect()]
+                } else {
+                    (0..w).map(|k| ins.iter().map(|a| conv(el(a, k), a.format, fo)).collect()).collect()
+                };
+                for (k, t) in terms.iter().enumerate() {
+                    let e = t[1..].iter().fold(t[0].clone(), |e, x| format!("{f}({e}, {x})"));
+                    line(format!("{} = {};", s(k), sat(&e, fo)));
                 }
-                let _ = writeln!(step, "S[{o}] = {};", sat(&e, fo));
+            }
+            BlockKind::Lookup1d { breakpoints, table, interp, extrap } => {
+                let a = &ins[0];
+                let fi = a.format;
+                let ax = Axis::new(breakpoints, *interp, *extrap, "breakpoints").map_err(|e| format!("{name}: {e}"))?;
+                let t = format!("{prefix}_L{o}");
+                let n = breakpoints.len();
+                let ints = |v: Vec<i64>| v.iter().map(|x| format!("{x}")).collect::<Vec<_>>().join(", ");
+                let bounds: Vec<i64> = ax.bounds.iter().map(|x| ((x * (fi.frac as f64).exp2()).ceil()).clamp(-(2f64.powi(62)), 2f64.powi(62)) as i64).collect();
+                let _ = writeln!(data, "/* {name}: breakpoints in {}, values in {} */", fi.q(), fo.q());
+                if !bounds.is_empty() {
+                    let _ = writeln!(data, "static const int64_t {t}_B[{}] = {{ {} }};", bounds.len(), ints(bounds.clone()));
+                }
+                let _ = writeln!(data, "static const int64_t {t}_T[{n}] = {{ {} }};", ints(table.iter().map(|v| fo.wide(*v)).collect()));
+                let linear = matches!(ax.kind, AxisKind::LinearClip | AxisKind::LinearExtrap);
+                if linear {
+                    let slopes: Vec<(i64, i32)> = (0..n - 1).map(|j| coefficient((table[j + 1] - table[j]) / (breakpoints[j + 1] - breakpoints[j]))).collect();
+                    let _ = writeln!(data, "static const int64_t {t}_P[{n}] = {{ {} }};", ints(breakpoints.iter().map(|v| fi.wide(*v)).collect()));
+                    let _ = writeln!(data, "static const int64_t {t}_Q[{}] = {{ {} }};", n - 1, ints(slopes.iter().map(|q| q.0).collect()));
+                    let _ = writeln!(data, "static const int {t}_F[{}] = {{ {} }};", n - 1, ints(slopes.iter().map(|q| (fo.frac - fi.frac - q.1) as i64).collect()));
+                }
+                let seg = |j: &str| sat(&format!("nm_fx_add({t}_T[{j}], nm_fx_mul(fv - {t}_P[{j}], {t}_Q[{j}], {t}_F[{j}]))"), fo);
+                for k in 0..w {
+                    let region = if bounds.is_empty() { String::new() } else { format!(" while (r < {}u && fv >= {t}_B[r]) ++r;", ax.bounds.len()) };
+                    let value = match ax.kind {
+                        AxisKind::LinearClip => format!("r == 0u ? {} : (r == {n}u ? {} : {})", sat(&format!("{t}_T[0]"), fo), sat(&format!("{t}_T[{}]", n - 1), fo), seg("r - 1u")),
+                        AxisKind::LinearExtrap => seg("r"),
+                        AxisKind::Nearest | AxisKind::Previous => sat(&format!("{t}_T[r]"), fo),
+                    };
+                    let x_used = if linear || !bounds.is_empty() { "" } else { " (void)fv;" };
+                    line(format!("{{ const int64_t fv = {}; unsigned r = 0u;{region}{x_used} {} = {value}; }}", el(a, k), s(k)));
+                }
             }
             BlockKind::UnitDelay { x0, .. } => {
-                let (m, f) = input_of(i, 0)?;
-                let _ = writeln!(step, "S[{o}] = (int32_t)X[{states}];");
-                let _ = writeln!(update, "    X[{states}] = {};  /* {name} */", sat(&conv(slot[&m], f, fo), fo));
-                let _ = writeln!(init, "    X[{states}] = {};", fo.raw(x0.as_slice().first().copied().unwrap_or(0.0)));
-                states += 1;
+                let a = &ins[0];
+                for k in 0..w {
+                    line(format!("if (@HIT@) {} = (int32_t){xv}[{}];", s(k), states + k));
+                    let _ = writeln!(update, "{xv}[{}] = {};", states + k, sat(&conv(el(a, k), a.format, fo), fo));
+                    init.push((states + k, fo.raw(x0.get(k))));
+                }
+                states += w;
             }
-            BlockKind::DiscreteIntegrator { k, x0, .. } => {
+            BlockKind::Zoh { .. } => {
+                let a = &ins[0];
+                for k in 0..w {
+                    line(format!("if (@HIT@) {} = {};", s(k), sat(&conv(el(a, k), a.format, fo), fo)));
+                }
+            }
+            BlockKind::DiscreteIntegrator { k: g, x0, .. } => {
                 // the state keeps 16 more fraction bits than the output
-                let (m, f) = input_of(i, 0)?;
-                let fs = Format { word: (word + 16).min(62), frac: fo.frac + 16 };
-                let (kq, fk) = coefficient(k * model.dt);
-                let _ = writeln!(step, "S[{o}] = {};", sat(&format!("nm_shift(X[{states}], -16)"), fo));
-                let _ = writeln!(
-                    update,
-                    "    X[{states}] = nm_clamp(X[{states}] + nm_shift((int64_t)S[{}] * {kq}, {}), {}, {});  /* {name}: k dt = {kq} / 2^{fk} */",
-                    slot[&m],
-                    fs.frac - f.frac - fk,
+                let a = &ins[0];
+                let fs = fo.frac + 16;
+                let (kq, fk) = coefficient(g * c.sample_time[i].unwrap_or(model.dt));
+                for k in 0..w {
+                    line(format!("if (@HIT@) {} = {};", s(k), sat(&format!("nm_fx_shift({xv}[{}], -16)", states + k), fo)));
+                    let _ = writeln!(
+                        update,
+                        "{xv}[{st}] = nm_fx_clamp(nm_fx_add({xv}[{st}], nm_fx_mul({}, {kq}, {})), {}, {});  /* k ts = {kq} / 2^{fk} */",
+                        el(a, k),
+                        fs - a.format.frac - fk,
+                        fo.raw_min() * 65536,
+                        fo.raw_max() * 65536,
+                        st = states + k
+                    );
+                    init.push((states + k, ((x0.get(k) * (fs as f64).exp2()).round() as i64).clamp(fo.raw_min() * 65536, fo.raw_max() * 65536)));
+                }
+                states += w;
+            }
+            BlockKind::DiscreteTf { num, den, .. } => {
+                // y[k] = b0 u[k] + b1 u[k-1] + … - a1 y[k-1] - …; past inputs in the input's
+                // format, past outputs and the sum with 16 more fraction bits
+                let a = &ins[0];
+                let ss = tf_to_ss(num, den).map_err(|e| format!("{name}: {e}"))?;
+                let n = ss.n();
+                let d: Vec<f64> = den.iter().copied().skip_while(|v| *v == 0.0).collect();
+                let nm: Vec<f64> = num.iter().copied().skip_while(|v| *v == 0.0).collect();
+                let an: Vec<f64> = d.iter().map(|v| v / d[0]).collect();
+                let mut bn = vec![0.0; n + 1 - nm.len()];
+                bn.extend(nm.iter().map(|v| v / d[0]));
+                let fa = fo.frac + 16;
+                let (uh, yh, cur) = (states, states + n, states + 2 * n);
+                let mut terms = Vec::new();
+                for (j, bj) in bn.iter().enumerate() {
+                    if *bj == 0.0 {
+                        continue;
+                    }
+                    let (q, f) = coefficient(*bj);
+                    let x = if j == 0 { el(a, 0) } else { format!("{xv}[{}]", uh + j - 1) };
+                    terms.push(format!("nm_fx_mul({x}, {q}, {})", fa - a.format.frac - f));
+                }
+                for (j, aj) in an.iter().enumerate().skip(1) {
+                    if *aj == 0.0 {
+                        continue;
+                    }
+                    let (q, f) = coefficient(-aj);
+                    terms.push(format!("nm_fx_mul({xv}[{}], {q}, {})", yh + j - 1, -f));
+                }
+                let sum = terms.iter().skip(1).fold(terms.first().cloned().unwrap_or("0".into()), |e, t| format!("nm_fx_add({e}, {t})"));
+                line(format!(
+                    "if (@HIT@) {{ {xv}[{cur}] = nm_fx_clamp({sum}, {}, {}); {} = {}; }}",
                     fo.raw_min() * 65536,
-                    fo.raw_max() * 65536
-                );
-                let _ = writeln!(init, "    X[{states}] = {};", (x0.as_slice().first().copied().unwrap_or(0.0) * (fs.frac as f64).exp2()).round() as i64);
-                states += 1;
+                    fo.raw_max() * 65536,
+                    s(0),
+                    sat(&format!("nm_fx_shift({xv}[{cur}], -16)"), fo)
+                ));
+                for j in (1..n).rev() {
+                    let _ = write!(update, "{xv}[{}] = {xv}[{}]; {xv}[{}] = {xv}[{}]; ", uh + j, uh + j - 1, yh + j, yh + j - 1);
+                }
+                if n > 0 {
+                    let _ = writeln!(update, "{xv}[{uh}] = {}; {xv}[{yh}] = {xv}[{cur}];", el(a, 0));
+                }
+                states += 2 * n + 1;
             }
             _ => unreachable!("checked above"),
         }
-        if outport_blocks.contains(&i) {
-            let _ = writeln!(step, "    {prefix}_Y.{} = S[{o}];", c_ident(&b.id[pre.len()..]));
-        }
+        blocks.push(FxBlock { id: b.id.clone(), name, width: w, slot: o, format: fo, div: div[i], port_in, port_out, out, update, init });
     }
 
     // inputs and outputs with their simulated values; the tolerance of an output: its own
     // rounding, and the steps of its format again for every rounding before it, at most 64
-    let ports = |ids: &[String], blocks: &[usize], output: bool| -> Vec<FixedPort> {
+    let ports = |ids: &[String], list: &[usize], output: bool| -> Vec<FixedPort> {
         ids.iter()
-            .zip(blocks)
+            .zip(list)
             .map(|(id, i)| {
                 let f = format_of[i];
-                let rounding = signals.len().min(64) as f64;
-                let range = signals[slot[i]].range;
-                let decides = matches!(c.model.blocks[maker[&c.inputs[*i][0]]].kind, BlockKind::Relational { .. } | BlockKind::Sign);
+                let rounding = slots.min(64) as f64;
+                let k = members.iter().position(|m| index[m.as_str()] == *i).unwrap();
+                let range = signals[k].range;
+                // outputs that jump: a comparison, a sign, a staircase
+                let decides = matches!(
+                    c.model.blocks[maker[&c.inputs[*i][0]]].kind,
+                    BlockKind::Relational { .. } | BlockKind::Sign | BlockKind::Lookup1d { interp: crate::model::Interp::Nearest | crate::model::Interp::Previous, .. }
+                );
                 FixedPort {
-                    flips: (output && decides).then(|| (n_steps / 200).max(1)),
                     name: c_ident(id),
+                    width: c.width(*i),
                     format: f,
                     values: series[i].clone(),
                     tolerance: if output { f.lsb() * (1.0 + rounding) + (range.1 - range.0).abs() * (2.0f64).powi(-(word as i32) + 4) } else { 0.0 },
+                    flips: (output && decides).then(|| (steps / 200).max(1)),
                 }
             })
             .collect()
     };
     let inputs = ports(&in_ids, &inport_blocks, false);
     let outputs = ports(&out_ids, &outport_blocks, true);
+    Ok(FixedPlan { subsystem: subsystem.to_string(), prefix, word, signals, inputs, outputs, steps, blocks, slots, states, data })
+}
 
-    let up = prefix.to_uppercase();
-    let mut h = format!(
-        "/* Generated by Numera: subsystem `{subsystem}` of model `{}` in fixed point, {word}-bit words.\n * A value is raw / 2^frac. Formats from a simulation of the model (ranges widened by {}):\n",
-        model.name, options.margin
-    );
-    for s in &signals {
-        let _ = writeln!(h, " *   {:<24} {:<8} logged {} .. {}", s.name, s.format.q(), s.range.0, s.range.1);
+impl FixedPlan {
+    /// The C of a block's output, with `hit` for its sample hit.
+    fn block_out(&self, b: &FxBlock, hit: &str) -> String {
+        b.out.replace("@HIT@", hit)
     }
-    let _ = writeln!(h, " */\n#ifndef {up}_H\n#define {up}_H\n\n#include <stdint.h>\n");
-    for (what, list) in [("in", &inputs), ("out", &outputs)] {
+
+    /// The static data: signals, states and tables.
+    fn data_c(&self) -> String {
+        let p = &self.prefix;
+        format!(
+            "static int32_t {p}_S[{}];  /* {}: raw values of its signals */\nstatic int64_t {p}_X[{}];  /* its states */\n{}",
+            self.slots.max(1),
+            self.subsystem,
+            self.states.max(1),
+            self.data
+        )
+    }
+
+    /// The statements that start the states again.
+    fn init_c(&self, indent: &str) -> String {
+        let p = &self.prefix;
+        let mut s = format!("{indent}{{ unsigned k; for (k = 0u; k < {}u; ++k) {p}_S[k] = 0; for (k = 0u; k < {}u; ++k) {p}_X[k] = 0; }}\n", self.slots.max(1), self.states.max(1));
+        for b in &self.blocks {
+            for (k, v) in &b.init {
+                let _ = writeln!(s, "{indent}{p}_X[{k}] = {v};");
+            }
+        }
+        s
+    }
+
+    /// The header comment: the format of every signal.
+    fn formats_comment(&self, margin: Option<f64>) -> String {
+        let mut h = format!("/* `{}` in fixed point, {}-bit words; a value is raw / 2^frac. Formats from a simulation of the model", self.subsystem, self.word);
+        if let Some(m) = margin {
+            let _ = write!(h, " (ranges widened by {m})");
+        }
+        h.push_str(":\n");
+        for s in &self.signals {
+            let _ = writeln!(h, " *   {:<24} {:<8} logged {} .. {}", s.name, s.format.q(), s.range.0, s.range.1);
+        }
+        h.push_str(" */\n");
+        h
+    }
+}
+
+/// Fixed-point C for the subsystem `subsystem` (a block at the top of the model), with ranges
+/// from a simulation of the whole model, as its own files with a replay test.
+pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Result<FixedCode, String> {
+    let plan = plan_fixed(model, subsystem, options)?;
+    let prefix = plan.prefix.clone();
+    let up = prefix.to_uppercase();
+    let mut h = format!("/* Generated by Numera from model `{}`.\n", model.name);
+    h.push_str(&plan.formats_comment(Some(options.margin))[2..]);
+    let _ = writeln!(h, "#ifndef {up}_H\n#define {up}_H\n\n#include <stdint.h>\n");
+    let field = |p: &FixedPort| if p.width == 1 { format!("int32_t {};", p.name) } else { format!("int32_t {}[{}];", p.name, p.width) };
+    for (what, list) in [("in", &plan.inputs), ("out", &plan.outputs)] {
         let _ = writeln!(h, "typedef struct {{");
         for p in list.iter() {
-            let _ = writeln!(h, "    int32_t {};  /* {} */", p.name, p.format.q());
+            let _ = writeln!(h, "    {}  /* {} */", field(p), p.format.q());
         }
         if list.is_empty() {
             let _ = writeln!(h, "    int32_t unused;");
@@ -402,92 +774,93 @@ pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) ->
             let _ = writeln!(h, "#define {up}_{}_{}_FRAC {}", what.to_uppercase(), p.name.to_uppercase(), p.format.frac);
         }
     }
-    let _ = writeln!(
-        h,
-        "\nextern {prefix}_in_t {prefix}_U;\nextern {prefix}_out_t {prefix}_Y;\n\nvoid {prefix}_init(void);\nvoid {prefix}_step(void);\n\n#endif"
+    let _ = writeln!(h, "\nextern {prefix}_in_t {prefix}_U;\nextern {prefix}_out_t {prefix}_Y;\n\nvoid {prefix}_init(void);\nvoid {prefix}_step(void);\n\n#endif");
+
+    // the step: counters for the sample hits of the slower blocks
+    let rates: BTreeSet<u64> = plan.blocks.iter().map(|b| b.div).filter(|d| *d > 1).collect();
+    let hit = |d: u64| if d > 1 { format!("{prefix}_R{d} == 0u") } else { "1".to_string() };
+    let elem = |name: &str, w: usize, k: usize| if w == 1 { name.to_string() } else { format!("{name}[{k}]") };
+    let mut step = String::new();
+    let mut update = String::new();
+    for b in &plan.blocks {
+        let mut out = plan.block_out(b, &hit(b.div));
+        if let Some(p) = b.port_in {
+            let port = &plan.inputs[p];
+            for k in 0..b.width {
+                let _ = writeln!(out, "{prefix}_S[{}] = {prefix}_U.{};", b.slot + k, elem(&port.name, port.width, k));
+            }
+        }
+        if let Some(p) = b.port_out {
+            let port = &plan.outputs[p];
+            for k in 0..b.width {
+                let _ = writeln!(out, "{prefix}_Y.{} = {prefix}_S[{}];", elem(&port.name, port.width, k), b.slot + k);
+            }
+        }
+        for l in out.lines() {
+            let _ = writeln!(step, "    {l}");
+        }
+        if !b.update.is_empty() {
+            let _ = writeln!(update, "    if ({}) {{  /* {} */", hit(b.div), b.name);
+            for l in b.update.lines() {
+                let _ = writeln!(update, "        {l}");
+            }
+            let _ = writeln!(update, "    }}");
+        }
+    }
+    for d in &rates {
+        let _ = writeln!(update, "    if (++{prefix}_R{d} == {d}u) {prefix}_R{d} = 0u;");
+    }
+    let counters: String = rates.iter().map(|d| format!("static uint32_t {prefix}_R{d};  /* steps since the last sample of the blocks every {d} steps */\n")).collect();
+    let counters_init: String = rates.iter().map(|d| format!("    {prefix}_R{d} = 0u;\n")).collect();
+    let body = format!(
+        "{prefix}_in_t {prefix}_U;\n{prefix}_out_t {prefix}_Y;\n{}{counters}\n@HELPERS@void {prefix}_init(void)\n{{\n{}{counters_init}}}\n\nvoid {prefix}_step(void)\n{{\n{step}    /* the states for the next step */\n{update}}}\n",
+        plan.data_c(),
+        plan.init_c("    ")
     );
-    let n_states = states.max(1);
     let cfile = format!(
-        r#"/* Generated by Numera: subsystem `{subsystem}` in fixed point, integers only. See {prefix}.h. */
-#include "{prefix}.h"
-
-{prefix}_in_t {prefix}_U;
-{prefix}_out_t {prefix}_Y;
-static int32_t S[{n}];
-static int64_t X[{n_states}];
-
-/* x * 2^s, rounded to the nearest (halves up) when s < 0, saturated to 64 bits when s > 0 */
-static int64_t nm_shift(int64_t x, int s)
-{{
-    if (s >= 0) {{
-        if (s >= 62) return x == 0 ? 0 : (x > 0 ? INT64_MAX : INT64_MIN);
-        if (x > (INT64_MAX >> s)) return INT64_MAX;
-        if (x < (INT64_MIN >> s)) return INT64_MIN;
-        return x * ((int64_t)1 << s);
-    }}
-    if (s <= -63) return 0;
-    return (x + ((int64_t)1 << (-s - 1))) >> -s;
-}}
-
-static int64_t nm_clamp(int64_t x, int64_t lo, int64_t hi)
-{{
-    return x < lo ? lo : (x > hi ? hi : x);
-}}
-
-static int32_t nm_sat(int64_t x, int64_t lo, int64_t hi)
-{{
-    return (int32_t)nm_clamp(x, lo, hi);
-}}
-
-static int64_t nm_pickmin(int64_t a, int64_t b) {{ return a < b ? a : b; }}
-static int64_t nm_pickmax(int64_t a, int64_t b) {{ return a > b ? a : b; }}
-
-void {prefix}_init(void)
-{{
-    unsigned k;
-    for (k = 0; k < {n}u; ++k) S[k] = 0;
-    for (k = 0; k < {n_states}u; ++k) X[k] = 0;
-{init}}}
-
-void {prefix}_step(void)
-{{
-    (void)nm_pickmin;
-    (void)nm_pickmax;
-    (void)nm_clamp;
-{step}    /* the states for the next step */
-{update}}}
-"#,
-        n = signals.len()
+        "/* Generated by Numera: subsystem `{subsystem}` in fixed point, integers only. See {prefix}.h. */\n#include \"{prefix}.h\"\n\n{}",
+        body.replace("@HELPERS@", &used_helpers(&body))
     );
 
     // the test: the simulated inputs in, the outputs against the simulation
-    let mut t = format!("/* Generated by Numera: replays the simulation of `{}` through the fixed-point code of `{subsystem}`. */\n#include \"{prefix}.h\"\n#include <math.h>\n#include <stdio.h>\n\n#define STEPS {n_steps}\n", model.name);
-    for p in &inputs {
+    let mut t = format!(
+        "/* Generated by Numera: replays the simulation of `{}` through the fixed-point code of `{subsystem}`. */\n#include \"{prefix}.h\"\n#include <math.h>\n#include <stdio.h>\n\n#define STEPS {}\n",
+        model.name, plan.steps
+    );
+    for p in &plan.inputs {
         let raws: Vec<String> = p.values.iter().map(|x| p.format.raw(*x).to_string()).collect();
-        let _ = writeln!(t, "static const int32_t in_{}[STEPS] = {{ {} }};", p.name, raws.join(", "));
+        let _ = writeln!(t, "static const int32_t in_{}[STEPS * {}] = {{ {} }};", p.name, p.width, raws.join(", "));
     }
-    for p in &outputs {
+    for p in &plan.outputs {
         let vals: Vec<String> = p.values.iter().map(|x| format!("{x:e}")).collect();
-        let _ = writeln!(t, "static const double out_{}[STEPS] = {{ {} }};", p.name, vals.join(", "));
+        let _ = writeln!(t, "static const double out_{}[STEPS * {}] = {{ {} }};", p.name, p.width, vals.join(", "));
     }
     let _ = writeln!(t, "\nint main(void)\n{{\n    int k, bad = 0;");
-    for p in &outputs {
-        let _ = writeln!(t, "    double err_{} = 0.0;\n    int flips_{} = 0;", p.name, p.name);
+    for p in &plan.outputs {
+        let _ = writeln!(t, "    double err_{0} = 0.0;\n    int flips_{0} = 0;", p.name);
     }
     let _ = writeln!(t, "    {prefix}_init();\n    for (k = 0; k < STEPS; ++k) {{");
-    for p in &inputs {
-        let _ = writeln!(t, "        {prefix}_U.{0} = in_{0}[k];", p.name);
+    for p in &plan.inputs {
+        for j in 0..p.width {
+            let _ = writeln!(t, "        {prefix}_U.{} = in_{}[k * {} + {j}];", elem(&p.name, p.width, j), p.name, p.width);
+        }
     }
     let _ = writeln!(t, "        {prefix}_step();");
-    for p in &outputs {
-        let _ = writeln!(
-            t,
-            "        {{ const double e = fabs(ldexp((double){prefix}_Y.{0}, -({1})) - out_{0}[k]); if (e > 0.5) ++flips_{0}; else if (e > err_{0}) err_{0} = e; }}",
-            p.name, p.format.frac
-        );
+    for p in &plan.outputs {
+        for j in 0..p.width {
+            let _ = writeln!(
+                t,
+                "        {{ const double e = fabs(ldexp((double){prefix}_Y.{}, -({})) - out_{n}[k * {} + {j}]); if (e > {tol:e}) ++flips_{n}; else if (e > err_{n}) err_{n} = e; }}",
+                elem(&p.name, p.width, j),
+                p.format.frac,
+                p.width,
+                n = p.name,
+                tol = p.tolerance
+            );
+        }
     }
     let _ = writeln!(t, "    }}");
-    for p in &outputs {
+    for p in &plan.outputs {
         let _ = writeln!(
             t,
             "    printf(\"{0}: largest error %g, tolerance %g, other side of its threshold at %d of %d steps (%d allowed)\\n\", err_{0}, {1:e}, flips_{0}, STEPS, {2});\n    if (!(err_{0} <= {1:e}) || flips_{0} > {2}) bad = 1;",
@@ -501,10 +874,103 @@ void {prefix}_step(void)
     Ok(FixedCode {
         files: vec![(format!("{prefix}.h"), h), (format!("{prefix}.c"), cfile), (format!("{prefix}_test.c"), t)],
         prefix,
-        signals,
-        inputs,
-        outputs,
+        signals: plan.signals,
+        inputs: plan.inputs,
+        outputs: plan.outputs,
     })
+}
+
+/// The subsystems of a model with `fixed_point` set, as the C generator of the whole model uses
+/// them: each block of such a subsystem gets the integer code of its plan instead of its
+/// floating-point code.
+pub(crate) struct FixedCodegen {
+    plans: Vec<FixedPlan>,
+    /// Flattened block id: plan and block.
+    by_id: HashMap<String, (usize, usize)>,
+}
+
+impl FixedCodegen {
+    pub fn new(model: &Model) -> Result<FixedCodegen, String> {
+        let mut plans = Vec::new();
+        for b in &model.blocks {
+            if let BlockKind::Subsystem { fixed_point: Some(fx), .. } = &b.kind {
+                if model.target.as_ref().is_some_and(|t| t.tuning) {
+                    return Err(format!("{}: live tuning does not change the parameters of a fixed-point subsystem yet; switch off live tuning or fixed point", b.id));
+                }
+                plans.push(plan_fixed(model, &b.id, &FixedOptions { word: fx.word, margin: fx.margin }).map_err(|e| format!("{} (fixed point): {e}", b.id))?);
+            }
+        }
+        // fixed point set on a subsystem further down
+        fn nested(blocks: &[Block], top: bool) -> Option<String> {
+            blocks.iter().find_map(|b| match &b.kind {
+                BlockKind::Subsystem { fixed_point: Some(_), .. } if !top => Some(b.id.clone()),
+                BlockKind::Subsystem { blocks, .. } => nested(blocks, false),
+                _ => None,
+            })
+        }
+        if let Some(id) = nested(&model.blocks, true) {
+            return Err(format!("{id}: fixed point is set on a subsystem at the top of the model"));
+        }
+        let by_id = plans.iter().enumerate().flat_map(|(p, plan)| plan.blocks.iter().enumerate().map(move |(k, b)| (b.id.clone(), (p, k)))).collect();
+        Ok(FixedCodegen { plans, by_id })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.plans.is_empty()
+    }
+
+    /// Is block `id` (flattened) part of a fixed-point subsystem?
+    pub fn contains(&self, id: &str) -> bool {
+        self.by_id.contains_key(id)
+    }
+
+    /// Declarations at file scope: signals, states and tables of every plan.
+    pub fn data_c(&self) -> String {
+        self.plans.iter().map(|p| format!("{}{}", p.formats_comment(None), p.data_c())).collect()
+    }
+
+    /// Statements of the init function.
+    pub fn init_c(&self) -> String {
+        self.plans.iter().map(|p| p.init_c("    ")).collect()
+    }
+
+    /// The C of block `id` in the outputs of a step: what runs once per step (`hit` is its
+    /// sample hit), and what runs at every evaluation (the value of an outport of the
+    /// subsystem, which `y_out(k)` names). `u_in(k)` is the floating-point value of element k
+    /// of an inport's input.
+    pub fn output(&self, id: &str, hit: &str, u_in: &dyn Fn(usize) -> String, y_out: &dyn Fn(usize) -> String) -> Option<(String, String)> {
+        let &(p, k) = self.by_id.get(id)?;
+        let plan = &self.plans[p];
+        let b = &plan.blocks[k];
+        let mut once = plan.block_out(b, hit);
+        if b.port_in.is_some() {
+            let scale = (b.format.frac as f64).exp2();
+            for k in 0..b.width {
+                let _ = writeln!(
+                    once,
+                    "{}_S[{}] = nm_fx_from((double){} * {scale:e}, {}, {});",
+                    plan.prefix,
+                    b.slot + k,
+                    u_in(k),
+                    b.format.raw_min(),
+                    b.format.raw_max()
+                );
+            }
+        }
+        let mut always = String::new();
+        if b.port_out.is_some() {
+            for k in 0..b.width {
+                let _ = writeln!(always, "{} = (real_t)((double){}_S[{}] * {:e});", y_out(k), plan.prefix, b.slot + k, b.format.lsb());
+            }
+        }
+        Some((once, always))
+    }
+
+    /// The C of block `id` at its sample hits, after the outputs of a step.
+    pub fn update(&self, id: &str) -> Option<String> {
+        let &(p, k) = self.by_id.get(id)?;
+        Some(self.plans[p].blocks[k].update.clone())
+    }
 }
 
 #[cfg(test)]
@@ -523,5 +989,14 @@ mod tests {
         assert_eq!(format_for((0.0, 4.0), 16, 1.0).frac, 12);
         assert_eq!(coefficient(0.75), (1610612736, 31));
         assert_eq!(coefficient(-3.0), (-1610612736, 29));
+    }
+
+    #[test]
+    fn only_the_helpers_in_use_and_theirs() {
+        let h = used_helpers("x = nm_fx_mul(a, b, 3);");
+        assert!(h.contains("nm_fx_mul(") && h.contains("nm_fx_shift(") && h.contains("nm_fx_add("));
+        assert!(!h.contains("nm_fx_min(") && !h.contains("nm_fx_from("));
+        // dependencies first
+        assert!(h.find("nm_fx_shift(").unwrap() < h.find("nm_fx_mul(").unwrap());
     }
 }

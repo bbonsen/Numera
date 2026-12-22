@@ -432,7 +432,7 @@ fn pico_projects_build() {
         "",
     )
     .unwrap();
-    for (tag, m) in [("dimmer", example("pico_dimmer")), ("single", single), ("tuned", tuned), ("bus", bus)] {
+    for (tag, m) in [("dimmer", example("pico_dimmer")), ("single", single), ("tuned", tuned), ("bus", bus), ("fixed", example("pico_fixed"))] {
         let d = temp(&format!("arm_{tag}"));
         generate(&m).unwrap().write_to(&d).unwrap();
         let build = d.join("build");
@@ -448,6 +448,31 @@ fn pico_projects_build() {
         assert_eq!(uf2.len(), 512 * bin.len().div_ceil(256));
         assert_eq!(&uf2[32..32 + 256], &bin[..256]);
         std::fs::remove_dir_all(d).unwrap();
+    }
+}
+
+/// The controller of `pico_fixed` runs in integers on the board, and drives the heater as the
+/// same controller in floating point does, to a step of its 16-bit format.
+#[test]
+fn the_pico_runs_a_fixed_point_controller() {
+    let fixed = example("pico_fixed");
+    let src = generate(&fixed).unwrap().files.into_iter().find(|(n, _)| n == "src/pico_fixed.c").unwrap().1;
+    assert!(src.contains("static int32_t control_fx_S[") && src.contains("nm_fx_mul("), "{src}");
+    let mut float = fixed.clone();
+    if let numera_sim::model::BlockKind::Subsystem { fixed_point, .. } = &mut float.blocks.iter_mut().find(|b| b.id == "control").unwrap().kind {
+        *fixed_point = None;
+    }
+    // the sensor reads 1000 counts (0.806 V), the setpoint is 0.8 V and then 1.6 V
+    let body = "board_init(); pico_fixed_init(); board_start(); adc_value = 1000u;\n    for (int k = 0; k < 8; ++k) { step(100); printf(\"%u\\n\", (unsigned)(get(0x4005005Cu) >> 16)); }";
+    let Some(a) = on_fake_pico(&fixed, "fixed", body) else { return };
+    let b = on_fake_pico(&float, "float", body).unwrap();
+    let counts = |s: &str| s.lines().map(|l| l.parse::<f64>().unwrap()).collect::<Vec<_>>();
+    let (a, b) = (counts(&a), counts(&b));
+    assert_eq!(a.len(), 8);
+    assert!(b[7] > b[3] && b[7] > 1000.0, "{b:?}");
+    for (x, y) in a.iter().zip(&b) {
+        // the duty in Q1.14 against the float duty: a few steps of 2^-14 of 64516 counts
+        assert!((x - y).abs() <= 64516.0 * 4.0 / 16384.0 + 1.0, "fixed {a:?} float {b:?}");
     }
 }
 

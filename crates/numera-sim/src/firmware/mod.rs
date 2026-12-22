@@ -14,7 +14,7 @@ mod rpi;
 mod stm32;
 pub mod tuning;
 
-use crate::codegen::{c_name, c_num, generate_versioned, GeneratedCode};
+use crate::codegen::{c_name, c_num, GeneratedCode};
 use crate::model::{flatten, split_port, Block, BlockKind, ByteOrder, CanSignal, Extrap, Interp, LogicOp, Model, SerialSignal, Vals, PATH_SEP};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -586,7 +586,8 @@ pub fn generate_project(model: &Model) -> Result<GeneratedCode, String> {
         return Err("the firmware would do nothing: add a hardware output or an outport".into());
     }
     let plan = plan(&m, &ios)?;
-    let (code, version) = generate_versioned(&m)?;
+    // subsystems that run in integers, planned on the model as it is
+    let (code, version) = crate::codegen::generate_versioned_with(&m, &fixed::FixedCodegen::new(model)?)?;
     let compiled = crate::Compiled::new(&m)?;
     for io in &ios {
         for p in io.ports.iter().flatten() {

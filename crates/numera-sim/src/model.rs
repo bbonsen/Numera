@@ -127,6 +127,27 @@ pub enum Interp {
     Previous,
 }
 
+/// Fixed-point C for a subsystem: signed words of `word` bits, formats from the simulated ranges
+/// widened by `margin`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FixedPoint {
+    #[serde(default = "sixteen")]
+    pub word: u32,
+    #[serde(default = "margin", skip_serializing_if = "is_margin")]
+    pub margin: f64,
+}
+
+fn sixteen() -> u32 {
+    16
+}
+fn margin() -> f64 {
+    1.25
+}
+fn is_margin(m: &f64) -> bool {
+    *m == 1.25
+}
+
 /// What a lookup table outputs outside its breakpoints.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1243,6 +1264,9 @@ pub enum BlockKind {
         reset_outputs: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         initial_outputs: Vec<f64>,
+        /// Run in integers in the generated C (`crate::firmware::fixed`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed_point: Option<FixedPoint>,
     },
     /// Internal (made by [`flatten`] for a conditional subsystem, never in a file): its
     /// inputs are the subsystem's control signals, its output is 1 while the subsystem
@@ -1875,7 +1899,7 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
     let mut links = Vec::new();
     let mut nodes: HashSet<String> = HashSet::new();
     for b in &model.blocks {
-        let BlockKind::Subsystem { blocks: sb, connections: sc, links: sl, control, trigger, reset_states, reset_outputs, initial_outputs } = &b.kind else {
+        let BlockKind::Subsystem { blocks: sb, connections: sc, links: sl, control, trigger, reset_states, reset_outputs, initial_outputs, .. } = &b.kind else {
             blocks.push(b.clone());
             continue;
         };

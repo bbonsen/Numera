@@ -109,10 +109,127 @@ fn what_has_no_fixed_point_code_is_refused() {
         assert!(e.contains(want), "{e}");
     };
     refused(m(r#"{"id":"k","type":"integrator"}"#, r#"["x","k"],["k","y"]"#), "`integrator` block has no fixed-point code");
-    refused(m(r#"{"id":"k","type":"gain","k":[1,2]}"#, r#"["x","k"],["k","y"]"#), "scalar signals only");
-    refused(m(r#"{"id":"k","type":"unit_delay","ts":0.02}"#, r#"["x","k"],["k","y"]"#), "model's step dt");
+    refused(m(r#"{"id":"k","type":"lookup2d","row_breakpoints":[0,1],"col_breakpoints":[0,1],"table":[[0,1],[1,2]]}"#, r#"["x","k:1"],["x","k:2"],["k","y"]"#), "`lookup2d` block");
+    refused(m(r#"{"id":"k","type":"gain","k":[1,2]},{"id":"t","type":"discrete_tf","num":[1],"den":[1,-0.5]}"#, r#"["x","k"],["k","t"],["t","y"]"#), "scalar input");
     let ok = m(r#"{"id":"k","type":"gain","k":3}"#, r#"["x","k"],["k","y"]"#);
     assert!(generate_fixed(&ok, "c", &FixedOptions::default()).err().unwrap().contains("not a subsystem"));
     assert!(generate_fixed(&ok, "s", &FixedOptions { word: 40, ..Default::default() }).is_err());
     generate_fixed(&ok, "s", &FixedOptions::default()).unwrap();
+}
+
+/// Vectors, lookup tables, a discrete transfer function and blocks at four sample rates.
+const RICH: &str = r#"{"name":"rich","dt":0.001,"t_end":2,"solver":"rk4","blocks":[
+    {"id":"a","type":"sine","amplitude":1.8,"frequency":1},
+    {"id":"b","type":"sine","amplitude":0.7,"frequency":3,"phase":1},
+    {"id":"v","type":"mux","inputs":2},
+    {"id":"dsp","type":"subsystem","fixed_point":{"word":16},"blocks":[
+        {"id":"x","type":"inport"},{"id":"vec","type":"inport"},
+        {"id":"g","type":"gain","k":[1.5,-0.5]},
+        {"id":"tot","type":"sum","signs":"+"},
+        {"id":"peak","type":"min_max","function":"max","inputs":1},
+        {"id":"lk","type":"lookup1d","breakpoints":[-2,-1,0,1,2],"table":[4,1,0,1,4]},
+        {"id":"st","type":"lookup1d","breakpoints":[-1,0,1],"table":[-3,0,3],"interp":"previous"},
+        {"id":"nr","type":"lookup1d","breakpoints":[-1,1],"table":[-0.5,0.5],"interp":"nearest"},
+        {"id":"tf","type":"discrete_tf","num":[0.05],"den":[1,-0.95],"ts":0.005},
+        {"id":"dl","type":"unit_delay","ts":0.01},
+        {"id":"zh","type":"zoh","ts":0.004},
+        {"id":"di","type":"discrete_integrator","k":2,"ts":0.002},
+        {"id":"o_vec","type":"outport"},{"id":"o_tot","type":"outport"},{"id":"o_peak","type":"outport"},{"id":"o_lk","type":"outport"},
+        {"id":"o_st","type":"outport"},{"id":"o_nr","type":"outport"},{"id":"o_tf","type":"outport"},{"id":"o_zh","type":"outport"},{"id":"o_di","type":"outport"}],
+     "connections":[["vec","g"],["g","tot"],["vec","peak"],["x","lk"],["x","st"],["x","nr"],["x","tf"],["tot","dl"],["x","zh"],["x","di"],
+        ["g","o_vec"],["dl","o_tot"],["peak","o_peak"],["lk","o_lk"],["st","o_st"],["nr","o_nr"],["tf","o_tf"],["zh","o_zh"],["di","o_di"]]},
+    {"id":"y_vec","type":"outport"},{"id":"y_tot","type":"outport"},{"id":"y_peak","type":"outport"},{"id":"y_lk","type":"outport"},
+    {"id":"y_st","type":"outport"},{"id":"y_nr","type":"outport"},{"id":"y_tf","type":"outport"},{"id":"y_zh","type":"outport"},{"id":"y_di","type":"outport"}],
+  "connections":[["a","v:1"],["b","v:2"],["a","dsp:1"],["v","dsp:2"],
+    ["dsp:1","y_vec"],["dsp:2","y_tot"],["dsp:3","y_peak"],["dsp:4","y_lk"],["dsp:5","y_st"],["dsp:6","y_nr"],["dsp:7","y_tf"],["dsp:8","y_zh"],["dsp:9","y_di"]]}"#;
+
+#[test]
+fn vectors_lookups_filters_and_rates_follow_the_simulation() {
+    let Some(cc) = host_cc() else { return };
+    let model = parse_model(RICH).unwrap();
+    let code = generate_fixed(&model, "dsp", &FixedOptions::default()).unwrap();
+    let d = std::env::temp_dir().join(format!("numera_fixed_rich_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    for (f, body) in &code.files {
+        std::fs::write(d.join(f), body).unwrap();
+    }
+    let out = Command::new(cc)
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-Wconversion", "-Wshadow", "-O2"])
+        .arg(d.join("dsp_fx.c"))
+        .arg(d.join("dsp_fx_test.c"))
+        .arg("-o")
+        .arg(d.join("replay"))
+        .arg("-lm")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stderr), code.files[1].1);
+    let run = Command::new(d.join("replay")).output().unwrap();
+    let text = String::from_utf8(run.stdout).unwrap();
+    assert!(run.status.success(), "{text}");
+    std::fs::remove_dir_all(&d).unwrap();
+    assert_eq!(code.outputs.iter().map(|p| p.width).collect::<Vec<_>>(), [2, 1, 1, 1, 1, 1, 1, 1, 1]);
+    let c = &code.files[1].1;
+    // counters for the slower blocks, no division in the step
+    assert!(c.contains("dsp_fx_R5 == 0u") && c.contains("dsp_fx_R10") && !c.contains(" % "), "{c}");
+    assert!(!c.contains("double") && !c.contains("float"));
+    println!("{text}");
+}
+
+/// The rows of the generated C's test program (`main.c`): names and values.
+fn run_model_c(model: &numera_sim::model::Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
+    let cc = host_cc()?;
+    let code = numera_sim::generate_c(model).unwrap();
+    let d = std::env::temp_dir().join(format!("numera_fixed_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    for (f, body) in &code.files {
+        std::fs::write(d.join(f), body).unwrap();
+    }
+    let src = code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").unwrap().0.clone();
+    let out = Command::new(cc)
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-Wshadow", "-O2", "-o"])
+        .arg(d.join("model_test"))
+        .arg(d.join("main.c"))
+        .arg(d.join(&src))
+        .arg("-lm")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stderr), code.files.iter().find(|(n, _)| *n == src).unwrap().1);
+    let csv = String::from_utf8(Command::new(d.join("model_test")).output().unwrap().stdout).unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+    let header: Vec<String> = csv.lines().next().unwrap().split(',').skip(1).map(String::from).collect();
+    Some((header, csv.lines().skip(1).map(|l| l.split(',').map(|x| x.parse().unwrap()).collect()).collect()))
+}
+
+#[test]
+fn a_fixed_point_subsystem_runs_in_the_generated_c_of_the_model() {
+    let model = parse_model(RICH).unwrap();
+    let plan = numera_sim::firmware::fixed::plan_fixed(&model, "dsp", &FixedOptions::default()).unwrap();
+    let c = numera_sim::generate_c(&model).unwrap();
+    let src = &c.files.iter().find(|(n, _)| n == "rich.c").unwrap().1;
+    assert!(src.contains("static int32_t dsp_fx_S[") && src.contains("nm_fx_mul(") && src.contains("dsp_fx_L"), "{src}");
+    let Some((names, rows)) = run_model_c(&model, "model") else { return };
+    let sim = numera_sim::simulate(&model).unwrap();
+    assert_eq!(rows.len(), sim.t.len() - 1);
+    // each column against the simulation, within the tolerance of its output
+    let mut worst = Vec::new();
+    for (col, name) in names.iter().enumerate() {
+        let base = name.split('[').next().unwrap();
+        let k = ["y_vec", "y_tot", "y_peak", "y_lk", "y_st", "y_nr", "y_tf", "y_zh", "y_di"].iter().position(|n| *n == base).unwrap();
+        let port = &plan.outputs[k];
+        let errors: Vec<f64> = rows.iter().enumerate().map(|(s, row)| (row[col + 1] - sim.signals[name][s]).abs()).collect();
+        // an output that jumps may land on the other side of a threshold now and then
+        let flips = errors.iter().filter(|e| **e > port.tolerance).count();
+        assert!(flips <= port.flips.unwrap_or(0), "{name}: {flips} steps off by more than {}", port.tolerance);
+        let err = errors.iter().copied().filter(|e| *e <= port.tolerance).fold(0.0, f64::max);
+        worst.push(format!("{name} {err:.2e}/{:.2e}", port.tolerance));
+    }
+    assert_eq!(names.len(), 10);
+    println!("{}", worst.join(", "));
+    // with live tuning: refused, as it would not reach the integer code
+    let mut tuned = model.clone();
+    tuned.target = Some(serde_json::from_value(serde_json::json!({ "board": "nucleo_f446re", "tuning": true })).unwrap());
+    let e = numera_sim::generate(&tuned).err().unwrap();
+    assert!(e.contains("live tuning"), "{e}");
 }

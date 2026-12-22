@@ -1438,6 +1438,13 @@
     const badges = new Map();
     st.wirePts = [];
     const labels = [];
+    // fixed-point formats, once per signal
+    const fx = fixedHere(), fxShown = new Set();
+    const fxName = (b, port) => {
+      if (b.type !== "subsystem") return b.id;
+      const outs = (b.blocks || []).filter((x) => x.type === "outport");
+      return outs[port - 1] ? `${b.id}/${outs[port - 1].id}` : null;
+    };
     d.connections.forEach((c, i) => {
       const [s, t] = c;
       const a = parseEnd(s), b = parseEnd(t);
@@ -1460,13 +1467,16 @@
       const wire = svgEl("path", { d: p, class: "me-wire" + (sel ? " selected" : "") + (bus ? " bus" : "") + (kind?.nonvirtual ? " nv" : ""), "marker-end": bus ? "url(#meArrowBus)" : "url(#meArrow)" }, gw);
       if (kind?.type) svgEl("title", {}, wire).textContent = `bus of type ${kind.type}${kind.nonvirtual ? " (nonvirtual)" : ""}`;
       svgEl("path", { d: p, class: "me-wire-hit", "data-wire": i }, gw);
-      if (meta?.label) labels.push({ i, text: meta.label, at: labelAt(lastRoute), sel });
+      const fxKey = fx && fxName(sb, a.port);
+      const q = fxKey && !fxShown.has(fxKey) ? fx.get(fxKey) : null;
+      if (q) fxShown.add(fxKey);
+      if (meta?.label || q) labels.push({ i, text: [meta?.label, q].filter(Boolean).join("\n"), at: labelAt(lastRoute), sel, fixed: !!q });
       const lp = linPoint(linSignal(s));
       if (lp && !badges.has(normSig(s))) badges.set(normSig(s), { at: outPort(sb, a.port - 1), lp, i });
     });
     // wire labels: at the middle of the wire's longest segment, on a background so they read
-    for (const { i, text, at, sel } of labels) {
-      const g = svgEl("g", { class: "me-wlabel" + (sel ? " selected" : ""), "data-wire": i }, gw);
+    for (const { i, text, at, sel, fixed } of labels) {
+      const g = svgEl("g", { class: "me-wlabel" + (sel ? " selected" : "") + (fixed ? " fx" : ""), "data-wire": i }, gw);
       const lines = String(text).split("\n");
       const w = 8 + 6.4 * Math.max(...lines.map((l) => l.length)), h = 4 + 13 * lines.length;
       // below a horizontal segment (linearization badges sit above the wire), right of a vertical one
@@ -2315,6 +2325,8 @@
   }
   function mutate(fn) {
     snapshot();
+    // the formats of fixed-point subsystems no longer fit the model
+    st.fixed = null;
     // blocks added or turned land with their ports on the grid
     const shape = (b) => `${b.rotation || 0}|${b.size || ""}|${b.shape || ""}|${b.type}`;
     const was = new Map((st.chart ? [] : diagram().blocks).map((b) => [b, shape(b)]));
@@ -2375,6 +2387,60 @@
       mutate(() => setOrDelete(b, "initial_outputs", v));
     }, { placeholder: "0", hint: "one value per outport, or one for all: the outputs before the first run (and while not running, if reset)" });
   }
+  /** Fixed point: the subsystem runs in integers in the generated C, with a format per signal from a simulation. */
+  function fixedProps(box, b) {
+    const fx = b.fixed_point;
+    field(box, "Arithmetic in C", fx ? String(fx.word || 16) : "", (v) => mutate(() => setOrDelete(b, "fixed_point", v ? { ...(b.fixed_point || {}), word: Number(v) } : undefined)), {
+      options: [["", "floating point"], ...[8, 16, 24, 32].map((w) => [String(w), `fixed point, ${w}-bit words`])],
+      hint: fx
+        ? "Integers only, for chips without a floating-point unit (the Pico): each signal gets a Q format from its range in a simulation of the model, with 25 % to spare; results are rounded and saturated. Not with live tuning."
+        : undefined,
+    });
+    if (!fx) return;
+    const box2 = el("div", { class: "me-fx" }, box);
+    const info = st.fixed?.[b.id];
+    const btn = el("button", { type: "button" }, box2, info ? "Simulate again" : "Show the formats");
+    btn.addEventListener("click", () => loadFixed());
+    if (st.fixedError) el("div", { class: "hint bad" }, box2, st.fixedError);
+    if (!info) return;
+    el("div", { class: "hint" }, box2, "On the wires inside the subsystem too. Value = raw / 2^fraction bits.");
+    const t = el("table", {}, box2);
+    const head = el("tr", {}, t);
+    for (const h of ["signal", "format", "simulated range"]) el("th", {}, head, h);
+    for (const s of info.signals) {
+      const r = el("tr", {}, t);
+      el("td", {}, r, s.name + (s.width > 1 ? ` (×${s.width})` : ""));
+      el("td", {}, r, s.q);
+      el("td", {}, r, `${shortNum(s.range[0])} … ${shortNum(s.range[1])}`);
+    }
+  }
+  const shortNum = (v) => (Math.abs(v) < 1e-12 ? "0" : Number(v.toPrecision(4)).toString());
+  /** The formats of the fixed-point subsystems, from a simulation of the model. */
+  async function loadFixed() {
+    if (!(await allowRun(st))) return;
+    try {
+      const r = await call("fixed_formats", { model: st.model });
+      st.fixed = Object.fromEntries(r.subsystems.map((s) => [s.subsystem, s]));
+      st.fixedError = null;
+    } catch (e) {
+      st.fixed = null;
+      st.fixedError = String(e);
+    }
+    render();
+  }
+  /** Inside a fixed-point subsystem whose formats are known: its formats by block, relative to the diagram shown. */
+  function fixedHere() {
+    const info = st.stack.length && st.fixed?.[st.stack[0]];
+    if (!info) return null;
+    const path = st.stack.slice(1).join("/");
+    const m = new Map();
+    for (const s of info.signals) {
+      if (path && !s.name.startsWith(path + "/")) continue;
+      m.set(path ? s.name.slice(path.length + 1) : s.name, s.q + (s.width > 1 ? ` ×${s.width}` : ""));
+    }
+    return m;
+  }
+
   /** The lists of the if, switch case and bus blocks: one entry per line. */
   function routeProps(box, b, d) {
     const lines = (s) => s.split(/\n/).map((x) => x.trim()).filter(Boolean);
@@ -2445,10 +2511,11 @@
       if (b.type.startsWith("can_")) canProps(box, b, d);
       if (b.type.startsWith("i2c_") || b.type.startsWith("spi_")) busProps(box, b, d);
       if (b.type === "subsystem") condProps(box, b, d);
+      if (b.type === "subsystem" && !b.control && !st.stack.length) fixedProps(box, b);
       if (["if", "switch_case", "bus_creator", "bus_selector"].includes(b.type)) routeProps(box, b, d);
       if (["bus_creator", "inport", "outport"].includes(b.type)) busTypeProps(box, b, d);
       // edited above
-      const own = new Set([...(b.type === "led" ? ["colors"] : []), "reset", ...COND_KEYS,
+      const own = new Set([...(b.type === "led" ? ["colors"] : []), "reset", "fixed_point", ...COND_KEYS,
         ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
         ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
@@ -5067,7 +5134,7 @@
     st.sel = null;
     st.undo = [];
     st.redo = [];
-    st.result = st.code = st.error = st.codeError = st.live = st.values = null;
+    st.result = st.code = st.error = st.codeError = st.live = st.values = st.fixed = st.fixedError = null;
     st.view = { x: 40, y: 30, s: 1 };
     st.chart = null;
     st.root.querySelector(".me-results").classList.add("hidden");
@@ -5085,7 +5152,7 @@
   const tabs = [{ s: null }];
   let cur = 0;
   let followGen = 0;
-  const TAB_KEYS = [...new Set(["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted"])];
+  const TAB_KEYS = [...new Set(["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted", "fixed", "fixedError"])];
   /** An untouched new diagram, which the next one opened replaces. */
   const pristine = () => !st.dirty && !st.path && !st.undo?.length;
   function captureTab() {
