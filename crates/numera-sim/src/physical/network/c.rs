@@ -6,14 +6,145 @@
 //! guesses Newton starts from), `p_values(u, x, m)`, and where the network needs them
 //! `p_update(u, x, m)` (the event iteration) and `p_initial(u, m, x)` (consistent initial
 //! states for the inputs).
+//!
+//! A network that switches its states (dynamic state selection, M8) gets these functions for
+//! each of its variants (prefix `p_0`, `p_1`, …) and, under `p`, functions that pass each call
+//! to the variant its selection mode names; `p_update` also compares the variants' pivot
+//! determinants and moves the values into a better one, as [`Network::update_modes`].
+//! Outputs and derivatives are then read through `p_y(k)` and `p_dx(k)`.
 
-use super::{Dx, Network, Step};
+use super::{Dx, Network, Step, SWITCH};
 use crate::codegen::c_num;
 use std::fmt::Write;
 
 impl Network {
     /// The C declarations and functions of this network, named with prefix `p`.
     pub fn c_functions(&self, p: &str) -> String {
+        if self.variants.is_empty() {
+            return self.c_plain(p);
+        }
+        self.c_selecting(p)
+    }
+
+    /// The statement that puts the guesses back to where they were when the code was made.
+    pub fn c_reset(&self, p: &str) -> String {
+        if self.variants.is_empty() {
+            return format!("memcpy({p}_G, {p}_G0, sizeof {p}_G);");
+        }
+        (0..=self.variants.len()).map(|k| format!("memcpy({p}_{k}_G, {p}_{k}_G0, sizeof {p}_{k}_G);")).collect::<Vec<_>>().join(" ")
+    }
+
+    /// A network with variants: each variant's functions, and dispatchers by the selection mode.
+    fn c_selecting(&self, p: &str) -> String {
+        let all: Vec<&Network> = std::iter::once(self).chain(self.variants.iter()).collect();
+        let nv = all.len();
+        let r = self.rules.len();
+        let mut s = String::new();
+        let _ = writeln!(s, "/* physical network of {}: {nv} choices of states, switched as it moves */", self.members.join(", "));
+        for (k, n) in all.iter().enumerate() {
+            s.push_str(&n.c_plain(&format!("{p}_{k}")));
+        }
+        let _ = writeln!(s, "static int {p}_cur;  /* the variant of the last evaluation */\n");
+        // which variant: the selection mode, after the network's own modes
+        let _ = writeln!(s, "static int {p}_which(const signed char *m)\n{{\n    int k = m[{r}];\n    return k >= 1 && k < {nv} ? k : 0;\n}}\n");
+        let _ = writeln!(s, "static void {p}_values(const real_t *u, const real_t *x, const signed char *m)\n{{");
+        let _ = writeln!(s, "    {p}_cur = {p}_which(m);\n    switch ({p}_cur) {{");
+        for k in 0..nv {
+            let _ = writeln!(s, "    case {k}: {p}_{k}_values(u, x, m); break;");
+        }
+        let _ = writeln!(s, "    }}\n}}\n");
+        // outputs and derivatives of the last evaluation
+        for (name, count, get) in [
+            ("y", self.outputs.len(), &(|n: &Network, k: usize, q: &str| n.outputs[k].to_c(&|i| format!("{q}_V[{i}]"))) as &dyn Fn(&Network, usize, &str) -> String),
+            ("dx", self.x0.len(), &|n: &Network, k: usize, q: &str| format!("{q}_V[{}]", n.der_slots[k])),
+        ] {
+            let _ = writeln!(s, "static real_t {p}_{name}(int k)\n{{\n    switch ({p}_cur * {} + k) {{", count.max(1));
+            for (v, n) in all.iter().enumerate() {
+                for k in 0..count {
+                    let _ = writeln!(s, "    case {}: return {};", v * count + k, get(n, k, &format!("{p}_{v}")));
+                }
+            }
+            let _ = writeln!(s, "    }}\n    return NAN;\n}}\n");
+        }
+        // the determinant as `det` in network.rs
+        let nj = self.sel.as_ref().map_or(0, |x| x.jac.len());
+        let _ = writeln!(
+            s,
+            "static real_t {p}_det(real_t *a)\n{{\n    real_t d = 1.0, f, t;\n    int c, r, k, q;\n    for (c = 0; c < {nj}; ++c) {{\n        q = c;\n        for (r = c + 1; r < {nj}; ++r) if (fabs(a[r * {nj} + c]) >= fabs(a[q * {nj} + c])) q = r;\n        if (a[q * {nj} + c] == 0.0) return 0.0;\n        if (q != c) {{\n            for (k = 0; k < {nj}; ++k) {{ t = a[q * {nj} + k]; a[q * {nj} + k] = a[c * {nj} + k]; a[c * {nj} + k] = t; }}\n            d = -d;\n        }}\n        d *= a[c * {nj} + c];\n        for (r = c + 1; r < {nj}; ++r) {{\n            f = a[r * {nj} + c] / a[c * {nj} + c];\n            for (k = c; k < {nj}; ++k) a[r * {nj} + k] -= f * a[c * {nj} + k];\n        }}\n    }}\n    return d;\n}}\n"
+        );
+        // per variant: the determinants of every choice at its values
+        let combos = self.sel.as_ref().map_or(&[][..], |x| &x.combos[..]);
+        for (v, n) in all.iter().enumerate() {
+            let Some(sel) = &n.sel else { continue };
+            let cols = sel.jac.first().map_or(0, |r| r.len());
+            let _ = writeln!(s, "static void {p}_{v}_dets(real_t *d)\n{{\n    real_t J[{}], a[{}];", (nj * cols).max(1), (nj * nj).max(1));
+            for (i, row) in sel.jac.iter().enumerate() {
+                for (j, t) in row.iter().enumerate() {
+                    let _ = writeln!(s, "    J[{}] = {};", i * cols + j, t.to_c(&|q| format!("{p}_{v}_V[{q}]")));
+                }
+            }
+            for (c, cs) in combos.iter().enumerate() {
+                let fill: Vec<String> = (0..nj * nj).map(|q| format!("a[{q}] = J[{}];", (q / nj) * cols + cs[q % nj])).collect();
+                let _ = writeln!(s, "    {}\n    d[{c}] = fabs({p}_det(a));", fill.join(" "));
+            }
+            let _ = writeln!(s, "}}\n");
+        }
+        // the event iteration, then the choice of states (as `update_modes`)
+        let nc = combos.len();
+        let _ = writeln!(s, "static int {p}_update(const real_t *u, real_t *x, signed char *m)\n{{");
+        let _ = writeln!(s, "    real_t d[{nc}], other = 0.0, own, g;\n    int changed = 0, k, best, v = {p}_which(m);");
+        if r > 0 {
+            let _ = writeln!(s, "    switch (v) {{");
+            for k in 0..nv {
+                let _ = writeln!(s, "    case {k}: changed = {p}_{k}_update(u, x, m); break;");
+            }
+            let _ = writeln!(s, "    }}");
+        } else {
+            // the simulator's event iteration evaluates once even without modes
+            let _ = writeln!(s, "    {p}_values(u, x, m);");
+        }
+        let _ = writeln!(s, "    {p}_values(u, x, m);\n    switch (v) {{");
+        for (k, n) in all.iter().enumerate() {
+            if n.sel.is_some() {
+                let _ = writeln!(s, "    case {k}: {p}_{k}_dets(d); break;");
+            }
+        }
+        let _ = writeln!(s, "    default: return changed;\n    }}");
+        let _ = writeln!(s, "    for (k = 0; k < {nc}; ++k) if (k != v) other = fmax(other, d[k]);");
+        let _ = writeln!(s, "    own = d[v];\n    g = isfinite(own) ? own - {} * other : -fmax(other, 1.0);", crate::codegen::c_num(SWITCH));
+        let _ = writeln!(s, "    if (!(g < 0.0)) return changed;");
+        let _ = writeln!(s, "    best = -1;\n    for (k = 0; k < {nc}; ++k) if (isfinite(d[k]) && (best < 0 || d[k] >= d[best])) best = k;\n    if (best < 0 || best == v) return changed;");
+        // move the values by name into the better variant
+        let _ = writeln!(s, "    switch (v * {nv} + best) {{");
+        for (v, n) in all.iter().enumerate() {
+            let Some(sel) = &n.sel else { continue };
+            for (b, to) in all.iter().enumerate() {
+                if b == v {
+                    continue;
+                }
+                let _ = writeln!(s, "    case {}: {{", v * nv + b);
+                for (q, &from) in sel.remap[b].iter().enumerate() {
+                    let _ = writeln!(s, "        {p}_{b}_G[{q}] = {p}_{v}_V[{from}];");
+                }
+                for k in 0..to.x0.len() {
+                    let _ = writeln!(s, "        x[{k}] = {p}_{b}_G[{}];", to.n_in + k);
+                }
+                let _ = writeln!(s, "        break;\n    }}");
+            }
+        }
+        let _ = writeln!(s, "    }}\n    m[{r}] = (signed char)best;\n    return 1;\n}}\n");
+        if self.n_in > 0 {
+            let _ = writeln!(s, "static int {p}_initial(const real_t *u, signed char *m, real_t *x)\n{{\n    switch ({p}_which(m)) {{");
+            for k in 0..nv {
+                let _ = writeln!(s, "    case {k}: return {p}_{k}_initial(u, m, x);");
+            }
+            let _ = writeln!(s, "    }}\n    return 0;\n}}\n");
+        }
+        s
+    }
+
+    /// The functions of a network without variants (or of one variant).
+    fn c_plain(&self, p: &str) -> String {
         let mut s = String::new();
         let ns = self.n_slots.max(1);
         let (nin, nx, nm) = (self.n_in, self.x0.len(), self.rules.len());
@@ -99,17 +230,23 @@ impl Network {
 
     /// Output `k` (of all outputs, see [`Network::main_outputs`]) from the values in `p_V`.
     pub fn c_output(&self, p: &str, k: usize) -> String {
+        if !self.variants.is_empty() {
+            return format!("{p}_y({k})");
+        }
         self.outputs[k].to_c(&|q| format!("{p}_V[{q}]"))
     }
 
     /// The derivative of state `k` in `p_V`.
     pub fn c_derivative(&self, p: &str, k: usize) -> String {
+        if !self.variants.is_empty() {
+            return format!("{p}_dx({k})");
+        }
         format!("{p}_V[{}]", self.der_slots[k])
     }
 
     /// The modes need the event iteration (`p_update`).
     pub fn c_has_update(&self) -> bool {
-        !self.rules.is_empty()
+        !self.rules.is_empty() || !self.variants.is_empty()
     }
 
     fn guess_now(&self) -> Vec<f64> {
