@@ -833,7 +833,35 @@ fn int_builtin(a: &[Value]) -> Result<Vec<Value>> {
     one(sym_val(out))
 }
 
+/// The name-value options of `solve` (from the first text argument on): `ReturnConditions`
+/// and `PrincipalValue`.
+fn solve_options(a: &[Value]) -> Result<(usize, bool, bool)> {
+    let Some(first) = a.iter().skip(1).position(|v| matches!(v, Value::Str(_))).map(|i| i + 1) else {
+        return Ok((a.len(), false, false));
+    };
+    let (mut conditions, mut principal) = (false, false);
+    let mut i = first;
+    while i < a.len() {
+        let name = a[i].as_str().map_err(|_| Error::msg("solve: options come in name-value pairs").hint("solve(eq, x, 'ReturnConditions', true)"))?;
+        let on = match a.get(i + 1) {
+            Some(v) => v.is_true(),
+            None => return Err(Error::msg(format!("solve: option '{name}' needs a value")).hint("e.g. 'ReturnConditions', true")),
+        };
+        if name.eq_ignore_ascii_case("ReturnConditions") {
+            conditions = on;
+        } else if name.eq_ignore_ascii_case("PrincipalValue") {
+            principal = on;
+        } else {
+            return Err(Error::msg(format!("solve: unknown option '{name}'")).hint("the options are 'ReturnConditions' and 'PrincipalValue'"));
+        }
+        i += 2;
+    }
+    Ok((first, conditions, principal))
+}
+
 fn solve_builtin(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
+    let (nargs, conditions, principal) = solve_options(a)?;
+    let a = &a[..nargs];
     let eqs = sym_arg(a, 0)?;
     let vars = match a.get(1) {
         Some(v) => vars_of(v, 1)?,
@@ -845,14 +873,28 @@ fn solve_builtin(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
             }
         }
     };
+    if conditions {
+        return solve_with_conditions(&eqs, &vars, nargout, principal);
+    }
     if eqs.numel() == 1 && vars.len() == 1 {
-        let s = cas::solve(&eqs.data[0], &vars[0]).map_err(Error::msg)?;
+        let mut s = cas::solve(&eqs.data[0], &vars[0]).map_err(Error::msg)?;
+        if principal {
+            s.truncate(1);
+        }
         let n = s.len();
         return one(sym_val(SymMatrix::new(n, 1, s)));
     }
-    let sols = cas::solve::solve_system(&eqs.data, &vars).map_err(|e| {
-        Error::msg(format!("solve: {e}")).hint("solve handles one equation, linear systems and polynomial systems: solve([x^2 + y^2 == 25, x - y == 1], [x y])")
+    let mut sols = cas::solve::solve_system(&eqs.data, &vars).map_err(|e| {
+        let hint = if e.contains("infinitely many") {
+            "for the solutions in terms of parameters: solve(eqs, vars, 'ReturnConditions', true)"
+        } else {
+            "solve handles one equation, linear systems and polynomial systems: solve([x^2 + y^2 == 25, x - y == 1], [x y])"
+        };
+        Error::msg(format!("solve: {e}")).hint(hint)
     })?;
+    if principal {
+        sols.truncate(1);
+    }
     // one column of solutions per unknown
     let cols: Vec<Value> = (0..vars.len())
         .map(|k| {
@@ -866,6 +908,36 @@ fn solve_builtin(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
     }
     // one output: a struct with a field per unknown, as MATLAB returns
     one(unknowns_struct(&vars, cols))
+}
+
+/// `solve(..., 'ReturnConditions', true)`: the solutions with their parameters and conditions,
+/// as `[x, y, params, conds]` or a struct with the fields `x`, `y`, `parameters`, `conditions`.
+fn solve_with_conditions(eqs: &SymMatrix, vars: &[Expr], nargout: usize, principal: bool) -> Result<Vec<Value>> {
+    let mut c = cas::conditions::solve_conditions(&eqs.data, vars).map_err(|e| Error::msg(format!("solve: {e}")))?;
+    if principal {
+        c.solutions.truncate(1);
+        c.conditions.truncate(1);
+    }
+    let column = |v: Vec<Expr>| {
+        let n = v.len();
+        sym_val(SymMatrix::new(n, 1, v))
+    };
+    let mut cols: Vec<Value> = (0..vars.len()).map(|k| column(c.solutions.iter().map(|s| s[k].clone()).collect())).collect();
+    let np = c.parameters.len();
+    let params = sym_val(SymMatrix::new(1, np, c.parameters));
+    let conds = column(c.conditions);
+    if nargout > 1 {
+        if nargout != vars.len() + 2 {
+            return Err(Error::msg(format!("solve with 'ReturnConditions' gives {} outputs: one per unknown, the parameters and the conditions", vars.len() + 2)));
+        }
+        cols.push(params);
+        cols.push(conds);
+        return Ok(cols);
+    }
+    let mut fields: Vec<(String, Value)> = vars.iter().map(|v| v.to_string()).zip(cols).collect();
+    fields.push(("parameters".into(), params));
+    fields.push(("conditions".into(), conds));
+    one(Value::Struct(Rc::new(crate::containers::StructArray::scalar(fields))))
 }
 
 fn unknowns_struct(vars: &[Expr], cols: Vec<Value>) -> Value {

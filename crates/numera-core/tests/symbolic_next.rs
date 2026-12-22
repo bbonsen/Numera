@@ -31,3 +31,42 @@ fn exact_numbers_of_any_size() {
     assert_eq!(ans(&mut it, "numel(S.x)"), "27");
     assert_eq!(ans(&mut it, "r = double([S.x S.y S.z]); max(abs(r(:,3).^3 - 11*r(:,1).*r(:,2) + 13)) < 1e-8"), "1");
 }
+
+#[test]
+fn parametric_solutions_with_conditions() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms x y z a");
+    // periodic equations: every solution, with an integer parameter
+    shown(&mut it, "S = solve(sin(x) == 0, x, 'ReturnConditions', true);");
+    assert_eq!(ans(&mut it, "S.x"), "pi*k");
+    assert_eq!(ans(&mut it, "S.parameters"), "k");
+    assert_eq!(ans(&mut it, "S.conditions"), "in(k, 'integer')");
+    shown(&mut it, "[s, p, c] = solve(cos(x) == 1/2, x, 'ReturnConditions', true);");
+    assert_eq!(ans(&mut it, "s(1)"), "2*pi*k + pi/3");
+    assert_eq!(ans(&mut it, "s(2)"), "2*pi*k - pi/3");
+    assert_eq!(ans(&mut it, "c(2)"), "in(k, 'integer')");
+    shown(&mut it, "S = solve(exp(x) == 2, x, 'ReturnConditions', true);");
+    assert_eq!(ans(&mut it, "S.x"), "2*pi*k*1i + log(2)");
+    // a polynomial has no parameters
+    shown(&mut it, "S = solve(x^2 == 4, x, 'ReturnConditions', true);");
+    assert_eq!(ans(&mut it, "numel(S.x)"), "2");
+    assert_eq!(ans(&mut it, "isempty(S.parameters)"), "1");
+    assert_eq!(ans(&mut it, "S.conditions(1)"), "symtrue");
+    // a curve: the last unknown becomes the parameter z
+    shown(&mut it, "S = solve(x^2 + y^2 == 1, [x y], 'ReturnConditions', true);");
+    assert_eq!(ans(&mut it, "S.x(1)"), "sqrt(1 - z^2)");
+    assert_eq!(ans(&mut it, "S.y(2)"), "z");
+    // a line in space; z is an unknown here, so the parameter is z1
+    shown(&mut it, "S = solve([x + y + z == 1, x - y == 2], [x y z], 'ReturnConditions', true);");
+    assert_eq!(ans(&mut it, "S.x"), "3/2 - z1/2");
+    assert_eq!(ans(&mut it, "S.parameters"), "z1");
+    // a parameter in a denominator gives a condition
+    shown(&mut it, "S = solve(x*y == a, [x y], 'ReturnConditions', true);");
+    assert_eq!(ans(&mut it, "S.x"), "a/z");
+    assert_eq!(ans(&mut it, "S.conditions"), "z ~= 0");
+    // the error for infinitely many solutions points at the option
+    let e = it.eval("solve([x + y + z == 1, x - y == 2], [x y z])").unwrap_err();
+    assert!(e.to_string().contains("infinitely many") && format!("{e:?}").contains("ReturnConditions"), "{e:?}");
+    assert_eq!(ans(&mut it, "solve(sin(x) == 1/2, x, 'PrincipalValue', true)"), "pi/6");
+    assert!(it.eval("solve(x == 1, x, 'Bogus', true)").unwrap_err().to_string().contains("unknown option"));
+}

@@ -27,6 +27,7 @@ pub mod assume;
 pub mod bigfloat;
 pub mod bigint;
 pub mod calculus;
+pub mod conditions;
 pub mod eval;
 pub mod expr;
 pub mod gbasis;

@@ -83,7 +83,19 @@ fn complex_expr(z: crate::eval::Complex) -> Expr {
 /// Roots of `a x² + b x + c`.
 fn quadratic(a: &Expr, b: &Expr, c: &Expr) -> Vec<Expr> {
     let disc = cancel(&(b.powi(2) - Expr::int(4) * a.clone() * c.clone()));
-    let s = disc.sqrt();
+    // a numeric factor of the discriminant comes out of the root: √(4 − 4z²) = 2√(1 − z²)
+    let s = match disc.node() {
+        Node::Add(ts) => {
+            let cs: Vec<Num> = ts.iter().map(|t| t.split_coeff().0).collect();
+            let k = crate::num::content(&cs);
+            if cs.iter().all(|c| c.is_exact()) && !k.is_one() {
+                Expr::num(k.clone()).sqrt() * expand(&(disc.clone() / Expr::num(k))).sqrt()
+            } else {
+                disc.sqrt()
+            }
+        }
+        _ => disc.sqrt(),
+    };
     let two_a = Expr::int(2) * a.clone();
     if disc.is_zero() {
         return vec![b.neg() / two_a];
@@ -195,8 +207,45 @@ fn quartic(f: &UPoly) -> Option<Vec<Expr>> {
     Some(ys.into_iter().map(|y| expand(&(y + n(shift.clone())))).collect())
 }
 
+/// Integer parameters for the general solutions of periodic equations (`sin(x) == 0` →
+/// `pi*k`), for `solve(..., 'ReturnConditions', true)`.
+pub(crate) struct Periods {
+    /// The parameters made so far, one per level of nesting (`k`, `k1`, …).
+    pub names: Vec<Expr>,
+    /// Names already taken (symbols of the equations).
+    pub used: Vec<String>,
+    level: usize,
+    /// The unknown is assumed real: no complex periods of exponentials.
+    pub real: bool,
+}
+
+impl Periods {
+    pub fn new(used: Vec<String>, real: bool) -> Periods {
+        Periods { names: Vec::new(), used, level: 0, real }
+    }
+    /// The parameter of the current level of nesting.
+    fn param(&mut self) -> Expr {
+        while self.names.len() <= self.level {
+            let name = fresh_name("k", &self.used);
+            self.used.push(name.clone());
+            self.names.push(Expr::sym(&name));
+        }
+        self.names[self.level].clone()
+    }
+}
+
+/// `base`, `base1`, `base2`, … : the first not in `used`.
+pub(crate) fn fresh_name(base: &str, used: &[String]) -> String {
+    (0..).map(|i| if i == 0 { base.to_string() } else { format!("{base}{i}") }).find(|n| !used.contains(n)).unwrap()
+}
+
 /// Solve `lhs = rhs` by undoing the outermost operation around the single occurrence of `x`.
 fn isolate(lhs: &Expr, rhs: &Expr, x: &Expr) -> Result<Vec<Expr>, String> {
+    isolate_in(lhs, rhs, x, None)
+}
+
+/// [`isolate`], with every solution of periodic functions when `periods` is given.
+pub(crate) fn isolate_in(lhs: &Expr, rhs: &Expr, x: &Expr, mut periods: Option<&mut Periods>) -> Result<Vec<Expr>, String> {
     if lhs == x {
         return Ok(vec![rhs.clone()]);
     }
@@ -207,7 +256,7 @@ fn isolate(lhs: &Expr, rhs: &Expr, x: &Expr) -> Result<Vec<Expr>, String> {
             if dep.len() != 1 {
                 return fail();
             }
-            isolate(&dep[0], &(rhs - &Expr::add(ind)), x)
+            isolate_in(&dep[0], &(rhs - &Expr::add(ind)), x, periods)
         }
         Node::Mul(v) => {
             let (dep, ind): (Vec<Expr>, Vec<Expr>) = v.iter().cloned().partition(|t| !t.free_of(x));
@@ -216,31 +265,64 @@ fn isolate(lhs: &Expr, rhs: &Expr, x: &Expr) -> Result<Vec<Expr>, String> {
                 if rhs.is_zero() {
                     let mut out = Vec::new();
                     for f in dep {
-                        out.extend(isolate(&f, rhs, x)?);
+                        out.extend(isolate_in(&f, rhs, x, periods.as_deref_mut())?);
                     }
                     return Ok(out);
                 }
                 return fail();
             }
-            isolate(&dep[0], &(rhs / &Expr::mul(ind)), x)
+            isolate_in(&dep[0], &(rhs / &Expr::mul(ind)), x, periods)
         }
         Node::Pow(b, k) if k.free_of(x) => {
             if rhs.is_zero() && !k.is_negative_term() {
-                return isolate(b, rhs, x);
+                return isolate_in(b, rhs, x, periods);
             }
             let root = Expr::pow(rhs.clone(), k.recip());
             let even = k.as_num().is_some_and(|q| q.is_even());
-            let mut out = isolate(b, &root, x)?;
+            let mut out = isolate_in(b, &root, x, periods.as_deref_mut())?;
             if even {
-                out.extend(isolate(b, &root.neg(), x)?);
+                out.extend(isolate_in(b, &root.neg(), x, periods)?);
             }
             Ok(out)
         }
         Node::Pow(b, u) if b.free_of(x) => {
-            let r = if matches!(b.node(), Node::Const(Const::E)) { rhs.log() } else { rhs.log() / b.log() };
-            isolate(u, &r, x)
+            // e^u = r: u = log(r) + 2πik (all of them unless the unknown is real)
+            let mut l = rhs.log();
+            if let Some(p) = periods.as_deref_mut().filter(|p| !p.real) {
+                l = l + Expr::int(2) * Expr::pi() * Expr::i() * p.param();
+            }
+            let r = if matches!(b.node(), Node::Const(Const::E)) { l } else { l / b.log() };
+            let mut p = periods;
+            if let Some(q) = p.as_deref_mut() {
+                q.level += 1;
+            }
+            let out = isolate_in(u, &r, x, p.as_deref_mut());
+            if let Some(q) = p {
+                q.level -= 1;
+            }
+            out
         }
         Node::Fun(f, u) => {
+            let general = match periods.as_deref_mut() {
+                Some(p) => periodic_inverse(*f, rhs, p),
+                None => None,
+            };
+            if let Some(rs) = general {
+                let p = periods.unwrap();
+                p.level += 1;
+                let mut out = Vec::new();
+                for r in rs {
+                    match isolate_in(u, &r, x, Some(&mut *p)) {
+                        Ok(v) => out.extend(v),
+                        Err(e) => {
+                            p.level -= 1;
+                            return Err(e);
+                        }
+                    }
+                }
+                p.level -= 1;
+                return Ok(out);
+            }
             let rs: Vec<Expr> = match f {
                 Func::Log => vec![rhs.exp()],
                 Func::Sin => {
@@ -261,12 +343,47 @@ fn isolate(lhs: &Expr, rhs: &Expr, x: &Expr) -> Result<Vec<Expr>, String> {
             };
             let mut out = Vec::new();
             for r in rs {
-                out.extend(isolate(u, &r, x)?);
+                out.extend(isolate_in(u, &r, x, periods.as_deref_mut())?);
             }
             Ok(out)
         }
         _ => fail(),
     }
+}
+
+/// Every solution of `f(u) = r` for a periodic `f`, with the integer parameter of `periods`:
+/// `sin(u) = 0` → `u = πk`, `cos(u) = 1/2` → `u = ±π/3 + 2πk`. `None` for other functions.
+fn periodic_inverse(f: Func, r: &Expr, p: &mut Periods) -> Option<Vec<Expr>> {
+    let k = p.param();
+    let two_pi_k = Expr::int(2) * Expr::pi() * k.clone();
+    let pi_k = Expr::pi() * k;
+    let is = |v: i128| crate::algebra::is_zero(&(r - &Expr::int(v)));
+    Some(match f {
+        Func::Sin if is(0) => vec![pi_k],
+        Func::Sin if is(1) => vec![Expr::pi() / Expr::int(2) + two_pi_k],
+        Func::Sin if is(-1) => vec![Expr::pi().neg() / Expr::int(2) + two_pi_k],
+        Func::Sin => {
+            let a = Expr::fun(Func::Asin, r.clone());
+            vec![a.clone() + two_pi_k.clone(), Expr::pi() - a + two_pi_k]
+        }
+        Func::Cos if is(0) => vec![Expr::pi() / Expr::int(2) + pi_k],
+        Func::Cos if is(1) => vec![two_pi_k],
+        Func::Cos if is(-1) => vec![Expr::pi() + two_pi_k],
+        Func::Cos => {
+            let a = Expr::fun(Func::Acos, r.clone());
+            vec![a.clone() + two_pi_k.clone(), a.neg() + two_pi_k]
+        }
+        Func::Tan => vec![Expr::fun(Func::Atan, r.clone()) + pi_k],
+        _ => {
+            // not periodic: the parameter made for this level is not used
+            if p.names.len() == p.level + 1 {
+                if let Some(n) = p.names.pop() {
+                    p.used.retain(|u| *u != n.to_string());
+                }
+            }
+            return None;
+        }
+    })
 }
 
 /// Solve a linear system `eqs` for `vars` exactly.
