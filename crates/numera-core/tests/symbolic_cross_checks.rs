@@ -265,7 +265,7 @@ fn risch_towers_differentiate_back() {
     let mut failed = Vec::new();
     for s in antiderivatives {
         let f = calculus::diff(&e(s), &x());
-        if matches!(risch(&f, &x()), Verdict::NonElementary) {
+        if matches!(risch(&f, &x()), Verdict::NonElementary(_)) {
             failed.push(format!("d/dx {s} reported as not elementary"));
             continue;
         }
@@ -302,17 +302,51 @@ fn risch_proves_non_elementary() {
         "1/(exp(x) + x)",
         "exp(x)/(exp(x) - x)",
         "x*exp(x^2)*log(x)",
+        // round 6: trigonometric functions
+        "exp(x)*sin(x)/x",
+        "sin(x)/x",
+        "cos(x^2)",
     ];
     let mut failed = Vec::new();
     for s in proved {
         match risch(&e(s), &x()) {
-            Verdict::NonElementary => {}
+            Verdict::NonElementary(_) => {}
             v => failed.push(format!("{s}: {v:?}")),
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
-    // outside the transcendental tower: no proof is claimed
-    for s in ["exp(x)/sqrt(x)", "exp(x)*sin(x)/x", "exp(a*x^2)", "1/log(x + sqrt(x))"] {
+    // outside the transcendental tower, or with a numeric constant whose relations are
+    // unknown (log(3)): no proof is claimed
+    for s in ["exp(x)/sqrt(x)", "exp(log(3)*x^2)", "1/log(x + sqrt(x))"] {
         assert!(matches!(risch(&e(s), &x()), Verdict::Unknown), "{s}");
     }
+    // with a symbolic parameter: a proof for generic values, with its condition
+    match risch(&e("exp(a*x^2)"), &x()) {
+        Verdict::NonElementary(c) => assert_eq!(c, vec![e("a")]),
+        v => panic!("exp(a*x^2): {v:?}"),
+    }
+}
+
+/// Round 6: residues that are the roots of an irreducible cubic or quartic give a
+/// `rootsum`, which differentiates back and evaluates numerically (a definite integral
+/// from it against quadrature).
+#[test]
+fn risch_root_sums_differentiate_back() {
+    use numera_sym::risch::{risch, Verdict};
+    for s in ["1/(x^3 + x + 1)", "x/(x^4 + x + 1)", "exp(x)/(exp(3*x) + exp(x) + 1)", "1/(x*(log(x)^3 + log(x) + 1))"] {
+        let f = e(s);
+        let Verdict::Found(big_f) = risch(&f, &x()) else { panic!("{s}") };
+        assert!(big_f.to_string().contains("rootsum("), "{s}: {big_f}");
+        assert_eq!(check::antiderivative(&f, &big_f, &x()), Some(true), "{s}: {big_f}");
+    }
+    let f = e("1/(x^3 + x + 1)");
+    let Verdict::Found(big_f) = risch(&f, &x()) else { panic!() };
+    let at = |v: f64| check::value_at(&big_f, &x(), numera_sym::eval::Complex::real(v)).unwrap();
+    let exact = at(1.0).sub(at(0.0));
+    // Simpson's rule on [0, 1]
+    let n = 2000;
+    let g = |t: f64| 1.0 / (t * t * t + t + 1.0);
+    let h = 1.0 / n as f64;
+    let q = (0..=n).map(|i| g(i as f64 * h) * if i == 0 || i == n { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 }).sum::<f64>() * h / 3.0;
+    assert!((exact.re - q).abs() < 1e-9 && exact.im.abs() < 1e-9, "{exact:?} vs {q}");
 }

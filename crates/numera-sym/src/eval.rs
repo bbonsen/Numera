@@ -232,6 +232,7 @@ pub fn eval_complex(e: &Expr, env: &dyn Fn(&str) -> Option<Complex>) -> Result<C
             }
         }
         Node::Pfun(f, a, k) if crate::sum::is_symsum(f, a, k) => crate::sum::eval_sum(a, env)?,
+        Node::Pfun(f, a, k) if crate::sum::is_rootsum(f, a, k) => crate::sum::eval_rootsum(a, env)?,
         Node::Ufun(f, ..) | Node::Pfun(f, ..) => return Err(format!("{f}(...)")),
     })
 }

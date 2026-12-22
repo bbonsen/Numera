@@ -16,12 +16,27 @@
 //! normal and special denominators, degree bounds and Rothstein's SPDE reduction, with the
 //! cancellation cases for exponential and primitive monomials.
 //!
+//! Trigonometric functions enter through `sin u = (e^(iu) − e^(−iu))/(2i)` (and `cos`,
+//! `tan`): `i` is a constant with `i² = −1` (elements keep real denominators), each
+//! `e^(i·u)` is an exponential monomial, and the antiderivative found is turned back into
+//! a real one, `Re F`, by the conjugation `i → −i`, `e^(iu) → e^(−iu)` (`cos`, `sin` and
+//! `atan` of real parts, `log` of `|v|²`). A fractional multiple of an exponential
+//! (`e^(x/2)` next to `e^x`) refines the monomial to a common base. Residues that are the
+//! roots of an irreducible polynomial of degree three or more give a `rootsum` (the gcd of
+//! Rothstein–Trager computed in `K(α)`).
+//!
 //! Every answer is one of three: an antiderivative, a proof that none is elementary, or
-//! "cannot tell". The last covers what this does not decide: a residue polynomial with an
-//! irreducible factor of degree three or more, cancellation cases in which the
-//! homogeneous equation has solutions, symbolic parameters (no proof is claimed with
-//! them), `atan` monomials (antiderivatives only) and algebraic functions (`sqrt(x)`,
-//! `x^(1/3)`) and trigonometric functions, which are not part of the tower at all.
+//! "cannot tell". The last covers cancellation cases in which the homogeneous equation has
+//! solutions, numeric constants other than `π` in a proof (`e^10`, `log 3`, floats:
+//! antiderivatives only), `atan` monomials together with trigonometric ones
+//! (antiderivatives only), and algebraic functions (`sqrt(x)`, `x^(1/3)`), which are not
+//! part of the tower at all, except `asin(u)`, `acos(u)` and `√(κ·(1 − u²))` for a linear
+//! `u`: the substitution `u = sin θ` ([`ArcSine`]) turns them into a trigonometric tower.
+//! In such a tower, pairs of complex residues and root sums get real forms through
+//! `Re Σ α·log v_α = ½·Σ α·log(v_α·σv_α)`. With symbolic parameters a proof holds for generic values of them; it
+//! lists the parameter expressions it needs to be nonzero: those it divided by, the
+//! conditions that keep each monomial transcendental, and the resultants and
+//! discriminants of the polynomials in `x`.
 
 use crate::expr::{Const, Expr, Func, Node};
 use crate::mpoly::{self, P};
@@ -35,8 +50,10 @@ use std::collections::BTreeMap;
 pub enum Verdict {
     /// An elementary antiderivative.
     Found(Expr),
-    /// A proof that no elementary antiderivative exists.
-    NonElementary,
+    /// A proof that no elementary antiderivative exists. With symbolic parameters the proof
+    /// is for generic values of them; it divided by the listed expressions, so it needs
+    /// each of them to be nonzero (empty: no condition).
+    NonElementary(Vec<Expr>),
     /// The integrand lies outside what this decides.
     Unknown,
 }
@@ -77,12 +94,27 @@ macro_rules! unk {
     }};
 }
 
+/// A note to stderr when `NUMERA_RISCH_TRACE` is set.
+fn trace(what: &str) {
+    if std::env::var_os("NUMERA_RISCH_TRACE").is_some() {
+        eprintln!("risch: {what}");
+    }
+}
+
 // ------------------------------------------------------------------ budget
 
 thread_local! {
     static WORK: Cell<u64> = const { Cell::new(0) };
     static BROKEN: Cell<bool> = const { Cell::new(false) };
     static DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    /// The variable of `i = √−1` when the integrand has trigonometric functions: field
+    /// elements are then reduced with `i² = −1` and kept with real denominators.
+    static IVAR: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Parameter polynomials that a proof divided by (its conditions: each `≠ 0`).
+    static CONDS: std::cell::RefCell<Vec<P>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+fn ivar() -> Option<usize> {
+    IVAR.with(|v| v.get())
 }
 const MAX_WORK: u64 = 300_000;
 /// Wall-clock limit for one integral.
@@ -116,6 +148,16 @@ const ZV: usize = 5000;
 fn lv(k: usize) -> usize {
     XV - k
 }
+
+/// The number of terms of `p` (roughly the cost of using it).
+fn p_size(p: &P) -> usize {
+    match p {
+        P::C(_) => 1,
+        P::V(_, cs) => cs.iter().map(p_size).sum::<usize>().max(1),
+    }
+}
+/// The largest product of term counts [`R::mul`] forms.
+const MAX_PRODUCT: usize = 250_000;
 
 fn p_has(p: &P, l: usize) -> bool {
     match p {
@@ -165,6 +207,109 @@ fn p_eval(p: &P, val: &dyn Fn(usize) -> Num) -> Num {
     }
 }
 
+/// The coefficients of `p` as a polynomial in every variable with index `≤ top` (the tower
+/// variables from level `XV − top` up).
+fn tower_coeffs(p: &P, top: usize, out: &mut Vec<P>) {
+    let mut vs = Vec::new();
+    p_vars(p, &mut vs);
+    match vs.into_iter().filter(|&v| v <= top).min() {
+        None => out.push(p.clone()),
+        Some(v) => {
+            for c in p_coeffs(p, v) {
+                if !c.is_zero() {
+                    tower_coeffs(&c, top, out);
+                }
+            }
+        }
+    }
+}
+
+/// Whether `r` (with `i`) has a nonzero imaginary part, so is certainly not an integer.
+fn not_real(r: &R) -> bool {
+    ivar().is_some_and(|iv| r.has(iv) && !split_i(&r.n, iv).1.is_zero())
+}
+
+/// `r` with the variable `v` replaced by `val`.
+fn subst(r: &R, v: usize, val: &R) -> R {
+    let sub = |p: &P| p_coeffs(p, v).iter().rev().fold(R::zero(), |acc, c| acc.mul(val).add(&R::poly(c.clone())));
+    if !r.has(v) {
+        return r.clone();
+    }
+    sub(&r.n).div(&sub(&r.d))
+}
+
+/// The distinct roots in `ℚ(i)` of `Σ s_j·z^j` (coefficients in `ℚ(i)`), if they are all
+/// there.
+fn gauss_roots(s: &[R]) -> Option<Vec<R>> {
+    let iv = ivar()?;
+    let (mut re, mut im) = (Vec::new(), Vec::new());
+    for c in s {
+        let P::C(d) = &c.d else { return None };
+        let (a, b) = split_i(&c.n, iv);
+        match (a, b) {
+            (P::C(a), P::C(b)) => {
+                re.push(a.div(d));
+                im.push(b.div(d));
+            }
+            _ => return None,
+        }
+    }
+    let (pa, pb) = (UPoly::new(re), UPoly::new(im));
+    // the norm p·p̄ = A² + B² has rational coefficients
+    let (_, fs) = factor_upoly(&pa.mul(&pa).add(&pb.mul(&pb)));
+    let i = R::var(iv);
+    let mut cands = Vec::new();
+    for (f, _) in fs {
+        match f.deg() {
+            1 => cands.push(R::num(f.0[0].div(&f.0[1]).neg())),
+            2 => {
+                let (p, q) = (f.0[1].div(&f.0[2]), f.0[0].div(&f.0[2]));
+                let m2 = q.sub(p.mul(&p).div(Num::int(4)));
+                if let Some(m) = rat_sqrt(&m2) {
+                    let c = R::num(p.div(Num::int(2)).neg());
+                    cands.push(c.add(&i.scale(&m)));
+                    cands.push(c.sub(&i.scale(&m)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut roots: Vec<R> = Vec::new();
+    for r in cands {
+        let v = s.iter().rev().fold(R::zero(), |acc, c| acc.mul(&r).add(c));
+        if v.is_zero() && !roots.contains(&r) {
+            roots.push(r);
+        }
+    }
+    let pz: Rp = Pl::new(s.to_vec());
+    let sqf = pz.divrem(&pz.gcd(&dtp(&pz))).0;
+    (sqf.deg() == roots.len() as i64).then_some(roots)
+}
+
+/// The exact square root of a positive rational, if it has one.
+fn rat_sqrt(m: &Num) -> Option<Num> {
+    if !m.is_positive() {
+        return None;
+    }
+    let (n, d) = (m.numer().to_f64().sqrt(), m.denom().to_f64().sqrt());
+    let r = Num::int(n.round() as i128).div(Num::int(d.round() as i128));
+    (r.mul(&r) == *m).then_some(r)
+}
+
+/// `p = re + i·im` with `i² = −1` (`i` the variable `iv`).
+fn split_i(p: &P, iv: usize) -> (P, P) {
+    let (mut re, mut im) = (P::zero(), P::zero());
+    for (k, c) in p_coeffs(p, iv).iter().enumerate() {
+        let c = if k % 4 >= 2 { c.neg() } else { c.clone() };
+        if k % 2 == 0 {
+            re = re.add(&c);
+        } else {
+            im = im.add(&c);
+        }
+    }
+    (re, im)
+}
+
 // ------------------------------------------------------------------ the field
 
 /// A rational function `n/d` over ℚ in the tower variables, parameters and `z`, in lowest
@@ -203,6 +348,24 @@ impl R {
             broken();
             return R::zero();
         }
+        // with i: reduce i² = −1 and make the denominator real (n/d = n·d̄/(d·d̄))
+        let (n, d) = match ivar() {
+            Some(iv) if p_has(&n, iv) || p_has(&d, iv) => {
+                let i = P::var_pow(iv, 1);
+                let (n0, n1) = split_i(&n, iv);
+                let (d0, d1) = split_i(&d, iv);
+                if d1.is_zero() {
+                    (n0.add(&n1.mul(&i)), d0)
+                } else {
+                    let (a, b) = split_i(&n0.add(&n1.mul(&i)).mul(&d0.sub(&d1.mul(&i))), iv);
+                    (a.add(&b.mul(&i)), d0.mul(&d0).add(&d1.mul(&d1)))
+                }
+            }
+            _ => (n, d),
+        };
+        if n.is_zero() {
+            return R::zero();
+        }
         let g = mpoly::gcd(&n, &d);
         let (n, d) = match (n.div_exact(&g), d.div_exact(&g)) {
             (Some(a), Some(b)) => (a, b),
@@ -239,6 +402,15 @@ impl R {
         if self.is_zero() || o.is_zero() {
             return R::zero();
         }
+        // a product too large to form in the time allowed: stop (the answer is "cannot tell")
+        let cost = (p_size(&self.n) + p_size(&self.d)) * (p_size(&o.n) + p_size(&o.d));
+        // a large product also checks the clock (many of them add up)
+        let late = cost > 2_000 && DEADLINE.with(|d| d.get()).is_some_and(|t| std::time::Instant::now() > t);
+        if cost > MAX_PRODUCT || late {
+            WORK.with(|w| w.set(MAX_WORK + 1));
+            broken();
+            return R::zero();
+        }
         if self.is_one() {
             return o.clone();
         }
@@ -251,6 +423,17 @@ impl R {
         if self.is_zero() {
             broken();
             return R::zero();
+        }
+        // a proof that divides by a parameter expression holds where it is not zero
+        let mut vs = Vec::new();
+        p_vars(&self.n, &mut vs);
+        if !vs.is_empty() && vs.iter().all(|&v| (PV..ZV).contains(&v) && Some(v) != ivar()) {
+            CONDS.with(|c| {
+                let mut c = c.borrow_mut();
+                if !c.contains(&self.n) {
+                    c.push(self.n.clone());
+                }
+            });
         }
         R::new(self.d.clone(), self.n.clone())
     }
@@ -476,6 +659,38 @@ impl<F: Fld> Pl<F> {
 
 type Rp = Pl<R>;
 
+/// `K(α)` for a root `α` of an irreducible polynomial `f` over ℚ: a polynomial in `α` of
+/// degree below `deg f`, coefficients in `K`.
+#[derive(Clone, Debug, PartialEq)]
+struct Alg {
+    c: Rp,
+    f: std::rc::Rc<Rp>,
+}
+impl Fld for Alg {
+    fn fadd(&self, o: &Alg) -> Alg {
+        Alg { c: self.c.add(&o.c), f: self.f.clone() }
+    }
+    fn fneg(&self) -> Alg {
+        Alg { c: self.c.neg(), f: self.f.clone() }
+    }
+    fn fmul(&self, o: &Alg) -> Alg {
+        Alg { c: self.c.mul(&o.c).divrem(&self.f).1, f: self.f.clone() }
+    }
+    fn finv(&self) -> Alg {
+        let (s, _, g) = ext_euclid(&self.c, &self.f);
+        if g.deg() != 0 {
+            broken();
+        }
+        Alg { c: s, f: self.f.clone() }
+    }
+    fn fzero(&self) -> Alg {
+        Alg { c: Rp::zero(), f: self.f.clone() }
+    }
+    fn fis_zero(&self) -> bool {
+        self.c.is_zero()
+    }
+}
+
 fn monomial(c: R, k: usize) -> Rp {
     Pl::new(vec![c]).shift(k)
 }
@@ -489,10 +704,27 @@ fn to_poly(r: &R, l: usize) -> Option<Rp> {
     }
     Some(Pl::new(p_coeffs(&r.n, l).into_iter().map(|c| R::new(c, r.d.clone())).collect()))
 }
-/// Numerator and monic denominator of `r` as polynomials in `v_l`.
+/// Numerator and monic denominator of `r` as polynomials in `v_l`, coprime.
 fn frac(r: &R, l: usize) -> (Rp, Rp) {
-    let n = Pl::new(p_coeffs(&r.n, l).into_iter().map(R::poly).collect());
-    let d = Pl::new(p_coeffs(&r.d, l).into_iter().map(R::poly).collect());
+    let mut n = Pl::new(p_coeffs(&r.n, l).into_iter().map(R::poly).collect());
+    let mut d = Pl::new(p_coeffs(&r.d, l).into_iter().map(R::poly).collect());
+    let common = |iv: usize| {
+        // a common factor over ℚ(i) divides gcd(n·n̄, d) over ℚ
+        let (n0, n1) = split_i(&r.n, iv);
+        p_has(&mpoly::gcd(&n0.mul(&n0).add(&n1.mul(&n1)), &r.d), l)
+    };
+    if ivar().is_some_and(|iv| d.deg() > 0 && p_has(&r.n, iv) && common(iv)) {
+        // a factor such as t − i is common to n and the real d only over ℚ(i)
+        let g = n.gcd(&d);
+        if g.deg() > 0 && !exhausted() {
+            let (n2, d2) = (n.divrem(&g).0, d.divrem(&g).0);
+            if exhausted() || d2.is_zero() {
+                broken();
+            } else {
+                (n, d) = (n2, d2);
+            }
+        }
+    }
     let inv = d.lc().inv();
     (n.scale(&inv), d.scale(&inv))
 }
@@ -512,6 +744,10 @@ fn rgcd(a: &Rp, b: &Rp, l: usize) -> Rp {
     }
     if b.is_zero() {
         return a.monic();
+    }
+    if ivar().is_some() {
+        // the multivariate GCD over ℚ does not know i² = −1
+        return a.gcd(b).monic();
     }
     let g = mpoly::gcd(&from_poly(a, l).n, &from_poly(b, l).n);
     match to_poly(&R::poly(g), l) {
@@ -627,8 +863,11 @@ struct Lev {
     /// The argument `u` as a field element (for `x`: `x`).
     arg: R,
     dt: R,
-    /// Index of the kernel in the build order.
-    ki: usize,
+    /// For an exponential: the exponent `u0` it was built from (`t = e^(u0/den)`).
+    key: Expr,
+    den: i64,
+    /// For `t = e^(i·u)` (a trigonometric monomial): the real `u`.
+    trig: Option<R>,
 }
 
 /// The logarithmic part and the rest of an integral.
@@ -636,7 +875,16 @@ struct Lev {
 struct Int {
     rat: R,
     logs: Vec<(R, R)>,
-    extra: Vec<Expr>,
+    extra: Vec<Extra>,
+}
+
+/// A sum over the roots of a polynomial, kept as data until the end (its real form for
+/// a trigonometric tower needs the whole tower): `c·Σ α·log(a + α·b)` over the roots of
+/// `z² + p·z + q`, or `c·Σ_{f(α)=0} α·log(v(α))` with `v` in the variable `ZV`.
+#[derive(Clone, Debug)]
+enum Extra {
+    Quad { a: R, b: R, p: Num, q: Num, c: R },
+    Roots { f: Rp, v: R, c: R },
 }
 impl Int {
     fn zero() -> Int {
@@ -654,16 +902,21 @@ impl Int {
 
 struct Ctx {
     x: Expr,
+    /// The integrand in the tower.
+    f: R,
     levs: Vec<Lev>,
     params: Vec<Expr>,
     kmap: Vec<(Expr, R)>,
+    /// Real expressions for levels built on trigonometric ones (`log(cos x)` instead of
+    /// its form in `e^(i·x)`), filled in by [`Ctx::real_int_expr`].
+    real: std::cell::RefCell<Vec<Option<Expr>>>,
 }
 
 enum Fail {
     Unsupported,
-    /// Move kernel `.0` in front of kernel `.1` (an exponential that is a fractional
-    /// power of a later one).
-    Reorder(usize, usize),
+    /// Build the exponential of exponent `.0` as `t = e^(.0/.1)`, so that a fractional
+    /// multiple of it (`e^(x/2)` next to `e^x`) is a power of `t`.
+    Refine(Expr, i64),
 }
 
 impl Ctx {
@@ -730,7 +983,9 @@ impl Ctx {
     fn conv(&mut self, e: &Expr) -> Option<R> {
         let x = self.x.clone();
         match e.node() {
-            Node::Num(n) => n.is_exact().then(|| R::num(n.clone())),
+            // a float is kept as a constant of its own (no proof is claimed with one)
+            Node::Num(n) if !n.is_exact() => Some(self.param(e)),
+            Node::Num(n) => Some(R::num(n.clone())),
             Node::Sym(_) if *e == x => Some(R::var(XV)),
             Node::Add(v) => {
                 let mut acc = R::zero();
@@ -765,11 +1020,93 @@ impl Ctx {
 
     fn var_expr(&self, l: usize) -> Expr {
         if l <= XV {
+            if let Some(Some(e)) = self.real.borrow().get(XV - l) {
+                return e.clone();
+            }
             self.levs[XV - l].expr.clone()
         } else if (PV..ZV).contains(&l) {
             self.params[l - PV].clone()
         } else {
-            Expr::sym("z")
+            self.z_sym()
+        }
+    }
+    /// The name of the bound variable of a `rootsum`.
+    fn z_sym(&self) -> Expr {
+        let z = Expr::sym("z");
+        if self.x == z || self.params.contains(&z) {
+            Expr::sym("_z")
+        } else {
+            z
+        }
+    }
+    /// `Σ c_j·z^j` for constant coefficients.
+    fn poly_z(&self, f: &Rp, e: &dyn Fn(&R) -> Option<Expr>) -> Option<Expr> {
+        let z = self.z_sym();
+        let mut terms = Vec::new();
+        for (j, c) in f.0.iter().enumerate() {
+            terms.push(e(c)? * z.powi(j as i128));
+        }
+        Some(Expr::add(terms))
+    }
+    /// `Σ α·log(a + α·b)` over the roots of `z² + p·z + q` (irreducible), with `e` giving
+    /// the expression of an element: a logarithm and, for complex roots, an arctangent.
+    #[allow(clippy::too_many_arguments)]
+    fn quad_expr(&self, a: &R, b: &R, p: &Num, q: &Num, e: &dyn Fn(&R) -> Option<Expr>) -> Option<Expr> {
+        // Σ α·log(A + αB) = −p/2·log(N) + (√Δ/2)·log((U + √Δ/2·B)/(U − √Δ/2·B))
+        let half_p = p.div(Num::int(2));
+        let nn = a.mul(a).sub(&a.mul(b).scale(p)).add(&b.mul(b).scale(q));
+        let mut terms = vec![Expr::num(half_p.neg()) * e(&nn)?.log()];
+        let delta = p.mul(p).sub(q.mul(Num::int(4)));
+        let u = e(&a.sub(&b.scale(&half_p)))?;
+        let b = e(b)?;
+        if delta.is_positive() {
+            let s = Expr::num(delta).sqrt() / Expr::int(2);
+            terms.push(s.clone() * ((u.clone() + s.clone() * b.clone()) / (u - s * b)).log());
+        } else {
+            let s = Expr::num(delta.neg()).sqrt() / Expr::int(2);
+            terms.push(Expr::int(-2) * s.clone() * Expr::fun(Func::Atan, s * b / u));
+        }
+        Some(Expr::add(terms))
+    }
+    fn extra_expr(&self, x: &Extra) -> Expr {
+        let e = |r: &R| Some(self.expr(r));
+        let z = self.z_sym();
+        match x {
+            Extra::Quad { a, b, p, q, c } => self.expr(c) * self.quad_expr(a, b, p, q, &e).unwrap_or_else(Expr::zero),
+            Extra::Roots { f, v, c } => {
+                let g = self.expr(c) * z.clone() * self.expr(v).log();
+                crate::sum::rootsum(&self.poly_z(f, &e).unwrap_or_else(Expr::zero), &z, &g)
+            }
+        }
+    }
+    /// The real part of an [`Extra`] in a trigonometric tower.
+    fn real_extra_expr(&self, x: &Extra) -> Option<Expr> {
+        let e = |r: &R| self.re_expr(r);
+        let z = self.z_sym();
+        let real_f = |f: &Rp| f.0.iter().all(|c| self.sigma(c) == *c);
+        match x {
+            Extra::Quad { a, b, p, q, c } if self.sigma(c) == *c => {
+                // Re Σ α·log v_α = ½·Σ α·log(v_α·σv_α) (the roots are closed under
+                // conjugation), and v·σv = A' + α·B' with A', B' fixed by σ
+                let (sa, sb) = (self.sigma(a), self.sigma(b));
+                let a2 = a.mul(&sa).sub(&b.mul(&sb).scale(q));
+                let b2 = a.mul(&sb).add(&b.mul(&sa)).sub(&b.mul(&sb).scale(p));
+                Some(e(c)? * self.quad_expr(&a2, &b2, p, q, &e)? / Expr::int(2))
+            }
+            Extra::Quad { a, b, p, q, c } => {
+                let f = Pl::new(vec![R::num(q.clone()), R::num(p.clone()), R::one()]);
+                let v = a.add(&R::var(ZV).mul(b));
+                self.real_extra_expr(&Extra::Roots { f, v, c: c.clone() })
+            }
+            Extra::Roots { f, v, c } if real_f(f) => {
+                // Re Σ c·α·log v_α, with α kept as a (formally real) variable
+                let g = Expr::add(self.real_log_terms(&c.mul(&R::var(ZV)), v)?);
+                Some(crate::sum::rootsum(&self.poly_z(f, &e)?, &z, &g))
+            }
+            Extra::Roots { .. } => {
+                trace("a root sum with complex coefficients");
+                None
+            }
         }
     }
     fn p_expr(&self, p: &P) -> Expr {
@@ -803,8 +1140,144 @@ impl Ctx {
         for (c, v) in &i.logs {
             terms.push(self.expr(c) * self.expr(v).log());
         }
-        terms.extend(i.extra.iter().cloned());
+        terms.extend(i.extra.iter().map(|x| self.extra_expr(x)));
         Expr::add(terms)
+    }
+
+    // ---------------------------------------------------------- real forms
+
+    /// The variables of the trigonometric levels (`t = e^(i·u)`).
+    fn trig_vars(&self) -> Vec<usize> {
+        self.levs.iter().enumerate().filter(|(_, l)| l.trig.is_some()).map(|(k, _)| lv(k)).collect()
+    }
+
+    /// Complex conjugation for real `x` and real constants: `i → −i`, `e^(i·u) → e^(−i·u)`.
+    fn sigma(&self, r: &R) -> R {
+        let Some(iv) = ivar() else { return r.clone() };
+        let (mut n, mut d) = (R::poly(r.n.clone()), R::poly(r.d.clone()));
+        let mut subs = vec![(iv, R::var(iv).neg())];
+        subs.extend(self.trig_vars().into_iter().map(|v| (v, R::var(v).inv())));
+        for (v, val) in subs {
+            n = subst(&n, v, &val);
+            d = subst(&d, v, &val);
+        }
+        n.div(&d)
+    }
+
+    /// A real expression for an element that `sigma` leaves fixed (`None` if it is not).
+    fn re_expr(&self, w: &R) -> Option<Expr> {
+        let tv = self.trig_vars();
+        let Some(&l) = tv.iter().filter(|&&v| w.has(v)).min() else {
+            if ivar().is_some_and(|iv| w.has(iv)) {
+                trace(&format!("a value that is not real: {}", self.expr(w)));
+                return None;
+            }
+            return Some(self.rat_expr(w));
+        };
+        // w = n/d = n·σ(d)/(d·σ(d)), both parts fixed by σ and Laurent in t
+        let d = R::poly(w.d.clone());
+        let sd = self.sigma(&d);
+        let num = R::poly(w.n.clone()).mul(&sd);
+        let den = d.mul(&sd);
+        Some(self.laurent_re(&num, XV - l)? / self.laurent_re(&den, XV - l)?)
+    }
+
+    /// `Σ c_j·t^j` (Laurent in the trigonometric monomial `t = e^(i·u)` of level `k`, fixed
+    /// by `sigma`) as `c_0 + Σ 2·(Re c_j·cos(j·u) − Im c_j·sin(j·u))`.
+    fn laurent_re(&self, w: &R, k: usize) -> Option<Expr> {
+        let (l, iv) = (lv(k), ivar()?);
+        let (n, d) = frac(w, l);
+        let m = d.0.iter().take_while(|c| c.is_zero()).count();
+        if d.deg() != m as i64 {
+            trace("not a Laurent polynomial");
+            return None;
+        }
+        let coef = |j: i64| n.0.get((j + m as i64) as usize).filter(|_| j + m as i64 >= 0).cloned().unwrap_or_else(R::zero);
+        let u = self.re_expr(self.levs[k].trig.as_ref()?)?;
+        let c0 = coef(0);
+        if self.sigma(&c0) != c0 {
+            trace("a constant term that is not real");
+            return None;
+        }
+        let mut terms = vec![self.re_expr(&c0)?];
+        let two_i = R::var(iv).scale(&Num::int(2));
+        for j in 1..=(n.deg() - m as i64).max(m as i64) {
+            let (c, cm) = (coef(j), coef(-j));
+            let sc = self.sigma(&c);
+            if sc != cm {
+                trace("coefficients that are not conjugate");
+                return None;
+            }
+            let re = c.add(&sc).scale(&Num::rat(1, 2));
+            let im = c.sub(&sc).div(&two_i);
+            let ju = Expr::int(j as i128) * u.clone();
+            if !re.is_zero() {
+                terms.push(Expr::int(2) * self.re_expr(&re)? * Expr::fun(Func::Cos, ju.clone()));
+            }
+            if !im.is_zero() {
+                terms.push(Expr::int(-2) * self.re_expr(&im)? * Expr::fun(Func::Sin, ju));
+            }
+        }
+        Some(Expr::add(terms))
+    }
+
+    /// The real part of an antiderivative found with `i` (for a real integrand it is one
+    /// too): `Re(c·log v) = Re c·log|v| − Im c·arg v`.
+    fn real_int_expr(&self, i: &Int) -> Option<Expr> {
+        if ivar().is_none() {
+            return Some(self.int_expr(i));
+        }
+        // every level other than e^(i·u) must be real, and every u; a real level built on
+        // a trigonometric one gets a real expression
+        let i_sym = Expr::sym(I_NAME);
+        for (k, lev) in self.levs.iter().enumerate().skip(1) {
+            let a = lev.trig.as_ref().unwrap_or(&lev.arg);
+            if self.sigma(a) != *a {
+                trace(&format!("a level that is not real: {}", lev.expr));
+                return None;
+            }
+            let real = if lev.trig.is_none() && lev.expr.contains(&i_sym) {
+                let ra = self.re_expr(&lev.arg)?;
+                Some(match lev.kind {
+                    Kind::Exp(_) => ra.exp(),
+                    Kind::Log => ra.log(),
+                    _ => Expr::fun(Func::Atan, ra),
+                })
+            } else {
+                None
+            };
+            let mut r = self.real.borrow_mut();
+            r.resize(k + 1, None);
+            r[k] = real;
+        }
+        let half = Num::rat(1, 2);
+        let mut terms = vec![self.re_expr(&i.rat.add(&self.sigma(&i.rat)).scale(&half))?];
+        for (c, v) in &i.logs {
+            terms.extend(self.real_log_terms(c, v)?);
+        }
+        for x in &i.extra {
+            terms.push(self.real_extra_expr(x)?);
+        }
+        Some(Expr::add(terms))
+    }
+
+    /// `Re(c·log v) = Re c·log(v·σv)/2 − Im c·atan(Im v/Re v)`.
+    fn real_log_terms(&self, c: &R, v: &R) -> Option<Vec<Expr>> {
+        let iv = ivar()?;
+        let half = Num::rat(1, 2);
+        let two_i = R::var(iv).scale(&Num::int(2));
+        let mut terms = Vec::new();
+        let sc = self.sigma(c);
+        let (cre, cim) = (c.add(&sc).scale(&half), c.sub(&sc).div(&two_i));
+        let sv = self.sigma(v);
+        if !cre.is_zero() {
+            terms.push(self.re_expr(&cre)? * self.re_expr(&v.mul(&sv))?.log() / Expr::int(2));
+        }
+        let (vre, vim) = (v.add(&sv).scale(&half), v.sub(&sv).div(&two_i));
+        if !cim.is_zero() && !vre.is_zero() && !vim.is_zero() {
+            terms.push(Expr::int(-1) * self.re_expr(&cim)? * Expr::fun(Func::Atan, self.re_expr(&vim)? / self.re_expr(&vre)?));
+        }
+        Some(terms)
     }
 
     /// Whether `target` is a ℚ-linear combination of `basis`: `Some(Some(q))` (exact,
@@ -852,65 +1325,22 @@ impl Ctx {
         None
     }
 
-    fn build(x: &Expr, e: &Expr, ks: &[Expr]) -> Result<(Ctx, R), Fail> {
+    fn build(x: &Expr, e: &Expr, ks: &[Expr], refine: &[(Expr, i64)], params: &[Expr]) -> Result<(Ctx, R), Fail> {
         let mut c = Ctx {
             x: x.clone(),
-            levs: vec![Lev { kind: Kind::Base, expr: x.clone(), arg: R::var(XV), dt: R::one(), ki: usize::MAX }],
-            params: Vec::new(),
+            f: R::zero(),
+            levs: vec![Lev { kind: Kind::Base, expr: x.clone(), arg: R::var(XV), dt: R::one(), key: x.clone(), den: 1, trig: None }],
+            params: params.to_vec(),
             kmap: Vec::new(),
+            real: std::cell::RefCell::new(Vec::new()),
         };
-        for (i, k) in ks.iter().enumerate() {
+        for k in ks {
             let new_t = R::var(lv(c.levs.len()));
             match k.node() {
                 Node::Pow(_, u) => {
                     let a = c.conv(u).ok_or(Fail::Unsupported)?;
-                    let ap = c.d(&a);
-                    let (basis, which) = c.span_basis(false);
-                    match c.qspan(&ap, &basis).ok_or(Fail::Unsupported)? {
-                        None => {
-                            // e^(u0 + c) = e^c·t with the monomial t = e^u0
-                            let (u0, cs): (Vec<Expr>, Vec<Expr>) = u.terms().into_iter().partition(|t| !t.free_of(x));
-                            let (cst, u0) = (Expr::add(cs), Expr::add(u0));
-                            let a = if cst.is_zero() { a } else { c.conv(&u0).ok_or(Fail::Unsupported)? };
-                            c.levs.push(Lev { kind: Kind::Exp(ap.clone()), expr: u0.exp(), arg: a, dt: ap.mul(&new_t), ki: i });
-                            let val = if cst.is_zero() { new_t } else { new_t.mul(&c.conv(&cst.exp()).ok_or(Fail::Unsupported)?) };
-                            c.kmap.push((k.clone(), val));
-                        }
-                        Some(qs) => {
-                            let (mut val, mut cst) = (R::one(), a.clone());
-                            for (q, &j) in qs.iter().zip(&which) {
-                                if q.is_zero() {
-                                    continue;
-                                }
-                                let lev = c.levs[j].clone();
-                                let Some(qi) = q.is_integer().then(|| q.as_integer()).flatten() else {
-                                    return Err(match lev.kind {
-                                        Kind::Exp(_) if !u.contains(&lev.expr) => Fail::Reorder(i, lev.ki),
-                                        _ => Fail::Unsupported,
-                                    });
-                                };
-                                let tj = R::var(lv(j));
-                                match lev.kind {
-                                    Kind::Exp(_) => {
-                                        val = val.mul(&tj.powi(qi as i64));
-                                        cst = cst.sub(&lev.arg.scale(q));
-                                    }
-                                    _ => {
-                                        val = val.mul(&lev.arg.powi(qi as i64));
-                                        cst = cst.sub(&tj.scale(q));
-                                    }
-                                }
-                            }
-                            if !c.is_const(&cst) {
-                                return Err(Fail::Unsupported);
-                            }
-                            if !cst.is_zero() {
-                                let ce = c.expr(&cst).exp();
-                                val = val.mul(&c.conv(&ce).ok_or(Fail::Unsupported)?);
-                            }
-                            c.kmap.push((k.clone(), val));
-                        }
-                    }
+                    let val = c.exp_of(u, &a, refine)?;
+                    c.kmap.push((k.clone(), val));
                 }
                 Node::Fun(Func::Log, u) => {
                     let a = c.conv(u).ok_or(Fail::Unsupported)?;
@@ -919,10 +1349,15 @@ impl Ctx {
                     match c.qspan(&dt, &basis).ok_or(Fail::Unsupported)? {
                         None => {
                             // log(c·u0) = log(c) + t with the monomial t = log(u0)
-                            let (u0, cs): (Vec<Expr>, Vec<Expr>) = u.factors().into_iter().partition(|f| !f.free_of(x));
+                            let (mut u0, mut cs): (Vec<Expr>, Vec<Expr>) = u.factors().into_iter().partition(|f| !f.free_of(x));
+                            if cs.iter().any(|c| c.contains(&Expr::sym(I_NAME))) {
+                                // log(sin x) = log((t − 1/t)/(2i)): keep a factor i with its real argument
+                                u0.append(&mut cs);
+                            }
                             let (cst, u0) = (Expr::mul(cs), Expr::mul(u0));
                             let a = if cst.is_one() { a } else { c.conv(&u0).ok_or(Fail::Unsupported)? };
-                            c.levs.push(Lev { kind: Kind::Log, expr: u0.log(), arg: a, dt, ki: i });
+                            c.levs.push(Lev { kind: Kind::Log, expr: u0.log(), arg: a, dt, key: u0.clone(), den: 1, trig: None });
+                            c.kmap.push((u0.log(), new_t.clone()));
                             let val = if cst.is_one() { new_t } else { new_t.add(&c.conv(&cst.log()).ok_or(Fail::Unsupported)?) };
                             c.kmap.push((k.clone(), val));
                         }
@@ -967,7 +1402,7 @@ impl Ctx {
                     let (basis, _) = c.span_basis(true);
                     match c.qspan(&dt, &basis).ok_or(Fail::Unsupported)? {
                         None => {
-                            c.levs.push(Lev { kind: Kind::Atan, expr: k.clone(), arg: a, dt, ki: i });
+                            c.levs.push(Lev { kind: Kind::Atan, expr: k.clone(), arg: a, dt, key: k.clone(), den: 1, trig: None });
                             c.kmap.push((k.clone(), new_t));
                         }
                         Some(_) => return Err(Fail::Unsupported),
@@ -977,7 +1412,123 @@ impl Ctx {
             }
         }
         let f = c.conv(e).ok_or(Fail::Unsupported)?;
+        c.f = f.clone();
         Ok((c, f))
+    }
+
+    /// `e^u` (with `a` = `u` in the field): a new exponential level, or the value of a
+    /// dependent one in terms of the levels so far.
+    fn exp_of(&mut self, u: &Expr, a: &R, refine: &[(Expr, i64)]) -> Result<R, Fail> {
+        let x = self.x.clone();
+        // a complex exponent: e^(p + i·q) = e^p·e^(i·q), each built on its own
+        if let Some(iv) = ivar() {
+            if a.has(iv) || self.trig_vars().iter().any(|&v| a.has(v)) {
+                // real and imaginary parts through the conjugation (i·sin x has no i)
+                let sa = self.sigma(a);
+                let re = a.add(&sa).scale(&Num::rat(1, 2));
+                let im = a.sub(&sa).div(&R::var(iv).scale(&Num::int(2)));
+                if !re.is_zero() && !im.is_zero() {
+                    let (ue, ie) = (self.expr(&re), self.expr(&im) * self.i_expr());
+                    let ia = im.mul(&R::var(iv));
+                    return Ok(self.exp_of(&ue, &re, refine)?.mul(&self.exp_of(&ie, &ia, refine)?));
+                }
+            }
+        }
+        let new_t = R::var(lv(self.levs.len()));
+        let ap = self.d(a);
+        let (basis, which) = self.span_basis(false);
+        match self.qspan(&ap, &basis).ok_or(Fail::Unsupported)? {
+            None => {
+                // e^(u0 + c) = e^c·t^den with the monomial t = e^(u0/den)
+                let (u0, cs): (Vec<Expr>, Vec<Expr>) = u.terms().into_iter().partition(|t| !t.free_of(&x));
+                let (cst, u0) = (Expr::add(cs), Expr::add(u0));
+                let a0 = if cst.is_zero() { a.clone() } else { self.conv(&u0).ok_or(Fail::Unsupported)? };
+                let den = refine.iter().find(|(k, _)| *k == u0).map_or(1, |(_, d)| *d);
+                let (a0, ap0) = (a0.scale(&Num::rat(1, den as i128)), ap.scale(&Num::rat(1, den as i128)));
+                // e^(i·u) with a real u is a trigonometric monomial; any other exponent
+                // must be real
+                let trig = match ivar() {
+                    Some(iv) if self.sigma(&a0) != a0 => {
+                        let u = a0.div(&R::var(iv));
+                        if self.sigma(&u) != u {
+                            return Err(Fail::Unsupported);
+                        }
+                        Some(u)
+                    }
+                    _ => None,
+                };
+                let expr = (u0.clone() / Expr::int(den as i128)).exp();
+                self.levs.push(Lev { kind: Kind::Exp(ap0.clone()), expr: expr.clone(), arg: a0, dt: ap0.mul(&new_t), key: u0, den, trig });
+                self.kmap.push((expr, new_t.clone()));
+                let c = self.conv_const(&cst)?;
+                Ok(new_t.powi(den).mul(&self.const_exp(&c)?))
+            }
+            Some(qs) => {
+                let (mut val, mut cst) = (R::one(), a.clone());
+                for (q, &j) in qs.iter().zip(&which) {
+                    if q.is_zero() {
+                        continue;
+                    }
+                    let lev = self.levs[j].clone();
+                    let tj = R::var(lv(j));
+                    let Some(qi) = q.is_integer().then(|| q.as_integer()).flatten() else {
+                        return Err(match lev.kind {
+                            // a fractional multiple of an exponential: refine its monomial
+                            Kind::Exp(_) => Fail::Refine(lev.key.clone(), lev.den * q.denom().as_integer().unwrap_or(1) as i64),
+                            _ => Fail::Unsupported,
+                        });
+                    };
+                    match lev.kind {
+                        Kind::Exp(_) => {
+                            val = val.mul(&tj.powi(qi as i64));
+                            cst = cst.sub(&lev.arg.scale(q));
+                        }
+                        _ => {
+                            val = val.mul(&lev.arg.powi(qi as i64));
+                            cst = cst.sub(&tj.scale(q));
+                        }
+                    }
+                }
+                if !self.is_const(&cst) {
+                    return Err(Fail::Unsupported);
+                }
+                Ok(val.mul(&self.const_exp(&cst)?))
+            }
+        }
+    }
+
+    fn conv_const(&mut self, c: &Expr) -> Result<R, Fail> {
+        self.conv(c).ok_or(Fail::Unsupported)
+    }
+
+    /// `e^c` for a constant `c` (with `i`: `e^(p + i·q) = e^p·(cos q + i·sin q)`).
+    fn const_exp(&mut self, c: &R) -> Result<R, Fail> {
+        if c.is_zero() {
+            return Ok(R::one());
+        }
+        let (re, im) = match ivar() {
+            Some(iv) if c.has(iv) => {
+                let (n0, n1) = split_i(&c.n, iv);
+                (R::new(n0, c.d.clone()), R::new(n1, c.d.clone()))
+            }
+            _ => (c.clone(), R::zero()),
+        };
+        let mut v = R::one();
+        if !re.is_zero() {
+            let e = self.expr(&re).exp();
+            v = self.conv_const(&e)?;
+        }
+        if !im.is_zero() {
+            let q = self.expr(&im);
+            let (cq, sq) = (self.conv_const(&Expr::fun(Func::Cos, q.clone()))?, self.conv_const(&Expr::fun(Func::Sin, q))?);
+            v = v.mul(&cq.add(&sq.mul(&R::var(ivar().ok_or(Fail::Unsupported)?))));
+        }
+        Ok(v)
+    }
+
+    /// `i` as an expression (the symbol the trigonometric rewrite uses).
+    fn i_expr(&self) -> Expr {
+        Expr::sym(I_NAME)
     }
 
     /// The derivatives that span the structure theorem's test: `a'` of every exponential
@@ -1160,12 +1711,11 @@ impl Ctx {
     }
 
     fn scale_int(&self, i: Int, c: &R) -> Int {
-        let ce = self.expr(c);
-        Int {
-            rat: i.rat.mul(c),
-            logs: i.logs.into_iter().map(|(k, v)| (k.mul(c), v)).collect(),
-            extra: i.extra.into_iter().map(|e| ce.clone() * e).collect(),
-        }
+        let scale = |x: Extra| match x {
+            Extra::Quad { a, b, p, q, c: c0 } => Extra::Quad { a, b, p, q, c: c0.mul(c) },
+            Extra::Roots { f, v, c: c0 } => Extra::Roots { f, v, c: c0.mul(c) },
+        };
+        Int { rat: i.rat.mul(c), logs: i.logs.into_iter().map(|(k, v)| (k.mul(c), v)).collect(), extra: i.extra.into_iter().map(scale).collect() }
     }
 
     /// Hermite reduction of `a/d` (`d` normal): `(g, a2, d2)` with `a/d = Dg + a2/d2` and
@@ -1225,6 +1775,7 @@ impl Ctx {
         let mut out = Int::zero();
         let mut rem = from_poly(a, l).div(&from_poly(d, l));
         let nums: Option<Vec<Num>> = s.iter().map(|c| c.as_num()).collect();
+        let gauss = if ivar().is_some() { gauss_roots(&s) } else { None };
         let linear = |alpha: R, out: &mut Int, rem: &mut R| {
             let v = rgcd(d, &a.sub(&dd.scale(&alpha)), l);
             if v.deg() <= 0 {
@@ -1235,6 +1786,11 @@ impl Ctx {
             out.logs.push((alpha, vr));
         };
         match nums {
+            _ if gauss.is_some() => {
+                for r in gauss.unwrap_or_default() {
+                    linear(r, &mut out, &mut rem);
+                }
+            }
             Some(ns) => {
                 let (_, fs) = factor_upoly(&UPoly::new(ns));
                 for (f, _) in fs {
@@ -1242,9 +1798,19 @@ impl Ctx {
                         1 => linear(R::num(f.0[0].div(&f.0[1]).neg()), &mut out, &mut rem),
                         2 => {
                             let (p, q) = (f.0[1].div(&f.0[2]), f.0[0].div(&f.0[2]));
-                            self.quadratic(a, d, &dd, p, q, k, &mut out, &mut rem);
+                            let half_p = R::num(p.div(Num::int(2)).neg());
+                            let m = rat_sqrt(&q.mul(Num::int(4)).sub(p.mul(&p)));
+                            match (ivar(), m) {
+                                // roots in ℚ(i): −p/2 ± i·m/2
+                                (Some(iv), Some(m)) => {
+                                    let im = R::var(iv).scale(&m.div(Num::int(2)));
+                                    linear(half_p.add(&im), &mut out, &mut rem);
+                                    linear(half_p.sub(&im), &mut out, &mut rem);
+                                }
+                                _ => self.quadratic(a, d, &dd, p, q, k, &mut out, &mut rem),
+                            }
                         }
-                        _ => return unk!(),
+                        _ => self.root_sum(a, d, &dd, &f, k, &mut out, &mut rem),
                     }
                 }
             }
@@ -1252,6 +1818,59 @@ impl Ctx {
             None => return unk!(),
         }
         Yes((out, rem))
+    }
+
+    /// `Σ_{f(α)=0} α·log(gcd(d, a − α·Dd))` for an irreducible `f` of degree three or more,
+    /// as a `rootsum` (the gcd is computed in `K(α)[t]`), and the remainder without those
+    /// poles: for an exponential `t` also `−n·a'·Σα` with `n` the degree of the gcd.
+    #[allow(clippy::too_many_arguments)]
+    fn root_sum(&self, a: &Rp, d: &Rp, dd: &Rp, f: &UPoly, k: usize, out: &mut Int, rem: &mut R) {
+        let l = lv(k);
+        let lc = f.lc();
+        let fz: Rp = Pl::new(f.0.iter().map(|c| R::num(c.div(&lc))).collect());
+        let fr = std::rc::Rc::new(fz.clone());
+        let mk = |c: Rp| Alg { c, f: fr.clone() };
+        let dq: Pl<Alg> = Pl::new(d.0.iter().map(|c| mk(Pl::new(vec![c.clone()]))).collect());
+        let n = a.0.len().max(dd.0.len());
+        let aq: Pl<Alg> = Pl::new(
+            (0..n)
+                .map(|i| mk(Pl::new(vec![a.0.get(i).cloned().unwrap_or_else(R::zero), dd.0.get(i).map(|c| c.neg()).unwrap_or_else(R::zero)])))
+                .collect(),
+        );
+        let v = dq.gcd(&aq);
+        if v.deg() <= 0 {
+            broken();
+            return;
+        }
+        // the poles that belong to these residues: V = gcd(d, Res_z(f, a − z·Dd))
+        let m = fz.deg() as usize;
+        let mut nres = Rp::zero();
+        for (j, c) in fz.0.iter().enumerate() {
+            let mut term = Pl::new(vec![c.clone()]);
+            for _ in 0..j {
+                term = term.mul(a);
+            }
+            for _ in j..m {
+                term = term.mul(dd);
+            }
+            nres = nres.add(&term);
+        }
+        let vv = rgcd(d, &nres, l);
+        let w = d.divrem(&vv).0;
+        let Some((s, _)) = diophantine(&w, &vv, a) else {
+            broken();
+            return;
+        };
+        *rem = rem.sub(&from_poly(&s, l).div(&from_poly(&vv, l)));
+        if let Kind::Exp(ap) = &self.levs[k].kind {
+            let trace = fz.0[m - 1].neg();
+            *rem = rem.sub(&ap.mul(&trace).scale(&Num::int(v.deg() as i128)));
+        }
+        // Σ α·log(v(α, t)), with α the variable ZV
+        let zr = |p: &Rp| p.0.iter().rev().fold(R::zero(), |acc, c| acc.mul(&R::var(ZV)).add(c));
+        let t = R::var(l);
+        let ve = v.0.iter().rev().fold(R::zero(), |acc, c| acc.mul(&t).add(&zr(&c.c)));
+        out.extra.push(Extra::Roots { f: fz, v: ve, c: R::one() });
     }
 
     /// The pair of logarithms for the roots of `z² + p·z + q` (irreducible over ℚ), as a
@@ -1277,29 +1896,19 @@ impl Ctx {
         let vv = mk(ar.clone(), br.clone());
         let x = mk(R::zero(), R::one()).fmul(&mk(self.d(&ar), self.d(&br))).fmul(&vv.finv());
         *rem = rem.sub(&x.u.scale(&Num::int(2)).sub(&x.w.scale(&p)));
-        // Σ α·log(A + αB) = −p/2·log(N) + (√Δ/2)·log((U + √Δ/2·B)/(U − √Δ/2·B))
-        let half_p = p.div(Num::int(2));
-        let nn = ar.mul(&ar).sub(&ar.mul(&br).scale(&p)).add(&br.mul(&br).scale(&q));
-        out.logs.push((R::num(half_p.neg()), nn));
-        let delta = p.mul(&p).sub(q.mul(Num::int(4)));
-        let u = self.expr(&ar.sub(&br.scale(&half_p)));
-        let b = self.expr(&br);
-        if delta.is_positive() {
-            let s = Expr::num(delta).sqrt() / Expr::int(2);
-            out.extra.push(s.clone() * ((u.clone() + s.clone() * b.clone()) / (u - s * b)).log());
-        } else {
-            let s = Expr::num(delta.neg()).sqrt() / Expr::int(2);
-            out.extra.push(Expr::int(-2) * s.clone() * Expr::fun(Func::Atan, s * b / u));
-        }
+        out.extra.push(Extra::Quad { a: ar, b: br, p, q, c: R::one() });
     }
 
     /// Logarithms `Σ c·log(v)` that equal `c_k·t_k + r` up to a constant, with `t_k` the
     /// level-`k` monomial and `r` built from the monomials below it (`log(x)` when
     /// `t_1 = log(x)`): `(c_k, r)`, or `None`.
-    fn fold_logs(&self, logs: &[(R, R)], k: usize) -> Option<(R, R)> {
+    fn fold_logs(&self, ip: &Int, k: usize) -> Option<(R, R)> {
         let mut sum = R::zero();
-        for (c, v) in logs {
+        for (c, v) in &ip.logs {
             sum = sum.add(&c.mul(&self.d(v)).div(v));
+        }
+        for x in &ip.extra {
+            sum = sum.add(&self.extra_deriv(x)?);
         }
         if sum.is_zero() {
             return Some((R::zero(), R::zero()));
@@ -1331,8 +1940,11 @@ impl Ctx {
             return Some((R::num(qs[0].clone()), r));
         }
         // one logarithm at a time, for coefficients that are not rational (π, e, …)
+        if !ip.extra.is_empty() {
+            return None;
+        }
         let (mut ck, mut r) = (R::zero(), R::zero());
-        for (c, v) in logs {
+        for (c, v) in &ip.logs {
             let qs = fold(&self.d(v).div(v))?;
             ck = ck.add(&c.scale(&qs[0]));
             for (q, &j) in qs.iter().zip(&which).skip(1) {
@@ -1342,15 +1954,24 @@ impl Ctx {
         Some((ck, r))
     }
 
+    /// The derivative of an [`Extra`] (in the field): for a pair of roots the trace of
+    /// `α·DV/V`, `V = A + α·B`; `None` for a root sum.
+    fn extra_deriv(&self, x: &Extra) -> Option<R> {
+        let Extra::Quad { a, b, p, q, c } = x else { return None };
+        let mk = |u: R, w: R| Q2 { u, w, p: p.clone(), q: q.clone() };
+        let y = mk(R::zero(), R::one()).fmul(&mk(self.d(a), self.d(b))).fmul(&mk(a.clone(), b.clone()).finv());
+        Some(y.u.scale(&Num::int(2)).sub(&y.w.scale(p)).mul(c))
+    }
+
     /// [`Ctx::fold_logs`] for `∫ p_m` computed in the field below level `k`. When that
     /// field is `C(x)` a failure is a proof: `L − c·Dt` would be a sum of logarithmic
     /// derivatives (simple poles, no polynomial part) equal to a derivative in `C(x)`
     /// (no simple poles), so both are zero.
     fn fold_or_no(&self, ip: &Int, k: usize) -> Out<(R, R)> {
-        if !ip.extra.is_empty() {
+        if ip.extra.iter().any(|x| matches!(x, Extra::Roots { .. })) {
             return unk!();
         }
-        match self.fold_logs(&ip.logs, k) {
+        match self.fold_logs(ip, k) {
             Some(v) => Yes(v),
             None if k == 1 => No,
             None => unk!(),
@@ -1381,8 +2002,8 @@ impl Ctx {
         }
         if let Some(p0) = p.0.first() {
             let ip = tri!(self.integrate(p0, k - 1));
-            match self.fold_logs(&ip.logs, k) {
-                Some((c, r)) if ip.extra.is_empty() => out.rat = out.rat.add(&ip.rat).add(&r).add(&c.mul(&t)),
+            match self.fold_logs(&ip, k) {
+                Some((c, r)) => out.rat = out.rat.add(&ip.rat).add(&r).add(&c.mul(&t)),
                 _ if logs => out.absorb(ip),
                 _ => {
                     tri!(self.fold_or_no(&ip, k));
@@ -1562,7 +2183,7 @@ impl Ctx {
                                         if v.is_integer() && !v.is_negative() {
                                             n = n.max(opt!(v.as_integer()) as i64);
                                         }
-                                    } else {
+                                    } else if !not_real(&m) {
                                         return unk!();
                                     }
                                 }
@@ -1732,8 +2353,9 @@ impl Ctx {
             }
             let nums: Option<Vec<Num>> = s.iter().map(|c| c.as_num()).collect();
             let Some(ns) = nums else {
-                // one residue that is a symbolic constant: not an integer
-                return if s.len() == 2 { Yes(None) } else { unk!() };
+                // one residue that is a symbolic constant, or a coefficient that is not
+                // real (integer residues give rational ones): not all integers
+                return if s.len() == 2 || s.iter().any(not_real) { Yes(None) } else { unk!() };
             };
             let (_, fs) = factor_upoly(&UPoly::new(ns));
             for (f, _) in fs {
@@ -2058,9 +2680,23 @@ fn prep(e: &Expr, x: &Expr) -> Option<Expr> {
             let w = (Expr::int(2) * prep(u, x)?).exp();
             (w.clone() - Expr::one()) / (w + Expr::one())
         }
+        // trigonometric functions through e^(i·u), i = √−1 (a symbol here)
+        Node::Fun(f @ (Func::Sin | Func::Cos | Func::Tan), u) => {
+            let i = Expr::sym(I_NAME);
+            let w = (i.clone() * prep(u, x)?).exp();
+            let wi = Expr::one() / w.clone();
+            match f {
+                Func::Sin => (w - wi) / (Expr::int(2) * i),
+                Func::Cos => (w + wi) / Expr::int(2),
+                _ => (w.clone() - wi.clone()) / (i * (w + wi)),
+            }
+        }
         _ => return None,
     })
 }
+
+/// The name of the symbol that stands for `√−1` inside the algorithm.
+const I_NAME: &str = "%risch_i";
 
 /// The exponential, logarithm and arctangent kernels, arguments before the functions.
 fn kernels(e: &Expr, x: &Expr, out: &mut Vec<Expr>) {
@@ -2087,28 +2723,194 @@ pub fn risch(e: &Expr, x: &Expr) -> Verdict {
     let deadline = std::time::Instant::now() + MAX_TIME;
     DEADLINE.with(|d| d.set(Some(deadline)));
     let outer = mpoly::set_deadline(Some(deadline + MAX_TIME / 4));
-    let v = risch_inner(e, x);
+    let v = match prep(e, x).is_none().then(|| arcsine_subst(e, x)).flatten() {
+        Some(sub) => sub.verdict(e, x),
+        None => risch_inner(e, x),
+    };
     mpoly::set_deadline(outer);
     DEADLINE.with(|d| d.set(None));
     v
 }
 
+/// The substitution `u = sin θ` for an integrand in `asin(u)`, `acos(u)` and powers of
+/// `√(κ·(1 − u²))` with `u = a·x + b` linear: `∫ f dx = ∫ f(x(θ))·cos θ/a dθ`, an
+/// integrand in `θ` and trigonometric functions of it. Elementary in `x` exactly when
+/// elementary in `θ` (`θ = asin u` is elementary), so a proof carries over.
+struct ArcSine {
+    /// The integrand in `θ`.
+    g: Expr,
+    theta: Expr,
+    u: Expr,
+    /// The integrand has `acos` and no `asin`: the answer is written with `acos`.
+    acos: bool,
+}
+impl ArcSine {
+    fn verdict(&self, f: &Expr, x: &Expr) -> Verdict {
+        match risch_inner(&self.g, &self.theta) {
+            Verdict::Found(big_g) => {
+                // back: sin θ = u, cos θ = √(1 − u²) (θ ∈ [−π/2, π/2]), θ = asin u
+                let ex = crate::algebra::expand(&big_g);
+                let th = &self.theta;
+                let c = (Expr::one() - self.u.powi(2)).sqrt();
+                let pairs = [
+                    (Expr::fun(Func::Sin, th.clone()), self.u.clone()),
+                    (Expr::fun(Func::Cos, th.clone()), c),
+                    (th.clone(), if self.acos { Expr::pi() / Expr::int(2) - Expr::fun(Func::Acos, self.u.clone()) } else { Expr::fun(Func::Asin, self.u.clone()) }),
+                ];
+                let big_f = crate::algebra::subs_many(&ex, &pairs);
+                if !big_f.free_of(th) || crate::check::antiderivative(f, &big_f, x) != Some(true) {
+                    trace("the substitution u = sin θ gave an answer that does not check");
+                    return Verdict::Unknown;
+                }
+                Verdict::Found(big_f)
+            }
+            v => v,
+        }
+    }
+}
+
+/// [`ArcSine`] for `f`, if it applies.
+fn arcsine_subst(f: &Expr, x: &Expr) -> Option<ArcSine> {
+    use crate::algebra::{cancel, subs};
+    use crate::calculus::diff;
+    // u: the argument of asin/acos, else from √(c0 + c1·x + c2·x²) with c2 < 0
+    let mut args = Vec::new();
+    let mut bases = Vec::new();
+    collect_arcsine(f, x, &mut args, &mut bases)?;
+    fn has(e: &Expr, fun: Func) -> bool {
+        matches!(e.node(), Node::Fun(g, _) if *g == fun) || e.args().iter().any(|a| has(a, fun))
+    }
+    let zero = Expr::zero();
+    let u = match args.first() {
+        Some(u) => u.clone(),
+        None => {
+            let w = bases.first()?;
+            let at0 = |e: &Expr| subs(e, x, &zero).as_num();
+            let d1 = diff(w, x);
+            let (c0, c1, c2) = (at0(w)?, at0(&d1)?, at0(&diff(&d1, x))?.div(Num::int(2)));
+            if !c2.is_negative() || !cancel(&(w.clone() - Expr::num(c0.clone()) - Expr::num(c1.clone()) * x.clone() - Expr::num(c2.clone()) * x.powi(2))).is_zero() {
+                return None;
+            }
+            // w = −c2·(r² − (x + c1/(2c2))²), r² = (c1² − 4·c0·c2)/(4·c2²)
+            let r2 = c1.mul(&c1).sub(c0.mul(&c2).mul(Num::int(4))).div(c2.mul(&c2).mul(Num::int(4)));
+            if !r2.is_positive() {
+                return None;
+            }
+            (x.clone() + Expr::num(c1.div(c2.mul(Num::int(2))))) / Expr::num(r2).sqrt()
+        }
+    };
+    if args.iter().any(|a| !cancel(&(a.clone() - u.clone())).is_zero()) {
+        return None;
+    }
+    let a = diff(&u, x);
+    if !a.free_of(x) || a.is_zero() {
+        return None;
+    }
+    let b = cancel(&(u.clone() - a.clone() * x.clone()));
+    if !b.free_of(x) {
+        return None;
+    }
+    let one_minus = Expr::one() - u.powi(2);
+    let theta = Expr::sym("%risch_theta");
+    let (st, ct) = (Expr::fun(Func::Sin, theta.clone()), Expr::fun(Func::Cos, theta.clone()));
+    let mut kappas = Vec::new();
+    for w in &bases {
+        let k = cancel(&(w.clone() / one_minus.clone()));
+        if !k.as_num().is_some_and(|k| k.is_positive() && k.is_exact()) {
+            return None;
+        }
+        kappas.push((w.clone(), k));
+    }
+    let xs = (st.clone() - b) / a.clone();
+    let g = arcsine_map(f, x, &kappas, &theta, &xs)? * ct / a;
+    Some(ArcSine { g, theta, u, acos: has(f, Func::Acos) && !has(f, Func::Asin) })
+}
+
+/// The arguments of `asin`/`acos` and the bases of half-integer powers in `f` (`None`
+/// for another algebraic part, or when there is nothing to substitute).
+fn collect_arcsine(f: &Expr, x: &Expr, args: &mut Vec<Expr>, bases: &mut Vec<Expr>) -> Option<()> {
+    fn walk(e: &Expr, x: &Expr, args: &mut Vec<Expr>, bases: &mut Vec<Expr>) -> Option<()> {
+        if e.free_of(x) {
+            return Some(());
+        }
+        match e.node() {
+            Node::Fun(Func::Asin | Func::Acos, u) => {
+                if !args.contains(u) {
+                    args.push(u.clone());
+                }
+            }
+            Node::Pow(b, k) if !k.is_integer() && k.free_of(x) && !matches!(b.node(), Node::Const(Const::E)) => {
+                let k = k.as_num()?;
+                if !k.is_exact() || k.denom() != Num::int(2) {
+                    return None;
+                }
+                if !bases.contains(b) {
+                    bases.push(b.clone());
+                }
+            }
+            _ => {}
+        }
+        for a in e.args() {
+            walk(&a, x, args, bases)?;
+        }
+        Some(())
+    }
+    walk(f, x, args, bases)?;
+    (!args.is_empty() || !bases.is_empty()).then_some(())
+}
+
+fn arcsine_map(e: &Expr, x: &Expr, kappas: &[(Expr, Expr)], theta: &Expr, xs: &Expr) -> Option<Expr> {
+    if e.free_of(x) {
+        return Some(e.clone());
+    }
+    if e == x {
+        return Some(xs.clone());
+    }
+    let ct = Expr::fun(Func::Cos, theta.clone());
+    Some(match e.node() {
+        Node::Fun(Func::Asin, _) => theta.clone(),
+        Node::Fun(Func::Acos, _) => Expr::pi() / Expr::int(2) - theta.clone(),
+        Node::Pow(b, k) if !k.is_integer() && kappas.iter().any(|(w, _)| w == b) => {
+            // (κ·cos²θ)^(n/2) = κ^(n/2)·cos^n θ
+            let kap = &kappas.iter().find(|(w, _)| w == b)?.1;
+            let n = k.as_num()?.mul(Num::int(2)).as_integer()?;
+            Expr::pow(kap.clone(), k.clone()) * ct.powi(n)
+        }
+        _ => e.with_args(e.args().iter().map(|a| arcsine_map(a, x, kappas, theta, xs)).collect::<Option<_>>()?),
+    })
+}
+
 fn risch_inner(e: &Expr, x: &Expr) -> Verdict {
     let Some(p) = prep(e, x) else { return Verdict::Unknown };
+    let i_sym = Expr::sym(I_NAME);
+    let trig = p.contains(&i_sym);
+    let params = if trig { vec![i_sym] } else { Vec::new() };
+    IVAR.with(|v| v.set(trig.then_some(PV)));
+    CONDS.with(|c| c.borrow_mut().clear());
+    let v = risch_tower(&p, x, &params);
+    IVAR.with(|v| v.set(None));
+    v
+}
+
+fn risch_tower(p: &Expr, x: &Expr, params: &[Expr]) -> Verdict {
     let mut ks = Vec::new();
-    kernels(&p, x, &mut ks);
+    kernels(p, x, &mut ks);
+    let mut refine: Vec<(Expr, i64)> = Vec::new();
     let mut built = None;
     for _ in 0..8 {
-        match Ctx::build(x, &p, &ks) {
+        match Ctx::build(x, p, &ks, &refine, params) {
             Ok(b) => {
                 built = Some(b);
                 break;
             }
-            Err(Fail::Reorder(i, j)) if j < i => {
-                let k = ks.remove(i);
-                ks.insert(j, k);
+            Err(Fail::Refine(key, den)) if den > 1 && den <= 64 => {
+                refine.retain(|(k, _)| *k != key);
+                refine.push((key, den));
             }
-            Err(_) => return Verdict::Unknown,
+            Err(_) => {
+                trace("the tower could not be built");
+                return Verdict::Unknown;
+            }
         }
     }
     let Some((ctx, f)) = built else { return Verdict::Unknown };
@@ -2118,12 +2920,137 @@ fn risch_inner(e: &Expr, x: &Expr) -> Verdict {
         return Verdict::Unknown;
     }
     match out {
-        Yes(i) => Verdict::Found(ctx.int_expr(&i)),
-        // a proof only for towers of exp and log over ℚ(x) (π allowed as a constant)
-        No if !exhausted() && ctx.levs.iter().all(|l| !matches!(l.kind, Kind::Atan)) && ctx.params.iter().all(|p| matches!(p.node(), Node::Const(Const::Pi))) => {
-            Verdict::NonElementary
-        }
+        Yes(i) => match ctx.real_int_expr(&i) {
+            Some(g) if !g.contains(&Expr::sym(I_NAME)) => Verdict::Found(g),
+            _ => {
+                trace("no real form for the antiderivative");
+                Verdict::Unknown
+            }
+        },
+        No if !exhausted() => ctx.proof(),
         _ => Verdict::Unknown,
+    }
+}
+
+impl Ctx {
+    /// Parameter polynomials whose vanishing changes the shape of the problem: each
+    /// monomial must stay transcendental (`a ≠ 0` for `e^(a·x²)`), and the polynomials in
+    /// `x` of the integrand and of the arguments must keep their common roots (`a ≠ 0` for
+    /// `log(x)/(x + a)`): resultants and discriminants of a coprime basis of them.
+    fn generic_conditions(&self) -> Vec<P> {
+        let mut out = Vec::new();
+        if self.params.is_empty() {
+            return out;
+        }
+        let gcd_all = |ps: &[P]| ps.iter().fold(P::zero(), |g, p| if g.is_zero() { p.clone() } else { mpoly::gcd(&g, p) });
+        let mut xpolys: Vec<P> = Vec::new();
+        for (k, lev) in self.levs.iter().enumerate().skip(1) {
+            let w = match &lev.kind {
+                Kind::Exp(ap) => ap.clone(),
+                _ => lev.dt.clone(),
+            };
+            let mut cs = Vec::new();
+            tower_coeffs(&w.n, XV, &mut cs);
+            if let Some(iv) = ivar() {
+                // e^(i·a·x): the condition is on a, the coefficient of i
+                cs = cs.iter().flat_map(|c| { let (re, im) = split_i(c, iv); [re, im] }).filter(|c| !c.is_zero()).collect();
+            }
+            out.push(gcd_all(&cs));
+            if self.level(&lev.arg).is_none_or(|j| j == 0) && k > 0 {
+                xpolys.push(lev.arg.n.clone());
+                xpolys.push(lev.arg.d.clone());
+            }
+        }
+        for p in [&self.f.n, &self.f.d] {
+            let mut cs = Vec::new();
+            tower_coeffs(p, XV - 1, &mut cs);
+            xpolys.push(gcd_all(&cs));
+        }
+        // a coprime basis of the x-dependent polynomials
+        let mut basis: Vec<P> = Vec::new();
+        for p in xpolys {
+            let mut work = vec![p];
+            while let Some(mut a) = work.pop() {
+                if !p_has(&a, XV) {
+                    continue;
+                }
+                let mut i = 0;
+                while i < basis.len() {
+                    let g = mpoly::gcd(&a, &basis[i]);
+                    if p_has(&g, XV) {
+                        let b = basis.remove(i);
+                        if let (Some(a2), Some(b2)) = (a.div_exact(&g), b.div_exact(&g)) {
+                            work.push(b2);
+                            work.push(g);
+                            a = a2;
+                            i = 0;
+                            continue;
+                        }
+                        basis.insert(i, b);
+                    }
+                    i += 1;
+                }
+                if p_has(&a, XV) && !basis.contains(&a) {
+                    basis.push(a);
+                }
+            }
+        }
+        let xp = |p: &P| to_poly(&R::poly(p.clone()), XV);
+        for (i, a) in basis.iter().enumerate() {
+            let Some(pa) = xp(a) else { continue };
+            out.push(pa.lc().n.clone());
+            if pa.deg() > 1 {
+                out.push(resultant(&pa, &dtp(&pa)).n);
+            }
+            for b in &basis[i + 1..] {
+                if let Some(pb) = xp(b) {
+                    out.push(resultant(&pa, &pb).n);
+                }
+            }
+        }
+        out.retain(|p| {
+            let mut vs = Vec::new();
+            p_vars(p, &mut vs);
+            !vs.is_empty() && vs.iter().all(|&v| (PV..ZV).contains(&v) && Some(v) != ivar())
+        });
+        out
+    }
+
+    /// A proof's verdict: towers of exp and log (and trigonometric functions) over `ℚ(x)`,
+    /// with `π` and symbols as constants (symbols: for generic values, with the
+    /// conditions it divided by).
+    fn proof(&self) -> Verdict {
+        // atan(u) = (1/2i)·log((1 + iu)/(1 − iu)): with e^(i·v) levels too, an arctangent
+        // may depend on them (atan(tan x) = x) in a way the tower does not see
+        if ivar().is_some() && self.levs.iter().any(|l| matches!(l.kind, Kind::Atan)) {
+            return Verdict::Unknown;
+        }
+        let ok = |p: &Expr| matches!(p.node(), Node::Const(Const::Pi) | Node::Sym(_));
+        if !self.params.iter().all(ok) {
+            return Verdict::Unknown;
+        }
+        let mut conds = Vec::new();
+        let mut cands = CONDS.with(|c| c.borrow().clone());
+        cands.extend(self.generic_conditions());
+        for c in cands {
+            let mut vs = Vec::new();
+            p_vars(&c, &mut vs);
+            // a nonzero polynomial in π alone is not zero
+            if vs.iter().all(|&v| matches!(self.params[v - PV].node(), Node::Const(Const::Pi))) {
+                continue;
+            }
+            let e = crate::poly::factor(&self.p_expr(&c));
+            for f in e.factors() {
+                let f = match f.node() {
+                    Node::Pow(b, k) if k.as_num().is_some_and(|n| n.is_integer() && n.is_positive()) => b.clone(),
+                    _ => f,
+                };
+                if !f.symbols().is_empty() && !conds.contains(&f) {
+                    conds.push(f);
+                }
+            }
+        }
+        Verdict::NonElementary(conds)
     }
 }
 
@@ -2145,7 +3072,7 @@ mod tests {
     }
     fn none(e: Expr) {
         let v = risch(&e, &x());
-        assert!(matches!(v, Verdict::NonElementary), "{e}: {v:?}");
+        assert!(matches!(v, Verdict::NonElementary(_)), "{e}: {v:?}");
     }
 
     #[test]
@@ -2192,6 +3119,120 @@ mod tests {
         none(x().powi(2).neg().exp() * l);
     }
 
+    fn sin(e: Expr) -> Expr {
+        Expr::fun(Func::Sin, e)
+    }
+    fn cos(e: Expr) -> Expr {
+        Expr::fun(Func::Cos, e)
+    }
+
+    #[test]
+    fn trigonometric_functions() {
+        let (s, c, ex) = (sin(x()), cos(x()), x().exp());
+        found(x() * c.clone());
+        found(Expr::fun(Func::Tan, x()));
+        found(Expr::one() / c.clone());
+        found(ex.clone() * s.clone());
+        found(x().powi(2) * ex.clone() * c.clone());
+        found(s.powi(3) * c.powi(2));
+        found(x() * Expr::fun(Func::Tan, x()).powi(2));
+        found(cos(Expr::int(2) * x()) * s.clone());
+        found(sin(x() + Expr::one()));
+        found(sin(x().log()));
+        found(Expr::one() / (Expr::one() + s.clone()));
+        // the answer is real
+        let f = found(ex.clone() * s.clone());
+        assert!(!f.contains(&Expr::sym(I_NAME)) && f.to_string().contains("sin"), "{f}");
+        none(s.clone() / x());
+        none(sin(x().powi(2)));
+        none(x().powi(2).exp() * c.clone());
+        none(x().log() * c);
+    }
+
+    #[test]
+    fn fractional_exponentials() {
+        let half = (x() / Expr::int(2)).exp();
+        found(half.clone() / (Expr::one() + x().exp()));
+        found(half.clone() * x() * (x() / Expr::int(3)).exp());
+        none(half / x() + x().exp());
+    }
+
+    #[test]
+    fn symbolic_parameters() {
+        let a = Expr::sym("a");
+        let proof = |e: Expr| match risch(&e, &x()) {
+            Verdict::NonElementary(c) => c,
+            v => panic!("{e}: {v:?}"),
+        };
+        assert_eq!(proof((a.clone() * x().powi(2)).exp()), vec![a.clone()]);
+        assert_eq!(proof((a.clone() * x()).exp() / x()), vec![a.clone()]);
+        // log(x)/x is elementary: the proof needs a ≠ 0
+        assert_eq!(proof(x().log() / (x() + a.clone())), vec![a.clone()]);
+        assert!(matches!(risch(&(x() * (a.clone() * x()).exp()), &x()), Verdict::Found(_)));
+    }
+
+    #[test]
+    fn root_sums() {
+        let ex = x().exp();
+        let cubic = |t: Expr| t.powi(3) + t + Expr::one();
+        for f in [
+            Expr::one() / cubic(x()),
+            x() / (x().powi(4) + x() + Expr::one()),
+            ex.clone() / cubic(ex.clone()),
+            Expr::one() / (x() * cubic(x().log())),
+            Expr::one() / ((Expr::int(3) * x()).exp() + ex + Expr::one()),
+        ] {
+            let g = found(f);
+            assert!(g.to_string().contains("rootsum("), "{g}");
+        }
+    }
+
+    /// Round 7: complex residues outside ℚ(i) and of degree three or more with
+    /// trigonometric functions, with real answers.
+    #[test]
+    fn trigonometric_residues() {
+        let real = |f: Expr| {
+            let g = found(f);
+            assert!(!g.contains(&Expr::sym(I_NAME)), "{g}");
+            g
+        };
+        let two = Expr::int(2);
+        real(Expr::one() / (two.clone() + cos(x())));
+        real(Expr::one() / (Expr::one() + cos(x()).powi(2)));
+        real(Expr::one() / (two.clone() + sin(x()) + cos(x())));
+        real(cos(x()) / (two.clone() + cos(x())));
+        real(Expr::one() / (two.clone() + cos(x())).powi(2));
+        for f in [sin(x()) / (Expr::one() + sin(x()).powi(3)), Expr::one() / (cos(x()).powi(3) + two.clone())] {
+            assert!(real(f).to_string().contains("rootsum("));
+        }
+    }
+
+    /// Round 7: `asin`/`acos` of a linear argument and `√(1 − u²)` through `u = sin θ`,
+    /// and proofs with arctangents.
+    #[test]
+    fn inverse_trigonometric_functions() {
+        let asin = |e: Expr| Expr::fun(Func::Asin, e);
+        let atan = |e: Expr| Expr::fun(Func::Atan, e);
+        let s = (Expr::one() - x().powi(2)).sqrt();
+        found(asin(x()).powi(2));
+        found(asin(x()) / s.clone());
+        found(Expr::one() / ((x() + Expr::int(2)) * s.clone()));
+        found((Expr::int(4) - x().powi(2)).sqrt());
+        found(x().powi(2) * (Expr::int(3) - Expr::int(2) * x() - x().powi(2)).sqrt());
+        found(asin(x()).exp());
+        let g = found(Expr::fun(Func::Acos, Expr::int(2) * x() + Expr::one()));
+        assert!(g.to_string().contains("acos(") && !g.to_string().contains("asin("), "{g}");
+        none(asin(x()) / x());
+        none(asin(x()) / (Expr::one() + x().powi(2)));
+        found(atan(x()) / (Expr::one() + x().powi(2)));
+        found(atan(x()).powi(2) / (Expr::one() + x().powi(2)));
+        none(atan(x()) / x());
+        none(atan(x()).powi(2));
+        none(atan(x() + Expr::one()) / (x() + Expr::int(2)));
+        none(atan(x()) * x().exp());
+        none(atan(x().exp()));
+    }
+
     /// Derivatives of elementary functions are never reported as non-elementary, and each
     /// antiderivative found differentiates back (numerically).
     #[test]
@@ -2225,7 +3266,7 @@ mod tests {
             let f = crate::calculus::diff(&big_f, &x());
             match risch(&f, &x()) {
                 Verdict::Found(g) => assert_eq!(crate::check::antiderivative(&f, &g, &x()), Some(true), "{f}: {g}"),
-                Verdict::NonElementary => panic!("{f} (from {big_f}) reported as non-elementary"),
+                Verdict::NonElementary(_) => panic!("{f} (from {big_f}) reported as non-elementary"),
                 Verdict::Unknown => {
                     eprintln!("unknown: {f}");
                     unknown += 1;
@@ -2245,7 +3286,10 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        fn gen(depth: u32, r: &mut dyn FnMut() -> u64) -> Expr {
+        let trig = std::env::var("RISCH_TRIG").is_ok_and(|v| v == "1");
+        let arc = std::env::var("RISCH_ARC").is_ok_and(|v| v == "1");
+        let mode = if trig { 1 } else if arc { 2 } else { 0 };
+        fn gen(depth: u32, r: &mut dyn FnMut() -> u64, mode: u8) -> Expr {
             let x = Expr::sym("x");
             if depth == 0 {
                 return match r() % 5 {
@@ -2255,22 +3299,28 @@ mod tests {
                     _ => x.powi(2) + Expr::one(),
                 };
             }
-            let a = gen(depth - 1, r);
-            match r() % 7 {
-                0 => a.exp(),
-                1 => a.log(),
-                2 => a * gen(depth - 1, r),
-                3 => a + gen(depth - 1, r),
-                4 => a / gen(depth - 1, r),
-                5 => (a * Expr::int(2)).exp() + x,
-                _ => a.powi(2),
+            let a = gen(depth - 1, r, mode);
+            match (r() % if mode == 0 { 7 } else { 10 }, mode) {
+                (0, _) => a.exp(),
+                (1, _) => a.log(),
+                (2, _) => a * gen(depth - 1, r, mode),
+                (3, _) => a + gen(depth - 1, r, mode),
+                (4, _) => a / gen(depth - 1, r, mode),
+                (5, _) => (a * Expr::int(2)).exp() + x,
+                (6, _) => a.powi(2),
+                (7, 1) => Expr::fun(Func::Sin, a),
+                (8, 1) => Expr::fun(Func::Cos, a),
+                (_, 1) => Expr::fun(Func::Tan, a) * x,
+                (7, _) => Expr::fun(Func::Atan, a),
+                (8, _) => Expr::fun(Func::Atan, a) * x,
+                _ => Expr::fun(Func::Asin, x / Expr::int((r() % 3) as i128 + 2)) * a,
             }
         }
         let (mut found, mut unknown) = (0, 0);
         let n = std::env::var("RISCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
         for _ in 0..n {
             let depth = std::env::var("RISCH_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-            let big_f = gen(depth, &mut next);
+            let big_f = gen(depth, &mut next, mode);
             if big_f.free_of(&x()) {
                 continue;
             }
@@ -2284,19 +3334,24 @@ mod tests {
             }
             match risch(&f, &x()) {
                 Verdict::Found(g) => {
-                    // a dependent logarithm (log(x²) = 2·log(x)) holds for x > 0 only
+                    // a dependent logarithm (log(x²) = 2·log(x)) holds for x > 0 only, and a
+                    // sample point may sit next to a pole of tan
                     if crate::check::antiderivative(&f, &g, &x()) == Some(false) {
                         let dg = crate::calculus::diff(&g, &x());
                         for p in [0.37, 1.29, 2.71] {
                             let v = crate::eval::Complex::real(p);
                             if let (Some(a), Some(b)) = (crate::check::value_at(&dg, &x(), v), crate::check::value_at(&f, &x(), v)) {
+                                // near a pole (tan) the difference loses its digits
+                                if b.abs() > 1e4 {
+                                    continue;
+                                }
                                 assert!(a.sub(b).abs() <= 1e-6 * (1.0 + a.abs()), "{f}: {g} at {p}");
                             }
                         }
                     }
                     found += 1;
                 }
-                Verdict::NonElementary => panic!("{f} (from {big_f}) reported as non-elementary"),
+                Verdict::NonElementary(_) => panic!("{f} (from {big_f}) reported as non-elementary"),
                 Verdict::Unknown => {
                     eprintln!("unknown ({:?}): {f}", t.elapsed());
                     unknown += 1;

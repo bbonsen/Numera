@@ -467,6 +467,10 @@ fn tex_p(e: &Expr) -> (String, u8) {
         Node::Pfun(f, a, k) if crate::special::is_bessel(f) && k.iter().all(|&o| o == 0) => {
             (format!("{}_{{{}}}{}", crate::special::bessel_letter(f), tex(&a[0], P_EQ), paren(&tex(&a[1], P_EQ))), P_ATOM)
         }
+        Node::Pfun(f, a, k) if crate::sum::is_rootsum(f, a, k) => (
+            format!("\\sum_{{{}:\\,{}=0}} {}", tex(&a[1], P_EQ), tex(&a[0], P_EQ), tex(&a[2], P_MUL)),
+            P_ADD,
+        ),
         Node::Pfun(f, a, k) if crate::sum::is_symsum(f, a, k) => (
             format!("\\sum_{{{}={}}}^{{{}}} {}", tex(&a[1], P_EQ), tex(&a[2], P_EQ), tex(&a[3], P_EQ), tex(&a[0], P_MUL)),
             P_ADD,
