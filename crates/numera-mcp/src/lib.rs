@@ -372,8 +372,9 @@ mod tests {
         // interp3([]) panicked in 0.5.0; whether or not it still does, the session goes on
         let _ = call(&mut server, "eval", json!({ "code": "interp3([])" }));
         assert!(call(&mut server, "eval", json!({ "code": "y = 1 + 1" }))["content"][0]["text"].as_str().unwrap().contains('2'));
-        let model = json!({ "name": "slow", "t_end": 1e9, "dt": 1e-3, "solver": "euler", "blocks": [
+        let model = json!({ "name": "slow", "t_end": 4e4, "dt": 1e-3, "solver": "euler", "blocks": [
             { "id": "c", "type": "constant", "value": 1 }, { "id": "i", "type": "integrator" } ], "connections": [["c", "i"]] });
+        // 4e7 steps: under the simulator's 5e7-step limit, far longer than the time limit
         let start = std::time::Instant::now();
         let r = call(&mut server, "simulate", json!({ "model": model, "timeout": 0.3 }));
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
