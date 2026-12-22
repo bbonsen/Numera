@@ -19,6 +19,8 @@ use std::rc::Rc;
 pub enum Handle {
     Map(MapObj),
     Parser(ParserObj),
+    /// An object a crate outside numera-core defines, such as numera-data's lazy table.
+    Object(ObjRef),
 }
 
 impl Handle {
@@ -26,7 +28,51 @@ impl Handle {
         match self {
             Handle::Map(_) => "containers.Map",
             Handle::Parser(_) => "inputParser",
+            Handle::Object(o) => o.0.class(),
         }
+    }
+}
+
+/// An object type defined outside numera-core (numera-data's `lazytable`). It is read only:
+/// functions that change it return a new object. Builtins find their own type again with
+/// [`object_ref`].
+pub trait Object: std::fmt::Debug {
+    /// The class name `class(x)` gives.
+    fn class(&self) -> &'static str;
+    /// What `x` shows without a semicolon.
+    fn display(&self, name: &str) -> String;
+    /// One line for the variable browser and `whos`.
+    fn describe(&self) -> String;
+    /// `x.Name`.
+    fn property(&self, _name: &str) -> Option<Value> {
+        None
+    }
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// A shared [`Object`]; two are equal when they are the same object.
+#[derive(Clone, Debug)]
+pub struct ObjRef(pub Rc<dyn Object>);
+
+impl PartialEq for ObjRef {
+    fn eq(&self, o: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &o.0)
+    }
+}
+
+/// A value holding an [`Object`].
+pub fn object_val(o: impl Object + 'static) -> Value {
+    handle_val(Handle::Object(ObjRef(Rc::new(o))))
+}
+
+/// The object of type `T` in `v`, if it holds one.
+pub fn object_ref<T: Object + Clone + 'static>(v: &Value) -> Option<T> {
+    match v {
+        Value::Handle(h) => match &*h.borrow() {
+            Handle::Object(o) => o.0.as_any().downcast_ref::<T>().cloned(),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -399,6 +445,9 @@ fn parse(it: &mut Interpreter, h: &Rc<RefCell<Handle>>, args: Vec<Value>) -> Res
 
 /// `h.name` for a property; None if `name` is not a property (it may be a method).
 pub fn property(h: &Handle, name: &str) -> Option<Value> {
+    if let Handle::Object(o) = h {
+        return o.0.property(name);
+    }
     let chars = |v: &[String]| cell_val(CellArray::row(v.iter().map(|s| Value::Char(s.clone())).collect()));
     Some(match (h, name) {
         (Handle::Map(m), "Count") => Value::scalar(m.entries.len() as f64),
@@ -443,6 +492,7 @@ pub fn set_property(h: &Rc<RefCell<Handle>>, name: &str, v: &Value) -> Result<()
 
 pub fn display(h: &Handle, name: &str) -> String {
     match h {
+        Handle::Object(o) => o.0.display(name),
         Handle::Map(m) => m.display(name),
         Handle::Parser(p) => {
             let names: Vec<String> = p.names().map(|n| format!("'{n}'")).collect();
@@ -587,5 +637,6 @@ pub fn describe(h: &Handle) -> String {
     match h {
         Handle::Map(m) => format!("containers.Map ({} entries)", m.entries.len()),
         Handle::Parser(p) => format!("inputParser ({} parameters)", p.names().count()),
+        Handle::Object(o) => o.0.describe(),
     }
 }

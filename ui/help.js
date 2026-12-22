@@ -26,7 +26,7 @@
     ["Special functions", "gamma gammaln gammainc beta betaln betainc psi erfinv erfcinv factorial nchoosek besselj bessely besseli besselk"],
     ["Probability distributions", "normpdf normcdf norminv tpdf tcdf tinv chi2pdf chi2cdf chi2inv fpdf fcdf finv exppdf expcdf expinv unifpdf unifcdf poisspdf poisscdf binopdf binocdf"],
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol ldl pinv expm logm sqrtm funm schur hess qz ordqz balance ordschur rcond null orth rref subspace givens triu tril kron blkdiag sylvester linsolve lsqminnorm lsqnonneg dot cross"],
-    ["Special matrices", "toeplitz hankel vander compan hilb magic circshift"],
+    ["Special matrices", "toeplitz hankel vander compan hilb magic pascal circshift"],
     ["Polynomials & fitting", "poly roots polyval polyfit polyder polyint conv deconv residue"],
     ["Interpolation", "interp1 interp2 interp3 interpn spline pchip makima ppval mkpp unmkpp griddedInterpolant"],
     ["Integrals & ODEs", "trapz cumtrapz integral quadgk integral2 integral3 ode45 ode23 ode113 ode23s ode15s ode15i decic odeset odeget deval"],
@@ -40,7 +40,7 @@
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
     ["Files", "fopen fclose fgetl fgets feof frewind ftell fseek fprintf textscan fullfile fileparts jsondecode jsonencode"],
-    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars parquetread parquetinfo scantable save load"],
+    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars parquetread parquetinfo scantable lazytable where select gather explain save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
@@ -593,6 +593,8 @@ G = groupsummary(T, "country", "sum", "population")
 writetable(G, "summary.csv")</pre>
 <p>Plot straight from columns: <code>bar(G, "country", "sum_population")</code>.
 <code>summary(T)</code> describes every column. The example notebook <code>examples/data.nmd</code> shows more.</p>
+<p>A table from variables, as in MATLAB: <code>id = [1; 2; 3]; g = ["a"; "b"; "a"]; T = table(id, g)</code> names its
+columns <code>id</code> and <code>g</code>; <code>table(x, y, "VariableNames", ["a" "b"])</code> names them yourself.</p>
 <h3>Other file formats</h3>
 <p><code>readtable</code> and <code>writetable</code> also take Excel (<code>.xlsx</code>, option <code>"Sheet"</code>),
 MAT (<code>.mat</code>), Parquet and Arrow/Feather files, chosen by extension.
@@ -609,6 +611,17 @@ avg = sum(S(:, 2)) / sum(S(:, 1))</pre>
 so only the rows you keep need to fit in memory. <code>scantable(file, fn)</code> reads a CSV or Parquet file in chunks
 of 100 000 rows (<code>"ReadSize"</code>), calls <code>fn</code> on each chunk (a table) and stacks what it returns:
 the rows it keeps, or partial results such as counts and sums to combine afterwards.</p>
+<h3>Lazy tables: plan first, read once</h3>
+<pre>L = lazytable("trips.parquet");                 % reads only the column names
+L = where(L, @(T) T.fare > 50 & T.zone == "airport");
+Q = groupsummary(L, "zone", "mean, max", "fare");
+explain(Q)                                      % what will be read, and what skipped
+S = gather(Q)                                   % now the file is read</pre>
+<p>A lazy table is a query over a CSV or Parquet file. <code>where</code>, <code>select</code>, <code>head</code> and
+<code>groupsummary</code> add steps without reading; <code>gather</code> runs them. Before reading, the plan reads only the
+columns the steps use (a filter written as <code>T.column</code> comparisons shows which), skips Parquet row groups whose
+minimum and maximum rule out a comparison with a constant, stops at <code>head</code>'s rows, and groups while reading,
+keeping one row per group. <code>height(L)</code> counts rows; <code>width(L)</code> and <code>colnames(L)</code> need no reading.</p>
 <h3>Dates and times</h3>
 <pre class="ex">t = datetime("2024-03-01 08:00") + hours(0:6:72);
 d = t(end) - t(1)          % a duration: 72:00:00
@@ -643,7 +656,7 @@ norm(U*T*U' - A)</pre>
 X = sqrtm(A); norm(X*X - A)
 L = logm(A);  norm(expm(L) - A)
 C = funm(A, @cos)</pre>
-<p><code>sylvester(A, B, C)</code> solves <code>A*X + X*B = C</code>. Test matrices: <code>magic</code>, <code>hilb</code>,
+<p><code>sylvester(A, B, C)</code> solves <code>A*X + X*B = C</code>. Test matrices: <code>magic</code>, <code>hilb</code>, <code>pascal</code>,
 <code>toeplitz</code>, <code>hankel</code>, <code>vander</code>, <code>compan</code>.</p>`,
     },
     {

@@ -39,7 +39,10 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "geotiffwrite" => 3,
         "fill" | "addCustomBasemap" => return Some(None),
         "removeCustomBasemap" | "parquetinfo" => 1,
-        "parquetread" | "scantable" => return Some(None),
+        "parquetread" | "scantable" | "lazytable" => return Some(None),
+        // lazy tables (numera-data lazytable.rs)
+        "gather" | "explain" => 1,
+        "where" | "select" => 2,
         // files by identifier, paths and JSON (fileio.rs, numera-data json.rs)
         "fclose" | "fgetl" | "feof" | "frewind" | "ftell" | "fileparts" | "jsondecode" => 1,
         "fgets" => 2,
@@ -104,6 +107,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "convert" => 2,
         // linear algebra (phase 1b)
         "sqrtm" | "logm" | "vander" | "compan" | "hilb" | "magic" => 1,
+        "pascal" => 2,
         "rcond" => 1,
         "ordschur" => 3,
         "ordqz" => 5,

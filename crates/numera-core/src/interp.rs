@@ -102,7 +102,14 @@ pub struct Interpreter {
     /// Assumptions on symbols (`assume(x > 0)`), installed while this interpreter runs so
     /// that two interpreters on one thread do not share them.
     assumptions: numera_sym::assume::Table,
+    /// For a builtin in [`WANTS_INPUT_NAMES`]: the variable name of each argument (None when
+    /// it is not a plain variable), as MATLAB's `inputname`. Empty otherwise.
+    input_names: Vec<Option<String>>,
 }
+
+/// Builtins that see the variable names of their arguments (`table(id, g)` names its
+/// columns `id` and `g`).
+const WANTS_INPUT_NAMES: &[&str] = &["table"];
 
 impl Default for Interpreter {
     fn default() -> Self {
@@ -136,6 +143,7 @@ impl Interpreter {
             interrupt: Default::default(),
             typeset_results: false,
             assumptions: Default::default(),
+            input_names: Vec::new(),
         };
         // a new session shows numbers in the default format again
         crate::value::set_num_format(crate::value::NumFormat::Short);
@@ -1255,6 +1263,18 @@ impl Interpreter {
                         return Ok(vec![self.index_value(&v, args)?]);
                     }
                     let a = self.eval_args(args)?;
+                    if WANTS_INPUT_NAMES.contains(&name.as_str()) {
+                        // names by position, unless a cs-list changed the number of arguments
+                        let names = if a.len() == args.len() {
+                            args.iter().map(|e| if let Expr::Ident(n) = e.strip() { Some(n.clone()) } else { None }).collect()
+                        } else {
+                            vec![None; a.len()]
+                        };
+                        self.input_names = names;
+                        let out = self.call_named(name, a, nargout);
+                        self.input_names.clear();
+                        return out;
+                    }
                     return self.call_named(name, a, nargout);
                 }
                 if let Expr::Field(base, name) = callee.strip() {
@@ -1493,6 +1513,12 @@ fn concat_numeric(evaluated: Vec<Vec<Value>>) -> Result<Value> {
 
 impl Interpreter {
     // ---------------- calls ----------------
+
+    /// The variable name of argument `k` (from 0) of the running builtin, for those in
+    /// `WANTS_INPUT_NAMES`; None when it was not a plain variable.
+    pub fn input_name(&self, k: usize) -> Option<&str> {
+        self.input_names.get(k).and_then(|n| n.as_deref())
+    }
 
     pub fn call_named(&mut self, name: &str, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
         if let Some(Some(scope)) = self.local_scopes.last() {
