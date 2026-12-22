@@ -410,7 +410,7 @@ The same formats work in <code>show(x, ".3f")</code>, <code>latex(x, ".3f")</cod
 <p>Give a figure or an equation a label to number it, then refer to it in the text:</p>
 <pre>![Step response of the plant](step.png){#fig:step}
 
-$$m \ddot{x} + c \dot{x} + k x = F$$ {#eq:motion}
+$$m \\ddot{x} + c \\dot{x} + k x = F$$ {#eq:motion}
 
 As @fig:step shows, the solution of @eq:motion settles; [-@eq:motion] alone is the number.</pre>
 <p>For a plot or a <code>show()</code> formula made by a code cell, put options in comment lines at the top of the cell:</p>
@@ -794,7 +794,7 @@ daylight saving changes, and <code>hour</code>, <code>day</code> and <code>dates
       id: "linalg",
       title: "Linear algebra",
       html: `
-<p>Solve systems with <code>A\b</code> (least squares when <code>A</code> is tall), or <code>lsqminnorm</code> for the
+<p>Solve systems with <code>A\\b</code> (least squares when <code>A</code> is tall), or <code>lsqminnorm</code> for the
 minimum-norm solution of a rank-deficient system and <code>lsqnonneg</code> for nonnegative least squares.</p>
 <pre class="ex">A = [4 1 2; 1 3 0; 2 0 5];
 [Q, R, P] = qr(A);      % pivoted QR: A*P = Q*R
@@ -863,12 +863,12 @@ p = anovan(y, {A, B}, "Model", "interaction", "Varnames", {"A", "B"})   % two-wa
 <h3>Formatted text</h3>
 <pre class="ex">compose("%.2f", [pi exp(1)])                     % ["3.14" "2.72"]: one string per value
 compose("%d: %s", [1; 2], ["a"; "b"])            % ["1: a"; "2: b"]: one per row
-C = textscan("a,1\nb,2", "%s %f", "Delimiter", ",");
+C = textscan("a,1\\nb,2", "%s %f", "Delimiter", ",");
 C{1}, C{2}                                       % {'a'; 'b'} and [1; 2]
 fid = fopen("data.txt");  C = textscan(fid, "%f %f", "HeaderLines", 1);  fclose(fid);</pre>
 <h3>Files, line by line</h3>
 <pre class="ex">fid = fopen("out.txt", "w");                     % "r" read, "w" write, "a" append
-fprintf(fid, "%d,%.2f\n", [1:3; rand(1, 3)]);   % one line per column
+fprintf(fid, "%d,%.2f\\n", [1:3; rand(1, 3)]);   % one line per column
 fclose(fid);
 fid = fopen("out.txt");
 while true
