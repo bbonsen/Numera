@@ -1,6 +1,7 @@
 % GL-5: everyday numeric functions added in round 4
+% octave-pkg: statistics   (Octave has ismissing, rmmissing and fillmissing there)
 % check: a b c d e f g h k l m n o p q r s
-% matlab: h s   (Octave 8 may lack islocalmax and bounds)
+% matlab: h s   (Octave may lack islocalmax, and its bounds may differ)
 a = rescale([2 4 6], -1, 1);
 b = normalize([1 2; 3 6], 'range');
 c = vecnorm([3 1; 4 1]);
