@@ -159,6 +159,22 @@ pub fn user_in_conditional() -> String {
     USER_IN_CONDITIONAL.replace("INNER]}", &format!("{USER_INNER}]}}"))
 }
 
+/// An exact chart in an enabled subsystem (on for [0, 1) and [2, 3)): it goes to B when the
+/// ramp passes 0.437 (between its 0.1 s samples) and back to A past 1.5, which happens while
+/// the subsystem is off, so it only goes back at t = 2.
+pub const EXACT_IN_ENABLED: &str = r#"{"name":"condexact","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
+ {"id":"r","type":"ramp","slope":1},
+ {"id":"p","type":"pulse","period":2,"duty":0.5},
+ {"id":"en","type":"subsystem","control":"enabled","blocks":[
+   {"id":"u","type":"inport"},
+   {"id":"c","type":"chart","inputs":["u"],"outputs":["s","k"],"ts":0.1,"exact":true,
+    "states":[{"name":"A","entry":"s = 0;"},{"name":"B","entry":"s = 1; k = k + 1;"}],
+    "transitions":[{"from":"A","to":"B","guard":"u > 0.437 && u < 1"},{"from":"B","to":"A","guard":"u > 1.5"}]},
+   {"id":"s","type":"outport"},{"id":"k","type":"outport"}],
+  "connections":[["u","c"],["c:1","s"],["c:2","k"]]},
+ {"id":"s","type":"outport"},{"id":"k","type":"outport"}],
+ "connections":[["r","en:1"],["p","en:2"],["en:1","s"],["en:2","k"]]}"#;
+
 /// Bus types: `Motion` (speed, pos of width 2) nested in `Status` with an int8, a boolean and
 /// a single element; a nonvirtual Status bus into a subsystem with a typed inport and out of
 /// a typed top-level outport (a C struct); a typed top-level inport of type Motion.
@@ -186,6 +202,36 @@ pub const TYPED_BUS: &str = r#"{"name":"typedbus","dt":0.01,"t_end":2,"solver":"
  "connections":[["speed","m:1"],["r","pos:1"],["speed","pos:2"],["pos","m:2"],
    ["m","st:1"],["mode","st:2"],["on","st:3"],["level","st:4"],["st","sub"],["st","out"],
    ["sub:1","y"],["sub:2","md"],["cmd","pick"],["pick","cpos"]]}"#;
+
+/// A nonvirtual bus of type Pair (a double `a`, an int8 `n`) through a unit delay and a switch,
+/// and made in two action subsystems whose outputs a merge block picks.
+pub const BUS_THROUGH: &str = r#"{"name":"busthrough","dt":0.01,"t_end":3,"solver":"SOLVER",
+ "bus_types":{"Pair":[{"name":"a"},{"name":"n","type":"int8"}]},
+ "blocks":[
+ {"id":"s","type":"sine","frequency":0.5,"amplitude":3},
+ {"id":"r","type":"ramp","slope":60},
+ {"id":"bc","type":"bus_creator","inputs":2,"bus_type":"Pair","nonvirtual":true},
+ {"id":"d","type":"unit_delay","ts":0.05},
+ {"id":"p","type":"pulse","period":0.4,"duty":0.5},
+ {"id":"sw","type":"switch","threshold":0.5},
+ {"id":"c","type":"if","inputs":1,"conditions":["u1 > 0"]},
+ {"id":"pos","type":"subsystem","control":"action","blocks":[
+   {"id":"x","type":"inport"},{"id":"k","type":"constant","value":7.6},
+   {"id":"b","type":"bus_creator","inputs":2,"bus_type":"Pair","nonvirtual":true},{"id":"y","type":"outport"}],
+  "connections":[["x","b:1"],["k","b:2"],["b","y"]]},
+ {"id":"neg","type":"subsystem","control":"action","blocks":[
+   {"id":"x","type":"inport"},{"id":"k","type":"constant","value":-7.6},{"id":"g","type":"gain","k":-1},
+   {"id":"b","type":"bus_creator","inputs":2,"bus_type":"Pair","nonvirtual":true},{"id":"y","type":"outport"}],
+  "connections":[["x","g"],["g","b:1"],["k","b:2"],["b","y"]]},
+ {"id":"m","type":"merge","inputs":2},
+ {"id":"sd","type":"bus_selector","select":["n"]},
+ {"id":"ss","type":"bus_selector","select":["a","n"]},
+ {"id":"sm","type":"bus_selector","select":["a","n"]},
+ {"id":"dn","type":"outport"},{"id":"sa","type":"outport"},{"id":"sn","type":"outport"},
+ {"id":"ma","type":"outport"},{"id":"mn","type":"outport"}],
+ "connections":[["s","bc:1"],["r","bc:2"],["bc","d"],["bc","sw:1"],["p","sw:2"],["d","sw:3"],
+   ["s","c"],["s","pos:1"],["s","neg:1"],["c:1","pos:2"],["c:2","neg:2"],["pos","m:1"],["neg","m:2"],
+   ["d","sd"],["sw","ss"],["m","sm"],["sd","dn"],["ss:1","sa"],["ss:2","sn"],["sm:1","ma"],["sm:2","mn"]]}"#;
 
 pub fn with_solver(m: &str, solver: &str) -> String {
     m.replace("SOLVER", solver)

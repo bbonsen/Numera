@@ -74,7 +74,7 @@ test("state transition tables are checked as the simulator checks them", () => {
   assert.deepEqual(T.stateTableCheck(t.states, t.transitions), { errors: [], notes: [] });
   const st = [{ name: "A" }, { name: "B" }, { name: "C" }];
   let r = T.stateTableCheck(st, [{ from: "A", to: "B" }, { from: "A", guard: "u > 0", to: "C" }]);
-  assert.deepEqual(r.errors, ["transition 1 (from A to B) has no condition, so it is always taken and transition 2 after it never is; give it a condition or move it last"]);
+  assert.deepEqual(r.errors, ["transition 1 (from A to B) has no condition, so it is always taken and transition 2 after it never is; give it a condition or an event, or move it last"]);
   r = T.stateTableCheck(st, [{ from: "A", after: 2, to: "B" }, { from: "A", guard: "u > 0", to: "B" }]);
   assert.deepEqual(r, { errors: [], notes: ["state C is never reached: no transition leads to it from A"] });
   assert.match(T.stateTableCheck(st, [{ from: "A", to: "D" }]).errors[0], /there is no state D/);
@@ -84,4 +84,19 @@ test("state transition tables are checked as the simulator checks them", () => {
   T.renameState(b, "A", "Start");
   assert.deepEqual(b.transitions, [{ from: "Start", to: "B" }, { from: "B", to: "Start" }]);
   assert.equal(b.states[0].name, "Start");
+});
+
+test("state transition tables check their events", () => {
+  const st = [{ name: "Run" }, { name: "Halt" }];
+  const ev = [{ name: "stop" }, { name: "done", scope: "output" }];
+  assert.deepEqual(T.stateTableCheck(st, [{ from: "Run", event: "stop", to: "Halt" }, { from: "Run", guard: "u > 1", to: "Halt" }, { from: "Halt", after: 1, to: "Run" }], ev), { errors: [], notes: [] });
+  assert.match(T.stateTableCheck(st, [{ from: "Run", event: "go", to: "Halt" }], ev).errors[0], /there is no event go/);
+  assert.match(T.stateTableCheck(st, [{ from: "Run", event: "done", to: "Halt" }], ev).errors[0], /done is an output event/);
+  assert.match(T.stateTableCheck(st, [], [{ name: "a" }, { name: "a" }]).errors[0], /two events named a/);
+});
+
+test("the curves of a sweep's figure map to its models", () => {
+  assert.deepEqual(T.sweepCurves(6, 3), [0, 1, 2, 0, 1, 2]);
+  assert.equal(T.sweepCurves(5, 3), null);
+  assert.equal(T.sweepCurves(0, 3), null);
 });

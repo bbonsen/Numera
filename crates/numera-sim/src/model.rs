@@ -1056,13 +1056,17 @@ pub enum BlockKind {
     },
     /// A state transition table (see [`crate::state_table`]): a state per row with its
     /// `entry`, `during` and `exit` actions, and the `transitions` that leave it (a condition,
-    /// `after` or `every`, an action and the next state), tried in order. It starts in the
-    /// first state; executed at its sample time `ts` (default `dt`) as a chart.
+    /// `after` or `every`, an event, an action and the next state), tried in order. It starts
+    /// in the first state; executed at its sample time `ts` (default `dt`) as a chart. Its
+    /// `events` are a chart's: input events are ports after the data inputs, output events
+    /// ports after the outputs, local ones sent with `send(name)`.
     StateTable {
         #[serde(default)]
         inputs: Vec<String>,
         #[serde(default)]
         outputs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        events: Vec<ChartEvent>,
         states: Vec<ChartState>,
         #[serde(default)]
         transitions: Vec<Transition>,
@@ -1660,8 +1664,10 @@ impl BlockKind {
             BlockKind::Physical { component, .. } => crate::physical::io_counts(component).0,
             BlockKind::Probe { .. } | BlockKind::ConnectionPort => 0,
             BlockKind::PhysicalNetwork(n) | BlockKind::PhysicalTap { net: n, .. } => n.n_inputs(),
-            BlockKind::Chart { inputs, events, .. } => inputs.len() + events.iter().filter(|e| e.scope == EventScope::Input).count(),
-            BlockKind::TruthTable { inputs, .. } | BlockKind::StateTable { inputs, .. } => inputs.len(),
+            BlockKind::Chart { inputs, events, .. } | BlockKind::StateTable { inputs, events, .. } => {
+                inputs.len() + events.iter().filter(|e| e.scope == EventScope::Input).count()
+            }
+            BlockKind::TruthTable { inputs, .. } => inputs.len(),
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
             BlockKind::Logic { op: LogicOp::Not, .. } => 1,
             BlockKind::Logic { inputs, .. } => *inputs,
@@ -1695,7 +1701,8 @@ impl BlockKind {
             BlockKind::Chart { outputs, events, state_output, .. } => {
                 outputs.len() + events.iter().filter(|e| e.scope == EventScope::Output).count() + *state_output as usize
             }
-            BlockKind::TruthTable { outputs, .. } | BlockKind::StateTable { outputs, .. } => outputs.len(),
+            BlockKind::StateTable { outputs, events, .. } => outputs.len() + events.iter().filter(|e| e.scope == EventScope::Output).count(),
+            BlockKind::TruthTable { outputs, .. } => outputs.len(),
             BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).count(),
             BlockKind::Physical { component, .. } => crate::physical::io_counts(component).1,
             BlockKind::Probe { .. } => 1,

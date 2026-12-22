@@ -1435,7 +1435,10 @@ value or reset to the <b>initial outputs</b>. Integrators and other continuous s
 triggers, with the inputs held from the last trigger; transport and variable delays work in enabled and triggered subsystems (a reset
 also clears their history). Charts, script blocks and derivative blocks run while their subsystem runs (in a triggered one once
 per trigger, the derivative then the slope since the last trigger), keep their state while it does not and start again on a reset;
-a chart with exact triggers and an FMU block cannot go in a conditional subsystem.</p>
+a chart with exact triggers also runs at its triggers while its subsystem runs (triggers passed while it is off are ignored).
+An FMU block steps while its subsystem runs: a co-simulation catches up over the time it was off (in a triggered subsystem, one
+step per trigger with the input from the trigger before), a Model Exchange FMU integrates only while it runs. Exact charts and
+Model Exchange FMUs cannot go in a triggered subsystem, whose blocks run only at its trigger.</p>
 <p>An <b>If</b> block has one output per condition (<code>u1 &gt; 0.5</code>, <code>u1 &lt; -0.5 &amp;&amp; u2 == 1</code>, one per
 line; the first true one wins) and an else output; a <b>Switch case</b> block picks an output by the whole-number value of its input
 (cases such as <code>1</code> or <code>2 3</code>, then default). Wire each output to the <code>act</code> port of an action
@@ -1491,7 +1494,9 @@ a chart. See <code>examples/truth_table.nsim</code>.</p>
 <p><b>State tables.</b> A <b>State table</b> block (in <b>Custom</b>) is a state machine written as a table: a row per state with its
 <b>entry</b>, <b>during</b> and <b>exit</b> code, and under it the transitions that leave it, each with a condition (or <b>after</b>
 seconds in the state), an action and the next state. It starts in the first state (▶); each run, the active state's transitions are
-tried in order (↑ moves one earlier) and the first that holds is taken. Unknown states and transitions that can never be taken are
+tried in order (↑ moves one earlier) and the first that holds is taken. Its <b>Events</b> are a chart's: an input event is a
+port after the data inputs (⚡) and a transition can wait for it; <code>send(name)</code> in an action sends a local event or an
+output event (a port after the outputs). Unknown states and events, and transitions that can never be taken, are
 errors; states nothing leads to are noted. It simulates and generates C as a chart. See <code>examples/state_table.nsim</code>.</p>
 <figure class="help-shot"><img src="help/app-codegen.png" alt="The C code tab" loading="lazy"><figcaption><b>Generate C</b> shows the generated files in the <b>C code</b> tab; <b>Save files…</b> writes them to a folder.</figcaption></figure>
 <p>From the command line: <code>numera sim model.nsim --plot out.svg</code> and

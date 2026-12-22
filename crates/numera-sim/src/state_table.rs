@@ -4,7 +4,7 @@
 //! per state: its `entry`, `during` and `exit` actions, and the transitions that leave it, in
 //! order of priority. A transition has a condition (`guard`, a Numera expression of the
 //! inputs, outputs and parameters), or a time (`after` seconds in the state, or `every`
-//! seconds), an `action` and the state it goes `to`:
+//! seconds), an `event` that must be present, an `action` and the state it goes `to`:
 //!
 //! ```json
 //! { "id": "heater", "type": "state_table", "inputs": ["temp"], "outputs": ["power"],
@@ -18,16 +18,19 @@
 //! It starts in the first state. At each execution (its sample time `ts`, default `dt`) the
 //! transitions of the active state are tried in the order they are listed and the first one
 //! whose condition holds is taken (exit, action, entry); otherwise the state's `during`
-//! action runs. It is the same as a chart without substates, events or a drawing: the block
-//! becomes such a chart, so it simulates, linearizes and generates C as one. [`check`] refuses
-//! unknown states, substates, events, and transitions that come after one without a
-//! condition (they are never taken); states that no transition reaches are notes.
+//! action runs. Its `events` are a chart's: input events (ports after the data inputs, on a
+//! rising, falling or either edge, or counted), local events (`send(name)` in an action) and
+//! output events (ports after the outputs). It is the same as a chart without substates or a
+//! drawing: the block becomes such a chart, so it simulates, linearizes and generates C as
+//! one. [`check`] refuses unknown states and events, substates, and transitions that come
+//! after one without a condition or event (they are never taken); states that no transition
+//! reaches are notes.
 
-use crate::model::{Block, BlockKind, ChartState, Transition};
+use crate::model::{Block, BlockKind, ChartEvent, ChartState, EventScope, Transition};
 use std::collections::BTreeMap;
 
 /// Check a state transition table; returns notes (states never reached) or the first error.
-pub fn check(id: &str, states: &[ChartState], transitions: &[Transition]) -> Result<Vec<String>, String> {
+pub fn check(id: &str, states: &[ChartState], transitions: &[Transition], events: &[ChartEvent]) -> Result<Vec<String>, String> {
     let shown = id.replace(crate::model::PATH_SEP, "/");
     let err = |m: String| Err(format!("{shown}: {m}"));
     if states.is_empty() {
@@ -44,6 +47,14 @@ pub fn check(id: &str, states: &[ChartState], transitions: &[Transition]) -> Res
             return err(format!("state {}: a state transition table has no substates (use a chart for those)", s.name));
         }
     }
+    for (k, e) in events.iter().enumerate() {
+        if e.name.trim().is_empty() {
+            return err(format!("event {} has no name", k + 1));
+        }
+        if events[..k].iter().any(|o| o.name == e.name) {
+            return err(format!("there are two events named {}", e.name));
+        }
+    }
     let known = |n: &str| states.iter().any(|s| s.name == n);
     for (k, t) in transitions.iter().enumerate() {
         let which = format!("transition {} (from {} to {})", k + 1, t.from, t.to);
@@ -53,15 +64,21 @@ pub fn check(id: &str, states: &[ChartState], transitions: &[Transition]) -> Res
         if !known(&t.to) {
             return err(format!("{which}: there is no state {}", t.to));
         }
-        if t.event.is_some() {
-            return err(format!("{which}: a state transition table has no events (use a chart for those)"));
+        if let Some(e) = t.event.as_deref() {
+            match events.iter().find(|x| x.name == e) {
+                None => return err(format!("{which}: there is no event {e}")),
+                Some(x) if x.scope == EventScope::Output => {
+                    return err(format!("{which}: {e} is an output event: it is sent, not received"));
+                }
+                _ => {}
+            }
         }
-        let always = t.guard.as_deref().is_none_or(|g| g.trim().is_empty()) && t.after.is_none() && t.every.is_none();
+        let always = t.guard.as_deref().is_none_or(|g| g.trim().is_empty()) && t.after.is_none() && t.every.is_none() && t.event.is_none();
         if always {
             if let Some(later) = transitions[k + 1..].iter().position(|o| o.from == t.from) {
                 return err(format!(
                     "{which} has no condition, so it is always taken and transition {} after it never is; \
-                     give it a condition or move it last",
+                     give it a condition or an event, or move it last",
                     k + 2 + later
                 ));
             }
@@ -86,12 +103,12 @@ pub fn check(id: &str, states: &[ChartState], transitions: &[Transition]) -> Res
 /// Turn every state transition table into the chart it stands for (after checking it).
 pub fn lower(blocks: &mut [Block]) -> Result<(), String> {
     for b in blocks.iter_mut() {
-        let BlockKind::StateTable { inputs, outputs, states, transitions, params, ts } = &b.kind else { continue };
-        check(&b.id, states, transitions)?;
+        let BlockKind::StateTable { inputs, outputs, events, states, transitions, params, ts } = &b.kind else { continue };
+        check(&b.id, states, transitions, events)?;
         b.kind = BlockKind::Chart {
             inputs: inputs.clone(),
             outputs: outputs.clone(),
-            events: Vec::new(),
+            events: events.clone(),
             variables: BTreeMap::new(),
             params: params.iter().map(|(k, v)| (k.clone(), (*v).into())).collect(),
             states: states.clone(),

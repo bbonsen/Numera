@@ -339,6 +339,7 @@ fn generated_c_matches_simulation_state_charts() {
             ("between", fixed(BETWEEN)),
             ("exact", EXACT.replace("SOLVER", solver).replace("EXACT", "true")),
             ("sampled", EXACT.replace("SOLVER", solver).replace("EXACT", "false")),
+            ("table_events", STATE_TABLE_EVENTS.replace("SOLVER", solver)),
         ] {
             check_sil(&parse_model(&json).unwrap(), &format!("chart_{tag}_{solver}"));
         }
@@ -452,6 +453,8 @@ fn generated_c_matches_simulation_conditional_subsystems_and_buses() {
             ("conddelay", DELAYS_IN_CONDITIONAL),
             ("typedbus", TYPED_BUS),
             ("condusr", &user_in_conditional()),
+            ("condexact", EXACT_IN_ENABLED),
+            ("busthrough", BUS_THROUGH),
         ] {
             check_sil(&parse_model(&with_solver(m, solver)).unwrap(), &format!("{tag}_{solver}"));
         }
@@ -1287,4 +1290,15 @@ fn nonvirtual_buses_are_structs_inside_the_generated_c() {
     assert!(c.lines().any(|l| l.contains("(real_t)B") && l.contains(".motion.speed;") && l.contains("sub__sel")), "{c}");
     // the selector of the typed inport `cmd`
     assert!(c.lines().any(|l| l.contains("_U.cmd.pos[0];") && l.contains("pick")), "{c}");
+    // through a delay, a switch and a merge, and made in conditional subsystems: a struct each
+    let code = generate_c(&parse_model(&conditional::with_solver(conditional::BUS_THROUGH, "rk4")).unwrap()).unwrap();
+    let c = &code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").unwrap().1;
+    for id in ["bc", "d", "sw", "pos__b", "neg__b", "m"] {
+        assert!(c.lines().any(|l| l.contains(".n = (int8_t)y[") && l.contains(&format!("/* {id}: its nonvirtual bus */"))), "{id}: {c}");
+    }
+    for id in ["sd", "ss", "sm"] {
+        assert!(c.lines().any(|l| l.contains("= (real_t)B") && l.contains(&format!("/* {id} ("))), "{id}: {c}");
+    }
+    // and the outports of the action subsystems, which hold theirs while they do not run
+    assert_eq!(c.matches("static Pair B").count(), 8, "{c}");
 }

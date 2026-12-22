@@ -365,3 +365,7 @@ body.model-window { display: block; }
 .me-st .st-tr input.st-guard { flex: 1.6; }
 .me-st .st-tr input[size="3"] { flex: 0 0 3.2em; }
 .me-st select { font-size: 12px; max-width: 6em; }
+.me-st select.st-ev { max-width: 6em; }
+.me-sweep-table tr:not(:first-child) { cursor: pointer; }
+.me-sweep-table tr.picked td { background: var(--accent-soft, rgba(80, 140, 255, 0.15)); }
+.me-sweep-only { display: flex; align-items: center; gap: 4px; font-size: 12px; margin-bottom: 4px; }

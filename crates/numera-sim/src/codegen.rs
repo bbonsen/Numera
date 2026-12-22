@@ -391,24 +391,29 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         }
     }
     let pelem = |i: usize, id: &str, w: usize, k: usize| leaves.get(&i).map_or_else(|| elem(id, w, k), |l| l[k].clone());
-    // nonvirtual buses inside the model are C structs too: the struct of each such signal (a
-    // bus creator's, kept beside the numbers in y, or a top-level inport's), which bus
-    // selectors read; with the C path and data type of each value
+    // nonvirtual buses inside the model are C structs too: the struct of each such signal,
+    // which bus selectors read, with the C path and data type of each value. A top-level
+    // inport's is its input struct; every other block that puts out such a bus (a bus creator,
+    // a delay, a switch, a merge, … also in a conditional subsystem) fills a struct of its own
+    // from its numbers in y once they are known; the ports of subsystems pass theirs on.
     let mut bus_vars: HashMap<usize, (String, Vec<(String, crate::model::DataType)>)> = HashMap::new();
     let mut inner_types: Vec<std::sync::Arc<crate::engine::Bus>> = Vec::new();
     for (i, b) in model.blocks.iter().enumerate() {
-        let (sg, var) = match b.kind {
-            // in a conditional subsystem its output may be reset to the initial output: numbers only
-            BlockKind::BusCreator { .. } if c.cond[i].is_none() => (c.outs[i][0], format!("B{}", c.outs[i][0])),
-            BlockKind::Inport { .. } if leaves.contains_key(&i) => (c.outs[i][0], format!("{name}_U.{}", b.id)),
-            _ => continue,
+        let [sg] = c.outs[i][..] else { continue };
+        let var = match b.kind {
+            BlockKind::Inport { .. } if leaves.contains_key(&i) => format!("{name}_U.{}", b.id),
+            BlockKind::Inport { .. } => continue,
+            // passes its input's struct on (below); in a conditional subsystem its output may be
+            // held or reset, so it has one of its own
+            BlockKind::Mux { inputs: 1 } if c.cond[i].is_none() => continue,
+            _ => format!("B{sg}"),
         };
         let Some(bus) = c.bus[sg].as_ref().filter(|b| b.nonvirtual && b.type_name.is_some()) else { continue };
         let mut paths = Vec::new();
         struct_leaves(bus, "", &mut paths)?;
         let mut types = Vec::new();
         bus.dtypes(&mut types);
-        if matches!(b.kind, BlockKind::BusCreator { .. }) {
+        if var.starts_with('B') {
             inner_types.push(bus.clone());
         }
         bus_vars.insert(sg, (var, paths.into_iter().zip(types).collect()));
@@ -642,9 +647,20 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             s.push_str(&cl);
         }
     };
+    // the struct of the previous block's nonvirtual bus, filled once its outputs are final
+    let mut fill: Option<String> = None;
     for &i in &c.order {
         finish(&mut s, &mut close);
+        s.push_str(&fill.take().unwrap_or_default());
         let b = &model.blocks[i];
+        if let Some((var, vals)) = c.outs[i].first().and_then(|&sg| bus_vars.get(&sg).filter(|(v, _)| *v == format!("B{sg}"))) {
+            let from = c.sig_off[c.outs[i][0]];
+            let mut f = String::new();
+            for (k, (path, dt)) in vals.iter().enumerate() {
+                let _ = writeln!(f, "    {var}{path} = ({})y[{}];  /* {}: its nonvirtual bus */", dt.c_type(), from + k, b.id);
+            }
+            fill = Some(f);
+        }
         if let (Some(g), false) = (c.cond[i], matches!(b.kind, BlockKind::Condition { .. })) {
             let ranges: Vec<(usize, usize)> = c.outs[i].iter().map(|&sg| (c.sig_off[sg], c.sig_w[sg])).collect();
             if !ranges.is_empty() {
@@ -872,12 +888,6 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                         // a bus type's data types
                         line(format!("y[{at}] = {};", c.bus_cast.get(&i).map_or(v.clone(), |d| d[at - start].c_cast(&v))));
                         at += 1;
-                    }
-                }
-                // the struct of a nonvirtual bus
-                if let Some((var, vals)) = bus_vars.get(&c.outs[i][0]) {
-                    for (k, (path, dt)) in vals.iter().enumerate() {
-                        line(format!("{var}{path} = ({})y[{}];", dt.c_type(), start + k));
                     }
                 }
                 continue;
@@ -1127,6 +1137,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         }
     }
     finish(&mut s, &mut close);
+    s.push_str(&fill.take().unwrap_or_default());
     let _ = writeln!(s, "}}\n");
 
     // derivatives()

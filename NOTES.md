@@ -433,8 +433,12 @@ each element. Examples: `enabled_subsystem.nsim`, `triggered_subsystem.nsim`,
 Continuous states in a triggered subsystem integrate between triggers with the inputs held from
 the last one; transport and variable delays work in enabled and triggered subsystems (a reset
 clears their history). Charts, script blocks and derivative blocks run while their subsystem
-runs (once per trigger in a triggered one) and keep their state otherwise; charts with exact
-triggers and FMU blocks are refused in conditional subsystems.
+runs (once per trigger in a triggered one) and keep their state otherwise. A chart with exact
+triggers in an enabled or action subsystem also runs at its triggers while the subsystem runs
+(input events located while it is off are dropped). FMU blocks step while their subsystem runs:
+a co-simulation catches up over the time it was off (one step per trigger in a triggered one,
+with the input taken at the trigger before), Model Exchange integrates and handles its events
+only while it runs. Exact charts and Model Exchange FMUs are refused in triggered subsystems.
 
 Typed buses: `"bus_types"` in the model defines them,
 
@@ -446,8 +450,9 @@ Typed buses: `"bus_types"` in the model defines them,
 (`type`: double, single, boolean, int8 … uint32; integers are truncated and saturated, NaN gives 0).
 A `bus_creator` with `"bus_type": "Status"` makes such a bus (inputs in the type's order, names and
 widths checked), `"nonvirtual": true` makes it a struct in the generated C (`typedef struct
-{ ... } Status;`): at the model's inports and outports, and inside, where the bus creator fills a
-struct that bus selectors read. The desktop program and library take such ports too (their
+{ ... } Status;`): at the model's inports and outports, and inside, where every block that puts
+out the bus (bus creator, unit delay, switch, merge, a conditional subsystem's outport, …) fills a
+struct of its own once its outputs are final and bus selectors read it. The desktop program and library take such ports too (their
 tables of numbers convert into and out of the structs). Inports and outports take `bus_type`
 too: a top-level inport receives that bus, other ports check theirs. See `bus_types.nsim`.
 
@@ -495,9 +500,11 @@ matching decision is taken; missing cases and decisions that are never taken are
 are noted. It becomes a one-state chart, so it simulates and generates C. See `truth_table.nsim`.
 
 A `state_table` block is a state machine as a table: `states` (rows with `entry`, `during`,
-`exit`) and `transitions` (`from`, a `guard` or `after`/`every`, an `action`, `to`) tried in the
-order listed, starting in the first state. Unknown states, transitions after one without a
-condition, substates and events are errors. It becomes a flat chart. See `state_table.nsim`.
+`exit`) and `transitions` (`from`, a `guard` or `after`/`every`, an `event`, an `action`, `to`)
+tried in the order listed, starting in the first state; `events` as a chart's (input events are
+ports after the inputs, output events ports after the outputs, `send(name)` sends). Unknown
+states and events, transitions after one without a condition or event, transitions on output
+events and substates are errors. It becomes a flat chart. See `state_table.nsim`.
 
 **Linearization.** Mark linearization points on signals (`"linearization": [{ "signal": "motor",
 "type": "loop" }]`, or select a wire in the editor), then
@@ -522,7 +529,8 @@ A sweep returns a cell array of systems and the grid in `info.values` (first par
 `"charts"` simulates once and linearizes at the first moment each chart-state combination is
 active, with the charts held in it. In the editor, the Linear tab's **Sweep** setting does
 either (a grid of workspace variables, or the chart states) and shows one Bode diagram with a
-curve per model and a table of their margins and stability.
+curve per model and a table of their margins and stability; a click on a row highlights that
+model's curves (or shows only them).
 
 In the desktop app (or `numera web`), **Open…** a `.nsim` file or press **New model** to
 edit it graphically: drag blocks from the palette, drag from an output port to an input port

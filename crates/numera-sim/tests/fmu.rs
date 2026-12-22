@@ -215,3 +215,48 @@ fn exported_description_reads_back() {
         assert_eq!(d.step_size, Some(0.0005));
     }
 }
+
+/// FMU blocks in conditional subsystems: a co-simulation steps only while its subsystem runs
+/// and catches up over the time it was off (one step per trigger in a triggered subsystem);
+/// Model Exchange integrates only while it runs; Model Exchange in a triggered subsystem is
+/// refused.
+#[test]
+fn fmus_in_conditional_subsystems() {
+    if fmu::export::c_compiler().is_none() {
+        eprintln!("no C compiler: skipped");
+        return;
+    }
+    let ex = fmu::export(&model(LAG), &ExportOptions { version: Version::V2, model_exchange: true, binary: true }).unwrap();
+    let p = write(&ex.bytes, "lag_cond.fmu");
+    let host = |control: &str, period: f64, extra: &str| {
+        format!(
+            r#"{{"name":"h","dt":0.01,"t_end":0.6,"solver":"rk4","blocks":[
+              {{"id":"c","type":"constant","value":1}},{{"id":"p","type":"pulse","period":{period},"duty":0.5}},
+              {{"id":"S","type":"subsystem","control":"{control}","blocks":[
+                {{"id":"u","type":"inport"}},{{"id":"F","type":"fmu","file":{:?}{extra}}},{{"id":"y","type":"outport"}}],
+               "connections":[["u","F"],["F","y"]]}},
+              {{"id":"y","type":"outport"}}],
+             "connections":[["c","S:1"],["p","S:2"],["S","y"]]}}"#,
+            p.to_string_lossy()
+        )
+    };
+    let lag = |t: f64| 1.0 - (-t / 0.5f64).exp();
+    let at = |r: &SimResult, t: f64| r.signals["y"][r.t.iter().position(|&x| (x - t).abs() < 1e-9).unwrap()];
+    // enabled on [0, 0.2) and [0.4, 0.6)
+    let cs = simulate(&model(&host("enabled", 0.4, ""))).unwrap();
+    assert!((at(&cs, 0.19) - lag(0.19)).abs() < 1e-9);
+    assert_eq!(at(&cs, 0.3), at(&cs, 0.19), "held while off");
+    assert!((at(&cs, 0.5) - lag(0.5)).abs() < 1e-9, "caught up: {}", at(&cs, 0.5));
+    let me = simulate(&model(&host("enabled", 0.4, r#","interface":"me""#))).unwrap();
+    assert!((at(&me, 0.19) - lag(0.19)).abs() < 1e-9);
+    assert_eq!(at(&me, 0.3), at(&me, 0.19), "held while off");
+    assert!((at(&me, 0.5) - lag(0.3)).abs() < 1e-9, "integrated 0.3 s in all: {}", at(&me, 0.5));
+    // triggered every 0.1 s: one co-simulation step each, with the input taken at the trigger
+    // before (the first, at 0.1, only takes it), so at 0.4 it has had the input for 0.3 s
+    let tr = simulate(&model(&host("triggered", 0.1, ""))).unwrap();
+    assert_eq!(at(&tr, 0.15), 0.0);
+    assert!((at(&tr, 0.45) - lag(0.3)).abs() < 1e-9, "{}", at(&tr, 0.45));
+    assert_eq!(at(&tr, 0.45), at(&tr, 0.4), "held between triggers");
+    let e = simulate(&model(&host("triggered", 0.1, r#","interface":"me""#))).err().unwrap();
+    assert!(e.contains("S/F") && e.contains("Model Exchange FMU cannot be inside a triggered subsystem"), "{e}");
+}

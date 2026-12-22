@@ -263,6 +263,44 @@ fn charts_scripts_and_derivatives_in_conditional_subsystems() {
 }
 
 #[test]
+fn exact_charts_in_enabled_subsystems() {
+    for solver in SOLVERS {
+        let r = sim(&with_solver(EXACT_IN_ENABLED, solver));
+        let is = |n: &str, t: f64, v: f64| {
+            let got = at(&r, n, t);
+            assert!((got - v).abs() <= 1e-12, "{solver}: {n}({t}) = {got}, expected {v}");
+        };
+        // the trigger at 0.437 runs it before its sample at 0.5
+        is("s", 0.43, 0.0);
+        is("s", 0.46, 1.0);
+        is("k", 0.95, 1.0);
+        // 1.5 is passed while it is off: held, and it goes back only when it runs again
+        is("s", 1.7, 1.0);
+        is("s", 2.05, 0.0);
+        is("k", 2.5, 1.0);
+    }
+}
+
+#[test]
+fn typed_buses_through_delays_switches_and_merges() {
+    let r = sim(&with_solver(BUS_THROUGH, "rk4"));
+    for (k, &t) in r.t.iter().enumerate() {
+        let s = 3.0 * (std::f64::consts::TAU * 0.5 * t).sin();
+        let n = (60.0 * t).trunc().min(127.0);
+        // the merge: |s| and the int8 of ±7.6
+        assert!((r.signals["ma"][k] - s.abs()).abs() < 1e-12, "t = {t}");
+        assert_eq!(r.signals["mn"][k], if s > 0.0 { 7.0 } else { -7.0 }, "t = {t}");
+        // the delay holds the ramp's int8 from the sample before (every 0.05 s)
+        let held = ((t / 0.05 + 1e-9).floor() - 1.0) * 0.05;
+        let want = if held < 0.0 { 0.0 } else { (60.0 * held).round().min(127.0) };
+        assert!(r.signals["dn"][k] == want || r.signals["dn"][k] == want - 1.0, "t = {t}: {}", r.signals["dn"][k]);
+        if r.signals["sa"][k] == s {
+            assert_eq!(r.signals["sn"][k], n);
+        }
+    }
+}
+
+#[test]
 fn typed_buses_convert_their_elements_and_check_their_ports() {
     let r = sim(&with_solver(TYPED_BUS, "rk4"));
     for (k, &t) in r.t.iter().enumerate() {
@@ -320,7 +358,7 @@ fn bus_type_errors_are_clear() {
 fn conditional_subsystem_errors_are_clear() {
     let m = user_in_conditional().replace(r#""ts":0.1,"states""#, r#""exact":true,"ts":0.1,"states""#);
     let e = Compiled::new(&parse_model(&with_solver(&m, "rk4")).unwrap()).unwrap_err();
-    assert!(e.contains("en/c") && e.contains("exact triggers"), "{e}");
+    assert!(e.contains("tg/c") && e.contains("exact triggers cannot be inside a triggered subsystem"), "{e}");
     let e = Compiled::new(&parse_model(&with_solver(&IF_MERGE.replace("u1 < -0.5", "u2 < -0.5"), "rk4")).unwrap()).unwrap_err();
     assert!(e.contains("condition 2") && e.contains("u1"), "{e}");
     // the enable input is a port after the data inputs
@@ -330,7 +368,7 @@ fn conditional_subsystem_errors_are_clear() {
 
 #[test]
 fn models_with_new_blocks_round_trip_through_json() {
-    for m in [ENABLED, TRIGGERED, FUNCTION_CALL, IF_MERGE, BUS, TYPED_BUS, TRIGGERED_CONTINUOUS, DELAYS_IN_CONDITIONAL, &user_in_conditional()] {
+    for m in [ENABLED, TRIGGERED, FUNCTION_CALL, IF_MERGE, BUS, TYPED_BUS, TRIGGERED_CONTINUOUS, DELAYS_IN_CONDITIONAL, EXACT_IN_ENABLED, BUS_THROUGH, &user_in_conditional()] {
         let a = parse_model(&with_solver(m, "rk4")).unwrap();
         let text = serde_json::to_string(&a).unwrap();
         let b = parse_model(&text).unwrap();
