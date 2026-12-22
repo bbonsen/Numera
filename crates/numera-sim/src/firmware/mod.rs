@@ -75,7 +75,19 @@ enum Plan<'a> {
 }
 
 fn plan<'a>(model: &'a Model, ios: &'a [Io]) -> Result<Plan<'a>, String> {
-    let id = &model.target.as_ref().ok_or("the model has no target board")?.board;
+    let target = model.target.as_ref().ok_or("the model has no target board")?;
+    let id = &target.board;
+    let has_can = ios.iter().any(|io| matches!(io.kind, BlockKind::CanReceive { .. } | BlockKind::CanTransmit { .. }));
+    if target.can_fd && has_can && id != rpi::ID && id != desktop::ID {
+        let name = boards().into_iter().find(|b| b.id == id.as_str()).map_or(id.as_str(), |b| b.name);
+        return Err(format!("the {name} has no CAN FD controller; CAN FD works on the Raspberry Pi (with a CAN FD add-on board such as one with an MCP2518FD) and on the computer"));
+    }
+    if target.can_fd && has_can {
+        let data = target.can_data_bitrate.unwrap_or(DATA_BITRATE);
+        if !(target.can_bitrate..=8_000_000).contains(&data) {
+            return Err(format!("a CAN FD data bit rate of {data} bit/s is not possible; it is {} to 8000000 bit/s", target.can_bitrate));
+        }
+    }
     if let Some(b) = stm32::board(id) {
         Ok(Plan::Stm32(stm32::Plan::new(model, b, ios)?))
     } else if id == rp2040::ID {
@@ -107,6 +119,17 @@ const ENCODER_PORTS: [&str; 2] = ["angle", "speed"];
 const SERIAL_SIGNALS: usize = 16;
 const SERIAL_BAUDS: [u32; 8] = [9600, 19200, 38400, 57600, 115_200, 230_400, 460_800, 921_600];
 
+/// Bit rate of the data phase of CAN FD frames unless the target sets one.
+const DATA_BITRATE: u32 = 2_000_000;
+
+/// The lengths a CAN FD frame can have.
+const FD_LENGTHS: [u32; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
+
+/// The shortest CAN (FD) frame that holds `bytes`.
+fn frame_length(bytes: u32) -> u32 {
+    FD_LENGTHS.into_iter().find(|&n| n >= bytes).unwrap_or(64)
+}
+
 /// The voltage at which a board's converter reads its largest number.
 fn analog_full_scale(board: &str) -> f64 {
     if board == esp32::ID {
@@ -126,6 +149,7 @@ pub fn lower_for_simulation(model: &Model) -> Result<Model, String> {
 /// shows: its id and the output port that feeds it.
 #[allow(clippy::type_complexity)]
 fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, String)>), String> {
+    let fd = model.target.as_ref().is_some_and(|t| t.can_fd);
     let is_hw = |k: &BlockKind| {
         matches!(
             k,
@@ -214,7 +238,7 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
             BlockKind::CanReceive { signals, status, sim_input, .. }
             | BlockKind::I2cRead { signals, status, sim_input, .. }
             | BlockKind::SpiRead { signals, status, sim_input, .. } => {
-                check_signals(&b.id, &b.kind)?;
+                check_signals(&b.id, &b.kind, fd)?;
                 for s in signals {
                     add(format!("{}{PATH_SEP}{}", b.id, s.name), if *sim_input && !firmware { gain() } else { inport(s.value) });
                 }
@@ -263,7 +287,7 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
                 false
             }
             BlockKind::CanTransmit { signals, .. } | BlockKind::I2cWrite { signals, .. } | BlockKind::SpiWrite { signals, .. } => {
-                check_signals(&b.id, &b.kind)?;
+                check_signals(&b.id, &b.kind, fd)?;
                 for s in signals {
                     add(format!("{}{PATH_SEP}{}", b.id, s.name), BlockKind::Outport);
                 }
@@ -470,18 +494,23 @@ fn check_bus_block(id: &str, kind: &BlockKind) -> Result<(), String> {
     Ok(())
 }
 
-fn check_signals(id: &str, kind: &BlockKind) -> Result<(), String> {
+fn check_signals(id: &str, kind: &BlockKind, fd: bool) -> Result<(), String> {
+    let most = if fd { 64 } else { 8 };
     let (signals, bytes, status, what) = match kind {
         BlockKind::CanReceive { message, extended, signals, status, .. } => {
             check_can_id(id, *message, *extended)?;
-            (signals, 8, *status, "a CAN message")
+            (signals, most, *status, "a CAN message")
         }
         BlockKind::CanTransmit { message, extended, signals, bytes, .. } => {
             check_can_id(id, *message, *extended)?;
-            if !(1..=8).contains(&bytes.unwrap_or(8)) {
-                return Err(format!("{id}: a CAN message has 1 to 8 bytes"));
+            let n = bytes.unwrap_or(most);
+            if fd && !FD_LENGTHS.contains(&n) {
+                return Err(format!("{id}: a CAN FD message has 1 to 8, 12, 16, 20, 24, 32, 48 or 64 bytes"));
             }
-            (signals, bytes.unwrap_or(8), false, "a CAN message")
+            if !(1..=most).contains(&n) {
+                return Err(format!("{id}: a CAN message has 1 to 8 bytes; CAN FD (`can_fd` in the target) takes up to 64"));
+            }
+            (signals, n, false, "a CAN message")
         }
         BlockKind::I2cRead { signals, status, .. } | BlockKind::SpiRead { signals, status, .. } => {
             check_bus_block(id, kind)?;
@@ -496,8 +525,8 @@ fn check_signals(id: &str, kind: &BlockKind) -> Result<(), String> {
     if signals.is_empty() {
         return Err(format!("{id}: {what} needs at least one signal"));
     }
-    if bytes == 0 || bytes > BUS_BYTES {
-        return Err(format!("{id}: {what} has 1 to {} bytes", if what == "a transfer" { BUS_BYTES } else { 8 }));
+    if bytes == 0 || bytes > if what == "a transfer" { BUS_BYTES } else { most } {
+        return Err(format!("{id}: {what} has 1 to {} bytes", if what == "a transfer" { BUS_BYTES } else { most }));
     }
     let mut names = HashSet::new();
     let mut used: HashMap<u32, &str> = HashMap::new();
@@ -587,7 +616,8 @@ pub fn generate_project(model: &Model) -> Result<GeneratedCode, String> {
 const CAN_SIGNALS_C: &str = r#"
 /* A signal in a message: value = raw * scale + offset. */
 typedef struct {
-    uint8_t start, length, big, is_signed;
+    uint16_t start;  /* up to bit 511 of a CAN FD frame */
+    uint8_t length, big, is_signed;
     double scale, offset;
 } can_signal_t;
 
@@ -1017,7 +1047,7 @@ fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
                     let _ = writeln!(can_tables, "    {},  /* {} */", signal_c(s), s.name);
                 }
                 let _ = writeln!(can_tables, "}};");
-                let mut send = String::from("        uint8_t data[8] = { 0 };\n");
+                let mut send = String::from("        uint8_t data[64] = { 0 };\n");
                 for (k, _) in signals.iter().enumerate() {
                     if let Some(p) = port(k) {
                         let _ = writeln!(send, "        can_pack(data, &{id}_signals[{k}], (double){name}_Y.{p});");
@@ -1100,7 +1130,7 @@ fn mcu_main_c(model: &Model, name: &str, io: &IoCode, handler: &str, headers: &[
         let _ = writeln!(s, "#include <math.h>\n{tables}");
     }
     let (tune, show) = if tuning { ("    tuning_receive();\n", "    tuning_send();\n") } else { ("", "") };
-    let data = if *n_receive > 0 { "    uint8_t data[8];\n" } else { "" };
+    let data = if *n_receive > 0 { "    uint8_t data[64];\n" } else { "" };
     let _ = writeln!(s, "\nvolatile uint32_t steps;     /* steps done */\nvolatile uint32_t overruns;  /* steps that took longer than {up}_DT */\n");
     let _ = writeln!(s, "static void read_inputs(void)\n{{\n{data}{reads}}}\n");
     let _ = writeln!(s, "static void write_outputs(void)\n{{\n{writes}}}\n");

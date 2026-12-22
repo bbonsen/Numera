@@ -391,6 +391,12 @@ pub struct Target {
     /// Connect the CAN controller to itself: for tests without a bus.
     #[serde(default)]
     pub can_loopback: bool,
+    /// CAN FD: messages of up to 64 bytes, sent with the data phase at `can_data_bitrate`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_fd: bool,
+    /// Bit rate of the data phase of CAN FD frames in bit/s (default 2000000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_data_bitrate: Option<u32>,
     /// Speed of the serial port in bit/s.
     #[serde(default = "default_baud")]
     pub serial_baud: u32,

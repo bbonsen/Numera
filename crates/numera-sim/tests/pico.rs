@@ -450,3 +450,59 @@ fn pico_projects_build() {
         std::fs::remove_dir_all(d).unwrap();
     }
 }
+
+/// The device presets of the editor (`ui/devices.js`): each makes a block the Pico takes, and the
+/// MPU-6050's set-up and readings come out of the generated program as the data sheet has them.
+#[test]
+fn the_device_presets_work_on_the_pico() {
+    let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/devices.js")).unwrap();
+    let json = text.split("/* JSON */").nth(1).unwrap().split("/* end JSON */").next().unwrap();
+    let devices: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
+    assert!(devices.len() >= 10);
+    let block = |d: &serde_json::Value| {
+        let mut b = d["fields"].clone();
+        b["id"] = "d".into();
+        b["type"] = d["type"].clone();
+        if d["type"].as_str().unwrap().starts_with("spi_") {
+            b["cs"] = "GP17".into();
+        }
+        b
+    };
+    for d in &devices {
+        let reads = d["type"].as_str().unwrap().ends_with("_read");
+        let (blocks, conns) = if reads {
+            (format!(r#"{},{{"id":"o","type":"outport"}}"#, block(d)), r#"["d:1","o"]"#)
+        } else {
+            (block(d).to_string(), r#"["c","d"]"#)
+        };
+        let m = model(&blocks, conns, "").unwrap_or_else(|e| panic!("{}: {e}", d["id"]));
+        generate(&m).unwrap_or_else(|e| panic!("{}: {e}", d["id"]));
+    }
+    let mpu = devices.iter().find(|d| d["id"] == "mpu6050").unwrap();
+    let outs: Vec<String> = (1..=5).map(|k| format!(r#"{{"id":"o{k}","type":"outport"}}"#)).collect();
+    let conns: Vec<String> = (1..=5).map(|k| format!(r#"["d:{k}","o{k}"]"#)).collect();
+    let m = model(&format!("{},{}", block(mpu), outs.join(",")), &conns.join(","), "").unwrap();
+    let body = r#"
+    void devices_init(void);
+    i2c_device = 0x68u;
+    board_init(); devices_init(); m_init(); board_start();
+    i2c_regs[0] = 16000u; i2c_regs[1] = 0u; i2c_regs[2] = 0x1234u; i2c_regs[3] = 0xABCDu;  /* the set-up wrote them */
+    step(1);
+    printf("%.4f %.4f %.4f %.4f %.6f\n", (double)m_U.d__ax, (double)m_U.d__ay, (double)m_U.d__az, (double)m_U.d__temp, (double)m_U.d__gx);"#;
+    let Some(out) = on_fake_pico(&m, "mpu", body) else { return };
+    let lines: Vec<&str> = out.lines().collect();
+    // awake on the gyroscope's clock, 44 Hz filter, ±250 °/s, ±2 g
+    assert_eq!(&lines[..4], ["i2c 68 w 6B 01", "i2c 68 w 1A 03", "i2c 68 w 1B 00", "i2c 68 w 1C 00"], "{out}");
+    assert_eq!(lines[4], "i2c 68 w 3B | i2c 68 r");
+    // the fake's registers from 0x3B on: 0xABCD, 16000, 0, 0x1234, 0xABCD
+    let g = 9.80665 / 16384.0;
+    let want = format!(
+        "{:.4} {:.4} {:.4} {:.4} {:.6}",
+        -21555.0 * g,
+        16000.0 * g,
+        0.0,
+        4660.0 / 340.0 + 36.53,
+        -21555.0 * std::f64::consts::PI / 180.0 / 131.0
+    );
+    assert_eq!(lines.last().unwrap(), &want, "{out}");
+}

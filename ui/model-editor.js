@@ -1984,6 +1984,11 @@
       if (v !== undefined && (s.trim() === "" || !Number.isInteger(v) || v < 0 || v > (k === "address" ? 0x77 : 255))) throw new Error(k === "address" ? "0x08 to 0x77" : "0 to 255, such as 0x01");
       mutate(() => setOrDelete(b, k, v));
     }, { hint: PARAM_HINT[k], placeholder: opt ? "none" : undefined });
+    const presets = window.NumeraDevices ? window.NumeraDevices.forType(b.type) : [];
+    if (presets.length) {
+      field(box, "Device", window.NumeraDevices.match(b)?.id || "", (v) => { if (v) mutate(() => { window.NumeraDevices.apply(b, v); prune(d); }); },
+        { options: [["", "own settings"], ...presets.map((p) => [p.id, p.label])], hint: "fills in the address, set-up, register and signals of a common chip" });
+    }
     if (b.type.startsWith("i2c_")) { hex("address", "Address"); hex("register", "Register", true); }
     else {
       if (!boards) loadBoards();
@@ -2068,6 +2073,10 @@
     field(box, "CAN bit rate", String(t.can_bitrate ?? 500000), (v) => set("can_bitrate", 500000)(+v), { options: [125000, 250000, 500000, 1000000].map((r) => [String(r), `${r / 1000} kbit/s`]) });
     if (bd.can_pins.length) field(box, "CAN pins (RX/TX)", t.can_pins || bd.can_pins[0], set("can_pins", bd.can_pins[0]), { options: bd.can_pins.map((p) => [p, p]) });
     field(box, "CAN loopback", t.can_loopback ? "yes" : "no", (v) => mutate(() => setOrDelete(t, "can_loopback", v === "yes" ? true : undefined)), { options: [["no", "no"], ["yes", "yes: connected to itself, for tests without a bus"]] });
+    if (t.board === "raspberry_pi_4" || desktop) {
+      field(box, "CAN FD", t.can_fd ? "yes" : "no", (v) => mutate(() => { setOrDelete(t, "can_fd", v === "yes" ? true : undefined); if (v !== "yes") delete t.can_data_bitrate; }), { options: [["no", "no: classic CAN, 8 bytes"], ["yes", "yes: up to 64 bytes"]] });
+      if (t.can_fd) field(box, "CAN FD data bit rate", String(t.can_data_bitrate ?? 2000000), (v) => set("can_data_bitrate", 2000000)(+v), { options: [1000000, 2000000, 4000000, 5000000, 8000000].map((r) => [String(r), `${r / 1e6} Mbit/s`]) });
+    }
   }
 
   /** Properties of script and chart blocks. */
