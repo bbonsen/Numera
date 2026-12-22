@@ -75,7 +75,45 @@
     return !!last && compareVersions(current, last) > 0;
   }
 
-  const api = { checkAtStart, progressText, resultText, compareVersions, releasesBetween, updatedSince };
+  /**
+   * Release notes (GitHub Markdown) as blocks to show: { kind: "h" | "li" | "p" | "hr", spans }
+   * with spans { text, strong?, code? }. Only headings, bullets, paragraphs, rules, **bold**
+   * and `code` are kept; links keep their text, images and HTML tags their text or nothing.
+   * The dialog builds elements from these, so the notes never become HTML.
+   */
+  function noteBlocks(md) {
+    const spans = (line) => {
+      const t = line
+        .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+        .replace(/<\/?[a-z][^>]*>/gi, "");
+      const out = [];
+      const re = /\*\*([^*]+)\*\*|__([^_]+)__|`([^`]+)`/g;
+      let at = 0, m;
+      while ((m = re.exec(t))) {
+        if (m.index > at) out.push({ text: t.slice(at, m.index) });
+        out.push(m[3] !== undefined ? { text: m[3], code: true } : { text: m[1] ?? m[2], strong: true });
+        at = re.lastIndex;
+      }
+      if (at < t.length) out.push({ text: t.slice(at) });
+      return out;
+    };
+    const blocks = [];
+    let para = null;
+    for (const raw of String(md || "").replace(/\r/g, "").split("\n")) {
+      const line = raw.trim();
+      let m;
+      if (!line) para = null;
+      else if (/^(-{3,}|\*{3,}|_{3,}|─+)$/.test(line)) { blocks.push({ kind: "hr" }); para = null; }
+      else if ((m = /^#{1,6}\s+(.*)$/.exec(line))) { blocks.push({ kind: "h", spans: spans(m[1].replace(/\s*#+$/, "")) }); para = null; }
+      else if ((m = /^(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line))) { para = { kind: "li", text: m[1] }; blocks.push(para); }
+      else if (para) para.text += " " + line; // a wrapped line goes on with its paragraph or bullet
+      else { para = { kind: "p", text: line }; blocks.push(para); }
+    }
+    return blocks.map((b) => (b.text !== undefined ? { kind: b.kind, spans: spans(b.text) } : b));
+  }
+
+  const api = { checkAtStart, progressText, resultText, compareVersions, releasesBetween, updatedSince, noteBlocks };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
     return;
@@ -84,6 +122,24 @@
   const TAURI = root.__TAURI__;
   const invoke = (cmd, args) => TAURI.core.invoke(cmd, args);
   let open = null; // the dialog, while it is shown
+
+  /** Fills `el` with release notes: elements built from noteBlocks, text only. */
+  function showNotes(el, md) {
+    el.textContent = "";
+    let list = null;
+    for (const b of noteBlocks(md)) {
+      if (b.kind !== "li") list = null;
+      if (b.kind === "hr") { el.appendChild(document.createElement("hr")); continue; }
+      const e = document.createElement(b.kind === "h" ? "h4" : b.kind);
+      for (const s of b.spans) {
+        const t = document.createTextNode(s.text);
+        if (s.strong || s.code) e.appendChild(document.createElement(s.code ? "code" : "strong")).appendChild(t);
+        else e.appendChild(t);
+      }
+      if (b.kind === "li") (list ||= el.appendChild(document.createElement("ul"))).appendChild(e);
+      else el.appendChild(e);
+    }
+  }
 
   function show(r) {
     if (open) return;
@@ -94,7 +150,7 @@
     d.querySelector("h3").textContent = `Numera ${r.version} is available`;
     d.querySelector("p.muted").textContent = `You have ${r.current}. What is new:`;
     // the notes are shown as text, never as HTML
-    d.querySelector(".update-notes").textContent = (r.notes || "").trim() || "No release notes.";
+    showNotes(d.querySelector(".update-notes"), (r.notes || "").trim() || "No release notes.");
     if (r.note) d.querySelector(".update-status").insertAdjacentElement("beforebegin", Object.assign(document.createElement("p"), { className: "hint", textContent: r.note }));
     const status = d.querySelector(".update-status");
     const install = d.querySelector("button.primary");
@@ -169,10 +225,10 @@
     d.querySelector("p.muted").textContent = from
       ? list.length > 1 ? `Updated from ${from}. What changed in the ${list.length} versions since:` : `Updated from ${from}. What is new:`
       : "";
-    // plain text, newest version first
-    d.querySelector(".update-notes").textContent = list.length
-      ? list.map((r) => `${r.name || "Numera " + r.tag_name.replace(/^v/, "")}\n\n${(r.body || "No release notes.").trim()}`).join("\n\n────────\n\n")
-      : `The release notes could not be loaded. They are at ${RELEASES_PAGE}.`;
+    // newest version first, as text (showNotes)
+    showNotes(d.querySelector(".update-notes"), list.length
+      ? list.map((r) => `# ${r.name || "Numera " + r.tag_name.replace(/^v/, "")}\n\n${(r.body || "No release notes.").trim()}`).join("\n\n---\n\n")
+      : `The release notes could not be loaded. They are at ${RELEASES_PAGE}.`);
     d.addEventListener("close", () => d.remove());
     document.body.appendChild(d);
     d.showModal();

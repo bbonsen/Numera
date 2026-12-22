@@ -77,6 +77,18 @@
         "role": "Viewer",
         "rank": "Alternate"
       }
-    ]
+    ],
+    "resources": {
+      "icons/documents/nmd.ico": "documents/nmd.ico",
+      "icons/documents/nm.ico": "documents/nm.ico",
+      "icons/documents/nsim.ico": "documents/nsim.ico",
+      "icons/documents/nblock.ico": "documents/nblock.ico",
+      "icons/documents/fmu.ico": "documents/fmu.ico"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "bundle/windows-hooks.nsh"
+      }
+    }
   }
 }

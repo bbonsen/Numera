@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "icons/documents/nmd.icns": "nmd.icns",
+      "icons/documents/nm.icns": "nm.icns",
+      "icons/documents/nsim.icns": "nsim.icns",
+      "icons/documents/nblock.icns": "nblock.icns",
+      "icons/documents/mo.icns": "mo.icns",
+      "icons/documents/fmu.icns": "fmu.icns"
+    }
+  }
+}

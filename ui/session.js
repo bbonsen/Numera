@@ -3,8 +3,9 @@
 // - the main window's place and size on this screen, and whether it was maximized;
 // - the block diagrams that were open (each in its tab, the one in front last), and whether
 //   the simulation view was showing.
-// app.js calls `remember()` when the window closes or an update restarts the app, and
-// `restore()` once the notebooks are open. Unsaved diagrams come back through the recovery
+// It is kept every few seconds while it changes, since a Dock quit, a logout or a crash ends
+// the app without closing the window; app.js also calls `remember()` when the window closes
+// or an update restarts the app, and `restore()` once the notebooks are open. Unsaved diagrams come back through the recovery
 // copies instead. The plain helpers are exported for ui/tests/session.test.mjs.
 (function (root) {
   "use strict";
@@ -50,9 +51,15 @@
     } catch {}
   };
 
+  let restored = false; // nothing to keep before restore() has reopened the last session
+  let last = "";
   function remember() {
+    if (!restored) return;
     const copy = root.ModelView?.awayCopy?.() || root.NumeraModelEditor?.copy?.();
-    write(snapshot(copy, document.body.dataset.view));
+    const s = JSON.stringify(snapshot(copy, document.body.dataset.view));
+    if (s === last) return;
+    last = s;
+    write(JSON.parse(s));
   }
 
   async function restore() {
@@ -63,6 +70,8 @@
       } catch {} // moved or deleted since: nothing to reopen
     }
     if ((s.models || []).length && s.view !== "model") root.ModelView.show("notebook");
+    restored = true;
+    if (TAURI) setInterval(remember, 3000);
   }
 
   // ---- the main window

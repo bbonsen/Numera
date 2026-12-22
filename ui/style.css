@@ -674,12 +674,13 @@ button.icon-btn.primary:hover { background: var(--accent); color: #fff; filter: 
 
 /* the update dialog (updates.js) */
 .update-dialog { width: min(520px, 94vw); }
-.update-dialog .update-notes { max-height: 45vh; overflow: auto; white-space: pre-wrap; font: 12.5px/1.45 var(--sans); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+.update-dialog .update-notes { max-height: 45vh; overflow: auto; font: 12.5px/1.45 var(--sans); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; overflow-wrap: anywhere; }
+.update-dialog .update-notes h4 { margin: 10px 0 4px; font-size: 13px; }
+.update-dialog .update-notes h4:first-child { margin-top: 2px; }
+.update-dialog .update-notes p { margin: 4px 0; }
+.update-dialog .update-notes ul { margin: 4px 0; padding-left: 18px; }
+.update-dialog .update-notes li { margin: 3px 0; }
+.update-dialog .update-notes code { font: 11.5px var(--mono); }
+.update-dialog .update-notes hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
 .update-dialog .update-status { min-height: 1.4em; margin: 0; }
 .update-dialog .muted { color: var(--muted); margin: 0; }
-/* an FMU opened from the system (open-files.js) */
-.fmu-dialog { width: min(560px, 94vw); }
-.fmu-dialog p { margin: 0; }
-.fmu-dialog .muted { color: var(--muted); }
-.fmu-dialog .fmu-params { max-height: 30vh; overflow: auto; }
-.fmu-dialog .fmu-params ul { margin: 4px 0 0; padding-left: 18px; }

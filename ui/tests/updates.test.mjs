@@ -69,3 +69,16 @@ test("What's New follows an update only", () => {
   assert.equal(U.updatedSince("0.7.0", "0.8.0"), true);
   assert.equal(U.updatedSince("0.9.0", "0.8.0"), false); // went back by hand
 });
+
+test("release notes: headings, bullets, bold and code, never HTML", () => {
+  const md = "## What's new\r\n\r\n**Fixes from an outside review**\nAn independent review found\n45 bugs.\n\n- **Control toolbox:** `bode` and [docs](https://x)\n  wraps on\n* second <b>item</b>\n\n---\n1. numbered ![pic](a.png)";
+  const b = U.noteBlocks(md);
+  assert.deepEqual(b.map((x) => x.kind), ["h", "p", "li", "li", "hr", "li"]);
+  assert.deepEqual(b[0].spans, [{ text: "What's new" }]);
+  assert.deepEqual(b[1].spans, [{ text: "Fixes from an outside review", strong: true }, { text: " An independent review found 45 bugs." }]);
+  assert.deepEqual(b[2].spans, [{ text: "Control toolbox:", strong: true }, { text: " " }, { text: "bode", code: true }, { text: " and docs wraps on" }]);
+  assert.deepEqual(b[3].spans, [{ text: "second item" }]);
+  assert.deepEqual(b[5].spans, [{ text: "numbered pic" }]);
+  assert.deepEqual(U.noteBlocks(""), []);
+  assert.deepEqual(U.noteBlocks("<script>alert(1)</script>plain").map((x) => x.spans), [[{ text: "alert(1)plain" }]]);
+});

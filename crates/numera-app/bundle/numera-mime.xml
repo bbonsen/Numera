@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- File types of the Numera desktop app (.deb and .rpm, tauri.linux.conf.json): names, globs and
+     document icons (icons/documents). .mo has a low weight, so gettext translations stay
+     gettext's. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="text/x-numera-notebook">
+    <comment>Numera notebook</comment>
+    <icon name="text-x-numera-notebook"/>
+    <glob pattern="*.nmd"/>
+  </mime-type>
+  <mime-type type="text/x-numera-script">
+    <comment>Numera script</comment>
+    <icon name="text-x-numera-script"/>
+    <glob pattern="*.nm"/>
+  </mime-type>
+  <mime-type type="application/x-numera-sim">
+    <comment>Numera simulation model</comment>
+    <icon name="application-x-numera-sim"/>
+    <glob pattern="*.nsim"/>
+  </mime-type>
+  <mime-type type="application/x-numera-block">
+    <comment>Numera library block</comment>
+    <icon name="application-x-numera-block"/>
+    <glob pattern="*.nblock"/>
+  </mime-type>
+  <mime-type type="text/x-modelica">
+    <comment>Modelica model</comment>
+    <icon name="text-x-modelica"/>
+    <glob pattern="*.mo" weight="30"/>
+  </mime-type>
+  <mime-type type="application/x-fmu">
+    <comment>Functional Mock-up Unit</comment>
+    <icon name="application-x-fmu"/>
+    <glob pattern="*.fmu"/>
+  </mime-type>
+</mime-info>

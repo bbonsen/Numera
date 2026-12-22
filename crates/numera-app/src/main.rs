@@ -128,6 +128,18 @@ fn queue_opened(app: &tauri::AppHandle, paths: impl IntoIterator<Item = String>)
     let _ = app.emit_to("main", "files-opened", ());
 }
 
+/// The files a launch asks to open: its arguments (the program itself first) that name a file,
+/// relative ones taken from `cwd`, the folder it was started in.
+fn launch_files(args: &[String], cwd: &std::path::Path) -> Vec<String> {
+    args.iter()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .map(|a| cwd.join(a))
+        .filter(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
 #[tauri::command]
 fn take_opened_files(state: tauri::State<'_, OpenedFiles>) -> Vec<String> {
     std::mem::take(&mut *state.0.lock().unwrap_or_else(|e| e.into_inner()))
@@ -320,6 +332,10 @@ const CHECK_UPDATES: &str = "update:check";
 const WHATS_NEW: &str = "update:whats-new";
 
 /// View menu items for the block diagram.
+/// Quit on macOS: the standard item ends the app at once (tao has no
+/// applicationShouldTerminate), past the unsaved-work question and the session that
+/// ui/app.js keeps when the main window closes; this one closes the main window instead.
+const QUIT: &str = "app:quit";
 const TOGGLE_VIEW: &str = "view:toggle";
 const SEPARATE_MODEL: &str = "view:model-window";
 
@@ -346,6 +362,16 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         add(&menu_item(app, "", CHECK_UPDATES, "Check for Updates…", None)?)?;
         if has_items {
             add(&PredefinedMenuItem::separator(app)?)?;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(m) = menu.items()?.first().and_then(|m| m.as_submenu().cloned()) {
+        let items = m.items()?;
+        let is_quit = |i: &tauri::menu::MenuItemKind<tauri::Wry>| i.as_predefined_menuitem().is_some_and(|p| p.text().is_ok_and(|t| t.starts_with("Quit")));
+        if let Some(at) = items.iter().position(is_quit) {
+            m.remove_at(at)?;
+            m.insert(&menu_item(app, "", QUIT, &format!("Quit {}", app.package_info().name), Some("CmdOrCtrl+Q"))?, at)?;
         }
     }
 
@@ -418,6 +444,17 @@ fn main() {
         }
     }
     tauri::Builder::default()
+        // A second start (Windows and Linux open a double-clicked file that way; also
+        // `numera-app file.nm` while it runs) hands its files to this one and ends; macOS
+        // sends them as RunEvent::Opened instead. First, so it runs before anything else.
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            queue_opened(app, launch_files(&args, std::path::Path::new(&cwd)));
+            if let Some(main) = app.get_webview_window("main") {
+                let _ = main.unminimize();
+                let _ = main.show();
+                let _ = main.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
@@ -464,6 +501,11 @@ fn main() {
                 let _ = app.emit_to("main", "check-updates", ());
             } else if id == WHATS_NEW {
                 let _ = app.emit_to("main", "whats-new", ());
+            } else if id == QUIT {
+                match app.get_webview_window("main") {
+                    Some(main) => drop(main.close()),
+                    None => app.exit(0),
+                }
             }
         })
         .manage(spawn_kernel())
@@ -471,15 +513,15 @@ fn main() {
         .manage(updates::Pending::default())
         .setup(|app| {
             // Windows and Linux pass the files to open as arguments
-            let files: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-') && std::path::Path::new(a).is_file()).collect();
-            queue_opened(app.handle(), files);
+            let args: Vec<String> = std::env::args().collect();
+            queue_opened(app.handle(), launch_files(&args, &std::env::current_dir().unwrap_or_default()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![kernel, open_external, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window, take_opened_files, updates::update_check, updates::update_download, updates::update_install, updates::update_support])
         .build(tauri::generate_context!())
         .expect("error while starting Numera")
         .run(|_app, _event| {
-            // Quit (⌘Q) goes through the main window's close request, which asks about
+            // Quit (⌘Q; on macOS the QUIT menu item) goes through the main window's close request, which asks about
             // unsaved work (ui/app.js); the window, once closed, ends the app with a code
             // one arm and the catch-all outside macOS
             #[allow(clippy::single_match)]
@@ -502,6 +544,21 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_launch_opens_the_files_it_names() {
+        let dir = std::env::temp_dir().join(format!("numera-launch-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.nm"), "").unwrap();
+        std::fs::write(dir.join("sub/b.nsim"), "").unwrap();
+        let abs = dir.join("sub/b.nsim").to_string_lossy().into_owned();
+        let args: Vec<String> = ["numera-app", "a.nm", "--flag", "missing.nm", "sub", &abs].iter().map(|s| s.to_string()).collect();
+        let got = super::launch_files(&args, &dir);
+        assert_eq!(got, vec![dir.join("a.nm").to_string_lossy().into_owned(), abs]);
+        // the program itself is never a file to open
+        assert!(super::launch_files(&args[..1], &dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn help_menu_lists_every_guide() {
         let js = include_str!("../../../ui/help.js");

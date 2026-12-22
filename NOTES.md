@@ -97,12 +97,20 @@ The installers register `.nmd`, `.nm`, `.nsim` and `.nblock` (Numera opens them 
 double-click) and `.mo` and `.fmu` (Numera is offered in Open With; on macOS it never claims to
 own them). On Windows the installer makes the app the default program of every type it lists,
 so `.mo`, which is also gettext's compiled translations, is left out there
-(`crates/numera-app/tauri.windows.conf.json`, the same list without it). A `.mo` is imported
-with `importmodelica` into a new block diagram next to it (`motor.nsim`, or `motor-2.nsim`; never
-overwritten); an `.fmu` shows its description and offers a new block diagram with an FMU block
-that uses it. Documents show the app's icon: Tauri has no setting for an icon per file type.
+(`crates/numera-app/tauri.windows.conf.json`, the same list without it). A `.mo` or `.fmu`
+opens the same way from a double-click, the Files tab, Open… and Open Recent: the kernel's
+`import_model` makes an unsaved block diagram (the Modelica model's blocks, or an FMU block
+with a constant at each input and a scope at each output, ready to run), and nothing is
+written until you save it (Save suggests `motor.nsim` beside the file); the FMU's description
+is in the block's properties. Each file type has its own document icon (`icons/documents`,
+drawn by `scripts/document-icons.py`): on macOS through `crates/numera-app/Info.plist`, on
+Windows through an installer hook (`bundle/windows-hooks.nsh`), on Linux through a
+shared-mime-info file in the `.deb` and `.rpm` (`bundle/numera-mime.xml`); the AppImage has none.
+Only one copy of the app runs: opening a file while it runs (a double-click, or
+`numera-app file.nm`) hands the file to the running app and brings its window to the front.
 The open notebooks and scripts, the open block diagrams and the simulation view, and the main
-window's place, size and maximized state come back at the next start (`ui/session.js`).
+window's place, size and maximized state come back at the next start (`ui/session.js`, kept
+every few seconds, so also after a crash or a quit from the Dock).
 
 ### Desktop app
 
