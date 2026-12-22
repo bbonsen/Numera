@@ -193,6 +193,5 @@ fn classes_defined_in_the_running_code() {
     assert!(matches!(it.get_var("r4"), Some(Value::Cell(c)) if c.numel() == 1));
     let e = err("classdef W\n  properties\n    a\n  end\nend\nW(1)");
     assert!(e.contains("no constructor"), "{e}");
-    let e = err("classdef E\n  events\n    Changed\n  end\nend");
-    assert!(e.contains("not supported yet"), "{e}");
+    // events blocks work since round 8 (tests/language_round8.rs)
 }

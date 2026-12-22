@@ -975,7 +975,17 @@ impl<'a> Reader<'a> {
             if let Some(nrows) = attr_num("MATLAB_sparse") {
                 return self.sparse(&members, nrows as usize, class.as_deref() == Some("logical"));
             }
-            return self.group(members, class.is_some());
+            // an object Numera saved: a struct tagged with its class (never a table)
+            if let Some(c) = attr_text("NUMERA_class") {
+                return Ok(match self.group(members, class.is_some(), false)? {
+                    Read_::Val(Value::Struct(mut st)) => {
+                        Rc::make_mut(&mut st).class = Some(Rc::from(c.as_str()));
+                        Read_::Val(Value::Struct(st))
+                    }
+                    other => other,
+                });
+            }
+            return self.group(members, class.is_some(), true);
         }
         let (dims, t, raw) = self.f.dataset(&msgs)?;
         if attr_num("MATLAB_empty").is_some_and(|x| x != 0.0) {
@@ -1114,7 +1124,7 @@ impl<'a> Reader<'a> {
 
     /// A group as a struct; a MATLAB struct of equal-length column vectors as a table
     /// (how tables are saved). Struct arrays (fields of references) become struct arrays.
-    fn group(&mut self, members: Vec<(String, u64)>, matlab: bool) -> Result<Read_> {
+    fn group(&mut self, members: Vec<(String, u64)>, matlab: bool, table_ok: bool) -> Result<Read_> {
         let mut fields = Vec::new();
         let mut arrays: Vec<(String, Vec<Value>, Vec<usize>)> = Vec::new();
         for (name, addr) in members {
@@ -1157,7 +1167,7 @@ impl<'a> Reader<'a> {
             let st = StructArray { nd: Vec::new(), class: None, rows: shape[0], cols: n / shape[0].max(1), fields: names, elems };
             return Ok(Read_::Val(numera_core::containers::struct_val(st.with_dims(&shape))));
         }
-        if matlab && !fields.is_empty() {
+        if matlab && table_ok && !fields.is_empty() {
             let cols: Option<Vec<Column>> = fields.iter().map(|(_, v)| column_of(v)).collect();
             if let Some(cols) = cols {
                 let len = cols[0].len();
@@ -1306,6 +1316,18 @@ fn class_attr(class: &str) -> Vec<u8> {
     attr("MATLAB_class", t, &[], class.as_bytes().to_vec())
 }
 
+/// A struct's attributes: MATLAB_class "struct", and for an object of a user class its
+/// class as NUMERA_class (MATLAB reads it as a plain struct; Numera gives the object back).
+fn struct_attrs(s: &StructArray) -> Vec<Vec<u8>> {
+    let mut a = vec![class_attr("struct")];
+    if let Some(c) = &s.class {
+        let mut t = vec![0x13, 0, 0, 0];
+        t.extend((c.len() as u32).to_le_bytes());
+        a.push(attr("NUMERA_class", t, &[], c.as_bytes().to_vec()));
+    }
+    a
+}
+
 fn int_attr(name: &str, v: i32) -> Vec<u8> {
     attr(name, dt_uint(4, true), &[], v.to_le_bytes().to_vec())
 }
@@ -1406,16 +1428,16 @@ fn node(v: &Value) -> Option<Node> {
         },
         Value::Struct(s) if s.rows * s.cols == 1 => Node::Group {
             members: s.fields.iter().zip(&s.elems[0]).map(|(n, v)| node(v).map(|x| (identifier(n), x))).collect::<Option<_>>()?,
-            attrs: vec![class_attr("struct")],
+            attrs: struct_attrs(s),
         },
         // a struct array: each field a dataset of references, one per element, as MATLAB writes it
-        Value::Struct(s) if s.class.is_none() && s.numel() > 1 => {
+        Value::Struct(s) if s.numel() > 1 => {
             let dims: Vec<u64> = s.dims().iter().rev().map(|&d| d as u64).collect();
             Node::Group {
                 members: (0..s.fields.len())
                     .map(|k| Some((identifier(&s.fields[k]), Node::Refs { dims: dims.clone(), items: s.elems.iter().map(|e| node(&e[k])).collect::<Option<_>>()?, attrs: vec![] })))
                     .collect::<Option<_>>()?,
-                attrs: vec![class_attr("struct")],
+                attrs: struct_attrs(s),
             }
         }
         _ => return None,

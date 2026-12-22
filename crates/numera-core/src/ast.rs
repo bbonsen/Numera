@@ -124,6 +124,8 @@ pub struct ClassDef {
     pub enums: Vec<(String, Vec<Expr>)>,
     /// Static methods declared by signature, defined in their own files (`@Name` folder).
     pub declared_static: Vec<String>,
+    /// The names in `events` blocks.
+    pub events: Vec<String>,
 }
 
 /// Who may get or set a property, or call a method.

@@ -464,7 +464,7 @@ impl Parser {
                 }
             }
         }
-        let mut class = ClassDef { name, supers, props: Vec::new(), methods: Vec::new(), statics: Vec::new(), method_access: Vec::new(), enums: Vec::new(), declared_static: Vec::new() };
+        let mut class = ClassDef { name, supers, props: Vec::new(), methods: Vec::new(), statics: Vec::new(), method_access: Vec::new(), enums: Vec::new(), declared_static: Vec::new(), events: Vec::new() };
         // functions inside a class always end with `end`
         let open = std::mem::replace(&mut self.open_functions, false);
         let r = self.class_body(&mut class);
@@ -593,9 +593,21 @@ impl Parser {
                         class.enums.push((name, args));
                     }
                 }
-                Some(w @ "events") => {
-                    let w = w.to_string();
-                    return Err(self.err(&format!("`{w}` blocks in a classdef are not supported yet")));
+                Some("events") => {
+                    self.next();
+                    self.attributes()?;
+                    loop {
+                        self.skip_separators();
+                        if self.peek_ident() == Some("end") {
+                            self.next();
+                            break;
+                        }
+                        if self.peek() == &Tok::Eof {
+                            return Err(self.err("Missing `end` to close the events block"));
+                        }
+                        let name = self.ident()?;
+                        class.events.push(name);
+                    }
                 }
                 _ if self.peek() == &Tok::Eof => return Err(self.err("Missing `end` to close the classdef")),
                 _ => return Err(self.err("A classdef holds properties and methods blocks").hint("e.g. properties, x = 0, end")),

@@ -328,6 +328,11 @@ pub fn cat2d<T: Clone>(rows: Vec<Vec<(usize, usize, Vec<T>)>>) -> Result<(usize,
 
 /// `[a, b; c, d]` where some values are cell or struct arrays.
 pub fn concat(rows: Vec<Vec<Value>>) -> Result<Value> {
+    // handle objects join as arrays of handles
+    if rows.iter().flatten().any(crate::classes::is_user_handle) {
+        let rows = rows.into_iter().map(|r| r.into_iter().map(crate::classes::handle_form).collect()).collect();
+        return concat(rows).map(crate::classes::from_handle_form);
+    }
     let is_empty_num = |v: &Value| matches!(v, Value::Num(m) if m.is_empty());
     if rows.iter().flatten().any(|v| matches!(v, Value::Cell(_))) {
         let blocks = rows
@@ -470,8 +475,8 @@ fn map_elements(
     let mut outs: Vec<Vec<Value>> = vec![Vec::with_capacity(n); nout];
     for k in 0..n {
         let r = match f {
-            Value::Func(func) => it.call_function(func, elem(k), nout)?,
-            Value::Str(name) | Value::Char(name) => it.call_named(name, elem(k), nout)?,
+            Value::Func(func) => it.call_function(func, elem(k).into_iter().map(crate::classes::from_handle_form).collect(), nout)?,
+            Value::Str(name) | Value::Char(name) => it.call_named(name, elem(k).into_iter().map(crate::classes::from_handle_form).collect(), nout)?,
             v => return Err(Error::msg(format!("the first argument must be a function handle, got a {}", v.type_name())).hint("e.g. cellfun(@numel, c)")),
         };
         if r.len() < nout {
@@ -758,6 +763,9 @@ struct Elems {
 impl Elems {
     /// The positions standing for `v` (from 1), or an error for a value that cannot join.
     fn add(&mut self, name: &str, v: &Value) -> Result<Value> {
+        if crate::classes::is_user_handle(v) {
+            return self.add(name, &crate::classes::handle_form(v.clone()));
+        }
         let start;
         let dims = v.dims();
         match v {
@@ -801,7 +809,7 @@ impl Elems {
         let pick = |p: f64| p as usize - 1;
         if let Some((fields, elems)) = self.structs {
             let elems = pos.data.iter().map(|&p| elems[pick(p)].clone()).collect();
-            return Ok(struct_val(StructArray { nd: Vec::new(), class: self.class, rows: pos.rows, cols: pos.cols, fields, elems }.with_dims(&d)));
+            return Ok(crate::classes::from_handle_form(struct_val(StructArray { nd: Vec::new(), class: self.class, rows: pos.rows, cols: pos.cols, fields, elems }.with_dims(&d))));
         }
         let cells = self.cells.unwrap_or_default();
         Ok(cell_val(CellArray::nd(&d, pos.data.iter().map(|&p| cells[pick(p)].clone()).collect())))
@@ -818,7 +826,7 @@ pub(crate) fn wrap_shapes(it: &mut Interpreter) {
             let cat = matches!(name, "cat" | "horzcat" | "vertcat");
             // the array is the first argument; for the cat family every one after the dimension
             let data = |i: usize| if cat { !(name == "cat" && i == 0) } else { i == 0 };
-            if !a.iter().enumerate().any(|(i, v)| data(i) && matches!(v, Value::Cell(_) | Value::Struct(_))) {
+            if !a.iter().enumerate().any(|(i, v)| data(i) && (matches!(v, Value::Cell(_) | Value::Struct(_)) || crate::classes::is_user_handle(v))) {
                 return orig(it, a, nargout);
             }
             let mut elems = Elems::default();
