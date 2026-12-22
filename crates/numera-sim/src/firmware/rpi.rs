@@ -836,7 +836,12 @@ void board_write_duty(unsigned k, double duty)
 const BOARD_C_INIT: &str = r#"
 /* The outputs' safe values, at the start, at the end and in the fault state. Weak: a function
  * of the same name in your own code replaces it. */
+#if defined(_WIN32)
+/* (a host build on Windows only, for tests: PE/COFF has no usable weak definitions) */
+void board_safe_outputs(void)
+#else
 __attribute__((weak)) void board_safe_outputs(void)
+#endif
 {
 @k@@safe_out@@safe_pwm@}
 

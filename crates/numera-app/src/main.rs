@@ -465,17 +465,21 @@ fn main() {
         .run(|_app, _event| {
             // Quit (⌘Q) goes through the main window's close request, which asks about
             // unsaved work (ui/app.js); the window, once closed, ends the app with a code
-            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &_event {
-                if let Some(main) = _app.get_webview_window("main") {
-                    api.prevent_exit();
-                    let _ = main.close();
-                    return;
+            // one arm and the catch-all outside macOS
+            #[allow(clippy::single_match)]
+            match _event {
+                tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+                    if let Some(main) = _app.get_webview_window("main") {
+                        api.prevent_exit();
+                        let _ = main.close();
+                    }
                 }
-            }
-            // macOS hands over double-clicked files as an event
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            if let tauri::RunEvent::Opened { urls } = _event {
-                queue_opened(_app, urls.into_iter().filter_map(|u| u.to_file_path().ok()).map(|p| p.to_string_lossy().into_owned()));
+                // macOS hands over double-clicked files as an event
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                tauri::RunEvent::Opened { urls } => {
+                    queue_opened(_app, urls.into_iter().filter_map(|u| u.to_file_path().ok()).map(|p| p.to_string_lossy().into_owned()));
+                }
+                _ => {}
             }
         });
 }

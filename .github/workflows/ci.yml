@@ -123,6 +123,9 @@ jobs:
   octave:
     name: Compare with GNU Octave
     runs-on: ubuntu-latest
+    # Reports only until the corpus is adjusted to Octave 8: in its first run 15 of 19 snippets
+    # matched; in the other four Octave stops at a function it lacks, or prints NA for NaN.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: GNU Octave
