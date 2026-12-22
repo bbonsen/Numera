@@ -87,39 +87,280 @@ pub fn pdsolve(eq: &Expr, bcs: &[Expr]) -> Result<PdeSolution, String> {
     let lambda = Expr::sym(&fresh_name("lambda", &used));
     let (c1, c2, c3, c4) = (Expr::sym("C1"), Expr::sym("C2"), Expr::sym("C3"), Expr::sym("C4"));
 
+    // conditions in t (u(x, t0) == f(x), ∂u/∂t(x, t0) == g(x)) and in x (at the two ends)
+    let (tconds, xconds) = split_conditions(bcs, &name, &x, &t)?;
+    if !tconds.is_empty() && xconds.is_empty() {
+        return Err(format!("conditions in {t} need homogeneous boundary conditions at both ends in {x} too, such as {name}(0, {t}) == 0 and {name}(L, {t}) == 0"));
+    }
     // eigenvalues from the boundary conditions
-    let modes = if bcs.is_empty() { None } else { Some(eigen_modes(bcs, &name, &x, &t, &p1, &used)?) };
+    let modes = if xconds.is_empty() { None } else { Some(eigen_modes(&xconds, &name, &x, &t, &p1, &used)?) };
 
     // X: P(∂ₓ)X = μX with μ = p0 − p2λ² − p1²/(4p2), so the roots are −p1/(2p2) ± iλ
     let mu = simplify(&(&p0 - &(&p2 * &lambda.powi(2)) - &(p1.powi(2) / (Expr::int(4) * p2.clone()))));
     let damp = simplify(&(p1.neg() / (Expr::int(2) * p2.clone())));
-    let (xpart, lam, params, conds) = match &modes {
-        None => {
-            let osc = &c1 * &Expr::fun(Func::Cos, &lambda * &x) + &c2 * &Expr::fun(Func::Sin, &lambda * &x);
-            (osc * (damp * x.clone()).exp(), lambda.clone(), vec![lambda.clone()], vec![crate::conditions::symtrue()])
-        }
-        Some((xm, lam, n, cond)) => (xm.clone(), lam.clone(), vec![n.clone()], vec![cond.clone()]),
+    let tq = TimeEq { q1: q1.clone(), q2: q2.clone(), order: qt, t: t.clone() };
+    let Some(m) = modes else {
+        let osc = &c1 * &Expr::fun(Func::Cos, &lambda * &x) + &c2 * &Expr::fun(Func::Sin, &lambda * &x);
+        let (a, b) = tq.basis(&mu);
+        let tpart = &c3 * &a + &c4 * &b;
+        let value = simplify(&(osc * (damp * x.clone()).exp() * tpart));
+        return Ok(PdeSolution { value, parameters: vec![lambda.clone()], conditions: vec![crate::conditions::symtrue()] });
     };
-    let mu = simplify(&subs(&mu, &lambda, &lam));
-    // T: Q(∂ₜ)T + μT = 0; with modes its constants are C1, C2
-    let (k1, k2) = if modes.is_some() { (c1, c2) } else { (c3, c4) };
-    let tpart = if qt == 1 {
-        &k1 * &(simplify(&(mu.neg() / q1)) * t.clone()).exp()
-    } else {
+    let mu = simplify(&subs(&mu, &lambda, &m.lam));
+    if tconds.is_empty() {
+        // T: Q(∂ₜ)T + μT = 0; its constants are C1, C2
+        let (a, b) = tq.basis(&mu);
+        let tpart = if qt == 1 { &c1 * &a } else { &c1 * &a + &c2 * &b };
+        return Ok(PdeSolution { value: simplify(&(&m.xm * &tpart)), parameters: vec![m.n.clone()], conditions: vec![m.cond.clone()] });
+    }
+    if tconds.len() != qt as usize {
+        return Err(format!(
+            "the equation is order {qt} in {t}, so it needs {qt} condition{} in {t} ({name}(x, 0) == f(x){}); {} given",
+            if qt == 1 { "" } else { "s" },
+            if qt == 2 { ", and subs(diff(u, t), t, 0) == g(x) or a value at a second time" } else { "" },
+            tconds.len()
+        ));
+    }
+    let value = fourier_series(&m, &mu, &tq, &tconds, &x)?;
+    Ok(PdeSolution { value, parameters: vec![], conditions: vec![] })
+}
+
+/// A condition in `t`: `∂ᵏu/∂tᵏ(x, t0) == f(x)`.
+struct TimeCondition {
+    t0: Expr,
+    order: u32,
+    f: Expr,
+}
+
+/// Sort the conditions into those in `t` and those at the ends in `x`.
+fn split_conditions(bcs: &[Expr], name: &str, x: &Expr, t: &Expr) -> Result<(Vec<TimeCondition>, Vec<Expr>), String> {
+    let (mut tc, mut xc) = (Vec::new(), Vec::new());
+    for bc in bcs {
+        if let Node::Eq(l, r) = bc.node() {
+            if let Node::Pfun(g, a, k) = l.node() {
+                if **g == *name && a[0] == *x && a[1].free_of(x) && a[1].free_of(t) && k[0] == 0 && k[1] <= 1 {
+                    if !r.free_of(t) || has_unknown(r, name) {
+                        return Err(format!("the condition {bc} must give a function of {x} alone"));
+                    }
+                    tc.push(TimeCondition { t0: a[1].clone(), order: k[1], f: r.clone() });
+                    continue;
+                }
+            }
+        }
+        xc.push(bc.clone());
+    }
+    Ok((tc, xc))
+}
+
+/// `Q(∂ₜ)T + μT = 0` with `Q = q2·∂ₜ² + q1·∂ₜ` (or `q1·∂ₜ` alone).
+struct TimeEq {
+    q1: Expr,
+    q2: Expr,
+    order: u32,
+    t: Expr,
+}
+
+impl TimeEq {
+    /// Two independent solutions (the second is 0 for a first-order equation).
+    fn basis(&self, mu: &Expr) -> (Expr, Expr) {
+        let t = &self.t;
+        if self.order == 1 {
+            return ((simplify(&(mu.neg() / self.q1.clone())) * t.clone()).exp(), Expr::zero());
+        }
         // q2 r² + q1 r + μ = 0: r = α ± √D
-        let alpha = simplify(&(q1.neg() / (Expr::int(2) * q2.clone())));
-        let d = simplify(&(alpha.powi(2) - &mu / &q2));
-        let growth = (&alpha * &t).exp();
+        let alpha = simplify(&(self.q1.neg() / (Expr::int(2) * self.q2.clone())));
+        let d = simplify(&(alpha.powi(2) - mu / &self.q2));
+        let growth = (&alpha * t).exp();
+        if d.is_zero() {
+            return (growth.clone(), growth * t.clone());
+        }
         if let Some(beta) = square_root(&d.neg()) {
-            growth * (&k1 * &Expr::fun(Func::Cos, &beta * &t) + &k2 * &Expr::fun(Func::Sin, &beta * &t))
+            (&growth * &Expr::fun(Func::Cos, &beta * t), growth * Expr::fun(Func::Sin, &beta * t))
         } else if let Some(beta) = square_root(&d) {
-            &k1 * &((&alpha + &beta) * t.clone()).exp() + &k2 * &((&alpha - &beta) * t.clone()).exp()
+            (((&alpha + &beta) * t.clone()).exp(), ((&alpha - &beta) * t.clone()).exp())
         } else {
             let r = d.sqrt();
-            &k1 * &((&alpha + &r) * t.clone()).exp() + &k2 * &((&alpha - &r) * t.clone()).exp()
+            (((&alpha + &r) * t.clone()).exp(), ((&alpha - &r) * t.clone()).exp())
         }
+    }
+
+    /// `T(t)` with the conditions `T^(kⱼ)(t0ⱼ) = cⱼ`.
+    fn fit(&self, mu: &Expr, conds: &[TimeCondition], c: &[Expr]) -> Result<Expr, String> {
+        let (a, b) = self.basis(mu);
+        let at = |f: &Expr, j: usize| simplify(&subs(&crate::calculus::diff_n(f, &self.t, conds[j].order as usize), &self.t, &conds[j].t0));
+        if self.order == 1 {
+            let a0 = at(&a, 0);
+            if a0.is_zero() {
+                return Err("the condition in t cannot be met".into());
+            }
+            return Ok(simplify(&(&c[0] / &a0)) * a);
+        }
+        let (a0, b0, a1, b1) = (at(&a, 0), at(&b, 0), at(&a, 1), at(&b, 1));
+        let det = simplify(&(&a0 * &b1 - &(&b0 * &a1)));
+        if det.is_zero() {
+            return Err("the two conditions in t do not fix the solution (for this mode they are not independent)".into());
+        }
+        let k1 = simplify(&((&c[0] * &b1 - &(&c[1] * &b0)) / det.clone()));
+        let k2 = simplify(&((&a0 * &c[1] - &(&a1 * &c[0])) / det));
+        Ok(&k1 * &a + &k2 * &b)
+    }
+}
+
+/// The coefficients of `f` in the eigenmodes: explicit coefficients for single modes, and a
+/// formula `c(n)` valid from `start` on.
+struct Expansion {
+    explicit: BTreeMap<i128, Expr>,
+    general: Expr,
+    start: i128,
+}
+
+/// `u = Σ cₙ Xₙ(x) Tₙ(t)`: expand each condition in `t` in the eigenfunctions, fit each
+/// mode's `T`, and add up. A sum of finitely many modes is exact; otherwise the tail is a
+/// `symsum` from the first `n` where the general coefficient holds.
+fn fourier_series(m: &Modes, mu: &Expr, tq: &TimeEq, tconds: &[TimeCondition], x: &Expr) -> Result<Expr, String> {
+    // n is an integer ≥ 1 while the coefficients are worked out
+    let name = m.n.as_sym().unwrap().to_string();
+    let saved = crate::assume::get(&name);
+    crate::assume::set(&name, crate::assume::Props { integer: true, ..crate::assume::Props::POSITIVE });
+    let result = (|| {
+        let exps: Vec<Expansion> = tconds.iter().map(|c| expand_in_modes(&c.f, m, x)).collect::<Result<_, _>>()?;
+        let start = exps.iter().map(|e| e.start).max().unwrap_or(m.lowest);
+        let mut ks: Vec<i128> = (m.lowest..start).collect();
+        for e in &exps {
+            ks.extend(e.explicit.keys().filter(|&&k| k >= start));
+        }
+        ks.sort();
+        ks.dedup();
+        let mut out = Vec::new();
+        let mode = |nv: &Expr, c: &[Expr]| -> Result<Expr, String> {
+            if c.iter().all(|v| v.is_zero()) {
+                return Ok(Expr::zero());
+            }
+            let mu_n = simplify(&subs(mu, &m.n, nv));
+            let tpart = tq.fit(&mu_n, tconds, c)?;
+            Ok(simplify(&(subs(&m.xm, &m.n, nv) * tpart)))
+        };
+        for &k in &ks {
+            let kv = Expr::int(k);
+            let c: Vec<Expr> = exps
+                .iter()
+                .map(|e| {
+                    let mut v = e.explicit.get(&k).cloned().unwrap_or_else(Expr::zero);
+                    if k >= e.start {
+                        v = &v + &subs(&e.general, &m.n, &kv);
+                    }
+                    simplify(&v)
+                })
+                .collect();
+            out.push(mode(&kv, &c)?);
+        }
+        let general: Vec<Expr> = exps.iter().map(|e| e.general.clone()).collect();
+        if general.iter().any(|g| !g.is_zero()) {
+            let term = mode(&m.n, &general)?;
+            if !term.is_zero() {
+                out.push(crate::sum::unevaluated(&term, &m.n, &Expr::int(start), &Expr::float(f64::INFINITY)));
+            }
+        }
+        Ok(Expr::add(out))
+    })();
+    crate::assume::set(&name, saved);
+    result
+}
+
+/// Expand `f(x)` in the eigenfunctions `Xₙ`: terms that are single modes are read off, the
+/// rest is projected, `cₙ = ∫ f·Xₙ dx / ∫ Xₙ² dx`. Values of `n` where that formula has a
+/// pole (a mode hidden in a product, such as `x·sin(πx)`) are worked out on their own.
+fn expand_in_modes(f: &Expr, m: &Modes, x: &Expr) -> Result<Expansion, String> {
+    let mut explicit: BTreeMap<i128, Expr> = BTreeMap::new();
+    let mut rest = Vec::new();
+    // the terms as given: expand would rewrite sin(4πx) through sin(πx) and cos(πx)
+    for term in f.terms() {
+        match single_mode(&term, m, x) {
+            Some((k, c)) => {
+                let e = explicit.entry(k).or_insert_with(Expr::zero);
+                *e = simplify(&(&*e + &c));
+            }
+            None => rest.push(term),
+        }
+    }
+    let rest = Expr::add(rest);
+    let mut start = m.lowest;
+    if rest.is_zero() {
+        return Ok(Expansion { explicit, general: Expr::zero(), start });
+    }
+    let project = |nv: &Expr| -> Result<Expr, String> {
+        let xn = subs(&m.xm, &m.n, nv);
+        let num = crate::calculus::definite(&(&rest * &xn), x, &m.a, &m.b)?;
+        let den = crate::calculus::definite(&xn.powi(2), x, &m.a, &m.b)?;
+        Ok(simplify(&(num / den)))
     };
-    Ok(PdeSolution { value: simplify(&(xpart * tpart)), parameters: params, conditions: conds })
+    // the general formula for n ≥ 1, with ∫ Xₙ² = L/2
+    let xn = &m.xm;
+    let integral = crate::calculus::definite(&(&rest * xn), x, &m.a, &m.b).map_err(|e| format!("the coefficients of {rest} in the modes: {e}"))?;
+    let general = simplify(&(Expr::int(2) * integral / m.len.clone()));
+    // poles of the formula at integers n ≥ lowest, and n = 0 (the constant mode)
+    let mut special: Vec<i128> = if m.lowest == 0 { vec![0] } else { vec![] };
+    let (_, den) = crate::algebra::numden(&general);
+    for fac in den.factors() {
+        let base = match fac.node() {
+            Node::Pow(b, _) => b.clone(),
+            _ => fac.clone(),
+        };
+        if base.free_of(&m.n) {
+            continue;
+        }
+        let roots = crate::solve::solve(&Expr::equation(base.clone(), Expr::zero()), &m.n)
+            .map_err(|e| format!("the poles of the coefficient formula {general}: {e}"))?;
+        for r in roots {
+            if let Some(k) = r.as_num().filter(|v| v.is_integer()).and_then(|v| v.as_integer()) {
+                if k >= m.lowest {
+                    special.push(k);
+                }
+            }
+        }
+    }
+    if let Some(&mx) = special.iter().max() {
+        start = mx + 1;
+    }
+    for k in m.lowest..start {
+        let c = project(&Expr::int(k))?;
+        let e = explicit.entry(k).or_insert_with(Expr::zero);
+        *e = simplify(&(&*e + &c));
+    }
+    Ok(Expansion { explicit, general, start })
+}
+
+/// `term = c·Xₖ(x)` for an integer `k` in range: `(k, c)`.
+fn single_mode(term: &Expr, m: &Modes, x: &Expr) -> Option<(i128, Expr)> {
+    if term.free_of(x) {
+        // the constant mode X₀ = 1 of two Neumann ends
+        return (m.lowest == 0).then(|| (0, term.clone()));
+    }
+    let (want, base_arg) = match m.xm.node() {
+        Node::Fun(f, a) => (*f, a.clone()),
+        _ => return None,
+    };
+    for fac in term.factors() {
+        let Node::Fun(f, a) = fac.node() else { continue };
+        if *f != want {
+            continue;
+        }
+        let c = simplify(&(term / &fac));
+        if !c.free_of(x) {
+            return None;
+        }
+        // a = λₖ(x − a0), base_arg = λₙ(x − a0): λ is linear in n
+        let at0 = subs(&base_arg, &m.n, &Expr::zero());
+        let slope = simplify(&(subs(&base_arg, &m.n, &Expr::one()) - at0.clone()));
+        let k = simplify(&((a - &at0) / slope));
+        let k = k.as_num().filter(|v| v.is_integer()).and_then(|v| v.as_integer())?;
+        if k < m.lowest {
+            // sin(−u) = −sin(u), cos(−u) = cos(u)
+            return None;
+        }
+        return Some((k, c));
+    }
+    None
 }
 
 fn has_unknown(e: &Expr, name: &str) -> bool {
@@ -156,9 +397,22 @@ fn square_root(w: &Expr) -> Option<Expr> {
     Some(Expr::mul(out))
 }
 
+/// The eigenfunctions `Xₙ(x)` on `[a, b]`, the eigenvalues `λₙ`, the parameter `n`, the
+/// condition on it and its lowest value.
+struct Modes {
+    xm: Expr,
+    lam: Expr,
+    n: Expr,
+    cond: Expr,
+    a: Expr,
+    b: Expr,
+    len: Expr,
+    lowest: i128,
+}
+
 /// The eigenfunctions in `x` from two homogeneous conditions `u(a, t) == 0` or
-/// `∂u/∂x(a, t) == 0`: `(Xₙ(x), λₙ, n, condition on n)`.
-fn eigen_modes(bcs: &[Expr], name: &str, x: &Expr, t: &Expr, p1: &Expr, used: &[String]) -> Result<(Expr, Expr, Expr, Expr), String> {
+/// `∂u/∂x(a, t) == 0`.
+fn eigen_modes(bcs: &[Expr], name: &str, x: &Expr, t: &Expr, p1: &Expr, used: &[String]) -> Result<Modes, String> {
     if !p1.is_zero() {
         return Err("boundary conditions need an equation without a first derivative in the first variable".into());
     }
@@ -202,7 +456,7 @@ fn eigen_modes(bcs: &[Expr], name: &str, x: &Expr, t: &Expr, p1: &Expr, used: &[
     let arg = simplify(&(&lam * &s));
     let xm = if na { Expr::fun(Func::Cos, arg) } else { Expr::fun(Func::Sin, arg) };
     let cond = all_of(vec![integer_condition(&n), Expr::relation(Cmp::Le, Expr::int(lowest), n.clone())]);
-    Ok((xm, lam, n, cond))
+    Ok(Modes { xm, lam, n, cond, a, b, len, lowest })
 }
 
 #[cfg(test)]

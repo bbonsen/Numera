@@ -542,8 +542,41 @@ pub fn apply(e: &Expr) -> Expr {
     e.map(&mut |x: &Expr| rewrite(x))
 }
 
+/// Whether `e` is an integer under the assumptions: integers, integer symbols, and their
+/// sums, products and nonnegative integer powers.
+pub fn is_integer_valued(e: &Expr) -> bool {
+    match e.node() {
+        Node::Num(n) => n.is_integer(),
+        Node::Sym(s) => get(s).integer,
+        Node::Add(v) | Node::Mul(v) => v.iter().all(is_integer_valued),
+        Node::Pow(b, x) => is_integer_valued(b) && x.as_num().is_some_and(|k| k.is_integer() && !k.is_negative()),
+        _ => false,
+    }
+}
+
+/// `sin(mπ + y) → (-1)^m·sin(y)` and `cos(mπ + y) → (-1)^m·cos(y)` for the terms `mπ` of the
+/// argument with `m` an integer symbol (or a sum or product of them).
+fn integer_pi_shift(f: Func, u: &Expr) -> Option<Expr> {
+    let pi = Expr::pi();
+    let (mut m, mut rest) = (Vec::new(), Vec::new());
+    for t in u.terms() {
+        let k = &t / &pi;
+        if !k.is_constant() && is_integer_valued(&k) {
+            m.push(k);
+        } else {
+            rest.push(t);
+        }
+    }
+    if m.is_empty() {
+        return None;
+    }
+    let sign = Expr::pow(Expr::int(-1), Expr::add(m));
+    Some(sign * Expr::fun(f, Expr::add(rest)))
+}
+
 fn rewrite(e: &Expr) -> Expr {
     match e.node() {
+        Node::Fun(f @ (Func::Sin | Func::Cos), u) => integer_pi_shift(*f, u).unwrap_or_else(|| e.clone()),
         Node::Fun(f @ (Func::Abs | Func::Sign | Func::Heaviside), u) => {
             let Some(r) = range(u) else { return e.clone() };
             match f {

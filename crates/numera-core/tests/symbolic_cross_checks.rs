@@ -166,3 +166,58 @@ fn limits_agree_with_nearby_values() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// Round 4: the exponential and logarithmic cases of the integrator, each checked the same
+/// way (differentiated back), and definite integrals that need the new methods.
+#[test]
+fn elementary_extensions_differentiate_back() {
+    let integrands = [
+        "(x - 1)*exp(x)/x^2",
+        "x*exp(x)/(x + 1)^2",
+        "exp(2*x)*(2*x^2 - 2*x + 1)/x^2",
+        "exp(x)/x - exp(x)/x^2",
+        "exp(x)*log(x) + exp(x)/x",
+        "sin(log(x))",
+        "x*cos(log(x))",
+        "log(x)^2*sin(log(x))/x",
+        "exp(exp(x))*exp(x)",
+        "x/cosh(x)^2",
+        "x*tanh(x)^2",
+        "x/sinh(x)^2",
+        "sinh(x)*exp(x)",
+        "x*asin(x)",
+        "x*acos(x)",
+        "x^3*sqrt(x^2 + 1)",
+        "1/(2 + sin(x))",
+        "1/(1 + sin(x) + cos(x))",
+        "sin(x)/(1 + sin(x))",
+        "1/(3 + 5*cos(2*x))",
+        "atan(exp(x))*exp(x)",
+    ];
+    let mut failed = Vec::new();
+    for s in integrands {
+        let f = e(s);
+        let big_f = calculus::integrate(&f, &x()).unwrap_or_else(|| panic!("no antiderivative of {s}"));
+        match check::antiderivative(&f, &big_f, &x()) {
+            Some(true) => {}
+            verdict => failed.push(format!("{s} → {big_f}: {verdict:?}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    let cases = [
+        ("1/(2 + cos(x))", "0", "10"),
+        ("1/(2 + sin(x))", "-3", "9"),
+        ("abs(x - 1/2)*sin(x)", "0", "1"),
+        ("sign(x)*x^2*exp(x)", "-1", "2"),
+        ("x/cosh(x)^2", "-1", "3"),
+        ("sin(log(x))", "1", "10"),
+    ];
+    for (f, a, b) in cases {
+        let (f, a, b) = (e(f), e(a), e(b));
+        let v = calculus::definite(&f, &x(), &a, &b).unwrap_or_else(|err| panic!("int({f}, {a}, {b}): {err}"));
+        if check::definite(&f, &x(), &a, &b, &v) != Some(true) {
+            failed.push(format!("int({f}, {a}, {b}) = {v}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}

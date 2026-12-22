@@ -302,6 +302,62 @@ pub(crate) fn tan_to_sincos(e: &Expr) -> Expr {
 
 /// Search for a simpler equivalent form: tries the rational normal form, expansion,
 /// factorization and Pythagorean trig identities, and returns the least complex result.
+/// `f(e)` with functions of constants (`sin(2)`) standing in as symbols, so that `cancel`
+/// treats them as variables.
+fn frozen(e: &Expr, f: &dyn Fn(&Expr) -> Expr) -> Expr {
+    let mut table: Vec<(Expr, Expr)> = Vec::new();
+    let g = e.map(&mut |n: &Expr| {
+        if matches!(n.node(), Node::Fun(..)) && n.is_constant() {
+            if let Some((_, s)) = table.iter().find(|(k, _)| k == n) {
+                return s.clone();
+            }
+            let s = Expr::sym(&format!("\u{1}f{}", table.len()));
+            table.push((n.clone(), s.clone()));
+            return s;
+        }
+        n.clone()
+    });
+    if table.is_empty() {
+        return f(e);
+    }
+    let r = f(&g);
+    table.iter().fold(r, |acc, (k, s)| subs(&acc, s, k))
+}
+
+/// `c·sin(u)²·r + c·cos(u)²·r → c·r` in every sum (bottom-up).
+fn pythagoras(e: &Expr) -> Expr {
+    e.map(&mut |n: &Expr| {
+        let Node::Add(v) = n.node() else { return n.clone() };
+        let mut terms: Vec<Expr> = v.to_vec();
+        let mut changed = false;
+        let mut i = 0;
+        while i < terms.len() {
+            let t = terms[i].clone();
+            let sq = t.factors().into_iter().find(|f| {
+                matches!(f.node(), Node::Pow(b, k) if *k == Expr::int(2) && matches!(b.node(), Node::Fun(Func::Sin, _)))
+            });
+            if let Some(sq) = sq {
+                let Node::Pow(b, _) = sq.node() else { unreachable!() };
+                let Node::Fun(_, u) = b.node() else { unreachable!() };
+                let rest = &t / &sq;
+                let partner = &rest * &Expr::fun(Func::Cos, u.clone()).powi(2);
+                if let Some(j) = terms.iter().position(|s| *s == partner) {
+                    terms[i] = rest;
+                    terms.remove(j);
+                    changed = true;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if changed {
+            Expr::add(terms)
+        } else {
+            n.clone()
+        }
+    })
+}
+
 pub fn simplify(e: &Expr) -> Expr {
     if let Node::Eq(a, b) = e.node() {
         return Expr::equation(simplify(a), simplify(b));
@@ -311,6 +367,7 @@ pub fn simplify(e: &Expr) -> Expr {
     }
     let e = crate::assume::apply(e);
     let e = map_fun_args(&e, &simplify);
+    let e = pythagoras(&e);
     let c = cancel(&e);
     // a sum of fractions is shown combined (1/x + 1/y → (x + y)/(x*y)) unless something is simpler
     let sum_of_fractions = matches!(e.node(), Node::Add(_))
@@ -328,6 +385,11 @@ pub fn simplify(e: &Expr) -> Expr {
     let within = |x: &Expr| complexity(x) <= 4 * size + 100;
     let mut trig = Vec::new();
     if small && has_trig(&e) {
+        // tan → sin/cos over one denominator, then sin² + cos² = 1, term by term
+        let t = Expr::add(e.terms().iter().map(|t| frozen(&pythagoras(&frozen(&tan_to_sincos(t), &cancel)), &cancel)).collect());
+        if within(&t) {
+            cands.push(t);
+        }
         let t = expand(&tan_to_sincos(&e));
         if within(&t) {
             for (a, b) in [(Func::Sin, Func::Cos), (Func::Cos, Func::Sin)] {

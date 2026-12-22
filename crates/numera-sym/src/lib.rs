@@ -45,6 +45,7 @@ pub mod print;
 pub mod rewrite;
 pub mod solve;
 pub mod special;
+pub mod sum;
 pub mod transform;
 mod zassenhaus;
 

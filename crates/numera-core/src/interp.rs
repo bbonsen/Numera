@@ -102,6 +102,8 @@ pub struct Interpreter {
     /// Assumptions on symbols (`assume(x > 0)`), installed while this interpreter runs so
     /// that two interpreters on one thread do not share them.
     assumptions: numera_sym::assume::Table,
+    /// Whether `assumptions` is installed as the thread's table now (it is then empty here).
+    assumptions_active: bool,
 }
 
 impl Default for Interpreter {
@@ -136,6 +138,7 @@ impl Interpreter {
             interrupt: Default::default(),
             typeset_results: false,
             assumptions: Default::default(),
+            assumptions_active: false,
         };
         // a new session shows numbers in the default format again
         crate::value::set_num_format(crate::value::NumFormat::Short);
@@ -221,9 +224,7 @@ impl Interpreter {
         let _installed = crate::interrupt::install(&self.interrupt);
         self.refresh_path();
         let origin = Rc::new(Origin { text: src.into(), file: None });
-        let outer = numera_sym::assume::swap_table(std::mem::take(&mut self.assumptions));
-        let res = parse(src).and_then(|stmts| self.with_origin(origin, |it| it.exec_stmts(&stmts)));
-        self.assumptions = numera_sym::assume::swap_table(outer);
+        let res = self.with_assumptions(|it| parse(src).and_then(|stmts| it.with_origin(origin, |it| it.exec_stmts(&stmts))));
         self.frames.truncate(1);
         self.depth = 0;
         self.end_ctx.clear();
@@ -235,9 +236,27 @@ impl Interpreter {
     /// Execute source in the current workspace, keeping output buffered — for builtins
     /// such as `run("script.nm")` that execute code from inside a running program.
     pub fn exec_source(&mut self, src: &str) -> Result<()> {
+        if !self.assumptions_active {
+            return self.with_assumptions(|it| it.exec_source(src));
+        }
         let stmts = parse(src).map_err(|e| e.with_source(src))?;
         let origin = Rc::new(Origin { text: src.into(), file: None });
         self.with_origin(origin, |it| it.exec_stmts(&stmts))
+    }
+
+    /// Run `f` with this interpreter's assumptions as the thread's table, so that every entry
+    /// point (a run, a UI callback through `call_function`, a simulation script) sees its own
+    /// `assume` calls and no other interpreter's. Nested calls reuse the installed table.
+    pub(crate) fn with_assumptions<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        if self.assumptions_active {
+            return f(self);
+        }
+        let outer = numera_sym::assume::swap_table(std::mem::take(&mut self.assumptions));
+        self.assumptions_active = true;
+        let r = f(self);
+        self.assumptions_active = false;
+        self.assumptions = numera_sym::assume::swap_table(outer);
+        r
     }
 
     pub(crate) fn exec_stmts(&mut self, stmts: &[Stmt]) -> Result<()> {
@@ -1012,6 +1031,9 @@ impl Interpreter {
     // ---------------- expressions ----------------
 
     pub fn eval_expr(&mut self, e: &Expr) -> Result<Value> {
+        if !self.assumptions_active {
+            return self.with_assumptions(|it| it.eval_expr(e));
+        }
         // the common nodes without the Vec that eval_multi returns
         match e {
             Expr::At(col, inner) => return self.eval_expr(inner).map_err(|err| err.at_col(*col)),
@@ -1495,6 +1517,9 @@ impl Interpreter {
     // ---------------- calls ----------------
 
     pub fn call_named(&mut self, name: &str, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+        if !self.assumptions_active {
+            return self.with_assumptions(|it| it.call_named(name, args, nargout));
+        }
         if let Some(Some(scope)) = self.local_scopes.last() {
             if let Some(f) = scope.get(name).cloned() {
                 let scope = scope.clone();
@@ -1591,6 +1616,9 @@ impl Interpreter {
 
     /// Call any function value (used by builtins such as `ode45`).
     pub fn call_function(&mut self, f: &Function, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+        if !self.assumptions_active {
+            return self.with_assumptions(|it| it.call_function(f, args, nargout));
+        }
         match f {
             Function::Named(n) => self.call_named(n, args, nargout),
             Function::Anon { params, body, captured } => {
