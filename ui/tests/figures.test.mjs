@@ -39,3 +39,11 @@ test("zoomed limits show with six significant digits", () => {
   assert.equal(F.limitText([1.989062585622074, 5.973437661617997], 1), "5.97344");
   assert.equal(F.limitText(null, 0), "");
 });
+
+test("the colour limits get a row when the plot has a colour scale", () => {
+  assert.deepEqual(F.limitAxes({ limits: true, is3d: false }), ["x", "y"]);
+  assert.deepEqual(F.limitAxes({ limits: true, is3d: true, colour: true }), ["x", "y", "z", "c"]);
+  // a map's density has no plain axes but still a colour scale
+  assert.deepEqual(F.limitAxes({ limits: false, colour: true }), ["c"]);
+  assert.throws(() => F.limitsFrom("colour", "1", ""), /both the colour minimum and maximum/);
+});

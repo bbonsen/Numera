@@ -919,7 +919,9 @@ functions in `imaging.rs`.
   those triangles. `quiver3` and `contour3` are curves: arrows and level lines as pieces split
   by NaN, a contour level's colour coming from its one value. `Figure::clim` fixes the colour
   scale of every layer (passed to the 2-D draw functions and used in 3-D); `clabel` labels
-  the colorbar.
+  the colorbar. `plot/tets.rs` turns a mesh of tetrahedra into such triangle layers: its outside
+  (faces of one tetrahedron only) or a slice plane, with `cdata` (a value per point) colouring
+  the faces instead of their height; `tetramesh` and the PDE session's 3-D plots use it.
 - Line handles (`plot_handles.rs`): `h = plot(…)` gives one number per line, the figure's number
   + k/10000, so `figure(h)`/`saveas(h, …)` still work. `PlotState::handles` maps each to its
   figure, subplot cell and series, layer or 3-D curve, with a fingerprint of the line's data:

@@ -1063,6 +1063,7 @@ fn binned_names(by: &[String], bins: &[String]) -> Vec<String> {
     by.iter()
         .enumerate()
         .map(|(k, c)| match bins.get(if bins.len() == 1 { 0 } else { k }).map(|u| u.trim().to_lowercase()) {
+            Some(u) if u.starts_with("edges:") => format!("disc_{c}"),
             Some(u) if u != "none" => format!("{}_{c}", u.trim_end_matches('s')),
             _ => c.clone(),
         })
@@ -1281,7 +1282,7 @@ pub fn register(it: &mut Interpreter) {
     extend(
         it,
         "groupsummary",
-        "groupsummary(L, …) on a lazy table adds a step: the file is grouped as it is read, keeping one row per group;\n  groupsummary(L, \"time\", \"hour\", \"mean\", \"x\") bins a time column by year, quarter, month, week, day, hour, minute or second",
+        "groupsummary(L, …) on a lazy table adds a step: the file is grouped as it is read, keeping one row per group;\n  groupsummary(L, \"time\", \"hour\", \"mean\", \"x\") bins a time column by year, quarter, month, week, day, hour, minute or second,\n  groupsummary(L, \"x\", [0 10 20], \"mean\", \"y\") a numeric column by those edges",
         |_, l, a, _| {
             let (bins, a) = numera_core::data::builtins::split_time_bins(a);
             let s = l.schema();

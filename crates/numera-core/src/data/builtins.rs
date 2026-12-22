@@ -506,7 +506,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "groupsummary",
-        "groupsummary(T, \"groupcol\") — one row per group with its GroupCount.\n  groupsummary(T, \"g\", \"mean\") adds mean_<col> for every other numeric column; groupsummary(T, \"g\", \"mean, max\", \"a, b\") picks methods and columns.\n  Methods: mean, sum, min, max, median, std, var, range, count.\n  Time bins: groupsummary(T, \"time\", \"hour\", \"mean\", \"x\") groups a datetime or duration column by the hour (or year, quarter,\n  month, week, day, minute, second) it falls in; the group column hour_time holds the start of each hour.\n  Units are kept: a key keeps its unit, mean_v the unit of v (std and range a difference, °C → Δ°C; var its square).",
+        "groupsummary(T, \"groupcol\") — one row per group with its GroupCount.\n  groupsummary(T, \"g\", \"mean\") adds mean_<col> for every other numeric column; groupsummary(T, \"g\", \"mean, max\", \"a, b\") picks methods and columns.\n  Methods: mean, sum, min, max, median, std, var, range, count.\n  Time bins: groupsummary(T, \"time\", \"hour\", \"mean\", \"x\") groups a datetime or duration column by the hour (or year, quarter,\n  month, week, day, minute, second) it falls in; the group column hour_time holds the start of each hour.\n  Bin edges: groupsummary(T, \"x\", [0 10 20 50], \"mean\", \"y\") groups x into [0, 10), [10, 20), [20, 50]; disc_x holds each\n  bin's lower edge, and rows outside the edges are left out.\n  Units are kept: a key keeps its unit, mean_v the unit of v (std and range a difference, °C → Δ°C; var its square).",
         |_, a, _| {
             let t0 = table_arg(&a, 0, "groupsummary")?;
             let by_names: Vec<String> = t0.col_list(str_arg(&a, 1, "the grouping column")?)?.into_iter().map(|c| t0.names[c].clone()).collect();
@@ -573,6 +573,14 @@ pub fn register(it: &mut Interpreter) {
 /// `groupsummary(T, by, bins, …)`: the time bins (a unit such as "hour", or one per grouping
 /// column) when the third argument names them, and the arguments without them.
 pub fn split_time_bins(mut a: Vec<Value>) -> (Vec<String>, Vec<Value>) {
+    // numeric bin edges, [0 10 20]: carried as the text "edges:0,10,20" (see Table::with_time_bins)
+    if let Some(Value::Num(m)) = a.get(2) {
+        if m.numel() >= 2 {
+            let spec = format!("edges:{}", m.data.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","));
+            a.remove(2);
+            return (vec![spec], a);
+        }
+    }
     let units = match a.get(2) {
         Some(Value::Str(s)) | Some(Value::Char(s)) => split_list(s),
         Some(Value::Strs(s)) => s.data.clone(),

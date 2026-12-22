@@ -114,6 +114,9 @@ pub fn props(f: &Figure) -> Json {
                 "xlim": lim_json(p.xlim),
                 "ylim": lim_json(p.ylim),
                 "zlim": lim_json(p.zlim),
+                // colour limits, for a plot with a colour scale
+                "clim": lim_json(p.clim),
+                "colour": p.has_colour_scale(),
                 "is3d": p.layers.iter().any(|l| matches!(l, Layer::Surface(_))),
                 "limits": !p.polar && p.geo.is_none(),
             })
@@ -135,7 +138,7 @@ fn lim_arg(pa: &Json, key: &str) -> Result<Option<Option<(f64, f64)>>, String> {
             let ab = v.as_array().filter(|a| a.len() == 2).and_then(|a| Some((a[0].as_f64()?, a[1].as_f64()?)));
             match ab {
                 Some((a, b)) if a.is_finite() && b.is_finite() && a < b => Ok(Some(Some((a, b)))),
-                _ => Err(format!("the {} limits need a minimum below the maximum", &key[..1])),
+                _ => Err(format!("the {} limits need a minimum below the maximum", if key == "clim" { "colour" } else { &key[..1] })),
             }
         }
     }
@@ -167,6 +170,9 @@ pub fn edit(f: &mut Figure, args: &Json) -> Result<bool, String> {
         }
         if let Some(g) = pa.get("grid").and_then(Json::as_bool) {
             p.grid = g;
+        }
+        if let Some(l) = lim_arg(pa, "clim")? {
+            p.clim = l;
         }
         for (key, slot) in [("xlim", &mut p.xlim), ("ylim", &mut p.ylim), ("zlim", &mut p.zlim)] {
             if let Some(l) = lim_arg(pa, key)? {
@@ -390,6 +396,22 @@ mod tests {
 
     /// Apply in the Edit dialog with the colours it showed leaves them as they were: contour3
     /// levels keep their colours from the colormap; a changed colour is set.
+    #[test]
+    fn colour_limits_in_the_dialog() {
+        let mut it = numera_core::Interpreter::new();
+        it.eval("imagesc(magic(4))").unwrap();
+        let mut f = it.figures.last().unwrap().clone();
+        let args = props(&f);
+        assert_eq!(args["panels"][0]["colour"], json!(true));
+        assert_eq!(args["panels"][0]["clim"], Json::Null);
+        edit(&mut f, &json!({"panels": [{"path": "", "clim": [0.0, 20.0]}]})).unwrap();
+        assert_eq!(f.clim, Some((0.0, 20.0)));
+        assert!(edit(&mut f, &json!({"panels": [{"path": "", "clim": [3.0, 1.0]}]})).unwrap_err().contains("colour limits"));
+        // a plain line plot has no colour scale
+        it.eval("plot(1:3)").unwrap();
+        assert_eq!(props(it.figures.last().unwrap())["panels"][0]["colour"], json!(false));
+    }
+
     #[test]
     fn edit_keeps_colours_that_were_not_changed() {
         let mut it = numera_core::Interpreter::new();

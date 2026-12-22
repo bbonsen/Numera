@@ -1678,9 +1678,81 @@ fn spec_then_options(a: &[Value], at: usize) -> (Option<Style>, usize) {
     }
 }
 
+/// The points (n×2 or n×3) and triangles of a triangulation object (`delaunayTriangulation`,
+/// `triangulation`), if `v` is one.
+fn triangulation_parts(v: &Value) -> Option<(Matrix, Matrix)> {
+    let Value::Handle(h) = v else { return None };
+    let h = h.borrow();
+    let crate::handles::Handle::Object(o) = &*h else { return None };
+    if !matches!(o.0.class(), "delaunayTriangulation" | "triangulation") {
+        return None;
+    }
+    Some((o.0.property("Points")?.to_matrix().ok()?, o.0.property("ConnectivityList")?.to_matrix().ok()?))
+}
+
+/// `f(TR, …)` as `f(T, x, y[, z], …)`: a triangulation object first is replaced by its
+/// triangles and the columns of its points.
+fn expand_triangulation(mut a: Vec<Value>) -> Vec<Value> {
+    if let Some((p, t)) = a.first().and_then(triangulation_parts) {
+        let cols: Vec<Value> = (0..p.cols).map(|c| Value::Num(Matrix::col_vec(p.data[c * p.rows..(c + 1) * p.rows].to_vec()))).collect();
+        a.splice(0..1, std::iter::once(Value::Num(t)).chain(cols));
+    }
+    a
+}
+
+/// `triangulation(T, P)` / `triangulation(T, x, y[, z])`: triangles over points in the plane or in space.
+#[derive(Clone, Debug)]
+struct Triangulation {
+    points: Matrix,
+    tri: Matrix,
+}
+
+impl crate::handles::Object for Triangulation {
+    fn class(&self) -> &'static str {
+        "triangulation"
+    }
+    fn display(&self, name: &str) -> String {
+        format!("{name} =\n  triangulation with properties:\n\n              Points: [{}×{} double]\n    ConnectivityList: [{}×3 double]\n", self.points.rows, self.points.cols, self.tri.rows)
+    }
+    fn describe(&self) -> String {
+        format!("triangulation, {} points, {} triangles", self.points.rows, self.tri.rows)
+    }
+    fn property(&self, name: &str) -> Option<Value> {
+        match name {
+            "Points" => Some(Value::Num(self.points.clone())),
+            "ConnectivityList" => Some(Value::Num(self.tri.clone())),
+            _ => None,
+        }
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+fn triangulation(a: Vec<Value>) -> Result<Value> {
+    let d: Vec<Matrix> = a.iter().map(Value::to_matrix).collect::<Result<_>>()?;
+    let (t, points) = match d.as_slice() {
+        [t, p] if p.cols == 2 || p.cols == 3 => (t, p.clone()),
+        [t, cols @ ..] if (2..=3).contains(&cols.len()) => {
+            let n = cols[0].numel();
+            if cols.iter().any(|c| c.numel() != n) {
+                return Err(Error::msg("x, y and z must have the same number of points"));
+            }
+            (t, Matrix::new(n, cols.len(), cols.iter().flat_map(|c| c.data.iter().copied()).collect()))
+        }
+        _ => return Err(Error::msg("give triangulation(T, P) with P an n×2 or n×3 matrix of points, or triangulation(T, x, y, z)").hint("TR = triangulation([1 2 3], [0 0; 1 0; 0 1])")),
+    };
+    triangles_of(&Value::Num(t.clone()), points.rows)?;
+    Ok(crate::handles::object_val(Triangulation { points, tri: t.clone() }))
+}
+
 /// `triplot(T, x, y, spec, options)`: the edges of the triangles, as one line.
 fn triplot(a: Vec<Value>) -> Result<Figure> {
+    let from_object = a.first().and_then(triangulation_parts).is_some_and(|(p, _)| p.cols == 3);
+    let a = expand_triangulation(a);
     let (d, split) = leading_numbers(&a)?;
+    // a triangulation in space: its x and y
+    let d = if from_object { d[..3].to_vec() } else { d };
     let [t, x, y] = d.as_slice() else {
         return Err(Error::msg("give triplot(T, x, y)").hint("x = rand(20, 1); y = rand(20, 1); triplot(delaunay(x, y), x, y)"));
     };
@@ -1708,6 +1780,7 @@ fn triplot(a: Vec<Value>) -> Result<Figure> {
 /// `trisurf(T, x, y, z)` / `trimesh(T, x, y[, z])`: a surface of triangles.
 fn trisurf(a: Vec<Value>, mesh: bool) -> Result<Figure> {
     let name = if mesh { "trimesh" } else { "trisurf" };
+    let a = expand_triangulation(a);
     let (d, split) = leading_numbers(&a)?;
     let (t, x, y, z) = match d.as_slice() {
         [t, x, y, z] => (t, x, y, z.data.clone()),
@@ -1729,6 +1802,81 @@ fn trisurf(a: Vec<Value>, mesh: bool) -> Result<Figure> {
         Ok(false)
     })?;
     fig.layers.push(Layer::Surface(sf));
+    Ok(fig)
+}
+
+/// `tetramesh(T, X[, c], options)`: the outside of a mesh of tetrahedra (T m×4 point numbers,
+/// X n×3 points) coloured by `c`, one value per point (or per tetrahedron, averaged onto the
+/// points); with "SliceX", "SliceY" or "SliceZ" the cuts at those planes instead.
+fn tetramesh(a: Vec<Value>) -> Result<Figure> {
+    let (d, split) = leading_numbers(&a)?;
+    let (t, x, c) = match d.as_slice() {
+        [t, x] => (t, x, None),
+        [t, x, c] => (t, x, Some(c)),
+        _ => return Err(Error::msg("give tetramesh(T, X) or tetramesh(T, X, c)").hint("T: m×4 point numbers, X: n×3 points, c: one value per point")),
+    };
+    if x.cols != 3 || t.cols != 4 {
+        return Err(Error::msg(format!("tetramesh needs T as m×4 point numbers and X as n×3 points, got {}×{} and {}×{}", t.rows, t.cols, x.rows, x.cols)));
+    }
+    let n = x.rows;
+    let p: Vec<[f64; 3]> = (0..n).map(|r| [x.get(r, 0), x.get(r, 1), x.get(r, 2)]).collect();
+    let tets: Vec<[usize; 4]> = (0..t.rows)
+        .map(|r| {
+            let k = |c: usize| -> Result<usize> {
+                let v = t.get(r, c);
+                if v.fract() != 0.0 || v < 1.0 || v > n as f64 {
+                    return Err(Error::msg(format!("tetrahedron {} names point {}, but there are {n} points", r + 1, crate::value::fmt_num(v))));
+                }
+                Ok(v as usize - 1)
+            };
+            Ok([k(0)?, k(1)?, k(2)?, k(3)?])
+        })
+        .collect::<Result<_>>()?;
+    let c: Vec<f64> = match c {
+        None => vec![],
+        Some(c) if c.numel() == n => c.data.clone(),
+        Some(c) if c.numel() == tets.len() => {
+            // one value per tetrahedron: the mean over those at each point
+            let (mut sum, mut cnt) = (vec![0.0; n], vec![0usize; n]);
+            for (e, v) in tets.iter().zip(&c.data) {
+                for &k in e {
+                    sum[k] += v;
+                    cnt[k] += 1;
+                }
+            }
+            sum.iter().zip(&cnt).map(|(s, &k)| if k > 0 { s / k as f64 } else { f64::NAN }).collect()
+        }
+        Some(c) => return Err(Error::msg(format!("give one value per point ({n}) or per tetrahedron ({}), got {}", tets.len(), c.numel()))),
+    };
+    let mut slices: Vec<(usize, f64)> = Vec::new();
+    let mut view = (-37.5, 30.0);
+    let mut fig = Figure { grid: true, ..Default::default() };
+    apply_options(&mut fig, &a[split..], |_, key, val| {
+        let axis = match key {
+            "slicex" => 0,
+            "slicey" => 1,
+            "slicez" => 2,
+            "view" => {
+                view = pair(val, "view")?;
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        slices.extend(val.to_matrix()?.data.iter().map(|&v| (axis, v)));
+        Ok(true)
+    })?;
+    let layers: Vec<Surface> = if slices.is_empty() {
+        vec![crate::plot::tets::surface(&p, &tets, &c)]
+    } else {
+        if c.is_empty() {
+            return Err(Error::msg("slices show values: give tetramesh(T, X, c, \"SliceX\", x0)"));
+        }
+        slices.iter().map(|&(axis, at)| crate::plot::tets::slice(&p, &tets, &c, axis, at)).collect()
+    };
+    for mut sf in layers {
+        (sf.az, sf.el) = view;
+        fig.layers.push(Layer::Surface(sf));
+    }
     Ok(fig)
 }
 
@@ -2093,6 +2241,21 @@ pub fn register(it: &mut Interpreter) {
             none()
         });
     }
+    it.register(
+        "tetramesh",
+        "tetramesh(T, X) / tetramesh(T, X, c) — the outside of a mesh of tetrahedra (T: m×4 point numbers, X: n×3 points), coloured\n  by c (one value per point, or per tetrahedron) through the colormap, else by height. \"SliceX\", x0 (also \"SliceY\", \"SliceZ\",\n  one value or several) draws the cuts through the mesh at those planes instead, with c on them; \"view\", [az el]",
+        |it, a, _| {
+            let fig = tetramesh(a)?;
+            it.check_hold_units(&fig)?;
+            it.push_figure(fig);
+            none()
+        },
+    );
+    it.register(
+        "triangulation",
+        "TR = triangulation(T, P) / triangulation(T, x, y) / triangulation(T, x, y, z) — triangles T (m×3 point numbers) over points in the\n  plane or in space; TR.Points and TR.ConnectivityList read them back, and triplot(TR), trimesh(TR) and trisurf(TR) draw them\n  (as they draw a delaunayTriangulation)",
+        |_, a, _| Ok(vec![triangulation(a)?]),
+    );
     it.register(
         "quiver3",
         "quiver3(x, y, z, u, v, w) / quiver3(x, y, z, u, v, w, scale) — arrows (u, v, w) at (x, y, z), scaled so the longest is\n  about the spacing of the points (scale multiplies that; 0 draws them as given). A line spec (\"r\") and the plot options follow",

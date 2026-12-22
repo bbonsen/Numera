@@ -21,6 +21,7 @@ mod polar;
 pub mod raster;
 mod style;
 mod surface;
+pub mod tets;
 
 pub use colormap::{viridis, viridis_rgb, Colormap, Rgb};
 
@@ -385,6 +386,14 @@ impl Figure {
     }
 
     /// The lines and points of the 3-D layers (`plot3`, `scatter3`), in drawing order.
+    /// Does the plot show values through the colormap (so `clim` means something)?
+    pub fn has_colour_scale(&self) -> bool {
+        self.layers.iter().any(|l| match l {
+            Layer::Surface(s) => (s.has_grid() || !s.tri.is_empty()) && !s.mesh || s.curves.iter().any(|c| !c.values.is_empty()),
+            l => l.colorbar(&self.colormap).is_some(),
+        })
+    }
+
     pub fn curves(&self) -> Vec<&Curve3> {
         self.layers.iter().flat_map(|l| if let Layer::Surface(s) = l { s.curves.iter().collect() } else { vec![] }).collect()
     }

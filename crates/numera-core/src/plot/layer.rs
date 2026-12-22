@@ -45,6 +45,11 @@ pub struct Surface {
     /// Triangles (`trisurf`, `trimesh`): corners as indices into `x`, `y`, `z`, which then
     /// hold one point each instead of a grid.
     pub tri: Vec<[usize; 3]>,
+    /// With `tri`: one value per point, colouring the faces instead of their height (a solution
+    /// on a tetrahedral mesh, `tetramesh(T, X, c)`).
+    pub cdata: Vec<f64>,
+    /// Faces without outlines (slices through a mesh, whose cut triangles mean nothing).
+    pub smooth: bool,
 }
 
 impl Surface {
