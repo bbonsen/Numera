@@ -186,7 +186,7 @@ pub fn preview(v: &Value) -> String {
         }
         Value::Sym(m) => format!("{}×{} sym", m.rows, m.cols),
         Value::Sparse(sp) => format!("{}×{} sparse ({} non-zeros)", sp.rows, sp.cols, sp.nnz()),
-        Value::Typed(t) if t.m.is_scalar() => format!("{} {}", t.class.name(), t.class.format(t.m.data[0])),
+        Value::Typed(t) if t.m.is_scalar() => format!("{} {}", t.class.name(), t.format_at(0)),
         Value::Typed(t) => format!("{} {}", dims_text(&t.m.dims()), t.class.name()),
         Value::Num(m) | Value::Bool(m) if m.is_nd() => format!("{} {}", dims_text(&m.dims()), v.type_name()),
         Value::Num(m) | Value::Bool(m) => {

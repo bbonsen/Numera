@@ -523,6 +523,16 @@ const CASES: &[(&str, &str, Want)] = &[
     ("a = 2; b = 3; x = [a ++b];", "x", N(&[2.0, 3.0])),
     ("a = 2; b = 3; x = [a --b];", "x", N(&[2.0, 3.0])), // [a, -(-b)]
     ("a = 2; b = 3; x = a --b;", "x", N(&[5.0])),
+    // an anonymous function inside braces or brackets: the space after `@(v)` starts the body
+    ("c = {1, @(v) v + 1}; x = [numel(c), c{2}(4)];", "x", N(&[2.0, 5.0])),
+    ("c = {@(v) v * 2, @(u) u - 1}; x = c{1}(3) + c{2}(3);", "x", N(&[8.0])),
+    ("c = {1 @(v) v}; x = numel(c);", "x", N(&[2.0])),
+    ("c = {1, @(a, b) a + b}; x = c{2}(1, 2);", "x", N(&[3.0])),
+    // transposing a cell array or a struct array
+    ("c = {1, 'a'; 2, 'b'}'; x = [size(c), double(c{2, 1})];", "x", N(&[2.0, 2.0, 97.0])),
+    ("c = {1, 2, 3}'; x = size(c);", "x", N(&[3.0, 1.0])),
+    ("c = transpose({1, 2}); x = size(c);", "x", N(&[2.0, 1.0])),
+    ("s = struct('a', {1, 2, 3}); t = s'; x = [size(t), t(3).a];", "x", N(&[3.0, 1.0, 3.0])),
 ];
 
 fn check(code: &str, var: &str, want: &Want) -> Result<(), String> {

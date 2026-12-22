@@ -49,6 +49,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
     // Stack of open brackets: '[' / '{' make whitespace and newlines significant.
     let mut brackets: Vec<char> = Vec::new();
     let in_matrix = |b: &Vec<char>| matches!(b.last(), Some('[') | Some('{'));
+    // Index of the `)` that closes an anonymous function's parameters (`@(v)`): the space
+    // after it, as in `{1, @(v) v+1}`, starts the body and does not separate elements.
+    let mut anon_close: Option<usize> = None;
 
     while i < chars.len() {
         let c = chars[i];
@@ -59,7 +62,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\r') {
                 i += 1;
             }
-            if in_matrix(&brackets) && ends_value(toks.last()) && i < chars.len() {
+            let after_anon_params = anon_close.is_some_and(|k| k + 1 == toks.len());
+            if in_matrix(&brackets) && ends_value(toks.last()) && !after_anon_params && i < chars.len() {
                 let n = chars[i];
                 let next2 = chars.get(i + 1).copied().unwrap_or(' ');
                 let starts_value = n.is_ascii_alphanumeric()
@@ -217,10 +221,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             continue;
         }
         match *op {
+            // '@' marks the parentheses of an anonymous function's parameter list
+            "(" if matches!(toks.last().map(|t| &t.tok), Some(Tok::Op("@"))) => brackets.push('@'),
             "(" | "[" | "{" => brackets.push(c),
-            ")" | "]" | "}" => {
-                brackets.pop();
-            }
+            // (the guard pops the bracket for both arms)
+            ")" | "]" | "}" if brackets.pop() == Some('@') => anon_close = Some(toks.len()),
+            ")" | "]" | "}" => {}
             _ => {}
         }
         // A `;` immediately followed by newline inside a matrix: avoid an empty row later

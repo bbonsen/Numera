@@ -32,7 +32,24 @@ pub fn empty() -> Value {
     Value::Num(Matrix::empty())
 }
 
+/// The elements of an r×c column-major array, transposed.
+fn transpose_elems<T: Clone>(rows: usize, cols: usize, data: &[T]) -> Vec<T> {
+    (0..rows).flat_map(|r| (0..cols).map(move |c| data[c * rows + r].clone())).collect()
+}
+
+impl CellArray {
+    /// The transpose (`c'` and `c.'` are the same for a cell array: no element is conjugated).
+    pub fn transpose(&self) -> CellArray {
+        CellArray { rows: self.cols, cols: self.rows, data: transpose_elems(self.rows, self.cols, &self.data) }
+    }
+}
+
 impl StructArray {
+    /// The transpose of a struct array.
+    pub fn transpose(&self) -> StructArray {
+        StructArray { rows: self.cols, cols: self.rows, fields: self.fields.clone(), elems: transpose_elems(self.rows, self.cols, &self.elems) }
+    }
+
     /// A 1×1 struct with the given fields.
     pub fn scalar(fields: Vec<(String, Value)>) -> StructArray {
         let (names, vals) = fields.into_iter().unzip();
@@ -294,7 +311,16 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
         // the class does not matter: isequal(int8(1), 1) is true
         (Value::Typed(_), Value::Num(_) | Value::Bool(_) | Value::Typed(_)) | (Value::Num(_) | Value::Bool(_), Value::Typed(_)) => {
             let (x, y) = (a.as_matrix().unwrap(), b.as_matrix().unwrap());
-            x.dims() == y.dims() && x.data == y.data
+            if x.dims() != y.dims() {
+                return false;
+            }
+            // int64/uint64 beyond 2^53 compare exactly
+            if let (Value::Typed(p), Value::Typed(q)) = (a, b) {
+                if (p.exact.is_some() || q.exact.is_some()) && p.class.is_int() && q.class.is_int() {
+                    return (0..x.data.len()).all(|k| p.exact_at(k) == q.exact_at(k));
+                }
+            }
+            x.data == y.data
         }
         (Value::Str(x) | Value::Char(x), Value::Str(y) | Value::Char(y)) => x == y,
         (Value::Complex(x), Value::Complex(y)) => x == y,
