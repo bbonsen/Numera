@@ -312,6 +312,9 @@ At the <code>numera</code> prompt <kbd>Ctrl</kbd>+<kbd>C</kbd> stops the line an
 cells, <kbd>Enter</kbd> edits, <kbd>A</kbd> / <kbd>B</kbd> add a cell above / below, <kbd>D</kbd> <kbd>D</kbd> deletes and <kbd>Z</kbd>
 brings it back. All keys: <a href="#" data-goto="guide:keys">Keyboard shortcuts</a>; they are in the command palette
 (<kbd>${MOD}</kbd>+<kbd>K</kbd>) too.</p>
+<p>Numera remembers the width of the sidebar and the tab it shows, the width of the assistant panel, the height of the console and
+the divider between notebook and diagram for each screen: on a laptop and on a large monitor each keeps its own, and moving the window
+to the other screen brings that screen's layout. The open files come back at the next start.</p>
 <h3>Scripts</h3>
 <p>Plain scripts (<code>.nm</code>, <code>.m</code>) open in script mode: one code file, where lines starting
 with <code>%%</code> split it into sections you can run one at a time. It looks like the console, but
@@ -375,7 +378,8 @@ legend show</pre>
 (0–1 or 0–255) or <code>[r g b a]</code> with transparency; an N×3 matrix colours N series in turn.
 <code>"DisplayName"</code> names a series for the legend. <code>colormap("plasma")</code> or
 <code>colormap(M)</code> with an N×3 matrix (e.g. <code>jet(8)</code>) colours surfaces, fields and images.</p>
-<p>Plots follow the app's light or dark theme on screen; files from <code>saveas</code>/<code>print</code> stay light.
+<p>Plots follow the app's light or dark theme on screen, and are drawn again when it changes; files from <code>saveas</code>/<code>print</code>,
+the plot tools' save and copy, and exported notebooks stay light.
 <code>theme("dark")</code> (or the <code>"theme"</code> option) fixes a figure's theme, in files too.</p>
 <h3>Images</h3>
 <pre class="ex" data-fig="plots-images">[X, Y] = meshgrid(linspace(-2, 2, 200));
@@ -886,6 +890,12 @@ saves the diagram. Zoom and <b>Fit</b> are at the bottom right of the canvas. A 
 <p><b>Notebook | Simulation</b> at the top (or <kbd>${MOD}</kbd>+<kbd>E</kbd>) switches between the two; the diagram and a running
 simulation stay open. <b>Separate window</b> moves the diagram to a window of its own, and closing that window brings it back.
 Settings can make diagrams always open in a separate window.</p>
+<p><b>Copying and subsystems.</b> <kbd>${MOD}</kbd>+<kbd>C</kbd>, <kbd>X</kbd> and <kbd>V</kbd> copy, cut and paste the selected
+blocks with the wires between them, also into another subsystem or another diagram tab: there they land where they were, or in the
+middle of the view if that place is out of sight. <kbd>${MOD}</kbd>+<kbd>G</kbd> (<b>Make subsystem</b>) puts the selection in a new
+subsystem; wires that cross its edge get inports and outports, top to bottom as the blocks they lead to. <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd>
+(<b>Expand subsystem</b>) does the opposite: the subsystem's blocks go back in its place, its wires joined up. Physical components
+cannot go in a subsystem yet.</p>
 <p><b>Changes by the assistant.</b> Tick <b>Share</b> in the assistant panel with a diagram open and ask for a change
 (“add a PI controller before the plant and simulate it”). The assistant lists each change — blocks added or removed, wires, parameters — checked
 against the diagram; parameters holding code are marked. <b>Apply</b> makes the change as one undo step, <b>Reject</b> leaves the
@@ -1158,6 +1168,12 @@ citation-style: ieee
 <tr><td><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd>, <kbd>F3</kbd></td><td>Next / previous result</td></tr>
 <tr><td><kbd>Enter</kbd> in Replace / <kbd>${MOD}</kbd>+<kbd>Enter</kbd></td><td>Replace this one and go on / replace all</td></tr>
 <tr><td><kbd>Esc</kbd></td><td>Close; the cursor goes to the result</td></tr>
+<tr><th colspan="2">Block diagram</th></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> / <kbd>D</kbd></td><td>Copy / cut / paste / duplicate the selected blocks (also into another subsystem or tab)</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>A</kbd></td><td>Select all blocks</td></tr>
+<tr><td><kbd>${MOD}</kbd>+<kbd>G</kbd> / <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd></td><td>Make the selection a subsystem / expand the selected subsystem</td></tr>
+<tr><td><kbd>R</kbd> / <kbd>Shift</kbd>+<kbd>R</kbd></td><td>Turn the selected blocks a quarter turn</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Out of a subsystem or chart</td></tr>
 <tr><th colspan="2">Files</th></tr>
 <tr><td><kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Enter</kbd></td><td>Select, open</td></tr>
 <tr><td><kbd>Backspace</kbd></td><td>Parent folder</td></tr>

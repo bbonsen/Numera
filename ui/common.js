@@ -19,6 +19,13 @@ async function call(cmd, args = {}) {
   return j;
 }
 
+// Plots are drawn by the kernel in the app's light or dark theme (files stay light).
+function syncPlotTheme() {
+  call("set_theme", { theme: document.documentElement.dataset.theme === "dark" ? "dark" : "light" }).catch(() => {});
+}
+syncPlotTheme();
+window.addEventListener("numera-theme", syncPlotTheme);
+
 // An event the desktop app sends to this window. (The global `TAURI.event.listen` also hears
 // events meant for other windows.)
 function onAppEvent(name, fn) {

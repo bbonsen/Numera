@@ -196,6 +196,13 @@ const Figures = (() => {
       onSvg && onSvg(svg);
     };
 
+    // the app's theme changed: the kernel draws the plot again in it (as zoomed). A plot the
+    // kernel no longer has keeps its colours and is shown inverted (style.css).
+    window.addEventListener("numera-theme", function retheme(e) {
+      if (!host.isConnected) return window.removeEventListener("numera-theme", retheme);
+      call("figure_svg", { id, theme: e.detail }).then((r) => host.isConnected && redraw(r.svg)).catch(() => {});
+    });
+
     // which axes zooming changes: "xy", "x" or "y" (shared by every plot, remembered)
     function setZoomAxis(a) {
       zoomAxis = a;

@@ -2,7 +2,7 @@
 //! styles, save it as a file, give it as image bytes (for the clipboard) or its data as CSV.
 
 use numera_core::plot::export::{export, ImageFormat};
-use numera_core::plot::{parse_color, Dash, Figure, Marker, Style};
+use numera_core::plot::{display_theme, parse_color, Dash, Figure, Marker, Style, Theme};
 use serde_json::{json, Value as Json};
 
 /// The panel a path names ("" is the figure itself, "1.0" the first panel of the second).
@@ -251,6 +251,74 @@ pub fn base64(bytes: &[u8]) -> String {
             }
         }
     }
+    out
+}
+
+// ---------------------------------------------------------------- display theme
+
+/// The figure as SVG for the screen, in `theme` or else the app's display theme
+/// (`plot::set_display_theme`). A figure that follows the display theme gets a
+/// `data-plot-theme` attribute naming the theme it was drawn in, so the app can tell a plot
+/// drawn before the theme changed (and show it inverted until it is drawn again).
+/// A figure that chose its own theme (`theme("dark")`) and typeset formulas get none.
+pub fn screen_svg_in(f: &Figure, theme: Option<Theme>) -> String {
+    if f.theme.is_some() || f.math.is_some() {
+        return f.to_svg();
+    }
+    let t = theme.unwrap_or_else(display_theme);
+    mark(f.to_svg_in(t), t)
+}
+
+/// [`screen_svg_in`] in the display theme.
+pub fn screen_svg(f: &Figure) -> String {
+    screen_svg_in(f, None)
+}
+
+fn mark(svg: String, t: Theme) -> String {
+    match svg.find("<svg") {
+        Some(i) => format!("{}<svg data-plot-theme=\"{}\"{}", &svg[..i], t.name(), &svg[i + 4..]),
+        None => svg,
+    }
+}
+
+/// An SVG from the screen made fit for a file: a plot drawn in the dark display theme gets
+/// the light colours back. Used for figures the kernel no longer keeps; others are drawn
+/// again with `Figure::to_svg_export`.
+pub fn light_svg(svg: &str) -> String {
+    if !svg.contains("data-plot-theme=\"dark\"") {
+        return svg.to_string();
+    }
+    // the dark chrome colours (and the data colours the dark theme lightens) back to light
+    const BACK: &[(&str, &str)] = &[
+        ("#e5e7eb", "#111827"),
+        ("#d1d5db", "#374151"),
+        ("#9ca3af", "#6b7280"),
+        ("#6b7280", "#9ca3af"),
+        ("#374151", "#e5e7eb"),
+        ("#1f2937", "#f3f4f6"),
+        ("#111827", "#ffffff"),
+        ("#4b5563", "#d1d5db"),
+    ];
+    let svg = svg.replacen("data-plot-theme=\"dark\"", "data-plot-theme=\"light\"", 1);
+    // one pass, so a colour changed once is not changed again
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg.as_str();
+    while let Some(i) = rest.find("\"#") {
+        out.push_str(&rest[..i + 1]);
+        rest = &rest[i + 1..];
+        let colour = rest.get(..7).filter(|c| rest.as_bytes().get(7) == Some(&b'"') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()));
+        match colour.and_then(|c| BACK.iter().find(|(d, _)| d.eq_ignore_ascii_case(c))) {
+            Some((d, l)) => {
+                out.push_str(l);
+                rest = &rest[d.len()..];
+            }
+            None => {
+                out.push('#');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
     out
 }
 

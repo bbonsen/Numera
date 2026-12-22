@@ -302,6 +302,19 @@ async function openFigures(r, place, keyOf) {
   return out;
 }
 
+// The theme changed: the plots of the tabs not in view are drawn again in it when they are
+// shown (those in view redraw themselves, figures.js).
+window.addEventListener("numera-theme", (e) => {
+  for (const d of docs) {
+    if (d === nb) continue;
+    for (const c of d.cells) {
+      (c.figureIds || []).forEach((id, i) => {
+        if (id) call("figure_svg", { id, theme: e.detail }).then((r) => { c.figures[i] = r.svg; }).catch(() => {});
+      });
+    }
+  }
+});
+
 // A file name for a plot: its title, if the SVG has one.
 function figureName(svg) {
   const t = /font-weight="600">([^<]+)<\/text>/.exec(svg);
@@ -899,7 +912,7 @@ async function exportDocument() {
   if (!path) return;
   if (!/\.(pdf|odt|html?)$/i.test(path)) path += `.${ext}`;
   // text cells as shown, with their values typeset in (see renderMarkdown)
-  const cells = nb.cells.map((c) => ({ kind: c.kind, source: (c.kind === "markdown" && c.baked) || $(".source", c.el).value, output: c.output, error: c.error, figures: c.figures }));
+  const cells = nb.cells.map((c) => ({ kind: c.kind, source: (c.kind === "markdown" && c.baked) || $(".source", c.el).value, output: c.output, error: c.error, figures: c.figures, figure_ids: c.figureIds || [] }));
   const unrun = nb.cells.filter((c) => c.kind === "code" && c.count == null && $(".source", c.el).value.trim()).length;
   try {
     toast(`Exporting ${path.split(/[\\/]/).pop()}…`);
@@ -1134,10 +1147,12 @@ function showTab(name) {
   if (!document.querySelector(`.sidebar #panel-${name}`)) name = "vars";
   document.querySelectorAll(".tab").forEach((x) => { x.classList.toggle("active", x.dataset.tab === name); x.setAttribute("aria-selected", x.dataset.tab === name); });
   document.querySelectorAll(".sidebar .panel").forEach((p) => p.classList.toggle("hidden", p.id !== `panel-${name}`));
-  try { localStorage.setItem("numera.tab", name); } catch {}
+  window.NumeraLayout?.set("tab", name);
   if (name === "files") listFiles(files.path || undefined);
 }
 document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
+// the window moved to another screen: its sidebar tab (the sizes are set by layout.js)
+window.addEventListener("numera-layout", () => showTab(window.NumeraLayout.get("tab") || "vars"));
 
 // ---------------------------------------------------------------- console
 const history = [];
@@ -1265,7 +1280,7 @@ $("#sideGrip").addEventListener("mousedown", (e) => {
     grip.classList.remove("dragging");
     window.removeEventListener("mousemove", move);
     window.removeEventListener("mouseup", up);
-    try { localStorage.setItem("numera.sidebarWidth", getComputedStyle(document.documentElement).getPropertyValue("--side-w").trim()); } catch {}
+    window.NumeraLayout?.keep("side");
     window.dispatchEvent(new Event("resize"));
   };
   window.addEventListener("mousemove", move);
@@ -1282,9 +1297,7 @@ $("#splitter").addEventListener("mousedown", (e) => {
   const up = () => {
     window.removeEventListener("mousemove", move);
     window.removeEventListener("mouseup", up);
-    if (window.NumeraSettings?.get("rememberConsole")) {
-      try { localStorage.setItem("numera.consoleHeight", getComputedStyle(document.documentElement).getPropertyValue("--console-h").trim()); } catch {}
-    }
+    if (window.NumeraSettings?.get("rememberConsole")) window.NumeraLayout?.keep("console");
   };
   window.addEventListener("mousemove", move);
   window.addEventListener("mouseup", up);
@@ -1854,8 +1867,7 @@ window.addEventListener("beforeunload", (e) => { if (docs.some((d) => d.dirty) &
     let last = window.NumeraSettings?.get("startFolder") || null;
     if (!last) try { last = localStorage.getItem("numera.folder"); } catch {}
     if (last) await call("list_dir", { path: last }).then((r) => (files.path = r.path), () => {});
-    let tab = "vars";
-    try { tab = localStorage.getItem("numera.tab") || "vars"; } catch {}
+    const tab = window.NumeraLayout?.get("tab") || "vars";
     if (tab !== "vars" && tab !== "settings") showTab(tab);
     logConsole("info", "Numera ready. Type commands here, or write a notebook above. Press F1 or type doc for help.");
   } catch (e) {

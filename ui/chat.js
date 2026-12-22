@@ -382,7 +382,7 @@
       };
       const up = () => {
         grip.removeEventListener("pointermove", move);
-        try { localStorage.setItem("numera.chatWidth", getComputedStyle(document.documentElement).getPropertyValue("--chat-w").trim()); } catch {}
+        window.NumeraLayout?.keep("chat");
         window.dispatchEvent(new Event("resize"));
       };
       grip.addEventListener("pointermove", move);

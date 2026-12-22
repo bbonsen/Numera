@@ -25,7 +25,7 @@
     const host = document.createElement("div");
     host.id = "figure";
     try {
-      host.innerHTML = (await call("figure_svg", { id })).svg; // produced by Numera's own SVG renderer
+      host.innerHTML = (await call("figure_svg", { id, theme: document.documentElement.dataset.theme })).svg; // produced by Numera's own SVG renderer
       document.getElementById("figure").replaceWith(host);
       Figures.attach(host, id, call, null, { inWindow: true, name: (params.get("title") || "figure").split(" — ").pop() });
     } catch (e) {

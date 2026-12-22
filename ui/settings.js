@@ -30,7 +30,11 @@
   const media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
   function applyTheme() {
     const dark = values.theme === "dark" || (values.theme === "system" && media && media.matches);
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    const theme = dark ? "dark" : "light";
+    if (document.documentElement.dataset.theme === theme) return;
+    document.documentElement.dataset.theme = theme;
+    // plots are drawn in this theme by the kernel (figures.js, app.js)
+    window.dispatchEvent(new CustomEvent("numera-theme", { detail: theme }));
   }
   function applySizes() {
     const r = document.documentElement.style;
@@ -50,18 +54,7 @@
   applyTheme();
   applySizes();
   applyPanes();
-  try {
-    const w = localStorage.getItem("numera.sidebarWidth");
-    if (w) document.documentElement.style.setProperty("--side-w", w);
-    const c = localStorage.getItem("numera.chatWidth");
-    if (c) document.documentElement.style.setProperty("--chat-w", c);
-  } catch {}
-  if (values.rememberConsole) {
-    try {
-      const h = localStorage.getItem("numera.consoleHeight");
-      if (h) document.documentElement.style.setProperty("--console-h", h);
-    } catch {}
-  }
+  // the sidebar, chat and console sizes: layout.js, per screen
 
   function save() {
     try {

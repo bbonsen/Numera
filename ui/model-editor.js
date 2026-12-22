@@ -459,6 +459,7 @@
   // lower case. The kernel's catalog (physical_components) gives its ports and parameters;
   // physical.js its symbol. Its physical ports are joined by the diagram's `links`.
   const PH = window.NumeraPhysical;
+  const SUBS = window.NumeraSubsystems;
   let phys = null; // name -> catalog entry, once loaded
   const isComp = (b) => /^[A-Z]/.test(b?.type || "");
   const comp = (b) => phys?.get(b.type);
@@ -2133,9 +2134,9 @@
     if (selIds().length > 1) {
       const n = selIds().length;
       el("h3", {}, box, `${n} blocks selected`);
-      el("div", { class: "hint" }, box, "Drag one to move them all. Ctrl/⌘ C copies them with the wires between them, Ctrl/⌘ X cuts, Ctrl/⌘ V pastes, Ctrl/⌘ D duplicates, R turns them, Delete removes them. Shift or Ctrl/⌘ click adds or removes a block; Shift drag on the background draws a selection box.");
+      el("div", { class: "hint" }, box, "Drag one to move them all. Ctrl/⌘ C copies them with the wires between them, Ctrl/⌘ X cuts, Ctrl/⌘ V pastes (also inside a subsystem or in another tab), Ctrl/⌘ D duplicates, Ctrl/⌘ G makes them a subsystem, R turns them, Delete removes them. Shift or Ctrl/⌘ click adds or removes a block; Shift drag on the background draws a selection box.");
       const row = el("div", { class: "row" }, box);
-      el("button", { onclick: () => groupSelection(), title: "Put the selected blocks in a subsystem; wires that cross its edge get inports and outports" }, row, "Make subsystem");
+      el("button", { onclick: () => groupSelection(), title: "Put the selected blocks in a subsystem; wires that cross its edge get inports and outports (Ctrl/⌘ G)" }, row, "Make subsystem");
       el("button", { onclick: () => { const sub = groupSelection(); if (sub) saveAsLibraryBlock(sub); }, title: "Put the selected blocks in a subsystem and save it as a block of a block library" }, row, "Save as library block…");
       return;
     }
@@ -2250,6 +2251,7 @@
       const row = el("div", { class: "row" }, box);
       if (b.type === "subsystem") {
         el("button", { onclick: () => enter(b.id) }, row, "Open subsystem");
+        el("button", { onclick: () => expandSubsystem(b.id), title: "Put its blocks back in this diagram, in its place, the wires joined up (Ctrl/⌘ Shift G)" }, row, "Expand subsystem");
         el("button", { onclick: () => saveAsLibraryBlock(b), title: "Save this subsystem as a block of a block library, with parameters set on each instance" }, row, "Save as library block…");
       }
       if (!["subsystem", "inport", "outport"].includes(b.type)) {
@@ -2586,6 +2588,10 @@
       toast("Leave inports and outports out of the selection: the new subsystem gets its own.", true);
       return null;
     }
+    if (inner.some(isComp)) {
+      toast("Physical components cannot go in a subsystem yet: leave them out of the selection.", true);
+      return null;
+    }
     const x0 = Math.min(...inner.map((b) => b.pos[0])), y0 = Math.min(...inner.map((b) => b.pos[1]));
     const blocks = inner.map((b) => ({ ...JSON.parse(JSON.stringify(b)), pos: [b.pos[0] - x0 + 180, b.pos[1] - y0 + 40] }));
     const right = Math.max(...blocks.map((b) => b.pos[0] + blockW(b))) + 80;
@@ -2593,7 +2599,11 @@
     const taken = () => ({ blocks: [...blocks, ...ins, ...outs] });
     const sub = { id: uniqueId(d, "subsystem"), pos: [x0, y0], type: "subsystem" };
     const inBy = new Map(), outBy = new Map();
-    for (const c of d.connections) {
+    // the new inports and outports in the order of the blocks they lead to and come from, top
+    // to bottom, so their wires do not cross
+    const yOf = (s) => d.blocks.find((b) => b.id === parseEnd(s).id)?.pos?.[1] ?? 0;
+    const order = (c) => (ids.has(parseEnd(c[1]).id) ? yOf(c[1]) : yOf(c[0]));
+    for (const c of [...d.connections].sort((a, b) => order(a) - order(b))) {
       const [s, t] = c;
       const si = ids.has(parseEnd(s).id), ti = ids.has(parseEnd(t).id);
       if (si && ti) conns.push(c.map((x, i) => (i === 2 ? shiftWire(x, -x0 + 180, -y0 + 40) : x)));
@@ -2625,6 +2635,17 @@
       st.sel = { kind: "block", id: sub.id };
     });
     return sub;
+  }
+
+  /** Put a subsystem's blocks back into the diagram that holds it (subsystems.js). */
+  function expandSubsystem(id) {
+    const d = diagram();
+    const tried = SUBS.expand(JSON.parse(JSON.stringify(d)), id);
+    if (tried.error) return toast(`Cannot expand: ${tried.error}.`, true);
+    mutate(() => {
+      dropLinPoints(id);
+      selectBlocks(SUBS.expand(d, id).ids);
+    });
   }
 
   // names a parameter refers to (candidates for mask parameters); text keys hold names or code
@@ -2855,7 +2876,7 @@
   }
   function duplicateSelection() {
     const clip = copyBlocks();
-    if (clip) pasteBlocks(clip, 30);
+    if (clip) pasteBlocks(clip, 1);
   }
 
   // ------------------------------------------------------------ copy and paste
@@ -2871,22 +2892,35 @@
     const connections = d.connections.filter(([s, t]) => ids.has(parseEnd(s).id) && ids.has(parseEnd(t).id));
     const links = (d.links || []).filter(([a, b]) => ids.has(PH.linkEnd(a).id) && ids.has(PH.linkEnd(b).id));
     pasteCount = 0;
-    return JSON.parse(JSON.stringify({ [CLIP_MARK]: 1, blocks, connections, ...(links.length ? { links } : {}) }));
+    return JSON.parse(JSON.stringify({ [CLIP_MARK]: 1, from: clipPlace(), blocks, connections, ...(links.length ? { links } : {}) }));
   }
-  function pasteBlocks(clip, offset) {
+  /** The diagram and level in view, to tell a paste where it was copied from from one elsewhere. */
+  const clipPlace = () => `${st.path || st.model?.name || ""}|${st.stack.join("/")}`;
+  /** The part of the diagram in sight: [x0, y0, x1, y1]. */
+  function viewBox() {
+    const r = svg()?.getBoundingClientRect();
+    if (!r?.width) return null;
+    const [x0, y0] = toDiagram(r.left, r.top), [x1, y1] = toDiagram(r.right, r.bottom);
+    return [x0, y0, x1, y1];
+  }
+  function pasteBlocks(clip, n) {
     if (!clip?.blocks?.length || st.chart) return;
     const d = diagram();
+    if (st.stack.length && clip.blocks.some(isComp)) return toast("Physical components cannot go in a subsystem yet: paste them on the top level.", true);
+    const box = [Math.min(...clip.blocks.map((b) => b.pos?.[0] ?? 0)), Math.min(...clip.blocks.map((b) => b.pos?.[1] ?? 0)),
+      Math.max(...clip.blocks.map((b) => (b.pos?.[0] ?? 0) + blockW(b))), Math.max(...clip.blocks.map((b) => (b.pos?.[1] ?? 0) + blockH(b)))];
+    const [dx, dy] = SUBS.pasteOffset(box, viewBox(), clip.from === undefined || clip.from === clipPlace(), n);
     const rename = new Map();
     const blocks = clip.blocks.map((b0) => {
       const b = JSON.parse(JSON.stringify(b0));
       const id = d.blocks.some((x) => x.id === b.id) || [...rename.values()].includes(b.id) ? uniqueId({ blocks: [...d.blocks, ...[...rename.values()].map((id) => ({ id }))] }, b.id.replace(/\d+$/, "") || b.type) : b.id;
       rename.set(b.id, id);
       b.id = id;
-      b.pos = [(b.pos?.[0] ?? 0) + offset, (b.pos?.[1] ?? 0) + offset];
+      b.pos = [(b.pos?.[0] ?? 0) + dx, (b.pos?.[1] ?? 0) + dy];
       return b;
     });
     const ren = (s) => { const e = parseEnd(s); return rename.get(e.id) + s.slice(e.id.length); };
-    const connections = (clip.connections || []).filter(([s, t]) => rename.has(parseEnd(s).id) && rename.has(parseEnd(t).id)).map(([s, t, m]) => (m ? [ren(s), ren(t), shiftWire(m, offset, offset)] : [ren(s), ren(t)]));
+    const connections = (clip.connections || []).filter(([s, t]) => rename.has(parseEnd(s).id) && rename.has(parseEnd(t).id)).map(([s, t, m]) => (m ? [ren(s), ren(t), shiftWire(m, dx, dy)] : [ren(s), ren(t)]));
     const links = (clip.links || []).filter(([a, b]) => rename.has(PH.linkEnd(a).id) && rename.has(PH.linkEnd(b).id))
       .map(([a, b]) => [a, b].map((e) => { const { id, port } = PH.linkEnd(e); return `${rename.get(id)}.${port}`; }));
     mutate(() => {
@@ -2913,7 +2947,7 @@
   const keptClip = () => { try { return JSON.parse(localStorage.getItem("numera.blockClipboard") || "null"); } catch { return null; } };
   function pasteClip(clip) {
     pasteCount += 1;
-    pasteBlocks(clip, 30 * pasteCount);
+    pasteBlocks(clip, pasteCount);
   }
   function onClipKey(k) {
     const op = (clipOp = { kind: k, done: false, t: performance.now() });
@@ -3632,6 +3666,14 @@
     if (modKey && k === "z") { e.preventDefault(); e.stopImmediatePropagation(); e.shiftKey ? restore(st.redo, st.undo) : restore(st.undo, st.redo); }
     else if (modKey && k === "y") { e.preventDefault(); e.stopImmediatePropagation(); restore(st.redo, st.undo); }
     else if (modKey && k === "d") { e.preventDefault(); e.stopImmediatePropagation(); if (!st.chart) duplicateSelection(); }
+    else if (modKey && k === "g" && !e.altKey && !st.chart) {
+      // Ctrl/⌘ G: the selection into a subsystem; Ctrl/⌘ Shift G: a subsystem's blocks back out
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const one = selIds().length === 1 ? blockById(selIds()[0]) : null;
+      if (e.shiftKey) { if (one?.type === "subsystem") expandSubsystem(one.id); }
+      else if (selIds().length) groupSelection();
+    }
     else if (!modKey && !e.altKey && k === "r" && st.sel?.kind === "block" && !st.chart) {
       e.preventDefault();
       const bs = selIds().map(blockById).filter(Boolean);
