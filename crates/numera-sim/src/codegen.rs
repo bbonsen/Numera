@@ -1624,10 +1624,13 @@ fn insert_helpers(s: String) -> String {
     s.replace(HELPERS_MARK, helpers.trim_end())
 }
 
+/// A value of a struct port: its C path, its name in logs and its data type.
+pub(crate) type PortValue = (String, String, crate::model::DataType);
+
 /// The values of top-level port i when it carries a nonvirtual bus (a C struct): each one's C
 /// path below the port's field (`.motion.pos[0]`), its name in logs (`motion.pos[1]`) and its
 /// data type, in signal order.
-pub(crate) fn port_struct(c: &Compiled, i: usize) -> Result<Option<Vec<(String, String, crate::model::DataType)>>, String> {
+pub(crate) fn port_struct(c: &Compiled, i: usize) -> Result<Option<Vec<PortValue>>, String> {
     let s = match c.model.blocks[i].kind {
         BlockKind::Inport { .. } => c.outs[i][0],
         BlockKind::Outport => c.inputs[i][0],
