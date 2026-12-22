@@ -1132,6 +1132,12 @@ pick up the change. A library is a folder of <code>.nblock</code> files (or one 
 a library folder — <code>blocks</code> next to the model, the user library folder, or another folder set in
 <b>Settings ▸ Block libraries</b>. A model keeps a copy of each library block it uses, so it still opens, runs and generates C
 when the library is missing (the block shows ⚠). See <code>examples/library_demo.nsim</code>.</p>
+<p>In a block file's properties, open a parameter to give it a <b>type</b> (whole number, on/off, one of a list), a <b>unit</b> and a
+<b>range</b>: instances then show lists and the range, and a value out of range stops the simulation with a message.
+<b>New version…</b> raises the block's version with a note on what changed; models made with an older version list the notes when
+they open, and the instance shows them (↑) until you press <b>Mark as reviewed</b>. A library with <code>"locked": true</code> in its
+<code>library.json</code> is read-only (🔒 in the palette). <b>Break link</b> gives one instance its own copy of the block (✎):
+double-click it to change that copy in this model only; <b>Restore link</b> takes the library's block again.</p>
 <p><b>State charts.</b> Double-click a state-machine block to edit it. Drop a state onto another (or drag it there) to make it a
 substate; a state with substates has <b>exclusive</b> substates (one active, starting at the initial one) or <b>parallel</b> ones
 (all active, dashed borders), and a <b>history</b> junction (H: resume the last substate, H*: all of them). Actions can

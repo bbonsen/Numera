@@ -814,15 +814,17 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             let mut model = lib::read_document(path).map_err(|e| format!("cannot open {path}: {e}"))?;
             check_shape(&model)?;
             numera_sim::check_format_version(&model)?;
-            let unknown = numera_sim::unknown_keys(&model);
             let path = document_path(path);
             if !lib::is_block_path(&path) {
                 enter_folder_of(&path);
             }
             // library blocks: refresh their copies; a missing library leaves the copy in use
             let mut warnings = if lib::uses_libraries(&model) { lib::link(&mut model, &lib::Libraries::for_model(Path::new(&path).parent())) } else { Vec::new() };
-            warnings.extend(unknown);
-            Ok(json!({ "path": path, "model": model, "warnings": warnings, "trust": trust::status(&path) }))
+            // after linking, so that the copies checked are the libraries' blocks
+            warnings.extend(numera_sim::unknown_keys(&model));
+            // a block of a locked library opens read-only
+            let locked = lib::is_block_path(&path) && lib::is_locked(&path);
+            Ok(json!({ "path": path, "model": model, "warnings": warnings, "trust": trust::status(&path), "locked": locked }))
         }
         "save_model" => {
             let path = str_arg(args, "path")?;
@@ -1937,6 +1939,40 @@ mod tests {
         let r = k.handle("list_dir", &json!({ "path": ".." })).unwrap();
         assert!(r["path"].as_str().unwrap().ends_with(&format!("numera_ls_{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_block_of_a_locked_library_opens_read_only() {
+        let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // opening enters the folder
+        let dir = std::env::temp_dir().join(format!("numera_kernel_locked_{}", std::process::id()));
+        let lib = dir.join("blocks").join("team");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("library.json"), r#"{ "name": "Team", "locked": true }"#).unwrap();
+        let block = r#"{ "name": "amp", "mask": { "version": 2, "params": [{ "name": "g", "default": 2 }] },
+            "blocks": [{ "id": "u", "type": "inport" }, { "id": "k", "type": "gain", "k": "g" }, { "id": "y", "type": "outport" }],
+            "connections": [["u", "k"], ["k", "y"]] }"#;
+        std::fs::write(lib.join("amp.nblock"), block).unwrap();
+        let path = lib.join("amp.nblock").to_string_lossy().into_owned();
+        let mut k = Kernel::new();
+        let r = k.handle("open_model", &json!({ "path": path })).unwrap();
+        assert_eq!(r["locked"], true);
+        assert_eq!(r["warnings"], json!([]), "a block file's mask and init are known keys");
+        let e = k.handle("save_model", &json!({ "path": path, "model": r["model"] })).unwrap_err();
+        assert!(e.contains("locked"), "{e}");
+        // a model next to the library: its instance made with version 1 hears of version 2
+        let model = json!({ "name": "m", "t_end": 1, "dt": 0.1,
+            "blocks": [{ "id": "c", "type": "constant", "value": 1 },
+                       { "id": "a", "type": "library_block", "library": "team", "block": "amp", "version": 1, "params": { "g": 3, "h": 1 } },
+                       { "id": "y", "type": "outport" }],
+            "connections": [["c", "a"], ["a", "y"]] });
+        let mp = dir.join("m.nsim");
+        std::fs::write(&mp, model.to_string()).unwrap();
+        let r = k.handle("open_model", &json!({ "path": mp.to_string_lossy() })).unwrap();
+        assert_eq!(r["locked"], false);
+        let w: Vec<String> = serde_json::from_value(r["warnings"].clone()).unwrap();
+        assert!(w.iter().any(|x| x.contains("team/amp is now version 2")), "{w:?}");
+        assert!(w.iter().any(|x| x.contains("has no parameter \"h\"")), "{w:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod ode;
 mod pdepe;
 pub mod realtime;
 pub mod script;
+pub mod lookup;
 pub mod sources;
 
 pub use codegen::{generate, generate_c, GeneratedCode};
@@ -223,6 +224,8 @@ pub fn check_format_version(json: &serde_json::Value) -> Result<(), String> {
 
 /// Keys that the editor writes and the simulator does not read.
 const EDITOR_KEYS: &[&str] = &["notes", "format_version"];
+/// The keys of a block definition (a model document with a `mask`) besides a model's.
+const BLOCK_DOC_KEYS: &[&str] = &["mask", "format", "init"];
 
 /// Warnings for the keys of a model and its blocks that Numera does not know (a misspelled
 /// `"uper"` is otherwise ignored without a word): `block i: unknown key "uper"`. A key counts
@@ -236,7 +239,8 @@ pub fn unknown_keys(json: &serde_json::Value) -> Vec<String> {
         let base = json!({ "name": "m", "t_end": 1, "blocks": [], "connections": [] });
         let outcome = |m: &J| serde_json::from_value::<Model>(m.clone()).map_err(|e| e.to_string());
         let plain = outcome(&base);
-        for k in obj.keys().filter(|k| !EDITOR_KEYS.contains(&k.as_str()) && base.get(k.as_str()).is_none()) {
+        let is_block = obj.get("mask").is_some_and(J::is_object);
+        for k in obj.keys().filter(|k| !EDITOR_KEYS.contains(&k.as_str()) && base.get(k.as_str()).is_none() && !(is_block && BLOCK_DOC_KEYS.contains(&k.as_str()))) {
             let mut m = base.clone();
             m[k.as_str()] = probe.clone();
             if outcome(&m) == plain {
@@ -248,8 +252,18 @@ pub fn unknown_keys(json: &serde_json::Value) -> Vec<String> {
         for b in list.as_array().into_iter().flatten() {
             let (Some(obj), Some(id), Some(ty)) = (b.as_object(), b.get("id").and_then(J::as_str), b.get("type").and_then(J::as_str)) else { continue };
             let at = format!("{path}{id}");
-            if ty == library::INSTANCE_TYPE || physical::is_component(ty) {
-                continue; // parameters of their own, checked where they are defined
+            if ty == library::INSTANCE_TYPE {
+                instance(obj, &at, probe, out);
+                continue;
+            }
+            if let Some(c) = physical::component_info(ty) {
+                for k in obj.keys().filter(|k| !physical::BLOCK_KEYS.contains(&k.as_str()) && !EDITOR_KEYS.contains(&k.as_str())) {
+                    if !c.params.iter().any(|p| &p.name == k) {
+                        let names: Vec<&str> = c.params.iter().map(|p| p.name.as_str()).collect();
+                        out.push(format!("block {at}: unknown key \"{k}\" (a {ty} has {})", if names.is_empty() { "no parameters".into() } else { format!("the parameters {}", names.join(", ")) }));
+                    }
+                }
+                continue;
             }
             let base = serde_json::json!({ "id": id, "type": ty });
             let outcome = |m: &J| serde_json::from_value::<Block>(m.clone()).map_err(|e| e.to_string());
@@ -264,6 +278,25 @@ pub fn unknown_keys(json: &serde_json::Value) -> Vec<String> {
             if let Some(inner) = b.get("blocks") {
                 blocks(inner, &format!("{at}/"), probe, out);
             }
+        }
+    }
+    /// A library block instance: its own keys, parameters the block has, and the blocks of
+    /// its copy (the library's definition).
+    fn instance(obj: &serde_json::Map<String, J>, at: &str, probe: &J, out: &mut Vec<String>) {
+        const KEYS: &[&str] = &["id", "type", "pos", "size", "rotation", "library", "block", "params", "copy", "version", "linked"];
+        for k in obj.keys().filter(|k| !KEYS.contains(&k.as_str()) && !EDITOR_KEYS.contains(&k.as_str())) {
+            out.push(format!("block {at}: unknown key \"{k}\""));
+        }
+        let Some(copy) = obj.get("copy") else { return };
+        let names: Vec<String> = library::mask_params(copy).into_iter().map(|(n, _)| n).collect();
+        for k in obj.get("params").and_then(J::as_object).into_iter().flat_map(|p| p.keys()) {
+            if !names.contains(k) {
+                let lib = format!("{}/{}", obj.get("library").and_then(J::as_str).unwrap_or("?"), obj.get("block").and_then(J::as_str).unwrap_or("?"));
+                out.push(format!("block {at}: {lib} has no parameter \"{k}\" ({})", if names.is_empty() { "it has none".into() } else { format!("its parameters: {}", names.join(", ")) }));
+            }
+        }
+        if let Some(inner) = copy.get("blocks") {
+            blocks(inner, &format!("{at}/"), probe, out);
         }
     }
     if let Some(list) = json.get("blocks") {
@@ -344,7 +377,7 @@ fn prepare(json: &serde_json::Value, it: Option<&mut Interpreter>, base: Option<
     let mut ctx = Resolver { it: if is_block || structural { None } else { it }, own: None, structural, guessed: Vec::new() };
     if is_block {
         let defaults = library::mask_params(&v);
-        ctx.set_params(&defaults, &serde_json::Map::new(), None, "block")?;
+        ctx.set_params(&defaults, &library::param_specs(&v), &serde_json::Map::new(), None, "block")?;
     }
     if let Some(code) = v.get("init").and_then(|c| c.as_str()).filter(|c| !c.trim().is_empty()) {
         let code = code.to_string();
@@ -464,7 +497,15 @@ impl Resolver<'_> {
     /// Define the mask parameters `defs` in this resolver's workspace: the value given in
     /// `given` (an expression evaluated by `outer`, or a number) or else the default (an
     /// expression of the parameters before it).
-    fn set_params(&mut self, defs: &[(String, serde_json::Value)], given: &serde_json::Map<String, serde_json::Value>, mut outer: Option<&mut Resolver>, block: &str) -> Result<(), String> {
+    /// Values outside a parameter's type or range (`specs`) are errors.
+    fn set_params(
+        &mut self,
+        defs: &[(String, serde_json::Value)],
+        specs: &[library::ParamSpec],
+        given: &serde_json::Map<String, serde_json::Value>,
+        mut outer: Option<&mut Resolver>,
+        block: &str,
+    ) -> Result<(), String> {
         for k in given.keys() {
             if !defs.iter().any(|(n, _)| n == k) {
                 let names: Vec<&str> = defs.iter().map(|(n, _)| n.as_str()).collect();
@@ -482,6 +523,11 @@ impl Resolver<'_> {
                     v => library::json_value(v).map_err(|e| format!("{block}: default of parameter `{name}`: {e}"))?,
                 },
             };
+            if !self.structural {
+                if let Some(spec) = specs.iter().find(|s| &s.name == name) {
+                    spec.check(&value).map_err(|e| format!("{block}: parameter `{name}` {e}"))?;
+                }
+            }
             self.interp().set_var(name, value);
         }
         Ok(())
@@ -499,7 +545,7 @@ impl Resolver<'_> {
         let copy = library::normalize(copy.clone(), name).map_err(|e| format!("{id} ({lib}/{name}): {e}"))?;
         let given = obj.get("params").and_then(|p| p.as_object()).cloned().unwrap_or_default();
         let mut inner = Resolver { it: None, own: None, structural: self.structural, guessed: Vec::new() };
-        inner.set_params(&library::mask_params(&copy), &given, Some(self), id)?;
+        inner.set_params(&library::mask_params(&copy), &library::param_specs(&copy), &given, Some(self), id)?;
         if let Some(code) = copy.get("init").and_then(|c| c.as_str()).filter(|c| !c.trim().is_empty()) {
             inner.run_init(code).map_err(|e| format!("{id} ({lib}/{name}): init code: {e}"))?;
         }

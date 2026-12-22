@@ -738,9 +738,11 @@
     error: null,
   };
 
+  /** The diagram inside block `id` of `d`: a subsystem, or the own copy of a library block whose link is broken. */
+  const kidOf = (d, id) => { const b = d?.blocks?.find((x) => x.id === id); return b?.type === "library_block" ? b.copy : b; };
   const diagram = () => {
     let d = st.model;
-    for (const id of st.stack) d = d.blocks.find((b) => b.id === id);
+    for (const id of st.stack) d = kidOf(d, id);
     return d;
   };
   const blockById = (id) => diagram().blocks.find((b) => b.id === id);
@@ -755,7 +757,7 @@
     to.push(JSON.stringify({ model: st.model, stack: st.stack }));
     const s = JSON.parse(from.pop());
     st.model = s.model;
-    st.stack = s.stack.filter((_, i) => { let d = st.model; for (const id of s.stack.slice(0, i + 1)) d = d && d.blocks.find((b) => b.id === id); return !!d; });
+    st.stack = s.stack.filter((_, i) => { let d = st.model; for (const id of s.stack.slice(0, i + 1)) d = d && kidOf(d, id); return !!d; });
     st.sel = null;
     setDirty(true);
     render();
@@ -805,7 +807,7 @@
   function parentOf() {
     if (!st.stack.length) return null;
     let p = st.model;
-    for (const id of st.stack.slice(0, -1)) p = p.blocks.find((b) => b.id === id);
+    for (const id of st.stack.slice(0, -1)) p = kidOf(p, id);
     return { d: p, id: st.stack[st.stack.length - 1] };
   }
   /** Links outside the open subsystem to its connection port `oldId`: renamed (or dropped without `newId`). */
@@ -2382,8 +2384,12 @@
     }
     // model settings
     const m = st.model;
-    el("h3", {}, box, st.stack.length ? `Subsystem ${st.stack[st.stack.length - 1]}` : "Model");
-    if (st.stack.length) {
+    const here = parentOf();
+    const ownCopy = here && here.d.blocks.find((b) => b.id === here.id)?.type === "library_block";
+    el("h3", {}, box, !st.stack.length ? "Model" : ownCopy ? `Library block ${here.id} (own copy)` : `Subsystem ${here.id}`);
+    if (ownCopy) {
+      el("div", { class: "info" }, box, "The link of this instance to its library is broken: this is its own copy of the block, and changes here stay in this model. Its parameters are those of the block's mask.");
+    } else if (st.stack.length) {
       el("div", { class: "info" }, box, "Inport blocks are the subsystem's inputs and outport blocks its outputs, numbered in the order they were added. Connection port blocks are its physical ports: link to them here, and to the subsystem's port outside.");
     }
     field(box, "Model name", m.name, (v) => { if (!v.trim()) throw new Error("required"); mutate(() => (m.name = v.trim())); });
@@ -2445,8 +2451,18 @@
   const blockLabel = (b) => (b.type === "library_block" ? libTitle(b) : isComp(b) ? b.type : LABEL[b.type] || b.type);
   const IMG_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9eE.,\s+-]+$/; // SVG path data only: nothing a shared library could run
   const escHtml = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-  /** "missing": no library and no copy; "unlinked": the library is not here, the copy is used. */
-  const libStatus = (b) => (!b.copy ? "missing" : libs && !libEntry(b.library, b.block) ? "unlinked" : "");
+  /** "missing": no library and no copy; "broken": the link is broken, the instance has its own copy;
+   * "unlinked": the library is not here, the copy is used; "outdated": the library holds a newer version. */
+  const libStatus = (b) => {
+    if (!b.copy) return "missing";
+    if (b.linked === false) return "broken";
+    const e = libs && libEntry(b.library, b.block);
+    if (libs && !e) return "unlinked";
+    return e && b.version && (e.version || 1) > b.version ? "outdated" : "";
+  };
+  const LIB_BADGE = { missing: "✕", unlinked: "⚠", broken: "✎", outdated: "↑" };
+  /** The change notes of a library block after version `since`. */
+  const changesSince = (def, since) => (def?.mask?.changes || []).filter((c) => c.version > since).sort((a, b) => a.version - b.version);
   function libSummary(b) {
     const p = b.params || {};
     return libParams(b.copy).filter((x) => x.name in p).map((x) => `${x.name}=${vecText(p[x.name])}`).join(" ");
@@ -2454,7 +2470,11 @@
   function libTooltip(b) {
     const s = libStatus(b);
     return `${b.id} (${b.library} ▸ ${b.block})${b.copy?.mask?.description ? "\n" + b.copy.mask.description : ""}` +
-      (s === "missing" ? "\nThe library is missing and the model holds no copy of this block." : s === "unlinked" ? "\nThe library is not here: the copy saved in the model is used." : "\nDouble-click to edit the library block.");
+      (s === "missing" ? "\nThe library is missing and the model holds no copy of this block."
+        : s === "unlinked" ? "\nThe library is not here: the copy saved in the model is used."
+        : s === "broken" ? "\nThe link to the library is broken: this instance has its own copy. Double-click to open it."
+        : s === "outdated" ? "\nThe library holds a newer version of this block: select it to read what changed."
+        : "\nDouble-click to edit the library block.");
   }
   function libIconSvg(def) {
     const img = def?.mask?.image;
@@ -2485,7 +2505,7 @@
     const s = libStatus(b);
     if (s) {
       const t = svgEl("text", { class: `lib-badge ${s}`, x: w + 3, y: 2 }, g);
-      t.textContent = s === "missing" ? "✕" : "⚠";
+      t.textContent = LIB_BADGE[s];
     }
   }
 
@@ -2510,7 +2530,7 @@
     const walk = (blocks) => {
       for (const b of blocks || []) {
         if (b.type === "subsystem") walk(b.blocks);
-        if (b.type !== "library_block") continue;
+        if (b.type !== "library_block" || b.linked === false) continue;
         const e = libEntry(b.library, b.block);
         if (e && JSON.stringify(e.definition) !== JSON.stringify(b.copy)) b.copy = JSON.parse(JSON.stringify(e.definition));
       }
@@ -2526,9 +2546,9 @@
     el("button", { type: "button", class: "link", title: "Look for libraries again", "aria-label": "Reload the block libraries", onclick: () => loadLibraries(true) }, head, "↻");
     for (const lib of libs?.libraries || []) {
       const group = `lib:${lib.id}`;
-      const det = el("details", { class: "lib", title: `${lib.description ? lib.description + "\n" : ""}${lib.path}` }, box);
+      const det = el("details", { class: "lib", title: `${lib.description ? lib.description + "\n" : ""}${lib.path}${lib.locked ? "\nLocked: its blocks can be used and opened, not changed." : ""}` }, box);
       det.open = !st.palFolded.includes(group);
-      el("summary", {}, det, lib.name);
+      el("summary", {}, det, lib.locked ? `${lib.name} 🔒` : lib.name);
       det.querySelector("summary").addEventListener("click", () => setTimeout(() => {
         const f = st.palFolded.filter((g) => g !== group);
         if (!det.open) f.push(group);
@@ -2623,7 +2643,7 @@
     const e = libEntry(lib, name);
     if (!e) return toast(`Library block ${lib}/${name} was not found`, true);
     const d = diagram();
-    const b = { id: uniqueId(d, name), pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10], type: "library_block", library: lib, block: name, params: {}, copy: JSON.parse(JSON.stringify(e.definition)) };
+    const b = { id: uniqueId(d, name), pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10], type: "library_block", library: lib, block: name, version: e.version || 1, params: {}, copy: JSON.parse(JSON.stringify(e.definition)) };
     placeFree(d, b);
     mutate(() => { d.blocks.push(b); st.sel = { kind: "block", id: b.id }; });
   }
@@ -2635,27 +2655,95 @@
     return !x.includes(";") && m.length === 1 ? m[0] : m;
   });
 
+  /** A literal value of a typed parameter checked as the kernel does it (expressions are checked when the model runs). */
+  function checkParam(p, v) {
+    if (typeof v === "string") return;
+    const xs = (Array.isArray(v) ? v.flat() : [v]).map(Number);
+    const unit = p.unit ? ` ${p.unit}` : "";
+    if (p.type === "integer" && xs.some((x) => !Number.isInteger(x))) throw new Error(`${p.name} must be a whole number`);
+    if (p.type === "boolean" && (xs.length !== 1 || (xs[0] !== 0 && xs[0] !== 1))) throw new Error(`${p.name} must be 0 or 1`);
+    if (p.min !== undefined && p.min !== null && xs.some((x) => !(x >= p.min))) throw new Error(`${p.name} must be at least ${p.min}${unit}`);
+    if (p.max !== undefined && p.max !== null && xs.some((x) => !(x <= p.max))) throw new Error(`${p.name} must be at most ${p.max}${unit}`);
+  }
+  /** A choice's options as [value, label]. */
+  const paramOptions = (p) => (p.options || []).map((o) => (typeof o === "object" ? [Number(o.value), o.label || String(o.value)] : [Number(o), String(o)]));
+  const rangeText = (p) => {
+    const lo = p.min ?? null, hi = p.max ?? null, u = p.unit ? ` ${p.unit}` : "";
+    return lo !== null && hi !== null ? `from ${lo} to ${hi}${u}` : lo !== null ? `at least ${lo}${u}` : hi !== null ? `at most ${hi}${u}` : "";
+  };
+  /** The field of one mask parameter, by its type: a list for booleans and choices, text for numbers. */
+  function paramField(box, b, p) {
+    const cur = b.params?.[p.name];
+    const set = (v) => mutate(() => { b.params ||= {}; if (v === undefined) delete b.params[p.name]; else b.params[p.name] = v; });
+    const label = `${p.name}${p.label ? " — " + p.label : ""}${p.unit ? ` [${p.unit}]` : ""}`;
+    const def = vecText(p.default ?? 0);
+    if (p.type === "boolean" || p.type === "choice") {
+      const opts = p.type === "boolean" ? [[1, "on"], [0, "off"]] : paramOptions(p);
+      const name = (x) => opts.find(([v]) => String(v) === String(x))?.[1] ?? x;
+      const list = [["", `default (${name(def)})`], ...opts.map(([v, t]) => [String(v), t])];
+      // an expression set in the file stays selectable
+      if (cur !== undefined && !list.some(([v]) => v === String(cur))) list.push([String(cur), `${cur} (expression)`]);
+      field(box, label, cur === undefined ? "" : String(cur), (s) => set(s === "" ? undefined : list.some(([v]) => v === s) && !isNaN(+s) ? +s : s), { options: list, hint: p.doc });
+      return;
+    }
+    const range = rangeText(p);
+    field(box, label, cur === undefined ? "" : vecText(cur), (s) => {
+      const v = s.trim() === "" ? undefined : paramValue(s);
+      if (v !== undefined) checkParam(p, v);
+      set(v);
+    }, { placeholder: `default: ${def}`, hint: [p.type === "integer" ? "a whole number" : "", range].filter(Boolean).join(", ") || undefined });
+  }
   function libraryProps(box, b, d) {
     const e = libEntry(b.library, b.block);
     const status = libStatus(b);
-    el("div", { class: "info" }, box, `Library ${b.library} ▸ ${b.block}${b.copy?.mask?.description ? " — " + b.copy.mask.description : ""}`);
+    const lib = libs?.libraries?.find((l) => l.id === b.library);
+    el("div", { class: "info" }, box, `Library ${b.library} ▸ ${b.block}${b.version ? `, version ${b.version}` : ""}${b.copy?.mask?.description ? " — " + b.copy.mask.description : ""}`);
     if (status === "missing") el("div", { class: "err" }, box, `Library “${b.library}” was not found and the model holds no copy of this block, so the model cannot run. Add the library in Settings ▸ Block libraries.`);
     if (status === "unlinked") el("div", { class: "warn" }, box, `Library “${b.library}” is not here: the copy saved in the model is used. Add the library (Settings ▸ Block libraries) to follow its changes.`);
-    const params = libParams(b.copy);
-    for (const p of params) {
-      const cur = b.params?.[p.name];
-      field(box, p.label ? `${p.name} — ${p.label}` : p.name, cur === undefined ? "" : vecText(cur), (s) => {
-        const v = s.trim() === "" ? undefined : paramValue(s);
-        mutate(() => { b.params ||= {}; if (v === undefined) delete b.params[p.name]; else b.params[p.name] = v; });
-      }, { placeholder: `default: ${vecText(p.default ?? 0)}` });
+    if (status === "broken") el("div", { class: "warn" }, box, "The link to the library is broken: this instance has its own copy of the block, which you can open and change. Changes to the library no longer reach it.");
+    if (status === "outdated") {
+      const box2 = el("div", { class: "warn" }, box);
+      el("div", {}, box2, `The library now holds version ${e.version} of this block; this instance was made with version ${b.version}. It already uses the new version. What changed:`);
+      const notes = changesSince(e.definition, b.version);
+      const ul = el("ul", {}, box2);
+      for (const c of notes) el("li", {}, ul, `version ${c.version}: ${c.note}`);
+      if (!notes.length) el("li", {}, ul, "(no change notes)");
+      el("button", { onclick: () => mutate(() => { b.version = e.version; }), title: "Record that this instance follows the current version" }, el("div", { class: "row" }, box2), "Mark as reviewed");
     }
+    const params = libParams(b.copy);
+    for (const p of params) paramField(box, b, p);
     if (params.length) el("div", { class: "hint" }, box, "Each parameter is a number or an expression of workspace variables; empty takes the default.");
     else el("div", { class: "hint" }, box, "This block has no parameters.");
     field(box, "Rotation", String(rotOf(b)), (v) => mutate(() => { setOrDelete(b, "rotation", +v || undefined); delete b.size; }),
       { options: [["0", "0°"], ["90", "90° (inputs on top)"], ["180", "180° (inputs on the right)"], ["270", "270° (inputs below)"]] });
     const row = el("div", { class: "row" }, box);
-    if (e) el("button", { onclick: () => editLibraryBlock(b), title: "Open the block's diagram from its library; saving it updates every model that uses it" }, row, "Edit library block");
+    if (status === "broken") {
+      el("button", { onclick: () => enter(b.id), title: "Open this instance's own copy of the block (double-click)" }, row, "Open block");
+      if (e) el("button", { onclick: () => restoreLink(b), title: "Use the library's block again; this instance's changes are dropped" }, row, "Restore link");
+    } else {
+      if (e) el("button", { onclick: () => editLibraryBlock(b), title: lib?.locked ? "Open the block's diagram from its library (locked: read-only)" : "Open the block's diagram from its library; saving it updates every model that uses it" }, row, lib?.locked ? "View library block" : "Edit library block");
+      if (b.copy) el("button", { onclick: () => breakLink(b), title: "Give this instance its own copy of the block, to change it in this model only" }, row, "Break link");
+    }
     el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete block");
+  }
+  async function breakLink(b) {
+    const ok = await dialog(`Break the link of ${b.id} to ${b.library} ▸ ${b.block}?`, [], "Break link",
+      "The instance keeps its own copy of the block, which you can then open and change in this model. Changes to the library will no longer reach it; Restore link takes the library's block again.");
+    if (ok) mutate(() => { b.linked = false; });
+  }
+  async function restoreLink(b) {
+    const e = libEntry(b.library, b.block);
+    if (!e) return;
+    const ok = await dialog(`Restore the link of ${b.id}?`, [], "Restore link", `The instance uses ${b.library} ▸ ${b.block} from the library again (version ${e.version || 1}); the changes made to its own copy are dropped.`);
+    if (!ok) return;
+    mutate(() => {
+      delete b.linked;
+      b.copy = JSON.parse(JSON.stringify(e.definition));
+      b.version = e.version || 1;
+      // parameters the library block no longer has
+      const names = new Set(libParams(b.copy).map((p) => p.name));
+      for (const k of Object.keys(b.params || {})) if (!names.has(k)) delete b.params[k];
+    });
   }
 
   function editLibraryBlock(b) {
@@ -2782,11 +2870,12 @@
   }
 
   /** A small form over the editor; resolves to the values, or null when cancelled. */
-  function dialog(title, fields, ok) {
+  function dialog(title, fields, ok, text) {
     return new Promise((resolve) => {
       const back = el("div", { class: "me-dialog-back" }, st.root);
       const form = el("form", { class: "me-dialog", role: "dialog", "aria-label": title }, back);
       el("h3", {}, form, title);
+      if (text) el("p", {}, form, text);
       const inputs = {};
       for (const f of fields) {
         const lab = el("label", {}, form, f.label);
@@ -2818,7 +2907,7 @@
           done(v);
         } catch (x) { err.textContent = x.message; }
       });
-      setTimeout(() => inputs[fields[0].key]?.focus(), 0);
+      setTimeout(() => (fields.length ? inputs[fields[0].key] : form.querySelector("button.primary"))?.focus(), 0);
     });
   }
 
@@ -2827,10 +2916,15 @@
     const used = [...freeNames(sub.blocks)];
     let last = "";
     try { last = localStorage.getItem("numera.lastLibrary") || ""; } catch {}
-    const ids = (libs?.libraries || []).map((l) => l.id);
+    const ids = (libs?.libraries || []).filter((l) => !l.locked).map((l) => l.id);
+    const locked = (libs?.libraries || []).filter((l) => l.locked).map((l) => l.id);
+    if (locked.includes(last)) last = "";
     const v = await dialog("Save as library block", [
       { key: "library", label: "Library", value: last || ids[0] || "my_blocks", list: ids, hint: `An existing library, or a new one in ${libs?.user_folder || "the user library folder"}.`,
-        check: (x) => { if (!/^[\p{L}\p{N}_][\p{L}\p{N}_ .-]*$/u.test(x.trim())) throw new Error("Library: letters, digits, spaces, - and _"); } },
+        check: (x) => {
+          if (!/^[\p{L}\p{N}_][\p{L}\p{N}_ .-]*$/u.test(x.trim())) throw new Error("Library: letters, digits, spaces, - and _");
+          if (locked.includes(x.trim())) throw new Error(`Library ${x.trim()} is locked (read-only): choose another one`);
+        } },
       { key: "name", label: "Block name", value: sub.id.replace(/\d+$/, "") || "block", check: (x) => { if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(x.trim()) || x.includes("__")) throw new Error("Block name: letters, digits and _, not starting with a digit"); } },
       { key: "title", label: "Title", value: "", placeholder: "shown in the palette and on the block" },
       { key: "icon", label: "Icon text", value: "", placeholder: "a short text drawn in the block, e.g. PI" },
@@ -2858,7 +2952,7 @@
       const at = d.blocks.findIndex((b) => b.id === sub.id);
       if (at >= 0) {
         // the subsystem becomes an instance; names the model defines keep their values
-        const inst = { id: sub.id, pos: sub.pos, type: "library_block", library, block: name, params: Object.fromEntries(params.filter((p) => used.includes(p.name)).map((p) => [p.name, p.name])), copy: libEntry(library, name)?.definition || def };
+        const inst = { id: sub.id, pos: sub.pos, type: "library_block", library, block: name, version: libEntry(library, name)?.version || 1, params: Object.fromEntries(params.filter((p) => used.includes(p.name)).map((p) => [p.name, p.name])), copy: libEntry(library, name)?.definition || def };
         for (const k of ["size", "rotation"]) if (sub[k] !== undefined) inst[k] = sub[k];
         mutate(() => { d.blocks[at] = inst; st.sel = { kind: "block", id: inst.id }; });
       }
@@ -2870,6 +2964,7 @@
 
   /** The mask of a library block file: what instances show and set. */
   function maskProps(box, m) {
+    if (st.locked) el("div", { class: "warn" }, box, "This block belongs to a locked library: it opens read-only, and Save is refused. Use Save as… to keep a changed copy elsewhere.");
     el("div", { class: "info" }, box, "This is a block of a library: its inports and outports are the block's ports, and its parameters are set on each instance. Save to update the library; models pick up the change when opened or simulated.");
     const mask = m.mask;
     const set = (k) => (s) => mutate(() => setOrDelete(mask, k, s.trim() ? s.trim() : undefined));
@@ -2878,8 +2973,55 @@
     field(box, "Icon image", mask.image || "", (s) => { if (s.trim() && !IMG_RE.test(s.trim())) throw new Error("SVG path data only, such as M2 20h5l4-14h11"); set("image")(s); },
       { placeholder: "SVG path data, 24×24", hint: "Optional: drawn in place of the icon text." });
     field(box, "Description", mask.description || "", set("description"), { textarea: 2 });
-    field(box, "Parameters", paramsText(mask.params || []), (s) => { const p = parseParams(s); mutate(() => (mask.params = p)); },
-      { textarea: 4, placeholder: "Kp = 1  % proportional gain", hint: "One per line: name = default  % label. Inner parameters, and the init code, use these names; a default may use the ones before it." });
+    field(box, "Parameters", paramsText(mask.params || []), (s) => {
+      // the types and ranges set below stay with their parameter
+      const old = new Map((mask.params || []).map((p) => [p.name, p]));
+      const p = parseParams(s).map((x) => { const o = old.get(x.name) || {}; const keep = Object.fromEntries(["type", "min", "max", "unit", "options", "doc"].filter((k) => k in o).map((k) => [k, o[k]])); return { ...keep, ...x }; });
+      mutate(() => (mask.params = p));
+    }, { textarea: 4, placeholder: "Kp = 1  % proportional gain", hint: "One per line: name = default  % label. Inner parameters, and the init code, use these names; a default may use the ones before it." });
+    for (const p of mask.params || []) paramSpecProps(box, p);
+    // versions: instances record theirs, and see the notes of later ones
+    const version = mask.version || 1;
+    el("h4", {}, box, `Version ${version}`);
+    const changes = [...(mask.changes || [])].sort((a, b) => b.version - a.version);
+    if (changes.length) {
+      const ul = el("ul", { class: "me-changes" }, box);
+      for (const c of changes) el("li", {}, ul, `${c.version}: ${c.note}`);
+    } else el("div", { class: "hint" }, box, "No change notes yet.");
+    el("button", { title: "Raise the version and say what changed: models that use the block show the note when they are opened", onclick: async () => {
+      const v = await dialog(`New version ${version + 1} of ${m.name || "this block"}`, [
+        { key: "note", label: "What changed", textarea: 3, value: "", check: (x) => { if (!x.trim()) throw new Error("Write a short note for the users of the block"); } },
+      ], "Raise version");
+      if (v) mutate(() => { mask.version = version + 1; mask.changes = [...(mask.changes || []), { version: version + 1, note: v.note.trim() }]; });
+    } }, el("div", { class: "row" }, box), "New version…");
+  }
+  /** Type, unit and range of one mask parameter: the instances' dialog and the checks follow them. */
+  function paramSpecProps(box, p) {
+    const det = el("details", { class: "me-param" }, box);
+    el("summary", {}, det, `${p.name}: ${p.type || "number"}${p.unit ? ` [${p.unit}]` : ""}${rangeText(p) ? `, ${rangeText(p)}` : ""}`);
+    const set = (k, v) => mutate(() => setOrDelete(p, k, v));
+    const num = (k) => (s) => { const t = s.trim(); if (t !== "" && !isFinite(+t)) throw new Error("a number"); set(k, t === "" ? undefined : +t); };
+    field(det, "Type", p.type || "number", (v) => mutate(() => {
+      setOrDelete(p, "type", v === "number" ? undefined : v);
+      if (v === "choice" && !p.options?.length) p.options = [{ value: 1, label: "first" }, { value: 2, label: "second" }];
+      if (v !== "choice") delete p.options;
+      if (v === "boolean") { delete p.min; delete p.max; }
+    }), { options: [["number", "number (or vector, matrix)"], ["integer", "whole number"], ["boolean", "on/off (1 or 0)"], ["choice", "one of a list"]] });
+    if (p.type === "choice") {
+      field(det, "Options", paramOptions(p).map(([v, t]) => `${v} = ${t}`).join("\n"), (s) => {
+        const opts = s.split("\n").filter((l) => l.trim()).map((l) => {
+          const m = l.match(/^\s*(-?[\d.eE+-]+)\s*(?:=\s*(.*?))?\s*$/);
+          if (!m || !isFinite(+m[1])) throw new Error(`“${l.trim()}”: write value = label`);
+          return m[2] ? { value: +m[1], label: m[2] } : +m[1];
+        });
+        if (!opts.length) throw new Error("at least one option");
+        set("options", opts);
+      }, { textarea: 3, hint: "One per line: value = label, such as 1 = linear." });
+    } else if (p.type !== "boolean") {
+      field(det, "Unit", p.unit || "", (s) => set("unit", s.trim() || undefined), { placeholder: "shown only, e.g. kg" });
+      field(det, "Minimum", p.min ?? "", num("min"), { placeholder: "none" });
+      field(det, "Maximum", p.max ?? "", num("max"), { placeholder: "none" });
+    }
   }
 
   // ------------------------------------------------------------ editing
@@ -3514,7 +3656,7 @@
         st.lastDown = null;
         if (b.type === "subsystem") { enter(b.id); e.preventDefault(); return; }
         if (b.type === "chart") { enterChart(b.id); e.preventDefault(); return; }
-        if (b.type === "library_block") { editLibraryBlock(b); e.preventDefault(); return; }
+        if (b.type === "library_block") { if (b.linked === false) enter(b.id); else editLibraryBlock(b); e.preventDefault(); return; }
       } else {
         st.lastDown = { id: b.id, t: now };
       }
@@ -4373,6 +4515,7 @@
     st.model = model;
     st.path = path;
     st.trust = trust; // { trusted: false, reason } for a file from elsewhere: it runs nothing until trusted
+    st.locked = false; // a block of a locked (read-only) library
     st.stack = [];
     st.sel = null;
     st.undo = [];
@@ -4471,6 +4614,7 @@
       }
       if (st.model && !pristine()) pushTab();
       show(r.model, r.path, r.trust);
+      st.locked = !!r.locked;
       addRecent(r.path);
       if (r.trust?.trusted === false) toast(`Opened a model from outside your folders (${r.trust.reason}). Nothing in it runs until you simulate it and trust it.`);
       // a library that is missing: the model still opens, from the copies it holds

@@ -447,6 +447,24 @@ self-contained. See `examples/library_demo.nsim` and its library in `examples/bl
 (a mass-spring-damper and a PI controller with anti-windup); the file format is described in
 `crates/numera-sim/src/library.rs`.
 
+- **Parameter types and ranges.** A mask parameter can have a `type` (`number`, `integer`,
+  `boolean` or `choice` with `options`), a `min`, a `max` and a `unit`. The instance's dialog shows
+  on/off and choices as lists and the range under each field, and a value out of range (also one
+  computed from workspace variables) stops the simulation with a message naming the block and the
+  parameter. Set them in the block file's properties, under its parameters.
+- **Versions and change notes.** **New version…** in a block file's properties raises its
+  `version` and asks what changed. Each instance records the version it was made with; opening a
+  model whose instances are older lists the notes since then, and the instance's properties show
+  them until you press **Mark as reviewed**.
+- **Locked libraries.** `"locked": true` in `library.json` (or in a `.nlib`) makes a library
+  read-only: its blocks are used and opened, but saving into it is refused. Use it for a team's
+  shared library; the palette marks it with 🔒.
+- **Breaking a link.** **Break link** gives one instance its own copy of the block
+  (`"linked": false` in the file): double-click it to open and change that copy in the model, and
+  library changes no longer reach it. **Restore link** takes the library's block again.
+- Opening a model also names keys Numera does not know in library blocks (and parameters the block
+  does not have) and in physical components.
+
 Signals can be vectors: a constant `"value": [1, 2, 3]`, an integrator with a vector `x0`, a
 mux, or a state space block with several inputs or outputs. Element-wise blocks (gain, sum,
 saturation, lookup, …) work on every element and broadcast scalars; `"k": [1, 2, 3]` is an

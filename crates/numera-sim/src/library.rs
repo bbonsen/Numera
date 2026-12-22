@@ -9,9 +9,12 @@
 //!
 //! * **Library folder** `<id>/` — holds one `*.nblock` file per block and, optionally, a
 //!   `library.json` manifest: `{ "format": 1, "name": "Mechanics", "description": "…",
-//!   "author": "…", "version": "1.0" }`. The folder name is the library's id.
+//!   "author": "…", "version": "1.0", "locked": true }`. The folder name is the library's id.
 //! * **Single-file library** `<id>.nlib` — the manifest with the block definitions inside:
 //!   `{ "format": 1, "name": "…", "blocks": [ <block>, … ] }`. Handy to mail around.
+//! * A **locked** library (`"locked": true` in its manifest) is read-only: its blocks can be
+//!   used and opened, but Numera does not save into it ([`save_block`], [`write_document`]).
+//!   Use it for libraries shared by a team, which change only through their owner.
 //!
 //! A **block file** (`<name>.nblock`) is a model document — it opens, simulates and saves in
 //! the editor like any model — with a `mask` that turns it into a block:
@@ -25,9 +28,16 @@
 //!     "description": "m·x'' + c·x' + k·x = F",
 //!     "icon": "MSD",
 //!     "image": "M2 12h4l2-6 3 12 3-12 3 12 2-6h3",
+//!     "version": 3,
+//!     "changes": [ { "version": 2, "note": "damping c added" },
+//!                  { "version": 3, "note": "k in N/m, was N/mm" } ],
 //!     "params": [
-//!       { "name": "m", "label": "mass [kg]", "default": 1 },
-//!       { "name": "k", "label": "stiffness [N/m]", "default": 4 },
+//!       { "name": "m", "label": "mass", "unit": "kg", "default": 1, "min": 0 },
+//!       { "name": "k", "label": "stiffness", "unit": "N/m", "default": 4, "min": 0 },
+//!       { "name": "n", "type": "integer", "default": 2, "min": 1, "max": 8 },
+//!       { "name": "damped", "type": "boolean", "default": 1 },
+//!       { "name": "law", "type": "choice", "default": 1,
+//!         "options": [ { "value": 1, "label": "linear" }, { "value": 2, "label": "cubic" } ] },
 //!       { "name": "x0", "default": "[0 0]" }
 //!     ]
 //!   },
@@ -42,7 +52,13 @@
 //! * `mask.icon` is a short text drawn in the block; `mask.image`, optional, is SVG path
 //!   data in a 24×24 box (path data only, so a shared library cannot run script in the editor).
 //! * `mask.params` are the instance parameters, in order. A `default` is a number, a
-//!   vector, a matrix or an expression of the parameters before it.
+//!   vector, a matrix or an expression of the parameters before it. Optional, for the
+//!   parameter dialog and for checks when a model is prepared: `type` (`number`, the default;
+//!   `integer`; `boolean`, 0 or 1; `choice`, one of `options`, each a number or
+//!   `{ "value", "label" }`), `min` and `max` (for every element), and `unit` (shown only).
+//! * `mask.version` (a whole number, default 1) and `mask.changes` (`{ version, note }`) tell
+//!   the users of a block what changed: an instance records the version it was made with, and
+//!   opening a model whose instances are older lists the notes since then ([`link`]).
 //! * `init`, optional, runs after the parameters are set (like a mask initialization) and
 //!   can define derived values.
 //! * The inner blocks' numeric parameters are expressions of the mask parameters and the
@@ -60,7 +76,13 @@
 //!
 //! An instance *links* to `library`/`block` and also embeds a `copy` of the definition. The
 //! instance's parameters are expressions in the model's workspace (like any parameter);
-//! parameters left out take their defaults.
+//! parameters left out take their defaults. `"version"` is the version of the block the
+//! instance was made with (or last reviewed against).
+//!
+//! An instance with `"linked": false` has its link **broken**: its `copy` is its own, is never
+//! refreshed from the library, and can be edited in the model (the editor opens it like a
+//! subsystem). Removing `linked` (the editor's *Restore link*) takes the library's
+//! definition again.
 //!
 //! * When the library is found, its definition is used and replaces the copy (the copy is
 //!   refreshed whenever the model is opened, checked or simulated).
@@ -122,6 +144,8 @@ pub struct Library {
     pub path: PathBuf,
     pub single_file: bool,
     pub manifest: Json,
+    /// Read-only: `"locked": true` in the manifest.
+    pub locked: bool,
     pub blocks: Vec<LibBlock>,
 }
 
@@ -174,11 +198,13 @@ impl Libraries {
                 "description": l.description,
                 "path": l.path.to_string_lossy(),
                 "single_file": l.single_file,
+                "locked": l.locked,
                 "blocks": l.blocks.iter().map(|b| json!({
                     "name": b.name,
                     "path": b.path,
                     "title": mask_str(&b.def, "title").unwrap_or(&b.name),
                     "description": mask_str(&b.def, "description").unwrap_or(""),
+                    "version": block_version(&b.def),
                     "definition": b.def,
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
@@ -285,7 +311,8 @@ fn read_folder_library(dir: &Path, errors: &mut Vec<String>) -> Option<Library> 
         let name = def["name"].as_str().unwrap_or_default().to_string();
         blocks.push(LibBlock { name, path: p.to_string_lossy().into_owned(), def });
     }
-    Some(Library { id, name, description, path: dir.to_path_buf(), single_file: false, manifest, blocks })
+    let locked = is_locked_manifest(&manifest);
+    Some(Library { id, name, description, path: dir.to_path_buf(), single_file: false, manifest, locked, blocks })
 }
 
 fn read_file_library(p: &Path) -> Result<Library, String> {
@@ -302,7 +329,8 @@ fn read_file_library(p: &Path) -> Result<Library, String> {
     if let Some(o) = manifest.as_object_mut() {
         o.remove("blocks");
     }
-    Ok(Library { id, name, description, path: p.to_path_buf(), single_file: true, manifest, blocks })
+    let locked = is_locked_manifest(&manifest);
+    Ok(Library { id, name, description, path: p.to_path_buf(), single_file: true, manifest, locked, blocks })
 }
 
 /// Check a block definition and fill in its defaults (`name`, `mask`, `t_end`).
@@ -320,6 +348,16 @@ pub fn normalize(mut def: Json, default_name: &str) -> Result<Json, String> {
     o.entry("t_end").or_insert(json!(10.0));
     let mask = o.entry("mask").or_insert_with(|| json!({}));
     let mask = mask.as_object_mut().ok_or("`mask` is an object")?;
+    match mask.get("version") {
+        None => {}
+        Some(v) if v.as_u64().is_some_and(|n| n >= 1) => {}
+        Some(v) => return Err(format!("`mask.version` is a whole number from 1, not {v}")),
+    }
+    for c in mask.get("changes").map(|c| c.as_array().ok_or("`mask.changes` is a list")).transpose()?.into_iter().flatten() {
+        if !c.get("version").and_then(Json::as_u64).is_some_and(|n| n >= 1) || !c.get("note").is_some_and(Json::is_string) {
+            return Err(format!("every entry of `mask.changes` is {{ \"version\": <number>, \"note\": \"…\" }}, not {c}"));
+        }
+    }
     let params = mask.entry("params").or_insert_with(|| json!([]));
     let params = params.as_array().ok_or("`mask.params` is a list")?;
     let mut seen = Vec::new();
@@ -332,13 +370,161 @@ pub fn normalize(mut def: Json, default_name: &str) -> Result<Json, String> {
             return Err(format!("parameter `{n}` appears twice"));
         }
         seen.push(n);
+        let spec = ParamSpec::from_json(p).map_err(|e| format!("parameter `{n}`: {e}"))?;
+        // a default written as a number must itself be allowed
+        if let Some(v) = p.get("default").filter(|d| !d.is_string()) {
+            let v = json_value(v).map_err(|e| format!("parameter `{n}`: default: {e}"))?;
+            spec.check(&v).map_err(|e| format!("parameter `{n}`: the default {e}"))?;
+        }
     }
     Ok(def)
+}
+
+/// The version of a block definition (`mask.version`, default 1).
+pub fn block_version(def: &Json) -> u64 {
+    def.get("mask").and_then(|m| m.get("version")).and_then(Json::as_u64).unwrap_or(1)
+}
+
+/// The change notes of a definition after version `since`, oldest first.
+pub fn changes_since(def: &Json, since: u64) -> Vec<(u64, String)> {
+    let mut v: Vec<(u64, String)> = def
+        .get("mask")
+        .and_then(|m| m.get("changes"))
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((c.get("version")?.as_u64()?, c.get("note")?.as_str()?.to_string())))
+        .filter(|(n, _)| *n > since)
+        .collect();
+    v.sort_by_key(|(n, _)| *n);
+    v
+}
+
+/// What values a mask parameter accepts.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParamKind {
+    Number,
+    Integer,
+    Boolean,
+    /// One of these values (each with a label for the dialog).
+    Choice(Vec<(f64, String)>),
+}
+
+/// A mask parameter as the dialog shows it and as a prepared model checks it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamSpec {
+    pub name: String,
+    pub kind: ParamKind,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+impl ParamSpec {
+    /// Read `type`, `options`, `min` and `max` of a parameter (see the module docs).
+    pub fn from_json(p: &Json) -> Result<ParamSpec, String> {
+        let name = p.get("name").and_then(Json::as_str).unwrap_or("").to_string();
+        let num = |k: &str| -> Result<Option<f64>, String> {
+            match p.get(k) {
+                None | Some(Json::Null) => Ok(None),
+                Some(v) => v.as_f64().filter(|x| !x.is_nan()).map(Some).ok_or_else(|| format!("`{k}` is a number, not {v}")),
+            }
+        };
+        let (min, max) = (num("min")?, num("max")?);
+        if let (Some(a), Some(b)) = (min, max) {
+            if a > b {
+                return Err(format!("`min` {a} is above `max` {b}"));
+            }
+        }
+        let kind = match p.get("type").and_then(Json::as_str) {
+            None | Some("number") if p.get("options").is_none() => ParamKind::Number,
+            Some("integer") => ParamKind::Integer,
+            Some("boolean") => ParamKind::Boolean,
+            None | Some("choice") => {
+                let opts = p.get("options").and_then(Json::as_array).filter(|o| !o.is_empty()).ok_or("a choice needs a list of `options`")?;
+                let mut out = Vec::new();
+                for o in opts {
+                    let (v, label) = match o {
+                        Json::Number(n) => (n.as_f64(), n.to_string()),
+                        Json::Object(m) => (m.get("value").and_then(Json::as_f64), m.get("label").and_then(Json::as_str).map(str::to_string).unwrap_or_default()),
+                        _ => (None, String::new()),
+                    };
+                    let v = v.ok_or_else(|| format!("an option is a number or {{ \"value\": <number>, \"label\": \"…\" }}, not {o}"))?;
+                    let label = if label.is_empty() { format!("{v}") } else { label };
+                    out.push((v, label));
+                }
+                ParamKind::Choice(out)
+            }
+            Some(t) => return Err(format!("unknown type `{t}` (number, integer, boolean or choice)")),
+        };
+        Ok(ParamSpec { name, kind, min, max })
+    }
+
+    /// Is `v` allowed? The error reads after the parameter's name: "must be …, not …".
+    pub fn check(&self, v: &numera_core::Value) -> Result<(), String> {
+        let numera_core::Value::Num(m) = v else { return Ok(()) };
+        let show = |x: f64| format!("{x}");
+        let list = |m: &numera_core::Matrix| if m.numel() == 1 { show(m.data[0]) } else { format!("[{}]", m.data.iter().map(|&x| show(x)).collect::<Vec<_>>().join(" ")) };
+        match &self.kind {
+            ParamKind::Number => {}
+            ParamKind::Integer => {
+                if let Some(x) = m.data.iter().find(|x| x.fract() != 0.0 || !x.is_finite()) {
+                    return Err(format!("must be a whole number, not {}", show(*x)));
+                }
+            }
+            ParamKind::Boolean => {
+                if m.numel() != 1 || !(m.data[0] == 0.0 || m.data[0] == 1.0) {
+                    return Err(format!("must be 0 (off) or 1 (on), not {}", list(m)));
+                }
+            }
+            ParamKind::Choice(opts) => {
+                if m.numel() != 1 || !opts.iter().any(|(o, _)| *o == m.data[0]) {
+                    let names: Vec<String> = opts.iter().map(|(o, l)| if *l == show(*o) { l.clone() } else { format!("{} ({l})", show(*o)) }).collect();
+                    return Err(format!("must be one of {}, not {}", names.join(", "), list(m)));
+                }
+            }
+        }
+        if let Some(lo) = self.min {
+            if let Some(x) = m.data.iter().find(|&&x| x.is_nan() || x < lo) {
+                return Err(format!("must be at least {}, not {}", show(lo), show(*x)));
+            }
+        }
+        if let Some(hi) = self.max {
+            if let Some(x) = m.data.iter().find(|&&x| x.is_nan() || x > hi) {
+                return Err(format!("must be at most {}, not {}", show(hi), show(*x)));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The parameter specifications of a definition, in order.
+pub fn param_specs(def: &Json) -> Vec<ParamSpec> {
+    def.get("mask").and_then(|m| m.get("params")).and_then(Json::as_array).into_iter().flatten().filter_map(|p| ParamSpec::from_json(p).ok()).collect()
 }
 
 /// A library id is a folder name: letters, digits, `_`, `-`, `.` and spaces, not starting with a dot or a space.
 pub fn valid_library_id(s: &str) -> bool {
     s.starts_with(|c: char| c.is_alphanumeric() || c == '_') && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' ')) && !s.ends_with([' ', '.'])
+}
+
+fn is_locked_manifest(m: &Json) -> bool {
+    m.get("locked").and_then(Json::as_bool).unwrap_or(false)
+}
+
+/// Is `path` (a block file, `<file>.nlib#<block>`, or a library file or folder) in a locked
+/// library?
+pub fn is_locked(path: &str) -> bool {
+    let (file, frag) = split_fragment(path);
+    let p = Path::new(file);
+    if frag.is_some() || has_ext(p, LIBRARY_EXT) {
+        return read_json(p).is_ok_and(|v| is_locked_manifest(&v));
+    }
+    let dir = if p.is_dir() { Some(p) } else if has_ext(p, BLOCK_EXT) { p.parent() } else { None };
+    dir.is_some_and(|d| read_json(&d.join(MANIFEST)).is_ok_and(|v| is_locked_manifest(&v)))
+}
+
+fn refuse_locked(what: &str) -> String {
+    format!("{what} is locked (read-only): save the block in another library, or remove \"locked\" from the library's manifest")
 }
 
 pub(crate) fn is_ident(s: &str) -> bool {
@@ -468,8 +654,27 @@ fn link_blocks(v: &mut Json, libs: &Libraries, path: &str, depth: usize, warning
         }
         let lib = b.get("library").and_then(Json::as_str).unwrap_or("").to_string();
         let name = b.get("block").and_then(Json::as_str).unwrap_or("").to_string();
+        let broken = b.get("linked").and_then(Json::as_bool) == Some(false);
         match libs.find(&lib, &name) {
+            _ if broken => {
+                // its own copy, edited in the model
+                if !b.get("copy").is_some_and(Json::is_object) {
+                    warnings.push(format!("{id}: the link to {lib}/{name} is broken and the model holds no copy of the block"));
+                }
+            }
             Some(found) => {
+                let now = block_version(&found.def);
+                match b.get("version").and_then(Json::as_u64) {
+                    Some(had) if had < now => {
+                        let notes: Vec<String> = changes_since(&found.def, had).into_iter().map(|(n, note)| format!("version {n}: {note}")).collect();
+                        warnings.push(format!(
+                            "{id}: {lib}/{name} is now version {now} (this instance was made with version {had}){}",
+                            if notes.is_empty() { String::new() } else { format!(". {}", notes.join("; ")) }
+                        ));
+                    }
+                    Some(had) if had > now => warnings.push(format!("{id}: this instance was made with version {had} of {lib}/{name}, but the library holds version {now}")),
+                    _ => {}
+                }
                 b["copy"] = found.def.clone();
             }
             None => {
@@ -494,6 +699,7 @@ pub fn instance(id: &str, library: &str, def: &Json) -> Json {
         "type": INSTANCE_TYPE,
         "library": library,
         "block": def.get("name").and_then(Json::as_str).unwrap_or(""),
+        "version": block_version(def),
         "params": {},
         "copy": def,
     })
@@ -519,6 +725,8 @@ pub fn read_document(path: &str) -> Result<Json, String> {
             let lib = read_file_library(Path::new(file))?;
             lib.blocks.into_iter().find(|b| b.name == name).map(|b| b.def).ok_or_else(|| format!("{file} has no block `{name}`"))
         }
+        // a block file gets the defaults a library gives it (`t_end`, `connections`, …)
+        (file, None) if has_ext(Path::new(file), BLOCK_EXT) => normalize(read_json(Path::new(file))?, &stem(Path::new(file))),
         (file, None) => read_json(Path::new(file)),
     }
 }
@@ -527,6 +735,9 @@ pub fn read_document(path: &str) -> Result<Json, String> {
 pub fn write_document(path: &str, doc: &Json) -> Result<(), String> {
     match split_fragment(path) {
         (file, Some(name)) => {
+            if is_locked(file) {
+                return Err(refuse_locked(&format!("library {}", stem(Path::new(file)))));
+            }
             // the name after `#` is the block's name
             let mut doc = doc.clone();
             doc["name"] = json!(name);
@@ -541,6 +752,10 @@ pub fn write_document(path: &str, doc: &Json) -> Result<(), String> {
             write_json(p, &lib)
         }
         (file, None) => {
+            if has_ext(Path::new(file), BLOCK_EXT) && is_locked(file) {
+                let lib = Path::new(file).parent().map(stem).unwrap_or_default();
+                return Err(refuse_locked(&format!("library {lib}")));
+            }
             // models (not block definitions) say which version of the format they are in
             let mut doc = doc.clone();
             if let Some(obj) = doc.as_object_mut().filter(|o| !o.contains_key("mask")) {
@@ -561,6 +776,9 @@ pub fn save_block(library: &str, def: &Json, libs: &Libraries, user_folder: &Pat
     def["format"] = json!(FORMAT);
     let name = def["name"].as_str().unwrap_or_default().to_string();
     if let Some(lib) = libs.get(library) {
+        if lib.locked {
+            return Err(refuse_locked(&format!("library `{library}`")));
+        }
         if lib.single_file {
             let path = format!("{}#{name}", lib.path.display());
             write_document(&path, &def)?;
