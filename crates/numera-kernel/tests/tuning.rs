@@ -230,3 +230,62 @@ fn ports_without_a_board_are_explained() {
     off["target"]["tuning"] = json!(false);
     assert!(start("/dev/null", &off).contains("live tuning is off"));
 }
+
+/// A sine on the board, 5 Hz, and its sign.
+fn wave() -> Json {
+    json!({
+        "name": "wave", "dt": 0.001, "t_end": 1,
+        "target": { "board": "nucleo_f446re", "tuning": true },
+        "blocks": [
+            { "id": "s", "type": "sine", "amplitude": 2, "frequency": 5 },
+            { "id": "sg", "type": "sign" },
+            { "id": "out", "type": "outport" },
+            { "id": "out2", "type": "outport" }
+        ],
+        "connections": [["s", "out"], ["s", "sg"], ["sg", "out2"]]
+    })
+}
+
+/// Capture: every step of a sine after it rises through 0, with samples before, complete even
+/// when characters get lost on the way.
+#[test]
+fn a_capture_on_the_board_triggers_and_arrives_whole() {
+    for damage in ["0", "97"] {
+        let Some(board) = Board::start(&wave(), &format!("capture{damage}"), damage) else { return };
+        let mut t = Tuner::connect(&wave(), &board.port);
+        t.wait("connection", |p| p["status"] == "connected");
+        let signals = t.start["signals"].as_array().unwrap().clone();
+        let at = |name: &str| signals.iter().position(|s| s == name).unwrap_or_else(|| panic!("no {name} in {signals:?}"));
+        let (s, sg) = (at("s"), at("sg"));
+        assert_eq!(t.start["capture_values"], 4096);
+        // more than the board keeps
+        let err = t.call("tune_capture", json!({ "signals": [s, sg], "depth": 3000 })).unwrap_err();
+        assert!(err.contains("at most 2048 samples of 2 signals"), "{err}");
+        t.call("tune_capture", json!({ "signals": [s, sg], "depth": 300, "pre": 100, "every": 1, "edge": "rising", "trigger": s, "level": 0.5 })).unwrap();
+        let p = t.wait("capture", |p| p["capture"]["status"] == "done");
+        assert_eq!(p["capture"]["received"], 300);
+        assert!(p["capture_figures"][0].as_str().unwrap().contains("<svg"));
+        let (_, session) = t.kernel.tuning_session().unwrap();
+        let st = session.state();
+        let c = st.capture.as_ref().unwrap();
+        let v: Vec<f64> = c.samples.iter().map(|x| x.as_ref().unwrap()[0] as f64).collect();
+        let sign: Vec<f64> = c.samples.iter().map(|x| x.as_ref().unwrap()[1] as f64).collect();
+        // the trigger: the first sample at or above 0.5 after one below
+        assert!(v[99] < 0.5 && v[100] >= 0.5, "{} {}", v[99], v[100]);
+        // every step: the sine as it is at the board's time
+        let t0 = c.trigger_time.unwrap();
+        for (k, x) in v.iter().enumerate() {
+            let want = 2.0 * (std::f64::consts::TAU * 5.0 * (t0 + c.time(k, 0.001))).sin();
+            assert!((x - want).abs() < 1e-4, "sample {k}: {x}, not {want}");
+            assert_eq!(sign[k], x.signum());
+        }
+        drop(st);
+        // a slower one, at once, and its end
+        t.call("tune_capture", json!({ "signals": [sg], "depth": 50, "every": 10 })).unwrap();
+        let p = t.wait("second capture", |p| p["capture"]["status"] == "done");
+        assert_eq!(p["capture"]["depth"], 50);
+        t.call("tune_capture", json!({ "depth": 0 })).unwrap();
+        assert!(t.poll()["capture"].is_null());
+        drop(board);
+    }
+}
