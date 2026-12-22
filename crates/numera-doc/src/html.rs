@@ -1,0 +1,149 @@
+//! Pieces for the HTML export (which the kernel renders from Markdown itself): the title
+//! block from the front matter, citations in rendered HTML and the reference list.
+
+use crate::bib::{self, Bibliography, Numbering};
+use crate::front::Meta;
+use std::fmt::Write;
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Text with `$…$` math as HTML: math in `<span class="math math-inline">` for KaTeX.
+fn text_html(s: &str) -> String {
+    numera_core::tex::split_math(s).into_iter().map(|(m, t)| if m { format!("<span class=\"math math-inline\">{}</span>", esc(&t)) } else { esc(&t) }).collect()
+}
+
+/// The title block: title, subtitle, authors, date and abstract. Citations in the abstract
+/// are numbered first, as in the other exports.
+pub fn title_block(meta: &Meta, bib: Option<&Bibliography>, n: &mut Numbering) -> String {
+    if !meta.has_title_block() {
+        return String::new();
+    }
+    let mut o = String::from("<header class=\"title-block\">\n");
+    if let Some(t) = &meta.title {
+        let _ = writeln!(o, "<h1 class=\"title\">{}</h1>", text_html(t));
+    }
+    if let Some(t) = &meta.subtitle {
+        let _ = writeln!(o, "<p class=\"subtitle\">{}</p>", text_html(t));
+    }
+    if !meta.authors.is_empty() {
+        let _ = writeln!(o, "<p class=\"authors\">{}</p>", meta.authors.iter().map(|a| esc(a)).collect::<Vec<_>>().join(", "));
+    }
+    if let Some(d) = &meta.date {
+        let _ = writeln!(o, "<p class=\"date\">{}</p>", esc(d));
+    }
+    if let Some(a) = &meta.abstract_text {
+        for (k, p) in a.split("\n\n").enumerate() {
+            let mut body = text_html(p.trim());
+            if let Some(b) = bib {
+                body = cite(&body, b, n);
+            }
+            let lead = if k == 0 { "<strong>Abstract.</strong> " } else { "" };
+            let _ = writeln!(o, "<p class=\"abstract\">{lead}{body}</p>");
+        }
+    }
+    o.push_str("</header>\n");
+    o
+}
+
+/// Citations in rendered HTML (outside code and math) as numbered links to the references.
+pub fn cite(html: &str, bib: &Bibliography, n: &mut Numbering) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    let mut skip_until: Option<&str> = None;
+    while !rest.is_empty() {
+        if let Some(end) = skip_until {
+            match rest.find(end) {
+                Some(i) => {
+                    out.push_str(&rest[..i + end.len()]);
+                    rest = &rest[i + end.len()..];
+                    skip_until = None;
+                    continue;
+                }
+                None => {
+                    out.push_str(rest);
+                    break;
+                }
+            }
+        }
+        if rest.starts_with('<') {
+            let close = rest.find('>').map_or(rest.len(), |i| i + 1);
+            let tag = &rest[..close];
+            if tag.starts_with("<code") {
+                skip_until = Some("</code>");
+            } else if tag.starts_with("<pre") {
+                skip_until = Some("</pre>");
+            } else if tag.starts_with("<span class=\"math") {
+                skip_until = Some("</span>");
+            }
+            out.push_str(tag);
+            rest = &rest[close..];
+            continue;
+        }
+        let end = rest.find('<').unwrap_or(rest.len());
+        let text = &rest[..end];
+        if text.contains('@') {
+            for part in bib::split_citations(text, &|k| bib.has(k)) {
+                match part {
+                    bib::Part::Text(t) => out.push_str(&t),
+                    bib::Part::Cite(cites) => {
+                        let first = cites[0].key.clone();
+                        let label = n.text(&cites, bib);
+                        let num = n.number(&first);
+                        let _ = write!(out, "<a class=\"cite\" href=\"#ref-{num}\">{}</a>", esc(&label));
+                    }
+                }
+            }
+        } else {
+            out.push_str(text);
+        }
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// The reference list for the cited entries, numbered as cited.
+pub fn references(bib: &Bibliography, n: &Numbering) -> String {
+    if n.order.is_empty() {
+        return String::new();
+    }
+    let mut o = format!("<section class=\"references\">\n<h2>{}</h2>\n", esc(&bib.title));
+    for (i, key) in n.order.iter().enumerate() {
+        let Some(e) = bib.entry(key) else { continue };
+        let body: String = bib::format_entry(e)
+            .into_iter()
+            .map(|r| match r {
+                bib::Run::Plain(t) => esc(&t),
+                bib::Run::Italic(t) => format!("<em>{}</em>", esc(&t)),
+                bib::Run::Link(u) => format!("<a href=\"{0}\">{0}</a>", esc(&u)),
+            })
+            .collect();
+        let _ = writeln!(o, "<p id=\"ref-{}\" class=\"reference\">[{}] {body}</p>", i + 1, i + 1);
+    }
+    o.push_str("</section>\n");
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_citations_and_references() {
+        let bib = Bibliography::parse("refs.bib", crate::pdf::tests::BIB);
+        let mut n = Numbering::default();
+        let (meta, _) = crate::front::split(crate::pdf::tests::PAPER);
+        let head = title_block(&meta.unwrap(), Some(&bib), &mut n);
+        assert!(head.contains("<h1 class=\"title\">Damping of a <span class=\"math math-inline\">2</span>-mass system</h1>"), "{head}");
+        assert!(head.contains("results <a class=\"cite\" href=\"#ref-1\">[1]</a>."), "{head}");
+        let html = "<p>See [@astrom2008, p. 3] and @kalman1960, not <code>[@astrom2008]</code> or <span class=\"math math-inline\">@x</span>.</p>";
+        let out = cite(html, &bib, &mut n);
+        assert_eq!(
+            out,
+            "<p>See <a class=\"cite\" href=\"#ref-2\">[2, p. 3]</a> and <a class=\"cite\" href=\"#ref-1\">R. E. Kalman [1]</a>, not <code>[@astrom2008]</code> or <span class=\"math math-inline\">@x</span>.</p>"
+        );
+        let refs = references(&bib, &n);
+        assert!(refs.contains("<p id=\"ref-2\" class=\"reference\">[2] K. J. Åström and R. M. Murray, <em>Feedback Systems</em>."), "{refs}");
+    }
+}

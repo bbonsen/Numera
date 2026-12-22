@@ -37,7 +37,7 @@
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon optimset optimget optimoptions"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imshow image imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
-    ["Typeset math", "latex show"],
+    ["Typeset math", "latex show typeset"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
@@ -270,6 +270,18 @@ equation with the derivative computed in a code cell. <code>{{ans}}</code> is th
   <li>Exports (PDF, ODT, HTML) and <code>numera notebook run</code>/<code>export</code> contain the values as formulas.</li>
   <li>In code (<code>\`{{x}}\`</code>) nothing is replaced; write <code>\\{{x}}</code> to show the braces themselves.</li>
 </ul>
+<h3>Number formats and units</h3>
+<p>A format after a colon sets how numbers are written: <code>{{g:.3f}}</code> gives three decimals,
+<code>{{g:.4g}}</code> four significant digits, <code>{{g:.2e}}</code> scientific notation, <code>{{P:eng}}</code> a power of
+ten that is a multiple of three, <code>{{R:si}}</code> an SI prefix (k, M, µ, …) and <code>{{n:d}}</code> a whole number.
+C-style formats work too (<code>{{g:%.2f}}</code>). A unit may follow after a space: <code>{{v:.1f m/s}}</code>,
+<code>{{R:si Ω}}</code> (4.7 kΩ). The format applies to every number in a matrix, a complex number, a transfer function or a struct.
+The same formats work in <code>show(x, ".3f")</code>, <code>latex(x, ".3f")</code> and <code>%.3tex</code>.</p>
+<h3>Typeset results</h3>
+<p><code>typeset on</code> shows results (<code>A = …</code> without a semicolon) as typeset formulas instead of text: matrices,
+complex and integer arrays, structs, cell arrays, tables, transfer functions, zero-pole-gain and state-space models, PID
+controllers, text and dates. <code>typeset off</code> goes back to text. Values that cannot be typeset (very large arrays,
+handle objects) are still shown as text. <code>show(x)</code> typesets one value whatever the setting.</p>
 <h3>Code cells</h3>
 <p><kbd>Shift</kbd>+<kbd>Enter</kbd> runs a cell and moves on, <kbd>${MOD}</kbd>+<kbd>Enter</kbd> runs it and stays.
 The <b>Run all</b> button runs every cell from the top; <b>Restart</b> clears the workspace.</p>
@@ -1074,7 +1086,34 @@ text, results and plots always do. Numera remembers the choice for the next expo
   <li><b>HTML</b>: a single web page.</li>
 </ul>
 <p>Run the notebook first: cells that have not run are exported without results. On the command line,
-<code>numera notebook export</code> picks the format from the file extension; add <code>--no-code</code> to leave the code out.</p>`,
+<code>numera notebook export</code> picks the format from the file extension; add <code>--no-code</code> to leave the code out
+and <code>--template report</code> to choose the layout.</p>
+<h3>Title, layout and bibliography</h3>
+<p>Front matter at the very top of the first text cell gives the export a title block, chooses the layout and names a
+bibliography. In the notebook it shows as the title block:</p>
+<pre>---
+title: Step response of a damped system
+subtitle: Lab report
+author: [Ada Lovelace, Charles Babbage]
+date: 22 December 2026
+abstract: |
+  We compute the step response and compare it with [@ogata2010].
+template: two-column
+bibliography: refs.bib
+citation-style: ieee
+---</pre>
+<ul>
+  <li><b>Layout</b> (<code>template</code>, or the Export dialog, which wins): <b>article</b> puts the title block above the text;
+  <b>report</b> gives a title page, a table of contents and numbered sections; <b>two-column</b> sets the text in two columns
+  under a title block across the page. HTML always has one column.</li>
+  <li><b>Bibliography</b>: a BibTeX file (<code>.bib</code>) next to the notebook. Cite with <code>[@key]</code>,
+  <code>[@key, p. 12]</code> or <code>[@a; @b]</code>, or in the sentence with <code>@key</code> ("as @ogata2010 shows").
+  The cited entries are listed under <i>References</i> at the end, numbered in order of first citation. A key that is not
+  in the file stays as written with a question mark.</li>
+  <li><b>Citation style</b>: the PDF accepts any style Typst knows, such as <code>ieee</code> (the default), <code>apa</code>,
+  <code>chicago-author-date</code> or <code>nature</code>. ODT and HTML always use numbered references like <code>ieee</code>.
+  <code>reference-section-title</code> renames the <i>References</i> heading.</li>
+</ul>`,
     },
     {
       id: "keys",

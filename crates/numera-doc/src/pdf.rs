@@ -1,7 +1,7 @@
 //! PDF export: the document becomes Typst markup, compiled in-process with fonts bundled in
 //! the binary. Nothing is downloaded and no TeX or Typst install is needed.
 
-use crate::{Block, Document, Figure, Inline};
+use crate::{mixed_inlines, Block, Document, Figure, Inline, Template};
 use numera_core::tex;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -29,14 +29,40 @@ const PREAMBLE: &str = r##"#set page(paper: "a4", margin: (x: 2.3cm, y: 2.5cm), 
 #let numera-error(body) = block(stroke: (left: 1.5pt + rgb("#dc2626")), inset: (left: 8pt, y: 3pt), width: 100%, text(fill: rgb("#b91c1c"), body))
 "##;
 
+/// The page set-up of each template, after the common preamble.
+fn template_setup(t: Template) -> &'static str {
+    match t {
+        Template::Article => "",
+        Template::Report => "#set heading(numbering: \"1.1\")\n#show heading.where(level: 1): it => { pagebreak(weak: true); v(1.5em); it }\n",
+        Template::TwoColumn => {
+            "#set page(margin: (x: 1.7cm, y: 2.2cm), columns: 2)\n#set columns(gutter: 0.7cm)\n#set text(size: 9.5pt)\n#show heading.where(level: 1): set text(size: 13pt)\n#show heading.where(level: 2): set text(size: 11pt)\n"
+        }
+    }
+}
+
 /// Typst source for the document, plus the image files it refers to.
 pub fn to_typst(doc: &Document) -> (String, Vec<(String, Vec<u8>)>) {
     let mut w = TypstWriter { files: Vec::new(), out: String::new() };
-    let _ = writeln!(w.out, "#set document(title: {})", typst_string(&doc.title));
+    let meta = &doc.meta;
+    let authors: Vec<String> = meta.authors.iter().map(|a| typst_string(a)).collect();
+    let _ = writeln!(
+        w.out,
+        "#set document(title: {}{})",
+        typst_string(doc.display_title()),
+        if authors.is_empty() { String::new() } else { format!(", author: ({},)", authors.join(", ")) }
+    );
     w.out.push_str(PREAMBLE);
+    let template = doc.template();
+    w.out.push_str(template_setup(template));
     w.out.push('\n');
+    w.title_block(doc, template);
     for b in &doc.blocks {
         w.block(b);
+    }
+    if let Some(bib) = doc.bib.as_ref().filter(|b| !b.cited.is_empty()) {
+        w.files.push((bib.file_name.clone(), bib.source.clone().into_bytes()));
+        let style = bib.style.as_deref().unwrap_or("ieee");
+        let _ = writeln!(w.out, "#bibliography({}, title: [{}], style: {})", typst_string(&bib.file_name), markup(&bib.title), typst_string(style));
     }
     (w.out, w.files)
 }
@@ -136,6 +162,18 @@ impl TypstWriter {
                     let _ = write!(o, "#link({})[{}];", typst_string(url), self.inlines(children));
                 }
                 Inline::Break => o.push_str(" \\\n"),
+                Inline::Cite { cites, .. } => {
+                    for c in cites {
+                        let mut args = format!("label({})", typst_string(&c.key));
+                        if let Some(sup) = &c.supplement {
+                            let _ = write!(args, ", supplement: [{}]", markup(sup));
+                        }
+                        if c.prose {
+                            args.push_str(", form: \"prose\"");
+                        }
+                        let _ = write!(o, "#cite({args});");
+                    }
+                }
             }
         }
         // A line must not start like a heading, list item or numbered item.
@@ -146,6 +184,54 @@ impl TypstWriter {
         } else {
             t.to_string()
         }
+    }
+
+    /// Title, subtitle, authors, date and abstract from the front matter, laid out for the
+    /// template: above the text, on a title page (report) or across both columns.
+    fn title_block(&mut self, doc: &Document, template: Template) {
+        let meta = &doc.meta;
+        if !meta.has_title_block() && template != Template::Report {
+            return;
+        }
+        let text = |s: &str| self.inlines(&mixed_inlines(s));
+        let (title_pt, sub_pt) = match template {
+            Template::Report => (24, 15),
+            Template::TwoColumn => (18, 12),
+            Template::Article => (20, 13),
+        };
+        let mut head = format!("#text(size: {title_pt}pt, weight: \"bold\")[{}]", text(doc.display_title()));
+        if let Some(sub) = &meta.subtitle {
+            let _ = write!(head, " \\\n#v(0.2em)#text(size: {sub_pt}pt)[{}]", text(sub));
+        }
+        if !meta.authors.is_empty() {
+            let names: Vec<String> = meta.authors.iter().map(|a| markup(a)).collect();
+            let _ = write!(head, " \\\n#v(0.6em)#text(size: 12pt)[{}]", names.join(" #h(1.2em) "));
+        }
+        if let Some(date) = &meta.date {
+            let _ = write!(head, " \\\n#v(0.3em)#text(size: 10.5pt)[{}]", markup(date));
+        }
+        let abstract_ = doc.abstract_inlines().map(|paras| {
+            let paras: Vec<String> = paras.iter().map(|p| self.inlines(p)).collect();
+            format!("#text(weight: \"bold\")[Abstract.] {}", paras.join("\n\n"))
+        });
+        match template {
+            Template::Article => {
+                let _ = writeln!(self.out, "#align(center)[{head}]\n#v(1em)");
+                if let Some(a) = abstract_ {
+                    let _ = writeln!(self.out, "#pad(x: 1.2cm)[#set text(size: 9.5pt)\n{a}]\n#v(0.8em)");
+                }
+            }
+            Template::TwoColumn => {
+                let abs = abstract_.map(|a| format!("#v(0.8em)\n#pad(x: 1.5cm)[#set align(left)\n#set text(size: 9pt)\n{a}]")).unwrap_or_default();
+                let _ = writeln!(self.out, "#place(top + center, float: true, scope: \"parent\", clearance: 1.8em)[{head}\n{abs}]");
+            }
+            Template::Report => {
+                let abs = abstract_.map(|a| format!("#v(1fr)\n#pad(x: 1cm)[#set align(left)\n{a}]")).unwrap_or_default();
+                let _ = writeln!(self.out, "#page(numbering: none)[#v(28%)\n#align(center)[{head}]\n{abs}\n#v(2cm)]");
+                let _ = writeln!(self.out, "#page(numbering: none)[#outline()]\n#counter(page).update(1)\n");
+            }
+        }
+        self.out.push('\n');
     }
 
     fn content(&mut self, blocks: &[Block]) -> String {
@@ -291,7 +377,7 @@ impl World for DocWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ExportCell;
 
@@ -304,6 +390,7 @@ mod tests {
                 Block::Para(vec![Inline::Text("- not a list, cost $5 [sic]".into()), Inline::Math("x^2".into())]),
                 Block::Math("\\frac{a}{b}".into()),
             ],
+            ..Default::default()
         };
         let (src, _) = to_typst(&doc);
         assert!(src.contains("#set document(title: \"T \\\"q\\\"\")"));
@@ -331,4 +418,51 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-"));
         assert!(pdf.len() > 10_000);
     }
+    pub(crate) const PAPER: &str = "---\ntitle: Damping of a $2$-mass system\nsubtitle: A Numera notebook\nauthor: [Ada Lovelace, Charles Babbage]\ndate: 22 December 2026\nabstract: |\n  We study the step response $y(t)$ of a damped system and compare it with the classic results [@kalman1960].\nbibliography: refs.bib\n---\n# Introduction\n\nState-space methods go back to @kalman1960; feedback is treated in [@astrom2008, ch. 5; @doe:2020]. An unknown key stays: [@nope]. Mail a@b.org.\n\n## Model\n\nThe plant is $G(s) = \\frac{1}{s^2 + 0.4 s + 2}$ [@astrom2008].\n\n```numera\nG = tf(1, [1 0.4 2])\n```\n\n# Results\n\nSee @astrom2008 again.\n";
+
+    pub(crate) const BIB: &str = "@article{kalman1960, author = {Kalman, Rudolf E.}, title = {A New Approach to Linear Filtering and Prediction Problems}, journal = {Journal of Basic Engineering}, volume = 82, number = 1, pages = {35--45}, year = 1960}\n@book{astrom2008, author = {{\\AA}str{\\\"o}m, Karl Johan and Murray, Richard M.}, title = {Feedback Systems}, publisher = {Princeton University Press}, year = 2008}\n@inproceedings{doe:2020, author = {Jane Doe and John Roe}, title = {On {PID} Tuning}, booktitle = {Proc. Control Workshop}, year = 2020, pages = {1--8}}\n@misc{unused, title = {Never cited}, year = 2000}\n";
+
+    pub(crate) fn paper(template: Option<crate::Template>) -> Document {
+        let dir = std::env::temp_dir().join(format!("numera-doc-bib-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("refs.bib"), BIB).unwrap();
+        let mut doc = Document::from_markdown("paper", PAPER, &dir).with_options(crate::ExportOptions { include_code: true, template });
+        doc.load_bibliography(&[&dir]).unwrap();
+        doc
+    }
+
+    #[test]
+    fn templates_and_bibliography() {
+        use crate::Template;
+        let doc = paper(None);
+        assert_eq!(doc.template(), Template::Article);
+        assert_eq!(doc.bib.as_ref().unwrap().cited, ["kalman1960", "astrom2008", "doe:2020"]);
+        let (src, files) = to_typst(&doc);
+        assert!(src.contains("#cite(label(\"kalman1960\"), form: \"prose\");"), "{src}");
+        assert!(src.contains("#cite(label(\"astrom2008\"), supplement: [ch. 5]);#cite(label(\"doe:2020\"));"), "{src}");
+        assert!(src.contains("\\[\\@nope?\\]") && src.contains("a\\@b.org"), "{src}");
+        assert!(src.contains("#bibliography(\"refs.bib\", title: [References], style: \"ieee\")"));
+        assert!(src.contains("author: (\"Ada Lovelace\", \"Charles Babbage\",)"));
+        assert!(files.iter().any(|(n, _)| n == "refs.bib"));
+        let out = std::env::var_os("NUMERA_DOC_OUT");
+        for t in [Template::Article, Template::Report, Template::TwoColumn] {
+            let doc = paper(Some(t));
+            let pdf = to_pdf(&doc).unwrap_or_else(|e| panic!("{t:?}: {e}\n\n{}", to_typst(&doc).0));
+            assert!(pdf.starts_with(b"%PDF-"));
+            if let Some(dir) = &out {
+                std::fs::write(std::path::Path::new(dir).join(format!("paper-{}.pdf", t.name())), &pdf).unwrap();
+            }
+        }
+        // another citation style
+        let mut doc = paper(None);
+        doc.bib.as_mut().unwrap().style = Some("apa".into());
+        let pdf = to_pdf(&doc).unwrap_or_else(|e| panic!("apa: {e}"));
+        if let Some(dir) = &out {
+            std::fs::write(std::path::Path::new(dir).join("paper-apa.pdf"), &pdf).unwrap();
+        }
+        // a missing bibliography is a clear error
+        let mut doc = Document::from_markdown("x", "---\nbibliography: missing.bib\n---\ntext", std::path::Path::new("."));
+        assert!(doc.load_bibliography(&[std::path::Path::new(".")]).unwrap_err().contains("missing.bib"));
+    }
 }
+

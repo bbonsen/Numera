@@ -5,7 +5,7 @@
 //! formula as an embedded formula object (`Object N/content.xml`, MathML) with an SVG
 //! picture of it as replacement for programs that cannot edit formulas.
 
-use crate::{xml_esc, Block, Document, Figure, Inline};
+use crate::{mixed_inlines, xml_esc, Block, Document, Figure, Inline, Template};
 use numera_core::tex;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -25,8 +25,17 @@ const MAX_FIG_CM: f64 = 15.5;
 pub fn to_odt(doc: &Document) -> Result<Vec<u8>, String> {
     let mut w = OdtWriter::default();
     let mut body = String::new();
-    for b in &doc.blocks {
-        w.block(b, &mut body, None);
+    let template = doc.template();
+    w.title_block(doc, template, &mut body);
+    let mut text = String::new();
+    for b in doc.blocks.iter().chain(&doc.reference_blocks()) {
+        w.block(b, &mut text, None);
+    }
+    if template == Template::TwoColumn {
+        // the text in a two-column section, below the title block
+        let _ = write!(body, r#"<text:section text:style-name="Sect_columns" text:name="Text">{text}</text:section>"#);
+    } else {
+        body.push_str(&text);
     }
     let content = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -34,9 +43,10 @@ pub fn to_odt(doc: &Document) -> Result<Vec<u8>, String> {
     );
     let meta = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
-<office:document-meta {NS}><office:meta><meta:generator>Numera {}</meta:generator><dc:title>{}</dc:title></office:meta></office:document-meta>"#,
+<office:document-meta {NS}><office:meta><meta:generator>Numera {}</meta:generator><dc:title>{}</dc:title>{}</office:meta></office:document-meta>"#,
         env!("CARGO_PKG_VERSION"),
-        xml_esc(&doc.title)
+        xml_esc(doc.display_title()),
+        if doc.meta.authors.is_empty() { String::new() } else { format!("<dc:creator>{}</dc:creator>", xml_esc(&doc.meta.authors.join(", "))) }
     );
 
     let mut manifest = String::from(
@@ -96,7 +106,7 @@ struct OdtWriter {
     tables: usize,
 }
 
-const AUTO_STYLES: &str = r#"<style:style style:name="T_strike" style:family="text"><style:text-properties style:text-line-through-style="solid" style:text-line-through-type="single"/></style:style><style:style style:name="fr_formula" style:family="graphic" style:parent-style-name="Formula"><style:graphic-properties style:vertical-pos="from-top" style:vertical-rel="baseline" fo:padding="0cm" fo:border="none"/></style:style><style:style style:name="fr_figure" style:family="graphic" style:parent-style-name="Graphics"><style:graphic-properties style:vertical-pos="top" style:vertical-rel="baseline" fo:padding="0cm" fo:border="none"/></style:style><text:list-style style:name="L_bullet"><text:list-level-style-bullet text:level="1" text:bullet-char="•"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.635cm" fo:text-indent="-0.635cm" fo:margin-left="0.635cm"/></style:list-level-properties></text:list-level-style-bullet><text:list-level-style-bullet text:level="2" text:bullet-char="◦"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-bullet></text:list-style><text:list-style style:name="L_number"><text:list-level-style-number text:level="1" style:num-suffix="." style:num-format="1"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.635cm" fo:text-indent="-0.635cm" fo:margin-left="0.635cm"/></style:list-level-properties></text:list-level-style-number><text:list-level-style-number text:level="2" style:num-suffix="." style:num-format="a"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-number></text:list-style>"#;
+const AUTO_STYLES: &str = r#"<style:style style:name="Sect_columns" style:family="section"><style:section-properties text:dont-balance-text-columns="false"><style:columns fo:column-count="2" fo:column-gap="0.7cm"/></style:section-properties></style:style><style:style style:name="P_title_page_end" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:break-after="page"/></style:style><style:style style:name="T_strike" style:family="text"><style:text-properties style:text-line-through-style="solid" style:text-line-through-type="single"/></style:style><style:style style:name="fr_formula" style:family="graphic" style:parent-style-name="Formula"><style:graphic-properties style:vertical-pos="from-top" style:vertical-rel="baseline" fo:padding="0cm" fo:border="none"/></style:style><style:style style:name="fr_figure" style:family="graphic" style:parent-style-name="Graphics"><style:graphic-properties style:vertical-pos="top" style:vertical-rel="baseline" fo:padding="0cm" fo:border="none"/></style:style><text:list-style style:name="L_bullet"><text:list-level-style-bullet text:level="1" text:bullet-char="•"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.635cm" fo:text-indent="-0.635cm" fo:margin-left="0.635cm"/></style:list-level-properties></text:list-level-style-bullet><text:list-level-style-bullet text:level="2" text:bullet-char="◦"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-bullet></text:list-style><text:list-style style:name="L_number"><text:list-level-style-number text:level="1" style:num-suffix="." style:num-format="1"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.635cm" fo:text-indent="-0.635cm" fo:margin-left="0.635cm"/></style:list-level-properties></text:list-level-style-number><text:list-level-style-number text:level="2" style:num-suffix="." style:num-format="a"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-number></text:list-style>"#;
 
 /// Text of a code-like block as paragraphs, keeping spaces and tabs.
 fn preformatted(text: &str, style: &str, out: &mut String) {
@@ -202,9 +212,58 @@ impl OdtWriter {
                     let _ = write!(o, r#"<text:a xlink:type="simple" xlink:href="{}" text:style-name="Internet_20_link">{c}</text:a>"#, xml_esc(url));
                 }
                 Inline::Break => o.push_str("<text:line-break/>"),
+                Inline::Cite { text, .. } => o.push_str(&xml_esc(text)),
             }
         }
         o
+    }
+
+    /// Title, subtitle, authors, date and abstract from the front matter; for a report on a
+    /// page of their own, followed by a table of contents.
+    fn title_block(&mut self, doc: &Document, template: Template, out: &mut String) {
+        let meta = &doc.meta;
+        if !meta.has_title_block() && template != Template::Report {
+            return;
+        }
+        if template == Template::Report {
+            out.push_str(r#"<text:p text:style-name="Numera_20_Title_20_Space"/>"#);
+        }
+        let title = self.inlines(&mixed_inlines(doc.display_title()));
+        let _ = write!(out, r#"<text:p text:style-name="Title">{title}</text:p>"#);
+        if let Some(sub) = &meta.subtitle {
+            let c = self.inlines(&mixed_inlines(sub));
+            let _ = write!(out, r#"<text:p text:style-name="Subtitle">{c}</text:p>"#);
+        }
+        if !meta.authors.is_empty() {
+            let _ = write!(out, r#"<text:p text:style-name="Numera_20_Author">{}</text:p>"#, xml_esc(&meta.authors.join(", ")));
+        }
+        if let Some(d) = &meta.date {
+            let _ = write!(out, r#"<text:p text:style-name="Numera_20_Date">{}</text:p>"#, xml_esc(d));
+        }
+        if let Some(paras) = doc.abstract_inlines() {
+            for (k, p) in paras.iter().enumerate() {
+                let c = self.inlines(p);
+                let lead = if k == 0 { r#"<text:span text:style-name="Strong_20_Emphasis">Abstract. </text:span>"# } else { "" };
+                let _ = write!(out, r#"<text:p text:style-name="Numera_20_Abstract">{lead}{c}</text:p>"#);
+            }
+        }
+        if template == Template::Report {
+            out.push_str(r#"<text:p text:style-name="P_title_page_end"/>"#);
+            // the entries without page numbers: the word processor adds them when it updates the index
+            let mut entries = String::new();
+            for b in &doc.blocks {
+                if let Block::Heading(l, inl) = b {
+                    if *l <= 3 {
+                        let _ = write!(entries, r#"<text:p text:style-name="Contents_20_{l}">{}</text:p>"#, xml_esc(&crate::plain_text(inl)));
+                    }
+                }
+            }
+            let _ = write!(
+                out,
+                r#"<text:table-of-content text:name="Contents" text:protected="true"><text:table-of-content-source text:outline-level="3"><text:index-title-template text:style-name="Contents_20_Heading">Contents</text:index-title-template><text:table-of-content-entry-template text:outline-level="1" text:style-name="Contents_20_1"><text:index-entry-text/><text:index-entry-tab-stop style:type="right" style:leader-char="."/><text:index-entry-page-number/></text:table-of-content-entry-template><text:table-of-content-entry-template text:outline-level="2" text:style-name="Contents_20_2"><text:index-entry-text/><text:index-entry-tab-stop style:type="right" style:leader-char="."/><text:index-entry-page-number/></text:table-of-content-entry-template><text:table-of-content-entry-template text:outline-level="3" text:style-name="Contents_20_3"><text:index-entry-text/><text:index-entry-tab-stop style:type="right" style:leader-char="."/><text:index-entry-page-number/></text:table-of-content-entry-template></text:table-of-content-source><text:index-body><text:index-title text:name="Contents_Head"><text:p text:style-name="Contents_20_Heading">Contents</text:p></text:index-title>{entries}</text:index-body></text:table-of-content>"#
+            );
+            out.push_str(r#"<text:p text:style-name="P_title_page_end"/>"#);
+        }
     }
 
     /// Write a block. `para_style` overrides the paragraph style (inside quotes and tables).
@@ -315,6 +374,16 @@ fn styles() -> String {
 <style:style style:name="Table_20_Contents" style:display-name="Table Contents" style:family="paragraph" style:parent-style-name="Standard" style:class="extra"/>
 <style:style style:name="Table_20_Heading" style:display-name="Table Heading" style:family="paragraph" style:parent-style-name="Table_20_Contents" style:class="extra"><style:text-properties fo:font-weight="bold"/></style:style>
 <style:style style:name="Horizontal_20_Line" style:display-name="Horizontal Line" style:family="paragraph" style:parent-style-name="Standard" style:class="html"><style:paragraph-properties fo:margin-bottom="0.3cm" fo:border-bottom="0.02cm solid #9ca3af" fo:padding="0cm"/><style:text-properties fo:font-size="6pt"/></style:style>
+<style:style style:name="Title" style:family="paragraph" style:parent-style-name="Heading" style:next-style-name="Subtitle" style:class="chapter"><style:paragraph-properties fo:text-align="center" fo:margin-top="0cm" fo:margin-bottom="0.2cm"/><style:text-properties fo:font-size="22pt"/></style:style>
+<style:style style:name="Subtitle" style:family="paragraph" style:parent-style-name="Heading" style:class="chapter"><style:paragraph-properties fo:text-align="center" fo:margin-top="0cm" fo:margin-bottom="0.3cm"/><style:text-properties fo:font-size="14pt" fo:font-weight="normal"/></style:style>
+<style:style style:name="Numera_20_Author" style:display-name="Numera Author" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center" fo:margin-top="0.2cm" fo:margin-bottom="0.1cm"/><style:text-properties fo:font-size="12pt"/></style:style>
+<style:style style:name="Numera_20_Date" style:display-name="Numera Date" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center" fo:margin-bottom="0.4cm"/></style:style>
+<style:style style:name="Numera_20_Abstract" style:display-name="Numera Abstract" style:family="paragraph" style:parent-style-name="Text_20_body"><style:paragraph-properties fo:margin-left="1.2cm" fo:margin-right="1.2cm" fo:margin-bottom="0.3cm"/><style:text-properties fo:font-size="10pt"/></style:style>
+<style:style style:name="Numera_20_Title_20_Space" style:display-name="Numera Title Space" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:margin-top="7cm"/></style:style>
+<style:style style:name="Contents_20_Heading" style:display-name="Contents Heading" style:family="paragraph" style:parent-style-name="Heading"><style:text-properties fo:font-size="16pt"/></style:style>
+<style:style style:name="Contents_20_1" style:display-name="Contents 1" style:family="paragraph" style:parent-style-name="Standard" style:class="index"><style:paragraph-properties fo:margin-left="0cm" fo:margin-bottom="0.1cm"><style:tab-stops><style:tab-stop style:position="17cm" style:type="right" style:leader-style="dotted" style:leader-text="."/></style:tab-stops></style:paragraph-properties></style:style>
+<style:style style:name="Contents_20_2" style:display-name="Contents 2" style:family="paragraph" style:parent-style-name="Contents_20_1" style:class="index"><style:paragraph-properties fo:margin-left="0.5cm"/></style:style>
+<style:style style:name="Contents_20_3" style:display-name="Contents 3" style:family="paragraph" style:parent-style-name="Contents_20_1" style:class="index"><style:paragraph-properties fo:margin-left="1cm"/></style:style>
 <style:style style:name="Emphasis" style:family="text"><style:text-properties fo:font-style="italic"/></style:style>
 <style:style style:name="Strong_20_Emphasis" style:display-name="Strong Emphasis" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style>
 <style:style style:name="Source_20_Text" style:display-name="Source Text" style:family="text"><style:text-properties style:font-name="Liberation Mono" fo:font-size="9.5pt"/></style:style>
@@ -380,4 +449,30 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn title_block_templates_and_references() {
+        use crate::Template;
+        let get = |files: &[(String, String)], n: &str| files.iter().find(|(p, _)| p == n).map(|(_, c)| c.clone()).unwrap();
+        let doc = crate::pdf::tests::paper(None);
+        let files = unzip(&to_odt(&doc).unwrap());
+        let content = get(&files, "content.xml");
+        assert!(content.contains(r#"<text:p text:style-name="Title">Damping of a "#), "{content}");
+        assert!(content.contains(r#"<text:p text:style-name="Numera_20_Author">Ada Lovelace, Charles Babbage</text:p>"#));
+        assert!(content.contains("Abstract. </text:span>We study"));
+        assert!(content.contains("State-space methods go back to R. E. Kalman [1]; feedback is treated in [2, ch. 5], [3]. An unknown key stays: [@nope?]."), "{content}");
+        assert!(content.contains(r#">References</text:h>"#));
+        assert!(content.contains("[2] K. J. Åström and R. M. Murray, <text:span text:style-name=\"Emphasis\">Feedback Systems</text:span>. Princeton University Press, 2008."), "{content}");
+        assert!(!content.contains("Never cited"));
+        assert!(get(&files, "meta.xml").contains("<dc:creator>Ada Lovelace, Charles Babbage</dc:creator>"));
+        let content = get(&unzip(&to_odt(&crate::pdf::tests::paper(Some(Template::TwoColumn))).unwrap()), "content.xml");
+        assert!(content.contains(r#"<text:section text:style-name="Sect_columns""#));
+        let content = get(&unzip(&to_odt(&crate::pdf::tests::paper(Some(Template::Report))).unwrap()), "content.xml");
+        assert!(content.contains("<text:table-of-content ") && content.contains(r#"<text:p text:style-name="Contents_20_1">Introduction</text:p>"#));
+        if let Some(dir) = std::env::var_os("NUMERA_DOC_OUT") {
+            for t in [Template::Article, Template::Report, Template::TwoColumn] {
+                std::fs::write(std::path::Path::new(&dir).join(format!("paper-{}.odt", t.name())), to_odt(&crate::pdf::tests::paper(Some(t))).unwrap()).unwrap();
+            }
+        }
+    }
 }
+

@@ -9,9 +9,15 @@
 //! into MathML, both through `numera_core::tex`, the parser that also draws formulas in the
 //! app. Figures made by `show()` are recognised and exported as real formulas, not pictures.
 
+pub mod bib;
+pub mod front;
+pub mod html;
 pub mod image;
 pub mod odt;
 pub mod pdf;
+
+pub use bib::Bibliography;
+pub use front::{Meta, Template};
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::path::Path;
@@ -28,6 +34,9 @@ pub enum Inline {
     Math(String),
     Link { url: String, children: Vec<Inline> },
     Break,
+    /// Citations of bibliography entries; `text` is how they read in a numbered style
+    /// (`[1, p. 4]`, `Smith [2]`), used where the writer does not format citations itself.
+    Cite { cites: Vec<bib::Citation>, text: String },
 }
 
 /// Image data for a figure.
@@ -125,11 +134,13 @@ pub enum Block {
 pub struct ExportOptions {
     /// Include the code of code cells (outputs and figures are always included).
     pub include_code: bool,
+    /// The page layout; `None` keeps the notebook's own choice (its front matter), else article.
+    pub template: Option<Template>,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        ExportOptions { include_code: true }
+        ExportOptions { include_code: true, template: None }
     }
 }
 
@@ -137,6 +148,10 @@ impl Default for ExportOptions {
 pub struct Document {
     pub title: String,
     pub blocks: Vec<Block>,
+    /// The notebook's front matter (title block, template, bibliography).
+    pub meta: Meta,
+    /// The bibliography, once loaded with [`Document::load_bibliography`].
+    pub bib: Option<Bibliography>,
 }
 
 /// A notebook cell as the desktop app sends it for export.
@@ -160,19 +175,28 @@ impl Document {
 
     /// Like [`Document::from_markdown`], looking for images in each folder in turn.
     pub fn from_markdown_in(title: &str, markdown: &str, image_dirs: &[&Path]) -> Document {
+        let (meta, markdown) = front::split(markdown);
         let mut b = Builder { dirs: image_dirs.to_vec(), in_output: false };
         let mut events = Parser::new_ext(markdown, md_options()).peekable();
         let blocks = b.blocks(&mut events, None);
-        Document { title: title.to_string(), blocks }
+        Document { title: title.to_string(), blocks, meta: meta.unwrap_or_default(), bib: None }
     }
 
     /// Build a document from the desktop app's cells.
     pub fn from_cells(title: &str, cells: &[ExportCell]) -> Document {
         let mut blocks = Vec::new();
-        for c in cells {
+        let mut meta = Meta::default();
+        for (k, c) in cells.iter().enumerate() {
             if c.markdown {
+                let mut source = c.source.as_str();
+                if k == 0 {
+                    // front matter at the top of the first cell
+                    let (m, rest) = front::split(source);
+                    meta = m.unwrap_or_default();
+                    source = rest;
+                }
                 let mut b = Builder { dirs: Vec::new(), in_output: false };
-                let mut events = Parser::new_ext(&c.source, md_options()).peekable();
+                let mut events = Parser::new_ext(source, md_options()).peekable();
                 blocks.extend(b.blocks(&mut events, None));
                 continue;
             }
@@ -189,15 +213,97 @@ impl Document {
                 blocks.push(figure_block(svg.as_bytes().to_vec(), ImageFormat::Svg, format!("Figure {}", i + 1)));
             }
         }
-        Document { title: title.to_string(), blocks }
+        Document { title: title.to_string(), blocks, meta, bib: None }
     }
 
-    /// Apply export options, such as leaving out the code.
+    /// Apply export options, such as leaving out the code or choosing the template.
     pub fn with_options(mut self, opts: ExportOptions) -> Document {
         if !opts.include_code {
             self.blocks.retain(|b| !matches!(b, Block::Code(_)));
         }
+        if opts.template.is_some() {
+            self.meta.template = opts.template;
+        }
         self
+    }
+
+    /// The page layout: the export option or front matter, else article.
+    pub fn template(&self) -> Template {
+        self.meta.template.unwrap_or_default()
+    }
+
+    /// The title for the title block: the front matter's, else the document's.
+    pub fn display_title(&self) -> &str {
+        self.meta.title.as_deref().unwrap_or(&self.title)
+    }
+
+    /// Read the `.bib` file the front matter names (looking in each folder in turn, the
+    /// notebook's first) and turn citations in the text into [`Inline::Cite`]. Without a
+    /// `bibliography` key this does nothing.
+    pub fn load_bibliography(&mut self, dirs: &[&Path]) -> Result<(), String> {
+        if let Some(bib) = load_bibliography(&self.meta, dirs)? {
+            self.set_bibliography(bib);
+        }
+        Ok(())
+    }
+
+    /// The abstract from the front matter as paragraphs of inline content, with math and,
+    /// once a bibliography is set, citations.
+    pub fn abstract_inlines(&self) -> Option<Vec<Vec<Inline>>> {
+        let text = self.meta.abstract_text.as_ref()?;
+        // the abstract comes first, so its citations are numbered first (as in set_bibliography)
+        let mut numbering = bib::Numbering::default();
+        Some(
+            text.split("\n\n")
+                .map(|p| {
+                    let inl = mixed_inlines(p.trim());
+                    match &self.bib {
+                        Some(b) => cite_inlines(inl, b, &mut numbering),
+                        None => inl,
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Use `bib` for the citations in the text.
+    pub fn set_bibliography(&mut self, mut bib: Bibliography) {
+        let mut numbering = bib::Numbering::default();
+        if let Some(a) = &self.meta.abstract_text {
+            for p in a.split("\n\n") {
+                cite_inlines(mixed_inlines(p.trim()), &bib, &mut numbering);
+            }
+        }
+        let mut blocks = std::mem::take(&mut self.blocks);
+        for b in &mut blocks {
+            cite_block(b, &bib, &mut numbering);
+        }
+        self.blocks = blocks;
+        bib.cited = numbering.order;
+        self.bib = Some(bib);
+    }
+
+    /// The reference list as blocks (a heading, then one paragraph per cited entry, `[n] …`),
+    /// for writers that do not format references themselves. Empty without citations.
+    pub fn reference_blocks(&self) -> Vec<Block> {
+        let Some(bib) = &self.bib else { return Vec::new() };
+        if bib.cited.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![Block::Heading(1, vec![Inline::Text(bib.title.clone())])];
+        for (n, key) in bib.cited.iter().enumerate() {
+            let Some(e) = bib.entry(key) else { continue };
+            let mut inl = vec![Inline::Text(format!("[{}] ", n + 1))];
+            for r in bib::format_entry(e) {
+                inl.push(match r {
+                    bib::Run::Plain(t) => Inline::Text(t),
+                    bib::Run::Italic(t) => Inline::Emph(vec![Inline::Text(t)]),
+                    bib::Run::Link(u) => Inline::Link { url: u.clone(), children: vec![Inline::Text(u)] },
+                });
+            }
+            out.push(Block::Para(inl));
+        }
+        out
     }
 
     /// The title from the first level-1 heading, if any.
@@ -217,9 +323,69 @@ pub fn plain_text(inl: &[Inline]) -> String {
             Inline::Text(t) | Inline::Code(t) | Inline::Math(t) => s.push_str(t),
             Inline::Emph(v) | Inline::Strong(v) | Inline::Strike(v) | Inline::Link { children: v, .. } => s.push_str(&plain_text(v)),
             Inline::Break => s.push(' '),
+            Inline::Cite { text, .. } => s.push_str(text),
         }
     }
     s
+}
+
+/// The bibliography the front matter names, read from the first of `dirs` that has it
+/// (the current folder when `dirs` is empty); `None` without a `bibliography` key.
+pub fn load_bibliography(meta: &Meta, dirs: &[&Path]) -> Result<Option<Bibliography>, String> {
+    let Some(name) = meta.bibliography.clone() else { return Ok(None) };
+    let candidates: Vec<std::path::PathBuf> =
+        if Path::new(&name).is_absolute() || dirs.is_empty() { vec![Path::new(&name).to_path_buf()] } else { dirs.iter().map(|d| d.join(&name)).collect() };
+    let source = candidates
+        .iter()
+        .find_map(|p| std::fs::read(p).ok())
+        .ok_or_else(|| format!("cannot read the bibliography {name}: put the .bib file next to the notebook, or give its path in the front matter"))?;
+    let source = String::from_utf8_lossy(&source).into_owned();
+    let file = Path::new(&name).file_name().map_or("refs.bib".to_string(), |f| f.to_string_lossy().into_owned());
+    let mut bib = Bibliography::parse(&file, &source);
+    bib.style = meta.citation_style.clone();
+    if let Some(t) = &meta.references_title {
+        bib.title = t.clone();
+    }
+    Ok(Some(bib))
+}
+
+/// Turn citations in the text of a block into [`Inline::Cite`].
+fn cite_block(b: &mut Block, bib: &Bibliography, n: &mut bib::Numbering) {
+    match b {
+        Block::Heading(_, inl) | Block::Para(inl) => *inl = cite_inlines(std::mem::take(inl), bib, n),
+        Block::List { items, .. } => items.iter_mut().flatten().for_each(|b| cite_block(b, bib, n)),
+        Block::Quote(inner) => inner.iter_mut().for_each(|b| cite_block(b, bib, n)),
+        Block::Table { head, rows } => {
+            for c in head.iter_mut().chain(rows.iter_mut().flatten()) {
+                *c = cite_inlines(std::mem::take(c), bib, n);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn cite_inlines(inl: Vec<Inline>, bib: &Bibliography, n: &mut bib::Numbering) -> Vec<Inline> {
+    let mut out = Vec::new();
+    for i in inl {
+        match i {
+            Inline::Text(t) if t.contains('@') => {
+                for part in bib::split_citations(&t, &|k| bib.has(k)) {
+                    out.push(match part {
+                        bib::Part::Text(t) => Inline::Text(t),
+                        bib::Part::Cite(cites) => {
+                            let text = n.text(&cites, bib);
+                            Inline::Cite { cites, text }
+                        }
+                    });
+                }
+            }
+            Inline::Emph(v) => out.push(Inline::Emph(cite_inlines(v, bib, n))),
+            Inline::Strong(v) => out.push(Inline::Strong(cite_inlines(v, bib, n))),
+            Inline::Strike(v) => out.push(Inline::Strike(cite_inlines(v, bib, n))),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn md_options() -> Options {
@@ -594,7 +760,7 @@ disp(K)
         let svg = numera_core::tex::display_svg("gain $K = 1$");
         let d = Document::from_cells("t", &[ExportCell { figures: vec![svg], ..Default::default() }]);
         assert_eq!(d.blocks[0], Block::Para(vec![Inline::Text("gain ".into()), Inline::Math("K = 1".into())]));
-        let d = Document::from_cells("t", &[ExportCell { source: "x".into(), ..Default::default() }]).with_options(ExportOptions { include_code: false });
+        let d = Document::from_cells("t", &[ExportCell { source: "x".into(), ..Default::default() }]).with_options(ExportOptions { include_code: false, ..Default::default() });
         assert!(d.blocks.is_empty());
     }
 }

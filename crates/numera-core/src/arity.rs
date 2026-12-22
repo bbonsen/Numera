@@ -77,6 +77,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "eigs" | "svds" => return Some(None),
         // the model, then the options "RealTime" and "Duration" with their values
         "simulate" => 5,
+        // show(x), show(x, format), show(name, x, format)
+        "show" => 3,
+        "typeset" => 1,
         // linear algebra (phase 1b)
         "sqrtm" | "logm" | "vander" | "compan" | "hilb" | "magic" => 1,
         "rcond" => 1,
@@ -86,7 +89,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "linearize" => 5,
         "frestimate" => 4,
         "round" | "size" | "diag" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
-        "dot" | "cross" | "norm" | "rank" | "roots" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
+        "dot" | "cross" | "norm" | "rank" | "roots" | "latex" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
         "histcounts" | "sym" | "collect" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
         "imhist" | "kroneckerDelta" | "vpa" | "rewrite" | "gradient" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" | "wcdiskmargin" => 2,

@@ -91,6 +91,8 @@ pub struct Interpreter {
     pub(crate) func_origins: HashMap<String, Rc<Origin>>,
     /// Set from another thread to stop the running code (see [`crate::interrupt`]).
     interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// `typeset on`: results are shown as typeset formulas (see [`crate::notebook::values`]).
+    pub(crate) typeset_results: bool,
 }
 
 impl Default for Interpreter {
@@ -122,6 +124,7 @@ impl Interpreter {
             origins: Vec::new(),
             func_origins: HashMap::new(),
             interrupt: Default::default(),
+            typeset_results: false,
         };
         crate::builtins::register_all(&mut it);
         crate::numeric::register(&mut it);
@@ -339,7 +342,7 @@ impl Interpreter {
             Some(v) => self.assign_one(lv, v, print),
             None => {
                 if print {
-                    let d = self.get_var(n).unwrap().display(n);
+                    let d = self.display_result(n, &self.get_var(n).unwrap().clone());
                     self.print(&d);
                 }
                 Ok(())
@@ -423,7 +426,7 @@ impl Interpreter {
                         if let Some((x, _)) = m.data.get(pos).and_then(|&p| scalar_op(op, p, *q)) {
                             m.data[pos] = x;
                             if print {
-                                let d = self.get_var(n).unwrap().display(n);
+                                let d = self.display_result(n, &self.get_var(n).unwrap().clone());
                                 self.print(&d);
                             }
                             return Ok(());
@@ -444,7 +447,7 @@ impl Interpreter {
             LValue::Ignore => {}
             LValue::Var(n) => {
                 if print {
-                    let d = v.display(n);
+                    let d = self.display_result(n, &v);
                     self.print(&d);
                 }
                 self.set_var(n, v);
@@ -465,7 +468,7 @@ impl Interpreter {
                     self.set_var(n, new);
                 }
                 if print {
-                    let d = self.get_var(n).unwrap().display(n);
+                    let d = self.display_result(n, &self.get_var(n).unwrap().clone());
                     self.print(&d);
                 }
             }
@@ -647,7 +650,7 @@ impl Interpreter {
                         self.set_var("ans", v.clone());
                     }
                     if s.print {
-                        let d = v.display(&name);
+                        let d = self.display_result(&name, &v);
                         self.print(&d);
                     }
                 }
