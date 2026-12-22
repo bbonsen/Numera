@@ -1,0 +1,52 @@
+// sim-tables.js: the truth table checks agree with the simulator's (numera-sim truth_table.rs),
+// and bus types are checked and measured.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const T = require("../sim-tables.js");
+const acts = ["y = 1;", "y = 2;", "y = 3;"];
+const d = (values, a) => ({ values, actions: [a] });
+
+test("a complete table has no errors; a default column is no overlap", () => {
+  const r = T.check(["a > 0", "a > 2"], acts, [d(["T", "F"], 1), d(["T", "T"], 2), d(["-", "-"], 3)]);
+  assert.deepEqual(r, { errors: [], notes: [] });
+  assert.deepEqual(T.check(T.newTable().conditions, T.newTable().actions, T.newTable().decisions), { errors: [], notes: [] });
+});
+
+test("missing cases are listed", () => {
+  const r = T.check(["a > 0", "a > 2"], acts, [d(["T", "-"], 1)]);
+  assert.equal(r.errors.length, 1);
+  assert.match(r.errors[0], /misses 2 case\(s\) of its conditions: \[F F\], \[F T\]/);
+});
+
+test("a decision that earlier ones cover is never taken; a partial overlap is a note", () => {
+  let r = T.check(["a > 0", "a > 2"], acts, [d(["T", "F"], 1), d(["F", "-"], 2), d(["-", "F"], 3), d(["T", "T"], 3)]);
+  assert.match(r.errors[0], /decision 3 is never taken: decisions 1, 2 cover every case/);
+  r = T.check(["a > 0", "a > 2"], acts, [d(["T", "-"], 1), d(["-", "T"], 2), d(["-", "-"], 3)]);
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.notes, ["decision 2 shares cases with decision 1 (the earlier one is taken)"]);
+});
+
+test("bad cells, counts and action numbers", () => {
+  assert.match(T.check(["a"], acts, [d(["Y"], 1)]).errors[0], /`Y` is not T, F or -/);
+  assert.match(T.check(["a"], acts, [d(["T", "F"], 1)]).errors[0], /decision 1 has 2 value/);
+  assert.match(T.check(["a"], acts, [d(["-"], 4)]).errors[0], /action 4/);
+  assert.equal(T.cell("true"), "T");
+  assert.equal(T.cell(""), "-");
+});
+
+test("bus types: widths, errors and renames", () => {
+  const types = { Motion: [{ name: "speed" }, { name: "pos", width: 2 }], Status: [{ name: "motion", bus: "Motion" }, { name: "mode", type: "int8" }] };
+  assert.equal(T.busWidth(types, "Status"), 4);
+  assert.deepEqual(T.busTypeErrors(types), []);
+  assert.match(T.busTypeErrors({ A: [{ name: "x", bus: "B" }] })[0], /no bus type `B`/);
+  assert.match(T.busTypeErrors({ A: [{ name: "x", bus: "A" }] })[0], /contains itself/);
+  assert.match(T.busTypeErrors({ A: [{ name: "x" }, { name: "x" }] })[0], /two elements are named `x`/);
+  assert.match(T.busTypeErrors({ A: [{ name: "x", type: "int64" }] })[0], /unknown data type int64/);
+  const m = { blocks: [{ id: "b", type: "bus_creator", bus_type: "Motion" }, { id: "s", type: "subsystem", blocks: [{ id: "i", type: "inport", bus_type: "Motion" }] }] };
+  T.renameUses(m, "Motion", "Move");
+  assert.equal(m.blocks[0].bus_type, "Move");
+  assert.equal(m.blocks[1].blocks[0].bus_type, "Move");
+});

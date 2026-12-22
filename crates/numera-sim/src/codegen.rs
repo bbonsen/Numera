@@ -208,7 +208,7 @@ const HELPER_BUS: &str = r#"static real_t nm_to_int(double v, double lo, double 
     /* a value of an integer element of a bus: toward zero, saturated, NaN to 0 */
     if (isnan(v)) return 0.0;
     v = trunc(v);
-    return (real_t)(v < lo ? lo : (v > hi ? hi : v));
+    return (real_t)((v < lo ? lo : (v > hi ? hi : v)) + 0.0);
 }
 "#;
 

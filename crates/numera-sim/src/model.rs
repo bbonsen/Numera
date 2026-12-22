@@ -533,7 +533,8 @@ impl DataType {
             DataType::Boolean => (v != 0.0) as u8 as f64,
             _ => {
                 let (lo, hi) = self.int_range().unwrap();
-                if v.is_nan() { 0.0 } else { v.trunc().clamp(lo, hi) }
+                // + 0.0: no negative zero
+                if v.is_nan() { 0.0 } else { v.trunc().clamp(lo, hi) + 0.0 }
             }
         }
     }

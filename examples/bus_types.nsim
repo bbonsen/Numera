@@ -1,0 +1,47 @@
+{
+  "format_version": 1,
+  "name": "bus_types",
+  "dt": 0.01,
+  "t_end": 5,
+  "solver": "rk4",
+  "bus_types": {
+    "Motion": [
+      { "name": "speed", "unit": "m/s" },
+      { "name": "pos", "width": 2, "unit": "m" }
+    ],
+    "Status": [
+      { "name": "motion", "bus": "Motion" },
+      { "name": "mode", "type": "int8", "description": "operating mode, −128 … 127" },
+      { "name": "ready", "type": "boolean" },
+      { "name": "level", "type": "single", "unit": "%" }
+    ]
+  },
+  "blocks": [
+    { "id": "speed", "pos": [40, 40], "type": "sine", "frequency": 0.5, "amplitude": 3 },
+    { "id": "x", "pos": [40, 120], "type": "ramp", "slope": 0.5 },
+    { "id": "pos", "pos": [180, 120], "type": "mux", "inputs": 2 },
+    { "id": "motion", "pos": [320, 60], "type": "bus_creator", "inputs": 2, "bus_type": "Motion" },
+    { "id": "mode", "pos": [320, 180], "type": "sine", "frequency": 0.2, "amplitude": 200 },
+    { "id": "ready", "pos": [320, 260], "type": "pulse", "period": 2, "duty": 0.5 },
+    { "id": "level", "pos": [320, 340], "type": "ramp", "slope": 12.3456789 },
+    { "id": "status", "pos": [500, 180], "type": "bus_creator", "inputs": 4, "bus_type": "Status", "nonvirtual": true },
+    { "id": "controller", "pos": [680, 100], "type": "subsystem",
+      "blocks": [
+        { "id": "s", "pos": [40, 80], "type": "inport", "bus_type": "Status" },
+        { "id": "sel", "pos": [180, 80], "type": "bus_selector", "select": ["motion.speed", "mode", "ready"] },
+        { "id": "k", "pos": [340, 40], "type": "gain", "k": -2 },
+        { "id": "on", "pos": [340, 120], "type": "product" },
+        { "id": "u", "pos": [480, 60], "type": "outport" },
+        { "id": "m", "pos": [480, 160], "type": "outport" }
+      ],
+      "connections": [["s", "sel"], ["sel:1", "k"], ["k", "on:1"], ["sel:3", "on:2"], ["on", "u"], ["sel:2", "m"]] },
+    { "id": "out", "pos": [680, 300], "type": "outport", "bus_type": "Status" },
+    { "id": "mx", "pos": [880, 120], "type": "mux", "inputs": 2 },
+    { "id": "view", "pos": [1000, 120], "type": "scope" }
+  ],
+  "connections": [
+    ["speed", "motion:1"], ["x", "pos:1"], ["speed", "pos:2"], ["pos", "motion:2"],
+    ["motion", "status:1"], ["mode", "status:2"], ["ready", "status:3"], ["level", "status:4"],
+    ["status", "controller"], ["status", "out"], ["controller:1", "mx:1"], ["controller:2", "mx:2"], ["mx", "view"]
+  ]
+}

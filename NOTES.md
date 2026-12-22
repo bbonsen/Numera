@@ -37,7 +37,7 @@ and an MCP server for AI agents.**
 | Symbolic math | Own CAS in pure Rust (`numera-sym`): `syms x y`, exact rationals, automatic simplification; `diff`, `int` (rational functions, parts, substitution), `taylor`, `simplify`, `expand`, `factor` (over ℚ), `collect`, `coeffs`, `subs`, `solve` (exact up to degree 4, numeric beyond, linear systems), `jacobian`/`hessian`/`det`/`inv` on symbolic matrices, `matlabFunction`, `double`, `latex(f)`/`show(f)`, `tf(f)` and `sym(G)`; `limit` (one-sided, at ±Inf), `laplace`/`ilaplace`/`ztrans`/`iztrans`/`partfrac` (also of transfer functions), `dsolve` with initial conditions (`syms y(t)`), assumptions (`assume(x > 0)`, `syms x positive`) used by `simplify` and `solve`; nonlinear systems, multivariate `factor`, `vpa` to any precision, `rewrite`/`combine`, `syms f(x, y)` with `gradient`/`divergence`/`curl`/`laplacian`, Gröbner bases (`gbasis`), boundary-value problems in `dsolve`; exact numbers of any size; `solve(..., 'ReturnConditions', true)` with parameters and conditions (`sin(x) == 0` → `pi*k`, curves and surfaces in terms of `z`); `ilaplace` of non-rational functions (`atan(1/s)`, `log`, `1/sqrt(s + 1)`, `exp(-sqrt(s))`); symbolic Bessel functions, `sinint`/`cosint` and their Laplace transforms; exact univariate `factor` for coefficients of any size (Berlekamp–Zassenhaus); domain conditions in `solve` (`sqrt(x) == a` → `0 <= real(a)`); separable PDEs with `pdsolve` (heat, wave, Laplace); interval assumptions (`assume(x > 3)`); `int`, `solve` and `limit` results checked numerically before they are returned; exact `factorial`/`nchoosek` of symbolic numbers; Fourier series from `pdsolve` with an initial condition, `symsum`; more elementary integrals (rational Risch for `R(x)·e^(q(x))`, functions of `log(x)`, Weierstrass substitution), with a proof when an exponential integral is not elementary. See `examples/symbolic.nmd` |
 | Notebooks | `.nmd` = Markdown + ```` ```numera ```` cells → executed Markdown with outputs and figures; `{{x}}` in the text shows a variable's value as typeset math (symbolic results, numbers, matrices, structs, systems) as computed above it, refreshed on every run and kept in exports; a number format and unit may follow: `{{g:.3f}}`, `{{R:si Ω}}`; `{#fig:step}` after an image or `$$…$$` (or `%| label:`/`%| caption:` at the top of a code cell) numbers a figure or equation, and `@fig:step` refers to it |
 | Export | Notebooks to **PDF** (typeset with Typst, built in: no TeX needed) and **ODT** for LibreOffice/Word with editable formulas, from `numera notebook export` or the app's **Export…** button, which asks for the format, whether to include the code and the layout (article, report with title page and contents, two columns). Front matter at the top of the notebook gives the title, authors, date and abstract; `bibliography: refs.bib` with `[@key]` citations adds a reference list (any Typst citation style in the PDF; numbered or author-year in ODT and HTML); figures and equations are numbered and cross-referenced in every format |
-| Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, multiport switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, transport delay, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, display, LED, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (substates, parallel states, history junctions, transitions with events, guards, `after`/`every`, entry/during/exit actions, local and output events between states and charts, exactly located triggers); conditional subsystems (enabled, triggered on edges, enabled-and-triggered, function-call, If and Switch Case action subsystems with Merge; states and outputs held or reset); buses (Bus Creator and Bus Selector, nested, through subsystems, named in scopes and logs); parameters may be workspace expressions; linearization (`findop`/`trim` operating points, `linearize` to an `ss` between linearization points, exact delays; `frestimate` by simulation) |
+| Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, multiport switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, transport delay, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, display, LED, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (substates, parallel states, history junctions, transitions with events, guards, `after`/`every`, entry/during/exit actions, local and output events between states and charts, exactly located triggers); conditional subsystems (enabled, triggered on edges, enabled-and-triggered, function-call, If and Switch Case action subsystems with Merge; states and outputs held or reset); buses (Bus Creator and Bus Selector, nested, through subsystems, named in scopes and logs; typed bus definitions with data types, nonvirtual buses as C structs); truth tables; parameters may be workspace expressions; linearization (`findop`/`trim` operating points, `linearize` to an `ss` between linearization points, exact delays, parameter sweeps and one model per chart-state combination; `frestimate` by simulation) |
 | Block editor | Graphical editor for `.nsim` in the app: searchable block library with icons, your own block libraries (each a palette section; save a selection as a library block and edit it), drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor (nested and parallel states, the active states animated after a run), undo, pan/zoom, Simulate (plots that update while it runs, with Stop), **Real time** (runs paced to the clock with a speed factor, live scopes, parameter changes taken while running, overruns counted) and Generate C; several diagrams in tabs; blocks turn in quarter turns (R); select several blocks (Shift click or drag) and copy, cut and paste them with their wires; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
 | Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial, I²C, SPI and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs. A **desktop target** for macOS, Linux and Windows: a native program with a real-time loop (high-resolution timers, overrun counting, inports and outports over UDP, serial ports, CAN through SocketCAN or UDP, CSV logs, live tuning over UDP) and a shared library with a `step()` function, for test benches and rapid prototyping |
@@ -347,6 +347,22 @@ of whichever subsystem ran. `bus_creator` (`names`) bundles signals into one wir
 `bus_selector` (`"select": ["motion.speed", "temp"]`) picks elements out; scopes and logs name
 each element. Examples: `enabled_subsystem.nsim`, `triggered_subsystem.nsim`,
 `function_call.nsim`, `if_action.nsim`, `switch_case.nsim`, `buses.nsim`; all generate C.
+Continuous states in a triggered subsystem integrate between triggers with the inputs held from
+the last one; transport and variable delays work in enabled and triggered subsystems (a reset
+clears their history). Charts, scripts and derivatives are still refused in conditional subsystems.
+
+Typed buses: `"bus_types"` in the model defines them,
+
+```json
+"bus_types": { "Motion": [ { "name": "speed", "unit": "m/s" }, { "name": "pos", "width": 2 } ],
+               "Status": [ { "name": "motion", "bus": "Motion" }, { "name": "mode", "type": "int8" } ] }
+```
+
+(`type`: double, single, boolean, int8 … uint32; integers are truncated and saturated, NaN gives 0).
+A `bus_creator` with `"bus_type": "Status"` makes such a bus (inputs in the type's order, names and
+widths checked), `"nonvirtual": true` makes it a struct in the generated C at the model's
+inports and outports (`typedef struct { ... } Status;`). Inports and outports take `bus_type`
+too: a top-level inport receives that bus, other ports check theirs. See `bus_types.nsim`.
 
 **Parameters from the workspace.** Any parameter can be an expression, such as
 `"k": "2*Kp"` or `"data": "D(:, [1 3])"`; it is evaluated in the workspace (the notebook's,
@@ -373,6 +389,12 @@ runs the chart at the instant an event, guard or timer fires (the solver's zero-
 detection). See `examples/traffic_light.nsim`. Scalar script and chart code is
 translated to C by `numera codegen`.
 
+A `truth_table` block decides by a grid: `conditions` (expressions of its `inputs` and
+`params`), `actions` (code), and `decisions`, each with one `T`, `F` or `-` per condition and
+the actions it runs, by number: `{ "values": ["T", "-", "F"], "actions": [1, 5] }`. The first
+matching decision is taken; missing cases and decisions that are never taken are errors, overlaps
+are noted. It becomes a one-state chart, so it simulates and generates C. See `truth_table.nsim`.
+
 **Linearization.** Mark linearization points on signals (`"linearization": [{ "signal": "motor",
 "type": "loop" }]`, or select a wire in the editor), then
 
@@ -386,6 +408,15 @@ translated to C by `numera codegen`.
 Each block is linearized exactly where its derivative is known (finite differences for script
 blocks), `transport_delay` blocks stay exact delays, and discrete and continuous parts are brought
 to one sample time. In the editor, **Linearize** shows the Bode diagram, margins and poles.
+
+```
+>> [Ls, info] = linearize(model, op, "params", struct("Kp", [1 2], "tau", [0.1 0.2]));  % 4 models
+>> Lc = linearize(model, "charts");   % one per combination of active chart states
+```
+
+A sweep returns a cell array of systems and the grid in `info.values` (first parameter fastest);
+`"charts"` simulates once and linearizes at the first moment each chart-state combination is
+active, with the charts held in it.
 
 In the desktop app (or `numera web`), **Open…** a `.nsim` file or press **New model** to
 edit it graphically: drag blocks from the palette, drag from an output port to an input port

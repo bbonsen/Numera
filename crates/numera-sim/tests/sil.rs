@@ -403,14 +403,16 @@ fn generated_c_matches_simulation_conditional_subsystems_and_buses() {
     }
 }
 
-/// Truth tables (as charts in C), continuous states in a triggered subsystem.
+/// The truth table (a chart in C) and bus types (nonvirtual: C structs) examples.
 #[test]
-fn generated_c_matches_simulation_truth_table_example() {
-    let text = std::fs::read_to_string(format!("{}/../../examples/truth_table.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let text = text.replace(r#""type": "scope""#, r#""type": "outport""#);
-    for solver in ["rk4", "euler"] {
-        let text = text.replace(r#""solver": "rk4""#, &format!(r#""solver": "{solver}""#));
-        check_sil(&parse_model(&text).unwrap(), &format!("truth_table_{solver}"));
+fn generated_c_matches_simulation_truth_table_and_bus_types_examples() {
+    for name in ["truth_table", "bus_types"] {
+        let text = std::fs::read_to_string(format!("{}/../../examples/{name}.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let text = text.replace(r#""type": "scope""#, r#""type": "outport""#);
+        for solver in ["rk4", "euler"] {
+            let text = text.replace(r#""solver": "rk4""#, &format!(r#""solver": "{solver}""#));
+            check_sil(&parse_model(&text).unwrap(), &format!("{name}_{solver}"));
+        }
     }
 }
 

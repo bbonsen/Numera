@@ -117,6 +117,8 @@ body.model-window { display: block; }
 /* a bus: one thick wire for several named signals */
 .me-wire.bus { stroke-width: 4; stroke-opacity: .5; stroke-linejoin: round; }
 .me-wire.bus.selected { stroke-opacity: .9; stroke-width: 4.5; }
+/* a nonvirtual bus: one value of its type, drawn as a double line */
+.me-wire.bus.nv { stroke-width: 5; stroke-dasharray: none; stroke-opacity: .75; filter: drop-shadow(0 0 0.6px var(--bg)); }
 .me-icon .bus { stroke-width: 3.2; }
 /* the control ports of a conditional subsystem (enable, trigger, action) on its top edge */
 .me-port.ctl { fill: var(--accent); fill-opacity: .25; stroke: var(--accent); }
@@ -309,3 +311,29 @@ body.model-window { display: block; }
 .me-link.temp { stroke-dasharray: 5 4; }
 .me-wire-hit.target { stroke: var(--accent); stroke-opacity: .25; }
 .me-node { stroke: none; }
+
+/* truth table grid and bus types (sim-tables.js) */
+.me-tt { overflow-x: auto; margin: 2px 0 4px; }
+.me-tt table, .me-bt table { border-collapse: collapse; font-size: 12px; }
+.me-tt th, .me-tt td, .me-bt th, .me-bt td { padding: 1px 2px; text-align: center; white-space: nowrap; }
+.me-tt td input { width: 100%; min-width: 7em; box-sizing: border-box; }
+.me-tt .tt-acts td input { min-width: 2.5em; width: 3.2em; }
+.me-tt .tt-n, .tt-action .tt-n { color: var(--muted); font-size: 11px; padding-right: 4px; }
+.tt-cell { width: 1.9em; padding: 1px 0; font-family: var(--mono, monospace); font-weight: 600; cursor: pointer; }
+.tt-cell.tt-T { color: #2f9e44; }
+.tt-cell.tt-F { color: #d9480f; }
+.tt-cell.tt-any { color: var(--muted); }
+.tt-x { border: none; background: none; color: var(--muted); cursor: pointer; padding: 0 3px; font-size: 12px; }
+.tt-x:hover { color: var(--err, #d33); }
+.tt-action { display: flex; align-items: flex-start; gap: 4px; margin: 2px 0; }
+.tt-action textarea { flex: 1; font-family: var(--mono, monospace); font-size: 12px; }
+.me-bt { border: 1px solid var(--border); border-radius: 4px; padding: 4px; margin: 4px 0; }
+.me-bt .row { display: flex; align-items: center; gap: 6px; }
+.me-bt input[type=text] { font-size: 12px; }
+.me-bt select { font-size: 12px; max-width: 8em; }
+.me-bt table { width: 100%; table-layout: fixed; }
+.me-bt th:nth-child(1) { width: 30%; }
+.me-bt th:nth-child(2) { width: 13%; }
+.me-bt th:nth-child(3) { width: 33%; }
+.me-bt th:nth-child(5) { width: 1.4em; }
+.me-bt td input, .me-bt td select { width: 100%; max-width: none; min-width: 0; box-sizing: border-box; padding-left: 3px; padding-right: 2px; }
