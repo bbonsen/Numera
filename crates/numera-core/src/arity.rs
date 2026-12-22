@@ -104,12 +104,13 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "gmres" => 8,
         "eigs" | "svds" => return Some(None),
         // 2-D finite elements (pde/)
-        "createpde" | "pdegplot" => return Some(None),
+        "createpde" | "adaptmesh" | "pdegplot" => return Some(None),
         "decsg" | "initmesh" | "refinemesh" => return Some(None),
         "geometryFromEdges" | "setInitialConditions" => 3,
         "generateMesh" | "applyBoundaryCondition" | "specifyCoefficients" | "pdeplot" | "pdemesh" => return Some(None),
         "solvepde" | "solvepdeeig" => 2,
-        "interpolateSolution" | "evaluateGradient" | "findNodes" => 4,
+        "findNodes" => 4,
+        "interpolateSolution" | "evaluateGradient" => 5,
         "assema" => 5,
         // the model, then the options "RealTime" and "Duration" with their values
         "simulate" => 5,

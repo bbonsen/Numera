@@ -95,7 +95,10 @@ pub fn register(it: &mut Interpreter) {
     it.register("nnz", "nnz(A) — number of non-zero elements (of a sparse or full matrix)", |_, a, _| {
         one(Value::scalar(match arg(&a, 0)? {
             Value::Sparse(s) => s.nnz(),
-            v => v.to_matrix()?.data.iter().filter(|&&x| x != 0.0).count(),
+            v => {
+                let (re, im) = crate::complex::parts(v)?;
+                re.data.iter().zip(&im.data).filter(|&(&x, &y)| x != 0.0 || y != 0.0).count()
+            }
         } as f64))
     });
     it.register("nzmax", "nzmax(S) — storage allocated for non-zeros (equal to nnz here)", |_, a, _| {
@@ -250,6 +253,10 @@ pub fn register(it: &mut Interpreter) {
     // ---- sparse-aware versions of existing builtins ----
     wrap(it, "find", |_, a, nargout| {
         // [i, j] = find(A) and [i, j, v] = find(A) for any matrix; find(S) for sparse
+        if let [z @ Value::Complex(_)] = a {
+            // full complex: the same answer as for its sparse form
+            return Some(super::complex::sparse_parts(z).and_then(|(re, im)| super::complex::find(&super::complex::ComplexSparse { re, im }, nargout)));
+        }
         if !any_sparse(a) && nargout < 2 {
             return None;
         }

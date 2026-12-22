@@ -141,6 +141,9 @@ fn value_to_json(v: &Value) -> Json {
         // sparse: the size and the non-zeros as 1-based (row, col, value) triplets
         Value::Sparse(sp) => json!({ "sparse": true, "rows": sp.rows, "cols": sp.cols, "nnz": sp.nnz(),
             "entries": sp.triplets().iter().take(10_000).map(|&(r, c, x)| json!([r + 1, c + 1, x])).collect::<Vec<_>>() }),
+        // complex sparse: (row, col, re, im)
+        Value::SparseComplex(z) => json!({ "sparse": true, "complex": true, "rows": z.rows(), "cols": z.cols(), "nnz": z.nnz(),
+            "entries": z.triplets().iter().take(10_000).map(|&(r, c, a, b)| json!([r + 1, c + 1, a, b])).collect::<Vec<_>>() }),
         Value::Typed(t) => {
             let mut j = value_to_json(&Value::Num(t.m.clone()));
             if let Some(o) = j.as_object_mut() {

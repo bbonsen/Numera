@@ -2,6 +2,10 @@
 //!
 //!   m ∂²u/∂t² + d ∂u/∂t − ∇·(c ∇u) + a u = f
 //!
+//! for one equation or a system of N (u has N components; m, d, a are N×N, c an N×N
+//! array of 2×2 blocks, f an N-vector). Unknowns are numbered component-major:
+//! component k of node i is k·Np + i, so the nodal solution is an Np×N matrix.
+//!
 //! with linear (3-node) or quadratic (6-node, isoparametric) elements, boundary conditions
 //! u = r/h (Dirichlet) and n·(c∇u) + q u = g (Neumann; Robin when q ≠ 0), and the static,
 //! transient and eigenvalue solvers. Coefficients are numbers or functions
@@ -61,6 +65,14 @@ pub enum BcKind {
 pub struct Bc {
     pub edges: Vec<usize>,
     pub kind: BcKind,
+    /// the equations it applies to (0-based; None: all)
+    pub comps: Option<Vec<usize>>,
+}
+
+impl Bc {
+    fn comps(&self, n: usize) -> Vec<usize> {
+        self.comps.clone().unwrap_or_else(|| (0..n).collect())
+    }
 }
 
 /// Points where a coefficient is evaluated.
@@ -72,12 +84,13 @@ pub struct Loc<'a> {
     pub sub: &'a [f64],
 }
 
-/// The solution at those points.
+/// The solution at those points (`rows` components per point, point-major).
 pub struct State<'a> {
     pub u: &'a [f64],
     pub ux: &'a [f64],
     pub uy: &'a [f64],
     pub time: f64,
+    pub rows: usize,
 }
 
 fn row(v: &[f64]) -> Value {
@@ -106,7 +119,9 @@ pub fn eval(it: &mut Interpreter, c: &Coef, loc: &Loc, st: &State, what: &str) -
                 lf.push(("nx".to_string(), row(nx)));
                 lf.push(("ny".to_string(), row(ny)));
             }
-            let sf = vec![("u".to_string(), row(st.u)), ("ux".to_string(), row(st.ux)), ("uy".to_string(), row(st.uy)), ("time".to_string(), Value::scalar(st.time))];
+            let r = st.rows.max(1);
+            let rm = |v: &[f64]| Value::Num(Matrix::new(r, v.len() / r, v.to_vec()));
+            let sf = vec![("u".to_string(), rm(st.u)), ("ux".to_string(), rm(st.ux)), ("uy".to_string(), rm(st.uy)), ("time".to_string(), Value::scalar(st.time))];
             let out = it.call_function(f, vec![struct_val(StructArray::scalar(lf)), struct_val(StructArray::scalar(sf))], 1)?;
             let m = out.into_iter().next().ok_or_else(|| Error::msg(format!("the {what} function returned nothing")))?.to_matrix()?;
             if m.data.len() == 1 {
@@ -124,21 +139,112 @@ pub fn eval(it: &mut Interpreter, c: &Coef, loc: &Loc, st: &State, what: &str) -
     }
 }
 
-/// c as the four entries [c11 c21 c12 c22] at each point.
-fn c_tensor(rows: usize, v: &[f64]) -> Result<Vec<[f64; 4]>> {
-    let n = v.len().checked_div(rows).unwrap_or(0);
-    (0..n)
+/// c at each point as N×N blocks [c11 c21 c12 c22] (block (i, j) at i·N + j), from MATLAB's
+/// forms, tried in this order: 1 (isotropic, every equation), N (isotropic per equation),
+/// 2N (c11, c22 per equation), 3N (c11, c12, c22), 4N (c11, c21, c12, c22), N(N+1)/2
+/// (isotropic, symmetric coupling: c11; c12 c22; c13 c23 c33 …), N² (isotropic coupling,
+/// column-major) and 4N² (all blocks, column-major by block).
+fn c_blocks(rows: usize, v: &[f64], n: usize) -> Result<Vec<Vec<[f64; 4]>>> {
+    let pts = v.len().checked_div(rows).unwrap_or(0);
+    let iso = |x: f64| [x, 0.0, 0.0, x];
+    let tri = n * (n + 1) / 2;
+    let form = if rows == 1 {
+        0
+    } else if rows == n {
+        1
+    } else if rows == 2 * n {
+        2
+    } else if rows == 3 * n {
+        3
+    } else if rows == 4 * n {
+        4
+    } else if rows == tri {
+        5
+    } else if rows == n * n {
+        6
+    } else if rows == 4 * n * n {
+        7
+    } else {
+        return Err(Error::msg(format!("c has {rows} entries per point for {n} equation{}", if n == 1 { "" } else { "s" }))
+            .hint(if n == 1 { "give 1 (isotropic), 2 (c11, c22), 3 (c11, c12, c22) or 4 (c11, c21, c12, c22) values".to_string() } else { format!("give 1, N, 2N, 3N, 4N, N(N+1)/2, N² or 4N² values (N = {n})") }));
+    };
+    Ok((0..pts)
         .map(|k| {
             let e = &v[k * rows..(k + 1) * rows];
-            Ok(match rows {
-                1 => [e[0], 0.0, 0.0, e[0]],
-                2 => [e[0], 0.0, 0.0, e[1]],
-                3 => [e[0], e[1], e[1], e[2]],
-                4 => [e[0], e[1], e[2], e[3]],
-                r => return Err(Error::msg(format!("c has {r} entries per point; give 1 (isotropic), 2 (diagonal), 3 (symmetric c11 c12 c22) or 4 (c11 c21 c12 c22)"))),
-            })
+            let mut b = vec![[0.0; 4]; n * n];
+            for i in 0..n {
+                match form {
+                    0 => b[i * n + i] = iso(e[0]),
+                    1 => b[i * n + i] = iso(e[i]),
+                    2 => b[i * n + i] = [e[2 * i], 0.0, 0.0, e[2 * i + 1]],
+                    3 => b[i * n + i] = [e[3 * i], e[3 * i + 1], e[3 * i + 1], e[3 * i + 2]],
+                    4 => b[i * n + i] = [e[4 * i], e[4 * i + 1], e[4 * i + 2], e[4 * i + 3]],
+                    _ => {}
+                }
+            }
+            for i in 0..n {
+                for j in 0..n {
+                    match form {
+                        5 => {
+                            let (lo, hi) = (i.min(j), i.max(j));
+                            b[i * n + j] = iso(e[hi * (hi + 1) / 2 + lo]);
+                        }
+                        6 => b[i * n + j] = iso(e[j * n + i]),
+                        7 => {
+                            let o = 4 * (j * n + i);
+                            b[i * n + j] = [e[o], e[o + 1], e[o + 2], e[o + 3]];
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            b
         })
-        .collect()
+        .collect())
+}
+
+/// An N×N coefficient (a, d, m, q, h) at each point, row-major, from 1 (times the identity),
+/// N (diagonal), N(N+1)/2 (symmetric: a11; a12 a22; a13 a23 a33 …) or N² (column-major)
+/// values per point.
+pub fn mat_coef(rows: usize, v: &[f64], n: usize, what: &str) -> Result<Vec<Vec<f64>>> {
+    let pts = v.len().checked_div(rows).unwrap_or(0);
+    let tri = n * (n + 1) / 2;
+    if ![1, n, tri, n * n].contains(&rows) {
+        return Err(Error::msg(format!("{what} has {rows} values per point for {n} equations")).hint(format!("give 1, N, N(N+1)/2 or N² values (N = {n})")));
+    }
+    Ok((0..pts)
+        .map(|k| {
+            let e = &v[k * rows..(k + 1) * rows];
+            let mut m = vec![0.0; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    m[i * n + j] = if rows == 1 {
+                        if i == j { e[0] } else { 0.0 }
+                    } else if rows == n {
+                        if i == j { e[i] } else { 0.0 }
+                    } else if rows == tri {
+                        let (lo, hi) = (i.min(j), i.max(j));
+                        e[hi * (hi + 1) / 2 + lo]
+                    } else {
+                        e[j * n + i]
+                    };
+                }
+            }
+            m
+        })
+        .collect())
+}
+
+/// An N-vector coefficient (f, g, r): 1 value (for every component) or N per point.
+fn vec_coef(rows: usize, v: &[f64], n: usize, what: &str) -> Result<Vec<f64>> {
+    let pts = v.len().checked_div(rows).unwrap_or(0);
+    if rows == n {
+        return Ok(v.to_vec());
+    }
+    if rows == 1 {
+        return Ok((0..pts).flat_map(|k| std::iter::repeat_n(v[k], n)).collect());
+    }
+    Err(Error::msg(format!("{what} has {rows} values per point for {n} equations")).hint(format!("give one value per equation ({n})")))
 }
 
 // ---------------------------------------------------------------- reference elements
@@ -241,22 +347,27 @@ pub fn sets_of(mesh: &Mesh, coefs: &[CoefSet]) -> Result<Vec<usize>> {
     Ok(which)
 }
 
-/// Solution values and gradients at the quadrature points of the given elements.
-fn state_at(mesh: &Mesh, elems: &[usize], r: &Rule, u: Option<&[f64]>) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+/// Solution values and gradients (n components, point-major) at the quadrature points of
+/// the given elements.
+fn state_at(mesh: &Mesh, elems: &[usize], r: &Rule, u: Option<&[f64]>, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let nq = r.pts.len();
-    let n = elems.len() * nq;
-    let (mut uu, mut ux, mut uy) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    let np = mesh.p.len();
+    let pts = elems.len() * nq;
+    let (mut uu, mut ux, mut uy) = (vec![0.0; pts * n], vec![0.0; pts * n], vec![0.0; pts * n]);
     if let Some(u) = u {
         let refs: Vec<_> = r.pts.iter().map(|&(xi, eta)| basis(mesh.order, xi, eta)).collect();
         for (k, &e) in elems.iter().enumerate() {
             let nodes = mesh.element(e);
             for (q, (phi, dphi)) in refs.iter().enumerate() {
                 let (_, _, g) = map_at(mesh, &nodes, phi, dphi);
-                let i = k * nq + q;
-                for (j, &nd) in nodes.iter().enumerate() {
-                    uu[i] += phi[j] * u[nd];
-                    ux[i] += g[j].0 * u[nd];
-                    uy[i] += g[j].1 * u[nd];
+                let i = (k * nq + q) * n;
+                for c in 0..n {
+                    for (j, &nd) in nodes.iter().enumerate() {
+                        let v = u[c * np + nd];
+                        uu[i + c] += phi[j] * v;
+                        ux[i + c] += g[j].0 * v;
+                        uy[i + c] += g[j].1 * v;
+                    }
                 }
             }
         }
@@ -264,20 +375,39 @@ fn state_at(mesh: &Mesh, elems: &[usize], r: &Rule, u: Option<&[f64]>) -> (Vec<f
     (uu, ux, uy)
 }
 
-/// Assemble the domain terms (and the boundary terms of the Neumann conditions).
-pub fn assemble(it: &mut Interpreter, mesh: &Mesh, coefs: &[CoefSet], bcs: &[Bc], edge_faces: &[(usize, usize)], u: Option<&[f64]>, time: f64) -> Result<System> {
+/// For each geometry edge and equation, the condition that applies (the last one naming
+/// both).
+pub fn owners(bcs: &[Bc], nedges: usize, n: usize) -> Vec<Vec<Option<usize>>> {
+    let mut of = vec![vec![None; n]; nedges];
+    for (k, b) in bcs.iter().enumerate() {
+        for &e in &b.edges {
+            if e < nedges {
+                for c in b.comps(n) {
+                    if c < n {
+                        of[e][c] = Some(k);
+                    }
+                }
+            }
+        }
+    }
+    of
+}
+
+/// Assemble the domain terms (and the boundary terms of the Neumann conditions) for n
+/// equations.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble(it: &mut Interpreter, mesh: &Mesh, coefs: &[CoefSet], bcs: &[Bc], edge_faces: &[(usize, usize)], u: Option<&[f64]>, time: f64, n: usize) -> Result<System> {
     let np = mesh.p.len();
+    let dim = n * np;
     let r = rule(mesh.order);
     let nq = r.pts.len();
     let refs: Vec<_> = r.pts.iter().map(|&(xi, eta)| basis(mesh.order, xi, eta)).collect();
     let which = sets_of(mesh, coefs)?;
     let nb = if mesh.order == 2 { 6 } else { 3 };
-    let any_d = coefs.iter().any(|s| !s.d.is_zero());
-    let any_m = coefs.iter().any(|s| !s.m.is_zero());
-    let mut tk: Vec<(usize, usize, f64)> = Vec::with_capacity(mesh.t.len() * nb * nb);
+    let mut tk: Vec<(usize, usize, f64)> = Vec::with_capacity(mesh.t.len() * nb * nb * n);
     let mut td: Vec<(usize, usize, f64)> = Vec::new();
     let mut tm: Vec<(usize, usize, f64)> = Vec::new();
-    let mut f = vec![0.0; np];
+    let mut f = vec![0.0; dim];
     for (si, set) in coefs.iter().enumerate() {
         let elems: Vec<usize> = (0..mesh.t.len()).filter(|&e| which[e] == si).collect();
         if elems.is_empty() {
@@ -296,68 +426,97 @@ pub fn assemble(it: &mut Interpreter, mesh: &Mesh, coefs: &[CoefSet], bcs: &[Bc]
                 sub.push(mesh.tface[e] as f64);
             }
         }
-        let (uu, ux, uy) = state_at(mesh, &elems, &r, u);
+        let (uu, ux, uy) = state_at(mesh, &elems, &r, u, n);
         let loc = Loc { x: &xs, y: &ys, nx: None, ny: None, sub: &sub };
-        let st = State { u: &uu, ux: &ux, uy: &uy, time };
+        let st = State { u: &uu, ux: &ux, uy: &uy, time, rows: n };
         let (cr, cv) = eval(it, &set.c, &loc, &st, "c")?;
-        let cten = c_tensor(cr, &cv)?;
-        let scalar = |it: &mut Interpreter, c: &Coef, what: &str| -> Result<Option<Vec<f64>>> {
+        let cten = c_blocks(cr, &cv, n)?;
+        let matrix = |it: &mut Interpreter, c: &Coef, what: &str| -> Result<Option<Vec<Vec<f64>>>> {
             if c.is_zero() {
                 return Ok(None);
             }
             let (rows, v) = eval(it, c, &loc, &st, what)?;
-            if rows != 1 {
-                return Err(Error::msg(format!("{what} must be one value per point for a single equation, got {rows}")));
-            }
-            Ok(Some(v))
+            Ok(Some(mat_coef(rows, &v, n, what)?))
         };
-        let av = scalar(it, &set.a, "a")?;
-        let fv = scalar(it, &set.f, "f")?;
-        let dv = scalar(it, &set.d, "d")?;
-        let mv = scalar(it, &set.m, "m")?;
+        let av = matrix(it, &set.a, "a")?;
+        let dv = matrix(it, &set.d, "d")?;
+        let mv = matrix(it, &set.m, "m")?;
+        let fv = if set.f.is_zero() {
+            None
+        } else {
+            let (rows, v) = eval(it, &set.f, &loc, &st, "f")?;
+            Some(vec_coef(rows, &v, n, "f")?)
+        };
+        // which blocks are present anywhere (to keep the matrices sparse)
+        let cblk: Vec<bool> = (0..n * n).map(|b| cten.iter().any(|p| p[b].iter().any(|&x| x != 0.0))).collect();
+        let used = |v: &Option<Vec<Vec<f64>>>| -> Vec<bool> { (0..n * n).map(|b| v.as_ref().is_some_and(|v| v.iter().any(|p| p[b] != 0.0))).collect() };
+        let (ablk, dblk, mblk) = (used(&av), used(&dv), used(&mv));
+        let ne = nb * n;
         for (k, &e) in elems.iter().enumerate() {
             let nodes = mesh.element(e);
-            let mut ke = vec![0.0; nb * nb];
-            let mut de = vec![0.0; nb * nb];
-            let mut me = vec![0.0; nb * nb];
+            let mut ke = vec![0.0; ne * ne];
+            let mut de = vec![0.0; ne * ne];
+            let mut me = vec![0.0; ne * ne];
             for (q, (phi, dphi)) in refs.iter().enumerate() {
                 let i = k * nq + q;
                 let (_, det, g) = map_at(mesh, &nodes, phi, dphi);
                 let w = r.w[q] * det;
-                let [c11, c21, c12, c22] = cten[i];
-                let a = av.as_ref().map_or(0.0, |v| v[i]);
-                for bi in 0..nb {
-                    for bj in 0..nb {
-                        let gi = g[bi];
-                        let gj = g[bj];
-                        ke[bi * nb + bj] += w * (gi.0 * (c11 * gj.0 + c12 * gj.1) + gi.1 * (c21 * gj.0 + c22 * gj.1) + a * phi[bi] * phi[bj]);
-                        if let Some(dv) = &dv {
-                            de[bi * nb + bj] += w * dv[i] * phi[bi] * phi[bj];
+                for ci in 0..n {
+                    for cj in 0..n {
+                        let blk = ci * n + cj;
+                        if !(cblk[blk] || ablk[blk] || dblk[blk] || mblk[blk]) {
+                            continue;
                         }
-                        if let Some(mv) = &mv {
-                            me[bi * nb + bj] += w * mv[i] * phi[bi] * phi[bj];
+                        let [c11, c21, c12, c22] = cten[i][blk];
+                        let a = av.as_ref().map_or(0.0, |v| v[i][blk]);
+                        let dd = dv.as_ref().map_or(0.0, |v| v[i][blk]);
+                        let mm = mv.as_ref().map_or(0.0, |v| v[i][blk]);
+                        for bi in 0..nb {
+                            let gi = g[bi];
+                            let row = (ci * nb + bi) * ne;
+                            for bj in 0..nb {
+                                let gj = g[bj];
+                                let pp = phi[bi] * phi[bj];
+                                let col = cj * nb + bj;
+                                ke[row + col] += w * (gi.0 * (c11 * gj.0 + c12 * gj.1) + gi.1 * (c21 * gj.0 + c22 * gj.1) + a * pp);
+                                de[row + col] += w * dd * pp;
+                                me[row + col] += w * mm * pp;
+                            }
                         }
                     }
-                    if let Some(fv) = &fv {
-                        f[nodes[bi]] += w * fv[i] * phi[bi];
+                }
+                if let Some(fv) = &fv {
+                    for c in 0..n {
+                        for bi in 0..nb {
+                            f[c * np + nodes[bi]] += w * fv[i * n + c] * phi[bi];
+                        }
                     }
                 }
             }
-            for bi in 0..nb {
-                for bj in 0..nb {
-                    tk.push((nodes[bi], nodes[bj], ke[bi * nb + bj]));
-                    if dv.is_some() {
-                        td.push((nodes[bi], nodes[bj], de[bi * nb + bj]));
-                    }
-                    if mv.is_some() {
-                        tm.push((nodes[bi], nodes[bj], me[bi * nb + bj]));
+            for ci in 0..n {
+                for cj in 0..n {
+                    let blk = ci * n + cj;
+                    for bi in 0..nb {
+                        for bj in 0..nb {
+                            let (gr, gc) = (ci * np + nodes[bi], cj * np + nodes[bj]);
+                            let l = (ci * nb + bi) * ne + cj * nb + bj;
+                            if cblk[blk] || ablk[blk] {
+                                tk.push((gr, gc, ke[l]));
+                            }
+                            if dblk[blk] {
+                                td.push((gr, gc, de[l]));
+                            }
+                            if mblk[blk] {
+                                tm.push((gr, gc, me[l]));
+                            }
+                        }
                     }
                 }
             }
         }
     }
     // Neumann and Robin terms on the boundary pieces
-    let bc_of = edge_bcs(bcs, edge_faces.len());
+    let own = owners(bcs, edge_faces.len(), n);
     let (gs, gw): (Vec<f64>, Vec<f64>) = if mesh.order == 1 {
         let s = 0.5 / 3f64.sqrt();
         (vec![0.5 - s, 0.5 + s], vec![0.5, 0.5])
@@ -370,7 +529,9 @@ pub fn assemble(it: &mut Interpreter, mesh: &Mesh, coefs: &[CoefSet], bcs: &[Bc]
         if g.is_zero() && q.is_zero() {
             continue;
         }
-        let pieces: Vec<usize> = (0..mesh.segs.len()).filter(|&k| bc_of[mesh.segs[k].edge] == Some(bi) && is_boundary(edge_faces[mesh.segs[k].edge])).collect();
+        let comps = bc.comps(n);
+        let nc = comps.len();
+        let pieces: Vec<usize> = (0..mesh.segs.len()).filter(|&k| comps.iter().any(|&c| own[mesh.segs[k].edge][c] == Some(bi)) && is_boundary(edge_faces[mesh.segs[k].edge])).collect();
         if pieces.is_empty() {
             continue;
         }
@@ -404,15 +565,17 @@ pub fn assemble(it: &mut Interpreter, mesh: &Mesh, coefs: &[CoefSet], bcs: &[Bc]
         }
         let npts = xs.len();
         let sub = vec![0.0; npts];
-        let zeros = vec![0.0; npts];
+        let zeros = vec![0.0; npts * n];
         let ub = match u {
             Some(u) => {
-                let mut v = Vec::with_capacity(npts);
+                let mut v = Vec::with_capacity(npts * n);
                 let mut i = 0;
                 for &k in &pieces {
                     let nodes = mesh.seg_nodes(k);
                     for _ in 0..gs.len() {
-                        v.push(nodes.iter().enumerate().map(|(j, &nd)| psis[i][j] * u[nd]).sum());
+                        for c in 0..n {
+                            v.push(nodes.iter().enumerate().map(|(j, &nd)| psis[i][j] * u[c * np + nd]).sum());
+                        }
                         i += 1;
                     }
                 }
@@ -421,19 +584,30 @@ pub fn assemble(it: &mut Interpreter, mesh: &Mesh, coefs: &[CoefSet], bcs: &[Bc]
             None => zeros.clone(),
         };
         let loc = Loc { x: &xs, y: &ys, nx: Some(&nxs), ny: Some(&nys), sub: &sub };
-        let st = State { u: &ub, ux: &zeros, uy: &zeros, time };
-        let (_, gv) = eval(it, g, &loc, &st, "g")?;
-        let (_, qv) = eval(it, q, &loc, &st, "q")?;
+        let st = State { u: &ub, ux: &zeros, uy: &zeros, time, rows: n };
+        let (gr, gv) = eval(it, g, &loc, &st, "g")?;
+        let gv = vec_coef(gr, &gv, nc, "g")?;
+        let (qr, qv) = eval(it, q, &loc, &st, "q")?;
+        let qv = mat_coef(qr, &qv, nc, "q")?;
         let mut i = 0;
         for &k in &pieces {
             let nodes = mesh.seg_nodes(k);
+            let active: Vec<bool> = comps.iter().map(|&c| own[mesh.segs[k].edge][c] == Some(bi)).collect();
             for _ in 0..gs.len() {
                 let psi = &psis[i];
-                for (a, &na) in nodes.iter().enumerate() {
-                    f[na] += jw[i] * gv[i] * psi[a];
-                    if qv[i] != 0.0 {
-                        for (b, &nbd) in nodes.iter().enumerate() {
-                            tk.push((na, nbd, jw[i] * qv[i] * psi[a] * psi[b]));
+                for (ia, &ca) in comps.iter().enumerate() {
+                    if !active[ia] {
+                        continue;
+                    }
+                    for (a, &na) in nodes.iter().enumerate() {
+                        f[ca * np + na] += jw[i] * gv[i * nc + ia] * psi[a];
+                        for (ib, &cb) in comps.iter().enumerate() {
+                            let qq = qv[i][ia * nc + ib];
+                            if qq != 0.0 {
+                                for (b, &nbd) in nodes.iter().enumerate() {
+                                    tk.push((ca * np + na, cb * np + nbd, jw[i] * qq * psi[a] * psi[b]));
+                                }
+                            }
                         }
                     }
                 }
@@ -441,11 +615,10 @@ pub fn assemble(it: &mut Interpreter, mesh: &Mesh, coefs: &[CoefSet], bcs: &[Bc]
             }
         }
     }
-    let _ = (any_d, any_m);
     Ok(System {
-        k: SparseMatrix::from_triplets(np, np, &tk),
-        d: if td.is_empty() { None } else { Some(SparseMatrix::from_triplets(np, np, &td)) },
-        m: if tm.is_empty() { None } else { Some(SparseMatrix::from_triplets(np, np, &tm)) },
+        k: SparseMatrix::from_triplets(dim, dim, &tk),
+        d: if td.is_empty() { None } else { Some(SparseMatrix::from_triplets(dim, dim, &td)) },
+        m: if tm.is_empty() { None } else { Some(SparseMatrix::from_triplets(dim, dim, &tm)) },
         f,
     })
 }
@@ -462,63 +635,70 @@ fn is_boundary((l, r): (usize, usize)) -> bool {
     (l == 0) != (r == 0)
 }
 
-/// The condition that applies to each geometry edge (the last one naming it).
-pub fn edge_bcs(bcs: &[Bc], nedges: usize) -> Vec<Option<usize>> {
-    let mut of = vec![None; nedges];
-    for (k, b) in bcs.iter().enumerate() {
-        for &e in &b.edges {
-            if e < nedges {
-                of[e] = Some(k);
-            }
-        }
-    }
-    of
-}
-
-/// Dirichlet values: node → value at `time` (nodes of all Dirichlet boundary pieces).
-pub fn dirichlet(it: &mut Interpreter, mesh: &Mesh, bcs: &[Bc], edge_faces: &[(usize, usize)], u: Option<&[f64]>, time: f64) -> Result<Vec<Option<f64>>> {
+/// Dirichlet values: unknown → value at `time` (the listed equations at the nodes of all
+/// Dirichlet boundary pieces).
+pub fn dirichlet(it: &mut Interpreter, mesh: &Mesh, bcs: &[Bc], edge_faces: &[(usize, usize)], u: Option<&[f64]>, time: f64, n: usize) -> Result<Vec<Option<f64>>> {
     let np = mesh.p.len();
-    let mut out = vec![None; np];
-    let bc_of = edge_bcs(bcs, edge_faces.len());
+    let mut out = vec![None; n * np];
+    let own = owners(bcs, edge_faces.len(), n);
     for (bi, bc) in bcs.iter().enumerate() {
         let BcKind::Dirichlet { r, h } = &bc.kind else { continue };
+        let comps = bc.comps(n);
+        let nc = comps.len();
         let mut nodes: Vec<usize> = Vec::new();
         let mut nxs = Vec::new();
         let mut nys = Vec::new();
-        for (k, s) in mesh.segs.iter().enumerate() {
-            if bc_of[s.edge] != Some(bi) || !is_boundary(edge_faces[s.edge]) {
+        let mut act: Vec<Vec<bool>> = Vec::new();
+        for (k, sg) in mesh.segs.iter().enumerate() {
+            if !is_boundary(edge_faces[sg.edge]) {
                 continue;
             }
-            let (pa, pb) = (mesh.p[s.a], mesh.p[s.b]);
+            let a: Vec<bool> = comps.iter().map(|&c| own[sg.edge][c] == Some(bi)).collect();
+            if !a.iter().any(|&x| x) {
+                continue;
+            }
+            let (pa, pb) = (mesh.p[sg.a], mesh.p[sg.b]);
             let (tx, ty) = (pb.0 - pa.0, pb.1 - pa.1);
             let l = tx.hypot(ty).max(1e-300);
-            let (nx, ny) = if edge_faces[s.edge].0 != 0 { (ty / l, -tx / l) } else { (-ty / l, tx / l) };
+            let (nx, ny) = if edge_faces[sg.edge].0 != 0 { (ty / l, -tx / l) } else { (-ty / l, tx / l) };
             for nd in mesh.seg_nodes(k) {
                 nodes.push(nd);
                 nxs.push(nx);
                 nys.push(ny);
+                act.push(a.clone());
             }
         }
         if nodes.is_empty() {
             continue;
         }
-        let xs: Vec<f64> = nodes.iter().map(|&n| mesh.p[n].0).collect();
-        let ys: Vec<f64> = nodes.iter().map(|&n| mesh.p[n].1).collect();
+        let xs: Vec<f64> = nodes.iter().map(|&nd| mesh.p[nd].0).collect();
+        let ys: Vec<f64> = nodes.iter().map(|&nd| mesh.p[nd].1).collect();
         let sub = vec![0.0; nodes.len()];
-        let zeros = vec![0.0; nodes.len()];
+        let zeros = vec![0.0; nodes.len() * n];
         let un: Vec<f64> = match u {
-            Some(u) => nodes.iter().map(|&n| u[n]).collect(),
+            Some(u) => nodes.iter().flat_map(|&nd| (0..n).map(move |c| u[c * np + nd])).collect(),
             None => zeros.clone(),
         };
         let loc = Loc { x: &xs, y: &ys, nx: Some(&nxs), ny: Some(&nys), sub: &sub };
-        let st = State { u: &un, ux: &zeros, uy: &zeros, time };
-        let (_, rv) = eval(it, r, &loc, &st, "u (or r)")?;
-        let (_, hv) = eval(it, h, &loc, &st, "h")?;
-        for (i, &n) in nodes.iter().enumerate() {
-            if hv[i] == 0.0 {
-                return Err(Error::msg("a Dirichlet condition has h = 0"));
+        let st = State { u: &un, ux: &zeros, uy: &zeros, time, rows: n };
+        let (rr, rv) = eval(it, r, &loc, &st, "u (or r)")?;
+        let rv = vec_coef(rr, &rv, nc, "u (or r)")?;
+        let (hr, hv) = eval(it, h, &loc, &st, "h")?;
+        let hv = mat_coef(hr, &hv, nc, "h")?;
+        for (i, &nd) in nodes.iter().enumerate() {
+            for (ia, &c) in comps.iter().enumerate() {
+                if !act[i][ia] {
+                    continue;
+                }
+                if (0..nc).any(|ib| ib != ia && hv[i][ia * nc + ib] != 0.0) {
+                    return Err(Error::msg("a Dirichlet condition with a non-diagonal h is not supported").hint("give h as one value per equation, or use EquationIndex"));
+                }
+                let hh = hv[i][ia * nc + ia];
+                if hh == 0.0 {
+                    return Err(Error::msg("a Dirichlet condition has h = 0"));
+                }
+                out[c * np + nd] = Some(rv[i * nc + ia] / hh);
             }
-            out[n] = Some(rv[i] / hv[i]);
         }
     }
     Ok(out)
@@ -578,6 +758,8 @@ fn has_func(coefs: &[CoefSet], bcs: &[Bc]) -> bool {
 /// The problem a model poses.
 pub struct Problem<'a> {
     pub mesh: &'a Mesh,
+    /// the number of equations
+    pub n: usize,
     pub coefs: &'a [CoefSet],
     pub bcs: &'a [Bc],
     pub edge_faces: &'a [(usize, usize)],
@@ -585,12 +767,12 @@ pub struct Problem<'a> {
 
 /// Static solution; coefficients that depend on u are handled by fixed-point iteration.
 pub fn solve_static(it: &mut Interpreter, pb: &Problem) -> Result<Vec<f64>> {
-    let np = pb.mesh.p.len();
+    let np = pb.mesh.p.len() * pb.n;
     let nonlinear = has_func(pb.coefs, pb.bcs);
     let mut u: Option<Vec<f64>> = None;
     for iter in 0..if nonlinear { 50 } else { 1 } {
-        let sys = assemble(it, pb.mesh, pb.coefs, pb.bcs, pb.edge_faces, u.as_deref(), f64::NAN)?;
-        let dir = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, u.as_deref(), f64::NAN)?;
+        let sys = assemble(it, pb.mesh, pb.coefs, pb.bcs, pb.edge_faces, u.as_deref(), f64::NAN, pb.n)?;
+        let dir = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, u.as_deref(), f64::NAN, pb.n)?;
         let new = solve_reduced(&sys, &dir)?;
         if let Some(old) = &u {
             let diff = old.iter().zip(&new).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
@@ -664,18 +846,18 @@ struct Reduced {
 }
 
 fn reduced_at(it: &mut Interpreter, pb: &Problem, s: &Split, u: &[f64], t: f64, time_dep_bc: bool) -> Result<Reduced> {
-    let sys = assemble(it, pb.mesh, pb.coefs, pb.bcs, pb.edge_faces, Some(u), t)?;
-    let dir = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, Some(u), t)?;
+    let sys = assemble(it, pb.mesh, pb.coefs, pb.bcs, pb.edge_faces, Some(u), t, pb.n)?;
+    let dir = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, Some(u), t, pb.n)?;
     let ud: Vec<f64> = dir.iter().map(|d| d.unwrap_or(0.0)).collect();
     let (k, lk) = reduce(&sys.k, s, &ud);
     let mut f: Vec<f64> = s.free.iter().enumerate().map(|(i, &n)| sys.f[n] - lk[i]).collect();
-    let n = pb.mesh.p.len();
+    let n = pb.mesh.p.len() * pb.n;
     let dsys = sys.d.clone().unwrap_or_else(|| SparseMatrix::zeros(n, n));
     // rates of the Dirichlet values by central differences
     let (udot, uddot) = if time_dep_bc {
         let dt = 1e-6 * t.abs().max(1.0);
-        let a = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, Some(u), t - dt)?;
-        let b = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, Some(u), t + dt)?;
+        let a = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, Some(u), t - dt, pb.n)?;
+        let b = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, Some(u), t + dt, pb.n)?;
         let v = |d: &[Option<f64>]| d.iter().map(|x| x.unwrap_or(0.0)).collect::<Vec<f64>>();
         let (va, vb) = (v(&a), v(&b));
         let udot: Vec<f64> = (0..n).map(|i| (vb[i] - va[i]) / (2.0 * dt)).collect();
@@ -705,11 +887,11 @@ fn reduced_at(it: &mut Interpreter, pb: &Problem, s: &Split, u: &[f64], t: f64, 
 /// for second order in time). L-stable SDIRK2 (Alexander) with step-size control; each
 /// stage solves one sparse system with the same matrix.
 pub fn solve_transient(it: &mut Interpreter, pb: &Problem, tlist: &[f64], u0: &[f64], v0: Option<&[f64]>, o: &TimeOpts) -> Result<Vec<Vec<f64>>> {
-    let np = pb.mesh.p.len();
+    let np = pb.mesh.p.len() * pb.n;
     let t0 = tlist[0];
     let dynamic = has_func(pb.coefs, pb.bcs);
     // the free nodes are fixed: those not on a Dirichlet edge
-    let dir0 = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, Some(u0), t0)?;
+    let dir0 = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, Some(u0), t0, pb.n)?;
     let s = split(&dir0);
     let nf = s.free.len();
     let mut full = u0.to_vec();
@@ -856,6 +1038,98 @@ pub fn solve_transient(it: &mut Interpreter, pb: &Problem, tlist: &[f64], u0: &[
     Ok(out)
 }
 
+// ---------------------------------------------------------------- error indicators
+
+/// Residual error indicators per triangle of a linear mesh: ηₖ² = hₖ²·‖f − a·u‖²ₖ plus half
+/// of h_E·‖[n·c∇u]‖²_E over the interior edges of the triangle (the jumps of the normal flux),
+/// as MATLAB's adaptmesh uses.
+pub fn indicators(it: &mut Interpreter, pb: &Problem, u: &[f64]) -> Result<Vec<f64>> {
+    let mesh = pb.mesh;
+    let n = pb.n;
+    let np = mesh.p.len();
+    let ne = mesh.t.len();
+    let which = sets_of(mesh, pb.coefs)?;
+    let (phi, dphi) = basis(1, 1.0 / 3.0, 1.0 / 3.0);
+    let mut eta2 = vec![0.0; ne];
+    // flux c∇u of each component, per element
+    let mut flux = vec![vec![(0.0, 0.0); n]; ne];
+    for (si, set) in pb.coefs.iter().enumerate() {
+        let elems: Vec<usize> = (0..ne).filter(|&e| which[e] == si).collect();
+        if elems.is_empty() {
+            continue;
+        }
+        let (mut xs, mut ys, mut sub) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut uu, mut ux, mut uy) = (Vec::new(), Vec::new(), Vec::new());
+        for &e in &elems {
+            let nodes = mesh.t[e].to_vec();
+            let (p, _, g) = map_at(mesh, &nodes, &phi, &dphi);
+            xs.push(p.0);
+            ys.push(p.1);
+            sub.push(mesh.tface[e] as f64);
+            for c in 0..n {
+                let v = |j: usize| u[c * np + nodes[j]];
+                uu.push((0..3).map(|j| phi[j] * v(j)).sum::<f64>());
+                ux.push((0..3).map(|j| g[j].0 * v(j)).sum::<f64>());
+                uy.push((0..3).map(|j| g[j].1 * v(j)).sum::<f64>());
+            }
+        }
+        let loc = Loc { x: &xs, y: &ys, nx: None, ny: None, sub: &sub };
+        let st = State { u: &uu, ux: &ux, uy: &uy, time: f64::NAN, rows: n };
+        let (cr, cv) = eval(it, &set.c, &loc, &st, "c")?;
+        let cten = c_blocks(cr, &cv, n)?;
+        let av = if set.a.is_zero() { None } else {
+            let (r, v) = eval(it, &set.a, &loc, &st, "a")?;
+            Some(mat_coef(r, &v, n, "a")?)
+        };
+        let fv = if set.f.is_zero() { None } else {
+            let (r, v) = eval(it, &set.f, &loc, &st, "f")?;
+            Some(vec_coef(r, &v, n, "f")?)
+        };
+        for (k, &e) in elems.iter().enumerate() {
+            let [a0, b0, c0] = mesh.t[e];
+            let h2 = [(a0, b0), (b0, c0), (c0, a0)].iter().map(|&(i, j)| (mesh.p[i].0 - mesh.p[j].0).powi(2) + (mesh.p[i].1 - mesh.p[j].1).powi(2)).fold(0.0, f64::max);
+            let mut r2 = 0.0;
+            for i in 0..n {
+                let mut r = fv.as_ref().map_or(0.0, |f| f[k * n + i]);
+                if let Some(a) = &av {
+                    for j in 0..n {
+                        r -= a[k][i * n + j] * uu[k * n + j];
+                    }
+                }
+                r2 += r * r;
+                let mut fl = (0.0, 0.0);
+                for j in 0..n {
+                    let [c11, c21, c12, c22] = cten[k][i * n + j];
+                    let (gx, gy) = (ux[k * n + j], uy[k * n + j]);
+                    fl.0 += c11 * gx + c12 * gy;
+                    fl.1 += c21 * gx + c22 * gy;
+                }
+                flux[e][i] = fl;
+            }
+            eta2[e] += h2 * mesh.area(e).abs() * r2;
+        }
+    }
+    let mut first: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+    for (e, t) in mesh.t.iter().enumerate() {
+        for i in 0..3 {
+            let (a, b) = (t[i], t[(i + 1) % 3]);
+            let key = (a.min(b), a.max(b));
+            if let Some(o) = first.remove(&key) {
+                let (pa, pb2) = (mesh.p[a], mesh.p[b]);
+                let len = (pb2.0 - pa.0).hypot(pb2.1 - pa.1);
+                let (nx, ny) = ((pb2.1 - pa.1) / len, -(pb2.0 - pa.0) / len);
+                let jump: f64 = (0..n).map(|c| ((flux[e][c].0 - flux[o][c].0) * nx + (flux[e][c].1 - flux[o][c].1) * ny).powi(2)).sum();
+                let add = 0.5 * len * len * jump;
+                eta2[e] += add;
+                eta2[o] += add;
+            } else {
+                first.insert(key, e);
+            }
+        }
+    }
+    Ok(eta2.into_iter().map(f64::sqrt).collect())
+}
+
 // ---------------------------------------------------------------- gradients and queries
 
 /// Gradients at the nodes: the average over the elements around each node, weighted by
@@ -996,18 +1270,21 @@ pub fn l2_error(mesh: &Mesh, u: &[f64], exact: impl Fn(f64, f64) -> f64) -> f64 
     s.sqrt()
 }
 
-/// The mass matrix of the mesh (∫ φᵢ φⱼ), e.g. for eigenvalue problems with d = 1.
-pub fn matrices_for_eigen(it: &mut Interpreter, pb: &Problem) -> Result<(SparseMatrix, SparseMatrix, Split)> {
-    let sys = assemble(it, pb.mesh, pb.coefs, pb.bcs, pb.edge_faces, None, f64::NAN)?;
-    let np = pb.mesh.p.len();
-    let d = sys.d.ok_or_else(|| Error::msg("solvepdeeig needs d ≠ 0: the problem is −∇·(c∇u) + a u = λ d u"))?;
-    if sys.m.is_some() {
-        return Err(Error::msg("solvepdeeig with m ≠ 0 (λ² terms) is not supported yet"));
-    }
-    let dir: Vec<Option<f64>> = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, None, f64::NAN)?.into_iter().map(|d| d.map(|_| 0.0)).collect();
+/// K and the right-side matrix of an eigenvalue problem over the free unknowns:
+/// −∇·(c∇u) + a·u = λ·d·u, or = λ²·m·u when m ≠ 0 (then the flag is true).
+pub fn matrices_for_eigen(it: &mut Interpreter, pb: &Problem) -> Result<(SparseMatrix, SparseMatrix, Split, bool)> {
+    let sys = assemble(it, pb.mesh, pb.coefs, pb.bcs, pb.edge_faces, None, f64::NAN, pb.n)?;
+    let np = pb.mesh.p.len() * pb.n;
+    let (d, squared) = match (sys.d, sys.m) {
+        (Some(_), Some(_)) => return Err(Error::msg("solvepdeeig: give d or m, not both").hint("−∇·(c∇u) + a u = λ d u, or = λ² m u")),
+        (Some(d), None) => (d, false),
+        (None, Some(m)) => (m, true),
+        (None, None) => return Err(Error::msg("solvepdeeig needs d ≠ 0 (−∇·(c∇u) + a u = λ d u) or m ≠ 0 (= λ² m u)")),
+    };
+    let dir: Vec<Option<f64>> = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, None, f64::NAN, pb.n)?.into_iter().map(|d| d.map(|_| 0.0)).collect();
     let s = split(&dir);
     let zeros = vec![0.0; np];
     let (k, _) = reduce(&sys.k, &s, &zeros);
     let (m, _) = reduce(&d, &s, &zeros);
-    Ok((k, m, s))
+    Ok((k, m, s, squared))
 }

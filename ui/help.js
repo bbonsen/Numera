@@ -36,7 +36,7 @@
     ["Integrals & ODEs", "trapz cumtrapz integral quadgk integral2 integral3 ode45 ode23 ode113 ode23s ode15s ode15i decic odeset odeget deval"],
     ["Sparse matrices", "sparse full issparse nnz nzmax nonzeros spones spfun speye spalloc spdiags sprand sprandn sprandsym numgrid delsq gallery ichol ilu"],
     ["Iterative solvers & eigs", "pcg gmres bicgstab minres lsqr eigs svds"],
-    ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot initmesh refinemesh assema"],
+    ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot fill colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim zlim view set gca gcf saveas print exportgraphics"],
@@ -1003,14 +1003,17 @@ plot(t, y)</pre>`,
 <p>A sparse matrix stores only its non-zeros. Build one with <code>sparse(i, j, v, m, n)</code> (duplicates are summed),
 <code>speye</code>, <code>spdiags</code> or <code>sparse(A)</code>; <code>full</code> converts back. Sparse matrices keep their form through
 <code>+ - * .* '</code>, scaling, indexing, <code>kron</code>, <code>diag</code>, <code>tril</code>/<code>triu</code> and <code>sum</code>;
-a sparse times a full matrix is full. <code>A\b</code> factors a sparse <code>A</code> with a sparse Cholesky (symmetric, positive
-diagonal), LU (square) or QR (tall, least squares). Other functions see the full matrix.</p>
-<pre class="ex">n = 100; h = 1/(n+1); e = ones(n, 1);
+a sparse times a full matrix is full. <code>A\\b</code> factors a sparse <code>A</code> with a sparse Cholesky (symmetric, positive
+diagonal), LU (square) or QR (tall, least squares). Other functions see the full matrix.
+Complex sparse matrices (<code>A + 1i*B</code>, <code>sparse(Z)</code>, <code>sparse(i, j, v)</code> with complex v) keep their form through the same
+operations and <code>real</code>, <code>imag</code>, <code>conj</code>, <code>abs</code>, <code>find</code>; <code>A\\b</code> solves the equivalent real system
+[Re −Im; Im Re]. The iterative solvers and <code>eigs</code> take real matrices.</p>
+<pre class="ex" data-fig="sparse-poisson">n = 60; h = 1/(n+1); e = ones(n, 1);
 T = spdiags([-e 2*e -e], -1:1, n, n) / h^2;   % -d²/dx²
 A = kron(speye(n), T) + kron(T, speye(n));    % -∇² on an n×n grid
 nnz(A)
 [X, Y] = meshgrid((1:n)*h);
-u = A \ (2*pi^2*sin(pi*X(:)).*sin(pi*Y(:)));   % exact: sin(πx) sin(πy)
+u = A \\ (2*pi^2*sin(pi*X(:)).*sin(pi*Y(:)));   % exact: sin(πx) sin(πy)
 contourf(X, Y, reshape(u, n, n))</pre>
 <p><code>numgrid("S", n)</code> numbers the points of a square (also <code>"L"</code>, <code>"D"</code>, <code>"C"</code>) and <code>delsq(G)</code> gives the
 5-point Laplacian on them; <code>gallery("poisson", n)</code> and <code>gallery("tridiag", n)</code> are shortcuts.</p>
@@ -1073,20 +1076,45 @@ triangles, curved edges followed exactly.</p>
 m ≠ 0) <code>solvepde(model, tlist)</code> integrates in time (L-stable SDIRK2 with error control; <code>model.SolverOptions</code>).
 <code>result.NodalSolution</code>, <code>XGradients</code>, <code>YGradients</code>; <code>interpolateSolution</code>,
 <code>evaluateGradient</code>.</li>
-<li><code>solvepdeeig(model, [lo hi])</code> finds the eigenvalues of −∇·(c∇u) + a·u = λ·d·u in a range.</li>
+<li><code>solvepdeeig(model, [lo hi])</code> finds the eigenvalues of −∇·(c∇u) + a·u = λ·d·u in a range, or with m ≠ 0
+(and d = 0) the λ ≥ 0 of −∇·(c∇u) + a·u = λ²·m·u: natural frequencies.</li>
+<li><code>result = adaptmesh(model)</code> solves a static problem while refining the mesh where a residual error indicator
+is large (longest-edge bisection; <code>"Ngen"</code>, <code>"Maxt"</code>, <code>"Tripick"</code>, <code>"Par"</code>, <code>"Toler"</code>); the refined mesh
+becomes <code>model.Mesh</code>.</li>
 <li><code>pdegplot(model, "EdgeLabels", "on")</code>, <code>pdemesh(model)</code>, <code>pdeplot(model, "XYData", u)</code> (also
 <code>"ZData"</code>, <code>"Contour", "on"</code>, <code>"Mesh", "on"</code>).</li>
 </ul>
-<pre class="ex">model = createpde();
+<pre class="ex" data-fig="fem-hole">model = createpde();
 gd = [3 4 -1 1 1 -1 -1 -1 1 1; 1 0 0 0.4 0 0 0 0 0 0]';   % a square with a round hole
 geometryFromEdges(model, decsg(gd, "R1-C1", ["R1"; "C1"]'));
-generateMesh(model, "Hmax", 0.1);
+generateMesh(model, "Hmax", 0.15);
 specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
 applyBoundaryCondition(model, "dirichlet", "Edge", 1:model.Geometry.NumEdges, "u", 0);
 result = solvepde(model);
 pdeplot(model, "XYData", result.NodalSolution, "Contour", "on")</pre>
-<p>The legacy functions <code>initmesh</code>, <code>refinemesh</code> and <code>assema</code> work on <code>[p, e, t]</code> arrays. Scalar
-equations only (<code>createpde(1)</code>).</p>
+<pre class="ex" data-fig="fem-adapt">model = createpde();
+geometryFromEdges(model, decsg([2 6 -1 0 0 1 1 -1 -1 -1 0 0 1 1]', "L", 'L'));   % an L-shape
+generateMesh(model, "Hmax", 0.5, "GeometricOrder", "linear");
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:model.Geometry.NumEdges, "u", 0);
+result = adaptmesh(model, "Ngen", 8);    % refines towards the reentrant corner
+pdemesh(model)</pre>
+<p><b>Systems.</b> <code>createpde(N)</code> solves N coupled equations. Coefficients are then matrices: c as 1, N, 2N, 3N, 4N,
+N(N+1)/2, N² or 4N² values per point (MATLAB's forms; block (i, j) couples ∇u<sub>j</sub> into equation i), a, d, m (and q, h)
+as 1, N, N(N+1)/2 (symmetric, upper triangle by columns) or N² values, f and g as N-vectors; functions return them as
+rows. Boundary conditions take <code>"EquationIndex", k</code> to apply to some equations only, and <code>"mixed"</code>
+gives a Dirichlet condition on the EquationIndex equations and a Neumann one on the rest. Results are Np×N
+(<code>NodalSolution(:, k)</code>), Np×N×Nt in time; <code>interpolateSolution(result, x, y, iU[, iT])</code>.</p>
+<pre class="ex" data-fig="fem-system">model = createpde(2);
+geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]', "R1", 'R1'));
+generateMesh(model, "Hmax", 0.1);
+% −Δu₁ + u₂ = 10,  −0.1·Δu₂ − u₁ + u₂ = 0  (a = [0 1; −1 1], column by column)
+specifyCoefficients(model, "m", 0, "d", 0, "c", [1; 0.1], "a", [0; -1; 1; 1], "f", [10; 0]);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:4, "u", [0; 0]);
+result = solvepde(model);
+pdeplot(model, "XYData", result.NodalSolution(:, 2), "Contour", "on")</pre>
+<p>The legacy functions <code>initmesh</code>, <code>refinemesh</code> and <code>assema</code> work on <code>[p, e, t]</code> arrays (scalar
+equations).</p>
 <h3>Finite differences on grids</h3>
 <p>For the heat, wave and advection–diffusion equations on rectangular grids, write the spatial derivatives as sparse
 matrices (the method of lines) and integrate in time with <code>ode15s</code> (stiff) or <code>ode45</code>; give a constant

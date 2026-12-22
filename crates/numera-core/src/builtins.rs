@@ -950,6 +950,7 @@ pub fn register_all(it: &mut Interpreter) {
             Value::Typed(t) if t.m.is_nd() => crate::nd::display_pages(&t.m, "", |x| t.class.format(x)).split_once('\n').map_or(String::new(), |(_, r)| r.trim_start_matches('\n').to_string()),
             Value::Typed(t) => numtype::grid(t),
             Value::Sparse(sp) => crate::sparse::grid(sp),
+            Value::SparseComplex(z) => crate::sparse::complex::grid(z),
             v => {
                 let m = v.to_matrix()?;
                 if m.is_scalar() {

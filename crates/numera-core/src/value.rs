@@ -50,6 +50,8 @@ pub enum Value {
     Typed(Rc<crate::numtype::TypedArray>),
     /// Real sparse matrix (`sparse`, `speye`, `spdiags`), compressed sparse columns.
     Sparse(Rc<crate::sparse::SparseMatrix>),
+    /// Complex sparse matrix: real and imaginary parts as sparse matrices (a non-zero imaginary part somewhere).
+    SparseComplex(Rc<crate::sparse::complex::ComplexSparse>),
     /// Real array with a physical unit (`90 * unit("km/h")`), see [`crate::units`].
     Quantity(Rc<crate::units::Quantity>),
 }
@@ -131,7 +133,7 @@ impl Value {
             Value::Cell(_) => "cell",
             Value::Time(t) => t.kind.name(),
             Value::Typed(t) => t.class.name(),
-            Value::Sparse(_) => "double",
+            Value::Sparse(_) | Value::SparseComplex(_) => "double",
             Value::Quantity(_) => "quantity",
         }
     }
@@ -150,7 +152,7 @@ impl Value {
             Value::Table(_) => Err(table_as_number()),
             Value::Sym(m) => crate::symbolic::to_matrix(m),
             Value::Struct(_) | Value::Cell(_) => Err(container_as_number(self)),
-            Value::Complex(_) => Err(complex_as_real()),
+            Value::Complex(_) | Value::SparseComplex(_) => Err(complex_as_real()),
             Value::Time(t) => Err(crate::time::not_a_number(t.kind)),
             // a dimensionless quantity (an angle) is its SI value
             Value::Quantity(q) if q.unit.dims() == [0; 7] => Ok(q.si_value()),
@@ -170,7 +172,7 @@ impl Value {
             Value::Sym(_) => Err(Error::msg("Expected a number or matrix, got a symbolic expression")
                 .hint("convert with double(f), or substitute values with subs(f, x, 2)")),
             Value::Struct(_) | Value::Cell(_) => Err(container_as_number(self)),
-            Value::Complex(_) => Err(complex_as_real()),
+            Value::Complex(_) | Value::SparseComplex(_) => Err(complex_as_real()),
             Value::Time(t) => Err(crate::time::not_a_number(t.kind)),
             Value::Quantity(q) => Err(crate::units::not_a_number(q)),
         }
@@ -193,6 +195,7 @@ impl Value {
             Value::Num(m) | Value::Bool(m) => !m.is_empty() && m.data.iter().all(|&x| x != 0.0),
             Value::Typed(t) => !t.m.is_empty() && t.m.data.iter().all(|&x| x != 0.0),
             Value::Sparse(s) => s.rows * s.cols > 0 && s.nnz() == s.rows * s.cols,
+            Value::SparseComplex(z) => z.rows() * z.cols() > 0 && z.nnz() == z.rows() * z.cols(),
             Value::Str(s) => !s.is_empty(),
             Value::Char(s) => !s.is_empty() && !s.contains('\0'),
             Value::CharMat(m) => !m.is_empty() && m.data.iter().all(|&c| c != 0.0),
@@ -223,6 +226,7 @@ impl Value {
             Value::Num(m) | Value::Bool(m) => (m.rows, m.cols),
             Value::Typed(t) => (t.m.rows, t.m.cols),
             Value::Sparse(s) => (s.rows, s.cols),
+            Value::SparseComplex(z) => (z.rows(), z.cols()),
             Value::Str(_) => (1, 1),
             // MATLAB: a map is Count×1, so isempty and length count its entries
             Value::Handle(h) => match &*h.borrow() {
@@ -264,6 +268,7 @@ impl Value {
             Value::Quantity(q) => crate::units::display(q, name),
             Value::Typed(t) => crate::numtype::display(t, name),
             Value::Sparse(s) => crate::sparse::display(s, name),
+            Value::SparseComplex(z) => crate::sparse::complex::display(z, name),
             Value::Num(m) | Value::Bool(m) if m.is_nd() && !m.is_empty() => crate::nd::display_pages(m, name, display_num),
             Value::Num(m) | Value::Bool(m) if m.is_empty() => format!("{name} = []({})\n", m.dims().iter().map(usize::to_string).collect::<Vec<_>>().join("×")),
             Value::Num(m) | Value::Bool(m) if m.is_scalar() => format!("{name} = {}\n", display_num(m.data[0])),
