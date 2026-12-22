@@ -200,6 +200,49 @@ const CASES: &[(&str, &str, Want)] = &[
     ("[p, t] = kruskalwallis([1 2 3; 2 4 6; 3 5 9], [], 'off'); x = [t{2, 2} t{2, 5}];", "x", N(&[30.5, 30.5 / (59.0 / 8.0)])),
     ("x = imag(evalfr(tf(1, [1 1]), 1i));", "x", N(&[-0.5])),
     ("H = freqresp([tf(1, [1 1]) tf(2, [1 2])], [0 1]); x = [size(H) real(H(1, 2, 2)) imag(H(1, 2, 2))];", "x", N(&[1.0, 2.0, 2.0, 0.8, -0.4])),
+    // ---- round 5: peaks, smoothing, outliers, 2-D counts, clusters, components, scattered data, comparisons ----
+    ("[p, l, w, r] = findpeaks([1 3 2 5 4]); x = [p l w r];", "x", N(&[3.0, 5.0, 2.0, 4.0, 0.75, 2.0 / 3.0, 1.0, 1.0])),
+    ("[p, l] = findpeaks([0 2 0 1 0 3 0 1 0], 'MinPeakDistance', 2); x = [p l];", "x", N(&[2.0, 3.0, 2.0, 6.0])),
+    ("[p, l] = findpeaks([0 1 1 0 2 0]', 'SortStr', 'descend'); x = [p l];", "x", S(&[2, 2], &[2.0, 1.0, 5.0, 2.0])),
+    ("[p, l, w, r] = findpeaks([0 4 1 3 0 5 2], 'MinPeakProminence', 2.5); x = [l r w(1)];", "x", N(&[2.0, 6.0, 4.0, 3.0, 7.0 / 6.0])),
+    ("[p, l] = findpeaks([0 4 1 3 0 5 2], 'MinPeakHeight', 3.5, 'NPeaks', 1); x = [p l];", "x", N(&[4.0, 2.0])),
+    ("[p, l] = findpeaks([0 2 0 1.5 0], 'Threshold', 1.6); x = [p l];", "x", N(&[2.0, 2.0])),
+    ("[p, l] = findpeaks([0 1 0 1 0], [0 10 20 30 40]); x = l;", "x", N(&[10.0, 30.0])),
+    ("x = smoothdata([1 5 3], 'movmean', 3);", "x", N(&[3.0, 3.0, 4.0])),
+    ("x = smoothdata([1 5 NaN 3 9], 'movmedian', 3);", "x", N(&[3.0, 3.0, 4.0, 6.0, 6.0])),
+    ("x = smoothdata([1 5 NaN 3 9], 'movmean', 3, 'includenan');", "x", N(&[3.0, NAN, NAN, NAN, 6.0])),
+    ("x = smoothdata([1 2; 3 4; 5 9], 'movmean', 3);", "x", S(&[3, 2], &[2.0, 3.0, 4.0, 3.0, 5.0, 6.5])),
+    ("x = smoothdata([1 2 3 4 5], 'sgolay', 5);", "x", N(&[1.0, 2.0, 3.0, 4.0, 5.0])),
+    ("x = smoothdata([1 4 9 16 25 36], 'loess', 5);", "x", N(&[1.0, 4.0, 9.0, 16.0, 25.0, 36.0])),
+    ("[tf, l, u, c] = isoutlier([1 2 3 2 50]); x = [tf l u c];", "x", N(&[0.0, 0.0, 0.0, 0.0, 1.0, 2.0 - 3.0 * 1.482602218505602, 2.0 + 3.0 * 1.482602218505602, 2.0])),
+    ("x = isoutlier([1 2 3 2 50], 'quartiles');", "x", B(&[0.0, 0.0, 0.0, 0.0, 1.0])),
+    ("x = isoutlier([1 2 3 2 9], 'mean', 'ThresholdFactor', 1.5);", "x", B(&[0.0, 0.0, 0.0, 0.0, 1.0])),
+    ("x = isoutlier([1 2 3 2 50 2 3 1], 'grubbs');", "x", B(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])),
+    ("x = isoutlier([1 2 3 4 50 6 7 8 9], 'movmedian', 5);", "x", B(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])),
+    // a window with no spread (MAD 0) marks any other value, as in MATLAB
+    ("x = isoutlier([1 2 3 2 3], 'movmedian', 3);", "x", B(&[0.0, 0.0, 1.0, 1.0, 0.0])),
+    ("x = filloutliers([1 2 3 2 50], 'linear');", "x", N(&[1.0, 2.0, 3.0, 2.0, 1.0])),
+    ("x = filloutliers([1 2 3 2 50], 'center');", "x", N(&[1.0, 2.0, 3.0, 2.0, 2.0])),
+    ("x = filloutliers([1 2 3 2 50], 'previous');", "x", N(&[1.0, 2.0, 3.0, 2.0, 2.0])),
+    ("x = filloutliers([1 2 3 2 50], 0);", "x", N(&[1.0, 2.0, 3.0, 2.0, 0.0])),
+    ("x = histcounts2([1 2 2], [1 1 2], [0 1.5 3], [0 1.5 3]);", "x", S(&[2, 2], &[1.0, 1.0, 0.0, 1.0])),
+    ("[n, ex, ey, bx, by] = histcounts2([1 2 3 4 9], [1 1 4 4 1], [0 2 4], [0 2 4]); x = [bx by];", "x", N(&[1.0, 2.0, 2.0, 2.0, 0.0, 1.0, 1.0, 2.0, 2.0, 0.0])),
+    ("[idx, c, s] = kmeans([0; 0.1; 10; 10.2], 2, 'Start', [0; 10]); x = [idx' c' s'];", "x", N(&[1.0, 1.0, 2.0, 2.0, 0.05, 10.1, 0.005, 0.02])),
+    ("[idx, c] = kmeans([0 0; 0 1; 5 5; 6 5; 5 6], 2, 'Distance', 'cityblock', 'Start', [0 0; 5 5]); x = [idx' c(:)'];", "x", N(&[1.0, 1.0, 2.0, 2.0, 2.0, 0.0, 5.0, 0.5, 5.0])),
+    ("[c, s, l, t, e, mu] = pca([1 0; -1 0; 0 2; 0 -2]); x = [c(:)' l' e' mu];", "x", N(&[0.0, 1.0, 1.0, 0.0, 8.0 / 3.0, 2.0 / 3.0, 80.0, 20.0, 0.0, 0.0])),
+    ("[c, s, l, t] = pca([1 2; 2 4; 3 6.5; 4 7]); x = [sum(t) norm(s * c' - ([1 2; 2 4; 3 6.5; 4 7] - [2.5 4.875]))];", "x", N(&[6.0, 0.0])),
+    ("c = pca([1 2 3; 2 1 0]); x = size(c);", "x", N(&[3.0, 1.0])),
+    ("c = pca([1 2; 2 1; 3 5], 'NumComponents', 1); x = size(c);", "x", N(&[2.0, 1.0])),
+    ("x = mvnpdf([0 0; 1 2], [1 1], [2 0.5; 0.5 1]);", "x", S(&[2, 1], &[0.06794114034470021, 0.06794114034470021])),
+    ("x = mvnpdf([0 0]);", "x", N(&[1.0 / (2.0 * std::f64::consts::PI)])),
+    ("x = mvnpdf([1; 2], 0, 4);", "x", S(&[2, 1], &[0.17603266338214976, 0.12098536225957168])),
+    ("x = griddata([0 1 0.1 0.9 0.5], [0 0.1 1 0.9 0.4], [0 1.1 1.01 1.71 0.65], [0.5 0.6 3], [0.4 0.5 3]);", "x", N(&[0.65, 0.65 + 0.45 / 37.0 + 8.0 * 1.06 / 37.0, NAN])),
+    ("x = griddata([0 1 0 1], [0 0 1 1], [0 1 1 2], 0.5, 0.25);", "x", N(&[0.75])),
+    ("x = griddata([0 1 0 1], [0 0 1 1], [1 2 3 4], [0.2 5], [0.1 5], 'nearest');", "x", N(&[1.0, 4.0])),
+    ("x = griddata([0 1 0 1 0.5], [0 0 1 1 0.5], [0 1 1 2 1], [0 0.5], [1 0.5], 'v4');", "x", N(&[1.0, 1.0])),
+    ("[p, t, st] = anova1([1 2 3; 2 3 4; 3 4 5], [], 'off'); c = multcompare(st, 'CriticalValueType', 'lsd'); x = c(1, :);", "x", N(&[1.0, 2.0, -1.0 - 2.446911851144979 * 0.816496580927726, -1.0, -1.0 + 2.446911851144979 * 0.816496580927726, 0.2665697033800691])),
+    ("[p, t, st] = anova1([1 2 3; 2 3 4; 3 4 5], [], 'off'); c = multcompare(st); x = round(c(2, 3:5) * 1e4) / 1e4;", "x", N(&[-4.5052, -2.0, 0.5052])),
+    ("[p, t, st] = anova1([1 2 3; 2 3 4; 3 4 5], [], 'off'); [c, m, h, g] = multcompare(st); x = [m(:)' numel(g)];", "x", N(&[2.0, 3.0, 4.0, 0.5773502691896258, 0.5773502691896258, 0.5773502691896258, 3.0])),
 ];
 
 fn check(code: &str, var: &str, want: &Want) -> Result<(), String> {
@@ -246,12 +289,21 @@ fn random_numbers_from_distributions_have_the_right_moments() {
         k = binornd(20, 0.3, 1, n); k9 = binornd(10, 0.9, 1, n); p = poissrnd(4, 1, n); q = poissrnd(100, 1, n);
         m = [mean(a) std(a) mean(b) mean(e) mean(k) var(k) mean(k9) mean(p) var(p) mean(q) var(q)];
         ok = all(b >= 2 & b <= 4) && all(k == round(k)) && all(p >= 0);
-        s = sort(randsample(6, 6))'; w = unique(randsample(3, 1000, true, [0 0 1]));";
+        s = sort(randsample(6, 6))'; w = unique(randsample(3, 1000, true, [0 0 1]));
+        g = gamrnd(2, 3, 1, n); g2 = gamrnd(0.5, 2, 1, n); be = betarnd(2, 5, 1, n); c2 = chi2rnd(4, 1, n);
+        tt = trnd(6, 1, n); ln = lognrnd(0, 0.5, 1, n);
+        m2 = [mean(g) var(g) mean(g2) var(g2) mean(be) 100*var(be) mean(c2) var(c2) var(tt) mean(ln)];";
     it.eval(code).unwrap();
     let m = it.get_var("m").unwrap().to_matrix().unwrap();
     let want = [5.0, 2.0, 3.0, 3.0, 6.0, 4.2, 9.0, 4.0, 4.0, 100.0, 100.0];
     for (k, (&got, &w)) in m.data.iter().zip(&want).enumerate() {
         assert!((got - w).abs() < 0.03 * w, "moment {k}: got {got}, want about {w}");
+    }
+    let m2 = it.get_var("m2").unwrap().to_matrix().unwrap();
+    // gamma(2, 3), gamma(0.5, 2), beta(2, 5) (variance × 100), chi²(4), t(6), lognormal(0, 0.5)
+    let want2 = [6.0, 18.0, 1.0, 2.0, 2.0 / 7.0, 1000.0 / 392.0, 4.0, 8.0, 1.5, (0.125f64).exp()];
+    for (k, (&got, &w)) in m2.data.iter().zip(&want2).enumerate() {
+        assert!((got - w).abs() < 0.03 * w, "moment {k} of the round 5 generators: got {got}, want about {w}");
     }
     assert!(it.get_var("ok").unwrap().is_true());
     assert_eq!(it.get_var("s").unwrap().to_matrix().unwrap().data, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);

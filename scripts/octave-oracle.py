@@ -88,7 +88,7 @@ def wrapped(src, prelude=""):
 
 def octave_prelude(src):
     """`pkg load` lines for the packages a snippet names (Octave only)."""
-    return "".join(f"pkg load {p}\n" for p in names_on(src, "octave-pkg"))
+    return "".join(f"try, pkg('load', '{p}');\n{catcher(0)}" for p in names_on(src, "octave-pkg"))
 
 
 def run(cmd, src, stem, prelude=""):

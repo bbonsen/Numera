@@ -128,7 +128,7 @@ fn fpdf(x: f64, d1: f64, d2: f64) -> f64 {
     let l = 0.5 * (d1 * (d1 * x).ln() + d2 * d2.ln() - (d1 + d2) * (d1 * x + d2).ln()) - x.ln() - super::special::betaln(d1 / 2.0, d2 / 2.0);
     l.exp()
 }
-fn finv(p: f64, d1: f64, d2: f64) -> f64 {
+pub fn finv(p: f64, d1: f64, d2: f64) -> f64 {
     if p.is_nan() || d1 <= 0.0 || d2 <= 0.0 || !(0.0..=1.0).contains(&p) {
         return f64::NAN;
     }

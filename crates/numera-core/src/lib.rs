@@ -24,6 +24,7 @@ pub mod tz;
 pub mod error;
 mod everyday;
 mod everyday_numeric;
+mod everyday_data;
 mod int64;
 pub mod unparse;
 pub mod fileio;

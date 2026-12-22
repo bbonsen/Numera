@@ -11,6 +11,8 @@ mod sets;
 pub mod special;
 mod text;
 
+pub(crate) use dist::{f_upper as dist_f_upper, finv as dist_finv, tcdf as dist_tcdf, tinv as dist_tinv};
+
 use crate::error::{Error, Result};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
