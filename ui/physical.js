@@ -83,6 +83,20 @@
       w: 80, h: 40, ports: { p: [0, 30, L], n: [80, 30, R] }, ins: [[40, 0, T]],
       body: path(`M0,30 H24 M56,30 H80`) + circle(26, 30, 2.5, "fill") + circle(54, 30, 2.5, "fill") + path(`M28,29 L52,16`) + path(`M40,0 V12 M37,12 H43`),
     },
+    variable_resistor: {
+      w: 80, h: 40, ports: { p: [0, 30, L], n: [80, 30, R] }, ins: [[40, 0, T]],
+      body: path(`M0,30 H18`) + path(zigzag(18, 62, 30, 3, 8)) + path(`M62,30 H80 M40,0 V8`) + path(`M24,42 L56,16`, "thin") + `<path class="sym solid" d="M57,15 L50,16 L54,21 Z"/>`,
+    },
+    // a triangle: inputs on the left (− above +), the output at its tip
+    opamp: {
+      w: 80, h: 60, ports: { in_n: [0, 20, L], in_p: [0, 40, L], out: [80, 30, R] },
+      body: path(`M0,20 H14 M0,40 H14 M66,30 H80`) + `<path class="sym fill" d="M14,4 L66,30 L14,56 Z"/>` + path(`M19,20 h7 M19,40 h7 M22.5,36.5 v7`),
+    },
+    // two windings on a core: the primary's pins on the left, the secondary's on the right
+    transformer: {
+      w: 80, h: 60, ports: { p1: [0, 10, L], n1: [0, 50, L], p2: [80, 10, R], n2: [80, 50, R] },
+      body: path(`M0,10 H24 V14 a4,4 0 0 1 0,8 a4,4 0 0 1 0,8 a4,4 0 0 1 0,8 a4,4 0 0 1 0,8 V50 H0`) + path(`M80,10 H56 V14 a4,4 0 0 0 0,8 a4,4 0 0 0 0,8 a4,4 0 0 0 0,8 a4,4 0 0 0 0,8 V50 H80`) + path(`M37,8 V52 M43,8 V52`, "thick"),
+    },
     emf: {
       w: 66, h: 60, ports: { p: [26, 0, T], n: [26, 60, B], flange: [66, 30, R] },
       body: path(`M26,0 V16 M26,44 V60`) + circle(26, 30, 14, "fill") + path(`M40,30 H66`, "thick"), texts: [[26, 30, "M"]],
@@ -105,6 +119,7 @@
       body: path(`M0,16 H22 M58,16 H80`) + `<rect class="sym fill" x="22" y="4" width="36" height="24" rx="2"/>` + path(`M12,30 H68`) + path(`M18,30 l-6,8 M30,30 l-6,8 M42,30 l-6,8 M54,30 l-6,8 M66,30 l-6,8`),
     },
     position_source: { w: 60, h: 30, ports: { flange: [60, 15, R] }, ins: [[0, 15, L]], body: path(`M0,15 H14 M46,15 H60`) + `<rect class="sym fill" x="14" y="4" width="32" height="22" rx="2"/>` + path(`M20,21 H40 M36,17 L40,21 L36,25`), texts: [[30, 11, "s"]] },
+    speed_source: { w: 60, h: 30, ports: { flange: [60, 15, R] }, ins: [[0, 15, L]], body: path(`M0,15 H14 M46,15 H60`) + `<rect class="sym fill" x="14" y="4" width="32" height="22" rx="2"/>` + path(`M20,21 H40 M36,17 L40,21 L36,25`), texts: [[30, 11, "v"]] },
     position_sensor: { w: 60, h: 30, ports: { flange: [0, 15, L] }, outs: [[60, 15, R]], body: sensorBody(60, 30), texts: [[30, 15, "s"]] },
     speed_sensor: { w: 60, h: 30, ports: { flange: [0, 15, L] }, outs: [[60, 15, R]], body: sensorBody(60, 30), texts: [[30, 15, "v"]] },
     force_sensor: { w: 60, h: 40, ports: flanges(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "f"]] },
@@ -113,6 +128,10 @@
     inertia: { w: 70, h: 50, ports: flanges(70, 50), body: path(`M0,25 H24 M46,25 H70`, "thick") + `<rect class="sym fill" x="24" y="4" width="22" height="42" rx="3"/>` },
     torsion_spring: { w: 80, h: 30, ports: flanges(80, 30), body: path(`M0,17 H16`, "thick") + path(coil(16, 64, 17)) + path(`M64,17 H80`, "thick") },
     rotational_damper: { w: 80, h: 30, ports: flanges(80, 30), body: path(dashpot(0, 80, 15)) },
+    angular_speed_source: {
+      w: 60, h: 40, ports: { flange: [60, 20, R] }, ins: [[0, 20, L]],
+      body: path(`M0,20 H14`) + `<rect class="sym fill" x="14" y="6" width="30" height="28" rx="2"/>` + path(`M44,20 H60`, "thick"), texts: [[29, 20, "ω"]],
+    },
     torque: {
       w: 60, h: 40, ports: { flange: [60, 20, R] }, ins: [[0, 20, L]],
       body: path(`M0,20 H14`) + path(`M20,29 A11,11 0 1 1 40,29`) + `<path class="sym solid" d="M35,26 L43,33 L44,23 Z"/>` + path(`M46,20 H60`, "thick"),

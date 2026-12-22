@@ -733,6 +733,79 @@ Standard Library components that Numera has and writes the JSON of a `.nsim` mod
 - **Not yet**: the rest of the Standard Library, models whose components are models of the file
   (hierarchy), implicit and conditional equations, `when`/`reinit`, arrays.
 
+### Modelica import, round 3, and more 1-D components as built
+
+- **Initial equations.** `initial equation` sections are parsed; `x = value` for a variable,
+  `C1.v = value` (or `sub.C1.v` through the hierarchy) for a component's start value, become
+  the same start modifiers as `C1(v(start = …))`. `der(x) = 0` and other steady-state
+  conditions (a `der` or `time` on the right) are refused with their line.
+- **Hierarchy.** A component whose class is a model (not a Standard Library class Numera maps)
+  is flattened into the model: its parameters, variables and components are named
+  `sub_name`, its equations rewritten to those names, its modifiers (`Stage s2(R0 = 2000,
+  C(v(start = 0)))`) applied like those of `extends`. Its components keep the submodel's own layout,
+  moved to the component's placement (they may need moving apart from their neighbours). The model's connectors (`Pin`, `PositivePin`,
+  `NegativePin`, `Flange_a/b`, `HeatPort_a/b`, `Port_a/b`, `RealInput`, `RealOutput`,
+  `input/output Real`) are junctions: the connections are grouped into nodes by union-find, a
+  physical node becomes links from its first connector to the others, a signal node a wire
+  from its one output to each input (two outputs are an error naming both). In an equation a
+  signal junction stands for its output.
+- **Other files.** `import_file(path, name)` (kernel `import_model`/`open_model` on a `.mo`,
+  `importmodelica`, `numera modelica`) also reads the other `.mo` files of the folder and
+  of package folders under it (`Lib/package.mo` and its files, to depth 4). `within P;`
+  names a file's classes `P.Class`; `import P.Class;` and `import P.*;` work as before. A file
+  that does not parse is passed over; a model that is used and is nowhere is an error at its
+  line. The kernel API is unchanged.
+- **Arrays of components.** `Resistor R[3](R = {1, 2, 3})` becomes `R_1 … R_3`, each with its
+  element of an array modifier (a scalar applies to all); `connect(R[1].n, R[2].p)` names them
+  so. Arrays of variables or connectors, and sizes that are not a literal, are refused.
+- **New components.** The thermal and hydraulic basics were already there, so the gaps filled
+  are electrical and drives: `VariableResistor` (resistance a signal), `IdealOpAmp` (in_p,
+  in_n, out; no input current, no input voltage — the nullor, so a network needs feedback to
+  be well posed; the ARCHITECTURE promised an op-amp), `IdealTransformer` (`v1 = n v2`,
+  `i2 = −n i1`), `SpeedSource` and `AngularSpeedSource`. A speed source cannot set a flange's
+  speed exactly — the load's acceleration would need the derivative of the input signal (the
+  index error names this) — so, as in the Standard Library's `Speed(exact = false)`, it
+  follows the signal through a first-order filter of cut-off `f_crit` (50 Hz). Symbols are on
+  the grid; Modelica mappings: `Basic.VariableResistor`, `Ideal.IdealOpAmp3Pin`,
+  `Ideal.IdealTransformer`, `Translational.Sources.Speed`, `Rotational.Sources.Speed`.
+- **Tests** (exact answers): an RC ladder of two `Stage`s from another file, with a start value
+  through an initial equation, against the ladder's ODEs integrated finely; submodels with
+  signal connectors from a package folder (z = 4 sin + 1, x = 2 e^(−t)); a series of an array of
+  resistors (current and the middle voltage); an inverting amplifier (−R2/R1) and an op-amp
+  integrator (−t/RC); a 2:1 transformer (v2 and i1); a stepped variable resistor; speed
+  sources against the filter's exact solution (position, force m a, torque J α); and an op-amp
+  with a transformer imported from Modelica.
+- **FMU export** of a Numera model has been there since M9's first round (FMI 2 and 3,
+  Co-Simulation and Model Exchange, from the generated C: `numera fmu`, the Simulation menu).
+
+### Reference FMUs as checked
+
+With the user's OK the Modelica Association's Reference FMUs (release v0.0.42,
+`Reference-FMUs.zip`, its SHA-256 as published) were run through the FMU block.
+`crates/numera-sim/tests/reference_fmus.rs` reads them from `NUMERA_REFERENCE_FMUS` (the
+unpacked release) and passes without checking anything when it is not set; the FMUs are not
+in the repository.
+
+- **Co-Simulation** (FMI 2 and 3: BouncingBall, Dahlquist, VanDerPol, Stair, Feedthrough,
+  Resource) equals the results shipped in each FMU (`extra/org.fmi-standard.fmi-ls-ref/*_out.csv`,
+  the default experiment) to 1e-9 of the signal's size; in practice to round-off.
+- **Model Exchange**: the shipped results are the FMUs' own fixed-step Euler, so ME is checked
+  against the equations: Dahlquist e^(−t) to 1e-8, Van der Pol against a fine RK4 to 1e-6, the
+  bouncing ball against its flights (h to 1e-6, v to 1e-5, the ball coming to rest); Stair,
+  Feedthrough and Resource equal the shipped results.
+- **Refused by name**: StateSpace (FMI 3 array variables) and Clocks (Scheduled Execution only).
+  Roberts (a DAE over 1e-5 … 1e8 with log-spaced output) is not compared.
+- **Fixed**: an FMI 2 FMU for Apple silicon keeps its binary in `binaries/aarch64-darwin`, not
+  FMI 2's `darwin64`: both are looked in. An FMU that asks to end the simulation
+  (terminateSimulation; FMI 2 co-simulation: `fmi2Discard`, then `fmi2GetBooleanStatus(
+  fmi2Terminated)`) is no longer an error: its outputs at the end are read once, then it is not
+  called again and they hold. Discrete Real inputs (`variability="discrete"`) of a
+  Model Exchange FMU are set only in event mode, like Integer and Boolean ones (a change is an
+  event). FMI 3 arrays and Scheduled Execution get clear messages.
+- **Not done**: the FMU Compliance Checker (modelica-tools, 2.0.4, FMI 1 and 2 only) publishes
+  binaries for Linux and Windows only; its source needs the FMI Library's sources and cmake,
+  which were outside what was approved, so Numera's exported FMUs have not been run through it.
+
 ### Networks across subsystems as built
 
 - **Simulator**: `BlockKind::ConnectionPort` and `links` on `Subsystem` (and on library blocks,

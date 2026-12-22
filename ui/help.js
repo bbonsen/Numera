@@ -1532,7 +1532,9 @@ As a <b>co-simulation</b> the FMU takes a step every <b>ts</b> (by default its o
 and its outputs are those of its last step; with <b>Model Exchange</b> the model's solver integrates the FMU's states, so it
 matches the FMU's model as closely as the solver allows (its state and time events included). Set its parameters by
 name under <b>parameters</b>. The FMU's binary for this computer is used, or its C sources are compiled (cc, gcc or clang). An FMU runs
-its own code: open FMUs only from people you trust. An FMU block has no generated C and cannot be linearized.</p>
+its own code: open FMUs only from people you trust. An FMU block has no generated C and cannot be linearized. When the FMU
+ends the simulation (terminateSimulation), it is not called again and its outputs hold. FMUs with array variables and FMI 3's
+Scheduled Execution (clocks) are not supported.</p>
 <p><b>Exporting an FMU.</b> <code>numera fmu model.nsim -o model.fmu</code> (or <code>fmuexport("model.nsim", "model.fmu")</code> in code)
 makes an FMU of a model from its generated C: its inports are the FMU's inputs, its outports its outputs, its step size <b>dt</b>.
 <code>--fmi 3</code> (<code>"FMI", 3</code>) for FMI 3.0, <code>--me</code> (<code>"ModelExchange", true</code>) adds Model Exchange for
@@ -1553,12 +1555,14 @@ reduces them and solves them while the simulation runs, next to the ordinary blo
 <p><b>Components.</b> The palette has a group per domain:</p>
 <ul>
 <li><b>Electrical</b>: Ground, Resistor, Capacitor, Inductor, ConstantVoltage, ConstantCurrent, SignalVoltage, SignalCurrent,
-VoltageSensor, CurrentSensor, EMF (an ideal DC machine between a circuit and a shaft), Diode, and IdealSwitch (closed while its
-control signal is above 0.5).</li>
-<li><b>Translational</b>: Fixed, Mass, Spring, Damper, SpringDamper, Force, Position, PositionSensor, SpeedSensor, ForceSensor,
+VoltageSensor, CurrentSensor, EMF (an ideal DC machine between a circuit and a shaft), Diode, IdealSwitch (closed while its
+control signal is above 0.5), VariableResistor (its resistance a signal), IdealOpAmp (no input current or voltage; use it with
+feedback, as in an inverting amplifier or an integrator) and IdealTransformer (<code>v1 = n v2</code>, no losses).</li>
+<li><b>Translational</b>: Fixed, Mass, Spring, Damper, SpringDamper, Force, Position, SpeedSource (follows its speed signal
+through a first-order filter of cut-off <code>f_crit</code>), PositionSensor, SpeedSensor, ForceSensor,
 HardStop (end stops between <code>s_min</code> and <code>s_max</code>) and Friction (sticks until the force reaches <code>F_s</code>,
 then slides against <code>F_c</code>).</li>
-<li><b>Rotational</b>: RotationalFixed, Inertia, TorsionSpring, RotationalDamper, Torque, AngleSensor, AngularSpeedSensor, TorqueSensor,
+<li><b>Rotational</b>: RotationalFixed, Inertia, TorsionSpring, RotationalDamper, Torque, AngularSpeedSource (as SpeedSource), AngleSensor, AngularSpeedSensor, TorqueSensor,
 IdealGear (<code>ratio</code>) and RackPinion (a shaft driving a rack, radius <code>r</code>).</li>
 <li><b>Hydraulic</b> (pressures in Pa above the tank, flows in m³/s, the liquid incompressible): Tank (the reference),
 SignalPressure, SignalFlow, Pump (a shaft turns it: <code>D</code> m³ per radian), Pipe (laminar, <code>dp = R q</code>), Orifice
@@ -1646,8 +1650,12 @@ ports itself. Components cannot be in a conditional subsystem: a network always 
 reads a Modelica model built from Standard Library components that Numera has — resistors, capacitors, sources and sensors,
 masses, springs, inertias, gears, heat capacitors, a few signal sources — joined by <code>connect</code> equations, and writes it as
 a block model: its <code>parameter</code>s go into the model's init code, start values such as <code>Mass m(s(start = 0.1))</code>
-into the components, the placement and the experiment's stop time along. Other classes, equations and <code>extends</code> are
-refused with their line. FMUs from other tools run in the <b>FMU</b> block (see Simulation &amp; C code).</p>
+into the components, the placement and the experiment's stop time along. <code>initial equation</code>s such as
+<code>C1.v = 0.5</code> give start values; arrays of components such as <code>Resistor R[3](R = {1, 2, 3})</code> become
+R_1, R_2, R_3. A model can use other models as components or extend them, from the same file or the other <code>.mo</code> files
+of its folder (and package folders there, with <code>within</code> and <code>import</code>): their contents are joined in, named
+<code>sub_R1</code>, through their connectors (pins, flanges, heat ports, <code>RealInput</code>, <code>input Real</code>). What is not
+in this subset is refused with its line. FMUs from other tools run in the <b>FMU</b> block (see Simulation &amp; C code).</p>
 <p>Not yet: live tuning of component parameters, and <code>when</code> equations.
 The design is in <code>docs/PHYSICAL-MODELLING.md</code>.</p>`,
     },

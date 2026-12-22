@@ -2004,7 +2004,7 @@ fn import_model(args: &Json) -> Result<Json, String> {
         let text = std::fs::read_to_string(src).map_err(|e| format!("cannot open {path}: {e}"))?;
         let name = args.get("model").and_then(Json::as_str).filter(|m| !m.is_empty());
         let models = numera_sim::physical::modelica::models(&text).map_err(|e| format!("{path}: {e}"))?;
-        (numera_sim::physical::modelica::import_model(&text, name).map_err(|e| format!("{path}: {e}"))?, models)
+        (numera_sim::physical::modelica::import_file(src, name).map_err(|e| format!("{path}: {e}"))?, models)
     } else if lower.ends_with(".fmu") {
         (numera_sim::fmu::host_model(src)?, Vec::new())
     } else {

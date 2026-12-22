@@ -161,6 +161,43 @@ equation
   annotation(icon = "switch", domain = "electrical");
 end IdealSwitch;
 
+model VariableResistor "Resistor whose resistance is a signal (a potentiometer, a sensor element)"
+  extends OnePort;
+  input Real R(unit = "Ohm") "Resistance";
+equation
+  v = R * i;
+  annotation(icon = "variable_resistor", domain = "electrical");
+end VariableResistor;
+
+model IdealOpAmp "Ideal operational amplifier: no input current, no input voltage, any output current (use it with feedback)"
+  // in_p: the non-inverting input, in_n: the inverting one; out's current comes from the supply
+  Pin in_p, in_n, out;
+equation
+  in_p.i = 0;
+  in_n.i = 0;
+  in_p.v = in_n.v;
+  annotation(icon = "opamp", domain = "electrical");
+end IdealOpAmp;
+
+model IdealTransformer "Ideal transformer: v1 = n v2, with no losses (n is the turns ratio N1 / N2)"
+  Pin p1, n1, p2, n2;
+  parameter Real n = 1 "Turns ratio N1 / N2";
+  Real v1(unit = "V") "Primary voltage";
+  Real v2(unit = "V") "Secondary voltage";
+  Real i1(unit = "A") "Primary current";
+  Real i2(unit = "A") "Secondary current";
+equation
+  v1 = p1.v - n1.v;
+  v2 = p2.v - n2.v;
+  i1 = p1.i;
+  i2 = p2.i;
+  0 = p1.i + n1.i;
+  0 = p2.i + n2.i;
+  v1 = n * v2;
+  i2 = -n * i1;
+  annotation(icon = "transformer", label = n, domain = "electrical");
+end IdealTransformer;
+
 model EMF "Electromotive force: an ideal DC machine between a circuit and a shaft"
   Pin p, n;
   RotFlange flange;
@@ -253,6 +290,21 @@ equation
   flange.s = s_ref;
   annotation(icon = "position_source", domain = "translational");
 end Position;
+
+model SpeedSource "Moves a flange at the speed of a signal, followed through a first-order filter of cut-off f_crit (so that the load's acceleration is known)"
+  Flange flange;
+  input Real v_ref(unit = "m/s") "Speed";
+  parameter Real f_crit(unit = "Hz") = 50 "Cut-off frequency of the speed's filter";
+  parameter Real s0(unit = "m") = 0 "Initial position";
+  parameter Real v0(unit = "m/s") = 0 "Initial speed";
+  Real s(unit = "m", start = s0, stateSelect = StateSelect.prefer) "Position";
+  Real v(unit = "m/s", start = v0, stateSelect = StateSelect.prefer) "Speed";
+equation
+  s = flange.s;
+  v = der(s);
+  der(v) = (v_ref - v) * 2 * 3.141592653589793 * f_crit;
+  annotation(icon = "speed_source", domain = "translational");
+end SpeedSource;
 
 model HardStop "End stops: a stiff spring and damper push back while the flange is beyond them"
   Flange flange;
@@ -370,6 +422,21 @@ equation
   tau = d * (der(flange_b.phi) - der(flange_a.phi));
   annotation(icon = "rotational_damper", label = d, domain = "rotational");
 end RotationalDamper;
+
+model AngularSpeedSource "Turns a flange at the angular speed of a signal, followed through a first-order filter of cut-off f_crit (an ideal speed-controlled motor)"
+  RotFlange flange;
+  input Real w_ref(unit = "rad/s") "Angular speed";
+  parameter Real f_crit(unit = "Hz") = 50 "Cut-off frequency of the speed's filter";
+  parameter Real phi0(unit = "rad") = 0 "Initial angle";
+  parameter Real w0(unit = "rad/s") = 0 "Initial angular speed";
+  Real phi(unit = "rad", start = phi0, stateSelect = StateSelect.prefer) "Angle";
+  Real w(unit = "rad/s", start = w0, stateSelect = StateSelect.prefer) "Angular speed";
+equation
+  phi = flange.phi;
+  w = der(phi);
+  der(w) = (w_ref - w) * 2 * 3.141592653589793 * f_crit;
+  annotation(icon = "angular_speed_source", domain = "rotational");
+end AngularSpeedSource;
 
 model Torque "Torque on a flange, from a signal"
   RotFlange flange;

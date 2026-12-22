@@ -701,12 +701,12 @@ pub fn register(it: &mut Interpreter) {
     pdepe::register(it);
     it.register(
         "importmodelica",
-        "importmodelica(\"circuit.mo\", \"circuit.nsim\") — read a Modelica model built from Standard Library components\n  (electrical, translational, rotational, thermal, sensors, a few signal sources) joined by connect equations,\n  and write it as a Numera block model. Its parameters become the model's init code.",
+        "importmodelica(\"circuit.mo\", \"circuit.nsim\") — read a Modelica model built from Standard Library components\n  (electrical, translational, rotational, thermal, sensors, a few signal sources) joined by connect equations,\n  and write it as a Numera block model. Its parameters become the model's init code; models of the other .mo files\n  in its folder can be its components or bases.",
         |_, a, _| {
             let src = a.first().ok_or_else(|| Error::msg("missing Modelica file"))?.as_str()?.to_string();
             let out = a.get(1).ok_or_else(|| Error::msg("missing model file to write"))?.as_str()?.to_string();
-            let text = std::fs::read_to_string(&src).map_err(|e| Error::msg(format!("cannot read {src}: {e}")))?;
-            let json = physical::modelica::import(&text).map_err(|e| Error::msg(format!("{src}: {e}")))?;
+            // the other .mo files in its folder may hold models it uses or extends
+            let json = physical::modelica::import_file(std::path::Path::new(&src), None).map_err(|e| Error::msg(format!("{src}: {e}")))?;
             library::write_document(&out, &json).map_err(Error::msg)?;
             Ok(vec![])
         },
