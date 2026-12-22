@@ -55,7 +55,7 @@ pub struct Chunks {
     path: PathBuf,
 }
 
-fn is_parquet(path: &Path) -> bool {
+pub(crate) fn is_parquet(path: &Path) -> bool {
     path.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "parquet" | "pq"))
 }
 
@@ -63,6 +63,11 @@ impl Chunks {
     /// `read_cols`: the columns to read from disk (Parquet); `select`: the columns of
     /// each chunk handed on.
     pub fn open(path: &Path, size: usize, read_cols: Option<&[String]>, select: Option<Vec<String>>) -> Result<Chunks> {
+        Self::open_groups(path, size, read_cols, select, None)
+    }
+
+    /// As [`Chunks::open`], reading only these Parquet row groups (all when None).
+    pub fn open_groups(path: &Path, size: usize, read_cols: Option<&[String]>, select: Option<Vec<String>>, row_groups: Option<Vec<usize>>) -> Result<Chunks> {
         let file = File::open(path).map_err(|e| {
             Error::msg(format!("cannot open \"{}\": {e}", path.display()))
                 .hint(format!("paths are relative to the working directory ({})", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()))
@@ -76,6 +81,10 @@ impl Chunks {
                     let mask = ProjectionMask::roots(b.parquet_schema(), idx);
                     b.with_projection(mask)
                 }
+                None => b,
+            };
+            let b = match row_groups {
+                Some(g) => b.with_row_groups(g),
                 None => b,
             };
             Source::Parquet(b.with_batch_size(size).build().map_err(|e| io_err("cannot read the Parquet file", e))?)

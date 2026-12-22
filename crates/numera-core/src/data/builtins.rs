@@ -100,6 +100,45 @@ fn to_column(v: &Value) -> Result<Column> {
     }
 }
 
+/// `table(id, g)` and `table(x, y, "VariableNames", names)`, MATLAB's forms; None for
+/// Numera's name/value pairs, `table("x", [1 2 3])`. MATLAB's form is chosen when the first
+/// argument is a variable or not text, or when "VariableNames" is given.
+fn matlab_table(it: &Interpreter, a: &[Value]) -> Result<Option<Table>> {
+    let opt = a.len().checked_sub(2).filter(|&k| a[k].text().is_some_and(|t| t.eq_ignore_ascii_case("VariableNames")));
+    let matlab = opt.is_some() || it.input_name(0).is_some() || a.first().is_some_and(|v| v.text().is_none());
+    if !matlab || a.is_empty() {
+        return Ok(None);
+    }
+    let values = &a[..opt.unwrap_or(a.len())];
+    let names: Vec<String> = match opt {
+        Some(k) => {
+            let n: Vec<String> = match &a[k + 1] {
+                Value::Str(s) | Value::Char(s) => vec![s.clone()],
+                Value::Strs(s) => s.data.clone(),
+                Value::Cell(c) => c.data.iter().map(|v| v.text().map(String::from).ok_or_else(|| Error::msg("VariableNames must be text"))).collect::<Result<_>>()?,
+                _ => return Err(Error::msg("VariableNames must be text, e.g. [\"a\" \"b\"]")),
+            };
+            if n.len() != values.len() {
+                return Err(Error::msg(format!("{} VariableNames for {} columns", n.len(), values.len())));
+            }
+            n
+        }
+        None => (0..values.len()).map(|k| it.input_name(k).map(String::from).unwrap_or_else(|| format!("Var{}", k + 1))).collect(),
+    };
+    let mut cols = Vec::new();
+    for (v, name) in values.iter().zip(&names) {
+        cols.push(match v {
+            // in MATLAB's form one text is one value
+            Value::Str(s) | Value::Char(s) => Column::Str(vec![s.clone()]),
+            Value::Cell(c) if c.rows == 1 || c.cols == 1 => Column::Str(
+                c.data.iter().map(|v| v.text().map(String::from).ok_or_else(|| Error::msg(format!("column `{name}`: a cell column must hold text")))).collect::<Result<_>>()?,
+            ),
+            v => to_column(v).map_err(|e| Error { message: format!("column `{name}`: {}", e.message), ..e })?,
+        });
+    }
+    Ok(Some(Table::new(names, cols)?))
+}
+
 fn read_file(path: &str) -> Result<String> {
     std::fs::read_to_string(path).map_err(|e| {
         Error::msg(format!("cannot read \"{path}\": {e}")).hint(format!(
@@ -274,8 +313,11 @@ pub fn register(it: &mut Interpreter) {
     });
     it.register(
         "table",
-        "table(\"name1\", values1, \"name2\", values2, ...) — a table from columns.\n  Values are vectors (numeric columns) or comma-separated strings (text columns), e.g. table(\"city\", \"Oslo,Rome\", \"t\", [3 18]).",
-        |_, a, _| {
+        "table(\"name1\", values1, \"name2\", values2, ...) — a table from columns.\n  Values are vectors (numeric columns) or comma-separated strings (text columns), e.g. table(\"city\", \"Oslo,Rome\", \"t\", [3 18]).\n  table(id, g) as in MATLAB: one column per variable, named after it (Var1, Var2, … for expressions);\n  table(x, y, \"VariableNames\", [\"a\" \"b\"]) names them.",
+        |it, a, _| {
+            if let Some(t) = matlab_table(it, &a)? {
+                return table_val(t);
+            }
             if a.len() % 2 != 0 {
                 return Err(Error::msg("give columns as name/value pairs").hint("table(\"x\", [1 2 3], \"y\", [4 5 6])"));
             }

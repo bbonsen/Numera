@@ -809,6 +809,55 @@ fn register_solvers_and_builders(it: &mut Interpreter) {
         }
         Ok(vec![Value::Num(h)])
     });
+    it.register(
+        "pascal",
+        "P = pascal(n) — n×n Pascal matrix, P(i, j) = nchoosek(i + j - 2, j - 1): symmetric and positive definite, det(P) = 1.\n  pascal(n, 1): its lower-triangular Cholesky factor with alternating column signs (P*P = I); pascal(n, 2): that factor turned\n  (rot90(pascal(n, 1), 3), negated for even n), a cube root of the identity",
+        |_, a, _| {
+            let n = arg(&a, 0)?.as_scalar()?;
+            if n < 0.0 || n.fract() != 0.0 {
+                return Err(Error::msg("pascal needs a non-negative whole number"));
+            }
+            let k = match a.get(1) {
+                Some(v) => v.as_scalar()?,
+                None => 0.0,
+            };
+            if ![0.0, 1.0, 2.0].contains(&k) {
+                return Err(Error::msg("the second argument of pascal is 0, 1 or 2"));
+            }
+            let n = n as usize;
+            let mut p = Matrix::zeros(n, n);
+            if k == 0.0 {
+                // each entry is the sum of the one above and the one to the left
+                for i in 0..n {
+                    for j in 0..n {
+                        let v = if i == 0 || j == 0 { 1.0 } else { p.get(i - 1, j) + p.get(i, j - 1) };
+                        p.set(i, j, v);
+                    }
+                }
+                return Ok(vec![Value::Num(p)]);
+            }
+            // L(i, j) = (-1)^j * nchoosek(i, j), from Pascal's rule
+            for i in 0..n {
+                p.set(i, 0, 1.0);
+                for j in 1..=i {
+                    let v = if j == i { if j.is_multiple_of(2) { 1.0 } else { -1.0 } } else { p.get(i - 1, j) - p.get(i - 1, j - 1) };
+                    p.set(i, j, v);
+                }
+            }
+            if k == 2.0 {
+                // rot90(L, 3): out(i, j) = L(n - 1 - j, i)
+                let mut r = Matrix::zeros(n, n);
+                let sign = if n.is_multiple_of(2) { -1.0 } else { 1.0 };
+                for i in 0..n {
+                    for j in 0..n {
+                        r.set(i, j, sign * p.get(n - 1 - j, i));
+                    }
+                }
+                p = r;
+            }
+            Ok(vec![Value::Num(p)])
+        },
+    );
     it.register("magic", "M = magic(n) — n×n magic square: rows, columns and both diagonals sum to n*(n^2 + 1)/2 (n >= 3)", |_, a, _| {
         let n = arg(&a, 0)?.as_scalar()?;
         if n < 0.0 || n.fract() != 0.0 {

@@ -5,8 +5,8 @@
 //! limits are about 20 times today's time in a debug build, so a slow CI machine passes.
 //! Times are printed: `cargo test --test benchmarks -- --nocapture` shows them.
 //!
-//! Cell and struct growth are still quadratic (GP-1): their sizes are kept small here, and
-//! their limits should come down when GP-1 is fixed.
+//! Cell growth has been linear since GP-1. Growing a struct array one element at a time
+//! (`s(k).a = v`) is still quadratic, so its size is kept small; raise it when that is fixed.
 
 use numera_core::Interpreter;
 use std::time::{Duration, Instant};
@@ -34,8 +34,14 @@ fn element_assignment() {
 
 #[test]
 fn cell_growth() {
-    // 1,500 elements; about 0.2 s in a debug build (quadratic, GP-1)
-    bench("cell growth", "c = {}; for k = 1:1500, c{end + 1} = k; end; if numel(c) ~= 1500 || c{1500} ~= 1500, error(\"wrong cell\"); end", 5.0);
+    // 20,000 elements; about 0.02 s in a debug build (it took 0.2 s for 1,500 before GP-1)
+    bench("cell growth", "c = {}; for k = 1:20000, c{end + 1} = k; end; if numel(c) ~= 20000 || c{20000} ~= 20000, error(\"wrong cell\"); end", 1.0);
+}
+
+#[test]
+fn struct_growth() {
+    // 1,000 elements; about 0.25 s in a debug build (still quadratic)
+    bench("struct growth", "s = struct(\"a\", {}); for k = 1:1000, s(end + 1).a = k; end; if numel(s) ~= 1000 || s(1000).a ~= 1000, error(\"wrong struct\"); end", 5.0);
 }
 
 #[test]

@@ -21,6 +21,7 @@ use numera_core::data::{no_options, register_format, register_var_format, Column
 pub mod geojson;
 pub mod georaster;
 pub mod lazy;
+pub mod lazytable;
 pub mod hdf5;
 pub mod images;
 pub mod json;
@@ -40,6 +41,7 @@ pub fn register(it: &mut Interpreter) {
     geojson::register(it);
     georaster::register(it);
     lazy::register(it);
+    lazytable::register(it);
     json::register(it);
     // map tiles (addCustomBasemap) are decoded here, where the image formats are
     numera_core::plot::geo::tiles::set_decoder(|p| {
