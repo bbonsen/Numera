@@ -430,7 +430,8 @@ Charts can also have **junctions** (`"junctions": [{"name": "j1"}]`): a transiti
 to `j1` and segments from `j1` to states, each with a guard and an action, make an if / elseif /
 else, taken only when a whole path reaches a state. **Graphical functions**
 (`"functions": [{"name": "sat", "inputs": ["x"], "outputs": ["y"], "junctions": […],
-"transitions": […]}]`) are flows of junctions that actions and guards call as `y = sat(u)`.
+"transitions": […]}]`) are flows of junctions that actions and guards call as `y = sat(u)`; they
+also read the chart's inputs, outputs and variables (without changing them).
 **Vector data**: `"sizes": {"u": 3}` makes input or output `u` a vector, and a variable or
 parameter with a vector value is one; the code indexes them as `u(k)`.
 
