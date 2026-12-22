@@ -17,6 +17,7 @@ use crate::algebra::{cancel, expand, expand_poly, simplify, subs, subs_many};
 use crate::calculus::{diff, diff_n, integrate};
 use crate::expr::{Expr, Node};
 use crate::matrix::SymMatrix;
+use crate::num::Num;
 
 /// The solutions for one unknown function.
 #[derive(Clone, Debug)]
@@ -333,15 +334,7 @@ fn log_sum_basis(e: &Expr, t: &Expr) -> Option<Expr> {
     let rest = poly(&subs_many(&g, &zero))?;
     // one scale for everything: integer coefficients without a common factor
     let all: Vec<Num> = cs.iter().chain(std::iter::once(&rest)).flat_map(|u| u.0.clone()).filter(|c| !c.is_zero()).collect();
-    let mut den = 1i128;
-    let mut num = 0i128;
-    for c in &all {
-        den = den / crate::num::gcd(den, c.denom()) * c.denom();
-    }
-    for c in &all {
-        num = crate::num::gcd(num, c.mul(Num::int(den)).numer());
-    }
-    let k = Num::rat(den, num.max(1));
+    let k = crate::num::content(&all).recip();
     let mut used = vec![false; logs.len()];
     let mut parts = Vec::new();
     for i in 0..logs.len() {
@@ -349,7 +342,7 @@ fn log_sum_basis(e: &Expr, t: &Expr) -> Option<Expr> {
             continue;
         }
         used[i] = true;
-        let ci = cs[i].scale(k);
+        let ci = cs[i].scale(k.clone());
         let (content, mut p) = ci.primitive();
         let negative = content.is_negative();
         let content = content.abs();
@@ -408,12 +401,11 @@ fn basis_form(e: &Expr) -> Expr {
     };
     if let Node::Add(v) = e.node() {
         // integer coefficients: t^2 - 1/2 → 2*t^2 - 1
-        let mut den = 1i128;
+        let mut den = Num::ONE;
         for x in v {
-            let d = x.split_coeff().0.denom();
-            den = den / crate::num::gcd(den, d) * d;
+            den = den.lcm(x.split_coeff().0.denom());
         }
-        let e = if den > 1 { expand_poly(&(Expr::int(den) * e.clone())) } else { e.clone() };
+        let e = if !den.is_one() { expand_poly(&(Expr::num(den) * e.clone())) } else { e.clone() };
         if e.terms().iter().all(|x| x.is_negative_term()) {
             return e.neg();
         }

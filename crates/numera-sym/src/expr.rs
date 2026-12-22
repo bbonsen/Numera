@@ -244,7 +244,7 @@ impl Ord for Expr {
             return ra.cmp(&rb);
         }
         match (self.node(), o.node()) {
-            (Node::Num(a), Node::Num(b)) => a.cmp_value(*b).then_with(|| a.is_exact().cmp(&b.is_exact())),
+            (Node::Num(a), Node::Num(b)) => a.cmp_value(b.clone()).then_with(|| a.is_exact().cmp(&b.is_exact())),
             (Node::Big(a), Node::Big(b)) => a.cmp_value(b),
             (Node::Num(a), Node::Big(b)) => a.to_f64().partial_cmp(&b.to_f64()).unwrap_or(Ordering::Equal).then(Ordering::Less),
             (Node::Big(a), Node::Num(b)) => a.to_f64().partial_cmp(&b.to_f64()).unwrap_or(Ordering::Equal).then(Ordering::Greater),
@@ -377,7 +377,7 @@ impl Expr {
 
     pub fn as_num(&self) -> Option<Num> {
         match self.node() {
-            Node::Num(n) => Some(*n),
+            Node::Num(n) => Some(n.clone()),
             _ => None,
         }
     }
@@ -471,11 +471,11 @@ impl Expr {
     /// Split into a numeric coefficient and the rest: `-3x²y → (-3, x²y)`.
     pub fn split_coeff(&self) -> (Num, Expr) {
         match self.node() {
-            Node::Num(n) => (*n, Expr::one()),
+            Node::Num(n) => (n.clone(), Expr::one()),
             Node::Mul(v) => match v[0].node() {
                 Node::Num(n) => {
                     let rest = if v.len() == 2 { v[1].clone() } else { intern(Node::Mul(v[1..].to_vec())) };
-                    (*n, rest)
+                    (n.clone(), rest)
                 }
                 _ => (Num::ONE, self.clone()),
             },
@@ -524,7 +524,7 @@ impl Expr {
         while let Some(a) = stack.pop() {
             match a.node() {
                 Node::Add(v) => stack.extend(v.iter().rev().cloned()),
-                Node::Num(n) => num = num.add(*n),
+                Node::Num(n) => num = num.add(n.clone()),
                 Node::Big(b) => big = Some(big.map_or_else(|| (**b).clone(), |s| s.add(b))),
                 _ => {
                     let (c, rest) = a.split_coeff();
@@ -540,11 +540,11 @@ impl Expr {
         }
         let mut terms: Vec<Expr> = Vec::new();
         for rest in order {
-            let c = coef[&rest];
+            let c = &coef[&rest];
             if c.is_zero() && c.is_exact() {
                 continue;
             }
-            terms.push(with_coeff(c, &rest));
+            terms.push(with_coeff(c.clone(), &rest));
         }
         if let Some(b) = big {
             let s = b.add(&num_to_big(num, b.prec()));
@@ -582,7 +582,7 @@ impl Expr {
         while let Some(a) = stack.pop() {
             match a.node() {
                 Node::Mul(v) => stack.extend(v.iter().rev().cloned()),
-                Node::Num(n) => num = num.mul(*n),
+                Node::Num(n) => num = num.mul(n.clone()),
                 Node::Big(b) => big = Some(big.map_or_else(|| (**b).clone(), |s| s.mul(b))),
                 _ => {
                     let (b, e) = a.base_exp();
@@ -609,7 +609,7 @@ impl Expr {
             // a factor seen once is already canonical: keep it as it came
             let p = if merged { Expr::pow(b, e) } else { first.remove(&b).unwrap() };
             match p.node() {
-                Node::Num(n) => num = num.mul(*n),
+                Node::Num(n) => num = num.mul(n.clone()),
                 Node::Mul(_) => {
                     again = true;
                     factors.push(p)
@@ -643,7 +643,7 @@ impl Expr {
         // a number times a single sum distributes: 2*(x + 1) → 2x + 2
         if factors.len() == 1 && !num.is_one() && num.is_exact() {
             if let Node::Add(ts) = factors[0].node() {
-                return Expr::add(ts.iter().map(|t| with_coeff(num, t)).collect());
+                return Expr::add(ts.iter().map(|t| with_coeff(num.clone(), t)).collect());
             }
         }
         if factors.is_empty() {
@@ -673,12 +673,12 @@ impl Expr {
         }
         match (b.node(), e.node()) {
             (Node::Big(x), Node::Num(n)) => {
-                if let Some(r) = x.pow(&num_to_big(*n, x.prec())) {
+                if let Some(r) = x.pow(&num_to_big(n.clone(), x.prec())) {
                     return Expr::big(r);
                 }
             }
             (Node::Num(x), Node::Big(n)) => {
-                if let Some(r) = num_to_big(*x, n.prec()).pow(n) {
+                if let Some(r) = num_to_big(x.clone(), n.prec()).pow(n) {
                     return Expr::big(r);
                 }
             }
@@ -688,7 +688,7 @@ impl Expr {
                 }
             }
             (Node::Const(Const::E), Node::Big(n)) => return Expr::big(n.exp()),
-            (Node::Num(x), Node::Num(n)) => return num_pow(*x, *n),
+            (Node::Num(x), Node::Num(n)) => return num_pow(x.clone(), n.clone()),
             (Node::Const(Const::I), Node::Num(n)) if n.is_integer() => {
                 return match n.as_integer().unwrap().rem_euclid(4) {
                     0 => Expr::one(),
@@ -732,11 +732,11 @@ impl Expr {
             (Node::Pow(b2, e2), Node::Num(n)) if n.is_integer() => {
                 return Expr::pow(b2.clone(), Expr::mul(vec![e2.clone(), e.clone()]));
             }
-            (Node::Pow(b2, e2), Node::Num(n)) if e2.as_num().is_some_and(|m| m.is_integer() && m.numer() % 2 == 1) && n.is_exact() => {
+            (Node::Pow(b2, e2), Node::Num(n)) if e2.as_num().is_some_and(|m| m.is_odd()) && n.is_exact() => {
                 // (x^3)^(1/3) → x is only valid for odd outer roots of odd powers on the reals;
                 // keep it simple: combine when the result exponent is an integer and odd root.
-                let prod = e2.as_num().unwrap().mul(*n);
-                if n.denom() % 2 == 1 {
+                let prod = e2.as_num().unwrap().mul(n);
+                if n.denom().is_odd() {
                     return Expr::pow(b2.clone(), Expr::num(prod));
                 }
             }
@@ -748,7 +748,7 @@ impl Expr {
                 if let Node::Num(c) = v[0].node() {
                     if !c.is_negative() {
                         let rest = Expr::mul(v[1..].to_vec());
-                        return Expr::mul(vec![num_pow(*c, *n), Expr::pow(rest, e.clone())]);
+                        return Expr::mul(vec![num_pow(c.clone(), n.clone()), Expr::pow(rest, e.clone())]);
                     }
                 }
             }
@@ -824,7 +824,9 @@ fn num_pow(x: Num, n: Num) -> Expr {
         return if n.is_negative() { Expr::float(f64::INFINITY) } else { Expr::zero() };
     }
     // n = p/q, q > 1
-    let (p, q) = (n.numer(), n.denom());
+    let (Some(p), Some(q)) = (n.numer().as_integer(), n.denom().as_integer()) else {
+        return intern(Node::Pow(Expr::num(x), Expr::num(n)));
+    };
     if q > 64 {
         return intern(Node::Pow(Expr::num(x), Expr::num(n)));
     }
@@ -844,24 +846,24 @@ fn num_pow(x: Num, n: Num) -> Expr {
     let k = n.floor().unwrap();
     let r = p - k * q; // 0 < r < q
     let whole = x.powi(k as i64);
-    let root_of = |m: i128| -> (Num, i128) {
+    let root_of = |m: Num| -> (Num, Num) {
         // m^(r/q) = a^r · rest^(r/q), rest without q-th powers
-        if let Some(rt) = crate::num::exact_root(m, q as u32) {
-            return (Num::int(rt).powi(r as i64), 1);
+        if let Some(rt) = m.exact_root(q as u32) {
+            return (rt.powi(r as i64), Num::ONE);
         }
-        let (a, rest) = crate::num::extract_power(m, q as u32);
-        (Num::int(a).powi(r as i64), rest)
+        let (a, rest) = crate::num::extract_power(&m, q as u32);
+        (a.powi(r as i64), rest)
     };
     let (an, rn) = root_of(x.numer());
     let (ad, rd) = root_of(x.denom());
     let coef = whole.mul(an).div(ad);
     let frac = Expr::num(Num::rat(r, q));
     let mut fs = vec![Expr::num(coef)];
-    if rn != 1 {
-        fs.push(intern(Node::Pow(Expr::int(rn), frac.clone())));
+    if !rn.is_one() {
+        fs.push(intern(Node::Pow(Expr::num(rn), frac.clone())));
     }
-    if rd != 1 {
-        fs.push(intern(Node::Pow(Expr::int(rd), Expr::num(Num::rat(-r, q)))));
+    if !rd.is_one() {
+        fs.push(intern(Node::Pow(Expr::num(rd), Expr::num(Num::rat(-r, q)))));
     }
     if fs.len() == 1 {
         return fs.pop().unwrap();
@@ -874,11 +876,12 @@ fn trig_at(f: Func, k: Num) -> Option<Expr> {
     if !k.is_exact() {
         return None;
     }
-    let (p, q) = (k.numer(), k.denom());
+    let q = k.denom().as_integer()?;
     if ![1, 2, 3, 4, 6].contains(&q) {
         return None;
     }
-    // angle in twelfths of π, reduced to [0, 24)
+    // angle in twelfths of π, reduced to [0, 24) (the numerator taken modulo 2q first)
+    let p = k.numer().rem_int(Num::int(2 * q))?.as_integer()?;
     let t = (p * (12 / q)).rem_euclid(24);
     let s3 = Expr::int(3).sqrt();
     let s2 = Expr::int(2).sqrt();
@@ -918,6 +921,14 @@ pub fn num_to_big(n: Num, prec: u32) -> BigFloat {
                 b.with_prec(prec)
             } else {
                 b.div(&BigFloat::from_int(q, prec + 5)).unwrap().with_prec(prec)
+            }
+        }
+        Num::Big(r) => {
+            let b = BigFloat::parse(&r.num.to_string(), prec + 5).unwrap();
+            if r.is_integer() {
+                b.with_prec(prec)
+            } else {
+                b.div(&BigFloat::parse(&r.den.to_string(), prec + 5).unwrap()).unwrap().with_prec(prec)
             }
         }
         Num::Float(x) => BigFloat::from_f64(x, prec),
@@ -1057,7 +1068,7 @@ fn fun_rules(f: Func, a: &Expr) -> Option<Expr> {
             };
             for k in lo..=hi {
                 let t = Num::rat(k, 12);
-                if trig_at(base, t).as_ref() == Some(a) {
+                if trig_at(base, t.clone()).as_ref() == Some(a) {
                     return Some(Expr::num(t) * Expr::pi());
                 }
             }

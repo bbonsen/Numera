@@ -257,7 +257,7 @@ pub fn evalf(e: &Expr) -> Expr {
 pub fn vpa(e: &Expr, d: u32) -> Expr {
     use crate::bigfloat::BigFloat;
     match e.node() {
-        Node::Num(n) => Expr::big(crate::expr::num_to_big(*n, d)),
+        Node::Num(n) => Expr::big(crate::expr::num_to_big(n.clone(), d)),
         Node::Big(b) => Expr::big(b.with_prec(d)),
         Node::Const(crate::expr::Const::Pi) => Expr::big(BigFloat::pi(d)),
         Node::Const(crate::expr::Const::E) => Expr::big(BigFloat::from_int(1, d).exp()),

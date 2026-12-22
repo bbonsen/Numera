@@ -67,7 +67,7 @@ fn lcm(a: &Mono, b: &Mono) -> Mono {
 fn sub_mul(order: Order, p: &Poly, c: Num, m: &Mono, q: &Poly) -> Poly {
     let mut v = p.clone();
     for (k, d) in q {
-        v.push((k.iter().zip(m).map(|(x, y)| x + y).collect(), c.mul(*d).neg()));
+        v.push((k.iter().zip(m).map(|(x, y)| x + y).collect(), c.mul(d.clone()).neg()));
     }
     normalise(order, v)
 }
@@ -75,27 +75,21 @@ fn sub_mul(order: Order, p: &Poly, c: Num, m: &Mono, q: &Poly) -> Poly {
 /// Integer coefficients without common factor and a positive leading coefficient (keeps
 /// the numbers small: monic polynomials pile up denominators).
 fn monic(p: &Poly) -> Poly {
-    let mut den = 1i128;
-    let mut num = 0i128;
-    for (_, c) in p {
-        if !c.is_exact() {
-            return p.clone();
-        }
-        den = den / crate::num::gcd(den, c.denom()) * c.denom();
-        num = crate::num::gcd(num, c.numer());
+    if !p.iter().all(|(_, c)| c.is_exact()) {
+        return p.clone();
     }
-    let mut k = Num::rat(den, num.max(1));
+    let mut k = crate::num::content(p.iter().map(|(_, c)| c)).recip();
     if p[0].1.is_negative() {
         k = k.neg();
     }
-    p.iter().map(|(m, c)| (m.clone(), c.mul(k))).collect()
+    p.iter().map(|(m, c)| (m.clone(), c.mul(&k))).collect()
 }
 
 /// `a·p − b·m·q`.
 fn comb(order: Order, a: Num, p: &Poly, b: Num, m: &Mono, q: &Poly) -> Poly {
-    let mut v: Vec<(Mono, Num)> = p.iter().map(|(k, c)| (k.clone(), c.mul(a))).collect();
+    let mut v: Vec<(Mono, Num)> = p.iter().map(|(k, c)| (k.clone(), c.mul(a.clone()))).collect();
     for (k, d) in q {
-        v.push((k.iter().zip(m).map(|(x, y)| x + y).collect(), d.mul(b).neg()));
+        v.push((k.iter().zip(m).map(|(x, y)| x + y).collect(), d.mul(&b).neg()));
     }
     normalise(order, v)
 }
@@ -113,15 +107,16 @@ fn reduce(order: Order, p: &Poly, g: &[Poly]) -> Result<Poly, String> {
             Some(q) => {
                 // fraction-free: lc(q)·p − lc(p)·m·q, then the common content removed
                 let m: Mono = lm.iter().zip(&q[0].0).map(|(x, y)| x - y).collect();
-                let g = Num::int(crate::num::gcd(lc.numer(), q[0].1.numer()).max(1));
-                let (a, b) = (q[0].1.div(g), lc.div(g));
-                rem = rem.into_iter().map(|(k, c)| (k, c.mul(a))).collect();
+                let g = lc.numer().gcd(q[0].1.numer());
+                let g = if g.is_zero() { Num::ONE } else { g };
+                let (a, b) = (q[0].1.div(&g), lc.div(g));
+                rem = rem.into_iter().map(|(k, c)| (k, c.mul(&a))).collect();
                 p = comb(order, a, &p, b, &m, q);
                 let all: Poly = normalise(order, rem.iter().chain(p.iter()).cloned().collect());
                 if !all.is_empty() {
-                    let k = monic(&all)[0].1.div(all[0].1);
-                    rem = rem.into_iter().map(|(m, c)| (m, c.mul(k))).collect();
-                    p = p.into_iter().map(|(m, c)| (m, c.mul(k))).collect();
+                    let k = monic(&all)[0].1.div(all[0].1.clone());
+                    rem = rem.into_iter().map(|(m, c)| (m, c.mul(&k))).collect();
+                    p = p.into_iter().map(|(m, c)| (m, c.mul(&k))).collect();
                 }
             }
             None => {
@@ -138,7 +133,7 @@ fn spoly(order: Order, f: &Poly, g: &Poly) -> Poly {
     let mf: Mono = l.iter().zip(&f[0].0).map(|(x, y)| x - y).collect();
     let mg: Mono = l.iter().zip(&g[0].0).map(|(x, y)| x - y).collect();
     let a = sub_mul(order, &Vec::new(), g[0].1.neg(), &mf, f);
-    sub_mul(order, &a, f[0].1, &mg, g)
+    sub_mul(order, &a, f[0].1.clone(), &mg, g)
 }
 
 fn buchberger(order: Order, input: Vec<Poly>) -> Result<Vec<Poly>, String> {
@@ -238,20 +233,14 @@ fn names(vars: &[Expr]) -> String {
 
 /// Primitive integer coefficients with a positive leading coefficient.
 fn to_expr(p: &Poly, vars: &[Expr]) -> Expr {
-    let mut den = 1i128;
-    let mut num = 0i128;
-    for (_, c) in p {
-        den = den / crate::num::gcd(den, c.denom()) * c.denom();
-        num = crate::num::gcd(num, c.numer());
-    }
-    let mut k = Num::rat(den, num.max(1));
+    let mut k = crate::num::content(p.iter().map(|(_, c)| c)).recip();
     if p.first().is_some_and(|(_, c)| c.is_negative()) {
         k = k.neg();
     }
     Expr::add(
         p.iter()
             .map(|(m, c)| {
-                let mut f = vec![Expr::num(c.mul(k))];
+                let mut f = vec![Expr::num(c.mul(&k))];
                 for (v, &e) in vars.iter().zip(m) {
                     if e > 0 {
                         f.push(v.powi(e as i128));
@@ -275,7 +264,7 @@ fn nf(p: &Poly, g: &[Poly]) -> Result<Poly, String> {
         match g.iter().find(|q| divides(&q[0].0, &lm)) {
             Some(q) => {
                 let m: Mono = lm.iter().zip(&q[0].0).map(|(x, y)| x - y).collect();
-                p = sub_mul(Order::GRevLex, &p, lc.div(q[0].1), &m, q);
+                p = sub_mul(Order::GRevLex, &p, lc.div(q[0].1.clone()), &m, q);
             }
             None => {
                 rem.push((lm, lc));
@@ -315,11 +304,11 @@ fn fglm(g: &[Poly], n: usize) -> Result<Vec<Poly>, String> {
         let mut combo: BTreeMap<usize, Num> = BTreeMap::new();
         combo.insert(idx, Num::ONE);
         for (rv, rc, piv) in &rows {
-            let Some(&c) = v.get(piv) else { continue };
-            let k = c.div(rv[piv]);
+            let Some(c) = v.get(piv) else { continue };
+            let k = c.div(rv[piv].clone());
             for (key, x) in rv {
                 let e = v.entry(key.clone()).or_insert(Num::ZERO);
-                *e = e.sub(k.mul(*x));
+                *e = e.sub(k.mul(x.clone()));
                 if !e.is_exact() {
                     return Err("the Gröbner basis computation grows too large".into());
                 }
@@ -327,16 +316,16 @@ fn fglm(g: &[Poly], n: usize) -> Result<Vec<Poly>, String> {
             v.retain(|_, x| !x.is_zero());
             for (i, x) in rc {
                 let e = combo.entry(*i).or_insert(Num::ZERO);
-                *e = e.sub(k.mul(*x));
+                *e = e.sub(k.mul(x.clone()));
             }
             combo.retain(|_, x| !x.is_zero());
         }
         if v.is_empty() {
             // m + Σ c_i·stairs_i = 0: a new lex basis polynomial with leading monomial m
-            let mut p: Vec<(Mono, Num)> = vec![(m.clone(), combo[&idx])];
+            let mut p: Vec<(Mono, Num)> = vec![(m.clone(), combo[&idx].clone())];
             for (i, c) in &combo {
                 if *i != idx {
-                    p.push((stairs[*i].clone(), *c));
+                    p.push((stairs[*i].clone(), c.clone()));
                 }
             }
             lex.push(monic(&normalise(Order::Lex, p)));

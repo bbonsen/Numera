@@ -114,8 +114,8 @@ fn irreducible_roots(f: &UPoly) -> Vec<Expr> {
     let c = &f.0;
     match f.deg() {
         0 => vec![],
-        1 => vec![n(c[0].neg().div(c[1]))],
-        2 => quadratic(&n(c[2]), &n(c[1]), &n(c[0])),
+        1 => vec![n(c[0].neg().div(c[1].clone()))],
+        2 => quadratic(&n(c[2].clone()), &n(c[1].clone()), &n(c[0].clone())),
         3 => cubic(f),
         4 => quartic(f).unwrap_or_else(|| f.roots().into_iter().map(complex_expr).collect()),
         _ => f.roots().into_iter().map(complex_expr).collect(),
@@ -135,19 +135,19 @@ fn cbrt(a: &Expr) -> Expr {
 /// Cardano's formula (one real root) or the trigonometric form (three real roots).
 fn cubic(f: &UPoly) -> Vec<Expr> {
     let m = f.monic();
-    let (b, c, d) = (m.0[2], m.0[1], m.0[0]);
+    let (b, c, d) = (m.0[2].clone(), m.0[1].clone(), m.0[0].clone());
     let three = Num::int(3);
-    let shift = b.div(three).neg();
-    let p = c.sub(b.mul(b).div(three));
-    let q = Num::int(2).mul(b.powi(3)).div(Num::int(27)).sub(b.mul(c).div(three)).add(d);
-    let disc = q.div(Num::int(2)).powi(2).add(p.div(three).powi(3));
+    let shift = b.div(&three).neg();
+    let p = c.sub(b.clone().mul(&b).div(&three));
+    let q = Num::int(2).mul(b.powi(3)).div(Num::int(27)).sub(b.mul(c).div(&three)).add(d);
+    let disc = q.div(Num::int(2)).powi(2).add(p.div(&three).powi(3));
     if disc.is_negative() {
         // t_k = 2 sqrt(-p/3) cos(acos(3q/(2p) sqrt(-3/p))/3 - 2πk/3)
         let mag = Expr::int(2) * n(p.div(three).neg()).sqrt();
-        let arg = n(Num::int(3).mul(q).div(Num::int(2).mul(p))) * n(Num::int(-3).div(p)).sqrt();
+        let arg = n(Num::int(3).mul(q).div(Num::int(2).mul(&p))) * n(Num::int(-3).div(p)).sqrt();
         let theta = Expr::fun(Func::Acos, arg) / Expr::int(3);
         return (0..3)
-            .map(|k| mag.clone() * Expr::fun(Func::Cos, theta.clone() - Expr::rat(2 * k, 3) * Expr::pi()) + n(shift))
+            .map(|k| mag.clone() * Expr::fun(Func::Cos, theta.clone() - Expr::rat(2 * k, 3) * Expr::pi()) + n(shift.clone()))
             .collect();
     }
     let (u, v) = if p.is_zero() {
@@ -160,19 +160,19 @@ fn cubic(f: &UPoly) -> Vec<Expr> {
     let sum = u.clone() + v.clone();
     let diff = u - v;
     let im = Expr::rat(1, 2) * Expr::int(3).sqrt() * Expr::i() * diff;
-    let re = sum.neg() / Expr::int(2) + n(shift);
+    let re = sum.neg() / Expr::int(2) + n(shift.clone());
     vec![sum + n(shift), re.clone() + im.clone(), re - im]
 }
 
 /// Biquadratic quartics, and Ferrari's method when the resolvent cubic has a rational root.
 fn quartic(f: &UPoly) -> Option<Vec<Expr>> {
     let m = f.monic();
-    let (b, c, d, e) = (m.0[3], m.0[2], m.0[1], m.0[0]);
+    let (b, c, d, e) = (m.0[3].clone(), m.0[2].clone(), m.0[1].clone(), m.0[0].clone());
     let shift = b.div(Num::int(4)).neg();
-    let b2 = b.mul(b);
-    let p = c.sub(Num::rat(3, 8).mul(b2));
-    let q = b2.mul(b).div(Num::int(8)).sub(b.mul(c).div(Num::int(2))).add(d);
-    let r = Num::rat(-3, 256).mul(b2.mul(b2)).add(b2.mul(c).div(Num::int(16))).sub(b.mul(d).div(Num::int(4))).add(e);
+    let b2 = b.clone().mul(&b);
+    let p = c.sub(Num::rat(3, 8).mul(&b2));
+    let q = b2.mul(&b).div(Num::int(8)).sub(b.mul(&c).div(Num::int(2))).add(&d);
+    let r = Num::rat(-3, 256).mul(b2.clone().mul(&b2)).add(b2.mul(c).div(Num::int(16))).sub(b.mul(d).div(Num::int(4))).add(e);
     let mut ys = Vec::new();
     if q.is_zero() {
         // y⁴ + p y² + r = 0
@@ -183,16 +183,16 @@ fn quartic(f: &UPoly) -> Option<Vec<Expr>> {
         }
     } else {
         // resolvent 8m³ + 8p m² + (2p² − 8r) m − q² = 0
-        let res = UPoly::new(vec![q.mul(q).neg(), Num::int(2).mul(p.mul(p)).sub(Num::int(8).mul(r)), Num::int(8).mul(p), Num::int(8)]);
+        let res = UPoly::new(vec![q.clone().mul(&q).neg(), Num::int(2).mul(p.clone().mul(&p)).sub(Num::int(8).mul(r)), Num::int(8).mul(&p), Num::int(8)]);
         let (_, fs) = factor_upoly(&res);
-        let mroot = fs.iter().filter(|(g, _)| g.deg() == 1).map(|(g, _)| g.0[0].neg().div(g.0[1])).find(|v| !v.is_zero())?;
-        let s = n(Num::int(2).mul(mroot)).sqrt();
+        let mroot = fs.iter().filter(|(g, _)| g.deg() == 1).map(|(g, _)| g.0[0].neg().div(g.0[1].clone())).find(|v| !v.is_zero())?;
+        let s = n(Num::int(2).mul(&mroot)).sqrt();
         let base = n(p.div(Num::int(2)).add(mroot));
         let k = n(q) / (Expr::int(2) * s.clone());
         ys.extend(quadratic(&Expr::one(), &s.neg(), &(base.clone() + k.clone())));
         ys.extend(quadratic(&Expr::one(), &s, &(base - k)));
     }
-    Some(ys.into_iter().map(|y| expand(&(y + n(shift)))).collect())
+    Some(ys.into_iter().map(|y| expand(&(y + n(shift.clone())))).collect())
 }
 
 /// Solve `lhs = rhs` by undoing the outermost operation around the single occurrence of `x`.
@@ -229,7 +229,7 @@ fn isolate(lhs: &Expr, rhs: &Expr, x: &Expr) -> Result<Vec<Expr>, String> {
                 return isolate(b, rhs, x);
             }
             let root = Expr::pow(rhs.clone(), k.recip());
-            let even = k.as_num().is_some_and(|q| q.is_integer() && q.numer() % 2 == 0);
+            let even = k.as_num().is_some_and(|q| q.is_even());
             let mut out = isolate(b, &root, x)?;
             if even {
                 out.extend(isolate(b, &root.neg(), x)?);
@@ -344,16 +344,29 @@ pub fn solve_system(eqs: &[Expr], vars: &[Expr]) -> Result<Vec<Vec<Expr>>, Strin
             return Err("the system has infinitely many solutions (they form a curve or a surface); add independent equations or solve for fewer unknowns".into())
         }
         // a lexicographic basis is triangular: solved from the last unknown up
-        Some(Ok((gb, true))) => system_rec(&gb, vars, 0).or_else(|_| system_rec(&fs, vars, 0))?,
+        Some(Ok((gb, true))) => match shape_solutions(&gb, vars) {
+            Some(found) => found,
+            None => system_rec(&gb, vars, 0).or_else(|_| system_rec(&fs, vars, 0))?,
+        },
         _ => system_rec(&fs, vars, 0)?,
     };
     let mut out: Vec<Vec<Expr>> = Vec::new();
     for a in found {
         let vals: Vec<Expr> = vars.iter().map(|v| a.iter().find(|(w, _)| w == v).map(|(_, x)| simplify(x)).unwrap_or_else(|| v.clone())).collect();
-        let pairs: Assign = vars.iter().cloned().zip(vals.iter().cloned()).collect();
-        if !fs.iter().all(|f| satisfied(&crate::algebra::subs_many(f, &pairs))) {
-            continue;
-        }
+        let numeric = vals.iter().all(|v| eval_const(v).is_ok()) && vals.iter().any(has_float);
+        let vals = if numeric {
+            // a numeric solution from a large basis: refine it on the equations themselves
+            match polish(&fs, vars, &vals) {
+                Some(v) => v,
+                None => continue,
+            }
+        } else {
+            let pairs: Assign = vars.iter().cloned().zip(vals.iter().cloned()).collect();
+            if !fs.iter().all(|f| satisfied(&crate::algebra::subs_many(f, &pairs))) {
+                continue;
+            }
+            vals
+        };
         if !vals.iter().zip(vars).all(|(s, v)| crate::assume::admits(v, s)) {
             continue;
         }
@@ -377,6 +390,199 @@ fn groebner_triangular(fs: &[Expr], vars: &[Expr]) -> Option<Result<(Vec<Expr>, 
         return None;
     }
     Some(crate::gbasis::lex_basis(fs, &live))
+}
+
+/// A complex number of two arbitrary-precision floats.
+#[derive(Clone)]
+struct BigC(crate::bigfloat::BigFloat, crate::bigfloat::BigFloat);
+
+impl BigC {
+    fn add(&self, o: &BigC) -> BigC {
+        BigC(self.0.add(&o.0), self.1.add(&o.1))
+    }
+    fn sub(&self, o: &BigC) -> BigC {
+        BigC(self.0.sub(&o.0), self.1.sub(&o.1))
+    }
+    fn mul(&self, o: &BigC) -> BigC {
+        BigC(self.0.mul(&o.0).sub(&self.1.mul(&o.1)), self.0.mul(&o.1).add(&self.1.mul(&o.0)))
+    }
+    fn div(&self, o: &BigC) -> Option<BigC> {
+        let d = o.0.mul(&o.0).add(&o.1.mul(&o.1));
+        let re = self.0.mul(&o.0).add(&self.1.mul(&o.1)).div(&d)?;
+        let im = self.1.mul(&o.0).sub(&self.0.mul(&o.1)).div(&d)?;
+        Some(BigC(re, im))
+    }
+    fn eval(p: &UPoly, z: &BigC, prec: u32) -> BigC {
+        let zero = crate::bigfloat::BigFloat::zero(prec);
+        p.0.iter().rev().fold(BigC(zero.clone(), zero.clone()), |acc, c| acc.mul(z).add(&BigC(crate::expr::num_to_big(c.clone(), prec), zero.clone())))
+    }
+}
+
+/// Numeric solutions of a zero-dimensional lexicographic basis in shape position,
+/// `{c₁x₁ + p₁(xₙ), …, cₙ₋₁xₙ₋₁ + pₙ₋₁(xₙ), pₙ(xₙ)}`, when `pₙ` has no exact roots to speak of
+/// (degree above 4). Substituting a float root into the `pᵢ`, whose coefficients are often
+/// hundreds of digits long, would cancel away every correct digit, so the roots are refined
+/// and the `pᵢ` evaluated in enough decimal digits. `None` when the basis has another shape.
+fn shape_solutions(gb: &[Expr], vars: &[Expr]) -> Option<Vec<Assign>> {
+    let live: Vec<Expr> = vars.iter().filter(|v| gb.iter().any(|f| !f.free_of(v))).cloned().collect();
+    let n = live.len();
+    if n < 2 || gb.len() != n {
+        return None;
+    }
+    let last = &live[n - 1];
+    let others = &live[..n - 1];
+    let pn = gb.iter().find(|g| others.iter().all(|v| g.free_of(v)))?;
+    let pn = UPoly::from_expr(pn, last)?;
+    if pn.deg() <= 4 || !pn.is_exact() {
+        return None;
+    }
+    let (_, factors) = factor_upoly(&pn);
+    let mut lin: Vec<(Num, UPoly)> = Vec::new();
+    for v in others {
+        let g = gb.iter().find(|g| !g.free_of(v) && others.iter().all(|w| w == v || g.free_of(w)))?;
+        let c = coeffs(g, v)?;
+        if c.len() != 2 {
+            return None;
+        }
+        lin.push((c[1].as_num()?, UPoly::from_expr(&c[0], last)?));
+    }
+    let bits = std::iter::once(&pn).chain(lin.iter().map(|(_, p)| p)).flat_map(|p| p.0.iter()).map(|c| c.bits()).max().unwrap_or(0);
+    let prec = 40 + (bits as u32) / 3;
+    let big = |x: f64| crate::bigfloat::BigFloat::from_f64(x, prec);
+    let mut out = Vec::new();
+    // each irreducible factor once (a multiple root is one solution)
+    for (f, _) in factors {
+        // the other unknowns only matter modulo the factor (smaller numbers)
+        let reduced: Vec<(Num, UPoly)> = lin.iter().map(|(c, p)| (c.clone(), p.divrem(&f).1)).collect();
+        if f.deg() <= 4 {
+            for r in solve(&f.to_expr(last), last).ok()? {
+                let mut a: Assign = Vec::new();
+                for (v, (c, p)) in others.iter().zip(&reduced) {
+                    a.push((v.clone(), simplify(&(p.to_expr(&r) / Expr::num(c.neg())))));
+                }
+                a.push((last.clone(), r));
+                out.push(a);
+            }
+            continue;
+        }
+        let df = f.deriv();
+        for r in f.roots() {
+            let mut z = BigC(big(r.re), big(r.im));
+            for _ in 0..80 {
+                let Some(step) = BigC::eval(&f, &z, prec).div(&BigC::eval(&df, &z, prec)) else { break };
+                z = z.sub(&step);
+                let (s, m) = (step.0.to_f64().hypot(step.1.to_f64()), z.0.to_f64().hypot(z.1.to_f64()));
+                if s <= m.max(1e-300) * 10f64.powi(-(prec.min(300) as i32) + 10) || s == 0.0 {
+                    break;
+                }
+            }
+            let mut a: Assign = Vec::new();
+            for (v, (c, p)) in others.iter().zip(&reduced) {
+                let val = BigC::eval(p, &z, prec).div(&BigC(crate::expr::num_to_big(c.neg(), prec), crate::bigfloat::BigFloat::zero(prec)))?;
+                a.push((v.clone(), big_complex_expr(&val)));
+            }
+            a.push((last.clone(), big_complex_expr(&z)));
+            out.push(a);
+        }
+    }
+    Some(out)
+}
+
+fn big_complex_expr(z: &BigC) -> Expr {
+    let (re, im) = (z.0.to_f64(), z.1.to_f64());
+    let im = if im.abs() <= 1e-14 * re.abs() { 0.0 } else { im };
+    complex_expr(crate::eval::Complex::new(re, im))
+}
+
+fn has_float(e: &Expr) -> bool {
+    let mut found = false;
+    e.map(&mut |n| {
+        if matches!(n.node(), Node::Num(Num::Float(_))) {
+            found = true;
+        }
+        n.clone()
+    });
+    found
+}
+
+/// Refine a numeric solution of `fs` by a few Newton steps (values found by back-substitution
+/// through a lexicographic basis with large coefficients lose digits). `None` when the result
+/// does not satisfy the equations to a relative accuracy of 10⁻⁸ (measured against the size
+/// of the terms).
+fn polish(fs: &[Expr], vars: &[Expr], vals: &[Expr]) -> Option<Vec<Expr>> {
+    use crate::eval::{eval_complex, Complex};
+    let names: Vec<String> = vars.iter().map(|v| v.to_string()).collect();
+    let mut z: Vec<Complex> = vals.iter().map(|v| eval_const(v).ok()).collect::<Option<_>>()?;
+    let at = |e: &Expr, z: &[Complex]| eval_complex(e, &|s| names.iter().position(|n| n == s).map(|i| z[i]));
+    let residual = |z: &[Complex]| -> Option<f64> {
+        let mut worst = 0.0f64;
+        for f in fs {
+            let scale: f64 = f.terms().iter().map(|t| at(t, z).map(|c| c.abs()).unwrap_or(0.0)).sum();
+            worst = worst.max(at(f, z).ok()?.abs() / (scale + 1e-300));
+        }
+        Some(worst)
+    };
+    if fs.len() == vars.len() {
+        let jac: Vec<Vec<Expr>> = fs.iter().map(|f| vars.iter().map(|v| crate::calculus::diff(f, v)).collect()).collect();
+        for _ in 0..6 {
+            let r: Vec<Complex> = fs.iter().map(|f| at(f, &z)).collect::<Result<_, _>>().ok()?;
+            let mut m: Vec<Vec<Complex>> = jac.iter().map(|row| row.iter().map(|d| at(d, &z)).collect::<Result<_, _>>()).collect::<Result<_, _>>().ok()?;
+            let n = z.len();
+            for (row, ri) in m.iter_mut().zip(&r) {
+                row.push(*ri);
+            }
+            // Gaussian elimination with partial pivoting
+            let mut ok = true;
+            for c in 0..n {
+                let p = (c..n).max_by(|&a, &b| m[a][c].abs().partial_cmp(&m[b][c].abs()).unwrap_or(std::cmp::Ordering::Equal)).unwrap();
+                if m[p][c].abs() == 0.0 {
+                    ok = false;
+                    break;
+                }
+                m.swap(c, p);
+                for i in c + 1..n {
+                    let k = m[i][c].div(m[c][c]);
+                    for j in c..=n {
+                        let t = m[c][j];
+                        m[i][j] = m[i][j].sub(k.mul(t));
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            let mut dz = vec![Complex::ZERO; n];
+            for i in (0..n).rev() {
+                let mut s = m[i][n];
+                for j in i + 1..n {
+                    s = s.sub(m[i][j].mul(dz[j]));
+                }
+                dz[i] = s.div(m[i][i]);
+            }
+            if dz.iter().any(|d| !d.re.is_finite() || !d.im.is_finite()) {
+                break;
+            }
+            let before = residual(&z)?;
+            let next: Vec<Complex> = z.iter().zip(&dz).map(|(a, d)| a.sub(*d)).collect();
+            if residual(&next)? > before {
+                break;
+            }
+            z = next;
+        }
+    }
+    // relative to the size of the terms, or absolutely tiny (a value that should be zero)
+    let absolute = fs.iter().map(|f| at(f, &z).map(|c| c.abs())).try_fold(0.0f64, |m, r| r.map(|r| m.max(r))).ok()?;
+    if residual(&z)? > 1e-8 && absolute > 1e-9 {
+        return None;
+    }
+    Some(
+        z.iter()
+            .map(|c| {
+                let im = if c.im.abs() < 1e-12 * (1.0 + c.re.abs()) { 0.0 } else { c.im };
+                complex_expr(Complex::new(c.re, im))
+            })
+            .collect(),
+    )
 }
 
 fn satisfied(e: &Expr) -> bool {

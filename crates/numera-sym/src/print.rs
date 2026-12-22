@@ -153,6 +153,15 @@ fn split_frac(e: &Expr) -> Frac {
                             f.den.insert(0, Expr::int(q));
                         }
                     }
+                    Num::Big(_) => {
+                        let (p, q) = (a.numer(), a.denom());
+                        if !p.is_one() {
+                            f.num.insert(0, Expr::num(p));
+                        }
+                        if !q.is_one() {
+                            f.den.insert(0, Expr::num(q));
+                        }
+                    }
                     Num::Float(_) => {
                         if !a.is_one() {
                             f.num.insert(0, Expr::num(a))
@@ -213,6 +222,7 @@ fn text_p(e: &Expr) -> (String, u8) {
     match e.node() {
         Node::Num(Num::Rat(p, 1)) => (p.to_string(), if *p < 0 { P_MUL } else { P_ATOM }),
         Node::Num(Num::Rat(p, q)) => (format!("{p}/{q}"), P_MUL),
+        Node::Num(n @ Num::Big(r)) => (n.to_string(), if r.is_integer() && !n.is_negative() { P_ATOM } else { P_MUL }),
         Node::Num(Num::Float(x)) => (fmt_float(*x), if *x < 0.0 { P_MUL } else { P_ATOM }),
         Node::Big(b) => (b.to_string(), if b.is_negative() { P_MUL } else { P_ATOM }),
         Node::Sym(s) => (s.to_string(), P_ATOM),
@@ -390,6 +400,9 @@ fn tex_num(n: Num) -> (String, u8) {
         Num::Rat(p, 1) => (p.to_string(), if p < 0 { P_MUL } else { P_ATOM }),
         Num::Rat(p, q) if p < 0 => (format!("-\\frac{{{}}}{{{q}}}", -p), P_MUL),
         Num::Rat(p, q) => (format!("\\frac{{{p}}}{{{q}}}"), P_MUL),
+        Num::Big(r) if r.is_integer() => (r.num.to_string(), if r.num.is_negative() { P_MUL } else { P_ATOM }),
+        Num::Big(r) if r.num.is_negative() => (format!("-\\frac{{{}}}{{{}}}", r.num.neg(), r.den), P_MUL),
+        Num::Big(r) => (format!("\\frac{{{}}}{{{}}}", r.num, r.den), P_MUL),
         Num::Float(x) => {
             let s = fmt_float(x);
             let s = match s.split_once('e') {
@@ -422,7 +435,7 @@ fn tex_product(v: &[Expr]) -> String {
 
 fn tex_p(e: &Expr) -> (String, u8) {
     match e.node() {
-        Node::Num(n) => tex_num(*n),
+        Node::Num(n) => tex_num(n.clone()),
         Node::Big(b) => {
             let s = b.to_string();
             let s = match s.split_once('e') {

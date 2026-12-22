@@ -45,7 +45,7 @@ impl MP {
     fn add(&self, o: &MP) -> MP {
         let mut r = self.clone();
         for (m, c) in &o.0 {
-            r.add_term(m.clone(), *c);
+            r.add_term(m.clone(), c.clone());
         }
         r
     }
@@ -60,7 +60,7 @@ impl MP {
         let mut r = MP::zero();
         for (a, x) in &self.0 {
             for (b, y) in &o.0 {
-                r.add_term(a.iter().zip(b).map(|(i, j)| i + j).collect(), x.mul(*y));
+                r.add_term(a.iter().zip(b).map(|(i, j)| i + j).collect(), x.mul(y.clone()));
             }
         }
         r
@@ -80,7 +80,7 @@ impl MP {
             if m[0] == d {
                 let mut m = m.clone();
                 m[0] = 0;
-                r.add_term(m, *c);
+                r.add_term(m, c.clone());
             }
         }
         r
@@ -98,7 +98,7 @@ impl MP {
                 // C(k, j)·a^(k−j)·v^j
                 let mut mm = m.clone();
                 mm[i] = j;
-                r.add_term(mm, c.mul(binom).mul(a.powi((k - j) as i64)));
+                r.add_term(mm, c.mul(&binom).mul(a.powi((k - j) as i64)));
                 binom = binom.mul(Num::int((k - j) as i128)).div(Num::int(j as i128 + 1));
             }
         }
@@ -116,7 +116,7 @@ impl MP {
                 if v.len() <= k {
                     v.resize(k + 1, Num::ZERO);
                 }
-                v[k] = *c;
+                v[k] = c.clone();
             }
         }
         by.into_iter().map(|(m, v)| (m, UPoly::new(v))).collect()
@@ -127,7 +127,7 @@ impl MP {
         for (k, c) in u.0.iter().enumerate() {
             let mut m = mono.clone();
             m[0] += k as u32;
-            r.add_term(m, *c);
+            r.add_term(m, c.clone());
         }
         r
     }
@@ -136,7 +136,7 @@ impl MP {
         let mut v = vec![Num::ZERO; self.deg(0) as usize + 1];
         for (m, c) in &self.0 {
             if m[1..].iter().all(|&e| e == 0) {
-                v[m[0] as usize] = *c;
+                v[m[0] as usize] = c.clone();
             }
         }
         UPoly::new(v)
@@ -165,7 +165,7 @@ fn to_expr(p: &MP, vars: &[Expr]) -> Expr {
     Expr::add(
         p.0.iter()
             .map(|(m, c)| {
-                let mut f = vec![Expr::num(*c)];
+                let mut f = vec![Expr::num(c.clone())];
                 for (v, &k) in vars.iter().zip(m) {
                     if k > 0 {
                         f.push(v.powi(k as i128));
@@ -192,7 +192,7 @@ fn bezout(a: &UPoly, b: &UPoly) -> Option<(UPoly, UPoly)> {
         return None;
     }
     let k = r0.lc().recip();
-    Some((s0.scale(k), t0.scale(k)))
+    Some((s0.scale(k.clone()), t0.scale(k)))
 }
 
 /// Lift `q ≡ g₀·h₀` at `y = 0` (with `lc_x(q)` imposed on both) to `L·q = g·h`; `g`.

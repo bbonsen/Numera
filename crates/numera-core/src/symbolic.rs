@@ -416,6 +416,37 @@ pub fn rebuild(old: Option<&SymMatrix>, rhs: &SymMatrix, idx: &Matrix) -> Value 
 
 /// Parse a string such as `"x^2 + sin(y)"` into a symbolic expression (or matrix).
 pub fn str2sym(s: &str) -> Result<SymMatrix> {
+    // integer literals too long for a double stay exact: parsed as placeholders, then replaced
+    let mut text = String::new();
+    let mut bigs: Vec<(Expr, Expr)> = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let word = start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_' || b[start - 1] == b'.');
+        let frac = i < b.len() && matches!(b[i], b'.' | b'e' | b'E' | b'i' | b'j');
+        if i - start >= 16 && !word && !frac {
+            let name = format!("numera_big_{}", bigs.len());
+            bigs.push((Expr::sym(&name), Expr::num(numera_sym::Num::parse(&s[start..i]).unwrap())));
+            text.push_str(&name);
+        } else if i > start {
+            text.push_str(&s[start..i]);
+        } else {
+            let c = s[i..].chars().next().unwrap();
+            text.push(c);
+            i += c.len_utf8();
+        }
+    }
+    if !bigs.is_empty() {
+        return Ok(str2sym_plain(&text)?.map(|e| numera_sym::subs_many(e, &bigs)));
+    }
+    str2sym_plain(s)
+}
+
+fn str2sym_plain(s: &str) -> Result<SymMatrix> {
     let stmts = crate::parser::parse(s).map_err(|e| Error::msg(format!("cannot parse \"{s}\" as an expression: {}", e.message)))?;
     match stmts.as_slice() {
         [st] => match &st.kind {

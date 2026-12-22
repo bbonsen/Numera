@@ -34,7 +34,7 @@ fn gamma(x: Num) -> Option<Expr> {
         }
         return Some(Expr::num(f));
     }
-    if x.denom() == 2 && x.is_positive() {
+    if x.denom() == Num::int(2) && x.is_positive() {
         // Γ(k + 1/2) = (2k)! / (4^k k!) · √π
         let k = x.sub(Num::rat(1, 2)).as_integer()?;
         let mut c = Num::ONE;
@@ -543,7 +543,7 @@ fn ilaplace_part(f: &Expr, s: &Expr, t: &Expr) -> Result<Expr, String> {
                 if let Some(n) = e.as_num().filter(|n| !n.is_integer() && n.is_negative()) {
                     // s^(-ν) → t^(ν-1)/Γ(ν)
                     let nu = n.neg();
-                    let g = gamma(nu).ok_or_else(|| format!("no inverse Laplace transform found for {term}"))?;
+                    let g = gamma(nu.clone()).ok_or_else(|| format!("no inverse Laplace transform found for {term}"))?;
                     out.push(c * Expr::pow(t.clone(), Expr::num(nu.sub(Num::ONE))) / g);
                     continue;
                 }
@@ -775,7 +775,7 @@ pub fn iztrans(f: &Expr, z: &Expr, n: &Expr) -> Result<Expr, String> {
                 fact = fact.mul(Num::int(j as i128));
             }
             // coefficient of z^(j - m0) in F/z → z^(j - m0 + 1) in F → δ(n - (m0 - j - 1))
-            let cj = simplify(&(subs(&d, z, &Expr::zero()) / Expr::num(fact)));
+            let cj = simplify(&(subs(&d, z, &Expr::zero()) / Expr::num(fact.clone())));
             if !cj.is_zero() {
                 out.push(cj * Expr::fun(Func::KroneckerDelta, n - &Expr::int(*m0 as i128 - 1 - j as i128)));
             }
@@ -836,8 +836,8 @@ pub fn partfrac(e: &Expr, x: &Expr) -> Result<Expr, String> {
     let nu = basis.len();
     let mut a: Vec<Vec<Num>> = (0..nu)
         .map(|row| {
-            let mut v: Vec<Num> = basis.iter().map(|b| b.0.get(row).copied().unwrap_or(Num::ZERO)).collect();
-            v.push(r.0.get(row).copied().unwrap_or(Num::ZERO));
+            let mut v: Vec<Num> = basis.iter().map(|b| b.0.get(row).cloned().unwrap_or(Num::ZERO)).collect();
+            v.push(r.0.get(row).cloned().unwrap_or(Num::ZERO));
             v
         })
         .collect();
@@ -848,7 +848,7 @@ pub fn partfrac(e: &Expr, x: &Expr) -> Result<Expr, String> {
         for j in 1..=*m {
             let mut numer = Vec::new();
             while idx < nu && shape[idx].0 == i && shape[idx].1 == j {
-                numer.push(Expr::num(sol[idx]) * x.powi(shape[idx].2 as i128));
+                numer.push(Expr::num(<Num as Clone>::clone(&sol[idx])) * x.powi(shape[idx].2 as i128));
                 idx += 1;
             }
             let numer = Expr::add(numer);
