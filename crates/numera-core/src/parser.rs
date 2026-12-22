@@ -7,18 +7,27 @@ use std::rc::Rc;
 
 /// Parse source into statements.
 pub fn parse(src: &str) -> Result<Vec<Stmt>> {
-    parse_inner(src, false)
+    parse_inner(src, false, false)
+}
+
+/// Parse a file from the search path, with positions. In a function file (one that starts
+/// with `function`) the functions may leave out their closing `end`: each then ends at the
+/// next `function` or at the end of the file, as in MATLAB. Scripts and typed code still
+/// need the `end`, so the console can wait for it.
+pub fn parse_file(src: &str) -> Result<Vec<Stmt>> {
+    let function_file = tokenize(src)?.iter().find(|t| t.tok != Tok::Newline).is_some_and(|t| t.tok == Tok::Ident("function".into()));
+    parse_inner(src, true, function_file)
 }
 
 /// Parse, wrapping expressions in [`Expr::At`] with their source column so runtime errors
 /// can point at the failing part of a line. The interpreter uses this.
 pub fn parse_with_positions(src: &str) -> Result<Vec<Stmt>> {
-    parse_inner(src, true)
+    parse_inner(src, true, false)
 }
 
-fn parse_inner(src: &str, positions: bool) -> Result<Vec<Stmt>> {
+fn parse_inner(src: &str, positions: bool, open_functions: bool) -> Result<Vec<Stmt>> {
     let toks = tokenize(src)?;
-    let mut p = Parser { toks, pos: 0, index_depth: 0, end_depth: 0, nest: 0, ops: 0, positions };
+    let mut p = Parser { toks, pos: 0, index_depth: 0, end_depth: 0, nest: 0, ops: 0, positions, open_functions };
     let mut out = Vec::new();
     loop {
         p.skip_separators();
@@ -64,6 +73,8 @@ struct Parser {
     ops: usize,
     /// Wrap expressions in `Expr::At` with their column.
     positions: bool,
+    /// Functions may end without `end` (a function file, see [`parse_file`]).
+    open_functions: bool,
 }
 
 /// Deepest nesting of expressions the parser accepts.
@@ -412,8 +423,9 @@ impl Parser {
                     self.next();
                     break;
                 }
-                Some("function") => break,
-                _ if self.peek() == &Tok::Eof => break,
+                Some("function") if self.open_functions => break,
+                _ if self.peek() == &Tok::Eof && self.open_functions => break,
+                _ if self.peek() == &Tok::Eof => return Err(self.err("Missing `end` to close the block")),
                 _ => body.push(self.statement()?),
             }
         }

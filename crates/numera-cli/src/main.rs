@@ -34,6 +34,17 @@ Usage:
   numera --help | --version
 ";
 
+/// Print as the program prints, not when it ends (scripts and the console; notebooks
+/// collect each cell's output).
+fn print_as_it_runs(it: &mut Interpreter) {
+    it.set_output_sink(|s| {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(s.as_bytes());
+        let _ = out.flush();
+    });
+}
+
 fn new_interp() -> Interpreter {
     let mut it = Interpreter::new();
     numera_sim::register(&mut it);
@@ -138,6 +149,7 @@ fn main() -> ExitCode {
 
 fn run_code(src: &str) -> Result<(), String> {
     let mut it = new_interp();
+    print_as_it_runs(&mut it);
     let (out, err) = it.run(src);
     print!("{out}");
     for p in save_figures(&mut it) {
@@ -154,6 +166,7 @@ fn repl() -> Result<(), String> {
     let mut rl = rustyline::DefaultEditor::new().map_err(|e| e.to_string())?;
     println!("Numera {} — type help() for functions, exit to quit.", env!("CARGO_PKG_VERSION"));
     let mut it = new_interp();
+    print_as_it_runs(&mut it);
     it.interactive = true;
     ctrl_c::stop_runs_of(&it);
     let mut buf = String::new();

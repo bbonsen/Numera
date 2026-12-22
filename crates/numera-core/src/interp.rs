@@ -13,6 +13,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// The functions of one function file, visible to each other.
+/// Receives printed text as it is printed.
+type OutputSink = Box<dyn FnMut(&str)>;
+
 pub(crate) type LocalFunctions = Rc<HashMap<String, Rc<FuncDef>>>;
 
 pub type BuiltinFn = Rc<dyn Fn(&mut Interpreter, Vec<Value>, usize) -> Result<Vec<Value>>>;
@@ -66,6 +69,9 @@ pub struct Interpreter {
     pub(crate) functions: HashMap<String, Rc<FuncDef>>,
     builtins: FxMap<String, Builtin>,
     output: String,
+    /// Where printed text goes as it is printed (see [`Interpreter::set_output_sink`]);
+    /// None keeps it in `output` until the run ends.
+    sink: Option<OutputSink>,
     /// Figures produced by plot commands since the last `take_figures`.
     pub figures: Vec<Figure>,
     /// The code comes line by line from a prompt: `hold` and `subplot` then go on with a plot
@@ -110,6 +116,7 @@ impl Interpreter {
             functions: HashMap::new(),
             builtins: FxMap::default(),
             output: String::new(),
+            sink: None,
             figures: Vec::new(),
             interactive: false,
             end_ctx: Vec::new(),
@@ -138,6 +145,7 @@ impl Interpreter {
         crate::time::register(&mut it);
         crate::units::register(&mut it);
         crate::stats::register_all(&mut it);
+        crate::everyday::register(&mut it);
         crate::optim::register(&mut it);
         crate::numtype::register(&mut it);
         crate::sparse::cmds::register(&mut it);
@@ -255,7 +263,34 @@ impl Interpreter {
     }
 
     pub fn print(&mut self, s: &str) {
-        self.output.push_str(s);
+        match &mut self.sink {
+            Some(sink) => sink(s),
+            None => self.output.push_str(s),
+        }
+    }
+
+    /// Send printed text to `sink` as it is printed (`disp` in a long loop shows at once),
+    /// instead of collecting it for [`Interpreter::run`] to return. The console sets one;
+    /// the notebook kernel and the MCP server collect output per run.
+    pub fn set_output_sink(&mut self, sink: impl FnMut(&str) + 'static) {
+        let pending = std::mem::take(&mut self.output);
+        let mut sink: OutputSink = Box::new(sink);
+        if !pending.is_empty() {
+            sink(&pending);
+        }
+        self.sink = Some(sink);
+    }
+
+    /// Collect printed text again (the default).
+    pub fn clear_output_sink(&mut self) {
+        self.sink = None;
+    }
+
+    /// Before reading from the console (`input`): text printed so far is shown first.
+    pub(crate) fn flush_output(&mut self) {
+        if self.sink.is_none() && !self.output.is_empty() {
+            print!("{}", std::mem::take(&mut self.output));
+        }
     }
 
     // ---------------- variables ----------------
@@ -1397,7 +1432,7 @@ impl Interpreter {
             let plots = self.plot_state.plots;
             let out = f(self, args, nargout).map_err(|e| {
                 // errors raised on purpose by the program keep their own message
-                if matches!(name, "error" | "rethrow") {
+                if matches!(name, "error" | "rethrow" | "assert") {
                     // no caret under a deliberate `error(…)` call
                     return Error { col: e.col.or(Some(0)), ..e };
                 }

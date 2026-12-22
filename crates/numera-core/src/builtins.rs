@@ -1280,7 +1280,7 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
                 continue;
             }
             // `%*d`, `%.*f`: the width and precision come from the arguments
-            let mut star = |k: &mut usize| -> Result<Option<usize>> {
+            let star = |k: &mut usize| -> Result<Option<usize>> {
                 let v = vals.get(*k).map(Value::as_scalar).transpose()?;
                 *k += 1;
                 Ok(v.map(|x| x.max(0.0) as usize))
