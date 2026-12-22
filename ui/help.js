@@ -879,8 +879,13 @@ whole solution: a finite sum when the data are modes, otherwise a Fourier series
 <p>For integrands built from <code>exp</code>, <code>log</code> and <code>atan</code> (nested to any depth, with
 rational functions of <code>x</code>) <code>int</code> runs the Risch algorithm: it finds an antiderivative when
 one exists, or proves that none does (<code>int(x^x)</code>, <code>int(log(log(x)))</code>,
-<code>int(exp(x)*log(x))</code> report "it has no elementary antiderivative"). Square roots and
-other algebraic functions are outside it.</p>
+<code>int(exp(x)*log(x))</code> report "it has no elementary antiderivative"). <code>sin</code>, <code>cos</code>
+and <code>tan</code> are part of it too (<code>int(x^2*exp(x)*cos(x))</code>; <code>sin(x^2)</code> is proved not
+elementary), with symbolic parameters a proof holds for generic values and names its conditions
+(<code>int(exp(a*x^3))</code>: "the proof assumes a ≠ 0"), and a residue polynomial of degree three or
+more that the other methods cannot split gives a <code>rootsum(p, z, g)</code>, the sum of <code>g</code> over
+the roots <code>z</code> of <code>p</code> (<code>double</code> evaluates it). Square roots and other algebraic
+functions are outside it.</p>
 <pre class="ex">syms x
 int(x^x*(log(x) + 1), x), int((exp(x) + 1)/(exp(x) + x), x)
 int(log(log(x))/x, x), int(exp(x)/(1 + exp(2*x)), x)</pre>

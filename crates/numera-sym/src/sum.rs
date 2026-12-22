@@ -117,6 +117,39 @@ pub fn eval_sum(args: &[Expr], env: &dyn Fn(&str) -> Option<Complex>) -> Result<
     Ok(acc)
 }
 
+/// `rootsum(p, z, g)`: the sum of `g` over the roots `z` of the polynomial `p(z)` (each as
+/// often as its multiplicity), which `int` uses for logarithmic parts whose residues are
+/// the roots of an irreducible polynomial of degree three or more (Rothstein–Trager). A
+/// `Pfun` named `rootsum`: it prints, differentiates under the sum, and evaluates
+/// numerically from the roots of `p`.
+pub fn rootsum(p: &Expr, z: &Expr, g: &Expr) -> Expr {
+    Expr::pfun("rootsum", vec![p.clone(), z.clone(), g.clone()], vec![0; 3])
+}
+
+/// Whether `name` with these derivative orders is a root-sum node.
+pub fn is_rootsum(name: &str, args: &[Expr], orders: &[u32]) -> bool {
+    name == "rootsum" && args.len() == 3 && orders.iter().all(|&o| o == 0)
+}
+
+/// The numeric value of a root sum.
+pub fn eval_rootsum(args: &[Expr], env: &dyn Fn(&str) -> Option<Complex>) -> Result<Complex, String> {
+    let z = args[1].as_sym().ok_or("rootsum variable")?.to_string();
+    let cs = crate::algebra::coeffs(&args[0], &args[1]).ok_or("rootsum of a non-polynomial")?;
+    let mut nums = Vec::new();
+    for c in &cs {
+        let v = eval_complex(c, env)?;
+        if v.im.abs() > 1e-14 * (1.0 + v.re.abs()) {
+            return Err("rootsum with a complex polynomial".into());
+        }
+        nums.push(crate::num::Num::from_f64(v.re));
+    }
+    let mut acc = Complex::ZERO;
+    for r in crate::poly::UPoly::new(nums).roots() {
+        acc = acc.add(eval_complex(&args[2], &|s: &str| if s == z { Some(r) } else { env(s) })?);
+    }
+    Ok(acc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

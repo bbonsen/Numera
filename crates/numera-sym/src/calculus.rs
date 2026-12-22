@@ -75,6 +75,10 @@ pub fn diff(e: &Expr, x: &Expr) -> Expr {
         Node::Pfun(f, us, ks) if crate::sum::is_symsum(f, us, ks) => {
             crate::sum::unevaluated(&diff(&us[0], x), &us[1], &us[2], &us[3])
         }
+        // a root sum under the sum (the polynomial is free of x)
+        Node::Pfun(f, us, ks) if crate::sum::is_rootsum(f, us, ks) && us[0].free_of(x) => {
+            crate::sum::rootsum(&us[0], &us[1], &diff(&us[2], x))
+        }
         // chain rule over every argument: Σ ∂f/∂u_i · u_i'
         Node::Pfun(f, us, ks) if crate::special::is_bessel(f) && us.len() == 2 && ks.iter().all(|&k| k == 0) => {
             let dx = crate::special::bessel_diff(f, &us[0], &us[1]) * diff(&us[1], x);
@@ -809,13 +813,26 @@ fn breakpoints(e: &Expr, f: &Expr, x: &Expr, lo: f64, hi: f64) -> Result<Vec<Exp
     Ok(pts.into_iter().map(|(_, p)| p).collect())
 }
 
-/// Whether `e` is known to have no elementary antiderivative: `p(x)·e^(q(x))` with
-/// polynomials `p`, `q` (deg q ≥ 2) for which the Risch equation `r' + q'r = p` has no
-/// polynomial solution (`e^(x²)`, `e^(x³)`), and `sin(x)/x`-type quotients.
+/// Whether `e` is known to have no elementary antiderivative (see
+/// [`non_elementary_conditions`]).
 pub fn non_elementary(e: &Expr, x: &Expr) -> bool {
-    if matches!(crate::risch::risch(e, x), crate::risch::Verdict::NonElementary) {
-        return true;
+    non_elementary_conditions(e, x).is_some()
+}
+
+/// `Some(conditions)` when `e` is known to have no elementary antiderivative: by the
+/// Risch algorithm (towers of exponentials, logarithms and trigonometric functions; with
+/// symbolic parameters for generic values of them, the proof needing each listed
+/// expression to be nonzero), or `p(x)·e^(q(x))` with polynomials `p`, `q` (deg q ≥ 2)
+/// for which the Risch equation `r' + q'r = p` has no polynomial solution, and
+/// `sin(x)/x`-type quotients.
+pub fn non_elementary_conditions(e: &Expr, x: &Expr) -> Option<Vec<Expr>> {
+    if let crate::risch::Verdict::NonElementary(c) = crate::risch::risch(e, x) {
+        return Some(c);
     }
+    non_elementary_special(e, x).then(Vec::new)
+}
+
+fn non_elementary_special(e: &Expr, x: &Expr) -> bool {
     // R(x)·e^(q(x)) whose Risch equation y' + q'y = R has no rational solution
     for f in e.factors() {
         if let Node::Pow(b, q) = f.node() {

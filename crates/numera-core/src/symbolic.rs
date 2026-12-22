@@ -836,7 +836,21 @@ fn int_builtin(a: &[Value]) -> Result<Vec<Value>> {
         let hint = "for a number, make a function with matlabFunction(f) and integrate it with trapz";
         match &bounds {
             None => cas::integrate(e, &x).map(|r| cas::simplify(&r)).ok_or_else(|| {
-                let why = if cas::calculus::non_elementary(e, &x) { " (it has no elementary antiderivative)" } else { "" };
+                let why = match cas::calculus::non_elementary_conditions(e, &x) {
+                    None => String::new(),
+                    Some(conds) => {
+                        let params: Vec<String> = e.symbols().into_iter().filter(|s| *s != x).map(|s| s.to_string()).collect();
+                        let mut w = String::from(" (it has no elementary antiderivative");
+                        if !params.is_empty() {
+                            w += &format!(" for generic values of {}", params.join(", "));
+                        }
+                        if !conds.is_empty() {
+                            let c: Vec<String> = conds.iter().map(|c| format!("{c} ≠ 0")).collect();
+                            w += &format!("; the proof assumes {}", c.join(", "));
+                        }
+                        w + ")"
+                    }
+                };
                 Error::msg(format!("could not find a closed-form integral of {e} with respect to {x}{why}")).hint(hint)
             }),
             Some((lo, hi)) => calculus::definite(e, &x, lo, hi).map_err(|m| Error::msg(format!("int: {m}")).hint(hint)),
@@ -1133,7 +1147,7 @@ pub fn register(it: &mut Interpreter) {
     }
     it.register(
         "int",
-        "int(f) or int(f, x) — antiderivative; int(f, x, a, b) — definite integral.\n  Handles polynomials, rational functions (partial fractions), exp/sin/cos/log of linear arguments,\n  integration by parts for polynomial × exp/sin/cos/log, and substitution; then the Risch algorithm\n  for towers of exp, log and atan, which also proves when there is no elementary antiderivative\n  (exp(x^2), 1/log(x), x^x).",
+        "int(f) or int(f, x) — antiderivative; int(f, x, a, b) — definite integral.\n  Handles polynomials, rational functions (partial fractions), exp/sin/cos/log of linear arguments,\n  integration by parts for polynomial × exp/sin/cos/log, and substitution; then the Risch algorithm\n  for towers of exp, log, atan, sin, cos and tan, which also proves when there is no elementary\n  antiderivative (exp(x^2), 1/log(x), x^x, sin(x^2); with parameters for generic values).\n  Residues of degree three or more give rootsum(p, z, g): g summed over the roots z of p.",
         |_, a, _| int_builtin(&a),
     );
     it.register(
