@@ -4,8 +4,11 @@
 //! first non-empty row is the header, and each column becomes numeric (numbers and
 //! booleans; empty cells are NaN), datetime (cells with a date format, or ISO date text),
 //! duration (cells with an elapsed-time format such as `[h]:mm:ss`) or text. Formulas are
-//! read as their cached values. Writing makes one sheet named after the file, with a bold
-//! header row, inline strings, and date and duration formats on time columns.
+//! read as their cached values. Units: a row of units under the header (as `writetable`
+//! writes it), or a unit in the header itself, `v (km/h)`, gives a numeric column a unit.
+//! Writing makes one sheet named after the file, with a bold header row (and an italic
+//! row of units under it when a column has one), inline strings, and date and duration
+//! formats on time columns.
 //!
 //! The format is a zip of XML parts; this reads it with `zip` and `quick-xml` instead of a
 //! spreadsheet crate, since tables need only cell values (see ARCHITECTURE.md §7).
@@ -13,6 +16,7 @@
 use numera_core::data::{Column, Table};
 use numera_core::error::{Error, Result};
 use numera_core::time::{TimeKind, DAY};
+use numera_core::units::Unit;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use std::collections::HashMap;
@@ -374,12 +378,27 @@ fn to_table(rows: Vec<Vec<Cell>>) -> Result<Table> {
     let body: Vec<Vec<Cell>> = rows.collect();
     // drop trailing empty rows
     let last = body.iter().rposition(|r| r.iter().any(|c| !matches!(c, Cell::Empty))).map_or(0, |i| i + 1);
-    let body = &body[..last];
+    let mut body = &body[..last];
     let ncols = header.len().max(body.iter().map(Vec::len).max().unwrap_or(0));
+    // a row of units under the header
+    let mut units: Vec<Option<Unit>> = vec![None; ncols];
+    if let Some((first, rest)) = body.split_first() {
+        if let Some(u) = units_row(first, rest, ncols) {
+            units = u;
+            body = rest;
+        }
+    }
     let mut names: Vec<String> = Vec::new();
-    for c in 0..ncols {
+    for (c, unit) in units.iter_mut().enumerate() {
         let base = match header.get(c) {
-            Some(Cell::Text(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            // a unit in the header: "v (km/h)"
+            Some(Cell::Text(s)) if !s.trim().is_empty() => {
+                let (name, u) = numera_core::data::csv::split_unit(s);
+                if unit.is_none() {
+                    *unit = u;
+                }
+                name.to_string()
+            }
             Some(Cell::Num(v)) => numera_core::value::fmt_num(*v),
             _ => format!("Var{}", c + 1),
         };
@@ -423,7 +442,31 @@ fn to_table(rows: Vec<Vec<Cell>>) -> Result<Table> {
             }
         })
         .collect();
-    Table::new(names, cols)
+    let mut t = Table::new(names, cols)?;
+    for (c, u) in units.into_iter().enumerate() {
+        if let (Some(u), Column::Num(_)) = (u, &t.cols[c]) {
+            t.units.insert(t.names[c].clone(), u);
+        }
+    }
+    Ok(t)
+}
+
+/// A row of units under the header: text cells that read as units (or empty cells), at
+/// least one unit, and only numbers (or empty cells) below each unit.
+fn units_row(row: &[Cell], rest: &[Vec<Cell>], ncols: usize) -> Option<Vec<Option<Unit>>> {
+    if rest.is_empty() {
+        return None;
+    }
+    let units: Vec<Option<Unit>> = (0..ncols)
+        .map(|c| match row.get(c) {
+            None | Some(Cell::Empty) => Some(None),
+            Some(Cell::Text(s)) if s.trim().is_empty() => Some(None),
+            Some(Cell::Text(s)) if s.trim().parse::<f64>().is_err() => Unit::parse(s.trim()).ok().filter(|u| !u.is_none()).map(Some),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let numeric = |c: usize| rest.iter().all(|r| matches!(r.get(c), None | Some(Cell::Num(_) | Cell::Empty)));
+    (units.iter().any(Option::is_some) && units.iter().enumerate().all(|(c, u)| u.is_none() || numeric(c))).then_some(units)
 }
 
 // ---------------------------------------------------------------- writing
@@ -449,15 +492,16 @@ const STYLE_HEADER: u32 = 1;
 const STYLE_DATE: u32 = 2;
 const STYLE_DATETIME: u32 = 3;
 const STYLE_DURATION: u32 = 4;
+const STYLE_UNIT: u32 = 5;
 
 const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <numFmts count="3"><numFmt numFmtId="164" formatCode="yyyy\-mm\-dd"/><numFmt numFmtId="165" formatCode="yyyy\-mm\-dd\ hh:mm:ss"/><numFmt numFmtId="166" formatCode="[h]:mm:ss"/></numFmts>
-<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>
+<fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><i/><sz val="11"/><name val="Calibri"/></font></fonts>
 <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
 <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="5"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>
+<cellXfs count="6"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>
 <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>"#;
 
@@ -474,6 +518,19 @@ pub fn write(t: &Table, path: &Path) -> Result<()> {
         sheet.push_str(&format!(r#"<c r="{}1" t="inlineStr" s="{STYLE_HEADER}"><is><t>{}</t></is></c>"#, col_letters(c), esc(n)));
     }
     sheet.push_str("</row>");
+    // units: a second header row, under the names (read back by `readtable`)
+    let has_units = (0..t.ncols()).any(|c| t.unit(&t.names[c]).is_some());
+    let first = if has_units { 3 } else { 2 };
+    if has_units {
+        sheet.push_str("<row r=\"2\">");
+        for (c, n) in t.names.iter().enumerate() {
+            if let Some(u) = t.unit(n) {
+                sheet.push_str(&format!(r#"<c r="{}2" t="inlineStr" s="{STYLE_UNIT}"><is><t>{}</t></is></c>"#, col_letters(c), esc(&u.text())));
+            }
+        }
+        sheet.push_str("</row>");
+        sheet = sheet.replace(r#"ySplit="1" topLeftCell="A2""#, r#"ySplit="2" topLeftCell="A3""#);
+    }
     // a datetime column shows the time of day only when some value has one
     let date_style: Vec<u32> = t
         .cols
@@ -486,7 +543,7 @@ pub fn write(t: &Table, path: &Path) -> Result<()> {
         })
         .collect();
     for r in 0..t.nrows() {
-        let row = r + 2;
+        let row = r + first;
         sheet.push_str(&format!("<row r=\"{row}\">"));
         for (c, col) in t.cols.iter().enumerate() {
             let at = format!("{}{row}", col_letters(c));

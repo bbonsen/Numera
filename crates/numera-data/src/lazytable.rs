@@ -910,6 +910,8 @@ struct Agg {
     count: Vec<f64>,
     acc: Vec<Vec<Acc>>,
     median: bool,
+    /// The units of the columns read, for the result's units.
+    units: std::collections::BTreeMap<String, numera_core::units::Unit>,
 }
 
 impl Agg {
@@ -922,6 +924,7 @@ impl Agg {
             keys: None,
             count: vec![],
             acc: vec![],
+            units: Default::default(),
             median: methods.iter().any(|m| m == "median"),
         }
     }
@@ -937,6 +940,9 @@ impl Agg {
                         .hint("leave it out of the data columns, or group by it"))
                 }
             }
+        }
+        for (k, u) in &t.units {
+            self.units.entry(k.clone()).or_insert_with(|| u.clone());
         }
         let mut new_rows = Vec::new();
         for r in 0..t.nrows() {
@@ -982,7 +988,8 @@ impl Agg {
             }
         }
         // in the order groupsummary gives: by the group keys
-        let t = Table::new(names, cols)?;
+        let mut t = Table::new(names, cols)?;
+        t.units = numera_core::data::summary_units(&self.units, &self.by, &self.methods, &self.data);
         let order: Vec<(usize, bool)> = (0..self.by.len()).map(|c| (c, false)).collect();
         Ok(t.sort_by(&order))
     }

@@ -190,8 +190,23 @@ pub(crate) fn from_batches(schema: &Schema, batches: &[RecordBatch]) -> Result<T
         names.push(f.name().clone());
         cols.push(column(f.name(), f.data_type(), &parts)?);
     }
-    Table::new(names, cols)
+    let mut t = Table::new(names, cols)?;
+    // a numeric column's unit, from the field metadata
+    for (k, f) in schema.fields().iter().enumerate() {
+        if let (Some(u), Column::Num(_)) = (f.metadata().get(UNIT_KEY), &t.cols[k]) {
+            match numera_core::units::Unit::parse(u.trim()) {
+                Ok(u) if !u.is_none() => {
+                    t.units.insert(f.name().clone(), u);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(t)
 }
+
+/// The field metadata key that holds a column's unit in Parquet and Arrow files.
+pub const UNIT_KEY: &str = "unit";
 
 fn to_batch(t: &Table) -> Result<RecordBatch> {
     let mut fields = Vec::new();
@@ -199,7 +214,11 @@ fn to_batch(t: &Table) -> Result<RecordBatch> {
     for (name, c) in t.names.iter().zip(&t.cols) {
         match c {
             Column::Num(v) => {
-                fields.push(Field::new(name, DataType::Float64, false));
+                let mut f = Field::new(name, DataType::Float64, false);
+                if let Some(u) = t.unit(name) {
+                    f = f.with_metadata(std::collections::HashMap::from([(UNIT_KEY.to_string(), u.text())]));
+                }
+                fields.push(f);
                 arrays.push(Arc::new(Float64Array::from(v.clone())));
             }
             Column::Str(v) => {

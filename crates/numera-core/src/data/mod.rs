@@ -12,7 +12,8 @@ pub mod csv;
 
 use crate::error::{Error, Result};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use crate::units::Unit;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::RwLock;
@@ -212,6 +213,42 @@ pub struct Table {
     /// Units of numeric columns, by column name (MATLAB's `VariableUnits`): the numbers are
     /// stored plain, `T.v` reads them back as a quantity, and displays and plots show the unit.
     pub units: std::collections::BTreeMap<String, crate::units::Unit>,
+}
+
+
+/// The unit of a groupsummary column: mean, median, min and max keep the column's unit;
+/// sum keeps it too (but a sum of absolute temperatures has none); std and range are
+/// differences (°C becomes Δ°C) and var is the square of that. `None`: no unit.
+pub fn summary_unit(u: &Unit, method: &str) -> Option<Unit> {
+    let out = match method {
+        "mean" | "median" | "min" | "max" => u.clone(),
+        "sum" if u.is_absolute() => return None,
+        "sum" => u.clone(),
+        "std" | "range" => u.difference(),
+        "var" => u.difference().pow(2.0).ok()?,
+        _ => return None,
+    };
+    (!out.is_none()).then_some(out)
+}
+
+/// The units of groupsummary's result: the keys keep theirs, `{method}_{col}` gets
+/// [`summary_unit`], GroupCount has none.
+pub fn summary_units(units: &BTreeMap<String, Unit>, by: &[String], methods: &[String], data: &[String]) -> BTreeMap<String, Unit> {
+    let mut out = BTreeMap::new();
+    for b in by {
+        if let Some(u) = units.get(b) {
+            out.insert(b.clone(), u.clone());
+        }
+    }
+    for m in methods {
+        let m = m.trim().to_lowercase();
+        for d in data {
+            if let Some(u) = units.get(d).and_then(|u| summary_unit(u, &m)) {
+                out.insert(format!("{m}_{d}"), u);
+            }
+        }
+    }
+    out
 }
 
 impl Table {
@@ -420,7 +457,11 @@ impl Table {
                 ));
             }
         }
-        Table::new(names, cols)
+        let mut t = Table::new(names, cols)?;
+        let by_names: Vec<String> = by.iter().map(|&c| self.names[c].clone()).collect();
+        let data_names: Vec<String> = data.iter().map(|&c| self.names[c].clone()).collect();
+        t.units = summary_units(&self.units, &by_names, methods, &data_names);
+        Ok(t)
     }
 
     /// Join on equal values of the key columns. `left` keeps unmatched rows of `self`
