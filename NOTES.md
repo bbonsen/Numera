@@ -330,6 +330,37 @@ cannot yet. Live tuning needs the serial port for itself, so it does not go toge
 blocks, and it does not work on Windows yet. It has been tested with the generated program running on
 a computer, not on a real board.
 
+**Capture on the board.** The signals that come over live tuning are thinned out to what the line
+carries. For a fast event, open **Capture on the board** in the Live tab: the board records the shown
+signals (up to 8) at every step into a ring buffer, waits for the trigger signal to cross the level
+(rising, falling or either edge, or no trigger at all), keeps the chosen number of samples before the
+trigger, and sends the whole capture once it is complete. It appears as a plot with the time from the
+trigger, like a scope of a simulation. *Every N steps* records every N-th step for longer captures. The
+board keeps 4096 values for a capture on the STM32, 8192 on the Pico and the ESP32 and 65536 on a
+computer: samples × signals must fit. A restart of the board arms the capture again.
+
+**Fixed-point code** for a chip without a floating-point unit (the Pico's Cortex-M0+): put the part to
+run in integers in a subsystem, and let the rest of the model drive it like a test bench.
+
+```bash
+numera codegen loop.nsim --fixed ctrl --word 16 -o ctrl_fx
+cc -std=c99 -O2 -o ctrl_fx/ctrl_fx_test ctrl_fx/ctrl_fx.c ctrl_fx/ctrl_fx_test.c -lm && ctrl_fx/ctrl_fx_test
+```
+
+Numera simulates the model, logs the range of every signal in the subsystem and gives each one a format
+of `--word` bits (8 to 32, default 16) with as many fraction bits as its range (plus 25 %) leaves; it
+prints them as `Q2.13` and so on. The C (`ctrl_fx.c`, `ctrl_fx.h`) has `ctrl_fx_init()`,
+`ctrl_fx_step()` and the raw values in `ctrl_fx_U` and `ctrl_fx_Y` (value = raw / 2^frac, the fraction
+bits are in the header). It computes in integers only, rounds to the nearest and saturates instead of
+wrapping. `ctrl_fx_test.c` replays the simulated inputs and fails when an output differs from the
+simulation by more than its tolerance: one step of its format for every rounding before it, plus a small
+part of its range; a comparison may land on the other side of its threshold at 1 step in 200. With 16 bits
+a PI controller stays within a few tenths of a percent of its range; with 32 bits within 1e-4. The
+subsystem may hold inports, outports, constant, gain, sum, product (two inputs), abs, sign, saturation,
+switch, relational, min_max, unit_delay and discrete_integrator blocks and subsystems of them, scalar,
+at the model's step; other blocks are refused by name. It is not yet in the editor or in the board
+projects: add the files to your project yourself.
+
 **On a desktop computer** (`"board": "desktop"`) the project is a native program for macOS, Linux or
 Windows that runs the model in a real-time loop on the system's high-resolution clock, for test benches,
 rapid prototyping and soft-real-time control. It builds with CMake, or with `make` on macOS and Linux:

@@ -4886,9 +4886,48 @@
         catch (e) { box.checked = !box.checked; toast(String(e), true); }
       });
     });
+    captureForm(side, t);
     el("div", { class: "me-plots" }, cols);
     updateTuning();
   }
+
+  /** A scope on the board: the shown signals at up to every step, after a trigger. */
+  function captureForm(side, t) {
+    const box = el("details", { class: "me-capture" }, side);
+    el("summary", {}, box, "Capture on the board");
+    el("div", { class: "hint" }, box, `Records the signals shown (up to ${t.capture_signals}) at up to every step on the board, around a trigger, then fetches them.`);
+    const c = (t.captureSettings ||= { depth: 1000, pre: 100, every: 1, edge: "rising", trigger: t.watched[0] ?? 0, level: 0 });
+    const num = (label, key, title) => {
+      const row = el("label", { class: "row" }, box, label);
+      const input = el("input", { type: "text", spellcheck: "false", value: String(c[key]), title }, row);
+      input.addEventListener("change", () => { const v = Number(input.value.trim().replace(",", ".")); if (Number.isFinite(v)) c[key] = v; else input.value = String(c[key]); });
+    };
+    num("Samples", "depth", "samples in all");
+    num("Before the trigger", "pre", "samples kept from before the trigger");
+    num("Every … steps", "every", "1: every step of the board");
+    const trig = el("select", { "aria-label": "Trigger signal" }, el("label", { class: "row" }, box, "Trigger"));
+    t.signals.forEach((name, k) => { const o = el("option", { value: k }, trig, name); o.selected = k === c.trigger; });
+    trig.addEventListener("change", () => { c.trigger = +trig.value; });
+    const edge = el("select", { "aria-label": "Trigger edge" }, el("label", { class: "row" }, box, "Edge"));
+    for (const [v, text] of [["rising", "rising through the level"], ["falling", "falling through the level"], ["either", "either way"], ["none", "none: at once"]]) {
+      const o = el("option", { value: v }, edge, text); o.selected = v === c.edge;
+    }
+    edge.addEventListener("change", () => { c.edge = edge.value; });
+    num("Level", "level", "the value the trigger signal crosses");
+    const go = el("div", { class: "row" }, box);
+    el("button", { class: "primary", onclick: async () => {
+      const signals = t.watched.slice(0, t.capture_signals);
+      if (!signals.length) { toast("Choose signals to show first: the capture records them.", true); return; }
+      try { await call("tune_capture", { job: t.job, signals, ...c }); } catch (e) { toast(String(e), true); }
+    } }, go, "Capture");
+    el("button", { onclick: () => call("tune_capture", { job: t.job, depth: 0 }).catch((e) => toast(String(e), true)) }, go, "Clear");
+    el("div", { class: "hint me-capture-status" }, box);
+  }
+
+  const CAPTURE_STATUS = {
+    arming: "Sending the capture to the board…", armed: "Waiting for the trigger…", triggered: "Triggered; recording…",
+    fetching: "Fetching the samples", done: "Captured", refused: "The board refused the capture.",
+  };
 
   /** Without the last digits, where rounding errors show. */
   const plain = (x) => String(+x.toPrecision(12));
@@ -4921,8 +4960,11 @@
       cell.title = q.error || "";
       cell.className = `board${q.error ? " bad" : q.board !== null && !q.same && !q.pending ? " differs" : ""}`;
     });
+    const cap = p.capture, capStatus = body.querySelector(".me-capture-status");
+    if (capStatus) capStatus.textContent = cap ? `${CAPTURE_STATUS[cap.status]}${cap.status === "fetching" ? `: ${cap.received} of ${cap.depth}` : ""}` : "";
     const plots = body.querySelector(".me-plots");
     plots.innerHTML = "";
+    for (const f of p.capture_figures || []) el("figure", { style: "margin:0" }, plots).innerHTML = f; // Numera's own SVG renderer
     for (const f of p.figures) el("figure", { style: "margin:0" }, plots).innerHTML = f; // Numera's own SVG renderer
     if (!p.figures.length) el("div", { class: "empty" }, plots, t.watched.length ? "Waiting for signals…" : "Choose signals to show.");
   }

@@ -2,7 +2,7 @@
 //! ([`numera_sim::firmware::tuning`] describes the protocol).
 
 use crate::serial::Channel;
-use numera_sim::firmware::tuning::{frame, unframe, TuningInfo, MAX_WATCHED};
+use numera_sim::firmware::tuning::{frame, unframe, TuningInfo, CAPTURE_SIGNALS, MAX_WATCHED};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,6 +27,65 @@ pub enum Status {
     Lost,
     /// Over; see [`State::error`].
     Ended,
+}
+
+/// When a capture starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// At once.
+    None,
+    Rising,
+    Falling,
+    Either,
+}
+
+/// What to capture on the board.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptureSettings {
+    /// Indices in [`TuningInfo::signals`].
+    pub signals: Vec<usize>,
+    /// Samples in all.
+    pub depth: usize,
+    /// Samples before the trigger.
+    pub pre: usize,
+    /// Steps between two samples.
+    pub every: u32,
+    pub edge: Edge,
+    /// The signal that triggers, and the level it crosses.
+    pub trigger: usize,
+    pub level: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CaptureStatus {
+    /// Sent to the board, not confirmed yet.
+    Arming,
+    /// Waiting for the trigger.
+    Armed,
+    Triggered,
+    /// Complete on the board; the samples are on their way.
+    Fetching,
+    Done,
+    Refused,
+}
+
+pub struct Capture {
+    pub settings: CaptureSettings,
+    pub status: CaptureStatus,
+    /// Seconds since the board started, at the trigger.
+    pub trigger_time: Option<f64>,
+    /// The samples, the oldest first; `None` until it arrived.
+    pub samples: Vec<Option<Vec<f32>>>,
+}
+
+impl Capture {
+    pub fn received(&self) -> usize {
+        self.samples.iter().filter(|s| s.is_some()).count()
+    }
+    /// Seconds from the trigger of sample `k`.
+    pub fn time(&self, k: usize, dt: f64) -> f64 {
+        (k as f64 - self.settings.pre as f64) * self.settings.every as f64 * dt
+    }
 }
 
 struct Write {
@@ -54,9 +113,13 @@ pub struct State {
     pub data: VecDeque<Vec<f32>>,
     /// Seconds between two points.
     pub period: f64,
+    /// The last capture asked for.
+    pub capture: Option<Capture>,
     writes: BTreeMap<usize, Write>,
     /// A new choice of signals that the thread has not handled yet.
     new_watch: bool,
+    /// A new capture (or its end) that the thread has not handled yet.
+    new_capture: bool,
 }
 
 impl State {
@@ -106,8 +169,10 @@ impl Session {
             watched,
             t: VecDeque::new(),
             data: VecDeque::new(),
+            capture: None,
             writes: BTreeMap::new(),
             new_watch: true,
+            new_capture: false,
         };
         let shared = Arc::new(Shared { info, state: Mutex::new(state), stop: AtomicBool::new(false) });
         let mine = shared.clone();
@@ -168,6 +233,43 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Capture signals on the board at up to the full step rate; `None` ends a capture.
+    pub fn capture(&self, settings: Option<CaptureSettings>) -> Result<(), String> {
+        let info = self.info();
+        if let Some(c) = &settings {
+            let n = c.signals.len();
+            if n == 0 || n > CAPTURE_SIGNALS {
+                return Err(format!("a capture takes 1 to {CAPTURE_SIGNALS} signals"));
+            }
+            if c.signals.iter().chain([&c.trigger]).any(|k| *k >= info.signals.len()) {
+                return Err("no such signal".into());
+            }
+            if c.depth < 2 || c.depth > 0xFFFF || c.depth * n > info.capture_values {
+                return Err(format!(
+                    "the board keeps {} values for a capture: at most {} samples of {n} signal{}",
+                    info.capture_values,
+                    (info.capture_values / n).min(0xFFFF),
+                    if n == 1 { "" } else { "s" }
+                ));
+            }
+            if c.pre >= c.depth {
+                return Err("the samples before the trigger must be fewer than all samples".into());
+            }
+            if c.every == 0 || c.every > 0xFFFF {
+                return Err("a sample every 1 to 65535 steps".into());
+            }
+            if c.edge != Edge::None && !c.level.is_finite() {
+                return Err("the trigger level must be a number".into());
+            }
+        }
+        let mut s = self.state();
+        s.capture = settings.map(|settings| Capture { samples: vec![None; settings.depth], settings, status: CaptureStatus::Arming, trigger_time: None });
+        s.new_capture = true;
+        Ok(())
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -207,6 +309,13 @@ struct Link<'a> {
     accepted: bool,
     /// The last message with signals.
     shown: Instant,
+    /// The number of the current capture request, the last time it was asked about, and the
+    /// samples asked for: when, and in which order (the board answers in order, so an answer to
+    /// a later request means that the earlier ones or their answers got lost).
+    capture: u8,
+    capture_asked: Option<Instant>,
+    fetching: BTreeMap<usize, (Instant, u64)>,
+    fetch_order: u64,
 }
 
 /// Any number but 0.
@@ -238,6 +347,10 @@ impl<'a> Link<'a> {
             requested: None,
             accepted: false,
             shown: now,
+            capture: 0,
+            capture_asked: None,
+            fetching: BTreeMap::new(),
+            fetch_order: 0,
         }
     }
 
@@ -333,6 +446,61 @@ impl<'a> Link<'a> {
                     self.shown = now;
                 }
             }
+            [b't', ..] => {
+                if number(text, 1, 2) == Some(self.capture as u64) {
+                    if let Some(c) = s.capture.as_mut().filter(|c| c.status == CaptureStatus::Arming) {
+                        c.status = if number(text, 3, 1) == Some(1) { CaptureStatus::Armed } else { CaptureStatus::Refused };
+                        self.capture_asked = Some(now);
+                    }
+                }
+            }
+            [b'T', ..] => {
+                let (Some(n), Some(state), Some(step)) = (number(text, 1, 2), number(text, 3, 1), number(text, 4, 8)) else { return Ok(()) };
+                if n != self.capture as u64 {
+                    return Ok(());
+                }
+                let t = self.board_time(step as u32) * info.dt;
+                if let Some(c) = s.capture.as_mut() {
+                    match (state, &c.status) {
+                        // the board forgot it (it restarted, or the request got lost)
+                        (0, CaptureStatus::Armed | CaptureStatus::Triggered | CaptureStatus::Fetching) => {
+                            c.status = CaptureStatus::Arming;
+                            c.samples.fill(None);
+                            c.trigger_time = None;
+                            self.capture_asked = None;
+                        }
+                        (2, CaptureStatus::Armed | CaptureStatus::Arming) => {
+                            c.status = CaptureStatus::Triggered;
+                            c.trigger_time = Some(t);
+                        }
+                        (3, CaptureStatus::Armed | CaptureStatus::Arming | CaptureStatus::Triggered) => {
+                            c.status = CaptureStatus::Fetching;
+                            c.trigger_time = Some(t);
+                            self.fetching.clear();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            [b'b', ..] => {
+                let (Some(n), Some(k)) = (number(text, 1, 2), number(text, 3, 4)) else { return Ok(()) };
+                let Some(c) = s.capture.as_mut().filter(|c| n == self.capture as u64 && c.status == CaptureStatus::Fetching) else { return Ok(()) };
+                let k = k as usize;
+                if k >= c.samples.len() || text.len() != 7 + 8 * c.settings.signals.len() {
+                    return Ok(());
+                }
+                let values: Option<Vec<f32>> = (0..c.settings.signals.len()).map(|j| number(text, 7 + 8 * j, 8).map(|b| f32::from_bits(b as u32))).collect();
+                if let Some(values) = values {
+                    c.samples[k] = Some(values);
+                    if let Some((_, order)) = self.fetching.remove(&k) {
+                        // ask again at once for what was asked before it
+                        self.fetching.retain(|_, (_, o)| *o > order);
+                    }
+                    if c.samples.iter().all(Option::is_some) {
+                        c.status = CaptureStatus::Done;
+                    }
+                }
+            }
             [b'd', ..] => {
                 let Some(step) = number(text, 1, 8) else { return Ok(()) };
                 if !self.accepted || s.new_watch || text.len() != 9 + 8 * s.watched.len() {
@@ -364,6 +532,15 @@ impl<'a> Link<'a> {
         Ok(())
     }
 
+    /// Steps since the board started, from its 32-bit count: as the last count was, give or
+    /// take half its range.
+    fn board_time(&self, step: u32) -> f64 {
+        match self.step {
+            Some(last) => (self.turns as i128 + last as i128 + step.wrapping_sub(last) as i32 as i128) as f64,
+            None => step as f64,
+        }
+    }
+
     /// The board has started again, with the parameters of the program.
     fn restarted(&mut self) {
         let mut s = self.shared.state();
@@ -381,6 +558,13 @@ impl<'a> Link<'a> {
         self.asked = None;
         self.step = None;
         self.turns = 0;
+        // a capture that is not complete starts again
+        if let Some(c) = s.capture.as_mut().filter(|c| c.status != CaptureStatus::Done && c.status != CaptureStatus::Refused) {
+            c.status = CaptureStatus::Arming;
+            c.samples.fill(None);
+            c.trigger_time = None;
+            self.capture_asked = None;
+        }
     }
 
     /// Send what is due.
@@ -449,6 +633,58 @@ impl<'a> Link<'a> {
                 let every = if s.watched.is_empty() { 0 } else { period(info, s.watched.len()).0 };
                 let wanted: String = s.watched.iter().map(|k| format!("{:04X}", info.signals[*k].index)).collect();
                 lines.push(format!("s{:02X}{every:08X}{wanted}", self.request));
+            }
+            // a capture
+            if s.new_capture {
+                s.new_capture = false;
+                self.capture = self.capture.wrapping_add(1).max(1);
+                self.capture_asked = None;
+                self.fetching.clear();
+                if s.capture.is_none() {
+                    // it does not matter if this gets lost
+                    lines.push(format!("t{:02X}{}", self.capture, "0".repeat(33)));
+                }
+            }
+            if let Some(c) = &s.capture {
+                let due_now = due(self.capture_asked, PATIENCE);
+                match c.status {
+                    CaptureStatus::Arming if due_now => {
+                        let c = &c.settings;
+                        let edge = match c.edge {
+                            Edge::None => 0,
+                            Edge::Rising => 1,
+                            Edge::Falling => 2,
+                            Edge::Either => 3,
+                        };
+                        let wanted: String = c.signals.iter().map(|k| format!("{:04X}", info.signals[*k].index)).collect();
+                        lines.push(format!(
+                            "t{:02X}{:04X}{:04X}{:04X}{edge:X}{:04X}{:016X}{wanted}",
+                            self.capture,
+                            c.depth,
+                            c.pre,
+                            c.every,
+                            info.signals[c.trigger].index,
+                            info.stored(c.level).to_bits()
+                        ));
+                        self.capture_asked = Some(now);
+                    }
+                    CaptureStatus::Armed | CaptureStatus::Triggered if due_now => {
+                        lines.push(format!("q{:02X}", self.capture));
+                        self.capture_asked = Some(now);
+                    }
+                    CaptureStatus::Fetching => {
+                        // a few lines at a time over a serial port, so that its queue on the board does not overflow
+                        let most = if info.baud == 0 { 64 } else { (info.baud as usize / 25_000).clamp(1, 16) };
+                        self.fetching.retain(|_, (sent, _)| now - *sent < PATIENCE);
+                        let missing: Vec<usize> = (0..c.samples.len()).filter(|k| c.samples[*k].is_none() && !self.fetching.contains_key(k)).collect();
+                        for k in missing.into_iter().take(most.saturating_sub(self.fetching.len())) {
+                            self.fetch_order += 1;
+                            self.fetching.insert(k, (now, self.fetch_order));
+                            lines.push(format!("g{:02X}{k:04X}", self.capture));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         self.reading.retain(|_, sent| now - *sent < PATIENCE);

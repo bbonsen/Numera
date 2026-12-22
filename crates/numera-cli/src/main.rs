@@ -23,6 +23,7 @@ Usage:
   numera sim <model.nsim> [--csv <out.csv>] [--plot <out.svg>]
                                       Simulate a block-diagram model (also: numera <model.nsim>)
   numera codegen <model.nsim> [-o <dir>]
+  numera codegen <model.nsim> --fixed <subsystem> [--word 16] [-o <dir>]   fixed-point C of a subsystem
                                       Generate C code for a microcontroller
   numera fmu <model.nsim> [-o <out.fmu>] [--fmi 2|3] [--me] [--no-binary]
                                       Export the model as an FMU (Co-Simulation; --me adds
@@ -122,6 +123,7 @@ fn main() -> ExitCode {
             None => Err("usage: numera sim <model.nsim>".into()),
         },
         Some("codegen") => match args.get(1) {
+            Some(f) if flag(&args, "--fixed").is_some() => run_fixed(f, &args),
             Some(f) => run_codegen(f, flag(&args, "-o").unwrap_or_else(|| "generated".into())),
             None => Err("usage: numera codegen <model.nsim> [-o <dir>]".into()),
         },
@@ -471,6 +473,31 @@ fn run_codegen(path: &str, dir: String) -> Result<(), String> {
     }
     let c_file = code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").map(|(n, _)| n.as_str()).unwrap_or("model.c");
     println!("\nBuild and run on this computer:\n  cc -std=c99 -O2 -o {dir}/model_test {dir}/main.c {dir}/{c_file} -lm && {dir}/model_test");
+    Ok(())
+}
+
+/// Fixed-point C of a subsystem, with a test that replays the simulation.
+fn run_fixed(path: &str, args: &[String]) -> Result<(), String> {
+    use numera_sim::firmware::fixed::{generate_fixed, FixedOptions};
+    let model = numera_sim::load_model(path)?;
+    let sub = flag(args, "--fixed").unwrap_or_default();
+    let word = match flag(args, "--word") {
+        Some(w) => w.parse().map_err(|_| format!("`{w}`: --word takes the bits of a word, 8 to 32"))?,
+        None => 16,
+    };
+    let code = generate_fixed(&model, &sub, &FixedOptions { word, ..Default::default() })?;
+    let dir = flag(args, "-o").unwrap_or_else(|| "generated".into());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {dir}: {e}"))?;
+    for (f, body) in &code.files {
+        let p = Path::new(&dir).join(f);
+        std::fs::write(&p, body).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+        println!("wrote {}", p.display());
+    }
+    for s in &code.signals {
+        println!("  {:<24} {:<8} logged {} .. {}", s.name, s.format.q(), s.range.0, s.range.1);
+    }
+    let p = &code.prefix;
+    println!("\nCompare with the simulation on this computer:\n  cc -std=c99 -O2 -o {dir}/{p}_test {dir}/{p}.c {dir}/{p}_test.c -lm && {dir}/{p}_test");
     Ok(())
 }
 

@@ -1598,6 +1598,8 @@ impl Kernel {
                     "signals": info.signals.iter().map(|s| &s.name).collect::<Vec<_>>(),
                     "watched": session.state().watched,
                     "most": numera_sim::firmware::tuning::MAX_WATCHED,
+                    "capture_signals": numera_sim::firmware::tuning::CAPTURE_SIGNALS,
+                    "capture_values": info.capture_values,
                 });
                 self.tuning = Some((self.next_job, session, info));
                 Ok(out)
@@ -1607,6 +1609,7 @@ impl Kernel {
                 let window = args.get("window").and_then(Json::as_f64).filter(|w| *w > 0.0).unwrap_or(10.0);
                 let mut out = tuning_json(session, model);
                 out["figures"] = tuning_figures(session, window).iter().map(figures::screen_svg).collect();
+                out["capture_figures"] = capture_figures(session).iter().map(figures::screen_svg).collect();
                 Ok(out)
             }
             // the model was edited: pass changed parameters on to the board
@@ -1646,6 +1649,36 @@ impl Kernel {
                 let list = args.get("signals").and_then(Json::as_array).ok_or("missing `signals`")?;
                 let signals: Option<Vec<usize>> = list.iter().map(|s| s.as_u64().map(|s| s as usize)).collect();
                 self.tuning(args)?.1.watch(&signals.ok_or("`signals` must be numbers")?)?;
+                Ok(json!({}))
+            }
+            // a scope on the board: `signals`, `depth` samples (0: end the capture), `pre` of
+            // them before the trigger, one every `every` steps; `edge` none, rising, falling or
+            // either; `trigger` (a signal) and `level`
+            "tune_capture" => {
+                let session = &self.tuning(args)?.1;
+                let depth = args.get("depth").and_then(Json::as_u64).unwrap_or(0) as usize;
+                if depth == 0 {
+                    session.capture(None)?;
+                    return Ok(json!({}));
+                }
+                let list = args.get("signals").and_then(Json::as_array).ok_or("missing `signals`")?;
+                let signals: Option<Vec<usize>> = list.iter().map(|s| s.as_u64().map(|s| s as usize)).collect();
+                let edge = match args.get("edge").and_then(Json::as_str).unwrap_or("none") {
+                    "none" => tuning::Edge::None,
+                    "rising" => tuning::Edge::Rising,
+                    "falling" => tuning::Edge::Falling,
+                    "either" => tuning::Edge::Either,
+                    other => return Err(format!("`edge` is none, rising, falling or either, not `{other}`")),
+                };
+                session.capture(Some(tuning::CaptureSettings {
+                    signals: signals.ok_or("`signals` must be numbers")?,
+                    depth,
+                    pre: args.get("pre").and_then(Json::as_u64).unwrap_or(0) as usize,
+                    every: args.get("every").and_then(Json::as_u64).unwrap_or(1) as u32,
+                    edge,
+                    trigger: args.get("trigger").and_then(Json::as_u64).unwrap_or(0) as usize,
+                    level: args.get("level").and_then(Json::as_f64).unwrap_or(0.0),
+                }))?;
                 Ok(json!({}))
             }
             "tune_stop" => {
@@ -1696,7 +1729,51 @@ fn tuning_json(session: &tuning::Session, model: &TuningInfo) -> Json {
         tuning::Status::Ended => "ended",
     };
     let fault = s.fault.map(|(code, step)| numera_sim::firmware::fault_text(code, step as f64 * model.dt));
-    json!({ "status": status, "error": s.error, "restarts": s.restarts, "fault": fault, "period": s.period, "time": s.t.back(), "parameters": parameters })
+    let capture = s.capture.as_ref().map(|c| {
+        let status = match c.status {
+            tuning::CaptureStatus::Arming => "arming",
+            tuning::CaptureStatus::Armed => "armed",
+            tuning::CaptureStatus::Triggered => "triggered",
+            tuning::CaptureStatus::Fetching => "fetching",
+            tuning::CaptureStatus::Done => "done",
+            tuning::CaptureStatus::Refused => "refused",
+        };
+        json!({ "status": status, "received": c.received(), "depth": c.settings.depth, "trigger_time": c.trigger_time })
+    });
+    json!({ "status": status, "error": s.error, "restarts": s.restarts, "fault": fault, "period": s.period, "time": s.t.back(), "parameters": parameters, "capture": capture })
+}
+
+/// The capture as far as it arrived: its signals against the time from the trigger.
+pub fn capture_figures(session: &tuning::Session) -> Vec<numera_core::plot::Figure> {
+    use numera_core::plot::{Figure, PlotKind, Series};
+    let info = session.info();
+    let s = session.state();
+    let Some(c) = s.capture.as_ref().filter(|c| c.received() > 0) else { return Vec::new() };
+    let rows: Vec<usize> = (0..c.samples.len()).filter(|k| c.samples[*k].is_some()).collect();
+    let x: Vec<f64> = rows.iter().map(|k| c.time(*k, info.dt)).collect();
+    let title = match c.trigger_time {
+        Some(t) => format!("capture: {} samples, trigger at {} s on the board", c.samples.len(), numera_core::strings::short_num(t)),
+        None => format!("capture: {} samples", c.samples.len()),
+    };
+    vec![Figure {
+        title: Some(title),
+        xlabel: Some("time from the trigger [s]".into()),
+        grid: true,
+        xlim: Some((c.time(0, info.dt), c.time(c.samples.len() - 1, info.dt))),
+        series: c
+            .settings
+            .signals
+            .iter()
+            .enumerate()
+            .map(|(j, k)| Series {
+                x: x.clone(),
+                y: rows.iter().map(|r| c.samples[*r].as_ref().map_or(f64::NAN, |v| v[j] as f64)).collect(),
+                label: Some(info.signals[*k].name.clone()),
+                kind: PlotKind::Line,
+            })
+            .collect(),
+        ..Default::default()
+    }]
 }
 
 /// The watched signals of the last `window` seconds: a plot for every scope and for all

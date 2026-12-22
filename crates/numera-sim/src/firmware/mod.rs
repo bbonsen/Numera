@@ -8,6 +8,7 @@
 
 pub mod desktop;
 mod esp32;
+pub mod fixed;
 mod rp2040;
 mod rpi;
 mod stm32;
@@ -118,6 +119,16 @@ const ENCODER_PORTS: [&str; 2] = ["angle", "speed"];
 /// Numbers in a line on the serial port, at most.
 const SERIAL_SIGNALS: usize = 16;
 const SERIAL_BAUDS: [u32; 8] = [9600, 19200, 38400, 57600, 115_200, 230_400, 460_800, 921_600];
+
+/// Values (samples times signals) that a board keeps for a capture of live tuning: 16 KiB
+/// on the STM32F4 (128 KiB of RAM), 32 KiB on the Pico and the ESP32, 256 KiB on Linux.
+fn capture_values(plan: &Plan) -> usize {
+    match plan {
+        Plan::Stm32(_) => 4096,
+        Plan::Rp2040(_) | Plan::Esp32(_) => 8192,
+        Plan::Rpi(_) | Plan::Desktop(_) => 65536,
+    }
+}
 
 /// Bit rate of the data phase of CAN FD frames unless the target sets one.
 const DATA_BITRATE: u32 = 2_000_000;
@@ -592,7 +603,7 @@ pub fn generate_project(model: &Model) -> Result<GeneratedCode, String> {
         files.push((if f == "main.c" { "host_test/main.c".to_string() } else { format!("src/{f}") }, body));
     }
     if m.target.as_ref().is_some_and(|t| t.tuning) {
-        let mut c = tuning::tuning_c(&compiled.model, &name, version);
+        let mut c = tuning::tuning_c(&compiled.model, &name, version, capture_values(&plan));
         if matches!(plan, Plan::Desktop(_)) {
             // the same protocol over UDP
             c = c.replace("#include \"serial.h\"", "#include \"link.h\"").replace("serial_read()", "link_read()").replace("serial_write(", "link_write(");
