@@ -291,6 +291,11 @@ pub fn concat(rows: Vec<Vec<Value>>) -> Result<Value> {
 pub fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Num(x) | Value::Bool(x), Value::Num(y) | Value::Bool(y)) => x.rows == y.rows && x.cols == y.cols && x.data == y.data,
+        // the class does not matter: isequal(int8(1), 1) is true
+        (Value::Typed(_), Value::Num(_) | Value::Bool(_) | Value::Typed(_)) | (Value::Num(_) | Value::Bool(_), Value::Typed(_)) => {
+            let (x, y) = (a.as_matrix().unwrap(), b.as_matrix().unwrap());
+            x.dims() == y.dims() && x.data == y.data
+        }
         (Value::Str(x) | Value::Char(x), Value::Str(y) | Value::Char(y)) => x == y,
         (Value::Complex(x), Value::Complex(y)) => x == y,
         (Value::Cell(x), Value::Cell(y)) => x.rows == y.rows && x.cols == y.cols && x.data.iter().zip(&y.data).all(|(p, q)| values_equal(p, q)),

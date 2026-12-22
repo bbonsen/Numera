@@ -28,6 +28,7 @@ const CASES: &[(&str, usize, &str, &str)] = &[
     ("anonymous function", 50_000, "f = @(v) v + 1;", "s = 0; for k = 1:N, s = f(s); end"),
     ("builtin call", 100_000, "", "s = 0; for k = 1:N, s = s + abs(-k) + max(k, 2); end"),
     ("struct field", 100_000, "p.count = 0;", "for k = 1:N, p.count = p.count + 1; end"),
+    ("compound assignment", 200_000, "x = zeros(1, 10);", "s = 0; for k = 1:N, s += k; x(mod(k, 10) + 1) += 1; end"),
     ("matrix element 2-D", 50_000, "A = zeros(100, 100);", "for k = 1:N, A(mod(k, 100) + 1, 7) = k; end"),
 ];
 

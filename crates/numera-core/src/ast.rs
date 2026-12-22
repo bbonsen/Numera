@@ -111,6 +111,10 @@ pub struct FuncDef {
 pub enum StmtKind {
     Expr(Expr),
     Assign(Vec<LValue>, Expr),
+    /// Octave's `x(i) += e` (also `-= *= /= ^=`, `x++`, `x--`): the target and the value
+    /// `x(i) + (e)` it gets. Like `Assign`, except that the target's subscripts are
+    /// evaluated once.
+    OpAssign(LValue, Expr),
     If(Vec<(Expr, Vec<Stmt>)>, Option<Vec<Stmt>>),
     For(String, Expr, Vec<Stmt>),
     While(Expr, Vec<Stmt>),

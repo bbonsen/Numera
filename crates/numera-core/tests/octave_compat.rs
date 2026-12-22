@@ -5,8 +5,9 @@
 //! table doubles as a list of the semantics Numera promises to share with m-script.
 //!
 //! Known, deliberate differences (not tested here): int64/uint64 are exact only up to
-//! 2^53; `disp` and matrix display use Numera's own number format; `k++` and `+=`
-//! (Octave-only syntax) are not supported.
+//! 2^53; `disp` and matrix display use Numera's own number format; `++`/`--` work only
+//! as statements (`k++`), not inside expressions or before the name (`++k`), so that
+//! MATLAB code such as `y = a ++b` keeps its meaning.
 
 use numera_core::{Interpreter, Value};
 
@@ -496,6 +497,32 @@ const CASES: &[(&str, &str, Want)] = &[
     ("try, x = int8([1 2]) * int8([1; 2]); catch, x = 1; end", "x", N(&[1.0])),
     ("x = int8([1 2]) * 2;", "x", N(&[2.0, 4.0])),
     ("x = size(zeros(2, 2, 3, 'int8'));", "x", N(&[2.0, 2.0, 3.0])),
+    ("x = class(int8(1):int8(3));", "x", T("int8")),
+    ("x = class(1:int8(3));", "x", T("int8")),
+    ("x = uint8(250):2:uint8(255);", "x", N(&[250.0, 252.0, 254.0])),
+    ("x = class(single(1):3);", "x", T("single")),
+    ("x = ''; for k = int8(1):int8(2), x = class(k); end", "x", T("int8")),
+    ("x = [10 20 30]; x = x(int8(2));", "x", N(&[20.0])),
+    ("x = [10 20 30]; x(uint8([1 3])) = 0;", "x", N(&[0.0, 20.0, 0.0])),
+    ("x = int8(5) > int16(3);", "x", B(&[1.0])), // comparisons work across integer classes
+    ("x = isequal(int8([1 2]), [1 2]);", "x", B(&[1.0])),
+    // ---- Octave's compound assignment and increment ----
+    ("x = 5; x += 2;", "x", N(&[7.0])),
+    ("x = 5; x -= 2; x *= 3; x /= 3; x ^= 2;", "x", N(&[9.0])),
+    ("x = 2; x *= 1 + 2;", "x", N(&[6.0])), // the whole right side: x = x * (1 + 2)
+    ("x = [1 2; 3 4]; x *= [1; 1];", "x", N(&[3.0, 7.0])), // `*=` is the matrix product
+    ("x = 1; x++; x++; x--;", "x", N(&[2.0])),
+    ("x = [1 2 3]; x(2) += 10; x(end) -= 1;", "x", N(&[1.0, 12.0, 2.0])),
+    ("x = magic(3); x(2, :) += 10;", "x", S((3, 3), &[8.0, 13.0, 4.0, 1.0, 15.0, 9.0, 6.0, 17.0, 2.0])),
+    ("s.n = 1; s.n += 2; x = s.n;", "x", N(&[3.0])),
+    ("c = {1, 2}; c{2} *= 5; x = c{2};", "x", N(&[10.0])),
+    ("x = int8(120); x += 10;", "x", N(&[127.0])),
+    ("x = int8(5); x++; x = class(x);", "x", T("int8")),
+    ("x = 1; x += [1 2];", "x", N(&[2.0, 3.0])),
+    ("a = 2; b = 3; x = a ++b;", "x", N(&[5.0])), // MATLAB's a + (+b), not an increment
+    ("a = 2; b = 3; x = [a ++b];", "x", N(&[2.0, 3.0])),
+    ("a = 2; b = 3; x = [a --b];", "x", N(&[2.0, 3.0])), // [a, -(-b)]
+    ("a = 2; b = 3; x = a --b;", "x", N(&[5.0])),
 ];
 
 fn check(code: &str, var: &str, want: &Want) -> Result<(), String> {

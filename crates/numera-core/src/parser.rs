@@ -410,6 +410,9 @@ impl Parser {
             }
             self.pos = save;
         }
+        if let Some(k) = self.compound_assignment()? {
+            return Ok(k);
+        }
         let e = self.expr()?;
         if self.is_op("=") {
             let lv = to_lvalue(&e).ok_or_else(|| self.err("Invalid assignment target").hint("use `==` to compare values"))?;
@@ -418,6 +421,58 @@ impl Parser {
             return Ok(StmtKind::Assign(vec![lv], rhs));
         }
         Ok(StmtKind::Expr(e))
+    }
+
+    /// Octave's `x += e`, `x -= e`, `x *= e`, `x /= e`, `x ^= e`, `x++` and `x--`, also on
+    /// indexed targets (`x(i) += 1`, `s.f -= 2`), as the plain assignment `x = x + (e)`.
+    /// Only written without a space inside the operator (`+=`, `++`), and `++`/`--` only
+    /// at the end of a statement: none of these is valid MATLAB, so no MATLAB code changes
+    /// meaning (`a ++b` stays `a + +b`). Leaves the position unchanged when it is not one.
+    fn compound_assignment(&mut self) -> Result<Option<StmtKind>> {
+        if !matches!(self.peek(), Tok::Ident(_)) {
+            return Ok(None);
+        }
+        let save = self.pos;
+        let Ok(target) = self.postfix() else {
+            self.pos = save;
+            return Ok(None);
+        };
+        let adjacent = |p: &Parser, k: usize| {
+            let (a, b) = (&p.toks[p.pos + k], &p.toks[(p.pos + k + 1).min(p.toks.len() - 1)]);
+            a.line == b.line && b.col == a.col + 1
+        };
+        let op = match (self.peek(), self.peek_at(1)) {
+            (Tok::Op(o @ ("+" | "-" | "*" | "/" | "^")), Tok::Op("=")) if adjacent(self, 0) => Some(*o),
+            (Tok::Op(o @ ("+" | "-")), Tok::Op(o2))
+                if o == o2 && adjacent(self, 0) && matches!(self.peek_at(2), Tok::Newline | Tok::Eof | Tok::Op(";" | ",")) =>
+            {
+                Some(if *o == "+" { "++" } else { "--" })
+            }
+            _ => None,
+        };
+        let (Some(op), Some(lv)) = (op, to_lvalue(&target)) else {
+            self.pos = save;
+            return Ok(None);
+        };
+        let col = self.col();
+        self.next();
+        self.next();
+        let (bin, rhs) = match op {
+            "++" => (BinOp::Add, Expr::Num(1.0)),
+            "--" => (BinOp::Sub, Expr::Num(1.0)),
+            o => {
+                let bin = match o {
+                    "+" => BinOp::Add,
+                    "-" => BinOp::Sub,
+                    "*" => BinOp::MatMul,
+                    "/" => BinOp::MatDiv,
+                    _ => BinOp::MatPow,
+                };
+                (bin, self.expr()?)
+            }
+        };
+        let value = self.at(col, Expr::Binary(bin, Box::new(target), Box::new(rhs)));
+        Ok(Some(StmtKind::OpAssign(lv, value)))
     }
 
     fn try_lvalue_list(&mut self) -> Option<Vec<LValue>> {

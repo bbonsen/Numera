@@ -204,6 +204,10 @@ fn binary_typed(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
             return Err(Error::msg(format!("Cannot combine a {} with a {}", a.type_name(), b.type_name())));
         }
     }
+    // comparisons and logical operators work across integer classes: int8(5) > int16(3)
+    if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or) {
+        return crate::interp::binary(op, &as_double(a), &as_double(b));
+    }
     let class = result_class(a, b, op_name(op))?.expect("a typed side");
     let (x, y) = (as_double(a), as_double(b));
     let scalar = |v: &Value| v.size() == (1, 1);
