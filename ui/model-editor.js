@@ -129,6 +129,7 @@
     }],
     ["Custom", {
       script: { inputs: ["u"], outputs: ["y"], code: "y = 2 * u;" },
+      fmu: { file: "model.fmu" },
       chart: {
         inputs: ["u"], outputs: ["y"],
         states: [{ name: "Off", entry: "y = 0;", pos: [40, 60] }, { name: "On", entry: "y = 1;", pos: [320, 60] }],
@@ -165,7 +166,7 @@
     pulse: "Pulse", min_max: "MinMax", relational: "Relational", logic: "Logic", mux: "Mux", demux: "Demux",
     lookup1d: "1-D lookup", lookup2d: "2-D lookup", dead_zone: "Dead zone", quantizer: "Quantizer",
     backlash: "Backlash", rate_limiter: "Rate limiter",
-    from_workspace: "From workspace", from_file: "From file", script: "Script", chart: "State machine",
+    from_workspace: "From workspace", from_file: "From file", script: "Script", fmu: "FMU", chart: "State machine",
     digital_in: "Digital in", digital_out: "Digital out", analog_in: "Analog in", pwm_out: "PWM out",
     can_receive: "CAN receive", can_transmit: "CAN transmit",
     encoder: "Encoder", serial_receive: "Serial receive", serial_transmit: "Serial transmit",
@@ -232,6 +233,7 @@
     lookup1d: "interpolates in a table, curve",
     lookup2d: "interpolates in a table of two inputs, map",
     script: "your own Numera code",
+    fmu: "a model from another tool (Functional Mock-up Unit, FMI 2.0 or 3.0), co-simulation",
     chart: "states and transitions, statechart",
     digital_in: "reads a pin: button, switch, GPIO",
     digital_out: "sets a pin: LED, relay, GPIO",
@@ -319,6 +321,7 @@
     lookup1d: AXES + path("M6 16l4-6 4 2.5L19 6") + '<circle class="solid" cx="6" cy="16" r="1.3"/><circle class="solid" cx="10" cy="10" r="1.3"/><circle class="solid" cx="14" cy="12.5" r="1.3"/><circle class="solid" cx="19" cy="6" r="1.3"/>',
     lookup2d: path("M4 4h16v16H4zM4 9.3h16M4 14.7h16M9.3 4v16M14.7 4v16"),
     script: path("M7 7l-5 5 5 5M17 7l5 5-5 5M14 5l-4 14"),
+    fmu: path("M4 7l8-4 8 4v10l-8 4-8-4zM4 7l8 4 8-4M12 11v10"),
     chart: '<rect x="2.5" y="4" width="8" height="6" rx="2"/><rect x="13.5" y="14" width="8" height="6" rx="2"/>' + path("M10.5 7h5a2 2 0 0 1 2 2v5M13.5 17h-5a2 2 0 0 1-2-2v-5"),
     digital_in: path("M3 16h3V8h5v8h3M14 12h7M18 9l3 3-3 3"),
     digital_out: path("M3 12h7M7 9l3 3-3 3M10 16h3V8h5v8h3"),
@@ -573,6 +576,7 @@
       case "can_receive": case "serial_receive": case "i2c_read": case "spi_read": return b.sim_input ? (b.signals || []).length : 0;
       case "can_transmit": case "serial_transmit": case "i2c_write": case "spi_write": return (b.signals || []).length;
       case "script": return (b.inputs || []).length;
+      case "fmu": return fmuOf(b)?.inputs?.length ?? 1;
       case "chart": return (b.inputs || []).length + inEvents(b).length;
       default: return 1;
     }
@@ -592,6 +596,7 @@
     if (b.type === "switch_case") return caseOuts(b).length;
     if (b.type === "bus_selector") return (b.select || []).length;
     if (b.type === "script") return (b.outputs || []).length;
+    if (b.type === "fmu") return fmuOf(b)?.outputs?.length ?? 1;
     if (b.type === "chart") return (b.outputs || []).length + outEvents(b).length + (b.state_output ? 1 : 0);
     return 1;
   };
@@ -604,6 +609,7 @@
     if (b.type === "xy_scope") return ["x", "y"];
     if (b.type === "lookup2d") return ["row", "col"];
     if (b.type === "script") return b.inputs || [];
+    if (b.type === "fmu") return fmuOf(b)?.inputs || [];
     if (b.type === "chart") return [...(b.inputs || []), ...inEvents(b).map((e) => "⚡" + e.name)];
     if (b.type.endsWith("_transmit") || (b.type.endsWith("_receive") && b.sim_input)) return (b.signals || []).map((x) => x.name);
     if (b.type === "sum") return (String(b.signs).match(/[+-]/g) || []);
@@ -620,6 +626,7 @@
     if (b.type === "encoder") return ["angle", "speed"];
     if (b.type.endsWith("_receive")) return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
     if (b.type === "script") return b.outputs || [];
+    if (b.type === "fmu") return fmuOf(b)?.outputs || [];
     if (b.type === "chart") return [...(b.outputs || []), ...outEvents(b).map((e) => "⚡" + e.name), ...(b.state_output ? ["state"] : [])];
     if (b.type === "if") return ifOuts(b);
     if (b.type === "switch_case") return caseOuts(b);
@@ -686,6 +693,7 @@
       case "from_workspace": return typeof b.data === "string" ? b.data : `${(b.data || []).length} rows`;
       case "from_file": return String(b.file || "").split(/[\\/]/).pop();
       case "script": return String(b.code || "").split("\n")[0];
+      case "fmu": return fmuOf(b)?.error ? "⚠ " + String(b.file || "").split(/[\\/]/).pop() : String(b.file || "").split(/[\\/]/).pop();
       case "chart": return `${(b.states || []).length} states`;
       case "pulse": return `⊓ ${fmt(b.period ?? 1)}s ${Math.round(100 * (b.duty ?? 0.5))}%`;
       case "min_max": return b.function === "max" ? "max" : "min";
@@ -796,6 +804,9 @@
       const sb = by.get(a.id), tb = by.get(b.id);
       // a component's ports are known once the catalog is in
       if ((isComp(sb) && !comp(sb)) || (isComp(tb) && !comp(tb))) return sb && tb;
+      // so are an FMU's, once its file is read (a missing FMU keeps its wires)
+      const fmuUnknown = (x) => x?.type === "fmu" && (!fmuOf(x) || fmuOf(x).error);
+      if (fmuUnknown(sb) || fmuUnknown(tb)) return sb && tb;
       return sb && tb && a.port >= 1 && a.port <= nOutputs(sb) && b.port >= 1 && b.port <= nInputs(tb);
     });
     if (!d.links) return;
@@ -2241,6 +2252,7 @@
       if (b.type === "library_block") return libraryProps(box, b, d);
       if (isComp(b)) return componentProps(box, b);
       if (b.type === "script" || b.type === "chart") userProps(box, b, d);
+      if (b.type === "fmu") return fmuProps(box, b);
       if (b.type in PIN_USE) { if (!boards) loadBoards(); pinField(box, b, "pin", b.type === "encoder" ? "Pin A" : "Pin"); }
       if (b.type === "encoder") pinField(box, b, "pin_b", "Pin B");
       if (b.type.startsWith("serial_")) serialProps(box, b, d);
@@ -2438,6 +2450,53 @@
     const help = el("div", { class: "help" }, box);
     help.innerHTML = `<b>How to</b><br>Drag blocks from the palette (or click them). Drag from an output port (right) to an input port (left) to connect. Click a block to edit it, and drag a corner to resize it; double-click a subsystem to open it.<br>Drag a segment of a wire to route it; click a wire to give it a label. Double-click the background to add a text label.<br>
       Scroll or pinch to zoom, drag the background to pan.<br>Shift or Ctrl/⌘ click, or Shift drag on the background, selects several blocks; <kbd>Ctrl/⌘ A</kbd> selects all.<br><kbd>Ctrl/⌘ C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> copy, cut and paste blocks with the wires between them, <kbd>Ctrl/⌘ D</kbd> duplicates, <kbd>R</kbd> turns, <kbd>Del</kbd> deletes, <kbd>Ctrl/⌘ Z</kbd> undoes.`;
+  }
+
+  // ------------------------------------------------------------ FMU blocks
+  // An FMU block's ports are the FMU's inputs and outputs: the kernel reads them (fmu_info)
+  // from the file, relative to the model's folder; cached by model file and FMU file.
+  const fmuCache = new Map();
+  function fmuOf(b) {
+    const key = `${st.path || ""}|${b.file || ""}`;
+    if (!fmuCache.has(key)) {
+      fmuCache.set(key, null);
+      call("fmu_info", { file: b.file || "", path: st.path || "" }).then(
+        (r) => { fmuCache.set(key, r); renderDiagram(); if (st.sel?.id === b.id) renderProps(); },
+        (e) => { fmuCache.set(key, { error: String(e) }); renderDiagram(); if (st.sel?.id === b.id) renderProps(); },
+      );
+    }
+    return fmuCache.get(key);
+  }
+  function fmuProps(box, b) {
+    field(box, "file", b.file || "", (s) => mutate(() => (b.file = s.trim())), { hint: "the .fmu file; relative to the model file" });
+    const info = fmuOf(b);
+    if (info?.error) el("div", { class: "err" }, box, info.error);
+    else if (!info) el("div", { class: "muted" }, box, "reading the FMU…");
+    else {
+      const ifaces = [info.cs && "Co-Simulation", info.me && "Model Exchange"].filter(Boolean).join(" and ");
+      el("div", { class: "info" }, box, `${info.model_name} · FMI ${info.fmi} · ${ifaces} · ${info.inputs.length} inputs, ${info.outputs.length} outputs`);
+    }
+    const opts = [["", "default (Co-Simulation if it has it)"], ["cs", "Co-Simulation"], ["me", "Model Exchange"]];
+    field(box, "interface", b.interface || "", (v) => mutate(() => setOrDelete(b, "interface", v || undefined)),
+      { options: opts, hint: "Co-Simulation: the FMU steps itself at the sample time. Model Exchange: the model's solver integrates the FMU's states." });
+    if (b.interface !== "me") {
+      field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : parseNum(s); if (v !== undefined && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "ts", v)); },
+        { placeholder: info?.step_size ? `the FMU's step ${info.step_size}` : `dt = ${st.model.dt}`, hint: "how often the FMU takes a step (its outputs are those of its last step)" });
+    }
+    const ps = info?.params || [];
+    const text = Object.entries(b.params || {}).map(([k, v]) => `${k} = ${v}`).join("\n");
+    field(box, "parameters", text, (s) => {
+      const out = {};
+      for (const line of s.split(/[\n;,]+/).map((x) => x.trim()).filter(Boolean)) {
+        const m = line.match(/^([^=]+?)\s*=\s*(.+)$/);
+        if (!m) throw new Error("name = value, one per line");
+        const v = Number(m[2]);
+        if (!Number.isFinite(v)) throw new Error(`${m[1]}: not a number`);
+        out[m[1]] = v;
+      }
+      mutate(() => setOrDelete(b, "params", Object.keys(out).length ? out : undefined));
+    }, { textarea: 3, placeholder: ps.length ? ps.slice(0, 3).map((p) => `${p.name} = ${p.start ?? 0}`).join("\n") : "name = value",
+      hint: ps.length ? `its parameters: ${ps.map((p) => p.name).join(", ")}` : "this FMU has no Real parameters" });
   }
 
   // ------------------------------------------------------------ block libraries

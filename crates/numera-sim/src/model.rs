@@ -876,6 +876,23 @@ pub enum BlockKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ts: Option<f64>,
     },
+    /// An FMU (FMI 2.0 or 3.0, see [`crate::fmu`]): its Real inputs and outputs are the
+    /// block's ports. Co-Simulation steps the FMU at the sample time `ts` (default: its
+    /// DefaultExperiment step size, else the model's `dt`); its outputs are those of its last
+    /// step. Model Exchange gives its states to the model's solver. A relative path is
+    /// relative to the model file.
+    Fmu {
+        file: String,
+        /// `"cs"` (Co-Simulation) or `"me"` (Model Exchange); default: Co-Simulation if the
+        /// FMU has it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interface: Option<String>,
+        /// Values for the FMU's parameters (or other variables it lets be set), by name.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts: Option<f64>,
+    },
     /// An event-based state machine (see [`crate::chart`]).
     Chart {
         /// Data inputs (scalar), by variable name.
@@ -1384,6 +1401,7 @@ impl BlockKind {
             BlockKind::FromFile { .. } => "from_file",
             BlockKind::Script { .. } => "script",
             BlockKind::Chart { .. } => "chart",
+            BlockKind::Fmu { .. } => "fmu",
             BlockKind::DigitalIn { .. } => "digital_in",
             BlockKind::DigitalOut { .. } => "digital_out",
             BlockKind::AnalogIn { .. } => "analog_in",
@@ -1425,6 +1443,7 @@ impl BlockKind {
             BlockKind::I2cRead { sim_input, signals, .. } | BlockKind::SpiRead { sim_input, signals, .. } => if *sim_input { signals.len() } else { 0 },
             BlockKind::I2cWrite { signals, .. } | BlockKind::SpiWrite { signals, .. } => signals.len(),
             BlockKind::Script { inputs, .. } => inputs.len(),
+            BlockKind::Fmu { file, .. } => crate::fmu::get(std::path::Path::new(file)).map_or(0, |f| f.inputs.len()),
             BlockKind::Physical { component, .. } => crate::physical::io_counts(component).0,
             BlockKind::Probe { .. } | BlockKind::ConnectionPort => 0,
             BlockKind::PhysicalNetwork(n) | BlockKind::PhysicalTap { net: n, .. } => n.n_inputs(),
@@ -1458,6 +1477,7 @@ impl BlockKind {
             BlockKind::Encoder { .. } => 2,
             BlockKind::Demux { outputs } => *outputs,
             BlockKind::Script { outputs, .. } => outputs.len(),
+            BlockKind::Fmu { file, .. } => crate::fmu::get(std::path::Path::new(file)).map_or(0, |f| f.outputs.len()),
             BlockKind::Chart { outputs, events, state_output, .. } => {
                 outputs.len() + events.iter().filter(|e| e.scope == EventScope::Output).count() + *state_output as usize
             }
@@ -1485,6 +1505,10 @@ impl BlockKind {
             | BlockKind::Chart { ts, .. }
             | BlockKind::RandomNumber { ts, .. } => Some(ts.unwrap_or(default_dt)),
             BlockKind::Script { ts: Some(ts), .. } => Some(*ts),
+            BlockKind::Fmu { file, interface, ts, .. } => {
+                let f = crate::fmu::get(std::path::Path::new(file)).ok()?;
+                (!f.model_exchange(interface.as_deref()).ok()?).then(|| ts.or(f.desc.step_size).unwrap_or(default_dt))
+            }
             _ => None,
         }
     }

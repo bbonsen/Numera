@@ -10,6 +10,7 @@
 
 pub mod lang;
 pub mod library;
+pub mod modelica;
 pub mod network;
 mod tape;
 pub mod units;

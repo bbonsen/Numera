@@ -1,0 +1,16 @@
+% FMU round trip — run in the examples folder:  numera run fmu_roundtrip.nm
+%
+% fmu_plant.nsim (an RC filter and an oscillator) becomes an FMU made from its generated C:
+% FMI 2.0, Co-Simulation and Model Exchange, with its C sources and a binary for this
+% computer (a C compiler is needed: cc, gcc or clang). fmu_host.nsim then uses it in an FMU
+% block, driven by a square wave.
+
+fmuexport("fmu_plant.nsim", "fmu_plant.fmu", "ModelExchange", true);
+[t, y, names] = simulate("fmu_host.nsim");
+disp(names)
+fprintf("v_C at the end: %.4f V\n", y(end, 2));
+
+plot(t, y(:, 2), t, y(:, 1));
+legend("v_C", "oscillator");
+xlabel("t [s]");
+title("fmu_plant as an FMU in fmu_host");

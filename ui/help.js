@@ -1235,7 +1235,20 @@ it can log every step to a CSV file, run faster than real time or as fast as it 
 <p><b>Real time.</b> Press <b>Real time</b> next to Simulate to run a fixed-step model paced to the clock, at the speed chosen next to it,
 to the stop time or until Stop. The plots scroll while it runs, and each change of a number in the diagram is taken between two
 steps; other changes wait for the next run. The bar above the plots shows the overruns (steps that ended late) and the load of a step.
-In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code>.</p>`,
+In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code>.</p>
+<p><b>FMUs.</b> A Functional Mock-up Unit (<code>.fmu</code>, FMI 2.0 or 3.0) is a model from another tool. The <b>FMU</b> block
+(under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real inputs and outputs become the block's ports.
+As a <b>co-simulation</b> the FMU takes a step every <b>ts</b> (by default its own step size) with the inputs held over the step,
+and its outputs are those of its last step; with <b>Model Exchange</b> the model's solver integrates the FMU's states, so it
+matches the FMU's model as closely as the solver allows (FMUs with event indicators run as co-simulation only). Set its parameters by
+name under <b>parameters</b>. The FMU's binary for this computer is used, or its C sources are compiled (cc, gcc or clang). An FMU runs
+its own code: open FMUs only from people you trust. An FMU block has no generated C and cannot be linearized.</p>
+<p><b>Exporting an FMU.</b> <code>numera fmu model.nsim -o model.fmu</code> (or <code>fmuexport("model.nsim", "model.fmu")</code> in code)
+makes an FMU of a model from its generated C: its inports are the FMU's inputs, its outports its outputs, its step size <b>dt</b>.
+<code>--fmi 3</code> (<code>"FMI", 3</code>) for FMI 3.0, <code>--me</code> (<code>"ModelExchange", true</code>) adds Model Exchange for
+models without sampled blocks, modes or events; the FMU holds its C sources and, with a C compiler, a binary for this computer. A
+co-simulation of it steps whole steps of <b>dt</b> from t = 0; one instance runs at a time. <code>examples/fmu_roundtrip.nm</code>
+exports <code>fmu_plant.nsim</code> and runs it in <code>fmu_host.nsim</code>.</p>`,
     },
     {
       id: "physical",
@@ -1336,6 +1349,12 @@ subsystem's block (its <b>side</b> puts it on the left or right). What is linked
 can spread over several levels and is simulated, linearized and generated to C as one. <b>Make subsystem</b> adds the connection
 ports itself. Components cannot be in a conditional subsystem: a network always runs. In the file a subsystem has its own
 <code>"links"</code>, and outside its ports are <code>"plant.p"</code>.</p>
+<p><b>From Modelica.</b> <code>importmodelica("circuit.mo", "circuit.nsim")</code> (or <code>numera modelica circuit.mo</code>)
+reads a Modelica model built from Standard Library components that Numera has — resistors, capacitors, sources and sensors,
+masses, springs, inertias, gears, heat capacitors, a few signal sources — joined by <code>connect</code> equations, and writes it as
+a block model: its <code>parameter</code>s go into the model's init code, start values such as <code>Mass m(s(start = 0.1))</code>
+into the components, the placement and the experiment's stop time along. Other classes, equations and <code>extends</code> are
+refused with their line. FMUs from other tools run in the <b>FMU</b> block (see Simulation &amp; C code).</p>
 <p>Not yet: live tuning of component parameters, and <code>when</code> equations.
 The design is in <code>docs/PHYSICAL-MODELLING.md</code>.</p>`,
     },

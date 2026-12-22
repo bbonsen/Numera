@@ -12,6 +12,7 @@ pub mod cond;
 pub mod dae;
 pub mod engine;
 pub mod firmware;
+pub mod fmu;
 mod lang_ode;
 pub mod library;
 pub mod model;
@@ -333,7 +334,7 @@ pub fn load_model_with(path_or_json: &str, it: Option<&mut Interpreter>) -> Resu
 /// Keys whose text values are names or code, not expressions.
 const TEXT_KEYS: &[&str] = &[
     "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pin_b", "pull", "cs", "style", "colors",
-    "distribution", "control", "trigger", "conditions", "names", "select", "signal", "side",
+    "distribution", "control", "trigger", "conditions", "names", "select", "signal", "side", "interface",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
 const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes", "links", "format_version"];
@@ -480,7 +481,7 @@ impl Resolver<'_> {
             if ty == "to_file" && obj.get("file").and_then(|f| f.as_str()).is_none_or(|f| f.trim().is_empty()) {
                 obj.insert("file".into(), serde_json::Value::String(format!("{id}.csv")));
             }
-            if ty == "from_file" || ty == "to_file" {
+            if ty == "from_file" || ty == "to_file" || ty == "fmu" {
                 if let (Some(base), Some(serde_json::Value::String(f))) = (base, obj.get_mut("file")) {
                     if std::path::Path::new(f.as_str()).is_relative() {
                         *f = base.join(&*f).to_string_lossy().into_owned();
@@ -654,6 +655,51 @@ pub fn register(it: &mut Interpreter) {
     linearize::register(it);
     lang_ode::register(it);
     pdepe::register(it);
+    it.register(
+        "importmodelica",
+        "importmodelica(\"circuit.mo\", \"circuit.nsim\") — read a Modelica model built from Standard Library components\n  (electrical, translational, rotational, thermal, sensors, a few signal sources) joined by connect equations,\n  and write it as a Numera block model. Its parameters become the model's init code.",
+        |_, a, _| {
+            let src = a.first().ok_or_else(|| Error::msg("missing Modelica file"))?.as_str()?.to_string();
+            let out = a.get(1).ok_or_else(|| Error::msg("missing model file to write"))?.as_str()?.to_string();
+            let text = std::fs::read_to_string(&src).map_err(|e| Error::msg(format!("cannot read {src}: {e}")))?;
+            let json = physical::modelica::import(&text).map_err(|e| Error::msg(format!("{src}: {e}")))?;
+            library::write_document(&out, &json).map_err(Error::msg)?;
+            Ok(vec![])
+        },
+    );
+    it.register(
+        "fmuexport",
+        "fmuexport(\"model.nsim\", \"out.fmu\") — export a model as an FMU (FMI 2.0, Co-Simulation) from its generated C.\n  fmuexport(..., \"FMI\", 3) for FMI 3.0; \"ModelExchange\", true adds Model Exchange (continuous models);\n  \"Binary\", false leaves out the binary for this computer (the FMU keeps its C sources).\n  The model needs a fixed-step solver (rk4, euler or ros2); its inports and outports are the FMU's variables.",
+        |it, a, _| {
+            let src = a.first().ok_or_else(|| Error::msg("missing model file"))?.as_str()?.to_string();
+            let out = a.get(1).ok_or_else(|| Error::msg("missing FMU file to write"))?.as_str()?.to_string();
+            let mut opts = fmu::ExportOptions::default();
+            let mut rest = a[2..].iter();
+            while let Some(k) = rest.next() {
+                let key = k.as_str()?.to_ascii_lowercase();
+                let v = rest.next().ok_or_else(|| Error::msg(format!("fmuexport: `{key}` needs a value")))?;
+                match key.as_str() {
+                    "fmi" => {
+                        opts.version = match v.as_scalar()? {
+                            2.0 => fmu::Version::V2,
+                            3.0 => fmu::Version::V3,
+                            x => return Err(Error::msg(format!("fmuexport: FMI is 2 or 3, not {x}"))),
+                        }
+                    }
+                    "modelexchange" => opts.model_exchange = v.as_scalar()? != 0.0,
+                    "binary" => opts.binary = v.as_scalar()? != 0.0,
+                    _ => return Err(Error::msg(format!("fmuexport: unknown option `{key}` (FMI, ModelExchange, Binary)"))),
+                }
+            }
+            let model = load_model_with(&src, Some(it)).map_err(Error::msg)?;
+            let e = fmu::export(&model, &opts).map_err(Error::msg)?;
+            std::fs::write(&out, &e.bytes).map_err(|err| Error::msg(format!("cannot write {out}: {err}")))?;
+            for n in &e.notes {
+                it.print(&format!("fmuexport: {n}\n"));
+            }
+            Ok(vec![])
+        },
+    );
     it.register(
         "simulate",
         "[t, y] = simulate(\"model.nsim\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.\n  [t, y, names, info] = simulate(\"model.nsim\", \"RealTime\", speed, \"Duration\", seconds) runs a fixed-step\n  model paced to the clock (speed 1: real time); info has steps, overruns, max_late, load and wall.",

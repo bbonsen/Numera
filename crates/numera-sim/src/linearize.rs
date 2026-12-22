@@ -901,6 +901,7 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
             notes.push(format!("{id}: physical network ({}) linearized by finite differences (its equations are singular at this point)", net.members.join(", ")));
             bl.finish(0.0, net.state_names_at(modes).to_vec())
         }
+        BlockKind::Fmu { .. } => return Err(format!("{id}: an FMU block cannot be linearized yet")),
         _ => {
             notes.push(format!("{id}: {} block linearized by finite differences", b.kind.type_name()));
             finite_diff(c, i, op, rs, y, 0)?

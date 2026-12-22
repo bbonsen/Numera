@@ -3688,8 +3688,10 @@ dependencies = [
  "faer",
  "numera-core",
  "numera-sym",
+ "quick-xml 0.38.4",
  "serde",
  "serde_json",
+ "zip",
 ]
 
 [[package]]

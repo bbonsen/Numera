@@ -1,0 +1,78 @@
+/* The part of an FMU's C interface that FMI 2.0 and 3.0 share (see export.rs). */
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#if defined(_WIN32)
+#define FMI_EXPORT __declspec(dllexport)
+#else
+#define FMI_EXPORT __attribute__((visibility("default")))
+#endif
+
+#define NM_NI @NI@
+#define NM_NO @NO@
+#define NM_NX @NX@
+#define NM_ME @ME@
+static const char NM_TOKEN[] = "@GUID@";
+static real_t *const NM_VR[] = { @VR@ };
+static int nm_busy, nm_me, nm_dirty;
+static double nm_time;  /* Model Exchange: the time set by the importer */
+
+static void nm_inputs0(void)
+{
+@U0@}
+
+/* Bring the outputs up to date with the inputs, states and time. */
+static void nm_refresh(void)
+{
+    if (!nm_dirty) return;
+    if (nm_me) @N@_output_at(nm_time, 0);
+    else @N@_output_at((double)K * @UP@_DT, 1);
+    nm_dirty = 0;
+}
+
+static void nm_derivatives(real_t *dx)
+{
+    real_t y[NY_ALLOC] = {0};
+    (void)y;
+#if NM_NX > 0
+    outputs(nm_time, X, y, 0);
+    derivatives(X, y, dx);
+#else
+    (void)dx;
+#endif
+}
+
+/* The value of reference vr, or 0 if there is none. */
+static int nm_get(unsigned int vr, double *v)
+{
+    if (vr < NM_NI + NM_NO) {
+        if (vr >= NM_NI) nm_refresh();
+        *v = (double)*NM_VR[vr];
+        return 1;
+    }
+#if NM_ME && NM_NX > 0
+    if (vr < NM_NI + NM_NO + NM_NX) { *v = (double)X[vr - NM_NI - NM_NO]; return 1; }
+    if (vr < NM_NI + NM_NO + 2 * NM_NX) {
+        real_t dx[NX_ALLOC];
+        nm_derivatives(dx);
+        *v = (double)dx[vr - NM_NI - NM_NO - NM_NX];
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+/* Advance a co-simulation from t by h: a whole number of the model's steps. */
+static int nm_do_step(double t, double h)
+{
+    double n = floor(h / @UP@_DT + 0.5);
+    long k;
+    if (nm_me || h < 0.0 || fabs(n * @UP@_DT - h) > 1e-9 * (h > @UP@_DT ? h : @UP@_DT)) return 0;
+    if (fabs(t - (double)K * @UP@_DT) > 1e-9 * (fabs(t) > 1.0 ? fabs(t) : 1.0)) return 0;
+    for (k = 0; k < (long)n; ++k) {
+        @N@_step();
+        if (@N@_fault) return 0;
+    }
+    nm_dirty = 1;
+    return 1;
+}
