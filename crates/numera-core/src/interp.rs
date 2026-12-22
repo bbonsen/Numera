@@ -41,9 +41,15 @@ pub(crate) struct Frame {
     vars: FxMap<String, Value>,
     /// Names declared `global` or `persistent` in this workspace; their values live in
     /// the interpreter's stores, not in `vars`.
-    links: HashMap<String, Link>,
+    links: FxMap<String, Link>,
     /// The user function running in this frame (persistent variables belong to it).
-    func: Option<Rc<str>>,
+    func: Option<Rc<FuncDef>>,
+    /// An anonymous function's captured values, read where `vars` has no such name
+    /// (shared with the function value, not copied per call).
+    captured: Option<Rc<HashMap<String, Value>>>,
+    /// `nargin` and `nargout` of a user function call, made into values only when read.
+    counts: Option<[usize; 2]>,
+    count_vals: [std::cell::OnceCell<Box<Value>>; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,8 +59,23 @@ pub(crate) enum Link {
 }
 
 impl Frame {
-    fn with_vars(vars: FxMap<String, Value>) -> Frame {
-        Frame { vars, ..Default::default() }
+    /// The name persistent variables of this workspace are stored under.
+    fn func_key(&self) -> Rc<str> {
+        self.func.as_ref().map_or_else(|| "".into(), |f| f.name.as_str().into())
+    }
+    /// A name this workspace has without holding it in `vars`: an anonymous function's
+    /// captured value, or a user function's `nargin`/`nargout`.
+    fn implicit(&self, name: &str) -> Option<&Value> {
+        if let Some(v) = self.captured.as_ref().and_then(|c| c.get(name)) {
+            return Some(v);
+        }
+        let counts = self.counts?;
+        let k = match name {
+            "nargin" => 0,
+            "nargout" => 1,
+            _ => return None,
+        };
+        Some(self.count_vals[k].get_or_init(|| Box::new(Value::scalar(counts[k] as f64))))
     }
 }
 
@@ -66,7 +87,7 @@ pub struct Interpreter {
     globals: HashMap<String, Value>,
     /// Values of `persistent` variables, by function name and variable name.
     persistents: HashMap<(Rc<str>, String), Value>,
-    pub(crate) functions: HashMap<String, Rc<FuncDef>>,
+    pub(crate) functions: FxMap<String, Rc<FuncDef>>,
     builtins: FxMap<String, Builtin>,
     output: String,
     /// Where printed text goes as it is printed (see [`Interpreter::set_output_sink`]);
@@ -91,10 +112,12 @@ pub struct Interpreter {
     pub(crate) path_index: Option<HashMap<String, std::path::PathBuf>>,
     /// Local functions visible to the running function file (None outside one).
     local_scopes: Vec<Option<LocalFunctions>>,
+    /// Memory of finished function calls, reused by the next calls.
+    spare: Spares,
     /// The code being run, innermost last; errors take their source line from it.
     origins: Vec<Rc<Origin>>,
     /// Where each function defined in running code came from.
-    pub(crate) func_origins: HashMap<String, Rc<Origin>>,
+    pub(crate) func_origins: FxMap<String, Rc<Origin>>,
     /// Set from another thread to stop the running code (see [`crate::interrupt`]).
     interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// `typeset on`: results are shown as typeset formulas (see [`crate::notebook::values`]).
@@ -116,7 +139,7 @@ impl Interpreter {
             frames: vec![Frame::default()],
             globals: HashMap::new(),
             persistents: HashMap::new(),
-            functions: HashMap::new(),
+            functions: FxMap::default(),
             builtins: FxMap::default(),
             output: String::new(),
             sink: None,
@@ -131,8 +154,9 @@ impl Interpreter {
             file_cache: HashMap::new(),
             path_index: None,
             local_scopes: Vec::new(),
+            spare: Spares::default(),
             origins: Vec::new(),
-            func_origins: HashMap::new(),
+            func_origins: FxMap::default(),
             interrupt: Default::default(),
             typeset_results: false,
             assumptions: Default::default(),
@@ -311,11 +335,14 @@ impl Interpreter {
         if !frame.links.is_empty() {
             match frame.links.get(name) {
                 Some(Link::Global) => return self.globals.get(name),
-                Some(Link::Persistent) => return self.persistents.get(&(frame.func.clone().unwrap_or_else(|| "".into()), name.to_string())),
+                Some(Link::Persistent) => return self.persistents.get(&(frame.func_key(), name.to_string())),
                 None => {}
             }
         }
-        frame.vars.get(name)
+        match frame.vars.get(name) {
+            Some(v) => Some(v),
+            None => frame.implicit(name),
+        }
     }
     pub fn set_var(&mut self, name: &str, v: Value) {
         let frame = self.frames.last_mut().unwrap();
@@ -326,8 +353,7 @@ impl Interpreter {
                     return;
                 }
                 Some(Link::Persistent) => {
-                    let f = frame.func.clone().unwrap_or_else(|| "".into());
-                    self.persistents.insert((f, name.to_string()), v);
+                    self.persistents.insert((frame.func_key(), name.to_string()), v);
                     return;
                 }
                 None => {}
@@ -337,7 +363,7 @@ impl Interpreter {
         match frame.vars.get_mut(name) {
             Some(slot) => *slot = v,
             None => {
-                frame.vars.insert(name.to_string(), v);
+                frame.vars.insert(self.spare.name(name), v);
             }
         }
     }
@@ -351,11 +377,16 @@ impl Interpreter {
         let frame = self.frames.last_mut().unwrap();
         match frame.links.get(name).copied() {
             Some(Link::Global) => self.globals.get_mut(name),
-            Some(Link::Persistent) => {
-                let f = frame.func.clone().unwrap_or_else(|| "".into());
-                self.persistents.get_mut(&(f, name.to_string()))
+            Some(Link::Persistent) => self.persistents.get_mut(&(frame.func_key(), name.to_string())),
+            None => {
+                // a captured value or nargin changed in place becomes the workspace's own
+                if (frame.captured.is_some() || frame.counts.is_some()) && !frame.vars.contains_key(name) {
+                    if let Some(v) = frame.implicit(name).cloned() {
+                        frame.vars.insert(name.to_string(), v);
+                    }
+                }
+                frame.vars.get_mut(name)
             }
-            None => frame.vars.get_mut(name),
         }
     }
 
@@ -716,9 +747,10 @@ impl Interpreter {
     /// value between calls and starts as [].
     pub(crate) fn declare_persistent(&mut self, name: &str) -> Result<()> {
         let frame = self.frames.last_mut().unwrap();
-        let Some(f) = frame.func.clone() else {
+        if frame.func.is_none() {
             return Err(Error::msg("persistent variables can only be declared inside a function").hint("use a global variable, or a plain variable in a script"));
-        };
+        }
+        let f = frame.func_key();
         if frame.vars.contains_key(name) {
             return Err(Error::msg(format!("`{name}` already has a value in this function; declare it persistent before using it")));
         }
@@ -1024,10 +1056,7 @@ impl Interpreter {
             Expr::Binary(..) | Expr::Unary(..) => return Ok(self.eval_operand(e)?.into_value()),
             _ => {}
         }
-        self.eval_multi(e, 1)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::msg("Expression produced no value").hint("this function does not return anything"))
+        first_value(self.eval_multi(e, 1)?)
     }
 
     /// Evaluate `e`, keeping a real scalar result as a plain number: arithmetic,
@@ -1081,7 +1110,22 @@ impl Interpreter {
                     Some(op) => op,
                     None => match self.scalar_builtin(name, args)? {
                         Some(op) => op,
-                        None => Operand::from(self.eval_expr(e)?),
+                        None => match self.get_var(name) {
+                            // `f(x)` of an anonymous function variable: its body as an operand
+                            Some(Value::Func(f)) => {
+                                let f = f.clone();
+                                let a = self.eval_args(args)?;
+                                self.call_anon_operand(&f, a)?
+                            }
+                            Some(_) => Operand::from(self.eval_expr(e)?),
+                            None => {
+                                let a = self.eval_args(args)?;
+                                let mut out = self.call_named(name, a, 1)?;
+                                let v = (!out.is_empty()).then(|| out.swap_remove(0));
+                                self.spare.keep_args(out);
+                                Operand::from(v.ok_or_else(no_value)?)
+                            }
+                        },
                     },
                 },
                 _ => Operand::from(self.eval_expr(e)?),
@@ -1295,7 +1339,7 @@ impl Interpreter {
                         }
                     }
                 });
-                Value::Func(Rc::new(Function::Anon { params: params.clone(), body: body.clone(), captured }))
+                Value::Func(Rc::new(Function::Anon { params: params.clone(), body: body.clone(), captured: Rc::new(captured) }))
             }
             Expr::FuncHandle(n) => Value::Func(Rc::new(Function::Named(n.clone()))),
             Expr::Field(base, name) => {
@@ -1349,11 +1393,12 @@ impl Interpreter {
     }
 
     fn eval_args(&mut self, args: &[Expr]) -> Result<Vec<Value>> {
-        let mut out = Vec::with_capacity(args.len());
+        let mut out = self.spare.args(args.len());
         for a in args {
-            match a {
+            match a.strip() {
                 Expr::Colon => out.push(Value::Str(":".into())),
-                _ => out.extend(self.eval_spliced(a)?),
+                Expr::CellIndex(..) | Expr::Field(..) | Expr::DynField(..) => out.extend(self.eval_multi(a, 1)?),
+                _ => out.push(self.eval_expr(a)?),
             }
         }
         Ok(out)
@@ -1594,24 +1639,51 @@ impl Interpreter {
         match f {
             Function::Named(n) => self.call_named(n, args, nargout),
             Function::Anon { params, body, captured } => {
-                let mut frame: FxMap<String, Value> = captured.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                bind_params(&mut frame, params, args).map_err(|n| {
-                    Error::msg(format!("Too many arguments: expected {n}, got more"))
-                        .hint("end the parameter list with `varargin` to accept any number of arguments")
-                })?;
-                self.push_frame(Frame::with_vars(frame))?;
+                self.push_anon_frame(params, captured, args)?;
                 let r = self.eval_multi(body, nargout);
-                self.frames.pop();
-                self.depth -= 1;
-                // the body's columns belong to where it was written; let the caller's apply
-                r.map_err(|mut e| {
-                    if e.line.is_none() {
-                        e.col = None;
-                    }
-                    e
-                })
+                self.pop_frame();
+                r.map_err(anon_error)
             }
         }
+    }
+
+    /// `f(args)` for an anonymous function wanting one value, as an operand: a body that
+    /// computes a real scalar gives a plain number, with no value allocated for it.
+    fn call_anon_operand(&mut self, f: &Function, args: Vec<Value>) -> Result<Operand> {
+        let Function::Anon { params, body, captured } = f else {
+            let out = self.call_function(f, args, 1)?;
+            return Ok(Operand::from(first_value(out)?));
+        };
+        self.push_anon_frame(params, captured, args)?;
+        let r = self.eval_operand(body);
+        self.pop_frame();
+        r.map_err(anon_error)
+    }
+
+    /// The workspace of an anonymous function call: its parameters, and its captured
+    /// values read from the function itself.
+    fn push_anon_frame(&mut self, params: &[String], captured: &Rc<HashMap<String, Value>>, args: Vec<Value>) -> Result<()> {
+        let mut vars = self.spare.vars();
+        if let Err(n) = self.spare.bind(&mut vars, params, args) {
+            self.recycle(vars);
+            return Err(Error::msg(format!("Too many arguments: expected {n}, got more"))
+                .hint("end the parameter list with `varargin` to accept any number of arguments"));
+        }
+        let captured = (!captured.is_empty()).then(|| captured.clone());
+        self.push_frame(Frame { vars, captured, ..Default::default() })
+    }
+
+    /// Leave the innermost function workspace, keeping its variable table for the next call.
+    fn pop_frame(&mut self) -> Frame {
+        let mut frame = self.frames.pop().expect("a function workspace");
+        self.depth -= 1;
+        self.recycle(std::mem::take(&mut frame.vars));
+        frame
+    }
+
+    /// Keep a finished call's variable table (its memory) for the next function call.
+    fn recycle(&mut self, vars: FxMap<String, Value>) {
+        self.spare.keep_vars(vars);
     }
 
     fn push_frame(&mut self, frame: Frame) -> Result<()> {
@@ -1619,6 +1691,7 @@ impl Interpreter {
         self.depth += 1;
         if self.depth > 256 {
             self.depth -= 1;
+            self.recycle(frame.vars);
             return Err(Error::msg("Maximum recursion depth (256) exceeded"));
         }
         self.frames.push(frame);
@@ -1628,7 +1701,7 @@ impl Interpreter {
     /// Call a user function with its origin (for error lines) and its file's local functions.
     pub(crate) fn call_user_in(
         &mut self,
-        f: &FuncDef,
+        f: &Rc<FuncDef>,
         origin: Option<Rc<Origin>>,
         locals: Option<LocalFunctions>,
         args: Vec<Value>,
@@ -1643,31 +1716,47 @@ impl Interpreter {
         r
     }
 
-    fn call_user(&mut self, f: &FuncDef, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-        let mut frame = FxMap::default();
-        frame.insert("nargin".to_string(), Value::scalar(args.len() as f64));
-        frame.insert("nargout".to_string(), Value::scalar(nargout as f64));
+    fn call_user(&mut self, f: &Rc<FuncDef>, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+        // the variable table of an earlier call is reused; nargin and nargout become
+        // values only if the function reads them
+        let mut vars = self.spare.vars();
         let given = args.len();
-        bind_params(&mut frame, &f.params, args).map_err(|n| {
-            Error::msg(format!("{}: too many arguments (expected at most {n}, got {given})", f.name))
-                .hint("end the parameter list with `varargin` to accept any number of arguments")
-        })?;
-        self.push_frame(Frame { vars: frame, links: HashMap::new(), func: Some(f.name.as_str().into()) })?;
+        if let Err(n) = self.spare.bind(&mut vars, &f.params, args) {
+            self.recycle(vars);
+            return Err(Error::msg(format!("{}: too many arguments (expected at most {n}, got {given})", f.name))
+                .hint("end the parameter list with `varargin` to accept any number of arguments"));
+        }
+        self.push_frame(Frame { vars, func: Some(f.clone()), counts: Some([given, nargout]), ..Default::default() })?;
         let r = self.exec_block(&f.body);
-        let frame = self.frames.pop().unwrap();
+        let mut frame = self.frames.pop().unwrap();
         self.depth -= 1;
-        r.map_err(|mut e| {
-            e.info.stack.push(f.name.clone());
-            e
-        })?;
-        let mut out = Vec::new();
+        let out = match r {
+            Ok(_) => self.collect_outputs(f, &mut frame, nargout),
+            Err(mut e) => {
+                e.info.stack.push(f.name.clone());
+                Err(e)
+            }
+        };
+        self.recycle(std::mem::take(&mut frame.vars));
+        out
+    }
+
+    /// The values of a finished call's output variables, moved out of its workspace.
+    fn collect_outputs(&mut self, f: &FuncDef, frame: &mut Frame, nargout: usize) -> Result<Vec<Value>> {
+        let mut out: Vec<Value> = self.spare.args(f.outputs.len());
         let (fixed, var_out) = match f.outputs.split_last() {
             Some((last, rest)) if last == "varargout" => (rest, true),
             _ => (&f.outputs[..], false),
         };
         for (i, o) in fixed.iter().enumerate() {
-            match self.lookup(&frame, o) {
-                Some(v) => out.push(v.clone()),
+            let v = match frame.links.contains_key(o.as_str()) {
+                // an output named twice (`[a, a] = f`) was moved out already
+                _ if fixed[..i].contains(o) => fixed[..i].iter().position(|p| p == o).map(|j| out[j].clone()),
+                false => frame.vars.remove(o.as_str()).or_else(|| frame.implicit(o).cloned()),
+                true => self.lookup(frame, o).cloned(),
+            };
+            match v {
+                Some(v) => out.push(v),
                 None if i < nargout.max(1) && !(i == 0 && nargout == 0) => {
                     return Err(Error::msg(format!("{}: output `{o}` was never assigned", f.name)))
                 }
@@ -1676,7 +1765,7 @@ impl Interpreter {
         }
         if var_out {
             let wanted = nargout.max(1);
-            match self.lookup(&frame, "varargout") {
+            match self.lookup(frame, "varargout") {
                 Some(Value::Cell(c)) => out.extend(c.data.iter().take(wanted.saturating_sub(out.len())).cloned()),
                 Some(v) => {
                     return Err(Error::msg(format!("{}: varargout must be a cell array, got a {}", f.name, v.type_name()))
@@ -2621,24 +2710,98 @@ fn levenshtein(a: &str, b: &str) -> usize {
 /// Bind call arguments to parameter names. A final `varargin` parameter collects the
 /// remaining arguments as a 1×n cell array. Err(n) when there are more arguments than
 /// the n fixed parameters allow.
-fn bind_params(frame: &mut FxMap<String, Value>, params: &[String], mut args: Vec<Value>) -> std::result::Result<(), usize> {
-    let (fixed, var_in) = match params.split_last() {
-        Some((last, rest)) if last == "varargin" => (rest, true),
-        _ => (params, false),
-    };
-    if !var_in && args.len() > fixed.len() {
-        return Err(fixed.len());
+/// The first of a call's values, as an expression's one value.
+fn first_value(out: Vec<Value>) -> Result<Value> {
+    out.into_iter().next().ok_or_else(no_value)
+}
+
+fn no_value() -> Error {
+    Error::msg("Expression produced no value").hint("this function does not return anything")
+}
+
+/// An error inside an anonymous function's body: its columns belong to where the body
+/// was written, so the caller's column applies instead.
+fn anon_error(mut e: Error) -> Error {
+    if e.line.is_none() {
+        e.col = None;
     }
-    let rest = if args.len() > fixed.len() { args.split_off(fixed.len()) } else { Vec::new() };
-    for (p, a) in fixed.iter().zip(args) {
-        frame.insert(p.clone(), a);
+    e
+}
+
+/// Memory of finished function calls kept for the next ones, so a call to a small
+/// function allocates little: emptied variable tables, variable names, argument lists.
+#[derive(Default)]
+struct Spares {
+    vars: Vec<FxMap<String, Value>>,
+    names: Vec<String>,
+    args: Vec<Vec<Value>>,
+}
+
+impl Spares {
+    fn vars(&mut self) -> FxMap<String, Value> {
+        self.vars.pop().unwrap_or_default()
     }
-    if var_in {
-        let n = rest.len();
-        let c = crate::containers::CellArray::new(if n == 0 { 0 } else { 1 }, n, rest);
-        frame.insert("varargin".to_string(), Value::Cell(Rc::new(c)));
+    fn args(&mut self, n: usize) -> Vec<Value> {
+        match self.args.pop() {
+            Some(mut v) => {
+                v.reserve(n);
+                v
+            }
+            None => Vec::with_capacity(n),
+        }
     }
-    Ok(())
+    fn name(&mut self, s: &str) -> String {
+        match self.names.pop() {
+            Some(mut n) => {
+                n.clear();
+                n.push_str(s);
+                n
+            }
+            None => s.to_string(),
+        }
+    }
+    /// Keep a finished workspace's table and names; its values are dropped.
+    fn keep_vars(&mut self, mut vars: FxMap<String, Value>) {
+        if self.vars.len() >= 32 || vars.capacity() > 64 {
+            return;
+        }
+        for (name, _) in vars.drain() {
+            if self.names.len() < 256 && name.capacity() <= 32 {
+                self.names.push(name);
+            }
+        }
+        self.vars.push(vars);
+    }
+    fn keep_args(&mut self, mut args: Vec<Value>) {
+        if self.args.len() < 32 && args.capacity() <= 16 {
+            args.clear();
+            self.args.push(args);
+        }
+    }
+
+    /// Bind a call's arguments to the parameter names (`varargin` takes the rest).
+    /// Err(n) when there are more arguments than the n parameters.
+    fn bind(&mut self, vars: &mut FxMap<String, Value>, params: &[String], mut args: Vec<Value>) -> std::result::Result<(), usize> {
+        let (fixed, var_in) = match params.split_last() {
+            Some((last, rest)) if last == "varargin" => (rest, true),
+            _ => (params, false),
+        };
+        if !var_in && args.len() > fixed.len() {
+            return Err(fixed.len());
+        }
+        let rest = if args.len() > fixed.len() { args.split_off(fixed.len()) } else { Vec::new() };
+        for (p, a) in fixed.iter().zip(args.drain(..)) {
+            let name = self.name(p);
+            vars.insert(name, a);
+        }
+        self.keep_args(args);
+        if var_in {
+            let n = rest.len();
+            let c = crate::containers::CellArray::new(if n == 0 { 0 } else { 1 }, n, rest);
+            vars.insert("varargin".to_string(), Value::Cell(Rc::new(c)));
+        }
+        Ok(())
+    }
 }
 
 

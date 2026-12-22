@@ -816,5 +816,5 @@ fn gridded(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     let Some(crate::ast::StmtKind::Expr(crate::ast::Expr::AnonFn(params, body))) = stmts.into_iter().next().map(|s| s.kind) else {
         return Err(Error::msg("internal error building the interpolant"));
     };
-    Ok(vec![Value::Func(Rc::new(Function::Anon { params, body, captured: cap }))])
+    Ok(vec![Value::Func(Rc::new(Function::Anon { params, body, captured: Rc::new(cap) }))])
 }
