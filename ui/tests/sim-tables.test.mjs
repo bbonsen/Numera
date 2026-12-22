@@ -94,3 +94,9 @@ test("state transition tables check their events", () => {
   assert.match(T.stateTableCheck(st, [{ from: "Run", event: "done", to: "Halt" }], ev).errors[0], /done is an output event/);
   assert.match(T.stateTableCheck(st, [], [{ name: "a" }, { name: "a" }]).errors[0], /two events named a/);
 });
+
+test("the curves of a sweep's figure map to its models", () => {
+  assert.deepEqual(T.sweepCurves(6, 3), [0, 1, 2, 0, 1, 2]);
+  assert.equal(T.sweepCurves(5, 3), null);
+  assert.equal(T.sweepCurves(0, 3), null);
+});

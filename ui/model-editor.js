@@ -4717,13 +4717,30 @@
     const kind = r.ts > 0 ? `discrete, Ts = ${fmt(r.ts)} s` : "continuous";
     meta.title = meta.textContent = `${sw.points.length} models (${sw.kind === "charts" ? "one per combination of chart states" : `a grid of ${sw.names.join(", ")}`}) · ${kind} · in the workspace as ${r.name}{1…${sw.points.length}}`;
     const grid = el("div", { class: "me-lin" }, body);
-    el("figure", { style: "margin:0" }, grid).innerHTML = r.figure; // Numera's own SVG renderer
+    const fig = el("figure", { style: "margin:0" }, grid);
+    fig.innerHTML = r.figure; // Numera's own SVG renderer
     const side = el("div", { class: "me-lin-info" }, grid);
+    // a click on a row highlights that model's curves (again: all of them)
+    const view = st.sweepView && st.sweepView.figure === r.figure ? st.sweepView : (st.sweepView = { figure: r.figure, pick: null, only: false });
+    const rows = [];
+    const show = () => {
+      const svg = fig.querySelector("svg");
+      const ok = svg && TT.sweepHighlight(svg, sw.points.length, view.pick, view.only);
+      rows.forEach((tr, k) => tr.classList.toggle("picked", ok && view.pick === k));
+      only.disabled = !ok || view.pick == null;
+    };
+    const bar = el("label", { class: "me-sweep-only", title: "show only the model picked in the table" }, side);
+    const only = el("input", { type: "checkbox" }, bar);
+    only.checked = view.only;
+    only.onchange = () => { view.only = only.checked; show(); };
+    bar.append(" only the picked model");
     const tbl = el("table", { class: "me-sweep-table" }, side);
     const head = el("tr", {}, tbl);
     for (const h of ["", sw.kind === "charts" ? "Active states" : "Point", "Gain margin", "Phase margin", "Poles"]) el("th", {}, head, h);
     sw.points.forEach((p, k) => {
-      const tr = el("tr", {}, tbl);
+      const tr = el("tr", { title: "Click to highlight its curves; click again for all" }, tbl);
+      rows.push(tr);
+      tr.onclick = () => { view.pick = view.pick === k ? null : k; show(); };
       el("td", {}, tr, String(k + 1));
       el("td", { title: sw.kind === "charts" ? `${p.active.join(", ")}: first entered at t = ${fmt(p.entered)} s, linearized at ${fmt(p.t)} s` : p.label }, tr, p.label);
       const m = p.margins;
@@ -4735,6 +4752,7 @@
     const notes = [...new Set(sw.points.flatMap((p) => p.notes))];
     for (const n of notes) el("div", { class: "note" }, side, n);
     el("div", { class: "help" }, side, `Use them in the console, e.g. bode(${r.name}{1}, ${r.name}{2}) or cellfun(@(s) max(real(pole(s))), ${r.name}).`);
+    show();
   }
 
   /** How a real-time run kept up with the clock. */

@@ -385,6 +385,31 @@
   }
 
   // ------------------------------------------------------------ linearization sweeps
+
+  /** The model each curve of a sweep's figure belongs to: `nPaths` curves drawn panel after
+   * panel, `n` models in the same order in each; null when they do not divide evenly. */
+  function sweepCurves(nPaths, n) {
+    if (!n || !nPaths || nPaths % n) return null;
+    return Array.from({ length: nPaths }, (_, k) => k % n);
+  }
+
+  /** Highlight model `pick` (or none: null) among a sweep figure's curves; `only` hides the others. */
+  function sweepHighlight(svg, n, pick, only) {
+    const paths = [...svg.querySelectorAll('path[fill="none"][stroke-linejoin="round"]')];
+    // tagged the first time, while they are still in drawing order (a picked curve moves on top)
+    if (paths.some((p) => p.dataset.model == null)) {
+      const of = sweepCurves(paths.length, n);
+      if (!of) return false;
+      paths.forEach((p, k) => (p.dataset.model = String(of[k])));
+    }
+    paths.forEach((p) => {
+      const mine = pick == null || Number(p.dataset.model) === pick;
+      p.style.opacity = mine ? "" : only ? "0" : "0.15";
+      p.style.strokeWidth = pick != null && mine ? "3" : "";
+      if (pick != null && mine) p.parentNode.appendChild(p); // on top
+    });
+    return true;
+  }
   // ls.sweep: { kind: "none" | "params" | "charts", params: [{ name, values }] } (values: a
   // Numera expression such as "[1 2 4]" or "linspace(1, 4, 5)", evaluated in the workspace)
 
@@ -440,7 +465,7 @@
     return worst > tol ? "unstable" : worst >= -tol ? "marginal" : "stable";
   }
 
-  const api = { check, cell, newTable, DTYPES, busTypeErrors, busWidth, renameUses, truthTableEditor, busTypesEditor, MAX_CONDITIONS, sweepArg, sweepEditor, polesText, stable, stateTableCheck, newStateTable, renameState, stateTableEditor };
+  const api = { check, cell, newTable, DTYPES, busTypeErrors, busWidth, renameUses, truthTableEditor, busTypesEditor, MAX_CONDITIONS, sweepArg, sweepEditor, polesText, stable, stateTableCheck, newStateTable, renameState, stateTableEditor, sweepCurves, sweepHighlight };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.NumeraSimTables = api;
 })(typeof window !== "undefined" ? window : globalThis);
