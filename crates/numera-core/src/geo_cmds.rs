@@ -285,7 +285,7 @@ pub fn register(it: &mut Interpreter) {
     });
     it.register(
         "geoplot",
-        "geoplot(lat, lon) — a line on a map (latitude first, degrees), over land, coastlines and country borders (Natural Earth 1:110m);\n  line specs and options as plot: geoplot(lat, lon, \"r-o\", \"LineWidth\", 2); several lines: geoplot(lat1, lon1, lat2, lon2).\n  Map options: \"Projection\", \"equirectangular\" (default) | \"mercator\"; \"Basemap\", \"countries\" (default) | \"coastlines\" | \"none\".\n  geoplot(S) draws the shapes of readgeojson(\"file.geojson\"), polygons filled: options \"FaceColor\", \"FaceAlpha\" (0.35),\n  \"EdgeColor\", and \"ColorData\" (one value per shape, or a property name such as \"pop_est\") to colour them by value.",
+        "geoplot(lat, lon) — a line on a map (latitude first, degrees), over land, coastlines and country borders (Natural Earth 1:50m);\n  line specs and options as plot: geoplot(lat, lon, \"r-o\", \"LineWidth\", 2); several lines: geoplot(lat1, lon1, lat2, lon2).\n  Map options: \"Projection\", \"equirectangular\" (default) | \"mercator\"; \"Basemap\", \"countries\" (default) | \"coastlines\" | \"none\".\n  geoplot(S) draws the shapes of readgeojson(\"file.geojson\"), polygons filled: options \"FaceColor\", \"FaceAlpha\" (0.35),\n  \"EdgeColor\", and \"ColorData\" (one value per shape, or a property name such as \"pop_est\") to colour them by value.",
         |it, a, _| {
             let (a, o) = take_map_options(a)?;
             let fig = match a.first() {

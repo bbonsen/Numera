@@ -8,7 +8,7 @@
 //! under the data. The interactive readout gets the projection through the axes marker
 //! (`data-time="lon lat"` or `"lon mercator"`).
 //!
-//! The outline (`geodata/world.txt`) is made with Natural Earth's 1:110m land and
+//! The outline (`geodata/world.txt`) is made with Natural Earth's 1:50m land and
 //! country boundary lines (public domain, naturalearthdata.com), simplified by
 //! `scripts/world-outline.py`.
 
@@ -336,8 +336,15 @@ pub(crate) fn draw_basemap(g: &GeoAxes, ax: &Axes, s: &mut String) {
     let path = |shapes: &[Vec<(f64, f64)>], close: bool| -> String {
         let mut d = String::new();
         for pts in shapes.iter().filter(|p| p.len() > 1 && visible(p)) {
+            // points within half a pixel of the last one drawn add nothing (world maps)
+            let mut last = (f64::NAN, f64::NAN);
             for (k, &(x, y)) in pts.iter().enumerate() {
-                let _ = write!(d, "{}{:.1},{:.1}", if k == 0 { 'M' } else { 'L' }, ax.sx(x), ax.sy(p.y(y)));
+                let (px, py) = (ax.sx(x), ax.sy(p.y(y)));
+                if k > 0 && k + 1 < pts.len() && (px - last.0).abs() < 0.5 && (py - last.1).abs() < 0.5 {
+                    continue;
+                }
+                last = (px, py);
+                let _ = write!(d, "{}{px:.1},{py:.1}", if k == 0 { 'M' } else { 'L' });
             }
             if close {
                 d.push('Z');

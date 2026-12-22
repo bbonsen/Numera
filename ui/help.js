@@ -405,7 +405,7 @@ geoplot(lat, lon, "-o", "title", "A tour of Europe")
 figure
 geodensityplot(48 + 4*randn(400, 1), 8 + 8*randn(400, 1), "Projection", "mercator"); colorbar</pre>
 <p><code>geoplot</code>, <code>geoscatter</code> and <code>geodensityplot</code> draw on a map with lat/lon axes, over land,
-coastlines and country borders that come with Numera (Natural Earth, 1:110 million: good for a continent or the world). <code>"Projection"</code> is
+coastlines and country borders that come with Numera (Natural Earth, 1:50 million: good down to a single country). <code>"Projection"</code> is
 <code>"equirectangular"</code> (default) or <code>"mercator"</code>; <code>geobasemap coastlines</code> or
 <code>geobasemap none</code> changes what is under the data, and <code>geolimits([35 60], [-12 30])</code> the part shown.
 <code>S = readgeojson("regions.geojson")</code> reads GeoJSON features (Type, Lat, Lon, Properties) and
