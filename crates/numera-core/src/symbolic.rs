@@ -1696,6 +1696,27 @@ fn register_phase2(it: &mut Interpreter) {
         |_, a, n| dsolve_builtin(&a, n),
     );
     it.register(
+        "pdsolve",
+        "pdsolve(eq) — separate the variables of a linear PDE for u(x, t) with constant coefficients, second order in x\n  and without mixed derivatives (heat, wave, Laplace equations): syms u(x, t) k; pdsolve(diff(u, t) == k*diff(u, x, 2))\n  gives X(x)·T(t) with the separation constant lambda and constants C1, C2, …\n  [u, params, conds] = pdsolve(eq, u(0, t) == 0, u(L, t) == 0) — with zero values (or zero x-derivatives,\n  subs(diff(u, x), x, 0) == 0) at both ends: the n-th mode, its parameter n and the conditions on n",
+        |_, a, n| {
+            let mut eqs = Vec::new();
+            for v in &a {
+                eqs.extend(to_sym(v)?.data);
+            }
+            let Some((eq, bcs)) = eqs.split_first() else { return Err(err("pdsolve needs an equation".into())) };
+            let s = cas::pde::pdsolve(eq, bcs).map_err(|m| err(format!("pdsolve: {m}")).hint("declare the unknown with syms u(x, t) and write derivatives as diff(u, x, 2)"))?;
+            if n >= 2 {
+                let np = s.parameters.len();
+                let mut out = vec![scalar_val(s.value), sym_val(SymMatrix::new(1, np, s.parameters))];
+                if n >= 3 {
+                    out.push(sym_val(SymMatrix::new(s.conditions.len(), 1, s.conditions)));
+                }
+                return Ok(out);
+            }
+            one(scalar_val(s.value))
+        },
+    );
+    it.register(
         "assume",
         "assume(x > 0) — set an assumption (replacing earlier ones on x); assume(x, 'positive'), 'real', 'integer', 'clear'.\n  simplify uses them: with x > 0, sqrt(x^2) is x and log(x^2) is 2*log(x); solve drops solutions that break them",
         |_, a, _| assume_builtin(&a, true),

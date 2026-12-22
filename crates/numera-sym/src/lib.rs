@@ -38,6 +38,7 @@ pub mod matrix;
 pub mod mpoly;
 pub mod num;
 pub mod ode;
+pub mod pde;
 pub mod poly;
 pub mod print;
 pub mod rewrite;

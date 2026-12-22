@@ -170,3 +170,22 @@ fn conditions_from_the_domain_of_inverse_functions() {
     assert_eq!(cond(&mut it, "sqrt(x) == b"), "0 <= b");
     assert_eq!(cond(&mut it, "log(x) == b"), "symtrue");
 }
+
+#[test]
+fn separable_partial_differential_equations() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms u(x, t) k c L");
+    assert_eq!(ans(&mut it, "pdsolve(diff(u, t) == k*diff(u, x, 2))"), "C3*exp(-k*lambda^2*t)*(C1*cos(lambda*x) + C2*sin(lambda*x))");
+    assert_eq!(
+        ans(&mut it, "pdsolve(diff(u, t, 2) == c^2*diff(u, x, 2))"),
+        "(C1*cos(lambda*x) + C2*sin(lambda*x))*(C3*cos(c*lambda*t) + C4*sin(c*lambda*t))"
+    );
+    shown(&mut it, "[s, p, cn] = pdsolve(diff(u, t) == k*diff(u, x, 2), u(0, t) == 0, u(L, t) == 0);");
+    assert_eq!(shown(&mut it, "s").trim_end(), "s = C1*exp(-pi^2*k*n^2*t/L^2)*sin(pi*n*x/L)");
+    assert_eq!(shown(&mut it, "cn").trim_end(), "cn = in(n, 'integer') & 1 <= n");
+    // each mode solves the equation
+    assert_eq!(ans(&mut it, "simplify(diff(s, t) - k*diff(s, x, 2))"), "0");
+    shown(&mut it, "syms v(x, y)");
+    assert_eq!(ans(&mut it, "pdsolve(diff(v, x, 2) + diff(v, y, 2) == 0)"), "(C1*cos(lambda*x) + C2*sin(lambda*x))*(C3*exp(lambda*y) + C4*exp(-lambda*y))");
+    assert!(it.eval("pdsolve(diff(diff(u, x), t) == diff(u, x, 2))").is_err());
+}
