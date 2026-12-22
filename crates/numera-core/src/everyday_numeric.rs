@@ -837,7 +837,7 @@ pub(crate) fn gamma_unit(it: &mut Interpreter, a: f64) -> f64 {
 }
 
 /// Successes in n trials: geometric waiting times between successes (n·p steps on average).
-fn binomial(it: &mut Interpreter, n: f64, p: f64) -> f64 {
+pub(crate) fn binomial(it: &mut Interpreter, n: f64, p: f64) -> f64 {
     if n < 0.0 || n.fract() != 0.0 || !(0.0..=1.0).contains(&p) {
         return f64::NAN;
     }
@@ -859,7 +859,7 @@ fn binomial(it: &mut Interpreter, n: f64, p: f64) -> f64 {
 }
 
 /// Knuth's product method for small means, Hörmann's PTRS rejection for large ones.
-fn poisson(it: &mut Interpreter, lam: f64) -> f64 {
+pub(crate) fn poisson(it: &mut Interpreter, lam: f64) -> f64 {
     if lam.is_nan() || lam < 0.0 || lam.is_infinite() {
         return f64::NAN;
     }

@@ -25,7 +25,7 @@ use std::rc::Rc;
 pub fn register(it: &mut Interpreter) {
     it.register(
         "fitlm",
-        "mdl = fitlm(X, y) — linear regression with an intercept; mdl = fitlm(T) uses the last table variable as the response.\n  fitlm(X, y, modelspec) or fitlm(T, modelspec): modelspec is \"linear\" (default), \"constant\", \"interactions\", \"purequadratic\", \"quadratic\" or a Wilkinson formula such as \"y ~ x1 + x2*x3 - 1\" (+ add, - remove, : interaction, * all products, ^ powers; X columns are x1, x2, ..., y is y).\n  Text table variables are categorical: L levels give L − 1 indicator columns against the first level (sorted), named var_level. Options: \"CategoricalVars\" (names or indices of numeric predictors to treat as categorical), \"VarNames\", \"ResponseVar\", \"PredictorVars\", \"Intercept\" (true).\n  Gives a struct: Formula, CoefficientNames, Coefficients (a table of Estimate, SE, tStat, pValue), NumObservations, DFE, RMSE, Rsquared (Ordinary, Adjusted), SSE, SST, Fstat, pValue, Fitted, Residuals.\n  Example: mdl = fitlm(T, \"y ~ x*g\") fits a line per level of g.",
+        "mdl = fitlm(X, y) — linear regression with an intercept; mdl = fitlm(T) uses the last table variable as the response.\n  fitlm(X, y, modelspec) or fitlm(T, modelspec): modelspec is \"linear\" (default), \"constant\", \"interactions\", \"purequadratic\", \"quadratic\" or a Wilkinson formula such as \"y ~ x1 + x2*x3 - 1\" (+ add, - remove, : interaction, * all products, ^ powers; X columns are x1, x2, ..., y is y).\n  Text table variables are categorical: L levels give L − 1 indicator columns against the first level (sorted), named var_level. Options: \"CategoricalVars\" (names or indices of numeric predictors to treat as categorical), \"VarNames\", \"ResponseVar\", \"PredictorVars\", \"Intercept\" (true).\n  Gives a struct: Formula, CoefficientNames, Coefficients (a table of Estimate, SE, tStat, pValue), NumObservations, DFE, RMSE, Rsquared (Ordinary, Adjusted), SSE, SST, Fstat, pValue, Fitted, Residuals.\n  Example: mdl = fitlm(T, \"y ~ x*g\") fits a line per level of g.\n  A rank-deficient design (a column that is a combination of others) keeps the columns that pivoted QR finds independent, as MATLAB:\n  the others get Estimate 0, SE 0 and tStat/pValue NaN; DFE = n − NumEstimatedCoefficients.",
         fitlm,
     );
 }
@@ -474,7 +474,7 @@ fn fitlm(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     let design = Matrix::new(n, p, cols.concat());
     let f: Fit = least_squares(&design, &y)?;
     let has_int = terms.first().is_some_and(|t| t.iter().all(|&p| p == 0));
-    let (nf, pf) = (n as f64, p as f64);
+    let (nf, pf) = (n as f64, f.rank as f64);
     let dfe = nf - pf;
     let tstat: Vec<f64> = f.b.iter().zip(&f.se).map(|(b, s)| b / s).collect();
     let pv: Vec<f64> = tstat.iter().map(|t| 2.0 * tcdf(-t.abs(), dfe)).collect();
@@ -500,7 +500,8 @@ fn fitlm(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
         ("CoefficientNames".into(), cell_val(CellArray::new(1, p, coef_names.into_iter().map(Value::Char).collect()))),
         ("Coefficients".into(), Value::Table(Rc::new(coef))),
         ("NumObservations".into(), Value::scalar(nf)),
-        ("NumCoefficients".into(), Value::scalar(pf)),
+        ("NumCoefficients".into(), Value::scalar(p as f64)),
+        ("NumEstimatedCoefficients".into(), Value::scalar(pf)),
         ("DFE".into(), Value::scalar(dfe)),
         ("RMSE".into(), Value::scalar((f.sse / dfe).sqrt())),
         ("Rsquared".into(), Value::Struct(Rc::new(rsq))),
