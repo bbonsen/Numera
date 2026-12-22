@@ -282,6 +282,25 @@ fn exact_charts_in_enabled_subsystems() {
 }
 
 #[test]
+fn typed_buses_through_delays_switches_and_merges() {
+    let r = sim(&with_solver(BUS_THROUGH, "rk4"));
+    for (k, &t) in r.t.iter().enumerate() {
+        let s = 3.0 * (std::f64::consts::TAU * 0.5 * t).sin();
+        let n = (60.0 * t).trunc().min(127.0);
+        // the merge: |s| and the int8 of ±7.6
+        assert!((r.signals["ma"][k] - s.abs()).abs() < 1e-12, "t = {t}");
+        assert_eq!(r.signals["mn"][k], if s > 0.0 { 7.0 } else { -7.0 }, "t = {t}");
+        // the delay holds the ramp's int8 from the sample before (every 0.05 s)
+        let held = ((t / 0.05 + 1e-9).floor() - 1.0) * 0.05;
+        let want = if held < 0.0 { 0.0 } else { (60.0 * held).round().min(127.0) };
+        assert!(r.signals["dn"][k] == want || r.signals["dn"][k] == want - 1.0, "t = {t}: {}", r.signals["dn"][k]);
+        if r.signals["sa"][k] == s {
+            assert_eq!(r.signals["sn"][k], n);
+        }
+    }
+}
+
+#[test]
 fn typed_buses_convert_their_elements_and_check_their_ports() {
     let r = sim(&with_solver(TYPED_BUS, "rk4"));
     for (k, &t) in r.t.iter().enumerate() {
@@ -349,7 +368,7 @@ fn conditional_subsystem_errors_are_clear() {
 
 #[test]
 fn models_with_new_blocks_round_trip_through_json() {
-    for m in [ENABLED, TRIGGERED, FUNCTION_CALL, IF_MERGE, BUS, TYPED_BUS, TRIGGERED_CONTINUOUS, DELAYS_IN_CONDITIONAL, EXACT_IN_ENABLED, &user_in_conditional()] {
+    for m in [ENABLED, TRIGGERED, FUNCTION_CALL, IF_MERGE, BUS, TYPED_BUS, TRIGGERED_CONTINUOUS, DELAYS_IN_CONDITIONAL, EXACT_IN_ENABLED, BUS_THROUGH, &user_in_conditional()] {
         let a = parse_model(&with_solver(m, "rk4")).unwrap();
         let text = serde_json::to_string(&a).unwrap();
         let b = parse_model(&text).unwrap();
