@@ -426,6 +426,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     // physical networks: (block, network); their modes live in M like the relays'
     let nets: Vec<(usize, &crate::physical::Network)> =
         model.blocks.iter().enumerate().filter_map(|(i, b)| if let BlockKind::PhysicalNetwork(n) = &b.kind { Some((i, n.as_ref())) } else { None }).collect();
+    if let Some((i, _)) = nets.iter().find(|(_, n)| n.selects_states()) {
+        return Err(format!("{}: this physical network changes its choice of states as it moves (dynamic state selection), which the generated C does not do yet", model.blocks[*i].id));
+    }
     let has_relay = kinds(|k| matches!(k, BlockKind::Relay { .. } | BlockKind::Condition { .. })) || nets.iter().any(|(_, n)| n.n_modes() > 0);
     // a network's inputs as a C array `u`, and its modes
     let net_u = |i: usize| -> String {

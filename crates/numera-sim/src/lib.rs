@@ -9,6 +9,7 @@ pub mod frest;
 pub mod linearize;
 pub mod codegen;
 pub mod cond;
+pub mod dae;
 pub mod engine;
 pub mod firmware;
 mod lang_ode;

@@ -1344,7 +1344,7 @@ impl Compiled {
                 }
                 let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
                 let (o, mo) = (self.state_offset[i], self.mode_offset[i]);
-                match n.update_modes(&u, &x[o..o + n.n_states()], &mut rs.modes[mo..mo + n.n_modes()]) {
+                match n.update_modes(&u, &mut x[o..o + n.n_states()], &mut rs.modes[mo..mo + n.n_modes()]) {
                     Ok(changed) => any |= changed,
                     Err(e) => {
                         rs.error.get_or_insert(format!("{}: {e}", b.id));

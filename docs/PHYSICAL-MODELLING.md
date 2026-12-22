@@ -1,8 +1,8 @@
 # Phase 9: physical modelling — plan
 
 Status: M1 (the core), M2 (index reduction and initialization), M3 (the editor), M4 (events),
-M5 (analysis), M6 (C code) and M7 (hydraulic and thermal) are built — see "M1 as built" to
-"M7 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
+M5 (analysis), M6 (C code), M7 (hydraulic and thermal) and M8's DAE path (without the optional
+exchange formats) are built — see "M1 as built" to "M8 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
 phase 9.
 
 Decided (2026-12-21): a Modelica-like component language; the first release covers the
@@ -499,6 +499,45 @@ with a constant and a driven source, `initial equation` and `fixed = true`.
   examples in C against the simulation (RK4 and ROS2, bit for bit).
 - Not yet: a double-acting cylinder and a directional (4/3) valve, fluid properties that
   depend on pressure or temperature, cavitation, thermal–hydraulic coupling, °C in parameters.
+
+### M8 as built
+
+The symbolic path turned out to reduce every well-posed network: Pantelides and the dummy
+derivatives fail only on networks that are structurally singular, and those get the messages
+of M1–M2. What it could not do was keep going when the states it chose at the start stop
+being good ones, which is where a residual solver was meant to step in. M8 does both parts:
+
+- **A DAE solver** (`numera-sim/src/dae.rs`): variable-order (1–5), variable-step BDF on the
+  residual F(t, y, y′) = 0, in the variable-coefficient form (y′ is the derivative of the
+  polynomial through the new point and the last k), Newton on y with the iteration matrix
+  ∂F/∂y + c ∂F/∂y′ kept and refactored when c moves by 30 %, the error from the predictor's
+  difference, the order chosen from the estimates of k − 1, k and k + 1. `decic` finds
+  consistent initial values by minimum-norm Gauss–Newton steps on the free components.
+- **In the language**: `ode15i(f, tspan, y0, yp0, options)` with f(t, y, yp), events on
+  (t, y, yp), `deval`, `MaxOrder` and a Jacobian `{dfdy, dfdyp}` or function; `decic`; and
+  `ode15s` with a singular `Mass` (constant or a function of t or (t, y), or `MassSingular`
+  set), which solves M y′ − f = 0 on the same solver after correcting the algebraic components
+  of y0 (the zero columns of M). `ode45` and the others still refuse a singular mass and point
+  to `ode15s`.
+- **Dynamic state selection** for networks (`network.rs`): when the pivot block of the
+  highest differentiated equations depends on the variables (a pendulum's 2x and 2y), every
+  valid choice of dummy derivatives is compiled as a variant of the network, with the same
+  inputs, outputs and modes. An extra mode says which variant runs, and an extra crossing
+  function compares |det| of its pivot block with the best of the others (it must keep half
+  of it); at that event the values are moved by name into the better variant's states and
+  guesses. Linear constraints (capacitor loops, gears) keep a single variant, so models built
+  so far are unchanged.
+- **Tests**: the DAE solver on decay (order up to 5), the Robertson kinetics as a DAE, `decic`;
+  in the language, `ode15s` with a singular mass (an inconsistent start corrected, Robertson
+  with the conservation law), `ode15i` on a pendulum with its rod force as an algebraic
+  unknown against `ode45`, events and `deval`, the messages; a Cartesian pendulum released at
+  2 rad, through the horizontal and the bottom, by hand (4 switches, error 4e-13) and in the
+  engine with Rodas4 and Dormand–Prince. Without the switch the same pendulum loses its
+  solution at the bottom.
+- Not yet: generated C for networks that switch their states (refused with a message); a
+  library component that needs it (planar mechanics); `ode15i` for index 2 and up. The
+  optional exchange part, Modelica subset import and FMU (FMI 2/3) import and export, is not
+  started.
 
 ## 6. Risks
 

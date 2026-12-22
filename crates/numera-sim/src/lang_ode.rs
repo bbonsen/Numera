@@ -1,5 +1,6 @@
 //! ODE solvers of the language: `ode45`, `ode23`, `ode23s`, `ode15s`, with `odeset`,
-//! `odeget` and `deval`, as in MATLAB.
+//! `odeget` and `deval`, as in MATLAB; `ode15i` and `decic` (and `ode15s` with a singular
+//! mass matrix) are in [`dae`].
 //!
 //! They drive the simulator's single-step integrators ([`crate::ode`]): Dormand–Prince 5(4)
 //! for `ode45`, the Shampine–Reichelt Rosenbrock 2(3) method for `ode23s` and Rodas4 for
@@ -7,12 +8,14 @@
 //! same stiff problems and mass matrices). `ode23` is Bogacki–Shampine 3(2), written here.
 //!
 //! Options: RelTol, AbsTol (scalar or per component), MaxStep, InitialStep, Refine, Events,
-//! Mass (constant or a function of t or (t, y), non-singular), MStateDependence and
+//! Mass (constant or a function of t or (t, y); singular only for ode15s), MStateDependence and
 //! Jacobian (constant or a function of (t, y)). A per-component AbsTol is handled by
 //! solving for z = y ./ AbsTol with an absolute tolerance of 1, which gives every component
 //! its own error scale AbsTol(i) + RelTol·|y(i)| with the simulator's integrators.
 
 #![allow(clippy::needless_range_loop)]
+
+mod dae;
 
 use crate::ode::{self, Dense, Rhs, Step};
 use faer::Mat;
@@ -149,6 +152,7 @@ pub fn register(it: &mut Interpreter) {
             }])
         },
     );
+    dae::register(it);
     it.register(
         "deval",
         "y = deval(sol, x) — the solution in sol (from sol = ode45(...) etc.) at the times x, one column per time.\n  deval(sol, x, idx) — only the components idx; [y, yp] = deval(...) also gives the derivatives.",
@@ -187,6 +191,8 @@ enum Jac {
     None,
     Const(Matrix),
     Func(Rc<Function>),
+    /// {dfdy, dfdyp}: constant partial derivatives of an implicit problem (ode15i).
+    Pair(Matrix, Matrix),
 }
 
 struct Opts {
@@ -198,10 +204,13 @@ struct Opts {
     events: Option<Rc<Function>>,
     mass: Mass,
     jac: Jac,
+    max_order: Option<usize>,
+    /// MassSingular: Some(true) "yes", Some(false) "no", None "maybe".
+    mass_singular: Option<bool>,
 }
 
 fn read_opts(v: Option<&Value>, n: usize) -> Result<Opts> {
-    let mut o = Opts { rtol: 1e-3, atol: vec![1e-6], max_step: None, initial_step: None, refine: None, events: None, mass: Mass::None, jac: Jac::None };
+    let mut o = Opts { rtol: 1e-3, atol: vec![1e-6], max_step: None, initial_step: None, refine: None, events: None, mass: Mass::None, jac: Jac::None, max_order: None, mass_singular: None };
     let s = match v {
         None => return Ok(o),
         Some(v) if is_empty(v) => return Ok(o),
@@ -260,9 +269,30 @@ fn read_opts(v: Option<&Value>, n: usize) -> Result<Opts> {
             }
         };
     }
+    if let Some(k) = num("MaxOrder")? {
+        if !(1.0..=5.0).contains(&k) || k.fract() != 0.0 {
+            return Err(Error::msg("MaxOrder must be 1, 2, 3, 4 or 5"));
+        }
+        o.max_order = Some(k as usize);
+    }
+    o.mass_singular = match get("MassSingular").and_then(|v| v.text().map(str::to_ascii_lowercase)) {
+        Some(s) if s == "yes" => Some(true),
+        Some(s) if s == "no" => Some(false),
+        _ => None,
+    };
     if let Some(j) = get("Jacobian") {
         o.jac = match j {
             Value::Func(f) => Jac::Func(f.clone()),
+            Value::Cell(c) => {
+                if c.numel() != 2 {
+                    return Err(Error::msg("a Jacobian cell must be {dfdy, dfdyp}"));
+                }
+                let (a, b) = (c.data[0].to_matrix()?, c.data[1].to_matrix()?);
+                if a.rows != n || a.cols != n || b.rows != n || b.cols != n {
+                    return Err(Error::msg(format!("dfdy and dfdyp must be {n}×{n}")));
+                }
+                Jac::Pair(a, b)
+            }
             v => {
                 let m = v.to_matrix()?;
                 if m.rows != n || m.cols != n {
@@ -289,7 +319,7 @@ fn col(v: &[f64]) -> Value {
 }
 
 fn mass_singular() -> Error {
-    Error::msg("the mass matrix is singular: differential-algebraic equations are not supported yet").hint("give a non-singular Mass, or rewrite the algebraic equations")
+    Error::msg("the mass matrix is singular: the equations are differential-algebraic").hint("solve them with ode15s (it takes a singular Mass), or with ode15i in the form F(t, y, yp) = 0")
 }
 
 impl Sys<'_> {
@@ -392,6 +422,7 @@ fn jacobian(sys: &mut Sys, jac: &Jac, solver: Solver, t: f64, z: &[f64], f0: &[f
     let n = z.len();
     let user = match jac {
         Jac::None => None,
+        Jac::Pair(..) => return Err(Error::msg("a Jacobian {dfdy, dfdyp} is for ode15i; give the other solvers ∂f/∂y")),
         _ if matches!(sys.mass, Mass::Func(_, true)) => None,
         Jac::Const(m) => Some(m.clone()),
         Jac::Func(f) => {
@@ -479,8 +510,16 @@ fn run(it: &mut Interpreter, solver: Solver, a: Vec<Value>, nargout: usize) -> R
         return Err(Error::msg("y0 is empty"));
     }
     let o = read_opts(a.get(3), n)?;
+    if solver == Solver::Ode15s && dae::mass_is_singular(it, &o, tspan[0], &y0)? {
+        let r = dae::mass_dae(it, &fun, &tspan, &y0, &o)?;
+        return finish(it, name, r, n, o.events.is_some(), nargout);
+    }
     let r = integrate(it, solver, &fun, &tspan, &y0, &o)?;
+    finish(it, name, r, n, o.events.is_some(), nargout)
+}
 
+/// The outputs of a solver: [t, y, te, ye, ie], a solution struct, or a plot.
+fn finish(it: &mut Interpreter, name: &str, r: Run, n: usize, has_events: bool, nargout: usize) -> Result<Vec<Value>> {
     let mut tcol = Matrix::col_vec(r.t.clone());
     let mut ymat = Matrix::zeros(r.t.len(), n);
     for (row, y) in r.y.iter().enumerate() {
@@ -509,7 +548,7 @@ fn run(it: &mut Interpreter, solver: Solver, a: Vec<Value>, nargout: usize) -> R
             ("y".to_string(), Value::Num(grid(&r.ys))),
             ("yp".to_string(), Value::Num(grid(&r.yps))),
         ];
-        if o.events.is_some() {
+        if has_events {
             fields.push(("xe".into(), Value::Num(Matrix::row_vec(r.te.clone()))));
             fields.push(("ye".into(), Value::Num(grid(&r.ye))));
             fields.push(("ie".into(), Value::Num(Matrix::row_vec(r.ie.iter().map(|&i| i as f64 + 1.0).collect()))));

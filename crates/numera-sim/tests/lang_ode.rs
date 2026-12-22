@@ -146,8 +146,70 @@ fn mass_matrices() {
     // state-dependent mass M(t, y) = y: y y' = 1, y = sqrt(1 + 2t)
     let v = scalar("o = odeset('Mass', @(t, y) y, 'MStateDependence', 'strong', 'RelTol', 1e-8, 'AbsTol', 1e-10); [t, y] = ode15s(@(t, y) 1, [0 1], 1, o); v = y(end);", "v");
     near(v, 3f64.sqrt(), 1e-6, "M(t, y)");
-    let e = interp().eval("[t, y] = ode15s(@(t, y) -y, [0 1], [1; 1], odeset('Mass', [1 0; 0 0]));").unwrap_err().to_string();
-    assert!(e.contains("singular"), "{e}");
+    // a singular mass matrix is for ode15s only
+    let e = interp().eval("[t, y] = ode45(@(t, y) -y, [0 1], [1; 1], odeset('Mass', [1 0; 0 0]));").unwrap_err().to_string();
+    assert!(e.contains("singular") && e.contains("ode15s"), "{e}");
+}
+
+/// ode15s with a singular mass matrix: y1' = -y1 with the algebraic y2 = 2 y1, from an
+/// inconsistent y2(0) (corrected) — and the slider-crank-like index-1 problem of MATLAB's
+/// documentation, the Robertson kinetics with the conservation law.
+#[test]
+fn ode15s_solves_index_one_daes() {
+    let v = num(&mut interp(), "o = odeset('Mass', [1 0; 0 0], 'RelTol', 1e-8, 'AbsTol', 1e-10); [t, y] = ode15s(@(t, y) [-y(1); y(2) - 2*y(1)], [0 2], [1; 0], o); v = [y(1, 2), y(end, :)];", "v");
+    near(v[0], 2.0, 1e-9, "consistent y2(0)");
+    near(v[1], (-2.0f64).exp(), 1e-6, "y1(2)");
+    near(v[2], 2.0 * (-2.0f64).exp(), 1e-6, "y2(2)");
+    let v = num(
+        &mut interp(),
+        "f = @(t, y) [-0.04*y(1) + 1e4*y(2)*y(3); 0.04*y(1) - 1e4*y(2)*y(3) - 3e7*y(2)^2; y(1) + y(2) + y(3) - 1];
+         o = odeset('Mass', [1 0 0; 0 1 0; 0 0 0], 'RelTol', 1e-6, 'AbsTol', [1e-8 1e-12 1e-8]);
+         [t, y] = ode15s(f, [0 40], [1; 0; 0], o); v = y(end, :);",
+        "v",
+    );
+    near(v[0], 0.7158270687, 2e-5, "Robertson y1(40)");
+    near(v[1], 9.185535e-6, 1e-9, "Robertson y2(40)");
+    near(v[0] + v[1] + v[2], 1.0, 1e-12, "conservation");
+}
+
+/// ode15i on y' = -y written implicitly, a DAE with an algebraic component, events and deval;
+/// decic completes inconsistent starts.
+#[test]
+fn ode15i_and_decic() {
+    let v = scalar("o = odeset('RelTol', 1e-8, 'AbsTol', 1e-10); [t, y] = ode15i(@(t, y, yp) yp + 2*y, [0 1], 3, -6, o); v = y(end);", "v");
+    near(v, 3.0 * (-2.0f64).exp(), 1e-6, "decay");
+    // the pendulum in its angle, with the rod force as an algebraic unknown: θ'' = -sin θ,
+    // as y = [θ; ω; F]: θ' = ω, ω' = -sin θ, F = cos θ + ω² (the tension, per unit mass)
+    let v = num(
+        &mut interp(),
+        "f = @(t, y, yp) [yp(1) - y(2); yp(2) + sin(y(1)); y(3) - cos(y(1)) - y(2)^2];
+         [y0, yp0, r] = decic(f, 0, [1; 0; 0], [1; 1; 0], [0; 0; 0], [0; 0; 0]);
+         o = odeset('RelTol', 1e-8, 'AbsTol', 1e-10);
+         sol = ode15i(f, [0 5], y0, yp0, o); w = deval(sol, 5); v = [y0(3), r, w(1), sol.y(3, end) - cos(sol.y(1, end)) - sol.y(2, end)^2];",
+        "v",
+    );
+    near(v[0], 1f64.cos(), 1e-10, "decic F(0)");
+    assert!(v[1] < 1e-9, "residual {}", v[1]);
+    let reference = scalar("o = odeset('RelTol', 1e-11, 'AbsTol', 1e-12); [t, y] = ode45(@(t, y) [y(2); -sin(y(1))], [0 5], [1; 0], o); v = y(end, 1);", "v");
+    near(v[2], reference, 1e-5, "θ(5)");
+    near(v[3], 0.0, 1e-9, "the algebraic equation holds");
+    // an event: θ crosses 0 going down, at a quarter period
+    let v = num(
+        &mut interp(),
+        "f = @(t, y, yp) [yp(1) - y(2); yp(2) + y(1)];
+         o = odeset('RelTol', 1e-8, 'AbsTol', 1e-10, 'Events', @(t, y, yp) deal(y(1), 1, -1));
+         [t, y, te, ye, ie] = ode15i(f, [0 10], [1; 0], [0; -1], o); v = [te, t(end), ie];",
+        "v",
+    );
+    near(v[0], std::f64::consts::FRAC_PI_2, 1e-6, "event time");
+    near(v[1], std::f64::consts::FRAC_PI_2, 1e-6, "stops there");
+    assert_eq!(v[2], 1.0);
+    // an inconsistent start is refused with a pointer to decic
+    let e = interp().eval("ode15i(@(t, y, yp) yp + y, [0 1], 1, 0)").unwrap_err().to_string();
+    assert!(e.contains("consistent") && e.contains("decic"), "{e}");
+    // too many fixed values
+    let e = interp().eval("decic(@(t, y, yp) yp + y, 0, 1, 1, 0, 1)").unwrap_err().to_string();
+    assert!(e.contains("at most 1"), "{e}");
 }
 
 #[test]

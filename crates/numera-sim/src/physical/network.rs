@@ -7,8 +7,14 @@
 //! Cartesian coordinates) are reduced by Pantelides' algorithm, which differentiates equations
 //! until each has a highest derivative of its own, and the dummy derivative method, which picks
 //! the states: in each set of differentiated equations as many derivatives become algebraic as
-//! there are equations, chosen by the largest pivots at the start values. The choice is made
-//! once (no dynamic state selection).
+//! there are equations, chosen by the largest pivots at the start values.
+//!
+//! When that choice can turn bad as the network moves (M8: the pendulum's x is a poor state as
+//! it passes the horizontal, its y at the bottom), every other valid choice is compiled too, as
+//! a variant of the network, and an extra mode says which one runs: a crossing function
+//! compares the determinant of the current choice's pivot block with the best of the others,
+//! and at its event the states move to the better variant, their values taken from the full
+//! solution (dynamic state selection).
 //!
 //! The initial values solve the equations, the components' initial equations and enough start
 //! values (those with `fixed = true` first, then start values set on the blocks, then
@@ -82,6 +88,51 @@ pub struct Network {
     jac_out: Vec<Vec<(usize, Tape)>>,
     /// Names of the outputs: the components' signal outputs, then the probes.
     pub output_names: Vec<String>,
+    /// Dynamic state selection: how this variant judges the choices of states.
+    sel: Option<Selection>,
+    /// The other variants (in the network built first; empty in a variant).
+    variants: Vec<Network>,
+}
+
+/// The choices of states of a network whose best choice changes as it moves.
+#[derive(Debug)]
+struct Selection {
+    /// Which variant this is.
+    index: usize,
+    /// ∂g/∂c of the highest differentiated equations g by the candidate derivatives c, by rows,
+    /// on this variant's slots.
+    jac: Vec<Vec<Tape>>,
+    /// Per variant, the columns of `jac` it makes algebraic.
+    combos: Vec<Vec<usize>>,
+    /// Per variant, for each of its slots below its modes, the slot here holding the same value.
+    remap: Vec<Vec<usize>>,
+}
+
+/// How strongly the current choice of states must lose before the states move.
+const SWITCH: f64 = 0.5;
+
+fn det(mut a: Vec<f64>, n: usize) -> f64 {
+    let mut d = 1.0;
+    for c in 0..n {
+        let p = (c..n).max_by(|&i, &j| a[i * n + c].abs().total_cmp(&a[j * n + c].abs())).unwrap_or(c);
+        if a[p * n + c] == 0.0 {
+            return 0.0;
+        }
+        if p != c {
+            for k in 0..n {
+                a.swap(p * n + k, c * n + k);
+            }
+            d = -d;
+        }
+        d *= a[c * n + c];
+        for r in c + 1..n {
+            let f = a[r * n + c] / a[c * n + c];
+            for k in c..n {
+                a[r * n + k] -= f * a[c * n + k];
+            }
+        }
+    }
+    d
 }
 
 /// The linearization of a network at a point: `dx = A x + B u`, `y = C x + D u`, by rows.
@@ -218,15 +269,64 @@ impl Network {
     }
 
     pub fn n_modes(&self) -> usize {
-        self.rules.len()
+        self.rules.len() + usize::from(!self.variants.is_empty())
     }
     pub fn n_crossings(&self) -> usize {
-        self.cross.len()
+        self.cross.len() + usize::from(!self.variants.is_empty())
+    }
+    /// Whether the network changes its choice of states as it moves.
+    pub fn selects_states(&self) -> bool {
+        !self.variants.is_empty()
+    }
+
+    /// The variant that runs in modes `m`.
+    fn at(&self, m: &[i64]) -> &Network {
+        if self.variants.is_empty() {
+            return self;
+        }
+        match m.get(self.rules.len()).copied().unwrap_or(0) {
+            k if k >= 1 && (k as usize) <= self.variants.len() => &self.variants[k as usize - 1],
+            _ => self,
+        }
+    }
+
+    /// Names of the states in modes `m`.
+    pub fn state_names_at(&self, m: &[i64]) -> &[String] {
+        &self.at(m).state_names
+    }
+
+    /// The determinants of every variant's pivot block at the values `v` of this variant.
+    fn dets(&self, v: &[f64]) -> Vec<f64> {
+        let Some(sel) = &self.sel else { return Vec::new() };
+        let n = sel.jac.len();
+        let j: Vec<Vec<f64>> = STACK.with(|st| {
+            let st = &mut *st.borrow_mut();
+            sel.jac.iter().map(|row| row.iter().map(|t| t.eval(v, st)).collect()).collect()
+        });
+        sel.combos.iter().map(|cs| det((0..n * n).map(|q| j[q / n][cs[q % n]]).collect(), n).abs()).collect()
+    }
+
+    /// The selection's crossing: positive while the current choice is good enough.
+    fn sel_crossing(&self, d: &[f64]) -> f64 {
+        let Some(sel) = &self.sel else { return 1.0 };
+        let other = d.iter().enumerate().filter(|&(k, _)| k != sel.index).map(|(_, &x)| x).fold(0.0, f64::max);
+        let own = d[sel.index];
+        if own.is_finite() {
+            own - SWITCH * other
+        } else {
+            -other.max(1.0)
+        }
     }
 
     /// Consistent initial states for inputs `u`, with the modes `m` settled at them (None if
     /// they cannot be found); also sets the guesses of the unknowns.
     pub fn initial(&self, u: &[f64], m: &mut [i64]) -> Option<Vec<f64>> {
+        let net = self.at(m);
+        let r = self.rules.len();
+        net.initial_in(u, &mut m[..r])
+    }
+
+    fn initial_in(&self, u: &[f64], m: &mut [i64]) -> Option<Vec<f64>> {
         for _ in 0..=4 * self.rules.len() {
             let mut v = self.guess.lock().map(|g| g.clone()).unwrap_or_else(|_| vec![0.0; self.n_slots]);
             v[..self.n_in].copy_from_slice(&u[..self.n_in]);
@@ -274,8 +374,35 @@ impl Network {
         cur.iter().map(|&x| x as i64).collect()
     }
 
-    /// At an event: evaluate the modes again until they settle. Returns whether one changed.
-    pub fn update_modes(&self, u: &[f64], x: &[f64], m: &mut [i64]) -> Result<bool, String> {
+    /// At an event: evaluate the modes again until they settle, and move the states to a
+    /// better choice if the current one has turned poor. Returns whether something changed.
+    pub fn update_modes(&self, u: &[f64], x: &mut [f64], m: &mut [i64]) -> Result<bool, String> {
+        let r = self.rules.len();
+        let net = self.at(m);
+        let mut changed = net.update_modes_in(u, x, &mut m[..r])?;
+        let Some(sel) = &net.sel else { return Ok(changed) };
+        if self.variants.is_empty() {
+            return Ok(changed);
+        }
+        let v = net.values(u, x, &m[..r]);
+        let d = net.dets(&v);
+        if net.sel_crossing(&d) < 0.0 {
+            let best = (0..d.len()).filter(|&k| d[k].is_finite()).max_by(|&a, &b| d[a].total_cmp(&d[b])).unwrap_or(sel.index);
+            if best != sel.index {
+                let to = if best == 0 { self } else { &self.variants[best - 1] };
+                let vb: Vec<f64> = sel.remap[best].iter().map(|&s| v[s]).collect();
+                x.copy_from_slice(&vb[to.n_in..to.n_in + to.x0.len()]);
+                if let Ok(mut g) = to.guess.lock() {
+                    g[..vb.len()].copy_from_slice(&vb);
+                }
+                m[r] = best as i64;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    fn update_modes_in(&self, u: &[f64], x: &[f64], m: &mut [i64]) -> Result<bool, String> {
         let mut changed = false;
         for _ in 0..=4 * self.rules.len() + 2 {
             let v = self.values(u, x, m);
@@ -293,6 +420,11 @@ impl Network {
     /// derivatives of the equations at the solved point, and the unknowns' derivatives from
     /// them (implicit differentiation). None if the equations are singular there.
     pub fn linearize(&self, u: &[f64], x: &[f64], m: &[i64]) -> Option<NetLin> {
+        let net = self.at(m);
+        net.linearize_in(u, x, &m[..self.rules.len()])
+    }
+
+    fn linearize_in(&self, u: &[f64], x: &[f64], m: &[i64]) -> Option<NetLin> {
         let v = self.values(u, x, m);
         let (nu, nx, nz) = (self.n_in, self.x0.len(), self.jac_eqs.len());
         let base = self.base;
@@ -359,14 +491,19 @@ impl Network {
 
     /// The crossing functions at inputs `u`, states `x` and modes `m`.
     pub fn crossings(&self, u: &[f64], x: &[f64], m: &[i64]) -> Vec<f64> {
-        if self.cross.is_empty() {
+        if self.n_crossings() == 0 {
             return Vec::new();
         }
-        let v = self.values(u, x, m);
-        STACK.with(|st| {
+        let net = self.at(m);
+        let v = net.values(u, x, &m[..self.rules.len()]);
+        let mut g: Vec<f64> = STACK.with(|st| {
             let st = &mut *st.borrow_mut();
-            self.cross.iter().map(|t| t.eval(&v, st)).collect()
-        })
+            net.cross.iter().map(|t| t.eval(&v, st)).collect()
+        });
+        if !self.variants.is_empty() {
+            g.push(net.sel_crossing(&net.dets(&v)));
+        }
+        g
     }
 
     /// All values of the network at inputs `u`, states `x` and modes `m`.
@@ -470,18 +607,20 @@ impl Network {
         if which.is_empty() {
             return;
         }
-        let v = self.values(u, x, m);
+        let net = self.at(m);
+        let v = net.values(u, x, &m[..self.rules.len()]);
         STACK.with(|st| {
             let st = &mut *st.borrow_mut();
             for (k, &o) in which.iter().enumerate() {
-                y[k] = self.outputs[o].eval(&v, st);
+                y[k] = net.outputs[o].eval(&v, st);
             }
         });
     }
 
     pub fn derivatives_at(&self, u: &[f64], x: &[f64], m: &[i64], dx: &mut [f64]) {
-        let v = self.values(u, x, m);
-        for (k, s) in self.der_slots.iter().enumerate() {
+        let net = self.at(m);
+        let v = net.values(u, x, &m[..self.rules.len()]);
+        for (k, s) in net.der_slots.iter().enumerate() {
             dx[k] = v[*s];
         }
     }
@@ -805,7 +944,87 @@ impl Sets {
 }
 
 /// Compile the network of `insts` joined by `links` (`["R1.p", "C1.n"]`).
+/// A network as built, with what dynamic state selection needs to join it to its variants.
+struct Built {
+    net: Network,
+    slot: HashMap<String, usize>,
+    /// The highest differentiated equations' candidate derivatives and the ones chosen as
+    /// dummies, with ∂g/∂c on this network's slots and whether any of it varies.
+    top: Option<Top>,
+}
+
+/// A variable and its order of derivative.
+type Col = (usize, u32);
+/// The candidates, the dummies chosen, ∂g/∂c and whether it varies (see [`Built`]).
+type Top = (Vec<Col>, Vec<Col>, Vec<Vec<Tape>>, bool);
+
+/// Build a network from its components and links (see the module docs).
 pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> Result<Network, String> {
+    let first = build_with(insts, links, opts.clone(), None)?;
+    let Some((cols, chosen, _, varies)) = &first.top else { return Ok(first.net) };
+    let (n, m) = (chosen.len(), cols.len());
+    if !*varies || m <= n {
+        return Ok(first.net);
+    }
+    // every other choice of n of the m candidates
+    let mut combos: Vec<Vec<usize>> = Vec::new();
+    let mut c: Vec<usize> = (0..n).collect();
+    loop {
+        combos.push(c.clone());
+        if combos.len() > 16 {
+            return Ok(first.net);
+        }
+        let Some(i) = (0..n).rev().find(|&i| c[i] < m - n + i) else { break };
+        c[i] += 1;
+        for j in i + 1..n {
+            c[j] = c[j - 1] + 1;
+        }
+    }
+    let mut own: Vec<usize> = chosen.iter().filter_map(|x| cols.iter().position(|y| y == x)).collect();
+    own.sort_unstable();
+    let (cols, first_net) = (cols.clone(), &first.net);
+    let mut built = vec![];
+    let mut kept = vec![own.clone()];
+    for combo in combos.into_iter().filter(|c| *c != own) {
+        let force: Vec<(usize, u32)> = combo.iter().map(|&k| cols[k]).collect();
+        let Ok(b) = build_with(insts, links, opts.clone(), Some(&force)) else { continue };
+        let (a, z) = (first_net, &b.net);
+        let same = a.x0.len() == z.x0.len() && a.main == z.main && a.tap == z.tap && a.feedthrough == z.feedthrough && a.tap_feedthrough == z.tap_feedthrough && a.rules.len() == z.rules.len() && a.cross.len() == z.cross.len() && a.outputs.len() == z.outputs.len() && a.n_in == z.n_in;
+        if same && b.top.as_ref().is_some_and(|t| t.0 == cols) {
+            built.push(b);
+            kept.push(combo);
+        }
+    }
+    if built.is_empty() {
+        return Ok(first.net);
+    }
+    built.insert(0, first);
+    // each variant's slots by name, to move the values between them
+    let names_of = |b: &Built| -> Vec<String> {
+        let mut v = vec![String::new(); b.net.mode_base];
+        for (name, &s) in &b.slot {
+            if s < b.net.mode_base {
+                v[s] = name.clone();
+            }
+        }
+        v
+    };
+    let all_names: Vec<Vec<String>> = built.iter().map(names_of).collect();
+    let mut nets: Vec<Network> = Vec::new();
+    for (a, b) in built.into_iter().enumerate() {
+        let remap: Vec<Vec<usize>> = all_names.iter().map(|ns| ns.iter().map(|nm| b.slot.get(nm).copied().unwrap_or(0)).collect()).collect();
+        let (_, _, jac, _) = b.top.expect("checked");
+        let mut net = b.net;
+        net.sel = Some(Selection { index: a, jac, combos: kept.clone(), remap });
+        nets.push(net);
+    }
+    let mut top = nets.remove(0);
+    top.m0.push(0);
+    top.variants = nets;
+    Ok(top)
+}
+
+fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, force: Option<&[(usize, u32)]>) -> Result<Built, String> {
     let members: Vec<String> = insts.iter().map(|i| i.id.to_string()).collect();
     let mut names = Names { vars: vec![], var_index: HashMap::new(), inputs: HashMap::new(), params: HashMap::new(), modes: RefCell::new(vec![]), mode_index: RefCell::new(HashMap::new()) };
     let mut outputs_named = Vec::new();
@@ -1042,6 +1261,7 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
     let mut dummies: BTreeSet<(usize, u32)> = BTreeSet::new();
     let mut g: Vec<usize> = (0..eqs.len()).filter(|&e| pant.child[e].is_none() && pant.level[e] >= 1).collect();
     let mut allowed: Option<BTreeSet<(usize, u32)>> = None;
+    let mut top_sel: Option<(Vec<usize>, Vec<Col>, Vec<Col>)> = None;
     while !g.is_empty() {
         let mut cols: Vec<(usize, u32)> = Vec::new();
         for &e in &g {
@@ -1055,7 +1275,13 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
                 }
             }
         }
-        let chosen = select_columns(&g, &cols, &eqs, &names, &guess_of).ok_or_else(|| diagnose(&eqs[..pant.n_orig], &names, &live, &members, true))?;
+        let chosen = match (force, &top_sel) {
+            (Some(f), None) => f.to_vec(),
+            _ => select_columns(&g, &cols, &eqs, &names, &guess_of).ok_or_else(|| diagnose(&eqs[..pant.n_orig], &names, &live, &members, true))?,
+        };
+        if top_sel.is_none() {
+            top_sel = Some((g.clone(), cols.clone(), chosen.clone()));
+        }
         dummies.extend(chosen.iter().copied());
         g = g.iter().filter_map(|&e| pant.parent[e]).filter(|&p| pant.level[p] >= 1).collect();
         allowed = Some(chosen.iter().filter(|(_, k)| *k >= 2).map(|&(v, k)| (v, k - 1)).collect());
@@ -1318,8 +1544,28 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
             }
         }
     }
+    // the pivot block of the highest differentiated equations, for dynamic state selection
+    let top = match top_sel {
+        Some((g, cols, chosen)) => {
+            let mut varies = false;
+            let mut jac = Vec::new();
+            for &e in &g {
+                let mut row = Vec::new();
+                for &(v, k) in &cols {
+                    let d = diff(&eqs[e].r, &Expr::sym(&dname(&names.vars[v].name, k)));
+                    varies |= d.symbols().iter().any(|s| !matches!(names.kind(s.as_sym().unwrap_or_default()), Kind::Param));
+                    row.push(Tape::new(&d, &leaf)?);
+                }
+                jac.push(row);
+            }
+            Some((cols, chosen, jac, varies))
+        }
+        None => None,
+    };
     let m_start: Vec<i64> = names.modes.borrow().iter().map(|m| m.start.round() as i64).collect();
     let mut net = Network {
+        sel: None,
+        variants: Vec::new(),
         base,
         jac_eqs,
         jac_out,
@@ -1350,10 +1596,11 @@ pub fn build(insts: &[Instance], links: &[(String, String)], opts: Options) -> R
             net.x0 = x0;
             net.m0 = m;
         }
-        None if n_in > 0 => net.x0 = states.iter().map(|&(v, k)| if k == 0 { names.vars[v].start.unwrap_or(0.0) } else { 0.0 }).collect(),
+        // a variant of dynamic state selection never starts the run
+        None if n_in > 0 || force.is_some() => net.x0 = states.iter().map(|&(v, k)| if k == 0 { names.vars[v].start.unwrap_or(0.0) } else { 0.0 }).collect(),
         None => return Err(format!("no consistent initial values found for the network of {}: check the start values", net.members.join(", "))),
     }
-    Ok(net)
+    Ok(Built { net, slot, top })
 }
 
 /// Options of a network.

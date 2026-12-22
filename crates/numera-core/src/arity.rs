@@ -22,6 +22,8 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         // ODE solvers of the language (numera-sim's lang_ode)
         "odeget" | "deval" => 3,
         "ode45" | "ode23" | "ode23s" | "ode15s" => 4,
+        "ode15i" => 5,
+        "decic" => 7,
         "odeset" => return Some(None),
         // search path and packages (search_path.rs): pkg checks its own words
         "userpath" => 0,

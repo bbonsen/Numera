@@ -875,7 +875,7 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
                     bl.c.extend((0..ns).map(|q| (r, q, l.c[k][q])));
                     bl.d.extend((0..nin).map(|q| (r, inp(q, 0), l.d[k][q])));
                 }
-                return Ok(Some(bl.finish(0.0, net.state_names.clone())));
+                return Ok(Some(bl.finish(0.0, net.state_names_at(modes).to_vec())));
             }
             // central differences of the network's own equations
             let f = |uu: &[f64], xx: &[f64]| {
@@ -908,7 +908,7 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
                 }
             }
             notes.push(format!("{id}: physical network ({}) linearized by finite differences (its equations are singular at this point)", net.members.join(", ")));
-            bl.finish(0.0, net.state_names.clone())
+            bl.finish(0.0, net.state_names_at(modes).to_vec())
         }
         _ => {
             notes.push(format!("{id}: {} block linearized by finite differences", b.kind.type_name()));

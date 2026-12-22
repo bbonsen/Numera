@@ -3,7 +3,7 @@
 
 use numera_sim::physical::{self, lang, library, network};
 use numera_sim::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 fn sim(json: &str) -> SimResult {
     simulate(&parse_model(json).unwrap()).unwrap()
@@ -394,6 +394,102 @@ fn cartesian_pendulum_follows_the_angle_equation() {
         assert!((y[0] * y[0] + y[1] * y[1] - 1.0).abs() < 1e-10, "the rod length drifts");
     }
     assert!(worst < 1e-8, "error {worst}");
+}
+
+/// M8: released from 2 rad the pendulum passes the horizontal and the bottom, where either
+/// coordinate alone is a poor state (x does not give y near the horizontal, nor y x at the
+/// bottom). The network switches between its two choices of states at the selection's
+/// crossing, as the engine does at events, and follows the angle equation through it.
+#[test]
+fn cartesian_pendulum_switches_its_states() {
+    let comps = custom(
+        r#"model Pendulum
+             parameter Real L(unit = "m") = 1;
+             parameter Real g(unit = "m/s2") = 9.81;
+             parameter Real theta0(unit = "rad") = 2;
+             Real x(unit = "m", start = L * sin(theta0));
+             Real y(unit = "m", start = -L * cos(theta0));
+             Real vx(unit = "m/s", start = 0);
+             Real vy(unit = "m/s", start = 0);
+             Real lam(unit = "1/s2");
+             output Real px(unit = "m");
+             output Real py(unit = "m");
+           equation
+             der(x) = vx;
+             der(y) = vy;
+             der(vx) = -lam * x;
+             der(vy) = -lam * y - g;
+             x^2 + y^2 = L^2;
+             px = x;
+             py = y;
+           end Pendulum;"#,
+    );
+    let none = BTreeMap::new();
+    let net = network::build(&[network::Instance { id: "P", comp: &comps["Pendulum"], params: &none }], &[], Default::default()).unwrap();
+    assert!(net.selects_states());
+    assert_eq!((net.n_states(), net.n_modes(), net.n_crossings()), (2, 1, 1));
+    let mut m = net.m0.clone();
+    let mut x = net.x0.clone();
+    let rk4 = |f: &dyn Fn(&[f64]) -> Vec<f64>, x: &mut Vec<f64>, h: f64| {
+        let k1 = f(x);
+        let k2 = f(&x.iter().zip(&k1).map(|(a, b)| a + h / 2.0 * b).collect::<Vec<_>>());
+        let k3 = f(&x.iter().zip(&k2).map(|(a, b)| a + h / 2.0 * b).collect::<Vec<_>>());
+        let k4 = f(&x.iter().zip(&k3).map(|(a, b)| a + h * b).collect::<Vec<_>>());
+        for i in 0..x.len() {
+            x[i] += h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+        }
+    };
+    let mut th = vec![2.0, 0.0];
+    let angle = |s: &[f64]| vec![s[1], -9.81 * s[0].sin()];
+    let h = 1e-4;
+    let (mut worst, mut switches, mut names) = (0.0f64, 0, BTreeSet::new());
+    for _ in 0..30000 {
+        let mm = m.clone();
+        let f = |x: &[f64]| {
+            let mut dx = vec![0.0; x.len()];
+            net.derivatives_at(&[], x, &mm, &mut dx);
+            dx
+        };
+        rk4(&f, &mut x, h);
+        rk4(&angle, &mut th, h);
+        if net.crossings(&[], &x, &m)[0] < 0.0 {
+            assert!(net.update_modes(&[], &mut x, &mut m).unwrap());
+            switches += 1;
+        }
+        names.insert(net.state_names_at(&m).to_vec());
+        let mut y = [0.0, 0.0];
+        net.outputs_at(&[], &x, &m, &mut y);
+        assert!(y.iter().all(|v| v.is_finite()), "lost the solution at angle {}", th[0]);
+        worst = worst.max((y[0] - th[0].sin()).abs()).max((y[1] + th[0].cos()).abs());
+        assert!((y[0] * y[0] + y[1] * y[1] - 1.0).abs() < 1e-9, "the rod length drifts");
+    }
+    // 3 s is about 1.3 swings: through the bottom twice and the horizontal four times
+    assert!(switches >= 4, "{switches} switches");
+    assert!(names.iter().any(|n| n[0] == "P.x") && names.iter().any(|n| n[0] == "P.y"), "{names:?}");
+    eprintln!("{switches} switches, error {worst:e}, {names:?}");
+    assert!(worst < 1e-6, "error {worst}");
+
+    // the same through the engine, which locates the selection's crossings as events
+    for solver in ["rodas4", "dopri45"] {
+        let mut model = parse_model(&r#"{"name":"pend","dt":0.01,"t_end":3,"solver":"SOLVER","rtol":1e-8,"atol":1e-10,
+          "blocks":[{"id":"px","type":"scope"},{"id":"py","type":"scope"}],"connections":[]}"#.replace("SOLVER", solver)).unwrap();
+        let net = network::build(&[network::Instance { id: "P", comp: &comps["Pendulum"], params: &none }], &[], Default::default()).unwrap();
+        model.blocks.push(Block::new("P", BlockKind::PhysicalNetwork(std::sync::Arc::new(net))));
+        model.connections.push(("P:1".into(), "px".into()));
+        model.connections.push(("P:2".into(), "py".into()));
+        let r = simulate(&model).unwrap();
+        let mut th = vec![2.0, 0.0];
+        let (mut t, mut worst) = (0.0, 0.0f64);
+        for (k, &tk) in r.t.iter().enumerate() {
+            while t < tk - 1e-12 {
+                let h = (tk - t).min(1e-4);
+                rk4(&angle, &mut th, h);
+                t += h;
+            }
+            worst = worst.max((r.signals["px"][k] - th[0].sin()).abs()).max((r.signals["py"][k] + th[0].cos()).abs());
+        }
+        assert!(worst < 1e-4, "{solver}: error {worst}");
+    }
 }
 
 /// `initial equation` in a component, and `fixed = true`.

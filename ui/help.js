@@ -28,7 +28,7 @@
     ["Special matrices", "toeplitz hankel vander compan hilb magic circshift"],
     ["Polynomials & fitting", "poly roots polyval polyfit polyder polyint conv deconv residue"],
     ["Interpolation", "interp1 interp2 spline pchip makima ppval mkpp unmkpp griddedInterpolant"],
-    ["Integrals & ODEs", "trapz cumtrapz integral quadgk integral2 integral3 ode45 ode23 ode23s ode15s odeset odeget deval"],
+    ["Integrals & ODEs", "trapz cumtrapz integral quadgk integral2 integral3 ode45 ode23 ode23s ode15s ode15i decic odeset odeget deval"],
     ["Sparse matrices", "sparse full issparse nnz nzmax nonzeros spones spfun speye spalloc spdiags sprand sprandn sprandsym numgrid delsq gallery ichol ilu"],
     ["Iterative solvers & eigs", "pcg gmres bicgstab eigs svds"],
     ["PDEs", "pdepe pdeval"],
@@ -635,7 +635,23 @@ plot(t, y(:, 1))</pre>
 <p><code>ode45</code> and <code>ode23</code> are for non-stiff problems; <code>ode15s</code> and <code>ode23s</code> for stiff ones (also with a
 <code>"Mass"</code> matrix and an optional <code>"Jacobian"</code>). An <code>"Events"</code> function
 <code>[value, isterminal, direction] = f(t, y)</code> finds when value crosses zero; <code>[t, y, te, ye, ie] = ode45(...)</code>
-returns them. <code>sol = ode45(...)</code> gives a struct for <code>deval(sol, t)</code>.</p>`,
+returns them. <code>sol = ode45(...)</code> gives a struct for <code>deval(sol, t)</code>.</p>
+<h3>Differential-algebraic equations</h3>
+<p>Equations where some unknowns have no derivative (a constraint, a balance, a conservation law) are
+differential-algebraic. Give <code>ode15s</code> a singular <code>"Mass"</code>: a zero row makes that equation
+algebraic, and the algebraic components of <code>y0</code> are corrected to fit at the start.</p>
+<pre class="ex">% Robertson kinetics, the third equation the conservation law
+f = @(t, y) [-0.04*y(1) + 1e4*y(2)*y(3); 0.04*y(1) - 1e4*y(2)*y(3) - 3e7*y(2)^2; y(1) + y(2) + y(3) - 1];
+opts = odeset("Mass", diag([1 1 0]), "RelTol", 1e-6, "AbsTol", [1e-8 1e-12 1e-8]);
+[t, y] = ode15s(f, [0 40], [1; 0; 0], opts);</pre>
+<p><code>ode15i</code> takes the fully implicit form <code>F(t, y, yp) = 0</code> and initial values that satisfy it;
+<code>decic</code> finds them, keeping the components you fix (1) and changing the others as little as possible.
+Both use variable-order BDF formulas (orders 1–5, <code>"MaxOrder"</code>) and suit index-1 problems.</p>
+<pre class="ex">% the pendulum angle with the rod tension F as an algebraic unknown
+F = @(t, y, yp) [yp(1) - y(2); yp(2) + sin(y(1)); y(3) - cos(y(1)) - y(2)^2];
+[y0, yp0] = decic(F, 0, [1; 0; 0], [1; 1; 0], [0; 0; 0], [0; 0; 0]);
+[t, y] = ode15i(F, [0 10], y0, yp0);
+plot(t, y)</pre>`,
     },
     {
       id: "pdes",
