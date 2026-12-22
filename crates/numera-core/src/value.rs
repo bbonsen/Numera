@@ -212,6 +212,8 @@ impl Value {
             Value::Num(m) | Value::Bool(m) => m.dims(),
             Value::Typed(t) => t.m.dims(),
             Value::Complex(z) => z.re.dims(),
+            Value::Cell(c) => c.dims(),
+            Value::Struct(s) => s.dims(),
             v => {
                 let (r, c) = v.size();
                 vec![r, c]

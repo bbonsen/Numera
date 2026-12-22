@@ -347,7 +347,8 @@ fn generalized_eigenvalues_use_b() {
 #[test]
 fn eye_and_cell_stay_two_dimensional() {
     let mut it = Interpreter::new();
-    for f in ["eye", "cell"] {
+    // cell(2, 2, 3) is a 2×2×3 cell array since round 6 of the language work
+    for f in ["eye"] {
         for args in ["2, 2, 3", "[2 2 3]", "2, 2, 1, 4", "2, 2, 0"] {
             let e = it.eval(&format!("{f}({args})")).unwrap_err();
             assert!(e.message.contains("two-dimensional"), "{f}({args}): {}", e.message);

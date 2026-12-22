@@ -37,6 +37,8 @@ pub(crate) enum Unit {
     /// A function file: its first function, and every function in it (for local calls).
     Function { main: Rc<FuncDef>, locals: crate::interp::LocalFunctions },
     Script(Rc<Vec<Stmt>>),
+    /// A classdef file: the class, and the functions after it.
+    Class { def: Rc<crate::ast::ClassDef>, locals: HashMap<String, Rc<FuncDef>> },
 }
 
 pub(crate) struct Loaded {
@@ -115,6 +117,22 @@ impl Interpreter {
                 }
                 Unit::Function { main: main.clone(), locals: Rc::new(locals) }
             }
+            Some(StmtKind::Classdef(def)) => {
+                let mut locals = HashMap::new();
+                for s in &stmts[1..] {
+                    match &s.kind {
+                        StmtKind::Function(f) => {
+                            locals.insert(f.name.clone(), f.clone());
+                        }
+                        _ => {
+                            let mut e = Error::msg("after the classdef, a class file can only contain functions").at_line(s.line);
+                            e.info.file = Some(shown);
+                            return Err(e.with_source(&text));
+                        }
+                    }
+                }
+                Unit::Class { def: def.clone(), locals }
+            }
             _ => Unit::Script(Rc::new(stmts)),
         };
         let loaded = Rc::new(Loaded { unit, origin, modified });
@@ -127,6 +145,10 @@ impl Interpreter {
         let loaded = self.load_file(path)?;
         match &loaded.unit {
             Unit::Function { main, locals } => self.call_user_in(main, Some(loaded.origin.clone()), Some(locals.clone()), args, nargout),
+            Unit::Class { def, locals } => {
+                let info = self.define_class(def, Some(loaded.origin.clone()), Some(locals), true)?;
+                self.construct(&info, args, nargout)
+            }
             Unit::Script(stmts) => {
                 if !args.is_empty() {
                     return Err(Error::msg(format!("`{}` is a script, so it takes no arguments", path.display()))
@@ -326,6 +348,10 @@ impl Interpreter {
                     let c = help_from_text(&l.origin.text, None);
                     (format_help(name, c.as_deref(), "a script file with no help comment"), true)
                 }
+                Unit::Class { .. } => {
+                    let c = help_from_text(&l.origin.text, None);
+                    (format_help(name, c.as_deref(), "a class file with no help comment"), false)
+                }
             },
             Err(e) => (format!("{name} — cannot be read: {}", e.message), false),
         };
@@ -494,7 +520,7 @@ fn pkg(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>
                         ]
                     })
                     .collect::<Vec<_>>();
-                return Ok(vec![Value::Struct(std::rc::Rc::new(StructArray { rows: 1, cols: elems.len(), fields, elems }))]);
+                return Ok(vec![Value::Struct(std::rc::Rc::new(StructArray { nd: Vec::new(), class: None, rows: 1, cols: elems.len(), fields, elems }))]);
             }
             if all.is_empty() {
                 it.print(&format!("No packages installed. Install one with `pkg install <folder or zip>`; they go in {}\n", crate::locations::packages_dir().display()));

@@ -17,6 +17,11 @@ pub struct StructArray {
     pub fields: Vec<String>,
     /// `elems[k][f]` is field `fields[f]` of element `k`.
     pub elems: Vec<Vec<Value>>,
+    /// The full shape of an array with more than two dimensions (empty otherwise); `cols`
+    /// is then the product of the sizes after the first, as for [`Matrix`].
+    pub nd: Vec<usize>,
+    /// The class of an object of a value class (`classdef`); None for a plain struct.
+    pub class: Option<Rc<str>>,
 }
 
 /// A cell array: a matrix of arbitrary values.
@@ -25,11 +30,34 @@ pub struct CellArray {
     pub rows: usize,
     pub cols: usize,
     pub data: Vec<Value>,
+    /// The full shape of an array with more than two dimensions (empty otherwise); `cols`
+    /// is then the product of the sizes after the first, as for [`Matrix`].
+    pub nd: Vec<usize>,
 }
 
 /// The empty matrix `[]`, used to fill new cells and fields.
 pub fn empty() -> Value {
     Value::Num(Matrix::empty())
+}
+
+/// The 2-D view of a shape: rows, the product of the other sizes, and the full shape when
+/// it has more than two dimensions (trailing 1s dropped), as [`Matrix`] keeps it.
+pub fn shape_of(dims: &[usize]) -> (usize, usize, Vec<usize>) {
+    let mut d = dims.to_vec();
+    while d.len() > 2 && d[d.len() - 1] == 1 {
+        d.pop();
+    }
+    match d.len() {
+        0 => (1, 1, Vec::new()),
+        1 => (d[0], 1, Vec::new()),
+        2 => (d[0], d[1], Vec::new()),
+        _ => (d[0], d[1..].iter().product(), d),
+    }
+}
+
+/// `1×2×3` for a shape.
+pub fn dims_text(dims: &[usize]) -> String {
+    dims.iter().map(usize::to_string).collect::<Vec<_>>().join("×")
 }
 
 /// The elements of an r×c column-major array, transposed.
@@ -38,22 +66,41 @@ fn transpose_elems<T: Clone>(rows: usize, cols: usize, data: &[T]) -> Vec<T> {
 }
 
 impl CellArray {
+    /// A cell array of any shape.
+    pub fn nd(dims: &[usize], data: Vec<Value>) -> CellArray {
+        let (rows, cols, nd) = shape_of(dims);
+        debug_assert_eq!(rows * cols, data.len());
+        CellArray { nd, rows, cols, data }
+    }
+    /// The full shape (at least two sizes).
+    pub fn dims(&self) -> Vec<usize> {
+        if self.nd.is_empty() { vec![self.rows, self.cols] } else { self.nd.clone() }
+    }
     /// The transpose (`c'` and `c.'` are the same for a cell array: no element is conjugated).
     pub fn transpose(&self) -> CellArray {
-        CellArray { rows: self.cols, cols: self.rows, data: transpose_elems(self.rows, self.cols, &self.data) }
+        CellArray { nd: Vec::new(), rows: self.cols, cols: self.rows, data: transpose_elems(self.rows, self.cols, &self.data) }
     }
 }
 
 impl StructArray {
+    /// The full shape (at least two sizes).
+    pub fn dims(&self) -> Vec<usize> {
+        if self.nd.is_empty() { vec![self.rows, self.cols] } else { self.nd.clone() }
+    }
+    /// The same elements in the shape `dims`.
+    pub fn with_dims(mut self, dims: &[usize]) -> StructArray {
+        (self.rows, self.cols, self.nd) = shape_of(dims);
+        self
+    }
     /// The transpose of a struct array.
     pub fn transpose(&self) -> StructArray {
-        StructArray { rows: self.cols, cols: self.rows, fields: self.fields.clone(), elems: transpose_elems(self.rows, self.cols, &self.elems) }
+        StructArray { nd: Vec::new(), class: self.class.clone(), rows: self.cols, cols: self.rows, fields: self.fields.clone(), elems: transpose_elems(self.rows, self.cols, &self.elems) }
     }
 
     /// A 1×1 struct with the given fields.
     pub fn scalar(fields: Vec<(String, Value)>) -> StructArray {
         let (names, vals) = fields.into_iter().unzip();
-        StructArray { rows: 1, cols: 1, fields: names, elems: vec![vals] }
+        StructArray { nd: Vec::new(), class: None, rows: 1, cols: 1, fields: names, elems: vec![vals] }
     }
     pub fn numel(&self) -> usize {
         self.elems.len()
@@ -81,7 +128,7 @@ impl StructArray {
     }
     /// Element `k` as a 1×1 struct.
     pub fn element(&self, k: usize) -> StructArray {
-        StructArray { rows: 1, cols: 1, fields: self.fields.clone(), elems: vec![self.elems[k].clone()] }
+        StructArray { nd: Vec::new(), class: self.class.clone(), rows: 1, cols: 1, fields: self.fields.clone(), elems: vec![self.elems[k].clone()] }
     }
     /// An element with every field `[]`.
     pub fn blank(&self) -> Vec<Value> {
@@ -112,7 +159,7 @@ impl StructArray {
 impl CellArray {
     pub fn new(rows: usize, cols: usize, data: Vec<Value>) -> CellArray {
         debug_assert_eq!(rows * cols, data.len());
-        CellArray { rows, cols, data }
+        CellArray { nd: Vec::new(), rows, cols, data }
     }
     pub fn filled(rows: usize, cols: usize) -> CellArray {
         CellArray::new(rows, cols, vec![empty(); rows * cols])
@@ -161,8 +208,8 @@ pub fn summary(v: &Value) -> String {
         }
         Value::Str(s) => format!("\"{s}\""),
         Value::Char(s) => format!("'{s}'"),
-        Value::Struct(s) => format!("[{}×{} struct]", s.rows, s.cols),
-        Value::Cell(c) => format!("{{{}×{} cell}}", c.rows, c.cols),
+        Value::Struct(s) => format!("[{} struct]", dims_text(&s.dims())),
+        Value::Cell(c) => format!("{{{} cell}}", dims_text(&c.dims())),
         Value::Func(f) => f.describe(),
         Value::Complex(z) if z.numel() == 1 => crate::complex::fmt_complex(z.re.data[0], z.im.data[0]),
         other => {
@@ -173,9 +220,12 @@ pub fn summary(v: &Value) -> String {
 }
 
 pub fn display_struct(s: &StructArray, name: &str) -> String {
+    if let (Some(class), 1) = (&s.class, s.numel()) {
+        return crate::classes::object_text(name, class, s);
+    }
     let mut out = format!("{name} =\n");
     if s.numel() != 1 {
-        let _ = writeln!(out, "  {}×{} struct array with fields:", s.rows, s.cols);
+        let _ = writeln!(out, "  {} struct array with fields:", dims_text(&s.dims()));
         for f in &s.fields {
             let _ = writeln!(out, "    {f}");
         }
@@ -195,7 +245,25 @@ pub fn display_struct(s: &StructArray, name: &str) -> String {
 
 pub fn display_cell(c: &CellArray, name: &str) -> String {
     if c.numel() == 0 {
-        return format!("{name} = {{}}({}×{})\n", c.rows, c.cols);
+        return format!("{name} = {{}}({})\n", dims_text(&c.dims()));
+    }
+    if !c.nd.is_empty() {
+        // one page at a time, as Octave shows N-D arrays: name(:,:,k)
+        let d = c.dims();
+        let page = d[0] * d[1];
+        let mut out = format!("{name} =\n  {} cell array\n\n", dims_text(&d));
+        for (k, chunk) in c.data.chunks(page.max(1)).enumerate() {
+            let mut sub = Vec::new();
+            let mut rest = k;
+            for &n in &d[2..] {
+                sub.push((rest % n + 1).to_string());
+                rest /= n;
+            }
+            let shown = display_cell(&CellArray::new(d[0], d[1], chunk.to_vec()), &format!("{name}(:,:,{})", sub.join(",")));
+            out.push_str(&shown);
+            out.push('\n');
+        }
+        return out;
     }
     let cells: Vec<String> = c.data.iter().map(|v| if matches!(v, Value::Cell(_)) { summary(v) } else { format!("{{{}}}", summary(v)) }).collect();
     let mut widths = vec![0; c.cols];
@@ -220,6 +288,12 @@ pub fn display_cell(c: &CellArray, name: &str) -> String {
 /// numeric indexing: index this matrix, then pick the elements it names.
 pub fn index_matrix(rows: usize, cols: usize) -> Matrix {
     Matrix::new(rows, cols, (1..=rows * cols).map(|i| i as f64).collect())
+}
+
+/// [`index_matrix`] in any shape.
+pub fn index_matrix_nd(dims: &[usize]) -> Matrix {
+    let n: usize = dims.iter().product();
+    Matrix::nd(dims, (1..=n).map(|i| i as f64).collect())
 }
 
 /// Concatenate blocks given as `(rows, cols, column-major data)`: blocks in a row side by
@@ -300,7 +374,7 @@ pub fn concat(rows: Vec<Vec<Value>>) -> Result<Value> {
         })
         .collect();
     let (r, c, elems) = cat2d::<Vec<Value>>(blocks)?;
-    Ok(struct_val(StructArray { rows: r, cols: c, fields, elems }))
+    Ok(struct_val(StructArray { nd: Vec::new(), class: None, rows: r, cols: c, fields, elems }))
 }
 
 /// Structural equality for `isequal`: numbers compare by value (so `true` equals 1),
@@ -376,7 +450,7 @@ fn uniform_option(a: &mut Vec<Value>) -> Result<bool> {
 fn map_elements(
     it: &mut Interpreter,
     f: &Value,
-    shape: (usize, usize),
+    shape: &[usize],
     n: usize,
     nargout: usize,
     uniform: bool,
@@ -400,7 +474,7 @@ fn map_elements(
     outs.into_iter()
         .map(|vals| {
             if !uniform {
-                return Ok(cell_val(CellArray::new(shape.0, shape.1, vals)));
+                return Ok(cell_val(CellArray::nd(shape, vals)));
             }
             // 1×1 structs with the same fields make a struct array, as in MATLAB
             if let Some(Value::Struct(first)) = vals.first() {
@@ -411,7 +485,7 @@ fn map_elements(
                         let Value::Struct(s) = v else { unreachable!() };
                         elems.push(same_fields(&fields, s, 0).ok_or_else(|| Error::msg(format!("element {} gave a struct with other fields than element 1", k + 1)))?);
                     }
-                    return Ok(struct_val(StructArray { rows: shape.0, cols: shape.1, fields, elems }));
+                    return Ok(struct_val(StructArray { nd: Vec::new(), class: None, rows: 0, cols: 0, fields, elems }.with_dims(shape)));
                 }
             }
             let all_bool = !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Bool(_)));
@@ -425,7 +499,7 @@ fn map_elements(
                     }
                 }
             }
-            let m = Matrix::new(shape.0, shape.1, data);
+            let m = Matrix::nd(shape, data);
             Ok(if all_bool { Value::Bool(m) } else { Value::Num(m) })
         })
         .collect()
@@ -438,22 +512,28 @@ pub fn register(it: &mut Interpreter) {
         "struct",
         "s = struct(\"a\", 1, \"b\", \"text\") — a struct with fields a and b; struct() has no fields.\n  A cell value makes a struct array: struct(\"x\", {1, 2}) is 1×2.",
         |_, a, _| {
+            // struct([]): a 0×0 struct array with no fields
+            if let [Value::Num(m)] = a.as_slice() {
+                if m.is_empty() {
+                    return Ok(vec![struct_val(StructArray::default())]);
+                }
+            }
             if a.len() % 2 != 0 {
                 return Err(Error::msg("struct needs name, value pairs").hint("e.g. struct(\"a\", 1, \"b\", 2)"));
             }
             // a cell value spreads over the elements; every cell must have the same size
-            let mut shape: Option<(usize, usize)> = None;
+            let mut shape: Option<Vec<usize>> = None;
             for v in a.iter().skip(1).step_by(2) {
                 if let Value::Cell(c) = v {
                     if c.numel() != 1 {
-                        match shape {
-                            Some(s) if s != (c.rows, c.cols) => return Err(Error::msg("the cell values given to struct must all have the same size")),
-                            _ => shape = Some((c.rows, c.cols)),
+                        match &shape {
+                            Some(s) if *s != c.dims() => return Err(Error::msg("the cell values given to struct must all have the same size")),
+                            _ => shape = Some(c.dims()),
                         }
                     }
                 }
             }
-            let (rows, cols) = shape.unwrap_or((1, 1));
+            let (rows, cols, nd) = shape_of(&shape.unwrap_or(vec![1, 1]));
             let mut fields = Vec::new();
             for k in (0..a.len()).step_by(2) {
                 fields.push(name_arg(&a, k)?.to_string());
@@ -471,7 +551,7 @@ pub fn register(it: &mut Interpreter) {
                         .collect()
                 })
                 .collect();
-            Ok(vec![struct_val(StructArray { rows, cols, fields, elems })])
+            Ok(vec![struct_val(StructArray { nd, class: None, rows, cols, fields, elems })])
         },
     );
     it.register("fieldnames", "fieldnames(s) — the field names of a struct, as a cell column", |_, a, _| {
@@ -542,13 +622,13 @@ pub fn register(it: &mut Interpreter) {
                 return Err(Error::msg(format!("cell2struct: {} field names for {nf} values along dimension {dim}", fields.len())));
             }
             let elems = (0..ne).map(|e| (0..nf).map(|f| if dim == 1 { c.get(f, e) } else { c.get(e, f) }.clone()).collect()).collect();
-            Ok(vec![struct_val(StructArray { rows: ne, cols: 1, fields, elems })])
+            Ok(vec![struct_val(StructArray { nd: Vec::new(), class: None, rows: ne, cols: 1, fields, elems })])
         },
     );
-    it.register("cell", "cell(n) — n×n cell array of []; cell(r, c) — r×c", |_, a, _| {
-        let (r, c) = crate::builtins::dims(&a)?;
-        let n = crate::alloc::numel_of(&[r, c], std::mem::size_of::<Value>())?;
-        Ok(vec![cell_val(CellArray::new(r, c, crate::alloc::filled(n, empty())?))])
+    it.register("cell", "cell(n) — n×n cell array of []; cell(r, c) — r×c; cell(r, c, p, …) — N-D", |_, a, _| {
+        let d = crate::builtins::dims_nd(&a)?;
+        let n = crate::alloc::numel_of(&d, std::mem::size_of::<Value>())?;
+        Ok(vec![cell_val(CellArray::nd(&d, crate::alloc::filled(n, empty())?))])
     });
     it.register("iscell", "iscell(x) — true for a cell array", |_, a, _| Ok(vec![Value::boolean(matches!(arg(&a, 0)?, Value::Cell(_)))]));
     it.register("iscellstr", "iscellstr(c) — true for a cell array of strings", |_, a, _| {
@@ -561,11 +641,11 @@ pub fn register(it: &mut Interpreter) {
             let uniform = uniform_option(&mut a)?;
             let f = arg(&a, 0)?.clone();
             let cells: Vec<CellArray> = (1..a.len().max(2)).map(|i| cell_arg(&a, i).cloned()).collect::<Result<_>>()?;
-            let shape = (cells[0].rows, cells[0].cols);
-            if cells.iter().any(|c| (c.rows, c.cols) != shape) {
+            let shape = cells[0].dims();
+            if cells.iter().any(|c| c.dims() != shape) {
                 return Err(Error::msg("all cell arrays given to cellfun must have the same size"));
             }
-            map_elements(it, &f, shape, cells[0].numel(), nargout, uniform, &|k| cells.iter().map(|c| c.data[k].clone()).collect())
+            map_elements(it, &f, &shape, cells[0].numel(), nargout, uniform, &|k| cells.iter().map(|c| c.data[k].clone()).collect())
         },
     );
     it.register(
@@ -578,8 +658,8 @@ pub fn register(it: &mut Interpreter) {
             if inputs.is_empty() {
                 return Err(Error::msg("missing argument 2"));
             }
-            let shape = inputs[0].size();
-            if inputs.iter().any(|v| v.size() != shape) {
+            let shape = inputs[0].dims();
+            if inputs.iter().any(|v| v.dims() != shape) {
                 return Err(Error::msg("all arrays given to arrayfun must have the same size"));
             }
             let elem = |k: usize| -> Vec<Value> {
@@ -595,12 +675,13 @@ pub fn register(it: &mut Interpreter) {
                     })
                     .collect()
             };
-            map_elements(it, &f, shape, shape.0 * shape.1, nargout, uniform, &elem)
+            let n = shape.iter().product();
+            map_elements(it, &f, &shape, n, nargout, uniform, &elem)
         },
     );
     it.register("num2cell", "num2cell(A) — a cell array with each element of A in its own cell", |_, a, _| {
         let m = arg(&a, 0)?.to_matrix()?;
-        Ok(vec![cell_val(CellArray::new(m.rows, m.cols, m.data.iter().map(|&x| Value::scalar(x)).collect()))])
+        Ok(vec![cell_val(CellArray::nd(&m.dims(), m.data.iter().map(|&x| Value::scalar(x)).collect()))])
     });
     it.register("cell2mat", "cell2mat(c) — join the matrices in a cell array into one matrix", |_, a, _| {
         let c = cell_arg(&a, 0)?;
@@ -666,7 +747,7 @@ impl Elems {
     /// The positions standing for `v` (from 1), or an error for a value that cannot join.
     fn add(&mut self, name: &str, v: &Value) -> Result<Value> {
         let start;
-        let (rows, cols) = v.size();
+        let dims = v.dims();
         match v {
             Value::Cell(c) if self.structs.is_none() => {
                 let cells = self.cells.get_or_insert_with(Vec::new);
@@ -690,22 +771,21 @@ impl Elems {
                 return Err(Error::msg(format!("{name}: cannot join {kind} and a {}", v.type_name())));
             }
         }
-        Ok(Value::Num(Matrix::new(rows, cols, (start + 1..=start + rows * cols).map(|p| p as f64).collect())))
+        let n: usize = dims.iter().product();
+        Ok(Value::Num(Matrix::nd(&dims, (start + 1..=start + n).map(|p| p as f64).collect())))
     }
 
     /// The cell or struct array with the elements at the positions `pos`.
     fn finish(self, name: &str, pos: &Matrix) -> Result<Value> {
         let d = pos.dims();
-        if d.iter().skip(2).any(|&n| n != 1) {
-            return Err(Error::msg(format!("{name}: cell and struct arrays have only two dimensions here")));
-        }
+        let _ = name;
         let pick = |p: f64| p as usize - 1;
         if let Some((fields, elems)) = self.structs {
             let elems = pos.data.iter().map(|&p| elems[pick(p)].clone()).collect();
-            return Ok(struct_val(StructArray { rows: pos.rows, cols: pos.cols, fields, elems }));
+            return Ok(struct_val(StructArray { nd: Vec::new(), class: None, rows: pos.rows, cols: pos.cols, fields, elems }.with_dims(&d)));
         }
         let cells = self.cells.unwrap_or_default();
-        Ok(cell_val(CellArray::new(pos.rows, pos.cols, pos.data.iter().map(|&p| cells[pick(p)].clone()).collect())))
+        Ok(cell_val(CellArray::nd(&d, pos.data.iter().map(|&p| cells[pick(p)].clone()).collect())))
     }
 }
 

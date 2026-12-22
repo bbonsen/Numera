@@ -15,6 +15,7 @@ pub fn parse(src: &str) -> Result<Vec<Stmt>> {
 /// next `function` or at the end of the file, as in MATLAB. Scripts and typed code still
 /// need the `end`, so the console can wait for it.
 pub fn parse_file(src: &str) -> Result<Vec<Stmt>> {
+    // a classdef file's own functions need their `end`, so it is not a function file
     let function_file = tokenize(src)?.iter().find(|t| t.tok != Tok::Newline).is_some_and(|t| t.tok == Tok::Ident("function".into()));
     parse_inner(src, true, function_file)
 }
@@ -55,7 +56,7 @@ fn is_block_end(w: &str) -> bool {
 const KEYWORDS: &[&str] = &[
     "if", "elseif", "else", "end", "for", "while", "function", "break", "continue", "return", "endif", "endfor",
     "endwhile", "endfunction", "switch", "case", "otherwise", "endswitch", "try", "catch", "end_try_catch",
-    "do", "until", "unwind_protect", "unwind_protect_cleanup", "end_unwind_protect",
+    "do", "until", "unwind_protect", "unwind_protect_cleanup", "end_unwind_protect", "classdef",
 ];
 
 struct Parser {
@@ -377,6 +378,10 @@ impl Parser {
                 self.next();
                 StmtKind::Function(Rc::new(self.function()?))
             }
+            Some("classdef") => {
+                self.next();
+                StmtKind::Classdef(Rc::new(self.classdef()?))
+            }
             _ => match self.command_syntax() {
                 Some(k) => k,
                 None => self.simple_statement()?,
@@ -430,6 +435,128 @@ impl Parser {
             }
         }
         Ok(FuncDef { name, params, outputs, body })
+    }
+
+    /// `classdef Name < handle`, then `properties`, `methods` and `methods (Static)` blocks,
+    /// each closed by `end`; the methods' functions need their own `end`.
+    fn classdef(&mut self) -> Result<ClassDef> {
+        self.attributes()?;
+        let name = self.ident()?;
+        let mut supers = Vec::new();
+        if self.eat_op("<") {
+            loop {
+                let mut s = self.ident()?;
+                // a package-qualified class: matlab.mixin.Copyable
+                while self.eat_op(".") {
+                    s.push('.');
+                    s.push_str(&self.ident()?);
+                }
+                supers.push(s);
+                if !self.eat_op("&") {
+                    break;
+                }
+            }
+        }
+        let mut class = ClassDef { name, supers, props: Vec::new(), methods: Vec::new(), statics: Vec::new() };
+        // functions inside a class always end with `end`
+        let open = std::mem::replace(&mut self.open_functions, false);
+        let r = self.class_body(&mut class);
+        self.open_functions = open;
+        r?;
+        Ok(class)
+    }
+
+    fn class_body(&mut self, class: &mut ClassDef) -> Result<()> {
+        loop {
+            self.skip_separators();
+            match self.peek_ident() {
+                Some("end") => {
+                    self.next();
+                    return Ok(());
+                }
+                Some("properties") => {
+                    self.next();
+                    let constant = self.attributes()?.iter().any(|a| a == "Constant");
+                    loop {
+                        self.skip_separators();
+                        if self.peek_ident() == Some("end") {
+                            self.next();
+                            break;
+                        }
+                        if self.peek() == &Tok::Eof {
+                            return Err(self.err("Missing `end` to close the properties block"));
+                        }
+                        let name = self.ident()?;
+                        // a size, class or validator list (`(1,1) double {mustBePositive}`) is skipped
+                        let mut depth = 0usize;
+                        loop {
+                            match self.peek() {
+                                Tok::Op("(" | "{" | "[") => depth += 1,
+                                Tok::Op(")" | "}" | "]") => depth = depth.saturating_sub(1),
+                                Tok::Op("=") if depth == 0 => break,
+                                Tok::Op(";" | ",") | Tok::Newline | Tok::Eof if depth == 0 => break,
+                                _ => {}
+                            }
+                            self.next();
+                        }
+                        let default = if self.eat_op("=") { Some(self.expr()?) } else { None };
+                        class.props.push(PropDef { name, default, constant });
+                    }
+                }
+                Some("methods") => {
+                    self.next();
+                    let is_static = self.attributes()?.iter().any(|a| a == "Static");
+                    loop {
+                        self.skip_separators();
+                        match self.peek_ident() {
+                            Some("end") => {
+                                self.next();
+                                break;
+                            }
+                            Some("function") => {
+                                self.next();
+                                let f = Rc::new(self.function()?);
+                                if is_static { class.statics.push(f) } else { class.methods.push(f) }
+                            }
+                            _ if self.peek() == &Tok::Eof => return Err(self.err("Missing `end` to close the methods block")),
+                            _ => return Err(self.err("A methods block holds functions only").hint("a method defined in its own file is not supported yet")),
+                        }
+                    }
+                }
+                Some(w @ ("events" | "enumeration")) => {
+                    let w = w.to_string();
+                    return Err(self.err(&format!("`{w}` blocks in a classdef are not supported yet")));
+                }
+                _ if self.peek() == &Tok::Eof => return Err(self.err("Missing `end` to close the classdef")),
+                _ => return Err(self.err("A classdef holds properties and methods blocks").hint("e.g. properties, x = 0, end")),
+            }
+        }
+    }
+
+    /// `(Static)`, `(Access = private, Constant)`: the attributes that are on (a name
+    /// alone, or `= true`).
+    fn attributes(&mut self) -> Result<Vec<String>> {
+        let mut on = Vec::new();
+        if !self.eat_op("(") {
+            return Ok(on);
+        }
+        loop {
+            match self.next() {
+                Tok::Op(")") => return Ok(on),
+                Tok::Ident(a) => {
+                    if self.eat_op("=") {
+                        let v = self.next();
+                        if v == Tok::Ident("true".into()) {
+                            on.push(a);
+                        }
+                    } else {
+                        on.push(a);
+                    }
+                }
+                Tok::Eof | Tok::Newline => return Err(self.err("Missing `)` after the attributes")),
+                _ => {}
+            }
+        }
     }
 
     /// Command syntax: `hold on`, `axis equal`, `grid off` — a name followed by bare
