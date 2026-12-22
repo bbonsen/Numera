@@ -1463,6 +1463,9 @@ int @name@_lib_set_parameter(unsigned k, double value)
     v = (real_t)value;
     if (!isfinite((double)v) || (double)v < PARAMETERS[k].least || (double)v > PARAMETERS[k].most) return -1;
     *PARAMETERS[k].at = v;
+#ifdef @NAME@_PARAMS_CHANGED
+    @NAME@_PARAMS_CHANGED();
+#endif
     return 0;
 }
 "#;

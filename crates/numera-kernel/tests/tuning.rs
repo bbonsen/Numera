@@ -129,6 +129,16 @@ impl Tuner {
     }
 }
 
+impl Tuner {
+    fn wait_near(&mut self, name: &str, value: f64, tol: f64) {
+        let start = Instant::now();
+        while self.signal(name).is_none_or(|v| (v - value).abs() > tol) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{name} is {:?}, not {value}; {}", self.signal(name), self.poll());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 fn known(p: &Json) -> bool {
     p["status"] == "connected" && p["parameters"].as_array().unwrap().iter().all(|x| !x["board"].is_null())
 }
@@ -288,4 +298,46 @@ fn a_capture_on_the_board_triggers_and_arrives_whole() {
         assert!(t.poll()["capture"].is_null());
         drop(board);
     }
+}
+
+/// The same model with its subsystem in fixed point: the parameters are integers on the board,
+/// made from the values that arrive; the version stays when a value changes the formats.
+#[test]
+fn a_fixed_point_subsystem_is_tuned_while_the_program_runs() {
+    let fixed = |gain: f64| {
+        let mut m = model(gain);
+        m["blocks"][1]["fixed_point"] = json!({ "word": 16 });
+        m
+    };
+    let Some(_board) = Board::start(&fixed(1.5), "fixed", "0") else { return };
+    let mut t = Tuner::connect(&fixed(1.5), &_board.port);
+    let p = t.wait("connection", known);
+    assert!(p["parameters"].as_array().unwrap().iter().all(|x| x["same"] == true), "{p}");
+    let (gain, upper) = (t.index("inner/gain.k"), t.index("inner/limit.upper"));
+    t.wait_near("inner/y[2]", 4.5, 0.01);
+    // a signal inside the subsystem, from its integers
+    let k = t.start["signals"].as_array().unwrap().iter().position(|s| s == "inner/gain[1]").unwrap();
+    t.call("tune_watch", json!({ "signals": [k] })).unwrap();
+    t.wait_near("inner/gain[1]", 3.0, 0.01);
+
+    // a new gain: other formats in the model, the same version
+    let r = t.call("tune_sync", json!({ "model": fixed(0.8) })).unwrap();
+    assert_eq!(r, json!({ "matches": true, "sent": 1 }));
+    t.wait_near("inner/gain[1]", 1.6, 0.01);
+    let p = t.wait("confirmation", |p| p["parameters"][gain]["pending"] == false);
+    assert_eq!(p["parameters"][gain]["board"], 0.8, "{p}");
+    // a limit, in the format of its signal
+    let mut m = fixed(0.8);
+    m["blocks"][1]["blocks"][2]["upper"] = json!(1.0);
+    assert_eq!(t.call("tune_sync", json!({ "model": m })).unwrap()["sent"], 1);
+    t.wait_near("inner/gain[1]", 1.6, 0.01);
+    let k = t.start["signals"].as_array().unwrap().iter().position(|s| s == "inner/limit[1]").unwrap();
+    t.call("tune_watch", json!({ "signals": [k] })).unwrap();
+    t.wait_near("inner/limit[1]", 1.0, 0.001);
+    assert_eq!(t.poll()["parameters"][upper]["board"], 1.0);
+    // beyond the format of its signal (Q3.12 from the simulated 2..4.5): saturated, not wrapped
+    m["blocks"][1]["blocks"][2]["upper"] = json!(100);
+    m["blocks"][1]["blocks"][1]["k"] = json!(4);
+    assert_eq!(t.call("tune_sync", json!({ "model": m })).unwrap()["sent"], 2);
+    t.wait_near("inner/limit[1]", 8.0, 0.001);
 }

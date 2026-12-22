@@ -526,6 +526,55 @@ fn the_board_obeys_live_tuning() {
     assert_eq!(out.lines().last(), Some("0.8 0.25"));
 }
 
+/// The STM32 example with its controller in fixed point and live tuning: the integer code
+/// against the same model in floating point, before and after a change of a gain.
+#[test]
+fn the_stm32_runs_a_tuned_fixed_point_controller() {
+    let fixed = example("stm32_fixed");
+    let r = simulate(&fixed).unwrap();
+    let y = r.signals["view"].last().copied().unwrap();
+    assert!((y - 1.2).abs() < 0.02, "the speed settles at its setpoint: {y}");
+    let src = generate(&fixed).unwrap().files.into_iter().find(|(n, _)| n == "src/stm32_fixed.c").unwrap().1;
+    assert!(src.contains("static int32_t control_fx_K[") && src.contains("void stm32_fixed_params_changed(void)") && src.contains("_BR["), "{src}");
+    let mut float = fixed.clone();
+    if let numera_sim::model::BlockKind::Subsystem { fixed_point, .. } = &mut float.blocks.iter_mut().find(|b| b.id == "control").unwrap().kind {
+        *fixed_point = None;
+    }
+    let info = TuningInfo::new(&fixed).unwrap();
+    // the same version as the program of the board, without a simulation
+    assert_eq!(info.version, TuningInfo::new(&{ let mut m = fixed.clone(); m.t_end = 1.0; m }).unwrap().version);
+    let kp = info.parameters.iter().position(|p| p.name() == "control/kp.k").unwrap();
+    let write = format!("w{:08X}{kp:04X}{:016X}", info.version, 1.5f64.to_bits());
+    let float_write = format!("w{:08X}{kp:04X}{:016X}", TuningInfo::new(&float).unwrap().version, 1.5f64.to_bits());
+    // the setpoint is 0.6 V, then 1.2 V; the sensor reads 745 counts (0.6 V), then 1365 (1.1 V); then kp 1.5
+    let body = |w: &str| {
+        format!(
+            r#"
+    const char *text = "{}";
+    void serial_interrupt(void);
+    int k;
+    board_init(); stm32_fixed_init(); board_start(); adc_value = 745u;
+    for (k = 0; k < 8; ++k) {{ if (k == 5) adc_value = 1365u; step(100); printf("%u\n", (unsigned)get(0x40010034u)); }}
+    *raw(0x40004400u) = 0x20u;
+    for (; *text; ++text) {{ *raw(0x40004404u) = (uint8_t)*text; serial_interrupt(); }}
+    *raw(0x40004400u) = 0u;
+    for (k = 0; k < 4; ++k) {{ step(100); printf("%u\n", (unsigned)get(0x40010034u)); }}"#,
+            to_board(&[w.to_string()])
+        )
+    };
+    let Some(a) = on_fake_chip(&fixed, "stm32_fixed", &body(&write)) else { return };
+    let b = on_fake_chip(&float, "stm32_float", &body(&float_write)).unwrap();
+    let counts = |s: &str| s.lines().filter_map(|l| l.parse::<f64>().ok()).collect::<Vec<_>>();
+    let (a, b) = (counts(&a), counts(&b));
+    assert_eq!((a.len(), b.len()), (12, 12), "{a:?} {b:?}");
+    // the gain changes the duty
+    assert!((b[11] - b[7]).abs() > 100.0, "{b:?}");
+    for (x, y) in a.iter().zip(&b) {
+        // the duty in Q1.14 against the float duty: a few steps of 2^-14 of 8400 counts
+        assert!((x - y).abs() <= 8400.0 * 4.0 / 16384.0 + 1.0, "fixed {a:?} float {b:?}");
+    }
+}
+
 #[test]
 fn live_tuning_belongs_to_one_version_of_a_model() {
     let m = tuned("nucleo_f446re", "PA8");
@@ -749,7 +798,7 @@ fn projects_build_for_the_boards() {
     let tuning = tuned("stm32f4discovery", "PA8");
     let mut tuning_single = tuning.clone();
     tuning_single.target.as_mut().unwrap().precision = numera_sim::model::Precision::Single;
-    models.extend([("tuning", tuning), ("tuning_single", tuning_single)]);
+    models.extend([("tuning", tuning), ("tuning_single", tuning_single), ("fixed", example("stm32_fixed"))]);
     for (tag, m) in models {
         let d = temp(&format!("arm_{tag}"));
         generate(&m).unwrap().write_to(&d).unwrap();

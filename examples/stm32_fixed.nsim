@@ -1,0 +1,29 @@
+{
+  "name": "stm32_fixed",
+  "dt": 0.001,
+  "t_end": 3,
+  "solver": "rk4",
+  "target": { "board": "nucleo_f446re", "tuning": true },
+  "blocks": [
+    { "id": "setpoint", "pos": [40, 40], "type": "step", "time": 0.5, "before": 0.6, "after": 1.2 },
+    { "id": "sensor", "pos": [40, 200], "type": "analog_in", "pin": "PA0", "scale": 1, "sim_input": true },
+    { "id": "control", "pos": [240, 100], "type": "subsystem", "fixed_point": { "word": 16, "signals": { "kp": { "frac": 14 }, "ki": { "frac": 14 } } }, "blocks": [
+        { "id": "sp", "pos": [40, 40], "type": "inport" },
+        { "id": "speed", "pos": [40, 240], "type": "inport" },
+        { "id": "error", "pos": [240, 120], "type": "sum", "signs": "+-" },
+        { "id": "ff", "pos": [240, 300], "type": "lookup2d", "row_breakpoints": [0, 0.5, 1, 1.5], "col_breakpoints": [0, 1, 2, 3.3],
+          "table": [[0, 0, 0, 0], [0.26, 0.25, 0.24, 0.23], [0.52, 0.5, 0.48, 0.46], [0.78, 0.75, 0.72, 0.69]] },
+        { "id": "kp", "pos": [460, 40], "type": "gain", "k": 0.6 },
+        { "id": "ki", "pos": [460, 160], "type": "discrete_integrator", "k": 3, "ts": 0.01 },
+        { "id": "drive", "pos": [680, 140], "type": "sum", "signs": "+++" },
+        { "id": "limit", "pos": [880, 140], "type": "saturation", "lower": 0, "upper": 1 },
+        { "id": "duty", "pos": [1080, 140], "type": "outport" }
+      ],
+      "connections": [ ["sp", "error:1"], ["speed", "error:2"], ["sp", "ff:1"], ["speed", "ff:2"], ["error", "kp"], ["error", "ki"],
+        ["kp", "drive:1"], ["ki", "drive:2"], ["ff", "drive:3"], ["drive", "limit"], ["limit", "duty"] ] },
+    { "id": "bridge", "pos": [480, 100], "type": "pwm_out", "pin": "PA8", "frequency": 20000 },
+    { "id": "plant", "pos": [480, 260], "type": "discrete_tf", "num": [0.02], "den": [1, -0.99] },
+    { "id": "view", "pos": [680, 260], "type": "scope" }
+  ],
+  "connections": [ ["setpoint", "control:1"], ["sensor", "control:2"], ["control", "bridge"], ["control", "plant"], ["plant", "sensor"], ["plant", "view"] ]
+}

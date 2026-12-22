@@ -1085,11 +1085,12 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             let mut out = Vec::new();
             for b in &model.blocks {
                 if let numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } = &b.kind {
-                    let p = plan_fixed(&model, &b.id, &FixedOptions { word: fx.word, margin: fx.margin }).map_err(|e| format!("{}: {e}", b.id))?;
+                    let tuning = model.target.as_ref().is_some_and(|t| t.tuning);
+                    let p = plan_fixed(&model, &b.id, &FixedOptions::of(fx, tuning)).map_err(|e| format!("{}: {e}", b.id))?;
                     let signals: Vec<Json> = p
                         .signals
                         .iter()
-                        .map(|s| json!({ "name": s.name, "q": s.format.q(), "frac": s.format.frac, "width": s.width, "range": [s.range.0, s.range.1] }))
+                        .map(|s| json!({ "name": s.name, "q": s.format.q(), "word": s.format.word, "frac": s.format.frac, "width": s.width, "range": [s.range.0, s.range.1] }))
                         .collect();
                     out.push(json!({ "subsystem": b.id, "word": p.word, "signals": signals }));
                 }

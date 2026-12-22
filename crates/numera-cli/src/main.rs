@@ -493,11 +493,19 @@ fn run_fixed(path: &str, args: &[String]) -> Result<(), String> {
     use numera_sim::firmware::fixed::{generate_fixed, FixedOptions};
     let model = numera_sim::load_model(path)?;
     let sub = flag(args, "--fixed").unwrap_or_default();
-    let word = match flag(args, "--word") {
-        Some(w) => w.parse().map_err(|_| format!("`{w}`: --word takes the bits of a word, 8 to 32"))?,
-        None => 16,
-    };
-    let code = generate_fixed(&model, &sub, &FixedOptions { word, ..Default::default() })?;
+    // the subsystem's own fixed-point setting, if it has one
+    let mut options = model
+        .blocks
+        .iter()
+        .find_map(|b| match &b.kind {
+            numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } if b.id == sub => Some(FixedOptions::of(fx, false)),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if let Some(w) = flag(args, "--word") {
+        options.word = w.parse().map_err(|_| format!("`{w}`: --word takes the bits of a word, 8 to 32"))?;
+    }
+    let code = generate_fixed(&model, &sub, &options)?;
     let dir = flag(args, "-o").unwrap_or_else(|| "generated".into());
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {dir}: {e}"))?;
     for (f, body) in &code.files {

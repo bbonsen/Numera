@@ -128,14 +128,27 @@ pub enum Interp {
 }
 
 /// Fixed-point C for a subsystem: signed words of `word` bits, formats from the simulated ranges
-/// widened by `margin`.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+/// widened by `margin`; `signals` overrides the word or the fraction bits of single signals (by
+/// their name in the subsystem, `inner/block` in a nested one).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FixedPoint {
     #[serde(default = "sixteen")]
     pub word: u32,
     #[serde(default = "margin", skip_serializing_if = "is_margin")]
     pub margin: f64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub signals: std::collections::BTreeMap<String, SignalFormat>,
+}
+
+/// The format of one signal in fixed point: its word, and its fraction bits if not from its range.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignalFormat {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frac: Option<i32>,
 }
 
 fn sixteen() -> u32 {
