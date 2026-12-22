@@ -1,9 +1,12 @@
 //! Everyday numerics of roadmap phase 1b: sets, regular expressions and text helpers,
 //! descriptive statistics and regression, special functions and distributions.
 
+mod anovan;
 mod describe;
+mod fitlm;
 mod dist;
 mod groups;
+mod rank;
 mod sets;
 pub mod special;
 mod text;
@@ -20,6 +23,9 @@ pub(crate) fn register_all(it: &mut Interpreter) {
     special::register(it);
     dist::register(it);
     groups::register(it);
+    rank::register(it);
+    anovan::register(it);
+    fitlm::register(it);
 }
 
 /// The most arguments each builtin of this module takes (see `arity.rs`); `Some(None)`
@@ -43,7 +49,7 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
         "grpstats" => 5,
         "anova1" => 3,
         "accumarray" => 6,
-        "ttest" | "ttest2" => return Some(None),
+        "ttest" | "ttest2" | "ranksum" | "signrank" | "anovan" => return Some(None),
         // sets
         "unique" => 4,
         "ismember" | "setdiff" => 4,

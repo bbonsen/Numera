@@ -95,7 +95,7 @@ pub(super) fn groups(v: &Value, n: usize) -> Result<(Vec<Option<usize>>, Vec<Str
     Ok((idx, names))
 }
 
-fn text_cell(names: &[String]) -> Value {
+pub(super) fn text_cell(names: &[String]) -> Value {
     cell_val(CellArray::column(names.iter().map(|s| Value::Char(s.clone())).collect()))
 }
 
@@ -262,7 +262,7 @@ fn histc(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value
 // ---------------------------------------------------------------- t-tests
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tail {
+pub(super) enum Tail {
     Both,
     Right,
     Left,
@@ -275,7 +275,7 @@ struct TestOpts {
     unequal: bool,
 }
 
-fn parse_tail(v: &Value) -> Result<Tail> {
+pub(super) fn parse_tail(v: &Value) -> Result<Tail> {
     if let Some(t) = v.text() {
         return match t.to_ascii_lowercase().as_str() {
             "both" | "ne" | "~=" | "!=" => Ok(Tail::Both),
@@ -574,7 +574,7 @@ fn anova1(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
 }
 
 /// A number with five significant digits, as MATLAB's ANOVA table shows it.
-fn fmt_g(v: f64) -> String {
+pub(super) fn fmt_g(v: f64) -> String {
     if v == 0.0 || !v.is_finite() {
         return fmt_num(v);
     }
@@ -595,21 +595,47 @@ enum Stat {
     Func(Rc<Function>),
 }
 
-fn grpstats(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-    let x = mat(&a, 0)?;
-    let x = if x.rows == 1 && x.ndims() == 2 { x.transpose() } else { x };
-    if x.ndims() > 2 {
-        return Err(Error::msg("grpstats takes a vector or a matrix with one observation per row"));
-    }
-    let (idx, names) = match a.get(1).filter(|g| !g.to_matrix().is_ok_and(|m| m.numel() == 0)) {
-        Some(g) => groups(g, x.rows)?,
-        None => (vec![Some(0); x.rows], vec!["1".to_string()]),
-    };
-    let stats: Vec<Stat> = match a.get(2) {
-        None => {
-            let all = ["mean", "sem", "numel", "gname"];
-            all.iter().take(nargout.max(1)).map(|s| Stat::Named(s.to_string())).collect()
+impl Stat {
+    fn label(&self, k: usize) -> String {
+        match self {
+            Stat::Named(n) => n.clone(),
+            Stat::Func(_) => format!("Fun{k}"),
         }
+    }
+}
+
+/// Groups of several grouping variables: the observations' group numbers, and for each
+/// group the label of every variable. Groups are the combinations that occur, ordered by
+/// the group numbers of the variables in turn (MATLAB's `mgrp2idx`).
+/// Group of each observation, and each group's labels.
+type Grouping = (Vec<Option<usize>>, Vec<Vec<String>>);
+
+pub(super) fn multi_groups(vars: &[Value], n: usize) -> Result<Grouping> {
+    if vars.len() == 1 {
+        let (idx, names) = groups(&vars[0], n)?;
+        return Ok((idx, names.into_iter().map(|s| vec![s]).collect()));
+    }
+    let each: Vec<(Vec<Option<usize>>, Vec<String>)> = vars.iter().map(|v| groups(v, n)).collect::<Result<_>>()?;
+    let keys: Vec<Option<Vec<usize>>> = (0..n).map(|r| each.iter().map(|(idx, _)| idx[r]).collect()).collect();
+    let mut combos: Vec<Vec<usize>> = keys.iter().flatten().cloned().collect();
+    combos.sort();
+    combos.dedup();
+    let idx = keys.iter().map(|k| k.as_ref().map(|k| combos.binary_search(k).expect("a listed combination"))).collect();
+    let names = combos.iter().map(|c| c.iter().zip(&each).map(|(&g, (_, names))| names[g].clone()).collect()).collect();
+    Ok((idx, names))
+}
+
+/// The grouping variables of a matrix call: one variable, or a cell array of several.
+fn grouping_vars(g: &Value, n: usize) -> Vec<Value> {
+    match g {
+        Value::Cell(c) if !(c.data.len() == n && c.data.iter().all(|v| v.text().is_some())) => c.data.clone(),
+        g => vec![g.clone()],
+    }
+}
+
+fn parse_stats(v: Option<&Value>, default: &[&str]) -> Result<Vec<Stat>> {
+    Ok(match v {
+        None => default.iter().map(|s| Stat::Named(s.to_string())).collect(),
         Some(Value::Cell(c)) => c
             .data
             .iter()
@@ -618,9 +644,85 @@ fn grpstats(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<V
                 v => Ok(Stat::Named(v.as_str()?.to_ascii_lowercase())),
             })
             .collect::<Result<_>>()?,
+        Some(Value::Strs(s)) => s.data.iter().map(|t| Stat::Named(t.to_ascii_lowercase())).collect(),
         Some(Value::Func(f)) => vec![Stat::Func(f.clone())],
         Some(v) => vec![Stat::Named(v.as_str()?.to_ascii_lowercase())],
+    })
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    let n = s.len();
+    if n == 0 {
+        f64::NAN
+    } else if n % 2 == 1 {
+        s[n / 2]
+    } else {
+        0.5 * (s[n / 2 - 1] + s[n / 2])
+    }
+}
+
+/// One statistic of each group's values: one number per group, or two (intervals).
+fn group_stat(it: &mut Interpreter, s: &Stat, cells: &[Vec<f64>], alpha: f64) -> Result<Vec<Vec<f64>>> {
+    let one = |f: &dyn Fn(&[f64]) -> f64| cells.iter().map(|v| vec![f(v)]).collect();
+    Ok(match s {
+        Stat::Func(f) => {
+            let mut out = Vec::with_capacity(cells.len());
+            for v in cells {
+                let r = it.call_function(f, vec![num(Matrix::col_vec(v.clone()))], 1)?;
+                let r = r.into_iter().next().ok_or_else(|| Error::msg("the statistic function returned nothing"))?.to_matrix()?;
+                if r.numel() != 1 {
+                    return Err(Error::msg("a statistic function must return one number per group"));
+                }
+                out.push(vec![r.data[0]]);
+            }
+            out
+        }
+        Stat::Named(n) => match n.as_str() {
+            "mean" => one(&|v| mean_var(v).1),
+            "sem" => one(&|v| {
+                let (n, _, var) = mean_var(v);
+                (var / n).sqrt()
+            }),
+            "numel" => one(&|v| v.len() as f64),
+            "std" => one(&|v| mean_var(v).2.sqrt()),
+            "var" => one(&|v| mean_var(v).2),
+            "min" => one(&|v| v.iter().copied().fold(f64::NAN, f64::min)),
+            "max" => one(&|v| v.iter().copied().fold(f64::NAN, f64::max)),
+            "range" => one(&|v| v.iter().copied().fold(f64::NAN, f64::max) - v.iter().copied().fold(f64::NAN, f64::min)),
+            "median" => one(&median),
+            "meanci" | "predci" => cells
+                .iter()
+                .map(|v| {
+                    let (cnt, mean, var) = mean_var(v);
+                    let scale = if n == "meanci" { (var / cnt).sqrt() } else { (var * (1.0 + 1.0 / cnt)).sqrt() };
+                    let c = tinv(1.0 - alpha / 2.0, cnt - 1.0) * scale;
+                    vec![mean - c, mean + c]
+                })
+                .collect(),
+            other => {
+                return Err(Error::msg(format!("unknown statistic \"{other}\"")).hint("use mean, sem, numel, gname, std, var, min, max, range, median, meanci, predci or a function handle"));
+            }
+        },
+    })
+}
+
+fn grpstats(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    if let Some(Value::Table(t)) = a.first() {
+        return grpstats_table(it, t, &a[1..]);
+    }
+    let x = mat(&a, 0)?;
+    let x = if x.rows == 1 && x.ndims() == 2 { x.transpose() } else { x };
+    if x.ndims() > 2 {
+        return Err(Error::msg("grpstats takes a vector or a matrix with one observation per row"));
+    }
+    let (idx, names) = match a.get(1).filter(|g| !g.to_matrix().is_ok_and(|m| m.numel() == 0)) {
+        Some(g) => multi_groups(&grouping_vars(g, x.rows), x.rows)?,
+        None => (vec![Some(0); x.rows], vec![vec!["1".to_string()]]),
     };
+    let all = ["mean", "sem", "numel", "gname"];
+    let stats = parse_stats(a.get(2), &all[..nargout.clamp(1, 4)])?;
     if a.len() > 3 {
         let ok = a.len() == 5 && a[3].text().is_some_and(|t| t.eq_ignore_ascii_case("alpha"));
         if !ok {
@@ -630,89 +732,162 @@ fn grpstats(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<V
     let alpha = if a.len() == 5 { a[4].as_scalar()? } else { 0.05 };
     let ng = names.len();
     let p = x.cols;
-    // values of each group and column, NaN skipped
-    let mut cells: Vec<Vec<Vec<f64>>> = vec![vec![Vec::new(); p]; ng];
+    // values of each column and group, NaN skipped
+    let mut cells: Vec<Vec<Vec<f64>>> = vec![vec![Vec::new(); ng]; p];
     for (r, g) in idx.iter().enumerate() {
         if let Some(g) = g {
             for c in 0..p {
                 let v = x.get(r, c);
                 if !v.is_nan() {
-                    cells[*g][c].push(v);
+                    cells[c][*g].push(v);
                 }
             }
         }
     }
     let mut out = Vec::new();
     for s in &stats {
-        let per = |f: &dyn Fn(&[f64]) -> f64| -> Value {
+        if matches!(s, Stat::Named(n) if n == "gname") {
+            let k = names.first().map_or(1, |r| r.len());
+            let flat: Vec<Value> = (0..k).flat_map(|j| names.iter().map(move |r| Value::Char(r[j].clone()))).collect();
+            out.push(cell_val(CellArray::new(ng, k, flat)));
+            continue;
+        }
+        let per: Vec<Vec<Vec<f64>>> = cells.iter().map(|c| group_stat(it, s, c, alpha)).collect::<Result<_>>()?;
+        let width = per.first().and_then(|g| g.first()).map_or(1, |v| v.len());
+        let v = if width == 1 {
             let mut m = Matrix::zeros(ng, p);
-            for g in 0..ng {
-                for c in 0..p {
-                    m.set(g, c, f(&cells[g][c]));
-                }
-            }
-            num(m)
-        };
-        let v = match s {
-            Stat::Func(f) => {
-                let mut m = Matrix::zeros(ng, p);
+            for c in 0..p {
                 for g in 0..ng {
-                    for c in 0..p {
-                        let r = it.call_function(f, vec![num(Matrix::col_vec(cells[g][c].clone()))], 1)?;
-                        let r = r.into_iter().next().ok_or_else(|| Error::msg("the statistic function returned nothing"))?.to_matrix()?;
-                        if r.numel() != 1 {
-                            return Err(Error::msg("a statistic function must return one number per group"));
-                        }
-                        m.set(g, c, r.data[0]);
-                    }
+                    m.set(g, c, per[c][g][0]);
                 }
-                num(m)
             }
-            Stat::Named(n) => match n.as_str() {
-                "mean" => per(&|v| mean_var(v).1),
-                "sem" => per(&|v| {
-                    let (n, _, var) = mean_var(v);
-                    (var / n).sqrt()
-                }),
-                "numel" => per(&|v| v.len() as f64),
-                "std" => per(&|v| mean_var(v).2.sqrt()),
-                "var" => per(&|v| mean_var(v).2),
-                "min" => per(&|v| v.iter().copied().fold(f64::NAN, f64::min)),
-                "max" => per(&|v| v.iter().copied().fold(f64::NAN, f64::max)),
-                "range" => per(&|v| v.iter().copied().fold(f64::NAN, f64::max) - v.iter().copied().fold(f64::NAN, f64::min)),
-                "median" => per(&|v| {
-                    let mut s = v.to_vec();
-                    s.sort_by(f64::total_cmp);
-                    let n = s.len();
-                    if n == 0 {
-                        f64::NAN
-                    } else if n % 2 == 1 {
-                        s[n / 2]
-                    } else {
-                        0.5 * (s[n / 2 - 1] + s[n / 2])
+            m
+        } else {
+            // intervals: ng × 2 for a vector, ng × 2 × p for a matrix (as MATLAB)
+            let mut m = Matrix::nd(&[ng, 2, p], vec![0.0; ng * 2 * p]);
+            for c in 0..p {
+                for g in 0..ng {
+                    for j in 0..2 {
+                        m.data[g + ng * (j + 2 * c)] = per[c][g][j];
                     }
-                }),
-                "gname" => text_cell(&names),
-                "meanci" | "predci" => {
-                    if p != 1 {
-                        return Err(Error::msg(format!("grpstats: \"{n}\" is supported for a vector X")));
-                    }
-                    let mut m = Matrix::zeros(ng, 2);
-                    for g in 0..ng {
-                        let (cnt, mean, var) = mean_var(&cells[g][0]);
-                        let scale = if n == "meanci" { (var / cnt).sqrt() } else { (var * (1.0 + 1.0 / cnt)).sqrt() };
-                        let c = tinv(1.0 - alpha / 2.0, cnt - 1.0) * scale;
-                        m.set(g, 0, mean - c);
-                        m.set(g, 1, mean + c);
-                    }
-                    num(m)
                 }
-                other => {
-                    return Err(Error::msg(format!("unknown statistic \"{other}\"")).hint("use mean, sem, numel, gname, std, var, min, max, range, median, meanci, predci or a function handle"));
-                }
-            },
+            }
+            m
         };
-        out.push(v);
+        out.push(num(v));
     }
     Ok(out)
+}
+
+/// grpstats(tbl, groupvars, whichstats, "DataVars", ..., "VarNames", ...): a table with the
+/// group variables, GroupCount and stat_variable for each data variable and statistic.
+fn grpstats_table(it: &mut Interpreter, t: &crate::data::Table, a: &[Value]) -> Result<Vec<Value>> {
+    use crate::data::Column;
+    let names_of = |v: &Value| -> Result<Vec<usize>> {
+        match v {
+            Value::Cell(c) => c.data.iter().map(|e| t.col_index(e.as_str()?)).collect(),
+            Value::Strs(s) => s.data.iter().map(|e| t.col_index(e)).collect(),
+            Value::Char(s) | Value::Str(s) => Ok(vec![t.col_index(s)?]),
+            Value::Bool(m) => Ok(m.data.iter().enumerate().filter(|(_, b)| **b != 0.0).map(|(k, _)| k).collect()),
+            v => v
+                .to_matrix()?
+                .data
+                .iter()
+                .map(|&k| if k >= 1.0 && (k as usize) <= t.ncols() { Ok(k as usize - 1) } else { Err(Error::msg(format!("the table has no variable {k}"))) })
+                .collect(),
+        }
+    };
+    let by: Vec<usize> = match a.first() {
+        None => vec![],
+        Some(v) if v.to_matrix().is_ok_and(|m| m.numel() == 0) && v.text().is_none() => vec![],
+        Some(v) => names_of(v)?,
+    };
+    let mut rest = &a[1.min(a.len())..];
+    let stats = if rest.first().is_some_and(|v| !v.text().is_some_and(|t| ["datavars", "varnames", "alpha"].contains(&t.to_ascii_lowercase().as_str()))) {
+        let s = parse_stats(rest.first(), &[])?;
+        rest = &rest[1..];
+        s
+    } else {
+        vec![Stat::Named("mean".into())]
+    };
+    let mut data: Option<Vec<usize>> = None;
+    let mut varnames: Option<Vec<String>> = None;
+    let mut alpha = 0.05;
+    for pair in rest.chunks(2) {
+        let name = pair[0].text().ok_or_else(|| Error::msg("grpstats: expected an option name"))?.to_ascii_lowercase();
+        let v = pair.get(1).ok_or_else(|| Error::msg(format!("option \"{name}\" has no value")))?;
+        match name.as_str() {
+            "datavars" => data = Some(names_of(v)?),
+            "varnames" => {
+                varnames = Some(match v {
+                    Value::Cell(c) => c.data.iter().map(|e| e.as_str().map(str::to_string)).collect::<Result<_>>()?,
+                    Value::Strs(s) => s.data.clone(),
+                    v => vec![v.as_str()?.to_string()],
+                })
+            }
+            "alpha" => alpha = v.as_scalar()?,
+            _ => return Err(Error::msg(format!("unknown option \"{name}\"")).hint("the options are DataVars, VarNames and Alpha")),
+        }
+    }
+    let data = match data {
+        Some(d) => d,
+        None => (0..t.ncols()).filter(|c| !by.contains(c) && matches!(t.cols[*c], Column::Num(_))).collect(),
+    };
+    let n = t.nrows();
+    let col_value = |c: usize| -> Result<Value> {
+        match &t.cols[c] {
+            Column::Num(v) => Ok(num(Matrix::col_vec(v.clone()))),
+            Column::Str(v) => Ok(cell_val(CellArray::column(v.iter().map(|s| Value::Char(s.clone())).collect()))),
+            _ => Err(Error::msg(format!("grpstats: the grouping variable \"{}\" must hold numbers or text", t.names[c]))),
+        }
+    };
+    let (idx, _) = if by.is_empty() { (vec![Some(0); n], vec![vec![]]) } else { multi_groups(&by.iter().map(|&c| col_value(c)).collect::<Result<Vec<_>>>()?, n)? };
+    let ng = idx.iter().flatten().max().map_or(0, |m| m + 1);
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); ng];
+    for (r, g) in idx.iter().enumerate() {
+        if let Some(g) = g {
+            members[*g].push(r);
+        }
+    }
+    let mut names: Vec<String> = by.iter().map(|&c| t.names[c].clone()).collect();
+    let mut cols: Vec<Column> = by
+        .iter()
+        .map(|&c| match &t.cols[c] {
+            Column::Num(v) => Column::Num(members.iter().map(|m| v[m[0]]).collect()),
+            Column::Str(v) => Column::Str(members.iter().map(|m| v[m[0]].clone()).collect()),
+            _ => unreachable!("checked above"),
+        })
+        .collect();
+    names.push("GroupCount".into());
+    cols.push(Column::Num(members.iter().map(|m| m.len() as f64).collect()));
+    for &c in &data {
+        let Column::Num(v) = &t.cols[c] else {
+            return Err(Error::msg(format!("grpstats: the data variable \"{}\" must hold numbers", t.names[c])));
+        };
+        let cells: Vec<Vec<f64>> = members.iter().map(|m| m.iter().map(|&r| v[r]).filter(|x| !x.is_nan()).collect()).collect();
+        for (k, s) in stats.iter().enumerate() {
+            if matches!(s, Stat::Named(n) if n == "gname") {
+                continue;
+            }
+            let vals = group_stat(it, s, &cells, alpha)?;
+            let label = s.label(k + 1);
+            if vals.first().is_some_and(|v| v.len() == 2) {
+                // an interval: two variables, lower and upper
+                names.push(format!("{label}_{}_lower", t.names[c]));
+                cols.push(Column::Num(vals.iter().map(|v| v[0]).collect()));
+                names.push(format!("{label}_{}_upper", t.names[c]));
+                cols.push(Column::Num(vals.iter().map(|v| v[1]).collect()));
+            } else {
+                names.push(format!("{label}_{}", t.names[c]));
+                cols.push(Column::Num(vals.into_iter().map(|v| v[0]).collect()));
+            }
+        }
+    }
+    if let Some(vn) = varnames {
+        if vn.len() != names.len() {
+            return Err(Error::msg(format!("VarNames needs {} names", names.len())));
+        }
+        names = vn;
+    }
+    Ok(vec![Value::Table(Rc::new(crate::data::Table::new(names, cols)?))])
 }

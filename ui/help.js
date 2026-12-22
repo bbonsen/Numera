@@ -10,7 +10,7 @@
   const GROUPS = [
     ["Workspace & output", "help disp printf fprintf sprintf num2str str2num mat2str class exist who whos clear clc tic toc error rethrow lasterr feval run cd pwd addpath rmpath path which"],
     ["Constants", "pi e eps Inf inf NaN nan true false"],
-    ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double char ischar cellstr"],
+    ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double char ischar cellstr compose textscan"],
     ["Sets", "unique ismember union intersect setdiff setxor"],
     ["Regular expressions & padding", "regexp regexpi regexprep pad strip"],
     ["Creating & shaping arrays", "zeros ones eye rand randn rng linspace meshgrid ndgrid repmat diag reshape horzcat transpose size length numel isempty find sort"],
@@ -22,10 +22,10 @@
     ["Elementary math", "abs sign sqrt exp log log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh hypot floor ceil round fix mod rem deg2rad rad2deg isnan xor isequal"],
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
     ["Statistics & regression", "mode prctile quantile iqr skewness kurtosis zscore cov corrcoef cummax cummin movmean movmedian movsum movmax movmin movstd movvar randi randperm regress fitlm"],
-    ["Grouped data & tests", "accumarray histc grpstats ttest ttest2 anova1"],
+    ["Grouped data & tests", "accumarray histc grpstats ttest ttest2 anova1 anovan ranksum signrank"],
     ["Special functions", "gamma gammaln gammainc beta betaln betainc psi erfinv erfcinv factorial nchoosek besselj bessely besseli besselk"],
     ["Probability distributions", "normpdf normcdf norminv tpdf tcdf tinv chi2pdf chi2cdf chi2inv fpdf fcdf finv exppdf expcdf expinv unifpdf unifcdf poisspdf poisscdf binopdf binocdf"],
-    ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol ldl pinv expm logm sqrtm funm schur hess qz balance ordschur rcond null orth rref subspace givens triu tril kron blkdiag sylvester linsolve lsqminnorm lsqnonneg dot cross"],
+    ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol ldl pinv expm logm sqrtm funm schur hess qz ordqz balance ordschur rcond null orth rref subspace givens triu tril kron blkdiag sylvester linsolve lsqminnorm lsqnonneg dot cross"],
     ["Special matrices", "toeplitz hankel vander compan hilb magic circshift"],
     ["Polynomials & fitting", "poly roots polyval polyfit polyder polyint conv deconv residue"],
     ["Interpolation", "interp1 interp2 interp3 interpn spline pchip makima ppval mkpp unmkpp griddedInterpolant"],
@@ -34,7 +34,7 @@
     ["Iterative solvers & eigs", "pcg gmres bicgstab eigs svds"],
     ["PDEs", "pdepe pdeval"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
-    ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon optimset optimget optimoptions"],
+    ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geobasemap geolimits readgeojson"],
@@ -559,7 +559,12 @@ plot(movmean(x, 20))</pre>
 <pre class="ex">t = (1:20)';  y = 3 + 0.5*t + randn(20, 1);
 [b, bint, r, rint, stats] = regress(y, [ones(20, 1) t])   % bint: 95% intervals
 mdl = fitlm(t, y);  mdl.Coefficients                      % estimates, SE, t and p
-corrcoef(t, y)</pre>
+corrcoef(t, y)
+T = table("x", t, "g", repmat(["a"; "b"], 10, 1), "y", y);
+mdl = fitlm(T, "y ~ x*g");  mdl.CoefficientNames          % a line per level of g: x, g_b, x:g_b</pre>
+<p>Formulas use <code>+</code> (add a term), <code>-</code> (remove one; <code>- 1</code> removes the intercept),
+<code>:</code> (interaction), <code>*</code> (<code>a*b</code> is <code>a + b + a:b</code>) and <code>^</code>
+(<code>x^2</code> is <code>x + x^2</code>). Text variables are categorical; <code>"CategoricalVars"</code> makes numeric ones so.</p>
 <h3>Distributions and special functions</h3>
 <pre class="ex">tinv(0.975, 10)        % critical t value for a 95% interval
 1 - normcdf(1.96)      % upper tail
@@ -576,8 +581,21 @@ histc([1 2 2 3 5], 1:5)                          % counts per bin
 g = [1 1 1 2 2 2];  x = [5.1 4.9 5.3 6.2 6.0 6.4]';
 [m, sem, n] = grpstats(x, g)                     % mean, standard error, count per group
 [h, p, ci] = ttest2(x(1:3), x(4:6))              % equal means? h = 1 rejects at 5 %
-p = anova1(x, g, "off")                          % one-way ANOVA</pre>
+p = anova1(x, g, "off")                          % one-way ANOVA
+p = ranksum(x(1:3), x(4:6))                      % rank sum test: 0.1 (exact)
+p = signrank(x - 5)                              % signed rank test of the median 5
+y = [1 3 4 6 5 7 10 12]';  A = [1 1 1 1 2 2 2 2]';  B = [1 1 2 2 1 1 2 2]';
+p = anovan(y, {A, B}, "Model", "interaction", "Varnames", {"A", "B"})   % two-way ANOVA</pre>
 <p>They take numbers, text (strings, string arrays, cell arrays of text), matrix rows with <code>"rows"</code>, and table rows.</p>
+<h3>Formatted text</h3>
+<pre class="ex">compose("%.2f", [pi exp(1)])                     % ["3.14" "2.72"]: one string per value
+compose("%d: %s", [1; 2], ["a"; "b"])            % ["1: a"; "2: b"]: one per row
+C = textscan("a,1\nb,2", "%s %f", "Delimiter", ",");
+C{1}, C{2}                                       % {'a'; 'b'} and [1; 2]
+C = textscan(fileread("data.txt"), "%f %f", "HeaderLines", 1);</pre>
+<p><code>textscan</code> uses the format again and again until the text ends: <code>%f</code> and <code>%d</code> read numbers,
+<code>%s</code> words, <code>%q</code> quoted text, <code>%*f</code> skips a field. Options include <code>"Delimiter"</code>,
+<code>"HeaderLines"</code>, <code>"CommentStyle"</code>, <code>"TreatAsEmpty"</code> and <code>"CollectOutput"</code>.</p>
 <h3>Regular expressions</h3>
 <pre class="ex">regexp('x=12, y=345', '\\d+', 'match')
 tok = regexp('key=value', '(\\w+)=(\\w+)', 'tokens', 'once')
@@ -650,7 +668,10 @@ for <code>fmincon</code>, <code>[c, ceq] = nonlcon(x)</code> with <code>c &lt;= 
 Use <code>[]</code> for any that are absent. The fifth output, <code>lambda</code>, holds the Lagrange multipliers.</p>
 <pre class="ex">x = linprog([-3 -5], [1 0; 0 2; 3 2], [4 12 18], [], [], [0 0], [])
 x = quadprog([1 -1; -1 2], [-2; -6], [1 1; -1 2; 2 1], [2; 2; 3])
-x = fmincon(rb, [0 0], [], [], [], [], [], [], @(x) deal(x(1)^2 + x(2)^2 - 1, []))</pre>
+x = fmincon(rb, [0 0], [], [], [], [], [], [], @(x) deal(x(1)^2 + x(2)^2 - 1, []))
+x = intlinprog([-1; -2], [1 2], [2 1; 1 2], [4; 4], [], [], [0; 0], [])     % whole numbers: [0; 2]
+x = fminimax(@(x) [x^2; (x - 2)^2], 0)                                      % smallest worst case: 1
+x = fgoalattain(@(x) [x(1)^2 + x(2)^2; (x(1) - 2)^2 + x(2)^2], [0; 0], [0; 0], [1; 1])</pre>
 <h3>Options</h3>
 <p><code>optimset("TolX", 1e-8, "Display", "iter")</code> uses the classic names, <code>optimoptions("fminunc",
 "StepTolerance", 1e-8)</code> the newer ones; every solver reads both. <code>Display</code> is

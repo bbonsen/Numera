@@ -4,7 +4,9 @@
 //! * unconstrained: `fminsearch` (Nelder–Mead), `fminunc` (BFGS with a Wolfe line search);
 //! * systems and least squares: `fsolve` (trust-region dogleg), `lsqnonlin` and
 //!   `lsqcurvefit` (Levenberg–Marquardt with bounds);
-//! * constrained: `linprog` (two-phase simplex), `quadprog` (active set), `fmincon` (SQP).
+//! * constrained: `linprog` (two-phase simplex), `quadprog` (active set), `fmincon` (SQP);
+//! * mixed-integer and multiobjective: `intlinprog` (branch and bound on `linprog`),
+//!   `fminimax` and `fgoalattain` (goal attainment solved with `fmincon`'s SQP).
 //!
 //! Options come from `optimset` (the classic names: `TolX`, `MaxIter`, …) or `optimoptions`
 //! (the newer names: `StepTolerance`, `MaxIterations`, …); every solver reads both. Each
@@ -18,8 +20,10 @@ use crate::value::{fmt_num, Function, Value};
 use std::rc::Rc;
 
 mod constrained;
+mod goal;
 mod lp;
 mod lsq;
+mod milp;
 mod scalar;
 mod unc;
 
@@ -44,6 +48,8 @@ pub fn register(it: &mut Interpreter) {
     lsq::register(it);
     lp::register(it);
     constrained::register(it);
+    goal::register(it);
+    milp::register(it);
 }
 
 // ---------------------------------------------------------------- options
@@ -67,7 +73,7 @@ const ALIASES: &[(&str, &str)] = &[
 ];
 
 const SOLVERS: &[&str] =
-    &["fzero", "fminbnd", "fminsearch", "fminunc", "fsolve", "lsqnonlin", "lsqcurvefit", "lsqnonneg", "linprog", "quadprog", "fmincon"];
+    &["fzero", "fminbnd", "fminsearch", "fminunc", "fsolve", "lsqnonlin", "lsqcurvefit", "lsqnonneg", "linprog", "quadprog", "fmincon", "intlinprog", "fminimax", "fgoalattain"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Display {
@@ -127,6 +133,8 @@ pub(crate) fn defaults(solver: &str) -> Defaults {
         "linprog" => Defaults { tol_opt: 1e-7, max_iter: Lim::None, max_fev: Lim::None, algorithm: "simplex", ..base },
         "quadprog" => Defaults { tol_opt: 1e-8, max_iter: Lim::Fixed(200), max_fev: Lim::None, algorithm: "active-set", ..base },
         "fmincon" => Defaults { tol_x: 1e-10, max_fev: Lim::PerVar(100), algorithm: "sqp", ..base },
+        "fminimax" | "fgoalattain" => Defaults { tol_x: 1e-10, max_fev: Lim::PerVar(100), algorithm: "sqp", ..base },
+        "intlinprog" => Defaults { max_iter: Lim::None, max_fev: Lim::None, algorithm: "branch and bound", ..base },
         _ => base,
     }
 }
@@ -382,13 +390,16 @@ fn optimget(a: &[Value]) -> Result<Value> {
 
 /// optimoptions names (and the classic ones they replace).
 const OPTIMOPTIONS_FIELDS: &[&str] = &[
+    "AbsoluteMaxObjectiveCount",
     "Algorithm",
     "ConstraintTolerance",
     "Display",
     "FiniteDifferenceType",
     "FunctionTolerance",
+    "IntegerTolerance",
     "MaxFunctionEvaluations",
     "MaxIterations",
+    "MaxNodes",
     "OptimalityTolerance",
     "OutputFcn",
     "SpecifyConstraintGradient",
@@ -435,7 +446,7 @@ fn solver_options(solver: &'static str) -> StructArray {
     if !d.algorithm.is_empty() && !matches!(solver, "fzero" | "fminbnd" | "fminsearch" | "lsqnonneg") {
         add("Algorithm", Value::Str(d.algorithm.into()));
     }
-    let constrained = matches!(solver, "fmincon" | "linprog" | "quadprog");
+    let constrained = matches!(solver, "fmincon" | "linprog" | "quadprog" | "intlinprog" | "fminimax" | "fgoalattain");
     if constrained {
         add("ConstraintTolerance", Value::scalar(d.tol_con));
     }
@@ -443,23 +454,30 @@ fn solver_options(solver: &'static str) -> StructArray {
     if matches!(solver, "fminsearch" | "fsolve" | "lsqnonlin" | "lsqcurvefit" | "fminunc" | "fmincon") {
         add("FunctionTolerance", Value::scalar(d.tol_fun));
     }
-    if !matches!(solver, "linprog" | "quadprog" | "lsqnonneg") {
+    if !matches!(solver, "linprog" | "quadprog" | "lsqnonneg" | "intlinprog") {
         add("MaxFunctionEvaluations", d.max_fev.text());
     }
     add("MaxIterations", d.max_iter.text());
     if !matches!(solver, "fzero" | "fminbnd" | "fminsearch" | "lsqnonneg") {
         add("OptimalityTolerance", Value::scalar(d.tol_opt));
     }
-    if !matches!(solver, "linprog" | "quadprog" | "lsqnonneg") {
+    if !matches!(solver, "linprog" | "quadprog" | "lsqnonneg" | "intlinprog") {
         add("OutputFcn", crate::containers::empty());
     }
     if solver == "fmincon" {
         add("SpecifyConstraintGradient", Value::boolean(false));
     }
+    if solver == "fminimax" {
+        add("AbsoluteMaxObjectiveCount", Value::scalar(0.0));
+    }
+    if solver == "intlinprog" {
+        add("IntegerTolerance", Value::scalar(1e-5));
+        add("MaxNodes", Value::scalar(1e7));
+    }
     if matches!(solver, "fminunc" | "fsolve" | "lsqnonlin" | "lsqcurvefit" | "fmincon") {
         add("SpecifyObjectiveGradient", Value::boolean(false));
     }
-    if !matches!(solver, "linprog" | "quadprog") {
+    if !matches!(solver, "linprog" | "quadprog" | "intlinprog") {
         add("StepTolerance", Value::scalar(d.tol_x));
     }
     StructArray::scalar(f)
@@ -514,15 +532,26 @@ pub(crate) struct Ctx<'a> {
     pub out_shape: (usize, usize),
     /// Subtracted from every vector value (lsqcurvefit's ydata).
     pub shift: Option<Vec<f64>>,
+    /// Goal attainment (fminimax, fgoalattain): the variables are [x; γ], the objective
+    /// is γ and the function's values become constraints.
+    pub attain: Option<Rc<Attain>>,
+}
+
+/// Goal attainment: F(x) − weight·γ <= goal; the first `abs` values also as −F(x).
+pub(crate) struct Attain {
+    pub goal: Vec<f64>,
+    pub weight: Vec<f64>,
+    pub abs: usize,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(it: &'a mut Interpreter, f: Rc<Function>, shape: (usize, usize), opts: Opts, solver: &'static str) -> Self {
-        Ctx { it, f, extra: Vec::new(), shape, fev: 0, opts, solver, out_shape: (0, 0), shift: None }
+        Ctx { it, f, extra: Vec::new(), shape, fev: 0, opts, solver, out_shape: (0, 0), shift: None, attain: None }
     }
 
     pub fn xval(&self, x: &[f64]) -> Value {
-        Value::Num(Matrix::new(self.shape.0, self.shape.1, x.to_vec()))
+        // in goal attainment x ends with γ, which the user's functions do not see
+        Value::Num(Matrix::new(self.shape.0, self.shape.1, x[..self.shape.0 * self.shape.1].to_vec()))
     }
 
     fn call(&mut self, x: &[f64], nargout: usize) -> Result<Vec<Value>> {
@@ -539,12 +568,20 @@ impl<'a> Ctx<'a> {
 
     /// f(x) for a scalar objective.
     pub fn scalar(&mut self, x: &[f64]) -> Result<f64> {
+        if self.attain.is_some() {
+            return Ok(x[x.len() - 1]);
+        }
         let r = self.call(x, 1)?;
         to_scalar(&r[0])
     }
 
     /// f(x) and its gradient: the user's, when GradObj is on, else central differences.
     pub fn scalar_grad(&mut self, x: &[f64], lb: Option<&[f64]>, ub: Option<&[f64]>) -> Result<(f64, Vec<f64>)> {
+        if self.attain.is_some() {
+            let mut g = vec![0.0; x.len()];
+            g[x.len() - 1] = 1.0;
+            return Ok((x[x.len() - 1], g));
+        }
         if self.opts.grad_obj {
             let r = self.call(x, 2)?;
             let g = to_vec(&r[1], "the gradient")?;

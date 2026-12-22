@@ -1102,10 +1102,12 @@ pub fn register_all(it: &mut Interpreter) {
     crate::geo_cmds::register(it);
     crate::data::builtins::register(it);
     crate::strings::register(it);
+    crate::textfmt::register(it);
 
     crate::control::register(it);
     crate::linalg_cmds::register(it);
     crate::linalg_more::register(it);
+    crate::linalg_qz::register(it);
     crate::signal::register(it);
 }
 
