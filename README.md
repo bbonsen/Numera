@@ -24,7 +24,7 @@
   <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-67ac09" alt="Licence: MIT OR Apache-2.0" /></a>
 </p>
 
-![Numera: a notebook with a regression plot, symbolic math typeset in the text, a motor speed loop simulated in the block editor, its generated C code and its Bode diagram](docs/screenshots/demo.gif)
+![Numera: a notebook with a regression plot, symbolic math typeset in the text, a motor speed loop simulated in the block editor, its generated C code, its Bode diagram, a DC motor built from physical components, and the Numera website](docs/screenshots/demo.gif)
 
 ## Download
 
@@ -42,7 +42,7 @@ Or build it yourself: see [For developers](#for-developers).
   structs, cell arrays, N-D arrays, integer types, sparse matrices, tables, dates and strings,
   and friendly errors that point at the problem. Your own function folders and installable packages.
 - **Numerics:** linear algebra on [faer](https://github.com/sarah-quinones/faer-rs), ODE solvers
-  (stiff too), integration, interpolation and fitting, optimisation (`fzero` to `fmincon`,
+  (stiff and DAEs too), integration, interpolation and fitting, optimisation (`fzero` to `fmincon`,
   `linprog`, `quadprog`), signal processing and filter design, statistics, and PDEs (`pdepe`).
 - **Symbolic math:** its own engine for simplification, calculus, solving equations and ODEs,
   Laplace and Z-transforms, matrices and exact arithmetic.
@@ -56,6 +56,9 @@ Or build it yourself: see [For developers](#for-developers).
 - **Block diagrams:** a graphical simulator with 70 blocks, subsystems, conditional subsystems
   and buses, state machines, block libraries of your own, stiff solvers, live scopes,
   linearisation and a real-time mode.
+- **Physical modelling:** circuits, mechanisms, hydraulics and heat built from components, such
+  as resistors, springs, valves and heaters, each drawn as its own symbol, in a Modelica-like
+  equation language. Mix them with blocks, and simulate, linearise or generate C from the result.
 - **Code generation:** C code from a diagram, and complete projects for STM32 and Raspberry Pi
   (GPIO, ADC, PWM, CAN, I²C, SPI, live tuning) or a native program for your computer.
 - **AI agents:** a built-in MCP server, and an assistant panel for a cloud or local model that
