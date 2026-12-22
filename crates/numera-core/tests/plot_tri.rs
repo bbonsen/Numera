@@ -142,7 +142,9 @@ fn time_bins_keep_units() {
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("p.csv");
     std::fs::write(&f, "t,P (kW)\n2024-01-01 00:00,1\n2024-01-01 05:00,3\n2024-01-02 01:00,5\n").unwrap();
-    let it = it_after(&format!("T = readtable(\"{}\"); G = groupsummary(T, \"t\", \"day\", \"mean\", \"P\");", f.display()));
+    // forward slashes in single quotes: a Windows path keeps its separators (no escapes)
+    let path = f.display().to_string().replace('\\', "/");
+    let it = it_after(&format!("T = readtable('{path}'); G = groupsummary(T, \"t\", \"day\", \"mean\", \"P\");"));
     let g = it.get_var("G").unwrap();
     let numera_core::value::Value::Table(t) = g else { panic!("not a table") };
     let k = t.names.iter().position(|n| n == "mean_P").expect("mean_P");
