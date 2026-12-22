@@ -159,6 +159,22 @@ pub fn user_in_conditional() -> String {
     USER_IN_CONDITIONAL.replace("INNER]}", &format!("{USER_INNER}]}}"))
 }
 
+/// An exact chart in an enabled subsystem (on for [0, 1) and [2, 3)): it goes to B when the
+/// ramp passes 0.437 (between its 0.1 s samples) and back to A past 1.5, which happens while
+/// the subsystem is off, so it only goes back at t = 2.
+pub const EXACT_IN_ENABLED: &str = r#"{"name":"condexact","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
+ {"id":"r","type":"ramp","slope":1},
+ {"id":"p","type":"pulse","period":2,"duty":0.5},
+ {"id":"en","type":"subsystem","control":"enabled","blocks":[
+   {"id":"u","type":"inport"},
+   {"id":"c","type":"chart","inputs":["u"],"outputs":["s","k"],"ts":0.1,"exact":true,
+    "states":[{"name":"A","entry":"s = 0;"},{"name":"B","entry":"s = 1; k = k + 1;"}],
+    "transitions":[{"from":"A","to":"B","guard":"u > 0.437 && u < 1"},{"from":"B","to":"A","guard":"u > 1.5"}]},
+   {"id":"s","type":"outport"},{"id":"k","type":"outport"}],
+  "connections":[["u","c"],["c:1","s"],["c:2","k"]]},
+ {"id":"s","type":"outport"},{"id":"k","type":"outport"}],
+ "connections":[["r","en:1"],["p","en:2"],["en:1","s"],["en:2","k"]]}"#;
+
 /// Bus types: `Motion` (speed, pos of width 2) nested in `Status` with an int8, a boolean and
 /// a single element; a nonvirtual Status bus into a subsystem with a typed inport and out of
 /// a typed top-level outport (a C struct); a typed top-level inport of type Motion.

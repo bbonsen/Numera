@@ -564,13 +564,18 @@ impl Compiled {
                 continue;
             }
             let shown = b.id.replace(crate::model::PATH_SEP, "/");
-            if matches!(b.kind, BlockKind::Fmu { .. }) {
-                return Err(format!("{shown}: a {} block cannot be inside a conditional subsystem", b.kind.type_name()));
-            }
-            if matches!(b.kind, BlockKind::Chart { exact: true, .. }) {
+            // a triggered subsystem runs only at its trigger: exact triggers and the events of
+            // a Model Exchange FMU would run it in between
+            if triggered(i) && fmu_of(&b.kind).is_some_and(|(_, me)| me) {
                 return Err(format!(
-                    "{shown}: a chart with exact triggers cannot be inside a conditional subsystem; \
-                     turn off exact triggers (it then runs at its sample time while the subsystem runs)"
+                    "{shown}: a Model Exchange FMU cannot be inside a triggered subsystem (its events would run it between \
+                     triggers); use a co-simulation FMU, or an enabled subsystem"
+                ));
+            }
+            if triggered(i) && matches!(b.kind, BlockKind::Chart { exact: true, .. }) {
+                return Err(format!(
+                    "{shown}: a chart with exact triggers cannot be inside a triggered subsystem (they would run it between \
+                     triggers); turn off exact triggers, or use an enabled subsystem"
                 ));
             }
             if triggered(i) && matches!(b.kind, BlockKind::RandomNumber { .. }) {
@@ -1518,7 +1523,8 @@ impl Compiled {
         // FMUs for Model Exchange: their events (indicators, time events, discrete inputs)
         if let Some(rt) = rs.rt.clone() {
             for (&i, inst) in rt.borrow_mut().fmus.iter_mut() {
-                if !inst.me {
+                // in a subsystem that is off, its events wait until it runs again
+                if !inst.me || !self.integrates(i, y, rs) {
                     continue;
                 }
                 let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
@@ -2167,6 +2173,8 @@ impl Compiled {
                 continue;
             }
             rs.hit[i] = false;
+            // input events located while the subsystem did not run are gone
+            rs.chart_fired.remove(&i);
             if !self.runs(i, y) {
                 continue;
             }
@@ -2180,7 +2188,6 @@ impl Compiled {
             if pending > 0 {
                 rs.xd.copy_within(od + pending..od + 2 * pending, od);
             }
-            rs.chart_fired.remove(&i);
             if matches!(b.kind, BlockKind::Fmu { .. }) {
                 // the inputs of the co-simulation's next step
                 let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();

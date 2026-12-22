@@ -263,6 +263,25 @@ fn charts_scripts_and_derivatives_in_conditional_subsystems() {
 }
 
 #[test]
+fn exact_charts_in_enabled_subsystems() {
+    for solver in SOLVERS {
+        let r = sim(&with_solver(EXACT_IN_ENABLED, solver));
+        let is = |n: &str, t: f64, v: f64| {
+            let got = at(&r, n, t);
+            assert!((got - v).abs() <= 1e-12, "{solver}: {n}({t}) = {got}, expected {v}");
+        };
+        // the trigger at 0.437 runs it before its sample at 0.5
+        is("s", 0.43, 0.0);
+        is("s", 0.46, 1.0);
+        is("k", 0.95, 1.0);
+        // 1.5 is passed while it is off: held, and it goes back only when it runs again
+        is("s", 1.7, 1.0);
+        is("s", 2.05, 0.0);
+        is("k", 2.5, 1.0);
+    }
+}
+
+#[test]
 fn typed_buses_convert_their_elements_and_check_their_ports() {
     let r = sim(&with_solver(TYPED_BUS, "rk4"));
     for (k, &t) in r.t.iter().enumerate() {
@@ -320,7 +339,7 @@ fn bus_type_errors_are_clear() {
 fn conditional_subsystem_errors_are_clear() {
     let m = user_in_conditional().replace(r#""ts":0.1,"states""#, r#""exact":true,"ts":0.1,"states""#);
     let e = Compiled::new(&parse_model(&with_solver(&m, "rk4")).unwrap()).unwrap_err();
-    assert!(e.contains("en/c") && e.contains("exact triggers"), "{e}");
+    assert!(e.contains("tg/c") && e.contains("exact triggers cannot be inside a triggered subsystem"), "{e}");
     let e = Compiled::new(&parse_model(&with_solver(&IF_MERGE.replace("u1 < -0.5", "u2 < -0.5"), "rk4")).unwrap()).unwrap_err();
     assert!(e.contains("condition 2") && e.contains("u1"), "{e}");
     // the enable input is a port after the data inputs
@@ -330,7 +349,7 @@ fn conditional_subsystem_errors_are_clear() {
 
 #[test]
 fn models_with_new_blocks_round_trip_through_json() {
-    for m in [ENABLED, TRIGGERED, FUNCTION_CALL, IF_MERGE, BUS, TYPED_BUS, TRIGGERED_CONTINUOUS, DELAYS_IN_CONDITIONAL, &user_in_conditional()] {
+    for m in [ENABLED, TRIGGERED, FUNCTION_CALL, IF_MERGE, BUS, TYPED_BUS, TRIGGERED_CONTINUOUS, DELAYS_IN_CONDITIONAL, EXACT_IN_ENABLED, &user_in_conditional()] {
         let a = parse_model(&with_solver(m, "rk4")).unwrap();
         let text = serde_json::to_string(&a).unwrap();
         let b = parse_model(&text).unwrap();

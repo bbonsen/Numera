@@ -450,6 +450,7 @@ fn generated_c_matches_simulation_conditional_subsystems_and_buses() {
             ("conddelay", DELAYS_IN_CONDITIONAL),
             ("typedbus", TYPED_BUS),
             ("condusr", &user_in_conditional()),
+            ("condexact", EXACT_IN_ENABLED),
         ] {
             check_sil(&parse_model(&with_solver(m, solver)).unwrap(), &format!("{tag}_{solver}"));
         }
