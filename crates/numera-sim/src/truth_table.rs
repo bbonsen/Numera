@@ -188,7 +188,7 @@ pub fn lower(blocks: &mut [Block]) -> Result<(), String> {
         let BlockKind::TruthTable { inputs, outputs, conditions, actions, decisions, params, ts } = &b.kind else { continue };
         check(&b.id, conditions, actions, decisions)?;
         let body = code(conditions, actions, decisions);
-        let variables: BTreeMap<String, f64> = (1..=conditions.len()).map(|k| (format!("nm_c{k}"), 0.0)).collect();
+        let variables: BTreeMap<String, crate::model::Vals> = (1..=conditions.len()).map(|k| (format!("nm_c{k}"), 0.0.into())).collect();
         let state = ChartState {
             name: "table".into(),
             entry: body.clone(),
@@ -206,9 +206,12 @@ pub fn lower(blocks: &mut [Block]) -> Result<(), String> {
             outputs: outputs.clone(),
             events: Vec::new(),
             variables,
-            params: params.clone(),
+            params: params.iter().map(|(k, v)| (k.clone(), (*v).into())).collect(),
             states: vec![state],
             transitions: Vec::new(),
+            junctions: Vec::new(),
+            functions: Vec::new(),
+            sizes: BTreeMap::new(),
             initial: None,
             state_output: false,
             parallel: false,
