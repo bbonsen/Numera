@@ -196,6 +196,11 @@ const HELPER_DELAY: &str = r#"static real_t nm_delay(double s, const real_t *buf
     f = p - (double)j;
     return buf[j % n] + (real_t)f * (buf[(j + 1) % n] - buf[j % n]);
 }
+static real_t nm_delay_from(double s, double from, const real_t *buf, int n, double dt, real_t initial)
+{
+    /* a delay that started again at `from` (its subsystem was enabled with reset) */
+    return s < from ? initial : nm_delay(s, buf, n, dt, initial);
+}
 "#;
 
 const HELPER_RANDOM: &str = r#"static unsigned long long nm_mix64(unsigned long long z)
@@ -516,9 +521,20 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         }
     }
     let _ = writeln!(s, "static unsigned long long K;  /* step counter; 32 bits would wrap after 50 days at 1 kHz */\n");
+    // transport delays in subsystems that start again when enabled: the time they started
+    let delay_resets: std::collections::HashSet<usize> = c
+        .members
+        .iter()
+        .filter(|(&g, _)| matches!(model.blocks[g].kind, BlockKind::Condition { reset_states: true, .. }))
+        .flat_map(|(_, m)| m.iter().copied())
+        .filter(|&j| matches!(model.blocks[j].kind, BlockKind::TransportDelay { .. } | BlockKind::VariableDelay { .. }))
+        .collect();
     for (i, b) in model.blocks.iter().enumerate() {
         if let BlockKind::TransportDelay { delay, .. } | BlockKind::VariableDelay { max_delay: delay, .. } = b.kind {
             let _ = writeln!(s, "static real_t TD{i}[{}][{}];  /* {}: input samples */", c.width(i), delay_len(delay, model.dt), b.id);
+            if delay_resets.contains(&i) {
+                let _ = writeln!(s, "static double TDS{i};  /* {}: started at (its subsystem resets it) */", b.id);
+            }
         }
         if let BlockKind::Derivative { .. } = b.kind {
             // time, the last input and the last slope in double, also on single-precision boards:
@@ -651,6 +667,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                             if *bi == j {
                                 let _ = write!(on_enable, " ZP[{r}] = NAN;");
                             }
+                        }
+                        if delay_resets.contains(&j) {
+                            let _ = write!(on_enable, " TDS{j} = t;");
                         }
                     }
                     if group_resets.contains(&i) {
@@ -958,12 +977,26 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                     }
                     e
                 }
+                BlockKind::VariableDelay { max_delay, initial } if delay_resets.contains(&i) => format!(
+                    "nm_delay_from(t - nm_vdelay({}, {}, {}), TDS{i}, TD{i}[{k}], {}, {up}_DT, {})",
+                    u(1, k),
+                    c_num(model.dt.min(*max_delay)),
+                    c_num(*max_delay),
+                    delay_len(*max_delay, model.dt),
+                    c_num(initial.get(k))
+                ),
                 BlockKind::VariableDelay { max_delay, initial } => format!(
                     "nm_delay(t - nm_vdelay({}, {}, {}), TD{i}[{k}], {}, {up}_DT, {})",
                     u(1, k),
                     c_num(model.dt.min(*max_delay)),
                     c_num(*max_delay),
                     delay_len(*max_delay, model.dt),
+                    c_num(initial.get(k))
+                ),
+                BlockKind::TransportDelay { delay, initial } if delay_resets.contains(&i) => format!(
+                    "nm_delay_from(t - {}, TDS{i}, TD{i}[{k}], {}, {up}_DT, {})",
+                    c_num(*delay),
+                    delay_len(*delay, model.dt),
                     c_num(initial.get(k))
                 ),
                 BlockKind::Derivative { .. } => {
@@ -1022,8 +1055,23 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         let w = c.width(i);
         let u = |k: usize| format!("y[{}]", c.in_idx(i, 0, k));
         if let (Some(g), n @ 1..) = (c.cond[i], c.block_states(i)) {
-            // a disabled subsystem holds its states
-            let _ = writeln!(s, "    if (y[{}] == 0.0) {{ for (i = {o}; i < {}; ++i) dx[i] = 0.0; }} else {{  /* {} */", c.out_idx(g, 0), o + n, b.id);
+            // a disabled subsystem holds its states (see `Compiled::integrates`)
+            let stop = if c.trigger_of(i).is_some() {
+                let mut en = Vec::new();
+                let mut q = Some(g);
+                while let Some(cb) = q {
+                    if let BlockKind::Condition { control, .. } = model.blocks[cb].kind {
+                        if control.has_enable() {
+                            en.push(format!("!M[{}]", c.mode_offset[cb]));
+                        }
+                    }
+                    q = c.cond[cb];
+                }
+                if en.is_empty() { "0".to_string() } else { en.join(" || ") }
+            } else {
+                format!("y[{}] == 0.0", c.out_idx(g, 0))
+            };
+            let _ = writeln!(s, "    if ({stop}) {{ for (i = {o}; i < {}; ++i) dx[i] = 0.0; }} else {{  /* {} */", o + n, b.id);
         }
         match &b.kind {
             BlockKind::Integrator { lower, upper, .. } => {
@@ -1143,6 +1191,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     for (i, b) in model.blocks.iter().enumerate() {
         if matches!(b.kind, BlockKind::TransportDelay { .. } | BlockKind::VariableDelay { .. }) {
             let _ = writeln!(s, "    memset(TD{i}, 0, sizeof TD{i});");
+            if delay_resets.contains(&i) {
+                let _ = writeln!(s, "    TDS{i} = 0.0;");
+            }
         }
         if let BlockKind::Derivative { .. } = b.kind {
             let _ = writeln!(s, "    {{ int j; for (j = 0; j < {}; ++j) {{ DTM{i}[j] = NAN; DMU{i}[j] = 0.0; DMD{i}[j] = 0.0; }} }}", c.width(i));

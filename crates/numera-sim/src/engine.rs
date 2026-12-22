@@ -410,22 +410,14 @@ impl Compiled {
                 continue;
             }
             let shown = b.id.replace(crate::model::PATH_SEP, "/");
-            if matches!(
-                b.kind,
-                BlockKind::Chart { .. } | BlockKind::Script { .. } | BlockKind::TransportDelay { .. } | BlockKind::VariableDelay { .. } | BlockKind::Derivative { .. }
-            ) {
+            if matches!(b.kind, BlockKind::Chart { .. } | BlockKind::Script { .. } | BlockKind::Derivative { .. }) {
                 return Err(format!("{shown}: a {} block cannot be inside a conditional subsystem", b.kind.type_name()));
             }
             if triggered(i) && matches!(b.kind, BlockKind::RandomNumber { .. }) {
                 return Err(format!("{shown}: a random number block cannot be inside a triggered subsystem"));
             }
-            if triggered(i)
-                && matches!(b.kind, BlockKind::Integrator { .. } | BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::Pid { .. })
-            {
-                return Err(format!(
-                    "{shown}: a triggered subsystem executes only at its trigger events, so it cannot hold continuous blocks ({}) — use discrete blocks",
-                    b.kind.type_name()
-                ));
+            if triggered(i) && matches!(b.kind, BlockKind::PhysicalNetwork(_)) {
+                return Err(format!("{shown}: a physical network cannot be inside a triggered subsystem"));
             }
         }
         // signals: one per output port
@@ -1147,6 +1139,28 @@ impl Compiled {
         y[self.out_idx(g, 0)] != 0.0
     }
 
+    /// Whether the continuous states of block i advance. In an enabled (or action) subsystem
+    /// they advance while it executes. In a triggered subsystem they advance all the time
+    /// (while its enable input, if any, and those of the subsystems around it hold), with
+    /// the inputs held from the latest trigger event: its blocks are continuous systems
+    /// sampled at the trigger events, the exact zero-order-hold discretization over the
+    /// time between two events.
+    pub fn integrates(&self, i: usize, y: &[f64], rs: &RunState) -> bool {
+        if self.trigger_of(i).is_none() {
+            return self.runs(i, y);
+        }
+        let mut g = self.cond[i];
+        while let Some(c) = g {
+            if let BlockKind::Condition { control, .. } = self.model.blocks[c].kind {
+                if control.has_enable() && rs.modes[self.mode_offset[c]] != 1 {
+                    return false;
+                }
+            }
+            g = self.cond[c];
+        }
+        true
+    }
+
     /// Whether block i executes (it is in no conditional subsystem, or in one that does).
     pub fn runs(&self, i: usize, y: &[f64]) -> bool {
         self.cond[i].is_none_or(|g| self.active(g, y))
@@ -1204,6 +1218,10 @@ impl Compiled {
                 if z.block == j {
                     rs.zprev[zj] = f64::NAN;
                 }
+            }
+            // a transport delay starts again: its initial output until `delay` has passed
+            if let Some(h) = rs.delay_hist.get_mut(&j) {
+                h.iter_mut().for_each(VecDeque::clear);
             }
         }
         rs.pending_resets.push(g);
@@ -1802,7 +1820,7 @@ impl Compiled {
     pub fn derivatives(&self, x: &[f64], y: &[f64], rs: &RunState, dx: &mut [f64]) {
         for (i, b) in self.model.blocks.iter().enumerate() {
             let o = self.state_offset[i];
-            if !self.runs(i, y) {
+            if !self.integrates(i, y, rs) {
                 // a disabled subsystem holds its states
                 let n = self.block_states(i);
                 dx[o..o + n].fill(0.0);

@@ -388,7 +388,15 @@ fn generated_c_matches_simulation_library_blocks() {
 fn generated_c_matches_simulation_conditional_subsystems_and_buses() {
     use conditional::*;
     for solver in ["rk4", "euler"] {
-        for (tag, m) in [("enabled", ENABLED), ("triggered", TRIGGERED), ("fcall", FUNCTION_CALL), ("ifmerge", IF_MERGE), ("bus", BUS)] {
+        for (tag, m) in [
+            ("enabled", ENABLED),
+            ("triggered", TRIGGERED),
+            ("fcall", FUNCTION_CALL),
+            ("ifmerge", IF_MERGE),
+            ("bus", BUS),
+            ("trigcont", TRIGGERED_CONTINUOUS),
+            ("conddelay", DELAYS_IN_CONDITIONAL),
+        ] {
             check_sil(&parse_model(&with_solver(m, solver)).unwrap(), &format!("{tag}_{solver}"));
         }
     }

@@ -152,10 +152,86 @@ fn bus_errors_are_clear() {
 }
 
 #[test]
+fn continuous_states_in_triggered_subsystems_integrate_between_events() {
+    for solver in SOLVERS {
+        let r = sim(&with_solver(TRIGGERED_CONTINUOUS, solver));
+        let fixed = solver == "rk4" || solver == "euler";
+        // the input held from the previous event (0 before the first): at the k-th event
+        // (t = 0.5 k) the integral is 0.5 · Σ_{j<k} 0.5 j
+        for (t, v) in [(0.49, 0.0), (0.51, 0.0), (1.01, 0.25), (1.51, 0.75), (2.01, 1.5), (2.19, 1.5)] {
+            let got = at(&r, "y", t);
+            assert!((got - v).abs() < 1e-9, "{solver}: y({t}) = {got}, expected {v}");
+        }
+        // the lag: exact zero-order-hold steps of 1/(0.5 s + 1) with the held input
+        let a = (-1.0f64).exp(); // e^{-0.5/0.5}
+        let mut x = 0.0;
+        let mut want = Vec::new();
+        for k in 1..=4 {
+            want.push(x);
+            x = a * x + (1.0 - a) * 0.5 * k as f64;
+        }
+        let tol = if solver == "euler" { 0.02 } else if fixed { 1e-6 } else { 1e-5 };
+        for (k, w) in want.iter().enumerate() {
+            let t = 0.5 * (k + 1) as f64 + 0.01;
+            let got = at(&r, "l", t);
+            assert!((got - w).abs() < tol, "{solver}: l({t}) = {got}, expected {w}");
+        }
+        // enabled after 1.2: events at 1.5 (the state still 1: the held input was 0) and
+        // 2.0 (1 + 0.5 · 1.5)
+        assert!((at(&r, "ye", 1.21) - 0.0).abs() < 1e-12, "{solver}: no event yet");
+        assert!((at(&r, "ye", 1.51) - 1.0).abs() < 1e-9, "{solver}");
+        let ye = at(&r, "ye", 2.01);
+        assert!((ye - 1.75).abs() < 1e-9, "{solver}: ye = {ye}");
+    }
+}
+
+#[test]
+fn a_triggered_subsystem_with_continuous_states_linearizes_as_held() {
+    // between events its outputs are held: no path from the input, and no error
+    let c = Compiled::new(&parse_model(&with_solver(TRIGGERED_CONTINUOUS, "rk4")).unwrap()).unwrap();
+    let op = linearize::initial_op(&c);
+    let pts = vec![
+        model::LinPoint { signal: "r".into(), kind: model::LinKind::Input },
+        model::LinPoint { signal: "y".into(), kind: model::LinKind::Output },
+    ];
+    let l = linearize::linearize(&c, &pts, &op, &linearize::LinOptions::default()).unwrap();
+    let (_, _, _, d) = l.sys.ss_data().unwrap();
+    assert_eq!(d.get(0, 0), 0.0);
+}
+
+#[test]
+fn transport_delays_in_conditional_subsystems() {
+    for solver in SOLVERS {
+        let r = sim(&with_solver(DELAYS_IN_CONDITIONAL, solver));
+        let fixed = solver == "rk4" || solver == "euler";
+        let tol = if fixed { 0.0101 } else { 0.02 };
+        let near = |n: &str, t: f64, v: f64| {
+            let got = at(&r, n, t);
+            assert!((got - v).abs() <= tol, "{solver}: {n}({t}) = {got}, expected {v}");
+        };
+        // enabled: u(t − 0.3) while enabled, held while disabled; the input held at 1 while
+        // disabled is what the delay sees
+        near("h", 0.8, 0.5);
+        near("h", 1.5, 0.7);
+        near("h", 2.2, 1.0);
+        near("h", 2.6, 2.3);
+        // started again at t = 2: the initial value for 0.3 s
+        near("f", 0.8, 0.5);
+        near("f", 2.2, -1.0);
+        near("f", 2.6, 2.3);
+        // triggered every 0.25 s: its input is held between events, so at t = 1 the delay
+        // gives the input held at 0.7, the ramp sampled at 0.5; held until the next event
+        near("tr", 1.01, 0.5);
+        near("tr", 1.2, 0.5);
+        near("tr", 1.26, 0.75);
+    }
+}
+
+#[test]
 fn conditional_subsystem_errors_are_clear() {
-    let m = TRIGGERED.replace(r#"{"id":"d","type":"unit_delay"},{"id":"n","type":"outport"},{"id":"sample""#, r#"{"id":"d","type":"integrator"},{"id":"n","type":"outport"},{"id":"sample""#);
+    let m = TRIGGERED.replace(r#"{"id":"d","type":"unit_delay"},{"id":"n","type":"outport"},{"id":"sample""#, r#"{"id":"d","type":"derivative"},{"id":"n","type":"outport"},{"id":"sample""#);
     let e = Compiled::new(&parse_model(&with_solver(&m, "rk4")).unwrap()).unwrap_err();
-    assert!(e.contains("cnt/d") && e.contains("continuous"), "{e}");
+    assert!(e.contains("cnt/d") && e.contains("derivative"), "{e}");
     let e = Compiled::new(&parse_model(&with_solver(&IF_MERGE.replace("u1 < -0.5", "u2 < -0.5"), "rk4")).unwrap()).unwrap_err();
     assert!(e.contains("condition 2") && e.contains("u1"), "{e}");
     // the enable input is a port after the data inputs
