@@ -45,7 +45,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "kruskalwallis",
-        "[p, tbl, stats] = kruskalwallis(y) — Kruskal–Wallis rank test: do the columns of y come from the same distribution?\n  The rank-based form of anova1, for data that are not normal. kruskalwallis(y, group) with a label per value, as in anova1.\n  p comes from a chi-square distribution with k − 1 degrees of freedom (ties averaged and corrected).\n  tbl is the table as a cell array (Source, SS, df, MS, Chi-sq, Prob>Chi-sq), on the ranks; stats has gnames, n, source and meanranks.\n  The table is printed unless kruskalwallis(..., \"off\").\n  Example: kruskalwallis([1 2 3 4 5 6], [1 1 2 2 3 3], \"off\") gives p = 0.1017.",
+        "[p, tbl, stats] = kruskalwallis(y) — Kruskal–Wallis rank test: do the columns of y come from the same distribution?\n  The rank-based form of anova1, for data that are not normal. kruskalwallis(y, group) with a label per value, as in anova1.\n  p comes from a chi-square distribution with k − 1 degrees of freedom (ties averaged and corrected).\n  tbl is the table as a cell array (Source, SS, df, MS, Chi-sq, Prob>Chi-sq), on the ranks; stats has gnames, n, source, meanranks and sumt (the tie sum Σ(t³ − t)), for multcompare.\n  The table is printed unless kruskalwallis(..., \"off\").\n  Example: kruskalwallis([1 2 3 4 5 6], [1 1 2 2 3 3], \"off\") gives p = 0.1017.",
         kruskalwallis,
     );
     it.register(
@@ -594,7 +594,7 @@ fn kruskalwallis(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<
     let y = mat(&a, 0)?;
     let (data, names, columns, display) = one_way(&a, &y)?;
     let all: Vec<f64> = data.iter().flatten().copied().collect();
-    let (ranks, _) = super::rank::tied_ranks(&all);
+    let (ranks, sumt) = super::rank::tied_ranks(&all);
     let n = all.len() as f64;
     let grand = (n + 1.0) / 2.0;
     let mut start = 0;
@@ -646,6 +646,7 @@ fn kruskalwallis(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<
             ("n".into(), num(Matrix::row_vec(ns))),
             ("source".into(), Value::Char("kruskalwallis".into())),
             ("meanranks".into(), num(Matrix::row_vec(mean_ranks))),
+            ("sumt".into(), Value::scalar(sumt)),
         ])));
     }
     Ok(out)

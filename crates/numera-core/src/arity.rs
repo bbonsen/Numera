@@ -22,6 +22,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
     if let Some(n) = crate::everyday_data::max_args(name) {
         return Some(n);
     }
+    if let Some(n) = crate::scattered::max_args(name) {
+        return Some(n);
+    }
     Some(Some(match name {
         // fitting, interpolation and integration (numeric/)
         "unmkpp" => 1,

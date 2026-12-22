@@ -3,6 +3,7 @@
 
 mod anovan;
 mod describe;
+mod fitdist;
 mod fitlm;
 mod dist;
 mod groups;
@@ -28,6 +29,8 @@ pub(crate) fn register_all(it: &mut Interpreter) {
     rank::register(it);
     anovan::register(it);
     fitlm::register(it);
+    // last: it extends mean, median, std, var and iqr
+    fitdist::register(it);
 }
 
 /// The most arguments each builtin of this module takes (see `arity.rs`); `Some(None)`
@@ -50,6 +53,10 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
         "histc" => 3,
         "grpstats" => 5,
         "anova1" | "kruskalwallis" => 3,
+        // distribution objects (fitdist.rs)
+        "makedist" | "fitdist" | "pdf" | "cdf" | "icdf" | "random" => return Some(None),
+        "paramci" => 3,
+        "negloglik" => 1,
         "accumarray" => 6,
         "ttest" | "ttest2" | "ranksum" | "signrank" | "anovan" => return Some(None),
         // sets

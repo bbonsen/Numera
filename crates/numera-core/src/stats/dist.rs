@@ -22,7 +22,7 @@ pub fn norminv(p: f64, mu: f64, s: f64) -> f64 {
     }
     mu - s * std::f64::consts::SQRT_2 * erfcinv(2.0 * p)
 }
-fn normpdf(x: f64, mu: f64, s: f64) -> f64 {
+pub(crate) fn normpdf(x: f64, mu: f64, s: f64) -> f64 {
     if s <= 0.0 {
         return f64::NAN;
     }
@@ -91,7 +91,7 @@ fn chi2pdf(x: f64, k: f64) -> f64 {
     }
     ((k / 2.0 - 1.0) * x.ln() - x / 2.0 - k / 2.0 * 2f64.ln() - gammaln(k / 2.0)).exp()
 }
-fn chi2inv(p: f64, k: f64) -> f64 {
+pub(crate) fn chi2inv(p: f64, k: f64) -> f64 {
     if p.is_nan() || k <= 0.0 || !(0.0..=1.0).contains(&p) {
         return f64::NAN;
     }
@@ -143,7 +143,7 @@ pub fn f_upper(x: f64, d1: f64, d2: f64) -> f64 {
     fcdf_pq(x, d1, d2).1
 }
 
-fn poisspdf(k: f64, l: f64) -> f64 {
+pub(crate) fn poisspdf(k: f64, l: f64) -> f64 {
     if l < 0.0 || l.is_nan() || k.is_nan() {
         return f64::NAN;
     }
@@ -155,7 +155,7 @@ fn poisspdf(k: f64, l: f64) -> f64 {
     }
     (k * l.ln() - l - gammaln(k + 1.0)).exp()
 }
-fn poisscdf(k: f64, l: f64) -> f64 {
+pub(crate) fn poisscdf(k: f64, l: f64) -> f64 {
     if l < 0.0 || l.is_nan() || k.is_nan() {
         return f64::NAN;
     }
@@ -167,7 +167,7 @@ fn poisscdf(k: f64, l: f64) -> f64 {
     }
     gammainc_pq(l, k.floor() + 1.0).1
 }
-fn binopdf(k: f64, n: f64, p: f64) -> f64 {
+pub(crate) fn binopdf(k: f64, n: f64, p: f64) -> f64 {
     if !(0.0..=1.0).contains(&p) || n < 0.0 || n.fract() != 0.0 {
         return f64::NAN;
     }
@@ -182,7 +182,7 @@ fn binopdf(k: f64, n: f64, p: f64) -> f64 {
     }
     (gammaln(n + 1.0) - gammaln(k + 1.0) - gammaln(n - k + 1.0) + k * p.ln() + (n - k) * (-p).ln_1p()).exp()
 }
-fn binocdf(k: f64, n: f64, p: f64) -> f64 {
+pub(crate) fn binocdf(k: f64, n: f64, p: f64) -> f64 {
     if !(0.0..=1.0).contains(&p) || n < 0.0 || n.fract() != 0.0 {
         return f64::NAN;
     }

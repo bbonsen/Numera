@@ -153,7 +153,8 @@ fn variables(a: &[Value], name: &str) -> Result<(Matrix, Vec<Value>)> {
     Ok((col(&x), rest))
 }
 
-/// Least squares fit y ≈ X b with its statistics.
+/// Least squares fit y ≈ X b with its statistics. A rank-deficient X keeps the columns
+/// that column-pivoted QR finds independent (as MATLAB); the others get b = 0 and se = 0.
 pub(super) struct Fit {
     pub b: Vec<f64>,
     pub se: Vec<f64>,
@@ -164,6 +165,45 @@ pub(super) struct Fit {
     pub sst: f64,
     pub n: usize,
     pub p: usize,
+    /// the number of independent columns (the coefficients estimated)
+    pub rank: usize,
+}
+
+/// The columns of X that column-pivoted Householder QR keeps, in pivot order: those whose
+/// diagonal of R exceeds max(n, p)·eps·|R(1, 1)|.
+pub(super) fn independent_columns(x: &Matrix) -> Vec<usize> {
+    let (n, p) = (x.rows, x.cols);
+    let mut a: Vec<Vec<f64>> = (0..p).map(|c| (0..n).map(|r| x.get(r, c)).collect()).collect();
+    let mut perm: Vec<usize> = (0..p).collect();
+    let mut diag = Vec::new();
+    for k in 0..p.min(n) {
+        // the column with the largest remaining norm
+        let norm = |col: &Vec<f64>| col[k..].iter().map(|v| v * v).sum::<f64>();
+        let best = (k..p).fold(k, |b, j| if norm(&a[j]) > norm(&a[b]) { j } else { b });
+        a.swap(k, best);
+        perm.swap(k, best);
+        let alpha = norm(&a[k]).sqrt();
+        let r = if a[k][k] > 0.0 { -alpha } else { alpha };
+        diag.push(r.abs());
+        if alpha == 0.0 {
+            continue;
+        }
+        let mut v: Vec<f64> = a[k][k..].to_vec();
+        v[0] -= r;
+        let vv: f64 = v.iter().map(|t| t * t).sum();
+        if vv == 0.0 {
+            continue;
+        }
+        for col in a.iter_mut().skip(k) {
+            let d: f64 = v.iter().zip(&col[k..]).map(|(s, t)| s * t).sum::<f64>() * 2.0 / vv;
+            for (i, vi) in v.iter().enumerate() {
+                col[k + i] -= d * vi;
+            }
+        }
+    }
+    let tol = n.max(p) as f64 * f64::EPSILON * diag.first().copied().unwrap_or(0.0);
+    let r = diag.iter().filter(|&&d| d > tol).count();
+    perm[..r].to_vec()
 }
 
 pub(super) fn least_squares(x: &Matrix, y: &[f64]) -> Result<Fit> {
@@ -171,31 +211,42 @@ pub(super) fn least_squares(x: &Matrix, y: &[f64]) -> Result<Fit> {
     if y.len() != n {
         return Err(Error::msg(format!("y has {} values but X has {n} rows", y.len())));
     }
-    if n <= p {
-        return Err(Error::msg(format!("{n} observations are too few to fit {p} coefficients")).hint("a fit needs more rows than columns"));
+    let mut keep = independent_columns(x);
+    keep.sort_unstable();
+    let rank = keep.len();
+    if n <= rank {
+        return Err(Error::msg(format!("{n} observations are too few to fit {rank} coefficients")).hint("a fit needs more rows than independent columns"));
     }
-    let b = x.solve(&Matrix::col_vec(y.to_vec()))?.data;
-    let fitted: Vec<f64> = (0..n).map(|r| (0..p).map(|c| x.get(r, c) * b[c]).sum()).collect();
+    let xk = Matrix::new(n, rank, keep.iter().flat_map(|&c| (0..n).map(move |r| x.get(r, c))).collect());
+    let bk = xk.solve(&Matrix::col_vec(y.to_vec()))?.data;
+    let mut b = vec![0.0; p];
+    for (i, &c) in keep.iter().enumerate() {
+        b[c] = bk[i];
+    }
+    let fitted: Vec<f64> = (0..n).map(|r| (0..rank).map(|c| xk.get(r, c) * bk[c]).sum()).collect();
     let resid: Vec<f64> = y.iter().zip(&fitted).map(|(y, f)| y - f).collect();
     let sse: f64 = resid.iter().map(|r| r * r).sum();
     let ybar = y.iter().sum::<f64>() / n as f64;
     let sst: f64 = y.iter().map(|v| (v - ybar).powi(2)).sum();
-    let xtx_inv = x.transpose().matmul(x)?.inv()?;
-    let mse = sse / (n - p) as f64;
-    let se = (0..p).map(|i| (mse * xtx_inv.get(i, i)).sqrt()).collect();
+    let xtx_inv = xk.transpose().matmul(&xk)?.inv()?;
+    let mse = sse / (n - rank) as f64;
+    let mut se = vec![0.0; p];
+    for (i, &c) in keep.iter().enumerate() {
+        se[c] = (mse * xtx_inv.get(i, i)).sqrt();
+    }
     // leverages: diag(X (X'X)^-1 X')
     let h = (0..n)
         .map(|r| {
             let mut s = 0.0;
-            for i in 0..p {
-                for j in 0..p {
-                    s += x.get(r, i) * xtx_inv.get(i, j) * x.get(r, j);
+            for i in 0..rank {
+                for j in 0..rank {
+                    s += xk.get(r, i) * xtx_inv.get(i, j) * xk.get(r, j);
                 }
             }
             s
         })
         .collect();
-    Ok(Fit { b, se, resid, fitted, h, sse, sst, n, p })
+    Ok(Fit { b, se, resid, fitted, h, sse, sst, n, p, rank })
 }
 
 fn moving(name: &'static str, a: &[Value]) -> Result<Matrix> {
@@ -537,7 +588,7 @@ pub fn register(it: &mut Interpreter) {
                 return Err(Error::msg("y must be a vector"));
             }
             let f = least_squares(&x, &y.data)?;
-            let (n, p) = (f.n as f64, f.p as f64);
+            let (n, p) = (f.n as f64, f.rank as f64);
             let tq = tinv(1.0 - alpha / 2.0, n - p);
             let mut bint = Matrix::zeros(f.p, 2);
             for i in 0..f.p {

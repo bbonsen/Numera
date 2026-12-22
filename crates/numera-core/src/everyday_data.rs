@@ -29,6 +29,12 @@ const fn spec(name: &'static str, max: Option<usize>, help: &'static str, f: Bui
 
 const SPECS: &[Spec] = &[
     spec(
+        "resample",
+        Some(5),
+        "y = resample(x, p, q) — x resampled at p/q times the sample rate (each column of a matrix), as MATLAB: an ideal lowpass filter\n  cut off at 1/(2·max(p, q)), 2·10·max(p, q) + 1 taps under a Kaiser window (beta 5), applied by upsampling by p and downsampling by q,\n  delay compensated; the output has ceil(n·p/q) samples. resample(x, p, q, n) uses 2·n·max(p, q) + 1 taps, resample(x, p, q, n, beta)\n  another Kaiser beta, resample(x, p, q, b) the filter b. [y, b] = resample(...) also gives the filter. p and q are whole numbers.\n  Octave's signal package designs its filter differently, so its results differ slightly. Example: resample(1:4, 2, 1) has 8 samples.",
+        resample,
+    ),
+    spec(
         "findpeaks",
         None,
         "[pks, locs, w, p] = findpeaks(y) — the local maxima of a vector (higher than both neighbours; a flat top counts once, at its first point;\n  never the ends), their indices, widths and prominences. findpeaks(y, x) gives locations and widths in units of x.\n  Options: \"MinPeakHeight\", \"MinPeakProminence\", \"Threshold\" (above both neighbours by at least this), \"MinPeakDistance\" (taller peaks win),\n  \"MinPeakWidth\", \"MaxPeakWidth\", \"WidthReference\" (\"halfprom\" default, or \"halfheight\"), \"SortStr\" (\"none\", \"ascend\", \"descend\"), \"NPeaks\".\n  The prominence is the height above the higher of the two lowest points on either side before a higher point (or the end).\n  Example: [pks, locs] = findpeaks([1 3 2 5 4]) gives pks = [3 5], locs = [2 4].",
@@ -37,13 +43,13 @@ const SPECS: &[Spec] = &[
     spec(
         "smoothdata",
         None,
-        "B = smoothdata(A) — A smoothed along the first dimension that is not 1 (each column of a matrix); smoothdata(A, dim) along dim.\n  smoothdata(A, method, window): \"movmean\" (default), \"movmedian\", \"gaussian\" (weights with standard deviation window/5),\n  \"lowess\" (local straight lines, tricube weights), \"loess\" (local quadratics), \"sgolay\" (local quadratics, equal weights);\n  the window is a length k (centred) or [before after], and shrinks at the ends. NaN is skipped (\"includenan\" keeps it).\n  [B, window] = smoothdata(...) also gives the window. Without a window Numera uses max(3, round(n/10)) points: MATLAB's\n  default comes from its own heuristic, so give a window to get the same result. Example: smoothdata([1 5 3], \"movmean\", 3) gives [3 3 4].",
+        "B = smoothdata(A) — A smoothed along the first dimension that is not 1 (each column of a matrix); smoothdata(A, dim) along dim.\n  smoothdata(A, method, window): \"movmean\" (default), \"movmedian\", \"gaussian\" (weights with standard deviation window/5),\n  \"lowess\" (local straight lines, tricube weights), \"loess\" (local quadratics), \"rlowess\"/\"rloess\" (robust: 5 rounds of\n  bisquare weights, zero beyond 6 median absolute residuals, as MATLAB's smooth), \"sgolay\" (local quadratics, equal weights);\n  the window is a length k (centred) or [before after], and shrinks at the ends. NaN is skipped (\"includenan\" keeps it).\n  [B, window] = smoothdata(...) also gives the window. Without a window Numera uses max(3, round(n/10)) points: MATLAB's\n  default comes from its own heuristic, so give a window to get the same result. Example: smoothdata([1 5 3], \"movmean\", 3) gives [3 3 4].",
         smoothdata,
     ),
     spec(
         "isoutlier",
         None,
-        "TF = isoutlier(A) — true at the outliers: more than 3 scaled median absolute deviations from the median (scaled MAD = 1.4826·MAD),\n  along the first dimension that is not 1 (each column of a matrix); isoutlier(A, dim) along dim.\n  isoutlier(A, method): \"median\" (default), \"mean\" (3 standard deviations), \"quartiles\" (1.5 interquartile ranges outside the quartiles),\n  \"grubbs\" (Grubbs's test, one at a time, \"ThresholdFactor\" is alpha = 0.05). isoutlier(A, \"movmedian\", window) or \"movmean\" use a\n  moving centre and spread. \"ThresholdFactor\", k changes 3 (or 1.5). [TF, L, U, C] = isoutlier(...) also gives the lower and upper\n  thresholds and the centre. NaN is never an outlier. Example: isoutlier([1 2 3 2 50]) gives [0 0 0 0 1].",
+        "TF = isoutlier(A) — true at the outliers: more than 3 scaled median absolute deviations from the median (scaled MAD = 1.4826·MAD),\n  along the first dimension that is not 1 (each column of a matrix); isoutlier(A, dim) along dim.\n  isoutlier(A, method): \"median\" (default), \"mean\" (3 standard deviations), \"quartiles\" (1.5 interquartile ranges outside the quartiles),\n  \"grubbs\" (Grubbs's test, one at a time, \"ThresholdFactor\" is alpha = 0.05), \"gesd\" (Rosner's generalized extreme\n  Studentized deviate test, alpha as grubbs, at most \"MaxNumOutliers\" = ceil(n/10) outliers). isoutlier(A, \"movmedian\", window) or \"movmean\" use a\n  moving centre and spread. \"ThresholdFactor\", k changes 3 (or 1.5). [TF, L, U, C] = isoutlier(...) also gives the lower and upper\n  thresholds and the centre. NaN is never an outlier. Example: isoutlier([1 2 3 2 50]) gives [0 0 0 0 1].",
         isoutlier,
     ),
     spec(
@@ -79,13 +85,13 @@ const SPECS: &[Spec] = &[
     spec(
         "griddata",
         Some(6),
-        "vq = griddata(x, y, v, xq, yq) — the surface through the scattered points (x(i), y(i), v(i)), evaluated at (xq, yq) (same shape as xq).\n  griddata(..., method): \"linear\" (default: on a Delaunay triangulation; NaN outside the convex hull), \"nearest\" (the value of the nearest\n  point, everywhere), \"v4\" (the biharmonic spline of Sandwell, everywhere). Repeated points have their values averaged.\n  Example: griddata([0 1 0 1], [0 0 1 1], [0 1 1 2], 0.5, 0.25) gives 0.75.",
+        "vq = griddata(x, y, v, xq, yq) — the surface through the scattered points (x(i), y(i), v(i)), evaluated at (xq, yq) (same shape as xq).\n  griddata(..., method): \"linear\" (default: on a Delaunay triangulation), \"natural\" (natural neighbours, Sibson),\n  \"cubic\" (Clough–Tocher, C¹, as SciPy: close to MATLAB's cubic but not the same), \"nearest\" (the value of the nearest point);\n  these give NaN outside the convex hull of the points. \"v4\" (the biharmonic spline of Sandwell) gives values everywhere.\n  Repeated points have their values averaged. scatteredInterpolant keeps the triangulation for repeated use.\n  Example: griddata([0 1 0 1], [0 0 1 1], [0 1 1 2], 0.5, 0.25) gives 0.75.",
         griddata,
     ),
     spec(
         "multcompare",
         None,
-        "c = multcompare(stats) — which pairs of group means differ, after [p, tbl, stats] = anova1(...). Each row of c is one pair:\n  [group i, group j, lower bound, difference of means, upper bound, p-value]. [c, m, h, gnames] = multcompare(...) also gives the means\n  and their standard errors (m), no figure (h = []), and the group names. Options: \"Alpha\" (0.05), \"CriticalValueType\" (\"tukey-kramer\"\n  default, \"bonferroni\", \"dunn-sidak\", \"scheffe\", \"lsd\"), \"Display\" (ignored: Numera draws no figure).\n  Example: c = multcompare(stats) after [~, ~, stats] = anova1([1 2 3; 2 3 4; 3 4 5], [], \"off\").",
+        "c = multcompare(stats) — which pairs of group means differ, after [p, tbl, stats] = anova1(...), or which mean ranks after kruskalwallis(...)\n  (rank variance corrected for ties, normal quantiles, as MATLAB). Each row of c is one pair:\n  [group i, group j, lower bound, difference of means, upper bound, p-value]. [c, m, h, gnames] = multcompare(...) also gives the means\n  and their standard errors (m), no figure (h = []), and the group names. Options: \"Alpha\" (0.05), \"CriticalValueType\" (\"tukey-kramer\"\n  default, \"bonferroni\", \"dunn-sidak\", \"scheffe\", \"lsd\"), \"Display\" (ignored: Numera draws no figure).\n  Example: c = multcompare(stats) after [~, ~, stats] = anova1([1 2 3; 2 3 4; 3 4 5], [], \"off\").",
         multcompare,
     ),
 ];
@@ -356,7 +362,7 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
     while i < a.len() {
         match lower_text(&a[i]) {
             Some(s) => match s.as_str() {
-                "movmean" | "movmedian" | "gaussian" | "lowess" | "loess" | "sgolay" => {
+                "movmean" | "movmedian" | "gaussian" | "lowess" | "loess" | "rlowess" | "rloess" | "sgolay" => {
                     method = s;
                     if let Some(v) = a.get(i + 1) {
                         if v.text().is_none() {
@@ -369,9 +375,6 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
                 "includenan" | "includemissing" => omitnan = false,
                 "smoothingfactor" | "degree" | "samplepoints" => {
                     return Err(Error::msg(format!("smoothdata: the option \"{s}\" is not supported yet")).hint("give a window instead"));
-                }
-                "rlowess" | "rloess" => {
-                    return Err(Error::msg(format!("smoothdata: the method \"{s}\" is not supported yet")).hint("use \"lowess\" or \"loess\""));
                 }
                 other => return Err(Error::msg(format!("unknown smoothdata method or option \"{other}\""))),
             },
@@ -386,7 +389,8 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
         if k % 2 == 1 { (k / 2, k / 2) } else { (k / 2, k / 2 - 1) }
     });
     let size = before + after + 1;
-    let out = map_lines(&m, dim, len, |v| {
+    // one pass over a line; rw are robustness weights (1 for the plain methods)
+    let pass = |v: &[f64], rw: &[f64]| -> Vec<f64> {
         let n = v.len();
         (0..n)
             .map(|i| {
@@ -394,6 +398,7 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
                 let hi = (i + after).min(n - 1);
                 let mut t = Vec::new();
                 let mut w = Vec::new();
+                let mut r = Vec::new();
                 for (k, &vk) in v.iter().enumerate().take(hi + 1).skip(lo) {
                     if vk.is_nan() {
                         if !omitnan {
@@ -403,6 +408,7 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
                     }
                     t.push(k as f64 - i as f64);
                     w.push(vk);
+                    r.push(rw[k]);
                 }
                 if w.is_empty() {
                     return f64::NAN;
@@ -419,12 +425,33 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
                     _ => {
                         // tricube weights over the distance to the farthest point of the window, + 1
                         let d = t.iter().fold(0.0_f64, |m, x| m.max(x.abs())) + 1.0;
-                        let wt: Vec<f64> = t.iter().map(|x| (1.0 - (x.abs() / d).powi(3)).powi(3)).collect();
-                        local_poly(&t, &w, &wt, if method == "lowess" { 1 } else { 2 })
+                        let wt: Vec<f64> = t.iter().zip(&r).map(|(x, rk)| (1.0 - (x.abs() / d).powi(3)).powi(3) * rk).collect();
+                        if wt.iter().all(|&x| x == 0.0) {
+                            return w[t.iter().position(|&x| x == 0.0).unwrap_or(0)];
+                        }
+                        local_poly(&t, &w, &wt, if method.ends_with("lowess") { 1 } else { 2 })
                     }
                 }
             })
             .collect()
+    };
+    let robust = method.starts_with('r');
+    let out = map_lines(&m, dim, len, |v| {
+        let mut rw = vec![1.0; v.len()];
+        let mut ys = pass(v, &rw);
+        if robust {
+            // bisquare weights on the residuals, zero beyond 6 median absolute residuals; 5 rounds
+            for _ in 0..5 {
+                let res: Vec<f64> = v.iter().zip(&ys).map(|(a, b)| a - b).collect();
+                let mad = median(&not_nan(&res.iter().map(|r| r.abs()).collect::<Vec<_>>()));
+                if mad.is_nan() || mad <= 0.0 {
+                    break;
+                }
+                rw = res.iter().map(|r| if r.is_nan() { 0.0 } else { let u = r / (6.0 * mad); if u.abs() < 1.0 { (1.0 - u * u).powi(2) } else { 0.0 } }).collect();
+                ys = pass(v, &rw);
+            }
+        }
+        ys
     });
     let mut res = vec![num(out)];
     if nargout > 1 {
@@ -432,6 +459,104 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
         if before != after {
             res[1] = num(Matrix::row_vec(vec![before as f64, after as f64]));
         }
+    }
+    Ok(res)
+}
+
+// ---------------------------------------------------------------- resample
+
+fn resample(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let x = mat(&a, 0)?;
+    let whole = |i: usize, what: &str| -> Result<u64> {
+        let v = arg(&a, i).map_err(|_| Error::msg("resample(x, p, q) needs p and q"))?.as_scalar()?;
+        if v >= 1.0 && v.fract() == 0.0 && v < 1e9 {
+            Ok(v as u64)
+        } else {
+            Err(Error::msg(format!("resample: {what} must be a positive whole number")))
+        }
+    };
+    let (mut p, mut q) = (whole(1, "p")?, whole(2, "q")?);
+    let g = {
+        let (mut a, mut b) = (p, q);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    p /= g;
+    q /= g;
+    let pqmax = p.max(q) as f64;
+    // the filter: given, or designed
+    let given = a.get(3).map(|v| v.to_matrix()).transpose()?.filter(|m| m.numel() > 1);
+    let h: Vec<f64> = match given {
+        Some(b) => b.data,
+        None => {
+            let n = a.get(3).map_or(Ok(10.0), |v| v.as_scalar())?;
+            let beta = a.get(4).map_or(Ok(5.0), |v| v.as_scalar())?;
+            if !(n >= 0.0 && n.fract() == 0.0) {
+                return Err(Error::msg("resample: n must be a whole number ≥ 0"));
+            }
+            if n == 0.0 {
+                // no filter: a single tap
+                vec![p as f64]
+            } else {
+                let len = 2 * (n as usize) * (pqmax as usize) + 1;
+                let fc = 1.0 / (2.0 * pqmax);
+                let mid = (len - 1) as f64 / 2.0;
+                let i0b = crate::stats::special::besseli(0.0, beta);
+                let mut h: Vec<f64> = (0..len)
+                    .map(|i| {
+                        let m = i as f64 - mid;
+                        let z = 2.0 * fc * m;
+                        let ideal = if m == 0.0 { 2.0 * fc } else { (std::f64::consts::PI * z).sin() / (std::f64::consts::PI * m) };
+                        let r = 2.0 * i as f64 / (len - 1) as f64 - 1.0;
+                        ideal * crate::stats::special::besseli(0.0, beta * (1.0 - r * r).max(0.0).sqrt()) / i0b
+                    })
+                    .collect();
+                let s: f64 = h.iter().sum();
+                for v in &mut h {
+                    *v *= p as f64 / s;
+                }
+                h
+            }
+        }
+    };
+    let filter = h.clone();
+    let row = x.rows == 1 && x.cols > 1;
+    let (lx, ncol) = if row || x.is_empty() { (x.numel(), 1) } else { (x.rows, x.numel() / x.rows.max(1)) };
+    let (pu, qu) = (p as usize, q as usize);
+    let mut lhalf = (h.len() - 1) / 2;
+    // delay the output so that downsampling hits the centre tap
+    let nz = qu - lhalf % qu;
+    let mut hh = vec![0.0; nz];
+    hh.extend_from_slice(&h);
+    lhalf += nz;
+    let delay = lhalf / qu;
+    let ly = (lx * pu).div_ceil(qu);
+    let mut nz1 = 0;
+    while ((lx.saturating_sub(1)) * pu + hh.len() + nz1).div_ceil(qu) < ly + delay {
+        nz1 += 1;
+    }
+    hh.extend(std::iter::repeat_n(0.0, nz1));
+    let mut out = Vec::with_capacity(ly * ncol);
+    for c in 0..ncol {
+        let col = &x.data[c * lx..(c + 1) * lx];
+        for k in delay..delay + ly {
+            // y(k) = Σ_m x(m) h(k q − m p)
+            let n = k * qu;
+            let mut acc = 0.0;
+            let mut m = n.saturating_sub(hh.len() - 1).div_ceil(pu);
+            while m < lx && m * pu <= n {
+                acc += col[m] * hh[n - m * pu];
+                m += 1;
+            }
+            out.push(acc);
+        }
+    }
+    let y = if row { Matrix::row_vec(out) } else { Matrix::new(ly, ncol, out) };
+    let mut res = vec![num(y)];
+    if nargout > 1 {
+        res.push(num(Matrix::col_vec(filter)));
     }
     Ok(res)
 }
@@ -452,23 +577,31 @@ fn find_outliers(a: &[Value], m: &Matrix, from: usize) -> Result<Outliers> {
     let mut window = None;
     let mut dim = None;
     let mut factor = None;
+    let mut max_out: Option<usize> = None;
     let mut i = from;
     while i < a.len() {
         match lower_text(&a[i]) {
             Some(s) => match s.as_str() {
-                "median" | "mean" | "quartiles" | "grubbs" => method = s,
+                "median" | "mean" | "quartiles" | "grubbs" | "gesd" => method = s,
                 "movmedian" | "movmean" => {
                     method = s;
                     let v = a.get(i + 1).ok_or_else(|| Error::msg(format!("\"{}\" needs a window", method)))?;
                     window = Some(window_of(v)?);
                     i += 1;
                 }
-                "gesd" => return Err(Error::msg("isoutlier: the method \"gesd\" is not supported yet").hint("use \"grubbs\", \"median\", \"mean\" or \"quartiles\"")),
                 "thresholdfactor" => {
                     factor = Some(arg(a, i + 1)?.as_scalar()?);
                     i += 1;
                 }
-                "samplepoints" | "maxnumoutliers" => {
+                "maxnumoutliers" => {
+                    let v = arg(a, i + 1)?.as_scalar()?;
+                    if !(v >= 1.0 && v.fract() == 0.0) {
+                        return Err(Error::msg("isoutlier: \"MaxNumOutliers\" must be a positive whole number"));
+                    }
+                    max_out = Some(v as usize);
+                    i += 1;
+                }
+                "samplepoints" => {
                     return Err(Error::msg(format!("isoutlier: the option \"{s}\" is not supported yet")));
                 }
                 other => return Err(Error::msg(format!("unknown outlier method or option \"{other}\""))),
@@ -483,7 +616,7 @@ fn find_outliers(a: &[Value], m: &Matrix, from: usize) -> Result<Outliers> {
     let c = -1.0 / (std::f64::consts::SQRT_2 * erfcinv(1.5));
     let k = factor.unwrap_or(match method.as_str() {
         "quartiles" => 1.5,
-        "grubbs" => 0.05,
+        "grubbs" | "gesd" => 0.05,
         _ => 3.0,
     });
     let bounds = |v: &[f64]| -> (f64, f64, f64) {
@@ -512,6 +645,39 @@ fn find_outliers(a: &[Value], m: &Matrix, from: usize) -> Result<Outliers> {
     let tf = map_lines(m, dim, len, |v| {
         let n = v.len();
         let mut flags = vec![0.0; n];
+        if method == "gesd" {
+            // Rosner's generalized extreme Studentized deviate test
+            let mut left: Vec<usize> = (0..n).filter(|&i| !v[i].is_nan()).collect();
+            let r = max_out.unwrap_or(((left.len() as f64) * 0.1).ceil() as usize).min(left.len().saturating_sub(2));
+            let lambda = |m: f64| {
+                let t = crate::stats::dist_tinv(1.0 - k / (2.0 * m), m - 2.0);
+                (m - 1.0) * t / ((m - 2.0 + t * t) * m).sqrt()
+            };
+            let mut removed = Vec::new();
+            let mut steps = Vec::new();
+            for _ in 0..=r {
+                if left.len() < 3 {
+                    break;
+                }
+                let w: Vec<f64> = left.iter().map(|&i| v[i]).collect();
+                let (mu, sd) = (mean(&w), std_dev(&w));
+                let (far, g) = left.iter().enumerate().map(|(j, &i)| (j, (v[i] - mu).abs())).fold((0, -1.0), |b, c| if c.1 > b.1 { c } else { b });
+                let lam = lambda(w.len() as f64);
+                steps.push((if sd > 0.0 { g / sd } else { 0.0 }, lam, mu, sd));
+                removed.push(left[far]);
+                left.remove(far);
+            }
+            // the number of outliers: the last step whose statistic passes its critical value
+            let nout = (0..steps.len().min(r)).rev().find(|&i| steps[i].0 > steps[i].1).map_or(0, |i| i + 1);
+            for &i in &removed[..nout] {
+                flags[i] = 1.0;
+            }
+            let limits = steps.get(nout).map_or((f64::NAN, f64::NAN, f64::NAN), |&(_, lam, mu, sd)| (mu - lam * sd, mu + lam * sd, mu));
+            lower.push(limits.0);
+            upper.push(limits.1);
+            center.push(limits.2);
+            return flags;
+        }
         if method == "grubbs" {
             let mut left: Vec<usize> = (0..n).filter(|&i| !v[i].is_nan()).collect();
             let mut limits = (f64::NAN, f64::NAN, f64::NAN);
@@ -995,58 +1161,6 @@ fn mvnpdf(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
 
 // ---------------------------------------------------------------- griddata
 
-/// Delaunay triangles of the points (Bowyer–Watson), as index triples.
-pub(crate) fn delaunay(px: &[f64], py: &[f64]) -> Vec<[usize; 3]> {
-    let n = px.len();
-    if n < 3 {
-        return Vec::new();
-    }
-    let (minx, maxx) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
-    let (miny, maxy) = py.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &y| (a.min(y), b.max(y)));
-    let span = (maxx - minx).max(maxy - miny).max(1e-12);
-    let (cx, cy) = ((minx + maxx) / 2.0, (miny + maxy) / 2.0);
-    let mut xs = px.to_vec();
-    let mut ys = py.to_vec();
-    // a triangle around everything
-    xs.extend([cx - 40.0 * span, cx + 40.0 * span, cx]);
-    ys.extend([cy - 30.0 * span, cy - 30.0 * span, cy + 40.0 * span]);
-    let mut tris: Vec<[usize; 3]> = vec![[n, n + 1, n + 2]];
-    let in_circle = |t: &[usize; 3], x: f64, y: f64, xs: &[f64], ys: &[f64]| -> bool {
-        let (ax, ay) = (xs[t[0]] - x, ys[t[0]] - y);
-        let (bx, by) = (xs[t[1]] - x, ys[t[1]] - y);
-        let (cx, cy) = (xs[t[2]] - x, ys[t[2]] - y);
-        let det = (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay) + (cx * cx + cy * cy) * (ax * by - bx * ay);
-        let orient = (xs[t[1]] - xs[t[0]]) * (ys[t[2]] - ys[t[0]]) - (xs[t[2]] - xs[t[0]]) * (ys[t[1]] - ys[t[0]]);
-        if orient > 0.0 { det > 0.0 } else { det < 0.0 }
-    };
-    for p in 0..n {
-        let (x, y) = (xs[p], ys[p]);
-        let (bad, good): (Vec<[usize; 3]>, Vec<[usize; 3]>) = tris.iter().partition(|t| in_circle(t, x, y, &xs, &ys));
-        // the boundary of the hole: edges of exactly one bad triangle
-        let mut edges: Vec<(usize, usize)> = Vec::new();
-        for t in &bad {
-            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                if let Some(k) = edges.iter().position(|&(c, d)| (c == b && d == a) || (c == a && d == b)) {
-                    edges.swap_remove(k);
-                } else {
-                    edges.push((a, b));
-                }
-            }
-        }
-        tris = good;
-        for (a, b) in edges {
-            tris.push([a, b, p]);
-        }
-    }
-    tris.retain(|t| t.iter().all(|&v| v < n));
-    // drop slivers of collinear points
-    tris.retain(|t| {
-        let area = (xs[t[1]] - xs[t[0]]) * (ys[t[2]] - ys[t[0]]) - (xs[t[2]] - xs[t[0]]) * (ys[t[1]] - ys[t[0]]);
-        area.abs() > 1e-12 * span * span
-    });
-    tris
-}
-
 fn griddata(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     let x = mat(&a, 0)?.data;
     let y = mat(&a, 1)?.data;
@@ -1071,50 +1185,14 @@ fn griddata(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> 
         None => "linear".to_string(),
         Some(m) => lower_text(m).ok_or_else(|| Error::msg("griddata: the method is text"))?,
     };
-    // merge repeated points, averaging their values
-    let mut pts: Vec<(f64, f64, f64, f64)> = Vec::new();
-    for i in 0..x.len() {
-        if !(x[i].is_finite() && y[i].is_finite()) {
-            continue;
-        }
-        match pts.iter_mut().find(|p| p.0 == x[i] && p.1 == y[i]) {
-            Some(p) => {
-                p.2 += v[i];
-                p.3 += 1.0;
-            }
-            None => pts.push((x[i], y[i], v[i], 1.0)),
-        }
-    }
-    let px: Vec<f64> = pts.iter().map(|p| p.0).collect();
-    let py: Vec<f64> = pts.iter().map(|p| p.1).collect();
-    let pv: Vec<f64> = pts.iter().map(|p| p.2 / p.3).collect();
+    // repeated points are merged, their values averaged
+    let (px, py, pv) = crate::scattered::unique_points(&x, &y, &v);
     let mut out = xq.clone();
     match method.as_str() {
-        "linear" => {
-            let tris = delaunay(&px, &py);
-            for e in 0..xq.numel() {
-                let (qx, qy) = (xq.data[e], yq.data[e]);
-                out.data[e] = f64::NAN;
-                for t in &tris {
-                    let (x1, y1, x2, y2, x3, y3) = (px[t[0]], py[t[0]], px[t[1]], py[t[1]], px[t[2]], py[t[2]]);
-                    let det = (y2 - y3) * (x1 - x3) + (x3 - x2) * (y1 - y3);
-                    let l1 = ((y2 - y3) * (qx - x3) + (x3 - x2) * (qy - y3)) / det;
-                    let l2 = ((y3 - y1) * (qx - x3) + (x1 - x3) * (qy - y3)) / det;
-                    let l3 = 1.0 - l1 - l2;
-                    let tol = -1e-12;
-                    if l1 >= tol && l2 >= tol && l3 >= tol {
-                        out.data[e] = l1 * pv[t[0]] + l2 * pv[t[1]] + l3 * pv[t[2]];
-                        break;
-                    }
-                }
-            }
-        }
-        "nearest" => {
-            for e in 0..xq.numel() {
-                let (qx, qy) = (xq.data[e], yq.data[e]);
-                let best = (0..px.len()).min_by(|&i, &j| ((px[i] - qx).powi(2) + (py[i] - qy).powi(2)).total_cmp(&((px[j] - qx).powi(2) + (py[j] - qy).powi(2))));
-                out.data[e] = best.map_or(f64::NAN, |i| pv[i]);
-            }
+        "linear" | "natural" | "cubic" | "nearest" => {
+            // NaN outside the convex hull, as MATLAB's griddata
+            let tri = crate::scattered::Tri2::new(px, py);
+            out.data = crate::scattered::interpolate(&tri, &pv, None, &method, "none", &xq.data, &yq.data);
         }
         "v4" => {
             // Sandwell's biharmonic spline: Green's function r² (ln r − 1)
@@ -1132,10 +1210,7 @@ fn griddata(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> 
                 out.data[e] = (0..n).map(|i| w.data[i] * g(((qx - px[i]).powi(2) + (qy - py[i]).powi(2)).sqrt())).sum();
             }
         }
-        "natural" | "cubic" => {
-            return Err(Error::msg(format!("griddata: the method \"{method}\" is not supported yet")).hint("use \"linear\", \"nearest\" or \"v4\""));
-        }
-        m => return Err(Error::msg(format!("unknown griddata method \"{m}\"")).hint("use \"linear\", \"nearest\" or \"v4\"")),
+        m => return Err(Error::msg(format!("unknown griddata method \"{m}\"")).hint("use \"linear\", \"natural\", \"cubic\", \"nearest\" or \"v4\"")),
     }
     Ok(vec![num(out)])
 }
@@ -1218,17 +1293,23 @@ fn stdr_inv(p: f64, k: f64, df: f64) -> f64 {
 
 fn multcompare(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
     let Value::Struct(st) = arg(&a, 0)? else {
-        return Err(Error::msg("multcompare(stats) needs the stats struct of anova1").hint("[p, tbl, stats] = anova1(y, group, \"off\"); c = multcompare(stats)"));
+        return Err(Error::msg("multcompare(stats) needs the stats struct of anova1 or kruskalwallis").hint("[p, tbl, stats] = anova1(y, group, \"off\"); c = multcompare(stats)"));
     };
     let field = |name: &str| st.get(0, name).cloned().ok_or_else(|| Error::msg(format!("multcompare: stats has no field \"{name}\"")));
     let source = field("source")?.text().unwrap_or("").to_string();
-    if source != "anova1" {
-        return Err(Error::msg(format!("multcompare: stats from \"{source}\" is not supported yet")).hint("use the stats of anova1"));
-    }
-    let means = field("means")?.to_matrix()?.data;
-    let ns = field("n")?.to_matrix()?.data;
-    let df = field("df")?.as_scalar()?;
-    let s = field("s")?.as_scalar()?;
+    // group estimates, their counts, the error variance and its degrees of freedom
+    let (means, ns, s, df) = match source.as_str() {
+        "anova1" => (field("means")?.to_matrix()?.data, field("n")?.to_matrix()?.data, field("s")?.as_scalar()?, field("df")?.as_scalar()?),
+        "kruskalwallis" => {
+            // mean ranks, with the variance of the ranks (corrected for ties) and normal quantiles
+            let ns = field("n")?.to_matrix()?.data;
+            let sumt = st.get(0, "sumt").map_or(Ok(0.0), |v| v.as_scalar())?;
+            let nn: f64 = ns.iter().sum();
+            let mse = nn * (nn + 1.0) / 12.0 - sumt / (12.0 * (nn - 1.0));
+            (field("meanranks")?.to_matrix()?.data, ns, mse.sqrt(), f64::INFINITY)
+        }
+        _ => return Err(Error::msg(format!("multcompare: stats from \"{source}\" is not supported yet")).hint("use the stats of anova1 or kruskalwallis")),
+    };
     let gnames = field("gnames")?;
     let opts = options(&a, 1, &["Alpha", "CriticalValueType", "Display", "Ctype", "Dimension", "Estimate"])?;
     let alpha = find_opt(&opts, "alpha").map_or(Ok(0.05), |v| v.as_scalar())?;
@@ -1238,8 +1319,8 @@ fn multcompare(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
     let ctype = find_opt(&opts, "criticalvaluetype").or_else(|| find_opt(&opts, "ctype")).and_then(lower_text).unwrap_or_else(|| "tukey-kramer".into());
     let k = means.len();
     let npairs = (k * (k - 1) / 2) as f64;
-    let tcdf = crate::stats::dist_tcdf;
-    let tinv = crate::stats::dist_tinv;
+    let tcdf = |t: f64, df: f64| if df.is_finite() { crate::stats::dist_tcdf(t, df) } else { 0.5 * erfc(-t / std::f64::consts::SQRT_2) };
+    let tinv = |p: f64, df: f64| if df.is_finite() { crate::stats::dist_tinv(p, df) } else { -std::f64::consts::SQRT_2 * erfcinv(2.0 * p) };
     let crit = match ctype.as_str() {
         "tukey-kramer" | "hsd" => stdr_inv(1.0 - alpha, k as f64, df) / std::f64::consts::SQRT_2,
         "bonferroni" => tinv(1.0 - alpha / (2.0 * npairs), df),
@@ -1290,12 +1371,6 @@ mod tests {
         let t: f64 = 2.5;
         let p = 1.0 - stdr_cdf(std::f64::consts::SQRT_2 * t, 2.0, 7.0);
         assert!((p - 2.0 * (1.0 - crate::stats::dist_tcdf(t, 7.0))).abs() < 1e-9, "{p}");
-    }
-
-    #[test]
-    fn delaunay_of_a_square_has_two_triangles() {
-        let t = delaunay(&[0.0, 1.0, 0.0, 1.0, 0.5], &[0.0, 0.0, 1.0, 1.0, 0.5]);
-        assert_eq!(t.len(), 4);
     }
 }
 

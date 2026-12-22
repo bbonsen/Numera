@@ -271,6 +271,34 @@ impl Dt {
     }
 }
 
+/// The Delaunay triangulation of scattered points (for `delaunay`, `griddata` and
+/// `scatteredInterpolant`): counter-clockwise index triples into `pts`. The points must not
+/// repeat; collinear points give no triangles.
+pub fn triangulate(pts: &[Pt]) -> Vec<[usize; 3]> {
+    if pts.len() < 3 {
+        return Vec::new();
+    }
+    let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for p in pts {
+        x0 = x0.min(p.0);
+        x1 = x1.max(p.0);
+        y0 = y0.min(p.1);
+        y1 = y1.max(p.1);
+    }
+    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let scale = ((x1 - x0).max(y1 - y0) / 2.0).max(1e-300);
+    let mut dt = Dt::new();
+    for p in pts {
+        dt.insert(((p.0 - cx) / scale, (p.1 - cy) / scale));
+    }
+    dt.tris
+        .iter()
+        .filter(|t| t.alive && t.v.iter().all(|&v| v >= 3))
+        .filter(|t| orient(dt.p[t.v[0]], dt.p[t.v[1]], dt.p[t.v[2]]) > 1e-13)
+        .map(|t| [t.v[0] - 3, t.v[1] - 3, t.v[2] - 3])
+        .collect()
+}
+
 /// Generate a mesh with edges no longer than `hmax` (order 1).
 pub fn generate(g: &Geometry, hmax: f64) -> Result<Mesh> {
     if !(hmax > 0.0 && hmax.is_finite()) {
