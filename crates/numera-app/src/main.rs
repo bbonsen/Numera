@@ -7,7 +7,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod quit;
 mod updates;
+mod window_menu;
 
 use numera_kernel::Kernel;
 use serde_json::Value as Json;
@@ -259,7 +261,9 @@ async fn show_figure(
         }
         w.build().map(|_| ())
     };
-    show().map_err(|e| e.to_string())
+    let shown = show().map_err(|e| e.to_string());
+    window_menu::refresh(&app); // a new plot window or a new title
+    shown
 }
 
 /// Menu item ids starting with this are file commands; the rest of the id is the command for
@@ -431,6 +435,9 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         None => menu.insert(&Submenu::with_items(app, "File", true, &file_items)?, 0)?,
     }
     app.manage(RecentMenu(recent));
+    if let Some(w) = window_menu::WindowMenu::replace(app, &menu)? {
+        app.manage(w);
+    }
     Ok(menu)
 }
 
@@ -471,12 +478,19 @@ fn main() {
         .menu(build_menu)
         // Plot windows do not outlive the main window.
         .on_window_event(|window, event| {
+            if window.label().starts_with(FIGURE_PREFIX) && matches!(event, tauri::WindowEvent::Destroyed) {
+                window_menu::refresh(window.app_handle());
+            }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                quit::ending();
                 window.app_handle().exit(0);
             }
         })
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
+            if window_menu::chosen(app, id) {
+                return;
+            }
             let in_model = app.get_webview_window(MODEL_WINDOW).is_some_and(|w| w.is_focused().unwrap_or(false));
             // Save in the block diagram's window saves the diagram.
             if let (true, Some(cmd @ ("save" | "save-as"))) = (in_model, id.strip_prefix(FILE_PREFIX)) {
@@ -512,12 +526,13 @@ fn main() {
         .manage(OpenedFiles::default())
         .manage(updates::Pending::default())
         .setup(|app| {
+            quit::install(app.handle()); // Dock ▸ Quit and logout ask about unsaved work (macOS)
             // Windows and Linux pass the files to open as arguments
             let args: Vec<String> = std::env::args().collect();
             queue_opened(app.handle(), launch_files(&args, &std::env::current_dir().unwrap_or_default()));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![kernel, open_external, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window, take_opened_files, updates::update_check, updates::update_download, updates::update_install, updates::update_support])
+        .invoke_handler(tauri::generate_handler![kernel, open_external, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window, take_opened_files, quit::set_unsaved, window_menu::set_window_menu, updates::update_check, updates::update_download, updates::update_install, updates::update_support])
         .build(tauri::generate_context!())
         .expect("error while starting Numera")
         .run(|_app, _event| {

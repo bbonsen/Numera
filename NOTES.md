@@ -110,7 +110,12 @@ Only one copy of the app runs: opening a file while it runs (a double-click, or
 `numera-app file.nm`) hands the file to the running app and brings its window to the front.
 The open notebooks and scripts, the open block diagrams and the simulation view, and the main
 window's place, size and maximized state come back at the next start (`ui/session.js`, kept
-every few seconds, so also after a crash or a quit from the Dock).
+every second, so also after a crash). Quitting with unsaved work asks first, from ⌘Q, the Dock
+or a logout alike (macOS: `crates/numera-app/src/quit.rs`; a logout or shutdown stops there, as
+it does for any app with unsaved documents). The Window menu lists the open notebooks and
+scripts, block diagrams and plot windows; choosing one brings it to the front
+(`window_menu.rs`, `ui/window-menu.js`). On macOS it lacks the system's tiling items: the system
+adds those to the Window menu in a way the menu library cannot update around.
 
 ### Desktop app
 

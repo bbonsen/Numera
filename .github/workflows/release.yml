@@ -277,6 +277,46 @@ jobs:
           includeUpdaterJson: false
           args: --target ${{ matrix.target }} ${{ env.NUMERA_TAURI_ARGS }} -- --locked
 
+      # The document icons come from files of our own beside tauri.conf.json (Info.plist and
+      # tauri.<os>.conf.json, bundle/): make sure each installer really holds them.
+      - name: Check the document icons are bundled
+        shell: bash
+        run: |
+          shopt -s nullglob
+          fail=0
+          need() { # need <what> <listing> <name>...
+            local what=$1 list=$2; shift 2
+            for f in "$@"; do
+              if grep -qF -- "$f" <<<"$list"; then :; else echo "::error::$what lacks $f"; fail=1; fi
+            done
+          }
+          exts=(nmd nm nsim nblock fmu)
+          case "$RUNNER_OS" in
+            macOS)
+              for app in "$BUNDLE"/macos/*.app; do
+                need "$(basename "$app")" "$(ls "$app/Contents/Resources")" "${exts[@]/%/.icns}" mo.icns
+                need "$(basename "$app") Info.plist" "$(plutil -p "$app/Contents/Info.plist")" CFBundleTypeIconFile UTTypeIconFile
+              done ;;
+            Windows)
+              for exe in "$BUNDLE"/nsis/*.exe; do
+                need "$(basename "$exe")" "$(7z l "$exe")" "${exts[@]/%/.ico}"
+              done
+              echo "::notice::The MSI gets the .ico files but not the per-type icons (only the NSIS installer runs bundle/windows-hooks.nsh)." ;;
+            Linux)
+              for deb in "$BUNDLE"/deb/*.deb; do
+                need "$(basename "$deb")" "$(dpkg-deb -c "$deb"; dpkg-deb -I "$deb" postinst)" usr/share/mime/packages/numera.xml mimetypes/application-x-numera-sim.png update-mime-database
+              done
+              if command -v rpm >/dev/null; then
+                for r in "$BUNDLE"/rpm/*.rpm; do
+                  need "$(basename "$r")" "$(rpm -qlp "$r"; rpm -qp --scripts "$r")" /usr/share/mime/packages/numera.xml update-mime-database
+                done
+              else
+                echo "::notice::rpm is not installed on this runner: the .rpm's files were not listed"
+              fi ;;
+          esac
+          [[ $fail == 0 ]] && echo "Document icons are in every installer of ${{ matrix.name }}."
+          exit $fail
+
       - name: Check the updater signatures
         if: env.HAS_UPDATER_KEY == 'true'
         shell: bash
