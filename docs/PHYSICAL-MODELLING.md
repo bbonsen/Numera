@@ -778,6 +778,34 @@ Standard Library components that Numera has and writes the JSON of a `.nsim` mod
 - **FMU export** of a Numera model has been there since M9's first round (FMI 2 and 3,
   Co-Simulation and Model Exchange, from the generated C: `numera fmu`, the Simulation menu).
 
+### Reference FMUs as checked
+
+With the user's OK the Modelica Association's Reference FMUs (release v0.0.42,
+`Reference-FMUs.zip`, its SHA-256 as published) were run through the FMU block.
+`crates/numera-sim/tests/reference_fmus.rs` reads them from `NUMERA_REFERENCE_FMUS` (the
+unpacked release) and passes without checking anything when it is not set; the FMUs are not
+in the repository.
+
+- **Co-Simulation** (FMI 2 and 3: BouncingBall, Dahlquist, VanDerPol, Stair, Feedthrough,
+  Resource) equals the results shipped in each FMU (`extra/org.fmi-standard.fmi-ls-ref/*_out.csv`,
+  the default experiment) to 1e-9 of the signal's size; in practice to round-off.
+- **Model Exchange**: the shipped results are the FMUs' own fixed-step Euler, so ME is checked
+  against the equations: Dahlquist e^(−t) to 1e-8, Van der Pol against a fine RK4 to 1e-6, the
+  bouncing ball against its flights (h to 1e-6, v to 1e-5, the ball coming to rest); Stair,
+  Feedthrough and Resource equal the shipped results.
+- **Refused by name**: StateSpace (FMI 3 array variables) and Clocks (Scheduled Execution only).
+  Roberts (a DAE over 1e-5 … 1e8 with log-spaced output) is not compared.
+- **Fixed**: an FMI 2 FMU for Apple silicon keeps its binary in `binaries/aarch64-darwin`, not
+  FMI 2's `darwin64`: both are looked in. An FMU that asks to end the simulation
+  (terminateSimulation; FMI 2 co-simulation: `fmi2Discard`, then `fmi2GetBooleanStatus(
+  fmi2Terminated)`) is no longer an error: its outputs at the end are read once, then it is not
+  called again and they hold. Discrete Real inputs (`variability="discrete"`) of a
+  Model Exchange FMU are set only in event mode, like Integer and Boolean ones (a change is an
+  event). FMI 3 arrays and Scheduled Execution get clear messages.
+- **Not done**: the FMU Compliance Checker (modelica-tools, 2.0.4, FMI 1 and 2 only) publishes
+  binaries for Linux and Windows only; its source needs the FMI Library's sources and cmake,
+  which were outside what was approved, so Numera's exported FMUs have not been run through it.
+
 ### Networks across subsystems as built
 
 - **Simulator**: `BlockKind::ConnectionPort` and `links` on `Subsystem` (and on library blocks,

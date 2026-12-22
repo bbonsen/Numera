@@ -47,6 +47,11 @@ pub struct Var {
     pub derivative: Option<u32>,
     /// `variability="fixed"` or `"constant"`: it cannot change after initialization.
     pub fixed: bool,
+    /// `variability="discrete"`: it changes only at events (a Model Exchange FMU takes such an
+    /// input only in event mode).
+    pub discrete: bool,
+    /// FMI 3: an array (it has `<Dimension>`s).
+    pub array: bool,
 }
 
 /// One interface (`CoSimulation` or `ModelExchange`).
@@ -204,6 +209,11 @@ impl Desc {
                     v.derivative = attr(&e, "derivative").and_then(|s| s.parse().ok());
                     d.vars.push(v);
                 }
+                "Dimension" if d.version == Version::V3 && section.is_empty() => {
+                    if let Some(v) = d.vars.last_mut() {
+                        v.array = true;
+                    }
+                }
                 "ModelStructure" => section = "structure".into(),
                 "Outputs" | "Derivatives" | "InitialUnknowns" => section = name.clone(),
                 "Unknown" => {
@@ -243,6 +253,9 @@ impl Desc {
             }
         }
         if d.cs.is_none() && d.me.is_none() {
+            if xml.contains("<ScheduledExecution") {
+                return Err("the FMU has only the Scheduled Execution interface (clocks), which Numera does not run: it runs Co-Simulation and Model Exchange".into());
+            }
             return Err(bad(&"neither CoSimulation nor ModelExchange"));
         }
         Ok(d)
@@ -278,7 +291,8 @@ fn var_of(e: &BytesStart, _v3: bool) -> Result<Var, String> {
         _ => Causality::Other,
     };
     let fixed = matches!(attr(e, "variability").as_deref(), Some("fixed" | "constant"));
-    Ok(Var { name, vr, causality, real: false, kind: Kind::Other, start: None, description: attr(e, "description").unwrap_or_default(), derivative: None, fixed })
+    let discrete = attr(e, "variability").as_deref() == Some("discrete");
+    Ok(Var { name, vr, causality, real: false, kind: Kind::Other, start: None, description: attr(e, "description").unwrap_or_default(), derivative: None, fixed, discrete, array: false })
 }
 
 #[cfg(test)]

@@ -1,0 +1,224 @@
+//! The Modelica Association's Reference FMUs, imported and simulated, against the results the
+//! release ships with them (`extra/org.fmi-standard.fmi-ls-ref/<Model>_out.csv`, the default
+//! experiment run by the FMU's own co-simulation, fixed-step Euler inside).
+//!
+//! The FMUs are not in the repository: set `NUMERA_REFERENCE_FMUS` to the unpacked release
+//! (the folder with `2.0/` and `3.0/`). Without it the test passes without checking anything.
+
+use numera_sim::*;
+use std::path::{Path, PathBuf};
+
+fn folder() -> Option<PathBuf> {
+    let d = PathBuf::from(std::env::var_os("NUMERA_REFERENCE_FMUS")?);
+    d.join("3.0").is_dir().then_some(d)
+}
+
+/// The reference result in the FMU: column names and rows (booleans as 0/1; strings and
+/// binaries as NaN, not compared).
+fn reference(fmu: &Path, model: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
+    let out = std::process::Command::new("unzip").arg("-p").arg(fmu).arg(format!("extra/org.fmi-standard.fmi-ls-ref/{model}_out.csv")).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut lines = text.lines();
+    let head: Vec<String> = lines.next()?.split(',').map(str::to_string).collect();
+    let rows = lines
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            l.split(',')
+                .map(|c| match c {
+                    "true" => 1.0,
+                    "false" => 0.0,
+                    c => c.parse().unwrap_or(f64::NAN),
+                })
+                .collect()
+        })
+        .collect();
+    Some((head, rows))
+}
+
+/// Simulate `fmu` through `interface` and return, for each compared column, the largest
+/// difference from the reference at the reference's times (an event time, listed twice in
+/// the reference, matches either value).
+fn compare(fmu: &Path, model: &str, me: bool) -> Result<Vec<(String, f64, f64)>, String> {
+    let (head, rows) = reference(fmu, model).ok_or("no reference result")?;
+    let mut json = fmu::host_model(fmu)?;
+    json["blocks"][0]["interface"] = serde_json::json!(if me { "me" } else { "cs" });
+    json["solver"] = serde_json::json!(if me { "dopri45" } else { "rk4" });
+    json["rtol"] = serde_json::json!(1e-8);
+    json["atol"] = serde_json::json!(1e-10);
+    // the reference's output interval
+    let times: Vec<f64> = rows.iter().map(|r| r[0]).collect();
+    let step = times.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 1e-12).fold(f64::INFINITY, f64::min);
+    // the experiment's step (host_model's dt) when it has one, else the reference's interval
+    // (rounded: its times are sums, 0.6000000000000001)
+    let has_step = std::process::Command::new("unzip").arg("-p").arg(fmu).arg("modelDescription.xml").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("stepSize="));
+    if !has_step && step.is_finite() {
+        json["dt"] = serde_json::json!(format!("{step:.9e}").parse::<f64>().unwrap());
+    }
+    json["t_end"] = serde_json::json!(*times.last().unwrap());
+    let r = simulate(&prepare_model(&json, None, None).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (c, name) in head.iter().enumerate().skip(1) {
+        let id: String = name.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' { ch } else { '_' }).collect();
+        let Some(sig) = r.signals.get(&id) else { continue };
+        if rows.iter().all(|row| row[c].is_nan()) {
+            continue;
+        }
+        let scale = rows.iter().map(|row| row[c].abs()).filter(|v| v.is_finite()).fold(1.0, f64::max);
+        // each reference row against Numera's samples at its time (an event time has two
+        // of each, before and after)
+        let mut worst = 0.0f64;
+        for row in &rows {
+            let (t, v) = (row[0], row[c]);
+            if v.is_nan() {
+                continue;
+            }
+            let near: Vec<f64> = r.t.iter().zip(sig).filter(|(tk, _)| (**tk - t).abs() < 1e-9 * t.abs().max(1.0)).map(|(_, y)| *y).collect();
+            if near.is_empty() {
+                continue;
+            }
+            let d = near.iter().map(|y| (y - v).abs()).fold(f64::INFINITY, f64::min);
+            if d > worst && std::env::var_os("NUMERA_REFERENCE_DEBUG").is_some() {
+                eprintln!("  {name} at t = {t}: {near:?} vs {v}");
+            }
+            worst = worst.max(d);
+        }
+        out.push((name.clone(), worst, scale));
+    }
+    if out.is_empty() {
+        return Err(format!("no output compared (outputs: {:?})", r.signals.keys().collect::<Vec<_>>()));
+    }
+    Ok(out)
+}
+
+#[test]
+fn reference_fmus_match_their_results() {
+    let Some(dir) = folder() else {
+        eprintln!("NUMERA_REFERENCE_FMUS is not set: the Reference FMUs are not checked");
+        return;
+    };
+    let mut failures = Vec::new();
+    for v in ["2.0", "3.0"] {
+        for model in ["BouncingBall", "Dahlquist", "VanDerPol", "Stair", "Feedthrough", "Resource"] {
+            let fmu = dir.join(v).join(format!("{model}.fmu"));
+            // co-simulation runs the FMU's own steps: the same numbers; Model Exchange is
+            // compared here where the model has no continuous states to integrate differently
+            // (the others are checked against their equations below)
+            let mut runs = vec![false];
+            if matches!(model, "Stair" | "Feedthrough" | "Resource") {
+                runs.push(true);
+            }
+            for me in runs {
+                let what = format!("{v} {model} {}", if me { "ME" } else { "CS" });
+                match compare(&fmu, model, me) {
+                    Ok(cols) => {
+                        for (name, err, scale) in cols {
+                            eprintln!("{what}: {name} max difference {err:.3e}");
+                            if err > 1e-9 * scale {
+                                failures.push(format!("{what}: {name} differs by {err}"));
+                            }
+                        }
+                    }
+                    Err(e) => failures.push(format!("{what}: {e}")),
+                }
+            }
+        }
+    }
+    // arrays (StateSpace) and scheduled execution (Clocks) are refused, by name
+    for (model, says) in [("StateSpace", "array variables"), ("Clocks", "Scheduled Execution")] {
+        let fmu = dir.join("3.0").join(format!("{model}.fmu"));
+        match fmu::host_model(&fmu).and_then(|j| prepare_model(&j, None, None).map_err(|e| e.to_string())) {
+            Ok(_) => failures.push(format!("3.0 {model}: opened")),
+            Err(e) => {
+                eprintln!("3.0 {model}: {e}");
+                if !e.contains(says) {
+                    failures.push(format!("3.0 {model}: {e}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Run a Reference FMU through Model Exchange with a tight adaptive solver; its outputs.
+fn run_me(fmu: &Path, t_end: f64, dt: f64) -> SimResult {
+    let mut json = fmu::host_model(fmu).unwrap();
+    json["blocks"][0]["interface"] = serde_json::json!("me");
+    json["solver"] = serde_json::json!("dopri45");
+    json["rtol"] = serde_json::json!(1e-10);
+    json["atol"] = serde_json::json!(1e-12);
+    json["t_end"] = serde_json::json!(t_end);
+    json["dt"] = serde_json::json!(dt);
+    simulate(&prepare_model(&json, None, None).unwrap()).unwrap()
+}
+
+/// The reference results are the FMUs' own fixed-step Euler co-simulation, so Model Exchange is
+/// checked against the models' equations instead: Dahlquist x' = −x exactly, Van der Pol
+/// against a fine RK4 integration, the bouncing ball against its flights (g = −9.81,
+/// e = 0.7, h(0) = 1).
+#[test]
+fn reference_fmus_model_exchange_matches_exact_solutions() {
+    let Some(dir) = folder() else {
+        eprintln!("NUMERA_REFERENCE_FMUS is not set: the Reference FMUs are not checked");
+        return;
+    };
+    for v in ["2.0", "3.0"] {
+        let r = run_me(&dir.join(v).join("Dahlquist.fmu"), 10.0, 0.1);
+        for (k, &t) in r.t.iter().enumerate() {
+            assert!((r.signals["x"][k] - (-t).exp()).abs() < 1e-8, "{v} Dahlquist t = {t}");
+        }
+
+        let r = run_me(&dir.join(v).join("VanDerPol.fmu"), 20.0, 0.01);
+        let f = |x: [f64; 2]| [x[1], (1.0 - x[0] * x[0]) * x[1] - x[0]];
+        let (mut x, mut t) = ([2.0, 0.0], 0.0);
+        let mut worst = 0.0f64;
+        for (k, &tk) in r.t.iter().enumerate() {
+            while t < tk - 1e-12 {
+                let h = (tk - t).min(1e-4);
+                let k1 = f(x);
+                let k2 = f([x[0] + h / 2.0 * k1[0], x[1] + h / 2.0 * k1[1]]);
+                let k3 = f([x[0] + h / 2.0 * k2[0], x[1] + h / 2.0 * k2[1]]);
+                let k4 = f([x[0] + h * k3[0], x[1] + h * k3[1]]);
+                for i in 0..2 {
+                    x[i] += h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+                }
+                t += h;
+            }
+            worst = worst.max((r.signals["x0"][k] - x[0]).abs()).max((r.signals["x1"][k] - x[1]).abs());
+        }
+        assert!(worst < 1e-6, "{v} VanDerPol: {worst}");
+
+        // the bouncing ball's flights: bounce times and speeds after each bounce
+        let (g, e) = (9.81, 0.7);
+        let mut bounces = vec![(2.0f64 / g).sqrt()];
+        let mut speeds = vec![e * (2.0 * g).sqrt()];
+        while *speeds.last().unwrap() >= 0.1 && *bounces.last().unwrap() < 3.0 {
+            let (tb, vb) = (*bounces.last().unwrap(), *speeds.last().unwrap());
+            bounces.push(tb + 2.0 * vb / g);
+            speeds.push(e * vb);
+        }
+        let exact = |t: f64| -> Option<(f64, f64)> {
+            if t < bounces[0] {
+                return Some((1.0 - g * t * t / 2.0, -g * t));
+            }
+            let j = bounces.iter().rposition(|&tb| tb <= t)?;
+            if speeds[j] < 0.1 {
+                return Some((0.0, 0.0));
+            }
+            let s = t - bounces[j];
+            Some((speeds[j] * s - g * s * s / 2.0, speeds[j] - g * s))
+        };
+        let r = run_me(&dir.join(v).join("BouncingBall.fmu"), 3.0, 0.01);
+        let mut n = 0;
+        for (k, &t) in r.t.iter().enumerate() {
+            // samples at a bounce hold either side of it
+            if bounces.iter().any(|&tb| (t - tb).abs() < 1e-6) {
+                continue;
+            }
+            let (h, vel) = exact(t).unwrap();
+            assert!((r.signals["h"][k] - h).abs() < 1e-6, "{v} BouncingBall t = {t}: h {} vs {h}", r.signals["h"][k]);
+            assert!((r.signals["v"][k] - vel).abs() < 1e-5, "{v} BouncingBall t = {t}: v {} vs {vel}", r.signals["v"][k]);
+            n += 1;
+        }
+        assert!(n > 250);
+    }
+}

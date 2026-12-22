@@ -101,6 +101,11 @@ impl Fmu {
         unzip(file, &dir)?;
         let xml = std::fs::read_to_string(dir.join("modelDescription.xml")).map_err(|_| format!("`{}` has no modelDescription.xml: is it an FMU?", file.display()))?;
         let desc = Desc::parse(&xml)?;
+        let arrays: Vec<&str> = desc.vars.iter().filter(|v| v.array).map(|v| v.name.as_str()).collect();
+        if !arrays.is_empty() {
+            let more = if arrays.len() > 3 { format!(" and {} more", arrays.len() - 3) } else { String::new() };
+            return Err(format!("`{}` has array variables ({}{more}): Numera runs FMUs of scalar variables only", file.display(), arrays[..arrays.len().min(3)].join(", ")));
+        }
         let mut f = Fmu { inputs: Vec::new(), outputs: Vec::new(), cs_lib: None, me_lib: None, file: file.to_path_buf(), dir, desc };
         f.inputs = f.desc.of(Causality::Input).into_iter().filter(|&i| f.desc.vars[i].kind != Kind::Other).collect();
         f.outputs = f.desc.of(Causality::Output).into_iter().filter(|&i| f.desc.vars[i].kind != Kind::Other).collect();
@@ -126,7 +131,13 @@ impl Fmu {
 
     /// Where the binary of `ident` for this computer is, or which sources make it.
     fn binary(&self, ident: &str, sources2: &[String]) -> Binary {
-        let found = platform(self.desc.version).map(|plat| self.dir.join("binaries").join(plat).join(format!("{ident}.{}", lib_ext()))).filter(|p| p.exists());
+        // FMI 2 names only `darwin64`; FMUs for Apple silicon (the Reference FMUs, FMPy's) use
+        // FMI 3's `aarch64-darwin` there too
+        let mut plats: Vec<&str> = platform(self.desc.version).into_iter().collect();
+        if self.desc.version == Version::V2 && std::env::consts::OS == "macos" && std::env::consts::ARCH == "aarch64" {
+            plats.insert(0, "aarch64-darwin");
+        }
+        let found = plats.iter().map(|plat| self.dir.join("binaries").join(plat).join(format!("{ident}.{}", lib_ext()))).find(|p| p.exists());
         let sources = match self.desc.version {
             Version::V2 => sources2.to_vec(),
             Version::V3 => std::fs::read_to_string(self.dir.join("sources").join("buildDescription.xml")).map(|x| build_description_sources(&x, ident)).unwrap_or_default(),
@@ -282,6 +293,14 @@ pub struct Instance {
     /// Co-Simulation: the time the FMU has reached; Model Exchange: the time set last.
     pub time: f64,
     ins: Vec<(Kind, u32)>,
+    /// Which inputs change only at events (Integer, Boolean, discrete Real).
+    ins_discrete: Vec<bool>,
+    /// The time the FMU asked to end the simulation at: from then on it is not called again,
+    /// its outputs and states hold.
+    pub ended: Option<f64>,
+    last_out: Vec<f64>,
+    /// After the end, the outputs were read once more and hold.
+    out_frozen: bool,
     outs: Vec<(Kind, u32)>,
     nx: usize,
     /// Model Exchange events: the number of event indicators, their values at the last major
@@ -372,6 +391,7 @@ impl Instance {
             return Err(format!("the FMU could not be instantiated{}", if msgs.is_empty() { String::new() } else { format!(": {msgs}") }));
         }
         let ins = fmu.inputs.iter().map(|&i| (fmu.desc.vars[i].kind, fmu.desc.vars[i].vr)).collect();
+        let ins_discrete = fmu.inputs.iter().map(|&i| fmu.desc.vars[i].kind != Kind::Real || fmu.desc.vars[i].discrete).collect();
         let outs = fmu.outputs.iter().map(|&i| (fmu.desc.vars[i].kind, fmu.desc.vars[i].vr)).collect();
         let n_ind = if me { fmu.desc.n_event_indicators } else { 0 };
         let mut it = Instance {
@@ -380,6 +400,10 @@ impl Instance {
             me,
             time: t0,
             ins,
+            ins_discrete,
+            ended: None,
+            last_out: Vec::new(),
+            out_frozen: false,
             outs,
             nx: if me { fmu.n_states() } else { 0 },
             n_ind,
@@ -554,24 +578,56 @@ impl Instance {
 
     /// Every input (a co-simulation takes discrete inputs at any time).
     pub fn set_inputs(&mut self, u: &[f64]) -> Result<(), String> {
+        if self.ended.is_some() {
+            return Ok(());
+        }
         let vars = self.ins.clone();
         self.set_vars(&vars, u, &[Kind::Real, Kind::Integer, Kind::Boolean])
     }
 
-    /// The values of the Integer and Boolean inputs among `u`.
+    /// The values of the inputs that change only at events among `u`.
     fn discrete_inputs(&self, u: &[f64]) -> Vec<f64> {
-        self.ins.iter().zip(u).filter(|((k, _), _)| *k != Kind::Real).map(|(_, x)| *x).collect()
+        u.iter().zip(&self.ins_discrete).filter(|(_, d)| **d).map(|(x, _)| *x).collect()
+    }
+
+    /// Set the inputs that change only at events (`discrete`) or the others.
+    fn set_inputs_of(&mut self, u: &[f64], discrete: bool) -> Result<(), String> {
+        let vars: Vec<(Kind, u32)> = self.ins.iter().zip(&self.ins_discrete).map(|(&(k, r), &d)| if d == discrete { (k, r) } else { (Kind::Other, r) }).collect();
+        self.set_vars(&vars, u, &[Kind::Real, Kind::Integer, Kind::Boolean])
+    }
+
+    /// The FMU asked to end the simulation: note when, and call it no more.
+    fn end(&mut self) {
+        if self.ended.is_none() {
+            self.ended = Some(self.time);
+        }
     }
 
     pub fn outputs(&mut self) -> Result<Vec<f64>, String> {
+        if self.out_frozen {
+            return Ok(self.last_out.clone());
+        }
         let mut out = vec![0.0; self.outs.len()];
         for kind in [Kind::Real, Kind::Integer, Kind::Boolean] {
             let at: Vec<usize> = (0..self.outs.len()).filter(|&k| self.outs[k].0 == kind).collect();
             let vr: Vec<u32> = at.iter().map(|&k| self.outs[k].1).collect();
-            for (v, k) in self.get_typed(kind, &vr)?.into_iter().zip(at) {
-                out[k] = v;
+            match self.get_typed(kind, &vr) {
+                Ok(vals) => {
+                    for (v, k) in vals.into_iter().zip(at) {
+                        out[k] = v;
+                    }
+                }
+                // after the end the FMU may refuse: the last values hold
+                Err(_) if self.ended.is_some() && self.last_out.len() == self.outs.len() => {
+                    self.out_frozen = true;
+                    return Ok(self.last_out.clone());
+                }
+                Err(e) => return Err(e),
             }
         }
+        // the values at the end are read once, then hold
+        self.out_frozen = self.ended.is_some();
+        self.last_out = out.clone();
         Ok(out)
     }
 
@@ -580,6 +636,9 @@ impl Instance {
         let mut g = vec![0.0; self.n_ind];
         if self.n_ind == 0 {
             return Ok(g);
+        }
+        if self.ended.is_some() {
+            return Ok(self.prev_ind.clone());
         }
         let name = if self.api.v == Version::V2 { "fmi2GetEventIndicators" } else { "fmi3GetEventIndicators" };
         unsafe {
@@ -629,7 +688,7 @@ impl Instance {
             }
         }
         if terminate {
-            return Err(format!("the FMU ended the simulation at t = {} (terminateSimulation)", self.time));
+            self.end();
         }
         Ok(changed)
     }
@@ -640,6 +699,9 @@ impl Instance {
     /// the FMU updates its discrete states, and states it changed are written into `x`.
     /// Whether `x` changed.
     pub fn major_point(&mut self, x: &mut [f64], u: &[f64]) -> Result<bool, String> {
+        if self.ended.is_some() {
+            return Ok(false);
+        }
         let enter;
         unsafe {
             match self.api.v {
@@ -648,7 +710,8 @@ impl Instance {
                     let (mut e, mut term) = (0, 0);
                     self.check(f(self.comp, 1, &mut e, &mut term), "fmi2CompletedIntegratorStep")?;
                     if term != 0 {
-                        return Err(format!("the FMU ended the simulation at t = {} (terminateSimulation)", self.time));
+                        self.end();
+                        return Ok(false);
                     }
                     enter = e != 0;
                 }
@@ -657,7 +720,8 @@ impl Instance {
                     let (mut e, mut term) = (false, false);
                     self.check(f(self.comp, true, &mut e, &mut term), "fmi3CompletedIntegratorStep")?;
                     if term {
-                        return Err(format!("the FMU ended the simulation at t = {} (terminateSimulation)", self.time));
+                        self.end();
+                        return Ok(false);
                     }
                     enter = e;
                 }
@@ -676,11 +740,10 @@ impl Instance {
             let f = self.api.f::<unsafe extern "C" fn(Comp) -> c_int>(name)?;
             self.check(f(self.comp), name)?;
         }
-        let vars = self.ins.clone();
-        self.set_vars(&vars, u, &[Kind::Integer, Kind::Boolean])?;
+        self.set_inputs_of(u, true)?;
         self.discrete_u = disc;
         let changed = self.event_iteration()?;
-        if changed && self.nx > 0 {
+        if changed && self.nx > 0 && self.ended.is_none() {
             let s = self.states()?;
             x.copy_from_slice(&s);
         }
@@ -703,19 +766,42 @@ impl Instance {
     /// Co-Simulation: advance from `self.time` to `t`.
     pub fn step_to(&mut self, t: f64) -> Result<(), String> {
         let h = t - self.time;
-        if h <= 1e-12 * t.abs().max(1.0) {
+        if h <= 1e-12 * t.abs().max(1.0) || self.ended.is_some() {
             return Ok(());
         }
         unsafe {
             match self.api.v {
                 Version::V2 => {
                     let f = self.api.f::<unsafe extern "C" fn(Comp, f64, f64, c_int) -> c_int>("fmi2DoStep")?;
-                    self.check(f(self.comp, self.time, h, 1), "fmi2DoStep")?;
+                    let status = f(self.comp, self.time, h, 1);
+                    // fmi2Discard: the FMU may have asked to end the simulation
+                    if status == 2 {
+                        let gb = self.api.f::<unsafe extern "C" fn(Comp, c_int, *mut c_int) -> c_int>("fmi2GetBooleanStatus")?;
+                        let mut terminated = 0;
+                        // fmi2StatusKind: fmi2LastSuccessfulTime = 2, fmi2Terminated = 3
+                        if gb(self.comp, 3, &mut terminated) <= 1 && terminated != 0 {
+                            self.log.borrow_mut().clear();
+                            let last = self.api.f::<unsafe extern "C" fn(Comp, c_int, *mut f64) -> c_int>("fmi2GetRealStatus")?;
+                            let mut at = t;
+                            if last(self.comp, 2, &mut at) > 1 {
+                                at = t;
+                            }
+                            self.time = at;
+                            self.end();
+                            return Ok(());
+                        }
+                    }
+                    self.check(status, "fmi2DoStep")?;
                 }
                 Version::V3 => {
                     let f = self.api.f::<unsafe extern "C" fn(Comp, f64, f64, bool, *mut bool, *mut bool, *mut bool, *mut f64) -> c_int>("fmi3DoStep")?;
                     let (mut ev, mut term, mut early, mut last) = (false, false, false, 0.0);
                     self.check(f(self.comp, self.time, h, true, &mut ev, &mut term, &mut early, &mut last), "fmi3DoStep")?;
+                    if term {
+                        self.time = if early { last } else { t };
+                        self.end();
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -725,6 +811,9 @@ impl Instance {
 
     /// Model Exchange: time, states and inputs into the FMU.
     pub fn set_point(&mut self, t: f64, x: &[f64], u: &[f64]) -> Result<(), String> {
+        if self.ended.is_some() {
+            return Ok(());
+        }
         unsafe {
             match self.api.v {
                 Version::V2 => {
@@ -747,14 +836,13 @@ impl Instance {
         }
         self.time = t;
         // discrete inputs change only in event mode
-        let vars = self.ins.clone();
-        self.set_vars(&vars, u, &[Kind::Real])
+        self.set_inputs_of(u, false)
     }
 
     /// Model Exchange: the state derivatives at the point set last.
     pub fn derivatives(&mut self) -> Result<Vec<f64>, String> {
         let mut dx = vec![0.0; self.nx];
-        if self.nx == 0 {
+        if self.nx == 0 || self.ended.is_some() {
             return Ok(dx);
         }
         unsafe {
