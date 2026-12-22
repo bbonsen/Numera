@@ -368,6 +368,8 @@ fn generated_c_matches_simulation_state_charts() {
             ("exact", EXACT.replace("SOLVER", solver).replace("EXACT", "true")),
             ("sampled", EXACT.replace("SOLVER", solver).replace("EXACT", "false")),
             ("table_events", STATE_TABLE_EVENTS.replace("SOLVER", solver)),
+            ("before_fast", BEFORE.replace("SOLVER", solver).replace("SLOPE", "1")),
+            ("before_slow", BEFORE.replace("SOLVER", solver).replace("SLOPE", "0.4")),
         ] {
             check_sil(&parse_model(&json).unwrap(), &format!("chart_{tag}_{solver}"));
         }
@@ -1337,8 +1339,16 @@ fn nonvirtual_buses_are_structs_inside_the_generated_c() {
     // through a delay, a switch and a merge, and made in conditional subsystems: a struct each
     let code = generate_c(&parse_model(&conditional::with_solver(conditional::BUS_THROUGH, "rk4")).unwrap()).unwrap();
     let c = &code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").unwrap().1;
-    for id in ["bc", "d", "sw", "pos__b", "neg__b", "m"] {
+    for id in ["bc", "pos__b", "neg__b"] {
         assert!(c.lines().any(|l| l.contains(".n = (int8_t)y[") && l.contains(&format!("/* {id}: its nonvirtual bus */"))), "{id}: {c}");
+    }
+    // the delay's state is a struct, the switch and the merge pick structs: no numbers in between
+    assert!(c.contains("static Pair D") && c.lines().any(|l| l.contains("/* d: its state, a struct */") && l.contains(" = B")), "{c}");
+    assert!(c.lines().any(|l| l.contains("/* d (unit_delay) */") && l.contains("B") && l.contains(" = D")), "{c}");
+    assert!(c.lines().any(|l| l.contains("/* sw (switch) */") && l.contains(">= 0.5 ? B")), "{c}");
+    assert!(c.lines().any(|l| l.contains("/* m (merge) */") && l.contains(" = B")), "{c}");
+    for id in ["d", "sw", "m"] {
+        assert!(!c.contains(&format!("/* {id}: its nonvirtual bus */")), "{id} fills its struct from y: {c}");
     }
     for id in ["sd", "ss", "sm"] {
         assert!(c.lines().any(|l| l.contains("= (real_t)B") && l.contains(&format!("/* {id} ("))), "{id}: {c}");

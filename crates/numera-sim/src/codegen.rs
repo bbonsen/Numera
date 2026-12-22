@@ -432,6 +432,30 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             }
         }
     }
+    // unit delays, holds, switches and merges of a nonvirtual bus (outside conditional
+    // subsystems and fixed-point ones) work on the structs themselves: a delay's state is a
+    // struct, a switch or merge picks one of its input structs, and y is read out of the
+    // result. The struct of each one's input(s).
+    let struct_ins = |i: usize| -> Option<Vec<String>> {
+        let b = &model.blocks[i];
+        let [sg] = c.outs[i][..] else { return None };
+        if c.cond[i].is_some() || fixed.contains(&b.id) || bus_vars.get(&sg).is_none_or(|(v, _)| *v != format!("B{sg}")) {
+            return None;
+        }
+        let ports: Vec<usize> = match b.kind {
+            BlockKind::UnitDelay { .. } | BlockKind::Zoh { .. } => vec![0],
+            BlockKind::Switch { .. } if c.sig_w[c.inputs[i][1]] == 1 => vec![0, 2],
+            BlockKind::Merge { .. } => (0..c.inputs[i].len()).collect(),
+            _ => return None,
+        };
+        let var = |p: usize| bus_vars.get(&c.inputs[i][p]).filter(|(_, v)| v.len() == c.sig_w[sg]).map(|(v, _)| v.clone());
+        ports.into_iter().map(var).collect()
+    };
+    let struct_blocks: HashMap<usize, Vec<String>> = (0..model.blocks.len()).filter_map(|i| struct_ins(i).map(|v| (i, v))).collect();
+    // assignments of `values` to the struct `var` of the nonvirtual bus of signal `sg`
+    let struct_set = |var: &str, sg: usize, values: &[f64]| -> String {
+        bus_vars[&sg].1.iter().zip(values).map(|((path, dt), v)| format!(" {var}{path} = ({}){};", dt.c_type(), c_num(*v))).collect()
+    };
     let has_discrete = div.iter().any(|d| *d > 0) || model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Merge { .. }));
     let has_cond = !c.members.is_empty();
     // the C condition of a sample hit of discrete block i: its rate, or the trigger events of
@@ -572,6 +596,18 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         let bus = c.bus[sg].as_ref().unwrap();
         let _ = writeln!(s, "static {} B{sg};  /* {}: nonvirtual bus */", bus.type_name.as_deref().unwrap_or_default(), c.outs.iter().position(|o| o.contains(&sg)).map_or("", |i| model.blocks[i].id.as_str()));
     }
+    // the ones that keep a struct between calls (a switch keeps none)
+    let mut sb: Vec<_> = struct_blocks.keys().copied().filter(|&i| !matches!(model.blocks[i].kind, BlockKind::Switch { .. })).collect();
+    sb.sort_unstable();
+    for &i in &sb {
+        let t = c.bus[c.outs[i][0]].as_ref().and_then(|b| b.type_name.clone()).unwrap_or_default();
+        let what = match model.blocks[i].kind {
+            BlockKind::UnitDelay { .. } => "its state",
+            BlockKind::Zoh { .. } => "its output held between hits",
+            _ => "its output held while no input's subsystem runs",
+        };
+        let _ = writeln!(s, "static {t} D{i};  /* {}: {what} */", model.blocks[i].id);
+    }
     if has_cond {
         let _ = writeln!(s, "static real_t GH[NY_ALLOC];  /* outputs of conditional subsystems, held while they do not execute */");
     }
@@ -665,7 +701,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         finish(&mut s, &mut close);
         s.push_str(&fill.take().unwrap_or_default());
         let b = &model.blocks[i];
-        if let Some((var, vals)) = c.outs[i].first().and_then(|&sg| bus_vars.get(&sg).filter(|(v, _)| *v == format!("B{sg}"))) {
+        if let Some((var, vals)) = c.outs[i].first().filter(|_| !struct_blocks.contains_key(&i)).and_then(|&sg| bus_vars.get(&sg).filter(|(v, _)| *v == format!("B{sg}"))) {
             let from = c.sig_off[c.outs[i][0]];
             let mut f = String::new();
             for (k, (path, dt)) in vals.iter().enumerate() {
@@ -695,6 +731,42 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         let comment = format!("/* {} ({}) */", b.id, b.kind.type_name());
         let u = |p: usize, k: usize| format!("y[{}]", c.in_idx(i, p, k));
         let par = Params { model: tuning, block: &b.id };
+        if let Some(ins) = struct_blocks.get(&i) {
+            let sg = c.outs[i][0];
+            let out = format!("B{sg}");
+            match &b.kind {
+                // the state (a delay) or the input, taken at a hit and held
+                BlockKind::UnitDelay { .. } => {
+                    let _ = writeln!(s, "    if (major && {}) {out} = D{i};  {comment}", hit(i));
+                }
+                BlockKind::Zoh { .. } => {
+                    let _ = writeln!(s, "    if (major && {}) D{i} = {};  {comment}\n    {out} = D{i};", hit(i), ins[0]);
+                }
+                BlockKind::Switch { threshold } => {
+                    let _ = writeln!(s, "    {out} = {} >= {} ? {} : {};  {comment}", u(1, 0), par.one("threshold", *threshold), ins[0], ins[1]);
+                }
+                _ => {
+                    // a merge: the input of the subsystem that ran last, else the one held
+                    let src = &c.merge_src[&i];
+                    let mut first = true;
+                    for p in (0..nin).rev() {
+                        let cond = src[p].map_or("1".to_string(), |g| format!("y[{}] != 0.0", c.out_idx(g, 0)));
+                        let _ = writeln!(s, "    {}if ({cond}) {{ {out} = {}; if (major) D{i} = {out}; }}  {comment}", if first { "" } else { "else " }, ins[p]);
+                        first = false;
+                        if src[p].is_none() {
+                            break;
+                        }
+                    }
+                    if src.iter().all(Option::is_some) {
+                        let _ = writeln!(s, "    else {out} = D{i};");
+                    }
+                }
+            }
+            for (k, (path, _)) in bus_vars[&sg].1.iter().enumerate() {
+                let _ = writeln!(s, "    y[{}] = (real_t){out}{path};  {comment}", c.sig_off[sg] + k);
+            }
+            continue;
+        }
         // a block of a fixed-point subsystem: its integer code, once per step
         if let Some((once, always)) = fixed.output(&b.id, &hit(i), &|k| u(0, k), &|k| format!("y[{}]", c.out_idx(i, k))) {
             let _ = writeln!(s, "    if (major) {{  {comment}");
@@ -1261,6 +1333,19 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     for (k, v) in xd0.iter().enumerate() {
         let _ = writeln!(s, "    XD[{k}] = {};", c_num(*v));
     }
+    {
+        let rs0 = c.initial_run_state();
+        for &i in &sb {
+            let sg = c.outs[i][0];
+            // a delay's state starts at x0, a hold or merge at its initial output
+            let v: Vec<f64> = match model.blocks[i].kind {
+                BlockKind::UnitDelay { .. } => xd0[c.dstate_offset[i]..c.dstate_offset[i] + c.sig_w[sg]].to_vec(),
+                _ => rs0.held[c.sig_off[sg]..c.sig_off[sg] + c.sig_w[sg]].to_vec(),
+            };
+            let _ = writeln!(s, "   {}", struct_set(&format!("D{i}"), sg, &v));
+            let _ = writeln!(s, "   {}", struct_set(&format!("B{sg}"), sg, &rs0.held[c.sig_off[sg]..c.sig_off[sg] + c.sig_w[sg]]));
+        }
+    }
     for (i, d) in div.iter().enumerate() {
         if *d > 0 {
             for &sg in &c.outs[i] {
@@ -1455,6 +1540,10 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         let od = c.dstate_offset[i];
         let w = c.width(i);
         let u = |k: usize| format!("y[{}]", c.in_idx(i, 0, k));
+        if let (Some(ins), BlockKind::UnitDelay { .. }) = (struct_blocks.get(&i), &b.kind) {
+            let _ = writeln!(s, "    if ({}) D{i} = {};  /* {}: its state, a struct */", hit(i), ins[0], b.id);
+            continue;
+        }
         if let Some(up) = fixed.update(&b.id) {
             if !up.is_empty() {
                 let _ = writeln!(s, "    if ({}) {{ {} }}  /* {} */", hit(i), up.trim_end().replace('\n', " "), b.id);

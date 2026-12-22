@@ -218,8 +218,7 @@ fn exported_description_reads_back() {
 
 /// FMU blocks in conditional subsystems: a co-simulation steps only while its subsystem runs
 /// and catches up over the time it was off (one step per trigger in a triggered subsystem);
-/// Model Exchange integrates only while it runs; Model Exchange in a triggered subsystem is
-/// refused.
+/// Model Exchange integrates only while it runs, and between the triggers of a triggered one.
 #[test]
 fn fmus_in_conditional_subsystems() {
     if fmu::export::c_compiler().is_none() {
@@ -257,6 +256,11 @@ fn fmus_in_conditional_subsystems() {
     assert_eq!(at(&tr, 0.15), 0.0);
     assert!((at(&tr, 0.45) - lag(0.3)).abs() < 1e-9, "{}", at(&tr, 0.45));
     assert_eq!(at(&tr, 0.45), at(&tr, 0.4), "held between triggers");
-    let e = simulate(&model(&host("triggered", 0.1, r#","interface":"me""#))).err().unwrap();
-    assert!(e.contains("S/F") && e.contains("Model Exchange FMU cannot be inside a triggered subsystem"), "{e}");
+    // Model Exchange in a triggered subsystem integrates between triggers like an integrator,
+    // with the input held from the trigger before (0 until the first, at 0.1); its outputs
+    // are taken at the triggers
+    let me = simulate(&model(&host("triggered", 0.1, r#","interface":"me""#))).unwrap();
+    assert_eq!(at(&me, 0.15), 0.0);
+    assert!((at(&me, 0.45) - lag(0.3)).abs() < 1e-6, "{}", at(&me, 0.45));
+    assert_eq!(at(&me, 0.45), at(&me, 0.4), "held between triggers");
 }

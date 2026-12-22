@@ -73,7 +73,7 @@ pub fn check(id: &str, states: &[ChartState], transitions: &[Transition], events
                 _ => {}
             }
         }
-        let always = t.guard.as_deref().is_none_or(|g| g.trim().is_empty()) && t.after.is_none() && t.every.is_none() && t.event.is_none();
+        let always = t.guard.as_deref().is_none_or(|g| g.trim().is_empty()) && t.after.is_none() && t.before.is_none() && t.every.is_none() && t.event.is_none();
         if always {
             if let Some(later) = transitions[k + 1..].iter().position(|o| o.from == t.from) {
                 return err(format!(

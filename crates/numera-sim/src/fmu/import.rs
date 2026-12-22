@@ -310,6 +310,8 @@ pub struct Instance {
     prev_ind: Vec<f64>,
     pub next_time: Option<f64>,
     discrete_u: Vec<f64>,
+    /// FMI 3 Co-Simulation in event mode (the FMU has one).
+    event_mode: bool,
     log: Box<RefCell<Vec<String>>>,
     _cb: Box<Callbacks2>,
     _copy: PathBuf,
@@ -361,6 +363,7 @@ impl Instance {
         let log: Box<RefCell<Vec<String>>> = Box::new(RefCell::new(Vec::new()));
         let env = &*log as *const RefCell<Vec<String>> as *mut c_void;
         let cb = Box::new(Callbacks2 { logger: log2, allocate: calloc, free, step_finished: std::ptr::null_mut(), env });
+        let event_mode = !me && api.v == Version::V3 && fmu.desc.cs.as_ref().is_some_and(|c| c.has_event_mode);
         let comp = unsafe {
             match api.v {
                 Version::V2 => {
@@ -378,7 +381,9 @@ impl Instance {
                         let f = api.f::<unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, bool, bool, bool, bool, *const u32, usize, *mut c_void, Log3, *mut c_void) -> Comp>(
                             "fmi3InstantiateCoSimulation",
                         )?;
-                        f(name.as_ptr(), token.as_ptr(), path.as_ptr(), false, false, false, false, std::ptr::null(), 0, env, log3, std::ptr::null_mut())
+                        // with event mode where the FMU has one (no early return: steps stop at
+                        // its time events instead)
+                        f(name.as_ptr(), token.as_ptr(), path.as_ptr(), false, false, event_mode, false, std::ptr::null(), 0, env, log3, std::ptr::null_mut())
                     }
                 }
             }
@@ -410,6 +415,7 @@ impl Instance {
             prev_ind: Vec::new(),
             next_time: None,
             discrete_u: Vec::new(),
+            event_mode,
             log,
             _cb: cb,
             _copy: copy,
@@ -446,7 +452,8 @@ impl Instance {
                 Version::V3 => {
                     let exit = it.api.f::<unsafe extern "C" fn(Comp) -> c_int>("fmi3ExitInitializationMode")?;
                     it.check(exit(it.comp), "fmi3ExitInitializationMode")?;
-                    if me {
+                    // Model Exchange, and Co-Simulation with event mode, start in event mode
+                    if me || it.event_mode {
                         it.event_iteration()?;
                     }
                 }
@@ -682,8 +689,12 @@ impl Instance {
                             break;
                         }
                     }
-                    let ct = self.api.f::<unsafe extern "C" fn(Comp) -> c_int>("fmi3EnterContinuousTimeMode")?;
-                    self.check(ct(self.comp), "fmi3EnterContinuousTimeMode")?;
+                    // Model Exchange goes back to continuous time, Co-Simulation to its steps
+                    if self.me || !terminate {
+                        let name = if self.me { "fmi3EnterContinuousTimeMode" } else { "fmi3EnterStepMode" };
+                        let ct = self.api.f::<unsafe extern "C" fn(Comp) -> c_int>(name)?;
+                        self.check(ct(self.comp), name)?;
+                    }
                 }
             }
         }
@@ -763,8 +774,29 @@ impl Instance {
         self.n_ind
     }
 
-    /// Co-Simulation: advance from `self.time` to `t`.
+    /// Co-Simulation: advance from `self.time` to `t`. With event mode (FMI 3), the steps stop
+    /// at the FMU's time events, and an event the FMU asks for at the end of a step is handled
+    /// (its discrete states updated) before the next.
     pub fn step_to(&mut self, t: f64) -> Result<(), String> {
+        if self.event_mode {
+            while self.ended.is_none() {
+                let tol = 1e-12 * t.abs().max(1.0);
+                let to = self.next_time.filter(|&te| te > self.time + tol && te < t - tol).unwrap_or(t);
+                if to <= self.time + tol {
+                    break;
+                }
+                let need = self.do_step3(to)?;
+                let timed = self.next_time.is_some_and(|te| self.time >= te - tol);
+                if need || timed {
+                    unsafe {
+                        let f = self.api.f::<unsafe extern "C" fn(Comp) -> c_int>("fmi3EnterEventMode")?;
+                        self.check(f(self.comp), "fmi3EnterEventMode")?;
+                    }
+                    self.event_iteration()?;
+                }
+            }
+            return Ok(());
+        }
         let h = t - self.time;
         if h <= 1e-12 * t.abs().max(1.0) || self.ended.is_some() {
             return Ok(());
@@ -807,6 +839,22 @@ impl Instance {
         }
         self.time = t;
         Ok(())
+    }
+
+    /// FMI 3 Co-Simulation with event mode: one step to `t`; whether the FMU asks for an
+    /// event at its end (`terminateSimulation` ends it).
+    fn do_step3(&mut self, t: f64) -> Result<bool, String> {
+        let h = t - self.time;
+        let f = self.api.f::<unsafe extern "C" fn(Comp, f64, f64, bool, *mut bool, *mut bool, *mut bool, *mut f64) -> c_int>("fmi3DoStep")?;
+        let (mut ev, mut term, mut early, mut last) = (false, false, false, 0.0);
+        unsafe {
+            self.check(f(self.comp, self.time, h, true, &mut ev, &mut term, &mut early, &mut last), "fmi3DoStep")?;
+        }
+        self.time = t;
+        if term {
+            self.end();
+        }
+        Ok(ev && !term)
     }
 
     /// Model Exchange: time, states and inputs into the FMU.

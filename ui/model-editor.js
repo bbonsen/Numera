@@ -3716,6 +3716,7 @@
     if (t.event) parts.push(t.event);
     if (t.guard) parts.push(`[${t.guard}]`);
     if (t.after !== undefined) parts.push(`after(${t.after})`);
+    if (t.before !== undefined) parts.push(`before(${t.before})`);
     if (t.every !== undefined) parts.push(`every(${t.every})`);
     if (t.action) parts.push(`/ ${t.action.replace(/\s+/g, " ")}`);
     return parts.join(" ");
@@ -4050,6 +4051,7 @@
       }, { hint });
       if (!segment) {
         num("after", "only after the state has been active this long");
+        num("before", "only while the state has been active less than this long (with an event: a press within 0.5 s)");
         num("every", "periodically; a self-transition with every keeps the state (an \"on every\" action)");
       }
       field(box, "Action", t.action || "", (v) => mutate(() => setOrDelete(t, "action", v.trim() ? v : undefined)), { textarea: 2, hint: segment ? (c.fn ? "runs when the function goes along this segment" : "runs (after the actions before it on the path) when the whole path is taken") : "runs when the transition is taken" });

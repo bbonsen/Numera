@@ -1479,8 +1479,9 @@ also clears their history). Charts, script blocks and derivative blocks run whil
 per trigger, the derivative then the slope since the last trigger), keep their state while it does not and start again on a reset;
 a chart with exact triggers also runs at its triggers while its subsystem runs (triggers passed while it is off are ignored).
 An FMU block steps while its subsystem runs: a co-simulation catches up over the time it was off (in a triggered subsystem, one
-step per trigger with the input from the trigger before), a Model Exchange FMU integrates only while it runs. Exact charts and
-Model Exchange FMUs cannot go in a triggered subsystem, whose blocks run only at its trigger.</p>
+step per trigger with the input from the trigger before), a Model Exchange FMU integrates only while it runs; in a triggered
+subsystem it integrates between the triggers like an integrator (with its own events, the inputs held) and its outputs are taken
+at the triggers. A chart with exact triggers cannot go in a triggered subsystem, whose blocks run only at its trigger.</p>
 <p>An <b>If</b> block has one output per condition (<code>u1 &gt; 0.5</code>, <code>u1 &lt; -0.5 &amp;&amp; u2 == 1</code>, one per
 line; the first true one wins) and an else output; a <b>Switch case</b> block picks an output by the whole-number value of its input
 (cases such as <code>1</code> or <code>2 3</code>, then default). Wire each output to the <code>act</code> port of an action
@@ -1518,7 +1519,8 @@ substate; a state with substates has <b>exclusive</b> substates (one active, sta
 other regions starting over), and a <b>history</b> junction (H: resume the last substate, H*: all of them). Actions can
 <code>send(name)</code> a <b>local</b> event, taken by the other states in the same step, or an <b>output</b> event, an output port that
 another chart reads with a <b>count</b> input event. <b>Exact triggers</b> runs the chart at the instant an event, a guard or a timer
-fires instead of the next sample. After a simulation the chart shows the active states; the bar at its top plays the run.
+fires instead of the next sample. A transition's <b>after</b> waits until its state has been active that long, <b>before</b>
+allows it only while the state has been active less than that (a press within 0.5 s), <b>every</b> fires periodically. After a simulation the chart shows the active states; the bar at its top plays the run.
 See <code>examples/traffic_light.nsim</code>.</p>
 <p>A <b>junction</b> (palette) branches a transition: the segments leaving it are tried in order, each with its own guard and action,
 and the path is taken only when it reaches a state. A <b>function</b> (palette) is a flow of junctions with inputs and outputs that
@@ -1572,7 +1574,9 @@ In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code
 (under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real, Integer and Boolean inputs and outputs become the block's ports (a Boolean is 0 or 1).
 As a <b>co-simulation</b> the FMU takes a step every <b>ts</b> (by default its own step size) with the inputs held over the step,
 and its outputs are those of its last step; with <b>Model Exchange</b> the model's solver integrates the FMU's states, so it
-matches the FMU's model as closely as the solver allows (its state and time events included). Set its parameters by
+matches the FMU's model as closely as the solver allows (its state and time events included). An FMI 3.0 co-simulation with
+an <b>event mode</b> (<code>hasEventMode</code>) runs in it: its steps stop at the FMU's time events, and the events it asks for at
+the end of a step are handled before the next. Set its parameters by
 name under <b>parameters</b>. The FMU's binary for this computer is used, or its C sources are compiled (cc, gcc or clang). An FMU runs
 its own code: open FMUs only from people you trust. An FMU block has no generated C and cannot be linearized. When the FMU
 ends the simulation (terminateSimulation), it is not called again and its outputs hold. FMUs with array variables and FMI 3's

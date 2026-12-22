@@ -15,8 +15,9 @@
 //! 2. Later executions execute the active top-level states. Executing a state:
 //!    * look at the transitions leaving it, in the order they are listed. A transition is
 //!      enabled when its `event`, if any, is present; the state has been active for at least
-//!      `after` seconds, if given; for `every`, another period has passed since the state was
-//!      entered (or the transition last fired); and its `guard`, if any, is nonzero.
+//!      `after` seconds, if given, and for less than `before` seconds, if given; for `every`,
+//!      another period has passed since the state was entered (or the transition last fired);
+//!      and its `guard`, if any, is nonzero.
 //!    * The first enabled transition fires: the states it leaves are exited (innermost first,
 //!      running `exit` actions), its `action` runs, and the target is entered (outermost first,
 //!      running `entry` actions, then down to the default substates, or to the remembered ones
@@ -42,7 +43,7 @@
 //! true), and its actions run in order when it is taken. The paths leaving a state are tried
 //! depth first, in the order the segments are listed, so a junction with the segments
 //! `[x > 0]`, `[x < 0]` and an unguarded one is an if / elseif / else. Only the first segment
-//! of a path (the one leaving the state) can have an event, `after` or `every`.
+//! of a path (the one leaving the state) can have an event, `after`, `before` or `every`.
 //!
 //! *Graphical functions* are flow graphs of junctions inside a chart that compute outputs
 //! from inputs; actions and guards call them by name (see [`crate::model::ChartFunction`]).
@@ -77,6 +78,8 @@ pub struct Tr {
     pub to: usize,
     pub event: Option<usize>,
     pub after: Option<f64>,
+    /// Enabled only while its state has been active for less than this.
+    pub before: Option<f64>,
     pub every: Option<f64>,
     /// Counter slot of an `every` transition.
     pub slot: Option<usize>,
@@ -540,8 +543,8 @@ impl ChartInfo {
             let mut segs = vec![Vec::new(); jn.len()];
             for (k, t) in f.transitions.iter().enumerate() {
                 let what = format!("graphical function `{}`, transition {} ({} → {})", f.name, k + 1, t.from, t.to);
-                if t.event.as_deref().is_some_and(|s| !s.trim().is_empty()) || t.after.is_some() || t.every.is_some() {
-                    return Err(e(format!("{what}: only a guard and an action (no event, after or every) in a graphical function")));
+                if t.event.as_deref().is_some_and(|s| !s.trim().is_empty()) || t.after.is_some() || t.before.is_some() || t.every.is_some() {
+                    return Err(e(format!("{what}: only a guard and an action (no event, after, before or every) in a graphical function")));
                 }
                 let code_of = |c: &str, w: &str| -> Result<String, String> {
                     if let Some(g) = d.functions.iter().skip(fi).find(|g| mentions(c, &g.name)) {
@@ -607,15 +610,15 @@ impl ChartInfo {
                 }
                 None => None,
             };
-            for (v, w) in [(t.after, "after"), (t.every, "every")] {
+            for (v, w) in [(t.after, "after"), (t.before, "before"), (t.every, "every")] {
                 if let Some(v) = v {
-                    if !(v >= 0.0 && v.is_finite()) || (w == "every" && v == 0.0) {
+                    if !(v >= 0.0 && v.is_finite()) || (w != "after" && v == 0.0) {
                         return Err(e(format!("{what}: `{w}` must be a positive time in seconds")));
                     }
                 }
             }
-            if from > n && (event.is_some() || t.after.is_some() || t.every.is_some()) {
-                return Err(e(format!("{what}: a segment leaving a junction has only a guard and an action (the event, after or every go on the segment leaving the state)")));
+            if from > n && (event.is_some() || t.after.is_some() || t.before.is_some() || t.every.is_some()) {
+                return Err(e(format!("{what}: a segment leaving a junction has only a guard and an action (the event, after, before or every go on the segment leaving the state)")));
             }
             let guard = match t.guard.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
                 Some(g) => Some(check_guard_code(g, format!("the guard of {what}"))?),
@@ -690,7 +693,7 @@ impl ChartInfo {
             let internal = first.slot.is_some() && from == to && p.len() == 1;
             let guards = p.iter().filter_map(|&k| segs[k].guard.clone()).collect();
             let action = p.iter().map(|&k| segs[k].action.as_str()).filter(|a| !a.trim().is_empty()).collect::<Vec<_>>().join("\n");
-            trans.push(Tr { from, to, event: first.event, after: transitions[p[0]].after, every: transitions[p[0]].every, slot: first.slot, guards, action, label, exit, path, internal, whole });
+            trans.push(Tr { from, to, event: first.event, after: transitions[p[0]].after, before: transitions[p[0]].before, every: transitions[p[0]].every, slot: first.slot, guards, action, label, exit, path, internal, whole });
         }
         let in_events: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope == EventScope::Input).collect();
         let out_events: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope == EventScope::Output).collect();
@@ -1108,7 +1111,7 @@ impl Exec<'_> {
         let tr = &info.trans[j];
         let tin = self.t - self.st[info.off_tin(tr.from)];
         let eps = time_eps(self.t);
-        if tr.event.is_some_and(|ev| !self.present[ev]) || tr.after.is_some_and(|a| tin < a - eps) {
+        if tr.event.is_some_and(|ev| !self.present[ev]) || tr.after.is_some_and(|a| tin < a - eps) || tr.before.is_some_and(|b| tin >= b - eps) {
             return Ok(false);
         }
         if let (Some(p), Some(slot)) = (tr.every, tr.slot) {
@@ -1532,6 +1535,9 @@ impl Emit<'_> {
             let tin = format!("(t - XD[{}])", p + info.off_tin(st));
             if let Some(a) = t.after {
                 conds.push(format!("{tin} >= {} - eps", crate::codegen::c_num(a)));
+            }
+            if let Some(b) = t.before {
+                conds.push(format!("{tin} < {} - eps", crate::codegen::c_num(b)));
             }
             if let (Some(pd), Some(slot)) = (t.every, t.slot) {
                 conds.push(format!("{tin} >= (XD[{}] + 1.0) * {} - eps", p + info.off_counter(slot), crate::codegen::c_num(pd)));

@@ -61,6 +61,8 @@ pub struct Interface {
     /// FMI 2: the source files listed in the description.
     pub sources: Vec<String>,
     pub can_handle_variable_step: bool,
+    /// FMI 3 Co-Simulation: the FMU has an event mode (`hasEventMode`), which the importer uses.
+    pub has_event_mode: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +167,7 @@ impl Desc {
                         model_identifier: attr(&e, "modelIdentifier").ok_or_else(|| bad(&format!("{name} without modelIdentifier")))?,
                         sources: Vec::new(),
                         can_handle_variable_step: attr(&e, "canHandleVariableCommunicationStepSize").as_deref() == Some("true"),
+                        has_event_mode: attr(&e, "hasEventMode").as_deref() == Some("true"),
                     };
                     let cs = name == "CoSimulation";
                     if cs {

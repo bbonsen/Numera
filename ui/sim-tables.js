@@ -267,7 +267,7 @@
   // as numera-sim's state_table.rs: states (rows) with entry / during / exit, transitions
   // { from, guard, after, every, action, to } tried in the order listed
 
-  const always = (t) => !String(t.guard || "").trim() && t.after == null && t.every == null && !t.event;
+  const always = (t) => !String(t.guard || "").trim() && t.after == null && t.before == null && t.every == null && !t.event;
 
   /** { errors, notes } of a state transition table, as the simulator checks it. */
   function stateTableCheck(states, transitions, events = []) {
@@ -365,6 +365,7 @@
         const g = text(line, t.guard, { placeholder: "condition", title: "taken when this holds (a Numera expression of the inputs, outputs and parameters)" }, (v) => { if (v.trim()) t.guard = v.trim(); else delete t.guard; });
         g.classList.add("st-guard");
         text(line, t.after ?? "", { size: "3", placeholder: "after", title: "or: after this many seconds in the state" }, (v) => { const x = Number(v); if (v.trim() && Number.isFinite(x)) t.after = x; else delete t.after; });
+        text(line, t.before ?? "", { size: "3", placeholder: "before", title: "only while the state has been active less than this many seconds" }, (v) => { const x = Number(v); if (v.trim() && Number.isFinite(x) && x > 0) t.before = x; else delete t.before; });
         text(line, t.action, { placeholder: "action", title: "code run when it is taken" }, (v) => { if (v.trim()) t.action = v; else delete t.action; });
         el("span", {}, line, "→");
         const to = el("select", { title: "the next state" }, line);
