@@ -899,6 +899,9 @@ fn check_shape(m: &Json) -> Result<(), String> {
 /// Commands of the graphical block editor (`.nsim` files).
 fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, String> {
     match cmd {
+        // a Modelica model or an FMU, opened as a new (unsaved) block diagram: see `import_model`
+        "open_model" if is_import_path(str_arg(args, "path")?) => import_model(args),
+        "import_model" => import_model(args),
         "open_model" => {
             let path = str_arg(args, "path")?;
             // kept as written: parameters may be expressions of workspace variables
@@ -1038,14 +1041,18 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
                 .desc
                 .vars
                 .iter()
-                .filter(|v| v.causality == numera_sim::fmu::desc::Causality::Parameter && v.real)
-                .map(|v| json!({ "name": v.name, "start": v.start, "description": v.description }))
+                .filter(|v| v.causality == numera_sim::fmu::desc::Causality::Parameter && v.kind != numera_sim::fmu::desc::Kind::Other)
+                .map(|v| json!({ "name": v.name, "start": v.start, "description": v.description, "type": kind_name(v.kind) }))
                 .collect();
+            let kinds = |ix: &[usize]| ix.iter().map(|&i| kind_name(f.desc.vars[i].kind)).collect::<Vec<_>>();
             Ok(json!({
                 "model_name": f.desc.model_name,
                 "fmi": if f.desc.version == numera_sim::fmu::Version::V2 { "2.0" } else { "3.0" },
                 "inputs": names(&f.inputs),
                 "outputs": names(&f.outputs),
+                "input_types": kinds(&f.inputs),
+                "output_types": kinds(&f.outputs),
+                "events": f.desc.n_event_indicators,
                 "params": params,
                 "cs": f.has(false),
                 "me": f.has(true),
@@ -1465,7 +1472,7 @@ impl Kernel {
                 Ok(json!({ "path": path, "format": format }))
             }
             "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "boards" | "physical_components" | "linearize_model" | "link_model" | "list_libraries" | "library_settings"
-            | "library_settings_set" | "save_library_block" | "fmu_info" => {
+            | "library_settings_set" | "save_library_block" | "fmu_info" | "import_model" => {
                 model_command(cmd, args, &mut self.interp)
             }
             // live scopes: start a simulation in the background, then poll it
@@ -1749,6 +1756,57 @@ pub fn tuning_figures(session: &tuning::Session, window: f64) -> Vec<numera_core
             ..Default::default()
         })
         .collect()
+}
+
+/// The FMI type of a variable, for the editor.
+fn kind_name(k: numera_sim::fmu::desc::Kind) -> &'static str {
+    use numera_sim::fmu::desc::Kind;
+    match k {
+        Kind::Real => "Real",
+        Kind::Integer => "Integer",
+        Kind::Boolean => "Boolean",
+        Kind::Other => "other",
+    }
+}
+
+/// Files that open in the model editor as a new block diagram, not as a model file.
+fn is_import_path(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.ends_with(".mo") || p.ends_with(".fmu")
+}
+
+/// `import_model {path, model?}`: a Modelica file (`.mo`, its last model that is not partial,
+/// or the one named by `model`) or an FMU (`.fmu`: the FMU block with a constant on each input
+/// and a scope on each output) as a new block diagram. Nothing is written: the result is
+/// `{model, path: null, imported: true, source, suggested_path, models, trust, warnings}`, to be
+/// shown unsaved; `suggested_path` is the `.nsim` beside the source (to offer on Save).
+fn import_model(args: &Json) -> Result<Json, String> {
+    let path = str_arg(args, "path")?;
+    let src = Path::new(path);
+    let lower = path.to_ascii_lowercase();
+    let (model, models) = if lower.ends_with(".mo") {
+        let text = std::fs::read_to_string(src).map_err(|e| format!("cannot open {path}: {e}"))?;
+        let name = args.get("model").and_then(Json::as_str).filter(|m| !m.is_empty());
+        let models = numera_sim::physical::modelica::models(&text).map_err(|e| format!("{path}: {e}"))?;
+        (numera_sim::physical::modelica::import_model(&text, name).map_err(|e| format!("{path}: {e}"))?, models)
+    } else if lower.ends_with(".fmu") {
+        (numera_sim::fmu::host_model(src)?, Vec::new())
+    } else {
+        return Err(format!("{path}: only Modelica (.mo) and FMU (.fmu) files are imported as block diagrams"));
+    };
+    let suggested = src.with_extension("nsim");
+    let source = document_path(path);
+    Ok(json!({
+        "model": model,
+        "path": Json::Null,
+        "imported": true,
+        "source": source,
+        "suggested_path": suggested.to_string_lossy(),
+        "models": models,
+        "trust": trust::status(&source),
+        "warnings": numera_sim::unknown_keys(&model),
+        "locked": false,
+    }))
 }
 
 #[cfg(test)]
@@ -2190,6 +2248,38 @@ mod tests {
         let w: Vec<String> = serde_json::from_value(r["warnings"].clone()).unwrap();
         assert!(w.iter().any(|x| x.contains("team/amp is now version 2")), "{w:?}");
         assert!(w.iter().any(|x| x.contains("has no parameter \"h\"")), "{w:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modelica_and_fmu_files_open_as_new_diagrams() {
+        let mut k = Kernel::new();
+        // a Modelica model: imported, not written, with the .nsim to save it as
+        let mo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/modelica_motor.mo");
+        let r = k.handle("open_model", &json!({ "path": mo })).unwrap();
+        assert_eq!(r["imported"], true);
+        assert_eq!(r["path"], Json::Null);
+        assert!(r["suggested_path"].as_str().unwrap().ends_with("modelica_motor.nsim"));
+        assert!(!Path::new(r["suggested_path"].as_str().unwrap()).exists());
+        assert_eq!(r["warnings"], json!([]));
+        let s = k.handle("simulate_model", &json!({ "model": r["model"] })).unwrap();
+        assert!(s["t"].as_array().is_some_and(|t| !t.is_empty()));
+        // an FMU: a host model with its ports wired to constants and scopes
+        let dir = std::env::temp_dir().join(format!("numera_kernel_fmu_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lag = numera_sim::parse_model(r#"{"name":"lag","dt":0.01,"t_end":2,"solver":"rk4",
+            "blocks":[{"id":"u","type":"inport","value":1},{"id":"G","type":"transfer_fn","num":[1],"den":[0.5,1]},{"id":"y","type":"outport"}],
+            "connections":[["u","G"],["G","y"]]}"#).unwrap();
+        let ex = numera_sim::fmu::export(&lag, &numera_sim::fmu::ExportOptions { binary: false, ..Default::default() }).unwrap();
+        let fmu = dir.join("lag.fmu");
+        std::fs::write(&fmu, ex.bytes).unwrap();
+        let r = k.handle("import_model", &json!({ "path": fmu.to_string_lossy() })).unwrap();
+        let m = &r["model"];
+        assert_eq!(m["blocks"][0]["type"], "fmu");
+        assert_eq!(m["connections"], json!([["u", "fmu"], ["fmu", "y"]]));
+        assert_eq!(m["dt"], 0.01);
+        let e = k.handle("import_model", &json!({ "path": "notes.txt" })).unwrap_err();
+        assert!(e.contains(".mo") && e.contains(".fmu"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

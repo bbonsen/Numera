@@ -73,6 +73,8 @@ pub enum ZcKind {
     CaseBound(f64),
     /// Crossing function n of a physical network (a relation in a mode's rule).
     Network(usize),
+    /// Event indicator n of an FMU (Model Exchange), or its next time event (`None`).
+    Fmu(Option<usize>),
 }
 
 /// One element of a bus: a named signal of some width, or a nested bus.
@@ -407,9 +409,7 @@ pub fn load_data_files(blocks: &mut [crate::model::Block]) -> Result<(), String>
             BlockKind::Fmu { file, interface, params, .. } => {
                 let f = crate::fmu::get(std::path::Path::new(file.as_str())).map_err(|e| format!("{}: {e}", b.id))?;
                 let me = f.model_exchange(interface.as_deref()).map_err(|e| format!("{}: {e}", b.id))?;
-                if me && f.desc.n_event_indicators > 0 {
-                    return Err(format!("{}: the FMU has event indicators, which Model Exchange in Numera does not handle yet: use its Co-Simulation interface", b.id));
-                }
+                let _ = me;
                 for n in params.keys() {
                     f.param_vr(n).map_err(|e| format!("{}: {e}", b.id))?;
                 }
@@ -469,7 +469,7 @@ impl ZcKind {
     fn fired(self, g0: f64, g: f64) -> bool {
         match self {
             // time only moves forward; a step that starts exactly at its time is no event
-            ZcKind::Time(_) | ZcKind::Pulse => g0 < 0.0 && g >= 0.0,
+            ZcKind::Time(_) | ZcKind::Pulse | ZcKind::Fmu(None) => g0 < 0.0 && g >= 0.0,
             ZcKind::Reset(d) | ZcKind::Chart(_, Some(d)) | ZcKind::Trigger(d) => crossed(g0, g, d),
             ZcKind::Chart(_, None) => g0 < 0.0 && g >= 0.0,
             _ => crossed(g0, g, Reset::Either),
@@ -911,6 +911,11 @@ impl Compiled {
                 }
                 BlockKind::Step { time, .. } => vec![ZcKind::Time(*time)],
                 BlockKind::PhysicalNetwork(n) => (0..n.n_crossings()).map(ZcKind::Network).collect(),
+                // a Model Exchange FMU: its event indicators and its time events
+                BlockKind::Fmu { .. } => match fmu_of(&b.kind) {
+                    Some((f, true)) => (0..f.desc.n_event_indicators).map(Some).chain([None]).map(ZcKind::Fmu).collect(),
+                    _ => vec![],
+                },
                 BlockKind::Pulse { period, duty, .. } => {
                     if !(*period > 0.0 && period.is_finite()) || !(0.0..=1.0).contains(duty) {
                         return Err(format!("{}: the period must be > 0 and the duty cycle between 0 and 1", b.id));
@@ -1228,7 +1233,7 @@ impl Compiled {
                 }
                 BlockKind::Fmu { params, .. } => {
                     let (f, me) = fmu_of(&b.kind).ok_or_else(|| format!("{}: the FMU is not available", b.id))?;
-                    let ps = params.iter().map(|(n, v)| f.param_vr(n).map(|vr| (vr, *v))).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{}: {e}", b.id))?;
+                    let ps = params.iter().map(|(n, v)| f.param_vr(n).map(|(k, vr)| (k, vr, *v))).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{}: {e}", b.id))?;
                     let inst = crate::fmu::Instance::new(&f, me, 0.0, &ps, &vec![0.0; f.inputs.len()]).map_err(|e| format!("{}: {e}", b.id))?;
                     rt.fmus.insert(i, inst);
                 }
@@ -1499,6 +1504,22 @@ impl Compiled {
                     Ok(changed) => any |= changed,
                     Err(e) => {
                         rs.error.get_or_insert(format!("{}: {e}", b.id));
+                    }
+                }
+            }
+        }
+        // FMUs for Model Exchange: their events (indicators, time events, discrete inputs)
+        if let Some(rt) = rs.rt.clone() {
+            for (&i, inst) in rt.borrow_mut().fmus.iter_mut() {
+                if !inst.me {
+                    continue;
+                }
+                let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                let (o, n) = (self.state_offset[i], self.block_states(i));
+                match inst.major_point(&mut x[o..o + n], &u) {
+                    Ok(changed) => any |= changed,
+                    Err(e) => {
+                        rs.error.get_or_insert(format!("{}: {e}", self.model.blocks[i].id));
                     }
                 }
             }
@@ -2178,6 +2199,7 @@ impl Compiled {
         g.clear();
         // the crossing functions of the network last asked for
         let mut net: Option<(usize, Vec<f64>)> = None;
+        let mut fmu: Option<(usize, Vec<f64>)> = None;
         for z in &self.zcs {
             let (i, k) = (z.block, z.k);
             let u = |p: usize| y[self.in_idx(i, p, k)];
@@ -2229,6 +2251,15 @@ impl Compiled {
                         net = Some((i, n.crossings(&uu, &x[o..o + n.n_states()], &rs.modes[mo..mo + n.n_modes()])));
                     }
                     net.as_ref().unwrap().1[r]
+                }
+                (ZcKind::Fmu(r), _) => {
+                    if fmu.as_ref().is_none_or(|(b, _)| *b != i) {
+                        let g = rs.rt.as_ref().and_then(|rt| rt.borrow_mut().fmus.get_mut(&i).and_then(|inst| inst.crossing_values(t).ok()));
+                        fmu = Some((i, g.unwrap_or_default()));
+                    }
+                    let g = &fmu.as_ref().unwrap().1;
+                    // the time event is the last one
+                    g.get(r.unwrap_or(g.len().wrapping_sub(1))).copied().unwrap_or(-1.0)
                 }
                 _ => unreachable!(),
             });

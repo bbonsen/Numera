@@ -1,0 +1,115 @@
+{
+  "name": "rolling_wheel",
+  "dt": 0.01,
+  "t_end": 3,
+  "solver": "rodas4",
+  "init": "R = 0.25;\nalpha = -0.3;",
+  "blocks": [
+    {
+      "id": "wheel",
+      "type": "RollingWheel",
+      "R": "R",
+      "alpha": "alpha",
+      "s0": 0,
+      "pos": [
+        160,
+        240
+      ]
+    },
+    {
+      "id": "disc",
+      "type": "Body",
+      "m": 2,
+      "J": 0.05,
+      "pos": [
+        320,
+        230
+      ]
+    },
+    {
+      "id": "brake",
+      "type": "PlanarDamper",
+      "d": 0,
+      "dr": 0.4,
+      "pos": [
+        300,
+        360
+      ]
+    },
+    {
+      "id": "world",
+      "type": "PlanarFixed",
+      "pos": [
+        140,
+        360
+      ]
+    },
+    {
+      "id": "travel",
+      "type": "probe",
+      "signal": "wheel.s",
+      "pos": [
+        140,
+        40
+      ]
+    },
+    {
+      "id": "normal",
+      "type": "probe",
+      "signal": "wheel.fn",
+      "pos": [
+        140,
+        110
+      ]
+    },
+    {
+      "id": "s",
+      "type": "scope",
+      "pos": [
+        460,
+        40
+      ]
+    },
+    {
+      "id": "fn",
+      "type": "scope",
+      "pos": [
+        460,
+        110
+      ]
+    }
+  ],
+  "connections": [
+    [
+      "travel",
+      "s"
+    ],
+    [
+      "normal",
+      "fn"
+    ]
+  ],
+  "links": [
+    [
+      "wheel.frame",
+      "disc.frame"
+    ],
+    [
+      "world.frame",
+      "brake.frame_a"
+    ],
+    [
+      "brake.frame_b",
+      "disc.frame"
+    ]
+  ],
+  "notes": [
+    {
+      "text": "A wheel (a Body with a RollingWheel) rolling down a slope\nwithout slipping, braked by a PlanarDamper's dr.\nProbes show its travel s and the ground's normal force.",
+      "pos": [
+        460,
+        250
+      ]
+    }
+  ]
+}

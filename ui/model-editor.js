@@ -496,7 +496,7 @@
     Cylinder: "cylinder", Accumulator: "acc", PressureSensor: "pressure", FlowSensor: "flow", HeatCapacitor: "mass", ThermalConductor: "wall",
     Convection: "conv", Radiation: "rad", FixedTemperature: "outside", PrescribedTemperature: "temp", Heater: "heater", HeatingResistor: "Rh",
     TemperatureSensor: "T", HeatFlowSensor: "heatflow", PlanarFixed: "world", Body: "body", FixedTranslation: "bar", Revolute: "joint", Prismatic: "slide",
-    PlanarSpringDamper: "spring", WorldForce: "force", FrameSensor: "frame", FrameSpeedSensor: "velocity" };
+    PlanarSpringDamper: "spring", PlanarDamper: "damper", RollingWheel: "wheel", WorldForce: "force", FrameSensor: "frame", FrameSpeedSensor: "velocity" };
   async function loadPhysical() {
     if (phys) return;
     try {
@@ -797,8 +797,10 @@
   }
   const changed = () => document.dispatchEvent(new CustomEvent("model-changed"));
   // model documents: models, library block files and blocks of single-file libraries (x.nlib#block)
-  const MODEL_PATH = /(\.nsim|\.nmodel\.json|\.nblock|\.nlib#[A-Za-z_][A-Za-z0-9_]*)$/i;
-  const fileName = () => (st.path ? st.path.split(/[\\/]/).pop() : `${st.model?.name || "model"}.nsim`);
+  // .mo (Modelica) and .fmu files open as a new, unsaved diagram (the kernel's import_model)
+  const MODEL_PATH = /(\.nsim|\.nmodel\.json|\.nblock|\.nlib#[A-Za-z_][A-Za-z0-9_]*|\.mo|\.fmu)$/i;
+  // an imported diagram (from .mo or .fmu) offers the .nsim beside its source
+  const fileName = () => (st.path ? st.path.split(/[\\/]/).pop() : (st.suggested ? st.suggested.split(/[\\/]/).pop() : `${st.model?.name || "model"}.nsim`));
 
   // ------------------------------------------------------------ connections
   function parseEnd(s) {
@@ -4390,7 +4392,7 @@
     // a file of the older .nmodel.json name is saved under the new extension
     const old = OLD_MODEL_EXT.test(path || "");
     if (!path || saveAs || old) {
-      path = await pickSavePath(fileName().replace(OLD_MODEL_EXT, MODEL_EXT), [{ name: "Simulation model", extensions: ["nsim"] }]);
+      path = await pickSavePath((!st.path && st.suggested) || fileName().replace(OLD_MODEL_EXT, MODEL_EXT), [{ name: "Simulation model", extensions: ["nsim"] }]);
       if (!path) return;
       path = path.replace(OLD_MODEL_EXT, "").replace(/\.json$/i, "");
       if (!/\.nsim$/i.test(path)) path += MODEL_EXT;
@@ -4933,6 +4935,7 @@
     stopJob();
     st.model = model;
     st.path = path;
+    st.suggested = null;
     st.trust = trust; // { trusted: false, reason } for a file from elsewhere: it runs nothing until trusted
     st.locked = false; // a block of a locked (read-only) library
     st.stack = [];
@@ -5024,7 +5027,7 @@
     try {
       const r = await call("open_model", { path });
       // open already: show its tab
-      const at = tabs.findIndex((t, i) => tabState(i)?.path === r.path);
+      const at = r.path ? tabs.findIndex((t, i) => tabState(i)?.path === r.path) : -1;
       if (at >= 0) {
         switchTab(at);
         reveal();
@@ -5034,6 +5037,16 @@
       if (st.model && !pristine()) pushTab();
       show(r.model, r.path, r.trust);
       st.locked = !!r.locked;
+      if (r.imported) {
+        // a Modelica model or an FMU, read into a new diagram: unsaved until saved as .nsim
+        st.suggested = r.suggested_path;
+        setDirty(true);
+        addRecent(r.source);
+        const more = r.models?.length > 1 ? ` (the file has ${r.models.length} models: ${r.models.join(", ")}; the last one is shown)` : "";
+        toast(`Imported ${r.source.split(/[\\/]/).pop()} as a new block diagram${more}. Save it to keep it as a .nsim model.`);
+        if (r.warnings?.length) toast(r.warnings.join("\n"), true);
+        return true;
+      }
       addRecent(r.path);
       if (r.trust?.trusted === false) toast(`Opened a model from outside your folders (${r.trust.reason}). Nothing in it runs until you simulate it and trust it.`);
       // a library that is missing: the model still opens, from the copies it holds

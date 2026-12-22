@@ -6,11 +6,12 @@ const NB_FILTERS = [{ name: "Numera notebook", extensions: ["nmd", "md"] }];
 const SCRIPT_FILTERS = [{ name: "Numera script (code only)", extensions: ["nm", "m"] }];
 const C_FILTERS = [{ name: "C source", extensions: ["c", "h"] }];
 const OPEN_FILTERS = [
-  { name: "Notebook, script, block diagram or C source", extensions: ["nmd", "md", "nm", "m", "nsim", "json", "c", "h"] },
+  { name: "Notebook, script, block diagram or C source", extensions: ["nmd", "md", "nm", "m", "nsim", "json", "c", "h", "mo", "fmu"] },
   ...NB_FILTERS,
   ...SCRIPT_FILTERS,
   { name: "Simulation model", extensions: ["nsim"] },
   { name: "Older simulation model (.nmodel.json)", extensions: ["json"] },
+  { name: "Modelica model or FMU (opened as a new block diagram)", extensions: ["mo", "fmu"] },
   ...C_FILTERS,
 ];
 // Code-only scripts (.nm, .m): `%%` lines split them into sections, no text cells.
@@ -1063,6 +1064,7 @@ const files = { path: "", entries: [], selected: null };
 const FILE_ICONS = [
   [/\.(nsim|nmodel\.json)$/i, "◇", "model"],
   [/\.nblock$/i, "◇", "model"], // a block of a block library
+  [/\.(mo|fmu)$/i, "◇", "model"], // a Modelica model or an FMU: opens as a new block diagram
   [/\.(nmd|md)$/i, "▤", "notebook"],
   [/\.(nm|m)$/i, "ƒ", "script"],
   [/\.[ch]$/i, "C", "csource"],

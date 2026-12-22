@@ -1358,10 +1358,10 @@ to the stop time or until Stop. The plots scroll while it runs, and each change 
 steps; other changes wait for the next run. The bar above the plots shows the overruns (steps that ended late) and the load of a step.
 In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code>.</p>
 <p><b>FMUs.</b> A Functional Mock-up Unit (<code>.fmu</code>, FMI 2.0 or 3.0) is a model from another tool. The <b>FMU</b> block
-(under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real inputs and outputs become the block's ports.
+(under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real, Integer and Boolean inputs and outputs become the block's ports (a Boolean is 0 or 1).
 As a <b>co-simulation</b> the FMU takes a step every <b>ts</b> (by default its own step size) with the inputs held over the step,
 and its outputs are those of its last step; with <b>Model Exchange</b> the model's solver integrates the FMU's states, so it
-matches the FMU's model as closely as the solver allows (FMUs with event indicators run as co-simulation only). Set its parameters by
+matches the FMU's model as closely as the solver allows (its state and time events included). Set its parameters by
 name under <b>parameters</b>. The FMU's binary for this computer is used, or its C sources are compiled (cc, gcc or clang). An FMU runs
 its own code: open FMUs only from people you trust. An FMU block has no generated C and cannot be linearized.</p>
 <p><b>Exporting an FMU.</b> <code>numera fmu model.nsim -o model.fmu</code> (or <code>fmuexport("model.nsim", "model.fmu")</code> in code)
@@ -1407,7 +1407,10 @@ TemperatureSensor and HeatFlowSensor. For °C, subtract 273.15 from a sensor's o
 <code>g = 0</code> switches gravity off), FixedTranslation (a rigid bar without mass: frame_b at <code>(rx, ry)</code> from frame_a, in
 frame_a's axes), Revolute (a pin: angle <code>phi</code> from <code>phi0</code>, speed <code>w0</code>, damping <code>d</code>), Prismatic
 (a slide along <code>(ex, ey)</code>: travel <code>s</code> from <code>s0</code>), PlanarSpringDamper (along the line between two
-points, unstretched length <code>L0</code>), WorldForce (forces and a torque from three signals), FrameSensor (<code>x</code>,
+points, unstretched length <code>L0</code>), PlanarDamper (a force <code>d</code> times the relative velocity of two frames and a
+torque <code>dr</code> times their relative angular speed), RollingWheel (a wheel of radius <code>R</code> on its Body's frame, rolling
+without slipping on straight ground at the angle <code>alpha</code>: travel <code>s</code> from <code>s0</code>; probe
+<code>wheel.fn</code> for the normal force), WorldForce (forces and a torque from three signals), FrameSensor (<code>x</code>,
 <code>y</code>, <code>phi</code>) and FrameSpeedSensor. The joints' angles and travels are the states, so a chain runs in joint
 coordinates and closed loops (a slider-crank) are solved at every step; probe <code>joint.phi</code> for an angle. A body hangs where
 its joints put it: set the joints' start values, not the body's.</li>

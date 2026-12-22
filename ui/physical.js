@@ -206,6 +206,15 @@
       w: 80, h: 56, ports: twoPort(80, 56, "frame_a", "frame_b"),
       body: circle(3, 28, 3, "fill") + circle(77, 28, 3, "fill") + path(`M6,28 H14 M66,28 H74 M14,10 V46 M66,10 V46`) + path(`M14,14 H22`) + path(coil(22, 58, 14, 4, 6)) + path(`M58,14 H66`) + path(dashpot(14, 66, 42, 7)),
     },
+    planar_damper: {
+      w: 80, h: 40, ports: twoPort(80, 40, "frame_a", "frame_b"),
+      body: circle(3, 20, 3, "fill") + circle(77, 20, 3, "fill") + path(`M6,20 H14`) + path(dashpot(14, 66, 20, 9)) + path(`M66,20 H74`),
+    },
+    // a wheel on a strip of ground, its centre the frame
+    rolling_wheel: {
+      w: 60, h: 60, ports: { frame: [0, 30, L] },
+      body: path(`M0,30 H30`, "thick") + circle(34, 30, 20, "fill") + circle(34, 30, 4) + path(`M34,30 L48,16`, "thin") + path(`M8,54 H60`, "thick") + path(`M14,54 l-6,6 M26,54 l-6,6 M38,54 l-6,6 M50,54 l-6,6`, "thin"),
+    },
     world_force: {
       w: 80, h: 60, ports: { frame: [80, 30, R] }, ins: [[0, 10, L], [0, 30, L], [0, 50, L]],
       body: path(`M0,10 H10 M0,30 H10 M0,50 H10`) + `<rect class="sym fill" x="10" y="4" width="22" height="52" rx="2"/>` + path(`M32,30 H66`, "thick") + `<path class="sym solid" d="M62,22 L78,30 L62,38 Z"/>`,
