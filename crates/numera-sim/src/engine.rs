@@ -567,14 +567,10 @@ impl Compiled {
                 continue;
             }
             let shown = b.id.replace(crate::model::PATH_SEP, "/");
-            // a triggered subsystem runs only at its trigger: exact triggers and the events of
-            // a Model Exchange FMU would run it in between
-            if triggered(i) && fmu_of(&b.kind).is_some_and(|(_, me)| me) {
-                return Err(format!(
-                    "{shown}: a Model Exchange FMU cannot be inside a triggered subsystem (its events would run it between \
-                     triggers); use a co-simulation FMU, or an enabled subsystem"
-                ));
-            }
+            // a triggered subsystem's blocks run only at its trigger: a chart that also runs at
+            // its own triggers in between would break that. (A Model Exchange FMU is a
+            // continuous state: it integrates between triggers like an integrator, with its own
+            // events, and its outputs are taken at the triggers.)
             if triggered(i) && matches!(b.kind, BlockKind::Chart { exact: true, .. }) {
                 return Err(format!(
                     "{shown}: a chart with exact triggers cannot be inside a triggered subsystem (they would run it between \
@@ -1353,6 +1349,16 @@ impl Compiled {
                     match self.cond_outs.get(&i) {
                         Some(&(y0, true)) => y[r].fill(y0),
                         _ => y[r.clone()].copy_from_slice(&rs.ghold[r]),
+                    }
+                }
+                // a Model Exchange FMU that keeps integrating between the triggers of its
+                // subsystem: its time and states follow, with the inputs held
+                if self.block_states(i) > 0 && matches!(self.model.blocks[i].kind, BlockKind::Fmu { .. }) && self.integrates(i, y, rs) {
+                    let o = self.state_offset[i];
+                    let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                    let r = rs.rt.as_ref().and_then(|rt| rt.borrow_mut().fmus.get_mut(&i).map(|inst| inst.set_point(t, &x[o..o + self.block_states(i)], &u)));
+                    if let Some(Err(e)) = r {
+                        rs.error.get_or_insert_with(|| format!("{}: {e}", self.model.blocks[i].id));
                     }
                 }
             }

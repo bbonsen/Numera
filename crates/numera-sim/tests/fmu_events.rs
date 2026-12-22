@@ -220,3 +220,42 @@ fn integer_and_boolean_inputs_and_parameters() {
     let e = simulate(&parse_model(&format!(r#"{{"name":"x","dt":0.01,"t_end":0.1,"blocks":[{{"id":"P","type":"fmu","file":{:?},"params":{{"nope":1}}}}],"connections":[]}}"#, p.to_string_lossy())).unwrap()).err().unwrap();
     assert!(e.contains("no variable `nope`") && e.contains("limit"), "{e}");
 }
+
+/// The ball in a triggered subsystem (rising edges every 0.2 s): it keeps falling and bouncing
+/// between the triggers (its state events are located as usual) and its outputs are taken at
+/// the triggers and held in between.
+#[test]
+fn model_exchange_events_between_the_triggers_of_a_triggered_subsystem() {
+    if fmu::export::c_compiler().is_none() {
+        return;
+    }
+    for v3 in [false, true] {
+        let p = ball(v3);
+        for solver in ["dopri45", "rk4"] {
+            let json = format!(
+                r#"{{"name":"trig","dt":0.001,"t_end":1.5,"solver":"{solver}","rtol":1e-9,"atol":1e-10,
+              "blocks":[{K3},{ON},{{"id":"p","type":"pulse","period":0.2,"duty":0.5}},
+                {{"id":"S","type":"subsystem","control":"triggered","blocks":[
+                  {{"id":"k","type":"inport"}},{{"id":"on","type":"inport"}},
+                  {{"id":"P","type":"fmu","file":{:?},"interface":"me"}},
+                  {{"id":"h","type":"outport"}},{{"id":"count","type":"outport"}}],
+                 "connections":[["k","P:1"],["on","P:2"],["P:1","h"],["P:2","count"]]}},
+                {{"id":"h","type":"outport"}},{{"id":"count","type":"outport"}}],
+              "connections":[["k","S:1"],["on","S:2"],["p","S:3"],["S:1","h"],["S:2","count"]]}}"#,
+                p.to_string_lossy()
+            );
+            let r = simulate(&parse_model(&json).unwrap()).unwrap();
+            // a fixed step catches a bounce at the step after it: up to speed × dt off
+            let tol = if solver == "rk4" { 4e-3 } else { 1e-6 };
+            let exact = bounces(3);
+            // just after the triggers at 0.4 (before the first bounce, 0.4516), 0.6 and 1.2
+            // (after the second, 1.174)
+            for (tt, n) in [(0.4, 0.0), (0.6, 1.0), (1.2, 2.0)] {
+                assert!(exact.iter().filter(|&&b| b <= tt).count() as f64 == n);
+                let t = tt + 0.05;
+                assert!((at(&r, "h", t) - height(tt)).abs() < tol, "v3={v3} {solver}: h at {t} = {} vs {}", at(&r, "h", t), height(tt));
+                assert_eq!(at(&r, "count", t), n, "v3={v3} {solver}: count at {t}");
+            }
+        }
+    }
+}

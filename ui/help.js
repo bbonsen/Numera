@@ -1437,8 +1437,9 @@ also clears their history). Charts, script blocks and derivative blocks run whil
 per trigger, the derivative then the slope since the last trigger), keep their state while it does not and start again on a reset;
 a chart with exact triggers also runs at its triggers while its subsystem runs (triggers passed while it is off are ignored).
 An FMU block steps while its subsystem runs: a co-simulation catches up over the time it was off (in a triggered subsystem, one
-step per trigger with the input from the trigger before), a Model Exchange FMU integrates only while it runs. Exact charts and
-Model Exchange FMUs cannot go in a triggered subsystem, whose blocks run only at its trigger.</p>
+step per trigger with the input from the trigger before), a Model Exchange FMU integrates only while it runs; in a triggered
+subsystem it integrates between the triggers like an integrator (with its own events, the inputs held) and its outputs are taken
+at the triggers. A chart with exact triggers cannot go in a triggered subsystem, whose blocks run only at its trigger.</p>
 <p>An <b>If</b> block has one output per condition (<code>u1 &gt; 0.5</code>, <code>u1 &lt; -0.5 &amp;&amp; u2 == 1</code>, one per
 line; the first true one wins) and an else output; a <b>Switch case</b> block picks an output by the whole-number value of its input
 (cases such as <code>1</code> or <code>2 3</code>, then default). Wire each output to the <code>act</code> port of an action
