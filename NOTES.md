@@ -106,6 +106,8 @@ is in the block's properties. Each file type has its own document icon (`icons/d
 drawn by `scripts/document-icons.py`): on macOS through `crates/numera-app/Info.plist`, on
 Windows through an installer hook (`bundle/windows-hooks.nsh`), on Linux through a
 shared-mime-info file in the `.deb` and `.rpm` (`bundle/numera-mime.xml`); the AppImage has none.
+Only one copy of the app runs: opening a file while it runs (a double-click, or
+`numera-app file.nm`) hands the file to the running app and brings its window to the front.
 The open notebooks and scripts, the open block diagrams and the simulation view, and the main
 window's place, size and maximized state come back at the next start (`ui/session.js`, kept
 every few seconds, so also after a crash or a quit from the Dock).
