@@ -20,6 +20,7 @@ use numera_core::data::{no_options, register_format, register_var_format, Column
 
 pub mod geojson;
 pub mod georaster;
+pub mod lazy;
 pub mod hdf5;
 pub mod images;
 pub mod mat;
@@ -37,6 +38,7 @@ pub fn register(it: &mut Interpreter) {
     images::register(it);
     geojson::register(it);
     georaster::register(it);
+    lazy::register(it);
     // map tiles (addCustomBasemap) are decoded here, where the image formats are
     numera_core::plot::geo::tiles::set_decoder(|p| {
         let img = image::open(p).ok()?.to_rgba8();
@@ -50,7 +52,7 @@ pub fn register(it: &mut Interpreter) {
     register_var_format(VarFormat { extensions: &["h5", "hdf5", "he5"], read: mat::read_vars, write: |p, v, _| mat::write_hdf5(p, v, false) });
 }
 
-fn io_err(what: &str, e: impl std::fmt::Display) -> Error {
+pub(crate) fn io_err(what: &str, e: impl std::fmt::Display) -> Error {
     Error::msg(format!("{what}: {e}"))
 }
 
@@ -176,7 +178,7 @@ fn column(name: &str, ty: &DataType, parts: &[&ArrayRef]) -> Result<Column> {
     Ok(numera_core::data::csv::complex_text_column(out.iter().map(String::as_str)).unwrap_or(Column::Str(out)))
 }
 
-fn from_batches(schema: &Schema, batches: &[RecordBatch]) -> Result<Table> {
+pub(crate) fn from_batches(schema: &Schema, batches: &[RecordBatch]) -> Result<Table> {
     let mut names = Vec::new();
     let mut cols = Vec::new();
     for (k, f) in schema.fields().iter().enumerate() {

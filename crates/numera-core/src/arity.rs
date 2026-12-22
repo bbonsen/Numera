@@ -35,7 +35,8 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "georasterinfo" => 1,
         "geotiffwrite" => 3,
         "fill" | "addCustomBasemap" => return Some(None),
-        "removeCustomBasemap" => 1,
+        "removeCustomBasemap" | "parquetinfo" => 1,
+        "parquetread" | "scantable" => return Some(None),
         "geoplot" | "geoscatter" | "geodensityplot" | "geodensity" | "geoshow" | "mapshow" | "readgeoraster" | "geotiffread" | "georefcells"
         | "georefpostings" | "maprefcells" | "maprefpostings" => return Some(None),
         // 1-D PDEs (numera-sim's pdepe)
