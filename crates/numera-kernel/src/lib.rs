@@ -459,7 +459,7 @@ document.addEventListener("DOMContentLoaded", () => {{
 /// A finished simulation for the editor: data, statistics and one plot per scope (the
 /// outports share one).
 fn result_json(c: &numera_sim::Compiled, r: &numera_sim::SimResult) -> Json {
-    let figures: Vec<String> = numera_sim::scope_figures(c, r, None, 0).iter().map(|f| f.to_svg()).collect();
+    let figures: Vec<String> = numera_sim::scope_figures(c, r, None, 0).iter().map(figures::screen_svg).collect();
     json!({
         "t": r.t,
         "signals": r.signals,
@@ -683,7 +683,7 @@ fn linearize_model(args: &Json, it: &mut Interpreter) -> Result<Json, String> {
     } else {
         None
     };
-    let figure = lz::bode_figure(&r.sys, &r.inputs, &r.outputs).to_svg();
+    let figure = figures::screen_svg(&lz::bode_figure(&r.sys, &r.inputs, &r.outputs));
     let finite = |v: f64| if v.is_finite() { json!(v) } else { Json::Null };
     Ok(json!({
         "name": name,
@@ -708,6 +708,20 @@ impl Kernel {
 
     /// Export cells with `{{name}}` in their text replaced by the values in the workspace.
     fn with_values(&self, mut cells: Vec<Json>) -> Vec<Json> {
+        // plots go into files light: drawn again when the kernel still has them (as zoomed)
+        for c in cells.iter_mut() {
+            let ids: Vec<Option<u64>> = c.get("figure_ids").and_then(Json::as_array).map(|a| a.iter().map(Json::as_u64).collect()).unwrap_or_default();
+            if let Some(figs) = c.get_mut("figures").and_then(Json::as_array_mut) {
+                for (i, svg) in figs.iter_mut().enumerate() {
+                    let kept = ids.get(i).copied().flatten().and_then(|id| self.figures.iter().find(|f| f.0 == id));
+                    let light = match kept {
+                        Some((_, _, f)) => f.to_svg_export(),
+                        None => figures::light_svg(svg.as_str().unwrap_or("")),
+                    };
+                    *svg = json!(light);
+                }
+            }
+        }
         for c in cells.iter_mut().filter(|c| c.get("kind").and_then(Json::as_str) == Some("markdown")) {
             if let Some(src) = c.get("source").and_then(Json::as_str).filter(|s| values::has_values(s)) {
                 let (text, _) = values::substitute(src, &self.interp, values::Mode::Export);
@@ -771,7 +785,7 @@ impl Kernel {
                 self.interp.interactive = args.get("console").and_then(Json::as_bool).unwrap_or(false);
                 let (output, err) = self.interp.run(code);
                 let figs = self.interp.take_figures();
-                let figures: Vec<String> = figs.iter().map(|f| f.to_svg()).collect();
+                let figures: Vec<String> = figs.iter().map(figures::screen_svg).collect();
                 // typeset formulas stay in the text; plots may open in their own window
                 let info: Vec<Json> = figs
                     .iter()
@@ -800,7 +814,15 @@ impl Kernel {
                 // a figure as currently zoomed, for its own window
                 let id = args.get("id").and_then(Json::as_u64).ok_or("missing the figure id")?;
                 let (_, _, cur) = self.figures.iter().find(|f| f.0 == id).ok_or("this figure is no longer available; run the code again")?;
-                Ok(json!({ "svg": cur.to_svg() }))
+                // a plot window asks in its own theme, so it need not wait for the main window
+                let theme = args.get("theme").and_then(Json::as_str).and_then(numera_core::plot::Theme::parse);
+                Ok(json!({ "svg": figures::screen_svg_in(cur, theme) }))
+            }
+            "set_theme" => {
+                // the app's light or dark theme: plots on screen follow it, files stay light
+                let theme = str_arg(args, "theme")?;
+                numera_core::plot::set_display_theme(numera_core::plot::Theme::parse(theme).ok_or(format!("unknown theme \"{theme}\" (light or dark)"))?);
+                Ok(json!({ "theme": theme }))
             }
             "figure_view" => {
                 // zoom/pan: new limits for one panel (null restores the drawn ones)
@@ -819,7 +841,7 @@ impl Kernel {
                 } else if !cur.set_view(orig, path, xlim, ylim) {
                     return Err(format!("figure {id} has no zoomable axes at \"{path}\""));
                 }
-                Ok(json!({ "svg": cur.to_svg() }))
+                Ok(json!({ "svg": figures::screen_svg(cur) }))
             }
             "figure_pick" => {
                 // hover readout: the data point nearest to (x, y)
@@ -842,7 +864,7 @@ impl Kernel {
                     "figure_props" => Ok(figures::props(cur)),
                     "figure_edit" => {
                         figures::edit(cur, args)?;
-                        Ok(json!({ "svg": cur.to_svg() }))
+                        Ok(json!({ "svg": figures::screen_svg(cur) }))
                     }
                     "figure_image" => {
                         let (bytes, mime) = figures::image(cur, args.get("format").and_then(Json::as_str).unwrap_or("png"), scale)?;
@@ -1057,7 +1079,7 @@ impl Kernel {
                 // real time: the last seconds, as on an oscilloscope
                 let window = args.get("window").and_then(Json::as_f64).filter(|w| *w > 0.0).unwrap_or(10.0);
                 let xlim = if speed.is_some() && t_end > window { ((time - window).max(0.0), time.max(window)) } else { (0.0, t_end) };
-                let figures: Vec<String> = numera_sim::scope_figures(&c, &r, Some(xlim), LIVE_POINTS).iter().map(|f| f.to_svg()).collect();
+                let figures: Vec<String> = numera_sim::scope_figures(&c, &r, Some(xlim), LIVE_POINTS).iter().map(figures::screen_svg).collect();
                 Ok(json!({ "done": false, "time": time, "t_end": if t_end.is_finite() { json!(t_end) } else { Json::Null }, "points": r.t.len(), "figures": figures, "values": sink_values(&c, &r), "charts": charts_json(&r), "realtime": rt }))
             }
             // a real-time run takes the parameters of the edited model between two steps
@@ -1100,7 +1122,7 @@ impl Kernel {
                 let (_, session, model) = self.tuning(args)?;
                 let window = args.get("window").and_then(Json::as_f64).filter(|w| *w > 0.0).unwrap_or(10.0);
                 let mut out = tuning_json(session, model);
-                out["figures"] = tuning_figures(session, window).iter().map(|f| f.to_svg()).collect();
+                out["figures"] = tuning_figures(session, window).iter().map(figures::screen_svg).collect();
                 Ok(out)
             }
             // the model was edited: pass changed parameters on to the board
@@ -1310,6 +1332,43 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("New title"));
         assert!(k.handle("figure_save", &json!({ "id": id, "path": dir.join("f.gif").to_str().unwrap() })).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn plots_follow_the_display_theme_and_files_stay_light() {
+        let mut k = Kernel::new();
+        // (the display theme is global: this test asks for themes explicitly, so tests
+        // running at the same time are not affected)
+        assert!(k.handle("set_theme", &json!({ "theme": "light" })).is_ok());
+        assert!(k.handle("set_theme", &json!({ "theme": "sepia" })).is_err());
+        let r = k.handle("eval", &json!({ "code": "plot(1:3, \"title\", \"T\"); show(\"x^2\")" })).unwrap();
+        let id = r["figure_ids"][0].as_u64().unwrap();
+        let dark = k.handle("figure_svg", &json!({ "id": id, "theme": "dark" })).unwrap()["svg"].as_str().unwrap().to_string();
+        assert!(dark.contains("<svg data-plot-theme=\"dark\"") && dark.contains("\"#e5e7eb\""));
+        let light = k.handle("figure_svg", &json!({ "id": id, "theme": "light" })).unwrap()["svg"].as_str().unwrap().to_string();
+        assert!(light.contains("data-plot-theme=\"light\"") && light.contains("\"#ffffff\""));
+        // a formula follows the text colour and is not marked
+        assert!(!r["figures"][1].as_str().unwrap().contains("data-plot-theme"));
+        // export: a kept figure is drawn again light, a figure no longer kept is turned light
+        let cells = k.with_values(vec![json!({ "kind": "code", "figures": [dark.clone(), dark], "figure_ids": [id, 999_999] })]);
+        let (a, b) = (cells[0]["figures"][0].as_str().unwrap(), cells[0]["figures"][1].as_str().unwrap());
+        assert!(!a.contains("data-plot-theme") && a.contains("\"#ffffff\""));
+        assert!(b.contains("data-plot-theme=\"light\"") && b.contains("\"#ffffff\""));
+        // a figure that chose its theme keeps it, unmarked
+        let t = k.handle("eval", &json!({ "code": "plot(1:3); theme(\"dark\")" })).unwrap();
+        assert!(!t["figures"][0].as_str().unwrap().contains("data-plot-theme"));
+    }
+
+    #[test]
+    fn light_svg_maps_dark_colours_back_once() {
+        let s = r##"<svg data-plot-theme="dark"><rect fill="#111827"/><text fill="#e5e7eb">a</text><line stroke="#374151"/><path stroke="#dc2626"/></svg>"##;
+        assert_eq!(
+            figures::light_svg(s),
+            r##"<svg data-plot-theme="light"><rect fill="#ffffff"/><text fill="#111827">a</text><line stroke="#e5e7eb"/><path stroke="#dc2626"/></svg>"##
+        );
+        // a light plot is left alone
+        let l = r##"<svg data-plot-theme="light"><rect fill="#111827"/></svg>"##;
+        assert_eq!(figures::light_svg(l), l);
     }
 
     #[test]

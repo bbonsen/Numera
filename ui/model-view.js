@@ -171,6 +171,7 @@ const ModelView = (() => {
     const up = () => {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
+      window.NumeraLayout?.keep("split");
     };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
