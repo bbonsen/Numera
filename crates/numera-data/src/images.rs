@@ -2,12 +2,13 @@
 //! by hand (the `tiff` crate is not in the dependency tree; `weezl` and `flate2` are, for
 //! LZW and Deflate).
 //!
-//! Pixels come back as doubles in the file's own range, as MATLAB's uint8/uint16 values
-//! would be: 0–255 for 8-bit files, 0–65535 for 16-bit ones, 0–1 for floating point.
-//! A grey image is an H×W matrix, a colour one `{R, G, B}` (see numera_core::imaging).
+//! As in MATLAB, an image comes back as an H×W (grey) or H×W×3 (colour) array of class
+//! uint8 for 8-bit files, uint16 for 16-bit ones, single (0–1) for floating point, and
+//! logical for 1-bit TIFF (see numera_core::imaging).
 
 use numera_core::error::{Error, Result};
-use numera_core::imaging::{channels, image_value, white};
+use numera_core::imaging::{channels, image_value, Image};
+use numera_core::numtype::NumClass;
 use numera_core::interp::Interpreter;
 use numera_core::matrix::Matrix;
 use numera_core::value::Value;
@@ -20,6 +21,9 @@ pub struct Pixels {
     pub height: usize,
     pub samples: usize,
     pub data: Vec<f64>,
+    /// Bits per sample: 8 or 16 (integers, 0–255 or 0–65535), 32 (floating point, 0–1),
+    /// or 1 (black and white, 0 or 255).
+    pub bits: u8,
 }
 
 impl Pixels {
@@ -88,8 +92,9 @@ pub fn read(path: &Path) -> Result<Pixels> {
         (_, _, false) => img.to_rgb32f().into_raw().into_iter().map(f64::from).collect(),
         (_, _, true) => img.to_rgba32f().into_raw().into_iter().map(f64::from).collect(),
     };
-    let s = if !colour && ct.bytes_per_pixel() as usize / samples > 2 { if alpha { 4 } else { 3 } } else { s };
-    Ok(Pixels { width: w, height: h, samples: s, data })
+    let per = ct.bytes_per_pixel() as usize / samples;
+    let s = if !colour && per > 2 { if alpha { 4 } else { 3 } } else { s };
+    Ok(Pixels { width: w, height: h, samples: s, data, bits: [8, 16].get(per - 1).copied().unwrap_or(32) })
 }
 
 /// Options of `imwrite`.
@@ -161,50 +166,139 @@ fn text(v: &Value) -> Option<String> {
     }
 }
 
-/// Integer sample values for a file of `depth` bits from image values in 0–1, 0–255 or
-/// 0–65535.
-fn quantize(m: &Matrix, from: f64, depth: u8) -> Vec<f64> {
+/// Integer sample values for a file of `depth` bits from image values from black `lo` to
+/// white `hi` (the image's class range).
+fn quantize(m: &Matrix, (lo, hi): (f64, f64), depth: u8) -> Vec<f64> {
     let top = if depth == 16 { 65535.0 } else { 255.0 };
-    m.data.iter().map(|&v| if v.is_nan() { 0.0 } else { (v / from * top).round().clamp(0.0, top) }).collect()
+    m.data.iter().map(|&v| if v.is_nan() { 0.0 } else { ((v - lo) / (hi - lo) * top).round().clamp(0.0, top) }).collect()
+}
+
+/// The image value of decoded pixels (without alpha) and the alpha plane, by bit depth.
+pub fn to_values(p: &Pixels) -> (Value, Option<Value>) {
+    let mut planes = p.planes();
+    let alpha = if p.samples == 2 || p.samples == 4 { planes.pop() } else { None };
+    let make = |ch: Vec<Matrix>| match p.bits {
+        1 => {
+            let img = image_value(ch, None);
+            Value::Bool(img.to_matrix().expect("numbers").map(|v| f64::from(v > 0.0)))
+        }
+        8 => image_value(ch, Some(NumClass::UInt8)),
+        16 => image_value(ch, Some(NumClass::UInt16)),
+        _ => image_value(ch, Some(NumClass::Single)),
+    };
+    (make(planes), alpha.map(|a| make(vec![a])))
+}
+
+/// The file format from the first bytes.
+fn sniff(b: &[u8]) -> Option<&'static str> {
+    Some(if b.starts_with(b"\x89PNG") {
+        "png"
+    } else if b.starts_with(&[0xFF, 0xD8]) {
+        "jpg"
+    } else if b.starts_with(b"II*\0") || b.starts_with(b"MM\0*") {
+        "tif"
+    } else if b.starts_with(b"GIF8") {
+        "gif"
+    } else if b.starts_with(b"BM") {
+        "bmp"
+    } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        return None;
+    })
+}
+
+/// `imfinfo`: what a file holds, as MATLAB's fields (the ones every format has).
+fn info(path: &Path) -> Result<Value> {
+    use numera_core::containers::{struct_val, StructArray};
+    let bytes = std::fs::read(path).map_err(|e| Error::msg(format!("cannot read \"{}\": {e}", path.display())))?;
+    let format = sniff(&bytes).ok_or_else(|| bad_format(&format_of(path).unwrap_or_default()))?;
+    let p = read(path)?;
+    // palette images: PNG colour type 3, every GIF, TIFF photometric 3 (read as RGB)
+    let indexed = match format {
+        "png" => bytes.get(25) == Some(&3),
+        "gif" => true,
+        "bmp" => bytes.get(28).is_some_and(|&b| b <= 8),
+        _ => false,
+    };
+    let colour = p.samples >= 3;
+    let bits = if p.bits == 1 { 1 } else { p.bits as usize };
+    let depth = if indexed { if format == "bmp" { bytes[28] as usize } else { 8 } } else { bits * p.samples };
+    let colour_type = if indexed {
+        "indexed"
+    } else if colour {
+        "truecolor"
+    } else {
+        "grayscale"
+    };
+    let meta = std::fs::metadata(path).ok();
+    let modified = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64().floor());
+    let zone = numera_core::tz::zone("local").ok();
+    let date = modified.map(|t| numera_core::time::format_zoned(t, "dd-MMM-yyyy HH:mm:ss", zone.as_deref())).unwrap_or_default();
+    let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).display().to_string();
+    let full = full.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(full);
+    let num = |v: f64| Value::Num(Matrix::scalar(v));
+    let fields = vec![
+        ("Filename".to_string(), Value::Str(full)),
+        ("FileModDate".to_string(), Value::Str(date)),
+        ("FileSize".to_string(), num(bytes.len() as f64)),
+        ("Format".to_string(), Value::Str(format.into())),
+        ("Width".to_string(), num(p.width as f64)),
+        ("Height".to_string(), num(p.height as f64)),
+        ("BitDepth".to_string(), num(depth as f64)),
+        ("ColorType".to_string(), Value::Str(colour_type.into())),
+        ("NumberOfSamples".to_string(), num(p.samples as f64)),
+        ("HasAlpha".to_string(), Value::boolean(p.samples == 2 || p.samples == 4)),
+    ];
+    Ok(struct_val(StructArray::scalar(fields)))
 }
 
 pub fn register(it: &mut Interpreter) {
     it.register(
+        "imfinfo",
+        "imfinfo(\"file\") — what an image file holds: Filename, FileModDate, FileSize, Format, Width, Height, BitDepth\n  (bits per pixel), ColorType (\"truecolor\", \"grayscale\" or \"indexed\"), NumberOfSamples and HasAlpha",
+        |_, a, _| {
+            let name = a.first().and_then(text).ok_or_else(|| Error::msg("give the file name: imfinfo(\"photo.png\")"))?;
+            Ok(vec![info(Path::new(&name))?])
+        },
+    );
+    it.register(
         "imread",
-        "imread(\"file\") — read a PNG, JPEG, TIFF, GIF, BMP or WebP image: an H×W matrix for grey images, {R, G, B} for colour,\n  values 0–255 (16-bit files 0–65535); [A, map, alpha] = imread(...) also gives the transparency (map is always [])",
+        "imread(\"file\") — read a PNG, JPEG, TIFF, GIF, BMP or WebP image: an H×W array for grey images, H×W×3 for colour,\n  uint8 (16-bit files uint16, float TIFF single); [A, map, alpha] = imread(...) also gives the transparency (map is always [])",
         |_, a, nargout| {
             let name = a.first().and_then(text).ok_or_else(|| Error::msg("give the file name: imread(\"photo.png\")"))?;
             if a.len() > 1 {
                 return Err(Error::msg("imread takes one file name").hint("the format comes from the file itself"));
             }
             let p = read(Path::new(&name))?;
-            let mut planes = p.planes();
-            let alpha = if p.samples == 2 || p.samples == 4 { planes.pop() } else { None };
-            let mut out = vec![image_value(planes)];
+            let (img, alpha) = to_values(&p);
+            let mut out = vec![img];
             if nargout > 1 {
                 out.push(Value::Num(Matrix::empty()));
-                out.push(Value::Num(alpha.unwrap_or_else(Matrix::empty)));
+                out.push(alpha.unwrap_or_else(|| Value::Num(Matrix::empty())));
             }
             Ok(out)
         },
     );
     it.register(
         "imwrite",
-        "imwrite(A, \"file\") — save an image (format from the extension: png, jpg, tif, gif, bmp, webp); values 0–1 or 0–255 give 8 bits,\n  0–65535 gives 16 bits (PNG, TIFF). imwrite(X, map, \"file\") writes an indexed image in colour.\n  Options: \"Alpha\", A (transparency, PNG/TIFF), \"Quality\", 0–100 (JPEG, default 75), \"BitDepth\", 8 | 16",
+        "imwrite(A, \"file\") — save an H×W or H×W×3 image (format from the extension: png, jpg, tif, gif, bmp, webp); uint8 and double (0–1)\n  give 8 bits, uint16 gives 16 bits (PNG, TIFF). imwrite(X, map, \"file\") writes an indexed image in colour.\n  Options: \"Alpha\", A (transparency, PNG/TIFF), \"Quality\", 0–100 (JPEG, default 75), \"BitDepth\", 8 | 16",
         |_, a, _| {
             let Some(fpos) = a.iter().position(|v| text(v).is_some()) else {
                 return Err(Error::msg("give the image and a file name: imwrite(A, \"out.png\")"));
             };
             let name = text(&a[fpos]).expect("checked");
             let path = Path::new(&name);
-            let mut planes = match &a[..fpos] {
+            let img = match &a[..fpos] {
                 [img] => channels(img, "imwrite's image")?,
                 [x, map] => {
+                    // values 1..N pick rows (uint8 images: 0..N-1, as MATLAB)
+                    let shift = if matches!(x, Value::Typed(_)) { 1.0 } else { 0.0 };
                     let (x, map) = (x.to_matrix()?, map.to_matrix()?);
                     if map.cols != 3 || map.rows == 0 {
                         return Err(Error::msg("the colormap of an indexed image is N×3"));
                     }
-                    (0..3).map(|k| x.map(|v| map.data[k * map.rows + (v.round().clamp(1.0, map.rows as f64) as usize - 1)])).collect()
+                    Image::new((0..3).map(|k| x.map(|v| map.data[k * map.rows + ((v + shift).round().clamp(1.0, map.rows as f64) as usize - 1)])).collect(), None)
                 }
                 _ => return Err(Error::msg("give imwrite(A, \"file\") or imwrite(X, map, \"file\")")),
             };
@@ -215,11 +309,11 @@ pub fn register(it: &mut Interpreter) {
                 rest = &rest[1..];
             }
             let mut opts = WriteOptions::default();
-            let mut alpha: Option<Matrix> = None;
+            let mut alpha: Option<Value> = None;
             for kv in rest.chunks(2) {
                 let key = text(&kv[0]).ok_or_else(|| Error::msg("imwrite options are name/value pairs"))?.to_lowercase();
                 match key.as_str() {
-                    "alpha" => alpha = Some(kv[1].to_matrix()?),
+                    "alpha" => alpha = Some(kv[1].clone()),
                     "quality" => {
                         let q = kv[1].as_scalar()?;
                         if !(0.0..=100.0).contains(&q) {
@@ -240,28 +334,28 @@ pub fn register(it: &mut Interpreter) {
             if !matches!(fmt.as_str(), "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "bmp" | "webp") {
                 return Err(bad_format(&fmt));
             }
-            let (h, w) = (planes[0].rows, planes[0].cols);
+            let (h, w) = (img.rows(), img.cols());
             if h == 0 || w == 0 {
                 return Err(Error::msg("the image is empty"));
             }
-            let from = white(&planes);
-            let depth = opts.bit_depth.unwrap_or(if from > 255.0 && matches!(fmt.as_str(), "png" | "tif" | "tiff") { 16 } else { 8 });
+            let deep = matches!(img.class, Some(NumClass::UInt16 | NumClass::Int16 | NumClass::UInt32 | NumClass::Int32 | NumClass::UInt64 | NumClass::Int64));
+            let depth = opts.bit_depth.unwrap_or(if deep && matches!(fmt.as_str(), "png" | "tif" | "tiff") { 16 } else { 8 });
+            let mut q: Vec<Vec<f64>> = img.ch.iter().map(|m| quantize(m, img.range(), depth)).collect();
             if let Some(al) = alpha {
-                if al.rows != h || al.cols != w {
-                    return Err(Error::msg(format!("the alpha channel must be {h}×{w} like the image, got {}×{}", al.rows, al.cols)));
+                let al = channels(&al, "the alpha channel")?;
+                if al.ch.len() != 1 || al.rows() != h || al.cols() != w {
+                    return Err(Error::msg(format!("the alpha channel must be {h}×{w} like the image, got {}×{}", al.rows(), al.cols())));
                 }
-                planes.push(al);
+                q.push(quantize(&al.ch[0], al.range(), depth));
             }
-            let alpha_from = if planes.len() == 2 || planes.len() == 4 { white(&planes[planes.len() - 1..]) } else { from };
-            let n = planes.len();
-            let q: Vec<Vec<f64>> = planes.iter().enumerate().map(|(k, m)| quantize(m, if k == n - 1 && (n == 2 || n == 4) { alpha_from } else { from }, depth)).collect();
+            let n = q.len();
             let mut data = Vec::with_capacity(w * h * n);
             for r in 0..h {
                 for c in 0..w {
                     data.extend(q.iter().map(|p| p[c * h + r]));
                 }
             }
-            write(path, &fmt, &Pixels { width: w, height: h, samples: n, data }, depth, &opts)?;
+            write(path, &fmt, &Pixels { width: w, height: h, samples: n, data, bits: depth }, depth, &opts)?;
             Ok(vec![])
         },
     );
@@ -490,7 +584,7 @@ mod tiff {
             let idx = |v: f64| if bits == 1 { (v / 255.0) as usize } else { v as usize };
             let map = &map;
             let rgb: Vec<f64> = data.iter().flat_map(|&v| (0..3).map(move |k| (map[k * n + idx(v).min(n - 1)] as f64 / 257.0).round())).collect();
-            return Ok(Pixels { width: w, height: h, samples: 3, data: rgb });
+            return Ok(Pixels { width: w, height: h, samples: 3, data: rgb, bits: 8 });
         }
         // extra samples beyond grey+alpha / RGBA are dropped
         let samples = match (photo, spp) {
@@ -499,10 +593,10 @@ mod tiff {
             (_, 1) | (_, 2) => spp,
             _ => {
                 let keep: Vec<f64> = data.chunks(spp).map(|c| c[0]).collect();
-                return Ok(Pixels { width: w, height: h, samples: 1, data: keep });
+                return Ok(Pixels { width: w, height: h, samples: 1, data: keep, bits: bits.min(32) as u8 });
             }
         };
-        Ok(Pixels { width: w, height: h, samples, data })
+        Ok(Pixels { width: w, height: h, samples, data, bits: bits as u8 })
     }
 
     /// A little-endian baseline TIFF with LZW strips.
@@ -595,7 +689,7 @@ mod tests {
             let (w, h) = (37, 5000 / 37);
             let top = if depth == 16 { 65535 } else { 255 };
             let data: Vec<f64> = (0..w * h * s).map(|k| ((k * 7919) % (top + 1)) as f64).collect();
-            let p = Pixels { width: w, height: h, samples: s, data: data.clone() };
+            let p = Pixels { width: w, height: h, samples: s, data: data.clone(), bits: depth };
             let bytes = tiff::write(&p, depth);
             let back = tiff::read(&bytes).unwrap();
             assert_eq!((back.width, back.height, back.samples), (w, h, s));

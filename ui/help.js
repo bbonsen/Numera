@@ -35,7 +35,8 @@
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon optimset optimget optimoptions"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
-    ["Images", "imread imwrite imshow image imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
+    ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
+    ["Maps", "geoplot geoscatter geodensityplot geobasemap geolimits readgeojson"],
     ["Typeset math", "latex show"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
@@ -366,11 +367,30 @@ legend show</pre>
 <pre class="ex" data-fig="plots-images">[X, Y] = meshgrid(linspace(-2, 2, 200));
 I = exp(-(X.^2 + Y.^2));
 imwrite(I, "blob.png");
-J = imread("blob.png");           % 0–255
-subplot(1, 2, 1); imshow(J)
+J = imread("blob.png");           % uint8, 0–255
+subplot(1, 2, 1); imshow(J); colorbar
 subplot(1, 2, 2); imshow(imfilter(J, fspecial("sobel"), "replicate"), []); colormap(hot)</pre>
-<p><code>imread</code> reads PNG, JPEG, TIFF, GIF, BMP and WebP: a grey image is a matrix, a colour image
-<code>{R, G, B}</code> (three matrices), with values 0–255 (16-bit files 0–65535).</p>
+<p><code>imread</code> reads PNG, JPEG, TIFF, GIF, BMP and WebP as in MATLAB: a grey image is an H×W array, a colour
+image H×W×3 (<code>RGB(:, :, 1)</code> is red), of class <code>uint8</code> (16-bit files <code>uint16</code>). Functions
+such as <code>imresize</code>, <code>imfilter</code> and <code>rgb2gray</code> give the same class back;
+<code>im2double</code> turns an image into doubles 0–1. <code>imfinfo("photo.png")</code> tells the size, bit depth and
+colour type without reading the pixels into a variable, and <code>colorbar</code> shows the scale of a grey or indexed image.</p>
+<pre class="ex">RGB = uint8(cat(3, 255 * eye(64), zeros(64), 255 * triu(ones(64))));
+imwrite(RGB, "cross.png");
+info = imfinfo("cross.png")       % Width 64, Height 64, BitDepth 24, ColorType "truecolor"
+G = rgb2gray(imread("cross.png")); class(G)</pre>
+<h3>Maps</h3>
+<pre class="ex" data-fig="plots-maps">lat = [52.37 48.86 51.51 40.42 41.90 59.33];   % latitude first, degrees
+lon = [ 4.90  2.35 -0.13 -3.70 12.50 18.07];
+geoplot(lat, lon, "-o", "title", "A tour of Europe")
+figure
+geodensityplot(48 + 4*randn(400, 1), 8 + 8*randn(400, 1), "Projection", "mercator"); colorbar</pre>
+<p><code>geoplot</code>, <code>geoscatter</code> and <code>geodensityplot</code> draw on a map with lat/lon axes, over a
+coarse outline of the land that comes with Numera (good for a continent or the world; no country borders yet). <code>"Projection"</code> is
+<code>"equirectangular"</code> (default) or <code>"mercator"</code>; <code>geobasemap coastlines</code> or
+<code>geobasemap none</code> changes what is under the data, and <code>geolimits([35 60], [-12 30])</code> the part shown.
+<code>S = readgeojson("regions.geojson")</code> reads GeoJSON features (Type, Lat, Lon, Properties) and
+<code>geoplot(S)</code> draws them. In the app, hovering shows latitude and longitude.</p>
 <h3>Plot types</h3>
 <p>One example of each; click a name for its full description.</p>
 <div class="gallery">
@@ -413,6 +433,12 @@ contourf(X, Y, sin(X) .* cos(Y), 10)</pre></div>
 <div class="gal"><h4><a href="#" data-goto="fn:imshow"><code>imshow</code></a></h4>
 <pre class="ex" data-fig="fn-imshow">[X, Y] = meshgrid(linspace(-3, 3, 200));
 imshow(exp(-(X.^2 + Y.^2) / 2))</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:geoplot"><code>geoplot</code></a></h4>
+<pre class="ex" data-fig="fn-geoplot">geoplot([51.5 40.7], [-0.1 -74.0], "r-o")   % London to New York</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:geoscatter"><code>geoscatter</code></a></h4>
+<pre class="ex" data-fig="fn-geoscatter">geoscatter([35.7 -33.9 55.8 -22.9 19.4], [139.7 151.2 37.6 -43.2 -99.1], "Basemap", "coastlines")</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:geodensityplot"><code>geodensityplot</code></a></h4>
+<pre class="ex" data-fig="fn-geodensityplot">geodensityplot(45 + 5*randn(300, 1), 10 + 10*randn(300, 1)); colorbar</pre></div>
 <div class="gal"><h4><a href="#" data-goto="fn:image"><code>image</code></a></h4>
 <pre class="ex" data-fig="fn-image">image(magic(6))
 colormap(jet(36))</pre></div>

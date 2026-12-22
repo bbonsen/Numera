@@ -11,6 +11,7 @@
 mod colormap;
 mod decimate;
 pub mod export;
+pub mod geo;
 pub mod interact;
 mod field;
 mod layer;
@@ -142,6 +143,9 @@ pub struct Figure {
     /// Light or dark axes, text and background, when the figure chose one
     /// (`theme("dark")`); None follows the display theme on screen and is light in files.
     pub theme: Option<Theme>,
+    /// Geographic axes (`geoplot`, `geoscatter`, `geodensityplot`): series hold
+    /// longitude (x) and latitude (y) in degrees, drawn in a map projection.
+    pub geo: Option<geo::GeoAxes>,
 }
 
 /// Colours of the axes, grid, text and background.
@@ -194,6 +198,10 @@ impl Theme {
             ("nm:bg", "#ffffff", "#111827"),
             ("nm:paneline", "#d1d5db", "#4b5563"),
             ("nm:pane", "#f9fafb", "#1f2937"),
+            ("nm:sea", "#eef4fa", "#0f1a2a"),
+            ("nm:land", "#f4f2ec", "#232a35"),
+            ("nm:coast", "#9aa5b1", "#5b6878"),
+            ("nm:border", "#c3c7cd", "#465263"),
         ];
         let mut s = svg;
         if self == Theme::Dark {
@@ -410,6 +418,7 @@ impl Figure {
         }
         self.ytime = self.ytime.or(other.ytime);
         self.theme = self.theme.or(other.theme);
+        self.geo = self.geo.or(other.geo);
         self.axes_off |= other.axes_off;
         if self.xticklabels.is_empty() {
             self.xticklabels = other.xticklabels;
@@ -691,7 +700,10 @@ impl Figure {
 
     /// Draw this figure's axes, series and labels into the box [0, w] × [top, top + h].
     fn draw_axes(&self, s: &mut String, top: f64, w: f64, h: f64, index: usize, path: &str) {
-        let cbar = self.layers.iter().find_map(Layer::colorbar);
+        if self.geo.is_some_and(|g| !g.projected) {
+            return self.projected().draw_axes(s, top, w, h, index, path);
+        }
+        let cbar = self.layers.iter().find_map(|l| l.colorbar(&self.colormap));
         let entries = self.legend_entries();
         let outside = self.legend_loc == LegendLoc::Outside && !entries.is_empty();
         // left margin: room for the widest y tick label and the y-axis label
@@ -703,6 +715,20 @@ impl Figure {
         let pw = (w - ml - mr).max(10.0);
         let ph = (h - (mt - top) - mb).max(10.0);
         let ax = self.make_axes(ml, mt, pw, ph);
+        let id = fnv(
+            self.series
+                .iter()
+                .flat_map(|s| s.x.iter().chain(&s.y))
+                .map(|v| v.to_bits())
+                .chain(self.layers.iter().map(|l| l.hash()))
+                .chain([index as u64, top.to_bits()]),
+        );
+        // a map's sea, land and borders go under the grid
+        if let Some(g) = &self.geo {
+            let _ = write!(s, r#"<clipPath id="m{id:x}"><rect x="{ml}" y="{mt}" width="{pw}" height="{ph}"/></clipPath><g clip-path="url(#m{id:x})">"#);
+            geo::draw_basemap(g, &ax, s);
+            s.push_str("</g>");
+        }
 
         // grid & ticks
         let (xt, xminor, xlabels) = if self.axes_off { Default::default() } else { self.axis_ticks(true, ax.x0, ax.x1) };
@@ -731,20 +757,19 @@ impl Figure {
             }
             let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="nm:sub">{}</text>"##, ml - 6.0, y + 4.0, esc(l));
         }
-        let id = fnv(
-            self.series
-                .iter()
-                .flat_map(|s| s.x.iter().chain(&s.y))
-                .map(|v| v.to_bits())
-                .chain(self.layers.iter().map(|l| l.hash()))
-                .chain([index as u64, top.to_bits()]),
-        );
         let _ = write!(s, r#"<clipPath id="c{id:x}"><rect x="{ml}" y="{mt}" width="{pw}" height="{ph}"/></clipPath><g clip-path="url(#c{id:x})">"#);
         // filled fields sit under everything else
-        for l in &self.layers {
+        for (i, l) in self.layers.iter().enumerate() {
             match l {
                 Layer::Field(f) => field::draw(f, &ax, s, &self.colormap),
-                Layer::Raster(r) => raster::draw(r, &ax, s, &self.colormap),
+                Layer::Raster(r) => {
+                    // a see-through raster (a map's density) shows the land under it
+                    let g = self.layer_styles.get(i).is_some_and(|st| st.open_group(s));
+                    raster::draw(r, &ax, s, &self.colormap);
+                    if g {
+                        s.push_str("</g>");
+                    }
+                }
                 _ => {}
             }
         }
@@ -781,13 +806,18 @@ impl Figure {
         if let Some(t) = self.ylabel.as_ref().filter(|_| !self.axes_off) {
             s.push_str(&svg_label(t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, "nm:ink", ""));
         }
-        interact::axes_marker(s, &ax, path, self.xtime, self.ytime);
+        let kinds = self.geo.as_ref().map(geo::axis_kinds);
+        interact::axes_marker(s, &ax, path, self.xtime, self.ytime, kinds);
     }
 
     /// Tick positions (axis units), minor ticks and labels for the x (`is_x`) or y axis.
     fn axis_ticks(&self, is_x: bool, lo: f64, hi: f64) -> Ticks {
         let (custom, log) = if is_x { (&self.xticklabels, self.xlog) } else { (&self.yticklabels, self.ylog) };
         let (lo, hi) = (lo.min(hi), lo.max(hi));
+        if let Some(g) = &self.geo {
+            let (t, l) = geo::ticks(g, is_x, lo, hi);
+            return (t, Vec::new(), l);
+        }
         if !custom.is_empty() {
             let inside: Vec<&(f64, String)> = custom.iter().filter(|(p, _)| *p >= lo - 1e-9 && *p <= hi + 1e-9).collect();
             let every = inside.len() / if is_x { 14 } else { 24 } + 1;
@@ -828,17 +858,30 @@ impl Figure {
         if matches!(ser.kind, PlotKind::Line | PlotKind::Stairs | PlotKind::Area) {
             // long series are decimated to what the pixels can show (plot/decimate.rs)
             let marks = st.marker.map(|m| (m, decimate::markers(pts.clone(), area)));
-            let pts = decimate::line(pts, ax.left, ax.left + ax.pw);
-            let mut d = String::new();
-            for (k, (x, y)) in pts.iter().enumerate() {
-                if k == 0 {
-                    let _ = write!(d, "M{x:.2},{y:.2}");
-                } else if ser.kind == PlotKind::Stairs {
-                    let _ = write!(d, "H{x:.2}V{y:.2}");
-                } else {
-                    let _ = write!(d, "L{x:.2},{y:.2}");
+            // a NaN breaks a line into pieces, as in MATLAB (an area stays one piece)
+            let mut runs: Vec<Vec<(f64, f64)>> = vec![Vec::new()];
+            for (&a, &b) in ser.x.iter().zip(&ser.y) {
+                let (x, y) = (ax.sx(a), ax.sy(b));
+                if x.is_finite() && y.is_finite() {
+                    runs.last_mut().expect("a run").push((x, y));
+                } else if ser.kind != PlotKind::Area && runs.last().is_some_and(|r| !r.is_empty()) {
+                    runs.push(Vec::new());
                 }
             }
+            let runs: Vec<Vec<(f64, f64)>> = runs.into_iter().filter(|r| !r.is_empty()).map(|r| decimate::line(r, ax.left, ax.left + ax.pw)).collect();
+            let mut d = String::new();
+            for run in &runs {
+                for (k, (x, y)) in run.iter().enumerate() {
+                    if k == 0 {
+                        let _ = write!(d, "M{x:.2},{y:.2}");
+                    } else if ser.kind == PlotKind::Stairs {
+                        let _ = write!(d, "H{x:.2}V{y:.2}");
+                    } else {
+                        let _ = write!(d, "L{x:.2},{y:.2}");
+                    }
+                }
+            }
+            let pts: Vec<(f64, f64)> = runs.concat();
             if ser.kind == PlotKind::Area && pts.len() > 1 {
                 let base = ax.base();
                 let _ = write!(

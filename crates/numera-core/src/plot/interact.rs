@@ -21,14 +21,16 @@
 use super::{Axes, Figure, Layer, PlotKind};
 use std::fmt::Write;
 
-pub(crate) fn axes_marker(s: &mut String, ax: &Axes, path: &str, xtime: Option<crate::time::TimeKind>, ytime: Option<crate::time::TimeKind>) {
+/// `kinds` overrides the axis kinds (maps: `lon`, `lat` or `mercator`).
+pub(crate) fn axes_marker(s: &mut String, ax: &Axes, path: &str, xtime: Option<crate::time::TimeKind>, ytime: Option<crate::time::TimeKind>, kinds: Option<(&str, &str)>) {
     let b = |v: bool| if v { 1 } else { 0 };
     let t = |k: Option<crate::time::TimeKind>| k.map_or("-", |k| k.name());
+    let (xk, yk) = kinds.unwrap_or((t(xtime), t(ytime)));
     let _ = write!(
         s,
         r#"<rect class="nm-axes" data-path="{path}" data-time="{} {}" data-axes="{} {} {} {} {} {} {}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="none" stroke="none"/>"#,
-        t(xtime),
-        t(ytime),
+        xk,
+        yk,
         ax.x0,
         ax.x1,
         ax.y0,
@@ -166,7 +168,12 @@ impl Figure {
             }
         }
         if let Some(p) = self.panel_mut(path) {
-            p.ylim = ylim.or(orig_y);
+            // a map keeps its y limits in latitude; the app sends map units
+            let unproject = |(a, b): (f64, f64)| match p.geo {
+                Some(g) => (g.projection.lat(a), g.projection.lat(b)),
+                None => (a, b),
+            };
+            p.ylim = ylim.map(unproject).or(orig_y);
         }
         true
     }
@@ -185,6 +192,14 @@ impl Figure {
     /// are ignored.
     pub fn pick(&self, path: &str, x: f64, y: f64, xspan: f64, yspan: f64, max: f64) -> Option<Pick> {
         let p = self.panel(path)?;
+        // a map is picked in map units, as drawn
+        let projected;
+        let p = if p.geo.is_some() {
+            projected = p.projected();
+            &projected
+        } else {
+            p
+        };
         let tx = |v: f64| if p.xlog { v.log10() } else { v };
         let ty = |v: f64| if p.ylog { v.log10() } else { v };
         let (cx, cy) = (tx(x), ty(y));

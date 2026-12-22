@@ -15,3 +15,4 @@ flate2 = "1"
 # PNG, JPEG, GIF, BMP and WebP for imread/imwrite (already in the tree through typst)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 weezl = "0.1"
+serde_json.workspace = true
