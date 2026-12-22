@@ -839,6 +839,14 @@ int(exp(x)*log(x) + exp(x)/x, x), int(1/(2 + cos(x)), x, 0, 2*pi)</pre>
 whole solution: a finite sum when the data are modes, otherwise a Fourier series written with
 <code>symsum</code>, which <code>double</code> adds up. <code>int</code> says when an integral such as
 <code>exp(x)/x</code> has no elementary antiderivative.</p>
+<p>For integrands built from <code>exp</code>, <code>log</code> and <code>atan</code> (nested to any depth, with
+rational functions of <code>x</code>) <code>int</code> runs the Risch algorithm: it finds an antiderivative when
+one exists, or proves that none does (<code>int(x^x)</code>, <code>int(log(log(x)))</code>,
+<code>int(exp(x)*log(x))</code> report "it has no elementary antiderivative"). Square roots and
+other algebraic functions are outside it.</p>
+<pre class="ex">syms x
+int(x^x*(log(x) + 1), x), int((exp(x) + 1)/(exp(x) + x), x)
+int(log(log(x))/x, x), int(exp(x)/(1 + exp(2*x)), x)</pre>
 <pre class="ex">syms x
 assume(x > 3); solve(x^2 == 16, x), simplify(abs(x - 3))
 assume(x, "clear"); int(1/(1 + tan(x)^2), x, 0, pi)

@@ -1133,7 +1133,7 @@ pub fn register(it: &mut Interpreter) {
     }
     it.register(
         "int",
-        "int(f) or int(f, x) — antiderivative; int(f, x, a, b) — definite integral.\n  Handles polynomials, rational functions (partial fractions), exp/sin/cos/log of linear arguments,\n  integration by parts for polynomial × exp/sin/cos/log, and substitution.",
+        "int(f) or int(f, x) — antiderivative; int(f, x, a, b) — definite integral.\n  Handles polynomials, rational functions (partial fractions), exp/sin/cos/log of linear arguments,\n  integration by parts for polynomial × exp/sin/cos/log, and substitution; then the Risch algorithm\n  for towers of exp, log and atan, which also proves when there is no elementary antiderivative\n  (exp(x^2), 1/log(x), x^x).",
         |_, a, _| int_builtin(&a),
     );
     it.register(

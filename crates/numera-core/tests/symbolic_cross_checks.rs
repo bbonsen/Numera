@@ -221,3 +221,98 @@ fn elementary_extensions_differentiate_back() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// Round 5: the Risch algorithm for towers of exponentials and logarithms. Derivatives of
+/// elementary functions are integrated back (each checked numerically), and none is ever
+/// reported as non-elementary; the integrands the heuristics alone did not do are marked.
+#[test]
+fn risch_towers_differentiate_back() {
+    use numera_sym::risch::{risch, Verdict};
+    let antiderivatives = [
+        // the heuristics alone found no antiderivative of these derivatives
+        "x^x/(1 + x)",
+        "exp(exp(x))/(1 + x)",
+        "exp(x)*log(x)/(x + 1)^2",
+        "exp(x^2)/(log(x) + 1)",
+        "log(x)*exp(x)/(x + exp(x))",
+        "exp(x)/(log(x) + exp(x))",
+        "x/(1 + log(x)*exp(x))",
+        // towers that both find
+        "exp(x)*log(x)",
+        "log(log(x))*x",
+        "log(exp(x) + 1)",
+        "exp(x)/(x + 1)",
+        "exp(x*log(x))",
+        "exp(exp(x))/x",
+        "log(x)^2*exp(x)/(1 + x^2)",
+        "log(x^2 + 1)*exp(x*exp(x))",
+        "1/(exp(x) + x)",
+        "log(exp(x) + log(x))",
+        "x^3*exp(-x^2)",
+        "log(x)/(log(x) + 1)",
+        "exp(2*x)*log(log(x))",
+        "exp(x)/(x + log(x))^2",
+        "x*exp(x)/(exp(x) + 2)^2",
+        "atan(exp(x))*x",
+        "log(log(x)^2 + 1)/x",
+        "(exp(x)*log(x) + x)^3",
+        "x^2*exp(log(x)*exp(x))",
+        "log(exp(x)/x)*exp(x)",
+        "exp(10)*x^4/(exp(x) + 9)^2",
+        "exp(x + exp(2*x + 4))",
+        "exp(2*x*exp(x)/(x^2 + 1))",
+    ];
+    let mut failed = Vec::new();
+    for s in antiderivatives {
+        let f = calculus::diff(&e(s), &x());
+        if matches!(risch(&f, &x()), Verdict::NonElementary) {
+            failed.push(format!("d/dx {s} reported as not elementary"));
+            continue;
+        }
+        match calculus::integrate(&f, &x()) {
+            Some(big_f) if check::antiderivative(&f, &big_f, &x()) == Some(true) => {}
+            other => failed.push(format!("d/dx {s} → {other:?}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Integrals proved non-elementary by the Risch algorithm: logarithmic integrals, the
+/// exponential integral, the error function, dilogarithms and nested exponentials.
+#[test]
+fn risch_proves_non_elementary() {
+    use numera_sym::risch::{risch, Verdict};
+    let proved = [
+        "exp(x^2)",
+        "exp(-x^2)",
+        "pi*exp(x^2) + x",
+        "exp(x)/x",
+        "exp(1/x)",
+        "x^5*exp(x)/(x + 1)",
+        "x^3*exp(x^2)/(x^2 + 1)",
+        "1/log(x)",
+        "log(log(x))",
+        "log(x)/(x + 1)",
+        "log(x)*log(x + 1)",
+        "exp(exp(x))",
+        "x^x",
+        "exp(x)*log(x)",
+        "exp(x)*log(x)^2",
+        "exp(-x^2)*log(x)",
+        "1/(exp(x) + x)",
+        "exp(x)/(exp(x) - x)",
+        "x*exp(x^2)*log(x)",
+    ];
+    let mut failed = Vec::new();
+    for s in proved {
+        match risch(&e(s), &x()) {
+            Verdict::NonElementary => {}
+            v => failed.push(format!("{s}: {v:?}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    // outside the transcendental tower: no proof is claimed
+    for s in ["exp(x)/sqrt(x)", "exp(x)*sin(x)/x", "exp(a*x^2)", "1/log(x + sqrt(x))"] {
+        assert!(matches!(risch(&e(s), &x()), Verdict::Unknown), "{s}");
+    }
+}
