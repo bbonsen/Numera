@@ -6,8 +6,11 @@
 
 use numera_core::{Interpreter, Value};
 use serde_json::{json, Value as Json};
+use std::cell::RefCell;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -41,6 +44,66 @@ pub struct Server {
     interp: Interpreter,
     figure_dir: PathBuf,
     figure_count: usize,
+    /// While [`Server::serve`] runs: the way to its writer, for output sent while an
+    /// `eval` is still running.
+    live: Option<Sender<Outgoing>>,
+    /// The `progressToken` of the tool call being answered, if the client gave one.
+    progress_token: Option<Json>,
+}
+
+/// What the writer of [`Server::serve`] writes: a message, or output of a running `eval`
+/// for the call with this progress token.
+enum Outgoing {
+    Message(String),
+    Output(Json, String),
+}
+
+/// Output of a running `eval` is gathered for this long before it is sent, so a loop that
+/// prints many short lines sends a few notifications, not one per line.
+const OUTPUT_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+/// Gathered output is sent at once when it reaches this many bytes.
+const OUTPUT_CHUNK: usize = 64 * 1024;
+
+/// Write the messages of [`Server::serve`] in order. Output of a running `eval` goes out
+/// as `notifications/progress` with the text as its `message`, gathered for
+/// [`OUTPUT_DELAY`]; its `progress` is the number of bytes sent so far.
+fn write_messages(rx: Receiver<Outgoing>, output: &mut impl Write) -> std::io::Result<()> {
+    let mut pending: Option<(Json, String)> = None;
+    let mut sent: usize = 0;
+    let mut flush = |pending: &mut Option<(Json, String)>, output: &mut dyn Write| -> std::io::Result<()> {
+        if let Some((token, text)) = pending.take() {
+            sent += text.len();
+            let note = json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": token, "progress": sent, "message": text } });
+            writeln!(output, "{note}")?;
+            output.flush()?;
+        }
+        Ok(())
+    };
+    loop {
+        let next = if pending.is_some() { rx.recv_timeout(OUTPUT_DELAY) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+        match next {
+            Ok(Outgoing::Output(token, text)) => {
+                if pending.as_ref().is_some_and(|(t, _)| *t != token) {
+                    flush(&mut pending, output)?;
+                }
+                let full = {
+                    let p = pending.get_or_insert_with(|| (token, String::new()));
+                    p.1.push_str(&text);
+                    p.1.len() >= OUTPUT_CHUNK
+                };
+                if full {
+                    flush(&mut pending, output)?;
+                }
+            }
+            Ok(Outgoing::Message(line)) => {
+                flush(&mut pending, output)?;
+                writeln!(output, "{line}")?;
+                output.flush()?;
+            }
+            Err(RecvTimeoutError::Timeout) => flush(&mut pending, output)?,
+            Err(RecvTimeoutError::Disconnected) => return flush(&mut pending, output),
+        }
+    }
 }
 
 impl Default for Server {
@@ -116,14 +179,14 @@ impl Server {
         numera_data::register(&mut interp);
         // the saved folders, ~/Numera/lib and the installed packages
         interp.use_user_path();
-        Server { interp, figure_dir: std::env::temp_dir().join("numera-figures"), figure_count: 0 }
+        Server { interp, figure_dir: std::env::temp_dir().join("numera-figures"), figure_count: 0, live: None, progress_token: None }
     }
 
     pub fn tools() -> Json {
         json!([
             {
                 "name": "eval",
-                "description": "Run Numera code (MATLAB/Octave-like matrix language) in a persistent session. Variables persist between calls. End a statement with `;` to hide its output. Plots (plot, scatter, bar, stairs) are saved as SVG files whose paths are returned. Call help() to list functions. A call stops with an error after `timeout` seconds (default 60, at most 3600); the variables assigned before the stop are kept. Function files (name.nm) in the user library folder (userpath), on the search path (path, addpath) and in installed packages (pkg list) are callable by name; help name shows a function's help.",
+                "description": "Run Numera code (MATLAB/Octave-like matrix language) in a persistent session. Variables persist between calls. End a statement with `;` to hide its output. Plots (plot, scatter, bar, stairs) are saved as SVG files whose paths are returned. Call help() to list functions. A call stops with an error after `timeout` seconds (default 60, at most 3600); the variables assigned before the stop are kept. Function files (name.nm) in the user library folder (userpath), on the search path (path, addpath) and in installed packages (pkg list) are callable by name; help name shows a function's help. When the call has a progressToken, printed output is also sent while the code runs, as notifications/progress messages.",
                 "inputSchema": { "type": "object", "properties": {
                     "code": { "type": "string", "description": "Numera source code" },
                     "timeout": { "type": "number", "description": "Seconds the code may run before it is stopped (default 60, at most 3600)" }
@@ -177,7 +240,25 @@ impl Server {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         });
-        let (out, err) = self.interp.run(code);
+        // with a progress token, printed text also goes to the client as it is printed
+        let streamed = match (&self.live, &self.progress_token) {
+            (Some(tx), Some(token)) => {
+                let (tx, token) = (tx.clone(), token.clone());
+                let all = Rc::new(RefCell::new(String::new()));
+                let keep = all.clone();
+                self.interp.set_output_sink(move |s| {
+                    keep.borrow_mut().push_str(s);
+                    let _ = tx.send(Outgoing::Output(token.clone(), s.to_string()));
+                });
+                Some(all)
+            }
+            _ => None,
+        };
+        let (mut out, err) = self.interp.run(code);
+        if let Some(all) = streamed {
+            self.interp.clear_output_sink();
+            out.insert_str(0, &all.borrow());
+        }
         let _ = done.send(());
         let _ = watchdog.join();
         let err = err.map(|mut e| {
@@ -298,6 +379,7 @@ impl Server {
                 let params = msg.get("params").cloned().unwrap_or(Json::Null);
                 let name = params.get("name").and_then(Json::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                self.progress_token = params.get("_meta").and_then(|m| m.get("progressToken")).filter(|t| t.is_string() || t.is_number()).cloned();
                 // a bug in one tool call answers with an error instead of ending the server (review AP-2)
                 Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.call_tool(name, &args)))
                     .unwrap_or_else(|p| {
@@ -307,29 +389,44 @@ impl Server {
             }
             _ => Err(json!({ "code": -32601, "message": format!("method not found: {method}") })),
         };
+        self.progress_token = None;
         Some(match result {
             Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
             Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e }),
         })
     }
 
-    /// Serve until the input closes.
-    pub fn serve(&mut self, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
-        for line in input.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let resp = match serde_json::from_str::<Json>(&line) {
-                Ok(msg) => self.handle(&msg),
-                Err(e) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("parse error: {e}") } })),
-            };
-            if let Some(r) = resp {
-                writeln!(output, "{r}")?;
-                output.flush()?;
-            }
-        }
-        Ok(())
+    /// Serve until the input closes. A writer thread writes the replies, and the output of
+    /// an `eval` whose call has a `progressToken` while it runs (`notifications/progress`).
+    pub fn serve(&mut self, input: impl BufRead, mut output: impl Write + Send) -> std::io::Result<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || write_messages(rx, &mut output));
+            self.live = Some(tx.clone());
+            let read = (|| {
+                for line in input.lines() {
+                    let line = line?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let resp = match serde_json::from_str::<Json>(&line) {
+                        Ok(msg) => self.handle(&msg),
+                        Err(e) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("parse error: {e}") } })),
+                    };
+                    // the writer has stopped (its output is closed): stop reading
+                    if let Some(r) = resp {
+                        if tx.send(Outgoing::Message(r.to_string())).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            self.live = None;
+            drop(tx);
+            let written = writer.join().unwrap_or_else(|_| Err(std::io::Error::other("the writer stopped")));
+            read.and(written)
+        })
     }
 }
 
@@ -387,6 +484,44 @@ mod tests {
         let r = call(&mut server, "eval", json!({ "code": "disp(rand(600))" }));
         let text = r["content"][0]["text"].as_str().unwrap();
         assert!(text.len() < MAX_TEXT + 500 && text.contains("cut:"));
+    }
+
+    /// GP-3: with a progress token, eval's output reaches the client while the code runs,
+    /// as progress notifications before the reply; the reply still has all of it.
+    #[test]
+    fn eval_output_is_sent_while_the_code_runs() {
+        let call = |id: u64, code: &str, token: Option<Json>| {
+            let mut params = json!({ "name": "eval", "arguments": { "code": code } });
+            if let Some(t) = token {
+                params["_meta"] = json!({ "progressToken": t });
+            }
+            json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params }).to_string()
+        };
+        let input = [
+            call(1, "disp(1); pause(0.4); disp(2); for k = 1:3, fprintf('%d\\n', 10 + k); end", Some(json!("run-1"))),
+            call(2, "disp(3)", None),
+        ]
+        .join("\n");
+        let mut out = Vec::new();
+        Server::new().serve(input.as_bytes(), &mut out).unwrap();
+        let lines: Vec<Json> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let notes: Vec<&Json> = lines.iter().filter(|l| l["method"] == "notifications/progress").collect();
+        // "1" went out before the pause; the rest came after it
+        assert!(notes.len() >= 2, "{lines:?}");
+        assert!(notes.iter().all(|n| n["params"]["progressToken"] == "run-1"));
+        assert_eq!(notes[0]["params"]["message"], "1\n");
+        let text: String = notes.iter().map(|n| n["params"]["message"].as_str().unwrap()).collect();
+        assert_eq!(text, "1\n2\n11\n12\n13\n");
+        let progress: Vec<u64> = notes.iter().map(|n| n["params"]["progress"].as_u64().unwrap()).collect();
+        assert!(progress.windows(2).all(|w| w[0] < w[1]), "{progress:?}");
+        // every notification comes before the reply to its call, which has all the output
+        let reply = lines.iter().position(|l| l["id"] == 1).unwrap();
+        assert!(lines.iter().take(reply).filter(|l| l["method"] == "notifications/progress").count() == notes.len());
+        assert_eq!(lines[reply]["result"]["content"][0]["text"], "1\n2\n11\n12\n13\n");
+        // without a token nothing extra is sent
+        let last = lines.last().unwrap();
+        assert_eq!(last["id"], 2);
+        assert_eq!(last["result"]["content"][0]["text"], "3\n");
     }
 
     #[test]

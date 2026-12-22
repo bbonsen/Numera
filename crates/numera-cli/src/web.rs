@@ -79,7 +79,7 @@ type Request = (String, Json, std::sync::mpsc::Sender<Result<Json, String>>);
 /// The kernel on its own thread, like in the desktop app: requests queue up for it, while the
 /// connections are answered on threads of their own, so `interrupt` (the Stop button) gets
 /// through while code runs.
-fn spawn_kernel() -> (std::sync::mpsc::Sender<Request>, Arc<AtomicBool>) {
+fn spawn_kernel() -> (std::sync::mpsc::Sender<Request>, (Arc<AtomicBool>, numera_kernel::LiveHandle)) {
     let (tx, rx) = std::sync::mpsc::channel::<Request>();
     let (flag_tx, flag_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -87,7 +87,7 @@ fn spawn_kernel() -> (std::sync::mpsc::Sender<Request>, Arc<AtomicBool>) {
         .stack_size(64 * 1024 * 1024) // deep recursion in user code
         .spawn(move || {
             let mut kernel = Kernel::new();
-            let _ = flag_tx.send(kernel.interrupt_handle());
+            let _ = flag_tx.send((kernel.interrupt_handle(), kernel.live_output()));
             for (cmd, args, reply) in rx {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.handle(&cmd, &args)))
                     .unwrap_or_else(|_| Err("internal error in the kernel (please report this)".into()));
@@ -105,6 +105,8 @@ struct Server {
     allowed_hosts: [String; 2],
     kernel: Mutex<std::sync::mpsc::Sender<Request>>,
     interrupt: Arc<AtomicBool>,
+    /// The output of the running `eval`, for `eval_progress`.
+    live: numera_kernel::LiveHandle,
 }
 
 pub fn serve(port: u16, ui_dir: Option<PathBuf>) -> Result<(), String> {
@@ -119,13 +121,14 @@ pub fn serve(port: u16, ui_dir: Option<PathBuf>) -> Result<(), String> {
     let token = random_token();
     println!("Numera is running at http://127.0.0.1:{port}/?token={token}");
     println!("Press Ctrl+C to stop.");
-    let (kernel, interrupt) = spawn_kernel();
+    let (kernel, (interrupt, live)) = spawn_kernel();
     let server = Arc::new(Server {
         ui_dir,
         token,
         allowed_hosts: [format!("127.0.0.1:{port}"), format!("localhost:{port}")],
         kernel: Mutex::new(kernel),
         interrupt,
+        live,
     });
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -182,6 +185,9 @@ impl Server {
                 // the kernel's thread is busy with the code to stop
                 self.interrupt.store(true, Ordering::Relaxed);
                 Ok(json!({}))
+            } else if cmd == "eval_progress" {
+                // the output of the running eval so far, read while the kernel's thread runs it
+                Ok(numera_kernel::eval_progress(&self.live))
             } else {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let sent = self.kernel.lock().map_err(|e| e.to_string()).and_then(|k| k.send((cmd.to_string(), args, tx)).map_err(|e| e.to_string()));
