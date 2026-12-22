@@ -193,6 +193,19 @@ fn laplace_term(term: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
                     }
                 }
             }
+            Node::Fun(Func::SinInt | Func::CosInt, u) if kernel.is_none() && linear(u, t).is_some_and(|(_, b0)| b0.is_zero()) => {
+                kernel = Some(f.clone());
+                continue;
+            }
+            Node::Pfun(..) if kernel.is_none() => {
+                if let Some((_, nu, u)) = crate::special::as_bessel(&f) {
+                    let whole = nu.as_num().is_some_and(|n| n.is_integer() && !n.is_negative());
+                    if whole && matches!(crate::special::as_bessel(&f), Some(("besselj" | "besseli", ..))) && linear(u, t).is_some_and(|(_, b0)| b0.is_zero()) {
+                        kernel = Some(f.clone());
+                        continue;
+                    }
+                }
+            }
             Node::Ufun(..) => {
                 rest.push(f.clone());
                 continue;
@@ -254,7 +267,26 @@ fn laplace_term(term: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
                 Func::Sin => b.clone() / (s2 + b.powi(2)),
                 Func::Cos => s.clone() / (s2 + b.powi(2)),
                 Func::Sinh => b.clone() / (s2 - b.powi(2)),
+                // L{Si(bt)} = atan(b/s)/s, L{Ci(bt)} = −log(1 + s²/b²)/(2s)
+                Func::SinInt => Expr::fun(Func::Atan, b / s.clone()) / s.clone(),
+                Func::CosInt => {
+                    let l = if b.is_one() { (s2 + Expr::one()).log() } else { (Expr::one() + s2 / b.powi(2)).log() };
+                    (l / (Expr::int(2) * s.clone())).neg()
+                }
                 _ => s.clone() / (s2 - b.powi(2)),
+            }
+        }
+        Some(Node::Pfun(..)) => {
+            // L{Jₙ(bt)} = bⁿ/(√(s² + b²)·(s + √(s² + b²))ⁿ), Iₙ with s² − b²
+            let (name, nu, u) = crate::special::as_bessel(kernel.as_ref().unwrap()).unwrap();
+            let (b, _) = linear(u, t).unwrap();
+            let b2 = if name == "besselj" { b.powi(2) } else { b.powi(2).neg() };
+            let r = (s.powi(2) + b2).sqrt();
+            let n = nu.as_num().unwrap().as_integer().unwrap();
+            if n == 0 {
+                r.recip()
+            } else {
+                b.powi(n) / (r.clone() * (s + &r).powi(n))
             }
         }
         _ => unreachable!(),
@@ -632,6 +664,9 @@ fn nonrational(f: &Expr, s: &Expr, t: &Expr) -> Option<Expr> {
     if let Some(r) = exp_sqrt(f, s, t) {
         return Some(r);
     }
+    if let Some(r) = special_table(f, s, t) {
+        return Some(r);
+    }
     // F(s)/s: the integral of the inverse transform of F
     let over_s = f.factors().iter().any(|x| matches!(x.node(), Node::Pow(b, k) if b == s && k.as_num().is_some_and(|k| k.is_minus_one())));
     if over_s {
@@ -654,6 +689,54 @@ fn nonrational(f: &Expr, s: &Expr, t: &Expr) -> Option<Expr> {
         }
     }
     None
+}
+
+/// Transforms of special functions, term by term:
+/// * `1/√(a s² + b s + c) → e^(−ht)·J₀(wt)/√a` (or `I₀` when `w²` is negative), with
+///   `h = b/2a` and `w² = c/a − h²`;
+/// * `atan(b/s)/s → sinint(bt)`;
+/// * `log(a s² + c)/s → log(a) − 2·cosint(wt) + log(w²)` with `w² = c/a`.
+fn special_table(f: &Expr, s: &Expr, t: &Expr) -> Option<Expr> {
+    let mut out = Vec::new();
+    for term in expand_poly(f).terms() {
+        let (c, rest): (Vec<Expr>, Vec<Expr>) = term.factors().into_iter().partition(|x| x.free_of(s));
+        let c = Expr::mul(c);
+        let over_s = |x: &Expr| matches!(x.node(), Node::Pow(b, k) if b == s && k.as_num().is_some_and(|k| k.is_minus_one()));
+        let r = match rest.as_slice() {
+            [x] => match x.node() {
+                Node::Pow(q, k) if k.as_num().is_some_and(|k| k == Num::rat(-1, 2)) => {
+                    let q = coeffs(q, s).filter(|q| q.len() == 3 && q.iter().all(|x| x.free_of(s)))?;
+                    let h = cancel(&(&q[1] / &(Expr::int(2) * q[2].clone())));
+                    let w2 = cancel(&(&q[0] / &q[2] - h.powi(2)));
+                    if w2.is_zero() {
+                        return None;
+                    }
+                    let neg = w2.as_num().is_some_and(|n| n.is_negative());
+                    let b = if neg { crate::special::bessel("besseli", Expr::zero(), w2.neg().sqrt() * t.clone()) } else { crate::special::bessel("besselj", Expr::zero(), w2.sqrt() * t.clone()) };
+                    b * (h.neg() * t.clone()).exp() / q[2].sqrt()
+                }
+                _ => return None,
+            },
+            [x, y] | [y, x] if over_s(y) => match x.node() {
+                Node::Fun(Func::Atan, u) => {
+                    let b = cancel(&(u * s));
+                    if !b.free_of(s) {
+                        return None;
+                    }
+                    Expr::fun(Func::SinInt, b * t.clone())
+                }
+                Node::Fun(Func::Log, u) => {
+                    let q = coeffs(u, s).filter(|q| q.len() == 3 && q[1].is_zero() && q.iter().all(|x| x.free_of(s)))?;
+                    let w2 = cancel(&(&q[0] / &q[2]));
+                    q[2].log() + w2.log() - Expr::int(2) * Expr::fun(Func::CosInt, w2.sqrt() * t.clone())
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        out.push(c * r);
+    }
+    Some(simplify(&Expr::add(out)))
 }
 
 /// `c·e^(−a√s)·s^m` for `m` = 0, −1 or −1/2, with `a` free of `s` (and positive).

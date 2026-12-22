@@ -100,3 +100,35 @@ fn inverse_laplace_of_non_rational_functions() {
     assert_eq!(ans(&mut it, "simplify(laplace(sin(t)/t) - (pi/2 - atan(s)))"), "0");
     assert!(it.eval("ilaplace(log(s)/s)").unwrap_err().to_string().contains("no inverse Laplace transform"));
 }
+
+#[test]
+fn bessel_and_sine_integral_functions() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms x t s");
+    // symbolic functions with derivatives and automatic rules
+    assert_eq!(ans(&mut it, "diff(besselj(0, x), x)"), "-besselj(1, x)");
+    assert_eq!(ans(&mut it, "diff(besseli(1, x), x)"), "besseli(0, x)/2 + besseli(2, x)/2");
+    assert_eq!(ans(&mut it, "besselj(-1, x)"), "-besselj(1, x)");
+    assert_eq!(ans(&mut it, "subs(besselj(0, x), x, 0)"), "1");
+    assert_eq!(ans(&mut it, "besselj(1/2, x)"), "sqrt(2)*sin(x)/(sqrt(pi)*sqrt(x))");
+    assert_eq!(ans(&mut it, "latex(besselk(0, t))"), "K_{0}\\left(t\\right)");
+    assert_eq!(ans(&mut it, "diff(sinint(x), x)"), "sin(x)/x");
+    assert_eq!(ans(&mut it, "int(cos(3*x)/x, x)"), "cosint(3*x)");
+    assert_eq!(ans(&mut it, "int(sin(x)/x, 0, Inf)"), "pi/2");
+    assert_eq!(ans(&mut it, "taylor(sinint(x), x)"), "x^5/600 - x^3/18 + x");
+    // numeric values agree with the numeric builtins
+    assert_eq!(ans(&mut it, "double(subs(besselj(0, x), x, 2.5)) - besselj(0, 2.5)"), "0");
+    assert_eq!(ans(&mut it, "round(sinint(1)*1e10)"), "9460830704");
+    assert_eq!(ans(&mut it, "f = matlabFunction(besselj(1, x)); f(3) - besselj(1, 3)"), "0");
+    // Laplace transforms both ways
+    assert_eq!(ans(&mut it, "ilaplace(1/sqrt(s^2 + 1))"), "besselj(0, t)");
+    assert_eq!(ans(&mut it, "ilaplace(atan(1/s)/s)"), "sinint(t)");
+    assert_eq!(ans(&mut it, "ilaplace(1/sqrt(s^2 + 2*s + 5))"), "exp(-t)*besselj(0, 2*t)");
+    assert_eq!(ans(&mut it, "ilaplace(1/sqrt(s^2 - 4))"), "besseli(0, 2*t)");
+    assert_eq!(ans(&mut it, "laplace(besselj(0, t))"), "1/sqrt(s^2 + 1)");
+    assert_eq!(ans(&mut it, "laplace(besselj(1, 2*t))"), "2/(sqrt(s^2 + 4)*(s + sqrt(s^2 + 4)))");
+    assert_eq!(ans(&mut it, "laplace(sinint(t))"), "atan(1/s)/s");
+    assert_eq!(ans(&mut it, "laplace(cosint(t))"), "-log(s^2 + 1)/(2*s)");
+    assert_eq!(ans(&mut it, "ilaplace(laplace(cosint(t)))"), "cosint(t)");
+    assert_eq!(ans(&mut it, "laplace(t*besselj(0, t))"), "s/(s^2 + 1)^(3/2)");
+}

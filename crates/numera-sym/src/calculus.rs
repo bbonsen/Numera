@@ -62,6 +62,8 @@ pub fn diff(e: &Expr, x: &Expr) -> Expr {
                 Func::Heaviside => Expr::fun(Func::Dirac, u.clone()),
                 Func::Dirac => Expr::ufun("dirac", u.clone(), 1),
                 Func::Erf => Expr::int(2) / Expr::pi().sqrt() * u.powi(2).neg().exp(),
+                Func::SinInt => Expr::fun(Func::Sin, u.clone()) / u.clone(),
+                Func::CosInt => Expr::fun(Func::Cos, u.clone()) / u.clone(),
             };
             outer * du
         }
@@ -70,6 +72,15 @@ pub fn diff(e: &Expr, x: &Expr) -> Expr {
         // chain rule: d/dx y^(k)(u) = y^(k+1)(u)·u'
         Node::Ufun(f, u, k) => Expr::ufun(f, u.clone(), k + 1) * diff(u, x),
         // chain rule over every argument: Σ ∂f/∂u_i · u_i'
+        Node::Pfun(f, us, ks) if crate::special::is_bessel(f) && us.len() == 2 && ks.iter().all(|&k| k == 0) => {
+            let dx = crate::special::bessel_diff(f, &us[0], &us[1]) * diff(&us[1], x);
+            if us[0].free_of(x) {
+                dx
+            } else {
+                // no closed form in the order: keep ∂/∂ν
+                dx + Expr::pfun(f, us.clone(), vec![1, 0]) * diff(&us[0], x)
+            }
+        }
         Node::Pfun(f, us, ks) => Expr::add(
             us.iter()
                 .enumerate()
@@ -232,10 +243,20 @@ fn table(g: &Expr, x: &Expr) -> Option<Expr> {
                 Func::Dirac => Expr::fun(Func::Heaviside, u.clone()),
                 Func::KroneckerDelta => return None,
                 Func::Erf => u * &Expr::fun(Func::Erf, u.clone()) + u.powi(2).neg().exp() / Expr::pi().sqrt(),
+                Func::SinInt => u * &Expr::fun(Func::SinInt, u.clone()) + Expr::fun(Func::Cos, u.clone()),
+                Func::CosInt => u * &Expr::fun(Func::CosInt, u.clone()) - Expr::fun(Func::Sin, u.clone()),
             };
             Some(r / a)
         }
         Node::Mul(v) if v.len() == 2 => {
+            // sin(a x)/x = d/dx sinint(a x), cos(a x)/x = d/dx cosint(a x)
+            for (p, q) in [(&v[0], &v[1]), (&v[1], &v[0])] {
+                if let (Node::Pow(b, k), Node::Fun(f @ (Func::Sin | Func::Cos), u)) = (p.node(), q.node()) {
+                    if b == x && k.as_num().is_some_and(|k| k.is_minus_one()) && linear_coeff(u, x).is_some() && subs(u, x, &Expr::zero()).is_zero() {
+                        return Some(Expr::fun(if *f == Func::Sin { Func::SinInt } else { Func::CosInt }, u.clone()));
+                    }
+                }
+            }
             // sin(u)·cos(u) = sin(u)²/2 / a
             if let (Node::Fun(Func::Cos, u1), Node::Fun(Func::Sin, u2)) = (v[0].node(), v[1].node()) {
                 if u1 == u2 {

@@ -478,6 +478,10 @@ fn ast_to_sym(e: &ast::Expr) -> Result<SymMatrix> {
         ast::Expr::Transpose(a) => ast_to_sym(a)?.transpose(),
         ast::Expr::Call(f, args) => {
             let ast::Expr::Ident(name) = &**f else { return Err(Error::msg("unsupported call in a symbolic expression")) };
+            if args.len() == 2 && cas::special::is_bessel(name) {
+                let (nu, x) = (ast_to_sym(&args[0])?, ast_to_sym(&args[1])?);
+                return nu.zip(&x, |n, u| cas::special::bessel(name, n.clone(), u.clone())).map_err(|e| Error::msg(format!("{name}: {e}")));
+            }
             if args.len() != 1 {
                 return Err(Error::msg(format!("{name} with {} arguments is not supported in a symbolic expression", args.len())));
             }
@@ -587,6 +591,9 @@ fn sym_to_ast(e: &Expr) -> Result<ast::Expr> {
                 Cmp::Ne => BinOp::Ne,
             };
             bin(op, sym_to_ast(a)?, sym_to_ast(b)?)
+        }
+        Node::Pfun(f, a, k) if cas::special::is_bessel(f) && k.iter().all(|&o| o == 0) => {
+            A::Call(Box::new(A::Ident(f.to_string())), vec![sym_to_ast(&a[0])?, sym_to_ast(&a[1])?])
         }
         Node::Ufun(..) | Node::Pfun(..) => return Err(Error::msg(format!("{e} is an unknown function, which has no numeric value"))),
     })
@@ -1075,6 +1082,7 @@ fn simple(name: &'static str, f: fn(&Expr) -> Expr) -> impl Fn(&mut Interpreter,
 }
 
 pub fn register(it: &mut Interpreter) {
+    cas::special::set_bessel_numeric(bessel_numeric);
     register_phase2(it);
     it.register(
         "syms",
@@ -1722,6 +1730,16 @@ fn register_phase2(it: &mut Interpreter) {
         "erf(x) — error function 2/sqrt(pi)·∫₀ˣ exp(-t²) dt (numeric or symbolic); erfc(x) = 1 - erf(x)",
         step_like("erf", Func::Erf, cas::eval::erf),
     );
+    it.register(
+        "sinint",
+        "sinint(x) — sine integral Si(x) = ∫₀ˣ sin(t)/t dt (numeric or symbolic)",
+        step_like("sinint", Func::SinInt, cas::special::sinint),
+    );
+    it.register(
+        "cosint",
+        "cosint(x) — cosine integral Ci(x) = γ + log(x) + ∫₀ˣ (cos(t) − 1)/t dt, for x > 0 (numeric or symbolic)",
+        step_like("cosint", Func::CosInt, cas::special::cosint),
+    );
     it.register("erfc", "erfc(x) — complementary error function 1 - erf(x)", |_, a, _| match arg(&a, 0)? {
         Value::Num(m) | Value::Bool(m) => Ok(vec![Value::Num(m.map(|x| 1.0 - cas::eval::erf(x)))]),
         v => one(sym_val(to_sym(v)?.map(|e| Expr::one() - Expr::fun(Func::Erf, e.clone())))),
@@ -1740,4 +1758,27 @@ fn register_phase2(it: &mut Interpreter) {
             _ => one(sym_val(to_sym(&v)?.map(|e| Expr::fun(Func::KroneckerDelta, e.clone())))),
         }
     });
+}
+
+/// `besselj(nu, x)` and its kin with a symbolic argument (the numeric builtins in
+/// `stats::special` hand these over).
+pub fn bessel_sym(name: &str, a: &[Value]) -> Result<Vec<Value>> {
+    if a.len() != 2 {
+        return Err(Error::msg(format!("{name}(nu, x) takes two arguments")));
+    }
+    let (nu, x) = (to_sym(&a[0])?, to_sym(&a[1])?);
+    let m = nu.zip(&x, |n, u| cas::special::bessel(name, n.clone(), u.clone())).map_err(|e| Error::msg(format!("{name}: {e}")))?;
+    one(sym_val(m))
+}
+
+/// The numeric Bessel functions, for numera-sym's own evaluation.
+fn bessel_numeric(name: &str, nu: f64, x: f64) -> f64 {
+    use crate::stats::special as s;
+    match name {
+        "besselj" => s::besselj(nu, x),
+        "bessely" => s::bessely(nu, x),
+        "besseli" => s::besseli(nu, x),
+        "besselk" => s::besselk(nu, x),
+        _ => f64::NAN,
+    }
 }

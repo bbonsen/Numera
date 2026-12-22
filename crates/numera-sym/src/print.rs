@@ -379,6 +379,8 @@ fn latex_fun(f: Func) -> &'static str {
         Func::Dirac => "\\delta",
         Func::KroneckerDelta => "\\delta",
         Func::Erf => "\\operatorname{erf}",
+        Func::SinInt => "\\operatorname{Si}",
+        Func::CosInt => "\\operatorname{Ci}",
     }
 }
 
@@ -458,6 +460,9 @@ fn tex_p(e: &Expr) -> (String, u8) {
                 crate::expr::Cmp::Ne => "\\ne",
             };
             (format!("{} {op} {}", tex(a, P_ADD), tex(b, P_ADD)), P_EQ)
+        }
+        Node::Pfun(f, a, k) if crate::special::is_bessel(f) && k.iter().all(|&o| o == 0) => {
+            (format!("{}_{{{}}}{}", crate::special::bessel_letter(f), tex(&a[0], P_EQ), paren(&tex(&a[1], P_EQ))), P_ATOM)
         }
         Node::Pfun(f, a, k) => {
             let call = format!("{}{}", latex_name(f), paren(&a.iter().map(|x| tex(x, P_EQ)).collect::<Vec<_>>().join(", ")));

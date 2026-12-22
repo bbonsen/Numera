@@ -42,6 +42,7 @@ pub mod poly;
 pub mod print;
 pub mod rewrite;
 pub mod solve;
+pub mod special;
 pub mod transform;
 
 pub use algebra::{cancel, coeffs, collect, expand, expand_poly, numden, simplify, subs, subs_many};

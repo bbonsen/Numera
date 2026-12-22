@@ -49,6 +49,8 @@ pub enum Func {
     KroneckerDelta,
     /// The error function `2/√π ∫₀ˣ e^(-t²) dt`.
     Erf,
+    SinInt,
+    CosInt,
 }
 
 impl Func {
@@ -70,6 +72,8 @@ impl Func {
             Func::Dirac => "dirac",
             Func::KroneckerDelta => "kroneckerDelta",
             Func::Erf => "erf",
+            Func::SinInt => "sinint",
+            Func::CosInt => "cosint",
         }
     }
     pub fn from_name(s: &str) -> Option<Func> {
@@ -90,6 +94,8 @@ impl Func {
             "dirac" => Func::Dirac,
             "kroneckerDelta" => Func::KroneckerDelta,
             "erf" => Func::Erf,
+            "sinint" => Func::SinInt,
+            "cosint" => Func::CosInt,
             _ => return None,
         })
     }
@@ -427,6 +433,9 @@ impl Expr {
             Node::Fun(f, _) => Expr::fun(*f, a[0].clone()),
             Node::Rel(o, ..) => Expr::relation(*o, a[0].clone(), a[1].clone()),
             Node::Ufun(f, _, k) => intern(Node::Ufun(f.clone(), a[0].clone(), *k)),
+            Node::Pfun(f, _, k) if a.len() == 2 && k.iter().all(|&o| o == 0) && crate::special::is_bessel(f) => {
+                crate::special::bessel(f, a[0].clone(), a[1].clone())
+            }
             Node::Pfun(f, _, k) => intern(Node::Pfun(f.clone(), a, k.clone())),
         }
     }
@@ -1004,13 +1013,16 @@ fn fun_rules(f: Func, a: &Expr) -> Option<Expr> {
                 Dirac => return Some(dirac_num(n)),
                 KroneckerDelta => return Some(Expr::int((x == 0.0) as i128)),
                 Erf => crate::eval::erf(x),
+                SinInt => crate::special::sinint(x),
+                CosInt if x > 0.0 => crate::special::cosint(x),
                 _ => return None,
             };
             return Some(Expr::float(v));
         }
         if n.is_zero() {
             return match f {
-                Sin | Tan | Asin | Atan | Sinh | Tanh | Abs | Sign | Erf => Some(Expr::zero()),
+                Sin | Tan | Asin | Atan | Sinh | Tanh | Abs | Sign | Erf | SinInt => Some(Expr::zero()),
+                CosInt => Some(Expr::float(f64::NEG_INFINITY)),
                 Cos | Cosh => Some(Expr::one()),
                 Acos => Some(Expr::rat(1, 2) * Expr::pi()),
                 Log => Some(Expr::float(f64::NEG_INFINITY)),
@@ -1079,7 +1091,7 @@ fn fun_rules(f: Func, a: &Expr) -> Option<Expr> {
     if a.is_negative_term() {
         let m = a.neg();
         match f {
-            Sin | Tan | Asin | Atan | Sinh | Tanh | Sign | Erf => return Some(Expr::fun(f, m).neg()),
+            Sin | Tan | Asin | Atan | Sinh | Tanh | Sign | Erf | SinInt => return Some(Expr::fun(f, m).neg()),
             Cos | Cosh | Abs | Dirac | KroneckerDelta => return Some(Expr::fun(f, m)),
             _ => {}
         }
