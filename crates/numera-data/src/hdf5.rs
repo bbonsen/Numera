@@ -72,6 +72,15 @@ fn le(b: &[u8]) -> u64 {
     b.iter().rev().fold(0u64, |acc, &x| (acc << 8) | x as u64)
 }
 
+/// The product of sizes read from a file, saturating instead of overflowing.
+fn prod(d: &[u64]) -> u64 {
+    d.iter().fold(1u64, |a, &b| a.saturating_mul(b))
+}
+
+/// Objects a file may make the reader visit in all (each group, dataset and cell element
+/// counts once; objects shared by several groups are read once, see `Reader::memo`).
+const VISIT_BUDGET: usize = 1_000_000;
+
 fn pad8(n: usize) -> usize {
     n.div_ceil(8) * 8
 }
@@ -120,10 +129,11 @@ fn dtype(b: &[u8]) -> Result<(Dtype, usize)> {
     let bits = r.take(3)?;
     let size = r.u32()? as usize;
     Ok(match class {
-        0 => {
+        0 if matches!(size, 1 | 2 | 4 | 8) => {
             r.skip(4)?;
             (Dtype::Int { size, signed: bits[0] & 0x08 != 0, be: bits[0] & 1 != 0 }, 12)
         }
+        0 => (Dtype::Other { class, size }, 12),
         1 => {
             r.skip(12)?;
             (Dtype::Float { size, be: bits[0] & 1 != 0 }, 20)
@@ -131,7 +141,7 @@ fn dtype(b: &[u8]) -> Result<(Dtype, usize)> {
         3 => (Dtype::Str { size }, 8),
         7 => (if bits[0] & 0x0f == 0 { Dtype::Ref } else { Dtype::Other { class, size } }, 8),
         9 => {
-            let (base, used) = dtype(&b[8..])?;
+            let (base, used) = dtype(b.get(8..).ok_or_else(|| bad("a datatype is short"))?)?;
             (if bits[0] & 0x0f == 1 { Dtype::VlenStr } else { Dtype::VlenSeq(Box::new(base)) }, 8 + used)
         }
         6 => {
@@ -139,7 +149,7 @@ fn dtype(b: &[u8]) -> Result<(Dtype, usize)> {
             let mut members = Vec::with_capacity(n);
             for _ in 0..n {
                 let start = r.p;
-                let end = b[start..].iter().position(|&c| c == 0).ok_or_else(|| bad("a compound member has no name"))? + start;
+                let end = b.get(start..).and_then(|t| t.iter().position(|&c| c == 0)).ok_or_else(|| bad("a compound member has no name"))? + start;
                 let name = String::from_utf8_lossy(&b[start..end]).into_owned();
                 r.p = if version < 3 { start + pad8(end - start + 1) } else { end + 1 };
                 let offset = if version < 3 {
@@ -156,7 +166,7 @@ fn dtype(b: &[u8]) -> Result<(Dtype, usize)> {
                 if version == 1 {
                     r.skip(28)?;
                 }
-                let (t, used) = dtype(&b[r.p..])?;
+                let (t, used) = dtype(b.get(r.p..).ok_or_else(|| bad("a datatype is short"))?)?;
                 r.p += used;
                 members.push((name, offset, t));
             }
@@ -495,9 +505,9 @@ impl<'a> H5<'a> {
                     let name_off = r.uint(self.so)? as usize;
                     let addr = r.uint(self.so)?;
                     r.skip(24)?;
-                    let start = data + name_off;
-                    let end = self.d[start..].iter().position(|&c| c == 0).map_or(self.d.len(), |e| start + e);
-                    out.push((String::from_utf8_lossy(&self.d[start..end]).into_owned(), addr));
+                    let name = data.checked_add(name_off).and_then(|start| self.d.get(start..)).ok_or_else(|| bad("a member name lies outside the file"))?;
+                    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                    out.push((String::from_utf8_lossy(&name[..end]).into_owned(), addr));
                 }
             }
             return Ok(out);
@@ -603,7 +613,7 @@ impl<'a> H5<'a> {
                         let size = r.u32()? as usize;
                         Layout::Compact(r.take(size)?)
                     }
-                    1 => Layout::Contiguous(addr, dims.iter().product()),
+                    1 => Layout::Contiguous(addr, prod(&dims)),
                     _ => Layout::Chunked(addr, dims[..rank.saturating_sub(1)].to_vec()),
                 }
             }
@@ -675,7 +685,9 @@ impl<'a> H5<'a> {
     }
 
     /// Undo a chunk's filters (those not masked off), last first.
-    fn unfilter(&self, mut data: Vec<u8>, filters: &[(u16, Vec<u32>)], mask: u32, elem: usize) -> Result<Vec<u8>> {
+    /// `max` is the size of the chunk once decompressed: a compressed chunk that inflates to
+    /// more is damaged (or made to fill memory) and is refused.
+    fn unfilter(&self, mut data: Vec<u8>, filters: &[(u16, Vec<u32>)], mask: u32, elem: usize, max: u64) -> Result<Vec<u8>> {
         for (k, (id, vals)) in filters.iter().enumerate().rev() {
             if mask & (1 << k) != 0 {
                 continue;
@@ -683,7 +695,10 @@ impl<'a> H5<'a> {
             data = match id {
                 1 => {
                     let mut out = Vec::new();
-                    ZlibDecoder::new(&data[..]).read_to_end(&mut out).map_err(|e| bad(format!("a compressed chunk is damaged ({e})")))?;
+                    ZlibDecoder::new(&data[..]).take(max.saturating_add(1)).read_to_end(&mut out).map_err(|e| bad(format!("a compressed chunk is damaged ({e})")))?;
+                    if out.len() as u64 > max {
+                        return Err(bad("a compressed chunk is larger than its chunk"));
+                    }
                     out
                 }
                 2 => {
@@ -725,8 +740,12 @@ impl<'a> H5<'a> {
         let tm = msgs.iter().find(|m| m.ty == 0x03).ok_or_else(|| bad("a dataset has no datatype"))?;
         let (t, _) = dtype(tm.data)?;
         let es = t.size();
-        let n: u64 = if null { 0 } else { dims.iter().product() };
-        let total = (n as usize).checked_mul(es).filter(|&t| t <= 1 << 32).ok_or_else(|| bad("a dataset is too large"))?;
+        let n: u64 = if null { 0 } else { prod(&dims) };
+        // a dataset cannot hold more than the file does, even compressed (zlib packs at most
+        // about 1032 to 1), nor more than memory allows
+        let cap = (self.d.len() as u64).saturating_mul(1100).clamp(1 << 16, 1 << 32);
+        let total = n.checked_mul(es as u64).filter(|&t| t <= cap).ok_or_else(|| bad("a dataset is larger than the file can hold"))? as usize;
+        numera_core::alloc::numel_of(&[total], 1)?;
         let layout = self.layout(msgs)?.ok_or_else(|| bad("a dataset has no layout"))?;
         let filters = self.filters(msgs)?;
         let raw = match layout {
@@ -754,24 +773,29 @@ impl<'a> H5<'a> {
                     chunks.push((off, size, mask, child));
                     Ok(())
                 })?;
+                let csize = prod(&cdims).saturating_mul(es as u64);
                 for (off, size, mask, addr) in chunks {
-                    let data = self.unfilter(self.bytes(addr, size)?.to_vec(), &filters, mask, es)?;
+                    let data = self.unfilter(self.bytes(addr, size)?.to_vec(), &filters, mask, es, csize)?;
                     place(&mut out, &data, &dims, &cdims, &off, es);
                 }
                 out
             }
             Layout::Single(addr, size, mask, cdims) => {
-                let size = if size == u64::MAX { cdims.iter().product::<u64>() * es as u64 } else { size };
-                let data = self.unfilter(self.bytes(addr, size)?.to_vec(), &filters, mask, es)?;
+                let csize = prod(&cdims).saturating_mul(es as u64);
+                let size = if size == u64::MAX { csize } else { size };
+                let data = self.unfilter(self.bytes(addr, size)?.to_vec(), &filters, mask, es, csize)?;
                 let mut out = vec![0u8; total];
                 place(&mut out, &data, &dims, &cdims, &vec![0; cdims.len()], es);
                 out
             }
             Layout::Implicit(addr, cdims) => {
                 let mut out = vec![0u8; total];
-                let csize = cdims.iter().product::<u64>() * es as u64;
+                let csize = prod(&cdims).saturating_mul(es as u64);
                 let counts: Vec<u64> = dims.iter().zip(&cdims).map(|(d, c)| d.div_ceil((*c).max(1))).collect();
-                let nchunks: u64 = counts.iter().product();
+                let nchunks = prod(&counts);
+                if nchunks.saturating_mul(csize) > self.d.len() as u64 {
+                    return Err(bad("a dataset's chunks lie outside the file"));
+                }
                 for k in 0..nchunks {
                     let mut rest = k;
                     let mut off = vec![0u64; counts.len()];
@@ -779,7 +803,7 @@ impl<'a> H5<'a> {
                         off[i] = (rest % counts[i]) * cdims[i];
                         rest /= counts[i];
                     }
-                    let data = self.bytes(addr + k * csize, csize)?;
+                    let data = self.bytes(addr.checked_add(k * csize).ok_or_else(|| bad("a chunk lies outside the file"))?, csize)?;
                     place(&mut out, data, &dims, &cdims, &off, es);
                 }
                 out
@@ -804,13 +828,17 @@ fn place(out: &mut [u8], chunk: &[u8], d: &[u64], c: &[u64], off: &[u64], es: us
         out[..len].copy_from_slice(&chunk[..len]);
         return;
     }
-    if c.len() != n {
+    if c.len() != n || off.len() != n || off.iter().zip(d).any(|(o, dd)| o >= dd) {
+        return;
+    }
+    // a chunk is stored whole, edge chunks too: a shorter one is damaged
+    if prod(c).saturating_mul(es as u64) > chunk.len() as u64 {
         return;
     }
     let run = c[n - 1].min(d[n - 1].saturating_sub(off[n - 1])) as usize;
     let mut idx = vec![0u64; n - 1];
     loop {
-        if idx.iter().zip(off).zip(d).all(|((i, o), dd)| o + i < *dd) {
+        if idx.iter().zip(off).zip(d).all(|((i, o), dd)| o.checked_add(*i).is_some_and(|x| x < *dd)) {
             let mut src = 0u64;
             let mut dst = 0u64;
             for k in 0..n - 1 {
@@ -891,16 +919,38 @@ fn class_value(class: Option<&str>, m: Matrix) -> Value {
 struct Reader<'a> {
     f: H5<'a>,
     depth: usize,
+    /// Objects read so far, by address: groups that share children (allowed by HDF5, and
+    /// a way to make a small file take exponential work) read each child once.
+    memo: std::collections::HashMap<u64, Value>,
+    /// Objects visited, against [`VISIT_BUDGET`].
+    visits: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(f: H5<'a>) -> Reader<'a> {
+        Reader { f, depth: 0, memo: Default::default(), visits: 0 }
+    }
 }
 
 impl<'a> Reader<'a> {
     fn object(&mut self, addr: u64) -> Result<Read_> {
+        if let Some(v) = self.memo.get(&addr) {
+            return Ok(Read_::Val(v.clone()));
+        }
         if self.depth > 32 {
             return Ok(Read_::Skip("nested too deeply".into()));
         }
+        self.visits += 1;
+        if self.visits > VISIT_BUDGET {
+            return Err(bad(format!("the file has more than {VISIT_BUDGET} objects")));
+        }
+        numera_core::interrupt::check()?;
         self.depth += 1;
         let out = self.object_inner(addr);
         self.depth -= 1;
+        if let Ok(Read_::Val(v)) = &out {
+            self.memo.insert(addr, v.clone());
+        }
         out
     }
 
@@ -918,7 +968,7 @@ impl<'a> Reader<'a> {
             let mut members = self.f.members(&msgs)?;
             // MATLAB_fields keeps the field order of structs (and so of tables)
             if let Some(a) = attrs.iter().find(|a| a.name == "MATLAB_fields") {
-                let n = a.dims.iter().product::<u64>() as usize;
+                let n = (prod(&a.dims) as usize).min(a.data.len() / 16);
                 let order: Vec<String> = (0..n).filter_map(|k| a.data.get(k * 16..).and_then(|d| self.f.text(&a.t, d).ok())).collect();
                 members.sort_by_key(|(name, _)| order.iter().position(|o| o == name).unwrap_or(usize::MAX));
             }
@@ -929,7 +979,7 @@ impl<'a> Reader<'a> {
         }
         let (dims, t, raw) = self.f.dataset(&msgs)?;
         if attr_num("MATLAB_empty").is_some_and(|x| x != 0.0) {
-            let n = dims.iter().product::<u64>() as usize;
+            let n = prod(&dims) as usize;
             let size = numbers(&t, &raw, t.size(), 0, n).unwrap_or_default();
             let (r, c) = match size.as_slice() {
                 [a, b, ..] => (*b as usize, *a as usize),
@@ -944,7 +994,7 @@ impl<'a> Reader<'a> {
         }
         // numbers, logicals and complex numbers may have any number of dimensions
         let mshape = matlab_dims(&dims);
-        let n_all: usize = mshape.iter().product();
+        let n_all = numera_core::alloc::numel(&mshape)?;
         let numeric = matches!(t, Dtype::Int { .. } | Dtype::Float { .. } | Dtype::Compound { .. }) && class.as_deref() != Some("char");
         let (rows, cols) = match matlab_shape(&dims) {
             Ok(s) => s,
@@ -958,16 +1008,16 @@ impl<'a> Reader<'a> {
             (_, Some("function_handle")) => Ok(Read_::Skip("a function handle".into())),
             (Dtype::Int { .. }, Some("char")) => {
                 let units = numbers(&t, &raw, t.size(), 0, n)?;
-                let row = |r: usize| -> String { char::decode_utf16((0..cols).map(|k| units[k * rows + r] as u16)).map(|c| c.unwrap_or('\u{fffd}')).collect() };
+                let row = |r: usize| -> String { char::decode_utf16((0..cols).map(|k| units.get(k * rows + r).copied().unwrap_or(0.0) as u16)).map(|c| c.unwrap_or('\u{fffd}')).collect() };
                 Ok(Read_::Val(if rows <= 1 { Value::Str(row(0)) } else { numera_core::strings::value(rows, 1, (0..rows).map(|r| row(r).trim_end().to_string()).collect()) }))
             }
             (Dtype::Str { size }, _) => {
-                let texts = (0..n).map(|k| self.f.text(&t, &raw[k * size..(k + 1) * size])).collect::<Result<Vec<_>>>()?;
+                let texts = (0..n).map(|k| self.f.text(&t, raw.get(k * size..(k + 1) * size).ok_or_else(|| bad("a text dataset is short"))?)).collect::<Result<Vec<_>>>()?;
                 Ok(Read_::Val(if n == 1 { Value::Str(texts[0].clone()) } else { numera_core::strings::value(rows, cols, texts) }))
             }
             (Dtype::VlenStr, _) => {
                 // C order of the reversed dims is column-major order of the MATLAB shape
-                let texts = (0..n).map(|k| self.f.text(&t, &raw[k * 16..])).collect::<Result<Vec<_>>>()?;
+                let texts = (0..n).map(|k| self.f.text(&t, raw.get(k * 16..).ok_or_else(|| bad("a text dataset is short"))?)).collect::<Result<Vec<_>>>()?;
                 Ok(Read_::Val(if n == 1 { Value::Str(texts[0].clone()) } else { numera_core::strings::value(rows, cols, texts) }))
             }
             (Dtype::Int { .. } | Dtype::Float { .. }, _) => {
@@ -1015,7 +1065,7 @@ impl<'a> Reader<'a> {
                 Some((_, a)) => {
                     let msgs = me.f.header(*a)?;
                     let (dims, t, raw) = me.f.dataset(&msgs)?;
-                    let n = dims.iter().product::<u64>() as usize;
+                    let n = prod(&dims) as usize;
                     match t {
                         Dtype::Int { .. } | Dtype::Float { .. } => numbers(&t, &raw, t.size(), 0, n),
                         _ => Ok(vec![]),
@@ -1063,7 +1113,7 @@ impl<'a> Reader<'a> {
                         let Ok((r, c)) = matlab_shape(&dims) else { return Ok(Read_::Skip("an N-D struct array".into())) };
                         let mut vals = Vec::new();
                         for k in 0..r * c {
-                            match self.object(le(&raw[k * 8..k * 8 + 8]))? {
+                            match self.object(le(raw.get(k * 8..k * 8 + 8).ok_or_else(|| bad("a struct array is short"))?))? {
                                 Read_::Val(v) => vals.push(v),
                                 Read_::Skip(why) => return Ok(Read_::Skip(format!("a struct array whose field `{name}` holds {why}"))),
                             }
@@ -1122,7 +1172,7 @@ fn identifier(n: &str) -> String {
 /// Every top-level variable of an HDF5 or MAT v7.3 file, and a note for each one skipped.
 pub fn read(bytes: &[u8]) -> Result<numera_core::data::Loaded> {
     let (f, root) = H5::open(bytes)?;
-    let mut rd = Reader { f, depth: 0 };
+    let mut rd = Reader::new(f);
     let msgs = rd.f.header(root)?;
     let members = rd.f.members(&msgs)?;
     let (mut vars, mut skipped) = (Vec::new(), Vec::new());
@@ -1550,6 +1600,12 @@ pub fn write(vars: &[numera_core::data::Var], mat: bool) -> (Vec<u8>, Vec<String
         let refs = std::mem::take(&mut w.refs);
         entries.push(("#refs#".into(), w.group(refs, &[]).0));
     }
+    (assemble(w, entries, mat), skipped)
+}
+
+/// The file: superblock, root group with `entries`, and the MAT header when `mat`.
+fn assemble(mut w: Writer, entries: Vec<(String, u64)>, mat: bool) -> Vec<u8> {
+    let leaf_k = w.leaf_k;
     let (root, tree, heap) = w.group(entries, &[]);
     let eof = w.buf.len() as u64;
     let base: u64 = if mat { 512 } else { 0 };
@@ -1582,12 +1638,65 @@ pub fn write(vars: &[numera_core::data::Var], mat: bool) -> (Vec<u8>, Vec<String
         out.resize(512, 0);
     }
     out.extend(w.buf);
-    (out, skipped)
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CR-4: groups that share children made a 1 KB file take exponential work.
+    #[test]
+    fn shared_children_are_read_once() {
+        let mut w = Writer { buf: vec![0; 96], leaf_k: 4, refs: Vec::new() };
+        let mut prev = w.write(&num_node(&Matrix::scalar(1.0)));
+        for _ in 0..30 {
+            prev = w.group(vec![("a".into(), prev), ("b".into(), prev)], &[]).0;
+        }
+        let file = assemble(w, vec![("top".into(), prev)], false);
+        assert!(file.len() < 64_000, "{}", file.len());
+        let t = std::time::Instant::now();
+        let (vars, _) = read(&file).unwrap();
+        assert!(t.elapsed().as_secs_f64() < 5.0, "took {:?}", t.elapsed());
+        assert_eq!(vars.len(), 1);
+    }
+
+    /// CR-4: damaged files give errors, never panics (an unchecked name offset panicked).
+    #[test]
+    fn damaged_files_do_not_panic() {
+        let vars: Vec<(String, Value)> = vec![
+            ("m".into(), Value::Num(Matrix::new(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))),
+            ("s".into(), Value::Str("hello".into())),
+            ("c".into(), numera_core::containers::cell_val(numera_core::containers::CellArray::row(vec![Value::scalar(1.0), Value::Str("x".into())]))),
+            ("st".into(), numera_core::containers::struct_val(StructArray::scalar(vec![("a".into(), Value::scalar(2.0)), ("b".into(), Value::Str("t".into()))]))),
+            ("n".into(), numtype::typed(NumClass::Int16, &Matrix::row_vec(vec![1.0, -2.0, 3.0]))),
+        ];
+        let (good, _) = write(&vars, true);
+        assert_eq!(read(&good).unwrap().0.len(), 5);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..4000 {
+            let mut f = good.clone();
+            for _ in 0..1 + round % 4 {
+                let at = 512 + (next() as usize) % (f.len() - 512);
+                f[at] = match next() % 4 {
+                    0 => 0xff,
+                    1 => 0,
+                    _ => next() as u8,
+                };
+            }
+            if round % 10 == 0 {
+                f.truncate((next() as usize) % f.len());
+            }
+            let r = std::panic::catch_unwind(|| read(&f).map(|_| ()));
+            assert!(r.is_ok(), "round {round} panicked");
+        }
+    }
 
     fn round_trip(vars: Vec<(String, Value)>, mat: bool) -> (Vec<(String, Value)>, Vec<String>) {
         let (bytes, skipped) = write(&vars, mat);
@@ -1798,7 +1907,7 @@ mod tests {
         };
         let mut w = Writer { buf: vec![0; 96], leaf_k: 4, refs: Vec::new() };
         let a = w.write(&sp);
-        let mut rd = Reader { f: H5 { d: &w.buf, base: 0, so: 8, sl: 8 }, depth: 0 };
+        let mut rd = Reader::new(H5 { d: &w.buf, base: 0, so: 8, sl: 8 });
         let Read_::Val(Value::Num(m)) = rd.object(a).unwrap() else { panic!() };
         assert_eq!((m.rows, m.cols), (3, 2));
         assert_eq!(m.data, vec![0.0, 1.0, 0.0, 2.0, 0.0, 3.0]);
