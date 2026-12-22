@@ -197,3 +197,60 @@ fn filled_polygons() {
     assert_eq!((p.shapes.len(), p.face_alpha, p.label.as_deref()), (2, 1.0, Some("tri")));
     assert_eq!(f.layer_styles[0].color.as_deref(), Some("#dc2626"));
 }
+
+#[test]
+fn tiles_from_a_folder() {
+    use numera_core::plot::geo::tiles;
+    // tiles whose pixels say which tile they are: (z, x, y) and the pixel column
+    tiles::set_decoder(|p| {
+        let parts: Vec<u8> = p.with_extension("").iter().rev().take(3).map(|s| s.to_string_lossy().parse().unwrap()).collect();
+        let (y, x, z) = (parts[0], parts[1], parts[2]);
+        Some((256, 256, (0..256 * 256).flat_map(|k| [z, x, y, (k % 256) as u8]).collect()))
+    });
+    let dir = std::env::temp_dir().join(format!("numera-tiles-{}", std::process::id()));
+    for z in 0..=2u32 {
+        for x in 0..1u32 << z {
+            std::fs::create_dir_all(dir.join(format!("{z}/{x}"))).unwrap();
+            for y in 0..1u32 << z {
+                std::fs::write(dir.join(format!("{z}/{x}/{y}.png")), b"").unwrap();
+            }
+        }
+    }
+    let template = format!("{}/{{z}}/{{x}}/{{y}}.png", dir.display().to_string().replace('\\', "/"));
+    let mut it = Interpreter::new();
+    eval(&mut it, &format!("addCustomBasemap(\"test\", \"{template}\", \"Attribution\", \"Test tiles\")"));
+    let k = match Basemap::parse("TEST") {
+        Some(Basemap::Tiles(k)) => k,
+        b => panic!("{b:?}"),
+    };
+    let set = tiles::get(k).unwrap();
+    // the eastern half, north of the equator, at a size that wants zoom 3: only 0..2 exist
+    let m = Projection::Mercator;
+    let img = tiles::compose(&set, m, (0.0, 180.0), (m.y(0.0), m.y(80.0)), 600, 300).unwrap();
+    let px = |c: usize, r: usize| &img[(r * 600 + c) * 4..(r * 600 + c) * 4 + 4];
+    // zoom 2: 0–90°E is tile x 2, 90–180°E tile x 3; north of the equator rows 0 and 1
+    assert_eq!(&px(10, 299)[..3], &[2, 2, 1]);
+    assert_eq!(&px(590, 0)[..3], &[2, 3, 0]);
+    // 45°E is the middle of tile 2: pixel column 128
+    assert_eq!(px(150, 150)[3], 128);
+    // 66.51°N is the edge between rows 0 and 1 (y = 1 at zoom 2)
+    let edge = (m.y(80.0) - m.y(66.513)) / (m.y(80.0) - m.y(0.0)) * 300.0;
+    assert_eq!(px(10, edge as usize - 1)[2], 0);
+    assert_eq!(px(10, edge as usize + 1)[2], 1);
+    // a map with the basemap embeds the image and credits the tiles
+    eval(&mut it, "geoplot([10 20], [10 20], \"Basemap\", \"test\")");
+    let svg = it.take_figures()[0].to_svg();
+    assert!(svg.contains(r#"<image class="raster""#) && svg.contains("Test tiles"));
+    eval(&mut it, "removeCustomBasemap(\"test\")");
+    assert!(Basemap::parse("test").is_none());
+    for (src, hint) in [
+        ("addCustomBasemap(\"osm\", \"https://tile.example.org/{z}/{x}/{y}.png\")", "does not download"),
+        ("addCustomBasemap(\"osm\", \"no-such-folder/{z}/{x}/{y}.png\")", "no folder"),
+        ("addCustomBasemap(\"osm\", \"tiles/{x}/{y}.png\")", "{z}"),
+        ("addCustomBasemap(\"countries\", \"tiles/{z}/{x}/{y}.png\")", "built-in"),
+    ] {
+        let e = it.eval(src).unwrap_err();
+        assert!(format!("{e:?}").contains(hint), "{src}: {e:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

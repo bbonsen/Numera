@@ -37,6 +37,11 @@ pub fn register(it: &mut Interpreter) {
     images::register(it);
     geojson::register(it);
     georaster::register(it);
+    // map tiles (addCustomBasemap) are decoded here, where the image formats are
+    numera_core::plot::geo::tiles::set_decoder(|p| {
+        let img = image::open(p).ok()?.to_rgba8();
+        Some((img.width(), img.height(), img.into_raw()))
+    });
     register_format(FileFormat { extensions: &["parquet", "pq"], read: |p, o| no_options(o).and_then(|_| read_parquet(p)), write: write_parquet });
     register_format(FileFormat { extensions: &["arrow", "feather", "ipc", "arrows"], read: |p, o| no_options(o).and_then(|_| read_ipc(p)), write: write_ipc });
     register_format(FileFormat { extensions: &["xlsx"], read: xlsx::read, write: xlsx::write });

@@ -49,7 +49,59 @@ fn take_map_options(a: Vec<Value>) -> Result<(Vec<Value>, MapOpts)> {
 }
 
 fn parse_basemap(s: &str) -> Result<Basemap> {
-    Basemap::parse(s).ok_or_else(|| Error::msg(format!("unknown basemap \"{s}\"")).hint("use \"countries\" (land and borders), \"coastlines\" or \"none\""))
+    Basemap::parse(s).ok_or_else(|| {
+        let custom = geo::tiles::names();
+        let extra = if custom.is_empty() { String::from("; tiles from a folder are added with addCustomBasemap") } else { format!(", or a tile folder added with addCustomBasemap: {}", custom.join(", ")) };
+        Error::msg(format!("unknown basemap \"{s}\"")).hint(format!("use \"countries\" (land and borders), \"coastlines\" or \"none\"{extra}"))
+    })
+}
+
+/// `addCustomBasemap(name, "folder/{z}/{x}/{y}.png", …)`.
+fn add_basemap(a: &[Value]) -> Result<()> {
+    let usage = || Error::msg("give addCustomBasemap(name, \"folder/{z}/{x}/{y}.png\")").hint("the folder holds map tiles (Web Mercator, as OpenStreetMap) saved on this computer");
+    let (Some(name), Some(template)) = (a.first().and_then(text), a.get(1).and_then(text)) else { return Err(usage()) };
+    if Basemap::parse(&name).is_some_and(|b| !matches!(b, Basemap::Tiles(_))) || name.trim().is_empty() {
+        return Err(Error::msg(format!("\"{name}\" is the name of a built-in basemap")).hint("pick another name"));
+    }
+    let lower = template.to_lowercase();
+    if ["http:", "https:", "ftp:", "//"].iter().any(|p| lower.starts_with(p)) {
+        return Err(Error::msg("Numera reads map tiles from a folder on this computer; it does not download them")
+            .hint("save the tiles first (respecting the tile server's terms of use), then give their path, e.g. \"tiles/{z}/{x}/{y}.png\""));
+    }
+    if !(template.contains("{z}") && template.contains("{x}") && (template.contains("{y}") || template.contains("{-y}"))) {
+        return Err(Error::msg("the tile path needs {z}, {x} and {y}").hint("e.g. \"tiles/{z}/{x}/{y}.png\"; {-y} counts rows from the south (TMS)"));
+    }
+    // the folder before the first {…} must exist; it is kept absolute so a later cd
+    // does not lose it
+    let head = &template[..template.find('{').unwrap_or(0)];
+    let split = head.rfind(['/', '\\']).map_or(0, |k| k + 1);
+    let (dir, rest) = template.split_at(split);
+    let dir = if dir.is_empty() { "." } else { dir };
+    let full = std::fs::canonicalize(dir).map_err(|_| {
+        Error::msg(format!("there is no folder \"{dir}\"")).hint(format!("paths are relative to the working directory ({})", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()))
+    })?;
+    let full = full.display().to_string();
+    let full = full.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(full);
+    let template = format!("{}/{rest}", full.trim_end_matches(['/', '\\']));
+    let mut set = geo::tiles::TileSet { name, template, max_zoom: 19, attribution: String::new() };
+    for kv in a[2..].chunks(2) {
+        let key = kv.first().and_then(text).unwrap_or_default().to_lowercase();
+        let val = kv.get(1).ok_or_else(|| Error::msg(format!("option \"{key}\" needs a value")))?;
+        match key.as_str() {
+            "attribution" => set.attribution = str_of(val, "the attribution")?,
+            "maxzoomlevel" => {
+                let z = val.as_scalar()?;
+                if !(0.0..=25.0).contains(&z) {
+                    return Err(Error::msg("MaxZoomLevel is between 0 and 25"));
+                }
+                set.max_zoom = z as u8;
+            }
+            "displayname" => {}
+            _ => return Err(Error::msg(format!("unknown option \"{key}\"")).hint("use \"Attribution\" and \"MaxZoomLevel\"")),
+        }
+    }
+    geo::tiles::add(set);
+    Ok(())
 }
 
 /// `lat, lon` pairs become `lon, lat` (x, y) for the plot code; text and option values
@@ -217,6 +269,21 @@ fn range(v: &Value, what: &str, limit: f64) -> Result<(f64, f64)> {
 pub fn register(it: &mut Interpreter) {
     register_rasters(it);
     it.register(
+        "addCustomBasemap",
+        "addCustomBasemap(name, \"folder/{z}/{x}/{y}.png\") — use map tiles saved on this computer as a basemap: geobasemap name,\n  or \"Basemap\", name. The folder holds the usual Web Mercator tile pyramid (as OpenStreetMap; PNG or JPEG); nothing is\n  downloaded. Options \"Attribution\", text (credit shown on the map) and \"MaxZoomLevel\", n",
+        |_, a, _| {
+            add_basemap(&a)?;
+            Ok(vec![])
+        },
+    );
+    it.register("removeCustomBasemap", "removeCustomBasemap(name) — forget a basemap added with addCustomBasemap", |_, a, _| {
+        let name = a.first().and_then(text).ok_or_else(|| Error::msg("give the basemap's name: removeCustomBasemap(\"osm\")"))?;
+        if !geo::tiles::remove(&name) {
+            return Err(Error::msg(format!("there is no custom basemap \"{name}\"")));
+        }
+        Ok(vec![])
+    });
+    it.register(
         "geoplot",
         "geoplot(lat, lon) — a line on a map (latitude first, degrees), over land, coastlines and country borders (Natural Earth 1:110m);\n  line specs and options as plot: geoplot(lat, lon, \"r-o\", \"LineWidth\", 2); several lines: geoplot(lat1, lon1, lat2, lon2).\n  Map options: \"Projection\", \"equirectangular\" (default) | \"mercator\"; \"Basemap\", \"countries\" (default) | \"coastlines\" | \"none\".\n  geoplot(S) draws the shapes of readgeojson(\"file.geojson\"), polygons filled: options \"FaceColor\", \"FaceAlpha\" (0.35),\n  \"EdgeColor\", and \"ColorData\" (one value per shape, or a property name such as \"pop_est\") to colour them by value.",
         |it, a, _| {
@@ -314,7 +381,7 @@ pub fn register(it: &mut Interpreter) {
             };
             match a.first() {
                 Some(v) => g.basemap = parse_basemap(&str_of(v, "the basemap")?)?,
-                None => return Ok(vec![Value::Str(g.basemap.name().into())]),
+                None => return Ok(vec![Value::Str(g.basemap.name())]),
             }
             Ok(vec![])
         },
