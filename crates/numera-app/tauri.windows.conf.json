@@ -1,0 +1,82 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "fileAssociations": [
+      {
+        "ext": [
+          "nmd"
+        ],
+        "name": "Numera notebook",
+        "description": "Numera notebook",
+        "mimeType": "text/x-numera-notebook",
+        "role": "Editor",
+        "rank": "Owner",
+        "exportedType": {
+          "identifier": "org.numera.notebook",
+          "conformsTo": [
+            "public.plain-text"
+          ]
+        }
+      },
+      {
+        "ext": [
+          "nm"
+        ],
+        "name": "Numera script",
+        "description": "Numera script",
+        "mimeType": "text/x-numera-script",
+        "role": "Editor",
+        "rank": "Owner",
+        "exportedType": {
+          "identifier": "org.numera.script",
+          "conformsTo": [
+            "public.plain-text",
+            "public.source-code"
+          ]
+        }
+      },
+      {
+        "ext": [
+          "nsim"
+        ],
+        "name": "Numera simulation model",
+        "description": "Numera block-diagram simulation model",
+        "mimeType": "application/x-numera-sim",
+        "role": "Editor",
+        "rank": "Owner",
+        "exportedType": {
+          "identifier": "org.numera.sim",
+          "conformsTo": [
+            "public.json"
+          ]
+        }
+      },
+      {
+        "ext": [
+          "nblock"
+        ],
+        "name": "Numera library block",
+        "description": "Block of a Numera block library",
+        "mimeType": "application/x-numera-block",
+        "role": "Editor",
+        "rank": "Owner",
+        "exportedType": {
+          "identifier": "org.numera.block",
+          "conformsTo": [
+            "public.json"
+          ]
+        }
+      },
+      {
+        "ext": [
+          "fmu"
+        ],
+        "name": "Functional Mock-up Unit",
+        "description": "Functional Mock-up Unit (FMI 2.0 or 3.0)",
+        "mimeType": "application/x-fmu",
+        "role": "Viewer",
+        "rank": "Alternate"
+      }
+    ]
+  }
+}

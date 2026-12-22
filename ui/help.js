@@ -85,7 +85,25 @@ plot(x, sin(x), "title", "A first plot")</pre>
 eig(A)</pre>
 <h3>Finding a function</h3>
 <p>Search above, browse the <a href="#" data-goto="fn:">function reference</a>, or type
-<code>doc name</code> in the console. <code>help("name")</code> prints the same text in the console.</p>`,
+<code>doc name</code> in the console. <code>help("name")</code> prints the same text in the console.</p>
+<h3>Opening files</h3>
+<p>The desktop app opens notebooks (<code>.nmd</code>), scripts (<code>.nm</code>), block diagrams (<code>.nsim</code>)
+and library blocks (<code>.nblock</code>) when you double-click them, and offers itself in <b>Open With</b> for
+Modelica models (<code>.mo</code>, not on Windows, where <code>.mo</code> is also a translation file) and FMUs
+(<code>.fmu</code>). A Modelica model is imported (<code>importmodelica</code>) into a new block diagram beside it, such
+as <code>motor.nsim</code>; an existing file is never overwritten. An FMU shows what it is (inputs, outputs,
+parameters), and <b>New Block Diagram with It</b> makes a diagram beside it with an FMU block to connect. The
+documents, block diagrams and windows that were open come back when Numera starts again.</p>
+<h3>Updates</h3>
+<p>The desktop app looks for a new version a few seconds after it starts (turn that off in <b>Settings</b> &rsaquo;
+Updates) and when you choose <b>Help</b> &rsaquo; Check for Updates…. It shows what is new; <b>Install and Restart</b>
+downloads the update, checks its signature, asks to save your work and restarts. After an update, Numera shows the
+release notes of every version since the one you had; <b>Help</b> &rsaquo; What’s New in Numera shows them again.</p>
+<p>On Linux, the AppImage updates itself. A copy installed from the <code>.deb</code> or <code>.rpm</code> package
+needs an administrator's password to update (the system asks for it); if no password prompt appears, download the
+new package and install it with your package manager. A copy built from source, or installed some other way, cannot
+update itself; <b>Settings</b> &rsaquo; Updates says which kind you have. The command-line tool updates with
+<code>numera update</code>.</p>`,
     },
     {
       id: "language",
