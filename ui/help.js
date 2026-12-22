@@ -37,7 +37,7 @@
     ["Integrals & ODEs", "trapz cumtrapz integral quadgk integral2 integral3 ode45 ode23 ode113 ode23s ode15s ode15i decic odeset odeget deval"],
     ["Sparse matrices", "sparse full issparse nnz nzmax nonzeros spones spfun speye spalloc spdiags sprand sprandn sprandsym numgrid delsq gallery ichol ilu"],
     ["Iterative solvers & eigs", "pcg gmres bicgstab minres lsqr eigs svds"],
-    ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot initmesh refinemesh assema"],
+    ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh multicuboid multicylinder multisphere interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr resample butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver polarplot fill colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel zlabel legend grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
@@ -1083,7 +1083,8 @@ a sparse times a full matrix is full. <code>A\\b</code> factors a sparse <code>A
 diagonal), LU (square) or QR (tall, least squares). Other functions see the full matrix.
 Complex sparse matrices (<code>A + 1i*B</code>, <code>sparse(Z)</code>, <code>sparse(i, j, v)</code> with complex v) keep their form through the same
 operations and <code>real</code>, <code>imag</code>, <code>conj</code>, <code>abs</code>, <code>find</code>; <code>A\\b</code> solves the equivalent real system
-[Re −Im; Im Re]. The iterative solvers and <code>eigs</code> take real matrices.</p>
+[Re −Im; Im Re]. <code>pcg</code> (Hermitian A), <code>gmres</code>, <code>bicgstab</code>, <code>minres</code>, <code>lsqr</code> and <code>eigs</code>
+(also with a complex sigma) take complex matrices the same way; preconditioners may be complex matrices, but not function handles.</p>
 <pre class="ex" data-fig="sparse-poisson">n = 60; h = 1/(n+1); e = ones(n, 1);
 T = spdiags([-e 2*e -e], -1:1, n, n) / h^2;   % -d²/dx²
 A = kron(speye(n), T) + kron(T, speye(n));    % -∇² on an n×n grid
@@ -1156,7 +1157,8 @@ m ≠ 0) <code>solvepde(model, tlist)</code> integrates in time (L-stable SDIRK2
 (and d = 0) the λ ≥ 0 of −∇·(c∇u) + a·u = λ²·m·u: natural frequencies.</li>
 <li><code>result = adaptmesh(model)</code> solves a static problem while refining the mesh where a residual error indicator
 is large (longest-edge bisection; <code>"Ngen"</code>, <code>"Maxt"</code>, <code>"Tripick"</code>, <code>"Par"</code>, <code>"Toler"</code>); the refined mesh
-becomes <code>model.Mesh</code>.</li>
+becomes <code>model.Mesh</code>. Nonlinear problems (coefficients that depend on u) work too: each round's solution is the first
+guess on the refined mesh (<code>"Toln"</code>, <code>"MaxIter"</code>, <code>"Init"</code>).</li>
 <li><code>pdegplot(model, "EdgeLabels", "on")</code>, <code>pdemesh(model)</code>, <code>pdeplot(model, "XYData", u)</code> (also
 <code>"ZData"</code>, <code>"Contour", "on"</code>, <code>"Mesh", "on"</code>).</li>
 </ul>
@@ -1191,6 +1193,20 @@ result = solvepde(model);
 pdeplot(model, "XYData", result.NodalSolution(:, 2), "Contour", "on")</pre>
 <p>The legacy functions <code>initmesh</code>, <code>refinemesh</code> and <code>assema</code> work on <code>[p, e, t]</code> arrays (scalar
 equations).</p>
+<p><b>3-D.</b> <code>model.Geometry = multicuboid(W, D, H)</code>, <code>multicylinder(R, H)</code> or <code>multisphere(R)</code> make a
+3-D model (one cell, scalar equations). <code>generateMesh</code> fills it with linear tetrahedra (structured: boxes cut into six,
+a cylinder as an extruded disk, a ball as a cube mapped onto it); boundary conditions name faces
+(<code>"Face", ids</code>: block 1 bottom, 2 top, 3 y = −D/2, 4 x = W/2, 5 y = D/2, 6 x = −W/2; cylinder 1 bottom, 2 top, 3 side;
+sphere 1). <code>solvepde</code> (static, nonlinear, transient with d), <code>solvepdeeig</code>, <code>interpolateSolution(result, x, y, z)</code>
+and <code>evaluateGradient</code> (three outputs, and <code>ZGradients</code> in the result) work as in 2-D; c is a scalar per point and
+m must be 0. There are no 3-D plots yet.</p>
+<pre class="ex">model = createpde();
+model.Geometry = multicuboid(1, 1, 1);
+generateMesh(model, "Hmax", 0.1, "GeometricOrder", "linear");
+applyBoundaryCondition(model, "dirichlet", "Face", 1:6, "u", 0);
+specifyCoefficients(model, "m", 0, "d", 1, "c", 1, "a", 0, "f", 0);
+r = solvepdeeig(model, [0 70]);
+r.Eigenvalues' / pi^2      % ≈ 3 6 6 6 (exact: j² + k² + l²)</pre>
 <h3>Finite differences on grids</h3>
 <p>For the heat, wave and advection–diffusion equations on rectangular grids, write the spatial derivatives as sparse
 matrices (the method of lines) and integrate in time with <code>ode15s</code> (stiff) or <code>ode45</code>; give a constant
