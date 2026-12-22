@@ -132,9 +132,8 @@ fn main() -> ExitCode {
             None => Err("usage: numera fmu <model.nsim> [-o <out.fmu>] [--fmi 2|3] [--me] [--no-binary]".into()),
         },
         Some("modelica") => match args.get(1).filter(|f| !f.starts_with("-")) {
-            Some(f) => std::fs::read_to_string(f)
-                .map_err(|e| format!("cannot read {f}: {e}"))
-                .and_then(|text| numera_sim::physical::modelica::import(&text).map_err(|e| format!("{f}: {e}")))
+            Some(f) => numera_sim::physical::modelica::import_file(Path::new(f), None)
+                .map_err(|e| format!("{f}: {e}"))
                 .and_then(|json| {
                     let out = flag(&args, "-o").unwrap_or_else(|| Path::new(f).with_extension("nsim").to_string_lossy().into_owned());
                     numera_sim::library::write_document(&out, &json).map(|_| println!("wrote {out}"))

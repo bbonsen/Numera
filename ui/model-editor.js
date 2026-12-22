@@ -498,7 +498,7 @@
     VoltageSensor: "Vm", CurrentSensor: "Am", EMF: "EMF", Fixed: "fixed", Mass: "mass", Spring: "spring", Damper: "damper", SpringDamper: "suspension",
     Force: "force", Position: "shaker", PositionSensor: "pos", SpeedSensor: "speed", ForceSensor: "fsensor", RotationalFixed: "fixed", Inertia: "J", TorsionSpring: "shaft",
     RotationalDamper: "friction", Torque: "torque", AngleSensor: "angle", AngularSpeedSensor: "speed", TorqueSensor: "tsensor",
-    Diode: "D", IdealSwitch: "S", HardStop: "stop", Friction: "friction", IdealGear: "gear", RackPinion: "rack",
+    Diode: "D", IdealSwitch: "S", VariableResistor: "Rv", IdealOpAmp: "op", IdealTransformer: "T", SpeedSource: "drive", AngularSpeedSource: "drive", HardStop: "stop", Friction: "friction", IdealGear: "gear", RackPinion: "rack",
     Tank: "tank", SignalPressure: "supply", SignalFlow: "flow", Pump: "pump", Pipe: "pipe", Orifice: "orifice", Valve: "valve", ProportionalValve: "valve",
     Cylinder: "cylinder", Accumulator: "acc", PressureSensor: "pressure", FlowSensor: "flow", HeatCapacitor: "mass", ThermalConductor: "wall",
     Convection: "conv", Radiation: "rad", FixedTemperature: "outside", PrescribedTemperature: "temp", Heater: "heater", HeatingResistor: "Rh",

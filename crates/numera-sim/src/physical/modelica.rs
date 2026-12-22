@@ -60,6 +60,9 @@ const LIBRARY: &[Mapping] = &[
     m("Electrical.Analog.Sensors.VoltageSensor", "VoltageSensor", &[], &[], &["v"]),
     m("Electrical.Analog.Sensors.CurrentSensor", "CurrentSensor", &[], &[], &["i"]),
     m("Electrical.Analog.Ideal.IdealDiode", "Diode", &[("Ron", "Ron"), ("Goff", "Goff"), ("Vknee", "Vf")], &[], &[]),
+    m("Electrical.Analog.Basic.VariableResistor", "VariableResistor", &[], &["R"], &[]),
+    m("Electrical.Analog.Ideal.IdealOpAmp3Pin", "IdealOpAmp", &[], &[], &[]),
+    m("Electrical.Analog.Ideal.IdealTransformer", "IdealTransformer", &[("n", "n")], &[], &[]),
     // translational
     m("Mechanics.Translational.Components.Fixed", "Fixed", &[("s0", "s0")], &[], &[]),
     m("Mechanics.Translational.Components.Mass", "Mass", &[("m", "m"), ("s.start", "s0"), ("v.start", "v0")], &[], &[]),
@@ -68,6 +71,7 @@ const LIBRARY: &[Mapping] = &[
     m("Mechanics.Translational.Components.SpringDamper", "SpringDamper", &[("c", "c"), ("d", "d"), ("s_rel0", "s_rel0")], &[], &[]),
     m("Mechanics.Translational.Sources.Force", "Force", &[], &["f"], &[]),
     m("Mechanics.Translational.Sources.Position", "Position", &[], &["s_ref"], &[]),
+    m("Mechanics.Translational.Sources.Speed", "SpeedSource", &[("s.start", "s0"), ("v.start", "v0"), ("f_crit", "f_crit")], &["v_ref"], &[]),
     m("Mechanics.Translational.Sensors.PositionSensor", "PositionSensor", &[], &[], &["s"]),
     m("Mechanics.Translational.Sensors.SpeedSensor", "SpeedSensor", &[], &[], &["v"]),
     m("Mechanics.Translational.Sensors.ForceSensor", "ForceSensor", &[], &[], &["f"]),
@@ -78,6 +82,7 @@ const LIBRARY: &[Mapping] = &[
     m("Mechanics.Rotational.Components.Damper", "RotationalDamper", &[("d", "d")], &[], &[]),
     m("Mechanics.Rotational.Components.IdealGear", "IdealGear", &[("ratio", "ratio")], &[], &[]),
     m("Mechanics.Rotational.Sources.Torque", "Torque", &[], &["tau"], &[]),
+    m("Mechanics.Rotational.Sources.Speed", "AngularSpeedSource", &[("phi.start", "phi0"), ("w.start", "w0"), ("f_crit", "f_crit")], &["w_ref"], &[]),
     m("Mechanics.Rotational.Sensors.AngleSensor", "AngleSensor", &[], &[], &["phi"]),
     m("Mechanics.Rotational.Sensors.SpeedSensor", "AngularSpeedSensor", &[], &[], &["w"]),
     m("Mechanics.Rotational.Sensors.TorqueSensor", "TorqueSensor", &[], &[], &["tau"]),
@@ -425,14 +430,82 @@ enum Item {
     Var { id: String, start: Option<Vec<Tok>>, line: usize },
     /// `Resistor R1(R = 10) annotation(…);`
     Comp { class: String, id: String, mods: Vec<Tok>, ann: Vec<Tok>, line: usize },
+    /// A connector of the model itself (`PositivePin p;`, `RealInput u;`, `input Real u;`):
+    /// where a model used as a component is joined to the rest.
+    Port { id: String, signal: bool, line: usize },
 }
 
 impl Item {
     fn id(&self) -> &str {
         match self {
-            Item::Param { id, .. } | Item::Var { id, .. } | Item::Comp { id, .. } => id,
+            Item::Param { id, .. } | Item::Var { id, .. } | Item::Comp { id, .. } | Item::Port { id, .. } => id,
         }
     }
+}
+
+/// Whether a class is an interface connector of the Standard Library: `Some(true)` for a
+/// signal one (RealInput, RealOutput), `Some(false)` for a physical one.
+fn connector_class(class: &str) -> Option<bool> {
+    match class.rsplit('.').next().unwrap_or(class) {
+        "RealInput" | "RealOutput" => Some(true),
+        "Pin" | "PositivePin" | "NegativePin" | "Flange_a" | "Flange_b" | "Flange" | "HeatPort_a" | "HeatPort_b" | "Port_a" | "Port_b" => Some(false),
+        _ => None,
+    }
+}
+
+/// `R[2].p` → `R_2.p`: an element of an array of components by its flattened name.
+fn unbracket(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace() && *c != ']').map(|c| if c == '[' { '_' } else { c }).collect()
+}
+
+/// A modifier `a.b = v` as tokens: `a(b = v)`.
+fn mod_tokens(path: &str, v: &[Tok]) -> Vec<Tok> {
+    let parts: Vec<&str> = path.split('.').collect();
+    let mut m = Vec::new();
+    for (k, part) in parts.iter().enumerate() {
+        if k > 0 {
+            m.push(Tok::Sym('('));
+        }
+        m.push(Tok::Name((*part).into()));
+    }
+    m.push(Tok::Sym('='));
+    m.extend(v.iter().cloned());
+    m.extend(std::iter::repeat_n(Tok::Sym(')'), parts.len() - 1));
+    m
+}
+
+/// Modifier pairs back to tokens.
+fn mods_tokens(ms: &[(String, Vec<Tok>)]) -> Vec<Tok> {
+    let mut out = Vec::new();
+    for (path, v) in ms {
+        if v.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(Tok::Sym(','));
+        }
+        out.extend(mod_tokens(path, v));
+    }
+    out
+}
+
+/// Element k of an array value `{a, b, c}`, or the value itself for all elements.
+fn element(v: &[Tok], k: usize) -> Vec<Tok> {
+    if v.first() != Some(&Tok::Sym('{')) || v.last() != Some(&Tok::Sym('}')) {
+        return v.to_vec();
+    }
+    let inner = &v[1..v.len() - 1];
+    let mut i = 0;
+    let mut n = 0;
+    while i <= inner.len() {
+        let (e, next) = until_comma(inner, i);
+        if n == k {
+            return e;
+        }
+        n += 1;
+        i = next + 1;
+    }
+    v.to_vec()
 }
 
 /// One equation: `connect(a, b)` or `lhs = rhs`.
@@ -451,6 +524,8 @@ struct Class {
     extends: Vec<(String, Vec<Tok>, usize)>,
     items: Vec<Item>,
     eqs: Vec<Equation>,
+    /// `initial equation` section: `x = value;` for a variable or a component's start value.
+    init_eqs: Vec<(Vec<Tok>, Vec<Tok>, usize)>,
     t_end: Option<f64>,
     dt: Option<f64>,
 }
@@ -461,13 +536,17 @@ type Imports = Vec<(String, String)>;
 
 fn parse_file(lx: &mut Lexer) -> Result<(Vec<Class>, Imports), String> {
     let (mut classes, mut imports) = (Vec::new(), Vec::new());
+    // `within Lib.Circuits;`: the file's classes are named in that package
+    let mut within = String::new();
     if lx.is_name("within") {
-        while !lx.is_sym(';') && lx.peek().is_some() {
+        lx.pos += 1;
+        if let Some(Tok::Name(n)) = lx.peek() {
+            within = n.clone();
             lx.pos += 1;
         }
         lx.sym(';')?;
     }
-    parse_classes(lx, &mut classes, &mut imports, "")?;
+    parse_classes(lx, &mut classes, &mut imports, &within)?;
     if lx.peek().is_some() {
         return lx.err("expected `model` (the import reads models built from Standard Library components)");
     }
@@ -537,7 +616,7 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
     lx.skip_strings();
     // declarations
     loop {
-        if lx.is_name("equation") || lx.is_name("end") || lx.peek().is_none() {
+        if lx.is_name("equation") || lx.is_name("initial") || lx.is_name("end") || lx.peek().is_none() {
             break;
         }
         if lx.is_name("public") || lx.is_name("protected") {
@@ -569,12 +648,39 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
             c.extends.push((base, mods, line));
             continue;
         }
-        for word in ["replaceable", "inner", "outer", "connector", "block", "function", "package", "record", "type", "input", "output", "discrete", "flow", "stream"] {
+        for word in ["replaceable", "inner", "outer", "connector", "block", "function", "package", "record", "type", "discrete", "flow", "stream"] {
             if lx.is_name(word) {
                 return lx.err(format!("`{word}` is not in the subset that Numera imports"));
             }
         }
         let line = lx.line();
+        // `input Real u;` / `output Real y;`: signal connectors of the model
+        if lx.is_name("input") || lx.is_name("output") {
+            lx.pos += 1;
+            let class = lx.name()?;
+            if class != "Real" {
+                return lx.err(format!("only `Real` inputs and outputs are in the subset, not `{class}`"));
+            }
+            loop {
+                let id = lx.name()?;
+                if lx.is_sym('(') {
+                    lx.group()?;
+                }
+                lx.skip_strings();
+                if lx.is_name("annotation") {
+                    lx.pos += 1;
+                    lx.group()?;
+                }
+                c.items.push(Item::Port { id, signal: true, line });
+                if lx.is_sym(',') {
+                    lx.pos += 1;
+                    continue;
+                }
+                break;
+            }
+            lx.sym(';')?;
+            continue;
+        }
         let parameter = lx.is_name("parameter") || lx.is_name("constant");
         if parameter {
             lx.pos += 1;
@@ -583,8 +689,17 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
         // `Real x, y;` declares several
         loop {
             let id = lx.name()?;
+            // `Resistor R[3](R = {1, 2, 3})`: three components R_1, R_2, R_3
+            let mut count = None;
             if lx.is_sym('[') {
-                return lx.err(format!("`{id}`: arrays are not in the subset"));
+                lx.pos += 1;
+                match (lx.next(), lx.peek()) {
+                    (Some(Tok::Num(n, _)), Some(Tok::Sym(']'))) if n >= 1.0 && n.fract() == 0.0 && n <= 1000.0 => {
+                        lx.pos += 1;
+                        count = Some(n as usize);
+                    }
+                    _ => return Err(format!("line {line}: `{id}`: an array of components needs a fixed size (`{id}[3]`); other arrays are not in the subset")),
+                }
             }
             let mods = if lx.is_sym('(') { lx.group()? } else { vec![] };
             let mut val = None;
@@ -606,7 +721,19 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
                 ann = lx.group()?;
             }
             let numeric = matches!(class.as_str(), "Real" | "Integer" | "Boolean") || class.starts_with("Modelica.SIunits.") || class.starts_with("Modelica.Units.SI.") || class.starts_with("SI.");
-            if numeric && parameter {
+            if let Some(n) = count {
+                if numeric || connector_class(&class).is_some() {
+                    return Err(format!("line {line}: `{id}`: arrays of variables and connectors are not in the subset (arrays of components are)"));
+                }
+                let mut ms = Vec::new();
+                modifiers(&mods, "", &mut ms).map_err(|e| format!("line {line}: {e}"))?;
+                for k in 0..n {
+                    let mk: Vec<(String, Vec<Tok>)> = ms.iter().map(|(p, v)| (p.clone(), element(v, k))).collect();
+                    c.items.push(Item::Comp { class: class.clone(), id: format!("{id}_{}", k + 1), mods: mods_tokens(&mk), ann: ann.clone(), line });
+                }
+            } else if let Some(signal) = connector_class(&class) {
+                c.items.push(Item::Port { id, signal, line });
+            } else if numeric && parameter {
                 let v = val.ok_or_else(|| format!("line {line}: the parameter `{id}` needs a value"))?;
                 c.items.push(Item::Param { id, val: v });
             } else if numeric {
@@ -631,10 +758,11 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
         }
         lx.sym(';')?;
     }
-    // equations
-    while lx.is_name("equation") {
-        lx.pos += 1;
-        while !lx.is_name("end") && !lx.is_name("equation") && lx.peek().is_some() {
+    // equations (`initial equation` sections give start values)
+    while lx.is_name("equation") || (lx.is_name("initial") && matches!(lx.toks.get(lx.pos + 1), Some((Tok::Name(n), _)) if n == "equation")) {
+        let initial = lx.is_name("initial");
+        lx.pos += 1 + initial as usize;
+        while !lx.is_name("end") && !lx.is_name("equation") && !lx.is_name("initial") && lx.peek().is_some() {
             if lx.is_name("annotation") {
                 lx.pos += 1;
                 let a = lx.group()?;
@@ -644,7 +772,7 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
                 continue;
             }
             let line = lx.line();
-            for word in ["when", "if", "for", "algorithm", "initial"] {
+            for word in ["when", "if", "for", "algorithm"] {
                 if lx.is_name(word) {
                     return lx.err(format!("`{word}` is not in the subset (equations are `connect(…)` and `lhs = rhs`)"));
                 }
@@ -652,9 +780,12 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
             if lx.is_name("connect") {
                 lx.pos += 1;
                 let g = lx.group()?;
-                let ends: Vec<String> = text(&g).split(',').map(str::to_string).collect();
+                let ends: Vec<String> = text(&g).split(',').map(unbracket).collect();
                 if ends.len() != 2 {
                     return Err(format!("line {line}: connect needs two connectors"));
+                }
+                if initial {
+                    return Err(format!("line {line}: `connect` in an initial equation"));
                 }
                 if lx.is_name("annotation") {
                     lx.pos += 1;
@@ -687,19 +818,93 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
             if !seen || lhs.is_empty() || rhs.is_empty() {
                 return Err(format!("line {line}: an equation is `lhs = rhs;`"));
             }
-            c.eqs.push(Equation::Plain(lhs, rhs, line));
+            if initial {
+                c.init_eqs.push((lhs, rhs, line));
+            } else {
+                c.eqs.push(Equation::Plain(lhs, rhs, line));
+            }
         }
     }
     end_of(lx, &c.name)?;
     Ok(c)
 }
 
-/// A class with its `extends` resolved: the base's declarations and equations first, then
-/// its own; `extends Base(p = 2, R1(R = 5))` changes the base's parameters and components.
-fn flatten(name: &str, classes: &[Class], depth: usize) -> Result<Class, String> {
-    let c = find_class(name, classes).ok_or_else(|| format!("there is no model `{name}` in the file"))?;
+/// Apply modifiers `(path, value)` to a flattened class: parameters, start values and the
+/// modifiers of its components (appended, so that a later one wins). `what` names the place
+/// for the messages.
+fn apply_mods(c: &mut Class, ms: Vec<(String, Vec<Tok>)>, line: usize, what: &str) -> Result<(), String> {
+    for (path, v) in ms {
+        if v.is_empty() {
+            continue;
+        }
+        let (head, rest) = path.split_once('.').map_or((path.as_str(), None), |(h, r)| (h, Some(r)));
+        let Some(item) = c.items.iter_mut().find(|i| i.id() == head) else {
+            return Err(format!("line {line}: {what}: `{}` has no `{head}`", c.name));
+        };
+        match (item, rest) {
+            (Item::Param { val, .. }, None) => *val = v,
+            (Item::Var { start, .. }, Some("start")) => *start = Some(v),
+            (Item::Comp { mods, .. }, Some(r)) => {
+                if !mods.is_empty() {
+                    mods.push(Tok::Sym(','));
+                }
+                mods.extend(mod_tokens(r, &v));
+            }
+            _ => return Err(format!("line {line}: {what}: `{path} = …` is not in the subset")),
+        }
+    }
+    Ok(())
+}
+
+/// A name inside a model used as component `p`, as the flattened model names it: `p_R1.p` for
+/// `R1.p` when `R1` is one of its own (`own`), else unchanged.
+fn prefixed(n: &str, p: &str, own: &[String]) -> String {
+    let (h, rest) = n.split_once('.').map_or((n, None), |(h, r)| (h, Some(r)));
+    if own.iter().any(|o| o == h) {
+        match rest {
+            Some(r) => format!("{p}_{h}.{r}"),
+            None => format!("{p}_{h}"),
+        }
+    } else {
+        n.to_string()
+    }
+}
+
+fn prefix_toks(toks: &[Tok], p: &str, own: &[String]) -> Vec<Tok> {
+    toks.iter().map(|t| if let Tok::Name(n) = t { Tok::Name(prefixed(n, p, own)) } else { t.clone() }).collect()
+}
+
+/// A reference into a model used as a component, `sub.R1.p` or `sub.p`, as flattened:
+/// `sub_R1.p`, `sub_p` (when `sub` is one of `subs`).
+fn into_sub(n: &str, subs: &[String]) -> String {
+    match n.split_once('.') {
+        Some((h, r)) if subs.iter().any(|s| s == h) => format!("{h}_{r}"),
+        _ => n.to_string(),
+    }
+}
+
+/// The position in an annotation (its origin, or the middle of its extent).
+fn position(ann: &[Tok]) -> Option<(f64, f64)> {
+    if let Some(o) = numbers_after(ann, "origin").filter(|o| o.len() == 2) {
+        Some((o[0], o[1]))
+    } else {
+        numbers_after(ann, "extent").filter(|e| e.len() == 4).map(|e| ((e[0] + e[2]) / 2.0, (e[1] + e[3]) / 2.0))
+    }
+}
+
+fn origin_ann(x: f64, y: f64) -> Vec<Tok> {
+    vec![Tok::Name("origin".into()), Tok::Sym('='), Tok::Sym('{'), Tok::Num(x, x.to_string()), Tok::Sym(','), Tok::Num(y, y.to_string()), Tok::Sym('}')]
+}
+
+/// A class with its `extends` resolved (the base's declarations and equations first, then its
+/// own; `extends Base(p = 2, R1(R = 5))` changes the base's parameters and components), its
+/// initial equations made start values, and every component that is a model of the file or
+/// its folder replaced by that model's contents, named `sub_…` (a model's connectors become
+/// junctions, `sub_p`, resolved when the connections are made).
+fn flatten(name: &str, classes: &[Class], imports: &[(String, String)], depth: usize) -> Result<Class, String> {
+    let c = find_class(name, classes).ok_or_else(|| format!("there is no model `{name}` in the file or its folder"))?;
     if depth > 20 {
-        return Err(format!("`{name}` extends itself"));
+        return Err(format!("`{name}` contains or extends itself"));
     }
     let mut out = Class { name: c.name.clone(), partial: c.partial, ..Default::default() };
     for (base, mods, line) in &c.extends {
@@ -707,38 +912,13 @@ fn flatten(name: &str, classes: &[Class], depth: usize) -> Result<Class, String>
         if base.starts_with("Modelica.Icons.") || base.starts_with("Icons.") {
             continue;
         }
-        let b = flatten(base, classes, depth + 1).map_err(|e| if find_class(base, classes).is_none() { format!("line {line}: `extends {base}`: only models of the same file (and Modelica.Icons) can be extended") } else { e })?;
-        let mut b = b;
+        if find_class(base, classes).is_none() {
+            return Err(format!("line {line}: `extends {base}`: only models of the same file or folder (and Modelica.Icons) can be extended"));
+        }
+        let mut b = flatten(base, classes, imports, depth + 1)?;
         let mut ms = Vec::new();
         modifiers(mods, "", &mut ms).map_err(|e| format!("line {line}: {e}"))?;
-        for (path, v) in ms {
-            let (head, rest) = path.split_once('.').map_or((path.as_str(), None), |(h, r)| (h, Some(r)));
-            let Some(item) = b.items.iter_mut().find(|i| i.id() == head) else {
-                return Err(format!("line {line}: `extends {base}({path} = …)`: `{base}` has no `{head}`"));
-            };
-            match (item, rest) {
-                (Item::Param { val, .. }, None) => *val = v,
-                (Item::Var { start, .. }, Some("start")) => *start = Some(v),
-                (Item::Comp { mods, .. }, Some(r)) => {
-                    // appended: a later modifier wins
-                    if !mods.is_empty() {
-                        mods.push(Tok::Sym(','));
-                    }
-                    let mut m = Vec::new();
-                    for (k, part) in r.split('.').enumerate() {
-                        if k > 0 {
-                            m.push(Tok::Sym('('));
-                        }
-                        m.push(Tok::Name(part.into()));
-                    }
-                    m.push(Tok::Sym('='));
-                    m.extend(v);
-                    m.extend(std::iter::repeat_n(Tok::Sym(')'), r.split('.').count() - 1));
-                    mods.extend(m);
-                }
-                _ => return Err(format!("line {line}: `extends {base}({path} = …)` is not in the subset")),
-            }
-        }
+        apply_mods(&mut b, ms, *line, &format!("`extends {base}(…)`"))?;
         out.items.extend(b.items);
         out.eqs.extend(b.eqs);
         out.t_end = b.t_end.or(out.t_end);
@@ -755,6 +935,82 @@ fn flatten(name: &str, classes: &[Class], depth: usize) -> Result<Class, String>
     out.eqs.extend(c.eqs.iter().cloned());
     out.t_end = c.t_end.or(out.t_end);
     out.dt = c.dt.or(out.dt);
+    // components that are models: their contents, prefixed
+    let mut items = Vec::new();
+    let mut subs: Vec<String> = Vec::new();
+    for it in std::mem::take(&mut out.items) {
+        let Item::Comp { class, id, mods, ann, line } = &it else {
+            items.push(it);
+            continue;
+        };
+        if mapping(class, imports).is_some() || find_class(class, classes).is_none() {
+            items.push(it);
+            continue;
+        }
+        let mut sub = flatten(class, classes, imports, depth + 1).map_err(|e| format!("{e} (in `{id}`, line {line})"))?;
+        let mut ms = Vec::new();
+        modifiers(mods, "", &mut ms).map_err(|e| format!("line {line}: {e}"))?;
+        apply_mods(&mut sub, ms, *line, &format!("`{id}`"))?;
+        let own: Vec<String> = sub.items.iter().map(|i| i.id().to_string()).collect();
+        let (ox, oy) = position(ann).unwrap_or((0.0, 0.0));
+        for si in sub.items {
+            items.push(match si {
+                Item::Param { id: pid, val } => Item::Param { id: format!("{id}_{pid}"), val: prefix_toks(&val, id, &own) },
+                Item::Var { id: vid, start, line } => Item::Var { id: format!("{id}_{vid}"), start: start.map(|s| prefix_toks(&s, id, &own)), line },
+                Item::Port { id: pid, signal, line } => Item::Port { id: format!("{id}_{pid}"), signal, line },
+                Item::Comp { class, id: cid, mods, ann: a, line } => {
+                    let mut ms = Vec::new();
+                    modifiers(&mods, "", &mut ms).map_err(|e| format!("line {line}: {e}"))?;
+                    let ms: Vec<(String, Vec<Tok>)> = ms.into_iter().map(|(p, v)| (p, prefix_toks(&v, id, &own))).collect();
+                    // the submodel's own layout, moved to the component's place
+                    let (ix, iy) = position(&a).unwrap_or((0.0, 0.0));
+                    Item::Comp { class, id: format!("{id}_{cid}"), mods: mods_tokens(&ms), ann: origin_ann(ox + ix, oy + iy), line }
+                }
+            });
+        }
+        for e in sub.eqs {
+            out.eqs.push(match e {
+                Equation::Connect(a, b, line) => Equation::Connect(prefixed(&a, id, &own), prefixed(&b, id, &own), line),
+                Equation::Plain(l, r, line) => Equation::Plain(prefix_toks(&l, id, &own), prefix_toks(&r, id, &own), line),
+            });
+        }
+        subs.push(id.clone());
+    }
+    out.items = items;
+    // the model's own equations name the insides of its submodels as flattened
+    if !subs.is_empty() {
+        let n = out.eqs.len();
+        for e in &mut out.eqs[..n] {
+            match e {
+                Equation::Connect(a, b, _) => {
+                    *a = into_sub(a, &subs);
+                    *b = into_sub(b, &subs);
+                }
+                Equation::Plain(l, r, _) => {
+                    for t in l.iter_mut().chain(r.iter_mut()) {
+                        if let Tok::Name(n) = t {
+                            *n = into_sub(n, &subs);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // initial equations: `x = v` or `C1.v = v` (also `sub.C1.v = v`) as start values
+    for (lhs, rhs, line) in &c.init_eqs {
+        let target = match lhs.as_slice() {
+            [Tok::Name(n)] => into_sub(&into_sub(n, &subs), &subs),
+            _ => return Err(format!("line {line}: an initial equation is `x = value;` for a variable or a component's start value (`C1.v = 0;`)")),
+        };
+        let path = match target.split_once('.') {
+            Some((h, r)) => format!("{h}.{r}.start"),
+            None => format!("{target}.start"),
+        };
+        if rhs.iter().any(|t| matches!(t, Tok::Name(n) if n == "der" || n == "time")) {
+            return Err(format!("line {line}: initial equations with `der` or `time` (steady state) are not in the subset"));
+        }
+        apply_mods(&mut out, vec![(path, rhs.clone())], *line, "initial equation")?;
+    }
     Ok(out)
 }
 
@@ -777,20 +1033,73 @@ pub fn import(src: &str) -> Result<J, String> {
 
 /// Import the model `name` of the file (or the last one that is not partial).
 pub fn import_model(src: &str, name: Option<&str>) -> Result<J, String> {
+    import_with(src, name, Vec::new(), Vec::new())
+}
+
+/// Import a Modelica file: as [`import_model`], with the models of the other `.mo` files in
+/// its folder (and of package folders there, `Lib/package.mo` and its files) to use as
+/// components or to extend. Those files are read only as far as they parse; a model that is
+/// used and missing is an error.
+pub fn import_file(path: &std::path::Path, name: Option<&str>) -> Result<J, String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let (mut lib, mut lib_imports) = (Vec::new(), Vec::new());
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()).or(Some(std::path::Path::new("."))) {
+        let me = path.canonicalize().ok();
+        library_files(dir, me.as_deref(), &mut lib, &mut lib_imports, 0);
+    }
+    import_with(&src, name, lib, lib_imports)
+}
+
+/// The models of the `.mo` files in `dir` (not `skip`), and of its package folders.
+fn library_files(dir: &std::path::Path, skip: Option<&std::path::Path>, classes: &mut Vec<Class>, imports: &mut Imports, depth: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<std::path::PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            if depth < 4 && p.join("package.mo").is_file() {
+                library_files(&p, skip, classes, imports, depth + 1);
+            }
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) != Some("mo") || p.canonicalize().ok().as_deref() == skip {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(&p) else { continue };
+        let Ok(toks) = lex(&src) else { continue };
+        let mut lx = Lexer { toks, pos: 0 };
+        if let Ok((cs, im)) = parse_file(&mut lx) {
+            classes.extend(cs);
+            imports.extend(im);
+        }
+    }
+}
+
+fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut imports: Imports) -> Result<J, String> {
     let mut lx = Lexer { toks: lex(src)?, pos: 0 };
-    let (classes, imports) = parse_file(&mut lx)?;
+    let (own, own_imports) = parse_file(&mut lx)?;
     let main = match name {
-        Some(n) => find_class(n, &classes).ok_or_else(|| format!("there is no model `{n}` in the file"))?.name.clone(),
-        None => classes.iter().rev().find(|c| !c.partial).ok_or("the file has no model (that is not partial)")?.name.clone(),
+        Some(n) => find_class(n, &own).or_else(|| find_class(n, &classes)).ok_or_else(|| format!("there is no model `{n}` in the file"))?.name.clone(),
+        None => own.iter().rev().find(|c| !c.partial).ok_or("the file has no model (that is not partial)")?.name.clone(),
     };
-    let c = flatten(&main, &classes, 0)?;
+    // the file's own models come last, so that they are found first
+    classes.extend(own);
+    imports.extend(own_imports);
+    let c = flatten(&main, &classes, &imports, 0)?;
     let name = c.name.rsplit('.').next().unwrap_or(&c.name).to_string();
     let (mut init, mut blocks, mut comps) = (Vec::<String>::new(), Vec::<J>::new(), Vec::<Comp>::new());
     let mut placed = Vec::new();
     let mut vars: Vec<(String, Option<Vec<Tok>>, usize)> = Vec::new();
     let mut params: Vec<String> = Vec::new();
+    let mut ports: Vec<String> = Vec::new();
     for item in &c.items {
         let (class, id, mods, ann, line) = match item {
+            Item::Port { id, .. } => {
+                // a connector: a junction of the connections (the imported model's own ones
+                // join nothing outside it)
+                ports.push(id.clone());
+                continue;
+            }
             Item::Param { id, val } => {
                 init.push(format!("{id} = {};", text(val)));
                 params.push(id.clone());
@@ -852,9 +1161,21 @@ pub fn import_model(src: &str, name: Option<&str>) -> Result<J, String> {
         comps.push(Comp { id: id.clone(), map });
         blocks.push(J::Object(b));
     }
-    // equations
+    // equations: the connections are grouped into nodes (a model's connectors, `sub_p`, are
+    // junctions inside them); a node of physical connectors becomes links, a node of signals a
+    // wire from its one output to each input
     let (mut links, mut wires) = (Vec::<J>::new(), Vec::<J>::new());
     let mut plain = Vec::new();
+    let mut ends: Vec<String> = Vec::new();
+    let mut parent: Vec<usize> = Vec::new();
+    let mut first_line: Vec<usize> = Vec::new();
+    fn root(parent: &mut [usize], mut k: usize) -> usize {
+        while parent[k] != k {
+            parent[k] = parent[parent[k]];
+            k = parent[k];
+        }
+        k
+    }
     for eq in &c.eqs {
         let (e0, e1, line) = match eq {
             Equation::Connect(a, b, line) => (a, b, *line),
@@ -863,29 +1184,115 @@ pub fn import_model(src: &str, name: Option<&str>) -> Result<J, String> {
                 continue;
             }
         };
-        let side = |e: &str| -> Result<(&Comp, String), String> {
-            let (c, port) = e.split_once('.').ok_or_else(|| format!("line {line}: `{e}` is not a component's connector"))?;
-            let comp = comps.iter().find(|x| x.id == c).ok_or_else(|| format!("line {line}: there is no component `{c}`"))?;
-            Ok((comp, port.to_string()))
+        let mut node = |e: &str| -> Result<usize, String> {
+            if !ports.iter().any(|p| p == e) {
+                let (cid, _) = e.split_once('.').ok_or_else(|| format!("line {line}: `{e}` is not a component's connector"))?;
+                if !comps.iter().any(|x| x.id == cid) {
+                    return Err(format!("line {line}: there is no component `{cid}`"));
+                }
+            }
+            Ok(match ends.iter().position(|x| x == e) {
+                Some(k) => k,
+                None => {
+                    ends.push(e.to_string());
+                    parent.push(parent.len());
+                    first_line.push(line);
+                    ends.len() - 1
+                }
+            })
         };
-        let (a, pa) = side(e0)?;
-        let (b, pb) = side(e1)?;
+        let (a, b) = (node(e0)?, node(e1)?);
+        let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+    let n = ends.len();
+    let roots: Vec<usize> = (0..n).map(|k| root(&mut parent, k)).collect();
+    // a junction's stand-in in the equations: the node's output, or its first input
+    let mut stand_in: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut seen = vec![false; n];
+    for k in 0..n {
+        let r = roots[k];
+        if seen[r] {
+            continue;
+        }
+        seen[r] = true;
+        let group: Vec<usize> = (0..n).filter(|&j| roots[j] == r).collect();
+        let line = group.iter().map(|&j| first_line[j]).min().unwrap_or(0);
+        let real: Vec<(&Comp, String)> = group
+            .iter()
+            .filter(|&&j| !ports.contains(&ends[j]))
+            .map(|&j| {
+                let (cid, port) = ends[j].split_once('.').unwrap();
+                (comps.iter().find(|x| x.id == cid).unwrap(), port.to_string())
+            })
+            .collect();
         let out_of = |c: &Comp, p: &str| c.map.outputs.iter().position(|o| *o == p);
         let in_of = |c: &Comp, p: &str| c.map.inputs.iter().position(|o| *o == p);
-        match (out_of(a, &pa), in_of(b, &pb), out_of(b, &pb), in_of(a, &pa)) {
-            (Some(o), Some(i), _, _) => wires.push(json!([port_end(a, o, a.map.outputs.len()), port_end(b, i, b.map.inputs.len())])),
-            (_, _, Some(o), Some(i)) => wires.push(json!([port_end(b, o, b.map.outputs.len()), port_end(a, i, a.map.inputs.len())])),
-            _ if [(a, &pa), (b, &pb)].iter().any(|(c, p)| out_of(c, p).is_some() || in_of(c, p).is_some()) => {
-                return Err(format!("line {line}: connect({e0}, {e1}) joins a signal to something that is not the other end of a signal"));
+        let outs: Vec<String> = real.iter().filter_map(|(c, p)| out_of(c, p).map(|o| port_end(c, o, c.map.outputs.len()))).collect();
+        let ins: Vec<String> = real.iter().filter_map(|(c, p)| in_of(c, p).map(|i| port_end(c, i, c.map.inputs.len()))).collect();
+        let names = || group.iter().map(|&j| ends[j].clone()).collect::<Vec<_>>().join(", ");
+        if !outs.is_empty() || !ins.is_empty() {
+            if outs.len() + ins.len() != real.len() {
+                return Err(format!("line {line}: connect joins a signal to a physical connector ({})", names()));
             }
-            _ => {
-                let port = |c: &Comp, p: &str| c.map.ports.iter().find(|(m, _)| *m == p).map_or(p.to_string(), |(_, n)| n.to_string());
-                links.push(json!([format!("{}.{}", a.id, port(a, &pa)), format!("{}.{}", b.id, port(b, &pb))]));
+            if outs.len() > 1 {
+                return Err(format!("line {line}: the signal outputs {} are connected to each other", outs.join(" and ")));
+            }
+            if let Some(o) = outs.first() {
+                for i in &ins {
+                    wires.push(json!([o, i]));
+                }
+            }
+            let junctions: Vec<String> = group.iter().filter(|&&j| ports.contains(&ends[j])).map(|&j| ends[j].clone()).collect();
+            // in equations a junction stands for the signal: its output, or the inputs it drives
+            let rep = real.iter().find(|(c, p)| out_of(c, p).is_some()).or_else(|| real.iter().find(|(c, p)| in_of(c, p).is_some())).map(|(c, p)| format!("{}.{p}", c.id));
+            if let Some(rep) = rep {
+                let driven: Vec<String> = if outs.is_empty() { real.iter().skip(1).map(|(c, p)| format!("{}.{p}", c.id)).collect() } else { Vec::new() };
+                for jn in junctions {
+                    stand_in.push((jn, rep.clone(), driven.clone()));
+                }
+            }
+        } else {
+            let port = |c: &Comp, p: &str| c.map.ports.iter().find(|(m, _)| *m == p).map_or(p.to_string(), |(_, n)| n.to_string());
+            let full: Vec<String> = real.iter().map(|(c, p)| format!("{}.{}", c.id, port(c, p))).collect();
+            for e in full.iter().skip(1) {
+                links.push(json!([full[0], e]));
+            }
+        }
+    }
+    // the equations name junctions by what they stand for
+    let mut extra_targets: Vec<(String, Vec<String>)> = Vec::new();
+    for (l, r, _) in &mut plain {
+        for t in l.iter_mut().chain(r.iter_mut()) {
+            if let Tok::Name(nm) = t {
+                if let Some((_, rep, driven)) = stand_in.iter().find(|(j, _, _)| j == nm) {
+                    if !driven.is_empty() {
+                        extra_targets.push((rep.clone(), driven.clone()));
+                    }
+                    *nm = rep.clone();
+                }
             }
         }
     }
     if !vars.is_empty() || !plain.is_empty() {
         equations_block(&vars, &plain, &params, &comps, &mut blocks, &mut wires)?;
+        // an equation for a junction that drives several inputs: a wire to each
+        for (rep, driven) in extra_targets {
+            let end_of = |e: &str| -> Option<String> {
+                let (cid, p) = e.split_once('.')?;
+                let c = comps.iter().find(|x| x.id == cid)?;
+                c.map.inputs.iter().position(|i| *i == p).map(|i| port_end(c, i, c.map.inputs.len()))
+            };
+            let (Some(target), driven) = (end_of(&rep), driven.iter().filter_map(|d| end_of(d)).collect::<Vec<_>>()) else { continue };
+            let src = wires.iter().find(|w| w[1] == target.as_str()).map(|w| w[0].clone());
+            if let Some(src) = src {
+                for d in driven {
+                    wires.push(json!([src, d]));
+                }
+            }
+        }
     }
     // positions: Modelica's diagram has y up, in units of about a block's half width
     for (k, x, y) in placed {
