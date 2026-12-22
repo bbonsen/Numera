@@ -610,6 +610,16 @@ impl Ctx {
                     let s = self.real_sign_of_lead(&sa)?;
                     Ok(Asy::S(Ser::constant(Expr::int(s as i128))))
                 }
+                Func::SinInt | Func::CosInt if sa.phi.is_empty() => {
+                    // Si(z) = sign(z)·π/2 − cos(z)/z + …, Ci(z) = sin(z)/z + … (z → +∞)
+                    let s = self.real_sign_of_lead(&sa)?;
+                    if f == Func::CosInt && s < 0 {
+                        return unknown("cosint of a negative argument".to_string());
+                    }
+                    let tail = Asy::Osc(self.pow(&sa, &Expr::int(-1))?);
+                    let c = if f == Func::SinInt { Expr::rat(s as i128, 2) * Expr::pi() } else { Expr::zero() };
+                    self.asy_add(Asy::S(Ser::constant(c)), tail)
+                }
                 _ => unknown(format!("{} of an unbounded argument", f.name())),
             };
         }
@@ -638,7 +648,17 @@ impl Ctx {
         let derivs = std::cell::RefCell::new(vec![Expr::fun(f, z.clone())]);
         let fact = std::cell::RefCell::new(vec![Num::ONE]);
         let bad = std::cell::Cell::new(false);
+        let si0 = f == Func::SinInt && a0.is_zero();
         let coef = |k: usize| -> Expr {
+            if si0 {
+                // Si(u) = Σ (−1)^m u^(2m+1)/((2m+1)·(2m+1)!): its derivatives are 0/0 at 0
+                if k.is_multiple_of(2) {
+                    return Expr::zero();
+                }
+                let fk = (1..=k as i128).fold(Num::ONE, |a, i| a.mul(Num::int(i)));
+                let sign = if (k / 2).is_multiple_of(2) { 1 } else { -1 };
+                return Expr::int(sign) / Expr::num(fk.mul(Num::int(k as i128)));
+            }
             let mut d = derivs.borrow_mut();
             let mut fa = fact.borrow_mut();
             while d.len() <= k {

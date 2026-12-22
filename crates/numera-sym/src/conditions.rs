@@ -75,10 +75,14 @@ fn single(eq: &Expr, x: &Expr) -> Result<Conditional, String> {
         }
         return Ok(Conditional { solutions: vec![], parameters: vec![], conditions: vec![] });
     }
+    // the ranges of the inverse functions on the way to x (`sqrt(x) == a` needs real(a) ≥ 0)
+    let Some(domain) = domain_of(eq, x) else {
+        return Ok(Conditional { solutions: vec![], parameters: vec![], conditions: vec![] });
+    };
     let (n, d) = numden(&cancel(&e));
     if coeffs(&n, x).is_some() {
         let sols = solve_one(eq, x)?;
-        let conditions = vec![symtrue(); sols.len()];
+        let conditions = vec![all_of(domain.clone()); sols.len()];
         return Ok(Conditional { solutions: sols.into_iter().map(|s| vec![s]).collect(), parameters: vec![], conditions });
     }
     let mut periods = Periods::new(used, crate::assume::is_real(x));
@@ -95,8 +99,165 @@ fn single(eq: &Expr, x: &Expr) -> Result<Conditional, String> {
         }
     }
     let parameters: Vec<Expr> = periods.names.iter().filter(|k| out.iter().any(|s| !s.free_of(k))).cloned().collect();
-    let conditions = out.iter().map(|s| all_of(parameters.iter().filter(|k| !s.free_of(k)).map(integer_condition).collect())).collect();
+    let conditions = out
+        .iter()
+        .map(|s| {
+            let mut cs = domain.clone();
+            cs.extend(parameters.iter().filter(|k| !s.free_of(k)).map(integer_condition));
+            all_of(cs)
+        })
+        .collect();
     Ok(Conditional { solutions: out.into_iter().map(|s| vec![s]).collect(), parameters, conditions })
+}
+
+/// The conditions under which `eq` can hold, from the ranges of the functions that are
+/// inverted to reach `x` when one side of `eq` is free of `x`: `sqrt(u) == w` needs
+/// `0 <= real(w)`, `log(u) == w` needs `-pi < imag(w) <= pi`, `asin`, `acos` and `atan`
+/// bound `real(w)`. Conditions that hold are left out; `None` when one fails (no solution).
+pub fn domain_of(eq: &Expr, x: &Expr) -> Option<Vec<Expr>> {
+    let (l, r) = match eq.node() {
+        Node::Eq(a, b) => (a.clone(), b.clone()),
+        _ => (eq.clone(), Expr::zero()),
+    };
+    let (side, value) = if r.free_of(x) {
+        (l, r)
+    } else if l.free_of(x) {
+        (r, l)
+    } else {
+        return Some(vec![]);
+    };
+    let mut out = Vec::new();
+    inverse_ranges(&side, &value, x, &mut out)?;
+    Some(out)
+}
+
+fn inverse_ranges(side: &Expr, w: &Expr, x: &Expr, out: &mut Vec<Expr>) -> Option<()> {
+    use crate::expr::{Const, Func};
+    if side == x {
+        return Some(());
+    }
+    let pi = Expr::pi;
+    let half_pi = || Expr::rat(1, 2) * Expr::pi();
+    match side.node() {
+        Node::Add(v) => {
+            let (fixed, moving): (Vec<Expr>, Vec<Expr>) = v.iter().cloned().partition(|t| t.free_of(x));
+            if moving.len() == 1 && !fixed.is_empty() {
+                return inverse_ranges(&moving[0], &simplify(&(w - &Expr::add(fixed))), x, out);
+            }
+        }
+        Node::Mul(v) => {
+            let (fixed, moving): (Vec<Expr>, Vec<Expr>) = v.iter().cloned().partition(|t| t.free_of(x));
+            if moving.len() == 1 && !fixed.is_empty() {
+                return inverse_ranges(&moving[0], &simplify(&(w / &Expr::mul(fixed))), x, out);
+            }
+        }
+        Node::Pow(u, k) if k.as_num().is_some_and(|k| k == crate::num::Num::rat(1, 2)) => {
+            let re = real_part(w);
+            condition(Expr::relation(Cmp::Le, Expr::zero(), re), out)?;
+            return inverse_ranges(u, &simplify(&w.powi(2)), x, out);
+        }
+        Node::Pow(b, u) if matches!(b.node(), Node::Const(Const::E)) => {
+            // exp is periodic: the logarithm is one of many inverses, so nothing more to say
+            let _ = u;
+        }
+        Node::Fun(Func::Log, u) => {
+            if !crate::assume::is_real(w) {
+                let im = Expr::pfun("imag", vec![w.clone()], vec![0]);
+                condition(Expr::relation(Cmp::Lt, pi().neg(), im.clone()), out)?;
+                condition(Expr::relation(Cmp::Le, im, pi()), out)?;
+            }
+            return inverse_ranges(u, &w.exp(), x, out);
+        }
+        Node::Fun(f @ (Func::Asin | Func::Acos | Func::Atan), u) => {
+            let re = real_part(w);
+            let (lo, hi, strict) = match f {
+                Func::Asin => (half_pi().neg(), half_pi(), false),
+                Func::Acos => (Expr::zero(), pi(), false),
+                _ => (half_pi().neg(), half_pi(), true),
+            };
+            let op = if strict { Cmp::Lt } else { Cmp::Le };
+            condition(Expr::relation(op, lo, re.clone()), out)?;
+            condition(Expr::relation(op, re, hi), out)?;
+            let inner = match f {
+                Func::Asin => Expr::fun(Func::Sin, w.clone()),
+                Func::Acos => Expr::fun(Func::Cos, w.clone()),
+                _ => Expr::fun(Func::Tan, w.clone()),
+            };
+            return inverse_ranges(u, &inner, x, out);
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+/// `real(w)`, with real constant terms and factors taken out (`w` itself when it is real).
+fn real_part(w: &Expr) -> Expr {
+    let real_const = |t: &Expr| t.is_constant() && crate::assume::is_real(t);
+    if crate::assume::is_real(w) {
+        return w.clone();
+    }
+    match w.node() {
+        Node::Add(v) if v.iter().any(real_const) => {
+            let (c, rest): (Vec<Expr>, Vec<Expr>) = v.iter().cloned().partition(real_const);
+            Expr::add(c) + real_part(&Expr::add(rest))
+        }
+        Node::Mul(v) if v.iter().any(real_const) => {
+            let (c, rest): (Vec<Expr>, Vec<Expr>) = v.iter().cloned().partition(real_const);
+            Expr::mul(c) * real_part(&Expr::mul(rest))
+        }
+        _ => Expr::pfun("real", vec![w.clone()], vec![0]),
+    }
+}
+
+/// `lo op hi` with the constants on one side: `0 <= real(a) - 2` → `2 <= real(a)`,
+/// `0 <= pi/2 - real(a)` → `real(a) <= pi/2`.
+fn tidy_relation(op: Cmp, lo: &Expr, hi: &Expr) -> Expr {
+    let d = simplify(&(hi - lo));
+    let (k, r): (Vec<Expr>, Vec<Expr>) = d.terms().into_iter().partition(|t| t.is_constant());
+    let (k, r) = (Expr::add(k), Expr::add(r));
+    if r.is_zero() {
+        return Expr::relation(op, lo.clone(), hi.clone());
+    }
+    // r + k ≥ 0: −k ≤ r, or (−r) ≤ k when r is negative; a positive number factor divides out
+    let (mut lhs, mut rhs) = if r.is_negative_term() { (r.neg(), k) } else { (k.neg(), r) };
+    let side = if lhs.is_constant() { &rhs } else { &lhs };
+    let (c, _) = side.split_coeff();
+    if c.is_positive() && !c.is_one() {
+        lhs = simplify(&(lhs / Expr::num(c.clone())));
+        rhs = simplify(&(rhs / Expr::num(c)));
+    }
+    Expr::relation(op, lhs, rhs)
+}
+
+/// Add `c` unless it certainly holds; `None` when it certainly fails.
+fn condition(c: Expr, out: &mut Vec<Expr>) -> Option<()> {
+    let Node::Rel(op, a, b) = c.node() else { return Some(()) };
+    let diff = simplify(&(b - a));
+    // decide by the value when there are no symbols, or by the sign from the assumptions
+    let known = if let Ok(z) = crate::eval::eval_const(&diff) {
+        (z.im == 0.0).then_some(if *op == Cmp::Lt { z.re > 0.0 } else { z.re >= 0.0 })
+    } else {
+        crate::assume::range(&diff).and_then(|r| {
+            if r.is_pos() || (*op == Cmp::Le && r.is_nonneg()) {
+                Some(true)
+            } else if r.is_neg() || (*op == Cmp::Lt && r.is_nonpos()) {
+                Some(false)
+            } else {
+                None
+            }
+        })
+    };
+    match known {
+        Some(true) => Some(()),
+        Some(false) => None,
+        None => {
+            let c = tidy_relation(*op, a, b);
+            if !out.contains(&c) {
+                out.push(c);
+            }
+            Some(())
+        }
+    }
 }
 
 /// A system: the finite solutions, or the unknowns at the end of `vars` made parameters until

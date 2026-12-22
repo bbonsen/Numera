@@ -708,6 +708,9 @@ pub fn register(it: &mut Interpreter) {
         ("besselk", besselk, "besselk(nu, x) — modified Bessel function of the second kind K_ν(x), x ≥ 0"),
     ] {
         it.register(name, help, move |_, a, _| {
+            if a.iter().any(|v| matches!(v, Value::Sym(_))) {
+                return crate::symbolic::bessel_sym(name, &a);
+            }
             let (vals, opts) = opts_and_rest(&a, 2);
             if !opts.is_empty() || a.len() > 2 {
                 return Err(Error::msg(format!("{name}(nu, x) takes two arguments")));

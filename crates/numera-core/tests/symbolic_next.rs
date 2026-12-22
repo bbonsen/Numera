@@ -100,3 +100,92 @@ fn inverse_laplace_of_non_rational_functions() {
     assert_eq!(ans(&mut it, "simplify(laplace(sin(t)/t) - (pi/2 - atan(s)))"), "0");
     assert!(it.eval("ilaplace(log(s)/s)").unwrap_err().to_string().contains("no inverse Laplace transform"));
 }
+
+#[test]
+fn bessel_and_sine_integral_functions() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms x t s");
+    // symbolic functions with derivatives and automatic rules
+    assert_eq!(ans(&mut it, "diff(besselj(0, x), x)"), "-besselj(1, x)");
+    assert_eq!(ans(&mut it, "diff(besseli(1, x), x)"), "besseli(0, x)/2 + besseli(2, x)/2");
+    assert_eq!(ans(&mut it, "besselj(-1, x)"), "-besselj(1, x)");
+    assert_eq!(ans(&mut it, "subs(besselj(0, x), x, 0)"), "1");
+    assert_eq!(ans(&mut it, "besselj(1/2, x)"), "sqrt(2)*sin(x)/(sqrt(pi)*sqrt(x))");
+    assert_eq!(ans(&mut it, "latex(besselk(0, t))"), "K_{0}\\left(t\\right)");
+    assert_eq!(ans(&mut it, "diff(sinint(x), x)"), "sin(x)/x");
+    assert_eq!(ans(&mut it, "int(cos(3*x)/x, x)"), "cosint(3*x)");
+    assert_eq!(ans(&mut it, "int(sin(x)/x, 0, Inf)"), "pi/2");
+    assert_eq!(ans(&mut it, "taylor(sinint(x), x)"), "x^5/600 - x^3/18 + x");
+    // numeric values agree with the numeric builtins
+    assert_eq!(ans(&mut it, "double(subs(besselj(0, x), x, 2.5)) - besselj(0, 2.5)"), "0");
+    assert_eq!(ans(&mut it, "round(sinint(1)*1e10)"), "9460830704");
+    assert_eq!(ans(&mut it, "f = matlabFunction(besselj(1, x)); f(3) - besselj(1, 3)"), "0");
+    // Laplace transforms both ways
+    assert_eq!(ans(&mut it, "ilaplace(1/sqrt(s^2 + 1))"), "besselj(0, t)");
+    assert_eq!(ans(&mut it, "ilaplace(atan(1/s)/s)"), "sinint(t)");
+    assert_eq!(ans(&mut it, "ilaplace(1/sqrt(s^2 + 2*s + 5))"), "exp(-t)*besselj(0, 2*t)");
+    assert_eq!(ans(&mut it, "ilaplace(1/sqrt(s^2 - 4))"), "besseli(0, 2*t)");
+    assert_eq!(ans(&mut it, "laplace(besselj(0, t))"), "1/sqrt(s^2 + 1)");
+    assert_eq!(ans(&mut it, "laplace(besselj(1, 2*t))"), "2/(sqrt(s^2 + 4)*(s + sqrt(s^2 + 4)))");
+    assert_eq!(ans(&mut it, "laplace(sinint(t))"), "atan(1/s)/s");
+    assert_eq!(ans(&mut it, "laplace(cosint(t))"), "-log(s^2 + 1)/(2*s)");
+    assert_eq!(ans(&mut it, "ilaplace(laplace(cosint(t)))"), "cosint(t)");
+    assert_eq!(ans(&mut it, "laplace(t*besselj(0, t))"), "s/(s^2 + 1)^(3/2)");
+}
+
+#[test]
+fn factoring_with_coefficients_beyond_machine_words() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms x y");
+    assert_eq!(
+        ans(&mut it, "factor(expand(str2sym('(123456789012345678901*x^3 + 98765432109876543210*x + 7)*(31415926535897932384*x^2 - 27182818284590452353)')))"),
+        "(31415926535897932384*x^2 - 27182818284590452353)*(123456789012345678901*x^3 + 98765432109876543210*x + 7)"
+    );
+    assert_eq!(
+        ans(&mut it, "factor(expand(str2sym('(100000000000000000039*x^4 + x + 1)*(x^5 - 99999999999999999989*x + 3)*(2*x^3 + 5)')))"),
+        "(100000000000000000039*x^4 + x + 1)*(x^5 - 99999999999999999989*x + 3)*(2*x^3 + 5)"
+    );
+    // irreducible over the rationals, though it splits modulo every prime
+    assert_eq!(ans(&mut it, "factor(x^4 - 10*x^2 + 1)"), "x^4 - 10*x^2 + 1");
+    // 15-digit coefficients in two variables (Hensel lifting over a univariate image)
+    assert_eq!(
+        ans(&mut it, "factor(expand((123456789012345*x^2*y + 98765432109876*y^3 + 1)*(987654321098765*x*y^2 - 123456789012345*x^3 + 7)))"),
+        "-(123456789012345*x^3 - 987654321098765*x*y^2 - 7)*(123456789012345*x^2*y + 98765432109876*y^3 + 1)"
+    );
+}
+
+#[test]
+fn conditions_from_the_domain_of_inverse_functions() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms x a");
+    let cond = |it: &mut Interpreter, eq: &str| shown(it, &format!("[s, p, c] = solve({eq}, x, 'ReturnConditions', true); c")).trim_start_matches("c = ").trim_end().to_string();
+    assert_eq!(cond(&mut it, "sqrt(x) == a"), "0 <= real(a)");
+    assert_eq!(cond(&mut it, "sqrt(x + 1) == a - 2"), "2 <= real(a)");
+    assert_eq!(cond(&mut it, "log(x) == a"), "-pi < imag(a) & imag(a) <= pi");
+    assert_eq!(cond(&mut it, "acos(x) == a"), "0 <= real(a) & real(a) <= pi");
+    assert_eq!(cond(&mut it, "sqrt(x) == 4"), "symtrue");
+    // a condition that fails: no solution, with or without ReturnConditions
+    assert_eq!(ans(&mut it, "solve(sqrt(x) == -1, x)"), "[](0×0 sym)");
+    shown(&mut it, "syms b real");
+    assert_eq!(cond(&mut it, "sqrt(x) == b"), "0 <= b");
+    assert_eq!(cond(&mut it, "log(x) == b"), "symtrue");
+}
+
+#[test]
+fn separable_partial_differential_equations() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms u(x, t) k c L");
+    assert_eq!(ans(&mut it, "pdsolve(diff(u, t) == k*diff(u, x, 2))"), "C3*exp(-k*lambda^2*t)*(C1*cos(lambda*x) + C2*sin(lambda*x))");
+    assert_eq!(
+        ans(&mut it, "pdsolve(diff(u, t, 2) == c^2*diff(u, x, 2))"),
+        "(C1*cos(lambda*x) + C2*sin(lambda*x))*(C3*cos(c*lambda*t) + C4*sin(c*lambda*t))"
+    );
+    shown(&mut it, "[s, p, cn] = pdsolve(diff(u, t) == k*diff(u, x, 2), u(0, t) == 0, u(L, t) == 0);");
+    assert_eq!(shown(&mut it, "s").trim_end(), "s = C1*exp(-pi^2*k*n^2*t/L^2)*sin(pi*n*x/L)");
+    assert_eq!(shown(&mut it, "cn").trim_end(), "cn = in(n, 'integer') & 1 <= n");
+    // each mode solves the equation
+    assert_eq!(ans(&mut it, "simplify(diff(s, t) - k*diff(s, x, 2))"), "0");
+    shown(&mut it, "syms v(x, y)");
+    assert_eq!(ans(&mut it, "pdsolve(diff(v, x, 2) + diff(v, y, 2) == 0)"), "(C1*cos(lambda*x) + C2*sin(lambda*x))*(C3*exp(lambda*y) + C4*exp(-lambda*y))");
+    assert!(it.eval("pdsolve(diff(diff(u, x), t) == diff(u, x, 2))").is_err());
+}

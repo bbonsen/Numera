@@ -38,11 +38,14 @@ pub mod matrix;
 pub mod mpoly;
 pub mod num;
 pub mod ode;
+pub mod pde;
 pub mod poly;
 pub mod print;
 pub mod rewrite;
 pub mod solve;
+pub mod special;
 pub mod transform;
+mod zassenhaus;
 
 pub use algebra::{cancel, coeffs, collect, expand, expand_poly, numden, simplify, subs, subs_many};
 pub use calculus::{diff, integrate, taylor};

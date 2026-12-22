@@ -125,6 +125,8 @@ fn apply(f: Func, z: Complex) -> Complex {
             Func::Abs => Some(x.abs()),
             Func::Sign => Some(if x == 0.0 { 0.0 } else { x.signum() }),
             Func::Erf => Some(erf(x)),
+            Func::SinInt => Some(crate::special::sinint(x)),
+            Func::CosInt if x > 0.0 => Some(crate::special::cosint(x)),
             Func::Heaviside => Some(if x > 0.0 {
                 1.0
             } else if x < 0.0 {
@@ -171,7 +173,10 @@ fn apply(f: Func, z: Complex) -> Complex {
         }),
         Func::Dirac => Complex::real(if z.re == 0.0 { f64::INFINITY } else { 0.0 }),
         Func::KroneckerDelta => Complex::real((z.re == 0.0 && z.im == 0.0) as i32 as f64),
-        Func::Erf => Complex::new(f64::NAN, f64::NAN),
+        Func::Erf | Func::SinInt => Complex::new(f64::NAN, f64::NAN),
+        // Ci(−x) = Ci(x) + iπ
+        Func::CosInt if z.im == 0.0 && z.re < 0.0 => Complex::new(crate::special::cosint(-z.re), std::f64::consts::PI),
+        Func::CosInt => Complex::new(f64::NAN, f64::NAN),
         Func::Sign => {
             let a = z.abs();
             if a == 0.0 {
@@ -222,6 +227,16 @@ pub fn eval_complex(e: &Expr, env: &dyn Fn(&str) -> Option<Complex>) -> Result<C
                 crate::expr::Cmp::Ne => a != b,
             };
             Complex::real(t as i32 as f64)
+        }
+        Node::Pfun(f, a, k) if crate::special::is_bessel(f) && k.iter().all(|&o| o == 0) => {
+            let (nu, x) = (eval_complex(&a[0], env)?, eval_complex(&a[1], env)?);
+            if nu.im != 0.0 || x.im != 0.0 {
+                return Err(format!("{f} of a complex argument"));
+            }
+            match crate::special::bessel_numeric(f, nu.re, x.re) {
+                Some(v) => Complex::real(v),
+                None => return Err(format!("{f}({}, {})", nu.re, x.re)),
+            }
         }
         Node::Ufun(f, ..) | Node::Pfun(f, ..) => return Err(format!("{f}(...)")),
     })

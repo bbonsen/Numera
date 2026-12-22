@@ -41,7 +41,7 @@
     ["Typeset math", "latex show typeset"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
-    ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
+    ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
     ["Simulation", "simulate findop trim linearize frestimate"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
@@ -619,7 +619,17 @@ sym("123456789012345678901234567890")^2</pre>
 <p><code>"ReturnConditions", true</code> gives every solution: periodic equations get an integer
 parameter (<code>pi*k</code> with the condition <code>in(k, 'integer')</code>), and a system with
 infinitely many solutions is solved in terms of parameters <code>z</code>, <code>z1</code>, ….
-<code>"PrincipalValue", true</code> keeps one solution. Exact numbers have no size limit.</p>`,
+<code>"PrincipalValue", true</code> keeps one solution. Exact numbers have no size limit.
+Inverting <code>sqrt</code>, <code>log</code> or <code>asin</code> adds the condition the other side must meet
+(<code>sqrt(x) == a</code> needs <code>0 &lt;= real(a)</code>).</p>
+<pre class="ex">syms u(x, t) k L s
+ilaplace(1/sqrt(s^2 + 1)), laplace(sinint(t)), diff(besselj(0, x), x)
+pdsolve(diff(u, t) == k*diff(u, x, 2))
+[un, n, cond] = pdsolve(diff(u, t) == k*diff(u, x, 2), u(0, t) == 0, u(L, t) == 0)</pre>
+<p>Bessel functions (<code>besselj</code>, <code>bessely</code>, <code>besseli</code>, <code>besselk</code>) and
+<code>sinint</code>/<code>cosint</code> work on symbols as well as numbers. <code>pdsolve</code> separates the
+variables of heat, wave and Laplace equations; with zero boundary values at both ends it gives
+the <code>n</code>-th mode.</p>`,
     },
     {
       id: "optimization",
