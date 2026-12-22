@@ -180,22 +180,8 @@ pub fn network_helpers_c() -> &'static str {
 
 const HELPER_RATE: &str = crate::rate::C_RATE;
 
-const HELPER_DELAY: &str = r#"static real_t nm_delay(double s, const real_t *buf, int n, double dt, real_t initial)
-{
-    double p, f;
-    long long j;
-    if (s < 0.0) return initial;
-    p = s / dt;
-    j = (long long)floor(p);
-    f = p - (double)j;
-    return buf[j % n] + (real_t)f * (buf[(j + 1) % n] - buf[j % n]);
-}
-static real_t nm_delay_from(double s, double from, const real_t *buf, int n, double dt, real_t initial)
-{
-    /* a delay that started again at `from` (its subsystem was enabled with reset) */
-    return s < from ? initial : nm_delay(s, buf, n, dt, initial);
-}
-"#;
+const HELPER_DELAY: &str = crate::timing::C_DELAY;
+const HELPER_VDELAY: &str = crate::timing::C_VDELAY;
 
 const HELPER_BUS: &str = r#"static real_t nm_to_int(double v, double lo, double hi)
 {
@@ -226,11 +212,6 @@ static real_t nm_random(int normal, double a, double b, unsigned long long seed,
     return (real_t)(a + sqrt(b) * sqrt(-2.0 * log(nm_unif(s, 2ULL * n))) * cos(6.283185307179586 * nm_unif(s, 2ULL * n + 1ULL)));
 }
 
-static real_t nm_vdelay(real_t d, real_t lo, real_t hi)
-{
-    if (isnan(d) || d > hi) return hi;
-    return d < lo ? lo : d;
-}
 "#;
 
 /// C statements that hold the states of limited integrators within their limits.
@@ -253,9 +234,7 @@ fn clamp_c(c: &Compiled, indent: &str) -> String {
 }
 
 /// Ring-buffer length of a transport delay: the samples from t - delay to t.
-fn delay_len(delay: f64, dt: f64) -> usize {
-    (delay / dt - 1e-9).ceil().max(0.0) as usize + 2
-}
+use crate::timing::{c_hit, delay_len};
 
 /// Generate `<name>.h`, `<name>.c` and a host test harness `main.c`.
 ///
@@ -418,7 +397,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     // the triggered subsystem it is in
     let hit = |i: usize| match c.trigger_of(i) {
         Some(g) => format!("y[{}] != 0.0", c.out_idx(g, 0)),
-        None => format!("K % {}UL == 0", div[i]),
+        None => c_hit(div[i]),
     };
     // conditional subsystems whose continuous states are reset when they are enabled
     let group_resets: Vec<usize> = model
@@ -811,7 +790,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 let info = &c.charts[&i];
                 let (ins, evs) = chart_ins(&c, i);
                 let outs: Vec<usize> = c.outs[i].iter().map(|&sg| c.sig_off[sg]).collect();
-                let mut when = vec![format!("K % {}UL == 0", div[i])];
+                let mut when = vec![c_hit(div[i])];
                 if info.exact {
                     when.push(format!("CHF{i}"));
                 }
@@ -1545,7 +1524,7 @@ const HELPERS_MARK: &str = "/* @helpers@ */";
 /// about unused static functions).
 fn insert_helpers(s: String) -> String {
     let mut all: Vec<(String, String)> = Vec::new();
-    for part in [HELPERS_LOOKUP, HELPER_PULSE, HELPER_RATE, HELPER_DELAY, HELPER_BUS, HELPER_RANDOM, HELPERS_NET, crate::script::C_HELPERS] {
+    for part in [HELPERS_LOOKUP, HELPER_PULSE, HELPER_RATE, HELPER_DELAY, HELPER_VDELAY, HELPER_BUS, HELPER_RANDOM, HELPERS_NET, crate::script::C_HELPERS] {
         // one entry per function, named by what precedes its parameter list
         for f in part.split("\nstatic ").map(|f| if f.starts_with("static ") { f.to_string() } else { format!("static {f}") }) {
             let Some(name) = f.split('(').next().and_then(|h| h.split_whitespace().last()) else { continue };
@@ -1675,7 +1654,7 @@ fn script_c(c: &Compiled, i: usize, div: &[u64], par: &Params) -> Result<String,
     let ind = if sampled { 2 } else { 1 };
     let pad = "    ".repeat(ind);
     if sampled {
-        let _ = writeln!(s, "    if (major && K % {}UL == 0) {{  /* {id} (script) */", div[i]);
+        let _ = writeln!(s, "    if (major && {}) {{  /* {id} (script) */", c_hit(div[i]));
     }
     let _ = writeln!(s, "{pad}{{  /* {id} (script) */");
     let mut known = std::collections::HashSet::new();

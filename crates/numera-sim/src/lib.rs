@@ -23,6 +23,7 @@ pub mod realtime;
 pub mod script;
 pub mod lookup;
 pub mod rate;
+pub mod timing;
 pub mod sources;
 pub mod truth_table;
 
@@ -225,8 +226,9 @@ pub fn check_format_version(json: &serde_json::Value) -> Result<(), String> {
     }
 }
 
-/// Keys that the editor writes and the simulator does not read.
-const EDITOR_KEYS: &[&str] = &["notes", "format_version"];
+/// Keys that the editor writes and the simulator does not read (`"grid": "ports"`: the
+/// blocks are placed with their ports on the editor's grid).
+const EDITOR_KEYS: &[&str] = &["notes", "format_version", "grid"];
 /// The keys of a block definition (a model document with a `mask`) besides a model's.
 const BLOCK_DOC_KEYS: &[&str] = &["mask", "format", "init"];
 
@@ -370,7 +372,7 @@ const TEXT_KEYS: &[&str] = &[
     "distribution", "control", "trigger", "conditions", "names", "select", "signal", "side", "actions", "decisions", "bus_type", "interface",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
-const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "junctions", "functions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes", "links", "format_version", "bus_types"];
+const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "junctions", "functions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes", "links", "format_version", "bus_types", "grid"];
 
 /// Turn a model as written (JSON) into a [`Model`]:
 ///

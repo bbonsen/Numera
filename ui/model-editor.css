@@ -71,6 +71,7 @@ body.model-window { display: block; }
 .me-zoom { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 4px; }
 .me-zoom button { width: 30px; padding: 2px 0; }
 .me-zoom button.wide { width: auto; padding: 2px 8px; }
+.me-zoom button.snap[aria-pressed="false"] { opacity: 0.55; text-decoration: line-through; }
 .me-empty-hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); pointer-events: none; font-size: 13px; }
 
 .me-block rect.body { fill: var(--panel); stroke: var(--text); stroke-opacity: .55; stroke-width: 1.2; }

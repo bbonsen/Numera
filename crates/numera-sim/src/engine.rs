@@ -1991,7 +1991,7 @@ impl Compiled {
     /// and `max_delay`.
     pub fn variable_delay(&self, d: f64, max_delay: f64) -> f64 {
         let lo = if self.model.solver.is_fixed_step() { self.model.dt } else { 0.0 };
-        if d.is_nan() { max_delay } else { d.clamp(lo.min(max_delay), max_delay) }
+        crate::timing::variable_delay(d, lo.min(max_delay), max_delay)
     }
 
     /// Remember the inputs of the transport and variable delays, and of the derivative
@@ -2375,17 +2375,9 @@ impl Compiled {
             .enumerate()
             .map(|(i, ts)| match ts {
                 None => Ok(0),
-                Some(ts) => {
-                    let n = (ts / dt).round();
-                    if n < 1.0 || (n * dt - ts).abs() > 1e-9 * ts {
-                        Err(format!(
-                            "{}: sample time {ts} must be a whole multiple of the step dt = {dt} for fixed-step solvers and code generation",
-                            self.model.blocks[i].id
-                        ))
-                    } else {
-                        Ok(n as u64)
-                    }
-                }
+                Some(ts) => crate::timing::step_divisor(*ts, dt).ok_or_else(|| {
+                    format!("{}: sample time {ts} must be a whole multiple of the step dt = {dt} for fixed-step solvers and code generation", self.model.blocks[i].id)
+                }),
             })
             .collect()
     }
@@ -3013,7 +3005,7 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
         }
         let t = step as f64 * dt;
         for (i, d) in div.iter().enumerate() {
-            sim.rs.hit[i] = *d > 0 && (step as u64).is_multiple_of(*d);
+            sim.rs.hit[i] = crate::timing::is_hit(step as u64, *d);
         }
         sim.eval(t, &x, Upd::ALL);
         if c.major_resets(&sim.y, &mut sim.rs, &mut x) {

@@ -114,6 +114,9 @@ pub struct GFn {
     pub junctions: Vec<String>,
     pub start: usize,
     pub segs: Vec<Vec<(Option<String>, String, usize)>>,
+    /// The chart's inputs, outputs and variables the function reads (itself or through the
+    /// functions it calls), in that order: hidden first arguments added to every call.
+    pub reads: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,8 +171,9 @@ fn fn_var(name: &str) -> String {
 }
 
 /// Replace `send(name)` statements by increments of the hidden counter of the event, and
-/// the names of graphical functions by their hidden names.
-fn expand_sends(code: &str, sendable: &HashSet<&str>, funcs: &HashSet<&str>, what: &str) -> Result<String, String> {
+/// the names of graphical functions by their hidden names, with the chart data each one
+/// reads (`funcs`: name → those names) added as first arguments.
+fn expand_sends(code: &str, sendable: &HashSet<&str>, funcs: &HashMap<&str, Vec<String>>, what: &str) -> Result<String, String> {
     let b: Vec<char> = code.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -242,8 +246,28 @@ fn expand_sends(code: &str, sendable: &HashSet<&str>, funcs: &HashSet<&str>, wha
                 }
             }
             // a field `s.name` is not a function
-            if funcs.contains(word.as_str()) && prev_sig != '.' {
+            if let Some(hidden) = funcs.get(word.as_str()).filter(|_| prev_sig != '.') {
                 out.push_str(&fn_var(&word));
+                if !hidden.is_empty() {
+                    let mut j = i;
+                    while j < b.len() && (b[j] == ' ' || b[j] == '\t') {
+                        j += 1;
+                    }
+                    if j < b.len() && b[j] == '(' {
+                        // f(a, b) → f(x, y, a, b); f() → f(x, y)
+                        let mut k = j + 1;
+                        while k < b.len() && (b[k] == ' ' || b[k] == '\t') {
+                            k += 1;
+                        }
+                        let _ = write!(out, "({}{}", hidden.join(", "), if k < b.len() && b[k] == ')' { "" } else { ", " });
+                        i = j + 1;
+                        prev_sig = '(';
+                        continue;
+                    }
+                    let _ = write!(out, "({})", hidden.join(", "));
+                    prev_sig = ')';
+                    continue;
+                }
             } else {
                 out.push_str(&word);
             }
@@ -427,7 +451,19 @@ impl ChartInfo {
         // events actions can send: hidden counter variables
         let sendable: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope != EventScope::Input).collect();
         let send_names: HashSet<&str> = sendable.iter().map(|&j| events[j].name.as_str()).collect();
-        let fn_names: HashSet<&str> = d.functions.iter().map(|f| f.name.as_str()).collect();
+        // what each graphical function reads of the chart's data, itself or through the
+        // functions it calls (those before it)
+        let data: Vec<&String> = inputs.iter().chain(outputs.iter()).chain(d.variables.keys()).collect();
+        let mut reads: Vec<Vec<String>> = Vec::new();
+        for (fi, f) in d.functions.iter().enumerate() {
+            let code: Vec<&str> = f.transitions.iter().flat_map(|t| [t.guard.as_deref().unwrap_or(""), t.action.as_deref().unwrap_or("")]).collect();
+            let said = |nm: &str| code.iter().any(|c| mentions(c, nm));
+            let calls: Vec<usize> = (0..fi).filter(|&g| said(&d.functions[g].name)).collect();
+            let r = data.iter().filter(|n| !f.inputs.contains(n) && !f.outputs.contains(n))
+                .filter(|n| said(n) || calls.iter().any(|&g| reads[g].contains(n))).map(|n| n.to_string()).collect();
+            reads.push(r);
+        }
+        let fn_names: HashMap<&str, Vec<String>> = d.functions.iter().zip(&reads).map(|(f, r)| (f.name.as_str(), r.clone())).collect();
         // writable: outputs and variables; inputs and parameters are read-only
         let readonly: HashSet<&str> = inputs.iter().chain(d.params.keys()).map(String::as_str).collect();
         let check_code = |code: &str, what: String| -> Result<String, String> {
@@ -477,7 +513,7 @@ impl ChartInfo {
                 None => 0,
             };
             // it calls only the functions listed before it
-            let callable: HashSet<&str> = d.functions[..fi].iter().map(|g| g.name.as_str()).collect();
+            let callable: HashMap<&str, Vec<String>> = d.functions[..fi].iter().zip(&reads).map(|(g, r)| (g.name.as_str(), r.clone())).collect();
             let finputs: HashSet<&str> = f.inputs.iter().chain(d.params.keys()).map(String::as_str).collect();
             let mut segs = vec![Vec::new(); jn.len()];
             for (k, t) in f.transitions.iter().enumerate() {
@@ -508,12 +544,12 @@ impl ChartInfo {
                 }
                 if let Some(n) = asg.iter().find(|n| readonly.contains(n.as_str()) || d.variables.contains_key(*n) || outputs.contains(n)) {
                     if !f.outputs.contains(n) && !f.inputs.contains(n) {
-                        return Err(e(format!("the action of {what} assigns to `{n}`: a graphical function sees only its own inputs, outputs and local variables, and the chart's parameters")));
+                        return Err(e(format!("the action of {what} assigns to `{n}`: a graphical function only reads the chart's inputs, outputs and variables (return the value as an output of the function instead)")));
                     }
                 }
                 segs[jix(&t.from)?].push((guard, action, jix(&t.to)?));
             }
-            funcs.push(GFn { name: f.name.clone(), inputs: f.inputs.clone(), outputs: f.outputs.clone(), junctions: jn, start, segs });
+            funcs.push(GFn { name: f.name.clone(), inputs: f.inputs.clone(), outputs: f.outputs.clone(), junctions: jn, start, segs, reads: reads[fi].clone() });
         }
         // nodes: the states, then the junctions (index n + 1 + j)
         let jn: Vec<&str> = d.junctions.iter().map(|j| j.name.as_str()).collect();
@@ -905,7 +941,7 @@ impl ChartFns {
         let prefix = format!("nm__fn{}_", host.next_id());
         let uniq = |code: &str| code.replace("nm__fn_", &prefix);
         for f in &info.funcs {
-            let ins: Vec<&str> = f.inputs.iter().map(String::as_str).collect();
+            let ins: Vec<&str> = f.reads.iter().chain(&f.inputs).map(String::as_str).collect();
             let outs: Vec<&str> = f.outputs.iter().map(String::as_str).collect();
             host.define_named(&format!("{prefix}{}", f.name), &ins, &outs, &uniq(&function_code(f, &info.params))).map_err(|m| format!("graphical function `{}`: {m}", f.name))?;
         }
@@ -1202,7 +1238,14 @@ fn c_env(info: &ChartInfo, fprefix: &str) -> (HashSet<String>, HashMap<String, u
             vectors.insert(n.clone(), w);
         }
     }
-    let funcs = info.funcs.iter().map(|f| (fn_var(&f.name), CFunc { c_name: format!("{fprefix}{}", f.name), n_in: f.inputs.len(), n_out: f.outputs.len() })).collect();
+    let funcs = info
+        .funcs
+        .iter()
+        .map(|f| {
+            let vec_in = f.reads.iter().map(|n| vectors.contains_key(n)).chain(f.inputs.iter().map(|_| false)).collect();
+            (fn_var(&f.name), CFunc { c_name: format!("{fprefix}{}", f.name), n_in: f.reads.len() + f.inputs.len(), n_out: f.outputs.len(), vec_in })
+        })
+        .collect();
     (known, vectors, funcs)
 }
 
@@ -1267,8 +1310,8 @@ pub fn emit_c_functions(info: &ChartInfo, id: &str, fprefix: &str) -> Result<Str
     }
     for f in info.funcs.iter().zip(&used).filter(|(_, u)| **u).map(|(f, _)| f) {
         let what = format!("{id}: graphical function `{}`", f.name);
-        let mut known: HashSet<String> = f.inputs.iter().chain(&f.outputs).cloned().collect();
-        let mut vectors = HashMap::new();
+        let mut known: HashSet<String> = f.reads.iter().chain(&f.inputs).chain(&f.outputs).cloned().collect();
+        let mut vectors: HashMap<String, usize> = f.reads.iter().filter_map(|n| all_vectors.get(n).map(|&w| (n.clone(), w))).collect();
         for (p, v) in &info.params {
             known.insert(p.clone());
             if v.len() > 1 {
@@ -1292,7 +1335,8 @@ pub fn emit_c_functions(info: &ChartInfo, id: &str, fprefix: &str) -> Result<Str
         }
         known.extend(locals.iter().cloned());
         let tr = CTranslator { known: &known, what: &what, vectors: &vectors, funcs: &funcs };
-        let mut args: Vec<String> = f.inputs.iter().map(|n| format!("real_t v_{n}")).collect();
+        let mut args: Vec<String> = f.reads.iter().map(|n| if vectors.contains_key(n) { format!("const real_t *v_{n}") } else { format!("const real_t v_{n}") }).collect();
+        args.extend(f.inputs.iter().map(|n| format!("real_t v_{n}")));
         args.extend((1..f.outputs.len()).map(|k| format!("real_t *nm_o{k}")));
         let args = if args.is_empty() { "void".to_string() } else { args.join(", ") };
         let _ = writeln!(s, "/* {id}: graphical function {} */\nstatic real_t {fprefix}{}({args})\n{{", f.name, f.name);

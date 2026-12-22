@@ -926,8 +926,11 @@
   const isRound = (b) => ROUNDABLE.has(b.type) && b.shape === "circle" && nInputs(b) <= 3;
   // (round blocks and triangles: whole steps of 20, so that their middle is on the grid)
   const roundD = (b) => Math.max(40, Math.round(Math.min(b.size?.[0] ?? 40, b.size?.[1] ?? 40) / 20) * 20);
-  const blockW = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[0] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(40, up20(b.size?.[0] ?? 60)) : Math.max(minW(b), b.size?.[0] ? upGrid(b.size[0]) : up20(DEFAULT_W[b.type] ?? W)));
-  const blockH = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[1] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(40, up20(b.size?.[1] ?? 40)) : Math.max(minH(b), b.size?.[1] ? upGrid(b.size[1]) : 0));
+  // the edge the ports are spread along is whole steps of 20 also when sized by hand, so that
+  // they are centred; the other way whole grid steps
+  const alongW = (b) => vertical(b) || ctlPorts(b).length > 0;
+  const blockW = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[0] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(40, up20(b.size?.[0] ?? 60)) : Math.max(minW(b), b.size?.[0] ? (alongW(b) ? up20 : upGrid)(b.size[0]) : up20(DEFAULT_W[b.type] ?? W)));
+  const blockH = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[1] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(40, up20(b.size?.[1] ?? 40)) : Math.max(minH(b), b.size?.[1] ? (vertical(b) ? upGrid : up20)(b.size[1]) : 0));
   const roundSide = (b, k) => (k === 0 ? "left" : (k === 1) === (b.second_in !== "top") ? "bottom" : "top");
   // a quarter turn clockwise: left → top → right → bottom → left
   const ROT_SIDE = { left: ["left", "top", "right", "bottom"], top: ["top", "right", "bottom", "left"], right: ["right", "bottom", "left", "top"], bottom: ["bottom", "left", "top", "right"] };
@@ -970,17 +973,30 @@
     const [ox, oy] = p ? [m(p[0]), m(p[1])] : [0, 0];
     return [Math.round((x + ox) / GRID) * GRID - ox, Math.round((y + oy) / GRID) * GRID - oy];
   }
-  /**
-   * Put the blocks of a diagram with their ports on the grid. Blocks placed before the ports
-   * were (a model from 0.6 or older) move by a few units once, when the diagram is shown;
-   * components wait for the catalog (their ports come from it).
-   */
-  function snapBlocks(d) {
+  /** Put blocks (all of `d`, or those `only` picks) with their ports on the grid. */
+  function snapBlocks(d, only = () => true) {
     for (const b of d.blocks) {
-      if (!Array.isArray(b.pos) || (isComp(b) && !comp(b))) continue;
+      if (!Array.isArray(b.pos) || (isComp(b) && !comp(b)) || !only(b)) continue;
       const p = snapPos(b, b.pos[0], b.pos[1]);
       if (p[0] !== b.pos[0] || p[1] !== b.pos[1]) b.pos = p;
     }
+  }
+  /**
+   * Grid snapping (a preference; the Grid button): blocks move and land with their ports on
+   * grid points, unless Alt is held while dragging. A model laid out before that (0.6 or older)
+   * has its blocks moved by a few units once, when it is shown, and then carries
+   * `"grid": "ports"`, so that blocks placed freely afterwards stay where they are.
+   */
+  let snapOn = true;
+  try { snapOn = localStorage.getItem("numera.snapToGrid") !== "0"; } catch {}
+  const blocksIn = (d) => (d.blocks || []).flatMap((b) => [b, ...(b.type === "subsystem" ? blocksIn(b) : [])]);
+  function snapModel() {
+    const m = st.model;
+    if (!snapOn || !m || m.grid === "ports") return;
+    if (blocksIn(m).some((b) => isComp(b) && !comp(b))) return; // the catalog is still loading
+    const walk = (d) => { snapBlocks(d); for (const b of d.blocks || []) if (b.type === "subsystem") walk(b); };
+    walk(m);
+    m.grid = "ports";
   }
   const inPort = (b, k) => { const [x, y] = portAt(b, "in", k); return [b.pos[0] + x, b.pos[1] + y]; };
   const outPort = (b, k) => { const [x, y] = portAt(b, "out", k); return [b.pos[0] + x, b.pos[1] + y]; };
@@ -1123,6 +1139,7 @@
           </div>
           <div class="me-zoom">
             <button data-act="zoomout" title="Zoom out">−</button>
+            <button data-act="snap" class="wide snap" title="Snap blocks so that their ports sit on the grid (hold Alt while dragging to place one freely)" aria-pressed="${snapOn}">Grid</button>
             <button data-act="fit" class="wide" title="Fit the diagram in view">Fit</button>
             <button data-act="zoomin" title="Zoom in">+</button>
           </div>
@@ -1400,7 +1417,7 @@
     if (st.chart) return renderChart();
     renderAnim();
     const d = diagram();
-    snapBlocks(d);
+    snapModel();
     const gw = st.root.querySelector(".me-wires");
     const gb = st.root.querySelector(".me-blocks");
     gw.innerHTML = "";
@@ -2278,9 +2295,20 @@
     return input;
   }
 
+  function setSnap(on) {
+    snapOn = on;
+    try { localStorage.setItem("numera.snapToGrid", on ? "1" : "0"); } catch {}
+    const btn = st.root?.querySelector('[data-act="snap"]');
+    if (btn) { btn.setAttribute("aria-pressed", String(on)); btn.classList.toggle("on", on); }
+    if (on && st.model && isOpen()) renderDiagram();
+  }
   function mutate(fn) {
     snapshot();
+    // blocks added or turned land with their ports on the grid
+    const shape = (b) => `${b.rotation || 0}|${b.size || ""}|${b.shape || ""}|${b.type}`;
+    const was = new Map((st.chart ? [] : diagram().blocks).map((b) => [b, shape(b)]));
     fn();
+    if (snapOn && !st.chart && isOpen()) snapBlocks(diagram(), (b) => was.get(b) !== shape(b));
     setDirty(true);
     render();
   }
@@ -3807,6 +3835,18 @@
     });
   }
   /** Rename node `from` (a state or junction) to `to` in the transitions of c. */
+  /** Code with the name `from` (a whole word, not a field after a dot, outside strings and comments) renamed `to`. */
+  function renameWord(code, from, to) {
+    if (!code) return code;
+    // strings ("…", and '…' where a quote cannot be a transpose) and comments stay as they are
+    return code.replace(/%[^\n]*|"[^"\n]*"|(?<![\w)\]}'.])'[^'\n]*'|(?<![\w.])[A-Za-z_]\w*/g, (m) => (m === from ? to : m));
+  }
+  /** Rename graphical function `from` to `to` in every action and guard of chart `chart` and of its functions. */
+  function renameCalls(chart, from, to) {
+    for (const x of chart.states || []) for (const k of ["entry", "during", "exit"]) if (x[k]) x[k] = renameWord(x[k], from, to);
+    const segs = [...(chart.transitions || []), ...(chart.functions || []).flatMap((f) => f.transitions || [])];
+    for (const t of segs) for (const k of ["guard", "action"]) if (t[k]) t[k] = renameWord(t[k], from, to);
+  }
   function renameNode(c, from, to) {
     for (const t of c.transitions) { if (t.from === from) t.from = to; if (t.to === from) t.to = to; }
   }
@@ -3849,15 +3889,15 @@
         v = v.trim();
         if (!isName(v)) throw new Error("not a valid name");
         if (v !== f.name && fnOf(chart, v)) throw new Error("name already used");
-        mutate(() => { if (st.chartFn === f.name) st.chartFn = v; if (st.sel?.kind === "fn") st.sel.name = v; f.name = v; });
-      }, { hint: "calls in actions and guards are not renamed" });
+        mutate(() => { renameCalls(chart, f.name, v); if (st.chartFn === f.name) st.chartFn = v; if (st.sel?.kind === "fn") st.sel.name = v; f.name = v; });
+      }, { hint: "its calls in the chart's actions and guards are renamed too" });
       const list = (k, label) => field(box, label, (f[k] || []).join(", "), (s) => { const v = names(s); if (k === "outputs" && !v.length) throw new Error("at least one output"); mutate(() => (f[k] = v)); });
       list("inputs", "Inputs (names)");
       list("outputs", "Outputs (names)");
       const js = (f.junctions || []).map((j) => [j.name, j.name]);
       if (js.length) field(box, "Start junction", f.start || js[0][0], (v) => mutate(() => { if (v === js[0][0]) delete f.start; else f.start = v; }), { options: js });
       const help = el("div", { class: "help" }, box);
-      help.innerHTML = `A flow of junctions: it starts at the start junction and at each junction takes the first segment whose guard holds, running its action; it returns at a junction where none does. Loops are allowed. The code sees the function's inputs, outputs and own variables, and the chart's parameters; scalars only. Call it from actions and guards as <code></code>.`;
+      help.innerHTML = `A flow of junctions: it starts at the start junction and at each junction takes the first segment whose guard holds, running its action; it returns at a junction where none does. Loops are allowed. The code sees the function's inputs, outputs and own variables, and reads (but does not change) the chart's inputs, outputs, variables and parameters; its own inputs and outputs are scalars. Call it from actions and guards as <code></code>.`;
       help.querySelector("code").textContent = fnSignature(f);
       const row = el("div", { class: "row" }, box);
       if (!c.fn) el("button", { onclick: () => enterFn(f.name) }, row, "Open function");
@@ -4137,7 +4177,7 @@
       renderView();
     } else if (dr.kind === "move") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
-      const [nx, ny] = snapPos(dr.block, x - dr.dx, y - dr.dy);
+      const [nx, ny] = snapOn && !e.altKey ? snapPos(dr.block, x - dr.dx, y - dr.dy) : [Math.round(x - dr.dx), Math.round(y - dr.dy)];
       if (nx !== dr.block.pos[0] || ny !== dr.block.pos[1]) {
         for (const m of dr.group) m.b.pos = [m.x + nx - dr.x0, m.y + ny - dr.y0];
         for (const r of dr.routes) setWireData(r.c, "points", r.points.map(([px, py]) => [px + nx - dr.x0, py + ny - dr.y0]));
@@ -4169,7 +4209,8 @@
       st.root.querySelectorAll(".me-block").forEach((g) => g.classList.toggle("selected", selIds().includes(g.dataset.block)));
     } else if (dr.kind === "size") {
       // the opposite corner stays where it is
-      const [x, y] = toDiagram(e.clientX, e.clientY).map((v) => Math.round(v / 10) * 10);
+      const step = snapOn && !e.altKey ? GRID : 1;
+      const [x, y] = toDiagram(e.clientX, e.clientY).map((v) => Math.round(v / step) * step);
       const b = dr.block;
       let [x0, y0, x1, y1] = dr.box;
       if (dr.corner[1] === "e") x1 = Math.max(x, x0 + MIN_W); else x0 = Math.min(x, x1 - MIN_W);
@@ -4379,6 +4420,7 @@
       case "zoomin": { const r = svg().getBoundingClientRect(); return zoomAt(1.25, r.left + r.width / 2, r.top + r.height / 2); }
       case "zoomout": { const r = svg().getBoundingClientRect(); return zoomAt(0.8, r.left + r.width / 2, r.top + r.height / 2); }
       case "fit": return fit();
+      case "snap": return setSnap(!snapOn);
       case "animplay": return animPlay();
       case "hideresults": st.root.querySelector(".me-results").classList.add("hidden"); return;
       case "savecode": return saveCode();
