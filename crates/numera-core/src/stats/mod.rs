@@ -3,6 +3,7 @@
 
 mod describe;
 mod dist;
+mod groups;
 mod sets;
 pub mod special;
 mod text;
@@ -18,6 +19,7 @@ pub(crate) fn register_all(it: &mut Interpreter) {
     describe::register(it);
     special::register(it);
     dist::register(it);
+    groups::register(it);
 }
 
 /// The most arguments each builtin of this module takes (see `arity.rs`); `Some(None)`
@@ -36,6 +38,12 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
         "randperm" | "mode" | "iqr" => 2,
         "cummax" | "cummin" | "skewness" | "kurtosis" | "zscore" | "prctile" | "quantile" | "regress" => 3,
         "randi" | "corrcoef" | "cov" | "fitlm" | "movmean" | "movmedian" | "movsum" | "movmax" | "movmin" | "movstd" | "movvar" => return Some(None),
+        // grouped data and tests (groups.rs)
+        "histc" => 3,
+        "grpstats" => 5,
+        "anova1" => 3,
+        "accumarray" => 6,
+        "ttest" | "ttest2" => return Some(None),
         // sets
         "unique" => 4,
         "ismember" | "setdiff" => 4,

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Method {
+pub(super) enum Method {
     Linear,
     Nearest,
     Previous,
@@ -33,7 +33,7 @@ const METHODS: &str = "\"linear\", \"nearest\", \"previous\", \"next\", \"spline
 
 impl Method {
     /// `cubic` means pchip in interp1 and cubic convolution in interp2, as in MATLAB.
-    fn parse(s: &str, two_d: bool) -> Result<Method> {
+    pub(super) fn parse(s: &str, two_d: bool) -> Result<Method> {
         Ok(match s.to_ascii_lowercase().as_str() {
             "linear" | "*linear" => Method::Linear,
             "nearest" | "*nearest" => Method::Nearest,
@@ -58,7 +58,7 @@ impl Method {
 
 /// What to return outside the sample points.
 #[derive(Clone, Copy, Debug)]
-enum Extrap {
+pub(super) enum Extrap {
     Value(f64),
     /// Continue the end pieces.
     Extend,
@@ -149,7 +149,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "griddedInterpolant",
-        "F = griddedInterpolant(x, v) — an interpolating function for samples v at the points x; F(xq) gives values.\n  griddedInterpolant(x, v, method, extrapolation): methods as interp1; extrapolation \"linear\" etc. (default: by the method) or \"none\" (NaN).\n  Two dimensions: F = griddedInterpolant({x1, x2}, V) or griddedInterpolant(X1, X2, V) with ndgrid matrices, V(i, j) at (x1(i), x2(j)); F(xq1, xq2) gives values.\n  F is a function handle (F.Values etc. are not available).",
+        "F = griddedInterpolant(x, v) — an interpolating function for samples v at the points x; F(xq) gives values.\n  griddedInterpolant(x, v, method, extrapolation): methods as interp1; extrapolation \"linear\" etc. (default: by the method) or \"none\" (NaN).\n  Two dimensions: F = griddedInterpolant({x1, x2}, V) or griddedInterpolant(X1, X2, V) with ndgrid matrices, V(i, j) at (x1(i), x2(j)); F(xq1, xq2) gives values.\n  Three or more dimensions: griddedInterpolant({x1, ..., xn}, V) or (X1, ..., Xn, V) with ndgrid arrays; F(xq1, ..., xqn) gives values at points, F({g1, ..., gn}) on the grid of the vectors gk, F(Xq) at the rows of an m×n matrix.\n  F is a function handle (F.Values etc. are not available).",
         gridded,
     );
 }
@@ -234,7 +234,7 @@ fn find_interval(x: &[f64], q: f64) -> usize {
     x.partition_point(|&v| v <= q).saturating_sub(1).min(n - 2)
 }
 
-fn check_points(x: &[f64]) -> Result<()> {
+pub(super) fn check_points(x: &[f64]) -> Result<()> {
     if x.len() < 2 {
         return Err(Error::msg("interpolation needs at least two sample points"));
     }
@@ -428,7 +428,7 @@ fn make_pp(x: &[f64], y: &Matrix, m: Method) -> Result<Pp> {
 // ---------------------------------------------------------------- interp1
 
 /// Interpolate one column (x sorted and distinct) at the points q.
-fn interp_column(x: &[f64], y: &[f64], q: &[f64], m: Method, ex: Extrap) -> Vec<f64> {
+pub(super) fn interp_column(x: &[f64], y: &[f64], q: &[f64], m: Method, ex: Extrap) -> Vec<f64> {
     let n = x.len();
     let (lo, hi) = (x[0], x[n - 1]);
     let m = if m == Method::Cubic && !uniform(x) { Method::Spline } else { m };
@@ -482,7 +482,7 @@ fn interp_column(x: &[f64], y: &[f64], q: &[f64], m: Method, ex: Extrap) -> Vec<
         .collect()
 }
 
-fn uniform(x: &[f64]) -> bool {
+pub(super) fn uniform(x: &[f64]) -> bool {
     let n = x.len();
     let h = (x[n - 1] - x[0]) / (n - 1) as f64;
     x.windows(2).all(|w| ((w[1] - w[0]) - h).abs() <= 1e-10 * h.abs().max(f64::MIN_POSITIVE))
@@ -490,7 +490,7 @@ fn uniform(x: &[f64]) -> bool {
 
 /// Weights on the samples for the local methods at one point (the index is clamped, so
 /// points outside continue the end pieces).
-fn weights(x: &[f64], t: f64, m: Method) -> Vec<(usize, f64)> {
+pub(super) fn weights(x: &[f64], t: f64, m: Method) -> Vec<(usize, f64)> {
     let n = x.len();
     let i = find_interval(x, t);
     let s = (t - x[i]) / (x[i + 1] - x[i]);
@@ -739,13 +739,33 @@ fn gridded(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
         (2, Some(Value::Cell(c))) => (c.data.iter().map(|g| g.to_matrix()).collect::<Result<_>>()?, mat(&a, 1)?),
         (1, _) => {
             let v = mat(&a, 0)?;
-            let n = if v.rows == 1 || v.cols == 1 { v.numel() } else { 0 };
-            if n == 0 {
-                return Err(Error::msg("griddedInterpolant(V) with a matrix needs the grid: griddedInterpolant({x1, x2}, V)"));
+            if v.rows == 1 || v.cols == 1 {
+                (vec![Matrix::row_vec((1..=v.numel()).map(|i| i as f64).collect())], v)
+            } else {
+                // the grid 1:size(V, k) in each dimension
+                (v.dims().iter().map(|&n| Matrix::row_vec((1..=n).map(|i| i as f64).collect())).collect(), v)
             }
-            (vec![Matrix::row_vec((1..=n).map(|i| i as f64).collect())], v)
         }
         (2, _) => (vec![mat(&a, 0)?], mat(&a, 1)?),
+        // N-D: griddedInterpolant(X1, ..., Xn, V) with ndgrid arrays
+        (k, _) if k >= 4 => {
+            let v = mat(&a, k - 1)?;
+            let d = v.dims();
+            if d.len() != k - 1 {
+                return Err(Error::msg(format!("{} grid arrays were given for a {}-D array of values", k - 1, d.len())));
+            }
+            let grids = (0..k - 1)
+                .map(|j| {
+                    let g = mat(&a, j)?;
+                    if g.numel() == d[j] {
+                        return Ok(g);
+                    }
+                    let stride: usize = d[..j].iter().product();
+                    Ok(Matrix::row_vec((0..d[j]).map(|i| g.data.get(i * stride).copied().unwrap_or(f64::NAN)).collect()))
+                })
+                .collect::<Result<_>>()?;
+            (grids, v)
+        }
         (3, _) => {
             let (g1, g2) = (mat(&a, 0)?, mat(&a, 1)?);
             (vec![Matrix::col_vec(grid_vec(&g1, false)), Matrix::row_vec(grid_vec(&g2, true))], mat(&a, 2)?)
@@ -779,7 +799,13 @@ fn gridded(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
             cap.insert("gi_v".to_string(), Value::Num(v));
             "@(xq1, xq2) interp2(gi_x2, gi_x1, gi_v, xq2, xq1, gi_method, gi_extrap)"
         }
-        n => return Err(Error::msg(format!("griddedInterpolant supports one and two dimensions, got {n}"))),
+        n => {
+            super::interpn::parse_method(&method, "interpn")?;
+            cap.insert("gi_grid".to_string(), Value::Cell(Rc::new(crate::containers::CellArray::row(grids.into_iter().map(Value::Num).collect()))));
+            cap.insert("gi_v".to_string(), Value::Num(v));
+            let _ = n;
+            "@(varargin) interpn(gi_grid, gi_v, varargin{:}, gi_method, gi_extrap)"
+        }
     };
     let stmts = crate::parser::parse(src)?;
     let Some(crate::ast::StmtKind::Expr(crate::ast::Expr::AnonFn(params, body))) = stmts.into_iter().next().map(|s| s.kind) else {

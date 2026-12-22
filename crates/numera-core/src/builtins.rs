@@ -128,17 +128,6 @@ fn reduce_dim(a: &[Value], f: impl Fn(&[f64]) -> f64) -> Result<Matrix> {
 
 /// Whether a running operation goes along the rows: argument `i` is the dimension, by
 /// default the first one that is not 1.
-fn along_rows(a: &[Value], i: usize, m: &Matrix) -> Result<bool> {
-    match a.get(i) {
-        None => Ok(m.rows == 1),
-        Some(_) => match scal(a, i)? {
-            1.0 => Ok(false),
-            2.0 => Ok(true),
-            d => Err(Error::msg(format!("dimension must be 1 or 2, got {}", fmt_num(d)))),
-        },
-    }
-}
-
 /// The dimension (0-based) for a running operation: argument `i`, by default the first
 /// that is not 1.
 fn running_dim(a: &[Value], i: usize, m: &Matrix) -> Result<usize> {
@@ -541,36 +530,43 @@ pub fn register_all(it: &mut Interpreter) {
             if nargout >= 2 { Ok(vec![Value::Num(vals), Value::Num(per(&m, &|v| pick(v).1))]) } else { num(vals) }
         });
     }
-    it.register("sort", "sort(v) — ascending sort; a matrix is sorted per column, sort(A, 2) per row; add \"descend\" to reverse; [s, i] = sort(v)", |_, a, nargout| {
+    it.register("sort", "sort(v) — ascending sort; a matrix is sorted per column, sort(A, dim) along any dimension (N-D arrays too); add \"descend\" to reverse; [s, i] = sort(v) also gives the indices along that dimension. NaN goes last (first with \"descend\")", |_, a, nargout| {
         let m = mat(&a, 0)?;
         let (mut desc, mut dims) = (false, vec![a[0].clone()]);
         for v in &a[1..] {
             match v {
-                Value::Str(s) if s.eq_ignore_ascii_case("descend") => desc = true,
-                Value::Str(s) if s.eq_ignore_ascii_case("ascend") => desc = false,
-                Value::Str(s) => return Err(Error::msg(format!("unknown order \"{s}\"")).hint("use \"ascend\" or \"descend\"")),
+                Value::Str(s) | Value::Char(s) if s.eq_ignore_ascii_case("descend") => desc = true,
+                Value::Str(s) | Value::Char(s) if s.eq_ignore_ascii_case("ascend") => desc = false,
+                Value::Str(s) | Value::Char(s) => return Err(Error::msg(format!("unknown order \"{s}\"")).hint("use \"ascend\" or \"descend\"")),
                 v => dims.push(v.clone()),
             }
         }
         crate::arity::at_most("sort", 2, dims.len())?;
-        let by_row = along_rows(&dims, 1, &m)?;
-        let mut s = if by_row { m.transpose() } else { m };
-        let mut idx = s.clone();
-        let rows = s.rows.max(1);
-        for (col, pos) in s.data.chunks_mut(rows).zip(idx.data.chunks_mut(rows)) {
-            let mut order: Vec<usize> = (0..col.len()).collect();
+        let dim = running_dim(&dims, 1, &m)?;
+        let mut idx = Vec::new();
+        let s = nd::along(&m, dim, |line| {
+            let mut order: Vec<usize> = (0..line.len()).collect();
+            // a stable sort: equal values keep their order, as in MATLAB
             order.sort_by(|&i, &j| {
-                let o = col[i].total_cmp(&col[j]);
+                let o = line[i].total_cmp(&line[j]);
                 if desc { o.reverse() } else { o }
             });
-            let sorted: Vec<f64> = order.iter().map(|&i| col[i]).collect();
-            col.copy_from_slice(&sorted);
-            for (p, i) in pos.iter_mut().zip(order) {
+            let sorted: Vec<f64> = order.iter().map(|&i| line[i]).collect();
+            line.copy_from_slice(&sorted);
+            idx.push(order);
+        });
+        if nargout < 2 {
+            return one(Value::Num(s));
+        }
+        // the positions, in the same order of lines as `along` visits them
+        let mut lines = idx.into_iter();
+        let pos = nd::along(&m, dim, |line| {
+            let order = lines.next().expect("one order per line");
+            for (p, i) in line.iter_mut().zip(order) {
                 *p = i as f64 + 1.0;
             }
-        }
-        let back = |x: Matrix| Value::Num(if by_row { x.transpose() } else { x });
-        if nargout >= 2 { Ok(vec![back(s), back(idx)]) } else { one(back(s)) }
+        });
+        Ok(vec![Value::Num(s), Value::Num(pos)])
     });
     it.register("find", "find(x) — indices of non-zero elements; find(x, n) — the first n", |_, a, _| {
         let m = mat(&a, 0)?;
@@ -740,7 +736,10 @@ pub fn register_all(it: &mut Interpreter) {
             _ => Ok(vec![Value::Num(p.transpose().matmul(&l)?), Value::Num(u)]),
         }
     });
-    it.register("expm", "expm(A) — matrix exponential e^A (e.g. for x(t) = expm(A*t) * x0)", |_, a, _| num(expm(&mat(&a, 0)?)?));
+    it.register("expm", "expm(A) — matrix exponential e^A (e.g. for x(t) = expm(A*t) * x0); A may be complex", |_, a, _| match a.first() {
+        Some(v @ Value::Complex(_)) => one(crate::linalg_more::expm_complex(&crate::linalg::CM::from_value(v)?)?.to_value()),
+        _ => num(expm(&mat(&a, 0)?)?),
+    });
     it.register(
         "roots",
         "roots(p) — roots of the polynomial with coefficients p (highest power first), complex where needed.\n  roots(p, \"parts\") returns them as [real, imaginary] columns.",
@@ -1081,6 +1080,7 @@ pub fn register_all(it: &mut Interpreter) {
 
     crate::control::register(it);
     crate::linalg_cmds::register(it);
+    crate::linalg_more::register(it);
     crate::signal::register(it);
 }
 

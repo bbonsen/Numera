@@ -21,7 +21,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "polyval" => 4,
         // ODE solvers of the language (numera-sim's lang_ode)
         "odeget" | "deval" => 3,
-        "ode45" | "ode23" | "ode23s" | "ode15s" => 4,
+        "ode45" | "ode23" | "ode113" | "ode23s" | "ode15s" => 4,
         "ode15i" => 5,
         "decic" => 7,
         "odeset" => return Some(None),
@@ -32,6 +32,8 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         // 1-D PDEs (numera-sim's pdepe)
         "pdeval" => 4,
         "pdepe" => return Some(None),
+        "meshgrid" => 3,
+        "interp3" | "interpn" | "ndgrid" => return Some(None),
         "interp1" | "interp2" | "griddedInterpolant" | "integral" | "quadgk" | "integral2" | "integral3" => return Some(None),
         "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "toc" | "lasterr" | "path" | "gcf" | "inputParser" => 0,
         "clf" => 1,
@@ -77,6 +79,8 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "simulate" => 5,
         // linear algebra (phase 1b)
         "sqrtm" | "logm" | "vander" | "compan" | "hilb" | "magic" => 1,
+        "rcond" => 1,
+        "ordschur" => 3,
         "triu" | "tril" | "null" | "orth" | "rref" | "schur" | "hess" | "ldl" | "balance" | "funm" | "givens" | "subspace" | "lsqnonneg" | "toeplitz" | "hankel" => 2,
         "qr" | "qz" | "sylvester" | "linsolve" | "lsqminnorm" | "circshift" => 3,
         "linearize" => 5,
@@ -84,7 +88,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "round" | "size" | "diag" | "cumsum" | "sum" | "prod" | "mean" | "median" | "any" | "all" | "xor" | "mod" | "rem" | "atan2" | "hypot" |
         "dot" | "cross" | "norm" | "rank" | "roots" | "latex" | "show" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
-        "histcounts" | "meshgrid" | "sym" | "collect" | "solve" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
+        "histcounts" | "sym" | "collect" | "solve" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
         "imhist" | "kroneckerDelta" | "vpa" | "rewrite" | "gradient" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" | "wcdiskmargin" => 2,
         "linspace" | "max" | "min" | "std" | "var" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "innerjoin" | "join" | "matches" | "dateshift" |
         "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "c2d" | "balred" | "loopsens" | "place" |

@@ -1,11 +1,12 @@
-//! ODE solvers of the language: `ode45`, `ode23`, `ode23s`, `ode15s`, with `odeset`,
+//! ODE solvers of the language: `ode45`, `ode23`, `ode113`, `ode23s`, `ode15s`, with `odeset`,
 //! `odeget` and `deval`, as in MATLAB; `ode15i` and `decic` (and `ode15s` with a singular
 //! mass matrix) are in [`dae`].
 //!
 //! They drive the simulator's single-step integrators ([`crate::ode`]): Dormand–Prince 5(4)
 //! for `ode45`, the Shampine–Reichelt Rosenbrock 2(3) method for `ode23s` and Rodas4 for
 //! `ode15s` (a one-step stiff method in place of MATLAB's multistep NDFs; it handles the
-//! same stiff problems and mass matrices). `ode23` is Bogacki–Shampine 3(2), written here.
+//! same stiff problems and mass matrices). `ode23` is Bogacki–Shampine 3(2), written here;
+//! `ode113` is a variable-order Adams–Bashforth–Moulton method, in [`adams`].
 //!
 //! Options: RelTol, AbsTol (scalar or per component), MaxStep, InitialStep, Refine, Events,
 //! Mass (constant or a function of t or (t, y); singular only for ode15s), MStateDependence and
@@ -15,6 +16,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
+mod adams;
 mod dae;
 
 use crate::ode::{self, Dense, Rhs, Step};
@@ -29,6 +31,7 @@ use std::rc::Rc;
 enum Solver {
     Ode45,
     Ode23,
+    Ode113,
     Ode23s,
     Ode15s,
 }
@@ -38,6 +41,7 @@ impl Solver {
         match self {
             Solver::Ode45 => "ode45",
             Solver::Ode23 => "ode23",
+            Solver::Ode113 => "ode113",
             Solver::Ode23s => "ode23s",
             Solver::Ode15s => "ode15s",
         }
@@ -45,7 +49,7 @@ impl Solver {
     /// Order of the error estimate plus one: the exponent of the step-size control.
     fn exponent(self) -> f64 {
         match self {
-            Solver::Ode45 => 5.0,
+            Solver::Ode45 | Solver::Ode113 => 5.0,
             Solver::Ode15s => 4.0,
             Solver::Ode23 | Solver::Ode23s => 3.0,
         }
@@ -95,6 +99,7 @@ pub fn register(it: &mut Interpreter) {
     for (solver, help) in [
         (Solver::Ode45, help!("[t, y] = ode45(odefun, tspan, y0, options) — non-stiff ODE solver (Dormand–Prince 5(4)); the first one to try.")),
         (Solver::Ode23, help!("[t, y] = ode23(odefun, tspan, y0, options) — non-stiff ODE solver (Bogacki–Shampine 3(2)); cheaper per step at loose tolerances.")),
+        (Solver::Ode113, help!("[t, y] = ode113(odefun, tspan, y0, options) — non-stiff ODE solver (variable-order Adams–Bashforth–Moulton, orders 1–12); efficient at tight tolerances and for costly odefun.")),
         (Solver::Ode23s, help!("[t, y] = ode23s(odefun, tspan, y0, options) — stiff ODE solver (Rosenbrock 2(3), as MATLAB's ode23s).")),
         (Solver::Ode15s, help!("[t, y] = ode15s(odefun, tspan, y0, options) — stiff ODE solver (Rodas4 here: 4th order, L-stable, one-step); for stiff problems and mass matrices.")),
     ] {
@@ -381,6 +386,8 @@ enum StepDense {
     Sim(Dense),
     /// Cubic Hermite through (z0, f0) and (z1, f1).
     Hermite { z0: Vec<f64>, f0: Vec<f64>, z1: Vec<f64>, f1: Vec<f64>, h: f64 },
+    /// The Adams–Moulton polynomial of an ode113 step.
+    Adams { z0: Vec<f64>, h: f64, nodes: Vec<f64>, fs: Vec<Vec<f64>> },
 }
 
 impl StepDense {
@@ -388,6 +395,7 @@ impl StepDense {
         match self {
             StepDense::Sim(d) => d.eval(s, out),
             StepDense::Hermite { z0, f0, z1, f1, h } => hermite(z0, f0, z1, f1, *h, s, out),
+            StepDense::Adams { z0, h, nodes, fs } => adams::dense(z0, *h, nodes, fs, s, out),
         }
     }
 }
@@ -461,6 +469,9 @@ struct Run {
     xs: Vec<f64>,
     ys: Vec<Vec<f64>>,
     yps: Vec<Vec<f64>>,
+    /// The solution at 1/4, 1/2 and 3/4 of each step, from the solver's own interpolant, so
+    /// that deval is accurate between long steps (empty: deval uses cubic Hermite).
+    mids: Vec<Vec<f64>>,
     te: Vec<f64>,
     ye: Vec<Vec<f64>>,
     ie: Vec<usize>,
@@ -548,6 +559,9 @@ fn finish(it: &mut Interpreter, name: &str, r: Run, n: usize, has_events: bool, 
             ("y".to_string(), Value::Num(grid(&r.ys))),
             ("yp".to_string(), Value::Num(grid(&r.yps))),
         ];
+        if !r.mids.is_empty() && r.mids.len() == 3 * m.saturating_sub(1) {
+            fields.push(("idata".into(), struct_val(StructArray::scalar(vec![("ymid".into(), Value::Num(grid(&r.mids)))]))));
+        }
         if has_events {
             fields.push(("xe".into(), Value::Num(Matrix::row_vec(r.te.clone()))));
             fields.push(("ye".into(), Value::Num(grid(&r.ye))));
@@ -608,6 +622,7 @@ fn integrate(it: &mut Interpreter, solver: Solver, fun: &Rc<Function>, tspan: &[
     let mut jac: Option<(Mat<f64>, Vec<f64>)> = None;
     let mut steps = 0usize;
     let mut tmp = vec![0.0; n];
+    let mut hist = adams::History { t: vec![t0], f: vec![f0.clone()], order: 1, fails: 0 };
     loop {
         sys.it.check_interrupt()?;
         let left = dir * (tf - t);
@@ -623,7 +638,14 @@ fn integrate(it: &mut Interpreter, solver: Solver, fun: &Rc<Function>, tspan: &[
             jac = Some(jacobian(&mut sys, &o.jac, solver, t, &z, &f0)?);
         }
         let hs = dir * h;
+        let mut ab: Option<adams::AdamsStep> = None;
         let step = match solver {
+            Solver::Ode113 => {
+                let s = adams::step(&mut sys, &hist, t, &z, hs, rtol, 1.0);
+                let st = Step { x1: s.y1.clone(), f1: s.f1.clone(), err: s.err, dense: Dense::None };
+                ab = Some(s);
+                Some(st)
+            }
             Solver::Ode45 => Some(ode::dopri_step(&mut sys, t, &z, &f0, hs, rtol, 1.0)),
             Solver::Ode23 => Some(bs23_step(&mut sys, t, &z, &f0, hs, rtol, 1.0)),
             Solver::Ode23s => {
@@ -644,7 +666,15 @@ fn integrate(it: &mut Interpreter, solver: Solver, fun: &Rc<Function>, tspan: &[
         }
         let err = step.as_ref().map_or(f64::INFINITY, |s| s.err);
         if err.is_nan() || err > 1.0 {
-            let fac = if err.is_finite() { (0.9 * err.powf(-1.0 / p)).clamp(0.1, 0.9) } else { 0.25 };
+            let fac = match &ab {
+                _ if !err.is_finite() => 0.25,
+                Some(s) => {
+                    hist.order = s.next_order;
+                    hist.fails += 1;
+                    s.factor
+                }
+                None => (0.9 * err.powf(-1.0 / p)).clamp(0.1, 0.9),
+            };
             h *= fac;
             if h < hmin {
                 sys.it.print(&format!(
@@ -659,6 +689,10 @@ fn integrate(it: &mut Interpreter, solver: Solver, fun: &Rc<Function>, tspan: &[
         let step = step.expect("accepted step");
         let tnew = t + hs;
         let dense = match step.dense {
+            Dense::None if ab.is_some() => {
+                let s = ab.as_ref().expect("adams step");
+                StepDense::Adams { z0: z.clone(), h: hs, nodes: s.nodes.clone(), fs: s.fs.clone() }
+            }
             Dense::None => StepDense::Hermite { z0: z.clone(), f0: f0.clone(), z1: step.x1.clone(), f1: step.f1.clone(), h: hs },
             d => StepDense::Sim(d),
         };
@@ -766,10 +800,18 @@ fn integrate(it: &mut Interpreter, solver: Solver, fun: &Rc<Function>, tspan: &[
                 run.y.push(ye.clone());
             }
             let fe = sys.eval(te, &tmp)?;
+            for q in [0.25, 0.5, 0.75] {
+                dense.eval(q * s, &mut tmp);
+                run.mids.push(to_y(&sys, &tmp));
+            }
             run.xs.push(te);
             run.ys.push(ye);
             run.yps.push(to_yp(&sys, &fe));
             break;
+        }
+        for q in [0.25, 0.5, 0.75] {
+            dense.eval(q, &mut tmp);
+            run.mids.push(to_y(&sys, &tmp));
         }
         t = tnew;
         z = step.x1;
@@ -778,7 +820,21 @@ fn integrate(it: &mut Interpreter, solver: Solver, fun: &Rc<Function>, tspan: &[
         run.ys.push(to_y(&sys, &z));
         run.yps.push(to_yp(&sys, &f0));
         jac = None;
-        let fac = if err == 0.0 { 5.0 } else { (0.9 * err.powf(-1.0 / p)).clamp(0.2, 5.0) };
+        let fac = match &ab {
+            Some(s) => {
+                hist.t.push(t);
+                hist.f.push(f0.clone());
+                if hist.t.len() > adams::MAX_ORDER + 1 {
+                    hist.t.remove(0);
+                    hist.f.remove(0);
+                }
+                hist.order = s.next_order;
+                hist.fails = 0;
+                s.factor
+            }
+            None if err == 0.0 => 5.0,
+            None => (0.9 * err.powf(-1.0 / p)).clamp(0.2, 5.0),
+        };
         h *= fac;
     }
     Ok(run)
@@ -794,6 +850,10 @@ fn deval(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value
     let field = |name: &str| -> Result<Matrix> { s.get(0, name).ok_or_else(|| Error::msg("deval needs the struct returned by sol = ode45(...) (or another ODE solver)"))?.to_matrix() };
     let (xs, ys, yps) = (field("x")?.data, field("y")?, field("yp")?);
     let n = ys.rows;
+    let mids = match s.get(0, "idata") {
+        Some(Value::Struct(d)) => d.get(0, "ymid").map(|v| v.to_matrix()).transpose()?.filter(|m| m.rows == n && m.cols == 3 * xs.len().saturating_sub(1)),
+        _ => None,
+    };
     let idx: Vec<usize> = match a.get(2) {
         Some(v) => v.to_matrix()?.data.iter().map(|&i| if i >= 1.0 && i as usize <= n { Ok(i as usize - 1) } else { Err(Error::msg(format!("component index {i} is out of range 1..{n}"))) }).collect::<Result<_>>()?,
         None => (0..n).collect(),
@@ -818,6 +878,15 @@ fn deval(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value
         }
         let h = xs[k + 1] - xs[k];
         let s = (q - xs[k]) / h;
+        if let Some(mids) = &mids {
+            for (r, &i) in idx.iter().enumerate() {
+                let vals = [ys.get(i, k), mids.get(i, 3 * k), mids.get(i, 3 * k + 1), mids.get(i, 3 * k + 2), ys.get(i, k + 1), h * yps.get(i, k), h * yps.get(i, k + 1)];
+                let (v, d) = sextic(&vals, s);
+                y.set(r, c, v);
+                yp.set(r, c, d / h);
+            }
+            continue;
+        }
         let (s2, s3) = (s * s, s * s * s);
         for (r, &i) in idx.iter().enumerate() {
             let (z0, z1, f0, f1) = (ys.get(i, k), ys.get(i, k + 1), yps.get(i, k), yps.get(i, k + 1));
@@ -831,4 +900,46 @@ fn deval(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value
         out.push(Value::Num(yp));
     }
     Ok(out)
+}
+
+/// The degree-6 polynomial p on [0, 1] with p(0), p(1/4), p(1/2), p(3/4), p(1) and p'(0),
+/// p'(1) given in `v` (in that order): its value and derivative at s.
+fn sextic(v: &[f64; 7], s: f64) -> (f64, f64) {
+    // conditions × monomials s^0..s^6, solved by Gaussian elimination with partial pivoting
+    let mut a = [[0.0f64; 8]; 7];
+    for (row, &x) in [0.0f64, 0.25, 0.5, 0.75, 1.0].iter().enumerate() {
+        for p in 0..7 {
+            a[row][p] = x.powi(p as i32);
+        }
+    }
+    for (row, x) in [(5, 0.0f64), (6, 1.0)] {
+        for p in 1..7 {
+            a[row][p] = p as f64 * x.powi(p as i32 - 1);
+        }
+    }
+    for row in 0..7 {
+        a[row][7] = v[row];
+    }
+    for c in 0..7 {
+        let piv = (c..7).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs())).expect("rows");
+        a.swap(c, piv);
+        for r in c + 1..7 {
+            let f = a[r][c] / a[c][c];
+            for k in c..8 {
+                a[r][k] -= f * a[c][k];
+            }
+        }
+    }
+    let mut coef = [0.0; 7];
+    for c in (0..7).rev() {
+        coef[c] = (a[c][7] - (c + 1..7).map(|k| a[c][k] * coef[k]).sum::<f64>()) / a[c][c];
+    }
+    let (mut val, mut der) = (0.0, 0.0);
+    for p in (0..7).rev() {
+        val = val * s + coef[p];
+    }
+    for p in (1..7).rev() {
+        der = der * s + p as f64 * coef[p];
+    }
+    (val, der)
 }

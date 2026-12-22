@@ -13,7 +13,7 @@
     ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double char ischar cellstr"],
     ["Sets", "unique ismember union intersect setdiff setxor"],
     ["Regular expressions & padding", "regexp regexpi regexprep pad strip"],
-    ["Creating & shaping arrays", "zeros ones eye rand randn rng linspace meshgrid repmat diag reshape horzcat transpose size length numel isempty find sort"],
+    ["Creating & shaping arrays", "zeros ones eye rand randn rng linspace meshgrid ndgrid repmat diag reshape horzcat transpose size length numel isempty find sort"],
     ["Structs & cells", "struct fieldnames isfield rmfield getfield setfield isstruct struct2cell cell iscell iscellstr cellfun arrayfun num2cell cell2mat deal"],
     ["Workspaces & evaluation", "global persistent eval evalin assignin narginchk nargoutchk nargin nargout"],
     ["Maps & argument parsing", "containers.Map keys values isKey remove inputParser addRequired addOptional addParameter addParamValue parse"],
@@ -22,13 +22,14 @@
     ["Elementary math", "abs sign sqrt exp log log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh hypot floor ceil round fix mod rem deg2rad rad2deg isnan xor isequal"],
     ["Statistics & reductions", "sum prod cumsum mean median std var min max all any histcounts"],
     ["Statistics & regression", "mode prctile quantile iqr skewness kurtosis zscore cov corrcoef cummax cummin movmean movmedian movsum movmax movmin movstd movvar randi randperm regress fitlm"],
+    ["Grouped data & tests", "accumarray histc grpstats ttest ttest2 anova1"],
     ["Special functions", "gamma gammaln gammainc beta betaln betainc psi erfinv erfcinv factorial nchoosek besselj bessely besseli besselk"],
     ["Probability distributions", "normpdf normcdf norminv tpdf tcdf tinv chi2pdf chi2cdf chi2inv fpdf fcdf finv exppdf expcdf expinv unifpdf unifcdf poisspdf poisscdf binopdf binocdf"],
-    ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol ldl pinv expm logm sqrtm funm schur hess qz balance null orth rref subspace givens triu tril kron blkdiag sylvester linsolve lsqminnorm lsqnonneg dot cross"],
+    ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol ldl pinv expm logm sqrtm funm schur hess qz balance ordschur rcond null orth rref subspace givens triu tril kron blkdiag sylvester linsolve lsqminnorm lsqnonneg dot cross"],
     ["Special matrices", "toeplitz hankel vander compan hilb magic circshift"],
     ["Polynomials & fitting", "poly roots polyval polyfit polyder polyint conv deconv residue"],
-    ["Interpolation", "interp1 interp2 spline pchip makima ppval mkpp unmkpp griddedInterpolant"],
-    ["Integrals & ODEs", "trapz cumtrapz integral quadgk integral2 integral3 ode45 ode23 ode23s ode15s ode15i decic odeset odeget deval"],
+    ["Interpolation", "interp1 interp2 interp3 interpn spline pchip makima ppval mkpp unmkpp griddedInterpolant"],
+    ["Integrals & ODEs", "trapz cumtrapz integral quadgk integral2 integral3 ode45 ode23 ode113 ode23s ode15s ode15i decic odeset odeget deval"],
     ["Sparse matrices", "sparse full issparse nnz nzmax nonzeros spones spfun speye spalloc spdiags sprand sprandn sprandsym numgrid delsq gallery ichol ilu"],
     ["Iterative solvers & eigs", "pcg gmres bicgstab eigs svds"],
     ["PDEs", "pdepe pdeval"],
@@ -525,6 +526,13 @@ gamma(0.5)^2, besselj(0, 2.4048), nchoosek(10, 3)</pre>
 unique([3 1 2 3 1], "stable")
 [tf, loc] = ismember(["b" "x"], ["a" "b" "c"])
 union([1 3], [2 3]), intersect({'a', 'b'}, {'b', 'c'}), setdiff(1:6, [2 4])</pre>
+<h3>Grouped data and tests</h3>
+<pre class="ex">accumarray([1; 2; 1; 3], [10; 20; 30; 40])     % sums per index: [40; 20; 40]
+histc([1 2 2 3 5], 1:5)                          % counts per bin
+g = [1 1 1 2 2 2];  x = [5.1 4.9 5.3 6.2 6.0 6.4]';
+[m, sem, n] = grpstats(x, g)                     % mean, standard error, count per group
+[h, p, ci] = ttest2(x(1:3), x(4:6))              % equal means? h = 1 rejects at 5 %
+p = anova1(x, g, "off")                          % one-way ANOVA</pre>
 <p>They take numbers, text (strings, string arrays, cell arrays of text), matrix rows with <code>"rows"</code>, and table rows.</p>
 <h3>Regular expressions</h3>
 <pre class="ex">regexp('x=12, y=345', '\\d+', 'match')
@@ -617,7 +625,13 @@ plot(x, y, "o", xq, interp1(x, y, xq), xq, interp1(x, y, xq, "spline"), xq, pchi
 legend(["data", "linear", "spline", "pchip"])</pre>
 <p><code>interp1</code> methods: linear, nearest, previous, next, spline, pchip, makima; outside the data the result is NaN unless
 you add <code>"extrap"</code> or a value. <code>pp = spline(x, y)</code> returns a piecewise polynomial for <code>ppval</code>.
-Gridded data: <code>interp2(X, Y, V, Xq, Yq, method)</code>, or <code>F = griddedInterpolant(x, v)</code> and then <code>F(xq)</code>.</p>
+Gridded data: <code>interp2(X, Y, V, Xq, Yq, method)</code>, or <code>F = griddedInterpolant(x, v)</code> and then <code>F(xq)</code>.
+In three or more dimensions, <code>interp3</code> takes meshgrid arrays and <code>interpn</code> ndgrid arrays (or grid vectors);
+both offer linear, nearest, cubic, spline and makima, and NaN (or a value you give) outside the grid.</p>
+<pre class="ex">[X, Y, Z] = ndgrid(0:4);  V = X.^2 + Y - Z;
+interpn(X, Y, Z, V, 1.5, 2, 0.5)               % linear: 4
+interpn(X, Y, Z, V, 1.5, 2, 0.5, "spline")     % exact for polynomials: 3.75
+F = griddedInterpolant({0:4, 0:4, 0:4}, V);  F([1.5 2 0.5; 3 3 3])</pre>
 <h3>Integrals</h3>
 <pre class="ex">integral(@(x) exp(-x.^2), -Inf, Inf)    % sqrt(pi)
 integral2(@(x, y) x.*y, 0, 1, 0, @(x) x)  % y from 0 to x
@@ -632,7 +646,7 @@ plot(t, y(:, 1))</pre>
 stiff = @(t, y) [y(2); 1000*(1 - y(1)^2)*y(2) - y(1)];
 [t, y] = ode15s(stiff, [0 3000], [2; 0], opts);
 plot(t, y(:, 1))</pre>
-<p><code>ode45</code> and <code>ode23</code> are for non-stiff problems; <code>ode15s</code> and <code>ode23s</code> for stiff ones (also with a
+<p><code>ode45</code>, <code>ode23</code> and <code>ode113</code> (variable-order Adams, efficient at tight tolerances) are for non-stiff problems; <code>ode15s</code> and <code>ode23s</code> for stiff ones (also with a
 <code>"Mass"</code> matrix and an optional <code>"Jacobian"</code>). An <code>"Events"</code> function
 <code>[value, isterminal, direction] = f(t, y)</code> finds when value crosses zero; <code>[t, y, te, ye, ie] = ode45(...)</code>
 returns them. <code>sol = ode45(...)</code> gives a struct for <code>deval(sol, t)</code>.</p>

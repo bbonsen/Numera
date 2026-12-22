@@ -811,7 +811,7 @@ fn register_solvers_and_builders(it: &mut Interpreter) {
     });
     it.register(
         "circshift",
-        "B = circshift(A, k) — shift elements circularly by k positions (along the first dimension that is not 1);\n  circshift(A, k, dim) along dimension dim; circshift(A, [r c]) shifts rows by r and columns by c",
+        "B = circshift(A, k) — shift elements circularly by k positions (along the first dimension that is not 1);\n  circshift(A, k, dim) along dimension dim; circshift(A, [r c ...]) shifts along dimension 1 by r, dimension 2 by c, and so on (N-D arrays too)",
         |_, a, _| {
             let v = arg(&a, 0)?;
             let logical = matches!(v, Value::Bool(_));
@@ -820,34 +820,50 @@ fn register_solvers_and_builders(it: &mut Interpreter) {
             if k.data.iter().any(|x| x.fract() != 0.0) {
                 return Err(Error::msg("the shift must be whole numbers"));
             }
-            let (mut sr, mut sc) = (0i64, 0i64);
+            let mut dims = m.dims();
+            let mut shift = vec![0i64; dims.len()];
             match (a.get(2), k.numel()) {
-                (Some(d), 1) => match d.as_scalar()? as i64 {
-                    1 => sr = k.data[0] as i64,
-                    2 => sc = k.data[0] as i64,
-                    d if d > 2 => {}
-                    _ => return Err(Error::msg("the dimension must be a positive whole number")),
-                },
-                (None, 1) => {
-                    if m.rows == 1 {
-                        sc = k.data[0] as i64;
-                    } else {
-                        sr = k.data[0] as i64;
+                (Some(d), 1) => {
+                    let d = d.as_scalar()?;
+                    if d < 1.0 || d.fract() != 0.0 {
+                        return Err(Error::msg("the dimension must be a positive whole number"));
+                    }
+                    let d = d as usize - 1;
+                    if d < shift.len() {
+                        shift[d] = k.data[0] as i64;
                     }
                 }
+                (None, 1) => shift[crate::nd::default_dim(&m)] = k.data[0] as i64,
                 (None, _) => {
-                    sr = k.data[0] as i64;
-                    sc = k.data.get(1).copied().unwrap_or(0.0) as i64;
+                    for (i, &x) in k.data.iter().enumerate() {
+                        if i < shift.len() {
+                            shift[i] = x as i64;
+                        }
+                    }
                 }
                 _ => return Err(Error::msg("with a dimension, the shift must be one number")),
             }
-            let wrap = |i: usize, s: i64, n: usize| ((i as i64 + s).rem_euclid(n.max(1) as i64)) as usize;
-            let mut out = Matrix::zeros(m.rows, m.cols);
-            for c in 0..m.cols {
-                for r in 0..m.rows {
-                    out.set(wrap(r, sr, m.rows), wrap(c, sc, m.cols), m.get(r, c));
+            dims.truncate(shift.len());
+            let total = m.numel();
+            let mut out = vec![0.0; total];
+            let mut ctr = vec![0usize; dims.len()];
+            for &x in &m.data {
+                let mut pos = 0;
+                let mut stride = 1;
+                for (d, &n) in dims.iter().enumerate() {
+                    pos += ((ctr[d] as i64 + shift[d]).rem_euclid(n.max(1) as i64)) as usize * stride;
+                    stride *= n;
+                }
+                out[pos] = x;
+                for d in 0..dims.len() {
+                    ctr[d] += 1;
+                    if ctr[d] < dims[d] {
+                        break;
+                    }
+                    ctr[d] = 0;
                 }
             }
+            let out = m.same_shape(out);
             Ok(vec![if logical { Value::Bool(out) } else { Value::Num(out) }])
         },
     );

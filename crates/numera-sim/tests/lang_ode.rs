@@ -1,4 +1,4 @@
-//! The language's ODE solvers (ode45, ode23, ode23s, ode15s, odeset, deval) against closed
+//! The language's ODE solvers (ode45, ode23, ode113, ode23s, ode15s, odeset, deval) against closed
 //! forms and MATLAB's output shapes.
 
 use numera_core::{Interpreter, Value};
@@ -27,7 +27,7 @@ fn near(a: f64, b: f64, tol: f64, what: &str) {
 
 #[test]
 fn every_solver_follows_exponential_decay() {
-    for solver in ["ode45", "ode23", "ode23s", "ode15s"] {
+    for solver in ["ode45", "ode23", "ode113", "ode23s", "ode15s"] {
         let y = scalar(&format!("o = odeset('RelTol', 1e-8, 'AbsTol', 1e-10); [t, y] = {solver}(@(t, y) -2*y, [0 1], 3, o); e = y(end);"), "e");
         // ode23s is second order: its global error is the largest
         near(y, 3.0 * (-2.0f64).exp(), if solver == "ode23s" { 1e-5 } else { 1e-6 }, solver);
@@ -253,7 +253,7 @@ fn deval_evaluates_a_solution_struct() {
     near(v[2], 1.7f64.cos(), 1e-6, "y1(1.7)");
     let v = num(&mut it, "[y, yp] = deval(sol, 1, 2); v = [y yp];", "v");
     near(v[0], -(1f64.sin()), 1e-6, "component 2");
-    near(v[1], -(1f64.cos()), 1e-4, "its derivative");
+    near(v[1], -(1f64.cos()), 1e-6, "its derivative");
     let s = num(&mut it, "s = [strcmp(sol.solver, 'ode45') size(sol.y, 1) sol.x(end)];", "s");
     assert_eq!(s, vec![1.0, 2.0, 2.0]);
     let e = it.eval("deval(sol, 3)").unwrap_err().to_string();
@@ -293,4 +293,55 @@ fn ode45_and_ode15s_stop_on_interrupt() {
         assert!(numera_core::interrupt::is_interrupt(&err), "{solver}: {err}");
         assert_eq!(it.get_var("keep").unwrap().as_scalar().unwrap(), 7.0);
     }
+}
+
+#[test]
+fn ode113_is_high_order_and_takes_few_steps() {
+    let mut it = interp();
+    // harmonic oscillator on [0, 20] at tight tolerances
+    let v = num(
+        &mut it,
+        "o = odeset('RelTol', 1e-10, 'AbsTol', 1e-12); [t, y] = ode113(@(t, y) [y(2); -y(1)], [0 20], [1; 0], o); \
+         [t2, y2] = ode45(@(t, y) [y(2); -y(1)], [0 20], [1; 0], odeset(o, 'Refine', 1)); \
+         v = [max(abs(y(:, 1) - cos(t))) numel(t) numel(t2) t(end)];",
+        "v",
+    );
+    assert!(v[0] < 1e-8, "error {}", v[0]);
+    // a high-order multistep method needs far fewer steps than ode45 here
+    assert!(v[1] * 3.0 < v[2], "ode113 {} steps, ode45 {}", v[1], v[2]);
+    assert_eq!(v[3], 20.0);
+    // a list of output times, and integrating backwards
+    let v = num(&mut it, "[t, y] = ode113(@(t, y) [y(2); -y(1)], linspace(0, 5, 11), [1; 0], o); v = [numel(t) max(abs(y(:, 1) - cos(t)))];", "v");
+    assert_eq!(v[0], 11.0);
+    assert!(v[1] < 1e-8, "{}", v[1]);
+    let v = scalar("[t, y] = ode113(@(t, y) y, [1 0], exp(1), odeset('RelTol', 1e-9, 'AbsTol', 1e-12)); v = y(end);", "v");
+    near(v, 1.0, 1e-7, "backwards");
+    // the default tolerances give about three digits
+    let v = scalar("[t, y] = ode113(@(t, y) -y, [0 2], 1); v = y(end);", "v");
+    near(v, (-2.0f64).exp(), 1e-3, "defaults");
+}
+
+#[test]
+fn ode113_events_and_deval() {
+    let code = "function [v, term, dir] = ground(t, y)\n  v = y(1); term = 1; dir = -1;\nend\n\
+                o = odeset('Events', @ground, 'RelTol', 1e-8, 'AbsTol', 1e-10);\n\
+                [t, y, te, ye, ie] = ode113(@(t, y) [y(2); -9.81], [0 5], [10; 0], o);\n\
+                r = [te ye ie t(end)];";
+    let r = num(&mut interp(), code, "r");
+    let want = (20.0f64 / 9.81).sqrt();
+    near(r[0], want, 1e-7, "te");
+    near(r[1], 0.0, 1e-7, "ye(1)");
+    assert_eq!(r[3], 1.0);
+    assert_eq!(r[4], r[0]);
+    let mut it = interp();
+    let v = num(
+        &mut it,
+        "sol = ode113(@(t, y) [y(2); -y(1)], [0 5], [1; 0], odeset('RelTol', 1e-10, 'AbsTol', 1e-12)); x = 0:0.05:5; \
+         [y, yp] = deval(sol, x); v = [max(abs(y(1, :) - cos(x))) max(abs(yp(1, :) + sin(x)))];",
+        "v",
+    );
+    // deval follows the steps' own interpolants, not a cubic between long steps
+    assert!(v[0] < 1e-8 && v[1] < 1e-7, "{v:?}");
+    let s = num(&mut it, "s = strcmp(sol.solver, 'ode113');", "s");
+    assert_eq!(s[0], 1.0);
 }
