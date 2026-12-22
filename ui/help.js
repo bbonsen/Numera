@@ -45,7 +45,7 @@
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
     ["Files", "fopen fclose fgetl fgets feof frewind ftell fseek fprintf textscan fullfile fileparts jsondecode jsonencode"],
-    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars parquetread parquetinfo scantable lazytable where select gather explain save load"],
+    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars renamevars addvars movevars stack unstack parquetread parquetinfo scantable lazytable where select gather explain save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain evalfr freqresp isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
@@ -308,6 +308,13 @@ T.v(end)                         % a quantity again</pre>
   <code>writetable</code>, or <code>T_units</code> beside a table <code>T</code> saved with <code>save</code>.</li>
   <li><code>groupsummary</code> keeps units: <code>mean_v</code> is in the unit of <code>v</code>; <code>std</code> and
   <code>range</code> of a temperature are differences (Δ°C), and <code>var</code> is in the square of the unit.</li>
+  <li>Reshaping keeps units with their columns: <code>renamevars(T, "v", "speed")</code>, <code>addvars(T, d * unit("m"),
+  "NewVariableNames", "d", "After", "t")</code>, <code>movevars</code>, <code>removevars</code>.
+  <code>stack(T, ["a" "b"])</code> makes one column of several (converted to the first one's unit, with a column naming
+  where each value came from), and <code>unstack(L, "a_b", "a_b_Indicator")</code> turns it back.</li>
+  <li><code>T.Properties</code> holds <code>VariableNames</code>, <code>VariableUnits</code> (<code>""</code> for none),
+  <code>VariableDescriptions</code> and <code>Description</code>; set them as in MATLAB:
+  <code>T.Properties.VariableUnits = ["s" "km/h" ""]</code> or <code>T.Properties.VariableUnits(2) = "m/s"</code>.</li>
 </ul>`,
     },
     {
@@ -485,7 +492,7 @@ them, so Run is off for them. Build them with your own C compiler.</p>
 <pre>numera notebook run paper.nmd                 # writes paper.out.md with results
 numera notebook export paper.nmd -o paper.pdf # or .odt, .zip
 numera notebook export paper.nmd -o paper.tex # LaTeX, with paper-fig1.pdf and paper.bib beside it
-                                              # (--no-bibtex: citations as text, no .bib)
+                                              # (--citations biblatex, or text for no .bib)
 numera run script.nm</pre>`,
     },
     {
@@ -1636,9 +1643,16 @@ text, results and plots always do. Numera remembers the choice for the next expo
   <li><b>HTML</b>: a single web page.</li>
   <li><b>LaTeX</b>: a <code>.zip</code> with a <code>.tex</code> file and its figures (plots as PDF), to upload to Overleaf or
   compile with pdflatex or lualatex. Figure, table and equation numbers and references are the same as in the
-  other formats. Citations are <code>\\citep</code> and <code>\\citet</code> commands (natbib), and the zip holds the
-  notebook's <code>.bib</code> file: Overleaf runs BibTeX by itself; on your own computer run pdflatex, bibtex, then
-  pdflatex twice.</li>
+  other formats. Choose how citations are written under <b>Citations (LaTeX)</b>:
+  <ul>
+    <li><b>BibTeX</b> (the default): <code>\\citep</code> and <code>\\citet</code> commands (natbib), and the zip holds
+    the notebook's <code>.bib</code> file. Overleaf runs BibTeX by itself; on your own computer run pdflatex, bibtex,
+    then pdflatex twice.</li>
+    <li><b>biblatex</b>: <code>\\parencite</code> and <code>\\textcite</code> with Biber; run pdflatex, biber,
+    pdflatex.</li>
+    <li><b>Self-contained</b>: the citations and the reference list are written out in the <code>.tex</code>, as in
+    the PDF, so one pdflatex run is enough and no <code>.bib</code> is needed.</li>
+  </ul></li>
 </ul>
 <p>Run the notebook first: cells that have not run are exported without results. On the command line,
 <code>numera notebook export</code> picks the format from the file extension; add <code>--no-code</code> to leave the code out

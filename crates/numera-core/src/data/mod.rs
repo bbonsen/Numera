@@ -9,6 +9,7 @@
 pub mod builtins;
 pub mod combine;
 pub mod csv;
+pub mod reshape;
 
 use crate::error::{Error, Result};
 use std::cmp::Ordering;
@@ -213,6 +214,10 @@ pub struct Table {
     /// Units of numeric columns, by column name (MATLAB's `VariableUnits`): the numbers are
     /// stored plain, `T.v` reads them back as a quantity, and displays and plots show the unit.
     pub units: std::collections::BTreeMap<String, crate::units::Unit>,
+    /// Column descriptions by column name (MATLAB's `VariableDescriptions`).
+    pub descriptions: BTreeMap<String, String>,
+    /// The table's description (`T.Properties.Description`).
+    pub description: String,
 }
 
 
@@ -303,7 +308,7 @@ impl Table {
                 return Err(Error::msg(format!("column name `{n}` is used twice")));
             }
         }
-        Ok(Table { names, cols, units: Default::default() })
+        Ok(Table { names, cols, ..Default::default() })
     }
 
     /// The unit of a numeric column, if it has one.
@@ -360,11 +365,12 @@ impl Table {
     }
 
     pub fn take_rows(&self, idx: &[usize]) -> Table {
-        Table { names: self.names.clone(), cols: self.cols.iter().map(|c| c.take(idx)).collect(), units: self.units.clone() }
+        Table { names: self.names.clone(), cols: self.cols.iter().map(|c| c.take(idx)).collect(), units: self.units.clone(), descriptions: self.descriptions.clone(), description: self.description.clone() }
     }
     pub fn select_cols(&self, idx: &[usize]) -> Table {
         let names: Vec<String> = idx.iter().map(|&i| self.names[i].clone()).collect();
-        Table { units: self.units_for(&names), names, cols: idx.iter().map(|&i| self.cols[i].clone()).collect() }
+        let descriptions = self.descriptions.iter().filter(|(n, _)| names.contains(n)).map(|(n, d)| (n.clone(), d.clone())).collect();
+        Table { units: self.units_for(&names), descriptions, description: self.description.clone(), names, cols: idx.iter().map(|&i| self.cols[i].clone()).collect() }
     }
     pub fn head(&self, n: usize) -> Table {
         self.take_rows(&(0..n.min(self.nrows())).collect::<Vec<_>>())
@@ -388,6 +394,25 @@ impl Table {
         }
         Ok(())
     }
+    /// Rename column `i`; its unit and description go with it.
+    pub fn rename_col(&mut self, i: usize, new: &str) -> Result<()> {
+        let old = self.names[i].clone();
+        if old == new {
+            return Ok(());
+        }
+        if self.names.iter().any(|n| n == new) {
+            return Err(Error::msg(format!("the table already has a column `{new}`")).hint("column names must be unique"));
+        }
+        if let Some(u) = self.units.remove(&old) {
+            self.units.insert(new.to_string(), u);
+        }
+        if let Some(d) = self.descriptions.remove(&old) {
+            self.descriptions.insert(new.to_string(), d);
+        }
+        self.names[i] = new.to_string();
+        Ok(())
+    }
+
     pub fn remove_cols(&self, idx: &[usize]) -> Table {
         let keep: Vec<usize> = (0..self.ncols()).filter(|i| !idx.contains(i)).collect();
         self.select_cols(&keep)

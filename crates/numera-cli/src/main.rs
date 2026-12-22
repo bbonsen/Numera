@@ -18,7 +18,7 @@ Usage:
   numera -e <code>                    Evaluate code and print the result
   numera notebook run <file.nmd> [-o <out.md>]
                                       Execute a notebook; writes <file>.out.md
-  numera notebook export <file.nmd> -o <out.pdf|out.odt|out.tex|out.zip> [--no-code] [--template article|report|two-column] [--no-bibtex]
+  numera notebook export <file.nmd> -o <out.pdf|out.odt|out.tex|out.zip> [--no-code] [--template article|report|two-column] [--citations bibtex|biblatex|text]
                                       Execute a notebook and export it as a document
   numera sim <model.nsim> [--csv <out.csv>] [--plot <out.svg>]
                                       Simulate a block-diagram model (also: numera <model.nsim>)
@@ -115,8 +115,8 @@ fn main() -> ExitCode {
         },
         Some("notebook") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("run"), Some(f)) => run_notebook(Path::new(f), flag(&args, "-o")),
-            (Some("export"), Some(f)) => export_notebook(Path::new(f), flag(&args, "-o"), !args.iter().any(|a| a == "--no-code"), flag(&args, "--template"), !args.iter().any(|a| a == "--no-bibtex")),
-            _ => Err("usage: numera notebook run <file.nmd> [-o <out.md>]\n       numera notebook export <file.nmd> -o <out.pdf|out.odt|out.tex|out.zip> [--no-code] [--template article|report|two-column] [--no-bibtex]".into()),
+            (Some("export"), Some(f)) => export_notebook(Path::new(f), flag(&args, "-o"), !args.iter().any(|a| a == "--no-code"), flag(&args, "--template"), citations_flag(&args)),
+            _ => Err("usage: numera notebook run <file.nmd> [-o <out.md>]\n       numera notebook export <file.nmd> -o <out.pdf|out.odt|out.tex|out.zip> [--no-code] [--template article|report|two-column] [--citations bibtex|biblatex|text]".into()),
         },
         Some("sim") => match args.get(1) {
             Some(f) => run_sim(f, flag(&args, "--csv"), flag(&args, "--plot")),
@@ -330,7 +330,19 @@ fn run_notebook(path: &Path, out: Option<String>) -> Result<(), String> {
     }
 }
 
-fn export_notebook(path: &Path, out: Option<String>, include_code: bool, template: Option<String>, bibtex: bool) -> Result<(), String> {
+/// `--citations bibtex|biblatex|text` (`--no-bibtex` is `text`).
+fn citations_flag(args: &[String]) -> Result<numera_doc::latex::Citations, String> {
+    if args.iter().any(|a| a == "--no-bibtex") {
+        return Ok(numera_doc::latex::Citations::Text);
+    }
+    match flag(args, "--citations") {
+        Some(c) => numera_doc::latex::Citations::parse(&c).ok_or_else(|| format!("unknown --citations `{c}`: use bibtex, biblatex or text")),
+        None => Ok(Default::default()),
+    }
+}
+
+fn export_notebook(path: &Path, out: Option<String>, include_code: bool, template: Option<String>, citations: Result<numera_doc::latex::Citations, String>) -> Result<(), String> {
+    let citations = citations?;
     let template = match template {
         Some(t) => Some(numera_doc::Template::parse(&t).ok_or_else(|| format!("unknown template `{t}`: use article, report or two-column"))?),
         None => None,
@@ -363,10 +375,10 @@ fn export_notebook(path: &Path, out: Option<String>, include_code: bool, templat
     for p in &doc.meta.problems {
         eprintln!("warning: front matter: {p}");
     }
-    let mut doc = doc.with_options(numera_doc::ExportOptions { include_code, template });
+    let mut doc = doc.with_options(numera_doc::ExportOptions { include_code, template, citations });
     doc.load_bibliography(&[&here])?;
     let out_stem = out.file_stem().and_then(|s| s.to_str()).map(numera_doc::latex::file_stem).unwrap_or_else(|| "notebook".into());
-    let latex = numera_doc::latex::LatexOptions { bibtex };
+    let latex = numera_doc::latex::LatexOptions { citations };
     let bytes = match format.as_str() {
         "pdf" => numera_doc::pdf::to_pdf(&doc)?,
         "odt" => numera_doc::odt::to_odt(&doc)?,

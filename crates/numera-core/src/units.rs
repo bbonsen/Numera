@@ -899,7 +899,7 @@ pub(crate) fn overload(it: &mut Interpreter, name: &str, a: &[Value], nargout: u
         return None;
     }
     // these take quantities themselves: plots put the unit on the axis, tables keep it
-    if matches!(name, "plot" | "scatter" | "bar" | "stairs" | "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "xlim" | "ylim" | "table") {
+    if matches!(name, "plot" | "scatter" | "bar" | "stairs" | "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "xlim" | "ylim" | "table" | "addvars") {
         return None;
     }
     // temperatures in °C or °F cannot be summed; their spread is a difference

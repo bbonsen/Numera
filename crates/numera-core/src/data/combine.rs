@@ -36,7 +36,7 @@ fn column_in(t: &Table, name: &str, to: Option<&Unit>) -> Result<Column> {
     })
 }
 
-fn append(a: &Column, b: &Column, name: &str) -> Result<Column> {
+pub(crate) fn append(a: &Column, b: &Column, name: &str) -> Result<Column> {
     let cat = |x: &[f64], y: &[f64]| [x, y].concat();
     let zeros = |n: usize| vec![0.0; n];
     Ok(match (a, b) {
