@@ -48,6 +48,9 @@ const SPECS: &[Spec] = &[
     spec("db2pow", Some(1), "p = db2pow(y) — decibels to power, 10^(y/10).", |_, a, _| elementwise(&a, |y| 10f64.powf(y / 10.0))),
     spec("hilbert", Some(2), "z = hilbert(x) — the analytic signal x + i·H(x) of a real signal, by the FFT (each column of a matrix); real(z) is x, imag(z) the\n  Hilbert transform; abs(z) is the envelope. hilbert(x, n) pads or cuts x to n points first.", hilbert),
     spec("interpft", Some(3), "y = interpft(x, n) — x resampled to n points by zero-padding its FFT (each column of a matrix; a periodic signal is assumed);\n  interpft(x, n, dim) along dim. With fewer points it resamples finer and takes every k-th, as MATLAB.", interpft),
+    spec("medfilt1", Some(6), "y = medfilt1(x) — a median filter of order 3 along the first dimension that is not 1; medfilt1(x, n) of order n\n  (the window x(k−(n−1)/2 … k+(n−1)/2), for even n x(k−n/2 … k+n/2−1)); medfilt1(x, n, [], dim) along dim.\n  Edges: \"zeropad\" (default, zeros outside) or \"truncate\" (the median of what is inside). NaN: \"includenan\" (default, a window\n  with NaN gives NaN) or \"omitnan\". Example: medfilt1([1 9 2 3 8 4]) gives [1 2 3 3 4 4].", medfilt1),
+    spec("sgolay", Some(3), "[b, g] = sgolay(order, framelen) — Savitzky–Golay filters: b (framelen×framelen) the smoothing projection (the middle row the\n  steady-state filter, the others for the edges), g the differentiation filters: g(:, p+1) * factorial(p) / (-dt)^p estimates\n  the p-th derivative (convolve with conv). sgolay(order, framelen, weights) for weighted least squares. framelen must be odd.", sgolay),
+    spec("sgolayfilt", Some(5), "y = sgolayfilt(x, order, framelen) — Savitzky–Golay smoothing: a least-squares polynomial of the given order fitted over each\n  window of framelen (odd) points, along the first dimension that is not 1; the edges use the fit of the first and last window,\n  as MATLAB. sgolayfilt(x, order, framelen, weights, dim) with weights ([] for none) and a dimension.", sgolayfilt),
     spec("ecdf", Some(1), "[f, x] = ecdf(y) — the empirical cumulative distribution of the data y (NaN left out): x the distinct values with the smallest\n  repeated first, f the fraction of values ≤ x, starting at 0. Example: [f, x] = ecdf([3 1 2 2]) gives f = [0; 0.25; 0.75; 1], x = [1; 1; 2; 3].", ecdf),
     spec("bsxfun", Some(3), "C = bsxfun(f, A, B) — f(A, B) with singleton dimensions expanded; Numera's operators broadcast already, so this calls f(A, B).", |it, a, n| {
         let Some(Value::Func(f)) = a.first() else { return Err(Error::msg("bsxfun(f, A, B) needs a function handle first, e.g. @plus")) };
@@ -446,4 +449,138 @@ fn ecdf(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
         i = j;
     }
     Ok(vec![num(Matrix::col_vec(f)), num(Matrix::col_vec(x))])
+}
+
+// ---------------------------------------------------------------- medfilt1, sgolay, sgolayfilt
+
+fn medfilt1(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let x = mat(&a, 0)?;
+    let (mut nums, mut truncate, mut omit) = (Vec::new(), false, false);
+    for v in &a[1..] {
+        match v.text().map(str::to_lowercase).as_deref() {
+            Some("zeropad") => truncate = false,
+            Some("truncate") => truncate = true,
+            Some("omitnan") => omit = true,
+            Some("includenan") => omit = false,
+            Some(o) => return Err(Error::msg(format!("medfilt1: unknown option \"{o}\"")).hint("use \"zeropad\", \"truncate\", \"omitnan\" or \"includenan\"")),
+            None => nums.push(v.clone()),
+        }
+    }
+    let n = match nums.first() {
+        Some(v) if !v.to_matrix().is_ok_and(|m| m.is_empty()) => {
+            let n = v.as_scalar()?;
+            if !(n >= 1.0 && n.fract() == 0.0) {
+                return Err(Error::msg("medfilt1: the order n must be a positive whole number"));
+            }
+            n as usize
+        }
+        _ => 3,
+    };
+    let dim = match nums.get(2) {
+        Some(_) => dim_at(&nums, 2, &x)?,
+        None => crate::nd::default_dim(&x),
+    };
+    let len = x.dims().get(dim).copied().unwrap_or(1);
+    let (before, after) = if n % 2 == 1 { ((n - 1) / 2, (n - 1) / 2) } else { (n / 2, n / 2 - 1) };
+    Ok(vec![num(map_lines(&x, dim, len, |v| {
+        let m = v.len() as isize;
+        (0..m)
+            .map(|k| {
+                let mut w: Vec<f64> = Vec::with_capacity(n);
+                for j in k - before as isize..=k + after as isize {
+                    if j >= 0 && j < m {
+                        w.push(v[j as usize]);
+                    } else if !truncate {
+                        w.push(0.0);
+                    }
+                }
+                if w.iter().any(|v| v.is_nan()) {
+                    if !omit {
+                        return f64::NAN;
+                    }
+                    w.retain(|v| !v.is_nan());
+                }
+                if w.is_empty() {
+                    return f64::NAN;
+                }
+                w.sort_by(f64::total_cmp);
+                let h = w.len() / 2;
+                if w.len() % 2 == 1 { w[h] } else { (w[h - 1] + w[h]) / 2.0 }
+            })
+            .collect()
+    }))])
+}
+
+/// Savitzky–Golay matrices (MATLAB's sgolay): B = G·S'·W and G = S·(S'WS)⁻¹ with S the
+/// Vandermonde matrix of the frame positions −(F−1)/2 … (F−1)/2.
+fn sg_matrices(order: &Value, frame: &Value, weights: Option<&Value>, fname: &str) -> Result<(Matrix, Matrix)> {
+    let k = order.as_scalar()?;
+    let f = frame.as_scalar()?;
+    if !(f >= 1.0 && f.fract() == 0.0 && f as usize % 2 == 1) {
+        return Err(Error::msg(format!("{fname}: the frame length must be an odd positive whole number")));
+    }
+    if !(k >= 0.0 && k.fract() == 0.0 && k < f) {
+        return Err(Error::msg(format!("{fname}: the order must be a whole number smaller than the frame length")));
+    }
+    let (k, f) = (k as usize, f as usize);
+    let w: Vec<f64> = match weights {
+        Some(v) if !v.to_matrix().is_ok_and(|m| m.is_empty()) => {
+            let w = v.to_matrix()?;
+            if w.numel() != f || w.data.iter().any(|&x| x.is_nan() || x <= 0.0) {
+                return Err(Error::msg(format!("{fname}: the weights must be {f} positive numbers")));
+            }
+            w.data
+        }
+        _ => vec![1.0; f],
+    };
+    let h = (f as f64 - 1.0) / 2.0;
+    let s = Matrix::new(f, k + 1, (0..=k).flat_map(|p| (0..f).map(move |i| (i as f64 - h).powi(p as i32))).collect());
+    let mut sw = s.transpose();
+    for (c, wc) in w.iter().enumerate() {
+        for r in 0..=k {
+            sw.set(r, c, sw.get(r, c) * wc);
+        }
+    }
+    let g = s.matmul(&sw.matmul(&s)?.inv()?)?;
+    Ok((g.matmul(&sw)?, g))
+}
+
+fn sgolay(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let (b, g) = sg_matrices(arg(&a, 0)?, arg(&a, 1)?, a.get(2), "sgolay")?;
+    let mut out = vec![num(b)];
+    if nargout > 1 {
+        out.push(num(g));
+    }
+    Ok(out)
+}
+
+fn sgolayfilt(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let x = mat(&a, 0)?;
+    let (b, _) = sg_matrices(arg(&a, 1)?, arg(&a, 2)?, a.get(3), "sgolayfilt")?;
+    let dim = if a.len() > 4 { dim_at(&a, 4, &x)? } else { crate::nd::default_dim(&x) };
+    let f = b.rows;
+    let h = (f - 1) / 2;
+    let len = x.dims().get(dim).copied().unwrap_or(1);
+    if len < f {
+        return Err(Error::msg(format!("sgolayfilt: the data must have at least framelen ({f}) points along the dimension")));
+    }
+    Ok(vec![num(map_lines(&x, dim, len, |v| {
+        let n = v.len();
+        let mut y = vec![0.0; n];
+        // the start: rows F … h+2 of B on x(F:-1:1)
+        for (r, yr) in y.iter_mut().enumerate().take(h) {
+            let row = f - 1 - r;
+            *yr = (0..f).map(|j| b.get(row, j) * v[f - 1 - j]).sum();
+        }
+        // the steady state: filter(B(h+1, :), 1, x)
+        for k in f - 1..n {
+            y[k - h] = (0..f).map(|j| b.get(h, j) * v[k - j]).sum();
+        }
+        // the end: rows h … 1 of B on x(end:-1:end-F+1)
+        for i in 0..h {
+            let row = h - 1 - i;
+            y[n - h + i] = (0..f).map(|j| b.get(row, j) * v[n - 1 - j]).sum();
+        }
+        y
+    }))])
 }
