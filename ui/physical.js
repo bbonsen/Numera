@@ -207,17 +207,17 @@
       body: circle(3, 28, 3, "fill") + circle(77, 28, 3, "fill") + path(`M6,28 H14 M66,28 H74 M14,10 V46 M66,10 V46`) + path(`M14,14 H22`) + path(coil(22, 58, 14, 4, 6)) + path(`M58,14 H66`) + path(dashpot(14, 66, 42, 7)),
     },
     world_force: {
-      w: 70, h: 50, ports: { frame: [70, 25, R] }, ins: [[0, 12, L], [0, 25, L], [0, 38, L]],
-      body: path(`M0,12 H10 M0,25 H10 M0,38 H10`) + `<rect class="sym fill" x="10" y="4" width="22" height="42" rx="2"/>` + path(`M32,25 H56`, "thick") + `<path class="sym solid" d="M52,17 L68,25 L52,33 Z"/>`,
-      texts: [[21, 25, "F"]],
+      w: 80, h: 60, ports: { frame: [80, 30, R] }, ins: [[0, 10, L], [0, 30, L], [0, 50, L]],
+      body: path(`M0,10 H10 M0,30 H10 M0,50 H10`) + `<rect class="sym fill" x="10" y="4" width="22" height="52" rx="2"/>` + path(`M32,30 H66`, "thick") + `<path class="sym solid" d="M62,22 L78,30 L62,38 Z"/>`,
+      texts: [[21, 30, "F"]],
     },
     frame_sensor: {
-      w: 64, h: 50, ports: { frame: [0, 25, L] }, outs: [[64, 12, R], [64, 25, R], [64, 38, R]],
-      body: path(`M0,25 H18`) + circle(31, 25, 13, "fill") + path(`M44,25 H64 M42,17 L50,12 H64 M42,33 L50,38 H64`), texts: [[31, 25, "r"]],
+      w: 60, h: 60, ports: { frame: [0, 30, L] }, outs: [[60, 10, R], [60, 30, R], [60, 50, R]],
+      body: path(`M0,30 H16`) + circle(29, 30, 13, "fill") + path(`M42,30 H60 M40,22 L48,10 H60 M40,38 L48,50 H60`), texts: [[29, 30, "r"]],
     },
     frame_speed_sensor: {
-      w: 64, h: 50, ports: { frame: [0, 25, L] }, outs: [[64, 12, R], [64, 25, R], [64, 38, R]],
-      body: path(`M0,25 H18`) + circle(31, 25, 13, "fill") + path(`M44,25 H64 M42,17 L50,12 H64 M42,33 L50,38 H64`), texts: [[31, 25, "v"]],
+      w: 60, h: 60, ports: { frame: [0, 30, L] }, outs: [[60, 10, R], [60, 30, R], [60, 50, R]],
+      body: path(`M0,30 H16`) + circle(29, 30, 13, "fill") + path(`M42,30 H60 M40,22 L48,10 H60 M40,38 L48,50 H60`), texts: [[29, 30, "v"]],
     },
   };
   /** A component whose symbol is unknown (a user component, later): a box with its ports. */

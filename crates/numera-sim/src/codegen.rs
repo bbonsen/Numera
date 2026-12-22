@@ -1487,7 +1487,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     let _ = writeln!(s, "    real_t y[NY_ALLOC] = {{0}};\n    if ({name}_fault) return;\n    outputs(t, X, y, major);");
     for (i, id, w) in &outports {
         for k in 0..*w {
-            let _ = writeln!(s, "    {name}_Y.{} = y[{}];", elem(id, *w, k), c.in_idx(*i, 0, k));
+            let _ = writeln!(s, "    {name}_Y.{} = y[{}];", pelem(*i, id, *w, k), c.in_idx(*i, 0, k));
         }
     }
     let _ = writeln!(s, "}}");

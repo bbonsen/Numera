@@ -2304,6 +2304,7 @@ mod tests {
 
     #[test]
     fn linearize_model_gives_bode_margins_and_a_workspace_system() {
+        let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // opening enters the folder
         let mut k = Kernel::new();
         let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/motor_speed.nsim");
         let model = k.handle("open_model", &json!({ "path": ex })).unwrap()["model"].clone();
