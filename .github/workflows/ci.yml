@@ -45,6 +45,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake gcc-arm-none-eabi libnewlib-arm-none-eabi
           echo NUMERA_REQUIRE_ARM=1 >> "$GITHUB_ENV"
+      - name: Host C compiler (generated C against the simulator)
+        # Linux and macOS have cc and make: a missing one fails the tests instead of skipping them
+        if: runner.os != 'Windows'
+        shell: bash
+        run: echo NUMERA_REQUIRE_CC=1 >> "$GITHUB_ENV"
       - name: Tests
         # every failure at once, not only the first test binary's
         run: cargo test --workspace --exclude numera-app --no-fail-fast

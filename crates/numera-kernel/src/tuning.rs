@@ -45,6 +45,8 @@ pub struct State {
     pub failed: BTreeMap<usize, String>,
     /// How often the board started again during the connection.
     pub restarts: u32,
+    /// The model on the board stopped in its fault state: the code and the step.
+    pub fault: Option<(u8, u64)>,
     /// The signals in `data`, as indices in [`TuningInfo::signals`].
     pub watched: Vec<usize>,
     /// Seconds since the board started, and the watched signals at these times.
@@ -99,6 +101,7 @@ impl Session {
             values: vec![None; info.parameters.len()],
             failed: BTreeMap::new(),
             restarts: 0,
+            fault: None,
             period: period(&info, watched.len()).1,
             watched,
             t: VecDeque::new(),
@@ -311,6 +314,11 @@ impl<'a> Link<'a> {
                     }
                 }
             }
+            [b'f', ..] => {
+                if let (Some(code), Some(step)) = (number(text, 1, 2), number(text, 3, 8)) {
+                    s.fault = Some((code as u8, step));
+                }
+            }
             [b'e', ..] => {
                 if let Some(k) = number(text, 1, 4).map(|k| k as usize) {
                     if s.writes.get(&k).is_some_and(|w| w.sent.is_some()) {
@@ -360,6 +368,7 @@ impl<'a> Link<'a> {
     fn restarted(&mut self) {
         let mut s = self.shared.state();
         s.restarts += 1;
+        s.fault = None;
         s.values.fill(None);
         s.writes.clear();
         s.failed.clear();

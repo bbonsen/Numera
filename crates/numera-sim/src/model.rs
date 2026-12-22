@@ -270,7 +270,8 @@ pub struct Model {
     /// Absolute tolerance of the adaptive solvers (default 1e-8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub atol: Option<f64>,
-    /// Largest step of the adaptive solvers (default t_end / 10).
+    /// Largest step of the adaptive solvers (default t_end / 50; with zero crossings, also at
+    /// most 1/8 of the period of every sine source).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_step: Option<f64>,
     /// Numera code run before the model's parameters are evaluated (like a preload
@@ -1108,6 +1109,10 @@ pub enum BlockKind {
         value: f64,
         #[serde(default)]
         sim_input: bool,
+        /// In simulation, measure as the board's converter does: the voltage clipped to 0 to
+        /// the board's analog supply (3.3 V on most) and rounded to its 12-bit steps.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        adc: bool,
     },
     /// Pulse-width modulation; the input is the duty cycle, 0 to 1.
     PwmOut {

@@ -35,6 +35,7 @@ impl Drop for Program {
 /// Build the desktop program with its Makefile and start it; `None` without a C compiler or make.
 fn start(model: &Json, port: u16) -> Option<Program> {
     if cfg!(windows) || Command::new("cc").arg("--version").output().is_err() || Command::new("make").arg("--version").output().is_err() {
+        assert!(cfg!(windows) || std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler or make");
         eprintln!("no C compiler or make: skipping");
         return None;
     }

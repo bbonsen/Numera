@@ -35,6 +35,17 @@ pub struct BoardInfo {
     pub single: bool,
 }
 
+/// The fault codes of the generated C (`<MODEL>_FAULT_*`) for the user, with the model time.
+pub fn fault_text(code: u8, t: f64) -> String {
+    let why = match code {
+        1 => "a state or an output became NaN or infinite",
+        2 => "the implicit solver's matrix is singular",
+        3 => "a physical network's equations could not be solved",
+        _ => "unknown fault",
+    };
+    format!("the model on the board stopped at t = {t} s ({why}, fault {code}); its outputs are in their safe state until it restarts")
+}
+
 pub fn boards() -> Vec<BoardInfo> {
     let stm = stm32::BOARDS
         .iter()
@@ -151,7 +162,7 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
                 add(b.id.clone(), if *sim_input && !firmware { BlockKind::Logic { op: LogicOp::Or, inputs: 1 } } else { inport(on) });
                 true
             }
-            BlockKind::AnalogIn { value, scale, offset, sim_input, .. } => {
+            BlockKind::AnalogIn { value, scale, offset, sim_input, adc, .. } => {
                 // the simulated signal is the voltage on the pin
                 let measured = if *offset == 0.0 {
                     BlockKind::Gain { k: Vals::One(*scale) }
@@ -164,7 +175,25 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
                     }
                 };
                 add(b.id.clone(), if *sim_input && !firmware { measured } else { inport(*value) });
+                if *adc && *sim_input && !firmware {
+                    // the converter: 0 to the analog supply, in steps of 1/4095 of it (as the
+                    // board's code turns counts into volts)
+                    let full = model.target.as_ref().and_then(|t| stm32::board(&t.board)).map_or(3.3, |b| b.vdda);
+                    let (pin, steps) = (format!("{}{PATH_SEP}pin", b.id), format!("{}{PATH_SEP}adc", b.id));
+                    blocks.push(Block { cond: b.cond.clone(), ..Block::new(&pin, BlockKind::Saturation { lower: 0.0, upper: full }) });
+                    blocks.push(Block { cond: b.cond.clone(), ..Block::new(&steps, BlockKind::Quantizer { interval: full / 4095.0 }) });
+                    connections.push((pin, steps.clone()));
+                    connections.push((steps, b.id.clone()));
+                }
                 true
+            }
+            BlockKind::PwmOut { .. } if !firmware => {
+                // in simulation the duty cycle is clipped to 0..1, as the board does it
+                let duty = format!("{}{PATH_SEP}duty", b.id);
+                add(duty.clone(), BlockKind::Saturation { lower: 0.0, upper: 1.0 });
+                blocks.push(Block { cond: b.cond.clone(), ..Block::new(&b.id, BlockKind::Outport) });
+                connections.push((duty, b.id.clone()));
+                false
             }
             BlockKind::CanReceive { signals, status, sim_input, .. }
             | BlockKind::I2cRead { signals, status, sim_input, .. }
@@ -256,6 +285,8 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
                 }
                 if matches!(ios[i].kind, BlockKind::Encoder { .. }) {
                     format!("{d}{PATH_SEP}sampled")
+                } else if matches!(ios[i].kind, BlockKind::AnalogIn { adc: true, .. }) {
+                    format!("{d}{PATH_SEP}pin")
                 } else {
                     port_name(&ios[i], dp, "input")?
                 }

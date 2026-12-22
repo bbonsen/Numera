@@ -50,6 +50,7 @@ fn algebraic_loop_is_reported() {
 fn run_generated_c(model: &Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
     let cc = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok());
     let Some(cc) = cc else {
+        assert!(std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler");
         eprintln!("no C compiler found; skipping SIL test");
         return None;
     };
@@ -513,4 +514,333 @@ fn generated_c_matches_simulation_network_in_subsystems() {
       "links":[["V1.p","AM.p"],["AM.n","plant.p"],["plant.n","G.p"],["V1.n","G.p"]]}"#)
     .unwrap();
     check_sil(&m, "phys_nested");
+}
+
+// ---------- findings of the 0.5.0 review: CG-1 to CG-6, SIM-4 in C, GT-4 ----------
+
+/// Compile the generated C, with `main` instead of the CSV harness when given and extra
+/// compiler flags; `None` without a compiler. Returns the program.
+fn build_c(model: &Model, tag: &str, flags: &[&str], main: Option<&str>) -> Option<std::path::PathBuf> {
+    let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok()) else {
+        assert!(std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler");
+        eprintln!("no C compiler found; skipping");
+        return None;
+    };
+    let code = generate_c(model).unwrap();
+    let dir = std::env::temp_dir().join(format!("numera_review_{tag}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, body) in &code.files {
+        std::fs::write(dir.join(name), body).unwrap();
+    }
+    if let Some(m) = main {
+        std::fs::write(dir.join("main.c"), m).unwrap();
+    }
+    let src = code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").unwrap().0.clone();
+    let exe = dir.join("program");
+    let st = Command::new(cc)
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2"])
+        .args(flags)
+        .arg("-o")
+        .arg(&exe)
+        .arg(dir.join("main.c"))
+        .arg(dir.join(&src))
+        .arg("-lm")
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "C compile failed:\n{}", String::from_utf8_lossy(&st.stderr));
+    Some(exe)
+}
+
+/// CG-1: time is a double also when the board calculates with float. One hour of a 50 Hz sine,
+/// its delayed copy and a pulse at 1 kHz: the float build stays within float rounding of the
+/// double build, and the double build of the exact sine (time in float was off by 0.09 after
+/// an hour).
+#[test]
+fn cg1_time_does_not_drift_in_single_precision() {
+    let m = parse_model(
+        r#"{"name":"s1","dt":0.001,"t_end":1,"solver":"rk4",
+         "blocks":[{"id":"u","type":"sine","amplitude":1,"frequency":50},
+          {"id":"d","type":"transport_delay","delay":0.005},
+          {"id":"p","type":"pulse","period":0.02,"duty":0.25},
+          {"id":"y","type":"outport"},{"id":"yd","type":"outport"},{"id":"yp","type":"outport"}],
+         "connections":[["u","y"],["u","d"],["d","yd"],["p","yp"]]}"#,
+    )
+    .unwrap();
+    let main = r#"#include <stdio.h>
+#include "s1.h"
+int main(void)
+{
+    unsigned long k;
+    s1_init();
+    for (k = 0; k < 3600000UL; ++k) {
+        s1_step();
+        if (k % 997 == 0) printf("%lu %.9g %.9g %.9g\n", k, (double)s1_Y.y, (double)s1_Y.yd, (double)s1_Y.yp);
+    }
+    return 0;
+}
+"#;
+    let run = |flags: &[&str], tag: &str| -> Option<Vec<Vec<f64>>> {
+        let exe = build_c(&m, tag, flags, Some(main))?;
+        let out = Command::new(&exe).output().unwrap();
+        assert!(out.status.success());
+        Some(String::from_utf8(out.stdout).unwrap().lines().map(|l| l.split(' ').map(|x| x.parse().unwrap()).collect()).collect())
+    };
+    let Some(double) = run(&[], "cg1_double") else { return };
+    let single = run(&["-DREAL_T=float"], "cg1_float").unwrap();
+    let tau = 2.0 * std::f64::consts::PI * 50.0;
+    let (mut worst_exact, mut worst_float) = (0.0f64, [0.0f64; 3]);
+    for (a, b) in double.iter().zip(&single) {
+        let t = a[0] * 0.001;
+        worst_exact = worst_exact.max((a[1] - (tau * t).sin()).abs());
+        if t >= 0.005 {
+            worst_exact = worst_exact.max((a[2] - (tau * (t - 0.005)).sin()).abs());
+        }
+        for c in 0..3 {
+            worst_float[c] = worst_float[c].max((a[c + 1] - b[c + 1]).abs());
+        }
+    }
+    assert!(worst_exact < 1e-9, "double build against the exact sine: {worst_exact}");
+    assert!(worst_float[0] < 1e-6 && worst_float[1] < 1e-6 && worst_float[2] == 0.0, "float against double: {worst_float:?}");
+}
+
+/// CG-2: the pulse's falling edge in C was one step late where rounding put t in the next
+/// period; now C counts edges as the simulator does.
+#[test]
+fn cg2_pulse_edges_match_the_simulator() {
+    for (period, duty, t_end) in [(0.1, 0.5, 3.0), (0.02, 0.25, 2.0), (0.03, 0.7, 2.0)] {
+        let m = parse_model(&format!(
+            r#"{{"name":"pulse","dt":0.001,"t_end":{t_end},"solver":"rk4",
+             "blocks":[{{"id":"p","type":"pulse","period":{period},"duty":{duty},"delay":0.0013}},{{"id":"i","type":"integrator"}},
+                       {{"id":"y","type":"outport"}},{{"id":"yi","type":"outport"}}],
+             "connections":[["p","y"],["p","i"],["i","yi"]]}}"#
+        ))
+        .unwrap();
+        check_sil(&m, &format!("cg2_{period}"));
+    }
+}
+
+/// Run the C harness of a model whose simulation fails; the C must stop in its fault state
+/// with this code, having printed only finite numbers.
+fn c_stops_with_fault(json: &str, tag: &str, code: u8) {
+    let m = parse_model(json).unwrap();
+    assert!(simulate(&m).is_err(), "{tag}: the simulation should fail too");
+    let Some(exe) = build_c(&m, tag, &[], None) else { return };
+    let out = Command::new(&exe).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{tag}: {err}");
+    assert!(err.contains(&format!("fault {code}")), "{tag}: {err}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.lines().skip(1).flat_map(|l| l.split(',')).all(|x| x.parse::<f64>().unwrap().is_finite()), "{tag}: {text}");
+}
+
+/// CG-3: a state that becomes NaN or infinite stops the model (it used to go on for ever with
+/// NaN, and a digital output wrote NaN as high).
+#[test]
+fn cg3_non_finite_state_enters_the_fault_state() {
+    c_stops_with_fault(
+        r#"{"name":"e1","dt":0.1,"t_end":100,"solver":"euler",
+         "blocks":[{"id":"u","type":"constant","value":1},{"id":"g","type":"transfer_fn","num":[1],"den":[0.001,1]},{"id":"y","type":"outport"}],
+         "connections":[["u","g"],["g","y"]]}"#,
+        "cg3",
+        1,
+    );
+}
+
+/// CG-4: a singular solve of the ROS2 step (an infinite Jacobian) is a fault, as in the
+/// simulator, instead of a silently skipped update.
+#[test]
+fn cg4_singular_ros2_step_enters_the_fault_state() {
+    c_stops_with_fault(
+        r#"{"name":"sing","dt":0.01,"t_end":1,"solver":"ros2",
+         "blocks":[{"id":"x","type":"integrator","x0":1e308},{"id":"k","type":"gain","k":10},{"id":"y","type":"outport"}],
+         "connections":[["x","k"],["k","x"],["x","y"]]}"#,
+        "cg4",
+        2,
+    );
+}
+
+/// SIM-4 in C: a network whose Newton iteration cannot succeed (a NaN input) ends the line
+/// search and enters the fault state, instead of spinning until the watchdog bites.
+#[test]
+fn sim4_failed_newton_enters_the_fault_state_in_c() {
+    c_stops_with_fault(
+        r#"{"name":"n","dt":0.001,"t_end":0.02,"solver":"rk4","blocks":[
+         {"id":"big","type":"constant","value":1e200},{"id":"g","type":"gain","k":1e200},{"id":"d","type":"sum","signs":"+-"},
+         {"id":"p0","type":"constant","value":1e6},{"id":"pp","type":"sum","signs":"++"},
+         {"id":"src","type":"SignalPressure"},{"id":"t1","type":"Tank"},{"id":"t2","type":"Tank"},
+         {"id":"o1","type":"Orifice"},{"id":"o2","type":"Orifice"},{"id":"q","type":"FlowSensor"},{"id":"s","type":"outport"}],
+         "connections":[["big","g"],["g","d:1"],["g","d:2"],["p0","pp:1"],["d","pp:2"],["pp","src"],["q","s"]],
+         "links":[["src.port_a","t1.port"],["src.port_b","o1.port_a"],["o1.port_b","o2.port_a"],["o2.port_b","q.port_a"],["q.port_b","t2.port"]]}"#,
+        "sim4",
+        3,
+    );
+}
+
+/// CG-5: the model's name cannot end a C comment and add code.
+#[test]
+fn cg5_model_name_stays_inside_comments() {
+    let mut m = parse_model(FIRST_ORDER).unwrap();
+    m.name = "x */ int injected(void) { return 1; } /*\nmore".into();
+    let target = serde_json::from_value(serde_json::json!({ "board": "nucleo_f446re" })).unwrap();
+    let board = generate(&Model { target: Some(target), ..m.clone() }).unwrap().files;
+    let mut seen = false;
+    for (name, body) in generate_c(&m).unwrap().files.into_iter().chain(board) {
+        if name.ends_with(".c") || name.ends_with(".h") {
+            assert!(!body.contains("*/ int injected"), "{name}");
+            seen |= body.contains("* / int injected");
+        }
+    }
+    assert!(seen);
+    check_sil(&m, "cg5");
+}
+
+/// CG-6: C keywords cannot name inports or outports, and a model named like another
+/// generated file or a standard header gets another file name.
+#[test]
+fn cg6_keywords_and_reserved_file_names() {
+    let kw = parse_model(
+        r#"{"name":"kw","dt":0.01,"t_end":0.02,"solver":"rk4",
+         "blocks":[{"id":"int","type":"inport","value":1},{"id":"double","type":"outport"}],"connections":[["int","double"]]}"#,
+    )
+    .unwrap();
+    let e = generate_c(&kw).unwrap_err();
+    assert!(e.contains("C keyword"), "{e}");
+    for (name, file) in [("main", "main_model.c"), ("Board", "Board_model.c"), ("math", "math_model.c")] {
+        let mut m = parse_model(FIRST_ORDER).unwrap();
+        m.name = name.into();
+        let files: Vec<String> = generate_c(&m).unwrap().files.into_iter().map(|f| f.0).collect();
+        assert!(files.contains(&file.to_string()) && files.contains(&"main.c".to_string()), "{files:?}");
+        check_sil(&m, &format!("cg6_{name}"));
+    }
+}
+
+/// GT-4: random parameters per block (seeded, so a failure can be repeated): the generated C
+/// must match the simulation for every draw, not only for the values of hand-written tests.
+#[test]
+fn gt4_generated_c_matches_simulation_with_random_parameters() {
+    // a small linear congruential generator: the same numbers on every platform
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn in_(&mut self, lo: f64, hi: f64) -> f64 {
+            let x = lo + (hi - lo) * self.next();
+            (x * 1e4).round() / 1e4 // short numbers, as a user would type them
+        }
+    }
+    for seed in 1..=4u64 {
+        let mut r = Rng(seed);
+        let dt = [0.001, 0.002, 0.005][seed as usize % 3];
+        let (lo, hi) = (r.in_(-2.0, 0.0), r.in_(0.1, 2.0));
+        let (dz0, dz1) = (r.in_(-1.0, 0.0), r.in_(0.0, 1.0));
+        let (off, on) = (r.in_(-1.0, 0.0), r.in_(0.0, 1.0));
+        let bp: Vec<f64> = {
+            let mut v = vec![r.in_(-3.0, -1.0)];
+            for _ in 0..4 {
+                let last = *v.last().unwrap();
+                v.push(last + r.in_(0.2, 1.5));
+            }
+            v
+        };
+        let table: Vec<f64> = (0..bp.len()).map(|_| r.in_(-2.0, 2.0)).collect();
+        let (wn, zeta) = (r.in_(1.0, 10.0), r.in_(0.2, 1.5));
+        let json = format!(
+            r#"{{"name":"random{seed}","dt":{dt},"t_end":3,"solver":"rk4",
+             "blocks":[
+              {{"id":"s","type":"sine","amplitude":{},"frequency":{},"phase":{},"bias":{}}},
+              {{"id":"p","type":"pulse","amplitude":{},"period":{},"duty":{},"delay":{}}},
+              {{"id":"st","type":"step","time":{},"before":{},"after":{}}},
+              {{"id":"rp","type":"ramp","slope":{},"start":{}}},
+              {{"id":"mix","type":"sum","signs":"++++"}},
+              {{"id":"sat","type":"saturation","lower":{lo},"upper":{hi}}},
+              {{"id":"dz","type":"dead_zone","start":{dz0},"end":{dz1}}},
+              {{"id":"rl","type":"relay","on_point":{on},"off_point":{off},"on_value":{},"off_value":{}}},
+              {{"id":"q","type":"quantizer","interval":{}}},
+              {{"id":"bl","type":"backlash","width":{}}},
+              {{"id":"rate","type":"rate_limiter","rising":{},"falling":{}}},
+              {{"id":"lut","type":"lookup1d","breakpoints":{bp:?},"table":{table:?}}},
+              {{"id":"tf","type":"transfer_fn","num":[{}],"den":[1,{},{}]}},
+              {{"id":"td","type":"transport_delay","delay":{}}},
+              {{"id":"pid","type":"pid","kp":{},"ki":{},"kd":{},"n":{}}},
+              {{"id":"y1","type":"outport"}},{{"id":"y2","type":"outport"}},{{"id":"y3","type":"outport"}},{{"id":"y4","type":"outport"}},
+              {{"id":"y5","type":"outport"}},{{"id":"y6","type":"outport"}},{{"id":"y7","type":"outport"}},{{"id":"y8","type":"outport"}},
+              {{"id":"y9","type":"outport"}},{{"id":"y10","type":"outport"}},{{"id":"y11","type":"outport"}}],
+             "connections":[["s","mix:1"],["p","mix:2"],["st","mix:3"],["rp","mix:4"],
+              ["mix","sat"],["mix","dz"],["mix","rl"],["mix","q"],["mix","bl"],["mix","rate"],["mix","lut"],["mix","tf"],["mix","td"],["mix","pid"],
+              ["sat","y1"],["dz","y2"],["rl","y3"],["q","y4"],["bl","y5"],["rate","y6"],["lut","y7"],["tf","y8"],["td","y9"],["pid","y10"],["p","y11"]]}}"#,
+            r.in_(0.1, 2.0), r.in_(0.2, 5.0), r.in_(0.0, 3.0), r.in_(-0.5, 0.5),
+            r.in_(0.1, 2.0), r.in_(0.03, 0.7), r.in_(0.05, 0.95), r.in_(0.0, 0.3),
+            r.in_(0.0, 2.0), r.in_(-1.0, 1.0), r.in_(-1.0, 1.0),
+            r.in_(-0.5, 0.5), r.in_(0.0, 1.0),
+            r.in_(0.5, 3.0), r.in_(-3.0, -0.5),
+            r.in_(0.05, 0.5),
+            r.in_(0.0, 0.8),
+            r.in_(0.5, 20.0), r.in_(-20.0, -0.5),
+            wn * wn, 2.0 * zeta * wn, wn * wn,
+            r.in_(dt, 0.3),
+            r.in_(0.0, 3.0), r.in_(0.0, 3.0), r.in_(0.0, 0.3), r.in_(5.0, 100.0),
+        );
+        check_sil(&parse_model(&json).unwrap(), &format!("gt4_seed{seed}"));
+    }
+}
+
+/// GA-1: the source blocks' computations (`numera_sim::sources`) and their C counterparts
+/// give the same bits for random arguments, edges included.
+#[test]
+fn ga1_source_helpers_agree_bit_for_bit() {
+    use numera_sim::sources::*;
+    let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok()) else {
+        assert!(std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler");
+        return;
+    };
+    let mut seed = 7u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    // (t, a, b, c, d): times near and far, some exactly on a pulse edge
+    let mut rows: Vec<[f64; 5]> = Vec::new();
+    for k in 0..2000 {
+        let (period, duty, delay) = (0.001 + next() * 2.0, next(), next() * 0.5);
+        let t = match k % 4 {
+            0 => pulse_edge_time((next() * 1e5) as i64, period, duty, delay),
+            1 => next() * 10.0,
+            2 => next() * 1e6,
+            _ => (k as f64) * 0.001,
+        };
+        rows.push([t, period, duty, delay, next() * 4.0 - 2.0]);
+    }
+    let list: String = rows.iter().map(|r| format!("{{ {:?}, {:?}, {:?}, {:?}, {:?} }},\n", r[0], r[1], r[2], r[3], r[4])).collect();
+    let src = format!(
+        "#include <stdio.h>\n#include <math.h>\n#ifdef __clang__\n#pragma STDC FP_CONTRACT OFF\n#endif\ntypedef double real_t;\n{C_PULSE}\nstatic const double R[][5] = {{\n{list}}};\n\
+         int main(void)\n{{\n    unsigned k;\n    for (k = 0; k < sizeof R / sizeof R[0]; ++k) {{\n\
+         const double t = R[k][0], a = R[k][1], b = R[k][2], c = R[k][3], d = R[k][4];\n\
+         printf(\"%.17g %.17g %.17g %.17g\\n\", (double)({}), (double)({}), (double)({}), (double)({}));\n    }}\n    return 0;\n}}\n",
+        c_step("c", "a", "d"),
+        c_ramp("d", "c"),
+        c_sine("d", "a", "b", "c"),
+        c_pulse("d", "a", "b", "c"),
+    );
+    let dir = std::env::temp_dir().join(format!("numera_ga1_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("h.c"), src).unwrap();
+    let st = Command::new(cc).args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2", "-o"]).arg(dir.join("h")).arg(dir.join("h.c")).arg("-lm").output().unwrap();
+    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    let out = String::from_utf8(Command::new(dir.join("h")).output().unwrap().stdout).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    for (r, line) in rows.iter().zip(out.lines()) {
+        let [t, a, b, c, d] = *r;
+        let got: Vec<f64> = line.split(' ').map(|x| x.parse().unwrap()).collect();
+        let want = [
+            if step_on(t, c) { d } else { a },
+            ramp(t, d, c),
+            sine(t, d, a, b, c),
+            if pulse_edges(t, a, b, c) % 2 == 1 { d } else { 0.0 },
+        ];
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.to_bits(), w.to_bits(), "t = {t:?} a = {a:?} b = {b:?} c = {c:?} d = {d:?}: C {got:?} against {want:?}");
+        }
+    }
 }

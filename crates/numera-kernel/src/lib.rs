@@ -770,12 +770,15 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             // kept as written: parameters may be expressions of workspace variables
             let mut model = lib::read_document(path).map_err(|e| format!("cannot open {path}: {e}"))?;
             check_shape(&model)?;
+            numera_sim::check_format_version(&model)?;
+            let unknown = numera_sim::unknown_keys(&model);
             let path = document_path(path);
             if !lib::is_block_path(&path) {
                 enter_folder_of(&path);
             }
             // library blocks: refresh their copies; a missing library leaves the copy in use
-            let warnings = if lib::uses_libraries(&model) { lib::link(&mut model, &lib::Libraries::for_model(Path::new(&path).parent())) } else { Vec::new() };
+            let mut warnings = if lib::uses_libraries(&model) { lib::link(&mut model, &lib::Libraries::for_model(Path::new(&path).parent())) } else { Vec::new() };
+            warnings.extend(unknown);
             Ok(json!({ "path": path, "model": model, "warnings": warnings }))
         }
         "save_model" => {
@@ -1467,7 +1470,8 @@ fn tuning_json(session: &tuning::Session, model: &TuningInfo) -> Json {
         tuning::Status::Lost => "lost",
         tuning::Status::Ended => "ended",
     };
-    json!({ "status": status, "error": s.error, "restarts": s.restarts, "period": s.period, "time": s.t.back(), "parameters": parameters })
+    let fault = s.fault.map(|(code, step)| numera_sim::firmware::fault_text(code, step as f64 * model.dt));
+    json!({ "status": status, "error": s.error, "restarts": s.restarts, "fault": fault, "period": s.period, "time": s.t.back(), "parameters": parameters })
 }
 
 /// The watched signals of the last `window` seconds: a plot for every scope and for all
@@ -1920,7 +1924,10 @@ mod tests {
         let p = std::env::temp_dir().join(format!("numera_kernel_{}.nsim", std::process::id()));
         let p = p.to_str().unwrap();
         k.handle("save_model", &json!({ "path": p, "model": model })).unwrap();
-        let again = k.handle("open_model", &json!({ "path": p })).unwrap();
+        let mut again = k.handle("open_model", &json!({ "path": p })).unwrap();
+        // saved with the version of the file format
+        assert_eq!(again["model"]["format_version"], numera_sim::FORMAT_VERSION);
+        again["model"].as_object_mut().unwrap().remove("format_version");
         assert_eq!(again["model"], model);
         let _ = std::fs::remove_file(p);
         let mut bad = model.clone();

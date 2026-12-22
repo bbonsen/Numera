@@ -238,7 +238,19 @@ Boards: `nucleo_f446re`, `stm32f4discovery`, `raspberry_pi_4` and `desktop`. Blo
 `spi_read`, `spi_write`. In simulation a hardware input gives its `value`, or with
 `sim_input` the signal wired to it, such as a model of the motor; that part of the diagram is left
 out of the firmware. Outputs have a `safe` value for start-up and faults. `"precision": "single"`
-in the target computes in 32-bit floats, which the chip does in hardware. `src/user.c` holds your
+in the target computes in 32-bit floats, which the chip does in hardware; time stays a 64-bit
+number, so sources and delays do not drift over long runs. With `"adc": true` an `analog_in` with
+`sim_input` measures in simulation as the board does (clipped to 0..3.3 V and rounded to 12-bit
+steps), and a `pwm_out` duty cycle is clipped to 0..1 in simulation as on the board.
+
+**Fault state.** When a state or an output of the model becomes NaN or infinite, the implicit
+solver's matrix is singular, or a physical network cannot be solved, the generated step sets
+`<model>_fault` (codes `<MODEL>_FAULT_NOT_FINITE` 1, `_SINGULAR` 2, `_NEWTON` 3) and does nothing
+more until `<model>_init()`. The board program then calls `board_safe_outputs()` (a weak function:
+define your own to replace it) and stops stepping; live tuning reports the fault (`numera tune`
+and the editor show it), and the watchdog stays fed. The desktop program prints the fault and
+exits with code 3; its library has `<model>_lib_fault()`. The simulator ends with an error in the
+same cases. `src/user.c` holds your
 own code and is never overwritten. The projects are built and tested against simulated registers;
 they have not been run on real boards yet.
 
@@ -376,6 +388,9 @@ In the desktop app (or `numera web`), **Open…** a `.nsim` file or press **New 
 edit it graphically: drag blocks from the palette, drag from an output port to an input port
 to wire them, double-click a subsystem or a chart to open it, then **▶ Simulate** or **Generate C**.
 Model files are JSON inside; older `.nmodel.json` files still open, and saving one offers `.nsim`.
+Saving writes `"format_version": 1`; a file from a newer Numera is refused with a message rather
+than read wrongly, and opening a model (or `numera sim`) warns about every key that Numera does not
+know, such as a misspelled parameter.
 
 A model file looks like this (`pos` is only used by the editor):
 
@@ -395,7 +410,7 @@ A model file looks like this (`pos` is only used by the editor):
 |---|---|
 | `solver` | `rk4` (default), `euler`, `dopri45` (alias `ode45`); for stiff systems `rosenbrock` (alias `ode23s`, order 2, loose tolerances) or `rodas4` (alias `rodas`, order 4, tight tolerances) |
 | `dt` | Fixed step (and firmware sample time); for adaptive solvers the output interval. Also the default sample time `ts` of discrete blocks |
-| `rtol`, `atol`, `max_step` | Error control of the adaptive solvers (defaults 1e-6, 1e-8, `t_end/10`). The stiff solvers also shorten their steps automatically when values between steps (output points, event times) would be less accurate than the tolerance |
+| `rtol`, `atol`, `max_step` | Error control of the adaptive solvers (defaults 1e-6, 1e-8, `t_end/50`, and with zero crossings to watch at most 1/8 of the period of every sine source, so that no crossing is stepped over). The stiff solvers also shorten their steps automatically when values between steps (output points, event times) would be less accurate than the tolerance |
 
 Drag a segment of a wire to route it your way (**Automatic route** in its properties undoes
 that), click a wire to give it a label, and double-click the background (or use **Text label** in

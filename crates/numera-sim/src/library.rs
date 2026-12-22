@@ -540,7 +540,14 @@ pub fn write_document(path: &str, doc: &Json) -> Result<(), String> {
             }
             write_json(p, &lib)
         }
-        (file, None) => write_json(Path::new(file), doc),
+        (file, None) => {
+            // models (not block definitions) say which version of the format they are in
+            let mut doc = doc.clone();
+            if let Some(obj) = doc.as_object_mut().filter(|o| !o.contains_key("mask")) {
+                obj.insert("format_version".into(), json!(crate::FORMAT_VERSION));
+            }
+            write_json(Path::new(file), &doc)
+        }
     }
 }
 

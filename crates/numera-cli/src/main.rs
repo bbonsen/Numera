@@ -332,7 +332,18 @@ fn export_notebook(path: &Path, out: Option<String>, include_code: bool, templat
     Ok(())
 }
 
+/// Warn about keys of a model file that Numera does not know (a misspelling, say).
+fn warn_unknown_keys(path: &str) {
+    let text = if path.trim_start().starts_with('{') { Some(path.to_string()) } else { std::fs::read_to_string(path).ok() };
+    if let Some(json) = text.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+        for w in numera_sim::unknown_keys(&json) {
+            eprintln!("warning: {w}");
+        }
+    }
+}
+
 fn run_sim(path: &str, csv: Option<String>, plot: Option<String>) -> Result<(), String> {
+    warn_unknown_keys(path);
     let model = numera_sim::load_model(path)?;
     let r = numera_sim::simulate(&model)?;
     for line in numera_sim::save_logged(&model, &r, None)? {
@@ -368,6 +379,7 @@ fn run_sim(path: &str, csv: Option<String>, plot: Option<String>) -> Result<(), 
 }
 
 fn run_codegen(path: &str, dir: String) -> Result<(), String> {
+    warn_unknown_keys(path);
     let model = numera_sim::load_model(path)?;
     let code = numera_sim::generate(&model)?;
     for p in code.write_to(Path::new(&dir))? {
@@ -462,6 +474,9 @@ fn run_tune(path: &str, args: &[String]) -> Result<(), String> {
         let s = session.state();
         if s.restarts != restarts {
             return Err("the board restarted".into());
+        }
+        if let Some((code, step)) = s.fault {
+            return Err(numera_sim::firmware::fault_text(code, step as f64 * info.dt));
         }
         for (t, row) in s.t.iter().zip(&s.data).filter(|(t, _)| **t > last && **t - start <= seconds) {
             let row: Vec<String> = row.iter().map(|x| x.to_string()).collect();

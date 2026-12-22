@@ -45,10 +45,37 @@ pub fn generate(model: &Model) -> Result<GeneratedCode, String> {
     if model.target.is_some() { crate::firmware::generate_project(model) } else { generate_c(model) }
 }
 
-/// The C name of a model: its name with other characters replaced by `_`.
+/// The C name of a model: its name with other characters replaced by `_`. It also names the
+/// files `<name>.c` and `<name>.h`, so a name that is one of the other generated files or a
+/// standard header (`main`, `board`, `math`, …; any case, for file systems that ignore it)
+/// gets `_model` added.
 pub fn c_name(model: &Model) -> String {
     let name: String = model.name.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' }).collect();
-    if name.is_empty() || name.starts_with(|ch: char| ch.is_ascii_digit()) { format!("m_{name}") } else { name }
+    let name = if name.is_empty() || name.starts_with(|ch: char| ch.is_ascii_digit()) { format!("m_{name}") } else { name };
+    if RESERVED_FILES.contains(&name.to_ascii_lowercase().as_str()) || C_KEYWORDS.contains(&name.as_str()) {
+        format!("{name}_model")
+    } else {
+        name
+    }
+}
+
+/// Names of other files in generated projects and of headers they include.
+const RESERVED_FILES: &[&str] = &[
+    "main", "board", "bus", "can", "link", "platform", "serial", "startup", "tuning", "user", "lib", "math", "string", "stdio",
+    "stdlib", "stdint", "stddef", "errno", "fcntl", "signal", "time", "sched", "termios", "unistd", "windows", "mmsystem", "netdb",
+];
+
+/// The keywords of C (C99 and C11), which cannot name a field of the input or output structs.
+pub(crate) const C_KEYWORDS: &[&str] = &[
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for",
+    "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct",
+    "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool", "_Complex", "_Imaginary", "_Alignas",
+    "_Alignof", "_Atomic", "_Generic", "_Noreturn", "_Static_assert", "_Thread_local", "real_t",
+];
+
+/// Text for a C comment: no `*/` that would end it early, and no line breaks.
+pub(crate) fn c_comment(text: &str) -> String {
+    text.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect::<String>().replace("*/", "* /").replace("/*", "/ *")
 }
 
 pub(crate) fn c_num(v: f64) -> String {
@@ -90,14 +117,14 @@ fn lin(terms: impl Iterator<Item = (f64, String)>) -> String {
 
 const HELPERS_LOOKUP: &str = r#"/* Lookup tables: region of x among the bounds B, then the table indices and weight in that
  * region (kind 0: linear, clipped; 1: linear, extrapolated; 2: nearest; 3: previous). */
-static int nm_region(real_t x, const real_t *B, int nb)
+static int nm_region(double x, const real_t *B, int nb)
 {
     int r = 0;
     while (r < nb && x >= B[r]) ++r;
     return r;
 }
 
-static void nm_weights(real_t x, const real_t *bp, int n, int kind, int r, int *j0, int *j1, real_t *w)
+static void nm_weights(double x, const real_t *bp, int n, int kind, int r, int *j0, int *j1, real_t *w)
 {
     int j;
     if (kind == 0) {
@@ -110,10 +137,10 @@ static void nm_weights(real_t x, const real_t *bp, int n, int kind, int r, int *
         *j0 = r; *j1 = r; *w = 0.0; return;
     }
     *j0 = j; *j1 = j + 1;
-    *w = (x - bp[j]) / (bp[j + 1] - bp[j]);
+    *w = (real_t)((x - bp[j]) / (bp[j + 1] - bp[j]));
 }
 
-static real_t nm_lookup1(real_t x, const real_t *bp, int n, const real_t *B, int nb, int kind, const real_t *T)
+static real_t nm_lookup1(double x, const real_t *bp, int n, const real_t *B, int nb, int kind, const real_t *T)
 {
     int j0, j1;
     real_t w;
@@ -121,7 +148,7 @@ static real_t nm_lookup1(real_t x, const real_t *bp, int n, const real_t *B, int
     return T[j0] + w * (T[j1] - T[j0]);
 }
 
-static real_t nm_lookup2(real_t xr, real_t xc, const real_t *rbp, int nr, const real_t *RB, int nrb,
+static real_t nm_lookup2(double xr, double xc, const real_t *rbp, int nr, const real_t *RB, int nrb,
                          const real_t *cbp, int nc, const real_t *CB, int ncb, int kind, const real_t *T)
 {
     int r0, r1, c0, c1;
@@ -134,15 +161,7 @@ static real_t nm_lookup2(real_t xr, real_t xc, const real_t *rbp, int nr, const 
 }
 "#;
 
-const HELPER_PULSE: &str = r#"static real_t nm_pulse(real_t t, real_t amplitude, real_t period, real_t duty, real_t delay)
-{
-    real_t q, r;
-    if (t < delay) return 0.0;
-    q = floor((t - delay) / period);
-    r = (t - delay) - q * period;
-    return r >= duty * period ? 0.0 : amplitude;
-}
-"#;
+const HELPER_PULSE: &str = crate::sources::C_PULSE;
 
 /// For physical networks: as `lu_solve`, `powi` and `signum` in the simulator.
 const HELPERS_NET: &str = r#"static int nm_lu(int n, real_t *m, real_t *r)
@@ -211,15 +230,15 @@ const HELPER_RATE: &str = r#"static real_t nm_rate(real_t prev, real_t u, real_t
 }
 "#;
 
-const HELPER_DELAY: &str = r#"static real_t nm_delay(real_t s, const real_t *buf, int n, real_t dt, real_t initial)
+const HELPER_DELAY: &str = r#"static real_t nm_delay(double s, const real_t *buf, int n, double dt, real_t initial)
 {
-    real_t p, f;
+    double p, f;
     long long j;
     if (s < 0.0) return initial;
     p = s / dt;
     j = (long long)floor(p);
-    f = p - (real_t)j;
-    return buf[j % n] + f * (buf[(j + 1) % n] - buf[j % n]);
+    f = p - (double)j;
+    return buf[j % n] + (real_t)f * (buf[(j + 1) % n] - buf[j % n]);
 }
 "#;
 
@@ -404,6 +423,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     };
     let inports = port(true);
     let outports = port(false);
+    if let Some((_, id, _)) = inports.iter().chain(&outports).find(|(_, id, _)| C_KEYWORDS.contains(id)) {
+        return Err(format!("{id}: an inport or outport becomes a field in C, and `{id}` is a C keyword: give the block another name"));
+    }
     let field = |id: &str, w: usize| if w == 1 { format!("real_t {id};") } else { format!("real_t {id}[{w}];") };
     let elem = |id: &str, w: usize, k: usize| if w == 1 { id.to_string() } else { format!("{id}[{k}]") };
     let has_discrete = div.iter().any(|d| *d > 0) || model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Merge { .. }));
@@ -444,7 +466,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
 
     // ---------- header ----------
     let mut h = String::new();
-    let _ = writeln!(h, "/* Generated by Numera from model \"{}\". Do not edit by hand. */", model.name);
+    let _ = writeln!(h, "/* Generated by Numera from model \"{}\". Do not edit by hand. */", c_comment(&model.name));
     let _ = writeln!(h, "#ifndef {up}_H\n#define {up}_H\n");
     let _ = writeln!(h, "#ifndef REAL_T\n#define REAL_T double\n#endif\ntypedef REAL_T real_t;\n");
     let _ = writeln!(h, "/** Sample time in seconds: call {name}_step() at this period. */");
@@ -487,12 +509,22 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     }
     let _ = writeln!(h, "/** Resets the states and sets the inputs to the model's inport values. */");
     let _ = writeln!(h, "void {name}_init(void);\nvoid {name}_step(void);\n");
+    let _ = writeln!(
+        h,
+        "/** 0, or why the model stopped: once it is set, {name}_step() does nothing until\n \
+         * {name}_init(), and a board program puts its outputs in their safe state. */\n\
+         extern int {name}_fault;\n\
+         #define {up}_FAULT_NOT_FINITE 1  /* a state or an output became NaN or infinite */\n\
+         #define {up}_FAULT_SINGULAR 2    /* the implicit solver's matrix is singular */\n\
+         #define {up}_FAULT_NEWTON 3      /* a physical network's equations could not be solved */\n"
+    );
     let _ = writeln!(h, "#endif /* {up}_H */");
 
     // ---------- source ----------
     let mut s = String::new();
-    let _ = writeln!(s, "/* Generated by Numera from model \"{}\". Do not edit by hand. */", model.name);
+    let _ = writeln!(s, "/* Generated by Numera from model \"{}\". Do not edit by hand. */", c_comment(&model.name));
     let _ = writeln!(s, "#include \"{name}.h\"\n#include <math.h>\n#include <string.h>\n");
+    let _ = writeln!(s, "int {name}_fault;\n#define NM_FAIL(code) do {{ if (!{name}_fault) {name}_fault = (code); }} while (0)  /* the first fault counts */\n");
     // no fused multiply-adds: the same roundings as the simulator (GCC does not fuse in
     // ISO C mode, and warns about the pragma)
     let _ = writeln!(s, "#ifdef __clang__\n#pragma STDC FP_CONTRACT OFF\n#endif\n");
@@ -532,6 +564,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         if let BlockKind::TransportDelay { delay, .. } | BlockKind::VariableDelay { max_delay: delay, .. } = b.kind {
             let _ = writeln!(s, "static real_t TD{i}[{}][{}];  /* {}: input samples */", c.width(i), delay_len(delay, model.dt), b.id);
         }
+        if let BlockKind::Derivative { .. } = b.kind {
+            let _ = writeln!(s, "static double DTM{i}[{}];  /* {}: time of the last input (double, also on single-precision boards) */", c.width(i), b.id);
+        }
     }
     // lookup-table data
     for (i, b) in model.blocks.iter().enumerate() {
@@ -560,7 +595,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
 
     // outputs()
     let _ = writeln!(s, "/* Block outputs. `major` is 1 once per step: sample hits, relay switching and backlash happen then. */");
-    let _ = writeln!(s, "static void outputs(real_t t, const real_t *x, real_t *y, int major)\n{{");
+    let _ = writeln!(s, "static void outputs(double t, const real_t *x, real_t *y, int major)\n{{");
     let _ = writeln!(s, "    (void)t; (void)x; (void)major;");
     // the end of the condition around the previous block of a conditional subsystem
     let mut close: Option<(usize, String)> = None;
@@ -854,21 +889,15 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let mi = c.mode_offset[i] + k * c.modes_per_elem[i];
             let expr = match &b.kind {
                 BlockKind::Constant { value } => par.element("value", value, k),
-                BlockKind::Step { time, before, after } => format!("(t >= {} ? {} : {})", par.one("time", *time), par.one("after", *after), par.one("before", *before)),
+                // the source blocks' C comes with their simulation code (`crate::sources`)
+                BlockKind::Step { time, before, after } => crate::sources::c_step(&par.one("time", *time), &par.one("before", *before), &par.one("after", *after)),
                 BlockKind::Pulse { amplitude, period, duty, delay } => {
-                    format!(
-                        "nm_pulse(t, {}, {}, {}, {})",
-                        par.one("amplitude", *amplitude),
-                        par.one("period", *period),
-                        par.one("duty", *duty),
-                        par.one("delay", *delay)
-                    )
+                    crate::sources::c_pulse(&par.one("amplitude", *amplitude), &par.one("period", *period), &par.one("duty", *duty), &par.one("delay", *delay))
                 }
-                BlockKind::Sine { amplitude, frequency, phase, bias } => format!(
-                    "{} + {} * sin(2.0 * 3.14159265358979323846 * {} * t + {})",
-                    par.one("bias", *bias), par.one("amplitude", *amplitude), par.one("frequency", *frequency), par.one("phase", *phase)
-                ),
-                BlockKind::Ramp { slope, start } => format!("(t >= {st} ? {} * (t - {st}) : 0.0)", par.one("slope", *slope), st = par.one("start", *start)),
+                BlockKind::Sine { amplitude, frequency, phase, bias } => {
+                    crate::sources::c_sine(&par.one("amplitude", *amplitude), &par.one("frequency", *frequency), &par.one("phase", *phase), &par.one("bias", *bias))
+                }
+                BlockKind::Ramp { slope, start } => crate::sources::c_ramp(&par.one("slope", *slope), &par.one("start", *start)),
                 BlockKind::Inport { .. } => format!("{name}_U.{}", elem(&b.id, w, k)),
                 BlockKind::Gain { k: g } => format!("{} * {}", par.element("k", g, k), u(0, k)),
                 BlockKind::Sum { signs } => signs
@@ -980,7 +1009,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 ),
                 BlockKind::Derivative { .. } => {
                     let j = od + 3 * k;
-                    format!("(isnan(XD[{t0}]) ? 0.0 : (t > XD[{t0}] ? ({u} - XD[{j}]) / (t - XD[{t0}]) : XD[{d0}]))", t0 = j + 1, d0 = j + 2, u = u(0, k))
+                    format!("(isnan(DTM{i}[{k}]) ? 0.0 : (t > DTM{i}[{k}] ? ({u} - XD[{j}]) / (t - DTM{i}[{k}]) : XD[{d0}]))", d0 = j + 2, u = u(0, k))
                 }
                 BlockKind::TransportDelay { delay, initial } => format!(
                     "nm_delay(t - {}, TD{i}[{k}], {}, {up}_DT, {})",
@@ -1090,7 +1119,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     let x0 = c.initial_state();
     let xd0 = c.initial_discrete_state();
     let _ = writeln!(s, "void {name}_init(void)\n{{");
-    let _ = writeln!(s, "    K = 0;");
+    let _ = writeln!(s, "    K = 0;\n    {name}_fault = 0;");
     // inputs start at the model's inport values
     for (i, id, w) in &inports {
         if let BlockKind::Inport { value } = &model.blocks[*i].kind {
@@ -1157,6 +1186,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         if matches!(b.kind, BlockKind::TransportDelay { .. } | BlockKind::VariableDelay { .. }) {
             let _ = writeln!(s, "    memset(TD{i}, 0, sizeof TD{i});");
         }
+        if let BlockKind::Derivative { .. } = b.kind {
+            let _ = writeln!(s, "    {{ int j; for (j = 0; j < {}; ++j) DTM{i}[j] = NAN; }}", c.width(i));
+        }
     }
     if !nets.is_empty() {
         let rs0 = c.initial_run_state();
@@ -1183,8 +1215,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     // step
     let _ = writeln!(s, "/* Computes outputs at the current time, then advances the states by one step. */");
     let _ = writeln!(s, "void {name}_step(void)\n{{");
-    let _ = writeln!(s, "    const real_t dt = {up}_DT;\n    const real_t t = (real_t)K * dt;");
+    let _ = writeln!(s, "    const real_t dt = {up}_DT;\n    const double t = (double)K * {up}_DT;  /* time in double also on single-precision boards */");
     let _ = writeln!(s, "    real_t y[NY_ALLOC] = {{0}};\n    real_t k1[NX_ALLOC];\n    int i;\n    (void)i; (void)k1; (void)dt;");
+    let _ = writeln!(s, "    if ({name}_fault) return;  /* stopped: see {name}_fault */");
     let _ = writeln!(s, "    outputs(t, X, y, 1);");
     let updates: Vec<&(usize, &crate::physical::Network)> = nets.iter().filter(|(_, n)| n.c_has_update()).collect();
     if !resets.is_empty() || !group_resets.is_empty() || !updates.is_empty() {
@@ -1262,9 +1295,8 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 let j = c.dstate_offset[i] + 3 * k;
                 let _ = writeln!(
                     s,
-                    "    if (!isnan(XD[{t0}]) && t > XD[{t0}]) {{ XD[{d0}] = ({u} - XD[{j}]) / (t - XD[{t0}]); }} XD[{j}] = {u}; XD[{t0}] = t;  /* {} */",
+                    "    if (!isnan(DTM{i}[{k}]) && t > DTM{i}[{k}]) {{ XD[{d0}] = ({u} - XD[{j}]) / (t - DTM{i}[{k}]); }} XD[{j}] = {u}; DTM{i}[{k}] = t;  /* {} */",
                     b.id,
-                    t0 = j + 1,
                     d0 = j + 2,
                     u = format!("y[{}]", c.in_idx(i, 0, k))
                 );
@@ -1360,22 +1392,37 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let _ = writeln!(s, "        for (i = 0; i < NX; ++i) r1[i] = k1[i];\n        memcpy(Wc, W, sizeof W);");
             let _ = writeln!(s, "        if (nm_lu(NX, Wc, r1)) {{");
             let _ = writeln!(s, "            for (i = 0; i < NX; ++i) xt[i] = X[i] + dt * r1[i];");
-            let _ = writeln!(s, "            outputs(t + dt, xt, y, 0); derivatives(xt, y, fp);");
+            let _ = writeln!(s, "            outputs(t + {up}_DT, xt, y, 0); derivatives(xt, y, fp);");
             let _ = writeln!(s, "            for (i = 0; i < NX; ++i) r2[i] = fp[i] - 2.0 * r1[i];\n            memcpy(Wc, W, sizeof W);");
-            let _ = writeln!(s, "            if (nm_lu(NX, Wc, r2)) for (i = 0; i < NX; ++i) X[i] = X[i] + dt * (1.5 * r1[i] + 0.5 * r2[i]);\n        }}\n    }}");
+            let _ = writeln!(s, "            if (nm_lu(NX, Wc, r2)) for (i = 0; i < NX; ++i) X[i] = X[i] + dt * (1.5 * r1[i] + 0.5 * r2[i]);");
+            let _ = writeln!(s, "            else NM_FAIL({up}_FAULT_SINGULAR);\n        }} else NM_FAIL({up}_FAULT_SINGULAR);\n    }}");
         }
         _ => {
             let _ = writeln!(s, "    {{\n        real_t k2[NX_ALLOC], k3[NX_ALLOC], k4[NX_ALLOC], xt[NX_ALLOC];");
             let _ = writeln!(s, "        for (i = 0; i < NX; ++i) xt[i] = X[i] + 0.5 * dt * k1[i];");
-            let _ = writeln!(s, "        outputs(t + 0.5 * dt, xt, y, 0); derivatives(xt, y, k2);");
+            let _ = writeln!(s, "        outputs(t + 0.5 * {up}_DT, xt, y, 0); derivatives(xt, y, k2);");
             let _ = writeln!(s, "        for (i = 0; i < NX; ++i) xt[i] = X[i] + 0.5 * dt * k2[i];");
-            let _ = writeln!(s, "        outputs(t + 0.5 * dt, xt, y, 0); derivatives(xt, y, k3);");
+            let _ = writeln!(s, "        outputs(t + 0.5 * {up}_DT, xt, y, 0); derivatives(xt, y, k3);");
             let _ = writeln!(s, "        for (i = 0; i < NX; ++i) xt[i] = X[i] + dt * k3[i];");
-            let _ = writeln!(s, "        outputs(t + dt, xt, y, 0); derivatives(xt, y, k4);");
+            let _ = writeln!(s, "        outputs(t + {up}_DT, xt, y, 0); derivatives(xt, y, k4);");
             let _ = writeln!(s, "        for (i = 0; i < NX; ++i) X[i] += dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);\n    }}");
         }
     }
     let _ = write!(s, "{}", clamp_c(&c, "    "));
+    // the fault state: a state or an output that is not a finite number stops the model
+    // (as the simulator's error), so that no NaN reaches an output pin
+    let mut finite: Vec<String> = Vec::new();
+    if nx > 0 {
+        finite.push("for (i = 0; i < NX; ++i) if (!isfinite(X[i])) NM_FAIL({up}_FAULT_NOT_FINITE);".replace("{up}", &up));
+    }
+    for (_, id, w) in &outports {
+        for k in 0..*w {
+            finite.push(format!("if (!isfinite({name}_Y.{})) NM_FAIL({up}_FAULT_NOT_FINITE);", elem(id, *w, k)));
+        }
+    }
+    for line in finite {
+        let _ = writeln!(s, "    {line}");
+    }
     let _ = writeln!(s, "    ++K;\n}}");
     let mut s = insert_helpers(s);
     // the same for other values of the parameters
@@ -1414,6 +1461,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     let _ = writeln!(m, "int main(void)\n{{\n    unsigned long k, n = {};\n    {name}_init();", c.n_steps());
     let _ = writeln!(m, "    printf(\"t{}\\n\");", cols.iter().map(|(l, _)| format!(",{l}")).collect::<String>());
     let _ = writeln!(m, "    for (k = 0; k < n; ++k) {{\n        {name}_step();");
+    let _ = writeln!(m, "        if ({name}_fault) {{\n            fprintf(stderr, \"fault %d at step %lu\\n\", {name}_fault, k);\n            return 2;\n        }}");
     let fmt: String = cols.iter().map(|_| ",%.17g").collect();
     let args: String = cols.iter().map(|(_, e)| format!(", (double){name}_Y.{e}")).collect();
     let _ = writeln!(m, "        printf(\"%.17g{fmt}\\n\", (double)k * {up}_DT{args});\n    }}\n    return 0;\n}}");
