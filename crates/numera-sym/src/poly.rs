@@ -357,6 +357,13 @@ pub fn factor_squarefree(p: &UPoly) -> Vec<UPoly> {
         out.push(UPoly::linear(Num::ONE, Num::ZERO));
         q = UPoly::new(q.0[1..].to_vec());
     }
+    // Berlekamp–Zassenhaus; the numeric searches below are the fallback
+    if q.deg() >= 2 {
+        if let Some(fs) = crate::zassenhaus::factor(&q) {
+            out.extend(fs.into_iter().map(|f| f.primitive().1));
+            return out;
+        }
+    }
     // rational roots p/s with s | lc, found numerically and checked exactly
     let lc_divs = divisors(&q.lc().numer());
     let mut changed = true;

@@ -44,6 +44,7 @@ pub mod rewrite;
 pub mod solve;
 pub mod special;
 pub mod transform;
+mod zassenhaus;
 
 pub use algebra::{cancel, coeffs, collect, expand, expand_poly, numden, simplify, subs, subs_many};
 pub use calculus::{diff, integrate, taylor};

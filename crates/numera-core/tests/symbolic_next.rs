@@ -132,3 +132,24 @@ fn bessel_and_sine_integral_functions() {
     assert_eq!(ans(&mut it, "ilaplace(laplace(cosint(t)))"), "cosint(t)");
     assert_eq!(ans(&mut it, "laplace(t*besselj(0, t))"), "s/(s^2 + 1)^(3/2)");
 }
+
+#[test]
+fn factoring_with_coefficients_beyond_machine_words() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms x y");
+    assert_eq!(
+        ans(&mut it, "factor(expand(str2sym('(123456789012345678901*x^3 + 98765432109876543210*x + 7)*(31415926535897932384*x^2 - 27182818284590452353)')))"),
+        "(31415926535897932384*x^2 - 27182818284590452353)*(123456789012345678901*x^3 + 98765432109876543210*x + 7)"
+    );
+    assert_eq!(
+        ans(&mut it, "factor(expand(str2sym('(100000000000000000039*x^4 + x + 1)*(x^5 - 99999999999999999989*x + 3)*(2*x^3 + 5)')))"),
+        "(100000000000000000039*x^4 + x + 1)*(x^5 - 99999999999999999989*x + 3)*(2*x^3 + 5)"
+    );
+    // irreducible over the rationals, though it splits modulo every prime
+    assert_eq!(ans(&mut it, "factor(x^4 - 10*x^2 + 1)"), "x^4 - 10*x^2 + 1");
+    // 15-digit coefficients in two variables (Hensel lifting over a univariate image)
+    assert_eq!(
+        ans(&mut it, "factor(expand((123456789012345*x^2*y + 98765432109876*y^3 + 1)*(987654321098765*x*y^2 - 123456789012345*x^3 + 7)))"),
+        "-(123456789012345*x^3 - 987654321098765*x*y^2 - 7)*(123456789012345*x^2*y + 98765432109876*y^3 + 1)"
+    );
+}
