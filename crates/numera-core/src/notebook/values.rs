@@ -750,6 +750,10 @@ impl Interpreter {
     /// How a result `name = …` is shown: as text, or with `typeset on` as a typeset formula
     /// (then the text is empty). Values that cannot be typeset are always shown as text.
     pub(crate) fn display_result(&mut self, name: &str, v: &Value) -> String {
+        // an object whose class has a disp method shows itself
+        if let Some(r) = self.display_object(name, v) {
+            return r.err().map(|e| format!("{e}\n")).unwrap_or_default();
+        }
         if self.typeset_results {
             if let Ok(tex) = value_latex(v) {
                 self.push_formula(format!("{} = {tex}", name_latex(name)));

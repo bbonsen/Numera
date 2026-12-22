@@ -186,6 +186,34 @@ m('pump') = 12;
 m('fan') = 3;
 keys(m)                 % sorted: {'fan', 'pump'}
 isKey(m, 'valve')</pre>
+<h3>Classes</h3>
+<p>A file <code>Point.m</code> that starts with <code>classdef</code> defines the class
+<code>Point</code> (code you run can define one too). Objects of a value class are copied like
+numbers; a class that starts <code>classdef Name &lt; handle</code> gives shared objects, so a
+method can change them. Methods are called as <code>p.norm()</code> or <code>norm(p)</code>;
+methods named <code>plus</code>, <code>minus</code>, <code>mtimes</code>, <code>eq</code>, … define
+the operators, and a <code>disp</code> method how the object is shown. Also supported:
+<code>methods (Static)</code> (<code>Point.origin()</code>), <code>properties (Constant)</code>, and
+properties and methods inherited from another class (<code>classdef Point3 &lt; Point</code>). Not
+yet: calling the superclass constructor, property attributes and validation, <code>get.</code>/<code>set.</code>
+methods, events, enumerations and arrays of objects.</p>
+<pre>classdef Point
+  properties
+    x = 0
+    y = 0
+  end
+  methods
+    function obj = Point(x, y)
+      if nargin > 0, obj.x = x; obj.y = y; end
+    end
+    function d = norm(obj)
+      d = hypot(obj.x, obj.y);
+    end
+    function r = plus(a, b)
+      r = Point(a.x + b.x, a.y + b.y);
+    end
+  end
+end</pre>
 <h3>Name-value arguments</h3>
 <pre class="ex">function r = area_of(w, varargin)
   p = inputParser;

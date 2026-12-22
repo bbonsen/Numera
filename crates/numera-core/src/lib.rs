@@ -26,6 +26,7 @@ mod everyday;
 mod everyday_numeric;
 mod everyday_data;
 mod int64;
+mod classes;
 pub mod unparse;
 pub mod fileio;
 pub mod interp;

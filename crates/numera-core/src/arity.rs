@@ -119,6 +119,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "typeset" => 1,
         // cell2struct(c, fields, dim)
         "cell2struct" => 3,
+        // classdef: properties(obj), methods(obj), ismethod(obj, name), isprop(obj, name)
+        "properties" | "methods" => 1,
+        "ismethod" | "isprop" => 2,
         // units: unit("km/h"), convert(x, "m/s"), unitof(x), isquantity(x)
         "unit" | "unitof" | "isquantity" => 1,
         "convert" => 2,

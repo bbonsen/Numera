@@ -473,6 +473,7 @@ impl CTranslator<'_> {
                 StmtKind::Unwind(..) => return self.err("unwind_protect"),
                 StmtKind::Return => return self.err("return"),
                 StmtKind::Function(_) => return self.err("a function definition"),
+                StmtKind::Classdef(_) => return self.err("a classdef"),
             }
         }
         Ok(())

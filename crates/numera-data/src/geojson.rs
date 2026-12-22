@@ -117,7 +117,7 @@ pub fn parse(text: &str) -> std::result::Result<Value, String> {
         };
         elems.push(vec![Value::Str(ty), Value::Num(Matrix::row_vec(lat)), Value::Num(Matrix::row_vec(lon)), struct_val(StructArray::scalar(props))]);
     }
-    Ok(struct_val(StructArray { rows: elems.len(), cols: 1, fields, elems }))
+    Ok(struct_val(StructArray { nd: Vec::new(), class: None, rows: elems.len(), cols: 1, fields, elems }))
 }
 
 pub fn register(it: &mut Interpreter) {
