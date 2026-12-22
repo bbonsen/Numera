@@ -323,6 +323,50 @@ fn the_desktop_program_talks_udp_can_and_live_tuning() {
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// CAN FD: a 64-byte frame in, a 20-byte frame out (the shortest CAN FD length for 19 bytes),
+/// as `struct canfd_frame` in datagrams of 72 bytes.
+#[test]
+fn the_desktop_program_talks_can_fd() {
+    let m = parse_model(
+        r#"{"name":"fd","dt":0.005,"t_end":1,"target":{"board":"desktop","can_fd":true},"blocks":[
+        {"id":"rx","type":"can_receive","message":256,"signals":[{"name":"a","start":320,"length":16,"scale":0.1}]},
+        {"id":"g","type":"gain","k":3},
+        {"id":"tx","type":"can_transmit","message":512,"signals":[{"name":"b","start":144,"length":16,"scale":0.1}]}],
+        "connections":[["rx","g"],["g","tx"]]}"#,
+    )
+    .unwrap();
+    let code = generate(&m).unwrap();
+    let can_c = &code.files.iter().find(|f| f.0 == "src/can.c").unwrap().1;
+    assert!(can_c.contains("#define FD 1 ") && can_c.contains("{ 0x200u, 20u },"), "{can_c}");
+    let Some(d) = build(&m, "fd") else { return };
+    let p_can = free_port();
+    let can_out = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let me = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut child = Command::new(d.join("fd"))
+        .args(["--quiet", "--duration", "30", "--can-udp", &p_can.to_string()])
+        .arg(can_out.local_addr().unwrap().to_string())
+        .spawn()
+        .unwrap();
+    let mut f = [0u8; 72];
+    f[..4].copy_from_slice(&256u32.to_le_bytes());
+    f[4] = 64;
+    f[5] = 5;
+    f[8 + 40..8 + 42].copy_from_slice(&100u16.to_le_bytes());
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut got = Vec::new();
+    while Instant::now() < end && got.is_empty() {
+        me.send_to(&f, ("127.0.0.1", p_can)).unwrap();
+        let data = receive_until(&can_out, Duration::from_secs(5), |data| u32::from_le_bytes(data[..4].try_into().unwrap()) == 512);
+        if u16::from_le_bytes([data[8 + 18], data[8 + 19]]) == 300 {
+            got = data;
+        }
+    }
+    assert_eq!((got.len(), got[4], got[5]), (72, 20, 5));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// CG-7 and the fault state: live tuning refuses a saturation whose lower limit would be above
 /// its upper limit, and a NaN input stops the model in its fault state, which the program
 /// reports over the tuning link.

@@ -1,7 +1,7 @@
 //! Raspberry Pi: a Linux program with a real-time loop. It talks to the kernel's own
 //! interfaces (GPIO character device, PWM in sysfs, SocketCAN), so it needs no libraries.
 
-use super::{check_bus, check_can, check_serial, io_code, line_of, message_bytes, Access, BoardInfo, Io, IoCode, BusUse, BUS_H, SERIAL_H, USER_C, USER_H};
+use super::{check_bus, check_can, check_serial, frame_length, io_code, line_of, message_bytes, Access, BoardInfo, Io, IoCode, BusUse, BUS_H, SERIAL_H, USER_C, USER_H};
 use crate::codegen::c_num;
 use crate::model::{BlockKind, Model, Pull, Target};
 use std::collections::HashMap;
@@ -171,7 +171,7 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
     let up = if plan.has_can {
         let loopback = if plan.target.can_loopback { " loopback on" } else { "" };
         // "-": the interface may be up already
-        format!("ExecStartPre=-/sbin/ip link set can0 up type can bitrate {}{loopback} restart-ms 100\n", plan.target.can_bitrate)
+        format!("ExecStartPre=-/sbin/ip link set can0 up type can bitrate {}{}{loopback} restart-ms 100\n", plan.target.can_bitrate, super::desktop::fd_link(plan.target))
     } else {
         String::new()
     };
@@ -227,7 +227,7 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
             when(encoders, "    if (encoder_lost) printf(\"@name@: lost encoder edges %lu times, so the angles are off\\n\", (unsigned long)encoder_lost);\n"),
         )
         .replace("@tables@", &tables)
-        .replace("@data@", if n_receive > 0 { "    uint8_t data[8];\n" } else { "" })
+        .replace("@data@", if n_receive > 0 { "    uint8_t data[64];\n" } else { "" })
         .replace("@reads@", &reads)
         .replace("@writes@", &writes)
         .replace("@name@", name)
@@ -306,7 +306,7 @@ fn can_c(plan: &Plan) -> String {
     for io in plan.ios {
         let (message, extended, bytes) = match &io.kind {
             BlockKind::CanReceive { message, extended, signals, .. } => (message, extended, message_bytes(signals)),
-            BlockKind::CanTransmit { message, extended, signals, bytes, .. } => (message, extended, bytes.unwrap_or_else(|| message_bytes(signals))),
+            BlockKind::CanTransmit { message, extended, signals, bytes, .. } => (message, extended, bytes.unwrap_or_else(|| frame_length(message_bytes(signals)))),
             _ => continue,
         };
         let flag = if *extended { " | CAN_EFF_FLAG" } else { "" };
@@ -320,7 +320,7 @@ fn can_c(plan: &Plan) -> String {
         }
     }
     let or_none = |t: String| if t.is_empty() { "    { 0u, 0u }\n".to_string() } else { t };
-    CAN_C.replace("@nrx@", &format!("{nrx}u")).replace("@ntx@", &format!("{ntx}u")).replace("@rx@", &or_none(rx)).replace("@tx@", &or_none(tx))
+    CAN_C.replace("@fd@", if plan.target.can_fd { "1" } else { "0" }).replace("@nrx@", &format!("{nrx}u")).replace("@ntx@", &format!("{ntx}u")).replace("@rx@", &or_none(rx)).replace("@tx@", &or_none(tx))
 }
 
 fn bus_c(plan: &Plan) -> String {
@@ -387,8 +387,11 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
     if plan.has_can {
         let _ = writeln!(
             s,
-            "\nCAN needs an add-on board, for example one with an MCP2515, and its line in `/boot/firmware/config.txt`\n(see the board's manual for the crystal and the interrupt pin):\n\n```\ndtparam=spi=on\ndtoverlay=mcp2515-can0,oscillator=12000000,interrupt=25\n```\n\nThe service below starts the bus. By hand:\n\n```bash\nsudo ip link set can0 up type can bitrate {}\n```\n\nWithout an add-on board you can try the program on a virtual bus: `sudo modprobe vcan`,\n`sudo ip link add vcan0 type vcan`, `sudo ip link set vcan0 up`, and start it with `--can vcan0`.",
-            plan.target.can_bitrate
+            "\nCAN needs an add-on board, for example one with an {}, and its line in `/boot/firmware/config.txt`\n(see the board's manual for the crystal and the interrupt pin):\n\n```\ndtparam=spi=on\n{}\n```\n\nThe service below starts the bus. By hand:\n\n```bash\nsudo ip link set can0 up type can bitrate {}{}\n```\n\nWithout an add-on board you can try the program on a virtual bus: `sudo modprobe vcan`,\n`sudo ip link add vcan0 type vcan`, `sudo ip link set vcan0 up`, and start it with `--can vcan0`.",
+            if plan.target.can_fd { "MCP2518FD (CAN FD)" } else { "MCP2515" },
+            if plan.target.can_fd { "dtoverlay=mcp251xfd,spi0-0,oscillator=40000000,interrupt=25" } else { "dtoverlay=mcp2515-can0,oscillator=12000000,interrupt=25" },
+            plan.target.can_bitrate,
+            super::desktop::fd_link(plan.target)
         );
     }
     if plan.has_serial {
@@ -905,6 +908,10 @@ const CAN_C: &str = r#"#define _GNU_SOURCE
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifndef CANFD_FDF
+#define CANFD_FDF 0x04  /* headers before Linux 6.0 */
+#endif
+#define FD @fd@  /* CAN FD: frames of up to 64 bytes */
 #define NRX @nrx@
 #define NTX @ntx@
 
@@ -917,7 +924,7 @@ static const message_t RX[] = {
 static const message_t TX[] = {
 @tx@};
 static struct {
-    uint8_t data[8];
+    uint8_t data[64];
     int waiting;
 } received[NRX + 1u];
 static int fd = -1;
@@ -927,6 +934,7 @@ int can_init(const char *interface)
 {
     struct sockaddr_can address;
     struct can_filter filters[NRX + 1u];
+    const int on = 1;
     uint32_t k;
     memset(filters, 0, sizeof filters);
     for (k = 0; k != NRX; ++k) {
@@ -939,6 +947,7 @@ int can_init(const char *interface)
     fd = socket(PF_CAN, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, CAN_RAW);
     if (fd < 0 || address.can_ifindex == 0
         || setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FILTER, filters, (socklen_t)(NRX * sizeof filters[0])) != 0
+        || (FD && setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &on, sizeof on) != 0)
         || bind(fd, (const struct sockaddr *)&address, sizeof address) != 0) {
         fprintf(stderr, "CAN interface %s: %s (see README.md)\n", interface, strerror(errno));
         return -1;
@@ -948,32 +957,35 @@ int can_init(const char *interface)
 
 int can_receive(uint32_t k, uint8_t *data)
 {
-    struct can_frame f;
+    struct canfd_frame f;  /* a classic frame has the same layout up to its 8 bytes */
+    ssize_t n;
     int was;
-    while (read(fd, &f, sizeof f) == (ssize_t)sizeof f) {
+    while ((n = read(fd, &f, sizeof f)) == (ssize_t)CAN_MTU || n == (ssize_t)CANFD_MTU) {
         uint32_t j;
         for (j = 0; j != NRX; ++j) {
-            if (RX[j].id == f.can_id && f.can_dlc >= RX[j].bytes) {
-                memset(received[j].data, 0, 8);
-                memcpy(received[j].data, f.data, f.can_dlc <= 8 ? f.can_dlc : 8);
+            if (RX[j].id == f.can_id && f.len >= RX[j].bytes) {
+                memset(received[j].data, 0, sizeof received[j].data);
+                memcpy(received[j].data, f.data, f.len <= 64 ? f.len : 64);
                 received[j].waiting = 1;
             }
         }
     }
     was = received[k].waiting;
     received[k].waiting = 0;
-    memcpy(data, received[k].data, 8);
+    memcpy(data, received[k].data, 64);
     return was;
 }
 
 void can_send(uint32_t k, const uint8_t *data)
 {
-    struct can_frame f;
+    struct canfd_frame f;
+    const size_t size = FD ? CANFD_MTU : CAN_MTU;
     memset(&f, 0, sizeof f);
     f.can_id = TX[k].id;
-    f.can_dlc = (uint8_t)TX[k].bytes;
-    memcpy(f.data, data, 8);
-    if (write(fd, &f, sizeof f) != (ssize_t)sizeof f) ++can_lost;
+    f.len = (uint8_t)TX[k].bytes;
+    f.flags = FD ? CANFD_BRS | CANFD_FDF : 0u;  /* the data at the faster bit rate */
+    memcpy(f.data, data, TX[k].bytes);
+    if (write(fd, &f, size) != (ssize_t)size) ++can_lost;
 }
 "#;
 

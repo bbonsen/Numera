@@ -782,6 +782,35 @@ fn the_pi_refuses_what_it_cannot_do() {
     check(r#"{"id":"e","type":"encoder","pin":"GPIO4","pin_b":"GPIO14"},{"id":"o","type":"outport"},{"id":"a","type":"serial_transmit","signals":[{"name":"x"}]}"#, r#"["e","o"],["c","a"]"#, "GPIO14 is used by both the serial port and e");
 }
 
+/// CAN FD: the Pi and the computer have it (SocketCAN), the microcontrollers' controllers not.
+#[test]
+fn can_fd_on_the_pi_and_nowhere_else() {
+    let fd = PI.replace(r#""can_bitrate":250000"#, r#""can_bitrate":250000,"can_fd":true,"can_data_bitrate":4000000"#);
+    let code = generate(&parse_model(&fd).unwrap()).unwrap();
+    assert!(file(&code, "pi.service").contains("can0 up type can bitrate 250000 dbitrate 4000000 fd on restart-ms 100"));
+    assert!(file(&code, "README.md").contains("dtoverlay=mcp251xfd"));
+    assert!(file(&code, "src/can.c").contains("#define FD 1 "));
+    // 64 bytes with CAN FD, 8 without
+    let long = r#"{"id":"t","type":"can_transmit","message":1,"bytes":@n@,"signals":[{"name":"x","start":480,"length":16}]}"#;
+    let with = |board: &str, fd: bool, n: u32| {
+        let target = if fd { r#","can_fd":true"# } else { "" };
+        parse_model(&format!(
+            r#"{{"name":"m","dt":0.01,"t_end":1,"target":{{"board":"{board}"{target}}},"blocks":[{{"id":"c","type":"constant","value":1}},{}],"connections":[["c","t"]]}}"#,
+            long.replace("@n@", &n.to_string())
+        ))
+        .and_then(|m| generate(&m).map(|_| ()))
+    };
+    with("raspberry_pi_4", true, 64).unwrap();
+    assert!(with("raspberry_pi_4", true, 10).unwrap_err().contains("1 to 8, 12, 16, 20, 24, 32, 48 or 64 bytes"));
+    assert!(with("raspberry_pi_4", false, 64).unwrap_err().contains("CAN FD (`can_fd` in the target) takes up to 64"));
+    for board in ["nucleo_f446re", "esp32_devkitc"] {
+        let e = with(board, true, 64).unwrap_err();
+        assert!(e.contains("has no CAN FD controller"), "{board}: {e}");
+    }
+    let slow = fd.replace("4000000", "100000");
+    assert!(generate(&parse_model(&slow).unwrap()).unwrap_err().contains("data bit rate of 100000 bit/s is not possible"));
+}
+
 #[test]
 fn the_pi_example_simulates_and_generates() {
     let m = example("pi_lamp");
@@ -984,7 +1013,8 @@ fn the_pi_project_builds_on_linux() {
         {"id":"c","type":"constant","value":1},
         {"id":"a","type":"can_transmit","message":1,"signals":[{"name":"x","start":0,"length":8}]}],"connections":[["c","a"]]}"#;
     let tuning = serde_json::to_string(&tuned("raspberry_pi_4", "GPIO18")).unwrap();
-    for (tag, m) in [("pi_all", PI), ("pi_send", only_send), ("pi_serial", PI_SERIAL), ("pi_tuning", &tuning), ("pi_bus", PI_BUS)] {
+    let fd = PI.replace(r#""can_bitrate":250000"#, r#""can_bitrate":250000,"can_fd":true"#);
+    for (tag, m) in [("pi_all", PI), ("pi_send", only_send), ("pi_serial", PI_SERIAL), ("pi_tuning", &tuning), ("pi_bus", PI_BUS), ("pi_fd", &fd)] {
         let d = temp(tag);
         generate(&parse_model(m).unwrap()).unwrap().write_to(&d).unwrap();
         run(Command::new("cmake").arg("-S").arg(&d).arg("-B").arg(d.join("build")).arg("-DCMAKE_C_FLAGS=-Werror"));

@@ -70,6 +70,24 @@ jobs:
         # Node 24 takes files or globs, not a folder
         run: node --test "ui/tests/*.test.mjs"
 
+  esp-idf:
+    # The ESP32 projects built with ESP-IDF in Espressif's own image. Allowed to fail until its
+    # first green run: the drivers were written against the ESP-IDF 5.x headers without them.
+    name: ESP32 projects (ESP-IDF)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    container: espressif/idf:v5.3.1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Build the ESP32 projects
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          NUMERA_REQUIRE_IDF=1 cargo test -p numera-sim --test esp32 --locked esp32_projects_build -- --nocapture
+
   app:
     name: Desktop app builds
     runs-on: ubuntu-22.04

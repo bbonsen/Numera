@@ -1,2 +1,3 @@
 #define SOL_CAN_RAW 101
 #define CAN_RAW_FILTER 1
+#define CAN_RAW_FD_FRAMES 5

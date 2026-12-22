@@ -40,7 +40,7 @@ and an MCP server for AI agents.**
 | Simulation | Block diagrams in JSON with nested subsystems and vector signals: sources (constant, step, sine, ramp, pulse, inport), gain, sum, product, abs, sign, min/max, relational and logic operators, mux/demux, 1-D and 2-D lookup tables, saturation, dead zone, switch, multiport switch, relay, quantizer, backlash, rate limiter, integrator (with reset), transfer function, state space (MIMO), PID, transport delay, unit delay, discrete integrator, zero-order hold, discrete transfer function, scope, display, LED, outport. Solvers: Euler and RK4 (fixed step), Dormand–Prince 4(5) (adaptive, `rtol`/`atol`), and for stiff systems Rosenbrock 2(3) and Rodas4. Zero crossings of discontinuous blocks are located exactly; discrete blocks run at their own sample times. Clear algebraic-loop errors; From Workspace / From File, script blocks in Numera code, state-machine charts (substates, parallel states, history junctions, transitions with events, guards, `after`/`every`, entry/during/exit actions, local and output events between states and charts, exactly located triggers); conditional subsystems (enabled, triggered on edges, enabled-and-triggered, function-call, If and Switch Case action subsystems with Merge; states and outputs held or reset); buses (Bus Creator and Bus Selector, nested, through subsystems, named in scopes and logs; typed bus definitions with data types, nonvirtual buses as C structs); truth tables; parameters may be workspace expressions; linearization (`findop`/`trim` operating points, `linearize` to an `ss` between linearization points, exact delays, parameter sweeps and one model per chart-state combination; `frestimate` by simulation) |
 | Block editor | Graphical editor for `.nsim` in the app: searchable block library with icons, your own block libraries (each a palette section; save a selection as a library block and edit it), drag-and-drop, orthogonal wiring, parameters, subsystems, a state-machine chart editor (nested and parallel states, the active states animated after a run), undo, pan/zoom, Simulate (plots that update while it runs, with Stop), **Real time** (runs paced to the clock with a speed factor, live scopes, parameter changes taken while running, overruns counted) and Generate C; several diagrams in tabs; blocks turn in quarter turns (R); select several blocks (Shift click or drag) and copy, cut and paste them with their wires; switch between notebook and simulation with Ctrl/⌘ E, or give the diagram its own window |
 | Code generation | Allocation-free C99 (`init()` / `step()`, inputs/outputs structs) for fixed-step models, including multirate discrete blocks and subsystems, verified against the simulator |
-| Firmware projects | Complete, self-contained CMake projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial, I²C, SPI and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs. A **desktop target** for macOS, Linux and Windows: a native program with a real-time loop (high-resolution timers, overrun counting, inports and outports over UDP, serial ports, CAN through SocketCAN or UDP, CSV logs, live tuning over UDP) and a shared library with a `step()` function, for test benches and rapid prototyping |
+| Firmware projects | Complete, self-contained projects for STM32F4 boards (Nucleo-F446RE, STM32F4DISCOVERY), the Raspberry Pi Pico (RP2040), the ESP32-DevKitC (ESP-IDF) and the Raspberry Pi 4 with GPIO, analog, PWM, encoder, serial, I²C, SPI and CAN blocks, pin and timer clash checks, a watchdog, a file for your own code, and live tuning: change parameters and watch signals while the board runs. A **desktop target** for macOS, Linux and Windows: a native program with a real-time loop (high-resolution timers, overrun counting, inports and outports over UDP, serial ports, CAN through SocketCAN or UDP, CSV logs, live tuning over UDP) and a shared library with a `step()` function, for test benches and rapid prototyping |
 | Agents | MCP server: `eval`, `get_variable`, `list_variables`, `simulate`, `codegen`; `eval` sends its output as it is printed (`notifications/progress`) when the call has a `progressToken` |
 | Desktop app | Tauri app with notebook, console, variables, file browser, settings and a help window with guides and a function reference; same UI in the browser via `numera web` |
 
@@ -236,7 +236,7 @@ cmake -S drive -B drive/build && cmake --build drive/build --target flash
     "signals": [ { "name": "speed", "start": 0, "length": 16, "scale": 0.1 } ] } ]
 ```
 
-Boards: `nucleo_f446re`, `stm32f4discovery`, `raspberry_pi_4` and `desktop`. Blocks: `digital_in`, `digital_out`, `analog_in`,
+Boards: `nucleo_f446re`, `stm32f4discovery`, `raspberry_pi_pico`, `esp32_devkitc`, `raspberry_pi_4` and `desktop`. Blocks: `digital_in`, `digital_out`, `analog_in`,
 `pwm_out`, `encoder`, `serial_receive`, `serial_transmit`, `can_receive`, `can_transmit`, `i2c_read`, `i2c_write`,
 `spi_read`, `spi_write`. In simulation a hardware input gives its `value`, or with
 `sim_input` the signal wired to it, such as a model of the motor; that part of the diagram is left
@@ -262,6 +262,25 @@ that uses the kernel's GPIO, PWM and SocketCAN interfaces, with a `systemd` serv
 with the Pi and restarts it if it hangs. It builds on the Pi or cross-compiled. The Pi has no analog
 inputs, and CAN needs an add-on board. Try `examples/pi_lamp.nsim`.
 
+The **Raspberry Pi Pico** (`raspberry_pi_pico`, pins `GP0` to `GP28`, the LED on `GP25`) gets a bare-metal
+CMake project like the STM32 boards, with its own boot code and drivers and nothing to download: build it
+with `arm-none-eabi-gcc` and copy the `.uf2` file to the Pico while it shows up as a drive (hold BOOTSEL
+when plugging it in). Analog inputs are `GP26` to `GP28`; the RP2040 has no CAN controller. Try
+`examples/pico_dimmer.nsim`.
+
+The **ESP32-DevKitC** (`esp32_devkitc`, pins `GPIO0` to `GPIO39`) gets an ESP-IDF project (version 5.2 or
+later): `idf.py build flash` in the project folder. It uses ESP-IDF's own drivers; the model steps in a task
+of its own on the second core, woken by a hardware timer. Analog inputs are the pins of the first
+converter (`GPIO32` to `GPIO36`, `GPIO39`), measured up to about 3.1 V and corrected with the chip's
+calibration; `GPIO34` to `GPIO39` are inputs only. CAN works through the chip's TWAI controller and a
+transceiver on `GPIO4`/`GPIO5`. Try `examples/esp32_fan.nsim`. The Pico and ESP32 projects are tested
+against simulated registers and drivers, not yet on real boards.
+
+**CAN FD** (`"can_fd": true` in the target, data phase at `"can_data_bitrate"`, default 2 Mbit/s) carries
+messages of up to 64 bytes. It works on the Raspberry Pi (with a CAN FD add-on board, such as one with an
+MCP2518FD) and on the desktop target (SocketCAN, or 72-byte datagrams over UDP); the STM32F4, the RP2040
+and the ESP32 have no CAN FD controller and say so.
+
 An `encoder` gives the angle and speed of a motor or wheel. On an STM32 a timer counts every edge; on
 the Pi Linux does, which suits slower encoders. The serial blocks exchange lines of numbers as plain
 text (`1.5,20`), so a serial terminal, a plotter or a short Python script can follow and steer a
@@ -273,7 +292,10 @@ command and reads the answer; `i2c_write` and `spi_write` send their inputs. Sig
 a CAN message, in DBC notation, and `setup` lists bytes written once at start-up, such as a converter's
 configuration. A device that does not answer makes the block's `new` output 0 and `timed_out` 1 after its
 time-out, while the rest of the program goes on. Numera refuses transfers that would take more than half
-of a step. `examples/converters.nsim` reads an ADS1115 converter over I²C and drives an MCP4921 DAC
+of a step. The block's **Device** setting in the editor fills in everything for a common chip: TMP102,
+LM75 and MCP9808 temperature sensors, the ADS1115 converter, the INA219 current monitor, the MPU-6050
+accelerometer and gyroscope (with its wake-up and range settings, signals in m/s² and rad/s), the MCP3008
+and MCP3208 converters, the MAX31855 thermocouple converter and the MCP4921 DAC. `examples/converters.nsim` reads an ADS1115 converter over I²C and drives an MCP4921 DAC
 over SPI.
 
 **Live tuning** changes parameters and shows signals while the program runs on the board. Switch it on

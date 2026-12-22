@@ -1,0 +1,17 @@
+{
+  "name": "pico_dimmer",
+  "dt": 0.001,
+  "t_end": 2,
+  "target": { "board": "raspberry_pi_pico" },
+  "blocks": [
+    { "id": "knob", "pos": [40, 40], "type": "sine", "amplitude": 1.5, "frequency": 1, "bias": 1.65 },
+    { "id": "pot", "pos": [200, 40], "type": "analog_in", "pin": "GP26", "scale": 1, "sim_input": true, "adc": true },
+    { "id": "share", "pos": [360, 40], "type": "gain", "k": 0.30303030303030304 },
+    { "id": "led", "pos": [520, 40], "type": "pwm_out", "pin": "GP25", "frequency": 1000 },
+    { "id": "button", "pos": [40, 160], "type": "digital_in", "pin": "GP15", "pull": "up", "invert": true },
+    { "id": "lamp", "pos": [200, 160], "type": "digital_out", "pin": "GP16" },
+    { "id": "report", "pos": [520, 160], "type": "serial_transmit", "period": 0.1, "signals": [ { "name": "volts" } ] },
+    { "id": "view", "pos": [520, 260], "type": "scope" }
+  ],
+  "connections": [ ["knob", "pot"], ["pot", "share"], ["share", "led"], ["button", "lamp"], ["pot", "report"], ["share", "view"] ]
+}

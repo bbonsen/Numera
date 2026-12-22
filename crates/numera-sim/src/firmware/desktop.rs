@@ -6,7 +6,7 @@
 //! port of the computer; CAN blocks use SocketCAN on Linux, or CAN frames in UDP datagrams on
 //! any system. Live tuning speaks the boards' protocol ([`super::tuning`]) over UDP.
 
-use super::{check_can, check_serial, io_code, line_of, message_bytes, Access, BoardInfo, Io, IoCode, SERIAL_H, USER_C, USER_H};
+use super::{check_can, check_serial, frame_length, io_code, line_of, message_bytes, Access, BoardInfo, Io, IoCode, SERIAL_H, USER_C, USER_H};
 use crate::codegen::{c_num, tunables};
 use crate::model::{BlockKind, Model, Target, PATH_SEP};
 use std::fmt::Write;
@@ -168,7 +168,7 @@ fn main_c(model: &Model, name: &str, plan: &Plan, c: &crate::Compiled) -> String
         .replace("@dt@", &c_num(model.dt))
         .replace("@tables@", &io_tables)
         .replace("@ports@", &(tables("INPUTS", &inputs) + &tables("OUTPUTS", &outputs)))
-        .replace("@data@", if n_receive > 0 { "    uint8_t data[8];\n" } else { "" })
+        .replace("@data@", if n_receive > 0 { "    uint8_t data[64];\n" } else { "" })
         .replace("@reads@", &reads)
         .replace("@writes@", &writes)
         .replace("@vars@", &vars)
@@ -189,13 +189,22 @@ fn main_c(model: &Model, name: &str, plan: &Plan, c: &crate::Compiled) -> String
 const TUNING_VAR: &str = "    unsigned tuning_port = TUNING_PORT;\n";
 const CAN_VARS: &str = "    const char *can = CAN_INTERFACE;\n    unsigned can_port = CAN_PORT;\n    const char *can_to = CAN_TO;\n";
 
+/// What `ip link set … type can` needs on top of the bit rate for CAN FD.
+pub(super) fn fd_link(target: &Target) -> String {
+    if target.can_fd {
+        format!(" dbitrate {} fd on", target.can_data_bitrate.unwrap_or(super::DATA_BITRATE))
+    } else {
+        String::new()
+    }
+}
+
 fn can_c(plan: &Plan) -> String {
     let (mut rx, mut tx) = (String::new(), String::new());
     let (mut nrx, mut ntx) = (0, 0);
     for io in plan.ios {
         let (message, extended, bytes) = match &io.kind {
             BlockKind::CanReceive { message, extended, signals, .. } => (message, extended, message_bytes(signals)),
-            BlockKind::CanTransmit { message, extended, signals, bytes, .. } => (message, extended, bytes.unwrap_or_else(|| message_bytes(signals))),
+            BlockKind::CanTransmit { message, extended, signals, bytes, .. } => (message, extended, bytes.unwrap_or_else(|| frame_length(message_bytes(signals)))),
             _ => continue,
         };
         let flag = if *extended { " | CAN_EXTENDED" } else { "" };
@@ -209,7 +218,7 @@ fn can_c(plan: &Plan) -> String {
         }
     }
     let or_none = |t: String| if t.is_empty() { "    { 0u, 0u }\n".to_string() } else { t };
-    CAN_C.replace("@nrx@", &format!("{nrx}u")).replace("@ntx@", &format!("{ntx}u")).replace("@rx@", &or_none(rx)).replace("@tx@", &or_none(tx))
+    CAN_C.replace("@fd@", if plan.target.can_fd { "1" } else { "0" }).replace("@nrx@", &format!("{nrx}u")).replace("@ntx@", &format!("{ntx}u")).replace("@rx@", &or_none(rx)).replace("@tx@", &or_none(tx))
 }
 
 fn lib_c(name: &str, c: &crate::Compiled, tuning: bool) -> String {
@@ -276,9 +285,15 @@ fn readme(model: &Model, name: &str, plan: &Plan, c: &crate::Compiled) -> String
     if plan.has_can {
         let _ = write!(
             s,
-            "\n## CAN\n\nOn Linux `--can can0` uses a CAN interface (SocketCAN), for example a USB adapter; set its bit rate first with\n`sudo ip link set can0 up type can bitrate {}`, or try it on a virtual bus (`sudo modprobe vcan`,\n`sudo ip link add vcan0 type vcan`, `sudo ip link set vcan0 up`, then `--can vcan0`).\n\nOn every system the frames can travel in UDP datagrams instead, which is the default off Linux: `--can-udp PORT HOST:PORT`\nreceives on PORT and sends to HOST:PORT (default {CAN_PORT} and 127.0.0.1:{}). A datagram holds one frame in 16 bytes,\nas Linux's `struct can_frame`: the identifier as a 32-bit little-endian number (bit 31 set for a 29-bit identifier),\nthe data length, three bytes 0, and 8 data bytes.\n",
+            "\n## CAN\n\nOn Linux `--can can0` uses a CAN interface (SocketCAN), for example a USB adapter; set its bit rate first with\n`sudo ip link set can0 up type can bitrate {}{}`, or try it on a virtual bus (`sudo modprobe vcan`,\n`sudo ip link add vcan0 type vcan`, `sudo ip link set vcan0 up`, then `--can vcan0`).\n\nOn every system the frames can travel in UDP datagrams instead, which is the default off Linux: `--can-udp PORT HOST:PORT`\nreceives on PORT and sends to HOST:PORT (default {CAN_PORT} and 127.0.0.1:{}). A datagram holds one frame in 16 bytes,\nas Linux's `struct can_frame`: the identifier as a 32-bit little-endian number (bit 31 set for a 29-bit identifier),\nthe data length, three bytes 0, and 8 data bytes.{}\n",
             plan.target.can_bitrate,
-            CAN_PORT + 1
+            fd_link(plan.target),
+            CAN_PORT + 1,
+            if plan.target.can_fd {
+                "\n\nThe messages are CAN FD frames (`struct canfd_frame`, a datagram of 72 bytes: flags 0x05 in the sixth byte and\n64 data bytes); a virtual bus takes them after `sudo ip link set vcan0 mtu 72`."
+            } else {
+                ""
+            }
         );
     }
     if plan.target.tuning {
@@ -1157,8 +1172,13 @@ const CAN_C: &str = r#"/* CAN: SocketCAN on Linux, or frames in UDP datagrams. *
 #include <net/if.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifndef CANFD_FDF
+#define CANFD_FDF 0x04  /* headers before Linux 6.0 */
+#endif
 #endif
 
+#define FD @fd@  /* CAN FD: frames of up to 64 bytes */
+#define CAN_FD_FLAGS 0x05u  /* in a datagram: CANFD_BRS | CANFD_FDF of Linux */
 #define NRX @nrx@
 #define NTX @ntx@
 
@@ -1171,7 +1191,7 @@ static const message_t RX[] = {
 static const message_t TX[] = {
 @tx@};
 static struct {
-    uint8_t data[8];
+    uint8_t data[64];
     int waiting;
 } received[NRX + 1u];
 static int udp = -1;
@@ -1197,8 +1217,10 @@ int can_init(const char *interface, unsigned port, const char *address, int any)
         memset(&a, 0, sizeof a);
         a.can_family = AF_CAN;
         a.can_ifindex = (int)if_nametoindex(interface);
+        const int on = 1;
         fd = socket(PF_CAN, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, CAN_RAW);
         if (fd < 0 || a.can_ifindex == 0 || setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FILTER, filters, (socklen_t)(NRX * sizeof filters[0])) != 0
+            || (FD && setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &on, sizeof on) != 0)
             || bind(fd, (const struct sockaddr *)&a, sizeof a) != 0) {
             fprintf(stderr, "CAN interface %s: %s (see README.md)\n", interface, strerror(errno));
             return -1;
@@ -1222,8 +1244,8 @@ static void take(uint32_t id, unsigned length, const uint8_t *data)
     uint32_t j;
     for (j = 0; j != NRX; ++j) {
         if (RX[j].id == id && length >= RX[j].bytes) {
-            memset(received[j].data, 0, 8);
-            memcpy(received[j].data, data, length <= 8u ? length : 8u);
+            memset(received[j].data, 0, sizeof received[j].data);
+            memcpy(received[j].data, data, length <= 64u ? length : 64u);
             received[j].waiting = 1;
         }
     }
@@ -1234,26 +1256,27 @@ int can_receive(uint32_t k, uint8_t *data)
     int was;
 #if defined(__linux__)
     if (fd >= 0) {
-        struct can_frame f;
-        while (read(fd, &f, sizeof f) == (ssize_t)sizeof f) {
+        struct canfd_frame f;  /* a classic frame has the same layout up to its 8 bytes */
+        ssize_t n;
+        while ((n = read(fd, &f, sizeof f)) == (ssize_t)CAN_MTU || n == (ssize_t)CANFD_MTU) {
             const uint32_t id = (f.can_id & CAN_EFF_FLAG) ? (f.can_id & CAN_EFF_MASK) | CAN_EXTENDED : f.can_id & CAN_SFF_MASK;
-            if (!(f.can_id & CAN_RTR_FLAG)) take(id, f.can_dlc, f.data);
+            if (!(f.can_id & CAN_RTR_FLAG)) take(id, f.len, f.data);
         }
     } else
 #endif
     {
-        uint8_t frame[16];
+        uint8_t frame[72];
         int n;
         while ((n = pf_udp_receive(udp, frame, sizeof frame, NULL)) >= 0) {
-            if (n == 16) {
+            if (n == 16 || n == 72) {
                 const uint32_t id = (uint32_t)frame[0] | (uint32_t)frame[1] << 8 | (uint32_t)frame[2] << 16 | (uint32_t)frame[3] << 24;
-                take((id & CAN_EXTENDED) != 0u ? id & 0x9FFFFFFFu : id & 0x7FFu, frame[4], frame + 8);
+                take((id & CAN_EXTENDED) != 0u ? id & 0x9FFFFFFFu : id & 0x7FFu, (unsigned)frame[4] <= (unsigned)n - 8u ? (unsigned)frame[4] : (unsigned)n - 8u, frame + 8);
             }
         }
     }
     was = received[k].waiting;
     received[k].waiting = 0;
-    memcpy(data, received[k].data, 8);
+    memcpy(data, received[k].data, 64);
     return was;
 }
 
@@ -1261,17 +1284,19 @@ void can_send(uint32_t k, const uint8_t *data)
 {
 #if defined(__linux__)
     if (fd >= 0) {
-        struct can_frame f;
+        struct canfd_frame f;
+        const size_t size = FD ? CANFD_MTU : CAN_MTU;
         memset(&f, 0, sizeof f);
         f.can_id = (TX[k].id & CAN_EXTENDED) != 0u ? (TX[k].id & CAN_EFF_MASK) | CAN_EFF_FLAG : TX[k].id;
-        f.can_dlc = (uint8_t)TX[k].bytes;
-        memcpy(f.data, data, 8);
-        if (write(fd, &f, sizeof f) != (ssize_t)sizeof f) ++can_lost;
+        f.len = (uint8_t)TX[k].bytes;
+        f.flags = FD ? CANFD_BRS | CANFD_FDF : 0u;  /* the data at the faster bit rate */
+        memcpy(f.data, data, TX[k].bytes);
+        if (write(fd, &f, size) != (ssize_t)size) ++can_lost;
         return;
     }
 #endif
     {
-        uint8_t frame[16];
+        uint8_t frame[8 + (FD ? 64 : 8)];
         const uint32_t id = TX[k].id;
         memset(frame, 0, sizeof frame);
         frame[0] = (uint8_t)id;
@@ -1279,7 +1304,8 @@ void can_send(uint32_t k, const uint8_t *data)
         frame[2] = (uint8_t)(id >> 16);
         frame[3] = (uint8_t)(id >> 24);
         frame[4] = (uint8_t)TX[k].bytes;
-        memcpy(frame + 8, data, 8);
+        frame[5] = FD ? CAN_FD_FLAGS : 0u;
+        memcpy(frame + 8, data, TX[k].bytes);
         pf_udp_send(udp, frame, sizeof frame, &to);
     }
 }
