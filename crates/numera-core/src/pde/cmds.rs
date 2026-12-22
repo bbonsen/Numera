@@ -27,6 +27,14 @@ pub struct ModelData {
     pub rtol: f64,
     pub atol: f64,
     pub max_steps: usize,
+    /// the number of equations (PDESystemSize)
+    pub n: usize,
+}
+
+impl ModelData {
+    fn neq(&self) -> usize {
+        self.n.max(1)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -47,7 +55,8 @@ impl Object for PdeModel {
             None => "[] (generateMesh(model))".into(),
         };
         format!(
-            "{name} =\n  PDEModel with properties:\n\n    PDESystemSize: 1\n         Geometry: {geo}\n             Mesh: {mesh}\n     Coefficients: {}\n       Boundaries: {} condition{}\n          Initial: {}\n    SolverOptions: RelativeTolerance {}, AbsoluteTolerance {}\n",
+            "{name} =\n  PDEModel with properties:\n\n    PDESystemSize: {}\n         Geometry: {geo}\n             Mesh: {mesh}\n     Coefficients: {}\n       Boundaries: {} condition{}\n          Initial: {}\n    SolverOptions: RelativeTolerance {}, AbsoluteTolerance {}\n",
+            d.neq(),
             if d.coefs.is_empty() { "not set (specifyCoefficients)".to_string() } else { format!("{} set{}", d.coefs.len(), if d.coefs.len() == 1 { "" } else { "s" }) },
             d.bcs.len(),
             if d.bcs.len() == 1 { "" } else { "s" },
@@ -78,7 +87,7 @@ impl Object for PdeModel {
                 ])),
                 None => Value::Num(Matrix::empty()),
             },
-            "PDESystemSize" => Value::scalar(1.0),
+            "PDESystemSize" => Value::scalar(d.neq() as f64),
             "IsTimeDependent" => Value::boolean(d.coefs.iter().any(|c| !c.m.is_zero() || !c.d.is_zero())),
             "SolverOptions" => solver_options(&d),
             _ => return None,
@@ -242,17 +251,20 @@ fn ids(v: &Value, what: &str, max: usize) -> Result<Vec<usize>> {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "createpde",
-        "model = createpde() — a PDE model for one equation  m u'' + d u' − ∇·(c∇u) + a u = f  on a 2-D region.\n  Then geometryFromEdges(model, decsg(…)), generateMesh(model, \"Hmax\", h), applyBoundaryCondition, specifyCoefficients,\n  setInitialConditions and solvepde / solvepdeeig. The model is a handle: functions change it in place.\n  model.Mesh, model.Geometry, model.SolverOptions (RelativeTolerance, AbsoluteTolerance, MaxSteps; settable).",
+        "model = createpde() — a PDE model for one equation  m u'' + d u' − ∇·(c∇u) + a u = f  on a 2-D region;\n  createpde(N) for a system of N equations (u has N components; m, d, a N×N, c N×N blocks of 2×2, f N×1).\n  Then geometryFromEdges(model, decsg(…)), generateMesh(model, \"Hmax\", h), applyBoundaryCondition, specifyCoefficients,\n  setInitialConditions and solvepde / solvepdeeig. The model is a handle: functions change it in place.\n  model.Mesh, model.Geometry, model.SolverOptions (RelativeTolerance, AbsoluteTolerance, MaxSteps; settable).",
         |_, a, _| {
+            let mut neq = 1;
             if let Some(n) = a.first() {
-                if n.text().is_none() && n.as_scalar()? != 1.0 {
-                    return Err(Error::msg("createpde(N) for systems of N > 1 equations is not supported yet").hint("createpde() or createpde(1)"));
-                }
                 if let Some(t) = n.text() {
-                    return Err(Error::msg(format!("createpde(\"{t}\") is not supported; use createpde() for a general scalar PDE")));
+                    return Err(Error::msg(format!("createpde(\"{t}\") is not supported; use createpde(N) for a general PDE system")));
                 }
+                let v = n.as_scalar()?;
+                if v < 1.0 || v.fract() != 0.0 || v > 64.0 {
+                    return Err(Error::msg("createpde(N): N is the number of equations, a whole number from 1"));
+                }
+                neq = v as usize;
             }
-            one(object_val(PdeModel(Rc::new(RefCell::new(ModelData { rtol: 1e-3, atol: 1e-6, max_steps: 100_000, ..Default::default() })))))
+            one(object_val(PdeModel(Rc::new(RefCell::new(ModelData { rtol: 1e-3, atol: 1e-6, max_steps: 100_000, n: neq, ..Default::default() })))))
         },
     );
     it.register(
@@ -337,7 +349,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "applyBoundaryCondition",
-        "applyBoundaryCondition(model, \"dirichlet\", \"Edge\", ids, \"u\", u) — u on those edges (or \"r\", r, \"h\", h: h·u = r).\n  applyBoundaryCondition(model, \"neumann\", \"Edge\", ids, \"g\", g, \"q\", q) — n·(c∇u) + q·u = g (Robin when q ≠ 0).\n  Values are numbers or functions @(location, state) of location.x, .y, .nx, .ny and state.u, state.time.\n  Edges without a condition are insulated (g = q = 0). A later condition on an edge replaces an earlier one.",
+        "applyBoundaryCondition(model, \"dirichlet\", \"Edge\", ids, \"u\", u) — u on those edges (or \"r\", r, \"h\", h: h·u = r).\n  applyBoundaryCondition(model, \"neumann\", \"Edge\", ids, \"g\", g, \"q\", q) — n·(c∇u) + q·u = g (Robin when q ≠ 0).\n  Values are numbers or functions @(location, state) of location.x, .y, .nx, .ny and state.u, state.time.\n  Edges without a condition are insulated (g = q = 0). A later condition on an edge replaces an earlier one.\n  Systems: u, r, g are N×1 (or one value for all), h and q N×N (or 1, N, N(N+1)/2 values); \"EquationIndex\", k applies\n  the condition to those equations only (u then has one value per index), and \"mixed\" combines a Dirichlet part\n  (\"u\" with \"EquationIndex\") with a Neumann part (\"g\", \"q\") on the other equations.",
         |_, a, _| {
             let m = model_of(a.first(), "applyBoundaryCondition")?;
             let kind = a.get(1).and_then(|v| v.text()).map(str::to_ascii_lowercase).ok_or_else(|| Error::msg("applyBoundaryCondition: give \"dirichlet\" or \"neumann\""))?;
@@ -349,30 +361,56 @@ pub fn register(it: &mut Interpreter) {
             let edges = ids(o.get("Edge").ok_or_else(|| Error::msg("applyBoundaryCondition needs \"Edge\", ids"))?, "edge", nedges)?;
             let edges: Vec<usize> = edges.into_iter().map(|e| e - 1).collect();
             let get = |n: &str, dflt: f64| -> Result<Coef> { o.get(n).map_or(Ok(Coef::Const(vec![dflt])), |v| coef_of(v, n)) };
-            let bc = match kind.as_str() {
+            let neq = m.0.borrow().neq();
+            let eqs = match o.get("EquationIndex") {
+                Some(v) => {
+                    let mut e = Vec::new();
+                    for &x in &v.to_matrix()?.data {
+                        if x < 1.0 || x.fract() != 0.0 || x as usize > neq {
+                            return Err(Error::msg(format!("EquationIndex {x} does not exist: the model has {neq} equation{}", if neq == 1 { "" } else { "s" })));
+                        }
+                        e.push(x as usize - 1);
+                    }
+                    Some(e)
+                }
+                None => None,
+            };
+            let mut new = Vec::new();
+            match kind.as_str() {
                 "dirichlet" => {
                     if o.has("g") || o.has("q") {
-                        return Err(Error::msg("a Dirichlet condition takes \"u\" (or \"r\" and \"h\"), not g or q"));
+                        return Err(Error::msg("a Dirichlet condition takes \"u\" (or \"r\" and \"h\"), not g or q").hint("for both kinds on one edge use \"mixed\""));
                     }
                     let r = if o.has("u") { get("u", 0.0)? } else { get("r", 0.0)? };
-                    BcKind::Dirichlet { r, h: get("h", 1.0)? }
+                    new.push(Bc { edges, kind: BcKind::Dirichlet { r, h: get("h", 1.0)? }, comps: eqs });
                 }
                 "neumann" => {
                     if o.has("u") || o.has("r") || o.has("h") {
-                        return Err(Error::msg("a Neumann condition takes \"g\" and \"q\", not u, r or h"));
+                        return Err(Error::msg("a Neumann condition takes \"g\" and \"q\", not u, r or h").hint("for both kinds on one edge use \"mixed\""));
                     }
-                    BcKind::Neumann { g: get("g", 0.0)?, q: get("q", 0.0)? }
+                    new.push(Bc { edges, kind: BcKind::Neumann { g: get("g", 0.0)?, q: get("q", 0.0)? }, comps: eqs });
                 }
-                "mixed" => return Err(Error::msg("\"mixed\" conditions are for systems of equations; use \"dirichlet\" or \"neumann\"")),
-                other => return Err(Error::msg(format!("unknown boundary condition type \"{other}\"")).hint("\"dirichlet\" or \"neumann\"")),
+                "mixed" => {
+                    let fixed = eqs.ok_or_else(|| Error::msg("a \"mixed\" condition needs \"EquationIndex\" for its Dirichlet part"))?;
+                    if !(o.has("u") || o.has("r")) {
+                        return Err(Error::msg("a \"mixed\" condition needs \"u\" (or \"r\", \"h\") for the equations in EquationIndex"));
+                    }
+                    let rest: Vec<usize> = (0..neq).filter(|c| !fixed.contains(c)).collect();
+                    let r = if o.has("u") { get("u", 0.0)? } else { get("r", 0.0)? };
+                    if !rest.is_empty() {
+                        new.push(Bc { edges: edges.clone(), kind: BcKind::Neumann { g: get("g", 0.0)?, q: get("q", 0.0)? }, comps: Some(rest) });
+                    }
+                    new.push(Bc { edges, kind: BcKind::Dirichlet { r, h: get("h", 1.0)? }, comps: Some(fixed) });
+                }
+                other => return Err(Error::msg(format!("unknown boundary condition type \"{other}\"")).hint("\"dirichlet\", \"neumann\" or \"mixed\"")),
             };
-            m.0.borrow_mut().bcs.push(Bc { edges, kind: bc });
+            m.0.borrow_mut().bcs.extend(new);
             none()
         },
     );
     it.register(
         "specifyCoefficients",
-        "specifyCoefficients(model, \"m\", m, \"d\", d, \"c\", c, \"a\", a, \"f\", f) — the equation  m u'' + d u' − ∇·(c∇u) + a u = f.\n  All five are needed; each a number or a function @(location, state) returning one value per point (location.x, .y,\n  .subdomain; state.u, .ux, .uy, .time). c may be 2 values (c11, c22), 3 (c11, c12, c22) or 4 (c11, c21, c12, c22).\n  \"Face\", ids sets them for some faces only (subdomains with different materials).",
+        "specifyCoefficients(model, \"m\", m, \"d\", d, \"c\", c, \"a\", a, \"f\", f) — the equation  m u'' + d u' − ∇·(c∇u) + a u = f.\n  All five are needed; each a number or a function @(location, state) returning one value per point (location.x, .y,\n  .subdomain; state.u, .ux, .uy, .time). c may be 2 values (c11, c22), 3 (c11, c12, c22) or 4 (c11, c21, c12, c22).\n  \"Face\", ids sets them for some faces only (subdomains with different materials).\n  Systems (createpde(N)): f is N×1; m, d, a are 1, N (diagonal), N(N+1)/2 (symmetric) or N² (full, column-major) values;\n  c is 1, N, 2N, 3N, 4N (blocks on the diagonal), N(N+1)/2, N² (isotropic coupling) or 4N² values (all 2×2 blocks,\n  [c11 c21 c12 c22] of block (i, j), blocks column-major). Functions get state.u, .ux, .uy as N×M and return a column per point.",
         |_, a, _| {
             let m = model_of(a.first(), "specifyCoefficients")?;
             let o = name_values(&a[1..], &["m", "d", "c", "a", "f", "Face"])?;
@@ -396,13 +434,16 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "setInitialConditions",
-        "setInitialConditions(model, u0) — u at the first time: a number or a function @(location) of location.x, location.y.\n  setInitialConditions(model, u0, ut0) also gives ∂u/∂t, for equations with m ≠ 0. setInitialConditions(model, results)\n  starts from the last solution in results.",
+        "setInitialConditions(model, u0) — u at the first time: a number or a function @(location) of location.x, location.y.\n  setInitialConditions(model, u0, ut0) also gives ∂u/∂t, for equations with m ≠ 0. setInitialConditions(model, results)\n  starts from the last solution in results. Systems: u0 is N×1 (constant per equation) or a function returning N×M.",
         |_, a, _| {
             let m = model_of(a.first(), "setInitialConditions")?;
             let u0 = a.get(1).ok_or_else(|| Error::msg("setInitialConditions needs u0"))?;
             let ic = if let Value::Struct(s) = u0 {
                 let sol = s.get(0, "NodalSolution").ok_or_else(|| Error::msg("setInitialConditions: results need a NodalSolution"))?.to_matrix()?;
-                let last = (0..sol.rows).map(|r| sol.get(r, sol.cols - 1)).collect();
+                let neq = m.0.borrow().neq();
+                // the last time (or the whole static solution)
+                let per = if s.get(0, "SolutionTimes").is_some() { sol.rows * neq } else { sol.data.len() };
+                let last = sol.data[sol.data.len() - per..].to_vec();
                 (Coef::Const(last), None)
             } else {
                 (coef_of(u0, "u0")?, a.get(2).map(|v| coef_of(v, "ut0")).transpose()?)
@@ -416,24 +457,25 @@ pub fn register(it: &mut Interpreter) {
         "results = solvepde(model) — the static solution; results.NodalSolution (one value per node of model.Mesh), XGradients,\n  YGradients, Mesh. Coefficients that depend on state.u are handled by fixed-point iteration.\n  results = solvepde(model, tlist) — the solution at the times in tlist (one column each; SolutionTimes), for d ≠ 0 (parabolic)\n  or m ≠ 0 (hyperbolic), from setInitialConditions. L-stable SDIRK2 with step-size control (model.SolverOptions).",
         |it, a, _| {
             let m = model_of(a.first(), "solvepde")?;
-            let (g, mesh, coefs, bcs, ic, opts) = {
+            let (g, mesh, coefs, bcs, ic, opts, neq) = {
                 let d = m.0.borrow();
                 let g = d.geom.clone().ok_or_else(|| Error::msg("the model has no geometry yet"))?;
                 let mesh = d.mesh.clone().ok_or_else(|| Error::msg("the model has no mesh yet").hint("generateMesh(model)"))?;
                 if d.coefs.is_empty() {
                     return Err(Error::msg("the model has no coefficients yet").hint("specifyCoefficients(model, \"m\", 0, \"d\", 0, \"c\", 1, \"a\", 0, \"f\", 1)"));
                 }
-                (g, mesh, d.coefs.clone(), d.bcs.clone(), d.ic.clone(), TimeOpts { rtol: d.rtol, atol: d.atol, max_steps: d.max_steps })
+                (g, mesh, d.coefs.clone(), d.bcs.clone(), d.ic.clone(), TimeOpts { rtol: d.rtol, atol: d.atol, max_steps: d.max_steps }, d.neq())
             };
             let ef = edge_faces(&g);
-            let pb = Problem { mesh: &mesh, coefs: &coefs, bcs: &bcs, edge_faces: &ef };
+            let pb = Problem { mesh: &mesh, n: neq, coefs: &coefs, bcs: &bcs, edge_faces: &ef };
+            let np = mesh.p.len();
             let Some(tl) = a.get(1) else {
                 let u = fem::solve_static(it, &pb)?;
-                let (gx, gy) = fem::nodal_gradients(&mesh, &u);
+                let (gx, gy) = gradients(&mesh, &u, neq);
                 return one(struct_val(StructArray::scalar(vec![
-                    ("NodalSolution".into(), col(u)),
-                    ("XGradients".into(), col(gx)),
-                    ("YGradients".into(), col(gy)),
+                    ("NodalSolution".into(), mat(np, neq, u)),
+                    ("XGradients".into(), mat(np, neq, gx)),
+                    ("YGradients".into(), mat(np, neq, gy)),
                     ("Mesh".into(), mesh_value(&mesh)),
                 ])));
             };
@@ -441,23 +483,23 @@ pub fn register(it: &mut Interpreter) {
             if tlist.len() < 2 {
                 return Err(Error::msg("solvepde: tlist needs at least two times"));
             }
-            let (u0, v0) = initial(it, &mesh, ic.as_ref())?;
+            let (u0, v0) = initial(it, &mesh, ic.as_ref(), neq)?;
             let sols = fem::solve_transient(it, &pb, &tlist, &u0, v0.as_deref(), &opts)?;
-            let np = mesh.p.len();
             let nt = sols.len();
-            let mut un = Vec::with_capacity(np * nt);
-            let mut gxs = Vec::with_capacity(np * nt);
-            let mut gys = Vec::with_capacity(np * nt);
+            let mut un = Vec::with_capacity(np * neq * nt);
+            let mut gxs = Vec::with_capacity(np * neq * nt);
+            let mut gys = Vec::with_capacity(np * neq * nt);
             for u in &sols {
-                let (gx, gy) = fem::nodal_gradients(&mesh, u);
+                let (gx, gy) = gradients(&mesh, u, neq);
                 un.extend_from_slice(u);
                 gxs.extend(gx);
                 gys.extend(gy);
             }
+            let arr = |d: Vec<f64>| if neq == 1 { mat(np, nt, d) } else { Value::Num(Matrix::nd(&[np, neq, nt], d)) };
             one(struct_val(StructArray::scalar(vec![
-                ("NodalSolution".into(), mat(np, nt, un)),
-                ("XGradients".into(), mat(np, nt, gxs)),
-                ("YGradients".into(), mat(np, nt, gys)),
+                ("NodalSolution".into(), arr(un)),
+                ("XGradients".into(), arr(gxs)),
+                ("YGradients".into(), arr(gys)),
                 ("SolutionTimes".into(), mat(1, nt, tlist)),
                 ("Mesh".into(), mesh_value(&mesh)),
             ])))
@@ -473,71 +515,71 @@ pub fn register(it: &mut Interpreter) {
                 return Err(Error::msg("solvepdeeig: the range is [lo hi] with lo < hi (lo may be -Inf)"));
             }
             let (lo, hi) = (range.data[0], range.data[1]);
-            let (g, mesh, coefs, bcs) = {
+            let (g, mesh, coefs, bcs, neq) = {
                 let d = m.0.borrow();
                 (
                     d.geom.clone().ok_or_else(|| Error::msg("the model has no geometry yet"))?,
                     d.mesh.clone().ok_or_else(|| Error::msg("the model has no mesh yet").hint("generateMesh(model)"))?,
                     d.coefs.clone(),
                     d.bcs.clone(),
+                    d.neq(),
                 )
             };
             if coefs.is_empty() {
                 return Err(Error::msg("the model has no coefficients yet").hint("specifyCoefficients(model, \"m\", 0, \"d\", 1, \"c\", 1, \"a\", 0, \"f\", 0)"));
             }
             let ef = edge_faces(&g);
-            let pb = Problem { mesh: &mesh, coefs: &coefs, bcs: &bcs, edge_faces: &ef };
+            let pb = Problem { mesh: &mesh, n: neq, coefs: &coefs, bcs: &bcs, edge_faces: &ef };
             let (k, mm, split) = fem::matrices_for_eigen(it, &pb)?;
             let (vals, vecs) = eig_range(&k, &mm, lo, hi)?;
             let np = mesh.p.len();
+            let dim = np * neq;
             let ne = vals.len();
-            let mut v = vec![0.0; np * ne];
+            let mut v = vec![0.0; dim * ne];
             for (j, x) in vecs.iter().enumerate() {
                 for (i, &n) in split.free.iter().enumerate() {
-                    v[j * np + n] = x[i];
+                    v[j * dim + n] = x[i];
                 }
             }
             one(struct_val(StructArray::scalar(vec![
                 ("Eigenvalues".into(), col(vals)),
-                ("Eigenvectors".into(), mat(np, ne, v)),
+                ("Eigenvectors".into(), if neq == 1 { mat(np, ne, v) } else { Value::Num(Matrix::nd(&[np, neq, ne], v)) }),
                 ("Mesh".into(), mesh_value(&mesh)),
             ])))
         },
     );
     it.register(
         "interpolateSolution",
-        "uq = interpolateSolution(results, xq, yq) — the solution at points (xq, yq) (NaN outside the mesh), as a column;\n  interpolateSolution(results, [xq; yq]); interpolateSolution(results, xq, yq, iT) at the times with indices iT (one column each),\n  or for eigenvector numbers iT of solvepdeeig results.",
+        "uq = interpolateSolution(results, xq, yq) — the solution at points (xq, yq) (NaN outside the mesh), as a column;\n  interpolateSolution(results, [xq; yq]); interpolateSolution(results, xq, yq, iT) at the times with indices iT (one column each),\n  or for eigenvector numbers iT of solvepdeeig results. Systems: interpolateSolution(results, xq, yq, iU) for equations iU,\n  and (results, xq, yq, iU, iT) with times (or eigenvectors): an M×numel(iU)×numel(iT) array.",
         |_, a, _| {
-            let (res, sol, xs, ys, cols) = query_args(&a, "interpolateSolution")?;
-            let mesh = mesh_from(res)?;
+            let q = query_args(&a, "interpolateSolution")?;
+            let mesh = mesh_from(q.res)?;
             let loc = Locator::new(&mesh);
-            let np = sol.rows;
-            let mut out = Vec::with_capacity(xs.len() * cols.len());
-            for &c in &cols {
-                let u = &sol.data[c * np..(c + 1) * np];
-                out.extend(xs.iter().zip(&ys).map(|(&x, &y)| loc.value(u, x, y)));
+            let mut out = Vec::with_capacity(q.xs.len() * q.slices.len());
+            for &off in &q.slices {
+                let u = &q.data[off..off + q.np];
+                out.extend(q.xs.iter().zip(&q.ys).map(|(&x, &y)| loc.value(u, x, y)));
             }
-            one(mat(xs.len(), cols.len(), out))
+            one(q.shape(out))
         },
     );
     it.register(
         "evaluateGradient",
-        "[gx, gy] = evaluateGradient(results, xq, yq) — the gradient of the solution at points (NaN outside the mesh);\n  evaluateGradient(results, xq, yq, iT) at the times with indices iT.",
+        "[gx, gy] = evaluateGradient(results, xq, yq) — the gradient of the solution at points (NaN outside the mesh);\n  evaluateGradient(results, xq, yq, iT) at the times with indices iT; systems as in interpolateSolution (iU, iT).",
         |_, a, _| {
-            let (res, sol, xs, ys, cols) = query_args(&a, "evaluateGradient")?;
-            let mesh = mesh_from(res)?;
+            let q = query_args(&a, "evaluateGradient")?;
+            let mesh = mesh_from(q.res)?;
             let loc = Locator::new(&mesh);
-            let np = sol.rows;
             let (mut gx, mut gy) = (Vec::new(), Vec::new());
-            for &c in &cols {
-                let u = &sol.data[c * np..(c + 1) * np];
-                for (&x, &y) in xs.iter().zip(&ys) {
+            for &off in &q.slices {
+                let u = &q.data[off..off + q.np];
+                for (&x, &y) in q.xs.iter().zip(&q.ys) {
                     let g = loc.gradient(u, x, y);
                     gx.push(g.0);
                     gy.push(g.1);
                 }
             }
-            Ok(vec![mat(xs.len(), cols.len(), gx), mat(xs.len(), cols.len(), gy)])
+            Ok(vec![q.shape(gx), q.shape(gy)])
         },
     );
     it.register(
@@ -599,13 +641,40 @@ pub fn register(it: &mut Interpreter) {
     register_plots(it);
 }
 
-/// results, solution matrix, query x, query y, solution columns
-type Query<'a> = (&'a Value, Matrix, Vec<f64>, Vec<f64>, Vec<usize>);
+/// A query on results: the solution data, the nodes per slice, the query points, where
+/// each requested slice starts and the shape of the answer.
+struct Query<'a> {
+    res: &'a Value,
+    data: Vec<f64>,
+    np: usize,
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    slices: Vec<usize>,
+    dims: Vec<usize>,
+}
+
+impl Query<'_> {
+    fn shape(&self, v: Vec<f64>) -> Value {
+        if self.dims.len() <= 2 {
+            Value::Num(Matrix::new(self.xs.len(), v.len() / self.xs.len().max(1), v))
+        } else {
+            Value::Num(Matrix::nd(&self.dims, v))
+        }
+    }
+}
 
 fn query_args<'a>(a: &'a [Value], fname: &str) -> Result<Query<'a>> {
     let res = a.first().ok_or_else(|| Error::msg(format!("{fname} needs results from solvepde")))?;
     let Value::Struct(s) = res else { return Err(Error::msg(format!("{fname} needs results from solvepde or solvepdeeig"))) };
     let sol = s.get(0, "NodalSolution").or_else(|| s.get(0, "Eigenvectors")).ok_or_else(|| Error::msg(format!("{fname}: the results have no NodalSolution")))?.to_matrix()?;
+    let several = s.get(0, "SolutionTimes").is_some() || s.get(0, "Eigenvalues").is_some();
+    let d = sol.dims();
+    // nodes, equations, solutions (times or eigenvectors)
+    let (np, neq, nsol) = match d.len() {
+        0..=2 if several => (sol.rows, 1, sol.cols),
+        0..=2 => (sol.rows, sol.cols, 1),
+        _ => (d[0], d[1], d[2..].iter().product()),
+    };
     let p1 = a.get(1).ok_or_else(|| Error::msg(format!("{fname} needs query points")))?.to_matrix()?;
     let (xs, ys, rest) = if p1.rows == 2 && a.get(2).is_none_or(|v| v.size() == (1, 1) && p1.cols > 1 || p1.cols == 1 && v.size() == (1, 1)) && (a.len() == 2 || p1.cols > 1) {
         ((0..p1.cols).map(|c| p1.get(0, c)).collect(), (0..p1.cols).map(|c| p1.get(1, c)).collect(), 2)
@@ -616,22 +685,51 @@ fn query_args<'a>(a: &'a [Value], fname: &str) -> Result<Query<'a>> {
         }
         (p1.data, p2.data, 3)
     };
-    let cols = match a.get(rest) {
-        Some(v) => v.to_matrix()?.data.iter().map(|&k| if k >= 1.0 && (k as usize) <= sol.cols { Ok(k as usize - 1) } else { Err(Error::msg(format!("{fname}: index {k} is beyond the {} solutions", sol.cols))) }).collect::<Result<Vec<_>>>()?,
-        None if sol.cols == 1 => vec![0],
-        None => return Err(Error::msg(format!("{fname}: the results have {} solutions; give their indices", sol.cols)).hint(format!("{fname}(results, xq, yq, 1:{})", sol.cols))),
+    let idx = |v: Option<&Value>, max: usize, what: &str, hint: &str| -> Result<Vec<usize>> {
+        match v {
+            Some(v) => v.to_matrix()?.data.iter().map(|&k| if k >= 1.0 && k.fract() == 0.0 && (k as usize) <= max { Ok(k as usize - 1) } else { Err(Error::msg(format!("{fname}: {what} {k} is beyond the {max} there are"))) }).collect(),
+            None if max == 1 => Ok(vec![0]),
+            None => Err(Error::msg(format!("{fname}: the results have {max} {what}s; give their indices")).hint(hint.to_string())),
+        }
     };
-    Ok((res, sol, xs, ys, cols))
+    let (us, ts) = if neq > 1 {
+        let us = idx(a.get(rest), neq, "equation", &format!("{fname}(results, xq, yq, iU{})", if nsol > 1 { ", iT" } else { "" }))?;
+        (us, idx(a.get(rest + 1), nsol, "solution", &format!("{fname}(results, xq, yq, iU, 1:{nsol})"))?)
+    } else {
+        (vec![0], idx(a.get(rest), nsol, "solution", &format!("{fname}(results, xq, yq, 1:{nsol})"))?)
+    };
+    let mut slices = Vec::new();
+    for &t in &ts {
+        for &u in &us {
+            slices.push((t * neq + u) * np);
+        }
+    }
+    let dims = if neq > 1 && nsol > 1 { vec![xs.len(), us.len(), ts.len()] } else { vec![xs.len(), us.len() * ts.len()] };
+    Ok(Query { res, data: sol.data, np, xs, ys, slices, dims })
 }
 
-/// Initial values at the nodes (and initial rates).
-fn initial(it: &mut Interpreter, mesh: &Mesh, ic: Option<&(Coef, Option<Coef>)>) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
+/// Nodal gradients of every component (Np×N each, column-major).
+fn gradients(mesh: &Mesh, u: &[f64], neq: usize) -> (Vec<f64>, Vec<f64>) {
     let np = mesh.p.len();
+    let (mut gx, mut gy) = (Vec::with_capacity(u.len()), Vec::with_capacity(u.len()));
+    for c in 0..neq {
+        let (x, y) = fem::nodal_gradients(mesh, &u[c * np..(c + 1) * np]);
+        gx.extend(x);
+        gy.extend(y);
+    }
+    (gx, gy)
+}
+
+/// Initial values at the nodes (and initial rates), component-major.
+fn initial(it: &mut Interpreter, mesh: &Mesh, ic: Option<&(Coef, Option<Coef>)>, neq: usize) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
+    let np = mesh.p.len();
+    let dim = np * neq;
     let at = |it: &mut Interpreter, c: &Coef, what: &str| -> Result<Vec<f64>> {
         match c {
-            Coef::Const(v) if v.len() == 1 => Ok(vec![v[0]; np]),
-            Coef::Const(v) if v.len() == np => Ok(v.clone()),
-            Coef::Const(v) => Err(Error::msg(format!("the initial {what} has {} values for {np} nodes", v.len()))),
+            Coef::Const(v) if v.len() == 1 => Ok(vec![v[0]; dim]),
+            Coef::Const(v) if v.len() == dim => Ok(v.clone()),
+            Coef::Const(v) if v.len() == neq => Ok(v.iter().flat_map(|&x| std::iter::repeat_n(x, np)).collect()),
+            Coef::Const(v) => Err(Error::msg(format!("the initial {what} has {} values for {np} nodes and {neq} equation{}", v.len(), if neq == 1 { "" } else { "s" }))),
             Coef::Func(f) => {
                 let xs: Vec<f64> = mesh.p.iter().map(|p| p.0).collect();
                 let ys: Vec<f64> = mesh.p.iter().map(|p| p.1).collect();
@@ -642,14 +740,18 @@ fn initial(it: &mut Interpreter, mesh: &Mesh, ic: Option<&(Coef, Option<Coef>)>)
                 ]));
                 let r = it.call_function(f, vec![loc], 1)?.into_iter().next().ok_or_else(|| Error::msg(format!("the initial {what} function returned nothing")))?.to_matrix()?;
                 match r.data.len() {
-                    1 => Ok(vec![r.data[0]; np]),
-                    n if n == np => Ok(r.data),
-                    n => Err(Error::msg(format!("the initial {what} function returned {n} values for {np} nodes"))),
+                    1 => Ok(vec![r.data[0]; dim]),
+                    n if n == dim && (neq == 1 || r.rows == neq) => {
+                        // N×Np, a column per node
+                        Ok((0..neq).flat_map(|c| (0..np).map(move |j| (c, j))).map(|(c, j)| r.data[j * neq + c]).collect())
+                    }
+                    n if n == dim && r.rows == np => Ok(r.data),
+                    n => Err(Error::msg(format!("the initial {what} function returned {n} values for {np} nodes and {neq} equation{}", if neq == 1 { "" } else { "s" })).hint("return an N×M matrix: one column per point")),
                 }
             }
         }
     };
-    let Some((u0, v0)) = ic else { return Ok((vec![0.0; np], None)) };
+    let Some((u0, v0)) = ic else { return Ok((vec![0.0; dim], None)) };
     let u = at(it, u0, "u")?;
     let v = v0.as_ref().map(|c| at(it, c, "ut")).transpose()?;
     Ok((u, v))
@@ -782,9 +884,9 @@ fn register_legacy(it: &mut Interpreter) {
             let ac = legacy_coef(a.get(3), "a", 0.0)?;
             let f = legacy_coef(a.get(4), "f", 0.0)?;
             let set = |c: Coef, ac: Coef, f: Coef| vec![CoefSet { faces: None, m: Coef::zero(), d: Coef::zero(), c, a: ac, f }];
-            let k = fem::assemble(it, &mesh, &set(c, Coef::zero(), f), &[], &[], None, f64::NAN)?;
+            let k = fem::assemble(it, &mesh, &set(c, Coef::zero(), f), &[], &[], None, f64::NAN, 1)?;
             // the a term as its own matrix: assemble with c = 0, d = a
-            let mm = fem::assemble(it, &mesh, &[CoefSet { faces: None, m: Coef::zero(), d: ac, c: Coef::zero(), a: Coef::zero(), f: Coef::zero() }], &[], &[], None, f64::NAN)?;
+            let mm = fem::assemble(it, &mesh, &[CoefSet { faces: None, m: Coef::zero(), d: ac, c: Coef::zero(), a: Coef::zero(), f: Coef::zero() }], &[], &[], None, f64::NAN, 1)?;
             let np = mesh.p.len();
             let mv = mm.d.unwrap_or_else(|| crate::sparse::SparseMatrix::zeros(np, np));
             Ok(vec![crate::sparse::value(k.k), crate::sparse::value(mv), col(k.f)])
