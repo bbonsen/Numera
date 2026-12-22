@@ -1,6 +1,7 @@
 //! The `numera` command-line tool.
 
 use numera_core::notebook;
+mod update;
 mod web;
 
 use numera_core::Interpreter;
@@ -31,6 +32,7 @@ Usage:
                                       Open the notebook app in your browser
   numera mcp                          Serve the Model Context Protocol on stdio
   numera functions                    Print the built-in functions and their help as JSON
+  numera update [--check] [--yes]     Install the newest release (checksum-verified)
   numera --help | --version
 ";
 
@@ -129,6 +131,7 @@ fn main() -> ExitCode {
             web::serve(port, ui)
         }
         Some("functions") => print_functions(),
+        Some("update") => update::run(&args[1..]),
         Some("mcp") => {
             let stdin = std::io::stdin();
             numera_mcp::Server::new().serve(stdin.lock(), std::io::stdout()).map_err(|e| e.to_string())

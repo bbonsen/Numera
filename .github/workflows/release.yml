@@ -15,6 +15,12 @@ name: Release
 # before building when any platform's signing secrets are missing; a manual run may still
 # build unsigned (review GR-3).
 #
+# Automatic updates: with the TAURI_SIGNING_PRIVATE_KEY secret (a minisign key made with
+# `tauri signer generate`, separate from the certificates above) each app job also builds the
+# updater artifacts and their signatures, and the Checksums job writes latest.json, the manifest
+# the desktop app polls. Without the secret that is skipped with a notice and the release has no
+# latest.json, so installed apps simply see no update. SIGNING_REQUIRED covers this key too.
+#
 # Hardening (review GR-1): actions are pinned by commit, the token is handed only to the steps
 # that create or upload the release, and no build cache is restored, so nothing a pull request
 # wrote to a cache can end up in a release.
@@ -47,6 +53,7 @@ env:
   HAS_WINDOWS_PFX: ${{ secrets.WINDOWS_CERTIFICATE != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
   HAS_AZURE_SIGNING: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_SIGNING_ENDPOINT != '' && secrets.AZURE_SIGNING_ACCOUNT != '' && secrets.AZURE_SIGNING_PROFILE != '' }}
   HAS_GPG_KEY: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+  HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
   WINDOWS_TIMESTAMP_URL: http://timestamp.digicert.com
 
 jobs:
@@ -70,6 +77,7 @@ jobs:
           [[ "$HAS_APPLE_CERT" == true && "$HAS_APPLE_NOTARY" == true ]] || missing+=("macOS (certificate and notarization)")
           [[ "$HAS_WINDOWS_PFX" == true || "$HAS_AZURE_SIGNING" == true ]] || missing+=("Windows")
           [[ "$HAS_GPG_KEY" == true ]] || missing+=("GPG for the checksums")
+          [[ "$HAS_UPDATER_KEY" == true ]] || missing+=("the update-signing key (TAURI_SIGNING_PRIVATE_KEY)")
           if (( ${#missing[@]} )); then
             echo "::error::SIGNING_REQUIRED is true but signing secrets are missing for: ${missing[*]}. Add them (docs/RELEASING.md), or build unsigned with a manual run of this workflow."
             exit 1
@@ -230,6 +238,30 @@ jobs:
           @{ bundle = @{ windows = $win } } | ConvertTo-Json -Depth 5 | Set-Content -Path $path -Encoding utf8
           "NUMERA_TAURI_ARGS=--config $($path -replace '\\', '/')" >> $env:GITHUB_ENV
 
+      # Updater artifacts (Numera_<arch>.app.tar.gz, and the NSIS/MSI/AppImage/deb themselves)
+      # get a minisign signature (<file>.sig) from this key; the app checks it against the
+      # public key built into it before installing anything.
+      - name: Update signing setup
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [[ "$HAS_UPDATER_KEY" != true ]]; then
+            echo "::notice::No TAURI_SIGNING_PRIVATE_KEY secret: update signing skipped. This build has no updater artifacts, so installed apps will not be offered it as an automatic update (docs/RELEASING.md, 'Automatic updates')."
+            exit 0
+          fi
+          dir="$RUNNER_TEMP"
+          [[ "$RUNNER_OS" == Windows ]] && dir=$(cygpath -m "$RUNNER_TEMP")
+          cfg="$dir/tauri-updater.json"
+          echo '{"bundle":{"createUpdaterArtifacts":true}}' > "$cfg"
+          {
+            echo "NUMERA_TAURI_ARGS=${NUMERA_TAURI_ARGS:+$NUMERA_TAURI_ARGS }--config $cfg"
+            echo "TAURI_SIGNING_PRIVATE_KEY=$TAURI_SIGNING_PRIVATE_KEY"
+            echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+          echo "Update signing on: the updater artifacts will be signed."
+
       - name: Build and upload the installers
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
@@ -237,7 +269,29 @@ jobs:
         with:
           tagName: ${{ env.TAG }}
           releaseId: ${{ needs.release.outputs.id }}
+          # latest.json is written once, by the Checksums job, from every platform's signature
+          includeUpdaterJson: false
           args: --target ${{ matrix.target }} ${{ env.NUMERA_TAURI_ARGS }} -- --locked
+
+      - name: Check the updater signatures
+        if: env.HAS_UPDATER_KEY == 'true'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          case "$RUNNER_OS" in
+            macOS) sigs=("$BUNDLE"/macos/*.app.tar.gz.sig) ;;
+            Windows) sigs=("$BUNDLE"/nsis/*.exe.sig "$BUNDLE"/msi/*.msi.sig) ;;
+            Linux) sigs=("$BUNDLE"/appimage/*.AppImage.sig) ;;
+          esac
+          echo "### Update signing: ${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
+          if (( ${#sigs[@]} == 0 )); then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is set but the build made no signed updater artifact"
+            exit 1
+          fi
+          for f in "${sigs[@]}"; do
+            echo "$(basename "${f%.sig}"): update signature made"
+            echo "- $(basename "${f%.sig}"): update signature made" >> "$GITHUB_STEP_SUMMARY"
+          done
 
       # Tauri notarizes and staples the .app inside the disk image; the image itself is
       # notarized and stapled here so it opens without a network check, then re-uploaded.
@@ -498,13 +552,36 @@ jobs:
     if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TAG }}
+          path: source
       - name: SHA-256 of every asset
         env:
           GH_TOKEN: ${{ github.token }}
+          ALL_BUILT: ${{ needs.app.result == 'success' }}
         run: |
           mkdir assets && cd assets
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY"
-          rm -f SHA256SUMS.txt SHA256SUMS.txt.asc
+          rm -f SHA256SUMS.txt SHA256SUMS.txt.asc latest.json
+          # The update manifest, from every platform's signed updater artifact; it is hashed
+          # below with the rest.
+          if [[ "$HAS_UPDATER_KEY" == true ]]; then
+            node --test ../source/.github/scripts/
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body -q .body > "$RUNNER_TEMP/notes.md"
+            status=0
+            node ../source/.github/scripts/updater-manifest.mjs . "$TAG" "$GITHUB_REPOSITORY" "$RUNNER_TEMP/notes.md" > latest.json || status=$?
+            if (( status == 3 )) && [[ "$ALL_BUILT" == true ]]; then
+              echo "::error::latest.json lacks a platform although every app built (see above)"; exit 1
+            elif (( status != 0 && status != 3 )); then
+              exit "$status"
+            fi
+            cat latest.json
+            echo "- latest.json: written (automatic updates)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::notice::No TAURI_SIGNING_PRIVATE_KEY secret: no latest.json, so installed apps are not offered this release automatically."
+            echo "- latest.json: not written (no update-signing key)" >> "$GITHUB_STEP_SUMMARY"
+          fi
           # copies under names without the version, so the README and website can link to
           # releases/latest/download/<name>
           stable=()
@@ -556,6 +633,7 @@ jobs:
         run: |
           files=(assets/SHA256SUMS.txt)
           [[ -f assets/SHA256SUMS.txt.asc ]] && files+=(assets/SHA256SUMS.txt.asc)
+          [[ -f assets/latest.json ]] && files+=(assets/latest.json)
           gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
       - name: Publish
         if: needs.app.result == 'success' && needs.cli.result == 'success'
