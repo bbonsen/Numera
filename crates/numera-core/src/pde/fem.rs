@@ -1038,6 +1038,98 @@ pub fn solve_transient(it: &mut Interpreter, pb: &Problem, tlist: &[f64], u0: &[
     Ok(out)
 }
 
+// ---------------------------------------------------------------- error indicators
+
+/// Residual error indicators per triangle of a linear mesh: ηₖ² = hₖ²·‖f − a·u‖²ₖ plus half
+/// of h_E·‖[n·c∇u]‖²_E over the interior edges of the triangle (the jumps of the normal flux),
+/// as MATLAB's adaptmesh uses.
+pub fn indicators(it: &mut Interpreter, pb: &Problem, u: &[f64]) -> Result<Vec<f64>> {
+    let mesh = pb.mesh;
+    let n = pb.n;
+    let np = mesh.p.len();
+    let ne = mesh.t.len();
+    let which = sets_of(mesh, pb.coefs)?;
+    let (phi, dphi) = basis(1, 1.0 / 3.0, 1.0 / 3.0);
+    let mut eta2 = vec![0.0; ne];
+    // flux c∇u of each component, per element
+    let mut flux = vec![vec![(0.0, 0.0); n]; ne];
+    for (si, set) in pb.coefs.iter().enumerate() {
+        let elems: Vec<usize> = (0..ne).filter(|&e| which[e] == si).collect();
+        if elems.is_empty() {
+            continue;
+        }
+        let (mut xs, mut ys, mut sub) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut uu, mut ux, mut uy) = (Vec::new(), Vec::new(), Vec::new());
+        for &e in &elems {
+            let nodes = mesh.t[e].to_vec();
+            let (p, _, g) = map_at(mesh, &nodes, &phi, &dphi);
+            xs.push(p.0);
+            ys.push(p.1);
+            sub.push(mesh.tface[e] as f64);
+            for c in 0..n {
+                let v = |j: usize| u[c * np + nodes[j]];
+                uu.push((0..3).map(|j| phi[j] * v(j)).sum::<f64>());
+                ux.push((0..3).map(|j| g[j].0 * v(j)).sum::<f64>());
+                uy.push((0..3).map(|j| g[j].1 * v(j)).sum::<f64>());
+            }
+        }
+        let loc = Loc { x: &xs, y: &ys, nx: None, ny: None, sub: &sub };
+        let st = State { u: &uu, ux: &ux, uy: &uy, time: f64::NAN, rows: n };
+        let (cr, cv) = eval(it, &set.c, &loc, &st, "c")?;
+        let cten = c_blocks(cr, &cv, n)?;
+        let av = if set.a.is_zero() { None } else {
+            let (r, v) = eval(it, &set.a, &loc, &st, "a")?;
+            Some(mat_coef(r, &v, n, "a")?)
+        };
+        let fv = if set.f.is_zero() { None } else {
+            let (r, v) = eval(it, &set.f, &loc, &st, "f")?;
+            Some(vec_coef(r, &v, n, "f")?)
+        };
+        for (k, &e) in elems.iter().enumerate() {
+            let [a0, b0, c0] = mesh.t[e];
+            let h2 = [(a0, b0), (b0, c0), (c0, a0)].iter().map(|&(i, j)| (mesh.p[i].0 - mesh.p[j].0).powi(2) + (mesh.p[i].1 - mesh.p[j].1).powi(2)).fold(0.0, f64::max);
+            let mut r2 = 0.0;
+            for i in 0..n {
+                let mut r = fv.as_ref().map_or(0.0, |f| f[k * n + i]);
+                if let Some(a) = &av {
+                    for j in 0..n {
+                        r -= a[k][i * n + j] * uu[k * n + j];
+                    }
+                }
+                r2 += r * r;
+                let mut fl = (0.0, 0.0);
+                for j in 0..n {
+                    let [c11, c21, c12, c22] = cten[k][i * n + j];
+                    let (gx, gy) = (ux[k * n + j], uy[k * n + j]);
+                    fl.0 += c11 * gx + c12 * gy;
+                    fl.1 += c21 * gx + c22 * gy;
+                }
+                flux[e][i] = fl;
+            }
+            eta2[e] += h2 * mesh.area(e).abs() * r2;
+        }
+    }
+    let mut first: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+    for (e, t) in mesh.t.iter().enumerate() {
+        for i in 0..3 {
+            let (a, b) = (t[i], t[(i + 1) % 3]);
+            let key = (a.min(b), a.max(b));
+            if let Some(o) = first.remove(&key) {
+                let (pa, pb2) = (mesh.p[a], mesh.p[b]);
+                let len = (pb2.0 - pa.0).hypot(pb2.1 - pa.1);
+                let (nx, ny) = ((pb2.1 - pa.1) / len, -(pb2.0 - pa.0) / len);
+                let jump: f64 = (0..n).map(|c| ((flux[e][c].0 - flux[o][c].0) * nx + (flux[e][c].1 - flux[o][c].1) * ny).powi(2)).sum();
+                let add = 0.5 * len * len * jump;
+                eta2[e] += add;
+                eta2[o] += add;
+            } else {
+                first.insert(key, e);
+            }
+        }
+    }
+    Ok(eta2.into_iter().map(f64::sqrt).collect())
+}
+
 // ---------------------------------------------------------------- gradients and queries
 
 /// Gradients at the nodes: the average over the elements around each node, weighted by
@@ -1178,18 +1270,21 @@ pub fn l2_error(mesh: &Mesh, u: &[f64], exact: impl Fn(f64, f64) -> f64) -> f64 
     s.sqrt()
 }
 
-/// The mass matrix of the mesh (∫ φᵢ φⱼ), e.g. for eigenvalue problems with d = 1.
-pub fn matrices_for_eigen(it: &mut Interpreter, pb: &Problem) -> Result<(SparseMatrix, SparseMatrix, Split)> {
+/// K and the right-side matrix of an eigenvalue problem over the free unknowns:
+/// −∇·(c∇u) + a·u = λ·d·u, or = λ²·m·u when m ≠ 0 (then the flag is true).
+pub fn matrices_for_eigen(it: &mut Interpreter, pb: &Problem) -> Result<(SparseMatrix, SparseMatrix, Split, bool)> {
     let sys = assemble(it, pb.mesh, pb.coefs, pb.bcs, pb.edge_faces, None, f64::NAN, pb.n)?;
     let np = pb.mesh.p.len() * pb.n;
-    let d = sys.d.ok_or_else(|| Error::msg("solvepdeeig needs d ≠ 0: the problem is −∇·(c∇u) + a u = λ d u"))?;
-    if sys.m.is_some() {
-        return Err(Error::msg("solvepdeeig with m ≠ 0 (λ² terms) is not supported yet"));
-    }
+    let (d, squared) = match (sys.d, sys.m) {
+        (Some(_), Some(_)) => return Err(Error::msg("solvepdeeig: give d or m, not both").hint("−∇·(c∇u) + a u = λ d u, or = λ² m u")),
+        (Some(d), None) => (d, false),
+        (None, Some(m)) => (m, true),
+        (None, None) => return Err(Error::msg("solvepdeeig needs d ≠ 0 (−∇·(c∇u) + a u = λ d u) or m ≠ 0 (= λ² m u)")),
+    };
     let dir: Vec<Option<f64>> = dirichlet(it, pb.mesh, pb.bcs, pb.edge_faces, None, f64::NAN, pb.n)?.into_iter().map(|d| d.map(|_| 0.0)).collect();
     let s = split(&dir);
     let zeros = vec![0.0; np];
     let (k, _) = reduce(&sys.k, &s, &zeros);
     let (m, _) = reduce(&d, &s, &zeros);
-    Ok((k, m, s))
+    Ok((k, m, s, squared))
 }

@@ -506,8 +506,83 @@ pub fn register(it: &mut Interpreter) {
         },
     );
     it.register(
+        "adaptmesh",
+        "results = adaptmesh(model) — solve a static problem while refining the mesh where a residual error indicator is large\n  (interior residual h·‖f − a·u‖ plus jumps of the normal flux n·c∇u across edges, on linear elements; marked triangles\n  are split by longest-edge bisection, which keeps the mesh conforming and its angles). model.Mesh becomes the final mesh\n  (made quadratic again if it was) and results are those of solvepde on it, with results.ErrorIndicator per triangle.\n  Options: \"Ngen\", k (most refinement rounds, 10), \"Maxt\", n (stop beyond n triangles, 50000), \"Tripick\" \"pdeadworst\"\n  (refine η ≥ Par·max η, the default) or \"pdeadgsc\" (η ≥ Par·rms η), \"Par\", p (0.5), \"Toler\", t (stop once\n  √Σηₖ² ≤ t·max|u|; 0 by default).",
+        |it, a, _| {
+            let m = model_of(a.first(), "adaptmesh")?;
+            let o = name_values(&a[1..], &["Ngen", "Maxt", "Tripick", "Par", "Toler", "Nonlin"])?;
+            let ngen = o.get("Ngen").map(|v| v.as_scalar()).transpose()?.unwrap_or(10.0).clamp(0.0, 1000.0) as usize;
+            let maxt = o.get("Maxt").map(|v| v.as_scalar()).transpose()?.unwrap_or(50_000.0).max(1.0);
+            let par = o.get("Par").map(|v| v.as_scalar()).transpose()?.unwrap_or(0.5);
+            let toler = o.get("Toler").map(|v| v.as_scalar()).transpose()?.unwrap_or(0.0);
+            let worst = match o.text("Tripick")?.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                None | Some("pdeadworst") => true,
+                Some("pdeadgsc") => false,
+                Some(other) => return Err(Error::msg(format!("adaptmesh: Tripick is \"pdeadworst\" or \"pdeadgsc\", got \"{other}\""))),
+            };
+            let (g, mesh0, coefs, bcs, neq) = {
+                let d = m.0.borrow();
+                let g = d.geom.clone().ok_or_else(|| Error::msg("the model has no geometry yet"))?;
+                let mesh = d.mesh.clone().ok_or_else(|| Error::msg("the model has no mesh yet").hint("generateMesh(model)"))?;
+                if d.coefs.is_empty() {
+                    return Err(Error::msg("the model has no coefficients yet"));
+                }
+                if d.coefs.iter().any(|c| !c.m.is_zero() || !c.d.is_zero()) {
+                    return Err(Error::msg("adaptmesh is for static problems (m = d = 0)"));
+                }
+                (g, mesh, d.coefs.clone(), d.bcs.clone(), d.neq())
+            };
+            let ef = edge_faces(&g);
+            let quadratic = mesh0.order == 2;
+            let mut mesh = mesh::linear(&mesh0);
+            let mut eta;
+            let mut gen = 0;
+            loop {
+                let pb = Problem { mesh: &mesh, n: neq, coefs: &coefs, bcs: &bcs, edge_faces: &ef };
+                let u = fem::solve_static(it, &pb)?;
+                eta = fem::indicators(it, &pb, &u)?;
+                if gen >= ngen || mesh.t.len() as f64 >= maxt {
+                    break;
+                }
+                let total = eta.iter().map(|e| e * e).sum::<f64>().sqrt();
+                let size = u.iter().fold(0.0f64, |a, &b| a.max(b.abs()));
+                if total <= toler * size {
+                    break;
+                }
+                let cut = if worst {
+                    par * eta.iter().copied().fold(0.0, f64::max)
+                } else {
+                    par * (eta.iter().map(|e| e * e).sum::<f64>() / eta.len().max(1) as f64).sqrt()
+                };
+                let marked: Vec<bool> = eta.iter().map(|&e| e >= cut && e > 0.0).collect();
+                if !marked.iter().any(|&b| b) {
+                    break;
+                }
+                mesh = mesh::refine_marked(&mesh, &g, &marked);
+                gen += 1;
+                crate::interrupt::check()?;
+            }
+            if quadratic {
+                mesh::make_quadratic(&mut mesh, &g);
+            }
+            let pb = Problem { mesh: &mesh, n: neq, coefs: &coefs, bcs: &bcs, edge_faces: &ef };
+            let u = fem::solve_static(it, &pb)?;
+            let (gx, gy) = gradients(&mesh, &u, neq);
+            let np = mesh.p.len();
+            let mv = mesh_value(&mesh);
+            m.0.borrow_mut().mesh = Some(mesh);
+            one(struct_val(StructArray::scalar(vec![
+                ("NodalSolution".into(), mat(np, neq, u)),
+                ("XGradients".into(), mat(np, neq, gx)),
+                ("YGradients".into(), mat(np, neq, gy)),
+                ("ErrorIndicator".into(), col(eta)),
+                ("Mesh".into(), mv),
+            ])))
+        },
+    );
+    it.register(
         "solvepdeeig",
-        "results = solvepdeeig(model, [lo hi]) — the eigenvalues λ in [lo, hi] of  −∇·(c∇u) + a u = λ d u  (with the model's\n  boundary conditions; Dirichlet ones are taken as u = 0). results.Eigenvalues (ascending), results.Eigenvectors\n  (one column per eigenvalue, d-normalized), results.Mesh. Shift-invert Lanczos for large meshes.",
+        "results = solvepdeeig(model, [lo hi]) — the eigenvalues λ in [lo, hi] of  −∇·(c∇u) + a u = λ d u, or of = λ² m u when m ≠ 0\n  (d = 0; the λ ≥ 0 are returned: natural frequencies of m u'' − ∇·(c∇u) + a u = 0) (with the model's\n  boundary conditions; Dirichlet ones are taken as u = 0). results.Eigenvalues (ascending), results.Eigenvectors\n  (one column per eigenvalue, d-normalized), results.Mesh. Shift-invert Lanczos for large meshes.",
         |it, a, _| {
             let m = model_of(a.first(), "solvepdeeig")?;
             let range = a.get(1).ok_or_else(|| Error::msg("solvepdeeig needs a range [lo hi]"))?.to_matrix()?;
@@ -530,8 +605,17 @@ pub fn register(it: &mut Interpreter) {
             }
             let ef = edge_faces(&g);
             let pb = Problem { mesh: &mesh, n: neq, coefs: &coefs, bcs: &bcs, edge_faces: &ef };
-            let (k, mm, split) = fem::matrices_for_eigen(it, &pb)?;
-            let (vals, vecs) = eig_range(&k, &mm, lo, hi)?;
+            let (k, mm, split, squared) = fem::matrices_for_eigen(it, &pb)?;
+            let (vals, vecs) = if squared {
+                // λ² = μ: the λ ≥ 0 in [lo, hi]
+                if hi <= 0.0 {
+                    return Err(Error::msg("solvepdeeig with m ≠ 0 finds λ ≥ 0 (λ² m u): give hi > 0"));
+                }
+                let (mu, v) = eig_range(&k, &mm, lo.max(0.0).powi(2), hi * hi)?;
+                (mu.into_iter().map(|x| x.max(0.0).sqrt()).collect(), v)
+            } else {
+                eig_range(&k, &mm, lo, hi)?
+            };
             let np = mesh.p.len();
             let dim = np * neq;
             let ne = vals.len();
