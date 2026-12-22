@@ -14,8 +14,12 @@
 //! with `obj@Super(args)` in a constructor and `m@Super(obj, args)` in a method (a
 //! constructor that does not call its superclass's constructor has it called with no
 //! arguments first; a class without a constructor passes its arguments to the nearest
-//! one above it); `@Name` class folders, with methods in their own files; enumerations.
-//! Not yet: events and listeners, arrays of handle objects, several user superclasses.
+//! one above it); `@Name` class folders, with methods in their own files; enumerations;
+//! arrays of handle objects (a struct array tagged with the class, one handle per
+//! element in a hidden field); `events`, `notify`, `addlistener`/`listener`; several user
+//! superclasses; objects saved in MAT files ([`saved_form`], [`Interpreter::restored_form`]).
+//! Not yet: property events (`SetObservable`), deleting handle objects (`isvalid`),
+//! `saveobj`/`loadobj`.
 
 use crate::ast::{BinOp, ClassDef, Expr, FuncDef, PropDef, UnOp, Visibility};
 use crate::containers::{struct_val, summary, StructArray};
@@ -36,7 +40,8 @@ pub(crate) struct ClassInfo {
     pub def: Rc<ClassDef>,
     pub origin: Option<Rc<Origin>>,
     pub scope: LocalFunctions,
-    pub parent: Option<Rc<ClassInfo>>,
+    /// The user classes this one is derived from (`classdef C < A & B`), in order.
+    pub parents: Vec<Rc<ClassInfo>>,
     pub handle: bool,
     /// Defined in a classdef file (found again on the path each time it is used).
     pub from_file: bool,
@@ -46,8 +51,8 @@ pub(crate) struct ClassInfo {
     /// restricted access or is `Dependent`: reading and setting properties go through
     /// [`Interpreter::object_get`] and [`Interpreter::object_set`].
     guarded: bool,
-    /// The constructor calls its superclass's constructor itself (`obj@Super(…)`).
-    calls_super: bool,
+    /// For each parent: the constructor calls that class's constructor itself (`obj@A(…)`).
+    calls_super: Vec<bool>,
 }
 
 impl ClassInfo {
@@ -64,12 +69,12 @@ impl ClassInfo {
                 return Some((f.clone(), self.clone()));
             }
         }
-        self.parent.as_ref().and_then(|p| p.method(name))
+        self.parents.iter().find_map(|p| p.method(name))
     }
     fn static_method(self: &Rc<Self>, name: &str) -> Option<(Rc<FuncDef>, Rc<ClassInfo>)> {
         match self.statics().find(|f| f.name == name) {
             Some(f) => Some((f.clone(), self.clone())),
-            None => self.parent.as_ref().and_then(|p| p.static_method(name)),
+            None => self.parents.iter().find_map(|p| p.static_method(name)),
         }
     }
     fn constructor(&self) -> Option<Rc<FuncDef>> {
@@ -84,10 +89,31 @@ impl ClassInfo {
     }
     /// This class and every class above it.
     fn lineage(self: &Rc<Self>) -> Vec<Rc<ClassInfo>> {
-        let mut out = vec![self.clone()];
-        while let Some(p) = out.last().and_then(|c| c.parent.clone()) {
-            out.push(p);
+        // depth first, each class once
+        let mut out: Vec<Rc<ClassInfo>> = Vec::new();
+        let mut todo = vec![self.clone()];
+        while let Some(c) = todo.pop() {
+            if out.iter().any(|o| o.def.name == c.def.name) {
+                continue;
+            }
+            todo.extend(c.parents.iter().rev().cloned());
+            out.push(c);
         }
+        out
+    }
+    /// Every class above this one and then this one, each before the classes derived from
+    /// it, left to right (`C < A & B`: A's, B's, C's): the order properties are listed in.
+    fn ancestry(self: &Rc<Self>) -> Vec<Rc<ClassInfo>> {
+        let mut out: Vec<Rc<ClassInfo>> = Vec::new();
+        fn visit(c: &Rc<ClassInfo>, out: &mut Vec<Rc<ClassInfo>>) {
+            for p in &c.parents {
+                visit(p, out);
+            }
+            if !out.iter().any(|o| o.def.name == c.def.name) {
+                out.push(c.clone());
+            }
+        }
+        visit(self, &mut out);
         out
     }
     fn is_a(self: &Rc<Self>, name: &str) -> bool {
@@ -173,6 +199,51 @@ fn access_word(v: Visibility) -> &'static str {
 pub(crate) struct HandleObj {
     class: &'static str,
     props: RefCell<StructArray>,
+    /// The listeners `addlistener` attached, for `notify`.
+    listeners: RefCell<Vec<Rc<ListenerObj>>>,
+}
+
+/// A listener: what `addlistener(obj, "Event", @callback)` gives back. `notify` calls the
+/// callback with the source object and the event data while `Enabled` is true;
+/// `delete(lh)` detaches it.
+#[derive(Debug)]
+pub(crate) struct ListenerObj {
+    event: String,
+    callback: Value,
+    enabled: std::cell::Cell<bool>,
+    source: std::rc::Weak<dyn Object>,
+}
+
+impl Object for ListenerObj {
+    fn class(&self) -> &'static str {
+        "event.listener"
+    }
+    fn display(&self, name: &str) -> String {
+        let mut out = if name.is_empty() { String::new() } else { format!("{name} =\n") };
+        out.push_str(&format!("  listener for event `{}` (Enabled: {})\n", self.event, self.enabled.get()));
+        out
+    }
+    fn describe(&self) -> String {
+        "1×1 event.listener".into()
+    }
+    fn property(&self, name: &str) -> Option<Value> {
+        Some(match name {
+            "EventName" => Value::Char(self.event.clone()),
+            "Enabled" => Value::boolean(self.enabled.get()),
+            "Callback" => self.callback.clone(),
+            "Source" => self.source.upgrade().map(|o| handle_val(Handle::Object(ObjRef(o)))).unwrap_or_else(crate::containers::empty),
+            _ => return None,
+        })
+    }
+    fn set_property(&self, name: &str, v: &Value) -> Option<Result<()>> {
+        match name {
+            "Enabled" => Some(v.to_matrix().map(|m| self.enabled.set(m.data.first().is_some_and(|&x| x != 0.0)))),
+            _ => Some(Err(Error::msg(format!("A listener's `{name}` cannot be set")).hint("only Enabled can be changed"))),
+        }
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 impl Object for HandleObj {
@@ -231,9 +302,14 @@ pub(crate) fn object_text(name: &str, class: &str, props: &StructArray) -> Strin
         }
         return out;
     }
-    if props.numel() != 1 {
+    if props.numel() != 1 || props.field_index(HANDLE).is_some() {
         out.push_str(&format!("  {} {class} array with properties:\n\n", crate::containers::dims_text(&props.dims())));
-        for f in &props.fields {
+        // an array of handles: the first object's properties
+        let names = match props.field_index(HANDLE).and_then(|k| props.elems.first().map(|e| props_of(&e[k]))) {
+            Some(p) => p.fields,
+            None => props.fields.clone(),
+        };
+        for f in &names {
             out.push_str(&format!("    {f}\n"));
         }
         return out;
@@ -307,20 +383,19 @@ impl Interpreter {
                 return Ok(c.clone());
             }
         }
-        let mut parent = None;
+        let mut parents: Vec<Rc<ClassInfo>> = Vec::new();
         let mut handle = false;
         for s in &def.supers {
             match s.as_str() {
                 "handle" => handle = true,
                 // mixins that change nothing here
                 "matlab.mixin.Copyable" | "matlab.mixin.CustomDisplay" | "matlab.mixin.SetGet" => handle = true,
+                // event data: a handle class with EventName and Source (set by notify)
+                "event.EventData" => handle = true,
                 other => {
-                    if parent.is_some() {
-                        return Err(Error::msg(format!("{}: more than one user superclass is not supported yet", def.name)));
-                    }
                     let p = self.class_info(other)?.ok_or_else(|| Error::msg(format!("{}: superclass `{other}` is not defined", def.name)))?;
                     handle |= p.handle;
-                    parent = Some(p);
+                    parents.push(p);
                 }
             }
         }
@@ -329,14 +404,11 @@ impl Interpreter {
         for f in def.methods.iter().chain(&def.statics).chain(extra.iter().map(|e| &e.0)).filter(|f| f.name != def.name) {
             scope.insert(f.name.clone(), f.clone());
         }
-        let guarded = parent.as_ref().is_some_and(|p: &Rc<ClassInfo>| p.guarded)
+        let guarded = parents.iter().any(|p| p.guarded)
             || def.props.iter().any(|p| p.dependent || p.get_access != Visibility::Public || p.set_access != Visibility::Public || validated(p))
             || def.methods.iter().chain(extra.iter().map(|e| &e.0)).any(|f| f.name.starts_with("get.") || f.name.starts_with("set."));
-        let calls_super = match (&parent, &origin) {
-            (Some(p), Some(o)) => o.text.contains(&format!("@{}", p.def.name)),
-            _ => false,
-        };
-        let info = Rc::new(ClassInfo { def: def.clone(), origin, scope: Rc::new(scope), parent, handle, from_file, extra, guarded, calls_super });
+        let calls_super = parents.iter().map(|p| origin.as_ref().is_some_and(|o| o.text.contains(&format!("@{}", p.def.name)))).collect();
+        let info = Rc::new(ClassInfo { def: def.clone(), origin, scope: Rc::new(scope), parents, handle, from_file, extra, guarded, calls_super });
         self.classes.insert(def.name.clone(), info.clone());
         Ok(info)
     }
@@ -404,7 +476,11 @@ impl Interpreter {
     fn default_object(&mut self, info: &Rc<ClassInfo>) -> Result<Value> {
         // properties of the classes above first, then this class's own
         let mut props: Vec<(String, Value)> = Vec::new();
-        for c in info.lineage().into_iter().rev() {
+        if info.lineage().iter().any(|c| c.def.supers.iter().any(|s| s == "event.EventData")) {
+            props.push(("EventName".into(), Value::Char(String::new())));
+            props.push(("Source".into(), crate::containers::empty()));
+        }
+        for c in info.ancestry().into_iter() {
             for p in c.def.props.iter().filter(|p| !p.constant && !p.dependent) {
                 let v = match &p.default {
                     Some(e) => {
@@ -421,7 +497,7 @@ impl Interpreter {
         }
         let mut st = StructArray::scalar(props);
         Ok(if info.handle {
-            handle_val(Handle::Object(ObjRef(Rc::new(HandleObj { class: intern(&info.def.name), props: RefCell::new(st) }))))
+            handle_val(Handle::Object(ObjRef(Rc::new(HandleObj { class: intern(&info.def.name), props: RefCell::new(st), listeners: RefCell::new(Vec::new()) }))))
         } else {
             st.class = Some(Rc::from(info.def.name.as_str()));
             struct_val(st)
@@ -448,6 +524,18 @@ impl Interpreter {
 
     /// Run the constructor of `info`, or of the nearest class above it that has one, on `obj`.
     fn construct_into(&mut self, info: &Rc<ClassInfo>, obj: Value, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+        // no constructor of its own and several superclasses: each one's, with no arguments
+        if info.constructor().is_none() && info.parents.len() > 1 {
+            if !args.is_empty() {
+                return Err(Error::msg(format!("{}: a class with several superclasses needs its own constructor to take arguments", info.def.name))
+                    .hint(format!("add `function obj = {}(…)` that calls obj@Super(…) for each superclass", info.def.name)));
+            }
+            let mut obj = obj;
+            for p in info.parents.clone() {
+                obj = self.construct_into(&p, obj, Vec::new(), 1)?.into_iter().next().unwrap_or_else(crate::containers::empty);
+            }
+            return Ok(vec![obj]);
+        }
         let Some((ctor, owner)) = info.lineage().into_iter().find_map(|c| c.constructor().map(|f| (f, c))) else {
             if !args.is_empty() {
                 return Err(Error::msg(format!("{}: the class has no constructor, so it takes no arguments", info.def.name))
@@ -457,8 +545,8 @@ impl Interpreter {
         };
         // a constructor that does not call its superclass's constructor has it called first
         let mut obj = obj;
-        if let Some(parent) = owner.parent.clone().filter(|_| !owner.calls_super) {
-            if parent.lineage().iter().any(|c| c.constructor().is_some()) {
+        for (parent, called) in owner.parents.clone().into_iter().zip(owner.calls_super.clone()) {
+            if !called && parent.lineage().iter().any(|c| c.constructor().is_some()) {
                 obj = self.construct_into(&parent, obj, Vec::new(), 1)?.into_iter().next().unwrap_or_else(crate::containers::empty);
             }
         }
@@ -537,7 +625,7 @@ impl Interpreter {
         let Some(ctx) = self.method_ctx.clone() else {
             return Err(Error::msg(format!("`{name}` can only be used in a method of a subclass of `{sup}`")));
         };
-        let Some(sinfo) = ctx.class.parent.as_ref().and_then(|p| p.lineage().into_iter().find(|c| c.def.name == sup)) else {
+        let Some(sinfo) = ctx.class.parents.iter().find_map(|p| p.lineage().into_iter().find(|c| c.def.name == sup)) else {
             return Err(Error::msg(format!("`{sup}` is not a superclass of `{}`", ctx.class.def.name)).hint("name the class after `<` in the classdef line"));
         };
         if ctx.ctor_out.as_deref() == Some(left) {
@@ -594,6 +682,9 @@ impl Interpreter {
             Ok(mut v) if !v.is_empty() => v.swap_remove(0),
             _ => self.default_object(&info).ok()?,
         };
+        if fields == [HANDLE] && is_user_handle(&obj) {
+            return Some(vec![obj]);
+        }
         let Value::Struct(st) = obj else { return None };
         Some(fields.iter().map(|f| st.get(0, f).cloned().unwrap_or_else(crate::containers::empty)).collect())
     }
@@ -622,6 +713,20 @@ impl Interpreter {
     /// other class, a method, a constant).
     pub(crate) fn object_get(&mut self, obj: &Value, name: &str) -> Result<Option<Vec<Value>>> {
         let Some(info) = class_of(obj).and_then(|c| self.classes.get(&c).cloned()) else { return Ok(None) };
+        if let Some(hs) = handle_elems(obj) {
+            // [h.x]: each object's value
+            if info.prop(name).is_none_or(|(d, k)| d.def.props[k].constant) {
+                return Ok(None);
+            }
+            let mut out = Vec::new();
+            for h in hs {
+                match self.object_get(&h, name)? {
+                    Some(v) => out.extend(v),
+                    None => out.push(stored(&h, name).ok_or_else(|| unknown_property(&info.def.name, name))?),
+                }
+            }
+            return Ok(Some(out));
+        }
         if !info.guarded {
             return Ok(None);
         }
@@ -666,6 +771,23 @@ impl Interpreter {
     #[allow(clippy::type_complexity)]
     pub(crate) fn object_set(&mut self, obj: Value, f: &str, rest: &[Access], rhs: Value) -> Result<std::result::Result<Value, (Value, Value)>> {
         let Some(info) = class_of(&obj).and_then(|c| self.classes.get(&c).cloned()) else { return Ok(Err((obj, rhs))) };
+        if let Some(hs) = handle_elems(&obj) {
+            if hs.len() != 1 {
+                return Err(Error::msg(format!("Cannot set `.{f}` on an array of {} {} objects all at once", hs.len(), info.def.name))
+                    .hint(format!("set one element: h(k).{f} = value")));
+            }
+            let h = hs.into_iter().next().unwrap_or_else(crate::containers::empty);
+            return match self.object_set(h, f, rest, rhs)? {
+                Ok(_) => Ok(Ok(obj)),
+                Err((h, v)) => {
+                    let new = if rest.is_empty() { v } else { self.assign_path(stored(&h, f), rest, v)? };
+                    if let Value::Handle(hh) = &h {
+                        crate::handles::set_property(hh, f, &new)?;
+                    }
+                    Ok(Ok(obj))
+                }
+            };
+        }
         let Some((decl, k)) = info.prop(f) else { return Ok(Err((obj, rhs))) };
         let p = &decl.def.props[k];
         if p.constant {
@@ -828,8 +950,15 @@ impl Interpreter {
             Ok(mut out) if !out.is_empty() => Ok(out.swap_remove(0)),
             Ok(_) => Err(Error::msg(format!("`{name}` gave no value"))),
             Err(args) => {
-                if let (BinOp::Eq | BinOp::Ne, Some(x), Some(y)) = (op, handle_obj(&args[0]), handle_obj(&args[1])) {
-                    return Ok(Value::boolean(Rc::ptr_eq(&x, &y) == (op == BinOp::Eq)));
+                // handles (and arrays of them) compare by identity, element by element
+                if let (BinOp::Eq | BinOp::Ne, Some((xs, dx)), Some((ys, dy))) = (op, handle_ids(&args[0]), handle_ids(&args[1])) {
+                    if xs.len() == ys.len() || xs.len() == 1 || ys.len() == 1 {
+                        let n = xs.len().max(ys.len());
+                        let dims = if xs.len() >= ys.len() { dx } else { dy };
+                        let pick = |v: &[*const u8], i: usize| v[if v.len() == 1 { 0 } else { i }];
+                        let data = (0..n).map(|i| ((pick(&xs, i) == pick(&ys, i)) == (op == BinOp::Eq)) as u8 as f64).collect();
+                        return Ok(Value::Bool(crate::matrix::Matrix::nd(&dims, data)));
+                    }
                 }
                 // enumeration members compare by member, element by element
                 if let (BinOp::Eq | BinOp::Ne, Some((xs, dx)), Some((ys, dy))) = (op, members(&args[0]), members(&args[1])) {
@@ -881,7 +1010,7 @@ impl Interpreter {
             return None;
         }
         let mut props: Vec<(String, Value)> = Vec::new();
-        for c in info.lineage().into_iter().rev() {
+        for c in info.ancestry().into_iter() {
             for p in c.def.props.iter().filter(|p| !p.constant) {
                 if !self.may_access(p.get_access, &c) {
                     continue;
@@ -940,7 +1069,7 @@ pub(crate) fn register(it: &mut Interpreter) {
         }
         Some(Ok(vec![struct_val(props_of(&a[0]))]))
     });
-    wrap(it, "fieldnames", |_, a| Some(Ok(vec![names_cell(&props_of(&a[0]).fields)])));
+    wrap(it, "fieldnames", |it, a| Some(Ok(vec![names_cell(&readable_names(it, &a[0]))])));
     wrap(it, "disp", |it, a| {
         let class = class_of(&a[0])?;
         let shown = match it.classes.get(&class).cloned().and_then(|info| it.visible_props(&info, &a[0])) {
@@ -954,13 +1083,17 @@ pub(crate) fn register(it: &mut Interpreter) {
     });
     it.register("properties", "properties(obj) — the property names of an object, as a cell column; properties(\"Name\") for a class", |it, a, _| {
         if let Some(o) = a.first().filter(|v| is_object(v)) {
-            return Ok(vec![names_cell(&props_of(o).fields)]);
+            return Ok(vec![names_cell(&readable_names(it, o))]);
         }
         let Some(name) = a.first().and_then(Value::text) else { return Err(Error::msg("properties needs an object or a class name")) };
         let info = it.class_info(name)?.ok_or_else(|| Error::msg(format!("`{name}` is not a class")))?;
         let mut names: Vec<String> = Vec::new();
-        for c in info.lineage().into_iter().rev() {
-            names.extend(c.def.props.iter().filter(|p| !p.constant && !names.contains(&p.name)).map(|p| p.name.clone()).collect::<Vec<_>>());
+        for c in info.ancestry().into_iter() {
+            for p in c.def.props.iter().filter(|p| !p.constant) {
+                if it.may_access(p.get_access, &c) && !names.contains(&p.name) {
+                    names.push(p.name.clone());
+                }
+            }
         }
         Ok(vec![names_cell(&names)])
     });
@@ -995,6 +1128,78 @@ pub(crate) fn register(it: &mut Interpreter) {
         }
         Ok(out)
     });
+    let add = |it: &mut Interpreter, a: Vec<Value>| -> Result<Vec<Value>> {
+        let (Some(src), Some(event), Some(cb)) = (a.first(), a.get(1).and_then(Value::text), a.get(2)) else {
+            return Err(Error::msg("addlistener needs an object, an event name and a callback").hint("addlistener(obj, \"Changed\", @(src, evt) disp(evt.EventName))"));
+        };
+        let (o, info) = event_source(it, src, event)?;
+        if !matches!(cb, Value::Func(_)) {
+            return Err(Error::msg("The callback must be a function handle, such as @(src, evt) …"));
+        }
+        let _ = info;
+        let l = Rc::new(ListenerObj { event: event.to_string(), callback: cb.clone(), enabled: std::cell::Cell::new(true), source: Rc::downgrade(&o) });
+        if let Some(h) = o.as_any().downcast_ref::<HandleObj>() {
+            h.listeners.borrow_mut().push(l.clone());
+        }
+        Ok(vec![handle_val(Handle::Object(ObjRef(l)))])
+    };
+    it.register("addlistener", "lh = addlistener(obj, \"Event\", @(src, evt) …) — call the function each time notify(obj, \"Event\") runs; delete(lh) stops it", move |it, a, _| add(it, a));
+    it.register("listener", "lh = listener(obj, \"Event\", @(src, evt) …) — the same as addlistener here", move |it, a, _| add(it, a));
+    it.register("notify", "notify(obj, \"Event\") or notify(obj, \"Event\", data) — call the listeners of an event; data is an object of a class derived from event.EventData", |it, a, _| {
+        let (Some(src), Some(event)) = (a.first().cloned(), a.get(1).and_then(Value::text).map(str::to_string)) else {
+            return Err(Error::msg("notify needs an object and an event name"));
+        };
+        let (o, _) = event_source(it, &src, &event)?;
+        // the event data: the object given, or an event.EventData with EventName and Source
+        let data = match a.get(2) {
+            Some(d) if is_user_handle(d) => {
+                if let Value::Handle(h) = d {
+                    crate::handles::set_property(h, "EventName", &Value::Char(event.clone()))?;
+                    crate::handles::set_property(h, "Source", &src)?;
+                }
+                d.clone()
+            }
+            Some(_) => return Err(Error::msg("notify: the event data must be an object of a class derived from event.EventData")),
+            None => {
+                let mut st = StructArray::scalar(vec![("EventName".into(), Value::Char(event.clone())), ("Source".into(), src.clone())]);
+                st.class = Some(Rc::from("event.EventData"));
+                struct_val(st)
+            }
+        };
+        let listeners: Vec<Rc<ListenerObj>> = o.as_any().downcast_ref::<HandleObj>().map(|h| h.listeners.borrow().clone()).unwrap_or_default();
+        for l in listeners.iter().filter(|l| l.event == event && l.enabled.get()) {
+            if let Value::Func(f) = &l.callback {
+                it.call_function(f, vec![src.clone(), data.clone()], 0)?;
+            }
+        }
+        Ok(vec![])
+    });
+    // delete(lh) detaches a listener; delete(obj) runs the class's delete method if any
+    let detach = |a: &[Value]| -> bool {
+        let Some(Value::Handle(h)) = a.first() else { return false };
+        let Handle::Object(o) = &*h.borrow() else { return false };
+        let Some(l) = o.0.as_any().downcast_ref::<ListenerObj>() else { return false };
+        if let Some(src) = l.source.upgrade() {
+            if let Some(ho) = src.as_any().downcast_ref::<HandleObj>() {
+                ho.listeners.borrow_mut().retain(|x| !std::ptr::eq(Rc::as_ptr(x), l));
+            }
+        }
+        l.enabled.set(false);
+        true
+    };
+    match it.builtin_fn("delete") {
+        Some(orig) => {
+            let help = it.builtin_help("delete").unwrap_or("").to_string() + "\n  delete(lh) detaches the listener lh.";
+            it.register("delete", Box::leak(help.into_boxed_str()), move |it, a, nargout| if detach(&a) { Ok(vec![]) } else { orig(it, a, nargout) });
+        }
+        None => it.register("delete", "delete(lh) — detach the listener lh", move |_, a, _| {
+            if detach(&a) {
+                Ok(vec![])
+            } else {
+                Err(Error::msg("delete needs a listener here"))
+            }
+        }),
+    }
     it.register("ismethod", "ismethod(obj, \"name\") — true if the object's class has that method", |it, a, _| {
         let has = match (a.first().and_then(class_of), a.get(1).and_then(Value::text)) {
             (Some(c), Some(n)) => it.classes.get(&c).cloned().is_some_and(|i| i.method_names().iter().any(|m| m == n)),
@@ -1002,14 +1207,40 @@ pub(crate) fn register(it: &mut Interpreter) {
         };
         Ok(vec![Value::boolean(has)])
     });
-    it.register("isprop", "isprop(obj, \"name\") — true if the object has that property", |_, a, _| {
+    it.register("isprop", "isprop(obj, \"name\") — true if the object has that property and the caller may read it", |it, a, _| {
         let has = match (a.first(), a.get(1).and_then(Value::text)) {
-            (Some(o), Some(n)) if is_object(o) => props_of(o).field_index(n).is_some(),
+            (Some(o), Some(n)) if is_object(o) => readable_names(it, o).iter().any(|p| p == n),
             (Some(Value::Handle(h)), Some(n)) => crate::handles::property(&h.borrow(), n).is_some(),
             _ => false,
         };
         Ok(vec![Value::boolean(has)])
     });
+}
+
+/// The object behind `src` and its class, when the class (or one above) declares `event`.
+fn event_source(it: &Interpreter, src: &Value, event: &str) -> Result<(Rc<dyn Object>, Rc<ClassInfo>)> {
+    let Some(o) = handle_obj(src) else {
+        return Err(Error::msg("Events need an object of a handle class").hint("start the class with `classdef Name < handle`"));
+    };
+    let info = it.classes.get(o.class()).cloned().ok_or_else(|| Error::msg(format!("`{}` is not a known class", o.class())))?;
+    if !info.lineage().iter().any(|c| c.def.events.iter().any(|e| e == event)) {
+        return Err(Error::msg(format!("Class `{}` has no event `{event}`", info.def.name)).hint("declare it in an events block of the classdef"));
+    }
+    Ok((o, info))
+}
+
+/// The property names of object `v` the code running now may read (dependent ones too).
+fn readable_names(it: &Interpreter, v: &Value) -> Vec<String> {
+    let Some(info) = class_of(v).and_then(|c| it.classes.get(&c).cloned()) else { return props_of(v).fields };
+    let mut names: Vec<String> = Vec::new();
+    for c in info.ancestry().into_iter() {
+        for p in c.def.props.iter().filter(|p| !p.constant) {
+            if it.may_access(p.get_access, &c) && !names.contains(&p.name) {
+                names.push(p.name.clone());
+            }
+        }
+    }
+    names
 }
 
 /// An object's properties as a plain struct.
@@ -1033,6 +1264,146 @@ fn props_of(v: &Value) -> StructArray {
 }
 
 /// The member names of an array of enumeration members, with its dims.
+/// The objects of a handle or an array of handles (as addresses), with the dims.
+fn handle_ids(v: &Value) -> Option<(Vec<*const u8>, Vec<usize>)> {
+    let addr = |h: &Value| handle_obj(h).map(|o| Rc::as_ptr(&o) as *const u8);
+    if let Some(a) = addr(v) {
+        return Some((vec![a], vec![1, 1]));
+    }
+    let Value::Struct(st) = v else { return None };
+    let k = st.field_index(HANDLE)?;
+    Some((st.elems.iter().map(|e| addr(&e[k])).collect::<Option<_>>()?, st.dims()))
+}
+
+/// The hidden field of an array of handle objects: an array of handles is a struct array
+/// tagged with the class, one handle per element in this field. One element alone is
+/// always kept as the handle itself.
+const HANDLE: &str = "#handle";
+
+/// A handle object as a 1×1 array of handles; any other value as it is.
+pub(crate) fn handle_form(v: Value) -> Value {
+    match handle_obj(&v) {
+        Some(o) => {
+            let mut st = StructArray::scalar(vec![(HANDLE.to_string(), v)]);
+            st.class = Some(Rc::from(o.class()));
+            struct_val(st)
+        }
+        None => v,
+    }
+}
+
+/// A 1×1 array of handles as the handle itself; any other value as it is.
+pub(crate) fn from_handle_form(v: Value) -> Value {
+    match &v {
+        Value::Struct(st) if st.numel() == 1 && st.fields.len() == 1 && st.fields[0] == HANDLE && st.class.is_some() => st.elems[0][0].clone(),
+        _ => v,
+    }
+}
+
+/// Is `v` a handle object of a user class?
+pub(crate) fn is_user_handle(v: &Value) -> bool {
+    matches!(v, Value::Handle(_)) && handle_obj(v).is_some()
+}
+
+/// The handles of an array of handles, in order.
+fn handle_elems(v: &Value) -> Option<Vec<Value>> {
+    let Value::Struct(st) = v else { return None };
+    let k = st.field_index(HANDLE).filter(|_| st.class.is_some())?;
+    Some(st.elems.iter().map(|e| e[k].clone()).collect())
+}
+
+/// The field an enumeration member's name is saved in (a MAT file's field names are
+/// MATLAB names).
+const SAVED_MEMBER: &str = "EnumerationMember_";
+
+/// `v` as `save` writes it: a handle object, or an array of them, as a struct array of
+/// its properties tagged with its class (as value objects are); inside cells and struct
+/// fields too.
+pub(crate) fn saved_form(v: &Value) -> Value {
+    if let Some(o) = handle_obj(v) {
+        let mut st = o.as_any().downcast_ref::<HandleObj>().map(|h| h.props.borrow().clone()).unwrap_or_default();
+        st.class = Some(Rc::from(o.class()));
+        return saved_form(&struct_val(st));
+    }
+    match v {
+        Value::Struct(arr) if handle_elems(v).is_some() => {
+            let parts: Vec<StructArray> = handle_elems(v)
+                .unwrap_or_default()
+                .iter()
+                .map(|h| match saved_form(h) {
+                    Value::Struct(s) => (*s).clone(),
+                    _ => StructArray::default(),
+                })
+                .collect();
+            let fields = parts.first().map(|p| p.fields.clone()).unwrap_or_default();
+            let elems = parts.into_iter().map(|p| p.elems.into_iter().next().unwrap_or_default()).collect();
+            struct_val(StructArray { nd: Vec::new(), class: arr.class.clone(), rows: arr.rows, cols: arr.cols, fields, elems }.with_dims(&arr.dims()))
+        }
+        Value::Struct(st) => {
+            let mut st = (**st).clone();
+            for f in st.fields.iter_mut().filter(|f| *f == MEMBER) {
+                *f = SAVED_MEMBER.to_string();
+            }
+            st.elems.iter_mut().flatten().for_each(|x| *x = saved_form(x));
+            struct_val(st)
+        }
+        Value::Cell(c) => {
+            let mut c = (**c).clone();
+            c.data.iter_mut().for_each(|x| *x = saved_form(x));
+            crate::containers::cell_val(c)
+        }
+        _ => v.clone(),
+    }
+}
+
+impl Interpreter {
+    /// A value `load` read, with the objects `saved_form` wrote made again: a struct tagged
+    /// with a handle class becomes handle objects (new ones), an enumeration member gets
+    /// its member back. A class not on the path leaves a struct tagged with its name.
+    pub(crate) fn restored_form(&mut self, v: Value) -> Value {
+        match v {
+            Value::Cell(c) => {
+                let mut c = (*c).clone();
+                for x in c.data.iter_mut() {
+                    *x = self.restored_form(std::mem::replace(x, crate::containers::empty()));
+                }
+                crate::containers::cell_val(c)
+            }
+            Value::Struct(st) => {
+                let mut st = (*st).clone();
+                for x in st.elems.iter_mut().flatten() {
+                    *x = self.restored_form(std::mem::replace(x, crate::containers::empty()));
+                }
+                let Some(class) = st.class.clone() else { return struct_val(st) };
+                for f in st.fields.iter_mut().filter(|f| *f == SAVED_MEMBER) {
+                    *f = MEMBER.to_string();
+                }
+                // a MAT file's text is char: an object's char properties stay char
+                for x in st.elems.iter_mut().flatten() {
+                    if let Value::Str(t) = x {
+                        *x = Value::Char(std::mem::take(t));
+                    }
+                }
+                match self.class_info(&class) {
+                    Ok(Some(info)) if info.handle => {
+                        let hs: Vec<Value> = (0..st.numel())
+                            .map(|k| {
+                                let mut e = st.element(k);
+                                e.class = None;
+                                handle_val(Handle::Object(ObjRef(Rc::new(HandleObj { class: intern(&class), props: RefCell::new(e), listeners: RefCell::new(Vec::new()) }))))
+                            })
+                            .collect();
+                        let arr = StructArray { nd: Vec::new(), class: Some(class), rows: st.rows, cols: st.cols, fields: vec![HANDLE.into()], elems: hs.into_iter().map(|h| vec![h]).collect() };
+                        from_handle_form(struct_val(arr.with_dims(&st.dims())))
+                    }
+                    _ => struct_val(st),
+                }
+            }
+            v => v,
+        }
+    }
+}
+
 fn members(v: &Value) -> Option<(Vec<String>, Vec<usize>)> {
     let Value::Struct(st) = v else { return None };
     let k = st.field_index(MEMBER)?;

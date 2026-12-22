@@ -1679,7 +1679,7 @@ impl Interpreter {
         if evaluated.iter().flatten().any(|v| matches!(v, Value::Sym(_))) {
             return crate::symbolic::concat(&evaluated);
         }
-        if evaluated.iter().flatten().any(|v| matches!(v, Value::Cell(_) | Value::Struct(_))) {
+        if evaluated.iter().flatten().any(|v| matches!(v, Value::Cell(_) | Value::Struct(_)) || crate::classes::is_user_handle(v)) {
             return containers::concat(evaluated);
         }
         if evaluated.iter().flatten().any(|v| matches!(v, Value::Sys(_))) {
@@ -2176,7 +2176,13 @@ impl Interpreter {
         if let Value::Struct(st) = v {
             let p = self.positions(&st.dims(), args)?;
             let elems = p.data.iter().map(|&k| st.elems[k as usize - 1].clone()).collect();
-            return Ok(struct_val(StructArray { nd: Vec::new(), class: st.class.clone(), rows: p.rows, cols: p.cols, fields: st.fields.clone(), elems }.with_dims(&p.dims())));
+            let out = struct_val(StructArray { nd: Vec::new(), class: st.class.clone(), rows: p.rows, cols: p.cols, fields: st.fields.clone(), elems }.with_dims(&p.dims()));
+            // one element of an array of handles is the handle itself
+            return Ok(crate::classes::from_handle_form(out));
+        }
+        // h(1), h([1 1]) of one handle object: as an array of one
+        if crate::classes::is_user_handle(v) {
+            return self.index_value(&crate::classes::handle_form(v.clone()), args);
         }
         if let Value::Handle(h) = v {
             return self.index_handle(h, args);
@@ -2438,6 +2444,12 @@ impl Interpreter {
 
     /// `cur(args) = rhs`.
     pub(crate) fn assign_index(&mut self, cur: Option<Value>, args: &[Expr], rhs: Value) -> Result<Value> {
+        // h(k) = obj with handle objects: arrays of handles, one handle each
+        if crate::classes::is_user_handle(&rhs) || cur.as_ref().is_some_and(crate::classes::is_user_handle) {
+            let cur = cur.map(crate::classes::handle_form);
+            let out = self.assign_index(cur, args, crate::classes::handle_form(rhs))?;
+            return Ok(crate::classes::from_handle_form(out));
+        }
         let cur = match cur {
             Some(Value::Num(m)) if m.is_empty() && matches!(rhs, Value::Cell(_) | Value::Struct(_) | Value::Time(_)) => None,
             c => c,

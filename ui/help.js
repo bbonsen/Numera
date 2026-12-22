@@ -219,7 +219,11 @@ the operators, and a <code>disp</code> method how the object is shown. Also supp
 (<code>classdef Point3 &lt; Point</code>, with <code>obj = obj@Point(x, y)</code> in the constructor and
 <code>norm@Point(obj)</code> in a method), arrays of objects (<code>p(3) = Point(1, 2)</code>,
 <code>[p.x]</code>), a class folder <code>@Point</code> with methods in their own files, and
-<code>enumeration</code> blocks (<code>Color.Red</code>). Not yet: events, arrays of handle objects.</p>
+<code>enumeration</code> blocks (<code>Color.Red</code>). A handle class can declare <code>events</code>:
+<code>lh = addlistener(obj, 'Changed', @(src, evt) disp(evt.EventName))</code> calls the function each
+time a method runs <code>notify(obj, 'Changed')</code>. A class may have several superclasses
+(<code>classdef Box &lt; Named &amp; Sized</code>). <code>save</code> keeps objects in MAT files and
+<code>load</code> gives them back (MATLAB reads them as structs).</p>
 <pre>classdef Point
   properties
     x = 0

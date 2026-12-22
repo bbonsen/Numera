@@ -209,7 +209,7 @@ fn matrix(d: &[u8], le: bool) -> Result<(String, Read_)> {
     let (_, name) = c.element()?.ok_or_else(|| bad("a matrix has no name"))?;
     let name = String::from_utf8_lossy(name).trim_end_matches('\0').to_string();
     let nd = dims.len() > 2 && dims[2..].iter().any(|&n| n != 1);
-    if nd && !(MX_DOUBLE..=MX_UINT64).contains(&class) && class != MX_CELL && class != MX_STRUCT {
+    if nd && !(MX_DOUBLE..=MX_UINT64).contains(&class) && class != MX_CELL && class != MX_STRUCT && class != MX_OBJECT {
         return Ok((name, Read_::Skip(format!("a {}-D array of class {class}", dims.len()))));
     }
     let (rows, cols) = (dims.first().copied().unwrap_or(0), dims.get(1).copied().unwrap_or(1));
@@ -285,7 +285,14 @@ fn matrix(d: &[u8], le: bool) -> Result<(String, Read_)> {
                 Read_::Val(Value::Cell(Rc::new(CellArray::nd(&shape, vals))))
             }
         }
-        MX_STRUCT => {
+        MX_STRUCT | MX_OBJECT => {
+            // an object (mxOBJECT_CLASS): a struct with its class name first
+            let class_name = if class == MX_OBJECT {
+                let (_, n) = c.element()?.ok_or_else(|| bad("an object has no class name"))?;
+                Some(String::from_utf8_lossy(n).trim_end_matches('\0').to_string())
+            } else {
+                None
+            };
             let (_, len) = c.element()?.ok_or_else(|| bad("a struct has no field name length"))?;
             let len = Cursor { b: len, pos: 0, le }.u32_at(0)? as usize;
             let (_, names) = c.element()?.ok_or_else(|| bad("a struct has no field names"))?;
@@ -307,17 +314,17 @@ fn matrix(d: &[u8], le: bool) -> Result<(String, Read_)> {
                 elems.push(e);
             }
             // a 1×1 struct of columns of one length is a table (how tables are saved)
-            let cols_: Option<Vec<Column>> = if n == 1 && !fields.is_empty() { elems[0].iter().map(column_of).collect() } else { None };
+            let cols_: Option<Vec<Column>> = if n == 1 && !fields.is_empty() && class_name.is_none() { elems[0].iter().map(column_of).collect() } else { None };
             match cols_ {
                 Some(cols_) if cols_.iter().all(|c| c.len() == cols_[0].len()) => Read_::Val(Value::Table(Rc::new(Table::new(fields, cols_)?))),
                 _ => {
-                    let st = StructArray { nd: Vec::new(), class: None, rows, cols: n / rows.max(1), fields, elems };
+                    let st = StructArray { nd: Vec::new(), class: class_name.map(|c| Rc::from(c.as_str())), rows, cols: n / rows.max(1), fields, elems };
                     Read_::Val(numera_core::containers::struct_val(st.with_dims(&shape)))
                 }
             }
         }
         MX_SPARSE => Read_::Skip("a sparse matrix".into()),
-        MX_OBJECT | 16.. => Read_::Skip("a MATLAB object (string, datetime, table, …); save it as plain arrays or cellstr".into()),
+        16.. => Read_::Skip("a MATLAB object (string, datetime, table, …); save it as plain arrays or cellstr".into()),
         other => Read_::Skip(format!("an array of class {other}")),
     };
     Ok((name, out))
@@ -593,7 +600,7 @@ fn array(name: &str, v: &Value) -> Option<Vec<u8>> {
             }
         }
         // a scalar struct of text (a table's units)
-        Value::Struct(st) if st.rows * st.cols == 1 && st.elems[0].iter().all(|v| matches!(v, Value::Str(_))) => {
+        Value::Struct(st) if st.class.is_none() && st.rows * st.cols == 1 && st.elems[0].iter().all(|v| matches!(v, Value::Str(_))) => {
             let bodies: Vec<Vec<u8>> = st.elems[0].iter().map(|v| array("", v)).collect::<Option<_>>()?;
             head(&mut b, MX_STRUCT, 0, 1, 1);
             let fields: Vec<String> = st.fields.iter().map(|n| identifier(n)).collect();
@@ -616,9 +623,13 @@ fn array(name: &str, v: &Value) -> Option<Vec<u8>> {
                 element(&mut b, MI_MATRIX, &array("", x)?);
             }
         }
-        // a struct array (not an object): the elements in order, each with every field
-        Value::Struct(st) if st.class.is_none() => {
-            head_nd(&mut b, MX_STRUCT, 0, &st.dims());
+        // a struct array: the elements in order, each with every field; an object of a user
+        // class is an mxOBJECT_CLASS array, which also has the class name
+        Value::Struct(st) => {
+            head_nd(&mut b, if st.class.is_some() { MX_OBJECT } else { MX_STRUCT }, 0, &st.dims());
+            if let Some(c) = &st.class {
+                element(&mut b, MI_INT8, c.as_bytes());
+            }
             let fields: Vec<String> = st.fields.iter().map(|n| identifier(n)).collect();
             let len = fields.iter().map(|f| f.len() + 1).max().unwrap_or(1).min(64);
             element(&mut b, MI_INT32, &(len as i32).to_le_bytes());

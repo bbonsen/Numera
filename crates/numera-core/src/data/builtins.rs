@@ -295,10 +295,12 @@ pub fn register(it: &mut Interpreter) {
                     vars.push((n, v));
                 }
             }
+            // objects: a struct of their properties tagged with the class
+            let vars: Vec<_> = vars.into_iter().map(|(n, v)| (n, crate::classes::saved_form(&v))).collect();
             let skipped = (f.write)(std::path::Path::new(&path), &vars, &flags).map_err(|e| with_path(&path, e))?;
             if !skipped.is_empty() {
                 if !names.is_empty() {
-                    return Err(Error::msg(format!("cannot save {}", skipped.join("; "))).hint("MAT files hold numbers, logicals, text, datetimes, durations, tables, cell arrays and structs (not objects or function handles)"));
+                    return Err(Error::msg(format!("cannot save {}", skipped.join("; "))).hint("MAT files hold numbers, logicals, text, datetimes, durations, tables, cell arrays, structs and objects of classdef classes (not function handles)"));
                 }
                 it.print(&format!("not saved: {}\n", skipped.join("; ")));
             }
@@ -307,7 +309,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "load",
-        "load(\"file.mat\") — put the variables of a MAT file (v5, v7 or v7.3) in the workspace; load(\"file.mat\", \"x\") only x;\n  x = load(\"file.mat\", \"x\") returns one variable. Numeric and logical arrays, text and cell arrays of text are read;\n  structs of columns come back as tables; v7.3 files also give complex numbers, cells, structs and sparse matrices (dense).\n  load(\"file.h5\") reads the datasets of an HDF5 file (dims reversed, like h5read; groups become structs).\n  Other values are skipped with a note.",
+        "load(\"file.mat\") — put the variables of a MAT file (v5, v7 or v7.3) in the workspace; load(\"file.mat\", \"x\") only x;\n  x = load(\"file.mat\", \"x\") returns one variable. Numeric and logical arrays, text and cell arrays of text are read;\n  structs of columns come back as tables; cells, structs and objects (saved by Numera) come back as they were;\n  v7.3 files also give complex numbers and sparse matrices (dense).\n  load(\"file.h5\") reads the datasets of an HDF5 file (dims reversed, like h5read; groups become structs).\n  Other values are skipped with a note.",
         |it, a, nargout| {
             let path = str_arg(&a, 0, "the file name")?.to_string();
             let f = var_format(&path)?;
@@ -322,13 +324,14 @@ pub fn register(it: &mut Interpreter) {
             }
             if nargout > 0 {
                 return match vars.into_iter().filter(|(n, _)| pick(n)).collect::<Vec<_>>().as_slice() {
-                    [(_, v)] => Ok(vec![v.clone()]),
+                    [(_, v)] => Ok(vec![it.restored_form(v.clone())]),
                     _ => Err(Error::msg("name the one variable to return: x = load(\"file.mat\", \"x\")").hint("or call load(\"file.mat\") to put every variable in the workspace")),
                 };
             }
             let mut got = Vec::new();
             for (n, v) in vars.into_iter().filter(|(n, _)| pick(n)) {
                 got.push(n.clone());
+                let v = it.restored_form(v);
                 it.set_var(&n, v);
             }
             if !skipped.is_empty() && names.is_empty() {
