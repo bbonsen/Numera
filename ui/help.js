@@ -450,7 +450,9 @@ give the fixed range (empty when it follows the data). <code>axis([x0 x1 y0 y1])
 <p>In the plot's toolbar, the pencil opens <b>Edit plot</b>: title, labels, grid, and for each line its colour, width,
 style, marker and marker size (or one size for all lines), and the x and y limits (z too on a 3-D plot) with
 <b>Auto</b> to follow the data again. With several subplots, pick the panel to change.</p>
-<p>In the app, hover over a plot to read values, drag to pan, Shift+drag to zoom to a box, and double-click to reset.
+<p>In the app, hover over a plot to read values and drag a box over it to zoom to that box (a tiny drag does nothing).
+Double-click steps back one zoom at a time; the reset button goes straight back to the limits the plot was drawn with.
+Shift+drag pans, or turn the box-zoom button off to make a plain drag pan (then Shift+drag draws the box).
 To zoom only along x or only along y, click the zoom-direction button in the plot's toolbar (it cycles both axes,
 x only and y only), or hold Alt (x) or Shift (y) with Ctrl/⌘+scroll.
 Drag a <code>surf</code> or <code>mesh</code> plot to turn it. Plots of millions of points stay quick: only the points that

@@ -746,9 +746,10 @@ functions in `imaging.rs`.
   redraws one with new limits, so ticks, labels and clipping are recomputed in Rust rather
   than faked with a CSS transform; stacked panels share x, so zooming a Bode magnitude plot
   zooms its phase plot too. `figure_pick` returns the nearest data point, or the value read
-  off a line between samples. Gestures: hover for the readout, drag to pan, Shift+drag to zoom
-  to a box, Ctrl/⌘+scroll or pinch to zoom at the cursor (plain scrolling still scrolls the
-  notebook), double-click or ⟲ to reset. This covers every plot made of cartesian axes,
+  off a line between samples. Gestures: hover for the readout, drag to zoom to a box (Shift+drag
+  pans; the box-zoom button swaps the two), Ctrl/⌘+scroll or pinch to zoom at the cursor (plain
+  scrolling still scrolls the notebook), double-click to step back one zoom (the page keeps the
+  limits before each box or button zoom; limits typed in the edit dialog clear them), ⟲ to reset. This covers every plot made of cartesian axes,
   including `bode`, `step`, `nyquist`, `rlocus`, heatmaps and subplots. 3-D plots end with
   `<rect class="nm-3d" data-path data-view="az el">`; dragging over one turns it (half a degree
   per pixel, elevation within ±90°) through `figure_view` with `view: [az, el]`, redrawn in Rust.
@@ -1540,7 +1541,9 @@ used often, one icon style everywhere, and a dark theme as good as the light one
   window beside the main one (or tiles the two halves of the screen) instead of on top of it.
   The view switch and the block editor's bar use labelled line icons like the main toolbar.
 - ✅ **Plot tools:** an icon bar in plot windows and on inline plots: save (PNG, SVG, PDF),
-  export the data (CSV), zoom in and out, reset the view, edit title and axis labels, edit line
+  export the data (CSV), zoom in and out, a box-zoom switch (on: a drag zooms to the box drawn and
+  Shift+drag pans; off: the other way round; double-click steps back one zoom, kept per plot in
+  the page; 3-D plots turn on a drag and take limits from the dialog), reset the view, edit title and axis labels, edit line
   colour, width, style, markers and marker size (per line or all at once), the grid and the
   x/y (and on 3-D plots z) limits of each panel with an Auto button (limits set there are what
   the zoom's reset returns to), copy to the clipboard (PNG). Kernel commands

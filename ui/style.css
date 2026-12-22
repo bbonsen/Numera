@@ -372,6 +372,7 @@ body.figure-window { padding: 10px 12px 12px; }
 .nm-figure.panning, .nm-figure.panning * { cursor: grabbing !important; }
 .nm-figure.boxing, .nm-figure.boxing * { cursor: crosshair !important; }
 .nm-figure rect.nm-axes { cursor: grab; pointer-events: all; }
+.nm-figure.box-drag rect.nm-axes { cursor: crosshair; }
 .nm-figure rect.nm-3d { cursor: move; pointer-events: all; }
 .nm-figure.rotating, .nm-figure.rotating * { cursor: move !important; }
 .nm-tip {

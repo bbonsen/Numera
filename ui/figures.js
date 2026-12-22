@@ -11,11 +11,13 @@
 // (`figure_pick`).
 //
 //   hover            value under the cursor, snapped to the nearest data point
-//   drag             pan
-//   shift + drag     zoom to a box
+//   drag             zoom to the box drawn (the box-zoom button, on by default) or pan (off)
+//   shift + drag     the other one: pan in box mode, a zoom box in pan mode
 //   ctrl/⌘ + wheel   zoom at the cursor (trackpad pinch too); with alt only x, with shift only y
-//   double-click     reset (also the reset button)
-//   drag on 3-D      turn the view (azimuth, elevation); `view(az, el)` sets it in code
+//   double-click     one step back: the limits before the last box or button zoom; with none
+//                    left, the limits the plot was drawn with (the reset button goes there at once)
+//   drag on 3-D      turn the view (azimuth, elevation); `view(az, el)` sets it in code. A 3-D
+//                    plot has no zoom box: its x, y and z limits are set in the edit dialog
 //
 // The zoom-direction button cycles both axes → x only → y only (remembered); it applies to the
 // zoom buttons, the wheel and the zoom box.
@@ -32,6 +34,7 @@ const Figures = (() => {
     zoomxy: '<path d="M12 3.5v17M3.5 12h17M9 6.5l3-3 3 3M9 17.5l3 3 3-3M6.5 9l-3 3 3 3M17.5 9l3 3-3 3"/>',
     zoomx: '<path d="M3.5 12h17M6.5 9l-3 3 3 3M17.5 9l3 3-3 3M3.5 5v14M20.5 5v14" />',
     zoomy: '<path d="M12 3.5v17M9 6.5l3-3 3 3M9 17.5l3 3 3-3M5 3.5h14M5 20.5h14" />',
+    box: '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><path d="M9 9h6v6H9z" stroke-dasharray="2 2"/>',
     reset: '<path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.5"/><path d="M3.5 3.5v5h5"/>',
     grid: '<rect x="3.5" y="3.5" width="17" height="17" rx="2"/><path d="M3.5 9.2h17M3.5 14.8h17M9.2 3.5v17M14.8 3.5v17"/>',
     edit: '<path d="M4 20h4L19 9a2.1 2.1 0 0 0-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>',
@@ -43,6 +46,9 @@ const Figures = (() => {
   const AXIS_NAME = { xy: "Zoom both axes", x: "Zoom the x axis only", y: "Zoom the y axis only" };
   const NEXT_AXIS = { xy: "x", x: "y", y: "xy" };
   let zoomAxis = "xy";
+  // what a plain drag on 2-D axes does: draw a zoom box (true) or pan; shared and remembered
+  let boxDrag = true;
+  try { boxDrag = localStorage.getItem("numera.plotDrag") !== "pan"; } catch {}
   try { zoomAxis = AXIS_NAME[localStorage.getItem("numera.plotZoomAxis")] ? localStorage.getItem("numera.plotZoomAxis") : "xy"; } catch {}
   const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 
@@ -170,6 +176,7 @@ const Figures = (() => {
     };
     const gap = () => tools.appendChild(el("span", "nm-sep"));
     let showZoomAxis = () => {}; // set when the zoom-direction button exists
+    let showBoxDrag = () => {}; // set when the box-zoom button exists
     if (axes2d) {
       button("zoomin", "Zoom in", () => zoomBy(0.6));
       button("zoomout", "Zoom out", () => zoomBy(1 / 0.6));
@@ -181,8 +188,17 @@ const Figures = (() => {
         ab.classList.toggle("on", zoomAxis !== "xy");
       };
       showZoomAxis();
+      const bb = button("box", "", () => setBoxDrag(!boxDrag));
+      showBoxDrag = () => {
+        bb.title = boxDrag ? "Drag zooms to a box; Shift+drag pans (click to drag to pan instead)" : "Drag pans; Shift+drag zooms to a box (click to drag to zoom instead)";
+        bb.setAttribute("aria-label", "Drag to zoom to a box");
+        bb.setAttribute("aria-pressed", String(boxDrag));
+        bb.classList.toggle("on", boxDrag);
+        host.classList.toggle("box-drag", boxDrag);
+      };
+      showBoxDrag();
     }
-    if (plot) button("reset", "Reset the view (or double-click the plot)", () => doReset(), "nm-reset");
+    if (plot) button("reset", "Reset the view to the limits the plot was drawn with (double-click steps back one zoom)", () => doReset(), "nm-reset");
     if (plot) gap();
     if (axes2d) button("grid", "Grid on or off", () => toggleGrid());
     if (plot) button("edit", "Edit title, labels, lines, marker sizes, limits and grid", () => editDialog());
@@ -194,8 +210,8 @@ const Figures = (() => {
       const help = el("span", "nm-help");
       help.innerHTML = icon("help");
       help.title = axes2d
-        ? "Drag to pan · Shift+drag to zoom to a box · Ctrl/⌘+scroll or pinch to zoom (add Alt for x only, Shift for y only) · double-click to reset"
-        : "Drag to turn the 3-D view · double-click to reset";
+        ? "Drag to zoom to a box, or to pan with the box-zoom button off (Shift+drag does the other) · Ctrl/⌘+scroll or pinch to zoom (add Alt for x only, Shift for y only) · double-click to step back one zoom · reset button to go back to the start"
+        : "Drag to turn the 3-D view · double-click to reset · set x, y and z limits with the pencil";
       tools.appendChild(help);
     }
     host.append(tip, dot, band, tools);
@@ -222,7 +238,26 @@ const Figures = (() => {
     document.addEventListener("numera-zoom-axis", function update() {
       if (!host.isConnected) return document.removeEventListener("numera-zoom-axis", update);
       showZoomAxis();
+      showBoxDrag();
     });
+    function setBoxDrag(on) {
+      boxDrag = on;
+      try { localStorage.setItem("numera.plotDrag", on ? "box" : "pan"); } catch {}
+      document.dispatchEvent(new CustomEvent("numera-zoom-axis"));
+    }
+
+    // one step back per zoom: the limits each box or button zoom started from
+    const history = zoomHistory();
+    const limitsOf = (ax) => ({
+      path: ax.path,
+      xlim: [dataX(ax, ax.x0), dataX(ax, ax.x1)],
+      ylim: [dataY(ax, Math.min(ax.y0, ax.y1)), dataY(ax, Math.max(ax.y0, ax.y1))],
+    });
+    function stepBack() {
+      const last = history.pop();
+      if (!last) return doReset();
+      view(last);
+    }
 
     // zoom by `k` around (X, Y) in axis units, on the axes `along` allows
     function zoomAt(ax, k, X, Y, along) {
@@ -236,6 +271,7 @@ const Figures = (() => {
       const r = rects.find((x) => x.dataset.path === lastPath) || rects[0];
       if (!r) return;
       const ax = readAxes(r);
+      history.push(limitsOf(ax));
       zoomAt(ax, k, (ax.x0 + ax.x1) / 2, (ax.y0 + ax.y1) / 2, zoomAxis);
     }
 
@@ -300,7 +336,10 @@ const Figures = (() => {
       if (!q.limits) return {};
       const out = {};
       for (const a of q.is3d ? ["x", "y", "z"] : ["x", "y"]) {
-        out[a + "lim"] = limitsFrom(a, f.querySelector(`[name="${a}min"]`).value, f.querySelector(`[name="${a}max"]`).value);
+        const l = limitsFrom(a, f.querySelector(`[name="${a}min"]`).value, f.querySelector(`[name="${a}max"]`).value);
+        // only limits that were changed: an untouched zoom stays a zoom the reset undoes
+        const shown = q[a + "lim"] ? limitsFrom(a, limitText(q[a + "lim"], 0), limitText(q[a + "lim"], 1)) : null;
+        if (JSON.stringify(l) !== JSON.stringify(shown)) out[a + "lim"] = l;
       }
       return out;
     }
@@ -328,8 +367,8 @@ const Figures = (() => {
             <span>Limits</span><span>min</span><span>max</span><span></span>
             ${(q.is3d ? ["x", "y", "z"] : ["x", "y"]).map((a, k) => `
               <span>${a}</span>
-              <input type="number" step="any" name="${a}min" placeholder="auto" aria-label="${a} minimum" value="${q[a + "lim"] ? q[a + "lim"][0] : ""}">
-              <input type="number" step="any" name="${a}max" placeholder="auto" aria-label="${a} maximum" value="${q[a + "lim"] ? q[a + "lim"][1] : ""}">
+              <input type="number" step="any" name="${a}min" placeholder="auto" aria-label="${a} minimum" value="${limitText(q[a + "lim"], 0)}">
+              <input type="number" step="any" name="${a}max" placeholder="auto" aria-label="${a} maximum" value="${limitText(q[a + "lim"], 1)}">
               ${k === 0 ? `<button type="button" data-act="auto" title="Clear the limits: the axes follow the data">Auto</button>` : "<span></span>"}`).join("")}
           </div>` : ""}
           ${q.series.length ? `<label>Marker size <input type="number" name="msize-all" min="0.5" max="100" step="any" placeholder="all lines" title="Sets the marker size of every line of this plot"></label>
@@ -408,6 +447,8 @@ const Figures = (() => {
             const args = { id, panels };
             if (p.stacked) args.title = form.elements.figtitle.value;
             redraw((await call("figure_edit", args)).svg);
+            // limits set here are the new starting point: earlier zoom steps no longer apply
+            if (panels.some((q) => "xlim" in q || "ylim" in q || "zlim" in q)) history.clear();
           } catch (e) {
             say(String(e), true);
           }
@@ -458,6 +499,7 @@ const Figures = (() => {
     }
 
     function doReset() {
+      history.clear();
       setZoomed(false);
       hideTip();
       view({ reset: true });
@@ -530,7 +572,7 @@ const Figures = (() => {
       if (!ax) return;
       ev.preventDefault();
       hideTip();
-      drag = { ax, box: ev.shiftKey, start: toAxis(ax, ev.clientX, ev.clientY), cx: ev.clientX, cy: ev.clientY, moved: false };
+      drag = { ax, box: ev.shiftKey !== boxDrag, start: toAxis(ax, ev.clientX, ev.clientY), cx: ev.clientX, cy: ev.clientY, moved: false };
       host.classList.add(drag.box ? "boxing" : "panning");
       window.addEventListener("mouseup", dragEnd, { once: true });
       window.addEventListener("mousemove", dragMove);
@@ -605,6 +647,7 @@ const Figures = (() => {
       const wide = zoomAxis !== "y" && Math.abs(ev.clientX - d.cx) > 8;
       const tall = zoomAxis !== "x" && Math.abs(ev.clientY - d.cy) > 8;
       if (!wide && !tall) return;
+      history.push(limitsOf(d.ax));
       setView(d.ax, wide ? X0 : d.ax.x0, wide ? X1 : d.ax.x1, tall ? Y0 : Math.min(d.ax.y0, d.ax.y1), tall ? Y1 : Math.max(d.ax.y0, d.ax.y1));
     }
 
@@ -626,8 +669,29 @@ const Figures = (() => {
 
     host.addEventListener("dblclick", (ev) => {
       if (ev.target.closest(".nm-tools")) return;
-      if ((axesAt(svgHost, ev.clientX, ev.clientY) || rotorAt(svgHost, ev.clientX, ev.clientY)) && zoomed) doReset();
+      if (axesAt(svgHost, ev.clientX, ev.clientY) && (history.size() || zoomed)) stepBack();
+      else if (rotorAt(svgHost, ev.clientX, ev.clientY) && zoomed) doReset();
     });
+  }
+
+  // a limit as the dialog shows it: 6 significant digits (a zoom gives long fractions)
+  const limitText = (lim, i) => (lim ? String(Number(lim[i].toPrecision(6))) : "");
+
+  // the limits before each zoom, newest last, for one step back per double-click (the oldest
+  // are dropped past `max`; the reset button still goes back to the start)
+  function zoomHistory(max = 50) {
+    let steps = [];
+    return {
+      push(v) {
+        steps.push(v);
+        if (steps.length > max) steps = steps.slice(-max);
+      },
+      pop: () => steps.pop(),
+      clear() {
+        steps = [];
+      },
+      size: () => steps.length,
+    };
   }
 
   // the limits typed in the edit dialog: both empty is automatic (null), else [lo, hi]
@@ -649,9 +713,9 @@ const Figures = (() => {
     return e;
   }
 
-  return { attach, limitsFrom };
+  return { attach, limitsFrom, zoomHistory, limitText };
 })();
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { limitsFrom: Figures.limitsFrom };
+  module.exports = { limitsFrom: Figures.limitsFrom, zoomHistory: Figures.zoomHistory, limitText: Figures.limitText };
 }
