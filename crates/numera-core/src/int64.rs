@@ -1,6 +1,8 @@
-//! int64 and uint64 in `sum`, `prod`, `cumsum`, `cumprod`, `max`, `min` and `sort`,
-//! computed on exact values (`i128`), so values beyond 2^53 and sums that pass 2^53 keep
-//! every digit. Results saturate to the class, as integer arithmetic does.
+//! int64 and uint64 in `sum`, `prod`, `cumsum`, `cumprod`, `max`, `min`, `sort`, `diff`,
+//! `unique` and `mean`, computed on exact values (`i128`), so values beyond 2^53 and sums
+//! that pass 2^53 keep every digit. Results saturate to the class, as integer arithmetic
+//! does. `mean` also takes every other integer class, for `mean(x, "native")`. [`format`]
+//! writes one value for `%f`, `%e` and `%g`.
 //!
 //! [`call`] is tried first by the class-keeping wrapper of these builtins (see
 //! `numtype::wrap_class_preserving`); a form it does not handle (an option it does not
@@ -74,8 +76,17 @@ fn word(v: &Value) -> Option<String> {
 
 /// The builtin `name` on an int64/uint64 first argument, exactly; None to use doubles.
 pub(crate) fn call(name: &str, a: &[Value], nargout: usize) -> Option<Result<Vec<Value>>> {
+    if name == "mean" {
+        let x = match a.first()? {
+            Value::Typed(t) if t.class.is_int() && !t.m.data.is_empty() => Wide { class: t.class, dims: t.m.dims(), vals: (0..t.m.data.len()).map(|k| t.exact_at(k)).collect() },
+            _ => return None,
+        };
+        return mean(x, &a[1..]).map(|out| Ok(out.into_iter().take(1).collect()));
+    }
     let x = wide(a.first()?)?;
     let out = match name {
+        "diff" => diff(x, &a[1..])?,
+        "unique" => unique(x, &a[1..])?,
         "sum" | "prod" => reduce(name, x, &a[1..])?,
         "cumsum" | "cumprod" => cumulative(name, x, &a[1..])?,
         "max" | "min" => extreme(name == "max", x, &a[1..], nargout)?,
@@ -232,4 +243,195 @@ fn sort(x: Wide, rest: &[Value]) -> Option<Vec<Value>> {
         }
     }
     Some(vec![value(x.class, &x.dims, vals), Value::Num(Matrix::nd(&x.dims, idx))])
+}
+
+/// `diff(x)`, `diff(x, n)`, `diff(x, n, dim)`: differences that saturate to the class.
+/// None when n reaches the length of the dimension (MATLAB then moves on to the next one).
+fn diff(x: Wide, rest: &[Value]) -> Option<Vec<Value>> {
+    let n = match rest.first() {
+        None => 1,
+        Some(Value::Num(e)) if e.data.is_empty() => 1,
+        Some(v) => dim_of(v)? + 1,
+    };
+    let d = match rest.get(1) {
+        None => default_dim(&x.dims),
+        Some(v) => dim_of(v)?,
+    };
+    if rest.len() > 2 || n >= x.dims.get(d).copied().unwrap_or(1) {
+        return None;
+    }
+    let (lo, hi) = x.class.int_range();
+    let (mut dims, mut vals) = (x.dims, x.vals);
+    for _ in 0..n {
+        let (starts, step, len) = lines(&dims, d);
+        let out_dims = with_dim(&dims, d, len - 1);
+        let out_step: usize = out_dims.iter().take(d).product();
+        let mut out = vec![0; vals.len() / len * (len - 1)];
+        for s in starts {
+            // the line's place in the output: the same start with one element fewer per line
+            let (o, i) = (s / (step * len), s % (step * len));
+            let t = o * out_step * (len - 1) + i;
+            for k in 0..len - 1 {
+                out[t + k * out_step] = (vals[s + (k + 1) * step] - vals[s + k * step]).clamp(lo, hi);
+            }
+        }
+        (dims, vals) = (out_dims, out);
+    }
+    Some(vec![value(x.class, &dims, vals)])
+}
+
+/// `[c, ia, ic] = unique(x)` and `unique(x, "stable")`: c is a row for a row vector and a
+/// column otherwise; ia gives each value's first place in x, and x is c(ic).
+fn unique(x: Wide, rest: &[Value]) -> Option<Vec<Value>> {
+    let mut stable = false;
+    for v in rest {
+        match word(v).as_deref() {
+            Some("sorted") => stable = false,
+            Some("stable") => stable = true,
+            _ => return None,
+        }
+    }
+    let n = x.vals.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    // equal values keep their order, so the first of each run is its first place
+    order.sort_by_key(|&i| x.vals[i]);
+    let mut firsts: Vec<usize> = Vec::new();
+    let mut group = vec![0; n];
+    for (r, &i) in order.iter().enumerate() {
+        if r == 0 || x.vals[i] != x.vals[order[r - 1]] {
+            firsts.push(i);
+        }
+        group[i] = firsts.len() - 1;
+    }
+    // where each group goes in c
+    let mut place: Vec<usize> = (0..firsts.len()).collect();
+    if stable {
+        let mut by_first: Vec<usize> = (0..firsts.len()).collect();
+        by_first.sort_by_key(|&g| firsts[g]);
+        for (p, &g) in by_first.iter().enumerate() {
+            place[g] = p;
+        }
+    }
+    let mut c = vec![0; firsts.len()];
+    let mut ia = vec![0.0; firsts.len()];
+    for (g, &i) in firsts.iter().enumerate() {
+        c[place[g]] = x.vals[i];
+        ia[place[g]] = i as f64 + 1.0;
+    }
+    let ic = (0..n).map(|i| place[group[i]] as f64 + 1.0).collect();
+    let m = c.len();
+    let row = x.dims.len() == 2 && x.dims[0] == 1;
+    let dims = if row { [1, m] } else { [m, 1] };
+    Some(vec![value(x.class, &dims, c), Value::Num(Matrix::new(m, 1, ia)), Value::Num(Matrix::new(n, 1, ic))])
+}
+
+/// `mean(x)`, `mean(x, dim)`, `mean(x, "all")`: a double from the exact sum, or with
+/// "native" the class itself, rounded half away from zero.
+fn mean(x: Wide, rest: &[Value]) -> Option<Vec<Value>> {
+    let mut d = None;
+    let mut all = false;
+    let mut native = false;
+    for v in rest {
+        match word(v).as_deref() {
+            Some("native") => native = true,
+            Some("double" | "default") => native = false,
+            Some("all") => all = true,
+            // integers have no NaN
+            Some("omitnan" | "includenan") => {}
+            Some(_) => return None,
+            None => d = Some(dim_of(v)?),
+        }
+    }
+    let (lo, hi) = x.class.int_range();
+    let avg = |sum: i128, n: usize| -> (f64, i128) {
+        let n = n as i128;
+        let r = if sum >= 0 { (2 * sum + n) / (2 * n) } else { -((-2 * sum + n) / (2 * n)) };
+        (sum as f64 / n as f64, r.clamp(lo, hi))
+    };
+    let (dims, sums, len) = if all {
+        (vec![1, 1], vec![x.vals.iter().sum::<i128>()], x.vals.len())
+    } else {
+        let d = d.unwrap_or_else(|| default_dim(&x.dims));
+        let (starts, step, len) = lines(&x.dims, d);
+        let sums = starts.iter().map(|&s| (0..len).map(|i| x.vals[s + i * step]).sum::<i128>()).collect();
+        (with_dim(&x.dims, d, 1), sums, len)
+    };
+    if len == 0 {
+        return None;
+    }
+    let means: Vec<(f64, i128)> = sums.into_iter().map(|s| avg(s, len)).collect();
+    Some(vec![if native {
+        value(x.class, &dims, means.into_iter().map(|m| m.1).collect())
+    } else {
+        Value::Num(Matrix::nd(&dims, means.into_iter().map(|m| m.0).collect()))
+    }])
+}
+
+/// An exact integer for `%f`, `%e` or `%g` (and the capitals) with precision `p`, as C
+/// writes it: without going through a double, so every digit of an int64 is right.
+pub(crate) fn format(conv: char, n: i128, p: Option<usize>) -> String {
+    let sign = if n < 0 { "-" } else { "" };
+    let digits = n.unsigned_abs().to_string();
+    let s = match conv.to_ascii_lowercase() {
+        'f' => match p.unwrap_or(6) {
+            0 => format!("{sign}{digits}"),
+            p => format!("{sign}{digits}.{}", "0".repeat(p)),
+        },
+        'e' => {
+            let (m, e) = significant(&digits, p.unwrap_or(6) + 1);
+            format!("{sign}{}", e_text(&m, e, false))
+        }
+        _ => {
+            let p = p.unwrap_or(6).max(1);
+            if digits.len() <= p {
+                format!("{sign}{digits}")
+            } else {
+                let (m, e) = significant(&digits, p);
+                format!("{sign}{}", e_text(&m, e, true))
+            }
+        }
+    };
+    if conv.is_ascii_uppercase() { s.to_uppercase() } else { s }
+}
+
+/// The first `k` significant digits of a whole number, rounded half to even, and its
+/// decimal exponent.
+fn significant(digits: &str, k: usize) -> (String, usize) {
+    let mut e = digits.len() - 1;
+    if digits.len() <= k {
+        return (format!("{digits:0<k$}"), e);
+    }
+    let (head, tail) = digits.split_at(k);
+    let half = format!("5{}", "0".repeat(tail.len() - 1));
+    let odd = head.as_bytes()[k - 1] % 2 == 1;
+    let up = tail > half.as_str() || tail == half && odd;
+    let mut m: Vec<u8> = head.bytes().collect();
+    if up {
+        let mut i = k;
+        loop {
+            if i == 0 {
+                // 99… became 100…
+                m.insert(0, b'1');
+                m.pop();
+                e += 1;
+                break;
+            }
+            i -= 1;
+            if m[i] == b'9' {
+                m[i] = b'0';
+            } else {
+                m[i] += 1;
+                break;
+            }
+        }
+    }
+    (String::from_utf8(m).unwrap_or_default(), e)
+}
+
+/// `d.ddde+XX` from significant digits; `trim` drops trailing zeros (for %g).
+fn e_text(m: &str, e: usize, trim: bool) -> String {
+    let (first, rest) = m.split_at(1);
+    let rest = if trim { rest.trim_end_matches('0') } else { rest };
+    let dot = if rest.is_empty() { String::new() } else { format!(".{rest}") };
+    format!("{first}{dot}e+{e:02}")
 }

@@ -59,13 +59,26 @@ impl Error {
         }
         self
     }
-    /// The message with the function context: `in f: in g: message`.
+    /// The message with the function context: `in f: in g: message`. Deep recursion is
+    /// written once with a count: `in d (256 times): message`, `in a, b (128 times): …`.
     pub fn full_message(&self) -> String {
+        let names: Vec<&str> = self.info.stack.iter().rev().map(String::as_str).collect();
         let mut s = String::new();
-        for f in self.info.stack.iter().rev() {
+        let mut i = 0;
+        while i < names.len() {
+            // the shortest cycle of up to 4 functions that repeats here, and how often
+            let (p, times) = (1..=4)
+                .filter(|&p| i + 2 * p <= names.len())
+                .map(|p| (p, 1 + (1..).take_while(|r| i + (r + 1) * p <= names.len() && names[i + r * p..i + (r + 1) * p] == names[i..i + p]).count()))
+                .find(|&(_, times)| times > 2)
+                .unwrap_or((1, 1));
             s.push_str("in ");
-            s.push_str(f);
+            s.push_str(&names[i..i + p].join(", "));
+            if times > 1 {
+                s.push_str(&format!(" ({times} times)"));
+            }
             s.push_str(": ");
+            i += p * times;
         }
         s.push_str(&self.message);
         s

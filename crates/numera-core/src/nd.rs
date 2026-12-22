@@ -493,14 +493,22 @@ pub(crate) fn register(it: &mut crate::Interpreter) {
             return Err(Error::msg(format!("arrays have at most {MAX_DIMS} dimensions, so cat joins along dimensions 1 to {MAX_DIMS}")));
         }
         let ms: Vec<Matrix> = a[1..].iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
-        let out = cat(d as usize - 1, &ms)?;
+        let out = cat(d as usize - 1, &skip_empties(ms))?;
         let all_bool = a.len() > 1 && a[1..].iter().all(|v| matches!(v, Value::Bool(_)));
         Ok(vec![if all_bool { Value::Bool(out) } else { Value::Num(out) }])
     });
     it.register("vertcat", "vertcat(a, b, ...) — same as [a; b; ...]", |_, a, _| {
         let ms: Vec<Matrix> = a.iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
-        Ok(vec![Value::Num(crate::interp::vcat(&ms)?)])
+        Ok(vec![Value::Num(crate::interp::vcat(&skip_empties(ms))?)])
     });
+}
+
+/// The arrays to join, without the 0×0 ones: `[]` joins anything, as in `[a, [], b]`.
+pub(crate) fn skip_empties(ms: Vec<Matrix>) -> Vec<Matrix> {
+    if ms.iter().all(|m| m.rows == 0 && m.cols == 0) {
+        return ms;
+    }
+    ms.into_iter().filter(|m| !(m.rows == 0 && m.cols == 0 && !m.is_nd())).collect()
 }
 
 // ---------------- display ----------------

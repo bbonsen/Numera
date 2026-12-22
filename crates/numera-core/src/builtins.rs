@@ -854,7 +854,7 @@ pub fn register_all(it: &mut Interpreter) {
     });
     it.register("horzcat", "horzcat(a, b, ...) — same as [a, b, ...]", |_, a, _| {
         let ms: Vec<Matrix> = a.iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
-        num(hcat(&ms)?)
+        num(hcat(&nd::skip_empties(ms))?)
     });
     nd::register(it);
 
@@ -1388,6 +1388,7 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
                 },
                 (_, Some(Value::Str(s))) => s.clone(),
                 ('d' | 'i' | 'u', Some(Value::Typed(t))) if t.class.is_wide() => t.exact_at(0).to_string(),
+                ('f' | 'F' | 'e' | 'E' | 'g' | 'G', Some(Value::Typed(t))) if t.class.is_wide() && t.exact.is_some() => crate::int64::format(conv, t.exact_at(0), p),
                 ('x' | 'X' | 'o', Some(Value::Typed(t))) if t.class.is_wide() && t.exact_at(0) >= 0 => {
                     let n = t.exact_at(0);
                     match conv {

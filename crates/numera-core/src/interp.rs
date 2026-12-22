@@ -191,6 +191,7 @@ impl Interpreter {
         crate::optim::register(&mut it);
         crate::numtype::register(&mut it);
         crate::sparse::cmds::register(&mut it);
+        crate::containers::wrap_shapes(&mut it);
         it
     }
 
@@ -638,9 +639,13 @@ impl Interpreter {
     fn assign_element_in_place(&mut self, name: &str, path: &[Access], v: Value) -> Result<std::result::Result<(), Value>> {
         let (Some(Access::Paren(args) | Access::Brace(args)), rest) = (path.first(), &path[1..]) else { return Ok(Err(v)) };
         let brace = matches!(path[0], Access::Brace(_));
+        let mut is_struct = false;
         let (rows, cols, len) = match self.get_var(name) {
             Some(Value::Cell(c)) if !c.data.is_empty() => (c.rows, c.cols, c.data.len()),
-            Some(Value::Struct(st)) if !brace && st.numel() > 0 => (st.rows, st.cols, st.numel()),
+            Some(Value::Struct(st)) if !brace && st.numel() > 0 => {
+                is_struct = true;
+                (st.rows, st.cols, st.numel())
+            }
             Some(Value::Typed(t)) if !brace && rest.is_empty() && t.exact.is_none() && !t.m.is_nd() && t.m.numel() > 0 => (t.m.rows, t.m.cols, t.m.numel()),
             _ => return Ok(Err(v)),
         };
@@ -657,8 +662,9 @@ impl Interpreter {
             Subs::One([r, c], 2) if r < rows && c < cols => r + c * rows,
             _ => return Ok(Err(v)),
         };
-        // growing a cell vector by one: c{end + 1} = v
-        let grow = k == len && brace && rest.is_empty() && (rows == 1 || cols == 1);
+        // growing a cell vector by one, c{end + 1} = v, or a struct vector, s(end + 1).f = v
+        let whole = is_struct && rest.is_empty() && matches!(&v, Value::Struct(n) if n.numel() == 1);
+        let grow = k == len && (rows == 1 || cols == 1) && if brace { rest.is_empty() } else { is_struct && (whole || matches!(rest.first(), Some(Access::Field(_)))) };
         if k >= len && !grow {
             return Ok(Err(v));
         }
@@ -696,19 +702,75 @@ impl Interpreter {
                 res
             }
             Some(Value::Struct(st)) => {
-                // s(k).f<rest> = v on a field every element already has
-                let [Access::Field(f), rest @ ..] = rest else { return Ok(Err(v)) };
-                let Some(fi) = st.field_index(f) else { return Ok(Err(v)) };
-                let old = std::mem::replace(&mut Rc::make_mut(st).elems[k][fi], containers::empty());
-                let keep = old.clone();
-                let (new, res) = match self.assign_path(Some(old), rest, v) {
-                    Ok(new) => (new, Ok(Ok(()))),
-                    Err(e) => (keep, Err(e)),
-                };
-                if let Some(Value::Struct(st)) = self.var_mut(name) {
-                    Rc::make_mut(st).elems[k][fi] = new;
+                // s(k) = t for a 1×1 struct t with the same fields, in any order
+                if whole {
+                    let Value::Struct(n) = &v else { return Ok(Err(v)) };
+                    if n.fields.len() != st.fields.len() {
+                        return Ok(Err(v));
+                    }
+                    let Some(elem) = st.fields.iter().map(|f| n.get(0, f).cloned()).collect::<Option<Vec<Value>>>() else { return Ok(Err(v)) };
+                    let st = Rc::make_mut(st);
+                    if grow {
+                        st.elems.push(elem);
+                        if st.rows == 1 {
+                            st.cols += 1;
+                        } else {
+                            st.rows += 1;
+                        }
+                    } else {
+                        st.elems[k] = elem;
+                    }
+                    return Ok(Ok(()));
                 }
-                res
+                // s(k).f<rest> = v; a new field is added to every element first, and a new
+                // element (s(end + 1).f = v) is added at the end with every field empty
+                let [Access::Field(f), rest @ ..] = rest else { return Ok(Err(v)) };
+                let st = Rc::make_mut(st);
+                let added = st.field_index(f).is_none();
+                if added {
+                    st.fields.push(f.clone());
+                    st.elems.iter_mut().for_each(|e| e.push(containers::empty()));
+                }
+                let fi = st.field_index(f).unwrap_or_default();
+                if grow {
+                    st.elems.push(st.blank());
+                    if st.rows == 1 {
+                        st.cols += 1;
+                    } else {
+                        st.rows += 1;
+                    }
+                }
+                let old = std::mem::replace(&mut st.elems[k][fi], containers::empty());
+                let keep = old.clone();
+                let result = self.assign_path(Some(old), rest, v);
+                let Some(Value::Struct(st)) = self.var_mut(name) else { return result.map(|_| Ok(())) };
+                let st = Rc::make_mut(st);
+                match result {
+                    Ok(new) => {
+                        st.elems[k][fi] = new;
+                        Ok(Ok(()))
+                    }
+                    Err(e) => {
+                        // the variable is left as it was
+                        if grow {
+                            st.elems.pop();
+                            if st.rows == 1 {
+                                st.cols -= 1;
+                            } else {
+                                st.rows -= 1;
+                            }
+                        }
+                        if added {
+                            st.fields.pop();
+                            st.elems.iter_mut().for_each(|e| {
+                                e.pop();
+                            });
+                        } else if !grow {
+                            st.elems[k][fi] = keep;
+                        }
+                        Err(e)
+                    }
+                }
             }
             Some(Value::Typed(t)) => {
                 let x = match &v {
