@@ -13,6 +13,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// The functions of one function file, visible to each other.
+/// Receives printed text as it is printed.
+type OutputSink = Box<dyn FnMut(&str)>;
+
 pub(crate) type LocalFunctions = Rc<HashMap<String, Rc<FuncDef>>>;
 
 pub type BuiltinFn = Rc<dyn Fn(&mut Interpreter, Vec<Value>, usize) -> Result<Vec<Value>>>;
@@ -66,6 +69,9 @@ pub struct Interpreter {
     pub(crate) functions: HashMap<String, Rc<FuncDef>>,
     builtins: FxMap<String, Builtin>,
     output: String,
+    /// Where printed text goes as it is printed (see [`Interpreter::set_output_sink`]);
+    /// None keeps it in `output` until the run ends.
+    sink: Option<OutputSink>,
     /// Figures produced by plot commands since the last `take_figures`.
     pub figures: Vec<Figure>,
     /// The code comes line by line from a prompt: `hold` and `subplot` then go on with a plot
@@ -113,6 +119,7 @@ impl Interpreter {
             functions: HashMap::new(),
             builtins: FxMap::default(),
             output: String::new(),
+            sink: None,
             figures: Vec::new(),
             interactive: false,
             end_ctx: Vec::new(),
@@ -130,6 +137,8 @@ impl Interpreter {
             typeset_results: false,
             assumptions: Default::default(),
         };
+        // a new session shows numbers in the default format again
+        crate::value::set_num_format(crate::value::NumFormat::Short);
         crate::builtins::register_all(&mut it);
         crate::numeric::register(&mut it);
         crate::containers::register(&mut it);
@@ -142,6 +151,7 @@ impl Interpreter {
         crate::time::register(&mut it);
         crate::units::register(&mut it);
         crate::stats::register_all(&mut it);
+        crate::everyday::register(&mut it);
         crate::optim::register(&mut it);
         crate::numtype::register(&mut it);
         crate::sparse::cmds::register(&mut it);
@@ -261,7 +271,34 @@ impl Interpreter {
     }
 
     pub fn print(&mut self, s: &str) {
-        self.output.push_str(s);
+        match &mut self.sink {
+            Some(sink) => sink(s),
+            None => self.output.push_str(s),
+        }
+    }
+
+    /// Send printed text to `sink` as it is printed (`disp` in a long loop shows at once),
+    /// instead of collecting it for [`Interpreter::run`] to return. The console sets one;
+    /// the notebook kernel and the MCP server collect output per run.
+    pub fn set_output_sink(&mut self, sink: impl FnMut(&str) + 'static) {
+        let pending = std::mem::take(&mut self.output);
+        let mut sink: OutputSink = Box::new(sink);
+        if !pending.is_empty() {
+            sink(&pending);
+        }
+        self.sink = Some(sink);
+    }
+
+    /// Collect printed text again (the default).
+    pub fn clear_output_sink(&mut self) {
+        self.sink = None;
+    }
+
+    /// Before reading from the console (`input`): text printed so far is shown first.
+    pub(crate) fn flush_output(&mut self) {
+        if self.sink.is_none() && !self.output.is_empty() {
+            print!("{}", std::mem::take(&mut self.output));
+        }
     }
 
     // ---------------- variables ----------------
@@ -470,9 +507,11 @@ impl Interpreter {
                     _ => false,
                 };
                 if !in_place {
-                    let cur = self.get_var(n).cloned();
-                    let new = self.assign_path(cur, path, v)?;
-                    self.set_var(n, new);
+                    if let Err(v) = self.assign_element_in_place(n, path, v)? {
+                        let cur = self.get_var(n).cloned();
+                        let new = self.assign_path(cur, path, v)?;
+                        self.set_var(n, new);
+                    }
                 }
                 if print {
                     let d = self.display_result(n, &self.get_var(n).unwrap().clone());
@@ -532,13 +571,103 @@ impl Interpreter {
         Ok(true)
     }
 
+    /// One element of a cell, struct or integer array variable set where it is: `c{k} = v`,
+    /// `c{k}(j) = v`, `c(k) = {v}`, `s(k).f = v`, `s(k).f.g(j) = v`, `x(k) = v`, and `c{end + 1} = v`
+    /// on a cell vector. Without this every such assignment copied the whole array, so a
+    /// loop filling one took time growing with the square of its length. The value comes
+    /// back (with nothing changed) when the general path must handle it.
+    fn assign_element_in_place(&mut self, name: &str, path: &[Access], v: Value) -> Result<std::result::Result<(), Value>> {
+        let (Some(Access::Paren(args) | Access::Brace(args)), rest) = (path.first(), &path[1..]) else { return Ok(Err(v)) };
+        let brace = matches!(path[0], Access::Brace(_));
+        let (rows, cols, len) = match self.get_var(name) {
+            Some(Value::Cell(c)) if !c.data.is_empty() => (c.rows, c.cols, c.data.len()),
+            Some(Value::Struct(st)) if !brace && st.numel() > 0 => (st.rows, st.cols, st.numel()),
+            Some(Value::Typed(t)) if !brace && rest.is_empty() && t.exact.is_none() && !t.m.is_nd() && t.m.numel() > 0 => (t.m.rows, t.m.cols, t.m.numel()),
+            _ => return Ok(Err(v)),
+        };
+        // a cell or struct value that is itself an array has dims beyond rows × cols
+        if rows * cols != len {
+            return Ok(Err(v));
+        }
+        // the index is evaluated here and must not be evaluated again by the general path
+        if !args.iter().all(|a| self.pure_index(a)) {
+            return Ok(Err(v));
+        }
+        let k = match self.eval_subscripts(args, rows, cols)? {
+            Subs::One([k, _], 1) => k,
+            Subs::One([r, c], 2) if r < rows && c < cols => r + c * rows,
+            _ => return Ok(Err(v)),
+        };
+        // growing a cell vector by one: c{end + 1} = v
+        let grow = k == len && brace && rest.is_empty() && (rows == 1 || cols == 1);
+        if k >= len && !grow {
+            return Ok(Err(v));
+        }
+        match self.var_mut(name) {
+            Some(Value::Cell(c)) => {
+                let item = match (brace, v) {
+                    (true, v) => v,
+                    (false, Value::Cell(n)) if n.data.len() == 1 && rest.is_empty() => n.data[0].clone(),
+                    (false, v) => return Ok(Err(v)),
+                };
+                let c = Rc::make_mut(c);
+                if grow {
+                    c.data.push(item);
+                    if c.rows == 1 {
+                        c.cols += 1;
+                    } else {
+                        c.rows += 1;
+                    }
+                    return Ok(Ok(()));
+                }
+                if rest.is_empty() {
+                    c.data[k] = item;
+                    return Ok(Ok(()));
+                }
+                // c{k}<rest> = v: the element comes out, is changed, and goes back
+                let old = std::mem::replace(&mut c.data[k], containers::empty());
+                let keep = old.clone();
+                let (new, res) = match self.assign_path(Some(old), rest, item) {
+                    Ok(new) => (new, Ok(Ok(()))),
+                    Err(e) => (keep, Err(e)),
+                };
+                if let Some(Value::Cell(c)) = self.var_mut(name) {
+                    Rc::make_mut(c).data[k] = new;
+                }
+                res
+            }
+            Some(Value::Struct(st)) => {
+                // s(k).f<rest> = v on a field every element already has
+                let [Access::Field(f), rest @ ..] = rest else { return Ok(Err(v)) };
+                let Some(fi) = st.field_index(f) else { return Ok(Err(v)) };
+                let old = std::mem::replace(&mut Rc::make_mut(st).elems[k][fi], containers::empty());
+                let keep = old.clone();
+                let (new, res) = match self.assign_path(Some(old), rest, v) {
+                    Ok(new) => (new, Ok(Ok(()))),
+                    Err(e) => (keep, Err(e)),
+                };
+                if let Some(Value::Struct(st)) = self.var_mut(name) {
+                    Rc::make_mut(st).elems[k][fi] = new;
+                }
+                res
+            }
+            Some(Value::Typed(t)) => {
+                let x = match &v {
+                    Value::Num(m) | Value::Bool(m) if m.is_scalar() => m.data[0],
+                    Value::Typed(n) if n.m.is_scalar() && n.class == t.class && n.exact.is_none() => n.m.data[0],
+                    _ => return Ok(Err(v)),
+                };
+                let t = Rc::make_mut(t);
+                t.m.data[k] = t.class.convert(x);
+                Ok(Ok(()))
+            }
+            _ => Ok(Err(v)),
+        }
+    }
+
     /// Can `e` be evaluated twice without anyone noticing? Numbers, variables, `end`, `:`,
     /// arithmetic and indexing into variables are; function calls are not.
     fn pure_index(&mut self, e: &Expr) -> bool {
-        /// Builtins that only compute: calling them twice changes nothing.
-        const PURE: &[&str] = &[
-            "mod", "rem", "abs", "floor", "ceil", "round", "fix", "min", "max", "numel", "length", "size", "sqrt", "sign",
-        ];
         match e {
             Expr::At(_, a) | Expr::Unary(_, a) | Expr::Transpose(a) | Expr::DotTranspose(a) => self.pure_index(a),
             Expr::Num(_) | Expr::End | Expr::Colon => true,
@@ -715,13 +844,14 @@ impl Interpreter {
                         return Ok(Flow::Normal);
                     }
                     let (a, st, b) = (a.as_scalar()?, st.as_ref().map_or(Ok(1.0), Value::as_scalar)?, b.as_scalar()?);
-                    let n = range_len(a, st, b)?;
-                    if n == 0 {
+                    // the values are made one at a time: `for k = 1:1e12 … break` needs no memory
+                    let c = Colon::new(a, st, b);
+                    if c.len() == 0 {
                         // MATLAB leaves an empty loop variable
                         self.set_var(var, Value::Num(Matrix::zeros(1, 0)));
                     }
-                    for i in 0..n {
-                        self.store_scalar(var, a + st * i as f64, false);
+                    for i in 0..c.len() {
+                        self.store_scalar(var, c.at(i), false);
                         match self.exec_block(body)? {
                             Flow::Break => break,
                             Flow::Return => return Ok(Flow::Return),
@@ -920,14 +1050,14 @@ impl Interpreter {
             Expr::Binary(BinOp::AndAnd, a, b) => Operand::Real((self.eval_cond(a)? && self.eval_cond(b)?) as u8 as f64, true),
             Expr::Binary(BinOp::OrOr, a, b) => Operand::Real((self.eval_cond(a)? || self.eval_cond(b)?) as u8 as f64, true),
             Expr::Binary(op, a, b) => {
+                // a long left-associative chain (`1 + 2 + … + n`) is walked in a loop, not
+                // by recursion, so it cannot overflow the stack
+                if left_spine(a) >= 32 {
+                    return self.eval_chain(e);
+                }
                 let x = self.eval_operand(a)?;
                 let y = self.eval_operand(b)?;
-                if let (Operand::Real(p, _), Operand::Real(q, _)) = (&x, &y) {
-                    if let Some((r, is_bool)) = scalar_op(*op, *p, *q) {
-                        return Ok(Operand::Real(r, is_bool));
-                    }
-                }
-                Operand::from(binary(*op, &x.into_value(), &y.into_value())?)
+                Self::combine(*op, x, y)?
             }
             Expr::Unary(op, a) => match (op, self.eval_operand(a)?) {
                 (UnOp::Neg, Operand::Real(p, _)) => Operand::Real(-p, false),
@@ -958,6 +1088,46 @@ impl Interpreter {
             },
             _ => Operand::from(self.eval_expr(e)?),
         })
+    }
+
+    /// `x op y` on two operands.
+    fn combine(op: BinOp, x: Operand, y: Operand) -> Result<Operand> {
+        if let (Operand::Real(p, _), Operand::Real(q, _)) = (&x, &y) {
+            if let Some((r, is_bool)) = scalar_op(op, *p, *q) {
+                return Ok(Operand::Real(r, is_bool));
+            }
+        }
+        Ok(Operand::from(binary(op, &x.into_value(), &y.into_value())?))
+    }
+
+    /// A left-associative chain of binary operations, evaluated left to right in a loop.
+    fn eval_chain(&mut self, e: &Expr) -> Result<Operand> {
+        // the right operands from the outermost in, each with the column of its operation
+        let mut steps: Vec<(Option<usize>, BinOp, &Expr)> = Vec::new();
+        let (mut node, mut col) = (e, None);
+        loop {
+            match node {
+                Expr::At(c, inner) if matches!(**inner, Expr::Binary(op, ..) if !matches!(op, BinOp::AndAnd | BinOp::OrOr)) => {
+                    col = Some(*c);
+                    node = inner;
+                }
+                Expr::Binary(op, a, b) if !matches!(op, BinOp::AndAnd | BinOp::OrOr) => {
+                    steps.push((col.take(), *op, b));
+                    node = a;
+                }
+                _ => break,
+            }
+        }
+        let mut acc = self.eval_operand(node)?;
+        for (col, op, b) in steps.into_iter().rev() {
+            let at = |err: Error| match col {
+                Some(c) => err.at_col(c),
+                None => err,
+            };
+            let y = self.eval_operand(b).map_err(at)?;
+            acc = Self::combine(op, acc, y).map_err(at)?;
+        }
+        Ok(acc)
     }
 
     /// `abs(x)`, `max(a, b)`, `mod(a, b)`, … on real scalars, computed directly instead of
@@ -1362,7 +1532,7 @@ impl Interpreter {
             let plots = self.plot_state.plots;
             let out = f(self, args, nargout).map_err(|e| {
                 // errors raised on purpose by the program keep their own message
-                if matches!(name, "error" | "rethrow") {
+                if matches!(name, "error" | "rethrow" | "assert") {
                     // no caret under a deliberate `error(…)` call
                     return Error { col: e.col.or(Some(0)), ..e };
                 }
@@ -2103,23 +2273,49 @@ fn range_class(a: &Value, s: Option<&Value>, b: &Value) -> Result<Option<crate::
 }
 
 pub fn make_range(a: f64, s: f64, b: f64) -> Result<Matrix> {
-    let n = range_len(a, s, b)?;
-    if n == 0 {
-        return Ok(Matrix::zeros(1, 0));
+    let c = Colon::new(a, s, b);
+    if c.len() > 100_000_000 {
+        return Err(Error::msg("Range is too large").hint("a for loop over a range makes its values one at a time and has no limit"));
     }
-    Ok(Matrix::row_vec((0..n).map(|i| a + s * i as f64).collect()))
+    Ok(Matrix::row_vec((0..c.len()).map(|k| c.at(k)).collect()))
 }
 
-/// How many elements `a:s:b` has; element i is `a + s * i`.
-fn range_len(a: f64, s: f64, b: f64) -> Result<usize> {
-    if s == 0.0 || (s > 0.0 && a > b) || (s < 0.0 && a < b) || a.is_nan() || s.is_nan() || b.is_nan() {
-        return Ok(0);
+/// The values of `a:s:b`, made as MATLAB's colon does: from both ends, so the last one is
+/// `b` itself when the step reaches it (`0:0.1:0.3` ends at exactly 0.3).
+struct Colon {
+    a: f64,
+    s: f64,
+    /// The last value.
+    hi: f64,
+    /// Number of steps (one less than the number of values); None for no values.
+    m: Option<usize>,
+}
+
+impl Colon {
+    fn new(a: f64, s: f64, b: f64) -> Colon {
+        if s == 0.0 || (s > 0.0 && a > b) || (s < 0.0 && a < b) || a.is_nan() || s.is_nan() || b.is_nan() {
+            return Colon { a, s, hi: a, m: None };
+        }
+        let m = ((b - a) / s + 1e-10).floor();
+        let hi = a + m * s;
+        // the end value counts as reached within the same tolerance as the count
+        let hi = if (hi - b).abs() <= 1e-10 * s.abs() { b } else { hi };
+        Colon { a, s, hi, m: Some(m as usize) }
     }
-    let n = ((b - a) / s + 1e-10).floor() as usize + 1;
-    if n > 100_000_000 {
-        return Err(Error::msg("Range is too large"));
+    fn len(&self) -> usize {
+        self.m.map_or(0, |m| m.saturating_add(1))
     }
-    Ok(n)
+    fn at(&self, k: usize) -> f64 {
+        let m = self.m.unwrap_or(0);
+        if 2 * k < m {
+            self.a + k as f64 * self.s
+        } else if 2 * k == m {
+            // the middle of an even number of steps: halfway between the ends
+            if m == 0 { self.a } else { (self.a + self.hi) / 2.0 }
+        } else {
+            self.hi - (m - k) as f64 * self.s
+        }
+    }
 }
 
 pub fn hcat(ms: &[Matrix]) -> Result<Matrix> {
@@ -2281,6 +2477,25 @@ fn scalar_binary(op: BinOp, p: f64, q: f64) -> Option<Value> {
 }
 
 /// [`scalar_binary`] as a plain number and whether it is logical.
+/// Builtins that only compute: calling them twice changes nothing.
+pub(crate) const PURE: &[&str] = &["mod", "rem", "abs", "floor", "ceil", "round", "fix", "min", "max", "numel", "length", "size", "sqrt", "sign"];
+
+/// How many binary operations hang off the left of `e`, counted up to 32.
+fn left_spine(mut e: &Expr) -> usize {
+    let mut n = 0;
+    while n < 32 {
+        match e {
+            Expr::At(_, inner) => e = inner,
+            Expr::Binary(op, a, _) if !matches!(op, BinOp::AndAnd | BinOp::OrOr) => {
+                n += 1;
+                e = a;
+            }
+            _ => break,
+        }
+    }
+    n
+}
+
 /// A builtin's arithmetic on real scalars, for [`Interpreter::scalar_builtin`]: `None`
 /// where the result is not real, so the builtin itself decides.
 enum ScalarFn {
@@ -2502,7 +2717,12 @@ fn value_to_idx(v: &Value) -> Result<Idx> {
     Ok(match v {
         // integer and single indices count like doubles: v(int8(2))
         Value::Typed(t) => return value_to_idx(&Value::Num(t.m.clone())),
-        Value::Bool(m) => Idx::List(m.data.iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(i, _)| i).collect(), m.dims()),
+        // a mask stands for find(mask): a row for a row mask, else a column
+        Value::Bool(m) => {
+            let list: Vec<usize> = m.data.iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(i, _)| i).collect();
+            let shape = if m.rows == 1 && !m.is_nd() { vec![1, list.len()] } else { vec![list.len(), 1] };
+            Idx::List(list, shape)
+        }
         Value::Num(m) => {
             let mut idx = Vec::with_capacity(m.numel());
             for &x in &m.data {

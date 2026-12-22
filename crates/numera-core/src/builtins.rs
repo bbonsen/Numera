@@ -942,9 +942,9 @@ pub fn register_all(it: &mut Interpreter) {
             v => {
                 let m = v.to_matrix()?;
                 if m.is_scalar() {
-                    format!("{}\n", fmt_num(m.data[0]))
+                    format!("{}\n", crate::value::display_num(m.data[0]))
                 } else if m.is_nd() {
-                    crate::nd::display_pages(&m, "", fmt_num).split_once('\n').map_or(String::new(), |(_, r)| r.trim_start_matches('\n').to_string())
+                    crate::nd::display_pages(&m, "", crate::value::display_num).split_once('\n').map_or(String::new(), |(_, r)| r.trim_start_matches('\n').to_string())
                 } else {
                     format_matrix(&m)
                 }
@@ -1140,12 +1140,24 @@ pub fn register_all(it: &mut Interpreter) {
         it.refresh_path();
         Ok(vec![])
     });
-    it.register("tic", "tic — start a stopwatch", |_, _, _| {
+    // `t = tic` gives a time stamp (microseconds since the first tic, as uint64) for toc(t)
+    fn micros() -> f64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_micros() as f64
+    }
+    it.register("tic", "tic — start a stopwatch; t = tic gives a time stamp for toc(t)", |_, _, nargout| {
+        let now = micros();
         TIC.with(|t| t.set(Some(std::time::Instant::now())));
+        if nargout > 0 {
+            return one(numtype::typed(NumClass::UInt64, &Matrix::scalar(now)));
+        }
         Ok(vec![])
     });
-    it.register("toc", "toc — seconds since tic", |it, _, nargout| {
-        let s = TIC.with(|t| t.get()).map_or(0.0, |t| t.elapsed().as_secs_f64());
+    it.register("toc", "toc — seconds since tic; toc(t) — seconds since t = tic", |it, a, nargout| {
+        let s = match a.first() {
+            Some(t) => (micros() - t.as_scalar()?) / 1e6,
+            None => TIC.with(|t| t.get()).map_or(0.0, |t| t.elapsed().as_secs_f64()),
+        };
         if nargout == 0 {
             it.print(&format!("Elapsed time is {s:.6} seconds.\n"));
             return Ok(vec![]);
@@ -1228,8 +1240,11 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
     for v in &a[1..] {
         let start = vals.len();
         match v {
-            Value::Str(_) => vals.push(v.clone()),
-            Value::Num(_) | Value::Bool(_) | Value::Typed(_) | Value::Char(_) | Value::CharMat(_) | Value::Sparse(_) => vals.extend(v.to_matrix()?.data.into_iter().map(Value::scalar)),
+            // characters stay text for %s and %c, and become their codes for a number
+            // conversion (`sprintf('%d', 'a')` is 97): see below
+            Value::Str(_) | Value::Char(_) => vals.push(v.clone()),
+            Value::CharMat(_) => vals.push(Value::Char(v.to_matrix()?.data.iter().map(|&x| char::from_u32(x as u32).unwrap_or('?')).collect())),
+            Value::Num(_) | Value::Bool(_) | Value::Typed(_) | Value::Sparse(_) => vals.extend(v.to_matrix()?.data.into_iter().map(Value::scalar)),
             // the numbers in their own unit (%tex writes the unit too)
             Value::Quantity(q) => vals.extend(q.value.data.iter().map(|&x| Value::scalar(x))),
             // only %tex can use these (and %s gives a clear error)
@@ -1285,16 +1300,12 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
                 continue;
             }
             let start = i + 1;
-            let mut j = start;
-            while j < chars.len() && !chars[j].is_ascii_alphabetic() {
-                j += 1;
-            }
-            let spec: String = chars[start..j].iter().collect();
-            let conv = *chars.get(j).ok_or_else(|| Error::msg("incomplete format specifier"))?;
+            let (spec, conv, j) = FmtSpec::parse(&chars, start)?;
             i = j + 1;
             if k >= vals.len() && !vals.is_empty() {
                 return Ok(out);
             }
+            let spec_text: String = chars[start..j].iter().collect();
             if conv == 't' && chars.get(j + 1) == Some(&'e') && chars.get(j + 2) == Some(&'x') {
                 // %tex: the value as LaTeX, in $…$ unless the format is already in math there
                 i = j + 3;
@@ -1310,7 +1321,7 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
                     }
                 };
                 let Some(v) = v else { continue };
-                let prec = spec.rsplit_once('.').and_then(|(_, p)| p.parse::<usize>().ok());
+                let prec = spec_text.rsplit_once('.').and_then(|(_, p)| p.parse::<usize>().ok());
                 let nf = crate::notebook::values::NumFmt { style: prec.map_or(Default::default(), crate::notebook::values::Style::Fixed), unit: None };
                 let tex = crate::notebook::values::value_latex_fmt(v, &nf).map_err(|e| Error::msg(format!("%tex: {e}")))?;
                 if in_math(start) {
@@ -1322,28 +1333,58 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
                 }
                 continue;
             }
+            // `%*d`, `%.*f`: the width and precision come from the arguments
+            let star = |k: &mut usize| -> Result<Option<usize>> {
+                let v = vals.get(*k).map(Value::as_scalar).transpose()?;
+                *k += 1;
+                Ok(v.map(|x| x.max(0.0) as usize))
+            };
+            let w = if spec.star_width { star(&mut k)?.unwrap_or(0) } else { spec.width };
+            let p = if spec.star_prec { star(&mut k)? } else { spec.prec };
+            let (left, zero, plus) = (spec.left, spec.zero, spec.plus);
+            // characters given to a number conversion become their codes, one per element
+            if !matches!(conv, 's' | 'c') {
+                if let Some(Value::Char(t)) = vals.get(k) {
+                    let codes: Vec<Value> = t.chars().map(|ch| Value::scalar(ch as u32 as f64)).collect();
+                    vals.splice(k..k + 1, codes);
+                }
+            }
             let v = vals.get(k);
             k += 1;
             used_any = true;
-            let left = spec.starts_with('-');
-            let zero = spec.trim_start_matches('-').starts_with('0');
-            let spec_t = spec.trim_start_matches(['-', '+', ' ', '0']);
-            let (w, p) = match spec_t.split_once('.') {
-                Some((w, p)) => (w.parse::<usize>().unwrap_or(0), p.parse::<usize>().ok()),
-                None => (spec_t.parse::<usize>().unwrap_or(0), None),
-            };
             let body = match (conv, v) {
                 (_, None) => String::new(),
-                ('s', Some(Value::Str(s))) => s.clone(),
+                ('s', Some(Value::Str(s) | Value::Char(s))) => match p {
+                    Some(p) => s.chars().take(p).collect(),
+                    None => s.clone(),
+                },
+                // a whole number for %s is a character code, as in MATLAB
+                ('s', Some(v)) if v.as_scalar().is_ok_and(|x| x.fract() == 0.0 && (0.0..1114112.0).contains(&x)) => {
+                    char::from_u32(v.as_scalar()? as u32).map(String::from).unwrap_or_default()
+                }
                 ('s', Some(v)) => fmt_num(v.as_scalar()?),
                 ('c', Some(v)) => match v {
-                    Value::Str(s) => s.clone(),
+                    Value::Str(s) | Value::Char(s) => s.clone(),
                     v => char::from_u32(v.as_scalar()? as u32).map(String::from).unwrap_or_default(),
                 },
                 (_, Some(Value::Str(s))) => s.clone(),
                 ('d' | 'i' | 'u', Some(v)) => {
                     let x = v.as_scalar()?;
-                    if x.fract() == 0.0 { format!("{}", x as i64) } else { fmt_num(x) }
+                    if x.fract() == 0.0 && x.is_finite() { format!("{}", x as i64) } else { sprintf_non_integer(x) }
+                }
+                ('x' | 'X' | 'o', Some(v)) => {
+                    let x = v.as_scalar()?;
+                    if x.fract() == 0.0 && x.is_finite() && x >= 0.0 {
+                        let n = x as u64;
+                        match conv {
+                            'x' => format!("{n:x}"),
+                            'X' => format!("{n:X}"),
+                            _ => format!("{n:o}"),
+                        }
+                    } else {
+                        // MATLAB writes a negative or fractional value as %e
+                        sprintf_non_integer(x)
+                    }
                 }
                 ('f' | 'F', Some(v)) => format!("{:.*}", p.unwrap_or(6), v.as_scalar()?),
                 ('e' | 'E', Some(v)) => {
@@ -1359,18 +1400,13 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
                     if conv == 'E' { s.to_uppercase() } else { s }
                 }
                 ('g' | 'G', Some(v)) => {
-                    let x = v.as_scalar()?;
-                    let p = p.unwrap_or(6).max(1);
-                    if x != 0.0 && (x.abs() < 1e-4 || x.abs() >= 10f64.powi(p as i32)) {
-                        format!("{:.*e}", p - 1, x)
-                    } else {
-                        let s = format!("{:.*}", p.saturating_sub(1 + x.abs().log10().floor().max(0.0) as usize), x);
-                        if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
-                    }
+                    let s = crate::value::g_format(v.as_scalar()?, p.unwrap_or(6));
+                    if conv == 'G' { s.to_uppercase() } else { s }
                 }
                 (o, _) => return Err(Error::msg(format!("unsupported format `%{o}`"))),
             };
-            let padded = if body.len() >= w {
+            let body = if plus && matches!(conv, 'd' | 'i' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G') && !body.starts_with('-') { format!("+{body}") } else { body };
+            let padded = if body.chars().count() >= w {
                 body
             } else if left {
                 format!("{body:<w$}")
@@ -1388,6 +1424,85 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+/// A non-whole value given to an integer conversion (`%d`, `%x`): written as `%e`, as
+/// MATLAB does (`sprintf('%d', 1.5)` is 1.500000e+00).
+fn sprintf_non_integer(x: f64) -> String {
+    if !x.is_finite() {
+        return fmt_num(x);
+    }
+    let s = format!("{x:.6e}");
+    match s.split_once('e') {
+        Some((m, e)) => {
+            let (sign, digits) = if let Some(d) = e.strip_prefix('-') { ('-', d) } else { ('+', e) };
+            format!("{m}e{sign}{digits:0>2}")
+        }
+        None => s,
+    }
+}
+
+/// One conversion of a printf/scanf format after its `%`: flags, width (a number or `*`),
+/// precision and the conversion letter. Shared by `sprintf` and `sscanf`.
+#[derive(Default, Debug)]
+pub(crate) struct FmtSpec {
+    pub left: bool,
+    pub zero: bool,
+    pub plus: bool,
+    /// `%*d` in sprintf; in sscanf, `%*d` reads a value and skips it
+    pub star_width: bool,
+    pub width: usize,
+    pub star_prec: bool,
+    pub prec: Option<usize>,
+}
+
+impl FmtSpec {
+    /// Parse the conversion starting at `start` (just after `%`): the spec, the conversion
+    /// letter and the letter's position.
+    pub(crate) fn parse(chars: &[char], start: usize) -> Result<(FmtSpec, char, usize)> {
+        let mut spec = FmtSpec::default();
+        let mut j = start;
+        while let Some(&c) = chars.get(j) {
+            match c {
+                '-' => spec.left = true,
+                '0' => spec.zero = true,
+                '+' => spec.plus = true,
+                ' ' | '#' => {}
+                _ => break,
+            }
+            j += 1;
+        }
+        let number = |j: &mut usize| -> Option<usize> {
+            let s = *j;
+            while chars.get(*j).is_some_and(char::is_ascii_digit) {
+                *j += 1;
+            }
+            (*j > s).then(|| chars[s..*j].iter().collect::<String>().parse().unwrap_or(0))
+        };
+        if chars.get(j) == Some(&'*') {
+            spec.star_width = true;
+            j += 1;
+        } else {
+            spec.width = number(&mut j).unwrap_or(0);
+        }
+        if chars.get(j) == Some(&'.') {
+            j += 1;
+            if chars.get(j) == Some(&'*') {
+                spec.star_prec = true;
+                j += 1;
+            } else {
+                spec.prec = Some(number(&mut j).unwrap_or(0));
+            }
+        }
+        // length modifiers (`%ld`, `%lu`) change nothing here
+        while matches!(chars.get(j), Some('l' | 'h')) {
+            j += 1;
+        }
+        match chars.get(j) {
+            Some(&c) if c.is_ascii_alphabetic() => Ok((spec, c, j)),
+            _ => Err(Error::msg("incomplete format specifier").hint("e.g. %d, %5.2f, %s, %x")),
+        }
+    }
 }
 
 fn ode45(it: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<Vec<Value>> {

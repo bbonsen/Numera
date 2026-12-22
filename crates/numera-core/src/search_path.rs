@@ -92,7 +92,7 @@ impl Interpreter {
         let shown = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         let text: Rc<str> = std::fs::read_to_string(path).map_err(|e| Error::msg(format!("cannot read `{}`: {e}", path.display())))?.into();
         let origin = Rc::new(Origin { text: text.clone(), file: Some(shown.clone()) });
-        let stmts = crate::parser::parse_with_positions(&text).map_err(|mut e| {
+        let stmts = crate::parser::parse_file(&text).map_err(|mut e| {
             e.info.file = Some(shown.clone());
             e.with_source(&text)
         })?;

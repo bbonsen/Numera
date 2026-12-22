@@ -774,13 +774,13 @@ pub fn register(it: &mut Interpreter) {
 }
 
 /// Builtins whose result keeps the class of an integer or single argument.
-const KEEP_CLASS: &[&str] = &[
+pub(crate) const KEEP_CLASS: &[&str] = &[
     "abs", "sign", "round", "floor", "ceil", "fix", "mod", "rem", "sum", "prod", "cumsum", "cumprod", "max", "min", "sort", "reshape", "repmat",
     "permute", "ipermute", "squeeze", "cat", "horzcat", "vertcat", "transpose", "diag", "flip", "fliplr", "flipud", "circshift", "unique", "diff", "rot90",
 ];
 
 /// Builtins whose result is single for a single argument (integers give double).
-const KEEP_SINGLE: &[&str] = &[
+pub(crate) const KEEP_SINGLE: &[&str] = &[
     "sqrt", "exp", "log", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "atan2", "hypot", "mean", "median",
     "std", "var", "deg2rad", "rad2deg",
 ];
@@ -823,7 +823,7 @@ fn wrap_class_preserving(it: &mut Interpreter) {
 
 /// Builtins that only move elements about: with int64/uint64 values beyond 2^53 they run
 /// on element positions (see [`Pool`]). For the `cat` family every array argument is data.
-const STRUCTURAL: &[&str] =
+pub(crate) const STRUCTURAL: &[&str] =
     &["reshape", "repmat", "permute", "ipermute", "squeeze", "transpose", "diag", "flip", "fliplr", "flipud", "circshift", "rot90", "cat", "horzcat", "vertcat"];
 
 /// A class-keeping builtin on int64/uint64 values beyond 2^53, computed exactly where

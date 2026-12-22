@@ -13,6 +13,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
     if let Some(n) = crate::stats::max_args(name) {
         return Some(n);
     }
+    if let Some(n) = crate::everyday::max_args(name) {
+        return Some(n);
+    }
     Some(Some(match name {
         // fitting, interpolation and integration (numeric/)
         "unmkpp" => 1,
@@ -45,8 +48,8 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "meshgrid" => 3,
         "interp3" | "interpn" | "ndgrid" => return Some(None),
         "interp1" | "interp2" | "griddedInterpolant" | "integral" | "quadgk" | "integral2" | "integral3" => return Some(None),
-        "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "toc" | "lasterr" | "path" | "gcf" | "inputParser" => 0,
-        "clf" => 1,
+        "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "lasterr" | "path" | "gcf" | "inputParser" => 0,
+        "clf" | "toc" => 1,
         // containers.Map, inputParser and type checks (language)
         "keys" | "isnumeric" | "islogical" | "isfloat" | "isinteger" | "isscalar" | "isvector" | "isrow" | "iscolumn" | "ismatrix" | "isobject" |
         "mustBeNumeric" | "mustBeNumericOrLogical" | "mustBePositive" | "mustBeNonnegative" | "mustBeInteger" | "mustBeFinite" | "mustBeNonempty" |

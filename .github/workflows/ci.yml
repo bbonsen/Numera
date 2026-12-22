@@ -71,3 +71,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check the app
         run: cargo clippy -p numera-app -- -D warnings
+
+  octave:
+    name: Compare with GNU Octave
+    runs-on: ubuntu-latest
+    # Reports differences without failing the run while the review fixes of the other
+    # sessions (norm, median, sum of []) are still being merged; make it required after.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: GNU Octave
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends octave
+          octave-cli --version | head -1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build numera
+        run: cargo build -p numera-cli
+      - name: Run the corpus through both
+        run: python3 scripts/octave-oracle.py
+      - name: Record Octave's results
+        if: always()
+        run: python3 scripts/octave-oracle.py --record
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: octave-expected
+          path: crates/numera-core/tests/oracle/expected/

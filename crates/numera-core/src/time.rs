@@ -696,10 +696,14 @@ fn time_arg(a: &[Value], i: usize, kind: TimeKind, f: &str) -> Result<Rc<TimeArr
 /// Builtins that work on the seconds and give back the same kind (`sort`, `min`, `mean`…),
 /// or a duration (`diff`). Called before the numeric builtin when an argument is a time
 /// array.
+/// Builtins that keep a datetime or duration as it is.
+pub(crate) const SAME: &[&str] = &["sort", "min", "max", "mean", "median", "mode", "unique", "flip", "fliplr", "flipud", "reshape", "repmat", "circshift", "linspace", "cummin", "cummax", "horzcat", "vertcat", "transpose"];
+/// Builtins that take durations but not datetimes.
+pub(crate) const DURATION_ONLY: &[&str] = &["sum", "cumsum", "abs", "std", "round", "floor", "ceil"];
+
 pub(crate) fn overload(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Option<Result<Vec<Value>>> {
     let kind = a.iter().find_map(kind_of)?;
-    const SAME: &[&str] = &["sort", "min", "max", "mean", "median", "mode", "unique", "flip", "fliplr", "flipud", "reshape", "repmat", "circshift", "linspace", "cummin", "cummax", "horzcat", "vertcat", "transpose"];
-    const DURATION_ONLY: &[&str] = &["sum", "cumsum", "abs", "std", "round", "floor", "ceil"];
+
     let numeric = |a: &[Value]| -> Vec<Value> {
         a.iter().map(|v| if let Value::Time(t) = v { Value::Num(t.secs.clone()) } else { v.clone() }).collect()
     };

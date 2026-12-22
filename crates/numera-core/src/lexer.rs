@@ -77,6 +77,30 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             }
             continue;
         }
+        // Block comments: `%{` alone on a line up to a matching `%}` alone on a line (nested)
+        if (c == '%' || c == '#') && block_mark(&chars, line_start, i) == Some('{') {
+            let mut depth = 0;
+            loop {
+                // at the start of a line inside the comment
+                let start = i;
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                let first = chars[start..i].iter().position(|ch| !ch.is_whitespace()).map(|k| start + k);
+                match first.and_then(|f| block_mark(&chars, start, f)) {
+                    Some('{') => depth += 1,
+                    Some(_) => depth -= 1,
+                    None => {}
+                }
+                if depth == 0 || i >= chars.len() {
+                    break;
+                }
+                i += 1;
+                line += 1;
+                line_start = i;
+            }
+            continue;
+        }
         // Comments
         if c == '%' || c == '#' {
             while i < chars.len() && chars[i] != '\n' {
@@ -237,6 +261,18 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
     toks.push(Token { tok: Tok::Newline, line, col });
     toks.push(Token { tok: Tok::Eof, line, col });
     Ok(toks)
+}
+
+/// `{` or `}` when the line from `line_start` holds only `%{`/`#{` or `%}`/`#}` (with
+/// spaces), the comment sign being at `at`: a block comment's opening or closing line.
+fn block_mark(chars: &[char], line_start: usize, at: usize) -> Option<char> {
+    let blank = |r: &[char]| r.iter().all(|c| matches!(c, ' ' | '\t' | '\r'));
+    let mark = *chars.get(at + 1)?;
+    if !matches!(chars[at], '%' | '#') || !matches!(mark, '{' | '}') || !blank(&chars[line_start..at]) {
+        return None;
+    }
+    let end = chars[at..].iter().position(|&c| c == '\n').map_or(chars.len(), |k| at + k);
+    blank(&chars[at + 2..end]).then_some(mark)
 }
 
 /// Ranges of `$…$` math in a double-quoted string starting at `start`, as (open, close)
