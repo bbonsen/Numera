@@ -260,6 +260,15 @@ fn eigs(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>
     if s.cols != n {
         return Err(Error::msg(format!("eigs needs a square matrix, got {}×{}", s.rows, s.cols)));
     }
+    if n == 0 {
+        // no eigenvalues: d = eigs([]) is [], [V, D, flag] = eigs([]) gives [], [] and 0
+        let e = Value::Num(Matrix::zeros(0, 0));
+        return Ok(match nargout {
+            0 | 1 => vec![e],
+            2 => vec![e.clone(), e],
+            _ => vec![e.clone(), e, Value::scalar(0.0)],
+        });
+    }
     if a.get(1).is_some_and(|v| v.text().is_none() && matches!(v.size(), (r, c) if r * c > 1)) {
         return Err(Error::msg("eigs(A, B, …) for generalized problems is not supported yet").hint("for small problems use eig(full(A), full(B))"));
     }

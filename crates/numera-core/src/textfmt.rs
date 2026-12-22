@@ -1,7 +1,6 @@
 //! Formatted text in and out: `compose` (format the values of arrays into a string array)
 //! and `textscan` (read formatted data from text into a cell array), as MATLAB defines
-//! them. Numera has no file identifiers, so `textscan` reads text; read a file with
-//! `textscan(fileread(name), ...)`.
+//! them. `textscan(fid, …)` on a file opened with `fopen` is in fileio.rs.
 
 use crate::builtins::sprintf;
 use crate::containers::{cell_val, CellArray};
@@ -19,7 +18,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "textscan",
-        "C = textscan(text, formatSpec) — read formatted data from text into a cell array, one cell per field of formatSpec; formatSpec is used again and again until the text ends.\n  Fields: %f %f32 %f64 %n (numbers: double or single), %d %d8 %d16 %d32 %d64 %u %u8 ... (integers), %s (text up to white space or a delimiter), %q (text in double quotes), %c or %5c (characters),\n  %[abc] / %[^abc] (the characters in / not in a set), %*... (read and skip); a width such as %5s reads at most that many characters; other text in formatSpec must match the text.\n  textscan(text, formatSpec, N) uses formatSpec N times. Options: \"Delimiter\" (e.g. \",\" or {\",\", \";\"}; default white space), \"HeaderLines\", \"Whitespace\" (\" \\b\\t\"), \"MultipleDelimsAsOne\",\n  \"CommentStyle\" (\"%\" or {\"/*\", \"*/\"}), \"EmptyValue\" (NaN), \"TreatAsEmpty\", \"CollectOutput\", \"ReturnOnError\" (true). [C, pos] = textscan(...) also gives the number of characters read.\n  Numera has no file identifiers: use textscan(fileread(\"data.csv\"), ...).\n  Example: C = textscan(\"a,1\\nb,2\", \"%s %f\", \"Delimiter\", \",\") gives C{1} = {'a'; 'b'} and C{2} = [1; 2].",
+        "C = textscan(text, formatSpec) / textscan(fid, formatSpec) — read formatted data from text, or from a file opened with fopen (from where it is; it moves past what it read), into a cell array, one cell per field of formatSpec; formatSpec is used again and again until the text ends.\n  Fields: %f %f32 %f64 %n (numbers: double or single), %d %d8 %d16 %d32 %d64 %u %u8 ... (integers), %s (text up to white space or a delimiter), %q (text in double quotes), %c or %5c (characters),\n  %[abc] / %[^abc] (the characters in / not in a set), %*... (read and skip); a width such as %5s reads at most that many characters; other text in formatSpec must match the text.\n  textscan(text, formatSpec, N) uses formatSpec N times. Options: \"Delimiter\" (e.g. \",\" or {\",\", \";\"}; default white space), \"HeaderLines\", \"Whitespace\" (\" \\b\\t\"), \"MultipleDelimsAsOne\",\n  \"CommentStyle\" (\"%\" or {\"/*\", \"*/\"}), \"EmptyValue\" (NaN), \"TreatAsEmpty\", \"CollectOutput\", \"ReturnOnError\" (true). [C, pos] = textscan(...) also gives the number of characters read.\n  Example: C = textscan(\"a,1\\nb,2\", \"%s %f\", \"Delimiter\", \",\") gives C{1} = {'a'; 'b'} and C{2} = [1; 2].",
         textscan,
     );
 }
@@ -515,7 +514,7 @@ fn textscan(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> 
         Some(Value::Char(s) | Value::Str(s)) => s.clone(),
         Some(Value::CharMat(m)) => crate::value::char_rows(m).join("\n"),
         Some(v) if v.to_matrix().is_ok() => {
-            return Err(Error::msg("textscan reads text; Numera has no file identifiers").hint("use textscan(fileread(\"file.txt\"), formatSpec)"))
+            return Err(Error::msg("textscan reads text or a file identifier from fopen").hint("e.g. fid = fopen(\"data.txt\"); C = textscan(fid, \"%f %f\"); fclose(fid);"))
         }
         _ => return Err(Error::msg("textscan needs the text to read")),
     };

@@ -33,8 +33,10 @@ impl Matrix {
         debug_assert_eq!(rows * cols, data.len());
         Matrix { rows, cols, data, nd: Vec::new() }
     }
+    /// A `rows`×`cols` matrix of `v`. Sizes too large for memory end the builtin with an
+    /// error (through [`crate::alloc::guard`]) instead of aborting the process.
     pub fn filled(rows: usize, cols: usize, v: f64) -> Self {
-        Matrix::new(rows, cols, vec![v; rows * cols])
+        Matrix::new(rows, cols, vec![v; crate::alloc::numel_or_panic(&[rows, cols])])
     }
     pub fn zeros(rows: usize, cols: usize) -> Self {
         Self::filled(rows, cols, 0.0)
@@ -245,6 +247,7 @@ impl Matrix {
             ))
             .hint("did you mean element-wise `.*`?"));
         }
+        crate::alloc::numel(&[self.rows, b.cols])?;
         let prod: Mat<f64> = self.view() * b.view();
         Ok(Matrix::from_faer(prod.as_ref()))
     }

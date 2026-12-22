@@ -943,7 +943,7 @@ pub fn bin_edges(data: &[f64], bins: Option<usize>) -> Vec<f64> {
         return vec![lo - 0.5, lo + 0.5];
     }
     if let Some(n) = bins {
-        let n = n.max(1);
+        let n = crate::alloc::numel_or_panic(&[n.max(1)]);
         return (0..=n).map(|k| lo + (hi - lo) * k as f64 / n as f64).collect();
     }
     let n = v.len() as f64;
@@ -1224,7 +1224,11 @@ fn field_figure(a: Vec<Value>, kind: FieldKind) -> Result<Figure> {
     if kind != FieldKind::Image && (data.len() == 2 || data.len() == 4) {
         let l = data.pop().expect("len checked");
         if l.is_scalar() {
-            nlev = Some(l.data[0].max(1.0) as usize);
+            let n = l.data[0];
+            if n.is_nan() || n > 10_000.0 {
+                return Err(Error::msg(format!("the number of levels must be at most 10000, got {}", crate::value::fmt_num(n))).hint("give the levels themselves for finer control, e.g. contour(Z, [0 0.5 1])"));
+            }
+            nlev = Some(n.max(1.0) as usize);
         } else {
             levels = l.data.clone();
         }
@@ -1692,7 +1696,7 @@ pub fn register(it: &mut Interpreter) {
                 None => x.clone(),
             };
             let dims = [y.numel(), x.numel(), z.numel()];
-            let total: usize = dims.iter().product();
+            let total = crate::alloc::numel(&dims)?;
             let make = |g: &Matrix, k: usize, stride: usize| Value::Num(Matrix::nd(&dims, (0..total).map(|p| g.data[(p / stride) % dims[k]]).collect()));
             return Ok(vec![make(&x, 1, dims[0]), make(&y, 0, 1), make(&z, 2, dims[0] * dims[1])]);
         }

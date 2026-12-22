@@ -372,7 +372,8 @@ pub fn register(it: &mut Interpreter) {
     });
     it.register("strings", "strings(n) / strings(r, c) — a string array of empty strings", |_, a, _| {
         let (r, c) = crate::builtins::dims(&a)?;
-        Ok(vec![value(r, c, vec![String::new(); r * c])])
+        let n = crate::alloc::numel_of(&[r, c], std::mem::size_of::<String>())?;
+        Ok(vec![value(r, c, crate::alloc::filled(n, String::new())?)])
     });
     it.register("ischar", "ischar(x) — true for characters such as 'abc' or ['ab'; 'cd'] (\"abc\" is a string)", |_, a, _| {
         Ok(vec![Value::boolean(matches!(arg(&a, 0)?, Value::Char(_) | Value::CharMat(_)))])

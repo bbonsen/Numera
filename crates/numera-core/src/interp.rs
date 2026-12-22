@@ -1063,7 +1063,7 @@ impl Interpreter {
                 (UnOp::Neg, Operand::Real(p, _)) => Operand::Real(-p, false),
                 (UnOp::Not, Operand::Real(p, _)) if !p.is_nan() => Operand::Real((p == 0.0) as u8 as f64, true),
                 (UnOp::Plus, r @ Operand::Real(..)) => r,
-                (op, v) => Operand::from(unary(*op, v.into_value())?),
+                (op, v) => Operand::from(crate::alloc::guard(|| unary(*op, v.into_value()))?),
             },
             // `s.f` of a 1×1 struct variable, read where it is
             Expr::Field(base, f) if matches!(base.strip(), Expr::Ident(n) if matches!(self.get_var(n), Some(Value::Struct(st)) if st.numel() == 1 && st.field_index(f).is_some())) => {
@@ -1097,7 +1097,7 @@ impl Interpreter {
                 return Ok(Operand::Real(r, is_bool));
             }
         }
-        Ok(Operand::from(binary(op, &x.into_value(), &y.into_value())?))
+        Ok(Operand::from(crate::alloc::guard(|| binary(op, &x.into_value(), &y.into_value()))?))
     }
 
     /// A left-associative chain of binary operations, evaluated left to right in a loop.
@@ -1530,7 +1530,7 @@ impl Interpreter {
         }
         if let Some((f, _)) = builtin {
             let plots = self.plot_state.plots;
-            let out = f(self, args, nargout).map_err(|e| {
+            let out = crate::alloc::guard(|| f(self, args, nargout)).map_err(|e| {
                 // errors raised on purpose by the program keep their own message
                 if matches!(name, "error" | "rethrow" | "assert") {
                     // no caret under a deliberate `error(…)` call
@@ -2024,6 +2024,7 @@ impl Interpreter {
             None => Matrix::empty(), // deletion
         };
         let idx = self.assign_index(Some(Value::Num(containers::index_matrix(r, c))), args, Value::Num(placeholders))?.to_matrix()?;
+        crate::alloc::numel_of(&idx.dims(), std::mem::size_of::<Value>())?;
         let data = idx
             .data
             .iter()

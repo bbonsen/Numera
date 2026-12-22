@@ -766,7 +766,13 @@ fn sym_diff(a: &[Value]) -> Result<Vec<Value>> {
     let mut out = f;
     if vars.len() == 1 {
         for _ in 0..n {
-            out = out.map(|e| cas::diff(e, &vars[0]));
+            let next = out.map(|e| cas::diff(e, &vars[0]));
+            // once the derivative is 0 it stays 0: `diff(f, 1e18)` ends there
+            if next == out {
+                break;
+            }
+            out = next;
+            crate::interrupt::check()?;
         }
     } else {
         for v in &vars {
@@ -1052,6 +1058,8 @@ fn sym_builtin(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
                     [r, c] => (*r as usize, *c as usize),
                     _ => return Err(Error::msg("give the size as n or [rows cols]")),
                 };
+                // each element is an expression of about 100 bytes
+                crate::alloc::numel_of(&[r, c], 100)?;
                 let mut m = SymMatrix::zeros(r, c);
                 for i in 0..r {
                     for j in 0..c {
@@ -1114,7 +1122,8 @@ pub fn register(it: &mut Interpreter) {
                         None => 1,
                     };
                     let mut v = m.data.clone();
-                    for _ in 0..k {
+                    // each difference is one shorter: past the length nothing is left
+                    for _ in 0..k.min(v.len()) {
                         v = v.windows(2).map(|w| w[1] - w[0]).collect();
                     }
                     return Ok(vec![Value::Num(if m.rows == 1 { Matrix::row_vec(v) } else { Matrix::col_vec(v) })]);

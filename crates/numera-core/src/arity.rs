@@ -40,6 +40,12 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "fill" | "addCustomBasemap" => return Some(None),
         "removeCustomBasemap" | "parquetinfo" => 1,
         "parquetread" | "scantable" => return Some(None),
+        // files by identifier, paths and JSON (fileio.rs, numera-data json.rs)
+        "fclose" | "fgetl" | "feof" | "frewind" | "ftell" | "fileparts" | "jsondecode" => 1,
+        "fgets" => 2,
+        "fseek" => 3,
+        "fopen" => 4,
+        "fullfile" | "jsonencode" => return Some(None),
         "geoplot" | "geoscatter" | "geodensityplot" | "geodensity" | "geoshow" | "mapshow" | "readgeoraster" | "geotiffread" | "georefcells"
         | "georefpostings" | "maprefcells" | "maprefpostings" => return Some(None),
         // 1-D PDEs (numera-sim's pdepe)

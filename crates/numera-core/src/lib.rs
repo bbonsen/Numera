@@ -9,6 +9,7 @@
 //! ```
 
 mod arity;
+pub mod alloc;
 pub mod ast;
 pub mod builtins;
 pub mod complex;
@@ -23,6 +24,7 @@ pub mod tz;
 pub mod error;
 mod everyday;
 pub mod unparse;
+pub mod fileio;
 pub mod interp;
 pub mod interrupt;
 pub mod lexer;

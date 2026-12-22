@@ -45,7 +45,7 @@ fn ndgrid(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Valu
     if dims.len() == 1 {
         dims.push(1);
     }
-    let total: usize = dims.iter().product();
+    let total = crate::alloc::numel(&dims)?;
     let st = strides(&dims);
     Ok(vecs.iter().enumerate().map(|(k, g)| Value::Num(Matrix::nd(&dims, (0..total).map(|p| g.data[(p / st[k]) % dims[k]]).collect()))).collect())
 }
@@ -60,7 +60,7 @@ impl Grid {
     /// Sort the points of each dimension (and the values with them) and check them.
     pub fn new(pts: Vec<Vec<f64>>, v: &Matrix) -> Result<Grid> {
         let dims: Vec<usize> = pts.iter().map(Vec::len).collect();
-        let total: usize = dims.iter().product();
+        let total = crate::alloc::numel(&dims)?;
         if total != v.numel() {
             let shape = |d: &[usize]| d.iter().map(usize::to_string).collect::<Vec<_>>().join("×");
             return Err(Error::msg(format!("V is {} but the grid is {}", shape(&v.dims()), shape(&dims))).hint("V(i, j, k, ...) is the value at (x1(i), x2(j), x3(k), ...)"));
@@ -255,21 +255,28 @@ fn extrap_of(v: Option<&Value>) -> Result<Extrap> {
 }
 
 /// interpn(V) and interpn(V, k): the grid 1:n in each dimension, refined k times.
-fn refined(v: &Matrix, n: usize, k: f64) -> (Vec<Vec<f64>>, Vec<Matrix>) {
+fn refined(v: &Matrix, n: usize, k: f64) -> Result<(Vec<Vec<f64>>, Vec<Matrix>)> {
+    if !(0.0..=60.0).contains(&k) || k.fract() != 0.0 {
+        return Err(Error::msg(format!("the refinement k must be a whole number from 0 to 60, got {}", crate::value::fmt_num(k))));
+    }
     let step = 0.5f64.powi(k as i32);
     let dims = data_dims(v, n);
+    if dims.iter().any(|&d| d < 2) {
+        return Err(Error::msg("interpolation needs at least two sample points in each dimension").hint("V must be at least 2×2 (2×2×2 for interp3)"));
+    }
+    let sizes: Vec<usize> = dims.iter().map(|&d| ((d - 1) as f64 / step).round() as usize + 1).collect();
+    crate::alloc::numel(&sizes)?;
     let pts: Vec<Vec<f64>> = dims.iter().map(|&d| (1..=d).map(|i| i as f64).collect()).collect();
-    let q = dims
+    let q = sizes
         .iter()
         .enumerate()
-        .map(|(j, &d)| {
-            let m = ((d - 1) as f64 / step).round() as usize;
-            let g: Vec<f64> = (0..=m).map(|i| 1.0 + i as f64 * step).collect();
+        .map(|(j, &m)| {
+            let g: Vec<f64> = (0..m).map(|i| 1.0 + i as f64 * step).collect();
             // alternate orientations so that the vectors always span a grid
             if j % 2 == 0 { Matrix::col_vec(g) } else { Matrix::row_vec(g) }
         })
         .collect();
-    (pts, q)
+    Ok((pts, q))
 }
 
 fn run(grid: Grid, q: &[Matrix], m: Method, ex: Extrap, force_grid: bool) -> Result<Vec<Value>> {
@@ -328,7 +335,7 @@ fn interpn(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     if nnum == 1 || (nnum == 2 && d0 > 1) {
         // interpn(V) or interpn(V, k)
         let k = if nnum == 2 { a[1].as_scalar()? } else { 1.0 };
-        let (pts, q) = refined(&first, d0, k);
+        let (pts, q) = refined(&first, d0, k)?;
         return run(Grid::new(pts, &first)?, &q, method, ex, true);
     }
     if nnum == d0 + 1 {
@@ -379,7 +386,7 @@ fn interp3(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
             let v = mat(&a, 0)?;
             three(&v)?;
             let k = if nnum == 2 { a[1].as_scalar()? } else { 1.0 };
-            let (pts, q) = refined(&v, 3, k);
+            let (pts, q) = refined(&v, 3, k)?;
             run(Grid::new(pts, &v)?, &q, method, ex, true)
         }
         4 => {

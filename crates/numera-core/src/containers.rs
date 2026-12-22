@@ -509,7 +509,8 @@ pub fn register(it: &mut Interpreter) {
     });
     it.register("cell", "cell(n) — n×n cell array of []; cell(r, c) — r×c", |_, a, _| {
         let (r, c) = crate::builtins::dims(&a)?;
-        Ok(vec![cell_val(CellArray::filled(r, c))])
+        let n = crate::alloc::numel_of(&[r, c], std::mem::size_of::<Value>())?;
+        Ok(vec![cell_val(CellArray::new(r, c, crate::alloc::filled(n, empty())?))])
     });
     it.register("iscell", "iscell(x) — true for a cell array", |_, a, _| Ok(vec![Value::boolean(matches!(arg(&a, 0)?, Value::Cell(_)))]));
     it.register("iscellstr", "iscellstr(c) — true for a cell array of strings", |_, a, _| {

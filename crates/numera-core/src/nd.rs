@@ -91,10 +91,13 @@ pub(crate) fn broadcast(a: &Matrix, b: &Matrix, op: &str, f: impl Fn(f64, f64) -
         out.push(if x == 1 { y } else { x });
     }
     let (sa, sb) = (strides(&da), strides(&db));
-    let total: usize = out.iter().product();
-    let mut data = Vec::with_capacity(total);
+    let total = crate::alloc::numel(&out)?;
+    let mut data = crate::alloc::reserve(total)?;
     let mut ctr = vec![0usize; n];
-    for _ in 0..total {
+    for k in 0..total {
+        if k % (1 << 24) == (1 << 24) - 1 {
+            crate::interrupt::check()?;
+        }
         let (mut ia, mut ib) = (0, 0);
         for i in 0..n {
             if get(&da, i) != 1 {
@@ -195,7 +198,9 @@ pub(crate) fn assign(mut m: Matrix, idx: &[Idx], r: &Matrix, deleting: bool) -> 
             check_rhs(r, list.len())?;
             let need = list.iter().max().map_or(0, |&x| x + 1);
             if need > m.numel() {
-                let mut d = m.data.clone();
+                crate::alloc::numel(&[need])?;
+                let mut d = crate::alloc::reserve(need)?;
+                d.extend_from_slice(&m.data);
                 d.resize(need, 0.0);
                 m = if m.is_nd() {
                     return Err(Error::msg(format!("Index {need} out of bounds for a {} array", shape_str(&m.dims())))
@@ -245,7 +250,7 @@ pub(crate) fn assign(mut m: Matrix, idx: &[Idx], r: &Matrix, deleting: bool) -> 
                     .hint("use one index per dimension to grow an array"));
                 }
                 // copy into the larger array
-                let mut g = vec![0.0; nd.iter().product()];
+                let mut g = crate::alloc::filled(crate::alloc::numel(&nd)?, 0.0)?;
                 let old_lists: Vec<Vec<usize>> = fd.iter().map(|&n| (0..n).collect()).collect();
                 let st = strides(&nd);
                 let mut src = m.data.iter();
@@ -312,6 +317,10 @@ fn delete(m: Matrix, idx: &[Idx]) -> Result<Matrix> {
 }
 
 // ---------------- reductions ----------------
+
+/// The most dimensions an array may have. Dimension arguments past it act as it (every size
+/// past the last dimension is 1), so `sum(x, 1e18)` does not try to make 1e18 sizes.
+pub const MAX_DIMS: usize = 64;
 
 /// The first dimension (0-based) whose size is not 1, as MATLAB picks for `sum(A)`.
 pub fn default_dim(m: &Matrix) -> usize {
@@ -479,6 +488,9 @@ pub(crate) fn register(it: &mut crate::Interpreter) {
         let d = arg(&a, 0)?.as_scalar()?;
         if d < 1.0 || d.fract() != 0.0 {
             return Err(Error::msg("the dimension must be a positive whole number").hint("e.g. cat(3, A, B)"));
+        }
+        if d > MAX_DIMS as f64 {
+            return Err(Error::msg(format!("arrays have at most {MAX_DIMS} dimensions, so cat joins along dimensions 1 to {MAX_DIMS}")));
         }
         let ms: Vec<Matrix> = a[1..].iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
         let out = cat(d as usize - 1, &ms)?;

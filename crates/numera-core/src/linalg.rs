@@ -35,7 +35,7 @@ pub struct CM {
 
 impl CM {
     pub fn zeros(rows: usize, cols: usize) -> CM {
-        CM { rows, cols, d: vec![cz(); rows * cols] }
+        CM { rows, cols, d: vec![cz(); crate::alloc::numel_of_or_panic(&[rows, cols], 16)] }
     }
     pub fn eye(n: usize) -> CM {
         let mut m = CM::zeros(n, n);

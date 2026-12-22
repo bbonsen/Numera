@@ -76,6 +76,8 @@ pub(crate) fn count(v: &Value, what: &str) -> Result<usize> {
     if x < 0.0 || x.fract() != 0.0 || !x.is_finite() {
         return Err(Error::msg(format!("{what} must be a non-negative whole number, got {x}")));
     }
+    // a count is the length of something made (a window, a transform, a segment)
+    crate::alloc::numel(&[x.min(1e19) as usize]).map_err(|e| Error { message: format!("{what} is too large: {}", e.message), ..e })?;
     Ok(x as usize)
 }
 

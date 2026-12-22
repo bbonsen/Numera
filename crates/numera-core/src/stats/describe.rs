@@ -362,7 +362,8 @@ pub fn register(it: &mut Interpreter) {
             return Err(Error::msg(format!("k must be a whole number from 0 to n ({n})")));
         }
         let k = k as usize;
-        let mut p: Vec<f64> = (1..=n).map(|i| i as f64).collect();
+        crate::alloc::numel(&[n])?;
+        let mut p: Vec<f64> = crate::alloc::generate(n, |i| (i + 1) as f64)?;
         for i in 0..k {
             let j = i + ((next_f64(it) * (n - i) as f64) as usize).min(n - i - 1);
             p.swap(i, j);

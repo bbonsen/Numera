@@ -39,6 +39,7 @@
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
+    ["Files", "fopen fclose fgetl fgets feof frewind ftell fseek fprintf textscan fullfile fileparts jsondecode jsonencode"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars parquetread parquetinfo scantable save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
@@ -685,7 +686,30 @@ p = anovan(y, {A, B}, "Model", "interaction", "Varnames", {"A", "B"})   % two-wa
 compose("%d: %s", [1; 2], ["a"; "b"])            % ["1: a"; "2: b"]: one per row
 C = textscan("a,1\nb,2", "%s %f", "Delimiter", ",");
 C{1}, C{2}                                       % {'a'; 'b'} and [1; 2]
-C = textscan(fileread("data.txt"), "%f %f", "HeaderLines", 1);</pre>
+fid = fopen("data.txt");  C = textscan(fid, "%f %f", "HeaderLines", 1);  fclose(fid);</pre>
+<h3>Files, line by line</h3>
+<pre class="ex">fid = fopen("out.txt", "w");                     % "r" read, "w" write, "a" append
+fprintf(fid, "%d,%.2f\n", [1:3; rand(1, 3)]);   % one line per column
+fclose(fid);
+fid = fopen("out.txt");
+while true
+  s = fgetl(fid);                                % -1 at the end of the file
+  if ~ischar(s), break; end
+  disp(s)
+end
+fclose(fid);
+p = fullfile("data", "2024", "run.csv")          % data/2024/run.csv
+[folder, name, ext] = fileparts(p)               % "data/2024", "run", ".csv"</pre>
+<p><code>fopen</code> gives -1 when a file cannot be opened; <code>[fid, msg] = fopen(…)</code> says why.
+1 and 2 are the output and error output, so <code>fprintf(1, …)</code> prints.</p>
+<h3>JSON</h3>
+<pre class="ex">s = jsondecode('{"name": "Ada", "scores": [1, 2.5], "tags": ["a", "b"]}')
+s.scores                                         % [1; 2.5]: a column of numbers
+jsonencode(struct("x", [1 2 3], "ok", true))      % {"x":[1,2,3],"ok":true}
+jsonencode(magic(3), "PrettyPrint", true)</pre>
+<p>Objects become structs (keys made valid field names), arrays of numbers columns, arrays of equal-length arrays matrices,
+arrays of objects with the same keys struct arrays, other arrays cells; <code>null</code> is <code>[]</code>, or NaN among numbers.
+<code>jsonencode</code> writes NaN and Inf as <code>null</code>.</p>
 <p><code>textscan</code> uses the format again and again until the text ends: <code>%f</code> and <code>%d</code> read numbers,
 <code>%s</code> words, <code>%q</code> quoted text, <code>%*f</code> skips a field. Options include <code>"Delimiter"</code>,
 <code>"HeaderLines"</code>, <code>"CommentStyle"</code>, <code>"TreatAsEmpty"</code> and <code>"CollectOutput"</code>.</p>

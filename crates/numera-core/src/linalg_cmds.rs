@@ -142,7 +142,7 @@ pub fn rref(a: &Matrix, tol: Option<f64>) -> (Matrix, Vec<usize>) {
 }
 
 fn kron2(a: &CM, b: &CM) -> CM {
-    let mut out = CM::zeros(a.rows * b.rows, a.cols * b.cols);
+    let mut out = CM::zeros(a.rows.saturating_mul(b.rows), a.cols.saturating_mul(b.cols));
     for ac in 0..a.cols {
         for ar in 0..a.rows {
             let x = a.at(ar, ac);

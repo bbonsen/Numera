@@ -42,7 +42,7 @@ impl PartialEq for SparseMatrix {
 impl SparseMatrix {
     /// An all-zero m×n sparse matrix.
     pub fn zeros(rows: usize, cols: usize) -> Self {
-        SparseMatrix { rows, cols, colptr: vec![0; cols + 1], ..Default::default() }
+        SparseMatrix { rows, cols, colptr: vec![0; crate::alloc::numel_or_panic(&[cols.saturating_add(1)])], ..Default::default() }
     }
 
     /// From CSC parts that are already sorted, without duplicates or zeros.
@@ -52,7 +52,7 @@ impl SparseMatrix {
 
     /// From (row, col, value) triplets (0-based); duplicates are summed, zeros dropped.
     pub fn from_triplets(rows: usize, cols: usize, trip: &[(usize, usize, f64)]) -> Self {
-        let mut count = vec![0usize; cols + 1];
+        let mut count = vec![0usize; crate::alloc::numel_or_panic(&[cols.saturating_add(1)])];
         for &(_, c, _) in trip {
             count[c + 1] += 1;
         }
@@ -116,6 +116,9 @@ impl SparseMatrix {
     /// The n×n identity (m×n with ones on the main diagonal).
     pub fn eye(rows: usize, cols: usize) -> Self {
         let k = rows.min(cols);
+        // a column pointer per column, and an index and a value per diagonal element
+        crate::alloc::numel_or_panic(&[cols.saturating_add(1)]);
+        crate::alloc::numel_of_or_panic(&[k], 32);
         let trip: Vec<_> = (0..k).map(|i| (i, i, 1.0)).collect();
         SparseMatrix::from_triplets(rows, cols, &trip)
     }

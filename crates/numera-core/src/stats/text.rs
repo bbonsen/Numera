@@ -392,6 +392,7 @@ pub fn register(it: &mut Interpreter) {
                 if v < 0.0 || v.fract() != 0.0 {
                     return Err(Error::msg("the length must be a non-negative whole number"));
                 }
+                crate::alloc::numel_of(&[v.min(1e19) as usize], 4)?;
                 n = Some(v as usize);
                 rest.next();
             }
