@@ -97,7 +97,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "sparse" => 6,
         "ichol" => 2,
         "gallery" => 5,
-        "pcg" | "bicgstab" => 7,
+        "pcg" | "bicgstab" | "minres" | "lsqr" => 7,
         "gmres" => 8,
         "eigs" | "svds" => return Some(None),
         // 2-D finite elements (pde/)

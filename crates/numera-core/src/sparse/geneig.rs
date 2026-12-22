@@ -59,39 +59,57 @@ pub fn lanczos(pb: &mut Problem, k: usize, s: &Settings) -> Result<Vec<(f64, Vec
     };
     let mut locked: Vec<(f64, Vec<f64>, Vec<f64>)> = Vec::new(); // (θ, x, Bx)
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-    let mut v = rand_vec(n, &mut seed);
     let mut checking = false;
     let mut scale = 0.0f64;
+    // B-orthogonalize w against the locked vectors and a basis (twice)
+    let orth = |w: &mut Vec<f64>, basis: &[(Vec<f64>, Vec<f64>)], locked: &[(f64, Vec<f64>, Vec<f64>)]| {
+        for _ in 0..2 {
+            for (_, x, bx) in locked {
+                let c = dot(bx, w);
+                w.iter_mut().zip(x).for_each(|(a, b)| *a -= c * b);
+            }
+            for (x, bx) in basis {
+                let c = dot(bx, w);
+                w.iter_mut().zip(x).for_each(|(a, b)| *a -= c * b);
+            }
+        }
+    };
+    // thick restart: the kept Ritz vectors (with their values and couplings to the next
+    // basis vector), then that vector; empty for a fresh random start
+    let mut kept: Vec<(f64, f64, Vec<f64>, Vec<f64>)> = Vec::new(); // (θ, s, x, Bx)
+    let mut next: Option<(Vec<f64>, Vec<f64>)> = None;
     for _restart in 0..s.maxit.max(1) {
         let room = n - locked.len();
         if room == 0 {
             break;
         }
-        let m = s.p.max(2 * k + 10).max(20).min(room);
-        // B-orthogonalize the start against the locked vectors
-        let orth = |w: &mut Vec<f64>, basis: &[(Vec<f64>, Vec<f64>)], locked: &[(f64, Vec<f64>, Vec<f64>)]| {
-            for _ in 0..2 {
-                for (_, x, bx) in locked {
-                    let c = dot(bx, w);
-                    w.iter_mut().zip(x).for_each(|(a, b)| *a -= c * b);
-                }
-                for (x, bx) in basis {
-                    let c = dot(bx, w);
-                    w.iter_mut().zip(x).for_each(|(a, b)| *a -= c * b);
-                }
-            }
-        };
-        orth(&mut v, &[], &locked);
-        let bv = bm(&v);
-        let nv = dot(&v, &bv).max(0.0).sqrt();
-        if nv < 1e-300 {
-            v = rand_vec(n, &mut seed);
-            continue;
-        }
-        let mut basis: Vec<(Vec<f64>, Vec<f64>)> = vec![(v.iter().map(|x| x / nv).collect(), bv.iter().map(|x| x / nv).collect())];
+        let m = s.p.max(2 * k + 10).max(40).min(room);
+        let mut basis: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
         let mut h = vec![vec![0.0; m]; m];
+        let l = kept.len();
+        if let (Some(nx), true) = (next.take(), l > 0 && l + 1 < m) {
+            for (i, (t, sc, x, bx)) in kept.drain(..).enumerate() {
+                h[i][i] = t;
+                h[l][i] = sc;
+                h[i][l] = sc;
+                basis.push((x, bx));
+            }
+            basis.push(nx);
+        } else {
+            kept.clear();
+            let mut v = rand_vec(n, &mut seed);
+            orth(&mut v, &[], &locked);
+            let bv = bm(&v);
+            let nv = dot(&v, &bv).max(0.0).sqrt();
+            if nv < 1e-300 {
+                continue;
+            }
+            basis.push((v.iter().map(|x| x / nv).collect(), bv.iter().map(|x| x / nv).collect()));
+        }
         let mut beta_last = 0.0;
-        for j in 0..m {
+        let mut used = m;
+        let first = basis.len() - 1;
+        for j in first..m {
             let mut w = (pb.op)(&basis[j].0)?;
             if w.len() != n {
                 return Err(Error::msg(format!("eigs: the operator returned {} values for a vector of {n}", w.len())));
@@ -106,17 +124,16 @@ pub fn lanczos(pb: &mut Problem, k: usize, s: &Settings) -> Result<Vec<(f64, Vec
             beta_last = beta;
             let hn = h.iter().map(|r| r[j].abs()).fold(0.0, f64::max);
             scale = scale.max(hn);
-            if j + 1 == m || beta <= 1e-13 * scale.max(1e-300) {
-                // the space is complete (or invariant)
-                let used = j + 1;
-                h.truncate(used);
-                h.iter_mut().for_each(|r| r.truncate(used));
+            let invariant = beta <= 1e-13 * scale.max(1e-300);
+            if j + 1 == m || invariant {
+                used = j + 1;
+                next = if invariant { None } else { Some((w.iter().map(|x| x / beta).collect(), bw.iter().map(|x| x / beta).collect())) };
                 break;
             }
             h[j + 1][j] = beta;
             basis.push((w.iter().map(|x| x / beta).collect(), bw.iter().map(|x| x / beta).collect()));
         }
-        let mdim = h.len();
+        let mdim = used;
         let mut hs = Matrix::zeros(mdim, mdim);
         for i in 0..mdim {
             for j in 0..mdim {
@@ -128,43 +145,50 @@ pub fn lanczos(pb: &mut Problem, k: usize, s: &Settings) -> Result<Vec<(f64, Vec
         order.sort_by(|&a, &b| (pb.key)(theta[b]).total_cmp(&(pb.key)(theta[a])));
         let tol = s.tol.max(1e-15) * scale.max(1e-300);
         let want = k.saturating_sub(locked.len());
-        let mut restart = vec![0.0; n];
+        let ritz = |i: usize| -> (Vec<f64>, Vec<f64>) {
+            let x = (0..n).map(|r| (0..mdim).map(|c| basis[c].0[r] * y.get(c, i)).sum()).collect();
+            let bx = (0..n).map(|r| (0..mdim).map(|c| basis[c].1[r] * y.get(c, i)).sum()).collect();
+            (x, bx)
+        };
         let mut new_locked = 0;
         let mut pending = 0;
+        let mut rest: Vec<usize> = Vec::new();
         // Ritz pairs better than the worst locked one are wanted too
         let worst_locked = locked.iter().map(|l| (pb.key)(l.0)).fold(f64::INFINITY, f64::min);
         for (rank, &i) in order.iter().enumerate() {
             let better = locked.len() >= k && (pb.key)(theta[i]) > worst_locked * (1.0 + 1e-9) + 1e-12 * scale;
-            if rank >= want && !better {
-                break;
-            }
             let res = (beta_last * y.get(mdim - 1, i)).abs();
-            let x: Vec<f64> = (0..n).map(|r| (0..mdim).map(|c| basis[c].0[r] * y.get(c, i)).sum()).collect();
-            if res <= tol {
-                let bx = bm(&x);
+            if rank >= want && !better {
+                rest.push(i);
+                continue;
+            }
+            if res <= tol || next.is_none() {
+                let (x, bx) = ritz(i);
                 let nx = dot(&x, &bx).max(1e-300).sqrt();
                 locked.push((theta[i], x.iter().map(|v| v / nx).collect(), bx.iter().map(|v| v / nx).collect()));
                 new_locked += 1;
             } else {
                 pending += 1;
-                restart.iter_mut().zip(&x).for_each(|(a, b)| *a += b);
+                rest.insert(pending - 1, i);
             }
         }
-        if locked.len() >= k && pending == 0 {
+        if pending == 0 && locked.len() >= k {
             if checking && new_locked == 0 {
                 break;
             }
             // check with a new start vector that no better pair was missed
             checking = true;
-            v = rand_vec(n, &mut seed);
+            next = None;
             continue;
         }
-        // restart from the unconverged wanted vectors, with a little of a random vector so
-        // that copies of repeated eigenvalues are not lost
-        let rn = restart.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let noise = rand_vec(n, &mut seed);
-        let nn = noise.iter().map(|x| x * x).sum::<f64>().sqrt();
-        v = if rn > 0.0 { restart.iter().zip(&noise).map(|(a, b)| a / rn + 1e-2 * b / nn).collect() } else { noise };
+        if next.is_some() {
+            // keep the unconverged wanted Ritz vectors and some of the next best ones
+            let keep = ((mdim + pending) / 2).max(pending).min(mdim.saturating_sub(2)).min(rest.len());
+            for &i in &rest[..keep] {
+                let (x, bx) = ritz(i);
+                kept.push((theta[i], beta_last * y.get(mdim - 1, i), x, bx));
+            }
+        }
     }
     locked.sort_by(|a, b| (pb.key)(b.0).total_cmp(&(pb.key)(a.0)));
     locked.truncate(k);

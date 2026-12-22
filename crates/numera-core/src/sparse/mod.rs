@@ -11,6 +11,7 @@
 
 pub mod cmds;
 pub mod eigs;
+pub mod eigs_gen;
 pub mod geneig;
 pub mod iterative;
 

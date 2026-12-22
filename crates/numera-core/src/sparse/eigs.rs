@@ -140,16 +140,21 @@ struct Settings {
     tol: f64,
     maxit: usize,
     p: usize,
+    /// "IsFunctionSymmetric" (function handles), "IsSymmetricDefinite" (B)
+    fn_sym: bool,
+    b_spd: Option<bool>,
 }
 
 fn settings(a: &[Value]) -> Result<Settings> {
-    let mut s = Settings { tol: 1e-13, maxit: 300, p: 0 };
+    let mut s = Settings { tol: 1e-13, maxit: 300, p: 0, fn_sym: false, b_spd: None };
     let mut set = |name: &str, v: &Value| -> Result<()> {
         match name.to_ascii_lowercase().as_str() {
             "tolerance" | "tol" => s.tol = v.as_scalar()?,
             "maxiterations" | "maxit" => s.maxit = v.as_scalar()? as usize,
             "subspacedimension" | "p" => s.p = v.as_scalar()? as usize,
-            "display" | "disp" | "issymmetricdefinite" | "isfunctionsymmetric" | "startvector" | "v0" | "fail" | "failurehandling" => {}
+            "isfunctionsymmetric" | "issym" => s.fn_sym = v.is_true(),
+            "issymmetricdefinite" => s.b_spd = Some(v.is_true()),
+            "display" | "disp" | "startvector" | "v0" | "fail" | "failurehandling" => {}
             other => return Err(Error::msg(format!("eigs: unknown option \"{other}\"")).hint("options: Tolerance, MaxIterations, SubspaceDimension")),
         }
         Ok(())
@@ -250,10 +255,11 @@ pub fn register(it: &mut Interpreter) {
     );
 }
 
-fn eigs(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+fn eigs(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
     let av = a.first().ok_or_else(|| Error::msg("eigs needs a matrix"))?;
-    if matches!(av, Value::Func(_)) {
-        return Err(Error::msg("eigs with a function handle is not supported yet").hint("pass the matrix itself (sparse or full)"));
+    let has_b = a.get(1).is_some_and(|v| v.text().is_none() && !matches!(v, Value::Struct(_)) && matches!(v.size(), (r, c) if r * c > 1));
+    if matches!(av, Value::Func(_)) || has_b {
+        return eigs_more(it, a, nargout);
     }
     let s = of_value(av)?;
     let n = s.rows;
@@ -269,9 +275,6 @@ fn eigs(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>
             _ => vec![e.clone(), e, Value::scalar(0.0)],
         });
     }
-    if a.get(1).is_some_and(|v| v.text().is_none() && matches!(v.size(), (r, c) if r * c > 1)) {
-        return Err(Error::msg("eigs(A, B, …) for generalized problems is not supported yet").hint("for small problems use eig(full(A), full(B))"));
-    }
     let k = match a.get(1) {
         Some(v) if v.text().is_none() && v.size() != (0, 0) => v.as_scalar()? as usize,
         _ => 6,
@@ -283,11 +286,16 @@ fn eigs(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>
     };
     let opts = settings(if a.len() > 3 { &a[3..] } else { &[] })?;
     let symmetric = s.is_symmetric();
-    let (mut vals, vecs_re, vecs_im) = if n <= DENSE_MAX || k >= n.saturating_sub(1) {
+    let (vals, vecs_re, vecs_im) = if n <= DENSE_MAX || k >= n.saturating_sub(1) {
         dense_eigs(&s, symmetric)?
     } else {
         krylov_eigs(&s, k, sel, symmetric, &opts)?
     };
+    eigs_out(vals, vecs_re, vecs_im, k, sel, n, nargout)
+}
+
+/// Order the pairs best first, keep k and build [V, D, flag] (or d).
+fn eigs_out(mut vals: Vec<(f64, f64)>, vecs_re: Matrix, vecs_im: Matrix, k: usize, sel: Sel, n: usize, nargout: usize) -> Result<Vec<Value>> {
     // order: best first, then keep k
     let key = |&(re, im): &(f64, f64)| -> f64 {
         match sel {
@@ -485,7 +493,7 @@ fn svds(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>
         // eigenvectors [u; v]/√2 (the symmetric eigs path verifies and merges them)
         let trip: Vec<_> = s.triplets().into_iter().flat_map(|(r, c, v)| [(r, m + c, v), (m + c, r, v)]).collect();
         let aug = SparseMatrix::from_triplets(m + n, m + n, &trip);
-        let opts = Settings { tol: 1e-13, maxit: 300, p: 0 };
+        let opts = Settings { tol: 1e-13, maxit: 300, p: 0, fn_sym: false, b_spd: None };
         let (vals, vecs, _) = krylov_eigs(&aug, k, Sel::LargestReal, true, &opts)?;
         let mut order: Vec<usize> = (0..vals.len()).filter(|&i| vals[i].0 >= 0.0).collect();
         order.sort_by(|&i, &j| vals[j].0.total_cmp(&vals[i].0));
@@ -511,4 +519,161 @@ fn svds(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>
         sm.set(i, i, *x);
     }
     Ok(vec![Value::Num(u), Value::Num(sm), Value::Num(v)])
+}
+
+/// `eigs(A, B, …)` and `eigs(Afun, n, …)` / `eigs(Afun, n, B, …)`.
+fn eigs_more(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    use super::eigs_gen::{self, Want};
+    let (afun, amat, n, mut rest) = match &a[0] {
+        Value::Func(f) => {
+            let n = a.get(1).ok_or_else(|| Error::msg("eigs(Afun, n, …) needs the size n"))?.as_scalar()?;
+            if n < 1.0 || n.fract() != 0.0 {
+                return Err(Error::msg("eigs(Afun, n, …): n is a positive whole number"));
+            }
+            (Some(f.clone()), None, n as usize, &a[2..])
+        }
+        v => {
+            let s = of_value(v)?;
+            if s.rows != s.cols {
+                return Err(Error::msg(format!("eigs needs a square matrix, got {}×{}", s.rows, s.cols)));
+            }
+            let n = s.rows;
+            (None, Some(s), n, &a[1..])
+        }
+    };
+    let b = match rest.first() {
+        Some(v) if v.text().is_none() && !matches!(v, Value::Struct(_)) && matches!(v.size(), (r, c) if r * c > 1) => {
+            let bs = of_value(v)?;
+            if bs.rows != n || bs.cols != n {
+                return Err(Error::msg(format!("eigs: B must be {n}×{n}, got {}×{}", bs.rows, bs.cols)));
+            }
+            rest = &rest[1..];
+            Some(bs)
+        }
+        _ => None,
+    };
+    let k = match rest.first() {
+        Some(v) if v.text().is_none() && v.size() != (0, 0) && !matches!(v, Value::Struct(_)) => v.as_scalar()? as usize,
+        _ => 6,
+    }
+    .min(n);
+    let sel = match rest.get(1) {
+        Some(v) if v.size() != (0, 0) || v.text().is_some() => sel_arg(v)?,
+        _ => Sel::LargestAbs,
+    };
+    let opts = settings(if rest.len() > 2 { &rest[2..] } else { &[] })?;
+    let want = match sel {
+        Sel::LargestAbs => Want::LargestAbs,
+        Sel::SmallestAbs => Want::SmallestAbs,
+        Sel::LargestReal => Want::LargestReal,
+        Sel::SmallestReal => Want::SmallestReal,
+        Sel::Sigma(s) => Want::Sigma(s),
+    };
+    // is B symmetric positive definite?
+    let b_chol = match &b {
+        Some(bs) if opts.b_spd != Some(false) && bs.is_symmetric() => bs.to_faer().sp_cholesky(faer::Side::Lower).ok(),
+        _ => None,
+    };
+    if opts.b_spd == Some(true) && b.is_some() && b_chol.is_none() {
+        return Err(Error::msg("eigs: B is not symmetric positive definite (\"IsSymmetricDefinite\" was set)"));
+    }
+    let symmetric = match (&amat, &b) {
+        (Some(s), None) => s.is_symmetric(),
+        (Some(s), Some(_)) => s.is_symmetric() && b_chol.is_some(),
+        (None, None) => opts.fn_sym,
+        (None, Some(_)) => opts.fn_sym && b_chol.is_some(),
+    };
+    // small matrices: the full decomposition
+    if let (Some(s), true) = (&amat, n <= DENSE_MAX) {
+        let (vals, vr, vi) = match &b {
+            None => dense_eigs(s, symmetric)?,
+            Some(bs) if symmetric => {
+                let (vals, v) = super::geneig::dense_sym_gen(s.dense(), Some(bs.dense()))?;
+                (vals.into_iter().map(|x| (x, 0.0)).collect(), v, Matrix::zeros(n, n))
+            }
+            Some(bs) => {
+                let (vr, vi, vals) = s.dense().eigen_generalized(bs.dense())?;
+                (vals, vr, vi)
+            }
+        };
+        return eigs_out(vals, vr, vi, k, sel, n, nargout);
+    }
+    let bmul = |x: &[f64]| -> Vec<f64> {
+        match &b {
+            Some(bs) => {
+                let mut y = vec![0.0; n];
+                bs.mul_vec(x, &mut y);
+                y
+            }
+            None => x.to_vec(),
+        }
+    };
+    // B⁻¹ for the operator B⁻¹A
+    let b_lu = match (&b, want.shift()) {
+        (Some(bs), None) if b_chol.is_none() => Some(bs.to_faer().sp_lu().map_err(|_| Error::msg("eigs: B is singular").hint("use a shift sigma: eigs(A, B, k, sigma)"))?),
+        _ => None,
+    };
+    let solve_b = |x: Vec<f64>| -> Vec<f64> {
+        let mut m = faer::Mat::<f64>::from_fn(n, 1, |i, _| x[i]);
+        if let Some(c) = &b_chol {
+            c.solve_in_place(m.as_mut());
+        } else if let Some(lu) = &b_lu {
+            lu.solve_in_place(m.as_mut());
+        } else {
+            return x;
+        }
+        (0..n).map(|i| m[(i, 0)]).collect()
+    };
+    // (A − σB)⁻¹ for matrices in shift-invert mode
+    let shifted_lu = match (&amat, want.shift()) {
+        (Some(s), Some(sg)) => {
+            let bb = b.as_deref().cloned().unwrap_or_else(|| SparseMatrix::eye(n, n));
+            Some(s.add(&bb, 1.0, -sg).to_faer().sp_lu().map_err(|_| {
+                Error::msg(format!("eigs: A - sigma*B is singular for sigma = {}", crate::value::fmt_num(sg))).hint("sigma is an eigenvalue: move it slightly, e.g. sigma + 1e-6")
+            })?)
+        }
+        _ => None,
+    };
+    let mut op = |x: &[f64]| -> Result<Vec<f64>> {
+        match (&amat, &afun, want.shift()) {
+            (Some(_), _, Some(_)) => {
+                let bx = bmul(x);
+                let mut m = faer::Mat::<f64>::from_fn(n, 1, |i, _| bx[i]);
+                shifted_lu.as_ref().expect("factored").solve_in_place(m.as_mut());
+                Ok((0..n).map(|i| m[(i, 0)]).collect())
+            }
+            (Some(s), _, None) => {
+                let mut y = vec![0.0; n];
+                s.mul_vec(x, &mut y);
+                Ok(solve_b(y))
+            }
+            (None, Some(f), Some(_)) => {
+                let bx = bmul(x);
+                fn_vec(it, f, &bx)
+            }
+            (None, Some(f), None) => Ok(solve_b(fn_vec(it, f, x)?)),
+            (None, None, _) => unreachable!("a matrix or a function"),
+        }
+    };
+    let gs = super::geneig::Settings { tol: opts.tol.max(1e-14), maxit: opts.maxit, p: opts.p };
+    let pairs = if symmetric {
+        let bm: Option<super::geneig::BMul> = if b.is_some() { Some(&bmul) } else { None };
+        eigs_gen::symmetric(&mut op, bm, n, k, want, &gs)?
+    } else {
+        eigs_gen::general(&mut op, n, k, want, &gs)?
+    };
+    let got = pairs.len();
+    let vals: Vec<(f64, f64)> = pairs.iter().map(|p| want.back(p.0 .0, p.0 .1)).collect();
+    let vr = Matrix::new(n, got, pairs.iter().flat_map(|p| p.1.clone()).collect());
+    let vi = Matrix::new(n, got, pairs.iter().flat_map(|p| p.2.clone()).collect());
+    eigs_out(vals, vr, vi, k, sel, n, nargout)
+}
+
+fn fn_vec(it: &mut Interpreter, f: &crate::value::Function, x: &[f64]) -> Result<Vec<f64>> {
+    let out = it.call_function(f, vec![Value::Num(Matrix::col_vec(x.to_vec()))], 1)?;
+    let v = out.into_iter().next().ok_or_else(|| Error::msg("the eigs function returned nothing"))?.to_matrix()?;
+    if v.numel() != x.len() {
+        return Err(Error::msg(format!("the eigs function returned {} values for a vector of length {}", v.numel(), x.len())));
+    }
+    Ok(v.data)
 }

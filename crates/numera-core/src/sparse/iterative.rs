@@ -1,5 +1,5 @@
 //! Krylov solvers with MATLAB's interfaces: `pcg`, `gmres` (restarted, left
-//! preconditioned) and `bicgstab`. A and the preconditioners may be sparse or full
+//! preconditioned), `bicgstab`, `minres` (symmetric indefinite) and `lsqr` (least squares). A and the preconditioners may be sparse or full
 //! matrices or function handles (`afun(x)` = A*x, `mfun(x)` = M\x).
 //!
 //! Outputs follow MATLAB: `[x, flag, relres, iter, resvec]` with flag 0 converged,
@@ -65,9 +65,16 @@ fn call_vec(it: &mut Interpreter, f: &Function, x: &[f64], what: &str) -> Result
     Ok(v.data)
 }
 
+fn call_vec_flag(it: &mut Interpreter, f: &Function, x: &[f64], flag: &str, what: &str) -> Result<Vec<f64>> {
+    let out = it.call_function(f, vec![Value::Num(Matrix::col_vec(x.to_vec())), Value::Char(flag.into())], 1)?;
+    Ok(out.into_iter().next().ok_or_else(|| Error::msg(format!("{what} returned nothing")))?.to_matrix()?.data)
+}
+
 /// One preconditioner factor: applying it solves M y = r.
 enum Pre {
     Func(Rc<Function>),
+    /// mfun(x, "notransp") / mfun(x, "transp") of lsqr
+    FuncFlag(Rc<Function>, &'static str),
     Diag(Vec<f64>),
     /// a sparse triangular matrix (lower or upper)
     Tri(Rc<SparseMatrix>, bool),
@@ -105,6 +112,7 @@ impl Pre {
         let n = r.len();
         Ok(match self {
             Pre::Func(f) => call_vec(it, f, r, "the preconditioner function")?,
+            Pre::FuncFlag(f, flag) => call_vec_flag(it, f, r, flag, "the preconditioner function")?,
             Pre::Diag(d) => r.iter().zip(d).map(|(a, b)| a / b).collect(),
             Pre::Tri(s, lower) => tri_solve(s, *lower, r),
             Pre::Lu(lu) => {
@@ -262,6 +270,16 @@ pub fn register(it: &mut Interpreter) {
         "gmres",
         "x = gmres(A, b, restart, tol, maxit, M1, M2, x0) — restarted GMRES for square non-symmetric A (sparse, full or a function handle).\n  restart [] means no restarts (maxit then counts all iterations, default min(n, 10)); otherwise maxit counts outer cycles (default min(ceil(n/restart), 10)).\n  Left preconditioning: convergence is measured on M\\(b - A*x). [x, flag, relres, iter, resvec] = gmres(…) with iter = [outer inner].",
         |it, a, nargout| gmres(it, &a, nargout),
+    );
+    it.register(
+        "minres",
+        "x = minres(A, b, tol, maxit, M1, M2, x0) — minimum residual method for symmetric A, which may be indefinite (sparse, full or a function handle afun(x) = A*x).\n  The preconditioner M = M1*M2 (or a function mfun(x) = M\\x) must be symmetric positive definite. Defaults: tol 1e-6, maxit min(n, 20).\n  [x, flag, relres, iter, resvec] = minres(…): flag 0 converged, 1 too many iterations, 4 breakdown (M not positive definite?); resvec holds the (preconditioned) residual norms.\n  e.g. A = [speye(n) B; B' sparse(m,m)]; x = minres(A, b, 1e-10, 500)   % a saddle point system",
+        |it, a, nargout| minres(it, &a, nargout),
+    );
+    it.register(
+        "lsqr",
+        "x = lsqr(A, b, tol, maxit, M1, M2, x0) — least squares min ‖b − A·x‖ for any m×n A (sparse, full or a function handle afun(x, \"notransp\") = A*x, afun(x, \"transp\") = A'*x), and consistent square systems.\n  M = M1*M2 is a right preconditioner (n×n; or mfun(x, \"notransp\") = M\\x, mfun(x, \"transp\") = M'\\x). Defaults: tol 1e-6, maxit min([m n 20]).\n  [x, flag, relres, iter, resvec, lsvec] = lsqr(…): flag 0 when relres ≤ tol or the normal equations are solved to tol (lsvec = ‖(AM⁻¹)ᵀr‖ / (‖AM⁻¹‖·‖r‖) estimates); relres = ‖b − A·x‖/‖b‖.\n  e.g. A = sprandn(500, 50, 0.1); b = randn(500, 1); x = lsqr(A, b, 1e-10, 100)   % agrees with A\\b",
+        |it, a, nargout| lsqr(it, &a, nargout),
     );
 }
 
@@ -555,4 +573,272 @@ fn gmres(it: &mut Interpreter, a: &[Value], nargout: usize) -> Result<Vec<Value>
     }
     let rel = norm(&residual(it, &op, &b, &x)?) / n2b;
     outputs(it, "gmres", nargout, x, flag, rel, Value::Num(Matrix::row_vec(vec![last_outer as f64, last_inner as f64])), resvec, tol)
+}
+
+fn minres(it: &mut Interpreter, a: &[Value], nargout: usize) -> Result<Vec<Value>> {
+    let Common { op, b, tol, pre, x0 } = common(a, "minres", 2, 4)?;
+    let n = b.len();
+    let maxit = maxit_arg(a, 3, n.min(20))?;
+    let n2b = norm(&b);
+    if n2b == 0.0 {
+        return outputs(it, "minres", nargout, vec![0.0; n], 0, 0.0, Value::scalar(0.0), vec![0.0], tol);
+    }
+    let mut x = x0;
+    let mut r1 = residual(it, &op, &b, &x)?;
+    let mut y = pre.solve(it, &r1)?;
+    let ry = dot(&r1, &y);
+    if ry < 0.0 || !ry.is_finite() {
+        return outputs(it, "minres", nargout, x, 2, norm(&r1) / n2b, Value::scalar(0.0), vec![norm(&r1)], tol);
+    }
+    let beta1 = ry.sqrt();
+    let mut resvec = vec![beta1];
+    if norm(&r1) <= tol * n2b {
+        let rel = norm(&r1) / n2b;
+        return outputs(it, "minres", nargout, x, 0, rel, Value::scalar(0.0), resvec, tol);
+    }
+    // Paige–Saunders MINRES with a symmetric positive definite preconditioner
+    let (mut oldb, mut beta, mut dbar, mut epsln, mut phibar) = (0.0f64, beta1, 0.0f64, 0.0f64, beta1);
+    let (mut cs, mut sn) = (-1.0f64, 0.0f64);
+    let mut w = vec![0.0; n];
+    let mut w2 = vec![0.0; n];
+    let mut r2 = r1.clone();
+    let mut flag = 1u8;
+    let mut iter = maxit;
+    // the preconditioned residual norm that matches tol·‖b‖ (the same as ‖b − A·x‖ without M)
+    let target = tol * if pre.is_identity() { n2b } else { beta1 * n2b / norm(&r1).max(1e-300) };
+    for i in 1..=maxit {
+        let v: Vec<f64> = y.iter().map(|t| t / beta).collect();
+        y = op.apply(it, &v)?;
+        if i >= 2 {
+            let f = beta / oldb;
+            y.iter_mut().zip(&r1).for_each(|(a, b)| *a -= f * b);
+        }
+        let alfa = dot(&v, &y);
+        let f = alfa / beta;
+        y.iter_mut().zip(&r2).for_each(|(a, b)| *a -= f * b);
+        r1 = std::mem::replace(&mut r2, y.clone());
+        y = pre.solve(it, &r2)?;
+        oldb = beta;
+        let ry = dot(&r2, &y);
+        if ry < 0.0 || !ry.is_finite() {
+            flag = if ry.is_finite() { 2 } else { 4 };
+            iter = i;
+            break;
+        }
+        beta = ry.sqrt();
+        let oldeps = epsln;
+        let delta = cs * dbar + sn * alfa;
+        let gbar = sn * dbar - cs * alfa;
+        epsln = sn * beta;
+        dbar = -cs * beta;
+        let gamma = gbar.hypot(beta).max(f64::EPSILON);
+        cs = gbar / gamma;
+        sn = beta / gamma;
+        let phi = cs * phibar;
+        phibar *= sn;
+        let w1 = std::mem::replace(&mut w2, w.clone());
+        for k in 0..n {
+            w[k] = (v[k] - oldeps * w1[k] - delta * w2[k]) / gamma;
+            x[k] += phi * w[k];
+        }
+        resvec.push(phibar);
+        if phibar <= target || beta == 0.0 {
+            let rt = norm(&residual(it, &op, &b, &x)?);
+            if rt <= tol * n2b || !pre.is_identity() || beta == 0.0 {
+                return outputs(it, "minres", nargout, x, 0, rt / n2b, Value::scalar(i as f64), resvec, tol);
+            }
+        }
+    }
+    let _ = iter;
+    let rel = norm(&residual(it, &op, &b, &x)?) / n2b;
+    outputs(it, "minres", nargout, x, flag, rel, Value::scalar(maxit.min(resvec.len() - 1) as f64), resvec, tol)
+}
+
+/// A rectangular operator for lsqr: A*x and A'*x.
+enum RectOp {
+    Sparse(Rc<SparseMatrix>),
+    Dense(Matrix),
+    Func(Rc<Function>),
+}
+
+impl RectOp {
+    fn mul(&self, it: &mut Interpreter, x: &[f64], m: usize, transp: bool) -> Result<Vec<f64>> {
+        Ok(match self {
+            RectOp::Sparse(s) => {
+                let mut y = vec![0.0; if transp { s.cols } else { s.rows }];
+                if transp {
+                    s.tmul_vec(x, &mut y);
+                } else {
+                    s.mul_vec(x, &mut y);
+                }
+                y
+            }
+            RectOp::Dense(a) => {
+                if transp {
+                    (0..a.cols).map(|c| (0..a.rows).map(|r| a.data[c * a.rows + r] * x[r]).sum()).collect()
+                } else {
+                    (0..a.rows).map(|r| (0..a.cols).map(|c| a.data[c * a.rows + r] * x[c]).sum()).collect()
+                }
+            }
+            RectOp::Func(f) => {
+                let y = call_vec_flag(it, f, x, if transp { "transp" } else { "notransp" }, "the function handle for A")?;
+                if !transp && y.len() != m {
+                    return Err(Error::msg(format!("lsqr: afun(x, \"notransp\") returned {} values, b has {m}", y.len())));
+                }
+                y
+            }
+        })
+    }
+}
+
+fn lsqr(it: &mut Interpreter, a: &[Value], nargout: usize) -> Result<Vec<Value>> {
+    let bm = a.get(1).ok_or_else(|| Error::msg("lsqr(A, b, …) needs a right-hand side b"))?.to_matrix()?;
+    if bm.cols != 1 {
+        return Err(Error::msg(format!("lsqr: b must be a column vector, got {}×{}", bm.rows, bm.cols)));
+    }
+    let b = bm.data;
+    let m = b.len();
+    let op = match &a[0] {
+        Value::Func(f) => RectOp::Func(f.clone()),
+        Value::Sparse(s) => RectOp::Sparse(s.clone()),
+        v => RectOp::Dense(v.to_matrix()?),
+    };
+    let rows = match &op {
+        RectOp::Sparse(s) => Some((s.rows, s.cols)),
+        RectOp::Dense(d) => Some((d.rows, d.cols)),
+        RectOp::Func(_) => None,
+    };
+    if let Some((r, _)) = rows {
+        if r != m {
+            return Err(Error::msg(format!("lsqr: A has {r} rows but b has {m}")));
+        }
+    }
+    let x0 = given(a, 6).map(|v| v.to_matrix()).transpose()?.map(|x| x.data);
+    // the number of unknowns: from A, x0 or A'*b
+    let n = match (rows, &x0) {
+        (Some((_, c)), _) => c,
+        (None, Some(x)) => x.len(),
+        (None, None) => op.mul(it, &b, m, true)?.len(),
+    };
+    if a.len() > 7 {
+        return Err(Error::msg("lsqr: too many arguments").hint("extra parameters for afun are not supported; capture them in an anonymous function"));
+    }
+    let tol = match given(a, 2) {
+        Some(v) => v.as_scalar()?,
+        None => 1e-6,
+    };
+    let maxit = maxit_arg(a, 3, m.min(n).min(20))?;
+    // right preconditioner M = M1*M2: M\x and M'\x
+    let mut fwd: Vec<Pre> = Vec::new();
+    let mut bwd: Vec<Pre> = Vec::new();
+    for i in [4, 5] {
+        if let Some(v) = given(a, i) {
+            if let Value::Func(f) = v {
+                fwd.push(Pre::FuncFlag(f.clone(), "notransp"));
+                bwd.push(Pre::FuncFlag(f.clone(), "transp"));
+            } else {
+                let s = of_value(v)?;
+                check_square(s.rows, s.cols, n, "the preconditioner")?;
+                let t = Value::Sparse(Rc::new(s.transpose()));
+                let dense = !matches!(v, Value::Sparse(_));
+                let tv = if dense { Value::Num(t.to_matrix()?) } else { t };
+                fwd.push(Pre::from_value(v, n)?.ok_or_else(|| Error::msg("lsqr: empty preconditioner"))?);
+                bwd.push(Pre::from_value(&tv, n)?.ok_or_else(|| Error::msg("lsqr: empty preconditioner"))?);
+            }
+        }
+    }
+    // M\x = M2\(M1\x); M'\x = M1'\(M2'\x)
+    let msolve = |it: &mut Interpreter, x: &[f64], transp: bool| -> Result<Vec<f64>> {
+        let mut y = x.to_vec();
+        if transp {
+            for p in bwd.iter().rev() {
+                y = p.solve(it, &y)?;
+            }
+        } else {
+            for p in &fwd {
+                y = p.solve(it, &y)?;
+            }
+        }
+        Ok(y)
+    };
+    let n2b = norm(&b);
+    let x0 = x0.unwrap_or_else(|| vec![0.0; n]);
+    if x0.len() != n {
+        return Err(Error::msg(format!("lsqr: x0 must have {n} elements, got {}", x0.len())));
+    }
+    let lsout = |it: &mut Interpreter, x: Vec<f64>, flag: u8, relres: f64, iter: usize, resvec: Vec<f64>, lsvec: Vec<f64>| -> Result<Vec<Value>> {
+        let mut out = outputs(it, "lsqr", nargout, x, flag, relres, Value::scalar(iter as f64), resvec, tol)?;
+        out.push(Value::Num(Matrix::col_vec(lsvec)));
+        Ok(out)
+    };
+    if n2b == 0.0 {
+        return lsout(it, vec![0.0; n], 0, 0.0, 0, vec![0.0], vec![]);
+    }
+    let ax0 = op.mul(it, &x0, m, false)?;
+    let mut u: Vec<f64> = b.iter().zip(&ax0).map(|(b, a)| b - a).collect();
+    let mut beta = norm(&u);
+    let mut resvec = vec![beta];
+    if beta <= tol * n2b {
+        return lsout(it, x0, 0, beta / n2b, 0, resvec, vec![]);
+    }
+    u.iter_mut().for_each(|t| *t /= beta);
+    let atu = op.mul(it, &u, m, true)?;
+    let mut v = msolve(it, &atu, true)?;
+    let mut alfa = norm(&v);
+    if alfa == 0.0 {
+        // b − A·x0 is orthogonal to the range of A: x0 already solves the problem
+        return lsout(it, x0, 0, beta / n2b, 0, resvec, vec![0.0]);
+    }
+    v.iter_mut().for_each(|t| *t /= alfa);
+    let mut w = v.clone();
+    let mut y = vec![0.0; n];
+    let (mut phibar, mut rhobar) = (beta, alfa);
+    let mut anorm2 = 0.0f64;
+    let mut lsvec = Vec::new();
+    let finish = |it: &mut Interpreter, y: &[f64]| -> Result<Vec<f64>> {
+        let dy = msolve(it, y, false)?;
+        Ok(x0.iter().zip(&dy).map(|(a, b)| a + b).collect())
+    };
+    for i in 1..=maxit {
+        let mv = msolve(it, &v, false)?;
+        let av = op.mul(it, &mv, m, false)?;
+        u.iter_mut().zip(&av).for_each(|(a, b)| *a = b - alfa * *a);
+        beta = norm(&u);
+        anorm2 += alfa * alfa + beta * beta;
+        if beta > 0.0 {
+            u.iter_mut().for_each(|t| *t /= beta);
+            let atu = op.mul(it, &u, m, true)?;
+            let z = msolve(it, &atu, true)?;
+            v.iter_mut().zip(&z).for_each(|(a, b)| *a = b - beta * *a);
+            alfa = norm(&v);
+            if alfa > 0.0 {
+                v.iter_mut().for_each(|t| *t /= alfa);
+            }
+        }
+        let rho = rhobar.hypot(beta);
+        let (c, s) = (rhobar / rho, beta / rho);
+        let theta = s * alfa;
+        rhobar = -c * alfa;
+        let phi = c * phibar;
+        phibar *= s;
+        for k in 0..n {
+            y[k] += phi / rho * w[k];
+            w[k] = v[k] - theta / rho * w[k];
+        }
+        let rnorm = phibar;
+        let arnorm = phibar * alfa * c.abs();
+        let ls = arnorm / (anorm2.sqrt() * rnorm).max(1e-300);
+        resvec.push(rnorm);
+        lsvec.push(ls);
+        if rnorm <= tol * n2b || ls <= tol || alfa == 0.0 || beta == 0.0 {
+            let x = finish(it, &y)?;
+            let ax = op.mul(it, &x, m, false)?;
+            let rel = norm(&b.iter().zip(&ax).map(|(b, a)| b - a).collect::<Vec<_>>()) / n2b;
+            return lsout(it, x, 0, rel, i, resvec, lsvec);
+        }
+    }
+    let x = finish(it, &y)?;
+    let ax = op.mul(it, &x, m, false)?;
+    let rel = norm(&b.iter().zip(&ax).map(|(b, a)| b - a).collect::<Vec<_>>()) / n2b;
+    lsout(it, x, 1, rel, maxit, resvec, lsvec)
 }
