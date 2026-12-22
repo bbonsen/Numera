@@ -26,7 +26,7 @@
 
 use crate::chart::{ChartFns, ChartInfo};
 use crate::cond::Expr;
-use crate::model::{flatten, tf_to_ss, BlockKind, MinMaxFn, Model, Reset, Solver, Ss};
+use crate::model::{flatten, tf_to_ss, BlockKind, DataType, MinMaxFn, Model, Reset, Solver, Ss, Vals};
 use crate::ode::{self, Rhs};
 use crate::script::{self, Host};
 use std::cell::RefCell;
@@ -81,10 +81,112 @@ pub struct BusElem {
     pub name: String,
     pub width: usize,
     pub bus: Option<Arc<Bus>>,
+    /// The data type of its values (bus types only; `double` otherwise).
+    pub dtype: DataType,
 }
 
-/// The structure of a bus signal: its elements, laid out one after the other in the signal.
-pub type Bus = Vec<BusElem>;
+/// The structure of a bus signal: its elements, laid out one after the other in the signal;
+/// the bus type it was made as, and whether it is nonvirtual.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Bus {
+    pub elems: Vec<BusElem>,
+    pub type_name: Option<String>,
+    pub nonvirtual: bool,
+}
+
+impl std::ops::Deref for Bus {
+    type Target = [BusElem];
+    fn deref(&self) -> &[BusElem] {
+        &self.elems
+    }
+}
+
+impl<'a> IntoIterator for &'a Bus {
+    type Item = &'a BusElem;
+    type IntoIter = std::slice::Iter<'a, BusElem>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.elems.iter()
+    }
+}
+
+impl Bus {
+    /// Number of values (the signal's width).
+    pub fn width(&self) -> usize {
+        self.elems.iter().map(|e| e.width).sum()
+    }
+    /// The data type of each value, in order.
+    pub fn dtypes(&self, out: &mut Vec<DataType>) {
+        for e in &self.elems {
+            match &e.bus {
+                Some(sub) => sub.dtypes(out),
+                None => out.extend(std::iter::repeat_n(e.dtype, e.width)),
+            }
+        }
+    }
+    /// What the bus is called in messages: its type, or "an untyped bus".
+    pub fn describe(&self) -> String {
+        match &self.type_name {
+            Some(t) => format!("a bus of type {t}"),
+            None => "an untyped bus".into(),
+        }
+    }
+}
+
+/// The bus types of a model, resolved (nested types included).
+pub fn bus_types(model: &Model) -> Result<HashMap<String, Arc<Bus>>, String> {
+    fn resolve(name: &str, model: &Model, done: &mut HashMap<String, Arc<Bus>>, path: &mut Vec<String>) -> Result<Arc<Bus>, String> {
+        if let Some(b) = done.get(name) {
+            return Ok(b.clone());
+        }
+        if path.iter().any(|p| p == name) {
+            return Err(format!("bus type {name} contains itself ({} → {name})", path.join(" → ")));
+        }
+        let elems = model.bus_types.get(name).ok_or_else(|| {
+            let known: Vec<&str> = model.bus_types.keys().map(String::as_str).collect();
+            format!("there is no bus type `{name}` (the model has {})", if known.is_empty() { "none".into() } else { known.join(", ") })
+        })?;
+        if elems.is_empty() {
+            return Err(format!("bus type {name} has no elements"));
+        }
+        path.push(name.to_string());
+        let mut out = Vec::new();
+        for e in elems {
+            if e.name.is_empty() || !e.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || e.name.starts_with(|c: char| c.is_ascii_digit()) {
+                return Err(format!("bus type {name}: `{}` is not a valid element name (letters, digits, _)", e.name));
+            }
+            if out.iter().any(|o: &BusElem| o.name == e.name) {
+                return Err(format!("bus type {name}: two elements are named `{}`", e.name));
+            }
+            let sub = match &e.bus {
+                Some(t) => Some(resolve(t, model, done, path).map_err(|m| if m.starts_with("there is no") { format!("bus type {name}, element {}: {m}", e.name) } else { m })?),
+                None => None,
+            };
+            if sub.is_none() && e.width == 0 {
+                return Err(format!("bus type {name}: element `{}` has width 0", e.name));
+            }
+            let width = sub.as_ref().map_or(e.width, |b| b.width());
+            out.push(BusElem { name: e.name.clone(), width, bus: sub, dtype: e.dtype });
+        }
+        path.pop();
+        let b = Arc::new(Bus { elems: out, type_name: Some(name.to_string()), nonvirtual: false });
+        done.insert(name.to_string(), b.clone());
+        Ok(b)
+    }
+    let mut done = HashMap::new();
+    for name in model.bus_types.keys() {
+        resolve(name, model, &mut done, &mut Vec::new())?;
+    }
+    Ok(done)
+}
+
+/// The bus type `name` of block `id`.
+fn bus_type_of(types: &HashMap<String, Arc<Bus>>, id: &str, name: &str) -> Result<Arc<Bus>, String> {
+    types.get(name).cloned().ok_or_else(|| {
+        let mut known: Vec<&str> = types.keys().map(String::as_str).collect();
+        known.sort_unstable();
+        format!("{id}: there is no bus type `{name}` (the model has {})", if known.is_empty() { "none — define it in bus_types".into() } else { known.join(", ") })
+    })
+}
 
 /// Offset, width and (nested) structure of the element `path` (`a` or `a.b`) of a bus.
 pub fn bus_find(bus: &Bus, path: &str) -> Result<(usize, usize, Option<Arc<Bus>>), String> {
@@ -196,6 +298,9 @@ pub struct Compiled {
     pub bus: Vec<Option<Arc<Bus>>>,
     /// `bus_selector` blocks: the offset of each selected element in the input.
     pub bus_sel: HashMap<usize, Vec<usize>>,
+    /// Bus creators and top-level inports of a bus type with elements that are not
+    /// `double`: the data type of each value they output.
+    pub bus_cast: HashMap<usize, Vec<DataType>>,
 }
 
 /// Solver statistics.
@@ -370,6 +475,33 @@ impl Compiled {
         lower_signal_builders(&mut model.blocks)?;
         crate::truth_table::lower(&mut model.blocks)?;
         check_new_blocks(&model)?;
+        // bus types: a typed top-level inport gets one value per element, converted to its type
+        let types = bus_types(&model)?;
+        let mut bus_cast: HashMap<usize, Vec<DataType>> = HashMap::new();
+        for (i, b) in model.blocks.iter_mut().enumerate() {
+            let Some(t) = &b.bus_type else { continue };
+            let shown = b.id.replace(crate::model::PATH_SEP, "/");
+            let ty = bus_type_of(&types, &shown, t)?;
+            let mut dts = Vec::new();
+            ty.dtypes(&mut dts);
+            match &mut b.kind {
+                BlockKind::Inport { value } => {
+                    let w = ty.width();
+                    let vals: Vec<f64> = match value {
+                        Vals::One(v) => vec![*v; w],
+                        Vals::Many(v) if v.len() == 1 => vec![v[0]; w],
+                        Vals::Many(v) if v.len() == w => v.clone(),
+                        Vals::Many(v) => return Err(format!("{shown}: bus type {t} has {w} values, but the inport's value has {}", v.len())),
+                    };
+                    *value = Vals::Many(vals.iter().zip(&dts).map(|(v, d)| d.cast(*v)).collect());
+                }
+                BlockKind::BusCreator { .. } | BlockKind::Mux { inputs: 1 } | BlockKind::Outport => {}
+                _ => return Err(format!("{shown}: a bus_type is for bus creators, inports and outports, not a {} block", b.kind.type_name())),
+            }
+            if matches!(b.kind, BlockKind::Inport { .. } | BlockKind::BusCreator { .. }) && dts.iter().any(|d| !d.is_double()) {
+                bus_cast.insert(i, dts);
+            }
+        }
         let mut index = HashMap::new();
         for (i, b) in model.blocks.iter().enumerate() {
             if b.id.is_empty()
@@ -569,9 +701,19 @@ impl Compiled {
             }
         }
 
-        let (sig_w, bus) = infer_widths(&model, &inputs_ok, &outs, nsig, &ss)?;
+        let (sig_w, bus) = infer_widths(&model, &inputs_ok, &outs, nsig, &ss, &types)?;
         let mut bus_sel = HashMap::new();
         for (i, b) in model.blocks.iter().enumerate() {
+            if let (BlockKind::Outport, Some(t)) = (&b.kind, &b.bus_type) {
+                let got = bus[inputs_ok[i][0]].as_deref();
+                if got.and_then(|g| g.type_name.as_deref()) != Some(t.as_str()) {
+                    return Err(format!(
+                        "{}: the outport expects a bus of type {t}, but gets {}",
+                        b.id.replace(crate::model::PATH_SEP, "/"),
+                        got.map_or("a signal that is not a bus".into(), Bus::describe)
+                    ));
+                }
+            }
             if let BlockKind::BusSelector { select } = &b.kind {
                 let ib = bus[inputs_ok[i][0]].as_ref().ok_or_else(|| format!("{}: its input is not a bus", b.id))?;
                 bus_sel.insert(i, select.iter().map(|p| bus_find(ib, p).map(|r| r.0)).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{}: {e}", b.id))?);
@@ -859,6 +1001,7 @@ impl Compiled {
             merge_src,
             bus,
             bus_sel,
+            bus_cast,
             inputs: inputs_ok,
             outs,
             sig_off,
@@ -1507,12 +1650,19 @@ impl Compiled {
                 return;
             }
             BlockKind::Mux { .. } | BlockKind::BusCreator { .. } => {
-                let mut at = self.sig_off[self.outs[i][0]];
+                let start = self.sig_off[self.outs[i][0]];
+                let mut at = start;
                 for p in 0..nin {
                     let s = self.inputs[i][p];
                     for k in 0..self.sig_w[s] {
                         y[at] = y[self.sig_off[s] + k];
                         at += 1;
+                    }
+                }
+                // a bus type's data types
+                if let Some(dts) = self.bus_cast.get(&i) {
+                    for (k, d) in dts.iter().enumerate() {
+                        y[start + k] = d.cast(y[start + k]);
                     }
                 }
                 return;
@@ -1590,7 +1740,10 @@ impl Compiled {
                 }
                 BlockKind::Sine { amplitude, frequency, phase, bias } => crate::sources::sine(t, *amplitude, *frequency, *phase, *bias),
                 BlockKind::Ramp { slope, start } => crate::sources::ramp(t, *slope, *start),
-                BlockKind::Inport { value } => rs.inports.get(&b.id).and_then(|v| v.get(k).copied()).unwrap_or_else(|| value.get(k)),
+                BlockKind::Inport { value } => {
+                    let v = rs.inports.get(&b.id).and_then(|v| v.get(k).copied()).unwrap_or_else(|| value.get(k));
+                    self.bus_cast.get(&i).map_or(v, |d| d[k].cast(v))
+                }
                 BlockKind::Gain { k: g } => g.get(k) * u(0),
                 BlockKind::Sum { signs } => signs
                     .chars()
@@ -2268,7 +2421,14 @@ pub fn rate_limit(prev: f64, u: f64, lo: f64, hi: f64) -> f64 {
 /// Width of every signal. Propagates from sources through element-wise blocks; in a loop
 /// whose width cannot be decided, an integrator or delay without a vector `x0` is scalar.
 #[allow(clippy::type_complexity)]
-fn infer_widths(model: &Model, inputs: &[Vec<usize>], outs: &[Vec<usize>], nsig: usize, ss: &HashMap<usize, Ss>) -> Result<(Vec<usize>, Vec<Option<Arc<Bus>>>), String> {
+fn infer_widths(
+    model: &Model,
+    inputs: &[Vec<usize>],
+    outs: &[Vec<usize>],
+    nsig: usize,
+    ss: &HashMap<usize, Ss>,
+    types: &HashMap<String, Arc<Bus>>,
+) -> Result<(Vec<usize>, Vec<Option<Arc<Bus>>>), String> {
     let mut w: Vec<Option<usize>> = vec![None; nsig];
     let mut bus: Vec<Option<Arc<Bus>>> = vec![None; nsig];
     let nb = model.blocks.len();
@@ -2290,7 +2450,7 @@ fn infer_widths(model: &Model, inputs: &[Vec<usize>], outs: &[Vec<usize>], nsig:
             let inw: Vec<Option<usize>> = inputs[i].iter().map(|&s| w[s]).collect();
             let inb: Vec<Option<Arc<Bus>>> = inputs[i].iter().map(|&s| bus[s].clone()).collect();
             if let Some(ws) = out_widths(&model.blocks[i], ss.get(&i), &inw, &inb, false)? {
-                let ob = out_buses(&model.blocks[i], &inputs[i], &inw, &inb, &ws, &sig_name)?;
+                let ob = out_buses(&model.blocks[i], &inputs[i], &inw, &inb, &ws, &sig_name, types)?;
                 for (p, &s) in outs[i].iter().enumerate() {
                     w[s] = Some(ws[p]);
                     bus[s] = ob[p].clone();
@@ -2355,7 +2515,9 @@ fn out_buses(
     inb: &[Option<Arc<Bus>>],
     ws: &[usize],
     sig_name: &[String],
+    types: &HashMap<String, Arc<Bus>>,
 ) -> Result<Vec<Option<Arc<Bus>>>, String> {
+    let shown = b.id.replace(crate::model::PATH_SEP, "/");
     // a bus passes through these blocks unchanged (from input `p`)
     let through = |p: usize| -> Vec<Option<Arc<Bus>>> {
         match (inb.get(p), inw.get(p)) {
@@ -2364,8 +2526,39 @@ fn out_buses(
         }
     };
     Ok(match &b.kind {
+        BlockKind::BusCreator { names, nonvirtual, .. } if b.bus_type.is_some() => {
+            let t = b.bus_type.as_deref().unwrap_or_default();
+            let ty = bus_type_of(types, &shown, t)?;
+            if ins.len() != ty.len() {
+                return Err(format!("{shown}: bus type {t} has {} element(s), so the bus creator needs {} input(s), not {}", ty.len(), ty.len(), ins.len()));
+            }
+            for (p, e) in ty.iter().enumerate() {
+                if let Some(n) = names.get(p).map(|n| n.trim()).filter(|n| !n.is_empty() && *n != e.name) {
+                    return Err(format!("{shown}: input {} is named `{n}`, but element {} of bus type {t} is `{}`", p + 1, p + 1, e.name));
+                }
+                match (&e.bus, &inb[p]) {
+                    (Some(sub), Some(ib)) if ib.type_name == sub.type_name => {}
+                    (Some(sub), got) => {
+                        return Err(format!(
+                            "{shown}: input {} (element `{}` of bus type {t}) must be a bus of type {}, but it is {}",
+                            p + 1,
+                            e.name,
+                            sub.type_name.as_deref().unwrap_or("?"),
+                            got.as_ref().map_or("a signal that is not a bus".into(), |g| g.describe())
+                        ))
+                    }
+                    (None, Some(ib)) => return Err(format!("{shown}: input {} (element `{}` of bus type {t}) is a signal, but it gets {}", p + 1, e.name, ib.describe())),
+                    (None, None) if inw[p] != Some(e.width) => {
+                        return Err(format!("{shown}: input {} (element `{}` of bus type {t}) has width {}, not {}", p + 1, e.name, e.width, inw[p].unwrap_or(0)))
+                    }
+                    (None, None) => {}
+                }
+            }
+            vec![Some(Arc::new(Bus { nonvirtual: *nonvirtual, ..(*ty).clone() }))]
+        }
+        BlockKind::BusCreator { nonvirtual: true, .. } => return Err(format!("{shown}: a nonvirtual bus needs a bus_type")),
         BlockKind::BusCreator { names, .. } => {
-            let mut elems: Bus = Vec::new();
+            let mut elems: Vec<BusElem> = Vec::new();
             for (p, &s) in ins.iter().enumerate() {
                 let name = names.get(p).filter(|n| !n.trim().is_empty()).map(|n| n.trim().to_string()).unwrap_or_else(|| sig_name[s].clone());
                 if !name.chars().all(|c| c.is_alphanumeric() || c == '_') || name.is_empty() {
@@ -2374,9 +2567,28 @@ fn out_buses(
                 if elems.iter().any(|e| e.name == name) {
                     return Err(format!("{}: two bus elements are named `{name}` — give the inputs different names", b.id));
                 }
-                elems.push(BusElem { name, width: inw[p].unwrap_or(1), bus: inb[p].clone() });
+                elems.push(BusElem { name, width: inw[p].unwrap_or(1), bus: inb[p].clone(), dtype: DataType::Double });
             }
-            vec![Some(Arc::new(elems))]
+            vec![Some(Arc::new(Bus { elems, type_name: None, nonvirtual: false }))]
+        }
+        // a typed top-level inport: a nonvirtual bus of its type
+        BlockKind::Inport { .. } if b.bus_type.is_some() => {
+            let ty = bus_type_of(types, &shown, b.bus_type.as_deref().unwrap_or_default())?;
+            vec![Some(Arc::new(Bus { nonvirtual: true, ..(*ty).clone() }))]
+        }
+        // the inport or outport of a subsystem: its bus must be of its type
+        BlockKind::Mux { inputs: 1 } if b.bus_type.is_some() => {
+            let t = b.bus_type.as_deref().unwrap_or_default();
+            bus_type_of(types, &shown, t)?;
+            let got = inb.first().cloned().flatten();
+            if got.as_ref().and_then(|g| g.type_name.as_deref()) != Some(t) {
+                return Err(format!(
+                    "{shown}: the port expects a bus of type {t}, but gets {}{}",
+                    got.as_ref().map_or("a signal that is not a bus".into(), |g| g.describe()),
+                    if got.as_ref().is_some_and(|g| g.type_name.is_none()) { format!(" (give its bus creator the bus_type {t})") } else { String::new() }
+                ));
+            }
+            through(0)
         }
         BlockKind::BusSelector { select } => match &inb[0] {
             Some(bb) => select.iter().map(|p| bus_find(bb, p).map(|r| r.2)).collect::<Result<_, _>>().map_err(|e| format!("{}: {e}", b.id))?,

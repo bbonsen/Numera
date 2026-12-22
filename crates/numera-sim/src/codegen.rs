@@ -203,6 +203,15 @@ static real_t nm_delay_from(double s, double from, const real_t *buf, int n, dou
 }
 "#;
 
+const HELPER_BUS: &str = r#"static real_t nm_to_int(double v, double lo, double hi)
+{
+    /* a value of an integer element of a bus: toward zero, saturated, NaN to 0 */
+    if (isnan(v)) return 0.0;
+    v = trunc(v);
+    return (real_t)(v < lo ? lo : (v > hi ? hi : v));
+}
+"#;
+
 const HELPER_RANDOM: &str = r#"static unsigned long long nm_mix64(unsigned long long z)
 {
     z += 0x9E3779B97F4A7C15ULL;
@@ -389,6 +398,23 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     }
     let field = |id: &str, w: usize| if w == 1 { format!("real_t {id};") } else { format!("real_t {id}[{w}];") };
     let elem = |id: &str, w: usize, k: usize| if w == 1 { id.to_string() } else { format!("{id}[{k}]") };
+    // inports and outports that carry a nonvirtual bus are structs of its type: the C path of
+    // each value (`p.motion.pos`, `p.temps[1]`)
+    let port_bus = |i: usize, want_in: bool| -> Option<&std::sync::Arc<crate::engine::Bus>> {
+        let s = if want_in { c.outs[i][0] } else { c.inputs[i][0] };
+        c.bus[s].as_ref().filter(|b| b.nonvirtual && b.type_name.is_some())
+    };
+    let mut leaves: HashMap<usize, Vec<String>> = HashMap::new();
+    for (want_in, ports) in [(true, &inports), (false, &outports)] {
+        for (i, id, _) in ports.iter() {
+            if let Some(b) = port_bus(*i, want_in) {
+                let mut l = Vec::new();
+                struct_leaves(b, id, &mut l)?;
+                leaves.insert(*i, l);
+            }
+        }
+    }
+    let pelem = |i: usize, id: &str, w: usize, k: usize| leaves.get(&i).map_or_else(|| elem(id, w, k), |l| l[k].clone());
     let has_discrete = div.iter().any(|d| *d > 0) || model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Merge { .. }));
     let has_cond = !c.members.is_empty();
     // the C condition of a sample hit of discrete block i: its rate, or the trigger events of
@@ -432,11 +458,26 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     let _ = writeln!(h, "#ifndef REAL_T\n#define REAL_T double\n#endif\ntypedef REAL_T real_t;\n");
     let _ = writeln!(h, "/** Sample time in seconds: call {name}_step() at this period. */");
     let _ = writeln!(h, "#define {up}_DT {}\n", c_num(model.dt));
+    // the bus types of nonvirtual buses at the interface, nested ones first
+    let mut typedefs: Vec<String> = Vec::new();
+    if !leaves.is_empty() {
+        let _ = writeln!(h, "#include <stdint.h>\n");
+    }
+    for (want_in, ports) in [(true, &inports), (false, &outports)] {
+        for (i, _, _) in ports.iter() {
+            if let Some(b) = port_bus(*i, want_in) {
+                bus_typedefs(b, &mut typedefs, &mut h);
+            }
+        }
+    }
     for (title, ports) in [("inputs", &inports), ("outputs", &outports)] {
         let _ = writeln!(h, "typedef struct {{");
         for (i, p, w) in ports.iter() {
             let s = if title == "inputs" { c.outs[*i][0] } else { c.inputs[*i][0] };
             match &c.bus[s] {
+                Some(bus) if leaves.contains_key(i) => {
+                    let _ = writeln!(h, "    {} {p};  /* nonvirtual bus */", bus.type_name.as_deref().unwrap_or_default());
+                }
                 Some(bus) => {
                     let mut names = Vec::new();
                     crate::engine::bus_leaves(bus, p, &mut names);
@@ -794,11 +835,14 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                 continue;
             }
             BlockKind::Mux { .. } | BlockKind::BusCreator { .. } => {
-                let mut at = c.sig_off[c.outs[i][0]];
+                let start = c.sig_off[c.outs[i][0]];
+                let mut at = start;
                 for p in 0..nin {
                     let sg = c.inputs[i][p];
                     for k in 0..c.sig_w[sg] {
-                        line(format!("y[{at}] = y[{}];", c.sig_off[sg] + k));
+                        let v = format!("y[{}]", c.sig_off[sg] + k);
+                        // a bus type's data types
+                        line(format!("y[{at}] = {};", c.bus_cast.get(&i).map_or(v.clone(), |d| d[at - start].c_cast(&v))));
                         at += 1;
                     }
                 }
@@ -876,7 +920,13 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                     crate::sources::c_sine(&par.one("amplitude", *amplitude), &par.one("frequency", *frequency), &par.one("phase", *phase), &par.one("bias", *bias))
                 }
                 BlockKind::Ramp { slope, start } => crate::sources::c_ramp(&par.one("slope", *slope), &par.one("start", *start)),
-                BlockKind::Inport { .. } => format!("{name}_U.{}", elem(&b.id, w, k)),
+                BlockKind::Inport { .. } => {
+                    let v = format!("{name}_U.{}", pelem(i, &b.id, w, k));
+                    match c.bus_cast.get(&i) {
+                        Some(d) => d[k].c_cast(&format!("(double){v}")),
+                        None => v,
+                    }
+                }
                 BlockKind::Gain { k: g } => format!("{} * {}", par.element("k", g, k), u(0, k)),
                 BlockKind::Sum { signs } => signs
                     .chars()
@@ -1130,7 +1180,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     for (i, id, w) in &inports {
         if let BlockKind::Inport { value } = &model.blocks[*i].kind {
             for k in 0..*w {
-                let _ = writeln!(s, "    {name}_U.{} = {};", elem(id, *w, k), c_num(value.get(k)));
+                let _ = writeln!(s, "    {name}_U.{} = {};", pelem(*i, id, *w, k), c_num(value.get(k)));
             }
         }
     }
@@ -1315,7 +1365,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     }
     for (i, id, w) in &outports {
         for k in 0..*w {
-            let _ = writeln!(s, "    {name}_Y.{} = y[{}];", elem(id, *w, k), c.in_idx(*i, 0, k));
+            let _ = writeln!(s, "    {name}_Y.{} = y[{}];", pelem(*i, id, *w, k), c.in_idx(*i, 0, k));
         }
     }
     // trigger inputs of triggered subsystems, for the next trigger events
@@ -1422,9 +1472,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     if nx > 0 {
         finite.push("for (i = 0; i < NX; ++i) if (!isfinite(X[i])) NM_FAIL({up}_FAULT_NOT_FINITE);".replace("{up}", &up));
     }
-    for (_, id, w) in &outports {
+    for (i, id, w) in &outports {
         for k in 0..*w {
-            finite.push(format!("if (!isfinite({name}_Y.{})) NM_FAIL({up}_FAULT_NOT_FINITE);", elem(id, *w, k)));
+            finite.push(format!("if (!isfinite((double){name}_Y.{})) NM_FAIL({up}_FAULT_NOT_FINITE);", pelem(*i, id, *w, k)));
         }
     }
     for line in finite {
@@ -1448,15 +1498,16 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     let recorded: HashMap<String, Vec<String>> = c.recorded().into_iter().map(|(id, v)| (id, v.into_iter().map(|p| p.0).collect())).collect();
     let cols: Vec<(String, String)> = outports
         .iter()
-        .flat_map(|(_, id, w)| {
+        .flat_map(|(i, id, w)| {
             let names = recorded.get(*id).filter(|n| n.len() == *w).cloned();
+            let pelem = &pelem;
             (0..*w).map(move |k| {
                 let label = match &names {
                     Some(n) => n[k].clone(),
                     None if *w == 1 => id.to_string(),
                     None => format!("{id}[{}]", k + 1),
                 };
-                (label, elem(id, *w, k))
+                (label, pelem(*i, id, *w, k))
             })
         })
         .collect();
@@ -1484,7 +1535,7 @@ const HELPERS_MARK: &str = "/* @helpers@ */";
 /// about unused static functions).
 fn insert_helpers(s: String) -> String {
     let mut all: Vec<(String, String)> = Vec::new();
-    for part in [HELPERS_LOOKUP, HELPER_PULSE, HELPER_RATE, HELPER_DELAY, HELPER_RANDOM, HELPERS_NET, crate::script::C_HELPERS] {
+    for part in [HELPERS_LOOKUP, HELPER_PULSE, HELPER_RATE, HELPER_DELAY, HELPER_BUS, HELPER_RANDOM, HELPERS_NET, crate::script::C_HELPERS] {
         // one entry per function, named by what precedes its parameter list
         for f in part.split("\nstatic ").map(|f| if f.starts_with("static ") { f.to_string() } else { format!("static {f}") }) {
             let Some(name) = f.split('(').next().and_then(|h| h.split_whitespace().last()) else { continue };
@@ -1504,6 +1555,67 @@ fn insert_helpers(s: String) -> String {
     }
     let helpers: String = all.iter().zip(&used).filter(|(_, u)| **u).map(|((_, f), _)| format!("{f}\n")).collect();
     s.replace(HELPERS_MARK, helpers.trim_end())
+}
+
+/// Top-level inports and outports that carry a nonvirtual bus (C structs of its type).
+pub(crate) fn nonvirtual_ports(c: &Compiled) -> Vec<String> {
+    c.model
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| match b.kind {
+            BlockKind::Inport { .. } => Some((b, c.outs[i][0])),
+            BlockKind::Outport => Some((b, c.inputs[i][0])),
+            _ => None,
+        })
+        .filter(|(_, s)| c.bus[*s].as_ref().is_some_and(|b| b.nonvirtual && b.type_name.is_some()))
+        .map(|(b, _)| b.id.clone())
+        .collect()
+}
+
+/// The C paths of the values of a nonvirtual bus in a struct field `prefix`, in signal order.
+fn struct_leaves(bus: &crate::engine::Bus, prefix: &str, out: &mut Vec<String>) -> Result<(), String> {
+    for e in bus {
+        if C_KEYWORDS.contains(&e.name.as_str()) {
+            return Err(format!("bus type {}: the element `{}` becomes a C struct field, and `{}` is a C keyword: rename it", bus.type_name.as_deref().unwrap_or("?"), e.name, e.name));
+        }
+        let path = format!("{prefix}.{}", e.name);
+        match &e.bus {
+            Some(sub) => struct_leaves(sub, &path, out)?,
+            None if e.width == 1 => out.push(path),
+            None => out.extend((0..e.width).map(|k| format!("{path}[{k}]"))),
+        }
+    }
+    Ok(())
+}
+
+/// The C typedef of a bus type (after those of its nested types), once per header and once
+/// per program (guarded, so headers of several models can be included together).
+fn bus_typedefs(bus: &crate::engine::Bus, done: &mut Vec<String>, h: &mut String) {
+    let Some(name) = &bus.type_name else { return };
+    if done.contains(name) {
+        return;
+    }
+    for e in bus {
+        if let Some(sub) = &e.bus {
+            bus_typedefs(sub, done, h);
+        }
+    }
+    done.push(name.clone());
+    let _ = writeln!(h, "#ifndef NUMERA_BUS_TYPE_{name}
+#define NUMERA_BUS_TYPE_{name}
+typedef struct {{");
+    for e in bus {
+        let ty = match &e.bus {
+            Some(sub) => sub.type_name.clone().unwrap_or_default(),
+            None => e.dtype.c_type().to_string(),
+        };
+        let dim = if e.bus.is_none() && e.width > 1 { format!("[{}]", e.width) } else { String::new() };
+        let _ = writeln!(h, "    {ty} {}{dim};", e.name);
+    }
+    let _ = writeln!(h, "}} {name};
+#endif
+");
 }
 
 /// The charts of a compiled model, in block order.

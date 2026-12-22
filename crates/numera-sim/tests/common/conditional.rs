@@ -132,6 +132,34 @@ pub const DELAYS_IN_CONDITIONAL: &str = r#"{"name":"conddelay","dt":0.01,"t_end"
  {"id":"h","type":"outport"},{"id":"f","type":"outport"},{"id":"tr","type":"outport"}],
  "connections":[["r","held:1"],["p","held:2"],["r","fresh:1"],["p","fresh:2"],["r","trig:1"],["q","trig:2"],["held","h"],["fresh","f"],["trig","tr"]]}"#;
 
+/// Bus types: `Motion` (speed, pos of width 2) nested in `Status` with an int8, a boolean and
+/// a single element; a nonvirtual Status bus into a subsystem with a typed inport and out of
+/// a typed top-level outport (a C struct); a typed top-level inport of type Motion.
+pub const TYPED_BUS: &str = r#"{"name":"typedbus","dt":0.01,"t_end":2,"solver":"SOLVER",
+ "bus_types":{
+   "Motion":[{"name":"speed","unit":"m/s"},{"name":"pos","width":2}],
+   "Status":[{"name":"motion","bus":"Motion"},{"name":"mode","type":"int8"},{"name":"on","type":"boolean"},{"name":"level","type":"single"}]},
+ "blocks":[
+ {"id":"speed","type":"sine","frequency":1,"amplitude":3},
+ {"id":"r","type":"ramp","slope":0.5},
+ {"id":"pos","type":"mux","inputs":2},
+ {"id":"m","type":"bus_creator","inputs":2,"bus_type":"Motion"},
+ {"id":"mode","type":"sine","frequency":0.7,"amplitude":200},
+ {"id":"on","type":"sine","frequency":0.5,"amplitude":1},
+ {"id":"level","type":"ramp","slope":0.123456789},
+ {"id":"st","type":"bus_creator","inputs":4,"bus_type":"Status","nonvirtual":true},
+ {"id":"sub","type":"subsystem","blocks":[
+   {"id":"b","type":"inport","bus_type":"Status"},{"id":"sel","type":"bus_selector","select":["motion.speed","mode"]},
+   {"id":"g","type":"gain","k":2},{"id":"y","type":"outport"},{"id":"md","type":"outport"}],
+  "connections":[["b","sel"],["sel:1","g"],["g","y"],["sel:2","md"]]},
+ {"id":"cmd","type":"inport","bus_type":"Motion","value":[1.5,2,3]},
+ {"id":"pick","type":"bus_selector","select":["pos"]},
+ {"id":"out","type":"outport","bus_type":"Status"},
+ {"id":"y","type":"outport"},{"id":"md","type":"outport"},{"id":"cpos","type":"outport"}],
+ "connections":[["speed","m:1"],["r","pos:1"],["speed","pos:2"],["pos","m:2"],
+   ["m","st:1"],["mode","st:2"],["on","st:3"],["level","st:4"],["st","sub"],["st","out"],
+   ["sub:1","y"],["sub:2","md"],["cmd","pick"],["pick","cpos"]]}"#;
+
 pub fn with_solver(m: &str, solver: &str) -> String {
     m.replace("SOLVER", solver)
 }

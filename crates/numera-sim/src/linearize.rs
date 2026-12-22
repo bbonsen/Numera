@@ -714,7 +714,11 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
             let mut r = 0;
             for &s in &c.inputs[i] {
                 for e in 0..c.sig_w[s] {
-                    bl.d.push((r, c.sig_off[s] + e, 1.0));
+                    // integer and boolean elements of a bus type are piecewise constant
+                    let cast = c.bus_cast.get(&i).map(|d| d[r]);
+                    if cast.is_none_or(|d| matches!(d, crate::model::DataType::Double | crate::model::DataType::Single)) {
+                        bl.d.push((r, c.sig_off[s] + e, 1.0));
+                    }
                     r += 1;
                 }
             }

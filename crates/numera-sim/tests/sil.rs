@@ -396,6 +396,7 @@ fn generated_c_matches_simulation_conditional_subsystems_and_buses() {
             ("bus", BUS),
             ("trigcont", TRIGGERED_CONTINUOUS),
             ("conddelay", DELAYS_IN_CONDITIONAL),
+            ("typedbus", TYPED_BUS),
         ] {
             check_sil(&parse_model(&with_solver(m, solver)).unwrap(), &format!("{tag}_{solver}"));
         }

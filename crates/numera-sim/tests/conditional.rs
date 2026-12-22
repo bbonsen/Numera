@@ -228,6 +228,60 @@ fn transport_delays_in_conditional_subsystems() {
 }
 
 #[test]
+fn typed_buses_convert_their_elements_and_check_their_ports() {
+    let r = sim(&with_solver(TYPED_BUS, "rk4"));
+    for (k, &t) in r.t.iter().enumerate() {
+        let mode = (200.0 * (std::f64::consts::TAU * 0.7 * t).sin()).trunc().clamp(-128.0, 127.0);
+        assert_eq!(r.signals["out.mode"][k], mode, "t = {t}");
+        assert_eq!(r.signals["md"][k], mode);
+        let on = (std::f64::consts::TAU * 0.5 * t).sin() != 0.0;
+        assert_eq!(r.signals["out.on"][k], on as u8 as f64, "t = {t}");
+        assert_eq!(r.signals["out.level"][k], (0.123456789 * t) as f32 as f64);
+        assert!((r.signals["y"][k] - 6.0 * (std::f64::consts::TAU * t).sin()).abs() < 1e-12);
+        assert_eq!(r.signals["out.motion.pos[1]"][k], r.signals["out.motion.pos[1]"][k]);
+    }
+    // the typed inport: one value per element
+    assert_eq!(r.signals["cpos[1]"][0], 2.0);
+    assert_eq!(r.signals["cpos[2]"][0], 3.0);
+    let c = Compiled::new(&parse_model(&with_solver(TYPED_BUS, "rk4")).unwrap()).unwrap();
+    let st = c.model.blocks.iter().position(|b| b.id == "st").unwrap();
+    let b = c.bus[c.outs[st][0]].as_ref().unwrap();
+    assert!(b.nonvirtual && b.type_name.as_deref() == Some("Status") && b.width() == 6);
+}
+
+#[test]
+fn bus_type_errors_are_clear() {
+    let m = |from: &str, to: &str| {
+        let text = with_solver(TYPED_BUS, "rk4");
+        assert!(text.contains(from), "{from}");
+        Compiled::new(&parse_model(&text.replace(from, to)).unwrap()).unwrap_err()
+    };
+    // a bus creator input of the wrong width
+    let e = m(r#"["pos","m:2"]"#, r#"["r","m:2"]"#);
+    assert!(e.contains("m: input 2 (element `pos` of bus type Motion) has width 2, not 1"), "{e}");
+    // an untyped bus into a typed subsystem port
+    let e = m(r#""bus_type":"Status","nonvirtual":true"#, r#""names":["motion","mode","on","level"]"#);
+    assert!(e.contains("sub/b") && e.contains("expects a bus of type Status, but gets an untyped bus") && e.contains("give its bus creator"), "{e}");
+    // nonvirtual without a type
+    let e = m(r#""bus_type":"Status","nonvirtual":true"#, r#""nonvirtual":true"#);
+    assert!(e.contains("st: a nonvirtual bus needs a bus_type"), "{e}");
+    // unknown types, recursive types, names that do not match
+    let e = m(r#""bus_type":"Motion"}"#, r#""bus_type":"Motoin"}"#);
+    assert!(e.contains("no bus type `Motoin`") && e.contains("Motion, Status"), "{e}");
+    let e = m(r#"{"name":"speed","unit":"m/s"}"#, r#"{"name":"speed","bus":"Status"}"#);
+    assert!(e.contains("contains itself"), "{e}");
+    let e = m(r#""inputs":2,"bus_type":"Motion""#, r#""inputs":2,"bus_type":"Motion","names":["v","pos"]"#);
+    assert!(e.contains("input 1 is named `v`, but element 1 of bus type Motion is `speed`"), "{e}");
+    let e = m(r#"{"id":"r","type":"ramp","slope":0.5}"#, r#"{"id":"r","type":"ramp","slope":0.5,"bus_type":"Motion"}"#);
+    assert!(e.contains("a bus_type is for bus creators, inports and outports, not a ramp block"), "{e}");
+    let e = m(r#"["st","out"]"#, r#"["m","out"]"#);
+    assert!(e.contains("out: the outport expects a bus of type Status, but gets a bus of type Motion"), "{e}");
+    // unknown keys in a bus type
+    let text = with_solver(TYPED_BUS, "rk4").replace(r#""unit":"m/s""#, r#""units":"m/s""#);
+    assert!(parse_model(&text).is_err());
+}
+
+#[test]
 fn conditional_subsystem_errors_are_clear() {
     let m = TRIGGERED.replace(r#"{"id":"d","type":"unit_delay"},{"id":"n","type":"outport"},{"id":"sample""#, r#"{"id":"d","type":"derivative"},{"id":"n","type":"outport"},{"id":"sample""#);
     let e = Compiled::new(&parse_model(&with_solver(&m, "rk4")).unwrap()).unwrap_err();
@@ -241,7 +295,7 @@ fn conditional_subsystem_errors_are_clear() {
 
 #[test]
 fn models_with_new_blocks_round_trip_through_json() {
-    for m in [ENABLED, TRIGGERED, FUNCTION_CALL, IF_MERGE, BUS] {
+    for m in [ENABLED, TRIGGERED, FUNCTION_CALL, IF_MERGE, BUS, TYPED_BUS, TRIGGERED_CONTINUOUS, DELAYS_IN_CONDITIONAL] {
         let a = parse_model(&with_solver(m, "rk4")).unwrap();
         let text = serde_json::to_string(&a).unwrap();
         let b = parse_model(&text).unwrap();
