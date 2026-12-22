@@ -28,6 +28,7 @@ impl Board {
     fn start(model: &Json, tag: &str, damage: &str) -> Option<Board> {
         let cc = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok());
         let Some(cc) = cc else {
+            assert!(std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler");
             eprintln!("no C compiler found; skipping");
             return None;
         };

@@ -431,29 +431,7 @@ impl ZcKind {
     }
 }
 
-/// Number of pulse edges at or before t (even: low, odd: high).
-pub fn pulse_edges(t: f64, period: f64, duty: f64, delay: f64) -> i64 {
-    if t < delay {
-        return 0;
-    }
-    let q = ((t - delay) / period).floor();
-    let r = (t - delay) - q * period;
-    let mut m = 2 * q as i64 + 1 + (r >= duty * period) as i64;
-    // agree with `pulse_edge_time` (the zero-crossing function) at the edges themselves,
-    // where rounding in the division can put t in the previous period
-    while pulse_edge_time(m, period, duty, delay) <= t {
-        m += 1;
-    }
-    while m > 1 && pulse_edge_time(m - 1, period, duty, delay) > t {
-        m -= 1;
-    }
-    m
-}
-
-/// Time of pulse edge number m (0-based).
-pub fn pulse_edge_time(m: i64, period: f64, duty: f64, delay: f64) -> f64 {
-    delay + (m / 2) as f64 * period + if m % 2 == 1 { duty * period } else { 0.0 }
-}
+pub use crate::sources::{pulse_edge_time, pulse_edges};
 
 /// Element-wise broadcast of several widths: all equal, or 1.
 fn broadcast(ws: &[usize]) -> Option<usize> {
@@ -1259,6 +1237,23 @@ impl Compiled {
     }
 
     /// Number of continuous states of block i.
+    /// The block whose continuous state number `j` is (its path, with `/` between levels).
+    pub fn state_owner(&self, j: usize) -> String {
+        let i = (0..self.model.blocks.len()).rev().find(|&i| self.state_offset[i] <= j && self.block_states(i) > 0).unwrap_or(0);
+        self.model.blocks.get(i).map_or_else(String::new, |b| b.id.replace(crate::model::PATH_SEP, "/"))
+    }
+
+    /// The error of a fixed-step run whose state `j` became `v` (NaN or infinite) at t.
+    pub fn not_finite(&self, j: usize, v: f64, t: f64) -> String {
+        format!(
+            "the state of block `{}` became {} at t = {t}: the step dt = {} is probably too large for this model \
+             (the solver became unstable); try a smaller dt or the stiff solver \"ros2\" or \"rodas4\"",
+            self.state_owner(j),
+            if v.is_nan() { "NaN" } else { "infinite" },
+            self.model.dt
+        )
+    }
+
     pub fn block_states(&self, i: usize) -> usize {
         self.state_offset.get(i + 1).copied().unwrap_or(self.n_states) - self.state_offset[i]
     }
@@ -1405,6 +1400,16 @@ impl Compiled {
                 let mut out = vec![0.0; n.n_outputs()];
                 let mo = self.mode_offset[i];
                 n.outputs_at(&u, &x[o..o + n.n_states()], &rs.modes[mo..mo + n.n_modes()], &mut out);
+                // at a major step a value that is not finite means the network could not be
+                // solved (its Newton iteration failed, or an input is NaN): an error, not NaN
+                if upd.relay && rs.error.is_none() && out.iter().any(|v| !v.is_finite()) && x[o..o + n.n_states()].iter().all(|v| v.is_finite()) {
+                    let bad_in = u.iter().any(|v| !v.is_finite());
+                    rs.error = Some(format!(
+                        "physical network `{}`: the equations could not be solved at t = {t}{}",
+                        b.id.replace(crate::model::PATH_SEP, "/"),
+                        if bad_in { " because an input signal is NaN or infinite" } else { " (the Newton iteration did not converge; try a smaller step)" }
+                    ));
+                }
                 for (k, v) in out.into_iter().enumerate() {
                     y[self.out_idx(i, k)] = v;
                 }
@@ -1633,7 +1638,7 @@ impl Compiled {
                 BlockKind::Constant { value } => value.get(k),
                 BlockKind::Step { time, before, after } => {
                     if upd.memoryless {
-                        rs.modes[mi] = (t >= *time) as i64;
+                        rs.modes[mi] = crate::sources::step_on(t, *time) as i64;
                     }
                     if rs.modes[mi] == 1 { *after } else { *before }
                 }
@@ -1643,10 +1648,8 @@ impl Compiled {
                     }
                     if rs.modes[mi] % 2 == 1 { *amplitude } else { 0.0 }
                 }
-                BlockKind::Sine { amplitude, frequency, phase, bias } => {
-                    bias + amplitude * (2.0 * std::f64::consts::PI * frequency * t + phase).sin()
-                }
-                BlockKind::Ramp { slope, start } => if t >= *start { slope * (t - start) } else { 0.0 },
+                BlockKind::Sine { amplitude, frequency, phase, bias } => crate::sources::sine(t, *amplitude, *frequency, *phase, *bias),
+                BlockKind::Ramp { slope, start } => crate::sources::ramp(t, *slope, *start),
                 BlockKind::Inport { value } => rs.inports.get(&b.id).and_then(|v| v.get(k).copied()).unwrap_or_else(|| value.get(k)),
                 BlockKind::Gain { k: g } => g.get(k) * u(0),
                 BlockKind::Sum { signs } => signs
@@ -1858,6 +1861,19 @@ impl Compiled {
     }
 
     /// Whether the model has transport delays, and the shortest.
+    /// The largest step that still takes 8 steps per period of every sine source (adaptive
+    /// solvers, so that no crossing fed by the source is stepped over).
+    pub fn source_step_cap(&self) -> Option<f64> {
+        self.model
+            .blocks
+            .iter()
+            .filter_map(|b| match b.kind {
+                BlockKind::Sine { frequency, amplitude, .. } if frequency != 0.0 && amplitude != 0.0 && frequency.is_finite() => Some(1.0 / (8.0 * frequency.abs())),
+                _ => None,
+            })
+            .reduce(f64::min)
+    }
+
     pub fn min_delay(&self) -> Option<f64> {
         self.model
             .blocks
@@ -2240,7 +2256,26 @@ fn lower_signal_builders(blocks: &mut [crate::model::Block]) -> Result<(), Strin
 fn check_new_blocks(model: &Model) -> Result<(), String> {
     for b in &model.blocks {
         let id = &b.id;
+        // port counts: at least 1, and not absurdly many
+        let count = match &b.kind {
+            BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } | BlockKind::MultiportSwitch { inputs } => Some(("inputs", *inputs)),
+            BlockKind::Logic { inputs, .. } | BlockKind::Merge { inputs, .. } | BlockKind::BusCreator { inputs, .. } => Some(("inputs", *inputs)),
+            BlockKind::If { inputs, .. } => Some(("inputs", *inputs)),
+            BlockKind::Demux { outputs } => Some(("outputs", *outputs)),
+            _ => None,
+        };
+        if let Some((what, n)) = count {
+            if !(1..=10_000).contains(&n) {
+                return Err(format!("{id}: the number of {what} must be between 1 and 10000, not {n}"));
+            }
+        }
         match &b.kind {
+            BlockKind::Pulse { period, delay, .. } if *period > 0.0 && (model.t_end - delay.min(0.0)) / period > 1e12 => {
+                return Err(format!("{id}: the period {period:e} is too short for t_end = {} (more than 10^12 pulses)", model.t_end));
+            }
+            BlockKind::Pulse { delay, .. } if !delay.is_finite() => {
+                return Err(format!("{id}: the delay must be a finite number"));
+            }
             BlockKind::RandomNumber { variance, min, max, .. } => {
                 if !(*variance >= 0.0 && variance.is_finite()) {
                     return Err(format!("{id}: the variance must be >= 0"));
@@ -2652,7 +2687,17 @@ fn run_full<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) 
     }
 }
 
+/// The most steps of one simulation run (fixed-step and adaptive alike).
+pub const MAX_STEPS: f64 = 50_000_000.0;
+
 fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>) -> Result<Final, String> {
+    // (real-time runs, which keep only recent points, may go on longer)
+    let n = c.model.t_end / c.model.dt;
+    if n > MAX_STEPS {
+        return Err(format!(
+            "t_end / dt = {n:.3e} steps is more than the limit of {MAX_STEPS:.0}: choose a larger dt or a shorter t_end"
+        ));
+    }
     match run_fixed_from(c, observer, None)? {
         Segment::Done(f) => Ok(f),
         Segment::Paused(_) => Err(STOPPED.into()),
@@ -2697,6 +2742,10 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
         (first, x, sim.rs, sim.out, gprev) = (k.step, k.x, k.rs, k.out, k.gprev);
     }
     for step in first..=steps {
+        // the Stop button or Ctrl+C, when the simulation runs from code (`sim`)
+        if numera_core::interrupt::requested() {
+            return Err("Interrupted".into());
+        }
         let t = step as f64 * dt;
         for (i, d) in div.iter().enumerate() {
             sim.rs.hit[i] = *d > 0 && (step as u64).is_multiple_of(*d);
@@ -2760,6 +2809,9 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
             }
         }
         c.clamp_states(&mut x);
+        if let Some(j) = x.iter().position(|v| !v.is_finite()) {
+            return Err(c.not_finite(j, x[j], t + dt));
+        }
         if sim.stopped {
             return Ok(Segment::Paused(Carry { step: step + 1, x, rs: sim.rs, out: sim.out, gprev }));
         }
@@ -2791,7 +2843,15 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
     let hmax = match m.max_step {
         Some(h) if h > 0.0 => h,
         Some(_) => return Err("max_step must be > 0".into()),
-        None => (t_end / 10.0).max(f64::MIN_POSITIVE),
+        None => (t_end / 50.0).max(f64::MIN_POSITIVE),
+    };
+    // A periodic source can make a crossing function change sign and back between two steps
+    // when nothing else limits the step (a sine into a sign or relational block feeds
+    // piecewise-constant derivatives, whose error estimate is 0): with zero crossings to
+    // watch, take at least 8 steps per period of every sine source.
+    let hmax = match c.source_step_cap() {
+        Some(cap) if !c.zcs.is_empty() => hmax.min(cap),
+        _ => hmax,
     };
     // without continuous states nothing limits the step size, so a zero crossing could be
     // stepped over: take output-interval steps
@@ -2956,23 +3016,28 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             }
         };
         sim.out.stats.steps += 1;
-        if sim.out.stats.steps > 50_000_000 {
+        if sim.out.stats.steps as f64 > MAX_STEPS {
             return Err(format!("too many steps (stopped at t = {t})"));
         }
 
         // ---- zero crossings in (t, t1] ----
         sim.zc(t1, &step.x1, &mut g1);
         let mut fired: Vec<usize> = (0..g1.len()).filter(|&j| c.zcs[j].kind.fired(g0[j], g1[j])).collect();
-        // a function that crosses and returns within the step is caught at its midpoint
+        // a function that crosses and returns within the step is caught at an interior
+        // sample point: the first of a quarter, half and three quarters of the step that
+        // shows a crossing bounds the search
         let mut t_hi = t1;
         if !c.zcs.is_empty() {
-            let tm = t + 0.5 * (t1 - t);
-            step.dense.eval((tm - t) / hh, &mut xm);
-            sim.zc(tm, &xm, &mut gm);
-            let at_mid: Vec<usize> = (0..gm.len()).filter(|&j| c.zcs[j].kind.fired(g0[j], gm[j])).collect();
-            if !at_mid.is_empty() {
-                fired = at_mid;
-                t_hi = tm;
+            for q in [0.25, 0.5, 0.75] {
+                let tm = t + q * (t1 - t);
+                step.dense.eval((tm - t) / hh, &mut xm);
+                sim.zc(tm, &xm, &mut gm);
+                let inside: Vec<usize> = (0..gm.len()).filter(|&j| c.zcs[j].kind.fired(g0[j], gm[j])).collect();
+                if !inside.is_empty() {
+                    fired = inside;
+                    t_hi = tm;
+                    break;
+                }
             }
         }
         let (tn, event) = if fired.is_empty() {

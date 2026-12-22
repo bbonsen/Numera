@@ -138,7 +138,7 @@
     ["Hardware", {
       digital_in: { pin: "", pull: "none", invert: false, value: 0, sim_input: false },
       digital_out: { pin: "", invert: false, safe: 0 },
-      analog_in: { pin: "", scale: 1, offset: 0, value: 0, sim_input: false },
+      analog_in: { pin: "", scale: 1, offset: 0, value: 0, sim_input: false, adc: false },
       pwm_out: { pin: "", frequency: 20000, invert: false, safe: 0 },
       can_receive: { message: 256, extended: false, signals: [{ name: "x", start: 0, length: 16 }], status: false, timeout: 1, sim_input: false },
       can_transmit: { message: 257, extended: false, signals: [{ name: "x", start: 0, length: 16 }] },
@@ -421,6 +421,7 @@
     "encoder.invert": "count the other way",
     "encoder.sim_input": "adds an input that stands for the angle in rad in simulation, for example from a model of the motor; that part is left out of the firmware",
     safe: "at start-up and after a fault",
+    "analog_in.adc": "with a simulation input: measure as the board does, the voltage clipped to 0 to its analog supply (3.3 V on most boards) and rounded to 12-bit steps",
     sim_input: "adds an input that stands for the pin or the message in simulation, for example from a model of the plant; that part is left out of the firmware",
     scale: "y = volts × scale + offset",
     frequency: "in Hz; the input is the duty cycle, 0 to 1",
@@ -2254,7 +2255,7 @@
         const val = b[k] ?? def;
         const opts = OPTIONS[`${b.type}.${k}`] || OPTIONS[k];
         if (typeof def === "boolean") {
-          const label = k === "sim_input" ? "simulation input" : k;
+          const label = k === "sim_input" ? "simulation input" : k === "adc" ? "model the converter (ADC)" : k;
           field(box, label, val ? "yes" : "no", (v) => mutate(() => { b[k] = v === "yes"; prune(d); }), { options: [["no", "no"], ["yes", "yes"]], hint: PARAM_HINT[`${b.type}.${k}`] || PARAM_HINT[k] });
         } else if (opts) {
           field(box, k, val, (v) => mutate(() => { b[k] = v; if (k === "style" && b.type === "led") b.colors = [...LED_COLORS[v === "levels" ? "levels" : "onoff"]]; prune(d); }), { options: opts, hint: PARAM_HINT[`${b.type}.${k}`] || PARAM_HINT[k] });
@@ -2404,7 +2405,7 @@
       const opt = (k, label, def) => field(box, label, m[k] ?? "", (s) => { const v = s.trim() === "" ? undefined : parseNum(s); if (v !== undefined && !(v > 0)) throw new Error("must be > 0"); mutate(() => { if (v === undefined) delete m[k]; else m[k] = v; }); }, { placeholder: def });
       opt("rtol", "Relative tolerance rtol", "1e-6");
       opt("atol", "Absolute tolerance atol", "1e-8");
-      opt("max_step", "Max step [s]", "t_end / 10");
+      opt("max_step", "Max step [s]", "t_end / 50");
     }
     if (!st.stack.length && m.mask) maskProps(box, m);
     if (!st.stack.length) {
@@ -4340,8 +4341,8 @@
     const differ = p ? p.parameters.filter((x) => x.board !== null && !x.same && !x.pending).length : 0;
     const status = { connecting: "Connecting…", connected: "Connected", lost: "The board does not answer; trying again…" }[p?.status || "connecting"];
     const note = bar.querySelector(".me-live-note");
-    note.textContent = `${status} · ${t.port}${p?.restarts ? ` · the board restarted ${p.restarts === 1 ? "once" : `${p.restarts} times`}` : ""}${differ ? ` · ${differ} value${differ === 1 ? " differs" : "s differ"}` : ""}`;
-    note.classList.toggle("lost", p?.status === "lost");
+    note.textContent = `${status} · ${t.port}${p?.restarts ? ` · the board restarted ${p.restarts === 1 ? "once" : `${p.restarts} times`}` : ""}${differ ? ` · ${differ} value${differ === 1 ? " differs" : "s differ"}` : ""}${p?.fault ? ` · ${p.fault}` : ""}`;
+    note.classList.toggle("lost", p?.status === "lost" || !!p?.fault);
     bar.querySelector(".send").classList.toggle("hidden", !differ);
     bar.querySelector(".keep").classList.toggle("hidden", !differ);
     const error = body.querySelector(".me-live-error");

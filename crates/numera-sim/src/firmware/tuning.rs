@@ -21,6 +21,7 @@
 //! | `e` index:4 | the value is refused |
 //! | `s` number:2 | request `number` for signals is accepted |
 //! | `d` step:8 (value:8)… | the signals of a step |
+//! | `f` code:2 step:8 | the model has stopped in its fault state (see `<model>_fault`), at this step |
 //!
 //! The version identifies the generated code apart from the values of the parameters. So the
 //! names of parameters and signals need not be on the board, and a program that does not
@@ -195,7 +196,37 @@ void tuning_send(void);     /* after a step: sends the signals that the computer
 pub(super) fn tuning_c(model: &Model, name: &str, version: u32) -> String {
     let mut table = String::new();
     let mut n = 0;
-    for p in tunables(model) {
+    let all = tunables(model);
+    // pairs of parameters of one block that must stay in order (index of the one that must
+    // not be above the other), as the simulator checks them
+    let index = |block: &str, key: &str| -> Option<usize> {
+        let mut at = 0;
+        for p in &all {
+            if p.block == block && p.key == key {
+                return Some(at);
+            }
+            at += p.values.len();
+        }
+        None
+    };
+    let mut orders = String::new();
+    let mut n_orders = 0;
+    for b in &model.blocks {
+        let pair = match b.kind {
+            BlockKind::Saturation { .. } => ("lower", "upper"),
+            BlockKind::DeadZone { .. } => ("start", "end"),
+            BlockKind::Relay { .. } => ("off_point", "on_point"),
+            _ => continue,
+        };
+        if let (Some(lo), Some(hi)) = (index(&b.id, pair.0), index(&b.id, pair.1)) {
+            orders += &format!("    {{ {lo}u, {hi}u }},  /* {}: {} <= {} */\n", b.id, pair.0, pair.1);
+            n_orders += 1;
+        }
+    }
+    if n_orders == 0 {
+        orders = "    { 0u, 0u }\n".into();
+    }
+    for p in &all {
         for k in 0..p.values.len() {
             let element = if p.values.len() > 1 { format!("[{k}]") } else { String::new() };
             table += &format!("    {{ &{name}_P.{}{element}, {}, {} }},\n", p.field(), c_num(p.range.0), c_num(p.range.1));
@@ -212,6 +243,8 @@ pub(super) fn tuning_c(model: &Model, name: &str, version: u32) -> String {
         .replace("@parameters@", &n.to_string())
         .replace("@most@", &MAX_WATCHED.to_string())
         .replace("@table@", &table)
+        .replace("@n_orders@", &n_orders.to_string())
+        .replace("@orders@", &orders)
 }
 
 const TUNING_C: &str = r#"/* Live tuning: Numera changes parameters and watches signals over the serial port. */
@@ -230,6 +263,12 @@ static const struct {
     double least, most;
 } parameters[] = {
 @table@};
+
+/* Pairs of parameters of one block whose first must not be above the second (a saturation's
+ * lower and upper limits, …): a change is refused if it would break one. */
+#define ORDERS @n_orders@
+static const uint16_t orders[][2] = {
+@orders@};
 
 static uint32_t step;           /* steps done */
 static uint16_t connection;     /* 0 after a restart, so the computer notices one */
@@ -293,6 +332,17 @@ static void send_version(void)
     send_line(line, 21u);
 }
 
+/* The fault state, once it is set: after it begins and when asked who we are. */
+static void send_fault(void)
+{
+    char line[20];
+    if (@name@_fault == 0) return;
+    line[1] = 'f';
+    put_hex(line + 2, (uint64_t)@name@_fault, 2u);
+    put_hex(line + 4, step, 8u);
+    send_line(line, 11u);
+}
+
 static void send_parameter(unsigned k)
 {
     char line[28];
@@ -312,7 +362,18 @@ static void set_parameter(unsigned k, uint64_t bits)
     memcpy(&x, &bits, sizeof x);
     value = (real_t)x;
     /* nothing but finite numbers that the block can work with */
-    if (isfinite(x) && isfinite(value) && (double)value >= parameters[k].least && (double)value <= parameters[k].most) {
+    int ok = isfinite(x) && isfinite(value) && (double)value >= parameters[k].least && (double)value <= parameters[k].most;
+#if ORDERS > 0
+    unsigned j;
+    for (j = 0; j < ORDERS; ++j) {
+        const double lo = orders[j][0] == k ? (double)value : (double)*parameters[orders[j][0]].at;
+        const double hi = orders[j][1] == k ? (double)value : (double)*parameters[orders[j][1]].at;
+        if (!(lo <= hi)) ok = 0;
+    }
+#else
+    (void)orders;
+#endif
+    if (ok) {
         *parameters[k].at = value;
         send_parameter(k);
     } else {
@@ -348,9 +409,11 @@ static void obey(const char *s, unsigned n)
     uint64_t a, b, c;
     if (n == 1u && s[0] == '?') {
         send_version();
+        send_fault();
     } else if (n == 5u && s[0] == 'c' && get_hex(s + 1, 4u, &a)) {
         connection = (uint16_t)a;
         send_version();
+        send_fault();
     } else if (n == 5u && s[0] == 'r' && get_hex(s + 1, 4u, &a)) {
         if ((int)a < PARAMETERS) send_parameter((unsigned)a);
     } else if (n == 29u && s[0] == 'w' && get_hex(s + 1, 8u, &a) && get_hex(s + 9, 4u, &b) && get_hex(s + 13, 16u, &c)) {
@@ -388,7 +451,12 @@ void tuning_receive(void)
 
 void tuning_send(void)
 {
-    if (every > 0u) {
+    static int faulted;
+    if (@name@_fault && !faulted) {
+        faulted = 1;
+        send_fault();
+    }
+    if (every > 0u && !@name@_fault) {
         if (wait == 0u) {
             char line[16 + 8 * MOST];
             unsigned n = 2, k;

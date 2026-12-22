@@ -7,7 +7,7 @@
     {"id": "one", "pos": [40, 40], "type": "constant", "value": 1},
     {"id": "kick", "pos": [40, 160], "type": "step", "time": 2, "before": 0, "after": 1},
     {"id": "x0", "pos": [40, 280], "type": "constant", "value": -1},
-    {"id": "i", "pos": [260, 120], "type": "integrator", "reset": "rising", "external_x0": true},
+    {"id": "i", "pos": [260, 120], "type": "integrator", "reset": "rising"},
     {"id": "view", "pos": [440, 120], "type": "scope"}
   ],
   "connections": [

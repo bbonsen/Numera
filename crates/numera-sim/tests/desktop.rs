@@ -120,6 +120,7 @@ fn build(model: &Model, tag: &str) -> Option<PathBuf> {
         return Some(d);
     }
     if host_cc().is_none() || Command::new("make").arg("--version").output().is_err() {
+        assert!(std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler or make");
         eprintln!("no C compiler or make: skipping the desktop build");
         return None;
     }
@@ -319,6 +320,58 @@ fn the_desktop_program_talks_udp_can_and_live_tuning() {
     assert_eq!(f32::from_bits(u32::from_str_radix(&d_line[9..17], 16).unwrap()), -7.5);
     child.kill().unwrap();
     child.wait().unwrap();
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// CG-7 and the fault state: live tuning refuses a saturation whose lower limit would be above
+/// its upper limit, and a NaN input stops the model in its fault state, which the program
+/// reports over the tuning link.
+#[test]
+fn live_tuning_checks_limits_together_and_reports_a_fault() {
+    let m = parse_model(
+        r#"{"name":"lim","dt":0.005,"t_end":1,"target":{"board":"desktop","tuning":true},"blocks":[
+        {"id":"u","type":"inport","value":0.5},{"id":"sat","type":"saturation","lower":-1,"upper":1},{"id":"y","type":"outport"}],
+        "connections":[["u","sat"],["sat","y"]]}"#,
+    )
+    .unwrap();
+    let Some(d) = build(&m, "lim") else { return };
+    let info = TuningInfo::new(&m).unwrap();
+    let at = |name: &str| info.parameters.iter().position(|p| p.name() == name).unwrap();
+    let (lower, upper) = (at("sat.lower"), at("sat.upper"));
+    let (p_in, p_tune) = (free_port(), free_port());
+    let outputs = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let me = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut child = Command::new(d.join("lim"))
+        .args(["--quiet", "--duration", "30", "--in", &p_in.to_string(), "--tuning", &p_tune.to_string()])
+        .arg("--out")
+        .arg(outputs.local_addr().unwrap().to_string())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    receive_until(&outputs, Duration::from_secs(5), |data| data.len() == 16);
+    let tune = |text: &str| me.send_to(frame(text).as_bytes(), ("127.0.0.1", p_tune)).unwrap();
+    let answer = |want: char| -> String {
+        let data = receive_until(&me, Duration::from_secs(2), |data| std::str::from_utf8(data).ok().and_then(unframe).is_some_and(|t| t.starts_with(want)));
+        unframe(std::str::from_utf8(&data).unwrap()).unwrap().to_string()
+    };
+    let write = |k: usize, v: f64| tune(&format!("w{:08X}{k:04X}{:016X}", info.version, v.to_bits()));
+    tune("c0003");
+    answer('i');
+    write(lower, 5.0); // above the upper limit 1
+    assert_eq!(answer('e'), format!("e{lower:04X}"));
+    write(upper, 3.0);
+    answer('p');
+    write(lower, 2.0); // now in order
+    assert_eq!(answer('p'), format!("p{lower:04X}{:016X}", 2.0f64.to_bits()));
+    // a NaN input: the outport would be NaN, so the model stops in its fault state
+    me.send_to(&f64::NAN.to_le_bytes(), ("127.0.0.1", p_in)).unwrap();
+    let f = answer('f');
+    assert_eq!(&f[1..3], "01", "{f}");
+    tune("?");
+    answer('f');
+    child.kill().unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("fault 1"));
     std::fs::remove_dir_all(d).unwrap();
 }
 

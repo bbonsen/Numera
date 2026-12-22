@@ -555,6 +555,7 @@ impl Network {
                             // damped: halve the step until the residual goes down
                             let x0: Vec<f64> = slots.iter().map(|s| v[*s]).collect();
                             let mut alpha = 1.0;
+                            let mut finite = true;
                             loop {
                                 for (k, s) in slots.iter().enumerate() {
                                     v[*s] = x0[k] + alpha * r[k];
@@ -564,7 +565,16 @@ impl Network {
                                     fx = fy;
                                     break;
                                 }
+                                // a residual that stays NaN or infinite (a NaN input, say) ends
+                                // the solve as failed instead of halving for ever
+                                if alpha < 1e-8 {
+                                    finite = false;
+                                    break;
+                                }
                                 alpha *= 0.5;
+                            }
+                            if !finite {
+                                break;
                             }
                             if fx == 0.0 || slots.iter().enumerate().all(|(k, s)| (alpha * r[k]).abs() <= 1e-12 * (1.0 + v[*s].abs())) {
                                 ok = true;

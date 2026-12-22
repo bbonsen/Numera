@@ -20,6 +20,7 @@ pub mod ode;
 mod pdepe;
 pub mod realtime;
 pub mod script;
+pub mod sources;
 
 pub use codegen::{generate, generate_c, GeneratedCode};
 pub use engine::{simulate, simulate_observed, Compiled, SimResult, SimStats, STOPPED};
@@ -201,6 +202,76 @@ fn bus_struct(paths: &[&str], cols: &[&Vec<f64>]) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// The version of the model file format that this Numera writes (`"format_version"` in a
+/// `.nsim` file). Files without one are version 1, the format of Numera 0.5.
+pub const FORMAT_VERSION: u64 = 1;
+
+/// Refuse a model saved by a newer Numera, and bring an older one up to date (version 1 is
+/// the first, so there is nothing to migrate yet: this is where it would happen).
+pub fn check_format_version(json: &serde_json::Value) -> Result<(), String> {
+    match json.get("format_version") {
+        None => Ok(()),
+        Some(v) => match v.as_u64() {
+            Some(n) if n <= FORMAT_VERSION => Ok(()),
+            Some(n) => Err(format!(
+                "this model was saved by a newer Numera (file format version {n}; this Numera reads versions up to {FORMAT_VERSION}): update Numera to open it"
+            )),
+            None => Err(format!("`format_version` must be a whole number, not {v}")),
+        },
+    }
+}
+
+/// Keys that the editor writes and the simulator does not read.
+const EDITOR_KEYS: &[&str] = &["notes", "format_version"];
+
+/// Warnings for the keys of a model and its blocks that Numera does not know (a misspelled
+/// `"uper"` is otherwise ignored without a word): `block i: unknown key "uper"`. A key counts
+/// as known when giving it a value of the wrong kind changes what the block reads.
+pub fn unknown_keys(json: &serde_json::Value) -> Vec<String> {
+    use serde_json::{json, Value as J};
+    let probe = json!({ "\u{0}probe": true });
+    let mut out = Vec::new();
+    // the model's own keys
+    if let Some(obj) = json.as_object() {
+        let base = json!({ "name": "m", "t_end": 1, "blocks": [], "connections": [] });
+        let outcome = |m: &J| serde_json::from_value::<Model>(m.clone()).map_err(|e| e.to_string());
+        let plain = outcome(&base);
+        for k in obj.keys().filter(|k| !EDITOR_KEYS.contains(&k.as_str()) && base.get(k.as_str()).is_none()) {
+            let mut m = base.clone();
+            m[k.as_str()] = probe.clone();
+            if outcome(&m) == plain {
+                out.push(format!("model: unknown key \"{k}\""));
+            }
+        }
+    }
+    fn blocks(list: &J, path: &str, probe: &J, out: &mut Vec<String>) {
+        for b in list.as_array().into_iter().flatten() {
+            let (Some(obj), Some(id), Some(ty)) = (b.as_object(), b.get("id").and_then(J::as_str), b.get("type").and_then(J::as_str)) else { continue };
+            let at = format!("{path}{id}");
+            if ty == library::INSTANCE_TYPE || physical::is_component(ty) {
+                continue; // parameters of their own, checked where they are defined
+            }
+            let base = serde_json::json!({ "id": id, "type": ty });
+            let outcome = |m: &J| serde_json::from_value::<Block>(m.clone()).map_err(|e| e.to_string());
+            let plain = outcome(&base);
+            for k in obj.keys().filter(|k| !matches!(k.as_str(), "id" | "type") && !EDITOR_KEYS.contains(&k.as_str())) {
+                let mut m = base.clone();
+                m[k.as_str()] = probe.clone();
+                if outcome(&m) == plain {
+                    out.push(format!("block {at}: unknown key \"{k}\""));
+                }
+            }
+            if let Some(inner) = b.get("blocks") {
+                blocks(inner, &format!("{at}/"), probe, out);
+            }
+        }
+    }
+    if let Some(list) = json.get("blocks") {
+        blocks(list, "", &probe, &mut out);
+    }
+    out
+}
+
 /// Parse a model from JSON text. Parameters written as expressions (see [`prepare_model`])
 /// are evaluated in a fresh interpreter.
 pub fn parse_model(json: &str) -> Result<Model, String> {
@@ -232,7 +303,7 @@ const TEXT_KEYS: &[&str] = &[
     "distribution", "control", "trigger", "conditions", "names", "select", "signal", "side",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
-const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes", "links"];
+const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes", "links", "format_version"];
 
 /// Turn a model as written (JSON) into a [`Model`]:
 ///
@@ -263,6 +334,7 @@ pub fn prepare_model_structure(json: &serde_json::Value, base: Option<&std::path
 }
 
 fn prepare(json: &serde_json::Value, it: Option<&mut Interpreter>, base: Option<&std::path::Path>, libs: &library::Libraries, structural: bool) -> Result<(Model, Vec<String>), String> {
+    check_format_version(json)?;
     let mut v = json.clone();
     if library::uses_libraries(&v) {
         library::link(&mut v, libs);
