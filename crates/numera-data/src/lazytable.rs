@@ -332,7 +332,7 @@ impl LazyTable {
             }
             let t = out.unwrap_or_else(|| {
                 let s = self.schema();
-                Table { names: s.names.clone(), cols: s.names.iter().map(|_| Column::Num(vec![])).collect() }
+                Table { names: s.names.clone(), cols: s.names.iter().map(|_| Column::Num(vec![])).collect(), units: Default::default() }
             });
             return Ok((Some(t), 0));
         };
@@ -738,7 +738,7 @@ impl Agg {
     }
 
     fn finish(self) -> Result<Table> {
-        let keys = self.keys.unwrap_or_else(|| Table { names: self.by.clone(), cols: self.by.iter().map(|_| Column::Num(vec![])).collect() });
+        let keys = self.keys.unwrap_or_else(|| Table { names: self.by.clone(), cols: self.by.iter().map(|_| Column::Num(vec![])).collect(), units: Default::default() });
         let mut names = keys.names.clone();
         let mut cols = keys.cols.clone();
         names.push("GroupCount".into());

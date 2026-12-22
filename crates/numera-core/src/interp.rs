@@ -1149,6 +1149,8 @@ impl Interpreter {
                                 self.call_anon_operand(&f, a)?
                             }
                             Some(_) => Operand::from(self.eval_expr(e)?),
+                            // builtins that see their arguments' names take the general path
+                            None if WANTS_INPUT_NAMES.contains(&name.as_str()) => Operand::from(self.eval_expr(e)?),
                             None => {
                                 let a = self.eval_args(args)?;
                                 let mut out = self.call_named(name, a, 1)?;
