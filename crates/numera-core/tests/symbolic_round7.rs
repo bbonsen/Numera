@@ -22,6 +22,8 @@ fn number(it: &mut Interpreter, src: &str) -> f64 {
 
 #[test]
 fn new_integrals_differentiate_back() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     let mut it = Interpreter::new();
     for f in [
         "asin(x)^2",
@@ -45,6 +47,8 @@ fn new_integrals_differentiate_back() {
 
 #[test]
 fn proofs_with_inverse_trigonometric_functions() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     let mut it = Interpreter::new();
     shown(&mut it, "syms x");
     for f in ["asin(x)/x", "asin(x)/(1 + x^2)", "atan(x)/x", "atan(x)^2", "atan(exp(x))", "atan(x)*exp(x)"] {
@@ -55,6 +59,8 @@ fn proofs_with_inverse_trigonometric_functions() {
 
 #[test]
 fn rational_functions_get_exact_root_sums() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     let mut it = Interpreter::new();
     let out = shown(&mut it, "syms x; F = int(x/(x^4 + x + 1), x)");
     assert!(out.contains("rootsum(") && !out.contains('.'), "{out}");

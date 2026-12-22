@@ -30,8 +30,9 @@
 //! solutions, numeric constants other than `π` in a proof (`e^10`, `log 3`, floats:
 //! antiderivatives only), `atan` monomials together with trigonometric ones
 //! (antiderivatives only), and algebraic functions (`sqrt(x)`, `x^(1/3)`), which are not
-//! part of the tower at all, except `asin(u)`, `acos(u)` and `√(κ·(1 − u²))` for a linear
-//! `u`: the substitution `u = sin θ` ([`ArcSine`]) turns them into a trigonometric tower.
+//! part of the tower at all, except `asin(u)`, `acos(u)` and square roots of quadratics:
+//! a substitution ([`Subst`]: `u = sin θ`, Euler's `u = (t ∓ 1/t)/2`, or `v = u(x)` for
+//! a nonlinear `asin` argument) puts them in the tower.
 //! In such a tower, pairs of complex residues and root sums get real forms through
 //! `Re Σ α·log v_α = ½·Σ α·log(v_α·σv_α)`. With symbolic parameters a proof holds for generic values of them; it
 //! lists the parameter expressions it needs to be nonzero: those it divided by, the
@@ -119,6 +120,17 @@ fn ivar() -> Option<usize> {
 const MAX_WORK: u64 = 300_000;
 /// Wall-clock limit for one integral.
 const MAX_TIME: std::time::Duration = std::time::Duration::from_millis(600);
+thread_local! {
+    /// A factor on [`MAX_TIME`]; 0 means no clock at all (see [`set_time_scale`]).
+    static TIME_SCALE: Cell<u32> = const { Cell::new(1) };
+}
+
+/// For tests: a factor on the time limit of [`risch`] in this thread, or 0 for none, so
+/// the answer depends only on the work and size budgets, not on the machine's load
+/// (the clock limit stays for interactive use, where a hard case must not hang).
+pub fn set_time_scale(scale: u32) {
+    TIME_SCALE.with(|t| t.set(scale));
+}
 fn spend() {
     WORK.with(|w| {
         let n = w.get() + 1;
@@ -910,6 +922,9 @@ struct Ctx {
     /// Real expressions for levels built on trigonometric ones (`log(cos x)` instead of
     /// its form in `e^(i·x)`), filled in by [`Ctx::real_int_expr`].
     real: std::cell::RefCell<Vec<Option<Expr>>>,
+    /// The constants `c` of arctangents that are not new monomials, `atan(tan x) = x + c`
+    /// (`c` is constant between the jumps): the symbol and its value as an expression.
+    consts: Vec<(Expr, Expr)>,
 }
 
 enum Fail {
@@ -1333,6 +1348,7 @@ impl Ctx {
             params: params.to_vec(),
             kmap: Vec::new(),
             real: std::cell::RefCell::new(Vec::new()),
+            consts: Vec::new(),
         };
         for k in ks {
             let new_t = R::var(lv(c.levs.len()));
@@ -1396,6 +1412,7 @@ impl Ctx {
                         }
                     }
                 }
+                Node::Fun(Func::Atan, u) if c.atan_of_trig(k, u).is_some() => {}
                 Node::Fun(Func::Atan, u) => {
                     let a = c.conv(u).ok_or(Fail::Unsupported)?;
                     let dt = c.d(&a).div(&R::one().add(&a.mul(&a)));
@@ -1414,6 +1431,52 @@ impl Ctx {
         let f = c.conv(e).ok_or(Fail::Unsupported)?;
         c.f = f.clone();
         Ok((c, f))
+    }
+
+    /// `atan(u)` for `u` in a trigonometric tower with `(1 + i·u)/(1 − i·u) = κ·Π t_j^(n_j)`
+    /// (`t_j = e^(i·v_j)`, `κ` constant): `atan(u) = Σ n_j·v_j/2 + c` with `c` constant
+    /// between the jumps of `u` (`atan(tan x) = x + c`). `c` is a new constant (a symbol
+    /// standing for `atan(u) − Σ n_j·v_j/2`); records the value in `kmap`.
+    fn atan_of_trig(&mut self, k: &Expr, u: &Expr) -> Option<()> {
+        let iv = ivar()?;
+        let a = self.conv(u)?;
+        let i = R::var(iv);
+        let num = R::one().add(&i.mul(&a));
+        let den = R::one().sub(&i.mul(&a));
+        if num.is_zero() || den.is_zero() {
+            return None;
+        }
+        let r = num.div(&den);
+        let trig: Vec<(usize, R, R)> = self
+            .levs
+            .iter()
+            .enumerate()
+            .filter_map(|(j, l)| match (&l.kind, &l.trig) {
+                (Kind::Exp(ap), Some(v)) => Some((j, ap.clone(), v.clone())),
+                _ => None,
+            })
+            .collect();
+        if trig.is_empty() {
+            return None;
+        }
+        let basis: Vec<R> = trig.iter().map(|(_, ap, _)| ap.clone()).collect();
+        let qs = self.qspan(&self.d(&r).div(&r), &basis)??;
+        let mut rest = r;
+        let mut val = R::zero();
+        for (q, (j, _, v)) in qs.iter().zip(&trig) {
+            let n = q.as_integer()?;
+            rest = rest.div(&R::var(lv(*j)).powi(n as i64));
+            val = val.add(&v.scale(&Num::rat(n, 2)));
+        }
+        if !self.is_const(&rest) {
+            return None;
+        }
+        let sym = Expr::sym(&format!("%risch_c{}", self.consts.len()));
+        let value = Expr::fun(Func::Atan, self.re_expr(&a)?) - self.re_expr(&val)?;
+        val = val.add(&self.param(&sym));
+        self.consts.push((sym, value));
+        self.kmap.push((k.clone(), val));
+        Some(())
     }
 
     /// `e^u` (with `a` = `u` in the field): a new exponential level, or the value of a
@@ -1578,7 +1641,11 @@ impl Ctx {
         for (pi, g) in parts {
             match self.integrate(&g, k) {
                 Yes(i) => out.absorb(self.scale_int(i, &pi)),
-                No => nos += 1,
+                No => {
+                    // the non-elementary part counts only where its coefficient is nonzero
+                    CONDS.with(|c| c.borrow_mut().push(pi.n.clone()));
+                    nos += 1;
+                }
                 Out::Unknown => return Out::Unknown,
             }
         }
@@ -2720,83 +2787,120 @@ fn kernels(e: &Expr, x: &Expr, out: &mut Vec<Expr>) {
 pub fn risch(e: &Expr, x: &Expr) -> Verdict {
     WORK.with(|w| w.set(0));
     BROKEN.with(|b| b.set(false));
-    let deadline = std::time::Instant::now() + MAX_TIME;
-    DEADLINE.with(|d| d.set(Some(deadline)));
-    let outer = mpoly::set_deadline(Some(deadline + MAX_TIME / 4));
-    let v = match prep(e, x).is_none().then(|| arcsine_subst(e, x)).flatten() {
-        Some(sub) => sub.verdict(e, x),
-        None => risch_inner(e, x),
-    };
+    let scale = TIME_SCALE.with(|t| t.get());
+    let limit = MAX_TIME * scale;
+    let deadline = (scale > 0).then(|| std::time::Instant::now() + limit);
+    DEADLINE.with(|d| d.set(deadline));
+    let outer = mpoly::deadline();
+    if let Some(d) = deadline {
+        mpoly::set_deadline(Some(d + limit / 4));
+    }
+    let v = dispatch(e, x, 0);
     mpoly::set_deadline(outer);
     DEADLINE.with(|d| d.set(None));
     v
 }
 
-/// The substitution `u = sin θ` for an integrand in `asin(u)`, `acos(u)` and powers of
-/// `√(κ·(1 − u²))` with `u = a·x + b` linear: `∫ f dx = ∫ f(x(θ))·cos θ/a dθ`, an
-/// integrand in `θ` and trigonometric functions of it. Elementary in `x` exactly when
-/// elementary in `θ` (`θ = asin u` is elementary), so a proof carries over.
-struct ArcSine {
-    /// The integrand in `θ`.
-    g: Expr,
-    theta: Expr,
-    u: Expr,
-    /// The integrand has `acos` and no `asin`: the answer is written with `acos`.
-    acos: bool,
+/// Which square root an integrand has, with `u` linear in `x`: `√(1 − u²)` (`u = sin θ`),
+/// `√(1 + u²)` (`u = (t − 1/t)/2`, `t = e^asinh u`) or `√(u² − 1)` (`u = (t + 1/t)/2`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Radical {
+    Sin,
+    Sinh,
+    Cosh,
 }
-impl ArcSine {
-    fn verdict(&self, f: &Expr, x: &Expr) -> Verdict {
-        match risch_inner(&self.g, &self.theta) {
+
+/// A change of variable after which the integrand is in the transcendental tower: `g`
+/// in the new variable `var`, with `∫ f dx = ∫ g d var`. Each one here is invertible by
+/// elementary (or algebraic) functions, so `∫ f` is elementary exactly when `∫ g` is, and
+/// a proof carries over. The answer goes back through `back` (after a trigonometric
+/// expansion when `expand`) and is checked numerically.
+struct Subst {
+    g: Expr,
+    var: Expr,
+    back: Vec<(Expr, Expr)>,
+    expand: bool,
+}
+impl Subst {
+    fn verdict(&self, f: &Expr, x: &Expr, depth: usize) -> Verdict {
+        match dispatch(&self.g, &self.var, depth + 1) {
             Verdict::Found(big_g) => {
-                // back: sin θ = u, cos θ = √(1 − u²) (θ ∈ [−π/2, π/2]), θ = asin u
-                let ex = crate::algebra::expand(&big_g);
-                let th = &self.theta;
-                let c = (Expr::one() - self.u.powi(2)).sqrt();
-                let pairs = [
-                    (Expr::fun(Func::Sin, th.clone()), self.u.clone()),
-                    (Expr::fun(Func::Cos, th.clone()), c),
-                    (th.clone(), if self.acos { Expr::pi() / Expr::int(2) - Expr::fun(Func::Acos, self.u.clone()) } else { Expr::fun(Func::Asin, self.u.clone()) }),
-                ];
-                let big_f = crate::algebra::subs_many(&ex, &pairs);
-                if !big_f.free_of(th) || crate::check::antiderivative(f, &big_f, x) != Some(true) {
-                    trace("the substitution u = sin θ gave an answer that does not check");
-                    return Verdict::Unknown;
+                let ex = if self.expand { crate::algebra::expand(&big_g) } else { big_g };
+                let big_f = crate::algebra::subs_many(&ex, &self.back);
+                let mut cands = Vec::new();
+                if !self.expand {
+                    // tidy: (u + root)^k·… expanded, with root² = 1 ± u², when shorter
+                    let tidy = crate::algebra::expand_poly(&big_f);
+                    if tidy.to_string().len() < big_f.to_string().len() {
+                        cands.push(tidy);
+                    }
                 }
-                Verdict::Found(big_f)
+                cands.push(big_f);
+                // without the 1/t = u − root rule (the last pair is t itself)
+                if self.back.len() > 2 {
+                    let plain = [self.back[0].clone(), self.back[self.back.len() - 1].clone()];
+                    cands.push(crate::algebra::subs_many(&ex, &plain));
+                }
+                match cands.into_iter().find(|c| c.free_of(&self.var) && crate::check::antiderivative(f, c, x) == Some(true)) {
+                    Some(c) => Verdict::Found(c),
+                    None => {
+                        trace("a substitution gave an answer that does not check");
+                        Verdict::Unknown
+                    }
+                }
             }
             v => v,
         }
     }
 }
 
-/// [`ArcSine`] for `f`, if it applies.
-fn arcsine_subst(f: &Expr, x: &Expr) -> Option<ArcSine> {
+/// The Risch algorithm on `e`, or on `e` after a substitution ([`Subst`]) that puts it in
+/// the tower.
+fn dispatch(e: &Expr, x: &Expr, depth: usize) -> Verdict {
+    if prep(e, x).is_some() || depth > 2 {
+        return risch_inner(e, x);
+    }
+    if let Some(s) = radical_subst(e, x).or_else(|| inner_subst(e, x)) {
+        return s.verdict(e, x, depth);
+    }
+    risch_inner(e, x)
+}
+
+fn has_fun(e: &Expr, fun: Func) -> bool {
+    matches!(e.node(), Node::Fun(g, _) if *g == fun) || e.args().iter().any(|a| has_fun(a, fun))
+}
+
+/// [`Subst`] for `asin(u)`, `acos(u)` and powers of `√(κ·(1 − u²))`, `√(κ·(1 + u²))` or
+/// `√(κ·(u² − 1))` (`κ > 0`, `u` linear in `x`; `u` read from the `asin`/`acos` argument
+/// or from the quadratic under the root).
+fn radical_subst(f: &Expr, x: &Expr) -> Option<Subst> {
     use crate::algebra::{cancel, subs};
     use crate::calculus::diff;
-    // u: the argument of asin/acos, else from √(c0 + c1·x + c2·x²) with c2 < 0
     let mut args = Vec::new();
     let mut bases = Vec::new();
     collect_arcsine(f, x, &mut args, &mut bases)?;
-    fn has(e: &Expr, fun: Func) -> bool {
-        matches!(e.node(), Node::Fun(g, _) if *g == fun) || e.args().iter().any(|a| has(a, fun))
-    }
     let zero = Expr::zero();
-    let u = match args.first() {
-        Some(u) => u.clone(),
+    let (u, kind) = match args.first() {
+        Some(u) => (u.clone(), Radical::Sin),
         None => {
             let w = bases.first()?;
             let at0 = |e: &Expr| subs(e, x, &zero).as_num();
             let d1 = diff(w, x);
             let (c0, c1, c2) = (at0(w)?, at0(&d1)?, at0(&diff(&d1, x))?.div(Num::int(2)));
-            if !c2.is_negative() || !cancel(&(w.clone() - Expr::num(c0.clone()) - Expr::num(c1.clone()) * x.clone() - Expr::num(c2.clone()) * x.powi(2))).is_zero() {
+            if c2.is_zero() || !cancel(&(w.clone() - Expr::num(c0.clone()) - Expr::num(c1.clone()) * x.clone() - Expr::num(c2.clone()) * x.powi(2))).is_zero() {
                 return None;
             }
-            // w = −c2·(r² − (x + c1/(2c2))²), r² = (c1² − 4·c0·c2)/(4·c2²)
+            // w = c2·((x + h)² − r²), h = c1/(2c2), r² = (c1² − 4·c0·c2)/(4·c2²)
             let r2 = c1.mul(&c1).sub(c0.mul(&c2).mul(Num::int(4))).div(c2.mul(&c2).mul(Num::int(4)));
-            if !r2.is_positive() {
-                return None;
-            }
-            (x.clone() + Expr::num(c1.div(c2.mul(Num::int(2))))) / Expr::num(r2).sqrt()
+            let xh = x.clone() + Expr::num(c1.div(c2.mul(Num::int(2))));
+            let kind = match (c2.is_negative(), r2.is_positive(), r2.is_zero()) {
+                (_, _, true) => return None,
+                (true, true, _) => Radical::Sin,
+                (true, false, _) => return None,
+                (false, true, _) => Radical::Cosh,
+                (false, false, _) => Radical::Sinh,
+            };
+            (xh / Expr::num(if r2.is_positive() { r2 } else { r2.neg() }).sqrt(), kind)
         }
     };
     if args.iter().any(|a| !cancel(&(a.clone() - u.clone())).is_zero()) {
@@ -2810,20 +2914,54 @@ fn arcsine_subst(f: &Expr, x: &Expr) -> Option<ArcSine> {
     if !b.free_of(x) {
         return None;
     }
-    let one_minus = Expr::one() - u.powi(2);
-    let theta = Expr::sym("%risch_theta");
-    let (st, ct) = (Expr::fun(Func::Sin, theta.clone()), Expr::fun(Func::Cos, theta.clone()));
+    let u2 = u.powi(2);
+    let under = match kind {
+        Radical::Sin => Expr::one() - u2,
+        Radical::Sinh => Expr::one() + u2,
+        Radical::Cosh => u2 - Expr::one(),
+    };
     let mut kappas = Vec::new();
     for w in &bases {
-        let k = cancel(&(w.clone() / one_minus.clone()));
+        let k = cancel(&(w.clone() / under.clone()));
         if !k.as_num().is_some_and(|k| k.is_positive() && k.is_exact()) {
             return None;
         }
         kappas.push((w.clone(), k));
     }
-    let xs = (st.clone() - b) / a.clone();
-    let g = arcsine_map(f, x, &kappas, &theta, &xs)? * ct / a;
-    Some(ArcSine { g, theta, u, acos: has(f, Func::Acos) && !has(f, Func::Asin) })
+    let half = |e: Expr| e / Expr::int(2);
+    let root = under.sqrt();
+    let (var, us, rad, du, fa, back, expand) = match kind {
+        Radical::Sin => {
+            let th = Expr::sym("%risch_theta");
+            let (st, ct) = (Expr::fun(Func::Sin, th.clone()), Expr::fun(Func::Cos, th.clone()));
+            let acos = has_fun(f, Func::Acos) && !has_fun(f, Func::Asin);
+            let th_back = if acos { half(Expr::pi()) - Expr::fun(Func::Acos, u.clone()) } else { Expr::fun(Func::Asin, u.clone()) };
+            let back = vec![(st.clone(), u.clone()), (ct.clone(), root), (th.clone(), th_back)];
+            let fa = (th.clone(), half(Expr::pi()) - th.clone());
+            (th, st, ct.clone(), ct, fa, back, true)
+        }
+        _ => {
+            // u = (t ∓ 1/t)/2, the root (t ± 1/t)/2, t = u + root
+            let t = Expr::sym("%risch_t");
+            let ti = Expr::one() / t.clone();
+            let s = if kind == Radical::Sinh { Expr::one() } else { Expr::int(-1) };
+            let us = half(t.clone() - s.clone() * ti.clone());
+            let rad = half(t.clone() + s.clone() * ti.clone());
+            let du = half(Expr::one() + s * ti.powi(2));
+            let tb = u.clone() + root.clone();
+            // 1/t = u − root: powers of t and 1/t expand to polynomials in u and the root
+            let mut back = vec![(t.clone().log(), tb.clone().log())];
+            for k in 1..=12 {
+                back.push((t.powi(-k), (u.clone() - root.clone()).powi(k)));
+            }
+            back.push((t.clone(), tb));
+            (t.clone(), us, rad, du, (t.clone(), t), back, false)
+        }
+    };
+    let xs = (us - b) / a.clone();
+    let m = Map { x, kappas: &kappas, rad: &rad, asin: &fa.0, acos: &fa.1, xs: &xs };
+    let g = m.map(f)? * du / a;
+    Some(Subst { g, var, back, expand })
 }
 
 /// The arguments of `asin`/`acos` and the bases of half-integer powers in `f` (`None`
@@ -2859,25 +2997,78 @@ fn collect_arcsine(f: &Expr, x: &Expr, args: &mut Vec<Expr>, bases: &mut Vec<Exp
     (!args.is_empty() || !bases.is_empty()).then_some(())
 }
 
-fn arcsine_map(e: &Expr, x: &Expr, kappas: &[(Expr, Expr)], theta: &Expr, xs: &Expr) -> Option<Expr> {
-    if e.free_of(x) {
-        return Some(e.clone());
-    }
-    if e == x {
-        return Some(xs.clone());
-    }
-    let ct = Expr::fun(Func::Cos, theta.clone());
-    Some(match e.node() {
-        Node::Fun(Func::Asin, _) => theta.clone(),
-        Node::Fun(Func::Acos, _) => Expr::pi() / Expr::int(2) - theta.clone(),
-        Node::Pow(b, k) if !k.is_integer() && kappas.iter().any(|(w, _)| w == b) => {
-            // (κ·cos²θ)^(n/2) = κ^(n/2)·cos^n θ
-            let kap = &kappas.iter().find(|(w, _)| w == b)?.1;
-            let n = k.as_num()?.mul(Num::int(2)).as_integer()?;
-            Expr::pow(kap.clone(), k.clone()) * ct.powi(n)
+/// The integrand of a [`radical_subst`] in the new variable.
+struct Map<'a> {
+    x: &'a Expr,
+    kappas: &'a [(Expr, Expr)],
+    /// The square root `√(1 ∓ u²)` in the new variable.
+    rad: &'a Expr,
+    asin: &'a Expr,
+    acos: &'a Expr,
+    xs: &'a Expr,
+}
+impl Map<'_> {
+    fn map(&self, e: &Expr) -> Option<Expr> {
+        if e.free_of(self.x) {
+            return Some(e.clone());
         }
-        _ => e.with_args(e.args().iter().map(|a| arcsine_map(a, x, kappas, theta, xs)).collect::<Option<_>>()?),
-    })
+        if e == self.x {
+            return Some(self.xs.clone());
+        }
+        Some(match e.node() {
+            Node::Fun(Func::Asin, _) => self.asin.clone(),
+            Node::Fun(Func::Acos, _) => self.acos.clone(),
+            Node::Pow(b, k) if !k.is_integer() && self.kappas.iter().any(|(w, _)| w == b) => {
+                // (κ·rad²)^(n/2) = κ^(n/2)·rad^n
+                let kap = &self.kappas.iter().find(|(w, _)| w == b)?.1;
+                let n = k.as_num()?.mul(Num::int(2)).as_integer()?;
+                Expr::pow(kap.clone(), k.clone()) * self.rad.powi(n)
+            }
+            _ => e.with_args(e.args().iter().map(|a| self.map(a)).collect::<Option<_>>()?),
+        })
+    }
+}
+
+/// `v = u(x)` for an `asin`/`acos` of a rational function `u` that is not linear:
+/// `∫ f dx = ∫ h(v) dv` with `h = f/u'` written in `v` alone (`asin(x^2)·x`). `x` is an
+/// algebraic function of `v`, so `∫ f` is elementary exactly when `∫ h` is.
+fn inner_subst(f: &Expr, x: &Expr) -> Option<Subst> {
+    use crate::algebra::{cancel, subs, subs_power};
+    fn rational(e: &Expr, x: &Expr) -> bool {
+        e.free_of(x)
+            || match e.node() {
+                Node::Sym(_) => true,
+                Node::Add(v) | Node::Mul(v) => v.iter().all(|t| rational(t, x)),
+                Node::Pow(b, k) => k.is_integer() && rational(b, x),
+                _ => false,
+            }
+    }
+    let mut args = Vec::new();
+    let mut bases = Vec::new();
+    collect_arcsine(f, x, &mut args, &mut bases)?;
+    let u = args.into_iter().find(|u| rational(u, x) && !crate::calculus::diff(u, x).free_of(x))?;
+    let du = crate::calculus::diff(&u, x);
+    let v = Expr::sym("%risch_v");
+    let in_v = |h: &Expr| {
+        let mut hv = subs(h, &u, &v);
+        // u = x^k: every power of x that is a multiple of k
+        if !hv.free_of(x) && matches!(u.node(), Node::Pow(b, _) if b == x) {
+            hv = subs_power(&hv, &u, &v);
+        }
+        hv.free_of(x).then_some(hv)
+    };
+    let h = f.clone() / du.clone();
+    // cancel only a small quotient (it can be slow)
+    let hv = in_v(&h).or_else(|| (h.to_string().len() < 120 && !h.contains(&Expr::e())).then(|| in_v(&cancel(&h))).flatten())?;
+    // a numeric check that h(u(x))·u'(x) = f
+    for p in [0.31, 0.57] {
+        let at = |e: &Expr| crate::check::value_at(e, x, crate::eval::Complex::real(p));
+        let (l, r) = (at(&(subs(&hv, &v, &u) * du.clone()))?, at(f)?);
+        if l.sub(r).abs() > 1e-9 * (1.0 + r.abs()) {
+            return None;
+        }
+    }
+    Some(Subst { g: hv, var: v, back: vec![(Expr::sym("%risch_v"), u)], expand: false })
 }
 
 fn risch_inner(e: &Expr, x: &Expr) -> Verdict {
@@ -2921,13 +3112,27 @@ fn risch_tower(p: &Expr, x: &Expr, params: &[Expr]) -> Verdict {
     }
     match out {
         Yes(i) => match ctx.real_int_expr(&i) {
-            Some(g) if !g.contains(&Expr::sym(I_NAME)) => Verdict::Found(g),
+            Some(g) if !g.contains(&Expr::sym(I_NAME)) => {
+                // with the constant c of atan(tan x) = x + c the answer must hold at c = 0
+                // too: a term such as −1/c is a constant for c ≠ 0 only
+                let at_zero: Vec<(Expr, Expr)> = ctx.consts.iter().map(|(c, _)| (c.clone(), Expr::zero())).collect();
+                let g0 = crate::algebra::subs_many(&g, &at_zero);
+                let finite = [0.31, 0.77, 1.43].iter().all(|&p| {
+                    crate::check::value_at(&g0, x, crate::eval::Complex::real(p)).is_some_and(|v| v.re.is_finite() && v.im.is_finite())
+                });
+                if !ctx.consts.is_empty() && !finite {
+                    trace("an answer that fails where the constant of an arctangent is 0");
+                    return Verdict::Unknown;
+                }
+                Verdict::Found(crate::algebra::subs_many(&g, &ctx.consts))
+            }
             _ => {
                 trace("no real form for the antiderivative");
                 Verdict::Unknown
             }
         },
-        No if !exhausted() => ctx.proof(),
+        No if !exhausted() && ctx.consts.is_empty() => ctx.proof(),
+        No if !exhausted() => ctx.proof_with_constant(&f, top),
         _ => Verdict::Unknown,
     }
 }
@@ -3016,6 +3221,33 @@ impl Ctx {
         out
     }
 
+    /// A proof with the constant `c` of `atan(tan x) = x + c`, which takes the values
+    /// `c = 0` and nonzero multiples of `π` on different intervals: with `f = A + c·B`, `f`
+    /// has no elementary integral for any `c` when `∫ A` has none and `∫ B` is elementary.
+    fn proof_with_constant(&self, f: &R, top: usize) -> Verdict {
+        if self.consts.len() != 1 {
+            return Verdict::Unknown;
+        }
+        let Some(j) = self.params.iter().position(|p| *p == self.consts[0].0) else { return Verdict::Unknown };
+        let v = PV + j;
+        let a = subst(f, v, &R::zero());
+        let b = subst(f, v, &R::one()).sub(&a);
+        if subst(f, v, &R::int(2)) != a.add(&b.scale(&Num::int(2))) {
+            return Verdict::Unknown;
+        }
+        CONDS.with(|c| c.borrow_mut().clear());
+        if !matches!(self.integrate(&a, top), No) {
+            return Verdict::Unknown;
+        }
+        let conds = CONDS.with(|c| c.borrow().clone());
+        let elementary_b = matches!(self.integrate(&b, top), Yes(_));
+        CONDS.with(|c| *c.borrow_mut() = conds);
+        if !elementary_b || exhausted() || BROKEN.with(|b| b.get()) {
+            return Verdict::Unknown;
+        }
+        self.proof()
+    }
+
     /// A proof's verdict: towers of exp and log (and trigonometric functions) over `ℚ(x)`,
     /// with `π` and symbols as constants (symbols: for generic values, with the
     /// conditions it divided by).
@@ -3035,8 +3267,9 @@ impl Ctx {
         for c in cands {
             let mut vs = Vec::new();
             p_vars(&c, &mut vs);
-            // a nonzero polynomial in π alone is not zero
-            if vs.iter().all(|&v| matches!(self.params[v - PV].node(), Node::Const(Const::Pi))) {
+            // a nonzero polynomial in π and i alone (reduced by i² = −1) is not zero
+            let known = |v: usize| matches!(self.params[v - PV].node(), Node::Const(Const::Pi)) || ivar() == Some(v);
+            if vs.iter().all(|&v| known(v)) {
                 continue;
             }
             let e = crate::poly::factor(&self.p_expr(&c));
@@ -3045,10 +3278,14 @@ impl Ctx {
                     Node::Pow(b, k) if k.as_num().is_some_and(|n| n.is_integer() && n.is_positive()) => b.clone(),
                     _ => f,
                 };
-                if !f.symbols().is_empty() && !conds.contains(&f) {
+                if !f.symbols().is_empty() && f != Expr::sym(I_NAME) && !conds.contains(&f) {
                     conds.push(f);
                 }
             }
+        }
+        // the constant of atan(tan x) = x + c takes values the proof cannot exclude
+        if conds.iter().any(|c| self.consts.iter().any(|(s, _)| c.contains(s))) {
+            return Verdict::Unknown;
         }
         Verdict::NonElementary(conds)
     }
@@ -3062,6 +3299,7 @@ mod tests {
         Expr::sym("x")
     }
     fn found(e: Expr) -> Expr {
+        set_time_scale(0);
         match risch(&e, &x()) {
             Verdict::Found(f) => {
                 assert_eq!(crate::check::antiderivative(&e, &f, &x()), Some(true), "{e}: {f}");
@@ -3071,12 +3309,14 @@ mod tests {
         }
     }
     fn none(e: Expr) {
+        set_time_scale(0);
         let v = risch(&e, &x());
         assert!(matches!(v, Verdict::NonElementary(_)), "{e}: {v:?}");
     }
 
     #[test]
     fn rational_functions() {
+        set_time_scale(0);
         found(Expr::one() / (x().powi(2) - Expr::int(2)));
         found(x() / (x().powi(2) + Expr::one()));
         found((x().powi(3) + Expr::one()) / (x().powi(2) - Expr::one()).powi(2));
@@ -3085,6 +3325,7 @@ mod tests {
 
     #[test]
     fn logarithms() {
+        set_time_scale(0);
         let l = x().log();
         found(l.clone());
         found(l.powi(3));
@@ -3098,6 +3339,7 @@ mod tests {
 
     #[test]
     fn exponentials() {
+        set_time_scale(0);
         let ex = x().exp();
         found(x() * ex.clone());
         found(ex.clone() / (Expr::one() + ex.clone()));
@@ -3111,6 +3353,7 @@ mod tests {
 
     #[test]
     fn mixed_towers() {
+        set_time_scale(0);
         let (ex, l) = (x().exp(), x().log());
         found(ex.clone() * l.clone() + ex.clone() / x());
         found((Expr::one() - l.clone()) / l.powi(2));
@@ -3128,6 +3371,7 @@ mod tests {
 
     #[test]
     fn trigonometric_functions() {
+        set_time_scale(0);
         let (s, c, ex) = (sin(x()), cos(x()), x().exp());
         found(x() * c.clone());
         found(Expr::fun(Func::Tan, x()));
@@ -3151,6 +3395,7 @@ mod tests {
 
     #[test]
     fn fractional_exponentials() {
+        set_time_scale(0);
         let half = (x() / Expr::int(2)).exp();
         found(half.clone() / (Expr::one() + x().exp()));
         found(half.clone() * x() * (x() / Expr::int(3)).exp());
@@ -3159,6 +3404,7 @@ mod tests {
 
     #[test]
     fn symbolic_parameters() {
+        set_time_scale(0);
         let a = Expr::sym("a");
         let proof = |e: Expr| match risch(&e, &x()) {
             Verdict::NonElementary(c) => c,
@@ -3173,6 +3419,7 @@ mod tests {
 
     #[test]
     fn root_sums() {
+        set_time_scale(0);
         let ex = x().exp();
         let cubic = |t: Expr| t.powi(3) + t + Expr::one();
         for f in [
@@ -3191,6 +3438,7 @@ mod tests {
     /// trigonometric functions, with real answers.
     #[test]
     fn trigonometric_residues() {
+        set_time_scale(0);
         let real = |f: Expr| {
             let g = found(f);
             assert!(!g.contains(&Expr::sym(I_NAME)), "{g}");
@@ -3211,6 +3459,7 @@ mod tests {
     /// and proofs with arctangents.
     #[test]
     fn inverse_trigonometric_functions() {
+        set_time_scale(0);
         let asin = |e: Expr| Expr::fun(Func::Asin, e);
         let atan = |e: Expr| Expr::fun(Func::Atan, e);
         let s = (Expr::one() - x().powi(2)).sqrt();
@@ -3233,10 +3482,49 @@ mod tests {
         none(atan(x().exp()));
     }
 
+    /// Round 8: `√(u² ± 1)` and other quadratic radicals through `u = (t ∓ 1/t)/2`, and
+    /// `asin` of a nonlinear argument through `v = u(x)`.
+    #[test]
+    fn quadratic_radicals() {
+        set_time_scale(0);
+        let sq = |e: Expr| e.sqrt();
+        let x2 = x().powi(2);
+        let g = found(sq(x2.clone() + Expr::one()));
+        assert!(g.to_string().contains("log(x + sqrt(x^2 + 1))"), "{g}");
+        found(Expr::one() / sq(x2.clone() - Expr::one()));
+        found(x2.clone() / sq(x2.clone() + Expr::int(4)));
+        found(sq(x2.clone() + Expr::int(2) * x() + Expr::int(5)));
+        found(Expr::one() / (x() * sq(x2.clone() + Expr::one())));
+        found(x().powi(3) * sq(x2.clone() + Expr::one()));
+        found(Expr::one() / ((x() + Expr::one()) * sq(x2.clone() - Expr::one())));
+        none(x().exp() / sq(x2.clone() + Expr::one()));
+        none(x().log() / sq(x2.clone() + Expr::one()));
+        let asin2 = Expr::fun(Func::Asin, x2.clone());
+        found(asin2.clone() * x());
+        found(asin2.clone() * x() / sq(Expr::one() - x().powi(4)));
+        none(asin2 / x());
+    }
+
+    /// Round 8: `atan(tan x) = x + c` in a trigonometric tower, with proofs only when
+    /// they hold for every value of `c`.
+    #[test]
+    fn arctangents_of_trigonometric_functions() {
+        set_time_scale(0);
+        let at = |e: Expr| Expr::fun(Func::Atan, Expr::fun(Func::Tan, e));
+        found(at(x()));
+        found(at(x()) * cos(x()));
+        found(at(x()).powi(2) * cos(x()));
+        none(at(x()) * cos(x()) + sin(x().powi(2)));
+        // elementary for c = 0 (|x| < π/4), not for c ≠ 0: cannot tell
+        assert!(matches!(risch(&(at(Expr::int(2) * x()) * sin(x()) / x()), &x()), Verdict::Unknown));
+        assert!(matches!(risch(&(at(x()) * sin(x().powi(2))), &x()), Verdict::Unknown));
+    }
+
     /// Derivatives of elementary functions are never reported as non-elementary, and each
     /// antiderivative found differentiates back (numerically).
     #[test]
     fn derivatives_of_elementary_functions() {
+        set_time_scale(0);
         let (ex, l) = (x().exp(), x().log());
         let i = |k: i128| Expr::int(k);
         let fs = vec![
@@ -3300,7 +3588,7 @@ mod tests {
                 };
             }
             let a = gen(depth - 1, r, mode);
-            match (r() % if mode == 0 { 7 } else { 10 }, mode) {
+            match (r() % [7, 11, 12][mode as usize], mode) {
                 (0, _) => a.exp(),
                 (1, _) => a.log(),
                 (2, _) => a * gen(depth - 1, r, mode),
@@ -3310,10 +3598,13 @@ mod tests {
                 (6, _) => a.powi(2),
                 (7, 1) => Expr::fun(Func::Sin, a),
                 (8, 1) => Expr::fun(Func::Cos, a),
-                (_, 1) => Expr::fun(Func::Tan, a) * x,
+                (9, 1) => Expr::fun(Func::Tan, a) * x,
+                (_, 1) => Expr::fun(Func::Atan, Expr::fun(Func::Tan, a)) * x,
                 (7, _) => Expr::fun(Func::Atan, a),
                 (8, _) => Expr::fun(Func::Atan, a) * x,
-                _ => Expr::fun(Func::Asin, x / Expr::int((r() % 3) as i128 + 2)) * a,
+                (9, _) => Expr::fun(Func::Asin, x / Expr::int((r() % 3) as i128 + 2)) * a,
+                (10, _) => (x.powi(2) + Expr::int([1, -1, 2][(r() % 3) as usize])).sqrt() * a,
+                _ => Expr::fun(Func::Asin, x.powi(2) / Expr::int((r() % 3) as i128 + 2)) * a,
             }
         }
         let (mut found, mut unknown) = (0, 0);

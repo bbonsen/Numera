@@ -992,8 +992,10 @@ more that the other methods cannot split gives a <code>rootsum(p, z, g)</code>, 
 the roots <code>z</code> of <code>p</code> (<code>double</code> evaluates it; it also takes the place of numeric
 roots, as in <code>int(x/(x^4 + x + 1))</code>). <code>asin</code>, <code>acos</code> and <code>sqrt(1 - u^2)</code> of a
 linear <code>u</code> are handled through <code>u = sin(θ)</code> (<code>int(asin(x)^2)</code>; <code>asin(x)/x</code> and
-<code>atan(x)/x</code> are proved not elementary). Other square roots, such as <code>sqrt(x^2 + 1)</code>, and other
-algebraic functions are outside it.</p>
+<code>atan(x)/x</code> are proved not elementary); so are square roots of quadratics such as
+<code>sqrt(x^2 + 1)</code> (answers with <code>log(x + sqrt(x^2 + 1))</code>; <code>exp(x)/sqrt(x^2 + 1)</code> is
+proved not elementary) and <code>asin(x^2)</code>-type arguments. Square roots of cubics, other roots and
+nested radicals are outside it.</p>
 <pre class="ex">syms x
 int(x^x*(log(x) + 1), x), int((exp(x) + 1)/(exp(x) + x), x)
 int(log(log(x))/x, x), int(exp(x)/(1 + exp(2*x)), x)</pre>
