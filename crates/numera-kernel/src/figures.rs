@@ -88,6 +88,21 @@ pub fn props(f: &Figure) -> Json {
                     })
                 })
                 .collect();
+            // then the lines and points of a 3-D plot
+            let series: Vec<Json> = series
+                .into_iter()
+                .chain(p.curves().iter().enumerate().map(|(k, c)| {
+                    let st = &c.style;
+                    json!({
+                        "label": c.label.clone().unwrap_or_else(|| format!("{} {}", if c.line { "Line" } else { "Points" }, p.series.len() + k + 1)),
+                        "color": p.curve_color(k),
+                        "dash": st.dash.map(dash_name).unwrap_or(if c.line { "solid" } else { "none" }),
+                        "marker": st.marker.map(marker_name).unwrap_or(if c.line { "" } else { "o" }),
+                        "width": st.width.unwrap_or(1.8),
+                        "msize": st.marker_size.unwrap_or(MARKER_SIZE),
+                    })
+                }))
+                .collect();
             json!({
                 "path": path,
                 "title": p.title.clone().unwrap_or_default(),
@@ -159,14 +174,15 @@ pub fn edit(f: &mut Figure, args: &Json) -> Result<bool, String> {
                 limits = true;
             }
         }
+        let n = p.series.len();
+        p.styles.resize(p.styles.len().max(n), Style::default());
+        let mut styles: Vec<&mut Style> = p.styles.iter_mut().take(n).chain(p.layers.iter_mut().flat_map(|l| match l {
+            Layer::Surface(sf) => sf.curves.iter_mut().map(|c| &mut c.style).collect(),
+            _ => vec![],
+        })).collect();
         for (i, s) in pa.get("series").and_then(Json::as_array).into_iter().flatten().enumerate() {
-            if i >= p.series.len() {
-                break;
-            }
-            if p.styles.len() <= i {
-                p.styles.resize(i + 1, Style::default());
-            }
-            let st = &mut p.styles[i];
+            let Some(st) = styles.get_mut(i) else { break };
+            let st: &mut Style = st;
             if let Some(c) = s.get("color").and_then(Json::as_str) {
                 st.color = Some(parse_color(c).ok_or_else(|| format!("not a colour: {c}"))?);
             }

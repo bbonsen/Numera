@@ -29,7 +29,7 @@ pub fn colormap_names() -> &'static [&'static str] {
     colormap::NAMES
 }
 pub use marks::{box_stats, quantile};
-pub use layer::{BubbleColors, Bubbles, Polygons, Boxes, ErrorBar, Field, FieldKind, Hist, Layer, Pie, Pixels, Quiver, Raster, Surface};
+pub use layer::{BubbleColors, Bubbles, Curve3, Polygons, Boxes, ErrorBar, Field, FieldKind, Hist, Layer, Pie, Pixels, Quiver, Raster, Surface};
 pub use style::{parse_color, parse_linespec, Dash, Marker, Style, MARKER_SIZE};
 pub(crate) use style::parse_dash;
 
@@ -122,6 +122,8 @@ pub struct Figure {
     pub ylim: Option<(f64, f64)>,
     /// Fixed z range of a 3-D plot (`zlim`).
     pub zlim: Option<(f64, f64)>,
+    /// The z axis label of a 3-D plot (`zlabel`).
+    pub zlabel: Option<String>,
     /// Equal scaling: one unit is as long on the x axis as on the y axis.
     pub axis_equal: bool,
     pub legend_loc: LegendLoc,
@@ -353,7 +355,8 @@ pub(crate) struct LegendEntry {
 
 pub(crate) enum Glyph {
     Line(Style),
-    Marker(Marker),
+    /// A marker and its radius as drawn in the plot (kept small enough for a legend row).
+    Marker(Marker, f64),
     Cross,
     Patch,
 }
@@ -372,6 +375,20 @@ impl Figure {
     pub fn series_color(&self, i: usize) -> String {
         let k = if self.layers_first { self.layers.len() + i } else { i };
         self.styles.get(i).and_then(|s| s.color.clone()).unwrap_or_else(|| PALETTE[k % PALETTE.len()].to_string())
+    }
+
+    /// The lines and points of the 3-D layers (`plot3`, `scatter3`), in drawing order.
+    pub fn curves(&self) -> Vec<&Curve3> {
+        self.layers.iter().flat_map(|l| if let Layer::Surface(s) = l { s.curves.iter().collect() } else { vec![] }).collect()
+    }
+
+    pub fn curves_mut(&mut self) -> Vec<&mut Curve3> {
+        self.layers.iter_mut().flat_map(|l| if let Layer::Surface(s) = l { s.curves.iter_mut().collect() } else { vec![] }).collect()
+    }
+
+    /// Colour of 3-D curve `k` (counted as by [`Figure::curves`]).
+    pub fn curve_color(&self, k: usize) -> String {
+        self.curves().get(k).and_then(|c| c.style.color.clone()).unwrap_or_else(|| PALETTE[k % PALETTE.len()].to_string())
     }
 
     /// Colour of layer `i`: continues the palette after the series (or before them).
@@ -438,7 +455,12 @@ impl Figure {
         let mut lstyles = other.layer_styles;
         lstyles.resize(other.layers.len(), Style::default());
         self.layer_styles.extend(lstyles);
+        // a 3-D plot added under hold on is seen from the angle the figure shows
+        let view = self.layers.iter().find_map(|l| if let Layer::Surface(s) = l { Some((s.az, s.el)) } else { None });
         self.layers.extend(other.layers);
+        if let Some((az, el)) = view {
+            self.set_surface_view(az, el);
+        }
         self.texts.extend(other.texts);
         self.title = self.title.take().or(other.title);
         self.xunit = self.xunit.take().or(other.xunit);
@@ -452,6 +474,8 @@ impl Figure {
         self.axis_equal |= other.axis_equal;
         self.xlim = self.xlim.or(other.xlim);
         self.ylim = self.ylim.or(other.ylim);
+        self.zlim = self.zlim.or(other.zlim);
+        self.zlabel = self.zlabel.take().or(other.zlabel);
         self.xtime = self.xtime.or(other.xtime);
         if self.colormap == Colormap::default() {
             self.colormap = other.colormap;
@@ -563,7 +587,8 @@ impl Figure {
             match l {
                 Layer::Pie(p) => return pie::draw(self, p, s, top, w, h),
                 Layer::Surface(sf) => {
-                    surface::draw(self, sf, s, top, w, h, index);
+                    let all: Vec<&Surface> = self.layers.iter().filter_map(|l| if let Layer::Surface(s) = l { Some(s) } else { None }).collect();
+                    surface::draw(self, &all, s, top, w, h, index);
                     interact::view_marker(s, sf.az, sf.el, path, top, w, h);
                     return;
                 }
@@ -670,7 +695,10 @@ impl Figure {
             if let Some(lbl) = l.label() {
                 let glyph = match l {
                     Layer::Hist(_) | Layer::Polygons(_) => Glyph::Patch,
-                    Layer::Bubbles(b) => Glyph::Marker(b.marker),
+                    Layer::Bubbles(b) => {
+                        let scale = self.layer_styles.get(i).and_then(|st| st.marker_size).map_or(1.0, |m| m / MARKER_SIZE);
+                        Glyph::Marker(b.marker, b.sizes.first().copied().filter(|a| *a > 0.0).unwrap_or(36.0).sqrt() / 2.0 * scale)
+                    }
                     _ => Glyph::Line(Style::default()),
                 };
                 // markers coloured per point show their first colour
@@ -699,7 +727,8 @@ impl Figure {
             let st = self.style(i);
             let glyph = match ser.kind {
                 PlotKind::Cross => Glyph::Cross,
-                PlotKind::Scatter | PlotKind::Stem => Glyph::Marker(st.marker.unwrap_or(Marker::Circle)),
+                PlotKind::Scatter => Glyph::Marker(st.marker.unwrap_or(Marker::Circle), st.marker_r(3.0)),
+                PlotKind::Stem => Glyph::Marker(st.marker.unwrap_or(Marker::Circle), st.marker_r(3.5)),
                 PlotKind::Bar | PlotKind::Area => Glyph::Patch,
                 _ => Glyph::Line(st),
             };
@@ -736,7 +765,7 @@ impl Figure {
                         gx + 3.5, cy - 4.5, gx + 12.5, cy + 4.5, gx + 3.5, cy + 4.5, gx + 12.5, cy - 4.5
                     );
                 }
-                Glyph::Marker(m) => style::marker_svg(s, *m, gx + 8.0, cy, 3.5, col),
+                Glyph::Marker(m, r) => style::marker_svg(s, *m, gx + 8.0, cy, r.clamp(1.0, 7.0), col),
                 Glyph::Patch => {
                     let _ = write!(s, r#"<rect x="{gx:.1}" y="{:.1}" width="16" height="9" fill="{col}" fill-opacity="0.8"/>"#, cy - 4.5);
                 }
@@ -750,7 +779,8 @@ impl Figure {
                         );
                     }
                     if let Some(m) = st.marker {
-                        style::marker_svg(s, m, gx + 8.0, cy, 3.5, col);
+                        // at the size the line's markers have, up to what fits in a legend row
+                        style::marker_svg(s, m, gx + 8.0, cy, st.marker_r(3.5).clamp(1.0, 7.0), col);
                     }
                 }
             }

@@ -9,6 +9,9 @@ window.NUMERA_HELP_FIGURES = {
  "plots-subplot": [
   "plots-subplot.svg"
  ],
+ "plots-plot3": [
+  "plots-plot3.svg"
+ ],
  "plots-figures": [
   "plots-figures.svg",
   "plots-figures-2.svg"

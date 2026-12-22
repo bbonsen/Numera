@@ -309,3 +309,59 @@ fn indexing_mistakes() {
     }
     let _ = std::fs::remove_file(&p);
 }
+
+#[test]
+fn time_bins_match_memory() {
+    // 500 readings 7 minutes apart from 1 March 2024
+    let p = temp("readings.csv");
+    let mut s = String::from("t,x\n");
+    for i in 0..500 {
+        let m = i * 7;
+        s.push_str(&format!("2024-03-{:02} {:02}:{:02}:00,{}\n", 1 + m / 1440, (m / 60) % 24, m % 60, (i * 31) % 17));
+    }
+    std::fs::write(&p, s).unwrap();
+    let mut it = interp();
+    eval(&mut it, &format!("L = lazytable(\"{p}\", \"ReadSize\", 50); T = readtable(\"{p}\");"));
+    for unit in ["hour", "day", "minute"] {
+        eval(&mut it, &format!("A = gather(groupsummary(L, \"t\", \"{unit}\", \"mean, max\", \"x\")); B = groupsummary(T, \"t\", \"{unit}\", \"mean, max\", \"x\");"));
+        let (a, b) = (table(&it, "A"), table(&it, "B"));
+        same(&a, &b);
+        assert_eq!(a.names[0], format!("{unit}_t"));
+    }
+    // 500 × 7 minutes = 58 h 20 min: 59 hours, 3 days
+    eval(&mut it, "A = gather(groupsummary(L, \"t\", \"hour\")); D = groupsummary(T, \"t\", \"day\"); n = height(A); d = height(D); c = sum(A.GroupCount);");
+    assert_eq!((num(&it, "n"), num(&it, "d"), num(&it, "c")), (59.0, 3.0, 500.0));
+    // the bins start on the hour
+    eval(&mut it, "m = minute(A.hour_t); s = sum(abs(m));");
+    assert_eq!(num(&it, "s"), 0.0);
+    eval(&mut it, "e = explain(groupsummary(L, \"t\", \"hour\", \"mean\", \"x\"));");
+    assert!(text(&it, "e").contains("hour_t"), "{}", text(&it, "e"));
+    // mistakes
+    assert!(it.eval("groupsummary(T, \"x\", \"hour\")").unwrap_err().to_string().contains("no times"));
+    assert!(it.eval("gather(groupsummary(L, \"x\", \"day\"))").unwrap_err().to_string().contains("no times"));
+}
+
+#[test]
+fn writetable_writes_chunk_by_chunk() {
+    let p = temp("w-sales.csv");
+    write_csv(&p, None);
+    let mut it = interp();
+    eval(&mut it, &format!("L = lazytable(\"{p}\", \"ReadSize\", 64); T = readtable(\"{p}\"); B = T(T.price > 300, :);"));
+    for ext in ["csv", "parquet", "arrow"] {
+        let out = temp(&format!("w-out.{ext}"));
+        eval(&mut it, &format!("writetable(where(L, @(T) T.price > 300), \"{out}\"); A = readtable(\"{out}\");"));
+        same(&table(&it, "A"), &table(&it, "B"));
+    }
+    // a plan that needs every row is written once, at the end
+    let out = temp("w-groups.csv");
+    eval(&mut it, &format!("writetable(groupsummary(L, \"region\", \"mean\", \"qty\"), \"{out}\"); A = readtable(\"{out}\"); G = groupsummary(T, \"region\", \"mean\", \"qty\");"));
+    same(&table(&it, "A"), &table(&it, "G"));
+    // nothing kept: the header alone
+    let out = temp("w-none.csv");
+    eval(&mut it, &format!("writetable(where(L, @(T) T.price < 0), \"{out}\");"));
+    assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "id,region,price,qty");
+    // TSV by extension, and a delimiter option
+    let out = temp("w-semi.txt");
+    eval(&mut it, &format!("writetable(head(L, 3), \"{out}\", \"Delimiter\", \";\");"));
+    assert!(std::fs::read_to_string(&out).unwrap().starts_with("id;region;price;qty\n0;"));
+}

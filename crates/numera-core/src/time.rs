@@ -385,6 +385,41 @@ fn format_in(t: f64, fmt: &str, zinfo: Option<(String, f64)>) -> String {
 const MONTH_NAMES: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 /// Day of the week, 1 = Sunday … 7 = Saturday (MATLAB's `weekday`).
+/// The time units `groupsummary` can bin a time column by.
+pub const BIN_UNITS: &[&str] = &["year", "quarter", "month", "week", "day", "hour", "minute", "second"];
+
+/// The start of the `unit` (one of [`BIN_UNITS`]) a time falls in: for datetimes the
+/// calendar's (weeks start on Sunday, as in `dateshift`), for durations whole multiples.
+pub fn bin_start(s: f64, unit: &str, kind: TimeKind) -> f64 {
+    if !s.is_finite() {
+        return f64::NAN;
+    }
+    let width = |w: f64| (s / w).floor() * w;
+    if kind == TimeKind::Duration {
+        return match unit {
+            "year" => width(YEAR),
+            "quarter" => width(YEAR / 4.0),
+            "month" => width(YEAR / 12.0),
+            "week" => width(7.0 * DAY),
+            "day" => width(DAY),
+            "hour" => width(3600.0),
+            "minute" => width(60.0),
+            _ => s.floor(),
+        };
+    }
+    let p = parts(s);
+    match unit {
+        "year" => from_parts(p.y as f64, 1.0, 1.0, 0.0, 0.0, 0.0),
+        "quarter" => from_parts(p.y as f64, ((p.mo - 1) / 3 * 3 + 1) as f64, 1.0, 0.0, 0.0, 0.0),
+        "month" => from_parts(p.y as f64, p.mo as f64, 1.0, 0.0, 0.0, 0.0),
+        "week" => width(DAY) - (weekday(s) - 1) as f64 * DAY,
+        "day" => width(DAY),
+        "hour" => width(3600.0),
+        "minute" => width(60.0),
+        _ => s.floor(),
+    }
+}
+
 pub fn weekday(t: f64) -> i64 {
     // 1970-01-01 was a Thursday (5)
     ((t / DAY).floor() as i64 + 4).rem_euclid(7) + 1

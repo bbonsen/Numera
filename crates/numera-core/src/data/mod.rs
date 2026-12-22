@@ -215,6 +215,44 @@ pub struct Table {
 }
 
 impl Table {
+    /// `groupsummary`'s time bins: each grouping column `by[k]` with a unit in `bins` (one for
+    /// all, or one per column; `None` or "none" leaves it as it is) is replaced by the start of
+    /// the year, month, day, hour… its times fall in, and renamed `unit_col` as in MATLAB.
+    /// Gives the table and the new grouping names.
+    pub fn with_time_bins(&self, by: &[String], bins: &[String]) -> Result<(Table, Vec<String>)> {
+        if bins.is_empty() {
+            return Ok((self.clone(), by.to_vec()));
+        }
+        if bins.len() != 1 && bins.len() != by.len() {
+            return Err(Error::msg(format!("give one time bin for all {} grouping columns or one each, got {}", by.len(), bins.len())));
+        }
+        let mut t = self.clone();
+        let mut names = by.to_vec();
+        for (k, col) in by.iter().enumerate() {
+            let unit = bins[if bins.len() == 1 { 0 } else { k }].trim().to_lowercase();
+            if unit == "none" {
+                continue;
+            }
+            let unit = unit.trim_end_matches('s').to_string();
+            if !crate::time::BIN_UNITS.contains(&unit.as_str()) {
+                return Err(Error::msg(format!("unknown time bin \"{unit}\"")).hint("use year, quarter, month, week, day, hour, minute, second or none"));
+            }
+            let c = t.col_index(col)?;
+            let Column::Time(kind, v) = &t.cols[c] else {
+                return Err(Error::msg(format!("column `{col}` holds no times, so it cannot be binned by {unit}")).hint("bin a datetime or duration column, or use \"none\" for this one"));
+            };
+            let kind = *kind;
+            t.cols[c] = Column::Time(kind, v.iter().map(|&s| crate::time::bin_start(s, &unit, kind)).collect());
+            let name = format!("{unit}_{col}");
+            if let Some(u) = t.units.remove(col) {
+                t.units.insert(name.clone(), u);
+            }
+            t.names[c] = name.clone();
+            names[k] = name;
+        }
+        Ok((t, names))
+    }
+
     pub fn new(names: Vec<String>, cols: Vec<Column>) -> Result<Table> {
         if names.len() != cols.len() {
             return Err(Error::msg(format!("{} names for {} columns", names.len(), cols.len())));
