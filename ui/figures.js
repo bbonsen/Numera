@@ -20,7 +20,7 @@
 // The zoom-direction button cycles both axes → x only → y only (remembered); it applies to the
 // zoom buttons, the wheel and the zoom box.
 // An icon bar (on hover inline, always shown in a plot window) zooms in and out, resets the
-// view, switches the grid, edits titles, labels and line styles, copies the plot as an
+// view, switches the grid, edits titles, labels, line styles, marker sizes and axis limits, copies the plot as an
 // image and saves it (PNG, SVG, PDF) or its data (CSV).
 "use strict";
 
@@ -185,7 +185,7 @@ const Figures = (() => {
     if (plot) button("reset", "Reset the view (or double-click the plot)", () => doReset(), "nm-reset");
     if (plot) gap();
     if (axes2d) button("grid", "Grid on or off", () => toggleGrid());
-    if (plot) button("edit", "Edit title, labels, lines and grid", () => editDialog());
+    if (plot) button("edit", "Edit title, labels, lines, marker sizes, limits and grid", () => editDialog());
     if (plot) gap();
     button("copy", "Copy the plot as an image", () => copyImage());
     button("save", "Save the plot as PNG, SVG or PDF", () => saveImage());
@@ -295,6 +295,16 @@ const Figures = (() => {
       }
     }
 
+    // the limits of one panel of the edit dialog, as figure_edit takes them
+    function readLimits(q, f) {
+      if (!q.limits) return {};
+      const out = {};
+      for (const a of q.is3d ? ["x", "y", "z"] : ["x", "y"]) {
+        out[a + "lim"] = limitsFrom(a, f.querySelector(`[name="${a}min"]`).value, f.querySelector(`[name="${a}max"]`).value);
+      }
+      return out;
+    }
+
     async function editDialog() {
       let p;
       try {
@@ -314,13 +324,23 @@ const Figures = (() => {
           <label>x label <input name="xlabel" value="${escAttr(q.xlabel)}"></label>
           <label>y label <input name="ylabel" value="${escAttr(q.ylabel)}"></label>
           <label class="check"><input type="checkbox" name="grid"${q.grid ? " checked" : ""}> Grid</label>
-          ${q.series.length ? `<table class="nm-lines"><thead><tr><th>Line</th><th>Colour</th><th>Width</th><th>Style</th><th>Marker</th></tr></thead><tbody>
+          ${q.limits ? `<div class="nm-limits" role="group" aria-label="Axis limits">
+            <span>Limits</span><span>min</span><span>max</span><span></span>
+            ${(q.is3d ? ["x", "y", "z"] : ["x", "y"]).map((a, k) => `
+              <span>${a}</span>
+              <input type="number" step="any" name="${a}min" placeholder="auto" aria-label="${a} minimum" value="${q[a + "lim"] ? q[a + "lim"][0] : ""}">
+              <input type="number" step="any" name="${a}max" placeholder="auto" aria-label="${a} maximum" value="${q[a + "lim"] ? q[a + "lim"][1] : ""}">
+              ${k === 0 ? `<button type="button" data-act="auto" title="Clear the limits: the axes follow the data">Auto</button>` : "<span></span>"}`).join("")}
+          </div>` : ""}
+          ${q.series.length ? `<label>Marker size <input type="number" name="msize-all" min="0.5" max="100" step="any" placeholder="all lines" title="Sets the marker size of every line of this plot"></label>
+          <table class="nm-lines"><thead><tr><th>Line</th><th>Colour</th><th>Width</th><th>Style</th><th>Marker</th><th>Size</th></tr></thead><tbody>
             ${q.series.map((s) => `<tr>
               <td class="name" title="${escAttr(s.label)}">${escAttr(s.label)}</td>
               <td><input type="color" name="color" value="${escAttr(s.color)}"></td>
               <td><input type="number" name="width" min="0.25" max="20" step="any" value="${s.width}"></td>
               <td><select name="dash">${opt(DASHES, s.dash)}</select></td>
-              <td><select name="marker">${opt(MARKERS, s.marker)}</select></td></tr>`).join("")}
+              <td><select name="marker">${opt(MARKERS, s.marker)}</select></td>
+              <td><input type="number" name="msize" min="0.5" max="100" step="any" value="${s.msize}" title="Marker size in points (6 is the default)"></td></tr>`).join("")}
           </tbody></table>` : ""}
         </fieldset>`;
       d.innerHTML = `
@@ -329,12 +349,39 @@ const Figures = (() => {
           ${p.stacked ? `<label>Figure title <input name="figtitle" value="${escAttr(p.title)}"></label>` : ""}
           ${p.panels.length > 1 ? `<label>Panel <select name="panel">${p.panels.map((q, i) => `<option value="${i}">${i + 1}${q.title ? `: ${escAttr(q.title)}` : ""}</option>`).join("")}</select></label>` : ""}
           ${p.panels.map(panelHtml).join("")}
+          <p class="nm-dialog-error" role="alert" hidden></p>
           <div class="nm-dialog-buttons"><button value="cancel" type="button" data-act="cancel">Cancel</button><button value="ok" class="primary">Apply</button></div>
         </form>`;
       document.body.appendChild(d);
       const form = d.querySelector("form");
       form.elements.panel?.addEventListener("change", (e) => d.querySelectorAll("fieldset[data-panel]").forEach((f) => (f.hidden = f.dataset.panel !== e.target.value)));
       d.querySelector('[data-act="cancel"]').addEventListener("click", () => d.close());
+      d.querySelectorAll('[data-act="auto"]').forEach((b) =>
+        b.addEventListener("click", () => b.closest("fieldset").querySelectorAll(".nm-limits input").forEach((i) => (i.value = ""))),
+      );
+      d.querySelectorAll('[name="msize-all"]').forEach((all) =>
+        all.addEventListener("input", () => {
+          if (Number(all.value) > 0) all.closest("fieldset").querySelectorAll('[name="msize"]').forEach((i) => (i.value = all.value));
+        }),
+      );
+      // limits are checked before the dialog closes, so a mistake can be fixed in place
+      form.addEventListener("submit", (ev) => {
+        try {
+          p.panels.forEach((q, i) => {
+            try {
+              readLimits(q, d.querySelector(`fieldset[data-panel="${i}"]`));
+            } catch (e) {
+              throw new Error(p.panels.length > 1 ? `Panel ${i + 1}: ${e.message}` : e.message);
+            }
+          });
+        } catch (e) {
+          // a toast would sit under the modal dialog: say it inside
+          ev.preventDefault();
+          const msg = d.querySelector(".nm-dialog-error");
+          msg.textContent = e.message;
+          msg.hidden = false;
+        }
+      });
       d.addEventListener("close", async () => {
         const ok = d.returnValue === "ok";
         if (ok) {
@@ -343,6 +390,7 @@ const Figures = (() => {
             const v = (n) => f.querySelector(`[name="${n}"]`).value;
             return {
               path: q.path,
+              ...readLimits(q, f),
               title: v("title"),
               xlabel: v("xlabel"),
               ylabel: v("ylabel"),
@@ -352,6 +400,7 @@ const Figures = (() => {
                 width: Number(tr.querySelector('[name="width"]').value) || 1.8,
                 dash: tr.querySelector('[name="dash"]').value,
                 marker: tr.querySelector('[name="marker"]').value,
+                msize: Number(tr.querySelector('[name="msize"]').value) || 6,
               })),
             };
           });
@@ -581,11 +630,28 @@ const Figures = (() => {
     });
   }
 
+  // the limits typed in the edit dialog: both empty is automatic (null), else [lo, hi]
+  function limitsFrom(axis, lo, hi) {
+    const a = String(lo ?? "").trim();
+    const b = String(hi ?? "").trim();
+    if (!a && !b) return null;
+    if (!a || !b) throw new Error(`give both the ${axis} minimum and maximum, or neither for automatic limits`);
+    const x = Number(a);
+    const y = Number(b);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`the ${axis} limits must be numbers`);
+    if (!(x < y)) throw new Error(`the ${axis} minimum must be below the maximum`);
+    return [x, y];
+  }
+
   function el(tag, cls) {
     const e = document.createElement(tag);
     e.className = cls;
     return e;
   }
 
-  return { attach };
+  return { attach, limitsFrom };
 })();
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { limitsFrom: Figures.limitsFrom };
+}

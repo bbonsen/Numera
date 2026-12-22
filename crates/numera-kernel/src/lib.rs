@@ -1274,12 +1274,15 @@ impl Kernel {
             "figure_props" | "figure_edit" | "figure_image" | "figure_save" | "figure_data" => {
                 // the plot tools: edit dialog, save, copy, export the data
                 let id = args.get("id").and_then(Json::as_u64).ok_or("missing the figure id")?;
-                let (_, _, cur) = self.figures.iter_mut().find(|f| f.0 == id).ok_or("this figure is no longer available; run the code again")?;
+                let (_, orig, cur) = self.figures.iter_mut().find(|f| f.0 == id).ok_or("this figure is no longer available; run the code again")?;
                 let scale = args.get("scale").and_then(Json::as_f64).unwrap_or(2.0).clamp(0.25, 8.0);
                 match cmd {
                     "figure_props" => Ok(figures::props(cur)),
                     "figure_edit" => {
-                        figures::edit(cur, args)?;
+                        // limits set in the dialog are what the zoom's reset goes back to
+                        if figures::edit(cur, args)? {
+                            *orig = cur.view_state();
+                        }
                         Ok(json!({ "svg": figures::screen_svg(cur) }))
                     }
                     "figure_image" => {
@@ -1739,6 +1742,38 @@ mod tests {
         assert!(p["path"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().ends_with(&format!("numera_kernel_fns_{}", std::process::id()))));
         assert!(p["packages"].is_array() && p["folders"].is_array());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn figure_edit_marker_sizes_and_limits() {
+        let mut k = Kernel::new();
+        let r = k.handle("eval", &json!({ "code": "subplot(1, 2, 1); plot(1:4, 1:4, \"o\"); xlim([0 5]); subplot(1, 2, 2); [X, Y] = meshgrid(-2:0.5:2); surf(X, Y, X.^2 + Y.^2)" })).unwrap();
+        let id = r["figure_ids"][0].as_u64().unwrap();
+        let p = k.handle("figure_props", &json!({ "id": id })).unwrap();
+        let (a, b) = (&p["panels"][0], &p["panels"][1]);
+        assert_eq!((&a["xlim"], &a["ylim"], &a["is3d"], &b["is3d"]), (&json!([0.0, 5.0]), &Json::Null, &json!(false), &json!(true)));
+        assert_eq!(a["series"][0]["msize"], 6.0);
+        // per panel: marker size and y limits on the first, z limits on the second, x back to automatic
+        let e = k
+            .handle(
+                "figure_edit",
+                &json!({ "id": id, "panels": [
+                    { "path": a["path"], "xlim": null, "ylim": [-1, 9], "series": [{ "msize": 12 }] },
+                    { "path": b["path"], "zlim": [0, 2] }] }),
+            )
+            .unwrap();
+        assert!(e["svg"].as_str().unwrap().contains(r#"r="7""#), "markers twice as large");
+        let p = k.handle("figure_props", &json!({ "id": id })).unwrap();
+        assert_eq!((&p["panels"][0]["xlim"], &p["panels"][0]["ylim"], &p["panels"][1]["zlim"]), (&Json::Null, &json!([-1.0, 9.0]), &json!([0.0, 2.0])));
+        assert_eq!(p["panels"][0]["series"][0]["msize"], 12.0);
+        // the zoom's reset goes back to the limits set in the dialog
+        k.handle("figure_view", &json!({ "id": id, "path": a["path"], "xlim": [2, 3], "ylim": [2, 3] })).unwrap();
+        k.handle("figure_view", &json!({ "id": id, "reset": true })).unwrap();
+        let p = k.handle("figure_props", &json!({ "id": id })).unwrap();
+        assert_eq!(p["panels"][0]["ylim"], json!([-1.0, 9.0]));
+        for bad in [json!({ "path": a["path"], "ylim": [3, 1] }), json!({ "path": a["path"], "series": [{ "msize": 0 }] })] {
+            assert!(k.handle("figure_edit", &json!({ "id": id, "panels": [bad] })).is_err());
+        }
     }
 
     #[test]

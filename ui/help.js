@@ -37,7 +37,7 @@
     ["PDEs", "pdepe pdeval"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot fill colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot fill colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim zlim view set gca gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
@@ -434,8 +434,22 @@ numera run script.nm</pre>`,
 <pre class="ex" data-fig="plots-waves">x = linspace(0, 10, 300);
 plot(x, sin(x), "b-", x, cos(x), "r--", "title", "Waves", "xlabel", "t [s]", "legend", "sin, cos")</pre>
 <p>Options are name/value pairs after the data: <code>"title"</code>, <code>"xlabel"</code>, <code>"ylabel"</code>,
-<code>"legend"</code>, <code>"grid"</code>, <code>"xlim"</code>, <code>"ylim"</code>, <code>"size"</code>, …
+<code>"legend"</code>, <code>"grid"</code>, <code>"xlim"</code>, <code>"ylim"</code>, <code>"MarkerSize"</code>, <code>"size"</code>, …
 Line specs combine a colour (<code>r g b c m y k</code>), a line (<code>- -- : -.</code>) and a marker (<code>o s d + x * ^ v .</code>).</p>
+<pre class="ex">x = 1:8;
+f = plot(x, sqrt(x), "o-", "MarkerSize", 10);   % marker size in points (6 is the default)
+ylim([0 4])                                      % fixed y range; ylim("auto") goes back
+set(f, "MarkerSize", 4, "XLim", [0 9])           % change the plot of figure f later</pre>
+<p><code>xlim</code>, <code>ylim</code> and <code>zlim</code> take <code>[lo hi]</code> or <code>"auto"</code>; without an argument they
+give the fixed range (empty when it follows the data). <code>axis([x0 x1 y0 y1])</code> sets x and y,
+<code>axis([x0 x1 y0 y1 z0 z1])</code> z too, and <code>axis auto</code> clears all three. On a <code>surf</code> or
+<code>mesh</code> plot the limits fix the box, and faces that reach outside it are left out.
+<code>set(gcf, …)</code> (or <code>gca</code>, or the number <code>f = plot(…)</code> gives) changes <code>MarkerSize</code>,
+<code>LineWidth</code>, <code>Color</code>, <code>LineStyle</code>, <code>Marker</code>, <code>XLim</code>, <code>YLim</code>, <code>ZLim</code>,
+<code>Title</code> and the labels of that figure's current plot; lines have no handles of their own.</p>
+<p>In the plot's toolbar, the pencil opens <b>Edit plot</b>: title, labels, grid, and for each line its colour, width,
+style, marker and marker size (or one size for all lines), and the x and y limits (z too on a 3-D plot) with
+<b>Auto</b> to follow the data again. With several subplots, pick the panel to change.</p>
 <p>In the app, hover over a plot to read values, drag to pan, Shift+drag to zoom to a box, and double-click to reset.
 To zoom only along x or only along y, click the zoom-direction button in the plot's toolbar (it cycles both axes,
 x only and y only), or hold Alt (x) or Shift (y) with Ctrl/⌘+scroll.

@@ -2073,6 +2073,15 @@ impl Interpreter {
                 Some(match v? {
                     Value::Str(s) | Value::Char(s) => t.col_list(&s)?,
                     Value::Strs(a) => a.data.iter().map(|n| t.col_index(n)).collect::<Result<Vec<_>>>()?,
+                    // MATLAB's cell of names: T(:, {'a', 'b'})
+                    Value::Cell(c) => c
+                        .data
+                        .iter()
+                        .map(|v| match v {
+                            Value::Str(n) | Value::Char(n) => t.col_index(n),
+                            v => Err(Error::msg(format!("a cell of column names holds text, not a {}", v.type_name()))),
+                        })
+                        .collect::<Result<Vec<_>>>()?,
                     v => {
                         let m = v.to_matrix()?;
                         let mut idx = Vec::new();

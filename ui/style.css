@@ -415,6 +415,7 @@ body.figure-window { display: flex; flex-direction: column; height: 100vh; }
 .nm-dialog form { display: flex; flex-direction: column; gap: 9px; padding: 16px 18px; font: 13.5px/1.4 var(--sans); }
 .nm-dialog h3 { margin: 0 0 2px; font-size: 15px; }
 .nm-dialog fieldset { border: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.nm-dialog fieldset[hidden] { display: none; }
 .nm-dialog label { display: grid; grid-template-columns: 86px 1fr; align-items: center; gap: 8px; color: var(--muted); }
 .nm-dialog label.check { display: flex; color: var(--text); }
 .nm-dialog input:not([type]), .nm-dialog input[type="number"], .nm-dialog select {
@@ -426,8 +427,13 @@ body.figure-window { display: flex; flex-direction: column; height: 100vh; }
 .nm-lines td { padding: 3px 6px 3px 0; }
 .nm-lines td.name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nm-lines input[type="number"] { width: 64px; }
+.nm-limits { display: grid; grid-template-columns: 86px 1fr 1fr auto; gap: 6px 8px; align-items: center; color: var(--muted); }
+.nm-limits > span:nth-child(-n+4) { font-size: 12px; font-weight: 600; }
+.nm-limits input { min-width: 0; }
 .nm-dialog .unsaved-list { margin: 0; padding-left: 20px; max-height: 40vh; overflow: auto; }
 .nm-dialog form > p { margin: 0; }
+.nm-dialog-error { color: var(--error); }
+.nm-dialog-error[hidden] { display: none; }
 .nm-dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .export-dialog { width: min(400px, 94vw); }
 .export-dialog legend { padding: 0; margin-bottom: 2px; font-weight: 600; }

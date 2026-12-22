@@ -60,7 +60,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "meshgrid" => 3,
         "interp3" | "interpn" | "ndgrid" => return Some(None),
         "interp1" | "interp2" | "griddedInterpolant" | "integral" | "quadgk" | "integral2" | "integral3" => return Some(None),
-        "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "lasterr" | "path" | "gcf" | "inputParser" => 0,
+        "pi" | "e" | "i" | "j" | "clc" | "who" | "whos" | "pwd" | "tic" | "lasterr" | "path" | "gcf" | "gca" | "inputParser" => 0,
         "clf" | "toc" => 1,
         // containers.Map, inputParser and type checks (language)
         "keys" | "isnumeric" | "islogical" | "isfloat" | "isinteger" | "isscalar" | "isvector" | "isrow" | "iscolumn" | "ismatrix" | "isobject" |
@@ -83,7 +83,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         | "angle" | "isreal" | "iscomplex" | "fieldnames" | "isstruct" | "struct2cell" | "iscell" | "iscellstr" | "num2cell" | "cell2mat" | "rethrow" |
         "string" | "isstring" | "upper" | "lower" | "strtrim" | "strlength" | "str2double" | "which" | "milliseconds" | "seconds" | "minutes" | "hours" |
         "days" | "years" | "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday" | "posixtime" | "tzoffset" | "timezones" | "datenum" | "exceltime" | "isdatetime" |
-        "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "title" | "xlabel" | "ylabel" | "xlim" | "ylim" | "hold" |
+        "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "title" | "xlabel" | "ylabel" | "xlim" | "ylim" | "zlim" | "hold" |
         "grid" | "str2sym" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "double" | "sym2poly" | "isAlways" | "assumptions" |
         "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "stepinfo" | "margin" | "piddata" | "pidstddata" |
         "hsvd" | "allmargin" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "sinint" | "cosint" | "ischar" | "isfinite" | "isinf" | "digits" |
@@ -155,7 +155,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "horzcat" | "sprintf" | "fprintf" | "printf" | "error" | "feval" | "clear" | "struct" | "cellfun" | "arrayfun" | "isequal" | "deal" | "strcat" |
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
         "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
-        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "quiver" | "figure" | "close" | "legend" | "axis" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
+        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "quiver" | "figure" | "close" | "legend" | "axis" | "set" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
         | "char" | "containers.Map" | "global" | "persistent" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
         "blkdiag" | "kron" => return Some(None),
         "compose" | "textscan" => return Some(None),

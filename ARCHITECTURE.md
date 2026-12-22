@@ -693,9 +693,13 @@ functions in `imaging.rs`.
   `heatmap`, `surf`, `mesh`, `quiver`, `polarplot`, and `bode`/`nyquist`/`rlocus`/`step` from the
   control toolbox.
 - Figure options as name/value pairs or commands: `title`, `xlabel`, `ylabel`, `legend` (+
-  `"location"`), `grid`, `xlim`, `ylim`, `axis equal|tight|ij|[x0 x1 y0 y1]`, `"size"` /
-  `figure(w, h)`, MATLAB line specs (`"r--o"`) and `color`/`linestyle`/`marker`/`linewidth`,
-  `view(az, el)`.
+  `"location"`), `grid`, `xlim`, `ylim`, `zlim` (`[lo hi]` or `"auto"`; on `surf`/`mesh` they
+  fix the box and faces reaching outside it are left out), `axis equal|tight|ij|[x0 x1 y0 y1]`
+  or six values with z, `"size"` / `figure(w, h)`, MATLAB line specs (`"r--o"`) and
+  `color`/`linestyle`/`marker`/`linewidth`/`markersize` (points, default 6; `Style::marker_size`
+  scales each plot type's default marker radius), `view(az, el)`. `set(f, Name, Value, …)`
+  applies these options to the current plot of figure `f` (`gcf`, `gca` or `f = plot(…)`);
+  there are no line handles.
 - `hold on` adds plots to the current figure and `subplot(m, n, k)` fills an m × n grid,
   within one script or notebook cell; at a prompt (`Interpreter::interactive`) they go on with
   the plot shown before. Figures leave the interpreter after each cell, but it keeps the last
@@ -1537,7 +1541,9 @@ used often, one icon style everywhere, and a dark theme as good as the light one
   The view switch and the block editor's bar use labelled line icons like the main toolbar.
 - ✅ **Plot tools:** an icon bar in plot windows and on inline plots: save (PNG, SVG, PDF),
   export the data (CSV), zoom in and out, reset the view, edit title and axis labels, edit line
-  colour, width, style and markers and the grid, copy to the clipboard (PNG). Kernel commands
+  colour, width, style, markers and marker size (per line or all at once), the grid and the
+  x/y (and on 3-D plots z) limits of each panel with an Auto button (limits set there are what
+  the zoom's reset returns to), copy to the clipboard (PNG). Kernel commands
   `figure_save`, `figure_image`, `figure_data`, `figure_props`, `figure_edit`.
 - ✅ **AI chat panel:** a panel on the right that talks to an AI of the user's choice, in the
   cloud or local. Settings › AI assistant: provider (OpenAI-compatible, which covers Ollama,

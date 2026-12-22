@@ -235,7 +235,7 @@ impl Interpreter {
 
     /// Make figure `n` the last of `figures` (taking it back from the shown ones if need be),
     /// so that changes go to it. False if there is no figure `n`.
-    fn bring_to_front(&mut self, n: usize) -> bool {
+    pub(crate) fn bring_to_front(&mut self, n: usize) -> bool {
         let st = &mut self.plot_state;
         let f = if let Some(i) = self.figures.iter().position(|f| f.number == n && f.math.is_none()) {
             self.figures.remove(i)
@@ -377,6 +377,21 @@ fn in_axis_unit(v: &Value, unit: &Option<Unit>, axis: &str) -> Result<Value> {
     }
 }
 
+/// Limits `[lo hi]` for `xlim`, `ylim`, `zlim` (and their options); `"auto"` gives None.
+fn limits_of(v: &Value, name: &str) -> Result<Option<(f64, f64)>> {
+    if let Value::Str(s) | Value::Char(s) = v {
+        return match s.to_lowercase().as_str() {
+            "auto" | "tight" => Ok(None),
+            _ => Err(Error::msg(format!("{name} takes [lo hi] or \"auto\", got \"{s}\""))),
+        };
+    }
+    let (lo, hi) = pair(v, name)?;
+    if !(lo.is_finite() && hi.is_finite()) || hi <= lo {
+        return Err(Error::msg(format!("{name} needs finite lo < hi, got [{} {}]", crate::value::fmt_num(lo), crate::value::fmt_num(hi))));
+    }
+    Ok(Some((lo, hi)))
+}
+
 fn pair(v: &Value, what: &str) -> Result<(f64, f64)> {
     let m = v.to_matrix()?;
     if m.numel() != 2 {
@@ -391,7 +406,7 @@ fn labels(s: &str) -> Vec<String> {
 }
 
 const OPTION_KEYS: &[&str] = &[
-    "title", "xlabel", "ylabel", "legend", "grid", "location", "legendlocation", "xlim", "ylim", "axis", "size", "color", "linestyle", "marker",
+    "title", "xlabel", "ylabel", "legend", "grid", "location", "legendlocation", "xlim", "ylim", "zlim", "axis", "size", "color", "linestyle", "marker", "markersize",
     "linewidth", "xscale", "yscale", "bins", "normalization", "labels", "levels", "view", "scale", "colormap", "bandwidth", "displayname", "theme",
 ];
 
@@ -482,8 +497,18 @@ fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
             fig.legend_loc = LegendLoc::parse(&s)
                 .ok_or_else(|| Error::msg(format!("unknown legend location \"{s}\"")).hint("use northeast, northwest, southeast, southwest, outside or none"))?;
         }
-        "xlim" => fig.xlim = Some(pair(&in_axis_unit(val, &fig.xunit, "x")?, "xlim")?),
-        "ylim" => fig.ylim = Some(pair(&in_axis_unit(val, &fig.yunit, "y")?, "ylim")?),
+        "xlim" => fig.xlim = limits_of(&in_axis_unit(val, &fig.xunit, "x")?, "xlim")?,
+        "ylim" => fig.ylim = limits_of(&in_axis_unit(val, &fig.yunit, "y")?, "ylim")?,
+        "zlim" => fig.zlim = limits_of(val, "zlim")?,
+        "markersize" => {
+            let m = val.as_scalar().map_err(|_| Error::msg("the marker size is a number of points, e.g. 10 (the default is 6)"))?;
+            if !(m > 0.0 && m <= 100.0) {
+                return Err(Error::msg(format!("the marker size must be between 0 and 100 points, got {}", crate::value::fmt_num(m))));
+            }
+            style_all(fig, |st| st.marker_size = Some(m));
+            fig.layer_styles.resize(fig.layers.len(), Style::default());
+            fig.layer_styles.iter_mut().for_each(|st| st.marker_size = Some(m));
+        }
         "axis" => apply_axis(fig, val)?,
         "colormap" => fig.colormap = parse_colormap(val)?,
         "theme" => fig.theme = Some(parse_theme(val)?),
@@ -559,6 +584,7 @@ fn apply_axis(fig: &mut Figure, val: &Value) -> Result<()> {
                     "tight" | "auto" => {
                         fig.xlim = None;
                         fig.ylim = None;
+                        fig.zlim = None;
                     }
                     "ij" => fig.yreverse = true,
                     "off" => fig.axes_off = true,
@@ -570,11 +596,15 @@ fn apply_axis(fig: &mut Figure, val: &Value) -> Result<()> {
         }
         v => {
             let m = v.to_matrix()?;
-            if m.numel() != 4 {
-                return Err(Error::msg("axis limits need four numbers: axis([x0 x1 y0 y1])"));
+            if m.numel() != 4 && m.numel() != 6 {
+                return Err(Error::msg("axis limits need four or six numbers: axis([x0 x1 y0 y1]) or axis([x0 x1 y0 y1 z0 z1])"));
             }
-            fig.xlim = Some((m.data[0], m.data[1]));
-            fig.ylim = Some((m.data[2], m.data[3]));
+            let lim = |k: usize, name: &str| limits_of(&Value::Num(crate::Matrix::row_vec(m.data[k..k + 2].to_vec())), name);
+            fig.xlim = lim(0, "the x limits")?;
+            fig.ylim = lim(2, "the y limits")?;
+            if m.numel() == 6 {
+                fig.zlim = lim(4, "the z limits")?;
+            }
         }
     }
     Ok(())
@@ -1506,6 +1536,13 @@ fn figure_number(v: &Value) -> Result<usize> {
 }
 
 fn register_export(it: &mut Interpreter) {
+    it.register("gca", "gca — the current axes; in Numera the number of the current figure, so set(gca, \"XLim\", [0 1]) changes its current plot", |it, _, _| {
+        let n = match it.current_figure_number() {
+            Some(n) => n,
+            None => it.current_or_new_figure(),
+        };
+        Ok(vec![Value::scalar(n as f64)])
+    });
     it.register("gcf", "gcf — the number of the current figure, for figure(n), saveas and exportgraphics (made, empty, if there is none);\n  f = plot(...) and f = figure(...) give it too", |it, _, _| {
         let n = match it.current_figure_or_formula() {
             Some(n) => n,
@@ -1996,32 +2033,55 @@ pub fn register(it: &mut Interpreter) {
         f.grid = on_off(&a, f.grid)?;
         none()
     });
-    for (name, help) in [("xlim", "xlim([x0 x1]) — x range of the current plot"), ("ylim", "ylim([y0 y1]) — y range of the current plot")] {
-        it.register(name, help, move |it, a, _| {
-            let v = a.first().ok_or_else(|| Error::msg(format!("give {name}([lo hi])")))?.clone();
-            let v = {
+    for (name, help) in [
+        ("xlim", "xlim([x0 x1]) — x range of the current plot; xlim(\"auto\") goes back to the range of the data; L = xlim gives the fixed range ([] when automatic)"),
+        ("ylim", "ylim([y0 y1]) — y range of the current plot; ylim(\"auto\") goes back to the range of the data; L = ylim gives the fixed range ([] when automatic)"),
+        ("zlim", "zlim([z0 z1]) — z range of the current 3-D plot (surf, mesh); faces outside it are left out; zlim(\"auto\") goes back"),
+    ] {
+        it.register(name, help, move |it, a, nargout| {
+            let Some(v) = a.first().cloned() else {
                 let f = it.current_axes()?;
-                if name == "xlim" { in_axis_unit(&v, &f.xunit, "x")? } else { in_axis_unit(&v, &f.yunit, "y")? }
-            };
-            let lim = match &v {
-                Value::Str(s) if s.eq_ignore_ascii_case("auto") => None,
-                _ => {
-                    let (lo, hi) = pair(&v, name)?;
-                    if hi <= lo {
-                        return Err(Error::msg(format!("{name} needs lo < hi, got [{lo} {hi}]")));
-                    }
-                    Some((lo, hi))
+                let l = match name {
+                    "xlim" => f.xlim,
+                    "ylim" => f.ylim,
+                    _ => f.zlim,
+                };
+                if nargout == 0 && l.is_none() {
+                    return Err(Error::msg(format!("give {name}([lo hi]) or {name}(\"auto\")")));
                 }
+                return Ok(vec![Value::Num(l.map_or_else(|| crate::Matrix::zeros(0, 0), |(a, b)| crate::Matrix::row_vec(vec![a, b])))]);
             };
             let f = it.current_axes()?;
-            if name == "xlim" {
-                f.xlim = lim;
-            } else {
-                f.ylim = lim;
+            match name {
+                "xlim" => f.xlim = limits_of(&in_axis_unit(&v, &f.xunit, "x")?, name)?,
+                "ylim" => f.ylim = limits_of(&in_axis_unit(&v, &f.yunit, "y")?, name)?,
+                _ => f.zlim = limits_of(&v, name)?,
             }
             none()
         });
     }
+    it.register(
+        "set",
+        "set(f, \"MarkerSize\", 10, \"XLim\", [0 5], …) — change the current plot of figure f (gcf, gca, or f = plot(…)), which becomes the current\n  figure. Properties: MarkerSize, LineWidth, Color, LineStyle, Marker apply to all its lines; XLim, YLim, ZLim ([lo hi] or \"auto\"),\n  Title, XLabel, YLabel, XScale, YScale, Colormap. Lines have no handles of their own in Numera",
+        |it, a, _| {
+            let n = figure_number(a.first().ok_or_else(|| Error::msg("give set(gcf, \"MarkerSize\", 10)"))?)?;
+            if a.len() < 3 || a.len() % 2 == 0 {
+                return Err(Error::msg("set takes a figure, then property/value pairs").hint("e.g. set(gcf, \"MarkerSize\", 10, \"YLim\", [0 1])"));
+            }
+            if it.current_figure_number() != Some(n) && !it.bring_to_front(n) {
+                return Err(no_figure(n));
+            }
+            it.plot_state.selected = Some(n);
+            let f = it.current_axes()?;
+            for kv in a[1..].chunks(2) {
+                let key = str_of(&kv[0], "the property name")?.to_lowercase();
+                if key == "legend" || key == "size" || !apply_option(f, &key, &kv[1])? {
+                    return Err(Error::msg(format!("set cannot change \"{key}\"")).hint("properties: MarkerSize, LineWidth, Color, LineStyle, Marker, XLim, YLim, ZLim, Title, XLabel, YLabel, XScale, YScale, Colormap"));
+                }
+            }
+            none()
+        },
+    );
     it.register("axis", "axis equal / axis normal / axis tight / axis ij / axis([x0 x1 y0 y1]) — scaling and limits of the current plot", |it, a, _| {
         let v = match a.as_slice() {
             [v] => v.clone(),

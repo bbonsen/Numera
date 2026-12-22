@@ -48,7 +48,10 @@ pub(crate) fn draw(fig: &Figure, sf: &Surface, s: &mut String, top: f64, w: f64,
     if nx < 2 || ny < 2 || sf.z.len() < nx * ny {
         return;
     }
-    let ((x0, x1), (y0, y1), (z0, z1)) = (range(&sf.x), range(&sf.y), range(&sf.z));
+    // xlim, ylim and zlim fix the box; faces that reach outside it are left out
+    let lim = |l: Option<(f64, f64)>, v: &[f64]| l.filter(|(a, b)| b > a).unwrap_or_else(|| range(v));
+    let ((x0, x1), (y0, y1), (z0, z1)) = (lim(fig.xlim, &sf.x), lim(fig.ylim, &sf.y), lim(fig.zlim, &sf.z));
+    let inside = |v: f64, a: f64, b: f64| v >= a - 1e-9 * (b - a) && v <= b + 1e-9 * (b - a);
     let zb = 0.75; // half-height of the box relative to its half-width
     let bx = |x: f64| 2.0 * (x - x0) / (x1 - x0) - 1.0;
     let by = |y: f64| 2.0 * (y - y0) / (y1 - y0) - 1.0;
@@ -109,11 +112,12 @@ pub(crate) fn draw(fig: &Figure, sf: &Surface, s: &mut String, top: f64, w: f64,
 
     // faces, far to near
     let p3 = |i: usize, j: usize| (bx(sf.x[i]), by(sf.y[j]), sf.z[j * nx + i]);
+    let kept = |i: usize, j: usize| inside(sf.x[i], x0, x1) && inside(sf.y[j], y0, y1) && inside(sf.z[j * nx + i], z0, z1);
     let mut quads: Vec<Quad> = Vec::with_capacity((nx - 1) * (ny - 1));
     for j in 0..ny - 1 {
         for i in 0..nx - 1 {
             let c = [p3(i, j), p3(i + 1, j), p3(i + 1, j + 1), p3(i, j + 1)];
-            if c.iter().any(|q| !q.2.is_finite()) {
+            if c.iter().any(|q| !q.2.is_finite()) || ![(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].iter().all(|&(a, b)| kept(a, b)) {
                 continue;
             }
             let zmean = c.iter().map(|q| q.2).sum::<f64>() / 4.0;
@@ -125,7 +129,7 @@ pub(crate) fn draw(fig: &Figure, sf: &Surface, s: &mut String, top: f64, w: f64,
     quads.sort_by(|a, b| a.0.total_cmp(&b.0));
     let dense = quads.len() > 3600;
     for (_, zm, q) in &quads {
-        let col = fig.colormap.hex((zm - z0) / (z1 - z0));
+        let col = fig.colormap.hex(((zm - z0) / (z1 - z0)).clamp(0.0, 1.0));
         if sf.mesh {
             let _ = write!(s, r##"<path class="face" d="{}" fill="nm:bg" stroke="{col}" stroke-width="0.9"/>"##, poly(q));
         } else if dense {
