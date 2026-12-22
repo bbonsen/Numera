@@ -707,6 +707,8 @@ struct Var {
     /// Declared in the component (not a connector variable).
     own: bool,
     potential_pin: bool,
+    /// Kept as a state where there is a choice (`stateSelect = StateSelect.prefer`).
+    prefer: bool,
 }
 
 struct Equation {
@@ -1082,13 +1084,13 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
             }
             names.var_index.insert(name.clone(), names.vars.len());
             let user_start = v.start.as_ref().is_some_and(|s| uses_any(s, &|n| inst.params.contains_key(n)));
-            names.vars.push(Var { name, explicit_start: start.is_some(), start, fixed: v.fixed, user_start, own: true, potential_pin: false });
+            names.vars.push(Var { name, explicit_start: start.is_some(), start, fixed: v.fixed, user_start, own: true, potential_pin: false, prefer: v.prefer });
         }
         for p in &comp.ports {
             for cv in &p.vars {
                 let name = format!("{id}.{}.{}", p.name, cv.name);
                 names.var_index.insert(name.clone(), names.vars.len());
-                names.vars.push(Var { name, start: None, explicit_start: false, fixed: false, user_start: false, own: false, potential_pin: !cv.flow && p.connector == "Pin" });
+                names.vars.push(Var { name, start: None, explicit_start: false, fixed: false, user_start: false, own: false, potential_pin: !cv.flow && p.connector == "Pin", prefer: false });
             }
         }
     }
@@ -1563,7 +1565,8 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
                 let mut row = Vec::new();
                 for &(v, k) in &cols {
                     let d = diff(&eqs[e].r, &Expr::sym(&dname(&names.vars[v].name, k)));
-                    varies |= d.symbols().iter().any(|s| !matches!(names.kind(s.as_sym().unwrap_or_default()), Kind::Param));
+                    // only the chosen dummies' block decides whether the choice can turn bad
+                    varies |= chosen.contains(&(v, k)) && d.symbols().iter().any(|s| !matches!(names.kind(s.as_sym().unwrap_or_default()), Kind::Param));
                     row.push(Tape::new(&d, &leaf)?);
                 }
                 jac.push(row);
@@ -1766,18 +1769,26 @@ fn select_columns(g: &[usize], cols: &[(usize, u32)], eqs: &[Equation], names: &
             }
         }
     }
-    // numeric: full pivoting
+    // numeric: full pivoting, first among the columns of variables not preferred as states
+    // (a preferred state becomes a dummy only where nothing else can)
+    let prefer: Vec<bool> = cols.iter().map(|&(v, _)| names.vars[v].prefer).collect();
     let (mut rows, mut free): (Vec<usize>, Vec<usize>) = ((0..n).collect(), (0..m).collect());
     let mut chosen = Vec::new();
     let mut a = jac.clone();
+    let scale = jac.iter().flatten().fold(0.0f64, |x, y| x.max(y.abs()));
+    let mut all = !prefer.iter().any(|&p| p);
     while !rows.is_empty() {
         let mut best = (0.0, 0, 0);
         for &r in &rows {
             for &c in &free {
-                if a[r][c].abs() > best.0 {
+                if (all || !prefer[c]) && a[r][c].abs() > best.0 {
                     best = (a[r][c].abs(), r, c);
                 }
             }
+        }
+        if !all && best.0 <= 1e-8 * scale {
+            all = true;
+            continue;
         }
         if best.0 <= 1e-12 {
             break;
@@ -1800,7 +1811,7 @@ fn select_columns(g: &[usize], cols: &[(usize, u32)], eqs: &[Equation], names: &
         let inc: Vec<Vec<usize>> = (0..n)
             .map(|r| {
                 let mut cs: Vec<usize> = (0..m).filter(|&c| structural[r][c]).collect();
-                cs.sort_by(|&x, &y| jac[r][y].abs().total_cmp(&jac[r][x].abs()));
+                cs.sort_by(|&x, &y| prefer[x].cmp(&prefer[y]).then(jac[r][y].abs().total_cmp(&jac[r][x].abs())));
                 cs
             })
             .collect();
@@ -1930,6 +1941,7 @@ pub fn domain_name(connector: &str) -> &str {
         "RotFlange" => "a rotational flange",
         "FluidPort" => "a hydraulic port",
         "HeatPort" => "a heat port",
+        "Frame" => "a planar frame",
         c => c,
     }
 }
@@ -2042,7 +2054,7 @@ fn find_alias(r: &Expr, names: &Names) -> Option<(usize, Expr)> {
                 return None;
             }
             // keep the variable with a start value, else the component's own, else the first
-            let score = |v: usize| (names.vars[v].explicit_start, names.vars[v].own, std::cmp::Reverse(v));
+            let score = |v: usize| (names.vars[v].prefer, names.vars[v].explicit_start, names.vars[v].own, std::cmp::Reverse(v));
             let (gone, cg, keep, ck) = if score(*va) >= score(*vb) { (*vb, cb, xa, ca) } else { (*va, ca, xb, cb) };
             Some((gone, Expr::mul(vec![Expr::int(-cg as i128), Expr::add(vec![Expr::mul(vec![Expr::int(ck as i128), keep.clone()]), rest])])))
         }

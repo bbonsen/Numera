@@ -1,0 +1,36 @@
+{
+  "name": "fmu_plant",
+  "dt": 0.0005,
+  "t_end": 0.2,
+  "solver": "rk4",
+  "notes": [
+    { "text": "A plant to export as an FMU: an RC filter (τ = 10 ms) and a lightly damped oscillator (20 rad/s), both driven by u. Its inport and outports become the FMU's variables (see fmu_roundtrip.nm).", "pos": [20, 0], "size": "large" }
+  ],
+  "blocks": [
+    { "id": "u", "type": "inport", "value": 0, "pos": [20, 110] },
+    { "id": "V1", "type": "SignalVoltage", "pos": [170, 98] },
+    { "id": "GND1", "type": "Ground", "pos": [172, 210] },
+    { "id": "R1", "type": "Resistor", "R": 1000, "pos": [240, 60] },
+    { "id": "C1", "type": "Capacitor", "C": 1e-5, "rotation": 90, "pos": [343, 120] },
+    { "id": "GND2", "type": "Ground", "pos": [340, 210] },
+    { "id": "Vm", "type": "VoltageSensor", "pos": [450, 120] },
+    { "id": "GND3", "type": "Ground", "pos": [452, 230] },
+    { "id": "vc", "type": "outport", "pos": [570, 132] },
+    { "id": "osc", "type": "transfer_fn", "num": [400], "den": [1, 8, 400], "pos": [170, 290] },
+    { "id": "z", "type": "outport", "pos": [570, 302] }
+  ],
+  "connections": [
+    ["u", "V1"],
+    ["Vm", "vc"],
+    ["u", "osc"],
+    ["osc", "z"]
+  ],
+  "links": [
+    ["V1.n", "GND1.p"],
+    ["V1.p", "R1.p"],
+    ["R1.n", "C1.p"],
+    ["C1.n", "GND2.p"],
+    ["Vm.p", "C1.p"],
+    ["Vm.n", "GND3.p"]
+  ]
+}

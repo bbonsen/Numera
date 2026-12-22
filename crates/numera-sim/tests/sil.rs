@@ -1090,3 +1090,80 @@ fn ga1_rate_limiter_agrees_bit_for_bit() {
         assert_eq!(hex(line).to_bits(), w.to_bits(), "{line} against {w:?}");
     }
 }
+
+// ---- networks that switch their states (dynamic state selection) in C ----
+
+/// The Cartesian pendulum of M8 as one network block: released from `theta0` it passes the
+/// horizontal and the bottom, switching between x and y as its states.
+fn cartesian_pendulum(theta0: f64, solver: &str, dt: f64, t_end: f64, driven: bool) -> Model {
+    use numera_sim::physical::{lang, library, network};
+    let src = r#"model Pendulum
+         parameter Real L(unit = "m") = 1;
+         parameter Real g(unit = "m/s2") = 9.81;
+         parameter Real theta0(unit = "rad") = 2;
+         parameter Real d(unit = "1/s") = 0;
+         input Real f(unit = "m/s2");
+         Real x(unit = "m", start = L * sin(theta0));
+         Real y(unit = "m", start = -L * cos(theta0));
+         Real vx(unit = "m/s", start = 0);
+         Real vy(unit = "m/s", start = 0);
+         Real lam(unit = "1/s2");
+         output Real px(unit = "m");
+         output Real py(unit = "m");
+       equation
+         der(x) = vx;
+         der(y) = vy;
+         der(vx) = -lam * x - d * vx + f;
+         der(vy) = -lam * y - g - d * vy;
+         x^2 + y^2 = L^2;
+         px = x;
+         py = y;
+       end Pendulum;"#;
+    let src = if driven { src.to_string() } else { src.replace("input Real f(unit = \"m/s2\");", "").replace(" + f;", ";") };
+    let mut lib: std::collections::HashMap<String, lang::Class> = library::classes().clone();
+    for c in lang::parse(&src).unwrap() {
+        lib.insert(c.name.clone(), c);
+    }
+    let comp = library::resolve(&lib["Pendulum"], &lib).unwrap();
+    let params: std::collections::BTreeMap<String, f64> = [("theta0".to_string(), theta0), ("d".to_string(), 0.1)].into();
+    let net = network::build(&[network::Instance { id: "P", comp: &comp, params: &params }], &[], Default::default()).unwrap();
+    assert!(net.selects_states());
+    let mut blocks = r#"[{"id":"px","type":"outport"},{"id":"py","type":"outport"}"#.to_string();
+    if driven {
+        blocks.push_str(r#",{"id":"push","type":"sine","amplitude":2,"frequency":0.7}"#);
+    }
+    let mut model = parse_model(&format!(r#"{{"name":"pend","dt":{dt},"t_end":{t_end},"solver":"{solver}","blocks":{blocks}],"connections":[]}}"#)).unwrap();
+    model.blocks.push(model::Block::new("P", model::BlockKind::PhysicalNetwork(std::sync::Arc::new(net))));
+    model.connections.push(("P:1".into(), "px".into()));
+    model.connections.push(("P:2".into(), "py".into()));
+    if driven {
+        model.connections.push(("push".into(), "P".into()));
+    }
+    model
+}
+
+/// The generated C switches its states where the simulator does and gives the same
+/// positions at every step: RK4 and Euler, free and driven by a signal, ROS2.
+#[test]
+fn generated_c_matches_simulation_dynamic_state_selection() {
+    let m = cartesian_pendulum(2.0, "rk4", 0.001, 4.0, false);
+    // it does switch: x near the bottom, y near the horizontal
+    let r = simulate(&m).unwrap();
+    let px = &r.signals["px"];
+    assert!(px.iter().any(|&x| x > 0.99) && px.iter().any(|&x| x < -0.99), "it swings through");
+    check_sil(&m, "pend_rk4");
+    check_sil(&cartesian_pendulum(2.0, "euler", 0.0002, 2.0, false), "pend_euler");
+    check_sil(&cartesian_pendulum(2.5, "rk4", 0.002, 5.0, true), "pend_driven");
+    check_sil(&cartesian_pendulum(2.0, "ros2", 0.002, 3.0, false), "pend_ros2");
+}
+
+/// Planar mechanics in C: the double pendulum (joint coordinates, explicit) and the
+/// slider-crank (a closed loop: its constraints solved by Newton inside every step).
+#[test]
+fn generated_c_matches_simulation_planar_mechanics() {
+    let mut m = physical_example("double_pendulum", "rk4", 0.002, 3.0);
+    m.blocks.retain(|b| b.id != "path");
+    m.connections.retain(|(_, d)| !d.starts_with("path"));
+    check_sil(&m, "planar_double");
+    check_sil(&physical_example("slider_crank", "rk4", 0.001, 1.0), "planar_crank");
+}

@@ -14,7 +14,7 @@
   "use strict";
 
   /** The colour of a domain's ports and links. */
-  const DOMAIN_COLOR = { electrical: "#3b82f6", translational: "#16a34a", rotational: "#d97706", hydraulic: "#0891b2", thermal: "#dc2626" };
+  const DOMAIN_COLOR = { electrical: "#3b82f6", translational: "#16a34a", rotational: "#d97706", hydraulic: "#0891b2", thermal: "#dc2626", planar: "#7c3aed" };
 
   // ------------------------------------------------------------ drawing pieces
   const f = (x) => Math.round(x * 10) / 10;
@@ -183,6 +183,42 @@
     },
     temperature_sensor: { w: 60, h: 30, ports: { port: [0, 15, L] }, outs: [[60, 15, R]], body: sensorBody(60, 30), texts: [[30, 15, "T"]] },
     heat_flow_sensor: { w: 60, h: 40, ports: fports(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "Q"]] },
+    // ---- planar mechanics: frames are small circles on the links
+    planar_fixed: { w: 34, h: 50, ports: { frame: [34, 25, R] }, body: path(wall(16, 5, 45)) + path(`M16,25 H30`, "thick") + circle(30, 25, 3, "fill") },
+    // a body: a plate with its centre of mass (the frame) marked
+    body: {
+      w: 70, h: 50, ports: { frame: [0, 25, L] },
+      body: path(`M0,25 H14`, "thick") + `<rect class="sym fill" x="14" y="5" width="50" height="40" rx="6"/>` + circle(39, 25, 7) + `<path class="sym solid" d="M39,18 A7,7 0 0 1 46,25 L39,25 Z M39,32 A7,7 0 0 1 32,25 L39,25 Z"/>`,
+    },
+    // a rigid bar between two frames
+    bar: { w: 80, h: 24, ports: twoPort(80, 24, "frame_a", "frame_b"), body: path(`M0,12 H6 M74,12 H80`) + `<rect class="sym fill" x="6" y="7" width="68" height="10" rx="5"/>` + circle(13, 12, 2.5) + circle(67, 12, 2.5) },
+    // two links turning about a pin
+    revolute: {
+      w: 70, h: 44, ports: twoPort(70, 44, "frame_a", "frame_b"),
+      body: path(`M0,22 H24`, "thick") + path(`M46,22 L70,22`, "thick") + circle(35, 22, 11, "fill") + circle(35, 22, 4) + path(`M28,9 A15,15 0 0 1 49,14`, "thin") + `<path class="sym solid" d="M47,9 L52,16 L45,16 Z"/>`,
+    },
+    // a rod sliding in a sleeve
+    prismatic: {
+      w: 80, h: 40, ports: twoPort(80, 40, "frame_a", "frame_b"),
+      body: path(`M0,20 H12`, "thick") + `<rect class="sym fill" x="12" y="8" width="34" height="24"/>` + path(`M24,20 H80`, "thick") + path(`M16,36 H42 M38,33 L42,36 L38,39`, "thin"),
+    },
+    planar_spring: {
+      w: 80, h: 56, ports: twoPort(80, 56, "frame_a", "frame_b"),
+      body: circle(3, 28, 3, "fill") + circle(77, 28, 3, "fill") + path(`M6,28 H14 M66,28 H74 M14,10 V46 M66,10 V46`) + path(`M14,14 H22`) + path(coil(22, 58, 14, 4, 6)) + path(`M58,14 H66`) + path(dashpot(14, 66, 42, 7)),
+    },
+    world_force: {
+      w: 70, h: 50, ports: { frame: [70, 25, R] }, ins: [[0, 12, L], [0, 25, L], [0, 38, L]],
+      body: path(`M0,12 H10 M0,25 H10 M0,38 H10`) + `<rect class="sym fill" x="10" y="4" width="22" height="42" rx="2"/>` + path(`M32,25 H56`, "thick") + `<path class="sym solid" d="M52,17 L68,25 L52,33 Z"/>`,
+      texts: [[21, 25, "F"]],
+    },
+    frame_sensor: {
+      w: 64, h: 50, ports: { frame: [0, 25, L] }, outs: [[64, 12, R], [64, 25, R], [64, 38, R]],
+      body: path(`M0,25 H18`) + circle(31, 25, 13, "fill") + path(`M44,25 H64 M42,17 L50,12 H64 M42,33 L50,38 H64`), texts: [[31, 25, "r"]],
+    },
+    frame_speed_sensor: {
+      w: 64, h: 50, ports: { frame: [0, 25, L] }, outs: [[64, 12, R], [64, 25, R], [64, 38, R]],
+      body: path(`M0,25 H18`) + circle(31, 25, 13, "fill") + path(`M44,25 H64 M42,17 L50,12 H64 M42,33 L50,38 H64`), texts: [[31, 25, "v"]],
+    },
   };
   /** A component whose symbol is unknown (a user component, later): a box with its ports. */
   function boxSymbol(c) {

@@ -10,6 +10,7 @@
 
 pub mod lang;
 pub mod library;
+pub mod modelica;
 pub mod network;
 mod tape;
 pub mod units;
@@ -43,6 +44,7 @@ pub fn connector_domain(connector: &str) -> &str {
         "RotFlange" => "rotational",
         "FluidPort" => "hydraulic",
         "HeatPort" => "thermal",
+        "Frame" => "planar",
         other => other,
     }
 }

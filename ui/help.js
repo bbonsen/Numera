@@ -1356,7 +1356,20 @@ it can log every step to a CSV file, run faster than real time or as fast as it 
 <p><b>Real time.</b> Press <b>Real time</b> next to Simulate to run a fixed-step model paced to the clock, at the speed chosen next to it,
 to the stop time or until Stop. The plots scroll while it runs, and each change of a number in the diagram is taken between two
 steps; other changes wait for the next run. The bar above the plots shows the overruns (steps that ended late) and the load of a step.
-In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code>.</p>`,
+In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code>.</p>
+<p><b>FMUs.</b> A Functional Mock-up Unit (<code>.fmu</code>, FMI 2.0 or 3.0) is a model from another tool. The <b>FMU</b> block
+(under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real inputs and outputs become the block's ports.
+As a <b>co-simulation</b> the FMU takes a step every <b>ts</b> (by default its own step size) with the inputs held over the step,
+and its outputs are those of its last step; with <b>Model Exchange</b> the model's solver integrates the FMU's states, so it
+matches the FMU's model as closely as the solver allows (FMUs with event indicators run as co-simulation only). Set its parameters by
+name under <b>parameters</b>. The FMU's binary for this computer is used, or its C sources are compiled (cc, gcc or clang). An FMU runs
+its own code: open FMUs only from people you trust. An FMU block has no generated C and cannot be linearized.</p>
+<p><b>Exporting an FMU.</b> <code>numera fmu model.nsim -o model.fmu</code> (or <code>fmuexport("model.nsim", "model.fmu")</code> in code)
+makes an FMU of a model from its generated C: its inports are the FMU's inputs, its outports its outputs, its step size <b>dt</b>.
+<code>--fmi 3</code> (<code>"FMI", 3</code>) for FMI 3.0, <code>--me</code> (<code>"ModelExchange", true</code>) adds Model Exchange for
+models without sampled blocks, modes or events; the FMU holds its C sources and, with a C compiler, a binary for this computer. A
+co-simulation of it steps whole steps of <b>dt</b> from t = 0; one instance runs at a time. <code>examples/fmu_roundtrip.nm</code>
+exports <code>fmu_plant.nsim</code> and runs it in <code>fmu_host.nsim</code>.</p>`,
     },
     {
       id: "physical",
@@ -1388,11 +1401,21 @@ Accumulator, PressureSensor and FlowSensor.</li>
 ThermalConductor, Convection (<code>h A</code>), Radiation (<code>σ ε A (T_a⁴ − T_b⁴)</code>), FixedTemperature (the surroundings),
 PrescribedTemperature, Heater (a heat flow from a signal), HeatingResistor (an electrical resistor whose power heats its heat port),
 TemperatureSensor and HeatFlowSensor. For °C, subtract 273.15 from a sensor's output.</li>
+<li><b>Planar mechanics</b> (bodies moving in the x–y plane, gravity along −y): a <b>frame</b> port carries a point's position
+<code>x</code>, <code>y</code> and angle <code>phi</code>, and the forces <code>fx</code>, <code>fy</code> (in the world's axes) and torque
+<code>tau</code> there. PlanarFixed (the world), Body (mass <code>m</code> and inertia <code>J</code> at its centre of mass, its frame;
+<code>g = 0</code> switches gravity off), FixedTranslation (a rigid bar without mass: frame_b at <code>(rx, ry)</code> from frame_a, in
+frame_a's axes), Revolute (a pin: angle <code>phi</code> from <code>phi0</code>, speed <code>w0</code>, damping <code>d</code>), Prismatic
+(a slide along <code>(ex, ey)</code>: travel <code>s</code> from <code>s0</code>), PlanarSpringDamper (along the line between two
+points, unstretched length <code>L0</code>), WorldForce (forces and a torque from three signals), FrameSensor (<code>x</code>,
+<code>y</code>, <code>phi</code>) and FrameSpeedSensor. The joints' angles and travels are the states, so a chain runs in joint
+coordinates and closed loops (a slider-crank) are solved at every step; probe <code>joint.phi</code> for an angle. A body hangs where
+its joints put it: set the joints' start values, not the body's.</li>
 </ul>
 <p>Components with ports of two domains join them: the EMF (a circuit and a shaft), the Pump (a shaft and oil), the Cylinder (oil and a
 rod), the HeatingResistor (a circuit and heat) and the RackPinion (a shaft and a rack).</p>
 <p><b>Linking.</b> Physical ports are small squares in the colour of their domain: blue for electrical, green for translational, orange for
-rotational, cyan for hydraulic, red for thermal. Drag from a square to another to link them; drop onto a link to join the node at its nearer end. A dot marks a port where
+rotational, cyan for hydraulic, red for thermal, purple for planar frames. Drag from a square to another to link them; drop onto a link to join the node at its nearer end. A dot marks a port where
 several links meet. A port cannot be linked to one of another domain: an EMF joins a circuit to a shaft. Select a link to delete it.
 <kbd>R</kbd> turns the selected components a quarter turn.</p>
 <p><b>Signals in and out.</b> Driven sources (SignalVoltage, SignalCurrent, Force, Torque, Position, SignalPressure, SignalFlow, Heater, PrescribedTemperature) and
@@ -1427,7 +1450,9 @@ nothing depends on is left free automatically.</p>
 motor built from R, L, EMF, inertia and friction, with a probe of its current), <code>examples/quarter_car.nsim</code> (a quarter car over a bump),
 <code>examples/buck_converter.nsim</code> (a switching converter), <code>examples/hard_stop.nsim</code> (a mass bouncing on a stop)
 <code>examples/stick_slip.nsim</code> (dry friction), <code>examples/hydraulic_cylinder.nsim</code> (position control of a cylinder
-through a proportional valve) and <code>examples/heated_room.nsim</code> (a room, a wall and a window with a thermostat over two days).</p>
+through a proportional valve) and <code>examples/heated_room.nsim</code> (a room, a wall and a window with a thermostat over two days),
+<code>examples/double_pendulum.nsim</code> (a chaotic double pendulum, its tip on an XY scope) and
+<code>examples/slider_crank.nsim</code> (a motor turning a crank that drives a slider against a spring).</p>
 <p><b>In the file</b> a component is <code>{"id": "C1", "type": "Capacitor", "C": 1e-5}</code> and the links are a list of port pairs:</p>
 <pre>"links": [["R1.n", "C1.p"], ["C1.n", "GND1.p"]]</pre>
 <p><b>Own components</b> are written in a Modelica-like language (see <code>docs/PHYSICAL-MODELLING.md</code>). Modes are
@@ -1435,7 +1460,8 @@ through a proportional valve) and <code>examples/heated_room.nsim</code> (a room
 for the value before the event), used in if-expressions (<code>v = s * (if off then 1 else Ron)</code>) and if-equations.</p>
 <p><b>C code.</b> <b>Generate C</b> works with physical components: the network becomes C functions with the same steps as the
 simulator (and Newton's method where an own component needs it), the switching of diodes, switches and stops happens at the steps,
-and the result matches the simulation step by step. Use RK4, or ROS2 for stiff models (a diode's tiny on-resistance): it stays
+and the result matches the simulation step by step; a network that changes its choice of states as it moves (a pendulum written in
+x and y) switches them in C too. Use RK4, or ROS2 for stiff models (a diode's tiny on-resistance): it stays
 stable at a step a board can keep. Components that only make up the simulated plant (behind an analog input and a PWM output) stay
 out of the firmware.</p>
 <p><b>In subsystems.</b> Components can sit in subsystems, at any depth. A <b>Connection port</b> block (under Scopes &amp; ports)
@@ -1444,6 +1470,12 @@ subsystem's block (its <b>side</b> puts it on the left or right). What is linked
 can spread over several levels and is simulated, linearized and generated to C as one. <b>Make subsystem</b> adds the connection
 ports itself. Components cannot be in a conditional subsystem: a network always runs. In the file a subsystem has its own
 <code>"links"</code>, and outside its ports are <code>"plant.p"</code>.</p>
+<p><b>From Modelica.</b> <code>importmodelica("circuit.mo", "circuit.nsim")</code> (or <code>numera modelica circuit.mo</code>)
+reads a Modelica model built from Standard Library components that Numera has — resistors, capacitors, sources and sensors,
+masses, springs, inertias, gears, heat capacitors, a few signal sources — joined by <code>connect</code> equations, and writes it as
+a block model: its <code>parameter</code>s go into the model's init code, start values such as <code>Mass m(s(start = 0.1))</code>
+into the components, the placement and the experiment's stop time along. Other classes, equations and <code>extends</code> are
+refused with their line. FMUs from other tools run in the <b>FMU</b> block (see Simulation &amp; C code).</p>
 <p>Not yet: live tuning of component parameters, and <code>when</code> equations.
 The design is in <code>docs/PHYSICAL-MODELLING.md</code>.</p>`,
     },

@@ -2,7 +2,10 @@
 
 Status: M1 (the core), M2 (index reduction and initialization), M3 (the editor), M4 (events),
 M5 (analysis), M6 (C code), M7 (hydraulic and thermal) and M8's DAE path (without the optional
-exchange formats) are built — see "M1 as built" to "M8 as built" under §5. Roadmap row: ARCHITECTURE.md §11,
+exchange formats) are built — see "M1 as built" to "M8 as built" under §5 — and since then
+switching states in C, planar mechanics, M9's FMU exchange (see "M9 as built"; checked
+against Numera's own FMUs, not yet against the Reference FMUs or an FMI checker) and a small
+Modelica import (see "Modelica import as built"). Roadmap row: ARCHITECTURE.md §11,
 phase 9.
 
 Decided (2026-12-21): a Modelica-like component language; the first release covers the
@@ -543,10 +546,143 @@ being good ones, which is where a residual solver was meant to step in. M8 does 
   2 rad, through the horizontal and the bottom, by hand (4 switches, error 4e-13) and in the
   engine with Rodas4 and Dormand–Prince. Without the switch the same pendulum loses its
   solution at the bottom.
-- Not yet: generated C for networks that switch their states (refused with a message); a
-  library component that needs it (planar mechanics); `ode15i` for index 2 and up. The
-  optional exchange part, Modelica subset import and FMU (FMI 2/3) import and export, is not
-  started.
+- Not yet (then): generated C for networks that switch their states and planar mechanics —
+  both built since, below; `ode15i` for index 2 and up. The optional exchange part moved to M9;
+  a small Modelica import is built since (below).
+
+### Switching states in C as built
+
+- `network/c.rs`: a network with variants gets the functions of each variant (`N<i>_0_…`,
+  `N<i>_1_…`) and dispatchers under `N<i>` that pass each call to the variant the selection mode
+  names (`N<i>_values`, `N<i>_initial`); outputs and derivatives are read through `N<i>_y(k)`
+  and `N<i>_dx(k)`. `N<i>_update` runs the variant's event iteration (or, without modes, the one
+  evaluation the simulator's does), evaluates every choice's pivot determinant with the same
+  partial pivoting as `det`, and when the current one loses (below half the best) moves the
+  values by name into the better variant's guesses and states, as `Network::update_modes`.
+  `codegen.rs` only lost its refusal and resets the guesses through `Network::c_reset`.
+- Tests (`tests/sil.rs`): the Cartesian pendulum released at 2 rad, through the horizontal and
+  the bottom, against the simulator at every step to 1e-9 — RK4, Euler, ROS2, and driven by a
+  signal (a network with inputs, so with `N<i>_initial`), each with and without live tuning.
+
+### Planar mechanics as built
+
+- **Connector** `Frame`: `x`, `y` (m), `phi` (rad), and the flows `fx`, `fy` (N, world axes)
+  and `tau` (N·m); the domain `planar`, purple in the editor.
+- **Library** (`library.mo`): PlanarFixed, Body (mass and inertia at its frame, the centre of
+  mass; gravity `g` along −y), FixedTranslation (a massless rigid bar, offset `(rx, ry)` in
+  frame_a's axes), Revolute (angle, speed, acceleration, damping `d`), Prismatic (travel along
+  `(ex, ey)`, damping), PlanarSpringDamper (along the line between two points, length `L0`),
+  WorldForce (three signals), FrameSensor and FrameSpeedSensor.
+- **State preference**: `Real phi(stateSelect = StateSelect.prefer)` (also `always`; `default`,
+  `avoid` and `never` are accepted and change nothing). The dummy derivatives are chosen by full
+  pivoting among the variables not preferred first, and a preferred one only where nothing else
+  can be; alias elimination keeps a preferred variable. The joints prefer their coordinates, so
+  a chain runs in joint angles (the double pendulum's states are `j1.phi`, `j1.w`, `j2.phi`,
+  `j2.w`), and a closed loop keeps one joint and solves the loop by Newton.
+- **Dynamic selection only where it matters**: a network now gets variants only when the
+  pivot block of the *chosen* dummies depends on the variables (before: of any candidate). A
+  choice whose block is constant (joint coordinates, capacitor loops) never turns bad.
+- **Editor**: symbols for every component (a pin joint, a slide in a sleeve, a bar, a body with
+  its centre of mass), palette group *Planar mechanics*.
+- **Examples and tests** (`tests/planar.rs`, `tests/sil.rs`): a pendulum against
+  `(m L² + J) φ'' = −m g L cos φ` to 1e-6 and its position against the angle;
+  `examples/double_pendulum.nsim` (energy at the start equal to the start angles' potential
+  energy to 1e-9, drifting less than 1e-5 J over 5 s; the tip, on an XY scope, where the angles
+  place it); `examples/slider_crank.nsim` (a motor torque, a flywheel, crank, rod and slider on
+  a guide against a spring; the slider's travel `r cos θ + √(l² − r² sin² θ)` to 1e-7); both in
+  C against the simulation (the slider-crank's loop by Newton in every step).
+- Not yet: bodies with their frame away from the centre of mass (use a FixedTranslation), a
+  joint driven by a rotational flange (use WorldForce's torque), contact and friction between
+  bodies, 3-D mechanics.
+
+### M9 as built
+
+FMU exchange, FMI 2.0 and 3.0, in `crates/numera-sim/src/fmu/` (no new crates: `zip` and
+`quick-xml` were already in the workspace; shared libraries are opened with `dlopen` /
+`LoadLibraryW` directly).
+
+- **Reading** (`desc.rs`): `modelDescription.xml` of both versions — the interfaces with their
+  model identifiers and (FMI 2) source files, the variables (Real/Float64 ones are used; others
+  are listed), causality, start values, derivatives, outputs with their dependencies, event
+  indicators, the default experiment.
+- **Export** (`export.rs`): `fmu::export(model, opts)` → the bytes of a `.fmu`. The model's
+  generated C (fixed-step solver; its inports and outputs are the FMU's inputs and outputs,
+  scalars and vector elements `u[1]`…; bus ports refused) is wrapped by `fmi2.c` or `fmi3.c`,
+  which `#include` it: value references are the inputs, then the outputs, then (Model
+  Exchange) the states and their derivatives. A co-simulation step is a whole number of the
+  model's steps `dt` from t = 0 (`fixedInternalStepSize` in FMI 3); outputs read after a step
+  are the outputs at the new time (`{name}_output_at`, added to the generated C, evaluates
+  them without stepping). Model Exchange is offered only for models without sample times,
+  modes, events or discrete states: the importer sets time, states and inputs and reads the
+  derivatives (`outputs` + `derivatives` of the generated C). The generated C keeps its state
+  in statics, so the FMU says `canBeInstantiatedOnlyOncePerProcess`. The zip holds
+  `modelDescription.xml`, `sources/` (plus `buildDescription.xml` for FMI 3) and, when a C
+  compiler is found, `binaries/<platform>/<id>.<dylib|so|dll>` for this computer. Entry points:
+  `numera fmu model.nsim [-o out.fmu] [--fmi 2|3] [--me] [--no-binary]` and
+  `fmuexport("model.nsim", "out.fmu", "FMI", 3, "ModelExchange", true)`.
+- **Import** (`import.rs`, `mod.rs`): `fmu::get(path)` unpacks an FMU once per file version
+  (cached by path and modification time); the binary for this computer is used, or the C
+  sources are compiled the first time an instance needs them (reading the ports never
+  compiles). Each `Instance` loads its own copy of the binary, so FMUs that keep statics (as
+  Numera's do) run as several blocks and in several simulations at once. Callbacks: a logger
+  that collects error messages (FMI 2's variadic logger is taken with its format string),
+  `calloc`/`free`.
+- **The FMU block** (`BlockKind::Fmu { file, interface, params, ts }`): its ports are the FMU's
+  Real inputs and outputs (scalar). Co-Simulation (default when the FMU has it) is a sampled
+  block at `ts` (default the FMU's step size, else `dt`): at a hit it steps the FMU to the hit
+  time and holds the outputs; the inputs are set at the hit for the next step, so it has no
+  direct feedthrough. Model Exchange gives the FMU's states to the model's solver (initial
+  values from the FMU after initialization); outputs and derivatives are evaluated at the
+  solver's points, feedthrough from the FMU's output dependencies. Refused: Model Exchange
+  FMUs with event indicators (use their Co-Simulation interface), FMU blocks in conditional
+  subsystems, in generated C and in `linearize`. Instances live in the run's `Runtime`
+  (beside the script interpreter).
+- **Editor**: the FMU block under Custom; its ports and the FMU's name, version, interfaces
+  and parameters come from the kernel's `fmu_info`; fields for the file, interface, `ts` and
+  parameters (`name = value`). Wires to an FMU's ports are kept while its file is being read or
+  missing.
+- **Tests** (`tests/fmu.rs`): an exported FMU (both versions) stepped directly against the
+  exact first-order response; a plant with a physical network and a transfer function exported,
+  imported back into a host model and compared with the plant run directly — Co-Simulation with
+  a constant input to 1e-9 (the same solver steps), with a longer communication step, and with a
+  sine (off by the half-step lag of the held input), Model Exchange with a sine to 1e-9; an
+  FMU with only sources, two blocks of one FMU side by side; the exported files and description
+  read back; the error messages. Examples: `fmu_plant.nsim`, `fmu_host.nsim`,
+  `fmu_roundtrip.nm`.
+- **Not yet**: the Reference FMUs and an independent FMI checker (not downloaded: they need the
+  user's OK); events in Model Exchange FMUs (event indicators, time events, `NewDiscreteStates`
+  during the run); Integer/Boolean/String variables; FMU state get/set (so no rollback, no
+  `snapshot` linearization of an FMU); export of models with buses; several instances of one
+  exported FMU in another tool's process.
+
+### Modelica import as built
+
+M8's optional exchange part, a small subset: `physical/modelica.rs` reads one `model` built from
+Standard Library components that Numera has and writes the JSON of a `.nsim` model.
+
+- **Read**: `within` and `import` clauses (a package, `.*` or an alias); `parameter Real`
+  declarations, which become the model's init code so that modifiers can name them;
+  component declarations with modifiers, nested ones for start values (`Mass m(m = 1,
+  s(start = 0.1))`), `displayUnit`/`fixed`/`stateSelect` ignored; `connect` equations —
+  between physical connectors they become links, between a signal output and input wires
+  (`step.y` to `V.v`); `Placement` annotations as block positions; `experiment(StopTime,
+  Interval)` as `t_end` and `dt`. The solver is Rodas4.
+- **Components**: electrical (Ground, Resistor, Capacitor, Inductor, EMF, constant and signal
+  voltage and current sources, voltage and current sensors, IdealDiode), translational (Fixed,
+  Mass, Spring, Damper, SpringDamper, Force, Position, position/speed/force sensors),
+  rotational (Fixed, Inertia, Spring, Damper, IdealGear, Torque, angle/speed/torque sensors),
+  thermal (HeatCapacitor, ThermalConductor, FixedTemperature, PrescribedTemperature,
+  PrescribedHeatFlow, TemperatureSensor) and signals (Constant, Step, Sine, Ramp with its
+  defaults, Gain, Integrator), in `LIBRARY` with their parameter names.
+- **Refused, with the line**: other classes and components (the message lists what is
+  imported), modifiers without a counterpart, equations other than `connect`, variables of the
+  model itself, arrays, `extends`, conditional components.
+- **Entry points**: `importmodelica("m.mo", "m.nsim")` and `numera modelica m.mo [-o m.nsim]`.
+- **Tests** (`tests/modelica.rs`): an RC circuit (imports, parameters, a sensor into a gain)
+  against its exact response, a mass–spring–damper from start values against the exact damped
+  oscillation, a step through a signal voltage into a DC motor (final speed V/k), the messages.
+- **Not yet**: opening `.mo` files in the app, the rest of the Standard Library, models made of
+  models, `extends`, equations.
 
 ### Networks across subsystems as built
 

@@ -15,7 +15,7 @@ function libraryClasses() {
   for (const m of text.matchAll(/(partial\s+)?model\s+(\w+)([\s\S]*?)end\s+\2;/g)) {
     const body = m[3];
     const ports = [];
-    for (const d of body.matchAll(/^\s*(?:Pin|Flange|RotFlange|FluidPort|HeatPort)\s+([\w\s,]+);/gm)) ports.push(...d[1].split(",").map((s) => s.trim()));
+    for (const d of body.matchAll(/^\s*(?:Pin|Flange|RotFlange|FluidPort|HeatPort|Frame)\s+([\w\s,]+);/gm)) ports.push(...d[1].split(",").map((s) => s.trim()));
     classes.set(m[2], {
       partial: !!m[1],
       ports,
@@ -31,7 +31,7 @@ function libraryClasses() {
 
 test("every built-in component has a symbol with its ports", () => {
   const comps = libraryClasses();
-  assert.ok(comps.length >= 52, `found ${comps.length} components`);
+  assert.ok(comps.length >= 61, `found ${comps.length} components`);
   for (const c of comps) {
     const s = P.SYMBOLS[c.icon];
     assert.ok(s, `${c.name}: no symbol ${c.icon}`);

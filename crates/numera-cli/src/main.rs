@@ -23,6 +23,13 @@ Usage:
                                       Simulate a block-diagram model (also: numera <model.nsim>)
   numera codegen <model.nsim> [-o <dir>]
                                       Generate C code for a microcontroller
+  numera fmu <model.nsim> [-o <out.fmu>] [--fmi 2|3] [--me] [--no-binary]
+                                      Export the model as an FMU (Co-Simulation; --me adds
+                                      Model Exchange) with its C sources and a binary for
+                                      this computer
+  numera modelica <model.mo> [-o <out.nsim>]
+                                      Read a Modelica model built from Standard Library
+                                      components as a block model
   numera tune <model.nsim> [--port <port>] [--set <block.parameter=value>]...
               [--watch <seconds>] [--csv <out.csv>]
                                       Show and change the parameters of the program that runs
@@ -115,6 +122,20 @@ fn main() -> ExitCode {
         Some("codegen") => match args.get(1) {
             Some(f) => run_codegen(f, flag(&args, "-o").unwrap_or_else(|| "generated".into())),
             None => Err("usage: numera codegen <model.nsim> [-o <dir>]".into()),
+        },
+        Some("fmu") => match args.get(1).filter(|f| !f.starts_with("--")) {
+            Some(f) => run_fmu(f, &args),
+            None => Err("usage: numera fmu <model.nsim> [-o <out.fmu>] [--fmi 2|3] [--me] [--no-binary]".into()),
+        },
+        Some("modelica") => match args.get(1).filter(|f| !f.starts_with("-")) {
+            Some(f) => std::fs::read_to_string(f)
+                .map_err(|e| format!("cannot read {f}: {e}"))
+                .and_then(|text| numera_sim::physical::modelica::import(&text).map_err(|e| format!("{f}: {e}")))
+                .and_then(|json| {
+                    let out = flag(&args, "-o").unwrap_or_else(|| Path::new(f).with_extension("nsim").to_string_lossy().into_owned());
+                    numera_sim::library::write_document(&out, &json).map(|_| println!("wrote {out}"))
+                }),
+            None => Err("usage: numera modelica <model.mo> [-o <out.nsim>]".into()),
         },
         Some("tune") => match args.get(1).filter(|f| !f.starts_with("--")) {
             Some(f) => run_tune(f, &args),
@@ -402,6 +423,26 @@ fn run_sim(path: &str, csv: Option<String>, plot: Option<String>) -> Result<(), 
         let fig = numera_sim::result_figure(&model.name, &r);
         std::fs::write(&p, fig.to_svg_export()).map_err(|e| e.to_string())?;
         println!("Plot written to {p}");
+    }
+    Ok(())
+}
+
+fn run_fmu(path: &str, args: &[String]) -> Result<(), String> {
+    use numera_sim::fmu::{ExportOptions, Version};
+    warn_unknown_keys(path);
+    let model = numera_sim::load_model(path)?;
+    let version = match flag(args, "--fmi").as_deref() {
+        None | Some("2") | Some("2.0") => Version::V2,
+        Some("3") | Some("3.0") => Version::V3,
+        Some(v) => return Err(format!("--fmi is 2 or 3, not {v}")),
+    };
+    let opts = ExportOptions { version, model_exchange: args.iter().any(|a| a == "--me"), binary: !args.iter().any(|a| a == "--no-binary") };
+    let e = numera_sim::fmu::export(&model, &opts)?;
+    let out = flag(args, "-o").unwrap_or_else(|| format!("{}.fmu", e.model_identifier));
+    std::fs::write(&out, &e.bytes).map_err(|err| format!("cannot write {out}: {err}"))?;
+    println!("wrote {out}");
+    for n in &e.notes {
+        println!("note: {n}");
     }
     Ok(())
 }

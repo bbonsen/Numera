@@ -52,6 +52,8 @@ pub struct Var {
     pub fixed: bool,
     /// A `Boolean` or `Integer`: it changes only at events.
     pub discrete: bool,
+    /// `stateSelect = StateSelect.prefer`: kept as a state where index reduction has a choice.
+    pub prefer: bool,
 }
 
 /// A component class ready to instantiate.
@@ -167,7 +169,13 @@ pub fn resolve(c: &Class, lib: &HashMap<String, Class>) -> Result<Component, Str
                         return Err(at(&format!("`{}` has a value in its declaration: write it as an equation", e.name)));
                     }
                     let fixed = matches!(e.modifier("fixed"), Some(ModVal::Bool(true)));
-                    comp.vars.push(Var { name: e.name.clone(), prefix: p, unit: e.unit().map(str::to_string), start, fixed, discrete: false })
+                    let prefer = match e.modifier("stateSelect") {
+                        None => false,
+                        Some(ModVal::Expr(Ex::Name(n))) if matches!(n.as_str(), "StateSelect.prefer" | "StateSelect.always") => true,
+                        Some(ModVal::Expr(Ex::Name(n))) if matches!(n.as_str(), "StateSelect.default" | "StateSelect.avoid" | "StateSelect.never") => false,
+                        Some(_) => return Err(at(&format!("`{}`: stateSelect is StateSelect.prefer, always, default, avoid or never", e.name))),
+                    };
+                    comp.vars.push(Var { name: e.name.clone(), prefix: p, unit: e.unit().map(str::to_string), start, fixed, discrete: false, prefer })
                 }
             }
             continue;
@@ -185,7 +193,7 @@ pub fn resolve(c: &Class, lib: &HashMap<String, Class>) -> Result<Component, Str
                 Some(_) => return Err(at(&format!("the start value of `{}` must be a number, true or false", e.name))),
                 None => None,
             };
-            comp.vars.push(Var { name: e.name.clone(), prefix: Prefix::None, unit: None, start, fixed: false, discrete: true });
+            comp.vars.push(Var { name: e.name.clone(), prefix: Prefix::None, unit: None, start, fixed: false, discrete: true, prefer: false });
             continue;
         }
         let conn = lib.get(&e.ty).ok_or_else(|| at(&format!("there is no type `{}`", e.ty)))?;

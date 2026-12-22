@@ -1024,6 +1024,34 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
                 "estimated": guessed,
             }))
         }
+        // an FMU block's ports and parameters, for the editor (relative files: from the model's folder)
+        "fmu_info" => {
+            let file = args.get("file").and_then(Json::as_str).filter(|f| !f.trim().is_empty()).ok_or("no FMU file given")?;
+            let base = args.get("path").and_then(Json::as_str).filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent());
+            let path = match base {
+                Some(b) if Path::new(file).is_relative() => b.join(file),
+                _ => Path::new(file).to_path_buf(),
+            };
+            let f = numera_sim::fmu::get(&path)?;
+            let names = |ix: &[usize]| ix.iter().map(|&i| f.desc.vars[i].name.clone()).collect::<Vec<_>>();
+            let params: Vec<Json> = f
+                .desc
+                .vars
+                .iter()
+                .filter(|v| v.causality == numera_sim::fmu::desc::Causality::Parameter && v.real)
+                .map(|v| json!({ "name": v.name, "start": v.start, "description": v.description }))
+                .collect();
+            Ok(json!({
+                "model_name": f.desc.model_name,
+                "fmi": if f.desc.version == numera_sim::fmu::Version::V2 { "2.0" } else { "3.0" },
+                "inputs": names(&f.inputs),
+                "outputs": names(&f.outputs),
+                "params": params,
+                "cs": f.has(false),
+                "me": f.has(true),
+                "step_size": f.desc.step_size,
+            }))
+        }
         "simulate_model" => {
             let model = model_arg(args, it)?;
             let c = numera_sim::Compiled::new(&model)?;
@@ -1437,7 +1465,7 @@ impl Kernel {
                 Ok(json!({ "path": path, "format": format }))
             }
             "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "boards" | "physical_components" | "linearize_model" | "link_model" | "list_libraries" | "library_settings"
-            | "library_settings_set" | "save_library_block" => {
+            | "library_settings_set" | "save_library_block" | "fmu_info" => {
                 model_command(cmd, args, &mut self.interp)
             }
             // live scopes: start a simulation in the background, then poll it

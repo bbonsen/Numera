@@ -11,3 +11,6 @@ numera-sym.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 faer = "0.24.4"
+# FMU exchange (both already used by other crates of the workspace)
+zip = { version = "9", default-features = false, features = ["deflate"] }
+quick-xml = "0.38"

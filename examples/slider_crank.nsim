@@ -1,0 +1,59 @@
+{
+  "name": "slider_crank",
+  "dt": 0.002,
+  "t_end": 2,
+  "solver": "rodas4",
+  "rtol": 1e-8,
+  "atol": 1e-10,
+  "notes": [
+    { "text": "Slider-crank (planar mechanics): a motor torque turns\na flywheel and a 10 cm crank; a 30 cm rod drives\na slider along a guide against a spring.\nA closed kinematic loop: the slider travel is\nr cos θ + √(l² − r² sin² θ).", "pos": [480, 470], "size": "large" }
+  ],
+  "blocks": [
+    { "id": "world", "type": "PlanarFixed", "pos": [40, 200] },
+    { "id": "crank_joint", "type": "Revolute", "phi0": 0, "w0": 10, "d": 0.01, "pos": [110, 202] },
+    { "id": "flywheel", "type": "Body", "m": 2, "J": 0.02, "g": 0, "rotation": 90, "pos": [230, 300] },
+    { "id": "drive", "type": "WorldForce", "pos": [140, 400] },
+    { "id": "zero", "type": "constant", "value": 0, "pos": [0, 380] },
+    { "id": "motor_torque", "type": "constant", "value": 0.5, "pos": [0, 450] },
+    { "id": "crank", "type": "FixedTranslation", "rx": 0.1, "pos": [220, 212] },
+    { "id": "pin", "type": "Revolute", "pos": [330, 202] },
+    { "id": "rod", "type": "FixedTranslation", "rx": 0.3, "pos": [430, 212] },
+    { "id": "rod_mid", "type": "FixedTranslation", "rx": 0.15, "pos": [430, 120] },
+    { "id": "rod_mass", "type": "Body", "m": 0.3, "J": 0.0025, "g": 0, "pos": [560, 110] },
+    { "id": "wrist", "type": "Revolute", "pos": [540, 202] },
+    { "id": "slider", "type": "Body", "m": 0.5, "J": 0.001, "g": 0, "rotation": 90, "pos": [660, 260] },
+    { "id": "guide", "type": "Prismatic", "s0": 0.4, "pos": [430, 300] },
+    { "id": "spring", "type": "PlanarSpringDamper", "c": 20, "d": 0.5, "L0": 0.6, "pos": [560, 360] },
+    { "id": "stop", "type": "PlanarFixed", "x0": 1, "rotation": 180, "pos": [700, 370] },
+    { "id": "theta", "type": "probe", "signal": "crank_joint.phi", "pos": [700, 40] },
+    { "id": "travel", "type": "probe", "signal": "guide.s", "pos": [700, 100] },
+    { "id": "speed", "type": "probe", "signal": "crank_joint.w", "pos": [700, 160] },
+    { "id": "crank_angle", "type": "scope", "pos": [840, 40] },
+    { "id": "slider_travel", "type": "scope", "pos": [840, 100] },
+    { "id": "crank_speed", "type": "scope", "pos": [840, 160] }
+  ],
+  "connections": [
+    ["zero", "drive:1"],
+    ["zero", "drive:2"],
+    ["motor_torque", "drive:3"],
+    ["theta", "crank_angle"],
+    ["travel", "slider_travel"],
+    ["speed", "crank_speed"]
+  ],
+  "links": [
+    ["world.frame", "crank_joint.frame_a"],
+    ["crank_joint.frame_b", "flywheel.frame"],
+    ["crank_joint.frame_b", "crank.frame_a"],
+    ["flywheel.frame", "drive.frame"],
+    ["crank.frame_b", "pin.frame_a"],
+    ["pin.frame_b", "rod.frame_a"],
+    ["pin.frame_b", "rod_mid.frame_a"],
+    ["rod_mid.frame_b", "rod_mass.frame"],
+    ["rod.frame_b", "wrist.frame_a"],
+    ["wrist.frame_b", "slider.frame"],
+    ["world.frame", "guide.frame_a"],
+    ["guide.frame_b", "slider.frame"],
+    ["slider.frame", "spring.frame_a"],
+    ["spring.frame_b", "stop.frame"]
+  ]
+}

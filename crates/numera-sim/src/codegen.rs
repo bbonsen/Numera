@@ -364,6 +364,9 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         .to_lowercase());
     }
     let c = Compiled::new(model)?;
+    if let Some(b) = c.model.blocks.iter().find(|b| matches!(b.kind, BlockKind::Fmu { .. })) {
+        return Err(format!("{}: an FMU block has no generated C (its FMU runs in the simulator only)", b.id.replace(crate::model::PATH_SEP, "/")));
+    }
     // the rate limiter's helper mirrors the simulator's
     debug_assert_eq!(rate_limit(f64::NAN, 1.0, -1.0, 1.0), 1.0);
     let div = c.step_divisors()?;
@@ -429,9 +432,6 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     // physical networks: (block, network); their modes live in M like the relays'
     let nets: Vec<(usize, &crate::physical::Network)> =
         model.blocks.iter().enumerate().filter_map(|(i, b)| if let BlockKind::PhysicalNetwork(n) = &b.kind { Some((i, n.as_ref())) } else { None }).collect();
-    if let Some((i, _)) = nets.iter().find(|(_, n)| n.selects_states()) {
-        return Err(format!("{}: this physical network changes its choice of states as it moves (dynamic state selection), which the generated C does not do yet", model.blocks[*i].id));
-    }
     let has_relay = kinds(|k| matches!(k, BlockKind::Relay { .. } | BlockKind::Condition { .. })) || nets.iter().any(|(_, n)| n.n_modes() > 0);
     // a network's inputs as a C array `u`, and its modes
     let net_u = |i: usize| -> String {
@@ -489,6 +489,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     }
     let _ = writeln!(h, "extern {name}_inputs_t {name}_U;   /* write inputs here before each step */");
     let _ = writeln!(h, "extern {name}_outputs_t {name}_Y;  /* read outputs here after each step */\n");
+    let _ = writeln!(h, "/** Fills {name}_Y with the outputs at time t for the current states, without a step\n * (for co-simulation and FMUs); major = 1 evaluates them as a step does. */\nvoid {name}_output_at(double t, int major);\n");
     if tuning.is_some() {
         let _ = writeln!(h, "/** The parameters: they can be changed between two steps. */\ntypedef struct {{");
         let all = tunables(model);
@@ -1252,7 +1253,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
     if !nets.is_empty() {
         let rs0 = c.initial_run_state();
         for (i, n) in &nets {
-            let _ = writeln!(s, "    memcpy(N{i}_G, N{i}_G0, sizeof N{i}_G);  /* {} */", model.blocks[*i].id);
+            let _ = writeln!(s, "    {}  /* {} */", n.c_reset(&format!("N{i}")), model.blocks[*i].id);
             for k in 0..n.n_modes() {
                 let at = c.mode_offset[*i] + k;
                 let _ = writeln!(s, "    M[{at}] = {};", rs0.modes[at]);
@@ -1481,6 +1482,15 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         let _ = writeln!(s, "    {line}");
     }
     let _ = writeln!(s, "    ++K;\n}}");
+    // the outputs now, for a co-simulation master (an FMU) that reads them between steps
+    let _ = writeln!(s, "\n/* The outputs at time t for the current states, without a step (major: as at a step). */\nvoid {name}_output_at(double t, int major)\n{{");
+    let _ = writeln!(s, "    real_t y[NY_ALLOC] = {{0}};\n    if ({name}_fault) return;\n    outputs(t, X, y, major);");
+    for (i, id, w) in &outports {
+        for k in 0..*w {
+            let _ = writeln!(s, "    {name}_Y.{} = y[{}];", elem(id, *w, k), c.in_idx(*i, 0, k));
+        }
+    }
+    let _ = writeln!(s, "}}");
     let mut s = insert_helpers(s);
     // the same for other values of the parameters
     let version = fingerprint(&[&h, &s, if target.is_some_and(|t| t.precision == Precision::Single) { "single" } else { "" }]);

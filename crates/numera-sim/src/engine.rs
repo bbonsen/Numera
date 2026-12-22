@@ -382,6 +382,16 @@ pub struct Runtime {
     pub host: Host,
     pub scripts: HashMap<usize, String>,
     pub charts: HashMap<usize, ChartFns>,
+    /// The instances of the FMU blocks.
+    pub fmus: HashMap<usize, crate::fmu::Instance>,
+}
+
+/// The FMU of an FMU block and whether it runs as Model Exchange.
+fn fmu_of(kind: &BlockKind) -> Option<(std::sync::Arc<crate::fmu::Fmu>, bool)> {
+    let BlockKind::Fmu { file, interface, .. } = kind else { return None };
+    let f = crate::fmu::get(std::path::Path::new(file)).ok()?;
+    let me = f.model_exchange(interface.as_deref()).ok()?;
+    Some((f, me))
 }
 
 /// Read the data of `from_file` blocks that have not been loaded yet.
@@ -393,6 +403,16 @@ pub fn load_data_files(blocks: &mut [crate::model::Block]) -> Result<(), String>
                 let t = numera_core::data::csv::parse(&text, None).map_err(|e| format!("{}: `{file}`: {}", b.id, e.message))?;
                 let m = t.to_matrix().map_err(|e| format!("{}: `{file}`: {}", b.id, e.message))?;
                 *data = (0..m.rows).map(|r| (0..m.cols).map(|c| m.get(r, c)).collect()).collect();
+            }
+            BlockKind::Fmu { file, interface, params, .. } => {
+                let f = crate::fmu::get(std::path::Path::new(file.as_str())).map_err(|e| format!("{}: {e}", b.id))?;
+                let me = f.model_exchange(interface.as_deref()).map_err(|e| format!("{}: {e}", b.id))?;
+                if me && f.desc.n_event_indicators > 0 {
+                    return Err(format!("{}: the FMU has event indicators, which Model Exchange in Numera does not handle yet: use its Co-Simulation interface", b.id));
+                }
+                for n in params.keys() {
+                    f.param_vr(n).map_err(|e| format!("{}: {e}", b.id))?;
+                }
             }
             BlockKind::Subsystem { blocks, .. } => load_data_files(blocks)?,
             _ => {}
@@ -543,7 +563,7 @@ impl Compiled {
                 continue;
             }
             let shown = b.id.replace(crate::model::PATH_SEP, "/");
-            if matches!(b.kind, BlockKind::Chart { .. } | BlockKind::Script { .. } | BlockKind::Derivative { .. }) {
+            if matches!(b.kind, BlockKind::Chart { .. } | BlockKind::Script { .. } | BlockKind::Fmu { .. } | BlockKind::Derivative { .. }) {
                 return Err(format!("{shown}: a {} block cannot be inside a conditional subsystem", b.kind.type_name()));
             }
             if triggered(i) && matches!(b.kind, BlockKind::RandomNumber { .. }) {
@@ -765,6 +785,7 @@ impl Compiled {
                 BlockKind::Pid { .. } => 2 * w,
                 BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => ss[&i].n(),
                 BlockKind::PhysicalNetwork(n) => n.n_states(),
+                BlockKind::Fmu { .. } => fmu_of(&b.kind).map_or(0, |(f, me)| if me { f.n_states() } else { 0 }),
                 _ => 0,
             };
             n_dstates += match &b.kind {
@@ -818,6 +839,8 @@ impl Compiled {
             BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::DiscreteTf { .. } => ss[&i].has_feedthrough(),
             BlockKind::PhysicalNetwork(n) => n.feedthrough(p),
             BlockKind::PhysicalTap { net, .. } => net.tap_feedthrough(p),
+            // a co-simulation's outputs come from its last step
+            BlockKind::Fmu { .. } => fmu_of(&model.blocks[i].kind).is_none_or(|(f, me)| me && (0..f.outputs.len()).any(|k| f.feedthrough(k, p))),
             _ => true,
         };
         let tap_of: HashMap<usize, usize> = (0..nb)
@@ -1072,6 +1095,20 @@ impl Compiled {
     /// their inputs have at the start ([`Compiled::initial_state`] assumes zero inputs).
     /// Twice, for networks whose inputs depend on other networks.
     pub fn init_networks(&self, rs: &mut RunState, x: &mut [f64]) {
+        // FMUs for Model Exchange: their states after initialization
+        if let Some(rt) = rs.rt.clone() {
+            for (&i, inst) in rt.borrow_mut().fmus.iter_mut() {
+                if inst.me {
+                    let o = self.state_offset[i];
+                    match inst.states() {
+                        Ok(x0) => x[o..o + x0.len()].copy_from_slice(&x0),
+                        Err(e) => {
+                            rs.error.get_or_insert_with(|| format!("{}: {e}", self.model.blocks[i].id));
+                        }
+                    }
+                }
+            }
+        }
         let nets: Vec<usize> = (0..self.model.blocks.len()).filter(|&i| matches!(&self.model.blocks[i].kind, BlockKind::PhysicalNetwork(n) if n.n_inputs() > 0)).collect();
         if nets.is_empty() {
             return;
@@ -1163,7 +1200,7 @@ impl Compiled {
                 }
             }
         }
-        let user = self.model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Script { .. } | BlockKind::Chart { .. }));
+        let user = self.model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Script { .. } | BlockKind::Chart { .. } | BlockKind::Fmu { .. }));
         if user {
             match self.runtime() {
                 Ok(rt) => rs.rt = Some(Rc::new(RefCell::new(rt))),
@@ -1175,7 +1212,7 @@ impl Compiled {
 
     /// Define the script blocks' code and the charts' actions in a new interpreter.
     fn runtime(&self) -> Result<Runtime, String> {
-        let mut rt = Runtime { host: Host::new(), scripts: HashMap::new(), charts: HashMap::new() };
+        let mut rt = Runtime { host: Host::new(), scripts: HashMap::new(), charts: HashMap::new(), fmus: HashMap::new() };
         for (i, b) in self.model.blocks.iter().enumerate() {
             match &b.kind {
                 BlockKind::Script { inputs, outputs, code, params, state, .. } => {
@@ -1188,6 +1225,12 @@ impl Compiled {
                 BlockKind::Chart { .. } => {
                     let fns = ChartFns::define(&self.charts[&i], &mut rt.host).map_err(|e| format!("{}: {e}", b.id))?;
                     rt.charts.insert(i, fns);
+                }
+                BlockKind::Fmu { params, .. } => {
+                    let (f, me) = fmu_of(&b.kind).ok_or_else(|| format!("{}: the FMU is not available", b.id))?;
+                    let ps = params.iter().map(|(n, v)| f.param_vr(n).map(|vr| (vr, *v))).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{}: {e}", b.id))?;
+                    let inst = crate::fmu::Instance::new(&f, me, 0.0, &ps, &vec![0.0; f.inputs.len()]).map_err(|e| format!("{}: {e}", b.id))?;
+                    rt.fmus.insert(i, inst);
                 }
                 _ => {}
             }
@@ -1234,6 +1277,36 @@ impl Compiled {
             let v = script::elements(&out[outputs.len() + j], v0.len(), &format!("state variable `{sname}`"))?;
             rs.xd[at..at + v.len()].copy_from_slice(&v);
             at += v.len();
+        }
+        Ok(())
+    }
+
+    /// The outputs of an FMU block: a co-simulation steps to `t` at its sample hits and
+    /// holds its outputs; Model Exchange evaluates the FMU at `t` and `x`.
+    fn fmu_outputs(&self, i: usize, t: f64, x: &[f64], y: &mut [f64], rs: &mut RunState) -> Result<(), String> {
+        let rt = rs.rt.clone().ok_or("the FMU is not available")?;
+        let mut rt = rt.borrow_mut();
+        let inst = rt.fmus.get_mut(&i).ok_or("the FMU is not available")?;
+        if inst.me {
+            let o = self.state_offset[i];
+            let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
+            inst.set_point(t, &x[o..o + self.block_states(i)], &u)?;
+            for (k, v) in inst.outputs()?.into_iter().enumerate() {
+                y[self.sig_off[self.outs[i][k]]] = v;
+            }
+            return Ok(());
+        }
+        if rs.hit[i] {
+            if t < inst.time - 1e-9 * t.abs().max(1.0) {
+                return Err(format!("a co-simulation cannot go back in time (from t = {} to {t})", inst.time));
+            }
+            inst.step_to(t)?;
+            for (k, v) in inst.outputs()?.into_iter().enumerate() {
+                rs.held[self.sig_off[self.outs[i][k]]] = v;
+            }
+        }
+        for &s in &self.outs[i] {
+            y[self.sig_off[s]] = rs.held[self.sig_off[s]];
         }
         Ok(())
     }
@@ -1518,6 +1591,12 @@ impl Compiled {
                 let r = rs.modes[mi] as usize;
                 for (k, col) in self.data_cols[&i].iter().enumerate() {
                     y[self.out_idx(i, k)] = ax.at(r, t, col);
+                }
+                return;
+            }
+            BlockKind::Fmu { .. } => {
+                if let Err(e) = self.fmu_outputs(i, t, x, y, rs) {
+                    rs.error.get_or_insert_with(|| format!("{}: {e}", b.id));
                 }
                 return;
             }
@@ -2008,6 +2087,25 @@ impl Compiled {
                     let mo = self.mode_offset[i];
                     n.derivatives_at(&u, &x[o..o + ns], &rs.modes[mo..mo + n.n_modes()], &mut dx[o..o + ns]);
                 }
+                BlockKind::Fmu { .. } => {
+                    let n = self.block_states(i);
+                    if n == 0 {
+                        continue;
+                    }
+                    // the time and states are those of the outputs just evaluated; the inputs
+                    // may have been evaluated after the FMU's outputs
+                    let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                    let r = rs.rt.as_ref().ok_or_else(|| "the FMU is not available".to_string()).and_then(|rt| {
+                        let mut rt = rt.borrow_mut();
+                        let inst = rt.fmus.get_mut(&i).ok_or("the FMU is not available")?;
+                        inst.set_point(inst.time, &x[o..o + n], &u)?;
+                        inst.derivatives()
+                    });
+                    match r {
+                        Ok(d) => dx[o..o + n].copy_from_slice(&d),
+                        Err(_) => dx[o..o + n].fill(f64::NAN),
+                    }
+                }
                 BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
                     let s = &self.ss[&i];
                     for r in 0..s.n() {
@@ -2041,6 +2139,18 @@ impl Compiled {
                 rs.xd.copy_within(od + pending..od + 2 * pending, od);
             }
             rs.chart_fired.remove(&i);
+            if matches!(b.kind, BlockKind::Fmu { .. }) {
+                // the inputs of the co-simulation's next step
+                let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                if let Some(rt) = rs.rt.clone() {
+                    if let Some(inst) = rt.borrow_mut().fmus.get_mut(&i) {
+                        if let Err(e) = inst.set_inputs(&u) {
+                            rs.error.get_or_insert_with(|| format!("{}: {e}", b.id));
+                        }
+                    }
+                }
+                continue;
+            }
             if matches!(b.kind, BlockKind::Script { .. } | BlockKind::Chart { .. } | BlockKind::RandomNumber { .. }) {
                 continue;
             }
@@ -2646,6 +2756,14 @@ fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], i
         BlockKind::FromWorkspace { data, .. } | BlockKind::FromFile { data, .. } => Some(vec![data.first().map_or(1, |r| r.len().max(2) - 1)]),
         BlockKind::Script { outputs, output_widths, .. } => {
             Some(if output_widths.is_empty() { vec![1; outputs.len()] } else { output_widths.clone() })
+        }
+        BlockKind::Fmu { .. } => {
+            if let Some(k) = &known {
+                if let Some(p) = k.iter().position(|&w| w != 1) {
+                    return Err(format!("{id}: FMU inputs are scalar, but input {} has width {}", p + 1, k[p]));
+                }
+            }
+            Some(vec![1; b.kind.n_outputs()])
         }
         BlockKind::Chart { inputs, sizes, .. } => {
             let want = |p: usize| inputs.get(p).and_then(|n| sizes.get(n)).copied().unwrap_or(1);

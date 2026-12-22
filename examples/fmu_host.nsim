@@ -1,0 +1,20 @@
+{
+  "name": "fmu_host",
+  "dt": 0.0005,
+  "t_end": 0.2,
+  "solver": "rk4",
+  "notes": [
+    { "text": "fmu_plant as an FMU (run fmu_roundtrip.nm first to export fmu_plant.fmu): a square wave drives it, stepped as a co-simulation every 0.5 ms.", "pos": [20, 0], "size": "large" }
+  ],
+  "blocks": [
+    { "id": "square", "type": "pulse", "amplitude": 5, "period": 0.08, "duty": 0.5, "delay": 0, "pos": [20, 100] },
+    { "id": "plant", "type": "fmu", "file": "fmu_plant.fmu", "pos": [190, 90] },
+    { "id": "v_C", "type": "scope", "pos": [400, 70] },
+    { "id": "osc", "type": "scope", "pos": [400, 150] }
+  ],
+  "connections": [
+    ["square", "plant"],
+    ["plant:1", "v_C"],
+    ["plant:2", "osc"]
+  ]
+}
