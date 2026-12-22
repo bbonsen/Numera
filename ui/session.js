@@ -3,7 +3,7 @@
 // - the main window's place and size on this screen, and whether it was maximized;
 // - the block diagrams that were open (each in its tab, the one in front last), and whether
 //   the simulation view was showing.
-// It is kept every few seconds while it changes, since a Dock quit, a logout or a crash ends
+// It is kept every second while it changes, since a Dock quit, a logout or a crash ends
 // the app without closing the window; app.js also calls `remember()` when the window closes
 // or an update restarts the app, and `restore()` once the notebooks are open. Unsaved diagrams come back through the recovery
 // copies instead. The plain helpers are exported for ui/tests/session.test.mjs.
@@ -71,7 +71,7 @@
     }
     if ((s.models || []).length && s.view !== "model") root.ModelView.show("notebook");
     restored = true;
-    if (TAURI) setInterval(remember, 3000);
+    if (TAURI) setInterval(remember, 1000);
   }
 
   // ---- the main window

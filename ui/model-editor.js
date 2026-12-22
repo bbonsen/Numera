@@ -5644,6 +5644,12 @@
     }),
     info: () => (st.model ? { name: fileName(), path: st.path, dirty: st.dirty || tabs.some((t, i) => i !== cur && t.s?.dirty), tabs: tabs.length } : null),
     isModelPath: (p) => MODEL_PATH.test(p || ""),
+    /** The open diagrams for the Window menu (window-menu.js), and showing one of them. */
+    tabList: () => tabs.map((t, i) => ({ i, s: tabState(i) })).filter((t) => t.s?.model).map(({ i, s }) => ({ id: String(i), title: tabName(s), dirty: !!s.dirty, current: i === cur })),
+    showTab(i) {
+      switchTab(Number(i));
+      renderTabs();
+    },
     MODEL_EXT,
     reloadLibraries: () => loadLibraries(true),
   };

@@ -1445,6 +1445,14 @@ window.NumeraApp = {
     call("variables", {}).then(renderVariables, () => {});
     if (filesVisible()) listFiles();
   },
+  // for the Window menu (window-menu.js)
+  docTabs: () => docs.map((d) => ({ id: String(d.id), title: docName(d), dirty: !!d.dirty, current: d === nb })),
+  showDoc(id) {
+    const d = docs.find((x) => String(x.id) === String(id));
+    if (!d) return;
+    if (document.body.dataset.view === "model") ModelView.show("notebook");
+    if (d !== nb) switchTo(d);
+  },
   // for the AI assistant (chat.js)
   showTab,
   openSettings,
@@ -2016,6 +2024,14 @@ async function autosave() {
   }
 }
 setInterval(autosave, 45000);
+// Whether quitting from the Dock or at logout must ask first (main.rs quit.rs): told every
+// second when it changes. With nothing unsaved, copies of work saved since go now, as closing would.
+let reportedUnsaved = null;
+if (TAURI) setInterval(() => {
+  const unsaved = unsavedWork().length > 0;
+  if (!unsaved && recoveryKept.size) dropRecovery();
+  if (unsaved !== reportedUnsaved) TAURI.core.invoke("set_unsaved", { unsaved }).then(() => (reportedUnsaved = unsaved), () => {});
+}, 1000);
 window.addEventListener("blur", () => autosave());
 async function dropRecovery() {
   await call("recovery_drop", { ids: [...recoveryKept.keys()] }).catch(() => {});

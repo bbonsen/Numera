@@ -93,7 +93,8 @@ Modelica models (<code>.mo</code>, not on Windows, where <code>.mo</code> is als
 (<code>.fmu</code>). Either opens as a new, unsaved block diagram, also from the Files tab and <b>Open</b>: a Modelica
 model as its blocks, an FMU as an FMU block with a constant at each input and a scope at each output, ready to
 simulate (the block's properties show what the FMU is). Nothing is written until you save it. The documents,
-block diagrams and windows that were open come back when Numera starts again.</p>
+block diagrams and windows that were open come back when Numera starts again. The <b>Window</b> menu lists the open
+notebooks, scripts, block diagrams and plot windows: choose one to bring it to the front.</p>
 <h3>Updates</h3>
 <p>The desktop app looks for a new version a few seconds after it starts (turn that off in <b>Settings</b> &rsaquo;
 Updates) and when you choose <b>Help</b> &rsaquo; Check for Updates…. It shows what is new; <b>Install and Restart</b>
