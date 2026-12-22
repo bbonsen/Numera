@@ -149,3 +149,52 @@ fn time_bins_keep_units() {
     assert_eq!(t.heading(k), "mean_P (kW)");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn triangulation_objects_go_into_the_triangle_plots() {
+    let it = it_after("DT = delaunayTriangulation([0 1 0 1], [0 0 1 1]); h = triplot(DT, \"r\");");
+    let f = it.figures.last().unwrap();
+    assert_eq!(f.series[0].x.iter().filter(|v| v.is_nan()).count(), 5);
+    let it = it_after("DT = delaunayTriangulation([0 1 0 1], [0 0 1 1]); trisurf(DT, [0 1 1 2])");
+    assert_eq!(count(&last_svg(&it), r#"class="face""#), 2);
+    // a triangulation in space draws itself
+    let it = it_after("TR = triangulation([1 2 3; 1 3 4], [0 0 0; 1 0 0; 1 1 1; 0 1 0]); trisurf(TR); P = TR.Points; C = TR.ConnectivityList;");
+    assert_eq!(count(&last_svg(&it), r#"class="face""#), 2);
+    assert_eq!(it.get_var("C").unwrap().to_matrix().unwrap().data.len(), 6);
+    let it = it_after("TR = triangulation([1 2 3], [0 0 0; 1 0 0; 0 1 1]); triplot(TR); trimesh(TR)");
+    assert_eq!(count(&last_svg(&it), r#"class="face""#), 1);
+    assert!(err("triangulation([1 2 4], [0 0; 1 0; 0 1])").contains("names point 4"));
+}
+
+/// The unit cube in six tetrahedra around its diagonal.
+const CUBE: &str = "X = [0 0 0; 1 0 0; 0 1 0; 1 1 0; 0 0 1; 1 0 1; 0 1 1; 1 1 1]; \
+    T = [1 2 4 8; 1 2 6 8; 1 3 4 8; 1 3 7 8; 1 5 6 8; 1 5 7 8];";
+
+#[test]
+fn tetramesh_draws_the_outside_coloured_by_values() {
+    let it = it_after(&format!("{CUBE} tetramesh(T, X, X(:, 1)); colorbar(\"Label\", \"u\")"));
+    let svg = last_svg(&it);
+    // six sides of two triangles each; the inner faces are not drawn
+    assert_eq!(count(&svg, r#"class="face""#), 12);
+    assert_eq!(count(&svg, r#"class="colorbar""#), 1);
+    // the side x = 1 has the value 1: the last colour of the map
+    assert!(svg.contains(&Colormap::default().hex(1.0)));
+    // one value per tetrahedron is spread onto the points
+    it_after(&format!("{CUBE} tetramesh(T, X, 1:6)"));
+    assert!(err(&format!("{CUBE} tetramesh(T, X, 1:5)")).contains("one value per point (8) or per tetrahedron (6)"));
+    assert!(err("tetramesh([1 2 3 9], [0 0 0; 1 0 0; 0 1 0; 0 0 1])").contains("names point 9"));
+}
+
+#[test]
+fn tetramesh_slices_cut_through_the_mesh() {
+    let it = it_after(&format!("{CUBE} tetramesh(T, X, X(:, 3), \"SliceX\", 0.5, \"SliceZ\", [0.25 0.75])"));
+    let f = it.figures.last().unwrap();
+    let slices: Vec<&numera_core::plot::Surface> = f.layers.iter().filter_map(|l| if let Layer::Surface(s) = l { Some(s) } else { None }).collect();
+    assert_eq!(slices.len(), 3);
+    // on z = 0.25 every point has the value 0.25
+    assert!(slices[1].z.iter().all(|z| (z - 0.25).abs() < 1e-12));
+    assert!(slices[1].cdata.iter().all(|v| (v - 0.25).abs() < 1e-12));
+    let svg = last_svg(&it);
+    assert!(count(&svg, r#"class="face""#) >= 6);
+    assert!(err(&format!("{CUBE} tetramesh(T, X, \"SliceX\", 0.5)")).contains("slices show values"));
+}

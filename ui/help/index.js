@@ -15,6 +15,9 @@ window.NUMERA_HELP_FIGURES = {
  "plots-trisurf": [
   "plots-trisurf.svg"
  ],
+ "plots-tetramesh": [
+  "plots-tetramesh.svg"
+ ],
  "plots-figures": [
   "plots-figures.svg",
   "plots-figures-2.svg"

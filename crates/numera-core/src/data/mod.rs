@@ -275,6 +275,12 @@ impl Table {
             if unit == "none" {
                 continue;
             }
+            if let Some(list) = unit.strip_prefix("edges:") {
+                let name = format!("disc_{col}");
+                t = t.with_edges(col, list, &name)?;
+                names[k] = name;
+                continue;
+            }
             let unit = unit.trim_end_matches('s').to_string();
             if !crate::time::BIN_UNITS.contains(&unit.as_str()) {
                 return Err(Error::msg(format!("unknown time bin \"{unit}\"")).hint("use year, quarter, month, week, day, hour, minute, second or none"));
@@ -293,6 +299,40 @@ impl Table {
             names[k] = name;
         }
         Ok((t, names))
+    }
+
+    /// Column `col` binned by the edges in `list` ("0,10,20"): each value becomes the lower edge
+    /// of its bin, [e₀, e₁), [e₁, e₂), …, the last bin closed on the right; rows outside the
+    /// edges (and NaN) are left out. The column is renamed `name` and keeps its unit.
+    fn with_edges(mut self, col: &str, list: &str, name: &str) -> Result<Table> {
+        let edges: Vec<f64> = list.split(',').map(|s| s.parse::<f64>()).collect::<std::result::Result<_, _>>().map_err(|_| Error::msg("the bin edges must be numbers"))?;
+        if edges.len() < 2 || edges.iter().any(|e| !e.is_finite()) || edges.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::msg("the bin edges must be at least two numbers, increasing").hint("e.g. groupsummary(T, \"x\", [0 10 20 50], \"mean\", \"y\")"));
+        }
+        let c = self.col_index(col)?;
+        let Column::Num(v) = &self.cols[c] else {
+            return Err(Error::msg(format!("column `{col}` holds no numbers, so it cannot be binned by edges")).hint("give a time bin such as \"day\" for a time column"));
+        };
+        let last = edges.len() - 1;
+        let bin = |x: f64| -> Option<f64> {
+            if !(x >= edges[0] && x <= edges[last]) {
+                return None;
+            }
+            // the last edge at or below x, the top edge counting in the last bin
+            let k = edges.partition_point(|e| *e <= x).saturating_sub(1).min(last - 1);
+            Some(edges[k])
+        };
+        let binned: Vec<Option<f64>> = v.iter().map(|&x| bin(x)).collect();
+        if binned.iter().any(Option::is_none) {
+            let keep: Vec<usize> = (0..binned.len()).filter(|&r| binned[r].is_some()).collect();
+            self = self.take_rows(&keep);
+        }
+        self.cols[c] = Column::Num(binned.into_iter().flatten().collect());
+        if let Some(u) = self.units.remove(col) {
+            self.units.insert(name.to_string(), u);
+        }
+        self.names[c] = name.to_string();
+        Ok(self)
     }
 
     pub fn new(names: Vec<String>, cols: Vec<Column>) -> Result<Table> {

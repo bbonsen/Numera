@@ -333,10 +333,9 @@ const Figures = (() => {
 
     // the limits of one panel of the edit dialog, as figure_edit takes them
     function readLimits(q, f) {
-      if (!q.limits) return {};
       const out = {};
-      for (const a of q.is3d ? ["x", "y", "z"] : ["x", "y"]) {
-        const l = limitsFrom(a, f.querySelector(`[name="${a}min"]`).value, f.querySelector(`[name="${a}max"]`).value);
+      for (const a of limitAxes(q)) {
+        const l = limitsFrom(axisName(a), f.querySelector(`[name="${a}min"]`).value, f.querySelector(`[name="${a}max"]`).value);
         // only limits that were changed: an untouched zoom stays a zoom the reset undoes
         const shown = q[a + "lim"] ? limitsFrom(a, limitText(q[a + "lim"], 0), limitText(q[a + "lim"], 1)) : null;
         if (JSON.stringify(l) !== JSON.stringify(shown)) out[a + "lim"] = l;
@@ -363,12 +362,12 @@ const Figures = (() => {
           <label>x label <input name="xlabel" value="${escAttr(q.xlabel)}"></label>
           <label>y label <input name="ylabel" value="${escAttr(q.ylabel)}"></label>
           <label class="check"><input type="checkbox" name="grid"${q.grid ? " checked" : ""}> Grid</label>
-          ${q.limits ? `<div class="nm-limits" role="group" aria-label="Axis limits">
+          ${limitAxes(q).length ? `<div class="nm-limits" role="group" aria-label="Axis limits">
             <span>Limits</span><span>min</span><span>max</span><span></span>
-            ${(q.is3d ? ["x", "y", "z"] : ["x", "y"]).map((a, k) => `
-              <span>${a}</span>
-              <input type="number" step="any" name="${a}min" placeholder="auto" aria-label="${a} minimum" value="${limitText(q[a + "lim"], 0)}">
-              <input type="number" step="any" name="${a}max" placeholder="auto" aria-label="${a} maximum" value="${limitText(q[a + "lim"], 1)}">
+            ${limitAxes(q).map((a, k) => `
+              <span${a === "c" ? ' title="The range the colormap spans (clim)"' : ""}>${axisName(a)}</span>
+              <input type="number" step="any" name="${a}min" placeholder="auto" aria-label="${axisName(a)} minimum" value="${limitText(q[a + "lim"], 0)}">
+              <input type="number" step="any" name="${a}max" placeholder="auto" aria-label="${axisName(a)} maximum" value="${limitText(q[a + "lim"], 1)}">
               ${k === 0 ? `<button type="button" data-act="auto" title="Clear the limits: the axes follow the data">Auto</button>` : "<span></span>"}`).join("")}
           </div>` : ""}
           ${q.series.length ? `<label>Marker size <input type="number" name="msize-all" min="0.5" max="100" step="any" placeholder="all lines" title="Sets the marker size of every line of this plot"></label>
@@ -695,6 +694,11 @@ const Figures = (() => {
   }
 
   // the limits typed in the edit dialog: both empty is automatic (null), else [lo, hi]
+  // the rows of limits a panel of the edit dialog has: x and y (z in 3-D) on plain axes,
+  // and c, the colour limits, when it shows a colour scale
+  const limitAxes = (q) => [...(q.limits ? (q.is3d ? ["x", "y", "z"] : ["x", "y"]) : []), ...(q.colour ? ["c"] : [])];
+  const axisName = (a) => (a === "c" ? "colour" : a);
+
   function limitsFrom(axis, lo, hi) {
     const a = String(lo ?? "").trim();
     const b = String(hi ?? "").trim();
@@ -713,9 +717,9 @@ const Figures = (() => {
     return e;
   }
 
-  return { attach, limitsFrom, zoomHistory, limitText };
+  return { attach, limitsFrom, zoomHistory, limitText, limitAxes };
 })();
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { limitsFrom: Figures.limitsFrom, zoomHistory: Figures.zoomHistory, limitText: Figures.limitText };
+  module.exports = { limitsFrom: Figures.limitsFrom, zoomHistory: Figures.zoomHistory, limitText: Figures.limitText, limitAxes: Figures.limitAxes };
 }

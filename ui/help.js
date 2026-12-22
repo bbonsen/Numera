@@ -40,7 +40,7 @@
     ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh multicuboid multicylinder multisphere interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 hilbert interpft unwrap rms peak2peak peak2rms mag2db db2mag pow2db db2pow filter filtfilt deconv xcorr resample butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh polarplot fill colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel zlabel legend grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel zlabel legend grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
@@ -566,7 +566,22 @@ the level lines at their heights, each in its level's colour.</p>
 <p>Colour scales: <code>clim([lo hi])</code> (or <code>caxis</code>) fixes the range the colormap spans, for images,
 contours, surfaces and points coloured by value; values outside take the end colours, and
 <code>clim("auto")</code> goes back. <code>colorbar("Label", "T (°C)")</code> labels the scale and <code>colorbar off</code>
-hides it, in 3-D too.</p>
+hides it, in 3-D too. The Edit plot dialog has a <em>colour</em> row for these limits.</p>
+<p>The triangle plots also take a <code>delaunayTriangulation</code> (<code>triplot(DT)</code>, <code>trisurf(DT, z)</code>) or a
+<code>triangulation(T, P)</code>, whose points may lie in space (<code>trisurf(TR)</code>).</p>
+<h3>Meshes of tetrahedra</h3>
+<pre class="ex" data-fig="plots-tetramesh">model = createpde();
+model.Geometry = multicylinder(1, 2);
+generateMesh(model, "Hmax", 0.3);
+N = model.Mesh.Nodes'; E = model.Mesh.Elements';
+u = N(:, 3) + N(:, 1).^2;
+tetramesh(E, N, u, "SliceX", 0, "SliceZ", [0.5 1.5])
+colorbar("Label", "u")</pre>
+<p><code>tetramesh(T, X, c)</code> draws the outside of a mesh of tetrahedra (<code>T</code>: m×4 point numbers,
+<code>X</code>: n×3 points) coloured by <code>c</code>, one value per point or per tetrahedron. With
+<code>"SliceX"</code>, <code>"SliceY"</code> or <code>"SliceZ"</code> and one or more positions it draws the cuts through
+the mesh at those planes instead, with <code>c</code> interpolated on them. <code>clim</code>, <code>zlim</code> and the
+Edit dialog work as for any 3-D plot.</p>
 <h3>Numbered figures</h3>
 <p>As in MATLAB, <code>figure(n)</code> makes figure n current, creating it if there is none, and the next
 <code>plot</code>, <code>xlabel</code>, <code>title</code>, <code>subplot</code> or <code>legend</code> draws into it: a new
@@ -788,7 +803,9 @@ unparsed), skips Parquet row groups whose minimum and maximum rule out a compari
 writetable(where(L, @(T) T.fare > 50), "big_fares.parquet")    % written a chunk at a time</pre>
 <p>A datetime or duration column can be grouped by the <code>year</code>, <code>quarter</code>, <code>month</code>, <code>week</code>,
 <code>day</code>, <code>hour</code>, <code>minute</code> or <code>second</code> it falls in, on a lazy table or one in memory; the group
-column holds the start of each bin. <code>writetable(L, file)</code> runs the plan and writes CSV, TSV, Parquet or Arrow
+column holds the start of each bin. A numeric column is grouped by bin edges: <code>groupsummary(L, "fare", [0 10 20 50],
+"mean", "tip")</code> makes the bins [0, 10), [10, 20) and [20, 50], named in <code>disc_fare</code> by their lower edges;
+rows outside the edges are left out. <code>writetable(L, file)</code> runs the plan and writes CSV, TSV, Parquet or Arrow
 files a chunk at a time, so the result never has to fit in memory (a plan with a <code>groupsummary</code>,
 <code>sortrows</code> or <code>tail</code> writes what it kept at the end).</p>
 <pre>L = lazytable("trips.parquet");

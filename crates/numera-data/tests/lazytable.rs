@@ -342,6 +342,27 @@ fn time_bins_match_memory() {
 }
 
 #[test]
+fn bin_edges_match_memory() {
+    let p = temp("edges.csv");
+    let mut s = String::from("x,y\n");
+    for i in 0..300 {
+        s.push_str(&format!("{},{}\n", (i * 37) % 110 - 5, i % 13));
+    }
+    std::fs::write(&p, s).unwrap();
+    let mut it = interp();
+    eval(&mut it, &format!("L = lazytable(\"{p}\", \"ReadSize\", 40); T = readtable(\"{p}\");"));
+    eval(&mut it, "A = gather(groupsummary(L, \"x\", [0 25 50 100], \"mean, max\", \"y\")); B = groupsummary(T, \"x\", [0 25 50 100], \"mean, max\", \"y\");");
+    let (a, b) = (table(&it, "A"), table(&it, "B"));
+    same(&a, &b);
+    assert_eq!(a.names[0], "disc_x");
+    // groups named by their lower edges; rows below 0 or above 100 left out, 100 itself in the last bin
+    eval(&mut it, "k = A.disc_x'; c = sum(A.GroupCount); n = sum(T.x >= 0 & T.x <= 100);");
+    assert_eq!(it.get_var("k").unwrap().to_matrix().unwrap().data, vec![0.0, 25.0, 50.0]);
+    assert_eq!(num(&it, "c"), num(&it, "n"));
+    assert!(it.eval("groupsummary(T, \"x\", [5 1], \"mean\", \"y\")").unwrap_err().to_string().contains("increasing"));
+}
+
+#[test]
 fn writetable_writes_chunk_by_chunk() {
     let p = temp("w-sales.csv");
     write_csv(&p, None);

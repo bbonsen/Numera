@@ -14,8 +14,8 @@ use std::fmt::Write;
 /// Something to draw, kept with its closeness to the viewer so that everything is painted
 /// far to near: faces, line pieces and markers of all the 3-D layers together.
 enum Prim {
-    /// A face (clipped to the box): screen corners and its mean height (for its colour).
-    Face { pts: Vec<(f64, f64)>, zmean: f64, mesh: bool },
+    /// A face (clipped to the box): screen corners and its place on the colour scale, 0–1.
+    Face { pts: Vec<(f64, f64)>, tc: f64, mesh: bool, smooth: bool },
     /// A piece of a `plot3` line: curve index, two screen points.
     Seg { curve: usize, k: usize, a: (f64, f64), b: (f64, f64) },
     /// A marker: curve index, point index, screen point.
@@ -117,6 +117,9 @@ pub(crate) fn colour_range(fig: &Figure, layers: &[&Surface]) -> (f64, f64) {
     }
     let grids = layers.iter().filter(|l| l.has_grid() || !l.tri.is_empty());
     let curves = || layers.iter().flat_map(|l| l.curves.iter());
+    if layers.iter().any(|l| !l.cdata.is_empty()) {
+        return range(layers.iter().flat_map(|l| l.cdata.iter()));
+    }
     if grids.clone().any(|g| !g.mesh) {
         let zs = grids.flat_map(|g| g.z.iter()).chain(curves().flat_map(|c| c.z.iter()));
         fig.zlim.filter(|(a, b)| b > a).unwrap_or_else(|| range(zs))
@@ -220,10 +223,15 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
             if c.len() < 3 || area(&c, &bounds) < 1e-9 {
                 continue;
             }
-            let zmean = c.iter().map(|q| q[2]).sum::<f64>() / c.len() as f64;
+            // coloured by the values at the corners (a mesh's solution), else by height
+            let tc = if sf.cdata.is_empty() {
+                (c.iter().map(|q| q[2]).sum::<f64>() / c.len() as f64 - fscale.0) / (fscale.1 - fscale.0)
+            } else {
+                (t.iter().map(|&k| sf.cdata.get(k).copied().unwrap_or(f64::NAN)).sum::<f64>() / 3.0 - vlo) / (vhi - vlo)
+            };
             let placed: Vec<((f64, f64), f64)> = c.iter().map(|&q| place(q)).collect();
             let close = placed.iter().map(|p| p.1).sum::<f64>() / placed.len() as f64;
-            prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), zmean, mesh: sf.mesh }));
+            prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc, mesh: sf.mesh, smooth: sf.smooth }));
         }
     }
     for sf in grids.iter().filter(|g| g.tri.is_empty()) {
@@ -240,10 +248,10 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
                 if c.len() < 3 || area(&c, &bounds) < 1e-9 {
                     continue;
                 }
-                let zmean = c.iter().map(|q| q[2]).sum::<f64>() / c.len() as f64;
+                let tc = (c.iter().map(|q| q[2]).sum::<f64>() / c.len() as f64 - fscale.0) / (fscale.1 - fscale.0);
                 let placed: Vec<((f64, f64), f64)> = c.iter().map(|&q| place(q)).collect();
                 let close = placed.iter().map(|p| p.1).sum::<f64>() / placed.len() as f64;
-                prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), zmean, mesh: sf.mesh }));
+                prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc, mesh: sf.mesh, smooth: sf.smooth }));
             }
         }
     }
@@ -316,11 +324,11 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     }
     for (_, p) in &prims {
         match p {
-            Prim::Face { pts, zmean, mesh } => {
-                let col = fig.colormap.hex(((zmean - fscale.0) / (fscale.1 - fscale.0)).clamp(0.0, 1.0));
+            Prim::Face { pts, tc, mesh, smooth } => {
+                let col = if tc.is_finite() { fig.colormap.hex(tc.clamp(0.0, 1.0)) } else { "#9ca3af".to_string() };
                 if *mesh {
                     let _ = write!(s, r##"<path class="face" d="{}" fill="nm:bg" stroke="{col}" stroke-width="0.9"/>"##, poly(pts));
-                } else if dense {
+                } else if dense || *smooth {
                     let _ = write!(s, r#"<path class="face" d="{}" fill="{col}" stroke="{col}" stroke-width="0.4"/>"#, poly(pts));
                 } else {
                     let _ = write!(s, r##"<path class="face" d="{}" fill="{col}" stroke="#000000" stroke-opacity="0.25" stroke-width="0.5"/>"##, poly(pts));
