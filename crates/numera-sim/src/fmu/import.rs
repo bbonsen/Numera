@@ -2,7 +2,7 @@
 //! its C sources compiled into one), and instances that the FMU block drives — stepped at
 //! its sample time (Co-Simulation) or evaluated at the solver's points (Model Exchange).
 
-use super::desc::{Causality, Desc, Version};
+use super::desc::{Causality, Desc, Kind, Version};
 use super::dl::Lib;
 use super::export::{build_shared, c_compiler, lib_ext, platform, scratch_dir};
 use std::cell::RefCell;
@@ -102,8 +102,8 @@ impl Fmu {
         let xml = std::fs::read_to_string(dir.join("modelDescription.xml")).map_err(|_| format!("`{}` has no modelDescription.xml: is it an FMU?", file.display()))?;
         let desc = Desc::parse(&xml)?;
         let mut f = Fmu { inputs: Vec::new(), outputs: Vec::new(), cs_lib: None, me_lib: None, file: file.to_path_buf(), dir, desc };
-        f.inputs = f.desc.of(Causality::Input).into_iter().filter(|&i| f.desc.vars[i].real).collect();
-        f.outputs = f.desc.of(Causality::Output).into_iter().filter(|&i| f.desc.vars[i].real).collect();
+        f.inputs = f.desc.of(Causality::Input).into_iter().filter(|&i| f.desc.vars[i].kind != Kind::Other).collect();
+        f.outputs = f.desc.of(Causality::Output).into_iter().filter(|&i| f.desc.vars[i].kind != Kind::Other).collect();
         for cs in [true, false] {
             let iface = if cs { f.desc.cs.clone() } else { f.desc.me.clone() };
             let Some(iface) = iface else { continue };
@@ -192,16 +192,24 @@ impl Fmu {
         }
     }
 
-    /// The value reference of a parameter (or another settable variable) by name.
-    pub fn param_vr(&self, name: &str) -> Result<u32, String> {
+    /// The type and value reference of a parameter (or another settable variable) by name.
+    pub fn param_vr(&self, name: &str) -> Result<(Kind, u32), String> {
         let v = self.desc.vars.iter().find(|v| v.name == name).ok_or_else(|| {
-            let ps: Vec<&str> = self.desc.vars.iter().filter(|v| v.causality == Causality::Parameter && v.real).map(|v| v.name.as_str()).collect();
+            let ps: Vec<&str> = self.desc.vars.iter().filter(|v| v.causality == Causality::Parameter && v.kind != Kind::Other).map(|v| v.name.as_str()).collect();
             format!("the FMU has no variable `{name}` (its parameters: {})", if ps.is_empty() { "none".into() } else { ps.join(", ") })
         })?;
-        if !v.real {
-            return Err(format!("`{name}` is not a Real variable"));
+        if v.kind == Kind::Other {
+            return Err(format!("`{name}` is not a Real, Integer or Boolean variable"));
         }
-        Ok(v.vr)
+        Ok((v.kind, v.vr))
+    }
+
+    /// The type of each of the block's inputs and outputs.
+    pub fn input_kinds(&self) -> Vec<Kind> {
+        self.inputs.iter().map(|&i| self.desc.vars[i].kind).collect()
+    }
+    pub fn output_kinds(&self) -> Vec<Kind> {
+        self.outputs.iter().map(|&i| self.desc.vars[i].kind).collect()
     }
 }
 
@@ -273,9 +281,16 @@ pub struct Instance {
     pub me: bool,
     /// Co-Simulation: the time the FMU has reached; Model Exchange: the time set last.
     pub time: f64,
-    ins: Vec<u32>,
-    outs: Vec<u32>,
+    ins: Vec<(Kind, u32)>,
+    outs: Vec<(Kind, u32)>,
     nx: usize,
+    /// Model Exchange events: the number of event indicators, their values at the last major
+    /// point, the next time event, and the discrete inputs as set last (they change only in
+    /// event mode).
+    n_ind: usize,
+    prev_ind: Vec<f64>,
+    pub next_time: Option<f64>,
+    discrete_u: Vec<f64>,
     log: Box<RefCell<Vec<String>>>,
     _cb: Box<Callbacks2>,
     _copy: PathBuf,
@@ -312,7 +327,7 @@ impl Drop for Instance {
 impl Instance {
     /// Instantiate and initialize: Model Exchange (`me`) or Co-Simulation, starting at `t0`
     /// with the parameters `params` (value reference, value) and the inputs `u0`.
-    pub fn new(fmu: &Fmu, me: bool, t0: f64, params: &[(u32, f64)], u0: &[f64]) -> Result<Instance, String> {
+    pub fn new(fmu: &Fmu, me: bool, t0: f64, params: &[(Kind, u32, f64)], u0: &[f64]) -> Result<Instance, String> {
         let src = fmu.library(me)?;
         // each instance loads its own copy, so that FMUs keeping their state in static
         // variables (one instance per process) can run in several simulations at once
@@ -356,9 +371,25 @@ impl Instance {
             }
             return Err(format!("the FMU could not be instantiated{}", if msgs.is_empty() { String::new() } else { format!(": {msgs}") }));
         }
-        let ins = fmu.inputs.iter().map(|&i| fmu.desc.vars[i].vr).collect();
-        let outs = fmu.outputs.iter().map(|&i| fmu.desc.vars[i].vr).collect();
-        let mut it = Instance { api, comp, me, time: t0, ins, outs, nx: if me { fmu.n_states() } else { 0 }, log, _cb: cb, _copy: copy };
+        let ins = fmu.inputs.iter().map(|&i| (fmu.desc.vars[i].kind, fmu.desc.vars[i].vr)).collect();
+        let outs = fmu.outputs.iter().map(|&i| (fmu.desc.vars[i].kind, fmu.desc.vars[i].vr)).collect();
+        let n_ind = if me { fmu.desc.n_event_indicators } else { 0 };
+        let mut it = Instance {
+            api,
+            comp,
+            me,
+            time: t0,
+            ins,
+            outs,
+            nx: if me { fmu.n_states() } else { 0 },
+            n_ind,
+            prev_ind: Vec::new(),
+            next_time: None,
+            discrete_u: Vec::new(),
+            log,
+            _cb: cb,
+            _copy: copy,
+        };
         unsafe {
             match it.api.v {
                 Version::V2 => {
@@ -373,44 +404,32 @@ impl Instance {
                 }
             }
         }
-        let (pv, px): (Vec<u32>, Vec<f64>) = params.iter().copied().unzip();
-        it.set_real(&pv, &px)?;
+        for kind in [Kind::Real, Kind::Integer, Kind::Boolean] {
+            let (pv, px): (Vec<u32>, Vec<f64>) = params.iter().filter(|p| p.0 == kind).map(|p| (p.1, p.2)).unzip();
+            it.set_typed(kind, &pv, &px)?;
+        }
         it.set_inputs(u0)?;
+        it.discrete_u = it.discrete_inputs(u0);
         unsafe {
             match it.api.v {
                 Version::V2 => {
                     let exit = it.api.f::<unsafe extern "C" fn(Comp) -> c_int>("fmi2ExitInitializationMode")?;
                     it.check(exit(it.comp), "fmi2ExitInitializationMode")?;
                     if me {
-                        let nds = it.api.f::<unsafe extern "C" fn(Comp, *mut EventInfo2) -> c_int>("fmi2NewDiscreteStates")?;
-                        for _ in 0..100 {
-                            let mut e = EventInfo2::default();
-                            it.check(nds(it.comp, &mut e), "fmi2NewDiscreteStates")?;
-                            if e.new_discrete_states_needed == 0 {
-                                break;
-                            }
-                        }
-                        let ct = it.api.f::<unsafe extern "C" fn(Comp) -> c_int>("fmi2EnterContinuousTimeMode")?;
-                        it.check(ct(it.comp), "fmi2EnterContinuousTimeMode")?;
+                        it.event_iteration()?;
                     }
                 }
                 Version::V3 => {
                     let exit = it.api.f::<unsafe extern "C" fn(Comp) -> c_int>("fmi3ExitInitializationMode")?;
                     it.check(exit(it.comp), "fmi3ExitInitializationMode")?;
                     if me {
-                        let upd = it.api.f::<unsafe extern "C" fn(Comp, *mut bool, *mut bool, *mut bool, *mut bool, *mut bool, *mut f64) -> c_int>("fmi3UpdateDiscreteStates")?;
-                        for _ in 0..100 {
-                            let (mut need, mut term, mut nom, mut val, mut def, mut next) = (false, false, false, false, false, 0.0);
-                            it.check(upd(it.comp, &mut need, &mut term, &mut nom, &mut val, &mut def, &mut next), "fmi3UpdateDiscreteStates")?;
-                            if !need {
-                                break;
-                            }
-                        }
-                        let ct = it.api.f::<unsafe extern "C" fn(Comp) -> c_int>("fmi3EnterContinuousTimeMode")?;
-                        it.check(ct(it.comp), "fmi3EnterContinuousTimeMode")?;
+                        it.event_iteration()?;
                     }
                 }
             }
+        }
+        if me {
+            it.prev_ind = it.indicators()?;
         }
         Ok(it)
     }
@@ -462,14 +481,223 @@ impl Instance {
         Ok(v)
     }
 
+    /// Integer and Boolean values of one type, by value references (Integers rounded,
+    /// Booleans true above 0.5).
+    fn set_typed(&mut self, kind: Kind, vr: &[u32], v: &[f64]) -> Result<(), String> {
+        if vr.is_empty() {
+            return Ok(());
+        }
+        let ints: Vec<i32> = v.iter().map(|x| if kind == Kind::Boolean { (*x > 0.5) as i32 } else { x.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32 }).collect();
+        let bools: Vec<bool> = v.iter().map(|x| *x > 0.5).collect();
+        unsafe {
+            match (self.api.v, kind) {
+                (_, Kind::Real) => self.set_real(vr, v),
+                (_, Kind::Other) => Ok(()),
+                (Version::V2, _) => {
+                    let name = if kind == Kind::Integer { "fmi2SetInteger" } else { "fmi2SetBoolean" };
+                    let f = self.api.f::<unsafe extern "C" fn(Comp, *const u32, usize, *const i32) -> c_int>(name)?;
+                    self.check(f(self.comp, vr.as_ptr(), vr.len(), ints.as_ptr()), name)
+                }
+                (Version::V3, Kind::Integer) => {
+                    let f = self.api.f::<unsafe extern "C" fn(Comp, *const u32, usize, *const i32, usize) -> c_int>("fmi3SetInt32")?;
+                    self.check(f(self.comp, vr.as_ptr(), vr.len(), ints.as_ptr(), ints.len()), "fmi3SetInt32")
+                }
+                (Version::V3, _) => {
+                    let f = self.api.f::<unsafe extern "C" fn(Comp, *const u32, usize, *const bool, usize) -> c_int>("fmi3SetBoolean")?;
+                    self.check(f(self.comp, vr.as_ptr(), vr.len(), bools.as_ptr(), bools.len()), "fmi3SetBoolean")
+                }
+            }
+        }
+    }
+
+    fn get_typed(&mut self, kind: Kind, vr: &[u32]) -> Result<Vec<f64>, String> {
+        if vr.is_empty() || kind == Kind::Other {
+            return Ok(vec![0.0; vr.len()]);
+        }
+        if kind == Kind::Real {
+            return self.get_real(vr);
+        }
+        let mut ints = vec![0i32; vr.len()];
+        let mut bools = vec![false; vr.len()];
+        unsafe {
+            match (self.api.v, kind) {
+                (Version::V2, _) => {
+                    let name = if kind == Kind::Integer { "fmi2GetInteger" } else { "fmi2GetBoolean" };
+                    let f = self.api.f::<unsafe extern "C" fn(Comp, *const u32, usize, *mut i32) -> c_int>(name)?;
+                    self.check(f(self.comp, vr.as_ptr(), vr.len(), ints.as_mut_ptr()), name)?;
+                    return Ok(ints.iter().map(|&i| if kind == Kind::Boolean { (i != 0) as i32 as f64 } else { i as f64 }).collect());
+                }
+                (Version::V3, Kind::Integer) => {
+                    let f = self.api.f::<unsafe extern "C" fn(Comp, *const u32, usize, *mut i32, usize) -> c_int>("fmi3GetInt32")?;
+                    let n = ints.len();
+                    self.check(f(self.comp, vr.as_ptr(), vr.len(), ints.as_mut_ptr(), n), "fmi3GetInt32")?;
+                    return Ok(ints.iter().map(|&i| i as f64).collect());
+                }
+                (Version::V3, _) => {
+                    let f = self.api.f::<unsafe extern "C" fn(Comp, *const u32, usize, *mut bool, usize) -> c_int>("fmi3GetBoolean")?;
+                    let n = bools.len();
+                    self.check(f(self.comp, vr.as_ptr(), vr.len(), bools.as_mut_ptr(), n), "fmi3GetBoolean")?;
+                }
+            }
+        }
+        Ok(bools.iter().map(|&b| b as i32 as f64).collect())
+    }
+
+    /// Set the variables `vars` (type, value reference) to `v`, one call per type.
+    fn set_vars(&mut self, vars: &[(Kind, u32)], v: &[f64], kinds: &[Kind]) -> Result<(), String> {
+        for &kind in kinds {
+            let (vr, x): (Vec<u32>, Vec<f64>) = vars.iter().zip(v).filter(|((k, _), _)| *k == kind).map(|((_, r), x)| (*r, *x)).unzip();
+            self.set_typed(kind, &vr, &x)?;
+        }
+        Ok(())
+    }
+
+    /// Every input (a co-simulation takes discrete inputs at any time).
     pub fn set_inputs(&mut self, u: &[f64]) -> Result<(), String> {
-        let vr = self.ins.clone();
-        self.set_real(&vr, u)
+        let vars = self.ins.clone();
+        self.set_vars(&vars, u, &[Kind::Real, Kind::Integer, Kind::Boolean])
+    }
+
+    /// The values of the Integer and Boolean inputs among `u`.
+    fn discrete_inputs(&self, u: &[f64]) -> Vec<f64> {
+        self.ins.iter().zip(u).filter(|((k, _), _)| *k != Kind::Real).map(|(_, x)| *x).collect()
     }
 
     pub fn outputs(&mut self) -> Result<Vec<f64>, String> {
-        let vr = self.outs.clone();
-        self.get_real(&vr)
+        let mut out = vec![0.0; self.outs.len()];
+        for kind in [Kind::Real, Kind::Integer, Kind::Boolean] {
+            let at: Vec<usize> = (0..self.outs.len()).filter(|&k| self.outs[k].0 == kind).collect();
+            let vr: Vec<u32> = at.iter().map(|&k| self.outs[k].1).collect();
+            for (v, k) in self.get_typed(kind, &vr)?.into_iter().zip(at) {
+                out[k] = v;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Model Exchange: the event indicators at the point set last.
+    pub fn indicators(&mut self) -> Result<Vec<f64>, String> {
+        let mut g = vec![0.0; self.n_ind];
+        if self.n_ind == 0 {
+            return Ok(g);
+        }
+        let name = if self.api.v == Version::V2 { "fmi2GetEventIndicators" } else { "fmi3GetEventIndicators" };
+        unsafe {
+            let f = self.api.f::<unsafe extern "C" fn(Comp, *mut f64, usize) -> c_int>(name)?;
+            self.check(f(self.comp, g.as_mut_ptr(), self.n_ind), name)?;
+        }
+        Ok(g)
+    }
+
+    /// Model Exchange: the discrete-state iteration of event mode, then back to continuous
+    /// time. Whether the states changed; the next time event is kept.
+    fn event_iteration(&mut self) -> Result<bool, String> {
+        let (mut changed, mut terminate) = (false, false);
+        self.next_time = None;
+        unsafe {
+            match self.api.v {
+                Version::V2 => {
+                    let nds = self.api.f::<unsafe extern "C" fn(Comp, *mut EventInfo2) -> c_int>("fmi2NewDiscreteStates")?;
+                    for _ in 0..1000 {
+                        let mut e = EventInfo2::default();
+                        self.check(nds(self.comp, &mut e), "fmi2NewDiscreteStates")?;
+                        changed |= e.values_changed != 0;
+                        terminate |= e.terminate != 0;
+                        self.next_time = (e.next_event_time_defined != 0).then_some(e.next_event_time);
+                        if e.new_discrete_states_needed == 0 || terminate {
+                            break;
+                        }
+                    }
+                    let ct = self.api.f::<unsafe extern "C" fn(Comp) -> c_int>("fmi2EnterContinuousTimeMode")?;
+                    self.check(ct(self.comp), "fmi2EnterContinuousTimeMode")?;
+                }
+                Version::V3 => {
+                    let upd = self.api.f::<unsafe extern "C" fn(Comp, *mut bool, *mut bool, *mut bool, *mut bool, *mut bool, *mut f64) -> c_int>("fmi3UpdateDiscreteStates")?;
+                    for _ in 0..1000 {
+                        let (mut need, mut term, mut nom, mut val, mut def, mut next) = (false, false, false, false, false, 0.0);
+                        self.check(upd(self.comp, &mut need, &mut term, &mut nom, &mut val, &mut def, &mut next), "fmi3UpdateDiscreteStates")?;
+                        changed |= val;
+                        terminate |= term;
+                        self.next_time = def.then_some(next);
+                        if !need || terminate {
+                            break;
+                        }
+                    }
+                    let ct = self.api.f::<unsafe extern "C" fn(Comp) -> c_int>("fmi3EnterContinuousTimeMode")?;
+                    self.check(ct(self.comp), "fmi3EnterContinuousTimeMode")?;
+                }
+            }
+        }
+        if terminate {
+            return Err(format!("the FMU ended the simulation at t = {} (terminateSimulation)", self.time));
+        }
+        Ok(changed)
+    }
+
+    /// Model Exchange, at a major time point whose time, states and inputs were set last: if
+    /// an event indicator changed sign, the time event is reached, the FMU asks for an event
+    /// after the step, or a discrete input changed, run the event: the discrete inputs are set,
+    /// the FMU updates its discrete states, and states it changed are written into `x`.
+    /// Whether `x` changed.
+    pub fn major_point(&mut self, x: &mut [f64], u: &[f64]) -> Result<bool, String> {
+        let enter;
+        unsafe {
+            match self.api.v {
+                Version::V2 => {
+                    let f = self.api.f::<unsafe extern "C" fn(Comp, c_int, *mut c_int, *mut c_int) -> c_int>("fmi2CompletedIntegratorStep")?;
+                    let (mut e, mut term) = (0, 0);
+                    self.check(f(self.comp, 1, &mut e, &mut term), "fmi2CompletedIntegratorStep")?;
+                    if term != 0 {
+                        return Err(format!("the FMU ended the simulation at t = {} (terminateSimulation)", self.time));
+                    }
+                    enter = e != 0;
+                }
+                Version::V3 => {
+                    let f = self.api.f::<unsafe extern "C" fn(Comp, bool, *mut bool, *mut bool) -> c_int>("fmi3CompletedIntegratorStep")?;
+                    let (mut e, mut term) = (false, false);
+                    self.check(f(self.comp, true, &mut e, &mut term), "fmi3CompletedIntegratorStep")?;
+                    if term {
+                        return Err(format!("the FMU ended the simulation at t = {} (terminateSimulation)", self.time));
+                    }
+                    enter = e;
+                }
+            }
+        }
+        let g = self.indicators()?;
+        let crossed = g.iter().zip(&self.prev_ind).any(|(&now, &before)| (before > 0.0 && now <= 0.0) || (before < 0.0 && now >= 0.0));
+        let timed = self.next_time.is_some_and(|te| self.time >= te - 1e-12 * te.abs().max(1.0));
+        let disc = self.discrete_inputs(u);
+        if !(enter || crossed || timed || disc != self.discrete_u) {
+            self.prev_ind = g;
+            return Ok(false);
+        }
+        unsafe {
+            let name = if self.api.v == Version::V2 { "fmi2EnterEventMode" } else { "fmi3EnterEventMode" };
+            let f = self.api.f::<unsafe extern "C" fn(Comp) -> c_int>(name)?;
+            self.check(f(self.comp), name)?;
+        }
+        let vars = self.ins.clone();
+        self.set_vars(&vars, u, &[Kind::Integer, Kind::Boolean])?;
+        self.discrete_u = disc;
+        let changed = self.event_iteration()?;
+        if changed && self.nx > 0 {
+            let s = self.states()?;
+            x.copy_from_slice(&s);
+        }
+        self.prev_ind = self.indicators()?;
+        Ok(changed)
+    }
+
+    /// Model Exchange: the event indicators and the next time event as zero-crossing
+    /// functions (the time one is `t - next`, or -1 without one).
+    pub fn crossing_values(&mut self, t: f64) -> Result<Vec<f64>, String> {
+        let mut g = self.indicators()?;
+        g.push(self.next_time.map_or(-1.0, |te| t - te));
+        Ok(g)
+    }
+
+    pub fn n_indicators(&self) -> usize {
+        self.n_ind
     }
 
     /// Co-Simulation: advance from `self.time` to `t`.
@@ -518,7 +746,9 @@ impl Instance {
             }
         }
         self.time = t;
-        self.set_inputs(u)
+        // discrete inputs change only in event mode
+        let vars = self.ins.clone();
+        self.set_vars(&vars, u, &[Kind::Real])
     }
 
     /// Model Exchange: the state derivatives at the point set last.

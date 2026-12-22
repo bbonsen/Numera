@@ -8,8 +8,16 @@
 //! (`Resistor R1(R = 100)`, `Mass m(m = 2, s(start = 0.1))`), `connect` equations (physical
 //! connections become links, signal connections become wires), the `experiment` annotation
 //! (stop time and interval) and `Placement` annotations (block positions). `import` clauses
-//! for the library's packages are allowed. Anything else — equations other than `connect`,
-//! other classes, arrays, `extends`, conditional components — is refused with its line.
+//! for the library's packages are allowed.
+//!
+//! A file may hold several models (also in packages): the last one that is not partial is
+//! read, or the one named. `extends` of a model in the same file copies its declarations and
+//! equations, with modifiers (`extends Base(R0 = 5, R1(R = 2))`); `extends Modelica.Icons.…`
+//! is ignored. Real variables of the model itself with equations solved for one unknown
+//! (`der(x) = -x / tau + sensor.v;`, `y = 2 * x;`, `source.v = …;`) become a script block and
+//! one integrator per state (see [`equations_block`]). Anything else — other classes, arrays,
+//! conditional components, `when`, `if`, `algorithm`, implicit equations — is refused with its
+//! line.
 
 use serde_json::{json, Map, Value as J};
 
@@ -408,95 +416,400 @@ struct Comp {
     map: &'static Mapping,
 }
 
-/// Import the Modelica model in `src` as the JSON of a Numera model.
-pub fn import(src: &str) -> Result<J, String> {
-    let mut lx = Lexer { toks: lex(src)?, pos: 0 };
+/// One declaration of a class, as written.
+#[derive(Clone)]
+enum Item {
+    /// `parameter Real a = 2;`
+    Param { id: String, val: Vec<Tok> },
+    /// `Real x(start = 1);`: a variable given by an equation.
+    Var { id: String, start: Option<Vec<Tok>>, line: usize },
+    /// `Resistor R1(R = 10) annotation(…);`
+    Comp { class: String, id: String, mods: Vec<Tok>, ann: Vec<Tok>, line: usize },
+}
+
+impl Item {
+    fn id(&self) -> &str {
+        match self {
+            Item::Param { id, .. } | Item::Var { id, .. } | Item::Comp { id, .. } => id,
+        }
+    }
+}
+
+/// One equation: `connect(a, b)` or `lhs = rhs`.
+#[derive(Clone)]
+enum Equation {
+    Connect(String, String, usize),
+    Plain(Vec<Tok>, Vec<Tok>, usize),
+}
+
+/// A `model` of the file, before its `extends` are resolved.
+#[derive(Clone, Default)]
+struct Class {
+    name: String,
+    partial: bool,
+    /// (base class, modifier tokens, line)
+    extends: Vec<(String, Vec<Tok>, usize)>,
+    items: Vec<Item>,
+    eqs: Vec<Equation>,
+    t_end: Option<f64>,
+    dt: Option<f64>,
+}
+
+/// Every `model` of the file (also inside packages), in order, and the file's imports.
+/// The import clauses: (alias or `*`, path).
+type Imports = Vec<(String, String)>;
+
+fn parse_file(lx: &mut Lexer) -> Result<(Vec<Class>, Imports), String> {
+    let (mut classes, mut imports) = (Vec::new(), Vec::new());
     if lx.is_name("within") {
         while !lx.is_sym(';') && lx.peek().is_some() {
             lx.pos += 1;
         }
         lx.sym(';')?;
     }
-    let mut imports: Vec<(String, String)> = Vec::new();
-    while lx.is_name("import") {
-        imports.push(import_clause(&mut lx)?);
+    parse_classes(lx, &mut classes, &mut imports, "")?;
+    if lx.peek().is_some() {
+        return lx.err("expected `model` (the import reads models built from Standard Library components)");
     }
-    if !lx.is_name("model") {
-        return lx.err("expected `model` (the import reads one model built from Standard Library components)");
+    Ok((classes, imports))
+}
+
+fn parse_classes(lx: &mut Lexer, classes: &mut Vec<Class>, imports: &mut Vec<(String, String)>, package: &str) -> Result<(), String> {
+    loop {
+        while lx.is_name("encapsulated") {
+            lx.pos += 1;
+        }
+        if lx.is_name("import") {
+            imports.push(import_clause(lx)?);
+        } else if lx.is_name("package") {
+            lx.pos += 1;
+            let name = lx.name()?;
+            lx.skip_strings();
+            let inner = if package.is_empty() { name.clone() } else { format!("{package}.{name}") };
+            parse_classes(lx, classes, imports, &inner)?;
+            while lx.is_name("annotation") {
+                lx.pos += 1;
+                lx.group()?;
+                lx.sym(';')?;
+            }
+            end_of(lx, &name)?;
+        } else if lx.is_name("model") || (lx.is_name("partial") && matches!(lx.toks.get(lx.pos + 1), Some((Tok::Name(n), _)) if n == "model")) {
+            let partial = lx.is_name("partial");
+            lx.pos += 1 + partial as usize;
+            let mut c = parse_class(lx, imports)?;
+            c.partial = partial;
+            if !package.is_empty() {
+                c.name = format!("{package}.{}", c.name);
+            }
+            classes.push(c);
+        } else if lx.is_name("annotation") && !package.is_empty() {
+            return Ok(());
+        } else if let Some(Tok::Name(w)) = lx.peek() {
+            if w == "end" {
+                return Ok(());
+            }
+            let w = w.clone();
+            if ["connector", "block", "function", "record", "type", "class", "operator"].contains(&w.as_str()) {
+                return lx.err(format!("`{w}` classes are not in the subset that Numera imports (only models)"));
+            }
+            return lx.err(format!("expected `model`, not `{w}`"));
+        } else {
+            return Ok(());
+        }
+    }
+}
+
+fn end_of(lx: &mut Lexer, name: &str) -> Result<(), String> {
+    if !lx.is_name("end") {
+        return lx.err(format!("expected `end {name};`"));
     }
     lx.pos += 1;
-    let name = lx.name()?;
+    let n = lx.name()?;
+    if n != name {
+        return lx.err(format!("`end {n};` closes `{name}`"));
+    }
+    lx.sym(';')
+}
+
+/// A model's body, after `model`.
+fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Class, String> {
+    let mut c = Class { name: lx.name()?, ..Default::default() };
     lx.skip_strings();
-    let (mut init, mut blocks, mut comps) = (Vec::<String>::new(), Vec::<J>::new(), Vec::<Comp>::new());
-    let mut placed = Vec::new();
-    let (mut t_end, mut dt) = (None, None);
     // declarations
     loop {
         if lx.is_name("equation") || lx.is_name("end") || lx.peek().is_none() {
             break;
         }
+        if lx.is_name("public") || lx.is_name("protected") {
+            lx.pos += 1;
+            continue;
+        }
         if lx.is_name("import") {
-            imports.push(import_clause(&mut lx)?);
+            imports.push(import_clause(lx)?);
             continue;
         }
         if lx.is_name("annotation") {
             lx.pos += 1;
             let a = lx.group()?;
-            t_end = number_of(&a, "StopTime").or(t_end);
-            dt = number_of(&a, "Interval").or(dt);
+            c.t_end = number_of(&a, "StopTime").or(c.t_end);
+            c.dt = number_of(&a, "Interval").or(c.dt);
             lx.sym(';')?;
             continue;
         }
-        for word in ["extends", "replaceable", "inner", "outer", "connector", "block", "function", "package", "record", "type"] {
+        if lx.is_name("extends") {
+            let line = lx.line();
+            lx.pos += 1;
+            let base = lx.name()?;
+            let mods = if lx.is_sym('(') { lx.group()? } else { vec![] };
+            if lx.is_name("annotation") {
+                lx.pos += 1;
+                lx.group()?;
+            }
+            lx.sym(';')?;
+            c.extends.push((base, mods, line));
+            continue;
+        }
+        for word in ["replaceable", "inner", "outer", "connector", "block", "function", "package", "record", "type", "input", "output", "discrete", "flow", "stream"] {
             if lx.is_name(word) {
                 return lx.err(format!("`{word}` is not in the subset that Numera imports"));
             }
         }
-        let parameter = lx.is_name("parameter");
-        if parameter || lx.is_name("constant") {
+        let line = lx.line();
+        let parameter = lx.is_name("parameter") || lx.is_name("constant");
+        if parameter {
             lx.pos += 1;
         }
         let class = lx.name()?;
-        let id = lx.name()?;
-        if lx.is_sym('[') {
-            return lx.err(format!("`{id}`: arrays of components are not in the subset"));
-        }
-        let mods = if lx.is_sym('(') { lx.group()? } else { vec![] };
-        let mut val = None;
-        if lx.is_sym('=') {
-            lx.pos += 1;
-            let st = lx.pos;
-            while !lx.is_sym(';') && !matches!(lx.peek(), Some(Tok::Str(_))) && !lx.is_name("annotation") && lx.peek().is_some() {
-                lx.pos += 1;
+        // `Real x, y;` declares several
+        loop {
+            let id = lx.name()?;
+            if lx.is_sym('[') {
+                return lx.err(format!("`{id}`: arrays are not in the subset"));
             }
-            val = Some(lx.toks[st..lx.pos].iter().map(|t| t.0.clone()).collect::<Vec<_>>());
-        }
-        if lx.is_name("if") {
-            return lx.err(format!("`{id}`: conditional components are not in the subset"));
-        }
-        lx.skip_strings();
-        let mut ann = vec![];
-        if lx.is_name("annotation") {
-            lx.pos += 1;
-            ann = lx.group()?;
+            let mods = if lx.is_sym('(') { lx.group()? } else { vec![] };
+            let mut val = None;
+            if lx.is_sym('=') {
+                lx.pos += 1;
+                let st = lx.pos;
+                while !lx.is_sym(';') && !lx.is_sym(',') && !matches!(lx.peek(), Some(Tok::Str(_))) && !lx.is_name("annotation") && lx.peek().is_some() {
+                    lx.pos += 1;
+                }
+                val = Some(lx.toks[st..lx.pos].iter().map(|t| t.0.clone()).collect::<Vec<_>>());
+            }
+            if lx.is_name("if") {
+                return lx.err(format!("`{id}`: conditional components are not in the subset"));
+            }
+            lx.skip_strings();
+            let mut ann = vec![];
+            if lx.is_name("annotation") {
+                lx.pos += 1;
+                ann = lx.group()?;
+            }
+            let numeric = matches!(class.as_str(), "Real" | "Integer" | "Boolean") || class.starts_with("Modelica.SIunits.") || class.starts_with("Modelica.Units.SI.") || class.starts_with("SI.");
+            if numeric && parameter {
+                let v = val.ok_or_else(|| format!("line {line}: the parameter `{id}` needs a value"))?;
+                c.items.push(Item::Param { id, val: v });
+            } else if numeric {
+                if class != "Real" && !class.contains('.') {
+                    return Err(format!("line {line}: `{id}`: only Real variables are in the subset"));
+                }
+                if val.is_some() {
+                    return Err(format!("line {line}: `{id}`: give the variable its value by an equation (`{id} = …;` under `equation`)"));
+                }
+                let mut ms = Vec::new();
+                modifiers(&mods, "", &mut ms)?;
+                let start = ms.into_iter().find(|(p, _)| p == "start").map(|(_, v)| v);
+                c.items.push(Item::Var { id, start, line });
+            } else {
+                c.items.push(Item::Comp { class: class.clone(), id, mods, ann, line });
+            }
+            if lx.is_sym(',') {
+                lx.pos += 1;
+                continue;
+            }
+            break;
         }
         lx.sym(';')?;
-        if matches!(class.as_str(), "Real" | "Modelica.SIunits.Time" | "Integer" | "Boolean") || class.starts_with("Modelica.SIunits.") || class.starts_with("Modelica.Units.SI.") || class.starts_with("SI.") {
-            if !parameter {
-                return Err(format!("`{id}`: variables and equations of the model itself are not in the subset; only parameters (`parameter Real {id} = …;`)"));
+    }
+    // equations
+    while lx.is_name("equation") {
+        lx.pos += 1;
+        while !lx.is_name("end") && !lx.is_name("equation") && lx.peek().is_some() {
+            if lx.is_name("annotation") {
+                lx.pos += 1;
+                let a = lx.group()?;
+                c.t_end = number_of(&a, "StopTime").or(c.t_end);
+                c.dt = number_of(&a, "Interval").or(c.dt);
+                lx.sym(';')?;
+                continue;
             }
-            let v = val.ok_or_else(|| format!("the parameter `{id}` needs a value"))?;
-            init.push(format!("{id} = {};", text(&v)));
+            let line = lx.line();
+            for word in ["when", "if", "for", "algorithm", "initial"] {
+                if lx.is_name(word) {
+                    return lx.err(format!("`{word}` is not in the subset (equations are `connect(…)` and `lhs = rhs`)"));
+                }
+            }
+            if lx.is_name("connect") {
+                lx.pos += 1;
+                let g = lx.group()?;
+                let ends: Vec<String> = text(&g).split(',').map(str::to_string).collect();
+                if ends.len() != 2 {
+                    return Err(format!("line {line}: connect needs two connectors"));
+                }
+                if lx.is_name("annotation") {
+                    lx.pos += 1;
+                    lx.group()?;
+                }
+                lx.sym(';')?;
+                c.eqs.push(Equation::Connect(ends[0].clone(), ends[1].clone(), line));
+                continue;
+            }
+            // lhs = rhs;
+            let (mut lhs, mut rhs, mut seen, mut depth) = (Vec::new(), Vec::new(), false, 0i32);
+            while let Some(t) = lx.peek().cloned() {
+                match t {
+                    Tok::Sym(';') if depth == 0 => break,
+                    Tok::Sym('(' | '[' | '{') => depth += 1,
+                    Tok::Sym(')' | ']' | '}') => depth -= 1,
+                    _ => {}
+                }
+                lx.pos += 1;
+                if t == Tok::Sym('=') && depth == 0 && !seen {
+                    seen = true;
+                    continue;
+                }
+                if matches!(t, Tok::Str(_)) {
+                    continue;
+                }
+                if seen { rhs.push(t) } else { lhs.push(t) }
+            }
+            lx.sym(';')?;
+            if !seen || lhs.is_empty() || rhs.is_empty() {
+                return Err(format!("line {line}: an equation is `lhs = rhs;`"));
+            }
+            c.eqs.push(Equation::Plain(lhs, rhs, line));
+        }
+    }
+    end_of(lx, &c.name)?;
+    Ok(c)
+}
+
+/// A class with its `extends` resolved: the base's declarations and equations first, then
+/// its own; `extends Base(p = 2, R1(R = 5))` changes the base's parameters and components.
+fn flatten(name: &str, classes: &[Class], depth: usize) -> Result<Class, String> {
+    let c = find_class(name, classes).ok_or_else(|| format!("there is no model `{name}` in the file"))?;
+    if depth > 20 {
+        return Err(format!("`{name}` extends itself"));
+    }
+    let mut out = Class { name: c.name.clone(), partial: c.partial, ..Default::default() };
+    for (base, mods, line) in &c.extends {
+        // icons and other library classes without equations change nothing
+        if base.starts_with("Modelica.Icons.") || base.starts_with("Icons.") {
             continue;
         }
-        let map = mapping(&class, &imports).ok_or_else(|| {
-            format!("`{id}`: Numera has no counterpart of `{class}` (it imports: {})", LIBRARY.iter().map(|m| m.msl.rsplit('.').next().unwrap_or(m.msl)).collect::<Vec<_>>().join(", "))
+        let b = flatten(base, classes, depth + 1).map_err(|e| if find_class(base, classes).is_none() { format!("line {line}: `extends {base}`: only models of the same file (and Modelica.Icons) can be extended") } else { e })?;
+        let mut b = b;
+        let mut ms = Vec::new();
+        modifiers(mods, "", &mut ms).map_err(|e| format!("line {line}: {e}"))?;
+        for (path, v) in ms {
+            let (head, rest) = path.split_once('.').map_or((path.as_str(), None), |(h, r)| (h, Some(r)));
+            let Some(item) = b.items.iter_mut().find(|i| i.id() == head) else {
+                return Err(format!("line {line}: `extends {base}({path} = …)`: `{base}` has no `{head}`"));
+            };
+            match (item, rest) {
+                (Item::Param { val, .. }, None) => *val = v,
+                (Item::Var { start, .. }, Some("start")) => *start = Some(v),
+                (Item::Comp { mods, .. }, Some(r)) => {
+                    // appended: a later modifier wins
+                    if !mods.is_empty() {
+                        mods.push(Tok::Sym(','));
+                    }
+                    let mut m = Vec::new();
+                    for (k, part) in r.split('.').enumerate() {
+                        if k > 0 {
+                            m.push(Tok::Sym('('));
+                        }
+                        m.push(Tok::Name(part.into()));
+                    }
+                    m.push(Tok::Sym('='));
+                    m.extend(v);
+                    m.extend(std::iter::repeat_n(Tok::Sym(')'), r.split('.').count() - 1));
+                    mods.extend(m);
+                }
+                _ => return Err(format!("line {line}: `extends {base}({path} = …)` is not in the subset")),
+            }
+        }
+        out.items.extend(b.items);
+        out.eqs.extend(b.eqs);
+        out.t_end = b.t_end.or(out.t_end);
+        out.dt = b.dt.or(out.dt);
+    }
+    for it in &c.items {
+        // a redeclared parameter or start value replaces the base's
+        if let Some(k) = out.items.iter().position(|i| i.id() == it.id()) {
+            out.items[k] = it.clone();
+        } else {
+            out.items.push(it.clone());
+        }
+    }
+    out.eqs.extend(c.eqs.iter().cloned());
+    out.t_end = c.t_end.or(out.t_end);
+    out.dt = c.dt.or(out.dt);
+    Ok(out)
+}
+
+fn find_class<'a>(name: &str, classes: &'a [Class]) -> Option<&'a Class> {
+    classes.iter().rev().find(|c| c.name == name || c.name.rsplit('.').next() == Some(name) || c.name.ends_with(&format!(".{name}")))
+}
+
+/// The names of the models in a Modelica file, the one [`import`] reads last.
+pub fn models(src: &str) -> Result<Vec<String>, String> {
+    let mut lx = Lexer { toks: lex(src)?, pos: 0 };
+    let (classes, _) = parse_file(&mut lx)?;
+    Ok(classes.iter().filter(|c| !c.partial).map(|c| c.name.clone()).collect())
+}
+
+/// Import the Modelica model in `src` as the JSON of a Numera model: the last model of the
+/// file that is not partial.
+pub fn import(src: &str) -> Result<J, String> {
+    import_model(src, None)
+}
+
+/// Import the model `name` of the file (or the last one that is not partial).
+pub fn import_model(src: &str, name: Option<&str>) -> Result<J, String> {
+    let mut lx = Lexer { toks: lex(src)?, pos: 0 };
+    let (classes, imports) = parse_file(&mut lx)?;
+    let main = match name {
+        Some(n) => find_class(n, &classes).ok_or_else(|| format!("there is no model `{n}` in the file"))?.name.clone(),
+        None => classes.iter().rev().find(|c| !c.partial).ok_or("the file has no model (that is not partial)")?.name.clone(),
+    };
+    let c = flatten(&main, &classes, 0)?;
+    let name = c.name.rsplit('.').next().unwrap_or(&c.name).to_string();
+    let (mut init, mut blocks, mut comps) = (Vec::<String>::new(), Vec::<J>::new(), Vec::<Comp>::new());
+    let mut placed = Vec::new();
+    let mut vars: Vec<(String, Option<Vec<Tok>>, usize)> = Vec::new();
+    let mut params: Vec<String> = Vec::new();
+    for item in &c.items {
+        let (class, id, mods, ann, line) = match item {
+            Item::Param { id, val } => {
+                init.push(format!("{id} = {};", text(val)));
+                params.push(id.clone());
+                continue;
+            }
+            Item::Var { id, start, line } => {
+                vars.push((id.clone(), start.clone(), *line));
+                continue;
+            }
+            Item::Comp { class, id, mods, ann, line } => (class, id, mods, ann, *line),
+        };
+        let map = mapping(class, &imports).ok_or_else(|| {
+            format!("line {line}: `{id}`: Numera has no counterpart of `{class}` (it imports: {})", LIBRARY.iter().map(|m| m.msl.rsplit('.').next().unwrap_or(m.msl)).collect::<Vec<_>>().join(", "))
         })?;
         let mut b = Map::new();
         b.insert("id".into(), J::String(id.clone()));
         b.insert("type".into(), J::String(map.numera.into()));
         let mut ms = Vec::new();
-        modifiers(&mods, "", &mut ms)?;
+        modifiers(mods, "", &mut ms).map_err(|e| format!("line {line}: {e}"))?;
         // the step's height and offset become its values before and after
         let (mut height, mut offset) = (json!(1.0), json!(0.0));
         for (path, v) in ms {
@@ -511,7 +824,7 @@ pub fn import(src: &str) -> Result<J, String> {
                 ("step", "height") => height = value(&v),
                 ("step", "offset") => offset = value(&v),
                 ("ramp", "height" | "duration" | "offset" | "startTime") => {
-                    return Err(format!("`{id}`: a ramp is imported only with its defaults; set {path} in Numera"));
+                    return Err(format!("line {line}: `{id}`: a ramp is imported only with its defaults; set {path} in Numera"));
                 }
                 _ => match map.params.iter().find(|(m, _)| *m == path) {
                     Some((_, n)) => {
@@ -519,7 +832,7 @@ pub fn import(src: &str) -> Result<J, String> {
                     }
                     // `R(displayUnit = …)`, `useHeatPort = false`, … do not change the model
                     None if path.ends_with("displayUnit") || path == "useHeatPort" || path.ends_with(".stateSelect") => {}
-                    None => return Err(format!("`{id}`: the modifier `{path}` has no counterpart in Numera's {}", map.numera)),
+                    None => return Err(format!("line {line}: `{id}`: the modifier `{path}` has no counterpart in Numera's {}", map.numera)),
                 },
             }
         }
@@ -531,67 +844,48 @@ pub fn import(src: &str) -> Result<J, String> {
             b.insert("before".into(), offset);
             b.insert("after".into(), after);
         }
-        if let Some(o) = numbers_after(&ann, "origin").filter(|o| o.len() == 2) {
+        if let Some(o) = numbers_after(ann, "origin").filter(|o| o.len() == 2) {
             placed.push((blocks.len(), o[0], o[1]));
-        } else if let Some(e) = numbers_after(&ann, "extent").filter(|e| e.len() == 4) {
+        } else if let Some(e) = numbers_after(ann, "extent").filter(|e| e.len() == 4) {
             placed.push((blocks.len(), (e[0] + e[2]) / 2.0, (e[1] + e[3]) / 2.0));
         }
-        comps.push(Comp { id, map });
+        comps.push(Comp { id: id.clone(), map });
         blocks.push(J::Object(b));
     }
     // equations
     let (mut links, mut wires) = (Vec::<J>::new(), Vec::<J>::new());
-    if lx.is_name("equation") {
-        lx.pos += 1;
-        while !lx.is_name("end") && lx.peek().is_some() {
-            if lx.is_name("annotation") {
-                lx.pos += 1;
-                let a = lx.group()?;
-                t_end = number_of(&a, "StopTime").or(t_end);
-                dt = number_of(&a, "Interval").or(dt);
-                lx.sym(';')?;
+    let mut plain = Vec::new();
+    for eq in &c.eqs {
+        let (e0, e1, line) = match eq {
+            Equation::Connect(a, b, line) => (a, b, *line),
+            Equation::Plain(l, r, line) => {
+                plain.push((l.clone(), r.clone(), *line));
                 continue;
             }
-            if !lx.is_name("connect") {
-                return lx.err("only `connect` equations are in the subset");
+        };
+        let side = |e: &str| -> Result<(&Comp, String), String> {
+            let (c, port) = e.split_once('.').ok_or_else(|| format!("line {line}: `{e}` is not a component's connector"))?;
+            let comp = comps.iter().find(|x| x.id == c).ok_or_else(|| format!("line {line}: there is no component `{c}`"))?;
+            Ok((comp, port.to_string()))
+        };
+        let (a, pa) = side(e0)?;
+        let (b, pb) = side(e1)?;
+        let out_of = |c: &Comp, p: &str| c.map.outputs.iter().position(|o| *o == p);
+        let in_of = |c: &Comp, p: &str| c.map.inputs.iter().position(|o| *o == p);
+        match (out_of(a, &pa), in_of(b, &pb), out_of(b, &pb), in_of(a, &pa)) {
+            (Some(o), Some(i), _, _) => wires.push(json!([port_end(a, o, a.map.outputs.len()), port_end(b, i, b.map.inputs.len())])),
+            (_, _, Some(o), Some(i)) => wires.push(json!([port_end(b, o, b.map.outputs.len()), port_end(a, i, a.map.inputs.len())])),
+            _ if [(a, &pa), (b, &pb)].iter().any(|(c, p)| out_of(c, p).is_some() || in_of(c, p).is_some()) => {
+                return Err(format!("line {line}: connect({e0}, {e1}) joins a signal to something that is not the other end of a signal"));
             }
-            lx.pos += 1;
-            let line = lx.line();
-            let g = lx.group()?;
-            let ends: Vec<String> = text(&g).split(',').map(str::to_string).collect();
-            if ends.len() != 2 {
-                return Err(format!("line {line}: connect needs two connectors"));
-            }
-            if lx.is_name("annotation") {
-                lx.pos += 1;
-                lx.group()?;
-            }
-            lx.sym(';')?;
-            let side = |e: &str| -> Result<(&Comp, String), String> {
-                let (c, port) = e.split_once('.').ok_or_else(|| format!("line {line}: `{e}` is not a component's connector"))?;
-                let comp = comps.iter().find(|x| x.id == c).ok_or_else(|| format!("line {line}: there is no component `{c}`"))?;
-                Ok((comp, port.to_string()))
-            };
-            let (a, pa) = side(&ends[0])?;
-            let (b, pb) = side(&ends[1])?;
-            let out_of = |c: &Comp, p: &str| c.map.outputs.iter().position(|o| *o == p);
-            let in_of = |c: &Comp, p: &str| c.map.inputs.iter().position(|o| *o == p);
-            let wire_end = |c: &Comp, k: usize, n: usize| if n > 1 { format!("{}:{}", c.id, k + 1) } else { c.id.clone() };
-            match (out_of(a, &pa), in_of(b, &pb), out_of(b, &pb), in_of(a, &pa)) {
-                (Some(o), Some(i), _, _) => wires.push(json!([wire_end(a, o, a.map.outputs.len()), wire_end(b, i, b.map.inputs.len())])),
-                (_, _, Some(o), Some(i)) => wires.push(json!([wire_end(b, o, b.map.outputs.len()), wire_end(a, i, a.map.inputs.len())])),
-                _ if [(a, &pa), (b, &pb)].iter().any(|(c, p)| out_of(c, p).is_some() || in_of(c, p).is_some()) => {
-                    return Err(format!("line {line}: connect({}, {}) joins a signal to something that is not the other end of a signal", ends[0], ends[1]));
-                }
-                _ => {
-                    let port = |c: &Comp, p: &str| c.map.ports.iter().find(|(m, _)| *m == p).map_or(p.to_string(), |(_, n)| n.to_string());
-                    links.push(json!([format!("{}.{}", a.id, port(a, &pa)), format!("{}.{}", b.id, port(b, &pb))]));
-                }
+            _ => {
+                let port = |c: &Comp, p: &str| c.map.ports.iter().find(|(m, _)| *m == p).map_or(p.to_string(), |(_, n)| n.to_string());
+                links.push(json!([format!("{}.{}", a.id, port(a, &pa)), format!("{}.{}", b.id, port(b, &pb))]));
             }
         }
     }
-    if !lx.is_name("end") {
-        return lx.err(format!("expected `end {name};`"));
+    if !vars.is_empty() || !plain.is_empty() {
+        equations_block(&vars, &plain, &params, &comps, &mut blocks, &mut wires)?;
     }
     // positions: Modelica's diagram has y up, in units of about a block's half width
     for (k, x, y) in placed {
@@ -602,8 +896,8 @@ pub fn import(src: &str) -> Result<J, String> {
     let mut model = json!({
         "name": name,
         "solver": "rodas4",
-        "t_end": t_end.unwrap_or(1.0),
-        "dt": dt.unwrap_or(t_end.unwrap_or(1.0) / 500.0),
+        "t_end": c.t_end.unwrap_or(1.0),
+        "dt": c.dt.unwrap_or(c.t_end.unwrap_or(1.0) / 500.0),
         "blocks": blocks,
         "connections": wires,
     });
@@ -614,6 +908,183 @@ pub fn import(src: &str) -> Result<J, String> {
         model["init"] = J::String(init.join("\n"));
     }
     Ok(model)
+}
+
+/// A wire end: the block, with its port number when it has several.
+fn port_end(c: &Comp, k: usize, n: usize) -> String {
+    if n > 1 { format!("{}:{}", c.id, k + 1) } else { c.id.clone() }
+}
+
+/// Functions an equation may call (the same names in Numera).
+const FUNCTIONS: &[&str] = &["sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "exp", "log", "log10", "sqrt", "abs", "sign", "min", "max", "floor", "ceil"];
+
+/// The model's own equations, solved for their left sides: `der(x) = …` makes `x` a state (an
+/// integrator block named `x` with its start value), `y = …` an algebraic variable, and
+/// `component.u = …` drives a component's signal input. One script block (`equations`)
+/// computes them all from the states, the components' signal outputs (`sensor.v`), the
+/// parameters and `time`; the algebraic variables are its outputs as well, to be plotted.
+fn equations_block(vars: &[(String, Option<Vec<Tok>>, usize)], eqs: &[(Vec<Tok>, Vec<Tok>, usize)], params: &[String], comps: &[Comp], blocks: &mut Vec<J>, wires: &mut Vec<J>) -> Result<(), String> {
+    enum Lhs {
+        Der(String),
+        Alg(String),
+        Input(usize, usize),
+    }
+    let is_var = |n: &str| vars.iter().any(|v| v.0 == n);
+    fn comp_port<'a>(comps: &[Comp], n: &'a str) -> Option<(usize, &'a str)> {
+        let (c, p) = n.split_once('.')?;
+        comps.iter().position(|x| x.id == c).map(|k| (k, p))
+    }
+
+    let mut solved: Vec<(Lhs, &Vec<Tok>, usize)> = Vec::new();
+    for (lhs, rhs, line) in eqs {
+        let l = match lhs.as_slice() {
+            [Tok::Name(d), Tok::Sym('('), Tok::Name(x), Tok::Sym(')')] if d == "der" && is_var(x) => Lhs::Der(x.clone()),
+            [Tok::Name(x)] if is_var(x) => Lhs::Alg(x.clone()),
+            [Tok::Name(n)] if comp_port(comps, n).is_some_and(|(k, p)| comps[k].map.inputs.contains(&p)) => {
+                let (k, p) = comp_port(comps, n).unwrap();
+                Lhs::Input(k, comps[k].map.inputs.iter().position(|i| *i == p).unwrap())
+            }
+            _ => {
+                return Err(format!(
+                    "line {line}: `{} = …`: only equations solved for one unknown are in the subset — `der(x) = …`, `x = …` for a variable `x` of the model, or `component.u = …` for a signal input",
+                    text(lhs)
+                ))
+            }
+        };
+        solved.push((l, rhs, *line));
+    }
+    // each variable has one equation
+    for (v, _, line) in vars {
+        let n = solved.iter().filter(|(l, _, _)| matches!(l, Lhs::Der(x) | Lhs::Alg(x) if x == v)).count();
+        if n != 1 {
+            return Err(format!("line {line}: the variable `{v}` has {n} equations (it needs one: `der({v}) = …` or `{v} = …`)"));
+        }
+    }
+    let states: Vec<&str> = solved.iter().filter_map(|(l, _, _)| if let Lhs::Der(x) = l { Some(x.as_str()) } else { None }).collect();
+    let alg: Vec<&str> = solved.iter().filter_map(|(l, _, _)| if let Lhs::Alg(x) = l { Some(x.as_str()) } else { None }).collect();
+    for s in &states {
+        if comps.iter().any(|c| c.id == *s) {
+            return Err(format!("the state `{s}` has the name of a component"));
+        }
+    }
+    // translate the right sides; inputs: the states, then the components' outputs used
+    let mut inputs: Vec<String> = states.iter().map(|s| s.to_string()).collect();
+    let mut sources: Vec<(usize, usize)> = Vec::new();
+    let mut used_params: Vec<String> = Vec::new();
+    let mut code_of = |rhs: &[Tok], line: usize, deps: &mut Vec<String>| -> Result<String, String> {
+        let mut s = String::new();
+        for (k, t) in rhs.iter().enumerate() {
+            match t {
+                Tok::Name(n) => {
+                    let call = rhs.get(k + 1) == Some(&Tok::Sym('('));
+                    let word = match n.as_str() {
+                        "time" => "t".to_string(),
+                        "Modelica.Constants.pi" | "Constants.pi" | "pi" => "pi".into(),
+                        n if call && FUNCTIONS.contains(&n.strip_prefix("Modelica.Math.").unwrap_or(n)) => n.strip_prefix("Modelica.Math.").unwrap_or(n).to_string(),
+                        "der" | "pre" | "if" | "then" | "else" | "and" | "or" | "not" | "noEvent" | "smooth" | "sample" | "initial" | "terminal" => {
+                            return Err(format!("line {line}: `{n}` is not in the subset of the right side (arithmetic, {} and `time`)", FUNCTIONS.join(", ")))
+                        }
+                        n if call => return Err(format!("line {line}: the function `{n}` is not in the subset ({})", FUNCTIONS.join(", "))),
+                        n if is_var(n) => {
+                            deps.push(n.to_string());
+                            n.to_string()
+                        }
+                        n if params.iter().any(|p| p == n) => {
+                            if !used_params.iter().any(|p| p == n) {
+                                used_params.push(n.to_string());
+                            }
+                            n.to_string()
+                        }
+                        n => match comp_port(comps, n) {
+                            Some((c, p)) if comps[c].map.outputs.contains(&p) => {
+                                let o = comps[c].map.outputs.iter().position(|x| *x == p).unwrap();
+                                let name = n.replace('.', "_");
+                                if !sources.contains(&(c, o)) {
+                                    sources.push((c, o));
+                                    inputs.push(name.clone());
+                                }
+                                name
+                            }
+                            _ => return Err(format!("line {line}: `{n}` is not a variable, parameter or signal output of the model")),
+                        },
+                    };
+                    s.push_str(&word);
+                }
+                Tok::Num(_, t) => s.push_str(t),
+                Tok::Sym(c @ ('+' | '-' | '*' | '/' | '^' | '(' | ')' | ',')) => s.push(*c),
+                Tok::Sym(c) => return Err(format!("line {line}: `{c}` is not in the subset of the right side")),
+                Tok::Str(_) => {}
+            }
+            s.push(' ');
+        }
+        Ok(s.trim_end().to_string())
+    };
+    let mut code = Vec::new();
+    let mut alg_code: Vec<(String, String, Vec<String>, usize)> = Vec::new();
+    let mut outputs = Vec::new();
+    let mut out_wires: Vec<(usize, J)> = Vec::new();
+    for (l, rhs, line) in &solved {
+        let mut deps = Vec::new();
+        let e = code_of(rhs, *line, &mut deps)?;
+        match l {
+            Lhs::Alg(x) => alg_code.push((x.clone(), e, deps, *line)),
+            Lhs::Der(x) => {
+                code.push(format!("der_{x} = {e};"));
+                outputs.push(format!("der_{x}"));
+                out_wires.push((outputs.len(), json!(x)));
+            }
+            Lhs::Input(c, i) => {
+                let name = format!("{}_{}", comps[*c].id, comps[*c].map.inputs[*i]);
+                code.push(format!("{name} = {e};"));
+                outputs.push(name);
+                out_wires.push((outputs.len(), json!(port_end(&comps[*c], *i, comps[*c].map.inputs.len()))));
+            }
+        }
+    }
+    // the algebraic variables first, each after those it uses
+    let mut ordered: Vec<String> = Vec::new();
+    while ordered.len() < alg_code.len() {
+        let before = ordered.len();
+        for (x, e, deps, _) in &alg_code {
+            if !ordered.contains(x) && deps.iter().all(|d| !alg.contains(&d.as_str()) || ordered.contains(d)) {
+                ordered.push(x.clone());
+                code.insert(ordered.len() - 1, format!("{x} = {e};"));
+            }
+        }
+        if ordered.len() == before {
+            let rest: Vec<&str> = alg_code.iter().filter(|a| !ordered.contains(&a.0)).map(|a| a.0.as_str()).collect();
+            return Err(format!("line {}: the equations of {} form an algebraic loop, which is not in the subset", alg_code.iter().find(|a| !ordered.contains(&a.0)).map_or(0, |a| a.3), rest.join(", ")));
+        }
+    }
+    for x in &alg {
+        outputs.push(x.to_string());
+    }
+    let id = if comps.iter().any(|c| c.id == "equations") || vars.iter().any(|v| v.0 == "equations") { "equations_" } else { "equations" };
+    let mut b = Map::new();
+    b.insert("id".into(), json!(id));
+    b.insert("type".into(), json!("script"));
+    b.insert("inputs".into(), json!(inputs));
+    b.insert("outputs".into(), json!(outputs));
+    b.insert("code".into(), json!(code.join("\n")));
+    if !used_params.is_empty() {
+        b.insert("params".into(), J::Object(used_params.iter().map(|p| (p.clone(), json!(p))).collect()));
+    }
+    let n_out = outputs.len();
+    let n_in = inputs.len();
+    let end = |k: usize, n: usize| if n > 1 { format!("{id}:{k}") } else { id.to_string() };
+    for (k, to) in out_wires {
+        wires.push(json!([end(k, n_out), to]));
+    }
+    for (k, s) in states.iter().enumerate() {
+        let start = vars.iter().find(|v| v.0 == *s).and_then(|v| v.1.clone());
+        blocks.push(json!({ "id": s, "type": "integrator", "x0": start.map_or(json!(0.0), |v| value(&v)) }));
+        wires.push(json!([s, end(k + 1, n_in)]));
+    }
+    for (j, &(c, o)) in sources.iter().enumerate() {
+        wires.push(json!([port_end(&comps[c], o, comps[c].map.outputs.len()), end(states.len() + j + 1, n_in)]));
+    }
+    blocks.push(J::Object(b));
+    Ok(())
 }
 
 fn js(v: &J) -> String {
