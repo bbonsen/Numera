@@ -18,7 +18,7 @@ pub fn parse_with_positions(src: &str) -> Result<Vec<Stmt>> {
 
 fn parse_inner(src: &str, positions: bool) -> Result<Vec<Stmt>> {
     let toks = tokenize(src)?;
-    let mut p = Parser { toks, pos: 0, index_depth: 0, positions };
+    let mut p = Parser { toks, pos: 0, index_depth: 0, end_depth: 0, nest: 0, ops: 0, positions };
     let mut out = Vec::new();
     loop {
         p.skip_separators();
@@ -53,11 +53,44 @@ struct Parser {
     toks: Vec<Token>,
     pos: usize,
     index_depth: usize,
+    /// Depth of index brackets `x(…)`/`c{…}` around the current token, not reset by
+    /// parentheses or brackets inside them: `end` is allowed when it is above 0, so
+    /// `x([1 end])` and `x((end + 1) / 2)` work.
+    end_depth: usize,
+    /// Expressions open around the current token (parentheses, brackets, arguments,
+    /// unary operators), limited to [`MAX_NEST`] so deep input cannot overflow the stack.
+    nest: usize,
+    /// Binary operations in the current statement, limited to [`MAX_OPS`].
+    ops: usize,
     /// Wrap expressions in `Expr::At` with their column.
     positions: bool,
 }
 
+/// Deepest nesting of expressions the parser accepts.
+const MAX_NEST: usize = 200;
+/// Most binary operations in one statement (long chains are evaluated in a loop, but
+/// other passes over the tree still recurse along them).
+const MAX_OPS: usize = 10_000;
+
 impl Parser {
+    /// `l op r`, counted against [`MAX_OPS`].
+    fn binop(&mut self, col: usize, op: BinOp, l: Expr, r: Expr) -> Result<Expr> {
+        self.ops += 1;
+        if self.ops > MAX_OPS {
+            return Err(self.err(&format!("Expression is too long (more than {MAX_OPS} operations)")).hint("split it into several statements"));
+        }
+        Ok(self.at(col, Expr::Binary(op, Box::new(l), Box::new(r))))
+    }
+    /// Run `f` one nesting level deeper, within [`MAX_NEST`].
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.nest >= MAX_NEST {
+            return Err(self.err(&format!("Expression is nested too deeply (more than {MAX_NEST} levels)")).hint("split it into several statements"));
+        }
+        self.nest += 1;
+        let r = f(self);
+        self.nest -= 1;
+        r
+    }
     fn peek(&self) -> &Tok {
         &self.toks[self.pos].tok
     }
@@ -169,6 +202,7 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Stmt> {
         let line = self.line();
+        self.ops = 0;
         let kind = match self.peek_ident() {
             Some("if") => {
                 self.next();
@@ -368,8 +402,21 @@ impl Parser {
                 self.eat_op(",");
             }
         }
-        let body = self.block(&["end", "endfunction"])?;
-        self.end_block("endfunction")?;
+        // a function file may leave its functions open: each then ends at the next
+        // `function` or at the end of the file
+        let mut body = Vec::new();
+        loop {
+            self.skip_separators();
+            match self.peek_ident() {
+                Some("end" | "endfunction") => {
+                    self.next();
+                    break;
+                }
+                Some("function") => break,
+                _ if self.peek() == &Tok::Eof => break,
+                _ => body.push(self.statement()?),
+            }
+        }
         Ok(FuncDef { name, params, outputs, body })
     }
 
@@ -502,7 +549,7 @@ impl Parser {
     // ---------------- expressions ----------------
 
     pub fn expr(&mut self) -> Result<Expr> {
-        self.binary_level(0)
+        self.nested(|p| p.binary_level(0))
     }
 
     fn binary_level(&mut self, level: usize) -> Result<Expr> {
@@ -531,7 +578,7 @@ impl Parser {
                     let col = self.col();
                     self.next();
                     let rhs = self.binary_level(level + 1)?;
-                    lhs = self.at(col, Expr::Binary(*b, Box::new(lhs), Box::new(rhs)));
+                    lhs = self.binop(col, *b, lhs, rhs)?;
                     continue 'outer;
                 }
             }
@@ -565,7 +612,7 @@ impl Parser {
             let col = self.col();
             self.next();
             let rhs = self.multiplicative()?;
-            lhs = self.at(col, Expr::Binary(op, Box::new(lhs), Box::new(rhs)));
+            lhs = self.binop(col, op, lhs, rhs)?;
         }
     }
 
@@ -584,7 +631,7 @@ impl Parser {
             let col = self.col();
             self.next();
             let rhs = self.unary()?;
-            lhs = self.at(col, Expr::Binary(op, Box::new(lhs), Box::new(rhs)));
+            lhs = self.binop(col, op, lhs, rhs)?;
         }
     }
 
@@ -596,7 +643,7 @@ impl Parser {
             _ => return self.power(),
         };
         self.next();
-        Ok(Expr::Unary(op, Box::new(self.unary()?)))
+        Ok(Expr::Unary(op, Box::new(self.nested(Self::unary)?)))
     }
 
     fn power(&mut self) -> Result<Expr> {
@@ -621,13 +668,14 @@ impl Parser {
                 }
                 _ => self.postfix()?,
             };
-            base = self.at(col, Expr::Binary(op, Box::new(base), Box::new(exp)));
+            base = self.binop(col, op, base, exp)?;
         }
     }
 
     /// Arguments of `(…)` or `{…}` after the opening bracket, up to and including `close`.
     fn index_args(&mut self, close: &'static str) -> Result<Vec<Expr>> {
         self.index_depth += 1;
+        self.end_depth += 1;
         let mut args = Vec::new();
         while !self.is_op(close) {
             if self.is_op(":") && matches!(self.peek_at(1), Tok::Op(o) if *o == "," || *o == close) {
@@ -641,6 +689,7 @@ impl Parser {
             }
         }
         self.index_depth -= 1;
+        self.end_depth -= 1;
         self.expect_op(close)?;
         Ok(args)
     }
@@ -692,7 +741,7 @@ impl Parser {
             Tok::Imag(v) => Ok(Expr::Imag(v)),
             Tok::Str(s) => Ok(Expr::Str(s)),
             Tok::DStr(s) => Ok(Expr::DStr(s)),
-            Tok::Ident(s) if s == "end" && self.index_depth > 0 => Ok(Expr::End),
+            Tok::Ident(s) if s == "end" && self.end_depth > 0 => Ok(Expr::End),
             Tok::Ident(s) if KEYWORDS.contains(&s.as_str()) => {
                 Err(self.err(&format!("Unexpected keyword `{s}`")))
             }
@@ -720,10 +769,12 @@ impl Parser {
                         params.push(self.ident()?);
                         self.eat_op(",");
                     }
-                    let saved = self.index_depth;
-                    self.index_depth = 0;
-                    let body = self.expr()?;
-                    self.index_depth = saved;
+                    // an anonymous function's body has its own indexing: `end` there is not ours
+                    let saved = (self.index_depth, self.end_depth);
+                    (self.index_depth, self.end_depth) = (0, 0);
+                    let body = self.expr();
+                    (self.index_depth, self.end_depth) = saved;
+                    let body = body?;
                     Ok(Expr::AnonFn(params, Rc::new(body)))
                 } else {
                     Ok(Expr::FuncHandle(self.ident()?))

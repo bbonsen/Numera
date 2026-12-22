@@ -914,14 +914,14 @@ impl Interpreter {
             Expr::Binary(BinOp::AndAnd, a, b) => Operand::Real((self.eval_cond(a)? && self.eval_cond(b)?) as u8 as f64, true),
             Expr::Binary(BinOp::OrOr, a, b) => Operand::Real((self.eval_cond(a)? || self.eval_cond(b)?) as u8 as f64, true),
             Expr::Binary(op, a, b) => {
+                // a long left-associative chain (`1 + 2 + … + n`) is walked in a loop, not
+                // by recursion, so it cannot overflow the stack
+                if left_spine(a) >= 32 {
+                    return self.eval_chain(e);
+                }
                 let x = self.eval_operand(a)?;
                 let y = self.eval_operand(b)?;
-                if let (Operand::Real(p, _), Operand::Real(q, _)) = (&x, &y) {
-                    if let Some((r, is_bool)) = scalar_op(*op, *p, *q) {
-                        return Ok(Operand::Real(r, is_bool));
-                    }
-                }
-                Operand::from(binary(*op, &x.into_value(), &y.into_value())?)
+                Self::combine(*op, x, y)?
             }
             Expr::Unary(op, a) => match (op, self.eval_operand(a)?) {
                 (UnOp::Neg, Operand::Real(p, _)) => Operand::Real(-p, false),
@@ -952,6 +952,46 @@ impl Interpreter {
             },
             _ => Operand::from(self.eval_expr(e)?),
         })
+    }
+
+    /// `x op y` on two operands.
+    fn combine(op: BinOp, x: Operand, y: Operand) -> Result<Operand> {
+        if let (Operand::Real(p, _), Operand::Real(q, _)) = (&x, &y) {
+            if let Some((r, is_bool)) = scalar_op(op, *p, *q) {
+                return Ok(Operand::Real(r, is_bool));
+            }
+        }
+        Ok(Operand::from(binary(op, &x.into_value(), &y.into_value())?))
+    }
+
+    /// A left-associative chain of binary operations, evaluated left to right in a loop.
+    fn eval_chain(&mut self, e: &Expr) -> Result<Operand> {
+        // the right operands from the outermost in, each with the column of its operation
+        let mut steps: Vec<(Option<usize>, BinOp, &Expr)> = Vec::new();
+        let (mut node, mut col) = (e, None);
+        loop {
+            match node {
+                Expr::At(c, inner) if matches!(**inner, Expr::Binary(op, ..) if !matches!(op, BinOp::AndAnd | BinOp::OrOr)) => {
+                    col = Some(*c);
+                    node = inner;
+                }
+                Expr::Binary(op, a, b) if !matches!(op, BinOp::AndAnd | BinOp::OrOr) => {
+                    steps.push((col.take(), *op, b));
+                    node = a;
+                }
+                _ => break,
+            }
+        }
+        let mut acc = self.eval_operand(node)?;
+        for (col, op, b) in steps.into_iter().rev() {
+            let at = |err: Error| match col {
+                Some(c) => err.at_col(c),
+                None => err,
+            };
+            let y = self.eval_operand(b).map_err(at)?;
+            acc = Self::combine(op, acc, y).map_err(at)?;
+        }
+        Ok(acc)
     }
 
     /// `abs(x)`, `max(a, b)`, `mod(a, b)`, … on real scalars, computed directly instead of
@@ -2275,6 +2315,22 @@ fn scalar_binary(op: BinOp, p: f64, q: f64) -> Option<Value> {
 }
 
 /// [`scalar_binary`] as a plain number and whether it is logical.
+/// How many binary operations hang off the left of `e`, counted up to 32.
+fn left_spine(mut e: &Expr) -> usize {
+    let mut n = 0;
+    while n < 32 {
+        match e {
+            Expr::At(_, inner) => e = inner,
+            Expr::Binary(op, a, _) if !matches!(op, BinOp::AndAnd | BinOp::OrOr) => {
+                n += 1;
+                e = a;
+            }
+            _ => break,
+        }
+    }
+    n
+}
+
 /// A builtin's arithmetic on real scalars, for [`Interpreter::scalar_builtin`]: `None`
 /// where the result is not real, so the builtin itself decides.
 enum ScalarFn {
