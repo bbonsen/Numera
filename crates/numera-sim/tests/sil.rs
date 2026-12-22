@@ -607,15 +607,17 @@ int main(void)
 /// period; now C counts edges as the simulator does.
 #[test]
 fn cg2_pulse_edges_match_the_simulator() {
-    for (period, duty, t_end) in [(0.1, 0.5, 3.0), (0.02, 0.25, 2.0), (0.03, 0.7, 2.0)] {
+    // without a delay the edges fall on sample times (the review's case: the falling edge
+    // came one step late); with one they fall between them
+    for (period, duty, t_end, delay) in [(0.1, 0.5, 3.0, 0.0), (0.02, 0.25, 2.0, 0.0), (0.1, 0.5, 3.0, 0.0013), (0.03, 0.7, 2.0, 0.0013)] {
         let m = parse_model(&format!(
             r#"{{"name":"pulse","dt":0.001,"t_end":{t_end},"solver":"rk4",
-             "blocks":[{{"id":"p","type":"pulse","period":{period},"duty":{duty},"delay":0.0013}},{{"id":"i","type":"integrator"}},
+             "blocks":[{{"id":"p","type":"pulse","period":{period},"duty":{duty},"delay":{delay}}},{{"id":"i","type":"integrator"}},
                        {{"id":"y","type":"outport"}},{{"id":"yi","type":"outport"}}],
              "connections":[["p","y"],["p","i"],["i","yi"]]}}"#
         ))
         .unwrap();
-        check_sil(&m, &format!("cg2_{period}"));
+        check_sil(&m, &format!("cg2_{period}_{delay}"));
     }
 }
 
