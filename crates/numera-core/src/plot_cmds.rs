@@ -498,6 +498,8 @@ fn set_legend(fig: &mut Figure, names: &[String]) {
         Layer::Hist(h) => Some(&mut h.label),
         Layer::ErrorBar(e) => Some(&mut e.label),
         Layer::Quiver(q) => Some(&mut q.label),
+        Layer::Bubbles(b) => Some(&mut b.label),
+        Layer::Polygons(p) => Some(&mut p.label),
         _ => None,
     });
     if fig.layers_first {
@@ -723,6 +725,164 @@ fn flush(fig: &mut Figure, pending: &mut Vec<(Matrix, Option<TimeKind>)>, kind: 
 
 /// `plot`-style arguments: data groups, optional line specs such as `"r--"` after each
 /// group, then name/value options.
+/// The face and edge options of filled shapes (`fill`, `geoplot(S)`).
+pub(crate) struct PolygonOpts {
+    pub face: Option<String>,
+    pub face_alpha: Option<f64>,
+    pub edge: Option<String>,
+    pub label: Option<String>,
+    /// `ColorData`: values, or the name of a property (`geoplot(S)`).
+    pub color_data: Option<Value>,
+    /// The options left for the figure (title, …).
+    pub rest: Vec<Value>,
+}
+
+/// A colour given as a name, a letter, `#rrggbb`, an RGB triplet or `"none"`.
+pub(crate) fn color_arg(v: &Value, what: &str) -> Result<String> {
+    if let Value::Str(s) | Value::Char(s) = v {
+        if s.eq_ignore_ascii_case("none") {
+            return Ok("none".into());
+        }
+        return crate::plot::parse_color(s).ok_or_else(|| Error::msg(format!("unknown colour \"{s}\" for {what}")).hint("use a name (\"red\"), a letter (\"r\"), \"#1f77b4\" or [r g b]"));
+    }
+    let m = v.to_matrix()?;
+    match m.data.as_slice() {
+        [r, g, b] if [r, g, b].iter().all(|v| (0.0..=1.0).contains(*v)) => {
+            let q = |v: f64| (v * 255.0).round() as u8;
+            Ok(format!("#{:02x}{:02x}{:02x}", q(*r), q(*g), q(*b)))
+        }
+        _ => Err(Error::msg(format!("{what} must be a colour name or [r g b] between 0 and 1"))),
+    }
+}
+
+pub(crate) fn polygon_options(a: &[Value]) -> Result<PolygonOpts> {
+    let mut o = PolygonOpts { face: None, face_alpha: None, edge: None, label: None, color_data: None, rest: Vec::new() };
+    let mut k = 0;
+    while k < a.len() {
+        let key = match &a[k] {
+            Value::Str(s) | Value::Char(s) => s.to_lowercase(),
+            _ => return Err(Error::msg("expected an option name such as \"FaceColor\"")),
+        };
+        let val = a.get(k + 1);
+        let need = || Error::msg(format!("option \"{}\" needs a value", key));
+        match key.as_str() {
+            "facecolor" => o.face = Some(color_arg(val.ok_or_else(need)?, "FaceColor")?),
+            "edgecolor" => o.edge = Some(color_arg(val.ok_or_else(need)?, "EdgeColor")?),
+            "facealpha" => {
+                let v = val.ok_or_else(need)?.as_scalar()?;
+                if !(0.0..=1.0).contains(&v) {
+                    return Err(Error::msg("FaceAlpha is between 0 (clear) and 1 (solid)"));
+                }
+                o.face_alpha = Some(v);
+            }
+            "displayname" => o.label = Some(str_of(val.ok_or_else(need)?, "the display name")?),
+            "colordata" => o.color_data = Some(val.ok_or_else(need)?.clone()),
+            _ => {
+                o.rest.extend(a[k..k + 2.min(a.len() - k)].iter().cloned());
+            }
+        }
+        k += 2;
+    }
+    Ok(o)
+}
+
+/// `scatter(x, y, s, …)`: a third numeric argument (sizes) after two numeric ones.
+pub(crate) fn is_bubble_call(a: &[Value]) -> bool {
+    a.len() >= 3 && a[..3].iter().all(|v| !matches!(v, Value::Str(_) | Value::Char(_) | Value::Table(_)))
+}
+
+/// `scatter(x, y, "filled")`: plain scatter markers are solid already.
+pub(crate) fn strip_filled(a: Vec<Value>, kind: PlotKind) -> Vec<Value> {
+    if kind != PlotKind::Scatter {
+        return a;
+    }
+    a.into_iter().filter(|v| !matches!(v, Value::Str(s) | Value::Char(s) if s.eq_ignore_ascii_case("filled"))).collect()
+}
+
+/// `scatter(x, y, s, c, marker, "filled", options…)`: one [`Bubbles`] layer.
+pub(crate) fn bubbles_figure(a: Vec<Value>) -> Result<Figure> {
+    use crate::plot::{BubbleColors, Bubbles, Marker};
+    let (x, y) = (a[0].to_matrix()?, a[1].to_matrix()?);
+    let n = x.numel();
+    if y.numel() != n {
+        return Err(Error::msg(format!("{n} x values but {} y values", y.numel())));
+    }
+    let s = a[2].to_matrix()?;
+    let sizes = match s.numel() {
+        0 => vec![36.0],
+        1 => vec![s.data[0]],
+        k if k == n => s.data,
+        k => return Err(Error::msg(format!("{k} marker sizes for {n} points")).hint("give one size, or one per point (areas in points², 36 is the usual size)")),
+    };
+    if sizes.iter().any(|v| *v < 0.0) {
+        return Err(Error::msg("marker sizes are areas and cannot be negative"));
+    }
+    let hex = |r: f64, g: f64, b: f64| -> Result<String> {
+        if [r, g, b].iter().any(|v| !(0.0..=1.0).contains(v)) {
+            return Err(Error::msg("RGB colours are between 0 and 1"));
+        }
+        let q = |v: f64| (v * 255.0).round() as u8;
+        Ok(format!("#{:02x}{:02x}{:02x}", q(r), q(g), q(b)))
+    };
+    let mut rest = &a[3..];
+    let mut layer_color: Option<String> = None;
+    let mut colors = BubbleColors::One;
+    match rest.first() {
+        Some(Value::Str(c) | Value::Char(c)) if !is_option_key(c) && parse_linespec(c).is_none() && crate::plot::parse_color(c).is_some() => {
+            layer_color = crate::plot::parse_color(c);
+            rest = &rest[1..];
+        }
+        Some(v) if !matches!(v, Value::Str(_) | Value::Char(_)) => {
+            let c = v.to_matrix()?;
+            colors = if c.numel() == 0 {
+                BubbleColors::One
+            } else if c.rows == n && c.cols == 3 && n != 1 {
+                BubbleColors::Rgb((0..n).map(|k| hex(c.data[k], c.data[n + k], c.data[2 * n + k])).collect::<Result<_>>()?)
+            } else if c.numel() == 3 && n != 3 {
+                layer_color = Some(hex(c.data[0], c.data[1], c.data[2])?);
+                BubbleColors::One
+            } else if c.numel() == n {
+                BubbleColors::Values(c.data)
+            } else {
+                return Err(Error::msg(format!("{} colours for {n} points", c.numel())).hint("give one colour, one value per point, or an N×3 matrix of RGB rows"));
+            };
+            rest = &rest[1..];
+        }
+        _ => {}
+    }
+    let (mut filled, mut marker, mut label) = (false, Marker::Circle, None);
+    let mut opts = Vec::new();
+    let mut k = 0;
+    while k < rest.len() {
+        let word = match &rest[k] {
+            Value::Str(s) | Value::Char(s) => Some(s.clone()),
+            _ => None,
+        };
+        match word {
+            Some(w) if w.eq_ignore_ascii_case("filled") => filled = true,
+            Some(w) if w.eq_ignore_ascii_case("displayname") => {
+                label = Some(str_of(rest.get(k + 1).ok_or_else(|| Error::msg("\"DisplayName\" needs a name"))?, "the display name")?);
+                k += 1;
+            }
+            Some(w) if !is_option_key(&w) && parse_linespec(&w).is_some() => {
+                let st = parse_linespec(&w).expect("checked");
+                marker = st.marker.unwrap_or(marker);
+                layer_color = st.color.or(layer_color);
+            }
+            _ => {
+                opts.extend(rest[k..].iter().cloned());
+                break;
+            }
+        }
+        k += 1;
+    }
+    let mut fig = Figure { grid: true, ..Default::default() };
+    fig.layers.push(Layer::Bubbles(Bubbles { x: x.data, y: y.data, sizes, colors, filled, marker, label, colorbar: false }));
+    fig.layer_styles.push(Style { color: layer_color, ..Default::default() });
+    apply_image_options(&mut fig, &opts)?;
+    Ok(fig)
+}
+
 pub(crate) fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
     let ex = expand_table(a)?;
     let a = ex.args;
@@ -1351,14 +1511,14 @@ pub fn register(it: &mut Interpreter) {
     register_export(it);
     for (name, kind, help) in [
         ("plot", PlotKind::Line, "plot(x, y, ...) — line plot. Several series: plot(x, [y1; y2]) or plot(x1, y1, \"r--\", x2, y2, \"bo\").\n  From a table: plot(T, \"xcol\", \"ycol\"). Line specs: colour r g b c m y k, line - -- : -., marker o s d + x * ^ v .\n  Options as name/value pairs: \"title\", \"xlabel\", \"ylabel\", \"legend\" (comma-separated), \"location\", \"grid\" (\"on\"/\"off\"),\n  \"xlim\", \"ylim\", \"axis\" (\"equal\"), \"size\" ([w h] pixels), \"color\", \"linestyle\", \"marker\", \"linewidth\", \"xscale\"/\"yscale\" (\"log\").\n  f = plot(...) also gives the figure's number, for figure(f) or saveas(f, \"plot.png\")."),
-        ("scatter", PlotKind::Scatter, "scatter(x, y, ...) — scatter plot; scatter(T, \"x\", \"y\"); same options as plot"),
+        ("scatter", PlotKind::Scatter, "scatter(x, y, ...) — scatter plot; scatter(T, \"x\", \"y\"); same options as plot.\n  scatter(x, y, s, c) sizes each marker (area in points², 36 is the usual size; one or one per point) and colours it:\n  c is one colour (\"r\", [1 0 0]), one value per point (through the colormap; colorbar shows the scale) or N×3 RGB rows.\n  Then a marker (\"^\", \"s\", \"d\") and \"filled\" for solid markers (outlines otherwise)"),
         ("bar", PlotKind::Bar, "bar(y) / bar(x, y, ...) — bar chart; bar(T, \"category\", \"value\") labels the bars; same options as plot"),
         ("stairs", PlotKind::Stairs, "stairs(x, y, ...) — staircase plot (for discrete-time signals); same options as plot"),
         ("area", PlotKind::Area, "area(x, y, ...) — line plot with the area down to zero filled; same options as plot"),
         ("stem", PlotKind::Stem, "stem(x, y, ...) — stems from zero with a marker at each value (discrete signals); same options as plot"),
     ] {
         it.register(name, help, move |it, a, _| {
-            let fig = xy_figure(a, kind)?;
+            let fig = if kind == PlotKind::Scatter && is_bubble_call(&a) { bubbles_figure(a)? } else { xy_figure(strip_filled(a, kind), kind)? };
             it.push_figure(fig);
             none()
         });
@@ -1374,6 +1534,43 @@ pub fn register(it: &mut Interpreter) {
             none()
         });
     }
+    it.register(
+        "fill",
+        "fill(x, y, c) — a filled polygon with corners (x, y), in colour c (a name, \"r\", [r g b]); x and y matrices fill one\n  polygon per column; NaN separates rings (inner rings are holes). Options \"FaceAlpha\" (0–1), \"EdgeColor\" (\"none\" for no outline),\n  \"DisplayName\"",
+        |it, a, _| {
+            let (Some(x), Some(y)) = (a.first(), a.get(1)) else {
+                return Err(Error::msg("give fill(x, y) or fill(x, y, c)").hint("e.g. fill([0 1 0.5], [0 0 1], \"r\")"));
+            };
+            let (x, y) = (x.to_matrix()?, y.to_matrix()?);
+            if x.rows != y.rows || x.cols != y.cols {
+                return Err(Error::msg(format!("x is {}×{} but y is {}×{}", x.rows, x.cols, y.rows, y.cols)));
+            }
+            let mut rest = &a[2..];
+            let mut face = None;
+            if let Some(c) = rest.first() {
+                let is_key = matches!(c, Value::Str(s) | Value::Char(s) if is_option_key(s) || s.eq_ignore_ascii_case("facealpha") || s.eq_ignore_ascii_case("edgecolor") || s.eq_ignore_ascii_case("facecolor"));
+                if !is_key {
+                    face = Some(color_arg(c, "fill's colour")?);
+                    rest = &rest[1..];
+                }
+            }
+            let o = polygon_options(rest)?;
+            let shapes = if x.rows == 1 || x.cols == 1 {
+                vec![(x.data, y.data)]
+            } else {
+                (0..x.cols).map(|c| (x.data[c * x.rows..(c + 1) * x.rows].to_vec(), y.data[c * y.rows..(c + 1) * y.rows].to_vec())).collect()
+            };
+            let face = o.face.or(face);
+            let mut fig = Figure { grid: true, ..Default::default() };
+            let alpha = if face.as_deref() == Some("none") { 0.0 } else { o.face_alpha.unwrap_or(1.0) };
+            let edge = o.edge.or_else(|| Some("nm:ink".into()));
+            fig.layers.push(Layer::Polygons(crate::plot::Polygons { shapes, values: None, face_alpha: alpha, edge, label: o.label, colorbar: false }));
+            fig.layer_styles.push(Style { color: face.filter(|c| c != "none"), ..Default::default() });
+            apply_image_options(&mut fig, &o.rest)?;
+            it.push_figure(fig);
+            none()
+        },
+    );
     it.register("polarplot", "polarplot(theta, rho, ...) — line in polar axes; theta in radians. Same line specs and options as plot", |it, a, _| {
         let mut fig = xy_figure(a, PlotKind::Line)?;
         fig.polar = true;
@@ -1759,7 +1956,7 @@ pub fn register(it: &mut Interpreter) {
         apply_axis(it.current_axes()?, &v)
             .map(|_| vec![])
     });
-    it.register("colorbar", "colorbar / colorbar off — show or hide the colour scale of the current plot's image (imshow, image, imagesc, geodensity) or contours", |it, a, _| {
+    it.register("colorbar", "colorbar / colorbar off — show or hide the colour scale of the current plot's image (imshow, image, imagesc, geodensity),\n  contours, or markers coloured by value (scatter(x, y, s, c))", |it, a, _| {
         let on = match a.first() {
             None => true,
             Some(v) => match str_of(v, "the colorbar mode")?.to_lowercase().as_str() {
@@ -1778,6 +1975,14 @@ pub fn register(it: &mut Interpreter) {
                 }
                 Layer::Raster(r) if !matches!(r.pixels, crate::plot::Pixels::Rgba(_)) => {
                     r.colorbar = on;
+                    found = true;
+                }
+                Layer::Bubbles(b) if matches!(b.colors, crate::plot::BubbleColors::Values(_)) => {
+                    b.colorbar = on;
+                    found = true;
+                }
+                Layer::Polygons(p) if p.values.is_some() => {
+                    p.colorbar = on;
                     found = true;
                 }
                 _ => {}

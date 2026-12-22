@@ -1,11 +1,12 @@
 //! Marks on cartesian axes that need more than x/y: histogram bars, error bars,
 //! box plots and quiver arrows.
 
-use super::layer::{Boxes, Layer, Quiver};
+use super::layer::{BubbleColors, Bubbles, Boxes, Layer, Polygons, Quiver};
+use super::style::{marker_svg, Marker};
 use super::Axes;
 use std::fmt::Write;
 
-pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str) {
+pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap) {
     match l {
         Layer::Hist(h) => {
             let base = ax.base();
@@ -54,7 +55,91 @@ pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str) {
         }
         Layer::Boxes(b) => draw_boxes(b, ax, s),
         Layer::Quiver(q) => draw_quiver(q, ax, s, col),
+        Layer::Bubbles(b) => draw_bubbles(b, ax, s, col, cmap),
+        Layer::Polygons(p) => draw_polygons(p, ax, s, col, cmap),
         Layer::Field(_) | Layer::Raster(_) | Layer::Surface(_) | Layer::Pie(_) => {}
+    }
+}
+
+/// Filled shapes, rings closed, holes left open (even-odd).
+fn draw_polygons(p: &Polygons, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap) {
+    let (lo, hi) = p.crange();
+    let edge = match p.edge.as_deref() {
+        Some("none") => String::from(r#" stroke="none""#),
+        e => format!(r#" stroke="{}" stroke-width="0.8" stroke-linejoin="round""#, e.unwrap_or(col)),
+    };
+    for (k, (xs, ys)) in p.shapes.iter().enumerate() {
+        let mut d = String::new();
+        let mut open = false;
+        for (&x, &y) in xs.iter().zip(ys) {
+            let (px, py) = (ax.sx(x), ax.sy(y));
+            if px.is_finite() && py.is_finite() {
+                let _ = write!(d, "{}{px:.2},{py:.2}", if open { 'L' } else { 'M' });
+                open = true;
+            } else if open {
+                d.push('Z');
+                open = false;
+            }
+        }
+        if open {
+            d.push('Z');
+        }
+        if d.is_empty() {
+            continue;
+        }
+        let fill = match &p.values {
+            Some(v) => match v.get(k) {
+                Some(t) if t.is_finite() => {
+                    let (r, g, b) = cmap.rgb((t - lo) / (hi - lo));
+                    format!("#{r:02x}{g:02x}{b:02x}")
+                }
+                // a shape without a value is drawn as an outline only
+                _ => String::from("none"),
+            },
+            None => col.to_string(),
+        };
+        let _ = write!(s, r#"<path class="polygon" d="{d}" fill="{fill}" fill-opacity="{:.3}" fill-rule="evenodd"{edge}/>"#, p.face_alpha.clamp(0.0, 1.0));
+    }
+}
+
+/// Markers sized by area (points², as MATLAB's `S`) and coloured per point.
+fn draw_bubbles(b: &Bubbles, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap) {
+    let (lo, hi) = b.crange();
+    for (k, (&x, &y)) in b.x.iter().zip(&b.y).enumerate() {
+        let (px, py) = (ax.sx(x), ax.sy(y));
+        let area = b.sizes.get(k).or(b.sizes.first()).copied().unwrap_or(36.0);
+        if !(px.is_finite() && py.is_finite() && area.is_finite() && area > 0.0) {
+            continue;
+        }
+        let c = match &b.colors {
+            BubbleColors::One => col.to_string(),
+            BubbleColors::Values(v) => {
+                let Some(&t) = v.get(k).or(if v.len() == 1 { v.first() } else { None }) else { continue };
+                if t.is_nan() {
+                    continue;
+                }
+                let (r, g, bl) = cmap.rgb((t - lo) / (hi - lo));
+                format!("#{r:02x}{g:02x}{bl:02x}")
+            }
+            BubbleColors::Rgb(v) => v.get(k).or(if v.len() == 1 { v.first() } else { None }).cloned().unwrap_or_else(|| col.to_string()),
+        };
+        let r = area.sqrt() / 2.0;
+        match (b.marker, b.filled) {
+            (Marker::Circle, true) => {
+                let _ = write!(s, r#"<circle cx="{px:.2}" cy="{py:.2}" r="{r:.2}" fill="{c}" fill-opacity="0.75"/>"#);
+            }
+            (Marker::Circle, false) => {
+                let _ = write!(s, r#"<circle cx="{px:.2}" cy="{py:.2}" r="{r:.2}" fill="none" stroke="{c}" stroke-width="1.2"/>"#);
+            }
+            (m, filled) => {
+                let mut one = String::new();
+                marker_svg(&mut one, m, px, py, r, &c);
+                if !filled {
+                    one = one.replace(&format!(r#"fill="{c}""#), &format!(r#"fill="none" stroke="{c}" stroke-width="1.2""#));
+                }
+                s.push_str(&one);
+            }
+        }
     }
 }
 

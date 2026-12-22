@@ -35,11 +35,11 @@
     ["PDEs", "pdepe pdeval"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot fill colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
-    ["Maps", "geoplot geoscatter geodensityplot geobasemap geolimits readgeojson"],
+    ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
-    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars save load"],
+    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars parquetread parquetinfo scantable save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain isstable c2d d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
@@ -448,11 +448,43 @@ geoplot(lat, lon, "-o", "title", "A tour of Europe")
 figure
 geodensityplot(48 + 4*randn(400, 1), 8 + 8*randn(400, 1), "Projection", "mercator"); colorbar</pre>
 <p><code>geoplot</code>, <code>geoscatter</code> and <code>geodensityplot</code> draw on a map with lat/lon axes, over land,
-coastlines and country borders that come with Numera (Natural Earth, 1:110 million: good for a continent or the world). <code>"Projection"</code> is
+coastlines and country borders that come with Numera (Natural Earth, 1:50 million: good down to a single country). <code>"Projection"</code> is
 <code>"equirectangular"</code> (default) or <code>"mercator"</code>; <code>geobasemap coastlines</code> or
 <code>geobasemap none</code> changes what is under the data, and <code>geolimits([35 60], [-12 30])</code> the part shown.
 <code>S = readgeojson("regions.geojson")</code> reads GeoJSON features (Type, Lat, Lon, Properties) and
-<code>geoplot(S)</code> draws them. In the app, hovering shows latitude and longitude.</p>
+<code>geoplot(S)</code> draws them, polygons filled: <code>geoplot(S, "ColorData", "pop_est")</code> colours each
+polygon by a property (a choropleth; <code>colorbar</code> shows the scale), and <code>"FaceColor"</code>,
+<code>"FaceAlpha"</code> and <code>"EdgeColor"</code> style them. In the app, hovering shows latitude and longitude.</p>
+<h4>Sizes and colours per point</h4>
+<pre class="ex" data-fig="plots-geobubbles">lat = [35.7 -33.9 55.8 -22.9 19.4 1.35 30.0];
+lon = [139.7 151.2 37.6 -43.2 -99.1 103.8 31.2];
+pop = [37 5 12 13 22 6 21];                          % millions
+geoscatter(lat, lon, 15*pop, pop, "filled")         % area, colour by value
+colorbar; title("City populations (millions)")</pre>
+<p>As with <code>scatter(x, y, s, c)</code>: <code>s</code> is the marker area in points² (36 is the usual size),
+<code>c</code> one colour, one value per point (through the colormap) or N×3 RGB rows; markers are outlines
+unless <code>"filled"</code>.</p>
+<h4>Rasters and GeoTIFF</h4>
+<pre class="ex" data-fig="plots-geoshow">[lon, lat] = meshgrid(linspace(5, 16, 220), linspace(48.5, 43.5, 100));
+Z = 3000*exp(-((lon - 9).^2/8 + (lat - 46.3).^2/0.6));     % a made-up mountain range
+R = georefcells([43.5 48.5], [5 16], size(Z), "ColumnsStartFrom", "north");
+geoshow(Z, R, "Basemap", "coastlines"); colorbar
+geotiffwrite("alps.tif", Z, R);        % and back: [A, R] = readgeoraster("alps.tif")</pre>
+<p><code>[A, R] = readgeoraster("dem.tif")</code> (or <code>geotiffread</code>) reads a GeoTIFF: <code>A</code> in the
+file's own class, <code>R</code> a struct saying where it lies (<code>LatitudeLimits</code>, <code>LongitudeLimits</code>,
+<code>RasterSize</code>, <code>CellExtentInLatitude</code>, …; <code>XWorldLimits</code>/<code>YWorldLimits</code> for
+projected files). <code>"OutputType", "double"</code> turns the file's no-data value into NaN, which is drawn
+transparent. <code>geoshow(A, R)</code> shows grids of values (coloured by the colormap) and RGB images on a map,
+including Web Mercator (EPSG:3857) files; <code>mapshow(A, R)</code> shows other projected rasters in their own x and y.
+<code>georasterinfo</code> describes a file without reading it, <code>georefcells</code>/<code>georefpostings</code> make
+a reference for your own grids.</p>
+<h4>Tile backgrounds from a folder</h4>
+<pre>addCustomBasemap("osm", "C:/maps/osm/{z}/{x}/{y}.png", "Attribution", "© OpenStreetMap contributors")
+geoplot(lat, lon, "r-o", "Basemap", "osm")    % or: geobasemap osm</pre>
+<p>If you have map tiles saved on this computer (the usual <code>{z}/{x}/{y}.png</code> folders, as made by tile
+downloaders or exported from QGIS), <code>addCustomBasemap</code> uses them under your maps: Numera picks the zoom
+level that suits the plot and redraws when you zoom in the app. It reads only the folder and never downloads tiles;
+<code>{-y}</code> is for folders that count rows from the south (TMS).</p>
 <h3>Plot types</h3>
 <p>One example of each; click a name for its full description.</p>
 <div class="gallery">
@@ -460,8 +492,8 @@ coastlines and country borders that come with Numera (Natural Earth, 1:110 milli
 <pre class="ex" data-fig="fn-plot">x = linspace(0, 10, 200);
 plot(x, sin(x), x, cos(x), "--", "legend", "sin, cos")</pre></div>
 <div class="gal"><h4><a href="#" data-goto="fn:scatter"><code>scatter</code></a></h4>
-<pre class="ex" data-fig="fn-scatter">x = randn(200, 1);
-scatter(x, 0.6*x + 0.5*randn(200, 1))</pre></div>
+<pre class="ex" data-fig="fn-scatter">x = randn(200, 1); y = 0.6*x + 0.5*randn(200, 1);
+scatter(x, y, 20 + 40*abs(y), y, "filled")   % sizes and colours per point</pre></div>
 <div class="gal"><h4><a href="#" data-goto="fn:bar"><code>bar</code></a></h4>
 <pre class="ex" data-fig="fn-bar">bar(2020:2024, [3 7 4 8 5])</pre></div>
 <div class="gal"><h4><a href="#" data-goto="fn:stairs"><code>stairs</code></a></h4>
@@ -501,6 +533,12 @@ imshow(exp(-(X.^2 + Y.^2) / 2))</pre></div>
 <pre class="ex" data-fig="fn-geoscatter">geoscatter([35.7 -33.9 55.8 -22.9 19.4], [139.7 151.2 37.6 -43.2 -99.1], "Basemap", "coastlines")</pre></div>
 <div class="gal"><h4><a href="#" data-goto="fn:geodensityplot"><code>geodensityplot</code></a></h4>
 <pre class="ex" data-fig="fn-geodensityplot">geodensityplot(45 + 5*randn(300, 1), 10 + 10*randn(300, 1)); colorbar</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:geoshow"><code>geoshow</code></a></h4>
+<pre class="ex" data-fig="fn-geoshow">[lon, lat] = meshgrid(-180:2:180, 90:-2:-90);
+geoshow(cos(pi*lat/180).*sin(pi*lon/90), georefpostings([-90 90], [-180 180], size(lon), "ColumnsStartFrom", "north"))</pre></div>
+<div class="gal"><h4><a href="#" data-goto="fn:fill"><code>fill</code></a></h4>
+<pre class="ex" data-fig="fn-fill">t = linspace(0, 2*pi, 6);
+fill(cos(t), sin(t), "y", "FaceAlpha", 0.6)</pre></div>
 <div class="gal"><h4><a href="#" data-goto="fn:image"><code>image</code></a></h4>
 <pre class="ex" data-fig="fn-image">image(magic(6))
 colormap(jet(36))</pre></div>
@@ -549,6 +587,16 @@ MAT (<code>.mat</code>), Parquet and Arrow/Feather files, chosen by extension.
 <code>save("work.mat")</code> stores your variables in a MATLAB file and <code>load("work.mat")</code> brings them back.
 <code>save("work.mat", "-v7.3")</code> writes the HDF5-based v7.3 format, which also keeps complex numbers, cells and structs;
 <code>load</code> reads MAT files of any version and HDF5 files (<code>.h5</code>).</p>
+<h3>Files larger than memory</h3>
+<pre>info = parquetinfo("trips.parquet")     % NumRows, VariableNames, … without reading the data
+T = parquetread("trips.parquet", "SelectedVariableNames", ["start" "fare"], ...
+                "RowFilter", @(T) T.fare > 50)   % only these columns, only these rows
+S = scantable("trips.csv", @(T) [height(T) sum(T.fare)]);   % a chunk at a time
+avg = sum(S(:, 2)) / sum(S(:, 1))</pre>
+<p><code>parquetread</code> reads only the selected columns from disk and applies the row filter one chunk at a time,
+so only the rows you keep need to fit in memory. <code>scantable(file, fn)</code> reads a CSV or Parquet file in chunks
+of 100 000 rows (<code>"ReadSize"</code>), calls <code>fn</code> on each chunk (a table) and stacks what it returns:
+the rows it keeps, or partial results such as counts and sums to combine afterwards.</p>
 <h3>Dates and times</h3>
 <pre class="ex">t = datetime("2024-03-01 08:00") + hours(0:6:72);
 d = t(end) - t(1)          % a duration: 72:00:00

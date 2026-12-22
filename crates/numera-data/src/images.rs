@@ -21,14 +21,16 @@ pub struct Pixels {
     pub height: usize,
     pub samples: usize,
     pub data: Vec<f64>,
-    /// Bits per sample: 8 or 16 (integers, 0–255 or 0–65535), 32 (floating point, 0–1),
-    /// or 1 (black and white, 0 or 255).
+    /// Bits per sample: 8, 16, 32 or 64, or 1 (black and white, 0 or 255).
     pub bits: u8,
+    /// What a sample is, as TIFF's SampleFormat: 1 unsigned integer, 2 signed integer,
+    /// 3 floating point.
+    pub format: u8,
 }
 
 impl Pixels {
     /// One H×W matrix per sample.
-    fn planes(&self) -> Vec<Matrix> {
+    pub(crate) fn planes(&self) -> Vec<Matrix> {
         let (w, h, s) = (self.width, self.height, self.samples);
         (0..s)
             .map(|k| {
@@ -94,7 +96,8 @@ pub fn read(path: &Path) -> Result<Pixels> {
     };
     let per = ct.bytes_per_pixel() as usize / samples;
     let s = if !colour && per > 2 { if alpha { 4 } else { 3 } } else { s };
-    Ok(Pixels { width: w, height: h, samples: s, data, bits: [8, 16].get(per - 1).copied().unwrap_or(32) })
+    let bits = [8, 16].get(per - 1).copied().unwrap_or(32);
+    Ok(Pixels { width: w, height: h, samples: s, data, bits, format: if bits == 32 { 3 } else { 1 } })
 }
 
 /// Options of `imwrite`.
@@ -177,14 +180,19 @@ fn quantize(m: &Matrix, (lo, hi): (f64, f64), depth: u8) -> Vec<f64> {
 pub fn to_values(p: &Pixels) -> (Value, Option<Value>) {
     let mut planes = p.planes();
     let alpha = if p.samples == 2 || p.samples == 4 { planes.pop() } else { None };
-    let make = |ch: Vec<Matrix>| match p.bits {
-        1 => {
+    let make = |ch: Vec<Matrix>| match (p.bits, p.format) {
+        (1, _) => {
             let img = image_value(ch, None);
             Value::Bool(img.to_matrix().expect("numbers").map(|v| f64::from(v > 0.0)))
         }
-        8 => image_value(ch, Some(NumClass::UInt8)),
-        16 => image_value(ch, Some(NumClass::UInt16)),
-        _ => image_value(ch, Some(NumClass::Single)),
+        (64, _) => image_value(ch, None),
+        (_, 3) => image_value(ch, Some(NumClass::Single)),
+        (8, 2) => image_value(ch, Some(NumClass::Int8)),
+        (16, 2) => image_value(ch, Some(NumClass::Int16)),
+        (32, 2) => image_value(ch, Some(NumClass::Int32)),
+        (16, _) => image_value(ch, Some(NumClass::UInt16)),
+        (32, _) => image_value(ch, Some(NumClass::UInt32)),
+        _ => image_value(ch, Some(NumClass::UInt8)),
     };
     (make(planes), alpha.map(|a| make(vec![a])))
 }
@@ -355,7 +363,7 @@ pub fn register(it: &mut Interpreter) {
                     data.extend(q.iter().map(|p| p[c * h + r]));
                 }
             }
-            write(path, &fmt, &Pixels { width: w, height: h, samples: n, data, bits: depth }, depth, &opts)?;
+            write(path, &fmt, &Pixels { width: w, height: h, samples: n, data, bits: depth, format: 1 }, depth, &opts)?;
             Ok(vec![])
         },
     );
@@ -363,7 +371,7 @@ pub fn register(it: &mut Interpreter) {
 
 // ---------------------------------------------------------------- TIFF
 
-mod tiff {
+pub(crate) mod tiff {
     use super::*;
 
     struct Ifd<'a> {
@@ -409,6 +417,78 @@ mod tiff {
         fn one(&self, tag: u16) -> Option<u64> {
             self.get(tag).and_then(|v| v.first().copied())
         }
+        /// The values of a FLOAT, DOUBLE or integer tag as f64.
+        fn f64s(&self, tag: u16) -> Option<Vec<f64>> {
+            let &(_, ty, count, at) = self.entries.iter().find(|e| e.0 == tag)?;
+            let size = match ty {
+                11 => 4,
+                12 => 8,
+                _ => return self.get(tag).map(|v| v.into_iter().map(|x| x as f64).collect()),
+            };
+            let count = count as usize;
+            let start = if size * count <= 4 { at } else { self.u32(at) as usize };
+            let bytes = self.b.get(start..start.checked_add(size * count)?)?;
+            Some(
+                bytes
+                    .chunks(size)
+                    .map(|c| {
+                        let mut q = [0u8; 8];
+                        q[..size].copy_from_slice(c);
+                        if !self.le {
+                            q[..size].reverse();
+                        }
+                        if size == 4 { f64::from(f32::from_le_bytes([q[0], q[1], q[2], q[3]])) } else { f64::from_le_bytes(q) }
+                    })
+                    .collect(),
+            )
+        }
+        /// An ASCII tag without its final NUL.
+        fn ascii(&self, tag: u16) -> Option<String> {
+            let b: Vec<u8> = self.get(tag)?.into_iter().map(|x| x as u8).collect();
+            Some(String::from_utf8_lossy(&b).trim_end_matches('\0').trim().to_string())
+        }
+    }
+
+    /// The georeferencing tags of a GeoTIFF (first image).
+    #[derive(Default, Debug)]
+    pub struct GeoTags {
+        /// ModelPixelScale (33550): sx, sy, sz.
+        pub scale: Option<Vec<f64>>,
+        /// ModelTiepoint (33922): i, j, k, x, y, z (several tie points in a row).
+        pub tiepoints: Option<Vec<f64>>,
+        /// ModelTransformation (34264): a 4×4 matrix, row by row.
+        pub transform: Option<Vec<f64>>,
+        /// GeoKeyDirectory (34735).
+        pub keys: Option<Vec<u64>>,
+        /// GeoDoubleParams (34736).
+        pub doubles: Option<Vec<f64>>,
+        /// GDAL_NODATA (42113).
+        pub nodata: Option<String>,
+    }
+
+    pub fn geo_tags(b: &[u8]) -> std::result::Result<GeoTags, String> {
+        if !(b.starts_with(b"II*\0") || b.starts_with(b"MM\0*")) {
+            return Err("not a TIFF file".into());
+        }
+        let le = b[0] == b'I';
+        let mut ifd = Ifd { b, le, entries: Vec::new() };
+        let off = ifd.u32(4) as usize;
+        if off + 2 > b.len() {
+            return Err("truncated file".into());
+        }
+        let n = ifd.u16(off) as usize;
+        if off + 2 + 12 * n > b.len() {
+            return Err("truncated directory".into());
+        }
+        ifd.entries = (0..n).map(|k| off + 2 + 12 * k).map(|e| (ifd.u16(e), ifd.u16(e + 2), ifd.u32(e + 4), e + 8)).collect();
+        Ok(GeoTags {
+            scale: ifd.f64s(33550),
+            tiepoints: ifd.f64s(33922),
+            transform: ifd.f64s(34264),
+            keys: ifd.get(34735),
+            doubles: ifd.f64s(34736),
+            nodata: ifd.ascii(42113),
+        })
     }
 
     fn inflate(c: u64, data: &[u8], expect: usize) -> std::result::Result<Vec<u8>, String> {
@@ -475,11 +555,16 @@ mod tiff {
         let photo = ifd.one(262).unwrap_or(1);
         let planar = ifd.one(284).unwrap_or(1);
         let predictor = ifd.one(317).unwrap_or(1);
-        let float = ifd.one(339).unwrap_or(1) == 3;
-        if !matches!(bits, 1 | 8 | 16 | 32) || (float && bits != 32) || (bits == 32 && !float) || spp == 0 || spp > 4 {
+        // SampleFormat: 1 unsigned, 2 signed, 3 floating point
+        let fmt = match ifd.one(339).unwrap_or(1) {
+            f @ (2 | 3) => f,
+            _ => 1,
+        };
+        let float = fmt == 3;
+        if !matches!(bits, 1 | 8 | 16 | 32 | 64) || (float && bits < 32) || (bits == 64 && !float) || spp == 0 || spp > 4 {
             return Err(format!("{bits}-bit {} samples are not supported", if float { "float" } else { "integer" }));
         }
-        if photo == 3 && (spp != 1 || bits == 32) {
+        if photo == 3 && (spp != 1 || bits >= 32) {
             return Err("unsupported palette image".into());
         }
         // strips or tiles: (offsets, byte counts, block width, block height)
@@ -550,14 +635,33 @@ mod tiff {
                         }
                         for s in 0..per_plane {
                             let i = xx * per_plane + s;
-                            let v = match bits {
-                                1 => f64::from((row[i / 8] >> (7 - i % 8)) & 1) * 255.0,
-                                8 => row[i] as f64,
-                                16 => f64::from(if le { u16::from_le_bytes([row[2 * i], row[2 * i + 1]]) } else { u16::from_be_bytes([row[2 * i], row[2 * i + 1]]) }),
-                                _ => {
-                                    let q = [row[4 * i], row[4 * i + 1], row[4 * i + 2], row[4 * i + 3]];
-                                    f64::from(if le { f32::from_le_bytes(q) } else { f32::from_be_bytes(q) })
+                            let bytes = |n: usize| -> [u8; 8] {
+                                let mut q = [0u8; 8];
+                                q[..n].copy_from_slice(&row[n * i..n * i + n]);
+                                if !le {
+                                    q[..n].reverse();
                                 }
+                                q
+                            };
+                            let v = match (bits, fmt) {
+                                (1, _) => f64::from((row[i / 8] >> (7 - i % 8)) & 1) * 255.0,
+                                (8, 2) => f64::from(row[i] as i8),
+                                (8, _) => f64::from(row[i]),
+                                (16, f) => {
+                                    let q = bytes(2);
+                                    let u = u16::from_le_bytes([q[0], q[1]]);
+                                    if f == 2 { f64::from(u as i16) } else { f64::from(u) }
+                                }
+                                (32, f) => {
+                                    let q = bytes(4);
+                                    let u = u32::from_le_bytes([q[0], q[1], q[2], q[3]]);
+                                    match f {
+                                        3 => f64::from(f32::from_bits(u)),
+                                        2 => f64::from(u as i32),
+                                        _ => f64::from(u),
+                                    }
+                                }
+                                _ => f64::from_le_bytes(bytes(8)),
                             };
                             let ch = if planar == 2 { plane } else { s };
                             data[(y * w + x) * spp + ch] = v;
@@ -567,9 +671,10 @@ mod tiff {
                 px.clear();
             }
         }
-        let top = match bits {
-            16 => 65535.0,
-            32 => 1.0,
+        let top = match (bits, fmt) {
+            (_, 3) => 1.0,
+            (16, _) => 65535.0,
+            (32, _) => u32::MAX as f64,
             _ => 255.0,
         };
         if photo == 0 {
@@ -584,7 +689,7 @@ mod tiff {
             let idx = |v: f64| if bits == 1 { (v / 255.0) as usize } else { v as usize };
             let map = &map;
             let rgb: Vec<f64> = data.iter().flat_map(|&v| (0..3).map(move |k| (map[k * n + idx(v).min(n - 1)] as f64 / 257.0).round())).collect();
-            return Ok(Pixels { width: w, height: h, samples: 3, data: rgb, bits: 8 });
+            return Ok(Pixels { width: w, height: h, samples: 3, data: rgb, bits: 8, format: 1 });
         }
         // extra samples beyond grey+alpha / RGBA are dropped
         let samples = match (photo, spp) {
@@ -593,14 +698,22 @@ mod tiff {
             (_, 1) | (_, 2) => spp,
             _ => {
                 let keep: Vec<f64> = data.chunks(spp).map(|c| c[0]).collect();
-                return Ok(Pixels { width: w, height: h, samples: 1, data: keep, bits: bits.min(32) as u8 });
+                return Ok(Pixels { width: w, height: h, samples: 1, data: keep, bits: bits as u8, format: fmt as u8 });
             }
         };
-        Ok(Pixels { width: w, height: h, samples, data, bits: bits as u8 })
+        Ok(Pixels { width: w, height: h, samples, data, bits: bits as u8, format: fmt as u8 })
     }
 
     /// A little-endian baseline TIFF with LZW strips.
     pub fn write(p: &Pixels, depth: u8) -> Vec<u8> {
+        write_tags(p, depth, &[])
+    }
+
+    /// An extra tag for [`write_tags`]: tag, type, count and the little-endian bytes.
+    pub type Tag = (u16, u16, u32, Vec<u8>);
+
+    /// Write a TIFF with extra tags (GeoTIFF). 32-bit samples are written as float.
+    pub fn write_tags(p: &Pixels, depth: u8, extra: &[Tag]) -> Vec<u8> {
         let (w, h, s) = (p.width, p.height, p.samples);
         let bps = depth as usize / 8;
         let row_bytes = w * s * bps;
@@ -609,7 +722,9 @@ mod tiff {
         for r0 in (0..h).step_by(rows_per_strip) {
             let mut raw = Vec::with_capacity(rows_per_strip * row_bytes);
             for v in &p.data[r0 * w * s..((r0 + rows_per_strip).min(h)) * w * s] {
-                if depth == 16 {
+                if depth == 32 {
+                    raw.extend((*v as f32).to_le_bytes());
+                } else if depth == 16 {
                     raw.extend((*v as u16).to_le_bytes());
                 } else {
                     raw.push(*v as u8);
@@ -662,6 +777,25 @@ mod tiff {
         if alpha {
             tags.push((338, 3, 1, 2)); // unassociated alpha
         }
+        if depth == 32 {
+            tags.push((339, 3, 1, 3)); // floating point
+        }
+        for (tag, ty, count, bytes) in extra {
+            let v = if bytes.len() <= 4 {
+                let mut q = [0u8; 4];
+                q[..bytes.len()].copy_from_slice(bytes);
+                u32::from_le_bytes(q)
+            } else {
+                if out.len() % 2 == 1 {
+                    out.push(0);
+                }
+                let at = out.len() as u32;
+                out.extend(bytes);
+                at
+            };
+            tags.push((*tag, *ty, *count, v));
+        }
+        tags.sort_by_key(|t| t.0);
         if out.len() % 2 == 1 {
             out.push(0);
         }
@@ -689,7 +823,7 @@ mod tests {
             let (w, h) = (37, 5000 / 37);
             let top = if depth == 16 { 65535 } else { 255 };
             let data: Vec<f64> = (0..w * h * s).map(|k| ((k * 7919) % (top + 1)) as f64).collect();
-            let p = Pixels { width: w, height: h, samples: s, data: data.clone(), bits: depth };
+            let p = Pixels { width: w, height: h, samples: s, data: data.clone(), bits: depth, format: 1 };
             let bytes = tiff::write(&p, depth);
             let back = tiff::read(&bytes).unwrap();
             assert_eq!((back.width, back.height, back.samples), (w, h, s));

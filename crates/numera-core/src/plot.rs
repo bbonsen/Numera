@@ -29,7 +29,7 @@ pub fn colormap_names() -> &'static [&'static str] {
     colormap::NAMES
 }
 pub use marks::{box_stats, quantile};
-pub use layer::{Boxes, ErrorBar, Field, FieldKind, Hist, Layer, Pie, Pixels, Quiver, Raster, Surface};
+pub use layer::{BubbleColors, Bubbles, Polygons, Boxes, ErrorBar, Field, FieldKind, Hist, Layer, Pie, Pixels, Quiver, Raster, Surface};
 pub use style::{parse_color, parse_linespec, Dash, Marker, Style};
 pub(crate) use style::parse_dash;
 
@@ -579,7 +579,10 @@ impl Figure {
         if x1 - x0 < 1e-12 {
             x0 -= 1.0;
             x1 += 1.0;
-        } else if !self.xlog && !tight && self.series.iter().any(|s| matches!(s.kind, PlotKind::Scatter | PlotKind::Cross | PlotKind::Stem)) {
+        } else if !self.xlog
+            && !tight
+            && (self.series.iter().any(|s| matches!(s.kind, PlotKind::Scatter | PlotKind::Cross | PlotKind::Stem)) || self.layers.iter().any(|l| matches!(l, Layer::Bubbles(_))))
+        {
             // keep point markers off the frame
             let pad = (x1 - x0) * 0.05;
             x0 -= pad;
@@ -625,8 +628,25 @@ impl Figure {
         let mut v = Vec::new();
         for (i, l) in self.layers.iter().enumerate() {
             if let Some(lbl) = l.label() {
-                let glyph = if matches!(l, Layer::Hist(_)) { Glyph::Patch } else { Glyph::Line(Style::default()) };
-                v.push(LegendEntry { label: lbl.to_string(), color: self.layer_color(i), glyph });
+                let glyph = match l {
+                    Layer::Hist(_) | Layer::Polygons(_) => Glyph::Patch,
+                    Layer::Bubbles(b) => Glyph::Marker(b.marker),
+                    _ => Glyph::Line(Style::default()),
+                };
+                // markers coloured per point show their first colour
+                let color = match l {
+                    Layer::Bubbles(b) => match &b.colors {
+                        BubbleColors::Rgb(c) => c.first().cloned(),
+                        BubbleColors::Values(c) => c.iter().find(|v| v.is_finite()).map(|&t| {
+                            let (lo, hi) = b.crange();
+                            let (r, g, bl) = self.colormap.rgb((t - lo) / (hi - lo));
+                            format!("#{r:02x}{g:02x}{bl:02x}")
+                        }),
+                        BubbleColors::One => None,
+                    },
+                    _ => None,
+                };
+                v.push(LegendEntry { label: lbl.to_string(), color: color.unwrap_or_else(|| self.layer_color(i)), glyph });
             }
         }
         v
@@ -758,10 +778,17 @@ impl Figure {
             let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="nm:sub">{}</text>"##, ml - 6.0, y + 4.0, esc(l));
         }
         let _ = write!(s, r#"<clipPath id="c{id:x}"><rect x="{ml}" y="{mt}" width="{pw}" height="{ph}"/></clipPath><g clip-path="url(#c{id:x})">"#);
-        // filled fields sit under everything else
+        // filled fields, images and polygons sit under everything else
         for (i, l) in self.layers.iter().enumerate() {
             match l {
                 Layer::Field(f) => field::draw(f, &ax, s, &self.colormap),
+                Layer::Polygons(_) => {
+                    let g = self.layer_styles.get(i).is_some_and(|st| st.open_group(s));
+                    marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap);
+                    if g {
+                        s.push_str("</g>");
+                    }
+                }
                 Layer::Raster(r) => {
                     // a see-through raster (a map's density) shows the land under it
                     let g = self.layer_styles.get(i).is_some_and(|st| st.open_group(s));
@@ -780,9 +807,9 @@ impl Figure {
                 s.push_str("</g>");
             }
         }
-        for (i, l) in self.layers.iter().enumerate() {
+        for (i, l) in self.layers.iter().enumerate().filter(|(_, l)| !matches!(l, Layer::Polygons(_))) {
             let g = self.layer_styles.get(i).is_some_and(|st| st.open_group(s));
-            marks::draw(l, &ax, s, &self.layer_color(i));
+            marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap);
             if g {
                 s.push_str("</g>");
             }

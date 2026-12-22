@@ -92,7 +92,6 @@ fn density_and_errors() {
     for (src, hint) in [
         ("geoplot([1 2], [3 4], [5 6])", "pairs"),
         ("geoplot([100 0], [0 0])", "latitude first"),
-        ("geoscatter([1 2], [3 4], 10, [1 2])", "not supported yet"),
         ("geoplot([1 2], [3 4], \"Projection\", \"robinson\")", "mercator"),
         ("geoplot([1 2], [3 4], \"Basemap\", \"satellite\")", "coastlines"),
         ("plot(1:3); geobasemap none", "not a map"),
@@ -111,4 +110,147 @@ fn nan_breaks_lines() {
     let svg = it.take_figures()[0].to_svg();
     let d = svg.split(r#"<path d=""#).nth(1).unwrap().split('"').next().unwrap();
     assert_eq!(d.matches('M').count(), 2, "two pieces: {d}");
+}
+
+#[test]
+fn scatter_sizes_and_colours() {
+    use numera_core::plot::BubbleColors;
+    let mut it = Interpreter::new();
+    // values through the colormap, one size per point, solid
+    eval(&mut it, "scatter([1 2 3], [4 5 6], [10 40 90], [0 5 10], \"filled\"); colorbar");
+    let f = &it.take_figures()[0];
+    let Layer::Bubbles(b) = &f.layers[0] else { panic!("bubbles") };
+    assert_eq!(b.sizes, vec![10.0, 40.0, 90.0]);
+    assert_eq!(b.colors, BubbleColors::Values(vec![0.0, 5.0, 10.0]));
+    assert!(b.filled && b.colorbar);
+    let svg = f.to_svg();
+    // area 90 points² → radius √90 / 2
+    assert!(svg.contains(&format!(r#"r="{:.2}""#, 90f64.sqrt() / 2.0)), "sized markers");
+    // RGB rows, one colour, a marker and outlines
+    eval(&mut it, "scatter([1 2], [3 4], 50, [1 0 0; 0 0 1])");
+    let f = &it.take_figures()[0];
+    let Layer::Bubbles(b) = &f.layers[0] else { panic!("bubbles") };
+    assert_eq!(b.colors, BubbleColors::Rgb(vec!["#ff0000".into(), "#0000ff".into()]));
+    assert!(f.to_svg().contains(r##"fill="none" stroke="#ff0000""##), "outlined");
+    eval(&mut it, "scatter([1 2], [3 4], [], \"r\", \"s\", \"filled\", \"DisplayName\", \"sites\")");
+    let f = &it.take_figures()[0];
+    let Layer::Bubbles(b) = &f.layers[0] else { panic!("bubbles") };
+    assert_eq!((b.sizes.clone(), b.label.as_deref()), (vec![36.0], Some("sites")));
+    assert_eq!(f.layer_styles[0].color.as_deref(), Some("#dc2626"));
+    // wrong counts are explained
+    let e = it.eval("scatter([1 2 3], [1 2 3], [1 2])").unwrap_err();
+    assert!(format!("{e:?}").contains("2 marker sizes for 3 points"));
+    // geoscatter: latitude first, longitudes wrapped, Mercator projects the markers too
+    eval(&mut it, "geoscatter([0 60], [10 370], [20 80], [1 2], \"Projection\", \"mercator\")");
+    let f = &it.take_figures()[0];
+    let Layer::Bubbles(b) = &f.layers[0] else { panic!("bubbles") };
+    assert_eq!((b.x.clone(), b.y.clone()), (vec![10.0, 10.0], vec![0.0, 60.0]));
+    let Layer::Bubbles(p) = &f.projected().layers[0] else { panic!("bubbles") };
+    assert!((p.y[1] - 75f64.to_radians().tan().ln().to_degrees()).abs() < 1e-9);
+    // a plain geoscatter ignores "filled" (its markers are solid)
+    eval(&mut it, "geoscatter([50 51], [4 5], \"filled\")");
+    assert_eq!(it.take_figures()[0].series.len(), 1);
+}
+
+#[test]
+fn filled_polygons() {
+    use numera_core::plot::Polygons;
+    let mut it = Interpreter::new();
+    // two polygons (one with a hole) and a line, as readgeojson gives them
+    eval(
+        &mut it,
+        "S(1).Type = \"Polygon\"; S(1).Lat = [45 45 52 52 45 NaN 47 47 49 49 47]; S(1).Lon = [0 6 6 0 0 NaN 2 4 4 2 2]; S(1).Properties.pop = 12;
+         S(2).Type = \"MultiPolygon\"; S(2).Lat = [46 46 48 46]; S(2).Lon = [13 15 14 373]; S(2).Properties.pop = 5;
+         S(3).Type = \"LineString\"; S(3).Lat = [44 48]; S(3).Lon = [1 5]; S(3).Properties.pop = NaN;",
+    );
+    eval(&mut it, "geoplot(S)");
+    let f = &it.take_figures()[0];
+    let Layer::Polygons(p) = &f.layers[0] else { panic!("polygons") };
+    assert_eq!(p.shapes.len(), 2);
+    assert_eq!(p.shapes[1].0, vec![13.0, 15.0, 14.0, 13.0], "longitudes wrapped");
+    assert!(p.values.is_none() && (p.face_alpha - 0.35).abs() < 1e-12);
+    assert_eq!(f.series.len(), 1, "the line stays a line");
+    let svg = f.to_svg();
+    assert!(svg.contains(r#"fill-rule="evenodd""#) && svg.matches(r#"class="polygon""#).count() == 2);
+    // the polygons are drawn under the line
+    let line = svg.find(r#"stroke-width="1.8" stroke-linejoin="round""#).expect("the line");
+    assert!(svg.find(r#"class="polygon""#).unwrap() < line);
+    // colour by a property, with a colorbar
+    eval(&mut it, "geoplot(S, \"ColorData\", \"pop\"); colorbar");
+    let f = &it.take_figures()[0];
+    let Layer::Polygons(Polygons { values: Some(v), colorbar: true, .. }) = &f.layers[0] else { panic!("values") };
+    assert_eq!(v, &vec![12.0, 5.0]);
+    assert!(f.to_svg().contains(r#"class="colorbar""#));
+    eval(&mut it, "geoplot(S, \"FaceColor\", [0 1 0], \"FaceAlpha\", 1, \"EdgeColor\", \"none\")");
+    let f = &it.take_figures()[0];
+    let Layer::Polygons(p) = &f.layers[0] else { panic!() };
+    assert_eq!((p.face_alpha, p.edge.as_deref()), (1.0, Some("none")));
+    assert_eq!(f.layer_styles[0].color.as_deref(), Some("#00ff00"));
+    for (src, hint) in [("geoplot(S, \"ColorData\", \"area\")", "no shape has a numeric property"), ("geoplot(S, \"ColorData\", [1 2])", "2 values for 3 shapes"), ("geoplot(S, \"FaceAlpha\", 2)", "between 0")] {
+        let e = it.eval(src).unwrap_err();
+        assert!(format!("{e:?}").contains(hint), "{src}: {e:?}");
+    }
+    // fill: one polygon per column
+    eval(&mut it, "fill([0 1 0.5; 2 3 2.5]', [0 0 1; 0 0 1]', \"r\", \"DisplayName\", \"tri\"); legend show");
+    let f = &it.take_figures()[0];
+    let Layer::Polygons(p) = &f.layers[0] else { panic!() };
+    assert_eq!((p.shapes.len(), p.face_alpha, p.label.as_deref()), (2, 1.0, Some("tri")));
+    assert_eq!(f.layer_styles[0].color.as_deref(), Some("#dc2626"));
+}
+
+#[test]
+fn tiles_from_a_folder() {
+    use numera_core::plot::geo::tiles;
+    // tiles whose pixels say which tile they are: (z, x, y) and the pixel column
+    tiles::set_decoder(|p| {
+        let parts: Vec<u8> = p.with_extension("").iter().rev().take(3).map(|s| s.to_string_lossy().parse().unwrap()).collect();
+        let (y, x, z) = (parts[0], parts[1], parts[2]);
+        Some((256, 256, (0..256 * 256).flat_map(|k| [z, x, y, (k % 256) as u8]).collect()))
+    });
+    let dir = std::env::temp_dir().join(format!("numera-tiles-{}", std::process::id()));
+    for z in 0..=2u32 {
+        for x in 0..1u32 << z {
+            std::fs::create_dir_all(dir.join(format!("{z}/{x}"))).unwrap();
+            for y in 0..1u32 << z {
+                std::fs::write(dir.join(format!("{z}/{x}/{y}.png")), b"").unwrap();
+            }
+        }
+    }
+    let template = format!("{}/{{z}}/{{x}}/{{y}}.png", dir.display().to_string().replace('\\', "/"));
+    let mut it = Interpreter::new();
+    eval(&mut it, &format!("addCustomBasemap(\"test\", \"{template}\", \"Attribution\", \"Test tiles\")"));
+    let k = match Basemap::parse("TEST") {
+        Some(Basemap::Tiles(k)) => k,
+        b => panic!("{b:?}"),
+    };
+    let set = tiles::get(k).unwrap();
+    // the eastern half, north of the equator, at a size that wants zoom 3: only 0..2 exist
+    let m = Projection::Mercator;
+    let img = tiles::compose(&set, m, (0.0, 180.0), (m.y(0.0), m.y(80.0)), 600, 300).unwrap();
+    let px = |c: usize, r: usize| &img[(r * 600 + c) * 4..(r * 600 + c) * 4 + 4];
+    // zoom 2: 0–90°E is tile x 2, 90–180°E tile x 3; north of the equator rows 0 and 1
+    assert_eq!(&px(10, 299)[..3], &[2, 2, 1]);
+    assert_eq!(&px(590, 0)[..3], &[2, 3, 0]);
+    // 45°E is the middle of tile 2: pixel column 128
+    assert_eq!(px(150, 150)[3], 128);
+    // 66.51°N is the edge between rows 0 and 1 (y = 1 at zoom 2)
+    let edge = (m.y(80.0) - m.y(66.513)) / (m.y(80.0) - m.y(0.0)) * 300.0;
+    assert_eq!(px(10, edge as usize - 1)[2], 0);
+    assert_eq!(px(10, edge as usize + 1)[2], 1);
+    // a map with the basemap embeds the image and credits the tiles
+    eval(&mut it, "geoplot([10 20], [10 20], \"Basemap\", \"test\")");
+    let svg = it.take_figures()[0].to_svg();
+    assert!(svg.contains(r#"<image class="raster""#) && svg.contains("Test tiles"));
+    eval(&mut it, "removeCustomBasemap(\"test\")");
+    assert!(Basemap::parse("test").is_none());
+    for (src, hint) in [
+        ("addCustomBasemap(\"osm\", \"https://tile.example.org/{z}/{x}/{y}.png\")", "does not download"),
+        ("addCustomBasemap(\"osm\", \"no-such-folder/{z}/{x}/{y}.png\")", "no folder"),
+        ("addCustomBasemap(\"osm\", \"tiles/{x}/{y}.png\")", "{z}"),
+        ("addCustomBasemap(\"countries\", \"tiles/{z}/{x}/{y}.png\")", "built-in"),
+    ] {
+        let e = it.eval(src).unwrap_err();
+        assert!(format!("{e:?}").contains(hint), "{src}: {e:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Writes crates/numera-core/src/plot/geodata/world.txt, the world outline under maps.
 
-    python3 scripts/world-outline.py ne_110m_land.geojson ne_110m_admin_0_boundary_lines_land.geojson
+    python3 scripts/world-outline.py [--tol 0.02] ne_50m_land.geojson ne_50m_admin_0_boundary_lines_land.geojson
     python3 scripts/world-outline.py                      # the coarse outline below
 
-The bundled outline is made the first way, from Natural Earth's 1:110m land and country
+The bundled outline is made the first way, from Natural Earth's 1:50m land and country
 boundary lines (public domain, https://www.naturalearthdata.com; the GeoJSON files are in
 https://github.com/nvkelso/natural-earth-vector, folder geojson). Points are rounded to
-0.01 degrees and simplified (Douglas-Peucker, 0.05 degrees).
+0.01 degrees and simplified (Douglas-Peucker, --tol degrees, 0.02 by default). The scale
+in the file's header comes from the file name (ne_50m_… is 1:50m).
 
 With no arguments it writes the coarse outline in this file instead: land drawn by hand
 for Numera (continents and large islands, about 1000 points; no country borders), released
@@ -222,7 +223,7 @@ def lines_of(geom):
     return []
 
 
-def from_geojson(path):
+def from_geojson(path, tol):
     with open(path) as f:
         doc = json.load(f)
     feats = doc["features"] if doc.get("type") == "FeatureCollection" else [doc]
@@ -230,7 +231,7 @@ def from_geojson(path):
     for ft in feats:
         for line in lines_of(ft["geometry"]):
             pts = [(round(p[0], 2), round(p[1], 2)) for p in line]
-            pts = simplify(pts, 0.05)
+            pts = simplify(pts, tol)
             if len(pts) >= 2:
                 out.append(pts)
     return out
@@ -246,10 +247,16 @@ def encode(kind, pts):
 
 
 def main():
-    if len(sys.argv) > 1:
-        land = from_geojson(sys.argv[1])
-        borders = from_geojson(sys.argv[2]) if len(sys.argv) > 2 else []
-        source = "# Made with Natural Earth (public domain, naturalearthdata.com): 1:110m land and country boundary lines, simplified by scripts/world-outline.py."
+    args = sys.argv[1:]
+    tol = 0.02
+    if args[:1] == ["--tol"]:
+        tol, args = float(args[1]), args[2:]
+    if args:
+        land = from_geojson(args[0], tol)
+        borders = from_geojson(args[1], tol) if len(args) > 1 else []
+        name = os.path.basename(args[0])
+        scale = "1:" + name.split("_")[1] if name.startswith("ne_") and "_" in name[3:] else "an unknown scale"
+        source = f"# Made with Natural Earth (public domain, naturalearthdata.com): {scale} land and country boundary lines, simplified at {tol} degrees by scripts/world-outline.py."
     else:
         land, borders = list(COARSE.values()), []
         source = "# A coarse outline of the land drawn by hand for Numera (scripts/world-outline.py)."
