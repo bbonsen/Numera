@@ -168,6 +168,7 @@ fn range(v: &Value, what: &str, limit: f64) -> Result<(f64, f64)> {
 }
 
 pub fn register(it: &mut Interpreter) {
+    register_rasters(it);
     it.register(
         "geoplot",
         "geoplot(lat, lon) — a line on a map (latitude first, degrees), over land, coastlines and country borders (Natural Earth 1:110m);\n  line specs and options as plot: geoplot(lat, lon, \"r-o\", \"LineWidth\", 2); several lines: geoplot(lat1, lon1, lat2, lon2).\n  Map options: \"Projection\", \"equirectangular\" (default) | \"mercator\"; \"Basemap\", \"countries\" (default) | \"coastlines\" | \"none\".\n  geoplot(S) draws the shapes of readgeojson(\"file.geojson\").",
@@ -310,3 +311,228 @@ fn default_radius(lat: &[f64], lon: &[f64]) -> f64 {
     let diag = geo::distance_km(a0, o0, a1, o1).max(geo::distance_km(mid, o0, mid, o1));
     (diag / 20.0).clamp(5.0, 500.0)
 }
+
+// ---------------------------------------------------------------- raster references
+
+/// Where a raster lies: MATLAB's raster reference objects, kept as a struct
+/// (`readgeoraster`, `georefcells`, `maprefcells`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RasterRef {
+    /// Longitude and latitude (true) or map x and y (false).
+    pub geographic: bool,
+    /// West–east (or x) limits: outer edges for cells, first and last samples for postings.
+    pub xlim: (f64, f64),
+    /// South–north (or y) limits.
+    pub ylim: (f64, f64),
+    /// Rows, columns.
+    pub size: (usize, usize),
+    /// Cells (each value covers an area) or postings (each value is a point).
+    pub cells: bool,
+    /// Row 1 is the northern (top) edge; otherwise the southern.
+    pub north_first: bool,
+    /// Column 1 is the western edge; otherwise the eastern.
+    pub west_first: bool,
+    /// The EPSG code of the coordinate system, when known.
+    pub epsg: Option<u32>,
+}
+
+impl RasterRef {
+    /// Pixel centres: (first, last column) and (row 1, last row).
+    pub fn centres(&self) -> ((f64, f64), (f64, f64)) {
+        let (h, w) = self.size;
+        let ends = |(a, b): (f64, f64), n: usize, forward: bool| {
+            let half = if self.cells { (b - a) / n.max(1) as f64 / 2.0 } else { 0.0 };
+            let (a, b) = (a + half, b - half);
+            if forward { (a, b) } else { (b, a) }
+        };
+        (ends(self.xlim, w, self.west_first), ends(self.ylim, h, !self.north_first))
+    }
+
+    /// The reference as a struct with MATLAB's property names.
+    pub fn to_value(&self) -> Value {
+        use crate::containers::{struct_val, StructArray};
+        use crate::matrix::Matrix;
+        let row = |v: Vec<f64>| Value::Num(Matrix::row_vec(v));
+        let (h, w) = self.size;
+        let (lim_x, lim_y, ext_x, ext_y) = match (self.geographic, self.cells) {
+            (true, true) => ("LongitudeLimits", "LatitudeLimits", "CellExtentInLongitude", "CellExtentInLatitude"),
+            (true, false) => ("LongitudeLimits", "LatitudeLimits", "SampleSpacingInLongitude", "SampleSpacingInLatitude"),
+            (false, true) => ("XWorldLimits", "YWorldLimits", "CellExtentInWorldX", "CellExtentInWorldY"),
+            (false, false) => ("XWorldLimits", "YWorldLimits", "SampleSpacingInWorldX", "SampleSpacingInWorldY"),
+        };
+        let step = |(a, b): (f64, f64), n: usize| (b - a) / if self.cells { n.max(1) } else { n.max(2) - 1 } as f64;
+        let (first, second) = ((lim_y, self.ylim), (lim_x, self.xlim));
+        let (first, second) = if self.geographic { (first, second) } else { (second, first) };
+        let fields = vec![
+            (first.0.to_string(), row(vec![first.1 .0, first.1 .1])),
+            (second.0.to_string(), row(vec![second.1 .0, second.1 .1])),
+            ("RasterSize".to_string(), row(vec![h as f64, w as f64])),
+            ("RasterInterpretation".to_string(), Value::Str(if self.cells { "cells" } else { "postings" }.into())),
+            ("ColumnsStartFrom".to_string(), Value::Str(if self.north_first { "north" } else { "south" }.into())),
+            ("RowsStartFrom".to_string(), Value::Str(if self.west_first { "west" } else { "east" }.into())),
+            (ext_y.to_string(), Value::Num(Matrix::scalar(step(self.ylim, h)))),
+            (ext_x.to_string(), Value::Num(Matrix::scalar(step(self.xlim, w)))),
+            ("CoordinateSystemType".to_string(), Value::Str(if self.geographic { "geographic" } else { "planar" }.into())),
+            ("EPSG".to_string(), Value::Num(self.epsg.map(|c| Matrix::scalar(c as f64)).unwrap_or_else(Matrix::empty))),
+        ];
+        struct_val(StructArray::scalar(fields))
+    }
+
+    /// Read a reference struct back (from `readgeoraster` or `georefcells`).
+    pub fn from_value(v: &Value) -> Result<RasterRef> {
+        let Value::Struct(s) = v else {
+            return Err(Error::msg("the raster reference must be a struct").hint("as readgeoraster or georefcells gives it"));
+        };
+        let pair = |name: &str| -> Option<Result<(f64, f64)>> {
+            s.get(0, name).map(|v| {
+                let m = v.to_matrix()?;
+                match m.data.as_slice() {
+                    [a, b] => Ok((*a, *b)),
+                    _ => Err(Error::msg(format!("{name} must be [low high]"))),
+                }
+            })
+        };
+        let (geographic, xlim, ylim) = match (pair("LongitudeLimits"), pair("LatitudeLimits"), pair("XWorldLimits"), pair("YWorldLimits")) {
+            (Some(x), Some(y), _, _) => (true, x?, y?),
+            (_, _, Some(x), Some(y)) => (false, x?, y?),
+            _ => return Err(Error::msg("the raster reference needs LatitudeLimits and LongitudeLimits (or XWorldLimits and YWorldLimits)")),
+        };
+        let size = s.get(0, "RasterSize").map(Value::to_matrix).transpose()?.map(|m| m.data);
+        let size = match size.as_deref() {
+            Some([h, w, ..]) if *h >= 1.0 && *w >= 1.0 => (*h as usize, *w as usize),
+            _ => return Err(Error::msg("the raster reference needs RasterSize [rows cols]")),
+        };
+        let word = |name: &str| s.get(0, name).and_then(text).map(|t| t.to_lowercase());
+        Ok(RasterRef {
+            geographic,
+            xlim,
+            ylim,
+            size,
+            cells: word("RasterInterpretation").as_deref() != Some("postings"),
+            north_first: word("ColumnsStartFrom").as_deref() == Some("north"),
+            west_first: word("RowsStartFrom").as_deref() != Some("east"),
+            epsg: s.get(0, "EPSG").and_then(|v| v.as_scalar().ok()).filter(|c| c.is_finite()).map(|c| c as u32),
+        })
+    }
+
+    /// A raster layer showing `A` at this reference.
+    pub fn raster(&self, a: &Value, what: &str) -> Result<crate::plot::Raster> {
+        let img = crate::imaging::channels(a, what)?;
+        if (img.rows(), img.cols()) != self.size {
+            return Err(Error::msg(format!(
+                "the raster is {}×{} but its reference is for {}×{}",
+                img.rows(),
+                img.cols(),
+                self.size.0,
+                self.size.1
+            )));
+        }
+        let (x, y) = self.centres();
+        let (lo, hi) = if img.ch.len() >= 3 {
+            img.range()
+        } else {
+            let f = img.ch[0].data.iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+            if f.0.is_finite() { f } else { (0.0, 1.0) }
+        };
+        Ok(crate::imaging::raster(&img.ch[..img.ch.len().min(3)], lo, hi, x, y))
+    }
+}
+
+/// `georefcells(latlim, lonlim, size, …)` and the other three constructors.
+fn make_ref(a: &[Value], geographic: bool, cells: bool, name: &str) -> Result<Value> {
+    let usage = || {
+        let (l1, l2) = if geographic { ("latlim", "lonlim") } else { ("xlim", "ylim") };
+        Error::msg(format!("give {name}({l1}, {l2}, rasterSize)")).hint(format!("e.g. {name}([40 60], [-10 30], [200 400]); rasterSize may also be size(A)"))
+    };
+    if a.len() < 3 || a.len().is_multiple_of(2) {
+        return Err(usage());
+    }
+    let lim = |v: &Value| -> Result<(f64, f64)> {
+        match v.to_matrix()?.data.as_slice() {
+            [p, q] if p < q => Ok((*p, *q)),
+            _ => Err(usage()),
+        }
+    };
+    let (first, second) = (lim(&a[0])?, lim(&a[1])?);
+    let (xlim, ylim) = if geographic { (second, first) } else { (first, second) };
+    if geographic && (ylim.0 < -90.0 || ylim.1 > 90.0) {
+        return Err(Error::msg("latitude limits must lie within ±90 degrees"));
+    }
+    let size = match a[2].to_matrix()?.data.as_slice() {
+        [h, w, ..] if *h >= 1.0 && *w >= 1.0 => (*h as usize, *w as usize),
+        _ => return Err(usage()),
+    };
+    let mut r = RasterRef { geographic, xlim, ylim, size, cells, north_first: false, west_first: true, epsg: None };
+    for kv in a[3..].chunks(2) {
+        let key = text(&kv[0]).unwrap_or_default().to_lowercase();
+        let val = text(&kv[1]).unwrap_or_default().to_lowercase();
+        match (key.as_str(), val.as_str()) {
+            ("columnsstartfrom", "north") => r.north_first = true,
+            ("columnsstartfrom", "south") => r.north_first = false,
+            ("rowsstartfrom", "west") => r.west_first = true,
+            ("rowsstartfrom", "east") => r.west_first = false,
+            _ => return Err(Error::msg(format!("unknown {name} option \"{key}\" = \"{val}\"")).hint("use \"ColumnsStartFrom\", \"north\"/\"south\" or \"RowsStartFrom\", \"west\"/\"east\"")),
+        }
+    }
+    Ok(r.to_value())
+}
+
+pub(crate) fn register_rasters(it: &mut Interpreter) {
+    macro_rules! help {
+        ($n:literal, geo) => {
+            concat!("R = ", $n, "(latlim, lonlim, rasterSize) — a reference saying where a raster lies on the globe, for geoshow(A, R);\n  row 1 is the southern edge unless \"ColumnsStartFrom\", \"north\" is given")
+        };
+        ($n:literal, map) => {
+            concat!("R = ", $n, "(xlim, ylim, rasterSize) — a reference saying where a raster lies in map x and y, for mapshow(A, R);\n  row 1 is at the lowest y unless \"ColumnsStartFrom\", \"north\" is given")
+        };
+    }
+    let all: [(&'static str, bool, bool, &'static str); 4] = [
+        ("georefcells", true, true, help!("georefcells", geo)),
+        ("georefpostings", true, false, help!("georefpostings", geo)),
+        ("maprefcells", false, true, help!("maprefcells", map)),
+        ("maprefpostings", false, false, help!("maprefpostings", map)),
+    ];
+    for (name, geographic, cells, help) in all {
+        it.register(name, help, move |_, a, _| Ok(vec![make_ref(&a, geographic, cells, name)?]));
+    }
+    it.register(
+        "geoshow",
+        "geoshow(A, R) — show a raster on a map: A is a grid of values (coloured by the colormap) or an RGB image,\n  R the reference from readgeoraster or georefcells. Rasters in Web Mercator (EPSG:3857) are placed too.\n  Options: \"Projection\", \"Basemap\" (as geoplot) and image options such as \"AlphaData\"",
+        |it, a, _| {
+            let (a, o) = take_map_options(a)?;
+            let [img, r, rest @ ..] = a.as_slice() else {
+                return Err(Error::msg("give geoshow(A, R)").hint("[A, R] = readgeoraster(\"file.tif\") gives both"));
+            };
+            let rf = RasterRef::from_value(r)?;
+            let mut raster = rf.raster(img, "geoshow's raster")?;
+            if !rf.geographic {
+                if rf.epsg != Some(3857) {
+                    return Err(Error::msg("this raster is in map x and y, not latitude and longitude")
+                        .hint("show it with mapshow(A, R); geoshow places only geographic and Web Mercator (EPSG:3857) rasters"));
+                }
+                raster = geo::from_web_mercator(&raster);
+            }
+            let mut fig = Figure { grid: true, ..Default::default() };
+            fig.layers.push(Layer::Raster(raster));
+            crate::plot_cmds::apply_image_options(&mut fig, rest)?;
+            push_map(it, finish(fig, &o), &o);
+            Ok(vec![])
+        },
+    );
+    it.register(
+        "mapshow",
+        "mapshow(A, R) — show a raster in map x and y (metres, feet, …) from readgeoraster or maprefcells, equal axes",
+        |it, a, _| {
+            let [img, r, rest @ ..] = a.as_slice() else {
+                return Err(Error::msg("give mapshow(A, R)").hint("[A, R] = readgeoraster(\"file.tif\") gives both"));
+            };
+            let rf = RasterRef::from_value(r)?;
+            let mut fig = Figure { axis_equal: true, ..Default::default() };
+            fig.layers.push(Layer::Raster(rf.raster(img, "mapshow's raster")?));
+            crate::plot_cmds::apply_image_options(&mut fig, rest)?;
+            it.push_figure(fig);
+            Ok(vec![])
+        },
+    );
+}
+

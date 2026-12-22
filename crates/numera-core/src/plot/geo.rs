@@ -268,13 +268,39 @@ fn project_raster(r: &Raster, p: Projection) -> Raster {
         let f = (lat - r.y.0) / (r.y.1 - r.y.0) * (r.height - 1) as f64;
         f.round().clamp(0.0, (r.height - 1) as f64) as usize
     };
+    Raster { height: n, pixels: pick_rows(r, n, src_row), y: (y0, y1), ..r.clone() }
+}
+
+/// `n` rows, row k a copy of row `src(k)` of `r`.
+fn pick_rows(r: &Raster, n: usize, src: impl Fn(usize) -> usize) -> Pixels {
     let w = r.width;
-    let pixels = match &r.pixels {
-        Pixels::Rgba(b) => Pixels::Rgba((0..n).flat_map(|k| b[src_row(k) * w * 4..(src_row(k) + 1) * w * 4].to_vec()).collect()),
-        Pixels::Scaled { values, lo, hi } => Pixels::Scaled { values: (0..n).flat_map(|k| values[src_row(k) * w..(src_row(k) + 1) * w].to_vec()).collect(), lo: *lo, hi: *hi },
-        Pixels::Indexed(values) => Pixels::Indexed((0..n).flat_map(|k| values[src_row(k) * w..(src_row(k) + 1) * w].to_vec()).collect()),
+    match &r.pixels {
+        Pixels::Rgba(b) => Pixels::Rgba((0..n).flat_map(|k| b[src(k) * w * 4..(src(k) + 1) * w * 4].to_vec()).collect()),
+        Pixels::Scaled { values, lo, hi } => Pixels::Scaled { values: (0..n).flat_map(|k| values[src(k) * w..(src(k) + 1) * w].to_vec()).collect(), lo: *lo, hi: *hi },
+        Pixels::Indexed(values) => Pixels::Indexed((0..n).flat_map(|k| values[src(k) * w..(src(k) + 1) * w].to_vec()).collect()),
+    }
+}
+
+/// The radius of the Web Mercator sphere (EPSG:3857), metres.
+pub const WEB_MERCATOR_RADIUS: f64 = 6_378_137.0;
+
+/// A raster in Web Mercator metres (pixel centres `x`, `y`) as one in longitude and
+/// latitude: rows resampled (nearest) so they are evenly spaced in latitude.
+pub fn from_web_mercator(r: &Raster) -> Raster {
+    let deg = |m: f64| (m / WEB_MERCATOR_RADIUS).to_degrees();
+    let (my0, my1) = (deg(r.y.0), deg(r.y.1));
+    let m = Projection::Mercator;
+    let (la0, la1) = (m.lat(my0), m.lat(my1));
+    let n = r.height.max(1);
+    let src_row = |k: usize| -> usize {
+        if n < 2 {
+            return 0;
+        }
+        let lat = la0 + (la1 - la0) * k as f64 / (n - 1) as f64;
+        let f = (m.y(lat) - my0) / (my1 - my0) * (r.height - 1) as f64;
+        f.round().clamp(0.0, (r.height - 1) as f64) as usize
     };
-    Raster { height: n, pixels, y: (y0, y1), ..r.clone() }
+    Raster { pixels: pick_rows(r, n, src_row), x: (deg(r.x.0), deg(r.x.1)), y: (la0, la1), ..r.clone() }
 }
 
 // ---------------------------------------------------------------- drawing

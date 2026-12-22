@@ -19,6 +19,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use numera_core::data::{no_options, register_format, register_var_format, Column, FileFormat, Table, VarFormat};
 
 pub mod geojson;
+pub mod georaster;
 pub mod hdf5;
 pub mod images;
 pub mod mat;
@@ -35,6 +36,7 @@ use std::sync::Arc;
 pub fn register(it: &mut Interpreter) {
     images::register(it);
     geojson::register(it);
+    georaster::register(it);
     register_format(FileFormat { extensions: &["parquet", "pq"], read: |p, o| no_options(o).and_then(|_| read_parquet(p)), write: write_parquet });
     register_format(FileFormat { extensions: &["arrow", "feather", "ipc", "arrows"], read: |p, o| no_options(o).and_then(|_| read_ipc(p)), write: write_ipc });
     register_format(FileFormat { extensions: &["xlsx"], read: xlsx::read, write: xlsx::write });

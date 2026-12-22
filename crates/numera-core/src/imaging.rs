@@ -487,7 +487,7 @@ fn fspecial(a: &[Value]) -> Result<Matrix> {
 // ---------------------------------------------------------------- showing
 
 /// A raster layer for `ch` scaled from `lo` to `hi` (grey: through the colormap).
-fn raster(ch: &[Matrix], lo: f64, hi: f64, x: (f64, f64), y: (f64, f64)) -> Raster {
+pub(crate) fn raster(ch: &[Matrix], lo: f64, hi: f64, x: (f64, f64), y: (f64, f64)) -> Raster {
     let (h, w) = (ch[0].rows, ch[0].cols);
     let span = if hi > lo { hi - lo } else { 1.0 };
     let pixels = if ch.len() == 1 {
