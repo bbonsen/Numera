@@ -1392,6 +1392,9 @@ impl Interpreter {
                             let a = self.eval_args(args)?;
                             return self.call_function(f, a, nargout);
                         }
+                        if let Some(o) = crate::handles::object_of(&v) {
+                            return Ok(vec![self.index_object(name, &o, args)?]);
+                        }
                         return Ok(vec![self.index_value(&v, args)?]);
                     }
                     let a = self.eval_args(args)?;
@@ -1539,6 +1542,30 @@ impl Interpreter {
     }
 
     /// `m(key)` on a containers.Map.
+    /// `x(args)` of an object in variable `name`: arguments that use `x` itself become
+    /// functions of it, so the object can keep them as a step (`L(L.price > 100, :)`).
+    fn index_object(&mut self, name: &str, o: &crate::handles::ObjRef, args: &[Expr]) -> Result<Value> {
+        let mut a = Vec::with_capacity(args.len());
+        for e in args {
+            let mut uses = false;
+            collect_idents(e, &mut |n| uses |= n == name);
+            if !uses {
+                a.extend(self.eval_args(std::slice::from_ref(e))?);
+                continue;
+            }
+            let mut captured = HashMap::new();
+            collect_idents(e, &mut |n| {
+                if n != name {
+                    if let Some(v) = self.get_var(n) {
+                        captured.insert(n.to_string(), v.clone());
+                    }
+                }
+            });
+            a.push(Value::Func(Rc::new(Function::Anon { params: vec![name.to_string()], body: Rc::new(e.clone()), captured: Rc::new(captured) })));
+        }
+        o.0.index(self, a).unwrap_or_else(|| Err(Error::msg(format!("A {} cannot be indexed", o.0.class()))))
+    }
+
     fn index_handle(&mut self, h: &Rc<std::cell::RefCell<crate::handles::Handle>>, args: &[Expr]) -> Result<Value> {
         let keys = self.eval_args(args)?;
         let b = h.borrow();
@@ -2112,6 +2139,15 @@ impl Interpreter {
                 Some(match v? {
                     Value::Str(s) | Value::Char(s) => t.col_list(&s)?,
                     Value::Strs(a) => a.data.iter().map(|n| t.col_index(n)).collect::<Result<Vec<_>>>()?,
+                    // MATLAB's cell of names: T(:, {'a', 'b'})
+                    Value::Cell(c) => c
+                        .data
+                        .iter()
+                        .map(|v| match v {
+                            Value::Str(n) | Value::Char(n) => t.col_index(n),
+                            v => Err(Error::msg(format!("a cell of column names holds text, not a {}", v.type_name()))),
+                        })
+                        .collect::<Result<Vec<_>>>()?,
                     v => {
                         let m = v.to_matrix()?;
                         let mut idx = Vec::new();

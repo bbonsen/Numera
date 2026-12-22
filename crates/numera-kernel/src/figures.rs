@@ -2,7 +2,7 @@
 //! styles, save it as a file, give it as image bytes (for the clipboard) or its data as CSV.
 
 use numera_core::plot::export::{export, ImageFormat};
-use numera_core::plot::{display_theme, parse_color, Dash, Figure, Marker, Style, Theme};
+use numera_core::plot::{display_theme, parse_color, Dash, Figure, Layer, Marker, Style, Theme, MARKER_SIZE};
 use serde_json::{json, Value as Json};
 
 /// The panel a path names ("" is the figure itself, "1.0" the first panel of the second).
@@ -84,6 +84,7 @@ pub fn props(f: &Figure) -> Json {
                         "dash": st.dash.map(dash_name).unwrap_or("solid"),
                         "marker": st.marker.map(marker_name).unwrap_or(""),
                         "width": st.width.unwrap_or(1.8),
+                        "msize": st.marker_size.unwrap_or(MARKER_SIZE),
                     })
                 })
                 .collect();
@@ -94,10 +95,35 @@ pub fn props(f: &Figure) -> Json {
                 "ylabel": p.ylabel.clone().unwrap_or_default(),
                 "grid": p.grid,
                 "series": series,
+                // fixed limits (null: automatic); z only on 3-D plots
+                "xlim": lim_json(p.xlim),
+                "ylim": lim_json(p.ylim),
+                "zlim": lim_json(p.zlim),
+                "is3d": p.layers.iter().any(|l| matches!(l, Layer::Surface(_))),
+                "limits": !p.polar && p.geo.is_none(),
             })
         })
         .collect();
     json!({ "title": f.title.clone().unwrap_or_default(), "stacked": !f.panels.is_empty(), "panels": panels })
+}
+
+fn lim_json(l: Option<(f64, f64)>) -> Json {
+    l.map_or(Json::Null, |(a, b)| json!([a, b]))
+}
+
+/// A limit from the dialog: `null` is automatic, `[lo, hi]` fixed; None when not given.
+fn lim_arg(pa: &Json, key: &str) -> Result<Option<Option<(f64, f64)>>, String> {
+    match pa.get(key) {
+        None => Ok(None),
+        Some(Json::Null) => Ok(Some(None)),
+        Some(v) => {
+            let ab = v.as_array().filter(|a| a.len() == 2).and_then(|a| Some((a[0].as_f64()?, a[1].as_f64()?)));
+            match ab {
+                Some((a, b)) if a.is_finite() && b.is_finite() && a < b => Ok(Some(Some((a, b)))),
+                _ => Err(format!("the {} limits need a minimum below the maximum", &key[..1])),
+            }
+        }
+    }
 }
 
 fn text(v: &Json) -> Option<Option<String>> {
@@ -105,8 +131,10 @@ fn text(v: &Json) -> Option<Option<String>> {
 }
 
 /// Apply the edit dialog: `{ title?, panels: [{ path, title?, xlabel?, ylabel?, grid?,
-/// series: [{ color?, dash?, marker?, width? }] }] }`.
-pub fn edit(f: &mut Figure, args: &Json) -> Result<(), String> {
+/// xlim?, ylim?, zlim? (null for automatic), series: [{ color?, dash?, marker?, width?, msize? }] }] }`.
+/// Returns true when limits were given.
+pub fn edit(f: &mut Figure, args: &Json) -> Result<bool, String> {
+    let mut limits = false;
     if let Some(t) = args.get("title").and_then(text) {
         f.title = t;
     }
@@ -124,6 +152,12 @@ pub fn edit(f: &mut Figure, args: &Json) -> Result<(), String> {
         }
         if let Some(g) = pa.get("grid").and_then(Json::as_bool) {
             p.grid = g;
+        }
+        for (key, slot) in [("xlim", &mut p.xlim), ("ylim", &mut p.ylim), ("zlim", &mut p.zlim)] {
+            if let Some(l) = lim_arg(pa, key)? {
+                *slot = l;
+                limits = true;
+            }
         }
         for (i, s) in pa.get("series").and_then(Json::as_array).into_iter().flatten().enumerate() {
             if i >= p.series.len() {
@@ -148,9 +182,15 @@ pub fn edit(f: &mut Figure, args: &Json) -> Result<(), String> {
                 }
                 st.width = Some(w);
             }
+            if let Some(m) = s.get("msize").and_then(Json::as_f64) {
+                if !(m > 0.0 && m <= 100.0) {
+                    return Err("the marker size must be between 0 and 100 points".into());
+                }
+                st.marker_size = Some(m);
+            }
         }
     }
-    Ok(())
+    Ok(limits)
 }
 
 /// The figure as PNG, SVG or PDF bytes.

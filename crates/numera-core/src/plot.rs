@@ -30,7 +30,7 @@ pub fn colormap_names() -> &'static [&'static str] {
 }
 pub use marks::{box_stats, quantile};
 pub use layer::{BubbleColors, Bubbles, Polygons, Boxes, ErrorBar, Field, FieldKind, Hist, Layer, Pie, Pixels, Quiver, Raster, Surface};
-pub use style::{parse_color, parse_linespec, Dash, Marker, Style};
+pub use style::{parse_color, parse_linespec, Dash, Marker, Style, MARKER_SIZE};
 pub(crate) use style::parse_dash;
 
 use crate::tex::{svg_label, Anchor};
@@ -120,6 +120,8 @@ pub struct Figure {
     pub xlim: Option<(f64, f64)>,
     /// Fixed y range in data units.
     pub ylim: Option<(f64, f64)>,
+    /// Fixed z range of a 3-D plot (`zlim`).
+    pub zlim: Option<(f64, f64)>,
     /// Equal scaling: one unit is as long on the x axis as on the y axis.
     pub axis_equal: bool,
     pub legend_loc: LegendLoc,
@@ -819,7 +821,7 @@ impl Figure {
                 Layer::Field(f) => field::draw(f, &ax, s, &self.colormap),
                 Layer::Polygons(_) => {
                     let g = self.layer_styles.get(i).is_some_and(|st| st.open_group(s));
-                    marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap);
+                    marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap, self.layer_styles.get(i).and_then(|st| st.marker_size));
                     if g {
                         s.push_str("</g>");
                     }
@@ -844,7 +846,7 @@ impl Figure {
         }
         for (i, l) in self.layers.iter().enumerate().filter(|(_, l)| !matches!(l, Layer::Polygons(_))) {
             let g = self.layer_styles.get(i).is_some_and(|st| st.open_group(s));
-            marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap);
+            marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap, self.layer_styles.get(i).and_then(|st| st.marker_size));
             if g {
                 s.push_str("</g>");
             }
@@ -962,8 +964,9 @@ impl Figure {
                 );
             }
             if let Some((m, marks)) = marks {
+                let r = st.marker_r(3.5);
                 for (x, y) in marks {
-                    style::marker_svg(s, m, x, y, 3.5, &col);
+                    style::marker_svg(s, m, x, y, r, &col);
                 }
             }
             return;
@@ -974,23 +977,26 @@ impl Figure {
             PlotKind::Scatter => match st.marker {
                 None | Some(Marker::Circle) => {
                     let _ = write!(s, r#"<g fill="{col}" fill-opacity="0.75">"#);
+                    let r = st.marker_r(3.0);
                     for (x, y) in pts {
-                        let _ = write!(s, r#"<circle cx="{x:.1}" cy="{y:.1}" r="3"/>"#);
+                        let _ = write!(s, r#"<circle cx="{x:.1}" cy="{y:.1}" r="{r:.2}"/>"#);
                     }
                     s.push_str("</g>");
                 }
                 Some(m) => {
+                    let r = st.marker_r(3.5);
                     for (x, y) in pts {
-                        style::marker_svg(s, m, x, y, 3.5, &col);
+                        style::marker_svg(s, m, x, y, r, &col);
                     }
                 }
             },
             PlotKind::Cross => {
+                let r = st.marker_r(4.5);
                 for (x, y) in pts {
                     let _ = write!(
                         s,
                         r#"<path d="M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}" stroke="{col}" stroke-width="2"/>"#,
-                        x - 4.5, y - 4.5, x + 4.5, y + 4.5, x - 4.5, y + 4.5, x + 4.5, y - 4.5
+                        x - r, y - r, x + r, y + r, x - r, y + r, x + r, y - r
                     );
                 }
             }
@@ -998,12 +1004,13 @@ impl Figure {
                 let base = ax.base();
                 let _ = write!(s, r##"<line x1="{:.1}" y1="{base:.2}" x2="{:.1}" y2="{base:.2}" stroke="nm:faint"/>"##, ax.left, ax.left + ax.pw);
                 let m = st.marker.unwrap_or(Marker::Circle);
+                let r = st.marker_r(3.5);
                 for (x, y) in pts {
                     let _ = write!(s, r#"<line x1="{x:.2}" y1="{base:.2}" x2="{x:.2}" y2="{y:.2}" stroke="{col}" stroke-width="{:.1}"/>"#, width * 0.8);
                     if m == Marker::Circle {
-                        let _ = write!(s, r##"<circle cx="{x:.2}" cy="{y:.2}" r="3.5" fill="nm:bg" stroke="{col}" stroke-width="1.6"/>"##);
+                        let _ = write!(s, r##"<circle cx="{x:.2}" cy="{y:.2}" r="{r:.2}" fill="nm:bg" stroke="{col}" stroke-width="1.6"/>"##);
                     } else {
-                        style::marker_svg(s, m, x, y, 3.5, &col);
+                        style::marker_svg(s, m, x, y, r, &col);
                     }
                 }
             }

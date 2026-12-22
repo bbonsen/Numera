@@ -481,9 +481,11 @@ impl Table {
             if out.names.contains(&n) {
                 n = format!("{name}_right");
             }
-            if let Some(u) = other.unit(name) {
-                out.units.insert(n.clone(), u.clone());
-            }
+            // the other table's units go with its columns
+            match other.unit(name) {
+                Some(u) => out.units.insert(n.clone(), u.clone()),
+                None => out.units.remove(&n),
+            };
             out.names.push(n);
             out.cols.push(col);
         }

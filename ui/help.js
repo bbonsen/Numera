@@ -39,7 +39,7 @@
     ["PDEs", "pdepe pdeval"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 filter filtfilt deconv xcorr butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot fill colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim view gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh quiver polarplot fill colormap viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel legend grid axis xlim ylim zlim view set gca gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
@@ -442,9 +442,25 @@ numera run script.nm</pre>`,
 <pre class="ex" data-fig="plots-waves">x = linspace(0, 10, 300);
 plot(x, sin(x), "b-", x, cos(x), "r--", "title", "Waves", "xlabel", "t [s]", "legend", "sin, cos")</pre>
 <p>Options are name/value pairs after the data: <code>"title"</code>, <code>"xlabel"</code>, <code>"ylabel"</code>,
-<code>"legend"</code>, <code>"grid"</code>, <code>"xlim"</code>, <code>"ylim"</code>, <code>"size"</code>, …
+<code>"legend"</code>, <code>"grid"</code>, <code>"xlim"</code>, <code>"ylim"</code>, <code>"MarkerSize"</code>, <code>"size"</code>, …
 Line specs combine a colour (<code>r g b c m y k</code>), a line (<code>- -- : -.</code>) and a marker (<code>o s d + x * ^ v .</code>).</p>
-<p>In the app, hover over a plot to read values, drag to pan, Shift+drag to zoom to a box, and double-click to reset.
+<pre class="ex">x = 1:8;
+f = plot(x, sqrt(x), "o-", "MarkerSize", 10);   % marker size in points (6 is the default)
+ylim([0 4])                                      % fixed y range; ylim("auto") goes back
+set(f, "MarkerSize", 4, "XLim", [0 9])           % change the plot of figure f later</pre>
+<p><code>xlim</code>, <code>ylim</code> and <code>zlim</code> take <code>[lo hi]</code> or <code>"auto"</code>; without an argument they
+give the fixed range (empty when it follows the data). <code>axis([x0 x1 y0 y1])</code> sets x and y,
+<code>axis([x0 x1 y0 y1 z0 z1])</code> z too, and <code>axis auto</code> clears all three. On a <code>surf</code> or
+<code>mesh</code> plot the limits fix the box, and faces that reach outside it are left out.
+<code>set(gcf, …)</code> (or <code>gca</code>, or the number <code>f = plot(…)</code> gives) changes <code>MarkerSize</code>,
+<code>LineWidth</code>, <code>Color</code>, <code>LineStyle</code>, <code>Marker</code>, <code>XLim</code>, <code>YLim</code>, <code>ZLim</code>,
+<code>Title</code> and the labels of that figure's current plot; lines have no handles of their own.</p>
+<p>In the plot's toolbar, the pencil opens <b>Edit plot</b>: title, labels, grid, and for each line its colour, width,
+style, marker and marker size (or one size for all lines), and the x and y limits (z too on a 3-D plot) with
+<b>Auto</b> to follow the data again. With several subplots, pick the panel to change.</p>
+<p>In the app, hover over a plot to read values and drag a box over it to zoom to that box (a tiny drag does nothing).
+Double-click steps back one zoom at a time; the reset button goes straight back to the limits the plot was drawn with.
+Shift+drag pans, or turn the box-zoom button off to make a plain drag pan (then Shift+drag draws the box).
 To zoom only along x or only along y, click the zoom-direction button in the plot's toolbar (it cycles both axes,
 x only and y only), or hold Alt (x) or Shift (y) with Ctrl/⌘+scroll.
 Drag a <code>surf</code> or <code>mesh</code> plot to turn it. Plots of millions of points stay quick: only the points that
@@ -667,11 +683,24 @@ L = where(L, @(T) T.fare > 50 & T.zone == "airport");
 Q = groupsummary(L, "zone", "mean, max", "fare");
 explain(Q)                                      % what will be read, and what skipped
 S = gather(Q)                                   % now the file is read</pre>
-<p>A lazy table is a query over a CSV or Parquet file. <code>where</code>, <code>select</code>, <code>head</code> and
-<code>groupsummary</code> add steps without reading; <code>gather</code> runs them. Before reading, the plan reads only the
-columns the steps use (a filter written as <code>T.column</code> comparisons shows which), skips Parquet row groups whose
-minimum and maximum rule out a comparison with a constant, stops at <code>head</code>'s rows, and groups while reading,
-keeping one row per group. <code>height(L)</code> counts rows; <code>width(L)</code> and <code>colnames(L)</code> need no reading.</p>
+<p>A lazy table is a query over a CSV or Parquet file. <code>where</code>, <code>select</code>, <code>head</code>, <code>tail</code>,
+<code>sortrows</code>, <code>groupsummary</code>, and <code>join</code>/<code>innerjoin</code> with a table in memory add steps
+without reading; <code>gather</code> runs them. Before reading, the plan reads only the columns the steps use (a filter
+written as <code>T.column</code> comparisons shows which; in a CSV file the other fields of each line are skipped
+unparsed), skips Parquet row groups whose minimum and maximum rule out a comparison with a constant, stops at
+<code>head</code>'s rows, and groups while reading, keeping one row per group. <code>height(L)</code> counts rows;
+<code>width(L)</code> and <code>colnames(L)</code> need no reading.</p>
+<pre>L = lazytable("trips.parquet");
+A = L(L.fare > 50, ["zone" "fare"]);            % indexing like a table adds steps too
+top = gather(head(sortrows(A, "fare", "descend"), 10))   % keeps only 10 rows while reading
+Z = table("zone", ["airport"; "center"], "name", ["Airport"; "City center"]);
+J = gather(join(tail(L, 1000), Z, "zone"))      % the last 1000 trips, with the zone names</pre>
+<p><code>L(L.fare &gt; 50, :)</code> becomes a <code>where</code> step, <code>L(1:10, :)</code> a <code>head</code>, and
+<code>L(:, ["a" "b"])</code> a <code>select</code>. A join reads the file a chunk at a time and joins each chunk with the
+table, which stays in memory (only one side of a join can be lazy). <code>sortrows</code> followed by <code>head</code>
+keeps only the first rows in sorted order while reading; <code>tail</code> keeps only the last rows, and on a Parquet
+file reads only its last row groups. A <code>sortrows</code> without a <code>head</code> holds every row that comes
+through, as does any step after a <code>groupsummary</code>, <code>sortrows</code> or <code>tail</code>.</p>
 <h3>Dates and times</h3>
 <pre class="ex">t = datetime("2024-03-01 08:00") + hours(0:6:72);
 d = t(end) - t(1)          % a duration: 72:00:00

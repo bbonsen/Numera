@@ -51,11 +51,21 @@ pub struct Style {
     pub dash: Option<Dash>,
     pub marker: Option<Marker>,
     pub width: Option<f64>,
+    /// `"MarkerSize"` in points, as in MATLAB (default 6): about the marker's width.
+    pub marker_size: Option<f64>,
     /// 0 (invisible) to 1 (opaque), from a fourth colour component: `[r g b a]`.
     pub opacity: Option<f64>,
 }
 
+/// MATLAB's default `MarkerSize`.
+pub const MARKER_SIZE: f64 = 6.0;
+
 impl Style {
+    /// The radius in pixels of a marker drawn with this style; `default` when no size is set.
+    pub(crate) fn marker_r(&self, default: f64) -> f64 {
+        self.marker_size.map_or(default, |m| default * m / MARKER_SIZE)
+    }
+
     /// `<g opacity="…">` around a series drawn with this style, if it is see-through.
     pub(crate) fn open_group(&self, s: &mut String) -> bool {
         match self.opacity {

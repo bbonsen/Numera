@@ -47,6 +47,12 @@ pub trait Object: std::fmt::Debug {
     fn property(&self, _name: &str) -> Option<Value> {
         None
     }
+    /// `x(args)` (None: it cannot be indexed). `:` arrives as the text ":". An argument that
+    /// uses `x` itself, as the rows in `L(L.price > 100, :)`, arrives as a function of `x`:
+    /// here `@(L) L.price > 100`.
+    fn index(&self, _it: &mut crate::interp::Interpreter, _args: Vec<Value>) -> Option<Result<Value>> {
+        None
+    }
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
@@ -70,6 +76,17 @@ pub fn object_ref<T: Object + Clone + 'static>(v: &Value) -> Option<T> {
     match v {
         Value::Handle(h) => match &*h.borrow() {
             Handle::Object(o) => o.0.as_any().downcast_ref::<T>().cloned(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The object in `v`, if it holds one.
+pub fn object_of(v: &Value) -> Option<ObjRef> {
+    match v {
+        Value::Handle(h) => match &*h.borrow() {
+            Handle::Object(o) => Some(o.clone()),
             _ => None,
         },
         _ => None,

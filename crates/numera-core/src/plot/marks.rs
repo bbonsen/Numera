@@ -6,7 +6,8 @@ use super::style::{marker_svg, Marker};
 use super::Axes;
 use std::fmt::Write;
 
-pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap) {
+/// `msize`: the `"MarkerSize"` of error bars' points (default 6 points).
+pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap, msize: Option<f64>) {
     match l {
         Layer::Hist(h) => {
             let base = ax.base();
@@ -28,6 +29,7 @@ pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super
             }
         }
         Layer::ErrorBar(e) => {
+            let r = msize.map_or(2.5, |m| 2.5 * m / super::MARKER_SIZE);
             let mut d = String::new();
             for (k, (&x, &y)) in e.x.iter().zip(&e.y).enumerate() {
                 let (px, py) = (ax.sx(x), ax.sy(y));
@@ -47,7 +49,7 @@ pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super
                         px + 4.0
                     );
                 }
-                let _ = write!(s, r#"<circle cx="{px:.2}" cy="{py:.2}" r="2.5" fill="{col}"/>"#);
+                let _ = write!(s, r#"<circle cx="{px:.2}" cy="{py:.2}" r="{r:.2}" fill="{col}"/>"#);
             }
             if !d.is_empty() {
                 let _ = write!(s, r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="1.6"/>"#);
