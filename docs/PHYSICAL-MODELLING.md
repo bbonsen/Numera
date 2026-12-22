@@ -189,6 +189,13 @@ simulation, as the other blocks are.
 - Ports: square, domain colour, any side; wires: domain colour, branch points as dots; no
   arrows. Dragging from a physical port to a port or onto a wire makes or joins a node.
 - Palette groups per domain; components from libraries appear the same way.
+- **Across subsystems**: a `connection_port` block in a subsystem is a physical port of it.
+  Inside, links join it as `P1.p`; outside, the subsystem's port is `sub.P1`; a subsystem keeps
+  its own `"links"`. `side` (`left`, `right`) is editor data. `model::flatten` takes the
+  subsystems' links along (ids prefixed `sub__`, probe signals too) and joins what meets at a
+  connection port, inside and outside, into direct links (`join_ports`), so lowering sees one
+  network whatever the levels; connection ports left on the top level are dropped. Components in
+  conditional subsystems are refused: a network always runs.
 
 ## 4. Libraries (first versions)
 
@@ -423,7 +430,8 @@ with a constant and a driven source, `initial equation` and `fixed = true`.
   ROS2 on the motor loop and a stiff RL circuit; a real-time run retuned while running.
   `examples/dc_motor.nsim` now has a probe of the armature current and a loop point at the
   controller output.
-- Not yet: probes inside subsystems; trimming modes; a Jacobian reused across ROS2 steps.
+- Not yet: trimming modes; a Jacobian reused across ROS2 steps. (Probes inside subsystems came
+  with networks across subsystems, below.)
 
 ### M6 as built
 
@@ -539,6 +547,23 @@ being good ones, which is where a residual solver was meant to step in. M8 does 
   library component that needs it (planar mechanics); `ode15i` for index 2 and up. The
   optional exchange part, Modelica subset import and FMU (FMI 2/3) import and export, is not
   started.
+
+### Networks across subsystems as built
+
+- **Simulator**: `BlockKind::ConnectionPort` and `links` on `Subsystem` (and on library blocks,
+  whose expansion keeps them); `flatten` joins the links through the ports (§3.9); `lower` no
+  longer refuses components inside subsystems, shows their paths with `/` in messages, and
+  refuses those in conditional subsystems.
+- **Editor**: the Connection port block; a subsystem's block shows its connection ports as
+  square ports after its signal ports, named, in the domain colour of what they reach inside.
+  *Make subsystem* gives each link across the edge a connection port, on the side of what it
+  leads to; *Expand subsystem* joins the links through them again; components paste into
+  subsystems. Renaming or deleting a connection port renames or drops the links to it outside.
+- **Tests**: a series RLC over three levels (a capacitor two levels down, with a probe beside
+  it) against the exact step response, as one network; its transfer function from `linearize`;
+  the generated C against the simulation (SIL, with and without tunable parameters); the
+  messages for a missing port, a conditional subsystem and a wrong port name; in the editor
+  tests, expanding through connection ports and grouping then expanding back.
 
 ## 6. Risks
 

@@ -57,6 +57,7 @@
       led: { style: "onoff", threshold: 0.5, colors: ["#3a3f4b", "#2fd15a"] },
       inport: { value: 0 },
       outport: {},
+      connection_port: { side: "left" },
       probe: { signal: "" },
       to_workspace: { name: "" },
       to_file: { file: "" },
@@ -159,7 +160,7 @@
     signal_builder: "Signal builder", random_number: "Random number", xy_scope: "XY scope", terminator: "Terminator",
     to_workspace: "To workspace", to_file: "To file", transfer_fn: "Transfer fn", state_space: "State space", pid: "PID", transport_delay: "Transport delay",
     unit_delay: "Unit delay", discrete_integrator: "Discrete integrator", zoh: "Zero-order hold", discrete_tf: "Discrete tf",
-    scope: "Scope", outport: "Outport", probe: "Probe", subsystem: "Subsystem", library_block: "Library block", display: "Display", led: "LED",
+    scope: "Scope", outport: "Outport", connection_port: "Connection port", probe: "Probe", subsystem: "Subsystem", library_block: "Library block", display: "Display", led: "LED",
     multiport_switch: "Multiport switch",
     pulse: "Pulse", min_max: "MinMax", relational: "Relational", logic: "Logic", mux: "Mux", demux: "Demux",
     lookup1d: "1-D lookup", lookup2d: "2-D lookup", dead_zone: "Dead zone", quantizer: "Quantizer",
@@ -200,6 +201,7 @@
     multiport_switch: "passes one of several signals, chosen by number, selector",
     inport: "input of the model or subsystem, port",
     outport: "output of the model or subsystem, port",
+    connection_port: "a physical port of a subsystem: what is linked to it inside and outside is one node",
     subsystem: "a diagram inside a block",
     library_block: "a block from a block library (a masked subsystem)",
     gain: "multiplies by a constant",
@@ -274,6 +276,7 @@
     probe: '<circle cx="9" cy="12" r="6.5"/>' + path("M6 14.5l5-5M9.5 9.5H11v1.5M15.5 12H22M19 9l3 3-3 3"),
     inport: path("M11 5h9v14h-9M3 12h11M10.5 8.5 14 12l-3.5 3.5"),
     outport: path("M13 5H4v14h9M10 12h11M17.5 8.5 21 12l-3.5 3.5"),
+    connection_port: '<rect x="13" y="8" width="8" height="8" rx="1"/>' + path("M11 5H3v14h8M7 12h6"),
     subsystem: '<rect x="2.5" y="4" width="19" height="16" rx="1.5"/><rect x="5.5" y="9" width="4.5" height="6"/><rect x="14" y="9" width="4.5" height="6"/>' + path("M10 12h4"),
     gain: path("M5 4l15 8-15 8z"),
     sum: '<circle cx="12" cy="12" r="8.5"/>' + path("M12 8v8M8 12h8"),
@@ -353,11 +356,12 @@
   const blockIcon = (b) => (b.type === "led" || b.type === "display" ? "" : ICONS[condKey(b) || b.type] || "");
   const iconSvg = (type) => `<svg class="me-icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[type] || ICONS.subsystem}</svg>`;
   // blocks without a value worth reading show their icon in the diagram instead
-  const ICON_ONLY = new Set(["scope", "xy_scope", "terminator", "derivative", "inport", "outport", "product", "abs", "sign", "mux", "demux", "zoh", "state_space", "merge"]);
+  const ICON_ONLY = new Set(["scope", "xy_scope", "terminator", "derivative", "inport", "outport", "connection_port", "product", "abs", "sign", "mux", "demux", "zoh", "state_space", "merge"]);
   const DISCRETE = new Set(["unit_delay", "discrete_integrator", "zoh", "discrete_tf", "rate_limiter", "chart", "random_number"]);
   const isIntegrator = (b) => b.type === "integrator" || b.type === "limited_integrator";
   // parameters chosen from a list
   const OPTIONS = {
+    "connection_port.side": [["left", "left"], ["right", "right"]],
     function: [["min", "min"], ["max", "max"]],
     interp: [["linear", "linear"], ["nearest", "nearest"], ["previous", "previous (staircase)"]],
     extrap: [["clip", "clip (hold the end values)"], ["linear", "linear (linear interpolation only)"]],
@@ -378,6 +382,7 @@
   // a number or a vector (one value per element of a vector signal)
   const isVals = (b, k) => (k === "value" && !b.type.endsWith("_in")) || (k === "y0" && b.type === "merge") || (k === "x0" && b.type !== "rate_limiter" && b.type !== "state_space") || (k === "k" && b.type === "gain");
   const PARAM_HINT = {
+    "connection_port.side": "The side of the subsystem's block where this port sits. Link to it here; outside, link to the port on the subsystem.",
     signs: "one + or − per input, e.g. +-+",
     num: "coefficients, highest power first: 1 2",
     den: "coefficients, highest power first: 0.1 1",
@@ -492,16 +497,60 @@
   }
   /** Where a physical port of a component sits in its block: [x, y, side]. */
   function pportAt(b, name) {
+    if (isCport(b)) {
+      if (name !== "p") return null;
+      // the port faces into the diagram: away from the subsystem's edge it stands for
+      const w = blockW(b), h = blockH(b), side = ROT_SIDE[cportSide(b) === "right" ? "left" : "right"][rotOf(b) / 90];
+      return [side === "left" ? 0 : side === "right" ? w : w / 2, side === "top" ? 0 : side === "bottom" ? h : h / 2, side];
+    }
+    if (b?.type === "subsystem") {
+      for (const side of ["left", "right"]) {
+        const k = cportsOn(b, side).findIndex((x) => x.id === name);
+        if (k >= 0) return portAt(b, side === "left" ? "in" : "out", k, true);
+      }
+      return null;
+    }
+    if (!isComp(b)) return null;
     const s = symOf(b), p = s.ports[name];
     return p ? PH.turnPort(s, PH.rotOf(b), p) : null;
   }
-  const pportXY = (b, name) => { const p = pportAt(b, name); return p && [b.pos[0] + p[0], b.pos[1] + p[1], p[2]]; };
+  const pportXY = (b, name) => { const p = b && pportAt(b, name); return p && [b.pos[0] + p[0], b.pos[1] + p[1], p[2]]; };
   const linksOf = (d) => d.links || (d.links = []);
+  // A connection port block in a subsystem is a physical port of the subsystem: linked as
+  // `P1.p` inside, as `sub.P1` outside. `side` puts it on the subsystem's left or right.
+  const isCport = (b) => b?.type === "connection_port";
+  const cportSide = (b) => (b.side === "right" ? "right" : "left");
+  /** A subsystem's connection ports on one side ("left" or "right"), in block order. */
+  const cportsOn = (b, side) => (b?.type === "subsystem" ? (b.blocks || []).filter((x) => isCport(x) && cportSide(x) === side) : []);
+  /** The domain of connection port `id` of diagram `d`: that of what it is linked to inside. */
+  function cportDomain(d, id, seen = new Map()) {
+    const done = seen.get(d) || new Set();
+    if (done.has(id)) return undefined;
+    seen.set(d, done.add(id));
+    for (const l of d.links || []) {
+      const k = l.indexOf(`${id}.p`);
+      if (k < 0 || k > 1) continue;
+      const { id: oid, port } = PH.linkEnd(l[1 - k]), o = (d.blocks || []).find((x) => x.id === oid);
+      const dom = !o ? undefined : isComp(o) ? comp(o)?.ports.find((p) => p.name === port)?.domain
+        : o.type === "subsystem" ? cportDomain(o, port, seen) : isCport(o) ? cportDomain(d, oid, seen) : undefined;
+      if (dom) return dom;
+    }
+    return undefined;
+  }
+  /** A block's physical ports, [{ name, domain }]: a component's, a connection port's own, a subsystem's connection ports. `d` holds the block. */
+  function pportsOf(b, d) {
+    if (isComp(b)) return comp(b)?.ports || [];
+    if (isCport(b)) return [{ name: "p", domain: cportDomain(d, b.id) }];
+    if (b?.type === "subsystem") return [...cportsOn(b, "left"), ...cportsOn(b, "right")].map((x) => ({ name: x.id, domain: cportDomain(b, x.id) }));
+    return [];
+  }
+  /** Whether there are physical components anywhere in these blocks. */
+  const anyComp = (blocks) => (blocks || []).some((b) => isComp(b) || (b.type === "subsystem" && anyComp(b.blocks)));
 
   const nInputs = (b) => {
     if (isComp(b)) return comp(b)?.inputs.length ?? 0;
     switch (b.type) {
-      case "constant": case "step": case "sine": case "ramp": case "pulse": case "inport": case "probe": return 0;
+      case "constant": case "step": case "sine": case "ramp": case "pulse": case "inport": case "probe": case "connection_port": return 0;
       case "sum": return (String(b.signs || "").match(/[+-]/g) || []).length;
       case "product": case "relational": case "lookup2d": return 2;
       case "min_max": return b.inputs ?? 1;
@@ -530,7 +579,7 @@
   const outEvents = (b) => (b.events || []).filter((e) => e.scope === "output");
   const nOutputs = (b) => {
     if (isComp(b)) return comp(b)?.outputs.length ?? 0;
-    if (["scope", "xy_scope", "terminator", "to_workspace", "to_file", "display", "led", "outport", "digital_out", "pwm_out", "can_transmit", "serial_transmit", "i2c_write", "spi_write"].includes(b.type)) return 0;
+    if (["scope", "xy_scope", "terminator", "to_workspace", "to_file", "display", "led", "outport", "connection_port", "digital_out", "pwm_out", "can_transmit", "serial_transmit", "i2c_write", "spi_write"].includes(b.type)) return 0;
     if (["can_receive", "serial_receive", "i2c_read", "spi_read"].includes(b.type)) return (b.signals || []).length + (b.status ? 2 : 0);
     if (b.type === "encoder") return 2;
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
@@ -604,7 +653,7 @@
       case "step": return `${fmt(b.before ?? 0)}→${fmt(b.after ?? 1)} @${fmt(b.time ?? 0)}`;
       case "sine": return `${fmt(b.amplitude ?? 1)}·sin ${fmt(b.frequency ?? 1)}Hz`;
       case "ramp": return `slope ${fmt(b.slope ?? 1)}`;
-      case "inport": case "outport": return "";
+      case "inport": case "outport": case "connection_port": return "";
       case "probe": return b.signal || "?";
       case "gain": return `× ${vfmt(b.k)}`;
       case "sum": return "Σ " + String(b.signs);
@@ -747,11 +796,28 @@
     if (!d.links) return;
     d.links = d.links.filter((l) => l.slice(0, 2).every((e) => {
       const { id, port } = PH.linkEnd(e), b = by.get(id);
-      return b && isComp(b) && (!comp(b) || !!symOf(b).ports[port]);
+      return b && ((isComp(b) && !comp(b)) || !!pportAt(b, port));
     }));
     if (!d.links.length) delete d.links;
   }
+  /** The diagram that holds the open subsystem, and the subsystem's id (null on the top level). */
+  function parentOf() {
+    if (!st.stack.length) return null;
+    let p = st.model;
+    for (const id of st.stack.slice(0, -1)) p = p.blocks.find((b) => b.id === id);
+    return { d: p, id: st.stack[st.stack.length - 1] };
+  }
+  /** Links outside the open subsystem to its connection port `oldId`: renamed (or dropped without `newId`). */
+  function relinkParent(oldId, newId) {
+    const up = parentOf();
+    if (!up?.d.links) return;
+    const old = `${up.id}.${oldId}`;
+    up.d.links = newId ? up.d.links.map(([a, b, ...m]) => [a === old ? `${up.id}.${newId}` : a, b === old ? `${up.id}.${newId}` : b, ...m])
+      : up.d.links.filter(([a, b]) => a !== old && b !== old);
+    if (!up.d.links.length) delete up.d.links;
+  }
   function renameBlock(d, oldId, newId) {
+    if (d === diagram() && isCport(d.blocks.find((b) => b.id === oldId))) relinkParent(oldId, newId);
     const ren = (s) => (parseEnd(s).id === oldId ? newId + s.slice(oldId.length) : s);
     d.connections = d.connections.map(([s, t, ...m]) => [ren(s), ren(t), ...m]);
     if (d.links) d.links = PH.renameLinks(d.links, oldId, newId);
@@ -804,7 +870,7 @@
   const W = 110, MIN_W = 60; // automatic and smallest width
   // blocks with named ports keep the ports below the title line
   // (the control ports of a conditional subsystem are on its top edge: not counted)
-  const headerH = (b) => (isComp(b) ? 0 : inLabels(b).length - ctlPorts(b).length > 1 || outLabels(b).length > 1 ? 20 : 0);
+  const headerH = (b) => (isComp(b) ? 0 : inLabels(b).length - ctlPorts(b).length + cportsOn(b, "left").length > 1 || outLabels(b).length + cportsOn(b, "right").length > 1 ? 20 : 0);
   // `size: [width, height]` is set by dragging a corner; the ports always fit
   // `rotation` (90, 180, 270) turns the ports a quarter turn at a time, clockwise; names
   // and icons stay upright
@@ -812,7 +878,7 @@
   const vertical = (b) => rotOf(b) % 180 !== 0;
   const isTri = (b) => b.type === "gain" && b.shape === "triangle";
   const DEFAULT_W = { led: 60, library_block: 140, if: 110, bus_selector: 110 };
-  const portsLen = (b) => 20 * Math.max(nInputs(b) - ctlPorts(b).length, nOutputs(b)) + 14;
+  const portsLen = (b) => 20 * Math.max(nInputs(b) - ctlPorts(b).length + cportsOn(b, "left").length, nOutputs(b) + cportsOn(b, "right").length) + 14;
   const minH = (b) => Math.max(b.type === "library_block" ? 64 : ctlPorts(b).length ? 56 : 46, (vertical(b) ? 0 : portsLen(b)) + headerH(b));
   const minW = (b) => Math.max(MIN_W, vertical(b) ? portsLen(b) : 0);
   // Sum, Gain and Product can be drawn round (`shape: "circle"`): a round block takes its
@@ -826,18 +892,21 @@
   const roundSide = (b, k) => (k === 0 ? "left" : (k === 1) === (b.second_in !== "top") ? "bottom" : "top");
   // a quarter turn clockwise: left → top → right → bottom → left
   const ROT_SIDE = { left: ["left", "top", "right", "bottom"], top: ["top", "right", "bottom", "left"], right: ["right", "bottom", "left", "top"], bottom: ["bottom", "left", "top", "right"] };
-  /** Where port k (`dir` "in" or "out") sits on the block: [x, y, side], the side the wire meets. */
-  function portAt(b, dir, k) {
+  /** Where port k (`dir` "in" or "out") sits on the block: [x, y, side], the side the wire meets.
+   * With `phys`, the k-th connection port of a subsystem on that side (after its signals). */
+  function portAt(b, dir, k, phys = false) {
     if (isComp(b)) {
       const s = symOf(b), p = (dir === "in" ? s.ins : s.outs)?.[k];
       return p ? PH.turnPort(s, PH.rotOf(b), p) : [0, 0, "left"];
     }
-    const w = blockW(b), h = blockH(b), nc = dir === "in" ? ctlPorts(b).length : 0, n = (dir === "in" ? nInputs(b) : nOutputs(b)) - nc;
+    const w = blockW(b), h = blockH(b), nc = dir === "in" ? ctlPorts(b).length : 0, nd = (dir === "in" ? nInputs(b) : nOutputs(b)) - nc;
+    // a subsystem's connection ports follow its signal ports on the same side
+    const n = nd + cportsOn(b, dir === "in" ? "left" : "right").length, slot = phys ? nd + k : k;
     // the side before turning, and the place along it (0 … 1: top to bottom, left to right)
     let side = dir === "in" ? "left" : "right";
-    let f = vertical(b) ? (k + 0.5) / Math.max(1, n) : portY(b, k, n) / h;
+    let f = vertical(b) ? (slot + 0.5) / Math.max(1, n) : portY(b, slot, n) / h;
     // the control ports of a conditional subsystem sit on its top edge
-    if (k >= n) { side = "top"; f = (k - n + 1) / (nc + 1); }
+    if (!phys && k >= nd) { side = "top"; f = (k - nd + 1) / (nc + 1); }
     if (isRound(b) || isTri(b)) f = 0.5;
     if (dir === "in" && isRound(b)) side = roundSide(b, k);
     side = ROT_SIDE[side][rotOf(b) / 90];
@@ -1395,6 +1464,7 @@
         svgEl("circle", { class: "me-port out" + (usedOut.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: x, cy: y, r: 5, "data-port": "out", "data-k": k }, g);
         if (ol[k] && nOutputs(b) > 1) portLabel(g, x, y, side, ol[k], ROUTE_LABELS.has(b.type) ? Math.max(6, Math.round((blockW(b) - 30) / 5.7)) : 6);
       }
+      if (isCport(b) || b.type === "subsystem") drawPports(g, b, d, linked);
       if (sel) {
         for (const c of ["nw", "ne", "sw", "se"]) {
           svgEl("rect", { class: `me-size ${c}`, x: (c[1] === "e" ? w : 0) - 4, y: (c[0] === "s" ? h : 0) - 4, width: 8, height: 8, rx: 1.5, "data-size": c }, g);
@@ -1429,14 +1499,14 @@
     const count = new Map();
     st.linkPts = [];
     (d.links || []).forEach((l, i) => {
-      const ends = l.slice(0, 2).map((e) => { const { id, port } = PH.linkEnd(e); const b = by.get(id); return b && comp(b) ? { b, port, at: pportXY(b, port) } : null; });
+      const ends = l.slice(0, 2).map((e) => { const { id, port } = PH.linkEnd(e); const b = by.get(id); return b && (comp(b) || !isComp(b)) ? { b, port, at: pportXY(b, port) } : null; });
       if (ends.some((e) => !e?.at)) return;
       for (const e of l.slice(0, 2)) count.set(e, (count.get(e) || 0) + 1);
       const body = (b) => [b.pos[0], b.pos[1], b.pos[0] + blockW(b), b.pos[1] + blockH(b)];
       const obs = [...d.blocks.filter((x) => x !== ends[0].b && x !== ends[1].b).map(blockRect), body(ends[0].b), body(ends[1].b)];
       const P = linkRoute(ends[0].at, ends[1].at, obs);
       st.linkPts[i] = P;
-      const domain = comp(ends[0].b).ports.find((p) => p.name === ends[0].port)?.domain;
+      const domain = ends.map((e) => pportsOf(e.b, d).find((p) => p.name === e.port)?.domain).find(Boolean);
       const sel = st.sel?.kind === "link" && st.sel.index === i;
       const path = svgEl("path", { d: rounded(P, 4), class: "me-link" + (sel ? " selected" : "") }, gw);
       path.style.stroke = PH.DOMAIN_COLOR[domain] || "";
@@ -1447,7 +1517,7 @@
       if (n < 2) continue;
       const { id, port } = PH.linkEnd(e), at = pportXY(by.get(id), port);
       const dot = svgEl("circle", { class: "me-node", cx: at[0], cy: at[1], r: 3.5 }, gw);
-      dot.style.fill = PH.DOMAIN_COLOR[comp(by.get(id)).ports.find((p) => p.name === port)?.domain] || "";
+      dot.style.fill = PH.DOMAIN_COLOR[pportsOf(by.get(id), d).find((p) => p.name === port)?.domain] || "";
     }
     return count;
   }
@@ -1500,7 +1570,18 @@
     }
   }
   /** The domain of a physical port, "R1.p". */
-  const portDomain = (e) => { const { id, port } = PH.linkEnd(e), b = blockById(id); return b && comp(b)?.ports.find((p) => p.name === port)?.domain; };
+  const portDomain = (e) => { const { id, port } = PH.linkEnd(e), b = blockById(id); return b && pportsOf(b, diagram()).find((p) => p.name === port)?.domain; };
+  /** The physical ports of a connection port block or a subsystem: squares, the subsystem's named. */
+  function drawPports(g, b, d, linked) {
+    for (const p of pportsOf(b, d)) {
+      const at = pportAt(b, p.name);
+      if (!at) continue;
+      const q = svgEl("rect", { class: "me-pport" + (linked.has(`${b.id}.${p.name}`) ? " connected" : ""), x: at[0] - 4, y: at[1] - 4, width: 8, height: 8, rx: 1, "data-pport": p.name }, g);
+      q.style.fill = PH.DOMAIN_COLOR[p.domain] || "";
+      svgEl("title", {}, q).textContent = `${b.id}.${p.name}${p.domain ? ` (${p.domain})` : ""}`;
+      if (b.type === "subsystem") portLabel(g, at[0], at[1], at[2], p.name);
+    }
+  }
 
   // ------------------------------------------------------------ text labels (notes)
   // `notes: [{ text, pos: [x, y], size? }]` on a diagram: free text anywhere, for titles and
@@ -2136,7 +2217,7 @@
       el("h3", {}, box, `${n} blocks selected`);
       el("div", { class: "hint" }, box, "Drag one to move them all. Ctrl/⌘ C copies them with the wires between them, Ctrl/⌘ X cuts, Ctrl/⌘ V pastes (also inside a subsystem or in another tab), Ctrl/⌘ D duplicates, Ctrl/⌘ G makes them a subsystem, R turns them, Delete removes them. Shift or Ctrl/⌘ click adds or removes a block; Shift drag on the background draws a selection box.");
       const row = el("div", { class: "row" }, box);
-      el("button", { onclick: () => groupSelection(), title: "Put the selected blocks in a subsystem; wires that cross its edge get inports and outports (Ctrl/⌘ G)" }, row, "Make subsystem");
+      el("button", { onclick: () => groupSelection(), title: "Put the selected blocks in a subsystem; wires that cross its edge get inports and outports, physical links connection ports (Ctrl/⌘ G)" }, row, "Make subsystem");
       el("button", { onclick: () => { const sub = groupSelection(); if (sub) saveAsLibraryBlock(sub); }, title: "Put the selected blocks in a subsystem and save it as a block of a block library" }, row, "Save as library block…");
       return;
     }
@@ -2167,7 +2248,7 @@
         ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
         ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
-      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "ts", "reset", "shape", "second_in", "rotation"].includes(k) && !keys.includes(k)) keys.push(k);
+      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "links", "notes", "ts", "reset", "shape", "second_in", "rotation"].includes(k) && !keys.includes(k)) keys.push(k);
       for (const k of keys.filter((k) => !own.has(k))) {
         const def = DEFAULTS[b.type]?.[k];
         const val = b[k] ?? def;
@@ -2302,14 +2383,14 @@
     const m = st.model;
     el("h3", {}, box, st.stack.length ? `Subsystem ${st.stack[st.stack.length - 1]}` : "Model");
     if (st.stack.length) {
-      el("div", { class: "info" }, box, "Inport blocks are the subsystem's inputs and outport blocks its outputs, numbered in the order they were added.");
+      el("div", { class: "info" }, box, "Inport blocks are the subsystem's inputs and outport blocks its outputs, numbered in the order they were added. Connection port blocks are its physical ports: link to them here, and to the subsystem's port outside.");
     }
     field(box, "Model name", m.name, (v) => { if (!v.trim()) throw new Error("required"); mutate(() => (m.name = v.trim())); });
     field(box, "Solver", m.solver || "rk4", (v) => mutate(() => (m.solver = v)), {
       options: [["rk4", "RK4 (fixed step)"], ["euler", "Euler (fixed step)"], ["dopri45", "Dormand–Prince 4(5) (adaptive)"], ["rosenbrock", "Rosenbrock 2(3) (stiff, loose tol.)"], ["rodas4", "Rodas4 (stiff, tight tol.)"], ["ros2", "ROS2 (fixed step, stiff)"]],
       hint: "Code generation and real time need a fixed step: RK4, Euler or ROS2. ROS2 keeps stiff physical models stable at a large step.",
     });
-    if (!st.stack.length && m.blocks.some(isComp)) {
+    if (!st.stack.length && anyComp(m.blocks)) {
       field(box, "Physical start", m.steady_start ? "steady" : "start", (v) => mutate(() => setOrDelete(m, "steady_start", v === "steady" || undefined)), {
         options: [["start", "start values (capacitors at v0, masses at rest, …)"], ["steady", "steady state (all derivatives zero)"]],
         hint: "How the physical components start. Rodas4 suits most physical models: they are often stiff.",
@@ -2578,18 +2659,14 @@
     open(e.path);
   }
 
-  /** Put the selected blocks in a new subsystem; wires that cross its edge get inports and outports. */
+  /** Put the selected blocks in a new subsystem; wires that cross its edge get inports and outports, links connection ports. */
   function groupSelection() {
     const d = diagram();
     const ids = new Set(selIds());
     if (!ids.size || st.chart) return null;
     const inner = d.blocks.filter((b) => ids.has(b.id));
-    if (inner.some((b) => b.type === "inport" || b.type === "outport")) {
-      toast("Leave inports and outports out of the selection: the new subsystem gets its own.", true);
-      return null;
-    }
-    if (inner.some(isComp)) {
-      toast("Physical components cannot go in a subsystem yet: leave them out of the selection.", true);
+    if (inner.some((b) => b.type === "inport" || b.type === "outport" || isCport(b))) {
+      toast("Leave inports, outports and connection ports out of the selection: the new subsystem gets its own.", true);
       return null;
     }
     const x0 = Math.min(...inner.map((b) => b.pos[0])), y0 = Math.min(...inner.map((b) => b.pos[1]));
@@ -2626,12 +2703,28 @@
         keep.push([k === 1 ? sub.id : `${sub.id}:${k}`, t]);
       } else keep.push(c);
     }
-    sub.blocks = [...ins, ...blocks, ...outs];
+    // physical links across the edge go through connection ports, on the side of what they
+    // are linked to outside
+    const cports = [];
+    const newPort = () => { const id = uniqueId({ blocks: [...taken().blocks, ...cports] }, "P"); cports.push({ id, type: "connection_port" }); return id; };
+    const split = SUBS.splitLinks(d.links, ids, sub.id, newPort);
+    const xMid = (x0 + Math.max(...inner.map((b) => b.pos[0] + blockW(b)))) / 2;
+    const n = { left: ins.length, right: outs.length };
+    const yOfEnd = (e) => d.blocks.find((b) => b.id === PH.linkEnd(e).id)?.pos?.[1] ?? 0;
+    for (const p of split.ports.sort((a, b) => yOfEnd(a.end) - yOfEnd(b.end))) {
+      const o = d.blocks.find((b) => b.id === PH.linkEnd(p.outside).id), side = o && o.pos[0] + blockW(o) / 2 > xMid ? "right" : "left";
+      Object.assign(cports.find((c) => c.id === p.id), { side, pos: [side === "left" ? 40 : right, 40 + 70 * n[side]++] });
+    }
+    const innerLinks = split.inner.map((l) => (l.length > 2 ? [l[0], l[1], shiftWire(l[2], -x0 + 180, -y0 + 40)] : l));
+    sub.blocks = [...ins, ...blocks, ...outs, ...cports];
     sub.connections = conns;
+    if (innerLinks.length) sub.links = innerLinks;
     mutate(() => {
       ids.forEach(dropLinPoints);
       d.blocks = [...d.blocks.filter((b) => !ids.has(b.id)), sub];
       d.connections = keep;
+      if (split.outer.length) d.links = split.outer;
+      else delete d.links;
       st.sel = { kind: "block", id: sub.id };
     });
     return sub;
@@ -2860,6 +2953,7 @@
       if (st.sel.kind === "block") {
         const ids = new Set(selIds());
         ids.forEach(dropLinPoints);
+        for (const b of d.blocks) if (ids.has(b.id) && isCport(b)) relinkParent(b.id);
         d.blocks = d.blocks.filter((b) => !ids.has(b.id));
         d.connections = d.connections.filter(([s, t]) => !ids.has(parseEnd(s).id) && !ids.has(parseEnd(t).id));
         if (d.links) d.links = d.links.filter(([a, b]) => !ids.has(PH.linkEnd(a).id) && !ids.has(PH.linkEnd(b).id));
@@ -2906,7 +3000,6 @@
   function pasteBlocks(clip, n) {
     if (!clip?.blocks?.length || st.chart) return;
     const d = diagram();
-    if (st.stack.length && clip.blocks.some(isComp)) return toast("Physical components cannot go in a subsystem yet: paste them on the top level.", true);
     const box = [Math.min(...clip.blocks.map((b) => b.pos?.[0] ?? 0)), Math.min(...clip.blocks.map((b) => b.pos?.[1] ?? 0)),
       Math.max(...clip.blocks.map((b) => (b.pos?.[0] ?? 0) + blockW(b))), Math.max(...clip.blocks.map((b) => (b.pos?.[1] ?? 0) + blockH(b)))];
     const [dx, dy] = SUBS.pasteOffset(box, viewBox(), clip.from === undefined || clip.from === clipPlace(), n);
@@ -3589,7 +3682,7 @@
     if (!end || end === dr.end) return null;
     const a = portDomain(dr.end), b = portDomain(end);
     const an = (w) => (/^[aeiou]/.test(w) ? "an" : "a");
-    if (a !== b) return { bad: `${an(a) === "an" ? "An" : "A"} ${a} port cannot be joined to ${an(b)} ${b} port`, el: null };
+    if (a && b && a !== b) return { bad: `${an(a) === "an" ? "An" : "A"} ${a} port cannot be joined to ${an(b)} ${b} port`, el: null };
     return { end, el };
   }
   function onPointerUp(e) {

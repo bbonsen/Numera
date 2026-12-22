@@ -1224,3 +1224,57 @@ fn the_heated_room_example_holds_its_temperature() {
     let on = r.signals["heat"].iter().filter(|p| **p > 0.0).count() as f64 / r.t.len() as f64;
     assert!(lo > 19.3 && hi < 20.7 && on > 0.1 && on < 0.9, "room {lo}..{hi}, on {on}");
 }
+
+/// The series RLC of `series_rlc_step_response`, split over nested subsystems: R1 and L1 in
+/// `plant`, C1 (with a probe) in `cap` inside it. Connection ports join the network across
+/// the levels, so the result is that of the flat circuit.
+pub const NESTED_RLC: &str = r#"{"name":"nested","dt":0.01,"t_end":12,"solver":"SOLVER","rtol":1e-9,"atol":1e-12,
+  "blocks":[{"id":"u","type":"step","time":0},{"id":"V1","type":"SignalVoltage"},{"id":"G","type":"Ground"},
+    {"id":"AM","type":"CurrentSensor"},{"id":"i","type":"scope"},{"id":"vc","type":"scope"},{"id":"vc2","type":"scope"},
+    {"id":"plant","type":"subsystem",
+     "blocks":[{"id":"p","type":"connection_port"},{"id":"n","type":"connection_port","side":"left"},{"id":"R1","type":"Resistor","R":1},
+       {"id":"L1","type":"Inductor","L":1},{"id":"VS","type":"VoltageSensor"},{"id":"y","type":"outport"},{"id":"y2","type":"outport"},
+       {"id":"cap","type":"subsystem",
+        "blocks":[{"id":"a","type":"connection_port"},{"id":"b","type":"connection_port"},{"id":"C1","type":"Capacitor","C":1},
+          {"id":"pr","type":"probe","signal":"C1.v"},{"id":"z","type":"outport"}],
+        "connections":[["pr","z"]],
+        "links":[["a.p","C1.p"],["C1.n","b.p"]]}],
+     "connections":[["VS","y"],["cap","y2"]],
+     "links":[["p.p","R1.p"],["R1.n","L1.p"],["L1.n","cap.a"],["cap.b","n.p"],["VS.p","cap.a"],["VS.n","n.p"]]}],
+  "connections":[["u","V1"],["AM","i"],["plant:1","vc"],["plant:2","vc2"]],
+  "links":[["V1.p","AM.p"],["AM.n","plant.p"],["plant.n","G.p"],["V1.n","G.p"]]}"#;
+
+#[test]
+fn a_network_spans_nested_subsystems() {
+    let (z, wd) = (0.5_f64, 0.75_f64.sqrt());
+    let vc = |t: f64| 1.0 - (-z * t).exp() * ((wd * t).cos() + z / wd * (wd * t).sin());
+    let i = |t: f64| (-z * t).exp() * (wd * t).sin() / wd;
+    let r = sim(&NESTED_RLC.replace("SOLVER", "dopri45"));
+    for (name, e) in [("vc", max_err(&r, "vc", vc)), ("vc2", max_err(&r, "vc2", vc)), ("i", max_err(&r, "i", i))] {
+        assert!(e < 1e-6, "{name}: error {e}");
+    }
+    // one network, whatever the level of its components
+    let lin = r#""linearization":[{"signal":"u","type":"input"},{"signal":"plant__y","type":"output"}],"blocks""#;
+    let c = Compiled::new(&parse_model(&NESTED_RLC.replace("SOLVER", "rk4").replacen(r#""blocks""#, lin, 1)).unwrap()).unwrap();
+    assert_eq!(c.model.blocks.iter().filter(|b| matches!(b.kind, BlockKind::PhysicalNetwork(_))).count(), 1);
+    // the same model linearized: 1 / (s² + s + 1) from u to vc
+    use numera_sim::linearize::{initial_op, linearize, LinOptions};
+    let l = linearize(&c, &c.model.linearization, &initial_op(&c), &LinOptions::default()).unwrap();
+    let (num, den) = l.sys.to_kind(numera_core::control::Kind::Tf).unwrap().tf_data().unwrap();
+    let (a1, a0, k) = (den[1] / den[0], den[2] / den[0], num.last().unwrap() / den[0]);
+    assert!((a1 - 1.0).abs() < 1e-6 && (a0 - 1.0).abs() < 1e-6 && (k - 1.0).abs() < 1e-6, "{num:?} / {den:?}");
+}
+
+#[test]
+fn connection_port_mistakes_are_explained() {
+    let m = NESTED_RLC.replace("SOLVER", "rk4");
+    let e = sim_err(&m.replace(r#"["AM.n","plant.p"]"#, r#"["AM.n","plant.q"]"#));
+    assert!(e.contains("subsystem `plant` has no connection port `q`"), "{e}");
+    // a network always runs
+    let e = sim_err(&m.replace(r#""id":"cap","type":"subsystem","#, r#""id":"cap","type":"subsystem","control":"enabled","#)
+        .replace(r#"["cap","y2"]"#, r#"["cap","y2"],["VS","cap"]"#));
+    assert!(e.contains("plant/cap/C1: a physical component cannot be in a conditional subsystem"), "{e}");
+    // components are named by their path
+    let e = sim_err(&m.replace(r#"{"id":"C1","type":"Capacitor","C":1}"#, r#"{"id":"C1","type":"Mass","m":1}"#));
+    assert!(e.contains("plant/cap/C1 has no port `p`") && !e.contains("__"), "{e}");
+}

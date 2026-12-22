@@ -103,9 +103,12 @@ const ModelView = (() => {
 
   // Opens the diagram's window, or brings it to the front.
   async function showWindow() {
-    if (TAURI) return TAURI.core.invoke("show_model_window").catch((e) => toast(String(e), true));
+    // where the diagram's window was on this screen, if it was
+    const at = window.NumeraLayout.windowFor("model");
+    if (TAURI) return TAURI.core.invoke("show_model_window", { bounds: at?.x != null ? at : null }).catch((e) => toast(String(e), true));
     const url = `model.html?${new URLSearchParams({ token: TOKEN, session })}`;
-    const w = window.open("", `numera-model-${session}`, "popup,width=1180,height=800");
+    const place = at ? `,width=${at.w},height=${at.h}${at.x != null ? `,left=${at.x},top=${at.y}` : ""}` : ",width=1180,height=800";
+    const w = window.open("", `numera-model-${session}`, `popup${place}`);
     if (!w) return toast("The browser blocked the window: allow pop-ups for this page", true);
     if (w.location.href === "about:blank") w.location.href = url;
     w.focus();

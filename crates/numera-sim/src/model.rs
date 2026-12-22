@@ -1,7 +1,7 @@
 //! The block-diagram model, stored as `.nsim`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn one() -> f64 {
     1.0
@@ -1007,6 +1007,10 @@ pub enum BlockKind {
         blocks: Vec<Block>,
         #[serde(default, deserialize_with = "wires")]
         connections: Vec<(String, String)>,
+        /// Physical links inside the subsystem, as on a model. A [`BlockKind::ConnectionPort`]
+        /// among its blocks is a physical port of the subsystem.
+        #[serde(default, deserialize_with = "wires", skip_serializing_if = "Vec::is_empty")]
+        links: Vec<(String, String)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         control: Option<Control>,
         /// The events of the trigger input (triggered subsystems).
@@ -1301,6 +1305,10 @@ pub enum BlockKind {
     /// A variable of a physical component as a signal: `"signal": "L1.i"` (a current, a
     /// voltage, a position, a node voltage `R1.p.v`). Made an output of the network.
     Probe { signal: String },
+    /// A physical port of a subsystem, one of its blocks. Inside the subsystem, links join it
+    /// as `P1.p`; outside, the subsystem's port is `sub.P1` (the subsystem's id and the port's).
+    /// [`flatten`] joins what is linked on both sides, so one network spans the levels.
+    ConnectionPort,
     /// A set of linked physical components, compiled (made before simulation, never in a file).
     #[serde(skip)]
     PhysicalNetwork(std::sync::Arc<crate::physical::Network>),
@@ -1358,6 +1366,7 @@ impl BlockKind {
             BlockKind::Subsystem { .. } => "subsystem",
             BlockKind::Physical { .. } => "physical",
             BlockKind::Probe { .. } => "probe",
+            BlockKind::ConnectionPort => "connection_port",
             BlockKind::PhysicalNetwork(_) => "physical_network",
             BlockKind::PhysicalTap { .. } => "physical_tap",
             BlockKind::Condition { .. } => "condition",
@@ -1412,7 +1421,7 @@ impl BlockKind {
             BlockKind::I2cWrite { signals, .. } | BlockKind::SpiWrite { signals, .. } => signals.len(),
             BlockKind::Script { inputs, .. } => inputs.len(),
             BlockKind::Physical { component, .. } => crate::physical::io_counts(component).0,
-            BlockKind::Probe { .. } => 0,
+            BlockKind::Probe { .. } | BlockKind::ConnectionPort => 0,
             BlockKind::PhysicalNetwork(n) | BlockKind::PhysicalTap { net: n, .. } => n.n_inputs(),
             BlockKind::Chart { inputs, events, .. } => inputs.len() + events.iter().filter(|e| e.scope == EventScope::Input).count(),
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
@@ -1450,6 +1459,7 @@ impl BlockKind {
             BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).count(),
             BlockKind::Physical { component, .. } => crate::physical::io_counts(component).1,
             BlockKind::Probe { .. } => 1,
+            BlockKind::ConnectionPort => 0,
             BlockKind::PhysicalNetwork(n) => n.n_outputs(),
             BlockKind::PhysicalTap { net, .. } => net.tap_outputs().len(),
             BlockKind::If { conditions, has_else, .. } => conditions.len() + *has_else as usize,
@@ -1619,19 +1629,30 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
     // subsystem id -> flattened ids of its input / output pass-throughs (and control inputs)
     let mut ins: HashMap<&str, Vec<String>> = HashMap::new();
     let mut outs: HashMap<&str, Vec<String>> = HashMap::new();
+    // the subsystems' links, and the flattened ids of their connection ports
+    let mut links = Vec::new();
+    let mut nodes: HashSet<String> = HashSet::new();
     for b in &model.blocks {
-        let BlockKind::Subsystem { blocks: sb, connections: sc, control, trigger, reset_states, reset_outputs, initial_outputs } = &b.kind else {
+        let BlockKind::Subsystem { blocks: sb, connections: sc, links: sl, control, trigger, reset_states, reset_outputs, initial_outputs } = &b.kind else {
             blocks.push(b.clone());
             continue;
         };
-        let inner = flatten(&Model { name: b.id.clone(), blocks: sb.clone(), connections: sc.clone(), ..model.clone() })
+        let inner = flatten(&Model { name: b.id.clone(), blocks: sb.clone(), connections: sc.clone(), links: sl.clone(), ..model.clone() })
             .map_err(|e| format!("in subsystem `{}`: {e}", b.id))?;
         let pre = |id: &str| format!("{}{PATH_SEP}{id}", b.id);
         let cond_id = control.map(|_| pre(COND_ID));
         let (mut i_ids, mut o_ids) = (Vec::new(), Vec::new());
+        for (x, y) in &inner.links {
+            links.push((pre(x), pre(y)));
+        }
         for ib in inner.blocks {
             let id = pre(&ib.id);
             let kind = match ib.kind {
+                BlockKind::ConnectionPort => {
+                    nodes.insert(id);
+                    continue;
+                }
+                BlockKind::Probe { signal } => BlockKind::Probe { signal: pre(&signal) },
                 BlockKind::Inport { .. } => {
                     i_ids.push(id.clone());
                     BlockKind::Mux { inputs: 1 }
@@ -1687,5 +1708,80 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
         };
         connections.push((s, d));
     }
-    Ok(Model { blocks, connections, ..model.clone() })
+    // this level's links: `sub.P1` is the connection port P1 of subsystem `sub`
+    for (x, y) in &model.links {
+        let end = |e: &str| -> Result<String, String> {
+            match e.split_once('.') {
+                Some((id, port)) if ins.contains_key(id) => {
+                    let node = format!("{id}{PATH_SEP}{port}");
+                    if nodes.contains(&node) {
+                        Ok(node)
+                    } else {
+                        Err(format!("the link {x} — {y}: subsystem `{id}` has no connection port `{port}`"))
+                    }
+                }
+                _ => Ok(e.to_string()),
+            }
+        };
+        let l = (end(x)?, end(y)?);
+        links.push(l);
+    }
+    Ok(Model { blocks, connections, links: join_ports(links, &nodes), ..model.clone() })
+}
+
+/// Take the connection ports `nodes` (flattened ids) out of `links`: what is linked to a port,
+/// inside (`sub__P1.p`) or outside (`sub__P1`), is linked directly.
+fn join_ports(links: Vec<(String, String)>, nodes: &HashSet<String>) -> Vec<(String, String)> {
+    if nodes.is_empty() {
+        return links;
+    }
+    let node_of = |e: &str| -> Option<String> {
+        let id = e.split_once('.').map_or(e, |(id, _)| id);
+        nodes.contains(id).then(|| id.to_string())
+    };
+    let mut out = Vec::new();
+    // ends joined through ports, in order: union-find over the ends' names
+    let mut names: Vec<String> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut parent: Vec<usize> = Vec::new();
+    fn find(p: &mut [usize], mut a: usize) -> usize {
+        while p[a] != a {
+            p[a] = p[p[a]];
+            a = p[a];
+        }
+        a
+    }
+    for (x, y) in links {
+        let (nx, ny) = (node_of(&x), node_of(&y));
+        if nx.is_none() && ny.is_none() {
+            out.push((x, y));
+            continue;
+        }
+        let mut idx = |name: String| {
+            *at.entry(name.clone()).or_insert_with(|| {
+                names.push(name);
+                parent.push(parent.len());
+                parent.len() - 1
+            })
+        };
+        let (a, b) = (idx(nx.unwrap_or(x)), idx(ny.unwrap_or(y)));
+        let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+    let mut first: HashMap<usize, usize> = HashMap::new();
+    for k in 0..names.len() {
+        if nodes.contains(&names[k]) {
+            continue;
+        }
+        let r = find(&mut parent, k);
+        match first.get(&r) {
+            Some(&f) => out.push((names[f].clone(), names[k].clone())),
+            None => {
+                first.insert(r, k);
+            }
+        }
+    }
+    out
 }
