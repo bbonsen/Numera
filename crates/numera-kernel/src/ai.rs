@@ -94,9 +94,16 @@ pub fn get_settings(args: &Json) -> Json {
 }
 
 /// `ai_settings_set`: change the fields given. A missing `api_key` keeps the stored key;
-/// an empty one removes it.
+/// an empty one removes it. A new base URL forgets the key unless one is given with it: a
+/// key is never sent to an address other than the one it was entered for.
 pub fn set_settings(args: &Json) -> Result<Json, String> {
     let mut s = read_settings();
+    let base = |m: &serde_json::Map<String, Json>| m.get("base_url").and_then(Json::as_str).unwrap_or("").trim().trim_end_matches('/').to_string();
+    if let Some(new) = args.get("base_url").and_then(Json::as_str) {
+        if new.trim().trim_end_matches('/') != base(&s) && args.get("api_key").is_none() {
+            s.remove("api_key");
+        }
+    }
     for k in FIELDS {
         if let Some(v) = args.get(k).and_then(Json::as_str) {
             if v.is_empty() {
@@ -355,6 +362,12 @@ mod tests {
         set_settings(&json!({ "model": "other" })).unwrap();
         assert_eq!(get_settings(&json!({}))["has_key"], true);
         set_settings(&json!({ "api_key": "" })).unwrap();
+        assert_eq!(get_settings(&json!({}))["has_key"], false);
+        // review SE-4: a new base URL forgets the key; the same one (or with a key) keeps it
+        set_settings(&json!({ "base_url": "https://a.example/v1", "api_key": "sk-a" })).unwrap();
+        set_settings(&json!({ "base_url": "https://a.example/v1/" })).unwrap();
+        assert_eq!(get_settings(&json!({}))["has_key"], true);
+        set_settings(&json!({ "base_url": "https://b.example/v1" })).unwrap();
         assert_eq!(get_settings(&json!({}))["has_key"], false);
         #[cfg(unix)]
         {

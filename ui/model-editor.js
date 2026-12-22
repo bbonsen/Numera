@@ -2416,7 +2416,11 @@
     }
     const info = el("div", { class: "info" }, box, "");
     call("check_model", { model: st.model }).then(
-      (r) => { info.textContent = `${r.blocks} blocks after flattening · ${r.states} continuous + ${r.discrete_states} discrete states · ${r.zero_crossings} zero crossings`;
+      (r) => {
+        // a structural check: init code and parameter expressions are evaluated only when the model runs
+        info.textContent = r.states === undefined ? `${r.blocks} blocks after flattening`
+          : `${r.blocks} blocks after flattening · ${r.states} continuous + ${r.discrete_states} discrete states · ${r.zero_crossings} zero crossings`;
+        if (r.estimated?.length) el("div", { class: "muted" }, info, `${r.states === undefined ? "States" : "Counts are estimates"}: init code and parameter expressions run only when you simulate.`);
         if (r.target) el("div", {}, info, r.target);
         for (const line of (r.target_error || "").split("\n").filter(Boolean)) el("div", { class: "err" }, info, `Firmware: ${line}`);
       },
@@ -3856,6 +3860,7 @@
       try { await call("simulate_model_stop", { job: st.job }); } catch (e) { /* already finished */ }
       return;
     }
+    if (!(await allowRun(st))) return;
     let job;
     const model = st.model;
     const rt = realtime.on ? { speed: realtime.speed, until_stopped: realtime.forever } : null;
@@ -3984,6 +3989,7 @@
   }
 
   async function codegen() {
+    if (!(await allowRun(st))) return;
     try {
       st.code = await call("codegen_model", { model: st.model });
       st.codeError = null;
@@ -3999,7 +4005,7 @@
     let dir;
     if (window.__TAURI__) dir = await window.__TAURI__.dialog.open({ directory: true, multiple: false });
     else dir = prompt("Folder to write the C files to:", `${(st.model.name || "model").replace(/\W/g, "_")}_c`);
-    if (!dir) return;
+    if (!dir || !(await allowRun(st))) return;
     try {
       await call("codegen_model", { model: st.model, dir });
       toast(`Wrote ${st.code.files.length} files to ${dir}`);
@@ -4019,6 +4025,7 @@
       st.linError = "Mark linearization points first: select a wire and pick input, output or loop under Linearization point.";
       return renderResults();
     }
+    if (!(await allowRun(st))) return;
     st.linError = null;
     st.lin = { busy: true };
     renderResults();
@@ -4359,11 +4366,12 @@
   }
 
   // ------------------------------------------------------------ open / close
-  function show(model, path) {
+  function show(model, path, trust = null) {
     if (!st.root) build();
     stopJob();
     st.model = model;
     st.path = path;
+    st.trust = trust; // { trusted: false, reason } for a file from elsewhere: it runs nothing until trusted
     st.stack = [];
     st.sel = null;
     st.undo = [];
@@ -4386,7 +4394,7 @@
   const tabs = [{ s: null }];
   let cur = 0;
   let followGen = 0;
-  const TAB_KEYS = [...new Set(["model", "path", "dirty", "stack", "chart", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted"])];
+  const TAB_KEYS = [...new Set(["model", "path", "trust", "dirty", "stack", "chart", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted"])];
   /** An untouched new diagram, which the next one opened replaces. */
   const pristine = () => !st.dirty && !st.path && !st.undo?.length;
   function captureTab() {
@@ -4461,8 +4469,9 @@
         return true;
       }
       if (st.model && !pristine()) pushTab();
-      show(r.model, r.path);
+      show(r.model, r.path, r.trust);
       addRecent(r.path);
+      if (r.trust?.trusted === false) toast(`Opened a model from outside your folders (${r.trust.reason}). Nothing in it runs until you simulate it and trust it.`);
       // a library that is missing: the model still opens, from the copies it holds
       if (r.warnings?.length) toast(r.warnings.length > 2 ? `${r.warnings.slice(0, 2).join("\n")}\n… and ${r.warnings.length - 2} more` : r.warnings.join("\n"), true);
       return true;
@@ -4528,13 +4537,13 @@
   function drop() {
     tabs.splice(0, tabs.length, { s: null });
     cur = 0;
-    st.model = st.path = st.job = st.live = st.tune = null;
+    st.model = st.path = st.trust = st.job = st.live = st.tune = null;
     st.dirty = false;
     if (st.root) hide();
   }
 
   // ------------------------------------------------------------ moving to another window
-  const MOVED = ["model", "path", "dirty", "stack", "chart", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "lin", "linError", "linSet"];
+  const MOVED = ["model", "path", "trust", "dirty", "stack", "chart", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "lin", "linError", "linSet"];
 
   /** Everything the editor needs to go on in another window. */
   function stateNow() {
@@ -4835,8 +4844,8 @@
     exportState, stateNow, importState, resume,
     /** The diagram alone, without undo steps and results: what a lost window leaves behind. */
     copy: () => ({
-      model: st.model, path: st.path, dirty: st.dirty, stack: [], undo: [], redo: [], codeTab: 0, resultTab: "plots", resultsShown: false,
-      others: tabs.map((t, i) => (i === cur || !t.s ? null : { model: t.s.model, path: t.s.path, dirty: t.s.dirty, stack: [], undo: [], redo: [] })).filter(Boolean),
+      model: st.model, path: st.path, trust: st.trust, dirty: st.dirty, stack: [], undo: [], redo: [], codeTab: 0, resultTab: "plots", resultsShown: false,
+      others: tabs.map((t, i) => (i === cur || !t.s ? null : { model: t.s.model, path: t.s.path, trust: t.s.trust, dirty: t.s.dirty, stack: [], undo: [], redo: [] })).filter(Boolean),
     }),
     info: () => (st.model ? { name: fileName(), path: st.path, dirty: st.dirty || tabs.some((t, i) => i !== cur && t.s?.dirty), tabs: tabs.length } : null),
     isModelPath: (p) => MODEL_PATH.test(p || ""),

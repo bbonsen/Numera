@@ -193,6 +193,10 @@ const ModelView = (() => {
     isSplit: () => split,
     /** The diagram's name while it is in a window of its own, else null. */
     awayName: () => (away ? away.name || "the block diagram" : null),
+    /** Whether the diagram in its own window has unsaved changes. */
+    awayDirty: () => !!away?.dirty,
+    /** The latest copy of the diagram in its own window (for recovery copies). */
+    awayCopy: () => away?.copy || null,
     open: (path) => start(() => ed.open(path), "open", path),
     create: () => start(() => ed.create(), "create"),
     // `from` is the window where the key was pressed

@@ -36,6 +36,17 @@ run's summary page. When a platform's secrets are set but an artifact comes out 
 notarized, that step fails, so a broken certificate never produces a release that looks signed
 but isn't.
 
+**Requiring signing.** Once every certificate is in place, set the repository variable
+`SIGNING_REQUIRED` to `true` (Settings → Secrets and variables → Actions → Variables, or
+`gh variable set SIGNING_REQUIRED --body true`). From then on a release started by pushing a
+tag stops before building anything when the macOS (certificate and notarization), Windows or GPG
+secrets are missing, so a release can no longer come out unsigned by accident. A manual run of
+the workflow may still build unsigned, as a dry run.
+
+**Hardening.** The workflow's actions are pinned by commit (Dependabot proposes updates), the
+GitHub token reaches only the steps that create or upload the release, and release jobs restore
+no build cache.
+
 ## 1. Getting the certificates
 
 ### macOS: Apple Developer Program

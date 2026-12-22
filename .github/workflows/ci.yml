@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Third-party actions are pinned by commit (review GR-1); this workflow only reads the code.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -34,11 +38,16 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: KaTeX for the app's pages and exports
+        run: |
+          npm ci
+          npm run vendor
       - name: Arm compiler (firmware projects)
         if: runner.os == 'Linux'
         run: |
@@ -47,10 +56,10 @@ jobs:
           echo NUMERA_REQUIRE_ARM=1 >> "$GITHUB_ENV"
       - name: Tests
         # every failure at once, not only the first test binary's
-        run: cargo test --workspace --exclude numera-app --no-fail-fast
+        run: cargo test --workspace --exclude numera-app --no-fail-fast --locked
       - name: Clippy
         if: runner.os == 'Linux'
-        run: cargo clippy --workspace --exclude numera-app --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude numera-app --all-targets --locked -- -D warnings
       - name: UI tests
         if: runner.os == 'Linux'
         # Node 24 takes files or globs, not a folder
@@ -60,14 +69,48 @@ jobs:
     name: Desktop app builds
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Tauri system libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check the app
-        run: cargo clippy -p numera-app -- -D warnings
+        run: cargo clippy -p numera-app --locked -- -D warnings
+
+  # The desktop app built (not packaged) on every system for pull requests (review GR-5), so a
+  # change that breaks the macOS or Windows build shows before a release.
+  app-build:
+    name: Desktop app (${{ matrix.os }})
+    if: github.event_name != 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Tauri system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: app-build
+      - name: Build the app
+        shell: bash
+        run: |
+          npm ci
+          npm run vendor
+          npx tauri build --no-bundle -- --locked

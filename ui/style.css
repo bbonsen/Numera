@@ -422,6 +422,8 @@ body.figure-window { display: flex; flex-direction: column; height: 100vh; }
 .nm-lines td { padding: 3px 6px 3px 0; }
 .nm-lines td.name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nm-lines input[type="number"] { width: 64px; }
+.nm-dialog .unsaved-list { margin: 0; padding-left: 20px; max-height: 40vh; overflow: auto; }
+.nm-dialog form > p { margin: 0; }
 .nm-dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .export-dialog { width: min(400px, 94vw); }
 .export-dialog legend { padding: 0; margin-bottom: 2px; font-weight: 600; }
@@ -651,6 +653,7 @@ button.icon-btn.primary:hover { background: var(--accent); color: #fff; filter: 
 .chat-diff .add { background: color-mix(in srgb, #2fa65a 18%, transparent); }
 .chat-diff .del { background: color-mix(in srgb, #e5484d 16%, transparent); }
 .chat-diff .gap { color: var(--muted); font-style: italic; }
+.chat-run-label { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
 .chat-run-code { margin: 4px 0; padding: 6px 8px; max-height: 220px; overflow: auto; border-radius: 6px; background: var(--code-bg); font: calc(var(--code-size) - 1.5px) var(--mono); }
 .chat-run-code code { background: none; padding: 0; white-space: pre; }
 .chat-edit-status details pre { white-space: pre-wrap; max-height: 220px; overflow: auto; margin: 4px 0 0; padding: 6px 8px; border-radius: 6px; background: var(--code-bg); color: var(--fg, inherit); font: calc(var(--code-size) - 1.5px) var(--mono); }

@@ -80,6 +80,8 @@ folder has notebooks, scripts and models to start from.
 - **Questions, ideas and help:** join the [Numera Discord](https://discord.gg/GsVyBTpZK), or open an
   [issue](https://github.com/bbonsen/Numera/issues).
 - **Tests:** `cargo test` (this also compiles the generated C and compares it with the simulation).
+- **Contributing and security:** [CONTRIBUTING.md](CONTRIBUTING.md); report vulnerabilities
+  privately as described in [SECURITY.md](SECURITY.md).
 
 ## Disclaimer
 

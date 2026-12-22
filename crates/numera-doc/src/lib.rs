@@ -17,6 +17,21 @@ pub mod odt;
 pub mod pdf;
 pub mod xref;
 
+/// The link target if it is safe to follow: `http`, `https`, `mailto` or a relative link
+/// (`results.csv`, `#fig:step`). Anything else (`javascript:`, `file:`, `data:`, …) is dropped.
+/// Notebooks come from anywhere, and their links end up in the app, in HTML and in PDFs.
+pub fn safe_url(url: &str) -> Option<&str> {
+    let u = url.trim();
+    let end = u.find(['/', '?', '#']).unwrap_or(u.len());
+    match u[..end].find(':') {
+        None => Some(u),
+        Some(i) => {
+            let scheme = u[..i].to_ascii_lowercase();
+            matches!(scheme.as_str(), "http" | "https" | "mailto").then_some(u)
+        }
+    }
+}
+
 pub use bib::Bibliography;
 pub use front::{Meta, Template};
 
@@ -354,7 +369,8 @@ impl Document {
                 inl.push(match r {
                     bib::Run::Plain(t) => Inline::Text(t),
                     bib::Run::Italic(t) => Inline::Emph(vec![Inline::Text(t)]),
-                    bib::Run::Link(u) => Inline::Link { url: u.clone(), children: vec![Inline::Text(u)] },
+                    bib::Run::Link(u) if safe_url(&u).is_some() => Inline::Link { url: u.clone(), children: vec![Inline::Text(u)] },
+                    bib::Run::Link(u) => Inline::Text(u),
                 });
             }
             out.push(Block::Para(inl));
@@ -753,7 +769,13 @@ impl<'p> Builder<'p> {
             Event::Start(Tag::Emphasis) => Inline::Emph(self.inlines(it, TagEnd::Emphasis)),
             Event::Start(Tag::Strong) => Inline::Strong(self.inlines(it, TagEnd::Strong)),
             Event::Start(Tag::Strikethrough) => Inline::Strike(self.inlines(it, TagEnd::Strikethrough)),
-            Event::Start(Tag::Link { dest_url, .. }) => Inline::Link { url: dest_url.to_string(), children: self.inlines(it, TagEnd::Link) },
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                let children = self.inlines(it, TagEnd::Link);
+                match safe_url(&dest_url) {
+                    Some(u) => Inline::Link { url: u.to_string(), children },
+                    None => Inline::Emph(children), // shown, but not a link
+                }
+            }
             Event::Start(Tag::Image { dest_url, .. }) => {
                 let inl = self.inlines(it, TagEnd::Image);
                 out.push(Piece::Image { url: dest_url.to_string(), alt: plain_text(&inl), inl });

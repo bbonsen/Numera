@@ -11,6 +11,19 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+include!(concat!(env!("OUT_DIR"), "/ui_files.rs"));
+
+/// A file of the page: from the folder given with `--ui`, or else from the binary.
+fn ui_file(dir: Option<&Path>, rel: &Path) -> Option<std::borrow::Cow<'static, [u8]>> {
+    match dir {
+        Some(d) => std::fs::read(d.join(rel)).ok().map(Into::into),
+        None => {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            UI.iter().find(|(p, _)| *p == rel).map(|(_, b)| (*b).into())
+        }
+    }
+}
+
 fn content_type(p: &Path) -> &'static str {
     match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "html" => "text/html; charset=utf-8",
@@ -26,10 +39,23 @@ fn content_type(p: &Path) -> &'static str {
     }
 }
 
+/// The desktop app's content security policy (`tauri.conf.json`), sent here too: no script
+/// but the app's own, so a link or text in a notebook from elsewhere cannot run code that
+/// reaches the kernel (review SE-2).
+fn csp() -> &'static str {
+    static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CSP.get_or_init(|| {
+        let conf: Json = serde_json::from_str(include_str!("../../numera-app/tauri.conf.json")).unwrap_or_default();
+        conf["app"]["security"]["csp"].as_str().unwrap_or("default-src 'self'; script-src 'self'").to_string()
+    })
+}
+
 fn respond(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
+    // no Referer: the page address holds the session token
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {}\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        body.len(),
+        csp()
     );
     let _ = s.write_all(head.as_bytes());
     let _ = s.write_all(body);
@@ -73,18 +99,19 @@ fn spawn_kernel() -> (std::sync::mpsc::Sender<Request>, Arc<AtomicBool>) {
 }
 
 struct Server {
-    ui_dir: PathBuf,
+    /// `--ui`: serve this folder instead of the page built into the binary
+    ui_dir: Option<PathBuf>,
     token: String,
     allowed_hosts: [String; 2],
     kernel: Mutex<std::sync::mpsc::Sender<Request>>,
     interrupt: Arc<AtomicBool>,
 }
 
-pub fn serve(port: u16, ui_dir: PathBuf) -> Result<(), String> {
-    if !ui_dir.join("index.html").exists() {
-        return Err(format!("UI files not found in {}", ui_dir.display()));
+pub fn serve(port: u16, ui_dir: Option<PathBuf>) -> Result<(), String> {
+    if ui_file(ui_dir.as_deref(), Path::new("index.html")).is_none() {
+        return Err(format!("UI files not found in {}", ui_dir.as_deref().unwrap_or(Path::new("the program")).display()));
     }
-    if !ui_dir.join("vendor/katex/katex.min.js").exists() {
+    if ui_file(ui_dir.as_deref(), Path::new("vendor/katex/katex.min.js")).is_none() {
         eprintln!("note: math rendering needs KaTeX — run `npm install && npm run vendor` in the repository");
     }
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on port {port}: {e}"))?;
@@ -174,10 +201,9 @@ impl Server {
         if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
             return respond(&mut stream, "400 Bad Request", "text/plain", b"bad path");
         }
-        let file = self.ui_dir.join(rel);
-        match std::fs::read(&file) {
-            Ok(bytes) => respond(&mut stream, "200 OK", content_type(&file), &bytes),
-            Err(_) => respond(&mut stream, "404 Not Found", "text/plain", b"not found"),
+        match ui_file(self.ui_dir.as_deref(), rel) {
+            Some(bytes) => respond(&mut stream, "200 OK", content_type(rel), &bytes),
+            None => respond(&mut stream, "404 Not Found", "text/plain", b"not found"),
         }
     }
 }

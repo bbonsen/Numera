@@ -6,6 +6,8 @@
 pub mod ai;
 pub mod figures;
 pub mod serial;
+pub mod recovery;
+pub mod trust;
 pub mod tuning;
 
 use numera_core::notebook::{is_script_path, values, parse_cells, parse_script, serialize_cells, serialize_script, Cell};
@@ -239,6 +241,17 @@ pub fn render_markdown_refs(md: &str, refs: Option<&numera_doc::xref::Refs>) -> 
     let opts = Options::ENABLE_MATH | Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_TASKLISTS;
     let events = Parser::new_ext(md, opts).map(|e| match e {
         Event::Html(t) | Event::InlineHtml(t) => Event::Text(t),
+        // only http(s), mailto and relative links (review SE-2): a notebook may come from anywhere
+        Event::Start(pulldown_cmark::Tag::Link { link_type, dest_url, title, id }) => {
+            let dest_url = numera_doc::safe_url(&dest_url).map_or_else(|| "".into(), |u| u.to_string().into());
+            Event::Start(pulldown_cmark::Tag::Link { link_type, dest_url, title, id })
+        }
+        Event::Start(pulldown_cmark::Tag::Image { link_type, dest_url, title, id }) => {
+            // pasted pictures too: an image cannot run script
+            let picture = dest_url.trim_start().to_ascii_lowercase().starts_with("data:image/");
+            let dest_url = if picture { dest_url } else { numera_doc::safe_url(&dest_url).map_or_else(|| "".into(), |u| u.to_string().into()) };
+            Event::Start(pulldown_cmark::Tag::Image { link_type, dest_url, title, id })
+        }
         e => e,
     });
     let mut out = String::new();
@@ -436,6 +449,36 @@ fn render_text_cell(text: &str, pinned: Option<&serde_json::Map<String, Json>>, 
     let (baked, _) = values::substitute_with(text, values::Mode::Export, &mut latex_of);
     let problems: Vec<Json> = problems.iter().map(|p| json!({ "name": p.name, "message": p.message })).collect();
     json!({ "html": html, "text": baked, "problems": problems, "values": used })
+}
+
+/// KaTeX (ui/vendor/katex, the copy the app uses) as a `<style>` with its fonts as data URLs
+/// and a `<script>`, for exported web pages.
+#[cfg(katex_vendored)]
+fn katex_inline() -> String {
+    macro_rules! fonts {
+        ($($name:literal),*) => { [$(($name, include_bytes!(concat!("../../../ui/vendor/katex/fonts/", $name, ".woff2")) as &[u8])),*] };
+    }
+    const FONTS: [(&str, &[u8]); 20] = fonts!(
+        "KaTeX_AMS-Regular", "KaTeX_Caligraphic-Bold", "KaTeX_Caligraphic-Regular", "KaTeX_Fraktur-Bold", "KaTeX_Fraktur-Regular",
+        "KaTeX_Main-Bold", "KaTeX_Main-BoldItalic", "KaTeX_Main-Italic", "KaTeX_Main-Regular", "KaTeX_Math-BoldItalic",
+        "KaTeX_Math-Italic", "KaTeX_SansSerif-Bold", "KaTeX_SansSerif-Italic", "KaTeX_SansSerif-Regular", "KaTeX_Script-Regular",
+        "KaTeX_Size1-Regular", "KaTeX_Size2-Regular", "KaTeX_Size3-Regular", "KaTeX_Size4-Regular", "KaTeX_Typewriter-Regular"
+    );
+    let mut css = include_str!("../../../ui/vendor/katex/katex.min.css").to_string();
+    for (name, bytes) in FONTS {
+        // the woff2 file, inline; the woff and ttf fallbacks are left out (every current browser reads woff2)
+        let all = format!("url(fonts/{name}.woff2) format(\"woff2\"),url(fonts/{name}.woff) format(\"woff\"),url(fonts/{name}.ttf) format(\"truetype\")");
+        css = css.replace(&all, &format!("url(data:font/woff2;base64,{}) format(\"woff2\")", figures::base64(bytes)));
+    }
+    let js = include_str!("../../../ui/vendor/katex/katex.min.js").replace("</script", "<\\/script");
+    format!("<style>{css}</style>\n<script>{js}</script>\n")
+}
+
+/// A build without `npm run vendor` (a fresh clone): KaTeX from a CDN, at the version the app
+/// is made with. Release builds run `npm run vendor` and embed it instead.
+#[cfg(not(katex_vendored))]
+fn katex_inline() -> String {
+    "<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/katex@0.16.47/dist/katex.min.css\">\n<script defer src=\"https://cdn.jsdelivr.net/npm/katex@0.16.47/dist/katex.min.js\"></script>\n".into()
 }
 
 /// The absolute form of a model document path; a block of a single-file library keeps its `#block`.
@@ -669,9 +712,7 @@ pub fn export_html_with(title: &str, cells: &[Json]) -> Result<String, String> {
         r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>{title}</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16/dist/katex.min.css">
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16/dist/katex.min.js"></script>
-<style>
+{katex}<style>
 body {{ font: 17px/1.6 Georgia, "Times New Roman", serif; max-width: 46rem; margin: 3rem auto; padding: 0 1.25rem; color: #1f2328; }}
 h1, h2, h3 {{ font-family: system-ui, sans-serif; line-height: 1.25; }}
 pre {{ font: 13.5px/1.5 ui-monospace, Menlo, Consolas, monospace; padding: .75rem 1rem; border-radius: 6px; overflow-x: auto; }}
@@ -695,7 +736,9 @@ document.addEventListener("DOMContentLoaded", () => {{
 </script>
 </body></html>
 "#,
-        title = esc(title)
+        title = esc(title),
+        // the app's own KaTeX inside the page (review SE-5): no outside server, works offline
+        katex = if body.contains("class=\"math") { katex_inline() } else { String::new() },
     ))
 }
 
@@ -776,7 +819,7 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             }
             // library blocks: refresh their copies; a missing library leaves the copy in use
             let warnings = if lib::uses_libraries(&model) { lib::link(&mut model, &lib::Libraries::for_model(Path::new(&path).parent())) } else { Vec::new() };
-            Ok(json!({ "path": path, "model": model, "warnings": warnings }))
+            Ok(json!({ "path": path, "model": model, "warnings": warnings, "trust": trust::status(&path) }))
         }
         "save_model" => {
             let path = str_arg(args, "path")?;
@@ -836,8 +879,20 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             })
             .collect()),
         "check_model" => {
-            let model = model_arg(args, it)?;
-            let c = numera_sim::Compiled::new(&model)?;
+            // runs nothing from the model (it may be a file from anywhere), unless `evaluate`
+            // asks for its init code and parameter expressions (the app does for trusted files)
+            let (model, guessed) = if args.get("evaluate").and_then(Json::as_bool).unwrap_or(false) {
+                (model_arg(args, it)?, Vec::new())
+            } else {
+                let base = args.get("path").and_then(Json::as_str).filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent());
+                numera_sim::prepare_model_structure(raw_model(args)?, base)?
+            };
+            let c = match numera_sim::Compiled::new(&model) {
+                Ok(c) => c,
+                // parameters taken as 1 may not fit together: report what is known
+                Err(_) if !guessed.is_empty() => return Ok(json!({ "blocks": model.blocks.len(), "estimated": guessed, "buses": [], "bus_elements": [] })),
+                Err(e) => return Err(e),
+            };
             // what stands in the way of firmware does not stop a simulation
             let (target, target_error) = match numera_sim::firmware::check(&model) {
                 Ok(t) => (t, None),
@@ -863,6 +918,8 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
                     .collect::<Vec<_>>(),
                 // every element of every bus (nested ones as "a.b"), for bus selectors
                 "bus_elements": bus_elements,
+                // parameters not evaluated (taken as 1): the counts above are estimates
+                "estimated": guessed,
             }))
         }
         "simulate_model" => {
@@ -1184,19 +1241,27 @@ impl Kernel {
                 let cells = args.get("cells").and_then(Json::as_array).ok_or("`cells` must be an array")?;
                 Ok(refs_json(&scan_cells(cells)))
             }
+            // files from elsewhere run nothing until trusted (trust.rs)
+            "file_trust" => Ok(trust::status(str_arg(args, "path")?)),
+            "trust_file" => trust::trust(str_arg(args, "path")?),
+            // copies of unsaved work (recovery.rs)
+            "recovery_save" => recovery::save(args),
+            "recovery_list" => Ok(recovery::list()),
+            "recovery_drop" => recovery::drop(args),
             "list_dir" => list_dir(args.get("path").and_then(Json::as_str), args.get("show_hidden").and_then(Json::as_bool).unwrap_or(false)),
             "open_notebook" => {
                 let path = str_arg(args, "path")?;
                 let text = std::fs::read_to_string(path).map_err(|e| format!("cannot open {path}: {e}"))?;
                 let path = absolute(path);
                 enter_folder_of(&path);
+                let trust = trust::status(&path);
                 if is_c_path(&path) {
                     // C source (e.g. from Generate C): the whole text in one cell, kept as it is
-                    return Ok(json!({ "path": path, "cells": [{ "kind": "code", "source": text }], "format": "c" }));
+                    return Ok(json!({ "path": path, "cells": [{ "kind": "code", "source": text }], "format": "c", "trust": trust }));
                 }
                 let script = is_script_path(&path);
                 let cells = if script { parse_script(&text) } else { parse_cells(&text) };
-                Ok(json!({ "path": path, "cells": cells_to_json(&cells), "format": if script { "script" } else { "notebook" } }))
+                Ok(json!({ "path": path, "cells": cells_to_json(&cells), "format": if script { "script" } else { "notebook" }, "trust": trust }))
             }
             "save_notebook" => {
                 let path = str_arg(args, "path")?;
@@ -1712,6 +1777,10 @@ mod tests {
         k.handle("export_html", &json!({ "path": p.to_str().unwrap(), "cells": cells })).unwrap();
         let html = std::fs::read_to_string(&p).unwrap();
         assert!(html.contains("K is <span class=\"math math-inline\">0.25</span>; {{nope}}"), "{html}");
+        // review SE-5: KaTeX inside the page, nothing from a CDN (in builds that have it vendored)
+        #[cfg(katex_vendored)]
+        assert!(!html.contains("cdn.jsdelivr") && !html.contains("url(fonts/") && html.contains("data:font/woff2;base64,") && html.contains("katex"));
+        assert!(!export_html_with("t", &[json!({ "kind": "markdown", "source": "no math" })]).unwrap().contains("@font-face"), "no KaTeX without math");
         let p2 = p.with_extension("pdf");
         k.handle("export_document", &json!({ "path": p2.to_str().unwrap(), "cells": cells })).unwrap();
         let _ = (std::fs::remove_file(p), std::fs::remove_file(p2));
@@ -1899,6 +1968,50 @@ mod tests {
         assert_eq!(again["model"]["name"], "spring");
         assert!(again["path"].as_str().unwrap().ends_with("kit.nlib#spring"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review SE-2: only http(s), mailto and relative links survive in rendered text.
+    #[test]
+    fn markdown_links_are_sanitised() {
+        let html = render_markdown("[a](javascript:alert(1)) [b](JavaScript:x) [c](https://example.org/x) [d](mailto:a@b.c) [e](data.csv) [f](#fig:x) [g](file:///etc/passwd) [h](vbscript:x) ![p](data:image/png;base64,AAAA) ![q](javascript:x)");
+        assert!(!html.to_lowercase().contains("javascript:") && !html.contains("file:") && !html.contains("vbscript:"), "{html}");
+        for ok in ["href=\"https://example.org/x\"", "href=\"mailto:a@b.c\"", "href=\"data.csv\"", "href=\"#fig:x\"", "src=\"data:image/png;base64,AAAA\""] {
+            assert!(html.contains(ok), "{ok} missing in {html}");
+        }
+        assert!(numera_doc::safe_url("a:b/c").is_none() && numera_doc::safe_url("dir/a:b").is_some());
+    }
+
+    /// Review SE-1: opening (checking) a model runs nothing from it.
+    #[test]
+    fn check_model_runs_nothing_from_the_model() {
+        let mut k = Kernel::new();
+        let out = std::env::temp_dir().join(format!("numera_se1_{}.csv", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let init = format!("K = 2; t = table('a', [1; 2]); writetable(t, '{}');", out.display());
+        let model = json!({
+            "name": "m", "init": init, "t_end": 1, "dt": 0.01,
+            "blocks": [
+                { "id": "u", "type": "step", "time": 0, "after": "-(1e1 / 5) + 3" },
+                { "id": "g", "type": "gain", "k": "K" },
+                { "id": "p", "type": "transfer_fn", "num": [1], "den": "[1 3 2]" },
+                { "id": "f", "type": "gain", "k": "writetable(table(1), 'x.csv')" },
+            ],
+            "connections": [["u", "g"], ["g", "p"], ["p", "f"]],
+        });
+        let info = k.handle("check_model", &json!({ "model": model })).unwrap();
+        assert!(!out.exists(), "init code ran on check_model");
+        assert!(!std::path::Path::new("x.csv").exists(), "a parameter expression ran on check_model");
+        assert_eq!(info["states"], 2, "plain numbers are still evaluated: {info}");
+        let est: Vec<&str> = info["estimated"].as_array().unwrap().iter().filter_map(Json::as_str).collect();
+        assert_eq!(est, ["init", "g: k", "f: k"]);
+        assert!(k.interp.get_var("K").is_none(), "nothing reaches the workspace");
+        // asked to evaluate (a trusted file), init runs
+        let mut trusted = model.clone();
+        trusted["blocks"].as_array_mut().unwrap().pop(); // without the block that writes x.csv
+        trusted["connections"].as_array_mut().unwrap().pop();
+        k.handle("check_model", &json!({ "model": trusted, "evaluate": true })).unwrap();
+        assert!(out.exists());
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]
