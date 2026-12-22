@@ -25,6 +25,10 @@ pub fn solve(eq: &Expr, x: &Expr) -> Result<Vec<Expr>, String> {
             Ok(vec![])
         };
     }
+    // a side that cannot take the other's value (`sqrt(x) == -1`): no solution
+    if crate::conditions::domain_of(eq, x).is_none() {
+        return Ok(vec![]);
+    }
     let (n, d) = numden(&cancel(&e));
     let sols = match coeffs(&n, x) {
         Some(c) => solve_poly_coeffs(&c, x)?,

@@ -496,7 +496,9 @@ pub fn factor_upoly(p: &UPoly) -> (Num, Vec<(UPoly, usize)>) {
     for (f, m) in &fs {
         lc = lc.mul(f.lc().powi(*m as i64));
     }
-    fs.sort_by_key(|f| f.0.deg());
+    // by degree; linear factors by their root, smallest first
+    let root = |f: &UPoly| if f.deg() == 1 { f.0[0].div(&f.0[1]).neg().to_f64() } else { 0.0 };
+    fs.sort_by(|a, b| a.0.deg().cmp(&b.0.deg()).then(root(&a.0).total_cmp(&root(&b.0))));
     (p.lc().div(lc), fs)
 }
 

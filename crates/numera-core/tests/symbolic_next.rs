@@ -153,3 +153,20 @@ fn factoring_with_coefficients_beyond_machine_words() {
         "-(123456789012345*x^3 - 987654321098765*x*y^2 - 7)*(123456789012345*x^2*y + 98765432109876*y^3 + 1)"
     );
 }
+
+#[test]
+fn conditions_from_the_domain_of_inverse_functions() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms x a");
+    let cond = |it: &mut Interpreter, eq: &str| shown(it, &format!("[s, p, c] = solve({eq}, x, 'ReturnConditions', true); c")).trim_start_matches("c = ").trim_end().to_string();
+    assert_eq!(cond(&mut it, "sqrt(x) == a"), "0 <= real(a)");
+    assert_eq!(cond(&mut it, "sqrt(x + 1) == a - 2"), "2 <= real(a)");
+    assert_eq!(cond(&mut it, "log(x) == a"), "-pi < imag(a) & imag(a) <= pi");
+    assert_eq!(cond(&mut it, "acos(x) == a"), "0 <= real(a) & real(a) <= pi");
+    assert_eq!(cond(&mut it, "sqrt(x) == 4"), "symtrue");
+    // a condition that fails: no solution, with or without ReturnConditions
+    assert_eq!(ans(&mut it, "solve(sqrt(x) == -1, x)"), "[](0×0 sym)");
+    shown(&mut it, "syms b real");
+    assert_eq!(cond(&mut it, "sqrt(x) == b"), "0 <= b");
+    assert_eq!(cond(&mut it, "log(x) == b"), "symtrue");
+}
