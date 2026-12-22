@@ -195,3 +195,117 @@ fn mistakes_are_found_before_reading() {
     assert!(shown.contains("Nothing is read yet"), "{shown}");
     let _ = std::fs::remove_file(&p);
 }
+
+#[test]
+fn sort_tail_join_and_indexing_match_memory() {
+    let p = temp("steps5.csv");
+    write_csv(&p, None);
+    let mut it = interp();
+    eval(&mut it, &format!("p = \"{p}\"; L = lazytable(p, \"ReadSize\", 64); T = readtable(p); lim = 700;"));
+    let check = |it: &mut Interpreter, lazy: &str, mem: &str| {
+        eval(it, &format!("A = gather({lazy}); B = {mem};"));
+        same(&table(it, "A"), &table(it, "B"));
+    };
+    // sortrows then head: only the top rows are kept while reading
+    check(&mut it, "head(sortrows(L, \"qty\", \"descend\"), 25)", "head(sortrows(T, \"qty\", \"descend\"), 25)");
+    // ties keep the file order, as the stable sort in memory does
+    check(&mut it, "head(sortrows(L, \"region\"), 300)", "head(sortrows(T, \"region\"), 300)");
+    check(&mut it, "sortrows(where(L, @(T) T.qty > 8), [\"region\" \"price\"], \"descend\")", "sortrows(T(T.qty > 8, :), \"region, price\", \"descend\")");
+    check(&mut it, "sortrows(L, [2 -3])", "sortrows(T, [2 -3])");
+    // tail keeps the last rows
+    check(&mut it, "tail(where(L, @(T) T.region == \"east\"), 15)", "tail(T(T.region == \"east\", :), 15)");
+    check(&mut it, "head(tail(L, 100), 3)", "head(tail(T, 100), 3)");
+    // joins with a table in memory, each chunk as it is read
+    eval(&mut it, "R = table(\"region\", [\"north\"; \"south\"; \"east\"], \"code\", [1; 2; 3] * unit(\"km\"));");
+    check(&mut it, "innerjoin(L, R, \"region\")", "innerjoin(T, R, \"region\")");
+    check(&mut it, "join(where(L, @(T) T.id < 50), R)", "join(T(T.id < 50, :), R)");
+    eval(&mut it, "J = gather(join(L, R)); u = unitof(J.code); E = gather(where(join(L, R), @(T) T.id < 0)); ue = unitof(E.code);");
+    assert_eq!(text(&it, "u"), "km", "a joined column keeps its unit");
+    assert_eq!(text(&it, "ue"), "km", "an empty result keeps the unit too");
+    // indexing like a table: a condition on L itself becomes a filter step
+    check(&mut it, "L(L.price > 300 & L.region == \"north\", [\"id\" \"qty\"])", "T(T.price > 300 & T.region == \"north\", [\"id\" \"qty\"])");
+    check(&mut it, "L(L.price > lim, :)", "T(T.price > lim, :)");
+    check(&mut it, "L(1:10, :)", "T(1:10, :)");
+    check(&mut it, "L(:, [1 3])", "T(:, [1 3])");
+    check(&mut it, "L(:, {'qty', 'id'})", "T(:, [\"qty\" \"id\"])");
+    eval(&mut it, "M = L(L.price > lim, :); c = class(M); n = height(M); e = explain(head(sortrows(join(M, R), \"price\"), 4));");
+    assert_eq!(text(&it, "c"), "lazytable");
+    assert_eq!(num(&it, "n"), 300.0);
+    let e = text(&it, "e");
+    assert!(e.contains("filtered and joined as it is read"), "{e}");
+    assert!(e.contains("only the first 4 rows in sorted order are kept"), "{e}");
+    eval(&mut it, "e = explain(tail(L, 9));");
+    assert!(text(&it, "e").contains("only the last 9 rows are kept while reading"));
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn csv_skips_unused_fields() {
+    // an unused column with quoted delimiters, line breaks and text: never parsed
+    let p = temp("notes.csv");
+    let mut s = String::from("id,note,price\n");
+    for i in 0..300 {
+        s.push_str(&format!("{i},\"a, \"\"b\"\"\nc {i}\",{}.25\n", i * 2));
+    }
+    std::fs::write(&p, &s).unwrap();
+    let mut it = interp();
+    eval(&mut it, &format!("p = \"{p}\"; L = lazytable(p, \"ReadSize\", 50); T = readtable(p); A = gather(where(select(L, \"price id\"), @(T) T.id > 100)); B = T(T.id > 100, [\"price\" \"id\"]); e = explain(select(L, \"price\")); N = gather(select(L, \"note\")); C = T(:, \"note\");"));
+    same(&table(&it, "A"), &table(&it, "B"));
+    same(&table(&it, "N"), &table(&it, "C"));
+    assert!(text(&it, "e").contains("parse columns price (1 of 3; the other fields of each line are skipped)"), "{}", text(&it, "e"));
+    // a row with a missing field is still an error
+    std::fs::write(&p, "a,b,c\n1,2,3\n4,5\n").unwrap();
+    let mut it = interp();
+    let err = it.eval(&format!("x = gather(select(lazytable(\"{p}\"), \"a\"));")).unwrap_err();
+    assert!(format!("{err:?}").contains("2 fields but the header has 3"), "{err:?}");
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn parquet_tail_and_joins_plan() {
+    let p = temp("steps5.parquet");
+    write_parquet(&p);
+    let mut it = interp();
+    eval(&mut it, &format!("p = \"{p}\"; L = lazytable(p, \"ReadSize\", 64); T = parquetread(p);"));
+    // a tail reads only the last row groups (100 rows each)
+    eval(&mut it, "A = gather(tail(L, 150)); B = tail(T, 150); e = explain(tail(select(L, \"id\"), 150)); n = height(tail(L, 150));");
+    same(&table(&it, "A"), &table(&it, "B"));
+    assert!(text(&it, "e").contains("read the last 2 of 10 row groups"), "{}", text(&it, "e"));
+    assert_eq!(num(&it, "n"), 150.0);
+    // a filter after a tail cannot skip groups by its own test, and still reads the tail right
+    eval(&mut it, "A = gather(where(tail(L, 150), @(T) T.price < 900)); n = height(A);");
+    assert_eq!(num(&it, "n"), 50.0);
+    // a filter on a file column after a join still skips row groups
+    eval(&mut it, "R = table(\"region\", [\"north\"; \"south\"; \"east\"; \"west\"], \"qty\", [1000; 0; 0; 0]); e = explain(where(join(L, R, \"region\"), @(T) T.price < 150));");
+    assert!(text(&it, "e").contains("read 2 of 10 row groups"), "{}", text(&it, "e"));
+    // but not one on a joined column that shares a name with a dropped file column
+    eval(&mut it, "J = gather(where(join(select(L, [\"id\" \"region\"]), R), @(T) T.qty > 500)); n = height(J); e = explain(where(join(select(L, [\"id\" \"region\"]), R), @(T) T.qty > 500));");
+    assert_eq!(num(&it, "n"), 250.0);
+    assert!(!text(&it, "e").contains("row groups"), "{}", text(&it, "e"));
+    // top rows by sorting, on Parquet
+    eval(&mut it, "A = gather(L(L.region == \"west\", :)); B = T(T.region == \"west\", :); C = gather(head(sortrows(L, \"qty\", \"descend\"), 12)); D = head(sortrows(T, \"qty\", \"descend\"), 12);");
+    same(&table(&it, "A"), &table(&it, "B"));
+    same(&table(&it, "C"), &table(&it, "D"));
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn indexing_mistakes() {
+    let p = temp("mistakes5.csv");
+    write_csv(&p, None);
+    let mut it = interp();
+    eval(&mut it, &format!("L = lazytable(\"{p}\");"));
+    for (src, msg) in [
+        ("x = L(L.nope > 1, :);", "no column `nope`"),
+        ("x = L(3:5, :);", "the rows of a lazy table"),
+        ("x = L(logical([1 0 1]), :);", "no rows to mask yet"),
+        ("x = L(:, 9);", "there is no column 9"),
+        ("x = L(1);", "rows and columns"),
+        ("x = join(L, L);", "only one side of a join can be lazy"),
+        ("x = sortrows(L, \"nope\");", "no column `nope`"),
+    ] {
+        let err = it.eval(src).unwrap_err();
+        assert!(format!("{err:?}").contains(msg), "{src}: {err:?}");
+    }
+    let _ = std::fs::remove_file(&p);
+}

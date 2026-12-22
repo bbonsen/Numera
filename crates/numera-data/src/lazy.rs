@@ -44,7 +44,9 @@ fn names_of(v: &Value) -> Result<Vec<String>> {
 /// A file read in chunks.
 enum Source {
     Parquet(parquet::arrow::arrow_reader::ParquetRecordBatchReader),
-    Csv { lines: std::io::Lines<BufReader<File>>, header: String, delim: char, done: bool },
+    /// `keep`: when only some columns are selected, the fields to keep (by position) and
+    /// the header written for them; the other fields of each line are never parsed.
+    Csv { lines: std::io::Lines<BufReader<File>>, header: String, delim: char, done: bool, keep: Option<(Vec<usize>, usize)> },
 }
 
 /// Chunks of a CSV or Parquet file, with only the `select`ed columns (all when None).
@@ -96,7 +98,19 @@ impl Chunks {
             };
             let header = header.strip_prefix('\u{feff}').unwrap_or(&header).to_string();
             let delim = numera_core::data::csv::detect_delimiter(&header);
-            Source::Csv { lines, header, delim, done: false }
+            // with a selection, cut each line down to the selected fields before parsing
+            let mut header = header;
+            let mut keep = None;
+            if let Some(sel) = &select {
+                let names = numera_core::data::csv::parse(&format!("{header}\n"), Some(delim))?.names;
+                let idx = sel.iter().map(|c| names.iter().position(|n| n == c).ok_or_else(|| missing(c, &names))).collect::<Result<Vec<_>>>()?;
+                let mut fields = idx.clone();
+                fields.sort_unstable();
+                fields.dedup();
+                header = fields.iter().map(|&k| names[k].as_str()).collect::<Vec<_>>().join(&delim.to_string());
+                keep = Some((fields, names.len()));
+            }
+            Source::Csv { lines, header, delim, done: false, keep }
         };
         Ok(Chunks { src, size, select, path: path.to_path_buf() })
     }
@@ -111,7 +125,7 @@ impl Chunks {
                     from_batches(&b.schema(), &[b])?
                 }
             },
-            Source::Csv { lines, header, delim, done } => {
+            Source::Csv { lines, header, delim, done, keep } => {
                 if *done {
                     return Ok(None);
                 }
@@ -119,6 +133,7 @@ impl Chunks {
                 block.push_str(header);
                 block.push('\n');
                 let (mut rows, mut open_quote) = (0, false);
+                let mut record = String::new();
                 while rows < self.size || open_quote {
                     match lines.next() {
                         None => {
@@ -134,13 +149,33 @@ impl Chunks {
                             if l.matches('"').count() % 2 == 1 {
                                 open_quote = !open_quote;
                             }
-                            block.push_str(&l);
-                            block.push('\n');
+                            match keep {
+                                None => {
+                                    block.push_str(&l);
+                                    block.push('\n');
+                                }
+                                Some((fields, n)) => {
+                                    if !record.is_empty() {
+                                        record.push('\n');
+                                    }
+                                    record.push_str(&l);
+                                    if !open_quote {
+                                        cut_fields(&record, *delim, fields, *n, &mut block)?;
+                                        block.push('\n');
+                                        record.clear();
+                                    }
+                                }
+                            }
                             if !open_quote {
                                 rows += 1;
                             }
                         }
                     }
+                }
+                if !record.is_empty() {
+                    // a quote left open at the end of the file: let the parser report it
+                    block.push_str(&record);
+                    block.push('\n');
                 }
                 if rows == 0 {
                     return Ok(None);
@@ -156,6 +191,37 @@ impl Chunks {
             }
         }
     }
+}
+
+/// Append the fields at positions `keep` (sorted) of a CSV record to `out`, as they are,
+/// quotes and all. The record must have `n` fields.
+fn cut_fields(record: &str, delim: char, keep: &[usize], n: usize, out: &mut String) -> Result<()> {
+    let (b, d) = (record.as_bytes(), delim as u8);
+    let (mut field, mut start, mut quoted, mut next) = (0, 0, false, 0);
+    let mut first = true;
+    for k in 0..=b.len() {
+        let end = k == b.len();
+        if !end && b[k] == b'"' {
+            quoted = !quoted;
+        }
+        if end || (b[k] == d && !quoted) {
+            if keep.get(next) == Some(&field) {
+                if !first {
+                    out.push(delim);
+                }
+                first = false;
+                out.push_str(&record[start..k]);
+                next += 1;
+            }
+            field += 1;
+            start = k + 1;
+        }
+    }
+    if field != n {
+        return Err(Error::msg(format!("a row has {field} fields but the header has {n} columns"))
+            .hint(format!("check for a stray delimiter or missing quotes; the delimiter used was {delim:?}")));
+    }
+    Ok(())
 }
 
 fn missing(name: &str, fields: &[String]) -> Error {

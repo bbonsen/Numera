@@ -2,14 +2,16 @@
 //! its result is needed.
 //!
 //! `L = lazytable("sales.parquet")` reads nothing but the column names. `where`, `select`,
-//! `head` and `groupsummary` on a lazy table add a step to its plan and return a new lazy
-//! table; `gather(L)` (or `height(L)`) runs the plan. `explain(L)` shows what will be read.
+//! `head`, `tail`, `sortrows`, `groupsummary`, `join`/`innerjoin` with a table in memory,
+//! and indexing (`L(L.price > 100, ["id" "price"])`, `L(1:10, :)`) add a step to its plan
+//! and return a new lazy table; `gather(L)` (or `height(L)`) runs the plan. `explain(L)`
+//! shows what will be read.
 //!
 //! The planner works on the steps before it reads:
 //! - **Columns**: only the columns the result and the steps need are read. A row filter such
 //!   as `@(T) T.price > 100` is looked into: it uses `price` only. A filter that uses `T` in
 //!   another way (`height(T)`, `T(:, 1)`) needs every column. Parquet files then read only
-//!   those columns from disk; CSV files drop the others as each chunk is parsed.
+//!   those columns from disk; CSV files cut the other fields out of each line unparsed.
 //! - **Row groups** (Parquet): comparisons of a column with a constant in a filter
 //!   (`T.price > 100 & T.region == "north"`) are checked against each row group's minimum
 //!   and maximum; row groups where they cannot hold are not read.
@@ -18,8 +20,14 @@
 //! - **Groups**: `groupsummary` adds each chunk into running sums, counts, minima and
 //!   maxima per group, so only one row per group is held (`median` keeps the values of its
 //!   columns). The result is the same table `groupsummary` gives on the whole file.
+//! - **Joins** with a table in memory run on each chunk as it is read, like filters.
+//! - **Sorting and tails**: `sortrows` followed by `head(…, n)` keeps only the first n rows
+//!   in sorted order while reading; `tail(…, n)` keeps only the last n rows, and on a
+//!   Parquet file with nothing but column selections before it reads only the last row
+//!   groups. A `sortrows` alone keeps every row and sorts them at the end.
 //!
-//! Steps after a `groupsummary` work on its (small) result in memory.
+//! `groupsummary`, `sortrows` and `tail` need every row before they give any: the steps
+//! after the first of them work on what was kept, in memory.
 
 use crate::lazy::Chunks;
 use numera_core::data::{Column, Table};
@@ -96,6 +104,19 @@ enum Step {
     Select(Vec<String>),
     Head(usize),
     Group { by: Vec<String>, methods: Vec<String>, data: Vec<String> },
+    /// `sortrows`: (column, descending) keys.
+    Sort(Vec<(String, bool)>),
+    Tail(usize),
+    /// Join with a table in memory on the key columns; `left` keeps unmatched rows.
+    Join { right: Rc<Table>, keys: Vec<String>, left: bool },
+}
+
+impl Step {
+    /// A step that needs every row before it can give any: the plan reads up to it, and
+    /// runs it and the steps after it on what was kept.
+    fn barrier(&self) -> bool {
+        matches!(self, Step::Group { .. } | Step::Sort(_) | Step::Tail(_))
+    }
 }
 
 /// The columns of a lazy table at some step: names, and which are numbers.
@@ -131,6 +152,20 @@ struct Plan {
     groups: Option<(Vec<usize>, usize)>,
     /// The predicates the row groups were checked against.
     preds: Vec<Pred>,
+    /// Row groups were chosen to hold the last this many rows (a tail).
+    last: Option<usize>,
+}
+
+/// Where the rows that come through the streamed steps go.
+enum Sink {
+    /// Kept (or counted).
+    All,
+    /// Grouped as they come.
+    Group(Box<Agg>),
+    /// `sortrows` then `head`: only the first n rows in that order are kept.
+    Top(Vec<(String, bool)>, usize),
+    /// `tail`: only the last n rows are kept.
+    Last(usize),
 }
 
 fn method_list(s: &str) -> Vec<String> {
@@ -168,7 +203,19 @@ impl LazyTable {
         let mut s = self.file.clone();
         for step in &self.steps[..n] {
             s = match step {
-                Step::Where { .. } | Step::Head(_) => s,
+                Step::Where { .. } | Step::Head(_) | Step::Tail(_) | Step::Sort(_) => s,
+                Step::Join { right, keys, .. } => {
+                    let mut s = s;
+                    for (c, name) in right.names.iter().enumerate() {
+                        if keys.contains(name) {
+                            continue;
+                        }
+                        let n = if s.names.contains(name) { format!("{name}_right") } else { name.clone() };
+                        s.names.push(n);
+                        s.numeric.push(matches!(right.cols[c], Column::Num(_)));
+                    }
+                    s
+                }
                 Step::Select(cols) => {
                     let idx: Vec<usize> = cols.iter().filter_map(|c| s.index(c).ok()).collect();
                     Schema { names: idx.iter().map(|&i| s.names[i].clone()).collect(), numeric: idx.iter().map(|&i| s.numeric[i]).collect() }
@@ -195,9 +242,37 @@ impl LazyTable {
         self.schema_at(self.steps.len())
     }
 
-    /// Steps that run while reading, and the index of the first `groupsummary` (or the end).
+    /// The steps before this index run on each chunk as it is read: those before the first
+    /// step that needs every row (or all of them).
     fn split(&self) -> usize {
-        self.steps.iter().position(|s| matches!(s, Step::Group { .. })).unwrap_or(self.steps.len())
+        self.steps.iter().position(Step::barrier).unwrap_or(self.steps.len())
+    }
+
+    /// How the rows that come through the streamed steps are kept, and how many steps after
+    /// them that takes care of.
+    fn sink(&self) -> (Sink, usize) {
+        let g = self.split();
+        match (self.steps.get(g), self.steps.get(g + 1)) {
+            (None, _) => (Sink::All, 0),
+            (Some(Step::Group { by, methods, data }), _) => (Sink::Group(Box::new(Agg::new(by, methods, data))), 1),
+            (Some(Step::Sort(keys)), Some(Step::Head(n))) => (Sink::Top(keys.clone(), *n), 2),
+            (Some(Step::Sort(_)), _) => (Sink::All, 0),
+            (Some(Step::Tail(n)), _) => (Sink::Last(*n), 1),
+            (Some(_), _) => (Sink::All, 0),
+        }
+    }
+
+    /// The units of the result's columns that come from tables joined in.
+    fn units(&self) -> std::collections::BTreeMap<String, numera_core::units::Unit> {
+        let mut out = std::collections::BTreeMap::new();
+        for step in &self.steps {
+            if let Step::Join { right, .. } = step {
+                out.extend(right.units.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        let names = self.schema().names;
+        out.retain(|k, _| names.contains(k));
+        out
     }
 
     fn plan(&self) -> Result<Plan> {
@@ -206,7 +281,13 @@ impl LazyTable {
         for (k, step) in self.steps.iter().enumerate().rev() {
             let before = self.schema_at(k);
             need = match step {
-                Step::Head(_) | Step::Select(_) => need,
+                Step::Head(_) | Step::Select(_) | Step::Tail(_) => need,
+                Step::Sort(keys) => need.map(|mut n| {
+                    n.extend(keys.iter().map(|k| k.0.clone()));
+                    n
+                }),
+                // the joined table's columns come from memory; the keys come from the file
+                Step::Join { keys, .. } => need.map(|n| n.into_iter().filter(|c| before.names.contains(c)).chain(keys.iter().cloned()).collect()),
                 Step::Where { uses: Some(u), .. } => need.map(|mut n| {
                     n.extend(u.iter().cloned());
                     n
@@ -217,17 +298,63 @@ impl LazyTable {
         }
         let need = need.unwrap_or_default();
         let read = if need.len() < self.file.names.len() { Some(self.file.names.iter().filter(|n| need.contains(*n)).cloned().collect()) } else { None };
-        // row groups: the predicates of filters that come before any head or groupsummary
+        // row groups: the predicates of filters that come before any step that counts rows
+        // (head, tail, groupsummary), on columns that still hold the file's values
         let mut preds = Vec::new();
-        for step in &self.steps {
+        let mut file_cols: Vec<String> = self.file.names.clone();
+        for (k, step) in self.steps.iter().enumerate() {
             match step {
-                Step::Where { preds: p, .. } => preds.extend(p.iter().cloned()),
-                Step::Select(_) => {}
-                Step::Head(_) | Step::Group { .. } => break,
+                Step::Where { preds: p, .. } => preds.extend(p.iter().filter(|p| file_cols.contains(&p.col)).cloned()),
+                Step::Select(_) | Step::Sort(_) => {}
+                Step::Join { .. } => {
+                    let before = self.schema_at(k).names;
+                    file_cols.retain(|c| before.contains(c));
+                }
+                Step::Head(_) | Step::Tail(_) | Step::Group { .. } => break,
             }
         }
-        let groups = if self.parquet && !preds.is_empty() { Some(self.row_groups(&preds)?) } else { None };
-        Ok(Plan { read, groups, preds })
+        let mut last = None;
+        let groups = if !self.parquet {
+            None
+        } else if !preds.is_empty() {
+            Some(self.row_groups(&preds)?)
+        } else if let Some(n) = self.tail_rows() {
+            // a tail of the file itself: only the last row groups that hold its rows
+            let (rows, total) = self.group_rows()?;
+            let mut keep = Vec::new();
+            let mut have = 0;
+            for g in (0..rows.len()).rev() {
+                if have >= n {
+                    break;
+                }
+                have += rows[g];
+                keep.push(g);
+            }
+            keep.reverse();
+            last = Some(n);
+            Some((keep, total))
+        } else {
+            None
+        };
+        Ok(Plan { read, groups, preds, last })
+    }
+
+    /// n when the plan is a `tail(n)` of the file's rows: only selections come before it.
+    fn tail_rows(&self) -> Option<usize> {
+        let g = self.split();
+        match self.steps.get(g) {
+            Some(Step::Tail(n)) if self.steps[..g].iter().all(|s| matches!(s, Step::Select(_))) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// The rows in each Parquet row group, and the number of groups.
+    fn group_rows(&self) -> Result<(Vec<usize>, usize)> {
+        let file = File::open(&self.path).map_err(|e| Error::msg(format!("cannot open \"{}\": {e}", self.path.display())))?;
+        let b = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| crate::io_err("not a readable Parquet file", e))?;
+        let rows: Vec<usize> = b.metadata().row_groups().iter().map(|g| g.num_rows().max(0) as usize).collect();
+        let n = rows.len();
+        Ok((rows, n))
     }
 
     /// The row groups where every predicate may hold, by their statistics.
@@ -286,39 +413,47 @@ impl LazyTable {
         let plan = self.plan()?;
         let g = self.split();
         let (stream, rest) = self.steps.split_at(g);
+        let (mut sink, used) = self.sink();
+        let count_only = count_only && rest.is_empty();
         let select = if self.parquet { None } else { plan.read.clone() };
         let mut chunks = crate::lazy::Chunks::open_groups(&self.path, self.size, plan.read.as_deref(), select, plan.groups.map(|(k, _)| k))?;
         let mut seen = vec![0usize; stream.len()];
         let mut out: Option<Table> = None;
         let mut count = 0;
-        let mut agg = match rest.first() {
-            Some(Step::Group { by, methods, data }) => Some(Agg::new(by, methods, data)),
-            _ => None,
-        };
         while let Some(mut t) = chunks.next_chunk()? {
             numera_core::interrupt::check()?;
             let mut full = false;
             for (k, step) in stream.iter().enumerate() {
                 t = match step {
-                    Step::Where { f, .. } => filter(it, f, t)?,
-                    Step::Select(cols) => select_cols(&t, cols)?,
                     Step::Head(n) => {
                         let t = t.head(n - seen[k]);
                         seen[k] += t.nrows();
                         full |= seen[k] >= *n;
                         t
                     }
-                    Step::Group { .. } => unreachable!("the stream ends before the first groupsummary"),
+                    step => apply(it, step, t)?,
                 };
             }
-            if let Some(a) = &mut agg {
-                a.add(&t)?;
-            } else if count_only {
-                count += t.nrows();
-            } else {
-                match &mut out {
-                    None => out = Some(t),
-                    Some(o) => crate::lazy::append(o, t)?,
+            match &mut sink {
+                Sink::Group(a) => a.add(&t)?,
+                Sink::All if count_only => count += t.nrows(),
+                sink => {
+                    match &mut out {
+                        None => out = Some(t),
+                        Some(o) => crate::lazy::append(o, t)?,
+                    }
+                    // keep only what the sink needs
+                    match sink {
+                        Sink::Top(keys, n) => {
+                            let o = out.take().expect("just set");
+                            out = Some(sort_rows(&o, keys)?.head(*n));
+                        }
+                        Sink::Last(n) => {
+                            let o = out.take().expect("just set");
+                            out = Some(o.tail(*n));
+                        }
+                        _ => {}
+                    }
                 }
             }
             // a full head lets nothing more through: stop reading
@@ -326,29 +461,23 @@ impl LazyTable {
                 break;
             }
         }
-        let Some(agg) = agg else {
-            if count_only {
-                return Ok((None, count));
-            }
-            let t = out.unwrap_or_else(|| {
-                let s = self.schema();
+        if count_only {
+            return Ok((None, count));
+        }
+        let mut t = match sink {
+            Sink::Group(a) => a.finish()?,
+            _ => out.unwrap_or_else(|| {
+                let s = self.schema_at(g);
                 Table { names: s.names.clone(), cols: s.names.iter().map(|_| Column::Num(vec![])).collect(), units: Default::default() }
-            });
-            return Ok((Some(t), 0));
+            }),
         };
-        // after the groupsummary: the rest in memory
-        let mut t = agg.finish()?;
-        for step in &rest[1..] {
-            t = match step {
-                Step::Where { f, .. } => filter(it, f, t)?,
-                Step::Select(cols) => select_cols(&t, cols)?,
-                Step::Head(n) => t.head(*n),
-                Step::Group { by, methods, data } => {
-                    let b: Vec<usize> = by.iter().map(|c| t.col_index(c)).collect::<Result<_>>()?;
-                    let d: Vec<usize> = data.iter().map(|c| t.col_index(c)).collect::<Result<_>>()?;
-                    t.group_summary(&b, methods, &d)?
-                }
-            };
+        // the steps after the first that needs every row: on what was kept, in memory
+        for step in &rest[used..] {
+            t = apply(it, step, t)?;
+        }
+        // an empty result still carries the units of joined columns
+        if t.nrows() == 0 {
+            t.units = self.units();
         }
         let n = t.nrows();
         Ok((Some(t), n))
@@ -356,11 +485,11 @@ impl LazyTable {
 
     fn height(&self, it: &mut Interpreter) -> Result<usize> {
         // without filters or groups a Parquet file knows its height
-        if self.parquet && self.steps.iter().all(|s| matches!(s, Step::Select(_) | Step::Head(_))) {
+        if self.parquet && self.steps.iter().all(|s| matches!(s, Step::Select(_) | Step::Head(_) | Step::Tail(_))) {
             let file = File::open(&self.path).map_err(|e| Error::msg(format!("cannot open \"{}\": {e}", self.path.display())))?;
             let b = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| crate::io_err("not a readable Parquet file", e))?;
             let rows: i64 = b.metadata().row_groups().iter().map(|g| g.num_rows()).sum();
-            let heads = self.steps.iter().filter_map(|s| if let Step::Head(n) = s { Some(*n) } else { None });
+            let heads = self.steps.iter().filter_map(|s| if let Step::Head(n) | Step::Tail(n) = s { Some(*n) } else { None });
             return Ok(heads.fold(rows.max(0) as usize, usize::min));
         }
         Ok(self.run(it, true)?.1)
@@ -371,6 +500,14 @@ impl LazyTable {
             Step::Where { f, .. } => format!("where {}", func_text(f)),
             Step::Select(c) => format!("select {}", c.join(", ")),
             Step::Head(n) => format!("head {n}"),
+            Step::Tail(n) => format!("tail {n}"),
+            Step::Sort(keys) => {
+                let k: Vec<String> = keys.iter().map(|(c, d)| if *d { format!("{c} (descending)") } else { c.clone() }).collect();
+                format!("sortrows by {}", k.join(", "))
+            }
+            Step::Join { right, keys, left } => {
+                format!("{} with a {}×{} table on {}", if *left { "join" } else { "innerjoin" }, right.nrows(), right.ncols(), keys.join(", "))
+            }
             Step::Group { by, methods, data } => {
                 let m: Vec<&str> = methods.iter().map(String::as_str).filter(|m| *m != "count").collect();
                 if m.is_empty() || data.is_empty() {
@@ -399,29 +536,48 @@ impl LazyTable {
         s.push_str("plan:\n");
         match &plan.read {
             Some(r) if self.parquet => s.push_str(&format!("  read columns {} ({} of {})\n", r.join(", "), r.len(), self.file.names.len())),
-            // a CSV file is parsed line by line in any case; the other columns are dropped at once
-            Some(r) => s.push_str(&format!("  keep columns {} ({} of {}; the others are dropped as each chunk is parsed)\n", r.join(", "), r.len(), self.file.names.len())),
+            // a CSV file is read line by line in any case; the other fields are cut out unparsed
+            Some(r) => s.push_str(&format!("  parse columns {} ({} of {}; the other fields of each line are skipped)\n", r.join(", "), r.len(), self.file.names.len())),
             None => s.push_str(&format!("  read all {} columns\n", self.file.names.len())),
         }
         if let Some((keep, total)) = &plan.groups {
-            let p: Vec<String> = plan.preds.iter().map(Pred::text).collect();
-            s.push_str(&format!("  read {} of {} row groups (the others cannot hold {})\n", keep.len(), total, p.join(" and ")));
+            match plan.last {
+                Some(n) => s.push_str(&format!("  read the last {} of {} row groups (they hold the last {n} rows)\n", keep.len(), total)),
+                None => {
+                    let p: Vec<String> = plan.preds.iter().map(Pred::text).collect();
+                    s.push_str(&format!("  read {} of {} row groups (the others cannot hold {})\n", keep.len(), total, p.join(" and ")));
+                }
+            }
         }
         let g = self.split();
         s.push_str(&format!("  a chunk of {} rows at a time", self.size));
         let stream = &self.steps[..g];
+        let mut doing = Vec::new();
         if stream.iter().any(|s| matches!(s, Step::Where { .. })) {
-            s.push_str(", filtered as it is read");
+            doing.push("filtered");
+        }
+        if stream.iter().any(|s| matches!(s, Step::Join { .. })) {
+            doing.push("joined");
+        }
+        if !doing.is_empty() {
+            s.push_str(&format!(", {} as it is read", doing.join(" and ")));
         }
         s.push('\n');
         if let Some(n) = stream.iter().find_map(|s| if let Step::Head(n) = s { Some(*n) } else { None }) {
             s.push_str(&format!("  stop reading after {n} rows\n"));
         }
-        if g < self.steps.len() {
-            s.push_str("  group while reading: only one row per group is kept\n");
-            if g + 1 < self.steps.len() {
-                s.push_str(&format!("  then steps {} to {} on the groups, in memory\n", g + 2, self.steps.len()));
-            }
+        let (sink, used) = self.sink();
+        match sink {
+            Sink::Group(_) => s.push_str("  group while reading: only one row per group is kept\n"),
+            Sink::Top(_, n) => s.push_str(&format!("  sort while reading: only the first {n} rows in sorted order are kept\n")),
+            Sink::Last(n) => s.push_str(&format!("  only the last {n} rows are kept while reading\n")),
+            Sink::All if g < self.steps.len() => s.push_str("  every row that comes through is kept\n"),
+            Sink::All => {}
+        }
+        let from = g + used;
+        if from < self.steps.len() {
+            let what = if from + 1 == self.steps.len() { format!("step {}", from + 1) } else { format!("steps {} to {}", from + 1, self.steps.len()) };
+            s.push_str(&format!("  then {what} on what was kept, in memory\n"));
         }
         Ok(s)
     }
@@ -453,8 +609,62 @@ impl Object for LazyTable {
             _ => None,
         }
     }
+    fn index(&self, _: &mut Interpreter, args: Vec<Value>) -> Option<Result<Value>> {
+        Some(self.index_steps(args).map(object_val))
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+impl LazyTable {
+    /// `L(rows, cols)` as steps: rows `L.x > 1` (a filter), `1:n` (a head) or `:`; columns by
+    /// name, by number or `:`.
+    fn index_steps(&self, args: Vec<Value>) -> Result<LazyTable> {
+        let hint = "e.g. L(L.price > 100, :), L(1:10, :) or L(:, [\"price\" \"region\"])";
+        let [rows, cols] = <[Value; 2]>::try_from(args).map_err(|_| Error::msg("index a lazy table with rows and columns: L(rows, cols)").hint(hint))?;
+        let colon = |v: &Value| matches!(v, Value::Str(s) | Value::Char(s) if s == ":");
+        let mut l = self.clone();
+        match &rows {
+            v if colon(v) => {}
+            Value::Func(f) => l = l.where_step(f.clone())?,
+            Value::Num(m) if m.data.iter().enumerate().all(|(k, &x)| x == (k + 1) as f64) => l.steps.push(Step::Head(m.numel())),
+            Value::Bool(_) => {
+                return Err(Error::msg("a lazy table has no rows to mask yet").hint("write the condition with the lazy table itself, as in L(L.price > 100, :), and it becomes a step"))
+            }
+            _ => return Err(Error::msg("the rows of a lazy table are a condition on it, 1:n, or :").hint(hint)),
+        }
+        if !colon(&cols) {
+            let s = l.schema();
+            let names = match &cols {
+                Value::Num(m) => m
+                    .data
+                    .iter()
+                    .map(|&x| match s.names.get((x as usize).wrapping_sub(1)) {
+                        Some(n) if x.fract() == 0.0 => Ok(n.clone()),
+                        _ => Err(Error::msg(format!("there is no column {} (the lazy table has {})", numera_core::value::fmt_num(x), s.names.len()))),
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                Value::Bool(m) if m.numel() == s.names.len() => (0..m.numel()).filter(|&k| m.data[k] != 0.0).map(|k| s.names[k].clone()).collect(),
+                v => names_of(v)?,
+            };
+            for c in &names {
+                s.index(c)?;
+            }
+            l.steps.push(Step::Select(names));
+        }
+        Ok(l)
+    }
+
+    fn where_step(&self, f: Rc<Function>) -> Result<LazyTable> {
+        let (uses, preds) = analyse(&f);
+        if let Some(u) = &uses {
+            let s = self.schema();
+            for c in u {
+                s.index(c)?;
+            }
+        }
+        Ok(self.with(Step::Where { f, uses, preds }))
     }
 }
 
@@ -572,6 +782,28 @@ fn filter(it: &mut Interpreter, f: &Function, t: Table) -> Result<Table> {
     }
     let idx: Vec<usize> = m.data.iter().enumerate().filter(|(_, v)| **v != 0.0 && !v.is_nan()).map(|(k, _)| k).collect();
     Ok(t.take_rows(&idx))
+}
+
+/// One step on a table in memory.
+fn apply(it: &mut Interpreter, step: &Step, t: Table) -> Result<Table> {
+    Ok(match step {
+        Step::Where { f, .. } => filter(it, f, t)?,
+        Step::Select(cols) => select_cols(&t, cols)?,
+        Step::Head(n) => t.head(*n),
+        Step::Tail(n) => t.tail(*n),
+        Step::Sort(keys) => sort_rows(&t, keys)?,
+        Step::Join { right, keys, left } => t.join(right, keys, *left)?,
+        Step::Group { by, methods, data } => {
+            let b: Vec<usize> = by.iter().map(|c| t.col_index(c)).collect::<Result<_>>()?;
+            let d: Vec<usize> = data.iter().map(|c| t.col_index(c)).collect::<Result<_>>()?;
+            t.group_summary(&b, methods, &d)?
+        }
+    })
+}
+
+fn sort_rows(t: &Table, keys: &[(String, bool)]) -> Result<Table> {
+    let k = keys.iter().map(|(c, d)| Ok((t.col_index(c)?, *d))).collect::<Result<Vec<_>>>()?;
+    Ok(t.sort_by(&k))
 }
 
 fn select_cols(t: &Table, cols: &[String]) -> Result<Table> {
@@ -756,6 +988,20 @@ impl Agg {
     }
 }
 
+/// The n of head(L, n) and tail(L, n) (5 when left out).
+fn row_count(v: Option<&Value>) -> Result<usize> {
+    match v {
+        Some(v) => {
+            let x = v.as_scalar()?;
+            if x < 0.0 || x.fract() != 0.0 {
+                return Err(Error::msg("the row count must be a non-negative whole number"));
+            }
+            Ok(x as usize)
+        }
+        None => Ok(5),
+    }
+}
+
 fn lazy_arg(v: Option<&Value>) -> Option<LazyTable> {
     v.and_then(object_ref::<LazyTable>)
 }
@@ -812,16 +1058,7 @@ pub fn register(it: &mut Interpreter) {
                 _ => return Err(Error::msg("give a row filter: where(L, @(T) T.price > 100)")),
             };
             match (lazy_arg(a.first()), a.first()) {
-                (Some(l), _) => {
-                    let (uses, preds) = analyse(&f);
-                    if let Some(u) = &uses {
-                        let s = l.schema();
-                        for c in u {
-                            s.index(c)?;
-                        }
-                    }
-                    Ok(vec![object_val(l.with(Step::Where { f, uses, preds }))])
-                }
+                (Some(l), _) => Ok(vec![object_val(l.where_step(f)?)]),
                 (None, Some(Value::Table(t))) => Ok(vec![Value::Table(Rc::new(filter(it, &f, (**t).clone())?))]),
                 _ => Err(Error::msg("where takes a lazy table or a table")),
             }
@@ -857,19 +1094,72 @@ pub fn register(it: &mut Interpreter) {
         it.print(&s);
         Ok(vec![])
     });
-    extend(it, "head", "head(L, n) on a lazy table adds a step: reading stops after n rows", |_, l, a, _| {
-        let n = match a.get(1) {
-            Some(v) => {
-                let x = v.as_scalar()?;
-                if x < 0.0 || x.fract() != 0.0 {
-                    return Err(Error::msg("the row count must be a non-negative whole number"));
-                }
-                x as usize
-            }
-            None => 5,
-        };
-        Ok(vec![object_val(l.with(Step::Head(n)))])
+    extend(it, "head", "head(L, n) on a lazy table adds a step: reading stops after n rows", |_, l, a, _| Ok(vec![object_val(l.with(Step::Head(row_count(a.get(1))?)))]));
+    extend(it, "tail", "tail(L, n) on a lazy table adds a step: only the last n rows are kept while reading (a Parquet file reads only its last row groups)", |_, l, a, _| {
+        Ok(vec![object_val(l.with(Step::Tail(row_count(a.get(1))?)))])
     });
+    extend(it, "sortrows", "sortrows(L, \"col\") on a lazy table adds a step; followed by head(…, n) only the first n rows are kept while reading", |_, l, a, _| {
+        let s = l.schema();
+        let dir = |v: &Value| v.text().map(|t| t.to_lowercase()).filter(|t| t == "ascend" || t == "descend");
+        let mut rest = &a[1..];
+        let desc = match rest.last().and_then(dir) {
+            Some(d) => {
+                rest = &rest[..rest.len() - 1];
+                d == "descend"
+            }
+            None => false,
+        };
+        let names = match rest {
+            [] => s.names.clone(),
+            [Value::Num(m)] => {
+                // column numbers; a negative one sorts that column in descending order
+                let mut keys = Vec::new();
+                for &x in &m.data {
+                    let c = x.abs() as usize;
+                    if x.fract() != 0.0 || c == 0 || c > s.names.len() {
+                        return Err(Error::msg(format!("there is no column {} (the lazy table has {})", numera_core::value::fmt_num(x), s.names.len())));
+                    }
+                    keys.push((s.names[c - 1].clone(), desc != (x < 0.0)));
+                }
+                return Ok(vec![object_val(l.with(Step::Sort(keys)))]);
+            }
+            [v] => names_of(v)?,
+            _ => return Err(Error::msg("sortrows takes the columns, then \"ascend\" or \"descend\"").hint("e.g. sortrows(L, \"price\", \"descend\")")),
+        };
+        for c in &names {
+            s.index(c)?;
+        }
+        Ok(vec![object_val(l.with(Step::Sort(names.into_iter().map(|c| (c, desc)).collect())))])
+    });
+    for (name, left) in [("join", true), ("innerjoin", false)] {
+        let help = if left {
+            "join(L, T, \"key\") on a lazy table adds a step: each chunk is joined with the table T (in memory) as it is read"
+        } else {
+            "innerjoin(L, T, \"key\") on a lazy table adds a step: each chunk is joined with the table T (in memory) as it is read"
+        };
+        extend(it, name, help, move |_, l, a, _| {
+            let right = match a.get(1) {
+                Some(Value::Table(t)) => t.clone(),
+                Some(v) if lazy_arg(Some(v)).is_some() => {
+                    return Err(Error::msg("only one side of a join can be lazy").hint(format!("gather the smaller one first: {name}(L, gather(L2))")))
+                }
+                _ => return Err(Error::msg(format!("{name}(L, T) joins a lazy table with a table"))),
+            };
+            let s = l.schema();
+            let keys = match a.get(2) {
+                Some(v) => names_of(v)?,
+                None => s.names.iter().filter(|n| right.names.contains(n)).cloned().collect(),
+            };
+            if keys.is_empty() {
+                return Err(Error::msg("the tables share no column to join on").hint(format!("name the key: {name}(L, T, \"id\")")));
+            }
+            for k in &keys {
+                s.index(k)?;
+                right.col_index(k)?;
+            }
+            Ok(vec![object_val(l.with(Step::Join { right, keys, left }))])
+        });
+    }
     extend(it, "height", "height(L) of a lazy table runs its plan, counting rows (a Parquet file without filters is not read)", |it, l, _, _| {
         Ok(vec![Value::scalar(l.height(it)? as f64)])
     });

@@ -659,11 +659,24 @@ L = where(L, @(T) T.fare > 50 & T.zone == "airport");
 Q = groupsummary(L, "zone", "mean, max", "fare");
 explain(Q)                                      % what will be read, and what skipped
 S = gather(Q)                                   % now the file is read</pre>
-<p>A lazy table is a query over a CSV or Parquet file. <code>where</code>, <code>select</code>, <code>head</code> and
-<code>groupsummary</code> add steps without reading; <code>gather</code> runs them. Before reading, the plan reads only the
-columns the steps use (a filter written as <code>T.column</code> comparisons shows which), skips Parquet row groups whose
-minimum and maximum rule out a comparison with a constant, stops at <code>head</code>'s rows, and groups while reading,
-keeping one row per group. <code>height(L)</code> counts rows; <code>width(L)</code> and <code>colnames(L)</code> need no reading.</p>
+<p>A lazy table is a query over a CSV or Parquet file. <code>where</code>, <code>select</code>, <code>head</code>, <code>tail</code>,
+<code>sortrows</code>, <code>groupsummary</code>, and <code>join</code>/<code>innerjoin</code> with a table in memory add steps
+without reading; <code>gather</code> runs them. Before reading, the plan reads only the columns the steps use (a filter
+written as <code>T.column</code> comparisons shows which; in a CSV file the other fields of each line are skipped
+unparsed), skips Parquet row groups whose minimum and maximum rule out a comparison with a constant, stops at
+<code>head</code>'s rows, and groups while reading, keeping one row per group. <code>height(L)</code> counts rows;
+<code>width(L)</code> and <code>colnames(L)</code> need no reading.</p>
+<pre>L = lazytable("trips.parquet");
+A = L(L.fare > 50, ["zone" "fare"]);            % indexing like a table adds steps too
+top = gather(head(sortrows(A, "fare", "descend"), 10))   % keeps only 10 rows while reading
+Z = table("zone", ["airport"; "center"], "name", ["Airport"; "City center"]);
+J = gather(join(tail(L, 1000), Z, "zone"))      % the last 1000 trips, with the zone names</pre>
+<p><code>L(L.fare &gt; 50, :)</code> becomes a <code>where</code> step, <code>L(1:10, :)</code> a <code>head</code>, and
+<code>L(:, ["a" "b"])</code> a <code>select</code>. A join reads the file a chunk at a time and joins each chunk with the
+table, which stays in memory (only one side of a join can be lazy). <code>sortrows</code> followed by <code>head</code>
+keeps only the first rows in sorted order while reading; <code>tail</code> keeps only the last rows, and on a Parquet
+file reads only its last row groups. A <code>sortrows</code> without a <code>head</code> holds every row that comes
+through, as does any step after a <code>groupsummary</code>, <code>sortrows</code> or <code>tail</code>.</p>
 <h3>Dates and times</h3>
 <pre class="ex">t = datetime("2024-03-01 08:00") + hours(0:6:72);
 d = t(end) - t(1)          % a duration: 72:00:00
