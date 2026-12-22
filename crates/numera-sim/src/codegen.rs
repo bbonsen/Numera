@@ -115,51 +115,7 @@ fn lin(terms: impl Iterator<Item = (f64, String)>) -> String {
     if t.is_empty() { "0.0".into() } else { t.join(" + ") }
 }
 
-const HELPERS_LOOKUP: &str = r#"/* Lookup tables: region of x among the bounds B, then the table indices and weight in that
- * region (kind 0: linear, clipped; 1: linear, extrapolated; 2: nearest; 3: previous). */
-static int nm_region(double x, const real_t *B, int nb)
-{
-    int r = 0;
-    while (r < nb && x >= B[r]) ++r;
-    return r;
-}
-
-static void nm_weights(double x, const real_t *bp, int n, int kind, int r, int *j0, int *j1, real_t *w)
-{
-    int j;
-    if (kind == 0) {
-        if (r == 0) { *j0 = 0; *j1 = 0; *w = 0.0; return; }
-        if (r == n) { *j0 = n - 1; *j1 = n - 1; *w = 0.0; return; }
-        j = r - 1;
-    } else if (kind == 1) {
-        j = r;
-    } else {
-        *j0 = r; *j1 = r; *w = 0.0; return;
-    }
-    *j0 = j; *j1 = j + 1;
-    *w = (real_t)((x - bp[j]) / (bp[j + 1] - bp[j]));
-}
-
-static real_t nm_lookup1(double x, const real_t *bp, int n, const real_t *B, int nb, int kind, const real_t *T)
-{
-    int j0, j1;
-    real_t w;
-    nm_weights(x, bp, n, kind, nm_region(x, B, nb), &j0, &j1, &w);
-    return T[j0] + w * (T[j1] - T[j0]);
-}
-
-static real_t nm_lookup2(double xr, double xc, const real_t *rbp, int nr, const real_t *RB, int nrb,
-                         const real_t *cbp, int nc, const real_t *CB, int ncb, int kind, const real_t *T)
-{
-    int r0, r1, c0, c1;
-    real_t wr, wc, v0, v1;
-    nm_weights(xr, rbp, nr, kind, nm_region(xr, RB, nrb), &r0, &r1, &wr);
-    nm_weights(xc, cbp, nc, kind, nm_region(xc, CB, ncb), &c0, &c1, &wc);
-    v0 = T[r0 * nc + c0] + wc * (T[r0 * nc + c1] - T[r0 * nc + c0]);
-    v1 = T[r1 * nc + c0] + wc * (T[r1 * nc + c1] - T[r1 * nc + c0]);
-    return v0 + wr * (v1 - v0);
-}
-"#;
+const HELPERS_LOOKUP: &str = crate::lookup::C_LOOKUP;
 
 const HELPER_PULSE: &str = crate::sources::C_PULSE;
 
@@ -565,15 +521,18 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let _ = writeln!(s, "static real_t TD{i}[{}][{}];  /* {}: input samples */", c.width(i), delay_len(delay, model.dt), b.id);
         }
         if let BlockKind::Derivative { .. } = b.kind {
-            let _ = writeln!(s, "static double DTM{i}[{}];  /* {}: time of the last input (double, also on single-precision boards) */", c.width(i), b.id);
+            // time, the last input and the last slope in double, also on single-precision boards:
+            // the slope divides by a difference of times
+            let _ = writeln!(s, "static double DTM{i}[{w}], DMU{i}[{w}], DMD{i}[{w}];  /* {}: time, input and slope at the last step */", b.id, w = c.width(i));
         }
     }
     // lookup-table data
     for (i, b) in model.blocks.iter().enumerate() {
         let Some(axes) = c.axes.get(&i) else { continue };
         for (d, ax) in axes.iter().enumerate() {
-            let _ = writeln!(s, "static const real_t L{i}_bp{d}[] = {};  /* {} */", c_array(&ax.bp), b.id);
-            let _ = writeln!(s, "static const real_t L{i}_B{d}[] = {};", c_array(&ax.bounds));
+            // breakpoints in double, also on single-precision boards: they are compared with time
+            let _ = writeln!(s, "static const double L{i}_bp{d}[] = {};  /* {} */", c_array(&ax.bp), b.id);
+            let _ = writeln!(s, "static const double L{i}_B{d}[] = {};", c_array(&ax.bounds));
         }
         let flat: Vec<f64> = match &b.kind {
             BlockKind::Lookup1d { table, .. } => table.clone(),
@@ -1008,8 +967,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
                     c_num(initial.get(k))
                 ),
                 BlockKind::Derivative { .. } => {
-                    let j = od + 3 * k;
-                    format!("(isnan(DTM{i}[{k}]) ? 0.0 : (t > DTM{i}[{k}] ? ({u} - XD[{j}]) / (t - DTM{i}[{k}]) : XD[{d0}]))", d0 = j + 2, u = u(0, k))
+                    format!("(real_t)(isnan(DTM{i}[{k}]) ? 0.0 : (t > DTM{i}[{k}] ? ((double){u} - DMU{i}[{k}]) / (t - DTM{i}[{k}]) : DMD{i}[{k}]))", u = u(0, k))
                 }
                 BlockKind::TransportDelay { delay, initial } => format!(
                     "nm_delay(t - {}, TD{i}[{k}], {}, {up}_DT, {})",
@@ -1187,7 +1145,7 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
             let _ = writeln!(s, "    memset(TD{i}, 0, sizeof TD{i});");
         }
         if let BlockKind::Derivative { .. } = b.kind {
-            let _ = writeln!(s, "    {{ int j; for (j = 0; j < {}; ++j) DTM{i}[j] = NAN; }}", c.width(i));
+            let _ = writeln!(s, "    {{ int j; for (j = 0; j < {}; ++j) {{ DTM{i}[j] = NAN; DMU{i}[j] = 0.0; DMD{i}[j] = 0.0; }} }}", c.width(i));
         }
     }
     if !nets.is_empty() {
@@ -1292,12 +1250,10 @@ pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), 
         }
         if let BlockKind::Derivative { .. } = b.kind {
             for k in 0..c.width(i) {
-                let j = c.dstate_offset[i] + 3 * k;
                 let _ = writeln!(
                     s,
-                    "    if (!isnan(DTM{i}[{k}]) && t > DTM{i}[{k}]) {{ XD[{d0}] = ({u} - XD[{j}]) / (t - DTM{i}[{k}]); }} XD[{j}] = {u}; DTM{i}[{k}] = t;  /* {} */",
+                    "    if (!isnan(DTM{i}[{k}]) && t > DTM{i}[{k}]) {{ DMD{i}[{k}] = ((double){u} - DMU{i}[{k}]) / (t - DTM{i}[{k}]); }} DMU{i}[{k}] = (double){u}; DTM{i}[{k}] = t;  /* {} */",
                     b.id,
-                    d0 = j + 2,
                     u = format!("y[{}]", c.in_idx(i, 0, k))
                 );
             }

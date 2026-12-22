@@ -276,3 +276,204 @@ fn invalid_definitions_are_reported() {
     assert!(libs.errors[0].contains("x.nblock"), "{:?}", libs.errors);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ------------------------------------------------------------ versions, locks, typed parameters, broken links
+
+/// A library folder `lib` in `dir` with one block `amp` (y = g·u, g ≥ 0) at `version`.
+fn amp_library(dir: &Path, manifest: Json, version: u64) -> Libraries {
+    let lib = dir.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join(library::MANIFEST), manifest.to_string()).unwrap();
+    let def = json!({
+        "format": 1, "name": "amp",
+        "mask": {
+            "title": "Amplifier", "version": version,
+            "changes": [ { "version": 2, "note": "gain may not be negative" }, { "version": 3, "note": "mode added" } ],
+            "params": [
+                { "name": "g", "default": 2, "min": 0, "max": 100, "unit": "V/V" },
+                { "name": "n", "type": "integer", "default": 1, "min": 1, "max": 4 },
+                { "name": "on", "type": "boolean", "default": 1 },
+                { "name": "mode", "type": "choice", "default": 1, "options": [ { "value": 1, "label": "plain" }, { "value": 2, "label": "doubled" } ] }
+            ]
+        },
+        "blocks": [
+            { "id": "u", "type": "inport" },
+            { "id": "k", "type": "gain", "k": "g * n * on * mode" },
+            { "id": "y", "type": "outport" }
+        ],
+        "connections": [["u", "k"], ["k", "y"]]
+    });
+    std::fs::write(lib.join("amp.nblock"), def.to_string()).unwrap();
+    Libraries::discover(&[dir.to_path_buf()])
+}
+
+fn amp_model(inst: Json) -> Json {
+    let mut b = json!({ "id": "a", "type": "library_block", "library": "lib", "block": "amp" });
+    for (k, v) in inst.as_object().unwrap() {
+        b[k] = v.clone();
+    }
+    json!({ "name": "m", "dt": 0.1, "t_end": 0.2, "init": "big = 1000;",
+        "blocks": [ { "id": "c", "type": "constant", "value": 1 }, b, { "id": "y", "type": "outport" } ],
+        "connections": [["c", "a"], ["a", "y"]] })
+}
+
+#[test]
+fn an_instance_made_with_an_older_version_lists_the_change_notes() {
+    let dir = temp_dir("versions");
+    let libs = amp_library(&dir, json!({ "name": "Lib" }), 3);
+    assert_eq!(libs.to_json()["libraries"][0]["blocks"][0]["version"], 3);
+    // made with version 1: both notes since then
+    let mut m = amp_model(json!({ "version": 1 }));
+    let w = library::link(&mut m, &libs);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("now version 3") && w[0].contains("version 2: gain may not be negative") && w[0].contains("version 3: mode added"), "{}", w[0]);
+    // the copy is the library's block all the same
+    assert_eq!(m["blocks"][1]["copy"]["mask"]["version"], 3);
+    // made with version 2: one note; reviewed (version 3) or with no version: none
+    let mut m = amp_model(json!({ "version": 2 }));
+    let w = library::link(&mut m, &libs);
+    assert!(w[0].contains("version 3: mode added") && !w[0].contains("version 2:"), "{w:?}");
+    for v in [json!({ "version": 3 }), json!({})] {
+        let mut m = amp_model(v);
+        assert!(library::link(&mut m, &libs).is_empty());
+    }
+    // a library older than the instance
+    let mut m = amp_model(json!({ "version": 5 }));
+    assert!(library::link(&mut m, &libs)[0].contains("library holds version 3"));
+    // a new instance records the version
+    assert_eq!(library::instance("x", "lib", &libs.find("lib", "amp").unwrap().def)["version"], 3);
+    // versions and notes are checked
+    for bad in [json!({ "version": 0 }), json!({ "version": "2" }), json!({ "changes": [{ "version": 2 }] })] {
+        let mut def = json!({ "name": "b", "blocks": [], "mask": {} });
+        for (k, v) in bad.as_object().unwrap() {
+            def["mask"][k] = v.clone();
+        }
+        assert!(library::normalize(def, "b").is_err(), "{bad}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_locked_library_is_used_but_not_written() {
+    let dir = temp_dir("locked");
+    let libs = amp_library(&dir, json!({ "name": "Lib", "locked": true }), 1);
+    let lib = libs.get("lib").unwrap();
+    assert!(lib.locked);
+    assert_eq!(libs.to_json()["libraries"][0]["locked"], true);
+    // its blocks are used
+    let m = prepare_model_with(&amp_model(json!({})), None, None, &libs).unwrap();
+    assert_eq!(simulate(&m).unwrap().signals["y"][0], 2.0);
+    // but not saved into, by block file or by library
+    let file = dir.join("lib/amp.nblock");
+    let file = file.to_str().unwrap();
+    assert!(library::is_locked(file));
+    let def = library::read_document(file).unwrap();
+    let e = library::write_document(file, &def).unwrap_err();
+    assert!(e.contains("locked"), "{e}");
+    let e = library::save_block("lib", &def, &libs, &dir).unwrap_err();
+    assert!(e.contains("locked"), "{e}");
+    // a single-file library too
+    let nlib = dir.join("team.nlib");
+    std::fs::write(&nlib, json!({ "name": "Team", "locked": true, "blocks": [def] }).to_string()).unwrap();
+    let path = format!("{}#amp", nlib.display());
+    assert!(library::is_locked(&path));
+    assert!(library::write_document(&path, &def).unwrap_err().contains("locked"));
+    assert!(Libraries::discover(std::slice::from_ref(&dir)).get("team").unwrap().locked);
+    // unlocked, the same block saves
+    std::fs::write(dir.join("lib").join(library::MANIFEST), json!({ "name": "Lib" }).to_string()).unwrap();
+    assert!(!library::is_locked(file));
+    library::write_document(file, &def).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parameters_are_checked_against_their_type_and_range() {
+    let dir = temp_dir("typed");
+    let libs = amp_library(&dir, json!({ "name": "Lib" }), 3);
+    let run = |params: Json| prepare_model_with(&amp_model(json!({ "params": params })), None, None, &libs).map(|m| simulate(&m).unwrap().signals["y"][0]);
+    assert_eq!(run(json!({})).unwrap(), 2.0);
+    assert_eq!(run(json!({ "g": 3, "n": 2, "on": 1, "mode": 2 })).unwrap(), 12.0);
+    for (params, says) in [
+        (json!({ "g": -1 }), "`g` must be at least 0, not -1"),
+        (json!({ "g": "big" }), "`g` must be at most 100, not 1000"), // an expression of the workspace
+        (json!({ "g": [1, 200] }), "must be at most 100, not 200"),
+        (json!({ "n": 1.5 }), "`n` must be a whole number, not 1.5"),
+        (json!({ "n": 5 }), "`n` must be at most 4"),
+        (json!({ "on": 2 }), "`on` must be 0 (off) or 1 (on), not 2"),
+        (json!({ "mode": 3 }), "`mode` must be one of 1 (plain), 2 (doubled), not 3"),
+    ] {
+        let e = run(params.clone()).unwrap_err();
+        assert!(e.contains(says) && e.starts_with("a: "), "{params}: {e}");
+    }
+    // a definition whose default breaks its own range, or a bad range or type, is refused
+    for p in [
+        json!({ "name": "x", "default": -1, "min": 0 }),
+        json!({ "name": "x", "default": 1, "min": 2, "max": 0 }),
+        json!({ "name": "x", "type": "text" }),
+        json!({ "name": "x", "type": "choice" }),
+        json!({ "name": "x", "type": "boolean", "default": 3 }),
+    ] {
+        let def = json!({ "name": "b", "blocks": [], "mask": { "params": [p.clone()] } });
+        assert!(library::normalize(def, "b").is_err(), "{p}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_broken_link_keeps_the_instances_own_copy() {
+    let dir = temp_dir("broken");
+    let libs = amp_library(&dir, json!({ "name": "Lib" }), 1);
+    // the instance's own copy: gain 7 whatever the parameters
+    let mut own = libs.find("lib", "amp").unwrap().def.clone();
+    own["blocks"][1]["k"] = json!(7);
+    let model = amp_model(json!({ "linked": false, "copy": own }));
+    let mut linked = model.clone();
+    assert!(library::link(&mut linked, &libs).is_empty());
+    assert_eq!(linked["blocks"][1]["copy"]["blocks"][1]["k"], 7, "a broken link is not refreshed");
+    let m = prepare_model_with(&model, None, None, &libs).unwrap();
+    assert_eq!(simulate(&m).unwrap().signals["y"][0], 7.0);
+    // restored (no `linked`), the library's block is used again
+    let mut restored = model.clone();
+    restored["blocks"][1].as_object_mut().unwrap().remove("linked");
+    let m = prepare_model_with(&restored, None, None, &libs).unwrap();
+    assert_eq!(simulate(&m).unwrap().signals["y"][0], 2.0);
+    // a broken link without a copy cannot run
+    let mut none = amp_model(json!({ "linked": false }));
+    assert!(library::link(&mut none, &libs)[0].contains("broken"));
+    assert!(prepare_model_with(&none, None, None, &libs).is_err());
+    // the instance's own copy works without the library, in C as well
+    let m = prepare_model_with(&model, None, None, &Libraries::default()).unwrap();
+    assert!(codegen::generate(&m).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unknown_keys_of_library_blocks_and_physical_components_are_named() {
+    let dir = temp_dir("unknown");
+    let libs = amp_library(&dir, json!({ "name": "Lib" }), 1);
+    let mut m = amp_model(json!({ "params": { "g": 1, "gg": 2 }, "colour": "red", "version": 1, "linked": true }));
+    library::link(&mut m, &libs);
+    // and a key inside the copy, as a library could hold it
+    m["blocks"][1]["copy"]["blocks"][1]["kk"] = json!(1);
+    m["blocks"].as_array_mut().unwrap().push(json!({ "id": "R1", "type": "Resistor", "R": 10, "Rr": 5, "pos": [0, 0], "rotation": 90 }));
+    let mut w = unknown_keys(&m);
+    w.sort();
+    assert_eq!(w.len(), 4, "{w:#?}");
+    assert!(w[0].starts_with("block R1: unknown key \"Rr\" (a Resistor has the parameters"), "{}", w[0]);
+    assert_eq!(w[1], "block a/k: unknown key \"kk\"");
+    assert!(w[2].starts_with("block a: lib/amp has no parameter \"gg\" (its parameters: g, n, on, mode)"), "{}", w[2]);
+    assert_eq!(w[3], "block a: unknown key \"colour\"");
+    // a block file's own keys (mask, init, format) are known
+    let def = msd_def();
+    assert_eq!(unknown_keys(&def), Vec::<String>::new());
+    // the example models and blocks are clean
+    for f in ["library_demo.nsim", "blocks/mechatronics/msd.nblock", "blocks/mechatronics/pi_aw.nblock"] {
+        let p = examples().join(f);
+        if p.exists() {
+            let mut v: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            library::link(&mut v, &example_libs());
+            assert_eq!(unknown_keys(&v), Vec::<String>::new(), "{f}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

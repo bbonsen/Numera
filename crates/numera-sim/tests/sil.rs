@@ -846,3 +846,124 @@ fn ga1_source_helpers_agree_bit_for_bit() {
         }
     }
 }
+
+/// Breakpoints of a table played over time stay `double` on single-precision boards. Past
+/// 2^24 s a float cannot tell 16777216 from 16777217: as float breakpoints the step between
+/// them was a division by zero (NaN out of the C). The derivative block keeps its memory in
+/// double too.
+#[test]
+fn time_tables_and_derivative_memory_stay_double_in_single_precision() {
+    let m = parse_model(
+        r#"{"name":"tt","dt":1,"t_end":10,"solver":"rk4","init":"D = [0 0; 16777216 0; 16777217 1; 16777219 5];",
+         "blocks":[{"id":"w","type":"from_workspace","data":"D"},{"id":"d","type":"derivative"},
+          {"id":"y","type":"outport"},{"id":"yd","type":"outport"}],
+         "connections":[["w","y"],["w","d"],["d","yd"]]}"#,
+    )
+    .unwrap();
+    let code = generate_c(&m).unwrap();
+    let src = &code.files.iter().find(|(n, _)| n == "tt.c").unwrap().1;
+    assert!(src.contains("static const double L0_bp0[]") && src.contains("DMU1[1], DMD1[1]"), "{src}");
+    let main = r#"#include <stdio.h>
+#include "tt.h"
+int main(void)
+{
+    unsigned long k;
+    tt_init();
+    for (k = 0; k < 16777222UL; ++k) {
+        tt_step();
+        if (k >= 16777212UL) printf("%lu %.9g %.9g\n", k, (double)tt_Y.y, (double)tt_Y.yd);
+    }
+    return 0;
+}
+"#;
+    let Some(exe) = build_c(&m, "tt_float", &["-DREAL_T=float"], Some(main)) else { return };
+    let out = String::from_utf8(Command::new(&exe).output().unwrap().stdout).unwrap();
+    let rows: Vec<Vec<f64>> = out.lines().map(|l| l.split(' ').map(|x| x.parse().unwrap()).collect()).collect();
+    assert_eq!(rows.len(), 10);
+    for r in &rows {
+        // the outputs at t = k·dt (computed by step k), the slope over the step before
+        let t = r[0];
+        let want = if t <= 16777216.0 { 0.0 } else if t <= 16777217.0 { t - 16777216.0 } else { (1.0 + 2.0 * (t - 16777217.0)).min(5.0) };
+        assert!(r[1].is_finite() && (r[1] - want).abs() < 1e-6, "t = {t}: y = {} (want {want})\n{out}", r[1]);
+        assert!(r[2].is_finite(), "t = {t}: the derivative is {}\n{out}", r[2]);
+    }
+    // the slopes 1 and 2 are seen after the breakpoints
+    assert!(rows.iter().any(|r| r[2] == 1.0) && rows.iter().any(|r| r[2] == 2.0), "{out}");
+}
+
+/// GA-1: the lookup formulas of the simulator (`numera_sim::lookup`) and their C helpers give
+/// the same bits, for every kind of axis, on and between breakpoints and outside the table.
+#[test]
+fn ga1_lookup_helpers_agree_bit_for_bit() {
+    use numera_sim::lookup::{at2, Axis, C_LOOKUP};
+    use numera_sim::model::{Extrap, Interp};
+    let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok()) else {
+        assert!(std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler");
+        return;
+    };
+    let mut seed = 11u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let kinds = [(Interp::Linear, Extrap::Clip), (Interp::Linear, Extrap::Linear), (Interp::Nearest, Extrap::Clip), (Interp::Previous, Extrap::Clip)];
+    let arr = |v: &[f64]| format!("{{ {} }}", v.iter().map(|x| format!("{x:?}")).collect::<Vec<_>>().join(", "));
+    let (mut src, mut calls, mut want) = (String::new(), String::new(), Vec::new());
+    for case in 0..40 {
+        let mut axis = |n: usize| {
+            let mut x = next() * 10.0 - 5.0;
+            let bp: Vec<f64> = (0..n).map(|_| { x += 0.01 + next() * 3.0; x }).collect();
+            let (i, e) = kinds[case % 4];
+            Axis::new(&bp, i, e, "breakpoints").unwrap()
+        };
+        let (ar, ac) = (axis(2 + case % 5), axis(2 + case % 3));
+        let t1: Vec<f64> = (0..ar.bp.len()).map(|_| next() * 100.0 - 50.0).collect();
+        let t2: Vec<Vec<f64>> = (0..ar.bp.len()).map(|_| (0..ac.bp.len()).map(|_| next() * 100.0 - 50.0).collect()).collect();
+        for (n, v) in [("rbp", &ar.bp), ("rb", &ar.bounds), ("cbp", &ac.bp), ("cb", &ac.bounds), ("t1", &t1)] {
+            src += &format!("static const {} {n}{case}[] = {};\n", if n.starts_with('t') { "real_t" } else { "double" }, arr(if v.is_empty() { &[0.0] } else { v }));
+        }
+        src += &format!("static const real_t t2_{case}[] = {};\n", arr(&t2.concat()));
+        for _ in 0..30 {
+            // on a breakpoint, between, or outside
+            let pick = |a: &Axis, next: &mut dyn FnMut() -> f64| {
+                let r = next();
+                if r < 0.3 { a.bp[(next() * a.bp.len() as f64) as usize % a.bp.len()] } else { a.bp[0] - 2.0 + next() * (a.bp[a.bp.len() - 1] - a.bp[0] + 4.0) }
+            };
+            let (xr, xc) = (pick(&ar, &mut next), pick(&ac, &mut next));
+            calls += &format!(
+                "    printf(\"%a %a\\n\", (double)nm_lookup1({xr:?}, rbp{case}, {nr}, rb{case}, {nbr}, {kr}, t1{case}), (double)nm_lookup2({xr:?}, {xc:?}, rbp{case}, {nr}, rb{case}, {nbr}, cbp{case}, {nc}, cb{case}, {nbc}, {kr}, t2_{case}));\n",
+                nr = ar.bp.len(), nbr = ar.bounds.len(), nc = ac.bp.len(), nbc = ac.bounds.len(), kr = ar.kind.code()
+            );
+            assert_eq!(ar.kind, ac.kind);
+            want.push((ar.at(ar.region(xr), xr, &t1), at2(&ar, &ac, ar.region(xr), ac.region(xc), xr, xc, &t2)));
+        }
+    }
+    let program = format!(
+        "#include <stdio.h>\n#include <math.h>\n#ifdef __clang__\n#pragma STDC FP_CONTRACT OFF\n#endif\ntypedef double real_t;\n{C_LOOKUP}\n{src}\nint main(void)\n{{\n{calls}    return 0;\n}}\n"
+    );
+    let dir = std::env::temp_dir().join(format!("numera_ga1_lookup_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("l.c"), program).unwrap();
+    let st = Command::new(cc).args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-O2", "-o"]).arg(dir.join("l")).arg(dir.join("l.c")).arg("-lm").output().unwrap();
+    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    let out = String::from_utf8(Command::new(dir.join("l")).output().unwrap().stdout).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let hex = |s: &str| -> f64 {
+        // %a: [-]0x1.hhhp±d
+        let (neg, s) = s.strip_prefix('-').map_or((false, s), |r| (true, r));
+        let s = s.strip_prefix("0x").unwrap();
+        let (mant, exp) = s.split_once('p').unwrap();
+        let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+        let mut m = u64::from_str_radix(int, 16).unwrap() as f64;
+        for (k, c) in frac.chars().enumerate() {
+            m += c.to_digit(16).unwrap() as f64 / 16f64.powi(k as i32 + 1);
+        }
+        let v = m * 2f64.powi(exp.parse().unwrap());
+        if neg { -v } else { v }
+    };
+    assert_eq!(out.lines().count(), want.len());
+    for (line, (w1, w2)) in out.lines().zip(&want) {
+        let (g1, g2) = line.split_once(' ').unwrap();
+        assert_eq!((hex(g1).to_bits(), hex(g2).to_bits()), (w1.to_bits(), w2.to_bits()), "{line} against {w1:?} {w2:?}");
+    }
+}

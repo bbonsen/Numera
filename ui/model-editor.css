@@ -266,6 +266,12 @@ body.model-window { display: block; }
 .me-block .lib-badge { font: 700 11px var(--sans); }
 .me-block .lib-badge.unlinked { fill: #d39b1d; }
 .me-block .lib-badge.missing { fill: var(--error); }
+.me-block .lib-badge.broken { fill: var(--accent, #3b6fd8); }
+.me-block .lib-badge.outdated { fill: #2f9a5a; }
+.me-changes { margin: 2px 0 6px 18px; padding: 0; font-size: 12px; }
+.me-param { margin: 2px 0; }
+.me-param > summary { cursor: pointer; font-size: 12px; color: var(--muted, #666); }
+.me-dialog p { margin: 0 0 8px; max-width: 36em; }
 .me-props .warn { color: #b7800f; font-size: 12px; margin-top: 10px; }
 .me-dialog-back { position: absolute; inset: 0; z-index: 30; background: rgba(0, 0, 0, .28); display: flex; align-items: center; justify-content: center; }
 .me-dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 10px 40px rgba(0, 0, 0, .3);

@@ -679,10 +679,7 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
             let ax = &c.axes[&i][0];
             elementwise(&|bl, k| {
                 let r = mode(k, 0) as usize;
-                let f = |x: f64| {
-                    let (j0, j1, wt) = ax.weights(r, x);
-                    table[j0] + wt * (table[j1] - table[j0])
-                };
+                let f = |x: f64| ax.at(r, x, table);
                 let x = u(0, k);
                 let h = 1e-6 * x.abs().max(1.0);
                 // piecewise linear: exact within the segment
@@ -693,13 +690,7 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
             let ax = &c.axes[&i];
             elementwise(&|bl, k| {
                 let (rr, rc) = (mode(k, 0) as usize, mode(k, 1) as usize);
-                let f = |xr: f64, xc: f64| {
-                    let (r0, r1, wr) = ax[0].weights(rr, xr);
-                    let (c0, c1, wc) = ax[1].weights(rc, xc);
-                    let v0 = table[r0][c0] + wc * (table[r0][c1] - table[r0][c0]);
-                    let v1 = table[r1][c0] + wc * (table[r1][c1] - table[r1][c0]);
-                    v0 + wr * (v1 - v0)
-                };
+                let f = |xr: f64, xc: f64| crate::lookup::at2(&ax[0], &ax[1], rr, rc, xr, xc, table);
                 let (xr, xc) = (u(0, k), u(1, k));
                 let (hr, hc) = (1e-6 * xr.abs().max(1.0), 1e-6 * xc.abs().max(1.0));
                 // bilinear: exact within the cell

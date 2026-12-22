@@ -26,7 +26,7 @@
 
 use crate::chart::{ChartFns, ChartInfo};
 use crate::cond::Expr;
-use crate::model::{flatten, tf_to_ss, BlockKind, Extrap, Interp, MinMaxFn, Model, Reset, Solver, Ss};
+use crate::model::{flatten, tf_to_ss, BlockKind, MinMaxFn, Model, Reset, Solver, Ss};
 use crate::ode::{self, Rhs};
 use crate::script::{self, Host};
 use std::cell::RefCell;
@@ -138,86 +138,7 @@ pub struct Zc {
     pub k: usize,
 }
 
-/// Interpolation rule of one lookup-table axis.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AxisKind {
-    LinearClip,
-    LinearExtrap,
-    Nearest,
-    Previous,
-}
-
-impl AxisKind {
-    /// Code for the generated C helper.
-    pub fn code(self) -> u8 {
-        match self {
-            AxisKind::LinearClip => 0,
-            AxisKind::LinearExtrap => 1,
-            AxisKind::Nearest => 2,
-            AxisKind::Previous => 3,
-        }
-    }
-}
-
-/// One axis of a lookup table. The input range is split into regions at `bounds`; within a
-/// region the output is a fixed formula (a segment or a constant), so the region is the
-/// block's mode and the bounds are its zero crossings.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Axis {
-    pub bp: Vec<f64>,
-    pub bounds: Vec<f64>,
-    pub kind: AxisKind,
-}
-
-impl Axis {
-    pub fn new(bp: &[f64], interp: Interp, extrap: Extrap, what: &str) -> Result<Axis, String> {
-        let n = bp.len();
-        if n == 0 || bp.iter().any(|v| !v.is_finite()) || bp.windows(2).any(|w| w[1] <= w[0]) {
-            return Err(format!("{what} must be finite and strictly increasing"));
-        }
-        let kind = match (interp, extrap) {
-            (Interp::Linear, _) if n < 2 => return Err(format!("linear interpolation needs at least 2 {what}")),
-            (Interp::Linear, Extrap::Clip) => AxisKind::LinearClip,
-            (Interp::Linear, Extrap::Linear) => AxisKind::LinearExtrap,
-            (Interp::Nearest, _) => AxisKind::Nearest,
-            (Interp::Previous, _) => AxisKind::Previous,
-        };
-        let bounds = match kind {
-            AxisKind::LinearClip => bp.to_vec(),
-            AxisKind::LinearExtrap => bp[1..n - 1].to_vec(),
-            AxisKind::Nearest => bp.windows(2).map(|w| w[0] + 0.5 * (w[1] - w[0])).collect(),
-            AxisKind::Previous => bp[1..].to_vec(),
-        };
-        Ok(Axis { bp: bp.to_vec(), bounds, kind })
-    }
-
-    /// Region of x: the number of bounds at or below it.
-    pub fn region(&self, x: f64) -> usize {
-        let mut r = 0;
-        while r < self.bounds.len() && x >= self.bounds[r] {
-            r += 1;
-        }
-        r
-    }
-
-    /// Table indices and weight in region r: the value is `T[j0] + w·(T[j1] − T[j0])`.
-    pub fn weights(&self, r: usize, x: f64) -> (usize, usize, f64) {
-        let n = self.bp.len();
-        let seg = |j: usize| (j, j + 1, (x - self.bp[j]) / (self.bp[j + 1] - self.bp[j]));
-        match self.kind {
-            AxisKind::LinearClip if r == 0 => (0, 0, 0.0),
-            AxisKind::LinearClip if r == n => (n - 1, n - 1, 0.0),
-            AxisKind::LinearClip => seg(r - 1),
-            AxisKind::LinearExtrap => seg(r),
-            AxisKind::Nearest | AxisKind::Previous => (r, r, 0.0),
-        }
-    }
-
-    /// Bounds of region r (None: unbounded).
-    pub fn region_bounds(&self, r: usize) -> (Option<f64>, Option<f64>) {
-        (r.checked_sub(1).map(|j| self.bounds[j]), self.bounds.get(r).copied())
-    }
-}
+pub use crate::lookup::{Axis, AxisKind};
 
 /// A model checked, flattened, sorted and with its signals and states laid out — shared by
 /// the simulator and the code generator so both give the same results.
@@ -1432,9 +1353,9 @@ impl Compiled {
                 if upd.memoryless {
                     rs.modes[mi] = ax.region(t) as i64;
                 }
-                let (j0, j1, wt) = ax.weights(rs.modes[mi] as usize, t);
+                let r = rs.modes[mi] as usize;
                 for (k, col) in self.data_cols[&i].iter().enumerate() {
-                    y[self.out_idx(i, k)] = col[j0] + wt * (col[j1] - col[j0]);
+                    y[self.out_idx(i, k)] = ax.at(r, t, col);
                 }
                 return;
             }
@@ -1741,8 +1662,7 @@ impl Compiled {
                     if upd.memoryless {
                         rs.modes[mi] = ax.region(xin) as i64;
                     }
-                    let (j0, j1, wt) = ax.weights(rs.modes[mi] as usize, xin);
-                    table[j0] + wt * (table[j1] - table[j0])
+                    ax.at(rs.modes[mi] as usize, xin, table)
                 }
                 BlockKind::Lookup2d { table, .. } => {
                     let ax = &self.axes[&i];
@@ -1751,11 +1671,7 @@ impl Compiled {
                         rs.modes[mi] = ax[0].region(xr) as i64;
                         rs.modes[mi + 1] = ax[1].region(xc) as i64;
                     }
-                    let (r0, r1, wr) = ax[0].weights(rs.modes[mi] as usize, xr);
-                    let (c0, c1, wc) = ax[1].weights(rs.modes[mi + 1] as usize, xc);
-                    let v0 = table[r0][c0] + wc * (table[r0][c1] - table[r0][c0]);
-                    let v1 = table[r1][c0] + wc * (table[r1][c1] - table[r1][c0]);
-                    v0 + wr * (v1 - v0)
+                    crate::lookup::at2(&ax[0], &ax[1], rs.modes[mi] as usize, rs.modes[mi + 1] as usize, xr, xc, table)
                 }
                 BlockKind::Backlash { width, .. } => {
                     let h = 0.5 * width;

@@ -21,11 +21,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// Keys of a block that are not a component's parameters.
-const BLOCK_KEYS: &[&str] = &["id", "type", "pos", "size", "shape", "second_in", "rotation", "notes", "label", "flip"];
+/// The keys of a component block that are not its parameters.
+pub(crate) const BLOCK_KEYS: &[&str] = &["id", "type", "pos", "size", "shape", "second_in", "rotation", "notes", "label", "flip"];
 
 /// Whether `ty` is a component type.
 pub fn is_component(ty: &str) -> bool {
     library::component(ty).is_some()
+}
+
+/// The component of a block type, with its parameters.
+pub fn component_info(ty: &str) -> Option<&'static library::Component> {
+    library::component(ty)
 }
 
 /// The domain of a connector class: `electrical`, `translational`, `rotational`, `hydraulic`,
