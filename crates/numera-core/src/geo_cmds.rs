@@ -3,7 +3,7 @@
 //! They take latitude before longitude, as MATLAB, and build ordinary figures whose
 //! series hold (longitude, latitude) in degrees with [`GeoAxes`] set; the projection,
 //! the degree ticks and the basemap are applied when the figure is drawn (plot/geo.rs).
-//! `geoplot(S)` draws the shapes `readgeojson` reads: a struct array with fields `Lat`
+//! `geoplot(S)` draws the shapes `readgeojson` reads (polygons filled): a struct array with fields `Lat`
 //! and `Lon` (NaN between parts) and `Type`.
 
 use crate::error::{Error, Result};
@@ -113,8 +113,10 @@ fn finish(mut fig: Figure, o: &MapOpts) -> Figure {
         s.x.iter_mut().for_each(|v| *v = wrap_lon(*v));
     }
     for l in &mut fig.layers {
-        if let Layer::Bubbles(b) = l {
-            b.x.iter_mut().for_each(|v| *v = wrap_lon(*v));
+        match l {
+            Layer::Bubbles(b) => b.x.iter_mut().for_each(|v| *v = wrap_lon(*v)),
+            Layer::Polygons(p) => p.shapes.iter_mut().for_each(|s| s.0.iter_mut().for_each(|v| *v = wrap_lon(*v))),
+            _ => {}
         }
     }
     fig.geo = Some(GeoAxes { projection: o.projection.unwrap_or_default(), basemap: o.basemap.unwrap_or_default(), projected: false });
@@ -137,29 +139,69 @@ fn push_map(it: &mut Interpreter, fig: Figure, o: &MapOpts) {
     }
 }
 
-/// `geoplot(S)` for shapes read from GeoJSON: lines and outlines in one colour, points as
-/// markers.
+/// `geoplot(S)` for shapes read from GeoJSON: polygons filled (see-through, or coloured
+/// by `ColorData`), lines in one colour, points as markers.
 fn shapes_figure(s: &crate::containers::StructArray, rest: &[Value]) -> Result<Figure> {
     let (Some(_), Some(_)) = (s.field_index("Lat"), s.field_index("Lon")) else {
         return Err(Error::msg("geoplot(S) needs a struct with fields Lat and Lon").hint("as readgeojson(\"file.geojson\") gives it"));
     };
+    let o = crate::plot_cmds::polygon_options(rest)?;
+    // ColorData: one number per shape, or the name of a numeric property
+    let data: Option<Vec<f64>> = match &o.color_data {
+        None => None,
+        Some(Value::Str(name) | Value::Char(name)) => Some(
+            (0..s.numel())
+                .map(|k| match s.get(k, "Properties") {
+                    Some(Value::Struct(p)) => p.get(0, name).and_then(|v| v.as_scalar().ok()).unwrap_or(f64::NAN),
+                    _ => f64::NAN,
+                })
+                .collect(),
+        ),
+        Some(v) => {
+            let m = v.to_matrix()?;
+            if m.numel() != s.numel() {
+                return Err(Error::msg(format!("ColorData has {} values for {} shapes", m.numel(), s.numel())).hint("give one value per shape, or the name of a property: \"ColorData\", \"pop_est\""));
+            }
+            Some(m.data)
+        }
+    };
+    if let (Some(d), Some(Value::Str(name) | Value::Char(name))) = (&data, &o.color_data) {
+        if d.iter().all(|v| v.is_nan()) {
+            return Err(Error::msg(format!("no shape has a numeric property \"{name}\"")).hint("S(1).Properties lists the properties"));
+        }
+    }
     let mut fig = Figure { grid: true, ..Default::default() };
     let colour = crate::plot::PALETTE[0].to_string();
+    let mut shapes = Vec::new();
+    let mut values = Vec::new();
     for k in 0..s.numel() {
         let lat = s.get(k, "Lat").map(Value::to_matrix).transpose()?.unwrap_or_else(crate::matrix::Matrix::empty);
         let lon = s.get(k, "Lon").map(Value::to_matrix).transpose()?.unwrap_or_else(crate::matrix::Matrix::empty);
         if lat.numel() != lon.numel() {
             return Err(Error::msg(format!("shape {} has {} latitudes and {} longitudes", k + 1, lat.numel(), lon.numel())));
         }
-        let point = s.get(k, "Type").and_then(text).is_some_and(|t| t.ends_with("Point"));
-        let kind = if point { PlotKind::Scatter } else { PlotKind::Line };
+        let ty = s.get(k, "Type").and_then(text).unwrap_or_default();
+        if ty.ends_with("Polygon") {
+            shapes.push((lon.data, lat.data));
+            values.push(data.as_ref().map_or(f64::NAN, |d| d[k]));
+            continue;
+        }
+        let kind = if ty.ends_with("Point") { PlotKind::Scatter } else { PlotKind::Line };
         fig.series.push(Series { x: lon.data, y: lat.data, label: None, kind });
         fig.styles.push(Style { color: Some(colour.clone()), ..Default::default() });
     }
-    if fig.series.is_empty() {
+    if !shapes.is_empty() {
+        let face = o.face.clone().unwrap_or_else(|| colour.clone());
+        let by_value = data.is_some();
+        let alpha = if face == "none" { 0.0 } else { o.face_alpha.unwrap_or(if by_value { 0.9 } else { 0.35 }) };
+        let edge = o.edge.clone().or_else(|| by_value.then(|| "nm:coast".to_string()));
+        fig.layers.push(Layer::Polygons(crate::plot::Polygons { shapes, values: data.map(|_| values), face_alpha: alpha, edge, label: o.label.clone(), colorbar: false }));
+        fig.layer_styles.push(Style { color: Some(if face == "none" { colour } else { face }), ..Default::default() });
+    }
+    if fig.series.is_empty() && fig.layers.is_empty() {
         return Err(Error::msg("the struct holds no shapes"));
     }
-    crate::plot_cmds::apply_image_options(&mut fig, rest)?;
+    crate::plot_cmds::apply_image_options(&mut fig, &o.rest)?;
     Ok(fig)
 }
 
@@ -176,7 +218,7 @@ pub fn register(it: &mut Interpreter) {
     register_rasters(it);
     it.register(
         "geoplot",
-        "geoplot(lat, lon) — a line on a map (latitude first, degrees), over land, coastlines and country borders (Natural Earth 1:110m);\n  line specs and options as plot: geoplot(lat, lon, \"r-o\", \"LineWidth\", 2); several lines: geoplot(lat1, lon1, lat2, lon2).\n  Map options: \"Projection\", \"equirectangular\" (default) | \"mercator\"; \"Basemap\", \"countries\" (default) | \"coastlines\" | \"none\".\n  geoplot(S) draws the shapes of readgeojson(\"file.geojson\").",
+        "geoplot(lat, lon) — a line on a map (latitude first, degrees), over land, coastlines and country borders (Natural Earth 1:110m);\n  line specs and options as plot: geoplot(lat, lon, \"r-o\", \"LineWidth\", 2); several lines: geoplot(lat1, lon1, lat2, lon2).\n  Map options: \"Projection\", \"equirectangular\" (default) | \"mercator\"; \"Basemap\", \"countries\" (default) | \"coastlines\" | \"none\".\n  geoplot(S) draws the shapes of readgeojson(\"file.geojson\"), polygons filled: options \"FaceColor\", \"FaceAlpha\" (0.35),\n  \"EdgeColor\", and \"ColorData\" (one value per shape, or a property name such as \"pop_est\") to colour them by value.",
         |it, a, _| {
             let (a, o) = take_map_options(a)?;
             let fig = match a.first() {

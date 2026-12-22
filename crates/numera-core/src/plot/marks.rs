@@ -1,7 +1,7 @@
 //! Marks on cartesian axes that need more than x/y: histogram bars, error bars,
 //! box plots and quiver arrows.
 
-use super::layer::{BubbleColors, Bubbles, Boxes, Layer, Quiver};
+use super::layer::{BubbleColors, Bubbles, Boxes, Layer, Polygons, Quiver};
 use super::style::{marker_svg, Marker};
 use super::Axes;
 use std::fmt::Write;
@@ -56,7 +56,49 @@ pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super
         Layer::Boxes(b) => draw_boxes(b, ax, s),
         Layer::Quiver(q) => draw_quiver(q, ax, s, col),
         Layer::Bubbles(b) => draw_bubbles(b, ax, s, col, cmap),
+        Layer::Polygons(p) => draw_polygons(p, ax, s, col, cmap),
         Layer::Field(_) | Layer::Raster(_) | Layer::Surface(_) | Layer::Pie(_) => {}
+    }
+}
+
+/// Filled shapes, rings closed, holes left open (even-odd).
+fn draw_polygons(p: &Polygons, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap) {
+    let (lo, hi) = p.crange();
+    let edge = match p.edge.as_deref() {
+        Some("none") => String::from(r#" stroke="none""#),
+        e => format!(r#" stroke="{}" stroke-width="0.8" stroke-linejoin="round""#, e.unwrap_or(col)),
+    };
+    for (k, (xs, ys)) in p.shapes.iter().enumerate() {
+        let mut d = String::new();
+        let mut open = false;
+        for (&x, &y) in xs.iter().zip(ys) {
+            let (px, py) = (ax.sx(x), ax.sy(y));
+            if px.is_finite() && py.is_finite() {
+                let _ = write!(d, "{}{px:.2},{py:.2}", if open { 'L' } else { 'M' });
+                open = true;
+            } else if open {
+                d.push('Z');
+                open = false;
+            }
+        }
+        if open {
+            d.push('Z');
+        }
+        if d.is_empty() {
+            continue;
+        }
+        let fill = match &p.values {
+            Some(v) => match v.get(k) {
+                Some(t) if t.is_finite() => {
+                    let (r, g, b) = cmap.rgb((t - lo) / (hi - lo));
+                    format!("#{r:02x}{g:02x}{b:02x}")
+                }
+                // a shape without a value is drawn as an outline only
+                _ => String::from("none"),
+            },
+            None => col.to_string(),
+        };
+        let _ = write!(s, r#"<path class="polygon" d="{d}" fill="{fill}" fill-opacity="{:.3}" fill-rule="evenodd"{edge}/>"#, p.face_alpha.clamp(0.0, 1.0));
     }
 }
 

@@ -34,6 +34,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "geolimits" => 2,
         "georasterinfo" => 1,
         "geotiffwrite" => 3,
+        "fill" => return Some(None),
         "geoplot" | "geoscatter" | "geodensityplot" | "geodensity" | "geoshow" | "mapshow" | "readgeoraster" | "geotiffread" | "georefcells"
         | "georefpostings" | "maprefcells" | "maprefpostings" => return Some(None),
         // 1-D PDEs (numera-sim's pdepe)

@@ -166,6 +166,36 @@ impl Bubbles {
     }
 }
 
+/// Filled shapes: `fill(x, y, c)`, the polygons of `geoplot(S)`. Each shape is one or
+/// more rings separated by NaN; rings inside others are holes (even-odd filling).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Polygons {
+    /// (x, y) of each shape.
+    pub shapes: Vec<(Vec<f64>, Vec<f64>)>,
+    /// One value per shape, coloured through the colormap; otherwise the layer colour.
+    pub values: Option<Vec<f64>>,
+    /// Opacity of the faces, 0–1.
+    pub face_alpha: f64,
+    /// Outline colour (`#rrggbb`), `None` for the layer colour, `Some("none")` for none.
+    pub edge: Option<String>,
+    pub label: Option<String>,
+    pub colorbar: bool,
+}
+
+impl Polygons {
+    /// The range of the colour values.
+    pub fn crange(&self) -> (f64, f64) {
+        let (a, b) = span(self.values.as_deref().unwrap_or(&[]));
+        if !a.is_finite() {
+            (0.0, 1.0)
+        } else if b - a < 1e-300 {
+            (a - 0.5, b + 0.5)
+        } else {
+            (a, b)
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Layer {
     Field(Field),
@@ -177,6 +207,7 @@ pub enum Layer {
     Hist(Hist),
     Raster(Raster),
     Bubbles(Bubbles),
+    Polygons(Polygons),
 }
 
 fn span(v: &[f64]) -> (f64, f64) {
@@ -261,6 +292,12 @@ impl Layer {
                 let ((a, bb), (c, d)) = (span(&b.x), span(&b.y));
                 [a, bb, c, d]
             }
+            Layer::Polygons(p) => {
+                let xs: Vec<f64> = p.shapes.iter().flat_map(|s| s.0.iter().copied()).collect();
+                let ys: Vec<f64> = p.shapes.iter().flat_map(|s| s.1.iter().copied()).collect();
+                let ((a, b), (c, d)) = (span(&xs), span(&ys));
+                [a, b, c, d]
+            }
             Layer::Surface(_) | Layer::Pie(_) => return None,
         };
         b.iter().all(|v| v.is_finite()).then_some(b)
@@ -282,6 +319,7 @@ impl Layer {
             Layer::ErrorBar(e) => e.label.as_deref(),
             Layer::Hist(h) => h.label.as_deref(),
             Layer::Bubbles(b) => b.label.as_deref(),
+            Layer::Polygons(p) => p.label.as_deref(),
             _ => None,
         }
     }
@@ -296,6 +334,10 @@ impl Layer {
             }
             Layer::Bubbles(b) if b.colorbar && matches!(b.colors, BubbleColors::Values(_)) => {
                 let (lo, hi) = b.crange();
+                Some(super::field::Colorbar { lo, hi, bands: None })
+            }
+            Layer::Polygons(p) if p.colorbar && p.values.is_some() => {
+                let (lo, hi) = p.crange();
                 Some(super::field::Colorbar { lo, hi, bands: None })
             }
             Layer::Raster(r) if r.colorbar => match &r.pixels {
@@ -321,6 +363,7 @@ impl Layer {
             Layer::Quiver(q) => vec![&q.x, &q.y, &q.u, &q.v],
             Layer::ErrorBar(e) => vec![&e.x, &e.y, &e.err],
             Layer::Hist(h) => vec![&h.edges, &h.counts],
+            Layer::Polygons(p) => p.shapes.iter().flat_map(|s| [s.0.as_slice(), s.1.as_slice()]).chain(p.values.as_deref()).collect(),
             Layer::Bubbles(b) => match &b.colors {
                 BubbleColors::Values(c) => vec![&b.x, &b.y, &b.sizes, c],
                 _ => vec![&b.x, &b.y, &b.sizes],

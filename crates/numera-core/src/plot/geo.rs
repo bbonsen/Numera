@@ -185,7 +185,8 @@ pub fn fmt_degrees(v: f64, step: f64, is_lon: bool) -> String {
 pub(crate) fn ticks(g: &GeoAxes, is_x: bool, lo: f64, hi: f64) -> (Vec<f64>, Vec<String>) {
     let (lo, hi) = (lo.min(hi), lo.max(hi));
     if is_x {
-        let (t, step) = degree_ticks(lo, hi, 8);
+        // a wide frame (equal axes) can run past the world: no ticks beyond ±180°
+        let (t, step) = degree_ticks(lo.max(-180.0), hi.min(180.0), 8);
         let labels = t.iter().map(|&v| fmt_degrees(v, step, true)).collect();
         (t, labels)
     } else {
@@ -247,6 +248,7 @@ impl Figure {
             match l {
                 Layer::Raster(r) => *r = project_raster(r, p),
                 Layer::Bubbles(b) => b.y.iter_mut().for_each(|v| *v = p.y(*v)),
+                Layer::Polygons(g) => g.shapes.iter_mut().for_each(|s| s.1.iter_mut().for_each(|v| *v = p.y(*v))),
                 _ => {}
             }
         }

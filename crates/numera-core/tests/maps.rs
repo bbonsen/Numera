@@ -151,3 +151,49 @@ fn scatter_sizes_and_colours() {
     eval(&mut it, "geoscatter([50 51], [4 5], \"filled\")");
     assert_eq!(it.take_figures()[0].series.len(), 1);
 }
+
+#[test]
+fn filled_polygons() {
+    use numera_core::plot::Polygons;
+    let mut it = Interpreter::new();
+    // two polygons (one with a hole) and a line, as readgeojson gives them
+    eval(
+        &mut it,
+        "S(1).Type = \"Polygon\"; S(1).Lat = [45 45 52 52 45 NaN 47 47 49 49 47]; S(1).Lon = [0 6 6 0 0 NaN 2 4 4 2 2]; S(1).Properties.pop = 12;
+         S(2).Type = \"MultiPolygon\"; S(2).Lat = [46 46 48 46]; S(2).Lon = [13 15 14 373]; S(2).Properties.pop = 5;
+         S(3).Type = \"LineString\"; S(3).Lat = [44 48]; S(3).Lon = [1 5]; S(3).Properties.pop = NaN;",
+    );
+    eval(&mut it, "geoplot(S)");
+    let f = &it.take_figures()[0];
+    let Layer::Polygons(p) = &f.layers[0] else { panic!("polygons") };
+    assert_eq!(p.shapes.len(), 2);
+    assert_eq!(p.shapes[1].0, vec![13.0, 15.0, 14.0, 13.0], "longitudes wrapped");
+    assert!(p.values.is_none() && (p.face_alpha - 0.35).abs() < 1e-12);
+    assert_eq!(f.series.len(), 1, "the line stays a line");
+    let svg = f.to_svg();
+    assert!(svg.contains(r#"fill-rule="evenodd""#) && svg.matches(r#"class="polygon""#).count() == 2);
+    // the polygons are drawn under the line
+    let line = svg.find(r#"stroke-width="1.8" stroke-linejoin="round""#).expect("the line");
+    assert!(svg.find(r#"class="polygon""#).unwrap() < line);
+    // colour by a property, with a colorbar
+    eval(&mut it, "geoplot(S, \"ColorData\", \"pop\"); colorbar");
+    let f = &it.take_figures()[0];
+    let Layer::Polygons(Polygons { values: Some(v), colorbar: true, .. }) = &f.layers[0] else { panic!("values") };
+    assert_eq!(v, &vec![12.0, 5.0]);
+    assert!(f.to_svg().contains(r#"class="colorbar""#));
+    eval(&mut it, "geoplot(S, \"FaceColor\", [0 1 0], \"FaceAlpha\", 1, \"EdgeColor\", \"none\")");
+    let f = &it.take_figures()[0];
+    let Layer::Polygons(p) = &f.layers[0] else { panic!() };
+    assert_eq!((p.face_alpha, p.edge.as_deref()), (1.0, Some("none")));
+    assert_eq!(f.layer_styles[0].color.as_deref(), Some("#00ff00"));
+    for (src, hint) in [("geoplot(S, \"ColorData\", \"area\")", "no shape has a numeric property"), ("geoplot(S, \"ColorData\", [1 2])", "2 values for 3 shapes"), ("geoplot(S, \"FaceAlpha\", 2)", "between 0")] {
+        let e = it.eval(src).unwrap_err();
+        assert!(format!("{e:?}").contains(hint), "{src}: {e:?}");
+    }
+    // fill: one polygon per column
+    eval(&mut it, "fill([0 1 0.5; 2 3 2.5]', [0 0 1; 0 0 1]', \"r\", \"DisplayName\", \"tri\"); legend show");
+    let f = &it.take_figures()[0];
+    let Layer::Polygons(p) = &f.layers[0] else { panic!() };
+    assert_eq!((p.shapes.len(), p.face_alpha, p.label.as_deref()), (2, 1.0, Some("tri")));
+    assert_eq!(f.layer_styles[0].color.as_deref(), Some("#dc2626"));
+}
