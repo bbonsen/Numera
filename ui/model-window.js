@@ -3,6 +3,8 @@
 "use strict";
 
 const bus = modelBus("model", new URLSearchParams(location.search).get("session") || "");
+// where this window is, and how large, is where it opens next time on this screen
+window.NumeraLayout?.trackWindow("model");
 const ed = window.NumeraModelEditor;
 
 // model-editor.js reports opened and saved files; the main window keeps the list

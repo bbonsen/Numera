@@ -1,10 +1,15 @@
 // The window layout, remembered per screen: the sidebar's width and tab, the chat panel's
-// width, the console's height and the divider between the notebook and the diagram.
+// width, the console's height and the divider between the notebook and the diagram, and
+// where the diagram's window and the plot windows were, and how large.
 //
 // A laptop screen and a large monitor want different sizes, so each screen size
 // (`1512x982`) keeps its own layout in localStorage ("numera.layout"). A screen seen for the
 // first time starts from the layout used last, fitted to the window. When the window moves
 // to another screen, that screen's layout is applied and a "numera-layout" event is sent.
+//
+// The windows' places (`windows: { model: {x, y, w, h}, figure: … }`, logical px) are kept
+// by the windows themselves (`trackWindow`) for the screen they are on; the main window opens
+// them there (`windowFor`), fitted to its screen.
 //
 // Loaded without `defer` in <head> after settings.js, so the sizes are set before the page is
 // drawn. The pure helpers are exported for the tests (ui/tests/layout.test.mjs).
@@ -60,7 +65,24 @@
     return out;
   }
 
-  const api = { screenKey, pick, store, fit, VARS };
+  /**
+   * Window bounds `b` ({x, y, w, h}; x and y may be missing) fitted to the screen area `area`
+   * ({x, y, w, h}): no larger than it, no smaller than `min`, and inside it. Null without a size.
+   */
+  function placeWindow(b, area, min = { w: 240, h: 180 }) {
+    if (!b || !Number.isFinite(b.w) || !Number.isFinite(b.h)) return null;
+    const w = Math.round(Math.max(min.w, area ? Math.min(b.w, area.w) : b.w));
+    const h = Math.round(Math.max(min.h, area ? Math.min(b.h, area.h) : b.h));
+    if (!Number.isFinite(b.x) || !Number.isFinite(b.y)) return { w, h };
+    let x = b.x, y = b.y;
+    if (area) {
+      x = Math.max(area.x, Math.min(x, area.x + area.w - w));
+      y = Math.max(area.y, Math.min(y, area.y + area.h - h));
+    }
+    return { x: Math.round(x), y: Math.round(y), w, h };
+  }
+
+  const api = { screenKey, pick, store, fit, placeWindow, VARS };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
     return;
@@ -106,7 +128,7 @@
   /** Remember `value` (a number of px, or a tab name) as `name` for the current screen. */
   function set(name, value) {
     if (VARS[name]) value = parseFloat(value);
-    all = store(all, key, name, value);
+    all = store(read(), key, name, value); // read again: other windows write here too
     try {
       localStorage.setItem(KEY, JSON.stringify(all));
     } catch {}
@@ -139,6 +161,64 @@
     tauriWin && tauriWin.onMoved && tauriWin.onMoved(() => setTimeout(check, 50));
   } catch {}
 
+  // ------------------------------------------------------------ other windows
+  /** The part of this window's screen that windows may use, in logical px. */
+  function area() {
+    const s = root.screen;
+    if (!s || !s.availWidth) return null;
+    return { x: s.availLeft || 0, y: s.availTop || 0, w: s.availWidth, h: s.availHeight };
+  }
+
+  /** Where a window of `kind` ("model", "figure") was on this screen, fitted to it, or null. */
+  function windowFor(kind) {
+    const l = pick(read(), screenKey(root.screen));
+    return placeWindow(l.windows && l.windows[kind], area());
+  }
+
+  /** Remember this window as the place of windows of `kind`, for the screen it is on. */
+  function keepWindow(kind, b) {
+    const k = screenKey(root.screen);
+    const now = read();
+    const windows = { ...(pick(now, k).windows || {}), [kind]: b };
+    all = store(now, k, "windows", windows);
+    try {
+      localStorage.setItem(KEY, JSON.stringify(all));
+    } catch {}
+  }
+
+  /** Keep this window's place and size as `kind` whenever it is moved or resized. */
+  function trackWindow(kind) {
+    let timer = 0;
+    const save = async () => {
+      try {
+        const w = root.__TAURI__ && root.__TAURI__.window && root.__TAURI__.window.getCurrentWindow();
+        if (w) {
+          const scale = await w.scaleFactor();
+          const at = (await w.outerPosition()).toLogical(scale), size = (await w.innerSize()).toLogical(scale);
+          if (await w.isMinimized()) return;
+          keepWindow(kind, { x: Math.round(at.x), y: Math.round(at.y), w: Math.round(size.width), h: Math.round(size.height) });
+        } else {
+          keepWindow(kind, { x: root.screenX, y: root.screenY, w: root.innerWidth, h: root.innerHeight });
+        }
+      } catch {}
+    };
+    const later = () => {
+      clearTimeout(timer);
+      timer = setTimeout(save, 400);
+    };
+    try {
+      const w = root.__TAURI__ && root.__TAURI__.window && root.__TAURI__.window.getCurrentWindow();
+      if (w) {
+        w.onMoved(later);
+        w.onResized(later);
+        return;
+      }
+    } catch {}
+    // a browser tells of a resize but not of a move: the place is taken then and on leaving
+    root.addEventListener("resize", later);
+    root.addEventListener("pagehide", save);
+  }
+
   apply();
-  root.NumeraLayout = { get, set, keep, apply, screen: () => key, ...api };
+  root.NumeraLayout = { get, set, keep, apply, screen: () => key, windowFor, keepWindow, trackWindow, ...api };
 })(typeof window !== "undefined" ? window : globalThis);

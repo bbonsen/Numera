@@ -261,13 +261,17 @@ const windowOf = new Map();
 
 // Opens the window `w` = { key, id, title, width, height }, or shows `w` in the window that
 // already has this key. False if that is not possible (a browser's pop-up blocker).
+// A new window takes the place and size of the plot window last moved on this screen.
 async function openFigureWindow(w, activate = false) {
+  const at = window.NumeraLayout.windowFor("figure");
+  const size = { width: at?.w ?? w.width, height: at?.h ?? w.height };
   if (TAURI) {
-    await TAURI.core.invoke("show_figure", { ...w, activate });
+    await TAURI.core.invoke("show_figure", { ...w, ...size, x: at?.x ?? null, y: at?.y ?? null, activate });
     return true;
   }
   const q = new URLSearchParams({ id: w.id, title: w.title, token: TOKEN });
-  return !!window.open(`figure.html?${q}`, `numera-${w.key}`, `popup,width=${w.width},height=${w.height}`);
+  const place = at?.x != null ? `,left=${at.x},top=${at.y}` : "";
+  return !!window.open(`figure.html?${q}`, `numera-${w.key}`, `popup,width=${size.width},height=${size.height}${place}`);
 }
 
 // Open the plots of a run. Returns one entry per figure: its window, or null to draw it inline.

@@ -593,7 +593,7 @@ pub(crate) fn json_value(v: &Json) -> Result<numera_core::Value, String> {
 }
 
 /// Keep only the instance fields the expanded subsystem needs.
-pub(crate) fn expanded(inst: &Map<String, Json>, blocks: Vec<Json>, connections: Json) -> Json {
+pub(crate) fn expanded(inst: &Map<String, Json>, blocks: Vec<Json>, connections: Json, links: Option<Json>) -> Json {
     let mut o = Map::new();
     for k in ["id", "pos", "size", "rotation"] {
         if let Some(v) = inst.get(k) {
@@ -603,5 +603,8 @@ pub(crate) fn expanded(inst: &Map<String, Json>, blocks: Vec<Json>, connections:
     o.insert("type".into(), json!("subsystem"));
     o.insert("blocks".into(), Json::Array(blocks));
     o.insert("connections".into(), connections);
+    if let Some(l) = links {
+        o.insert("links".into(), l);
+    }
     Json::Object(o)
 }

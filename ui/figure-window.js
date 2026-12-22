@@ -36,6 +36,8 @@
   }
 
   document.title = params.get("title") || "Figure";
+  // a plot window moved or resized is where the next ones open, on this screen
+  window.NumeraLayout?.trackWindow("figure");
   show(Number(params.get("id")));
   // the cell was run again: the same window shows its new plot
   // (listening on this window only: `event.listen` also hears what is sent to other plot windows)

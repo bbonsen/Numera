@@ -86,3 +86,52 @@ test("pasting elsewhere keeps the place when it is in view, else goes to the mid
   // no view known: where they were
   assert.deepEqual(S.pasteOffset(box, null, false, 1), [0, 0]);
 });
+
+// V1 and G outside; R1 and C1 inside `plant`, reached through its connection ports p and n
+const circuit = () => ({
+  blocks: [
+    { id: "V1", type: "ConstantVoltage", pos: [0, 0] },
+    { id: "G", type: "Ground", pos: [0, 200] },
+    { id: "plant", type: "subsystem", pos: [200, 100],
+      blocks: [
+        { id: "p", type: "connection_port", pos: [40, 40] },
+        { id: "n", type: "connection_port", pos: [40, 140] },
+        { id: "R1", type: "Resistor", pos: [140, 40] },
+        { id: "C1", type: "Capacitor", pos: [260, 40] },
+      ],
+      connections: [],
+      links: [["p.p", "R1.p"], ["R1.n", "C1.p"], ["C1.n", "n.p"]] },
+  ],
+  connections: [],
+  links: [["V1.p", "plant.p"], ["plant.n", "G.p"], ["V1.n", "G.p"]],
+});
+
+test("expanding joins the links through the connection ports", () => {
+  const d = circuit();
+  const r = S.expand(d, "plant");
+  assert.deepEqual(r.ids, ["R1", "C1"]);
+  assert.ok(!d.blocks.some((b) => b.type === "connection_port"));
+  const set = (ls) => ls.map(([a, b]) => [a, b].sort().join(" — ")).sort();
+  assert.deepEqual(set(d.links), set([["V1.n", "G.p"], ["V1.p", "R1.p"], ["R1.n", "C1.p"], ["G.p", "C1.n"]]));
+});
+
+test("a port linked to several ports joins them all", () => {
+  const nodes = S.joinThrough([["A.p", "X"], ["X", "B.p"], ["X", "Y"], ["Y", "C.p"], ["D.p", "E.p"]], (e) => (/^[XY]$/.test(e) ? e : null));
+  assert.deepEqual(nodes, [["D.p", "E.p"], ["A.p", "B.p"], ["A.p", "C.p"]]);
+});
+
+test("grouping gives a link across the edge a connection port", () => {
+  const links = [["V1.p", "R1.p"], ["R1.n", "C1.p"], ["C1.n", "G.p"], ["V1.n", "G.p"], ["R1.p", "S.p"]];
+  let k = 0;
+  const r = S.splitLinks(links, new Set(["R1", "C1"]), "sub", () => `P${++k}`);
+  assert.deepEqual(r.ports.map((p) => [p.id, p.end]), [["P1", "R1.p"], ["P2", "C1.n"]]);
+  assert.deepEqual(r.inner, [["R1.p", "P1.p"], ["R1.n", "C1.p"], ["C1.n", "P2.p"]]);
+  assert.deepEqual(r.outer, [["sub.P1", "V1.p"], ["sub.P2", "G.p"], ["V1.n", "G.p"], ["sub.P1", "S.p"]]);
+  // grouped and expanded again: the same circuit
+  const d = { blocks: [{ id: "V1", type: "x" }, { id: "G", type: "x" }, { id: "S", type: "x" },
+    { id: "sub", type: "subsystem", pos: [0, 0], blocks: [{ id: "P1", type: "connection_port" }, { id: "P2", type: "connection_port" }, { id: "R1", type: "Resistor", pos: [0, 0] }, { id: "C1", type: "Capacitor", pos: [0, 0] }],
+      connections: [], links: r.inner }], connections: [], links: r.outer };
+  S.expand(d, "sub");
+  const set = (ls) => ls.map(([a, b]) => [a, b].sort().join(" — ")).sort();
+  assert.deepEqual(set(d.links), set([["V1.p", "R1.p"], ["R1.n", "C1.p"], ["C1.n", "G.p"], ["V1.n", "G.p"], ["V1.p", "S.p"]]));
+});

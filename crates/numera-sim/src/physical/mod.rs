@@ -126,6 +126,17 @@ fn split_port(s: &str) -> (&str, usize) {
 
 /// Replace every set of linked components by one network block (see the module docs).
 pub fn lower(model: &Model) -> Result<Model, String> {
+    // connection ports left on the top level lead nowhere: drop them and their links
+    let open: Vec<&str> = model.blocks.iter().filter(|b| matches!(b.kind, BlockKind::ConnectionPort)).map(|b| b.id.as_str()).collect();
+    if !open.is_empty() {
+        let end = |e: &String| e.split_once('.').map_or(e.as_str(), |(id, _)| id).to_string();
+        let model = Model {
+            blocks: model.blocks.iter().filter(|b| !matches!(b.kind, BlockKind::ConnectionPort)).cloned().collect(),
+            links: model.links.iter().filter(|(a, b)| !open.contains(&end(a).as_str()) && !open.contains(&end(b).as_str())).cloned().collect(),
+            ..model.clone()
+        };
+        return lower(&model);
+    }
     let phys: Vec<usize> = (0..model.blocks.len()).filter(|&i| matches!(model.blocks[i].kind, BlockKind::Physical { .. })).collect();
     // probes: (probe id, signal), by the component they read
     let probes: Vec<(&str, &str)> = model.blocks.iter().filter_map(|b| if let BlockKind::Probe { signal } = &b.kind { Some((b.id.as_str(), signal.as_str())) } else { None }).collect();
@@ -146,9 +157,9 @@ pub fn lower(model: &Model) -> Result<Model, String> {
         }
     }
     for &i in &phys {
-        if model.blocks[i].id.contains(PATH_SEP) {
+        if model.blocks[i].cond.is_some() {
             let shown = model.blocks[i].id.replace(PATH_SEP, "/");
-            return Err(format!("{shown}: physical components inside subsystems come in a later version"));
+            return Err(format!("{shown}: a physical component cannot be in a conditional subsystem (a network always runs)"));
         }
     }
     // group the components by links
@@ -214,7 +225,8 @@ pub fn lower(model: &Model) -> Result<Model, String> {
         let ids: Vec<&str> = insts.iter().map(|i| i.id).collect();
         let links: Vec<(String, String)> = model.links.iter().filter(|(a, _)| ids.contains(&a.split_once('.').map_or(a.as_str(), |(id, _)| id))).cloned().collect();
         let mine: Vec<(&str, &str)> = probes.iter().filter(|(_, s)| ids.contains(&s.split_once('.').map_or(*s, |(c, _)| c))).copied().collect();
-        let net = network::build(&insts, &links, network::Options { steady: model.steady_start, probes: mine.iter().map(|(_, s)| s.to_string()).collect() })?;
+        let net = network::build(&insts, &links, network::Options { steady: model.steady_start, probes: mine.iter().map(|(_, s)| s.to_string()).collect() })
+            .map_err(|e| e.replace(PATH_SEP, "/"))?;
         // outputs that follow an input at once come from a tap block (see Network::tap_outputs)
         let tap_id = if net.tap_outputs().is_empty() {
             None

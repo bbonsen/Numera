@@ -2,13 +2,19 @@
 // tests (ui/tests/subsystems.test.mjs) can run them without a page:
 //
 //   expand(d, id)       a subsystem's blocks go back into the diagram that holds it, the
-//                       wires through its inports and outports joined up again
+//                       wires through its inports and outports joined up again, and the
+//                       physical links through its connection ports
+//   splitLinks(…)       the physical links when blocks go into a new subsystem: links that
+//                       cross its edge get a connection port
 //   pasteOffset(…)      where pasted blocks go: beside the originals in the place they were
 //                       copied from, elsewhere (another subsystem, another tab) where they
 //                       were, or in the middle of the view when that is out of sight
 //
 // A diagram is `{ blocks, connections, links?, notes? }`; a connection is
 // `[source, "target:port", editorData?]`, a source `"id"` or `"id:port"` (ports from 1).
+// A link is `["R1.n", "C1.p"]`: physical ports, `block.port`. A connection port block
+// (`type: "connection_port"`) in a subsystem is a physical port of the subsystem: inside it
+// is linked as `P1.p`, outside the subsystem's port is `sub.P1`.
 (function (root) {
   "use strict";
 
@@ -16,6 +22,63 @@
     const i = s.lastIndexOf(":");
     return i < 0 ? { id: s, port: 1 } : { id: s.slice(0, i), port: parseInt(s.slice(i + 1), 10) || 1 };
   }
+  const CPORT = "connection_port";
+  const linkId = (e) => { const k = e.lastIndexOf("."); return k < 0 ? e : e.slice(0, k); };
+  const linkPort = (e) => { const k = e.lastIndexOf("."); return k < 0 ? "" : e.slice(k + 1); };
+  /**
+   * Links with the nodes taken out: `node(end)` is the name of the node an end stands for (a
+   * connection port) or null. The ports linked to one node, directly or through other nodes,
+   * are linked directly, in a chain from the first; links without a node stay as they are.
+   */
+  function joinThrough(links, node) {
+    const out = [], parent = new Map(), order = [];
+    const find = (a) => { while (parent.get(a) !== a) { parent.set(a, parent.get(parent.get(a))); a = parent.get(a); } return a; };
+    const add = (a) => { if (!parent.has(a)) { parent.set(a, a); order.push(a); } return a; };
+    for (const l of links) {
+      const [a, b] = l, na = node(a), nb = node(b);
+      if (na == null && nb == null) { out.push(l); continue; }
+      const ra = find(add(na ?? a)), rb = find(add(nb ?? b));
+      if (ra !== rb) parent.set(rb, ra);
+    }
+    const isNode = new Set(links.flatMap(([a, b]) => [node(a), node(b)]).filter((x) => x != null));
+    const first = new Map();
+    for (const e of order) {
+      if (isNode.has(e)) continue;
+      const r = find(e);
+      if (first.has(r)) out.push([first.get(r), e]);
+      else first.set(r, e);
+    }
+    return out;
+  }
+
+  /**
+   * The links of a diagram when the blocks `ids` (a Set) go into a new subsystem `subId`.
+   * Links between two of them go inside; a link across the edge goes through a connection
+   * port, one per port inside (named by `newPort()`); the rest stay. Returns
+   * `{ inner, outer, ports }`, `ports` as `[{ id, end, outside }]`: the port inside it serves
+   * and the first port outside it is linked to.
+   */
+  function splitLinks(links, ids, subId, newPort) {
+    const inner = [], outer = [], ports = [], byEnd = new Map();
+    for (const l of links || []) {
+      const [a, b] = l, ia = ids.has(linkId(a)), ib = ids.has(linkId(b));
+      if (ia && ib) inner.push(l);
+      else if (!ia && !ib) outer.push(l);
+      else {
+        const [inEnd, outEnd] = ia ? [a, b] : [b, a];
+        let p = byEnd.get(inEnd);
+        if (!p) {
+          p = { id: newPort(), end: inEnd, outside: outEnd };
+          byEnd.set(inEnd, p);
+          ports.push(p);
+          inner.push([inEnd, `${p.id}.p`]);
+        }
+        outer.push([`${subId}.${p.id}`, outEnd]);
+      }
+    }
+    return { inner, outer, ports };
+  }
+
   function shiftWire(m, dx, dy) {
     if (!m || typeof m !== "object") return m;
     const o = JSON.parse(JSON.stringify(m));
@@ -42,7 +105,8 @@
     if (!sub || sub.type !== "subsystem") return { error: `${id} is not a subsystem` };
     if (sub.control) return { error: `${id} runs only when its ${sub.control} input says so: expanded, its blocks would run always` };
     if (sub.mask) return { error: `${id} has a mask: its blocks use the mask's parameters` };
-    const inner = (sub.blocks || []).filter((b) => b.type !== "inport" && b.type !== "outport");
+    const inner = (sub.blocks || []).filter((b) => b.type !== "inport" && b.type !== "outport" && b.type !== CPORT);
+    const cports = new Set(sub.blocks.filter((b) => b.type === CPORT).map((b) => b.id));
     if (!inner.length) return { error: `${id} is empty` };
     const ins = sub.blocks.filter((b) => b.type === "inport").map((b) => b.id);
     const outs = sub.blocks.filter((b) => b.type === "outport").map((b) => b.id);
@@ -100,11 +164,13 @@
 
     d.blocks.splice(at, 1, ...moved);
     d.connections = [...kept, ...wires];
-    const links = (sub.links || []).map(([a, b]) => [a, b].map((e) => {
-      const i = e.lastIndexOf(".");
-      return `${rename.get(e.slice(0, i)) ?? e.slice(0, i)}${e.slice(i)}`;
-    }));
-    if (links.length) d.links = [...(d.links || []), ...links];
+    // links: what met at a connection port, inside and outside, is linked directly
+    const NODE = "\u0000";
+    const inside = (sub.links || []).map(([a, b]) => [a, b].map((e) => (cports.has(linkId(e)) ? NODE + linkId(e) : `${rename.get(linkId(e)) ?? linkId(e)}.${linkPort(e)}`)));
+    const outside = (d.links || []).map((l) => (l.slice(0, 2).some((e) => linkId(e) === id) ? l.slice(0, 2).map((e) => (linkId(e) === id ? NODE + linkPort(e) : e)) : l));
+    const links = joinThrough([...outside, ...inside], (e) => (e.startsWith(NODE) ? e : null));
+    if (links.length) d.links = links;
+    else delete d.links;
     const notes = (sub.notes || []).map((n) => ({ ...n, pos: [n.pos[0] + dx, n.pos[1] + dy] }));
     if (notes.length) d.notes = [...(d.notes || []), ...notes];
     return { ids: moved.map((b) => b.id) };
@@ -128,7 +194,7 @@
     return [Math.round(dx), Math.round(dy)];
   }
 
-  const api = { expand, pasteOffset, parseEnd };
+  const api = { expand, pasteOffset, parseEnd, splitLinks, joinThrough };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.NumeraSubsystems = api;
 })(typeof window !== "undefined" ? window : globalThis);

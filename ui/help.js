@@ -315,7 +315,8 @@ brings it back. All keys: <a href="#" data-goto="guide:keys">Keyboard shortcuts<
 (<kbd>${MOD}</kbd>+<kbd>K</kbd>) too.</p>
 <p>Numera remembers the width of the sidebar and the tab it shows, the width of the assistant panel, the height of the console and
 the divider between notebook and diagram for each screen: on a laptop and on a large monitor each keeps its own, and moving the window
-to the other screen brings that screen's layout. The open files come back at the next start.</p>
+to the other screen brings that screen's layout. The diagram's window and the plot windows open where they were last on that
+screen, at the size they had. The open files come back at the next start.</p>
 <h3>Scripts</h3>
 <p>Plain scripts (<code>.nm</code>, <code>.m</code>) open in script mode: one code file, where lines starting
 with <code>%%</code> split it into sections you can run one at a time. It looks like the console, but
@@ -921,7 +922,7 @@ blocks with the wires between them, also into another subsystem or another diagr
 middle of the view if that place is out of sight. <kbd>${MOD}</kbd>+<kbd>G</kbd> (<b>Make subsystem</b>) puts the selection in a new
 subsystem; wires that cross its edge get inports and outports, top to bottom as the blocks they lead to. <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd>
 (<b>Expand subsystem</b>) does the opposite: the subsystem's blocks go back in its place, its wires joined up. Physical components
-cannot go in a subsystem yet.</p>
+go in subsystems too: a link that crosses the edge gets a <b>connection port</b> (see Physical modelling).</p>
 <p><b>Changes by the assistant.</b> Tick <b>Share</b> in the assistant panel with a diagram open and ask for a change
 (“add a PI controller before the plant and simulate it”). The assistant lists each change — blocks added or removed, wires, parameters — checked
 against the diagram; parameters holding code are marked. <b>Apply</b> makes the change as one undo step, <b>Reject</b> leaves the
@@ -1080,7 +1081,13 @@ simulator (and Newton's method where an own component needs it), the switching o
 and the result matches the simulation step by step. Use RK4, or ROS2 for stiff models (a diode's tiny on-resistance): it stays
 stable at a step a board can keep. Components that only make up the simulated plant (behind an analog input and a PWM output) stay
 out of the firmware.</p>
-<p>Not yet: components inside subsystems, live tuning of component parameters, and <code>when</code> equations.
+<p><b>In subsystems.</b> Components can sit in subsystems, at any depth. A <b>Connection port</b> block (under Scopes &amp; ports)
+in a subsystem is one of its physical ports: link the components inside to it, and outside link to the port of that name on the
+subsystem's block (its <b>side</b> puts it on the left or right). What is linked to it inside and outside is one node, so a network
+can spread over several levels and is simulated, linearized and generated to C as one. <b>Make subsystem</b> adds the connection
+ports itself. Components cannot be in a conditional subsystem: a network always runs. In the file a subsystem has its own
+<code>"links"</code>, and outside its ports are <code>"plant.p"</code>.</p>
+<p>Not yet: live tuning of component parameters, and <code>when</code> equations.
 The design is in <code>docs/PHYSICAL-MODELLING.md</code>.</p>`,
     },
     {

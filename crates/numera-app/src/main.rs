@@ -94,10 +94,21 @@ fn take_opened_files(state: tauri::State<'_, OpenedFiles>) -> Vec<String> {
     std::mem::take(&mut *state.0.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// A window's place and size in logical pixels, as `ui/layout.js` remembers it per screen.
+#[derive(serde::Deserialize)]
+struct Bounds {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
 /// Open the block diagram's window, or bring it to the front. It asks the main window for the
-/// diagram itself (`ui/model-window.js`). Async for the same reason as `show_figure`.
+/// diagram itself (`ui/model-window.js`). `bounds` is where it was on this screen (fitted to the
+/// screen already); without it, the window goes beside the main window. Async for the same
+/// reason as `show_figure`.
 #[tauri::command]
-async fn show_model_window(app: tauri::AppHandle) -> Result<(), String> {
+async fn show_model_window(app: tauri::AppHandle, bounds: Option<Bounds>) -> Result<(), String> {
     let show = || -> tauri::Result<()> {
         if let Some(w) = app.get_webview_window(MODEL_WINDOW) {
             if w.is_minimized()? {
@@ -108,6 +119,9 @@ async fn show_model_window(app: tauri::AppHandle) -> Result<(), String> {
         let mut w = WebviewWindowBuilder::new(&app, MODEL_WINDOW, WebviewUrl::App("model.html".into()))
             .title("Block diagram — Numera")
             .min_inner_size(700.0, 450.0);
+        if let Some(b) = &bounds {
+            return w.position(b.x, b.y).inner_size(b.w.max(700.0), b.h.max(450.0)).build().map(|_| ());
+        }
         // Beside the main window, so that the notebook stays in view: to its right if the
         // screen has room, otherwise both windows share the screen, half and half.
         let mut place = (None, (1180.0, 800.0));
@@ -145,9 +159,12 @@ const FIGURE_PREFIX: &str = "figure-";
 
 /// Show figure `id` in the plot window `key`, opening it if needed. The window loads the
 /// figure from the kernel itself (`ui/figure-window.js`). `activate` also gives it the keyboard.
+/// A new window goes to `x`, `y` (where a plot window was last on this screen), each further
+/// one a little lower and to the right; without them, it is staggered over the main window.
 /// Async, because creating a window in a
 /// synchronous command deadlocks on Windows.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // the arguments of a command come from the page by name
 async fn show_figure(
     app: tauri::AppHandle,
     key: String,
@@ -155,6 +172,8 @@ async fn show_figure(
     title: String,
     width: f64,
     height: f64,
+    x: Option<f64>,
+    y: Option<f64>,
     activate: bool,
 ) -> Result<(), String> {
     let label = format!("{FIGURE_PREFIX}{key}");
@@ -179,7 +198,10 @@ async fn show_figure(
             .inner_size(width, height)
             .min_inner_size(240.0, 180.0)
             .focused(activate);
-        if let Some(main) = app.get_webview_window("main") {
+        if let (Some(x), Some(y)) = (x, y) {
+            let step = 28.0 * (n % 12) as f64;
+            w = w.position(x + step, y + step);
+        } else if let Some(main) = app.get_webview_window("main") {
             let at = main.outer_position()?.to_logical::<f64>(main.scale_factor()?);
             let step = 60.0 + 28.0 * (n % 12) as f64;
             w = w.position(at.x + 280.0 + step, at.y + step);

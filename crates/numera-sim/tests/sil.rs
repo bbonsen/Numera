@@ -492,3 +492,25 @@ fn generated_c_matches_simulation_hydraulic_and_thermal() {
     check_sil(&physical_example("hydraulic_cylinder", "rk4", 1e-4, 0.6), "hydraulic_cylinder_rk4");
     check_sil(&physical_example("hydraulic_cylinder", "ros2", 1e-4, 0.6), "hydraulic_cylinder");
 }
+
+/// One network over nested subsystems (connection ports), with a probe two levels down.
+#[test]
+fn generated_c_matches_simulation_network_in_subsystems() {
+    let m = parse_model(r#"{"name":"nested","dt":0.01,"t_end":5,"solver":"rk4",
+      "blocks":[{"id":"u","type":"step","time":0},{"id":"V1","type":"SignalVoltage"},{"id":"G","type":"Ground"},
+        {"id":"AM","type":"CurrentSensor"},{"id":"i","type":"outport"},{"id":"vc","type":"outport"},{"id":"vc2","type":"outport"},
+        {"id":"plant","type":"subsystem",
+         "blocks":[{"id":"p","type":"connection_port"},{"id":"n","type":"connection_port"},{"id":"R1","type":"Resistor","R":1},
+           {"id":"L1","type":"Inductor","L":1},{"id":"VS","type":"VoltageSensor"},{"id":"y","type":"outport"},{"id":"y2","type":"outport"},
+           {"id":"cap","type":"subsystem",
+            "blocks":[{"id":"a","type":"connection_port"},{"id":"b","type":"connection_port"},{"id":"C1","type":"Capacitor","C":1},
+              {"id":"pr","type":"probe","signal":"C1.v"},{"id":"z","type":"outport"}],
+            "connections":[["pr","z"]],
+            "links":[["a.p","C1.p"],["C1.n","b.p"]]}],
+         "connections":[["VS","y"],["cap","y2"]],
+         "links":[["p.p","R1.p"],["R1.n","L1.p"],["L1.n","cap.a"],["cap.b","n.p"],["VS.p","cap.a"],["VS.n","n.p"]]}],
+      "connections":[["u","V1"],["AM","i"],["plant:1","vc"],["plant:2","vc2"]],
+      "links":[["V1.p","AM.p"],["AM.n","plant.p"],["plant.n","G.p"],["V1.n","G.p"]]}"#)
+    .unwrap();
+    check_sil(&m, "phys_nested");
+}

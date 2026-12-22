@@ -42,3 +42,17 @@ test("remembered sizes are fitted to the window", () => {
   // nonsense is dropped
   assert.deepEqual(L.fit({ side: "wide" }, 1600, 900), {});
 });
+
+test("a remembered window is fitted to the screen it opens on", () => {
+  const area = { x: 0, y: 25, w: 1512, h: 920 };
+  // on screen: as it was
+  assert.deepEqual(L.placeWindow({ x: 100, y: 80, w: 800, h: 600 }, area), { x: 100, y: 80, w: 800, h: 600 });
+  // from a larger screen: no larger than this one, and inside it
+  assert.deepEqual(L.placeWindow({ x: 2400, y: -40, w: 2000, h: 600 }, area), { x: 0, y: 25, w: 1512, h: 600 });
+  // a size alone stays a size; nothing remembered is nothing
+  assert.deepEqual(L.placeWindow({ w: 100, h: 90 }, area), { w: 240, h: 180 });
+  assert.equal(L.placeWindow(undefined, area), null);
+  // kept per screen, beside the panel sizes
+  const all = L.store(L.store({}, "1512x982", "side", 300), "1512x982", "windows", { figure: { x: 1, y: 2, w: 3, h: 4 } });
+  assert.deepEqual(L.pick(all, "1512x982"), { side: 300, windows: { figure: { x: 1, y: 2, w: 3, h: 4 } } });
+});
