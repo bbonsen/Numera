@@ -1469,7 +1469,8 @@ they open, and the instance shows them (↑) until you press <b>Mark as reviewed
 double-click it to change that copy in this model only; <b>Restore link</b> takes the library's block again.</p>
 <p><b>State charts.</b> Double-click a state-machine block to edit it. Drop a state onto another (or drag it there) to make it a
 substate; a state with substates has <b>exclusive</b> substates (one active, starting at the initial one) or <b>parallel</b> ones
-(all active, dashed borders), and a <b>history</b> junction (H: resume the last substate, H*: all of them). Actions can
+(all active, dashed borders; a transition from one parallel state to another leaves their parent and enters it again, the
+other regions starting over), and a <b>history</b> junction (H: resume the last substate, H*: all of them). Actions can
 <code>send(name)</code> a <b>local</b> event, taken by the other states in the same step, or an <b>output</b> event, an output port that
 another chart reads with a <b>count</b> input event. <b>Exact triggers</b> runs the chart at the instant an event, a guard or a timer
 fires instead of the next sample. After a simulation the chart shows the active states; the bar at its top plays the run.
@@ -1477,7 +1478,8 @@ See <code>examples/traffic_light.nsim</code>.</p>
 <p>A <b>junction</b> (palette) branches a transition: the segments leaving it are tried in order, each with its own guard and action,
 and the path is taken only when it reaches a state. A <b>function</b> (palette) is a flow of junctions with inputs and outputs that
 actions and guards call by name, such as <code>y = sat(u, -1, 1)</code>; double-click it to draw it. Its code can read (not change) the
-chart's inputs, outputs and variables, and renaming it renames its calls. Write a chart's inputs and outputs as
+chart's inputs, outputs and variables and the time <code>t</code>, its inputs and outputs written as <code>x[3]</code> are vectors, and
+renaming it renames its calls. Write a chart's inputs and outputs as
 <code>u, pos[3]</code> to make <code>pos</code> a vector of 3, and give a variable a vector value such as <code>[0 0 0]</code>; the code
 indexes them as <code>pos(k)</code>.</p>
 <p><b>Truth tables.</b> A <b>Truth table</b> block (in <b>Custom</b>) decides by a grid: conditions in rows (expressions of its

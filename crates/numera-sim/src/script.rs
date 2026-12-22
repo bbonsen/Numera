@@ -140,6 +140,11 @@ pub struct CFunc {
     pub n_out: usize,
     /// Which inputs are vectors (C arrays): a vector variable is passed by name there.
     pub vec_in: Vec<bool>,
+    /// The width each vector input must have (0: any).
+    pub in_w: Vec<usize>,
+    /// The width of each output (1: a scalar). A vector output is written through a pointer
+    /// argument, the first one too (the function then returns 0).
+    pub out_w: Vec<usize>,
 }
 
 static NO_VECTORS: std::sync::LazyLock<HashMap<String, usize>> = std::sync::LazyLock::new(HashMap::new);
@@ -331,27 +336,40 @@ impl CTranslator<'_> {
             return Err(format!("{}: `{f}` has {} output(s), not {}", self.what, cf.n_out, lv.len()));
         }
         let mut a: Vec<String> = self.call_args(f, cf, args, vars)?;
+        let ow = |j: usize| cf.out_w.get(j).copied().unwrap_or(1);
+        // scalar outputs go through temporaries; a vector output is written into its variable
         let mut targets = Vec::new();
         for (j, l) in lv.iter().enumerate() {
             let t = match l {
+                LValue::Var(n) if ow(j) > 1 => match self.vectors.get(n) {
+                    Some(&w) if w == ow(j) => format!("v_{n}"),
+                    _ => return Err(format!("{}: output {} of `{f}` is a vector of {}, but `{n}` {}", self.what, j + 1, ow(j), self.vectors.get(n).map_or("is not a vector".to_string(), |w| format!("has {w} elements")))),
+                },
                 LValue::Var(n) if !self.vectors.contains_key(n) => format!("v_{n}"),
                 LValue::Ignore => String::new(),
-                _ => return self.err("a graphical function's output assigned to something other than a scalar variable"),
+                _ => return self.err("a graphical function's output assigned to something other than a variable"),
             };
-            if j > 0 {
+            if ow(j) > 1 {
+                a.push(if t.is_empty() { "NULL".into() } else { t.clone() });
+            } else if j > 0 {
                 a.push(if t.is_empty() { "NULL".into() } else { format!("&nm_o{j}") });
             }
             targets.push(t);
         }
         a.extend((lv.len().max(1)..cf.n_out).map(|_| "NULL".to_string()));
+        if lv.is_empty() && ow(0) > 1 {
+            a.insert(cf.n_in, "NULL".into());
+        }
         let _ = writeln!(out, "{pad}{{");
         for j in 1..lv.len() {
-            let _ = writeln!(out, "{pad}    real_t nm_o{j} = 0.0; (void)nm_o{j};");
+            if ow(j) == 1 {
+                let _ = writeln!(out, "{pad}    real_t nm_o{j} = 0.0; (void)nm_o{j};");
+            }
         }
-        let first = if targets[0].is_empty() { String::new() } else { format!("{} = ", targets[0]) };
+        let first = if targets[0].is_empty() || ow(0) > 1 { String::new() } else { format!("{} = ", targets[0]) };
         let _ = writeln!(out, "{pad}    {first}{}({});", cf.c_name, a.join(", "));
         for (j, t) in targets.iter().enumerate().skip(1) {
-            if !t.is_empty() {
+            if !t.is_empty() && ow(j) == 1 {
                 let _ = writeln!(out, "{pad}    {t} = nm_o{j};");
             }
         }
@@ -364,9 +382,18 @@ impl CTranslator<'_> {
         }
         args.iter()
             .enumerate()
-            .map(|(k, x)| match x.strip() {
-                Expr::Ident(n) if cf.vec_in.get(k).copied().unwrap_or(false) && self.vectors.contains_key(n) => Ok(format!("v_{n}")),
-                _ => self.expr(x, vars),
+            .map(|(k, x)| {
+                let want = cf.in_w.get(k).copied().unwrap_or(0);
+                match x.strip() {
+                    Expr::Ident(n) if cf.vec_in.get(k).copied().unwrap_or(false) && self.vectors.contains_key(n) => {
+                        if want > 0 && self.vectors[n] != want {
+                            return Err(format!("{}: input {} of `{f}` is a vector of {want}, but `{n}` has {} elements", self.what, k + 1, self.vectors[n]));
+                        }
+                        Ok(format!("v_{n}"))
+                    }
+                    _ if want > 0 => Err(format!("{}: input {} of `{f}` is a vector of {want}: give it a vector variable", self.what, k + 1)),
+                    _ => self.expr(x, vars),
+                }
             })
             .collect()
     }
@@ -561,6 +588,9 @@ impl CTranslator<'_> {
                     return self.err(format!("indexing `{f}(…)`"));
                 }
                 if let Some(cf) = self.funcs.get(f) {
+                    if cf.out_w.first().is_some_and(|&w| w > 1) {
+                        return Err(format!("{}: the first output of `{f}` is a vector: call it as an assignment, `y = {f}(…)`, with y a vector of the same width", self.what));
+                    }
                     let mut a = self.call_args(f, cf, args, vars)?;
                     a.extend((1..cf.n_out).map(|_| "NULL".to_string()));
                     return Ok(format!("{}({})", cf.c_name, a.join(", ")));

@@ -365,6 +365,9 @@ pub struct RunState {
     /// Input history of the transport delays, per block and element: (time, value) at major
     /// time points, oldest first.
     pub delay_hist: HashMap<usize, Vec<VecDeque<(f64, f64)>>>,
+    /// The step of a fixed-step run: its delays read their history as the generated C reads
+    /// its buffers ([`crate::timing::grid_delay`]).
+    pub delay_dt: Option<f64>,
     /// Exact charts: the input events located at the current instant, by chart.
     pub chart_fired: HashMap<usize, Vec<bool>>,
     /// Outputs of the blocks of conditional subsystems, kept while they do not execute.
@@ -1189,6 +1192,7 @@ impl Compiled {
                 .filter(|&i| matches!(self.model.blocks[i].kind, BlockKind::TransportDelay { .. } | BlockKind::VariableDelay { .. }))
                 .map(|i| (i, vec![VecDeque::new(); self.width(i)]))
                 .collect(),
+            delay_dt: None,
             chart_fired: HashMap::new(),
             ghold: vec![0.0; self.ny],
             pending_resets: Vec::new(),
@@ -1475,6 +1479,7 @@ impl Compiled {
             rt: None,
             error: None,
             delay_hist: HashMap::new(),
+            delay_dt: None,
             chart_fired: HashMap::new(),
             ghold: Vec::new(),
             pending_resets: Vec::new(),
@@ -1966,10 +1971,10 @@ impl Compiled {
                     clamp(rs.xd[od + k])
                 }
                 BlockKind::Integrator { lower, upper, .. } => limit(x[o + k], *lower, *upper),
-                BlockKind::TransportDelay { delay, initial } => delayed(&rs.delay_hist[&i][k], t - delay, initial.get(k)),
+                BlockKind::TransportDelay { delay, initial } => history_delay(&rs.delay_hist[&i][k], t - delay, initial.get(k), rs.delay_dt),
                 BlockKind::VariableDelay { max_delay, initial } => {
                     let d = self.variable_delay(u(1), *max_delay);
-                    delayed(&rs.delay_hist[&i][k], t - d, initial.get(k))
+                    history_delay(&rs.delay_hist[&i][k], t - d, initial.get(k), rs.delay_dt)
                 }
                 BlockKind::Derivative { .. } => {
                     let j = od + 3 * k;
@@ -2548,6 +2553,24 @@ fn check_new_blocks(model: &Model) -> Result<(), String> {
 
 /// The value of a recorded signal at time s (linear interpolation; `initial` before the
 /// first point, the last value after it).
+/// A delay's value at time `s` from its history: on a fixed-step run (`dt`), as the generated
+/// C computes it ([`crate::timing::grid_delay`], where the history holds both samples on the
+/// grid), otherwise [`delayed`].
+pub fn history_delay(h: &VecDeque<(f64, f64)>, s: f64, initial: f64, dt: Option<f64>) -> f64 {
+    let on_grid = |dt: f64| {
+        let t0 = h.front()?.0;
+        if !t0.is_finite() || s < t0 {
+            return None; // before the history (a restarted delay) or a linearization point
+        }
+        let k0 = (t0 / dt).round() as i64;
+        crate::timing::grid_delay(s, dt, initial, |j| {
+            let (tj, v) = *h.get(usize::try_from(j - k0).ok()?)?;
+            (tj == j as f64 * dt).then_some(v)
+        })
+    };
+    dt.and_then(on_grid).unwrap_or_else(|| delayed(h, s, initial))
+}
+
 pub fn delayed(h: &VecDeque<(f64, f64)>, s: f64, initial: f64) -> f64 {
     if h.front().is_none_or(|p| s < p.0) {
         return initial;
@@ -3036,6 +3059,7 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
     let nx = c.n_states;
     let dt = c.model.dt;
     let mut sim = Sim::new(c, Upd::MINOR, observer);
+    sim.rs.delay_dt = Some(dt);
     let mut x = c.initial_state();
     if carry.is_none() {
         c.init_networks(&mut sim.rs, &mut x);
@@ -3049,6 +3073,7 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
     let mut first = 0;
     if let Some(k) = carry {
         (first, x, sim.rs, sim.out, gprev) = (k.step, k.x, k.rs, k.out, k.gprev);
+        sim.rs.delay_dt = Some(dt);
     }
     for step in first..=steps {
         // the Stop button or Ctrl+C, when the simulation runs from code (`sim`)
@@ -3220,7 +3245,7 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
         // ---- major time point: sample hits and mode updates at t ----
         let mut any_hit = false;
         for (r, ts) in rates.iter().enumerate() {
-            if (rate_k[r] as f64 * ts - t).abs() <= 1e-9 * ts {
+            if crate::timing::is_due(rate_k[r], *ts, t) {
                 any_hit = true;
                 rate_k[r] += 1;
                 for (i, &ri) in rate_of.iter().enumerate() {
@@ -3264,7 +3289,7 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
         let stop = rates
             .iter()
             .enumerate()
-            .map(|(r, ts)| rate_k[r] as f64 * ts)
+            .map(|(r, ts)| crate::timing::hit_time(rate_k[r], *ts))
             .fold(t_end, f64::min);
         let mut jac = None;
         let (t1, step, hh) = loop {

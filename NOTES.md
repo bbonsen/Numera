@@ -481,7 +481,10 @@ to `j1` and segments from `j1` to states, each with a guard and an action, make 
 else, taken only when a whole path reaches a state. **Graphical functions**
 (`"functions": [{"name": "sat", "inputs": ["x"], "outputs": ["y"], "junctions": […],
 "transitions": […]}]`) are flows of junctions that actions and guards call as `y = sat(u)`; they
-also read the chart's inputs, outputs and variables (without changing them).
+also read the chart's inputs, outputs and variables and the time `t` (without changing them),
+and `"sizes": {"x": 3}` in a function makes its input or output `x` a vector. A transition
+between parallel states leaves their parallel parent and enters it again (the other regions
+start in their default states).
 **Vector data**: `"sizes": {"u": 3}` makes input or output `u` a vector, and a variable or
 parameter with a vector value is one; the code indexes them as `u(k)`.
 
