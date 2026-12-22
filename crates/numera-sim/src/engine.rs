@@ -494,6 +494,7 @@ impl Compiled {
         load_data_files(&mut model.blocks)?;
         lower_signal_builders(&mut model.blocks)?;
         crate::truth_table::lower(&mut model.blocks)?;
+        crate::state_table::lower(&mut model.blocks)?;
         check_new_blocks(&model)?;
         // bus types: a typed top-level inport gets one value per element, converted to its type
         let types = bus_types(&model)?;

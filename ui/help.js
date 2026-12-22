@@ -1331,6 +1331,11 @@ to change it), and per decision the numbered actions it runs (<code>speed = 2;</
 matches is taken. The table is checked as you edit: cases no decision covers and decisions that can never be taken are errors,
 decisions that share cases are noted (the first wins). Make the last decision all – as a default. It simulates and generates C like
 a chart. See <code>examples/truth_table.nsim</code>.</p>
+<p><b>State tables.</b> A <b>State table</b> block (in <b>Custom</b>) is a state machine written as a table: a row per state with its
+<b>entry</b>, <b>during</b> and <b>exit</b> code, and under it the transitions that leave it, each with a condition (or <b>after</b>
+seconds in the state), an action and the next state. It starts in the first state (▶); each run, the active state's transitions are
+tried in order (↑ moves one earlier) and the first that holds is taken. Unknown states and transitions that can never be taken are
+errors; states nothing leads to are noted. It simulates and generates C as a chart. See <code>examples/state_table.nsim</code>.</p>
 <figure class="help-shot"><img src="help/app-codegen.png" alt="The C code tab" loading="lazy"><figcaption><b>Generate C</b> shows the generated files in the <b>C code</b> tab; <b>Save files…</b> writes them to a folder.</figcaption></figure>
 <p>From the command line: <code>numera sim model.nsim --plot out.svg</code> and
 <code>numera codegen model.nsim -o firmware/</code> (plain C99 for microcontrollers).</p>

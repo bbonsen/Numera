@@ -263,6 +263,109 @@
     walk(m.blocks);
   }
 
+  // ------------------------------------------------------------ state transition tables
+  // as numera-sim's state_table.rs: states (rows) with entry / during / exit, transitions
+  // { from, guard, after, every, action, to } tried in the order listed
+
+  const always = (t) => !String(t.guard || "").trim() && t.after == null && t.every == null;
+
+  /** { errors, notes } of a state transition table, as the simulator checks it. */
+  function stateTableCheck(states, transitions) {
+    const errors = [], notes = [];
+    if (!states.length) return { errors: ["a state transition table needs at least one state"], notes };
+    const names = states.map((s) => s.name);
+    states.forEach((s, k) => {
+      if (!String(s.name || "").trim()) errors.push(`state ${k + 1} has no name`);
+      else if (names.indexOf(s.name) < k) errors.push(`there are two states named ${s.name}`);
+    });
+    transitions.forEach((t, k) => {
+      const which = `transition ${k + 1} (from ${t.from} to ${t.to})`;
+      if (!names.includes(t.from)) errors.push(`${which}: there is no state ${t.from}`);
+      else if (!names.includes(t.to)) errors.push(`${which}: there is no state ${t.to}`);
+      if (always(t)) {
+        const later = transitions.findIndex((o, j) => j > k && o.from === t.from);
+        if (later >= 0) errors.push(`${which} has no condition, so it is always taken and transition ${later + 1} after it never is; give it a condition or move it last`);
+      }
+    });
+    if (!errors.length) {
+      const seen = new Set([names[0]]);
+      const todo = [names[0]];
+      while (todo.length) {
+        const n = todo.pop();
+        for (const t of transitions) if (t.from === n && !seen.has(t.to)) { seen.add(t.to); todo.push(t.to); }
+      }
+      for (const n of names) if (!seen.has(n)) notes.push(`state ${n} is never reached: no transition leads to it from ${names[0]}`);
+    }
+    return { errors, notes };
+  }
+
+  function newStateTable() {
+    return {
+      inputs: ["u"], outputs: ["y"],
+      states: [{ name: "Off", entry: "y = 0;" }, { name: "On", entry: "y = 1;" }],
+      transitions: [{ from: "Off", guard: "u > 0.5", to: "On" }, { from: "On", guard: "u < 0.4", to: "Off" }],
+    };
+  }
+
+  /** Rename state `from` to `to` in a table, with the transitions that name it. */
+  function renameState(b, from, to) {
+    for (const s of b.states || []) if (s.name === from) s.name = to;
+    for (const t of b.transitions || []) {
+      if (t.from === from) t.from = to;
+      if (t.to === from) t.to = to;
+    }
+  }
+
+  /** A state per row: its actions, then its transitions in order of priority. */
+  function stateTableEditor(box, b, { el, mutate }) {
+    const states = b.states || (b.states = []);
+    const trs = b.transitions || (b.transitions = []);
+    const text = (parent, value, opts, set) => {
+      const inp = el("input", { type: "text", spellcheck: "false", value: value ?? "", ...opts }, parent);
+      inp.addEventListener("change", () => mutate(() => set(inp.value)));
+      return inp;
+    };
+    el("label", {}, box, "States and transitions");
+    states.forEach((st, k) => {
+      const card = el("div", { class: "me-st" }, box);
+      const head = el("div", { class: "row" }, card);
+      el("span", { class: "tt-n", title: k === 0 ? "the first state: where it starts" : "" }, head, k === 0 ? "▶" : String(k + 1));
+      text(head, st.name, { class: "st-name", title: "state name" }, (v) => { v = v.trim(); if (v && v !== st.name) renameState(b, st.name, v); });
+      if (k > 0) el("button", { class: "tt-x", title: "Move up (the first state is where it starts)", onclick: () => mutate(() => states.splice(k - 1, 0, ...states.splice(k, 1))) }, head, "↑");
+      el("button", { class: "tt-x", title: `Remove state ${st.name} and its transitions`, onclick: () => mutate(() => {
+        states.splice(k, 1);
+        for (let j = trs.length - 1; j >= 0; j--) if (trs[j].from === st.name || trs[j].to === st.name) trs.splice(j, 1);
+      }) }, head, "×");
+      for (const [key, label] of [["entry", "entry"], ["during", "during"], ["exit", "exit"]]) {
+        const line = el("div", { class: "row st-act" }, card);
+        el("span", { class: "st-k" }, line, label);
+        text(line, st[key], { placeholder: key === "entry" ? "y = 1;" : "" }, (v) => { if (v.trim()) st[key] = v; else delete st[key]; });
+      }
+      trs.forEach((t, j) => {
+        if (t.from !== st.name) return;
+        const line = el("div", { class: "row st-tr" }, card);
+        const g = text(line, t.guard, { placeholder: "condition", title: "taken when this holds (a Numera expression of the inputs, outputs and parameters)" }, (v) => { if (v.trim()) t.guard = v.trim(); else delete t.guard; });
+        g.classList.add("st-guard");
+        text(line, t.after ?? "", { size: "3", placeholder: "after", title: "or: after this many seconds in the state" }, (v) => { const x = Number(v); if (v.trim() && Number.isFinite(x)) t.after = x; else delete t.after; });
+        text(line, t.action, { placeholder: "action", title: "code run when it is taken" }, (v) => { if (v.trim()) t.action = v; else delete t.action; });
+        el("span", {}, line, "→");
+        const to = el("select", { title: "the next state" }, line);
+        for (const s of states) el("option", { value: s.name }, to, s.name);
+        to.value = t.to;
+        to.onchange = () => mutate(() => (t.to = to.value));
+        const prev = trs.slice(0, j).map((o, i) => (o.from === st.name ? i : -1)).filter((i) => i >= 0).pop();
+        if (prev !== undefined) el("button", { class: "tt-x", title: "Try it earlier (transitions are tried in order)", onclick: () => mutate(() => { [trs[prev], trs[j]] = [trs[j], trs[prev]]; }) }, line, "↑");
+        el("button", { class: "tt-x", title: "Remove this transition", onclick: () => mutate(() => trs.splice(j, 1)) }, line, "×");
+      });
+      el("button", { title: `A transition from ${st.name}`, onclick: () => mutate(() => trs.push({ from: st.name, guard: "", to: states[(k + 1) % states.length].name })) }, el("div", { class: "row" }, card), "+ Transition");
+    });
+    el("button", { onclick: () => mutate(() => { let n = states.length + 1; while (states.some((s) => s.name === `S${n}`)) n++; states.push({ name: `S${n}` }); }) }, el("div", { class: "row" }, box), "+ State");
+    el("div", { class: "hint" }, box, "It starts in the first state (▶). Each run, the transitions of the active state are tried in order and the first whose condition holds (or whose time is up) is taken: exit, action, then the next state's entry; otherwise its during action runs.");
+    const { errors, notes } = stateTableCheck(states, trs);
+    for (const e of errors) el("div", { class: "err" }, box, e);
+    for (const n of notes) el("div", { class: "muted" }, box, n);
+  }
+
   // ------------------------------------------------------------ linearization sweeps
   // ls.sweep: { kind: "none" | "params" | "charts", params: [{ name, values }] } (values: a
   // Numera expression such as "[1 2 4]" or "linspace(1, 4, 5)", evaluated in the workspace)
@@ -319,7 +422,7 @@
     return worst > tol ? "unstable" : worst >= -tol ? "marginal" : "stable";
   }
 
-  const api = { check, cell, newTable, DTYPES, busTypeErrors, busWidth, renameUses, truthTableEditor, busTypesEditor, MAX_CONDITIONS, sweepArg, sweepEditor, polesText, stable };
+  const api = { check, cell, newTable, DTYPES, busTypeErrors, busWidth, renameUses, truthTableEditor, busTypesEditor, MAX_CONDITIONS, sweepArg, sweepEditor, polesText, stable, stateTableCheck, newStateTable, renameState, stateTableEditor };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.NumeraSimTables = api;
 })(typeof window !== "undefined" ? window : globalThis);

@@ -1,0 +1,28 @@
+{
+  "format_version": 1,
+  "name": "state_table",
+  "dt": 0.01,
+  "t_end": 30,
+  "solver": "rk4",
+  "blocks": [
+    { "id": "level", "pos": [40, 80], "type": "sine", "frequency": 0.1, "amplitude": 4, "bias": 5 },
+    { "id": "pump", "pos": [240, 80], "type": "state_table",
+      "inputs": ["level"], "outputs": ["on", "fills"],
+      "params": { "low": 3, "high": 8 },
+      "ts": 0.1,
+      "states": [
+        { "name": "Idle", "entry": "on = 0;" },
+        { "name": "Filling", "entry": "on = 1; fills = fills + 1;" },
+        { "name": "Cooldown", "entry": "on = 0;" }
+      ],
+      "transitions": [
+        { "from": "Idle", "guard": "level < low", "to": "Filling" },
+        { "from": "Filling", "guard": "level > high", "to": "Cooldown" },
+        { "from": "Filling", "after": 4, "to": "Cooldown" },
+        { "from": "Cooldown", "after": 2, "to": "Idle" }
+      ] },
+    { "id": "mx", "pos": [440, 80], "type": "mux", "inputs": 3 },
+    { "id": "view", "pos": [560, 80], "type": "scope" }
+  ],
+  "connections": [["level", "pump:1"], ["pump:1", "mx:1"], ["pump:2", "mx:2"], ["level", "mx:3"], ["mx", "view"]]
+}

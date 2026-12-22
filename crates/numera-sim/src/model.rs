@@ -1050,6 +1050,23 @@ pub enum BlockKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ts: Option<f64>,
     },
+    /// A state transition table (see [`crate::state_table`]): a state per row with its
+    /// `entry`, `during` and `exit` actions, and the `transitions` that leave it (a condition,
+    /// `after` or `every`, an action and the next state), tried in order. It starts in the
+    /// first state; executed at its sample time `ts` (default `dt`) as a chart.
+    StateTable {
+        #[serde(default)]
+        inputs: Vec<String>,
+        #[serde(default)]
+        outputs: Vec<String>,
+        states: Vec<ChartState>,
+        #[serde(default)]
+        transitions: Vec<Transition>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts: Option<f64>,
+    },
     /// An FMU (FMI 2.0 or 3.0, see [`crate::fmu`]): its Real inputs and outputs are the
     /// block's ports. Co-Simulation steps the FMU at the sample time `ts` (default: its
     /// DefaultExperiment step size, else the model's `dt`); its outputs are those of its last
@@ -1592,6 +1609,7 @@ impl BlockKind {
             BlockKind::Script { .. } => "script",
             BlockKind::Chart { .. } => "chart",
             BlockKind::TruthTable { .. } => "truth_table",
+            BlockKind::StateTable { .. } => "state_table",
             BlockKind::Fmu { .. } => "fmu",
             BlockKind::DigitalIn { .. } => "digital_in",
             BlockKind::DigitalOut { .. } => "digital_out",
@@ -1639,7 +1657,7 @@ impl BlockKind {
             BlockKind::Probe { .. } | BlockKind::ConnectionPort => 0,
             BlockKind::PhysicalNetwork(n) | BlockKind::PhysicalTap { net: n, .. } => n.n_inputs(),
             BlockKind::Chart { inputs, events, .. } => inputs.len() + events.iter().filter(|e| e.scope == EventScope::Input).count(),
-            BlockKind::TruthTable { inputs, .. } => inputs.len(),
+            BlockKind::TruthTable { inputs, .. } | BlockKind::StateTable { inputs, .. } => inputs.len(),
             BlockKind::MinMax { inputs, .. } | BlockKind::Mux { inputs } => *inputs,
             BlockKind::Logic { op: LogicOp::Not, .. } => 1,
             BlockKind::Logic { inputs, .. } => *inputs,
@@ -1673,7 +1691,7 @@ impl BlockKind {
             BlockKind::Chart { outputs, events, state_output, .. } => {
                 outputs.len() + events.iter().filter(|e| e.scope == EventScope::Output).count() + *state_output as usize
             }
-            BlockKind::TruthTable { outputs, .. } => outputs.len(),
+            BlockKind::TruthTable { outputs, .. } | BlockKind::StateTable { outputs, .. } => outputs.len(),
             BlockKind::Subsystem { blocks, .. } => blocks.iter().filter(|b| matches!(b.kind, BlockKind::Outport)).count(),
             BlockKind::Physical { component, .. } => crate::physical::io_counts(component).1,
             BlockKind::Probe { .. } => 1,
@@ -1697,6 +1715,7 @@ impl BlockKind {
             | BlockKind::DiscreteTf { ts, .. }
             | BlockKind::Chart { ts, .. }
             | BlockKind::TruthTable { ts, .. }
+            | BlockKind::StateTable { ts, .. }
             | BlockKind::RandomNumber { ts, .. } => Some(ts.unwrap_or(default_dt)),
             BlockKind::Script { ts: Some(ts), .. } => Some(*ts),
             BlockKind::Fmu { file, interface, ts, .. } => {

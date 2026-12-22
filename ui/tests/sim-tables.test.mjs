@@ -68,3 +68,20 @@ test("linearization sweeps: the argument for the kernel", () => {
   assert.equal(T.stable(null, 0), null);
   assert.equal(T.polesText([[-1, 2]], String), "-1 + 2i");
 });
+
+test("state transition tables are checked as the simulator checks them", () => {
+  const t = T.newStateTable();
+  assert.deepEqual(T.stateTableCheck(t.states, t.transitions), { errors: [], notes: [] });
+  const st = [{ name: "A" }, { name: "B" }, { name: "C" }];
+  let r = T.stateTableCheck(st, [{ from: "A", to: "B" }, { from: "A", guard: "u > 0", to: "C" }]);
+  assert.deepEqual(r.errors, ["transition 1 (from A to B) has no condition, so it is always taken and transition 2 after it never is; give it a condition or move it last"]);
+  r = T.stateTableCheck(st, [{ from: "A", after: 2, to: "B" }, { from: "A", guard: "u > 0", to: "B" }]);
+  assert.deepEqual(r, { errors: [], notes: ["state C is never reached: no transition leads to it from A"] });
+  assert.match(T.stateTableCheck(st, [{ from: "A", to: "D" }]).errors[0], /there is no state D/);
+  assert.match(T.stateTableCheck([{ name: "A" }, { name: "A" }], []).errors[0], /two states named A/);
+  assert.match(T.stateTableCheck([], []).errors[0], /at least one state/);
+  const b = { states: [{ name: "A" }, { name: "B" }], transitions: [{ from: "A", to: "B" }, { from: "B", to: "A" }] };
+  T.renameState(b, "A", "Start");
+  assert.deepEqual(b.transitions, [{ from: "Start", to: "B" }, { from: "B", to: "Start" }]);
+  assert.equal(b.states[0].name, "Start");
+});

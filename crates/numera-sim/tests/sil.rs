@@ -452,10 +452,10 @@ fn generated_c_matches_simulation_conditional_subsystems_and_buses() {
     }
 }
 
-/// The truth table (a chart in C) and bus types (nonvirtual: C structs) examples.
+/// The truth table and state table (charts in C) and bus types (nonvirtual: C structs) examples.
 #[test]
 fn generated_c_matches_simulation_truth_table_and_bus_types_examples() {
-    for name in ["truth_table", "bus_types"] {
+    for name in ["truth_table", "bus_types", "state_table"] {
         let text = std::fs::read_to_string(format!("{}/../../examples/{name}.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
         let text = text.replace(r#""type": "scope""#, r#""type": "outport""#);
         for solver in ["rk4", "euler"] {

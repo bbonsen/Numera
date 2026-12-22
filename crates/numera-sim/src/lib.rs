@@ -25,6 +25,7 @@ pub mod lookup;
 pub mod rate;
 pub mod sources;
 pub mod truth_table;
+pub mod state_table;
 
 pub use codegen::{generate, generate_c, GeneratedCode};
 pub use engine::{simulate, simulate_observed, Compiled, SimResult, SimStats, STOPPED};
