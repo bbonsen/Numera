@@ -150,6 +150,8 @@ pub struct Figure {
     /// Geographic axes (`geoplot`, `geoscatter`, `geodensityplot`): series hold
     /// longitude (x) and latitude (y) in degrees, drawn in a map projection.
     pub geo: Option<geo::GeoAxes>,
+    /// Text labels at points in data units (`pdegplot`'s edge labels, `pdemesh`'s numbers).
+    pub texts: Vec<(f64, f64, String)>,
 }
 
 /// Colours of the axes, grid, text and background.
@@ -435,6 +437,7 @@ impl Figure {
         lstyles.resize(other.layers.len(), Style::default());
         self.layer_styles.extend(lstyles);
         self.layers.extend(other.layers);
+        self.texts.extend(other.texts);
         self.title = self.title.take().or(other.title);
         self.xunit = self.xunit.take().or(other.xunit);
         self.yunit = self.yunit.take().or(other.yunit);
@@ -847,6 +850,12 @@ impl Figure {
             marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap);
             if g {
                 s.push_str("</g>");
+            }
+        }
+        for (x, y, t) in &self.texts {
+            let (px, py) = (ax.sx(*x), ax.sy(*y));
+            if px.is_finite() && py.is_finite() {
+                let _ = write!(s, r##"<text x="{px:.1}" y="{:.1}" text-anchor="middle" fill="nm:ink" font-size="11">{}</text>"##, py + 4.0, esc(t));
             }
         }
         s.push_str("</g>");

@@ -191,6 +191,7 @@ impl Interpreter {
         crate::optim::register(&mut it);
         crate::numtype::register(&mut it);
         crate::sparse::cmds::register(&mut it);
+        crate::pde::register(&mut it);
         it
     }
 
@@ -2135,8 +2136,15 @@ impl Interpreter {
                     .hint(format!("set one element: s(k).{f} = value")))
             }
             Some(Value::Sys(g)) if rest.is_empty() => return crate::control::set_field(&g, f, &rhs),
-            Some(Value::Handle(h)) if rest.is_empty() => {
-                crate::handles::set_property(&h, f, &rhs)?;
+            Some(Value::Handle(h)) => {
+                // h.Prop = v, or h.Prop.field = v on a property that holds a struct
+                let new = if rest.is_empty() {
+                    rhs
+                } else {
+                    let old = crate::handles::property(&h.borrow(), f);
+                    self.assign_path(old, rest, rhs)?
+                };
+                crate::handles::set_property(&h, f, &new)?;
                 return Ok(Value::Handle(h));
             }
             Some(Value::Time(t)) if rest.is_empty() => return crate::time::set_field(&t, f, &rhs),

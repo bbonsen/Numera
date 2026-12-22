@@ -246,6 +246,8 @@ pub(crate) const RAW_CHAR: &[&str] = &[
     "strtok",
     // sets and regular expressions tell characters from strings themselves
     "ismember", "union", "intersect", "setdiff", "setxor", "regexp", "regexpi", "regexprep",
+    // the name-space matrix holds one name per column
+    "decsg",
 ];
 
 /// Builtins that keep their first argument raw (so `fliplr('abc')` stays characters) but
