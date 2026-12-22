@@ -23,6 +23,7 @@ pub mod georaster;
 pub mod lazy;
 pub mod hdf5;
 pub mod images;
+pub mod json;
 pub mod mat;
 pub mod xlsx;
 use numera_core::error::{Error, Result};
@@ -39,6 +40,7 @@ pub fn register(it: &mut Interpreter) {
     geojson::register(it);
     georaster::register(it);
     lazy::register(it);
+    json::register(it);
     // map tiles (addCustomBasemap) are decoded here, where the image formats are
     numera_core::plot::geo::tiles::set_decoder(|p| {
         let img = image::open(p).ok()?.to_rgba8();

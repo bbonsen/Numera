@@ -22,6 +22,7 @@ pub mod time;
 pub mod units;
 pub mod tz;
 pub mod error;
+pub mod fileio;
 pub mod interp;
 pub mod interrupt;
 pub mod lexer;

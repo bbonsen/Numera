@@ -1116,6 +1116,7 @@ pub fn register_all(it: &mut Interpreter) {
     crate::data::builtins::register(it);
     crate::strings::register(it);
     crate::textfmt::register(it);
+    crate::fileio::register(it);
 
     crate::control::register(it);
     crate::linalg_cmds::register(it);
