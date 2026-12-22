@@ -1,0 +1,2311 @@
+//! The Risch algorithm for transcendental elementary integrands (Bronstein, *Symbolic
+//! Integration I*, chapters 5 and 6).
+//!
+//! The integrand is written as a rational function in a tower of monomials over `ℚ(x)`:
+//! `t = e^a` (exponential, `Dt = a'·t`), `t = log(a)` and `t = atan(a)` (primitive,
+//! `Dt ∈ K`). The structure theorem decides whether each new monomial is independent of
+//! the earlier ones; a dependent one (`e^(2x)` after `e^x`, `log(x²)` after `log(x)`) is
+//! rewritten in terms of them.
+//!
+//! In each field `K(t)` the integral is split by Hermite reduction and the
+//! Rothstein–Trager resultant into a rational part, a logarithmic part and a polynomial
+//! (exponential case: Laurent polynomial) part. The polynomial part is handled by
+//! recursion into `K`: for a primitive `t` by integrating the coefficients from the top
+//! down, for an exponential `t` by solving one Risch differential equation `y' + f·y = g`
+//! in `K` per power of `t`. The Risch equation is solved in full: weak normalisation,
+//! normal and special denominators, degree bounds and Rothstein's SPDE reduction, with the
+//! cancellation cases for exponential and primitive monomials.
+//!
+//! Every answer is one of three: an antiderivative, a proof that none is elementary, or
+//! "cannot tell". The last covers what this does not decide: a residue polynomial with an
+//! irreducible factor of degree three or more, cancellation cases in which the
+//! homogeneous equation has solutions, symbolic parameters (no proof is claimed with
+//! them), `atan` monomials (antiderivatives only) and algebraic functions (`sqrt(x)`,
+//! `x^(1/3)`) and trigonometric functions, which are not part of the tower at all.
+
+use crate::expr::{Const, Expr, Func, Node};
+use crate::mpoly::{self, P};
+use crate::num::Num;
+use crate::poly::{factor_upoly, UPoly};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
+/// The result of [`risch`].
+#[derive(Debug, Clone)]
+pub enum Verdict {
+    /// An elementary antiderivative.
+    Found(Expr),
+    /// A proof that no elementary antiderivative exists.
+    NonElementary,
+    /// The integrand lies outside what this decides.
+    Unknown,
+}
+
+/// Three-way answers inside the algorithm: `No` is a proof (no solution exists),
+/// `Unknown` is not.
+enum Out<T> {
+    Yes(T),
+    No,
+    Unknown,
+}
+use Out::{No, Yes};
+
+macro_rules! tri {
+    ($e:expr) => {
+        match $e {
+            Out::Yes(v) => v,
+            Out::No => return Out::No,
+            Out::Unknown => return Out::Unknown,
+        }
+    };
+}
+macro_rules! opt {
+    ($e:expr) => {
+        match $e {
+            Some(v) => v,
+            None => return unk!(),
+        }
+    };
+}
+/// `Out::Unknown`, traced to stderr when `NUMERA_RISCH_TRACE` is set (for debugging).
+macro_rules! unk {
+    () => {{
+        if std::env::var_os("NUMERA_RISCH_TRACE").is_some() {
+            eprintln!("risch: cannot tell (line {})", line!());
+        }
+        Out::Unknown
+    }};
+}
+
+// ------------------------------------------------------------------ budget
+
+thread_local! {
+    static WORK: Cell<u64> = const { Cell::new(0) };
+    static BROKEN: Cell<bool> = const { Cell::new(false) };
+    static DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+const MAX_WORK: u64 = 300_000;
+/// Wall-clock limit for one integral.
+const MAX_TIME: std::time::Duration = std::time::Duration::from_millis(600);
+fn spend() {
+    WORK.with(|w| {
+        let n = w.get() + 1;
+        w.set(n);
+        if n % 32 == 0 && DEADLINE.with(|d| d.get()).is_some_and(|d| std::time::Instant::now() > d) {
+            w.set(MAX_WORK + 1);
+        }
+    });
+}
+fn exhausted() -> bool {
+    WORK.with(|w| w.get() > MAX_WORK)
+}
+/// An internal invariant failed: the answer is then reported as "cannot tell".
+fn broken() {
+    BROKEN.with(|b| b.set(true));
+}
+
+// ------------------------------------------------------------------ variables
+
+/// The polynomial variable of tower level `k` (`x` is level 0). Higher levels get smaller
+/// indices, so the top monomial is the outermost variable of a [`P`].
+const XV: usize = 999;
+/// The first parameter (a constant: `pi`, a symbol, `sqrt(2)`, …).
+const PV: usize = 1000;
+/// The residue variable `z` of the Rothstein–Trager resultant.
+const ZV: usize = 5000;
+fn lv(k: usize) -> usize {
+    XV - k
+}
+
+fn p_has(p: &P, l: usize) -> bool {
+    match p {
+        P::C(_) => false,
+        P::V(m, cs) => *m == l || (*m < l && cs.iter().any(|c| p_has(c, l))),
+    }
+}
+fn p_vars(p: &P, out: &mut Vec<usize>) {
+    if let P::V(m, cs) = p {
+        if !out.contains(m) {
+            out.push(*m);
+        }
+        for c in cs {
+            p_vars(c, out);
+        }
+    }
+}
+/// Coefficients of `p` as a polynomial in `v_l`, wherever `v_l` sits in the order.
+fn p_coeffs(p: &P, l: usize) -> Vec<P> {
+    match p {
+        P::V(m, cs) if *m == l => cs.clone(),
+        P::V(m, cs) if *m < l => {
+            let parts: Vec<Vec<P>> = cs.iter().map(|c| p_coeffs(c, l)).collect();
+            let deg = parts.iter().map(|v| v.len()).max().unwrap_or(1);
+            (0..deg)
+                .map(|j| {
+                    let mut acc = P::zero();
+                    for (i, v) in parts.iter().enumerate() {
+                        if let Some(c) = v.get(j) {
+                            acc = acc.add(&c.mul(&P::var_pow(*m, i)));
+                        }
+                    }
+                    acc
+                })
+                .collect()
+        }
+        _ => vec![p.clone()],
+    }
+}
+fn p_eval(p: &P, val: &dyn Fn(usize) -> Num) -> Num {
+    match p {
+        P::C(n) => n.clone(),
+        P::V(l, cs) => {
+            let v = val(*l);
+            cs.iter().rev().fold(Num::ZERO, |acc, c| acc.mul(&v).add(p_eval(c, val)))
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the field
+
+/// A rational function `n/d` over ℚ in the tower variables, parameters and `z`, in lowest
+/// terms with the leading number of `d` equal to 1 (so equal values are equal structs).
+#[derive(Clone, Debug, PartialEq)]
+struct R {
+    n: P,
+    d: P,
+}
+
+impl R {
+    fn zero() -> R {
+        R { n: P::zero(), d: P::one() }
+    }
+    fn one() -> R {
+        R { n: P::one(), d: P::one() }
+    }
+    fn num(k: Num) -> R {
+        R { n: P::C(k), d: P::one() }
+    }
+    fn int(k: i64) -> R {
+        R::num(Num::int(k as i128))
+    }
+    fn var(l: usize) -> R {
+        R { n: P::var_pow(l, 1), d: P::one() }
+    }
+    fn poly(p: P) -> R {
+        R { n: p, d: P::one() }
+    }
+    fn new(n: P, d: P) -> R {
+        spend();
+        if n.is_zero() {
+            return R::zero();
+        }
+        if d.is_zero() {
+            broken();
+            return R::zero();
+        }
+        let g = mpoly::gcd(&n, &d);
+        let (n, d) = match (n.div_exact(&g), d.div_exact(&g)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => (n, d),
+        };
+        let c = d.lc_num().recip();
+        R { n: n.scale(c.clone()), d: d.scale(c) }
+    }
+    fn is_zero(&self) -> bool {
+        self.n.is_zero()
+    }
+    fn is_one(&self) -> bool {
+        self.n.is_one() && self.d.is_one()
+    }
+    fn add(&self, o: &R) -> R {
+        if self.is_zero() {
+            return o.clone();
+        }
+        if o.is_zero() {
+            return self.clone();
+        }
+        if self.d == o.d {
+            return R::new(self.n.add(&o.n), self.d.clone());
+        }
+        R::new(self.n.mul(&o.d).add(&o.n.mul(&self.d)), self.d.mul(&o.d))
+    }
+    fn neg(&self) -> R {
+        R { n: self.n.neg(), d: self.d.clone() }
+    }
+    fn sub(&self, o: &R) -> R {
+        self.add(&o.neg())
+    }
+    fn mul(&self, o: &R) -> R {
+        if self.is_zero() || o.is_zero() {
+            return R::zero();
+        }
+        if self.is_one() {
+            return o.clone();
+        }
+        if o.is_one() {
+            return self.clone();
+        }
+        R::new(self.n.mul(&o.n), self.d.mul(&o.d))
+    }
+    fn inv(&self) -> R {
+        if self.is_zero() {
+            broken();
+            return R::zero();
+        }
+        R::new(self.d.clone(), self.n.clone())
+    }
+    fn div(&self, o: &R) -> R {
+        self.mul(&o.inv())
+    }
+    fn scale(&self, k: &Num) -> R {
+        self.mul(&R::num(k.clone()))
+    }
+    fn powi(&self, k: i64) -> R {
+        if k < 0 {
+            return self.inv().powi(-k);
+        }
+        let mut acc = R::one();
+        for _ in 0..k {
+            acc = acc.mul(self);
+        }
+        acc
+    }
+    fn as_num(&self) -> Option<Num> {
+        match (&self.n, &self.d) {
+            (P::C(a), P::C(b)) => Some(a.div(b)),
+            _ => None,
+        }
+    }
+    /// The outermost variable index (`usize::MAX` for a number).
+    fn top(&self) -> usize {
+        self.n.level().min(self.d.level())
+    }
+    fn has(&self, l: usize) -> bool {
+        p_has(&self.n, l) || p_has(&self.d, l)
+    }
+    fn eval(&self, val: &dyn Fn(usize) -> Num) -> Option<Num> {
+        let d = p_eval(&self.d, val);
+        (!d.is_zero()).then(|| p_eval(&self.n, val).div(d))
+    }
+}
+
+/// A field for polynomial arithmetic: [`R`], or `R(α)` for a root of a quadratic.
+trait Fld: Clone + PartialEq {
+    fn fadd(&self, o: &Self) -> Self;
+    fn fneg(&self) -> Self;
+    fn fmul(&self, o: &Self) -> Self;
+    fn finv(&self) -> Self;
+    fn fzero(&self) -> Self;
+    fn fis_zero(&self) -> bool;
+}
+
+impl Fld for R {
+    fn fadd(&self, o: &R) -> R {
+        self.add(o)
+    }
+    fn fneg(&self) -> R {
+        self.neg()
+    }
+    fn fmul(&self, o: &R) -> R {
+        self.mul(o)
+    }
+    fn finv(&self) -> R {
+        self.inv()
+    }
+    fn fzero(&self) -> R {
+        R::zero()
+    }
+    fn fis_zero(&self) -> bool {
+        self.is_zero()
+    }
+}
+
+/// `u + w·α` with `α² + p·α + q = 0`.
+#[derive(Clone, Debug, PartialEq)]
+struct Q2 {
+    u: R,
+    w: R,
+    p: Num,
+    q: Num,
+}
+
+impl Fld for Q2 {
+    fn fadd(&self, o: &Q2) -> Q2 {
+        Q2 { u: self.u.add(&o.u), w: self.w.add(&o.w), ..self.clone() }
+    }
+    fn fneg(&self) -> Q2 {
+        Q2 { u: self.u.neg(), w: self.w.neg(), ..self.clone() }
+    }
+    fn fmul(&self, o: &Q2) -> Q2 {
+        let ww = self.w.mul(&o.w);
+        Q2 {
+            u: self.u.mul(&o.u).sub(&ww.scale(&self.q)),
+            w: self.u.mul(&o.w).add(&o.u.mul(&self.w)).sub(&ww.scale(&self.p)),
+            ..self.clone()
+        }
+    }
+    fn finv(&self) -> Q2 {
+        // (u + wα)(u + wᾱ) = u² − p·u·w + q·w²
+        let n = self.u.mul(&self.u).sub(&self.u.mul(&self.w).scale(&self.p)).add(&self.w.mul(&self.w).scale(&self.q));
+        let ni = n.inv();
+        Q2 { u: self.u.sub(&self.w.scale(&self.p)).mul(&ni), w: self.w.neg().mul(&ni), ..self.clone() }
+    }
+    fn fzero(&self) -> Q2 {
+        Q2 { u: R::zero(), w: R::zero(), ..self.clone() }
+    }
+    fn fis_zero(&self) -> bool {
+        self.u.is_zero() && self.w.is_zero()
+    }
+}
+
+/// A polynomial with coefficients in a field, lowest power first, no trailing zeros.
+#[derive(Clone, Debug, PartialEq)]
+struct Pl<F>(Vec<F>);
+
+impl<F: Fld> Pl<F> {
+    fn new(mut v: Vec<F>) -> Self {
+        while v.last().is_some_and(|c| c.fis_zero()) {
+            v.pop();
+        }
+        Pl(v)
+    }
+    fn zero() -> Self {
+        Pl(Vec::new())
+    }
+    fn is_zero(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn deg(&self) -> i64 {
+        self.0.len() as i64 - 1
+    }
+    fn lc(&self) -> &F {
+        self.0.last().expect("a nonzero polynomial")
+    }
+    fn add(&self, o: &Self) -> Self {
+        let n = self.0.len().max(o.0.len());
+        Pl::new(
+            (0..n)
+                .map(|i| match (self.0.get(i), o.0.get(i)) {
+                    (Some(a), Some(b)) => a.fadd(b),
+                    (Some(a), None) | (None, Some(a)) => a.clone(),
+                    (None, None) => unreachable!(),
+                })
+                .collect(),
+        )
+    }
+    fn neg(&self) -> Self {
+        Pl(self.0.iter().map(|c| c.fneg()).collect())
+    }
+    fn sub(&self, o: &Self) -> Self {
+        self.add(&o.neg())
+    }
+    fn scale(&self, k: &F) -> Self {
+        Pl::new(self.0.iter().map(|c| c.fmul(k)).collect())
+    }
+    fn mul(&self, o: &Self) -> Self {
+        if self.is_zero() || o.is_zero() {
+            return Pl::zero();
+        }
+        let mut v = vec![self.0[0].fzero(); self.0.len() + o.0.len() - 1];
+        for (i, a) in self.0.iter().enumerate() {
+            if a.fis_zero() {
+                continue;
+            }
+            for (j, b) in o.0.iter().enumerate() {
+                v[i + j] = v[i + j].fadd(&a.fmul(b));
+            }
+        }
+        Pl::new(v)
+    }
+    fn shift(&self, k: usize) -> Self {
+        if self.is_zero() {
+            return Pl::zero();
+        }
+        let mut v = vec![self.0[0].fzero(); k];
+        v.extend(self.0.iter().cloned());
+        Pl(v)
+    }
+    fn divrem(&self, d: &Self) -> (Self, Self) {
+        let mut r = self.clone();
+        if d.is_zero() {
+            broken();
+            return (Pl::zero(), r);
+        }
+        if r.deg() < d.deg() {
+            return (Pl::zero(), r);
+        }
+        let inv = d.lc().finv();
+        let mut q = vec![d.lc().fzero(); (r.deg() - d.deg() + 1) as usize];
+        while !r.is_zero() && r.deg() >= d.deg() {
+            if exhausted() {
+                broken();
+                break;
+            }
+            let k = (r.deg() - d.deg()) as usize;
+            let c = r.lc().fmul(&inv);
+            let before = r.deg();
+            r = r.sub(&d.scale(&c).shift(k));
+            q[k] = c;
+            if r.deg() >= before {
+                broken();
+                break;
+            }
+        }
+        (Pl::new(q), r)
+    }
+    fn monic(&self) -> Self {
+        if self.is_zero() {
+            return Pl::zero();
+        }
+        self.scale(&self.lc().finv())
+    }
+    fn gcd(&self, o: &Self) -> Self {
+        let (mut a, mut b) = (self.clone(), o.clone());
+        while !b.is_zero() {
+            if exhausted() {
+                broken();
+                break;
+            }
+            let r = a.divrem(&b).1;
+            a = b;
+            b = r;
+        }
+        a.monic()
+    }
+}
+
+type Rp = Pl<R>;
+
+fn monomial(c: R, k: usize) -> Rp {
+    Pl::new(vec![c]).shift(k)
+}
+fn one_p() -> Rp {
+    Pl(vec![R::one()])
+}
+/// `r` as a polynomial in `v_l`, if its denominator is free of `v_l`.
+fn to_poly(r: &R, l: usize) -> Option<Rp> {
+    if p_has(&r.d, l) {
+        return None;
+    }
+    Some(Pl::new(p_coeffs(&r.n, l).into_iter().map(|c| R::new(c, r.d.clone())).collect()))
+}
+/// Numerator and monic denominator of `r` as polynomials in `v_l`.
+fn frac(r: &R, l: usize) -> (Rp, Rp) {
+    let n = Pl::new(p_coeffs(&r.n, l).into_iter().map(R::poly).collect());
+    let d = Pl::new(p_coeffs(&r.d, l).into_iter().map(R::poly).collect());
+    let inv = d.lc().inv();
+    (n.scale(&inv), d.scale(&inv))
+}
+fn from_poly(p: &Rp, l: usize) -> R {
+    let t = R::var(l);
+    p.0.iter().rev().fold(R::zero(), |acc, c| acc.mul(&t).add(c))
+}
+/// The formal derivative `d/dt`.
+fn dtp(p: &Rp) -> Rp {
+    Pl::new(p.0.iter().enumerate().skip(1).map(|(i, c)| c.scale(&Num::int(i as i128))).collect())
+}
+/// `gcd(a, b)` (monic) in `K[v_l]` through the multivariate GCD of the numerators
+/// (Gauss's lemma), which keeps coefficients smaller than Euclid over `K`.
+fn rgcd(a: &Rp, b: &Rp, l: usize) -> Rp {
+    if a.is_zero() {
+        return b.monic();
+    }
+    if b.is_zero() {
+        return a.monic();
+    }
+    let g = mpoly::gcd(&from_poly(a, l).n, &from_poly(b, l).n);
+    match to_poly(&R::poly(g), l) {
+        Some(p) if !p.is_zero() => p.monic(),
+        _ => {
+            broken();
+            one_p()
+        }
+    }
+}
+/// Square-free decomposition (Yun): entry `i` is the product of the factors of
+/// multiplicity `i + 1`, each monic.
+fn squarefree(f: &Rp, l: usize) -> Vec<Rp> {
+    let f = f.monic();
+    let fp = dtp(&f);
+    let b = rgcd(&f, &fp, l);
+    let mut c = f.divrem(&b).0;
+    let mut d = fp.divrem(&b).0.sub(&dtp(&c));
+    let mut out = Vec::new();
+    while c.deg() > 0 {
+        let a = rgcd(&c, &d, l);
+        c = c.divrem(&a).0;
+        d = d.divrem(&a).0.sub(&dtp(&c));
+        out.push(a);
+        if out.len() > 64 {
+            broken();
+            break;
+        }
+    }
+    out
+}
+/// `(s, t, g)` with `s·a + t·b = g = gcd(a, b)` (monic).
+fn ext_euclid(a: &Rp, b: &Rp) -> (Rp, Rp, Rp) {
+    let (mut r0, mut r1) = (a.clone(), b.clone());
+    let (mut s0, mut s1) = (one_p(), Rp::zero());
+    let (mut t0, mut t1) = (Rp::zero(), one_p());
+    while !r1.is_zero() {
+        if exhausted() {
+            broken();
+            break;
+        }
+        let (q, r) = r0.divrem(&r1);
+        let s2 = s0.sub(&q.mul(&s1));
+        let t2 = t0.sub(&q.mul(&t1));
+        r0 = r1;
+        r1 = r;
+        s0 = s1;
+        s1 = s2;
+        t0 = t1;
+        t1 = t2;
+    }
+    if r0.is_zero() {
+        return (s0, t0, r0);
+    }
+    let inv = r0.lc().inv();
+    (s0.scale(&inv), t0.scale(&inv), r0.scale(&inv))
+}
+/// `(s, t)` with `s·a + t·b = c` and `deg s < deg b`, when `gcd(a, b)` divides `c`.
+fn diophantine(a: &Rp, b: &Rp, c: &Rp) -> Option<(Rp, Rp)> {
+    let (s0, t0, g) = ext_euclid(a, b);
+    let (q, r) = c.divrem(&g);
+    if !r.is_zero() {
+        return None;
+    }
+    let (s, t) = (s0.mul(&q), t0.mul(&q));
+    let (qq, s) = s.divrem(b);
+    Some((s, t.add(&qq.mul(a))))
+}
+/// The resultant of `a` and `b` (Euclidean remainder sequence over the field).
+fn resultant(a: &Rp, b: &Rp) -> R {
+    let (mut a, mut b) = (a.clone(), b.clone());
+    let mut acc = R::one();
+    loop {
+        if a.is_zero() || b.is_zero() || exhausted() {
+            return R::zero();
+        }
+        let (da, db) = (a.deg(), b.deg());
+        if db == 0 {
+            return acc.mul(&b.lc().powi(da));
+        }
+        if da == 0 {
+            return acc.mul(&a.lc().powi(db));
+        }
+        let r = a.divrem(&b).1;
+        if r.is_zero() {
+            return R::zero();
+        }
+        if (da * db) % 2 == 1 {
+            acc = acc.neg();
+        }
+        acc = acc.mul(&b.lc().powi(da - r.deg()));
+        a = b;
+        b = r;
+    }
+}
+
+// ------------------------------------------------------------------ the tower
+
+#[derive(Clone, Debug)]
+enum Kind {
+    Base,
+    Log,
+    Atan,
+    /// `Dt = a'·t`, holding `a'`.
+    Exp(R),
+}
+
+#[derive(Clone, Debug)]
+struct Lev {
+    kind: Kind,
+    /// The monomial as an expression (`x`, `e^u`, `log(u)`, `atan(u)`).
+    expr: Expr,
+    /// The argument `u` as a field element (for `x`: `x`).
+    arg: R,
+    dt: R,
+    /// Index of the kernel in the build order.
+    ki: usize,
+}
+
+/// The logarithmic part and the rest of an integral.
+#[derive(Clone, Debug)]
+struct Int {
+    rat: R,
+    logs: Vec<(R, R)>,
+    extra: Vec<Expr>,
+}
+impl Int {
+    fn zero() -> Int {
+        Int { rat: R::zero(), logs: Vec::new(), extra: Vec::new() }
+    }
+    fn rat(r: R) -> Int {
+        Int { rat: r, ..Int::zero() }
+    }
+    fn absorb(&mut self, o: Int) {
+        self.rat = self.rat.add(&o.rat);
+        self.logs.extend(o.logs);
+        self.extra.extend(o.extra);
+    }
+}
+
+struct Ctx {
+    x: Expr,
+    levs: Vec<Lev>,
+    params: Vec<Expr>,
+    kmap: Vec<(Expr, R)>,
+}
+
+enum Fail {
+    Unsupported,
+    /// Move kernel `.0` in front of kernel `.1` (an exponential that is a fractional
+    /// power of a later one).
+    Reorder(usize, usize),
+}
+
+impl Ctx {
+    fn level(&self, r: &R) -> Option<usize> {
+        let i = r.top();
+        (i <= XV && i + self.levs.len() > XV).then(|| XV - i)
+    }
+    fn is_const(&self, r: &R) -> bool {
+        self.level(r).is_none()
+    }
+    fn dp(&self, p: &P) -> R {
+        let mut acc = R::zero();
+        for (k, lev) in self.levs.iter().enumerate() {
+            let l = lv(k);
+            if p_has(p, l) {
+                acc = acc.add(&R::poly(p.deriv(l)).mul(&lev.dt));
+            }
+        }
+        acc
+    }
+    /// The derivation `D = d/dx` on the tower.
+    fn d(&self, r: &R) -> R {
+        if self.is_const(r) {
+            return R::zero();
+        }
+        let (dn, dd) = (self.dp(&r.n), self.dp(&r.d));
+        let (n, d) = (R::poly(r.n.clone()), R::poly(r.d.clone()));
+        dn.mul(&d).sub(&n.mul(&dd)).div(&d.mul(&d))
+    }
+    /// `D` on a polynomial in the level-`k` monomial.
+    fn dpoly(&self, p: &Rp, k: usize) -> Rp {
+        let l = lv(k);
+        match to_poly(&self.d(&from_poly(p, l)), l) {
+            Some(q) => q,
+            None => {
+                broken();
+                Rp::zero()
+            }
+        }
+    }
+    fn normal_part(&self, d: &Rp, k: usize) -> (Rp, usize) {
+        match self.levs[k].kind {
+            Kind::Exp(_) => {
+                let e = d.0.iter().take_while(|c| c.is_zero()).count();
+                (Pl(d.0[e..].to_vec()), e)
+            }
+            _ => (d.clone(), 0),
+        }
+    }
+
+    // -------------------------------------------------------------- building
+
+    fn param(&mut self, e: &Expr) -> R {
+        let j = match self.params.iter().position(|p| p == e) {
+            Some(j) => j,
+            None => {
+                self.params.push(e.clone());
+                self.params.len() - 1
+            }
+        };
+        R::var(PV + j)
+    }
+
+    fn conv(&mut self, e: &Expr) -> Option<R> {
+        let x = self.x.clone();
+        match e.node() {
+            Node::Num(n) => n.is_exact().then(|| R::num(n.clone())),
+            Node::Sym(_) if *e == x => Some(R::var(XV)),
+            Node::Add(v) => {
+                let mut acc = R::zero();
+                for t in v {
+                    acc = acc.add(&self.conv(t)?);
+                }
+                Some(acc)
+            }
+            Node::Mul(v) => {
+                let mut acc = R::one();
+                for t in v {
+                    acc = acc.mul(&self.conv(t)?);
+                }
+                Some(acc)
+            }
+            Node::Pow(b, k) if k.as_num().is_some_and(|n| n.is_integer()) => {
+                let k = k.as_num()?.as_integer()?;
+                if k.abs() > 64 {
+                    return None;
+                }
+                let b = self.conv(b)?;
+                if b.is_zero() && k < 0 {
+                    return None;
+                }
+                Some(b.powi(k as i64))
+            }
+            _ if e.free_of(&x) => Some(self.param(e)),
+            Node::Pow(..) | Node::Fun(Func::Log | Func::Atan, _) => self.kmap.iter().find(|(k, _)| k == e).map(|(_, r)| r.clone()),
+            _ => None,
+        }
+    }
+
+    fn var_expr(&self, l: usize) -> Expr {
+        if l <= XV {
+            self.levs[XV - l].expr.clone()
+        } else if (PV..ZV).contains(&l) {
+            self.params[l - PV].clone()
+        } else {
+            Expr::sym("z")
+        }
+    }
+    fn p_expr(&self, p: &P) -> Expr {
+        match p {
+            P::C(n) => Expr::num(n.clone()),
+            P::V(l, cs) => {
+                let v = self.var_expr(*l);
+                Expr::add(cs.iter().enumerate().filter(|(_, c)| !c.is_zero()).map(|(i, c)| self.p_expr(c) * v.powi(i as i128)).collect())
+            }
+        }
+    }
+    fn expr(&self, r: &R) -> Expr {
+        self.p_expr(&r.n) / self.p_expr(&r.d)
+    }
+    /// `r` as polynomial part plus proper fraction in its top monomial (no large
+    /// cancelling constants in one numerator).
+    fn rat_expr(&self, r: &R) -> Expr {
+        let Some(k) = self.level(r) else { return self.expr(r) };
+        let l = lv(k);
+        let (n, d) = frac(r, l);
+        let (q, rem) = n.divrem(&d);
+        let t = self.var_expr(l);
+        let mut terms: Vec<Expr> = q.0.iter().enumerate().filter(|(_, c)| !c.is_zero()).map(|(i, c)| self.rat_expr(c) * t.powi(i as i128)).collect();
+        if !rem.is_zero() {
+            terms.push(self.expr(&from_poly(&rem, l).div(&from_poly(&d, l))));
+        }
+        Expr::add(terms)
+    }
+    fn int_expr(&self, i: &Int) -> Expr {
+        let mut terms = vec![self.rat_expr(&i.rat)];
+        for (c, v) in &i.logs {
+            terms.push(self.expr(c) * self.expr(v).log());
+        }
+        terms.extend(i.extra.iter().cloned());
+        Expr::add(terms)
+    }
+
+    /// Whether `target` is a ℚ-linear combination of `basis`: `Some(Some(q))` (exact,
+    /// verified), `Some(None)` (certainly not) or `None` (cannot tell).
+    fn qspan(&self, target: &R, basis: &[R]) -> Option<Option<Vec<Num>>> {
+        let m = basis.len();
+        if m == 0 {
+            return Some(target.is_zero().then(Vec::new));
+        }
+        let mut vars = Vec::new();
+        for r in basis.iter().chain(std::iter::once(target)) {
+            p_vars(&r.n, &mut vars);
+            p_vars(&r.d, &mut vars);
+        }
+        for attempt in 0..4u64 {
+            let mut rows = Vec::new();
+            let mut pt = 0u64;
+            while rows.len() < m + 3 && pt < 4 * (m as u64 + 3) {
+                pt += 1;
+                let val = |v: usize| sample(v as u64, pt, attempt);
+                let mut row = Vec::with_capacity(m + 1);
+                for r in basis.iter().chain(std::iter::once(target)) {
+                    match r.eval(&val) {
+                        Some(n) => row.push(n),
+                        None => break,
+                    }
+                }
+                if row.len() == m + 1 {
+                    rows.push(row);
+                }
+            }
+            match solve_overdetermined(rows, m) {
+                Lin::Inconsistent => return Some(None),
+                Lin::Unique(q) => {
+                    let mut rest = target.clone();
+                    for (b, c) in basis.iter().zip(&q) {
+                        rest = rest.sub(&b.scale(c));
+                    }
+                    return Some(rest.is_zero().then_some(q));
+                }
+                Lin::Under => continue,
+            }
+        }
+        let _ = vars;
+        None
+    }
+
+    fn build(x: &Expr, e: &Expr, ks: &[Expr]) -> Result<(Ctx, R), Fail> {
+        let mut c = Ctx {
+            x: x.clone(),
+            levs: vec![Lev { kind: Kind::Base, expr: x.clone(), arg: R::var(XV), dt: R::one(), ki: usize::MAX }],
+            params: Vec::new(),
+            kmap: Vec::new(),
+        };
+        for (i, k) in ks.iter().enumerate() {
+            let new_t = R::var(lv(c.levs.len()));
+            match k.node() {
+                Node::Pow(_, u) => {
+                    let a = c.conv(u).ok_or(Fail::Unsupported)?;
+                    let ap = c.d(&a);
+                    let (basis, which) = c.span_basis(false);
+                    match c.qspan(&ap, &basis).ok_or(Fail::Unsupported)? {
+                        None => {
+                            // e^(u0 + c) = e^c·t with the monomial t = e^u0
+                            let (u0, cs): (Vec<Expr>, Vec<Expr>) = u.terms().into_iter().partition(|t| !t.free_of(x));
+                            let (cst, u0) = (Expr::add(cs), Expr::add(u0));
+                            let a = if cst.is_zero() { a } else { c.conv(&u0).ok_or(Fail::Unsupported)? };
+                            c.levs.push(Lev { kind: Kind::Exp(ap.clone()), expr: u0.exp(), arg: a, dt: ap.mul(&new_t), ki: i });
+                            let val = if cst.is_zero() { new_t } else { new_t.mul(&c.conv(&cst.exp()).ok_or(Fail::Unsupported)?) };
+                            c.kmap.push((k.clone(), val));
+                        }
+                        Some(qs) => {
+                            let (mut val, mut cst) = (R::one(), a.clone());
+                            for (q, &j) in qs.iter().zip(&which) {
+                                if q.is_zero() {
+                                    continue;
+                                }
+                                let lev = c.levs[j].clone();
+                                let Some(qi) = q.is_integer().then(|| q.as_integer()).flatten() else {
+                                    return Err(match lev.kind {
+                                        Kind::Exp(_) if !u.contains(&lev.expr) => Fail::Reorder(i, lev.ki),
+                                        _ => Fail::Unsupported,
+                                    });
+                                };
+                                let tj = R::var(lv(j));
+                                match lev.kind {
+                                    Kind::Exp(_) => {
+                                        val = val.mul(&tj.powi(qi as i64));
+                                        cst = cst.sub(&lev.arg.scale(q));
+                                    }
+                                    _ => {
+                                        val = val.mul(&lev.arg.powi(qi as i64));
+                                        cst = cst.sub(&tj.scale(q));
+                                    }
+                                }
+                            }
+                            if !c.is_const(&cst) {
+                                return Err(Fail::Unsupported);
+                            }
+                            if !cst.is_zero() {
+                                let ce = c.expr(&cst).exp();
+                                val = val.mul(&c.conv(&ce).ok_or(Fail::Unsupported)?);
+                            }
+                            c.kmap.push((k.clone(), val));
+                        }
+                    }
+                }
+                Node::Fun(Func::Log, u) => {
+                    let a = c.conv(u).ok_or(Fail::Unsupported)?;
+                    let dt = c.d(&a).div(&a);
+                    let (basis, which) = c.span_basis(false);
+                    match c.qspan(&dt, &basis).ok_or(Fail::Unsupported)? {
+                        None => {
+                            // log(c·u0) = log(c) + t with the monomial t = log(u0)
+                            let (u0, cs): (Vec<Expr>, Vec<Expr>) = u.factors().into_iter().partition(|f| !f.free_of(x));
+                            let (cst, u0) = (Expr::mul(cs), Expr::mul(u0));
+                            let a = if cst.is_one() { a } else { c.conv(&u0).ok_or(Fail::Unsupported)? };
+                            c.levs.push(Lev { kind: Kind::Log, expr: u0.log(), arg: a, dt, ki: i });
+                            let val = if cst.is_one() { new_t } else { new_t.add(&c.conv(&cst.log()).ok_or(Fail::Unsupported)?) };
+                            c.kmap.push((k.clone(), val));
+                        }
+                        Some(qs) => {
+                            // log(u) = Σ q·a_j + Σ r·t_k + log(K)/den with K constant
+                            let den = qs.iter().fold(Num::ONE, |acc, q| acc.lcm(q.denom()));
+                            let den_i = den.as_integer().filter(|d| *d <= 64).ok_or(Fail::Unsupported)? as i64;
+                            let mut val = R::zero();
+                            let mut kk = a.powi(den_i);
+                            for (q, &j) in qs.iter().zip(&which) {
+                                if q.is_zero() {
+                                    continue;
+                                }
+                                let lev = c.levs[j].clone();
+                                let tj = R::var(lv(j));
+                                let qd = q.mul(&den).as_integer().ok_or(Fail::Unsupported)? as i64;
+                                match lev.kind {
+                                    Kind::Exp(_) => {
+                                        val = val.add(&lev.arg.scale(q));
+                                        kk = kk.mul(&tj.powi(-qd));
+                                    }
+                                    _ => {
+                                        val = val.add(&tj.scale(q));
+                                        kk = kk.mul(&lev.arg.powi(-qd));
+                                    }
+                                }
+                            }
+                            if !c.is_const(&kk) {
+                                return Err(Fail::Unsupported);
+                            }
+                            if !kk.is_one() {
+                                let ce = c.expr(&kk).log() / Expr::num(den);
+                                val = val.add(&c.conv(&ce).ok_or(Fail::Unsupported)?);
+                            }
+                            c.kmap.push((k.clone(), val));
+                        }
+                    }
+                }
+                Node::Fun(Func::Atan, u) => {
+                    let a = c.conv(u).ok_or(Fail::Unsupported)?;
+                    let dt = c.d(&a).div(&R::one().add(&a.mul(&a)));
+                    let (basis, _) = c.span_basis(true);
+                    match c.qspan(&dt, &basis).ok_or(Fail::Unsupported)? {
+                        None => {
+                            c.levs.push(Lev { kind: Kind::Atan, expr: k.clone(), arg: a, dt, ki: i });
+                            c.kmap.push((k.clone(), new_t));
+                        }
+                        Some(_) => return Err(Fail::Unsupported),
+                    }
+                }
+                _ => return Err(Fail::Unsupported),
+            }
+        }
+        let f = c.conv(e).ok_or(Fail::Unsupported)?;
+        Ok((c, f))
+    }
+
+    /// The derivatives that span the structure theorem's test: `a'` of every exponential
+    /// and `Dt` of every logarithm (or of every arctangent).
+    fn span_basis(&self, atan: bool) -> (Vec<R>, Vec<usize>) {
+        let mut b = Vec::new();
+        let mut w = Vec::new();
+        for (j, lev) in self.levs.iter().enumerate() {
+            match (&lev.kind, atan) {
+                (Kind::Exp(ap), false) => {
+                    b.push(ap.clone());
+                    w.push(j);
+                }
+                (Kind::Log, false) | (Kind::Atan, true) => {
+                    b.push(lev.dt.clone());
+                    w.push(j);
+                }
+                _ => {}
+            }
+        }
+        (b, w)
+    }
+
+    // -------------------------------------------------------------- integration
+
+    /// `∫ f` for `f` in the field of levels `0..=k`.
+    fn integrate(&self, f: &R, k: usize) -> Out<Int> {
+        if exhausted() {
+            return unk!();
+        }
+        if f.is_zero() {
+            return Yes(Int::zero());
+        }
+        match self.level(f) {
+            None => return Yes(Int::rat(f.mul(&R::var(XV)))),
+            Some(j) if j < k => return self.integrate(f, j),
+            _ => {}
+        }
+        match self.integrate_whole(f, k) {
+            Out::Unknown => {}
+            r => return r,
+        }
+        let Some(parts) = self.param_split(f) else { return Out::Unknown };
+        // f = Σ π_j·g_j with constant monomials π_j: integrate each g_j
+        let mut out = Int::zero();
+        let mut nos = 0;
+        for (pi, g) in parts {
+            match self.integrate(&g, k) {
+                Yes(i) => out.absorb(self.scale_int(i, &pi)),
+                No => nos += 1,
+                Out::Unknown => return Out::Unknown,
+            }
+        }
+        // one non-elementary part and the rest elementary: the sum is not elementary
+        match nos {
+            0 => Yes(out),
+            1 => No,
+            _ => unk!(),
+        }
+    }
+
+    fn integrate_whole(&self, f: &R, k: usize) -> Out<Int> {
+        let l = lv(k);
+        let kind = self.levs[k].kind.clone();
+        let (a, d) = frac(f, l);
+        let (dn, e) = self.normal_part(&d, k);
+        let (q, rm) = a.divrem(&d);
+        let mut lau: BTreeMap<i64, R> = BTreeMap::new();
+        let put = |lau: &mut BTreeMap<i64, R>, i: i64, c: &R| {
+            if !c.is_zero() {
+                let v = lau.remove(&i).unwrap_or_else(R::zero).add(c);
+                if !v.is_zero() {
+                    lau.insert(i, v);
+                }
+            }
+        };
+        for (i, c) in q.0.iter().enumerate() {
+            put(&mut lau, i as i64, c);
+        }
+        let (na, nd) = if e > 0 {
+            if dn.deg() == 0 {
+                for (i, c) in rm.0.iter().enumerate() {
+                    put(&mut lau, i as i64 - e as i64, c);
+                }
+                (Rp::zero(), one_p())
+            } else {
+                let te = one_p().shift(e);
+                let (s, w) = opt!(diophantine(&dn, &te, &rm));
+                for (i, c) in s.0.iter().enumerate() {
+                    put(&mut lau, i as i64 - e as i64, c);
+                }
+                (w, dn)
+            }
+        } else {
+            (rm, d)
+        };
+        let mut out = Int::zero();
+        if nd.deg() > 0 && !na.is_zero() {
+            let (g, a2, d2) = self.hermite(na, nd, k);
+            out.rat = g;
+            let (q2, r2) = a2.divrem(&d2);
+            for (i, c) in q2.0.iter().enumerate() {
+                put(&mut lau, i as i64, c);
+            }
+            if !r2.is_zero() {
+                let (lg, rem) = tri!(self.residues(&r2, &d2, k));
+                out.absorb(lg);
+                let (rn, rd) = frac(&rem, l);
+                let j = rd.0.iter().take_while(|c| c.is_zero()).count();
+                if rd.deg() as usize != j || (j > 0 && !matches!(kind, Kind::Exp(_))) {
+                    broken();
+                    return unk!();
+                }
+                let lc = rd.lc().clone();
+                for (i, c) in rn.0.iter().enumerate() {
+                    put(&mut lau, i as i64 - j as i64, &c.div(&lc));
+                }
+            }
+        }
+        match kind {
+            Kind::Base => {
+                for (i, c) in lau {
+                    if i < 0 || !self.is_const(&c) {
+                        broken();
+                        return unk!();
+                    }
+                    out.rat = out.rat.add(&c.scale(&Num::rat(1, i as i128 + 1)).mul(&R::var(XV).powi(i + 1)));
+                }
+            }
+            Kind::Log | Kind::Atan => {
+                if lau.keys().any(|&i| i < 0) {
+                    broken();
+                    return unk!();
+                }
+                let deg = lau.keys().max().copied().unwrap_or(-1);
+                let p = Pl::new((0..=deg).map(|i| lau.get(&i).cloned().unwrap_or_else(R::zero)).collect());
+                out.absorb(tri!(self.prim_poly(&p, k, true)));
+            }
+            Kind::Exp(ap) => {
+                let t = R::var(l);
+                for (i, c) in lau {
+                    if i == 0 {
+                        out.absorb(tri!(self.integrate(&c, k - 1)));
+                    } else {
+                        let y = tri!(self.rde(&ap.scale(&Num::int(i as i128)), &c, k - 1));
+                        out.rat = out.rat.add(&y.mul(&t.powi(i)));
+                    }
+                }
+            }
+        }
+        Yes(out)
+    }
+
+    /// `f = Σ π_j·g_j` with distinct monomials `π_j` in the parameters and parameter-free
+    /// `g_j`, when there are two or more and the denominator is free of parameters.
+    fn param_split(&self, f: &R) -> Option<Vec<(R, R)>> {
+        let mut pv = Vec::new();
+        p_vars(&f.n, &mut pv);
+        pv.retain(|&v| (PV..ZV).contains(&v));
+        if pv.is_empty() || {
+            let mut dv = Vec::new();
+            p_vars(&f.d, &mut dv);
+            dv.iter().any(|&v| (PV..ZV).contains(&v))
+        } {
+            return None;
+        }
+        let mut parts = vec![(P::one(), f.n.clone())];
+        for v in pv {
+            let mut next = Vec::new();
+            for (m, c) in parts {
+                for (i, ci) in p_coeffs(&c, v).into_iter().enumerate() {
+                    if !ci.is_zero() {
+                        next.push((m.mul(&P::var_pow(v, i)), ci));
+                    }
+                }
+            }
+            parts = next;
+        }
+        (parts.len() >= 2).then(|| parts.into_iter().map(|(m, c)| (R::poly(m), R::new(c, f.d.clone()))).collect())
+    }
+
+    fn scale_int(&self, i: Int, c: &R) -> Int {
+        let ce = self.expr(c);
+        Int {
+            rat: i.rat.mul(c),
+            logs: i.logs.into_iter().map(|(k, v)| (k.mul(c), v)).collect(),
+            extra: i.extra.into_iter().map(|e| ce.clone() * e).collect(),
+        }
+    }
+
+    /// Hermite reduction of `a/d` (`d` normal): `(g, a2, d2)` with `a/d = Dg + a2/d2` and
+    /// `d2` square-free.
+    fn hermite(&self, a: Rp, d: Rp, k: usize) -> (R, Rp, Rp) {
+        let l = lv(k);
+        let mut g = R::zero();
+        let (mut a, mut d) = (a, d);
+        let sq = squarefree(&d, l);
+        for (i, v) in sq.iter().enumerate() {
+            let m = i + 1;
+            if m < 2 || v.deg() <= 0 {
+                continue;
+            }
+            let mut vm = one_p();
+            for _ in 0..m {
+                vm = vm.mul(v);
+            }
+            let u = d.divrem(&vm).0;
+            for j in (1..m).rev() {
+                let dv = self.dpoly(v, k);
+                let rhs = a.scale(&R::int(-(j as i64)).inv());
+                let Some((b, c)) = diophantine(&u.mul(&dv), v, &rhs) else {
+                    broken();
+                    return (g, a, d);
+                };
+                let mut vj = one_p();
+                for _ in 0..j {
+                    vj = vj.mul(v);
+                }
+                g = g.add(&from_poly(&b, l).div(&from_poly(&vj, l)));
+                a = c.scale(&R::int(-(j as i64))).sub(&u.mul(&self.dpoly(&b, k)));
+            }
+            d = u.mul(v);
+        }
+        (g, a, d)
+    }
+
+    /// The Rothstein–Trager logarithmic part of `a/d` (`d` square-free and normal, `deg a <
+    /// deg d`) and the remainder `a/d − D(log part)`, which has no normal poles. `No` when
+    /// a residue is not constant.
+    fn residues(&self, a: &Rp, d: &Rp, k: usize) -> Out<(Int, R)> {
+        let l = lv(k);
+        let dd = self.dpoly(d, k);
+        let z = R::var(ZV);
+        let res = resultant(d, &a.sub(&dd.scale(&z)));
+        let zc = opt!(z_coeffs(&res));
+        if zc.len() < 2 {
+            broken();
+            return unk!();
+        }
+        let lc = zc.last().unwrap().clone();
+        let s: Vec<R> = zc.iter().map(|c| c.div(&lc)).collect();
+        if s.iter().any(|c| !self.is_const(c)) {
+            return No;
+        }
+        let mut out = Int::zero();
+        let mut rem = from_poly(a, l).div(&from_poly(d, l));
+        let nums: Option<Vec<Num>> = s.iter().map(|c| c.as_num()).collect();
+        let linear = |alpha: R, out: &mut Int, rem: &mut R| {
+            let v = rgcd(d, &a.sub(&dd.scale(&alpha)), l);
+            if v.deg() <= 0 {
+                return;
+            }
+            let vr = from_poly(&v, l);
+            *rem = rem.sub(&alpha.mul(&self.d(&vr)).div(&vr));
+            out.logs.push((alpha, vr));
+        };
+        match nums {
+            Some(ns) => {
+                let (_, fs) = factor_upoly(&UPoly::new(ns));
+                for (f, _) in fs {
+                    match f.deg() {
+                        1 => linear(R::num(f.0[0].div(&f.0[1]).neg()), &mut out, &mut rem),
+                        2 => {
+                            let (p, q) = (f.0[1].div(&f.0[2]), f.0[0].div(&f.0[2]));
+                            self.quadratic(a, d, &dd, p, q, k, &mut out, &mut rem);
+                        }
+                        _ => return unk!(),
+                    }
+                }
+            }
+            None if s.len() == 2 => linear(s[0].neg(), &mut out, &mut rem),
+            None => return unk!(),
+        }
+        Yes((out, rem))
+    }
+
+    /// The pair of logarithms for the roots of `z² + p·z + q` (irreducible over ℚ), as a
+    /// real expression: a logarithm and an arctangent when the roots are complex.
+    #[allow(clippy::too_many_arguments)]
+    fn quadratic(&self, a: &Rp, d: &Rp, dd: &Rp, p: Num, q: Num, k: usize, out: &mut Int, rem: &mut R) {
+        let l = lv(k);
+        let mk = |u: R, w: R| Q2 { u, w, p: p.clone(), q: q.clone() };
+        let dq: Pl<Q2> = Pl::new(d.0.iter().map(|c| mk(c.clone(), R::zero())).collect());
+        let n = a.0.len().max(dd.0.len());
+        let aq: Pl<Q2> = Pl::new(
+            (0..n)
+                .map(|i| mk(a.0.get(i).cloned().unwrap_or_else(R::zero), dd.0.get(i).map(|c| c.neg()).unwrap_or_else(R::zero)))
+                .collect(),
+        );
+        let v = dq.gcd(&aq);
+        if v.deg() <= 0 {
+            return;
+        }
+        let ar = from_poly(&Pl::new(v.0.iter().map(|c| c.u.clone()).collect()), l);
+        let br = from_poly(&Pl::new(v.0.iter().map(|c| c.w.clone()).collect()), l);
+        // remainder: the trace of α·DV/V
+        let vv = mk(ar.clone(), br.clone());
+        let x = mk(R::zero(), R::one()).fmul(&mk(self.d(&ar), self.d(&br))).fmul(&vv.finv());
+        *rem = rem.sub(&x.u.scale(&Num::int(2)).sub(&x.w.scale(&p)));
+        // Σ α·log(A + αB) = −p/2·log(N) + (√Δ/2)·log((U + √Δ/2·B)/(U − √Δ/2·B))
+        let half_p = p.div(Num::int(2));
+        let nn = ar.mul(&ar).sub(&ar.mul(&br).scale(&p)).add(&br.mul(&br).scale(&q));
+        out.logs.push((R::num(half_p.neg()), nn));
+        let delta = p.mul(&p).sub(q.mul(Num::int(4)));
+        let u = self.expr(&ar.sub(&br.scale(&half_p)));
+        let b = self.expr(&br);
+        if delta.is_positive() {
+            let s = Expr::num(delta).sqrt() / Expr::int(2);
+            out.extra.push(s.clone() * ((u.clone() + s.clone() * b.clone()) / (u - s * b)).log());
+        } else {
+            let s = Expr::num(delta.neg()).sqrt() / Expr::int(2);
+            out.extra.push(Expr::int(-2) * s.clone() * Expr::fun(Func::Atan, s * b / u));
+        }
+    }
+
+    /// Logarithms `Σ c·log(v)` that equal `c_k·t_k + r` up to a constant, with `t_k` the
+    /// level-`k` monomial and `r` built from the monomials below it (`log(x)` when
+    /// `t_1 = log(x)`): `(c_k, r)`, or `None`.
+    fn fold_logs(&self, logs: &[(R, R)], k: usize) -> Option<(R, R)> {
+        let mut sum = R::zero();
+        for (c, v) in logs {
+            sum = sum.add(&c.mul(&self.d(v)).div(v));
+        }
+        if sum.is_zero() {
+            return Some((R::zero(), R::zero()));
+        }
+        let q = sum.div(&self.levs[k].dt);
+        if self.is_const(&q) {
+            return Some((q, R::zero()));
+        }
+        let mut basis = vec![self.levs[k].dt.clone()];
+        let mut which = vec![k];
+        for (j, lev) in self.levs.iter().enumerate().take(k) {
+            match &lev.kind {
+                Kind::Log => basis.push(lev.dt.clone()),
+                Kind::Exp(ap) => basis.push(ap.clone()),
+                _ => continue,
+            }
+            which.push(j);
+        }
+        let fold = |w: &R| -> Option<Vec<Num>> { self.qspan(w, &basis).flatten() };
+        let term = |j: usize| match self.levs[j].kind {
+            Kind::Exp(_) => self.levs[j].arg.clone(),
+            _ => R::var(lv(j)),
+        };
+        if let Some(qs) = fold(&sum) {
+            let mut r = R::zero();
+            for (q, &j) in qs.iter().zip(&which).skip(1) {
+                r = r.add(&term(j).scale(q));
+            }
+            return Some((R::num(qs[0].clone()), r));
+        }
+        // one logarithm at a time, for coefficients that are not rational (π, e, …)
+        let (mut ck, mut r) = (R::zero(), R::zero());
+        for (c, v) in logs {
+            let qs = fold(&self.d(v).div(v))?;
+            ck = ck.add(&c.scale(&qs[0]));
+            for (q, &j) in qs.iter().zip(&which).skip(1) {
+                r = r.add(&term(j).mul(c).scale(q));
+            }
+        }
+        Some((ck, r))
+    }
+
+    /// [`Ctx::fold_logs`] for `∫ p_m` computed in the field below level `k`. When that
+    /// field is `C(x)` a failure is a proof: `L − c·Dt` would be a sum of logarithmic
+    /// derivatives (simple poles, no polynomial part) equal to a derivative in `C(x)`
+    /// (no simple poles), so both are zero.
+    fn fold_or_no(&self, ip: &Int, k: usize) -> Out<(R, R)> {
+        if !ip.extra.is_empty() {
+            return unk!();
+        }
+        match self.fold_logs(&ip.logs, k) {
+            Some(v) => Yes(v),
+            None if k == 1 => No,
+            None => unk!(),
+        }
+    }
+
+    /// `∫ p` for a polynomial `p` in a primitive monomial `t` (level `k`): from the top
+    /// coefficient down, each `∫ p_m` must be `q_m + c·t` with `q_m` in the field below.
+    /// With `logs` false new logarithms are not allowed (the result must lie in `K[t]`).
+    fn prim_poly(&self, p: &Rp, k: usize, logs: bool) -> Out<Int> {
+        let l = lv(k);
+        let t = R::var(l);
+        let mut p = p.clone();
+        let mut out = Int::zero();
+        while p.deg() >= 1 {
+            let m = p.deg();
+            let ip = tri!(self.integrate(p.lc(), k - 1));
+            let (c, r) = tri!(self.fold_or_no(&ip, k));
+            let c = c.scale(&Num::rat(1, m as i128 + 1));
+            let contrib = c.mul(&t.powi(m + 1)).add(&ip.rat.add(&r).mul(&t.powi(m)));
+            out.rat = out.rat.add(&contrib);
+            let next = p.sub(&opt!(to_poly(&self.d(&contrib), l)));
+            if next.deg() >= m {
+                broken();
+                return unk!();
+            }
+            p = next;
+        }
+        if let Some(p0) = p.0.first() {
+            let ip = tri!(self.integrate(p0, k - 1));
+            match self.fold_logs(&ip.logs, k) {
+                Some((c, r)) if ip.extra.is_empty() => out.rat = out.rat.add(&ip.rat).add(&r).add(&c.mul(&t)),
+                _ if logs => out.absorb(ip),
+                _ => {
+                    tri!(self.fold_or_no(&ip, k));
+                    return unk!();
+                }
+            }
+        }
+        Yes(out)
+    }
+
+    // -------------------------------------------------------------- Risch equation
+
+    /// A solution `y` of `Dy + f·y = g` in the field of levels `0..=k`; `No` when none
+    /// exists.
+    fn rde(&self, f: &R, g: &R, k: usize) -> Out<R> {
+        if exhausted() {
+            return unk!();
+        }
+        if g.is_zero() {
+            return Yes(R::zero());
+        }
+        let mut k = k;
+        while k >= 1 && !f.has(lv(k)) && !g.has(lv(k)) {
+            match self.levs[k].kind {
+                Kind::Exp(_) => k -= 1,
+                _ if f.is_zero() => {
+                    // y = ∫ g, with at most a constant times the monomial as a new term
+                    let ip = tri!(self.integrate(g, k - 1));
+                    let (c, r) = tri!(self.fold_or_no(&ip, k));
+                    return Yes(ip.rat.add(&r).add(&c.mul(&R::var(lv(k)))));
+                }
+                _ => match self.is_logderiv(&f.neg(), k - 1) {
+                    Yes(false) => k -= 1,
+                    _ => return unk!(),
+                },
+            }
+        }
+        let y = tri!(self.rde_at(f, g, k));
+        // the equation must hold exactly
+        if !self.d(&y).add(&f.mul(&y)).sub(g).is_zero() {
+            broken();
+            return unk!();
+        }
+        Yes(y)
+    }
+
+    fn rde_at(&self, f: &R, g: &R, k: usize) -> Out<R> {
+        let l = lv(k);
+        let kind = self.levs[k].kind.clone();
+        let (mut f, mut g) = (f.clone(), g.clone());
+        // weak normalisation: simple normal poles of f with positive integer residues
+        let mut qw = R::one();
+        let (fnum, fden) = frac(&f, l);
+        let (dnf, _) = self.normal_part(&fden, k);
+        if dnf.deg() > 0 {
+            let g1 = rgcd(&dnf, &dtp(&dnf), l);
+            let dstar = dnf.divrem(&g1).0;
+            let d1 = dstar.divrem(&rgcd(&dstar, &g1, l)).0;
+            if d1.deg() > 0 {
+                let e = fden.divrem(&d1).0;
+                let (w, _) = opt!(diophantine(&e, &d1, &fnum));
+                let dd1 = self.dpoly(&d1, k);
+                let res = resultant(&d1, &w.sub(&dd1.scale(&R::var(ZV))));
+                let zc = opt!(z_coeffs(&res));
+                for n in int_roots(&zc) {
+                    if n <= 0 {
+                        continue;
+                    }
+                    let qn = rgcd(&d1, &w.sub(&dd1.scale(&R::int(n as i64))), l);
+                    qw = qw.mul(&from_poly(&qn, l).powi(n as i64));
+                }
+                if !qw.is_one() {
+                    f = f.sub(&self.d(&qw).div(&qw));
+                    g = g.mul(&qw);
+                }
+            }
+        }
+        // normal denominator: y = q/h
+        let (_, fden) = frac(&f, l);
+        let (_, gden) = frac(&g, l);
+        let (dn, _) = self.normal_part(&fden, k);
+        let (en, _) = self.normal_part(&gden, k);
+        let p = rgcd(&dn, &en, l);
+        let h = rgcd(&en, &dtp(&en), l).divrem(&rgcd(&p, &dtp(&p), l)).0;
+        let hr = from_poly(&h, l);
+        let dnr = from_poly(&dn, l);
+        // h·dn·Dq + (dn·h·f − dn·Dh)·q = dn·h²·g
+        let a = dn.mul(&h);
+        let b = dnr.mul(&hr.mul(&f).sub(&self.d(&hr)));
+        let c = dnr.mul(&hr).mul(&hr).mul(&g);
+        let (bn, bd) = frac(&b, l);
+        let (cn, cd) = frac(&c, l);
+        let (bdn, eb) = self.normal_part(&bd, k);
+        let (cdn, ec) = self.normal_part(&cd, k);
+        if bdn.deg() > 0 {
+            broken();
+            return unk!();
+        }
+        if cdn.deg() > 0 {
+            return No;
+        }
+        let b = bn.scale(&bdn.lc().inv());
+        let c = cn.scale(&cdn.lc().inv());
+        // special denominator (exponential): y = s·t^n
+        let (a, b, c, nsp) = match &kind {
+            Kind::Exp(ap) => {
+                let order = |p: &Rp, e: usize| p.0.iter().take_while(|c| c.is_zero()).count() as i64 - e as i64;
+                let nb = if b.is_zero() { i64::MAX } else { order(&b, eb) };
+                let nc = order(&c, ec);
+                let mut n = 0.min(nc - 0.min(nb));
+                if nb == 0 {
+                    let alpha = b.0[eb].div(&a.0[0]).neg();
+                    match self.exp_logderiv_m(&alpha, ap, k - 1) {
+                        Yes(Some(m)) => n = n.min(m),
+                        Yes(None) => {}
+                        _ => return unk!(),
+                    }
+                }
+                let big_n = 0.max(if nb == i64::MAX { 0 } else { -nb }).max(n - nc);
+                // a·Ds + (b + n·a·a')·s = c·t^(−n), times t^N
+                let a2 = a.shift(big_n as usize);
+                let bb = b.add(&a.shift(eb).scale(&ap.scale(&Num::int(n as i128))));
+                let b2 = shift_signed(&bb, big_n - eb as i64);
+                let c2 = shift_signed(&c, big_n - n - ec as i64);
+                (a2, b2, c2, n)
+            }
+            _ => {
+                if eb > 0 || ec > 0 {
+                    broken();
+                    return unk!();
+                }
+                (a, b, c, 0)
+            }
+        };
+        if c.is_zero() {
+            return Yes(R::zero());
+        }
+        let n = tri!(self.degree_bound(&a, &b, &c, k));
+        let (b1, c1, m, alpha, beta) = tri!(self.spde(a, b, c, n, k));
+        let hq = tri!(self.poly_rde(&b1, &c1, m, k));
+        let q = alpha.mul(&hq).add(&beta);
+        let y = from_poly(&q, l).mul(&R::var(l).powi(nsp)).div(&hr).div(&qw);
+        Yes(y)
+    }
+
+    fn degree_bound(&self, a: &Rp, b: &Rp, c: &Rp, k: usize) -> Out<i64> {
+        let (da, db, dc) = (a.deg(), b.deg(), c.deg());
+        Yes(match &self.levs[k].kind {
+            Kind::Base => {
+                if b.is_zero() {
+                    0.max(dc - da + 1)
+                } else {
+                    let mut n = 0.max(dc - db.max(da - 1));
+                    if db == da - 1 {
+                        let alpha = b.lc().div(a.lc()).neg();
+                        if let Some(v) = alpha.as_num() {
+                            if v.is_integer() && !v.is_negative() {
+                                n = n.max(opt!(v.as_integer()) as i64);
+                            }
+                        }
+                    }
+                    n
+                }
+            }
+            Kind::Log | Kind::Atan => {
+                if b.is_zero() {
+                    0.max(dc - da + 1)
+                } else {
+                    let mut n = if db > da { 0.max(dc - db) } else { 0.max(dc - da) };
+                    if da == db + 1 {
+                        // α = m·Dt + Dz raises the bound to m
+                        let alpha = b.lc().div(a.lc()).neg();
+                        match self.integrate(&alpha, k - 1) {
+                            Yes(ip) => match self.fold_or_no(&ip, k) {
+                                Yes((m, _)) => {
+                                    if let Some(v) = m.as_num() {
+                                        if v.is_integer() && !v.is_negative() {
+                                            n = n.max(opt!(v.as_integer()) as i64);
+                                        }
+                                    } else {
+                                        return unk!();
+                                    }
+                                }
+                                No => {}
+                                Out::Unknown => return unk!(),
+                            },
+                            No => {}
+                            Out::Unknown => return unk!(),
+                        }
+                    }
+                    if da == db {
+                        let alpha = b.lc().div(a.lc()).neg();
+                        match self.is_logderiv(&alpha, k - 1) {
+                            Yes(false) => {}
+                            _ => return unk!(),
+                        }
+                    }
+                    n
+                }
+            }
+            Kind::Exp(ap) => {
+                let mut n = 0.max(dc - db.max(da));
+                if da == db {
+                    let alpha = b.lc().div(a.lc()).neg();
+                    match self.exp_logderiv_m(&alpha, ap, k - 1) {
+                        Yes(Some(m)) => n = n.max(m),
+                        Yes(None) => {}
+                        _ => return unk!(),
+                    }
+                }
+                n
+            }
+        })
+    }
+
+    /// Rothstein's SPDE: the solutions of `a·Dq + b·q = c` with `deg q ≤ n` are
+    /// `q = α·h + β` for the solutions `h` of `Dh + b1·h = c1` with `deg h ≤ m`.
+    #[allow(clippy::type_complexity)]
+    fn spde(&self, a: Rp, b: Rp, c: Rp, n: i64, k: usize) -> Out<(Rp, Rp, i64, Rp, Rp)> {
+        if exhausted() {
+            return unk!();
+        }
+        if n < 0 {
+            return if c.is_zero() { Yes((Rp::zero(), Rp::zero(), -1, Rp::zero(), Rp::zero())) } else { No };
+        }
+        let g = rgcd(&a, &b, lv(k));
+        let (cg, r) = c.divrem(&g);
+        if !r.is_zero() {
+            return No;
+        }
+        let (a, b, c) = (a.divrem(&g).0, b.divrem(&g).0, cg);
+        if a.deg() == 0 {
+            let ai = a.lc().inv();
+            return Yes((b.scale(&ai), c.scale(&ai), n, one_p(), Rp::zero()));
+        }
+        let (r, z) = opt!(diophantine(&b, &a, &c));
+        let b2 = b.add(&self.dpoly(&a, k));
+        let c2 = z.sub(&self.dpoly(&r, k));
+        let (b1, c1, m, al, be) = tri!(self.spde(a.clone(), b2, c2, n - a.deg(), k));
+        Yes((b1, c1, m, a.mul(&al), a.mul(&be).add(&r)))
+    }
+
+    /// `Dh + b·h = c` in `K[t]` with `deg h ≤ n`.
+    fn poly_rde(&self, b: &Rp, c: &Rp, n: i64, k: usize) -> Out<Rp> {
+        if c.is_zero() {
+            return Yes(Rp::zero());
+        }
+        let kind = self.levs[k].kind.clone();
+        if !b.is_zero() && (matches!(kind, Kind::Base) || b.deg() >= 1) {
+            // no cancellation: the top coefficients follow one by one
+            let (mut q, mut c, mut n) = (Rp::zero(), c.clone(), n);
+            while !c.is_zero() {
+                let m = c.deg() - b.deg();
+                if n < 0 || m < 0 || m > n {
+                    return No;
+                }
+                let p = monomial(c.lc().div(b.lc()), m as usize);
+                q = q.add(&p);
+                n = m - 1;
+                let next = c.sub(&self.dpoly(&p, k)).sub(&b.mul(&p));
+                if next.deg() >= c.deg() {
+                    broken();
+                    return unk!();
+                }
+                c = next;
+            }
+            return Yes(q);
+        }
+        let b0 = b.0.first().cloned().unwrap_or_else(R::zero);
+        match kind {
+            Kind::Base => {
+                // b = 0: h = ∫ c
+                if c.deg() + 1 > n {
+                    return No;
+                }
+                Yes(Pl::new(std::iter::once(R::zero()).chain(c.0.iter().enumerate().map(|(i, ci)| ci.scale(&Num::rat(1, i as i128 + 1)))).collect()))
+            }
+            Kind::Exp(ap) => {
+                // D(h_i t^i) = (Dh_i + i·a'·h_i)·t^i: one equation per power
+                if c.deg() > n {
+                    return No;
+                }
+                let mut h = Vec::new();
+                for (i, ci) in c.0.iter().enumerate() {
+                    h.push(tri!(self.rde(&b0.add(&ap.scale(&Num::int(i as i128))), ci, k - 1)));
+                }
+                Yes(Pl::new(h))
+            }
+            Kind::Log | Kind::Atan => {
+                if b0.is_zero() {
+                    let ip = tri!(self.prim_poly(c, k, false));
+                    let h = opt!(to_poly(&ip.rat, lv(k)));
+                    if h.deg() > n {
+                        return No;
+                    }
+                    return Yes(h);
+                }
+                match self.is_logderiv(&b0.neg(), k - 1) {
+                    Yes(false) => {}
+                    _ => return unk!(),
+                }
+                // unique solution, from the top: Dh_i + b·h_i = c_i − (i+1)·h_{i+1}·Dt
+                if c.deg() > n {
+                    return No;
+                }
+                let dt = &self.levs[k].dt;
+                let dc = c.deg() as usize;
+                let mut h = vec![R::zero(); dc + 2];
+                for i in (0..=dc).rev() {
+                    let rhs = c.0[i].sub(&h[i + 1].mul(dt).scale(&Num::int(i as i128 + 1)));
+                    h[i] = tri!(self.rde(&b0, &rhs, k - 1));
+                }
+                Yes(Pl::new(h))
+            }
+        }
+    }
+
+    /// The level-`j` part of a logarithmic derivative: `w = Σ n_i·Dv_i/v_i + rest` with
+    /// integers `n_i`, normal `v_i` in the level-`j` monomial and `rest` below level `j`.
+    /// `Yes(None)` when `w` has no such form (a polynomial part of positive degree, a
+    /// special or multiple pole, or a residue that is not an integer).
+    fn log_split(&self, w: &R, j: usize) -> Out<Option<R>> {
+        let l = lv(j);
+        let (wn, wd) = frac(w, l);
+        if matches!(self.levs[j].kind, Kind::Exp(_)) && wd.0.first().is_some_and(|c| c.is_zero()) {
+            return Yes(None);
+        }
+        let (q, r) = wn.divrem(&wd);
+        if q.deg() >= 1 {
+            return Yes(None);
+        }
+        let mut rest = w.clone();
+        if !r.is_zero() {
+            if rgcd(&wd, &dtp(&wd), l).deg() > 0 {
+                return Yes(None);
+            }
+            let dd = self.dpoly(&wd, j);
+            let res = resultant(&wd, &r.sub(&dd.scale(&R::var(ZV))));
+            let zc = opt!(z_coeffs(&res));
+            if zc.len() < 2 {
+                return unk!();
+            }
+            let lc = zc.last().unwrap().clone();
+            let s: Vec<R> = zc.iter().map(|c| c.div(&lc)).collect();
+            if s.iter().any(|c| !self.is_const(c)) {
+                return Yes(None);
+            }
+            let nums: Option<Vec<Num>> = s.iter().map(|c| c.as_num()).collect();
+            let Some(ns) = nums else {
+                // one residue that is a symbolic constant: not an integer
+                return if s.len() == 2 { Yes(None) } else { unk!() };
+            };
+            let (_, fs) = factor_upoly(&UPoly::new(ns));
+            for (f, _) in fs {
+                if f.deg() != 1 {
+                    return Yes(None);
+                }
+                let n = f.0[0].div(&f.0[1]).neg();
+                if !n.is_integer() {
+                    return Yes(None);
+                }
+                let v = rgcd(&wd, &r.sub(&dd.scale(&R::num(n.clone()))), l);
+                let vr = from_poly(&v, l);
+                rest = rest.sub(&self.d(&vr).div(&vr).scale(&n));
+            }
+        }
+        if self.level(&rest).is_some_and(|i| i >= j) {
+            broken();
+            return unk!();
+        }
+        Yes(Some(rest))
+    }
+
+    /// Whether `w = Dz/z` for some `z` in the field of levels `0..=k`.
+    fn is_logderiv(&self, w: &R, k: usize) -> Out<bool> {
+        if exhausted() {
+            return unk!();
+        }
+        if w.is_zero() {
+            return Yes(true);
+        }
+        let lvl = self.level(w);
+        if lvl.is_none_or(|j| j < k) {
+            if k == 0 {
+                return Yes(false); // a nonzero constant: z = e^(c·x)
+            }
+            return match &self.levs[k].kind {
+                // z = t^m·z0 adds m·a'
+                Kind::Exp(ap) => match self.exp_logderiv_m(w, ap, k - 1) {
+                    Yes(m) => Yes(m.is_some()),
+                    No => No,
+                    Out::Unknown => unk!(),
+                },
+                _ => self.is_logderiv(w, k - 1),
+            };
+        }
+        let Some(rest) = tri!(self.log_split(w, k)) else { return Yes(false) };
+        if k == 0 {
+            return Yes(rest.is_zero());
+        }
+        self.is_logderiv_below(&rest, k)
+    }
+
+    /// `is_logderiv` for an element below level `k`, in the field of levels `0..=k`.
+    fn is_logderiv_below(&self, w: &R, k: usize) -> Out<bool> {
+        match &self.levs[k].kind {
+            Kind::Exp(ap) => match self.exp_logderiv_m(w, ap, k - 1) {
+                Yes(m) => Yes(m.is_some()),
+                No => No,
+                Out::Unknown => unk!(),
+            },
+            _ => self.is_logderiv(w, k - 1),
+        }
+    }
+
+    /// The integer `m` with `α − m·a'` a logarithmic derivative in the field of levels
+    /// `0..=k`, where `a'` belongs to an exponential monomial over that field (so at most
+    /// one `m` works): `Yes(Some(m))`, `Yes(None)` (there is none), or `Unknown`.
+    fn exp_logderiv_m(&self, alpha: &R, ap: &R, k: usize) -> Out<Option<i64>> {
+        if exhausted() {
+            return unk!();
+        }
+        if alpha.is_zero() {
+            return Yes(Some(0));
+        }
+        let ratio = alpha.div(ap);
+        if self.is_const(&ratio) {
+            // (r − m)·a' = Dz/z puts e^((r−m)·a) in the field: only r − m = 0
+            // (a symbolic constant such as 1/log(3) is not an integer)
+            return match ratio.as_num() {
+                Some(r) if r.is_integer() => Yes(r.as_integer().map(|m| m as i64)),
+                _ => Yes(None),
+            };
+        }
+        let (la, lp) = (self.level(alpha), self.level(ap));
+        let j = match (la, lp) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return unk!(),
+        };
+        if j < k {
+            // exponentials between j and k could add further multiples of their a'
+            if self.levs[j + 1..=k].iter().any(|l| matches!(l.kind, Kind::Exp(_))) {
+                return unk!();
+            }
+        }
+        if lp.is_none_or(|b| b < j) {
+            // a' lies below level j: split off α's level-j part, which m does not touch
+            let Some(rest) = tri!(self.log_split(alpha, j)) else { return Yes(None) };
+            if j == 0 {
+                return Yes(if rest.is_zero() { Some(0) } else { opt!(self.const_multiple(&rest, ap)) });
+            }
+            return match &self.levs[j].kind {
+                Kind::Exp(_) => match self.exp_logderiv_m(&rest, ap, j - 1) {
+                    Yes(Some(m)) => Yes(Some(m)),
+                    _ => unk!(),
+                },
+                _ => self.exp_logderiv_m(&rest, ap, j - 1),
+            };
+        }
+        // a' has level j: a term of nonzero degree in its polynomial (Laurent) part fixes m
+        let l = lv(j);
+        let laurent = |r: &R| -> Option<BTreeMap<i64, R>> {
+            let (n, d) = frac(r, l);
+            let e = d.0.iter().take_while(|c| c.is_zero()).count();
+            let dn = Pl(d.0[e..].to_vec());
+            let (q, rm) = n.divrem(&d);
+            let mut out = BTreeMap::new();
+            for (i, c) in q.0.iter().enumerate() {
+                if !c.is_zero() {
+                    out.insert(i as i64, c.clone());
+                }
+            }
+            if e > 0 && !rm.is_zero() {
+                let (s, _) = diophantine(&dn, &one_p().shift(e), &rm)?;
+                for (i, c) in s.0.iter().enumerate() {
+                    if !c.is_zero() {
+                        out.insert(i as i64 - e as i64, c.clone());
+                    }
+                }
+            }
+            Some(out)
+        };
+        let (pa, pp) = (opt!(laurent(alpha)), opt!(laurent(ap)));
+        let ratio = match pp.iter().find(|(i, _)| **i != 0) {
+            Some((deg, cp)) => pa.get(deg).cloned().unwrap_or_else(R::zero).div(cp),
+            None => {
+                // a' = Da has only multiple normal poles and α − m·a' only simple ones, so
+                // their Hermite parts (linear in the integrand, unique) must agree
+                let gp = opt!(self.hermite_part(ap, j));
+                if gp.is_zero() {
+                    return unk!();
+                }
+                opt!(self.hermite_part(alpha, j)).div(&gp)
+            }
+        };
+        let Some(m) = ratio.as_num() else { return Yes(None) };
+        if !m.is_integer() {
+            return Yes(None);
+        }
+        let mi = opt!(m.as_integer()) as i64;
+        match self.is_logderiv(&alpha.sub(&ap.scale(&m)), k) {
+            Yes(true) => Yes(Some(mi)),
+            Yes(false) => Yes(None),
+            _ => unk!(),
+        }
+    }
+
+    /// The rational part `g` of the Hermite reduction of the normal part of `r` at level
+    /// `j` (zero when `r` has no normal poles).
+    fn hermite_part(&self, r: &R, j: usize) -> Option<R> {
+        let (n, d) = frac(r, lv(j));
+        let (dn, e) = self.normal_part(&d, j);
+        if dn.deg() <= 0 {
+            return Some(R::zero());
+        }
+        let rm = n.divrem(&d).1;
+        let w = if e > 0 { diophantine(&dn, &one_p().shift(e), &rm)?.1 } else { rm };
+        Some(self.hermite(w, dn, j).0)
+    }
+
+    /// `m` with `w = m·a'` for constants (level 0 remainder of a logarithmic derivative):
+    /// `Some(Some(m))`, `Some(None)` when there is none, `None` when this cannot tell.
+    fn const_multiple(&self, w: &R, ap: &R) -> Option<Option<i64>> {
+        let r = w.div(ap);
+        if !self.is_const(&r) {
+            return Some(None);
+        }
+        let r = r.as_num()?;
+        Some(r.is_integer().then(|| r.as_integer().map(|m| m as i64)).flatten())
+    }
+}
+
+/// `p·t^s` for a possibly negative `s` (the dropped low coefficients must be zero).
+fn shift_signed(p: &Rp, s: i64) -> Rp {
+    if s >= 0 {
+        return p.shift(s as usize);
+    }
+    let s = (-s) as usize;
+    if p.0.iter().take(s).any(|c| !c.is_zero()) {
+        broken();
+    }
+    Pl::new(p.0.iter().skip(s).cloned().collect())
+}
+
+/// The coefficients of a resultant as a polynomial in `z`.
+fn z_coeffs(res: &R) -> Option<Vec<R>> {
+    if p_has(&res.d, ZV) {
+        return None;
+    }
+    Some(p_coeffs(&res.n, ZV).into_iter().map(|c| R::new(c, res.d.clone())).collect())
+}
+
+/// The integer roots of `Σ c_j z^j` (candidates from a numeric specialisation, each
+/// checked exactly).
+fn int_roots(cs: &[R]) -> Vec<i128> {
+    if cs.len() < 2 {
+        return Vec::new();
+    }
+    let mut vars = Vec::new();
+    for c in cs {
+        p_vars(&c.n, &mut vars);
+        p_vars(&c.d, &mut vars);
+    }
+    let mut out = Vec::new();
+    for attempt in 0..3 {
+        let val = |v: usize| sample(v as u64, 101, attempt);
+        let nums: Option<Vec<Num>> = cs.iter().map(|c| c.eval(&val)).collect();
+        let Some(ns) = nums else { continue };
+        if ns.last().is_none_or(|n| n.is_zero()) {
+            continue;
+        }
+        let (_, fs) = factor_upoly(&UPoly::new(ns));
+        for (f, _) in fs {
+            if f.deg() == 1 {
+                let r = f.0[0].div(&f.0[1]).neg();
+                if let Some(n) = r.is_integer().then(|| r.as_integer()).flatten() {
+                    let v = cs.iter().rev().fold(R::zero(), |acc, c| acc.mul(&R::num(r.clone())).add(c));
+                    if v.is_zero() && !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    out
+}
+
+/// A pseudo-random rational sample value for variable `v` at point `pt`.
+fn sample(v: u64, pt: u64, attempt: u64) -> Num {
+    let mut h = v.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ pt.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ attempt.wrapping_mul(0x1656_67B1_9E37_79F9);
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 32;
+    let n = (h % 199) as i128 - 99;
+    let d = ((h >> 16) % 23) as i128 + 2;
+    Num::rat(if n == 0 { 101 } else { n }, d)
+}
+
+enum Lin {
+    Inconsistent,
+    Unique(Vec<Num>),
+    Under,
+}
+
+/// Exact Gauss–Jordan on an overdetermined augmented system with `m` unknowns.
+fn solve_overdetermined(mut rows: Vec<Vec<Num>>, m: usize) -> Lin {
+    let mut r = 0;
+    let mut pivots = Vec::new();
+    for col in 0..m {
+        let Some(p) = (r..rows.len()).find(|&i| !rows[i][col].is_zero()) else { continue };
+        rows.swap(r, p);
+        let pv = rows[r][col].clone();
+        for v in rows[r].iter_mut() {
+            *v = v.div(&pv);
+        }
+        for i in 0..rows.len() {
+            if i != r && !rows[i][col].is_zero() {
+                let f = rows[i][col].clone();
+                let pr = rows[r].clone();
+                for (v, p) in rows[i].iter_mut().zip(pr) {
+                    *v = v.sub(f.mul(p));
+                }
+            }
+        }
+        pivots.push(col);
+        r += 1;
+    }
+    if rows[r..].iter().any(|row| !row[m].is_zero()) {
+        return Lin::Inconsistent;
+    }
+    if pivots.len() < m {
+        return Lin::Under;
+    }
+    Lin::Unique((0..m).map(|i| rows[i][m].clone()).collect())
+}
+
+// ------------------------------------------------------------------ front end
+
+/// Rewrite into exponentials, logarithms and arctangents: `b^u = e^(u·log b)`, hyperbolic
+/// functions through `e^u`. `None` for algebraic or trigonometric parts.
+fn prep(e: &Expr, x: &Expr) -> Option<Expr> {
+    if e.free_of(x) {
+        return Some(e.clone());
+    }
+    Some(match e.node() {
+        Node::Sym(_) => e.clone(),
+        Node::Add(v) => Expr::add(v.iter().map(|t| prep(t, x)).collect::<Option<_>>()?),
+        Node::Mul(v) => Expr::mul(v.iter().map(|t| prep(t, x)).collect::<Option<_>>()?),
+        Node::Pow(b, k) => {
+            if matches!(b.node(), Node::Const(Const::E)) {
+                prep(k, x)?.exp()
+            } else if k.free_of(x) {
+                if !k.is_integer() {
+                    return None;
+                }
+                Expr::pow(prep(b, x)?, k.clone())
+            } else {
+                (prep(k, x)? * prep(b, x)?.log()).exp()
+            }
+        }
+        Node::Fun(f @ (Func::Log | Func::Atan), u) => Expr::fun(*f, prep(u, x)?),
+        Node::Fun(Func::Sinh, u) => {
+            let u = prep(u, x)?;
+            (u.exp() - u.neg().exp()) / Expr::int(2)
+        }
+        Node::Fun(Func::Cosh, u) => {
+            let u = prep(u, x)?;
+            (u.exp() + u.neg().exp()) / Expr::int(2)
+        }
+        Node::Fun(Func::Tanh, u) => {
+            let w = (Expr::int(2) * prep(u, x)?).exp();
+            (w.clone() - Expr::one()) / (w + Expr::one())
+        }
+        _ => return None,
+    })
+}
+
+/// The exponential, logarithm and arctangent kernels, arguments before the functions.
+fn kernels(e: &Expr, x: &Expr, out: &mut Vec<Expr>) {
+    if e.free_of(x) {
+        return;
+    }
+    for a in e.args() {
+        kernels(&a, x, out);
+    }
+    let is_kernel = match e.node() {
+        Node::Pow(b, u) => matches!(b.node(), Node::Const(Const::E)) && !u.free_of(x),
+        Node::Fun(Func::Log | Func::Atan, _) => true,
+        _ => false,
+    };
+    if is_kernel && !out.contains(e) {
+        out.push(e.clone());
+    }
+}
+
+/// Integrate `e` with respect to `x` by the Risch algorithm.
+pub fn risch(e: &Expr, x: &Expr) -> Verdict {
+    WORK.with(|w| w.set(0));
+    BROKEN.with(|b| b.set(false));
+    let deadline = std::time::Instant::now() + MAX_TIME;
+    DEADLINE.with(|d| d.set(Some(deadline)));
+    let outer = mpoly::set_deadline(Some(deadline + MAX_TIME / 4));
+    let v = risch_inner(e, x);
+    mpoly::set_deadline(outer);
+    DEADLINE.with(|d| d.set(None));
+    v
+}
+
+fn risch_inner(e: &Expr, x: &Expr) -> Verdict {
+    let Some(p) = prep(e, x) else { return Verdict::Unknown };
+    let mut ks = Vec::new();
+    kernels(&p, x, &mut ks);
+    let mut built = None;
+    for _ in 0..8 {
+        match Ctx::build(x, &p, &ks) {
+            Ok(b) => {
+                built = Some(b);
+                break;
+            }
+            Err(Fail::Reorder(i, j)) if j < i => {
+                let k = ks.remove(i);
+                ks.insert(j, k);
+            }
+            Err(_) => return Verdict::Unknown,
+        }
+    }
+    let Some((ctx, f)) = built else { return Verdict::Unknown };
+    let top = ctx.level(&f).unwrap_or(0);
+    let out = ctx.integrate(&f, top);
+    if BROKEN.with(|b| b.get()) || mpoly::timed_out() {
+        return Verdict::Unknown;
+    }
+    match out {
+        Yes(i) => Verdict::Found(ctx.int_expr(&i)),
+        // a proof only for towers of exp and log over ℚ(x) (π allowed as a constant)
+        No if !exhausted() && ctx.levs.iter().all(|l| !matches!(l.kind, Kind::Atan)) && ctx.params.iter().all(|p| matches!(p.node(), Node::Const(Const::Pi))) => {
+            Verdict::NonElementary
+        }
+        _ => Verdict::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn x() -> Expr {
+        Expr::sym("x")
+    }
+    fn found(e: Expr) -> Expr {
+        match risch(&e, &x()) {
+            Verdict::Found(f) => {
+                assert_eq!(crate::check::antiderivative(&e, &f, &x()), Some(true), "{e}: {f}");
+                f
+            }
+            v => panic!("{e}: {v:?}"),
+        }
+    }
+    fn none(e: Expr) {
+        let v = risch(&e, &x());
+        assert!(matches!(v, Verdict::NonElementary), "{e}: {v:?}");
+    }
+
+    #[test]
+    fn rational_functions() {
+        found(Expr::one() / (x().powi(2) - Expr::int(2)));
+        found(x() / (x().powi(2) + Expr::one()));
+        found((x().powi(3) + Expr::one()) / (x().powi(2) - Expr::one()).powi(2));
+        found(Expr::one() / (x().powi(3) + x() + Expr::one()) * (Expr::int(3) * x().powi(2) + Expr::one()));
+    }
+
+    #[test]
+    fn logarithms() {
+        let l = x().log();
+        found(l.clone());
+        found(l.powi(3));
+        found(l.clone() / x());
+        found(Expr::one() / (x() * l.clone()));
+        found(l.log() / x());
+        none(Expr::one() / l.clone());
+        none(l.log());
+        none(l / (x() + Expr::one()));
+    }
+
+    #[test]
+    fn exponentials() {
+        let ex = x().exp();
+        found(x() * ex.clone());
+        found(ex.clone() / (Expr::one() + ex.clone()));
+        found(ex.exp() * ex.clone());
+        found((Expr::int(2) * x()).exp() * ex.clone());
+        none(x().powi(2).exp());
+        none(ex.clone() / x());
+        none(ex.exp());
+        none(ex * x().log());
+    }
+
+    #[test]
+    fn mixed_towers() {
+        let (ex, l) = (x().exp(), x().log());
+        found(ex.clone() * l.clone() + ex.clone() / x());
+        found((Expr::one() - l.clone()) / l.powi(2));
+        found(ex.clone() / ((Expr::int(2) * x()).exp() + Expr::int(3) * ex.clone() + Expr::int(2)));
+        none(Expr::one() / (ex + x()));
+        none(x().powi(2).neg().exp() * l);
+    }
+
+    /// Derivatives of elementary functions are never reported as non-elementary, and each
+    /// antiderivative found differentiates back (numerically).
+    #[test]
+    fn derivatives_of_elementary_functions() {
+        let (ex, l) = (x().exp(), x().log());
+        let i = |k: i128| Expr::int(k);
+        let fs = vec![
+            ex.clone() * l.clone(),
+            l.clone().log() * x(),
+            (ex.clone() + Expr::one()).log(),
+            ex.clone() / (x() + Expr::one()),
+            (x() * l.clone()).exp(),
+            ex.exp() / x(),
+            l.powi(2) * ex.clone() / (Expr::one() + x().powi(2)),
+            (x().powi(2) + Expr::one()).log() * (x() * ex.clone()).exp(),
+            Expr::one() / (ex.clone() + x()),
+            (ex.clone() + l.clone()).log(),
+            x().powi(3) * (x().powi(2)).neg().exp(),
+            l.clone() / (l.clone() + Expr::one()),
+            (i(2) * x()).exp() * l.clone().log(),
+            (x() + l.clone()).powi(-2) * ex.clone(),
+            ex.clone() * x() / (ex.clone() + i(2)).powi(2),
+            Expr::fun(Func::Atan, ex.clone()) * x(),
+            (l.clone() * l.clone() + i(1)).log() / x(),
+            (ex.clone() * l.clone() + x()).powi(3),
+            x().powi(2) * (l.clone() * ex.clone()).exp(),
+            (ex.clone() / x()).log() * ex.clone(),
+        ];
+        let mut unknown = 0;
+        for big_f in fs {
+            let f = crate::calculus::diff(&big_f, &x());
+            match risch(&f, &x()) {
+                Verdict::Found(g) => assert_eq!(crate::check::antiderivative(&f, &g, &x()), Some(true), "{f}: {g}"),
+                Verdict::NonElementary => panic!("{f} (from {big_f}) reported as non-elementary"),
+                Verdict::Unknown => {
+                    eprintln!("unknown: {f}");
+                    unknown += 1;
+                }
+            }
+        }
+        assert!(unknown <= 2, "{unknown} undecided");
+    }
+
+    /// Random elementary functions: their derivatives are never reported non-elementary.
+    #[test]
+    fn random_derivatives() {
+        let mut seed = std::env::var("RISCH_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(12345u64);
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        fn gen(depth: u32, r: &mut dyn FnMut() -> u64) -> Expr {
+            let x = Expr::sym("x");
+            if depth == 0 {
+                return match r() % 5 {
+                    0 | 1 => x,
+                    2 => Expr::int((r() % 5) as i128 + 1),
+                    3 => x.clone() + Expr::int((r() % 3) as i128 + 1),
+                    _ => x.powi(2) + Expr::one(),
+                };
+            }
+            let a = gen(depth - 1, r);
+            match r() % 7 {
+                0 => a.exp(),
+                1 => a.log(),
+                2 => a * gen(depth - 1, r),
+                3 => a + gen(depth - 1, r),
+                4 => a / gen(depth - 1, r),
+                5 => (a * Expr::int(2)).exp() + x,
+                _ => a.powi(2),
+            }
+        }
+        let (mut found, mut unknown) = (0, 0);
+        let n = std::env::var("RISCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        for _ in 0..n {
+            let depth = std::env::var("RISCH_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+            let big_f = gen(depth, &mut next);
+            if big_f.free_of(&x()) {
+                continue;
+            }
+            let f = crate::calculus::diff(&big_f, &x());
+            if f.is_zero() {
+                continue;
+            }
+            let t = std::time::Instant::now();
+            if std::env::var("RISCH_VERBOSE").is_ok() {
+                eprintln!("try: {f}");
+            }
+            match risch(&f, &x()) {
+                Verdict::Found(g) => {
+                    // a dependent logarithm (log(x²) = 2·log(x)) holds for x > 0 only
+                    if crate::check::antiderivative(&f, &g, &x()) == Some(false) {
+                        let dg = crate::calculus::diff(&g, &x());
+                        for p in [0.37, 1.29, 2.71] {
+                            let v = crate::eval::Complex::real(p);
+                            if let (Some(a), Some(b)) = (crate::check::value_at(&dg, &x(), v), crate::check::value_at(&f, &x(), v)) {
+                                assert!(a.sub(b).abs() <= 1e-6 * (1.0 + a.abs()), "{f}: {g} at {p}");
+                            }
+                        }
+                    }
+                    found += 1;
+                }
+                Verdict::NonElementary => panic!("{f} (from {big_f}) reported as non-elementary"),
+                Verdict::Unknown => {
+                    eprintln!("unknown ({:?}): {f}", t.elapsed());
+                    unknown += 1;
+                }
+            }
+            if t.elapsed().as_millis() > 500 {
+                eprintln!("slow ({:?}): {f}", t.elapsed());
+            }
+        }
+        eprintln!("found {found}, unknown {unknown}");
+    }
+}

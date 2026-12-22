@@ -220,18 +220,35 @@ fn has_infinity(e: &Expr) -> bool {
 
 // ------------------------------------------------------------------ integration
 
+/// Wall-clock limit for the GCDs of the integration heuristics.
+const HEURISTICS_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// An antiderivative of `e` with respect to `x`, or `None` when no closed form was found.
 /// Handles polynomials, rational functions with rational coefficients (partial fractions),
 /// elementary functions of linear arguments, products of polynomials with `exp`, `sin`,
-/// `cos` and `log` (by parts), and substitution `∫ g(u(x))·u'(x) dx`.
+/// `cos` and `log` (by parts), and substitution `∫ g(u(x))·u'(x) dx`; then, for towers of
+/// exponentials, logarithms and arctangents, the Risch algorithm ([`crate::risch`]).
 pub fn integrate(e: &Expr, x: &Expr) -> Option<Expr> {
-    let f = integrate_depth(e, x, 0)?;
+    // the heuristics first (fast, tidy results), with a time limit on their GCDs so that
+    // a hard case still reaches the Risch algorithm
+    let outer = crate::mpoly::deadline();
+    if outer.is_none() {
+        crate::mpoly::set_deadline(Some(std::time::Instant::now() + HEURISTICS_TIME));
+    }
+    let h = integrate_depth(e, x, 0);
+    if outer.is_none() {
+        crate::mpoly::set_deadline(None);
+    }
+    let f = h.or_else(|| match crate::risch::risch(e, x) {
+        crate::risch::Verdict::Found(f) => Some(f),
+        _ => None,
+    })?;
     // a numeric guard: the derivative must give the integrand back
     (crate::check::antiderivative(e, &f, x) != Some(false)).then_some(f)
 }
 
 pub(crate) fn integrate_depth(e: &Expr, x: &Expr, depth: usize) -> Option<Expr> {
-    if depth > 6 {
+    if depth > 6 || crate::mpoly::over() {
         return None;
     }
     if e.free_of(x) {
@@ -796,6 +813,9 @@ fn breakpoints(e: &Expr, f: &Expr, x: &Expr, lo: f64, hi: f64) -> Result<Vec<Exp
 /// polynomials `p`, `q` (deg q ≥ 2) for which the Risch equation `r' + q'r = p` has no
 /// polynomial solution (`e^(x²)`, `e^(x³)`), and `sin(x)/x`-type quotients.
 pub fn non_elementary(e: &Expr, x: &Expr) -> bool {
+    if matches!(crate::risch::risch(e, x), crate::risch::Verdict::NonElementary) {
+        return true;
+    }
     // R(x)·e^(q(x)) whose Risch equation y' + q'y = R has no rational solution
     for f in e.factors() {
         if let Node::Pow(b, q) = f.node() {

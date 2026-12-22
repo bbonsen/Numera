@@ -16,6 +16,36 @@ pub enum P {
 
 const TOP: usize = usize::MAX;
 
+thread_local! {
+    static DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static TIMED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A wall-clock limit for GCDs on this thread (`None` for none). Past it a GCD returns a
+/// common divisor that may not be the greatest (the GCD of the contents), so `cancel` still
+/// gives an equal but less reduced fraction; [`timed_out`] reports that it happened.
+/// Returns the previous limit.
+pub fn set_deadline(d: Option<std::time::Instant>) -> Option<std::time::Instant> {
+    TIMED_OUT.with(|c| c.set(false));
+    DEADLINE.with(|c| c.replace(d))
+}
+/// The current limit.
+pub fn deadline() -> Option<std::time::Instant> {
+    DEADLINE.with(|c| c.get())
+}
+/// Whether a GCD stopped early since the last [`set_deadline`].
+pub fn timed_out() -> bool {
+    TIMED_OUT.with(|c| c.get())
+}
+/// Whether the limit set by [`set_deadline`] has passed (and records that it has).
+pub fn over() -> bool {
+    let late = DEADLINE.with(|c| c.get()).is_some_and(|d| std::time::Instant::now() > d);
+    if late {
+        TIMED_OUT.with(|c| c.set(true));
+    }
+    late
+}
+
 impl P {
     pub fn zero() -> P {
         P::C(Num::ZERO)
@@ -197,7 +227,7 @@ impl P {
         let lcb = o.lc_at(l);
         let mut r = self.clone();
         let mut guard = 0;
-        while !r.is_zero() && r.level() <= l && r.deg_at(l) >= db && guard < 10_000 {
+        while !r.is_zero() && r.level() <= l && r.deg_at(l) >= db && guard < 10_000 && !(guard % 8 == 7 && over()) {
             guard += 1;
             if r.level() < l {
                 // r is a polynomial in an earlier variable, i.e. a constant in v_l: o divides
@@ -320,10 +350,14 @@ fn gcd_raw(a: &P, b: &P) -> P {
     let mut guard = 0;
     loop {
         guard += 1;
-        if guard > 200 {
+        if guard > 200 || over() {
             return g0;
         }
         let r = p.prem(&q, l);
+        if timed_out() {
+            // past the deadline: the contents' GCD still divides both
+            return g0;
+        }
         if r.is_zero() {
             break;
         }

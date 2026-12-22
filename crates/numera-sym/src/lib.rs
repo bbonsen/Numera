@@ -43,6 +43,7 @@ pub mod pde;
 pub mod poly;
 pub mod print;
 pub mod rewrite;
+pub mod risch;
 pub mod solve;
 pub mod special;
 pub mod sum;
