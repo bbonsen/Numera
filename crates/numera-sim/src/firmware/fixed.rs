@@ -10,7 +10,7 @@
 //! * A value is `raw / 2^frac`; `frac` may be negative (large values) or above `word` (small
 //!   ones). A vector has one format for all its elements.
 //! * Blocks: inports and outports, `constant`, `gain`, `sum`, `product` (two inputs), `abs`,
-//!   `sign`, `saturation`, `switch`, `relational`, `min_max`, `mux`, `lookup1d`, `unit_delay`,
+//!   `sign`, `saturation`, `switch`, `relational`, `min_max`, `mux`, `lookup1d`, `lookup2d`, `unit_delay`,
 //!   `zoh`, `discrete_integrator` and `discrete_tf` (their states keep 16 more fraction bits, so
 //!   that small increments add up), with nested (unconditional) subsystems. Discrete blocks run
 //!   at their own sample times (whole multiples of `dt`), with counters instead of a division.
@@ -19,6 +19,9 @@
 //!   breakpoints are in its input's format, its values in its output's, and each segment has its
 //!   slope as a coefficient. A discrete transfer function is its difference equation (direct
 //!   form I): past inputs in the input's format, past outputs with 16 more fraction bits.
+//! * A signal may have its own word or fraction bits ([`FixedOptions::signals`]).
+//! * With live tuning the tunable parameters are variables set from the model's parameter struct
+//!   (see [`FixedCodegen`]).
 //! * Arithmetic right shifts of negative numbers are assumed (as every C compiler for these
 //!   chips does them).
 //!
@@ -31,21 +34,33 @@
 
 use super::super::engine::Compiled;
 use crate::lookup::{Axis, AxisKind};
-use crate::model::{flatten, tf_to_ss, Block, BlockKind, MinMaxFn, Model, PATH_SEP};
-use std::collections::{BTreeSet, HashMap};
+use crate::model::{flatten, tf_to_ss, Block, BlockKind, FixedPoint, MinMaxFn, Model, SignalFormat, PATH_SEP};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FixedOptions {
     /// Bits of every signal, sign included: 8 to 32.
     pub word: u32,
     /// The logged ranges are widened by this factor before the formats are chosen.
     pub margin: f64,
+    /// The word or the fraction bits of single signals, by their name in the subsystem.
+    pub signals: BTreeMap<String, SignalFormat>,
+    /// Live tuning: the parameters of the blocks are variables (`<prefix>_K`) that
+    /// `<model>_params_changed()` sets from the model's parameter struct, not constants.
+    pub tuning: bool,
 }
 
 impl Default for FixedOptions {
     fn default() -> Self {
-        FixedOptions { word: 16, margin: 1.25 }
+        FixedOptions { word: 16, margin: 1.25, signals: BTreeMap::new(), tuning: false }
+    }
+}
+
+impl FixedOptions {
+    /// The options of a subsystem's `fixed_point` setting.
+    pub fn of(fx: &FixedPoint, tuning: bool) -> FixedOptions {
+        FixedOptions { word: fx.word, margin: fx.margin, signals: fx.signals.clone(), tuning }
     }
 }
 
@@ -137,6 +152,17 @@ struct FxBlock {
     init: Vec<(usize, i64)>,
 }
 
+/// A tunable parameter of a block in fixed point: `<prefix>_K[k]` is set from the field of the
+/// model's parameter struct, times `scale`, rounded (up for a threshold) and saturated.
+#[derive(Clone, Debug)]
+struct FxParam {
+    field: String,
+    scale: f64,
+    up: bool,
+    lo: i64,
+    hi: i64,
+}
+
 /// The fixed-point code of a subsystem: its formats and the C of each block.
 pub struct FixedPlan {
     pub subsystem: String,
@@ -153,6 +179,10 @@ pub struct FixedPlan {
     states: usize,
     /// Tables of lookups (static const arrays).
     data: String,
+    /// Tunable parameters (with live tuning).
+    params: Vec<FxParam>,
+    /// Copy every signal to the model's floating-point signals (with live tuning, which watches them).
+    mirror: bool,
 }
 
 pub struct FixedCode {
@@ -181,6 +211,12 @@ fn coefficient(x: f64) -> (i64, i32) {
     }
     let f = Format { word: 32, frac: 31 - (x.abs().log2().floor() as i32 + 1) };
     (f.raw(x), f.frac)
+}
+
+/// Fraction bits of a tunable coefficient: room for 16 times its value (and at least ±2).
+fn coefficient_room(x: f64) -> i32 {
+    let m = (x.abs() * 16.0).max(2.0);
+    31 - (m.log2().floor() as i32 + 1)
 }
 
 fn c_ident(s: &str) -> String {
@@ -241,6 +277,17 @@ static int32_t nm_fx_from(double v, int64_t lo, int64_t hi)
     if (v <= (double)lo) return (int32_t)lo;
     return (int32_t)(v < 0.0 ? -(int64_t)(0.5 - v) : (int64_t)(v + 0.5));
 }
+/* a scaled value, rounded up and saturated */
+static int32_t nm_fx_from_up(double v, int64_t lo, int64_t hi)
+{
+    int64_t r;
+    if (!(v == v)) return 0;
+    if (v >= (double)hi) return (int32_t)hi;
+    if (v <= (double)lo) return (int32_t)lo;
+    r = (int64_t)v;  /* towards 0 */
+    if ((double)r < v) ++r;
+    return (int32_t)r;
+}
 "#;
 
 /// The helpers that `code` uses, with what they use.
@@ -273,7 +320,7 @@ fn sink(k: &BlockKind) -> bool {
     )
 }
 
-const BLOCKS: &str = "inports, outports, constant, gain, sum, product (two inputs), abs, sign, saturation, switch, relational, min_max, mux, lookup1d, unit_delay, zoh, discrete_integrator and discrete_tf";
+const BLOCKS: &str = "inports, outports, constant, gain, sum, product (two inputs), abs, sign, saturation, switch, relational, min_max, mux, lookup1d, lookup2d, unit_delay, zoh, discrete_integrator and discrete_tf";
 
 /// The fixed-point plan of the subsystem `subsystem` (a block at the top of the model), with
 /// ranges from a simulation of the whole model.
@@ -284,6 +331,14 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
     }
     if !(options.margin >= 1.0 && options.margin.is_finite()) {
         return Err("the margin of the ranges is 1 or more".into());
+    }
+    for (name, f) in &options.signals {
+        if f.word.is_some_and(|w| !(8..=32).contains(&w)) {
+            return Err(format!("signal `{name}`: a fixed-point word has 8 to 32 bits"));
+        }
+        if f.frac.is_some_and(|f| !(-64..=96).contains(&f)) {
+            return Err(format!("signal `{name}`: fraction bits from -64 to 96"));
+        }
     }
     if !model.solver.has_c() {
         return Err("fixed-point code needs a fixed-step solver (euler, rk4 or ros2)".into());
@@ -334,6 +389,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             | BlockKind::Relational { .. }
             | BlockKind::MinMax { .. }
             | BlockKind::Lookup1d { .. }
+            | BlockKind::Lookup2d { .. }
             | BlockKind::UnitDelay { .. }
             | BlockKind::Zoh { .. }
             | BlockKind::DiscreteIntegrator { .. }
@@ -380,19 +436,29 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
         }
         let range = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
         let b = &c.model.blocks[i];
-        let format = match &b.kind {
+        let name = shown(&id[pre.len()..]);
+        let given = options.signals.get(&name).copied().unwrap_or_default();
+        let word = given.word.unwrap_or(word);
+        let format = match (&b.kind, given.frac) {
+            (_, Some(frac)) => Format { word, frac },
             // 0 or 1, -1 or 1: whole numbers
-            BlockKind::Relational { .. } | BlockKind::Sign => Format { word, frac: 0 },
-            BlockKind::Constant { value } => {
+            (BlockKind::Relational { .. } | BlockKind::Sign, _) => Format { word, frac: 0 },
+            // a constant needs no room, unless it is tuned
+            (BlockKind::Constant { value }, _) => {
                 let vals = value.as_slice();
-                format_for((vals.iter().copied().fold(f64::INFINITY, f64::min), vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)), word, 1.0)
+                let m = if options.tuning { options.margin } else { 1.0 };
+                format_for((vals.iter().copied().fold(f64::INFINITY, f64::min), vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)), word, m)
             }
             _ => format_for(range, word, options.margin),
         };
-        signals.push(FixedSignal { name: shown(&id[pre.len()..]), width: w, range, format });
+        signals.push(FixedSignal { name, width: w, range, format });
         format_of.insert(i, format);
         series.insert(i, v);
     }
+    if let Some(name) = options.signals.keys().find(|n| !signals.iter().any(|s| &s.name == *n)) {
+        return Err(format!("there is no signal `{name}` in `{subsystem}` for its fixed-point format"));
+    }
+    let min_word = signals.iter().map(|s| s.format.word).min().unwrap_or(word);
     // the block that makes each signal
     let mut maker: HashMap<usize, usize> = HashMap::new();
     for (i, outs) in c.outs.iter().enumerate() {
@@ -439,6 +505,19 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
     let mut blocks = Vec::new();
     let mut data = String::new();
     let mut states = 0usize;
+    let mut params: Vec<FxParam> = Vec::new();
+    let kv = format!("{prefix}_K");
+    // a parameter of a block: its raw value, or with live tuning the variable that holds it
+    let mut param = |block: &str, key: &str, element: Option<usize>, value: f64, scale: f64, up: bool, lo: i64, hi: i64| -> String {
+        if !options.tuning {
+            let v = value * scale;
+            return (if up { v.ceil() } else { v.round() }).clamp(lo as f64, hi as f64).to_string();
+        }
+        let field = format!("{block}{PATH_SEP}{key}{}", element.map(|k| format!("[{k}]")).unwrap_or_default());
+        params.push(FxParam { field, scale, up, lo, hi });
+        format!("{kv}[{}]", params.len() - 1)
+    };
+    let (i32_lo, i32_hi) = (i32::MIN as i64, i32::MAX as i64);
     for &i in c.order.iter().filter(|i| slot_of.contains_key(i)) {
         let b = &c.model.blocks[i];
         let o = slot_of[&i];
@@ -470,14 +549,18 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                 }
             }
             BlockKind::Constant { value } => {
+                let many = value.len() > 1;
                 for k in 0..w {
-                    line(format!("{} = {};", s(k), fo.raw(value.get(k))));
+                    let v = param(&b.id, "value", many.then_some(k), value.get(k), (fo.frac as f64).exp2(), false, fo.raw_min(), fo.raw_max());
+                    line(format!("{} = {v};", s(k)));
                 }
             }
             BlockKind::Gain { k: g } => {
                 let a = &ins[0];
+                let many = g.len() > 1;
                 for k in 0..w {
-                    let (kq, fk) = coefficient(g.get(k));
+                    let (kq, fk) = if options.tuning { (0, coefficient_room(g.get(k))) } else { coefficient(g.get(k)) };
+                    let kq = if options.tuning { param(&b.id, "k", many.then_some(k), g.get(k), (fk as f64).exp2(), false, i32_lo, i32_hi) } else { kq.to_string() };
                     line(format!("{} = {};  /* k = {kq} / 2^{fk} */", s(k), sat(&format!("nm_fx_mul({}, {kq}, {})", el(a, k), fo.frac - a.format.frac - fk), fo)));
                 }
             }
@@ -519,7 +602,9 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             }
             BlockKind::Saturation { lower, upper } => {
                 let a = &ins[0];
-                let (lo, hi) = (fo.raw(*lower), fo.raw(*upper));
+                let scale = (fo.frac as f64).exp2();
+                let lo = param(&b.id, "lower", None, *lower, scale, false, fo.raw_min(), fo.raw_max());
+                let hi = param(&b.id, "upper", None, *upper, scale, false, fo.raw_min(), fo.raw_max());
                 for k in 0..w {
                     line(format!("{{ const int64_t fv = {}; {} = {}; }}", conv(el(a, k), a.format, fo), s(k), sat(&format!("fv < {lo} ? {lo} : (fv > {hi} ? {hi} : fv)"), fo)));
                 }
@@ -527,7 +612,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             BlockKind::Switch { threshold } => {
                 let (a, ctl, bb) = (&ins[0], &ins[1], &ins[2]);
                 // the threshold in the control's format, rounded up: x >= threshold exactly as far as raw values go
-                let th = (threshold * (ctl.format.frac as f64).exp2()).ceil() as i64;
+                let th = param(&b.id, "threshold", None, *threshold, (ctl.format.frac as f64).exp2(), true, i32_lo, i32_hi);
                 for k in 0..w {
                     line(format!(
                         "{} = {} >= {th} ? {} : {};",
@@ -590,6 +675,65 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                     line(format!("{{ const int64_t fv = {}; unsigned r = 0u;{region}{x_used} {} = {value}; }}", el(a, k), s(k)));
                 }
             }
+            BlockKind::Lookup2d { row_breakpoints, col_breakpoints, table, interp, extrap } => {
+                // per axis: the region among its bounds, then the two indices and a weight in Q30
+                // ((x - breakpoint) times the inverse of the segment's length, a coefficient); then
+                // the value between the columns in both rows, and between the rows
+                let t = format!("{prefix}_L{o}");
+                let nc = col_breakpoints.len();
+                let ints = |v: &[i64]| v.iter().map(|x| format!("{x}")).collect::<Vec<_>>().join(", ");
+                let mut axis = |tag: &str, bp: &[f64], a: &Inp, what: &str| -> Result<(String, String, String), String> {
+                    let ax = Axis::new(bp, *interp, *extrap, what).map_err(|e| format!("{name}: {e}"))?;
+                    let fi = a.format;
+                    let n = bp.len();
+                    let bounds: Vec<i64> = ax.bounds.iter().map(|x| ((x * (fi.frac as f64).exp2()).ceil()).clamp(-(2f64.powi(62)), 2f64.powi(62)) as i64).collect();
+                    if !bounds.is_empty() {
+                        let _ = writeln!(data, "static const int64_t {t}_B{tag}[{}] = {{ {} }};", bounds.len(), ints(&bounds));
+                    }
+                    let linear = matches!(ax.kind, AxisKind::LinearClip | AxisKind::LinearExtrap);
+                    if linear {
+                        let inv: Vec<(i64, i32)> = bp.windows(2).map(|w| coefficient(1.0 / (w[1] - w[0]))).collect();
+                        let _ = writeln!(data, "static const int64_t {t}_P{tag}[{n}] = {{ {} }};", ints(&bp.iter().map(|v| fi.wide(*v)).collect::<Vec<_>>()));
+                        let _ = writeln!(data, "static const int64_t {t}_I{tag}[{}] = {{ {} }};", n - 1, ints(&inv.iter().map(|q| q.0).collect::<Vec<_>>()));
+                        let _ = writeln!(data, "static const int {t}_F{tag}[{}] = {{ {} }};", n - 1, ints(&inv.iter().map(|q| (30 - fi.frac - q.1) as i64).collect::<Vec<_>>()));
+                    }
+                    let v = |x: &str| format!("q{x}{}", tag.to_lowercase());
+                    let (r, j0, j1, wt, fv) = (v("r"), v("j0"), v("j1"), v("w"), v("x"));
+                    let region = if bounds.is_empty() { String::new() } else { format!("while ({r} < {}u && {fv} >= {t}_B{tag}[{r}]) ++{r}; ", bounds.len()) };
+                    let weight = |j: &str| format!("{wt} = nm_fx_clamp(nm_fx_mul({fv} - {t}_P{tag}[{j}], {t}_I{tag}[{j}], {t}_F{tag}[{j}]), -70368744177664, 70368744177664);");
+                    let pick = match ax.kind {
+                        AxisKind::LinearClip => format!(
+                            "if ({r} == 0u) {{ {j0} = {j1} = 0u; {wt} = 0; }} else if ({r} == {n}u) {{ {j0} = {j1} = {}u; {wt} = 0; }} else {{ {j0} = {r} - 1u; {j1} = {r}; {} }}",
+                            n - 1,
+                            weight(&j0)
+                        ),
+                        AxisKind::LinearExtrap => format!("{j0} = {r}; {j1} = {r} + 1u; {}", weight(&j0)),
+                        AxisKind::Nearest | AxisKind::Previous => format!("{j0} = {j1} = {r}; {wt} = 0;"),
+                    };
+                    let unused = if linear || !bounds.is_empty() { "" } else { " (void)" };
+                    let unused = if unused.is_empty() { String::new() } else { format!("{unused}{fv};") };
+                    Ok((format!("unsigned {r} = 0u, {j0}, {j1}; int64_t {wt};"), format!("{region}{pick}{unused}"), fv))
+                };
+                let (ar, ac) = (&ins[0], &ins[1]);
+                let (decl_r, code_r, xr) = axis("R", row_breakpoints, ar, "row breakpoints")?;
+                let (decl_c, code_c, xc) = axis("C", col_breakpoints, ac, "column breakpoints")?;
+                let flat: Vec<i64> = table.iter().flat_map(|row| row.iter().map(|v| fo.wide(*v))).collect();
+                let _ = writeln!(data, "/* {name}: rows in {}, columns in {}, values in {} */", ar.format.q(), ac.format.q(), fo.q());
+                let _ = writeln!(data, "static const int64_t {t}_T[{}] = {{ {} }};", flat.len(), ints(&flat));
+                let at = |r: &str, cc: &str| format!("{t}_T[{r} * {nc}u + {cc}]");
+                let between = |a: String, bb: String, w: &str| format!("nm_fx_add({a}, nm_fx_mul({w}, nm_fx_clamp({bb} - {a}, -2147483647 - 1, 2147483647), -30))");
+                for k in 0..w {
+                    let v0 = between(at("qj0r", "qj0c"), at("qj0r", "qj1c"), "qwc");
+                    let v1 = between(at("qj1r", "qj0c"), at("qj1r", "qj1c"), "qwc");
+                    line(format!(
+                        "{{ const int64_t {xr} = {}, {xc} = {}; {decl_r} {decl_c} int64_t qv0, qv1; {code_r} {code_c} qv0 = {v0}; qv1 = {v1}; {} = {}; }}",
+                        el(ar, k),
+                        el(ac, k),
+                        s(k),
+                        sat(&between("qv0".into(), "qv1".into(), "qwr"), fo)
+                    ));
+                }
+            }
             BlockKind::UnitDelay { x0, .. } => {
                 let a = &ins[0];
                 for k in 0..w {
@@ -609,7 +753,9 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                 // the state keeps 16 more fraction bits than the output
                 let a = &ins[0];
                 let fs = fo.frac + 16;
-                let (kq, fk) = coefficient(g * c.sample_time[i].unwrap_or(model.dt));
+                let ts = c.sample_time[i].unwrap_or(model.dt);
+                let (kq, fk) = if options.tuning { (0, coefficient_room(g * ts)) } else { coefficient(g * ts) };
+                let kq = if options.tuning { param(&b.id, "k", None, *g, ts * (fk as f64).exp2(), false, i32_lo, i32_hi) } else { kq.to_string() };
                 for k in 0..w {
                     line(format!("if (@HIT@) {} = {};", s(k), sat(&format!("nm_fx_shift({xv}[{}], -16)", states + k), fo)));
                     let _ = writeln!(
@@ -688,14 +834,17 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                 // outputs that jump: a comparison, a sign, a staircase
                 let decides = matches!(
                     c.model.blocks[maker[&c.inputs[*i][0]]].kind,
-                    BlockKind::Relational { .. } | BlockKind::Sign | BlockKind::Lookup1d { interp: crate::model::Interp::Nearest | crate::model::Interp::Previous, .. }
+                    BlockKind::Relational { .. }
+                        | BlockKind::Sign
+                        | BlockKind::Lookup1d { interp: crate::model::Interp::Nearest | crate::model::Interp::Previous, .. }
+                        | BlockKind::Lookup2d { interp: crate::model::Interp::Nearest | crate::model::Interp::Previous, .. }
                 );
                 FixedPort {
                     name: c_ident(id),
                     width: c.width(*i),
                     format: f,
                     values: series[i].clone(),
-                    tolerance: if output { f.lsb() * (1.0 + rounding) + (range.1 - range.0).abs() * (2.0f64).powi(-(word as i32) + 4) } else { 0.0 },
+                    tolerance: if output { f.lsb() * (1.0 + rounding) + (range.1 - range.0).abs() * (2.0f64).powi(-(min_word as i32) + 4) } else { 0.0 },
                     flips: (output && decides).then(|| (steps / 200).max(1)),
                 }
             })
@@ -703,7 +852,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
     };
     let inputs = ports(&in_ids, &inport_blocks, false);
     let outputs = ports(&out_ids, &outport_blocks, true);
-    Ok(FixedPlan { subsystem: subsystem.to_string(), prefix, word, signals, inputs, outputs, steps, blocks, slots, states, data })
+    Ok(FixedPlan { subsystem: subsystem.to_string(), prefix, word, signals, inputs, outputs, steps, blocks, slots, states, data, params, mirror: options.tuning })
 }
 
 impl FixedPlan {
@@ -712,16 +861,27 @@ impl FixedPlan {
         b.out.replace("@HIT@", hit)
     }
 
-    /// The static data: signals, states and tables.
+    /// The static data: signals, states, tunable parameters and tables.
     fn data_c(&self) -> String {
         let p = &self.prefix;
+        let k = if self.params.is_empty() { String::new() } else { format!("static int32_t {p}_K[{}];  /* its parameters, raw: see params_changed() */\n", self.params.len()) };
         format!(
-            "static int32_t {p}_S[{}];  /* {}: raw values of its signals */\nstatic int64_t {p}_X[{}];  /* its states */\n{}",
+            "static int32_t {p}_S[{}];  /* {}: raw values of its signals */\nstatic int64_t {p}_X[{}];  /* its states */\n{k}{}",
             self.slots.max(1),
             self.subsystem,
             self.states.max(1),
             self.data
         )
+    }
+
+    /// Statements that set the raw parameters from the parameter struct of model `name`.
+    fn params_c(&self, name: &str) -> String {
+        let p = &self.prefix;
+        self.params
+            .iter()
+            .enumerate()
+            .map(|(k, q)| format!("    {p}_K[{k}] = nm_fx_from{}((double){name}_P.{} * {:e}, {}, {});\n", if q.up { "_up" } else { "" }, q.field, q.scale, q.lo, q.hi))
+            .collect()
     }
 
     /// The statements that start the states again.
@@ -754,7 +914,8 @@ impl FixedPlan {
 /// Fixed-point C for the subsystem `subsystem` (a block at the top of the model), with ranges
 /// from a simulation of the whole model, as its own files with a replay test.
 pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Result<FixedCode, String> {
-    let plan = plan_fixed(model, subsystem, options)?;
+    // on its own there is no parameter struct to tune
+    let plan = plan_fixed(model, subsystem, &FixedOptions { tuning: false, ..options.clone() })?;
     let prefix = plan.prefix.clone();
     let up = prefix.to_uppercase();
     let mut h = format!("/* Generated by Numera from model `{}`.\n", model.name);
@@ -883,49 +1044,99 @@ pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) ->
 /// The subsystems of a model with `fixed_point` set, as the C generator of the whole model uses
 /// them: each block of such a subsystem gets the integer code of its plan instead of its
 /// floating-point code.
+///
+/// The version of the code (for live tuning) must not change with the values of the parameters,
+/// but the formats do, as they come from a simulation. So the version is that of the same code
+/// with the *shape* of the fixed-point code ([`FixedCodegen::shape`]): which blocks are in which
+/// subsystem, without formats; it needs no simulation.
 pub(crate) struct FixedCodegen {
     plans: Vec<FixedPlan>,
     /// Flattened block id: plan and block.
     by_id: HashMap<String, (usize, usize)>,
+    /// The subsystems and the flattened ids of their blocks.
+    members: Vec<(String, Vec<String>)>,
+    /// Only the shape (for the version).
+    shape: bool,
+}
+
+/// The subsystems of a model with `fixed_point` set, with the flattened ids of their blocks.
+/// A fixed-point subsystem: its id, its setting and the flattened ids of its blocks.
+type Members<'a> = (String, &'a FixedPoint, Vec<String>);
+
+fn fixed_members(model: &Model) -> Result<Vec<Members<'_>>, String> {
+    // fixed point set on a subsystem further down
+    fn nested(blocks: &[Block], top: bool) -> Option<String> {
+        blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Subsystem { fixed_point: Some(_), .. } if !top => Some(b.id.clone()),
+            BlockKind::Subsystem { blocks, .. } => nested(blocks, false),
+            _ => None,
+        })
+    }
+    if let Some(id) = nested(&model.blocks, true) {
+        return Err(format!("{id}: fixed point is set on a subsystem at the top of the model"));
+    }
+    let subs: Vec<(&str, &FixedPoint)> = model
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            BlockKind::Subsystem { fixed_point: Some(fx), .. } => Some((b.id.as_str(), fx)),
+            _ => None,
+        })
+        .collect();
+    if subs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let flat = flatten(model)?;
+    Ok(subs
+        .into_iter()
+        .map(|(id, fx)| {
+            let pre = format!("{id}{PATH_SEP}");
+            (id.to_string(), fx, flat.blocks.iter().filter(|b| b.id.starts_with(&pre) && !sink(&b.kind)).map(|b| b.id.clone()).collect())
+        })
+        .collect())
 }
 
 impl FixedCodegen {
     pub fn new(model: &Model) -> Result<FixedCodegen, String> {
+        let tuning = model.target.as_ref().is_some_and(|t| t.tuning);
+        let members = fixed_members(model)?;
         let mut plans = Vec::new();
-        for b in &model.blocks {
-            if let BlockKind::Subsystem { fixed_point: Some(fx), .. } = &b.kind {
-                if model.target.as_ref().is_some_and(|t| t.tuning) {
-                    return Err(format!("{}: live tuning does not change the parameters of a fixed-point subsystem yet; switch off live tuning or fixed point", b.id));
-                }
-                plans.push(plan_fixed(model, &b.id, &FixedOptions { word: fx.word, margin: fx.margin }).map_err(|e| format!("{} (fixed point): {e}", b.id))?);
-            }
-        }
-        // fixed point set on a subsystem further down
-        fn nested(blocks: &[Block], top: bool) -> Option<String> {
-            blocks.iter().find_map(|b| match &b.kind {
-                BlockKind::Subsystem { fixed_point: Some(_), .. } if !top => Some(b.id.clone()),
-                BlockKind::Subsystem { blocks, .. } => nested(blocks, false),
-                _ => None,
-            })
-        }
-        if let Some(id) = nested(&model.blocks, true) {
-            return Err(format!("{id}: fixed point is set on a subsystem at the top of the model"));
+        for (id, fx, _) in &members {
+            plans.push(plan_fixed(model, id, &FixedOptions::of(fx, tuning)).map_err(|e| format!("{id} (fixed point): {e}"))?);
         }
         let by_id = plans.iter().enumerate().flat_map(|(p, plan)| plan.blocks.iter().enumerate().map(move |(k, b)| (b.id.clone(), (p, k)))).collect();
-        Ok(FixedCodegen { plans, by_id })
+        Ok(FixedCodegen { plans, by_id, members: members.into_iter().map(|(id, _, m)| (id, m)).collect(), shape: false })
+    }
+
+    /// Only the shape of the fixed-point code of `model`, for the version of its code.
+    pub fn shape(model: &Model) -> Result<FixedCodegen, String> {
+        let members = fixed_members(model)?.into_iter().map(|(id, _, m)| (id, m)).collect();
+        Ok(FixedCodegen { plans: Vec::new(), by_id: HashMap::new(), members, shape: true })
+    }
+
+    /// The shape of this code: see [`FixedCodegen::shape`]. `None` when it is a shape already
+    /// or there is no fixed-point code.
+    pub fn shape_of(&self) -> Option<FixedCodegen> {
+        (!self.shape && !self.is_empty()).then(|| FixedCodegen { plans: Vec::new(), by_id: HashMap::new(), members: self.members.clone(), shape: true })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.plans.is_empty()
+        self.members.is_empty()
     }
 
     /// Is block `id` (flattened) part of a fixed-point subsystem?
     pub fn contains(&self, id: &str) -> bool {
+        if self.shape {
+            return self.members.iter().any(|(_, m)| m.iter().any(|x| x == id));
+        }
         self.by_id.contains_key(id)
     }
 
     /// Declarations at file scope: signals, states and tables of every plan.
     pub fn data_c(&self) -> String {
+        if self.shape {
+            return self.members.iter().map(|(id, _)| format!("/* {id}: fixed point */\n")).collect();
+        }
         self.plans.iter().map(|p| format!("{}{}", p.formats_comment(None), p.data_c())).collect()
     }
 
@@ -934,11 +1145,19 @@ impl FixedCodegen {
         self.plans.iter().map(|p| p.init_c("    ")).collect()
     }
 
+    /// The body of `<name>_params_changed()`: the raw parameters from the parameter struct.
+    pub fn params_c(&self, name: &str) -> String {
+        self.plans.iter().map(|p| p.params_c(name)).collect()
+    }
+
     /// The C of block `id` in the outputs of a step: what runs once per step (`hit` is its
     /// sample hit), and what runs at every evaluation (the value of an outport of the
-    /// subsystem, which `y_out(k)` names). `u_in(k)` is the floating-point value of element k
-    /// of an inport's input.
+    /// subsystem, and with live tuning of every block, in its floating-point signal, which
+    /// `y_out(k)` names). `u_in(k)` is the floating-point value of element k of an inport's input.
     pub fn output(&self, id: &str, hit: &str, u_in: &dyn Fn(usize) -> String, y_out: &dyn Fn(usize) -> String) -> Option<(String, String)> {
+        if self.shape {
+            return self.contains(id).then(|| (format!("/* {id}: fixed point */\n"), String::new()));
+        }
         let &(p, k) = self.by_id.get(id)?;
         let plan = &self.plans[p];
         let b = &plan.blocks[k];
@@ -958,7 +1177,7 @@ impl FixedCodegen {
             }
         }
         let mut always = String::new();
-        if b.port_out.is_some() {
+        if b.port_out.is_some() || plan.mirror {
             for k in 0..b.width {
                 let _ = writeln!(always, "{} = (real_t)((double){}_S[{}] * {:e});", y_out(k), plan.prefix, b.slot + k, b.format.lsb());
             }
@@ -968,6 +1187,9 @@ impl FixedCodegen {
 
     /// The C of block `id` at its sample hits, after the outputs of a step.
     pub fn update(&self, id: &str) -> Option<String> {
+        if self.shape {
+            return self.contains(id).then(String::new);
+        }
         let &(p, k) = self.by_id.get(id)?;
         Some(self.plans[p].blocks[k].update.clone())
     }

@@ -41,7 +41,7 @@
 //! belong to the model is noticed.
 
 use super::lower;
-use crate::codegen::{c_num, generate_versioned, tunables};
+use crate::codegen::{c_num, generate_versioned_with, tunables};
 use crate::model::{flatten, BlockKind, Model, Precision, PATH_SEP};
 
 /// Signals that can be watched at the same time.
@@ -105,7 +105,8 @@ impl TuningInfo {
         }
         let (m, ios, scopes) = lower(&flatten(model)?, true)?;
         let capture_values = super::capture_values(&super::plan(&m, &ios)?);
-        let (_, version) = generate_versioned(&m)?;
+        // the version of the board's code (fixed-point subsystems as their shape: see FixedCodegen)
+        let (_, version) = generate_versioned_with(&m, &super::fixed::FixedCodegen::shape(model)?)?;
         let c = crate::Compiled::new(&m)?;
         let parameters = tunables(&c.model)
             .into_iter()
@@ -405,6 +406,9 @@ static void set_parameter(unsigned k, uint64_t bits)
 #endif
     if (ok) {
         *parameters[k].at = value;
+#ifdef @NAME@_PARAMS_CHANGED
+        @NAME@_PARAMS_CHANGED();  /* the integers of the fixed-point subsystems */
+#endif
         send_parameter(k);
     } else {
         char line[12];

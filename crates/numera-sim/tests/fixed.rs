@@ -109,7 +109,7 @@ fn what_has_no_fixed_point_code_is_refused() {
         assert!(e.contains(want), "{e}");
     };
     refused(m(r#"{"id":"k","type":"integrator"}"#, r#"["x","k"],["k","y"]"#), "`integrator` block has no fixed-point code");
-    refused(m(r#"{"id":"k","type":"lookup2d","row_breakpoints":[0,1],"col_breakpoints":[0,1],"table":[[0,1],[1,2]]}"#, r#"["x","k:1"],["x","k:2"],["k","y"]"#), "`lookup2d` block");
+    refused(m(r#"{"id":"k","type":"dead_zone","start":-0.1,"end":0.1}"#, r#"["x","k"],["k","y"]"#), "`dead_zone` block");
     refused(m(r#"{"id":"k","type":"gain","k":[1,2]},{"id":"t","type":"discrete_tf","num":[1],"den":[1,-0.5]}"#, r#"["x","k"],["k","t"],["t","y"]"#), "scalar input");
     let ok = m(r#"{"id":"k","type":"gain","k":3}"#, r#"["x","k"],["k","y"]"#);
     assert!(generate_fixed(&ok, "c", &FixedOptions::default()).err().unwrap().contains("not a subsystem"));
@@ -122,7 +122,7 @@ const RICH: &str = r#"{"name":"rich","dt":0.001,"t_end":2,"solver":"rk4","blocks
     {"id":"a","type":"sine","amplitude":1.8,"frequency":1},
     {"id":"b","type":"sine","amplitude":0.7,"frequency":3,"phase":1},
     {"id":"v","type":"mux","inputs":2},
-    {"id":"dsp","type":"subsystem","fixed_point":{"word":16},"blocks":[
+    {"id":"dsp","type":"subsystem","fixed_point":{"word":16,"signals":{"g":{"word":24},"st":{"frac":10}}},"blocks":[
         {"id":"x","type":"inport"},{"id":"vec","type":"inport"},
         {"id":"g","type":"gain","k":[1.5,-0.5]},
         {"id":"tot","type":"sum","signs":"+"},
@@ -134,20 +134,30 @@ const RICH: &str = r#"{"name":"rich","dt":0.001,"t_end":2,"solver":"rk4","blocks
         {"id":"dl","type":"unit_delay","ts":0.01},
         {"id":"zh","type":"zoh","ts":0.004},
         {"id":"di","type":"discrete_integrator","k":2,"ts":0.002},
+        {"id":"l2","type":"lookup2d","row_breakpoints":[-2,-1,0,1,2],"col_breakpoints":[-1,0,1],"extrap":"linear",
+         "table":[[1,0,2],[0.5,-1,1],[0,0,0],[-1,0.5,1.5],[2,1,-2]]},
+        {"id":"l2n","type":"lookup2d","row_breakpoints":[-1,0,1],"col_breakpoints":[-2,0,2],"interp":"nearest","table":[[1,2,3],[4,5,6],[7,8,9]]},
         {"id":"o_vec","type":"outport"},{"id":"o_tot","type":"outport"},{"id":"o_peak","type":"outport"},{"id":"o_lk","type":"outport"},
-        {"id":"o_st","type":"outport"},{"id":"o_nr","type":"outport"},{"id":"o_tf","type":"outport"},{"id":"o_zh","type":"outport"},{"id":"o_di","type":"outport"}],
+        {"id":"o_st","type":"outport"},{"id":"o_nr","type":"outport"},{"id":"o_tf","type":"outport"},{"id":"o_zh","type":"outport"},{"id":"o_di","type":"outport"},
+        {"id":"o_l2","type":"outport"},{"id":"o_l2n","type":"outport"}],
      "connections":[["vec","g"],["g","tot"],["vec","peak"],["x","lk"],["x","st"],["x","nr"],["x","tf"],["tot","dl"],["x","zh"],["x","di"],
-        ["g","o_vec"],["dl","o_tot"],["peak","o_peak"],["lk","o_lk"],["st","o_st"],["nr","o_nr"],["tf","o_tf"],["zh","o_zh"],["di","o_di"]]},
+        ["g","o_vec"],["dl","o_tot"],["peak","o_peak"],["lk","o_lk"],["st","o_st"],["nr","o_nr"],["tf","o_tf"],["zh","o_zh"],["di","o_di"],
+        ["x","l2:1"],["tot","l2:2"],["x","l2n:1"],["tot","l2n:2"],["l2","o_l2"],["l2n","o_l2n"]]},
     {"id":"y_vec","type":"outport"},{"id":"y_tot","type":"outport"},{"id":"y_peak","type":"outport"},{"id":"y_lk","type":"outport"},
-    {"id":"y_st","type":"outport"},{"id":"y_nr","type":"outport"},{"id":"y_tf","type":"outport"},{"id":"y_zh","type":"outport"},{"id":"y_di","type":"outport"}],
+    {"id":"y_st","type":"outport"},{"id":"y_nr","type":"outport"},{"id":"y_tf","type":"outport"},{"id":"y_zh","type":"outport"},{"id":"y_di","type":"outport"},
+    {"id":"y_l2","type":"outport"},{"id":"y_l2n","type":"outport"}],
   "connections":[["a","v:1"],["b","v:2"],["a","dsp:1"],["v","dsp:2"],
-    ["dsp:1","y_vec"],["dsp:2","y_tot"],["dsp:3","y_peak"],["dsp:4","y_lk"],["dsp:5","y_st"],["dsp:6","y_nr"],["dsp:7","y_tf"],["dsp:8","y_zh"],["dsp:9","y_di"]]}"#;
+    ["dsp:1","y_vec"],["dsp:2","y_tot"],["dsp:3","y_peak"],["dsp:4","y_lk"],["dsp:5","y_st"],["dsp:6","y_nr"],["dsp:7","y_tf"],["dsp:8","y_zh"],["dsp:9","y_di"],["dsp:10","y_l2"],["dsp:11","y_l2n"]]}"#;
 
 #[test]
 fn vectors_lookups_filters_and_rates_follow_the_simulation() {
     let Some(cc) = host_cc() else { return };
     let model = parse_model(RICH).unwrap();
-    let code = generate_fixed(&model, "dsp", &FixedOptions::default()).unwrap();
+    let fx = match &model.blocks.iter().find(|b| b.id == "dsp").unwrap().kind {
+        numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    let code = generate_fixed(&model, "dsp", &FixedOptions::of(&fx, false)).unwrap();
     let d = std::env::temp_dir().join(format!("numera_fixed_rich_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -168,7 +178,10 @@ fn vectors_lookups_filters_and_rates_follow_the_simulation() {
     let text = String::from_utf8(run.stdout).unwrap();
     assert!(run.status.success(), "{text}");
     std::fs::remove_dir_all(&d).unwrap();
-    assert_eq!(code.outputs.iter().map(|p| p.width).collect::<Vec<_>>(), [2, 1, 1, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(code.outputs.iter().map(|p| p.width).collect::<Vec<_>>(), [2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+    // the formats given for single signals
+    let f = |n: &str| code.signals.iter().find(|s| s.name == n).unwrap().format;
+    assert_eq!((f("g").word, f("st").frac, f("tot").word), (24, 10, 16));
     let c = &code.files[1].1;
     // counters for the slower blocks, no division in the step
     assert!(c.contains("dsp_fx_R5 == 0u") && c.contains("dsp_fx_R10") && !c.contains(" % "), "{c}");
@@ -205,7 +218,11 @@ fn run_model_c(model: &numera_sim::model::Model, tag: &str) -> Option<(Vec<Strin
 #[test]
 fn a_fixed_point_subsystem_runs_in_the_generated_c_of_the_model() {
     let model = parse_model(RICH).unwrap();
-    let plan = numera_sim::firmware::fixed::plan_fixed(&model, "dsp", &FixedOptions::default()).unwrap();
+    let fx = match &model.blocks.iter().find(|b| b.id == "dsp").unwrap().kind {
+        numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    let plan = numera_sim::firmware::fixed::plan_fixed(&model, "dsp", &FixedOptions::of(&fx, false)).unwrap();
     let c = numera_sim::generate_c(&model).unwrap();
     let src = &c.files.iter().find(|(n, _)| n == "rich.c").unwrap().1;
     assert!(src.contains("static int32_t dsp_fx_S[") && src.contains("nm_fx_mul(") && src.contains("dsp_fx_L"), "{src}");
@@ -216,7 +233,7 @@ fn a_fixed_point_subsystem_runs_in_the_generated_c_of_the_model() {
     let mut worst = Vec::new();
     for (col, name) in names.iter().enumerate() {
         let base = name.split('[').next().unwrap();
-        let k = ["y_vec", "y_tot", "y_peak", "y_lk", "y_st", "y_nr", "y_tf", "y_zh", "y_di"].iter().position(|n| *n == base).unwrap();
+        let k = ["y_vec", "y_tot", "y_peak", "y_lk", "y_st", "y_nr", "y_tf", "y_zh", "y_di", "y_l2", "y_l2n"].iter().position(|n| *n == base).unwrap();
         let port = &plan.outputs[k];
         let errors: Vec<f64> = rows.iter().enumerate().map(|(s, row)| (row[col + 1] - sim.signals[name][s]).abs()).collect();
         // an output that jumps may land on the other side of a threshold now and then
@@ -225,11 +242,17 @@ fn a_fixed_point_subsystem_runs_in_the_generated_c_of_the_model() {
         let err = errors.iter().copied().filter(|e| *e <= port.tolerance).fold(0.0, f64::max);
         worst.push(format!("{name} {err:.2e}/{:.2e}", port.tolerance));
     }
-    assert_eq!(names.len(), 10);
+    assert_eq!(names.len(), 12);
     println!("{}", worst.join(", "));
-    // with live tuning: refused, as it would not reach the integer code
+    // with live tuning: the parameters are integers set from the parameter struct
     let mut tuned = model.clone();
     tuned.target = Some(serde_json::from_value(serde_json::json!({ "board": "nucleo_f446re", "tuning": true })).unwrap());
-    let e = numera_sim::generate(&tuned).err().unwrap();
-    assert!(e.contains("live tuning"), "{e}");
+    let c = numera_sim::generate_c(&tuned).unwrap();
+    let src = &c.files.iter().find(|(n, _)| n == "rich.c").unwrap().1;
+    assert!(src.contains("static int32_t dsp_fx_K[") && src.contains("void rich_params_changed(void)") && src.contains("rich_P.dsp__g__k[1]"), "{src}");
+    // an override that names no signal
+    let mut wrong = fx.clone();
+    wrong.signals.insert("nothing".into(), Default::default());
+    let e = numera_sim::firmware::fixed::plan_fixed(&model, "dsp", &FixedOptions::of(&wrong, false)).err().unwrap();
+    assert!(e.contains("no signal `nothing`"), "{e}");
 }

@@ -381,7 +381,7 @@ part of its range; a comparison, a sign or a staircase lookup may land on the ot
 at 1 step in 200. With 16 bits a PI controller stays within a few tenths of a percent of its range; with
 32 bits within 1e-4. The subsystem may hold inports, outports, constant, gain (also a vector of gains),
 sum and min_max (also over the elements of one vector), product (two inputs), abs, sign, saturation,
-switch, relational, mux, lookup1d (all its interpolation and end modes), unit_delay, zero-order hold,
+switch, relational, mux, lookup1d and lookup2d (all their interpolation and end modes), unit_delay, zero-order hold,
 discrete_integrator and discrete_tf (scalar) blocks and subsystems of them, on vectors too; discrete
 blocks may run at any sample time that is a whole multiple of `dt`. Other blocks (integrators,
 lookup2d, script blocks, …) are refused by name.
@@ -394,8 +394,25 @@ every signal in the subsystem; inside the subsystem the formats appear on the wi
 the board projects compute that subsystem in integers, inside the code of the whole model: its inputs
 are converted to raw values once per step, its outputs back to `real_t`, and the rest of the model stays
 in floating point. `examples/pico_fixed.nsim` is a PI heater controller for the Pico done this way.
-Live tuning does not reach a fixed-point subsystem yet, so a model with both is refused; so is a
-`fixed_point` subsystem inside another subsystem.
+A `fixed_point` subsystem inside another subsystem is refused.
+
+The formats come from the simulation, so a signal that goes further on the board than in the simulation
+(an integrator that winds up, a gain you will tune higher) saturates there. Give such a signal its own
+format in the table: a *word* of 8 to 32 bits, or the *frac*tion bits themselves (`Q1.14` is 14); the
+model keeps them as `"fixed_point": { "word": 16, "signals": { "ki": { "frac": 14 } } }` (names as in
+the table, `inner/block` in a nested subsystem), and `numera codegen --fixed` uses them too.
+
+**Live tuning of a fixed-point subsystem** works as for the rest of the model: the board keeps the
+parameters you can change (constants, gains, saturation limits, switch thresholds, the gain of a
+discrete integrator) as integers, and turns each value that arrives into the integer of its format
+(`<model>_params_changed()`, which the tuning code and the desktop library's `set_parameter` call).
+A gain gets room for 16 times its value; a value beyond what its format holds is saturated, and so is a
+signal that a bigger gain drives beyond its format, so give those signals room in the table first.
+Signals inside the subsystem can be watched and captured as usual. Changing a value in the diagram does
+not make the program another version, even though it changes the formats the editor shows: the board
+keeps the formats it was built with until you generate and flash it again.
+`examples/stm32_fixed.nsim` is a speed controller for the Nucleo-F446RE with a 2-D feedforward table, live
+tuning and its own formats for the PI terms.
 
 **On a desktop computer** (`"board": "desktop"`) the project is a native program for macOS, Linux or
 Windows that runs the model in a real-time loop on the system's high-resolution clock, for test benches,

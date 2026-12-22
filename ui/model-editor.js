@@ -2398,7 +2398,7 @@
     field(box, "Arithmetic in C", fx ? String(fx.word || 16) : "", (v) => mutate(() => setOrDelete(b, "fixed_point", v ? { ...(b.fixed_point || {}), word: Number(v) } : undefined)), {
       options: [["", "floating point"], ...[8, 16, 24, 32].map((w) => [String(w), `fixed point, ${w}-bit words`])],
       hint: fx
-        ? "Integers only, for chips without a floating-point unit (the Pico): each signal gets a Q format from its range in a simulation of the model, with 25 % to spare; results are rounded and saturated. Not with live tuning."
+        ? "Integers only, for chips without a floating-point unit (the Pico): each signal gets a Q format from its range in a simulation of the model, with 25 % to spare; results are rounded and saturated. With live tuning the board turns each new value into an integer; a value beyond its signal's format saturates."
         : undefined,
     });
     if (!fx) return;
@@ -2408,15 +2408,46 @@
     btn.addEventListener("click", () => loadFixed());
     if (st.fixedError) el("div", { class: "hint bad" }, box2, st.fixedError);
     if (!info) return;
-    el("div", { class: "hint" }, box2, "On the wires inside the subsystem too. Value = raw / 2^fraction bits.");
+    el("div", { class: "hint" }, box2, "On the wires inside the subsystem too. Value = raw / 2^fraction bits. Give a signal its own word or fraction bits where its range in the simulation is not what the board sees (an integrator that winds up further, a gain that is tuned).");
     const t = el("table", {}, box2);
     const head = el("tr", {}, t);
-    for (const h of ["signal", "format", "simulated range"]) el("th", {}, head, h);
+    for (const [h, title] of [["signal", "and its range in the simulation"], ["format", ""], ["word", "its own word: bits with the sign"], ["frac", "its own fraction bits (empty: from its range)"]]) el("th", title ? { title } : {}, head, h);
+    const given = fx.signals || {};
+    // a signal's own word or fraction bits ("" or null: from the subsystem and the range)
+    const setOwn = (name, key, v) => {
+      mutate(() => {
+        const all = { ...(b.fixed_point.signals || {}) };
+        const one = { ...(all[name] || {}) };
+        if (v === "" || v == null) delete one[key];
+        else one[key] = v;
+        if (Object.keys(one).length) all[name] = one;
+        else delete all[name];
+        b.fixed_point = { ...b.fixed_point };
+        if (Object.keys(all).length) b.fixed_point.signals = all;
+        else delete b.fixed_point.signals;
+      });
+      loadFixed();
+    };
     for (const s of info.signals) {
-      const r = el("tr", {}, t);
-      el("td", {}, r, s.name + (s.width > 1 ? ` (×${s.width})` : ""));
+      const own = given[s.name] || {};
+      const r = el("tr", { class: own.word != null || own.frac != null ? "own" : "" }, t);
+      const name = el("td", {}, r, s.name + (s.width > 1 ? ` (×${s.width})` : ""));
+      el("div", { class: "range" }, name, `${shortNum(s.range[0])} … ${shortNum(s.range[1])}`);
       el("td", {}, r, s.q);
-      el("td", {}, r, `${shortNum(s.range[0])} … ${shortNum(s.range[1])}`);
+      const sel = el("select", { "aria-label": `word of ${s.name}` }, el("td", {}, r));
+      for (const [v, text] of [["", "—"], ...[8, 16, 24, 32].map((w) => [String(w), String(w)])]) el("option", { value: v }, sel, text);
+      sel.value = own.word != null ? String(own.word) : "";
+      sel.addEventListener("change", () => setOwn(s.name, "word", sel.value ? Number(sel.value) : null));
+      const inp = el("input", { type: "number", step: "1", min: "-64", max: "96", placeholder: String(s.frac), "aria-label": `fraction bits of ${s.name}` }, el("td", {}, r));
+      inp.value = own.frac != null ? String(own.frac) : "";
+      inp.addEventListener("change", () => {
+        const v = inp.value.trim();
+        if (v && !(Number.isInteger(Number(v)) && Number(v) >= -64 && Number(v) <= 96)) {
+          inp.value = own.frac != null ? String(own.frac) : "";
+          return;
+        }
+        setOwn(s.name, "frac", v ? Number(v) : null);
+      });
     }
   }
   const shortNum = (v) => (Math.abs(v) < 1e-12 ? "0" : Number(v.toPrecision(4)).toString());

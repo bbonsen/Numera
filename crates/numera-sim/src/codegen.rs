@@ -524,6 +524,12 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         }
         let _ = writeln!(h, "}} {name}_params_t;\n");
         let _ = writeln!(h, "extern {name}_params_t {name}_P;");
+        if !fixed.is_empty() {
+            let _ = writeln!(
+                h,
+                "/** After a change of {name}_P: the parameters of the fixed-point subsystems are integers made from it. */\nvoid {name}_params_changed(void);\n#define {up}_PARAMS_CHANGED() {name}_params_changed()"
+            );
+        }
         let _ = writeln!(h, "#define {up}_SIGNALS {}", ny.max(1));
         let _ = writeln!(h, "extern real_t {name}_S[{up}_SIGNALS];  /* all signals of the last step */\n");
     }
@@ -1241,9 +1247,15 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     // init
     let x0 = c.initial_state();
     let xd0 = c.initial_discrete_state();
+    if tuning.is_some() && !fixed.is_empty() {
+        let _ = writeln!(s, "void {name}_params_changed(void)\n{{\n{}}}\n", fixed.params_c(&name));
+    }
     let _ = writeln!(s, "void {name}_init(void)\n{{");
     let _ = writeln!(s, "    K = 0;\n    {name}_fault = 0;");
     let _ = write!(s, "{}", fixed.init_c());
+    if tuning.is_some() && !fixed.is_empty() {
+        let _ = writeln!(s, "    {name}_params_changed();");
+    }
     // inputs start at the model's inport values
     for (i, id, w) in &inports {
         if let BlockKind::Inport { value } = &model.blocks[*i].kind {
@@ -1568,7 +1580,12 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     let _ = writeln!(s, "}}");
     let mut s = insert_helpers(s);
     // the same for other values of the parameters
-    let version = fingerprint(&[&h, &s, if target.is_some_and(|t| t.precision == Precision::Single) { "single" } else { "" }]);
+    // with fixed-point subsystems: the version of the same code with their shape, whose text
+    // does not depend on the formats (which depend on the values of the parameters)
+    let version = match fixed.shape_of() {
+        Some(shape) => generate_versioned_with(model, &shape)?.1,
+        None => fingerprint(&[&h, &s, if target.is_some_and(|t| t.precision == Precision::Single) { "single" } else { "" }]),
+    };
     if tuning.is_some() {
         let values: String = tunables(model)
             .iter()

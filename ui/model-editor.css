@@ -114,7 +114,7 @@ body.model-window { display: block; }
 .me-fx { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
 .me-fx button { align-self: flex-start; }
 .me-fx table { border-collapse: collapse; font-size: 11px; }
-.me-fx th, .me-fx td { text-align: left; padding: 1px 6px 1px 0; white-space: nowrap; }
+.me-fx th, .me-fx td { text-align: left; padding: 1px 4px 1px 0; white-space: nowrap; }
 .me-fx td:nth-child(2) { font-family: var(--mono, monospace); }
 .me-note { cursor: move; }
 .me-note text { font-family: var(--sans); fill: var(--text); pointer-events: none; white-space: pre; }
@@ -376,3 +376,8 @@ body.model-window { display: block; }
 .me-sweep-table tr:not(:first-child) { cursor: pointer; }
 .me-sweep-table tr.picked td { background: var(--accent-soft, rgba(80, 140, 255, 0.15)); }
 .me-sweep-only { display: flex; align-items: center; gap: 4px; font-size: 12px; margin-bottom: 4px; }
+.me-fx select, .me-fx input[type="number"] { width: 3.4em; font: inherit; font-size: 11px; padding: 1px 2px; box-sizing: border-box; }
+.me-fx td .range { color: var(--muted, #888); font-size: 10px; }
+.me-fx tr.own td:first-child { font-weight: 600; }
+.me-fx td { vertical-align: top; }
+.me-fx th:last-child, .me-fx td:last-child { padding-right: 0; }
