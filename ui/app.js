@@ -966,6 +966,7 @@ const EXPORT_FORMATS = {
   pdf: { name: "PDF document", extensions: ["pdf"] },
   odt: { name: "OpenDocument text (LibreOffice, Word)", extensions: ["odt"] },
   html: { name: "Web page", extensions: ["html"] },
+  zip: { name: "LaTeX with its figures (zip)", extensions: ["zip"] },
 };
 
 // The Export dialog: the format, whether the code of code cells goes in, and the layout. The
@@ -1006,7 +1007,7 @@ async function exportDocument() {
   const ext = opts.format;
   let path = await pickSavePath(`${stem}.${ext}`, [EXPORT_FORMATS[ext]]);
   if (!path) return;
-  if (!/\.(pdf|odt|html?)$/i.test(path)) path += `.${ext}`;
+  if (!/\.(pdf|odt|html?|zip)$/i.test(path)) path += `.${ext}`;
   // text cells as shown, with their values typeset in (see renderMarkdown)
   const cells = nb.cells.map((c) => ({ kind: c.kind, source: (c.kind === "markdown" && c.baked) || $(".source", c.el).value, output: c.output, error: c.error, figures: c.figures, figure_ids: c.figureIds || [] }));
   const unrun = nb.cells.filter((c) => c.kind === "code" && c.count == null && $(".source", c.el).value.trim()).length;

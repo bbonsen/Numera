@@ -852,7 +852,10 @@ pub fn register_all(it: &mut Interpreter) {
         let p = mat(&a, 0)?;
         num(mat(&a, 1)?.map(|x| p.data.iter().fold(0.0, |acc, c| acc * x + c)))
     });
-    it.register("horzcat", "horzcat(a, b, ...) — same as [a, b, ...]", |_, a, _| {
+    it.register("horzcat", "horzcat(a, b, ...) — same as [a, b, ...]; puts tables side by side", |_, a, _| {
+        if let Some(r) = crate::data::combine::concat(std::slice::from_ref(&a.to_vec())) {
+            return r.map(|v| vec![v]);
+        }
         let ms: Vec<Matrix> = a.iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
         num(hcat(&nd::skip_empties(ms))?)
     });

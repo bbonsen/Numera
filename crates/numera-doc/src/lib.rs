@@ -1,8 +1,8 @@
-//! Notebook export to PDF (through Typst) and OpenDocument Text.
+//! Notebook export to PDF (through Typst), OpenDocument Text and LaTeX.
 //!
 //! Every export starts from one [`Document`]: a small block/inline model built either from
 //! an executed notebook's Markdown ([`Document::from_markdown`]) or from the cells the
-//! desktop app sends ([`Document::from_cells`]). The writers in [`pdf`] and [`odt`] only
+//! desktop app sends ([`Document::from_cells`]). The writers in [`pdf`], [`odt`] and [`latex`] only
 //! read this model, so a notebook renders the same way in every format.
 //!
 //! Math stays LaTeX in the model. The PDF writer turns it into Typst math and the ODT writer
@@ -13,6 +13,7 @@ pub mod bib;
 pub mod front;
 pub mod html;
 pub mod image;
+pub mod latex;
 pub mod odt;
 pub mod pdf;
 pub mod xref;

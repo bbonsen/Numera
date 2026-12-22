@@ -17,7 +17,7 @@ Usage:
   numera -e <code>                    Evaluate code and print the result
   numera notebook run <file.nmd> [-o <out.md>]
                                       Execute a notebook; writes <file>.out.md
-  numera notebook export <file.nmd> -o <out.pdf|out.odt> [--no-code] [--template article|report|two-column]
+  numera notebook export <file.nmd> -o <out.pdf|out.odt|out.tex|out.zip> [--no-code] [--template article|report|two-column]
                                       Execute a notebook and export it as a document
   numera sim <model.nsim> [--csv <out.csv>] [--plot <out.svg>]
                                       Simulate a block-diagram model (also: numera <model.nsim>)
@@ -106,7 +106,7 @@ fn main() -> ExitCode {
         Some("notebook") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("run"), Some(f)) => run_notebook(Path::new(f), flag(&args, "-o")),
             (Some("export"), Some(f)) => export_notebook(Path::new(f), flag(&args, "-o"), !args.iter().any(|a| a == "--no-code"), flag(&args, "--template")),
-            _ => Err("usage: numera notebook run <file.nmd> [-o <out.md>]\n       numera notebook export <file.nmd> -o <out.pdf|out.odt> [--no-code] [--template article|report|two-column]".into()),
+            _ => Err("usage: numera notebook run <file.nmd> [-o <out.md>]\n       numera notebook export <file.nmd> -o <out.pdf|out.odt|out.tex|out.zip> [--no-code] [--template article|report|two-column]".into()),
         },
         Some("sim") => match args.get(1) {
             Some(f) => run_sim(f, flag(&args, "--csv"), flag(&args, "--plot")),
@@ -310,11 +310,11 @@ fn export_notebook(path: &Path, out: Option<String>, include_code: bool, templat
         None => None,
     };
     let path = &absolute(path);
-    let out = out.map(PathBuf::from).map(|p| absolute(&p)).ok_or("say where to write the export with -o, e.g. -o paper.pdf (.pdf or .odt)")?;
+    let out = out.map(PathBuf::from).map(|p| absolute(&p)).ok_or("say where to write the export with -o, e.g. -o paper.pdf (.pdf, .odt, .tex or .zip)")?;
     let format = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if !matches!(format.as_str(), "pdf" | "odt") {
+    if !matches!(format.as_str(), "pdf" | "odt" | "tex" | "zip") {
         return Err(format!(
-            "cannot export as `.{format}`: the output file must end in .pdf or .odt (use `numera notebook run` for Markdown)"
+            "cannot export as `.{format}`: the output file must end in .pdf, .odt, .tex (LaTeX, figures beside it) or .zip (LaTeX and figures) (use `numera notebook run` for Markdown)"
         ));
     }
     let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -339,7 +339,21 @@ fn export_notebook(path: &Path, out: Option<String>, include_code: bool, templat
     }
     let mut doc = doc.with_options(numera_doc::ExportOptions { include_code, template });
     doc.load_bibliography(&[&here])?;
-    let bytes = if format == "pdf" { numera_doc::pdf::to_pdf(&doc)? } else { numera_doc::odt::to_odt(&doc)? };
+    let out_stem = out.file_stem().and_then(|s| s.to_str()).map(numera_doc::latex::file_stem).unwrap_or_else(|| "notebook".into());
+    let bytes = match format.as_str() {
+        "pdf" => numera_doc::pdf::to_pdf(&doc)?,
+        "odt" => numera_doc::odt::to_odt(&doc)?,
+        "zip" => numera_doc::latex::to_latex_zip(&doc, &out_stem)?,
+        _ => {
+            // .tex: the figures go next to it, named after it
+            let mut files = numera_doc::latex::to_latex(&doc, &out_stem)?;
+            let folder = out.parent().map(Path::to_path_buf).unwrap_or_default();
+            for (name, data) in files.drain(1..) {
+                std::fs::write(folder.join(&name), data).map_err(|e| format!("cannot write {name}: {e}"))?;
+            }
+            files.remove(0).1
+        }
+    };
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     println!("Exported {} cells → {}", report.cells, out.display());

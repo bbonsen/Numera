@@ -181,11 +181,51 @@ fn delimiter_opt(a: &[Value], from: usize) -> Result<Option<char>> {
                     s => return Err(Error::msg(format!("the delimiter must be one character, got \"{s}\""))),
                 })
             }
-            _ => return Err(Error::msg(format!("unknown option \"{key}\"")).hint("the only option is \"delimiter\"")),
+            _ => return Err(Error::msg(format!("unknown option \"{key}\"")).hint("the options are \"delimiter\" and, in readtable, \"VariableUnits\"")),
         }
         i += 2;
     }
     Ok(delim)
+}
+
+/// `readtable`'s "VariableUnits" option taken out of the arguments after the file name:
+/// one unit per column, "" for none, as a string array or a comma-separated string.
+fn take_units(a: &[Value]) -> Result<(Vec<Value>, Option<Vec<String>>)> {
+    let mut rest = Vec::new();
+    let mut units = None;
+    for p in a.chunks(2) {
+        if matches!(&p[0], Value::Str(k) | Value::Char(k) if k.eq_ignore_ascii_case("variableunits")) {
+            units = Some(match p.get(1) {
+                Some(Value::Strs(s)) => s.data.clone(),
+                Some(Value::Str(s) | Value::Char(s)) => s.split(',').map(|u| u.trim().to_string()).collect(),
+                Some(Value::Cell(c)) => c.data.iter().map(|v| v.as_str().map(str::to_string)).collect::<Result<_>>()?,
+                _ => return Err(Error::msg("\"VariableUnits\" takes one unit per column").hint("readtable(\"f.csv\", \"VariableUnits\", [\"s\" \"km/h\" \"\"])")),
+            });
+        } else {
+            rest.extend(p.iter().cloned());
+        }
+    }
+    Ok((rest, units))
+}
+
+/// Give the columns of `t` the units in `units` (one per column, "" for none).
+fn set_units(t: &mut Table, units: &[String]) -> Result<()> {
+    if units.len() != t.ncols() {
+        return Err(Error::msg(format!("{} units for {} columns", units.len(), t.ncols())).hint("give \"\" for a column without a unit"));
+    }
+    for (k, u) in units.iter().enumerate() {
+        let name = t.names[k].clone();
+        if u.trim().is_empty() {
+            t.units.remove(&name);
+            continue;
+        }
+        let unit = crate::units::Unit::parse(u.trim()).map_err(|e| Error::msg(format!("column `{name}`: {e}")))?;
+        if !matches!(t.cols[k], Column::Num(_)) {
+            return Err(Error::msg(format!("column `{name}` holds {} values, which cannot have a unit", t.cols[k].type_name())));
+        }
+        t.units.insert(name, unit);
+    }
+    Ok(())
 }
 
 fn check_format(path: &str) -> Result<()> {
@@ -294,9 +334,17 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "readtable",
-        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), dates and hh:mm:ss datetimes and durations, the rest text.\n  Option: \"delimiter\", \";\" (auto-detected by default).\n  Also reads Excel (.xlsx; option \"Sheet\", name or number), MAT (.mat: equal-length vectors become columns),\n  Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files.",
+        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), dates and hh:mm:ss datetimes and durations, the rest text.\n  Option: \"delimiter\", \";\" (auto-detected by default).\n  Units: a header \"v (km/h)\" or a row of units under the header gives a column a unit (T.v is then a quantity);\n  or say them: \"VariableUnits\", [\"s\" \"km/h\" \"\"] (\"\" for none).\n  Also reads Excel (.xlsx; option \"Sheet\", name or number), MAT (.mat: equal-length vectors become columns),\n  Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files.",
         |_, a, _| {
             let path = str_arg(&a, 0, "the file name")?;
+            let (rest, units) = take_units(&a[1..])?;
+            let a: Vec<Value> = std::iter::once(a[0].clone()).chain(rest).collect();
+            let with_units = |mut t: Table| -> Result<Vec<Value>> {
+                if let Some(u) = &units {
+                    set_units(&mut t, u)?;
+                }
+                table_val(t)
+            };
             if let Some(f) = super::format_for(path) {
                 let mut opts = Vec::new();
                 for p in a[1..].chunks(2) {
@@ -307,15 +355,15 @@ pub fn register(it: &mut Interpreter) {
                     };
                     opts.push((k, v));
                 }
-                return table_val((f.read)(std::path::Path::new(path), &opts).map_err(|e| with_path(path, e))?);
+                return with_units((f.read)(std::path::Path::new(path), &opts).map_err(|e| with_path(path, e))?);
             }
             check_format(path)?;
             let text = read_file(path)?;
             let delim = delimiter_opt(&a, 1)?.or(path.to_lowercase().ends_with(".tsv").then_some('\t'));
-            table_val(csv::parse(&text, delim).map_err(|e| Error { message: format!("{path}: {}", e.message), ..e })?)
+            with_units(csv::parse(&text, delim).map_err(|e| Error { message: format!("{path}: {}", e.message), ..e })?)
         },
     );
-    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\"), or by extension as Excel (.xlsx),\n  MAT (.mat, one variable per column), Parquet or Arrow IPC (.parquet, .arrow, .feather)", |_, a, _| {
+    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\"; a column's unit goes in its header, \"v (km/h)\"), or by extension as Excel (.xlsx),\n  MAT (.mat, one variable per column), Parquet or Arrow IPC (.parquet, .arrow, .feather)", |_, a, _| {
         let t = table_arg(&a, 0, "writetable")?;
         let path = str_arg(&a, 1, "the file name")?;
         if let Some(f) = super::format_for(path) {

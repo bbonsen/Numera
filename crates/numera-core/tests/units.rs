@@ -162,3 +162,48 @@ fn plot_axes_show_units() {
     assert!(err("plot([0 1], [0 1] * unit(\"m\"), [0 1], [0 1] * unit(\"s\"))").contains("the y axis shows a length (m); cannot plot a time (s) on it too"));
     assert!(err("plot([0 1], [0 1] * unit(\"m\")); hold on; plot([0 1], [2 3] * unit(\"kg\"))").contains("cannot add a mass (kg) to it under hold on"));
 }
+
+#[test]
+fn stacking_and_joining_tables_with_units() {
+    let ab = "A = table(\"t\", [0; 1] * unit(\"h\"), \"v\", [50; 90] * unit(\"km/h\")); B = table(\"v\", [10] * unit(\"m/s\"), \"t\", [30] * unit(\"min\"));";
+    // stacking matches columns by name and converts to the first table's units
+    assert_eq!(run(&format!("{ab} C = [A; B]; disp(C.t'); disp(C.v'); disp(colnames(C))")), "        0        1   0.5000  (h)\n   50   90   36  (km/h)\nt, v\n");
+    assert_eq!(run(&format!("{ab} C = vertcat(A, B); disp(height(C))")), "3\n");
+    assert!(err("A = table(\"x\", [1] * unit(\"m\")); B = table(\"x\", [1] * unit(\"s\")); [A; B]").contains("column `x`: cannot convert a time (s) to m"));
+    assert!(err("A = table(\"x\", [1] * unit(\"m\")); B = table(\"x\", 1); [A; B]").contains("column `x` is in m in one table but has no unit in the other"));
+    assert!(err("A = table(\"x\", 1); B = table(\"y\", 1); [A; B]").contains("table 2 has the columns y, but table 1 has x"));
+    assert!(err("A = table(\"x\", 1); [A; 5]").contains("cannot put a table and a double in one array"));
+    // side by side keeps both tables' units
+    assert_eq!(run("A = table(\"x\", [1; 2] * unit(\"m\")); B = table(\"y\", [3; 4] * unit(\"s\")); C = [A, B]; disp(unitof(C.y)); D = horzcat(A, B); disp(width(D))"), "s\n2\n");
+    assert!(err("A = table(\"x\", [1; 2]); [A, A]").contains("both tables have a column `x`"));
+    // a key in cm finds the row in m; the other table's columns keep their units
+    let j = "A = table(\"d\", [1; 2] * unit(\"m\"), \"n\", [10; 20]); B = table(\"d\", [200; 100] * unit(\"cm\"), \"F\", [5; 7] * unit(\"kN\"));";
+    assert_eq!(run(&format!("{j} C = innerjoin(A, B); disp(C.n'); disp(C.F')")), "   10   20\n   7   5  (kN)\n");
+    assert_eq!(run(&format!("{j} C = join(A, B, \"d\"); disp(unitof(C.d)); disp(unitof(C.F))")), "m\nkN\n");
+    assert!(err("A = table(\"d\", [1] * unit(\"m\")); B = table(\"d\", [1] * unit(\"s\"), \"y\", 2); innerjoin(A, B)").contains("column `d`: cannot convert"));
+}
+
+#[test]
+fn units_in_csv_files() {
+    let dir = std::env::temp_dir().join(format!("numera-units-csv-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = |n: &str| dir.join(n).display().to_string().replace('\\', "/");
+    // written with the unit in the header, read back as quantities
+    let w = f("speeds.csv");
+    run(&format!("T = table(\"t\", [0; 1] * unit(\"s\"), \"v\", [3; 4] * unit(\"km/h\"), \"who\", \"a,b\"); writetable(T, \"{w}\")"));
+    assert_eq!(std::fs::read_to_string(&w).unwrap(), "t (s),v (km/h),who\n0,3,a\n1,4,b\n");
+    assert_eq!(run(&format!("T = readtable(\"{w}\"); disp(colnames(T)); disp(unitof(T.v)); disp(isquantity(T.who))")), "t, v, who\nkm/h\n0\n");
+    // a row of units under the header; brackets that are not a unit stay in the name
+    let r = f("rows.csv");
+    std::fs::write(&r, "time,T,price (EUR),name\ns,°C,,\n0,20,3,x\n60,21,4,y\n").unwrap();
+    assert_eq!(run(&format!("T = readtable(\"{r}\"); disp(colnames(T)); disp(unitof(T.T)); disp(height(T))")), "time, T, price_EUR, name\n°C\n2\n");
+    let b = f("brackets.csv");
+    std::fs::write(&b, "x [mm],y\n1,2\n").unwrap();
+    assert_eq!(run(&format!("T = readtable(\"{b}\"); disp(unitof(T.x)); disp(isquantity(T.y))")), "mm\n0\n");
+    // or say them
+    assert_eq!(run(&format!("T = readtable(\"{b}\", \"VariableUnits\", [\"cm\" \"N\"]); disp(unitof(T.x)); disp(unitof(T.y))")), "cm\nN\n");
+    assert_eq!(run(&format!("T = readtable(\"{b}\", \"VariableUnits\", \",kg\"); disp(isquantity(T.x)); disp(unitof(T.y))")), "0\nkg\n");
+    assert!(err(&format!("readtable(\"{b}\", \"VariableUnits\", [\"m\"])")).contains("1 units for 2 columns"));
+    assert!(err(&format!("readtable(\"{r}\", \"VariableUnits\", [\"\" \"\" \"\" \"m\"])")).contains("column `name` holds text values, which cannot have a unit"));
+    std::fs::remove_dir_all(&dir).ok();
+}

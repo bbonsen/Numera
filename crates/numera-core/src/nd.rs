@@ -497,7 +497,10 @@ pub(crate) fn register(it: &mut crate::Interpreter) {
         let all_bool = a.len() > 1 && a[1..].iter().all(|v| matches!(v, Value::Bool(_)));
         Ok(vec![if all_bool { Value::Bool(out) } else { Value::Num(out) }])
     });
-    it.register("vertcat", "vertcat(a, b, ...) — same as [a; b; ...]", |_, a, _| {
+    it.register("vertcat", "vertcat(a, b, ...) — same as [a; b; ...]; stacks tables with the same columns", |_, a, _| {
+        if let Some(r) = crate::data::combine::concat(&a.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>()) {
+            return r.map(|v| vec![v]);
+        }
         let ms: Vec<Matrix> = a.iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
         Ok(vec![Value::Num(crate::interp::vcat(&skip_empties(ms))?)])
     });

@@ -249,8 +249,13 @@ T.v(end)                         % a quantity again</pre>
   <code>hold on</code>, is converted to that unit (m/s on a km/h axis); another kind is an error. <code>xlim</code> and
   <code>ylim</code> take limits in any unit of the axis.</li>
   <li>A table column made from a quantity keeps its unit: <code>T.v</code> reads it back as one, <code>plot(T, "t", "v")</code>
-  labels the axes, and the typeset table shows it. Assigning plain numbers to the column drops the unit. Joins and
-  <code>writetable</code> do not keep units yet.</li>
+  labels the axes, and the typeset table shows it. Assigning plain numbers to the column drops the unit.</li>
+  <li><code>[A; B]</code> stacks tables with the same column names, converting B's columns to A's units (m/s under km/h);
+  <code>[A, B]</code> puts them side by side. Joins match keys in any unit of the same kind (100 cm finds 1 m) and keep the
+  units of both tables. A length under a time, or a column with a unit on one without, is an error.</li>
+  <li>CSV files: <code>writetable</code> puts the unit in the heading, <code>v (km/h)</code>, and <code>readtable</code> reads it
+  back from there, from <code>v [km/h]</code>, or from a row of units under the headings. Or say them:
+  <code>readtable("run.csv", "VariableUnits", ["s" "km/h" ""])</code>, with <code>""</code> for a column without a unit.</li>
 </ul>`,
     },
     {
@@ -426,7 +431,8 @@ their own from <b>Open</b> or the <b>Files</b> sidebar. They are highlighted as 
 them, so Run is off for them. Build them with your own C compiler.</p>
 <h3>From the command line</h3>
 <pre>numera notebook run paper.nmd                 # writes paper.out.md with results
-numera notebook export paper.nmd -o paper.pdf # or .odt
+numera notebook export paper.nmd -o paper.pdf # or .odt, .zip
+numera notebook export paper.nmd -o paper.tex # LaTeX, with paper-fig1.pdf … beside it
 numera run script.nm</pre>`,
     },
     {
@@ -1375,6 +1381,9 @@ text, results and plots always do. Numera remembers the choice for the next expo
   <li><b>PDF</b>: typeset with Typst, built in (no TeX needed), with real formulas, highlighted code and vector plots.</li>
   <li><b>ODT</b>: OpenDocument text for LibreOffice or Word; formulas stay editable.</li>
   <li><b>HTML</b>: a single web page.</li>
+  <li><b>LaTeX</b>: a <code>.zip</code> with a <code>.tex</code> file and its figures (plots as PDF), to upload to Overleaf or
+  compile with pdflatex or lualatex. Figure, table and equation numbers, references and citations are the same as in the
+  other formats, and the reference list is written out, so no BibTeX run is needed.</li>
 </ul>
 <p>Run the notebook first: cells that have not run are exported without results. On the command line,
 <code>numera notebook export</code> picks the format from the file extension; add <code>--no-code</code> to leave the code out
