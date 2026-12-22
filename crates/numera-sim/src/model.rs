@@ -673,6 +673,44 @@ pub struct Transition {
     pub action: Option<String>,
 }
 
+/// A connective (condition) junction of a chart: a point where transitions meet and branch.
+/// A transition from a state may lead to a junction; the segments leaving the junction are
+/// tried in the order they are listed (each with its own `guard` and `action`), and the
+/// whole path from the state to the next state is taken only when every segment on it is
+/// enabled (see [`crate::chart`]).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct ChartJunction {
+    pub name: String,
+    /// Position in the chart editor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos: Option<[f64; 2]>,
+}
+
+/// A graphical function of a chart: a flow graph of junctions and transitions that computes
+/// `outputs` from `inputs` (scalars). It starts at the `start` junction (default: the first
+/// one); at each junction the first segment whose `guard` holds is taken and its `action`
+/// runs; the function returns at a junction where no segment is taken. Actions and guards of
+/// the chart call it as `y = name(a, b)` (or `[y, z] = name(a, b)`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct ChartFunction {
+    pub name: String,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    #[serde(default)]
+    pub junctions: Vec<ChartJunction>,
+    #[serde(default)]
+    pub transitions: Vec<Transition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    /// Position and size of its box in the chart editor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[f64; 2]>,
+}
+
 /// Distribution of a `random_number` block.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -878,23 +916,35 @@ pub enum BlockKind {
     },
     /// An event-based state machine (see [`crate::chart`]).
     Chart {
-        /// Data inputs (scalar), by variable name.
+        /// Data inputs, by variable name (scalar unless `sizes` gives a width).
         #[serde(default)]
         inputs: Vec<String>,
-        /// Outputs (scalar), by variable name; they keep their value until an action sets them.
+        /// Outputs, by variable name (scalar unless `sizes` gives a width); they keep their
+        /// value until an action sets them.
         #[serde(default)]
         outputs: Vec<String>,
+        /// Widths of vector inputs and outputs, by name (the others are scalar).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        sizes: BTreeMap<String, usize>,
         /// Input events: each adds an input port after the data inputs.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         events: Vec<ChartEvent>,
-        /// Local variables with their initial values.
+        /// Local variables with their initial values (a vector makes a vector variable).
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        variables: BTreeMap<String, f64>,
+        variables: BTreeMap<String, Vals>,
+        /// Constants (numbers or vectors).
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        params: BTreeMap<String, f64>,
+        params: BTreeMap<String, Vals>,
         states: Vec<ChartState>,
+        /// Transitions between states and junctions.
         #[serde(default)]
         transitions: Vec<Transition>,
+        /// Connective junctions (see [`ChartJunction`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        junctions: Vec<ChartJunction>,
+        /// Graphical functions (see [`ChartFunction`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        functions: Vec<ChartFunction>,
         /// The state entered first (default: the first state).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial: Option<String>,

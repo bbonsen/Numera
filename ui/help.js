@@ -1232,6 +1232,8 @@ spectrogram(sin(2*pi*(50 + 50*t).*t), 256, 128, 256, fs)</pre></div>
       html: `
 <p>Block diagrams (<code>.nsim</code>; older <code>.nmodel.json</code> files open too) open in the graphical editor: drag blocks from the palette,
 wire ports together, set parameters, then <b>Simulate</b> or <b>Generate C</b>. Double-click a subsystem to open it.
+Blocks snap so that their ports sit on the grid, so that ports of blocks next to each other line up and wires and links run straight.
+Drag a segment of a wire or a physical link to route it your way; <b>Automatic route</b> in its properties undoes that.
 Resistors, capacitors, springs, masses and motors drawn as their symbols are in <a href="#" data-goto="guide:physical">Physical modelling</a>.</p>
 <figure class="help-shot"><img src="help/app-simulation.png" alt="The block-diagram editor with simulation results" loading="lazy"><figcaption>The block-diagram editor: the palette on the left, the properties of the selection on the right, and the plots of the last simulation below.</figcaption></figure>
 <p><b>Model</b> in the toolbar starts a new block model. While you work on a diagram (side by side: after a click in it), the
@@ -1303,6 +1305,11 @@ substate; a state with substates has <b>exclusive</b> substates (one active, sta
 another chart reads with a <b>count</b> input event. <b>Exact triggers</b> runs the chart at the instant an event, a guard or a timer
 fires instead of the next sample. After a simulation the chart shows the active states; the bar at its top plays the run.
 See <code>examples/traffic_light.nsim</code>.</p>
+<p>A <b>junction</b> (palette) branches a transition: the segments leaving it are tried in order, each with its own guard and action,
+and the path is taken only when it reaches a state. A <b>function</b> (palette) is a flow of junctions with inputs and outputs that
+actions and guards call by name, such as <code>y = sat(u, -1, 1)</code>; double-click it to draw it. Write a chart's inputs and outputs as
+<code>u, pos[3]</code> to make <code>pos</code> a vector of 3, and give a variable a vector value such as <code>[0 0 0]</code>; the code
+indexes them as <code>pos(k)</code>.</p>
 <figure class="help-shot"><img src="help/app-codegen.png" alt="The C code tab" loading="lazy"><figcaption><b>Generate C</b> shows the generated files in the <b>C code</b> tab; <b>Save files…</b> writes them to a folder.</figcaption></figure>
 <p>From the command line: <code>numera sim model.nsim --plot out.svg</code> and
 <code>numera codegen model.nsim -o firmware/</code> (plain C99 for microcontrollers).</p>

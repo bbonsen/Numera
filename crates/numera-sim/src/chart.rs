@@ -30,22 +30,41 @@
 //!    order sent; at most 64 per hit). An output event adds one to its output port, which
 //!    another chart reads with a `count` input event.
 //!
+//! *Junctions.* A transition may lead to a connective junction, and segments leave the
+//! junction to states or further junctions. A transition from a state through junctions to
+//! a state is one path: it is taken only when every segment on it is enabled (its guard is
+//! true), and its actions run in order when it is taken. The paths leaving a state are tried
+//! depth first, in the order the segments are listed, so a junction with the segments
+//! `[x > 0]`, `[x < 0]` and an unguarded one is an if / elseif / else. Only the first segment
+//! of a path (the one leaving the state) can have an event, `after` or `every`.
+//!
+//! *Graphical functions* are flow graphs of junctions inside a chart that compute outputs
+//! from inputs; actions and guards call them by name (see [`crate::model::ChartFunction`]).
+//!
+//! *Vector data.* Inputs and outputs with a width in `sizes`, and variables and parameters
+//! with a vector value, are vectors: the code indexes them as `x(k)`.
+//!
 //! Actions and guards are Numera code over the chart's inputs, outputs, variables,
 //! parameters and the time `t`. Outputs and variables keep their values between executions.
 //! Like other discrete blocks, the outputs are computed at a hit and held until the next;
 //! the new chart state is committed after the step, so every evaluation at the same hit
 //! gives the same result.
 
-use crate::model::{BlockKind, ChartEvent, ChartState, ChartTrigger, EventScope, History, Reset, Transition};
-use crate::script::{self, CTranslator, Host};
+use crate::model::{BlockKind, ChartEvent, ChartFunction, ChartJunction, ChartState, ChartTrigger, EventScope, History, Reset, Transition, Vals};
+use crate::script::{self, CFunc, CTranslator, Host};
 use numera_core::Value;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 
 /// Most events sent within one execution of a chart.
 pub const MAX_EVENTS: usize = 64;
+/// Most junctions a graphical function passes in one call (a guard against endless loops).
+pub const MAX_FN_STEPS: usize = 100_000;
+/// Most paths through junctions from the states of one chart.
+const MAX_PATHS: usize = 1000;
 
-/// A transition, resolved to state and event indices.
+/// A transition from a state to a state (through junctions, a whole path), resolved to state
+/// and event indices.
 #[derive(Debug, Clone)]
 pub struct Tr {
     pub from: usize,
@@ -55,8 +74,12 @@ pub struct Tr {
     pub every: Option<f64>,
     /// Counter slot of an `every` transition.
     pub slot: Option<usize>,
-    pub guard: Option<String>,
+    /// The guards of the segments, in order: all must be true.
+    pub guards: Vec<String>,
+    /// The actions of the segments, in order.
     pub action: String,
+    /// The transition (or the path) for messages: `transition 2 (A → B)`.
+    pub label: String,
     /// The state exited (the child of the common parent that contains `from`).
     pub exit: usize,
     /// The states entered, from the child of the common parent down to `to`.
@@ -81,12 +104,30 @@ pub enum Trigger {
 /// entered, per state and the top the last active substate (history), the `every` counters,
 /// the variables, the outputs, the previous values of the input events and the counts of
 /// the output events.
+/// A graphical function, checked: `segs[j]` are the segments leaving junction j, as (guard,
+/// action, target junction).
+#[derive(Debug, Clone)]
+pub struct GFn {
+    pub name: String,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub junctions: Vec<String>,
+    pub start: usize,
+    pub segs: Vec<Vec<(Option<String>, String, usize)>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChartInfo {
     pub inputs: Vec<String>,
+    /// Width of each input.
+    pub in_w: Vec<usize>,
     pub outputs: Vec<String>,
-    pub vars: Vec<(String, f64)>,
-    pub params: Vec<(String, f64)>,
+    /// Width of each output.
+    pub out_w: Vec<usize>,
+    pub vars: Vec<(String, Vec<f64>)>,
+    pub params: Vec<(String, Vec<f64>)>,
+    /// Graphical functions, in the order listed (each calls only those before it).
+    pub funcs: Vec<GFn>,
     pub events: Vec<ChartEvent>,
     /// Indices in `events` of the input events, in port order.
     pub in_events: Vec<usize>,
@@ -121,8 +162,14 @@ fn sent_var(name: &str) -> String {
     format!("nm__sent_{name}")
 }
 
-/// Replace `send(name)` statements by increments of the hidden counter of the event.
-fn expand_sends(code: &str, sendable: &HashSet<&str>, what: &str) -> Result<String, String> {
+/// Name of graphical function `name` in rewritten code (made unique per chart when defined).
+fn fn_var(name: &str) -> String {
+    format!("nm__fn_{name}")
+}
+
+/// Replace `send(name)` statements by increments of the hidden counter of the event, and
+/// the names of graphical functions by their hidden names.
+fn expand_sends(code: &str, sendable: &HashSet<&str>, funcs: &HashSet<&str>, what: &str) -> Result<String, String> {
     let b: Vec<char> = code.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -194,7 +241,12 @@ fn expand_sends(code: &str, sendable: &HashSet<&str>, what: &str) -> Result<Stri
                     continue;
                 }
             }
-            out.push_str(&word);
+            // a field `s.name` is not a function
+            if funcs.contains(word.as_str()) && prev_sig != '.' {
+                out.push_str(&fn_var(&word));
+            } else {
+                out.push_str(&word);
+            }
             prev_sig = word.chars().last().unwrap_or(' ');
             continue;
         }
@@ -211,38 +263,93 @@ fn prev_char(s: &str) -> char {
     s.chars().last().unwrap_or(' ')
 }
 
+/// The data of a chart block that [`ChartInfo::new`] checks.
+pub struct ChartDef<'a> {
+    pub inputs: &'a [String],
+    pub outputs: &'a [String],
+    pub sizes: &'a BTreeMap<String, usize>,
+    pub events: &'a [ChartEvent],
+    pub variables: &'a BTreeMap<String, Vals>,
+    pub params: &'a BTreeMap<String, Vals>,
+    pub states: &'a [ChartState],
+    pub transitions: &'a [Transition],
+    pub junctions: &'a [ChartJunction],
+    pub functions: &'a [ChartFunction],
+    pub initial: &'a Option<String>,
+    pub state_output: bool,
+    pub parallel: bool,
+    pub exact: bool,
+}
+
+/// Is `code` exactly one expression (a guard)?
+fn check_guard(g: &str, what: &str) -> Result<(), String> {
+    let stmts = script::parse(g, what)?;
+    if !matches!(stmts.as_slice(), [s] if matches!(s.kind, numera_core::ast::StmtKind::Expr(_))) {
+        return Err(format!("{what} must be one expression, such as `speed > 10`"));
+    }
+    Ok(())
+}
+
+/// Does `code` mention the identifier `name`?
+fn mentions(code: &str, name: &str) -> bool {
+    let id = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    code.match_indices(name).any(|(i, _)| {
+        let before = code[..i].chars().next_back().is_none_or(|c| !id(c));
+        let after = code[i + name.len()..].chars().next().is_none_or(|c| !id(c));
+        before && after
+    })
+}
+
 impl ChartInfo {
     /// Check a `chart` block and lay it out.
     pub fn from_block(id: &str, kind: &BlockKind) -> Result<ChartInfo, String> {
-        let BlockKind::Chart { inputs, outputs, events, variables, params, states, transitions, initial, state_output, parallel, exact, .. } = kind else {
+        let BlockKind::Chart { inputs, outputs, sizes, events, variables, params, states, transitions, junctions, functions, initial, state_output, parallel, exact, .. } = kind else {
             return Err(format!("{id}: not a chart"));
         };
-        ChartInfo::new(id, inputs, outputs, events, variables, params, states, transitions, initial, *state_output, *parallel, *exact)
+        ChartInfo::new(
+            id,
+            &ChartDef {
+                inputs,
+                outputs,
+                sizes,
+                events,
+                variables,
+                params,
+                states,
+                transitions,
+                junctions,
+                functions,
+                initial,
+                state_output: *state_output,
+                parallel: *parallel,
+                exact: *exact,
+            },
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        id: &str,
-        inputs: &[String],
-        outputs: &[String],
-        events: &[ChartEvent],
-        variables: &BTreeMap<String, f64>,
-        params: &BTreeMap<String, f64>,
-        states: &[ChartState],
-        transitions: &[Transition],
-        initial: &Option<String>,
-        state_output: bool,
-        top_parallel: bool,
-        exact: bool,
-    ) -> Result<ChartInfo, String> {
+    pub fn new(id: &str, d: &ChartDef) -> Result<ChartInfo, String> {
+        let (inputs, outputs, events, states, transitions) = (d.inputs, d.outputs, d.events, d.states, d.transitions);
         let e = |m: String| format!("{id}: {m}");
         script::check_names(&[
             ("input", inputs.iter().map(String::as_str).collect()),
             ("output", outputs.iter().map(String::as_str).collect()),
-            ("variable", variables.keys().map(String::as_str).collect()),
-            ("parameter", params.keys().map(String::as_str).collect()),
+            ("variable", d.variables.keys().map(String::as_str).collect()),
+            ("parameter", d.params.keys().map(String::as_str).collect()),
+            ("graphical function", d.functions.iter().map(|f| f.name.as_str()).collect()),
         ])
         .map_err(e)?;
+        for (n, &w) in d.sizes {
+            if !inputs.contains(n) && !outputs.contains(n) {
+                return Err(e(format!("`sizes` gives a width for `{n}`, which is not an input or an output")));
+            }
+            if w == 0 {
+                return Err(e(format!("the width of `{n}` must be at least 1")));
+            }
+        }
+        if let Some((n, _)) = d.variables.iter().chain(d.params.iter()).find(|(_, v)| v.is_empty()) {
+            return Err(e(format!("`{n}` must not be empty")));
+        }
+        let width = |n: &String| d.sizes.get(n).copied().unwrap_or(1);
         if states.is_empty() {
             return Err(e("a chart needs at least one state".into()));
         }
@@ -250,6 +357,11 @@ impl ChartInfo {
         for s in states {
             if s.name.trim().is_empty() || !names.insert(s.name.as_str()) {
                 return Err(e(format!("state names must be unique and not empty (`{}`)", s.name)));
+            }
+        }
+        for j in d.junctions {
+            if j.name.trim().is_empty() || !names.insert(j.name.as_str()) {
+                return Err(e(format!("junction names must be unique, not empty and not the name of a state (`{}`)", j.name)));
             }
         }
         let mut evnames = HashSet::new();
@@ -288,10 +400,10 @@ impl ChartInfo {
             children[parent[k]].push(k);
         }
         let mut par: Vec<bool> = states.iter().map(|s| s.parallel).collect();
-        par.push(top_parallel);
+        par.push(d.parallel);
         let mut init = vec![usize::MAX; n + 1];
         for c in 0..=n {
-            let want = if c == root { initial.as_deref() } else { states[c].initial.as_deref() }.filter(|s| !s.is_empty());
+            let want = if c == root { d.initial.as_deref() } else { states[c].initial.as_deref() }.filter(|s| !s.is_empty());
             init[c] = match want {
                 Some(nm) => {
                     let k = state_ix(nm)?;
@@ -315,10 +427,11 @@ impl ChartInfo {
         // events actions can send: hidden counter variables
         let sendable: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope != EventScope::Input).collect();
         let send_names: HashSet<&str> = sendable.iter().map(|&j| events[j].name.as_str()).collect();
+        let fn_names: HashSet<&str> = d.functions.iter().map(|f| f.name.as_str()).collect();
         // writable: outputs and variables; inputs and parameters are read-only
-        let readonly: HashSet<&str> = inputs.iter().chain(params.keys()).map(String::as_str).collect();
+        let readonly: HashSet<&str> = inputs.iter().chain(d.params.keys()).map(String::as_str).collect();
         let check_code = |code: &str, what: String| -> Result<String, String> {
-            let code = expand_sends(code, &send_names, &what).map_err(e)?;
+            let code = expand_sends(code, &send_names, &fn_names, &what).map_err(e)?;
             let stmts = script::parse(&code, &what).map_err(e)?;
             let mut asg = std::collections::BTreeSet::new();
             script::assigned(&stmts, &mut asg);
@@ -327,6 +440,11 @@ impl ChartInfo {
             }
             Ok(code)
         };
+        let check_guard_code = |g: &str, what: String| -> Result<String, String> {
+            let g = expand_sends(g, &HashSet::new(), &fn_names, &what).map_err(e)?;
+            check_guard(&g, &what).map_err(e)?;
+            Ok(g)
+        };
         let mut states = states.to_vec();
         for s in states.iter_mut() {
             let name = s.name.clone();
@@ -334,10 +452,93 @@ impl ChartInfo {
                 *a = check_code(a, format!("the {w} action of state `{name}`"))?;
             }
         }
-        let mut trans = Vec::new();
+        // the graphical functions
+        let mut funcs: Vec<GFn> = Vec::new();
+        for (fi, f) in d.functions.iter().enumerate() {
+            let fe = |m: String| e(format!("graphical function `{}`: {m}", f.name));
+            script::check_names(&[("input", f.inputs.iter().map(String::as_str).collect()), ("output", f.outputs.iter().map(String::as_str).collect())]).map_err(fe)?;
+            if f.outputs.is_empty() {
+                return Err(fe("it needs at least one output".into()));
+            }
+            if let Some(n) = f.inputs.iter().chain(&f.outputs).find(|n| d.params.contains_key(*n)) {
+                return Err(fe(format!("`{n}` is also the name of a chart parameter")));
+            }
+            if f.junctions.is_empty() {
+                return Err(fe("it needs at least one junction".into()));
+            }
+            let jn: Vec<String> = f.junctions.iter().map(|j| j.name.clone()).collect();
+            let mut seen = HashSet::new();
+            if let Some(dup) = jn.iter().find(|n| n.trim().is_empty() || !seen.insert(n.as_str())) {
+                return Err(fe(format!("junction names must be unique and not empty (`{dup}`)")));
+            }
+            let jix = |nm: &str| jn.iter().position(|j| j == nm).ok_or_else(|| fe(format!("no junction named `{nm}`")));
+            let start = match f.start.as_deref().filter(|s| !s.is_empty()) {
+                Some(s) => jix(s)?,
+                None => 0,
+            };
+            // it calls only the functions listed before it
+            let callable: HashSet<&str> = d.functions[..fi].iter().map(|g| g.name.as_str()).collect();
+            let finputs: HashSet<&str> = f.inputs.iter().chain(d.params.keys()).map(String::as_str).collect();
+            let mut segs = vec![Vec::new(); jn.len()];
+            for (k, t) in f.transitions.iter().enumerate() {
+                let what = format!("graphical function `{}`, transition {} ({} → {})", f.name, k + 1, t.from, t.to);
+                if t.event.as_deref().is_some_and(|s| !s.trim().is_empty()) || t.after.is_some() || t.every.is_some() {
+                    return Err(e(format!("{what}: only a guard and an action (no event, after or every) in a graphical function")));
+                }
+                let code_of = |c: &str, w: &str| -> Result<String, String> {
+                    if let Some(g) = d.functions.iter().skip(fi).find(|g| mentions(c, &g.name)) {
+                        return Err(e(format!("the {w} of {what} calls `{}`: a graphical function calls only the functions listed before it", g.name)));
+                    }
+                    expand_sends(c, &HashSet::new(), &callable, &format!("the {w} of {what}")).map_err(e)
+                };
+                let guard = match t.guard.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+                    Some(g) => {
+                        let g = code_of(g, "guard")?;
+                        check_guard(&g, &format!("the guard of {what}")).map_err(e)?;
+                        Some(g)
+                    }
+                    None => None,
+                };
+                let action = code_of(t.action.as_deref().unwrap_or(""), "action")?;
+                let stmts = script::parse(&action, &format!("the action of {what}")).map_err(e)?;
+                let mut asg = std::collections::BTreeSet::new();
+                script::assigned(&stmts, &mut asg);
+                if let Some(n) = asg.iter().find(|n| finputs.contains(n.as_str()) || n.as_str() == "t") {
+                    return Err(e(format!("the action of {what} assigns to `{n}`, which is an input of the function or a parameter")));
+                }
+                if let Some(n) = asg.iter().find(|n| readonly.contains(n.as_str()) || d.variables.contains_key(*n) || outputs.contains(n)) {
+                    if !f.outputs.contains(n) && !f.inputs.contains(n) {
+                        return Err(e(format!("the action of {what} assigns to `{n}`: a graphical function sees only its own inputs, outputs and local variables, and the chart's parameters")));
+                    }
+                }
+                segs[jix(&t.from)?].push((guard, action, jix(&t.to)?));
+            }
+            funcs.push(GFn { name: f.name.clone(), inputs: f.inputs.clone(), outputs: f.outputs.clone(), junctions: jn, start, segs });
+        }
+        // nodes: the states, then the junctions (index n + 1 + j)
+        let jn: Vec<&str> = d.junctions.iter().map(|j| j.name.as_str()).collect();
+        let node_ix = |nm: &str| -> Result<usize, String> {
+            if let Some(k) = states.iter().position(|s| s.name == nm) {
+                return Ok(k);
+            }
+            let what = if jn.is_empty() { "state" } else { "state or junction" };
+            jn.iter().position(|j| *j == nm).map(|j| n + 1 + j).ok_or_else(|| e(format!("no {what} named `{nm}`")))
+        };
+        let node_name = |k: usize| if k < n { states[k].name.clone() } else { jn[k - n - 1].to_string() };
+        // the segments, checked
+        struct Seg {
+            from: usize,
+            to: usize,
+            event: Option<usize>,
+            guard: Option<String>,
+            action: String,
+            slot: Option<usize>,
+        }
+        let mut segs = Vec::new();
         let mut n_every = 0;
         for (j, t) in transitions.iter().enumerate() {
             let what = format!("transition {} ({} → {})", j + 1, t.from, t.to);
+            let (from, to) = (node_ix(&t.from)?, node_ix(&t.to)?);
             let event = match t.event.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(nm) => {
                     let k = events.iter().position(|ev| ev.name == nm).ok_or_else(|| e(format!("{what}: no event named `{nm}`")))?;
@@ -355,19 +556,58 @@ impl ChartInfo {
                     }
                 }
             }
-            let guard = t.guard.as_deref().map(str::trim).filter(|g| !g.is_empty()).map(String::from);
-            if let Some(g) = &guard {
-                let stmts = script::parse(g, &format!("the guard of {what}")).map_err(e)?;
-                if !matches!(stmts.as_slice(), [s] if matches!(s.kind, numera_core::ast::StmtKind::Expr(_))) {
-                    return Err(e(format!("the guard of {what} must be one expression, such as `speed > 10`")));
-                }
+            if from > n && (event.is_some() || t.after.is_some() || t.every.is_some()) {
+                return Err(e(format!("{what}: a segment leaving a junction has only a guard and an action (the event, after or every go on the segment leaving the state)")));
             }
+            let guard = match t.guard.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+                Some(g) => Some(check_guard_code(g, format!("the guard of {what}"))?),
+                None => None,
+            };
             let action = check_code(t.action.as_deref().unwrap_or(""), format!("the action of {what}"))?;
             let slot = t.every.map(|_| {
                 n_every += 1;
                 n_every - 1
             });
-            let (from, to) = (state_ix(&t.from)?, state_ix(&t.to)?);
+            segs.push(Seg { from, to, event, guard, action, slot });
+        }
+        // the paths from each state through junctions to a state, depth first
+        let mut paths: Vec<Vec<usize>> = Vec::new();
+        fn walk(segs: &[Seg], n: usize, path: &mut Vec<usize>, paths: &mut Vec<Vec<usize>>, name: &dyn Fn(usize) -> String) -> Result<(), String> {
+            let last = segs[*path.last().unwrap()].to;
+            if last < n {
+                paths.push(path.clone());
+                return if paths.len() > MAX_PATHS { Err(format!("more than {MAX_PATHS} paths through junctions")) } else { Ok(()) };
+            }
+            if path.iter().any(|&p| segs[p].from == last) {
+                return Err(format!("the transitions loop through the junction `{}` (loops are allowed only in graphical functions)", name(last)));
+            }
+            let out: Vec<usize> = (0..segs.len()).filter(|&k| segs[k].from == last).collect();
+            if out.is_empty() {
+                return Err(format!("no transition leaves the junction `{}`", name(last)));
+            }
+            for k in out {
+                path.push(k);
+                walk(segs, n, path, paths, name)?;
+                path.pop();
+            }
+            Ok(())
+        }
+        for (j, sg) in segs.iter().enumerate() {
+            if sg.from < n {
+                walk(&segs, n, &mut vec![j], &mut paths, &node_name).map_err(e)?;
+            }
+        }
+        let mut trans = Vec::new();
+        for p in paths {
+            let first = &segs[p[0]];
+            let (from, to) = (first.from, segs[*p.last().unwrap()].to);
+            let label = if p.len() == 1 {
+                format!("transition {} ({} → {})", p[0] + 1, states[from].name, states[to].name)
+            } else {
+                let nums: Vec<String> = p.iter().map(|k| (k + 1).to_string()).collect();
+                let via: Vec<String> = std::iter::once(from).chain(p.iter().map(|&k| segs[k].to)).map(node_name).collect();
+                format!("transitions {} ({})", nums.join(", "), via.join(" → "))
+            };
             // closest common parent: the deepest proper ancestor of both
             let af = ancestors(from);
             let at = ancestors(to);
@@ -376,15 +616,17 @@ impl ChartInfo {
             let ti = at.iter().position(|&a| parent_of(&parent, a, root) == lca).unwrap();
             let path: Vec<usize> = at[..=ti].iter().rev().copied().collect();
             if par[lca] && exit != path[0] {
-                return Err(e(format!("{what} goes between parallel states, which are active together")));
+                return Err(e(format!("{label} goes between parallel states, which are active together")));
             }
-            let internal = t.every.is_some() && from == to;
-            trans.push(Tr { from, to, event, after: t.after, every: t.every, slot, guard, action, exit, path, internal });
+            let internal = first.slot.is_some() && from == to && p.len() == 1;
+            let guards = p.iter().filter_map(|&k| segs[k].guard.clone()).collect();
+            let action = p.iter().map(|&k| segs[k].action.as_str()).filter(|a| !a.trim().is_empty()).collect::<Vec<_>>().join("\n");
+            trans.push(Tr { from, to, event: first.event, after: transitions[p[0]].after, every: transitions[p[0]].every, slot: first.slot, guards, action, label, exit, path, internal });
         }
         let in_events: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope == EventScope::Input).collect();
         let out_events: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope == EventScope::Output).collect();
         let mut triggers = Vec::new();
-        if exact {
+        if d.exact {
             for (port, &j) in in_events.iter().enumerate() {
                 if let Some(dir) = events[j].trigger.edge() {
                     triggers.push(Trigger::Event { port, dir });
@@ -392,7 +634,7 @@ impl ChartInfo {
             }
             for (j, t) in trans.iter().enumerate() {
                 if t.event.is_none() {
-                    if t.guard.is_some() {
+                    if !t.guards.is_empty() {
                         triggers.push(Trigger::Guard(j));
                     }
                     if t.after.is_some() || t.every.is_some() {
@@ -403,9 +645,12 @@ impl ChartInfo {
         }
         Ok(ChartInfo {
             inputs: inputs.to_vec(),
+            in_w: inputs.iter().map(width).collect(),
             outputs: outputs.to_vec(),
-            vars: variables.iter().map(|(k, v)| (k.clone(), *v)).collect(),
-            params: params.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+            out_w: outputs.iter().map(width).collect(),
+            vars: d.variables.iter().map(|(k, v)| (k.clone(), v.as_slice().to_vec())).collect(),
+            params: d.params.iter().map(|(k, v)| (k.clone(), v.as_slice().to_vec())).collect(),
+            funcs,
             events: events.to_vec(),
             in_events,
             out_events,
@@ -418,8 +663,8 @@ impl ChartInfo {
             initial: init,
             trans,
             n_every,
-            state_output,
-            exact,
+            state_output: d.state_output,
+            exact: d.exact,
             triggers,
         })
     }
@@ -444,11 +689,21 @@ impl ChartInfo {
     pub fn off_counter(&self, j: usize) -> usize {
         2 + 3 * self.states.len() + j
     }
+    /// First element of variable `j`.
     pub fn off_var(&self, j: usize) -> usize {
-        self.off_counter(self.n_every) + j
+        self.off_counter(self.n_every) + self.vars[..j].iter().map(|(_, v)| v.len()).sum::<usize>()
     }
+    /// First element of output `j`.
     pub fn off_out(&self, j: usize) -> usize {
-        self.off_var(self.vars.len()) + j
+        self.off_var(self.vars.len()) + self.out_w[..j].iter().sum::<usize>()
+    }
+    /// First element of input `j` in the inputs, one after the other.
+    pub fn off_in(&self, j: usize) -> usize {
+        self.in_w[..j].iter().sum()
+    }
+    /// Number of input elements.
+    pub fn n_in(&self) -> usize {
+        self.in_w.iter().sum()
     }
     /// Previous value of input event `j` (index among the input events).
     pub fn off_prev(&self, j: usize) -> usize {
@@ -466,7 +721,8 @@ impl ChartInfo {
             s[self.off_hist(c)] = -1.0;
         }
         for (j, (_, v)) in self.vars.iter().enumerate() {
-            s[self.off_var(j)] = *v;
+            let o = self.off_var(j);
+            s[o..o + v.len()].copy_from_slice(v);
         }
         for j in 0..self.in_events.len() {
             s[self.off_prev(j)] = f64::NAN;
@@ -501,9 +757,17 @@ impl ChartInfo {
         }
         if c == self.root() { 0.0 } else { (c + 1) as f64 }
     }
-    /// Values of the output ports: the outputs, the output event counts, the state number.
+    /// Width of each output port: the outputs, the output events, the state number.
+    pub fn port_widths(&self) -> Vec<usize> {
+        let mut w = self.out_w.clone();
+        w.extend(std::iter::repeat_n(1, self.out_events.len() + self.state_output as usize));
+        w
+    }
+    /// Values of the output ports, one after the other: the outputs, the output event counts,
+    /// the state number.
     pub fn port_values(&self, st: &[f64]) -> Vec<f64> {
-        let mut v: Vec<f64> = (0..self.outputs.len()).map(|j| st[self.off_out(j)]).collect();
+        let o = self.off_out(0);
+        let mut v: Vec<f64> = st[o..o + self.out_w.iter().sum::<usize>()].to_vec();
         v.extend((0..self.out_events.len()).map(|j| st[self.off_sent(j)]));
         if self.state_output {
             v.push(self.state_number(st));
@@ -590,8 +854,61 @@ pub struct ChartFns {
     guard: Vec<Option<String>>,
 }
 
+/// Numera code that sets `nm__g` to the guards, all true (1) or not: each is evaluated only
+/// when the ones before it hold, and NaN counts as false.
+fn guard_code(guards: &[String]) -> String {
+    let mut code = String::from("nm__g = 1;\n");
+    for (k, g) in guards.iter().enumerate() {
+        let indent = "  ".repeat(k);
+        let _ = writeln!(code, "{indent}nm__g = ({g});\n{indent}if nm__g == nm__g && nm__g ~= 0");
+    }
+    let last = "  ".repeat(guards.len());
+    let _ = writeln!(code, "{last}nm__g = 1;");
+    for k in (0..guards.len()).rev() {
+        let indent = "  ".repeat(k);
+        let _ = writeln!(code, "{indent}else\n{indent}  nm__g = 0;\n{indent}end");
+    }
+    code
+}
+
+/// The body of graphical function f in Numera: a loop over its junctions.
+fn function_code(f: &GFn, params: &[(String, Vec<f64>)]) -> String {
+    let mut c = String::new();
+    for o in &f.outputs {
+        let _ = writeln!(c, "{o} = 0;");
+    }
+    for (p, v) in params {
+        let vals: Vec<String> = v.iter().map(|x| format!("{x:?}")).collect();
+        let _ = writeln!(c, "{p} = [{}];", vals.join("; ").replace("inf", "Inf"));
+    }
+    let _ = writeln!(c, "nm__j = {}; nm__n = 0;\nwhile nm__j > 0", f.start + 1);
+    let _ = writeln!(c, "  nm__n = nm__n + 1;\n  if nm__n > {MAX_FN_STEPS}");
+    let _ = writeln!(c, "    error('the graphical function `{}` passed more than {MAX_FN_STEPS} junctions in one call; does its flow loop forever?');\n  end", f.name);
+    let _ = writeln!(c, "  nm__k = 0;");
+    for (j, segs) in f.segs.iter().enumerate() {
+        let _ = writeln!(c, "  {} nm__j == {}", if j == 0 { "if" } else { "elseif" }, j + 1);
+        for (g, a, to) in segs {
+            let _ = writeln!(c, "    if nm__k == 0\n      nm__g = {};", g.as_deref().map_or("1".to_string(), |g| format!("({g})")));
+            let _ = writeln!(c, "      if nm__g == nm__g && nm__g ~= 0\n{a}\n        nm__k = {};\n      end\n    end", to + 1);
+        }
+    }
+    if !f.segs.is_empty() {
+        let _ = writeln!(c, "  end");
+    }
+    let _ = writeln!(c, "  nm__j = nm__k;\nend");
+    c
+}
+
 impl ChartFns {
     pub fn define(info: &ChartInfo, host: &mut Host) -> Result<ChartFns, String> {
+        // the graphical functions, under names unique to this chart
+        let prefix = format!("nm__fn{}_", host.next_id());
+        let uniq = |code: &str| code.replace("nm__fn_", &prefix);
+        for f in &info.funcs {
+            let ins: Vec<&str> = f.inputs.iter().map(String::as_str).collect();
+            let outs: Vec<&str> = f.outputs.iter().map(String::as_str).collect();
+            host.define_named(&format!("{prefix}{}", f.name), &ins, &outs, &uniq(&function_code(f, &info.params))).map_err(|m| format!("graphical function `{}`: {m}", f.name))?;
+        }
         let args = info.arg_names();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let outs = info.writable();
@@ -600,6 +917,7 @@ impl ChartFns {
             if code.trim().is_empty() {
                 return Ok(None);
             }
+            let code = uniq(code);
             // a function needs an output even when the chart has none
             let (outs, body) = if outs.is_empty() { (vec!["nm__none"], format!("nm__none = 0;\n{code}")) } else { (outs.clone(), code.to_string()) };
             host.define(&args, &outs, &body).map(Some)
@@ -614,9 +932,10 @@ impl ChartFns {
             f.action.push(act(&t.action)?);
         }
         for t in &info.trans {
-            f.guard.push(match &t.guard {
-                Some(g) => Some(host.define(&args, &["nm__g"], &format!("nm__g = {g};"))?),
-                None => None,
+            f.guard.push(match t.guards.as_slice() {
+                [] => None,
+                [g] => Some(host.define(&args, &["nm__g"], &uniq(&format!("nm__g = {g};")))?),
+                gs => Some(host.define(&args, &["nm__g"], &uniq(&guard_code(gs)))?),
             });
         }
         Ok(f)
@@ -624,11 +943,11 @@ impl ChartFns {
 }
 
 fn action_args(info: &ChartInfo, st: &[f64], sent: &[f64], ins: &[f64], t: f64) -> Vec<Value> {
-    let mut args: Vec<Value> = ins.iter().map(|v| Value::scalar(*v)).collect();
-    args.extend((0..info.outputs.len()).map(|j| Value::scalar(st[info.off_out(j)])));
-    args.extend((0..info.vars.len()).map(|j| Value::scalar(st[info.off_var(j)])));
+    let mut args: Vec<Value> = (0..info.inputs.len()).map(|j| script::value_of(&ins[info.off_in(j)..info.off_in(j) + info.in_w[j]])).collect();
+    args.extend((0..info.outputs.len()).map(|j| script::value_of(&st[info.off_out(j)..info.off_out(j) + info.out_w[j]])));
+    args.extend((0..info.vars.len()).map(|j| script::value_of(&st[info.off_var(j)..info.off_var(j) + info.vars[j].1.len()])));
     args.extend(info.sendable.iter().map(|&j| Value::scalar(sent[j])));
-    args.extend(info.params.iter().map(|(_, v)| Value::scalar(*v)));
+    args.extend(info.params.iter().map(|(_, v)| script::value_of(v)));
     args.push(Value::scalar(t));
     args
 }
@@ -654,11 +973,13 @@ impl Exec<'_> {
         let n = info.outputs.len() + info.vars.len() + info.sendable.len();
         let out = self.host.call(name, action_args(info, self.st, &self.sent, self.ins, self.t), n)?;
         for j in 0..info.outputs.len() {
-            self.st[info.off_out(j)] = script::elements(&out[j], 1, &format!("output `{}`", info.outputs[j]))?[0];
+            let (o, w) = (info.off_out(j), info.out_w[j]);
+            self.st[o..o + w].copy_from_slice(&script::elements(&out[j], w, &format!("output `{}`", info.outputs[j]))?);
         }
         let no = info.outputs.len();
         for j in 0..info.vars.len() {
-            self.st[info.off_var(j)] = script::elements(&out[no + j], 1, &format!("variable `{}`", info.vars[j].0))?[0];
+            let (o, w) = (info.off_var(j), info.vars[j].1.len());
+            self.st[o..o + w].copy_from_slice(&script::elements(&out[no + j], w, &format!("variable `{}`", info.vars[j].0))?);
         }
         let nv = no + info.vars.len();
         for (m, &j) in info.sendable.iter().enumerate() {
@@ -721,7 +1042,7 @@ impl Exec<'_> {
         }
         if let Some(g) = &self.fns.guard[j] {
             let v = self.host.call(g, action_args(info, self.st, &self.sent, self.ins, self.t), 1)?;
-            let ok = script::elements(&v[0], 1, &format!("the guard of transition {}", j + 1))?[0];
+            let ok = script::elements(&v[0], 1, &format!("the guard of {}", tr.label))?[0];
             if ok == 0.0 || ok.is_nan() {
                 return Ok(false);
             }
@@ -864,8 +1185,154 @@ struct Emit<'a> {
     info: &'a ChartInfo,
     id: &'a str,
     known: HashSet<String>,
+    vectors: HashMap<String, usize>,
+    funcs: HashMap<String, CFunc>,
     /// Offset of the pending copy in `XD`.
     p: usize,
+}
+
+/// The C names of a chart's data: the known variables, the vectors among them and the
+/// graphical functions (C functions named `fprefix` + name).
+fn c_env(info: &ChartInfo, fprefix: &str) -> (HashSet<String>, HashMap<String, usize>, HashMap<String, CFunc>) {
+    let known: HashSet<String> = info.arg_names().into_iter().filter(|n| n != "t").collect();
+    let mut vectors = HashMap::new();
+    let data = info.inputs.iter().zip(info.in_w.iter().copied()).chain(info.outputs.iter().zip(info.out_w.iter().copied()));
+    for (n, w) in data.chain(info.vars.iter().chain(&info.params).map(|(n, v)| (n, v.len()))) {
+        if w > 1 {
+            vectors.insert(n.clone(), w);
+        }
+    }
+    let funcs = info.funcs.iter().map(|f| (fn_var(&f.name), CFunc { c_name: format!("{fprefix}{}", f.name), n_in: f.inputs.len(), n_out: f.outputs.len() })).collect();
+    (known, vectors, funcs)
+}
+
+/// C declarations of a chart's data at the start of its code: the inputs (`ins`, one C
+/// expression per element), the outputs and variables (from the chart state at `XD[base]`,
+/// constant with `read_only`), the sent-event counters and the parameters.
+fn c_decls(info: &ChartInfo, base: usize, ins: &[String], read_only: bool, pad: &str, s: &mut String) {
+    let w_ = if read_only { "const real_t" } else { "real_t" };
+    let decl = |s: &mut String, kind: &str, name: &str, vals: Vec<String>| {
+        if vals.len() == 1 {
+            let _ = writeln!(s, "{pad}{kind} v_{name} = {};", vals[0]);
+        } else {
+            let _ = writeln!(s, "{pad}{kind} v_{name}[{}] = {{{}}};", vals.len(), vals.join(", "));
+        }
+    };
+    for (j, name) in info.inputs.iter().enumerate() {
+        let o = info.off_in(j);
+        decl(s, "const real_t", name, ins[o..o + info.in_w[j]].to_vec());
+    }
+    for (j, name) in info.outputs.iter().enumerate() {
+        let o = base + info.off_out(j);
+        decl(s, w_, name, (o..o + info.out_w[j]).map(|k| format!("XD[{k}]")).collect());
+    }
+    for (j, (name, v)) in info.vars.iter().enumerate() {
+        let o = base + info.off_var(j);
+        decl(s, w_, name, (o..o + v.len()).map(|k| format!("XD[{k}]")).collect());
+    }
+    for &j in &info.sendable {
+        let _ = writeln!(s, "{pad}{w_} v_{} = 0.0;", sent_var(&info.events[j].name));
+    }
+    for (name, v) in &info.params {
+        decl(s, "const real_t", name, v.iter().map(|x| crate::codegen::c_num(*x)).collect());
+    }
+}
+
+/// The C condition that every guard of transition `t` holds (NaN counts as false).
+fn c_guards(t: &Tr, tr: &CTranslator, known: &HashSet<String>, what: &str) -> Result<Vec<String>, String> {
+    let mut conds = Vec::new();
+    for g in &t.guards {
+        let stmts = script::parse(g, "guard")?;
+        let numera_core::ast::StmtKind::Expr(e) = &stmts[0].kind else { unreachable!("checked by ChartInfo::new") };
+        let ge = tr.expr(e, known).map_err(|m| format!("{m} (guard of {what})"))?;
+        conds.push(format!("(nm_g = ({ge}), nm_g == nm_g && nm_g != 0.0)"));
+    }
+    Ok(conds)
+}
+
+/// C definitions of a chart's graphical functions (before the code that calls them):
+/// `static real_t <fprefix><name>(inputs…, real_t *output2, …)`.
+pub fn emit_c_functions(info: &ChartInfo, id: &str, fprefix: &str) -> Result<String, String> {
+    let mut s = String::new();
+    let (_, all_vectors, funcs) = c_env(info, fprefix);
+    // only the functions called (C compilers warn about unused static functions); a function
+    // calls only those before it, so one pass from the last decides
+    let calls = |code: &str, f: &GFn| mentions(code, &fn_var(&f.name));
+    let chart_code: Vec<&str> = info.states.iter().flat_map(|x| [x.entry.as_str(), x.during.as_str(), x.exit.as_str()]).chain(info.trans.iter().flat_map(|t| t.guards.iter().map(String::as_str).chain([t.action.as_str()]))).collect();
+    let mut used = vec![false; info.funcs.len()];
+    for k in (0..info.funcs.len()).rev() {
+        let f = &info.funcs[k];
+        used[k] = chart_code.iter().any(|c| calls(c, f))
+            || (k + 1..info.funcs.len()).any(|m| used[m] && info.funcs[m].segs.iter().flatten().any(|(g, a, _)| calls(a, f) || g.as_deref().is_some_and(|g| calls(g, f))));
+    }
+    for f in info.funcs.iter().zip(&used).filter(|(_, u)| **u).map(|(f, _)| f) {
+        let what = format!("{id}: graphical function `{}`", f.name);
+        let mut known: HashSet<String> = f.inputs.iter().chain(&f.outputs).cloned().collect();
+        let mut vectors = HashMap::new();
+        for (p, v) in &info.params {
+            known.insert(p.clone());
+            if v.len() > 1 {
+                vectors.insert(p.clone(), all_vectors[p]);
+            }
+        }
+        let mut locals = std::collections::BTreeSet::new();
+        let mut parsed = Vec::new();
+        for segs in &f.segs {
+            let mut ps = Vec::new();
+            for (g, a, to) in segs {
+                let stmts = script::parse(a, &what)?;
+                script::assigned(&stmts, &mut locals);
+                ps.push((g.clone(), stmts, *to));
+            }
+            parsed.push(ps);
+        }
+        let locals: Vec<String> = locals.into_iter().filter(|l| !known.contains(l)).collect();
+        for l in &locals {
+            script::check_name(l, "variable").map_err(|m| format!("{what}: {m}"))?;
+        }
+        known.extend(locals.iter().cloned());
+        let tr = CTranslator { known: &known, what: &what, vectors: &vectors, funcs: &funcs };
+        let mut args: Vec<String> = f.inputs.iter().map(|n| format!("real_t v_{n}")).collect();
+        args.extend((1..f.outputs.len()).map(|k| format!("real_t *nm_o{k}")));
+        let args = if args.is_empty() { "void".to_string() } else { args.join(", ") };
+        let _ = writeln!(s, "/* {id}: graphical function {} */\nstatic real_t {fprefix}{}({args})\n{{", f.name, f.name);
+        for n in f.outputs.iter().chain(&locals) {
+            let _ = writeln!(s, "    real_t v_{n} = 0.0; (void)v_{n};");
+        }
+        for (name, v) in &info.params {
+            if v.len() == 1 {
+                let _ = writeln!(s, "    const real_t v_{name} = {}; (void)v_{name};", crate::codegen::c_num(v[0]));
+            } else {
+                let vals: Vec<String> = v.iter().map(|x| crate::codegen::c_num(*x)).collect();
+                let _ = writeln!(s, "    const real_t v_{name}[{}] = {{{}}}; (void)v_{name};", v.len(), vals.join(", "));
+            }
+        }
+        let _ = writeln!(s, "    real_t nm_g = 0.0; long nm_n = 0; int nm_j = {}, nm_k = 0;\n    (void)nm_g;", f.start + 1);
+        let _ = writeln!(s, "    while (nm_j > 0 && nm_n < {MAX_FN_STEPS}L) {{\n        ++nm_n;\n        nm_k = 0;");
+        for (j, ps) in parsed.iter().enumerate() {
+            let _ = writeln!(s, "        {}if (nm_j == {}) {{", if j == 0 { "" } else { "else " }, j + 1);
+            for (g, stmts, to) in ps {
+                let cond = match g {
+                    Some(g) => {
+                        let gs = script::parse(g, &what)?;
+                        let numera_core::ast::StmtKind::Expr(e) = &gs[0].kind else { unreachable!("checked by ChartInfo::new") };
+                        format!(" && (nm_g = ({}), nm_g == nm_g && nm_g != 0.0)", tr.expr(e, &known)?)
+                    }
+                    None => String::new(),
+                };
+                let _ = writeln!(s, "            if (nm_k == 0{cond}) {{");
+                tr.stmts(stmts, &known, 4, &mut s)?;
+                let _ = writeln!(s, "                nm_k = {};\n            }}", to + 1);
+            }
+            let _ = writeln!(s, "        }}");
+        }
+        let _ = writeln!(s, "        nm_j = nm_k;\n    }}");
+        for (k, o) in f.outputs.iter().enumerate().skip(1) {
+            let _ = writeln!(s, "    if (nm_o{k}) *nm_o{k} = v_{o};");
+        }
+        let _ = writeln!(s, "    return v_{};\n}}\n", f.outputs[0]);
+    }
+    Ok(s)
 }
 
 impl Emit<'_> {
@@ -879,7 +1346,7 @@ impl Emit<'_> {
         let stmts = script::parse(code, what)?;
         let pad = "    ".repeat(ind);
         let _ = writeln!(s, "{pad}{{  /* {what} */");
-        CTranslator { known: &self.known, what: &format!("{}: {what}", self.id) }.block(&stmts, ind + 1, s)?;
+        CTranslator { known: &self.known, what: &format!("{}: {what}", self.id), vectors: &self.vectors, funcs: &self.funcs }.block(&stmts, ind + 1, s)?;
         let _ = writeln!(s, "{pad}}}");
         Ok(())
     }
@@ -919,7 +1386,7 @@ impl Emit<'_> {
         let pad = "    ".repeat(ind);
         let done = format!("d{st}");
         let _ = writeln!(s, "{pad}int {done} = 0;\n{pad}(void){done};");
-        let tr = CTranslator { known: &self.known, what: self.id };
+        let tr = CTranslator { known: &self.known, what: self.id, vectors: &self.vectors, funcs: &self.funcs };
         for (j, t) in info.trans.iter().enumerate() {
             if t.from != st {
                 continue;
@@ -935,13 +1402,9 @@ impl Emit<'_> {
             if let (Some(pd), Some(slot)) = (t.every, t.slot) {
                 conds.push(format!("{tin} >= (XD[{}] + 1.0) * {} - eps", p + info.off_counter(slot), crate::codegen::c_num(pd)));
             }
-            let what = format!("transition {} ({} -> {})", j + 1, self.name(t.from), self.name(t.to));
-            if let Some(g) = &t.guard {
-                let stmts = script::parse(g, "guard")?;
-                let numera_core::ast::StmtKind::Expr(e) = &stmts[0].kind else { unreachable!("checked by ChartInfo::new") };
-                let ge = tr.expr(e, &self.known).map_err(|m| format!("{m} (guard of {what})"))?;
-                conds.push(format!("(nm_g = ({ge}), nm_g == nm_g && nm_g != 0.0)"));
-            }
+            let _ = j;
+            let what = t.label.replace('→', "->");
+            conds.extend(c_guards(t, &tr, &self.known, &what)?);
             let _ = writeln!(s, "{pad}if ({}) {{  /* {what} */", conds.join(" && "));
             let pad2 = "    ".repeat(ind + 1);
             let _ = writeln!(s, "{pad2}{done} = 1;");
@@ -1059,35 +1522,23 @@ impl Emit<'_> {
 
 /// C for one chart execution. `base` is the offset of the chart state in `XD` (the
 /// committed copy; the pending copy follows), `ins`/`evs` the C expressions of the data
-/// inputs and input events, `fired` (exact charts) the C expression of whether input event
-/// j was located at this instant, and `outs` where the held outputs go (`H[...]`).
+/// input elements (one after the other) and input events, `fired` (exact charts) the C
+/// expression of whether input event j was located at this instant, `outs` where each
+/// output port's held values start in `H`, and `fprefix` the prefix of the C names of the
+/// graphical functions ([`emit_c_functions`]).
 #[allow(clippy::too_many_arguments)]
-pub fn emit_c(info: &ChartInfo, id: &str, base: usize, ins: &[String], evs: &[String], fired: &dyn Fn(usize) -> String, outs: &[String], indent: usize) -> Result<String, String> {
+pub fn emit_c(info: &ChartInfo, id: &str, base: usize, ins: &[String], evs: &[String], fired: &dyn Fn(usize) -> String, outs: &[usize], fprefix: &str, indent: usize) -> Result<String, String> {
     let pad = "    ".repeat(indent);
     let n = info.size();
     let p = base + n; // pending copy
     let mut s = String::new();
-    let known: HashSet<String> = info.arg_names().into_iter().filter(|n| n != "t").collect();
-    let em = Emit { info, id, known: known.clone(), p };
+    let (known, vectors, funcs) = c_env(info, fprefix);
+    let em = Emit { info, id, known: known.clone(), vectors, funcs, p };
     let _ = writeln!(s, "{pad}{{");
     let _ = writeln!(s, "{pad}    int j, nm_pass, nm_q[{MAX_EVENTS}], nm_qh = 0, nm_qn = 0;");
     let _ = writeln!(s, "{pad}    real_t nm_g = 0.0, nm_sn = 0.0;");
     let _ = writeln!(s, "{pad}    for (j = 0; j < {n}; ++j) XD[{p} + j] = XD[{base} + j];");
-    for (j, name) in info.inputs.iter().enumerate() {
-        let _ = writeln!(s, "{pad}    const real_t v_{name} = {};", ins[j]);
-    }
-    for (j, name) in info.outputs.iter().enumerate() {
-        let _ = writeln!(s, "{pad}    real_t v_{name} = XD[{}];", p + info.off_out(j));
-    }
-    for (j, (name, _)) in info.vars.iter().enumerate() {
-        let _ = writeln!(s, "{pad}    real_t v_{name} = XD[{}];", p + info.off_var(j));
-    }
-    for &j in &info.sendable {
-        let _ = writeln!(s, "{pad}    real_t v_{} = 0.0;", sent_var(&info.events[j].name));
-    }
-    for (name, v) in &info.params {
-        let _ = writeln!(s, "{pad}    const real_t v_{name} = {};", crate::codegen::c_num(*v));
-    }
+    c_decls(info, p, ins, false, &format!("{pad}    "), &mut s);
     for ev in &info.events {
         let _ = writeln!(s, "{pad}    int e_{} = 0;", ev.name);
     }
@@ -1146,11 +1597,18 @@ pub fn emit_c(info: &ChartInfo, id: &str, base: usize, ins: &[String], evs: &[St
     }
     let _ = writeln!(s, "{pad2}    (void)ev;\n{pad2}}}");
     let _ = writeln!(s, "{pad}    }}");
+    let store = |s: &mut String, name: &str, o: usize, w: usize| {
+        if w == 1 {
+            let _ = writeln!(s, "{pad}    XD[{o}] = v_{name};");
+        } else {
+            let _ = writeln!(s, "{pad}    for (j = 0; j < {w}; ++j) XD[{o} + j] = v_{name}[j];");
+        }
+    };
     for (j, name) in info.outputs.iter().enumerate() {
-        let _ = writeln!(s, "{pad}    XD[{}] = v_{name};", p + info.off_out(j));
+        store(&mut s, name, p + info.off_out(j), info.out_w[j]);
     }
-    for (j, (name, _)) in info.vars.iter().enumerate() {
-        let _ = writeln!(s, "{pad}    XD[{}] = v_{name};", p + info.off_var(j));
+    for (j, (name, v)) in info.vars.iter().enumerate() {
+        store(&mut s, name, p + info.off_var(j), v.len());
     }
     if info.state_output {
         let _ = writeln!(s, "{pad}    if (XD[{p}] != 0.0) {{");
@@ -1159,13 +1617,15 @@ pub fn emit_c(info: &ChartInfo, id: &str, base: usize, ins: &[String], evs: &[St
     }
     let no = info.outputs.len();
     let ne = info.out_events.len();
-    for (j, o) in outs.iter().enumerate() {
+    for (j, &o) in outs.iter().enumerate() {
         if j < no {
-            let _ = writeln!(s, "{pad}    {o} = XD[{}];", p + info.off_out(j));
+            for k in 0..info.out_w[j] {
+                let _ = writeln!(s, "{pad}    H[{}] = XD[{}];", o + k, p + info.off_out(j) + k);
+            }
         } else if j < no + ne {
-            let _ = writeln!(s, "{pad}    {o} = XD[{}];", p + info.off_sent(j - no));
+            let _ = writeln!(s, "{pad}    H[{o}] = XD[{}];", p + info.off_sent(j - no));
         } else {
-            let _ = writeln!(s, "{pad}    {o} = nm_sn;");
+            let _ = writeln!(s, "{pad}    H[{o}] = nm_sn;");
         }
     }
     let _ = writeln!(s, "{pad}}}");
@@ -1173,28 +1633,15 @@ pub fn emit_c(info: &ChartInfo, id: &str, base: usize, ins: &[String], evs: &[St
 }
 
 /// C that sets `z[n]` to the value of each trigger of an exact chart, from the committed
-/// chart state at `base`, the data inputs `ins` and the event signals `evs`.
-pub fn emit_c_triggers(info: &ChartInfo, id: &str, base: usize, ins: &[String], evs: &[String], z: &str, indent: usize) -> Result<String, String> {
+/// chart state at `base`, the data input elements `ins` and the event signals `evs`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_c_triggers(info: &ChartInfo, id: &str, base: usize, ins: &[String], evs: &[String], z: &str, fprefix: &str, indent: usize) -> Result<String, String> {
     let pad = "    ".repeat(indent);
     let mut s = String::new();
-    let known: HashSet<String> = info.arg_names().into_iter().filter(|n| n != "t").collect();
-    let tr = CTranslator { known: &known, what: id };
+    let (known, vectors, funcs) = c_env(info, fprefix);
+    let tr = CTranslator { known: &known, what: id, vectors: &vectors, funcs: &funcs };
     let _ = writeln!(s, "{pad}{{");
-    for (j, name) in info.inputs.iter().enumerate() {
-        let _ = writeln!(s, "{pad}    const real_t v_{name} = {};", ins[j]);
-    }
-    for (j, name) in info.outputs.iter().enumerate() {
-        let _ = writeln!(s, "{pad}    const real_t v_{name} = XD[{}];", base + info.off_out(j));
-    }
-    for (j, (name, _)) in info.vars.iter().enumerate() {
-        let _ = writeln!(s, "{pad}    const real_t v_{name} = XD[{}];", base + info.off_var(j));
-    }
-    for &j in &info.sendable {
-        let _ = writeln!(s, "{pad}    const real_t v_{} = 0.0;", sent_var(&info.events[j].name));
-    }
-    for (name, v) in &info.params {
-        let _ = writeln!(s, "{pad}    const real_t v_{name} = {};", crate::codegen::c_num(*v));
-    }
+    c_decls(info, base, ins, true, &format!("{pad}    "), &mut s);
     let voids: String = known.iter().map(|n| format!("(void)v_{n}; ")).collect();
     let _ = writeln!(s, "{pad}    real_t nm_g = 0.0;\n{pad}    (void)nm_g; {voids}");
     let on = |k: usize| format!("XD[{base}] != 0.0 && XD[{}] != 0.0", base + info.off_active(k));
@@ -1203,10 +1650,8 @@ pub fn emit_c_triggers(info: &ChartInfo, id: &str, base: usize, ins: &[String], 
             Trigger::Event { port, .. } => evs[port].clone(),
             Trigger::Guard(j) => {
                 let t = &info.trans[j];
-                let stmts = script::parse(t.guard.as_deref().unwrap_or("0"), "guard")?;
-                let numera_core::ast::StmtKind::Expr(e) = &stmts[0].kind else { unreachable!("checked by ChartInfo::new") };
-                let ge = tr.expr(e, &known)?;
-                format!("({}) ? ((nm_g = ({ge}), nm_g == nm_g && nm_g != 0.0) ? 1.0 : -1.0) : -1.0", on(t.from))
+                let conds = c_guards(t, &tr, &known, &t.label.replace('→', "->"))?;
+                format!("({}) ? (({}) ? 1.0 : -1.0) : -1.0", on(t.from), conds.join(" && "))
             }
             Trigger::Timer(j) => {
                 let t = &info.trans[j];

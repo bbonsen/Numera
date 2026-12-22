@@ -21,6 +21,7 @@ mod pdepe;
 pub mod realtime;
 pub mod script;
 pub mod lookup;
+pub mod rate;
 pub mod sources;
 
 pub use codegen::{generate, generate_c, GeneratedCode};
@@ -336,7 +337,7 @@ const TEXT_KEYS: &[&str] = &[
     "distribution", "control", "trigger", "conditions", "names", "select", "signal", "side",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
-const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes", "links", "format_version"];
+const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "junctions", "functions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes", "links", "format_version"];
 
 /// Turn a model as written (JSON) into a [`Model`]:
 ///

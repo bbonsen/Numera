@@ -330,6 +330,8 @@
     serial_receive: path("M3 5h11M3 9.5h8M3 14h11M3 18.5h6M22 12h-6M19 9l-3 3 3 3"),
     serial_transmit: path("M3 5h11M3 9.5h8M3 14h11M3 18.5h6M16 12h6M19 9l3 3-3 3"),
     state: '<rect x="3" y="6" width="18" height="12" rx="4"/>',
+    junction: '<circle class="solid" cx="12" cy="12" r="3.5"/>' + path("M2 12h6M15 10l6-5M15 14l6 5"),
+    gfunction: '<rect x="2.5" y="5" width="19" height="14" rx="1.5"/>' + label("f()", 15.5, 9),
     i2c_read: label("I²C", 9.5, 8) + path("M3 14h18M3 18.5h18M12 21.5v-2"),
     i2c_write: label("I²C", 9.5, 8) + path("M3 14h18M3 18.5h18M12 21.5v-2"),
     spi_read: label("SPI", 9.5, 8) + path("M3 13h18M3 16.5h18M3 20h18"),
@@ -881,17 +883,28 @@
   const vertical = (b) => rotOf(b) % 180 !== 0;
   const isTri = (b) => b.type === "gain" && b.shape === "triangle";
   const DEFAULT_W = { led: 60, library_block: 140, if: 110, bus_selector: 110 };
+  // Ports sit on the grid (GRID, 10): blocks are placed so that their first port is on a grid
+  // point (snapPos), every port of a block is a whole number of grid steps from it, and sizes
+  // are whole grid steps; sizes not set by hand are whole steps of 20 so that ports are centred.
+  const GRID = PH.GRID;
+  const up20 = (v) => Math.ceil(v / 20) * 20, upGrid = (v) => Math.ceil(v / GRID) * GRID;
   const portsLen = (b) => 20 * Math.max(nInputs(b) - ctlPorts(b).length + cportsOn(b, "left").length, nOutputs(b) + cportsOn(b, "right").length) + 14;
-  const minH = (b) => Math.max(b.type === "library_block" ? 64 : ctlPorts(b).length ? 56 : 46, (vertical(b) ? 0 : portsLen(b)) + headerH(b));
-  const minW = (b) => Math.max(MIN_W, vertical(b) ? portsLen(b) : 0);
+  const minH = (b) => up20(Math.max(b.type === "library_block" ? 64 : ctlPorts(b).length ? 56 : 40, (vertical(b) ? 0 : portsLen(b)) + headerH(b)));
+  const minW = (b) => up20(Math.max(MIN_W, vertical(b) ? portsLen(b) : 0));
+  /** Where the k-th of n ports goes along an edge of length `len` that starts at `from`: 20 or a
+   * multiple of 20 apart, centred, on a whole grid step from the corner. */
+  function gridAlong(len, from, k, n) {
+    const room = len - from, pitch = 20 * Math.max(1, Math.floor(room / (Math.max(1, n) * 20)));
+    return Math.round((from + (room - pitch * (n - 1)) / 2) / GRID) * GRID + pitch * k;
+  }
   // Sum, Gain and Product can be drawn round (`shape: "circle"`): a round block takes its
   // second and third inputs on its bottom and top (`second_in: "top"` swaps them)
   const ROUNDABLE = new Set(["sum", "gain", "product"]);
   const isRound = (b) => ROUNDABLE.has(b.type) && b.shape === "circle" && nInputs(b) <= 3;
-  const roundD = (b) => Math.max(32, Math.min(b.size?.[0] ?? 44, b.size?.[1] ?? 44));
-  const blockW = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[0] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(36, b.size?.[0] ?? 56) : Math.max(minW(b), b.size?.[0] ?? DEFAULT_W[b.type] ?? W));
-  const blockH = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[1] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(36, b.size?.[1] ?? 50) : Math.max(minH(b), b.size?.[1] ?? 0));
-  const portY = (b, k, n) => headerH(b) + ((blockH(b) - headerH(b)) * (k + 0.5)) / Math.max(1, n);
+  // (round blocks and triangles: whole steps of 20, so that their middle is on the grid)
+  const roundD = (b) => Math.max(40, Math.round(Math.min(b.size?.[0] ?? 40, b.size?.[1] ?? 40) / 20) * 20);
+  const blockW = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[0] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(40, up20(b.size?.[0] ?? 60)) : Math.max(minW(b), b.size?.[0] ? upGrid(b.size[0]) : up20(DEFAULT_W[b.type] ?? W)));
+  const blockH = (b) => (isComp(b) ? PH.turnedSize(symOf(b), PH.rotOf(b))[1] : isRound(b) ? roundD(b) : isTri(b) ? Math.max(40, up20(b.size?.[1] ?? 40)) : Math.max(minH(b), b.size?.[1] ? upGrid(b.size[1]) : 0));
   const roundSide = (b, k) => (k === 0 ? "left" : (k === 1) === (b.second_in !== "top") ? "bottom" : "top");
   // a quarter turn clockwise: left → top → right → bottom → left
   const ROT_SIDE = { left: ["left", "top", "right", "bottom"], top: ["top", "right", "bottom", "left"], right: ["right", "bottom", "left", "top"], bottom: ["bottom", "left", "top", "right"] };
@@ -907,15 +920,45 @@
     const n = nd + cportsOn(b, dir === "in" ? "left" : "right").length, slot = phys ? nd + k : k;
     // the side before turning, and the place along it (0 … 1: top to bottom, left to right)
     let side = dir === "in" ? "left" : "right";
-    let f = vertical(b) ? (slot + 0.5) / Math.max(1, n) : portY(b, slot, n) / h;
+    let f = vertical(b) ? gridAlong(w, 0, slot, n) / w : gridAlong(h, headerH(b), slot, n) / h;
     // the control ports of a conditional subsystem sit on its top edge
-    if (!phys && k >= nd) { side = "top"; f = (k - nd + 1) / (nc + 1); }
+    if (!phys && k >= nd) { side = "top"; f = gridAlong(w, 0, k - nd, nc) / w; }
     if (isRound(b) || isTri(b)) f = 0.5;
     if (dir === "in" && isRound(b)) side = roundSide(b, k);
     side = ROT_SIDE[side][rotOf(b) / 90];
     return [side === "left" ? 0 : side === "right" ? w : f * w, side === "top" ? 0 : side === "bottom" ? h : f * h, side];
   }
   const inXY = (b, k) => portAt(b, "in", k);
+  /** A block's first port in its own frame (signal or physical), or null. */
+  function firstPort(b) {
+    if (isComp(b)) {
+      if (!comp(b)) return null;
+      const s = symOf(b), p = PH.symbolPorts(s)[0];
+      return p ? PH.turnPort(s, PH.rotOf(b), p) : null;
+    }
+    if (nInputs(b)) return portAt(b, "in", 0);
+    if (nOutputs(b)) return portAt(b, "out", 0);
+    const pp = pportsOf(b, diagram())[0];
+    return pp ? pportAt(b, pp.name) : null;
+  }
+  /** The place nearest (x, y) for block b where its ports are on grid points. */
+  function snapPos(b, x, y) {
+    const p = firstPort(b), m = (v) => ((v % GRID) + GRID) % GRID;
+    const [ox, oy] = p ? [m(p[0]), m(p[1])] : [0, 0];
+    return [Math.round((x + ox) / GRID) * GRID - ox, Math.round((y + oy) / GRID) * GRID - oy];
+  }
+  /**
+   * Put the blocks of a diagram with their ports on the grid. Blocks placed before the ports
+   * were (a model from 0.6 or older) move by a few units once, when the diagram is shown;
+   * components wait for the catalog (their ports come from it).
+   */
+  function snapBlocks(d) {
+    for (const b of d.blocks) {
+      if (!Array.isArray(b.pos) || (isComp(b) && !comp(b))) continue;
+      const p = snapPos(b, b.pos[0], b.pos[1]);
+      if (p[0] !== b.pos[0] || p[1] !== b.pos[1]) b.pos = p;
+    }
+  }
   const inPort = (b, k) => { const [x, y] = portAt(b, "in", k); return [b.pos[0] + x, b.pos[1] + y]; };
   const outPort = (b, k) => { const [x, y] = portAt(b, "out", k); return [b.pos[0] + x, b.pos[1] + y]; };
 
@@ -1094,6 +1137,19 @@
       const [x, y] = toDiagram(r.left + r.width / 2, r.top + r.height / 2);
       addState(x - SW / 2, y - SH / 2);
     });
+    for (const [kind, label, title, add] of [
+      ["@junction", "Junction", "Add a junction: a point where transitions branch (or a step of a graphical function)", (x, y) => addJunction(x, y)],
+      ["@function", "Function", "Add a graphical function: a flow of junctions that actions and guards call by name", (x, y) => addFunction(x - FW / 2, y - FH / 2)],
+    ]) {
+      const b = el("button", { class: "item", title: `${title} (or drag it onto the canvas)`, draggable: "true", "data-chart-tool": kind }, cpal);
+      b.innerHTML = `${iconSvg(kind === "@junction" ? "junction" : "gfunction")}<span>${label}</span>`;
+      b.addEventListener("dragstart", (e) => { e.dataTransfer.setData("application/x-numera-block", kind); e.dataTransfer.effectAllowed = "copy"; });
+      b.addEventListener("click", () => {
+        const r = svg().getBoundingClientRect();
+        const [x, y] = toDiagram(r.left + r.width / 2, r.top + r.height / 2);
+        add(x, y);
+      });
+    }
     el("div", { class: "hint" }, cpal, "Drag a state's dot onto another state to connect them.");
     const pal = el("div", { class: "pal-blocks" }, palRoot);
     const find = el("input", { class: "find", type: "search", placeholder: "Find a block", "aria-label": "Find a block", spellcheck: "false", autocomplete: "off" }, pal);
@@ -1200,6 +1256,8 @@
       e.preventDefault();
       const [x, y] = toDiagram(e.clientX, e.clientY);
       if (type === "@state") { if (st.chart) addState(x - SW / 2, y - SH / 2); return; }
+      if (type === "@junction") { if (st.chart) addJunction(x, y); return; }
+      if (type === "@function") { if (st.chart) addFunction(x - FW / 2, y - FH / 2); return; }
       if (st.chart) return;
       if (type === "@note") return addNote(x, y);
       addBlock(type, x - W / 2, y - 23);
@@ -1238,10 +1296,10 @@
   function fit() {
     const d = diagram();
     const r = svg().getBoundingClientRect();
-    const c = chartBlock();
-    const items = c ? c.states || [] : d.blocks;
+    const c = chartView();
+    const boxes = c ? [...nodeBoxes(c).values(), ...(c.functions || []).filter((f) => f.pos).map(fnBox)] : [];
+    const items = c ? boxes : d.blocks;
     if (!items.length || !r.width) { st.view = { x: 40, y: 30, s: 1 }; renderView(); return; }
-    const boxes = c ? [...chartBoxes(c).values()] : [];
     // text labels count too (their size as renderNotes draws them)
     const notes = c ? [] : (d.notes || []).map((n) => {
       const px = NOTE_PX[n.size || ""] ?? 13, lines = String(n.text || "").split("\n");
@@ -1302,11 +1360,13 @@
   function renderCrumbs() {
     const nav = st.root.querySelector(".me-crumbs");
     nav.innerHTML = "";
-    const names = [st.model.name || "model", ...st.stack, ...(st.chart ? [`${st.chart} (chart)`] : [])];
+    const names = [st.model.name || "model", ...st.stack, ...(st.chart ? [`${st.chart} (chart)`] : []), ...(st.chart && st.chartFn ? [`${st.chartFn} (function)`] : [])];
+    const chartAt = 1 + st.stack.length;
     names.forEach((n, i) => {
       if (i) el("span", { class: "chev" }, nav, "›");
       const last = i === names.length - 1;
-      el("button", { class: last ? "cur" : "", title: last ? "" : "Go up to this level", onclick: () => { if (!last) { st.stack = st.stack.slice(0, i); st.chart = null; st.sel = null; render(); fit(); } } }, nav, n);
+      const up = () => (i === chartAt ? enterFn(null) : (st.stack = st.stack.slice(0, i), st.chart = null, st.chartFn = null, st.sel = null, render(), fit()));
+      el("button", { class: last ? "cur" : "", title: last ? "" : "Go up to this level", onclick: () => { if (!last) up(); } }, nav, n);
     });
   }
 
@@ -1314,6 +1374,7 @@
     if (st.chart) return renderChart();
     renderAnim();
     const d = diagram();
+    snapBlocks(d);
     const gw = st.root.querySelector(".me-wires");
     const gb = st.root.querySelector(".me-blocks");
     gw.innerHTML = "";
@@ -1497,6 +1558,13 @@
     for (const r of routes) { const c = cost(r) * 1000 + simplify(r).length; if (c < bc) { best = r; bc = c; } }
     return simplify(best);
   }
+  /** The corners of a dragged link route ({ points } as on a wire), with its ends where the ports are now. */
+  function routedLink(a, b, points) {
+    const P = points.map((p) => [...p]), L = P.length - 1;
+    if (across(a[2])) P[0][1] = a[1]; else P[0][0] = a[0];
+    if (across(b[2])) P[L][1] = b[1]; else P[L][0] = b[0];
+    return [[a[0], a[1]], ...P, [b[0], b[1]]];
+  }
   /** Draw the links; returns how many links meet at each port ("R1.p" -> n). */
   function renderLinks(d, gw, by) {
     const count = new Map();
@@ -1507,7 +1575,8 @@
       for (const e of l.slice(0, 2)) count.set(e, (count.get(e) || 0) + 1);
       const body = (b) => [b.pos[0], b.pos[1], b.pos[0] + blockW(b), b.pos[1] + blockH(b)];
       const obs = [...d.blocks.filter((x) => x !== ends[0].b && x !== ends[1].b).map(blockRect), body(ends[0].b), body(ends[1].b)];
-      const P = linkRoute(ends[0].at, ends[1].at, obs);
+      const pts = wireData(l)?.points;
+      const P = pts?.length ? routedLink(ends[0].at, ends[1].at, pts) : linkRoute(ends[0].at, ends[1].at, obs);
       st.linkPts[i] = P;
       const domain = ends.map((e) => pportsOf(e.b, d).find((p) => p.name === e.port)?.domain).find(Boolean);
       const sel = st.sel?.kind === "link" && st.sel.index === i;
@@ -2073,8 +2142,13 @@
   /** Properties of script and chart blocks. */
   function userProps(box, b, d) {
     const nm = (k, label) => field(box, label, (b[k] || []).join(", "), (s) => { const v = names(s); mutate(() => { b[k] = v; prune(d); }); });
-    nm("inputs", "Inputs (names)");
-    nm("outputs", "Outputs (names)");
+    if (b.type === "chart") {
+      sizedNames(box, b, d, "inputs", "Inputs (names)");
+      sizedNames(box, b, d, "outputs", "Outputs (names)");
+    } else {
+      nm("inputs", "Inputs (names)");
+      nm("outputs", "Outputs (names)");
+    }
     if (b.type === "script") {
       field(box, "Code", b.code || "", (s) => mutate(() => (b.code = s)), { textarea: 8, hint: PARAM_HINT.code });
       field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, false); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
@@ -2085,9 +2159,30 @@
       return;
     }
     field(box, "Events", eventsText(b.events), (s) => { const v = parseEvents(s); mutate(() => { setOrDelete(b, "events", v); prune(d); }); }, { hint: PARAM_HINT.events });
-    field(box, "Variables", assignText(b.variables), (s) => { const v = parseAssign(s, true); mutate(() => setOrDelete(b, "variables", v)); }, { textarea: 2, hint: PARAM_HINT.variables });
-    field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, true); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
+    field(box, "Variables", assignText(b.variables), (s) => { const v = parseAssign(s, false); mutate(() => setOrDelete(b, "variables", v)); }, { textarea: 2, hint: PARAM_HINT.variables + "; a vector such as [0 0 0] makes a vector variable" });
+    field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, false); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
     chartSettings(box, b, d);
+  }
+  /** A chart's inputs or outputs: names, `name[3]` for a vector of 3 (kept in `sizes`). */
+  function sizedNames(box, b, d, k, label) {
+    const text = (b[k] || []).map((n) => (b.sizes?.[n] > 1 ? `${n}[${b.sizes[n]}]` : n)).join(", ");
+    field(box, label, text, (s) => {
+      const list = s.split(/[\s,]+/).filter(Boolean).map((x) => {
+        const m = x.match(/^([A-Za-z]\w*)(?:\[(\d+)\])?$/);
+        if (!m || !isName(m[1])) throw new Error(`\`${x}\`: write a name, or name[n] for a vector of n`);
+        if (m[2] !== undefined && !(+m[2] >= 1)) throw new Error(`\`${x}\`: a vector has at least 1 element`);
+        return [m[1], m[2] ? +m[2] : 1];
+      });
+      if (new Set(list.map((x) => x[0])).size !== list.length) throw new Error("names must be distinct");
+      mutate(() => {
+        b[k] = list.map((x) => x[0]);
+        const other = k === "inputs" ? b.outputs || [] : b.inputs || [];
+        const sizes = Object.fromEntries(Object.entries(b.sizes || {}).filter(([n]) => other.includes(n)));
+        for (const [n, w] of list) if (w > 1) sizes[n] = w;
+        setOrDelete(b, "sizes", Object.keys(sizes).length ? sizes : undefined);
+        prune(d);
+      });
+    }, { hint: "comma-separated; name[3] makes a vector of 3, indexed as name(k) in the code" });
   }
   /** Settings of a whole chart: the top-level states, the state output, exact triggers. */
   function chartSettings(box, b, d) {
@@ -2367,8 +2462,11 @@
       const [a, b] = d.links[st.sel.index];
       el("h3", {}, box, "Physical link");
       el("div", { class: "info" }, box, `${a} — ${b}`);
-      el("div", { class: "hint" }, box, `Joins the two ports into one node: their ${LINK_RULE[portDomain(a)] || LINK_RULE.translational}. Drag from a port onto a link to join that node too.`);
-      el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, null, "Delete link"));
+      const l = d.links[st.sel.index];
+      el("div", { class: "hint" }, box, `Joins the two ports into one node: their ${LINK_RULE[portDomain(a)] || LINK_RULE.translational}. Drag from a port onto a link to join that node too. Drag a segment of the link to route it your way.`);
+      const row = el("div", { class: "row" }, box);
+      if (wireData(l)?.points) el("button", { onclick: () => mutate(() => setWireData(l, "points", undefined)), title: "Forget the dragged route and route the link automatically again" }, row, "Automatic route");
+      row.appendChild(el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, null, "Delete link"));
       return;
     }
     if (st.sel && st.sel.kind === "note") {
@@ -2996,8 +3094,12 @@
     } }, el("div", { class: "row" }, box), "New version…");
   }
   /** Type, unit and range of one mask parameter: the instances' dialog and the checks follow them. */
+  // which parameters' type settings are unfolded: kept while the panel is drawn again
+  const openParams = new Set();
   function paramSpecProps(box, p) {
     const det = el("details", { class: "me-param" }, box);
+    det.open = openParams.has(p.name);
+    det.addEventListener("toggle", () => { if (det.open) openParams.add(p.name); else openParams.delete(p.name); });
     el("summary", {}, det, `${p.name}: ${p.type || "number"}${p.unit ? ` [${p.unit}]` : ""}${rangeText(p) ? `, ${rangeText(p)}` : ""}`);
     const set = (k, v) => mutate(() => setOrDelete(p, k, v));
     const num = (k) => (s) => { const t = s.trim(); if (t !== "" && !isFinite(+t)) throw new Error("a number"); set(k, t === "" ? undefined : +t); };
@@ -3079,9 +3181,20 @@
     const d = diagram();
     if (!st.sel) return;
     if (st.chart) {
-      const c = chartBlock();
+      const c = chartView();
+      const keep = (f) => c.transitions.splice(0, Infinity, ...c.transitions.filter(f));
       mutate(() => {
-        if (st.sel.kind === "state") {
+        if (st.sel.kind === "junction") {
+          const n = st.sel.name;
+          const list = c.fn ? c.fn.junctions : c.junctions || [];
+          list.splice(0, Infinity, ...list.filter((j) => j.name !== n));
+          keep((t) => t.from !== n && t.to !== n);
+          if (c.fn && c.fn.start === n) delete c.fn.start;
+          if (!c.fn && !list.length) delete c.junctions;
+        } else if (st.sel.kind === "fn") {
+          c.functions = (c.functions || []).filter((f) => f.name !== st.sel.name);
+          if (!c.functions.length) delete c.functions;
+        } else if (st.sel.kind === "state") {
           const n = st.sel.name;
           const gone = stateOf(c, n);
           // its substates move up to its parent
@@ -3162,7 +3275,7 @@
     const ren = (s) => { const e = parseEnd(s); return rename.get(e.id) + s.slice(e.id.length); };
     const connections = (clip.connections || []).filter(([s, t]) => rename.has(parseEnd(s).id) && rename.has(parseEnd(t).id)).map(([s, t, m]) => (m ? [ren(s), ren(t), shiftWire(m, dx, dy)] : [ren(s), ren(t)]));
     const links = (clip.links || []).filter(([a, b]) => rename.has(PH.linkEnd(a).id) && rename.has(PH.linkEnd(b).id))
-      .map(([a, b]) => [a, b].map((e) => { const { id, port } = PH.linkEnd(e); return `${rename.get(id)}.${port}`; }));
+      .map(([a, b, m]) => [a, b].map((e) => { const { id, port } = PH.linkEnd(e); return `${rename.get(id)}.${port}`; }).concat(m ? [shiftWire(m, dx, dy)] : []));
     mutate(() => {
       d.blocks.push(...blocks);
       d.connections.push(...connections);
@@ -3244,9 +3357,37 @@
 
 
   // ------------------------------------------------------------ state-machine charts
-  // A chart block is edited in place of the diagram: states are boxes, transitions arrows.
-  const SW = 150, SH = 74, PAD = 16;
+  // A chart block is edited in place of the diagram: states are boxes, transitions arrows,
+  // junctions small circles, graphical functions boxes that open like a chart of their own.
+  const SW = 150, SH = 74, PAD = 16, JR = 8, FW = 210, FH = 58;
   const chartBlock = () => (st.chart ? blockById(st.chart) : null);
+  /** What the chart editor shows: the open chart, or (st.chartFn) one of its graphical
+   *  functions, as { states, junctions, transitions } (with `fn` the function). */
+  function chartView() {
+    const c = chartBlock();
+    if (!c || !st.chartFn) return c;
+    const f = (c.functions || []).find((x) => x.name === st.chartFn);
+    if (!f) { st.chartFn = null; return c; }
+    f.junctions = f.junctions || [];
+    f.transitions = f.transitions || [];
+    return { fn: f, chart: c, states: [], junctions: f.junctions, transitions: f.transitions };
+  }
+  const junctionOf = (c, name) => (c.junctions || []).find((j) => j.name === name);
+  const fnOf = (c, name) => (c.functions || []).find((f) => f.name === name);
+  /** A name not used by a state or junction of c: prefix + 1, 2, … */
+  function freeNodeName(c, prefix) {
+    let n = 1;
+    while (stateOf(c, `${prefix}${n}`) || junctionOf(c, `${prefix}${n}`)) n++;
+    return `${prefix}${n}`;
+  }
+  /** The boxes of the states and (small squares around) the junctions, by name. */
+  function nodeBoxes(c, skip) {
+    const boxes = chartBoxes(c, skip);
+    for (const j of c.junctions || []) if (Array.isArray(j.pos)) boxes.set(j.name, { x: j.pos[0] - JR, y: j.pos[1] - JR, w: 2 * JR, h: 2 * JR, kids: 0, junction: true });
+    return boxes;
+  }
+  const fnBox = (f) => ({ x: f.pos[0], y: f.pos[1], w: (f.size || [])[0] || FW, h: (f.size || [])[1] || FH });
+  const fnSignature = (f) => `${(f.outputs || []).length === 1 ? f.outputs[0] : `[${(f.outputs || []).join(", ")}]`} = ${f.name}(${(f.inputs || []).join(", ")})`;
   const stateOf = (c, name) => c.states.find((x) => x.name === name);
   /** Substates of the state named `name` (the top-level states for none). */
   const kidsOf = (c, name) => c.states.filter((x) => (x.parent || null) === (name || null));
@@ -3261,6 +3402,10 @@
     c.states = c.states || [];
     c.transitions = c.transitions || [];
     c.states.forEach((x, i) => { if (!Array.isArray(x.pos)) x.pos = [40 + 240 * (i % 3), 60 + 150 * Math.floor(i / 3)]; });
+    // junctions without a place go in rows below the states
+    const below = Math.max(0, ...c.states.map((x) => x.pos[1] + SH)) + 100;
+    (c.junctions || []).forEach((j, i) => { if (!Array.isArray(j.pos)) j.pos = [100 + 180 * (i % 4), below + 120 * Math.floor(i / 4)]; });
+    (c.functions || []).forEach((f, i) => { if (!Array.isArray(f.pos)) f.pos = [40 + 240 * i, -120]; });
   }
   /** Boxes of the states: a state without substates at its position, one with substates
    *  around them (its header above). `skip`: a state left out, with what is inside it. */
@@ -3308,12 +3453,21 @@
   }
   function enterChart(id) {
     st.chart = id;
+    st.chartFn = null;
     st.sel = null;
     render();
     fit();
   }
   function exitChart() {
     st.chart = null;
+    st.chartFn = null;
+    st.sel = null;
+    render();
+    fit();
+  }
+  /** Open graphical function `name` of the open chart (none: back to the chart). */
+  function enterFn(name) {
+    st.chartFn = name || null;
     st.sel = null;
     render();
     fit();
@@ -3340,6 +3494,11 @@
   function transGeom(c, t, boxes) {
     const a = boxes.get(t.from), b = boxes.get(t.to);
     if (!a || !b) return null;
+    if (a === b && a.junction) {
+      const n = c.transitions.filter((x) => x.from === t.from && x.to === t.to).indexOf(t);
+      const x = a.x + JR, y = a.y, r = 26 + 12 * n;
+      return { d: `M${x - 5},${y} C${x - r},${y - 1.6 * r} ${x + r},${y - 1.6 * r} ${x + 5},${y - 3}`, lx: x, ly: y - 1.25 * r - 4 };
+    }
     if (a === b) {
       const n = c.transitions.filter((x) => x.from === t.from && x.to === t.to).indexOf(t);
       const x = a.x + a.w - 30 - 34 * n, y = a.y;
@@ -3363,8 +3522,8 @@
     const mx = (p0[0] + p1[0]) / 2 + nx * bend, my = (p0[1] + p1[1]) / 2 + ny * bend;
     return { d: `M${p0[0]},${p0[1]} Q${mx},${my} ${p1[0]},${p1[1]}`, lx: mx + nx * 6, ly: my + ny * 6 };
   }
-  /** Where a state's transition handle is, in box coordinates. */
-  const handleAt = (b) => [b.w, b.kids ? 15 : b.h / 2];
+  /** Where a state's (or junction's) transition handle is, in box coordinates. */
+  const handleAt = (b) => (b.junction ? [b.w + 7, b.h / 2] : [b.w, b.kids ? 15 : b.h / 2]);
 
   // animation: the active states of the open chart from the last (or running) simulation
   const chartPath = () => [...st.stack, st.chart].join("__");
@@ -3413,16 +3572,39 @@
   }
 
   function renderChart() {
-    const c = chartBlock();
+    const c = chartView();
     chartLayout(c);
-    const boxes = chartBoxes(c);
-    const active = chartActive();
+    const boxes = nodeBoxes(c);
+    const active = c.fn ? null : chartActive();
     renderAnim();
     const gw = st.root.querySelector(".me-wires");
     const gb = st.root.querySelector(".me-blocks");
     gw.innerHTML = "";
     gb.innerHTML = "";
-    st.root.querySelector(".me-empty-hint").classList.toggle("hidden", c.states.length > 0);
+    st.root.querySelector(".me-empty-hint").classList.toggle("hidden", c.states.length + (c.junctions || []).length > 0);
+    for (const f of c.functions || []) {
+      const b = fnBox(f);
+      const sel = st.sel && st.sel.kind === "fn" && st.sel.name === f.name;
+      const g = svgEl("g", { class: "me-gfn" + (sel ? " selected" : ""), "data-fn": f.name, transform: `translate(${b.x} ${b.y})` }, gb);
+      svgEl("title", {}, g).textContent = `graphical function ${fnSignature(f)} — double-click to open it; actions and guards call it by name`;
+      svgEl("rect", { class: "body", width: b.w, height: b.h, rx: 4 }, g);
+      svgEl("text", { class: "fkind", x: 10, y: 16 }, g).textContent = "function";
+      svgEl("text", { class: "sname", x: 10, y: 38 }, g).textContent = clip(fnSignature(f), Math.round(b.w / 7.6));
+    }
+    for (const j of c.junctions || []) {
+      const b = boxes.get(j.name);
+      const sel = st.sel && st.sel.kind === "junction" && st.sel.name === j.name;
+      const start = c.fn && (c.fn.start || c.junctions[0]?.name) === j.name;
+      const g = svgEl("g", { class: "me-junction" + (sel ? " selected" : ""), "data-junction": j.name, transform: `translate(${b.x + JR} ${b.y + JR})` }, gb);
+      svgEl("title", {}, g).textContent = `junction ${j.name} — the segments leaving it are tried in order; drag its dot onto a state or junction to add one`;
+      svgEl("circle", { class: "body", r: JR }, g);
+      svgEl("text", { class: "jname", x: 0, y: JR + 13, "text-anchor": "middle" }, g).textContent = clip(j.name, 14);
+      svgEl("circle", { class: "me-port out me-handle", cx: JR + 7, cy: 0, r: 5, "data-handle": j.name }, g);
+      if (start) {
+        svgEl("circle", { class: "me-initial", cx: -JR - 26, cy: 0, r: 5 }, g);
+        svgEl("path", { class: "me-wire", d: `M${-JR - 21},0 L${-JR - 3},0`, "marker-end": "url(#meArrow)" }, g);
+      }
+    }
     const order = [...c.states].sort((a, b) => depthOf(c, a) - depthOf(c, b));
     for (const x of order) {
       const b = boxes.get(x.name);
@@ -3473,12 +3655,35 @@
       }
     });
   }
-  function addState(x, y) {
+  function addJunction(x, y) {
+    const v = chartView();
+    if (!v) return;
+    chartLayout(v);
+    const name = freeNodeName(v, v.fn ? "j" : "j");
+    mutate(() => {
+      const j = { name, pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10] };
+      if (v.fn) v.fn.junctions.push(j);
+      else (v.junctions = v.junctions || []).push(j);
+      st.sel = { kind: "junction", name };
+    });
+  }
+  function addFunction(x, y) {
     const c = chartBlock();
-    chartLayout(c);
+    if (!c || st.chartFn) return;
     let n = 1;
-    while (stateOf(c, `S${n}`)) n++;
-    const name = `S${n}`;
+    while (fnOf(c, `f${n}`)) n++;
+    const name = `f${n}`;
+    mutate(() => {
+      (c.functions = c.functions || []).push({ name, inputs: ["x"], outputs: ["y"], pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10],
+        junctions: [{ name: "a", pos: [80, 80] }, { name: "b", pos: [320, 80] }], transitions: [{ from: "a", to: "b", action: "y = x;" }] });
+      st.sel = { kind: "fn", name };
+    });
+  }
+  function addState(x, y) {
+    const c = chartView();
+    if (c.fn) return toast("A graphical function has junctions only: add a junction", true);
+    chartLayout(c);
+    const name = freeNodeName(c, "S");
     const into = stateAt(c, chartBoxes(c), x + SW / 2, y + SH / 2);
     mutate(() => {
       const s = { name, pos: [Math.round(x / 10) * 10, Math.round(y / 10) * 10] };
@@ -3487,9 +3692,65 @@
       st.sel = { kind: "state", name };
     });
   }
+  /** Rename node `from` (a state or junction) to `to` in the transitions of c. */
+  function renameNode(c, from, to) {
+    for (const t of c.transitions) { if (t.from === from) t.from = to; if (t.to === from) t.to = to; }
+  }
   function renderChartProps(box) {
-    const c = chartBlock();
+    const c = chartView();
     const sel = st.sel;
+    if (sel && sel.kind === "junction") {
+      const j = junctionOf(c, sel.name);
+      if (!j) { st.sel = null; return renderChartProps(box); }
+      const h = el("h3", {}, box, j.name);
+      el("span", { class: "type" }, h, "Junction");
+      field(box, "Name", j.name, (v) => {
+        v = v.trim();
+        if (!v) throw new Error("required");
+        if (v !== j.name && (stateOf(c, v) || junctionOf(c, v))) throw new Error("name already used");
+        mutate(() => {
+          renameNode(c, j.name, v);
+          if (c.fn && c.fn.start === j.name) c.fn.start = v;
+          j.name = v;
+          st.sel.name = v;
+        });
+      });
+      const out = c.transitions.filter((t) => t.from === j.name);
+      el("div", { class: "info" }, box, c.fn
+        ? `${out.length} segment(s) leave it. The function goes along the first one whose guard holds, running its action; where none does, the function returns.`
+        : `${out.length} segment(s) leave it, tried in order. A path from a state through junctions to a state is taken only when every guard on it holds; its actions then run in order.`);
+      const row = el("div", { class: "row" }, box);
+      if (c.fn && (c.fn.start || c.junctions[0]?.name) !== j.name) el("button", { onclick: () => mutate(() => (c.fn.start = j.name)) }, row, "Make start");
+      el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete junction");
+      return;
+    }
+    if ((sel && sel.kind === "fn") || (c.fn && !sel)) {
+      const f = c.fn || fnOf(c, sel.name);
+      if (!f) { st.sel = null; return renderChartProps(box); }
+      const chart = c.chart || c;
+      const h = el("h3", {}, box, f.name);
+      el("span", { class: "type" }, h, "Graphical function");
+      el("div", { class: "info" }, box, fnSignature(f));
+      field(box, "Name", f.name, (v) => {
+        v = v.trim();
+        if (!isName(v)) throw new Error("not a valid name");
+        if (v !== f.name && fnOf(chart, v)) throw new Error("name already used");
+        mutate(() => { if (st.chartFn === f.name) st.chartFn = v; if (st.sel?.kind === "fn") st.sel.name = v; f.name = v; });
+      }, { hint: "calls in actions and guards are not renamed" });
+      const list = (k, label) => field(box, label, (f[k] || []).join(", "), (s) => { const v = names(s); if (k === "outputs" && !v.length) throw new Error("at least one output"); mutate(() => (f[k] = v)); });
+      list("inputs", "Inputs (names)");
+      list("outputs", "Outputs (names)");
+      const js = (f.junctions || []).map((j) => [j.name, j.name]);
+      if (js.length) field(box, "Start junction", f.start || js[0][0], (v) => mutate(() => { if (v === js[0][0]) delete f.start; else f.start = v; }), { options: js });
+      const help = el("div", { class: "help" }, box);
+      help.innerHTML = `A flow of junctions: it starts at the start junction and at each junction takes the first segment whose guard holds, running its action; it returns at a junction where none does. Loops are allowed. The code sees the function's inputs, outputs and own variables, and the chart's parameters; scalars only. Call it from actions and guards as <code></code>.`;
+      help.querySelector("code").textContent = fnSignature(f);
+      const row = el("div", { class: "row" }, box);
+      if (!c.fn) el("button", { onclick: () => enterFn(f.name) }, row, "Open function");
+      else el("button", { onclick: () => enterFn(null) }, row, "Back to the chart");
+      el("button", { onclick: () => { if (!c.fn) return deleteSelection(); const name = f.name; st.chartFn = null; mutate(() => { chart.functions = chart.functions.filter((x) => x.name !== name); if (!chart.functions.length) delete chart.functions; st.sel = null; }); } }, row, "Delete function");
+      return;
+    }
     if (sel && sel.kind === "state") {
       const x = stateOf(c, sel.name);
       if (!x) { st.sel = null; return renderChartProps(box); }
@@ -3533,22 +3794,28 @@
       const t = c.transitions[sel.index];
       if (!t) { st.sel = null; return renderChartProps(box); }
       const h = el("h3", {}, box, `${t.from} → ${t.to}`);
-      el("span", { class: "type" }, h, "Transition");
-      const evs = [["", "none"], ...(c.events || []).map((e) => [e.name, e.name])];
-      field(box, "Event", t.event || "", (v) => mutate(() => setOrDelete(t, "event", v || undefined)), { options: evs, hint: "add events in the chart's properties" });
-      field(box, "Guard", t.guard || "", (v) => mutate(() => setOrDelete(t, "guard", v.trim() || undefined)), { placeholder: "e.g. speed > 10", hint: "a condition on inputs, outputs, variables and t" });
+      // a segment leaving a junction (and every segment of a function) has only a guard and an action
+      const segment = !!c.fn || !!junctionOf(c, t.from);
+      el("span", { class: "type" }, h, segment ? "Segment" : "Transition");
+      if (!segment) {
+        const evs = [["", "none"], ...(chartBlock().events || []).map((e) => [e.name, e.name])];
+        field(box, "Event", t.event || "", (v) => mutate(() => setOrDelete(t, "event", v || undefined)), { options: evs, hint: "add events in the chart's properties" });
+      }
+      field(box, "Guard", t.guard || "", (v) => mutate(() => setOrDelete(t, "guard", v.trim() || undefined)), { placeholder: "e.g. speed > 10", hint: c.fn ? "a condition on the function's inputs and variables" : "a condition on inputs, outputs, variables and t" });
       const num = (k, hint) => field(box, `${k} [s]`, t[k] ?? "", (v) => {
         const n = v.trim() === "" ? undefined : parseNum(v);
         if (n !== undefined && !(n >= 0)) throw new Error("must be ≥ 0");
         mutate(() => setOrDelete(t, k, n));
       }, { hint });
-      num("after", "only after the state has been active this long");
-      num("every", "periodically; a self-transition with every keeps the state (an \"on every\" action)");
-      field(box, "Action", t.action || "", (v) => mutate(() => setOrDelete(t, "action", v.trim() ? v : undefined)), { textarea: 2, hint: "runs when the transition is taken" });
+      if (!segment) {
+        num("after", "only after the state has been active this long");
+        num("every", "periodically; a self-transition with every keeps the state (an \"on every\" action)");
+      }
+      field(box, "Action", t.action || "", (v) => mutate(() => setOrDelete(t, "action", v.trim() ? v : undefined)), { textarea: 2, hint: segment ? (c.fn ? "runs when the function goes along this segment" : "runs (after the actions before it on the path) when the whole path is taken") : "runs when the transition is taken" });
       const same = c.transitions.filter((x) => x.from === t.from);
       const k = same.indexOf(t);
       el("label", {}, box, "Priority");
-      el("div", { class: "info" }, box, `${k + 1} of ${same.length} transitions leaving ${t.from} (the first enabled one is taken)`);
+      el("div", { class: "info" }, box, `${k + 1} of ${same.length} ${segment ? "segments" : "transitions"} leaving ${t.from} (the first enabled one is taken${junctionOf(c, t.to) && !c.fn ? "; through a junction, only if a whole path to a state is enabled" : ""})`);
       const move = (dir) => {
         const other = same[k + dir];
         if (!other) return;
@@ -3564,12 +3831,14 @@
       el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete transition");
       return;
     }
+    if (c.fn) { st.sel = null; return renderChartProps(box); }
     const h = el("h3", {}, box, c.id);
     el("span", { class: "type" }, h, "State machine");
     el("div", { class: "info" }, box, `Inputs: ${(c.inputs || []).join(", ") || "none"} · outputs: ${(c.outputs || []).join(", ") || "none"} · events: ${eventsText(c.events) || "none"}`);
     chartSettings(box, c, diagram());
     const help = el("div", { class: "help" }, box);
     help.innerHTML = `<b>How to</b><br>Add states with the palette; drop one onto a state, or drag it there, to make it a substate. Drag the dot on a state's right edge onto another state (or onto itself) to add a transition. Click a state or a transition to edit its actions, guard and timing.<br>
+      A <b>junction</b> branches a transition: the segments leaving it are tried in order (an if / elseif / else), and the path is taken only when it reaches a state. A <b>function</b> is a flow of junctions that actions and guards call by name; double-click it to edit it. Inputs and outputs written as <code>u[3]</code>, and variables with a vector value, are vectors: index them as <code>u(k)</code>.<br>
       Actions are Numera code over the inputs, outputs, variables and <code>t</code>; <code>send(name)</code> sends a local or output event. The chart runs every Ts: in each active state, the first enabled transition leaving it is taken (exits, action, entries); otherwise its during action runs and then its substates.<br>
       After a simulation the active states are highlighted; the bar at the top plays the run.<br><kbd>Esc</kbd> goes back to the diagram.`;
     el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => exitChart() }, null, "Back to the diagram"));
@@ -3577,13 +3846,32 @@
 
   // ------------------------------------------------------------ pointer interaction
   function onChartPointerDown(e) {
-    const c = chartBlock();
+    const c = chartView();
     const [x, y] = toDiagram(e.clientX, e.clientY);
     const handle = e.target.closest("[data-handle]");
     const g = e.target.closest("[data-state]");
     const tr = e.target.closest("[data-trans]");
+    const jg = e.target.closest("[data-junction]");
+    const fg = e.target.closest("[data-fn]");
     if (e.button === 0 && handle) {
       st.drag = { kind: "newtrans", from: handle.dataset.handle };
+      e.preventDefault();
+      return;
+    }
+    if (e.button === 0 && (jg || fg)) {
+      const kind = jg ? "junction" : "fn";
+      const name = (jg || fg).dataset[jg ? "junction" : "fn"];
+      const obj = jg ? junctionOf(c, name) : fnOf(c, name);
+      const now = performance.now();
+      if (fg && st.lastDown && st.lastDown.id === `fn:${name}` && now - st.lastDown.t < 450) {
+        st.lastDown = null;
+        enterFn(name);
+        e.preventDefault();
+        return;
+      }
+      st.lastDown = { id: `${kind}:${name}`, t: now };
+      if (!st.sel || st.sel.kind !== kind || st.sel.name !== name) { st.sel = { kind, name }; renderDiagram(); renderProps(); }
+      st.drag = { kind: "nodemove", obj, x0: obj.pos[0], y0: obj.pos[1], dx: x - obj.pos[0], dy: y - obj.pos[1], moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
       e.preventDefault();
       return;
     }
@@ -3644,7 +3932,10 @@
     const link = e.target.closest("[data-link]");
     if (e.button === 0 && link) {
       const i = +link.dataset.link;
+      const P = st.linkPts?.[i];
       if (!(st.sel?.kind === "link" && st.sel.index === i)) { st.sel = { kind: "link", index: i }; renderDiagram(); renderProps(); }
+      // a drag on the link moves the segment under the pointer, as on a wire
+      if (P && P.length >= 2) st.drag = { kind: "segment", link: true, index: i, P, seg: nearestSeg(P, x, y), x0: x, y0: y, moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
       e.preventDefault();
       return;
     }
@@ -3670,7 +3961,11 @@
       } else if (!ids.includes(b.id)) { st.sel = { kind: "block", id: b.id }; renderDiagram(); renderProps(); }
       // all selected blocks move together
       const group = selIds().map(blockById).filter(Boolean).map((m) => ({ b: m, x: m.pos[0], y: m.pos[1] }));
-      st.drag = { kind: "move", block: b, group, x0: b.pos[0], y0: b.pos[1], dx: x - b.pos[0], dy: y - b.pos[1], moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
+      // dragged routes of wires and links between two moving blocks move with them
+      const moving = new Set(group.map((m) => m.b.id)), dd = diagram();
+      const routes = [...dd.connections.map((c) => [c, parseEnd(c[0]).id, parseEnd(c[1]).id]), ...(dd.links || []).map((l) => [l, PH.linkEnd(l[0]).id, PH.linkEnd(l[1]).id])]
+        .filter(([c, a, z]) => wireData(c)?.points && moving.has(a) && moving.has(z)).map(([c]) => ({ c, points: wireData(c).points.map((p) => [...p]) }));
+      st.drag = { kind: "move", block: b, group, routes, x0: b.pos[0], y0: b.pos[1], dx: x - b.pos[0], dy: y - b.pos[1], moved: false, before: JSON.stringify({ model: st.model, stack: st.stack }) };
       e.preventDefault();
       return;
     }
@@ -3728,9 +4023,10 @@
       renderView();
     } else if (dr.kind === "move") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
-      const nx = Math.round((x - dr.dx) / 10) * 10, ny = Math.round((y - dr.dy) / 10) * 10;
+      const [nx, ny] = snapPos(dr.block, x - dr.dx, y - dr.dy);
       if (nx !== dr.block.pos[0] || ny !== dr.block.pos[1]) {
         for (const m of dr.group) m.b.pos = [m.x + nx - dr.x0, m.y + ny - dr.y0];
+        for (const r of dr.routes) setWireData(r.c, "points", r.points.map(([px, py]) => [px + nx - dr.x0, py + ny - dr.y0]));
         dr.moved = true;
         renderDiagram();
       }
@@ -3745,7 +4041,7 @@
     } else if (dr.kind === "segment") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
       if (!dr.moved && Math.hypot(x - dr.x0, y - dr.y0) < 3) return;
-      const c = diagram().connections[dr.index];
+      const c = dr.link ? diagram().links[dr.index] : diagram().connections[dr.index];
       const P = dragSegment(dr.P, dr.seg, x, y);
       setWireData(c, "points", P.length > 2 ? P.slice(1, -1) : undefined);
       dr.moved = true;
@@ -3780,9 +4076,17 @@
         dr.moved = true;
         renderDiagram();
       }
+    } else if (dr.kind === "nodemove") {
+      const [x, y] = toDiagram(e.clientX, e.clientY);
+      const nx = Math.round((x - dr.dx) / 10) * 10, ny = Math.round((y - dr.dy) / 10) * 10;
+      if (nx !== dr.obj.pos[0] || ny !== dr.obj.pos[1]) {
+        dr.obj.pos = [nx, ny];
+        dr.moved = true;
+        renderDiagram();
+      }
     } else if (dr.kind === "newtrans") {
       const [x, y] = toDiagram(e.clientX, e.clientY);
-      const a = chartBoxes(chartBlock()).get(dr.from);
+      const a = nodeBoxes(chartView()).get(dr.from);
       const [hx, hy] = handleAt(a);
       const t = st.root.querySelector(".me-temp");
       t.innerHTML = "";
@@ -3843,7 +4147,7 @@
       renderProps();
     } else if (dr.kind === "statemove" && dr.moved) {
       // dropped into another state: it becomes a substate there (or a top-level state)
-      const c = chartBlock();
+      const c = chartView();
       const b = chartBoxes(c).get(dr.state.name);
       const into = stateAt(c, chartBoxes(c, dr.state.name), b.x + b.w / 2, b.y + Math.min(b.h / 2, 20), dr.state.name);
       if ((into?.name || undefined) !== (dr.state.parent || undefined)) reparent(c, dr.state, into?.name);
@@ -3851,7 +4155,7 @@
       st.redo = [];
       setDirty(true);
       render();
-    } else if ((dr.kind === "move" || dr.kind === "size" || dr.kind === "notemove" || dr.kind === "segment") && dr.moved) {
+    } else if ((dr.kind === "move" || dr.kind === "size" || dr.kind === "notemove" || dr.kind === "segment" || dr.kind === "nodemove") && dr.moved) {
       st.undo.push(dr.before);
       st.redo = [];
       setDirty(true);
@@ -3859,11 +4163,12 @@
     } else if (dr.kind === "newtrans") {
       st.root.querySelector(".me-temp").innerHTML = "";
       const over = document.elementFromPoint(e.clientX, e.clientY);
-      const g = over && over.closest && over.closest("[data-state]");
+      const g = over && over.closest && (over.closest("[data-state]") || over.closest("[data-junction]"));
       if (g) {
-        const c = chartBlock();
-        mutate(() => { c.transitions.push({ from: dr.from, to: g.dataset.state }); st.sel = { kind: "trans", index: c.transitions.length - 1 }; });
-      }
+        const c = chartView();
+        const to = g.dataset.state ?? g.dataset.junction;
+        mutate(() => { c.transitions.push({ from: dr.from, to }); st.sel = { kind: "trans", index: c.transitions.length - 1 }; });
+      } else renderDiagram();
     } else if (dr.kind === "link") {
       st.root.querySelector(".me-temp").innerHTML = "";
       const to = linkTarget(e, dr);
@@ -3927,7 +4232,7 @@
       switchTab((cur + (e.key === "PageDown" ? 1 : -1) + tabs.length) % tabs.length);
     }
     else if (e.key === "Delete" || e.key === "Backspace") { if (st.sel) { e.preventDefault(); deleteSelection(); } }
-    else if (e.key === "Escape") { if (st.chart) { if (st.sel) { st.sel = null; render(); } else exitChart(); } else if (st.stack.length) { st.stack.pop(); st.sel = null; render(); fit(); } else if (st.sel) { st.sel = null; render(); } }
+    else if (e.key === "Escape") { if (st.chart) { if (st.sel) { st.sel = null; render(); } else if (st.chartFn) enterFn(null); else exitChart(); } else if (st.stack.length) { st.stack.pop(); st.sel = null; render(); fit(); } else if (st.sel) { st.sel = null; render(); } }
   }
 
   // ------------------------------------------------------------ toolbar actions
@@ -4538,7 +4843,7 @@
   const tabs = [{ s: null }];
   let cur = 0;
   let followGen = 0;
-  const TAB_KEYS = [...new Set(["model", "path", "trust", "dirty", "stack", "chart", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted"])];
+  const TAB_KEYS = [...new Set(["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted"])];
   /** An untouched new diagram, which the next one opened replaces. */
   const pristine = () => !st.dirty && !st.path && !st.undo?.length;
   function captureTab() {
@@ -4688,7 +4993,7 @@
   }
 
   // ------------------------------------------------------------ moving to another window
-  const MOVED = ["model", "path", "trust", "dirty", "stack", "chart", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "lin", "linError", "linSet"];
+  const MOVED = ["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "lin", "linError", "linSet"];
 
   /** Everything the editor needs to go on in another window. */
   function stateNow() {

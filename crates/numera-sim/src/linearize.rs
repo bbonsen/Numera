@@ -156,8 +156,11 @@ fn op_state(c: &Compiled, op: &OpPoint) -> RunState {
             BlockKind::Chart { .. } => {
                 let info = &c.charts[&i];
                 let od = c.dstate_offset[i];
-                for (&s, v) in c.outs[i].iter().zip(info.port_values(&op.xd[od..od + info.size()])) {
-                    rs.held[c.sig_off[s]] = v;
+                let v = info.port_values(&op.xd[od..od + info.size()]);
+                let mut at = 0;
+                for &s in &c.outs[i] {
+                    rs.held[c.sig_off[s]..c.sig_off[s] + c.sig_w[s]].copy_from_slice(&v[at..at + c.sig_w[s]]);
+                    at += c.sig_w[s];
                 }
             }
             _ => rs.hit[i] = c.sample_time[i].is_some(),

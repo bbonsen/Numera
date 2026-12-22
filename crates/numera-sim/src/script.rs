@@ -5,10 +5,17 @@
 //! numbers, arithmetic and comparisons, `&&`/`||`/`~`, `if`/`elseif`/`else`, `for` over a
 //! range, `while`, `break`/`continue`, and the common math functions. Anything else is
 //! reported as an error at code generation time, naming the construct.
+//!
+//! Variables declared as vectors (a chart's vector data) become C arrays: elements are read
+//! and written as `x(k)` (and `x(end)`), `x(:) = e` fills them, `x = e` computes `e` element
+//! by element (with scalars applying to every element), `x = [a b c]` sets them one by one,
+//! and `sum`, `numel`, `length`, `min` and `max` of one vector give scalars. In C an index
+//! outside the vector is clamped to it; the simulator stops with an error there instead.
+//! Graphical functions of a chart are called as C functions.
 
 use numera_core::ast::{BinOp, Expr, LValue, Stmt, StmtKind, UnOp};
 use numera_core::{Interpreter, Matrix, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 /// Names that user variables cannot have: the time `t` and the words the language reserves.
@@ -96,6 +103,18 @@ impl Host {
         Ok(name)
     }
 
+    /// Define `[outputs] = name(params)` with `body` under the given name.
+    pub fn define_named(&mut self, name: &str, params: &[&str], outputs: &[&str], body: &str) -> Result<(), String> {
+        let src = format!("function [{}] = {name}({})\n{body}\nend\n", outputs.join(", "), params.join(", "));
+        self.it.exec_source(&src).map_err(|e| e.message)
+    }
+
+    /// A number not given out before (for unique names).
+    pub fn next_id(&mut self) -> usize {
+        self.n += 1;
+        self.n
+    }
+
     /// Call a defined function with scalar or vector arguments.
     pub fn call(&mut self, name: &str, args: Vec<Value>, nout: usize) -> Result<Vec<Value>, String> {
         let f = numera_core::value::Function::Named(name.to_string());
@@ -112,6 +131,18 @@ impl std::fmt::Debug for Host {
     }
 }
 
+/// A function the translated code can call (a chart's graphical function): `c_name(inputs…,
+/// real_t *out2, …)` returns the first output and writes the others through pointers.
+#[derive(Debug, Clone)]
+pub struct CFunc {
+    pub c_name: String,
+    pub n_in: usize,
+    pub n_out: usize,
+}
+
+static NO_VECTORS: std::sync::LazyLock<HashMap<String, usize>> = std::sync::LazyLock::new(HashMap::new);
+static NO_FUNCS: std::sync::LazyLock<HashMap<String, CFunc>> = std::sync::LazyLock::new(HashMap::new);
+
 /// Translates user code to C. Variables become `v_<name>` so they cannot clash with C
 /// names; the time is `t`.
 pub struct CTranslator<'a> {
@@ -119,6 +150,10 @@ pub struct CTranslator<'a> {
     pub known: &'a HashSet<String>,
     /// Where the code comes from, for messages.
     pub what: &'a str,
+    /// The known variables that are vectors (C arrays), with their number of elements.
+    pub vectors: &'a HashMap<String, usize>,
+    /// Functions the code can call, by the name used in the code.
+    pub funcs: &'a HashMap<String, CFunc>,
 }
 
 /// Names assigned anywhere in `stmts` (including loop variables).
@@ -180,7 +215,154 @@ fn c_lit(v: f64) -> String {
     }
 }
 
+/// `e` with every `end` replaced by the number `w` (for indexing a vector of w elements).
+fn replace_end(e: &Expr, w: usize) -> Expr {
+    let r = |x: &Expr| Box::new(replace_end(x, w));
+    match e {
+        Expr::End => Expr::Num(w as f64),
+        Expr::At(_, x) => replace_end(x, w),
+        Expr::Binary(op, a, b) => Expr::Binary(*op, r(a), r(b)),
+        Expr::Unary(op, a) => Expr::Unary(*op, r(a)),
+        Expr::Transpose(a) => Expr::Transpose(r(a)),
+        Expr::DotTranspose(a) => Expr::DotTranspose(r(a)),
+        Expr::Matrix(rows) => Expr::Matrix(rows.iter().map(|row| row.iter().map(|x| replace_end(x, w)).collect()).collect()),
+        // `end` inside another index belongs to that index
+        e => e.clone(),
+    }
+}
+
+impl<'a> CTranslator<'a> {
+    /// A translator for scalar code (no vectors, no functions).
+    pub fn scalar(known: &'a HashSet<String>, what: &'a str) -> CTranslator<'a> {
+        CTranslator { known, what, vectors: &NO_VECTORS, funcs: &NO_FUNCS }
+    }
+}
+
 impl CTranslator<'_> {
+    /// Number of elements of `e` when it is a vector variable.
+    fn vec_width(&self, e: &Expr) -> Option<usize> {
+        match e.strip() {
+            Expr::Ident(n) => self.vectors.get(n).copied(),
+            _ => None,
+        }
+    }
+    /// Does `e` use a vector as a whole (not indexed)?
+    fn has_vec(&self, e: &Expr) -> bool {
+        match e.strip() {
+            Expr::Ident(n) => self.vectors.contains_key(n),
+            Expr::Binary(_, a, b) => self.has_vec(a) || self.has_vec(b),
+            Expr::Unary(_, a) | Expr::Transpose(a) | Expr::DotTranspose(a) => self.has_vec(a),
+            Expr::Matrix(rows) => rows.iter().flatten().any(|x| self.has_vec(x)),
+            Expr::Call(f, args) => match f.strip() {
+                Expr::Ident(f) if self.vectors.contains_key(f) || self.funcs.contains_key(f) => false,
+                Expr::Ident(f) if matches!(f.as_str(), "sum" | "numel" | "length") || (matches!(f.as_str(), "min" | "max") && args.len() == 1) => false,
+                _ => args.iter().any(|x| self.has_vec(x)),
+            },
+            _ => false,
+        }
+    }
+    /// C for element `k` of a vector expression of `w` elements (scalars apply to every element).
+    fn lane(&self, e: &Expr, vars: &HashSet<String>, k: usize, w: usize) -> Result<String, String> {
+        self.expr_in(e, vars, Some((k, w)))
+    }
+    /// C statements that set the vector variable `n` (w elements) to the value of `e`.
+    #[allow(clippy::too_many_arguments)]
+    fn assign_vector(&self, n: &str, w: usize, e: &Expr, fill: bool, vars: &HashSet<String>, pad: &str, out: &mut String) -> Result<(), String> {
+        let vals: Vec<String> = match e.strip() {
+            Expr::Matrix(rows) if !fill && !(rows.len() == 1 && rows[0].len() == 1) => {
+                let xs: Vec<&Expr> = rows.iter().flatten().collect();
+                if xs.len() != w {
+                    return Err(format!("{}: `{n}` has {w} elements, but the value given has {}", self.what, xs.len()));
+                }
+                xs.iter().map(|x| self.expr(x, vars)).collect::<Result<_, _>>()?
+            }
+            e => {
+                if !fill && !self.has_vec(e) {
+                    return self.err(format!("assigning a scalar to the vector `{n}` (fill it with {n}(:) = …)"));
+                }
+                (0..w).map(|k| self.lane(e, vars, k, w)).collect::<Result<_, _>>()?
+            }
+        };
+        // computed first, so the value may use the old elements
+        let _ = writeln!(out, "{pad}{{
+{pad}    real_t nm_v[{w}];");
+        for (k, v) in vals.iter().enumerate() {
+            let _ = writeln!(out, "{pad}    nm_v[{k}] = {v};");
+        }
+        let _ = writeln!(out, "{pad}    {{ int nm_e; for (nm_e = 0; nm_e < {w}; ++nm_e) v_{n}[nm_e] = nm_v[nm_e]; }}
+{pad}}}");
+        Ok(())
+    }
+    /// C for an assignment to `lv` (one target) of `e`.
+    fn assign_one(&self, lv: &LValue, e: &Expr, vars: &HashSet<String>, pad: &str, out: &mut String) -> Result<(), String> {
+        match lv {
+            LValue::Var(n) => match self.vectors.get(n) {
+                Some(&w) => self.assign_vector(n, w, e, false, vars, pad, out),
+                None => {
+                    let _ = writeln!(out, "{pad}v_{n} = {};", self.expr(e, vars)?);
+                    Ok(())
+                }
+            },
+            LValue::Path(n, acc) => {
+                let (Some(&w), [numera_core::ast::Access::Paren(ix)]) = (self.vectors.get(n), acc.as_slice()) else {
+                    return self.err("assigning to an element or a field of something that is not a vector variable");
+                };
+                match ix.as_slice() {
+                    [i] if matches!(i.strip(), Expr::Colon) => self.assign_vector(n, w, e, true, vars, pad, out),
+                    [i] => {
+                        let i = self.expr(&replace_end(i, w), vars)?;
+                        let _ = writeln!(out, "{pad}v_{n}[nm_ix({i}, {w})] = {};", self.expr(e, vars)?);
+                        Ok(())
+                    }
+                    _ => self.err(format!("indexing the vector `{n}` with more than one index")),
+                }
+            }
+            LValue::Ignore => self.err("`~`"),
+        }
+    }
+    /// `[a, b] = f(…)` with a graphical function f.
+    fn assign_call(&self, lv: &[LValue], e: &Expr, vars: &HashSet<String>, pad: &str, out: &mut String) -> Result<bool, String> {
+        let Expr::Call(f, args) = e.strip() else { return Ok(false) };
+        let Expr::Ident(f) = f.strip() else { return Ok(false) };
+        let Some(cf) = self.funcs.get(f) else { return Ok(false) };
+        if lv.len() > cf.n_out {
+            return Err(format!("{}: `{f}` has {} output(s), not {}", self.what, cf.n_out, lv.len()));
+        }
+        let mut a: Vec<String> = self.call_args(f, cf, args, vars)?;
+        let mut targets = Vec::new();
+        for (j, l) in lv.iter().enumerate() {
+            let t = match l {
+                LValue::Var(n) if !self.vectors.contains_key(n) => format!("v_{n}"),
+                LValue::Ignore => String::new(),
+                _ => return self.err("a graphical function's output assigned to something other than a scalar variable"),
+            };
+            if j > 0 {
+                a.push(if t.is_empty() { "NULL".into() } else { format!("&nm_o{j}") });
+            }
+            targets.push(t);
+        }
+        a.extend((lv.len().max(1)..cf.n_out).map(|_| "NULL".to_string()));
+        let _ = writeln!(out, "{pad}{{");
+        for j in 1..lv.len() {
+            let _ = writeln!(out, "{pad}    real_t nm_o{j} = 0.0; (void)nm_o{j};");
+        }
+        let first = if targets[0].is_empty() { String::new() } else { format!("{} = ", targets[0]) };
+        let _ = writeln!(out, "{pad}    {first}{}({});", cf.c_name, a.join(", "));
+        for (j, t) in targets.iter().enumerate().skip(1) {
+            if !t.is_empty() {
+                let _ = writeln!(out, "{pad}    {t} = nm_o{j};");
+            }
+        }
+        let _ = writeln!(out, "{pad}}}");
+        Ok(true)
+    }
+    fn call_args(&self, f: &str, cf: &CFunc, args: &[Expr], vars: &HashSet<String>) -> Result<Vec<String>, String> {
+        if args.len() != cf.n_in {
+            return Err(format!("{}: `{f}` takes {} input(s), not {}", self.what, cf.n_in, args.len()));
+        }
+        args.iter().map(|x| self.expr(x, vars)).collect()
+    }
+
     fn err<T>(&self, msg: impl std::fmt::Display) -> Result<T, String> {
         Err(format!("{}: {msg} is not supported in generated C code (it supports scalar arithmetic, if, switch, for, while and math functions)", self.what))
     }
@@ -191,18 +373,25 @@ impl CTranslator<'_> {
         for s in stmts {
             match &s.kind {
                 StmtKind::Assign(lv, e) => {
-                    let [LValue::Var(n)] = lv.as_slice() else {
-                        return self.err("assigning to an element, a field or several outputs");
-                    };
-                    let _ = writeln!(out, "{pad}v_{n} = {};", self.expr(e, vars)?);
+                    if self.assign_call(lv, e, vars, &pad, out)? {
+                        continue;
+                    }
+                    match lv.as_slice() {
+                        [LValue::Var(n)] if !self.vectors.contains_key(n) => {
+                            let _ = writeln!(out, "{pad}v_{n} = {};", self.expr(e, vars)?);
+                        }
+                        [l @ (LValue::Var(_) | LValue::Path(..))] if !self.vectors.is_empty() => self.assign_one(l, e, vars, &pad, out)?,
+                        _ => return self.err("assigning to an element, a field or several outputs"),
+                    }
                 }
                 // `x += e`, `k++`: the value is already `x + (e)`
-                StmtKind::OpAssign(lv, e) => {
-                    let LValue::Var(n) = lv else {
-                        return self.err("assigning to an element or a field");
-                    };
-                    let _ = writeln!(out, "{pad}v_{n} = {};", self.expr(e, vars)?);
-                }
+                StmtKind::OpAssign(lv, e) => match lv {
+                    LValue::Var(n) if !self.vectors.contains_key(n) => {
+                        let _ = writeln!(out, "{pad}v_{n} = {};", self.expr(e, vars)?);
+                    }
+                    l @ (LValue::Var(_) | LValue::Path(..)) if !self.vectors.is_empty() => self.assign_one(l, e, vars, &pad, out)?,
+                    _ => return self.err("assigning to an element or a field"),
+                },
                 StmtKind::Expr(_) => {
                     // an expression on its own only displays its value in the simulator
                     let _ = writeln!(out, "{pad}/* (expression statement on line {} skipped) */", s.line);
@@ -291,8 +480,22 @@ impl CTranslator<'_> {
 
     /// Translate an expression to a C expression of type real_t.
     pub fn expr(&self, e: &Expr, vars: &HashSet<String>) -> Result<String, String> {
+        self.expr_in(e, vars, None)
+    }
+
+    /// [`Self::expr`], or with `lane = (k, w)` element k of a vector expression of w elements.
+    fn expr_in(&self, e: &Expr, vars: &HashSet<String>, lane: Option<(usize, usize)>) -> Result<String, String> {
+        let sub = |x: &Expr| self.expr_in(x, vars, lane);
         Ok(match e {
             Expr::Num(v) => c_lit(*v),
+            Expr::Ident(n) if vars.contains(n) && self.vectors.contains_key(n) => {
+                let w = self.vectors[n];
+                match lane {
+                    Some((k, lw)) if lw == w => format!("v_{n}[{k}]"),
+                    Some((_, lw)) => return Err(format!("{}: `{n}` has {w} elements, but the vector computed here has {lw}", self.what)),
+                    None => return self.err(format!("using the vector `{n}` as a whole here (index it as {n}(k), or use sum, numel, min or max)")),
+                }
+            }
             Expr::Ident(n) => match n.as_str() {
                 _ if vars.contains(n) => format!("v_{n}"),
                 "t" => "t".into(),
@@ -304,9 +507,12 @@ impl CTranslator<'_> {
                 "eps" => "2.220446049250313e-16".into(),
                 _ => return Err(format!("{}: unknown variable `{n}`", self.what)),
             },
-            Expr::Matrix(rows) if rows.len() == 1 && rows[0].len() == 1 => self.expr(&rows[0][0], vars)?,
+            Expr::Matrix(rows) if rows.len() == 1 && rows[0].len() == 1 => sub(&rows[0][0])?,
             Expr::Binary(op, a, b) => {
-                let (a, b) = (self.expr(a, vars)?, self.expr(b, vars)?);
+                if matches!(op, BinOp::MatMul | BinOp::MatDiv | BinOp::MatLDiv | BinOp::MatPow) && self.has_vec(a) && self.has_vec(b) {
+                    return self.err("a matrix product, division or power of two vectors (use .* ./ .^ for element by element)");
+                }
+                let (a, b) = (sub(a)?, sub(b)?);
                 match op {
                     BinOp::Add => format!("({a} + {b})"),
                     BinOp::Sub => format!("({a} - {b})"),
@@ -325,20 +531,51 @@ impl CTranslator<'_> {
                 }
             }
             Expr::Unary(op, a) => {
-                let a = self.expr(a, vars)?;
+                let a = sub(a)?;
                 match op {
                     UnOp::Neg => format!("(-{a})"),
                     UnOp::Plus => a,
                     UnOp::Not => format!("({a} == 0.0 ? 1.0 : 0.0)"),
                 }
             }
-            Expr::Transpose(a) | Expr::DotTranspose(a) | Expr::At(_, a) => self.expr(a, vars)?,
+            Expr::Transpose(a) | Expr::DotTranspose(a) | Expr::At(_, a) => sub(a)?,
             Expr::Call(f, args) => {
                 let Expr::Ident(f) = f.strip() else { return self.err("calling a computed function") };
+                if let (true, Some(&w)) = (vars.contains(f), self.vectors.get(f)) {
+                    let [i] = args.as_slice() else { return self.err(format!("indexing the vector `{f}` with more than one index")) };
+                    if matches!(i.strip(), Expr::Colon) {
+                        return self.err(format!("`{f}(:)` in an expression (use `{f}`)"));
+                    }
+                    return Ok(format!("v_{f}[nm_ix({}, {w})]", self.expr(&replace_end(i, w), vars)?));
+                }
                 if vars.contains(f) {
                     return self.err(format!("indexing `{f}(…)`"));
                 }
-                let a: Vec<String> = args.iter().map(|x| self.expr(x, vars)).collect::<Result<_, _>>()?;
+                if let Some(cf) = self.funcs.get(f) {
+                    let mut a = self.call_args(f, cf, args, vars)?;
+                    a.extend((1..cf.n_out).map(|_| "NULL".to_string()));
+                    return Ok(format!("{}({})", cf.c_name, a.join(", ")));
+                }
+                // reductions of one vector
+                if let ("sum" | "numel" | "length" | "min" | "max", [x]) = (f.as_str(), args.as_slice()) {
+                    if let Some(w) = self.vec_width(x) {
+                        let Expr::Ident(n) = x.strip() else { unreachable!() };
+                        return Ok(match f.as_str() {
+                            "sum" => format!("nm_vsum(v_{n}, {w})"),
+                            "min" => format!("nm_vmin(v_{n}, {w})"),
+                            "max" => format!("nm_vmax(v_{n}, {w})"),
+                            _ => format!("{w}.0"),
+                        });
+                    }
+                    if !self.has_vec(x) {
+                        return Ok(match f.as_str() {
+                            "numel" | "length" => "1.0".into(),
+                            _ => self.expr(x, vars)?,
+                        });
+                    }
+                    return self.err(format!("`{f}` of a vector expression (give it a vector variable)"));
+                }
+                let a: Vec<String> = args.iter().map(&sub).collect::<Result<_, _>>()?;
                 let one = |c: &str| -> Result<String, String> {
                     if a.len() != 1 {
                         return Err(format!("{}: {f} takes one argument here", self.what));
@@ -402,6 +639,11 @@ static inline real_t nm_mod(real_t a, real_t b) { return b == 0.0 ? a : a - floo
 static inline real_t nm_rem(real_t a, real_t b) { return b == 0.0 ? a : a - trunc(a / b) * b; }
 static inline real_t nm_min(real_t a, real_t b) { return isnan(a) ? b : (isnan(b) ? a : (b < a ? b : a)); }
 static inline real_t nm_max(real_t a, real_t b) { return isnan(a) ? b : (isnan(b) ? a : (b > a ? b : a)); }
+/* Vectors (a chart's vector data): 1-based index k of n elements, clamped to the vector. */
+static inline int nm_ix(real_t k, int n) { return !(k >= 1.0) ? 0 : (k >= (real_t)n ? n - 1 : (int)k - 1); }
+static inline real_t nm_vsum(const real_t *v, int n) { real_t s = 0.0; int k; for (k = 0; k < n; ++k) s += v[k]; return s; }
+static inline real_t nm_vmin(const real_t *v, int n) { real_t m = v[0]; int k; for (k = 1; k < n; ++k) m = nm_min(m, v[k]); return m; }
+static inline real_t nm_vmax(const real_t *v, int n) { real_t m = v[0]; int k; for (k = 1; k < n; ++k) m = nm_max(m, v[k]); return m; }
 "#;
 
 #[cfg(test)]
@@ -411,7 +653,7 @@ mod tests {
     #[test]
     fn compound_assignment_in_c() {
         let known: HashSet<String> = ["y".to_string()].into();
-        let tr = CTranslator { known: &known, what: "test" };
+        let tr = CTranslator::scalar(&known, "test");
         let mut out = String::new();
         tr.block(&parse("k = 1; k += 2; k++; y = k;", "test").unwrap(), 0, &mut out).unwrap();
         assert!(out.contains("v_k = (v_k + 2.0);") || out.contains("v_k = v_k + 2"), "{out}");
