@@ -119,6 +119,53 @@ impl Raster {
     }
 }
 
+/// How the markers of a [`Bubbles`] layer are coloured.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BubbleColors {
+    /// All in the layer's colour.
+    One,
+    /// One value per point, through the figure's colormap (`scatter(x, y, s, c)`).
+    Values(Vec<f64>),
+    /// One `#rrggbb` per point (an N×3 matrix of RGB rows).
+    Rgb(Vec<String>),
+}
+
+/// Markers with a size and colour per point: `scatter(x, y, s, c)`, `geoscatter`,
+/// `bubblechart`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bubbles {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    /// Marker areas in points² (MATLAB's `S`; 36 is the usual marker), one per point.
+    pub sizes: Vec<f64>,
+    pub colors: BubbleColors,
+    /// Solid markers; otherwise outlines.
+    pub filled: bool,
+    pub marker: super::Marker,
+    pub label: Option<String>,
+    /// Show the colormap beside the plot (`colorbar`); colours by value only.
+    pub colorbar: bool,
+}
+
+impl Bubbles {
+    /// The range of the colour values.
+    pub fn crange(&self) -> (f64, f64) {
+        match &self.colors {
+            BubbleColors::Values(v) => {
+                let (a, b) = span(v);
+                if !a.is_finite() {
+                    (0.0, 1.0)
+                } else if b - a < 1e-300 {
+                    (a - 0.5, b + 0.5)
+                } else {
+                    (a, b)
+                }
+            }
+            _ => (0.0, 1.0),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Layer {
     Field(Field),
@@ -129,6 +176,7 @@ pub enum Layer {
     ErrorBar(ErrorBar),
     Hist(Hist),
     Raster(Raster),
+    Bubbles(Bubbles),
 }
 
 fn span(v: &[f64]) -> (f64, f64) {
@@ -209,6 +257,10 @@ impl Layer {
                 let [a, b, c, d] = r.edges();
                 [a.min(b), a.max(b), c.min(d), c.max(d)]
             }
+            Layer::Bubbles(b) => {
+                let ((a, bb), (c, d)) = (span(&b.x), span(&b.y));
+                [a, bb, c, d]
+            }
             Layer::Surface(_) | Layer::Pie(_) => return None,
         };
         b.iter().all(|v| v.is_finite()).then_some(b)
@@ -229,6 +281,7 @@ impl Layer {
             Layer::Quiver(q) => q.label.as_deref(),
             Layer::ErrorBar(e) => e.label.as_deref(),
             Layer::Hist(h) => h.label.as_deref(),
+            Layer::Bubbles(b) => b.label.as_deref(),
             _ => None,
         }
     }
@@ -240,6 +293,10 @@ impl Layer {
                 let (lo, hi) = f.zrange();
                 let bands = if f.kind == FieldKind::Filled { Some(f.levels()) } else { None };
                 Some(super::field::Colorbar { lo, hi, bands })
+            }
+            Layer::Bubbles(b) if b.colorbar && matches!(b.colors, BubbleColors::Values(_)) => {
+                let (lo, hi) = b.crange();
+                Some(super::field::Colorbar { lo, hi, bands: None })
             }
             Layer::Raster(r) if r.colorbar => match &r.pixels {
                 Pixels::Scaled { lo, hi, .. } => Some(super::field::Colorbar { lo: *lo, hi: if hi > lo { *hi } else { lo + 1.0 }, bands: None }),
@@ -264,6 +321,10 @@ impl Layer {
             Layer::Quiver(q) => vec![&q.x, &q.y, &q.u, &q.v],
             Layer::ErrorBar(e) => vec![&e.x, &e.y, &e.err],
             Layer::Hist(h) => vec![&h.edges, &h.counts],
+            Layer::Bubbles(b) => match &b.colors {
+                BubbleColors::Values(c) => vec![&b.x, &b.y, &b.sizes, c],
+                _ => vec![&b.x, &b.y, &b.sizes],
+            },
             Layer::Raster(r) => {
                 return match &r.pixels {
                     Pixels::Rgba(b) => super::fnv(b.chunks(8).map(|c| c.iter().fold(0u64, |a, &b| a << 8 | b as u64)).chain([r.width as u64])),

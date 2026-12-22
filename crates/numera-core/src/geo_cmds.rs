@@ -112,6 +112,11 @@ fn finish(mut fig: Figure, o: &MapOpts) -> Figure {
     for s in &mut fig.series {
         s.x.iter_mut().for_each(|v| *v = wrap_lon(*v));
     }
+    for l in &mut fig.layers {
+        if let Layer::Bubbles(b) = l {
+            b.x.iter_mut().for_each(|v| *v = wrap_lon(*v));
+        }
+    }
     fig.geo = Some(GeoAxes { projection: o.projection.unwrap_or_default(), basemap: o.basemap.unwrap_or_default(), projected: false });
     fig.axis_equal = true;
     fig.grid = true;
@@ -184,13 +189,17 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "geoscatter",
-        "geoscatter(lat, lon) — markers on a map (latitude first, degrees); marker specs and options as scatter,\n  e.g. geoscatter(lat, lon, \"r^\"); \"Projection\" and \"Basemap\" as geoplot",
+        "geoscatter(lat, lon) — markers on a map (latitude first, degrees); marker specs and options as scatter,\n  e.g. geoscatter(lat, lon, \"r^\"); geoscatter(lat, lon, s, c, \"filled\") sizes (points²) and colours each marker\n  (one value per point through the colormap, or RGB rows), as scatter; \"Projection\" and \"Basemap\" as geoplot",
         |it, a, _| {
             let (a, o) = take_map_options(a)?;
-            if a.len() >= 3 && text(&a[2]).is_none() {
-                return Err(Error::msg("geoscatter takes lat, lon and then a marker spec or options").hint("per-point sizes and colours are not supported yet; to colour by value, use geodensityplot(lat, lon, w) or several geoscatter calls with hold on"));
-            }
-            let fig = xy_figure(swap_pairs(a, "geoscatter")?, PlotKind::Scatter)?;
+            let fig = if crate::plot_cmds::is_bubble_call(&a) {
+                check_degrees(&a[0], &a[1])?;
+                let mut a = a;
+                a.swap(0, 1);
+                crate::plot_cmds::bubbles_figure(a)?
+            } else {
+                xy_figure(swap_pairs(crate::plot_cmds::strip_filled(a, PlotKind::Scatter), "geoscatter")?, PlotKind::Scatter)?
+            };
             push_map(it, finish(fig, &o), &o);
             Ok(vec![])
         },

@@ -244,8 +244,10 @@ impl Figure {
             s.y.iter_mut().for_each(|v| *v = p.y(*v));
         }
         for l in &mut f.layers {
-            if let Layer::Raster(r) = l {
-                *r = project_raster(r, p);
+            match l {
+                Layer::Raster(r) => *r = project_raster(r, p),
+                Layer::Bubbles(b) => b.y.iter_mut().for_each(|v| *v = p.y(*v)),
+                _ => {}
             }
         }
         f.axis_equal = true;

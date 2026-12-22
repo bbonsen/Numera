@@ -92,7 +92,6 @@ fn density_and_errors() {
     for (src, hint) in [
         ("geoplot([1 2], [3 4], [5 6])", "pairs"),
         ("geoplot([100 0], [0 0])", "latitude first"),
-        ("geoscatter([1 2], [3 4], 10, [1 2])", "not supported yet"),
         ("geoplot([1 2], [3 4], \"Projection\", \"robinson\")", "mercator"),
         ("geoplot([1 2], [3 4], \"Basemap\", \"satellite\")", "coastlines"),
         ("plot(1:3); geobasemap none", "not a map"),
@@ -111,4 +110,44 @@ fn nan_breaks_lines() {
     let svg = it.take_figures()[0].to_svg();
     let d = svg.split(r#"<path d=""#).nth(1).unwrap().split('"').next().unwrap();
     assert_eq!(d.matches('M').count(), 2, "two pieces: {d}");
+}
+
+#[test]
+fn scatter_sizes_and_colours() {
+    use numera_core::plot::BubbleColors;
+    let mut it = Interpreter::new();
+    // values through the colormap, one size per point, solid
+    eval(&mut it, "scatter([1 2 3], [4 5 6], [10 40 90], [0 5 10], \"filled\"); colorbar");
+    let f = &it.take_figures()[0];
+    let Layer::Bubbles(b) = &f.layers[0] else { panic!("bubbles") };
+    assert_eq!(b.sizes, vec![10.0, 40.0, 90.0]);
+    assert_eq!(b.colors, BubbleColors::Values(vec![0.0, 5.0, 10.0]));
+    assert!(b.filled && b.colorbar);
+    let svg = f.to_svg();
+    // area 90 points² → radius √90 / 2
+    assert!(svg.contains(&format!(r#"r="{:.2}""#, 90f64.sqrt() / 2.0)), "sized markers");
+    // RGB rows, one colour, a marker and outlines
+    eval(&mut it, "scatter([1 2], [3 4], 50, [1 0 0; 0 0 1])");
+    let f = &it.take_figures()[0];
+    let Layer::Bubbles(b) = &f.layers[0] else { panic!("bubbles") };
+    assert_eq!(b.colors, BubbleColors::Rgb(vec!["#ff0000".into(), "#0000ff".into()]));
+    assert!(f.to_svg().contains(r##"fill="none" stroke="#ff0000""##), "outlined");
+    eval(&mut it, "scatter([1 2], [3 4], [], \"r\", \"s\", \"filled\", \"DisplayName\", \"sites\")");
+    let f = &it.take_figures()[0];
+    let Layer::Bubbles(b) = &f.layers[0] else { panic!("bubbles") };
+    assert_eq!((b.sizes.clone(), b.label.as_deref()), (vec![36.0], Some("sites")));
+    assert_eq!(f.layer_styles[0].color.as_deref(), Some("#dc2626"));
+    // wrong counts are explained
+    let e = it.eval("scatter([1 2 3], [1 2 3], [1 2])").unwrap_err();
+    assert!(format!("{e:?}").contains("2 marker sizes for 3 points"));
+    // geoscatter: latitude first, longitudes wrapped, Mercator projects the markers too
+    eval(&mut it, "geoscatter([0 60], [10 370], [20 80], [1 2], \"Projection\", \"mercator\")");
+    let f = &it.take_figures()[0];
+    let Layer::Bubbles(b) = &f.layers[0] else { panic!("bubbles") };
+    assert_eq!((b.x.clone(), b.y.clone()), (vec![10.0, 10.0], vec![0.0, 60.0]));
+    let Layer::Bubbles(p) = &f.projected().layers[0] else { panic!("bubbles") };
+    assert!((p.y[1] - 75f64.to_radians().tan().ln().to_degrees()).abs() < 1e-9);
+    // a plain geoscatter ignores "filled" (its markers are solid)
+    eval(&mut it, "geoscatter([50 51], [4 5], \"filled\")");
+    assert_eq!(it.take_figures()[0].series.len(), 1);
 }
