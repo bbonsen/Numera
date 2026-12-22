@@ -23,7 +23,7 @@ use crate::value::{fmt_num, Value};
 pub fn register(it: &mut Interpreter) {
     it.register(
         "anovan",
-        "[p, tbl, stats, terms] = anovan(y, group) — N-way analysis of variance: one p-value per term. group is a cell array with one grouping variable per factor (numbers or text, one label per value of y), or a matrix with one column per factor.\n  Options: \"Model\" (\"linear\": main effects (default), \"interaction\": also all two-way interactions, \"full\": all interactions, a number k: interactions up to k factors, or a matrix of terms, one row of 0/1 per term),\n  \"Sstype\" (1, 2 or 3 (default)), \"Varnames\" (factor names; default X1, X2, ...), \"Continuous\" (indices of factors that are numbers, not groups), \"Display\" (\"on\" (default) or \"off\").\n  tbl is the table as a cell array (Source, Sum Sq., d.f., Singular?, Mean Sq., F, Prob>F); stats has the residuals, dfe, mse, nlevels and varnames; terms is the term matrix.\n  Example: p = anovan(y, {g1, g2}, \"Model\", \"interaction\", \"Varnames\", {\"A\", \"B\"})",
+        "[p, tbl, stats, terms] = anovan(y, group) — N-way analysis of variance: one p-value per term. group is a cell array with one grouping variable per factor (numbers or text, one label per value of y), or a matrix with one column per factor.\n  Options: \"Model\" (\"linear\": main effects (default), \"interaction\": also all two-way interactions, \"full\": all interactions, a number k: interactions up to k factors, or a matrix of terms, one row of 0/1 per term),\n  \"Sstype\" (1, 2 or 3 (default)), \"Varnames\" (factor names; default X1, X2, ...), \"Continuous\" (indices of factors that are numbers, not groups), \"Display\" (\"on\" (default) or \"off\").\n  tbl is the table as a cell array (Source, Sum Sq., d.f., Singular?, Mean Sq., F, Prob>F); stats has the residuals, dfe, mse, nlevels, varnames, and the fitted effect-coded coeffs (with coeffcov, termcols, grpnames, vmeans) for multcompare; terms is the term matrix.\n  Example: p = anovan(y, {g1, g2}, \"Model\", \"interaction\", \"Varnames\", {\"A\", \"B\"})",
         anovan,
     );
 }
@@ -323,6 +323,40 @@ fn anovan(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
         }
         m
     };
+    let mut stats_extra: Vec<(String, Value)> = Vec::new();
+    if nargout > 2 {
+        // the fitted effect-coded coefficients and their covariance, for multcompare
+        let mut design: Vec<&Vec<f64>> = vec![&ones];
+        for b in &blocks {
+            design.extend(b.iter());
+        }
+        let p = design.len();
+        let x = Matrix::new(n, p, design.iter().flat_map(|c| c.iter().copied()).collect());
+        let (coeffs, cov) = coefficients(&x, &yv, mse);
+        let grpnames: Vec<Value> = factors
+            .iter()
+            .map(|f| match f {
+                Factor::Groups(_, names) => text_cell(names),
+                Factor::Continuous(_) => cell_val(CellArray::new(0, 0, vec![])),
+            })
+            .collect();
+        let vmeans: Vec<f64> = factors
+            .iter()
+            .map(|f| match f {
+                Factor::Continuous(v) => v.iter().sum::<f64>() / v.len() as f64,
+                Factor::Groups(..) => f64::NAN,
+            })
+            .collect();
+        let mut termcols = vec![1.0];
+        termcols.extend(blocks.iter().map(|b| b.len() as f64));
+        stats_extra = vec![
+            ("coeffs".into(), Value::Num(Matrix::col_vec(coeffs))),
+            ("coeffcov".into(), Value::Num(cov)),
+            ("termcols".into(), Value::Num(Matrix::col_vec(termcols))),
+            ("grpnames".into(), cell_val(CellArray::new(nf, 1, grpnames))),
+            ("vmeans".into(), Value::Num(Matrix::col_vec(vmeans))),
+        ];
+    }
     if nargout > 2 {
         let nlevels: Vec<f64> = factors.iter().map(|f| match f {
             Factor::Groups(_, names) => names.len() as f64,
@@ -337,12 +371,40 @@ fn anovan(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
             ("continuous".into(), Value::Num(Matrix::row_vec(continuous.iter().map(|&c| c as i32 as f64).collect()))),
             ("varnames".into(), text_cell(&varnames)),
             ("terms".into(), Value::Num(term_matrix())),
-        ])));
+        ]
+        .into_iter()
+        .chain(stats_extra)
+        .collect())));
     }
     if nargout > 3 {
         out.push(Value::Num(term_matrix()));
     }
     Ok(out)
+}
+
+/// Least-squares coefficients of y on the columns of x (columns that depend on others get
+/// 0, as in fitlm) and their covariance mse·(X'X)⁻¹.
+fn coefficients(x: &Matrix, y: &[f64], mse: f64) -> (Vec<f64>, Matrix) {
+    let (n, p) = (x.rows, x.cols);
+    let mut keep = super::describe::independent_columns(x);
+    keep.sort_unstable();
+    let k = keep.len();
+    let xk = Matrix::new(n, k, keep.iter().flat_map(|&c| (0..n).map(move |r| x.get(r, c))).collect());
+    let mut b = vec![0.0; p];
+    let mut cov = Matrix::zeros(p, p);
+    if let Ok(bk) = xk.solve(&Matrix::col_vec(y.to_vec())) {
+        for (i, &c) in keep.iter().enumerate() {
+            b[c] = bk.data[i];
+        }
+    }
+    if let Ok(inv) = xk.transpose().matmul(&xk).and_then(|m| m.inv()) {
+        for (i, &ci) in keep.iter().enumerate() {
+            for (j, &cj) in keep.iter().enumerate() {
+                cov.set(ci, cj, mse * inv.get(i, j));
+            }
+        }
+    }
+    (b, cov)
 }
 
 /// Which terms a model includes.

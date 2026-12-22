@@ -189,6 +189,7 @@ impl Interpreter {
         crate::everyday::register(&mut it);
         crate::everyday_numeric::register(&mut it);
         crate::everyday_data::register(&mut it);
+        crate::everyday_more::register(&mut it);
         crate::scattered::register(&mut it);
         crate::optim::register(&mut it);
         crate::numtype::register(&mut it);

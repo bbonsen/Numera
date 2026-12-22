@@ -285,6 +285,44 @@ const CASES: &[(&str, &str, Want)] = &[
     ("A = cat(3, [1 2; 3 4], [5 7; 9 11]); [x, q, r] = gradient(A, 1, 1, [0 2]);", "x", S(&[2, 2, 2], &[1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0])),
     ("x = gradient(5);", "x", N(&[0.0])),
     ("v = -2:0.5:2; [X, Y] = meshgrid(v); Z = X .* exp(-X.^2 - Y.^2); [px, py] = gradient(Z, 0.5); x = [px(3, 4) py(3, 4)];", "x", N(&[0.1353352832366127, -0.2622228305443673])),
+    // del2: MATLAB's examples (a quadratic gives ∇²U/4) and uneven spacing with linear extrapolation
+    ("x = del2([1 4 9 16 25]);", "x", N(&[0.5, 0.5, 0.5, 0.5, 0.5])),
+    ("[X, Y] = meshgrid(-2:2); x = del2(X.^2 + Y.^2); x = [min(x(:)) max(x(:))];", "x", N(&[1.0, 1.0])),
+    ("[X, Y] = meshgrid(0:0.5:2, 0:3); x = del2(X.^2 + 3*Y.^2, 0.5, 1); x = [min(x(:)) max(x(:))];", "x", N(&[2.0, 2.0])),
+    ("x = del2([1 4 9 16 25], [0 1 3 4 6]);", "x", N(&[-0.5, -1.0 / 12.0, 0.75, -5.0 / 12.0, -2.75])),
+    ("x = del2([1 2 4]);", "x", N(&[0.25, 0.25, 0.25])),
+    // delaunayTriangulation and its queries
+    ("DT = delaunayTriangulation([0 1 0 1 0.4]', [0 0 1 1 0.6]'); x = size(DT.ConnectivityList);", "x", N(&[4.0, 3.0])),
+    ("DT = delaunayTriangulation([0 1 0 1 0.4]', [0 0 1 1 0.6]'); [t, bc] = pointLocation(DT, 0.5, 0.2); x = [sort(DT.ConnectivityList(t, :)) sort(bc)];", "x", N(&[1.0, 2.0, 5.0, 0.3, 1.0 / 3.0, 11.0 / 30.0])),
+    ("DT = delaunayTriangulation([0 1 0 1 0.4]', [0 0 1 1 0.6]'); x = pointLocation(DT, [3 3]);", "x", N(&[f64::NAN])),
+    ("DT = delaunayTriangulation([0 1 0 1 0.4]', [0 0 1 1 0.6]'); [v, d] = nearestNeighbor(DT, [0.9 0.9; 0.1 0.2]); x = [v' d'];", "x", N(&[4.0, 1.0, 0.1414213562373095, 0.22360679774997896])),
+    ("DT = delaunayTriangulation([0 1 0 1 0.4]', [0 0 1 1 0.6]'); x = convexHull(DT)';", "x", N(&[1.0, 2.0, 4.0, 3.0, 1.0])),
+    ("DT = delaunayTriangulation([0 1 0 1 0.4]', [0 0 1 1 0.6]'); x = [size(edges(DT), 1) sum(isnan(neighbors(DT)(:)))];", "x", N(&[8.0, 4.0])),
+    ("DT = delaunayTriangulation([0 1 0]', [0 0 1]'); [c, r] = circumcenter(DT); x = [c r];", "x", N(&[0.5, 0.5, std::f64::consts::FRAC_1_SQRT_2])),
+    ("DT = delaunayTriangulation([0 1 0 1 0.4]', [0 0 1 1 0.6]'); a = vertexAttachments(DT, 5); x = numel(a{1});", "x", N(&[4.0])),
+    // multcompare after anovan: population marginal means (unbalanced two-way, checked against cell means)
+    ("y = [1 2 3 5 6 4 8 9 10 7]'; g1 = [1 1 1 1 1 2 2 2 2 2]'; g2 = [1 1 2 2 2 1 2 2 2 2]'; [~, ~, st] = anovan(y, {g1, g2}, 'Model', 'full', 'Display', 'off'); [c, m] = multcompare(st, 'Display', 'off'); x = [c m(:)'];", "x", N(&[1.0, 2.0, -5.465361804157272, -19.0 / 6.0, -0.8679715291760606, 0.015026675753947274, 37.0 / 12.0, 6.25, 0.5941458232279844, 0.7276770498572075])),
+    ("y = [1 2 3 5 6 4 8 9 10 7]'; g1 = [1 1 1 1 1 2 2 2 2 2]'; g2 = [1 1 2 2 2 1 2 2 2 2]'; [~, ~, st] = anovan(y, {g1, g2}, 'Model', 'full', 'Display', 'off'); [~, m] = multcompare(st, 'Dimension', [1 2], 'Display', 'off'); x = m(:, 1)';", "x", N(&[1.5, 4.0, 14.0 / 3.0, 8.5])),
+    ("y = [1 2 3 5 6 4 8 9 10 7]'; g = [1 1 1 2 2 2 3 3 3 3]'; [~, ~, s1] = anovan(y, {g}, 'Display', 'off'); [~, ~, s2] = anova1(y, g, 'off'); x = max(max(abs(multcompare(s1, 'Display', 'off') - multcompare(s2, 'Display', 'off')))) < 1e-12;", "x", B(&[1.0])),
+    ("y = [1 2 3 5 6 4 8 9 10 7]'; g1 = [1 1 1 1 1 2 2 2 2 2]'; g2 = [1 1 2 2 2 1 2 2 2 2]'; [~, ~, st] = anovan(y, {g1, g2}, 'Model', 'full', 'Display', 'off'); [~, ~, ~, g] = multcompare(st, 'Dimension', [1 2], 'Display', 'off'); x = strcmp(g{3}, 'X1=1,X2=2');", "x", B(&[1.0])),
+    // coordinates, polygons, nearest points
+    ("[t, r] = cart2pol([1 0 -1], [1 2 0]); x = [t r];", "x", N(&[std::f64::consts::FRAC_PI_4, std::f64::consts::FRAC_PI_2, std::f64::consts::PI, std::f64::consts::SQRT_2, 2.0, 1.0])),
+    ("[a, b] = pol2cart(pi/2, 2); x = [a b];", "x", N(&[1.2246467991473532e-16, 2.0])),
+    ("[p, q, r] = sph2cart(pi/4, pi/6, 2); [a, e, s] = cart2sph(p, q, r); x = [a e s r];", "x", N(&[std::f64::consts::FRAC_PI_4, std::f64::consts::FRAC_PI_6, 2.0, 1.0])),
+    ("x = polyarea([0 0; 2 1; 2 1; 0 0], [0 0; 0 0; 2 3; 2 3]);", "x", N(&[4.0, 3.0])),
+    ("[a, b] = inpolygon([0.5 1 2 0.5], [0.5 0.5 2 1], [0 1 1 0], [0 0 1 1]); x = double([a b]);", "x", N(&[1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0])),
+    ("x = inpolygon(0.5, 0.5, [0 3 3 0 NaN 0.2 0.8 0.8 0.2], [0 0 3 3 NaN 0.2 0.2 0.8 0.8]);", "x", B(&[0.0])),
+    ("[k, a] = convhull([0 1 0 1 0.5 0.5], [0 0 1 1 0.5 0]); x = [k' a];", "x", N(&[1.0, 2.0, 4.0, 3.0, 1.0, 1.0])),
+    ("[k, d] = dsearchn([0 0; 1 1; 2 0], [0.9 0.8; 2 2]); x = [k' d'];", "x", N(&[2.0, 2.0, 0.22360679774997896, std::f64::consts::SQRT_2])),
+    // signals
+    ("x = unwrap([0 3 -3 -0.5]);", "x", N(&[0.0, 3.0, 3.2831853071795862, 5.783185307179586])),
+    ("x = [rms([3 4; 0 0]) peak2peak([1 5 -2]) peak2rms([1 -3 1 1])];", "x", N(&[2.1213203435596424, 2.8284271247461903, 7.0, 1.7320508075688772])),
+    ("x = [mag2db(10) db2mag(20) pow2db(100) db2pow(-10)];", "x", N(&[20.0, 10.0, 20.0, 0.1])),
+    ("x = imag(hilbert([1 2 3 4 5]));", "x", N(&[1.701301616704079, -1.376381920471173, -0.6498393924658127, -1.376381920471173, 1.701301616704079])),
+    ("x = interpft([1 2 3 4 5 6]', 4)';", "x", N(&[1.0, 2.767949192431123, 4.0, 6.232050807568877])),
+    ("[f, v] = ecdf([3 1 2 2]); x = [f' v'];", "x", N(&[0.0, 0.25, 0.75, 1.0, 1.0, 1.0, 2.0, 3.0])),
+    ("x = bsxfun(@minus, [1 2; 3 4], [1 2]);", "x", N(&[0.0, 2.0, 0.0, 2.0])),
+    ("x = [quad(@(t) t.^2, 0, 1) dblquad(@(a, b) a.*b, 0, 1, 0, 2) triplequad(@(a, b, c) a + b + c, 0, 1, 0, 1, 0, 1)];", "x", N(&[1.0 / 3.0, 1.0, 1.5])),
 ];
 
 fn check(code: &str, var: &str, want: &Want) -> Result<(), String> {
