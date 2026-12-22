@@ -84,3 +84,81 @@ fn typeset_with_formats() {
     assert_eq!(run("v = 90 * unit(\"km/h\"); disp(sprintf('v = %tex (%.1f)', v, v))"), "v = $90\\,\\mathrm{km/h}$ (90.0)\n");
     assert_eq!(run("disp(latex(25 * unit(\"m/s\"), \"km/h\"))"), "90\\,\\mathrm{km/h}\n");
 }
+
+#[test]
+fn temperatures_with_an_offset() {
+    // conversions add the offset
+    assert_eq!(run("T = 20 * unit(\"°C\"); disp(convert(T, \"K\")); disp(convert(T, \"°F\"))"), "293.1500 K\n68 °F\n");
+    assert_eq!(run("disp(convert(300 * unit(\"K\"), \"degC\"))"), "26.8500 degC\n");
+    assert_eq!(run("disp(convert(212 * unit(\"℉\"), \"°C\"))"), "100 °C\n");
+    assert_eq!(run("disp(convert([0 100] * unit(\"°C\"), \"°F\"))"), "    32   212  (°F)\n");
+    // two temperatures: their difference is in Δ°C, and converts by the scale alone
+    assert_eq!(run("d = 30 * unit(\"°C\") - 68 * unit(\"°F\")"), "d = 10 Δ°C\n");
+    assert_eq!(run("d = 30 * unit(\"°C\") - 20 * unit(\"°C\"); disp(convert(d, \"K\")); disp(convert(d, \"Δ°F\"))"), "10 K\n18 Δ°F\n");
+    // a difference, or K, added to a temperature
+    assert_eq!(run("T = 20 * unit(\"°C\") + 5 * unit(\"K\")"), "T = 25 °C\n");
+    assert_eq!(run("T = 9 * unit(\"Δ°F\") + 20 * unit(\"°C\")"), "T = 25 °C\n");
+    assert_eq!(run("T = 20 * unit(\"°C\") - 2 * unit(\"Δ°C\")"), "T = 18 °C\n");
+    // comparisons: K is absolute there
+    assert_eq!(run("disp(20 * unit(\"°C\") < 300 * unit(\"K\")); disp(50 * unit(\"°F\") > 15 * unit(\"°C\")); disp(unit(\"°C\") > 0)"), "1\n0\n1\n");
+    // heat: a difference times a heat capacity
+    assert_eq!(run("Q = 4186 * unit(\"J/(kg*K)\") * 2 * unit(\"kg\") * (30 * unit(\"°C\") - 20 * unit(\"°C\"))"), "Q = 83720 J\n");
+    // arrays and functions
+    assert_eq!(run("T = [20 * unit(\"°C\"), 300 * unit(\"K\")]; disp(double(T))"), "        20   26.8500\n");
+    assert_eq!(run("T = [18 22 20] * unit(\"°C\"); m = mean(T), s = std(T), d = diff(T)"), "m = 20 °C\ns = 2 Δ°C\nd (Δ°C) =\n\n    4   -2\n\n");
+    assert_eq!(run("disp(latex(21.5 * unit(\"°C\"))); disp(latex(3 * unit(\"Δ°F\")))"), "21.5\\,\\mathrm{^{\\circ}C}\n3\\,\\mathrm{\\Delta ^{\\circ}F}\n");
+    // what is refused, and why
+    assert!(err("20 * unit(\"°C\") + 30 * unit(\"°C\")").contains("cannot add two temperatures in °C and °C | subtract them"));
+    assert!(err("20 * unit(\"°C\") + 5").contains("cannot add a plain number to a temperature in °C | give the number a unit: x * unit(\"Δ°C\")"));
+    assert!(err("2 * unit(\"Δ°C\") - 20 * unit(\"°C\")").contains("cannot subtract a temperature"));
+    assert!(err("20 * unit(\"°C\") * unit(\"J/K\")").contains("cannot be multiplied or divided by a unit"));
+    assert!(err("(20 * unit(\"°C\"))^2").contains("convert it to K first"));
+    assert!(err("sum([1 2] * unit(\"°C\"))").contains("cannot be added up"));
+    assert!(err("convert(5 * unit(\"Δ°C\"), \"°C\")").contains("a temperature difference in Δ°C cannot become a temperature in °C"));
+    assert!(err("convert(5 * unit(\"°C\"), \"Δ°C\")").contains("is not a difference"));
+    assert!(err("unit(\"J/°C\")").contains("°C is a temperature on a scale with an offset and cannot be part of \"J/°C\"; use a difference (Δ°C) or K"));
+    assert!(err("20 * unit(\"°C\") < 3 * unit(\"Δ°C\")").contains("cannot compare a temperature with a temperature difference"));
+}
+
+#[test]
+fn tables_keep_units() {
+    let out = run("T = table(\"t\", [0; 1] * unit(\"h\"), \"v\", [50; 90] * unit(\"km/h\"), \"name\", \"a,b\")");
+    assert!(out.contains("t (h)    v (km/h)    name"), "{out}");
+    // a column reads back as a quantity; assigning one keeps its unit
+    assert_eq!(run("T = table(\"v\", [50; 90] * unit(\"km/h\")); d = T.v(2) * 2 * unit(\"h\")"), "d = 180 km\n");
+    assert_eq!(run("T = table(\"x\", [1; 2]); T.T = [20; 21] * unit(\"°C\"); disp(unitof(T.T)); disp(unitof(T.x))"), "°C\n\n");
+    assert_eq!(run("T = table(\"v\", [1; 2] * unit(\"m/s\")); T.v = [3; 4]; disp(isquantity(T.v))"), "0\n");
+    // rows and columns taken out keep the units
+    assert_eq!(run("T = table(\"a\", [1; 2], \"v\", [1; 2] * unit(\"m/s\")); disp(unitof(head(T, 1).v))"), "m/s\n");
+    let tex = run("T = table(\"v\", [50; 90] * unit(\"km/h\")); disp(latex(T))");
+    assert!(tex.contains("\\mathbf{\\text{v}}\\;(\\mathrm{km/h})"), "{tex}");
+}
+
+#[test]
+fn plot_axes_show_units() {
+    let figs = |src: &str| {
+        let mut it = Interpreter::new();
+        let (out, e) = it.run(src);
+        assert!(e.is_none(), "{src}: {e:?}\n{out}");
+        it.take_figures()
+    };
+    let f = figs("t = (0:3) * unit(\"s\"); v = [0 1 2 3] * unit(\"km/h\"); plot(t, v); xlabel(\"Time\")");
+    assert_eq!((f[0].axis_label(true).as_deref(), f[0].axis_label(false).as_deref()), (Some("Time (s)"), Some("(km/h)")));
+    assert!(f[0].to_svg().contains("Time (s)"));
+    // under hold on, a speed in m/s goes on the km/h axis converted
+    let f = figs("t = [0 1] * unit(\"s\"); plot(t, [0 36] * unit(\"km/h\")); hold on; plot(t, [0 10] * unit(\"m/s\"))");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].series[1].y, vec![0.0, 36.0]);
+    // within one call too, and the unit already in the label is not repeated
+    let f = figs("plot([0 1], [0 1] * unit(\"m\"), [0 1], [0 1] * unit(\"cm\"), \"ylabel\", \"Height [m]\")");
+    assert_eq!(f[0].series[1].y, vec![0.0, 0.01]);
+    assert_eq!(f[0].axis_label(false).as_deref(), Some("Height [m]"));
+    // limits in any unit of the axis
+    let f = figs("plot([0 60] * unit(\"min\"), [1 2]); xlim([0 2] * unit(\"h\"))");
+    assert_eq!(f[0].xlim, Some((0.0, 120.0)));
+    // a table column with a unit
+    let f = figs("T = table(\"t\", [0; 1] * unit(\"s\"), \"T\", [20; 25] * unit(\"°C\")); plot(T, \"t\", \"T\")");
+    assert_eq!((f[0].axis_label(true).as_deref(), f[0].axis_label(false).as_deref()), (Some("t (s)"), Some("T (°C)")));
+    assert!(err("plot([0 1], [0 1] * unit(\"m\"), [0 1], [0 1] * unit(\"s\"))").contains("the y axis shows a length (m); cannot plot a time (s) on it too"));
+    assert!(err("plot([0 1], [0 1] * unit(\"m\")); hold on; plot([0 1], [2 3] * unit(\"kg\"))").contains("cannot add a mass (kg) to it under hold on"));
+}

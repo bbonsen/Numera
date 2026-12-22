@@ -27,11 +27,15 @@ fn table_val(t: Table) -> Result<Vec<Value>> {
     Ok(vec![Value::Table(Rc::new(t))])
 }
 
-/// `T.name`: a numeric column as a column vector, a text column as a string array.
+/// `T.name`: a numeric column as a column vector (a quantity when the column has a unit), a
+/// text column as a string array.
 pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
     match v {
         Value::Table(t) => match t.column(name)? {
-            Column::Num(c) => Ok(Value::Num(Matrix::col_vec(c.clone()))),
+            Column::Num(c) => Ok(match t.unit(name) {
+                Some(u) => crate::units::quantity(Matrix::col_vec(c.clone()), u.clone()),
+                None => Value::Num(Matrix::col_vec(c.clone())),
+            }),
             Column::Str(c) => Ok(crate::strings::column(c.clone())),
             Column::Time(k, c) => Ok(crate::time::value(*k, Matrix::col_vec(c.clone()))),
             Column::Complex(re, im) => Ok(Column::complex_value(re, im)),
@@ -40,8 +44,17 @@ pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
     }
 }
 
-/// `t` with column `name` added or replaced (a scalar fills every row).
+/// `t` with column `name` added or replaced (a scalar fills every row). A quantity keeps its
+/// unit in the table.
 pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
+    let unit = match &v {
+        Value::Quantity(q) => Some(q.unit.clone()),
+        _ => None,
+    };
+    let v = match v {
+        Value::Quantity(q) => Value::Num(q.value.clone()),
+        v => v,
+    };
     let col = match &v {
         Value::Str(s) if t.ncols() > 0 && !s.contains(',') => Column::Str(vec![s.clone(); t.nrows()]),
         Value::Str(s) => Column::Str(split_list(s)),
@@ -64,6 +77,10 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
         }
     };
     t.set_column(name, col)?;
+    match unit {
+        Some(u) => t.units.insert(name.to_string(), u),
+        None => t.units.remove(name),
+    };
     Ok(t)
 }
 
@@ -281,11 +298,22 @@ pub fn register(it: &mut Interpreter) {
             }
             let mut names = Vec::new();
             let mut cols = Vec::new();
+            let mut units = std::collections::BTreeMap::new();
             for p in a.chunks(2) {
-                names.push(str_arg(p, 0, "a column name")?.to_string());
-                cols.push(to_column(&p[1])?);
+                let name = str_arg(p, 0, "a column name")?.to_string();
+                // a quantity column keeps its unit: table("v", [50; 90] * unit("km/h"))
+                match &p[1] {
+                    Value::Quantity(q) => {
+                        units.insert(name.clone(), q.unit.clone());
+                        cols.push(to_column(&Value::Num(q.value.clone()))?);
+                    }
+                    v => cols.push(to_column(v)?),
+                }
+                names.push(name);
             }
-            table_val(Table::new(names, cols)?)
+            let mut t = Table::new(names, cols)?;
+            t.units = units;
+            table_val(t)
         },
     );
     it.register("array2table", "array2table(M) / array2table(M, \"a, b, c\") — one table column per matrix column", |_, a, _| {

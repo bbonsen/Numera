@@ -11,6 +11,11 @@
 //! - [`overload`] lets a few functions keep the unit (`sum`, `max`, `abs`…); every other
 //!   function gets a dimensionless quantity as a plain SI number and refuses one with a
 //!   dimension.
+//! - Temperatures on a scale with an offset (°C, °F) are absolute: conversion adds the offset
+//!   (20 °C is 293.15 K and 68 °F), and they stand alone, never in a product. Subtracting two
+//!   gives a difference (Δ°C, Δ°F, which convert by the scale alone); a difference or K can be
+//!   added to a temperature; two temperatures cannot be added. K counts as absolute when
+//!   comparing and converting, and as a difference when added to °C or °F.
 
 use crate::ast::BinOp;
 use crate::error::{Error, Result};
@@ -25,15 +30,32 @@ pub type Dims = [i8; 7];
 const BASE: [&str; 7] = ["m", "kg", "s", "A", "K", "mol", "cd"];
 
 /// A unit symbol: its dimension and scale to SI, and whether SI prefixes may go before it.
+/// A temperature scale with an offset has an SI value of `x * scale + offset`; a difference
+/// on such a scale (`Δ°C`) is marked `delta`.
 struct Symbol {
     name: &'static str,
     dims: Dims,
     scale: f64,
     prefix: bool,
+    offset: f64,
+    delta: bool,
 }
 
 const fn sym(name: &'static str, dims: Dims, scale: f64, prefix: bool) -> Symbol {
-    Symbol { name, dims, scale, prefix }
+    Symbol { name, dims, scale, prefix, offset: 0.0, delta: false }
+}
+
+const TEMP: Dims = [0, 0, 0, 0, 1, 0, 0];
+const F_SCALE: f64 = 5.0 / 9.0;
+
+/// An absolute temperature on a scale with an offset.
+const fn temp(name: &'static str, scale: f64, offset: f64) -> Symbol {
+    Symbol { name, dims: TEMP, scale, prefix: false, offset, delta: false }
+}
+
+/// A temperature difference on such a scale.
+const fn delta(name: &'static str, scale: f64) -> Symbol {
+    Symbol { name, dims: TEMP, scale, prefix: false, offset: 0.0, delta: true }
 }
 
 const PI: f64 = std::f64::consts::PI;
@@ -82,7 +104,26 @@ static SYMBOLS: &[Symbol] = &[
     sym("lb", [0, 1, 0, 0, 0, 0, 0], 0.453_592_37, false),
     sym("lbf", [1, 1, -2, 0, 0, 0, 0], 4.448_221_615_260_5, false),
     sym("psi", [-1, 1, -2, 0, 0, 0, 0], 6_894.757_293_168, false),
+    temp("°C", 1.0, 273.15),
+    temp("degC", 1.0, 273.15),
+    temp("℃", 1.0, 273.15),
+    temp("°F", F_SCALE, 459.67 * F_SCALE),
+    temp("degF", F_SCALE, 459.67 * F_SCALE),
+    temp("℉", F_SCALE, 459.67 * F_SCALE),
+    delta("Δ°C", 1.0),
+    delta("ΔdegC", 1.0),
+    delta("Δ°F", F_SCALE),
+    delta("ΔdegF", F_SCALE),
 ];
+
+/// The difference unit of an absolute temperature unit: °C → Δ°C.
+fn delta_name(name: &str) -> String {
+    match name {
+        "℃" => "Δ°C".into(),
+        "℉" => "Δ°F".into(),
+        n => format!("Δ{n}"),
+    }
+}
 
 const PREFIXES: &[(&str, f64)] = &[
     ("da", 1e1),
@@ -115,6 +156,10 @@ pub struct Term {
     /// Dimension and scale of the symbol to the first power.
     dims: Dims,
     scale: f64,
+    /// The SI value of zero on this scale (°C, °F); 0 for every other unit.
+    offset: f64,
+    /// A temperature difference on a scale with an offset (Δ°C, Δ°F).
+    delta: bool,
 }
 
 impl Term {
@@ -136,14 +181,16 @@ pub struct Quantity {
     pub unit: Unit,
 }
 
-fn lookup(name: &str) -> Option<(Dims, f64)> {
+/// A symbol (with any prefix) as a term to the first power.
+fn lookup(name: &str) -> Option<Term> {
+    let term = |s: &Symbol, f: f64| Term { symbol: name.to_string(), power: 1, dims: s.dims, scale: s.scale * f, offset: s.offset, delta: s.delta };
     if let Some(s) = SYMBOLS.iter().find(|s| s.name == name) {
-        return Some((s.dims, s.scale));
+        return Some(term(s, 1.0));
     }
     for (p, f) in PREFIXES {
         if let Some(rest) = name.strip_prefix(p) {
             if let Some(s) = SYMBOLS.iter().find(|s| s.name == rest && s.prefix) {
-                return Some((s.dims, s.scale * f));
+                return Some(term(s, *f));
             }
         }
     }
@@ -163,7 +210,41 @@ impl Unit {
             // a unit that names two symbols of one dimension (`km/m`): not a unit on its own
             return Err(format!("\"{text}\" mixes units of one kind; write it with one of them"));
         }
+        if let Some(t) = u.terms.iter().find(|t| t.offset != 0.0) {
+            if u.terms.len() > 1 || t.power != 1 {
+                return Err(format!(
+                    "{} is a temperature on a scale with an offset and cannot be part of \"{text}\"; use a difference ({}) or K",
+                    t.symbol,
+                    delta_name(&t.symbol)
+                ));
+            }
+        }
         Ok(u)
+    }
+
+    /// Whether this is an absolute temperature on a scale with an offset (°C, °F).
+    pub fn is_absolute(&self) -> bool {
+        self.terms.iter().any(|t| t.offset != 0.0)
+    }
+
+    /// The SI value of zero in this unit: 273.15 for °C, 0 for anything but °C and °F.
+    fn offset(&self) -> f64 {
+        self.terms.iter().map(|t| t.offset).sum()
+    }
+
+    /// Whether this unit holds a temperature difference on a scale with an offset (Δ°C).
+    fn is_delta(&self) -> bool {
+        self.terms.iter().any(|t| t.delta)
+    }
+
+    /// The difference unit for an absolute temperature: °C → Δ°C; other units are their own.
+    pub fn difference(&self) -> Unit {
+        let terms = self
+            .terms
+            .iter()
+            .map(|t| if t.offset != 0.0 { Term { symbol: delta_name(&t.symbol), offset: 0.0, delta: true, ..t.clone() } } else { t.clone() })
+            .collect();
+        Unit { terms }
     }
 
     pub fn dims(&self) -> Dims {
@@ -212,6 +293,9 @@ impl Unit {
 
     /// This unit to a power; the powers must stay whole numbers.
     fn pow(&self, p: f64) -> std::result::Result<Unit, String> {
+        if self.is_absolute() && p != 1.0 {
+            return Err(format!("a temperature in {} cannot be raised to a power; convert it to K first", self.text()));
+        }
         let mut terms = self.terms.clone();
         for t in &mut terms {
             let q = t.power as f64 * p;
@@ -273,10 +357,7 @@ impl Unit {
         let terms = [1, 0, 2, 3, 4, 5, 6]
             .into_iter()
             .filter(|&k| dims[k] != 0)
-            .map(|k| {
-                let (d, scale) = lookup(BASE[k]).expect("a base unit");
-                Term { symbol: BASE[k].to_string(), power: dims[k], dims: d, scale }
-            })
+            .map(|k| Term { power: dims[k], ..lookup(BASE[k]).expect("a base unit") })
             .collect();
         Unit { terms }
     }
@@ -289,13 +370,23 @@ fn symbol_latex(s: &str) -> String {
         Some(prefix) => format!("{prefix}Ω"),
         None => s.to_string(),
     };
-    s.replace('Ω', "\\Omega ").replace(['µ', 'μ'], "\\mu ").replace('°', "^{\\circ}").trim_end().to_string()
+    s.replace('Ω', "\\Omega ")
+        .replace(['µ', 'μ'], "\\mu ")
+        .replace('℃', "°C")
+        .replace('℉', "°F")
+        .replace('°', "^{\\circ}")
+        .replace('Δ', "\\Delta ")
+        .trim_end()
+        .to_string()
 }
 
 /// A unit in words, for messages: "a length (m)", "a speed in km/h".
 pub fn what(u: &Unit) -> String {
     let dims = u.dims();
     let text = u.text();
+    if dims == TEMP && u.is_delta() {
+        return format!("a temperature difference in {text}");
+    }
     if text == Unit::si(dims).text() {
         describe(dims)
     } else {
@@ -341,14 +432,14 @@ fn tokens(text: &str) -> std::result::Result<Vec<String>, String> {
         if c.is_whitespace() {
             chars.next();
             // a space between two factors multiplies
-            if chars.peek().is_some_and(|&n| n.is_alphabetic() || n == '(' || n == '°') && out.last().is_some_and(|l: &String| l != "*" && l != "/" && l != "(" && l != "^") {
+            if chars.peek().is_some_and(|&n| n.is_alphabetic() || n == '(' || "°℃℉".contains(n)) && out.last().is_some_and(|l: &String| l != "*" && l != "/" && l != "(" && l != "^") {
                 out.push("*".into());
             }
             continue;
         }
-        if c.is_alphabetic() || c == '°' {
+        if c.is_alphabetic() || "°℃℉".contains(c) {
             let mut s = String::new();
-            while let Some(&c) = chars.peek().filter(|c| c.is_alphabetic() || **c == '°') {
+            while let Some(&c) = chars.peek().filter(|c| c.is_alphabetic() || "°℃℉".contains(**c)) {
                 s.push(c);
                 chars.next();
             }
@@ -417,9 +508,9 @@ impl UnitParser<'_> {
             r
         } else if tok == "1" {
             (Unit::default(), 1.0)
-        } else if tok.chars().next().is_some_and(|c| c.is_alphabetic() || c == '°') {
-            let (dims, scale) = lookup(&tok).ok_or_else(|| format!("unknown unit \"{tok}\""))?;
-            (Unit { terms: vec![Term { symbol: tok, power: 1, dims, scale }] }, 1.0)
+        } else if tok.chars().next().is_some_and(|c| c.is_alphabetic() || "°℃℉".contains(c)) {
+            let t = lookup(&tok).ok_or_else(|| format!("unknown unit \"{tok}\""))?;
+            (Unit { terms: vec![t] }, 1.0)
         } else {
             return Err(format!("unexpected \"{tok}\" in a unit"));
         };
@@ -448,19 +539,48 @@ pub fn quantity(value: Matrix, unit: Unit) -> Value {
 }
 
 impl Quantity {
-    /// The numbers in another unit of the same dimension.
+    /// The numbers in another unit of the same dimension. Temperatures on scales with an
+    /// offset convert with it (20 °C is 68 °F); a difference (Δ°C) converts by the scale
+    /// alone and cannot become an absolute temperature, nor one a difference.
     pub fn in_unit(&self, to: &Unit) -> Result<Matrix> {
         if self.unit.dims() != to.dims() {
             return Err(Error::msg(format!("cannot convert {} to {}", what(&self.unit), to.text())));
         }
+        if self.unit.is_delta() && to.is_absolute() {
+            return Err(Error::msg(format!("a temperature difference in {} cannot become a temperature in {}", self.unit.text(), to.text()))
+                .hint(format!("add it to a temperature, or convert it to {}", to.difference().text())));
+        }
+        if self.unit.is_absolute() && to.is_delta() {
+            return Err(Error::msg(format!("a temperature in {} is not a difference; subtract two temperatures to get one", self.unit.text())));
+        }
         let f = self.unit.scale() / to.scale();
-        Ok(if f == 1.0 { self.value.clone() } else { self.value.map(|x| x * f) })
+        let (a, b) = (self.unit.offset(), to.offset());
+        if a == 0.0 && b == 0.0 {
+            return Ok(if f == 1.0 { self.value.clone() } else { self.value.map(|x| x * f) });
+        }
+        let (s, t) = (self.unit.scale(), to.scale());
+        // offsets such as 459.67 × 5/9 are not exact in binary: round away the last digits,
+        // so 20 °C is 68 °F, not 68.00000000000001
+        let snap = |x: f64| {
+            if x == 0.0 || !x.is_finite() {
+                return x;
+            }
+            let m = 10f64.powi(12 - x.abs().log10().ceil() as i32);
+            if m.is_finite() { (x * m).round() / m } else { x }
+        };
+        Ok(self.value.map(|x| snap((x * s + a - b) / t)))
     }
 
-    /// The numbers in SI units.
+    /// The numbers in another unit as a difference: by the scale alone, no offset.
+    fn diff_in(&self, to: &Unit) -> Matrix {
+        let f = self.unit.scale() / to.scale();
+        if f == 1.0 { self.value.clone() } else { self.value.map(|x| x * f) }
+    }
+
+    /// The numbers in SI units (an absolute temperature in K).
     pub fn si_value(&self) -> Matrix {
-        let s = self.unit.scale();
-        if s == 1.0 { self.value.clone() } else { self.value.map(|x| x * s) }
+        let (s, o) = (self.unit.scale(), self.unit.offset());
+        if s == 1.0 && o == 0.0 { self.value.clone() } else { self.value.map(|x| x * s + o) }
     }
 }
 
@@ -484,6 +604,9 @@ pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
     let (qa, qb) = (as_q(a), as_q(b));
     if qa.is_none() && qb.is_none() {
         return None;
+    }
+    if qa.is_some_and(|p| p.unit.is_absolute()) || qb.is_some_and(|q| q.unit.is_absolute()) {
+        return Some(temperature(op, a, b, qa, qb));
     }
     Some((|| {
         let num = |m: Matrix| Value::Num(m);
@@ -543,6 +666,86 @@ pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
             _ => Err(Error::msg("this operator does not work on quantities with units")),
         }
     })())
+}
+
+/// Arithmetic with an absolute temperature on a scale with an offset (°C, °F) on one side.
+fn temperature(op: BinOp, a: &Value, b: &Value, qa: Option<&Quantity>, qb: Option<&Quantity>) -> Result<Value> {
+    let num = |m: Matrix| Value::Num(m);
+    let numeric = |x: Matrix, y: Matrix| crate::interp::binary(op, &num(x), &num(y));
+    let cmp = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+    let abs = |q: &Quantity| q.unit.is_absolute();
+    match op {
+        BinOp::Add | BinOp::Sub | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => match (qa, qb) {
+            (Some(p), Some(q)) => {
+                if p.unit.dims() != q.unit.dims() {
+                    let verb = if cmp { "compare" } else { "add or subtract" };
+                    return Err(Error::msg(format!("cannot {verb} {} and {}", what(&p.unit), what(&q.unit))));
+                }
+                match (abs(p), abs(q)) {
+                    // two temperatures: a difference, or a comparison
+                    (true, true) if op == BinOp::Add => Err(Error::msg(format!("cannot add two temperatures in {} and {}", p.unit.text(), q.unit.text()))
+                        .hint(format!("subtract them for a difference, add a difference ({}) to a temperature, or convert both to K", p.unit.difference().text()))),
+                    (true, true) => {
+                        let r = numeric(p.value.clone(), q.in_unit(&p.unit)?)?;
+                        Ok(if cmp { r } else { quantity(r.to_matrix()?, p.unit.difference()) })
+                    }
+                    // K is absolute in a comparison
+                    (true, false) if cmp && !q.unit.is_delta() => numeric(p.value.clone(), q.in_unit(&p.unit)?),
+                    (false, true) if cmp && !p.unit.is_delta() => numeric(p.in_unit(&q.unit)?, q.value.clone()),
+                    _ if cmp => Err(Error::msg(format!("cannot compare a temperature with a temperature difference ({} and {})", p.unit.text(), q.unit.text()))),
+                    // a temperature and a difference
+                    (true, false) => Ok(quantity(numeric(p.value.clone(), q.diff_in(&p.unit))?.to_matrix()?, p.unit.clone())),
+                    (false, true) if op == BinOp::Add => Ok(quantity(numeric(p.diff_in(&q.unit), q.value.clone())?.to_matrix()?, q.unit.clone())),
+                    (false, true) => Err(Error::msg(format!("cannot subtract a temperature in {} from a difference", q.unit.text()))
+                        .hint("subtract the difference from the temperature instead")),
+                    (false, false) => unreachable!("one side is absolute"),
+                }
+            }
+            // zero is zero in any unit: T > 0 is above 0 °C, T + 0 is T
+            (Some(p), None) => match b.to_matrix()? {
+                y if y.data.iter().all(|&x| x == 0.0) => {
+                    let r = numeric(p.value.clone(), y)?;
+                    Ok(if cmp { r } else { quantity(r.to_matrix()?, p.unit.clone()) })
+                }
+                _ => Err(temperature_number(op, p)),
+            },
+            (None, Some(q)) => match a.to_matrix()? {
+                x if x.data.iter().all(|&v| v == 0.0) && cmp => numeric(x, q.value.clone()),
+                _ => Err(temperature_number(op, q)),
+            },
+            (None, None) => unreachable!(),
+        },
+        BinOp::MatMul | BinOp::ElMul | BinOp::MatDiv | BinOp::ElDiv => {
+            // a number times a temperature keeps its unit (that is how 20 * unit("°C") is made)
+            let scaled = |q: &Quantity, k: &Value, k_first: bool| -> Result<Value> {
+                let m = if k_first { numeric(k.to_matrix()?, q.value.clone()) } else { numeric(q.value.clone(), k.to_matrix()?) }?;
+                Ok(quantity(m.to_matrix()?, q.unit.clone()))
+            };
+            match (qa, qb) {
+                (Some(p), None) => scaled(p, b, false),
+                (None, Some(q)) if matches!(op, BinOp::MatMul | BinOp::ElMul) => scaled(q, a, true),
+                _ => {
+                    let t = qa.filter(|p| abs(p)).or(qb).expect("an absolute temperature");
+                    Err(Error::msg(format!("a temperature in {} cannot be multiplied or divided by a unit", t.unit.text()))
+                        .hint(format!("use a temperature difference ({}) or convert to K first: convert(T, \"K\")", t.unit.difference().text())))
+                }
+            }
+        }
+        _ => {
+            let t = qa.filter(|p| abs(p)).or(qb).expect("an absolute temperature");
+            Err(Error::msg(format!("this operator does not work on a temperature in {}", t.unit.text())).hint("convert it to K first: convert(T, \"K\")"))
+        }
+    }
+}
+
+/// A plain number added to, or compared with, a temperature.
+fn temperature_number(op: BinOp, q: &Quantity) -> Error {
+    let verb = if matches!(op, BinOp::Add | BinOp::Sub) { "add a plain number to" } else { "compare a plain number with" };
+    Error::msg(format!("cannot {verb} a temperature in {}", q.unit.text())).hint(format!(
+        "give the number a unit: x * unit(\"{}\") for a difference, x * unit(\"{}\") for a temperature",
+        q.unit.difference().text(),
+        q.unit.text()
+    ))
 }
 
 /// A plain number added to or compared with a quantity that has a dimension.
@@ -695,6 +898,15 @@ pub(crate) fn overload(it: &mut Interpreter, name: &str, a: &[Value], nargout: u
     if matches!(name, "unit" | "convert" | "unitof" | "isquantity" | "disp" | "display" | "class" | "latex" | "show" | "isequal" | "isa" | "whos" | "sprintf" | "fprintf") {
         return None;
     }
+    // these take quantities themselves: plots put the unit on the axis, tables keep it
+    if matches!(name, "plot" | "scatter" | "bar" | "stairs" | "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "xlim" | "ylim" | "table") {
+        return None;
+    }
+    // temperatures in °C or °F cannot be summed; their spread is a difference
+    if first.unit.is_absolute() && matches!(name, "sum" | "cumsum" | "trapz") {
+        return Some(Err(Error::msg(format!("{name}: temperatures in {} cannot be added up", first.unit.text()))
+            .hint("convert them to K first (convert(T, \"K\")), or work with differences")));
+    }
     if matches!(name, "num2str" | "string") && a.len() == 1 && first.value.is_scalar() {
         // the number as num2str writes it, then the unit
         return Some(it.call_named("num2str", vec![Value::Num(first.value.clone())], 1).and_then(|mut out| {
@@ -734,6 +946,8 @@ pub(crate) fn overload(it: &mut Interpreter, name: &str, a: &[Value], nargout: u
             }
             let args = numbers(a, &unit)?;
             let mut out = it.call_named(name, args, nargout)?;
+            // the spread of temperatures in °C is a difference, in Δ°C
+            let unit = if matches!(name, "diff" | "std" | "range") { unit.difference() } else { unit };
             if let Some(v) = out.first_mut() {
                 if let Value::Num(m) = v {
                     *v = quantity(m.clone(), unit);

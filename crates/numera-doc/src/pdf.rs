@@ -319,6 +319,17 @@ impl TypstWriter {
                 let _ = writeln!(self.out, "#quote(block: true)[{c}]\n");
             }
             Block::Rule => self.out.push_str("#line(length: 100%, stroke: 0.5pt + luma(180))\n\n"),
+            Block::Captioned { caption: c, body } => {
+                // our own number, as for figures; the caption above the table
+                let inner = self.content(std::slice::from_ref(&**body));
+                let label = c.id.as_ref().map(|id| format!(" <{id}>")).unwrap_or_default();
+                let _ = writeln!(
+                    self.out,
+                    "#figure([{inner}], caption: figure.caption(position: top, [{}]), kind: table, supplement: [Table], numbering: (..n) => \"{}\"){label}\n",
+                    self.inlines(&c.text),
+                    c.number
+                );
+            }
             Block::Table { head, rows } => {
                 let cols = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
                 let cell = |w: &Self, c: &[Inline]| format!("[{}]", w.inlines(c));
@@ -473,6 +484,13 @@ pub(crate) mod tests {
             ExportCell { source: "%| label: eq:law\nshow('P = U I')".into(), figures: vec![numera_core::tex::display_svg("P = U I")], ..Default::default() },
             ExportCell { source: "%| caption: A Bode plot\nbode(G)".into(), figures: vec![plot.clone(), plot], ..Default::default() },
             md("The power law [@eq:law] holds; @fig:step is Figure 1 and the Bode plot is Figure 2.\n\n![Bode plot again](missing.svg){#fig:bode}"),
+            // tables: a code cell's output, a caption before a table and one after a table
+            ExportCell {
+                source: "%| label: tbl:out\n%| caption: The table as printed\nt = table('K', [2; 3])".into(),
+                output: "t =\n    K\n    _\n    2\n    3\n".into(),
+                ..Default::default()
+            },
+            md("Gains in @tbl:gains and [-@tbl:out]; @tbl:last is last.\n\nTable: Controller *gains* {#tbl:gains}\n\n| K | Ti |\n|---|---|\n| 2 | 0.5 |\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nTable: Measured {#tbl:last}\n\nTable: no table here"),
         ];
         Document::from_cells("xref", &cells)
     }
@@ -491,6 +509,13 @@ pub(crate) mod tests {
         assert!(src.contains("caption: [Step response of $G$], supplement: [Figure], numbering: (..n) => \"1\") <fig:step>"), "{src}");
         assert!(src.contains("caption: [A Bode plot], supplement: [Figure], numbering: (..n) => \"2\")\n"), "{src}");
         assert!(!src.contains("%|"), "options are not printed");
+        // tables, numbered on their own with the caption above
+        assert!(src.contains("Gains in #link(label(\"tbl:gains\"))[Table 2]; and #link(label(\"tbl:out\"))[1];"), "{src}");
+        assert!(src.contains("caption: figure.caption(position: top, [Controller #emph[gains];]), kind: table, supplement: [Table], numbering: (..n) => \"2\") <tbl:gains>"), "{src}");
+        assert!(src.contains("caption: figure.caption(position: top, [Measured]), kind: table, supplement: [Table], numbering: (..n) => \"3\") <tbl:last>"), "{src}");
+        assert!(src.contains("#figure([#numera-output(raw(block: true, \"t =\\n    K"), "{src}");
+        assert!(src.contains("[The table as printed]), kind: table, supplement: [Table], numbering: (..n) => \"1\") <tbl:out>"), "{src}");
+        assert!(src.contains("Table: no table here"), "a caption without a table stays text: {src}");
         let pdf = to_pdf(&doc).unwrap_or_else(|e| panic!("{e}\n\n{src}"));
         if let Some(dir) = std::env::var_os("NUMERA_DOC_OUT") {
             std::fs::write(std::path::Path::new(&dir).join("xref.pdf"), &pdf).unwrap();

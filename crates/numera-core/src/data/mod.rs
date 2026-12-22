@@ -208,6 +208,9 @@ impl Ord for Key {
 pub struct Table {
     pub names: Vec<String>,
     pub cols: Vec<Column>,
+    /// Units of numeric columns, by column name (MATLAB's `VariableUnits`): the numbers are
+    /// stored plain, `T.v` reads them back as a quantity, and displays and plots show the unit.
+    pub units: std::collections::BTreeMap<String, crate::units::Unit>,
 }
 
 impl Table {
@@ -224,7 +227,26 @@ impl Table {
                 return Err(Error::msg(format!("column name `{n}` is used twice")));
             }
         }
-        Ok(Table { names, cols })
+        Ok(Table { names, cols, units: Default::default() })
+    }
+
+    /// The unit of a numeric column, if it has one.
+    pub fn unit(&self, name: &str) -> Option<&crate::units::Unit> {
+        self.units.get(name).filter(|_| matches!(self.column(name), Ok(Column::Num(_))))
+    }
+
+    /// A column's heading: its name, with the unit after it, "v (km/h)".
+    pub fn heading(&self, i: usize) -> String {
+        let n = &self.names[i];
+        match self.unit(n) {
+            Some(u) => format!("{n} ({})", u.text()),
+            None => n.clone(),
+        }
+    }
+
+    /// The units of the columns in `names` that are still in the table.
+    fn units_for(&self, names: &[String]) -> std::collections::BTreeMap<String, crate::units::Unit> {
+        self.units.iter().filter(|(n, _)| names.contains(n)).map(|(n, u)| (n.clone(), u.clone())).collect()
     }
     pub fn nrows(&self) -> usize {
         self.cols.first().map_or(0, Column::len)
@@ -262,10 +284,11 @@ impl Table {
     }
 
     pub fn take_rows(&self, idx: &[usize]) -> Table {
-        Table { names: self.names.clone(), cols: self.cols.iter().map(|c| c.take(idx)).collect() }
+        Table { names: self.names.clone(), cols: self.cols.iter().map(|c| c.take(idx)).collect(), units: self.units.clone() }
     }
     pub fn select_cols(&self, idx: &[usize]) -> Table {
-        Table { names: idx.iter().map(|&i| self.names[i].clone()).collect(), cols: idx.iter().map(|&i| self.cols[i].clone()).collect() }
+        let names: Vec<String> = idx.iter().map(|&i| self.names[i].clone()).collect();
+        Table { units: self.units_for(&names), names, cols: idx.iter().map(|&i| self.cols[i].clone()).collect() }
     }
     pub fn head(&self, n: usize) -> Table {
         self.take_rows(&(0..n.min(self.nrows())).collect::<Vec<_>>())
@@ -473,14 +496,10 @@ impl Table {
         }
         let shown = if r > MAX { 10 } else { r };
         let cells: Vec<Vec<String>> = self.cols.iter().map(|col| (0..shown).map(|i| col.cell(i)).collect()).collect();
-        let widths: Vec<usize> = self
-            .names
-            .iter()
-            .zip(&cells)
-            .map(|(n, cs)| cs.iter().map(|x| x.chars().count()).chain([n.chars().count()]).max().unwrap_or(1))
-            .collect();
+        let heads: Vec<String> = (0..c).map(|i| self.heading(i)).collect();
+        let widths: Vec<usize> = heads.iter().zip(&cells).map(|(n, cs)| cs.iter().map(|x| x.chars().count()).chain([n.chars().count()]).max().unwrap_or(1)).collect();
         let line = |parts: Vec<String>| format!("    {}\n", parts.join("    ").trim_end());
-        s.push_str(&line(self.names.iter().zip(&widths).map(|(n, w)| format!("{n:^w$}")).collect()));
+        s.push_str(&line(heads.iter().zip(&widths).map(|(n, w)| format!("{n:^w$}")).collect()));
         s.push_str(&line(widths.iter().map(|w| "─".repeat(*w)).collect()));
         for i in 0..shown {
             s.push_str(&line(

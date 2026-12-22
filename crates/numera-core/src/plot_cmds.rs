@@ -7,6 +7,7 @@
 
 use crate::data::{Column, Table};
 use crate::time::TimeKind;
+use crate::units::Unit;
 use crate::error::{Error, Result};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
@@ -55,6 +56,30 @@ fn untouched(f: &Figure) -> bool {
 impl Interpreter {
     fn figure_is_live(&self) -> bool {
         self.plot_state.live > 0 && self.plot_state.live == self.figures.len()
+    }
+
+    /// Under `hold on`, data with a unit must be of the kind its axis already shows (a speed
+    /// on a speed axis, in any unit); `merge` converts it.
+    pub(crate) fn check_hold_units(&self, fig: &Figure) -> Result<()> {
+        if !self.plot_state.hold || !self.figure_is_live() {
+            return Ok(());
+        }
+        let Some(mut target) = self.figures.last() else { return Ok(()) };
+        if let Some((m, n, k)) = self.plot_state.subplot {
+            match target.panels.get(k - 1).filter(|_| target.grid_layout == Some((m, n))) {
+                Some(cell) => target = cell,
+                None => return Ok(()),
+            }
+        }
+        for (have, new, axis) in [(&target.xunit, &fig.xunit, "x"), (&target.yunit, &fig.yunit, "y")] {
+            if let (Some(a), Some(b)) = (have, new) {
+                if a.dims() != b.dims() {
+                    return Err(Error::msg(format!("the {axis} axis shows {}; cannot add {} to it under hold on", crate::units::what(a), crate::units::what(b)))
+                        .hint("plot them in another figure or subplot, or hold off first"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Add a figure made by a plot command, honouring `figure(n)`, `hold` and `subplot`.
@@ -342,6 +367,16 @@ pub(crate) fn str_of(v: &Value, what: &str) -> Result<String> {
     }
 }
 
+/// Limits given as a quantity, in the unit of the axis (`xlim([0 2] * unit("h"))` on an axis
+/// in minutes).
+fn in_axis_unit(v: &Value, unit: &Option<Unit>, axis: &str) -> Result<Value> {
+    match (v, unit) {
+        (Value::Quantity(q), Some(u)) => Ok(Value::Num(q.in_unit(u)?)),
+        (Value::Quantity(q), None) => Err(Error::msg(format!("the {axis} axis has no unit; give its limits as plain numbers, not {}", crate::units::what(&q.unit)))),
+        (v, _) => Ok(v.clone()),
+    }
+}
+
 fn pair(v: &Value, what: &str) -> Result<(f64, f64)> {
     let m = v.to_matrix()?;
     if m.numel() != 2 {
@@ -447,8 +482,8 @@ fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
             fig.legend_loc = LegendLoc::parse(&s)
                 .ok_or_else(|| Error::msg(format!("unknown legend location \"{s}\"")).hint("use northeast, northwest, southeast, southwest, outside or none"))?;
         }
-        "xlim" => fig.xlim = Some(pair(val, "xlim")?),
-        "ylim" => fig.ylim = Some(pair(val, "ylim")?),
+        "xlim" => fig.xlim = Some(pair(&in_axis_unit(val, &fig.xunit, "x")?, "xlim")?),
+        "ylim" => fig.ylim = Some(pair(&in_axis_unit(val, &fig.yunit, "y")?, "ylim")?),
         "axis" => apply_axis(fig, val)?,
         "colormap" => fig.colormap = parse_colormap(val)?,
         "theme" => fig.theme = Some(parse_theme(val)?),
@@ -617,8 +652,12 @@ fn expand_table(a: Vec<Value>) -> Result<Expanded> {
     let mut text = Vec::new();
     for (pos, n) in names.iter().enumerate() {
         match t.column(n)? {
+            // a column with a unit plots as a quantity: the unit goes on the axis
             Column::Num(v) => {
-                args.push(Value::Num(Matrix::col_vec(v.clone())));
+                args.push(match t.units.get(n) {
+                    Some(u) => crate::units::quantity(Matrix::col_vec(v.clone()), u.clone()),
+                    None => Value::Num(Matrix::col_vec(v.clone())),
+                });
                 text.push(None);
             }
             Column::Time(k, v) => {
@@ -697,15 +736,37 @@ fn set_time(slot: &mut Option<TimeKind>, k: Option<TimeKind>, axis: &str) -> Res
     }
 }
 
+/// Data for an axis with a unit: the first quantity sets the axis's unit, later ones of the
+/// same kind are converted to it, plain numbers are taken as they are.
+fn on_axis(slot: &mut Option<Unit>, m: &Matrix, u: &Option<Unit>, axis: &str) -> Result<Matrix> {
+    let Some(u) = u else { return Ok(m.clone()) };
+    match slot {
+        None => {
+            *slot = Some(u.clone());
+            Ok(m.clone())
+        }
+        Some(s) if s.dims() != u.dims() => Err(Error::msg(format!(
+            "the {axis} axis shows {}; cannot plot {} on it too",
+            crate::units::what(s),
+            crate::units::what(u)
+        ))
+        .hint("plot them in separate figures or subplots")),
+        Some(s) => crate::units::Quantity { value: m.clone(), unit: u.clone() }.in_unit(s),
+    }
+}
+
+/// Pending data: numbers, the time kind of datetimes and durations, the unit of quantities.
+type Pending = (Matrix, Option<TimeKind>, Option<Unit>);
+
 /// Turn pending data arguments into series; returns how many series were added.
-fn flush(fig: &mut Figure, pending: &mut Vec<(Matrix, Option<TimeKind>)>, kind: PlotKind) -> Result<usize> {
+fn flush(fig: &mut Figure, pending: &mut Vec<Pending>, kind: PlotKind) -> Result<usize> {
     let before = fig.series.len();
     // datetimes and durations are plotted as seconds on a time axis; one axis holds one kind
     match pending.len() {
         0 => {}
         1 => {
             set_time(&mut fig.ytime, pending[0].1, "y")?;
-            let y = &pending[0].0;
+            let y = &on_axis(&mut fig.yunit, &pending[0].0, &pending[0].2, "y")?;
             let n = if y.is_vector() { y.numel() } else { y.rows };
             let x = Matrix::row_vec((1..=n).map(|i| i as f64).collect());
             push_series(fig, &x, y, kind)?;
@@ -714,7 +775,9 @@ fn flush(fig: &mut Figure, pending: &mut Vec<(Matrix, Option<TimeKind>)>, kind: 
             for c in pending.chunks(2) {
                 set_time(&mut fig.xtime, c[0].1, "x")?;
                 set_time(&mut fig.ytime, c[1].1, "y")?;
-                push_series(fig, &c[0].0, &c[1].0, kind)?;
+                let x = on_axis(&mut fig.xunit, &c[0].0, &c[0].2, "x")?;
+                let y = on_axis(&mut fig.yunit, &c[1].0, &c[1].2, "y")?;
+                push_series(fig, &x, &y, kind)?;
             }
         }
         _ => return Err(Error::msg("give x and y data in pairs: plot(x1, y1, x2, y2, ...)")),
@@ -892,7 +955,7 @@ pub(crate) fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
     if ex.text.iter().skip(1).any(Option::is_some) {
         return Err(Error::msg(format!("column `{}` holds text and cannot be plotted as y values", ex.names[1])).hint("count text values with groupsummary(T, \"col\") and plot GroupCount"));
     }
-    let mut pending: Vec<(Matrix, Option<TimeKind>)> = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
     let mut i = 0;
     while i < a.len() {
         match &a[i] {
@@ -916,8 +979,10 @@ pub(crate) fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
             }
             Value::Str(_) => break,
             // zoned datetimes are drawn at their clock times
-            Value::Time(t) => pending.push((t.local(), Some(t.kind))),
-            v => pending.push((v.to_matrix()?, None)),
+            Value::Time(t) => pending.push((t.local(), Some(t.kind), None)),
+            // quantities are plotted in their unit, which goes on the axis
+            Value::Quantity(q) => pending.push((q.value.clone(), None, Some(q.unit.clone()))),
+            v => pending.push((v.to_matrix()?, None, None)),
         }
         i += 1;
     }
@@ -1523,6 +1588,7 @@ pub fn register(it: &mut Interpreter) {
     ] {
         it.register(name, help, move |it, a, _| {
             let fig = if kind == PlotKind::Scatter && is_bubble_call(&a) { bubbles_figure(a)? } else { xy_figure(strip_filled(a, kind), kind)? };
+            it.check_hold_units(&fig)?;
             it.push_figure(fig);
             none()
         });
@@ -1534,6 +1600,7 @@ pub fn register(it: &mut Interpreter) {
     ] {
         it.register(name, help, move |it, a, _| {
             let fig = Figure { xlog, ylog, ..xy_figure(a, PlotKind::Line)? };
+            it.check_hold_units(&fig)?;
             it.push_figure(fig);
             none()
         });
@@ -1932,6 +1999,10 @@ pub fn register(it: &mut Interpreter) {
     for (name, help) in [("xlim", "xlim([x0 x1]) — x range of the current plot"), ("ylim", "ylim([y0 y1]) — y range of the current plot")] {
         it.register(name, help, move |it, a, _| {
             let v = a.first().ok_or_else(|| Error::msg(format!("give {name}([lo hi])")))?.clone();
+            let v = {
+                let f = it.current_axes()?;
+                if name == "xlim" { in_axis_unit(&v, &f.xunit, "x")? } else { in_axis_unit(&v, &f.yunit, "y")? }
+            };
             let lim = match &v {
                 Value::Str(s) if s.eq_ignore_ascii_case("auto") => None,
                 _ => {

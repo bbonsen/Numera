@@ -263,7 +263,9 @@ pub fn render_markdown_refs(md: &str, refs: Option<&numera_doc::xref::Refs>) -> 
 }
 
 /// Labelled images become numbered figures with a caption, labelled display math gets its
-/// number, and references become links (`numera_doc::xref`).
+/// number, a `Table: …` paragraph becomes the numbered caption above its table, and references
+/// become links (`numera_doc::xref`). The tables take the numbers in `refs.tables` in order
+/// (the text is one part, see [`numera_doc::xref::Refs::for_part`]).
 fn xref_events<'a>(events: Vec<Event<'a>>, refs: &numera_doc::xref::Refs) -> Vec<Event<'a>> {
     use numera_doc::xref;
     use pulldown_cmark::{CowStr, Tag, TagEnd};
@@ -283,10 +285,53 @@ fn xref_events<'a>(events: Vec<Event<'a>>, refs: &numera_doc::xref::Refs) -> Vec
         let (id, len) = xref::label_at(&t[lead..])?;
         Some((id.to_string(), t[lead + len..].to_string()))
     };
+    // table captions: the HTML to put before each captioned table, and the paragraphs to skip
+    let mut numbers = refs.tables.iter();
+    let mut before_table = std::collections::HashMap::new();
+    let mut after_table = std::collections::HashSet::new();
+    let mut skip = std::collections::HashMap::new();
+    for c in xref::table_captions(&merged) {
+        let given = numbers.next();
+        let id = given.and_then(|t| t.id.clone()).or(c.id.clone().filter(|id| id.starts_with("tbl:")));
+        let number = given.map(|t| t.number).or_else(|| id.as_deref().and_then(|id| refs.get(id)).map(|t| t.number));
+        let mut inner: Vec<Event> = merged[*c.para.start() + 1..*c.para.end()].to_vec();
+        if let Some(Event::Text(t)) = inner.first_mut() {
+            *t = CowStr::from(xref::strip_caption_prefix(t).to_string());
+        }
+        if let Some(Event::Text(t)) = inner.last_mut() {
+            if let Some((_, at)) = xref::trailing_label(t) {
+                *t = CowStr::from(t[..at].trim_end().to_string());
+            }
+        }
+        let mut text = String::new();
+        html::push_html(&mut text, xref_events(inner, &numera_doc::xref::Refs { tables: Vec::new(), ..refs.clone() }).into_iter());
+        let label = number.map_or("Table".to_string(), |n| format!("Table {n}"));
+        let sep = if text.trim().is_empty() { "" } else { ": " };
+        let id_attr = id.map(|id| format!(" id=\"{}\"", esc(&id))).unwrap_or_default();
+        before_table.insert(
+            *c.table.start(),
+            format!("<div class=\"table-figure\"{id_attr}><p class=\"table-caption\"><span class=\"caption-label\">{label}</span>{sep}{}</p>\n", text.trim()),
+        );
+        after_table.insert(*c.table.end());
+        skip.insert(*c.para.start(), *c.para.end());
+    }
     let mut out = Vec::with_capacity(merged.len());
     let mut in_code = false;
     let mut i = 0;
     while i < merged.len() {
+        if let Some(end) = skip.get(&i) {
+            i = end + 1;
+            continue;
+        }
+        if let Some(h) = before_table.remove(&i) {
+            out.push(Event::Html(CowStr::from(h)));
+        }
+        if after_table.contains(&i) {
+            out.push(merged[i].clone());
+            out.push(Event::Html(CowStr::from("</div>\n")));
+            i += 1;
+            continue;
+        }
         match &merged[i] {
             Event::Start(Tag::CodeBlock(_)) => in_code = true,
             Event::End(TagEnd::CodeBlock) => in_code = false,
@@ -337,7 +382,7 @@ fn xref_events<'a>(events: Vec<Event<'a>>, refs: &numera_doc::xref::Refs) -> Vec
                                 Event::Html(CowStr::from(format!("<a class=\"xref\" href=\"#{}\">{}</a>", esc(id), esc(&p.shown()))))
                             }
                             xref::Piece::Ref { id, .. } => Event::Html(CowStr::from(format!(
-                                "<span class=\"md-missing\" title=\"no figure or equation has the label {}\">{}</span>",
+                                "<span class=\"md-missing\" title=\"no figure, table or equation has the label {}\">{}</span>",
                                 esc(id),
                                 esc(&p.shown())
                             ))),
@@ -370,7 +415,8 @@ fn refs_json(refs: &numera_doc::xref::Refs) -> Json {
             json!({ "cell": c.part, "kind": c.kind.name(), "number": c.number, "id": c.id, "label": target.text(), "tag": target.short(), "caption": caption })
         })
         .collect();
-    json!({ "targets": targets, "code": code, "problems": refs.problems })
+    let tables: Vec<Json> = refs.tables.iter().map(|t| json!({ "cell": t.part, "number": t.number, "id": t.id })).collect();
+    json!({ "targets": targets, "code": code, "tables": tables, "problems": refs.problems })
 }
 
 /// The labels the app sends back with `render_markdown` (`targets` of [`refs_json`]).
@@ -378,7 +424,11 @@ fn refs_from_json(v: &Json) -> numera_doc::xref::Refs {
     use numera_doc::xref::{Kind, Refs, Target};
     let mut r = Refs::default();
     for (id, t) in v.as_object().into_iter().flatten() {
-        let kind = if t["kind"] == "equation" { Kind::Equation } else { Kind::Figure };
+        let kind = match t["kind"].as_str() {
+            Some("equation") => Kind::Equation,
+            Some("table") => Kind::Table,
+            _ => Kind::Figure,
+        };
         if let Some(n) = t["number"].as_u64() {
             r.targets.insert(id.clone(), Target { kind, number: n as usize });
         }
@@ -663,7 +713,7 @@ pub fn export_html_with(title: &str, cells: &[Json]) -> Result<String, String> {
                         src = rest;
                     }
                 }
-                let mut html = render_markdown_refs(src, Some(&refs));
+                let mut html = render_markdown_refs(src, Some(&refs.for_part(k)));
                 if let Some(b) = &bib {
                     html = numera_doc::html::cite(&html, b, &mut numbering);
                 }
@@ -676,7 +726,21 @@ pub fn export_html_with(title: &str, cells: &[Json]) -> Result<String, String> {
                 }
                 let mut caption = refs.code_of(k).into_iter().next();
                 if let Some(o) = c.get("output").and_then(Json::as_str).filter(|o| !o.trim().is_empty()) {
-                    body.push_str(&format!("<pre class=\"out\">{}</pre>\n", esc(o.trim_end())));
+                    // a `tbl:` caption goes above the text output
+                    match caption.take_if(|c| c.kind == numera_doc::xref::Kind::Table) {
+                        Some(c) => {
+                            let id = c.id.as_ref().map(|id| format!(" id=\"{}\"", esc(id))).unwrap_or_default();
+                            let text = render_markdown_refs(&c.caption, Some(&refs));
+                            let text = text.trim().trim_start_matches("<p>").trim_end_matches("</p>");
+                            let sep = if text.is_empty() { "" } else { ": " };
+                            body.push_str(&format!(
+                                "<div class=\"table-figure\"{id}><p class=\"table-caption\"><span class=\"caption-label\">Table {}</span>{sep}{text}</p><pre class=\"out\">{}</pre></div>\n",
+                                c.number,
+                                esc(o.trim_end())
+                            ));
+                        }
+                        None => body.push_str(&format!("<pre class=\"out\">{}</pre>\n", esc(o.trim_end()))),
+                    }
                 }
                 if let Some(e) = c.get("error").and_then(Json::as_str).filter(|e| !e.is_empty()) {
                     body.push_str(&format!("<pre class=\"out err\">{}</pre>\n", esc(e)));
@@ -720,7 +784,7 @@ pre.code {{ background: #f6f8fa; border: 1px solid #e5e7eb; }}
 pre.out {{ background: #fff; border-left: 3px solid #93c5fd; margin-top: -.5rem; }}
 pre.err {{ border-left-color: #f87171; color: #b91c1c; }}
 figure {{ margin: 1rem 0; text-align: center; }} figure svg {{ max-width: 100%; height: auto; }}
-figcaption, .figure .caption {{ display: block; font-size: .92rem; margin-top: .3rem; }} .figure {{ display: block; text-align: center; margin: 1rem 0; }} .figure img {{ max-width: 100%; }}
+figcaption, .figure .caption {{ display: block; font-size: .92rem; margin-top: .3rem; }} .table-figure {{ margin: 1rem 0; }} .table-caption {{ text-align: center; font-size: .92rem; margin: 0 0 .3rem; }} .table-figure table {{ margin: 0 auto; }} .figure {{ display: block; text-align: center; margin: 1rem 0; }} .figure img {{ max-width: 100%; }}
 .equation {{ display: flex; align-items: center; }} .equation > :first-child {{ flex: 1; }} .eq-number {{ margin-left: 1rem; }} a.xref {{ color: inherit; }}
 table {{ border-collapse: collapse; }} td, th {{ border: 1px solid #d1d5db; padding: .3rem .6rem; }}
 .title-block {{ text-align: center; margin-bottom: 2rem; }} .title-block .subtitle {{ font-size: 1.2rem; margin: -.5rem 0 .5rem; }}
@@ -1234,7 +1298,16 @@ impl Kernel {
             "render_markdown" => {
                 let text = str_arg(args, "text")?;
                 // `refs`: the labels from `cross_refs`, to number figures and equations
-                let refs = args.get("refs").filter(|r| r.is_object()).map(refs_from_json);
+                let mut refs = args.get("refs").filter(|r| r.is_object()).map(refs_from_json);
+                // `tables`: the numbers of this cell's captioned tables, in order (`cross_refs`)
+                if let Some(t) = args.get("tables").and_then(Json::as_array) {
+                    let r = refs.get_or_insert_with(Default::default);
+                    r.tables = t
+                        .iter()
+                        .filter_map(Json::as_u64)
+                        .map(|n| numera_doc::xref::TableCaption { part: 0, number: n as usize, id: None })
+                        .collect();
+                }
                 if !args.get("values").and_then(Json::as_bool).unwrap_or(false) {
                     return Ok(json!({ "html": render_markdown_refs(text, refs.as_ref()) }));
                 }
@@ -1808,7 +1881,7 @@ mod tests {
         let text = cells[0]["source"].as_str().unwrap();
         let html = k.handle("render_markdown", &json!({ "text": text, "values": true, "refs": refs["targets"] })).unwrap()["html"].as_str().unwrap().to_string();
         assert!(html.contains(r##"See <a class="xref" href="#fig:step">Figure 2</a>, <a class="xref" href="#eq:e">Equation (1)</a> and <a class="xref" href="#eq:e">(1)</a>"##), "{html}");
-        assert!(html.contains(r#"<span class="md-missing" title="no figure or equation has the label fig:none">@fig:none??</span>"#), "{html}");
+        assert!(html.contains(r#"<span class="md-missing" title="no figure, table or equation has the label fig:none">@fig:none??</span>"#), "{html}");
         assert!(html.contains("<code>@fig:step</code>"), "{html}");
         assert!(html.contains(r#"<span class="equation" id="eq:e"><span class="math math-display">E = mc^2</span><span class="eq-number">(1)</span></span>"#), "{html}");
         assert!(html.contains(r#"<span class="figure" id="fig:photo"><img src="p.png" alt="A photo" /><span class="caption">Figure 1: A <em>photo</em></span></span>"#), "{html}");
@@ -1816,7 +1889,32 @@ mod tests {
         assert!(page.contains("<figure id=\"fig:step\"><svg") && page.contains("<figcaption>Figure 2: Step of <span class=\"math math-inline\">G</span></figcaption>"), "{page}");
         assert!(page.contains("<code>plot(1)</code>") && !page.contains("%|"), "{page}");
         // without labels the old output stays
-        assert_eq!(render_markdown_refs("x @fig:a", Some(&Default::default())), "<p>x <span class=\"md-missing\" title=\"no figure or equation has the label fig:a\">@fig:a??</span></p>\n");
+        assert_eq!(render_markdown_refs("x @fig:a", Some(&Default::default())), "<p>x <span class=\"md-missing\" title=\"no figure, table or equation has the label fig:a\">@fig:a??</span></p>\n");
+    }
+
+    /// Table captions: `Table: …` next to a Markdown table, `%| label: tbl:` on a code cell.
+    #[test]
+    fn table_captions_in_the_app_and_html() {
+        let mut k = Kernel::new();
+        let cells = json!([
+            { "kind": "code", "source": "%| label: tbl:t\n%| caption: Printed\nt = table('K', [2; 3])", "output": "t =\n  K\n" },
+            { "kind": "markdown", "source": "As @tbl:g and @tbl:t show.\n\nTable: Gains *K* {#tbl:g}\n\n| K |\n|---|\n| 2 |\n\n| a |\n|---|\n| 1 |\n\nTable: Plain" },
+        ]);
+        let refs = k.handle("cross_refs", &json!({ "cells": cells })).unwrap();
+        assert_eq!(refs["targets"]["tbl:t"], json!({ "kind": "table", "number": 1 }));
+        assert_eq!(refs["targets"]["tbl:g"]["number"], 2);
+        assert_eq!(refs["tables"], json!([{ "cell": 1, "number": 2, "id": "tbl:g" }, { "cell": 1, "number": 3, "id": null }]));
+        assert_eq!(refs["code"][0]["label"], "Table 1");
+        // the app sends this cell's numbers with the labels
+        let text = cells[1]["source"].as_str().unwrap();
+        let html = k.handle("render_markdown", &json!({ "text": text, "refs": refs["targets"], "tables": [2, 3] })).unwrap()["html"].as_str().unwrap().to_string();
+        assert!(html.contains(r##"As <a class="xref" href="#tbl:g">Table 2</a> and <a class="xref" href="#tbl:t">Table 1</a> show."##), "{html}");
+        assert!(html.contains("<div class=\"table-figure\" id=\"tbl:g\"><p class=\"table-caption\"><span class=\"caption-label\">Table 2</span>: Gains <em>K</em></p>\n<table>"), "{html}");
+        let second = html.find("<span class=\"caption-label\">Table 3</span>: Plain</p>\n<table>").expect("caption after a table goes above it");
+        assert!(html[second..].contains("</table>\n</div>") && !html.contains("Table: "), "{html}");
+        let page = export_html_with("x", cells.as_array().unwrap()).unwrap();
+        assert!(page.contains("<div class=\"table-figure\" id=\"tbl:t\"><p class=\"table-caption\"><span class=\"caption-label\">Table 1</span>: Printed</p><pre class=\"out\">t ="), "{page}");
+        assert!(page.contains("<span class=\"caption-label\">Table 3</span>: Plain"), "{page}");
     }
 
     #[test]

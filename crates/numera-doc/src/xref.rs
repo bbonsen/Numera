@@ -1,17 +1,20 @@
-//! Figure and equation numbers, and references to them.
+//! Figure, table and equation numbers, and references to them.
 //!
-//! A label names a figure or an equation:
+//! A label names a figure, a table or an equation:
 //!
 //! - a Markdown image: `![Step response](step.png){#fig:step}` (the alt text is the caption);
 //! - display math: `$$E = mc^2$$ {#eq:energy}`;
 //! - a code cell, with options in its first lines: `%| label: fig:step` and
 //!   `%| caption: Step response`. The label and caption go to the cell's first figure; a
 //!   `show()` formula labelled `eq:…` becomes a numbered equation. A caption alone also
-//!   numbers the figure.
+//!   numbers the figure. A `tbl:` label puts the caption above the cell's text output.
+//! - a Markdown table: a paragraph `Table: Measured values {#tbl:data}` right before the table
+//!   (or, when no table follows, right after one), with a blank line between. The label is
+//!   optional; the caption alone numbers the table.
 //!
-//! In text, `@fig:step` becomes "Figure 1" and `@eq:energy` "Equation (1)"; `[-@eq:energy]`
-//! gives the number alone, "(1)". Figures and equations are numbered separately, in document
-//! order. [`Refs::scan`] finds the labels in a notebook's sources, so the app, the HTML export
+//! In text, `@fig:step` becomes "Figure 1", `@tbl:data` "Table 1" and `@eq:energy`
+//! "Equation (1)"; `[-@eq:energy]` gives the number alone, "(1)". Figures, tables and equations
+//! are numbered separately, in document order. [`Refs::scan`] finds the labels in a notebook's sources, so the app, the HTML export
 //! and the PDF and ODT writers number them the same way.
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -21,6 +24,7 @@ use std::collections::HashMap;
 pub enum Kind {
     Figure,
     Equation,
+    Table,
 }
 
 impl Kind {
@@ -28,6 +32,7 @@ impl Kind {
         match id.split_once(':')?.0 {
             "fig" => Some(Kind::Figure),
             "eq" => Some(Kind::Equation),
+            "tbl" => Some(Kind::Table),
             _ => None,
         }
     }
@@ -35,6 +40,14 @@ impl Kind {
         match self {
             Kind::Figure => "figure",
             Kind::Equation => "equation",
+            Kind::Table => "table",
+        }
+    }
+    fn prefix(self) -> &'static str {
+        match self {
+            Kind::Figure => "fig",
+            Kind::Equation => "eq",
+            Kind::Table => "tbl",
         }
     }
 }
@@ -52,12 +65,13 @@ impl Target {
         match self.kind {
             Kind::Figure => format!("Figure {}", self.number),
             Kind::Equation => format!("Equation ({})", self.number),
+            Kind::Table => format!("Table {}", self.number),
         }
     }
     /// The number alone, as `[-@…]` and the equation's own tag show it: "2", "(3)".
     pub fn short(&self) -> String {
         match self.kind {
-            Kind::Figure => self.number.to_string(),
+            Kind::Figure | Kind::Table => self.number.to_string(),
             Kind::Equation => format!("({})", self.number),
         }
     }
@@ -83,13 +97,24 @@ pub enum Part<'a> {
     Code(&'a str),
 }
 
+/// A captioned Markdown table (`Table: …` next to it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableCaption {
+    /// The part (text cell) it is in.
+    pub part: usize,
+    pub number: usize,
+    pub id: Option<String>,
+}
+
 /// Every label in a notebook with its number.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Refs {
     pub targets: HashMap<String, Target>,
     /// Captioned code cells and `numera` fences, in document order.
     pub code: Vec<CodeCaption>,
-    /// Labels given twice, or not starting with `fig:` or `eq:`.
+    /// Captioned Markdown tables, in document order.
+    pub tables: Vec<TableCaption>,
+    /// Labels given twice, or not starting with `fig:`, `tbl:` or `eq:`.
     pub problems: Vec<String>,
 }
 
@@ -97,14 +122,30 @@ impl Refs {
     /// Number the labels in `parts`, in order.
     pub fn scan(parts: &[Part]) -> Refs {
         let mut r = Refs::default();
-        let mut count = [0usize; 2];
+        let mut count = [0usize; 3];
         for (k, p) in parts.iter().enumerate() {
             match p {
                 Part::Code(src) => r.code_cell(k, src, &mut count),
                 Part::Markdown(md) => {
                     let events: Vec<Event> = Parser::new_ext(md, md_options()).collect();
+                    // table captions, numbered where their table is
+                    let mut captions = table_captions(&events).into_iter().peekable();
                     let mut fence: Option<String> = None;
                     for (i, ev) in events.iter().enumerate() {
+                        if let Event::Start(Tag::Table(_)) = ev {
+                            while let Some(c) = captions.next_if(|c| *c.table.start() <= i) {
+                                if *c.table.start() == i {
+                                    let number = match &c.id {
+                                        Some(id) => r.add(id, Kind::Table, &mut count),
+                                        None => {
+                                            count[Kind::Table as usize] += 1;
+                                            count[Kind::Table as usize]
+                                        }
+                                    };
+                                    r.tables.push(TableCaption { part: k, number, id: c.id.filter(|id| Kind::of(id) == Some(Kind::Table)) });
+                                }
+                            }
+                        }
                         match ev {
                             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) if is_numera(lang) => fence = Some(String::new()),
                             Event::Text(t) if fence.is_some() => fence.as_mut().unwrap().push_str(t),
@@ -130,7 +171,7 @@ impl Refs {
         r
     }
 
-    fn code_cell(&mut self, part: usize, src: &str, count: &mut [usize; 2]) {
+    fn code_cell(&mut self, part: usize, src: &str, count: &mut [usize; 3]) {
         let o = cell_options(src);
         if o.label.is_none() && o.caption.is_none() {
             return;
@@ -146,15 +187,11 @@ impl Refs {
         self.code.push(CodeCaption { part, kind, number, id: o.label.filter(|id| Kind::of(id).is_some()), caption: o.caption.unwrap_or_default() });
     }
 
-    fn add(&mut self, id: &str, want: Kind, count: &mut [usize; 2]) -> usize {
+    fn add(&mut self, id: &str, want: Kind, count: &mut [usize; 3]) -> usize {
         let kind = match Kind::of(id) {
             Some(k) if k == want => k,
             _ => {
-                let p = match want {
-                    Kind::Figure => "fig",
-                    Kind::Equation => "eq",
-                };
-                self.problems.push(format!("label {id}: a {} label starts with {p}:", want.name()));
+                self.problems.push(format!("label {id}: a {} label starts with {}:", want.name(), want.prefix()));
                 want
             }
         };
@@ -172,14 +209,97 @@ impl Refs {
         self.targets.get(id)
     }
 
+    /// These labels with only the table captions of one part, as the numbering for rendering
+    /// that part on its own.
+    pub fn for_part(&self, part: usize) -> Refs {
+        Refs { tables: self.tables_of(part), ..self.clone() }
+    }
+
+    /// The numbers of the captioned Markdown tables of one part, in order.
+    pub fn tables_of(&self, part: usize) -> Vec<TableCaption> {
+        self.tables.iter().filter(|t| t.part == part).cloned().collect()
+    }
+
     /// The captions of the code cells and fences of one part, in order.
     pub fn code_of(&self, part: usize) -> Vec<CodeCaption> {
         self.code.iter().filter(|c| c.part == part).cloned().collect()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.targets.is_empty() && self.code.is_empty()
+        self.targets.is_empty() && self.code.is_empty() && self.tables.is_empty()
     }
+}
+
+/// A table caption found in Markdown events: where the caption paragraph and its table are
+/// (index ranges, ends included), its label, and the text after `Table:`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptionSpan {
+    pub para: std::ops::RangeInclusive<usize>,
+    pub table: std::ops::RangeInclusive<usize>,
+    pub id: Option<String>,
+}
+
+/// Whether a paragraph's text starts a table caption.
+pub fn is_table_caption(text: &str) -> bool {
+    text.trim_start().starts_with("Table:")
+}
+
+/// The text of a caption without `Table:` in front.
+pub fn strip_caption_prefix(text: &str) -> &str {
+    let t = text.trim_start();
+    t.strip_prefix("Table:").map_or(t, str::trim_start)
+}
+
+/// A label `{#tbl:id}` at the end of `s`: the id and where it starts.
+pub fn trailing_label(s: &str) -> Option<(&str, usize)> {
+    let t = s.trim_end();
+    let at = t.rfind("{#")?;
+    let (id, len) = label_at(&t[at..])?;
+    (at + len == t.len()).then_some((id, at))
+}
+
+/// The table captions among Markdown events, in the order of their tables: a paragraph whose
+/// text starts with `Table:` goes with the table right after it, or else the one right before
+/// it if that has no caption yet.
+pub fn table_captions(events: &[Event]) -> Vec<CaptionSpan> {
+    let mut tables = Vec::new();
+    let mut paras = Vec::new();
+    let mut start = None;
+    for (i, e) in events.iter().enumerate() {
+        match e {
+            Event::Start(Tag::Table(_)) | Event::Start(Tag::Paragraph) => start = Some(i),
+            Event::End(TagEnd::Table) => tables.push(start.take().unwrap_or(i)..=i),
+            Event::End(TagEnd::Paragraph) => {
+                if let Some(s) = start.take() {
+                    if matches!(events.get(s + 1), Some(Event::Text(t)) if is_table_caption(t)) {
+                        paras.push(s..=i);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<CaptionSpan> = Vec::new();
+    for p in paras {
+        let after = tables.iter().find(|t| *t.start() == p.end() + 1);
+        let before = tables.iter().find(|t| *t.end() + 1 == *p.start()).filter(|t| !out.iter().any(|c| c.table == **t));
+        let Some(table) = after.or(before) else { continue };
+        if out.iter().any(|c| c.table == *table) {
+            continue;
+        }
+        // the label is at the end of the paragraph's last run of text
+        let mut text = String::new();
+        for e in events[*p.start() + 1..*p.end()].iter().rev() {
+            match e {
+                Event::Text(t) => text.insert_str(0, t),
+                _ => break,
+            }
+        }
+        let id = trailing_label(&text).map(|(id, _)| id.to_string());
+        out.push(CaptionSpan { para: p, table: table.clone(), id });
+    }
+    out.sort_by_key(|c| *c.table.start());
+    out
 }
 
 fn md_options() -> Options {
@@ -252,7 +372,7 @@ pub fn strip_options(src: &str) -> String {
 pub enum Piece {
     Text(String),
     /// A reference: the label, whether only the number is wanted (`[-@…]`), and the target
-    /// (`None` when no figure or equation has that label).
+    /// (`None` when no figure, table or equation has that label).
     Ref { id: String, short: bool, target: Option<Target> },
 }
 
@@ -270,7 +390,7 @@ impl Piece {
 
 /// Find `@fig:…`, `@eq:…`, `[@…]` and `[-@…]` in `text`. `None` when there are none.
 pub fn split_refs(text: &str, refs: &Refs) -> Option<Vec<Piece>> {
-    if !text.contains("@fig:") && !text.contains("@eq:") {
+    if !text.contains("@fig:") && !text.contains("@eq:") && !text.contains("@tbl:") {
         return None;
     }
     let mut out = Vec::new();
@@ -317,7 +437,7 @@ fn flush(plain: &mut String, out: &mut Vec<Piece>) {
 /// of the id).
 fn ref_at(s: &str) -> Option<(&str, usize)> {
     let rest = s.strip_prefix('@')?;
-    if !(rest.starts_with("fig:") || rest.starts_with("eq:")) {
+    if !(rest.starts_with("fig:") || rest.starts_with("eq:") || rest.starts_with("tbl:")) {
         return None;
     }
     let mut end = rest.find(|c: char| !id_char(c)).unwrap_or(rest.len());
@@ -350,6 +470,24 @@ mod tests {
         assert!(r.problems.is_empty());
         let r = Refs::scan(&[Part::Markdown("![](a.png){#eq:x}\n\n![](b.png){#fig:y}\n\n![](c.png){#fig:y}")]);
         assert_eq!(r.problems.len(), 2, "{:?}", r.problems);
+    }
+
+    #[test]
+    fn tables_are_numbered_on_their_own() {
+        let md = "![](a.png){#fig:a}\n\nTable: A\n\n| a |\n|---|\n| 1 |\n\n| b |\n|---|\n| 2 |\n\nTable: B {#tbl:b}\n\n> Table: C {#fig:c}\n>\n> | c |\n> |---|\n> | 3 |\n\nTable: no table";
+        let r = Refs::scan(&[Part::Markdown(md), Part::Code("%| label: tbl:d\n%| caption: D\nt")]);
+        let nums: Vec<(usize, Option<&str>)> = r.tables.iter().map(|t| (t.number, t.id.as_deref())).collect();
+        assert_eq!(nums, vec![(1, None), (2, Some("tbl:b")), (3, None)]);
+        assert_eq!(r.get("tbl:b"), Some(&Target { kind: Kind::Table, number: 2 }));
+        assert_eq!(r.get("fig:a").unwrap().number, 1, "figures count apart");
+        assert_eq!(r.get("tbl:d"), Some(&Target { kind: Kind::Table, number: 4 }));
+        assert_eq!(r.code[0].kind, Kind::Table);
+        assert_eq!(r.problems, vec!["label fig:c: a table label starts with tbl:".to_string()]);
+        assert_eq!(Target { kind: Kind::Table, number: 4 }.text(), "Table 4");
+        let shown = split_refs("see @tbl:b and [-@tbl:d].", &r).unwrap().iter().map(Piece::shown).collect::<String>();
+        assert_eq!(shown, "see Table 2 and 4.");
+        assert_eq!(trailing_label("Caption {#tbl:x} "), Some(("tbl:x", 8)));
+        assert_eq!(trailing_label("{#tbl:x} more"), None);
     }
 
     #[test]
