@@ -32,6 +32,8 @@ fn residual(it: &mut Interpreter, f: &str, p: f64) -> f64 {
 
 #[test]
 fn trigonometric_and_root_sum_integrals_differentiate_back() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     let mut it = Interpreter::new();
     for f in [
         "x^2*exp(x)*cos(x)",
@@ -54,6 +56,8 @@ fn trigonometric_and_root_sum_integrals_differentiate_back() {
 
 #[test]
 fn proofs_with_trigonometric_functions_and_parameters() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     let mut it = Interpreter::new();
     shown(&mut it, "syms x a");
     // (sin(x)/x is sinint(x) by the heuristics, which run first)

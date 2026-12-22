@@ -17,6 +17,8 @@ fn x() -> Expr {
 
 #[test]
 fn antiderivatives_differentiate_back() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     let integrands = [
         "x^3 - 2*x + 1",
         "1/(x^2 + 1)",
@@ -63,6 +65,8 @@ fn antiderivatives_differentiate_back() {
 
 #[test]
 fn solve_roots_satisfy_their_equations() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     let equations = [
         "x^2 - 5*x + 6",
         "x^3 - 2",
@@ -102,6 +106,8 @@ fn solve_roots_satisfy_their_equations() {
 
 #[test]
 fn definite_integrals_agree_with_quadrature() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     // integrand, lower and upper limit
     let cases = [
         ("x^2", "0", "3"),
@@ -137,6 +143,8 @@ fn definite_integrals_agree_with_quadrature() {
 
 #[test]
 fn limits_agree_with_nearby_values() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     // function, point, side
     let cases = [
         ("(1 + x)^(1/x)", "0", Dir::Both),
@@ -171,6 +179,8 @@ fn limits_agree_with_nearby_values() {
 /// way (differentiated back), and definite integrals that need the new methods.
 #[test]
 fn elementary_extensions_differentiate_back() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     let integrands = [
         "(x - 1)*exp(x)/x^2",
         "x*exp(x)/(x + 1)^2",
@@ -227,6 +237,8 @@ fn elementary_extensions_differentiate_back() {
 /// reported as non-elementary; the integrands the heuristics alone did not do are marked.
 #[test]
 fn risch_towers_differentiate_back() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     use numera_sym::risch::{risch, Verdict};
     let antiderivatives = [
         // the heuristics alone found no antiderivative of these derivatives
@@ -281,6 +293,8 @@ fn risch_towers_differentiate_back() {
 /// exponential integral, the error function, dilogarithms and nested exponentials.
 #[test]
 fn risch_proves_non_elementary() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     use numera_sym::risch::{risch, Verdict};
     let proved = [
         "exp(x^2)",
@@ -332,6 +346,8 @@ fn risch_proves_non_elementary() {
 /// from it against quadrature).
 #[test]
 fn risch_root_sums_differentiate_back() {
+    // the answers must not depend on the machine's load
+    numera_sym::risch::set_time_scale(0);
     use numera_sym::risch::{risch, Verdict};
     for s in ["1/(x^3 + x + 1)", "x/(x^4 + x + 1)", "exp(x)/(exp(3*x) + exp(x) + 1)", "1/(x*(log(x)^3 + log(x) + 1))"] {
         let f = e(s);
