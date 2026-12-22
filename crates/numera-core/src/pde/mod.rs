@@ -13,11 +13,14 @@
 //!   quadratic elements.
 //! - [`fem`]: assembly, boundary conditions, static/transient solvers, interpolation.
 
+pub mod delaunay3;
 pub mod fem;
 pub mod fem3;
 pub mod geom;
 pub mod mesh;
+pub mod mesh3;
 pub mod solid;
+pub mod surface;
 mod cmds;
 
-pub use cmds::{register, PdeModel};
+pub use cmds::{boundary_surface, register, PdeModel, Surface3};

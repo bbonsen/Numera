@@ -1,14 +1,19 @@
-//! Linear tetrahedra for scalar 3-D problems  m u'' + d u' − ∇·(c∇u) + a u = f  (m = 0 here):
-//! assembly, Dirichlet and Neumann/Robin conditions on faces, static, transient (SDIRK2 with
-//! step-size control) and eigenvalue solvers, and point location for interpolation.
+//! Tetrahedral finite elements for systems  m u'' + d u' − ∇·(c ⊗ ∇u) + a u = f  in 3-D:
+//! linear (4-node) and quadratic (10-node, isoparametric) tetrahedra, assembled
+//! component-major like the 2-D solver, whose static, transient and eigenvalue solvers
+//! they share through [`Disc`].
 //!
-//! Coefficients are the 2-D ones ([`Coef`]): numbers or functions @(location, state) with
-//! location.x, .y, .z, .subdomain (and .nx, .ny, .nz on faces) and state.u, .ux, .uy, .uz,
-//! .time. c is a scalar (isotropic) per point. c is taken at each element's centroid, a, d
-//! and f with the 4-point rule (exact for quadratics), boundary terms with the 3-point
-//! midpoint rule on triangles.
+//! Coefficients are numbers or functions @(location, state): location.x, .y, .z,
+//! .subdomain (.nx, .ny, .nz on faces), state.u, .ux, .uy, .uz (N rows), .time. Forms:
+//! c per point as 1, N, 3N (diagonal per equation), 6N (symmetric per equation: c11 c12 c22
+//! c13 c23 c33), 9N (full per equation, by columns), N(N+1)/2, N² (isotropic coupling) or
+//! 9N² (all 3×3 blocks, block (i, j) at 9·(j·N + i)); a, d, m (and q, h) as 1, N,
+//! N(N+1)/2 or N²; f (and g, r) as 1 or N.
+//!
+//! Quadrature: 4 points (degree 2) on linear elements, a collapsed 4×3×3 Gauss rule
+//! (degree 4) on quadratic ones; 6 points (degree 4) on boundary triangles.
 
-use super::fem::{Bc, BcKind, Coef, CoefSet};
+use super::fem::{mat_coef, vec_coef, Bc, BcKind, Coef, CoefSet, Disc, System};
 use super::solid::{TetMesh, P3};
 use crate::containers::{struct_val, StructArray};
 use crate::error::{Error, Result};
@@ -17,16 +22,14 @@ use crate::matrix::Matrix;
 use crate::sparse::SparseMatrix;
 use crate::value::Value;
 
-/// Points and normals (faces) where a coefficient is evaluated.
-pub struct Loc3<'a> {
+/// Points (and normals on faces) where a coefficient is evaluated, with the solution there:
+/// `u`, `g` (gradients) hold N values per point, point-major.
+pub struct At<'a> {
     pub p: &'a [P3],
     pub n: Option<&'a [P3]>,
-}
-
-/// u and its gradient at those points.
-pub struct State3<'a> {
     pub u: &'a [f64],
     pub g: &'a [P3],
+    pub neq: usize,
     pub time: f64,
 }
 
@@ -35,496 +38,569 @@ fn row(v: impl Iterator<Item = f64>) -> Value {
     Value::Num(Matrix::new(1, v.len(), v))
 }
 
-/// One value per point.
-pub fn eval(it: &mut Interpreter, c: &Coef, loc: &Loc3, st: &State3, what: &str) -> Result<Vec<f64>> {
-    let n = loc.p.len();
+/// A coefficient at points: (rows, values) with point k at `values[k*rows..]`.
+pub fn eval(it: &mut Interpreter, c: &Coef, at: &At, what: &str) -> Result<(usize, Vec<f64>)> {
+    let npts = at.p.len();
     match c {
         Coef::Const(v) => {
-            if v.len() != 1 {
-                return Err(Error::msg(format!("3-D models take one value for {what} (scalar equations, isotropic c); got {}", v.len())));
+            let mut out = Vec::with_capacity(v.len() * npts);
+            for _ in 0..npts {
+                out.extend_from_slice(v);
             }
-            Ok(vec![v[0]; n])
+            Ok((v.len(), out))
         }
         Coef::Func(f) => {
-            if n == 0 {
-                return Ok(vec![]);
+            if npts == 0 {
+                return Ok((1, vec![]));
             }
             let mut lf = vec![
-                ("x".to_string(), row(loc.p.iter().map(|q| q[0]))),
-                ("y".to_string(), row(loc.p.iter().map(|q| q[1]))),
-                ("z".to_string(), row(loc.p.iter().map(|q| q[2]))),
-                ("subdomain".to_string(), row(std::iter::repeat_n(1.0, n))),
+                ("x".to_string(), row(at.p.iter().map(|q| q[0]))),
+                ("y".to_string(), row(at.p.iter().map(|q| q[1]))),
+                ("z".to_string(), row(at.p.iter().map(|q| q[2]))),
+                ("subdomain".to_string(), row(std::iter::repeat_n(1.0, npts))),
             ];
-            if let Some(nn) = loc.n {
+            if let Some(nn) = at.n {
                 for (k, name) in ["nx", "ny", "nz"].iter().enumerate() {
                     lf.push((name.to_string(), row(nn.iter().map(|q| q[k]))));
                 }
             }
+            let r = at.neq.max(1);
+            let rm = |v: Vec<f64>| Value::Num(Matrix::new(r, v.len() / r, v));
             let sf = vec![
-                ("u".to_string(), row(st.u.iter().copied())),
-                ("ux".to_string(), row(st.g.iter().map(|g| g[0]))),
-                ("uy".to_string(), row(st.g.iter().map(|g| g[1]))),
-                ("uz".to_string(), row(st.g.iter().map(|g| g[2]))),
-                ("time".to_string(), Value::scalar(st.time)),
+                ("u".to_string(), rm(at.u.to_vec())),
+                ("ux".to_string(), rm(at.g.iter().map(|g| g[0]).collect())),
+                ("uy".to_string(), rm(at.g.iter().map(|g| g[1]).collect())),
+                ("uz".to_string(), rm(at.g.iter().map(|g| g[2]).collect())),
+                ("time".to_string(), Value::scalar(at.time)),
             ];
             let out = it.call_function(f, vec![struct_val(StructArray::scalar(lf)), struct_val(StructArray::scalar(sf))], 1)?;
             let m = out.into_iter().next().ok_or_else(|| Error::msg(format!("the {what} function returned nothing")))?.to_matrix()?;
             if m.data.len() == 1 {
-                return Ok(vec![m.data[0]; n]);
+                return Ok((1, vec![m.data[0]; npts]));
             }
-            if m.data.len() == n {
-                return Ok(m.data);
+            if m.cols == npts {
+                return Ok((m.rows, m.data));
             }
-            Err(Error::msg(format!("the {what} function returned {} values for {n} points", m.data.len())).hint("return a row vector the size of location.x"))
+            if m.rows == npts && m.cols == 1 {
+                return Ok((1, m.data));
+            }
+            Err(Error::msg(format!("the {what} function returned a {}×{} matrix for {npts} points", m.rows, m.cols)).hint("return one column per point: a row vector the size of location.x"))
         }
     }
 }
 
-/// Gradients of the four barycentric functions of tetrahedron e, and its volume.
-pub fn grads(m: &TetMesh, e: usize) -> ([P3; 4], f64) {
-    let [a, b, c, d] = m.t[e].map(|v| m.p[v]);
-    let j = [[b[0] - a[0], c[0] - a[0], d[0] - a[0]], [b[1] - a[1], c[1] - a[1], d[1] - a[1]], [b[2] - a[2], c[2] - a[2], d[2] - a[2]]];
-    let det = j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0]) + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
-    // rows of J⁻¹ are the gradients of λ1, λ2, λ3 (λ0 = 1 − λ1 − λ2 − λ3)
-    let inv = |r: usize, c: usize| -> f64 {
-        let (r1, r2) = ((c + 1) % 3, (c + 2) % 3);
-        let (c1, c2) = ((r + 1) % 3, (r + 2) % 3);
-        (j[r1][c1] * j[r2][c2] - j[r1][c2] * j[r2][c1]) / det
+/// c at each point as N×N blocks of 3×3 matrices (column-major), block (i, j) at i·N + j.
+fn c_blocks(rows: usize, v: &[f64], n: usize) -> Result<Vec<Vec<[f64; 9]>>> {
+    let pts = v.len().checked_div(rows).unwrap_or(0);
+    let iso = |x: f64| [x, 0.0, 0.0, 0.0, x, 0.0, 0.0, 0.0, x];
+    let sym = |e: &[f64]| [e[0], e[1], e[3], e[1], e[2], e[4], e[3], e[4], e[5]];
+    let tri = n * (n + 1) / 2;
+    let form = [1, n, 3 * n, 6 * n, 9 * n, tri, n * n, 9 * n * n].iter().position(|&r| r == rows).ok_or_else(|| {
+        Error::msg(format!("c has {rows} entries per point for {n} equation{}", if n == 1 { "" } else { "s" }))
+            .hint(if n == 1 { "3-D: give 1 (isotropic), 3 (cxx, cyy, czz), 6 (c11 c12 c22 c13 c23 c33) or 9 (by columns) values".to_string() } else { format!("3-D: give 1, N, 3N, 6N, 9N, N(N+1)/2, N² or 9N² values (N = {n})") })
+    })?;
+    Ok((0..pts)
+        .map(|k| {
+            let e = &v[k * rows..(k + 1) * rows];
+            let mut b = vec![[0.0; 9]; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    let blk = &mut b[i * n + j];
+                    match form {
+                        0 if i == j => *blk = iso(e[0]),
+                        1 if i == j => *blk = iso(e[i]),
+                        2 if i == j => *blk = [e[3 * i], 0.0, 0.0, 0.0, e[3 * i + 1], 0.0, 0.0, 0.0, e[3 * i + 2]],
+                        3 if i == j => *blk = sym(&e[6 * i..6 * i + 6]),
+                        4 if i == j => blk.copy_from_slice(&e[9 * i..9 * i + 9]),
+                        5 => {
+                            let (lo, hi) = (i.min(j), i.max(j));
+                            *blk = iso(e[hi * (hi + 1) / 2 + lo]);
+                        }
+                        6 => *blk = iso(e[j * n + i]),
+                        7 => blk.copy_from_slice(&e[9 * (j * n + i)..9 * (j * n + i) + 9]),
+                        _ => {}
+                    }
+                }
+            }
+            b
+        })
+        .collect())
+}
+
+// ------------------------------------------------------------------ reference elements
+
+/// Shape functions and their reference gradients at barycentric (λ1, λ2, λ3).
+pub fn basis(order: usize, l: [f64; 3]) -> (Vec<f64>, Vec<P3>) {
+    let lam = [1.0 - l[0] - l[1] - l[2], l[0], l[1], l[2]];
+    let dl: [P3; 4] = [[-1.0, -1.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    if order == 1 {
+        return (lam.to_vec(), dl.to_vec());
+    }
+    let mut phi = Vec::with_capacity(10);
+    let mut d = Vec::with_capacity(10);
+    for i in 0..4 {
+        phi.push(lam[i] * (2.0 * lam[i] - 1.0));
+        d.push(dl[i].map(|x| (4.0 * lam[i] - 1.0) * x));
+    }
+    for (i, j) in super::solid::TET_EDGES {
+        phi.push(4.0 * lam[i] * lam[j]);
+        d.push([0, 1, 2].map(|k| 4.0 * (lam[j] * dl[i][k] + lam[i] * dl[j][k])));
+    }
+    (phi, d)
+}
+
+/// Quadrature on the reference tetrahedron (volume 1/6): points (λ1, λ2, λ3) and weights.
+fn tet_rule(order: usize) -> Vec<([f64; 3], f64)> {
+    if order == 1 {
+        let (a, b) = (0.585_410_196_624_968_5, 0.138_196_601_125_010_5);
+        return (0..4)
+            .map(|k| {
+                let mut l = [b; 4];
+                l[k] = a;
+                ([l[1], l[2], l[3]], 1.0 / 24.0)
+            })
+            .collect();
+    }
+    // collapsed (Duffy) Gauss–Legendre: ξ = u, η = v(1−u), ζ = w(1−u)(1−v)
+    let g4 = gauss01(4);
+    let g3 = gauss01(3);
+    let mut out = Vec::with_capacity(36);
+    for &(u, wu) in &g4 {
+        for &(v, wv) in &g3 {
+            for &(w, ww) in &g3 {
+                out.push(([u, v * (1.0 - u), w * (1.0 - u) * (1.0 - v)], wu * wv * ww * (1.0 - u) * (1.0 - u) * (1.0 - v)));
+            }
+        }
+    }
+    out
+}
+
+/// Gauss–Legendre points and weights on [0, 1].
+fn gauss01(n: usize) -> Vec<(f64, f64)> {
+    let (x, w): (Vec<f64>, Vec<f64>) = match n {
+        3 => (vec![-(0.6f64).sqrt(), 0.0, (0.6f64).sqrt()], vec![5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0]),
+        _ => (
+            vec![-0.861_136_311_594_052_6, -0.339_981_043_584_856_3, 0.339_981_043_584_856_3, 0.861_136_311_594_052_6],
+            vec![0.347_854_845_137_453_9, 0.652_145_154_862_546_1, 0.652_145_154_862_546_1, 0.347_854_845_137_453_9],
+        ),
     };
-    let g1 = [inv(0, 0), inv(0, 1), inv(0, 2)];
-    let g2 = [inv(1, 0), inv(1, 1), inv(1, 2)];
-    let g3 = [inv(2, 0), inv(2, 1), inv(2, 2)];
-    let g0 = [-(g1[0] + g2[0] + g3[0]), -(g1[1] + g2[1] + g3[1]), -(g1[2] + g2[2] + g3[2])];
-    ([g0, g1, g2, g3], det / 6.0)
+    x.iter().zip(&w).map(|(&x, &w)| ((x + 1.0) / 2.0, w / 2.0)).collect()
+}
+
+/// Degree-4 rule on the reference triangle (area 1/2): barycentric points, weights summing to 1/2.
+fn tri_rule() -> Vec<([f64; 3], f64)> {
+    let (a, wa) = (0.445_948_490_915_965, 0.223_381_589_678_011);
+    let (c, wc) = (0.091_576_213_509_771, 0.109_951_743_655_322);
+    let (b, d) = (1.0 - 2.0 * a, 1.0 - 2.0 * c);
+    vec![([a, a, b], wa), ([a, b, a], wa), ([b, a, a], wa), ([c, c, d], wc), ([c, d, c], wc), ([d, c, c], wc)].into_iter().map(|(l, w)| (l, w / 2.0)).collect()
+}
+
+/// Triangle shape functions at barycentric (λ0, λ1, λ2) and their derivatives along
+/// (s, t) = (λ1, λ2).
+fn tri_basis(order: usize, l: [f64; 3]) -> (Vec<f64>, Vec<[f64; 2]>) {
+    let dl = [[-1.0, -1.0], [1.0, 0.0], [0.0, 1.0]];
+    if order == 1 {
+        return (l.to_vec(), dl.to_vec());
+    }
+    let mut phi = Vec::with_capacity(6);
+    let mut d = Vec::with_capacity(6);
+    for i in 0..3 {
+        phi.push(l[i] * (2.0 * l[i] - 1.0));
+        d.push(dl[i].map(|x| (4.0 * l[i] - 1.0) * x));
+    }
+    for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+        phi.push(4.0 * l[i] * l[j]);
+        d.push([0, 1].map(|k| 4.0 * (l[j] * dl[i][k] + l[i] * dl[j][k])));
+    }
+    (phi, d)
+}
+
+fn cross(a: P3, b: P3) -> P3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// The map of element `nodes` at a reference point: x, det J, physical gradients.
+pub fn map_at(m: &TetMesh, nodes: &[usize], phi: &[f64], dphi: &[P3]) -> (P3, f64, Vec<P3>) {
+    let mut x = [0.0; 3];
+    let mut j = [[0.0; 3]; 3];
+    for (k, &nd) in nodes.iter().enumerate() {
+        let p = m.p[nd];
+        for r in 0..3 {
+            x[r] += phi[k] * p[r];
+            for c in 0..3 {
+                j[r][c] += p[r] * dphi[k][c];
+            }
+        }
+    }
+    let det = j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0]) + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
+    // (J⁻¹)[c][r] = cof(r, c) / det, so (J⁻ᵀ g)[r] = Σ_c cof(r, c) g[c] / det
+    let cof = |r: usize, c: usize| {
+        let (r1, r2) = ((r + 1) % 3, (r + 2) % 3);
+        let (c1, c2) = ((c + 1) % 3, (c + 2) % 3);
+        j[r1][c1] * j[r2][c2] - j[r1][c2] * j[r2][c1]
+    };
+    let g = dphi.iter().map(|d| [0, 1, 2].map(|r| (0..3).map(|c| cof(r, c) * d[c]).sum::<f64>() / det)).collect();
+    (x, det, g)
+}
+
+// ------------------------------------------------------------------ the problem
+
+/// A 3-D problem: mesh, number of equations, coefficients (cell 1), conditions on faces.
+pub struct Problem3<'a> {
+    pub mesh: &'a TetMesh,
+    pub n: usize,
+    pub coefs: &'a [CoefSet],
+    pub bcs: &'a [Bc],
+    /// number of faces of the geometry
+    pub faces: usize,
+}
+
+impl Problem3<'_> {
+    fn set(&self) -> Result<&CoefSet> {
+        self.coefs.iter().rev().find(|s| s.faces.as_ref().is_none_or(|f| f.contains(&1))).ok_or_else(|| Error::msg("the model has no coefficients for cell 1"))
+    }
+    /// For each face (1-based) and equation: the condition that applies (the last naming both).
+    fn owners(&self) -> Vec<Vec<Option<usize>>> {
+        let mut of = vec![vec![None; self.n]; self.faces + 1];
+        for (k, b) in self.bcs.iter().enumerate() {
+            for &e in &b.edges {
+                if e < self.faces {
+                    for c in b.comps(self.n) {
+                        if c < self.n {
+                            of[e + 1][c] = Some(k);
+                        }
+                    }
+                }
+            }
+        }
+        of
+    }
+}
+
+impl Disc for Problem3<'_> {
+    fn dofs(&self) -> usize {
+        self.mesh.p.len() * self.n
+    }
+    fn dynamic(&self) -> bool {
+        super::fem::has_func(self.coefs, self.bcs)
+    }
+
+    fn assemble(&self, it: &mut Interpreter, u: Option<&[f64]>, time: f64) -> Result<System> {
+        let m = self.mesh;
+        let n = self.n;
+        let np = m.p.len();
+        let dim = np * n;
+        let order = m.order();
+        let set = self.set()?;
+        let rule = tet_rule(order);
+        let refs: Vec<(Vec<f64>, Vec<P3>)> = rule.iter().map(|(l, _)| basis(order, *l)).collect();
+        let ne = m.t.len();
+        let nq = rule.len();
+        // geometry and state at every quadrature point
+        let mut xs = Vec::with_capacity(ne * nq);
+        let mut jw = Vec::with_capacity(ne * nq);
+        let mut grads: Vec<Vec<P3>> = Vec::with_capacity(ne * nq);
+        let mut us = vec![0.0; ne * nq * n];
+        let mut ug = vec![[0.0; 3]; ne * nq * n];
+        for e in 0..ne {
+            let nodes = m.element(e);
+            for (q, (phi, dphi)) in refs.iter().enumerate() {
+                let (x, det, g) = map_at(m, &nodes, phi, dphi);
+                if det <= 0.0 {
+                    return Err(Error::msg(format!("element {} is inverted or flat (det J = {det:.3e})", e + 1)).hint("the mesh is invalid; generate it again with generateMesh"));
+                }
+                let i = e * nq + q;
+                if let Some(u) = u {
+                    for c in 0..n {
+                        for (k, &nd) in nodes.iter().enumerate() {
+                            let v = u[c * np + nd];
+                            us[i * n + c] += phi[k] * v;
+                            for d in 0..3 {
+                                ug[i * n + c][d] += g[k][d] * v;
+                            }
+                        }
+                    }
+                }
+                xs.push(x);
+                jw.push(det * rule[q].1);
+                grads.push(g);
+            }
+        }
+        let at = At { p: &xs, n: None, u: &us, g: &ug, neq: n, time };
+        let (cr, cv) = eval(it, &set.c, &at, "c")?;
+        let cb = c_blocks(cr, &cv, n)?;
+        let matc = |it: &mut Interpreter, c: &Coef, what: &str| -> Result<Option<Vec<Vec<f64>>>> {
+            if c.is_zero() {
+                return Ok(None);
+            }
+            let (r, v) = eval(it, c, &at, what)?;
+            mat_coef(r, &v, n, what).map(Some)
+        };
+        let av = matc(it, &set.a, "a")?;
+        let dv = matc(it, &set.d, "d")?;
+        let mv = matc(it, &set.m, "m")?;
+        let fv = if set.f.is_zero() {
+            None
+        } else {
+            let (r, v) = eval(it, &set.f, &at, "f")?;
+            Some(vec_coef(r, &v, n, "f")?)
+        };
+        let nn = refs[0].0.len();
+        let mut tk = Vec::with_capacity(ne * nn * nn * n);
+        let mut td = Vec::new();
+        let mut tm = Vec::new();
+        let mut f = vec![0.0; dim];
+        let sz = nn * nn * n * n;
+        let mut ke = vec![0.0; sz];
+        let mut de = vec![0.0; sz];
+        let mut me = vec![0.0; sz];
+        let idx = |i: usize, a: usize, j: usize, b: usize| ((i * nn + a) * n + j) * nn + b;
+        for e in 0..ne {
+            let nodes = m.element(e);
+            ke.iter_mut().for_each(|x| *x = 0.0);
+            de.iter_mut().for_each(|x| *x = 0.0);
+            me.iter_mut().for_each(|x| *x = 0.0);
+            for (q, (phi, _)) in refs.iter().enumerate() {
+                let i = e * nq + q;
+                let w = jw[i];
+                let g = &grads[i];
+                for ci in 0..n {
+                    for cj in 0..n {
+                        let c = &cb[i][ci * n + cj];
+                        if c.iter().any(|&x| x != 0.0) {
+                            for b in 0..nn {
+                                // C·∇φ_b
+                                let cg = [0, 1, 2].map(|r| c[r] * g[b][0] + c[3 + r] * g[b][1] + c[6 + r] * g[b][2]);
+                                for a in 0..nn {
+                                    ke[idx(ci, a, cj, b)] += w * (g[a][0] * cg[0] + g[a][1] * cg[1] + g[a][2] * cg[2]);
+                                }
+                            }
+                        }
+                        for (vals, out) in [(&av, &mut ke), (&dv, &mut de), (&mv, &mut me)] {
+                            if let Some(v) = vals {
+                                let s = v[i][ci * n + cj];
+                                if s != 0.0 {
+                                    for a in 0..nn {
+                                        for b in 0..nn {
+                                            out[idx(ci, a, cj, b)] += w * s * phi[a] * phi[b];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(fv) = &fv {
+                        let s = fv[i * n + ci];
+                        for a in 0..nn {
+                            f[ci * np + nodes[a]] += w * s * phi[a];
+                        }
+                    }
+                }
+            }
+            for ci in 0..n {
+                for a in 0..nn {
+                    for cj in 0..n {
+                        for b in 0..nn {
+                            let (r, c) = (ci * np + nodes[a], cj * np + nodes[b]);
+                            let k = idx(ci, a, cj, b);
+                            if ke[k] != 0.0 {
+                                tk.push((r, c, ke[k]));
+                            }
+                            if dv.is_some() && de[k] != 0.0 {
+                                td.push((r, c, de[k]));
+                            }
+                            if mv.is_some() && me[k] != 0.0 {
+                                tm.push((r, c, me[k]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Neumann and Robin terms on the boundary triangles
+        let own = self.owners();
+        let trule = tri_rule();
+        let trefs: Vec<(Vec<f64>, Vec<[f64; 2]>)> = trule.iter().map(|(l, _)| tri_basis(order, *l)).collect();
+        for (bi, bc) in self.bcs.iter().enumerate() {
+            let BcKind::Neumann { g, q } = &bc.kind else { continue };
+            if g.is_zero() && q.is_zero() {
+                continue;
+            }
+            let comps = bc.comps(n);
+            let nc = comps.len();
+            let tris: Vec<usize> = (0..m.tri.len()).filter(|&k| comps.iter().any(|&c| c < n && own[m.tri[k].1][c] == Some(bi))).collect();
+            if tris.is_empty() {
+                continue;
+            }
+            let mut pts = Vec::new();
+            let mut nrm = Vec::new();
+            let mut wts = Vec::new();
+            let mut ub = Vec::new();
+            for &k in &tris {
+                let nodes = m.tri_nodes(k);
+                for (qi, (phi, d)) in trefs.iter().enumerate() {
+                    let mut x = [0.0; 3];
+                    let mut ts = [0.0; 3];
+                    let mut tt = [0.0; 3];
+                    for (j, &nd) in nodes.iter().enumerate() {
+                        for r in 0..3 {
+                            x[r] += phi[j] * m.p[nd][r];
+                            ts[r] += d[j][0] * m.p[nd][r];
+                            tt[r] += d[j][1] * m.p[nd][r];
+                        }
+                    }
+                    let cr = cross(ts, tt);
+                    let len = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+                    pts.push(x);
+                    nrm.push(cr.map(|v| v / len));
+                    wts.push(len * trule[qi].1);
+                    for c in 0..n {
+                        ub.push(u.map_or(0.0, |u| nodes.iter().enumerate().map(|(j, &nd)| phi[j] * u[c * np + nd]).sum()));
+                    }
+                }
+            }
+            let zg = vec![[0.0; 3]; ub.len()];
+            let at = At { p: &pts, n: Some(&nrm), u: &ub, g: &zg, neq: n, time };
+            let (gr, gv) = eval(it, g, &at, "g")?;
+            let gv = vec_coef(gr, &gv, nc, "g")?;
+            let (qr, qv) = eval(it, q, &at, "q")?;
+            let qv = mat_coef(qr, &qv, nc, "q")?;
+            let ntq = trule.len();
+            for (s, &k) in tris.iter().enumerate() {
+                let nodes = m.tri_nodes(k);
+                let face = m.tri[k].1;
+                for (qi, (phi, _)) in trefs.iter().enumerate() {
+                    let i = s * ntq + qi;
+                    let w = wts[i];
+                    for (ia, &ca) in comps.iter().enumerate() {
+                        if ca >= n || own[face][ca] != Some(bi) {
+                            continue;
+                        }
+                        for (a, &na) in nodes.iter().enumerate() {
+                            f[ca * np + na] += w * gv[i * nc + ia] * phi[a];
+                            for (ib, &cb) in comps.iter().enumerate() {
+                                let qq = qv[i][ia * nc + ib];
+                                if qq != 0.0 && cb < n {
+                                    for (b, &nb) in nodes.iter().enumerate() {
+                                        tk.push((ca * np + na, cb * np + nb, w * qq * phi[a] * phi[b]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(System {
+            k: SparseMatrix::from_triplets(dim, dim, &tk),
+            d: if td.is_empty() { None } else { Some(SparseMatrix::from_triplets(dim, dim, &td)) },
+            m: if tm.is_empty() { None } else { Some(SparseMatrix::from_triplets(dim, dim, &tm)) },
+            f,
+        })
+    }
+
+    fn dirichlet(&self, it: &mut Interpreter, u: Option<&[f64]>, time: f64) -> Result<Vec<Option<f64>>> {
+        let m = self.mesh;
+        let n = self.n;
+        let np = m.p.len();
+        let mut out = vec![None; np * n];
+        let own = self.owners();
+        for (bi, bc) in self.bcs.iter().enumerate() {
+            let BcKind::Dirichlet { r, h } = &bc.kind else { continue };
+            let comps = bc.comps(n);
+            let nc = comps.len();
+            // nodes with the equations this condition owns there
+            let mut act: std::collections::BTreeMap<usize, Vec<bool>> = std::collections::BTreeMap::new();
+            for k in 0..m.tri.len() {
+                let face = m.tri[k].1;
+                let a: Vec<bool> = comps.iter().map(|&c| c < n && own[face][c] == Some(bi)).collect();
+                if !a.iter().any(|&x| x) {
+                    continue;
+                }
+                for nd in m.tri_nodes(k) {
+                    let e = act.entry(nd).or_insert_with(|| vec![false; nc]);
+                    for (x, y) in e.iter_mut().zip(&a) {
+                        *x |= *y;
+                    }
+                }
+            }
+            if act.is_empty() {
+                continue;
+            }
+            let nodes: Vec<usize> = act.keys().copied().collect();
+            let pts: Vec<P3> = nodes.iter().map(|&v| m.p[v]).collect();
+            let un: Vec<f64> = nodes.iter().flat_map(|&nd| (0..n).map(move |c| u.map_or(0.0, |u| u[c * np + nd]))).collect();
+            let zg = vec![[0.0; 3]; un.len()];
+            let at = At { p: &pts, n: None, u: &un, g: &zg, neq: n, time };
+            let (rr, rv) = eval(it, r, &at, "u (or r)")?;
+            let rv = vec_coef(rr, &rv, nc, "u (or r)")?;
+            let (hr, hv) = eval(it, h, &at, "h")?;
+            let hv = mat_coef(hr, &hv, nc, "h")?;
+            for (i, &nd) in nodes.iter().enumerate() {
+                for (ia, &c) in comps.iter().enumerate() {
+                    if !act[&nd][ia] {
+                        continue;
+                    }
+                    if (0..nc).any(|ib| ib != ia && hv[i][ia * nc + ib] != 0.0) {
+                        return Err(Error::msg("a Dirichlet condition with a non-diagonal h is not supported").hint("give h as one value per equation, or use EquationIndex"));
+                    }
+                    let hh = hv[i][ia * nc + ia];
+                    if hh == 0.0 {
+                        return Err(Error::msg("a Dirichlet condition has h = 0"));
+                    }
+                    out[c * np + nd] = Some(rv[i * nc + ia] / hh);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ------------------------------------------------------------------ results
+
+/// Reference (barycentric λ1..λ3) positions of an element's nodes.
+fn node_ref(order: usize) -> Vec<[f64; 3]> {
+    let mut v = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    if order == 2 {
+        for (i, j) in super::solid::TET_EDGES {
+            v.push([0, 1, 2].map(|k| (v[i][k] + v[j][k]) / 2.0));
+        }
+    }
+    v
+}
+
+/// Nodal gradients of one component: volume-weighted means of the element gradients at
+/// each node.
+pub fn gradients(m: &TetMesh, u: &[f64]) -> Vec<P3> {
+    let np = m.p.len();
+    let order = m.order();
+    let refs: Vec<(Vec<f64>, Vec<P3>)> = node_ref(order).iter().map(|&l| basis(order, l)).collect();
+    let mut acc = vec![[0.0; 3]; np];
+    let mut w = vec![0.0; np];
+    for e in 0..m.t.len() {
+        let nodes = m.element(e);
+        let vol = m.volume(e).abs();
+        for (k, &nd) in nodes.iter().enumerate() {
+            let (_, _, g) = map_at(m, &nodes, &refs[k].0, &refs[k].1);
+            for (j, &nj) in nodes.iter().enumerate() {
+                for d in 0..3 {
+                    acc[nd][d] += vol * g[j][d] * u[nj];
+                }
+            }
+            w[nd] += vol;
+        }
+    }
+    acc.iter().zip(&w).map(|(a, &w)| if w > 0.0 { a.map(|x| x / w) } else { [0.0; 3] }).collect()
 }
 
 fn dot(a: P3, b: P3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-/// The 4-point rule on a tetrahedron (barycentric coordinates; weights ¼).
-const QA: f64 = 0.585_410_196_624_968_5;
-const QB: f64 = 0.138_196_601_125_010_5;
-fn quad_bary(k: usize) -> [f64; 4] {
-    let mut l = [QB; 4];
-    l[k] = QA;
-    l
-}
-
-pub struct System3 {
-    pub k: SparseMatrix,
-    pub d: SparseMatrix,
-    pub f: Vec<f64>,
-}
-
-/// The coefficient set of each element (all are cell 1; a later set wins).
-fn set_of(coefs: &[CoefSet]) -> Result<&CoefSet> {
-    coefs.last().ok_or_else(|| Error::msg("the model has no coefficients yet"))
-}
-
-/// Assemble K (stiffness, reaction and Robin terms), D (d-mass) and F at u (None: zero).
-pub fn assemble(it: &mut Interpreter, m: &TetMesh, coefs: &[CoefSet], bcs: &[Bc], u: Option<&[f64]>, time: f64) -> Result<System3> {
-    let set = set_of(coefs)?;
-    if !set.m.is_zero() {
-        return Err(Error::msg("3-D models: m ≠ 0 (second order in time) is not supported yet"));
-    }
-    let np = m.p.len();
-    let ne = m.t.len();
-    let zero = vec![0.0; np];
-    let u = u.unwrap_or(&zero);
-    // element data
-    let mut g = Vec::with_capacity(ne);
-    let mut vol = Vec::with_capacity(ne);
-    for e in 0..ne {
-        let (gr, v) = grads(m, e);
-        g.push(gr);
-        vol.push(v);
-    }
-    let ugrad: Vec<P3> = (0..ne).map(|e| {
-        let mut s = [0.0; 3];
-        for (i, &v) in m.t[e].iter().enumerate() {
-            for k in 0..3 {
-                s[k] += g[e][i][k] * u[v];
-            }
-        }
-        s
-    }).collect();
-    // c at centroids
-    let cen: Vec<P3> = (0..ne).map(|e| {
-        let t = m.t[e];
-        [0, 1, 2].map(|k| t.iter().map(|&v| m.p[v][k]).sum::<f64>() / 4.0)
-    }).collect();
-    let uc: Vec<f64> = (0..ne).map(|e| m.t[e].iter().map(|&v| u[v]).sum::<f64>() / 4.0).collect();
-    let c = eval(it, &set.c, &Loc3 { p: &cen, n: None }, &State3 { u: &uc, g: &ugrad, time }, "c")?;
-    // a, d, f at the 4 quadrature points of every element
-    let mut qp = Vec::with_capacity(4 * ne);
-    let mut qu = Vec::with_capacity(4 * ne);
-    let mut qg = Vec::with_capacity(4 * ne);
-    for e in 0..ne {
-        for k in 0..4 {
-            let l = quad_bary(k);
-            let t = m.t[e];
-            qp.push([0, 1, 2].map(|c| (0..4).map(|i| l[i] * m.p[t[i]][c]).sum::<f64>()));
-            qu.push((0..4).map(|i| l[i] * u[t[i]]).sum::<f64>());
-            qg.push(ugrad[e]);
-        }
-    }
-    let at_q = |it: &mut Interpreter, c: &Coef, what: &str| -> Result<Option<Vec<f64>>> {
-        if c.is_zero() {
-            return Ok(None);
-        }
-        eval(it, c, &Loc3 { p: &qp, n: None }, &State3 { u: &qu, g: &qg, time }, what).map(Some)
-    };
-    let av = at_q(it, &set.a, "a")?;
-    let dv = at_q(it, &set.d, "d")?;
-    let fv = at_q(it, &set.f, "f")?;
-    let mut kt = Vec::with_capacity(16 * ne);
-    let mut dt = Vec::with_capacity(if dv.is_some() { 16 * ne } else { 0 });
-    let mut f = vec![0.0; np];
-    for e in 0..ne {
-        let t = m.t[e];
-        let w = vol[e] / 4.0;
-        for i in 0..4 {
-            for j in 0..4 {
-                let mut kij = c[e] * vol[e] * dot(g[e][i], g[e][j]);
-                let mut dij = 0.0;
-                for q in 0..4 {
-                    let l = quad_bary(q);
-                    if let Some(a) = &av {
-                        kij += w * a[4 * e + q] * l[i] * l[j];
-                    }
-                    if let Some(d) = &dv {
-                        dij += w * d[4 * e + q] * l[i] * l[j];
-                    }
-                }
-                kt.push((t[i], t[j], kij));
-                if dv.is_some() {
-                    dt.push((t[i], t[j], dij));
-                }
-            }
-            if let Some(fq) = &fv {
-                f[t[i]] += (0..4).map(|q| w * fq[4 * e + q] * quad_bary(q)[i]).sum::<f64>();
-            }
-        }
-    }
-    // Neumann / Robin terms on the boundary triangles: the last condition naming a face wins
-    let owner = |face: usize| bcs.iter().rposition(|b| b.edges.contains(&(face - 1)));
-    let mut by_bc: Vec<Vec<usize>> = vec![vec![]; bcs.len()];
-    for (k, (_, face)) in m.tri.iter().enumerate() {
-        if let Some(b) = owner(*face) {
-            by_bc[b].push(k);
-        }
-    }
-    for (b, tris) in by_bc.iter().enumerate() {
-        let BcKind::Neumann { g: gc, q: qc } = &bcs[b].kind else { continue };
-        if tris.is_empty() || (gc.is_zero() && qc.is_zero()) {
-            continue;
-        }
-        // midpoints of the edges of each triangle, weights area/3
-        let mut pts = Vec::with_capacity(3 * tris.len());
-        let mut nrm = Vec::with_capacity(3 * tris.len());
-        let mut us = Vec::with_capacity(3 * tris.len());
-        let mut areas = Vec::with_capacity(tris.len());
-        for &k in tris {
-            let v = m.tri[k].0;
-            let (p0, p1, p2) = (m.p[v[0]], m.p[v[1]], m.p[v[2]]);
-            let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-            let bb = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-            let cr = [a[1] * bb[2] - a[2] * bb[1], a[2] * bb[0] - a[0] * bb[2], a[0] * bb[1] - a[1] * bb[0]];
-            let len = dot(cr, cr).sqrt();
-            areas.push(len / 2.0);
-            for (i, j) in [(0, 1), (1, 2), (2, 0)] {
-                pts.push([0, 1, 2].map(|c| (m.p[v[i]][c] + m.p[v[j]][c]) / 2.0));
-                nrm.push(cr.map(|x| x / len));
-                us.push((u[v[i]] + u[v[j]]) / 2.0);
-            }
-        }
-        let zg = vec![[0.0; 3]; pts.len()];
-        let loc = Loc3 { p: &pts, n: Some(&nrm) };
-        let st = State3 { u: &us, g: &zg, time };
-        let gv = if gc.is_zero() { None } else { Some(eval(it, gc, &loc, &st, "g")?) };
-        let qv = if qc.is_zero() { None } else { Some(eval(it, qc, &loc, &st, "q")?) };
-        // φ at the midpoints: ½ for the two ends, 0 for the third
-        let phi = |m_: usize, i: usize| -> f64 {
-            let (a, b) = [(0, 1), (1, 2), (2, 0)][m_];
-            if i == a || i == b { 0.5 } else { 0.0 }
-        };
-        for (s, &k) in tris.iter().enumerate() {
-            let v = m.tri[k].0;
-            let w = areas[s] / 3.0;
-            for i in 0..3 {
-                if let Some(gv) = &gv {
-                    f[v[i]] += (0..3).map(|q| w * gv[3 * s + q] * phi(q, i)).sum::<f64>();
-                }
-                if let Some(qv) = &qv {
-                    for j in 0..3 {
-                        let x: f64 = (0..3).map(|q| w * qv[3 * s + q] * phi(q, i) * phi(q, j)).sum();
-                        kt.push((v[i], v[j], x));
-                    }
-                }
-            }
-        }
-    }
-    Ok(System3 { k: SparseMatrix::from_triplets(np, np, &kt), d: SparseMatrix::from_triplets(np, np, &dt), f })
-}
-
-/// Dirichlet values per node (None: free); `h` must be a number (u = r/h).
-pub fn dirichlet(it: &mut Interpreter, m: &TetMesh, bcs: &[Bc], time: f64) -> Result<Vec<Option<f64>>> {
-    let np = m.p.len();
-    let mut out = vec![None; np];
-    // nodes of each condition's faces, in order (later conditions overwrite)
-    let owner = |face: usize| bcs.iter().rposition(|b| b.edges.contains(&(face - 1)));
-    let mut nodes: Vec<Vec<usize>> = vec![vec![]; bcs.len()];
-    for (tri, face) in &m.tri {
-        if let Some(b) = owner(*face) {
-            nodes[b].extend(tri);
-        }
-    }
-    // a node on several faces: a Dirichlet face wins over a Neumann one
-    for (b, bc) in bcs.iter().enumerate() {
-        let BcKind::Dirichlet { r, h } = &bc.kind else { continue };
-        let mut ns = std::mem::take(&mut nodes[b]);
-        ns.sort_unstable();
-        ns.dedup();
-        if ns.is_empty() {
-            continue;
-        }
-        let pts: Vec<P3> = ns.iter().map(|&v| m.p[v]).collect();
-        let zu = vec![0.0; pts.len()];
-        let zg = vec![[0.0; 3]; pts.len()];
-        let loc = Loc3 { p: &pts, n: None };
-        let st = State3 { u: &zu, g: &zg, time };
-        let rv = eval(it, r, &loc, &st, "u")?;
-        let hv = eval(it, h, &loc, &st, "h")?;
-        for (k, &v) in ns.iter().enumerate() {
-            if hv[k] == 0.0 {
-                return Err(Error::msg("a Dirichlet condition with h = 0"));
-            }
-            out[v] = Some(rv[k] / hv[k]);
-        }
-    }
-    Ok(out)
-}
-
-/// Free/fixed split and the reduced matrices.
-struct Split {
-    free: Vec<usize>,
-    /// position of each node among the free ones
-    pos: Vec<Option<usize>>,
-}
-
-fn split(dir: &[Option<f64>]) -> Split {
-    let mut pos = vec![None; dir.len()];
-    let mut free = Vec::new();
-    for (i, d) in dir.iter().enumerate() {
-        if d.is_none() {
-            pos[i] = Some(free.len());
-            free.push(i);
-        }
-    }
-    Split { free, pos }
-}
-
-/// The free–free block of a and a·(fixed values) on the free rows.
-fn reduce(a: &SparseMatrix, s: &Split, ud: &[f64]) -> (SparseMatrix, Vec<f64>) {
-    let nf = s.free.len();
-    let mut trip = Vec::with_capacity(a.nnz());
-    let mut lift = vec![0.0; nf];
-    for (r, c, v) in a.triplets() {
-        let Some(ri) = s.pos[r] else { continue };
-        match s.pos[c] {
-            Some(ci) => trip.push((ri, ci, v)),
-            None => lift[ri] += v * ud[c],
-        }
-    }
-    (SparseMatrix::from_triplets(nf, nf, &trip), lift)
-}
-
-fn has_func(coefs: &[CoefSet], bcs: &[Bc]) -> bool {
-    coefs.iter().any(|c| [&c.c, &c.a, &c.d, &c.f].iter().any(|x| x.is_func()))
-        || bcs.iter().any(|b| match &b.kind {
-            BcKind::Dirichlet { r, h } => r.is_func() || h.is_func(),
-            BcKind::Neumann { g, q } => g.is_func() || q.is_func(),
-        })
-}
-
-fn singular() -> Error {
-    Error::msg("solvepde: the system is singular").hint("a pure Neumann problem with a = 0 has no unique solution: add a Dirichlet condition or a > 0")
-}
-
-/// The static solution (fixed-point iteration when coefficients depend on u).
-pub fn solve_static(it: &mut Interpreter, m: &TetMesh, coefs: &[CoefSet], bcs: &[Bc]) -> Result<Vec<f64>> {
-    let nonlinear = has_func(coefs, bcs);
-    let mut u: Option<Vec<f64>> = None;
-    for iter in 0..if nonlinear { 50 } else { 1 } {
-        let sys = assemble(it, m, coefs, bcs, u.as_deref(), f64::NAN)?;
-        let dir = dirichlet(it, m, bcs, f64::NAN)?;
-        let ud: Vec<f64> = dir.iter().map(|d| d.unwrap_or(0.0)).collect();
-        let s = split(&dir);
-        let (kff, lift) = reduce(&sys.k, &s, &ud);
-        let rhs: Vec<f64> = s.free.iter().enumerate().map(|(i, &n)| sys.f[n] - lift[i]).collect();
-        let x = if s.free.is_empty() { Matrix::zeros(0, 1) } else { crate::sparse::solve(&kff, &Matrix::col_vec(rhs)).map_err(|_| singular())? };
-        let mut new = ud;
-        for (i, &n) in s.free.iter().enumerate() {
-            new[n] = x.data[i];
-        }
-        if let Some(old) = &u {
-            let diff = old.iter().zip(&new).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-            let size = new.iter().map(|x| x.abs()).fold(0.0, f64::max);
-            if diff <= 1e-10 * size.max(1e-300) {
-                return Ok(new);
-            }
-            if iter == 49 {
-                return Err(Error::msg(format!("solvepde: the nonlinear iteration did not converge (change {diff:.3e})")));
-            }
-        }
-        u = Some(new);
-    }
-    Ok(u.unwrap_or_else(|| vec![0.0; m.p.len()]))
-}
-
-pub struct TimeOpts {
-    pub rtol: f64,
-    pub atol: f64,
-    pub max_steps: usize,
-}
-
-/// d·u' − ∇·(c∇u) + a·u = f from u0 at tlist[0]: the solution at each time in tlist.
-/// L-stable SDIRK2 (γ = 1 − 1/√2) with an embedded first-order estimate. Coefficients and
-/// boundary values may depend on t (taken at the stage times) but not on u.
-pub fn solve_transient(it: &mut Interpreter, m: &TetMesh, coefs: &[CoefSet], bcs: &[Bc], tlist: &[f64], u0: &[f64], o: &TimeOpts) -> Result<Vec<Vec<f64>>> {
-    let np = m.p.len();
-    let t0 = tlist[0];
-    let dir0 = dirichlet(it, m, bcs, t0)?;
-    let s = split(&dir0);
-    let nf = s.free.len();
-    let timed = has_func(coefs, bcs);
-    // the reduced system at time t: D_ff, K_ff, F_f − K_fd·u_d(t) − D_fd·u_d'(t)
-    let at = |it: &mut Interpreter, t: f64| -> Result<(SparseMatrix, SparseMatrix, Vec<f64>, Vec<f64>)> {
-        let sys = assemble(it, m, coefs, bcs, None, t)?;
-        let ud: Vec<f64> = dirichlet(it, m, bcs, t)?.iter().map(|d| d.unwrap_or(0.0)).collect();
-        let dt = 1e-7 * (1.0 + t.abs());
-        let udp: Vec<f64> = if timed {
-            let a: Vec<f64> = dirichlet(it, m, bcs, t + dt)?.iter().map(|d| d.unwrap_or(0.0)).collect();
-            let b: Vec<f64> = dirichlet(it, m, bcs, t - dt)?.iter().map(|d| d.unwrap_or(0.0)).collect();
-            a.iter().zip(&b).map(|(a, b)| (a - b) / (2.0 * dt)).collect()
-        } else {
-            vec![0.0; np]
-        };
-        let (kff, lk) = reduce(&sys.k, &s, &ud);
-        let (dff, ld) = reduce(&sys.d, &s, &udp);
-        let rhs: Vec<f64> = s.free.iter().enumerate().map(|(i, &n)| sys.f[n] - lk[i] - ld[i]).collect();
-        Ok((dff, kff, rhs, ud))
-    };
-    let (d0, _, _, ud0) = at(it, t0)?;
-    if d0.nnz() == 0 {
-        return Err(Error::msg("solvepde with a time list needs d ≠ 0").hint("for a static problem call solvepde(model) without times"));
-    }
-    let full = |u: &[f64], ud: &[f64]| -> Vec<f64> {
-        let mut f = ud.to_vec();
-        for (i, &n) in s.free.iter().enumerate() {
-            f[n] = u[i];
-        }
-        f
-    };
-    let mut u: Vec<f64> = s.free.iter().map(|&n| u0[n]).collect();
-    let mut out = vec![full(&u, &ud0)];
-    let gamma = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
-    let span = (tlist[tlist.len() - 1] - t0).abs().max(1e-300);
-    let sign = if tlist[tlist.len() - 1] >= t0 { 1.0 } else { -1.0 };
-    let mut h = span * 1e-3;
-    let mut t = t0;
-    let mut steps = 0;
-    // without time dependence the matrices and load are assembled once
-    let mut cache: Option<(SparseMatrix, SparseMatrix, Vec<f64>)> = None;
-    for &target in &tlist[1..] {
-        while (target - t) * sign > 1e-12 * span {
-            steps += 1;
-            if steps > o.max_steps {
-                return Err(Error::msg(format!("solvepde: more than {} time steps", o.max_steps)));
-            }
-            crate::interrupt::check()?;
-            let hs = h.min((target - t).abs());
-            let hs = if (target - t).abs() - hs < 1e-9 * span { (target - t).abs() } else { hs };
-            let hstep = hs * sign;
-            let (t1, t2) = (t + gamma * hstep, t + hstep);
-            let (dm, km, f1) = match (&cache, timed) {
-                (Some(c), false) => (c.0.clone(), c.1.clone(), c.2.clone()),
-                _ => {
-                    let (d, k, f, _) = at(it, t1)?;
-                    if !timed {
-                        cache = Some((d.clone(), k.clone(), f.clone()));
-                    }
-                    (d, k, f)
-                }
-            };
-            let f2 = if timed { at(it, t2)?.2 } else { f1.clone() };
-            // (D + γhK) k1 = F(t1) − K u ;  (D + γhK) k2 = F(t2) − K (u + h(1−γ) k1)
-            let a = dm.add(&km, 1.0, gamma * hstep);
-            let mut ku = vec![0.0; nf];
-            km.mul_vec(&u, &mut ku);
-            let r1: Vec<f64> = f1.iter().zip(&ku).map(|(f, k)| f - k).collect();
-            let k1 = crate::sparse::solve(&a, &Matrix::col_vec(r1)).map_err(|_| singular())?.data;
-            let mid: Vec<f64> = u.iter().zip(&k1).map(|(u, k)| u + hstep * (1.0 - gamma) * k).collect();
-            km.mul_vec(&mid, &mut ku);
-            let r2: Vec<f64> = f2.iter().zip(&ku).map(|(f, k)| f - k).collect();
-            let k2 = crate::sparse::solve(&a, &Matrix::col_vec(r2)).map_err(|_| singular())?.data;
-            let new: Vec<f64> = mid.iter().zip(&k2).map(|(m, k)| m + hstep * gamma * k).collect();
-            // error: the step against the first-order u + h·k1
-            let err = if nf == 0 {
-                0.0
-            } else {
-                (k1.iter().zip(&k2).zip(new.iter().zip(&u)).map(|((a, b), (x, y))| (hstep * gamma * (b - a) / (o.atol + o.rtol * x.abs().max(y.abs()))).powi(2)).sum::<f64>() / nf as f64).sqrt()
-            };
-            if err <= 1.0 {
-                t = if (target - t2) * sign < 1e-12 * span { target } else { t2 };
-                u = new;
-            }
-            let fac = if err == 0.0 { 2.0 } else { (0.9 / err.sqrt()).clamp(0.2, 2.0) };
-            h = hs * fac;
-        }
-        let ud: Vec<f64> = dirichlet(it, m, bcs, t)?.iter().map(|d| d.unwrap_or(0.0)).collect();
-        out.push(full(&u, &ud));
-    }
-    Ok(out)
-}
-
-/// K and the d-mass over the free nodes (Dirichlet nodes are u = 0), for eigenproblems.
-pub fn eigen_matrices(it: &mut Interpreter, m: &TetMesh, coefs: &[CoefSet], bcs: &[Bc]) -> Result<(SparseMatrix, SparseMatrix, Vec<usize>)> {
-    let sys = assemble(it, m, coefs, bcs, None, f64::NAN)?;
-    if sys.d.nnz() == 0 {
-        return Err(Error::msg("solvepdeeig needs d ≠ 0: the problem is −∇·(c∇u) + a u = λ d u"));
-    }
-    let dir = dirichlet(it, m, bcs, f64::NAN)?;
-    let s = split(&dir);
-    let z = vec![0.0; m.p.len()];
-    let (k, _) = reduce(&sys.k, &s, &z);
-    let (d, _) = reduce(&sys.d, &s, &z);
-    Ok((k, d, s.free))
-}
-
-/// Nodal gradients: the volume-weighted mean of the element gradients around each node.
-pub fn gradients(m: &TetMesh, u: &[f64]) -> Vec<P3> {
-    let np = m.p.len();
-    let mut acc = vec![[0.0; 3]; np];
-    let mut w = vec![0.0; np];
-    for e in 0..m.t.len() {
-        let (g, v) = grads(m, e);
-        let t = m.t[e];
-        let mut ge = [0.0; 3];
-        for i in 0..4 {
-            for k in 0..3 {
-                ge[k] += g[i][k] * u[t[i]];
-            }
-        }
-        for &n in &t {
-            for k in 0..3 {
-                acc[n][k] += v * ge[k];
-            }
-            w[n] += v;
-        }
-    }
-    acc.iter().zip(&w).map(|(a, &w)| if w > 0.0 { a.map(|x| x / w) } else { [0.0; 3] }).collect()
+/// Gradients of the barycentric coordinates of the straight tetrahedron e.
+fn bary_grads(m: &TetMesh, e: usize) -> [P3; 4] {
+    let (_, _, g) = map_at(m, &m.t[e], &[0.25; 4], &basis(1, [0.25; 3]).1);
+    [g[0], g[1], g[2], g[3]]
 }
 
 /// Finds the tetrahedron that holds a point (a bucket grid over element boxes).
@@ -552,10 +628,10 @@ impl<'a> Locator3<'a> {
         let cell: P3 = std::array::from_fn(|k| ((hi[k] - lo[k]) / side as f64).max(1e-300));
         let mut cells = vec![vec![]; side * side * side];
         let idx = |v: f64, k: usize| (((v - lo[k]) / cell[k]).floor().max(0.0) as usize).min(side - 1);
-        for (e, t) in m.t.iter().enumerate() {
+        for e in 0..m.t.len() {
             let mut a = [usize::MAX; 3];
             let mut b = [0; 3];
-            for &v in t {
+            for &v in &m.element(e) {
                 for k in 0..3 {
                     let i = idx(m.p[v][k], k);
                     a[k] = a[k].min(i);
@@ -572,8 +648,8 @@ impl<'a> Locator3<'a> {
         }
         Locator3 { m, lo, cell, n, cells }
     }
-    /// The element and the barycentric coordinates of a point (None: outside the mesh).
-    pub fn find(&self, q: P3) -> Option<(usize, [f64; 4])> {
+    /// The element and barycentric (λ1, λ2, λ3) of a point (None: outside the mesh).
+    pub fn find(&self, q: P3) -> Option<(usize, [f64; 3])> {
         let mut c = [0usize; 3];
         for k in 0..3 {
             let f = (q[k] - self.lo[k]) / self.cell[k];
@@ -582,16 +658,13 @@ impl<'a> Locator3<'a> {
             }
             c[k] = (f.floor().max(0.0) as usize).min(self.n[k] - 1);
         }
-        let mut best: Option<(usize, [f64; 4], f64)> = None;
+        let mut best: Option<(usize, [f64; 3], f64)> = None;
         for &e in &self.cells[c[0] + self.n[0] * (c[1] + self.n[1] * c[2])] {
-            let (g, _) = grads(self.m, e);
+            let g = bary_grads(self.m, e);
             let a = self.m.p[self.m.t[e][0]];
             let d = [q[0] - a[0], q[1] - a[1], q[2] - a[2]];
-            let l1 = dot(g[1], d);
-            let l2 = dot(g[2], d);
-            let l3 = dot(g[3], d);
-            let l = [1.0 - l1 - l2 - l3, l1, l2, l3];
-            let worst = l.iter().fold(f64::INFINITY, |a, &b| a.min(b));
+            let l = [dot(g[1], d), dot(g[2], d), dot(g[3], d)];
+            let worst = (1.0 - l[0] - l[1] - l[2]).min(l[0]).min(l[1]).min(l[2]);
             if worst >= -1e-9 {
                 return Some((e, l));
             }
@@ -599,26 +672,26 @@ impl<'a> Locator3<'a> {
                 best = Some((e, l, worst));
             }
         }
-        // a point just outside a curved boundary: the nearest element if barely outside
         best.filter(|b| b.2 > -1e-6).map(|b| (b.0, b.1))
     }
 }
 
-/// u at points (NaN outside the mesh) and its gradient.
-pub fn interpolate(m: &TetMesh, u: &[f64], q: &[P3]) -> (Vec<f64>, Vec<P3>) {
-    let loc = Locator3::new(m);
+/// u (one component, over all nodes) at points (NaN outside) and its gradient.
+pub fn interpolate(m: &TetMesh, loc: &Locator3, u: &[f64], q: &[P3]) -> (Vec<f64>, Vec<P3>) {
+    let order = m.order();
     let mut val = Vec::with_capacity(q.len());
     let mut grad = Vec::with_capacity(q.len());
     for &p in q {
         match loc.find(p) {
             Some((e, l)) => {
-                let t = m.t[e];
-                val.push((0..4).map(|i| l[i] * u[t[i]]).sum());
-                let (g, _) = grads(m, e);
+                let nodes = m.element(e);
+                let (phi, dphi) = basis(order, l);
+                let (_, _, g) = map_at(m, &nodes, &phi, &dphi);
+                val.push(nodes.iter().enumerate().map(|(k, &nd)| phi[k] * u[nd]).sum());
                 let mut ge = [0.0; 3];
-                for i in 0..4 {
-                    for k in 0..3 {
-                        ge[k] += g[i][k] * u[t[i]];
+                for (k, &nd) in nodes.iter().enumerate() {
+                    for d in 0..3 {
+                        ge[d] += g[k][d] * u[nd];
                     }
                 }
                 grad.push(ge);
@@ -630,4 +703,52 @@ pub fn interpolate(m: &TetMesh, u: &[f64], q: &[P3]) -> (Vec<f64>, Vec<P3>) {
         }
     }
     (val, grad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quadrature_integrates_monomials() {
+        // ∫ ξ^a η^b ζ^c over the reference tetrahedron = a! b! c! / (a + b + c + 3)!
+        let fact = |n: usize| (1..=n).product::<usize>() as f64;
+        for (order, deg) in [(1, 2), (2, 4)] {
+            let r = tet_rule(order);
+            for a in 0..=deg {
+                for b in 0..=deg - a {
+                    for c in 0..=deg - a - b {
+                        let got: f64 = r.iter().map(|(l, w)| w * l[0].powi(a as i32) * l[1].powi(b as i32) * l[2].powi(c as i32)).sum();
+                        let want = fact(a) * fact(b) * fact(c) / fact(a + b + c + 3);
+                        assert!((got - want).abs() < 1e-14, "order {order}: ξ^{a} η^{b} ζ^{c}: {got} vs {want}");
+                    }
+                }
+            }
+        }
+        let r = tri_rule();
+        for a in 0..=4 {
+            for b in 0..=4 - a {
+                let got: f64 = r.iter().map(|(l, w)| w * l[1].powi(a as i32) * l[2].powi(b as i32)).sum();
+                let want = fact(a) * fact(b) / fact(a + b + 2);
+                assert!((got - want).abs() < 1e-12, "triangle s^{a} t^{b}: {got} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn shape_functions_are_a_partition_of_unity_and_nodal() {
+        for order in [1, 2] {
+            let pts = node_ref(order);
+            for (k, &l) in pts.iter().enumerate() {
+                let (phi, d) = basis(order, l);
+                assert!((phi.iter().sum::<f64>() - 1.0).abs() < 1e-14);
+                for (j, &v) in phi.iter().enumerate() {
+                    assert!((v - if j == k { 1.0 } else { 0.0 }).abs() < 1e-14);
+                }
+                for c in 0..3 {
+                    assert!(d.iter().map(|g| g[c]).sum::<f64>().abs() < 1e-13);
+                }
+            }
+        }
+    }
 }

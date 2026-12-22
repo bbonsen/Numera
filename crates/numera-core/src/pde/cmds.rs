@@ -36,6 +36,7 @@ pub struct ModelData {
 
 #[path = "cmds3.rs"]
 mod three;
+pub use three::{boundary_surface, Surface3};
 
 impl ModelData {
     fn neq(&self) -> usize {
@@ -59,7 +60,7 @@ impl Object for PdeModel {
         };
         let mesh = match (&d.mesh, &d.tets) {
             (Some(m), _) => format!("{} nodes, {} triangles, {}", m.p.len(), m.t.len(), if m.order == 2 { "quadratic" } else { "linear" }),
-            (None, Some(m)) => format!("{} nodes, {} tetrahedra, linear", m.p.len(), m.t.len()),
+            (None, Some(m)) => format!("{} nodes, {} tetrahedra, {}", m.p.len(), m.t.len(), if m.order() == 2 { "quadratic" } else { "linear" }),
             (None, None) => "[] (generateMesh(model))".into(),
         };
         format!(
@@ -267,7 +268,7 @@ pub fn register(it: &mut Interpreter) {
     three::register(it);
     it.register(
         "createpde",
-        "model = createpde() — a PDE model for one equation  m u'' + d u' − ∇·(c∇u) + a u = f  on a 2-D region (or a 3-D solid:\n  model.Geometry = multicuboid(…), multicylinder(…) or multisphere(…), with linear tetrahedra);\n  createpde(N) for a system of N equations (u has N components; m, d, a N×N, c N×N blocks of 2×2, f N×1).\n  Then geometryFromEdges(model, decsg(…)), generateMesh(model, \"Hmax\", h), applyBoundaryCondition, specifyCoefficients,\n  setInitialConditions and solvepde / solvepdeeig. The model is a handle: functions change it in place.\n  model.Mesh, model.Geometry, model.SolverOptions (RelativeTolerance, AbsoluteTolerance, MaxSteps; settable).",
+        "model = createpde() — a PDE model for one equation  m u'' + d u' − ∇·(c∇u) + a u = f  on a 2-D region (or a 3-D solid:\n  model.Geometry = multicuboid(…), multicylinder(…), multisphere(…) or importGeometry(model, \"part.stl\"), with tetrahedra);\n  createpde(N) for a system of N equations (u has N components; m, d, a N×N, c N×N blocks of 2×2, f N×1).\n  Then geometryFromEdges(model, decsg(…)), generateMesh(model, \"Hmax\", h), applyBoundaryCondition, specifyCoefficients,\n  setInitialConditions and solvepde / solvepdeeig. The model is a handle: functions change it in place.\n  model.Mesh, model.Geometry, model.SolverOptions (RelativeTolerance, AbsoluteTolerance, MaxSteps; settable).",
         |_, a, _| {
             let mut neq = 1;
             if let Some(n) = a.first() {
@@ -333,7 +334,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "generateMesh",
-        "generateMesh(model) / generateMesh(model, \"Hmax\", h, \"GeometricOrder\", \"quadratic\") — a triangular mesh of the geometry\n  (Delaunay with Ruppert refinement: edges no longer than Hmax, angles of at least 20° away from sharp corners).\n  GeometricOrder \"linear\" (3-node) or \"quadratic\" (6-node, the default as in MATLAB). Returns model.Mesh.\n  \"Refine\", k splits every triangle into four k times (exactly halving the size, for convergence studies).",
+        "generateMesh(model) / generateMesh(model, \"Hmax\", h, \"GeometricOrder\", \"quadratic\") — a triangular mesh of the geometry\n  (Delaunay with Ruppert refinement: edges no longer than Hmax, angles of at least 20° away from sharp corners).\n  GeometricOrder \"linear\" (3-node) or \"quadratic\" (6-node, the default as in MATLAB). Returns model.Mesh.\n  \"Refine\", k splits every triangle into four k times (exactly halving the size, for convergence studies).\n  3-D models get tetrahedra (4-node or 10-node with midside nodes on curved faces; Elements 4×Ne or 10×Ne).",
         |_, a, nargout| {
             let m = model_of(a.first(), "generateMesh")?;
             let o = name_values(&a[1..], &["Hmax", "Hmin", "Hgrad", "GeometricOrder", "Refine"])?;
