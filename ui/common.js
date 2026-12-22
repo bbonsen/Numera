@@ -45,15 +45,33 @@ document.addEventListener("click", (e) => {
 // Files from outside the user's own folders (Downloads, a temporary folder, another disk) run
 // nothing until the user trusts them once (kernel trust.rs). `doc` has the `path` and the
 // `trust` the kernel gave when it was opened; true when it may run.
+// The question is a dialog in the page, not `confirm()`: a browser may block or answer
+// `confirm()` for the page (some embedded browsers answer Cancel without showing it).
 async function allowRun(doc) {
   if (!doc?.path || doc.trust?.trusted !== false) return true;
   const name = doc.path.split(/[\\/]/).pop();
-  const ok = confirm(`${name} comes from outside your own folders: ${doc.trust.reason || "it was not made here"}.\n\n`
-    + "Running it can read and write files on this computer. Run files only from people you trust.\n\nTrust this file and run it?");
-  if (!ok) return false;
+  if (!(await askTrust(name, doc.trust.reason || "it was not made here"))) return false;
   try { await call("trust_file", { path: doc.path }); } catch (e) { /* trusted for this session only */ }
   doc.trust = { trusted: true };
   return true;
+}
+
+/** Asks whether to trust and run the file `name`; resolves true only for "Trust and run"
+ *  (Escape and "Don’t run" answer no, which has the focus). */
+function askTrust(name, reason) {
+  return new Promise((resolve) => {
+    const d = document.createElement("dialog");
+    d.className = "nm-dialog trust-dialog";
+    d.setAttribute("aria-labelledby", "trustTitle");
+    d.innerHTML = `<form method="dialog"><h3 id="trustTitle">Trust this file?</h3><p class="trust-what"></p>
+      <p>Running it can read and write files on this computer. Run files only from people you trust.</p>
+      <div class="nm-dialog-buttons"><button value="no">Don’t run</button><button value="trust" class="primary">Trust and run</button></div></form>`;
+    d.querySelector(".trust-what").textContent = `${name} comes from outside your own folders: ${reason}.`;
+    d.addEventListener("close", () => { d.remove(); resolve(d.returnValue === "trust"); });
+    document.body.appendChild(d);
+    d.showModal();
+    d.querySelector('button[value="no"]').focus();
+  });
 }
 
 async function pickSavePath(defaultPath, filters) {

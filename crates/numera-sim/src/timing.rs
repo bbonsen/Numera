@@ -9,10 +9,17 @@
 //!   held within its bounds by [`variable_delay`] and by [`C_VDELAY`] in C.
 //! * [`grid_delay`] reads a signal sampled every `dt` at a past time as [`C_DELAY`] does,
 //!   with the same operations in the same order: from a ring buffer ([`ring_delay`]), and in
-//!   the simulator of a fixed-step run from its time-stamped history (the adaptive solvers,
-//!   whose samples are not on a grid, use [`crate::engine::delayed`]).
+//!   the simulator from its time-stamped history ([`read_history`], which on a variable-step
+//!   run searches the times instead, with the same rules: the initial value before the
+//!   first sample, the newest sample at or after it, linear between).
+//!
+//!
+//! The C keeps the index of the newest sample stored (`TDN`), as the simulator's history
+//! ends with it: a delay shorter than a step reads that sample, not an old one in the buffer.
 //!
 //! `tests/sil.rs` compiles the C on random arguments and compares it bit for bit.
+
+use std::collections::VecDeque;
 
 /// The number of steps `dt` in a sample time `ts`, or `None` when `ts` is not a whole
 /// multiple of `dt` (to a relative 1e-9).
@@ -66,40 +73,72 @@ pub const C_VDELAY: &str = r#"static real_t nm_vdelay(real_t d, real_t lo, real_
 }
 "#;
 
-/// The value at time `s` of a signal sampled every `dt` from 0, interpolated linearly
-/// between samples j and j + 1 (`sample(j)`, `None` when not kept); `initial` before 0.
-pub fn grid_delay(s: f64, dt: f64, initial: f64, sample: impl Fn(i64) -> Option<f64>) -> Option<f64> {
-    if s < 0.0 {
-        return Some(initial);
+/// The value at time `s` of a signal sampled every `dt` from 0 (`sample(j)` at `j * dt`),
+/// whose newest sample is `newest`: `initial` before 0 or before any sample, the newest
+/// sample at or after it, otherwise linear between samples j and j + 1.
+pub fn grid_delay(s: f64, dt: f64, initial: f64, newest: i64, sample: impl Fn(i64) -> f64) -> f64 {
+    if s < 0.0 || newest < 0 {
+        return initial;
     }
     let p = s / dt;
     let j = p.floor() as i64;
     let f = p - j as f64;
-    let a = sample(j)?;
-    Some(a + f * (sample(j + 1)? - a))
+    if j >= newest {
+        return sample(newest);
+    }
+    let a = sample(j);
+    a + f * (sample(j + 1) - a)
 }
 
 /// [`grid_delay`] from the ring buffer `buf` (sample k at `buf[k % n]`), as in C.
-pub fn ring_delay(s: f64, buf: &[f64], dt: f64, initial: f64) -> f64 {
+pub fn ring_delay(s: f64, buf: &[f64], dt: f64, initial: f64, newest: i64) -> f64 {
     let n = buf.len() as i64;
-    grid_delay(s, dt, initial, |j| Some(buf[(j % n) as usize])).expect("a ring buffer keeps every sample")
+    grid_delay(s, dt, initial, newest, |j| buf[j.rem_euclid(n) as usize])
+}
+
+/// The value at time `s` of a signal recorded as (time, value) pairs, oldest first: the
+/// simulator's delays. `initial` before the first sample, the newest at or after it,
+/// otherwise linear between the samples around `s`. On a fixed-step run (`dt`, the samples
+/// on its grid) the samples are found and weighed as the C finds them in its buffer
+/// ([`grid_delay`]); otherwise by searching the times (variable-step runs).
+pub fn read_history(h: &VecDeque<(f64, f64)>, s: f64, initial: f64, dt: Option<f64>) -> f64 {
+    let (Some(&(t0, _)), Some(&(tn, last))) = (h.front(), h.back()) else { return initial };
+    if s < t0 {
+        return initial; // before the history: not started yet, or started again (a reset)
+    }
+    let newest = h.len() - 1;
+    if let Some(dt) = dt.filter(|_| t0.is_finite()) {
+        let k0 = (t0 / dt).round() as i64;
+        if t0 == k0 as f64 * dt && tn == (k0 + newest as i64) as f64 * dt {
+            let at = |j: i64| h[(j - k0).clamp(0, newest as i64) as usize].1;
+            return grid_delay(s, dt, initial, k0 + newest as i64, at);
+        }
+    }
+    let j = h.partition_point(|p| p.0 <= s) - 1;
+    if j >= newest {
+        return last;
+    }
+    let ((ta, a), (tb, b)) = (h[j], h[j + 1]);
+    a + (s - ta) / (tb - ta) * (b - a)
 }
 
 /// [`ring_delay`] in C, and the same after a restart at `from` (a delay in a subsystem that
 /// was enabled with reset).
-pub const C_DELAY: &str = r#"static real_t nm_delay(double s, const real_t *buf, int n, double dt, real_t initial)
+pub const C_DELAY: &str = r#"static real_t nm_delay(double s, const real_t *buf, int n, double dt, real_t initial, long long m)
 {
+    /* m: the newest sample stored (-1: none yet) */
     double p, f;
     long long j;
-    if (s < 0.0) return initial;
+    if (s < 0.0 || m < 0) return initial;
     p = s / dt;
     j = (long long)floor(p);
     f = p - (double)j;
+    if (j >= m) return buf[m % n];
     return buf[j % n] + (real_t)f * (buf[(j + 1) % n] - buf[j % n]);
 }
-static real_t nm_delay_from(double s, double from, const real_t *buf, int n, double dt, real_t initial)
+static real_t nm_delay_from(double s, double from, const real_t *buf, int n, double dt, real_t initial, long long m)
 {
     /* a delay that started again at `from` (its subsystem was enabled with reset) */
-    return s < from ? initial : nm_delay(s, buf, n, dt, initial);
+    return s < from ? initial : nm_delay(s, buf, n, dt, initial, m);
 }
 "#;

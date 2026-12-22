@@ -2558,36 +2558,16 @@ fn check_new_blocks(model: &Model) -> Result<(), String> {
     Ok(())
 }
 
-/// The value of a recorded signal at time s (linear interpolation; `initial` before the
-/// first point, the last value after it).
-/// A delay's value at time `s` from its history: on a fixed-step run (`dt`), as the generated
-/// C computes it ([`crate::timing::grid_delay`], where the history holds both samples on the
-/// grid), otherwise [`delayed`].
+/// A delay's value at time `s` from its history, with the C's arithmetic on a fixed-step
+/// run (`dt`): [`crate::timing::read_history`].
 pub fn history_delay(h: &VecDeque<(f64, f64)>, s: f64, initial: f64, dt: Option<f64>) -> f64 {
-    let on_grid = |dt: f64| {
-        let t0 = h.front()?.0;
-        if !t0.is_finite() || s < t0 {
-            return None; // before the history (a restarted delay) or a linearization point
-        }
-        let k0 = (t0 / dt).round() as i64;
-        crate::timing::grid_delay(s, dt, initial, |j| {
-            let (tj, v) = *h.get(usize::try_from(j - k0).ok()?)?;
-            (tj == j as f64 * dt).then_some(v)
-        })
-    };
-    dt.and_then(on_grid).unwrap_or_else(|| delayed(h, s, initial))
+    crate::timing::read_history(h, s, initial, dt)
 }
 
+/// The value of a recorded signal at time s (linear interpolation; `initial` before the
+/// first point, the last value after it): [`crate::timing::read_history`] searching the times.
 pub fn delayed(h: &VecDeque<(f64, f64)>, s: f64, initial: f64) -> f64 {
-    if h.front().is_none_or(|p| s < p.0) {
-        return initial;
-    }
-    let j = h.partition_point(|p| p.0 <= s) - 1;
-    if j + 1 >= h.len() {
-        return h[j].1;
-    }
-    let ((t0, u0), (t1, u1)) = (h[j], h[j + 1]);
-    u0 + (s - t0) / (t1 - t0) * (u1 - u0)
+    crate::timing::read_history(h, s, initial, None)
 }
 
 fn minmax(f: MinMaxFn, a: f64, b: f64) -> f64 {

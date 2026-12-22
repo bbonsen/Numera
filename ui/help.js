@@ -388,7 +388,7 @@ folder into <code>~/Numera/packages</code> by hand works too. Function names are
 <h3>Files from elsewhere</h3>
 <p>Opening a notebook, script or model never runs it. A file from outside your own folders (Downloads, a mail attachment,
 a temporary folder, a USB drive or network share) shows its content, but the first time you run a cell, simulate or
-generate code, Numera asks whether you trust it; once you confirm, it does not ask again for that file. A model
+generate code, Numera asks whether you trust it (<b>Trust and run</b> or <b>Don’t run</b>); once you trust it, it does not ask again for that file. A model
 from such a file shows the values of its parameters only where they are plain numbers.</p>
 <h3>Unsaved work</h3>
 <p>Every 45 seconds, and when you switch to another window, unsaved notebooks, scripts and models are copied to a

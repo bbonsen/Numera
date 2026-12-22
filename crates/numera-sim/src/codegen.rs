@@ -586,6 +586,9 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         }
     }
     let _ = writeln!(s, "static unsigned long long K;  /* step counter; 32 bits would wrap after 50 days at 1 kHz */\n");
+    if model.blocks.iter().any(|b| matches!(b.kind, BlockKind::TransportDelay { .. } | BlockKind::VariableDelay { .. })) {
+        let _ = writeln!(s, "static long long TDN;  /* transport delays: the newest sample stored (-1: none) */\n");
+    }
     // transport delays in subsystems that start again when enabled: the time they started
     let delay_resets: std::collections::HashSet<usize> = c
         .members
@@ -1093,7 +1096,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     e
                 }
                 BlockKind::VariableDelay { max_delay, initial } if delay_resets.contains(&i) => format!(
-                    "nm_delay_from(t - nm_vdelay({}, {}, {}), TDS{i}, TD{i}[{k}], {}, {up}_DT, {})",
+                    "nm_delay_from(t - nm_vdelay({}, {}, {}), TDS{i}, TD{i}[{k}], {}, {up}_DT, {}, TDN)",
                     u(1, k),
                     c_num(model.dt.min(*max_delay)),
                     c_num(*max_delay),
@@ -1101,7 +1104,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     c_num(initial.get(k))
                 ),
                 BlockKind::VariableDelay { max_delay, initial } => format!(
-                    "nm_delay(t - nm_vdelay({}, {}, {}), TD{i}[{k}], {}, {up}_DT, {})",
+                    "nm_delay(t - nm_vdelay({}, {}, {}), TD{i}[{k}], {}, {up}_DT, {}, TDN)",
                     u(1, k),
                     c_num(model.dt.min(*max_delay)),
                     c_num(*max_delay),
@@ -1109,7 +1112,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     c_num(initial.get(k))
                 ),
                 BlockKind::TransportDelay { delay, initial } if delay_resets.contains(&i) => format!(
-                    "nm_delay_from(t - {}, TDS{i}, TD{i}[{k}], {}, {up}_DT, {})",
+                    "nm_delay_from(t - {}, TDS{i}, TD{i}[{k}], {}, {up}_DT, {}, TDN)",
                     c_num(*delay),
                     delay_len(*delay, model.dt),
                     c_num(initial.get(k))
@@ -1118,7 +1121,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     format!("(real_t)(isnan(DTM{i}[{k}]) ? 0.0 : (t > DTM{i}[{k}] ? ((double){u} - DMU{i}[{k}]) / (t - DTM{i}[{k}]) : DMD{i}[{k}]))", u = u(0, k))
                 }
                 BlockKind::TransportDelay { delay, initial } => format!(
-                    "nm_delay(t - {}, TD{i}[{k}], {}, {up}_DT, {})",
+                    "nm_delay(t - {}, TD{i}[{k}], {}, {up}_DT, {}, TDN)",
                     c_num(*delay),
                     delay_len(*delay, model.dt),
                     c_num(initial.get(k))
@@ -1308,7 +1311,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     }
     for (i, b) in model.blocks.iter().enumerate() {
         if matches!(b.kind, BlockKind::TransportDelay { .. } | BlockKind::VariableDelay { .. }) {
-            let _ = writeln!(s, "    memset(TD{i}, 0, sizeof TD{i});");
+            let _ = writeln!(s, "    memset(TD{i}, 0, sizeof TD{i}); TDN = -1;");
             if delay_resets.contains(&i) {
                 let _ = writeln!(s, "    TDS{i} = 0.0;");
             }
@@ -1416,6 +1419,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             for k in 0..c.width(i) {
                 let _ = writeln!(s, "    TD{i}[{k}][K % {}ULL] = y[{}];  /* {} */", delay_len(delay, model.dt), c.in_idx(i, 0, k), b.id);
             }
+            let _ = writeln!(s, "    TDN = (long long)K;");
         }
         if let BlockKind::Derivative { .. } = b.kind {
             // in a conditional subsystem: only while it runs
