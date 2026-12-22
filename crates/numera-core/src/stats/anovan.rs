@@ -172,6 +172,9 @@ fn anovan(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
     let rows: Vec<usize> = (0..n_all).filter(|&r| keep[r]).collect();
     let yv: Vec<f64> = rows.iter().map(|&r| y.data[r]).collect();
     let n = yv.len();
+    if n < 2 {
+        return Err(Error::msg(format!("anovan needs at least two observations that are not NaN, got {n}")));
+    }
     let factors: Vec<Factor> = parsed
         .into_iter()
         .map(|p| match p {

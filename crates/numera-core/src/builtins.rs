@@ -43,6 +43,9 @@ pub(crate) fn dims_class(a: &[Value]) -> Result<(Vec<usize>, Option<NumClass>)> 
         if v < 0.0 || v.fract() != 0.0 || !v.is_finite() {
             return Err(Error::msg(format!("size {} must be a non-negative whole number", i + 1)));
         }
+        if v >= 2f64.powi(53) {
+            return Err(Error::msg(format!("size {} is too large ({})", i + 1, fmt_num(v))).hint("an array this large would not fit in memory"));
+        }
         Ok(v as usize)
     };
     let sizes = match a {
@@ -51,6 +54,7 @@ pub(crate) fn dims_class(a: &[Value]) -> Result<(Vec<usize>, Option<NumClass>)> 
             let m = v.to_matrix()?;
             if m.is_scalar() {
                 let n = whole(m.data[0], 0)?;
+                crate::alloc::numel(&[n, n])?;
                 return Ok((vec![n, n], class));
             }
             if !m.is_vector() || m.numel() < 2 {
@@ -61,6 +65,7 @@ pub(crate) fn dims_class(a: &[Value]) -> Result<(Vec<usize>, Option<NumClass>)> 
         _ => a.iter().map(Value::as_scalar).collect::<Result<Vec<f64>>>()?,
     };
     let sizes = sizes.into_iter().enumerate().map(|(i, v)| whole(v, i)).collect::<Result<Vec<usize>>>()?;
+    crate::alloc::numel(&sizes)?;
     Ok((sizes, class))
 }
 
@@ -99,7 +104,8 @@ fn dim_arg(v: &Value) -> Result<usize> {
     if d < 1.0 || d.fract() != 0.0 || !d.is_finite() {
         return Err(Error::msg(format!("the dimension must be a positive whole number, got {}", fmt_num(d))));
     }
-    Ok(d as usize - 1)
+    // past the last dimension every size is 1, so `sum(x, 1e18)` is `sum(x, 64)`
+    Ok(d.min(crate::nd::MAX_DIMS as f64) as usize - 1)
 }
 
 /// Apply `f` to each column (or to the whole vector, or `[]`), producing a row vector.
@@ -171,7 +177,7 @@ pub fn register_all(it: &mut Interpreter) {
     ] {
         it.register(name, help, move |_, a, _| {
             let (d, class) = dims_float(&a)?;
-            one(numtype::as_class(class, &Matrix::nd(&d, vec![x; d.iter().product()])))
+            one(numtype::as_class(class, &Matrix::nd(&d, crate::alloc::filled(crate::alloc::numel(&d)?, x)?)))
         });
     }
     it.register("eps", "eps — machine epsilon, the gap between 1 and the next number; eps(x) — the gap at x (element-wise)", |_, a, _| match a.first() {
@@ -200,18 +206,18 @@ pub fn register_all(it: &mut Interpreter) {
     ] {
         it.register(name, help, move |_, a, _| {
             let d = dims_nd(&a)?;
-            one(Value::Bool(Matrix::nd(&d, vec![x; d.iter().product()])))
+            one(Value::Bool(Matrix::nd(&d, crate::alloc::filled(crate::alloc::numel(&d)?, x)?)))
         });
     }
 
     // ---- construction ----
     it.register("zeros", "zeros(n) / zeros(r, c) / zeros(r, c, p, …) — array of zeros; zeros(…, \"int8\") or zeros(…, \"like\", x) — of that class", |_, a, _| {
         let (d, class) = dims_class(&a)?;
-        one(numtype::as_class(class, &Matrix::nd(&d, vec![0.0; d.iter().product()])))
+        one(numtype::as_class(class, &Matrix::nd(&d, crate::alloc::filled(crate::alloc::numel(&d)?, 0.0)?)))
     });
     it.register("ones", "ones(n) / ones(r, c) / ones(r, c, p, …) — array of ones; ones(…, \"uint8\") or ones(…, \"like\", x) — of that class", |_, a, _| {
         let (d, class) = dims_class(&a)?;
-        one(numtype::as_class(class, &Matrix::nd(&d, vec![1.0; d.iter().product()])))
+        one(numtype::as_class(class, &Matrix::nd(&d, crate::alloc::filled(crate::alloc::numel(&d)?, 1.0)?)))
     });
     it.register("eye", "eye(n) / eye(r, c) — identity matrix; eye(n, \"int32\") — of that class", |_, a, _| {
         let (d, class) = dims_class(&a)?;
@@ -222,18 +228,16 @@ pub fn register_all(it: &mut Interpreter) {
     });
     it.register("rand", "rand(n) / rand(r, c) / rand(r, c, p, …) — uniform random numbers in [0, 1); rand(…, \"single\")", |it, a, _| {
         let (dm, class) = dims_float(&a)?;
-        let d = (0..dm.iter().product::<usize>()).map(|_| next_f64(it)).collect();
+        let d = crate::alloc::generate(crate::alloc::numel(&dm)?, |_| next_f64(it))?;
         one(numtype::as_class(class, &Matrix::nd(&dm, d)))
     });
     it.register("randn", "randn(n) / randn(r, c) / randn(r, c, p, …) — standard normal random numbers; randn(…, \"single\")", |it, a, _| {
         let (dm, class) = dims_float(&a)?;
-        let d = (0..dm.iter().product::<usize>())
-            .map(|_| {
-                let u1 = next_f64(it).max(1e-300);
-                let u2 = next_f64(it);
-                (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-            })
-            .collect();
+        let d = crate::alloc::generate(crate::alloc::numel(&dm)?, |_| {
+            let u1 = next_f64(it).max(1e-300);
+            let u2 = next_f64(it);
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        })?;
         one(numtype::as_class(class, &Matrix::nd(&dm, d)))
     });
     it.register("rng", "rng(seed) — seed the random number generator", |it, a, _| {
@@ -246,7 +250,8 @@ pub fn register_all(it: &mut Interpreter) {
         if n == 1 {
             return num(Matrix::scalar(x1));
         }
-        num(Matrix::row_vec((0..n).map(|i| x0 + (x1 - x0) * i as f64 / (n - 1) as f64).collect()))
+        crate::alloc::numel(&[n])?;
+        num(Matrix::row_vec(crate::alloc::generate(n, |i| x0 + (x1 - x0) * i as f64 / (n - 1) as f64)?))
     });
     it.register("diag", "diag(v) — diagonal matrix from a vector; diag(A) — diagonal of a matrix; diag(v, k), diag(A, k) — the k-th diagonal (k > 0: above)", |_, a, _| {
         let m = mat(&a, 0)?;
@@ -297,11 +302,14 @@ pub fn register_all(it: &mut Interpreter) {
         let reps = dims_nd(&a[1..])?;
         let n = reps.len().max(m.ndims());
         let src: Vec<usize> = (0..n).map(|i| m.dim(i)).collect();
-        let out_d: Vec<usize> = (0..n).map(|i| src[i] * reps.get(i).copied().unwrap_or(1)).collect();
-        let total: usize = out_d.iter().product();
-        let mut data = Vec::with_capacity(total);
+        let out_d: Vec<usize> = (0..n).map(|i| src[i].saturating_mul(reps.get(i).copied().unwrap_or(1))).collect();
+        let total = crate::alloc::numel(&out_d)?;
+        let mut data = crate::alloc::reserve(total)?;
         let mut ctr = vec![0usize; n];
-        for _ in 0..total {
+        for k in 0..total {
+            if k % (1 << 24) == (1 << 24) - 1 {
+                crate::interrupt::check()?;
+            }
             let mut p = 0;
             let mut stride = 1;
             for i in 0..n {

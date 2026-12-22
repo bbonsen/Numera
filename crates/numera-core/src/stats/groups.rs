@@ -150,7 +150,7 @@ fn accumarray(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value
         }
         s
     };
-    let total: usize = dims.iter().product();
+    let total = crate::alloc::numel(&dims)?;
     let fill = match a.get(4) {
         Some(v) => v.as_scalar()?,
         None => 0.0,
@@ -225,7 +225,8 @@ fn histc(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value
             if d < 1.0 || d.fract() != 0.0 {
                 return Err(Error::msg("the dimension must be a positive whole number"));
             }
-            d as usize - 1
+            // past the last dimension every size is 1
+            d.min(crate::nd::MAX_DIMS as f64) as usize - 1
         }
         None => dims.iter().position(|&d| d != 1).unwrap_or(0),
     };

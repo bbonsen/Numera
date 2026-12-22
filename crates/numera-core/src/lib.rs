@@ -9,6 +9,7 @@
 //! ```
 
 mod arity;
+pub mod alloc;
 pub mod ast;
 pub mod builtins;
 pub mod complex;

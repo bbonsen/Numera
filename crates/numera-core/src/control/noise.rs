@@ -71,6 +71,9 @@ pub fn colored(n: usize, cols: usize, alpha: f64, rnd: &mut Rand) -> Result<Matr
 /// n samples (rows) of a Gaussian with mean `mu` (a row) and covariance `sigma`.
 pub fn mvn(mu: &[f64], sigma: &Matrix, n: usize, rnd: &mut Rand) -> Result<Matrix> {
     let d = mu.len();
+    if d == 0 {
+        return Err(Error::msg("the mean mu must have at least one element"));
+    }
     if sigma.rows != d || sigma.cols != d {
         return Err(Error::msg(format!("the covariance must be {d}×{d} to match the mean")));
     }

@@ -624,7 +624,12 @@ fn interp2(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
         1 | 2 => {
             let v = mat(&a, 0)?;
             let k = if nnum == 2 { a[1].as_scalar()? } else { 1.0 };
+            if !(0.0..=60.0).contains(&k) || k.fract() != 0.0 {
+                return Err(Error::msg(format!("the refinement k must be a whole number from 0 to 60, got {}", crate::value::fmt_num(k))));
+            }
             let step = 0.5f64.powi(k as i32);
+            let size = |n: usize| ((n.max(1) - 1) as f64 / step).round() as usize + 1;
+            crate::alloc::numel(&[size(v.rows), size(v.cols)])?;
             let pts = |n: usize| -> Vec<f64> {
                 let m = ((n - 1) as f64 / step).round() as usize;
                 (0..=m).map(|i| 1.0 + i as f64 * step).collect()

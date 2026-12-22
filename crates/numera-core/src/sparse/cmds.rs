@@ -22,6 +22,7 @@ fn size_arg(a: &[Value], i: usize, name: &str) -> Result<usize> {
     if x < 0.0 || x.fract() != 0.0 || !x.is_finite() {
         return Err(Error::msg(format!("{name}: sizes must be non-negative whole numbers, got {}", crate::value::fmt_num(x))));
     }
+    crate::alloc::numel(&[x.min(1e19) as usize])?;
     Ok(x as usize)
 }
 
@@ -163,7 +164,16 @@ pub fn register(it: &mut Interpreter) {
     it.register(
         "delsq",
         "D = delsq(G) — sparse 5-point discrete Laplacian (4 on the diagonal, -1 for each neighbour) on the points numbered by G (see numgrid).\n  -delsq(G)/h^2 approximates ∇² with Dirichlet (zero) boundary values, h the grid spacing.",
-        |_, a, _| one(value(delsq(&arg(&a, 0)?.to_matrix()?))),
+        |_, a, _| {
+            let g = arg(&a, 0)?.to_matrix()?;
+            if let Some(&x) = g.data.iter().find(|x| !x.is_finite() || x.fract() != 0.0 || **x < 0.0) {
+                return Err(Error::msg(format!("G must hold point numbers (whole numbers ≥ 0), got {}", crate::value::fmt_num(x))).hint("make G with numgrid, e.g. delsq(numgrid(\"S\", 10))"));
+            }
+            if let Some(&x) = g.data.iter().find(|x| **x > g.numel() as f64) {
+                return Err(Error::msg(format!("G numbers {} points, but has only {} elements", crate::value::fmt_num(x), g.numel())).hint("number the points 1, 2, …, as numgrid does"));
+            }
+            one(value(delsq(&g)))
+        },
     );
     it.register(
         "gallery",
