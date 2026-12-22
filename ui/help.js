@@ -45,7 +45,7 @@
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
     ["Files", "fopen fclose fgetl fgets feof frewind ftell fseek fprintf textscan fullfile fileparts jsondecode jsonencode"],
-    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars renamevars addvars movevars stack unstack parquetread parquetinfo scantable lazytable where select gather explain save load"],
+    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars renamevars addvars movevars stack unstack retime synchronize parquetread parquetinfo scantable lazytable where select gather explain save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain evalfr freqresp isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
@@ -322,7 +322,18 @@ T.v(end)                         % a quantity again</pre>
   where each value came from), and <code>unstack(L, "a_b", "a_b_Indicator")</code> turns it back.</li>
   <li><code>T.Properties</code> holds <code>VariableNames</code>, <code>VariableUnits</code> (<code>""</code> for none),
   <code>VariableDescriptions</code> and <code>Description</code>; set them as in MATLAB:
-  <code>T.Properties.VariableUnits = ["s" "km/h" ""]</code> or <code>T.Properties.VariableUnits(2) = "m/s"</code>.</li>
+  <code>T.Properties.VariableUnits = ["s" "km/h" ""]</code> or <code>T.Properties.VariableUnits(2) = "m/s"</code>.
+  It also has <code>RowNames</code> (shown as a first column; <code>T("Oslo", :)</code> picks a row by name),
+  <code>DimensionNames</code> and <code>UserData</code>. A lazy table's <code>L.Properties</code> gives its names and units
+  from the plan, without reading the file.</li>
+  <li><code>unstack(L, "n", "what", "AggregationFunction", @mean)</code> combines the rows of one cell with any function
+  that gives one value; it gets them as <code>T.n</code> reads them, so a unit carries through.</li>
+  <li>Tables over time: <code>retime(T, "hourly", "mean")</code> resamples a table with a datetime or duration column
+  (to <code>"daily"</code>, <code>"monthly"</code>…, a time vector, or <code>"regular"</code> with
+  <code>"TimeStep", minutes(15)</code>) by <code>previous</code>, <code>next</code>, <code>nearest</code>,
+  <code>linear</code>, or over each step by <code>mean</code>, <code>sum</code>, <code>min</code>, <code>max</code>,
+  <code>median</code>, <code>count</code>, <code>firstvalue</code>, <code>lastvalue</code>.
+  <code>synchronize(A, B)</code> puts two such tables on common times side by side. Units stay with their columns.</li>
 </ul>`,
     },
     {

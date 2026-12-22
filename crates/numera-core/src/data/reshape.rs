@@ -16,7 +16,7 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
         "renamevars" => Some(Some(3)),
         "movevars" => Some(Some(4)),
         "addvars" | "stack" | "unstack" => Some(None),
-        _ => None,
+        _ => super::timetable::max_args(name),
     }
 }
 
@@ -288,7 +288,7 @@ fn valid_name(s: &str) -> String {
 /// `unstack(T, datavar, indicatorvar)`: one row per combination of the other columns, one
 /// column per indicator value (sorted), holding the data (numbers summed where a cell has
 /// several rows; NaN or "" where it has none). The new columns take the data column's unit.
-fn unstack(a: &[Value]) -> Result<Table> {
+fn unstack(it: &mut Interpreter, a: &[Value]) -> Result<Table> {
     let t = table_arg(a, "unstack")?;
     let one = |i: usize, what: &str| -> Result<usize> {
         match columns(&t, a.get(i).ok_or_else(|| Error::msg(format!("unstack needs the {what} column")).hint("unstack(T, \"value\", \"name\")"))?)?.as_slice() {
@@ -297,9 +297,16 @@ fn unstack(a: &[Value]) -> Result<Table> {
         }
     };
     let (data, ind) = (one(1, "data")?, one(2, "indicator")?);
-    if a.len() > 3 {
-        return Err(Error::msg("unstack takes a table, the data column and the indicator column"));
-    }
+    let opts = options(a, 3, "unstack", &["AggregationFunction"])?;
+    // a function handle (@mean, @(x) max(x) - min(x)) or a function name
+    let agg: Option<Rc<crate::value::Function>> = match opts.first() {
+        Some((_, Value::Func(f))) => Some(f.clone()),
+        Some((_, v)) => match v.as_str() {
+            Ok(n) => Some(Rc::new(crate::value::Function::Named(n.trim().trim_start_matches('@').to_string()))),
+            Err(_) => return Err(Error::msg(format!("unstack: \"AggregationFunction\" takes a function, got a {}", v.type_name())).hint("e.g. @mean, or @(x) max(x) - min(x)")),
+        },
+        None => None,
+    };
     if data == ind {
         return Err(Error::msg("unstack: the data and indicator columns must differ"));
     }
@@ -327,6 +334,17 @@ fn unstack(a: &[Value]) -> Result<Table> {
             return Err(Error::msg(format!("unstack: the indicator value \"{v}\" names the column `{name}`, which the table already has")));
         }
         let rows = |g: &(Vec<super::Key>, Vec<usize>)| -> Vec<usize> { g.1.iter().copied().filter(|&r| label(r) == *v).collect() };
+        if let Some(f) = &agg {
+            let (col, unit) = aggregate(it, &t, data, &groups.iter().map(rows).collect::<Vec<_>>(), f)?;
+            out.set_column(&name, col)?;
+            if let Some(u) = unit {
+                out.units.insert(name.clone(), u);
+            }
+            if let Some(d) = t.descriptions.get(dname) {
+                out.descriptions.insert(name, d.clone());
+            }
+            continue;
+        }
         let col = match &t.cols[data] {
             Column::Num(x) => Column::Num(groups.iter().map(|g| {
                 let r = rows(g);
@@ -360,22 +378,107 @@ fn unstack(a: &[Value]) -> Result<Table> {
     Ok(out)
 }
 
+/// `f` applied to the rows of column `data` in each cell (as `T.data` reads them, so a
+/// quantity keeps its unit), one scalar each; an empty cell is missing (NaN, NaT or "").
+/// Gives the column and its unit.
+fn aggregate(it: &mut Interpreter, t: &Table, data: usize, cells: &[Vec<usize>], f: &crate::value::Function) -> Result<(Column, Option<crate::units::Unit>)> {
+    let name = &t.names[data];
+    let mut results: Vec<Option<Value>> = Vec::new();
+    for rows in cells {
+        if rows.is_empty() {
+            results.push(None);
+            continue;
+        }
+        let part = Value::Table(Rc::new(t.select_cols(&[data]).take_rows(rows)));
+        let x = super::builtins::get_column(&part, name)?;
+        let mut r = it.call_function(f, vec![x], 1)?;
+        let v = if r.is_empty() { return Err(Error::msg("unstack: the aggregation function returned nothing")) } else { r.remove(0) };
+        results.push(Some(v));
+    }
+    let not_scalar = |v: &Value| Error::msg(format!("unstack: the aggregation function must return one value per cell, got a {}", v.type_name())).hint("e.g. @mean, @numel or @(x) x(end)");
+    let first = results.iter().flatten().next().cloned();
+    Ok(match first {
+        // no cell has rows (only when there are no rows at all)
+        None => (Column::Num(vec![f64::NAN; cells.len()]), None),
+        Some(Value::Quantity(q)) => {
+            let unit = q.unit.clone();
+            let mut v = Vec::new();
+            for r in &results {
+                v.push(match r {
+                    None => f64::NAN,
+                    Some(Value::Quantity(q)) if q.value.data.len() == 1 => q.in_unit(&unit)?.data[0],
+                    Some(other) => return Err(not_scalar(other)),
+                });
+            }
+            (Column::Num(v), (!unit.is_none()).then_some(unit))
+        }
+        Some(Value::Str(_) | Value::Char(_) | Value::Strs(_)) => {
+            let mut v = Vec::new();
+            for r in &results {
+                v.push(match r {
+                    None => String::new(),
+                    Some(x) => match x.as_str() {
+                        Ok(s) => s.to_string(),
+                        Err(_) => return Err(not_scalar(x)),
+                    },
+                });
+            }
+            (Column::Str(v), None)
+        }
+        Some(Value::Time(t0)) => {
+            let kind = t0.kind;
+            let mut v = Vec::new();
+            for r in &results {
+                v.push(match r {
+                    None => f64::NAN,
+                    Some(Value::Time(x)) if x.kind == kind && x.secs.data.len() == 1 => x.local().data[0],
+                    Some(other) => return Err(not_scalar(other)),
+                });
+            }
+            (Column::Time(kind, v), None)
+        }
+        Some(_) => {
+            let mut v = Vec::new();
+            for r in &results {
+                v.push(match r {
+                    None => f64::NAN,
+                    Some(x) => match x.as_scalar() {
+                        Ok(n) => n,
+                        Err(_) => return Err(not_scalar(x)),
+                    },
+                });
+            }
+            (Column::Num(v), None)
+        }
+    })
+}
+
 // ---------------------------------------------------------------- Properties
 
 /// Property names of a table, as `T.Properties` lists them.
-const PROPERTIES: &[&str] = &["VariableNames", "VariableUnits", "VariableDescriptions", "Description"];
+const PROPERTIES: &[&str] = &["VariableNames", "VariableUnits", "VariableDescriptions", "Description", "RowNames", "DimensionNames", "UserData"];
 
-/// `T.Properties`: a struct of the column names, units ("" for none) and descriptions, and
-/// the table's description.
-pub(crate) fn properties(t: &Table) -> Value {
+/// The default `DimensionNames`.
+const DIM_NAMES: [&str; 2] = ["Row", "Variables"];
+
+/// `T.Properties`: a struct of the column names, units ("" for none) and descriptions, the
+/// table's description, row names (a column of text, or `[]`), the names of the two
+/// dimensions and the user data (`[]` when there is none).
+pub fn properties(t: &Table) -> Value {
     let row = |v: Vec<String>| crate::strings::value(1, v.len(), v);
     let units = t.names.iter().map(|n| t.unit(n).map(|u| u.text()).unwrap_or_default()).collect();
     let descriptions = t.names.iter().map(|n| t.descriptions.get(n).cloned().unwrap_or_default()).collect();
+    let empty = || Value::Num(crate::Matrix::new(0, 0, vec![]));
+    let rows = if t.row_names.is_empty() { empty() } else { crate::strings::value(t.row_names.len(), 1, t.row_names.clone()) };
+    let dims = if t.dim_names.len() == 2 { t.dim_names.clone() } else { DIM_NAMES.map(String::from).to_vec() };
     crate::containers::struct_val(StructArray::scalar(vec![
         ("VariableNames".into(), row(t.names.clone())),
         ("VariableUnits".into(), row(units)),
         ("VariableDescriptions".into(), row(descriptions)),
         ("Description".into(), Value::Str(t.description.clone())),
+        ("RowNames".into(), rows),
+        ("DimensionNames".into(), row(dims)),
+        ("UserData".into(), t.user_data.as_deref().cloned().unwrap_or_else(empty)),
     ]))
 }
 
@@ -411,6 +514,37 @@ pub(crate) fn set_properties(mut t: Table, v: &Value) -> Result<Table> {
         let d = per_column(v, n, "VariableDescriptions")?;
         t.descriptions = t.names.iter().cloned().zip(d).filter(|(_, d)| !d.is_empty()).collect();
     }
+    if let Some(v) = get("RowNames") {
+        let names = texts(v).ok_or_else(|| Error::msg(format!("RowNames must be text, got a {}", v.type_name())))?;
+        if !names.is_empty() && names.len() != t.nrows() {
+            return Err(Error::msg(format!("RowNames needs one name per row ({}), got {}", t.nrows(), names.len())).hint("or [] for none"));
+        }
+        for (i, n) in names.iter().enumerate() {
+            if n.trim().is_empty() {
+                return Err(Error::msg("a row name cannot be empty"));
+            }
+            if names[..i].contains(n) {
+                return Err(Error::msg(format!("row name \"{n}\" is used twice")).hint("row names must be unique"));
+            }
+        }
+        t.row_names = names;
+    }
+    if let Some(v) = get("DimensionNames") {
+        let d = texts(v).filter(|d| d.len() == 2).ok_or_else(|| Error::msg("DimensionNames takes two names").hint("e.g. [\"Time\" \"Variables\"]"))?;
+        if d[0] == d[1] || d.iter().any(|x| x.trim().is_empty()) {
+            return Err(Error::msg("the two DimensionNames must be different and not empty"));
+        }
+        if let Some(c) = d.iter().find(|x| t.names.contains(x)) {
+            return Err(Error::msg(format!("the dimension name `{c}` is also a column name")).hint("dimension names must differ from the column names"));
+        }
+        t.dim_names = if d == DIM_NAMES { Vec::new() } else { d };
+    }
+    if let Some(v) = get("UserData") {
+        t.user_data = match v {
+            Value::Num(m) if m.is_empty() => None,
+            v => Some(Box::new(v.clone())),
+        };
+    }
     if let Some(v) = get("Description") {
         t.description = match v {
             Value::Num(m) if m.is_empty() => String::new(),
@@ -443,7 +577,7 @@ pub(crate) fn register(it: &mut Interpreter) {
     );
     it.register(
         "unstack",
-        "unstack(T, \"value\", \"name\") — wide form: one column per value of the indicator column \"name\" (sorted), one row per\n  combination of the other columns. Numbers in one cell are added up; missing cells are NaN or \"\". The new columns take the unit of \"value\".",
-        |_, a, _| out(unstack(&a)?),
+        "unstack(T, \"value\", \"name\") — wide form: one column per value of the indicator column \"name\" (sorted), one row per\n  combination of the other columns. Numbers in one cell are added up; missing cells are NaN or \"\". The new columns take the unit of \"value\".\n  \"AggregationFunction\", @mean (or any function giving one value, such as @numel or @(x) x(end)) combines the rows of one cell instead;\n  it gets the values as T.value reads them, so a quantity's unit carries through.",
+        |it, a, _| out(unstack(it, &a)?),
     );
 }

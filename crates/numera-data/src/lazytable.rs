@@ -142,6 +142,8 @@ pub struct LazyTable {
     parquet: bool,
     size: usize,
     file: Schema,
+    /// The units of the file's columns (CSV headings, Parquet field metadata).
+    file_units: std::collections::BTreeMap<String, numera_core::units::Unit>,
     steps: Vec<Step>,
 }
 
@@ -183,8 +185,12 @@ impl LazyTable {
         let parquet = crate::lazy::is_parquet(path);
         // the column names and kinds, from the first few rows
         let mut chunks = Chunks::open(path, 64, None, None)?;
+        let mut file_units = Default::default();
         let file = match chunks.next_chunk()? {
-            Some(t) => Schema { numeric: t.cols.iter().map(|c| matches!(c, Column::Num(_))).collect(), names: t.names },
+            Some(t) => {
+                file_units = t.units.clone();
+                Schema { numeric: t.cols.iter().map(|c| matches!(c, Column::Num(_))).collect(), names: t.names }
+            }
             None if parquet => {
                 let b = ParquetRecordBatchReaderBuilder::try_new(File::open(path).map_err(|e| Error::msg(format!("cannot open \"{}\": {e}", path.display())))?)
                     .map_err(|e| crate::io_err("not a readable Parquet file", e))?;
@@ -193,7 +199,7 @@ impl LazyTable {
             }
             None => Schema { names: vec![], numeric: vec![] },
         };
-        Ok(LazyTable { path: path.to_path_buf(), parquet, size, file, steps: vec![] })
+        Ok(LazyTable { path: path.to_path_buf(), parquet, size, file, file_units, steps: vec![] })
     }
 
     fn with(&self, s: Step) -> LazyTable {
@@ -266,17 +272,37 @@ impl LazyTable {
         }
     }
 
-    /// The units of the result's columns that come from tables joined in.
+    /// The units of the result's columns: the file's, through the steps (a join adds the
+    /// other table's, a group summary gives its own), without reading.
     fn units(&self) -> std::collections::BTreeMap<String, numera_core::units::Unit> {
-        let mut out = std::collections::BTreeMap::new();
-        for step in &self.steps {
-            if let Step::Join { right, .. } = step {
-                out.extend(right.units.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut out = self.file_units.clone();
+        for (k, step) in self.steps.iter().enumerate() {
+            match step {
+                Step::Join { right, keys, .. } => {
+                    let before = self.schema_at(k).names;
+                    for (n, u) in &right.units {
+                        if keys.contains(n) {
+                            continue;
+                        }
+                        let name = if before.contains(n) { format!("{n}_right") } else { n.clone() };
+                        out.insert(name, u.clone());
+                    }
+                }
+                Step::Group { by, methods, data, .. } => out = numera_core::data::summary_units(&out, by, methods, data),
+                _ => {}
             }
         }
         let names = self.schema().names;
         out.retain(|k, _| names.contains(k));
         out
+    }
+
+    /// `L.Properties`: as a table's, from the plan (descriptions and row names are empty).
+    fn properties(&self) -> Value {
+        let s = self.schema();
+        let cols = s.numeric.iter().map(|&n| if n { Column::Num(vec![]) } else { Column::Str(vec![]) }).collect();
+        let t = Table { names: s.names, cols, units: self.units(), ..Default::default() };
+        numera_core::data::reshape::properties(&t)
     }
 
     fn plan(&self) -> Result<Plan> {
@@ -630,6 +656,12 @@ impl Object for LazyTable {
                 Some(numera_core::strings::value(1, s.names.len(), s.names))
             }
             "Source" => Some(Value::Str(self.path.display().to_string())),
+            "Properties" => Some(self.properties()),
+            "VariableUnits" => {
+                let (s, u) = (self.schema(), self.units());
+                let texts: Vec<String> = s.names.iter().map(|n| u.get(n).map(|u| u.text()).unwrap_or_default()).collect();
+                Some(numera_core::strings::value(1, texts.len(), texts))
+            }
             _ => None,
         }
     }

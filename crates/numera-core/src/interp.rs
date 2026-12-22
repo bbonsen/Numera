@@ -2242,7 +2242,34 @@ impl Interpreter {
         if args.is_empty() || args.len() > 2 {
             return Err(Error::msg("Index a table as T(rows, columns)").hint("e.g. T(1:5, :), T(T.age > 30, :) or T(:, \"name\")"));
         }
-        let rows = match self.resolve_index(&args[..1], &[t.nrows(), 1])?.pop() {
+        // rows by name: T("Oslo", :) on a table with row names
+        let by_name = if !t.row_names.is_empty() && !matches!(args[0], Expr::Colon) {
+            self.end_ctx.push(t.nrows());
+            let v = self.eval_expr(&args[0]);
+            self.end_ctx.pop();
+            Some(match v? {
+                v @ (Value::Str(_) | Value::Char(_) | Value::Strs(_) | Value::Cell(_)) => {
+                    let names: Vec<String> = match &v {
+                        Value::Strs(a) => a.data.clone(),
+                        Value::Cell(c) => c.data.iter().map(|x| x.as_str().map(str::to_string)).collect::<Result<_>>()?,
+                        v => vec![v.as_str()?.to_string()],
+                    };
+                    let l = names
+                        .iter()
+                        .map(|n| t.row_names.iter().position(|r| r == n).ok_or_else(|| Error::msg(format!("the table has no row named \"{n}\"")).hint("T.Properties.RowNames lists them")))
+                        .collect::<Result<Vec<_>>>()?;
+                    Idx::List(l, vec![])
+                }
+                v => value_to_idx(&v)?,
+            })
+        } else {
+            None
+        };
+        let picked = match by_name {
+            Some(i) => Some(i),
+            None => self.resolve_index(&args[..1], &[t.nrows(), 1])?.pop(),
+        };
+        let rows = match picked {
             Some(Idx::List(l, _)) => {
                 if let Some(&r) = l.iter().find(|&&r| r >= t.nrows()) {
                     return Err(Error::msg(format!("Row {} out of bounds; the table has {} rows", r + 1, t.nrows())));

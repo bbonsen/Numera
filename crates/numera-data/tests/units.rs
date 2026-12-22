@@ -124,3 +124,16 @@ fn lazy_groupsummary_keeps_units() {
     }
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[test]
+fn lazy_table_properties() {
+    let d = temp_dir("lazyprops");
+    let mut it = interp();
+    let p = d.join("p.parquet").display().to_string().replace('\\', "/");
+    run(&mut it, &format!("T = table(\"g\", [1; 1; 2], \"d\", [1; 3; 5] * unit(\"m\"), \"name\", [\"a\"; \"b\"; \"c\"]); writetable(T, \"{p}\"); L = lazytable(\"{p}\");"));
+    assert_eq!(run(&mut it, "P = L.Properties; disp(P.VariableNames); disp(P.VariableUnits)"), "\"g\"    \"d\"    \"name\"\n\"\"    \"m\"    \"\"\n");
+    // through the plan, without reading: a group summary has its own units
+    assert_eq!(run(&mut it, "G = groupsummary(L, \"g\", \"mean, var\"); disp(G.VariableUnits)"), "\"\"    \"\"    \"m\"    \"m^2\"\n");
+    assert_eq!(run(&mut it, "S = select(L, \"d\"); disp(S.Properties.VariableUnits)"), "m\n");
+    std::fs::remove_dir_all(&d).ok();
+}
