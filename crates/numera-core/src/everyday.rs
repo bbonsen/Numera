@@ -608,6 +608,12 @@ fn parse_float(w: &str) -> Option<f64> {
 }
 
 fn int2str(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    // integers are whole already (int64/uint64 keep every digit)
+    if let Some(v @ Value::Typed(t)) = a.first() {
+        if t.class.is_int() {
+            return it.call_named("num2str", vec![v.clone()], 1);
+        }
+    }
     let m = mat(&a, 0)?.map(f64::round);
     let r = it.call_named("num2str", vec![Value::Num(m)], 1)?;
     Ok(r)

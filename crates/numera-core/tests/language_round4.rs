@@ -106,3 +106,77 @@ fn call_errors_are_unchanged() {
     assert!(e.contains("recursion"), "{e}");
     assert_eq!(x, [1.0]);
 }
+
+fn text(it: &Interpreter, n: &str) -> String {
+    match it.get_var(n) {
+        Some(Value::Str(s) | Value::Char(s)) => s.clone(),
+        other => panic!("{n} is {other:?}"),
+    }
+}
+
+/// An int64/uint64 variable's values exactly, as text.
+fn exact(it: &mut Interpreter, n: &str) -> String {
+    it.eval(&format!("t__ = num2str({n});")).unwrap();
+    text(it, "t__")
+}
+
+#[test]
+fn wide_integers_in_reductions_and_sorting() {
+    let mut it = run(
+        "a = intmax(\"int64\") - [0 1 2]; big = int64(9007199254740992) + 1;\n\
+         s1 = sum([big 1]); s2 = sum(int64([2^52 2^52 2^52]) + 1); s3 = sum(a); s4 = sum(int64([1 2; 3 4]), 2);\n\
+         s5 = sum(a, \"double\"); s6 = sum(int64([1 2; 3 4]), \"all\");\n\
+         p1 = prod(int64([3037000499 3037000499])); p2 = prod(-a(1:2));\n\
+         c1 = cumsum([big 1 1]); c2 = cumprod(int64([3037000499 3037000499 2]));\n\
+         [m1, i1] = max(a); [m2, i2] = min(a); m3 = max(a, intmax(\"int64\") - 1); m4 = min(a, [], \"all\");\n\
+         m5 = max(int64([1 5; 7 2]), [], 2); m6 = max(uint64(18446744073709551615) - [3 0 1]);\n\
+         [b1, j1] = sort(a); [b2, j2] = sort(a, \"descend\"); b3 = sort([big - 1; big; big - 2]);\n\
+         ties = [big big - 1 big]; [b4, j4] = sort(ties);",
+    );
+    assert_eq!(exact(&mut it, "s1"), "9007199254740994");
+    assert_eq!(exact(&mut it, "s2"), "13510798882111491");
+    assert_eq!(exact(&mut it, "s3"), "9223372036854775807"); // saturates
+    assert_eq!(exact(&mut it, "s4"), "3  7");
+    assert_eq!(num(&it, "s5"), [3.0 * 9223372036854775807.0 - 3.0]);
+    assert_eq!(exact(&mut it, "s6"), "10");
+    assert_eq!(exact(&mut it, "p1"), "9223372030926249001");
+    assert_eq!(exact(&mut it, "p2"), "9223372036854775807");
+    assert_eq!(exact(&mut it, "c1"), "9007199254740993  9007199254740994  9007199254740995");
+    assert_eq!(exact(&mut it, "c2"), "3037000499  9223372030926249001  9223372036854775807");
+    assert_eq!(exact(&mut it, "m1"), "9223372036854775807");
+    assert_eq!(num(&it, "i1"), [1.0]);
+    assert_eq!(exact(&mut it, "m2"), "9223372036854775805");
+    assert_eq!(num(&it, "i2"), [3.0]);
+    assert_eq!(exact(&mut it, "m3"), "9223372036854775807  9223372036854775806  9223372036854775806");
+    assert_eq!(exact(&mut it, "m4"), "9223372036854775805");
+    assert_eq!(exact(&mut it, "m5"), "5  7");
+    assert_eq!(exact(&mut it, "m6"), "18446744073709551615");
+    assert_eq!(exact(&mut it, "b1"), "9223372036854775805  9223372036854775806  9223372036854775807");
+    assert_eq!(num(&it, "j1"), [3.0, 2.0, 1.0]);
+    assert_eq!(exact(&mut it, "b2"), "9223372036854775807  9223372036854775806  9223372036854775805");
+    assert_eq!(num(&it, "j2"), [1.0, 2.0, 3.0]);
+    assert_eq!(exact(&mut it, "b3"), "9007199254740991  9007199254740992  9007199254740993");
+    assert_eq!(num(&it, "j4"), [2.0, 1.0, 3.0]);
+    it.eval("k = class(s1); k2 = class(j1); k3 = class(s5);").unwrap();
+    assert_eq!((text(&it, "k"), text(&it, "k2"), text(&it, "k3")), ("int64".into(), "double".into(), "double".into()));
+}
+
+#[test]
+fn wide_integers_print_every_digit() {
+    let it = run(
+        "t1 = sprintf(\"%d %d %i %u\", intmax(\"uint64\"), intmax(\"int64\") - 1, intmin(\"int64\"), intmax(\"uint64\") - 1);\n\
+         t2 = sprintf(\"%x %X %o\", intmax(\"uint64\"), intmax(\"int64\"), intmax(\"uint64\"));\n\
+         t3 = sprintf(\"[%22d|%-21d|%5d]\", intmax(\"int64\"), intmin(\"int64\"), int64(7));\n\
+         t4 = sprintf(\"%d,\", int64([1 2 3])); t5 = num2str(intmax(\"uint64\") - [0 1]); t6 = int2str(intmax(\"int64\"));\n\
+         t7 = num2str(int8([1 2 3])); t8 = sprintf(\"%d\", int64(9007199254740993));",
+    );
+    assert_eq!(text(&it, "t1"), "18446744073709551615 9223372036854775806 -9223372036854775808 18446744073709551614");
+    assert_eq!(text(&it, "t2"), "ffffffffffffffff 7FFFFFFFFFFFFFFF 1777777777777777777777");
+    assert_eq!(text(&it, "t3"), "[   9223372036854775807|-9223372036854775808 |    7]");
+    assert_eq!(text(&it, "t4"), "1,2,3,");
+    assert_eq!(text(&it, "t5"), "18446744073709551615  18446744073709551614");
+    assert_eq!(text(&it, "t6"), "9223372036854775807");
+    assert_eq!(text(&it, "t7"), "1  2  3");
+    // the literal is a double first: 2^53 + 1 is 2^53 there, as in MATLAB
+    assert_eq!(text(&it, "t8"), "9007199254740992");
+}
