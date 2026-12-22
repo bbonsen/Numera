@@ -331,8 +331,9 @@ fn the_language_functions_feed_the_control_toolbox() {
     std::fs::write(&pend, PENDULUM).unwrap();
     let mut it = Interpreter::new();
     numera_sim::register(&mut it);
-    let f = file.display().to_string();
-    let p = pend.display().to_string();
+    // forward slashes: the paths go into Numera strings, where a backslash escapes
+    let f = file.display().to_string().replace('\\', "/");
+    let p = pend.display().to_string().replace('\\', "/");
     it.eval(&format!(
         r#"[sys, info] = linearize("{f}");
            G = tf(sys);
@@ -405,7 +406,7 @@ fn frestimate_matches_the_frequency_response_and_sees_saturation() {
            H = frestimate("{f}", w, struct("periods", 2, "settle_periods", 2, "settle", 3));
            err = max(abs(H - (2 ./ (1 + 0.5i * w') .* exp(-0.1i * w'))));
            H2 = frestimate("{f}", 2, "u", "y");"#,
-        f = file.display()
+        f = file.display().to_string().replace('\\', "/")
     ))
     .unwrap();
     let _ = std::fs::remove_file(&file);

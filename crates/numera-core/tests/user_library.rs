@@ -11,7 +11,9 @@ fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("numera-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::canonicalize(&d).unwrap()
+    // without Windows' `\\?\` prefix, which is no path one would type
+    let c = std::fs::canonicalize(&d).unwrap();
+    c.to_str().and_then(|s| s.strip_prefix(r"\\?\")).map_or(c.clone(), PathBuf::from)
 }
 
 fn write(path: &Path, src: &str) {
@@ -136,7 +138,7 @@ fn library_folder_packages_and_saved_path() {
     let extra = temp_dir("extra");
     write(&extra.join("sub/deeper/deep_fn.nm"), "function y = deep_fn()\n  y = 11;\nend\n");
     write(&extra.join("private/hidden_fn.nm"), "function y = hidden_fn()\n  y = 0;\nend\n");
-    eval(&mut it, &format!("addpath(genpath(\"{}\")); savepath;", extra.display()));
+    eval(&mut it, &format!("addpath(genpath('{}')); savepath;", extra.display()));
     let saved = numera_core::locations::saved_path();
     assert_eq!(saved, vec![extra.clone(), extra.join("sub"), extra.join("sub/deeper")], "private folders are left out");
     let mut it4 = session();
@@ -165,7 +167,7 @@ fn help_text_comes_from_the_leading_comment() {
     write(&dir.join("myscript.nm"), "% Set up the constants.\ng = 9.81;\n");
     write(&dir.join("sin.nm"), "function y = sin(x)\n% My own sine.\n  y = 0 * x;\nend\n");
     let mut it = Interpreter::new();
-    eval(&mut it, &format!("addpath(\"{}\")", dir.display()));
+    eval(&mut it, &format!("addpath('{}')", dir.display()));
     let h = eval(&mut it, "help after");
     assert!(h.starts_with("[s, p] = after(a, b) — AFTER Sum and product.\n  [s, p] = after(a, b)\n\n  See also: plus"), "{h}");
     assert!(eval(&mut it, "help before").starts_with("before() — Octave puts help above the function.\n  Second line."));
@@ -185,7 +187,7 @@ fn help_text_comes_from_the_leading_comment() {
     let fns = it.user_functions();
     assert!(fns.iter().any(|f| f.name == "myscript" && f.script));
     // exist kinds
-    eval(&mut it, &format!("x = 1; a = exist(\"x\", \"var\"); b = exist(\"after\", \"file\"); c = exist(\"sin\", \"builtin\"); d = exist(\"{}\", \"dir\"); e = exist(\"{}\");", dir.display(), dir.display()));
+    eval(&mut it, &format!("x = 1; a = exist(\"x\", \"var\"); b = exist(\"after\", \"file\"); c = exist(\"sin\", \"builtin\"); d = exist('{}', \"dir\"); e = exist('{}');", dir.display(), dir.display()));
     assert_eq!([num(&it, "a"), num(&it, "b"), num(&it, "c"), num(&it, "d"), num(&it, "e")].concat(), [1.0, 2.0, 5.0, 7.0, 7.0]);
     let _ = std::fs::remove_dir_all(&dir);
 }

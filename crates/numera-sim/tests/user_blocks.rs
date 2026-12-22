@@ -47,7 +47,7 @@ fn parameters_can_be_workspace_expressions() {
     std::fs::write(&path, r#"{"name":"ws","dt":0.1,"t_end":1,"blocks":[{"id":"c","type":"constant","value":"[a b]"},{"id":"y","type":"outport"}],"connections":[["c","y"]]}"#).unwrap();
     let mut it = Interpreter::new();
     register(&mut it);
-    let out = it.eval(&format!("a = 2; b = 5; [t, y] = simulate(\"{}\"); v = y(end, :)", path.display())).unwrap();
+    let out = it.eval(&format!("a = 2; b = 5; [t, y] = simulate('{}'); v = y(end, :)", path.display())).unwrap();
     assert!(out.contains('2') && out.contains('5'), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }

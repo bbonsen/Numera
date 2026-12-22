@@ -131,7 +131,9 @@ fn time_zones() {
     let e = err("a = datetime(\"2024-01-01\", \"TimeZone\", \"UTC\"); b = a - datetime(\"2024-01-01\")");
     assert!(e.hint.unwrap().contains("TimeZone"));
     let e = err("t = datetime(\"2024-01-01\", \"TimeZone\", \"Nowhere/Atlantis\")");
-    assert!(e.hint.unwrap().contains("Europe/Amsterdam"));
+    // without a time zone database (Windows) the hint is to use a fixed offset
+    let hint = e.hint.unwrap();
+    assert!(hint.contains("Europe/Amsterdam") || hint.contains("fixed offset"), "{hint}");
     let e = err("d = hours(1); d.TimeZone = \"UTC\"");
     assert!(e.hint.is_some());
     // named zones, where the system has the database

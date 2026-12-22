@@ -139,7 +139,7 @@ fn xy_scope_terminator_and_saved_signals() {
     assert!(csv.starts_with("t,f\n0,0\n"), "{}", &csv[..40.min(csv.len())]);
     assert_eq!(csv.lines().count(), r.t.len() + 1);
     // the file plays back in a from_file block
-    let back = sim(&format!(r#"{{"name":"back","dt":0.01,"t_end":1,"blocks":[{{"id":"ff","type":"from_file","file":"{}"}},{{"id":"y","type":"outport"}}],"connections":[["ff","y"]]}}"#, dir.join("f.csv").display()));
+    let back = sim(&format!(r#"{{"name":"back","dt":0.01,"t_end":1,"blocks":[{{"id":"ff","type":"from_file","file":"{}"}},{{"id":"y","type":"outport"}}],"connections":[["ff","y"]]}}"#, dir.join("f.csv").display().to_string().replace('\\', "/")));
     assert!((at(&back, "y", 0.25) - 1.0).abs() < 1e-9);
     let _ = std::fs::remove_dir_all(&dir);
 }

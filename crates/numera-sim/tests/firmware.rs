@@ -130,7 +130,8 @@ fn host_cc() -> Option<&'static str> {
 fn run(cmd: &mut Command) -> String {
     let out = cmd.output().unwrap();
     assert!(out.status.success(), "{cmd:?}\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).unwrap()
+    // a Windows program writes \r\n
+    String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n")
 }
 
 /// Simulated registers: enough of the chip's behaviour for the drivers.
