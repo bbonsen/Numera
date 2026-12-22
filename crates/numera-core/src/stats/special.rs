@@ -640,6 +640,9 @@ pub fn register(it: &mut Interpreter) {
     it.register("erfinv", "erfinv(y) — the inverse error function: erf(erfinv(y)) = y for −1 ≤ y ≤ 1", |_, a, _| map1(&a, erfinv));
     it.register("erfcinv", "erfcinv(z) — the inverse complementary error function, for 0 ≤ z ≤ 2", |_, a, _| map1(&a, erfcinv));
     it.register("factorial", "factorial(n) — n! for whole numbers n ≥ 0, element-wise (Inf above 170)", |_, a, _| {
+        if a.iter().any(|v| matches!(v, Value::Sym(_))) {
+            return crate::symbolic::combinatorial_sym("factorial", &a);
+        }
         let m = mat(&a, 0)?;
         if m.data.iter().any(|&n| n < 0.0 || n.fract() != 0.0 || n.is_nan()) {
             return Err(Error::msg("factorial needs whole numbers n ≥ 0").hint("for other values use gamma(n + 1)"));
@@ -650,6 +653,9 @@ pub fn register(it: &mut Interpreter) {
         "nchoosek",
         "nchoosek(n, k) — the binomial coefficient \"n choose k\"; nchoosek(v, k) — all combinations of k elements of the vector v, one per row",
         |_, a, _| {
+            if a.iter().any(|v| matches!(v, Value::Sym(_))) {
+                return crate::symbolic::combinatorial_sym("nchoosek", &a);
+            }
             let v = arg(&a, 0)?;
             let k = scal(&a, 1)?;
             if k < 0.0 || k.fract() != 0.0 {

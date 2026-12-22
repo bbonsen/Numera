@@ -1792,6 +1792,27 @@ pub fn bessel_sym(name: &str, a: &[Value]) -> Result<Vec<Value>> {
     one(sym_val(m))
 }
 
+/// `factorial(n)` and `nchoosek(n, k)` of symbolic numbers: exact, element-wise.
+pub fn combinatorial_sym(name: &str, a: &[Value]) -> Result<Vec<Value>> {
+    let err = |m: String| Error::msg(format!("{name}: {m}"));
+    let m = match (name, a) {
+        ("factorial", [n]) => {
+            let n = to_sym(n)?;
+            let data = n.data.iter().map(cas::special::factorial).collect::<std::result::Result<Vec<_>, _>>().map_err(err)?;
+            SymMatrix::new(n.rows, n.cols, data)
+        }
+        ("nchoosek", [n, k]) => {
+            let (n, k) = (to_sym(n)?, to_sym(k)?);
+            if !n.is_scalar() || !k.is_scalar() {
+                return Err(Error::msg("nchoosek of symbolic numbers takes two scalars"));
+            }
+            SymMatrix::scalar(cas::special::nchoosek(n.get(0, 0), k.get(0, 0)).map_err(err)?)
+        }
+        _ => return Err(Error::msg(format!("{name}: wrong number of arguments"))),
+    };
+    one(sym_val(m))
+}
+
 /// The numeric Bessel functions, for numera-sym's own evaluation.
 fn bessel_numeric(name: &str, nu: f64, x: f64) -> f64 {
     use crate::stats::special as s;

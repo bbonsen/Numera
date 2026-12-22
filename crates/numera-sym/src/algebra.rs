@@ -110,7 +110,9 @@ fn expand_with(e: &Expr, full: bool) -> Expr {
         }
         Node::Fun(f @ (Func::Sin | Func::Cos), a) if full => {
             let a = expand(a);
-            match trig_split(&a) {
+            // angle addition inside an argument that itself holds trig functions grows
+            // exponentially with the nesting depth (sin(sin(sin(x + 1) + 1) + 1))
+            match trig_split(&a).filter(|_| !has_trig(&a)) {
                 Some((u, w)) => {
                     let (su, cu) = (Expr::fun(Func::Sin, u.clone()), Expr::fun(Func::Cos, u));
                     let (sw, cw) = (Expr::fun(Func::Sin, w.clone()), Expr::fun(Func::Cos, w));
@@ -283,6 +285,14 @@ pub(crate) fn trig_rewrite(e: &Expr, from: Func, to: Func) -> Expr {
     })
 }
 
+/// Whether `e` holds `sin`, `cos` or `tan`.
+pub(crate) fn has_trig(e: &Expr) -> bool {
+    matches!(e.node(), Node::Fun(Func::Sin | Func::Cos | Func::Tan, _)) || e.args().iter().any(has_trig)
+}
+
+/// The size above which `simplify` tries no expansions (each can multiply the size).
+const SIMPLIFY_BUDGET: usize = 400;
+
 pub(crate) fn tan_to_sincos(e: &Expr) -> Expr {
     e.map(&mut |n| match n.node() {
         Node::Fun(Func::Tan, u) => Expr::fun(Func::Sin, u.clone()) / Expr::fun(Func::Cos, u.clone()),
@@ -311,28 +321,30 @@ pub fn simplify(e: &Expr) -> Expr {
     if !sum_of_fractions {
         cands.push(e.clone());
     }
-    let has_trig = |x: &Expr| {
-        let mut found = false;
-        x.map(&mut |n| {
-            if matches!(n.node(), Node::Fun(Func::Sin | Func::Cos | Func::Tan, _)) {
-                found = true;
-            }
-            n.clone()
-        });
-        found
-    };
+    // a node budget: expansions of large expressions are skipped, and a candidate that
+    // grew far beyond the input is dropped before the next (costlier) step
+    let size = complexity(&e);
+    let small = size <= SIMPLIFY_BUDGET;
+    let within = |x: &Expr| complexity(x) <= 4 * size + 100;
     let mut trig = Vec::new();
-    if has_trig(&e) {
-        let t = tan_to_sincos(&e);
-        for (a, b) in [(Func::Sin, Func::Cos), (Func::Cos, Func::Sin)] {
-            trig.push(cancel(&expand(&trig_rewrite(&expand(&t), a, b))));
+    if small && has_trig(&e) {
+        let t = expand(&tan_to_sincos(&e));
+        if within(&t) {
+            for (a, b) in [(Func::Sin, Func::Cos), (Func::Cos, Func::Sin)] {
+                let r = expand(&trig_rewrite(&t, a, b));
+                if within(&r) {
+                    trig.push(cancel(&r));
+                }
+            }
         }
     }
     let base: Vec<Expr> = cands.clone();
     for x in &base {
-        cands.push(crate::poly::factor(x));
+        if complexity(x) <= SIMPLIFY_BUDGET {
+            cands.push(crate::poly::factor(x));
+        }
     }
-    if !sum_of_fractions {
+    if !sum_of_fractions && small {
         cands.push(expand_poly(&e));
     }
     let mut best = cands[0].clone();
@@ -342,7 +354,8 @@ pub fn simplify(e: &Expr) -> Expr {
         }
     }
     // trig rewrites (which expand sin(2x) and the like) must win clearly
-    for x in trig.iter().chain(trig.iter().map(crate::poly::factor).collect::<Vec<_>>().iter()) {
+    let factored: Vec<Expr> = trig.iter().filter(|x| complexity(x) <= SIMPLIFY_BUDGET / 3).map(crate::poly::factor).collect();
+    for x in trig.iter().chain(factored.iter()) {
         if complexity(x) + 1 < complexity(&best) {
             best = x.clone();
         }

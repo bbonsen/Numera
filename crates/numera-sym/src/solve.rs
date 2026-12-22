@@ -44,6 +44,10 @@ pub fn solve(eq: &Expr, x: &Expr) -> Result<Vec<Expr>, String> {
                 continue;
             }
         }
+        // a root must satisfy the equation (inverting can add roots: |x| = -2 → ±2)
+        if crate::check::root(eq, x, &s) == Some(false) {
+            continue;
+        }
         if !out.contains(&s) && crate::assume::admits(x, &s) {
             out.push(s);
         }

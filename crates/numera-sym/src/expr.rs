@@ -678,22 +678,26 @@ impl Expr {
             }
         }
         if b.is_one() {
+            // 1^±Inf and 1^NaN are undefined (the 1^∞ indeterminate form)
+            if e.as_num().is_some_and(|n| !n.to_f64().is_finite()) {
+                return Expr::float(f64::NAN);
+            }
             return Expr::one();
         }
         match (b.node(), e.node()) {
             (Node::Big(x), Node::Num(n)) => {
-                if let Some(r) = x.pow(&num_to_big(n.clone(), x.prec())) {
-                    return Expr::big(r);
+                if let Some(r) = big_pow(x, &num_to_big(n.clone(), x.prec())) {
+                    return r;
                 }
             }
             (Node::Num(x), Node::Big(n)) => {
-                if let Some(r) = num_to_big(x.clone(), n.prec()).pow(n) {
-                    return Expr::big(r);
+                if let Some(r) = big_pow(&num_to_big(x.clone(), n.prec()), n) {
+                    return r;
                 }
             }
             (Node::Big(x), Node::Big(n)) => {
-                if let Some(r) = x.pow(n) {
-                    return Expr::big(r);
+                if let Some(r) = big_pow(x, n) {
+                    return r;
                 }
             }
             (Node::Const(Const::E), Node::Big(n)) => return Expr::big(n.exp()),
@@ -740,14 +744,6 @@ impl Expr {
             }
             (Node::Pow(b2, e2), Node::Num(n)) if n.is_integer() => {
                 return Expr::pow(b2.clone(), Expr::mul(vec![e2.clone(), e.clone()]));
-            }
-            (Node::Pow(b2, e2), Node::Num(n)) if e2.as_num().is_some_and(|m| m.is_odd()) && n.is_exact() => {
-                // (x^3)^(1/3) → x is only valid for odd outer roots of odd powers on the reals;
-                // keep it simple: combine when the result exponent is an integer and odd root.
-                let prod = e2.as_num().unwrap().mul(n);
-                if n.denom().is_odd() {
-                    return Expr::pow(b2.clone(), Expr::num(prod));
-                }
             }
             (Node::Mul(v), Node::Num(n)) if n.is_integer() => {
                 return Expr::mul(v.iter().map(|f| Expr::pow(f.clone(), e.clone())).collect());
@@ -808,6 +804,21 @@ fn with_coeff(c: Num, rest: &Expr) -> Expr {
 
 /// `x^n` for numbers: exact for integer powers and perfect roots; roots are partly
 /// extracted (`8^(1/2) → 2·2^(1/2)`); `(-4)^(1/2) → 2i`.
+/// `x^n` in high precision, on the principal branch for a negative `x`:
+/// `|x|^n·(cos πn + i·sin πn)`.
+fn big_pow(x: &crate::bigfloat::BigFloat, n: &crate::bigfloat::BigFloat) -> Option<Expr> {
+    if let Some(r) = x.pow(n) {
+        return Some(Expr::big(r));
+    }
+    if !x.is_negative() {
+        return None;
+    }
+    let m = x.neg().pow(n)?;
+    let prec = m.prec();
+    let (sn, cs) = crate::bigfloat::BigFloat::pi(prec).mul(n).sin_cos();
+    Some(Expr::big(m.mul(&cs)) + Expr::big(m.mul(&sn)) * Expr::i())
+}
+
 fn num_pow(x: Num, n: Num) -> Expr {
     if !x.is_exact() || !n.is_exact() {
         let (a, b) = (x.to_f64(), n.to_f64());
@@ -821,8 +832,12 @@ fn num_pow(x: Num, n: Num) -> Expr {
         return Expr::float(a.powf(b));
     }
     if let Some(k) = n.as_integer() {
-        if k.unsigned_abs() > 4096 {
-            return Expr::float(x.to_f64().powf(k as f64));
+        if x == Num::MINUS_ONE {
+            return Expr::int(if k % 2 == 0 { 1 } else { -1 });
+        }
+        // past the exact-number size limit the power stays unevaluated (exact), not a float
+        if !x.is_zero() && x.bits().saturating_mul(k.unsigned_abs().min(u64::MAX as u128) as u64) > crate::num::MAX_BITS {
+            return intern(Node::Pow(Expr::num(x), Expr::num(n)));
         }
         if x.is_zero() && k < 0 {
             return Expr::float(f64::INFINITY);
@@ -845,9 +860,17 @@ fn num_pow(x: Num, n: Num) -> Expr {
             return Expr::mul(vec![num_pow(x.neg(), n), Expr::pow(Expr::i(), Expr::int(p))]);
         }
         if q % 2 == 1 {
-            // real odd root: (-a)^(p/q) = (-1)^p · a^(p/q)
-            let s = if p % 2 == 0 { 1 } else { -1 };
-            return Expr::mul(vec![Expr::int(s), num_pow(x.neg(), n)]);
+            // the principal branch, as numerically: (-a)^(p/q) = (-1)^(p/q) · a^(p/q), with
+            // (-1)^(p/q) = e^(iπp/q) kept exact and p reduced to −q < p ≤ q
+            let mut r = p.rem_euclid(2 * q);
+            if r > q {
+                r -= 2 * q;
+            }
+            let unit = intern(Node::Pow(Expr::int(-1), Expr::num(Num::rat(r, q))));
+            if x == Num::MINUS_ONE {
+                return unit;
+            }
+            return Expr::mul(vec![unit, num_pow(x.neg(), n)]);
         }
         return intern(Node::Pow(Expr::num(x), Expr::num(n)));
     }
@@ -1209,7 +1232,8 @@ mod tests {
         assert_eq!(Expr::rat(4, 9).sqrt(), Expr::rat(2, 3));
         assert_eq!(Expr::int(-4).sqrt(), Expr::int(2) * Expr::i());
         assert_eq!(Expr::i() * Expr::i(), Expr::int(-1));
-        assert_eq!(Expr::pow(Expr::int(-8), Expr::rat(1, 3)), Expr::int(-2));
+        // the principal branch: (-8)^(1/3) = 2·(-1)^(1/3) = 1 + √3·i
+        assert_eq!(Expr::pow(Expr::int(-8), Expr::rat(1, 3)).to_string(), "2*(-1)^(1/3)");
     }
 
     #[test]

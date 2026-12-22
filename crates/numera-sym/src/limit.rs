@@ -593,7 +593,8 @@ impl Ctx {
             _ => {}
         }
         let (e, _) = if sa.is_exact_zero() { (Num::ONE, Expr::zero()) } else { sa.lead()? };
-        let infinite = !sa.phi.is_empty() || e.is_negative();
+        // an exponential factor grows or decays with the sign of its exponent
+        let infinite = if sa.phi.is_empty() { e.is_negative() } else { self.phi_sign(&sa)? > 0 };
         if infinite {
             return match f {
                 Func::Sin | Func::Cos => Ok(Asy::Osc(Ser::constant(Expr::one()))),
@@ -628,6 +629,9 @@ impl Ctx {
 
     /// `f(a0 + u)` by Taylor expansion around the finite limit `a0`.
     fn fun_finite(&self, f: Func, sa: &Ser) -> R<Asy> {
+        if !sa.phi.is_empty() {
+            return self.fun_small(f, sa);
+        }
         let mut a0 = Expr::zero();
         let mut rest = Vec::new();
         for (e, c) in &sa.terms {
@@ -679,6 +683,37 @@ impl Ctx {
             return unknown(format!("{} is singular at {a0}", f.name()));
         }
         Ok(Asy::S(s))
+    }
+}
+
+impl Ctx {
+    /// `f(u)` for an exponentially small `u` (`e^(-1/t)`, below every power of `t`):
+    /// `f(0) + f'(0)·u + …` up to the first derivative that is not zero.
+    fn fun_small(&self, f: Func, u: &Ser) -> R<Asy> {
+        if self.phi_sign(u)? > 0 {
+            return unknown(format!("{} of an exponentially large argument", f.name()));
+        }
+        let z = Expr::sym("\u{1}z");
+        let mut d = Expr::fun(f, z.clone());
+        let mut fact = Num::ONE;
+        let c0 = simplify(&subs(&d, &z, &Expr::zero()));
+        if has_inf(&c0) || has_nan(&c0) {
+            return unknown(format!("{} is singular at 0", f.name()));
+        }
+        for k in 1..=4i128 {
+            d = diff(&d, &z);
+            fact = fact.mul(Num::int(k));
+            let ck = simplify(&subs(&d, &z, &Expr::zero()));
+            if has_inf(&ck) || has_nan(&ck) {
+                return unknown(format!("{} is singular at 0", f.name()));
+            }
+            if !ck.is_zero() {
+                let uk = self.pow(u, &Expr::int(k))?;
+                let tail = uk.scale(&(ck / Expr::num(fact)));
+                return Ok(Asy::S(self.add(&Ser::constant(c0), &tail)?));
+            }
+        }
+        Ok(Asy::S(Ser::constant(c0)))
     }
 }
 
@@ -778,6 +813,22 @@ fn limit_zero_right(g: &Expr, t: &Expr, depth: usize) -> Result<Expr, String> {
     Err(format!("could not determine the limit: {last}"))
 }
 
+/// `f` with `x = a`, or `None` when some sub-expression becomes infinite or undefined on
+/// the way (`(1 + x)^(1/x)` at 0 passes through `1^Inf`), so plain substitution says
+/// nothing about the limit.
+fn subs_finite(f: &Expr, x: &Expr, a: &Expr) -> Option<Expr> {
+    if f == x {
+        return Some(a.clone());
+    }
+    let args = f.args();
+    if args.is_empty() || f.free_of(x) {
+        return Some(f.clone());
+    }
+    let new: Option<Vec<Expr>> = args.iter().map(|c| subs_finite(c, x, a)).collect();
+    let v = f.with_args(new?);
+    (!has_inf(&v) && !has_nan(&v)).then_some(v)
+}
+
 fn has_nan(e: &Expr) -> bool {
     match e.node() {
         Node::Num(n) => n.to_f64().is_nan(),
@@ -795,6 +846,15 @@ fn discontinuous(e: &Expr) -> bool {
 /// `lim f` as `x → a` (`a` may be `±Inf`) from the given side. A two-sided limit whose
 /// one-sided limits differ is `NaN`, as in MATLAB.
 pub fn limit(f: &Expr, x: &Expr, a: &Expr, dir: Dir) -> Result<Expr, String> {
+    let v = limit_unchecked(f, x, a, dir)?;
+    // a numeric guard: values of f near the point must not settle somewhere else
+    if crate::check::limit(f, x, a, dir, &v) == Some(false) {
+        return Err(format!("the result {v} disagrees with values of the function near the point"));
+    }
+    Ok(v)
+}
+
+fn limit_unchecked(f: &Expr, x: &Expr, a: &Expr, dir: Dir) -> Result<Expr, String> {
     if let Node::Eq(l, r) = f.node() {
         return Ok(Expr::equation(limit(l, x, a, dir)?, limit(r, x, a, dir)?));
     }
@@ -808,8 +868,7 @@ pub fn limit(f: &Expr, x: &Expr, a: &Expr, dir: Dir) -> Result<Expr, String> {
     }
     // continuous at a: substitute
     if dir == Dir::Both && !discontinuous(f) {
-        let v = cancel(&subs(f, x, a));
-        if !has_inf(&v) && !has_nan(&v) {
+        if let Some(v) = subs_finite(f, x, a).map(|v| cancel(&v)).filter(|v| !has_inf(v) && !has_nan(v)) {
             let fv = simplify(&v);
             if !has_inf(&fv) && !has_nan(&fv) {
                 return Ok(fv);

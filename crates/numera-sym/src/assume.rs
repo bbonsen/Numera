@@ -1,7 +1,11 @@
 //! Assumptions on symbols (`assume(x > 0)`, `syms x positive`) and the sign reasoning
 //! built on them.
 //!
-//! Assumptions live in a per-thread table, like the expression table. They do not change
+//! Besides signs, a symbol can carry interval bounds (`assume(x > 3)`), used by `solve` to
+//! drop roots outside them and by the sign reasoning (`abs(x - 3) → x - 3`).
+//!
+//! Assumptions live in a per-thread table, like the expression table; an interpreter keeps
+//! its own table and installs it while it runs ([`swap_table`]). They do not change
 //! how expressions are built (the constructors stay pure); [`apply`] rewrites an
 //! expression with the rules they allow — `sqrt(x^2) → abs(x)` for real `x`,
 //! `abs(x) → x` and `log(x*y) → log(x) + log(y)` for positive ones — and `simplify`
@@ -13,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 /// What is known about a symbol.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Props {
     pub real: bool,
     pub integer: bool,
@@ -21,13 +25,34 @@ pub struct Props {
     pub can_neg: bool,
     pub can_zero: bool,
     pub can_pos: bool,
+    /// Interval bounds (`-inf`/`inf` when none) and whether each is strict.
+    pub lo: f64,
+    pub lo_strict: bool,
+    pub hi: f64,
+    pub hi_strict: bool,
+}
+
+impl Default for Props {
+    fn default() -> Self {
+        Props::NONE
+    }
 }
 
 impl Props {
     /// No assumption: may be any complex number.
-    pub const NONE: Props = Props { real: false, integer: false, can_neg: true, can_zero: true, can_pos: true };
-    pub const REAL: Props = Props { real: true, integer: false, can_neg: true, can_zero: true, can_pos: true };
-    pub const POSITIVE: Props = Props { real: true, integer: false, can_neg: false, can_zero: false, can_pos: true };
+    pub const NONE: Props = Props {
+        real: false,
+        integer: false,
+        can_neg: true,
+        can_zero: true,
+        can_pos: true,
+        lo: f64::NEG_INFINITY,
+        lo_strict: true,
+        hi: f64::INFINITY,
+        hi_strict: true,
+    };
+    pub const REAL: Props = Props { real: true, ..Props::NONE };
+    pub const POSITIVE: Props = Props { real: true, can_neg: false, can_zero: false, ..Props::NONE };
 
     fn is_none(&self) -> bool {
         *self == Props::NONE
@@ -35,12 +60,16 @@ impl Props {
     /// The conditions as text, for `assumptions`.
     pub fn describe(&self, name: &str) -> Vec<String> {
         let mut out = Vec::new();
+        let bounded = self.lo.is_finite() || self.hi.is_finite();
         if self.integer {
             out.push(format!("in({name}, 'integer')"));
-        } else if self.real && self.can_neg && self.can_zero && self.can_pos {
+        } else if self.real && self.can_neg && self.can_zero && self.can_pos && !bounded {
             out.push(format!("in({name}, 'real')"));
         }
-        match (self.can_neg, self.can_zero, self.can_pos) {
+        // a bound beyond 0 already says the sign
+        let signs = (self.can_neg, self.can_zero, self.can_pos);
+        let implied = (self.lo > 0.0 && matches!(signs, (false, _, true))) || (self.hi < 0.0 && matches!(signs, (true, _, false)));
+        match if implied { (true, true, true) } else { signs } {
             (false, false, true) => out.push(format!("0 < {name}")),
             (false, true, true) => out.push(format!("0 <= {name}")),
             (true, false, false) => out.push(format!("{name} < 0")),
@@ -48,7 +77,30 @@ impl Props {
             (true, false, true) => out.push(format!("{name} ~= 0")),
             _ => {}
         }
+        // bounds other than 0 (which the sign already says)
+        if self.lo.is_finite() && self.lo != 0.0 {
+            out.push(format!("{} {} {name}", bound_text(self.lo), if self.lo_strict { "<" } else { "<=" }));
+        }
+        if self.hi.is_finite() && self.hi != 0.0 {
+            out.push(format!("{name} {} {}", if self.hi_strict { "<" } else { "<=" }, bound_text(self.hi)));
+        }
         out
+    }
+
+    /// Whether the real number `v` lies inside the bounds (with a relative tolerance).
+    pub fn in_bounds(&self, v: f64) -> bool {
+        let tol = 1e-12 * (1.0 + v.abs());
+        let above = if self.lo_strict { v > self.lo + tol } else { v >= self.lo - tol };
+        let below = if self.hi_strict { v < self.hi - tol } else { v <= self.hi + tol };
+        above && below
+    }
+}
+
+fn bound_text(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
     }
 }
 
@@ -76,6 +128,15 @@ pub fn set(name: &str, p: Props) {
 /// Forget the assumptions on `name`.
 pub fn clear(name: &str) {
     set(name, Props::NONE)
+}
+
+/// The whole table.
+pub type Table = BTreeMap<String, Props>;
+
+/// Install `t` as this thread's table and return the one it replaces (an interpreter
+/// installs its own table while it runs and takes it back afterwards).
+pub fn swap_table(t: Table) -> Table {
+    TABLE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), t))
 }
 
 /// Forget every assumption.
@@ -135,7 +196,19 @@ pub fn assume_relation(rel: &Expr, replace: bool) -> Result<String, String> {
     p.can_neg &= neg;
     p.can_zero &= zero;
     p.can_pos &= pos;
-    if !(p.can_neg || p.can_zero || p.can_pos) {
+    match op {
+        Cmp::Gt | Cmp::Ge if c > p.lo || (c == p.lo && op == Cmp::Gt) => {
+            p.lo = c;
+            p.lo_strict = op == Cmp::Gt;
+        }
+        Cmp::Lt | Cmp::Le if c < p.hi || (c == p.hi && op == Cmp::Lt) => {
+            p.hi = c;
+            p.hi_strict = op == Cmp::Lt;
+        }
+        _ => {}
+    }
+    let empty = p.lo > p.hi || (p.lo == p.hi && (p.lo_strict || p.hi_strict));
+    if empty || !(p.can_neg || p.can_zero || p.can_pos) {
         return Err(format!("the assumption {rel} contradicts what is already assumed about {name}"));
     }
     set(&name, p);
@@ -258,6 +331,11 @@ pub fn range(e: &Expr) -> Option<Range> {
             Some(r)
         }
         Node::Add(v) => {
+            if let Some(iv) = interval(e) {
+                if let Some(r) = iv.sign() {
+                    return Some(r);
+                }
+            }
             let mut r = range(&v[0])?;
             for t in &v[1..] {
                 r = r.add(range(t)?);
@@ -283,11 +361,7 @@ pub fn range(e: &Expr) -> Option<Range> {
                 if rb.is_nonneg() {
                     return Some(Range { neg: false, zero: rb.zero && !n.is_negative(), pos: rb.pos });
                 }
-                if n.denom().is_odd() {
-                    let odd_num = n.numer().is_odd();
-                    let r = if odd_num { rb } else { Range { neg: false, zero: rb.zero, pos: true } };
-                    return Some(if n.is_negative() { Range { zero: false, ..r } } else { r });
-                }
+                // the principal root of a negative number is complex: (-8)^(1/3) = 1 + √3·i
                 return None;
             }
             // b^x for b > 0 and real x is positive
@@ -316,6 +390,89 @@ pub fn range(e: &Expr) -> Option<Range> {
     }
 }
 
+/// An interval `[lo, hi]` (each end open when `strict`) that holds every value of `e`.
+#[derive(Clone, Copy, Debug)]
+pub struct Interval {
+    pub lo: f64,
+    pub lo_strict: bool,
+    pub hi: f64,
+    pub hi_strict: bool,
+}
+
+impl Interval {
+    fn point(v: f64) -> Interval {
+        Interval { lo: v, lo_strict: false, hi: v, hi_strict: false }
+    }
+    /// The sign when the interval decides it.
+    fn sign(&self) -> Option<Range> {
+        if self.lo > 0.0 || (self.lo == 0.0 && self.lo_strict) {
+            return Some(Range::POS);
+        }
+        if self.hi < 0.0 || (self.hi == 0.0 && self.hi_strict) {
+            return Some(Range::NEG);
+        }
+        if self.lo == 0.0 {
+            return Some(Range::NONNEG);
+        }
+        if self.hi == 0.0 {
+            return Some(Range { neg: true, zero: true, pos: false });
+        }
+        None
+    }
+}
+
+/// Interval arithmetic over the bounds of the symbols: sums, and products with numbers.
+pub fn interval(e: &Expr) -> Option<Interval> {
+    match e.node() {
+        Node::Sym(s) => {
+            let p = get(s);
+            if !p.real {
+                return None;
+            }
+            let mut iv = Interval { lo: p.lo, lo_strict: p.lo_strict, hi: p.hi, hi_strict: p.hi_strict };
+            // the sign flags may be tighter (`syms x positive`)
+            if !p.can_neg && iv.lo < 0.0 || (!p.can_neg && iv.lo == 0.0 && !iv.lo_strict) {
+                iv.lo = 0.0;
+                iv.lo_strict = !p.can_zero;
+            }
+            if !p.can_pos && iv.hi > 0.0 || (!p.can_pos && iv.hi == 0.0 && !iv.hi_strict) {
+                iv.hi = 0.0;
+                iv.hi_strict = !p.can_zero;
+            }
+            Some(iv)
+        }
+        Node::Add(v) => {
+            let mut acc = Interval::point(0.0);
+            for t in v {
+                let i = interval(t)?;
+                acc = Interval {
+                    lo: acc.lo + i.lo,
+                    lo_strict: acc.lo_strict || i.lo_strict,
+                    hi: acc.hi + i.hi,
+                    hi_strict: acc.hi_strict || i.hi_strict,
+                };
+            }
+            (!acc.lo.is_nan() && !acc.hi.is_nan()).then_some(acc)
+        }
+        Node::Mul(v) if v.len() == 2 && v[0].is_constant() => {
+            let k = crate::eval::eval_const(&v[0]).ok().filter(|z| z.im == 0.0)?.re;
+            let i = interval(&v[1])?;
+            Some(if k >= 0.0 {
+                Interval { lo: k * i.lo, lo_strict: i.lo_strict, hi: k * i.hi, hi_strict: i.hi_strict }
+            } else {
+                Interval { lo: k * i.hi, lo_strict: i.hi_strict, hi: k * i.lo, hi_strict: i.lo_strict }
+            })
+        }
+        _ => {
+            if !e.is_constant() {
+                return None;
+            }
+            let z = crate::eval::eval_const(e).ok()?;
+            (z.im == 0.0 && z.re.is_finite()).then(|| Interval::point(z.re))
+        }
+    }
+}
+
 /// Whether `e` is known to be real.
 pub fn is_real(e: &Expr) -> bool {
     range(e).is_some()
@@ -339,6 +496,25 @@ pub fn decide(rel: &Expr) -> Option<bool> {
                 Cmp::Ge => x >= 0.0,
                 Cmp::Ne => x != 0.0,
             });
+        }
+    }
+    if let Some(iv) = interval(&d) {
+        let (pos, nonneg) = (iv.lo > 0.0 || (iv.lo == 0.0 && iv.lo_strict), iv.lo >= 0.0);
+        let (neg, nonpos) = (iv.hi < 0.0 || (iv.hi == 0.0 && iv.hi_strict), iv.hi <= 0.0);
+        let verdict = match op {
+            Cmp::Gt if pos => Some(true),
+            Cmp::Gt if nonpos => Some(false),
+            Cmp::Ge if nonneg => Some(true),
+            Cmp::Ge if neg => Some(false),
+            Cmp::Lt if neg => Some(true),
+            Cmp::Lt if nonneg => Some(false),
+            Cmp::Le if nonpos => Some(true),
+            Cmp::Le if pos => Some(false),
+            Cmp::Ne if pos || neg => Some(true),
+            _ => None,
+        };
+        if verdict.is_some() {
+            return verdict;
         }
     }
     let r = range(&d).or_else(|| range(&crate::algebra::expand(&d)))?;
@@ -440,7 +616,7 @@ pub fn admits(x: &Expr, s: &Expr) -> bool {
         if v > tol && !p.can_pos || v < -tol && !p.can_neg || v.abs() <= tol && !p.can_zero {
             return false;
         }
-        return true;
+        return p.in_bounds(v);
     }
     // a symbolic value contradicting a sign (e.g. -a for positive a)
     match range(s) {
