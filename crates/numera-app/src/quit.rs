@@ -25,6 +25,8 @@ pub fn ending() {
     ENDING.store(true, Ordering::Relaxed);
 }
 
+/// Only macOS asks the app before it ends (the delegate method below); see `install` elsewhere.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, PartialEq)]
 enum Answer {
     /// Quit now.
@@ -33,6 +35,7 @@ enum Answer {
     CloseFirst,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn answer(unsaved: bool, ending: bool, has_main: bool) -> Answer {
     if unsaved && !ending && has_main {
         Answer::CloseFirst
@@ -112,7 +115,12 @@ mod mac {
 #[cfg(target_os = "macos")]
 pub use mac::install;
 
-/// Elsewhere closing the main window (or the system's end of session) needs nothing more.
+/// Elsewhere the app's own Quit (Ctrl+Q, File ▸ Quit) closes the main window, which asks, as
+/// closing it does. Logging out or shutting down is not asked about: on Windows tao (0.38) ends
+/// the process on `WM_ENDSESSION` and does not handle `WM_QUERYENDSESSION`, and on Linux the
+/// session ends the process. What is kept then: the session (saved every second) and the
+/// recovery copies of unsaved work (`ui/app.js`, written every 45 seconds and whenever the window
+/// loses the focus, as it usually does when a logout begins; offered at the next start).
 #[cfg(not(target_os = "macos"))]
 pub fn install(_app: &tauri::AppHandle) {}
 

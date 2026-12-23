@@ -112,10 +112,15 @@ The open notebooks and scripts, the open block diagrams and the simulation view,
 window's place, size and maximized state come back at the next start (`ui/session.js`, kept
 every second, so also after a crash). Quitting with unsaved work asks first, from ⌘Q, the Dock
 or a logout alike (macOS: `crates/numera-app/src/quit.rs`; a logout or shutdown stops there, as
-it does for any app with unsaved documents). The Window menu lists the open notebooks and
-scripts, block diagrams and plot windows; choosing one brings it to the front
+it does for any app with unsaved documents). On Windows and Linux, Quit (Ctrl+Q, File ▸ Quit)
+and closing the main window ask; a logout or shutdown does not (tao ends the process; Windows'
+`WM_QUERYENDSESSION` is not handled), and the recovery copies (every 45 seconds and when the
+window loses the focus) bring the work back at the next start. The Window menu lists the open
+notebooks and scripts, block diagrams and plot windows; choosing one brings it to the front
 (`window_menu.rs`, `ui/window-menu.js`). On macOS it lacks the system's tiling items: the system
-adds those to the Window menu in a way the menu library cannot update around.
+adds those to the Window menu in a way the menu library cannot update around. On Windows each
+window's menu bar has it; on Linux its Minimize, Maximize and Close Window are the app's own
+(GTK greys out the menu library's), acting on the window in front.
 
 ### Desktop app
 
