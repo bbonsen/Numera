@@ -247,3 +247,15 @@ pub const COUNT_RESET: &str = r#"{"name":"count","dt":0.01,"t_end":3,"solver":"S
    {"from":"B","to":"B","event":"up","count":1,"guard":"k < 1","action":"k = k + 1;"}]},
  {"id":"y","type":"outport"},{"id":"k","type":"outport"}],
  "connections":[["p","c"],["c:1","y"],["c:2","k"]]}"#;
+
+/// `duration`: `w` is high on [0, 2), [4, 6), …; Wait goes to Hot once `w` has been high for
+/// 1.5 s (the first time counted from the chart's start, since w holds when Wait is entered),
+/// Hot back to Wait once `w` has been low for 1 s. Two durations, one per state.
+pub const DURATION: &str = r#"{"name":"duration","dt":0.01,"t_end":8,"solver":"SOLVER","blocks":[
+ {"id":"w","type":"pulse","period":4,"duty":0.5},
+ {"id":"c","type":"chart","inputs":["w"],"outputs":["y"],"ts":0.1,
+  "states":[{"name":"Wait","entry":"y = 0;"},{"name":"Hot","entry":"y = 1;"}],
+  "transitions":[{"from":"Wait","to":"Hot","guard":"duration(w > 0.5) > 1.45"},
+   {"from":"Hot","to":"Wait","guard":"duration(w < 0.5) > 0.95"}]},
+ {"id":"y","type":"outport"}],
+ "connections":[["w","c"],["c","y"]]}"#;

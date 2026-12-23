@@ -373,6 +373,7 @@ fn generated_c_matches_simulation_state_charts() {
             ("count", COUNT.replace("SOLVER", solver)),
             ("default_junctions", DEFAULT_JUNCTIONS.replace("SOLVER", solver)),
             ("count_reset", COUNT_RESET.replace("SOLVER", solver)),
+            ("duration", DURATION.replace("SOLVER", solver)),
         ] {
             check_sil(&parse_model(&json).unwrap(), &format!("chart_{tag}_{solver}"));
         }

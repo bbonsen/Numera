@@ -184,6 +184,9 @@ pub struct ChartInfo {
     pub defaults: Vec<DefaultPath>,
     /// Counters of the `every` and `count` transitions.
     pub n_every: usize,
+    /// Code run at each execution of a state before its transitions are tried: it updates
+    /// the start times of the `duration(C)` in their guards (empty for most states).
+    pub pre: Vec<String>,
     pub state_output: bool,
     pub exact: bool,
     /// Triggers of an exact chart (its zero-crossing functions).
@@ -202,6 +205,86 @@ fn sent_var(name: &str) -> String {
 /// Name of graphical function `name` in rewritten code (made unique per chart when defined).
 fn fn_var(name: &str) -> String {
     format!("nm__fn_{name}")
+}
+
+/// Name of the hidden variable of the n-th `duration(C)` in a chart: the time C became true,
+/// `Inf` while it is false.
+fn dur_var(n: usize) -> String {
+    format!("nm__dur_{n}")
+}
+
+/// Replace every `duration(C)` in a guard by the time C has held, `max(0, t - start)` with the
+/// start in a hidden variable; the conditions C are pushed to `conds` (the chart's durations
+/// before this guard are `first`, so the hidden name of `conds[k]` is `dur_var(first + k)`).
+fn take_durations(code: &str, first: usize, conds: &mut Vec<String>, what: &str) -> Result<String, String> {
+    let b: Vec<char> = code.chars().collect();
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == '"' {
+            out.push(c);
+            i += 1;
+            while i < b.len() && b[i] != '"' {
+                out.push(b[i]);
+                i += 1;
+            }
+            if i < b.len() {
+                out.push(b[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if ident(c) && !ident(prev_char(&out)) {
+            let start = i;
+            while i < b.len() && ident(b[i]) {
+                i += 1;
+            }
+            let word: String = b[start..i].iter().collect();
+            let mut j = i;
+            while j < b.len() && (b[j] == ' ' || b[j] == '\t') {
+                j += 1;
+            }
+            if word == "duration" && prev_char(out.trim_end()) != '.' && j < b.len() && b[j] == '(' {
+                // the condition: up to the matching parenthesis
+                let (mut depth, s0) = (0, j + 1);
+                let mut k = j;
+                while k < b.len() {
+                    match b[k] {
+                        '(' | '[' | '{' => depth += 1,
+                        ')' | ']' | '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if k >= b.len() {
+                    return Err(format!("{what}: `duration(` has no closing parenthesis"));
+                }
+                let cond: String = b[s0..k].iter().collect();
+                if cond.trim().is_empty() {
+                    return Err(format!("{what}: write `duration(condition)`, such as `duration(speed > 10) > 2`"));
+                }
+                if mentions(&cond, "duration") {
+                    return Err(format!("{what}: a `duration` inside a `duration`"));
+                }
+                let _ = write!(out, "max(0, t - {})", dur_var(first + conds.len()));
+                conds.push(cond.trim().to_string());
+                i = k + 1;
+                continue;
+            }
+            out.push_str(&word);
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    Ok(out)
 }
 
 /// Replace `send(name)` statements by increments of the hidden counter of the event, and
@@ -624,6 +707,8 @@ impl ChartInfo {
         }
         let mut segs = Vec::new();
         let mut n_every = 0;
+        // the `duration(C)` of the guards: (the state it measures in, C)
+        let mut durs: Vec<(usize, String)> = Vec::new();
         for (j, t) in transitions.iter().enumerate() {
             let what = format!("transition {} ({} → {})", j + 1, t.from, t.to);
             let (from, to) = (node_ix(&t.from)?, node_ix(&t.to)?);
@@ -659,7 +744,23 @@ impl ChartInfo {
                 }
             }
             let guard = match t.guard.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
-                Some(g) => Some(check_guard_code(g, format!("the guard of {what}"))?),
+                Some(g) => {
+                    let gw = format!("the guard of {what}");
+                    let mut conds = Vec::new();
+                    let g = take_durations(g, durs.len(), &mut conds, &gw).map_err(e)?;
+                    if !conds.is_empty() {
+                        if from > n {
+                            return Err(e(format!("{gw}: `duration` goes on the segment leaving a state, which it measures in (not on a segment leaving a junction)")));
+                        }
+                        if d.exact {
+                            return Err(e(format!("{gw}: `duration` is not yet supported in an exact chart")));
+                        }
+                    }
+                    for c in conds {
+                        durs.push((from, check_guard_code(&c, format!("the condition of `duration` in {gw}"))?));
+                    }
+                    Some(check_guard_code(&g, gw)?)
+                }
                 None => None,
             };
             let action = check_code(t.action.as_deref().unwrap_or(""), format!("the action of {what}"))?;
@@ -767,6 +868,16 @@ impl ChartInfo {
             let action = p.iter().map(|&k| segs[k].action.as_str()).filter(|a| !a.trim().is_empty()).collect::<Vec<_>>().join("\n");
             trans.push(Tr { from, to, event: first.event, after: transitions[p[0]].after, before: transitions[p[0]].before, every: transitions[p[0]].every, count: transitions[p[0]].count, slot: first.slot, guards, action, label, exit, path, internal, whole });
         }
+        // durations: the clock starts when the state is entered (if C holds at its next
+        // execution) or at the first execution at which C holds; Inf while C does not hold
+        let mut pre = vec![String::new(); n];
+        for (k, (s, c)) in durs.iter().enumerate() {
+            let v = dur_var(k);
+            states[*s].entry = format!("{v} = t;\n{}", states[*s].entry);
+            let _ = writeln!(pre[*s], "if ({c}) == ({c}) && ({c}) ~= 0\n  if {v} == Inf\n    {v} = t;\n  end\nelse\n  {v} = Inf;\nend");
+        }
+        let mut vars: Vec<(String, Vec<f64>)> = d.variables.iter().map(|(k, v)| (k.clone(), v.as_slice().to_vec())).collect();
+        vars.extend((0..durs.len()).map(|k| (dur_var(k), vec![f64::INFINITY])));
         let in_events: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope == EventScope::Input).collect();
         let out_events: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope == EventScope::Output).collect();
         let mut triggers = Vec::new();
@@ -792,7 +903,7 @@ impl ChartInfo {
             in_w: inputs.iter().map(width).collect(),
             outputs: outputs.to_vec(),
             out_w: outputs.iter().map(width).collect(),
-            vars: d.variables.iter().map(|(k, v)| (k.clone(), v.as_slice().to_vec())).collect(),
+            vars,
             params: d.params.iter().map(|(k, v)| (k.clone(), v.as_slice().to_vec())).collect(),
             funcs,
             events: events.to_vec(),
@@ -808,6 +919,7 @@ impl ChartInfo {
             trans,
             defaults,
             n_every,
+            pre,
             state_output: d.state_output,
             exact: d.exact,
             triggers,
@@ -1008,6 +1120,7 @@ pub struct ChartFns {
     entry: Vec<Option<String>>,
     during: Vec<Option<String>>,
     exit: Vec<Option<String>>,
+    pre: Vec<Option<String>>,
     action: Vec<Option<String>>,
     guard: Vec<Option<String>>,
     /// The actions and guards of the default paths.
@@ -1091,6 +1204,9 @@ impl ChartFns {
             f.entry.push(act(&s.entry)?);
             f.during.push(act(&s.during)?);
             f.exit.push(act(&s.exit)?);
+        }
+        for p in &info.pre {
+            f.pre.push(act(p)?);
         }
         for t in &info.trans {
             f.action.push(act(&t.action)?);
@@ -1202,6 +1318,7 @@ impl Exec<'_> {
     }
     fn exec_state(&mut self, s: usize) -> Result<(), String> {
         let info = self.info;
+        self.act(&self.fns.pre[s])?;
         for (j, tr) in info.trans.iter().enumerate() {
             if tr.from == s && self.enabled(j)? {
                 return self.fire(j);
@@ -1487,7 +1604,7 @@ pub fn emit_c_functions(info: &ChartInfo, id: &str, fprefix: &str) -> Result<Str
     // only the functions called (C compilers warn about unused static functions); a function
     // calls only those before it, so one pass from the last decides
     let calls = |code: &str, f: &GFn| mentions(code, &fn_var(&f.name));
-    let chart_code: Vec<&str> = info.states.iter().flat_map(|x| [x.entry.as_str(), x.during.as_str(), x.exit.as_str()]).chain(info.trans.iter().flat_map(|t| t.guards.iter().map(String::as_str).chain([t.action.as_str()]))).collect();
+    let chart_code: Vec<&str> = info.states.iter().flat_map(|x| [x.entry.as_str(), x.during.as_str(), x.exit.as_str()]).chain(info.pre.iter().map(String::as_str)).chain(info.trans.iter().flat_map(|t| t.guards.iter().map(String::as_str).chain([t.action.as_str()]))).collect();
     let mut used = vec![false; info.funcs.len()];
     for k in (0..info.funcs.len()).rev() {
         let f = &info.funcs[k];
@@ -1653,6 +1770,7 @@ impl Emit<'_> {
         let done = format!("d{st}");
         let _ = writeln!(s, "{pad}int {done} = 0;\n{pad}(void){done};");
         let tr = CTranslator { known: &self.known, what: self.id, vectors: &self.vectors, funcs: &self.funcs };
+        self.action(&info.pre[st], &format!("durations in {}", self.name(st)), ind, s)?;
         for (j, t) in info.trans.iter().enumerate() {
             if t.from != st {
                 continue;
