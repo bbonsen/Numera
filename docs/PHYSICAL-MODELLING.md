@@ -617,9 +617,13 @@ FMU exchange, FMI 2.0 and 3.0, in `crates/numera-sim/src/fmu/` (no new crates: `
   generated C (fixed-step solver; its inports and outputs are the FMU's inputs and outputs,
   scalars and vector elements `u[1]`…; bus ports refused) is wrapped by `fmi2.c` or `fmi3.c`,
   which `#include` it: value references are the inputs, then the outputs, then (Model
-  Exchange) the states and their derivatives. A co-simulation step is a whole number of the
-  model's steps `dt` from t = 0 (`fixedInternalStepSize` in FMI 3); outputs read after a step
-  are the outputs at the new time (`{name}_output_at`, added to the generated C, evaluates
+  Exchange) the states and their derivatives. The model runs on its own grid of steps `dt` from
+  t = 0 (`fixedInternalStepSize` in FMI 3); a co-simulation step of any length takes every
+  model step up to its end (since round 9; before, one that was not a whole number of model
+  steps was refused); at a communication point between two model steps the outputs are those
+  of a shorter step by the model's own method (Euler, RK4 or ROS2) from a copy of the states,
+  so the model itself stays on its grid and sampled blocks on theirs. Outputs read after a
+  step are the outputs at the communication time (`{name}_output_at`, added to the generated C, evaluates
   them without stepping). Model Exchange is offered only for models without sample times,
   modes, events or discrete states: the importer sets time, states and inputs and reads the
   derivatives (`outputs` + `derivatives` of the generated C). The generated C keeps its state
@@ -813,14 +817,16 @@ in the repository.
   heated_room, motor_speed, hydraulic_cylinder, fmu_plant, rolling_wheel, servo; Co-Simulation,
   and Model Exchange where the model allows it (fmu_plant, rolling_wheel) — pass with no
   warning or error at their own step size (`-h` = the DefaultExperiment's `stepSize`).
-- **Found by the checker**: with its default step (the stop time / 500), four of them stop at
-  the first step with "a step must start where the last one ended and be a whole number of
-  the model's steps": Numera's co-simulation FMU runs whole fixed steps of the model and
-  refuses a communication step that is not a multiple of it, while it declares
-  `canHandleVariableCommunicationStepSize="true"`. The others ran because their stop time /
-  500 happens to be a multiple of their step. Not changed yet: either accept any step (a
-  shorter last internal step, with sampled blocks still on their grid) or document the
-  restriction where FMI allows it (FMI 3's `fixedInternalStepSize`).
+- **Found by the checker, and fixed**: with its default step (the stop time / 500), four of
+  them stopped at the first step: Numera's co-simulation FMU refused a communication step that
+  was not a whole number of the model's steps, although it declares
+  `canHandleVariableCommunicationStepSize="true"`. Now it takes every model step up to the end
+  of the communication step, and the outputs there come from a shorter step of the model's
+  own method from a copy of the states (`nm_do_step` and `nm_lookahead` in
+  `fmu/common.c.in`): the model stays on its grid, sampled blocks on theirs. All eleven pass
+  at the checker's default step and at an uneven 0.7 ms; a test steps the exported lag
+  (10 ms steps) to 13.7, 15, 33.3, 50, 73.1, 73.2 and 90 ms against its exact solution, with
+  RK4 to 1e-8, Euler and ROS2 within their own error (FMI 2 and 3).
 
 ### Modelica import, round 4, and output at given times as built
 

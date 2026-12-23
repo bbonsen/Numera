@@ -192,7 +192,13 @@ pub fn export(model: &Model, opts: &ExportOptions) -> Result<Exported, String> {
     .replace("@NX@", &nx.to_string())
     .replace("@ME@", if me { "1" } else { "0" })
     .replace("@VR@", &if vr_list.is_empty() { "0".to_string() } else { vr_list.join(", ") })
-    .replace("@U0@", &u0);
+    .replace("@U0@", &u0)
+    .replace("@SOLVER@", match compiled.model.solver {
+        crate::model::Solver::Euler => "0",
+        crate::model::Solver::Ros2 => "2",
+        _ => "1",
+    })
+    .replace("@GAMMA@", &crate::codegen::c_num(crate::ode::ROS2_GAMMA));
     let wrapper_name = match opts.version {
         Version::V2 => "fmi2.c",
         Version::V3 => "fmi3.c",
@@ -441,7 +447,7 @@ FMI_EXPORT fmi2Component fmi2Instantiate(fmi2String instanceName, fmi2Type type,
     nm_me = type == fmi2ModelExchange;
     nm_busy = 1;
     nm_inputs0();
-    @N@_init();
+    nm_init();
     nm_time = 0.0;
     nm_dirty = 1;
     return (fmi2Component)&nm_busy;
@@ -456,9 +462,9 @@ FMI_EXPORT fmi2Status fmi2SetupExperiment(fmi2Component c, fmi2Boolean tolDefine
     return fmi2OK;
 }
 FMI_EXPORT fmi2Status fmi2EnterInitializationMode(fmi2Component c) { (void)c; return fmi2OK; }
-FMI_EXPORT fmi2Status fmi2ExitInitializationMode(fmi2Component c) { (void)c; @N@_init(); nm_dirty = 1; return @N@_fault ? fmi2Error : fmi2OK; }
+FMI_EXPORT fmi2Status fmi2ExitInitializationMode(fmi2Component c) { (void)c; nm_init(); nm_dirty = 1; return @N@_fault ? fmi2Error : fmi2OK; }
 FMI_EXPORT fmi2Status fmi2Terminate(fmi2Component c) { (void)c; return fmi2OK; }
-FMI_EXPORT fmi2Status fmi2Reset(fmi2Component c) { (void)c; nm_inputs0(); @N@_init(); nm_dirty = 1; return fmi2OK; }
+FMI_EXPORT fmi2Status fmi2Reset(fmi2Component c) { (void)c; nm_inputs0(); nm_init(); nm_dirty = 1; return fmi2OK; }
 
 FMI_EXPORT fmi2Status fmi2GetReal(fmi2Component c, const fmi2ValueReference vr[], size_t n, fmi2Real v[])
 {
@@ -499,7 +505,7 @@ FMI_EXPORT fmi2Status fmi2DoStep(fmi2Component c, fmi2Real t, fmi2Real h, fmi2Bo
 {
     (void)c; (void)noSetPrior;
     if (!nm_do_step(t, h)) {
-        nm_log(fmi2Error, @N@_fault ? "the model stopped (a value is not finite, or its equations could not be solved)" : "a step must start where the last one ended and be a whole number of the model's steps");
+        nm_log(fmi2Error, @N@_fault ? "the model stopped (a value is not finite, or its equations could not be solved)" : "a step must start where the last one ended");
         return fmi2Error;
     }
     return fmi2OK;
@@ -510,7 +516,7 @@ FMI_EXPORT fmi2Status fmi2GetRealStatus(fmi2Component c, const fmi2StatusKind s,
 {
     (void)c;
     if (s != fmi2LastSuccessfulTime) return fmi2Discard;
-    *v = (double)K * @UP@_DT;
+    *v = nm_comm_time();
     return fmi2OK;
 }
 FMI_EXPORT fmi2Status fmi2GetIntegerStatus(fmi2Component c, const fmi2StatusKind s, fmi2Integer *v) { (void)c; (void)s; (void)v; return fmi2Discard; }
@@ -619,7 +625,7 @@ static fmi3Instance nm_instantiate(const char *token, fmi3InstanceEnvironment en
     nm_me = me;
     nm_busy = 1;
     nm_inputs0();
-    @N@_init();
+    nm_init();
     nm_time = 0.0;
     nm_dirty = 1;
     return (fmi3Instance)&nm_busy;
@@ -647,10 +653,10 @@ FMI_EXPORT fmi3Status fmi3EnterInitializationMode(fmi3Instance c, bool tolDefine
     nm_time = start;
     return fmi3OK;
 }
-FMI_EXPORT fmi3Status fmi3ExitInitializationMode(fmi3Instance c) { (void)c; @N@_init(); nm_dirty = 1; return @N@_fault ? fmi3Error : fmi3OK; }
+FMI_EXPORT fmi3Status fmi3ExitInitializationMode(fmi3Instance c) { (void)c; nm_init(); nm_dirty = 1; return @N@_fault ? fmi3Error : fmi3OK; }
 FMI_EXPORT fmi3Status fmi3EnterEventMode(fmi3Instance c) { (void)c; return fmi3OK; }
 FMI_EXPORT fmi3Status fmi3Terminate(fmi3Instance c) { (void)c; return fmi3OK; }
-FMI_EXPORT fmi3Status fmi3Reset(fmi3Instance c) { (void)c; nm_inputs0(); @N@_init(); nm_dirty = 1; return fmi3OK; }
+FMI_EXPORT fmi3Status fmi3Reset(fmi3Instance c) { (void)c; nm_inputs0(); nm_init(); nm_dirty = 1; return fmi3OK; }
 
 FMI_EXPORT fmi3Status fmi3GetFloat64(fmi3Instance c, const fmi3ValueReference vr[], size_t n, double v[], size_t nv)
 {
@@ -701,8 +707,8 @@ FMI_EXPORT fmi3Status fmi3DoStep(fmi3Instance c, double t, double h, bool noSetP
     (void)c; (void)noSetPrior;
     *eventNeeded = false; *terminate = false; *earlyReturn = false;
     if (!nm_do_step(t, h)) {
-        nm_log(fmi3Error, @N@_fault ? "the model stopped (a value is not finite, or its equations could not be solved)" : "a step must start where the last one ended and be a whole number of the model's steps");
-        *lastTime = (double)K * @UP@_DT;
+        nm_log(fmi3Error, @N@_fault ? "the model stopped (a value is not finite, or its equations could not be solved)" : "a step must start where the last one ended");
+        *lastTime = nm_comm_time();
         return fmi3Error;
     }
     *lastTime = t + h;
