@@ -293,3 +293,11 @@ fn axis_equal_gives_a_3d_box_its_proportions() {
     let it = it_after("model = createpde(); model.Geometry = multicuboid(2, 1, 1); generateMesh(model, \"Hmax\", 0.5); pdegplot(model)");
     assert!(it.figures.last().unwrap().axis_equal);
 }
+
+#[test]
+fn legend_keeps_commas_when_given_several_strings() {
+    let names = |src: &str| it_after(src).figures.last().unwrap().series.iter().map(|s| s.label.clone().unwrap_or_default()).collect::<Vec<_>>();
+    assert_eq!(names("plot(1:3, 1:3, 1:3, 3:-1:1); legend(\"Newton, τ = 12\", \"measured\")"), ["Newton, τ = 12", "measured"]);
+    assert_eq!(names("plot(1:3, 1:3, 1:3, 3:-1:1); legend(\"a, b\")"), ["a", "b"]);
+    assert_eq!(names("plot(1:3, 1:3, 1:3, 3:-1:1); legend(\"a, b\", \"Location\", \"northwest\")"), ["a", "b"]);
+}

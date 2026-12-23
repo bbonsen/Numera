@@ -2742,10 +2742,13 @@ pub fn register(it: &mut Interpreter) {
     }
     it.register(
         "legend",
-        "legend(\"a\", \"b\") or legend(\"a, b\") — label the series of the current plot; legend(..., \"location\", \"northwest\"); legend off",
+        "legend(\"a\", \"b\") or legend(\"a, b\") (one string: split at its commas) — label the series of the current plot; legend(..., \"location\", \"northwest\"); legend off",
         |it, a, _| {
             let f = it.current_axes()?;
             let mut names = Vec::new();
+            // one string "a, b" holds several labels; with several strings each is one label, as in MATLAB
+            let loc_at = a.iter().position(|v| v.text().is_some_and(|t| t.eq_ignore_ascii_case("location"))).unwrap_or(a.len());
+            let one_string = loc_at == 1 && matches!(a.first(), Some(Value::Str(_)));
             let mut i = 0;
             while i < a.len() {
                 if let Value::Strs(arr) = &a[i] {
@@ -2768,7 +2771,11 @@ pub fn register(it: &mut Interpreter) {
                     f.legend_loc = LegendLoc::NorthEast;
                     return none();
                 }
-                names.extend(labels(&s));
+                if one_string {
+                    names.extend(labels(&s));
+                } else {
+                    names.push(s);
+                }
                 i += 1;
             }
             if !names.is_empty() {
