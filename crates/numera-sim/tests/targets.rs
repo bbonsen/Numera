@@ -79,6 +79,12 @@ fn on_every_board(model: &Model, tag: &str, struct_state: &str) {
             "esp32_devkitc" => {
                 cmd.arg("-I").arg(tests.join("esp_fake"));
             }
+            "raspberry_pi_4" if cfg!(windows) => {
+                // its files need Linux headers (<linux/gpio.h>, <sys/mman.h>), which Windows
+                // has no stand-ins for: the harness above ran, the syntax check is left out
+                std::fs::remove_dir_all(&d).unwrap();
+                continue;
+            }
             "raspberry_pi_4" => {
                 cmd.arg("-U_FORTIFY_SOURCE").arg("-include").arg(tests.join("pi_fake/fake.h"));
                 if cfg!(target_os = "macos") {
