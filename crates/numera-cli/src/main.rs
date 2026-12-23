@@ -25,6 +25,10 @@ Usage:
   numera codegen <model.nsim> [-o <dir>]
   numera codegen <model.nsim> --fixed <subsystem> [--word 16] [-o <dir>]   fixed-point C of a subsystem
                                       Generate C code for a microcontroller
+  numera hil <model.nsim> --dut <subsystem> [-o <dir>]
+                                      Test bench: the subsystem as firmware for the model's board,
+                                      the rest as a real-time program on this computer, linked
+                                      over the serial port
   numera fmu <model.nsim> [-o <out.fmu>] [--fmi 2|3] [--me] [--no-binary]
                                       Export the model as an FMU (Co-Simulation; --me adds
                                       Model Exchange) with its C sources and a binary for
@@ -126,6 +130,10 @@ fn main() -> ExitCode {
             Some(f) if flag(&args, "--fixed").is_some() => run_fixed(f, &args),
             Some(f) => run_codegen(f, flag(&args, "-o").unwrap_or_else(|| "generated".into())),
             None => Err("usage: numera codegen <model.nsim> [-o <dir>]".into()),
+        },
+        Some("hil") => match (args.get(1).filter(|f| !f.starts_with("-")), flag(&args, "--dut")) {
+            (Some(f), Some(dut)) => run_hil(f, &dut, flag(&args, "-o").unwrap_or_else(|| "bench".into())),
+            _ => Err("usage: numera hil <model.nsim> --dut <subsystem> [-o <dir>]".into()),
         },
         Some("fmu") => match args.get(1).filter(|f| !f.starts_with("--")) {
             Some(f) => run_fmu(f, &args),
@@ -490,6 +498,26 @@ fn run_codegen(path: &str, dir: String) -> Result<(), String> {
     }
     let c_file = code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").map(|(n, _)| n.as_str()).unwrap_or("model.c");
     println!("\nBuild and run on this computer:\n  cc -std=c99 -O2 -o {dir}/model_test {dir}/main.c {dir}/{c_file} -lm && {dir}/model_test");
+    Ok(())
+}
+
+/// A test bench: the device under test for the board, the rest for this computer.
+fn run_hil(path: &str, dut: &str, dir: String) -> Result<(), String> {
+    use numera_sim::firmware::hil::{generate_rig, split};
+    warn_unknown_keys(path);
+    let model = numera_sim::load_model(path)?;
+    let rig = split(&model, dut)?;
+    let code = generate_rig(&rig)?;
+    for p in code.write_to(Path::new(&dir))? {
+        println!("wrote {}", p.display());
+    }
+    for n in &rig.notes {
+        println!("note: {n}");
+    }
+    let bench = numera_sim::codegen::c_name(&rig.bench);
+    println!(
+        "\nFlash the board from {dir}/board, then build and run the bench (see {dir}/README.md):\n  make -C {dir}/bench && {dir}/bench/{bench} --serial DEVICE --log run.csv\nand compare with:\n  numera sim {dir}/expected.nsim --csv expected.csv"
+    );
     Ok(())
 }
 

@@ -235,6 +235,18 @@ fn on_fake_pico(model: &Model, tag: &str, body: &str) -> Option<String> {
 }
 
 #[test]
+fn a_model_without_pins_builds_with_werror() {
+    let m = model(r#"{"id":"g","type":"gain","k":2},{"id":"y","type":"outport"}"#, r#"["c","g"],["g","y"]"#, "").unwrap();
+    let board = generate(&m).unwrap().files.into_iter().find(|f| f.0 == "src/board.c").unwrap().1;
+    assert!(!board.contains("pin_function"), "{board}");
+    // with a pin it is still there
+    let blink = generate(&example("pico_dimmer")).unwrap().files.into_iter().find(|f| f.0 == "src/board.c").unwrap().1;
+    assert!(blink.contains("static void pin_function("));
+    let Some(out) = on_fake_pico(&m, "nopins", "    board_init(); m_init(); board_start(); step(3); printf(\"ok\\n\");") else { return };
+    assert_eq!(out, "ok\n");
+}
+
+#[test]
 fn the_dimmer_measures_dims_and_reports() {
     let body = r#"
     board_init(); pico_dimmer_init(); board_start();

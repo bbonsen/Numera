@@ -471,6 +471,27 @@ C, C++, Python's `ctypes` or another simulator; it does not wait, so the caller 
 desktop computer has no pins, I²C or SPI. The program and library are built and checked against the
 simulation on macOS in the tests; the Linux and Windows parts of the code have not been compiled yet.
 
+**Test benches (hardware in the loop).** Keep the controller in a subsystem and a model of the machine
+around it; `numera hil` splits the model there:
+
+```bash
+numera hil motor.nsim --dut control -o rig
+make -C rig/bench && rig/bench/motor_bench --serial /dev/cu.usbmodem1103 --duration 10 --log run.csv
+numera sim rig/expected.nsim --csv expected.csv
+```
+
+`rig/board` is the subsystem as firmware for the model's board, with its own hardware blocks;
+`rig/bench` is the rest of the model as a desktop program that runs it in real time. They exchange the
+subsystem's inputs and outputs as lines of numbers on the board's serial port, once a step each way,
+and each side takes the newest line. `rig/expected.nsim` is the whole model with one step of delay each
+way on the link, to compare the log with; `board.nsim` and `bench.nsim` are the two halves. The link
+takes the board's serial port, so live tuning is off on the board and serial blocks inside the
+subsystem are refused; hardware blocks outside it are refused too (the bench has no pins). A link too
+slow for the step is refused with the shortest period it allows: raise `serial_baud` (both ends use
+it) or the step size. Tested with both halves as desktop programs joined by two pseudo-terminals; the
+board's half is compiled for the STM32 boards and the Pico, but no test bench has run against a real
+board yet.
+
 **Real time in the simulator.** Press **Real time** next to Simulate to pace a fixed-step model to the
 clock (×0.1 to ×10, to `t_end` or until Stop). The scopes scroll like an oscilloscope, every change of a
 number in the diagram is taken between two steps while it runs (a change of structure waits for the next

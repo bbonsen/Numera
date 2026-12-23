@@ -9,6 +9,7 @@
 pub mod desktop;
 mod esp32;
 pub mod fixed;
+pub mod hil;
 mod rp2040;
 mod rpi;
 mod stm32;

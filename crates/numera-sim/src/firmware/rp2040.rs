@@ -442,7 +442,8 @@ fn board_c(model: &Model, plan: &Plan) -> String {
         s.push_str(BOARD_C_ENCODER);
     }
     s.push_str(BOARD_C_INIT);
-    s.replace("@resets@", &format!("0x{resets:07X}u"))
+    let mut s = s
+        .replace("@resets@", &format!("0x{resets:07X}u"))
         .replace("@dog@", &format!("{dog}u"))
         .replace("@dt_us@", &format!("{}u", plan.dt_us))
         .replace("@vref@", &c_num(VREF))
@@ -453,7 +454,15 @@ fn board_c(model: &Model, plan: &Plan) -> String {
         .replace("@more@", &more)
         .replace("@counters@", &counters)
         .replace("@edges@", &edges)
-        .replace("@adc@", if has_adc { "    adc_init();\n" } else { "" })
+        .replace("@adc@", if has_adc { "    adc_init();\n" } else { "" });
+    // a model without pins of its own (and without serial or buses) calls no pin_function:
+    // leave it out, or a build with -Werror stops at an unused static function
+    if s.matches("pin_function(").count() == 1 {
+        let start = s.find("/* function: 1 SPI").expect("pin_function's comment");
+        let end = start + s[start..].find("\n}\n").expect("pin_function's end") + 3;
+        s.replace_range(start..end, "");
+    }
+    s
 }
 
 fn serial_c(plan: &Plan, uart: u8) -> String {
