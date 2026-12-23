@@ -191,8 +191,19 @@ fn vectors_lookups_filters_and_rates_follow_the_simulation() {
 
 /// The rows of the generated C's test program (`main.c`): names and values.
 fn run_model_c(model: &numera_sim::model::Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
+    run_model_c_with(model, tag, None)
+}
+
+/// [`run_model_c`] with C put after the call of `<name>_init()` in the test program.
+fn run_model_c_with(model: &numera_sim::model::Model, tag: &str, after_init: Option<&str>) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
     let cc = host_cc()?;
-    let code = numera_sim::generate_c(model).unwrap();
+    let mut code = numera_sim::generate_c(model).unwrap();
+    if let Some(extra) = after_init {
+        let main = code.files.iter_mut().find(|(n, _)| n == "main.c").unwrap();
+        let call = format!("{}_init();", model.name);
+        assert!(main.1.contains(&call));
+        main.1 = main.1.replacen(&call, &format!("{call} {extra}"), 1);
+    }
     let d = std::env::temp_dir().join(format!("numera_fixed_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -255,4 +266,86 @@ fn a_fixed_point_subsystem_runs_in_the_generated_c_of_the_model() {
     wrong.signals.insert("nothing".into(), Default::default());
     let e = numera_sim::firmware::fixed::plan_fixed(&model, "dsp", &FixedOptions::of(&wrong, false)).err().unwrap();
     assert!(e.contains("no signal `nothing`"), "{e}");
+}
+
+/// A nonvirtual bus (a C struct) into a fixed-point subsystem, through a delay inside it (numbers,
+/// with its own format) and out into a delay outside that keeps its state as a struct.
+const BUS_FX: &str = r#"{"name":"busfx","dt":0.01,"t_end":2,"solver":"rk4",
+ "bus_types":{"Pair":[{"name":"a"},{"name":"n","type":"int8"}]},
+ "blocks":[
+ {"id":"s","type":"sine","frequency":0.5,"amplitude":3},
+ {"id":"r","type":"ramp","slope":20},
+ {"id":"bc","type":"bus_creator","inputs":2,"bus_type":"Pair","nonvirtual":true},
+ {"id":"fx","type":"subsystem","fixed_point":{"word":16,"signals":{"d":{"frac":8}}},"blocks":[
+   {"id":"u","type":"inport"},{"id":"d","type":"unit_delay","ts":0.05},{"id":"y","type":"outport"},
+   {"id":"g","type":"gain","k":0.5},{"id":"z","type":"outport"}],
+  "connections":[["u","d"],["d","y"],["u","g"],["g","z"]]},
+ {"id":"d2","type":"unit_delay","ts":0.05},
+ {"id":"sel","type":"bus_selector","select":["a","n"]},
+ {"id":"oa","type":"outport"},{"id":"on","type":"outport"},{"id":"og","type":"outport"}],
+ "connections":[["s","bc:1"],["r","bc:2"],["bc","fx"],["fx:1","d2"],["d2","sel"],["sel:1","oa"],["sel:2","on"],["fx:2","og"]]}"#;
+
+#[test]
+fn a_nonvirtual_bus_goes_through_a_fixed_point_subsystem() {
+    let model = parse_model(BUS_FX).unwrap();
+    let fx = match &model.blocks.iter().find(|b| b.id == "fx").unwrap().kind {
+        numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    // the bus is logged by its elements' names; the delay has its own format
+    let plan = numera_sim::firmware::fixed::plan_fixed(&model, "fx", &FixedOptions::of(&fx, false)).unwrap();
+    let d = plan.signals.iter().find(|s| s.name == "d").unwrap();
+    assert_eq!(d.format.frac, 8);
+    let c = numera_sim::generate_c(&model).unwrap();
+    let src = &c.files.iter().find(|(n, _)| n == "busfx.c").unwrap().1;
+    // the delay outside keeps a struct, filled from the fixed-point delay's values
+    assert!(src.contains("static Pair D") && src.lines().any(|l| l.contains("/* fx__d: its nonvirtual bus */")), "{src}");
+    let Some((names, rows)) = run_model_c(&model, "bus") else { return };
+    let sim = numera_sim::simulate(&model).unwrap();
+    for (col, name) in names.iter().enumerate() {
+        let tol = plan.outputs[if name.starts_with("og") { 1 } else { 0 }].tolerance;
+        let worst = rows.iter().enumerate().map(|(s, row)| (row[col + 1] - sim.signals[name][s]).abs()).fold(0.0, f64::max);
+        assert!(worst <= tol, "{name}: {worst:e} > {tol:e}");
+    }
+    assert_eq!(names.len(), 4);
+}
+
+/// A filter in a fixed-point subsystem with live tuning: its coefficients are integers made from
+/// `num` and `den` by `<model>_params_changed()`; written on the board, they give what a
+/// simulation with them gives.
+#[test]
+fn the_coefficients_of_a_fixed_point_filter_are_tuned() {
+    let make = |num: &str, den: &str| {
+        let json = format!(
+            r#"{{"name":"fxtf","dt":0.001,"t_end":2,"solver":"rk4","target":{{"board":"nucleo_f446re","tuning":true}},
+             "blocks":[{{"id":"s","type":"sine","amplitude":1,"frequency":2}},
+              {{"id":"fx","type":"subsystem","fixed_point":{{"word":16,"signals":{{"f":{{"frac":12}}}}}},"blocks":[
+                {{"id":"u","type":"inport"}},{{"id":"f","type":"discrete_tf","ts":0.005,"num":{num},"den":{den}}},{{"id":"y","type":"outport"}}],
+               "connections":[["u","f"],["f","y"]]}},
+              {{"id":"o","type":"outport"}}],
+             "connections":[["s","fx"],["fx","o"]]}}"#
+        );
+        parse_model(&json).unwrap()
+    };
+    let before = make("[0.2, 0.1]", "[0, 1, -0.7]");
+    let after = make("[0.1, 0.25]", "[0, 2, -0.8]");
+    let src = numera_sim::generate_c(&before).unwrap().files.into_iter().find(|(n, _)| n == "fxtf.c").unwrap().1;
+    assert!(src.contains("/ (double)fxtf_P.fx__f__den[1]") && src.contains("fx_fx_K[2]"), "{src}");
+    let fx = match &before.blocks[1].kind {
+        numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    let tol = numera_sim::firmware::fixed::plan_fixed(&before, "fx", &FixedOptions::of(&fx, false)).unwrap().outputs[0].tolerance;
+    let mut writes = String::new();
+    for (key, list) in [("num", "0.1,0.25"), ("den", "0,2,-0.8")] {
+        for (k, v) in list.split(',').enumerate() {
+            writes += &format!("fxtf_P.fx__f__{key}[{k}] = {v}; ");
+        }
+    }
+    for (model, extra) in [(&before, None), (&after, Some(format!("{writes}fxtf_params_changed();")))] {
+        let Some((names, rows)) = run_model_c_with(&before, "tf", extra.as_deref()) else { return };
+        let sim = numera_sim::simulate(model).unwrap();
+        let worst = rows.iter().enumerate().map(|(s, row)| (row[1] - sim.signals[&names[0]][s]).abs()).fold(0.0, f64::max);
+        assert!(worst <= tol, "{}: {worst:e} > {tol:e}", if extra.is_some() { "after" } else { "before" });
+    }
 }

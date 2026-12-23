@@ -361,8 +361,11 @@ numera tune motor_drive.nsim --set control.kp=0.05 --watch 5 --csv step.csv
 
 The change lasts until the board restarts; save the diagram and flash again to keep it. Numera checks
 every value before it is sent, and refuses a board that runs another version of the diagram. Gains,
-limits, constants, PID settings and the like can be tuned; transfer functions, lookup tables and charts
-cannot yet. Live tuning needs the serial port for itself, so it does not go together with the serial
+limits, constants, PID settings, and the numerator and denominator of transfer functions (continuous
+and discrete) can be tuned; lookup tables and charts cannot yet. A transfer function keeps its order
+and whether its output follows its input at once: the leading zeros of the denominator stay 0, its
+first other coefficient keeps its sign, and a numerator coefficient that would add a degree stays 0
+(the board refuses such a value; change the diagram and flash again instead). Live tuning needs the serial port for itself, so it does not go together with the serial
 blocks, and it does not work on Windows yet. It has been tested with the generated program running on
 a computer, not on a real board.
 
@@ -409,6 +412,9 @@ are converted to raw values once per step, its outputs back to `real_t`, and the
 in floating point. `examples/pico_fixed.nsim` is a PI heater controller for the Pico done this way.
 A `fixed_point` subsystem inside another subsystem is refused.
 
+A nonvirtual bus (a C struct) can go into and out of a fixed-point subsystem; inside it, its elements
+are numbers like the elements of a vector, and bus creators and selectors have no fixed-point code yet.
+
 The formats come from the simulation, so a signal that goes further on the board than in the simulation
 (an integrator that winds up, a gain you will tune higher) saturates there. Give such a signal its own
 format in the table: a *word* of 8 to 32 bits, or the *frac*tion bits themselves (`Q1.14` is 14); the
@@ -417,9 +423,9 @@ the table, `inner/block` in a nested subsystem), and `numera codegen --fixed` us
 
 **Live tuning of a fixed-point subsystem** works as for the rest of the model: the board keeps the
 parameters you can change (constants, gains, saturation limits, switch thresholds, the gain of a
-discrete integrator) as integers, and turns each value that arrives into the integer of its format
+discrete integrator, the coefficients of a discrete transfer function) as integers, and turns each value that arrives into the integer of its format
 (`<model>_params_changed()`, which the tuning code and the desktop library's `set_parameter` call).
-A gain gets room for 16 times its value; a value beyond what its format holds is saturated, and so is a
+A gain or a filter coefficient gets room for 16 times its value; a value beyond what its format holds is saturated, and so is a
 signal that a bigger gain drives beyond its format, so give those signals room in the table first.
 Signals inside the subsystem can be watched and captured as usual. Changing a value in the diagram does
 not make the program another version, even though it changes the formats the editor shows: the board

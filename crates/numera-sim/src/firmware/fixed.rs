@@ -150,6 +150,9 @@ struct FxBlock {
     out: String,
     update: String,
     init: Vec<(usize, i64)>,
+    /// Its output is a nonvirtual bus: the model's C fills the bus's struct from its
+    /// floating-point signals, so they are always written.
+    bus: bool,
 }
 
 /// A tunable parameter of a block in fixed point: `<prefix>_K[k]` is set from the field of the
@@ -157,6 +160,9 @@ struct FxBlock {
 #[derive(Clone, Debug)]
 struct FxParam {
     field: String,
+    /// The field that the value is divided by (the leading coefficient of a transfer function's
+    /// denominator).
+    over: Option<String>,
     scale: f64,
     up: bool,
     lo: i64,
@@ -425,11 +431,20 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
         let i = index[id.as_str()];
         let w = c.width(i);
         let name = format!("nm_range{k}");
-        let columns: Vec<&Vec<f64>> = if w == 1 {
-            vec![r.signals.get(&name).ok_or("the simulation did not log a signal")?]
-        } else {
-            (1..=w).map(|j| r.signals.get(&format!("{name}[{j}]")).ok_or("the simulation did not log a signal")).collect::<Result<_, _>>()?
+        // a bus is logged by its elements' names (`name.a`), in the order of its elements
+        let logged: Vec<String> = match c.outs[i].first().and_then(|&sg| c.bus[sg].as_ref()) {
+            Some(bus) => {
+                let mut v = Vec::new();
+                super::super::engine::bus_leaves(bus, &name, &mut v);
+                v
+            }
+            None if w == 1 => vec![name.clone()],
+            None => (1..=w).map(|j| format!("{name}[{j}]")).collect(),
         };
+        let columns: Vec<&Vec<f64>> = logged.iter().map(|n| r.signals.get(n).ok_or("the simulation did not log a signal")).collect::<Result<_, _>>()?;
+        if columns.len() != w {
+            return Err(format!("{}: the simulation logged {} of its {w} elements", shown(id), columns.len()));
+        }
         let v: Vec<f64> = (0..steps).flat_map(|t| columns.iter().map(move |col| col[t])).collect();
         if v.iter().any(|x| !x.is_finite()) {
             return Err(format!("{}: the simulation gives a value that is not a finite number", shown(id)));
@@ -505,16 +520,17 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
     let mut blocks = Vec::new();
     let mut data = String::new();
     let mut states = 0usize;
-    let mut params: Vec<FxParam> = Vec::new();
+    let params: std::cell::RefCell<Vec<FxParam>> = Default::default();
     let kv = format!("{prefix}_K");
     // a parameter of a block: its raw value, or with live tuning the variable that holds it
-    let mut param = |block: &str, key: &str, element: Option<usize>, value: f64, scale: f64, up: bool, lo: i64, hi: i64| -> String {
+    let param = |block: &str, key: &str, element: Option<usize>, value: f64, scale: f64, up: bool, lo: i64, hi: i64| -> String {
         if !options.tuning {
             let v = value * scale;
             return (if up { v.ceil() } else { v.round() }).clamp(lo as f64, hi as f64).to_string();
         }
         let field = format!("{block}{PATH_SEP}{key}{}", element.map(|k| format!("[{k}]")).unwrap_or_default());
-        params.push(FxParam { field, scale, up, lo, hi });
+        let mut params = params.borrow_mut();
+        params.push(FxParam { field, over: None, scale, up, lo, hi });
         format!("{kv}[{}]", params.len() - 1)
     };
     let (i32_lo, i32_hi) = (i32::MIN as i64, i32::MAX as i64);
@@ -784,20 +800,43 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                 bn.extend(nm.iter().map(|v| v / d[0]));
                 let fa = fo.frac + 16;
                 let (uh, yh, cur) = (states, states + n, states + 2 * n);
+                // with live tuning every coefficient the realization uses is a parameter, with
+                // room for 16 times its value: num[k] / den[lead] and -den[lead + j] / den[lead]
+                let layout = crate::codegen::TfLayout::new(num, den).ok_or_else(|| format!("{name}: the transfer function is improper"))?;
+                let field = |key: &str, len: usize, k: usize| format!("{}{PATH_SEP}{key}{}", b.id, if len > 1 { format!("[{k}]") } else { String::new() });
+                let tuned = |value: f64, key: &str, len: usize, k: usize, sign: f64| -> (String, i32) {
+                    let f = coefficient_room(value);
+                    let mut params = params.borrow_mut();
+                    let over = Some(field("den", den.len(), layout.lead));
+                    params.push(FxParam { field: field(key, len, k), over, scale: sign * (f as f64).exp2(), up: false, lo: i32_lo, hi: i32_hi });
+                    (format!("{kv}[{}]", params.len() - 1), f)
+                };
                 let mut terms = Vec::new();
                 for (j, bj) in bn.iter().enumerate() {
-                    if *bj == 0.0 {
+                    let at = layout.num_at(j);
+                    if *bj == 0.0 && !(options.tuning && at.is_some()) {
                         continue;
                     }
-                    let (q, f) = coefficient(*bj);
+                    let (q, f) = match at.filter(|_| options.tuning) {
+                        Some(k) => tuned(*bj, "num", num.len(), k, 1.0),
+                        None => {
+                            let (q, f) = coefficient(*bj);
+                            (q.to_string(), f)
+                        }
+                    };
                     let x = if j == 0 { el(a, 0) } else { format!("{xv}[{}]", uh + j - 1) };
                     terms.push(format!("nm_fx_mul({x}, {q}, {})", fa - a.format.frac - f));
                 }
                 for (j, aj) in an.iter().enumerate().skip(1) {
-                    if *aj == 0.0 {
+                    if *aj == 0.0 && !options.tuning {
                         continue;
                     }
-                    let (q, f) = coefficient(-aj);
+                    let (q, f) = if options.tuning {
+                        tuned(-aj, "den", den.len(), layout.lead + j, -1.0)
+                    } else {
+                        let (q, f) = coefficient(-aj);
+                        (q.to_string(), f)
+                    };
                     terms.push(format!("nm_fx_mul({xv}[{}], {q}, {})", yh + j - 1, -f));
                 }
                 let sum = terms.iter().skip(1).fold(terms.first().cloned().unwrap_or("0".into()), |e, t| format!("nm_fx_add({e}, {t})"));
@@ -818,7 +857,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             }
             _ => unreachable!("checked above"),
         }
-        blocks.push(FxBlock { id: b.id.clone(), name, width: w, slot: o, format: fo, div: div[i], port_in, port_out, out, update, init });
+        blocks.push(FxBlock { id: b.id.clone(), name, width: w, slot: o, format: fo, div: div[i], port_in, port_out, out, update, init, bus: c.outs[i].first().is_some_and(|&sg| c.bus[sg].as_ref().is_some_and(|b| b.nonvirtual)) });
     }
 
     // inputs and outputs with their simulated values; the tolerance of an output: its own
@@ -852,7 +891,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
     };
     let inputs = ports(&in_ids, &inport_blocks, false);
     let outputs = ports(&out_ids, &outport_blocks, true);
-    Ok(FixedPlan { subsystem: subsystem.to_string(), prefix, word, signals, inputs, outputs, steps, blocks, slots, states, data, params, mirror: options.tuning })
+    Ok(FixedPlan { subsystem: subsystem.to_string(), prefix, word, signals, inputs, outputs, steps, blocks, slots, states, data, params: params.into_inner(), mirror: options.tuning })
 }
 
 impl FixedPlan {
@@ -880,7 +919,10 @@ impl FixedPlan {
         self.params
             .iter()
             .enumerate()
-            .map(|(k, q)| format!("    {p}_K[{k}] = nm_fx_from{}((double){name}_P.{} * {:e}, {}, {});\n", if q.up { "_up" } else { "" }, q.field, q.scale, q.lo, q.hi))
+            .map(|(k, q)| {
+                let over = q.over.as_ref().map(|f| format!(" / (double){name}_P.{f}")).unwrap_or_default();
+                format!("    {p}_K[{k}] = nm_fx_from{}((double){name}_P.{}{over} * {:e}, {}, {});\n", if q.up { "_up" } else { "" }, q.field, q.scale, q.lo, q.hi)
+            })
             .collect()
     }
 
@@ -1177,7 +1219,7 @@ impl FixedCodegen {
             }
         }
         let mut always = String::new();
-        if b.port_out.is_some() || plan.mirror {
+        if b.port_out.is_some() || plan.mirror || b.bus {
             for k in 0..b.width {
                 let _ = writeln!(always, "{} = (real_t)((double){}_S[{}] * {:e});", y_out(k), plan.prefix, b.slot + k, b.format.lsb());
             }

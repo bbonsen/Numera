@@ -1165,3 +1165,21 @@ fn a_physical_filter_is_in_the_firmware() {
     let duty: f64 = out.trim().parse().unwrap();
     assert!((duty - 0.5 * (1.0 - (-1.0f64).exp())).abs() < 0.01, "{out}");
 }
+
+/// A model without hardware blocks on an STM32 board: `board.c` has no unused `pin_mode`, so the
+/// project builds with -Werror (on the fake chip here, and with the Arm compiler in CI).
+#[test]
+fn a_model_without_pins_builds_with_werror() {
+    let m = parse_model(
+        r#"{"name":"nopins","dt":0.001,"t_end":1,"target":{"board":"nucleo_f446re"},"blocks":[
+        {"id":"s","type":"sine","amplitude":1,"frequency":1},{"id":"g","type":"gain","k":2},{"id":"y","type":"outport"}],
+        "connections":[["s","g"],["g","y"]]}"#,
+    )
+    .unwrap();
+    let board = file(&generate(&m).unwrap(), "src/board.c").to_string();
+    assert!(!board.contains("pin_mode"), "{board}");
+    // with a pin it is still there
+    assert!(file(&generate(&example("blink")).unwrap(), "src/board.c").contains("static void pin_mode("));
+    let Some(out) = on_fake_chip(&m, "nopins", "    board_init(); nopins_init(); board_start(); step(3); printf(\"ok\\n\");") else { return };
+    assert_eq!(out, "ok\n");
+}

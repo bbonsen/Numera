@@ -254,9 +254,17 @@ pub(crate) struct Tunable {
     pub values: Vec<f64>,
     /// The values that the block can work with.
     pub range: (f64, f64),
+    /// Elements that must stay as they are or keep their sign (the coefficients of a transfer
+    /// function that its realization does not use): their own range.
+    pub pinned: Vec<(usize, (f64, f64))>,
 }
 
 impl Tunable {
+    /// The values element `k` can take.
+    pub fn range_of(&self, k: usize) -> (f64, f64) {
+        self.pinned.iter().find(|(j, _)| *j == k).map_or(self.range, |(_, r)| *r)
+    }
+
     /// Its name in the generated parameter struct.
     pub fn field(&self) -> String {
         format!("{}{}{}", self.block, crate::model::PATH_SEP, self.key)
@@ -270,7 +278,7 @@ pub(crate) fn tunables(model: &Model) -> Vec<Tunable> {
     let mut all = Vec::new();
     for b in &model.blocks {
         let mut add = |key: &str, values: &[f64], range: (f64, f64)| {
-            all.push(Tunable { block: b.id.clone(), key: key.into(), values: values.to_vec(), range });
+            all.push(Tunable { block: b.id.clone(), key: key.into(), values: values.to_vec(), range, pinned: Vec::new() });
         };
         let mut each = |list: &[(&str, f64)]| list.iter().for_each(|(k, v)| add(k, &[*v], ANY));
         match &b.kind {
@@ -303,8 +311,95 @@ pub(crate) fn tunables(model: &Model) -> Vec<Tunable> {
             BlockKind::Script { params, .. } => params.iter().for_each(|(n, v)| add(n, v.as_slice(), ANY)),
             _ => {}
         }
+        // the coefficients of a transfer function that its realization uses; the others stay
+        // as they are (see TfLayout)
+        if let BlockKind::TransferFn { num, den } | BlockKind::DiscreteTf { num, den, .. } = &b.kind {
+            if let Some(l) = TfLayout::new(num, den) {
+                let pinned = (0..num.len()).filter(|&k| !l.uses_num(k)).map(|k| (k, (0.0, 0.0))).collect();
+                all.push(Tunable { block: b.id.clone(), key: "num".into(), values: num.clone(), range: ANY, pinned });
+                let sign = if den[l.lead] > 0.0 { ABOVE_0 } else { (f64::NEG_INFINITY, -f64::MIN_POSITIVE) };
+                let pinned = (0..l.lead).map(|k| (k, (0.0, 0.0))).chain([(l.lead, sign)]).collect();
+                all.push(Tunable { block: b.id.clone(), key: "den".into(), values: den.clone(), range: ANY, pinned });
+            }
+        }
     }
     all
+}
+
+/// How a transfer function's `num` and `den` make its realization (as [`crate::model::tf_to_ss`]:
+/// controllable canonical form, normalized by the first coefficient of `den` that is not 0),
+/// for live tuning: the realization's size and whether it has a direct feedthrough are fixed when
+/// the code is generated, so the leading zeros of `den` stay 0, its first other coefficient keeps
+/// its sign, and coefficients of `num` that would add a feedthrough or a degree stay 0.
+pub(crate) struct TfLayout {
+    /// The order: number of states.
+    pub n: usize,
+    /// The index of the first coefficient of `den` that is not 0.
+    pub lead: usize,
+    /// `num[k]` is coefficient `shift + k` of the normalized numerator (of length n + 1).
+    shift: isize,
+    /// The first coefficient of the numerator that can be other than 0: 1 without feedthrough.
+    first: isize,
+    num_len: usize,
+}
+
+impl TfLayout {
+    pub fn new(num: &[f64], den: &[f64]) -> Option<TfLayout> {
+        let lead = den.iter().position(|v| *v != 0.0)?;
+        let n = den.len() - 1 - lead;
+        let used = num.iter().skip_while(|v| **v == 0.0).count();
+        if used > n + 1 {
+            return None;
+        }
+        let first = if used == n + 1 { 0 } else { 1 };
+        Some(TfLayout { n, lead, shift: (n + 1) as isize - num.len() as isize, first, num_len: num.len() })
+    }
+
+    pub fn uses_num(&self, k: usize) -> bool {
+        self.shift + k as isize >= self.first
+    }
+
+    /// The index in `num` of coefficient `m` of the normalized numerator, if it can be other than 0.
+    pub fn num_at(&self, m: usize) -> Option<usize> {
+        let k = m as isize - self.shift;
+        (m as isize >= self.first && k >= 0 && (k as usize) < self.num_len).then_some(k as usize)
+    }
+
+    pub fn feedthrough(&self) -> bool {
+        self.first == 0
+    }
+
+    /// C statements that set `out[0..n]` (the last row of A), `out[n..2n]` (C) and `out[2n]` (D)
+    /// from the C names of the coefficients, `num(k)` and `den(k)`.
+    pub fn coefficients_c(&self, out: &str, num: &dyn Fn(usize) -> String, den: &dyn Fn(usize) -> String) -> String {
+        let n = self.n;
+        let a = |i: usize| if i == 0 { "1.0".to_string() } else { format!("{} / a0", den(self.lead + i)) };
+        let b = |m: usize| self.num_at(m).map_or("0.0".to_string(), |k| format!("{} / a0", num(k)));
+        let mut s = format!("{{ const real_t a0 = {};", den(self.lead));
+        for j in 0..n {
+            let _ = write!(s, " {out}[{j}] = -({});", a(n - j));
+        }
+        for j in 0..n {
+            let _ = write!(s, " {out}[{}] = {} - ({}) * ({});", n + j, b(n - j), a(n - j), b(0));
+        }
+        let _ = write!(s, " {out}[{}] = {}; }}", 2 * n, b(0));
+        s
+    }
+
+    /// The output (from the states `x(j)` and the input `u`) and the next states or derivatives,
+    /// from the coefficients in `k`.
+    pub fn step_c(&self, k: &str, x: &dyn Fn(usize) -> String, u: &str) -> (String, Vec<String>) {
+        let n = self.n;
+        let mut y: Vec<String> = (0..n).map(|j| format!("{k}[{}] * {}", n + j, x(j))).collect();
+        if self.feedthrough() {
+            y.push(format!("{k}[{}] * {u}", 2 * n));
+        }
+        let mut next: Vec<String> = (1..n).map(x).collect();
+        if n > 0 {
+            next.push((0..n).map(|j| format!("{k}[{j}] * {}", x(j))).chain([u.to_string()]).collect::<Vec<_>>().join(" + "));
+        }
+        (if y.is_empty() { "0.0".into() } else { y.join(" + ") }, next)
+    }
 }
 
 /// The parameters of a block in C: numbers, or the fields that live tuning changes.
@@ -360,6 +455,23 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     let target = model.target.as_ref().filter(|t| t.tuning);
     let tuning = target.map(|_| name.as_str());
     let up = name.to_uppercase();
+    // with live tuning, the coefficients of transfer functions are computed from the parameters
+    // (in `<name>_params_changed()`) into TF<i>: the last row of A, then C, then D
+    let tf_tuned: HashMap<usize, TfLayout> = if tuning.is_some() {
+        c.model
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !fixed.contains(&b.id))
+            .filter_map(|(i, b)| match &b.kind {
+                BlockKind::TransferFn { num, den } | BlockKind::DiscreteTf { num, den, .. } => TfLayout::new(num, den).map(|l| (i, l)),
+                _ => None,
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let params_changed = tuning.is_some() && (!fixed.is_empty() || !tf_tuned.is_empty());
     let nx = c.n_states;
     let nxd = c.n_dstates;
     let ny = c.ny;
@@ -548,10 +660,10 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         }
         let _ = writeln!(h, "}} {name}_params_t;\n");
         let _ = writeln!(h, "extern {name}_params_t {name}_P;");
-        if !fixed.is_empty() {
+        if params_changed {
             let _ = writeln!(
                 h,
-                "/** After a change of {name}_P: the parameters of the fixed-point subsystems are integers made from it. */\nvoid {name}_params_changed(void);\n#define {up}_PARAMS_CHANGED() {name}_params_changed()"
+                "/** After a change of {name}_P: the coefficients of transfer functions and the parameters of fixed-point subsystems (integers) are made from it. */\nvoid {name}_params_changed(void);\n#define {up}_PARAMS_CHANGED() {name}_params_changed()"
             );
         }
         let _ = writeln!(h, "#define {up}_SIGNALS {}", ny.max(1));
@@ -589,6 +701,11 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     }
     if has_discrete {
         let _ = writeln!(s, "static real_t H[NY_ALLOC];  /* held outputs of discrete blocks */");
+    }
+    let mut tfs: Vec<_> = tf_tuned.iter().collect();
+    tfs.sort_unstable_by_key(|(i, _)| **i);
+    for (i, l) in &tfs {
+        let _ = writeln!(s, "static real_t TF{i}[{}];  /* {}: its coefficients, from {name}_P */", 2 * l.n + 1, model.blocks[**i].id);
     }
     if has_relay {
         let _ = writeln!(s, "static signed char M[{}];  /* relay states (1 = on) */", c.n_modes.max(1));
@@ -1016,6 +1133,17 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 }
                 continue;
             }
+            BlockKind::TransferFn { .. } if tf_tuned.contains_key(&i) => {
+                let (out, _) = tf_tuned[&i].step_c(&format!("TF{i}"), &|j| format!("x[{}]", o + j), &u(0, 0));
+                line(format!("y[{}] = {out};", c.out_idx(i, 0)));
+                continue;
+            }
+            BlockKind::DiscreteTf { .. } if tf_tuned.contains_key(&i) => {
+                let at = c.out_idx(i, 0);
+                let (out, _) = tf_tuned[&i].step_c(&format!("TF{i}"), &|j| format!("XD[{}]", od + j), &u(0, 0));
+                line(format!("if (major && {}) {{ H[{at}] = {out}; }} y[{at}] = H[{at}];", hit(i)));
+                continue;
+            }
             BlockKind::StateSpace { .. } | BlockKind::TransferFn { .. } => {
                 let ss = &c.ss[&i];
                 for r in 0..ss.p() {
@@ -1303,6 +1431,12 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 }
                 let _ = writeln!(s, "    }}");
             }
+            BlockKind::TransferFn { .. } if tf_tuned.contains_key(&i) => {
+                let (_, next) = tf_tuned[&i].step_c(&format!("TF{i}"), &|j| format!("x[{}]", o + j), &u(0));
+                for (r, e) in next.iter().enumerate() {
+                    let _ = writeln!(s, "    dx[{}] = {e};  /* {} */", o + r, b.id);
+                }
+            }
             BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
                 let ss = &c.ss[&i];
                 for r in 0..ss.n() {
@@ -1322,13 +1456,20 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     // init
     let x0 = c.initial_state();
     let xd0 = c.initial_discrete_state();
-    if tuning.is_some() && !fixed.is_empty() {
-        let _ = writeln!(s, "void {name}_params_changed(void)\n{{\n{}}}\n", fixed.params_c(&name));
+    if params_changed {
+        let mut body = fixed.params_c(&name);
+        for (i, l) in &tfs {
+            let b = &model.blocks[**i];
+            let (BlockKind::TransferFn { num, den } | BlockKind::DiscreteTf { num, den, .. }) = &b.kind else { unreachable!() };
+            let field = |key: &str, len: usize, k: usize| format!("{name}_P.{}{}{key}{}", b.id, crate::model::PATH_SEP, if len > 1 { format!("[{k}]") } else { String::new() });
+            let _ = writeln!(body, "    {}  /* {} */", l.coefficients_c(&format!("TF{i}"), &|k| field("num", num.len(), k), &|k| field("den", den.len(), k)), b.id);
+        }
+        let _ = writeln!(s, "void {name}_params_changed(void)\n{{\n{body}}}\n");
     }
     let _ = writeln!(s, "void {name}_init(void)\n{{");
     let _ = writeln!(s, "    K = 0;\n    {name}_fault = 0;");
     let _ = write!(s, "{}", fixed.init_c());
-    if tuning.is_some() && !fixed.is_empty() {
+    if params_changed {
         let _ = writeln!(s, "    {name}_params_changed();");
     }
     // inputs start at the model's inport values
@@ -1579,6 +1720,20 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     continue;
                 }
                 format!("int j; for (j = 0; j < {n}; ++j) XD[{od} + j] = XD[{} + j];", od + n)
+            }
+            BlockKind::DiscreteTf { .. } if tf_tuned.contains_key(&i) => {
+                let (_, next) = tf_tuned[&i].step_c(&format!("TF{i}"), &|j| format!("XD[{}]", od + j), &u(0));
+                if next.is_empty() {
+                    continue;
+                }
+                let mut body = String::new();
+                for (r, e) in next.iter().enumerate() {
+                    let _ = write!(body, "real_t n{r} = {e}; ");
+                }
+                for r in 0..next.len() {
+                    let _ = write!(body, "XD[{}] = n{r}; ", od + r);
+                }
+                body.trim_end().to_string()
             }
             BlockKind::DiscreteTf { .. } => {
                 let ss = &c.ss[&i];
